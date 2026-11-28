@@ -1235,10 +1235,18 @@
         if (keyword) {
           emptyReason = `「${keyword}」に一致するタスクはありません`;
           const message = el('div', 'task-list-empty-keyword');
+          const keywordGroup = el('span', 'task-list-empty-keyword-group');
           const keywordText = el('span', 'task-list-empty-keyword-value');
-          keywordText.textContent = `「${keyword}」`;
-          message.appendChild(keywordText);
-          message.appendChild(doc.createTextNode('に一致するタスクはありません'));
+          keywordText.textContent = keyword;
+          keywordGroup.appendChild(doc.createTextNode('「'));
+          keywordGroup.appendChild(keywordText);
+          keywordGroup.appendChild(doc.createTextNode('」に'));
+          message.appendChild(keywordGroup);
+          // 文節の境界だけで折り返し、末尾の一文字や助詞を孤立させない。
+          for (const phrase of ['一致する', 'タスクは', 'ありません']) {
+            message.appendChild(doc.createElement('wbr'));
+            message.appendChild(doc.createTextNode(phrase));
+          }
           message.title = emptyReason;
           empty.appendChild(message);
           const clear = el('button', 'task-list-empty-action');

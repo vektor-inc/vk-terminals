@@ -2265,10 +2265,12 @@ test('キーワード: 担当者との AND、子だけ一致、0件の案内と 
   assert.equal(info.visibleItems, 0);
   assert.match(info.emptyReason, /「子」に一致するタスクはありません/);
   const emptyMessage = findByClass(groupsEl, 'task-list-empty-keyword');
-  assert.equal(emptyMessage.children.length, 2);
-  assert.equal(emptyMessage.children[0].className, 'task-list-empty-keyword-value');
-  assert.equal(emptyMessage.children[0].textContent, '「子」');
-  assert.equal(emptyMessage.children[1].textContent, 'に一致するタスクはありません');
+  assert.equal(emptyMessage.title, '「子」に一致するタスクはありません');
+  assert.equal(emptyMessage.textContent, '「子」に一致するタスクはありません');
+  assert.equal(emptyMessage.children[0].className, 'task-list-empty-keyword-group');
+  assert.equal(emptyMessage.children[0].children[1].className, 'task-list-empty-keyword-value');
+  assert.equal(emptyMessage.children[0].children[1].textContent, '子');
+  assert.equal(emptyMessage.children.filter((node) => node.tagName === 'WBR').length, 3);
   assert.match(groupsEl.textContent, /担当者を「全員」にすると 1 件あります/);
   keyword = '親';
   info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });

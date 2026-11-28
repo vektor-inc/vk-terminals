@@ -2094,13 +2094,21 @@ button.sidebar-section-header:hover {
   outline: var(--vktm--outline--focus-ring);
   outline-offset: var(--vktm--outline-offset--focus-ring);
 }
-.task-list-empty-keyword-value {
-  display: inline-block;
+.task-list-empty-keyword {
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.task-list-empty-keyword-group {
+  display: inline-flex;
   max-width: 100%;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+.task-list-empty-keyword-value {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  vertical-align: bottom;
 }
 .task-list-empty-action {
   display: inline-flex;

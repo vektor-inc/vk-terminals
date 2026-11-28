@@ -810,32 +810,51 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
     expect(bounds.select.right).toBeLessThanOrEqual(bounds.parent.right);
   });
 
-  test('サイドバー: 240px の一致なし案内は文末を残し長いキーワードだけ省略する', async () => {
+  test('サイドバー: 240px の一致なし案内は文節で折り返し括弧を残す', async () => {
     await setupWidget(win, port, widgetFile, buildWidget());
     await win.locator('#sidebar').evaluate((element) => element.style.setProperty('--vktm-sidebar-width', '240px'));
     const section = win.locator('#task-list');
     const input = section.getByRole('searchbox', { name: /タスクをキーワードで絞り込み/ });
     const message = section.locator('.task-list-empty-keyword');
     const keyword = message.locator('.task-list-empty-keyword-value');
-    await input.fill('zzzz');
-    await expect(message).toHaveText('「zzzz」に一致するタスクはありません');
-    // 文末の文字がコンテナ内に描画され、省略の対象にならないことを測る。
-    const suffixVisible = await message.evaluate((element) => {
-      const suffix = element.lastChild;
-      const range = document.createRange();
-      range.setStart(suffix, suffix.length - 4);
-      range.setEnd(suffix, suffix.length);
-      const end = range.getBoundingClientRect();
-      const box = element.getBoundingClientRect();
-      const style = getComputedStyle(element);
-      return style.textOverflow !== 'ellipsis' && end.right <= box.right && end.bottom <= box.bottom;
-    });
-    expect(suffixVisible).toBe(true);
-    await input.fill('非常に長いキーワード'.repeat(20));
-    await expect(keyword).toBeVisible();
-    const keywordClipped = await keyword.evaluate((element) => element.scrollWidth > element.clientWidth && getComputedStyle(element).textOverflow === 'ellipsis');
-    expect(keywordClipped).toBe(true);
-    await expect(message).toContainText('に一致するタスクはありません');
+    for (const value of ['zzzz', 'plugin-b', '非常に長いキーワード'.repeat(20)]) {
+      await input.fill(value);
+      await expect(message).toHaveText(`「${value}」に一致するタスクはありません`);
+      // Range で各文字の行を測り、語句途中の改行と末尾の孤立を検出する。
+      const layout = await message.evaluate((element) => {
+        const lines = new Map();
+        const box = element.getBoundingClientRect();
+        const group = element.querySelector('.task-list-empty-keyword-group');
+        const closing = group.lastChild;
+        const closingRange = document.createRange();
+        closingRange.setStart(closing, 0);
+        closingRange.setEnd(closing, 1);
+        const closingBox = closingRange.getBoundingClientRect();
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          if (group.contains(node)) continue;
+          for (let index = 0; index < node.length; index++) {
+            const range = document.createRange();
+            range.setStart(node, index);
+            range.setEnd(node, index + 1);
+            const rect = range.getBoundingClientRect();
+            const key = Math.round(rect.top);
+            lines.set(key, (lines.get(key) || '') + node.textContent[index]);
+          }
+        }
+        return {
+          lines: [...lines.values()],
+          closingVisible: closingBox.right <= box.right && closingBox.left >= box.left,
+          clipped: group.querySelector('.task-list-empty-keyword-value').scrollWidth > group.querySelector('.task-list-empty-keyword-value').clientWidth,
+        };
+      });
+      expect(layout.lines.at(-1).length).toBeGreaterThan(1);
+      expect(layout.lines.some((line) => line.includes('ありません'))).toBe(true);
+      expect(layout.closingVisible).toBe(true);
+      if (value.length > 100) expect(layout.clipped).toBe(true);
+      console.log(`240px keyword=${value.length > 100 ? 'long' : value} suffix-lines=${JSON.stringify(layout.lines)}`);
+    }
   });
 
   // ─── 7: self フィルタで自分の担当が無いとき self 用の空文言を出す（旧 tasks-sidebar 相当） ───

@@ -1247,7 +1247,7 @@
             const allCount = contract.flatItems(lastWidget).filter((item) => contract.matchesTaskKeyword(item, keyword)).length;
             if (allCount) {
               const hint = el('div', 'task-list-empty-hint');
-              hint.append(`担当者を「全員」にすると `);
+              hint.textContent = '担当者を「全員」にすると ';
               const count = el('span', 'task-list-empty-hint-count');
               count.textContent = `${allCount} 件あります`;
               hint.appendChild(count);

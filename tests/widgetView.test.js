@@ -148,6 +148,7 @@ function makeDoc() {
   // DOM から外れたときは null へ落ちる（実ブラウザの「body が無ければ null」相当）。
   const doc = { activeElement: null, body: null };
   doc.createElement = (tag) => new FakeElement(tag, doc);
+  doc.createTextNode = (text) => new FakeTextNode(text);
   // アイコン（svg / use）用。名前空間は記録だけして、通常の要素と同じスタブで扱う。
   doc.createElementNS = (ns, tag) => { const node = new FakeElement(tag, doc); node.namespaceURI = ns; return node; };
   return doc;
@@ -2263,6 +2264,11 @@ test('キーワード: 担当者との AND、子だけ一致、0件の案内と 
   info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });
   assert.equal(info.visibleItems, 0);
   assert.match(info.emptyReason, /「子」に一致するタスクはありません/);
+  const emptyMessage = findByClass(groupsEl, 'task-list-empty-keyword');
+  assert.equal(emptyMessage.children.length, 2);
+  assert.equal(emptyMessage.children[0].className, 'task-list-empty-keyword-value');
+  assert.equal(emptyMessage.children[0].textContent, '「子」');
+  assert.equal(emptyMessage.children[1].textContent, 'に一致するタスクはありません');
   assert.match(groupsEl.textContent, /担当者を「全員」にすると 1 件あります/);
   keyword = '親';
   info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });

@@ -810,6 +810,34 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
     expect(bounds.select.right).toBeLessThanOrEqual(bounds.parent.right);
   });
 
+  test('サイドバー: 240px の一致なし案内は文末を残し長いキーワードだけ省略する', async () => {
+    await setupWidget(win, port, widgetFile, buildWidget());
+    await win.locator('#sidebar').evaluate((element) => element.style.setProperty('--vktm-sidebar-width', '240px'));
+    const section = win.locator('#task-list');
+    const input = section.getByRole('searchbox', { name: /タスクをキーワードで絞り込み/ });
+    const message = section.locator('.task-list-empty-keyword');
+    const keyword = message.locator('.task-list-empty-keyword-value');
+    await input.fill('zzzz');
+    await expect(message).toHaveText('「zzzz」に一致するタスクはありません');
+    // 文末の文字がコンテナ内に描画され、省略の対象にならないことを測る。
+    const suffixVisible = await message.evaluate((element) => {
+      const suffix = element.lastChild;
+      const range = document.createRange();
+      range.setStart(suffix, suffix.length - 4);
+      range.setEnd(suffix, suffix.length);
+      const end = range.getBoundingClientRect();
+      const box = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return style.textOverflow !== 'ellipsis' && end.right <= box.right && end.bottom <= box.bottom;
+    });
+    expect(suffixVisible).toBe(true);
+    await input.fill('非常に長いキーワード'.repeat(20));
+    await expect(keyword).toBeVisible();
+    const keywordClipped = await keyword.evaluate((element) => element.scrollWidth > element.clientWidth && getComputedStyle(element).textOverflow === 'ellipsis');
+    expect(keywordClipped).toBe(true);
+    await expect(message).toContainText('に一致するタスクはありません');
+  });
+
   // ─── 7: self フィルタで自分の担当が無いとき self 用の空文言を出す（旧 tasks-sidebar 相当） ───
   test('サイドバー: GitHub モードで自分に割り当てが無い場合は self 用の空文言を表示する', async () => {
     // viewer=kurudrive だが唯一のアイテムは他人（wada）担当にする。既定フィルタ（自分のみ）で 0 件。

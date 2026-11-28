@@ -2094,7 +2094,14 @@ button.sidebar-section-header:hover {
   outline: var(--vktm--outline--focus-ring);
   outline-offset: var(--vktm--outline-offset--focus-ring);
 }
-.task-list-empty-keyword { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-list-empty-keyword-value {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
 .task-list-empty-action {
   display: inline-flex;
   align-items: center;

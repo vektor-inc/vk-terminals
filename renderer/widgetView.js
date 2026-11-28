@@ -1235,7 +1235,10 @@
         if (keyword) {
           emptyReason = `「${keyword}」に一致するタスクはありません`;
           const message = el('div', 'task-list-empty-keyword');
-          message.textContent = emptyReason;
+          const keywordText = el('span', 'task-list-empty-keyword-value');
+          keywordText.textContent = `「${keyword}」`;
+          message.appendChild(keywordText);
+          message.appendChild(doc.createTextNode('に一致するタスクはありません'));
           message.title = emptyReason;
           empty.appendChild(message);
           const clear = el('button', 'task-list-empty-action');

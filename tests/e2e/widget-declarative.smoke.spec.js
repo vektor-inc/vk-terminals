@@ -762,7 +762,7 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
     const section = win.locator('#task-list');
     await section.locator('.task-list-assignee-filter').selectOption('self');
     const input = section.getByRole('searchbox', { name: /タスクをキーワードで絞り込み/ });
-    await input.fill('301');
+    await input.fill('宣言ウィジェット');
     await section.getByRole('button', { name: '全員を対象にする' }).click();
     await expect(section.locator('.task-list-assignee-filter')).toBeFocused();
     await expect(section.locator('.task-item[data-id="301"]')).toBeVisible();

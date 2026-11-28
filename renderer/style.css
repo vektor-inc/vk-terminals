@@ -2051,7 +2051,8 @@ button.sidebar-section-header:hover {
   align-items: center;
   gap: 4px;
   min-width: 0;
-  margin-bottom: 14px;
+  /* 一覧の状態グループ間（14px）より親の境界を広く保つ。 */
+  margin-bottom: 16px;
 }
 .task-list-filter-row[hidden] { display: none; }
 .task-list-keyword-box {

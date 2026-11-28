@@ -817,12 +817,14 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
     const input = section.getByRole('searchbox', { name: /タスクをキーワードで絞り込み/ });
     const message = section.locator('.task-list-empty-keyword');
     const keyword = message.locator('.task-list-empty-keyword-value');
+    // flex-basis の遷移が終わる前に測ると、広い途中幅で改行の欠陥を見逃す。
+    await expect.poll(() => win.locator('#sidebar').evaluate((element) => Math.round(element.getBoundingClientRect().width))).toBe(240);
     for (const value of ['zzzz', 'plugin-b', '非常に長いキーワード'.repeat(20)]) {
       await input.fill(value);
       await expect(message).toHaveText(`「${value}」に一致するタスクはありません`);
       // Range で各文字の行を測り、語句途中の改行と末尾の孤立を検出する。
       const layout = await message.evaluate((element) => {
-        const lines = new Map();
+        const suffixLines = new Map();
         const box = element.getBoundingClientRect();
         const group = element.querySelector('.task-list-empty-keyword-group');
         const closing = group.lastChild;
@@ -840,20 +842,20 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
             range.setEnd(node, index + 1);
             const rect = range.getBoundingClientRect();
             const key = Math.round(rect.top);
-            lines.set(key, (lines.get(key) || '') + node.textContent[index]);
+            suffixLines.set(key, (suffixLines.get(key) || '') + node.textContent[index]);
           }
         }
         return {
-          lines: [...lines.values()],
+          suffixLines: [...suffixLines.values()],
           closingVisible: closingBox.right <= box.right && closingBox.left >= box.left,
           clipped: group.querySelector('.task-list-empty-keyword-value').scrollWidth > group.querySelector('.task-list-empty-keyword-value').clientWidth,
         };
       });
-      expect(layout.lines.at(-1).length).toBeGreaterThan(1);
-      expect(layout.lines.some((line) => line.includes('ありません'))).toBe(true);
+      expect(layout.suffixLines.at(-1).length).toBeGreaterThan(1);
+      expect(layout.suffixLines.some((line) => line.includes('ありません'))).toBe(true);
       expect(layout.closingVisible).toBe(true);
       if (value.length > 100) expect(layout.clipped).toBe(true);
-      console.log(`240px keyword=${value.length > 100 ? 'long' : value} suffix-lines=${JSON.stringify(layout.lines)}`);
+      console.log(`240px keyword=${value.length > 100 ? 'long' : value} suffix-lines=${JSON.stringify(layout.suffixLines)}`);
     }
   });
 
@@ -1160,6 +1162,7 @@ test('サイドバー: 長いメニュー見出しは 200px 幅で省略し、�
     await sidebar.evaluate((element) => {
       element.style.setProperty('--vktm-sidebar-width', '200px');
     });
+    await expect.poll(() => sidebar.evaluate((element) => Math.round(element.getBoundingClientRect().width))).toBe(200);
 
     const toggle = section.locator('.sidebar-section-toggle');
     await expect(toggle).toBeVisible();

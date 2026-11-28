@@ -2093,7 +2093,27 @@ button.sidebar-section-header:hover {
   outline-offset: var(--vktm--outline-offset--focus-ring);
 }
 .task-list-empty-keyword { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.task-list-empty-action { margin-top: 4px; }
+.task-list-empty-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 20px;
+  margin-top: 4px;
+  padding: 0 8px;
+  border: 1px solid var(--vktm--color--border-interactive);
+  border-radius: var(--vktm--border-radius--sm);
+  background: transparent;
+  color: #c9d1d9;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.task-list-empty-action:focus-visible {
+  outline: var(--vktm--outline--focus-ring);
+  outline-offset: var(--vktm--outline-offset--focus-ring);
+}
 .task-list-empty-hint { margin-top: 8px; }
 
 /* タスク一覧の再取得ボタン（issue #617）

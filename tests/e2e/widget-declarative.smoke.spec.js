@@ -755,6 +755,19 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
     await expect(card).toHaveCount(0);
   });
 
+  test('サイドバー: 全員を対象にした後は担当者プルダウンへフォーカスする', async () => {
+    const widget = buildWidget();
+    widget.groups[0].items[0].assignee = 'wada';
+    await setupWidget(win, port, widgetFile, widget);
+    const section = win.locator('#task-list');
+    await section.locator('.task-list-assignee-filter').selectOption('self');
+    const input = section.getByRole('searchbox', { name: /タスクをキーワードで絞り込み/ });
+    await input.fill('301');
+    await section.getByRole('button', { name: '全員を対象にする' }).click();
+    await expect(section.locator('.task-list-assignee-filter')).toBeFocused();
+    await expect(section.locator('.task-item[data-id="301"]')).toBeVisible();
+  });
+
   test('サイドバー: 最小幅 240px の絞り込み行に入力と担当者を収める', async () => {
     await setupWidget(win, port, widgetFile, buildWidget());
     await win.locator('#sidebar').evaluate((element) => element.style.setProperty('--vktm-sidebar-width', '240px'));

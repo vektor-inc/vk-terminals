@@ -3668,6 +3668,7 @@ function ensureWidgetViewController(groupsEl) {
     showAllAssignees: () => {
       writeTaskAssigneeFilter('all');
       renderWidget();
+      document.querySelector('.task-list-assignee-filter')?.focus();
     },
     requestRerender: () => renderWidget(),
     pendingTimeoutMs: TASK_PENDING_TIMEOUT_MS,
@@ -3750,6 +3751,12 @@ function updateWidgetFilter(section, info) {
   const clear = section.querySelector('.task-list-keyword-clear');
   const liveCount = section.querySelector('.task-list-live');
   if (!filter) return;
+
+  // 解除後に古い検索結果を遅れて読み上げないよう、予約を破棄する。
+  if (!taskKeyword) {
+    clearTimeout(taskCountTimer);
+    taskCountTimer = null;
+  }
 
   row.hidden = !(taskKeyword || (info && info.totalItems > 0));
   box.classList.toggle('is-active', !!taskKeyword.trim());

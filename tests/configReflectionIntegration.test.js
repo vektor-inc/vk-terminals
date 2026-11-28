@@ -344,7 +344,7 @@ test('PCとモバイルのタスク件数は同じ件数を繰り返し読み上
     const live = {};
     Object.defineProperty(live, 'textContent', { get: () => text, set: (value) => { writes++; text = value; } });
     const filter = { options: [], replaceChildren() {}, appendChild() {} };
-    const context = vm.createContext({ taskKeyword: '', taskListFilter: filter, taskListLive: live, ASSIGNEE_OPTION_FIELD_SEP: '␟', ASSIGNEE_OPTION_ITEM_SEP: '␞' });
+    const context = vm.createContext({ taskKeyword: '', taskListFilter: filter, taskListLive: live, taskCountTimer: null, clearTimeout() {}, ASSIGNEE_OPTION_FIELD_SEP: '␟', ASSIGNEE_OPTION_ITEM_SEP: '␞' });
     const start = source.indexOf('function updateWidgetFilter(');
     vm.runInContext(source.slice(start, source.indexOf('\n}', start) + 2), context);
     const section = { querySelector: (selector) => {
@@ -362,4 +362,42 @@ test('PCとモバイルのタスク件数は同じ件数を繰り返し読み上
     update(null);
     assert.equal(writes, 2);
   }
+});
+
+test('PCのキーワード解除時は予約済みの件数読み上げを取り消す', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const start = source.indexOf('function updateWidgetFilter(');
+  const end = source.indexOf('// widgets:update', start);
+  let pending = null;
+  const live = { textContent: '' };
+  const filter = { options: [], replaceChildren() {}, appendChild() {} };
+  const context = vm.createContext({
+    taskKeyword: '検索', taskCountTimer: null,
+    setTimeout: (callback) => { pending = callback; return 1; },
+    clearTimeout: () => { pending = null; },
+    ASSIGNEE_OPTION_FIELD_SEP: '␟', ASSIGNEE_OPTION_ITEM_SEP: '␞',
+  });
+  vm.runInContext(source.slice(start, end), context);
+  const section = { querySelector: (selector) => {
+    if (selector.includes('assignee')) return filter;
+    if (selector.includes('filter-row')) return { hidden: false };
+    if (selector.includes('keyword-box')) return { classList: { toggle() {} } };
+    if (selector.includes('keyword-clear')) return { hidden: false };
+    return live;
+  } };
+  const info = { filterEnabled: true, filterOptions: [], filterMode: 'self', visibleItems: 0, totalItems: 1 };
+  context.updateWidgetFilter(section, info);
+  assert.ok(pending);
+  context.taskKeyword = '';
+  context.updateWidgetFilter(section, info);
+  assert.equal(pending, null);
+  assert.equal(live.textContent, '0件表示');
+
+  context.taskKeyword = '検索';
+  context.updateWidgetFilter(section, { ...info, filterEnabled: false });
+  assert.ok(pending);
+  context.taskKeyword = '';
+  context.updateWidgetFilter(section, { ...info, filterEnabled: false });
+  assert.equal(pending, null);
+  assert.equal(live.textContent, '');
 });

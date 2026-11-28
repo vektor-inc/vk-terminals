@@ -736,6 +736,10 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
     await input.press('Escape');
     await expect(input).toHaveValue('');
     await expect(input).toBeFocused();
+    // 読み上げ予約の経過後も Escape がサイドバーへ伝播していないことを確かめる。
+    await win.waitForTimeout(1700);
+    await expect(win.locator('#sidebar')).toBeVisible();
+    await expect(input).toBeFocused();
     await input.fill('team/repo');
     await section.getByRole('button', { name: '絞り込みキーワードを消去' }).click({ force: true });
     await expect(input).toBeFocused();

@@ -2051,7 +2051,7 @@ button.sidebar-section-header:hover {
   align-items: center;
   gap: 4px;
   min-width: 0;
-  margin-bottom: 8px;
+  margin-bottom: 14px;
 }
 .task-list-filter-row[hidden] { display: none; }
 .task-list-keyword-box {
@@ -2080,6 +2080,7 @@ button.sidebar-section-header:hover {
   font-size: 11px;
 }
 .task-list-keyword::-webkit-search-cancel-button { display: none; }
+.task-list-keyword::placeholder { color: #8b949e; opacity: 1; }
 .task-list-keyword-clear {
   flex: 0 0 20px;
   border: 0;
@@ -2115,6 +2116,7 @@ button.sidebar-section-header:hover {
   outline-offset: var(--vktm--outline-offset--focus-ring);
 }
 .task-list-empty-hint { margin-top: 8px; }
+.task-list-empty-hint-count { white-space: nowrap; }
 
 /* タスク一覧の再取得ボタン（issue #617）
    ========================================================================== */

@@ -3307,6 +3307,8 @@ function createTaskListContainer() {
   keywordInput.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !taskKeywordComposing && taskKeyword) {
       event.preventDefault();
+      // 入力の消去だけを行い、サイドバー全体の Escape 処理へ渡さない。
+      event.stopPropagation();
       clearKeyword();
     }
   });

@@ -118,14 +118,15 @@ async function setupWidget(win, port, widgetFile, widget, commandsPath) {
   await expect(win.locator('#task-list')).toBeVisible({ timeout: 10_000 });
 }
 
-// 見出し行の各要素の位置と、ラベル・プルダウンの文字が欠けていないかの材料を読む。
+// 見出し行の各要素の位置と、絞り込み行のプルダウンが読めるかの材料を読む。
 async function readHeaderLayout(win) {
   return win.locator('#task-list .sidebar-section-header').evaluate((header) => {
     const menu = document.querySelector('.sidebar-menu').getBoundingClientRect().toJSON();
     const labelEl = header.querySelector('.sidebar-section-label');
-    const filterEl = header.querySelector('.task-list-assignee-filter');
+    const filterRow = header.closest('#task-list').querySelector('.task-list-filter-row');
+    const filterEl = filterRow.querySelector('.task-list-assignee-filter');
     const controls = {};
-    for (const sel of ['.task-list-refresh', '.task-list-assignee-filter', '.sidebar-section-toggle']) {
+    for (const sel of ['.task-list-refresh', '.sidebar-section-toggle']) {
       const el = header.querySelector(sel);
       if (el && !el.hidden) controls[sel] = el.getBoundingClientRect().toJSON();
     }
@@ -147,6 +148,9 @@ async function readHeaderLayout(win) {
       label: labelEl.getBoundingClientRect().toJSON(),
       labelOverflow: labelEl.scrollWidth > labelEl.clientWidth,
       controls,
+      filterRow: filterRow.getBoundingClientRect().toJSON(),
+      filterInRow: filterEl.parentElement === filterRow,
+      filterInHeader: header.contains(filterEl),
       filter,
     };
   });
@@ -168,8 +172,10 @@ function expectHeaderInOneRow(layout, selectors) {
 // 右端の開閉矢印の領域は 20px とみなす（Chromium の select の矢印は約 16px）。
 function expectFilterReadable(layout) {
   expect(layout.filter).not.toBeNull();
+  expect(layout.filterInRow).toBe(true);
+  expect(layout.filterInHeader).toBe(false);
   expect(layout.filter.selectedText).toBe('自分のみ');
-  expect(layout.filter.width).toBeGreaterThanOrEqual(80);
+  expect(layout.filter.width).toBe(94);
   expect(layout.filter.width - layout.filter.padding - 20).toBeGreaterThanOrEqual(layout.filter.selectedTextWidth);
 }
 
@@ -203,7 +209,7 @@ test.describe.serial('タスク一覧の再取得ボタン（issue #617）', () 
     await expect(section.locator('button.task-list-refresh')).toBeHidden();
   });
 
-  test('refreshCommand があると担当者プルダウンのすぐ左に、名前とツールチップ付きで出す', async () => {
+  test('refreshCommand があると見出し行に名前とツールチップ付きで出す', async () => {
     await setupWidget(win, port, widgetFile, buildGithubWidget({ refreshCommand: { action: 'refresh-tasks' } }), commandsPath);
     const section = win.locator('#task-list');
     const button = section.locator('.sidebar-section-header button.task-list-refresh');
@@ -212,35 +218,28 @@ test.describe.serial('タスク一覧の再取得ボタン（issue #617）', () 
     await expect(button).toHaveAccessibleName('タスクを今すぐ再取得');
     await expect(button).toHaveAttribute('title', 'タスクを今すぐ再取得');
     await expect(button).toHaveAttribute('type', 'button');
-    // DOM 上でプルダウンの直前にあり、見た目でも左に並ぶ。
-    // 再取得ボタンが出ているときだけ、担当者プルダウンの最大幅からその分を差し引く。
-    const filterMaxWidth = () => filter.evaluate((el) => getComputedStyle(el).maxWidth);
-    const withButton = await filterMaxWidth();
-    await button.evaluate((el) => { el.hidden = true; });
-    const withoutButton = await filterMaxWidth();
-    await button.evaluate((el) => { el.hidden = false; });
-    expect(withButton).not.toBe(withoutButton);
-    const nextIsFilter = await button.evaluate((el) => el.nextElementSibling?.classList.contains('task-list-assignee-filter'));
-    expect(nextIsFilter).toBe(true);
-    const buttonBox = await button.boundingBox();
-    const filterBox = await filter.boundingBox();
-    expect(buttonBox.x + buttonBox.width).toBeLessThanOrEqual(filterBox.x);
-    expect(Math.abs((buttonBox.y + buttonBox.height / 2) - (filterBox.y + filterBox.height / 2))).toBeLessThanOrEqual(1);
+    // ボタンは見出し、プルダウンはキーワード入力のある絞り込み行に置く。
+    await expect(section.locator('.sidebar-section-header .task-list-assignee-filter')).toHaveCount(0);
+    await expect(section.locator('.task-list-filter-row .task-list-keyword')).toBeVisible();
+    await expect(section.locator('.task-list-filter-row .task-list-assignee-filter')).toBeVisible();
+    const layout = await readHeaderLayout(win);
+    expectHeaderInOneRow(layout, ['.task-list-refresh', '.sidebar-section-toggle']);
+    expectFilterReadable(layout);
   });
 
   // サイドバーの下限幅（SIDEBAR_MIN_WIDTH = 240px。ドラッグで到達できる最小）から、
-  // 修正前に 2 段へ折り返していた境目（265px 以下）と、プルダウンが 120px に戻る幅までを確かめる。
+  // 修正前に 2 段へ折り返していた境目（265px 以下）を含めて確かめる。
   // 200px はドラッグで到達できない幅のため対象にしない。
   for (const widthPx of [240, 241, 265, 266, 267]) {
-    test(`サイドバー幅 ${widthPx}px でも見出し・再取得ボタン・プルダウン・開閉ボタンが 1 行に収まる`, async () => {
+    test(`サイドバー幅 ${widthPx}px でも見出し・再取得ボタン・開閉ボタンが 1 行に収まる`, async () => {
       await setupWidget(win, port, widgetFile, buildGithubWidget({ refreshCommand: { action: 'refresh-tasks' } }), commandsPath);
       const restore = await setSidebarWidth(win.locator('#sidebar'), widthPx);
       try {
         await expect(win.locator('#task-list .sidebar-section-header button.task-list-refresh')).toBeVisible();
         const layout = await readHeaderLayout(win);
-        expectHeaderInOneRow(layout, ['.task-list-refresh', '.task-list-assignee-filter', '.sidebar-section-toggle']);
+        expectHeaderInOneRow(layout, ['.task-list-refresh', '.sidebar-section-toggle']);
         expectFilterReadable(layout);
-        if (widthPx >= 267) expect(layout.filter.width).toBe(120);
+        expect(layout.filterRow.top).toBeGreaterThanOrEqual(layout.label.bottom);
       } finally {
         await restore();
       }
@@ -258,7 +257,7 @@ test.describe.serial('タスク一覧の再取得ボタン（issue #617）', () 
       await button.click();
       await expect(button).toHaveAttribute('aria-busy', 'true');
       const layout = await readHeaderLayout(win);
-      expectHeaderInOneRow(layout, ['.task-list-refresh', '.task-list-assignee-filter', '.sidebar-section-toggle']);
+      expectHeaderInOneRow(layout, ['.task-list-refresh', '.sidebar-section-toggle']);
       expectFilterReadable(layout);
     } finally {
       await restore();
@@ -274,13 +273,13 @@ test.describe.serial('タスク一覧の再取得ボタン（issue #617）', () 
       await restore();
     }
 
-    // 再取得ボタンが無いときは、プルダウンを縮めず main と同じ 120px のまま 1 行に並ぶ。
+    // 再取得ボタンが無いときも、プルダウンは絞り込み行の 94px を保つ。
     await setupWidget(win, port, widgetFile, buildGithubWidget(), commandsPath);
     restore = await setSidebarWidth(sidebar, 240);
     try {
       const layout = await readHeaderLayout(win);
-      expectHeaderInOneRow(layout, ['.task-list-assignee-filter', '.sidebar-section-toggle']);
-      expect(layout.filter.width).toBe(120);
+      expectHeaderInOneRow(layout, ['.sidebar-section-toggle']);
+      expectFilterReadable(layout);
     } finally {
       await restore();
     }

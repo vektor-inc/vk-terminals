@@ -148,6 +148,7 @@ function makeDoc() {
   // DOM から外れたときは null へ落ちる（実ブラウザの「body が無ければ null」相当）。
   const doc = { activeElement: null, body: null };
   doc.createElement = (tag) => new FakeElement(tag, doc);
+  doc.createTextNode = (text) => new FakeTextNode(text);
   // アイコン（svg / use）用。名前空間は記録だけして、通常の要素と同じスタブで扱う。
   doc.createElementNS = (ns, tag) => { const node = new FakeElement(tag, doc); node.namespaceURI = ns; return node; };
   return doc;
@@ -2245,4 +2246,33 @@ test('開始ボタン: isStartingSettledBy は、渡した一覧で開始中の�
   assert.equal(view.hasStarting(), true);
   view.render(startableWidget({ startCommand: undefined }), START_NOW);
   assert.equal(view.hasStarting(), false);
+});
+
+test('キーワード: 担当者との AND、子だけ一致、0件の案内と target 非表示', () => {
+  const widget = sanitized([{ id: 'g', label: 'G', items: [
+    { id: '1', title: '#1 親', assignee: 'me', links: [{ rel: 'queue', url: 'https://github.com/meta/queue/issues/1' }] },
+    { id: '2', parentId: '1', title: '#2 子', assignee: 'other', links: [{ rel: 'target', url: 'https://github.com/team/repo/issues/2' }] },
+  ] }]);
+  let keyword = '子';
+  let mode = 'all';
+  const { groupsEl, view } = makeView({ getKeyword: () => keyword, getFilterMode: () => mode });
+  let info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });
+  assert.equal(info.visibleItems, 1);
+  assert.equal(groupsEl.textContent.includes('親'), false);
+  assert.equal(groupsEl.querySelectorAll((el) => el.dataset.rel === 'target').length, 0);
+  mode = 'self';
+  info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });
+  assert.equal(info.visibleItems, 0);
+  assert.match(info.emptyReason, /「子」に一致するタスクはありません/);
+  const emptyMessage = findByClass(groupsEl, 'task-list-empty-keyword');
+  assert.equal(emptyMessage.title, '「子」に一致するタスクはありません');
+  assert.equal(emptyMessage.textContent, '「子」に一致するタスクはありません');
+  assert.equal(emptyMessage.children[0].className, 'task-list-empty-keyword-group');
+  assert.equal(emptyMessage.children[0].children[1].className, 'task-list-empty-keyword-value');
+  assert.equal(emptyMessage.children[0].children[1].textContent, '子');
+  assert.equal(emptyMessage.children.filter((node) => node.tagName === 'WBR').length, 3);
+  assert.match(groupsEl.textContent, /担当者を「全員」にすると 1 件あります/);
+  keyword = '親';
+  info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });
+  assert.equal(info.visibleItems, 1);
 });

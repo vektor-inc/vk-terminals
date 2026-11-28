@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] サイドバーのタスク一覧を番号・タイトル・リポジトリ名のキーワードで絞り込めるようにし、担当者の選択を一覧の直上へ移動（[#664](https://github.com/vektor-inc/vk-terminals/issues/664)）
+
 ## 1.110.1
 
 - [ 仕様変更 ] WSL 3 以降では、GPU 起動モードが自動のとき GPU を使うように変更（WSL 2 以前・WSL の版を確認できない場合は従来どおり GPU を使わない）。設定パネルの「自動」には、今回の起動での結果を表示（[#661](https://github.com/vektor-inc/vk-terminals/issues/661)）

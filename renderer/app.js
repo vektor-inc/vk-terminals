@@ -3234,6 +3234,9 @@ function createSidebarCodexUsageCard() {
 // GitHub モードかつ viewer 判明時のみプルダウンを表示する。未設定時は 'self'。
 const TASK_ASSIGNEE_FILTER_KEY = 'vkt.taskAssigneeFilter';
 const TASK_ASSIGNEE_FILTER_DEFAULT = 'self';
+let taskKeyword = '';
+let taskKeywordComposing = false;
+let taskCountTimer = null;
 function readTaskAssigneeFilter() {
   try {
     const value = localStorage.getItem(TASK_ASSIGNEE_FILTER_KEY);
@@ -3267,6 +3270,64 @@ function createTaskListContainer() {
     renderWidget();
   });
 
+  // カード一覧とは別の DOM に置き、更新中も入力とフォーカスを保持する。
+  const filterRow = document.createElement('div');
+  filterRow.className = 'task-list-filter-row';
+  filterRow.setAttribute('role', 'search');
+  filterRow.hidden = true;
+  const keywordBox = document.createElement('div');
+  keywordBox.className = 'task-list-keyword-box';
+  const searchIcon = document.createElement('span');
+  searchIcon.className = 'task-list-search-icon';
+  searchIcon.setAttribute('aria-hidden', 'true');
+  searchIcon.textContent = '⌕';
+  const keywordInput = document.createElement('input');
+  keywordInput.className = 'task-list-keyword';
+  keywordInput.type = 'search';
+  keywordInput.placeholder = '絞り込み';
+  keywordInput.setAttribute('aria-label', 'タスクをキーワードで絞り込み（番号・タイトル・リポジトリ名）');
+  keywordInput.title = '番号・タイトル・リポジトリ名で絞り込み';
+  const clearKeyword = () => {
+    taskKeyword = '';
+    keywordInput.value = '';
+    renderWidget();
+    keywordInput.focus();
+  };
+  keywordInput.addEventListener('compositionstart', () => { taskKeywordComposing = true; });
+  keywordInput.addEventListener('compositionend', () => {
+    taskKeywordComposing = false;
+    taskKeyword = keywordInput.value;
+    renderWidget();
+  });
+  keywordInput.addEventListener('input', () => {
+    if (taskKeywordComposing) return;
+    taskKeyword = keywordInput.value;
+    renderWidget();
+  });
+  keywordInput.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (event.isComposing || taskKeywordComposing) {
+      // IME の変換取り消しは妨げず、サイドバーの閉鎖処理には渡さない。
+      event.stopPropagation();
+      return;
+    }
+    if (taskKeyword) {
+      event.preventDefault();
+      // 入力の消去だけを行い、サイドバー全体の Escape 処理へ渡さない。
+      event.stopPropagation();
+      clearKeyword();
+    }
+  });
+  const clearButton = document.createElement('button');
+  clearButton.type = 'button';
+  clearButton.className = 'task-list-keyword-clear';
+  clearButton.setAttribute('aria-label', '絞り込みキーワードを消去');
+  clearButton.textContent = '×';
+  clearButton.hidden = true;
+  clearButton.addEventListener('click', clearKeyword);
+  keywordBox.append(searchIcon, keywordInput, clearButton);
+  filterRow.append(keywordBox, filter);
+
   // 再取得の依頼ボタン（issue #617）。宣言に refreshCommand があるときだけ updateTaskRefreshButton が表示する。
   const refreshButton = createTaskRefreshButton();
   const body = document.createElement('div');
@@ -3288,6 +3349,7 @@ function createTaskListContainer() {
   liveCount.setAttribute('aria-live', 'polite');
 
   body.appendChild(notice);
+  body.appendChild(filterRow);
   body.appendChild(list);
   body.appendChild(liveCount);
 
@@ -3296,7 +3358,7 @@ function createTaskListContainer() {
     labelText: 'タスク',
     toggleLabelText: 'タスク一覧',
     body,
-    controls: [refreshButton, filter],
+    controls: [refreshButton],
     labelClassName: 'task-list-title-text',
   });
   section.appendChild(header);
@@ -3603,6 +3665,19 @@ function ensureWidgetViewController(groupsEl) {
       }
     },
     getFilterMode: () => readTaskAssigneeFilter(),
+    getKeyword: () => taskKeyword,
+    clearKeyword: () => {
+      const input = document.querySelector('.task-list-keyword');
+      taskKeyword = '';
+      if (input) input.value = '';
+      renderWidget();
+      if (input) input.focus();
+    },
+    showAllAssignees: () => {
+      writeTaskAssigneeFilter('all');
+      renderWidget();
+      document.querySelector('.task-list-assignee-filter')?.focus();
+    },
     requestRerender: () => renderWidget(),
     pendingTimeoutMs: TASK_PENDING_TIMEOUT_MS,
     confirmStart: (confirm) => openStartTaskConfirmDialog(confirm),
@@ -3679,12 +3754,26 @@ function updateWidgetTitleLink(section, listUrl) {
 // info が無い / filterEnabled でないときはプルダウンを隠し、件数アナウンスも消す。
 function updateWidgetFilter(section, info) {
   const filter = section.querySelector('.task-list-assignee-filter');
+  const row = section.querySelector('.task-list-filter-row');
+  const box = section.querySelector('.task-list-keyword-box');
+  const clear = section.querySelector('.task-list-keyword-clear');
   const liveCount = section.querySelector('.task-list-live');
   if (!filter) return;
 
+  // 解除後に古い検索結果を遅れて読み上げないよう、予約を破棄する。
+  if (!taskKeyword) {
+    clearTimeout(taskCountTimer);
+    taskCountTimer = null;
+  }
+
+  row.hidden = !(taskKeyword || (info && info.totalItems > 0));
+  box.classList.toggle('is-active', !!taskKeyword.trim());
+  clear.hidden = !taskKeyword;
+
   if (!info || !info.filterEnabled) {
     filter.hidden = true;
-    if (liveCount && liveCount.textContent !== '') liveCount.textContent = '';
+    if (!taskKeyword && liveCount && liveCount.textContent !== '') liveCount.textContent = '';
+    if (taskKeyword && info) scheduleTaskCount(info.visibleItems, liveCount);
     return;
   }
 
@@ -3707,7 +3796,15 @@ function updateWidgetFilter(section, info) {
   }
   filter.value = info.filterMode;
   filter.hidden = false;
-  if (liveCount && liveCount.textContent !== `${info.visibleItems}件表示`) liveCount.textContent = `${info.visibleItems}件表示`;
+  if (taskKeyword) scheduleTaskCount(info.visibleItems, liveCount);
+  else if (liveCount && liveCount.textContent !== `${info.visibleItems}件表示`) liveCount.textContent = `${info.visibleItems}件表示`;
+}
+
+function scheduleTaskCount(count, liveCount) {
+  clearTimeout(taskCountTimer);
+  taskCountTimer = setTimeout(() => {
+    if (liveCount) liveCount.textContent = `${count}件表示`;
+  }, 500);
 }
 
 // widgets:update で受けた中継ペイロード { widget, legacyNotice, commandsConfigured } を描画する。

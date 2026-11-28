@@ -60,7 +60,7 @@
   const CONTROL_TYPE_SET = new Set(CONTROL_TYPES);
 
   // リンクの rel。
-  const LINK_RELS = Object.freeze(['queue', 'pr']);
+  const LINK_RELS = Object.freeze(['queue', 'pr', 'target']);
   const LINK_REL_SET = new Set(LINK_RELS);
   // rel:"pr" リンクの state（任意）。
   const PR_LINK_STATE_SET = new Set(['open', 'waiting-merge', 'merged']);
@@ -498,6 +498,26 @@
     return list.filter((item) => item.assignee === mode);
   }
 
+  // target リンクだけを検索に使う。queue は別リポジトリのメタ issue のため代用しない。
+  function targetRepository(item) {
+    const link = (item.links || []).find((entry) => entry.rel === 'target');
+    if (!link) return '';
+    try {
+      const url = new URL(link.url);
+      const parts = url.pathname.split('/').filter(Boolean);
+      if (url.hostname.toLowerCase() !== 'github.com' || !['http:', 'https:'].includes(url.protocol)
+        || parts.length !== 4 || !['issues', 'pull'].includes(parts[2]) || !/^\d+$/.test(parts[3])) return '';
+      return `${parts[0]}/${parts[1]}`;
+    } catch (_e) { return ''; }
+  }
+
+  function matchesTaskKeyword(item, keyword) {
+    const words = String(keyword || '').normalize('NFKC').toLowerCase().trim().split(/\s+/u).filter(Boolean);
+    if (!words.length) return true;
+    const haystack = `${item.title || ''} ${targetRepository(item)}`.normalize('NFKC').toLowerCase();
+    return words.every((word) => haystack.includes(word));
+  }
+
   // ── コマンド行の組み立て（ビューアが id / requestedAt を付与）────────────────
   /**
    * 宣言のコマンド断片 { action, taskId, to, expected } に一意 id と requestedAt を付与し、
@@ -604,6 +624,8 @@
     deriveAssigneeFilterOptions,
     resolveAssigneeFilterMode,
     applyAssigneeFilter,
+    targetRepository,
+    matchesTaskKeyword,
     buildCommandLine,
     buildBatchCommandLine,
     buildRefreshCommandLine,

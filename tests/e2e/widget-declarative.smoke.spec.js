@@ -716,6 +716,150 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
   });
 
   // ─── 7: self フィルタで自分の担当が無いとき self 用の空文言を出す（旧 tasks-sidebar 相当） ───
+  test('サイドバー: キーワード入力・変換・解除・更新時のフォーカスを保つ', async () => {
+    const widget = buildWidget();
+    widget.groups[0].items[0].links.push({ rel: 'target', url: 'https://github.com/team/repo/issues/301' });
+    await setupWidget(win, port, widgetFile, widget);
+    const section = win.locator('#task-list');
+    const input = section.getByRole('searchbox', { name: /タスクをキーワードで絞り込み/ });
+    const card = section.locator('.task-item[data-id="301"]');
+    await input.focus();
+    await input.fill('team/repo');
+    await expect(card).toBeVisible();
+    await expect(section.locator('[data-rel="target"]')).toHaveCount(0);
+    await input.fill('不一致');
+    await expect(card).toHaveCount(0);
+    await expect(section.locator('.task-list-empty')).toContainText('「不一致」に一致するタスクはありません');
+    await section.getByRole('button', { name: '絞り込みを解除' }).click();
+    await expect(input).toBeFocused();
+    await input.fill('不一致');
+    await input.press('Escape');
+    await expect(input).toHaveValue('');
+    await expect(input).toBeFocused();
+    // 読み上げ予約の経過後も Escape がサイドバーへ伝播していないことを確かめる。
+    await win.waitForTimeout(1700);
+    await expect(win.locator('#sidebar')).toBeVisible();
+    await expect(input).toBeFocused();
+    await input.fill('team/repo');
+    await section.getByRole('button', { name: '絞り込みキーワードを消去' }).click({ force: true });
+    await expect(input).toBeFocused();
+    await input.fill('repo');
+    writeJson(widgetFile, { ...widget, updatedAt: freshDate(1000) });
+    await expect(card).toBeVisible();
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue('repo');
+    await expect(section.locator('.task-list-live')).toHaveText('1件表示');
+    await input.evaluate((el) => {
+      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      el.value = '不一致';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await expect(card).toBeVisible();
+    await input.evaluate((el) => el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })));
+    await expect(card).toHaveCount(0);
+  });
+
+  test('サイドバー: IME 変換中の Escape はキーワードが空でもサイドバーを閉じない', async () => {
+    await setupWidget(win, port, widgetFile, buildWidget());
+    const input = win.locator('#task-list .task-list-keyword');
+    for (const value of ['', '変換中']) {
+      await input.focus();
+      await input.evaluate((el, text) => {
+        el.value = text;
+        el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Escape', isComposing: true, keyCode: 229, bubbles: true,
+        }));
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      }, value);
+      await win.waitForTimeout(1700);
+      await expect(win.locator('#sidebar')).toBeVisible();
+      await expect(input).toHaveValue(value);
+      await input.evaluate((el) => el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })));
+    }
+  });
+
+  test('サイドバー: 全員を対象にした後は担当者プルダウンへフォーカスする', async () => {
+    const widget = buildWidget();
+    widget.groups[0].items[0].assignee = 'wada';
+    await setupWidget(win, port, widgetFile, widget);
+    const section = win.locator('#task-list');
+    await section.locator('.task-list-assignee-filter').selectOption('self');
+    const input = section.getByRole('searchbox', { name: /タスクをキーワードで絞り込み/ });
+    await input.fill('宣言ウィジェット');
+    await section.getByRole('button', { name: '全員を対象にする' }).click();
+    await expect(section.locator('.task-list-assignee-filter')).toBeFocused();
+    await expect(section.locator('.task-item[data-id="301"]')).toBeVisible();
+  });
+
+  test('サイドバー: 最小幅 240px の絞り込み行に入力と担当者を収める', async () => {
+    await setupWidget(win, port, widgetFile, buildWidget());
+    await win.locator('#sidebar').evaluate((element) => element.style.setProperty('--vktm-sidebar-width', '240px'));
+    const section = win.locator('#task-list');
+    const row = section.getByRole('search');
+    await expect(row).toBeVisible();
+    await expect.poll(() => win.locator('#sidebar').evaluate((element) => Math.round(element.getBoundingClientRect().width))).toBe(240);
+    const bounds = await row.evaluate((element) => {
+      const input = element.querySelector('.task-list-keyword-box').getBoundingClientRect();
+      const select = element.querySelector('select').getBoundingClientRect();
+      const parent = element.getBoundingClientRect();
+      return { input: input.toJSON(), select: select.toJSON(), parent: parent.toJSON() };
+    });
+    expect(bounds.input.y).toBe(bounds.select.y);
+    expect(bounds.select.right).toBeLessThanOrEqual(bounds.parent.right);
+  });
+
+  test('サイドバー: 240px の一致なし案内は文節で折り返し括弧を残す', async () => {
+    await setupWidget(win, port, widgetFile, buildWidget());
+    await win.locator('#sidebar').evaluate((element) => element.style.setProperty('--vktm-sidebar-width', '240px'));
+    const section = win.locator('#task-list');
+    const input = section.getByRole('searchbox', { name: /タスクをキーワードで絞り込み/ });
+    const message = section.locator('.task-list-empty-keyword');
+    const keyword = message.locator('.task-list-empty-keyword-value');
+    // flex-basis の遷移が終わる前に測ると、広い途中幅で改行の欠陥を見逃す。
+    await expect.poll(() => win.locator('#sidebar').evaluate((element) => Math.round(element.getBoundingClientRect().width))).toBe(240);
+    for (const value of ['zzzz', 'plugin-b', '非常に長いキーワード'.repeat(20)]) {
+      await input.fill(value);
+      await expect(message).toHaveText(`「${value}」に一致するタスクはありません`);
+      // Range で各文字の行を測り、語句途中の改行と末尾の孤立を検出する。
+      const layout = await message.evaluate((element) => {
+        const suffixLines = new Map();
+        const box = element.getBoundingClientRect();
+        const group = element.querySelector('.task-list-empty-keyword-group');
+        const closing = group.lastChild;
+        const closingRange = document.createRange();
+        closingRange.setStart(closing, 0);
+        closingRange.setEnd(closing, 1);
+        const closingBox = closingRange.getBoundingClientRect();
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          if (group.contains(node)) continue;
+          for (let index = 0; index < node.length; index++) {
+            const range = document.createRange();
+            range.setStart(node, index);
+            range.setEnd(node, index + 1);
+            const rect = range.getBoundingClientRect();
+            const key = Math.round(rect.top);
+            suffixLines.set(key, (suffixLines.get(key) || '') + node.textContent[index]);
+          }
+        }
+        return {
+          suffixLines: [...suffixLines.values()],
+          closingVisible: closingBox.right <= box.right && closingBox.left >= box.left,
+          clipped: group.querySelector('.task-list-empty-keyword-value').scrollWidth > group.querySelector('.task-list-empty-keyword-value').clientWidth,
+        };
+      });
+      expect(layout.suffixLines.at(-1).length).toBeGreaterThan(1);
+      expect(layout.suffixLines.some((line) => line.includes('ありません'))).toBe(true);
+      expect(layout.closingVisible).toBe(true);
+      if (value.length > 100) expect(layout.clipped).toBe(true);
+      console.log(`240px keyword=${value.length > 100 ? 'long' : value} suffix-lines=${JSON.stringify(layout.suffixLines)}`);
+    }
+  });
+
+  // ─── 7: self フィルタで自分の担当が無いとき self 用の空文言を出す（旧 tasks-sidebar 相当） ───
   test('サイドバー: GitHub モードで自分に割り当てが無い場合は self 用の空文言を表示する', async () => {
     // viewer=kurudrive だが唯一のアイテムは他人（wada）担当にする。既定フィルタ（自分のみ）で 0 件。
     const widget = buildWidget();
@@ -1018,6 +1162,7 @@ test('サイドバー: 長いメニュー見出しは 200px 幅で省略し、�
     await sidebar.evaluate((element) => {
       element.style.setProperty('--vktm-sidebar-width', '200px');
     });
+    await expect.poll(() => sidebar.evaluate((element) => Math.round(element.getBoundingClientRect().width))).toBe(200);
 
     const toggle = section.locator('.sidebar-section-toggle');
     await expect(toggle).toBeVisible();

@@ -100,6 +100,9 @@
    * @param {(command:object)=>Promise<{ok:boolean,error?:string}>} deps.sendCommand
    * @param {(text:string)=>boolean} [deps.confirm]  確認ダイアログ（既定 window.confirm）
    * @param {()=>string} [deps.getFilterMode]  担当者フィルタの現在モード
+   * @param {()=>string} [deps.getKeyword]  デスクトップの一時的なキーワード
+   * @param {()=>void} [deps.clearKeyword]  キーワード解除
+   * @param {()=>void} [deps.showAllAssignees]  担当者を全員へ変更
    * @param {()=>void} [deps.requestRerender]  pending タイムアウト時などの再描画要求
    * @param {object} [deps.strings]
    * @param {object} [deps.contract]
@@ -122,6 +125,7 @@
     const sendCommand = deps.sendCommand || (async () => ({ ok: false, error: 'no-transport' }));
     const confirmFn = deps.confirm || ((text) => (typeof window !== 'undefined' ? window.confirm(text) : true));
     const getFilterMode = deps.getFilterMode || (() => 'all');
+    const getKeyword = deps.getKeyword || (() => '');
     const requestRerender = deps.requestRerender || (() => {});
     const pendingTimeoutMs = Number.isFinite(deps.pendingTimeoutMs) ? deps.pendingTimeoutMs : 30000;
     // vk-orchestrator 側の反映は 30〜55 秒かかることがある（issue #406）。1段目を過ぎても
@@ -1045,7 +1049,7 @@
       if (actions) head.appendChild(actions);
       if (head.childNodes.length) li.appendChild(head);
 
-      const visibleLinks = (item.links || []).filter((link) => link.rel !== 'queue' && isSafeExternalUrl(link.url));
+      const visibleLinks = (item.links || []).filter((link) => link.rel !== 'queue' && link.rel !== 'target' && isSafeExternalUrl(link.url));
       if (visibleLinks.length) {
         const links = el('div', 'task-item-links');
         for (const link of visibleLinks) links.appendChild(buildLink(link));
@@ -1153,6 +1157,7 @@
       const mode = filterEnabled
         ? contract.resolveAssigneeFilterMode(getFilterMode(), filterOptions)
         : 'all';
+      const keyword = getKeyword().trim();
 
       groupsEl.replaceChildren();
 
@@ -1169,7 +1174,9 @@
       // フィルタ後のカードだけで親子関係を解決する。元のグループは状態バッジに保持する。
       const visibleGroups = groups.map((group) => ({
         group,
-        items: filterEnabled ? contract.applyAssigneeFilter(group.items, mode, viewer) : (group.items || []),
+        items: (filterEnabled ? contract.applyAssigneeFilter(group.items, mode, viewer) : (group.items || []))
+          .filter((item) => !keyword || contract.matchesTaskKeyword(item, keyword)
+            || (editingTaskId === item.id && isItemDirty(item))),
       }));
       const entries = visibleGroups.flatMap(({ group, items }) => items.map((item) => ({ item, group, depth: 0 })));
       const byId = new Map(entries.map((entry) => [entry.item.id, entry]));
@@ -1223,12 +1230,50 @@
         groupsEl.appendChild(buildGroup(group, filtered));
       }
 
-      if (visibleItems === 0 && !stale) {
+      if (visibleItems === 0 && (keyword || !stale)) {
         const empty = el('div', 'task-list-empty');
-        if (totalItems === 0) emptyReason = lastWidget.emptyText || strings.empty;
+        if (keyword) {
+          emptyReason = `「${keyword}」に一致するタスクはありません`;
+          const message = el('div', 'task-list-empty-keyword');
+          const keywordGroup = el('span', 'task-list-empty-keyword-group');
+          const keywordText = el('span', 'task-list-empty-keyword-value');
+          keywordText.textContent = keyword;
+          keywordGroup.appendChild(doc.createTextNode('「'));
+          keywordGroup.appendChild(keywordText);
+          keywordGroup.appendChild(doc.createTextNode('」に'));
+          message.appendChild(keywordGroup);
+          // 文節の境界だけで折り返し、末尾の一文字や助詞を孤立させない。
+          for (const phrase of ['一致する', 'タスクは', 'ありません']) {
+            message.appendChild(doc.createElement('wbr'));
+            message.appendChild(doc.createTextNode(phrase));
+          }
+          message.title = emptyReason;
+          empty.appendChild(message);
+          const clear = el('button', 'task-list-empty-action');
+          clear.type = 'button';
+          clear.textContent = '絞り込みを解除';
+          clear.addEventListener('click', () => deps.clearKeyword && deps.clearKeyword());
+          empty.appendChild(clear);
+          if (filterEnabled && mode !== 'all') {
+            const allCount = contract.flatItems(lastWidget).filter((item) => contract.matchesTaskKeyword(item, keyword)).length;
+            if (allCount) {
+              const hint = el('div', 'task-list-empty-hint');
+              hint.textContent = '担当者を「全員」にすると ';
+              const count = el('span', 'task-list-empty-hint-count');
+              count.textContent = `${allCount} 件あります`;
+              hint.appendChild(count);
+              empty.appendChild(hint);
+              const all = el('button', 'task-list-empty-action');
+              all.type = 'button';
+              all.textContent = '全員を対象にする';
+              all.addEventListener('click', () => deps.showAllAssignees && deps.showAllAssignees());
+              empty.appendChild(all);
+            }
+          }
+        } else if (totalItems === 0) emptyReason = lastWidget.emptyText || strings.empty;
         else if (mode === 'self') emptyReason = strings.emptySelf;
         else emptyReason = strings.emptyFiltered;
-        empty.textContent = emptyReason;
+        if (!keyword) empty.textContent = emptyReason;
         groupsEl.appendChild(empty);
       }
 

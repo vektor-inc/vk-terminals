@@ -759,6 +759,27 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
     await expect(card).toHaveCount(0);
   });
 
+  test('サイドバー: IME 変換中の Escape はキーワードが空でもサイドバーを閉じない', async () => {
+    await setupWidget(win, port, widgetFile, buildWidget());
+    const input = win.locator('#task-list .task-list-keyword');
+    for (const value of ['', '変換中']) {
+      await input.focus();
+      await input.evaluate((el, text) => {
+        el.value = text;
+        el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Escape', isComposing: true, keyCode: 229, bubbles: true,
+        }));
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      }, value);
+      await win.waitForTimeout(1700);
+      await expect(win.locator('#sidebar')).toBeVisible();
+      await expect(input).toHaveValue(value);
+      await input.evaluate((el) => el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })));
+    }
+  });
+
   test('サイドバー: 全員を対象にした後は担当者プルダウンへフォーカスする', async () => {
     const widget = buildWidget();
     widget.groups[0].items[0].assignee = 'wada';

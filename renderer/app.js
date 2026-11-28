@@ -3305,7 +3305,13 @@ function createTaskListContainer() {
     renderWidget();
   });
   keywordInput.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !taskKeywordComposing && taskKeyword) {
+    if (event.key !== 'Escape') return;
+    if (event.isComposing || taskKeywordComposing) {
+      // IME の変換取り消しは妨げず、サイドバーの閉鎖処理には渡さない。
+      event.stopPropagation();
+      return;
+    }
+    if (taskKeyword) {
       event.preventDefault();
       // 入力の消去だけを行い、サイドバー全体の Escape 処理へ渡さない。
       event.stopPropagation();

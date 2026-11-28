@@ -1,6 +1,6 @@
 # Changelog
 
-- [ 機能追加 ] サイドバーのタスク一覧を番号・タイトル・リポジトリ名のキーワードで絞り込めるようにし、担当者の選択を一覧の直上へ移動（[#664](https://github.com/vektor-inc/vk-terminals/issues/664))
+- [ 機能追加 ] サイドバーのタスク一覧を番号・タイトル・リポジトリ名のキーワードで絞り込めるようにし、担当者の選択を一覧の直上へ移動（[#664](https://github.com/vektor-inc/vk-terminals/issues/664)）
 
 ## 1.110.1
 

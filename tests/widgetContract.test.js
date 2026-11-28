@@ -884,3 +884,28 @@ test('buildStartCommandLine: id / action / taskId / expected / requestedAt の 1
   assert.equal(contract.buildStartCommandLine({ action: 'set-status', taskId: '139', to: 'ready', expected: 'x' }, { id: 'a', requestedAt: 'b' }), null);
   assert.equal(contract.buildStartCommandLine({ action: 'start-task', taskId: '139' }, { id: 'a', requestedAt: 'b' }), null);
 });
+
+test('キーワード: target リンクを保持し、番号・タイトル・リポジトリを正規化して AND 検索する', () => {
+  const widget = contract.sanitizeWidget(baseRawWidget({ groups: [{ id: 'g', label: 'G', items: [{
+    id: '123', title: '#123 ＡＢＣ 修正', links: [
+      { rel: 'queue', url: 'https://github.com/meta/queue/issues/123' },
+      { rel: 'target', url: 'https://github.com/Vektor-Inc/VK-Terminals/issues/123' },
+    ],
+  }] }] }));
+  const item = widget.groups[0].items[0];
+  assert.equal(item.links[1].rel, 'target');
+  assert.equal(contract.matchesTaskKeyword(item, ''), true);
+  assert.equal(contract.matchesTaskKeyword(item, ' １２３  abc  '), true);
+  assert.equal(contract.matchesTaskKeyword(item, '#12 vektor-inc/vk-terminals'), true);
+  assert.equal(contract.matchesTaskKeyword(item, 'queue'), false);
+  assert.equal(contract.matchesTaskKeyword(item, 'abc 不一致'), false);
+});
+
+test('キーワード: 不正な target URL とリンクなしはタイトルのみ検索する', () => {
+  for (const url of ['https://evil.test/a/b/issues/12', 'https://github.com/a/b/issues/not-number', 'httpx://github.com/a/b/issues/12']) {
+    const item = { title: '#12 作業', links: [{ rel: 'target', url }] };
+    assert.equal(contract.matchesTaskKeyword(item, 'a/b'), false);
+    assert.equal(contract.matchesTaskKeyword(item, '#12'), true);
+  }
+  assert.equal(contract.matchesTaskKeyword({ title: '作業', links: [] }, 'meta/queue'), false);
+});

@@ -2246,3 +2246,25 @@ test('開始ボタン: isStartingSettledBy は、渡した一覧で開始中の�
   view.render(startableWidget({ startCommand: undefined }), START_NOW);
   assert.equal(view.hasStarting(), false);
 });
+
+test('キーワード: 担当者との AND、子だけ一致、0件の案内と target 非表示', () => {
+  const widget = sanitized([{ id: 'g', label: 'G', items: [
+    { id: '1', title: '#1 親', assignee: 'me', links: [{ rel: 'queue', url: 'https://github.com/meta/queue/issues/1' }] },
+    { id: '2', parentId: '1', title: '#2 子', assignee: 'other', links: [{ rel: 'target', url: 'https://github.com/team/repo/issues/2' }] },
+  ] }]);
+  let keyword = '子';
+  let mode = 'all';
+  const { groupsEl, view } = makeView({ getKeyword: () => keyword, getFilterMode: () => mode });
+  let info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });
+  assert.equal(info.visibleItems, 1);
+  assert.equal(groupsEl.textContent.includes('親'), false);
+  assert.equal(groupsEl.querySelectorAll((el) => el.dataset.rel === 'target').length, 0);
+  mode = 'self';
+  info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });
+  assert.equal(info.visibleItems, 0);
+  assert.match(info.emptyReason, /「子」に一致するタスクはありません/);
+  assert.match(groupsEl.textContent, /担当者を「全員」にすると 1 件あります/);
+  keyword = '親';
+  info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });
+  assert.equal(info.visibleItems, 1);
+});

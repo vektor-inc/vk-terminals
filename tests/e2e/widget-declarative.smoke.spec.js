@@ -716,6 +716,63 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
   });
 
   // ─── 7: self フィルタで自分の担当が無いとき self 用の空文言を出す（旧 tasks-sidebar 相当） ───
+  test('サイドバー: キーワード入力・変換・解除・更新時のフォーカスを保つ', async () => {
+    const widget = buildWidget();
+    widget.groups[0].items[0].links.push({ rel: 'target', url: 'https://github.com/team/repo/issues/301' });
+    await setupWidget(win, port, widgetFile, widget);
+    const section = win.locator('#task-list');
+    const input = section.getByRole('searchbox', { name: /タスクをキーワードで絞り込み/ });
+    const card = section.locator('.task-item[data-id="301"]');
+    await input.focus();
+    await input.fill('team/repo');
+    await expect(card).toBeVisible();
+    await expect(section.locator('[data-rel="target"]')).toHaveCount(0);
+    await input.fill('不一致');
+    await expect(card).toHaveCount(0);
+    await expect(section.locator('.task-list-empty')).toContainText('「不一致」に一致するタスクはありません');
+    await section.getByRole('button', { name: '絞り込みを解除' }).click();
+    await expect(input).toBeFocused();
+    await input.fill('不一致');
+    await input.press('Escape');
+    await expect(input).toHaveValue('');
+    await expect(input).toBeFocused();
+    await input.fill('team/repo');
+    await section.getByRole('button', { name: '絞り込みキーワードを消去' }).click({ force: true });
+    await expect(input).toBeFocused();
+    await input.fill('repo');
+    writeJson(widgetFile, { ...widget, updatedAt: freshDate(1000) });
+    await expect(card).toBeVisible();
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue('repo');
+    await expect(section.locator('.task-list-live')).toHaveText('1件表示');
+    await input.evaluate((el) => {
+      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      el.value = '不一致';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await expect(card).toBeVisible();
+    await input.evaluate((el) => el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })));
+    await expect(card).toHaveCount(0);
+  });
+
+  test('サイドバー: 最小幅 240px の絞り込み行に入力と担当者を収める', async () => {
+    await setupWidget(win, port, widgetFile, buildWidget());
+    await win.locator('#sidebar').evaluate((element) => element.style.setProperty('--vktm-sidebar-width', '240px'));
+    const section = win.locator('#task-list');
+    const row = section.getByRole('search');
+    await expect(row).toBeVisible();
+    await expect.poll(() => win.locator('#sidebar').evaluate((element) => Math.round(element.getBoundingClientRect().width))).toBe(240);
+    const bounds = await row.evaluate((element) => {
+      const input = element.querySelector('.task-list-keyword-box').getBoundingClientRect();
+      const select = element.querySelector('select').getBoundingClientRect();
+      const parent = element.getBoundingClientRect();
+      return { input: input.toJSON(), select: select.toJSON(), parent: parent.toJSON() };
+    });
+    expect(bounds.input.y).toBe(bounds.select.y);
+    expect(bounds.select.right).toBeLessThanOrEqual(bounds.parent.right);
+  });
+
+  // ─── 7: self フィルタで自分の担当が無いとき self 用の空文言を出す（旧 tasks-sidebar 相当） ───
   test('サイドバー: GitHub モードで自分に割り当てが無い場合は self 用の空文言を表示する', async () => {
     // viewer=kurudrive だが唯一のアイテムは他人（wada）担当にする。既定フィルタ（自分のみ）で 0 件。
     const widget = buildWidget();

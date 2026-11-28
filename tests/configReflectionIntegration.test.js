@@ -344,10 +344,16 @@ test('PCとモバイルのタスク件数は同じ件数を繰り返し読み上
     const live = {};
     Object.defineProperty(live, 'textContent', { get: () => text, set: (value) => { writes++; text = value; } });
     const filter = { options: [], replaceChildren() {}, appendChild() {} };
-    const context = vm.createContext({ taskListFilter: filter, taskListLive: live, ASSIGNEE_OPTION_FIELD_SEP: '␟', ASSIGNEE_OPTION_ITEM_SEP: '␞' });
+    const context = vm.createContext({ taskKeyword: '', taskListFilter: filter, taskListLive: live, ASSIGNEE_OPTION_FIELD_SEP: '␟', ASSIGNEE_OPTION_ITEM_SEP: '␞' });
     const start = source.indexOf('function updateWidgetFilter(');
     vm.runInContext(source.slice(start, source.indexOf('\n}', start) + 2), context);
-    const section = { querySelector: (selector) => selector.includes('assignee') ? filter : live };
+    const section = { querySelector: (selector) => {
+      if (selector.includes('assignee')) return filter;
+      if (selector.includes('filter-row')) return { hidden: false };
+      if (selector.includes('keyword-box')) return { classList: { toggle() {} } };
+      if (selector.includes('keyword-clear')) return { hidden: false };
+      return live;
+    } };
     const update = (info) => file === 'app.js' ? context.updateWidgetFilter(section, info) : context.updateWidgetFilter(info);
     update({ filterEnabled: true, filterOptions: [], visibleItems: 3 });
     update({ filterEnabled: true, filterOptions: [], visibleItems: 3 });

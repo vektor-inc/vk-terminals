@@ -970,7 +970,7 @@ function ensureCard(termId) {
   killRow.appendChild(killBtn);
   actions.appendChild(killRow);
 
-  root.appendChild(head); root.appendChild(mode); root.appendChild(showPrevious); root.appendChild(pre); root.appendChild(collapsePrevious); root.appendChild(chat); root.appendChild(unavailable); root.appendChild(fullButton); root.appendChild(actions);
+  root.appendChild(head); root.appendChild(showPrevious); root.appendChild(pre); root.appendChild(collapsePrevious); root.appendChild(mode); root.appendChild(chat); root.appendChild(unavailable); root.appendChild(fullButton); root.appendChild(actions);
   list.appendChild(root);
 
   cards[termId] = { root: root, pre: pre, mode: mode, chatButton: chatButton, terminalButton: terminalButton, chat: chat, unavailable: unavailable, fullButton: fullButton, question: question, inp: inp, showPrevious: showPrevious, collapsePrevious: collapsePrevious, name: name, cwd: cwd, dot: dot, badge: badge,

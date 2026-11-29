@@ -279,7 +279,7 @@ const exitingPtys = new Map();
 const agentGenerations = createAgentGenerationStore();
 const agentLifecycles = createAgentLifecycleStore();
 const { createBackgroundWorkStore } = require('./utils/backgroundWork');
-const { parseQuery: parseMobileChatQuery, readPage: readMobileChatPage } = require('./utils/mobileChat');
+const { parseQuery: parseMobileChatQuery, readPage: readMobileChatPage, findCodexSessionFile } = require('./utils/mobileChat');
 const backgroundSettings = new Map();
 const backgroundWork = createBackgroundWorkStore({
   getEntry: (id, generation) => agentLifecycles.getEntry(id, generation),
@@ -4003,7 +4003,7 @@ function startHttpApi() {
     });
   };
 
-  httpServer = http.createServer((req, res) => {
+  httpServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${API_PORT}`);
     const authRequired = shouldRequireAuth({
       actualHost: apiServerRuntimeStatus.actualHost,
@@ -4281,9 +4281,19 @@ function startHttpApi() {
       const generation = agentGenerations.get(query.termId);
       const owner = ptys.has(query.termId) && generation != null
         ? backgroundWork.getSession(query.termId, generation) : null;
-      const page = owner ? readMobileChatPage({ ...owner, before: query.before, after: query.after, view: query.view }) : null;
+      const codexOwner = !owner && ptys.has(query.termId) && generation != null
+        ? getLaunchAttemptLedger()?.findSessionForPane(query.termId, generation) : null;
+      let codexFile = null;
+      if (codexOwner) {
+        // 帳簿にある専用 CODEX_HOME の sessions が、制限付き列挙の許可対象か再確認する。
+        const dirs = await codexSessionDirs();
+        const expected = path.join(codexOwner.codexHome, 'sessions');
+        if (dirs.includes(expected)) codexFile = await findCodexSessionFile(codexOwner.session, [expected]);
+      }
+      const page = owner ? readMobileChatPage({ ...owner, before: query.before, after: query.after, view: query.view })
+        : codexFile ? readMobileChatPage({ session: codexOwner.session, codexFile, before: query.before, after: query.after, view: query.view }) : null;
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify(page ? { available: true, generation, session: owner.session, ...page } : { available: false }));
+      res.end(JSON.stringify(page ? { available: true, generation, session: owner ? owner.session : codexOwner.session, ...page } : { available: false }));
       return;
     }
 

@@ -232,6 +232,14 @@ for (const mode of ['node-pty', 'tmux']) {
       expect(received.binding.termId).toBe(trickyResponse.body.binding.termId);
       expect(received.binding.paneGeneration).toBe(1);
       expect(received.milestones.receiptConfirmed).toBeTruthy();
+      // @check 紐付け済みの Codex ペインだけが既存のモバイルチャット API で読める。
+      const mobileChat = await waitFor(async () => {
+        const result = await requestJson(port, 'GET', `/api/mobile-chat?termId=${received.binding.termId}&view=card`);
+        return { done: result.body.available === true, value: result.body };
+      }, 'Codex mobile chat available');
+      expect(mobileChat.session).toBe(received.binding.sessionId);
+      expect(mobileChat.messages.some((message) => message.role === 'user' && message.text === tricky.prompt)).toBe(true);
+
       expect(JSON.stringify(received)).not.toContain('日本語の行です');
       // 本文ファイルは受領後に消え、要約値だけが残る。
       expect(fs.existsSync(path.join(ledgerDir, tricky.attemptId, 'prompt.txt'))).toBe(false);

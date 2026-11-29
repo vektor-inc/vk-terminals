@@ -733,3 +733,18 @@ test('AND-657-05: ledger.json があるのに識別子が欠落・null・UUID �
   const ledger = la.createLaunchAttemptLedger({ baseDir: fresh });
   assert.equal(JSON.parse(fs.readFileSync(path.join(fresh, 'ledger.json'), 'utf8')).ledgerId, ledger.ledgerId);
 });
+
+// 自動処理の受領が確定した現世代だけ、モバイル表示へ紐付ける。
+test('Codex mobile binding is explicit and generation-scoped', (t) => {
+  const ledger = la.createLaunchAttemptLedger({ baseDir: tmpBase(t) });
+  const request = makeRequest(t);
+  const home = validCwd(t);
+  assert.equal(ledger.findSessionForPane('7', 1), null);
+  launch(ledger, request, { termId: '7', codexHome: home });
+  assert.equal(ledger.findSessionForPane('7', 1), null);
+  writeRollout(home, [meta('session-new'), responseUser(PROMPT)]);
+  ledger.refresh(request.attemptId, { paneState: alive });
+  assert.deepEqual(ledger.findSessionForPane('7', 1), { session: 'session-new', codexHome: home });
+  assert.equal(ledger.findSessionForPane('7', 2), null);
+  assert.equal(ledger.findSessionForPane('8', 1), null);
+});

@@ -787,6 +787,16 @@ function createLaunchAttemptLedger({ baseDir, now = Date.now, randomUUID = crypt
     refresh,
     waitForLaunchOutcome,
     get,
+    findSessionForPane: (termId, generation) => {
+      for (const entry of entries.values()) {
+        const record = entry.record;
+        if (record.phase === PHASES.RECEIVED && !record.tombstone && record.binding.termId === String(termId) &&
+            record.binding.paneGeneration === generation && record.binding.sessionId && record.codexHome) {
+          return { session: record.binding.sessionId, codexHome: record.codexHome };
+        }
+      }
+      return null;
+    },
     isLaunchWritten: (attemptId) => Boolean(get(attemptId)?.milestones?.launchWritten),
     isFinal: (attemptId) => { const record = get(attemptId); return Boolean(record && (record.tombstone || FINAL_PHASES.has(record.phase))); },
   };

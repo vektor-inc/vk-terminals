@@ -79,6 +79,15 @@ test('mobile chat switches, remembers mode, opens history and shows choices', as
     await expect(card.locator('.chat-messages')).toBeHidden();
     await card.locator('.card-head').click();
 
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.chatData = { available: true, truncated: true, messages: [] };
+      chatCard.status = 'running';
+      renderChatCard(chatCard.termId);
+    });
+    await expect(card.locator('.chat-messages')).toContainText('AI の最後の返答は、長い作業の記録より前にあります。全画面で読めます。');
+    await expect(card.locator('.chat-messages [role="status"]')).toHaveText('作業中…');
+
     await page.unroute('**/api/mobile-chat?*');
     await page.reload();
     await expect(page.locator('#list .card').first().locator('.chat-unavailable')).toContainText('チャット表示にできません');

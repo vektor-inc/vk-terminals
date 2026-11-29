@@ -143,10 +143,10 @@ function readPage({ session, project, before = null, after = null, view }, optio
         messages = [user >= 0 ? messages[user] : null, ai >= 0 ? messages[ai] : null].filter(Boolean);
       }
       const page = { messages, before: after === null && offset > 0 ? offset : null, end: completeEnd, version,
-        truncated: after === null && offset > 0 && (view === 'card'
+        truncated: after === null && (view === 'card' ? start > 0 : offset > 0) && (view === 'card'
           ? !messages.some(message => message.role === 'assistant' && message.text)
           : !messages.some(message => message.text)),
-        more: after !== null && completeEnd < end };
+        more: after !== null && readEnd < end };
       if (after === null) {
         if (pageCache.size >= 32) pageCache.clear();
         pageCache.set(cacheKey, page);

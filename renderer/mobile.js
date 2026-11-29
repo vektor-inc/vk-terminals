@@ -1532,7 +1532,13 @@ function renderChatCard(id) {
   var opened = !!card.chat.querySelector("details[open]");
   card.chat.replaceChildren();
   var messages = card.chatData.messages || [];
-  if (card.chatData.truncated && !messages.some(function(message) { return message.role === "assistant" && message.text; })) { card.chat.textContent = "直近の本文は長い作業記録の前にあります。全画面で読めます"; renderChatQuestion(card, card.question); return; }
+  if (card.chatData.truncated && !messages.some(function(message) { return message.role === "assistant" && message.text; })) {
+    card.chat.textContent = "AI の最後の返答は、長い作業の記録より前にあります。全画面で読めます。";
+    if (card.status === "running") {
+      var progress = document.createElement("div"); progress.textContent = "作業中…"; progress.setAttribute("role", "status"); progress.className = "chat-progress"; card.chat.appendChild(progress);
+    }
+    renderChatQuestion(card, card.question); return;
+  }
   if (!messages.length) { card.chat.textContent = "まだ会話がありません"; renderChatQuestion(card, card.question); return; }
   var lastAssistant = messages.findLastIndex(function(item) { return item.role === "assistant" && item.text; });
   var lastUser = messages.slice(0, lastAssistant < 0 ? messages.length : lastAssistant).findLastIndex(function(item) { return item.role === "user"; });
@@ -1631,6 +1637,7 @@ function appendChatFullPage(full, page) {
 }
 async function loadMoreChatAfter(full) {
   while (chatFull === full) {
+    var atBottom = full.history.scrollHeight - full.history.scrollTop - full.history.clientHeight < 40;
     var response = await fetch("/api/mobile-chat?termId=" + encodeURIComponent(full.id) + "&after=" + full.end, { cache: "no-store" });
     if (response.status === 401) { showAuthExpired(); closeChatFull(); return; }
     if (!response.ok) throw new Error("HTTP " + response.status);
@@ -1639,6 +1646,7 @@ async function loadMoreChatAfter(full) {
     // 続きのページも同じ増分描画経路へ渡す。
     appendChatFullPage(full, page);
     full.end = page.end; full.version = page.version;
+    if (atBottom) full.history.scrollTop = full.history.scrollHeight;
     full.error.textContent = "";
     if (!page.more) return;
   }

@@ -113,7 +113,25 @@ test('after reads only complete appended rows and card expands past tool-heavy t
     const delta = readPage({ session: 'new', project: 'project', after: first.end }, { homeDir });
     assert.deepEqual(delta.messages.map(message => message.text), ['追記']);
     assert.equal(delta.end, fs.statSync(file).size - '{unfinished'.length);
-    assert.deepEqual(readPage({ session: 'new', project: 'project', after: delta.end }, { homeDir }).messages, []);
+    assert.equal(delta.more, false);
+    const unfinished = readPage({ session: 'new', project: 'project', after: delta.end }, { homeDir });
+    assert.deepEqual(unfinished.messages, []);
+    assert.equal(unfinished.more, false);
+  } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
+});
+
+test('card reaches the start after tool results and keeps the user question without truncation', () => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-chat-no-body-')));
+  try {
+    const dir = path.join(homeDir, '.claude', 'projects', 'project'); fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'new.jsonl');
+    const row = (type, content) => JSON.stringify({ type, message: { content } }) + '\n';
+    for (const size of [30, 100, 500]) {
+      fs.writeFileSync(file, row('user', '質問') + Array.from({ length: size }, () => row('user', [{ type: 'tool_result', content: 'x'.repeat(1024) }])).join(''));
+      const card = readPage({ session: 'new', project: 'project', view: 'card' }, { homeDir });
+      assert.deepEqual(card.messages.map(message => message.text), ['質問']);
+      assert.equal(card.truncated, false);
+    }
   } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
 });
 

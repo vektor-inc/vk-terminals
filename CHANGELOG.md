@@ -1,6 +1,6 @@
 # Changelog
 
-- [ 機能追加 ] スマートフォン版の自動処理 Codex ペインでも会話をチャットの形で表示できるように（[#668](https://github.com/vektor-inc/vk-terminals/issues/668)）
+- [ 機能追加 ] スマートフォン版で、自動処理で起動した Codex ペインの会話もチャットの形で表示する機能を追加（手動で起動した Codex ペインは従来どおり端末表示）（[#668](https://github.com/vektor-inc/vk-terminals/issues/668)）
 
 - [ 機能追加 ] スマートフォン版の Claude Code ペインで本文をチャットの形で表示し、入力待ちの質問に選択肢ボタンで答えられる機能を追加（[#667](https://github.com/vektor-inc/vk-terminals/issues/667)）
 

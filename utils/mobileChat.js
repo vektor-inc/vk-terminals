@@ -70,9 +70,11 @@ function parseCodexLines(lines) {
       const partType = item.role === 'user' ? 'input_text' : 'output_text';
       const text = (Array.isArray(item.content) ? item.content : [])
         .filter(part => part?.type === partType && typeof part.text === 'string')
-        .map(part => part.text.trim()).filter(Boolean).join('\n\n');
-      // 起動時に Codex が付ける文脈は利用者の入力ではない。
-      if (!text || (item.role === 'user' && /^(# AGENTS\.md instructions|<environment_context>|<permissions instructions>|<developer_instructions>|# Global Codex Instructions)/.test(text))) continue;
+        .map(part => part.text.trim())
+        // 起動時に Codex が付ける文脈は部品ごとに除く。画像の前後にある本文は残す。
+        .filter(part => part && (item.role !== 'user' || !(/^(<[^>]+>|# AGENTS\.md instructions|# Global Codex Instructions)/.test(part))))
+        .join('\n\n');
+      if (!text) continue;
       const previous = messages.at(-1);
       if (item.role === 'assistant' && previous?.role === 'assistant') previous.text = [previous.text, text].filter(Boolean).join('\n\n');
       else messages.push({ role: item.role, text, tools: [] });

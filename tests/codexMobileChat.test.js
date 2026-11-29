@@ -10,6 +10,7 @@ const fixture = fs.readFileSync(path.join(__dirname, 'fixtures', 'codex-rollout-
 
 test('0.172.0 rollout adopts response_item once and hides injected context, reasoning and outputs', () => {
   assert.deepEqual(parseCodexLines(fixture.trim().split('\n')), [
+    { role: 'user', text: '画像について', tools: [] },
     { role: 'user', text: '質問です', tools: [] },
     { role: 'assistant', text: '回答です', tools: ['shell_command', 'view_image'] },
   ]);

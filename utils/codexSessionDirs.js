@@ -61,6 +61,28 @@ async function lstatRealDirectory(p) {
 }
 
 /**
+ * 帳簿の sessions パスが既知のタスク専用 CODEX_HOME に属する実フォルダか確かめる。
+ * @param {string} dataDir
+ * @param {string} dir
+ * @returns {Promise<boolean>}
+ */
+async function isTaskCodexSessionsDir(dataDir, dir) {
+  if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir) || typeof dir !== 'string' || !path.isAbsolute(dir)) return false;
+  let dataRoot;
+  try { dataRoot = await fsp.realpath(dataDir); } catch (_e) { return false; }
+  const relative = path.relative(path.join(dataRoot, POLICY_DIR_NAME), dir).split(path.sep);
+  if (relative.length !== 3 || !Object.prototype.hasOwnProperty.call(CODEX_TASK_POLICY_PRESETS, relative[0]) ||
+      !LAUNCH_HOME_NAME_PATTERN.test(relative[1]) || relative[2] !== SESSIONS_DIR_NAME) return false;
+  // 各階層を実フォルダに限定し、途中に後から置かれたリンクも拒否する。
+  let current = path.join(dataRoot, POLICY_DIR_NAME);
+  for (const part of relative) {
+    if (!(await lstatRealDirectory(current))) return false;
+    current = path.join(current, part);
+  }
+  return Boolean(await lstatRealDirectory(current)) && await isCanonicalPath(dir);
+}
+
+/**
  * タスク専用 CODEX_HOME の sessions フォルダを、起動フォルダの更新時刻が新しい順に返す。
  * 対象は <dataDir>/codex-task-policy/<既知の preset>/<起動名>/sessions と、同じ起動フォルダ内の member/sessions。
  * @param {string} dataDir VK Terminals のデータフォルダ（~/.vk-terminals）
@@ -220,6 +242,7 @@ function createCodexSessionDirsResolver(options = {}) {
 
 module.exports = {
   resolvePersonalCodexHome,
+  isTaskCodexSessionsDir,
   listTaskCodexSessionDirs,
   dedupeExistingDirs,
   listCodexSessionDirs,

@@ -987,14 +987,16 @@ button.k.kill.is-locked:active { background: #6b3f3f; border-color: #7c4a4a; }
 .chat-question button { display: block; width: 100%; text-align: left; margin-top: 8px; }
 .chat-full-button { margin: 8px 12px; }
 .card.chat-active pre.lines, .card.chat-active .show-previous, .card.chat-active .nl-toggle { display: none; }
-button.k.kill { background: transparent; color: #d98080; border-color: #a45050; }
+button.k.kill { background: transparent; color: #d98080; border-color: #b45e5e; }
 .chat-full { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto auto auto; padding-bottom: env(safe-area-inset-bottom); }
 .chat-full-head { background: var(--bg); display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; }
 .chat-history { overflow-y: auto; min-height: 0; padding: 0 12px; }
 .chat-full .chat-message { margin: 12px 0; }
 .chat-full-bottom { background: var(--card); padding: 10px 12px; display: grid; gap: 8px; }
-.chat-full-bottom .chat-question { max-height: 30vh; overflow: auto; }
+.chat-full-bottom .chat-question > div { max-height: 15vh; overflow-y: auto; }
 .chat-full-bottom .sendrow input { min-width: 0; font-size: 16px; }
+/* 全画面ボタンの共通指定より優先し、カードと同じ送信の強調を保つ。 */
+.chat-full .sendrow button { border: none; background: var(--accent); color: #fff; padding: 9px 14px; }
 .chat-more { margin: 4px 12px; }
 .chat-latest { justify-self: center; margin: 4px; }
 .chat-text .chat-wide { overflow-x: auto; white-space: pre; max-width: 100%; }

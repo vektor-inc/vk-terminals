@@ -50,6 +50,29 @@ test('mobile chat switches, remembers mode, opens history and shows choices', as
     await page.locator('#list .card').first().getByRole('button', { name: '全画面で読む' }).click();
     await expect(page.getByRole('button', { name: '閉じる' })).toBeVisible();
     await expect(page.locator('.chat-full .chat-text').last()).toHaveText('回答', { timeout: 10000 });
+    // 4択は質問欄をスクロールせず押せて、送信の強調はカードと揃う。
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.waiting = true;
+      chatCard.lastLines = 'どちらにしますか？\n❯ 1. はい\n  2. はい（今後は確認しない）\n  3. いいえ\n  4. 後で';
+      renderChatQuestion(chatCard, document.querySelector('.chat-full .chat-question'));
+    });
+    const fullQuestion = page.locator('.chat-full .chat-question');
+    await expect(fullQuestion.locator('button')).toHaveCount(4);
+    const choiceLayout = await fullQuestion.evaluate(node => ({
+      lastChoiceBottom: node.querySelector('button:last-child').getBoundingClientRect().bottom,
+      questionBottom: node.getBoundingClientRect().bottom,
+      viewportHeight: window.innerHeight,
+      scrollHeight: node.scrollHeight,
+      clientHeight: node.clientHeight,
+    }));
+    expect(choiceLayout.scrollHeight).toBe(choiceLayout.clientHeight);
+    expect(choiceLayout.lastChoiceBottom).toBeLessThanOrEqual(choiceLayout.questionBottom);
+    expect(choiceLayout.lastChoiceBottom).toBeLessThan(choiceLayout.viewportHeight);
+    const cardSend = await card.locator('.sendrow button').evaluate(node => getComputedStyle(node).backgroundColor);
+    const fullSend = await page.locator('.chat-full .sendrow button').evaluate(node => getComputedStyle(node).backgroundColor);
+    expect(fullSend).toBe(cardSend);
     expect(fullRequests).toBeGreaterThanOrEqual(2);
     await page.locator('.chat-history').evaluate(node => { node.scrollTop = 0; });
     const anchorBefore = await page.locator('.chat-full .chat-text').first().evaluate(node => node.getBoundingClientRect().top);

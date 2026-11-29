@@ -70,6 +70,16 @@ test('mobile chat switches, remembers mode, opens history and shows choices', as
     expect(choiceLayout.scrollHeight).toBe(choiceLayout.clientHeight);
     expect(choiceLayout.lastChoiceBottom).toBeLessThanOrEqual(choiceLayout.questionBottom);
     expect(choiceLayout.lastChoiceBottom).toBeLessThan(choiceLayout.viewportHeight);
+    // iPhone SE 相当の低い縦画面でも、履歴に余地があれば最後の選択肢まで見せる。
+    await page.setViewportSize({ width: 375, height: 553 });
+    const shortLayout = await fullQuestion.evaluate(node => ({
+      lastChoiceBottom: node.querySelector('button:last-child').getBoundingClientRect().bottom,
+      questionBottom: node.getBoundingClientRect().bottom,
+      sendBottom: document.querySelector('.chat-full .sendrow').getBoundingClientRect().bottom,
+      viewportHeight: window.innerHeight,
+    }));
+    expect(shortLayout.lastChoiceBottom).toBeLessThanOrEqual(shortLayout.questionBottom);
+    expect(shortLayout.sendBottom).toBeLessThanOrEqual(shortLayout.viewportHeight);
     // 横向きの短い画面でも、選択肢が送信欄を画面外へ押し出さない。
     await page.setViewportSize({ width: 844, height: 390 });
     const sendBottom = await page.locator('.chat-full .sendrow').evaluate(node => node.getBoundingClientRect().bottom);

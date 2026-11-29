@@ -135,3 +135,47 @@ test('oversized row is skipped while the cursor keeps moving', () => {
     assert.deepEqual(found.filter(text => text !== 'x'.repeat(9 * 1024 * 1024)).sort(), ['first', 'last']);
   } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
 });
+
+test('card and latest page report when long work records hide the last body', () => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-chat-tail-')));
+  try {
+    const dir = path.join(homeDir, '.claude', 'projects', 'project'); fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'new.jsonl');
+    const row = (type, content) => JSON.stringify({ type, message: { content } }) + '\n';
+    for (const size of [1100 * 1024, 1500 * 1024]) {
+      fs.writeFileSync(file, row('user', '質問') + row('assistant', '回答') + Array.from({ length: Math.ceil(size / 1024) }, () => row('user', [{ type: 'tool_result', content: 'x'.repeat(1024) }])).join(''));
+      const card = readPage({ session: 'new', project: 'project', view: 'card' }, { homeDir });
+      const latest = readPage({ session: 'new', project: 'project' }, { homeDir });
+      assert.deepEqual(card.messages, []);
+      assert.equal(card.truncated, true);
+      assert.ok(latest.before);
+      assert.equal(latest.truncated, true);
+    }
+    fs.writeFileSync(file, row('user', '質問') + row('assistant', '回答') + row('user', [{ type: 'tool_result', content: 'x'.repeat(1200 * 1024) }]));
+    const longLine = readPage({ session: 'new', project: 'project', view: 'card' }, { homeDir });
+    assert.deepEqual(longLine.messages.map(message => message.text), ['質問', '回答']);
+  } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
+});
+
+test('after pages stop at the read bound and resume without losing rows', () => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-chat-delta-')));
+  try {
+    const dir = path.join(homeDir, '.claude', 'projects', 'project'); fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'new.jsonl');
+    const expected = Array.from({ length: 3000 }, (_, i) => `${i}:${'x'.repeat(500)}`);
+    expected.splice(2200, 0, `long:${'x'.repeat(1200 * 1024)}`);
+    const row = text => JSON.stringify({ type: 'user', message: { content: text } }) + '\n';
+    fs.writeFileSync(file, expected.map(row).join(''));
+    let after = 0; const actual = []; let pages = 0;
+    do {
+      const page = readPage({ session: 'new', project: 'project', after }, { homeDir });
+      assert.ok(page.end > after);
+      assert.ok(page.end - after <= 8 * 1024 * 1024);
+      actual.push(...page.messages.map(message => message.text));
+      after = page.end;
+      if (!page.more) break;
+      assert.ok(++pages < 10);
+    } while (true);
+    assert.deepEqual(actual, expected);
+  } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
+});

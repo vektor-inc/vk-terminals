@@ -72,9 +72,10 @@ function readPage({ session, project, before = null, after = null, view }, optio
       const end = before === null ? stat.size : Math.min(before, stat.size);
       const version = `${stat.size}:${stat.mtimeMs}`;
       const cacheKey = `${filename}:${version}:${end}:${after}:${view || ''}`;
-      if (pageCache.has(cacheKey)) return pageCache.get(cacheKey);
+      if (after === null && pageCache.has(cacheKey)) return pageCache.get(cacheKey);
       let start = after === null ? Math.max(0, end - (view === 'card' ? 64 * 1024 : MAX_BYTES)) : after;
-      let buffer = Buffer.alloc(end - start);
+      let readEnd = after === null ? end : Math.min(end, start + MAX_BYTES);
+      let buffer = Buffer.alloc(readEnd - start);
       io.readSync(fd, buffer, 0, buffer.length, start);
       if (after === null) {
         // 1 MiB 超の行は窓を広げる。末尾だけが改行でも行の途中として扱う。
@@ -85,16 +86,41 @@ function readPage({ session, project, before = null, after = null, view }, optio
           buffer = Buffer.concat([prefix, buffer]);
           start = next;
         }
+      } else if (readEnd < end) {
+        // 行の途中では返さず、最大 8 MiB まで次の改行を探す。
+        while (buffer.lastIndexOf(0x0a) < 0 && readEnd < end && readEnd - start < MAX_SCAN_BYTES) {
+          const next = Math.min(end, readEnd + MAX_BYTES);
+          const suffix = Buffer.alloc(next - readEnd);
+          io.readSync(fd, suffix, 0, suffix.length, readEnd);
+          buffer = Buffer.concat([buffer, suffix]);
+          readEnd = next;
+        }
       }
       let offset = start;
       if (after === null && start > 0) {
         const first = buffer.indexOf(0x0a);
-        if (first < 0) return { messages: [], before: start, end, version };
+        if (first < 0) return { messages: [], before: start, end, version, truncated: true, more: false };
         offset = start + first + 1;
-        if (offset >= end) return { messages: [], before: start, end, version };
+        if (offset >= end) return { messages: [], before: start, end, version, truncated: true, more: false };
         buffer = buffer.subarray(first + 1);
       }
-      if (end === stat.size) {
+      if (after !== null && start > 0) {
+        const preceding = Buffer.alloc(1);
+        io.readSync(fd, preceding, 0, 1, start - 1);
+        if (preceding[0] !== 0x0a) {
+          const first = buffer.indexOf(0x0a);
+          if (first < 0) return { messages: [], before: null, end: readEnd, version, more: readEnd < end };
+          offset = start + first + 1;
+          buffer = buffer.subarray(first + 1);
+        }
+      }
+      if (after !== null) {
+        const last = buffer.lastIndexOf(0x0a);
+        if (last < 0 && readEnd < end && readEnd - start >= MAX_SCAN_BYTES) {
+          return { messages: [], before: null, end: readEnd, version, more: true };
+        }
+        buffer = buffer.subarray(0, last + 1);
+      } else if (end === stat.size) {
         const last = buffer.lastIndexOf(0x0a);
         buffer = buffer.subarray(0, last + 1);
       }
@@ -116,9 +142,15 @@ function readPage({ session, project, before = null, after = null, view }, optio
         const user = messages.slice(0, ai < 0 ? messages.length : ai).findLastIndex(message => message.role === 'user');
         messages = [user >= 0 ? messages[user] : null, ai >= 0 ? messages[ai] : null].filter(Boolean);
       }
-      const page = { messages, before: after === null && offset > 0 ? offset : null, end: completeEnd, version };
-      if (pageCache.size >= 32) pageCache.clear();
-      pageCache.set(cacheKey, page);
+      const page = { messages, before: after === null && offset > 0 ? offset : null, end: completeEnd, version,
+        truncated: after === null && offset > 0 && (view === 'card'
+          ? !messages.some(message => message.role === 'assistant' && message.text)
+          : !messages.some(message => message.text)),
+        more: after !== null && completeEnd < end };
+      if (after === null) {
+        if (pageCache.size >= 32) pageCache.clear();
+        pageCache.set(cacheKey, page);
+      }
       return page;
     } finally { io.closeSync(fd); }
   } catch (_) { return null; }

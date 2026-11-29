@@ -80,11 +80,44 @@ test('mobile chat switches, remembers mode, opens history and shows choices', as
     }));
     expect(shortLayout.lastChoiceBottom).toBeLessThanOrEqual(shortLayout.questionBottom);
     expect(shortLayout.sendBottom).toBeLessThanOrEqual(shortLayout.viewportHeight);
+    // 581px の境界でも、履歴を遡って「最新へ」が出たまま4択を表示する。
+    await page.setViewportSize({ width: 360, height: 581 });
+    await page.locator('.chat-full .chat-history').evaluate(node => { node.scrollTop = 0; });
+    await expect(page.locator('.chat-full .chat-latest')).toBeVisible();
+    const boundaryLayout = await fullQuestion.evaluate(node => ({
+      lastChoiceBottom: node.querySelector('button:last-child').getBoundingClientRect().bottom,
+      questionBottom: node.getBoundingClientRect().bottom,
+    }));
+    expect(boundaryLayout.lastChoiceBottom).toBeLessThanOrEqual(boundaryLayout.questionBottom);
     // 横向きの短い画面でも、選択肢が送信欄を画面外へ押し出さない。
     await page.setViewportSize({ width: 844, height: 390 });
+    const landscapeLayout = await fullQuestion.evaluate(node => ({
+      firstChoiceBottom: node.querySelector('button').getBoundingClientRect().bottom,
+      questionBottom: node.getBoundingClientRect().bottom,
+    }));
+    expect(landscapeLayout.firstChoiceBottom).toBeLessThanOrEqual(landscapeLayout.questionBottom);
     const sendBottom = await page.locator('.chat-full .sendrow').evaluate(node => node.getBoundingClientRect().bottom);
     expect(sendBottom).toBeLessThanOrEqual(await page.evaluate(() => window.innerHeight));
     await page.setViewportSize({ width: 390, height: 844 });
+    // 最下部を読んでいるときの質問更新は、履歴の最下部への追従を保つ。
+    await page.locator('.chat-full .chat-history').evaluate(node => {
+      node.style.overflowAnchor = 'none';
+      node.scrollTop = node.scrollHeight;
+    });
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.waiting = false;
+      chatCard.lastLines = '';
+      updateChatFull(chatCard, chatCard.chatData);
+    });
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.waiting = true;
+      chatCard.lastLines = 'どちらにしますか？\n❯ 1. はい\n  2. はい（今後は確認しない）\n  3. いいえ（理由を入力する）\n  4. 中止する';
+      updateChatFull(chatCard, chatCard.chatData);
+    });
+    const bottomGap = await page.locator('.chat-full .chat-history').evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight);
+    expect(bottomGap).toBeLessThan(40);
     // 選択肢のない質問文には15vh制限を掛けない。
     await page.evaluate(() => {
       const chatCard = Object.values(cards)[0];

@@ -1590,7 +1590,13 @@ function updateChatFull(card, data) {
     loadChatFullLatest(full); return;
   }
   var questionKey = JSON.stringify([card.waiting, card.lastLines]);
-  if (full.questionKey !== questionKey) { full.questionKey = questionKey; renderChatQuestion(card, full.question); }
+  if (full.questionKey !== questionKey) {
+    var atBottom = full.history.scrollHeight - full.history.scrollTop - full.history.clientHeight < 40;
+    full.questionKey = questionKey;
+    renderChatQuestion(card, full.question);
+    if (atBottom) full.history.scrollTop = full.history.scrollHeight;
+    full.latest.hidden = full.history.scrollHeight - full.history.scrollTop - full.history.clientHeight < 40;
+  }
   if (full.loadingLatest) return;
   if (full.end == null) { loadChatFullLatest(full); return; }
   if (full.version === data.version) return;

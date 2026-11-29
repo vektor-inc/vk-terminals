@@ -1593,9 +1593,9 @@ function checkWaiting(paneId) {
       // 縮み、意味のない値になる。点灯の瞬間にスナップショットする必要がある。
       t.localWaitingOnset = { at: now, lastOutputTime: t.lastOutputTime };
     }
-    // NOTE: 解除時に lastLines は捨てない。解除が起きるのは matches === false のとき
-    // だけなので、バッファには入力待ちと判定される文言が残っていない。捨てると直後の
-    // 判定材料まで失うだけで、再点灯の抑止にもならないため保持する
+    // NOTE: 解除時に表示用 lastLines と判定用 waitingLines は捨てない。解除が起きるのは
+    // matches === false のときだけなので、判定用バッファには入力待ちと判定される文言が
+    // 残っていない。捨てると直後の判定材料まで失うため保持する
     // （ユーザー入力による解除は文脈ごと変わるため、markPaneInput では従来どおり捨てる）。
     // 出力が流れている最中の解除では recentOutput が真になるので、idle を経由せず
     // そのまま 'running' へ遷移する（deriveStatus 参照）。

@@ -792,7 +792,7 @@ const CLAUDE_CODE_FOOTER_PATTERN = /\?\s*for\s+shortcuts|shift\+tab\s+to\s+cycle
 // 削ってから判定していたが、`+` の末尾アンカー付き量指定子は入力次第で二次の
 // バックトラッキングを起こし、実測で 5 万文字の入力に 1.5 秒かかった。
 // `translateToString(true)` は末尾空白を落とすため通常は到達しないが、
-// この関数自体は export された汎用の純粋関数であり、将来 lastLines（最大 8000 字）
+// この関数自体は export された汎用の純粋関数であり、判定用 waitingLines（最大 8000 字）
 // のような長い文字列を渡されても安全なように、末尾の空白・CR ごと省略記号にまとめて
 // 一度でマッチさせる形に変更した（実測 1.5s → 0.035ms）。
 function isTruncatedLine(line) {

@@ -109,6 +109,11 @@ test('mobile preview: CLI ステータス行のみ除き、本文は保持する
   assert.equal(sanitizeMobilePreviewText(input), '本文\n2 agents are reviewing\nbypass permissions on の説明');
 });
 
+test('mobile preview: プロンプトと引用の agents 本文行を保持する', () => {
+  const input = '> 3 agents を並列で動かして\n› 2 agents are running\n> 引用の文\nok';
+  assert.equal(sanitizeMobilePreviewText(input), input);
+});
+
 test('mobile preview: 4000 文字を超える本文も末尾 16000 文字に残る', () => {
   const input = '開始行\n' + '文章です。'.repeat(1600);
   const preview = tailString(sanitizeMobilePreviewText(input), 16000);

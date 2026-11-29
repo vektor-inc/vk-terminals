@@ -1,9 +1,9 @@
 # Changelog
 
+## 1.112.0
+
 - [ 機能追加 ] スマートフォン版で、自動処理で起動した Codex ペインの会話もチャットの形で表示する機能を追加（手動で起動した Codex ペインは従来どおり端末表示）（[#668](https://github.com/vektor-inc/vk-terminals/issues/668)）
-
 - [ 機能追加 ] スマートフォン版の Claude Code ペインで本文をチャットの形で表示し、入力待ちの質問に選択肢ボタンで答えられる機能を追加（[#667](https://github.com/vektor-inc/vk-terminals/issues/667)）
-
 - [ 不具合修正 ] スマートフォン版の AI ペインで日本語の表示がずれ、履歴や本文が読みにくい問題を修正。古い出力を表示・折り畳みできるように変更（[#666](https://github.com/vektor-inc/vk-terminals/issues/666)）
 - [ 開発環境 ] Codex 手順の操作一覧を確かめる補助テストが、vk-agents v0.48.12 の手順書の行の移動に追随しておらず失敗する問題を修正
 

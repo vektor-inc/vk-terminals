@@ -1,0 +1,15 @@
+{"type":"session_meta","payload":{"id":"synthetic-session-001","cli_version":"0.172.0","cwd":"/synthetic/project"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\nSynthetic rules"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\nSynthetic environment\n</environment_context>"}]}}
+{"type":"event_msg","payload":{"type":"user_message","message":"質問です"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<skill>\nSynthetic skill"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<turn_aborted>"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\nSynthetic rules"},{"type":"input_text","text":"<environment_context>\nSynthetic environment"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<input_image>synthetic image</input_image>"},{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"input_text","text":"画像について"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"質問です"}]}}
+{"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"hidden thought"}]}}
+{"type":"response_item","payload":{"type":"function_call","name":"shell_command","arguments":"secret arguments"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"view_image","input":"secret input"}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"secret output"}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"回答です"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"回答です"}]}}

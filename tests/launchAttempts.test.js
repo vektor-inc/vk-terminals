@@ -733,3 +733,47 @@ test('AND-657-05: ledger.json があるのに識別子が欠落・null・UUID �
   const ledger = la.createLaunchAttemptLedger({ baseDir: fresh });
   assert.equal(JSON.parse(fs.readFileSync(path.join(fresh, 'ledger.json'), 'utf8')).ledgerId, ledger.ledgerId);
 });
+
+// 自動処理の受領が確定した現世代だけ、モバイル表示へ紐付ける。
+test('Codex mobile binding is explicit and generation-scoped', (t) => {
+  const ledger = la.createLaunchAttemptLedger({ baseDir: tmpBase(t) });
+  const request = makeRequest(t);
+  const home = validCwd(t);
+  assert.equal(ledger.findSessionForPane('7', 1), null);
+  launch(ledger, request, { termId: '7', codexHome: home });
+  assert.equal(ledger.findSessionForPane('7', 1), null);
+  writeRollout(home, [meta('session-new'), responseUser(PROMPT)]);
+  ledger.refresh(request.attemptId, { paneState: alive });
+  assert.deepEqual(ledger.findSessionForPane('7', 1), { session: 'session-new', codexHome: home });
+  assert.equal(ledger.findSessionForPane('7', 2), null);
+  assert.equal(ledger.findSessionForPane('8', 1), null);
+});
+
+test('Codex mobile binding does not reuse a received record after ledger reload', (t) => {
+  const baseDir = tmpBase(t);
+  const ledger = la.createLaunchAttemptLedger({ baseDir });
+  const request = makeRequest(t);
+  const home = validCwd(t);
+  launch(ledger, request, { termId: '7', codexHome: home });
+  writeRollout(home, [meta('session-old'), responseUser(PROMPT)]);
+  ledger.refresh(request.attemptId, { paneState: alive });
+  assert.ok(ledger.findSessionForPane('7', 1));
+  assert.equal(la.createLaunchAttemptLedger({ baseDir }).findSessionForPane('7', 1), null);
+});
+
+test('Codex mobile binding selects the latest receipt for the same pane generation', (t) => {
+  const timer = clock();
+  const ledger = la.createLaunchAttemptLedger({ baseDir: tmpBase(t), now: timer.now });
+  const homeA = validCwd(t);
+  const homeB = validCwd(t);
+  const first = makeRequest(t);
+  launch(ledger, first, { termId: '7', codexHome: homeA });
+  writeRollout(homeA, [meta('session-first'), responseUser(PROMPT)]);
+  ledger.refresh(first.attemptId, { paneState: alive });
+  timer.advance(1000);
+  const second = makeRequest(t);
+  launch(ledger, second, { termId: '7', codexHome: homeB });
+  writeRollout(homeB, [meta('session-second'), responseUser(PROMPT)]);
+  ledger.refresh(second.attemptId, { paneState: alive });
+  assert.deepEqual(ledger.findSessionForPane('7', 1), { session: 'session-second', codexHome: homeB });
+});

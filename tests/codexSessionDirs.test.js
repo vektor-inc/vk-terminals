@@ -11,6 +11,7 @@ const path = require('node:path');
 
 const {
   listTaskCodexSessionDirs,
+  isTaskCodexSessionsDir,
   listCodexSessionDirs,
   dedupeExistingDirs,
   createCodexSessionDirsResolver,
@@ -76,6 +77,7 @@ function taskHome(dataDir, n) {
   return path.join(dataDir, 'codex-task-policy', PRESET, launchName(n));
 }
 
+
 function withTmp(fn) {
   return async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-codex-dirs-')));
@@ -90,6 +92,23 @@ function withTmp(fn) {
     }
   };
 }
+
+test('task sessions authorization checks shape and real directories without list limits', withTmp(async ({ dataDir }) => {
+  const sessions = path.join(taskHome(dataDir, 1), 'sessions');
+  fs.mkdirSync(sessions, { recursive: true });
+  assert.equal(await isTaskCodexSessionsDir(dataDir, sessions), true);
+  const otherPreset = path.join(dataDir, 'codex-task-policy', 'unknown', launchName(1), 'sessions');
+  fs.mkdirSync(otherPreset, { recursive: true });
+  assert.equal(await isTaskCodexSessionsDir(dataDir, otherPreset), false);
+  const badName = path.join(dataDir, 'codex-task-policy', PRESET, 'wrong-name', 'sessions');
+  fs.mkdirSync(badName, { recursive: true });
+  assert.equal(await isTaskCodexSessionsDir(dataDir, badName), false);
+  const linked = path.join(taskHome(dataDir, 2), 'sessions');
+  fs.mkdirSync(path.dirname(linked), { recursive: true });
+  fs.symlinkSync(sessions, linked);
+  assert.equal(await isTaskCodexSessionsDir(dataDir, linked), false);
+}));
+
 
 function resolverFor(personalHome, dataDir, extra = {}) {
   return createCodexSessionDirsResolver({ getPersonalCodexHome: () => personalHome, dataDir, ttlMs: 0, ...extra });

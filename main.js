@@ -108,7 +108,7 @@ const { createUsageTracker, createTtlMemo } = require('./usageTracker');
 const { createOauthUsageProvider } = require('./oauthUsage');
 const { createCodexUsageProvider } = require('./codexUsage');
 const { createCodexUsageTracker } = require('./codexUsageTracker');
-const { createCodexSessionDirsResolver, resolvePersonalCodexHome } = require('./utils/codexSessionDirs');
+const { createCodexSessionDirsResolver, resolvePersonalCodexHome, isTaskCodexSessionsDir } = require('./utils/codexSessionDirs');
 // GUI(Electron) の GPU 起動モード。WSL 2 以前の WSLg 等の Linux では Chromium の GPU 初期化が
 // 失敗して起動時にエラーが多発するため、既定で GPU を無効化する（macOS・WSL 3 以降は GPU を使う）。モードは
 // VK_TERMINALS_GPU（環境変数）または config.json の gpu で off/default を
@@ -279,7 +279,7 @@ const exitingPtys = new Map();
 const agentGenerations = createAgentGenerationStore();
 const agentLifecycles = createAgentLifecycleStore();
 const { createBackgroundWorkStore } = require('./utils/backgroundWork');
-const { parseQuery: parseMobileChatQuery, readPage: readMobileChatPage } = require('./utils/mobileChat');
+const { parseQuery: parseMobileChatQuery, readPage: readMobileChatPage, findCodexSessionFile } = require('./utils/mobileChat');
 const backgroundSettings = new Map();
 const backgroundWork = createBackgroundWorkStore({
   getEntry: (id, generation) => agentLifecycles.getEntry(id, generation),
@@ -4003,7 +4003,7 @@ function startHttpApi() {
     });
   };
 
-  httpServer = http.createServer((req, res) => {
+  httpServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${API_PORT}`);
     const authRequired = shouldRequireAuth({
       actualHost: apiServerRuntimeStatus.actualHost,
@@ -4270,7 +4270,7 @@ function startHttpApi() {
       return;
     }
 
-    // フックで紐付いた現世代だけを読む。クライアントのパス指定は受け取らない。
+    // フックまたは起動帳簿で紐付いた現世代だけを読む。クライアントのパス指定は受け取らない。
     if (req.method === 'GET' && url.pathname === '/api/mobile-chat') {
       const query = parseMobileChatQuery(url.searchParams);
       if (!query) {
@@ -4281,9 +4281,20 @@ function startHttpApi() {
       const generation = agentGenerations.get(query.termId);
       const owner = ptys.has(query.termId) && generation != null
         ? backgroundWork.getSession(query.termId, generation) : null;
-      const page = owner ? readMobileChatPage({ ...owner, before: query.before, after: query.after, view: query.view }) : null;
+      const codexOwner = !owner && ptys.has(query.termId) && generation != null
+        ? getLaunchAttemptLedger()?.findSessionForPane(query.termId, generation) : null;
+      let codexFile = null;
+      if (codexOwner) {
+        // 帳簿にある専用 CODEX_HOME の sessions の形と実体を確認する。
+        const expected = path.join(codexOwner.codexHome, 'sessions');
+        try {
+          if (await isTaskCodexSessionsDir(DATA_DIR, expected)) codexFile = await findCodexSessionFile(codexOwner.session, [expected]);
+        } catch (_e) { codexFile = null; }
+      }
+      const page = owner ? readMobileChatPage({ ...owner, before: query.before, after: query.after, view: query.view })
+        : codexFile ? readMobileChatPage({ session: codexOwner.session, codexFile, before: query.before, after: query.after, view: query.view }) : null;
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify(page ? { available: true, generation, session: owner.session, ...page } : { available: false }));
+      res.end(JSON.stringify(page ? { available: true, generation, session: owner ? owner.session : codexOwner.session, ...page } : { available: false }));
       return;
     }
 

@@ -22,7 +22,7 @@
 //   alternative: 代替になりうる固定入口の操作（無ければ null）
 
 // 写した時点の vk-agents のコミット（手元の clone の HEAD）。
-const SNAPSHOT_VK_AGENTS_COMMIT = '9eb63bb3439778ebf2f9298253ee3f749c745985';
+const SNAPSHOT_VK_AGENTS_COMMIT = '7c42897c6d193fccdffe6c192070c4c06131e0f4';
 
 const SHA_A = 'abc1234def5678abc1234def5678abc1234def56';
 const SHA_B = '0123456789abcdef0123456789abcdef01234567';
@@ -67,12 +67,12 @@ const requiredOperations = [
   { procedureOperation: 'run-member-agent.sh --engine codex', source: 'codex/vk-kore/step-1-2.md:14', argv: ['member', 'status', MEMBER_RUN_ID], expected: { operation: 'member-status' }, explicitRepo: false },
 
   // ── レビュー完了マーカー・CI ──
-  { procedureOperation: 'gh-read.sh pr-checks', source: 'codex/vk-kore/step-9-markers.md:86', argv: ['gh', 'pr', 'checks', '529', '--json', 'name,bucket'], expected: { bin: 'gh', args: ['pr', 'checks', '529', '--json', 'name,bucket'] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh label-exists', source: 'codex/vk-kore/step-9-markers.md:113', argv: ['gh', 'label', 'exists', REVIEW_LABEL], expected: { operation: 'label-exists' }, explicitRepo: true },
-  { procedureOperation: 'gh-write.sh label-create', source: 'codex/vk-kore/step-9-markers.md:119', argv: ['gh', 'label', 'create', REVIEW_LABEL], expected: { operation: 'label-create' }, explicitRepo: true },
-  { procedureOperation: 'gh-write.sh label-add', source: 'codex/vk-kore/step-9-markers.md:125', argv: ['gh', 'pr', 'add-label', '529', REVIEW_LABEL], expected: { operation: 'pr-add-label' }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh issue-has-label', source: 'codex/vk-kore/step-9-markers.md:131', argv: ['gh', 'pr', 'has-label', '529', REVIEW_LABEL], expected: { operation: 'pr-has-label' }, explicitRepo: true },
-  { procedureOperation: 'gh-write.sh pr-comment', source: 'codex/vk-kore/step-9-markers.md:153', argv: ['gh', 'pr', 'comment', '529', '--body-file', 'marker.md'], expected: { bin: 'gh', args: ['pr', 'comment', '529'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh pr-checks', source: 'codex/vk-kore/step-9-markers.md:88', argv: ['gh', 'pr', 'checks', '529', '--json', 'name,bucket'], expected: { bin: 'gh', args: ['pr', 'checks', '529', '--json', 'name,bucket'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh label-exists', source: 'codex/vk-kore/step-9-markers.md:115', argv: ['gh', 'label', 'exists', REVIEW_LABEL], expected: { operation: 'label-exists' }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh label-create', source: 'codex/vk-kore/step-9-markers.md:121', argv: ['gh', 'label', 'create', REVIEW_LABEL], expected: { operation: 'label-create' }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh label-add', source: 'codex/vk-kore/step-9-markers.md:127', argv: ['gh', 'pr', 'add-label', '529', REVIEW_LABEL], expected: { operation: 'pr-add-label' }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh issue-has-label', source: 'codex/vk-kore/step-9-markers.md:133', argv: ['gh', 'pr', 'has-label', '529', REVIEW_LABEL], expected: { operation: 'pr-has-label' }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh pr-comment', source: 'codex/vk-kore/step-9-markers.md:155', argv: ['gh', 'pr', 'comment', '529', '--body-file', 'marker.md'], expected: { bin: 'gh', args: ['pr', 'comment', '529'] }, explicitRepo: true },
 
   // ── マージ・完了処理 ──
   { procedureOperation: 'gh-read.sh pr-view', sourceNeedle: 'headRefName', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:7', argv: ['gh', 'pr', 'view', '529', '--json', 'headRefName'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'headRefName'] }, explicitRepo: true },
@@ -80,7 +80,7 @@ const requiredOperations = [
   { procedureOperation: 'gh-read.sh pr-view', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:11', argv: ['gh', 'pr', 'view', '529', '--json', 'state'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'state'] }, explicitRepo: true },
   { procedureOperation: 'gh-write.sh label-remove', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:12', argv: ['gh', 'issue', 'edit', '523', '--remove-label', 'working'], expected: { operation: 'issue-remove-label' }, explicitRepo: false },
   { procedureOperation: 'gh issue close', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:12', argv: ['gh', 'issue', 'close', '523'], expected: { operation: 'issue-close' }, explicitRepo: false },
-  { procedureOperation: 'prepare reattach-branch', source: 'codex/vk-kore/step-8-7-e2e.md:43', sourceNeedle: '作業ブランチへの復帰', argv: ['prepare', 'reattach-branch', '544', 'feature/544-reattach-branch', 'codex-544'], expected: { operation: 'prepare-reattach-branch' }, explicitRepo: false, note: '手順は vk-agents の docs/codex-prepared-worktree.md「作業ブランチへの復帰（正本）」を指し、正本が起動元の案内にある prepare reattach-branch を使うと定めている（vk-agents#732）。' },
+  { procedureOperation: 'prepare reattach-branch', source: 'codex/vk-kore/step-8-7-e2e.md:45', sourceNeedle: '作業ブランチへの復帰', argv: ['prepare', 'reattach-branch', '544', 'feature/544-reattach-branch', 'codex-544'], expected: { operation: 'prepare-reattach-branch' }, explicitRepo: false, note: '手順は vk-agents の docs/codex-prepared-worktree.md「作業ブランチへの復帰（正本）」を指し、正本が起動元の案内にある prepare reattach-branch を使うと定めている（vk-agents#732）。' },
 ];
 
 // 手順が要求するのに、固定入口が受理しない操作（既知の不足）。除外リストとして扱い、受理されるようになったらテストが失敗して
@@ -224,7 +224,7 @@ const notApplicable = [
   {
     procedureOperation: 'gh pr edit',
     source: 'codex/vk-kore/step-1-2.md:18',
-    reason: '生の `gh pr edit` は例外なく毎回承認と禁止されている文脈（step-9-markers.md:122 の `gh pr edit --add-label` も「使わない」）。PR の編集は gh-write.sh pr-edit の項目で照合する。',
+    reason: '生の `gh pr edit` は例外なく毎回承認と禁止されている文脈（step-9-markers.md:124 の `gh pr edit --add-label` も「使わない」）。PR の編集は gh-write.sh pr-edit の項目で照合する。',
   },
   {
     procedureOperation: 'gh pr checkout',

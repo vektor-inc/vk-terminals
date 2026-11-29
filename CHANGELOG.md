@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] スマートフォン版の AI ペインで日本語の表示がずれ、履歴や本文が読みにくい問題を修正（[#666](https://github.com/vektor-inc/vk-terminals/issues/666)）
+
 ## 1.111.0
 
 - [ 機能追加 ] サイドバーのタスク一覧を番号・タイトル・リポジトリ名のキーワードで絞り込めるようにし、担当者の選択を一覧の直上へ移動（[#664](https://github.com/vektor-inc/vk-terminals/issues/664)）

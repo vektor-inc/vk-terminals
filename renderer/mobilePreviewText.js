@@ -49,6 +49,9 @@ function sanitizeMobilePreviewText(s) {
   if (!s) return "";
   return s.split("\n").reduce(function(lines, line) {
     var cleaned = line.replace(MOBILE_PREVIEW_DECORATIVE_GLYPH_RE, "");
+    // CLI の許可モードとエージェント数のフッターだけを表示から除く。
+    if (/^\s*[⏵▶›>]{1,2}\s*bypass permissions on\s*\(shift\+tab to cycle\)\s*$/i.test(cleaned)
+      || /^\s*(?:←\s*)?\d+ agents?\s*$/i.test(cleaned)) return lines;
     if (cleaned.trim() === "") {
       if (line.trim() === "") lines.push(cleaned);
       return lines;

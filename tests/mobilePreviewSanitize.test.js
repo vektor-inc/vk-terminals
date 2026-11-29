@@ -104,6 +104,18 @@ test('sanitizeMobilePreviewText: 半角カナと全角英数だけの本文行�
   assert.equal(sanitizeMobilePreviewText(input), input);
 });
 
+test('mobile preview: CLI ステータス行のみ除き、本文は保持する', () => {
+  const input = '本文\n⏵⏵ bypass permissions on (shift+tab to cycle)\n← 2 agents\n2 agents are reviewing\nbypass permissions on の説明';
+  assert.equal(sanitizeMobilePreviewText(input), '本文\n2 agents are reviewing\nbypass permissions on の説明');
+});
+
+test('mobile preview: 4000 文字を超える本文も末尾 16000 文字に残る', () => {
+  const input = '開始行\n' + '文章です。'.repeat(1600);
+  const preview = tailString(sanitizeMobilePreviewText(input), 16000);
+  assert.ok(preview.length > 4000);
+  assert.ok(preview.includes('開始行'));
+});
+
 test('mobile preview: CR で再描画された日本語行を途中改行として残さない', () => {
   const redraw = [
     'ペイン',

@@ -1222,7 +1222,7 @@ function render(data) {
     var cleaned = sanitizeMobilePreviewText(stripAnsi(t.lastLines || ""))
       .replace(/\n{3,}/g, "\n\n")
       .trim();
-    var next = tail(cleaned, 4000);
+    var next = tail(cleaned, 16000);
     if (next !== c.lastText) {
       var stick = (c.pre.scrollHeight - c.pre.scrollTop - c.pre.clientHeight) <= 24;
       c.pre.textContent = next;

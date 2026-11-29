@@ -1475,8 +1475,8 @@ const WIDGET_LEGACY_NOTICE_TEXT = 'orchestrator の更新が必要な可能性�
 //     検知できなくなっていた。十分大きめのウィンドウを取って取りこぼしを防ぐ。
 //   - LASTLINES_MAX_CHARS: 行数だけだと「空行が大量に積まれる」状態でもメモリを食わないが、
 //     1 行が極端に長い場合に備えて文字数の上限も設ける（保険）。
-const LASTLINES_MAX_LINES = 80;
-const LASTLINES_MAX_CHARS = 8000;
+const LASTLINES_MAX_LINES = 200;
+const LASTLINES_MAX_CHARS = 24000;
 
 // バックグラウンドサブエージェント数（issue #340）の判定に読む画面末尾の行数。
 // Claude Code のフッター行（"bypass permissions on" 等）と「← N agents」ヒントは

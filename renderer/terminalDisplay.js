@@ -22,7 +22,7 @@
   function createDisplayScreen() {
     const MAX_ROWS = 500;
     const MAX_COLS = 1000;
-    const lines = [''];
+    const lines = [[]];
     let row = 0;
     let col = 0;
 
@@ -32,32 +32,53 @@
     const ensureRow = (nextRow) => {
       row = clampRow(nextRow);
       while (lines.length <= row) {
-        lines.push('');
+        lines.push([]);
       }
     };
 
-    const writeChar = (ch) => {
-      col = clampCol(col);
-      let cur = lines[row] || '';
-      if (col > cur.length) {
-        cur += ' '.repeat(col - cur.length);
+    const widthOf = (ch) => /[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{1f000}-\u{1ffff}]/u.test(ch) ? 2 : 1;
+    const clearCell = (cells, index) => {
+      if (index >= cells.length) return;
+      if (cells[index] === null) {
+        cells[index] = ' ';
+        if (index > 0) cells[index - 1] = ' ';
+      } else {
+        const wide = cells[index + 1] === null;
+        cells[index] = ' ';
+        if (wide) cells[index + 1] = ' ';
       }
-      lines[row] = cur.slice(0, col) + ch + cur.slice(col + 1);
-      col = clampCol(col + 1);
+    };
+    const writeChar = (ch) => {
+      const cells = lines[row];
+      // 結合文字は直前の表示セルに加え、カーソル列を進めない。
+      if (/[\p{Mark}\u200d]/u.test(ch) && col > 0) {
+        const index = cells[col - 1] === null ? col - 2 : col - 1;
+        if (index >= 0 && cells[index]) cells[index] += ch;
+        return;
+      }
+      col = clampCol(col);
+      while (cells.length < col) cells.push(' ');
+      clearCell(cells, col);
+      const width = widthOf(ch);
+      if (width === 2 && col + 1 < MAX_COLS) clearCell(cells, col + 1);
+      cells[col] = ch;
+      if (width === 2 && col + 1 < MAX_COLS) cells[col + 1] = null;
+      col = clampCol(col + width);
     };
 
     const eraseInLine = (mode) => {
       col = clampCol(col);
-      const cur = lines[row] || '';
+      const cells = lines[row];
       if (mode === '2') {
-        lines[row] = '';
+        lines[row] = [];
         return;
       }
       if (mode === '1') {
-        lines[row] = ' '.repeat(col) + cur.slice(col);
+        for (let index = 0; index < col && index < cells.length; index += 1) clearCell(cells, index);
         return;
       }
-      lines[row] = cur.slice(0, col);
+      if (cells[col] === null) clearCell(cells, col);
+      cells.length = Math.min(col, cells.length);
     };
 
     const csiParams = (params) => {
@@ -163,6 +184,25 @@
           const final = str[j];
           if (final === 'K') {
             eraseInLine(params === '' ? '0' : params);
+          } else if (final === 'J') {
+            const mode = params || '0';
+            if (mode === '2' || mode === '3') {
+              lines.forEach((_, index) => { lines[index] = []; });
+            } else if (mode === '1') {
+              for (let index = 0; index < row; index += 1) lines[index] = [];
+              eraseInLine('1');
+            } else {
+              eraseInLine('0');
+              for (let index = row + 1; index < lines.length; index += 1) lines[index] = [];
+            }
+          } else if (final === 'L' || final === 'M') {
+            const count = Math.min(csiParam(csiParams(params), 0, 1), MAX_ROWS);
+            for (let index = 0; index < count; index += 1) {
+              if (final === 'L') lines.splice(row, 0, []);
+              else lines.splice(row, 1);
+            }
+            lines.length = Math.min(lines.length, MAX_ROWS);
+            while (lines.length <= row) lines.push([]);
           } else {
             applyCursor(params, final);
           }
@@ -215,7 +255,7 @@
       if (ch === '\r') {
         if (str[i + 1] === '\n') {
           ensureRow(row + 1);
-          lines[row] = lines[row] || '';
+          lines[row] = lines[row] || [];
           col = 0;
           i += 1;
         } else {
@@ -225,19 +265,25 @@
       }
       if (ch === '\n') {
         ensureRow(row + 1);
-        lines[row] = lines[row] || '';
+        lines[row] = lines[row] || [];
         col = 0;
         continue;
       }
-      if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(ch)) {
+      if (ch === '\x08') {
+        col = clampCol(col - (lines[row][col - 1] === null ? 2 : 1));
         continue;
       }
-      writeChar(ch);
+      if (/[\x00-\x07\x0b\x0c\x0e-\x1f]/.test(ch)) {
+        continue;
+      }
+      const codePoint = str.codePointAt(i);
+      writeChar(String.fromCodePoint(codePoint));
+      if (codePoint > 0xffff) i += 1;
     }
     return incomplete;
     };
 
-    const text = () => lines.join('\n');
+    const text = () => lines.map((cells) => cells.map((cell) => cell || '').join('')).join('\n');
 
     return {
       // チャンクを適用する。前回の未完の列があれば先頭に連結して読み直す。
@@ -267,19 +313,23 @@
         }
         let over = text().length - maxChars;
         // 削る量が先頭行の全体（行の長さ + 改行）に満たないときは行を消さず、下で先頭だけ削る。
-        while (over > 0 && lines.length > 1 && over >= lines[0].length + 1) {
-          over -= lines[0].length + 1;
+        while (over > 0 && lines.length > 1 && over >= lines[0].map((cell) => cell || '').join('').length + 1) {
+          over -= lines[0].map((cell) => cell || '').join('').length + 1;
           lines.shift();
           row = Math.max(0, row - 1);
         }
         if (over > 0) {
-          lines[0] = lines[0].slice(over);
-          if (row === 0) col = Math.max(0, col - over);
+          let removed = 0;
+          while (lines[0].length && removed < over) {
+            removed += (lines[0].shift() || '').length;
+          }
+          if (lines[0][0] === null) lines[0][0] = ' ';
+          if (row === 0) col = Math.max(0, col - removed);
         }
       },
       reset() {
         lines.length = 0;
-        lines.push('');
+        lines.push([]);
         row = 0;
         col = 0;
         pending = '';

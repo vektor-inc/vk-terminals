@@ -1519,6 +1519,9 @@ function renderChatCard(id) {
   card.fullButton.hidden = !isChat || !card.chatData || !card.chatData.available;
   card.question.hidden = !isChat;
   if (!isChat) return;
+  var renderKey = JSON.stringify([card.chatData?.messages, card.chatData?.available, card.chatError, card.waiting, card.status, card.lastLines]);
+  if (card.chatRenderKey === renderKey) return;
+  card.chatRenderKey = renderKey;
   if (!card.chatData) {
     card.chat.textContent = "会話記録を読み込み中…";
     card.chat.classList.add("chat-loading");
@@ -1529,6 +1532,7 @@ function renderChatCard(id) {
   var opened = !!card.chat.querySelector("details[open]");
   card.chat.replaceChildren();
   var messages = card.chatData.messages || [];
+  if (!messages.length) { card.chat.textContent = "まだ会話がありません"; renderChatQuestion(card, card.question); return; }
   var lastAssistant = messages.findLastIndex(function(item) { return item.role === "assistant" && item.text; });
   var lastUser = messages.slice(0, lastAssistant < 0 ? messages.length : lastAssistant).findLastIndex(function(item) { return item.role === "user"; });
   if (lastUser >= 0) card.chat.appendChild(makeChatMessage(messages[lastUser]));
@@ -1572,38 +1576,67 @@ function updateChatFull(card, data) {
   if (!full || full.card !== card) return;
   if (!data.available) { closeChatFull(); return; }
   if (full.session !== data.session || full.generation !== data.generation) {
-    full.session = data.session; full.generation = data.generation; full.pages = [];
+    full.session = data.session; full.generation = data.generation; full.pages = []; full.end = null; full.version = null;
     loadChatFullLatest(full); return;
   }
   renderChatQuestion(card, full.question);
-  if (JSON.stringify(full.pages[0]?.messages) === JSON.stringify(data.messages)) return;
-  loadChatFullLatest(full);
+  if (full.version === data.version || full.loadingLatest || full.end === null) return;
+  loadChatFullLatest(full, true);
 }
-async function loadChatFullLatest(full) {
+async function loadChatFullLatest(full, incremental) {
   if (full.loadingLatest) return;
   full.loadingLatest = true;
   try {
-    var response = await fetch("/api/mobile-chat?termId=" + encodeURIComponent(full.id), { cache: "no-store" });
+    var response = await fetch("/api/mobile-chat?termId=" + encodeURIComponent(full.id) + (incremental ? "&after=" + full.end : ""), { cache: "no-store" });
     if (response.status === 401) { showAuthExpired(); closeChatFull(); return; }
     if (!response.ok) throw new Error("HTTP " + response.status);
     var page = await response.json();
     if (chatFull !== full || !page.available) return;
     var atBottom = full.history.scrollHeight - full.history.scrollTop - full.history.clientHeight < 40;
-    if (full.pages.length && full.pages[0].before === page.before) full.pages[0] = page;
-    else full.pages = [page];
-    drawChatFull(full);
+    if (incremental) {
+      if (page.end < full.end) throw new Error("invalid cursor");
+      // 追記だけを DOM の末尾へ足し、開いた details と選択範囲を保つ。
+      var previous = full.pages[0];
+      var incoming = page.messages.slice();
+      if (previous?.messages.at(-1)?.role === 'assistant' && incoming[0]?.role === 'assistant') {
+        var tail = previous.messages.at(-1);
+        var next = incoming.shift();
+        tail.text = [tail.text, next.text].filter(Boolean).join("\n\n");
+        tail.tools.push(...next.tools);
+        var oldNode = full.history.lastElementChild;
+        var newNode = makeChatMessage(tail);
+        var opened = oldNode?.querySelector('details[open]');
+        if (opened && newNode.querySelector('details')) newNode.querySelector('details').open = true;
+        oldNode?.replaceWith(newNode);
+      }
+      previous.messages.push(...incoming);
+      if (incoming.length && !full.history.children.length) full.history.textContent = "";
+      incoming.forEach(function(message) { full.history.appendChild(makeChatMessage(message)); });
+    } else {
+      full.pages = [page]; drawChatFull(full);
+    }
+    full.end = page.end; full.version = page.version;
     if (atBottom) full.history.scrollTop = full.history.scrollHeight;
   } catch (_) { full.error.textContent = "最新の取得に失敗しました。"; }
   finally { full.loadingLatest = false; }
 }
 function drawChatFull(full) {
   var oldTop = full.history.scrollTop;
+  var anchor = Array.from(full.history.children).find(function(node) { return node.getBoundingClientRect().bottom > full.history.getBoundingClientRect().top; });
+  var anchorIndex = anchor ? Array.from(full.history.children).indexOf(anchor) : -1;
+  var anchorOffset = anchor ? anchor.getBoundingClientRect().top - full.history.getBoundingClientRect().top : 0;
+  var opened = Array.from(full.history.children).map(function(node, index) { return node.querySelector('details[open]') ? index : -1; }).filter(function(index) { return index >= 0; });
+  var previousCount = full.history.children.length;
   full.history.replaceChildren();
   full.pages.slice().reverse().forEach(function(page) {
     page.messages.forEach(function(message) { full.history.appendChild(makeChatMessage(message)); });
   });
+  if (!full.history.children.length) full.history.textContent = "まだ会話がありません";
   full.more.hidden = !full.pages.at(-1)?.before;
-  full.history.scrollTop = oldTop;
+  var addedBefore = full.history.children.length - previousCount;
+  opened.forEach(function(index) { var detail = full.history.children[index + addedBefore]?.querySelector('details'); if (detail) detail.open = true; });
+  var nextAnchor = full.history.children[anchorIndex + addedBefore];
+  full.history.scrollTop = nextAnchor ? oldTop + nextAnchor.getBoundingClientRect().top - full.history.getBoundingClientRect().top - anchorOffset : oldTop;
   full.latest.hidden = full.history.scrollHeight - full.history.scrollTop - full.history.clientHeight < 40;
 }
 async function openChatFull(id) {
@@ -1611,8 +1644,10 @@ async function openChatFull(id) {
   if (chatFull) closeChatFull();
   var overlay = document.createElement("section"); overlay.className = "chat-full";
   overlay.setAttribute("role", "dialog"); overlay.setAttribute("aria-modal", "true");
+  overlay.setAttribute("aria-labelledby", "chat-full-title");
   var heading = document.createElement("div"); heading.className = "chat-full-head";
   var title = document.createElement("strong"); title.textContent = card.name.textContent;
+  title.id = "chat-full-title";
   var close = document.createElement("button"); close.textContent = "閉じる";
   close.addEventListener("click", closeChatFull);
   heading.appendChild(title); heading.appendChild(close); overlay.appendChild(heading);

@@ -7,9 +7,10 @@ const path = require('node:path');
 const { parseQuery, parseLines, readPage } = require('../utils/mobileChat');
 
 test('query accepts pane and bounded cursor only', () => {
-  assert.deepEqual(parseQuery(new URLSearchParams('termId=3&before=1024')), { termId: '3', before: 1024, view: null });
-  assert.deepEqual(parseQuery(new URLSearchParams('termId=3&view=card')), { termId: '3', before: null, view: 'card' });
-  for (const query of ['termId=3&view=all', 'termId=0', 'termId=3&session=x', 'termId=3&before=-1', 'termId=3&before=99999999999999']) {
+  assert.deepEqual(parseQuery(new URLSearchParams('termId=3&before=1024')), { termId: '3', before: 1024, after: null, view: null });
+  assert.deepEqual(parseQuery(new URLSearchParams('termId=3&view=card')), { termId: '3', before: null, after: null, view: 'card' });
+  assert.deepEqual(parseQuery(new URLSearchParams('termId=3&after=0')), { termId: '3', before: null, after: 0, view: null });
+  for (const query of ['termId=3&view=all', 'termId=0', 'termId=3&session=x', 'termId=3&before=-1', 'termId=3&before=99999999999999', 'termId=3&after=1&before=2', 'termId=3&after=1&view=card']) {
     assert.equal(parseQuery(new URLSearchParams(query)), null);
   }
 });
@@ -47,16 +48,17 @@ test('combines consecutive assistant content blocks and hides internal notificat
   const messages = parseLines([
     row('user', '質問'), row('user', '<command-message>内部'),
     row('user', '<local-command-stdout>内部'), row('user', '<bash-input>内部'),
-    row('user', '[Request interrupted by user]'), row('user', 'compact', { isCompactSummary: true }),
+    row('user', '[Request interrupted by user]'), row('user', '[Request interrupted by user for tool use]'), row('user', 'compact', { isCompactSummary: true }),
     row('assistant', 'hidden', { isApiErrorMessage: true }),
     row('assistant', 'hidden', { isVisibleInTranscriptOnly: true }),
     row('assistant', [{ type: 'text', text: '回答' }]),
     row('assistant', [{ type: 'tool_use', name: 'Read' }]),
     row('assistant', [{ type: 'tool_use', name: 'Bash' }]),
+    row('assistant', '<?php echo 1;'), row('assistant', '<div>回答</div>'),
   ]);
   assert.deepEqual(messages, [
     { role: 'user', text: '質問', tools: [] },
-    { role: 'assistant', text: '回答', tools: ['Read', 'Bash'] },
+    { role: 'assistant', text: '回答\n\n<?php echo 1;\n\n<div>回答</div>', tools: ['Read', 'Bash'] },
   ]);
 });
 
@@ -74,5 +76,62 @@ test('advances byte cursor over large rows and accepts a linked config root', ()
     const second = readPage({ session: 'new', project: 'project', before: first.before }, { homeDir });
     assert.equal(second.messages[0].text, '先頭');
     assert.equal(readPage({ session: 'new', project: '..', before: null }, { homeDir }), null);
+  } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
+});
+
+test('every complete row appears exactly once across all byte pages', () => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-chat-pages-')));
+  try {
+    const dir = path.join(homeDir, '.claude', 'projects', 'project'); fs.mkdirSync(dir, { recursive: true });
+    const expected = Array.from({ length: 3500 }, (_, i) => `${i}:全角${'x'.repeat(i % 1000)}`);
+    expected.splice(700, 0, `huge:${'漢'.repeat(400000)}`, `larger:${'漢'.repeat(800000)}`);
+    const file = path.join(dir, 'new.jsonl');
+    fs.writeFileSync(file, expected.map(text => JSON.stringify({ type: 'user', message: { content: text } }) + '\n').join(''));
+    const actual = []; let before = null; let pages = 0;
+    do {
+      const page = readPage({ session: 'new', project: 'project', before }, { homeDir });
+      actual.unshift(...page.messages.map(message => message.text));
+      assert.ok(page.before === null || before === null || page.before < before);
+      before = page.before;
+      assert.ok(++pages < 20);
+    } while (before !== null);
+    assert.deepEqual(actual, expected);
+  } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
+});
+
+test('after reads only complete appended rows and card expands past tool-heavy tail', () => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-chat-after-')));
+  try {
+    const dir = path.join(homeDir, '.claude', 'projects', 'project'); fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'new.jsonl');
+    const row = (type, content) => JSON.stringify({ type, message: { content } }) + '\n';
+    fs.writeFileSync(file, row('user', '質問') + row('assistant', '回答') + Array.from({ length: 800 }, () => row('assistant', [{ type: 'tool_use', name: 'Read' }])).join(''));
+    const card = readPage({ session: 'new', project: 'project', before: null, view: 'card' }, { homeDir });
+    assert.deepEqual(card.messages.map(message => message.text), ['質問', '回答']);
+    const first = readPage({ session: 'new', project: 'project', before: null }, { homeDir });
+    fs.appendFileSync(file, row('assistant', '追記') + '{unfinished');
+    const delta = readPage({ session: 'new', project: 'project', after: first.end }, { homeDir });
+    assert.deepEqual(delta.messages.map(message => message.text), ['追記']);
+    assert.equal(delta.end, fs.statSync(file).size - '{unfinished'.length);
+    assert.deepEqual(readPage({ session: 'new', project: 'project', after: delta.end }, { homeDir }).messages, []);
+  } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
+});
+
+test('oversized row is skipped while the cursor keeps moving', () => {
+  const homeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mobile-chat-oversize-')));
+  try {
+    const dir = path.join(homeDir, '.claude', 'projects', 'project'); fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'new.jsonl');
+    const row = text => JSON.stringify({ type: 'user', message: { content: text } }) + '\n';
+    fs.writeFileSync(file, row('first') + row('x'.repeat(9 * 1024 * 1024)) + row('last'));
+    let before = null; let attempts = 0; const found = [];
+    do {
+      const page = readPage({ session: 'new', project: 'project', before }, { homeDir });
+      found.push(...page.messages.map(message => message.text));
+      if (before !== null && page.before !== null) assert.ok(page.before < before);
+      before = page.before;
+      assert.ok(++attempts < 20);
+    } while (before !== null);
+    assert.deepEqual(found.filter(text => text !== 'x'.repeat(9 * 1024 * 1024)).sort(), ['first', 'last']);
   } finally { fs.rmSync(homeDir, { recursive: true, force: true }); }
 });

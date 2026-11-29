@@ -12,12 +12,15 @@ const pageCache = new Map();
 function parseQuery(params) {
   const termId = params.get('termId');
   const before = params.get('before');
+  const after = params.get('after');
   const view = params.get('view');
-  if ([...params.keys()].some(key => !['termId', 'before', 'view'].includes(key)) ||
+  if ([...params.keys()].some(key => !['termId', 'before', 'after', 'view'].includes(key)) ||
       !/^[1-9][0-9]{0,8}$/.test(termId || '') ||
       (view !== null && view !== 'card') ||
-      (before !== null && (!/^[1-9][0-9]{0,12}$/.test(before) || !Number.isSafeInteger(Number(before))))) return null;
-  return { termId, before: before === null ? null : Number(before), view };
+      (before !== null && (!/^[1-9][0-9]{0,12}$/.test(before) || !Number.isSafeInteger(Number(before)))) ||
+      (after !== null && (!/^(0|[1-9][0-9]{0,12})$/.test(after) || !Number.isSafeInteger(Number(after)))) ||
+      (after !== null && (before !== null || view !== null))) return null;
+  return { termId, before: before === null ? null : Number(before), after: after === null ? null : Number(after), view };
 }
 
 function visibleText(value) {
@@ -42,7 +45,7 @@ function parseLines(lines) {
     const parts = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content;
     if (!Array.isArray(parts)) continue;
     const text = parts.filter(part => part?.type === 'text').map(part => visibleText(part.text))
-      .filter(part => part && !/^<[^>]+>/.test(part) && part !== '[Request interrupted by user]').join('\n\n');
+      .filter(part => part && (row.type !== 'user' || (!/^<[^>]+>/.test(part) && !part.startsWith('[Request interrupted by user')))).join('\n\n');
     const tools = row.type === 'assistant' ? parts.filter(part => part?.type === 'tool_use').map(part => String(part.name || 'ツール')) : [];
     if (!text && !tools.length) continue;
     const previous = messages.at(-1);
@@ -54,52 +57,66 @@ function parseLines(lines) {
   return messages;
 }
 
-function readPage({ session, project, before, view }, options = {}) {
+function readPage({ session, project, before = null, after = null, view }, options = {}) {
   if (!ID.test(session || '') || !PROJECT.test(project || '') || project === '.' || project === '..') return null;
   const io = options.fs || fs;
   try {
     const root = io.realpathSync(resolveClaudeProjectsRoot(options));
     const filename = path.join(root, project, `${session}.jsonl`);
     if (io.realpathSync(filename) !== filename) return null;
-    const fd = io.openSync(filename, 'r');
+    const fd = io.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     try {
       const stat = io.fstatSync(fd);
       if (!stat.isFile()) return null;
+      if (after !== null && (!Number.isSafeInteger(after) || after < 0 || after > stat.size)) return null;
       const end = before === null ? stat.size : Math.min(before, stat.size);
-      const cacheKey = `${filename}:${stat.size}:${stat.mtimeMs}:${end}:${view || ''}`;
+      const version = `${stat.size}:${stat.mtimeMs}`;
+      const cacheKey = `${filename}:${version}:${end}:${after}:${view || ''}`;
       if (pageCache.has(cacheKey)) return pageCache.get(cacheKey);
-      let start = Math.max(0, end - (view === 'card' ? 64 * 1024 : MAX_BYTES));
+      let start = after === null ? Math.max(0, end - (view === 'card' ? 64 * 1024 : MAX_BYTES)) : after;
       let buffer = Buffer.alloc(end - start);
       io.readSync(fd, buffer, 0, buffer.length, start);
-      // 長い行だけの窓では読み取り幅を段階的に広げ、上限を越えた行は飛ばす。
-      while (start > 0 && buffer.indexOf(0x0a) < 0 && end - start < MAX_SCAN_BYTES) {
-        const next = Math.max(0, start - MAX_BYTES);
-        const prefix = Buffer.alloc(start - next);
-        io.readSync(fd, prefix, 0, prefix.length, next);
-        buffer = Buffer.concat([prefix, buffer]);
-        start = next;
+      if (after === null) {
+        // 1 MiB 超の行は窓を広げる。末尾だけが改行でも行の途中として扱う。
+        while (start > 0 && buffer.subarray(0, -1).indexOf(0x0a) < 0 && end - start < MAX_SCAN_BYTES) {
+          const next = Math.max(0, start - MAX_BYTES);
+          const prefix = Buffer.alloc(start - next);
+          io.readSync(fd, prefix, 0, prefix.length, next);
+          buffer = Buffer.concat([prefix, buffer]);
+          start = next;
+        }
       }
       let offset = start;
-      if (start > 0) {
+      if (after === null && start > 0) {
         const first = buffer.indexOf(0x0a);
-        if (first < 0) return { messages: [], before: start };
-        offset += first + 1;
-        // 読み飛ばした行の開始位置をカーソルにする。次のページで同じ行を再読しない。
-        const scanStart = Math.max(0, start - MAX_SCAN_BYTES);
-        const preceding = Buffer.alloc(start - scanStart);
-        if (preceding.length) io.readSync(fd, preceding, 0, preceding.length, scanStart);
-        const previousBreak = preceding.lastIndexOf(0x0a);
-        if (previousBreak >= 0) offset = scanStart + previousBreak + 1;
-        else if (scanStart === 0) offset = 0;
-        else offset = scanStart;
+        if (first < 0) return { messages: [], before: start, end, version };
+        offset = start + first + 1;
+        if (offset >= end) return { messages: [], before: start, end, version };
         buffer = buffer.subarray(first + 1);
       }
-      if (end === stat.size && buffer.at(-1) !== 0x0a) {
+      if (end === stat.size) {
         const last = buffer.lastIndexOf(0x0a);
         buffer = buffer.subarray(0, last + 1);
       }
-      const messages = parseLines(buffer.toString('utf8').split('\n').filter(Boolean));
-      const page = { messages: view === 'card' ? messages.slice(-4) : messages, before: offset > 0 ? offset : null };
+      const completeEnd = offset + buffer.length;
+      let messages = parseLines(buffer.toString('utf8').split('\n').filter(Boolean));
+      if (view === 'card') {
+        // ツール行の後ろから直近の利用者と AI 本文の組を探す。
+        while (start > 0 && end - start < MAX_BYTES &&
+          !(messages.some(message => message.role === 'user') && messages.some(message => message.role === 'assistant' && message.text))) {
+          const next = Math.max(0, start - 64 * 1024);
+          const expanded = Buffer.alloc(end - next);
+          io.readSync(fd, expanded, 0, expanded.length, next);
+          start = next;
+          const first = start > 0 ? expanded.indexOf(0x0a) + 1 : 0;
+          const last = expanded.lastIndexOf(0x0a);
+          messages = parseLines(expanded.subarray(first, last + 1).toString('utf8').split('\n').filter(Boolean));
+        }
+        const ai = messages.findLastIndex(message => message.role === 'assistant' && message.text);
+        const user = messages.slice(0, ai < 0 ? messages.length : ai).findLastIndex(message => message.role === 'user');
+        messages = [user >= 0 ? messages[user] : null, ai >= 0 ? messages[ai] : null].filter(Boolean);
+      }
+      const page = { messages, before: after === null && offset > 0 ? offset : null, end: completeEnd, version };
       if (pageCache.size >= 32) pageCache.clear();
       pageCache.set(cacheKey, page);
       return page;

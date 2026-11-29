@@ -996,3 +996,4 @@ button.k.kill { background: transparent; color: #d98080; border-color: #a45050; 
 .chat-full-bottom input { flex: 1; min-width: 0; font-size: 16px; }
 html, body { overflow-x: hidden; }
 .chat-messages[hidden], .chat-unavailable[hidden], .chat-question[hidden], .card > button[hidden] { display: none; }
+.chat-question small { display: block; color: var(--muted); margin-top: 4px; }

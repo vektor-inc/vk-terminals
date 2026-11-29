@@ -1290,6 +1290,7 @@ function render(data) {
     syncPreviousOutput(c, termId);
     c.lastLines = t.lastLines || "";
     c.waiting = st === "waiting";
+    c.status = st;
     renderChatCard(termId);
     // 折り畳み状態を毎回当て直す（再描画・端末の消失→復活をまたいで一致させる）
     syncCollapseUI(c, termId);
@@ -1471,7 +1472,9 @@ function renderChatQuestion(card) {
   if (!card.waiting) return;
   var label = document.createElement("strong"); label.textContent = "AI からの質問";
   var value = document.createElement("div"); value.textContent = card.lastLines.trim().split("\n").slice(-8).join("\n");
-  card.question.appendChild(label); card.question.appendChild(value);
+  card.question.appendChild(label);
+  var fallback = document.createElement("small"); fallback.textContent = "端末の表示";
+  card.question.appendChild(fallback); card.question.appendChild(value);
   var matches = [...value.textContent.matchAll(/(?:^|\n)\s*([1-9])\.\s+([^\n]+)/g)];
   if (matches.length && !/[↑↓←→]/.test(value.textContent)) matches.forEach(function(match) {
     var button = document.createElement("button"); button.textContent = match[1] + ". " + match[2];
@@ -1498,7 +1501,7 @@ function renderChatCard(id) {
   var lastUser = messages.slice(0, lastAssistant < 0 ? messages.length : lastAssistant).findLastIndex(function(item) { return item.role === "user"; });
   if (lastUser >= 0) card.chat.appendChild(makeChatMessage(messages[lastUser]));
   if (lastAssistant >= 0) card.chat.appendChild(makeChatMessage(messages[lastAssistant]));
-  if (!card.waiting && lastAssistant < messages.length - 1) {
+  if (!card.waiting && card.status === "running") {
     var progress = document.createElement("div"); progress.textContent = "作業中…"; card.chat.appendChild(progress);
   }
   renderChatQuestion(card);

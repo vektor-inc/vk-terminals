@@ -780,6 +780,24 @@ function movePane(termId, delta) {
 var COLLAPSE_KEY = "vkt.collapsed";
 var collapsed = {}; // termId -> bool
 var expandedOutput = {}; // termId -> bool
+
+// 表示文字数と開閉ボタンを、保持中の全文と開閉状態からそろえる。
+function syncPreviousOutput(card, termId) {
+  var fullText = card.fullText || "";
+  var canExpand = VKMobilePreview.tailLines(fullText, 3000) !== fullText;
+  if (!canExpand) expandedOutput[termId] = false;
+  var expanded = !!expandedOutput[termId];
+  var next = VKMobilePreview.tailLines(fullText, expanded ? 16000 : 3000);
+  card.showPrevious.hidden = !canExpand;
+  card.showPrevious.textContent = expanded ? "前の出力をたたむ" : "前の出力を表示";
+  card.showPrevious.setAttribute("aria-expanded", String(expanded));
+  card.collapsePrevious.hidden = !expanded;
+  card.collapsePrevious.setAttribute("aria-expanded", String(expanded));
+  if (next !== card.lastText) {
+    card.pre.textContent = next;
+    card.lastText = next;
+  }
+}
 try {
   var saved = localStorage.getItem(COLLAPSE_KEY);
   if (saved) {
@@ -873,16 +891,26 @@ function ensureCard(termId) {
   showPrevious.type = "button";
   showPrevious.className = "show-previous";
   showPrevious.textContent = "前の出力を表示";
+  showPrevious.setAttribute("aria-expanded", "false");
   showPrevious.hidden = true;
-  showPrevious.addEventListener("click", function() {
-    expandedOutput[termId] = true;
+  var collapsePrevious = document.createElement("button");
+  collapsePrevious.type = "button";
+  collapsePrevious.className = "show-previous";
+  collapsePrevious.textContent = "前の出力をたたむ";
+  collapsePrevious.setAttribute("aria-expanded", "true");
+  collapsePrevious.hidden = true;
+  function togglePrevious() {
     var card = cards[termId];
-    if (card) {
-      card.pre.textContent = VKMobilePreview.tailLines(card.fullText || "", 16000);
-      card.lastText = card.pre.textContent;
-      card.showPrevious.hidden = true;
+    if (!card) return;
+    expandedOutput[termId] = !expandedOutput[termId];
+    syncPreviousOutput(card, termId);
+    if (!expandedOutput[termId]) {
+      card.showPrevious.focus();
+      card.root.scrollIntoView({ block: "start" });
     }
-  });
+  }
+  showPrevious.addEventListener("click", togglePrevious);
+  collapsePrevious.addEventListener("click", togglePrevious);
   var pre = document.createElement("pre"); pre.className = "lines";
 
   var actions = document.createElement("div"); actions.className = "actions";
@@ -920,10 +948,10 @@ function ensureCard(termId) {
   killRow.appendChild(killBtn);
   actions.appendChild(killRow);
 
-  root.appendChild(head); root.appendChild(showPrevious); root.appendChild(pre); root.appendChild(actions);
+  root.appendChild(head); root.appendChild(showPrevious); root.appendChild(pre); root.appendChild(collapsePrevious); root.appendChild(actions);
   list.appendChild(root);
 
-  cards[termId] = { root: root, pre: pre, showPrevious: showPrevious, name: name, cwd: cwd, dot: dot, badge: badge,
+  cards[termId] = { root: root, pre: pre, showPrevious: showPrevious, collapsePrevious: collapsePrevious, name: name, cwd: cwd, dot: dot, badge: badge,
     title: title,
     prLink: prLink, prIcon: prIcon, head: head, chevron: chevron, orderControls: orderControls, killBtn: killBtn,
     moveUpBtn: moveUpBtn, moveDownBtn: moveDownBtn };
@@ -1237,12 +1265,7 @@ function render(data) {
       .replace(/\n{3,}/g, "\n\n")
       .trim();
     c.fullText = cleaned;
-    var next = VKMobilePreview.tailLines(cleaned, expandedOutput[termId] ? 16000 : 3000);
-    c.showPrevious.hidden = !!expandedOutput[termId] || next === cleaned;
-    if (next !== c.lastText) {
-      c.pre.textContent = next;
-      c.lastText = next;
-    }
+    syncPreviousOutput(c, termId);
     // 折り畳み状態を毎回当て直す（再描画・端末の消失→復活をまたいで一致させる）
     syncCollapseUI(c, termId);
   });

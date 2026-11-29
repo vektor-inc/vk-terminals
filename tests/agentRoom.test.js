@@ -6,6 +6,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 
 const {
   resolveAgentStatesFromOutput,
@@ -38,6 +41,26 @@ test('ハンドルが全く出てこない出力では全サブエージェン�
   assert.equal(states['安藤'], 'idle');
   assert.equal(states['麗美'], 'idle');
   assert.equal(states['植草'], 'idle');
+});
+
+test('エージェントルームは判定用の直近80行を読み、81行より前の名前を作業中にしない', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const start = source.indexOf('function resolveRoomAgents(t) {');
+  const end = source.indexOf('// 指定の .agent-room-body', start);
+  assert.ok(start >= 0 && end > start);
+  const context = {
+    AGENTROOM_API_TTL_MS: 60_000,
+    AGENT_ORDER: ['司', '和田', '安藤', '麗美', '植草'],
+    stripAnsiForDisplay: (value) => value,
+    resolveAgentStatesFromOutput,
+  };
+  vm.createContext(context);
+  const resolveRoomAgents = vm.runInContext(`(${source.slice(start, end).trim()})`, context);
+  const output = ['@wada working', ...Array.from({ length: 80 }, (_, i) => `unrelated ${i}`)];
+  const t = { displayStatus: 'idle', lastLines: output.join('\n'), waitingLines: output.slice(-80).join('\n') };
+  assert.equal(resolveRoomAgents(t)['和田'], 'idle');
+  t.waitingLines += '\n@wada working';
+  assert.equal(resolveRoomAgents(t)['和田'], 'working');
 });
 
 test('各ハンドルが対応する日本語名にマッピングされる', () => {

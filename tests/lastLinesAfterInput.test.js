@@ -132,7 +132,7 @@ function createHarness() {
   const markPaneInputSource = sliceSource(appSource, 'function markPaneInput(paneId)', 'function clearRunningIdleTimer(t)');
   vm.runInContext([
     sliceSource(appSource, 'function checkWaiting(paneId)', 'function scheduleWaitingCheck(paneId)'),
-    sliceSource(appSource, 'function appendWaitingBuffer(screen, data, maxLines', '// バックグラウンドサブエージェント数（issue #340）を'),
+    sliceSource(appSource, 'function appendScreenBuffer(screen, data, maxLines', '// バックグラウンドサブエージェント数（issue #340）を'),
     markPaneInputSource,
     sliceSource(appSource, "VKIpc.on('terminal:data',", "VKIpc.on('terminal:exit',"),
     sliceSource(appSource, "VKIpc.on('terminal:engine-changed',", '// ─── Status update from main'),
@@ -212,7 +212,7 @@ test('入力直後に判定が走っても、保持した確認画面で入力�
   h.settle();
   assert.equal(h.pane.waiting, false);
   assert.equal(h.pane.structuralWaiting, false);
-  assert.equal(h.pane.lastLines, '', '判定用の lastLines は入力時に空にしたまま');
+  assert.equal(h.pane.lastLines, '', '表示用の lastLines は入力時に空にしたまま');
   assert.equal(h.beeps.length, 1);
   assert.match(h.api().lastLines, /1\. Open restricted/, 'API には確認画面を返し続ける');
 });

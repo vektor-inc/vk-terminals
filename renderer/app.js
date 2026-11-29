@@ -1664,16 +1664,16 @@ function clearWaitingCheckTimer(t) {
   t.waitingCheckTimer = null;
 }
 
-// waiting 判定用バッファへ PTY 出力を積む。
-// issue #32: 直近 N 行のウィンドウが小さすぎると、Claude Code TUI のプロンプト枠や
+// 表示用・判定用の画面バッファへ PTY 出力を積む。
+// issue #32: 判定用の直近 N 行が小さすぎると、Claude Code TUI のプロンプト枠や
 // recap メッセージの再描画で本来の確認文が押し出されて検知できなくなる。
 // 行数とトータル文字数の両方で上限を設けてメモリ膨張も防ぎつつ十分なウィンドウを確保する。
 //
 // issue #413: 処理済みの平文と生の出力を毎回つなぎ直して再生すると、チャンク境界で
 // 途切れた SGR が文字として残り、カーソル位置も末尾に戻って描き直しが別の行に当たる。
 // そのため画面状態（行・カーソル・未完のエスケープ列）を screen に持ち、届いたチャンク
-// だけを適用する。切り詰めはカーソル行も同じだけずらす。戻り値は t.lastLines と同じ文字列。
-function appendWaitingBuffer(screen, data, maxLines = LASTLINES_MAX_LINES, maxChars = LASTLINES_MAX_CHARS) {
+// だけを適用する。切り詰めはカーソル行も同じだけずらす。戻り値は画面テキスト。
+function appendScreenBuffer(screen, data, maxLines = LASTLINES_MAX_LINES, maxChars = LASTLINES_MAX_CHARS) {
   screen.write(data);
   screen.trim(maxLines, maxChars);
   return screen.text();
@@ -1682,7 +1682,7 @@ function appendWaitingBuffer(screen, data, maxLines = LASTLINES_MAX_LINES, maxCh
 // バックグラウンドサブエージェント数（issue #340）を、xterm の画面バッファから
 // 都度読み直して判定する。
 //
-// t.lastLines（appendWaitingBuffer が積む累積バッファ）ではなく、
+// t.lastLines（appendScreenBuffer が積む表示用バッファ）ではなく、
 // t.term.buffer.active（xterm が実際に画面へ描画している内容そのもの）を読む。
 // 累積バッファには過去に流れた「← N agents」の描画が残り続けるため、素朴に
 // 走査するとサブエージェント終了後もいつまでも古い数を返し、「終わると 0 に
@@ -1733,7 +1733,7 @@ function markPaneInput(paneId) {
   if (t.waiting) {
     t.waiting = false;
     t.structuralWaiting = false;
-    // 判定用の lastLines は空にするが、アプリが画面を描き直さないと API から確認画面が
+    // 表示用の lastLines は空にするが、アプリが画面を描き直さないと API から確認画面が
     // 見えなくなるため、次に文字の出力が届くまで API へ返す分を保持する（issue #623）。
     t.linesBeforeInput = selectReportedScreen({ lastLines: t.lastLines, linesBeforeInput: t.linesBeforeInput }).lastLines;
     t.linesBeforeInputGeneration = t.screenIdentifierGeneration;
@@ -2013,11 +2013,11 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     // waitingOnsetMatch: 現在の waiting=true の根拠になっている実際のマッチ文字列
     //   （findWaitingMatch の返り値。前後の文脈込み）。localWaitingOnset とは違い、
     //   checkWaiting() の解除判定そのものに使う実体（issue #352）。
-    //   静止評価・非マッチのときにこの文字列が lastLines から空白無視で見えなくなって
+    //   静止評価・非マッチのときにこの文字列が waitingLines から空白無視で見えなくなって
     //   いれば自動解除する。マッチするたびに最新の文字列へ更新し、waiting が false に
     //   戻ったら（除外・上限評価での解除・onsetStillVisible による解除・markPaneInput
     //   のいずれでも）null に戻す。根拠が未記録のまま waiting=true が続く場合は
-    //   checkWaiting() が毎回 t.lastLines への再探索（backfill）を試み、拾えた時点で
+    //   checkWaiting() が毎回 t.waitingLines への再探索（backfill）を試み、拾えた時点で
     //   ここに記録する（司の指摘・#352 の再レビュー。詳細は checkWaiting 内のコメント
     //   参照）。
     // waitingOnsetKey: waitingOnsetMatch と同じタイミングで更新する、
@@ -2054,13 +2054,13 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     // main が terminal:data と同時に渡す、現在の lastLines に対応した条件付き入力用の識別値。
     screenIdentifier: null,
     screenIdentifierGeneration: null,
-    // lastLines / recentLines を組み立てる画面状態（カーソル位置・未完のエスケープ列を保持）。
-    //   lastLines / recentLines を空にするときは必ず一緒に reset() する。
+    // 表示用・判定用・上限評価用の画面状態（カーソル位置・未完のエスケープ列を保持）。
+    //   対応する文字列を空にするときは必ず一緒に reset() する。
     lastScreen: createDisplayScreen(),
     waitingScreen: createDisplayScreen(),
     recentScreen: createDisplayScreen(),
     // recentLines: 前回の waiting 評価以降に届いた出力だけを貯めるバッファ。
-    //   上限評価（出力が流れている最中の判定）で使う。lastLines と同じ上限でトリムする。
+    //   上限評価（出力が流れている最中の判定）で使う。waitingLines と同じ上限でトリムする。
     recentLines: '',
     lastOutputTime: Date.now(),
     lastInputTime: 0,
@@ -2194,9 +2194,9 @@ VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
     updatePaneCwd(paneId, t.cwd);
   }
 
-  // Accumulate last lines for waiting detection
-  t.lastLines = appendWaitingBuffer(t.lastScreen, data);
-  t.waitingLines = appendWaitingBuffer(t.waitingScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);
+  // 表示用と入力待ち判定用の画面へ、それぞれの上限で出力を積む。
+  t.lastLines = appendScreenBuffer(t.lastScreen, data);
+  t.waitingLines = appendScreenBuffer(t.waitingScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);
   // アプリが入力後の画面を描き始めたら・画面を消したら、入力前に保持した内容は返さない（issue #623）。
   updateLinesBeforeInput(t, {
     output: data,
@@ -2209,7 +2209,7 @@ VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
   }
   // 上限評価（出力が流れている最中の判定）用に、前回の評価以降の出力も別に貯める。
   // checkWaiting() が評価のたびにリセットする（issue vektor-inc/vk-orchestrator#212）。
-  t.recentLines = appendWaitingBuffer(t.recentScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);
+  t.recentLines = appendScreenBuffer(t.recentScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);
   t.lastOutputTime = Date.now();
   // 判定は出力が静止してから行う（即時判定はしない）。
   scheduleWaitingCheck(paneId);
@@ -5513,7 +5513,7 @@ function resolveRoomAgents(t) {
     : 'idle';
   // フォールバック時のみ直近出力をスキャンする（API 新鮮時は不要）。
   // サブエージェントの稼働判定は agentRoom.js の純粋関数に委譲（英語ハンドル基準・issue #60）。
-  const recent = fresh ? '' : stripAnsiForDisplay((t && t.lastLines) || '');
+  const recent = fresh ? '' : stripAnsiForDisplay((t && t.waitingLines) || '');
   const subStates = resolveAgentStatesFromOutput(recent);
 
   const out = {};

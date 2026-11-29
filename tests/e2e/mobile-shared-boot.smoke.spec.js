@@ -442,26 +442,29 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
     const browser = await chromium.launch();
     try {
       await waitForTermId(port, '1');
-      const page = await browser.newPage({ viewport: { width: 390, height: 700 } });
-      const lastLines = Array.from({ length: 400 }, (_, i) => `出力 ${i} 検証用の本文です`).join('\n');
-      await page.route(`http://127.0.0.1:${port}/api/states`, async (route) => {
-        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
-          terminals: {
-            '1': { termId: '1', status: 'idle', lastLines },
-            '2': { termId: '2', status: 'idle', lastLines },
-          }, updatedAt: Date.now(),
-        }) });
-      });
-      await page.goto(`http://127.0.0.1:${port}/`);
-      const card = page.locator('.card', { hasText: 'Terminal 2' });
-      await card.locator('.card-head + button.show-previous').click();
-      await card.locator('pre.lines + button.show-previous').click();
-      await expect(card.locator('.card-head + button.show-previous')).toBeFocused();
-      const positions = await page.evaluate(() => ({
-        headTop: document.querySelectorAll('.card')[1].querySelector('.card-head').getBoundingClientRect().top,
-        headerBottom: document.querySelector('header').getBoundingClientRect().bottom,
-      }));
-      expect(positions.headTop).toBeGreaterThanOrEqual(positions.headerBottom);
+      for (const width of [360, 430]) {
+        const page = await browser.newPage({ viewport: { width, height: 700 } });
+        const lastLines = Array.from({ length: 400 }, (_, i) => `出力 ${i} 検証用の本文です`).join('\n');
+        await page.route(`http://127.0.0.1:${port}/api/states`, async (route) => {
+          await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+            terminals: {
+              '1': { termId: '1', status: 'idle', lastLines },
+              '2': { termId: '2', status: 'idle', lastLines },
+            }, updatedAt: Date.now(),
+          }) });
+        });
+        await page.goto(`http://127.0.0.1:${port}/`);
+        const card = page.locator('.card', { hasText: 'Terminal 2' });
+        await card.locator('.card-head + button.show-previous').click();
+        await card.locator('pre.lines + button.show-previous').click();
+        await expect(card.locator('.card-head + button.show-previous')).toBeFocused();
+        const positions = await page.evaluate(() => ({
+          cardTop: document.querySelectorAll('.card')[1].getBoundingClientRect().top,
+          headerBottom: document.querySelector('header').getBoundingClientRect().bottom,
+        }));
+        expect(positions.cardTop - positions.headerBottom, `${width}px のカード枠線とヘッダーの間隔`).toBeGreaterThanOrEqual(8);
+        await page.close();
+      }
     } finally {
       await browser.close();
     }

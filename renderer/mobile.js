@@ -908,10 +908,10 @@ function ensureCard(termId) {
       card.showPrevious.focus({ preventScroll: true });
       var header = document.querySelector("header");
       var headerBottom = header ? header.getBoundingClientRect().bottom : 0;
-      var headTop = card.head.getBoundingClientRect().top;
-      // 折り畳み後の見出しが固定ヘッダーの下や画面外にある場合だけ位置を戻す。
-      if (headTop < headerBottom || headTop >= window.innerHeight) {
-        window.scrollTo(0, window.scrollY + headTop - (header ? header.offsetHeight : 0) - 8);
+      var cardTop = card.root.getBoundingClientRect().top;
+      // 枠線の外端を基準にし、スクロール位置の丸め後もヘッダーとの間隔を確保する。
+      if (cardTop < headerBottom || cardTop >= window.innerHeight) {
+        window.scrollTo(0, Math.floor(window.scrollY + cardTop - (header ? header.offsetHeight : 0) - 8));
       }
     }
   }

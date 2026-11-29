@@ -1693,7 +1693,7 @@ async function openChatFull(id) {
   heading.appendChild(title); heading.appendChild(close); overlay.appendChild(heading);
   var more = document.createElement("button"); more.className = "chat-more"; more.textContent = "さらに前を読み込む"; overlay.appendChild(more);
   var history = document.createElement("div"); history.className = "chat-history"; overlay.appendChild(history);
-  var error = document.createElement("div"); error.setAttribute("role", "status"); overlay.appendChild(error);
+  var error = document.createElement("div"); error.className = "chat-full-error"; error.setAttribute("role", "status"); overlay.appendChild(error);
   var latest = document.createElement("button"); latest.className = "chat-latest"; latest.textContent = "最新へ";
   latest.addEventListener("click", function() { history.scrollTop = history.scrollHeight; latest.hidden = true; }); overlay.appendChild(latest);
   var bottom = document.createElement("div"); bottom.className = "chat-full-bottom";

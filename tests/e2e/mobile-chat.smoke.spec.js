@@ -1,6 +1,47 @@
 const { test, expect, chromium } = require('@playwright/test');
 const { closeApp, getFreePort, launchApp } = require('./helpers/electron-app');
 
+test('full chat keeps choices visible when older history is unavailable', async () => {
+  const port = await getFreePort();
+  const { app, tmpRoot } = await launchApp({ port, prefix: 'vk-terminals-e2e-chat-short-' });
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.route('**/api/mobile-chat?*', route => route.fulfill({ json: {
+      available: true, session: 'example', before: null, end: 100, version: '100',
+      messages: Array.from({ length: 30 }, (_, i) => ({ role: 'user', text: `質問 ${i}`, tools: [] })),
+    } }));
+    await page.goto(`http://127.0.0.1:${port}/`);
+    const card = page.locator('#list .card').first();
+    await expect(card).toBeVisible({ timeout: 15000 });
+    await card.getByRole('button', { name: '全画面で読む' }).click();
+    await expect(page.locator('.chat-full .chat-more')).toBeHidden();
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.waiting = true;
+      chatCard.lastLines = 'どちらにしますか？\n❯ 1. はい\n  2. はい（今後は確認しない）\n  3. いいえ（理由を入力する）\n  4. 中止する';
+      renderChatQuestion(chatCard, document.querySelector('.chat-full .chat-question'));
+    });
+    for (const [width, height, choice] of [[375, 667, 'last'], [390, 844, 'last'], [844, 390, 'first']]) {
+      await page.setViewportSize({ width, height });
+      if (width === 390) {
+        await page.locator('.chat-full .chat-history').evaluate(node => { node.scrollTop = 0; });
+        await expect(page.locator('.chat-full .chat-latest')).toBeVisible();
+      }
+      const layout = await page.locator('.chat-full .chat-question').evaluate((node, selected) => ({
+        choiceBottom: [...node.querySelectorAll('button')][selected === 'last' ? 3 : 0].getBoundingClientRect().bottom,
+        questionBottom: node.getBoundingClientRect().bottom,
+        viewportHeight: innerHeight,
+      }), choice);
+      expect(layout.choiceBottom).toBeLessThanOrEqual(layout.questionBottom);
+      expect(layout.choiceBottom).toBeLessThanOrEqual(layout.viewportHeight);
+    }
+  } finally {
+    await browser.close();
+    await closeApp(app, tmpRoot);
+  }
+});
+
 // フック所有の会話取得 API を差し替え、カードの表示操作をブラウザで確かめる。
 test('mobile chat switches, remembers mode, opens history and shows choices', async () => {
   const port = await getFreePort();

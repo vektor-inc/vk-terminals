@@ -4281,7 +4281,7 @@ function startHttpApi() {
       const generation = agentGenerations.get(query.termId);
       const owner = ptys.has(query.termId) && generation != null
         ? backgroundWork.getSession(query.termId, generation) : null;
-      const page = owner ? readMobileChatPage({ ...owner, before: query.before }) : null;
+      const page = owner ? readMobileChatPage({ ...owner, before: query.before, view: query.view }) : null;
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(page ? { available: true, generation, session: owner.session, ...page } : { available: false }));
       return;

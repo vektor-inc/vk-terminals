@@ -121,7 +121,7 @@ function createBackgroundWorkStore({ getEntry, onChange = () => {}, onSession = 
     restore(id, generation, epoch, { session, project } = {}) {
       this.begin(id, generation, epoch);
       const entry = entries.get(String(id));
-      if (typeof session !== 'string' || !SAFE_ID.test(session) || typeof project !== 'string') return entry.epoch;
+      if (typeof session !== 'string' || !SAFE_ID.test(session) || typeof project !== 'string' || project === '.' || project === '..' || !/^[a-zA-Z0-9_.-]{1,160}$/.test(project)) return entry.epoch;
       entry.session = session;
       entry.project = project;
       for (const { agentId, paths } of listSubagents(project, session, homeDir)) {

@@ -1,6 +1,6 @@
 # Changelog
 
-- [ 機能追加 ] スマートフォン版の Claude Code ペインにチャット表示と会話履歴を追加（[#667](https://github.com/vektor-inc/vk-terminals/issues/667)）
+- [ 機能追加 ] スマートフォン版の Claude Code ペインにチャット表示と会話履歴を追加し、記録の表示・更新とパスの検証を改善（[#667](https://github.com/vektor-inc/vk-terminals/issues/667)）
 
 - [ 不具合修正 ] スマートフォン版の AI ペインで日本語の表示がずれ、履歴や本文が読みにくい問題を修正。古い出力を表示・折り畳みできるように変更（[#666](https://github.com/vektor-inc/vk-terminals/issues/666)）
 

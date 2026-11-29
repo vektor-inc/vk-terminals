@@ -55,7 +55,7 @@ test('mobile chat switches, remembers mode, opens history and shows choices', as
     await page.evaluate(() => {
       const chatCard = Object.values(cards)[0];
       chatCard.waiting = true;
-      chatCard.lastLines = 'どちらにしますか？\n❯ 1. はい\n  2. はい（今後は確認しない）\n  3. いいえ\n  4. 後で';
+      chatCard.lastLines = 'どちらにしますか？\n❯ 1. はい\n  2. はい（今後は確認しない）\n  3. いいえ（理由を入力する）\n  4. 中止する';
       renderChatQuestion(chatCard, document.querySelector('.chat-full .chat-question'));
     });
     const fullQuestion = page.locator('.chat-full .chat-question');

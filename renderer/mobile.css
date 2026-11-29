@@ -988,11 +988,12 @@ button.k.kill.is-locked:active { background: #6b3f3f; border-color: #7c4a4a; }
 .chat-full-button { margin: 8px 12px; }
 .card.chat-active pre.lines, .card.chat-active .show-previous, .card.chat-active .nl-toggle { display: none; }
 button.k.kill { background: transparent; color: #d98080; border-color: #b45e5e; }
-.chat-full { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto auto minmax(0, auto); padding-bottom: env(safe-area-inset-bottom); }
+.chat-full { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto auto auto; padding-bottom: env(safe-area-inset-bottom); }
 .chat-full-head { background: var(--bg); display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; }
 .chat-history { overflow-y: auto; min-height: 0; padding: 0 12px; }
 .chat-full .chat-message { margin: 12px 0; }
-.chat-full-bottom { background: var(--card); padding: 10px 12px; display: grid; gap: 8px; min-height: 0; grid-template-rows: minmax(0, auto) auto; }
+/* 選択肢は内容の高さまで表示し、低い画面では送信行を残して質問欄だけをスクロールさせる。 */
+.chat-full-bottom { background: var(--card); padding: 10px 12px; display: grid; gap: 8px; min-height: 0; max-height: 65vh; max-height: 65dvh; grid-template-rows: minmax(0, auto) auto; }
 .chat-full-bottom .chat-question { min-height: 0; overflow-y: auto; }
 .chat-full-bottom .chat-question.has-choices > div { max-height: 15vh; overflow-y: auto; }
 .chat-full-bottom .sendrow input { min-width: 0; font-size: 16px; }

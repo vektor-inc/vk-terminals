@@ -905,8 +905,14 @@ function ensureCard(termId) {
     expandedOutput[termId] = !expandedOutput[termId];
     syncPreviousOutput(card, termId);
     if (!expandedOutput[termId]) {
-      card.showPrevious.focus();
-      card.root.scrollIntoView({ block: "start" });
+      card.showPrevious.focus({ preventScroll: true });
+      var header = document.querySelector("header");
+      var headerBottom = header ? header.getBoundingClientRect().bottom : 0;
+      var headTop = card.head.getBoundingClientRect().top;
+      // 折り畳み後の見出しが固定ヘッダーの下や画面外にある場合だけ位置を戻す。
+      if (headTop < headerBottom || headTop >= window.innerHeight) {
+        window.scrollTo(0, window.scrollY + headTop - (header ? header.offsetHeight : 0) - 8);
+      }
     }
   }
   showPrevious.addEventListener("click", togglePrevious);

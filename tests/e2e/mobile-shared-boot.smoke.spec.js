@@ -525,6 +525,7 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       const card = page.locator('.card', { hasText: 'Terminal 1' });
       await expect(card).toBeVisible({ timeout: 15_000 });
 
+      await card.locator('.chat-mode button', { hasText: '端末' }).click();
       const sendInput = card.locator('.sendrow input');
       await expect(sendInput).toBeVisible();
       await expect(sendInput).toHaveAttribute('placeholder', 'コマンド/テキスト');

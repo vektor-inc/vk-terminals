@@ -1467,16 +1467,11 @@ let taskRefreshState = null;
 // dual-write 期間: 新 tasks-widget.json が無く旧 tasks-view.json だけがある場合の後方互換注記。
 const WIDGET_LEGACY_NOTICE_TEXT = 'orchestrator の更新が必要な可能性があります';
 
-// waiting 判定用 lastLines バッファの上限（issue #32 対応）。
-//   - LASTLINES_MAX_LINES: 直近 N 行を保持する。
-//     旧実装は 15 行だったが、Claude Code TUI はウィンドウリサイズや recap 表示で
-//     プロンプト枠・「✻ Worked for ...」などの再描画行を数十行単位で吐き出すため、
-//     肝心の確認待ち文（例: 「ご確認をお願いします。…」）がウィンドウから押し出されてしまい
-//     検知できなくなっていた。十分大きめのウィンドウを取って取りこぼしを防ぐ。
-//   - LASTLINES_MAX_CHARS: 行数だけだと「空行が大量に積まれる」状態でもメモリを食わないが、
-//     1 行が極端に長い場合に備えて文字数の上限も設ける（保険）。
+// 表示用と入力待ち判定用の画面は別々の上限で保持する。
 const LASTLINES_MAX_LINES = 200;
 const LASTLINES_MAX_CHARS = 24000;
+const WAITING_SCAN_MAX_LINES = 80;
+const WAITING_SCAN_MAX_CHARS = 8000;
 
 // バックグラウンドサブエージェント数（issue #340）の判定に読む画面末尾の行数。
 // Claude Code のフッター行（"bypass permissions on" 等）と「← N agents」ヒントは
@@ -1515,11 +1510,11 @@ function checkWaiting(paneId) {
   const now = Date.now();
   const excluded = isWaitingCwdExcluded(t.cwdFull, waitingExcludeCwdPatterns);
   const quiescent = isOutputQuiescent({ now, lastOutputTime: t.lastOutputTime });
-  // 静止評価は lastLines（80 行ウィンドウ）全体、上限評価は前回の評価以降に届いた
+  // 静止評価は waitingLines（80 行ウィンドウ）全体、上限評価は前回の評価以降に届いた
   // 出力（recentLines）だけを見る。理由は selectWaitingBuffer のコメント参照。
   const buffer = stripAnsiForDisplay(selectWaitingBuffer({
     quiescent,
-    fullBuffer: t.lastLines,
+    fullBuffer: t.waitingLines,
     recentBuffer: t.recentLines,
   }));
   // findWaitingMatch は真偽値ではなく、一致箇所（前後の文脈込み）の文字列そのものを
@@ -1541,9 +1536,9 @@ function checkWaiting(paneId) {
   t.recentLines = '';
   t.recentScreen.reset();
   // 静止評価・非マッチ・かつ現在入力待ち中のときだけ、点灯根拠がまだ画面
-  // （lastLines）に見えるかを調べる。上の条件に当たらない呼び出しでは
+  // （waitingLines）に見えるかを調べる。上の条件に当たらない呼び出しでは
   // nextWaitingState 側で使われないため計算を省く。
-  //   quiescent が真のとき buffer は selectWaitingBuffer により t.lastLines
+  //   quiescent が真のとき buffer は selectWaitingBuffer により t.waitingLines
   //   （ANSI を落としたもの）そのものになる。
   const onsetStillVisible = (quiescent && !matches && t.waiting && t.waitingOnsetMatch)
     ? containsIgnoringWhitespace(buffer, t.waitingOnsetMatch)
@@ -1556,16 +1551,16 @@ function checkWaiting(paneId) {
   //
   // backfill: waiting = true で、かつ今回は「静止評価での新規マッチ」ではない
   // （matches && quiescent が成立しない）ときだけ、解除判定の照合先そのものである
-  // t.lastLines に対して直接再探索する。上限評価（quiescent = false）でのマッチ
-  // 直後に出力が止まり、次の静止評価が recentLines と lastLines の CR 上書きの
+  // t.waitingLines に対して直接再探索する。上限評価（quiescent = false）でのマッチ
+  // 直後に出力が止まり、次の静止評価が recentLines と waitingLines の CR 上書きの
   // 食い違いで非マッチになるケース（安藤の指摘 MEDIUM と同根）で根拠が null に
   // 固定され続けるのを防ぐ（司の指摘・#352 の再レビュー）。
-  // quiescent な非マッチでここに来た場合は buffer が既に t.lastLines と同一なので、
+  // quiescent な非マッチでここに来た場合は buffer が既に t.waitingLines と同一なので、
   // この再探索は matches と同じ null を返す空振りになるだけで実害は無い。
   let backfillText = null;
   let backfillKey = null;
   if (waiting && !(matches && quiescent)) {
-    const backfillBuffer = stripAnsiForDisplay(t.lastLines);
+    const backfillBuffer = stripAnsiForDisplay(t.waitingLines);
     backfillText = findWaitingMatch(backfillBuffer);
     backfillKey = backfillText !== null ? stripVolatileForKey(backfillText) : null;
   }
@@ -1678,9 +1673,9 @@ function clearWaitingCheckTimer(t) {
 // 途切れた SGR が文字として残り、カーソル位置も末尾に戻って描き直しが別の行に当たる。
 // そのため画面状態（行・カーソル・未完のエスケープ列）を screen に持ち、届いたチャンク
 // だけを適用する。切り詰めはカーソル行も同じだけずらす。戻り値は t.lastLines と同じ文字列。
-function appendWaitingBuffer(screen, data) {
+function appendWaitingBuffer(screen, data, maxLines = LASTLINES_MAX_LINES, maxChars = LASTLINES_MAX_CHARS) {
   screen.write(data);
-  screen.trim(LASTLINES_MAX_LINES, LASTLINES_MAX_CHARS);
+  screen.trim(maxLines, maxChars);
   return screen.text();
 }
 
@@ -1745,6 +1740,8 @@ function markPaneInput(paneId) {
     t.outputTailSinceInput = '';
     t.lastLines = '';
     t.lastScreen.reset();
+    t.waitingLines = '';
+    t.waitingScreen.reset();
     t.recentLines = '';
     t.recentScreen.reset();
     t.waitingOnsetMatch = null;
@@ -2044,6 +2041,7 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     waitingOnsetKey: null,
     lastBeepedOnsetKey: null,
     lastLines: '',
+    waitingLines: '',
     // linesBeforeInput: 入力待ちへの入力で lastLines を空にしたとき、その直前の lastLines を
     //   保持する（issue #623）。/api/states は新しい出力で lastLines に文字が入るまでこちらを返す
     //   （selectReportedScreen 参照）。入力待ちの判定には使わない。
@@ -2059,6 +2057,7 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     // lastLines / recentLines を組み立てる画面状態（カーソル位置・未完のエスケープ列を保持）。
     //   lastLines / recentLines を空にするときは必ず一緒に reset() する。
     lastScreen: createDisplayScreen(),
+    waitingScreen: createDisplayScreen(),
     recentScreen: createDisplayScreen(),
     // recentLines: 前回の waiting 評価以降に届いた出力だけを貯めるバッファ。
     //   上限評価（出力が流れている最中の判定）で使う。lastLines と同じ上限でトリムする。
@@ -2197,6 +2196,7 @@ VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
 
   // Accumulate last lines for waiting detection
   t.lastLines = appendWaitingBuffer(t.lastScreen, data);
+  t.waitingLines = appendWaitingBuffer(t.waitingScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);
   // アプリが入力後の画面を描き始めたら・画面を消したら、入力前に保持した内容は返さない（issue #623）。
   updateLinesBeforeInput(t, {
     output: data,
@@ -2209,7 +2209,7 @@ VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
   }
   // 上限評価（出力が流れている最中の判定）用に、前回の評価以降の出力も別に貯める。
   // checkWaiting() が評価のたびにリセットする（issue vektor-inc/vk-orchestrator#212）。
-  t.recentLines = appendWaitingBuffer(t.recentScreen, data);
+  t.recentLines = appendWaitingBuffer(t.recentScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);
   t.lastOutputTime = Date.now();
   // 判定は出力が静止してから行う（即時判定はしない）。
   scheduleWaitingCheck(paneId);

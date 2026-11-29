@@ -1,6 +1,6 @@
 # Changelog
 
-- [ 不具合修正 ] スマートフォン版の AI ペインで日本語の表示がずれ、履歴や本文が読みにくい問題を修正（[#666](https://github.com/vektor-inc/vk-terminals/issues/666)）
+- [ 不具合修正 ] スマートフォン版の AI ペインで日本語の表示がずれ、履歴や本文が読みにくい問題を修正。古い出力は「前の出力を表示」で広げられるように変更（[#666](https://github.com/vektor-inc/vk-terminals/issues/666)）
 
 ## 1.111.0
 

@@ -23,8 +23,12 @@ const DISPLAY_CASES = [
 test('terminal display: 全角・絵文字の列指定と BS で表示セルを描き直す', () => {
   assert.equal(applyDisplayControls('日\x1b[3G本\x1b[5G語'), '日本語');
   assert.equal(applyDisplayControls('😀\x1b[3GX'), '😀X');
-  assert.equal(applyDisplayControls('日本\x08語'), '日語');
-  assert.equal(applyDisplayControls('日本\x08\x08語'), '語本');
+  assert.equal(applyDisplayControls('日本\x08語'), '日 語');
+  assert.equal(applyDisplayControls('日本\x08\x08語'), '日語');
+  assert.equal(applyDisplayControls('日本\x08\x08  \x08\x08'), '日  ');
+  for (const emoji of ['✅', '❤️', '𠮷', '👨‍👩']) {
+    assert.equal(applyDisplayControls(emoji + '\x1b[3GX'), emoji + 'X');
+  }
   assert.equal(applyDisplayControls('e\u0301\x1b[2GX'), 'éX');
   assert.equal(applyDisplayControls('日\x1b[2Gx'), ' x');
 });

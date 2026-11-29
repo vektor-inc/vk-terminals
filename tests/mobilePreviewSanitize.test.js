@@ -236,3 +236,8 @@ test('mobile preview: PTY イベントをまたぐ CR 再描画も同一行と�
 test('appendAnsiForDisplay: PTY イベントをまたぐ CR は既存行を部分上書きする', () => {
   assert.equal(appendAnsiForDisplay(stripAnsiForDisplay('abc'), '\rXY'), 'XYc');
 });
+
+test('status footer with suffix and truncated agent count is removed', () => {
+  const input = '本文\n⏵⏵ bypass permissions on (shift+tab to cycle) · ← 2 agents · ↓ to manage\n· ← 2 agen…\n← 2 agents · esc to interrupt\n2 agents are reviewing\nbypass permissions on の説明';
+  assert.equal(sanitizeMobilePreviewText(input), '本文\n2 agents are reviewing\nbypass permissions on の説明');
+});

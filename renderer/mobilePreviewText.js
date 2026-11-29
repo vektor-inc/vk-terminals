@@ -50,8 +50,8 @@ function sanitizeMobilePreviewText(s) {
   return s.split("\n").reduce(function(lines, line) {
     var cleaned = line.replace(MOBILE_PREVIEW_DECORATIVE_GLYPH_RE, "");
     // CLI の許可モードとエージェント数のフッターだけを表示から除く。
-    if (/^\s*[⏵▶›>]{1,2}\s*bypass permissions on\s*\(shift\+tab to cycle\)\s*$/i.test(cleaned)
-      || /^\s*(?:←\s*)?\d+ agents?\s*$/i.test(cleaned)) return lines;
+    if (/^\s*(?:[⏵▶›>]\s*){0,2}bypass permissions on\s*\(shift\+tab to cycle\)/i.test(cleaned)
+      || /^\s*(?:←\s*|[⏵▶›>]\s*)+\d+\s*agen(?:ts?|…)?(?=\s|$)/i.test(cleaned)) return lines;
     if (cleaned.trim() === "") {
       if (line.trim() === "") lines.push(cleaned);
       return lines;
@@ -63,6 +63,13 @@ function sanitizeMobilePreviewText(s) {
 
 function tail(s, n) { return s.length > n ? s.slice(s.length - n) : s; }
 
+function tailLines(s, n) {
+  if (s.length <= n) return s;
+  var start = s.length - n;
+  var newline = s.indexOf("\n", start);
+  return newline < 0 ? s.slice(start) : s.slice(newline + 1);
+}
+
 function isSafeHttpUrl(u) {
   return urlSafety.isSafeHttpUrl(u);
 }
@@ -72,6 +79,7 @@ function isSafeHttpUrl(u) {
     stripAnsi: stripAnsi,
     sanitizeMobilePreviewText: sanitizeMobilePreviewText,
     tail: tail,
+    tailLines: tailLines,
     isSafeHttpUrl: isSafeHttpUrl
   };
 });

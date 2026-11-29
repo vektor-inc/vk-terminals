@@ -779,6 +779,7 @@ function movePane(termId, delta) {
 // 再描画・復活をまたいで状態を一致させる。
 var COLLAPSE_KEY = "vkt.collapsed";
 var collapsed = {}; // termId -> bool
+var expandedOutput = {}; // termId -> bool
 try {
   var saved = localStorage.getItem(COLLAPSE_KEY);
   if (saved) {
@@ -805,7 +806,6 @@ function toggleCollapse(termId) {
   if (!c) return;
   collapsed[termId] = !collapsed[termId];
   syncCollapseUI(c, termId);
-  if (!collapsed[termId]) c.pre.scrollTop = c.pre.scrollHeight;
   saveCollapsed();
 }
 
@@ -869,6 +869,20 @@ function ensureCard(termId) {
     }
   });
 
+  var showPrevious = document.createElement("button");
+  showPrevious.type = "button";
+  showPrevious.className = "show-previous";
+  showPrevious.textContent = "前の出力を表示";
+  showPrevious.hidden = true;
+  showPrevious.addEventListener("click", function() {
+    expandedOutput[termId] = true;
+    var card = cards[termId];
+    if (card) {
+      card.pre.textContent = VKMobilePreview.tailLines(card.fullText || "", 16000);
+      card.lastText = card.pre.textContent;
+      card.showPrevious.hidden = true;
+    }
+  });
   var pre = document.createElement("pre"); pre.className = "lines";
 
   var actions = document.createElement("div"); actions.className = "actions";
@@ -906,10 +920,10 @@ function ensureCard(termId) {
   killRow.appendChild(killBtn);
   actions.appendChild(killRow);
 
-  root.appendChild(head); root.appendChild(pre); root.appendChild(actions);
+  root.appendChild(head); root.appendChild(showPrevious); root.appendChild(pre); root.appendChild(actions);
   list.appendChild(root);
 
-  cards[termId] = { root: root, pre: pre, name: name, cwd: cwd, dot: dot, badge: badge,
+  cards[termId] = { root: root, pre: pre, showPrevious: showPrevious, name: name, cwd: cwd, dot: dot, badge: badge,
     title: title,
     prLink: prLink, prIcon: prIcon, head: head, chevron: chevron, orderControls: orderControls, killBtn: killBtn,
     moveUpBtn: moveUpBtn, moveDownBtn: moveDownBtn };
@@ -1222,12 +1236,12 @@ function render(data) {
     var cleaned = sanitizeMobilePreviewText(stripAnsi(t.lastLines || ""))
       .replace(/\n{3,}/g, "\n\n")
       .trim();
-    var next = tail(cleaned, 16000);
+    c.fullText = cleaned;
+    var next = VKMobilePreview.tailLines(cleaned, expandedOutput[termId] ? 16000 : 3000);
+    c.showPrevious.hidden = !!expandedOutput[termId] || next === cleaned;
     if (next !== c.lastText) {
-      var stick = (c.pre.scrollHeight - c.pre.scrollTop - c.pre.clientHeight) <= 24;
       c.pre.textContent = next;
       c.lastText = next;
-      if (stick) c.pre.scrollTop = c.pre.scrollHeight;
     }
     // 折り畳み状態を毎回当て直す（再描画・端末の消失→復活をまたいで一致させる）
     syncCollapseUI(c, termId);

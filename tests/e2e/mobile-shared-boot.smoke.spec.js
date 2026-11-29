@@ -389,172 +389,34 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
   });
 
   // ─── 旧 mobile-preview-order-scroll.smoke.spec.js（PR #131 / issue #130） ─
-  test('モバイルプレビュー: 末尾に罫線再描画が大量に溜まっても直近の読める本文が残り、最新（末尾）まで表示される', async () => {
+  test('モバイルプレビュー: 初期表示は末尾約3000文字、前の出力を表示すると更新後も広い表示を保つ', async () => {
     const browser = await chromium.launch();
     try {
       await waitForTermId(port, '1');
-
-      const context = await browser.newContext();
-      const page = await context.newPage();
-
-      const readable = [
-        '実行結果: ビルドに成功しました',
-        'Build completed successfully in 3.2s',
-        'テスト 42 件がすべてパスしました',
-        'Next step: デプロイを実行してください',
-      ];
-      const decorativeBlock = [
-        '╭────────────────────────────────────────────────────╮',
-        '│ >                                                    │',
-        '╰────────────────────────────────────────────────────╯',
-        '✻ Compacting conversation…',
-        '·······································',
-      ];
-      const lines = readable.slice();
-      for (let i = 0; i < 60; i++) {
-        for (const l of decorativeBlock) lines.push(l);
-      }
-      const injectedLastLines = lines.join('\n');
-
-      const decorativeTailLen = injectedLastLines.length -
-        injectedLastLines.indexOf('╭');
-      expect(decorativeTailLen).toBeGreaterThan(1400);
-
+      const page = await browser.newPage();
+      const lines = Array.from({ length: 400 }, (_, i) => `出力 ${String(i).padStart(3, '0')} 検証用の本文です`);
+      let currentLastLines = lines.join('\n');
       await page.route(`http://127.0.0.1:${port}/api/states`, async (route) => {
-        const injected = {
-          terminals: {
-            '1': {
-              termId: '1',
-              status: 'idle',
-              displayTitle: null,
-              lastLines: injectedLastLines,
-            },
-          },
-          updatedAt: Date.now(),
-        };
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify(injected),
-        });
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+          terminals: { '1': { termId: '1', status: 'idle', lastLines: currentLastLines } }, updatedAt: Date.now(),
+        }) });
       });
-
       await page.goto(`http://127.0.0.1:${port}/`);
-
       const card = page.locator('.card', { hasText: 'Terminal 1' });
       const pre = card.locator('pre.lines');
-      await expect(pre).toBeVisible({ timeout: 15_000 });
-
-      const text = await pre.textContent();
-      expect(text).toContain('ビルドに成功しました');
-      expect(text).toContain('テスト 42 件がすべてパスしました');
-      expect(text).not.toContain('╭');
-      expect(text).not.toContain('│');
-      expect(text).not.toContain('✻');
-
-      const maxHeightPx = await pre.evaluate((el) => parseFloat(getComputedStyle(el).maxHeight));
-      expect(maxHeightPx).not.toBe(240);
-      expect(maxHeightPx).toBeGreaterThan(240);
-
-      const minHeightPx = await pre.evaluate((el) => parseFloat(getComputedStyle(el).minHeight));
-      expect(minHeightPx).toBeGreaterThanOrEqual(130);
-
-      const metrics = await pre.evaluate((el) => ({
-        scrollTop: el.scrollTop,
-        clientHeight: el.clientHeight,
-        scrollHeight: el.scrollHeight,
-      }));
-      expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
-      const distanceFromBottom = metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight;
-      expect(distanceFromBottom).toBeLessThanOrEqual(24);
-    } finally {
-      await browser.close();
-    }
-  });
-
-  test('モバイルプレビュー: 上スクロール中は更新で位置が引き戻されず、折り畳み→展開で最下部が表示される', async () => {
-    const browser = await chromium.launch();
-    try {
-      await waitForTermId(port, '1');
-
-      const context = await browser.newContext();
-      const page = await context.newPage();
-
-      const decorativeBlock = [
-        '╭────────────────────────────────────────────────────╮',
-        '│ >                                                    │',
-        '╰────────────────────────────────────────────────────╯',
-        '✻ Compacting conversation…',
-        '·······································',
-      ];
-      const buildLines = () => {
-        const readable = [
-          '実行結果: ビルドに成功しました',
-          'Build completed successfully in 3.2s',
-          'テスト 42 件がすべてパスしました',
-          'Next step: デプロイを実行してください',
-        ];
-        const lines = readable.slice();
-        for (let i = 0; i < 60; i++) {
-          for (const l of decorativeBlock) lines.push(l);
-        }
-        return lines.join('\n');
-      };
-      let currentLastLines = buildLines();
-
-      await page.route(`http://127.0.0.1:${port}/api/states`, async (route) => {
-        const injected = {
-          terminals: {
-            '1': {
-              termId: '1',
-              status: 'idle',
-              displayTitle: null,
-              lastLines: currentLastLines,
-            },
-          },
-          updatedAt: Date.now(),
-        };
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify(injected),
-        });
-      });
-
-      await page.goto(`http://127.0.0.1:${port}/`);
-
-      const card = page.locator('.card', { hasText: 'Terminal 1' });
-      const pre = card.locator('pre.lines');
-      await expect(pre).toBeVisible({ timeout: 15_000 });
-
-      await expect.poll(async () => pre.evaluate((el) => el.scrollHeight - el.clientHeight))
-        .toBeGreaterThan(24);
-
-      await pre.evaluate((el) => { el.scrollTop = 0; });
-
-      currentLastLines = currentLastLines + '\n追加の新しい出力行です new appended output line';
-
-      let maxScrollTopSeen = 0;
-      const observeDeadline = Date.now() + 3500;
-      while (Date.now() < observeDeadline) {
-        const st = await pre.evaluate((el) => el.scrollTop);
-        if (st > maxScrollTopSeen) maxScrollTopSeen = st;
-        await new Promise((r) => setTimeout(r, 300));
-      }
-      expect(maxScrollTopSeen).toBeLessThanOrEqual(24);
-
-      const textAfter = await pre.textContent();
-      expect(textAfter).toContain('new appended output line');
-
-      const head = card.locator('.card-head');
-      await head.click();
-      await expect(card).toHaveClass(/collapsed/);
-      await head.click();
-      await expect(card).not.toHaveClass(/collapsed/);
-
-      await expect.poll(async () => pre.evaluate((el) =>
-        el.scrollHeight - el.scrollTop - el.clientHeight
-      )).toBeLessThanOrEqual(24);
+      const previous = card.getByRole('button', { name: '前の出力を表示' });
+      await expect(previous).toBeVisible();
+      await expect(pre).toContainText('出力 399');
+      expect(await pre.textContent()).not.toContain('出力 000');
+      expect((await pre.textContent()).length).toBeLessThanOrEqual(3000);
+      await previous.click();
+      await expect(previous).toBeHidden();
+      await expect(pre).toContainText('出力 000');
+      currentLastLines += '\n追加の新しい出力行です';
+      await expect(pre).toContainText('追加の新しい出力行です', { timeout: 6000 });
+      await expect(pre).toContainText('出力 000');
+      await expect(card.locator('.actions')).toBeVisible();
+      expect(await pre.evaluate((el) => getComputedStyle(el).overflowY)).not.toBe('auto');
     } finally {
       await browser.close();
     }

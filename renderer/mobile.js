@@ -779,6 +779,25 @@ function movePane(termId, delta) {
 // 再描画・復活をまたいで状態を一致させる。
 var COLLAPSE_KEY = "vkt.collapsed";
 var collapsed = {}; // termId -> bool
+var expandedOutput = {}; // termId -> bool
+
+// 表示文字数と開閉ボタンを、保持中の全文と開閉状態からそろえる。
+function syncPreviousOutput(card, termId) {
+  var fullText = card.fullText || "";
+  var canExpand = VKMobilePreview.tailLines(fullText, 3000) !== fullText;
+  if (!canExpand) expandedOutput[termId] = false;
+  var expanded = !!expandedOutput[termId];
+  var next = VKMobilePreview.tailLines(fullText, expanded ? 16000 : 3000);
+  card.showPrevious.hidden = !canExpand;
+  card.showPrevious.textContent = expanded ? "前の出力をたたむ" : "前の出力を表示";
+  card.showPrevious.setAttribute("aria-expanded", String(expanded));
+  card.collapsePrevious.hidden = !expanded;
+  card.collapsePrevious.setAttribute("aria-expanded", String(expanded));
+  if (next !== card.lastText) {
+    card.pre.textContent = next;
+    card.lastText = next;
+  }
+}
 try {
   var saved = localStorage.getItem(COLLAPSE_KEY);
   if (saved) {
@@ -805,7 +824,6 @@ function toggleCollapse(termId) {
   if (!c) return;
   collapsed[termId] = !collapsed[termId];
   syncCollapseUI(c, termId);
-  if (!collapsed[termId]) c.pre.scrollTop = c.pre.scrollHeight;
   saveCollapsed();
 }
 
@@ -869,6 +887,36 @@ function ensureCard(termId) {
     }
   });
 
+  var showPrevious = document.createElement("button");
+  showPrevious.type = "button";
+  showPrevious.className = "show-previous";
+  showPrevious.textContent = "前の出力を表示";
+  showPrevious.setAttribute("aria-expanded", "false");
+  showPrevious.hidden = true;
+  var collapsePrevious = document.createElement("button");
+  collapsePrevious.type = "button";
+  collapsePrevious.className = "show-previous";
+  collapsePrevious.textContent = "前の出力をたたむ";
+  collapsePrevious.setAttribute("aria-expanded", "true");
+  collapsePrevious.hidden = true;
+  function togglePrevious() {
+    var card = cards[termId];
+    if (!card) return;
+    expandedOutput[termId] = !expandedOutput[termId];
+    syncPreviousOutput(card, termId);
+    if (!expandedOutput[termId]) {
+      card.showPrevious.focus({ preventScroll: true });
+      var header = document.querySelector("header");
+      var headerBottom = header ? header.getBoundingClientRect().bottom : 0;
+      var cardTop = card.root.getBoundingClientRect().top;
+      // 枠線の外端を基準にし、スクロール位置の丸め後もヘッダーとの間隔を確保する。
+      if (cardTop < headerBottom || cardTop >= window.innerHeight) {
+        window.scrollTo(0, Math.floor(window.scrollY + cardTop - (header ? header.offsetHeight : 0) - 8));
+      }
+    }
+  }
+  showPrevious.addEventListener("click", togglePrevious);
+  collapsePrevious.addEventListener("click", togglePrevious);
   var pre = document.createElement("pre"); pre.className = "lines";
 
   var actions = document.createElement("div"); actions.className = "actions";
@@ -906,10 +954,10 @@ function ensureCard(termId) {
   killRow.appendChild(killBtn);
   actions.appendChild(killRow);
 
-  root.appendChild(head); root.appendChild(pre); root.appendChild(actions);
+  root.appendChild(head); root.appendChild(showPrevious); root.appendChild(pre); root.appendChild(collapsePrevious); root.appendChild(actions);
   list.appendChild(root);
 
-  cards[termId] = { root: root, pre: pre, name: name, cwd: cwd, dot: dot, badge: badge,
+  cards[termId] = { root: root, pre: pre, showPrevious: showPrevious, collapsePrevious: collapsePrevious, name: name, cwd: cwd, dot: dot, badge: badge,
     title: title,
     prLink: prLink, prIcon: prIcon, head: head, chevron: chevron, orderControls: orderControls, killBtn: killBtn,
     moveUpBtn: moveUpBtn, moveDownBtn: moveDownBtn };
@@ -1222,13 +1270,8 @@ function render(data) {
     var cleaned = sanitizeMobilePreviewText(stripAnsi(t.lastLines || ""))
       .replace(/\n{3,}/g, "\n\n")
       .trim();
-    var next = tail(cleaned, 4000);
-    if (next !== c.lastText) {
-      var stick = (c.pre.scrollHeight - c.pre.scrollTop - c.pre.clientHeight) <= 24;
-      c.pre.textContent = next;
-      c.lastText = next;
-      if (stick) c.pre.scrollTop = c.pre.scrollHeight;
-    }
+    c.fullText = cleaned;
+    syncPreviousOutput(c, termId);
     // 折り畳み状態を毎回当て直す（再描画・端末の消失→復活をまたいで一致させる）
     syncCollapseUI(c, termId);
   });

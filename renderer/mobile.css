@@ -126,11 +126,15 @@ a.pr-link .pr-icon { font-size: 10px; opacity: 0.85; line-height: 1; flex: none;
   background: #20242b; cursor: default; opacity: 0.62; }
 .pane-order-button:disabled:active { background: #20242b; }
 pre.lines { margin: 0; padding: 10px 12px; background: #0d0f13; color: #c8ccd2;
-  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; line-height: 1.5;
-  white-space: pre-wrap; word-break: break-word; min-height: 140px; max-height: min(35vh, 364px); overflow-y: auto;
-  -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 15px; line-height: 1.6;
+  white-space: pre-wrap; word-break: break-word; min-height: 140px;
   border-top: 1px solid var(--card-border); }
-.card.collapsed pre.lines, .card.collapsed .actions { display: none; }
+.show-previous { display: block; margin: 8px 12px; padding: 10px 14px; min-height: 44px;
+  border: 1px solid #606c7c; border-radius: 8px; background: #262b33; color: var(--fg);
+  font-size: 14px; font-weight: 600; cursor: pointer; }
+.show-previous[hidden] { display: none; }
+.show-previous:focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
+.card.collapsed .show-previous, .card.collapsed pre.lines, .card.collapsed .actions { display: none; }
 .actions { padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 7px; }
 .row { display: flex; gap: 6px; flex-wrap: wrap; }
 button.k { flex: 1 1 auto; min-width: 44px; padding: 9px 6px; border-radius: 8px;

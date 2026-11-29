@@ -41,7 +41,7 @@ function stripAnsi(s) {
 }
 
 // Claude Code などの CLI スピナー / プログレス描画で残りやすい装飾グリフ。
-// 入力待ち検知と共有する lastLines には影響させず、モバイルプレビュー表示だけで除去する。
+// 表示用 lastLines と判定用 waitingLines には影響させず、モバイルプレビュー表示だけで除去する。
 var MOBILE_PREVIEW_DECORATIVE_GLYPH_RE = /[✻✽✶✷✴✳✢✥✦✧✩✪✫✬✭✮✯✰✱✲✵✸✹✺✼✾✿·]/g;
 var MOBILE_PREVIEW_READABLE_LINE_RE = /[A-Za-z぀-ヿ㐀-䶿一-鿿豈-﫿가-힯０-９Ａ-Ｚａ-ｚｦ-ﾟ]/;
 
@@ -49,6 +49,9 @@ function sanitizeMobilePreviewText(s) {
   if (!s) return "";
   return s.split("\n").reduce(function(lines, line) {
     var cleaned = line.replace(MOBILE_PREVIEW_DECORATIVE_GLYPH_RE, "");
+    // CLI の許可モードとエージェント数のフッターだけを表示から除く。
+    if (/^\s*(?:[⏵▶]\s*){0,2}bypass permissions on\s*\(shift\+tab to cycle\)/i.test(cleaned)
+      || /^\s*(?:←\s*|[⏵▶]\s*)+\d+\s*agen(?:ts?|…)?(?=\s|$)/i.test(cleaned)) return lines;
     if (cleaned.trim() === "") {
       if (line.trim() === "") lines.push(cleaned);
       return lines;
@@ -60,6 +63,13 @@ function sanitizeMobilePreviewText(s) {
 
 function tail(s, n) { return s.length > n ? s.slice(s.length - n) : s; }
 
+function tailLines(s, n) {
+  if (s.length <= n) return s;
+  var start = s.length - n;
+  var newline = s.indexOf("\n", start);
+  return newline < 0 ? s.slice(start) : s.slice(newline + 1);
+}
+
 function isSafeHttpUrl(u) {
   return urlSafety.isSafeHttpUrl(u);
 }
@@ -69,6 +79,7 @@ function isSafeHttpUrl(u) {
     stripAnsi: stripAnsi,
     sanitizeMobilePreviewText: sanitizeMobilePreviewText,
     tail: tail,
+    tailLines: tailLines,
     isSafeHttpUrl: isSafeHttpUrl
   };
 });

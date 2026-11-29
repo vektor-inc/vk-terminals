@@ -96,6 +96,8 @@ function createHarness() {
     screenIdentifier: null,
     screenIdentifierGeneration: null,
     lastScreen: createDisplayScreen(),
+    waitingScreen: createDisplayScreen(),
+    waitingLines: '',
     recentScreen: createDisplayScreen(),
     recentLines: '',
     lastOutputTime: now,
@@ -108,8 +110,10 @@ function createHarness() {
     Object,
     Number,
     decodeURIComponent,
-    LASTLINES_MAX_LINES: 80,
-    LASTLINES_MAX_CHARS: 8000,
+    LASTLINES_MAX_LINES: 200,
+    LASTLINES_MAX_CHARS: 24000,
+    WAITING_SCAN_MAX_LINES: 80,
+    WAITING_SCAN_MAX_CHARS: 8000,
     stripAnsiForDisplay,
     shouldBeepForPaneWaiting,
     waitingExcludeCwdPatterns: [],
@@ -128,7 +132,7 @@ function createHarness() {
   const markPaneInputSource = sliceSource(appSource, 'function markPaneInput(paneId)', 'function clearRunningIdleTimer(t)');
   vm.runInContext([
     sliceSource(appSource, 'function checkWaiting(paneId)', 'function scheduleWaitingCheck(paneId)'),
-    sliceSource(appSource, 'function appendWaitingBuffer(screen, data)', '// バックグラウンドサブエージェント数（issue #340）を'),
+    sliceSource(appSource, 'function appendScreenBuffer(screen, data, maxLines', '// バックグラウンドサブエージェント数（issue #340）を'),
     markPaneInputSource,
     sliceSource(appSource, "VKIpc.on('terminal:data',", "VKIpc.on('terminal:exit',"),
     sliceSource(appSource, "VKIpc.on('terminal:engine-changed',", '// ─── Status update from main'),
@@ -208,7 +212,7 @@ test('入力直後に判定が走っても、保持した確認画面で入力�
   h.settle();
   assert.equal(h.pane.waiting, false);
   assert.equal(h.pane.structuralWaiting, false);
-  assert.equal(h.pane.lastLines, '', '判定用の lastLines は入力時に空にしたまま');
+  assert.equal(h.pane.lastLines, '', '表示用の lastLines は入力時に空にしたまま');
   assert.equal(h.beeps.length, 1);
   assert.match(h.api().lastLines, /1\. Open restricted/, 'API には確認画面を返し続ける');
 });
@@ -283,4 +287,16 @@ test('起動し直しで世代の変わった出力が届いたら、文字を�
   h.output('\x1b[?25l');
   assert.equal(h.pane.linesBeforeInput, '');
   assert.doesNotMatch(h.api().lastLines, /Open restricted/);
+});
+
+test('表示履歴を増やしても入力待ち判定は末尾80行・8000文字だけを見る', () => {
+  const h = createHarness();
+  h.output('Do you want to proceed?\r\n' + Array.from({ length: 100 }, (_, i) => `普通の出力 ${i}`).join('\r\n'));
+  h.settle();
+  assert.equal(h.pane.waiting, false);
+  assert.match(h.api().lastLines, /Do you want to proceed\?/);
+  assert.doesNotMatch(h.pane.waitingLines, /Do you want to proceed\?/);
+  h.output(Array.from({ length: 15 }, () => 'X'.repeat(800)).join('\r\n'));
+  assert.ok(h.api().lastLines.length > 8000);
+  assert.ok(h.pane.waitingLines.length <= 8000);
 });

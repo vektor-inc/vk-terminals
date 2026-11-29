@@ -41,7 +41,7 @@
 //   そこで、静止評価にも解除経路を追加した（nextWaitingState の onsetStillVisible /
 //   findWaitingMatch / containsIgnoringWhitespace）。点灯の根拠になった実際の
 //   マッチ文字列（前後に文脈を含めたもの。理由は findWaitingMatch 参照）を記録し、
-//   静止評価で非マッチのときに「その文字列が判定バッファ（lastLines）から消えているか」
+//   静止評価で非マッチのときに「その文字列が判定バッファ（waitingLines）から消えているか」
 //   を空白・改行を無視した包含比較で確かめる。消えていれば解除し、残っていれば
 //   現状維持する。
 //     - 「消えている」＝疎な出力で 80 行バッファから実際に押し出された（#352 のケース）
@@ -156,7 +156,7 @@ const WAITING_PATTERNS = [
   // Claude Code の AskUserQuestion 自体は上の `Enter to select` フッターで
   // 確定検知できるため、ここは網羅性ではなく **誤検知抑制** を優先して
   // `m` フラグ無しでバッファ全体の末尾にのみアンカーする。
-  // `m` を付けると `lastLines` バッファ（最大 80 行）に残る過去の質問行に
+  // `m` を付けると `waitingLines` バッファ（最大 80 行）に残る過去の質問行に
   // 反応して running 中も waiting に張り付くため、その挙動を避ける。
   /[？]\s*$/,
 ];
@@ -205,7 +205,7 @@ const WAITING_ONSET_CONTEXT_CHARS = 24;
 //
 // 配列順で最初に当たったパターンの最初の一致ではなく、**バッファ内で最も後ろ
 // （index が最大）の一致**を採る（安藤の指摘・再レビュー HIGH）。
-//   判定バッファ（lastLines）は 80 行のスクロールバックなので、先頭側には
+//   判定バッファ（waitingLines）は 80 行のスクロールバックなので、先頭側には
 //   すでに画面から流れ去った古い一致（例: 何行も前に流れた "Press Enter to
 //   continue" というログ）が残っていることがある。配列順で最初に見つかった
 //   ものを採ると、画面下端の本物のダイアログより先にそちらを返してしまう。
@@ -451,7 +451,7 @@ function isOutputQuiescent({ now, lastOutputTime, quiescenceMs = WAITING_QUIESCE
 // 判定に使うバッファを、判定の種類で使い分ける（issue vektor-inc/vk-orchestrator#212）。
 //   - 静止評価（quiescent = true / 出力が止まっている）
 //       画面に残っているダイアログを拾う必要があるため、直近ウィンドウ全体
-//       （fullBuffer = lastLines / 80 行）で判定する。
+//       （fullBuffer = waitingLines / 80 行）で判定する。
 //   - 上限評価（quiescent = false / 出力が流れている）
 //       前回の評価以降に届いた出力だけ（recentBuffer）で判定する。
 //       ウィンドウ全体を見ると、点灯のもとになった文言が 80 行バッファから押し出される
@@ -461,14 +461,14 @@ function isOutputQuiescent({ now, lastOutputTime, quiescenceMs = WAITING_QUIESCE
 //
 // 揺り戻しの自己修復:
 //   本物のダイアログが出ている最中に別プロセスが出力を流し続けると、上限評価で
-//   いったん解除され得る。その場合も出力が止まった時点の静止評価で lastLines 全体を
+//   いったん解除され得る。その場合も出力が止まった時点の静止評価で waitingLines 全体を
 //   見直して再点灯するため、状態は自己修復する（ビープはクールダウンで抑止される）。
 function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer }) {
   return (quiescent ? fullBuffer : recentBuffer) || '';
 }
 
-// 入力待ちへの入力で判定用の lastLines を空にしたあと、/api/states に返す画面を決める（issue #623）。
-//   判定用の lastLines は入力時に空にする（古い確認画面で入力待ちが再点灯しないように）。
+// 入力待ちへの入力で表示用 lastLines を空にしたあと、/api/states に返す画面を決める（issue #623）。
+//   表示用 lastLines と判定用 waitingLines は入力時に空にする（古い確認画面で入力待ちが再点灯しないように）。
 //   一方、入力を受けたアプリが画面を描き直さないと、画面には確認画面が残ったまま lastLines は
 //   空のままになり、外部から確認画面が見えなくなる。そのため、新しい出力で lastLines に文字が
 //   入るまでは、入力の直前に保持しておいた内容（linesBeforeInput）を返す。
@@ -542,20 +542,20 @@ function nextWaitingState({ prev, matches, excluded = false, quiescent, onsetSti
 // nextWaitingState が決めた waiting の値をそのまま受け取り、判定はしない。
 //
 //   - waiting が false → 根拠は無意味なので両方 null に戻す（除外・解除のいずれでも）。
-//   - matches && quiescent（今回、判定に使ったバッファ = lastLines で新たにマッチ
+//   - matches && quiescent（今回、判定に使ったバッファ = waitingLines で新たにマッチ
 //     した） → 最新のマッチ文字列・キーに更新する。
 //   - それ以外で、根拠がまだ無い（prevOnsetMatch が無い） → backfill（呼び出し側が
-//     t.lastLines へ直接再探索した結果）が取れていれば、それで埋める。
+//     t.waitingLines へ直接再探索した結果）が取れていれば、それで埋める。
 //     このケースが必要になった経緯: 上限評価（quiescent = false）で末尾アンカー系
 //     パターン（例: /[？]\s*$/）がマッチして waiting = true になった直後、出力が
-//     止まると次の静止評価は t.lastLines を見るが、recentLines との CR 上書きの
+//     止まると次の静止評価は t.waitingLines を見るが、recentLines との CR 上書きの
 //     食い違いで非マッチになることがある（安藤の指摘 MEDIUM と同根）。すると根拠が
 //     null のまま onsetStillVisible が undefined（fail-safe で現状維持）に固定され、
 //     以降ペインが疎な出力になると #352 の症状がこの経路をすり抜けて残る
 //     （司の指摘・再レビュー）。backfill は「解除判定の照合先そのものである
-//     lastLines に対して直接再探索し、拾えたら記録する」ことでこれを塞ぐ。
+//     waitingLines に対して直接再探索し、拾えたら記録する」ことでこれを塞ぐ。
 //     取れなければ null のまま（fail-safe。#91 への影響は無い — 「その時点で実際に
-//     lastLines に存在する文字列」しか記録しないため、#91 が守る「本物の確認待ちを
+//     waitingLines に存在する文字列」しか記録しないため、#91 が守る「本物の確認待ちを
 //     誤解除しない」という性質をそのまま引き継ぐ）。
 //   - それ以外（根拠は既にある、または backfill も無い） → 前回の値をそのまま保つ。
 function nextWaitingOnset({
@@ -792,7 +792,7 @@ const CLAUDE_CODE_FOOTER_PATTERN = /\?\s*for\s+shortcuts|shift\+tab\s+to\s+cycle
 // 削ってから判定していたが、`+` の末尾アンカー付き量指定子は入力次第で二次の
 // バックトラッキングを起こし、実測で 5 万文字の入力に 1.5 秒かかった。
 // `translateToString(true)` は末尾空白を落とすため通常は到達しないが、
-// この関数自体は export された汎用の純粋関数であり、将来 lastLines（最大 8000 字）
+// この関数自体は export された汎用の純粋関数であり、判定用 waitingLines（最大 8000 字）
 // のような長い文字列を渡されても安全なように、末尾の空白・CR ごと省略記号にまとめて
 // 一度でマッチさせる形に変更した（実測 1.5s → 0.035ms）。
 function isTruncatedLine(line) {

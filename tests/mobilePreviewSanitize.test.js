@@ -104,6 +104,23 @@ test('sanitizeMobilePreviewText: 半角カナと全角英数だけの本文行�
   assert.equal(sanitizeMobilePreviewText(input), input);
 });
 
+test('mobile preview: CLI ステータス行のみ除き、本文は保持する', () => {
+  const input = '本文\n⏵⏵ bypass permissions on (shift+tab to cycle)\n← 2 agents\n2 agents are reviewing\nbypass permissions on の説明';
+  assert.equal(sanitizeMobilePreviewText(input), '本文\n2 agents are reviewing\nbypass permissions on の説明');
+});
+
+test('mobile preview: プロンプトと引用の agents 本文行を保持する', () => {
+  const input = '> 3 agents を並列で動かして\n› 2 agents are running\n> 引用の文\nok';
+  assert.equal(sanitizeMobilePreviewText(input), input);
+});
+
+test('mobile preview: 4000 文字を超える本文も末尾 16000 文字に残る', () => {
+  const input = '開始行\n' + '文章です。'.repeat(1600);
+  const preview = tailString(sanitizeMobilePreviewText(input), 16000);
+  assert.ok(preview.length > 4000);
+  assert.ok(preview.includes('開始行'));
+});
+
 test('mobile preview: CR で再描画された日本語行を途中改行として残さない', () => {
   const redraw = [
     'ペイン',
@@ -223,4 +240,9 @@ test('mobile preview: PTY イベントをまたぐ CR 再描画も同一行と�
 
 test('appendAnsiForDisplay: PTY イベントをまたぐ CR は既存行を部分上書きする', () => {
   assert.equal(appendAnsiForDisplay(stripAnsiForDisplay('abc'), '\rXY'), 'XYc');
+});
+
+test('status footer with suffix and truncated agent count is removed', () => {
+  const input = '本文\n⏵⏵ bypass permissions on (shift+tab to cycle) · ← 2 agents · ↓ to manage\n· ← 2 agen…\n← 2 agents · esc to interrupt\n2 agents are reviewing\nbypass permissions on の説明';
+  assert.equal(sanitizeMobilePreviewText(input), '本文\n2 agents are reviewing\nbypass permissions on の説明');
 });

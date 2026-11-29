@@ -1,0 +1,222 @@
+const { test, expect, chromium } = require('@playwright/test');
+const { closeApp, getFreePort, launchApp } = require('./helpers/electron-app');
+
+test('full chat keeps choices visible when older history is unavailable', async () => {
+  const port = await getFreePort();
+  const { app, tmpRoot } = await launchApp({ port, prefix: 'vk-terminals-e2e-chat-short-' });
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.route('**/api/mobile-chat?*', route => route.fulfill({ json: {
+      available: true, session: 'example', before: null, end: 100, version: '100',
+      messages: Array.from({ length: 30 }, (_, i) => ({ role: 'user', text: `質問 ${i}`, tools: [] })),
+    } }));
+    await page.goto(`http://127.0.0.1:${port}/`);
+    const card = page.locator('#list .card').first();
+    await expect(card).toBeVisible({ timeout: 15000 });
+    await card.getByRole('button', { name: '全画面で読む' }).click();
+    await expect(page.locator('.chat-full .chat-more')).toBeHidden();
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.waiting = true;
+      chatCard.lastLines = 'どちらにしますか？\n❯ 1. はい\n  2. はい（今後は確認しない）\n  3. いいえ（理由を入力する）\n  4. 中止する';
+      renderChatQuestion(chatCard, document.querySelector('.chat-full .chat-question'));
+    });
+    for (const [width, height, choice] of [[375, 667, 'last'], [390, 844, 'last'], [844, 390, 'first']]) {
+      await page.setViewportSize({ width, height });
+      if (width === 390) {
+        await page.locator('.chat-full .chat-history').evaluate(node => { node.scrollTop = 0; });
+        await expect(page.locator('.chat-full .chat-latest')).toBeVisible();
+      }
+      const layout = await page.locator('.chat-full .chat-question').evaluate((node, selected) => ({
+        choiceBottom: [...node.querySelectorAll('button')][selected === 'last' ? 3 : 0].getBoundingClientRect().bottom,
+        questionBottom: node.getBoundingClientRect().bottom,
+        viewportHeight: innerHeight,
+      }), choice);
+      expect(layout.choiceBottom).toBeLessThanOrEqual(layout.questionBottom);
+      expect(layout.choiceBottom).toBeLessThanOrEqual(layout.viewportHeight);
+    }
+  } finally {
+    await browser.close();
+    await closeApp({ app, tmpRoot });
+  }
+});
+
+// フック所有の会話取得 API を差し替え、カードの表示操作をブラウザで確かめる。
+test('mobile chat switches, remembers mode, opens history and shows choices', async () => {
+  const port = await getFreePort();
+  const { app, tmpRoot } = await launchApp({ port, prefix: 'vk-terminals-e2e-chat-' });
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    let answer = '回答';
+    let end = 100;
+    let pastRequests = 0;
+    let firstCardRequest = true;
+    let firstFullRequest = true;
+    let fullRequests = 0;
+    let firstAfterRequest = true;
+    await page.route('**/api/mobile-chat?*', async route => {
+      if (firstCardRequest && route.request().url().includes('view=card')) {
+        firstCardRequest = false;
+        await new Promise(resolve => setTimeout(resolve, 600));
+      }
+      const url = new URL(route.request().url());
+      if (!url.searchParams.has('view') && !url.searchParams.has('before') && !url.searchParams.has('after')) {
+        fullRequests++;
+        if (firstFullRequest) { firstFullRequest = false; await route.fulfill({ status: 500, body: '' }); return; }
+      }
+      if (url.searchParams.has('before')) pastRequests++;
+      const incremental = url.searchParams.has('after');
+      if (incremental && firstAfterRequest) { firstAfterRequest = false; await route.fulfill({ status: 500, body: '' }); return; }
+      await route.fulfill({ json: {
+        available: true, session: 'example', before: incremental ? null : (url.searchParams.has('view') ? null : 50),
+        end, version: String(end),
+        messages: incremental ? [{ role: 'assistant', text: answer, tools: ['Read'] }] :
+          url.searchParams.has('before') ? Array.from({ length: 30 }, (_, i) => ({ role: 'user', text: i === 0 ? '過去の質問' : '過去 ' + i, tools: [] })) :
+          [...Array.from({ length: 30 }, (_, i) => ({ role: 'user', text: '直近 ' + i, tools: [] })), { role: 'user', text: '質問', tools: [] }, { role: 'assistant', text: '回答', tools: ['Read'] }],
+      } });
+    });
+    await page.goto(`http://127.0.0.1:${port}/`);
+    const card = page.locator('#list .card').first();
+    await expect(card).toBeVisible({ timeout: 15000 });
+    await expect(card.locator('.chat-unavailable')).toBeHidden();
+    await expect(card.locator('.chat-text').last()).toHaveText('回答');
+    await card.locator('.chat-mode button', { hasText: '端末' }).click();
+    await expect(card.locator('pre.lines')).toBeVisible();
+    await page.reload();
+    await expect(page.locator('#list .card').first().locator('pre.lines')).toBeVisible();
+    await page.locator('#list .card').first().locator('.chat-mode button', { hasText: 'チャット' }).click();
+    await page.locator('#list .card').first().getByRole('button', { name: '全画面で読む' }).click();
+    await expect(page.getByRole('button', { name: '閉じる' })).toBeVisible();
+    await expect(page.locator('.chat-full .chat-text').last()).toHaveText('回答', { timeout: 10000 });
+    // 4択は質問欄をスクロールせず押せて、送信の強調はカードと揃う。
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.waiting = true;
+      chatCard.lastLines = 'どちらにしますか？\n❯ 1. はい\n  2. はい（今後は確認しない）\n  3. いいえ（理由を入力する）\n  4. 中止する';
+      renderChatQuestion(chatCard, document.querySelector('.chat-full .chat-question'));
+    });
+    const fullQuestion = page.locator('.chat-full .chat-question');
+    await expect(fullQuestion.locator('button')).toHaveCount(4);
+    const choiceLayout = await fullQuestion.evaluate(node => ({
+      lastChoiceBottom: node.querySelector('button:last-child').getBoundingClientRect().bottom,
+      questionBottom: node.getBoundingClientRect().bottom,
+      viewportHeight: window.innerHeight,
+      scrollHeight: node.scrollHeight,
+      clientHeight: node.clientHeight,
+    }));
+    expect(choiceLayout.scrollHeight).toBe(choiceLayout.clientHeight);
+    expect(choiceLayout.lastChoiceBottom).toBeLessThanOrEqual(choiceLayout.questionBottom);
+    expect(choiceLayout.lastChoiceBottom).toBeLessThan(choiceLayout.viewportHeight);
+    // iPhone SE 相当の低い縦画面でも、履歴に余地があれば最後の選択肢まで見せる。
+    await page.setViewportSize({ width: 375, height: 553 });
+    const shortLayout = await fullQuestion.evaluate(node => ({
+      lastChoiceBottom: node.querySelector('button:last-child').getBoundingClientRect().bottom,
+      questionBottom: node.getBoundingClientRect().bottom,
+      sendBottom: document.querySelector('.chat-full .sendrow').getBoundingClientRect().bottom,
+      viewportHeight: window.innerHeight,
+    }));
+    expect(shortLayout.lastChoiceBottom).toBeLessThanOrEqual(shortLayout.questionBottom);
+    expect(shortLayout.sendBottom).toBeLessThanOrEqual(shortLayout.viewportHeight);
+    // 581px の境界でも、履歴を遡って「最新へ」が出たまま4択を表示する。
+    await page.setViewportSize({ width: 360, height: 581 });
+    await page.locator('.chat-full .chat-history').evaluate(node => { node.scrollTop = 0; });
+    await expect(page.locator('.chat-full .chat-latest')).toBeVisible();
+    const boundaryLayout = await fullQuestion.evaluate(node => ({
+      lastChoiceBottom: node.querySelector('button:last-child').getBoundingClientRect().bottom,
+      questionBottom: node.getBoundingClientRect().bottom,
+    }));
+    expect(boundaryLayout.lastChoiceBottom).toBeLessThanOrEqual(boundaryLayout.questionBottom);
+    // 横向きの短い画面でも、選択肢が送信欄を画面外へ押し出さない。
+    await page.setViewportSize({ width: 844, height: 390 });
+    const landscapeLayout = await fullQuestion.evaluate(node => ({
+      firstChoiceBottom: node.querySelector('button').getBoundingClientRect().bottom,
+      questionBottom: node.getBoundingClientRect().bottom,
+    }));
+    expect(landscapeLayout.firstChoiceBottom).toBeLessThanOrEqual(landscapeLayout.questionBottom);
+    const sendBottom = await page.locator('.chat-full .sendrow').evaluate(node => node.getBoundingClientRect().bottom);
+    expect(sendBottom).toBeLessThanOrEqual(await page.evaluate(() => window.innerHeight));
+    await page.setViewportSize({ width: 390, height: 844 });
+    // 最下部を読んでいるときの質問更新は、履歴の最下部への追従を保つ。
+    await page.locator('.chat-full .chat-history').evaluate(node => {
+      node.style.overflowAnchor = 'none';
+      node.scrollTop = node.scrollHeight;
+    });
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.waiting = false;
+      chatCard.lastLines = '';
+      updateChatFull(chatCard, chatCard.chatData);
+    });
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.waiting = true;
+      chatCard.lastLines = 'どちらにしますか？\n❯ 1. はい\n  2. はい（今後は確認しない）\n  3. いいえ（理由を入力する）\n  4. 中止する';
+      updateChatFull(chatCard, chatCard.chatData);
+    });
+    const bottomGap = await page.locator('.chat-full .chat-history').evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight);
+    expect(bottomGap).toBeLessThan(40);
+    // 選択肢のない質問文には15vh制限を掛けない。
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.waiting = true;
+      chatCard.lastLines = Array.from({ length: 8 }, (_, i) => `↑↓ 手順 ${i + 1}`).join('\n');
+      renderChatQuestion(chatCard, document.querySelector('.chat-full .chat-question'));
+    });
+    await expect(fullQuestion).not.toHaveClass(/has-choices/);
+    expect(await fullQuestion.locator('div').evaluate(node => getComputedStyle(node).maxHeight)).toBe('none');
+    const summary = page.locator('.chat-full details summary').last();
+    await expect(summary).toBeVisible();
+    expect(await summary.evaluate(node => getComputedStyle(node, '::before').content)).toContain('▸');
+    await summary.click();
+    expect(await summary.evaluate(node => getComputedStyle(node, '::before').content)).toContain('▾');
+    await summary.click();
+    const cardSend = await card.locator('.sendrow button').evaluate(node => getComputedStyle(node).backgroundColor);
+    const fullSend = await page.locator('.chat-full .sendrow button').evaluate(node => getComputedStyle(node).backgroundColor);
+    expect(fullSend).toBe(cardSend);
+    expect(fullRequests).toBeGreaterThanOrEqual(2);
+    await page.locator('.chat-history').evaluate(node => { node.scrollTop = 0; });
+    const anchorBefore = await page.locator('.chat-full .chat-text').first().evaluate(node => node.getBoundingClientRect().top);
+    await page.getByRole('button', { name: 'さらに前を読み込む' }).click();
+    await expect(page.locator('.chat-full .chat-text').first()).toHaveText('過去の質問');
+    const anchorAfter = await page.getByText('直近 0', { exact: true }).evaluate(node => node.getBoundingClientRect().top);
+    expect(Math.abs(anchorAfter - anchorBefore)).toBeLessThan(3);
+    await page.locator('.chat-full details').last().evaluate(node => { node.open = true; });
+    answer = '更新後の回答';
+    end = 120;
+    await expect(page.locator('.chat-full [role="status"]')).toHaveText('最新の取得に失敗しました。', { timeout: 10000 });
+    await expect(page.locator('.chat-full .chat-text').last()).toHaveText('回答\n\n' + answer, { timeout: 10000 });
+    await expect(page.locator('.chat-full [role="status"]')).toBeEmpty();
+    await expect(page.locator('.chat-full details').last()).toHaveAttribute('open', '');
+    await expect(page.locator('.chat-full .chat-text').first()).toHaveText('過去の質問');
+    expect(pastRequests).toBe(1);
+    await page.getByRole('button', { name: '閉じる' }).click();
+    // 番号選択は入力欄に移さず、その番号と改行を送る。
+    await page.evaluate(() => {
+      const card = Object.values(cards)[0];
+      card.waiting = true;
+      card.lastLines = 'どちらにしますか？\n❯ 1. はい\n  2. いいえ';
+      renderChatCard(card.termId);
+    });
+    await expect(page.locator('#list .card').first().locator('.chat-question button')).toHaveCount(2);
+    await card.locator('.card-head').click();
+    await expect(card.locator('.chat-messages')).toBeHidden();
+    await card.locator('.card-head').click();
+
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.chatData = { available: true, truncated: true, messages: [] };
+      chatCard.status = 'running';
+      renderChatCard(chatCard.termId);
+    });
+    await expect(card.locator('.chat-messages')).toContainText('AI の最後の返答は、長い作業の記録より前にあります。全画面で読めます。');
+    await expect(card.locator('.chat-messages [role="status"]')).toHaveText('作業中…');
+
+    await page.unroute('**/api/mobile-chat?*');
+    await page.reload();
+    await expect(page.locator('#list .card').first().locator('.chat-unavailable')).toContainText('チャット表示にできません');
+  } finally { await browser.close(); await closeApp({ app, tmpRoot }); }
+});

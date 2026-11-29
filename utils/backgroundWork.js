@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const { resolveClaudeProjectsRoot } = require('./transcriptEvidence');
 const { isSameProcessStart, isDescendant, listProcessTable } = require('./agentLifecycle');
 const SUBAGENT_TTL_MS = 10 * 60 * 1000;
 const SAFE_ID = /^[a-zA-Z0-9_-]{1,160}$/;
@@ -28,7 +29,7 @@ function inspectBackgroundProcesses(snapshot, processes, previous = new Set()) {
 function agentTranscriptPaths(input, homeDir = os.homedir()) {
   if (typeof input.agent_id !== 'string' || typeof input.session_id !== 'string' ||
       !SAFE_ID.test(input.agent_id) || !SAFE_ID.test(input.session_id)) return null;
-  const base = path.join(homeDir, '.claude', 'projects');
+  const base = resolveClaudeProjectsRoot({ homeDir });
   const transcript = input.agent_transcript_path || input.transcript_path;
   if (typeof transcript !== 'string' || !path.isAbsolute(transcript)) return null;
   const relative = path.relative(base, transcript).split(path.sep);
@@ -72,7 +73,7 @@ function transcriptProject(paths) {
 function listSessionSubagents(project, session, homeDir = os.homedir(), fsImpl = fs) {
   if (typeof project !== 'string' || typeof session !== 'string' || !SAFE_ID.test(session) ||
       project === '..' || !/^[a-zA-Z0-9_.-]{1,160}$/.test(project)) return [];
-  const base = path.join(homeDir, '.claude', 'projects');
+  const base = resolveClaudeProjectsRoot({ homeDir });
   const directory = path.join(base, project, session, 'subagents');
   let names;
   try {
@@ -120,7 +121,7 @@ function createBackgroundWorkStore({ getEntry, onChange = () => {}, onSession = 
     restore(id, generation, epoch, { session, project } = {}) {
       this.begin(id, generation, epoch);
       const entry = entries.get(String(id));
-      if (typeof session !== 'string' || !SAFE_ID.test(session) || typeof project !== 'string') return entry.epoch;
+      if (typeof session !== 'string' || !SAFE_ID.test(session) || typeof project !== 'string' || project === '.' || project === '..' || !/^[a-zA-Z0-9_.-]{1,160}$/.test(project)) return entry.epoch;
       entry.session = session;
       entry.project = project;
       for (const { agentId, paths } of listSubagents(project, session, homeDir)) {
@@ -182,6 +183,11 @@ function createBackgroundWorkStore({ getEntry, onChange = () => {}, onSession = 
           publish(id, entry, (table ? result.alive : getEntry(id, entry.generation)?.state === 'running') && (result.running || entry.agents.size > 0));
         }
       } finally { polling = false; }
+    },
+    getSession(id, generation) {
+      const entry = entries.get(String(id));
+      return entry && entry.generation === generation && entry.session && entry.project
+        ? { session: entry.session, project: entry.project } : null;
     },
     has(id) { return entries.has(String(id)); },
     isRunning(id) { return entries.get(String(id))?.running === true; },

@@ -279,6 +279,7 @@ const exitingPtys = new Map();
 const agentGenerations = createAgentGenerationStore();
 const agentLifecycles = createAgentLifecycleStore();
 const { createBackgroundWorkStore } = require('./utils/backgroundWork');
+const { parseQuery: parseMobileChatQuery, readPage: readMobileChatPage } = require('./utils/mobileChat');
 const backgroundSettings = new Map();
 const backgroundWork = createBackgroundWorkStore({
   getEntry: (id, generation) => agentLifecycles.getEntry(id, generation),
@@ -4266,6 +4267,23 @@ function startHttpApi() {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
       });
+      return;
+    }
+
+    // フックで紐付いた現世代だけを読む。クライアントのパス指定は受け取らない。
+    if (req.method === 'GET' && url.pathname === '/api/mobile-chat') {
+      const query = parseMobileChatQuery(url.searchParams);
+      if (!query) {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ error: 'invalid query' }));
+        return;
+      }
+      const generation = agentGenerations.get(query.termId);
+      const owner = ptys.has(query.termId) && generation != null
+        ? backgroundWork.getSession(query.termId, generation) : null;
+      const page = owner ? readMobileChatPage({ ...owner, before: query.before, after: query.after, view: query.view }) : null;
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(page ? { available: true, generation, session: owner.session, ...page } : { available: false }));
       return;
     }
 

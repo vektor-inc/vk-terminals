@@ -312,6 +312,7 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       await page.goto(`http://127.0.0.1:${port}/`);
 
       const card = page.locator('.card', { hasText: 'Terminal 1' });
+      await card.locator('.chat-mode button', { hasText: '端末' }).click();
       const pre = card.locator('pre.lines');
       await expect(pre).toBeVisible({ timeout: 15_000 });
 
@@ -365,6 +366,7 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       await page.goto(`http://127.0.0.1:${port}/`);
 
       const card = page.locator('.card', { hasText: 'Terminal 1' });
+      await card.locator('.chat-mode button', { hasText: '端末' }).click();
       const pre = card.locator('pre.lines');
       await expect(pre).toBeVisible({ timeout: 15_000 });
 
@@ -403,8 +405,9 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       });
       await page.goto(`http://127.0.0.1:${port}/`);
       const card = page.locator('.card', { hasText: 'Terminal 1' });
+      await card.locator('.chat-mode button', { hasText: '端末' }).click();
       const pre = card.locator('pre.lines');
-      const previous = card.locator('.card-head + button.show-previous');
+      const previous = card.locator('.chat-mode + button.show-previous');
       const lowerCollapse = card.locator('pre.lines + button.show-previous');
       await expect(previous).toBeVisible();
       await expect(previous).toHaveAttribute('aria-expanded', 'false');
@@ -455,9 +458,10 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
         });
         await page.goto(`http://127.0.0.1:${port}/`);
         const card = page.locator('.card', { hasText: 'Terminal 2' });
-        await card.locator('.card-head + button.show-previous').click();
+        await card.locator('.chat-mode button', { hasText: '端末' }).click();
+        await card.locator('.chat-mode + button.show-previous').click();
         await card.locator('pre.lines + button.show-previous').click();
-        await expect(card.locator('.card-head + button.show-previous')).toBeFocused();
+        await expect(card.locator('.chat-mode + button.show-previous')).toBeFocused();
         const positions = await page.evaluate(() => ({
           cardTop: document.querySelectorAll('.card')[1].getBoundingClientRect().top,
           headerBottom: document.querySelector('header').getBoundingClientRect().bottom,
@@ -521,6 +525,7 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       const card = page.locator('.card', { hasText: 'Terminal 1' });
       await expect(card).toBeVisible({ timeout: 15_000 });
 
+      await card.locator('.chat-mode button', { hasText: '端末' }).click();
       const sendInput = card.locator('.sendrow input');
       await expect(sendInput).toBeVisible();
       await expect(sendInput).toHaveAttribute('placeholder', 'コマンド/テキスト');

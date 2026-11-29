@@ -973,3 +973,26 @@ button.k.kill.is-locked:active { background: #6b3f3f; border-color: #7c4a4a; }
   outline: 2px solid #58a6ff;
   outline-offset: 2px;
 }
+.chat-mode { display: flex; gap: 8px; padding: 8px 12px; }
+.chat-mode button, .chat-unavailable button, .chat-full button, .chat-question button, .card > button { min-height: 44px; border: 1px solid #606c7c; border-radius: 8px; background: #262b33; color: var(--fg); padding: 8px 12px; }
+.chat-mode button[aria-pressed="true"] { border-color: #79c0ff; color: #79c0ff; }
+.chat-messages { padding: 12px; display: grid; gap: 12px; min-width: 0; }
+.chat-message { font-size: 16px; line-height: 1.65; min-width: 0; }
+.chat-message.user { background: #26364a; border-radius: 10px; padding: 10px; }
+.chat-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-message details { color: var(--muted); padding: 8px 0; }
+.chat-unavailable { padding: 12px; font-size: 15px; line-height: 1.6; }
+.chat-unavailable button { display: block; margin-top: 12px; }
+.chat-question { white-space: pre-wrap; font-size: 15px; line-height: 1.6; }
+.chat-question button { display: block; width: 100%; text-align: left; margin-top: 8px; }
+.card > button { margin: 8px 12px; }
+.card.chat-active pre.lines, .card.chat-active .show-previous, .card.chat-active .nl-toggle { display: none; }
+button.k.kill { background: transparent; color: #d98080; border-color: #a45050; }
+.chat-full { position: fixed; inset: 0; z-index: 20; overflow-y: auto; background: var(--bg); padding: 0 12px 160px; }
+.chat-full-head { position: sticky; top: 0; background: var(--bg); display: flex; align-items: center; justify-content: space-between; padding: 8px 0; }
+.chat-full .chat-message { margin: 12px 0; }
+.chat-full-bottom { position: fixed; bottom: 0; left: 0; right: 0; background: var(--card); padding: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
+.chat-full-bottom div { width: 100%; white-space: pre-wrap; max-height: 30vh; overflow: auto; }
+.chat-full-bottom input { flex: 1; min-width: 0; font-size: 16px; }
+html, body { overflow-x: hidden; }
+.chat-messages[hidden], .chat-unavailable[hidden], .chat-question[hidden], .card > button[hidden] { display: none; }

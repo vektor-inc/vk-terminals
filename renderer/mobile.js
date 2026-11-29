@@ -918,6 +918,21 @@ function ensureCard(termId) {
   showPrevious.addEventListener("click", togglePrevious);
   collapsePrevious.addEventListener("click", togglePrevious);
   var pre = document.createElement("pre"); pre.className = "lines";
+  var mode = document.createElement("div"); mode.className = "chat-mode";
+  var chatButton = document.createElement("button"); chatButton.textContent = "チャット";
+  var terminalButton = document.createElement("button"); terminalButton.textContent = "端末";
+  var chat = document.createElement("div"); chat.className = "chat-messages";
+  var unavailable = document.createElement("div"); unavailable.className = "chat-unavailable";
+  unavailable.textContent = "このペインはチャット表示にできません。端末表示に切り替えてください。";
+  var switchTerminal = document.createElement("button"); switchTerminal.textContent = "端末表示に切り替える";
+  var fullButton = document.createElement("button"); fullButton.textContent = "全画面で読む";
+  var question = document.createElement("div"); question.className = "chat-question";
+  chatButton.addEventListener("click", function() { setChatMode(termId, "chat"); });
+  terminalButton.addEventListener("click", function() { setChatMode(termId, "terminal"); });
+  switchTerminal.addEventListener("click", function() { setChatMode(termId, "terminal"); });
+  fullButton.addEventListener("click", function() { openChatFull(termId); });
+  unavailable.appendChild(switchTerminal);
+  mode.appendChild(chatButton); mode.appendChild(terminalButton);
 
   var actions = document.createElement("div"); actions.className = "actions";
   // 自由入力
@@ -940,6 +955,7 @@ function ensureCard(termId) {
   nlLabel.appendChild(nlToggle);
   nlLabel.appendChild(document.createTextNode("末尾に改行(↵)を付ける"));
 
+  actions.appendChild(question);
   actions.appendChild(sendrow);
   actions.appendChild(nlLabel);
 
@@ -954,10 +970,10 @@ function ensureCard(termId) {
   killRow.appendChild(killBtn);
   actions.appendChild(killRow);
 
-  root.appendChild(head); root.appendChild(showPrevious); root.appendChild(pre); root.appendChild(collapsePrevious); root.appendChild(actions);
+  root.appendChild(head); root.appendChild(mode); root.appendChild(showPrevious); root.appendChild(pre); root.appendChild(collapsePrevious); root.appendChild(chat); root.appendChild(unavailable); root.appendChild(fullButton); root.appendChild(actions);
   list.appendChild(root);
 
-  cards[termId] = { root: root, pre: pre, showPrevious: showPrevious, collapsePrevious: collapsePrevious, name: name, cwd: cwd, dot: dot, badge: badge,
+  cards[termId] = { root: root, pre: pre, mode: mode, chatButton: chatButton, terminalButton: terminalButton, chat: chat, unavailable: unavailable, fullButton: fullButton, question: question, inp: inp, showPrevious: showPrevious, collapsePrevious: collapsePrevious, name: name, cwd: cwd, dot: dot, badge: badge,
     title: title,
     prLink: prLink, prIcon: prIcon, head: head, chevron: chevron, orderControls: orderControls, killBtn: killBtn,
     moveUpBtn: moveUpBtn, moveDownBtn: moveDownBtn };
@@ -1272,6 +1288,9 @@ function render(data) {
       .trim();
     c.fullText = cleaned;
     syncPreviousOutput(c, termId);
+    c.lastLines = t.lastLines || "";
+    c.waiting = st === "waiting";
+    renderChatCard(termId);
     // 折り畳み状態を毎回当て直す（再描画・端末の消失→復活をまたいで一致させる）
     syncCollapseUI(c, termId);
   });
@@ -1318,6 +1337,7 @@ async function poll() {
     var data = payloads[0];
     lastWidgetPayload = payloads[1] || null;
     render(data);
+    pollChatCards();
     // fromPoll=true: ネイティブ select ピッカー操作中の再描画を避ける。
     renderWidget(true);
     // 初回描画でカードが #list に入った後に一度だけスクロール位置を復元する。
@@ -1422,3 +1442,119 @@ if (authExpiredReloadBtn) {
     if (!authExpired) setTimeout(loop, 2000);
   });
 })();
+
+
+// カード単位の表示設定。ストレージが使えない環境でも既定のチャットへ戻す。
+var chatModes = {};
+function getChatMode(id) {
+  if (chatModes[id]) return chatModes[id];
+  try { return localStorage.getItem("vkt_mobile_chat_mode_" + id) || "chat"; } catch (_) { return "chat"; }
+}
+function setChatMode(id, mode) {
+  chatModes[id] = mode;
+  try { localStorage.setItem("vkt_mobile_chat_mode_" + id, mode); } catch (_) {}
+  renderChatCard(id);
+}
+function makeChatMessage(message) {
+  var item = document.createElement("div"); item.className = "chat-message " + message.role;
+  if (message.text) { var body = document.createElement("div"); body.className = "chat-text"; body.textContent = message.text; item.appendChild(body); }
+  if (message.tools && message.tools.length) {
+    var detail = document.createElement("details");
+    var summary = document.createElement("summary"); summary.textContent = "作業の記録（" + message.tools.length + "件）";
+    var tools = document.createElement("div"); tools.textContent = message.tools.join("、");
+    detail.appendChild(summary); detail.appendChild(tools); item.appendChild(detail);
+  }
+  return item;
+}
+function renderChatQuestion(card) {
+  card.question.replaceChildren();
+  if (!card.waiting) return;
+  var label = document.createElement("strong"); label.textContent = "AI からの質問";
+  var value = document.createElement("div"); value.textContent = card.lastLines.trim().split("\n").slice(-8).join("\n");
+  card.question.appendChild(label); card.question.appendChild(value);
+  var matches = [...value.textContent.matchAll(/(?:^|\n)\s*([1-9])\.\s+([^\n]+)/g)];
+  if (matches.length && !/[↑↓←→]/.test(value.textContent)) matches.forEach(function(match) {
+    var button = document.createElement("button"); button.textContent = match[1] + ". " + match[2];
+    button.addEventListener("click", function() { send(card.termId, match[1] + "\r"); });
+    card.question.appendChild(button);
+  });
+}
+function renderChatCard(id) {
+  var card = cards[id]; if (!card) return;
+  card.termId = id;
+  var isChat = getChatMode(id) === "chat";
+  card.root.classList.toggle("chat-active", isChat);
+  card.chatButton.setAttribute("aria-pressed", String(isChat));
+  card.terminalButton.setAttribute("aria-pressed", String(!isChat));
+  card.inp.placeholder = isChat ? "返信を入力" : "コマンド/テキスト";
+  card.chat.hidden = !isChat || !card.chatData || !card.chatData.available;
+  card.unavailable.hidden = !isChat || !!(card.chatData && card.chatData.available);
+  card.fullButton.hidden = !isChat || !card.chatData || !card.chatData.available;
+  card.question.hidden = !isChat;
+  if (!isChat || !card.chatData || !card.chatData.available) return;
+  card.chat.replaceChildren();
+  var messages = card.chatData.messages || [];
+  var lastAssistant = messages.findLastIndex(function(item) { return item.role === "assistant"; });
+  var lastUser = messages.slice(0, lastAssistant < 0 ? messages.length : lastAssistant).findLastIndex(function(item) { return item.role === "user"; });
+  if (lastUser >= 0) card.chat.appendChild(makeChatMessage(messages[lastUser]));
+  if (lastAssistant >= 0) card.chat.appendChild(makeChatMessage(messages[lastAssistant]));
+  if (!card.waiting && lastAssistant < messages.length - 1) {
+    var progress = document.createElement("div"); progress.textContent = "作業中…"; card.chat.appendChild(progress);
+  }
+  renderChatQuestion(card);
+}
+async function pollChatCards() {
+  await Promise.all(Object.keys(cards).map(async function(id) {
+    var card = cards[id];
+    try {
+      var response = await fetch("/api/mobile-chat?termId=" + encodeURIComponent(id), { cache: "no-store" });
+      if (!response.ok) return;
+      var data = await response.json();
+      if (cards[id] !== card) return;
+      card.chatData = data;
+      renderChatCard(id);
+    } catch (_) {}
+  }));
+}
+async function openChatFull(id) {
+  var card = cards[id]; if (!card || !card.chatData?.available) return;
+  var overlay = document.createElement("section"); overlay.className = "chat-full";
+  var heading = document.createElement("div"); heading.className = "chat-full-head";
+  var title = document.createElement("strong"); title.textContent = card.name.textContent;
+  var close = document.createElement("button"); close.textContent = "閉じる";
+  close.addEventListener("click", function() { overlay.remove(); });
+  heading.appendChild(title); heading.appendChild(close); overlay.appendChild(heading);
+  var history = document.createElement("div"); overlay.appendChild(history);
+  var pages = [card.chatData];
+  function draw() {
+    history.replaceChildren();
+    pages.slice().reverse().forEach(function(page) { page.messages.forEach(function(message) { history.appendChild(makeChatMessage(message)); }); });
+  }
+  var more = document.createElement("button"); more.textContent = "過去を読む";
+  more.addEventListener("click", async function() {
+    var before = pages[pages.length - 1].before; if (!before) return;
+    var response = await fetch("/api/mobile-chat?termId=" + encodeURIComponent(id) + "&before=" + before);
+    if (!response.ok) return;
+    var page = await response.json(); if (!page.available) return;
+    pages.push(page); draw(); more.hidden = !page.before;
+  });
+  overlay.insertBefore(more, history); more.hidden = !card.chatData.before;
+  draw();
+  var latest = document.createElement("button"); latest.textContent = "最新へ";
+  latest.addEventListener("click", function() { overlay.scrollTo(0, overlay.scrollHeight); });
+  overlay.appendChild(latest);
+  var bottom = document.createElement("div"); bottom.className = "chat-full-bottom";
+  var waiting = document.createElement("div"); waiting.textContent = card.waiting ? "AI からの質問\n" + card.lastLines.trim().split("\n").slice(-8).join("\n") : "";
+  var input = document.createElement("input"); input.placeholder = "返信を入力";
+  var button = document.createElement("button"); button.textContent = "送信";
+  button.addEventListener("click", function() { if (input.value) { send(id, input.value + "\r"); input.value = ""; } });
+  bottom.appendChild(waiting);
+  var choices = [...waiting.textContent.matchAll(/(?:^|\n)\s*([1-9])\.\s+([^\n]+)/g)];
+  if (choices.length && !/[↑↓←→]/.test(waiting.textContent)) choices.forEach(function(choice) {
+    var answer = document.createElement("button"); answer.textContent = choice[1] + ". " + choice[2];
+    answer.addEventListener("click", function() { send(id, choice[1] + "\r"); });
+    bottom.appendChild(answer);
+  });
+  bottom.appendChild(input); bottom.appendChild(button); overlay.appendChild(bottom);
+  document.body.appendChild(overlay); overlay.scrollTo(0, 0);
+}

@@ -1494,12 +1494,15 @@ function makeChatMessage(message) {
 }
 function renderChatQuestion(card, target) {
   target.replaceChildren();
+  target.classList.remove("has-choices");
   if (!card.waiting) return;
   var label = document.createElement("strong"); label.textContent = "AI からの質問";
   var fallback = document.createElement("small"); fallback.textContent = "端末の表示";
   var value = document.createElement("div"); value.textContent = (card.lastLines || "").trim().split("\n").slice(-8).join("\n");
   target.appendChild(label); target.appendChild(fallback); target.appendChild(value);
-  chatChoices(value.textContent).forEach(function(choice) {
+  var choices = chatChoices(value.textContent);
+  target.classList.toggle("has-choices", choices.length > 0);
+  choices.forEach(function(choice) {
     var button = document.createElement("button"); button.textContent = choice.number + ". " + choice.label;
     button.addEventListener("click", function() { send(card.termId, choice.number + "\r"); });
     target.appendChild(button);

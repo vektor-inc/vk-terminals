@@ -70,6 +70,25 @@ test('mobile chat switches, remembers mode, opens history and shows choices', as
     expect(choiceLayout.scrollHeight).toBe(choiceLayout.clientHeight);
     expect(choiceLayout.lastChoiceBottom).toBeLessThanOrEqual(choiceLayout.questionBottom);
     expect(choiceLayout.lastChoiceBottom).toBeLessThan(choiceLayout.viewportHeight);
+    // 横向きの短い画面でも、選択肢が送信欄を画面外へ押し出さない。
+    await page.setViewportSize({ width: 844, height: 390 });
+    const sendBottom = await page.locator('.chat-full .sendrow').evaluate(node => node.getBoundingClientRect().bottom);
+    expect(sendBottom).toBeLessThanOrEqual(await page.evaluate(() => window.innerHeight));
+    await page.setViewportSize({ width: 390, height: 844 });
+    // 選択肢のない質問文には15vh制限を掛けない。
+    await page.evaluate(() => {
+      const chatCard = Object.values(cards)[0];
+      chatCard.lastLines = Array.from({ length: 8 }, (_, i) => `↑↓ 手順 ${i + 1}`).join('\n');
+      renderChatQuestion(chatCard, document.querySelector('.chat-full .chat-question'));
+    });
+    await expect(fullQuestion).not.toHaveClass(/has-choices/);
+    expect(await fullQuestion.locator('div').evaluate(node => getComputedStyle(node).maxHeight)).toBe('none');
+    const summary = page.locator('.chat-full details summary').last();
+    await expect(summary).toBeVisible();
+    expect(await summary.evaluate(node => getComputedStyle(node, '::before').content)).toContain('▸');
+    await summary.click();
+    expect(await summary.evaluate(node => getComputedStyle(node, '::before').content)).toContain('▾');
+    await summary.click();
     const cardSend = await card.locator('.sendrow button').evaluate(node => getComputedStyle(node).backgroundColor);
     const fullSend = await page.locator('.chat-full .sendrow button').evaluate(node => getComputedStyle(node).backgroundColor);
     expect(fullSend).toBe(cardSend);

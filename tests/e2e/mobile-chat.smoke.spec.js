@@ -78,6 +78,7 @@ test('mobile chat switches, remembers mode, opens history and shows choices', as
     // 選択肢のない質問文には15vh制限を掛けない。
     await page.evaluate(() => {
       const chatCard = Object.values(cards)[0];
+      chatCard.waiting = true;
       chatCard.lastLines = Array.from({ length: 8 }, (_, i) => `↑↓ 手順 ${i + 1}`).join('\n');
       renderChatQuestion(chatCard, document.querySelector('.chat-full .chat-question'));
     });

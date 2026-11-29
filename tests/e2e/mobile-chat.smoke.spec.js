@@ -38,7 +38,7 @@ test('full chat keeps choices visible when older history is unavailable', async 
     }
   } finally {
     await browser.close();
-    await closeApp(app, tmpRoot);
+    await closeApp({ app, tmpRoot });
   }
 });
 

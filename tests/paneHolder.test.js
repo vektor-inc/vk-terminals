@@ -623,9 +623,10 @@ test('作成停止の初回例外と後続例外に原因付きの目印を付�
     assert.equal(later, first);
   }
   // 初回失敗でも外側の catch が後片付けを済ませてから目印を付ける。
-  const catchBody = source.slice(source.indexOf('  } catch (error) {\n    discardLaunchHome();\n    clearPaneBackgroundWork(id);\n    throw holderPaneCreationBlocked'), source.indexOf('\n  activatePaneSend();'));
+  const catchBody = source.slice(source.indexOf('  } catch (error) {\n    if (addonPromptFile) addonWidgets.discardPromptArgument(addonPromptFile);\n    discardLaunchHome();\n    clearPaneBackgroundWork(id);\n    throw holderPaneCreationBlocked'), source.indexOf('\n  activatePaneSend();'));
   const cleanup = [];
   const context = {
+    addonPromptFile: null,
     holderPaneCreationBlocked: new Error('first failure'),
     holderPaneCreationBlockedError: () => new Error('VK_HOLDER_PANE_CREATION_BLOCKED:error: first failure'),
     discardLaunchHome: () => cleanup.push('launch'),

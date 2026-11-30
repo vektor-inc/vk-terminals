@@ -1604,7 +1604,7 @@ test('terminal:create は PTY を作る前に起動オプションを解決し�
   // 組み立て・PTY 作成の失敗で、使われない専用フォルダを回収すること。
   const afterSpawn = handler.slice(spawnAt);
   const preparationCatch = handler.slice(resolveAt, spawnAt + afterSpawn.indexOf('});'));
-  assert.match(preparationCatch, /catch \(error\) \{\s*discardLaunchHome\(\);/);
+  assert.match(preparationCatch, /catch \(error\) \{\s*if \(addonPromptFile\) addonWidgets\.discardPromptArgument\(addonPromptFile\);\s*discardLaunchHome\(\);/);
   assert.match(preparationCatch, /throw new Error\(HOOK_UNAVAILABLE\)/);
   assert.match(preparationCatch, /throw error;/);
   assert.equal((handler.match(/discardLaunchHome\(\);/g) || []).length, 2);

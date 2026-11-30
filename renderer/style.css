@@ -2219,9 +2219,14 @@ button.sidebar-section-header:hover {
 .task-list-stale[hidden] {
   display: none;
 }
+.addon-list-stale-updated-at { white-space: nowrap; }
 .task-list.is-stale .task-list-groups {
   opacity: 0.55;
 }
+/* 追加リストの古さはカード本体だけに適用し、操作は残す。
+   ========================================================================== */
+.addon-list.is-stale .task-list-items { opacity: 0.55; }
+.addon-list .sidebar-section-body { min-width: 0; }
 .task-list-group:where(:not(:last-child)) {
   margin-bottom: 14px;
 }
@@ -3805,6 +3810,31 @@ body.pane-dragging * {
   line-break: strict;
   word-break: auto-phrase;
 }
+/* 追加リストの起動確認。本文だけをスクロールし、操作ボタンを常に表示する。
+   ========================================================================== */
+.confirm-addon-pane-modal {
+  width: min(560px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  padding: 20px 24px 24px;
+}
+.confirm-addon-pane-content { min-height: 0; overflow-y: auto; }
+.confirm-addon-pane-line { margin: 0 0 8px; overflow-wrap: anywhere; }
+.confirm-addon-pane-cwd span { font-family: Menlo, Monaco, "Courier New", monospace; }
+.confirm-addon-pane-label { margin: 14px 0 6px; font-weight: 600; }
+.confirm-addon-pane-prompt {
+  max-height: 40vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 8px;
+  border: 1px solid var(--vktm--color--border-interactive);
+  border-radius: var(--vktm--border-radius--sm);
+}
+/* スクロール領域の外へ出るフォーカス枠が切れないよう、枠を内側に描く。 */
+.confirm-addon-pane-prompt:focus-visible { outline: var(--vktm--outline--focus-ring); outline-offset: -2px; }
+.confirm-addon-pane-modal .confirm-actions { flex: none; padding-top: 16px; }
 
 
 /* ==========================================================================

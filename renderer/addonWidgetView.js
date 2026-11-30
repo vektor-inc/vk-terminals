@@ -60,7 +60,12 @@
         notice.setAttribute('role', 'status');
         notice.dataset.kind = 'legacy';
         notice.hidden = !stale;
-        if (stale) notice.textContent = `最新の情報を取得できていません（最終更新 ${new Date(widget.updatedAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}）`;
+        if (stale) {
+          // 更新日時の括弧書きをひとかたまりにし、狭いサイドバーで語の途中を改行させない。
+          notice.append('最新の情報を取得できていません');
+          const updatedAt = element('span', 'addon-list-stale-updated-at', `（最終更新 ${new Date(widget.updatedAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}）`);
+          notice.appendChild(updatedAt);
+        }
         body.appendChild(notice);
         if (widget.cards.length) {
           const list = element('ul', 'task-list-items');

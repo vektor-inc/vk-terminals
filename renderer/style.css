@@ -2219,6 +2219,7 @@ button.sidebar-section-header:hover {
 .task-list-stale[hidden] {
   display: none;
 }
+.addon-list-stale-updated-at { white-space: nowrap; }
 .task-list.is-stale .task-list-groups {
   opacity: 0.55;
 }
@@ -3831,7 +3832,8 @@ body.pane-dragging * {
   border: 1px solid var(--vktm--color--border-interactive);
   border-radius: var(--vktm--border-radius--sm);
 }
-.confirm-addon-pane-prompt:focus-visible { outline: var(--vktm--outline--focus-ring); }
+/* スクロール領域の外へ出るフォーカス枠が切れないよう、枠を内側に描く。 */
+.confirm-addon-pane-prompt:focus-visible { outline: var(--vktm--outline--focus-ring); outline-offset: -2px; }
 .confirm-addon-pane-modal .confirm-actions { flex: none; padding-top: 16px; }
 
 

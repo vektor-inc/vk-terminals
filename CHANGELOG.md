@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] サイドバーに追加リストを表示し、カードから作業フォルダと初期プロンプトを指定した作業ペインを開ける機能を追加（[#675](https://github.com/vektor-inc/vk-terminals/issues/675)）
+
 ## 1.112.0
 
 - [ 機能追加 ] スマートフォン版で、自動処理で起動した Codex ペインの会話もチャットの形で表示する機能を追加（手動で起動した Codex ペインは従来どおり端末表示）（[#668](https://github.com/vektor-inc/vk-terminals/issues/668)）

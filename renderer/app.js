@@ -3156,6 +3156,9 @@ function createSidebar() {
     nav.appendChild(card);
   }
   nav.appendChild(createTaskListContainer());
+  const addonLists = document.createElement('div');
+  addonLists.id = 'addon-widget-lists';
+  nav.appendChild(addonLists);
   nav.appendChild(createPaneStashContainer());
 
   aside.appendChild(nav);
@@ -3936,6 +3939,7 @@ function setStaleNoticeKind(notice, kind) {
 // 全描画（groupsEl の作り直し）は行わず、is-stale クラスと注記の表示のみを更新する
 // （操作中のフォーカスを奪わないため）。widget が無い（legacyNotice のみ）ときは stale 概念なし。
 function tickWidgetStale() {
+  addonWidgetViewController?.tick();
   const section = document.getElementById('task-list');
   if (!section || section.hidden) return;
   const widget = lastWidgetPayload && lastWidgetPayload.widget ? lastWidgetPayload.widget : null;
@@ -4180,9 +4184,44 @@ function setSidebarOpen(open, options = {}) {
   timeoutId = setTimeout(finish, transitionMs + 40);
 }
 
+let addonWidgetViewController = null;
+let addonWidgetEntries = [];
+
+function addonPaneEngineOptions() {
+  const fallbackPaneId = focusedPaneId || (tree?.stashOrder?.length ? tree.stashOrder[tree.stashOrder.length - 1] : null);
+  return withInheritedEngine({ noClaude: false }, fallbackPaneId);
+}
+
+function showAddonPaneError(result) {
+  if (result?.error === 'cwd-missing' || String(result?.error || '').startsWith('ADDON_CWD_MISSING:')) {
+    const cwd = result.cwd || String(result.error).slice('ADDON_CWD_MISSING:'.length);
+    showGenericToast(`作業フォルダが見つかりません: ${cwd}`);
+  } else {
+    showGenericToast('宣言の内容に問題があるため、作業ペインを開けませんでした');
+  }
+}
+
+function ensureAddonWidgetView() {
+  const container = document.getElementById('addon-widget-lists');
+  if (!container || addonWidgetViewController) return;
+  addonWidgetViewController = createAddonWidgetView({
+    container,
+    header: createSidebarSectionHeader,
+    isStale: (widget) => widgetContract.isWidgetStale(widget, {}),
+    isSafeUrl: isSafeExternalUrl,
+    openUrl: showInternalBrowserChoice,
+    preview: (listId, cardId) => VKIpc.invoke('addon-widgets:preview', listId, cardId),
+    confirm: (preview, key) => openAddonPaneConfirmDialog(preview, addonPaneEngineOptions().engine, key),
+    launch: async (listId, cardId) => addPane(null, { ...addonPaneEngineOptions(), addonWidget: { listId, cardId } }),
+    error: showAddonPaneError,
+  });
+  addonWidgetViewController.update(addonWidgetEntries);
+}
+
 function setupSidebarMenu() {
   const root = document.getElementById('root');
   if (root) ensureSidebar(root);
+  VKIpc.invoke('addon-widgets:get').then((entries) => { addonWidgetEntries = entries; ensureAddonWidgetView(); addonWidgetViewController?.update(entries); }).catch(() => {});
   const btn = document.getElementById('menu-btn');
   if (btn) {
     // 保留中のレイアウト切り替えが後から走ってサイドバーの操作を巻き戻さないよう、先に打ち切る（issue #629）。
@@ -4203,6 +4242,7 @@ function setupSidebarMenu() {
     // fromUpdate=true: ネイティブ select ピッカー操作中の再描画を避ける。
     renderWidget(true);
   });
+  VKIpc.on('addon-widgets:update', (entries) => { addonWidgetEntries = entries; ensureAddonWidgetView(); addonWidgetViewController?.update(entries); });
 }
 
 // .pane-task-title 要素の中身を、URL の有無に応じて
@@ -4891,6 +4931,93 @@ function openApplyContentTableConfirmDialog(message, onConfirm) {
 // 文言はすべて宣言（startCommand.confirm）の完成文で、textContent で描く。
 // 確定なら true、キャンセル・Escape・背景クリックなら false で解決する。
 let startTaskConfirmOpen = false;
+let addonPaneConfirmOpen = false;
+
+function openAddonPaneConfirmDialog(preview, engine, focusKey) {
+  if (addonPaneConfirmOpen) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    addonPaneConfirmOpen = true;
+    const overlay = document.createElement('div');
+    overlay.className = 'confirm-overlay';
+    const modal = document.createElement('div');
+    modal.className = 'confirm-modal confirm-addon-pane-modal';
+    modal.setAttribute('role', 'alertdialog');
+    modal.setAttribute('aria-modal', 'true');
+    const title = document.createElement('p');
+    title.id = 'addon-pane-confirm-title';
+    title.className = 'confirm-title';
+    title.textContent = '新しい作業ペインで AI を起動しますか？';
+    modal.setAttribute('aria-labelledby', title.id);
+    modal.appendChild(title);
+    const content = document.createElement('div');
+    content.className = 'confirm-addon-pane-content';
+    const body = document.createElement('p');
+    body.id = 'addon-pane-confirm-body';
+    body.className = 'confirm-message';
+    body.textContent = '次の作業フォルダで新しいペインを開き、下の初期プロンプトで AI を起動します。内容を確認してから起動してください。';
+    modal.setAttribute('aria-describedby', body.id);
+    content.appendChild(body);
+    const addLine = (label, value, className = '') => {
+      const line = document.createElement('p');
+      line.className = `confirm-addon-pane-line ${className}`;
+      const name = document.createElement('strong');
+      name.textContent = `${label}: `;
+      line.appendChild(name);
+      const text = document.createElement('span');
+      text.textContent = value;
+      line.appendChild(text);
+      content.appendChild(line);
+    };
+    addLine('リスト', preview.listTitle);
+    addLine('カード', preview.cardTitle);
+    if (engine === 'codex' || engine === 'claude') addLine('起動する AI', engine === 'codex' ? 'Codex' : 'Claude Code');
+    addLine('作業フォルダ', preview.cwd, 'confirm-addon-pane-cwd');
+    const promptLabel = document.createElement('p');
+    promptLabel.className = 'confirm-addon-pane-label';
+    promptLabel.textContent = '初期プロンプト';
+    content.appendChild(promptLabel);
+    const prompt = document.createElement('div');
+    prompt.className = 'confirm-addon-pane-prompt';
+    prompt.textContent = preview.initialPrompt;
+    prompt.tabIndex = 0;
+    prompt.setAttribute('role', 'region');
+    prompt.setAttribute('aria-label', '初期プロンプト');
+    content.appendChild(prompt);
+    modal.appendChild(content);
+    const actions = document.createElement('div');
+    actions.className = 'confirm-actions';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'confirm-cancel';
+    cancel.textContent = 'キャンセル';
+    const launch = document.createElement('button');
+    launch.type = 'button';
+    launch.className = 'confirm-start-task';
+    launch.textContent = '起動する';
+    actions.append(cancel, launch);
+    modal.appendChild(actions);
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+    let unregisterEscapeLayer = () => {};
+    let releaseFocusTrap = () => {};
+    let closed = false;
+    const close = (accepted) => {
+      if (closed) return;
+      closed = true;
+      unregisterEscapeLayer();
+      releaseFocusTrap();
+      overlay.remove();
+      addonPaneConfirmOpen = false;
+      if (!accepted) addonWidgetViewController?.restore(focusKey);
+      resolve(accepted);
+    };
+    unregisterEscapeLayer = escapeLayers.register(() => close(false));
+    overlay.addEventListener('mousedown', (event) => { if (event.target === overlay) { event.preventDefault(); close(false); } });
+    cancel.addEventListener('click', () => close(false));
+    launch.addEventListener('click', () => close(true));
+    releaseFocusTrap = focusTraps.activate(modal, { initialFocus: cancel });
+  });
+}
 
 function openStartTaskConfirmDialog(confirm) {
   if (startTaskConfirmOpen) return Promise.resolve(false);
@@ -5349,6 +5476,7 @@ function render() {
   // セットアップ状況のパネルがあるときだけ、グリッドの右（または上端の帯の下）に並べる。
   const mainNodes = setupPanel ? setupPanel.layout(newContent) : [newContent];
   root.replaceChildren(sidebar, ...mainNodes, internalBrowserSidebar);
+  ensureAddonWidgetView();
   root.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();
 

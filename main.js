@@ -7,6 +7,7 @@ const { PARTITION } = require('./utils/internalBrowserPolicy');
 const { INTERNAL_BROWSER_HOME_KEY, readOrchestratorOwners, resolveInternalBrowserHomeUrl } = require('./utils/internalBrowserHome');
 const { isCloseShortcut, planLivePaneReattach, applyTitleUpdateToLayout, applyEngineChangeToLayout, applyPaneStateToLayout, createOutputReplayBuffer, releasePendingPaneRestores } = require('./utils/windowLifecycle');
 const { resolvePaneNote } = require('./renderer/statusPresentation');
+const addonWidgets = require('./utils/addonWidgets');
 let internalBrowser = null;
 
 const { isInternalBrowserSender: isAllowedBrowserSender } = require('./utils/internalBrowserSender');
@@ -801,6 +802,8 @@ let widgetPollTimer = null;
 let widgetDebounceTimer = null;
 let widgetLastRaw = Symbol('widgetLastRaw:init');
 let widgetPayload = null;
+let addonWidgetSnapshot = '[]';
+let addonWidgetPollTimer = null;
 
 function validateUrlField(raw, fieldName) {
   if (raw === '' || raw == null) {
@@ -1098,6 +1101,16 @@ function pushWidgetUpdate() {
   win.webContents.send('widgets:update', currentWidgetPayload());
 }
 
+// ファイルが原子的に置き換わっても一覧を追従させる。
+function refreshAddonWidgets(forceSend = false) {
+  const entries = addonWidgets.readDeclarations(loadUserConfig());
+  const snapshot = JSON.stringify(entries);
+  if (forceSend || snapshot !== addonWidgetSnapshot) {
+    addonWidgetSnapshot = snapshot;
+    if (win && !win.isDestroyed()) win.webContents.send('addon-widgets:update', entries);
+  }
+}
+
 function refreshWidgetSnapshot(forceSend = false) {
   const config = loadUserConfig();
   widgetFilePath = normalizeTasksWidgetFile(config);
@@ -1119,6 +1132,8 @@ function scheduleWidgetRefresh() {
 function startWidgetWatcher() {
   widgetFilePath = normalizeTasksWidgetFile(loadUserConfig());
   refreshWidgetSnapshot(false);
+  refreshAddonWidgets(false);
+  addonWidgetPollTimer = setInterval(() => refreshAddonWidgets(false), WIDGET_POLL_INTERVAL_MS);
   if (!widgetFilePath) return;
 
   try {
@@ -1138,6 +1153,8 @@ function startWidgetWatcher() {
 }
 
 function stopWidgetWatcher() {
+  if (addonWidgetPollTimer) clearInterval(addonWidgetPollTimer);
+  addonWidgetPollTimer = null;
   if (widgetDebounceTimer) clearTimeout(widgetDebounceTimer);
   widgetDebounceTimer = null;
   if (widgetPollTimer) clearInterval(widgetPollTimer);
@@ -2115,6 +2132,13 @@ if (SETUP_FEATURE) {
 
 // 宣言的ウィジェットのコマンド中継（汎用）。renderer は宣言に載っていたコマンド断片
 // { action, taskId, to, expected } をそのまま渡し、main が検証・id/requestedAt 付与・追記する。
+ipcMain.handle('addon-widgets:get', () => addonWidgets.readDeclarations(loadUserConfig()));
+ipcMain.handle('addon-widgets:preview', (_event, listId, cardId) => {
+  const resolved = addonWidgets.resolveCard(loadUserConfig(), listId, cardId);
+  if (!resolved) return { ok: false, error: 'invalid' };
+  if (!resolved.exists) return { ok: false, error: 'cwd-missing', cwd: resolved.card.openPane.cwd };
+  return { ok: true, listTitle: resolved.listTitle, cardTitle: resolved.card.title, cwd: resolved.card.openPane.cwd, initialPrompt: resolved.card.openPane.initialPrompt };
+});
 ipcMain.handle('widgets:command', async (_event, fragment) => {
   return submitWidgetCommand(fragment);
 });
@@ -2944,6 +2968,14 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
   if (!restoredPaneCount) firstTerminalCreated = false;
 });
 ipcMain.handle('terminal:create', (_event, cwd, options = {}) => {
+  // renderer が送れるのは識別子だけ。作業フォルダと本文は押した時点で main が再取得する。
+  if (options && options.addonWidget !== undefined) {
+    const request = options.addonWidget;
+    const resolved = request && addonWidgets.resolveCard(loadUserConfig(), request.listId, request.cardId);
+    if (!resolved) throw new Error('ADDON_INVALID');
+    if (!resolved.exists) throw new Error(`ADDON_CWD_MISSING:${resolved.card.openPane.cwd}`);
+    return createTerminalPane(resolved.card.openPane.cwd, { engine: options.engine, model: options.model, noClaude: false }, null, null, resolved.card.openPane);
+  }
   // 起動試行（issue #657）のペインは、受け付け済みで未作成の attemptId だけを 1 回作る。
   // 時間切れの後に画面側が遅れて作ろうとした場合・同じ attemptId の 2 枚目はここで弾く。
   if (!options || options.launchAttemptId === undefined) return createTerminalPane(cwd, options);
@@ -2986,7 +3018,7 @@ function resolvePaneShell() {
 }
 
 // launchAttempt は terminal:create が claimPane を通したときだけ渡す（{ ledger, claim }。issue #657）。
-function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = null) {
+function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = null, addonOpenPane = null) {
   if (options.guidePane !== undefined) throw new Error('Guide launch requires dedicated IPC.');
   const guideLaunch = guide && guide.token === GUIDE_LAUNCH;
   // アプリ終了処理（before-quit）が pty の終了を待っている最中・待ち終えたあとは、
@@ -3007,6 +3039,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     throw new Error('Setup shell is not available.');
   }
   const shell = resolvePaneShell();
+  if (addonOpenPane && !launchAttempts.isSupportedLaunchShell(shell)) throw new Error('ADDON_UNSUPPORTED_SHELL');
   // 起動試行（issue #657）は、HTTP 受け口で claimPane を通したものだけを受け付ける。
   if (options.launchAttemptId !== undefined && !launchAttempt) throw new Error('Launch attempt requires a claimed pane.');
   if (launchAttempt) {
@@ -3028,6 +3061,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
   if (!cwdUsable) {
     // セットアップ・ガイド用ペインは、作業フォルダが消えていてもホームへ切り替えず失敗として返す
     // （別のフォルダで AI を起動して、意図しない場所で作業が始まらないようにするため）。
+    if (addonOpenPane) throw new Error(`ADDON_CWD_MISSING:${resolvedCwd}`);
     if (setupLaunch || setupShellLaunch || guideLaunch || launchAttempt) throw new Error('Pane directory does not exist.');
     resolvedCwd = process.env.HOME || process.env.USERPROFILE || os.tmpdir();
   }
@@ -3084,6 +3118,10 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         launchAttemptCodexHome = launchResolution.options.codexPolicyHome;
         if (typeof launchAttemptCodexHome !== 'string') throw new Error('Launch attempt requires a prepared policy home.');
         launchCommand = `${launchCommand} ${launchAttempts.buildPromptArgument(launchAttempt.claim.promptPath)}`;
+      }
+      if (addonOpenPane) {
+        // 本文は専用ファイルへ書き、既存の安全な引数生成を通す。シェルはファイルのパスだけを解析する。
+        launchCommand = `${launchCommand} ${addonWidgets.writePromptArgument(addonOpenPane.initialPrompt).argument}`;
       }
     } catch (error) {
       discardLaunchHome();

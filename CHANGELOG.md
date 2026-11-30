@@ -1,6 +1,7 @@
 # Changelog
 
 - [ 機能追加 ] サイドバーに追加リストを表示し、カードから作業フォルダと初期プロンプトを指定した作業ペインを開ける機能を追加（[#675](https://github.com/vektor-inc/vk-terminals/issues/675)）
+- [ 不具合修正 ] 追加リストからのペイン作成失敗時に通知が重なる問題と、端末生成失敗時に初期プロンプトの一時ファイルが残る問題を修正（[#675](https://github.com/vektor-inc/vk-terminals/issues/675)）
 
 ## 1.112.0
 

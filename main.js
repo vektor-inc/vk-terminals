@@ -2130,8 +2130,7 @@ if (SETUP_FEATURE) {
   }));
 }
 
-// 宣言的ウィジェットのコマンド中継（汎用）。renderer は宣言に載っていたコマンド断片
-// { action, taskId, to, expected } をそのまま渡し、main が検証・id/requestedAt 付与・追記する。
+// 追加リストの取得と、ペイン起動前の宣言検査。
 ipcMain.handle('addon-widgets:get', () => addonWidgets.readDeclarations(loadUserConfig()));
 ipcMain.handle('addon-widgets:preview', (_event, listId, cardId) => {
   const resolved = addonWidgets.resolveCard(loadUserConfig(), listId, cardId);
@@ -2141,6 +2140,8 @@ ipcMain.handle('addon-widgets:preview', (_event, listId, cardId) => {
   if (!launchAttempts.isSupportedLaunchShell(shell)) return { ok: false, error: 'shell-unsupported', shell: path.basename(shell) };
   return { ok: true, listTitle: resolved.listTitle, cardTitle: resolved.card.title, cwd: resolved.card.openPane.cwd, initialPrompt: resolved.card.openPane.initialPrompt, digest: resolved.digest };
 });
+// 宣言的ウィジェットのコマンド中継（汎用）。renderer は宣言に載っていたコマンド断片
+// { action, taskId, to, expected } をそのまま渡し、main が検証・id/requestedAt 付与・追記する。
 ipcMain.handle('widgets:command', async (_event, fragment) => {
   return submitWidgetCommand(fragment);
 });
@@ -3086,6 +3087,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
   // 成功として返さないため。素のシェルで開く（noClaude）場合は AI を起動しないので対象外。
   // 専用 CODEX_HOME を作った後で組み立て・PTY 作成が失敗したら、使われないフォルダを回収する。
   let launchCommand = null;
+  let addonPromptFile = null;
   let discardLaunchHome = () => false;
   let activatePaneSend = () => {};
   // タスク用ポリシー（専用 CODEX_HOME）で起動する Codex か。信頼確認の自動応答の判定に使う（issue #448）。
@@ -3124,9 +3126,12 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       }
       if (addonOpenPane) {
         // 本文は専用ファイルへ書き、既存の安全な引数生成を通す。シェルはファイルのパスだけを解析する。
-        launchCommand = `${launchCommand} ${addonWidgets.writePromptArgument(addonOpenPane.initialPrompt).argument}`;
+        const promptArgument = addonWidgets.writePromptArgument(addonOpenPane.initialPrompt);
+        addonPromptFile = promptArgument.file;
+        launchCommand = `${launchCommand} ${promptArgument.argument}`;
       }
     } catch (error) {
+      if (addonPromptFile) addonWidgets.discardPromptArgument(addonPromptFile);
       discardLaunchHome();
       clearPaneBackgroundWork(id);
       if (options.claudeSettingsPreset !== undefined) {
@@ -3165,7 +3170,9 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       cwd: resolvedCwd,
       env: buildPtyEnv(process.env),
     });
+    if (!ptyProcess) throw new Error('PTY creation failed.');
   } catch (error) {
+    if (addonPromptFile) addonWidgets.discardPromptArgument(addonPromptFile);
     discardLaunchHome();
     clearPaneBackgroundWork(id);
     throw holderPaneCreationBlocked ? holderPaneCreationBlockedError() : error;

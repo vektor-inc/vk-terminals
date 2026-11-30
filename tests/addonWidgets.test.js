@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 const addons = require('../utils/addonWidgets');
 
 const valid = () => ({
@@ -95,4 +96,45 @@ test('シェル記号を含む本文はファイルへ書き、コマンド文�
   assert.equal(argument.includes(prompt), false);
   assert.equal(argument.includes('$(cat '), true);
   assert.equal(fs.statSync(file).mode & 0o077, 0);
+});
+
+test('ペイン作成失敗時は初期プロンプトの一時ディレクトリを削除する', () => {
+  const { file } = addons.writePromptArgument('初期指示');
+  const directory = path.dirname(file);
+  assert.equal(fs.existsSync(file), true);
+  addons.discardPromptArgument(file);
+  assert.equal(fs.existsSync(directory), false);
+  assert.doesNotThrow(() => addons.discardPromptArgument(file));
+
+  // 例外と失敗戻り値のどちらも同じ catch で回収する。
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const creation = source.slice(source.indexOf('function createTerminalPane('), source.indexOf('function createTerminalPane(') + 14000);
+  assert.match(creation, /if \(!ptyProcess\) throw new Error\('PTY creation failed\.'\);\s*} catch \(error\) \{\s*if \(addonPromptFile\) addonWidgets\.discardPromptArgument\(addonPromptFile\)/);
+});
+
+test('追加リストの通知はプレビュー失敗・通知済みの保持失敗・未通知の失敗で一度だけ出る', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'addonWidgetView.js'), 'utf8');
+  const openPaneSource = source.slice(source.indexOf('    async function openPane('), source.indexOf('    function render()'));
+  for (const scenario of [
+    { preview: { ok: false, error: 'invalid' }, result: undefined, expected: ['invalid'] },
+    { preview: { ok: true, digest: 'ok' }, result: null, expected: [] },
+    { preview: { ok: true, digest: 'ok' }, result: undefined, expected: ['invalid'] },
+    { preview: { ok: true, digest: 'ok' }, thrown: new Error('create failed'), expected: ['create failed'] },
+  ]) {
+    const errors = [];
+    let focused = 0;
+    const deps = {
+      engineOptions: () => ({ engine: 'claude' }),
+      preview: async () => scenario.preview,
+      confirm: async () => true,
+      launch: async () => { if (scenario.thrown) throw scenario.thrown; return scenario.result; },
+      error: (value) => errors.push(value.error),
+      container: { querySelectorAll: () => [{ dataset: { focusKey: 'card' }, focus: () => { focused++; } }] },
+    };
+    const context = vm.createContext({ deps, busy: false, focusTarget: (key) => deps.container.querySelectorAll().find((node) => node.dataset.focusKey === key) });
+    vm.runInContext(`${openPaneSource}\nthis.openPane = openPane;`, context);
+    await context.openPane('list', 'card', 'card');
+    assert.deepEqual(errors, scenario.expected);
+    assert.equal(focused, 1);
+  }
 });

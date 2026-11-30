@@ -105,10 +105,18 @@ function writePromptArgument(prompt) {
   }
 }
 
+// PTY 作成失敗時は初期プロンプトをアプリ終了まで残さない。
+function discardPromptArgument(file) {
+  const directory = path.dirname(file);
+  if (!promptDirectories.has(directory)) return;
+  try { fs.rmSync(directory, { recursive: true, force: true }); } catch { /* 元の起動エラーを優先する */ }
+  promptDirectories.delete(directory);
+}
+
 process.on('exit', () => {
   for (const directory of promptDirectories) {
     try { fs.rmSync(directory, { recursive: true, force: true }); } catch { /* cleanup only */ }
   }
 });
 
-module.exports = { validId, requiredText, validateDeclaration, registeredIds, readDeclaration, readDeclarations, resolveCard, matchesDigest, writePromptArgument };
+module.exports = { validId, requiredText, validateDeclaration, registeredIds, readDeclaration, readDeclarations, resolveCard, matchesDigest, writePromptArgument, discardPromptArgument };

@@ -27,6 +27,8 @@
         const confirmed = await deps.confirm(preview, engineOptions.engine, key);
         if (!confirmed) return;
         const result = await deps.launch(listId, cardId, preview.digest, engineOptions);
+        // null は addPane が失敗を通知済み。ほかの失敗値だけここで通知する。
+        if (result === null) return;
         if (!result) deps.error({ error: 'invalid' });
         else launched = true;
       } catch (error) {

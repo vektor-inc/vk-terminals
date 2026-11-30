@@ -2137,7 +2137,9 @@ ipcMain.handle('addon-widgets:preview', (_event, listId, cardId) => {
   const resolved = addonWidgets.resolveCard(loadUserConfig(), listId, cardId);
   if (!resolved) return { ok: false, error: 'invalid' };
   if (!resolved.exists) return { ok: false, error: 'cwd-missing', cwd: resolved.card.openPane.cwd };
-  return { ok: true, listTitle: resolved.listTitle, cardTitle: resolved.card.title, cwd: resolved.card.openPane.cwd, initialPrompt: resolved.card.openPane.initialPrompt };
+  const shell = resolvePaneShell();
+  if (!launchAttempts.isSupportedLaunchShell(shell)) return { ok: false, error: 'shell-unsupported', shell: path.basename(shell) };
+  return { ok: true, listTitle: resolved.listTitle, cardTitle: resolved.card.title, cwd: resolved.card.openPane.cwd, initialPrompt: resolved.card.openPane.initialPrompt, digest: resolved.digest };
 });
 ipcMain.handle('widgets:command', async (_event, fragment) => {
   return submitWidgetCommand(fragment);
@@ -2974,6 +2976,7 @@ ipcMain.handle('terminal:create', (_event, cwd, options = {}) => {
     const resolved = request && addonWidgets.resolveCard(loadUserConfig(), request.listId, request.cardId);
     if (!resolved) throw new Error('ADDON_INVALID');
     if (!resolved.exists) throw new Error(`ADDON_CWD_MISSING:${resolved.card.openPane.cwd}`);
+    if (!addonWidgets.matchesDigest(request, resolved)) throw new Error('ADDON_CHANGED');
     return createTerminalPane(resolved.card.openPane.cwd, { engine: options.engine, model: options.model, noClaude: false }, null, null, resolved.card.openPane);
   }
   // 起動試行（issue #657）のペインは、受け付け済みで未作成の attemptId だけを 1 回作る。

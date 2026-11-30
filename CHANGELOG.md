@@ -1,6 +1,7 @@
 # Changelog
 
 - [ 機能追加 ] サイドバーに追加リストを表示し、カードから作業フォルダと初期プロンプトを指定した作業ペインを開ける機能を追加（[#675](https://github.com/vektor-inc/vk-terminals/issues/675)）
+- [ 不具合修正 ] 追加リストの起動エラーを理由に応じて表示し、更新時のフォーカスを保つよう修正。起動の確定時に、確認した内容との一致を検査する処理を追加（[#675](https://github.com/vektor-inc/vk-terminals/issues/675)）
 
 ## 1.112.0
 

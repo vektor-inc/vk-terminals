@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const crypto = require('node:crypto');
 const launchAttempts = require('./launchAttempts');
 const promptDirectories = new Set();
 
@@ -79,7 +80,12 @@ function resolveCard(config, listId, cardId) {
   if (!card) return null;
   let exists = false;
   try { exists = fs.statSync(card.openPane.cwd).isDirectory(); } catch { /* missing directory */ }
-  return { listId, listTitle: widget.title, card, exists };
+  const digest = crypto.createHash('sha256').update(JSON.stringify([listId, card.id, card.openPane.cwd, card.openPane.initialPrompt])).digest('hex');
+  return { listId, listTitle: widget.title, card, exists, digest };
+}
+
+function matchesDigest(request, resolved) {
+  return typeof request?.digest === 'string' && request.digest === resolved.digest;
 }
 
 // 本文をシェルのソースではなく、所有者のみ読めるファイルにする。
@@ -105,4 +111,4 @@ process.on('exit', () => {
   }
 });
 
-module.exports = { validId, requiredText, validateDeclaration, registeredIds, readDeclaration, readDeclarations, resolveCard, writePromptArgument };
+module.exports = { validId, requiredText, validateDeclaration, registeredIds, readDeclaration, readDeclarations, resolveCard, matchesDigest, writePromptArgument };

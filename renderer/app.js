@@ -4193,12 +4193,7 @@ function addonPaneEngineOptions() {
 }
 
 function showAddonPaneError(result) {
-  if (result?.error === 'cwd-missing' || String(result?.error || '').startsWith('ADDON_CWD_MISSING:')) {
-    const cwd = result.cwd || String(result.error).slice('ADDON_CWD_MISSING:'.length);
-    showGenericToast(`作業フォルダが見つかりません: ${cwd}`);
-  } else {
-    showGenericToast('宣言の内容に問題があるため、作業ペインを開けませんでした');
-  }
+  showGenericToast(addonPaneErrorMessage(result));
 }
 
 function ensureAddonWidgetView() {
@@ -4211,8 +4206,9 @@ function ensureAddonWidgetView() {
     isSafeUrl: isSafeExternalUrl,
     openUrl: showInternalBrowserChoice,
     preview: (listId, cardId) => VKIpc.invoke('addon-widgets:preview', listId, cardId),
-    confirm: (preview, key) => openAddonPaneConfirmDialog(preview, addonPaneEngineOptions().engine, key),
-    launch: async (listId, cardId) => addPane(null, { ...addonPaneEngineOptions(), addonWidget: { listId, cardId } }),
+    engineOptions: addonPaneEngineOptions,
+    confirm: (preview, engine, key) => openAddonPaneConfirmDialog(preview, engine, key),
+    launch: async (listId, cardId, digest, engineOptions) => addPane(null, { ...engineOptions, addonWidget: { listId, cardId, digest } }),
     error: showAddonPaneError,
   });
   addonWidgetViewController.update(addonWidgetEntries);

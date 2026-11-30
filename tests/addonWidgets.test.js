@@ -71,6 +71,23 @@ test('再読込後の不正値と存在しない作業フォルダを拒否す�
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('確認後に宣言の起動内容が変わると digest が変わる', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-addons-test-'));
+  try {
+    const config = { addonWidgetsPath: directory, addonWidgetIds: ['good'] };
+    const file = path.join(directory, 'good.json');
+    const declaration = valid();
+    fs.writeFileSync(file, JSON.stringify(declaration));
+    const previewDigest = addons.resolveCard(config, 'good', 'card').digest;
+    declaration.cards[0].openPane.initialPrompt = '変更した内容';
+    fs.writeFileSync(file, JSON.stringify(declaration));
+    const current = addons.resolveCard(config, 'good', 'card');
+    assert.notEqual(current.digest, previewDigest);
+    assert.equal(addons.matchesDigest({ digest: previewDigest }, current), false);
+    assert.equal(addons.matchesDigest({}, current), false);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('シェル記号を含む本文はファイルへ書き、コマンド文字列には入れない', () => {
   const prompt = '$(touch /tmp/never) `echo wrong`; echo wrong\n次の行';
   const { argument, file } = addons.writePromptArgument(prompt);

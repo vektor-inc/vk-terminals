@@ -6,33 +6,34 @@
     const seenFresh = new Set();
     let entries = [];
     let busy = false;
-    const focusKey = (listId, cardId) => JSON.stringify([listId, cardId]);
+    const focusKey = (listId, cardId, kind) => JSON.stringify([listId, cardId, kind]);
     const element = (tag, className, text) => {
       const node = document.createElement(tag);
       node.className = className;
       if (text !== undefined) node.textContent = text;
       return node;
     };
-    const buttonFor = (key) => [...document.querySelectorAll('.addon-item-open-pane')].find((node) => node.dataset.focusKey === key);
+    const focusTarget = (key) => [...deps.container.querySelectorAll('[data-focus-key]')].find((node) => node.dataset.focusKey === key);
 
     async function openPane(listId, cardId, key) {
       if (busy) return;
       busy = true;
       let launched = false;
       try {
+        const engineOptions = deps.engineOptions();
         // 確認前の値を main に問い合わせる。確定時の再検査も main で行う。
         const preview = await deps.preview(listId, cardId);
         if (!preview.ok) { deps.error(preview); return; }
-        const confirmed = await deps.confirm(preview, key);
+        const confirmed = await deps.confirm(preview, engineOptions.engine, key);
         if (!confirmed) return;
-        const result = await deps.launch(listId, cardId);
+        const result = await deps.launch(listId, cardId, preview.digest, engineOptions);
         if (!result) deps.error({ error: 'invalid' });
         else launched = true;
       } catch (error) {
         deps.error({ error: String(error?.message || '') });
       } finally {
         busy = false;
-        if (!launched) buttonFor(key)?.focus();
+        if (!launched) focusTarget(key)?.focus();
       }
     }
 
@@ -50,7 +51,9 @@
         body.id = `${section.id}-body`;
         const labelId = `${section.id}-label`;
         section.setAttribute('aria-labelledby', labelId);
-        section.appendChild(deps.header(section, { sectionId: section.id, labelText: widget.title, labelId, body }).header);
+        const header = deps.header(section, { sectionId: section.id, labelText: widget.title, labelId, body }).header;
+        header.querySelector('.sidebar-section-toggle').dataset.focusKey = focusKey(id, 'toggle');
+        section.appendChild(header);
         const notice = element('div', 'task-list-stale addon-list-stale');
         notice.setAttribute('role', 'status');
         notice.dataset.kind = 'legacy';
@@ -66,6 +69,7 @@
             if (card.url && deps.isSafeUrl(card.url)) {
               const link = element('a', 'task-item-title task-item-title-link');
               link.href = '#';
+              link.dataset.focusKey = focusKey(id, card.id, 'link');
               link.setAttribute('role', 'link');
               link.draggable = false;
               link.title = `${card.title}\n${card.url}`;
@@ -86,7 +90,7 @@
               button.type = 'button';
               button.title = card.openPane.label;
               button.setAttribute('aria-label', card.openPane.ariaLabel);
-              button.dataset.focusKey = focusKey(id, card.id);
+              button.dataset.focusKey = focusKey(id, card.id, 'openPane');
               const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
               icon.setAttribute('class', 'task-item-icon');
               icon.setAttribute('aria-hidden', 'true');
@@ -108,7 +112,7 @@
         fragment.appendChild(section);
       }
       deps.container.replaceChildren(fragment);
-      if (active) buttonFor(active)?.focus({ preventScroll: true });
+      if (active) focusTarget(active)?.focus({ preventScroll: true });
     }
 
     return {
@@ -119,7 +123,7 @@
           return section && section.classList.contains('is-stale') !== deps.isStale(widget);
         })) render();
       },
-      restore(key) { buttonFor(key)?.focus(); },
+      restore(key) { focusTarget(key)?.focus(); },
     };
   }
   root.createAddonWidgetView = createAddonWidgetView;

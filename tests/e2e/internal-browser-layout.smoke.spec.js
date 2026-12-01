@@ -529,19 +529,27 @@ test('390pxでサイドバーを開いたまま空グリッドの説明と操作
   await expect(toast).toBeHidden();
 });
 
-for (const [width, height] of [[390, 700], [600, 400], [640, 480], [641, 400], [600, 481], [1280, 800]]) {
+for (const [width, height] of [[390, 700], [390, 400], [600, 400], [640, 480], [641, 400], [600, 481], [1280, 800]]) {
   test(`${width}×${height}で設定・確認・重ねたモーダルと汎用トーストを別々に操作できる`, async ({ page }) => {
     await page.setViewportSize({ width, height });
     await page.evaluate(() => {
       EXTERNAL_URL_TOAST_AUTO_DISMISS_MS = 5000;
+      tree = { stashOrder: ['stashed-pane'] };
       document.querySelector('.grid').replaceWith(renderEmptyGrid());
       setSidebarOpen(true);
+    });
+    await expect(page.locator('#left-item')).toBeFocused();
+    await page.evaluate(() => {
       for (let id = 1; id <= 10; id++) window.notifyDownload({ status: 'completed', filename: `file-${id}.txt`, id });
     });
     const toast = page.locator('.vk-toast:not(.vk-download-notice)');
     const layer = page.locator('.vk-toast-layer');
-    const notice = page.locator('.vk-download-notice').last();
+    const notices = page.locator('.vk-download-notice');
+    const notice = notices.last();
+    // 390×400 では案内全文と両ボタンを残し、通知の本文と操作は層内のスクロールでたどれる。
+    const noticeRatio = width === 390 && height === 400 ? 0.5 : 0.99;
     const add = page.getByRole('button', { name: '新規ペインを追加', exact: true });
+    const restore = page.getByRole('button', { name: 'サイドバーを開いて格納したペインを戻す' });
     const copy = toast.getByRole('button', { name: '開けなかったURLをコピー' });
     const close = toast.getByRole('button', { name: '閉じる' });
     const settings = page.locator('.settings-modal');
@@ -585,12 +593,17 @@ for (const [width, height] of [[390, 700], [600, 400], [640, 480], [641, 400], [
       }
     };
     const expectRestored = async () => {
+      await expect(notices).toHaveCount(10);
       await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
-      await expect(notice).toBeInViewport({ ratio: 0.99 });
-      await expect(add).toBeInViewport({ ratio: 1 });
-      const [actionBox, layerBox] = await Promise.all([add.boundingBox(), layer.boundingBox()]);
-      expect(layerBox.y - (actionBox.y + actionBox.height)).toBeGreaterThanOrEqual(16);
-      await add.click({ trial: true });
+      await expect(notice).toBeInViewport({ ratio: noticeRatio });
+      for (const item of [page.locator('.grid-empty-title'), page.locator('.grid-empty-desc'), add, restore]) {
+        await expect(item).toBeInViewport({ ratio: 1 });
+      }
+      for (const action of [add, restore]) {
+        const [actionBox, layerBox] = await Promise.all([action.boundingBox(), layer.boundingBox()]);
+        expect(layerBox.y - (actionBox.y + actionBox.height)).toBeGreaterThanOrEqual(16);
+        await action.click({ trial: true });
+      }
       await notice.getByRole('button', { name: 'Finder で表示' }).click({ trial: true });
     };
     const copyAndClose = async () => {
@@ -669,12 +682,48 @@ for (const [width, height] of [[390, 700], [600, 400], [640, 480], [641, 400], [
     await close.click();
     await settings.locator('.settings-cancel').click();
     await expectRestored();
+    await layer.hover();
+    const scrollTop = () => layer.evaluate(el => el.scrollTop);
+    const latestOffset = await scrollTop();
+    await page.mouse.wheel(0, -1000);
+    await expect.poll(scrollTop).toBeLessThan(latestOffset);
+    await expect(notices.first().getByText('file-1.txt をダウンロードしました。')).toBeInViewport({ ratio: 1 });
+    await page.mouse.wheel(0, 1000);
+    await expect(notice).toBeInViewport({ ratio: noticeRatio });
+    const finder = notice.getByRole('button', { name: 'Finder で表示' });
+    await finder.click();
+    await expect(notice).toContainText('Finder で表示できませんでした');
+    await expect(finder).toBeFocused();
+    await expect(notice).toHaveAttribute('aria-live', 'polite');
     await notice.getByRole('button', { name: '閉じる' }).click();
-    await expect(page.locator('.vk-download-notice')).toHaveCount(9);
+    await expect(notices).toHaveCount(9);
+    await restore.click();
+    await expect(page.locator('#left-item')).toBeFocused();
     await add.click();
     expect(await page.evaluate(() => addPaneClicks)).toBe(1);
   });
 }
+
+test('高さが極端に小さいときも空グリッドと通知層を別々にスクロールして操作できる', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 200 });
+  await page.evaluate(() => {
+    tree = { stashOrder: ['stashed-pane'] };
+    document.querySelector('.grid').replaceWith(renderEmptyGrid());
+    setSidebarOpen(true);
+    for (let id = 1; id <= 10; id++) window.notifyDownload({ status: 'completed', filename: `file-${id}.txt`, id });
+  });
+  const grid = page.locator('.grid-empty');
+  const layer = page.locator('.vk-toast-layer');
+  await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+  await expect.poll(async () => (await layer.boundingBox()).y - await grid.evaluate(el => el.getBoundingClientRect().bottom))
+    .toBeGreaterThanOrEqual(16);
+  const restore = page.getByRole('button', { name: 'サイドバーを開いて格納したペインを戻す' });
+  await restore.click();
+  await expect(page.locator('#left-item')).toBeFocused();
+  expect(await grid.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  await page.locator('.vk-download-notice').last().getByRole('button', { name: '閉じる' }).click();
+  await expect(page.locator('.vk-download-notice')).toHaveCount(9);
+});
 
 for (const dialogs of [['settings'], ['confirm'], ['settings', 'confirm']]) {
   test(`${dialogs.join(' → ')} の最前面からキーボードでトーストを操作して戻れる`, async ({ page }) => {

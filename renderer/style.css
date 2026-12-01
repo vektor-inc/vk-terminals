@@ -2807,6 +2807,12 @@ button.sidebar-section-header:hover {
 #root.sidebar-open:not(.internal-browser-open):has(.grid-empty) .sidebar {
   max-width: max(0px, calc(100% - 150px));
 }
+@media (max-height: 480px) {
+  /* 幅も高さも小さいときは案内の折り返しを減らし、左右の操作領域を残す。 */
+  #root.sidebar-open:not(.internal-browser-open):has(.grid-empty) .sidebar {
+    max-width: max(0px, calc(100% - clamp(150px, 54%, 210px)));
+  }
+}
 .grid.grid-empty {
   display: flex;
   justify-content: center;
@@ -2891,6 +2897,11 @@ button.sidebar-section-header:hover {
     white-space: normal;
     word-break: auto-phrase;
     overflow-wrap: anywhere;
+  }
+}
+@media (max-height: 480px) {
+  @container empty-grid (max-width: 210px) {
+    .grid-empty-box { padding-block: 12px; }
   }
 }
 

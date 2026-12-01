@@ -984,6 +984,13 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
   let availableHeight = 662;
   let toastHeight = 45.6;
   let overlayClass = '';
+  const grid = {
+    getBoundingClientRect: () => ({ top: 38 }),
+    querySelector: () => ({
+      getBoundingClientRect: () => ({ top: 130 }),
+      querySelector: () => ({ getBoundingClientRect: () => ({ bottom: 347 }) }),
+    }),
+  };
   const style = {
     maxHeight: '',
     removeProperty(name) { if (name === 'max-height') this.maxHeight = ''; },
@@ -1012,6 +1019,8 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
       querySelector: () => ({ getBoundingClientRect: () => ({ top: 762 - availableHeight }) }),
     },
     externalUrlToastLayerEl: layer,
+    grid,
+    getComputedStyle: () => ({ paddingTop: '6px', paddingBottom: '6px' }),
     internalBrowserDownloadNotices: new Map(),
     latestInternalBrowserDownloadKey: undefined,
     createFocusTrapStack(_document, onCountChange) { return { change: onCountChange }; },
@@ -1019,7 +1028,7 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
     VKIpc: { send() {} },
     requestAnimationFrame(callback) { frames.push(callback); },
   });
-  vm.runInContext(`${reserve}\n${focusTraps}\nfunction syncInternalBrowserLayout() { internalBrowserToastReserve(false); }`, context);
+  vm.runInContext(`${reserve}\n${focusTraps}\nfunction syncInternalBrowserLayout() { internalBrowserToastReserve(false, grid); }`, context);
   // 通常1件では通知上端とページの間に16pxを残す。
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 78);
   assert.equal(style.maxHeight, '365px');
@@ -1057,10 +1066,11 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
   context.internalBrowserOpen = false;
   layerBottom = 784;
   // 汎用トースト単独では空グリッドの高さを変えない。
-  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 0);
   // ダウンロード通知があるときは上下16pxの余白を含めて確保する。
   isDownloadNotice = true;
-  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 392);
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 392);
   assert.equal(style.maxHeight, '360px');
   assert.equal(classes.has('vk-toast-layer--scrollable'), true);
   for (const modalClass of ['settings-overlay', 'confirm-overlay']) {
@@ -1069,19 +1079,23 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
     frames.shift()();
     assert.equal(style.maxHeight, '', modalClass);
     assert.equal(classes.has('vk-toast-layer--scrollable'), false, modalClass);
-    assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0, modalClass);
+    assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 0, modalClass);
     vm.runInContext('focusTraps.change(0)', context);
     overlayClass = '';
     frames.shift()();
     assert.equal(style.maxHeight, '360px', modalClass);
     assert.equal(classes.has('vk-toast-layer--scrollable'), true, modalClass);
-    assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 392, modalClass);
+    assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 392, modalClass);
   }
   toastHeight = 700;
-  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 512);
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 512);
   assert.equal(style.maxHeight, '480px');
+  context.document.documentElement.clientHeight = 400;
+  layerBottom = 384;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 133);
+  assert.equal(style.maxHeight, '101px');
   toast.hidden = true;
-  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 0);
   assert.equal(style.maxHeight, '');
   context.externalUrlToastLayerEl = null;
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);

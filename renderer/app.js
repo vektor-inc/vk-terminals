@@ -406,7 +406,7 @@ function syncInternalBrowserLayout() {
   root.classList.toggle('internal-browser-open', internalBrowserOpen);
   document.getElementById('internal-browser-toggle')?.setAttribute('aria-pressed', String(internalBrowserOpen));
   // トーストの位置は上のクラス・幅の反映後に決まるため、ページ領域を測る直前に空ける。
-  const toastReserve = internalBrowserToastReserve(toastAtCorner);
+  const toastReserve = internalBrowserToastReserve(toastAtCorner, grid);
   internalBrowserSidebar.style.paddingBottom = `${internalBrowserOpen ? toastReserve : 0}px`;
   root.style.setProperty('--vktm-empty-grid-notice-reserve', `${internalBrowserOpen ? 0 : toastReserve}px`);
   const page = internalBrowserSidebar.querySelector('.internal-browser-page');
@@ -2435,7 +2435,7 @@ const EXTERNAL_URL_TOAST_COPY_ARIA_LABEL = '開けなかったURLをコピー';
 // トーストは body 直下から動かさず（理由は上のコメント参照）、表示中だけページ領域の下端を
 // 詰めて置き場所を空ける。ブラウザを閉じた後は、通知と空グリッドの操作を分けるために使う。
 // 返すのは詰める高さ（px）。トーストの上に、右・下と同じ 16px の間隔を残す。
-function internalBrowserToastReserve(toastAtCorner) {
+function internalBrowserToastReserve(toastAtCorner, grid) {
   if (!externalUrlToastLayerEl) return 0;
   // モーダル中は通常の通知配置へ戻す。
   if (document.querySelector('.settings-overlay, .confirm-overlay')) {
@@ -2453,10 +2453,25 @@ function internalBrowserToastReserve(toastAtCorner) {
     // 閉じた後の結果通知と横並びの通知は、画面の一部へ収めて層内で戻れるようにする。
     const viewportHeight = document.documentElement.clientHeight;
     const newestHeight = visible[visible.length - 1].getBoundingClientRect().height;
-    const maximumLayerHeight = Math.min(Math.max(0, viewportHeight - 32), Math.floor(viewportHeight * 0.6), Math.max(Math.floor(viewportHeight * 0.45), Math.ceil(newestHeight)));
+    let maximumLayerHeight = Math.min(Math.max(0, viewportHeight - 32), Math.floor(viewportHeight * 0.6), Math.max(Math.floor(viewportHeight * 0.45), Math.ceil(newestHeight)));
+    const emptyBox = !internalBrowserOpen && visible.some(toast => toast.classList.contains('vk-download-notice'))
+      ? grid?.querySelector('.grid-empty-box') : null;
+    if (emptyBox) {
+      // 案内と操作をひとまとまりで残す。現在の中央寄せやスクロール位置に依存せず、
+      // 折り返した内容の先頭から操作の下端までを測る。
+      const box = emptyBox.getBoundingClientRect();
+      const actions = emptyBox.querySelector('.grid-empty-actions').getBoundingClientRect();
+      const { paddingTop, paddingBottom } = getComputedStyle(grid);
+      const minimumGridHeight = Math.ceil(actions.bottom - box.top + parseFloat(paddingTop) + parseFloat(paddingBottom));
+      const layerBottom = externalUrlToastLayerEl.getBoundingClientRect().bottom;
+      const availableHeight = Math.max(0, Math.floor(layerBottom - grid.getBoundingClientRect().top - 16));
+      // 両方が収まりきらない高さでは、通知操作1行分を目安に残し、グリッドも層もスクロールでたどれるようにする。
+      const minimumLayerHeight = Math.min(Math.ceil(newestHeight), 32, Math.floor(availableHeight / 3));
+      maximumLayerHeight = Math.min(maximumLayerHeight, Math.max(minimumLayerHeight, availableHeight - minimumGridHeight));
+    }
     externalUrlToastLayerEl.style.maxHeight = `${maximumLayerHeight}px`;
     externalUrlToastLayerEl.classList.toggle('vk-toast-layer--scrollable', externalUrlToastLayerEl.scrollHeight > externalUrlToastLayerEl.clientHeight);
-    if (!internalBrowserOpen && visible.some(toast => toast.classList.contains('vk-download-notice'))) {
+    if (emptyBox) {
       return Math.ceil(viewportHeight - externalUrlToastLayerEl.getBoundingClientRect().top) + 16;
     }
     return 0;

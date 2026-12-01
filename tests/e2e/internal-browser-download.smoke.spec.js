@@ -130,3 +130,36 @@ test('狭い画面で長い名前と3件の進行状況を別々に表示する'
     await expect(notices.nth(0).getByRole('button', { name: '閉じる' })).toBeFocused();
   } finally { if (launched) await closeApp(launched); }
 });
+
+test('ブラウザを閉じた状態で実際の設定モーダルを開くと通知層の制限が外れ、閉じると戻る', async () => {
+  const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-settings-',
+    config: { openInitialPane: false } });
+  const { app, win } = launched;
+  try {
+    await win.setViewportSize({ width: 800, height: 650 });
+    await expect(win.locator('#internal-browser-sidebar')).toBeHidden();
+    await app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      for (let id = 1; id <= 10; id++) {
+        contents.send('internal-browser:download', { status: 'completed', id, filename: `file-${id}.txt` });
+      }
+    });
+    await expect(win.locator('.vk-download-notice')).toHaveCount(10);
+    const layer = win.locator('.vk-toast-layer');
+    const getMaxHeight = () => layer.evaluate(el => el.style.maxHeight);
+    await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+    const maxHeight = await getMaxHeight();
+    expect(maxHeight).toMatch(/^[1-9]\d*px$/);
+
+    await win.locator('#settings-btn').click();
+    const settings = win.locator('.settings-overlay > .settings-modal');
+    await expect(settings).toBeVisible();
+    await expect.poll(getMaxHeight).toBe('');
+    await expect(layer).not.toHaveClass(/vk-toast-layer--scrollable/);
+
+    await win.keyboard.press('Escape');
+    await expect(settings).toHaveCount(0);
+    await expect.poll(getMaxHeight).toBe(maxHeight);
+    await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+  } finally { await closeApp(launched); }
+});

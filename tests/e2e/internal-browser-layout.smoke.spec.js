@@ -423,7 +423,7 @@ test('通知更新中のモーダルを閉じると予約を戻し、最小画�
   expect(pageBox.y + pageBox.height).toBeLessThanOrEqual(layerBox.y - 15);
 });
 
-test('ブラウザを閉じた状態でも最終モーダルの解除後に通知層の高さ制限とスクロールが戻る', async ({ page }) => {
+test('ブラウザを閉じた状態で設定・確認モーダルを開くと通知層の制限が外れ、閉じると戻る', async ({ page }) => {
   await page.evaluate(() => {
     setInternalBrowserOpen(true);
     for (let id = 1; id <= 10; id++) window.notifyDownload({ status: 'completed', filename: `file-${id}.txt`, id });
@@ -434,20 +434,44 @@ test('ブラウザを閉じた状態でも最終モーダルの解除後に通�
   const maxHeight = await layer.evaluate(el => el.style.maxHeight);
   expect(maxHeight).toMatch(/^[1-9]\d*px$/);
   await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
-  await page.evaluate(() => {
-    const overlay = document.createElement('div');
-    overlay.className = 'settings-overlay';
-    overlay.innerHTML = '<div role="dialog"><button>閉じる</button></div>';
-    document.body.append(overlay);
-    const release = focusTraps.activate(overlay.querySelector('[role=dialog]'));
-    overlay.querySelector('button').onclick = () => { release(); overlay.remove(); };
-    syncInternalBrowserLayout();
-  });
-  expect(await layer.evaluate(el => el.style.maxHeight)).toBe('');
-  await expect(layer).not.toHaveClass(/vk-toast-layer--scrollable/);
-  await page.getByRole('dialog').getByRole('button', { name: '閉じる' }).press('Enter');
-  await expect.poll(() => layer.evaluate(el => el.style.maxHeight)).toBe(maxHeight);
-  await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+  for (const dialog of [
+    {
+      kind: 'settings',
+      markup: `<div class="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" tabindex="-1">
+        <h2 id="settings-modal-title">設定</h2>
+        <button class="settings-close">閉じる</button>
+      </div>`,
+    },
+    {
+      kind: 'confirm',
+      markup: `<div class="confirm-modal" role="alertdialog" aria-modal="true" aria-label="ペインを閉じる確認">
+        <button class="confirm-cancel">キャンセル</button>
+      </div>`,
+    },
+  ]) {
+    const states = await page.evaluate(async ({ kind, markup }) => {
+      const toastLayer = document.querySelector('.vk-toast-layer');
+      const getState = () => ({
+        maxHeight: toastLayer.style.maxHeight,
+        scrollable: toastLayer.classList.contains('vk-toast-layer--scrollable'),
+      });
+      const overlay = document.createElement('div');
+      overlay.className = `${kind}-overlay`;
+      overlay.innerHTML = markup;
+      document.body.appendChild(overlay);
+      const modal = overlay.firstElementChild;
+      const closeButton = modal.querySelector('button');
+      const release = focusTraps.activate(modal, { initialFocus: kind === 'settings' ? modal : closeButton });
+      closeButton.onclick = () => { release(); overlay.remove(); };
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const opened = getState();
+      closeButton.click();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      return { opened, closed: getState() };
+    }, dialog);
+    expect(states.opened, dialog.kind).toEqual({ maxHeight: '', scrollable: false });
+    expect(states.closed, dialog.kind).toEqual({ maxHeight, scrollable: true });
+  }
 });
 
 test('古い通知を操作中は位置を保ち、離した後の新着は見えるまでスクロールする', async ({ page }) => {

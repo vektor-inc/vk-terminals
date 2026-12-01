@@ -112,8 +112,8 @@ const focusTraps = createFocusTrapStack(document, count => {
   // モーダルを出すときは、レイアウト切り替えの遷移を打ち切ってから重ねる（issue #629）。
   if (count > 0) cancelLayoutTransition();
   VKIpc.send('internal-browser:modal-count', count);
-  // 閉じる処理が overlay を DOM から外した次のフレームで、通知の予約を戻す。
-  requestAnimationFrame(() => { if (count === 0 || internalBrowserOpen) syncInternalBrowserLayout(); });
+  // 開閉後の DOM に合わせて、ブラウザを閉じている場合も通知層の制限を更新する。
+  requestAnimationFrame(() => syncInternalBrowserLayout());
 });
 
 // ページ本体は main の WebContentsView。こちらは枠と操作列だけを描く。

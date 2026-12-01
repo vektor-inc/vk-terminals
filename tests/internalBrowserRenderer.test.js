@@ -967,14 +967,16 @@ test('狭幅の同期は左を閉じてから再計算し、手動で左を開�
   assert.equal(focused, 'terminal');
 });
 
-test('右下の通知層と予約高さを同じ上限に抑え、横並びと非表示で解除する', () => {
+test('通知層と予約高さの上限を保ち、設定・確認モーダルの開閉に合わせて通知層の制限を切り替える', () => {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
   const reserve = source.match(/function internalBrowserToastReserve\([\s\S]*?\n\}/)[0];
+  const focusTraps = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
+  const frames = [];
   const toast = { hidden: false, getBoundingClientRect: () => ({ height: toastHeight }) };
   let contentHeight = 45.6;
   let availableHeight = 662;
   let toastHeight = 45.6;
-  let overlay = false;
+  let overlayClass = '';
   const style = {
     maxHeight: '',
     removeProperty(name) { if (name === 'max-height') this.maxHeight = ''; },
@@ -993,15 +995,22 @@ test('右下の通知層と予約高さを同じ上限に抑え、横並びと�
     getBoundingClientRect: () => ({ bottom: 746, top: 746 - Math.min(contentHeight, parseFloat(style.maxHeight) || contentHeight) }),
   };
   const context = vm.createContext({
-    document: { querySelector: () => overlay ? {} : null, documentElement: { clientHeight: 800 } },
+    document: {
+      querySelector: (selector) => selector.split(',').some(part => part.trim() === `.${overlayClass}`) ? {} : null,
+      documentElement: { clientHeight: 800 },
+    },
     internalBrowserOpen: true,
     internalBrowserSidebar: {
       getBoundingClientRect: () => ({ bottom: 762 }),
       querySelector: () => ({ getBoundingClientRect: () => ({ top: 762 - availableHeight }) }),
     },
     externalUrlToastLayerEl: layer,
+    createFocusTrapStack(_document, onCountChange) { return { change: onCountChange }; },
+    cancelLayoutTransition() {},
+    VKIpc: { send() {} },
+    requestAnimationFrame(callback) { frames.push(callback); },
   });
-  vm.runInContext(reserve, context);
+  vm.runInContext(`${reserve}\n${focusTraps}\nfunction syncInternalBrowserLayout() { internalBrowserToastReserve(false); }`, context);
   // 通常1件では通知上端とページの間に16pxを残す。
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 78);
   assert.equal(style.maxHeight, '365px');
@@ -1028,10 +1037,10 @@ test('右下の通知層と予約高さを同じ上限に抑え、横並びと�
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
   assert.equal(classes.has('vk-toast-layer--scrollable'), false);
   contentHeight = 30 * 70;
-  overlay = true;
+  overlayClass = 'settings-overlay';
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
   assert.equal(style.maxHeight, '');
-  overlay = false;
+  overlayClass = '';
   toast.hidden = true;
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
   assert.equal(style.maxHeight, '');
@@ -1040,6 +1049,18 @@ test('右下の通知層と予約高さを同じ上限に抑え、横並びと�
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
   assert.equal(style.maxHeight, '360px');
   assert.equal(classes.has('vk-toast-layer--scrollable'), true);
+  for (const modalClass of ['settings-overlay', 'confirm-overlay']) {
+    overlayClass = modalClass;
+    vm.runInContext('focusTraps.change(1)', context);
+    frames.shift()();
+    assert.equal(style.maxHeight, '', modalClass);
+    assert.equal(classes.has('vk-toast-layer--scrollable'), false, modalClass);
+    vm.runInContext('focusTraps.change(0)', context);
+    overlayClass = '';
+    frames.shift()();
+    assert.equal(style.maxHeight, '360px', modalClass);
+    assert.equal(classes.has('vk-toast-layer--scrollable'), true, modalClass);
+  }
   toastHeight = 700;
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
   assert.equal(style.maxHeight, '480px');
@@ -1050,7 +1071,7 @@ test('右下の通知層と予約高さを同じ上限に抑え、横並びと�
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
 });
 
-test('モーダルの最終解除は DOM 除去後のフレームでブラウザ領域を再同期する', () => {
+test('モーダルの開閉はブラウザの開閉状態にかかわらず次のフレームで再同期する', () => {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
   const callback = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
   const frames = [];
@@ -1071,11 +1092,15 @@ test('モーダルの最終解除は DOM 除去後のフレームでブラウザ
 
   context.internalBrowserOpen = false;
   frames.length = 0;
-  vm.runInContext('focusTraps.change(1); focusTraps.change(0);', context);
+  vm.runInContext('focusTraps.change(1);', context);
   assert.equal(syncs, 2);
-  assert.deepEqual(sent.map(([, count]) => count), [1, 0, 1, 0]);
-  frames.forEach(frame => frame());
+  frames.shift()();
   assert.equal(syncs, 3);
+  vm.runInContext('focusTraps.change(0);', context);
+  assert.equal(syncs, 3);
+  frames.shift()();
+  assert.equal(syncs, 4);
+  assert.deepEqual(sent.map(([, count]) => count), [1, 0, 1, 0]);
 });
 
 test('初期化時もホーム・広く表示・閉じるは使え、失敗表示には触れない', () => {

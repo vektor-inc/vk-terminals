@@ -113,7 +113,7 @@ const focusTraps = createFocusTrapStack(document, count => {
   if (count > 0) cancelLayoutTransition();
   VKIpc.send('internal-browser:modal-count', count);
   // 閉じる処理が overlay を DOM から外した次のフレームで、通知の予約を戻す。
-  requestAnimationFrame(() => { if (internalBrowserOpen) syncInternalBrowserLayout(); });
+  requestAnimationFrame(() => { if (count === 0 || internalBrowserOpen) syncInternalBrowserLayout(); });
 });
 
 // ページ本体は main の WebContentsView。こちらは枠と操作列だけを描く。
@@ -1013,15 +1013,18 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
       removeInternalBrowserDownloadNotice(evictedKey);
     }
   }
+  const downloadKey = Number.isSafeInteger(id) && id > 0 ? `download-${id}` : null;
+  const isCleanupFailure = status === 'failed' && cleanupFailed;
   const key = status === 'blocked' ? 'blocked'
-    : Number.isSafeInteger(id) && id > 0 ? `download-${id}` : cleanupFailed ? 'failed-cleanup' : 'failed-generic';
+    : isCleanupFailure ? 'failed-cleanup' : downloadKey || 'failed-generic';
+  // 部分ファイルの確認案内に集約した保存の進行表示を片付ける。
+  if (isCleanupFailure && downloadKey) removeInternalBrowserDownloadNotice(downloadKey);
   let entry = internalBrowserDownloadNotices.get(key);
-  // ID のない削除失敗は一つの通知へ集めるが、対象が複数あることを失わない。
-  const cleanupCount = key === 'failed-cleanup' ? Number(entry?.dataset.failureCount || 0) + 1 : 0;
+  const cleanupCount = isCleanupFailure ? Number(entry?.dataset.failureCount || 0) + 1 : 0;
   const message = status === 'started' ? `${filename} をダウンロード中です。`
     : status === 'completed' ? `${filename} をダウンロードしました。`
       : status === 'blocked' ? '追加のダウンロードを停止しました。再開するにはアプリ内ブラウザを閉じて開き直してください。'
-        : cleanupFailed ? cleanupCount > 1
+        : isCleanupFailure ? cleanupCount > 1
           ? `複数（${cleanupCount}件）の部分ファイルを削除できませんでした。ダウンロードフォルダ内の部分ファイルをすべて確認してください。直近: ${filename || 'ファイル'}`
           : `${filename || 'ファイル'} を保存できず、部分ファイルを削除できませんでした。ダウンロードフォルダを確認してください。`
           : `${filename || 'ファイル'} のダウンロードに失敗しました。`;
@@ -1040,23 +1043,18 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
     finder.className = 'vk-toast-button vk-toast-show-download';
     finder.type = 'button';
     finder.textContent = 'Finder で表示';
+    let latestFinderRequest = 0;
     finder.addEventListener('click', async () => {
-      const showError = () => {
-        // Finder 操作に失敗しても ID と再試行ボタンを残し、この通知内で対処を読み上げる。
-        entry.querySelector('.vk-toast-message').textContent = `${entry.dataset.filename} を Finder で表示できませんでした。ダウンロードフォルダを確認するか、もう一度お試しください。`;
-        syncInternalBrowserLayout();
-      };
+      const request = ++latestFinderRequest;
+      let shown = false;
       try {
-        const shown = await VKIpc.invoke('internal-browser:show-download', Number(entry.dataset.downloadId));
-        if (internalBrowserDownloadNotices.get(key) !== entry) return;
-        if (!shown) showError();
-        else {
-          entry.querySelector('.vk-toast-message').textContent = `${entry.dataset.filename} をダウンロードしました。`;
-          syncInternalBrowserLayout();
-        }
-      } catch (_) {
-        if (internalBrowserDownloadNotices.get(key) === entry) showError();
-      }
+        shown = await VKIpc.invoke('internal-browser:show-download', Number(entry.dataset.downloadId));
+      } catch (_) {}
+      if (request !== latestFinderRequest || internalBrowserDownloadNotices.get(key) !== entry) return;
+      // Finder 操作に失敗しても ID と再試行ボタンを残し、この通知内で対処を読み上げる。
+      label.textContent = shown ? `${entry.dataset.filename} をダウンロードしました。`
+        : `${entry.dataset.filename} を Finder で表示できませんでした。ダウンロードフォルダを確認するか、もう一度お試しください。`;
+      syncInternalBrowserLayout();
     });
     const actions = document.createElement('div');
     actions.className = 'vk-download-notice-actions';
@@ -1087,7 +1085,7 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
   }
   // 同じ保存の開始表示を結果へ更新し、Finder 操作は完了時だけ出す。
   entry.dataset.status = status;
-  entry.dataset.cleanupFailed = String(!!cleanupFailed);
+  entry.dataset.cleanupFailed = String(!!isCleanupFailure);
   entry.dataset.failureCount = String(cleanupCount);
   entry.dataset.filename = filename || 'ファイル';
   entry.querySelector('.vk-toast-message').textContent = message;

@@ -17,6 +17,7 @@ test.beforeEach(async ({ page }) => {
     'clearExternalUrlToastTimer', 'externalUrlToastShouldHoldOpen', 'reconsiderExternalUrlToastTimer',
     'setExternalUrlToastMessage', 'setExternalUrlToastInteractive',
   ].map(name => source.match(new RegExp(`function ${name}\\([^]*?\\n\\}`))[0]).join('\n');
+  const focusTraps = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
   const downloadNotices = source.slice(source.indexOf('const internalBrowserDownloadNotices = new Map();'), source.indexOf('// ─── タブ（issue #644）'));
   await page.setViewportSize({ width: 600, height: 800 });
   await page.setContent(`<button id="menu-btn">メニュー</button><button id="internal-browser-toggle">ブラウザ</button>
@@ -35,6 +36,7 @@ test.beforeEach(async ({ page }) => {
     let internalBrowserWide = null;
     // レイアウト切り替えのアニメーション（issue #629）はこの spec では使わない。
     let layoutTransition = null;
+    const cancelLayoutTransition = () => {};
     let sidebarTransitionCleanup = null, previousInternalBrowserLayout = null;
     let preferredInternalBrowserWidth = 520, displayedInternalBrowserWidth = 0;
     let internalBrowserOverlayFocusOrigin = null;
@@ -63,10 +65,8 @@ test.beforeEach(async ({ page }) => {
       invoke: async channel => channel === 'internal-browser:show-download' && showDownloadSucceeds,
       on(channel, callback) { if (channel === 'internal-browser:download') window.notifyDownload = callback; },
     };
-    const focusTraps = VKFocusTrap.createFocusTrapStack(document, count => {
-      VKIpc.send('internal-browser:modal-count', count);
-      requestAnimationFrame(() => { if (internalBrowserOpen) syncInternalBrowserLayout(); });
-    });
+    const { createFocusTrapStack } = VKFocusTrap;
+    ${focusTraps}
     ${functions}
     ${downloadNotices}
     document.getElementById('menu-btn').onclick = () => setSidebarOpen(!sidebarOpen);
@@ -421,6 +421,33 @@ test('通知更新中のモーダルを閉じると予約を戻し、最小画�
   await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
   const [pageBox, layerBox] = [await pageArea.boundingBox(), await layer.boundingBox()];
   expect(pageBox.y + pageBox.height).toBeLessThanOrEqual(layerBox.y - 15);
+});
+
+test('ブラウザを閉じた状態でも最終モーダルの解除後に通知層の高さ制限とスクロールが戻る', async ({ page }) => {
+  await page.evaluate(() => {
+    setInternalBrowserOpen(true);
+    for (let id = 1; id <= 10; id++) window.notifyDownload({ status: 'completed', filename: `file-${id}.txt`, id });
+    setInternalBrowserOpen(false);
+  });
+  await expect(page.locator('#internal-browser-sidebar')).toBeHidden();
+  const layer = page.locator('.vk-toast-layer');
+  const maxHeight = await layer.evaluate(el => el.style.maxHeight);
+  expect(maxHeight).toMatch(/^[1-9]\d*px$/);
+  await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+  await page.evaluate(() => {
+    const overlay = document.createElement('div');
+    overlay.className = 'settings-overlay';
+    overlay.innerHTML = '<div role="dialog"><button>閉じる</button></div>';
+    document.body.append(overlay);
+    const release = focusTraps.activate(overlay.querySelector('[role=dialog]'));
+    overlay.querySelector('button').onclick = () => { release(); overlay.remove(); };
+    syncInternalBrowserLayout();
+  });
+  expect(await layer.evaluate(el => el.style.maxHeight)).toBe('');
+  await expect(layer).not.toHaveClass(/vk-toast-layer--scrollable/);
+  await page.getByRole('dialog').getByRole('button', { name: '閉じる' }).press('Enter');
+  await expect.poll(() => layer.evaluate(el => el.style.maxHeight)).toBe(maxHeight);
+  await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
 });
 
 test('古い通知を操作中は位置を保ち、離した後の新着は見えるまでスクロールする', async ({ page }) => {

@@ -1068,6 +1068,14 @@ test('モーダルの最終解除は DOM 除去後のフレームでブラウザ
   frames.forEach(frame => frame());
   assert.equal(syncs, 2);
   assert.deepEqual(sent.map(([, count]) => count), [1, 0]);
+
+  context.internalBrowserOpen = false;
+  frames.length = 0;
+  vm.runInContext('focusTraps.change(1); focusTraps.change(0);', context);
+  assert.equal(syncs, 2);
+  assert.deepEqual(sent.map(([, count]) => count), [1, 0, 1, 0]);
+  frames.forEach(frame => frame());
+  assert.equal(syncs, 3);
 });
 
 test('初期化時もホーム・広く表示・閉じるは使え、失敗表示には触れない', () => {

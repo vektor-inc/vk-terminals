@@ -19,7 +19,7 @@ function element() {
     contains(target) { return this === target || this.children.some(child => child.contains(target)); },
     focus() { activeElement = this; },
     addEventListener(name, listener) { this[`${name}Listener`] = listener; },
-    click(detail = 0) { this.clickListener?.({ detail }); },
+    click(detail = 0) { return this.clickListener?.({ detail }); },
     querySelector(selector) {
       for (const child of this.children) {
         if (child.className?.split(' ').includes(selector.slice(1))) return child;
@@ -161,6 +161,43 @@ test('IDのない失敗は理由ごとに集約し、停止表示と保存中は
   assert.match(layer.children[1].querySelector('.vk-toast-message').textContent, /again.txt/);
 });
 
+test('IDの有無が混在する部分ファイルの削除失敗を一つの通知に集約する', () => {
+  const { context, layer, invokes } = setup();
+  context.notify({ status: 'failed', filename: 'one.txt', cleanupFailed: true });
+  const notice = layer.children[0];
+  const close = notice.querySelector('.vk-toast-close');
+  close.focus();
+  context.notify({ status: 'started', filename: 'two.txt', id: 2 });
+  context.notify({ status: 'failed', filename: 'two.txt', id: 2, cleanupFailed: true });
+  assert.deepEqual(layer.children, [notice]);
+  assert.match(notice.querySelector('.vk-toast-message').textContent, /2件.*ダウンロードフォルダ.*すべて確認.*two.txt/);
+  assert.equal(activeElement, close);
+  assert.deepEqual(invokes, []);
+});
+
+test('ブラウザを閉じる際に残った複数のID付き部分ファイルを集約し、完了IDを保持する', async () => {
+  const { context, layer, invokes } = setup();
+  context.notify({ status: 'completed', filename: 'saved.txt', id: 1 });
+  context.notify({ status: 'started', filename: 'two.txt', id: 2 });
+  context.notify({ status: 'started', filename: 'three.txt', id: 3 });
+  context.notify({ status: 'started', filename: 'removed.txt', id: 4 });
+  context.notify({ status: 'failed', filename: 'two.txt', id: 2, cleanupFailed: true });
+  context.notify({ status: 'failed', filename: 'three.txt', id: 3, cleanupFailed: true });
+  context.notify({ status: 'session-closed' });
+  assert.equal(layer.children.length, 2);
+  const [completed, cleanup] = layer.children;
+  assert.match(cleanup.querySelector('.vk-toast-message').textContent, /2件.*ダウンロードフォルダ.*すべて確認.*three.txt/);
+  assert.equal(cleanup.querySelector('.vk-toast-show-download').hidden, true);
+  assert.equal(cleanup.dataset.downloadId, '');
+  const finder = completed.querySelector('.vk-toast-show-download');
+  const close = cleanup.querySelector('.vk-toast-close');
+  close.focus();
+  close.click();
+  assert.equal(activeElement, finder);
+  await finder.click();
+  assert.deepEqual(invokes, [['internal-browser:show-download', 1]]);
+});
+
 test('Finder の失敗は該当通知に対処を表示し、閉じたブラウザでも再試行できる', async () => {
   for (const result of [false, new Error('Finder unavailable')]) {
     let attempts = 0;
@@ -194,6 +231,49 @@ test('Finder の失敗は該当通知に対処を表示し、閉じたブラウ�
     assert.equal(activeElement, finder);
     assert.equal(invokes.some(([channel]) => channel === 'internal-browser:release-download'), false);
   }
+});
+
+test('Finder の応答が逆順でも最新操作の結果を表示する', async () => {
+  for (const earlierFails of [true, false]) {
+    const replies = [];
+    const { context, layer, getLayoutSyncs } = setup(() => new Promise((resolve, reject) => replies.push({ resolve, reject })));
+    context.notify({ status: 'completed', filename: 'saved.txt', id: 1 });
+    const notice = layer.children[0];
+    const finder = notice.querySelector('.vk-toast-show-download');
+    finder.focus();
+    const earlier = finder.click();
+    const later = finder.click();
+    replies[1].resolve(earlierFails);
+    await later;
+    const label = notice.querySelector('.vk-toast-message');
+    if (earlierFails) assert.equal(label.textContent, 'saved.txt をダウンロードしました。');
+    else assert.match(label.textContent, /Finder で表示できませんでした/);
+    const latestMessage = label.textContent;
+    const syncs = getLayoutSyncs();
+    if (earlierFails) replies[0].reject(new Error('Finder unavailable'));
+    else replies[0].resolve(true);
+    await earlier;
+    assert.equal(label.textContent, latestMessage);
+    assert.equal(getLayoutSyncs(), syncs);
+    assert.equal(finder.hidden, false);
+    assert.equal(activeElement, finder);
+  }
+});
+
+test('閉じた通知への Finder の遅延応答を無視する', async () => {
+  let reply;
+  const { context, layer, invokes, getLayoutSyncs } = setup(() => new Promise(resolve => { reply = resolve; }));
+  context.notify({ status: 'completed', filename: 'saved.txt', id: 1 });
+  const notice = layer.children[0];
+  const pending = notice.querySelector('.vk-toast-show-download').click();
+  notice.querySelector('.vk-toast-close').click();
+  const syncs = getLayoutSyncs();
+  reply(false);
+  await pending;
+  assert.equal(layer.children.length, 0);
+  assert.equal(notice.querySelector('.vk-toast-message').textContent, 'saved.txt をダウンロードしました。');
+  assert.equal(getLayoutSyncs(), syncs);
+  assert.deepEqual(invokes, [['internal-browser:show-download', 1], ['internal-browser:release-download', 1]]);
 });
 
 test('結果通知の上限は30件で、古い完了IDを解放し重要案内を優先する', async () => {

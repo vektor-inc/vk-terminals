@@ -36,6 +36,23 @@ test('コマンドは連続した確認後に実行中になり、終了時は�
   f.processes(table(false)); await f.store.poll(); assert.equal(f.store.isRunning('pane'), false);
 });
 
+test('子孫のPID再利用後も追跡が続き、裏のコマンドを検出し続ける（#1136）', async () => {
+  const { inspectLifecycle } = require('../utils/agentLifecycle');
+  const mk = (pid, ppid, pgid, tpgid, lstart = start) => ({ pid, ppid, pgid, tpgid, stat: 'S', lstart });
+  const processes = new Map([mk(1, 0, 1, 1), mk(10, 1, 10, 10), mk(20, 10, 20, 10), mk(30, 20, 30, 10, 'Fri Nov 6 12:05:00 2026')].map(p => [p.pid, p]));
+  const lifecycle = inspectLifecycle({
+    shellPid: 10, shellLstart: start, completionReceived: true,
+    trackedGroups: new Map([[20, new Map([[20, start]])], [30, new Map([[30, start]])]]),
+    descendantGroupPgids: new Set([30]),
+  }, processes);
+  assert.equal(lifecycle.state, 'running');
+  const f = fixture({ getEntry: () => ({ state: lifecycle.state, shellPid: 10, trackedGroups: lifecycle.trackedGroups }) });
+  const withCommand = new Map([...processes, [40, mk(40, 20, 40, 0)], [41, mk(41, 40, 40, 0)]]);
+  f.processes(withCommand);
+  await f.store.poll(); await f.store.poll();
+  assert.equal(f.store.isRunning('pane'), true);
+});
+
 test('常駐 MCP・短命プロセス・PID 再利用・ゾンビは数えない', () => {
   assert.equal(inspectBackgroundProcesses(snapshot, table(false)).running, false);
   const first = inspectBackgroundProcesses(snapshot, table());

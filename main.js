@@ -287,7 +287,7 @@ const ptyShellExecutables = new Map();
 // 時点で解決する。reject はしない）で、解決後は自分で自分を削除する。
 const exitingPtys = new Map();
 const agentGenerations = createAgentGenerationStore();
-const agentLifecycles = createAgentLifecycleStore();
+const agentLifecycles = createAgentLifecycleStore({ log: message => console.warn(`[vk-terminals] ${message}`) });
 const { createBackgroundWorkStore } = require('./utils/backgroundWork');
 const { parseQuery: parseMobileChatQuery, readPage: readMobileChatPage, findCodexSessionFile } = require('./utils/mobileChat');
 const backgroundSettings = new Map();

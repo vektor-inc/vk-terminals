@@ -13,6 +13,10 @@ const DEFAULT_ACQUISITION_TIMEOUT_MS = 750;
 const MARKER_PREFIX = '\x1b]1337;VKAgentLifecycle=';
 const READY_MARKER_PREFIX = '\x1b]1337;VKAgentLifecycleReady=';
 const MARKER_SUFFIX = '\x07';
+// ps の失敗が連続したときだけ見張りを止める。poll は 100ms 間隔なので 20 回は、すぐ失敗する場合で
+// 約 2 秒、ps が 2 秒でタイムアウトする場合は最大 40 秒続いた失敗にあたる。負荷や fork 一時失敗は
+// 数回で戻るため 1 回では止めず、止めた後は再開されないので、本当に取得できない場合だけ止める。
+const PS_FAILURE_LIMIT = 20;
 
 function isSameProcessStart(a, b) {
   const first = Date.parse(a);
@@ -71,9 +75,17 @@ function hasBaselineAncestor(processes, process, shell, baselineIdentities) {
   return current?.pid === shell.pid ? false : null;
 }
 
+// pid が子孫グループ（AI 本体のグループ以外）の追跡対象かを返す。
+function isDescendantMember(trackedGroups, descendantGroupPgids, pid) {
+  for (const [pgid, identities] of trackedGroups) {
+    if (identities.has(pid)) return descendantGroupPgids.has(pgid);
+  }
+  return false;
+}
+
 function inspectLifecycle(snapshot, processes) {
   const shell = processes.get(snapshot.shellPid);
-  if (!shell || !isSameProcessStart(shell.lstart, snapshot.shellLstart)) return { state: null, terminal: true };
+  if (!shell || !isSameProcessStart(shell.lstart, snapshot.shellLstart)) return { state: null, terminal: true, reason: 'shell-gone-or-replaced' };
   const trackedGroups = new Map([...snapshot.trackedGroups || []].map(([pgid, identities]) => [pgid, new Map(identities)]));
   const descendantGroupPgids = new Set(snapshot.descendantGroupPgids || []);
   const shellDescendants = [...processes.values()].filter((process) => {
@@ -93,7 +105,14 @@ function inspectLifecycle(snapshot, processes) {
       for (const identities of trackedGroups.values()) identities.delete(pid);
       continue;
     }
-    if (!isSameProcessStart(process.lstart, lstart)) return { state: null, terminal: true };
+    if (!isSameProcessStart(process.lstart, lstart)) {
+      // 子孫の PID が再利用されただけなら、その PID を追跡から外すだけにして AI 本体の見張りは続ける。
+      if (isDescendantMember(trackedGroups, descendantGroupPgids, pid)) {
+        for (const identities of trackedGroups.values()) identities.delete(pid);
+        continue;
+      }
+      return { state: null, terminal: true, reason: 'ai-process-start-time-mismatch' };
+    }
     aliveKnown.set(pid, process);
   }
 
@@ -101,7 +120,13 @@ function inspectLifecycle(snapshot, processes) {
   // orphan 化や group 移動後も同じ PID + lstart を追跡し続ける。
   for (const process of aliveKnown.values()) {
     if (!Number.isSafeInteger(process.pgid) || process.pgid <= 0 || process.pgid === shell.pgid) {
-      return { state: null, trackedGroups, hasAliveGroup: false, terminal: true };
+      // 子孫のグループ値の異常は、その PID を追跡から外すだけにする。
+      if (isDescendantMember(trackedGroups, descendantGroupPgids, process.pid)) {
+        for (const identities of trackedGroups.values()) identities.delete(process.pid);
+        aliveKnown.delete(process.pid);
+        continue;
+      }
+      return { state: null, trackedGroups, hasAliveGroup: false, terminal: true, reason: 'ai-process-group-invalid' };
     }
     const belongedToPrimaryGroup = [...trackedGroups].some(([pgid, identities]) =>
       !descendantGroupPgids.has(pgid) && identities.has(process.pid));
@@ -170,18 +195,26 @@ function inspectLifecycle(snapshot, processes) {
     }
   }
 
-  for (const [pgid] of trackedGroups) {
+  for (const [pgid] of [...trackedGroups]) {
     const members = [...processes.values()].filter((process) => process.pgid === pgid);
     if (members.length === 0) continue;
     // 既知 identity が全消失した古い PGID に別プロセスだけが残る場合は再利用等を判別できない。
-    if (!members.some((process) => aliveKnown.has(process.pid))) return { state: null, terminal: true };
+    if (!members.some((process) => aliveKnown.has(process.pid))) {
+      // 子孫グループなら追跡から外すだけにし、AI 本体のグループなら従来どおり止める。
+      if (descendantGroupPgids.has(pgid)) {
+        trackedGroups.delete(pgid);
+        descendantGroupPgids.delete(pgid);
+        continue;
+      }
+      return { state: null, terminal: true, reason: 'ai-group-taken-by-unknown-process' };
+    }
   }
 
-  if (trackedGroups.size === 0) return { state: null, trackedGroups, descendantGroupPgids, hasAliveGroup: false, terminal: Boolean(snapshot.completionReceived) };
+  if (trackedGroups.size === 0) return { state: null, trackedGroups, descendantGroupPgids, hasAliveGroup: false, terminal: Boolean(snapshot.completionReceived), reason: 'no-tracked-groups' };
   if (aliveKnown.size > 0) return { state: 'running', trackedGroups, descendantGroupPgids, hasAliveGroup: true };
   if (!snapshot.completionReceived) return { state: 'running', trackedGroups, descendantGroupPgids, hasAliveGroup: false };
   // completion 後に由来不明の baseline 外子孫が残る場合は終了も実行中も断定しない。
-  if (shellDescendants.length > 0) return { state: null, trackedGroups, descendantGroupPgids, hasAliveGroup: false, terminal: true };
+  if (shellDescendants.length > 0) return { state: null, trackedGroups, descendantGroupPgids, hasAliveGroup: false, terminal: true, reason: 'unknown-descendants-after-completion' };
   return { state: 'exited', trackedGroups, descendantGroupPgids, hasAliveGroup: false, terminal: true };
 }
 
@@ -223,6 +256,7 @@ function createAgentLifecycleStore(options = {}) {
   const acquisitionTimeoutMs = options.acquisitionTimeoutMs ?? DEFAULT_ACQUISITION_TIMEOUT_MS;
   const setTimer = options.setTimer || setTimeout;
   const clearTimer = options.clearTimer || clearTimeout;
+  const log = typeof options.log === 'function' ? options.log : () => {};
   const states = new Map();
   let closed = false;
   const stop = (entry) => {
@@ -253,12 +287,21 @@ function createAgentLifecycleStore(options = {}) {
     entry.polling = true;
     let processes;
     try { processes = await listProcesses(); } catch (_error) {
-      if (states.get(id) === entry && !entry.cancelled) entry.state = null;
       entry.polling = false;
-      stop(entry);
+      if (states.get(id) !== entry || entry.cancelled || closed) return;
+      // 一時的な失敗では前回の状態を保ち、連続して失敗したときだけ止める。
+      entry.psFailures = (entry.psFailures || 0) + 1;
+      if (entry.psFailures >= PS_FAILURE_LIMIT) {
+        entry.state = null;
+        log(`agent lifecycle watch stopped: pane ${id} reason=ps-failed-consecutively count=${entry.psFailures}`);
+        stop(entry);
+      } else {
+        schedule(id, entry);
+      }
       return;
     }
     if (states.get(id) !== entry || entry.cancelled || closed) { entry.polling = false; return; }
+    entry.psFailures = 0;
     const result = inspectLifecycle(entry, processes);
     entry.state = result.state;
     if (result.trackedGroups) entry.trackedGroups = result.trackedGroups;
@@ -272,9 +315,13 @@ function createAgentLifecycleStore(options = {}) {
     }
     entry.polling = false;
     if (result.state === 'exited') settleExitWaiter(entry, true);
-    if (result.terminal) stop(entry); else schedule(id, entry);
+    if (result.terminal) {
+      log(`agent lifecycle watch stopped: pane ${id} reason=${result.reason || (result.state === 'exited' ? 'exited' : 'tracking-ended')}`);
+      stop(entry);
+    } else schedule(id, entry);
   };
   const finishAcquisition = (entry) => {
+    log('agent lifecycle watch stopped: reason=acquisition-timeout-or-hook-failed');
     entry.state = null;
     stop(entry);
   };
@@ -471,4 +518,4 @@ function mergeAgentLifecycleStates(states, getGeneration, getLifecycleState) {
   }));
 }
 
-module.exports = { isSameProcessStart, PS_ARGS, DEFAULT_ACQUISITION_TIMEOUT_MS, MARKER_PREFIX, READY_MARKER_PREFIX, MARKER_SUFFIX, parseProcessTable, listProcessTable, isDescendant, inspectLifecycle, buildPromptHookCommand, createAgentLifecycleStore, mergeAgentLifecycleStates };
+module.exports = { PS_FAILURE_LIMIT, isSameProcessStart, PS_ARGS, DEFAULT_ACQUISITION_TIMEOUT_MS, MARKER_PREFIX, READY_MARKER_PREFIX, MARKER_SUFFIX, parseProcessTable, listProcessTable, isDescendant, inspectLifecycle, buildPromptHookCommand, createAgentLifecycleStore, mergeAgentLifecycleStates };

@@ -1,7 +1,6 @@
 'use strict';
 
-// モーダル（設定パネル・ペインを閉じる確認ダイアログ）が開いている間、キーボード操作を
-// その中へ閉じ込める（issue #282）。
+// モーダルが開いている間、Tab を最前面のモーダルと登録された汎用トースト内で循環させる。
 //
 // 各モーダルが自前で Tab を捕まえると、重なったときに背後のモーダルまで反応してしまう。
 // ここでは capture フェーズのリスナーを 1 本だけ置き、最後に登録されたトラップだけへ
@@ -107,8 +106,17 @@ function createFocusTrapStack(documentRef, onCountChange = () => {}) {
   // 「どのトラップが付けたか」を追わなくても元の状態へ戻せるようにする。
   const inertBackup = new Map();
   let listening = false;
+  let additionalContainer = null;
 
   const topTrap = () => (traps.length > 0 ? traps[traps.length - 1] : null);
+  const focusInitial = (trap) => {
+    const { container, initialFocus } = trap;
+    // tabindex="-1" のモーダル本体も初期フォーカスや復帰先に使える。
+    const target = container.contains(initialFocus) && isFocusable(initialFocus)
+      ? initialFocus
+      : collectTabbable(container)[0];
+    target?.focus();
+  };
 
   // 最前面のモーダルだけを操作できる状態にする。差分ではなく毎回「全部戻す → 引き直す」
   // にしてあるのは、トラップが解除された順序に関わらず結果が同じになるようにするため。
@@ -139,19 +147,25 @@ function createFocusTrapStack(documentRef, onCountChange = () => {}) {
     const trap = topTrap();
     if (!trap) return;
 
-    const tabbables = collectTabbable(trap.container);
-    if (tabbables.length === 0) {
+    const modalStops = collectTabbable(trap.container);
+    // 登録後に DOM へ追加・表示された場合も、現在の最前面トラップだけが拾う。
+    const layer = additionalContainer?.parentElement;
+    const extraStops = layer && layer.parentElement === documentRef.body
+      && layer.hasAttribute('data-vk-inert-exempt') && !layer.inert && isFocusable(additionalContainer)
+      ? collectTabbable(additionalContainer)
+      : [];
+    const stops = [...modalStops, ...extraStops];
+    if (stops.length === 0) {
       // 止まれる要素が 1 つも無いモーダルでは、外へ出さないことだけを担保する。
       event.preventDefault();
       return;
     }
 
-    const first = tabbables[0];
-    const last = tabbables[tabbables.length - 1];
+    const first = stops[0];
+    const last = stops[stops.length - 1];
     const active = documentRef.activeElement;
-    const inside = !!active
-      && typeof trap.container.contains === 'function'
-      && trap.container.contains(active);
+    const extraIndex = extraStops.indexOf(active);
+    const inside = extraIndex !== -1 || trap.container.contains(active);
 
     if (!inside) {
       // 背後は inert なので通常は起きないが、何らかの理由でフォーカスが外に出ていても
@@ -168,17 +182,34 @@ function createFocusTrapStack(documentRef, onCountChange = () => {}) {
       (event.shiftKey ? last : first).focus();
       return;
     }
-    if (event.shiftKey && active === first) {
+    // トーストは DOM 上ではモーダルより前にあるため、境界の移動は明示する。
+    if (extraIndex !== -1) {
+      const next = extraStops[extraIndex + (event.shiftKey ? -1 : 1)];
+      const modalEdge = event.shiftKey ? modalStops[modalStops.length - 1] : modalStops[0];
+      event.preventDefault();
+      (next || modalEdge || (event.shiftKey ? last : first)).focus();
+    } else if (event.shiftKey && active === first) {
       event.preventDefault();
       last.focus();
-    } else if (!event.shiftKey && active === last) {
+    } else if (!event.shiftKey && active === modalStops[modalStops.length - 1]) {
       event.preventDefault();
-      first.focus();
+      (extraStops[0] || first).focus();
     }
   };
 
   return {
-    // container の中へフォーカスを閉じ込め、解除関数を返す。戻り値の関数はモーダルの
+    // body 直下の inert 除外層にあるトーストを登録する。層内の他の通知は対象外。
+    setAdditionalContainer(container) {
+      additionalContainer = container;
+    },
+
+    // 呼び出し側はトーストを隠す前に、まだフォーカスの所在が分かる時点で呼ぶ。
+    restoreFocusFrom(element) {
+      const trap = topTrap();
+      if (trap && element?.contains(documentRef.activeElement)) focusInitial(trap);
+    },
+
+    // container を最前面トラップにし、解除関数を返す。戻り値の関数はモーダルの
     // cleanup / close の最初の方で呼ぶ（背後の inert を外してからでないと、復帰先への
     // focus() が空振りする）。
     //
@@ -186,11 +217,11 @@ function createFocusTrapStack(documentRef, onCountChange = () => {}) {
     // 「キャンセル」のように安全側の選択肢を既定にしたい場合や、設定パネルのように
     // tabindex="-1" のモーダル本体を着地点にしたい場合に使う）。省略時は先頭の操作対象へ入れる。
     activate(container, options = {}) {
-      if (!container || typeof container.querySelectorAll !== 'function') {
+      if (!container || typeof container.querySelectorAll !== 'function' || typeof container.contains !== 'function') {
         throw new TypeError('container must be an element');
       }
 
-      const trap = { container };
+      const trap = { container, initialFocus: options.initialFocus || null };
       traps.push(trap);
       onCountChange(traps.length);
       if (!listening) {
@@ -223,13 +254,7 @@ function createFocusTrapStack(documentRef, onCountChange = () => {}) {
         // inert を付けた時点でブラウザがそれを外し、行き先が body へ落ちてしまう。
         applyInert();
 
-        const requested = options.initialFocus;
-        // 判定は isTabbable ではなく isFocusable。tabindex="-1" の着地点を渡されたときに
-        // 弾いて先頭の操作対象へ落としてしまうと、指定した意味が無くなる。
-        const initial = requested && isFocusable(requested)
-          ? requested
-          : collectTabbable(container)[0];
-        if (initial && typeof initial.focus === 'function') initial.focus();
+        focusInitial(trap);
       } catch (error) {
         release();
         throw error;

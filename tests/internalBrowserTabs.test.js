@@ -46,9 +46,8 @@ function setup({ fetchFavicon } = {}) {
     fetchFavicon: fetchFavicon || (async () => ''),
   });
   const states = () => sent.filter(entry => entry.channel === 'internal-browser:state').map(entry => entry.payload);
-  const notices = () => sent.filter(entry => entry.channel === 'internal-browser:download-blocked').map(entry => entry.payload);
   const tabLists = () => sent.filter(entry => entry.channel === 'internal-browser:tabs').map(entry => entry.payload);
-  return { browser, session, sent, calls, views, states, notices, tabLists };
+  return { browser, session, sent, calls, views, states, tabLists };
 }
 
 test('作成時はタブ 1 つを選んだ状態で始まり、状態にタブ番号と選択中かを載せる', () => {
@@ -132,35 +131,7 @@ test('古い通知を捨てる操作番号は、タブをまたいで 1 つの�
   await flushBrowserLoads();
 });
 
-test('ダウンロード案内は、ダウンロードを起こしたページのタブへ振り分ける', async () => {
-  const { browser, session, views, notices } = setup();
-  const secondId = browser.addTab();
-  browser.navigate('https://example.com/page', false, 1);
-  browser.navigate('https://example.com/file.zip', false, 2, { tabId: secondId });
-  await flushBrowserLoads();
-  const [firstContents, secondContents] = views.map(view => view.webContents);
-
-  // 配送元のページが分かるときは、そのページのタブの操作として扱う
-  session.emit('will-download', { preventDefault() {} },
-    { getURLChain: () => ['https://example.com/file.zip'] }, secondContents);
-  await secondContents.download();
-  assert.deepEqual(notices().at(-1), { canOpenFromToolbar: true, tabId: secondId, active: false });
-
-  // どのタブのページでもない配送は、選んでいるタブに一般案内として出す
-  session.emit('will-download', { preventDefault() {} },
-    { getURLChain: () => ['https://example.com/page'] }, new EventEmitter());
-  assert.deepEqual(notices().at(-1), { canOpenFromToolbar: false, tabId: 1, active: true });
-
-  // 配送元のページが分からないときは、URL が一致する操作を持つタブへ振り分ける
-  browser.navigate('https://example.com/other.zip', false, 3, { tabId: secondId });
-  await flushBrowserLoads();
-  session.emit('will-download', { preventDefault() {} }, { getURLChain: () => ['https://example.com/other.zip'] });
-  await secondContents.download();
-  assert.deepEqual(notices().at(-1), { canOpenFromToolbar: true, tabId: secondId, active: false });
-  assert.equal(firstContents.closed, false);
-});
-
-test('破棄するとすべてのタブのページを閉じ、ダウンロードの検査を外す', () => {
+test('破棄するとすべてのタブのページを閉じ、ダウンロードの受け付けを外す', () => {
   const { browser, session, views } = setup();
   const secondId = browser.addTab();
   browser.navigate('https://example.com/a', false, 1);

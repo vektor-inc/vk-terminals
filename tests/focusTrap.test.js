@@ -79,6 +79,7 @@ function createDocument() {
       doc.activeElement = this;
     },
     append(...nodes) {
+      for (const node of nodes) node.parentElement = this;
       this.children.push(...nodes);
       return this;
     },
@@ -316,6 +317,68 @@ test('data-vk-inert-exempt を持つ body 直下の子は inert にせず、解�
   assert.equal(titlebar.inert, false);
   assert.equal(root.inert, false);
   assert.equal(toastLayer.inert, false);
+});
+
+test('後から登録したトーストの表示状態を最前面の Tab 循環に反映する', () => {
+  const { doc, modal, buttons } = createScreen();
+  const traps = createFocusTrapStack(doc);
+  const releaseSettings = traps.activate(modal, { initialFocus: modal });
+  const layer = doc.createElement({ attributes: { 'data-vk-inert-exempt': '' } });
+  const toast = doc.createElement({ rects: 0 });
+  const copy = doc.createElement({ candidate: true });
+  const close = doc.createElement({ candidate: true });
+  const download = doc.createElement({ candidate: true });
+  toast.append(copy, close);
+  layer.append(toast, download);
+  traps.setAdditionalContainer(toast);
+
+  const tab = (expected, shiftKey = false) => {
+    assert.equal(doc.dispatchKey('Tab', { shiftKey }).defaultPrevented, true);
+    assert.equal(doc.activeElement, expected);
+  };
+  toast.rects = 1;
+  buttons.save.focus();
+  tab(buttons.close); // まだ DOM に接続されていない。
+  doc.body.append(layer);
+  toast.rects = 0;
+  tab(buttons.save, true);
+  toast.rects = 1;
+  tab(copy);
+  tab(close);
+  tab(buttons.close);
+  tab(close, true);
+  tab(copy, true);
+  tab(buttons.save, true);
+
+  const confirm = doc.createElement();
+  const cancel = doc.createElement({ candidate: true });
+  confirm.append(cancel);
+  doc.body.append(confirm);
+  const releaseConfirm = traps.activate(confirm, { initialFocus: cancel });
+  assert.equal(modal.inert, true);
+  tab(close, true);
+  tab(cancel);
+  tab(copy);
+  traps.restoreFocusFrom(toast);
+  assert.equal(doc.activeElement, cancel);
+  toast.rects = 0;
+  tab(cancel);
+
+  releaseConfirm();
+  toast.rects = 1;
+  buttons.save.focus();
+  tab(copy);
+  traps.restoreFocusFrom(toast);
+  assert.equal(doc.activeElement, modal);
+  traps.setAdditionalContainer(null);
+  tab(buttons.save, true);
+
+  traps.setAdditionalContainer(toast);
+  releaseSettings();
+  copy.focus();
+  traps.restoreFocusFrom(toast);
+  assert.equal(doc.activeElement, copy);
+  assert.equal(doc.dispatchKey('Tab').defaultPrevented, false);
 });
 
 test('モーダル自身ではなく overlay が body 直下にあっても、その overlay は無効化しない', () => {

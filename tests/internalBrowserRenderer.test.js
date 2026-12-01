@@ -659,7 +659,7 @@ test('ホーム失敗は閉じると消え、閉じた後の遅延した失敗�
       syncInternalBrowserEmptyView() {},
       externalUrlToastEl: { dataset: { persistent: 'true' }, hidden: false },
       document: { activeElement: null, getElementById: () => ({ focus() {} }) },
-      VKIpc: { invoke: () => pending.promise },
+      VKIpc: { invoke: () => pending.promise, send() {} },
       setInternalBrowserHomeNotice: value => notices.push(value),
       syncInternalBrowserLayout() {},
       showGenericToast: message => { toasts.push(message); return false; },
@@ -702,6 +702,7 @@ test('ホーム失敗の印は別の汎用・外部URLトーストへの差し�
     externalUrlToastEl: toast, externalUrlToastCopyUrl: '',
     externalUrlToastHovered: false, externalUrlToastFocusWithin: false,
     ensureExternalUrlToast: () => toast, clearExternalUrlToastTimer() {},
+    focusTraps: { restoreFocusFrom() {} },
     reconsiderExternalUrlToastTimer() {}, setExternalUrlToastInteractive() {},
     setExternalUrlToastMessage() {}, EXTERNAL_URL_TOAST_FAILED_MESSAGE: 'URL failure',
   });
@@ -785,7 +786,7 @@ test('タイトルバーから空状態を開くと表示後にURL欄へ移り�
   const context = vm.createContext({ document, internalBrowserSidebar: sidebar,
     internalBrowserOpen: false, internalBrowserHasPage: false, internalBrowserWide: null,
     internalBrowserHomeRequestGeneration: 0, internalBrowserPendingUrl: '',
-    VKIpc: { invoke: async channel => { calls.push(channel); return true; } },
+    VKIpc: { invoke: async channel => { calls.push(channel); return true; }, send() {} },
     hideInternalBrowserContent: element => { element.hidden = true; },
     // 切り替えのアニメーション（issue #629）は即時に反映する形で置き換える。
     animateLayoutChange: update => update(),
@@ -967,23 +968,179 @@ test('狭幅の同期は左を閉じてから再計算し、手動で左を開�
   assert.equal(focused, 'terminal');
 });
 
-test('全面表示中だけ、表示中のトーストに重なる高さをページ領域から詰める', () => {
+test('通知層と予約高さの上限を保ち、設定・確認モーダルの開閉に合わせて通知層の制限を切り替える', () => {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
   const reserve = source.match(/function internalBrowserToastReserve\([\s\S]*?\n\}/)[0];
-  const toast = { hidden: false, getBoundingClientRect: () => ({ top: 700.4 }) };
+  const focusTraps = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
+  const frames = [];
+  const toast = {
+    hidden: false,
+    classList: { contains: name => isDownloadNotice && name === 'vk-download-notice' },
+    getBoundingClientRect: () => ({ height: toastHeight }),
+  };
+  let isDownloadNotice = false;
+  let layerBottom = 746;
+  let contentHeight = 45.6;
+  let availableHeight = 662;
+  let toastHeight = 45.6;
+  let overlayClass = '';
+  const grid = {
+    getBoundingClientRect: () => ({ top: 38 }),
+    querySelector: () => ({
+      getBoundingClientRect: () => ({ top: 130 }),
+      querySelector: () => ({ getBoundingClientRect: () => ({ bottom: 347 }) }),
+    }),
+  };
+  const style = {
+    maxHeight: '',
+    removeProperty(name) { if (name === 'max-height') this.maxHeight = ''; },
+  };
+  const classes = new Set();
+  const layer = {
+    style,
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
+    },
+    get scrollHeight() { return contentHeight; },
+    get clientHeight() { return Math.min(contentHeight, parseFloat(style.maxHeight) || contentHeight); },
+    querySelectorAll: () => [toast],
+    getBoundingClientRect: () => ({ bottom: layerBottom, top: layerBottom - layer.clientHeight }),
+  };
   const context = vm.createContext({
-    internalBrowserSidebar: { getBoundingClientRect: () => ({ bottom: 762 }) },
-    externalUrlToastEl: toast,
+    document: {
+      querySelector: (selector) => selector.split(',').some(part => part.trim() === `.${overlayClass}`) ? {} : null,
+      documentElement: { clientHeight: 800 },
+    },
+    internalBrowserOpen: true,
+    internalBrowserSidebar: {
+      getBoundingClientRect: () => ({ bottom: 762 }),
+      querySelector: () => ({ getBoundingClientRect: () => ({ top: 762 - availableHeight }) }),
+    },
+    externalUrlToastLayerEl: layer,
+    grid,
+    getComputedStyle: () => ({ paddingTop: '6px', paddingBottom: '6px' }),
+    internalBrowserDownloadNotices: new Map(),
+    latestInternalBrowserDownloadKey: undefined,
+    createFocusTrapStack(_document, onCountChange) { return { change: onCountChange }; },
+    cancelLayoutTransition() {},
+    VKIpc: { send() {} },
+    requestAnimationFrame(callback) { frames.push(callback); },
   });
-  vm.runInContext(reserve, context);
-  // トースト上端からブラウザ下端までの 61.6px を切り上げ、16px の間隔を足す。
+  vm.runInContext(`${reserve}\n${focusTraps}\nfunction syncInternalBrowserLayout() { internalBrowserToastReserve(false, grid); }`, context);
+  // 通常1件では通知上端とページの間に16pxを残す。
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 78);
-  // 横並びではトーストをブラウザの左へ逃がすため、ページ領域は詰めない。
+  assert.equal(style.maxHeight, '365px');
+  assert.equal(classes.has('vk-toast-layer--scrollable'), false);
+  // 30件相当でもページに少なくとも40%を残し、層は同じ高さでスクロールする。
+  contentHeight = 30 * 70;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 397);
+  assert.equal(style.maxHeight, '365px');
+  assert.equal(classes.has('vk-toast-layer--scrollable'), true);
+  // 400px のウィンドウを 1.5 倍で表示したような小さな領域でも、0px にしない。
+  availableHeight = 120;
+  toastHeight = 46;
+  assert.ok(vm.runInContext('internalBrowserToastReserve(true)', context) > 0);
+  assert.ok(parseFloat(style.maxHeight) >= toastHeight);
+  availableHeight = 662;
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(style.maxHeight, '360px');
+  assert.equal(classes.has('vk-toast-layer--scrollable'), true);
+  toastHeight = 700;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(style.maxHeight, '480px');
+  toastHeight = 45.6;
+  contentHeight = 45.6;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(classes.has('vk-toast-layer--scrollable'), false);
+  contentHeight = 30 * 70;
+  overlayClass = 'settings-overlay';
+  assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
+  assert.equal(style.maxHeight, '');
+  overlayClass = '';
   toast.hidden = true;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(style.maxHeight, '');
+  toast.hidden = false;
+  context.internalBrowserOpen = false;
+  layerBottom = 784;
+  // 汎用トースト単独では空グリッドの高さを変えない。
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 0);
+  // ダウンロード通知があるときは上下16pxの余白を含めて確保する。
+  isDownloadNotice = true;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 392);
+  assert.equal(style.maxHeight, '360px');
+  assert.equal(classes.has('vk-toast-layer--scrollable'), true);
+  for (const modalClass of ['settings-overlay', 'confirm-overlay']) {
+    overlayClass = modalClass;
+    vm.runInContext('focusTraps.change(1)', context);
+    frames.shift()();
+    assert.equal(style.maxHeight, '', modalClass);
+    assert.equal(classes.has('vk-toast-layer--scrollable'), false, modalClass);
+    assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 0, modalClass);
+    vm.runInContext('focusTraps.change(0)', context);
+    overlayClass = '';
+    frames.shift()();
+    assert.equal(style.maxHeight, '360px', modalClass);
+    assert.equal(classes.has('vk-toast-layer--scrollable'), true, modalClass);
+    assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 392, modalClass);
+  }
+  toastHeight = 700;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 512);
+  assert.equal(style.maxHeight, '480px');
+  context.document.documentElement.clientHeight = 400;
+  layerBottom = 384;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 133);
+  assert.equal(style.maxHeight, '101px');
+  toast.hidden = true;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false, grid)', context), 0);
+  assert.equal(style.maxHeight, '');
+  context.externalUrlToastLayerEl = null;
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
-  context.externalUrlToastEl = null;
-  assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
+});
+
+test('モーダルの開閉はブラウザの開閉状態にかかわらず次のフレームで再同期する', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const callback = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
+  const frames = [];
+  const sent = [];
+  const layout = [];
+  const notices = new Map();
+  let modalOpen = false;
+  const context = {
+    document: { querySelector: () => modalOpen ? {} : null }, internalBrowserOpen: true,
+    internalBrowserDownloadNotices: notices,
+    latestInternalBrowserDownloadKey: undefined,
+    createFocusTrapStack(_document, onCountChange) { return { change: onCountChange }; },
+    VKIpc: { send(...args) { sent.push(args); } },
+    cancelLayoutTransition() {}, syncInternalBrowserLayout() { layout.push('sync'); },
+    requestAnimationFrame(callback) { frames.push(callback); },
+  };
+  vm.runInNewContext(`${callback}\nfocusTraps.change(1); focusTraps.change(0);`, context);
+  assert.deepEqual(layout, []);
+  frames.forEach(frame => frame());
+  assert.deepEqual(layout, ['sync', 'sync']);
+  assert.deepEqual(sent.map(([, count]) => count), [1, 0]);
+
+  context.internalBrowserOpen = false;
+  layout.length = 0;
+  frames.length = 0;
+  // モーダル中に更新が来なくても、最後に表示された通知が復帰する。
+  notices.set('download-1', { scrollIntoView({ block }) { layout.push(['download-1', block]); } });
+  context.latestInternalBrowserDownloadKey = 'download-1';
+  modalOpen = true;
+  vm.runInContext('focusTraps.change(1); focusTraps.change(2); focusTraps.change(1);', context);
+  assert.deepEqual(layout, []);
+  frames.splice(0).forEach(frame => frame());
+  assert.deepEqual(layout, ['sync', 'sync', 'sync']);
+  vm.runInContext('focusTraps.change(0);', context);
+  assert.deepEqual(layout, ['sync', 'sync', 'sync']);
+  modalOpen = false;
+  frames.shift()();
+  assert.deepEqual(layout, ['sync', 'sync', 'sync', 'sync', ['download-1', 'nearest']]);
+  assert.deepEqual(sent.map(([, count]) => count), [1, 0, 1, 2, 1, 0]);
 });
 
 test('初期化時もホーム・広く表示・閉じるは使え、失敗表示には触れない', () => {
@@ -1048,7 +1205,7 @@ test('アドレス欄は編集中の通知を保持し、Enter のみで正規�
     syncInternalBrowserEmptyView() {},
     URL,
   });
-  vm.runInContext(`let internalBrowserUrl = 'https://old.example'; let internalBrowserDownloadUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
+  vm.runInContext(`let internalBrowserUrl = 'https://old.example'; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
   address.value = 'github.com/vektor-inc';
   handlers.input();
   assert.equal(target.textContent, '外部で開く: 表示中のページ https://old.example/');
@@ -1121,7 +1278,7 @@ test('main が Enter の送信を受け付けないときは読み込み中を�
     syncInternalBrowserEmptyView() {},
     URL,
   });
-  vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserDownloadUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
+  vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
   const settle = () => new Promise(resolve => setImmediate(resolve));
   const enter = value => {
     address.value = value;
@@ -1189,7 +1346,7 @@ test('main の拒否を待つ間にアドレス欄を編集したときは、拒
     syncInternalBrowserEmptyView() {},
     URL,
   });
-  vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserDownloadUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
+  vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
   const settle = () => new Promise(resolve => setImmediate(resolve));
   const type = value => {
     address.value = value;
@@ -1326,7 +1483,7 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   assert.ok(formattingHelper);
   const targetHelpers = source.match(/function getInternalBrowserExternalTarget\(\) \{[\s\S]*?(?=function clearInternalBrowserAddressError\()/)?.[0];
   assert.ok(targetHelpers);
-  vm.runInNewContext(`let internalBrowserUrl = 'https://example.com/confirmed'; let internalBrowserFailedUrl = ''; let internalBrowserDownloadUrl = ''; let internalBrowserHasPage = true; let internalBrowserNavigationActive = false; ${formattingHelper} ${focusHelpers} ${targetHelpers} ${clickHandler} ${stateHandler}`, context);
+  vm.runInNewContext(`let internalBrowserUrl = 'https://example.com/confirmed'; let internalBrowserFailedUrl = ''; let internalBrowserHasPage = true; let internalBrowserNavigationActive = false; ${formattingHelper} ${focusHelpers} ${targetHelpers} ${clickHandler} ${stateHandler}`, context);
   const state = (failedUrl, github404Url = '', loading = false, url = 'https://example.com/confirmed') => handlers['internal-browser:state']({ url, failedUrl, github404Url, loading });
   state('https://example.com/failed', '', false);
   assert.equal(display.value, 'https://example.com/failed');
@@ -1388,12 +1545,9 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   click(true);
   click(false);
   state('', '', false, '');
-  handlers['internal-browser:state']({ url: '', downloadUrl: 'https://download.example/file' });
-  assert.equal(external.disabled, false);
-  assert.equal(external.title, 'ダウンロード先を外部ブラウザで開く: https://download.example/file');
-  assert.equal(external['aria-label'], external.title);
-  assert.equal(target.textContent, '外部で開く: ダウンロード先 https://download.example/file');
-  click(false);
+  handlers['internal-browser:state']({ url: '' });
+  assert.equal(external.disabled, true);
+  assert.equal(target.hidden, true);
   state('');
   assert.equal(external.title, '確定済みの URL を外部ブラウザで開く: https://example.com/confirmed');
   assert.equal(external['aria-label'], external.title);
@@ -1401,7 +1555,7 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   assert.equal(external.disabled, true);
   assert.equal(external.title, '外部ブラウザで開く（確定済みの URL なし）');
   assert.equal(target.hidden, true);
-  assert.deepEqual(opened, ['https://failed.example/failed', 'https://example.com/confirmed', 'https://download.example/file']);
+  assert.deepEqual(opened, ['https://failed.example/failed', 'https://example.com/confirmed']);
   activeElement = controls;
   state('');
   assert.equal(activeElement, controls);
@@ -1437,7 +1591,7 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   click(true);
   click(false);
   assert.deepEqual(opened.slice(-2), [failed, confirmed]);
-  // CSS で可視文を2行に制限しても、長い失敗先・download 先の全情報と操作対象は残す。
+  // 長い失敗先の全情報と操作対象は残す。
   const longUrl = 'https://example.com/' + 'path'.repeat(350) + '?q=' + 'query'.repeat(100) + '#fragment';
   assert.ok(longUrl.length < 2048);
   state(longUrl, '', false, confirmed);
@@ -1446,30 +1600,28 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   assert.equal(failedExternal.disabled, false);
   click(true);
   assert.equal(opened.at(-1), longUrl);
-  handlers['internal-browser:state']({ url: confirmed, failedUrl: '', downloadUrl: longUrl });
-  assert.equal(target.hidden, false);
-  assert.ok(target.title.endsWith(longUrl));
-  assert.equal(target.ariaLabel, target.title);
-  assert.ok(external['aria-label'].endsWith(longUrl));
+  handlers['internal-browser:state']({ url: confirmed, failedUrl: '' });
+  assert.equal(target.hidden, true);
+  assert.ok(external['aria-label'].endsWith(confirmed));
   assert.equal(external.disabled, false);
   click(false);
-  assert.equal(opened.at(-1), longUrl);
-  handlers['internal-browser:state']({ url: '', failedUrl: '', downloadUrl: '' });
+  assert.equal(opened.at(-1), confirmed);
+  handlers['internal-browser:state']({ url: '', failedUrl: '' });
   assert.equal(target.title, '');
   assert.equal(target.ariaLabel, '');
-  handlers['internal-browser:state']({ url: 'vk-terminals-help://guide/#current', failedUrl: 'vk-terminals-help://guide/#failed', downloadUrl: '' });
+  handlers['internal-browser:state']({ url: 'vk-terminals-help://guide/#current', failedUrl: 'vk-terminals-help://guide/#failed' });
   click(false);
   click(true);
   assert.deepEqual(helpOpened, [['internal-browser:external', 'current'], ['internal-browser:external', 'failed']]);
-  assert.equal(opened.at(-1), longUrl);
+  assert.equal(opened.at(-1), confirmed);
 });
 
-test('main の遷移結果を順に受け、失敗・成功・中止・置換・ダウンロード阻止を通知する', async () => {
+test('main の遷移結果を順に受け、失敗・成功・中止・置換・ダウンロード開始を通知する', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
   const addressHandlers = source.match(/const internalBrowserAddress = internalBrowserSidebar\.querySelector\('\.internal-browser-url'\);[\s\S]*?(?=document\.getElementById\('internal-browser-toggle'\))/)?.[0];
   const stateHandler = source.match(/VKIpc\.on\('internal-browser:state', state => \{[\s\S]*?\n\}\);/)?.[0];
   // 案内の表示は、後ろのタブの案内をそのタブを選んだときに出し直せるよう関数に分けてある（issue #644）。
-  const downloadHandler = source.match(/VKIpc\.on\('internal-browser:download-blocked',[\s\S]*?\nfunction showInternalBrowserDownloadNotice\([\s\S]*?\n\}/)?.[0];
+  const downloadHandler = source.match(/VKIpc\.on\('internal-browser:download',[\s\S]*?\n\}\);/)?.[0];
   assert.ok(addressHandlers);
   assert.ok(stateHandler);
   assert.ok(downloadHandler);
@@ -1528,13 +1680,14 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
         },
       },
       showGenericToast(message) { toastMessages.push(message); return true; },
+      showInternalBrowserDownloadNotice(notice) { downloadEvents.push(notice); },
       externalUrlToastEl: { querySelector: () => toastBody },
       hideInternalBrowserContent: element => { element.hidden = true; },
       syncInternalBrowserLayout() {},
       syncInternalBrowserEmptyView() {},
       document: { activeElement: null, createElement: () => ({}) }, URL,
     });
-    vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserDownloadUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers} ${stateHandler} ${downloadHandler}`, context);
+    vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers} ${stateHandler} ${downloadHandler}`, context);
 
     // main の publish をそのまま renderer に渡し、実際の pendingUrl 消去順を確認する。
     const browserSession = new EventEmitter();
@@ -1556,7 +1709,7 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
       isDestroyed: () => false,
       webContents: { send(channel, state) {
         channels.push(channel);
-        if (channel === 'internal-browser:download-blocked') {
+        if (channel === 'internal-browser:download') {
           downloadEvents.push(state);
           handlers[channel](state);
           return;
@@ -1688,50 +1841,18 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
     assert.equal(messages.at(-1).navigationResult, 'cancelled');
     assert.equal(navigationWrites, 6);
 
-    // ダウンロード阻止も専用結果で終え、既存トースト用 IPC は維持する。
+    // ダウンロード開始はページ遷移として終了し、外部ブラウザの対象を変えない。
     address.value = 'https://example.org/download';
     handlers.input();
     handlers.keydown({ key: 'Enter', preventDefault() {} });
-    assert.equal(messages.at(-1).navigationResult, null);
-    // 無関係なダウンロードは pending URL と読み込み中の案内を残す。
     await flushBrowserLoads();
-    browserSession.emit('will-download', { preventDefault() {} },
-      { getURLChain: () => ['https://example.org/other'] });
-    assert.deepEqual(downloadEvents.at(-1), { canOpenFromToolbar: false, tabId: 1, active: true });
-    assert.equal(toastMessages.at(-1), 'ダウンロードはできません。外部ブラウザでダウンロードしてください。');
-    assert.equal(target.textContent.includes('ダウンロード先'), false);
-    assert.equal(messages.at(-1).pendingUrl, 'https://example.org/download');
-    assert.equal(messages.at(-1).navigationResult, null);
-    assert.equal(navigationStatus.textContent, 'ページを読み込み中');
-    let blockedToast = 0;
-    await flushBrowserLoads();
-    browserSession.emit('will-download', { preventDefault() { blockedToast++; } },
-      { getURLChain: () => ['https://example.org/download'] });
     await contents.download();
-    assert.equal(blockedToast, 1);
-    assert.equal(channels.at(-2), 'internal-browser:state');
-    assert.equal(channels.at(-1), 'internal-browser:download-blocked');
-    assert.deepEqual(downloadEvents.at(-1), { canOpenFromToolbar: true, tabId: 1, active: true });
-    assert.equal(toastMessages.at(-1), 'ダウンロードはできません。操作列の「外部ブラウザで開く」から行ってください。');
-    assert.equal(toastMessages.length, 2);
-    assert.equal(target.textContent, '外部で開く: ダウンロード先 https://example.org/download');
-    assert.equal(messages.at(-1).navigationResult, 'download-blocked');
-    assert.equal(messages.at(-1).navigationRequestId, 4);
+    assert.equal(messages.at(-1).navigationResult, 'download-started');
     assert.equal(messages.at(-1).pendingUrl, '');
     assert.equal(navigationStatus.textContent, '');
-    assert.equal(navigationWrites, 8);
+    assert.equal(target.textContent.includes('ダウンロード先'), false);
     browser.publish();
-    assert.equal(navigationWrites, 8);
-    assert.equal(toastMessages.length, 2);
     contents.emit('did-stop-loading');
-    assert.equal(navigationWrites, 8);
-
-    contents.emit('did-fail-load', {}, -105, 'old failure', failedUrl, true);
-    contents.emit('did-navigate', {}, failedUrl);
-    contents.emit('did-navigate-in-page', {}, `${failedUrl}#old`, true);
-    assert.equal(messages.at(-1).navigationResult, 'download-blocked');
-    assert.equal(target.textContent, '外部で開く: ダウンロード先 https://example.org/download');
-    assert.equal(navigationWrites, 8);
 
     // 再読み込みも独立した世代で開始と完了を通知する。
     contents.reload = () => contents.startNative('https://example.org/retry', 'reload-initial');
@@ -1927,7 +2048,7 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
       handlers.keydown({ key: 'Enter', preventDefault() {} });
       const firstId = vm.runInContext('internalBrowserActiveRequestId', context);
       handlers['internal-browser:state']({ url: 'https://old.example/', pendingUrl: '', failedUrl: '',
-        downloadUrl: '', navigationRequestId: firstId - 1, loading: false, canGoBack: false, canGoForward: false,
+        navigationRequestId: firstId - 1, loading: false, canGoBack: false, canGoForward: false,
         ...staleState });
       assert.equal(address.value, nextUrl);
       assert.equal(navigationStatus.textContent, 'ページを読み込み中');
@@ -1938,22 +2059,9 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
       await contents.complete(nextUrl);
       assert.equal(navigationStatus.textContent, 'ページの読み込みが完了しました');
     }
-    // 持続トーストを守り、代替 live 通知は一配送につき一度だけ更新する。
-    context.showGenericToast = () => false;
-    for (const canOpenFromToolbar of [true, false]) {
-      const writesBeforeFallback = navigationWrites;
-      const toastsBeforeFallback = toastMessages.length;
-      handlers['internal-browser:download-blocked']({ canOpenFromToolbar });
-      assert.equal(navigationWrites, writesBeforeFallback + 1);
-      assert.equal(toastMessages.length, toastsBeforeFallback);
-      assert.equal(navigationStatus.textContent, canOpenFromToolbar
-        ? 'ダウンロードはできません。操作列の「外部ブラウザで開く」から行ってください。'
-        : 'ダウンロードはできません。外部ブラウザでダウンロードしてください。');
-      startPending('after-fallback');
-      assert.equal(navigationStatus.textContent, 'ページを読み込み中');
-      await contents.complete('https://example.org/after-fallback');
-      assert.equal(navigationStatus.textContent, 'ページの読み込みが完了しました');
-    }
+    // ダウンロード通知は画面操作の状態から独立して受け取る。
+    handlers['internal-browser:download']({ status: 'failed', filename: 'file.zip' });
+    assert.deepEqual(downloadEvents.at(-1), { status: 'failed', filename: 'file.zip' });
   }
 });
 
@@ -1994,7 +2102,7 @@ test('後ろにいる間に読み込みが終わった・中止した・置き�
       syncInternalBrowserLayout() {}, syncInternalBrowserEmptyView() {},
       document: { activeElement: null, createElement: () => ({}) }, URL,
     });
-    vm.runInContext(`let internalBrowserUrl = 'https://example.com/a'; let internalBrowserPendingUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserDownloadUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = true; ${addressHandlers} ${stateHandler}`, context);
+    vm.runInContext(`let internalBrowserUrl = 'https://example.com/a'; let internalBrowserPendingUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = true; ${addressHandlers} ${stateHandler}`, context);
     // 離れる前に退避した記録: Enter で開いた要求 5 の読み込み中（操作番号 1）
     vm.runInContext(`internalBrowserNavigationActive = true; internalBrowserActiveRequestId = 5; internalBrowserOperationId = 1;
       internalBrowserSubmittedUrl = 'https://example.com/b'; internalBrowserAddress.value = 'https://example.com/b';`, context);
@@ -2003,7 +2111,7 @@ test('後ろにいる間に読み込みが終わった・中止した・置き�
     const clearStatus = () => { statusText = ''; };
     return { handlers, elements, read, announcements, clearStatus };
   };
-  const base = { pendingUrl: '', downloadUrl: '', failedUrl: '', github404Url: '', loading: false, canGoBack: true, canGoForward: false, tabId: 2, active: true };
+  const base = { pendingUrl: '', failedUrl: '', github404Url: '', loading: false, canGoBack: true, canGoForward: false, tabId: 2, active: true };
 
   // 後ろで読み込みが終わり、さらにページ側から別の遷移をして完了していた（操作番号 2・要求番号なし）
   const completed = make();
@@ -2081,4 +2189,30 @@ test('後ろにいる間に読み込みが終わった・中止した・置き�
   draft.handlers['internal-browser:state']({ ...base, url: 'https://example.com/c', navigationResult: 'completed', navigationRequestId: null, navigationOperationId: 2, selected: true });
   assert.equal(draft.elements['.internal-browser-url'].value, '書きかけ');
   assert.equal(draft.read('internalBrowserUrl'), 'https://example.com/c');
+});
+
+
+test('利用セッションの IPC は実際の開閉遷移だけで送る', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const setter = source.match(/function setInternalBrowserOpen\([^]*?\n\}/)?.[0];
+  assert.ok(setter);
+  const sends = [];
+  const context = vm.createContext({
+    internalBrowserOpen: false, internalBrowserHasPage: true, internalBrowserWide: false,
+    internalBrowserHomeRequestGeneration: 0,
+    internalBrowserSidebar: { contains: () => false, querySelector: () => ({ textContent: '' }) },
+    document: { activeElement: null, getElementById: () => ({ focus() {} }) },
+    VKIpc: { send(channel, value) { sends.push([channel, value]); } },
+    syncInternalBrowserEmptyView() {}, syncInternalBrowserLayout() {},
+    setInternalBrowserHomeNotice() {},
+  });
+  const setOpen = vm.runInContext(`${setter}\nsetInternalBrowserOpen`, context);
+  setOpen(true, { focus: 'preserve' });
+  setOpen(true, { focus: 'preserve' });
+  setOpen(false);
+  setOpen(false);
+  assert.deepEqual(sends, [
+    ['internal-browser:session-open', true],
+    ['internal-browser:session-open', false],
+  ]);
 });

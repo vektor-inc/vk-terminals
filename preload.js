@@ -81,6 +81,8 @@ const INVOKE_CHANNELS = new Set([
   'internal-browser:tab-close',
   'internal-browser:open-tab',
   'internal-browser:home-available',
+  'internal-browser:show-download',
+  'internal-browser:release-download',
 ]);
 
 // renderer → main（応答なし）
@@ -97,6 +99,7 @@ const SEND_CHANNELS = new Set([
   'terminal:restore-abandon',
   'internal-browser:bounds',
   'internal-browser:visible',
+  'internal-browser:session-open',
   'internal-browser:modal-count',
   'terminal:pane-screen-response',
 ]);
@@ -123,7 +126,7 @@ const ON_CHANNELS = new Set([
   'terminal:engine-changed',
   'terminal:background-work',
   'internal-browser:state',
-  'internal-browser:download-blocked',
+  'internal-browser:download',
   'internal-browser:tabs',
   'internal-browser:tab-limit',
   'app:close-shortcut',

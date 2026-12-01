@@ -26,6 +26,14 @@ ipcMain.handle('internal-browser:external', async (event, source, tabId) => {
   await electronShell.openExternal(url);
   return true;
 });
+ipcMain.handle('internal-browser:show-download', (event, id) => {
+  if (!isInternalBrowserSender(event)) return false;
+  return internalBrowser?.showDownload(id) || false;
+});
+ipcMain.handle('internal-browser:release-download', (event, id) => {
+  if (!isInternalBrowserSender(event)) return false;
+  return internalBrowser?.releaseDownload(id) || false;
+});
 ipcMain.handle('internal-browser:action', (event, action, tabId) => {
   if (!isInternalBrowserSender(event) || !internalBrowser) return false;
   if (action !== 'home') return internalBrowser.action(action, { tabId });
@@ -63,6 +71,7 @@ ipcMain.handle('internal-browser:home-available', (event) => {
 });
 ipcMain.on('internal-browser:bounds', (event, rect) => { if (isInternalBrowserSender(event)) internalBrowser?.setBounds(rect); });
 ipcMain.on('internal-browser:visible', (event, visible) => { if (isInternalBrowserSender(event)) internalBrowser?.setVisible(visible); });
+ipcMain.on('internal-browser:session-open', (event, open) => { if (isInternalBrowserSender(event) && typeof open === 'boolean') internalBrowser?.setSessionOpen(open); });
 ipcMain.on('internal-browser:modal-count', (event, count) => { if (isInternalBrowserSender(event)) internalBrowser?.setModalCount(count); });
 const pty = require('node-pty');
 const path = require('path');

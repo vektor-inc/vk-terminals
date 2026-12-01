@@ -38,19 +38,20 @@ function setup(showDownload = async () => true) {
   const layer = element();
   const updates = [];
   const invokes = [];
+  let layoutSyncs = 0;
   const toolbar = element();
   const context = {
     document: { createElement: element, get activeElement() { return activeElement; } },
     externalUrlToastLayerEl: layer,
     requestAnimationFrame(callback) { callback(); },
     ensureExternalUrlToast: () => element(),
-    syncInternalBrowserLayout() {},
+    syncInternalBrowserLayout() { layoutSyncs++; },
     setInternalBrowserNavigationStatus(message) { updates.push(message); },
     focusInternalBrowserToolbar() { toolbar.focus(); },
     VKIpc: { on(_channel, listener) { context.notify = listener; }, invoke: async (...args) => { invokes.push(args); return args[0] === 'internal-browser:show-download' ? showDownload() : true; } },
   };
   vm.runInNewContext(handler, context);
-  return { context, layer, updates, invokes, toolbar };
+  return { context, layer, updates, invokes, toolbar, getLayoutSyncs: () => layoutSyncs };
 }
 
 test('並行保存は別々の通知を保ち、開始から結果へ同じ箱を更新する', () => {
@@ -163,7 +164,7 @@ test('IDのない失敗は理由ごとに集約し、停止表示と保存中は
 test('Finder の失敗は該当通知に対処を表示し、閉じたブラウザでも再試行できる', async () => {
   for (const result of [false, new Error('Finder unavailable')]) {
     let attempts = 0;
-    const { context, layer, updates, invokes } = setup(async () => {
+    const { context, layer, updates, invokes, getLayoutSyncs } = setup(async () => {
       attempts++;
       if (attempts === 1) { if (result instanceof Error) throw result; return false; }
       return true;
@@ -172,6 +173,7 @@ test('Finder の失敗は該当通知に対処を表示し、閉じたブラウ�
     context.notify({ status: 'completed', filename: 'two.txt', id: 2 });
     context.notify({ status: 'session-closed' });
     const finder = layer.children[0].querySelector('.vk-toast-show-download');
+    const beforeFailureSyncs = getLayoutSyncs();
     finder.focus();
     finder.click();
     await new Promise(resolve => setImmediate(resolve));
@@ -181,10 +183,15 @@ test('Finder の失敗は該当通知に対処を表示し、閉じたブラウ�
     assert.equal(layer.children[0].dataset.downloadId, '1');
     assert.equal(layer.children[1].querySelector('.vk-toast-message').textContent, 'two.txt をダウンロードしました。');
     assert.equal(activeElement, finder);
+    assert.equal(getLayoutSyncs(), beforeFailureSyncs + 1);
     assert.deepEqual(updates, []);
     finder.click();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(attempts, 2);
+    assert.equal(layer.children[0].querySelector('.vk-toast-message').textContent, 'one.txt をダウンロードしました。');
+    assert.equal(layer.children[1].querySelector('.vk-toast-message').textContent, 'two.txt をダウンロードしました。');
+    assert.equal(getLayoutSyncs(), beforeFailureSyncs + 2);
+    assert.equal(activeElement, finder);
     assert.equal(invokes.some(([channel]) => channel === 'internal-browser:release-download'), false);
   }
 });

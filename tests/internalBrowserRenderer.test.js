@@ -1038,6 +1038,13 @@ test('右下の通知層と予約高さを同じ上限に抑え、横並びと�
   toast.hidden = false;
   context.internalBrowserOpen = false;
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(style.maxHeight, '360px');
+  assert.equal(classes.has('vk-toast-layer--scrollable'), true);
+  toastHeight = 700;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(style.maxHeight, '480px');
+  toast.hidden = true;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
   assert.equal(style.maxHeight, '');
   context.externalUrlToastLayerEl = null;
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);

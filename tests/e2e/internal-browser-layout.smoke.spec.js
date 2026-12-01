@@ -56,10 +56,11 @@ test.beforeEach(async ({ page }) => {
     const isReducedMotion = () => false;
     // main へ送ったページ領域を記録し、実際の配置と突き合わせる。
     const sentBounds = [];
+    let showDownloadSucceeds = false;
     const VKIpc = {
       send(channel, payload) { if (channel === 'internal-browser:bounds') sentBounds.push(payload); },
       // 空の新規タブの「ホームを開く」は、ホームが無い扱いにする。
-      invoke: async () => false,
+      invoke: async channel => channel === 'internal-browser:show-download' && showDownloadSucceeds,
       on(channel, callback) { if (channel === 'internal-browser:download') window.notifyDownload = callback; },
     };
     const focusTraps = VKFocusTrap.createFocusTrapStack(document, count => {
@@ -322,7 +323,51 @@ test('横並びの通知層は画面の一部に収まり、古い通知へス�
   await page.evaluate(() => { document.querySelector('.confirm-overlay').remove(); syncInternalBrowserLayout(); });
   await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
   await page.evaluate(() => setInternalBrowserOpen(false));
-  expect(await layer.evaluate(el => el.style.maxHeight)).toBe('');
+  await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+  expect(await layer.evaluate(el => el.getBoundingClientRect().height)).toBeLessThanOrEqual(650 * 0.6 + 1);
+  await layer.evaluate(el => { el.scrollTop = 0; });
+  await layer.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  expect(await layer.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+});
+
+test('Finder の失敗と再試行は全面表示・広く表示の予約を更新し、閉じた後も通知を操作できる', async ({ page }) => {
+  await page.evaluate(() => {
+    setInternalBrowserOpen(true);
+    window.notifyDownload({ status: 'completed', filename: 'very-long-download-name.txt', id: 1 });
+    window.notifyDownload({ status: 'completed', filename: 'other.txt', id: 2 });
+  });
+  const notice = page.locator('.vk-download-notice').first();
+  const other = page.locator('.vk-download-notice').last();
+  const finder = notice.getByRole('button', { name: 'Finder で表示' });
+  for (const mode of ['overlay', 'wide']) {
+    await page.evaluate(currentMode => {
+      internalBrowserWide = currentMode === 'wide';
+      document.getElementById('root').style.width = currentMode === 'overlay' ? '500px' : '800px';
+      syncInternalBrowserLayout();
+    }, mode);
+    await finder.focus();
+    const completedHeight = (await notice.boundingBox()).height;
+    await finder.click();
+    await expect(notice).toContainText('Finder で表示できませんでした');
+    expect((await notice.boundingBox()).height).toBeGreaterThan(completedHeight);
+    await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
+    const pageBox = await page.locator('.internal-browser-page').boundingBox();
+    const layerBox = await page.locator('.vk-toast-layer').boundingBox();
+    expect(pageBox.y + pageBox.height).toBeLessThanOrEqual(layerBox.y - 15);
+    await expect(finder).toBeFocused();
+    await expect(other).toContainText('other.txt をダウンロードしました。');
+    await page.evaluate(() => { showDownloadSucceeds = true; });
+    await finder.click();
+    await expect(notice).toContainText('very-long-download-name.txt をダウンロードしました。');
+    expect((await notice.boundingBox()).height).toBe(completedHeight);
+    await expect(notice).toHaveAttribute('aria-live', 'polite');
+    await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
+    await page.evaluate(() => { showDownloadSucceeds = false; });
+  }
+  await page.evaluate(() => { setInternalBrowserOpen(false); window.notifyDownload({ status: 'session-closed' }); });
+  await finder.click();
+  await expect(notice).toContainText('Finder で表示できませんでした');
+  await expect(finder).toBeVisible();
 });
 
 test('集約された削除失敗と Finder の失敗を同じ通知で読み上げる', async ({ page }) => {

@@ -1044,12 +1044,19 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
       const showError = () => {
         // Finder 操作に失敗しても ID と再試行ボタンを残し、この通知内で対処を読み上げる。
         entry.querySelector('.vk-toast-message').textContent = `${entry.dataset.filename} を Finder で表示できませんでした。ダウンロードフォルダを確認するか、もう一度お試しください。`;
+        syncInternalBrowserLayout();
       };
       try {
-        if (!await VKIpc.invoke('internal-browser:show-download', Number(entry.dataset.downloadId))) {
-          showError();
+        const shown = await VKIpc.invoke('internal-browser:show-download', Number(entry.dataset.downloadId));
+        if (internalBrowserDownloadNotices.get(key) !== entry) return;
+        if (!shown) showError();
+        else {
+          entry.querySelector('.vk-toast-message').textContent = `${entry.dataset.filename} をダウンロードしました。`;
+          syncInternalBrowserLayout();
         }
-      } catch (_) { showError(); }
+      } catch (_) {
+        if (internalBrowserDownloadNotices.get(key) === entry) showError();
+      }
     });
     const actions = document.createElement('div');
     actions.className = 'vk-download-notice-actions';
@@ -2416,8 +2423,8 @@ const EXTERNAL_URL_TOAST_COPY_ARIA_LABEL = '開けなかったURLをコピー';
 // 詰めて置き場所を空ける。返すのは詰める高さ（px）。トーストの上に、右・下と同じ 16px の間隔を残す。
 function internalBrowserToastReserve(toastAtCorner) {
   if (!externalUrlToastLayerEl) return 0;
-  // モーダルやブラウザを閉じた状態では通常の通知配置へ戻す。
-  if (!internalBrowserOpen || document.querySelector('.settings-overlay, .confirm-overlay')) {
+  // モーダル中は通常の通知配置へ戻す。
+  if (document.querySelector('.settings-overlay, .confirm-overlay')) {
     externalUrlToastLayerEl.style.removeProperty('max-height');
     externalUrlToastLayerEl.classList.remove('vk-toast-layer--scrollable');
     return 0;
@@ -2428,8 +2435,8 @@ function internalBrowserToastReserve(toastAtCorner) {
     externalUrlToastLayerEl.classList.remove('vk-toast-layer--scrollable');
     return 0;
   }
-  if (!toastAtCorner) {
-    // 横並びはページを詰められないので、通知を画面の一部へ収めて層内で戻れるようにする。
+  if (!internalBrowserOpen || !toastAtCorner) {
+    // 閉じた後の結果通知と横並びの通知は、画面の一部へ収めて層内で戻れるようにする。
     const viewportHeight = document.documentElement.clientHeight;
     const newestHeight = visible[visible.length - 1].getBoundingClientRect().height;
     const maximumLayerHeight = Math.min(Math.max(0, viewportHeight - 32), Math.floor(viewportHeight * 0.6), Math.max(Math.floor(viewportHeight * 0.45), Math.ceil(newestHeight)));

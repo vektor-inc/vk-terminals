@@ -31,7 +31,7 @@ function element() {
   };
 }
 
-function setup() {
+function setup(showDownload = async () => true) {
   activeElement = null;
   const source = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
   const handler = source.slice(source.indexOf('const internalBrowserDownloadNotices = new Map();'), source.indexOf('// ─── タブ（issue #644）'));
@@ -47,7 +47,7 @@ function setup() {
     syncInternalBrowserLayout() {},
     setInternalBrowserNavigationStatus(message) { updates.push(message); },
     focusInternalBrowserToolbar() { toolbar.focus(); },
-    VKIpc: { on(_channel, listener) { context.notify = listener; }, invoke: async (...args) => { invokes.push(args); return true; } },
+    VKIpc: { on(_channel, listener) { context.notify = listener; }, invoke: async (...args) => { invokes.push(args); return args[0] === 'internal-browser:show-download' ? showDownload() : true; } },
   };
   vm.runInNewContext(handler, context);
   return { context, layer, updates, invokes, toolbar };
@@ -146,11 +146,47 @@ test('IDのない失敗は理由ごとに集約し、停止表示と保存中は
   context.notify({ status: 'blocked' });
   for (let index = 0; index < 50; index++) context.notify({ status: 'failed', filename: `bad-${index}.txt` });
   context.notify({ status: 'failed', filename: 'partial.txt', cleanupFailed: true });
+  context.notify({ status: 'failed', filename: 'second.txt', cleanupFailed: true });
   assert.equal(layer.children.length, 4);
   assert.match(layer.children[2].querySelector('.vk-toast-message').textContent, /bad-49/);
-  assert.match(layer.children[3].querySelector('.vk-toast-message').textContent, /ダウンロードフォルダを確認/);
+  assert.match(layer.children[3].querySelector('.vk-toast-message').textContent, /2件.*すべて確認.*second.txt/);
+  assert.equal(layer.children[3].role, 'status');
+  assert.equal(layer.children[3]['aria-live'], 'polite');
   context.notify({ status: 'session-closed' });
   assert.equal(layer.children.length, 2);
+  layer.children[1].querySelector('.vk-toast-close').click(1);
+  context.notify({ status: 'failed', filename: 'again.txt', cleanupFailed: true });
+  assert.equal(layer.children[1].dataset.failureCount, '1');
+  assert.match(layer.children[1].querySelector('.vk-toast-message').textContent, /again.txt/);
+});
+
+test('Finder の失敗は該当通知に対処を表示し、閉じたブラウザでも再試行できる', async () => {
+  for (const result of [false, new Error('Finder unavailable')]) {
+    let attempts = 0;
+    const { context, layer, updates, invokes } = setup(async () => {
+      attempts++;
+      if (attempts === 1) { if (result instanceof Error) throw result; return false; }
+      return true;
+    });
+    context.notify({ status: 'completed', filename: 'one.txt', id: 1 });
+    context.notify({ status: 'completed', filename: 'two.txt', id: 2 });
+    context.notify({ status: 'session-closed' });
+    const finder = layer.children[0].querySelector('.vk-toast-show-download');
+    finder.focus();
+    finder.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(layer.children[0].querySelector('.vk-toast-message').textContent, /Finder で表示できませんでした.*もう一度お試しください/);
+    assert.equal(layer.children[0].role, 'status');
+    assert.equal(layer.children[0]['aria-live'], 'polite');
+    assert.equal(layer.children[0].dataset.downloadId, '1');
+    assert.equal(layer.children[1].querySelector('.vk-toast-message').textContent, 'two.txt をダウンロードしました。');
+    assert.equal(activeElement, finder);
+    assert.deepEqual(updates, []);
+    finder.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 2);
+    assert.equal(invokes.some(([channel]) => channel === 'internal-browser:release-download'), false);
+  }
 });
 
 test('結果通知の上限は30件で、古い完了IDを解放し重要案内を優先する', async () => {

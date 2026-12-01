@@ -296,6 +296,55 @@ test('600pxで積まれた通知は広く表示・重ね表示のページ高さ
   }
 });
 
+test('横並びの通知層は画面の一部に収まり、古い通知へスクロールできる', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 650 });
+  await page.evaluate(() => {
+    setInternalBrowserOpen(true);
+    for (let id = 1; id <= 6; id++) window.notifyDownload({ status: 'completed', filename: `file-${id}.txt`, id });
+  });
+  const layer = page.locator('.vk-toast-layer');
+  await expect(page.locator('#root')).not.toHaveClass(/internal-browser-toast-corner/);
+  await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+  expect(await layer.evaluate(el => el.getBoundingClientRect().height)).toBeLessThanOrEqual(650 * 0.45 + 1);
+  expect(await layer.evaluate(el => getComputedStyle(el).pointerEvents)).toBe('auto');
+  await layer.evaluate(el => { el.scrollTop = 0; });
+  await expect(page.locator('.vk-download-notice').first()).toBeVisible();
+  await layer.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  expect(await layer.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  await page.evaluate(() => {
+    const overlay = document.createElement('div');
+    overlay.className = 'confirm-overlay';
+    document.body.append(overlay);
+    syncInternalBrowserLayout();
+  });
+  await expect(layer).not.toHaveClass(/vk-toast-layer--scrollable/);
+  expect(await layer.evaluate(el => el.style.maxHeight)).toBe('');
+  await page.evaluate(() => { document.querySelector('.confirm-overlay').remove(); syncInternalBrowserLayout(); });
+  await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+  await page.evaluate(() => setInternalBrowserOpen(false));
+  expect(await layer.evaluate(el => el.style.maxHeight)).toBe('');
+});
+
+test('集約された削除失敗と Finder の失敗を同じ通知で読み上げる', async ({ page }) => {
+  await page.evaluate(() => {
+    setInternalBrowserOpen(true);
+    window.notifyDownload({ status: 'failed', filename: 'first.txt', cleanupFailed: true });
+    window.notifyDownload({ status: 'failed', filename: 'second.txt', cleanupFailed: true });
+    window.notifyDownload({ status: 'completed', filename: 'saved.txt', id: 1 });
+  });
+  const notices = page.locator('.vk-download-notice');
+  await expect(notices).toHaveCount(2);
+  await expect(notices.first()).toContainText('2件');
+  await expect(notices.first()).toContainText('すべて確認してください');
+  await page.evaluate(() => setInternalBrowserOpen(false));
+  const completed = notices.last();
+  await completed.getByRole('button', { name: 'Finder で表示' }).click();
+  await expect(completed).toContainText('Finder で表示できませんでした');
+  await expect(completed).toContainText('もう一度お試しください');
+  await expect(completed).toHaveAttribute('aria-live', 'polite');
+  await expect(completed.getByRole('button', { name: 'Finder で表示' })).toBeVisible();
+});
+
 test('通知更新中のモーダルを閉じると予約を戻し、最小画面でも最新通知を見せる', async ({ page }) => {
   await page.setViewportSize({ width: 600, height: 400 });
   await page.evaluate(() => {

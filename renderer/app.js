@@ -1015,12 +1015,16 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
   }
   const key = status === 'blocked' ? 'blocked'
     : Number.isSafeInteger(id) && id > 0 ? `download-${id}` : cleanupFailed ? 'failed-cleanup' : 'failed-generic';
+  let entry = internalBrowserDownloadNotices.get(key);
+  // ID のない削除失敗は一つの通知へ集めるが、対象が複数あることを失わない。
+  const cleanupCount = key === 'failed-cleanup' ? Number(entry?.dataset.failureCount || 0) + 1 : 0;
   const message = status === 'started' ? `${filename} をダウンロード中です。`
     : status === 'completed' ? `${filename} をダウンロードしました。`
       : status === 'blocked' ? '追加のダウンロードを停止しました。再開するにはアプリ内ブラウザを閉じて開き直してください。'
-        : cleanupFailed ? `${filename || 'ファイル'} を保存できず、部分ファイルを削除できませんでした。ダウンロードフォルダを確認してください。`
+        : cleanupFailed ? cleanupCount > 1
+          ? `複数（${cleanupCount}件）の部分ファイルを削除できませんでした。ダウンロードフォルダ内の部分ファイルをすべて確認してください。直近: ${filename || 'ファイル'}`
+          : `${filename || 'ファイル'} を保存できず、部分ファイルを削除できませんでした。ダウンロードフォルダを確認してください。`
           : `${filename || 'ファイル'} のダウンロードに失敗しました。`;
-  let entry = internalBrowserDownloadNotices.get(key);
   if (!entry) {
     // 保存単位の箱を作り、結果が来てもボタンのフォーカス先を差し替えない。
     const toast = ensureExternalUrlToast();
@@ -1037,11 +1041,15 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
     finder.type = 'button';
     finder.textContent = 'Finder で表示';
     finder.addEventListener('click', async () => {
+      const showError = () => {
+        // Finder 操作に失敗しても ID と再試行ボタンを残し、この通知内で対処を読み上げる。
+        entry.querySelector('.vk-toast-message').textContent = `${entry.dataset.filename} を Finder で表示できませんでした。ダウンロードフォルダを確認するか、もう一度お試しください。`;
+      };
       try {
         if (!await VKIpc.invoke('internal-browser:show-download', Number(entry.dataset.downloadId))) {
-          setInternalBrowserNavigationStatus('Finder で表示できませんでした。');
+          showError();
         }
-      } catch (_) { setInternalBrowserNavigationStatus('Finder で表示できませんでした。'); }
+      } catch (_) { showError(); }
     });
     const actions = document.createElement('div');
     actions.className = 'vk-download-notice-actions';
@@ -1073,6 +1081,8 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
   // 同じ保存の開始表示を結果へ更新し、Finder 操作は完了時だけ出す。
   entry.dataset.status = status;
   entry.dataset.cleanupFailed = String(!!cleanupFailed);
+  entry.dataset.failureCount = String(cleanupCount);
+  entry.dataset.filename = filename || 'ファイル';
   entry.querySelector('.vk-toast-message').textContent = message;
   entry.classList.toggle('vk-toast--success', status === 'completed');
   entry.querySelector('.vk-toast-close').hidden = status === 'started' || status === 'blocked';
@@ -2406,8 +2416,8 @@ const EXTERNAL_URL_TOAST_COPY_ARIA_LABEL = '開けなかったURLをコピー';
 // 詰めて置き場所を空ける。返すのは詰める高さ（px）。トーストの上に、右・下と同じ 16px の間隔を残す。
 function internalBrowserToastReserve(toastAtCorner) {
   if (!externalUrlToastLayerEl) return 0;
-  // 横並びやモーダルでは通知層を画面全体の高さへ戻す。
-  if (!toastAtCorner || document.querySelector('.settings-overlay, .confirm-overlay')) {
+  // モーダルやブラウザを閉じた状態では通常の通知配置へ戻す。
+  if (!internalBrowserOpen || document.querySelector('.settings-overlay, .confirm-overlay')) {
     externalUrlToastLayerEl.style.removeProperty('max-height');
     externalUrlToastLayerEl.classList.remove('vk-toast-layer--scrollable');
     return 0;
@@ -2416,6 +2426,15 @@ function internalBrowserToastReserve(toastAtCorner) {
   if (!visible.length) {
     externalUrlToastLayerEl.style.removeProperty('max-height');
     externalUrlToastLayerEl.classList.remove('vk-toast-layer--scrollable');
+    return 0;
+  }
+  if (!toastAtCorner) {
+    // 横並びはページを詰められないので、通知を画面の一部へ収めて層内で戻れるようにする。
+    const viewportHeight = document.documentElement.clientHeight;
+    const newestHeight = visible[visible.length - 1].getBoundingClientRect().height;
+    const maximumLayerHeight = Math.min(Math.max(0, viewportHeight - 32), Math.floor(viewportHeight * 0.6), Math.max(Math.floor(viewportHeight * 0.45), Math.ceil(newestHeight)));
+    externalUrlToastLayerEl.style.maxHeight = `${maximumLayerHeight}px`;
+    externalUrlToastLayerEl.classList.toggle('vk-toast-layer--scrollable', externalUrlToastLayerEl.scrollHeight > externalUrlToastLayerEl.clientHeight);
     return 0;
   }
   const page = internalBrowserSidebar.querySelector('.internal-browser-page');

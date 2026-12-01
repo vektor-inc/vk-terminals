@@ -993,7 +993,8 @@ test('右下の通知層と予約高さを同じ上限に抑え、横並びと�
     getBoundingClientRect: () => ({ bottom: 746, top: 746 - Math.min(contentHeight, parseFloat(style.maxHeight) || contentHeight) }),
   };
   const context = vm.createContext({
-    document: { querySelector: () => overlay ? {} : null },
+    document: { querySelector: () => overlay ? {} : null, documentElement: { clientHeight: 800 } },
+    internalBrowserOpen: true,
     internalBrowserSidebar: {
       getBoundingClientRect: () => ({ bottom: 762 }),
       querySelector: () => ({ getBoundingClientRect: () => ({ top: 762 - availableHeight }) }),
@@ -1017,14 +1018,26 @@ test('右下の通知層と予約高さを同じ上限に抑え、横並びと�
   assert.ok(parseFloat(style.maxHeight) >= toastHeight);
   availableHeight = 662;
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
-  assert.equal(style.maxHeight, '');
+  assert.equal(style.maxHeight, '360px');
+  assert.equal(classes.has('vk-toast-layer--scrollable'), true);
+  toastHeight = 700;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(style.maxHeight, '480px');
+  toastHeight = 45.6;
+  contentHeight = 45.6;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
   assert.equal(classes.has('vk-toast-layer--scrollable'), false);
+  contentHeight = 30 * 70;
   overlay = true;
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
   assert.equal(style.maxHeight, '');
   overlay = false;
   toast.hidden = true;
-  assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(style.maxHeight, '');
+  toast.hidden = false;
+  context.internalBrowserOpen = false;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
   assert.equal(style.maxHeight, '');
   context.externalUrlToastLayerEl = null;
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);

@@ -881,7 +881,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       event.preventDefault();
       downloadTab?.rejectDownload(item);
       if (latch) additionalDownloadsRejected = true;
-      if (notify && !destroyed && !win.isDestroyed()) host.sendDownloadResult({ status: 'failed', filename });
+      if (notify && !destroyed && !win.isDestroyed()) host.sendDownloadResult(latch
+        ? { status: 'blocked', filename } : { status: 'failed', filename });
     };
     if (destroyed || win.isDestroyed() || !sessionOpen || !downloadTab) { reject(); return; }
     if (!item || typeof item.setSavePath !== 'function' || typeof item.once !== 'function' || !app?.getPath) {
@@ -909,12 +910,15 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       if (!accepted) { reject({ notify: true, latch: true }); return; }
     }
     let savePath;
+    let downloadId;
     try {
       savePath = reserveDownloadPath(app.getPath('downloads'), filename);
       item.setSavePath(savePath);
       automaticDownloadUsed = true;
       downloadTab.acceptDownload(item);
       activeDownloads.set(item, savePath);
+      downloadId = ++nextDownloadId;
+      host.sendDownloadResult({ status: 'started', filename, id: downloadId });
     } catch (_) {
       if (savePath) { try { fs.unlinkSync(savePath); } catch (_) {} }
       reject({ notify: true }); return;
@@ -924,19 +928,18 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       activeDownloads.delete(item);
       if (state !== 'completed') {
         try { fs.unlinkSync(savePath); } catch (_) {}
-        host.sendDownloadResult({ status: 'failed', filename });
+        host.sendDownloadResult({ status: 'failed', filename, id: downloadId });
         return;
       }
       try {
         await quarantine(savePath);
         if (destroyed) return;
-        const id = ++nextDownloadId;
-        completedDownloads.set(id, savePath);
+        completedDownloads.set(downloadId, savePath);
         if (completedDownloads.size > 30) completedDownloads.delete(completedDownloads.keys().next().value);
-        host.sendDownloadResult({ status: 'completed', filename, id });
+        host.sendDownloadResult({ status: 'completed', filename, id: downloadId });
       } catch (_) {
         try { fs.unlinkSync(savePath); } catch (_) {}
-        host.sendDownloadResult({ status: 'failed', filename });
+        host.sendDownloadResult({ status: 'failed', filename, id: downloadId });
       }
     });
   };
@@ -1144,6 +1147,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
         cancelActiveDownloads();
         automaticDownloadUsed = false;
         additionalDownloadsRejected = false;
+        host.sendDownloadResult({ status: 'session-closed' });
       }
     },
     setModalCount(value) { if (!Number.isInteger(value) || value < 0) return; modalCount = value; syncBounds(); },

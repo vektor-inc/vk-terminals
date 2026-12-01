@@ -1385,7 +1385,9 @@ test('ダウンロードを同名上書きせず保存し、完了後だけ Find
     assert.equal(browser.showDownload(1), false);
     fs.writeFileSync(item.savePath, 'new');
     item.emit('done', {}, 'completed');
-    for (let attempt = 0; attempt < 30 && !messages.some(entry => entry.channel === 'internal-browser:download'); attempt++) {
+    assert.deepEqual(messages.filter(entry => entry.channel === 'internal-browser:download').at(-1).state,
+      { status: 'started', filename: 'report.txt', id: 1 });
+    for (let attempt = 0; attempt < 30 && !messages.some(entry => entry.channel === 'internal-browser:download' && entry.state.status === 'completed'); attempt++) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     const notice = messages.filter(entry => entry.channel === 'internal-browser:download').at(-1).state;
@@ -1415,7 +1417,7 @@ test('中断したダウンロードは Finder の対象にせず失敗を通知
     session.emit('will-download', { preventDefault() { assert.fail(); } }, item);
     item.emit('done', {}, 'interrupted');
     assert.deepEqual(messages.filter(entry => entry.channel === 'internal-browser:download').at(-1).state,
-      { status: 'failed', filename: 'file.zip' });
+      { status: 'failed', filename: 'file.zip', id: 1 });
     assert.equal(fs.existsSync(item.savePath), false);
     assert.equal(browser.showDownload(1), false);
     browser.destroy();
@@ -1520,7 +1522,7 @@ test('追加確認中にサイドバーを閉じると保存も拒否状態も�
     assert.equal(emit(second), true);
     assert.equal(second.savePath, undefined);
     assert.equal(confirmations, 1);
-    assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, 0);
+    assert.equal(messages.filter(message => message.channel === 'internal-browser:download' && message.state.status === 'failed').length, 0);
     browser.setSessionOpen(true);
     browser.setVisible(true);
     assert.equal(emit(item('new-first.txt')), false);
@@ -1555,9 +1557,9 @@ for (const outcome of ['cancel', 'dialog-error']) {
       assert.equal(emit(item('first.txt')), false);
       assert.equal(emit(item('second.txt')), true);
       assert.equal(confirmations, 1);
-      const notices = () => messages.filter(entry => entry.channel === 'internal-browser:download');
+      const notices = () => messages.filter(entry => entry.channel === 'internal-browser:download' && entry.state.status === 'blocked');
       assert.equal(notices().length, 1);
-      assert.deepEqual(notices()[0].state, { status: 'failed', filename: 'second.txt' });
+      assert.deepEqual(notices()[0].state, { status: 'blocked', filename: 'second.txt' });
 
       // 通常のページ移動と連続要求では、拒否を解除しない。
       browser.navigate('https://example.com/next');
@@ -1604,11 +1606,11 @@ test('非表示中の要求を黙って拒否し、再表示ごとに直接保�
     assert.equal(emit(second), true);
     assert.equal(states.at(-1).navigationResult, 'download-started');
     const stateCount = states.length;
-    const noticeCount = messages.filter(message => message.channel === 'internal-browser:download').length;
+    const noticeCount = messages.filter(message => message.channel === 'internal-browser:download' && message.state.status === 'blocked').length;
     assert.equal(emit(item('third.txt')), true);
     assert.equal(states.length, stateCount);
     assert.equal(confirmations, 1);
-    assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, noticeCount);
+    assert.equal(messages.filter(message => message.channel === 'internal-browser:download' && message.state.status === 'blocked').length, noticeCount);
 
     browser.setVisible(false);
     assert.equal(first.cancelled, undefined);
@@ -1622,7 +1624,7 @@ test('非表示中の要求を黙って拒否し、再表示ごとに直接保�
     }
     browser.setVisible(false);
     assert.equal(confirmations, 1);
-    assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, noticeCount);
+    assert.equal(messages.filter(message => message.channel === 'internal-browser:download' && message.state.status === 'blocked').length, noticeCount);
     browser.setSessionOpen(true);
     browser.setVisible(true);
     const reopenedFirst = item('reopened-first.txt');
@@ -1664,7 +1666,7 @@ test('拒否した要求の CDP ダウンロード応答が後から届いても
     assert.equal(prevented, true);
     await contents.download();
     assert.equal(states.at(-1).navigationResult, 'download-started');
-    assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, 1);
+    assert.equal(messages.filter(message => message.channel === 'internal-browser:download' && message.state.status === 'blocked').length, 1);
     browser.destroy();
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
@@ -1690,7 +1692,7 @@ test('追加ダウンロードを拒否すると保存せず、quarantine 失敗
     await flushBrowserLoads();
     assert.equal(fs.existsSync(first.savePath), false);
     assert.deepEqual(messages.filter(entry => entry.channel === 'internal-browser:download').at(-1).state,
-      { status: 'failed', filename: 'first.txt' });
+      { status: 'failed', filename: 'first.txt', id: 1 });
     const second = item('second.txt');
     let prevented = false;
     session.emit('will-download', { preventDefault() { prevented = true; } }, second);

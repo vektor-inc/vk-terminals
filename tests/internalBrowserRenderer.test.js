@@ -973,7 +973,7 @@ test('全面表示中だけ、表示中のトーストに重なる高さをペ�
   const toast = { hidden: false, getBoundingClientRect: () => ({ top: 700.4 }) };
   const context = vm.createContext({
     internalBrowserSidebar: { getBoundingClientRect: () => ({ bottom: 762 }) },
-    externalUrlToastEl: toast,
+    externalUrlToastLayerEl: { querySelectorAll: () => [toast] },
   });
   vm.runInContext(reserve, context);
   // トースト上端からブラウザ下端までの 61.6px を切り上げ、16px の間隔を足す。
@@ -982,7 +982,7 @@ test('全面表示中だけ、表示中のトーストに重なる高さをペ�
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
   toast.hidden = true;
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
-  context.externalUrlToastEl = null;
+  context.externalUrlToastLayerEl = null;
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
 });
 
@@ -1523,6 +1523,7 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
         },
       },
       showGenericToast(message) { toastMessages.push(message); return true; },
+      showInternalBrowserDownloadNotice(notice) { downloadEvents.push(notice); },
       externalUrlToastEl: { querySelector: () => toastBody },
       hideInternalBrowserContent: element => { element.hidden = true; },
       syncInternalBrowserLayout() {},
@@ -1901,10 +1902,9 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
       await contents.complete(nextUrl);
       assert.equal(navigationStatus.textContent, 'ページの読み込みが完了しました');
     }
-    // 持続トーストの代替 live 通知。
-    context.showGenericToast = () => false;
+    // ダウンロード通知は画面操作の状態から独立して受け取る。
     handlers['internal-browser:download']({ status: 'failed', filename: 'file.zip' });
-    assert.equal(navigationStatus.textContent, 'file.zip のダウンロードに失敗しました。');
+    assert.deepEqual(downloadEvents.at(-1), { status: 'failed', filename: 'file.zip' });
   }
 });
 

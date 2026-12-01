@@ -1506,6 +1506,8 @@ h4.settings-content-heading {
   left: auto;
   z-index: 2200;
   pointer-events: none;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
 }
 body:has(.settings-overlay) .vk-toast-layer,
 body:has(.confirm-overlay) .vk-toast-layer {
@@ -1552,6 +1554,9 @@ body:has(.confirm-overlay) .vk-toast-layer {
 .vk-toast[hidden] {
   display: none;
 }
+/* ダウンロード通知は保存ごとに残し、閉じる操作まで Finder ボタンを保持する。 */
+.vk-download-notice { margin-top: 8px; }
+.vk-download-notice:first-child { margin-top: 0; }
 /* overflow-wrap: anywhere（レビュー指摘・MEDIUM-3）: 上の .vk-toast の overflow: hidden
  * コメント参照。text-overflow: ellipsis は使わない。末尾を省略すると「先頭の
  * github.com. だけ見える」という、まさに防ぎたい状態を作ってしまうため

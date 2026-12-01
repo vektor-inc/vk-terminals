@@ -959,20 +959,75 @@ VKIpc.on('internal-browser:state', state => {
   }
   syncInternalBrowserLayout();
 });
-VKIpc.on('internal-browser:download', ({ status, filename, id } = {}) => {
-  const message = status === 'completed'
-    ? `${filename} をダウンロードしました。` : `${filename || 'ファイル'} のダウンロードに失敗しました。`;
-  if (!showGenericToast(message, status === 'completed' ? 'success' : 'default')) {
-    setInternalBrowserNavigationStatus(message);
+const internalBrowserDownloadNotices = new Map();
+let internalBrowserDownloadNoticeSerial = 0;
+function showInternalBrowserDownloadNotice({ status, filename, id } = {}) {
+  // セッションを閉じたときは、保存済みの結果を残して進行中と停止中だけ片付ける。
+  if (status === 'session-closed') {
+    for (const [key, entry] of internalBrowserDownloadNotices) {
+      if (entry.dataset.status === 'started' || key === 'blocked') {
+        entry.remove();
+        internalBrowserDownloadNotices.delete(key);
+      }
+    }
+    syncInternalBrowserLayout();
     return;
   }
-  const button = externalUrlToastEl?.querySelector('.vk-toast-show-download');
-  if (button) {
-    button.hidden = status !== 'completed' || !Number.isSafeInteger(id);
-    button.dataset.downloadId = button.hidden ? '' : String(id);
-    setExternalUrlToastInteractive(externalUrlToastEl, !button.hidden);
+  if (!['started', 'completed', 'failed', 'blocked'].includes(status)) return;
+  const key = status === 'blocked' ? 'blocked'
+    : Number.isSafeInteger(id) && id > 0 ? `download-${id}` : `notice-${++internalBrowserDownloadNoticeSerial}`;
+  const message = status === 'started' ? `${filename} をダウンロード中です。`
+    : status === 'completed' ? `${filename} をダウンロードしました。`
+      : status === 'blocked' ? '追加のダウンロードを停止しました。再開するにはアプリ内ブラウザを閉じて開き直してください。'
+        : `${filename || 'ファイル'} のダウンロードに失敗しました。`;
+  let entry = internalBrowserDownloadNotices.get(key);
+  if (!entry) {
+    // 保存単位の箱を作り、結果が来てもボタンのフォーカス先を差し替えない。
+    const toast = ensureExternalUrlToast();
+    if (!toast) { setInternalBrowserNavigationStatus(message); return; }
+    entry = document.createElement('div');
+    entry.className = 'vk-toast vk-toast--interactive vk-download-notice';
+    entry.setAttribute('role', 'status');
+    entry.setAttribute('aria-live', 'polite');
+    const label = document.createElement('p');
+    label.className = 'vk-toast-message';
+    entry.appendChild(label);
+    const finder = document.createElement('button');
+    finder.className = 'vk-toast-button vk-toast-show-download';
+    finder.type = 'button';
+    finder.textContent = 'Finder で表示';
+    finder.addEventListener('click', async () => {
+      try {
+        if (!await VKIpc.invoke('internal-browser:show-download', Number(entry.dataset.downloadId))) {
+          setInternalBrowserNavigationStatus('Finder で表示できませんでした。');
+        }
+      } catch (_) { setInternalBrowserNavigationStatus('Finder で表示できませんでした。'); }
+    });
+    entry.appendChild(finder);
+    const close = document.createElement('button');
+    close.className = 'vk-toast-button vk-toast-close';
+    close.type = 'button';
+    close.textContent = '閉じる';
+    close.addEventListener('click', () => {
+      entry.remove();
+      internalBrowserDownloadNotices.delete(key);
+      syncInternalBrowserLayout();
+    });
+    entry.appendChild(close);
+    externalUrlToastLayerEl.appendChild(entry);
+    internalBrowserDownloadNotices.set(key, entry);
   }
-});
+  // 同じ保存の開始表示を結果へ更新し、Finder 操作は完了時だけ出す。
+  entry.dataset.status = status;
+  entry.querySelector('.vk-toast-message').textContent = message;
+  entry.classList.toggle('vk-toast--success', status === 'completed');
+  entry.querySelector('.vk-toast-close').hidden = status === 'started' || status === 'blocked';
+  const finder = entry.querySelector('.vk-toast-show-download');
+  finder.hidden = status !== 'completed' || !Number.isSafeInteger(id);
+  entry.dataset.downloadId = finder.hidden ? '' : String(id);
+  syncInternalBrowserLayout();
+}
+VKIpc.on('internal-browser:download', showInternalBrowserDownloadNotice);
 
 // ─── タブ（issue #644）─────────────────────────────────────────────────────
 // タブの一覧と選んでいるタブは main が持ち、画面は internal-browser:tabs の通知で表示するタブを切り替える。
@@ -2293,8 +2348,10 @@ const EXTERNAL_URL_TOAST_COPY_ARIA_LABEL = '開けなかったURLをコピー';
 // トーストは body 直下から動かさず（理由は上のコメント参照）、表示中だけページ領域の下端を
 // 詰めて置き場所を空ける。返すのは詰める高さ（px）。トーストの上に、右・下と同じ 16px の間隔を残す。
 function internalBrowserToastReserve(toastAtCorner) {
-  if (!toastAtCorner || !externalUrlToastEl || externalUrlToastEl.hidden) return 0;
-  const toastTop = externalUrlToastEl.getBoundingClientRect().top;
+  if (!toastAtCorner || !externalUrlToastLayerEl) return 0;
+  const visible = [...externalUrlToastLayerEl.querySelectorAll('.vk-toast')].filter(toast => !toast.hidden);
+  if (!visible.length) return 0;
+  const toastTop = Math.min(...visible.map(toast => toast.getBoundingClientRect().top));
   const sidebarBottom = internalBrowserSidebar.getBoundingClientRect().bottom;
   return Math.max(0, Math.ceil(sidebarBottom - toastTop) + 16);
 }
@@ -2402,18 +2459,6 @@ function ensureExternalUrlToast() {
     setExternalUrlToastMessage(ok ? 'URLをコピーしました' : 'コピーできませんでした');
   });
   toast.appendChild(copyButton);
-  const showDownloadButton = document.createElement('button');
-  showDownloadButton.type = 'button';
-  showDownloadButton.className = 'vk-toast-button vk-toast-show-download';
-  showDownloadButton.textContent = 'Finder で表示';
-  showDownloadButton.hidden = true;
-  showDownloadButton.addEventListener('click', async () => {
-    const id = Number(showDownloadButton.dataset.downloadId);
-    try {
-      if (!await VKIpc.invoke('internal-browser:show-download', id)) showGenericToast('Finder で表示できませんでした。');
-    } catch (_) { showGenericToast('Finder で表示できませんでした。'); }
-  });
-  toast.appendChild(showDownloadButton);
   const closeButton = document.createElement('button');
   closeButton.type = 'button';
   closeButton.className = 'vk-toast-button vk-toast-close';
@@ -2487,8 +2532,6 @@ function showExternalUrlOpenFailedToast(url) {
   toast.classList.remove('vk-toast--success');
   const copyButton = toast.querySelector('.vk-toast-copy');
   if (copyButton) copyButton.hidden = false;
-  const downloadButton = toast.querySelector('.vk-toast-show-download');
-  if (downloadButton) downloadButton.hidden = true;
   const closeButton = toast.querySelector('.vk-toast-close');
   if (closeButton) closeButton.hidden = true;
   delete toast.dataset.persistent;
@@ -2514,8 +2557,6 @@ function showGenericToast(message, variant = 'default', { persistent = false } =
   toast.classList.toggle('vk-toast--success', variant === 'success');
   const copyButton = toast.querySelector('.vk-toast-copy');
   if (copyButton) copyButton.hidden = true;
-  const showDownloadButton = toast.querySelector('.vk-toast-show-download');
-  if (showDownloadButton) showDownloadButton.hidden = true;
   const closeButton = toast.querySelector('.vk-toast-close');
   if (closeButton) closeButton.hidden = !persistent;
   if (persistent) toast.dataset.persistent = 'true';

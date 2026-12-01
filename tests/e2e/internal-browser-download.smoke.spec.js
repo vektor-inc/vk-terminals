@@ -35,20 +35,35 @@ test('アプリ内ブラウザのダウンロードを重複名なしで保存�
     await launched.win.locator('#internal-browser-toggle').click();
     await address.fill(`http://127.0.0.1:${server.address().port}/download`);
     await address.press('Enter');
-    const toast = launched.win.locator('.vk-toast');
-    await expect(toast).toContainText('sample.txt をダウンロードしました。');
-    await expect(toast.getByRole('button', { name: 'Finder で表示' })).toBeVisible();
-    await toast.getByRole('button', { name: 'Finder で表示' }).click();
+    const notice = launched.win.locator('.vk-download-notice').filter({ hasText: 'sample.txt をダウンロードしました。' });
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveAttribute('role', 'status');
+    await expect(notice).toHaveAttribute('aria-live', 'polite');
+    const finder = notice.getByRole('button', { name: 'Finder で表示' });
+    await expect(finder).toBeVisible();
+    await launched.win.waitForTimeout(5200);
+    await expect(finder).toBeVisible();
+    await finder.focus();
+    await launched.win.keyboard.press('Tab');
+    await expect(notice.getByRole('button', { name: '閉じる' })).toBeFocused();
+    await launched.win.keyboard.press('Shift+Tab');
+    await expect(finder).toBeFocused();
+    await finder.click();
     await expect.poll(() => launched.app.evaluate(() => globalThis.__shownDownloads.length)).toBe(1);
     expect(await launched.app.evaluate(() => globalThis.__shownDownloads[0])).toBe(path.join(downloads, 'sample (1).txt'));
     expect(fs.readFileSync(path.join(downloads, 'sample.txt'), 'utf8')).toBe('existing');
     expect(fs.readFileSync(path.join(downloads, 'sample (1).txt'), 'utf8')).toBe('downloaded');
+    await launched.win.setViewportSize({ width: 600, height: 650 });
+    expect(await notice.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await notice.getByRole('button', { name: '閉じる' }).click();
+    await expect(notice).toHaveCount(0);
     // 明示的に閉じて開き直すと、次のダウンロードは新しい初回保存枠を使う。
     await launched.win.locator('#internal-browser-toggle').click();
     await launched.win.locator('#internal-browser-toggle').click();
     await address.fill(`http://127.0.0.1:${server.address().port}/download`);
     await address.press('Enter');
     await expect.poll(() => fs.existsSync(path.join(downloads, 'sample (2).txt'))).toBe(true);
+    await expect(launched.win.locator('.vk-download-notice')).toHaveCount(1);
     expect(fs.readFileSync(path.join(downloads, 'sample (2).txt'), 'utf8')).toBe('downloaded');
     if (process.platform === 'darwin') {
       expect(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', path.join(downloads, 'sample (1).txt')])).toBeTruthy();
@@ -57,4 +72,33 @@ test('アプリ内ブラウザのダウンロードを重複名なしで保存�
     try { if (launched) await closeApp(launched); }
     finally { if (server.listening) await new Promise(resolve => server.close(resolve)); }
   }
+});
+
+test('狭い画面で長い名前と3件の進行状況を別々に表示する', async () => {
+  let launched;
+  try {
+    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-layout-',
+      config: { confirmClose: 'never', openInitialPane: false } });
+    await launched.win.setViewportSize({ width: 600, height: 650 });
+    const filename = `${'long-file-name-'.repeat(20)}.zip`;
+    for (const [id, name] of [[1, filename], [2, 'second.txt'], [3, 'third.txt']]) {
+      await launched.app.evaluate(({ BrowserWindow }, notice) => {
+        BrowserWindow.getAllWindows()[0].webContents.send('internal-browser:download', notice);
+      }, { status: 'started', id, filename: name });
+    }
+    const notices = launched.win.locator('.vk-download-notice');
+    await expect(notices).toHaveCount(3);
+    await expect(notices.nth(0)).toContainText('ダウンロード中');
+    expect(await notices.nth(0).evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await launched.app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      contents.send('internal-browser:download', { status: 'completed', id: 1, filename: 'first.zip' });
+      contents.send('internal-browser:download', { status: 'failed', id: 2, filename: 'second.txt' });
+    });
+    await expect(notices.nth(0)).toContainText('first.zip をダウンロードしました。');
+    await expect(notices.nth(1)).toContainText('second.txt のダウンロードに失敗しました。');
+    await expect(notices.nth(2)).toContainText('third.txt をダウンロード中です。');
+    await expect(notices.nth(0).getByRole('button', { name: 'Finder で表示' })).toBeVisible();
+    await expect(notices.nth(1).getByRole('button', { name: 'Finder で表示' })).toBeHidden();
+  } finally { if (launched) await closeApp(launched); }
 });

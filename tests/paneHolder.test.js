@@ -706,19 +706,6 @@ test('持続通知は通常の通知と URL 失敗通知で上書きされない
   assert.equal(vm.runInNewContext("showGenericToast('ordinary')", context), false);
   assert.equal(toast.dataset.persistent, 'true');
   assert.equal(toast.hidden, false);
-  const downloadBlocked = renderer.slice(renderer.indexOf("VKIpc.on('internal-browser:download'"), renderer.indexOf('// ─── タブ（issue #644）', renderer.indexOf("VKIpc.on('internal-browser:download'")));
-  let downloadHandler;
-  context.VKIpc = { on(_channel, handler) { downloadHandler = handler; } };
-  const fallbackMessages = [];
-  context.setInternalBrowserNavigationStatus = text => fallbackMessages.push(text);
-  context.externalUrlToastEl = { querySelector() { throw new Error('persistent message overwritten'); } };
-  vm.runInNewContext(downloadBlocked, context);
-  downloadHandler({ status: 'completed', filename: 'one.txt', id: 1 });
-  downloadHandler({ status: 'failed', filename: 'two.txt' });
-  assert.deepEqual(fallbackMessages, [
-    'one.txt をダウンロードしました。',
-    'two.txt のダウンロードに失敗しました。',
-  ]);
   assert.equal(toast.dataset.persistent, 'true');
   assert.equal(toast.hidden, false);
   const failed = renderer.slice(renderer.indexOf('function showExternalUrlOpenFailedToast('), renderer.indexOf('function showGenericToast('));
@@ -727,25 +714,13 @@ test('持続通知は通常の通知と URL 失敗通知で上書きされない
   assert.equal(toast.dataset.persistent, 'true');
 });
 
-test('ダウンロード完了の通知だけ Finder 操作を表示する', () => {
+test('ダウンロード通知は汎用トーストと独立し、保存ごとに閉じられる', () => {
   const renderer = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
-  const handlerSource = renderer.slice(renderer.indexOf("VKIpc.on('internal-browser:download'"),
-    renderer.indexOf('// ─── タブ（issue #644）', renderer.indexOf("VKIpc.on('internal-browser:download'")));
-  let downloadHandler;
-  const button = { hidden: true, dataset: {} };
-  const messages = [];
-  const context = {
-    VKIpc: { on(_channel, handler) { downloadHandler = handler; } },
-    showGenericToast(message) { messages.push(message); return true; },
-    externalUrlToastEl: { querySelector() { return button; } },
-    setExternalUrlToastInteractive() {},
-    Number,
-  };
-  vm.runInNewContext(handlerSource, context);
-  downloadHandler({ status: 'completed', filename: 'file.zip', id: 3 });
-  assert.equal(button.hidden, false);
-  assert.equal(button.dataset.downloadId, '3');
-  downloadHandler({ status: 'failed', filename: 'file.zip' });
-  assert.equal(button.hidden, true);
-  assert.deepEqual(messages, ['file.zip をダウンロードしました。', 'file.zip のダウンロードに失敗しました。']);
+  const notice = renderer.slice(renderer.indexOf('function showInternalBrowserDownloadNotice('), renderer.indexOf('// ─── タブ（issue #644）'));
+  assert.match(notice, /internalBrowserDownloadNotices\.get\(key\)/);
+  assert.match(notice, /internalBrowserDownloadNotices\.delete\(key\)/);
+  assert.match(notice, /status === 'session-closed'/);
+  assert.match(notice, /status === 'completed'/);
+  assert.match(notice, /internal-browser:show-download/);
+  assert.doesNotMatch(notice, /showGenericToast\(/);
 });

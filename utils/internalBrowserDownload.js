@@ -34,14 +34,14 @@ function reserveDownloadPath(directory, filename, fileSystem = fs) {
 async function ensureQuarantine(filePath, run = runFile) {
   if (process.platform !== 'darwin') return;
   try {
-    await run('xattr', ['-p', 'com.apple.quarantine', filePath]);
+    await run('/usr/bin/xattr', ['-p', 'com.apple.quarantine', filePath]);
     return;
   } catch (error) {
     // 属性が無い以外の失敗も書き込みを試し、最終的な失敗は呼び出し側に返す。
   }
   const value = `0083;${Math.floor(Date.now() / 1000).toString(16)};vk-terminals;`;
-  await run('xattr', ['-w', 'com.apple.quarantine', value, filePath]);
-  await run('xattr', ['-p', 'com.apple.quarantine', filePath]);
+  await run('/usr/bin/xattr', ['-w', 'com.apple.quarantine', value, filePath]);
+  await run('/usr/bin/xattr', ['-p', 'com.apple.quarantine', filePath]);
 }
 
 module.exports = { safeFilename, reserveDownloadPath, ensureQuarantine };

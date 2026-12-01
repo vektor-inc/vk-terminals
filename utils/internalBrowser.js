@@ -736,7 +736,7 @@ function createBrowserTab(id, host) {
  *   fetchFavicon はファビコンの取得（省略時はアプリ内ブラウザのセッションで取得する）
  * @returns {object} アプリ内ブラウザの操作
  */
-function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, helpDocumentPath = null, fetchFavicon = null } = electron) {
+function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, helpDocumentPath = null, fetchFavicon = null, quarantine = ensureQuarantine } = electron) {
   const browserSession = session.fromPartition(PARTITION);
   browserSession.setPermissionRequestHandler((_contents, permission, callback) => callback(isAllowedBrowserPermission(permission)));
   browserSession.setPermissionCheckHandler((_contents, permission) => isAllowedBrowserPermission(permission));
@@ -844,8 +844,13 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   // ダウンロードの保存先は専用セッションの will-download で設定する。
   const seenDownloadItems = new WeakSet();
   const completedDownloads = new Map();
+  const activeDownloads = new Map();
+  const MAX_ACTIVE_DOWNLOADS = 3;
+  let automaticDownloadUsed = false;
+  let confirmationOpen = false;
   let nextDownloadId = 0;
   const saveDownload = (event, item) => {
+    if (destroyed || win.isDestroyed()) { event.preventDefault(); return; }
     // 保存先を指定できない場合は Electron の既定ダイアログへ流さず失敗を知らせる。
     if (!item || typeof item.setSavePath !== 'function' || typeof item.once !== 'function' || !app?.getPath) {
       event.preventDefault();
@@ -856,10 +861,37 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     if (item && seenDownloadItems.has(item)) return;
     if (item) seenDownloadItems.add(item);
     const filename = safeFilename(item.getFilename?.());
+    // ページのスクリプトが連続して要求しても無確認で保存するのは最初の 1 件だけにする。
+    if (confirmationOpen || activeDownloads.size >= MAX_ACTIVE_DOWNLOADS) {
+      event.preventDefault();
+      host.sendDownloadResult({ status: 'failed', filename });
+      return;
+    }
+    if (automaticDownloadUsed) {
+      confirmationOpen = true;
+      let accepted = false;
+      try {
+        accepted = dialog.showMessageBoxSync(win, {
+          type: 'question', title: '追加のダウンロード',
+          message: `${filename} をダウンロードしますか？`,
+          detail: 'アプリ内ブラウザから追加のダウンロードが要求されました。',
+          buttons: ['ダウンロード', 'キャンセル'], defaultId: 1, cancelId: 1,
+        }) === 0;
+      } catch (_) {
+        accepted = false;
+      } finally { confirmationOpen = false; }
+      if (!accepted || destroyed || win.isDestroyed()) {
+        event.preventDefault();
+        if (!destroyed && !win.isDestroyed()) host.sendDownloadResult({ status: 'failed', filename });
+        return;
+      }
+    }
     let savePath;
     try {
       savePath = reserveDownloadPath(app.getPath('downloads'), filename);
       item.setSavePath(savePath);
+      automaticDownloadUsed = true;
+      activeDownloads.set(item, savePath);
     } catch (_) {
       if (savePath) { try { fs.unlinkSync(savePath); } catch (_) {} }
       event.preventDefault();
@@ -867,13 +899,14 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       return;
     }
     item.once('done', async (_doneEvent, state) => {
+      activeDownloads.delete(item);
       if (state !== 'completed') {
         try { fs.unlinkSync(savePath); } catch (_) {}
         host.sendDownloadResult({ status: 'failed', filename });
         return;
       }
       try {
-        await ensureQuarantine(savePath);
+        await quarantine(savePath);
         if (destroyed) return;
         const id = ++nextDownloadId;
         completedDownloads.set(id, savePath);
@@ -1027,6 +1060,12 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   function destroy() {
     destroyed = true;
     browserSession.removeListener('will-download', saveDownload);
+    // 閉じる途中の DownloadItem を止め、予約だけされた空ファイルを残さない。
+    for (const [item, savePath] of activeDownloads) {
+      try { item.cancel?.(); } catch (_) {}
+      try { if (fs.statSync(savePath).size === 0) fs.unlinkSync(savePath); } catch (_) {}
+    }
+    activeDownloads.clear();
     for (const tab of tabs.values()) tab.destroy();
   }
 

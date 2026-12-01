@@ -46,9 +46,8 @@ function setup({ fetchFavicon } = {}) {
     fetchFavicon: fetchFavicon || (async () => ''),
   });
   const states = () => sent.filter(entry => entry.channel === 'internal-browser:state').map(entry => entry.payload);
-  const notices = () => sent.filter(entry => entry.channel === 'internal-browser:download-blocked').map(entry => entry.payload);
   const tabLists = () => sent.filter(entry => entry.channel === 'internal-browser:tabs').map(entry => entry.payload);
-  return { browser, session, sent, calls, views, states, notices, tabLists };
+  return { browser, session, sent, calls, views, states, tabLists };
 }
 
 test('作成時はタブ 1 つを選んだ状態で始まり、状態にタブ番号と選択中かを載せる', () => {

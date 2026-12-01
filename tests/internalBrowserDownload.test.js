@@ -31,9 +31,9 @@ test('macOS では既存の quarantine を保持し、無いファイルには�
     const file = path.join(directory, 'file.txt');
     fs.writeFileSync(file, 'test');
     await ensureQuarantine(file);
-    assert.match(execFileSync('xattr', ['-p', 'com.apple.quarantine', file], { encoding: 'utf8' }), /^0083;/);
-    execFileSync('xattr', ['-w', 'com.apple.quarantine', '0001;existing;test;', file]);
+    assert.match(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', file], { encoding: 'utf8' }), /^0083;/);
+    execFileSync('/usr/bin/xattr', ['-w', 'com.apple.quarantine', '0001;existing;test;', file]);
     await ensureQuarantine(file);
-    assert.equal(execFileSync('xattr', ['-p', 'com.apple.quarantine', file], { encoding: 'utf8' }).trim(), '0001;existing;test;');
+    assert.equal(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', file], { encoding: 'utf8' }).trim(), '0001;existing;test;');
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

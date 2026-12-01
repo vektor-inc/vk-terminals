@@ -169,7 +169,7 @@ for (const trigger of ['link', 'location.replace']) {
     expect(completed).toMatchObject({
       navigationOperationId: pending.navigationOperationId + 1,
       navigationRequestId: null, navigationResult: 'completed', pendingUrl: '',
-      url: `${origin}/destination`, failedUrl: '', downloadUrl: '',
+      url: `${origin}/destination`, failedUrl: '',
     });
     // 実 Chromium が返した旧応答を新文書の完了後に配送し、状態を全項目比較する。
     const oldResponse = await electronApp.evaluate(() => globalThis.browserTest.releaseNavigationResponse());

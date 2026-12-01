@@ -15,13 +15,17 @@ test('アプリ内ブラウザのダウンロードを重複名なしで保存�
     });
     response.end('downloaded');
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-',
-    config: { confirmClose: 'never', openInitialPane: false } });
-  const downloads = path.join(launched.tmpRoot, 'Downloads');
-  fs.mkdirSync(downloads);
-  fs.writeFileSync(path.join(downloads, 'sample.txt'), 'existing');
+  let launched;
   try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-',
+      config: { confirmClose: 'never', openInitialPane: false } });
+    const downloads = path.join(launched.tmpRoot, 'Downloads');
+    fs.mkdirSync(downloads);
+    fs.writeFileSync(path.join(downloads, 'sample.txt'), 'existing');
     await launched.app.evaluate(({ app, shell }, folder) => {
       app.setPath('downloads', folder);
       globalThis.__shownDownloads = [];
@@ -40,10 +44,10 @@ test('アプリ内ブラウザのダウンロードを重複名なしで保存�
     expect(fs.readFileSync(path.join(downloads, 'sample.txt'), 'utf8')).toBe('existing');
     expect(fs.readFileSync(path.join(downloads, 'sample (1).txt'), 'utf8')).toBe('downloaded');
     if (process.platform === 'darwin') {
-      expect(execFileSync('xattr', ['-p', 'com.apple.quarantine', path.join(downloads, 'sample (1).txt')])).toBeTruthy();
+      expect(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', path.join(downloads, 'sample (1).txt')])).toBeTruthy();
     }
   } finally {
-    await closeApp(launched);
-    await new Promise(resolve => server.close(resolve));
+    try { if (launched) await closeApp(launched); }
+    finally { if (server.listening) await new Promise(resolve => server.close(resolve)); }
   }
 });

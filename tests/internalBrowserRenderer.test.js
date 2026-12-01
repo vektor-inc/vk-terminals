@@ -1048,7 +1048,7 @@ test('アドレス欄は編集中の通知を保持し、Enter のみで正規�
     syncInternalBrowserEmptyView() {},
     URL,
   });
-  vm.runInContext(`let internalBrowserUrl = 'https://old.example'; let internalBrowserDownloadUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
+  vm.runInContext(`let internalBrowserUrl = 'https://old.example'; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
   address.value = 'github.com/vektor-inc';
   handlers.input();
   assert.equal(target.textContent, '外部で開く: 表示中のページ https://old.example/');
@@ -1121,7 +1121,7 @@ test('main が Enter の送信を受け付けないときは読み込み中を�
     syncInternalBrowserEmptyView() {},
     URL,
   });
-  vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserDownloadUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
+  vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
   const settle = () => new Promise(resolve => setImmediate(resolve));
   const enter = value => {
     address.value = value;
@@ -1189,7 +1189,7 @@ test('main の拒否を待つ間にアドレス欄を編集したときは、拒
     syncInternalBrowserEmptyView() {},
     URL,
   });
-  vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserDownloadUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
+  vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers}`, context);
   const settle = () => new Promise(resolve => setImmediate(resolve));
   const type = value => {
     address.value = value;
@@ -1326,7 +1326,7 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   assert.ok(formattingHelper);
   const targetHelpers = source.match(/function getInternalBrowserExternalTarget\(\) \{[\s\S]*?(?=function clearInternalBrowserAddressError\()/)?.[0];
   assert.ok(targetHelpers);
-  vm.runInNewContext(`let internalBrowserUrl = 'https://example.com/confirmed'; let internalBrowserFailedUrl = ''; let internalBrowserDownloadUrl = ''; let internalBrowserHasPage = true; let internalBrowserNavigationActive = false; ${formattingHelper} ${focusHelpers} ${targetHelpers} ${clickHandler} ${stateHandler}`, context);
+  vm.runInNewContext(`let internalBrowserUrl = 'https://example.com/confirmed'; let internalBrowserFailedUrl = ''; let internalBrowserHasPage = true; let internalBrowserNavigationActive = false; ${formattingHelper} ${focusHelpers} ${targetHelpers} ${clickHandler} ${stateHandler}`, context);
   const state = (failedUrl, github404Url = '', loading = false, url = 'https://example.com/confirmed') => handlers['internal-browser:state']({ url, failedUrl, github404Url, loading });
   state('https://example.com/failed', '', false);
   assert.equal(display.value, 'https://example.com/failed');
@@ -1388,7 +1388,7 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   click(true);
   click(false);
   state('', '', false, '');
-  handlers['internal-browser:state']({ url: '', downloadUrl: 'https://download.example/file' });
+  handlers['internal-browser:state']({ url: '' });
   assert.equal(external.disabled, true);
   assert.equal(target.hidden, true);
   state('');
@@ -1443,7 +1443,7 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   assert.equal(failedExternal.disabled, false);
   click(true);
   assert.equal(opened.at(-1), longUrl);
-  handlers['internal-browser:state']({ url: confirmed, failedUrl: '', downloadUrl: longUrl });
+  handlers['internal-browser:state']({ url: confirmed, failedUrl: '' });
   assert.equal(target.hidden, true);
   assert.ok(external['aria-label'].endsWith(confirmed));
   assert.equal(external.disabled, false);
@@ -1452,7 +1452,7 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   handlers['internal-browser:state']({ url: '', failedUrl: '' });
   assert.equal(target.title, '');
   assert.equal(target.ariaLabel, '');
-  handlers['internal-browser:state']({ url: 'vk-terminals-help://guide/#current', failedUrl: 'vk-terminals-help://guide/#failed', downloadUrl: '' });
+  handlers['internal-browser:state']({ url: 'vk-terminals-help://guide/#current', failedUrl: 'vk-terminals-help://guide/#failed' });
   click(false);
   click(true);
   assert.deepEqual(helpOpened, [['internal-browser:external', 'current'], ['internal-browser:external', 'failed']]);
@@ -1529,7 +1529,7 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
       syncInternalBrowserEmptyView() {},
       document: { activeElement: null, createElement: () => ({}) }, URL,
     });
-    vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserDownloadUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers} ${stateHandler} ${downloadHandler}`, context);
+    vm.runInContext(`let internalBrowserUrl = ''; let internalBrowserPendingUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = false; ${addressHandlers} ${stateHandler} ${downloadHandler}`, context);
 
     // main の publish をそのまま renderer に渡し、実際の pendingUrl 消去順を確認する。
     const browserSession = new EventEmitter();
@@ -1890,7 +1890,7 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
       handlers.keydown({ key: 'Enter', preventDefault() {} });
       const firstId = vm.runInContext('internalBrowserActiveRequestId', context);
       handlers['internal-browser:state']({ url: 'https://old.example/', pendingUrl: '', failedUrl: '',
-        downloadUrl: '', navigationRequestId: firstId - 1, loading: false, canGoBack: false, canGoForward: false,
+        navigationRequestId: firstId - 1, loading: false, canGoBack: false, canGoForward: false,
         ...staleState });
       assert.equal(address.value, nextUrl);
       assert.equal(navigationStatus.textContent, 'ページを読み込み中');
@@ -1945,7 +1945,7 @@ test('後ろにいる間に読み込みが終わった・中止した・置き�
       syncInternalBrowserLayout() {}, syncInternalBrowserEmptyView() {},
       document: { activeElement: null, createElement: () => ({}) }, URL,
     });
-    vm.runInContext(`let internalBrowserUrl = 'https://example.com/a'; let internalBrowserPendingUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserDownloadUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = true; ${addressHandlers} ${stateHandler}`, context);
+    vm.runInContext(`let internalBrowserUrl = 'https://example.com/a'; let internalBrowserPendingUrl = ''; let internalBrowserFailedUrl = ''; let internalBrowserAddressHasDraft = false; let internalBrowserHasPage = true; ${addressHandlers} ${stateHandler}`, context);
     // 離れる前に退避した記録: Enter で開いた要求 5 の読み込み中（操作番号 1）
     vm.runInContext(`internalBrowserNavigationActive = true; internalBrowserActiveRequestId = 5; internalBrowserOperationId = 1;
       internalBrowserSubmittedUrl = 'https://example.com/b'; internalBrowserAddress.value = 'https://example.com/b';`, context);

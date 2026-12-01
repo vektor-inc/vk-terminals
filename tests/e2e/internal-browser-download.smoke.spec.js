@@ -272,6 +272,19 @@ async function expectDownloadNoticesSuppressed(layer, count) {
   expect(await layer.evaluate(el => el.clientHeight === 0 && el.scrollHeight === 0)).toBe(true);
 }
 
+async function expectScrollToEnd(scrollable) {
+  await expect(scrollable).toHaveCSS('overflow-y', 'auto');
+  const { end, max } = await scrollable.evaluate(el => {
+    const initial = el.scrollTop;
+    el.scrollTop = el.scrollHeight;
+    const end = el.scrollTop;
+    el.scrollTop = initial;
+    return { end, max: el.scrollHeight - el.clientHeight };
+  });
+  expect(end).toBeGreaterThan(0);
+  expect(Math.abs(end - max)).toBeLessThanOrEqual(1);
+}
+
 for (const [width, height] of [
   [600, 400], [640, 480], [641, 400], [600, 481],
   [1103, 800], [1104, 800], [1263, 800], [1264, 800], [1280, 800],
@@ -317,7 +330,9 @@ for (const [width, height] of [
 
       const openConfirm = () => win.evaluate(() => openReissueTokenConfirmDialog(() => {}));
       const showFailedToast = () => win.evaluate(externalUrl => showExternalUrlOpenFailedToast(externalUrl), url);
-      const expectModalAndToast = async (modal, cancel, action, targets, sideBySide, { checkExpiry = true } = {}) => {
+      const expectModalAndToast = async (modal, cancel, action, targets, sideBySide, {
+        checkExpiry = true, tabStops,
+      } = {}) => {
         await expect(modal).toBeVisible();
         await expect(toast).toBeHidden();
         await expectDownloadNoticesSuppressed(layer, 10);
@@ -368,6 +383,20 @@ for (const [width, height] of [
         })).toBe(true);
         await expectModalClearOfNotices(toast, modal, ...targets, cancel, action);
         await expectModalClearOfNotices(modal, copy, closeToast);
+        if (tabStops) {
+          const cycle = [...tabStops, message, copy, closeToast];
+          await cycle[0].focus();
+          for (const stop of [...cycle.slice(1), cycle[0]]) {
+            await win.keyboard.press('Tab');
+            await expect(stop).toBeFocused();
+            await expect(stop).toBeInViewport({ ratio: 0.99 });
+          }
+          for (const stop of [...cycle.slice(1).reverse(), cycle[0]]) {
+            await win.keyboard.press('Shift+Tab');
+            await expect(stop).toBeFocused();
+          }
+          await cancel.focus();
+        }
         await copy.click();
         await expect(message).toHaveText('URLをコピーしました');
         expect(await app.evaluate(() => globalThis.__copiedToastUrl)).toBe(url);
@@ -392,6 +421,44 @@ for (const [width, height] of [
       await confirmCancel.click();
       await expect(confirm).toHaveCount(0);
       await expect(tenth).toBeInViewport({ ratio: 0.99 });
+
+      if (width >= 1103) {
+        const start = win.getByRole('alertdialog', { name: '長文の開始確認' });
+        const startCancel = start.getByRole('button', { name: 'キャンセル' });
+        const startAction = start.getByRole('button', { name: '開始する' });
+        await win.evaluate(() => {
+          void openStartTaskConfirmDialog({ title: '長文の開始確認', body: 'タスクの説明です。\n'.repeat(150) });
+        });
+        await expect(start).toBeVisible();
+        await expectScrollToEnd(start);
+        await expectModalAndToast(start, startCancel, startAction, [], width >= 1104, {
+          checkExpiry: false, tabStops: [startCancel, startAction],
+        });
+        await startCancel.click();
+        await expect(start).toHaveCount(0);
+
+        const addon = win.locator('.confirm-addon-pane-modal');
+        const addonCancel = addon.getByRole('button', { name: 'キャンセル' });
+        const addonLaunch = addon.getByRole('button', { name: '起動する' });
+        const prompt = addon.getByRole('region', { name: '初期プロンプト' });
+        await win.evaluate(() => {
+          void openAddonPaneConfirmDialog({
+            listTitle: '長いリスト名'.repeat(25),
+            cardTitle: '長いカード名'.repeat(25),
+            cwd: '/long-directory'.repeat(250),
+            initialPrompt: '作業手順を確認してください。\n'.repeat(150),
+          }, 'codex');
+        });
+        await expect(addon).toBeVisible();
+        await expectScrollToEnd(addon.locator('.confirm-addon-pane-content'));
+        await expectScrollToEnd(prompt);
+        await expectModalAndToast(addon, addonCancel, addonLaunch, [], width >= 1264, {
+          checkExpiry: false, tabStops: [prompt, addonCancel, addonLaunch],
+        });
+        await addonCancel.click();
+        await expect(addon).toHaveCount(0);
+        await expect(tenth).toBeInViewport({ ratio: 0.99 });
+      }
 
       await win.locator('#settings-btn').click();
       await expectModalAndToast(settings, settingsCancel, settingsSave, settingsTargets, width >= 1264);

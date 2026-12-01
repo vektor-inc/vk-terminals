@@ -221,12 +221,12 @@ test('500pxの全面表示ではトーストを読める幅で出し、表示中
   }).toBeLessThanOrEqual(toastBox.y - 16);
   await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
 
-  // 本文の差し替えで高さが変わっても追従する。
+  // 本文の差し替えで高さが変わっても追従し、長文は通知層の中でスクロールする。
   await page.evaluate(() => setExternalUrlToastMessage('長い案内文。'.repeat(30)));
   await expect.poll(async () => (await toast.boundingBox()).height).toBeGreaterThan(toastBox.height);
   await expect.poll(async () => {
-    const [box, grown] = [await pageArea.boundingBox(), await toast.boundingBox()];
-    return grown.y - (box.y + box.height);
+    const [box, layer] = [await pageArea.boundingBox(), await page.locator('.vk-toast-layer').boundingBox()];
+    return layer.y - (box.y + box.height);
   }).toBeGreaterThanOrEqual(16);
   await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
 
@@ -234,6 +234,60 @@ test('500pxの全面表示ではトーストを読める幅で出し、表示中
   await expect(toast).toBeHidden();
   await expect.poll(async () => (await pageArea.boundingBox()).height).toBe(fullHeight);
   await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
+});
+
+test('600pxで積まれた通知は広く表示・重ね表示のページ高さを残して層内でスクロールする', async ({ page }) => {
+  await page.evaluate(() => {
+    setInternalBrowserOpen(true);
+    internalBrowserWide = true;
+    ensureExternalUrlToast();
+    for (let index = 0; index < 6; index++) {
+      const notice = document.createElement('div');
+      notice.className = 'vk-toast vk-toast--interactive vk-download-notice';
+      notice.innerHTML = `<p class="vk-toast-message">${'長いファイル名'.repeat(12)}-${index} をダウンロードしました。</p><button>Finder で表示</button>`;
+      externalUrlToastLayerEl.appendChild(notice);
+    }
+    syncInternalBrowserLayout();
+  });
+  const measure = () => page.evaluate(() => {
+    const sidebar = document.getElementById('internal-browser-sidebar').getBoundingClientRect();
+    const pageArea = document.querySelector('.internal-browser-page').getBoundingClientRect();
+    const layer = document.querySelector('.vk-toast-layer');
+    const layerBox = layer.getBoundingClientRect();
+    return {
+      pageHeight: pageArea.height,
+      availableHeight: sidebar.bottom - pageArea.top,
+      pageBottom: pageArea.bottom,
+      layerTop: layerBox.top,
+      layerHeight: layerBox.height,
+      layerMaxHeight: parseFloat(layer.style.maxHeight),
+      scrollHeight: layer.scrollHeight,
+      clientHeight: layer.clientHeight,
+      scrollTop: layer.scrollTop,
+    };
+  });
+  for (const mode of ['wide', 'overlay']) {
+    if (mode === 'overlay') {
+      await page.evaluate(() => {
+        internalBrowserWide = false;
+        document.getElementById('root').style.width = '500px';
+        syncInternalBrowserLayout();
+      });
+      await expect(page.locator('#root')).toHaveClass(/internal-browser-overlay/);
+    } else {
+      await expect(page.locator('#root')).toHaveClass(/internal-browser-wide/);
+    }
+    await expect.poll(async () => (await measure()).scrollHeight > (await measure()).clientHeight).toBe(true);
+    await expect(page.locator('.vk-toast-layer')).toHaveClass(/vk-toast-layer--scrollable/);
+    expect(await page.locator('.vk-toast-layer').evaluate(layer => getComputedStyle(layer).pointerEvents)).toBe('auto');
+    const state = await measure();
+    expect(state.pageHeight).toBeGreaterThanOrEqual(Math.min(state.availableHeight, Math.max(160, Math.ceil(state.availableHeight * 0.4))) - 1);
+    expect(state.layerHeight).toBeLessThanOrEqual(state.layerMaxHeight + 1);
+    expect(state.pageBottom).toBeLessThanOrEqual(state.layerTop - 15);
+    await page.locator('.vk-toast-layer').evaluate(layer => { layer.scrollTop = layer.scrollHeight; });
+    expect((await measure()).scrollTop).toBeGreaterThan(0);
+    await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
+  }
 });
 
 test('全面表示中にモーダルを開いても、トーストは操作でき読み上げ対象に残る', async ({ page }) => {

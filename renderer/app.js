@@ -2377,12 +2377,32 @@ const EXTERNAL_URL_TOAST_COPY_ARIA_LABEL = '開けなかったURLをコピー';
 // トーストは body 直下から動かさず（理由は上のコメント参照）、表示中だけページ領域の下端を
 // 詰めて置き場所を空ける。返すのは詰める高さ（px）。トーストの上に、右・下と同じ 16px の間隔を残す。
 function internalBrowserToastReserve(toastAtCorner) {
-  if (!toastAtCorner || !externalUrlToastLayerEl) return 0;
+  if (!externalUrlToastLayerEl) return 0;
+  // 横並びやモーダルでは通知層を画面全体の高さへ戻す。
+  if (!toastAtCorner || document.querySelector('.settings-overlay, .confirm-overlay')) {
+    externalUrlToastLayerEl.style.removeProperty('max-height');
+    externalUrlToastLayerEl.classList.remove('vk-toast-layer--scrollable');
+    return 0;
+  }
   const visible = [...externalUrlToastLayerEl.querySelectorAll('.vk-toast')].filter(toast => !toast.hidden);
-  if (!visible.length) return 0;
-  const toastTop = Math.min(...visible.map(toast => toast.getBoundingClientRect().top));
+  if (!visible.length) {
+    externalUrlToastLayerEl.style.removeProperty('max-height');
+    externalUrlToastLayerEl.classList.remove('vk-toast-layer--scrollable');
+    return 0;
+  }
+  const page = internalBrowserSidebar.querySelector('.internal-browser-page');
+  if (!page) return 0;
   const sidebarBottom = internalBrowserSidebar.getBoundingClientRect().bottom;
-  return Math.max(0, Math.ceil(sidebarBottom - toastTop) + 16);
+  const availableHeight = Math.max(0, sidebarBottom - page.getBoundingClientRect().top);
+  const minimumPageHeight = Math.min(availableHeight, Math.max(160, Math.ceil(availableHeight * 0.4)));
+  const maximumReserve = availableHeight - minimumPageHeight;
+  const layerBottom = externalUrlToastLayerEl.getBoundingClientRect().bottom;
+  // 通知層も予約高さと同じ上端に制限し、積み上がった通知は層内でスクロールさせる。
+  const maximumLayerHeight = Math.max(0, Math.floor(maximumReserve - (sidebarBottom - layerBottom) - 16));
+  externalUrlToastLayerEl.style.maxHeight = `${maximumLayerHeight}px`;
+  externalUrlToastLayerEl.classList.toggle('vk-toast-layer--scrollable', externalUrlToastLayerEl.scrollHeight > externalUrlToastLayerEl.clientHeight);
+  const toastTop = externalUrlToastLayerEl.getBoundingClientRect().top;
+  return Math.min(maximumReserve, Math.max(0, Math.ceil(sidebarBottom - toastTop) + 16));
 }
 
 function clearExternalUrlToastTimer() {

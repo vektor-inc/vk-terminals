@@ -967,21 +967,57 @@ test('狭幅の同期は左を閉じてから再計算し、手動で左を開�
   assert.equal(focused, 'terminal');
 });
 
-test('全面表示中だけ、表示中のトーストに重なる高さをページ領域から詰める', () => {
+test('右下の通知層と予約高さを同じ上限に抑え、横並びと非表示で解除する', () => {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
   const reserve = source.match(/function internalBrowserToastReserve\([\s\S]*?\n\}/)[0];
-  const toast = { hidden: false, getBoundingClientRect: () => ({ top: 700.4 }) };
+  const toast = { hidden: false };
+  let contentHeight = 45.6;
+  let overlay = false;
+  const style = {
+    maxHeight: '',
+    removeProperty(name) { if (name === 'max-height') this.maxHeight = ''; },
+  };
+  const classes = new Set();
+  const layer = {
+    style,
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
+    },
+    get scrollHeight() { return contentHeight; },
+    get clientHeight() { return Math.min(contentHeight, parseFloat(style.maxHeight) || contentHeight); },
+    querySelectorAll: () => [toast],
+    getBoundingClientRect: () => ({ bottom: 746, top: 746 - Math.min(contentHeight, parseFloat(style.maxHeight) || contentHeight) }),
+  };
   const context = vm.createContext({
-    internalBrowserSidebar: { getBoundingClientRect: () => ({ bottom: 762 }) },
-    externalUrlToastLayerEl: { querySelectorAll: () => [toast] },
+    document: { querySelector: () => overlay ? {} : null },
+    internalBrowserSidebar: {
+      getBoundingClientRect: () => ({ bottom: 762 }),
+      querySelector: () => ({ getBoundingClientRect: () => ({ top: 100 }) }),
+    },
+    externalUrlToastLayerEl: layer,
   });
   vm.runInContext(reserve, context);
-  // トースト上端からブラウザ下端までの 61.6px を切り上げ、16px の間隔を足す。
+  // 通常1件では通知上端とページの間に16pxを残す。
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 78);
-  // 横並びではトーストをブラウザの左へ逃がすため、ページ領域は詰めない。
+  assert.equal(style.maxHeight, '365px');
+  assert.equal(classes.has('vk-toast-layer--scrollable'), false);
+  // 30件相当でもページに少なくとも40%を残し、層は同じ高さでスクロールする。
+  contentHeight = 30 * 70;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 397);
+  assert.equal(style.maxHeight, '365px');
+  assert.equal(classes.has('vk-toast-layer--scrollable'), true);
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(style.maxHeight, '');
+  assert.equal(classes.has('vk-toast-layer--scrollable'), false);
+  overlay = true;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
+  assert.equal(style.maxHeight, '');
+  overlay = false;
   toast.hidden = true;
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
+  assert.equal(style.maxHeight, '');
   context.externalUrlToastLayerEl = null;
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
 });

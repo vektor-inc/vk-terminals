@@ -1484,11 +1484,12 @@ h4.settings-content-heading {
  * 見える必要がある。枠色はエラー系トーン（.boot-error と同じ #f85149）、
  * 地の配色は情報系トーン（.settings-inline-notice と同じ #161b22 / #c9d1d9）に揃える。
  *
- * .vk-toast-layer（外側・pointer-events: none）と .vk-toast（内側・pointer-events:
+ * .vk-toast-layer（外側・通常は pointer-events: none）と .vk-toast（内側・pointer-events:
  * auto）を分けているのは、document.body 直下だと確認ダイアログ（.confirm-overlay /
  * .confirm-modal）より前面に来るため。外側を pointer-events: none にして、実際に
  * 見える箱（.vk-toast）だけへ pointer-events: auto を戻すことで、トーストの表示
  * 領域以外がダイアログのクリックを吸わないようにする（安藤レビュー指摘・高）。
+ * 通知が積まれて層内スクロールが必要な間だけ、層にも操作を許す。
  *
  * 設定パネル（.settings-overlay）・閉じる確認ダイアログ（.confirm-overlay）の
  * 表示中は左下へ寄せる（植草の確定仕様・issue #326）。両者とも画面中央配置で
@@ -1509,6 +1510,8 @@ h4.settings-content-heading {
   max-height: calc(100vh - 32px);
   overflow-y: auto;
 }
+/* 高さを制限した通知層だけ、ホイールとスクロールバーで古い通知へ戻れるようにする。 */
+.vk-toast-layer.vk-toast-layer--scrollable { pointer-events: auto; }
 body:has(.settings-overlay) .vk-toast-layer,
 body:has(.confirm-overlay) .vk-toast-layer {
   right: auto;

@@ -1612,6 +1612,10 @@ body:has(.settings-overlay, .confirm-overlay) .vk-download-notice .vk-download-n
   word-break: auto-phrase;
   overflow-wrap: anywhere;
 }
+.vk-toast-message[tabindex]:focus-visible {
+  outline: var(--vktm--outline--focus-ring);
+  outline-offset: -2px;
+}
 .vk-toast-phrase { white-space: nowrap; }
 .vk-toast-button {
   margin-top: 8px;

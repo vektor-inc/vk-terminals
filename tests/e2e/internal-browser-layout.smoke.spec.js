@@ -15,7 +15,8 @@ test.beforeEach(async ({ page }) => {
     // トーストは実装と実 CSS のまま載せ、全面表示でのページ領域との関係を確かめる。
     'internalBrowserToastReserve', 'ensureExternalUrlToast', 'showExternalUrlOpenFailedToast', 'hideExternalUrlToast',
     'clearExternalUrlToastTimer', 'externalUrlToastShouldHoldOpen', 'reconsiderExternalUrlToastTimer',
-    'setExternalUrlToastMessage', 'setExternalUrlToastInteractive', 'showGenericToast',
+    'setExternalUrlToastMessage', 'syncExternalUrlToastMessageTabStop',
+    'setExternalUrlToastInteractive', 'showGenericToast',
   ].map(name => source.match(new RegExp(`function ${name}\\([^]*?\\n\\}`))[0]).join('\n');
   const focusTraps = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
   const downloadNotices = source.slice(source.indexOf('const internalBrowserDownloadNotices = new Map();'), source.indexOf('// ─── タブ（issue #644）'));
@@ -521,11 +522,15 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
       const release = focusTraps.activate(overlay.firstElementChild);
       overlay.querySelector(`.${kind}-cancel`).onclick = () => { release(); overlay.remove(); };
     }, kind);
-    const expectClear = async (modal, targets) => {
-      await expect(toast).toBeInViewport({ ratio: 1 });
+    const expectSeparated = async modal => {
       const toastBox = await toast.boundingBox();
       const modalBox = await modal.boundingBox();
-      expect(modalBox.y + modalBox.height).toBeLessThan(toastBox.y);
+      // 狭い画面では下、十分広い画面では左の余白に表示する。
+      expect(modalBox.y + modalBox.height < toastBox.y || toastBox.x + toastBox.width < modalBox.x).toBe(true);
+    };
+    const expectClear = async (modal, targets) => {
+      await expect(toast).toBeInViewport({ ratio: 1 });
+      await expectSeparated(modal);
       for (const target of [...targets, copy, close]) {
         await target.scrollIntoViewIfNeeded();
         expect(await target.evaluate(el => {
@@ -567,8 +572,7 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
     await openModal('confirm');
     await showFailure();
     await expectClear(confirm, confirmTargets);
-    const settingsBox = await settings.boundingBox();
-    expect(settingsBox.y + settingsBox.height).toBeLessThan((await toast.boundingBox()).y);
+    await expectSeparated(settings);
     await copy.click();
     await expect(toast).toHaveText(/URLをコピーしました/);
     expect(await page.evaluate(() => copiedUrl)).toBe(url);
@@ -579,9 +583,7 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
     await close.click();
 
     await page.evaluate(() => showGenericToast('長い通知メッセージです。'.repeat(200), 'default', { persistent: true }));
-    const longToastBox = await toast.boundingBox();
-    const modalBox = await settings.boundingBox();
-    expect(modalBox.y + modalBox.height).toBeLessThan(longToastBox.y);
+    await expectSeparated(settings);
     const message = toast.locator('.vk-toast-message');
     await message.hover();
     await page.mouse.wheel(0, 100);
@@ -590,6 +592,91 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
     await settings.locator('.settings-cancel').click();
     await expect(notice).toBeInViewport({ ratio: 1 });
     await notice.getByRole('button', { name: 'Finder で表示' }).click({ trial: true });
+  });
+}
+
+for (const dialogs of [['settings'], ['confirm'], ['settings', 'confirm']]) {
+  test(`${dialogs.join(' → ')} の最前面からキーボードでトーストを操作して戻れる`, async ({ page }) => {
+    const launcher = page.getByRole('button', { name: 'メニュー', exact: true });
+    await launcher.focus();
+    await page.evaluate(kinds => {
+      EXTERNAL_URL_TOAST_AUTO_DISMISS_MS = 30_000;
+      window.notifyDownload({ status: 'completed', filename: 'saved.txt', id: 1 });
+      for (const kind of kinds) {
+        const origin = document.activeElement;
+        const overlay = document.createElement('div');
+        overlay.className = `${kind}-overlay`;
+        overlay.innerHTML = `<div class="${kind}-modal" tabindex="-1">
+          <button>キャンセル</button><button>続ける</button>
+        </div>`;
+        document.body.append(overlay);
+        const modal = overlay.firstElementChild;
+        const cancel = modal.querySelector('button');
+        const release = focusTraps.activate(modal, { initialFocus: kind === 'settings' ? modal : cancel });
+        cancel.onclick = () => { release(); overlay.remove(); origin.focus(); };
+      }
+    }, dialogs);
+
+    const front = dialogs[dialogs.length - 1];
+    const modal = page.locator(`.${front}-modal`);
+    const cancel = modal.getByRole('button', { name: 'キャンセル' });
+    const proceed = modal.getByRole('button', { name: '続ける' });
+    const initial = front === 'settings' ? modal : cancel;
+    const toast = page.locator('.vk-toast:not(.vk-download-notice)');
+    const message = toast.locator('.vk-toast-message');
+    const copy = toast.getByRole('button', { name: '開けなかったURLをコピー' });
+    const close = toast.getByRole('button', { name: '閉じる' });
+    const tabTo = async (target, key = 'Tab') => {
+      await page.keyboard.press(key);
+      await expect(target).toBeFocused();
+    };
+    const url = 'https://example.com/settings';
+    await page.evaluate(url => showExternalUrlOpenFailedToast(url), url);
+    await expect(initial).toBeFocused();
+    await expect(message).not.toHaveAttribute('tabindex');
+    if (front === 'settings') await tabTo(cancel);
+    await tabTo(proceed);
+    await tabTo(copy);
+    await page.keyboard.press('Enter');
+    await expect(message).toHaveText('URLをコピーしました');
+    expect(await page.evaluate(() => copiedUrl)).toBe(url);
+    await tabTo(close);
+    await tabTo(cancel);
+    await tabTo(close, 'Shift+Tab');
+    await tabTo(copy, 'Shift+Tab');
+    await tabTo(proceed, 'Shift+Tab');
+    await tabTo(copy);
+    await tabTo(close);
+    await page.keyboard.press('Enter');
+    await expect(toast).toBeHidden();
+    await expect(initial).toBeFocused();
+    await tabTo(proceed, 'Shift+Tab');
+
+    await page.evaluate(() => showGenericToast('長い通知メッセージです。'.repeat(200), 'default', { persistent: true }));
+    await expect(message).toHaveAttribute('tabindex', '0');
+    await tabTo(message);
+    await page.keyboard.press('PageDown');
+    await expect.poll(() => message.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    await tabTo(close);
+    await tabTo(cancel);
+    await tabTo(close, 'Shift+Tab');
+    await tabTo(message, 'Shift+Tab');
+    await tabTo(proceed, 'Shift+Tab');
+    await tabTo(message);
+    // ボタン操作以外の経路で、本文にフォーカスがあるまま消える場合も戻す。
+    await page.evaluate(() => hideExternalUrlToast());
+    await expect(initial).toBeFocused();
+    await tabTo(proceed, 'Shift+Tab');
+    await tabTo(cancel);
+    await page.keyboard.press('Enter');
+    if (dialogs.length === 2) {
+      const settings = page.locator('.settings-modal');
+      await expect(settings).toBeFocused();
+      await tabTo(settings.getByRole('button', { name: 'キャンセル' }));
+      await page.keyboard.press('Enter');
+    }
+    await expect(launcher).toBeFocused();
+    await expect(page.locator('.vk-download-notice')).toBeInViewport({ ratio: 1 });
   });
 }
 

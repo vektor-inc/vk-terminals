@@ -102,7 +102,7 @@ const { getSettingsVersionLabel } = window.VKSettingsVersionLabel;
 
 // モーダル類の Escape は、最後に開いたものだけへ渡す（issue #284）。
 const escapeLayers = createEscapeLayerStack(document);
-// モーダル類の Tab は最前面のものの中だけで循環させ、背後は inert で止める（issue #282）。
+// モーダル類の Tab は最前面のモーダルと汎用トーストで循環し、背後は inert で止める。
 // これで escapeLayers が前提とする「後から開いたものが最前面」を崩す経路のうち、
 // 「確認ダイアログを開いたまま Tab で ⚙ へ抜けて設定パネルを開く」は消える。
 // ただし openSettingsModal() は settings:describe の応答を待つため、⚙ を押してから
@@ -2498,6 +2498,7 @@ function reconsiderExternalUrlToastTimer() {
 }
 
 function hideExternalUrlToast() {
+  focusTraps.restoreFocusFrom(externalUrlToastEl);
   clearExternalUrlToastTimer();
   if (externalUrlToastEl) { externalUrlToastEl.hidden = true; delete externalUrlToastEl.dataset.persistent; delete externalUrlToastEl.dataset.homeFailure; }
   externalUrlToastCopyUrl = '';
@@ -2510,10 +2511,20 @@ function hideExternalUrlToast() {
   externalUrlToastFocusWithin = false;
 }
 
+function syncExternalUrlToastMessageTabStop(message) {
+  const scrollable = message.scrollHeight > message.clientHeight
+    && getComputedStyle(message).overflowY === 'auto';
+  if (scrollable) message.tabIndex = 0;
+  else message.removeAttribute('tabindex');
+}
+
 function setExternalUrlToastMessage(text) {
   if (!externalUrlToastEl) return;
   const messageEl = externalUrlToastEl.querySelector('.vk-toast-message');
-  if (messageEl) messageEl.textContent = text;
+  if (messageEl) {
+    messageEl.textContent = text;
+    syncExternalUrlToastMessageTabStop(messageEl);
+  }
 }
 
 // document.body へ 1 度だけトースト DOM を生やす（以後は使い回す）。
@@ -2610,6 +2621,9 @@ function ensureExternalUrlToast() {
 
   externalUrlToastLayerEl = layer;
   externalUrlToastEl = toast;
+  focusTraps.setAdditionalContainer(toast);
+  // モーダルの開閉や画面サイズの変更で本文のスクロール領域が変わる。
+  new ResizeObserver(() => syncExternalUrlToastMessageTabStop(message)).observe(message);
   // 表示・本文の差し替え・消去のどれでも箱の大きさが変わる。トーストを右下に出す状態
   // （全面表示・左サイドバーを閉じた広く表示）ではその都度ページ領域を詰め直す必要があるため、
   // 経路ごとに呼ばず大きさの変化で同期する。
@@ -2658,8 +2672,8 @@ function showExternalUrlOpenFailedToast(url) {
   // のコメント参照）。
   setExternalUrlToastInteractive(toast, true);
   externalUrlToastCopyUrl = url;
-  setExternalUrlToastMessage(EXTERNAL_URL_TOAST_FAILED_MESSAGE);
   toast.hidden = false;
+  setExternalUrlToastMessage(EXTERNAL_URL_TOAST_FAILED_MESSAGE);
   reconsiderExternalUrlToastTimer();
 }
 
@@ -2674,8 +2688,10 @@ function showGenericToast(message, variant = 'default', { persistent = false } =
   delete toast.dataset.homeFailure;
   toast.classList.toggle('vk-toast--success', variant === 'success');
   const copyButton = toast.querySelector('.vk-toast-copy');
+  focusTraps.restoreFocusFrom(copyButton);
   if (copyButton) copyButton.hidden = true;
   const closeButton = toast.querySelector('.vk-toast-close');
+  if (!persistent) focusTraps.restoreFocusFrom(closeButton);
   if (closeButton) closeButton.hidden = !persistent;
   if (persistent) toast.dataset.persistent = 'true';
   else delete toast.dataset.persistent;
@@ -2683,8 +2699,8 @@ function showGenericToast(message, variant = 'default', { persistent = false } =
   // setExternalUrlToastInteractive のコメント参照。issue #385 レビュー指摘）。
   setExternalUrlToastInteractive(toast, persistent);
   externalUrlToastCopyUrl = '';
-  setExternalUrlToastMessage(message);
   toast.hidden = false;
+  setExternalUrlToastMessage(message);
   reconsiderExternalUrlToastTimer();
   return true;
 }

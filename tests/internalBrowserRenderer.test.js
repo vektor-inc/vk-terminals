@@ -702,6 +702,7 @@ test('ホーム失敗の印は別の汎用・外部URLトーストへの差し�
     externalUrlToastEl: toast, externalUrlToastCopyUrl: '',
     externalUrlToastHovered: false, externalUrlToastFocusWithin: false,
     ensureExternalUrlToast: () => toast, clearExternalUrlToastTimer() {},
+    focusTraps: { restoreFocusFrom() {} },
     reconsiderExternalUrlToastTimer() {}, setExternalUrlToastInteractive() {},
     setExternalUrlToastMessage() {}, EXTERNAL_URL_TOAST_FAILED_MESSAGE: 'URL failure',
   });

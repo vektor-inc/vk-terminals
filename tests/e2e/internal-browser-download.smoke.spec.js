@@ -41,6 +41,14 @@ test('アプリ内ブラウザのダウンロードを重複名なしで保存�
     await expect(notice).toHaveAttribute('aria-live', 'polite');
     const finder = notice.getByRole('button', { name: 'Finder で表示' });
     await expect(finder).toBeVisible();
+    const actions = notice.locator('.vk-download-notice-actions');
+    await expect(actions.locator('button')).toHaveCount(2);
+    const spacing = await actions.evaluate(group => {
+      const [first, second] = [...group.querySelectorAll('button')].map(button => button.getBoundingClientRect());
+      return { gap: second.left - first.right, sameRow: Math.abs(second.top - first.top) < 1 };
+    });
+    expect(spacing.sameRow).toBe(true);
+    expect(spacing.gap).toBeGreaterThanOrEqual(8);
     await launched.win.waitForTimeout(5200);
     await expect(finder).toBeVisible();
     await finder.focus();
@@ -100,6 +108,17 @@ test('狭い画面で長い名前と3件の進行状況を別々に表示する'
     await expect(notices.nth(1)).toContainText('second.txt のダウンロードに失敗しました。');
     await expect(notices.nth(2)).toContainText('third.txt をダウンロード中です。');
     await expect(notices.nth(0).getByRole('button', { name: 'Finder で表示' })).toBeVisible();
+    await notices.nth(0).evaluate(el => { el.style.width = '170px'; });
+    const narrowActions = await notices.nth(0).locator('.vk-download-notice-actions').evaluate(group => {
+      const box = group.parentElement.getBoundingClientRect();
+      const buttons = [...group.querySelectorAll('button')].map(button => button.getBoundingClientRect());
+      return { box: { left: box.left, right: box.right }, buttons: buttons.map(({ left, right, top, bottom }) => ({ left, right, top, bottom })) };
+    });
+    expect(narrowActions.buttons[1].top).toBeGreaterThanOrEqual(narrowActions.buttons[0].bottom);
+    for (const button of narrowActions.buttons) {
+      expect(button.left).toBeGreaterThanOrEqual(narrowActions.box.left);
+      expect(button.right).toBeLessThanOrEqual(narrowActions.box.right);
+    }
     await expect(notices.nth(1).getByRole('button', { name: 'Finder で表示' })).toBeHidden();
     const firstClose = notices.nth(0).getByRole('button', { name: '閉じる' });
     await firstClose.focus();

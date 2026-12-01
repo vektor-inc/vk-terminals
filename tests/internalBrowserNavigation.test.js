@@ -1515,6 +1515,44 @@ test('中断したダウンロードは Finder の対象にせず失敗を通知
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+for (const state of ['interrupted', 'quarantine-failed']) for (const removal of ['removed', 'ENOENT', 'EACCES']) {
+  test(`${state} の部分ファイル削除 ${removal} を通知し、遅延 done と再 open に干渉しない`, async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-done-cleanup-'));
+    const originalUnlink = fs.unlinkSync;
+    try {
+      const { browser, session, messages } = setup({ app: { getPath: () => directory },
+        quarantine: async () => { throw new Error('quarantine failed'); } });
+      const item = Object.assign(new EventEmitter(), {
+        getFilename: () => 'partial.txt', setSavePath(target) { this.savePath = target; }, cancel() {},
+      });
+      session.emit('will-download', { preventDefault() { assert.fail(); } }, item);
+      fs.writeFileSync(item.savePath, 'partial data');
+      if (removal === 'ENOENT') originalUnlink(item.savePath);
+      if (removal !== 'removed') fs.unlinkSync = target => {
+        if (target === item.savePath) throw Object.assign(new Error(removal), { code: removal });
+        return originalUnlink(target);
+      };
+      item.emit('done', {}, state === 'interrupted' ? 'interrupted' : 'completed');
+      await flushBrowserLoads();
+      const expected = { status: 'failed', filename: 'partial.txt', id: 1,
+        ...(removal === 'EACCES' ? { cleanupFailed: true } : {}) };
+      assert.deepEqual(messages.filter(entry => entry.channel === 'internal-browser:download').at(-1).state, expected);
+      assert.equal(fs.existsSync(item.savePath), removal === 'EACCES');
+      assert.equal(browser.showDownload(1), false);
+      browser.setSessionOpen(false);
+      const before = messages.length;
+      item.emit('done', {}, 'completed');
+      assert.equal(messages.length, before);
+      browser.setSessionOpen(true);
+      fs.unlinkSync = originalUnlink;
+      browser.destroy();
+    } finally { fs.unlinkSync = originalUnlink; fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+}
+
 test('追加ダウンロードは確認し、確認中と同時保存上限を超える要求を保存しない', () => {
   const fs = require('node:fs');
   const os = require('node:os');

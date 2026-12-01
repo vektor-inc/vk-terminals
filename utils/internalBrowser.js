@@ -866,6 +866,11 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   const seenDownloadItems = new WeakSet();
   const completedDownloads = new Map();
   const activeDownloads = new Map();
+  // main が予約した保存先だけを削除し、残存した部分ファイルを通知できるようにする。
+  const cleanupDownload = savePath => {
+    try { fs.unlinkSync(savePath); return true; }
+    catch (error) { return error.code === 'ENOENT'; }
+  };
   const MAX_ACTIVE_DOWNLOADS = 3;
   let automaticDownloadUsed = false;
   let confirmationOpen = false;
@@ -927,8 +932,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       if (!activeDownloads.has(item)) return;
       activeDownloads.delete(item);
       if (state !== 'completed') {
-        try { fs.unlinkSync(savePath); } catch (_) {}
-        host.sendDownloadResult({ status: 'failed', filename, id: downloadId });
+        const cleanupFailed = !cleanupDownload(savePath);
+        host.sendDownloadResult({ status: 'failed', filename, id: downloadId, ...(cleanupFailed ? { cleanupFailed } : {}) });
         return;
       }
       try {
@@ -939,8 +944,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
         if (evictedId !== null) completedDownloads.delete(evictedId);
         host.sendDownloadResult({ status: 'completed', filename, id: downloadId, evictedId });
       } catch (_) {
-        try { fs.unlinkSync(savePath); } catch (_) {}
-        host.sendDownloadResult({ status: 'failed', filename, id: downloadId });
+        const cleanupFailed = !cleanupDownload(savePath);
+        host.sendDownloadResult({ status: 'failed', filename, id: downloadId, ...(cleanupFailed ? { cleanupFailed } : {}) });
       }
     });
   };
@@ -1088,9 +1093,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     for (const [item, { savePath, filename, downloadId }] of activeDownloads) {
       activeDownloads.delete(item);
       try { item.cancel?.(); } catch (_) {}
-      try { fs.unlinkSync(savePath); } catch (error) {
-        if (error.code !== 'ENOENT') host.sendDownloadResult({ status: 'failed', filename, id: downloadId, cleanupFailed: true });
-      }
+      if (!cleanupDownload(savePath)) host.sendDownloadResult({ status: 'failed', filename, id: downloadId, cleanupFailed: true });
     }
   }
 

@@ -991,7 +991,7 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
   const message = status === 'started' ? `${filename} をダウンロード中です。`
     : status === 'completed' ? `${filename} をダウンロードしました。`
       : status === 'blocked' ? '追加のダウンロードを停止しました。再開するにはアプリ内ブラウザを閉じて開き直してください。'
-        : cleanupFailed ? `${filename || 'ファイル'} の保存を中止しましたが、部分ファイルを削除できませんでした。ダウンロードフォルダを確認してください。`
+        : cleanupFailed ? `${filename || 'ファイル'} を保存できず、部分ファイルを削除できませんでした。ダウンロードフォルダを確認してください。`
           : `${filename || 'ファイル'} のダウンロードに失敗しました。`;
   let entry = internalBrowserDownloadNotices.get(key);
   if (!entry) {
@@ -1016,7 +1016,9 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
         }
       } catch (_) { setInternalBrowserNavigationStatus('Finder で表示できませんでした。'); }
     });
-    entry.appendChild(finder);
+    const actions = document.createElement('div');
+    actions.className = 'vk-download-notice-actions';
+    actions.appendChild(finder);
     const close = document.createElement('button');
     close.className = 'vk-toast-button vk-toast-close';
     close.type = 'button';
@@ -1038,7 +1040,8 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
       internalBrowserDownloadNotices.delete(key);
       syncInternalBrowserLayout();
     });
-    entry.appendChild(close);
+    actions.appendChild(close);
+    entry.appendChild(actions);
     externalUrlToastLayerEl.appendChild(entry);
     internalBrowserDownloadNotices.set(key, entry);
   }
@@ -1049,6 +1052,7 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
   entry.querySelector('.vk-toast-close').hidden = status === 'started' || status === 'blocked';
   const finder = entry.querySelector('.vk-toast-show-download');
   finder.hidden = status !== 'completed' || !Number.isSafeInteger(id);
+  entry.querySelector('.vk-download-notice-actions').hidden = finder.hidden && entry.querySelector('.vk-toast-close').hidden;
   entry.dataset.downloadId = finder.hidden ? '' : String(id);
   syncInternalBrowserLayout();
 }

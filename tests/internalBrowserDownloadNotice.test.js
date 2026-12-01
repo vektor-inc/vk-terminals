@@ -19,7 +19,14 @@ function element() {
     focus() { activeElement = this; },
     addEventListener(name, listener) { this[`${name}Listener`] = listener; },
     click(detail = 0) { this.clickListener?.({ detail }); },
-    querySelector(selector) { return this.children.find(child => child.className?.split(' ').includes(selector.slice(1))); },
+    querySelector(selector) {
+      for (const child of this.children) {
+        if (child.className?.split(' ').includes(selector.slice(1))) return child;
+        const nested = child.querySelector(selector);
+        if (nested) return nested;
+      }
+      return undefined;
+    },
   };
 }
 
@@ -59,6 +66,10 @@ test('並行保存は別々の通知を保ち、開始から結果へ同じ箱�
   assert.equal(layer.children[0], first);
   assert.equal(first.querySelector('.vk-toast-show-download').hidden, false);
   assert.equal(first.querySelector('.vk-toast-close').hidden, false);
+  const actions = first.querySelector('.vk-download-notice-actions');
+  assert.deepEqual(actions.children.map(child => child.textContent), ['Finder で表示', '閉じる']);
+  assert.equal(actions.hidden, false);
+  assert.equal(layer.children[2].querySelector('.vk-download-notice-actions').hidden, true);
   assert.equal(first.dataset.downloadId, '1');
   assert.equal(layer.children[1].querySelector('.vk-toast-show-download').hidden, true);
   assert.equal(layer.children[2].querySelector('.vk-toast-message').textContent, 'three.txt をダウンロード中です。');
@@ -113,4 +124,16 @@ test('拒否状態は回復操作を読み上げ、閉じると進行中だけ�
   context.notify({ status: 'session-closed' });
   assert.equal(layer.children.length, 1);
   assert.equal(layer.children[0].dataset.status, 'completed');
+});
+
+test('削除できなかった部分ファイルはフォルダ確認を案内して読み上げる', () => {
+  const { context, layer } = setup();
+  context.notify({ status: 'started', filename: 'partial.txt', id: 1 });
+  context.notify({ status: 'failed', filename: 'partial.txt', id: 1, cleanupFailed: true });
+  const notice = layer.children[0];
+  assert.match(notice.querySelector('.vk-toast-message').textContent, /部分ファイルを削除できませんでした。ダウンロードフォルダを確認してください/);
+  assert.equal(notice.role, 'status');
+  assert.equal(notice['aria-live'], 'polite');
+  assert.equal(notice.querySelector('.vk-download-notice-actions').hidden, false);
+  assert.equal(notice.querySelector('.vk-toast-show-download').hidden, true);
 });

@@ -1557,6 +1557,9 @@ body:has(.confirm-overlay) .vk-toast-layer {
 /* ダウンロード通知は保存ごとに残し、閉じる操作まで Finder ボタンを保持する。 */
 .vk-download-notice { margin-top: 8px; }
 .vk-download-notice:first-child { margin-top: 0; }
+.vk-download-notice-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin-top: 8px; }
+.vk-download-notice-actions[hidden] { display: none; }
+.vk-download-notice-actions .vk-toast-button { margin-top: 0; min-width: 0; max-width: 100%; }
 /* overflow-wrap: anywhere（レビュー指摘・MEDIUM-3）: 上の .vk-toast の overflow: hidden
  * コメント参照。text-overflow: ellipsis は使わない。末尾を省略すると「先頭の
  * github.com. だけ見える」という、まさに防ぎたい状態を作ってしまうため

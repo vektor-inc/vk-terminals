@@ -62,7 +62,7 @@ AI 本体の見張り（`utils/agentLifecycle.js`）が止まると、`agentComm
 - ps の失敗が連続 `PS_FAILURE_LIMIT` 回（20 回）に満たない間。失敗中は前回の状態を保ち、成功すると失敗回数を 0 に戻す。20 回は 100ms 間隔の確認でおよそ 2 秒（ps が 2 秒でタイムアウトする場合は最大 40 秒）にあたり、負荷や一時的な起動失敗では止まらず、取得できない状態が続くときだけ止まる値。
 - 子孫（AI 本体のグループ以外）の PID が再利用された（起動時刻が一致しない）とき。その PID だけを追跡から外す。
 - 子孫のプロセスグループ値が異常（0 以下・シェルと同じグループ）なとき。その PID だけを追跡から外す。
-- 追跡中の子孫グループに、追跡対象外のプロセスだけが残ったとき。そのグループを追跡から外す。
+- 子孫グループの追跡対象がすべて消え、同じグループ ID に別のプロセスだけが残ったとき。空になった子孫グループは通常の掃除で追跡から外れる（防御用に、同じ場面の最終確認でも止めずに外す）。
 
 止める（従来どおり）:
 
@@ -73,7 +73,7 @@ AI 本体の見張り（`utils/agentLifecycle.js`）が止まると、`agentComm
 - AI 本体が終了し、完了の合図を受けたとき（state は exited。vk-orchestrator は `agentCommandState` の exited で終了を判断する）。
 - 後継の取得待ちが時間切れになったとき。
 
-見張りを止めたときは、`[vk-terminals] agent lifecycle watch stopped: pane <ID> reason=<理由>` を 1 行ログに出す。理由は ps-failed-consecutively / ai-process-start-time-mismatch / ai-process-group-invalid / ai-group-taken-by-unknown-process / unknown-descendants-after-completion / shell-gone-or-replaced / no-tracked-groups / exited など。プロセスの中身やコマンド引数は出さない。
+見張りを異常で止めたときは、`[vk-terminals] agent lifecycle watch stopped: pane <ID> reason=<理由>` を 1 行ログ（警告）に出す。AI 本体の正常な終了（`exited`）ではログを出さない。理由は ps-failed-consecutively / ai-process-start-time-mismatch / ai-process-group-invalid / ai-group-taken-by-unknown-process / unknown-descendants-after-completion / shell-gone-or-replaced / no-tracked-groups / acquisition-timeout-or-hook-failed。プロセスの中身やコマンド引数は出さない。
 
 ## 制約と採らなかった案
 

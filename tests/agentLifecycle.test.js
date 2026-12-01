@@ -124,7 +124,7 @@ test('psが連続して失敗したときだけ見張りを止め、理由を1�
   for (let i = 0; i < PS_FAILURE_LIMIT; i += 1) await f.tick();
   assert.equal(f.store.get('pane', 1), null);
   assert.equal(f.logs.length, 1);
-  assert.match(f.logs[0], /reason=ps-failed-consecutively/);
+  assert.match(f.logs[0], /pane pane reason=ps-failed-consecutively/);
   await f.store.close();
 });
 
@@ -139,8 +139,17 @@ test('ストアでも子孫のPID再利用ではrunningが続き、AI本体が�
   f.setProcesses(table(row(10, 1, 10, 10)));
   await f.tick();
   assert.equal(f.store.get('pane', 1), 'exited');
-  assert.equal(f.logs.length, 1);
-  assert.match(f.logs[0], /reason=exited/);
+  // 正常終了は警告ログに出さない。
+  assert.deepEqual(f.logs, []);
+  await f.store.close();
+});
+
+test('取得待ちが時間切れで止まったときはペインIDと理由をログに残す（#1136）', async () => {
+  const f = lifecycleFixture(table(row(10, 1, 10, 10)));
+  const prepared = await f.store.prepare('pane', 1, f.store.initialize('pane', 1), 10, 'claude', '/bin/zsh');
+  assert.equal(prepared.status, 'ready');
+  await f.tick();
+  assert.deepEqual(f.logs, ['agent lifecycle watch stopped: pane pane reason=acquisition-timeout-or-hook-failed']);
   await f.store.close();
 });
 

@@ -200,6 +200,7 @@ function inspectLifecycle(snapshot, processes) {
     if (members.length === 0) continue;
     // 既知 identity が全消失した古い PGID に別プロセスだけが残る場合は再利用等を判別できない。
     if (!members.some((process) => aliveKnown.has(process.pid))) {
+      // 防御用: 空になった子孫グループは上の既存の掃除で外れるため通常は通らない。
       // 子孫グループなら追跡から外すだけにし、AI 本体のグループなら従来どおり止める。
       if (descendantGroupPgids.has(pgid)) {
         trackedGroups.delete(pgid);
@@ -311,17 +312,18 @@ function createAgentLifecycleStore(options = {}) {
       entry.acquisitionTimer = null;
     } else if (entry.trackedGroups.size > 0 && !result.hasAliveGroup && !entry.completionReceived && !entry.acquisitionTimer) {
       // group 間の builtin 処理を許容しつつ、後継を確認できない状態は有限時間で null に倒す。
-      entry.acquisitionTimer = setTimer(() => finishAcquisition(entry), acquisitionTimeoutMs);
+      entry.acquisitionTimer = setTimer(() => finishAcquisition(id, entry), acquisitionTimeoutMs);
     }
     entry.polling = false;
     if (result.state === 'exited') settleExitWaiter(entry, true);
     if (result.terminal) {
-      log(`agent lifecycle watch stopped: pane ${id} reason=${result.reason || (result.state === 'exited' ? 'exited' : 'tracking-ended')}`);
+      // 正常な終了（exited）は警告にせず、異常な停止だけを残す。terminal の異常停止は必ず reason を持つ。
+      if (result.state !== 'exited') log(`agent lifecycle watch stopped: pane ${id} reason=${result.reason}`);
       stop(entry);
     } else schedule(id, entry);
   };
-  const finishAcquisition = (entry) => {
-    log('agent lifecycle watch stopped: reason=acquisition-timeout-or-hook-failed');
+  const finishAcquisition = (id, entry) => {
+    log(`agent lifecycle watch stopped: pane ${id} reason=acquisition-timeout-or-hook-failed`);
     entry.state = null;
     stop(entry);
   };
@@ -356,7 +358,7 @@ function createAgentLifecycleStore(options = {}) {
       }
       entry.marker = crypto.randomBytes(24).toString('hex');
       const ready = new Promise((resolve) => { entry.readyResolve = resolve; });
-      entry.readyTimer = setTimer(() => finishAcquisition(entry), acquisitionTimeoutMs);
+      entry.readyTimer = setTimer(() => finishAcquisition(id, entry), acquisitionTimeoutMs);
       const setupCommand = buildPromptHookCommand(entry.marker, shellPath);
       const cleanupCommand = pathBasename(shellPath) === 'bash'
         ? `type vk_agent_cleanup_${entry.marker} >/dev/null 2>&1 && vk_agent_cleanup_${entry.marker}`
@@ -381,7 +383,7 @@ function createAgentLifecycleStore(options = {}) {
       }
       entry.activated = true;
       entry.acquisitionOpen = true;
-      entry.acquisitionTimer = setTimer(() => finishAcquisition(entry), acquisitionTimeoutMs);
+      entry.acquisitionTimer = setTimer(() => finishAcquisition(id, entry), acquisitionTimeoutMs);
       schedule(id, entry);
       return true;
     },
@@ -477,7 +479,7 @@ function createAgentLifecycleStore(options = {}) {
         if (entry.readyTimer) clearTimer(entry.readyTimer);
         entry.readyTimer = null;
         if (!ok) {
-          finishAcquisition(entry);
+          finishAcquisition(String(termId), entry);
         }
       }
       if (visible.includes(marker)) {

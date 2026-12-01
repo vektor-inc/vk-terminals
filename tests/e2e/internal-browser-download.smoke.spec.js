@@ -166,8 +166,8 @@ test('ブラウザを閉じた状態で実際の設定モーダルを開くと�
   } finally { await closeApp(launched); }
 });
 
-async function expectModalClearOfNotices(layer, ...targets) {
-  const toast = await layer.boundingBox();
+async function expectModalClearOfNotices(notices, ...targets) {
+  const toast = await notices.boundingBox();
   for (const target of targets) {
     await target.scrollIntoViewIfNeeded();
     const box = await target.boundingBox();
@@ -182,6 +182,59 @@ async function expectModalClearOfNotices(layer, ...targets) {
     }), target.toString()).toBe(true);
   }
 }
+
+test('600×400でも多数のダウンロード通知が設定内リンクの失敗トーストを押し出さない', async () => {
+  const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-generic-toast-',
+    config: { openInitialPane: false } });
+  const { app, win } = launched;
+  try {
+    await win.setViewportSize({ width: 600, height: 400 });
+    expect(await win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, 400]);
+    await app.evaluate(({ BrowserWindow, shell, clipboard }) => {
+      shell.openExternal = async () => { throw new Error('stubbed shell.openExternal failure'); };
+      clipboard.writeText = url => { globalThis.__copiedSettingsUrl = url; };
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      for (let id = 1; id <= 10; id++) {
+        contents.send('internal-browser:download', { status: 'completed', id, filename: `file-${id}.txt` });
+      }
+    });
+    const layer = win.locator('.vk-toast-layer');
+    await expect(layer.locator('.vk-download-notice')).toHaveCount(10);
+    await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+
+    await win.locator('#settings-btn').click();
+    const settings = win.locator('.settings-modal');
+    await settings.locator('#settings-tab-1').click();
+    const link = settings.locator('#settings-panel-1 .settings-content-link').first();
+    const url = await link.getAttribute('data-external-url');
+    expect(url).toMatch(/^https?:\/\//);
+    await link.click();
+
+    const toast = layer.locator('.vk-toast:not(.vk-download-notice)');
+    const message = toast.locator('.vk-toast-message');
+    await expect(message).toHaveText('ブラウザを開けませんでした');
+    await expect(toast).toBeInViewport({ ratio: 0.99 });
+    expect(await toast.evaluate(el => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    })).toBe(true);
+    expect(await toast.evaluate(el => {
+      const layer = el.parentElement;
+      return layer.scrollHeight === layer.clientHeight
+        && layer.getBoundingClientRect().height === el.getBoundingClientRect().height;
+    })).toBe(true);
+
+    await toast.getByRole('button', { name: '開けなかったURLをコピー' }).click();
+    await expect(message).toHaveText('URLをコピーしました');
+    expect(await app.evaluate(() => globalThis.__copiedSettingsUrl)).toBe(url);
+
+    await settings.locator('#settings-tab-0').click();
+    const cancel = settings.getByRole('button', { name: 'キャンセル' });
+    await expectModalClearOfNotices(toast, cancel, settings.getByRole('button', { name: '保存', exact: true }));
+    await cancel.click();
+    await expect(settings).toHaveCount(0);
+  } finally { await closeApp(launched); }
+});
 
 test('600×400では設定と確認を通知から保護し、最後のモーダルを閉じると最新通知を操作できる', async () => {
   const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-compact-modal-',
@@ -246,13 +299,25 @@ test('600×400では設定と確認を通知から保護し、最後のモーダ
         - paragraph: latest.txt をダウンロードしました。
     `);
     await expect(latest).not.toBeInViewport();
-    await expect(latest.locator('.vk-toast-show-download')).toBeHidden();
+    const finder = latest.locator('.vk-toast-show-download');
+    await expect(finder).toBeHidden();
+    expect(await finder.evaluate(button => {
+      button.focus();
+      return button === document.activeElement;
+    })).toBe(false);
     await expectModalClearOfNotices(layer, ...confirmTargets);
 
     await confirmCancel.click();
     await expect(confirm).toHaveCount(0);
     await expect(settings).toBeVisible();
     await expect(latest).not.toBeInViewport();
+    for (const [width, height, clipPath] of [
+      [640, 480, 'inset(50%)'], [641, 480, 'none'], [640, 481, 'none'],
+    ]) {
+      await win.setViewportSize({ width, height });
+      await expect(latest).toHaveCSS('clip-path', clipPath);
+    }
+    await win.setViewportSize({ width: 600, height: 400 });
     await expectModalClearOfNotices(layer, ...settingsTargets);
     await settingsCancel.click();
     await expect(settings).toHaveCount(0);

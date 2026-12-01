@@ -1511,15 +1511,22 @@ body:has(.confirm-overlay) .vk-toast-layer {
   left: 16px;
 }
 @media (max-width: 640px) and (max-height: 480px) {
-  /* 最後のモーダルが閉じるまで描画をクリップし、aria-live の本文を読み上げ対象に残す。 */
-  body:has(.settings-overlay, .confirm-overlay) .vk-toast-layer {
+  /* ダウンロード通知を通常フローから外し、通知層の上端の外へ置く。
+   * 描画はクリップしても aria-live の本文は読み上げ対象に残す。 */
+  body:has(.settings-overlay, .confirm-overlay) .vk-download-notice {
+    position: absolute;
+    bottom: 100%;
+    left: 0;
     width: 1px;
     height: 1px;
-    overflow: hidden;
+    margin: 0;
+    padding: 0;
+    border: 0;
     clip-path: inset(50%);
+    pointer-events: none;
   }
   /* 画面に出ない通知ボタンへのフォーカスも防ぐ。 */
-  body:has(.settings-overlay, .confirm-overlay) .vk-toast-layer .vk-toast-button {
+  body:has(.settings-overlay, .confirm-overlay) .vk-download-notice .vk-toast-button {
     visibility: hidden;
   }
 }

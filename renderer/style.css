@@ -1491,8 +1491,8 @@ h4.settings-content-heading {
  * 領域以外がダイアログのクリックを吸わないようにする（安藤レビュー指摘・高）。
  * 通知が積まれて層内スクロールが必要な間だけ、層にも操作を許す。
  *
- * 設定・確認モーダルの表示中は、右下の操作ボタンを避けて左下へ寄せる（issue #326）。
- * 最小サイズ（600×400）付近では、左下でも通知の列がモーダルの内容に重なる。 */
+ * 設定・確認モーダルの表示中は、右下の操作ボタンを避けて汎用トーストを
+ * 左下へ寄せる（issue #326）。ダウンロード通知は読み上げ用の本文を残す。 */
 .vk-toast-layer {
   position: fixed;
   bottom: 16px;
@@ -1510,25 +1510,23 @@ body:has(.confirm-overlay) .vk-toast-layer {
   right: auto;
   left: 16px;
 }
-@media (max-width: 640px) and (max-height: 480px) {
-  /* ダウンロード通知を通常フローから外し、通知層の上端の外へ置く。
-   * 描画はクリップしても aria-live の本文は読み上げ対象に残す。 */
-  body:has(.settings-overlay, .confirm-overlay) .vk-download-notice {
-    position: absolute;
-    bottom: 100%;
-    left: 0;
-    width: 1px;
-    height: 1px;
-    margin: 0;
-    padding: 0;
-    border: 0;
-    clip-path: inset(50%);
-    pointer-events: none;
-  }
-  /* 画面に出ない通知ボタンへのフォーカスも防ぐ。 */
-  body:has(.settings-overlay, .confirm-overlay) .vk-download-notice .vk-toast-button {
-    visibility: hidden;
-  }
+/* ダウンロード通知を通常フローから外し、通知層の上端の外へ置く。
+ * 描画はクリップしても aria-live の本文は読み上げ対象に残す。 */
+body:has(.settings-overlay, .confirm-overlay) .vk-download-notice {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+/* 画面に出ない通知操作を Tab とアクセシビリティツリーから外す。 */
+body:has(.settings-overlay, .confirm-overlay) .vk-download-notice .vk-download-notice-actions {
+  display: none;
 }
 /* overflow: hidden（レビュー指摘・MEDIUM-3）: このトーストは issue #385 でホスト名を
  * 含む「◯◯ を開きました」文言も表示するようになった。ホストは DNS 上分割不能な

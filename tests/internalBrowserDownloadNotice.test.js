@@ -297,3 +297,16 @@ test('最新通知だけを見せ、古い通知の操作中はスクロール�
   context.notify({ status: 'failed', filename: 'bad.txt' });
   assert.equal(layer.children[2].scrolls, 1);
 });
+
+test('モーダル中の最新更新を保持し、取り除かれたら残った通知へ戻す', () => {
+  const { context, layer } = setup();
+  activeElement = null;
+  context.document.querySelector = () => ({});
+  context.notify({ status: 'started', filename: 'one.txt', id: 1 });
+  context.notify({ status: 'completed', filename: 'two.txt', id: 2 });
+  context.notify({ status: 'completed', filename: 'one.txt', id: 1 });
+  assert.deepEqual(layer.children.map(notice => notice.scrolls), [0, 0]);
+  assert.equal(vm.runInNewContext('latestInternalBrowserDownloadKey', context), 'download-1');
+  layer.children[0].querySelector('.vk-toast-close').click(1);
+  assert.equal(vm.runInNewContext('latestInternalBrowserDownloadKey', context), 'download-2');
+});

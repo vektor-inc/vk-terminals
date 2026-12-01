@@ -136,7 +136,7 @@ test('ブラウザを閉じた状態で実際の設定モーダルを開くと�
     config: { openInitialPane: false } });
   const { app, win } = launched;
   try {
-    await win.setViewportSize({ width: 800, height: 650 });
+    await win.setViewportSize({ width: 1280, height: 800 });
     await expect(win.locator('#internal-browser-sidebar')).toBeHidden();
     await app.evaluate(({ BrowserWindow }) => {
       const contents = BrowserWindow.getAllWindows()[0].webContents;
@@ -150,19 +150,28 @@ test('ブラウザを閉じた状態で実際の設定モーダルを開くと�
     await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
     const maxHeight = await getMaxHeight();
     expect(maxHeight).toMatch(/^[1-9]\d*px$/);
+    const latest = layer.locator('.vk-download-notice').last();
+    await expect(latest).toBeInViewport({ ratio: 0.99 });
 
     await win.locator('#settings-btn').click();
     const settings = win.locator('.settings-overlay > .settings-modal');
     await expect(settings).toBeVisible();
     await expect.poll(getMaxHeight).toBe('');
     await expect(layer).not.toHaveClass(/vk-toast-layer--scrollable/);
-    expect((await layer.boundingBox()).x).toBe(16);
-    await win.locator('.vk-download-notice').last().getByRole('button', { name: 'Finder で表示' }).click({ trial: true });
+    await expect(latest).not.toBeInViewport();
+    await win.evaluate(() => showExternalUrlOpenFailedToast('https://example.com/'));
+    const toast = layer.locator('.vk-toast:not(.vk-download-notice)');
+    await expect(toast).toBeInViewport({ ratio: 0.99 });
+    expect((await toast.boundingBox()).x).toBe(16);
+    await toast.getByRole('button', { name: '開けなかったURLをコピー' }).click({ trial: true });
+    await win.evaluate(() => hideExternalUrlToast());
 
     await win.keyboard.press('Escape');
     await expect(settings).toHaveCount(0);
     await expect.poll(getMaxHeight).toBe(maxHeight);
     await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+    await expect(latest).toBeInViewport({ ratio: 0.99 });
+    await latest.getByRole('button', { name: 'Finder で表示' }).click({ trial: true });
   } finally { await closeApp(launched); }
 });
 
@@ -236,94 +245,145 @@ test('600×400でも多数のダウンロード通知が設定内リンクの失
   } finally { await closeApp(launched); }
 });
 
-test('600×400では設定と確認を通知から保護し、最後のモーダルを閉じると最新通知を操作できる', async () => {
-  const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-compact-modal-',
-    config: { openInitialPane: false } });
-  const { app, win } = launched;
-  try {
-    await win.setViewportSize({ width: 600, height: 400 });
-    expect(await win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, 400]);
-    const layer = win.locator('.vk-toast-layer');
-    const notices = layer.locator('.vk-download-notice');
-    await app.evaluate(({ BrowserWindow }) => {
-      const contents = BrowserWindow.getAllWindows()[0].webContents;
-      for (let id = 1; id <= 10; id++) {
-        contents.send('internal-browser:download', { status: 'completed', id, filename: `file-${id}.txt` });
-      }
-    });
-    await expect(notices).toHaveCount(10);
-    await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+async function expectDownloadNoticesSuppressed(layer, count) {
+  const notices = layer.locator('.vk-download-notice');
+  await expect(notices).toHaveCount(count);
+  await expect(layer).not.toHaveClass(/vk-toast-layer--scrollable/);
+  await expect(layer).toHaveCSS('pointer-events', 'none');
+  expect(await notices.evaluateAll(entries => entries.every(entry => {
+    const style = getComputedStyle(entry);
+    const { width, height } = entry.getBoundingClientRect();
+    return style.position === 'absolute' && style.clipPath !== 'none'
+      && style.pointerEvents === 'none' && width === 1 && height === 1;
+  }))).toBe(true);
+  await expect(layer.getByRole('button', { name: 'Finder で表示' })).toHaveCount(0);
+  await expect(layer.getByRole('button', { name: '閉じる', exact: true })).toHaveCount(0);
+  expect(await layer.evaluate(el => el.clientHeight === 0 && el.scrollHeight === 0)).toBe(true);
+}
 
-    const settings = win.locator('.settings-modal');
-    const settingsCancel = settings.getByRole('button', { name: 'キャンセル' });
-    const settingsTargets = [
-      settings.locator('#settings-modal-title'),
-      settings.locator('.settings-save-hint'),
-      settings.locator('#set-field-0'),
-      settingsCancel,
-      settings.getByRole('button', { name: '保存', exact: true }),
-    ];
-    const confirm = win.getByRole('alertdialog', { name: 'アクセストークンの再発行確認' });
-    const confirmCancel = confirm.getByRole('button', { name: 'キャンセル' });
-    const confirmTargets = [
-      confirm.locator('.confirm-message'),
-      confirmCancel,
-      confirm.getByRole('button', { name: '再発行する' }),
-    ];
-
-    await win.evaluate(() => openReissueTokenConfirmDialog(() => {}));
-    await expect(confirm).toBeVisible();
-    await expectModalClearOfNotices(layer, ...confirmTargets);
-    await confirmCancel.click();
-    await expect(confirm).toHaveCount(0);
-
-    await win.locator('#settings-btn').click();
-    await expect(settings).toBeVisible();
-    await expectModalClearOfNotices(layer, ...settingsTargets);
-    await win.evaluate(() => openReissueTokenConfirmDialog(() => {}));
-    await expect(confirm).toBeVisible();
-    await expectModalClearOfNotices(layer, ...confirmTargets);
-
-    const notifyLatest = status => app.evaluate(({ BrowserWindow }, downloadStatus) => {
-      BrowserWindow.getAllWindows()[0].webContents.send('internal-browser:download', {
-        status: downloadStatus, id: 11, filename: 'latest.txt',
-      });
-    }, status);
-    const latest = notices.filter({ hasText: 'latest.txt' });
-    await notifyLatest('started');
-    await expect(latest).toContainText('latest.txt をダウンロード中です。');
-    await notifyLatest('completed');
-    await expect(latest).toHaveAttribute('aria-live', 'polite');
-    await expect(latest).toMatchAriaSnapshot(`
-      - status:
-        - paragraph: latest.txt をダウンロードしました。
-    `);
-    await expect(latest).not.toBeInViewport();
-    const finder = latest.locator('.vk-toast-show-download');
-    await expect(finder).toBeHidden();
-    expect(await finder.evaluate(button => {
-      button.focus();
-      return button === document.activeElement;
-    })).toBe(false);
-    await expectModalClearOfNotices(layer, ...confirmTargets);
-
-    await confirmCancel.click();
-    await expect(confirm).toHaveCount(0);
-    await expect(settings).toBeVisible();
-    await expect(latest).not.toBeInViewport();
-    for (const [width, height, clipPath] of [
-      [640, 480, 'inset(50%)'], [641, 480, 'none'], [640, 481, 'none'],
-    ]) {
+for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [1280, 800]]) {
+  test(`${width}×${height} で設定・確認の表示中はダウンロード通知だけを抑制し、閉じると復帰する`, async () => {
+    const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-modal-',
+      config: { openInitialPane: false } });
+    const { app, win } = launched;
+    try {
       await win.setViewportSize({ width, height });
-      await expect(latest).toHaveCSS('clip-path', clipPath);
-    }
-    await win.setViewportSize({ width: 600, height: 400 });
-    await expectModalClearOfNotices(layer, ...settingsTargets);
-    await settingsCancel.click();
-    await expect(settings).toHaveCount(0);
-    await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
-    await expect(latest).toBeInViewport({ ratio: 0.99 });
-    await latest.getByRole('button', { name: '閉じる' }).click();
-    await expect(latest).toHaveCount(0);
-  } finally { await closeApp(launched); }
-});
+      expect(await win.evaluate(() => [innerWidth, innerHeight])).toEqual([width, height]);
+      const layer = win.locator('.vk-toast-layer');
+      const notices = layer.locator('.vk-download-notice');
+      const toast = layer.locator('.vk-toast:not(.vk-download-notice)');
+      const copy = toast.getByRole('button', { name: '開けなかったURLをコピー' });
+      const url = 'https://example.com/';
+      await app.evaluate(({ BrowserWindow, clipboard }) => {
+        clipboard.writeText = text => { globalThis.__copiedToastUrl = text; };
+        const contents = BrowserWindow.getAllWindows()[0].webContents;
+        for (let id = 1; id <= 10; id++) {
+          contents.send('internal-browser:download', { status: 'completed', id, filename: `file-${id}.txt` });
+        }
+      });
+      await expect(notices).toHaveCount(10);
+      const tenth = notices.last();
+      await expect(tenth).toBeInViewport({ ratio: 0.99 });
+      await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+
+      const settings = win.locator('.settings-modal');
+      const settingsCancel = settings.getByRole('button', { name: 'キャンセル' });
+      const settingsTargets = [
+        settings.locator('#settings-modal-title'),
+        settings.locator('.settings-save-hint'),
+        settings.locator('#set-field-0'),
+        settingsCancel,
+        settings.getByRole('button', { name: '保存', exact: true }),
+      ];
+      const confirm = win.getByRole('alertdialog', { name: 'アクセストークンの再発行確認' });
+      const confirmCancel = confirm.getByRole('button', { name: 'キャンセル' });
+      const confirmTargets = [
+        confirm.locator('.confirm-message'),
+        confirmCancel,
+        confirm.getByRole('button', { name: '再発行する' }),
+      ];
+
+      const openConfirm = () => win.evaluate(() => openReissueTokenConfirmDialog(() => {}));
+      const expectModalAndToast = async (modal, cancel, targets) => {
+        await expect(modal).toBeVisible();
+        await expectDownloadNoticesSuppressed(layer, 10);
+        await expectModalClearOfNotices(layer, ...targets);
+        await expect(tenth).toHaveAttribute('aria-live', 'polite');
+        await expect(tenth).toMatchAriaSnapshot(`
+          - status:
+            - paragraph: file-10.txt をダウンロードしました。
+        `);
+
+        await cancel.focus();
+        expect(await notices.locator('.vk-toast-button').evaluateAll(buttons => buttons.every(button => {
+          button.focus();
+          return button !== document.activeElement;
+        }))).toBe(true);
+        for (const key of ['Tab', 'Shift+Tab']) {
+          await win.keyboard.press(key);
+          expect(await modal.evaluate(el => el !== document.activeElement && el.contains(document.activeElement))).toBe(true);
+        }
+
+        await win.evaluate(externalUrl => showExternalUrlOpenFailedToast(externalUrl), url);
+        await expect(toast).toBeInViewport({ ratio: 0.99 });
+        expect(await toast.evaluate(el => {
+          const layer = el.parentElement;
+          return layer.scrollHeight === layer.clientHeight
+            && layer.getBoundingClientRect().height === el.getBoundingClientRect().height;
+        })).toBe(true);
+        await expectModalClearOfNotices(toast, cancel, targets.at(-1));
+        await copy.click();
+        await expect(toast.locator('.vk-toast-message')).toHaveText('URLをコピーしました');
+        expect(await app.evaluate(() => globalThis.__copiedToastUrl)).toBe(url);
+        await win.evaluate(() => hideExternalUrlToast());
+      };
+
+      await openConfirm();
+      await expectModalAndToast(confirm, confirmCancel, confirmTargets);
+      await confirmCancel.click();
+      await expect(confirm).toHaveCount(0);
+      await expect(tenth).toBeInViewport({ ratio: 0.99 });
+
+      await win.locator('#settings-btn').click();
+      await expectModalAndToast(settings, settingsCancel, settingsTargets);
+      await openConfirm();
+      await expectModalAndToast(confirm, confirmCancel, confirmTargets);
+
+      const notifyLatest = status => app.evaluate(({ BrowserWindow }, downloadStatus) => {
+        BrowserWindow.getAllWindows()[0].webContents.send('internal-browser:download', {
+          status: downloadStatus, id: 11, filename: 'latest.txt',
+        });
+      }, status);
+      const latest = notices.filter({ hasText: 'latest.txt' });
+      await notifyLatest('started');
+      await expect(latest).toMatchAriaSnapshot(`
+        - status:
+          - paragraph: latest.txt をダウンロード中です。
+      `);
+      await notifyLatest('completed');
+      await expect(latest).toHaveAttribute('aria-live', 'polite');
+      await expect(latest).toMatchAriaSnapshot(`
+        - status:
+          - paragraph: latest.txt をダウンロードしました。
+      `);
+
+      await confirmCancel.click();
+      await expect(confirm).toHaveCount(0);
+      await expect(settings).toBeVisible();
+      await expectDownloadNoticesSuppressed(layer, 11);
+      await expectModalClearOfNotices(layer, ...settingsTargets);
+      await settingsCancel.click();
+      await expect(settings).toHaveCount(0);
+      await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+      await expect(latest).toBeInViewport({ ratio: 0.99 });
+      const finder = latest.getByRole('button', { name: 'Finder で表示' });
+      const close = latest.getByRole('button', { name: '閉じる' });
+      await finder.click({ trial: true });
+      await finder.focus();
+      await win.keyboard.press('Tab');
+      await expect(close).toBeFocused();
+      await close.click();
+      await expect(latest).toHaveCount(0);
+    } finally { await closeApp(launched); }
+  });
+}

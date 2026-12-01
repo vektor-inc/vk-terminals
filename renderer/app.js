@@ -115,11 +115,9 @@ const focusTraps = createFocusTrapStack(document, count => {
   // 開閉後の DOM に合わせて、ブラウザを閉じている場合も通知層の制限を更新する。
   requestAnimationFrame(() => {
     syncInternalBrowserLayout();
-    if (count !== 0 || !pendingModalDownloadReveal || document.querySelector('.settings-overlay, .confirm-overlay')) return;
-    // 通知層を元の高さに戻したあと、モーダル中に更新された通知を見える位置へ戻す。
-    const { key, entry } = pendingModalDownloadReveal;
-    pendingModalDownloadReveal = null;
-    revealInternalBrowserDownloadNotice(key, entry);
+    if (count !== 0 || document.querySelector('.settings-overlay, .confirm-overlay')) return;
+    // モーダル中は通知層のスクロール位置が失われるため、最後に更新された通知へ戻す。
+    internalBrowserDownloadNotices.get(latestInternalBrowserDownloadKey)?.scrollIntoView({ block: 'nearest' });
   });
 });
 
@@ -973,7 +971,7 @@ VKIpc.on('internal-browser:state', state => {
   syncInternalBrowserLayout();
 });
 const internalBrowserDownloadNotices = new Map();
-let pendingModalDownloadReveal = null;
+let latestInternalBrowserDownloadKey;
 const INTERNAL_BROWSER_RESULT_NOTICE_LIMIT = 30;
 function removeInternalBrowserDownloadNotice(key, { restoreFocus = true } = {}) {
   const entry = internalBrowserDownloadNotices.get(key);
@@ -982,6 +980,9 @@ function removeInternalBrowserDownloadNotice(key, { restoreFocus = true } = {}) 
   if (entry.dataset.status === 'completed') VKIpc.invoke('internal-browser:release-download', Number(entry.dataset.downloadId)).catch(() => {});
   entry.remove();
   internalBrowserDownloadNotices.delete(key);
+  if (key === latestInternalBrowserDownloadKey) {
+    latestInternalBrowserDownloadKey = [...internalBrowserDownloadNotices.keys()].at(-1);
+  }
 }
 function trimInternalBrowserDownloadNotices() {
   const results = [...internalBrowserDownloadNotices].filter(([, entry]) => entry.dataset.status === 'completed' || entry.dataset.status === 'failed');
@@ -995,6 +996,7 @@ function trimInternalBrowserDownloadNotices() {
 function revealInternalBrowserDownloadNotice(key, entry) {
   requestAnimationFrame(() => {
     if (internalBrowserDownloadNotices.get(key) !== entry || !entry.isConnected) return;
+    if (document.querySelector('.settings-overlay, .confirm-overlay')) return;
     if (externalUrlToastLayerEl.contains(document.activeElement)) return;
     entry.scrollIntoView({ block: 'nearest' });
   });
@@ -1106,7 +1108,7 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
   trimInternalBrowserDownloadNotices();
   syncInternalBrowserLayout();
   if (internalBrowserDownloadNotices.get(key) === entry) {
-    pendingModalDownloadReveal = document.querySelector('.settings-overlay, .confirm-overlay') ? { key, entry } : null;
+    latestInternalBrowserDownloadKey = key;
     revealInternalBrowserDownloadNotice(key, entry);
   }
 }

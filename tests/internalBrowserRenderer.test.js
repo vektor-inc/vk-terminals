@@ -1005,7 +1005,8 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
       querySelector: () => ({ getBoundingClientRect: () => ({ top: 762 - availableHeight }) }),
     },
     externalUrlToastLayerEl: layer,
-    pendingModalDownloadReveal: null,
+    internalBrowserDownloadNotices: new Map(),
+    latestInternalBrowserDownloadKey: undefined,
     createFocusTrapStack(_document, onCountChange) { return { change: onCountChange }; },
     cancelLayoutTransition() {},
     VKIpc: { send() {} },
@@ -1078,13 +1079,15 @@ test('モーダルの開閉はブラウザの開閉状態にかかわらず次�
   const frames = [];
   const sent = [];
   const layout = [];
+  const notices = new Map();
+  let modalOpen = false;
   const context = {
-    document: { querySelector: () => null }, internalBrowserOpen: true,
-    pendingModalDownloadReveal: null,
+    document: { querySelector: () => modalOpen ? {} : null }, internalBrowserOpen: true,
+    internalBrowserDownloadNotices: notices,
+    latestInternalBrowserDownloadKey: undefined,
     createFocusTrapStack(_document, onCountChange) { return { change: onCountChange }; },
     VKIpc: { send(...args) { sent.push(args); } },
     cancelLayoutTransition() {}, syncInternalBrowserLayout() { layout.push('sync'); },
-    revealInternalBrowserDownloadNotice(key, entry) { layout.push([key, entry]); },
     requestAnimationFrame(callback) { frames.push(callback); },
   };
   vm.runInNewContext(`${callback}\nfocusTraps.change(1); focusTraps.change(0);`, context);
@@ -1096,18 +1099,20 @@ test('モーダルの開閉はブラウザの開閉状態にかかわらず次�
   context.internalBrowserOpen = false;
   layout.length = 0;
   frames.length = 0;
-  vm.runInContext('focusTraps.change(1);', context);
+  // モーダル中に更新が来なくても、最後に表示された通知が復帰する。
+  notices.set('download-1', { scrollIntoView({ block }) { layout.push(['download-1', block]); } });
+  context.latestInternalBrowserDownloadKey = 'download-1';
+  modalOpen = true;
+  vm.runInContext('focusTraps.change(1); focusTraps.change(2); focusTraps.change(1);', context);
   assert.deepEqual(layout, []);
-  frames.shift()();
-  assert.deepEqual(layout, ['sync']);
-  const entry = {};
-  context.pendingModalDownloadReveal = { key: 'download-1', entry };
+  frames.splice(0).forEach(frame => frame());
+  assert.deepEqual(layout, ['sync', 'sync', 'sync']);
   vm.runInContext('focusTraps.change(0);', context);
-  assert.deepEqual(layout, ['sync']);
+  assert.deepEqual(layout, ['sync', 'sync', 'sync']);
+  modalOpen = false;
   frames.shift()();
-  assert.deepEqual(layout, ['sync', 'sync', ['download-1', entry]]);
-  assert.equal(context.pendingModalDownloadReveal, null);
-  assert.deepEqual(sent.map(([, count]) => count), [1, 0, 1, 0]);
+  assert.deepEqual(layout, ['sync', 'sync', 'sync', 'sync', ['download-1', 'nearest']]);
+  assert.deepEqual(sent.map(([, count]) => count), [1, 0, 1, 2, 1, 0]);
 });
 
 test('初期化時もホーム・広く表示・閉じるは使え、失敗表示には触れない', () => {

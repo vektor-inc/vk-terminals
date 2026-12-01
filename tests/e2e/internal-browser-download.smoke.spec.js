@@ -215,6 +215,11 @@ test('600×400でも多数のダウンロード通知が設定内リンクの失
     const settings = win.locator('.settings-modal');
     await settings.locator('#settings-tab-1').click();
     const link = settings.locator('#settings-panel-1 .settings-content-link').first();
+    const view = settings.locator('.settings-view-config');
+    expect(await view.evaluate(el => {
+      el.scrollTop = el.scrollHeight;
+      return el.scrollTop;
+    })).toBeGreaterThan(0);
     const url = await link.getAttribute('data-external-url');
     expect(url).toMatch(/^https?:\/\//);
     await link.click();
@@ -267,8 +272,11 @@ async function expectDownloadNoticesSuppressed(layer, count) {
   expect(await layer.evaluate(el => el.clientHeight === 0 && el.scrollHeight === 0)).toBe(true);
 }
 
-for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [1280, 800]]) {
-  test(`${width}×${height} で設定・確認の表示中はダウンロード通知だけを抑制し、閉じると復帰する`, async () => {
+for (const [width, height] of [
+  [600, 400], [640, 480], [641, 400], [600, 481],
+  [1103, 800], [1104, 800], [1263, 800], [1264, 800], [1280, 800],
+]) {
+  test(`${width}×${height} でトースト表示中も設定・確認の座標を保ち、モーダル終了後にダウンロード通知が復帰する`, async () => {
     const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-modal-',
       config: { openInitialPane: false } });
     const { app, win } = launched;
@@ -295,27 +303,25 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
 
       const settings = win.locator('.settings-modal');
       const settingsCancel = settings.getByRole('button', { name: 'キャンセル' });
+      const settingsSave = settings.getByRole('button', { name: '保存', exact: true });
       const settingsTargets = [
         settings.locator('#settings-modal-title'),
         settings.locator('.settings-view-config'),
         settings.locator('#set-field-0'),
         settings.locator('.settings-footer'),
-        settingsCancel,
-        settings.getByRole('button', { name: '保存', exact: true }),
       ];
       const confirm = win.getByRole('alertdialog', { name: 'アクセストークンの再発行確認' });
       const confirmCancel = confirm.getByRole('button', { name: 'キャンセル' });
-      const confirmTargets = [
-        confirm.locator('.confirm-message'),
-        confirmCancel,
-        confirm.getByRole('button', { name: '再発行する' }),
-      ];
+      const confirmReissue = confirm.getByRole('button', { name: '再発行する' });
+      const confirmTargets = [confirm.locator('.confirm-message')];
 
       const openConfirm = () => win.evaluate(() => openReissueTokenConfirmDialog(() => {}));
-      const expectModalAndToast = async (modal, cancel, targets) => {
+      const showFailedToast = () => win.evaluate(externalUrl => showExternalUrlOpenFailedToast(externalUrl), url);
+      const expectModalAndToast = async (modal, cancel, action, targets, sideBySide, { checkExpiry = true } = {}) => {
         await expect(modal).toBeVisible();
+        await expect(toast).toBeHidden();
         await expectDownloadNoticesSuppressed(layer, 10);
-        await expectModalClearOfNotices(layer, ...targets);
+        await expectModalClearOfNotices(layer, ...targets, cancel, action);
         await expect(tenth).toHaveAttribute('aria-live', 'polite');
         await expect(tenth).toMatchAriaSnapshot(`
           - status:
@@ -332,32 +338,65 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
           expect(await modal.evaluate(el => el !== document.activeElement && el.contains(document.activeElement))).toBe(true);
         }
 
-        await win.evaluate(externalUrl => showExternalUrlOpenFailedToast(externalUrl), url);
+        const getPositions = () => Promise.all([modal, cancel, action].map(target => target.boundingBox()));
+        const positions = await getPositions();
+        const [modalBox] = positions;
+        const centerY = sideBySide ? height / 2 : (16 + height - 160) / 2;
+        expect(modalBox.y + modalBox.height / 2).toBeCloseTo(centerY, 0);
+
+        await showFailedToast();
+        await expect(toast).toBeVisible();
+        expect(await getPositions()).toEqual(positions);
+        const longMessage = '長い通知の本文です。'.repeat(100);
+        await win.evaluate(message => setExternalUrlToastMessage(message), longMessage);
+        const message = toast.locator('.vk-toast-message');
+        await expect(message).toHaveText(longMessage);
         await expect(toast).toBeInViewport({ ratio: 0.99 });
+        const box = await toast.boundingBox();
+        expect(box).toMatchObject({ x: 16, width: 320, height: 128 });
+        const gap = sideBySide ? modalBox.x - (box.x + box.width) : box.y - (modalBox.y + modalBox.height);
+        expect(gap).toBeGreaterThanOrEqual(16);
+        const messageScroll = await message.evaluate(el => {
+          el.scrollTop = el.scrollHeight;
+          return el.scrollTop;
+        });
+        expect(messageScroll).toBeGreaterThan(0);
         expect(await toast.evaluate(el => {
           const layer = el.parentElement;
           return layer.scrollHeight === layer.clientHeight
             && layer.getBoundingClientRect().height === el.getBoundingClientRect().height;
         })).toBe(true);
-        await expectModalClearOfNotices(toast, modal, ...targets);
+        await expectModalClearOfNotices(toast, modal, ...targets, cancel, action);
         await expectModalClearOfNotices(modal, copy, closeToast);
         await copy.click();
-        await expect(toast.locator('.vk-toast-message')).toHaveText('URLをコピーしました');
+        await expect(message).toHaveText('URLをコピーしました');
         expect(await app.evaluate(() => globalThis.__copiedToastUrl)).toBe(url);
+        expect(await getPositions()).toEqual(positions);
         await closeToast.click();
         await expect(toast).toBeHidden();
+        expect(await getPositions()).toEqual(positions);
+
+        if (checkExpiry) {
+          await win.mouse.move(1, 1);
+          await cancel.focus();
+          await showFailedToast();
+          await expect(toast).toBeVisible();
+          expect(await getPositions()).toEqual(positions);
+          await expect(toast).toBeHidden({ timeout: 8000 });
+          expect(await getPositions()).toEqual(positions);
+        }
       };
 
       await openConfirm();
-      await expectModalAndToast(confirm, confirmCancel, confirmTargets);
+      await expectModalAndToast(confirm, confirmCancel, confirmReissue, confirmTargets, width >= 1104);
       await confirmCancel.click();
       await expect(confirm).toHaveCount(0);
       await expect(tenth).toBeInViewport({ ratio: 0.99 });
 
       await win.locator('#settings-btn').click();
-      await expectModalAndToast(settings, settingsCancel, settingsTargets);
+      await expectModalAndToast(settings, settingsCancel, settingsSave, settingsTargets, width >= 1264);
       await openConfirm();
-      await expectModalAndToast(confirm, confirmCancel, confirmTargets);
+      await expectModalAndToast(confirm, confirmCancel, confirmReissue, confirmTargets, width >= 1104, { checkExpiry: false });
 
       const notifyLatest = status => app.evaluate(({ BrowserWindow }, downloadStatus) => {
         BrowserWindow.getAllWindows()[0].webContents.send('internal-browser:download', {

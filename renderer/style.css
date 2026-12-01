@@ -173,6 +173,12 @@ html, body {
   font-size: 13px;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
 }
+/* 横に並べるには、左端16px + トースト最大幅320px + 間隔16px が
+ * 中央配置の両側に必要。設定モーダル最大幅560px + 2 × 352px = 1264px。 */
+@media (width < 1264px) {
+  .settings-overlay { padding-block: 16px var(--vk-modal-toast-reserve); }
+  .settings-modal { max-height: 100%; }
+}
 /* パネル本体は開いたときの着地点（tabindex="-1"）で、押せる対象ではない。
    shared.css の網羅指定は [tabindex] を値によらず拾うため、放っておくとこの
    Tab で止まらない着地点にまで枠が出てしまう。ここはそれを打ち消す、枠自体を
@@ -1503,26 +1509,16 @@ h4.settings-content-heading {
   max-height: calc(100vh - 32px);
   overflow-y: auto;
 }
+:root {
+  --vk-modal-toast-max-height: 128px;
+  /* トーストの高さに画面下端・モーダルとの各16pxの間隔を足す。 */
+  --vk-modal-toast-reserve: calc(var(--vk-modal-toast-max-height) + 32px);
+}
 /* 高さを制限した通知層だけ、ホイールとスクロールバーで古い通知へ戻れるようにする。 */
 .vk-toast-layer.vk-toast-layer--scrollable { pointer-events: auto; }
 body:has(.settings-overlay, .confirm-overlay) .vk-toast-layer {
   right: auto;
   left: 16px;
-}
-/* 汎用トーストが見える間だけ、全モーダルをトーストより上に収める。
- * 下の余白はトーストの最大高と、下端・モーダルとの各16pxの間隔を含む。 */
-body:has(.vk-toast-layer > .vk-toast:not(.vk-download-notice, [hidden])) {
-  --vk-modal-toast-max-height: 128px;
-}
-body:has(.vk-toast-layer > .vk-toast:not(.vk-download-notice, [hidden])) :is(.settings-overlay, .confirm-overlay) {
-  padding-block: 16px calc(var(--vk-modal-toast-max-height) + 32px);
-}
-body:has(.vk-toast-layer > .vk-toast:not(.vk-download-notice, [hidden])) .settings-modal {
-  max-height: 100%;
-}
-body:has(.vk-toast-layer > .vk-toast:not(.vk-download-notice, [hidden])) .confirm-modal {
-  max-height: 100%;
-  overflow-y: auto;
 }
 body:has(.settings-overlay, .confirm-overlay) .vk-toast-layer > .vk-toast:not(.vk-download-notice, [hidden]) {
   display: grid;
@@ -3793,6 +3789,11 @@ body.pane-dragging * {
   color: #e6edf3;
   font-size: 13px;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+/* 確認モーダル最大幅400px + 左右各352px = 1104px。 */
+@media (width < 1104px) {
+  .confirm-overlay { padding-block: 16px var(--vk-modal-toast-reserve); }
+  .confirm-modal { max-height: 100%; overflow-y: auto; }
 }
 .confirm-title {
   margin: 0 0 8px;

@@ -716,7 +716,7 @@ test('持続通知は通常の通知と URL 失敗通知で上書きされない
 
 test('ダウンロード通知は汎用トーストと独立し、保存ごとに閉じられる', () => {
   const renderer = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
-  const notice = renderer.slice(renderer.indexOf('function showInternalBrowserDownloadNotice('), renderer.indexOf('// ─── タブ（issue #644）'));
+  const notice = renderer.slice(renderer.indexOf('const internalBrowserDownloadNotices = new Map();'), renderer.indexOf('// ─── タブ（issue #644）'));
   assert.match(notice, /internalBrowserDownloadNotices\.get\(key\)/);
   assert.match(notice, /internalBrowserDownloadNotices\.delete\(key\)/);
   assert.match(notice, /status === 'session-closed'/);

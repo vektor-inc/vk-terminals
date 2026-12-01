@@ -112,6 +112,8 @@ const focusTraps = createFocusTrapStack(document, count => {
   // モーダルを出すときは、レイアウト切り替えの遷移を打ち切ってから重ねる（issue #629）。
   if (count > 0) cancelLayoutTransition();
   VKIpc.send('internal-browser:modal-count', count);
+  // 閉じる処理が overlay を DOM から外した次のフレームで、通知の予約を戻す。
+  requestAnimationFrame(() => { if (internalBrowserOpen) syncInternalBrowserLayout(); });
 });
 
 // ページ本体は main の WebContentsView。こちらは枠と操作列だけを描く。
@@ -964,14 +966,37 @@ VKIpc.on('internal-browser:state', state => {
   syncInternalBrowserLayout();
 });
 const internalBrowserDownloadNotices = new Map();
-let internalBrowserDownloadNoticeSerial = 0;
+const INTERNAL_BROWSER_RESULT_NOTICE_LIMIT = 30;
+function removeInternalBrowserDownloadNotice(key, { restoreFocus = true } = {}) {
+  const entry = internalBrowserDownloadNotices.get(key);
+  if (!entry) return;
+  if (restoreFocus && entry.contains(document.activeElement)) focusInternalBrowserToolbar();
+  if (entry.dataset.status === 'completed') VKIpc.invoke('internal-browser:release-download', Number(entry.dataset.downloadId)).catch(() => {});
+  entry.remove();
+  internalBrowserDownloadNotices.delete(key);
+}
+function trimInternalBrowserDownloadNotices() {
+  const results = [...internalBrowserDownloadNotices].filter(([, entry]) => entry.dataset.status === 'completed' || entry.dataset.status === 'failed');
+  while (results.length > INTERNAL_BROWSER_RESULT_NOTICE_LIMIT) {
+    // 部分ファイルの確認案内を、通常の結果より長く残す。
+    const index = results.findIndex(([, entry]) => entry.dataset.cleanupFailed !== 'true');
+    const [key] = results.splice(index < 0 ? 0 : index, 1)[0];
+    removeInternalBrowserDownloadNotice(key);
+  }
+}
+function revealInternalBrowserDownloadNotice(key, entry) {
+  requestAnimationFrame(() => {
+    if (internalBrowserDownloadNotices.get(key) !== entry || !entry.isConnected) return;
+    if (externalUrlToastLayerEl.contains(document.activeElement)) return;
+    entry.scrollIntoView({ block: 'nearest' });
+  });
+}
 function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cleanupFailed } = {}) {
   // セッションを閉じたときは、保存済みの結果を残して進行中と停止中だけ片付ける。
   if (status === 'session-closed') {
     for (const [key, entry] of internalBrowserDownloadNotices) {
       if (entry.dataset.status === 'started' || key === 'blocked') {
-        entry.remove();
-        internalBrowserDownloadNotices.delete(key);
+        removeInternalBrowserDownloadNotice(key);
       }
     }
     syncInternalBrowserLayout();
@@ -982,12 +1007,14 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
   if (Number.isSafeInteger(evictedId)) {
     const evictedKey = `download-${evictedId}`;
     const evicted = internalBrowserDownloadNotices.get(evictedKey);
-    if (evicted?.contains(document.activeElement)) focusInternalBrowserToolbar();
-    evicted?.remove();
-    internalBrowserDownloadNotices.delete(evictedKey);
+    if (evicted) {
+      // main が既に破棄した ID は再解放を要求しない。
+      evicted.dataset.status = 'evicted';
+      removeInternalBrowserDownloadNotice(evictedKey);
+    }
   }
   const key = status === 'blocked' ? 'blocked'
-    : Number.isSafeInteger(id) && id > 0 ? `download-${id}` : `notice-${++internalBrowserDownloadNoticeSerial}`;
+    : Number.isSafeInteger(id) && id > 0 ? `download-${id}` : cleanupFailed ? 'failed-cleanup' : 'failed-generic';
   const message = status === 'started' ? `${filename} をダウンロード中です。`
     : status === 'completed' ? `${filename} をダウンロードしました。`
       : status === 'blocked' ? '追加のダウンロードを停止しました。再開するにはアプリ内ブラウザを閉じて開き直してください。'
@@ -1035,9 +1062,7 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
         if (nextFocus && !nextFocus.hidden) nextFocus.focus();
         else focusInternalBrowserToolbar();
       }
-      if (entry.dataset.status === 'completed') VKIpc.invoke('internal-browser:release-download', Number(entry.dataset.downloadId)).catch(() => {});
-      entry.remove();
-      internalBrowserDownloadNotices.delete(key);
+      removeInternalBrowserDownloadNotice(key, { restoreFocus: false });
       syncInternalBrowserLayout();
     });
     actions.appendChild(close);
@@ -1047,6 +1072,7 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
   }
   // 同じ保存の開始表示を結果へ更新し、Finder 操作は完了時だけ出す。
   entry.dataset.status = status;
+  entry.dataset.cleanupFailed = String(!!cleanupFailed);
   entry.querySelector('.vk-toast-message').textContent = message;
   entry.classList.toggle('vk-toast--success', status === 'completed');
   entry.querySelector('.vk-toast-close').hidden = status === 'started' || status === 'blocked';
@@ -1054,7 +1080,9 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
   finder.hidden = status !== 'completed' || !Number.isSafeInteger(id);
   entry.querySelector('.vk-download-notice-actions').hidden = finder.hidden && entry.querySelector('.vk-toast-close').hidden;
   entry.dataset.downloadId = finder.hidden ? '' : String(id);
+  trimInternalBrowserDownloadNotices();
   syncInternalBrowserLayout();
+  if (internalBrowserDownloadNotices.get(key) === entry) revealInternalBrowserDownloadNotice(key, entry);
 }
 VKIpc.on('internal-browser:download', showInternalBrowserDownloadNotice);
 
@@ -2394,11 +2422,15 @@ function internalBrowserToastReserve(toastAtCorner) {
   if (!page) return 0;
   const sidebarBottom = internalBrowserSidebar.getBoundingClientRect().bottom;
   const availableHeight = Math.max(0, sidebarBottom - page.getBoundingClientRect().top);
-  const minimumPageHeight = Math.min(availableHeight, Math.max(160, Math.ceil(availableHeight * 0.4)));
-  const maximumReserve = availableHeight - minimumPageHeight;
   const layerBottom = externalUrlToastLayerEl.getBoundingClientRect().bottom;
+  const bottomOffset = Math.max(0, sidebarBottom - layerBottom);
+  const firstHeight = visible[visible.length - 1].getBoundingClientRect().height;
+  const minimumNoticeReserve = Math.ceil(firstHeight + bottomOffset + 16);
+  const minimumPageHeight = Math.min(availableHeight, Math.max(160, Math.ceil(availableHeight * 0.4)));
+  // 小さな画面ではページ下限を緩め、通知1件にフォーカスできる高さを先に確保する。
+  const maximumReserve = Math.min(availableHeight, Math.max(availableHeight - minimumPageHeight, minimumNoticeReserve));
   // 通知層も予約高さと同じ上端に制限し、積み上がった通知は層内でスクロールさせる。
-  const maximumLayerHeight = Math.max(0, Math.floor(maximumReserve - (sidebarBottom - layerBottom) - 16));
+  const maximumLayerHeight = Math.max(0, Math.floor(maximumReserve - bottomOffset - 16));
   externalUrlToastLayerEl.style.maxHeight = `${maximumLayerHeight}px`;
   externalUrlToastLayerEl.classList.toggle('vk-toast-layer--scrollable', externalUrlToastLayerEl.scrollHeight > externalUrlToastLayerEl.clientHeight);
   const toastTop = externalUrlToastLayerEl.getBoundingClientRect().top;

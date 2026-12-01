@@ -970,8 +970,10 @@ test('狭幅の同期は左を閉じてから再計算し、手動で左を開�
 test('右下の通知層と予約高さを同じ上限に抑え、横並びと非表示で解除する', () => {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
   const reserve = source.match(/function internalBrowserToastReserve\([\s\S]*?\n\}/)[0];
-  const toast = { hidden: false };
+  const toast = { hidden: false, getBoundingClientRect: () => ({ height: toastHeight }) };
   let contentHeight = 45.6;
+  let availableHeight = 662;
+  let toastHeight = 45.6;
   let overlay = false;
   const style = {
     maxHeight: '',
@@ -994,7 +996,7 @@ test('右下の通知層と予約高さを同じ上限に抑え、横並びと�
     document: { querySelector: () => overlay ? {} : null },
     internalBrowserSidebar: {
       getBoundingClientRect: () => ({ bottom: 762 }),
-      querySelector: () => ({ getBoundingClientRect: () => ({ top: 100 }) }),
+      querySelector: () => ({ getBoundingClientRect: () => ({ top: 762 - availableHeight }) }),
     },
     externalUrlToastLayerEl: layer,
   });
@@ -1008,6 +1010,12 @@ test('右下の通知層と予約高さを同じ上限に抑え、横並びと�
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 397);
   assert.equal(style.maxHeight, '365px');
   assert.equal(classes.has('vk-toast-layer--scrollable'), true);
+  // 400px のウィンドウを 1.5 倍で表示したような小さな領域でも、0px にしない。
+  availableHeight = 120;
+  toastHeight = 46;
+  assert.ok(vm.runInContext('internalBrowserToastReserve(true)', context) > 0);
+  assert.ok(parseFloat(style.maxHeight) >= toastHeight);
+  availableHeight = 662;
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
   assert.equal(style.maxHeight, '');
   assert.equal(classes.has('vk-toast-layer--scrollable'), false);
@@ -1020,6 +1028,26 @@ test('右下の通知層と予約高さを同じ上限に抑え、横並びと�
   assert.equal(style.maxHeight, '');
   context.externalUrlToastLayerEl = null;
   assert.equal(vm.runInContext('internalBrowserToastReserve(true)', context), 0);
+});
+
+test('モーダルの最終解除は DOM 除去後のフレームでブラウザ領域を再同期する', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const callback = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
+  const frames = [];
+  const sent = [];
+  let syncs = 0;
+  const context = {
+    document: {}, internalBrowserOpen: true,
+    createFocusTrapStack(_document, onCountChange) { return { change: onCountChange }; },
+    VKIpc: { send(...args) { sent.push(args); } },
+    cancelLayoutTransition() {}, syncInternalBrowserLayout() { syncs++; },
+    requestAnimationFrame(callback) { frames.push(callback); },
+  };
+  vm.runInNewContext(`${callback}\nfocusTraps.change(1); focusTraps.change(0);`, context);
+  assert.equal(syncs, 0);
+  frames.forEach(frame => frame());
+  assert.equal(syncs, 2);
+  assert.deepEqual(sent.map(([, count]) => count), [1, 0]);
 });
 
 test('初期化時もホーム・広く表示・閉じるは使え、失敗表示には触れない', () => {

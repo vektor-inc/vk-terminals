@@ -10,11 +10,12 @@ let activeElement = null;
 function element() {
   const classes = new Set();
   return {
-    children: [], dataset: {}, hidden: false, textContent: '',
+    children: [], dataset: {}, hidden: false, textContent: '', isConnected: true, scrolls: 0,
     classList: { toggle(name, active) { if (active) classes.add(name); else classes.delete(name); } },
     setAttribute(name, value) { this[name] = value; },
     appendChild(child) { child.parent = this; this.children.push(child); },
-    remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); },
+    remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.isConnected = false; },
+    scrollIntoView() { this.scrolls++; },
     contains(target) { return this === target || this.children.some(child => child.contains(target)); },
     focus() { activeElement = this; },
     addEventListener(name, listener) { this[`${name}Listener`] = listener; },
@@ -41,6 +42,7 @@ function setup() {
   const context = {
     document: { createElement: element, get activeElement() { return activeElement; } },
     externalUrlToastLayerEl: layer,
+    requestAnimationFrame(callback) { callback(); },
     ensureExternalUrlToast: () => element(),
     syncInternalBrowserLayout() {},
     setInternalBrowserNavigationStatus(message) { updates.push(message); },
@@ -136,4 +138,39 @@ test('削除できなかった部分ファイルはフォルダ確認を案内�
   assert.equal(notice['aria-live'], 'polite');
   assert.equal(notice.querySelector('.vk-download-notice-actions').hidden, false);
   assert.equal(notice.querySelector('.vk-toast-show-download').hidden, true);
+});
+
+test('IDのない失敗は理由ごとに集約し、停止表示と保存中は残す', () => {
+  const { context, layer } = setup();
+  context.notify({ status: 'started', filename: 'working.txt', id: 1 });
+  context.notify({ status: 'blocked' });
+  for (let index = 0; index < 50; index++) context.notify({ status: 'failed', filename: `bad-${index}.txt` });
+  context.notify({ status: 'failed', filename: 'partial.txt', cleanupFailed: true });
+  assert.equal(layer.children.length, 4);
+  assert.match(layer.children[2].querySelector('.vk-toast-message').textContent, /bad-49/);
+  assert.match(layer.children[3].querySelector('.vk-toast-message').textContent, /ダウンロードフォルダを確認/);
+  context.notify({ status: 'session-closed' });
+  assert.equal(layer.children.length, 2);
+});
+
+test('結果通知の上限は30件で、古い完了IDを解放し重要案内を優先する', async () => {
+  const { context, layer, invokes } = setup();
+  context.notify({ status: 'failed', filename: 'partial.txt', cleanupFailed: true });
+  for (let id = 1; id <= 31; id++) context.notify({ status: 'completed', filename: `${id}.txt`, id });
+  assert.equal(layer.children.length, 30);
+  assert.match(layer.children[0].querySelector('.vk-toast-message').textContent, /ダウンロードフォルダを確認/);
+  assert.deepEqual(invokes.slice(0, 2).map(([, id]) => id), [1, 2]);
+  assert.equal(layer.children.at(-1).dataset.downloadId, '31');
+});
+
+test('最新通知だけを見せ、古い通知の操作中はスクロールを奪わない', () => {
+  const { context, layer } = setup();
+  context.notify({ status: 'completed', filename: 'one.txt', id: 1 });
+  assert.equal(layer.children[0].scrolls, 1);
+  layer.children[0].querySelector('.vk-toast-show-download').focus();
+  context.notify({ status: 'completed', filename: 'two.txt', id: 2 });
+  assert.equal(layer.children[1].scrolls, 0);
+  activeElement = null;
+  context.notify({ status: 'failed', filename: 'bad.txt' });
+  assert.equal(layer.children[2].scrolls, 1);
 });

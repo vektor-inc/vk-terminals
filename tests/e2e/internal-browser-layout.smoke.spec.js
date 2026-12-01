@@ -17,6 +17,7 @@ test.beforeEach(async ({ page }) => {
     'clearExternalUrlToastTimer', 'externalUrlToastShouldHoldOpen', 'reconsiderExternalUrlToastTimer',
     'setExternalUrlToastMessage', 'setExternalUrlToastInteractive',
   ].map(name => source.match(new RegExp(`function ${name}\\([^]*?\\n\\}`))[0]).join('\n');
+  const downloadNotices = source.slice(source.indexOf('const internalBrowserDownloadNotices = new Map();'), source.indexOf('// ─── タブ（issue #644）'));
   await page.setViewportSize({ width: 600, height: 800 });
   await page.setContent(`<button id="menu-btn">メニュー</button><button id="internal-browser-toggle">ブラウザ</button>
     <div id="root"><aside id="sidebar" class="sidebar" style="--vktm-sidebar-width:300px"><button id="left-item">項目</button></aside>
@@ -59,9 +60,14 @@ test.beforeEach(async ({ page }) => {
       send(channel, payload) { if (channel === 'internal-browser:bounds') sentBounds.push(payload); },
       // 空の新規タブの「ホームを開く」は、ホームが無い扱いにする。
       invoke: async () => false,
+      on(channel, callback) { if (channel === 'internal-browser:download') window.notifyDownload = callback; },
     };
-    const focusTraps = VKFocusTrap.createFocusTrapStack(document);
+    const focusTraps = VKFocusTrap.createFocusTrapStack(document, count => {
+      VKIpc.send('internal-browser:modal-count', count);
+      requestAnimationFrame(() => { if (internalBrowserOpen) syncInternalBrowserLayout(); });
+    });
     ${functions}
+    ${downloadNotices}
     document.getElementById('menu-btn').onclick = () => setSidebarOpen(!sidebarOpen);
     document.getElementById('internal-browser-toggle').onclick = () => setInternalBrowserOpen(!internalBrowserOpen);
     window.addEventListener('resize', syncInternalBrowserLayout);
@@ -288,6 +294,58 @@ test('600pxで積まれた通知は広く表示・重ね表示のページ高さ
     expect((await measure()).scrollTop).toBeGreaterThan(0);
     await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
   }
+});
+
+test('通知更新中のモーダルを閉じると予約を戻し、最小画面でも最新通知を見せる', async ({ page }) => {
+  await page.setViewportSize({ width: 600, height: 400 });
+  await page.evaluate(() => {
+    document.body.style.zoom = '1.5';
+    setInternalBrowserOpen(true);
+    for (let id = 1; id <= 6; id++) window.notifyDownload({ status: 'completed', filename: `${id}.txt`, id });
+  });
+  const layer = page.locator('.vk-toast-layer');
+  const pageArea = page.locator('.internal-browser-page');
+  await expect.poll(() => layer.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+  await expect.poll(async () => {
+    const last = await page.locator('.vk-download-notice').last().boundingBox();
+    const box = await layer.boundingBox();
+    return last.y >= box.y - 1 && last.y + last.height <= box.y + box.height + 1;
+  }).toBe(true);
+  const before = await pageArea.boundingBox();
+  expect(before.height).toBeGreaterThanOrEqual(0);
+  await page.evaluate(() => {
+    const overlay = document.createElement('div');
+    overlay.className = 'settings-overlay';
+    overlay.innerHTML = '<div role="dialog"><button>閉じる</button></div>';
+    document.body.append(overlay);
+    window.releaseTestModal = focusTraps.activate(overlay.querySelector('[role=dialog]'));
+    window.notifyDownload({ status: 'failed', filename: 'bad.txt' });
+  });
+  await expect.poll(() => layer.evaluate(el => el.style.maxHeight)).toBe('');
+  await page.evaluate(() => { window.releaseTestModal(); document.querySelector('.settings-overlay').remove(); });
+  await expect.poll(() => layer.evaluate(el => el.style.maxHeight !== '')).toBe(true);
+  await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
+  const [pageBox, layerBox] = [await pageArea.boundingBox(), await layer.boundingBox()];
+  expect(pageBox.y + pageBox.height).toBeLessThanOrEqual(layerBox.y - 15);
+});
+
+test('古い通知を操作中は位置を保ち、離した後の新着は見えるまでスクロールする', async ({ page }) => {
+  await page.evaluate(() => {
+    setInternalBrowserOpen(true);
+    for (let id = 1; id <= 6; id++) window.notifyDownload({ status: 'completed', filename: `${id}.txt`, id });
+  });
+  const layer = page.locator('.vk-toast-layer');
+  await page.locator('.vk-download-notice').first().getByRole('button', { name: 'Finder で表示' }).focus();
+  const scrollBefore = await layer.evaluate(el => el.scrollTop);
+  await page.evaluate(() => window.notifyDownload({ status: 'failed', filename: 'first-failure.txt' }));
+  expect(await layer.evaluate(el => el.scrollTop)).toBe(scrollBefore);
+  await page.locator('.internal-browser-url').focus();
+  await page.evaluate(() => window.notifyDownload({ status: 'failed', filename: 'latest-failure.txt', cleanupFailed: true }));
+  await expect.poll(async () => {
+    const last = await page.locator('.vk-download-notice').last().boundingBox();
+    const box = await layer.boundingBox();
+    return last.y >= box.y - 1 && last.y + last.height <= box.y + box.height + 1;
+  }).toBe(true);
 });
 
 test('全面表示中にモーダルを開いても、トーストは操作でき読み上げ対象に残る', async ({ page }) => {

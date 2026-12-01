@@ -116,6 +116,24 @@ test('psの一時的な失敗ではrunningを保ち、回復後は失敗回数�
   await f.store.close();
 });
 
+test('同じentryでprepareし直すと、残っていたps失敗回数を0から数え直す（#1136）', async () => {
+  const alive = table(row(10, 1, 10, 10));
+  const f = lifecycleFixture(alive);
+  const token = f.store.initialize('pane', 1);
+  assert.equal((await f.store.prepare('pane', 1, token, 10, 'claude', '/bin/zsh')).status, 'ready');
+  assert.equal(await f.store.activate('pane', 1, token), true);
+  f.setProcesses(null);
+  for (let i = 0; i < PS_FAILURE_LIMIT - 1; i += 1) await f.tick();
+  // 同じ世代・同じトークンでの再起動（issue #621）。失敗回数が残っていてはいけない。
+  f.setProcesses(alive);
+  assert.equal((await f.store.prepare('pane', 1, token, 10, 'claude', '/bin/zsh')).status, 'ready');
+  assert.equal(await f.store.activate('pane', 1, token), true);
+  f.setProcesses(null);
+  await f.tick();
+  assert.deepEqual(f.logs, []);
+  await f.store.close();
+});
+
 test('psが連続して失敗したときだけ見張りを止め、理由を1行ログに残す（#1136）', async () => {
   const alive = table(row(10, 1, 10, 20), row(20, 10, 20, 20));
   const f = lifecycleFixture(alive);

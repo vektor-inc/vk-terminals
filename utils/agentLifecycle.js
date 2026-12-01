@@ -331,7 +331,7 @@ function createAgentLifecycleStore(options = {}) {
     initialize(termId, generation) {
       const id = String(termId); const previous = states.get(id); if (previous) stop(previous);
       const launchToken = crypto.randomBytes(24).toString('hex');
-      states.set(id, { generation, launchToken, state: null, cancelled: false, timer: null, polling: false });
+      states.set(id, { generation, launchToken, state: null, cancelled: false, timer: null, polling: false, psFailures: 0 });
       return launchToken;
     },
     async prepare(termId, generation, launchToken, shellPid, command, shellPath) {
@@ -341,7 +341,7 @@ function createAgentLifecycleStore(options = {}) {
       if (!isCurrent()) return { status: 'cancelled' };
       // 起動直後に終了した AI を同じ世代で起動し直す場合（issue #621）も、追跡を最初からやり直す。
       if (entry.timer) clearTimer(entry.timer);
-      Object.assign(entry, { cancelled: false, timer: null, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, markerBuffer: '', completionReceived: false, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
+      Object.assign(entry, { cancelled: false, psFailures: 0, timer: null, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, markerBuffer: '', completionReceived: false, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
       // プロンプトフックに未対応のシェルでは、そのまま起動コマンドを送る。
       if (!Object.hasOwn(PROMPT_HOOK_SHELLS, pathBasename(shellPath)) || platform === 'win32' || !Number.isSafeInteger(shellPid) || shellPid <= 0) return { status: 'passthrough', command };
       let processes;
@@ -445,7 +445,7 @@ function createAgentLifecycleStore(options = {}) {
         baselinePgids.add(process.pgid);
         baselineIdentities.set(process.pid, process.lstart);
       }
-      Object.assign(entry, { shellPid, shellLstart: shell.lstart, trackedGroups, descendantGroupPgids, baselinePgids, baselineIdentities, marker: null, markerBuffer: '', completionReceived: true, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: true, state: 'running' });
+      Object.assign(entry, { psFailures: 0, shellPid, shellLstart: shell.lstart, trackedGroups, descendantGroupPgids, baselinePgids, baselineIdentities, marker: null, markerBuffer: '', completionReceived: true, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: true, state: 'running' });
       schedule(id, entry);
       return true;
     },

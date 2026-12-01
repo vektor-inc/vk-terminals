@@ -15,7 +15,7 @@ test.beforeEach(async ({ page }) => {
     // トーストは実装と実 CSS のまま載せ、全面表示でのページ領域との関係を確かめる。
     'internalBrowserToastReserve', 'ensureExternalUrlToast', 'showExternalUrlOpenFailedToast', 'hideExternalUrlToast',
     'clearExternalUrlToastTimer', 'externalUrlToastShouldHoldOpen', 'reconsiderExternalUrlToastTimer',
-    'setExternalUrlToastMessage', 'setExternalUrlToastInteractive',
+    'setExternalUrlToastMessage', 'setExternalUrlToastInteractive', 'showGenericToast',
   ].map(name => source.match(new RegExp(`function ${name}\\([^]*?\\n\\}`))[0]).join('\n');
   const focusTraps = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
   const downloadNotices = source.slice(source.indexOf('const internalBrowserDownloadNotices = new Map();'), source.indexOf('// ─── タブ（issue #644）'));
@@ -44,11 +44,12 @@ test.beforeEach(async ({ page }) => {
     let externalUrlToastLayerEl = null, externalUrlToastEl = null, externalUrlToastDismissTimer = null;
     let externalUrlToastCopyUrl = '', externalUrlToastHovered = false, externalUrlToastFocusWithin = false;
     // 自動消去の経路を待ち時間なしで通すため、実装の 5 秒だけ短くする。
-    const EXTERNAL_URL_TOAST_AUTO_DISMISS_MS = 300;
+    let EXTERNAL_URL_TOAST_AUTO_DISMISS_MS = 300;
     const EXTERNAL_URL_TOAST_FAILED_MESSAGE = 'ブラウザを開けませんでした';
     const EXTERNAL_URL_TOAST_COPY_LABEL = 'URLをコピー';
     const EXTERNAL_URL_TOAST_COPY_ARIA_LABEL = '開けなかったURLをコピー';
-    const VKClipboard = { writeText: async () => true };
+    let copiedUrl = '';
+    const VKClipboard = { writeText: async url => { copiedUrl = url; return true; } };
     const setupPanel = null;
     const gridDims = () => ({ cols: 1 });
     const getSidebarWidth = () => 300;
@@ -485,6 +486,112 @@ test('ブラウザを閉じた状態で設定・確認モーダルを開くと�
     expect(states.closed, dialog.kind).toEqual({ maxHeight, scrollable: true });
   }
 });
+
+for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [1280, 800]]) {
+  test(`${width}×${height}で設定・確認・重ねたモーダルと汎用トーストを別々に操作できる`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(() => {
+      EXTERNAL_URL_TOAST_AUTO_DISMISS_MS = 5000;
+      window.notifyDownload({ status: 'completed', filename: 'saved.txt', id: 1 });
+    });
+    const toast = page.locator('.vk-toast:not(.vk-download-notice)');
+    const notice = page.locator('.vk-download-notice');
+    const copy = toast.getByRole('button', { name: '開けなかったURLをコピー' });
+    const close = toast.getByRole('button', { name: '閉じる' });
+    const settings = page.locator('.settings-modal');
+    const confirm = page.locator('.confirm-modal');
+    const url = 'https://example.com/settings';
+    const showFailure = () => page.evaluate(url => showExternalUrlOpenFailedToast(url), url);
+    const openModal = kind => page.evaluate(kind => {
+      const overlay = document.createElement('div');
+      overlay.className = `${kind}-overlay`;
+      overlay.innerHTML = kind === 'settings'
+        ? `<div class="settings-modal" role="dialog">
+          <header class="settings-header"><h2>設定</h2><button class="settings-close">×</button></header>
+          <div class="settings-view"><form class="settings-form">
+            <p style="height: 1000px">設定本文</p><input aria-label="設定値">
+          </form></div>
+          <footer class="settings-footer"><button class="settings-cancel">キャンセル</button><button>保存</button></footer>
+        </div>`
+        : `<div class="confirm-modal" role="alertdialog">
+          <h2 class="confirm-title">確認</h2><p class="confirm-message">確認本文</p>
+          <div class="confirm-actions"><button class="confirm-cancel">キャンセル</button><button>続ける</button></div>
+        </div>`;
+      document.body.appendChild(overlay);
+      const release = focusTraps.activate(overlay.firstElementChild);
+      overlay.querySelector(`.${kind}-cancel`).onclick = () => { release(); overlay.remove(); };
+    }, kind);
+    const expectClear = async (modal, targets) => {
+      await expect(toast).toBeInViewport({ ratio: 1 });
+      const toastBox = await toast.boundingBox();
+      const modalBox = await modal.boundingBox();
+      expect(modalBox.y + modalBox.height).toBeLessThan(toastBox.y);
+      for (const target of [...targets, copy, close]) {
+        await target.scrollIntoViewIfNeeded();
+        expect(await target.evaluate(el => {
+          const { x, y, width, height } = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+        }), target.toString()).toBe(true);
+      }
+    };
+    const copyAndClose = async () => {
+      await copy.click();
+      await expect(toast).toHaveText(/URLをコピーしました/);
+      expect(await page.evaluate(() => copiedUrl)).toBe(url);
+      await close.click();
+      await expect(toast).toBeHidden();
+    };
+    const confirmTargets = ['.confirm-title', '.confirm-message', '.confirm-actions button:first-child',
+      '.confirm-actions button:last-child'].map(selector => confirm.locator(selector));
+    const field = settings.getByRole('textbox', { name: '設定値' });
+    const settingsTargets = [settings.locator('.settings-header'), settings.locator('.settings-view'),
+      field, settings.locator('.settings-footer'), settings.getByRole('button', { name: '保存' }),
+      settings.getByRole('button', { name: 'キャンセル' })];
+
+    await showFailure();
+    await expect(close).toBeHidden();
+    await openModal('confirm');
+    await expectClear(confirm, confirmTargets);
+    await copyAndClose();
+    await confirm.locator('.confirm-cancel').click();
+
+    await openModal('settings');
+    const original = await settings.boundingBox();
+    await showFailure();
+    await expectClear(settings, settingsTargets);
+    expect(await settings.locator('.settings-view').evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    await field.fill('変更');
+    await copyAndClose();
+    expect(await settings.boundingBox()).toEqual(original);
+
+    await openModal('confirm');
+    await showFailure();
+    await expectClear(confirm, confirmTargets);
+    const settingsBox = await settings.boundingBox();
+    expect(settingsBox.y + settingsBox.height).toBeLessThan((await toast.boundingBox()).y);
+    await copy.click();
+    await expect(toast).toHaveText(/URLをコピーしました/);
+    expect(await page.evaluate(() => copiedUrl)).toBe(url);
+    await confirm.locator('.confirm-cancel').click();
+    await expect(notice).not.toBeInViewport();
+    await expect(notice).toHaveAttribute('aria-live', 'polite');
+    await expectClear(settings, settingsTargets);
+    await close.click();
+
+    await page.evaluate(() => showGenericToast('長い通知メッセージです。'.repeat(200), 'default', { persistent: true }));
+    const longToastBox = await toast.boundingBox();
+    const modalBox = await settings.boundingBox();
+    expect(modalBox.y + modalBox.height).toBeLessThan(longToastBox.y);
+    const message = toast.locator('.vk-toast-message');
+    await message.hover();
+    await page.mouse.wheel(0, 100);
+    await expect.poll(() => message.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    await close.click();
+    await settings.locator('.settings-cancel').click();
+    await expect(notice).toBeInViewport({ ratio: 1 });
+    await notice.getByRole('button', { name: 'Finder で表示' }).click({ trial: true });
+  });
+}
 
 test('古い通知を操作中は位置を保ち、離した後の新着は見えるまでスクロールする', async ({ page }) => {
   await page.evaluate(() => {

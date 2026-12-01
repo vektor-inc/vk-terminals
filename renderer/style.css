@@ -1491,8 +1491,8 @@ h4.settings-content-heading {
  * 領域以外がダイアログのクリックを吸わないようにする（安藤レビュー指摘・高）。
  * 通知が積まれて層内スクロールが必要な間だけ、層にも操作を許す。
  *
- * 設定・確認モーダルの表示中は、右下の操作ボタンを避けて汎用トーストを
- * 左下へ寄せる（issue #326）。ダウンロード通知は読み上げ用の本文を残す。 */
+ * 設定・確認モーダルの表示中は、汎用トーストを左下へ寄せる。
+ * ダウンロード通知は読み上げ用の本文を残す。 */
 .vk-toast-layer {
   position: fixed;
   bottom: 16px;
@@ -1505,10 +1505,42 @@ h4.settings-content-heading {
 }
 /* 高さを制限した通知層だけ、ホイールとスクロールバーで古い通知へ戻れるようにする。 */
 .vk-toast-layer.vk-toast-layer--scrollable { pointer-events: auto; }
-body:has(.settings-overlay) .vk-toast-layer,
-body:has(.confirm-overlay) .vk-toast-layer {
+body:has(.settings-overlay, .confirm-overlay) .vk-toast-layer {
   right: auto;
   left: 16px;
+}
+/* 汎用トーストが見える間だけ、全モーダルをトーストより上に収める。
+ * 下の余白はトーストの最大高と、下端・モーダルとの各16pxの間隔を含む。 */
+body:has(.vk-toast-layer > .vk-toast:not(.vk-download-notice, [hidden])) {
+  --vk-modal-toast-max-height: 128px;
+}
+body:has(.vk-toast-layer > .vk-toast:not(.vk-download-notice, [hidden])) :is(.settings-overlay, .confirm-overlay) {
+  padding-block: 16px calc(var(--vk-modal-toast-max-height) + 32px);
+}
+body:has(.vk-toast-layer > .vk-toast:not(.vk-download-notice, [hidden])) .settings-modal {
+  max-height: 100%;
+}
+body:has(.vk-toast-layer > .vk-toast:not(.vk-download-notice, [hidden])) .confirm-modal {
+  max-height: 100%;
+  overflow-y: auto;
+}
+body:has(.settings-overlay, .confirm-overlay) .vk-toast-layer > .vk-toast:not(.vk-download-notice, [hidden]) {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  grid-template-rows: minmax(0, 1fr) auto;
+  column-gap: 8px;
+  max-height: var(--vk-modal-toast-max-height);
+}
+body:has(.settings-overlay, .confirm-overlay) .vk-toast:not(.vk-download-notice) .vk-toast-message {
+  grid-column: 1 / -1;
+  overflow-y: auto;
+}
+body:has(.settings-overlay, .confirm-overlay) .vk-toast:not(.vk-download-notice) .vk-toast-button {
+  justify-self: start;
+}
+/* URL コピー付きの失敗通知は、モーダル中だけ閉じる操作も表示する。 */
+body:not(:has(.settings-overlay, .confirm-overlay)) .vk-toast-layer .vk-toast-copy:not([hidden]) + .vk-toast-close {
+  display: none;
 }
 /* ダウンロード通知を通常フローから外し、通知層の上端の外へ置く。
  * 描画はクリップしても aria-live の本文は読み上げ対象に残す。 */

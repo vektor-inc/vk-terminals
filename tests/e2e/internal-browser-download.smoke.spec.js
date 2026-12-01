@@ -233,6 +233,8 @@ test('600×400でも多数のダウンロード通知が設定内リンクの失
         && layer.getBoundingClientRect().height === el.getBoundingClientRect().height;
     })).toBe(true);
 
+    await expectModalClearOfNotices(toast, settings.locator('.settings-header'),
+      settings.locator('.settings-view-config'), link, settings.locator('.settings-footer'));
     await toast.getByRole('button', { name: '開けなかったURLをコピー' }).click();
     await expect(message).toHaveText('URLをコピーしました');
     expect(await app.evaluate(() => globalThis.__copiedSettingsUrl)).toBe(url);
@@ -240,6 +242,10 @@ test('600×400でも多数のダウンロード通知が設定内リンクの失
     await settings.locator('#settings-tab-0').click();
     const cancel = settings.getByRole('button', { name: 'キャンセル' });
     await expectModalClearOfNotices(toast, cancel, settings.getByRole('button', { name: '保存', exact: true }));
+    const close = toast.getByRole('button', { name: '閉じる', exact: true });
+    await expectModalClearOfNotices(settings, close);
+    await close.click();
+    await expect(toast).toBeHidden();
     await cancel.click();
     await expect(settings).toHaveCount(0);
   } finally { await closeApp(launched); }
@@ -273,6 +279,7 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
       const notices = layer.locator('.vk-download-notice');
       const toast = layer.locator('.vk-toast:not(.vk-download-notice)');
       const copy = toast.getByRole('button', { name: '開けなかったURLをコピー' });
+      const closeToast = toast.getByRole('button', { name: '閉じる', exact: true });
       const url = 'https://example.com/';
       await app.evaluate(({ BrowserWindow, clipboard }) => {
         clipboard.writeText = text => { globalThis.__copiedToastUrl = text; };
@@ -290,8 +297,9 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
       const settingsCancel = settings.getByRole('button', { name: 'キャンセル' });
       const settingsTargets = [
         settings.locator('#settings-modal-title'),
-        settings.locator('.settings-save-hint'),
+        settings.locator('.settings-view-config'),
         settings.locator('#set-field-0'),
+        settings.locator('.settings-footer'),
         settingsCancel,
         settings.getByRole('button', { name: '保存', exact: true }),
       ];
@@ -331,11 +339,13 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
           return layer.scrollHeight === layer.clientHeight
             && layer.getBoundingClientRect().height === el.getBoundingClientRect().height;
         })).toBe(true);
-        await expectModalClearOfNotices(toast, cancel, targets.at(-1));
+        await expectModalClearOfNotices(toast, modal, ...targets);
+        await expectModalClearOfNotices(modal, copy, closeToast);
         await copy.click();
         await expect(toast.locator('.vk-toast-message')).toHaveText('URLをコピーしました');
         expect(await app.evaluate(() => globalThis.__copiedToastUrl)).toBe(url);
-        await win.evaluate(() => hideExternalUrlToast());
+        await closeToast.click();
+        await expect(toast).toBeHidden();
       };
 
       await openConfirm();

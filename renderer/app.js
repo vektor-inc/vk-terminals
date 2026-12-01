@@ -2651,7 +2651,7 @@ function showExternalUrlOpenFailedToast(url) {
   const copyButton = toast.querySelector('.vk-toast-copy');
   if (copyButton) copyButton.hidden = false;
   const closeButton = toast.querySelector('.vk-toast-close');
-  if (closeButton) closeButton.hidden = true;
+  if (closeButton) closeButton.hidden = false;
   delete toast.dataset.persistent;
   delete toast.dataset.homeFailure;
   // コピーボタンを持つため、クリックを透過させない（上の setExternalUrlToastInteractive

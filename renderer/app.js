@@ -418,6 +418,7 @@ function syncInternalBrowserLayout() {
 function setInternalBrowserOpen(value, { focus = internalBrowserHasPage ? 'preserve' : 'address' } = {}) {
   // ブラウザを閉じるときは広く表示を解除し、格納したペインをグリッドへ戻す。
   if (!value && internalBrowserWide) exitInternalBrowserWide();
+  if (internalBrowserOpen !== value) VKIpc.send('internal-browser:session-open', value);
   internalBrowserOpen = value;
   if (!value) {
     internalBrowserHomeRequestGeneration++;

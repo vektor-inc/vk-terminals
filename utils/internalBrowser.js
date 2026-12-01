@@ -721,9 +721,21 @@ function createBrowserTab(id, host) {
     matchesUrl(key) {
       return !!key && toTabMatchKey(getTabUrl()) === key;
     },
-    rejectDownload(url) {
-      // 拒否された要求の開始表示を残さず、次のページ移動の状態は触らない。
-      if (activeLoad && !activeLoad.done && activeLoad.url === url) activeLoad.downloadRejected = true;
+    matchesDownload(item) {
+      const load = activeLoad;
+      if (!load || load.downloadAccepted || (load.done && navigationResult !== 'download-started')) return false;
+      const urls = [load.url, ...[...load.requests.values()].map(request => request.url)];
+      let chain;
+      try { chain = item?.getURLChain?.(); } catch (_) { return false; }
+      return Array.isArray(chain) && chain.some(candidate => urls.some(url => isSameDocumentUrl(candidate, url)));
+    },
+    acceptDownload(item) {
+      if (tab.matchesDownload(item)) activeLoad.downloadAccepted = true;
+    },
+    rejectDownload(item) {
+      // 対象操作を特定できない要求で、別のダウンロードの表示を変更しない。
+      if (!tab.matchesDownload(item)) return;
+      activeLoad.downloadRejected = true;
       if (navigationResult !== 'download-started') return;
       navigationResult = 'cancelled';
       publish();
@@ -759,6 +771,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   let attachedView = null;
   let bounds = null;
   let visible = false;
+  let sessionOpen = false;
+  let sessionGeneration = 0;
   let modalCount = 0;
   let lastTabsPayload = '';
   let destroyed = false;
@@ -858,33 +872,27 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   let additionalDownloadsRejected = false;
   let nextDownloadId = 0;
   const saveDownload = (event, item, contents) => {
-    // 隠れたページの要求は次の表示セッションの保存枠や通知に影響させない。
-    if (destroyed || win.isDestroyed() || !visible) { event.preventDefault(); return; }
     const downloadTab = contents
       ? [...tabs.values()].find(tab => tab.getView()?.webContents === contents) : activeTab;
-    // 保存先を指定できない場合は Electron の既定ダイアログへ流さず失敗を知らせる。
+    let filename = 'download';
+    try { filename = safeFilename(item?.getFilename?.()); } catch (_) {}
+    // 拒否した要求の操作だけを終了させる。ポップアップなど所属不明の要求は保存しない。
+    const reject = ({ notify = false, latch = false } = {}) => {
+      event.preventDefault();
+      downloadTab?.rejectDownload(item);
+      if (latch) additionalDownloadsRejected = true;
+      if (notify && !destroyed && !win.isDestroyed()) host.sendDownloadResult({ status: 'failed', filename });
+    };
+    if (destroyed || win.isDestroyed() || !sessionOpen || !downloadTab) { reject(); return; }
     if (!item || typeof item.setSavePath !== 'function' || typeof item.once !== 'function' || !app?.getPath) {
-      event.preventDefault();
-      host.sendDownloadResult({ status: 'failed', filename: 'download' });
-      return;
+      reject({ notify: true }); return;
     }
-    // 同じ DownloadItem の再配送で live 通知を重ねない。
-    if (item && seenDownloadItems.has(item)) return;
-    if (item) seenDownloadItems.add(item);
-    const filename = safeFilename(item.getFilename?.());
-    // 利用者が拒否した後は、ページからの再要求で確認ダイアログを開かない。
-    if (additionalDownloadsRejected) {
-      event.preventDefault();
-      downloadTab?.rejectDownload(item.getURLChain?.().at(-1));
-      return;
-    }
-    // ページのスクリプトが連続して要求しても無確認で保存するのは最初の 1 件だけにする。
-    if (confirmationOpen || activeDownloads.size >= MAX_ACTIVE_DOWNLOADS) {
-      event.preventDefault();
-      host.sendDownloadResult({ status: 'failed', filename });
-      return;
-    }
+    if (seenDownloadItems.has(item)) return;
+    seenDownloadItems.add(item);
+    if (additionalDownloadsRejected) { reject(); return; }
+    if (confirmationOpen || activeDownloads.size >= MAX_ACTIVE_DOWNLOADS) { reject({ notify: true }); return; }
     if (automaticDownloadUsed) {
+      const currentSession = sessionGeneration;
       confirmationOpen = true;
       let accepted = false;
       try {
@@ -897,28 +905,19 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       } catch (_) {
         accepted = false;
       } finally { confirmationOpen = false; }
-      if (!visible) { event.preventDefault(); return; }
-      if (!accepted || destroyed || win.isDestroyed()) {
-        if (!accepted) additionalDownloadsRejected = true;
-        event.preventDefault();
-        if (!destroyed && !win.isDestroyed()) {
-          downloadTab?.rejectDownload(item.getURLChain?.().at(-1));
-          host.sendDownloadResult({ status: 'failed', filename });
-        }
-        return;
-      }
+      if (!sessionOpen || currentSession !== sessionGeneration || destroyed || win.isDestroyed()) { reject(); return; }
+      if (!accepted) { reject({ notify: true, latch: true }); return; }
     }
     let savePath;
     try {
       savePath = reserveDownloadPath(app.getPath('downloads'), filename);
       item.setSavePath(savePath);
       automaticDownloadUsed = true;
+      downloadTab.acceptDownload(item);
       activeDownloads.set(item, savePath);
     } catch (_) {
       if (savePath) { try { fs.unlinkSync(savePath); } catch (_) {} }
-      event.preventDefault();
-      host.sendDownloadResult({ status: 'failed', filename });
-      return;
+      reject({ notify: true }); return;
     }
     item.once('done', async (_doneEvent, state) => {
       if (!activeDownloads.has(item)) return;
@@ -1136,16 +1135,16 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       return true;
     },
     setBounds(rect) { bounds = validateBrowserBounds(rect, win.getContentBounds()); syncBounds(); return !!bounds; },
-    setVisible(value) {
-      const nextVisible = value === true;
-      // サイドバーを閉じたときだけ、次回表示の最初の保存を新しい利用として扱う。
-      if (visible && !nextVisible) {
+    setVisible(value) { visible = value === true; syncBounds(); },
+    setSessionOpen(value) {
+      if (typeof value !== 'boolean' || sessionOpen === value) return;
+      sessionOpen = value;
+      sessionGeneration++;
+      if (!value) {
         cancelActiveDownloads();
         automaticDownloadUsed = false;
         additionalDownloadsRejected = false;
       }
-      visible = nextVisible;
-      syncBounds();
     },
     setModalCount(value) { if (!Number.isInteger(value) || value < 0) return; modalCount = value; syncBounds(); },
   };

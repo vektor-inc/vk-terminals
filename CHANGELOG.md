@@ -1,6 +1,6 @@
 # Changelog
 
-- [ 仕様変更 ] アプリ内ブラウザからのダウンロードをフォルダへ保存し、連続保存を確認し、完了・失敗を通知して Finder で表示できるように変更（[#678](https://github.com/vektor-inc/vk-terminals/issues/678)）
+- [ 仕様変更 ] アプリ内ブラウザからのダウンロードをフォルダへ保存し、連続保存を確認し、ブラウザを閉じたときに進行中の保存を中止し、完了・失敗を通知して Finder で表示できるように変更（[#678](https://github.com/vektor-inc/vk-terminals/issues/678)）
 
 ## 1.113.0
 

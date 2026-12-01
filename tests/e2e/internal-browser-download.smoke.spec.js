@@ -43,6 +43,13 @@ test('アプリ内ブラウザのダウンロードを重複名なしで保存�
     expect(await launched.app.evaluate(() => globalThis.__shownDownloads[0])).toBe(path.join(downloads, 'sample (1).txt'));
     expect(fs.readFileSync(path.join(downloads, 'sample.txt'), 'utf8')).toBe('existing');
     expect(fs.readFileSync(path.join(downloads, 'sample (1).txt'), 'utf8')).toBe('downloaded');
+    // 明示的に閉じて開き直すと、次のダウンロードは新しい初回保存枠を使う。
+    await launched.win.locator('#internal-browser-toggle').click();
+    await launched.win.locator('#internal-browser-toggle').click();
+    await address.fill(`http://127.0.0.1:${server.address().port}/download`);
+    await address.press('Enter');
+    await expect.poll(() => fs.existsSync(path.join(downloads, 'sample (2).txt'))).toBe(true);
+    expect(fs.readFileSync(path.join(downloads, 'sample (2).txt'), 'utf8')).toBe('downloaded');
     if (process.platform === 'darwin') {
       expect(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', path.join(downloads, 'sample (1).txt')])).toBeTruthy();
     }

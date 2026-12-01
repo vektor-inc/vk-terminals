@@ -40,6 +40,7 @@ function setup({ failCommand, failAttach = false, bootstrap, createBrowser = cre
     isDestroyed: () => false,
     webContents: { send(channel, state) { messages.push({ channel, state }); if (channel === 'internal-browser:state') states.push(state); } },
   }, { WebContentsView: View, session: { fromPartition: () => session }, dialog: dialog || { showMessageBoxSync: () => 1 }, app, shell, quarantine });
+  browser.setSessionOpen(true);
   browser.setVisible(true);
   browser.navigate('https://example.com/a', false, 1);
   return { browser, contents, session, states, messages, views };
@@ -202,7 +203,7 @@ for (const result of ['completed', 'cancelled', 'download-started', 'failed']) {
       await contents.download();
     }
     const expected = { ...states.at(-1) };
-    assert.equal(expected.navigationResult, result);
+    assert.equal(expected.navigationResult, result === 'download-started' ? 'cancelled' : result);
     assert.equal(expected.navigationRequestId, 2);
     // 別 URL と同じ URL のイベントを、終了後にも繰り返し配送する。
     emitOldEvents(contents, 'https://example.com/a');
@@ -338,7 +339,7 @@ test('ダウンロード応答と debugger の切断を明示的に処理する'
   await flushBrowserLoads();
   assert.equal(states.at(-1).navigationResult, 'download-started');
   session.emit('will-download', { preventDefault() {} }, { getURLChain: () => ['https://example.com/a'] });
-  assert.equal(states.at(-1).navigationResult, 'download-started');
+  assert.equal(states.at(-1).navigationResult, 'cancelled');
   browser.navigate('https://example.com/b', false, 2);
   await flushBrowserLoads();
   contents.debugger.emit('detach', {}, 'target closed');
@@ -560,7 +561,7 @@ for (const [via, disposition] of [['window.open', 'new-window'], ['target=_blank
       if (noticeFirst) notice();
       await opened.download();
       if (!noticeFirst) notice();
-      assert.equal(states.at(-1).navigationResult, 'download-started');
+      assert.equal(states.at(-1).navigationResult, 'cancelled');
       assert.equal(states.at(-1).url, '');
       assert.equal(states.at(-1).navigationOperationId, operation);
       assert.equal(states.at(-1).navigationRequestId, null);
@@ -1503,7 +1504,7 @@ test('追加確認中にサイドバーを閉じると保存も拒否状態も�
   try {
     const { session, messages, browser: created } = setup({
       app: { getPath: () => directory },
-      dialog: { showMessageBoxSync() { confirmations++; browser.setVisible(false); return 0; } },
+      dialog: { showMessageBoxSync() { confirmations++; browser.setSessionOpen(false); browser.setVisible(false); return 0; } },
     });
     browser = created;
     const item = name => Object.assign(new EventEmitter(), {
@@ -1520,6 +1521,7 @@ test('追加確認中にサイドバーを閉じると保存も拒否状態も�
     assert.equal(second.savePath, undefined);
     assert.equal(confirmations, 1);
     assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, 0);
+    browser.setSessionOpen(true);
     browser.setVisible(true);
     assert.equal(emit(item('new-first.txt')), false);
     assert.equal(confirmations, 1);
@@ -1600,7 +1602,7 @@ test('非表示中の要求を黙って拒否し、再表示ごとに直接保�
     assert.equal(emit(first), false);
     const second = item('second.txt');
     assert.equal(emit(second), true);
-    assert.equal(states.at(-1).navigationResult, 'cancelled');
+    assert.equal(states.at(-1).navigationResult, 'download-started');
     const stateCount = states.length;
     const noticeCount = messages.filter(message => message.channel === 'internal-browser:download').length;
     assert.equal(emit(item('third.txt')), true);
@@ -1609,6 +1611,9 @@ test('非表示中の要求を黙って拒否し、再表示ごとに直接保�
     assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, noticeCount);
 
     browser.setVisible(false);
+    assert.equal(first.cancelled, undefined);
+    browser.setVisible(true);
+    browser.setSessionOpen(false);
     assert.equal(first.cancelled, true);
     assert.equal(fs.existsSync(first.savePath), false);
     for (const hidden of [item('hidden.txt'), item('hidden-again.txt')]) {
@@ -1618,6 +1623,7 @@ test('非表示中の要求を黙って拒否し、再表示ごとに直接保�
     browser.setVisible(false);
     assert.equal(confirmations, 1);
     assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, noticeCount);
+    browser.setSessionOpen(true);
     browser.setVisible(true);
     const reopenedFirst = item('reopened-first.txt');
     assert.equal(emit(reopenedFirst), false);
@@ -1625,7 +1631,9 @@ test('非表示中の要求を黙って拒否し、再表示ごとに直接保�
     assert.equal(confirmations, 1);
     assert.equal(emit(item('reopened-second.txt')), true);
     assert.equal(confirmations, 2);
+    browser.setSessionOpen(false);
     browser.setVisible(false);
+    browser.setSessionOpen(true);
     browser.setVisible(true);
     const nextFirst = item('next-first.txt');
     assert.equal(emit(nextFirst), false);
@@ -1655,7 +1663,7 @@ test('拒否した要求の CDP ダウンロード応答が後から届いても
     session.emit('will-download', { preventDefault() { prevented = true; } }, item('second.txt'), contents);
     assert.equal(prevented, true);
     await contents.download();
-    assert.equal(states.at(-1).navigationResult, 'cancelled');
+    assert.equal(states.at(-1).navigationResult, 'download-started');
     assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, 1);
     browser.destroy();
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
@@ -1690,6 +1698,116 @@ test('追加ダウンロードを拒否すると保存せず、quarantine 失敗
     assert.equal(confirmations, 1);
     assert.equal(second.savePath, undefined);
     assert.equal(fs.existsSync(path.join(directory, 'second.txt')), false);
+    browser.destroy();
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+// 拒否した will-download と遅延した Page.navigate 応答は、同じ操作に帰属する。
+for (const reason of ['confirmation', 'limit', 'session-closed']) {
+  test(`リダイレクト後の拒否が遅い CDP 応答を上書きする: ${reason}`, async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-reject-attribution-'));
+    try {
+      const { browser, contents, session, states } = setup({
+        app: { getPath: () => directory },
+        dialog: { showMessageBoxSync: () => reason === 'limit' ? 0 : 1 },
+      });
+      const item = (name, chain = []) => Object.assign(new EventEmitter(), {
+        getFilename: () => name, getURLChain: () => chain,
+        setSavePath(target) { this.savePath = target; },
+      });
+      const emit = downloadItem => {
+        let prevented = false;
+        session.emit('will-download', { preventDefault() { prevented = true; } }, downloadItem, contents);
+        return prevented;
+      };
+      await flushBrowserLoads();
+      if (reason !== 'session-closed') {
+        for (let index = 0; index < (reason === 'limit' ? 3 : 1); index++) {
+          assert.equal(emit(item(`accepted-${index}.txt`)), false);
+        }
+      }
+      browser.navigate('https://example.com/source', false, 2);
+      await flushBrowserLoads();
+      contents.debugger.emit('message', {}, 'Network.requestWillBeSent', {
+        type: 'Document', frameId: 'main', loaderId: contents.loads.at(-1).loaderId,
+        requestId: contents.loads.at(-1).requestId,
+        request: { url: 'https://cdn.example.net/final' },
+      });
+      if (reason === 'session-closed') browser.setSessionOpen(false);
+      assert.equal(emit(item('rejected.txt', [
+        'HTTPS://EXAMPLE.COM:443/source', 'https://cdn.example.net/final',
+      ])), true);
+      await contents.download();
+      assert.equal(states.at(-1).navigationResult, 'cancelled');
+      assert.equal(states.at(-1).navigationRequestId, 2);
+      browser.destroy();
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+}
+
+test('表示の一時変更では保存枠と拒否ラッチを保ち、利用セッションの閉鎖だけが中止してリセットする', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-session-visibility-'));
+  try {
+    let confirmations = 0;
+    const { browser, session } = setup({
+      app: { getPath: () => directory },
+      dialog: { showMessageBoxSync() { confirmations++; return 1; } },
+    });
+    const item = name => Object.assign(new EventEmitter(), {
+      getFilename: () => name, setSavePath(target) { this.savePath = target; },
+      cancel() { this.cancelled = true; this.emit('done', {}, 'cancelled'); },
+    });
+    const emit = downloadItem => {
+      let prevented = false;
+      session.emit('will-download', { preventDefault() { prevented = true; } }, downloadItem);
+      return prevented;
+    };
+    const first = item('first.txt');
+    assert.equal(emit(first), false);
+    browser.setVisible(false);
+    browser.setVisible(true);
+    assert.equal(first.cancelled, undefined);
+    assert.equal(emit(item('second.txt')), true);
+    assert.equal(confirmations, 1);
+    browser.setVisible(false);
+    browser.setVisible(true);
+    assert.equal(emit(item('third.txt')), true);
+    assert.equal(confirmations, 1);
+    browser.setSessionOpen(false);
+    assert.equal(first.cancelled, true);
+    assert.equal(fs.existsSync(first.savePath), false);
+    assert.equal(emit(item('closed.txt')), true);
+    browser.setSessionOpen(true);
+    assert.equal(emit(item('new-first.txt')), false);
+    assert.equal(confirmations, 1);
+    browser.destroy();
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('所属タブ不明のポップアップ要求は拒否し、選択中タブの結果を変更しない', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-unknown-tab-'));
+  try {
+    const { browser, contents, session, states } = setup({ app: { getPath: () => directory } });
+    await flushBrowserLoads();
+    await contents.download();
+    const before = states.at(-1);
+    let prevented = false;
+    session.emit('will-download', { preventDefault() { prevented = true; } }, Object.assign(new EventEmitter(), {
+      getFilename: () => 'popup.txt', getURLChain: () => ['https://example.com/a'],
+      setSavePath() { assert.fail('unknown tab must not save'); },
+    }), {});
+    assert.equal(prevented, true);
+    assert.equal(states.at(-1), before);
+    assert.deepEqual(fs.readdirSync(directory), []);
     browser.destroy();
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

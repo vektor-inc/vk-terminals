@@ -67,6 +67,7 @@ ipcMain.handle('internal-browser:home-available', (event) => {
 });
 ipcMain.on('internal-browser:bounds', (event, rect) => { if (isInternalBrowserSender(event)) internalBrowser?.setBounds(rect); });
 ipcMain.on('internal-browser:visible', (event, visible) => { if (isInternalBrowserSender(event)) internalBrowser?.setVisible(visible); });
+ipcMain.on('internal-browser:session-open', (event, open) => { if (isInternalBrowserSender(event) && typeof open === 'boolean') internalBrowser?.setSessionOpen(open); });
 ipcMain.on('internal-browser:modal-count', (event, count) => { if (isInternalBrowserSender(event)) internalBrowser?.setModalCount(count); });
 const pty = require('node-pty');
 const path = require('path');

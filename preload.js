@@ -98,6 +98,7 @@ const SEND_CHANNELS = new Set([
   'terminal:restore-abandon',
   'internal-browser:bounds',
   'internal-browser:visible',
+  'internal-browser:session-open',
   'internal-browser:modal-count',
   'terminal:pane-screen-response',
 ]);

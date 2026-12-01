@@ -659,7 +659,7 @@ test('ホーム失敗は閉じると消え、閉じた後の遅延した失敗�
       syncInternalBrowserEmptyView() {},
       externalUrlToastEl: { dataset: { persistent: 'true' }, hidden: false },
       document: { activeElement: null, getElementById: () => ({ focus() {} }) },
-      VKIpc: { invoke: () => pending.promise },
+      VKIpc: { invoke: () => pending.promise, send() {} },
       setInternalBrowserHomeNotice: value => notices.push(value),
       syncInternalBrowserLayout() {},
       showGenericToast: message => { toasts.push(message); return false; },
@@ -785,7 +785,7 @@ test('タイトルバーから空状態を開くと表示後にURL欄へ移り�
   const context = vm.createContext({ document, internalBrowserSidebar: sidebar,
     internalBrowserOpen: false, internalBrowserHasPage: false, internalBrowserWide: null,
     internalBrowserHomeRequestGeneration: 0, internalBrowserPendingUrl: '',
-    VKIpc: { invoke: async channel => { calls.push(channel); return true; } },
+    VKIpc: { invoke: async channel => { calls.push(channel); return true; }, send() {} },
     hideInternalBrowserContent: element => { element.hidden = true; },
     // 切り替えのアニメーション（issue #629）は即時に反映する形で置き換える。
     animateLayoutChange: update => update(),
@@ -2032,4 +2032,30 @@ test('後ろにいる間に読み込みが終わった・中止した・置き�
   draft.handlers['internal-browser:state']({ ...base, url: 'https://example.com/c', navigationResult: 'completed', navigationRequestId: null, navigationOperationId: 2, selected: true });
   assert.equal(draft.elements['.internal-browser-url'].value, '書きかけ');
   assert.equal(draft.read('internalBrowserUrl'), 'https://example.com/c');
+});
+
+
+test('利用セッションの IPC は実際の開閉遷移だけで送る', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const setter = source.match(/function setInternalBrowserOpen\([^]*?\n\}/)?.[0];
+  assert.ok(setter);
+  const sends = [];
+  const context = vm.createContext({
+    internalBrowserOpen: false, internalBrowserHasPage: true, internalBrowserWide: false,
+    internalBrowserHomeRequestGeneration: 0,
+    internalBrowserSidebar: { contains: () => false, querySelector: () => ({ textContent: '' }) },
+    document: { activeElement: null, getElementById: () => ({ focus() {} }) },
+    VKIpc: { send(channel, value) { sends.push([channel, value]); } },
+    syncInternalBrowserEmptyView() {}, syncInternalBrowserLayout() {},
+    setInternalBrowserHomeNotice() {},
+  });
+  const setOpen = vm.runInContext(`${setter}\nsetInternalBrowserOpen`, context);
+  setOpen(true, { focus: 'preserve' });
+  setOpen(true, { focus: 'preserve' });
+  setOpen(false);
+  setOpen(false);
+  assert.deepEqual(sends, [
+    ['internal-browser:session-open', true],
+    ['internal-browser:session-open', false],
+  ]);
 });

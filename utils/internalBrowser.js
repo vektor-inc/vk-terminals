@@ -848,6 +848,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   const MAX_ACTIVE_DOWNLOADS = 3;
   let automaticDownloadUsed = false;
   let confirmationOpen = false;
+  let additionalDownloadsRejected = false;
   let nextDownloadId = 0;
   const saveDownload = (event, item) => {
     if (destroyed || win.isDestroyed()) { event.preventDefault(); return; }
@@ -861,6 +862,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     if (item && seenDownloadItems.has(item)) return;
     if (item) seenDownloadItems.add(item);
     const filename = safeFilename(item.getFilename?.());
+    // 利用者が拒否した後は、ページからの再要求で確認ダイアログを開かない。
+    if (additionalDownloadsRejected) { event.preventDefault(); return; }
     // ページのスクリプトが連続して要求しても無確認で保存するのは最初の 1 件だけにする。
     if (confirmationOpen || activeDownloads.size >= MAX_ACTIVE_DOWNLOADS) {
       event.preventDefault();
@@ -881,6 +884,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
         accepted = false;
       } finally { confirmationOpen = false; }
       if (!accepted || destroyed || win.isDestroyed()) {
+        if (!accepted) additionalDownloadsRejected = true;
         event.preventDefault();
         if (!destroyed && !win.isDestroyed()) host.sendDownloadResult({ status: 'failed', filename });
         return;

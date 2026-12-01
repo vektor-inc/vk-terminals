@@ -1691,7 +1691,7 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
     await contents.download();
     assert.equal(messages.at(-1).navigationResult, 'download-started');
     assert.equal(messages.at(-1).pendingUrl, '');
-    assert.equal(navigationStatus.textContent, 'ダウンロードを開始しました');
+    assert.equal(navigationStatus.textContent, 'ダウンロードの結果を確認しています');
     assert.equal(target.textContent.includes('ダウンロード先'), false);
     browser.publish();
     contents.emit('did-stop-loading');

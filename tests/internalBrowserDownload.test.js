@@ -11,6 +11,7 @@ test('サーバー由来の名前をフォルダ内のファイル名に限定�
   assert.equal(safeFilename('../../evil.zip'), 'evil.zip');
   assert.equal(safeFilename('..\\evil.zip'), 'evil.zip');
   assert.equal(safeFilename('..'), 'download');
+  assert.equal(safeFilename('safe\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069.zip'), 'safe.zip');
 });
 
 test('同じ名前を上書きせず、連続保存にも別名を確保する', () => {

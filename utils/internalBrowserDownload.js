@@ -8,7 +8,7 @@ const runFile = promisify(execFile);
 
 // DownloadItem.getFilename() はサーバー由来なので、保存先のディレクトリ成分を捨てる。
 function safeFilename(filename) {
-  const name = String(filename || '').split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f]/g, '').trim();
+  const name = String(filename || '').split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
   return name && name !== '.' && name !== '..' ? name : 'download';
 }
 

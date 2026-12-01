@@ -131,7 +131,7 @@ test('古い通知を捨てる操作番号は、タブをまたいで 1 つの�
   await flushBrowserLoads();
 });
 
-test('破棄するとすべてのタブのページを閉じ、ダウンロードの検査を外す', () => {
+test('破棄するとすべてのタブのページを閉じ、ダウンロードの受け付けを外す', () => {
   const { browser, session, views } = setup();
   const secondId = browser.addTab();
   browser.navigate('https://example.com/a', false, 1);

@@ -834,7 +834,7 @@ VKIpc.on('internal-browser:state', state => {
     // 失敗は既存の error role=status が具体的な対象とともに通知する。
     failed: '',
     cancelled: 'ページの移動を中止しました',
-    'download-started': 'ダウンロードを開始しました',
+    'download-started': 'ダウンロードの結果を確認しています',
     // 読み込み案内が消えるだけにならないよう、別操作による置換も通知する。
     superseded: '別の操作で読み込みが置き換えられました',
   };

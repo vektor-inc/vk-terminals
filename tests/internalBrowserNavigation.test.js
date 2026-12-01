@@ -1492,6 +1492,51 @@ test('追加ダウンロードの確認中に画面が破棄されても保存�
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+for (const outcome of ['cancel', 'dialog-error']) {
+  test(`追加ダウンロードを拒否した後の要求は確認を繰り返さず拒否する: ${outcome}`, async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-download-reject-'));
+    let confirmations = 0;
+    try {
+      const { browser, session, messages } = setup({ app: { getPath: () => directory },
+        dialog: { showMessageBoxSync() {
+          confirmations++;
+          if (outcome === 'dialog-error') throw new Error('dialog unavailable');
+          return 1;
+        } },
+      });
+      const item = name => Object.assign(new EventEmitter(), {
+        getFilename: () => name, setSavePath(target) { this.savePath = target; },
+      });
+      const emit = downloadItem => {
+        let prevented = false;
+        session.emit('will-download', { preventDefault() { prevented = true; } }, downloadItem);
+        return prevented;
+      };
+      assert.equal(emit(item('first.txt')), false);
+      assert.equal(emit(item('second.txt')), true);
+      assert.equal(confirmations, 1);
+      const notices = () => messages.filter(entry => entry.channel === 'internal-browser:download');
+      assert.equal(notices().length, 1);
+      assert.deepEqual(notices()[0].state, { status: 'failed', filename: 'second.txt' });
+
+      // 通常のページ移動と連続要求では、拒否を解除しない。
+      browser.navigate('https://example.com/next');
+      await flushBrowserLoads();
+      for (const name of ['third.txt', 'fourth.txt']) {
+        const repeated = item(name);
+        assert.equal(emit(repeated), true);
+        assert.equal(repeated.savePath, undefined);
+      }
+      assert.equal(confirmations, 1);
+      assert.equal(notices().length, 1);
+      browser.destroy();
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+}
+
 test('追加ダウンロードを拒否すると保存せず、quarantine 失敗時はファイルを消して失敗通知する', async () => {
   const fs = require('node:fs');
   const os = require('node:os');

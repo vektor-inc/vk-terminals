@@ -2800,10 +2800,17 @@ button.sidebar-section-header:hover {
 }
 
 /* ─── Empty grid placeholder（全ペイン格納中の行き止まり回避, issue #89）──────── */
+#root:has(.grid-empty) {
+  bottom: var(--vktm-empty-grid-notice-reserve, 0px);
+}
+/* サイドバーを開いたままでも、空グリッドの説明と操作に必要な幅を残す。 */
+#root.sidebar-open:not(.internal-browser-open):has(.grid-empty) .sidebar {
+  max-width: max(0px, calc(100% - 150px));
+}
 .grid.grid-empty {
   display: flex;
-  align-items: center;
   justify-content: center;
+  overflow-y: auto;
   container-type: inline-size;
   container-name: empty-grid;
 }
@@ -2811,6 +2818,8 @@ button.sidebar-section-header:hover {
   box-sizing: border-box;
   width: 100%;
   max-width: 420px;
+  /* 通知で縦の空きが減ったときは先頭からスクロールできる位置に寄せる。 */
+  margin-block: auto;
   padding: 24px 8px;
   text-align: center;
   color: #c9d1d9;
@@ -2879,6 +2888,9 @@ button.sidebar-section-header:hover {
     width: 100%;
     padding: 8px;
     font-size: 12px;
+    white-space: normal;
+    word-break: auto-phrase;
+    overflow-wrap: anywhere;
   }
 }
 

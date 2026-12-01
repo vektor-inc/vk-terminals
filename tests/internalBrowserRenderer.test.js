@@ -973,7 +973,13 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
   const reserve = source.match(/function internalBrowserToastReserve\([\s\S]*?\n\}/)[0];
   const focusTraps = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
   const frames = [];
-  const toast = { hidden: false, getBoundingClientRect: () => ({ height: toastHeight }) };
+  const toast = {
+    hidden: false,
+    classList: { contains: name => isDownloadNotice && name === 'vk-download-notice' },
+    getBoundingClientRect: () => ({ height: toastHeight }),
+  };
+  let isDownloadNotice = false;
+  let layerBottom = 746;
   let contentHeight = 45.6;
   let availableHeight = 662;
   let toastHeight = 45.6;
@@ -993,7 +999,7 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
     get scrollHeight() { return contentHeight; },
     get clientHeight() { return Math.min(contentHeight, parseFloat(style.maxHeight) || contentHeight); },
     querySelectorAll: () => [toast],
-    getBoundingClientRect: () => ({ bottom: 746, top: 746 - Math.min(contentHeight, parseFloat(style.maxHeight) || contentHeight) }),
+    getBoundingClientRect: () => ({ bottom: layerBottom, top: layerBottom - layer.clientHeight }),
   };
   const context = vm.createContext({
     document: {
@@ -1049,7 +1055,12 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
   assert.equal(style.maxHeight, '');
   toast.hidden = false;
   context.internalBrowserOpen = false;
+  layerBottom = 784;
+  // 汎用トースト単独では空グリッドの高さを変えない。
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  // ダウンロード通知があるときは上下16pxの余白を含めて確保する。
+  isDownloadNotice = true;
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 392);
   assert.equal(style.maxHeight, '360px');
   assert.equal(classes.has('vk-toast-layer--scrollable'), true);
   for (const modalClass of ['settings-overlay', 'confirm-overlay']) {
@@ -1058,14 +1069,16 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
     frames.shift()();
     assert.equal(style.maxHeight, '', modalClass);
     assert.equal(classes.has('vk-toast-layer--scrollable'), false, modalClass);
+    assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0, modalClass);
     vm.runInContext('focusTraps.change(0)', context);
     overlayClass = '';
     frames.shift()();
     assert.equal(style.maxHeight, '360px', modalClass);
     assert.equal(classes.has('vk-toast-layer--scrollable'), true, modalClass);
+    assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 392, modalClass);
   }
   toastHeight = 700;
-  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);
+  assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 512);
   assert.equal(style.maxHeight, '480px');
   toast.hidden = true;
   assert.equal(vm.runInContext('internalBrowserToastReserve(false)', context), 0);

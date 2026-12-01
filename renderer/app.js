@@ -406,7 +406,9 @@ function syncInternalBrowserLayout() {
   root.classList.toggle('internal-browser-open', internalBrowserOpen);
   document.getElementById('internal-browser-toggle')?.setAttribute('aria-pressed', String(internalBrowserOpen));
   // トーストの位置は上のクラス・幅の反映後に決まるため、ページ領域を測る直前に空ける。
-  internalBrowserSidebar.style.paddingBottom = `${internalBrowserToastReserve(toastAtCorner)}px`;
+  const toastReserve = internalBrowserToastReserve(toastAtCorner);
+  internalBrowserSidebar.style.paddingBottom = `${internalBrowserOpen ? toastReserve : 0}px`;
+  root.style.setProperty('--vktm-empty-grid-notice-reserve', `${internalBrowserOpen ? 0 : toastReserve}px`);
   const page = internalBrowserSidebar.querySelector('.internal-browser-page');
   if (page) {
     const rect = page.getBoundingClientRect();
@@ -2431,7 +2433,8 @@ const EXTERNAL_URL_TOAST_COPY_ARIA_LABEL = '開けなかったURLをコピー';
 // 全面表示と、左サイドバーを閉じた広く表示（issue #613）のアプリ内ブラウザでは、
 // ページ（WebContentsView）が HTML より前面に描かれ、トーストを逃がせる余白も画面に残らない。
 // トーストは body 直下から動かさず（理由は上のコメント参照）、表示中だけページ領域の下端を
-// 詰めて置き場所を空ける。返すのは詰める高さ（px）。トーストの上に、右・下と同じ 16px の間隔を残す。
+// 詰めて置き場所を空ける。ブラウザを閉じた後は、通知と空グリッドの操作を分けるために使う。
+// 返すのは詰める高さ（px）。トーストの上に、右・下と同じ 16px の間隔を残す。
 function internalBrowserToastReserve(toastAtCorner) {
   if (!externalUrlToastLayerEl) return 0;
   // モーダル中は通常の通知配置へ戻す。
@@ -2453,6 +2456,9 @@ function internalBrowserToastReserve(toastAtCorner) {
     const maximumLayerHeight = Math.min(Math.max(0, viewportHeight - 32), Math.floor(viewportHeight * 0.6), Math.max(Math.floor(viewportHeight * 0.45), Math.ceil(newestHeight)));
     externalUrlToastLayerEl.style.maxHeight = `${maximumLayerHeight}px`;
     externalUrlToastLayerEl.classList.toggle('vk-toast-layer--scrollable', externalUrlToastLayerEl.scrollHeight > externalUrlToastLayerEl.clientHeight);
+    if (!internalBrowserOpen && visible.some(toast => toast.classList.contains('vk-download-notice'))) {
+      return Math.ceil(viewportHeight - externalUrlToastLayerEl.getBoundingClientRect().top) + 16;
+    }
     return 0;
   }
   const page = internalBrowserSidebar.querySelector('.internal-browser-page');
@@ -2625,10 +2631,14 @@ function ensureExternalUrlToast() {
   // モーダルの開閉や画面サイズの変更で本文のスクロール領域が変わる。
   new ResizeObserver(() => syncExternalUrlToastMessageTabStop(message)).observe(message);
   // 表示・本文の差し替え・消去のどれでも箱の大きさが変わる。トーストを右下に出す状態
-  // （全面表示・左サイドバーを閉じた広く表示）ではその都度ページ領域を詰め直す必要があるため、
-  // 経路ごとに呼ばず大きさの変化で同期する。
+  // （全面表示・左サイドバーを閉じた広く表示・ブラウザを閉じた後のダウンロード通知）
+  // ではその都度表示領域を詰め直す必要があるため、大きさの変化で同期する。
   new ResizeObserver(() => {
-    if (document.getElementById('root')?.classList.contains('internal-browser-toast-corner')) syncInternalBrowserLayout();
+    const root = document.getElementById('root');
+    if (root?.classList.contains('internal-browser-toast-corner')
+      || (!internalBrowserOpen && root?.querySelector('.grid-empty') && layer.querySelector('.vk-download-notice'))) {
+      syncInternalBrowserLayout();
+    }
   }).observe(toast);
   return toast;
 }

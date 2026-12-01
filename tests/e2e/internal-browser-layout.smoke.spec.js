@@ -17,11 +17,12 @@ test.beforeEach(async ({ page }) => {
     'clearExternalUrlToastTimer', 'externalUrlToastShouldHoldOpen', 'reconsiderExternalUrlToastTimer',
     'setExternalUrlToastMessage', 'syncExternalUrlToastMessageTabStop',
     'setExternalUrlToastInteractive', 'showGenericToast',
+    'renderEmptyGrid', 'openAddonPaneConfirmDialog',
   ].map(name => source.match(new RegExp(`function ${name}\\([^]*?\\n\\}`))[0]).join('\n');
   const focusTraps = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
   const downloadNotices = source.slice(source.indexOf('const internalBrowserDownloadNotices = new Map();'), source.indexOf('// ─── タブ（issue #644）'));
   await page.setViewportSize({ width: 600, height: 800 });
-  await page.setContent(`<button id="menu-btn">メニュー</button><button id="internal-browser-toggle">ブラウザ</button>
+  await page.setContent(`<!doctype html><html lang="ja"><button id="menu-btn">メニュー</button><button id="internal-browser-toggle">ブラウザ</button>
     <div id="root"><aside id="sidebar" class="sidebar" style="--vktm-sidebar-width:300px"><button id="left-item">項目</button></aside>
     <main class="grid"><button id="terminal">ターミナル</button></main>
     <aside id="internal-browser-sidebar" class="internal-browser-sidebar" hidden>${toolbar}</aside></div>`);
@@ -50,6 +51,13 @@ test.beforeEach(async ({ page }) => {
     const EXTERNAL_URL_TOAST_COPY_LABEL = 'URLをコピー';
     const EXTERNAL_URL_TOAST_COPY_ARIA_LABEL = '開けなかったURLをコピー';
     let copiedUrl = '';
+    let tree = null, addPaneClicks = 0, addonPaneConfirmOpen = false;
+    const holderPaneCreationWarning = '', focusedPaneId = null, newPaneStartupDir = null;
+    const newPaneAutoLaunchClaude = false;
+    const withInheritedEngine = options => options;
+    const addPane = () => { addPaneClicks++; };
+    const addonWidgetViewController = null;
+    const escapeLayers = { register: () => () => {} };
     const VKClipboard = { writeText: async url => { copiedUrl = url; return true; } };
     const setupPanel = null;
     const gridDims = () => ({ cols: 1 });
@@ -488,15 +496,52 @@ test('ブラウザを閉じた状態で設定・確認モーダルを開くと�
   }
 });
 
-for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [1280, 800]]) {
+test('390pxでサイドバーを開いたまま空グリッドの説明と操作名が収まる', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 700 });
+  await page.evaluate(() => {
+    tree = { stashOrder: ['stashed-pane'] };
+    document.querySelector('.grid').replaceWith(renderEmptyGrid());
+    setSidebarOpen(true);
+  });
+  const sidebarItem = page.locator('#left-item');
+  await expect(sidebarItem).toBeFocused();
+  const add = page.getByRole('button', { name: '新規ペインを追加', exact: true });
+  const restore = page.getByRole('button', { name: 'サイドバーを開いて格納したペインを戻す' });
+  for (const item of [page.locator('.grid-empty-title'), page.locator('.grid-empty-desc'), add, restore]) {
+    await expect(item).toBeInViewport({ ratio: 1 });
+    const textFits = await item.evaluate(el => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const box = el.getBoundingClientRect();
+      return [...range.getClientRects()].every(rect => rect.left >= box.left && rect.right <= box.right);
+    });
+    expect(textFits, item.toString()).toBe(true);
+  }
+  await expect(add).toHaveText('新規ペインを追加');
+  await restore.click();
+  await expect(sidebarItem).toBeFocused();
+  await add.click();
+  expect(await page.evaluate(() => addPaneClicks)).toBe(1);
+  await page.evaluate(() => showGenericToast('設定を保存しました', 'default', { persistent: true }));
+  const toast = page.locator('.vk-toast');
+  await expect(toast).toBeInViewport({ ratio: 1 });
+  await toast.getByRole('button', { name: '閉じる' }).click();
+  await expect(toast).toBeHidden();
+});
+
+for (const [width, height] of [[390, 700], [600, 400], [640, 480], [641, 400], [600, 481], [1280, 800]]) {
   test(`${width}×${height}で設定・確認・重ねたモーダルと汎用トーストを別々に操作できる`, async ({ page }) => {
     await page.setViewportSize({ width, height });
     await page.evaluate(() => {
       EXTERNAL_URL_TOAST_AUTO_DISMISS_MS = 5000;
-      window.notifyDownload({ status: 'completed', filename: 'saved.txt', id: 1 });
+      document.querySelector('.grid').replaceWith(renderEmptyGrid());
+      setSidebarOpen(true);
+      for (let id = 1; id <= 10; id++) window.notifyDownload({ status: 'completed', filename: `file-${id}.txt`, id });
     });
     const toast = page.locator('.vk-toast:not(.vk-download-notice)');
-    const notice = page.locator('.vk-download-notice');
+    const layer = page.locator('.vk-toast-layer');
+    const notice = page.locator('.vk-download-notice').last();
+    const add = page.getByRole('button', { name: '新規ペインを追加', exact: true });
     const copy = toast.getByRole('button', { name: '開けなかったURLをコピー' });
     const close = toast.getByRole('button', { name: '閉じる' });
     const settings = page.locator('.settings-modal');
@@ -539,6 +584,15 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
         }), target.toString()).toBe(true);
       }
     };
+    const expectRestored = async () => {
+      await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
+      await expect(notice).toBeInViewport({ ratio: 0.99 });
+      await expect(add).toBeInViewport({ ratio: 1 });
+      const [actionBox, layerBox] = await Promise.all([add.boundingBox(), layer.boundingBox()]);
+      expect(layerBox.y - (actionBox.y + actionBox.height)).toBeGreaterThanOrEqual(16);
+      await add.click({ trial: true });
+      await notice.getByRole('button', { name: 'Finder で表示' }).click({ trial: true });
+    };
     const copyAndClose = async () => {
       await copy.click();
       await expect(toast).toHaveText(/URLをコピーしました/);
@@ -553,12 +607,36 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
       field, settings.locator('.settings-footer'), settings.getByRole('button', { name: '保存' }),
       settings.getByRole('button', { name: 'キャンセル' })];
 
+    await expectRestored();
     await showFailure();
     await expect(close).toBeHidden();
     await openModal('confirm');
     await expectClear(confirm, confirmTargets);
     await copyAndClose();
     await confirm.locator('.confirm-cancel').click();
+    await expectRestored();
+
+    if (width === 390 || (width === 600 && height === 400)) {
+      const addon = page.locator('.confirm-addon-pane-modal');
+      const cancel = addon.getByRole('button', { name: 'キャンセル' });
+      await page.evaluate(() => {
+        void openAddonPaneConfirmDialog({
+          listTitle: '追加リスト',
+          cardTitle: '作業カード',
+          cwd: '/work/project',
+          initialPrompt: '作業手順を確認してください。\n'.repeat(30),
+        }, 'codex');
+      });
+      await expect(cancel).toBeFocused();
+      await expect(notice).not.toBeInViewport();
+      await expect(notice).toHaveAttribute('aria-live', 'polite');
+      await showFailure();
+      await expectClear(addon, [cancel, addon.getByRole('button', { name: '起動する' })]);
+      await copyAndClose();
+      await expect(cancel).toBeFocused();
+      await cancel.click();
+      await expectRestored();
+    }
 
     await openModal('settings');
     const original = await settings.boundingBox();
@@ -590,8 +668,11 @@ for (const [width, height] of [[600, 400], [640, 480], [641, 400], [600, 481], [
     await expect.poll(() => message.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
     await close.click();
     await settings.locator('.settings-cancel').click();
-    await expect(notice).toBeInViewport({ ratio: 1 });
-    await notice.getByRole('button', { name: 'Finder で表示' }).click({ trial: true });
+    await expectRestored();
+    await notice.getByRole('button', { name: '閉じる' }).click();
+    await expect(page.locator('.vk-download-notice')).toHaveCount(9);
+    await add.click();
+    expect(await page.evaluate(() => addPaneClicks)).toBe(1);
   });
 }
 

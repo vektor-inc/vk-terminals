@@ -40,6 +40,7 @@ function setup({ failCommand, failAttach = false, bootstrap, createBrowser = cre
     isDestroyed: () => false,
     webContents: { send(channel, state) { messages.push({ channel, state }); if (channel === 'internal-browser:state') states.push(state); } },
   }, { WebContentsView: View, session: { fromPartition: () => session }, dialog: dialog || { showMessageBoxSync: () => 1 }, app, shell, quarantine });
+  browser.setVisible(true);
   browser.navigate('https://example.com/a', false, 1);
   return { browser, contents, session, states, messages, views };
 }
@@ -1492,6 +1493,40 @@ test('追加ダウンロードの確認中に画面が破棄されても保存�
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('追加確認中にサイドバーを閉じると保存も拒否状態も次の表示へ持ち越さない', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-download-hide-'));
+  let browser;
+  let confirmations = 0;
+  try {
+    const { session, messages, browser: created } = setup({
+      app: { getPath: () => directory },
+      dialog: { showMessageBoxSync() { confirmations++; browser.setVisible(false); return 0; } },
+    });
+    browser = created;
+    const item = name => Object.assign(new EventEmitter(), {
+      getFilename: () => name, setSavePath(target) { this.savePath = target; },
+    });
+    const emit = downloadItem => {
+      let prevented = false;
+      session.emit('will-download', { preventDefault() { prevented = true; } }, downloadItem);
+      return prevented;
+    };
+    assert.equal(emit(item('first.txt')), false);
+    const second = item('second.txt');
+    assert.equal(emit(second), true);
+    assert.equal(second.savePath, undefined);
+    assert.equal(confirmations, 1);
+    assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, 0);
+    browser.setVisible(true);
+    assert.equal(emit(item('new-first.txt')), false);
+    assert.equal(confirmations, 1);
+    browser.destroy();
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 for (const outcome of ['cancel', 'dialog-error']) {
   test(`追加ダウンロードを拒否した後の要求は確認を繰り返さず拒否する: ${outcome}`, async () => {
     const fs = require('node:fs');
@@ -1536,6 +1571,95 @@ for (const outcome of ['cancel', 'dialog-error']) {
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   });
 }
+
+test('非表示中の要求を黙って拒否し、再表示ごとに直接保存と追加確認をやり直す', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-download-session-'));
+  let confirmations = 0;
+  try {
+    const { browser, contents, session, states, messages } = setup({
+      app: { getPath: () => directory },
+      dialog: { showMessageBoxSync() { confirmations++; return 1; } },
+    });
+    const item = name => Object.assign(new EventEmitter(), {
+      getFilename: () => name, setSavePath(target) { this.savePath = target; },
+      cancel() { this.cancelled = true; this.emit('done', {}, 'cancelled'); },
+    });
+    const emit = downloadItem => {
+      let prevented = false;
+      session.emit('will-download', { preventDefault() { prevented = true; } }, downloadItem);
+      return prevented;
+    };
+    // ダウンロードで終わった操作の結果表示は、拒否時に一度だけ確定する。
+    await flushBrowserLoads();
+    await contents.download();
+    assert.equal(states.at(-1).navigationResult, 'download-started');
+    const first = item('first.txt');
+    assert.equal(emit(first), false);
+    const second = item('second.txt');
+    assert.equal(emit(second), true);
+    assert.equal(states.at(-1).navigationResult, 'cancelled');
+    const stateCount = states.length;
+    const noticeCount = messages.filter(message => message.channel === 'internal-browser:download').length;
+    assert.equal(emit(item('third.txt')), true);
+    assert.equal(states.length, stateCount);
+    assert.equal(confirmations, 1);
+    assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, noticeCount);
+
+    browser.setVisible(false);
+    assert.equal(first.cancelled, true);
+    assert.equal(fs.existsSync(first.savePath), false);
+    for (const hidden of [item('hidden.txt'), item('hidden-again.txt')]) {
+      assert.equal(emit(hidden), true);
+      assert.equal(hidden.savePath, undefined);
+    }
+    browser.setVisible(false);
+    assert.equal(confirmations, 1);
+    assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, noticeCount);
+    browser.setVisible(true);
+    const reopenedFirst = item('reopened-first.txt');
+    assert.equal(emit(reopenedFirst), false);
+    assert.ok(reopenedFirst.savePath);
+    assert.equal(confirmations, 1);
+    assert.equal(emit(item('reopened-second.txt')), true);
+    assert.equal(confirmations, 2);
+    browser.setVisible(false);
+    browser.setVisible(true);
+    const nextFirst = item('next-first.txt');
+    assert.equal(emit(nextFirst), false);
+    assert.equal(emit(item('next-second.txt')), true);
+    assert.equal(confirmations, 3);
+    browser.destroy();
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('拒否した要求の CDP ダウンロード応答が後から届いても進行表示へ戻さない', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-download-late-'));
+  try {
+    const { browser, contents, session, states, messages } = setup({
+      app: { getPath: () => directory },
+      dialog: { showMessageBoxSync: () => 1 },
+    });
+    const item = name => Object.assign(new EventEmitter(), {
+      getFilename: () => name, getURLChain: () => ['https://example.com/a'],
+      setSavePath(target) { this.savePath = target; },
+    });
+    await flushBrowserLoads();
+    session.emit('will-download', { preventDefault() { assert.fail(); } }, item('first.txt'), contents);
+    let prevented = false;
+    session.emit('will-download', { preventDefault() { prevented = true; } }, item('second.txt'), contents);
+    assert.equal(prevented, true);
+    await contents.download();
+    assert.equal(states.at(-1).navigationResult, 'cancelled');
+    assert.equal(messages.filter(message => message.channel === 'internal-browser:download').length, 1);
+    browser.destroy();
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
 
 test('追加ダウンロードを拒否すると保存せず、quarantine 失敗時はファイルを消して失敗通知する', async () => {
   const fs = require('node:fs');

@@ -447,6 +447,7 @@ test('専用ビューの遷移と権限、ダウンロード、確定 URL を制
   assert.equal(allowed, true);
   let canceled = false;
   await flushBrowserLoads();
+  browser.setVisible(true);
   browserSession.emit('will-download', { preventDefault() { canceled = true; } }, {});
   assert.equal(canceled, true);
   assert.equal(sent.at(-1)[0], 'internal-browser:download');

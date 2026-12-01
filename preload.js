@@ -82,6 +82,7 @@ const INVOKE_CHANNELS = new Set([
   'internal-browser:open-tab',
   'internal-browser:home-available',
   'internal-browser:show-download',
+  'internal-browser:release-download',
 ]);
 
 // renderer → main（応答なし）

@@ -916,8 +916,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       item.setSavePath(savePath);
       automaticDownloadUsed = true;
       downloadTab.acceptDownload(item);
-      activeDownloads.set(item, savePath);
       downloadId = ++nextDownloadId;
+      activeDownloads.set(item, { savePath, filename, downloadId });
       host.sendDownloadResult({ status: 'started', filename, id: downloadId });
     } catch (_) {
       if (savePath) { try { fs.unlinkSync(savePath); } catch (_) {} }
@@ -935,8 +935,9 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
         await quarantine(savePath);
         if (destroyed) return;
         completedDownloads.set(downloadId, savePath);
-        if (completedDownloads.size > 30) completedDownloads.delete(completedDownloads.keys().next().value);
-        host.sendDownloadResult({ status: 'completed', filename, id: downloadId });
+        const evictedId = completedDownloads.size > 30 ? completedDownloads.keys().next().value : null;
+        if (evictedId !== null) completedDownloads.delete(evictedId);
+        host.sendDownloadResult({ status: 'completed', filename, id: downloadId, evictedId });
       } catch (_) {
         try { fs.unlinkSync(savePath); } catch (_) {}
         host.sendDownloadResult({ status: 'failed', filename, id: downloadId });
@@ -1083,11 +1084,13 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   }
 
   function cancelActiveDownloads() {
-    // 閉じる途中の DownloadItem を止め、予約だけされた空ファイルを残さない。
-    for (const [item, savePath] of activeDownloads) {
+    // 完了通知と競合しないよう先に追跡を外し、main が予約したパスだけを削除する。
+    for (const [item, { savePath, filename, downloadId }] of activeDownloads) {
       activeDownloads.delete(item);
       try { item.cancel?.(); } catch (_) {}
-      try { if (fs.statSync(savePath).size === 0) fs.unlinkSync(savePath); } catch (_) {}
+      try { fs.unlinkSync(savePath); } catch (error) {
+        if (error.code !== 'ENOENT') host.sendDownloadResult({ status: 'failed', filename, id: downloadId, cleanupFailed: true });
+      }
     }
   }
 
@@ -1136,6 +1139,10 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       if (!Number.isSafeInteger(id) || !completedDownloads.has(id)) return false;
       shell.showItemInFolder(completedDownloads.get(id));
       return true;
+    },
+    releaseDownload(id) {
+      if (!Number.isSafeInteger(id) || id <= 0) return false;
+      return completedDownloads.delete(id);
     },
     setBounds(rect) { bounds = validateBrowserBounds(rect, win.getContentBounds()); syncBounds(); return !!bounds; },
     setVisible(value) { visible = value === true; syncBounds(); },

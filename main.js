@@ -30,6 +30,10 @@ ipcMain.handle('internal-browser:show-download', (event, id) => {
   if (!isInternalBrowserSender(event)) return false;
   return internalBrowser?.showDownload(id) || false;
 });
+ipcMain.handle('internal-browser:release-download', (event, id) => {
+  if (!isInternalBrowserSender(event)) return false;
+  return internalBrowser?.releaseDownload(id) || false;
+});
 ipcMain.handle('internal-browser:action', (event, action, tabId) => {
   if (!isInternalBrowserSender(event) || !internalBrowser) return false;
   if (action !== 'home') return internalBrowser.action(action, { tabId });

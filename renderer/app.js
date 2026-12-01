@@ -513,6 +513,10 @@ function focusInternalBrowserToolbar() {
   const focusable = element => element && !element.disabled && !element.hidden && !element.closest?.('[hidden]') && (!element.getClientRects || element.getClientRects().length > 0);
   if (focusable(url)) url.focus();
   else if (focusable(reload)) reload.focus();
+  else {
+    const toggle = document.querySelector('#internal-browser-toggle');
+    if (focusable(toggle)) toggle.focus();
+  }
 }
 
 function hideInternalBrowserContent(element) {
@@ -835,7 +839,7 @@ VKIpc.on('internal-browser:state', state => {
     // 失敗は既存の error role=status が具体的な対象とともに通知する。
     failed: '',
     cancelled: 'ページの移動を中止しました',
-    'download-started': 'ダウンロードの結果を確認しています',
+    'download-started': '',
     // 読み込み案内が消えるだけにならないよう、別操作による置換も通知する。
     superseded: '別の操作で読み込みが置き換えられました',
   };
@@ -961,7 +965,7 @@ VKIpc.on('internal-browser:state', state => {
 });
 const internalBrowserDownloadNotices = new Map();
 let internalBrowserDownloadNoticeSerial = 0;
-function showInternalBrowserDownloadNotice({ status, filename, id } = {}) {
+function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cleanupFailed } = {}) {
   // セッションを閉じたときは、保存済みの結果を残して進行中と停止中だけ片付ける。
   if (status === 'session-closed') {
     for (const [key, entry] of internalBrowserDownloadNotices) {
@@ -974,12 +978,21 @@ function showInternalBrowserDownloadNotice({ status, filename, id } = {}) {
     return;
   }
   if (!['started', 'completed', 'failed', 'blocked'].includes(status)) return;
+  // main の保持上限と画面の Finder 操作を同じ通知で揃える。
+  if (Number.isSafeInteger(evictedId)) {
+    const evictedKey = `download-${evictedId}`;
+    const evicted = internalBrowserDownloadNotices.get(evictedKey);
+    if (evicted?.contains(document.activeElement)) focusInternalBrowserToolbar();
+    evicted?.remove();
+    internalBrowserDownloadNotices.delete(evictedKey);
+  }
   const key = status === 'blocked' ? 'blocked'
     : Number.isSafeInteger(id) && id > 0 ? `download-${id}` : `notice-${++internalBrowserDownloadNoticeSerial}`;
   const message = status === 'started' ? `${filename} をダウンロード中です。`
     : status === 'completed' ? `${filename} をダウンロードしました。`
       : status === 'blocked' ? '追加のダウンロードを停止しました。再開するにはアプリ内ブラウザを閉じて開き直してください。'
-        : `${filename || 'ファイル'} のダウンロードに失敗しました。`;
+        : cleanupFailed ? `${filename || 'ファイル'} の保存を中止しましたが、部分ファイルを削除できませんでした。ダウンロードフォルダを確認してください。`
+          : `${filename || 'ファイル'} のダウンロードに失敗しました。`;
   let entry = internalBrowserDownloadNotices.get(key);
   if (!entry) {
     // 保存単位の箱を作り、結果が来てもボタンのフォーカス先を差し替えない。
@@ -1008,7 +1021,19 @@ function showInternalBrowserDownloadNotice({ status, filename, id } = {}) {
     close.className = 'vk-toast-button vk-toast-close';
     close.type = 'button';
     close.textContent = '閉じる';
-    close.addEventListener('click', () => {
+    close.addEventListener('click', event => {
+      // キーボード操作だけ、隣の通知または元の操作列へフォーカスを渡す。
+      const focused = event.detail === 0 && entry.contains(document.activeElement);
+      const notices = [...internalBrowserDownloadNotices.values()];
+      const index = notices.indexOf(entry);
+      const neighbor = notices[index + 1] || notices[index - 1];
+      const nextFocus = neighbor && (neighbor.querySelector('.vk-toast-show-download').hidden
+        ? neighbor.querySelector('.vk-toast-close') : neighbor.querySelector('.vk-toast-show-download'));
+      if (focused) {
+        if (nextFocus && !nextFocus.hidden) nextFocus.focus();
+        else focusInternalBrowserToolbar();
+      }
+      if (entry.dataset.status === 'completed') VKIpc.invoke('internal-browser:release-download', Number(entry.dataset.downloadId)).catch(() => {});
       entry.remove();
       internalBrowserDownloadNotices.delete(key);
       syncInternalBrowserLayout();

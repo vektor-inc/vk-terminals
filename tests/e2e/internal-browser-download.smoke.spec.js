@@ -55,8 +55,9 @@ test('アプリ内ブラウザのダウンロードを重複名なしで保存�
     expect(fs.readFileSync(path.join(downloads, 'sample (1).txt'), 'utf8')).toBe('downloaded');
     await launched.win.setViewportSize({ width: 600, height: 650 });
     expect(await notice.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-    await notice.getByRole('button', { name: '閉じる' }).click();
+    await notice.getByRole('button', { name: '閉じる' }).press('Enter');
     await expect(notice).toHaveCount(0);
+    await expect(address).toBeFocused();
     // 明示的に閉じて開き直すと、次のダウンロードは新しい初回保存枠を使う。
     await launched.win.locator('#internal-browser-toggle').click();
     await launched.win.locator('#internal-browser-toggle').click();
@@ -100,5 +101,13 @@ test('狭い画面で長い名前と3件の進行状況を別々に表示する'
     await expect(notices.nth(2)).toContainText('third.txt をダウンロード中です。');
     await expect(notices.nth(0).getByRole('button', { name: 'Finder で表示' })).toBeVisible();
     await expect(notices.nth(1).getByRole('button', { name: 'Finder で表示' })).toBeHidden();
+    const firstClose = notices.nth(0).getByRole('button', { name: '閉じる' });
+    await firstClose.focus();
+    await launched.win.keyboard.press('Tab');
+    await expect(notices.nth(1).getByRole('button', { name: '閉じる' })).toBeFocused();
+    await launched.win.keyboard.press('Shift+Tab');
+    await firstClose.press('Enter');
+    await expect(notices).toHaveCount(2);
+    await expect(notices.nth(0).getByRole('button', { name: '閉じる' })).toBeFocused();
   } finally { if (launched) await closeApp(launched); }
 });

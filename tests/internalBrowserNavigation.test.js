@@ -1391,17 +1391,108 @@ test('ダウンロードを同名上書きせず保存し、完了後だけ Find
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     const notice = messages.filter(entry => entry.channel === 'internal-browser:download').at(-1).state;
-    assert.deepEqual(notice, { status: 'completed', filename: 'report.txt', id: 1 });
+    assert.deepEqual(notice, { status: 'completed', filename: 'report.txt', id: 1, evictedId: null });
     assert.equal(fs.readFileSync(path.join(directory, 'report.txt'), 'utf8'), 'original');
     assert.equal(browser.showDownload(1), true);
     assert.deepEqual(shown, [item.savePath]);
     assert.equal(browser.showDownload(item.savePath), false);
+    assert.equal(browser.releaseDownload(1), true);
+    assert.equal(browser.showDownload(1), false);
+    assert.equal(browser.releaseDownload(1), false);
     if (process.platform === 'darwin') {
       const { execFileSync } = require('node:child_process');
       assert.ok(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', item.savePath]));
     }
     browser.destroy();
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('31件以上の完了では古い Finder ID を破棄し、表示中の ID は解放まで有効', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-retention-'));
+  try {
+    const shown = [];
+    const { browser, session, messages } = setup({ app: { getPath: () => directory },
+      shell: { showItemInFolder: target => shown.push(target) },
+      dialog: { showMessageBoxSync: () => 0 }, quarantine: async () => {} });
+    for (let id = 1; id <= 31; id++) {
+      const item = Object.assign(new EventEmitter(), {
+        getFilename: () => `${id}.txt`, setSavePath(target) { this.savePath = target; },
+      });
+      session.emit('will-download', { preventDefault() { assert.fail(); } }, item);
+      fs.writeFileSync(item.savePath, String(id));
+      item.emit('done', {}, 'completed');
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    const completed = messages.filter(message => message.channel === 'internal-browser:download' && message.state.status === 'completed');
+    assert.equal(completed.at(-1).state.evictedId, 1);
+    assert.equal(browser.showDownload(1), false);
+    assert.equal(browser.showDownload(2), true);
+    assert.equal(browser.showDownload(31), true);
+    assert.equal(shown.length, 2);
+    assert.equal(browser.releaseDownload(2), true);
+    assert.equal(browser.showDownload(2), false);
+    browser.destroy();
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('close 中の部分ファイルは削除し、遅れた done は通知せず再 open に干渉しない', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-partial-'));
+  try {
+    const { browser, session, messages } = setup({ app: { getPath: () => directory } });
+    const item = Object.assign(new EventEmitter(), {
+      getFilename: () => 'partial.txt', setSavePath(target) { this.savePath = target; },
+      cancel() { this.cancelled = true; },
+    });
+    session.emit('will-download', { preventDefault() { assert.fail(); } }, item);
+    fs.writeFileSync(item.savePath, 'partial data');
+    browser.setSessionOpen(false);
+    assert.equal(item.cancelled, true);
+    assert.equal(fs.existsSync(item.savePath), false);
+    const count = messages.length;
+    item.emit('done', {}, 'completed');
+    assert.equal(messages.length, count);
+    browser.setSessionOpen(true);
+    const next = Object.assign(new EventEmitter(), {
+      getFilename: () => 'fresh.txt', setSavePath(target) { this.savePath = target; },
+    });
+    session.emit('will-download', { preventDefault() { assert.fail(); } }, next);
+    assert.ok(fs.existsSync(next.savePath));
+    browser.destroy();
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('部分ファイルの削除失敗は session close より先に通知し結果を残す', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-cleanup-fail-'));
+  const unlink = fs.unlinkSync;
+  try {
+    const { browser, session, messages } = setup({ app: { getPath: () => directory } });
+    const item = Object.assign(new EventEmitter(), {
+      getFilename: () => 'partial.txt', setSavePath(target) { this.savePath = target; }, cancel() {},
+    });
+    session.emit('will-download', { preventDefault() { assert.fail(); } }, item);
+    fs.writeFileSync(item.savePath, 'partial data');
+    fs.unlinkSync = target => {
+      if (target === item.savePath) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      return unlink(target);
+    };
+    browser.setSessionOpen(false);
+    const notices = messages.filter(message => message.channel === 'internal-browser:download').map(message => message.state);
+    assert.deepEqual(notices.slice(-2), [
+      { status: 'failed', filename: 'partial.txt', id: 1, cleanupFailed: true },
+      { status: 'session-closed' },
+    ]);
+    fs.unlinkSync = unlink;
+    browser.destroy();
+  } finally { fs.unlinkSync = unlink; fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
 test('中断したダウンロードは Finder の対象にせず失敗を通知する', async () => {

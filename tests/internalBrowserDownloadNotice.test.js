@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+let activeElement = null;
 function element() {
   const classes = new Set();
   return {
@@ -14,26 +15,33 @@ function element() {
     setAttribute(name, value) { this[name] = value; },
     appendChild(child) { child.parent = this; this.children.push(child); },
     remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); },
-    addEventListener(name, listener) { this[name] = listener; },
+    contains(target) { return this === target || this.children.some(child => child.contains(target)); },
+    focus() { activeElement = this; },
+    addEventListener(name, listener) { this[`${name}Listener`] = listener; },
+    click(detail = 0) { this.clickListener?.({ detail }); },
     querySelector(selector) { return this.children.find(child => child.className?.split(' ').includes(selector.slice(1))); },
   };
 }
 
 function setup() {
+  activeElement = null;
   const source = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
   const handler = source.slice(source.indexOf('const internalBrowserDownloadNotices = new Map();'), source.indexOf('// ─── タブ（issue #644）'));
   const layer = element();
   const updates = [];
+  const invokes = [];
+  const toolbar = element();
   const context = {
-    document: { createElement: element },
+    document: { createElement: element, get activeElement() { return activeElement; } },
     externalUrlToastLayerEl: layer,
     ensureExternalUrlToast: () => element(),
     syncInternalBrowserLayout() {},
     setInternalBrowserNavigationStatus(message) { updates.push(message); },
-    VKIpc: { on(_channel, listener) { context.notify = listener; }, invoke: async () => true },
+    focusInternalBrowserToolbar() { toolbar.focus(); },
+    VKIpc: { on(_channel, listener) { context.notify = listener; }, invoke: async (...args) => { invokes.push(args); return true; } },
   };
   vm.runInNewContext(handler, context);
-  return { context, layer, updates };
+  return { context, layer, updates, invokes, toolbar };
 }
 
 test('並行保存は別々の通知を保ち、開始から結果へ同じ箱を更新する', () => {
@@ -56,6 +64,39 @@ test('並行保存は別々の通知を保ち、開始から結果へ同じ箱�
   assert.equal(layer.children[2].querySelector('.vk-toast-message').textContent, 'three.txt をダウンロード中です。');
   first.querySelector('.vk-toast-close').click();
   assert.equal(layer.children.length, 2);
+});
+
+test('31件目は main が破棄した通知だけを画面から外し、明示的な閉じるで ID を解放する', async () => {
+  const { context, layer, invokes } = setup();
+  for (let id = 1; id <= 30; id++) context.notify({ status: 'completed', filename: `${id}.txt`, id });
+  context.notify({ status: 'completed', filename: '31.txt', id: 31, evictedId: 1 });
+  assert.equal(layer.children.length, 30);
+  assert.equal(layer.children[0].dataset.downloadId, '2');
+  layer.children[0].querySelector('.vk-toast-close').click(1);
+  assert.equal(layer.children.length, 29);
+  assert.deepEqual(invokes[0], ['internal-browser:release-download', 2]);
+});
+
+test('キーボードで閉じると隣の操作へ、最後は操作列へ移り、マウスでは動かない', () => {
+  const { context, layer, toolbar } = setup();
+  for (let id = 1; id <= 3; id++) context.notify({ status: 'completed', filename: `${id}.txt`, id });
+  const first = layer.children[0];
+  const middle = layer.children[1];
+  const last = layer.children[2];
+  middle.querySelector('.vk-toast-close').focus();
+  middle.querySelector('.vk-toast-close').click();
+  assert.equal(activeElement, last.querySelector('.vk-toast-show-download'));
+  last.querySelector('.vk-toast-close').focus();
+  last.querySelector('.vk-toast-close').click();
+  assert.equal(activeElement, first.querySelector('.vk-toast-show-download'));
+  first.querySelector('.vk-toast-close').focus();
+  first.querySelector('.vk-toast-close').click();
+  assert.equal(activeElement, toolbar);
+  context.notify({ status: 'completed', filename: 'mouse.txt', id: 4 });
+  const mouseClose = layer.children[0].querySelector('.vk-toast-close');
+  mouseClose.focus();
+  layer.children[0].querySelector('.vk-toast-close').click(1);
+  assert.equal(activeElement, mouseClose);
 });
 
 test('拒否状態は回復操作を読み上げ、閉じると進行中だけ片付ける', () => {

@@ -113,7 +113,14 @@ const focusTraps = createFocusTrapStack(document, count => {
   if (count > 0) cancelLayoutTransition();
   VKIpc.send('internal-browser:modal-count', count);
   // 開閉後の DOM に合わせて、ブラウザを閉じている場合も通知層の制限を更新する。
-  requestAnimationFrame(() => syncInternalBrowserLayout());
+  requestAnimationFrame(() => {
+    syncInternalBrowserLayout();
+    if (count !== 0 || !pendingModalDownloadReveal || document.querySelector('.settings-overlay, .confirm-overlay')) return;
+    // 通知層を元の高さに戻したあと、モーダル中に更新された通知を見える位置へ戻す。
+    const { key, entry } = pendingModalDownloadReveal;
+    pendingModalDownloadReveal = null;
+    revealInternalBrowserDownloadNotice(key, entry);
+  });
 });
 
 // ページ本体は main の WebContentsView。こちらは枠と操作列だけを描く。
@@ -966,6 +973,7 @@ VKIpc.on('internal-browser:state', state => {
   syncInternalBrowserLayout();
 });
 const internalBrowserDownloadNotices = new Map();
+let pendingModalDownloadReveal = null;
 const INTERNAL_BROWSER_RESULT_NOTICE_LIMIT = 30;
 function removeInternalBrowserDownloadNotice(key, { restoreFocus = true } = {}) {
   const entry = internalBrowserDownloadNotices.get(key);
@@ -1097,7 +1105,10 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
   entry.dataset.downloadId = finder.hidden ? '' : String(id);
   trimInternalBrowserDownloadNotices();
   syncInternalBrowserLayout();
-  if (internalBrowserDownloadNotices.get(key) === entry) revealInternalBrowserDownloadNotice(key, entry);
+  if (internalBrowserDownloadNotices.get(key) === entry) {
+    pendingModalDownloadReveal = document.querySelector('.settings-overlay, .confirm-overlay') ? { key, entry } : null;
+    revealInternalBrowserDownloadNotice(key, entry);
+  }
 }
 VKIpc.on('internal-browser:download', showInternalBrowserDownloadNotice);
 

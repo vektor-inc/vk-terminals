@@ -41,7 +41,7 @@ function setup(showDownload = async () => true) {
   let layoutSyncs = 0;
   const toolbar = element();
   const context = {
-    document: { createElement: element, get activeElement() { return activeElement; } },
+    document: { createElement: element, querySelector: () => null, get activeElement() { return activeElement; } },
     externalUrlToastLayerEl: layer,
     requestAnimationFrame(callback) { callback(); },
     ensureExternalUrlToast: () => element(),

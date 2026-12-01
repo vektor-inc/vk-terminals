@@ -1005,6 +1005,7 @@ test('通知層と予約高さの上限を保ち、設定・確認モーダル�
       querySelector: () => ({ getBoundingClientRect: () => ({ top: 762 - availableHeight }) }),
     },
     externalUrlToastLayerEl: layer,
+    pendingModalDownloadReveal: null,
     createFocusTrapStack(_document, onCountChange) { return { change: onCountChange }; },
     cancelLayoutTransition() {},
     VKIpc: { send() {} },
@@ -1076,30 +1077,36 @@ test('モーダルの開閉はブラウザの開閉状態にかかわらず次�
   const callback = source.match(/const focusTraps = createFocusTrapStack\(document, count => \{[\s\S]*?\n\}\);/)[0];
   const frames = [];
   const sent = [];
-  let syncs = 0;
+  const layout = [];
   const context = {
-    document: {}, internalBrowserOpen: true,
+    document: { querySelector: () => null }, internalBrowserOpen: true,
+    pendingModalDownloadReveal: null,
     createFocusTrapStack(_document, onCountChange) { return { change: onCountChange }; },
     VKIpc: { send(...args) { sent.push(args); } },
-    cancelLayoutTransition() {}, syncInternalBrowserLayout() { syncs++; },
+    cancelLayoutTransition() {}, syncInternalBrowserLayout() { layout.push('sync'); },
+    revealInternalBrowserDownloadNotice(key, entry) { layout.push([key, entry]); },
     requestAnimationFrame(callback) { frames.push(callback); },
   };
   vm.runInNewContext(`${callback}\nfocusTraps.change(1); focusTraps.change(0);`, context);
-  assert.equal(syncs, 0);
+  assert.deepEqual(layout, []);
   frames.forEach(frame => frame());
-  assert.equal(syncs, 2);
+  assert.deepEqual(layout, ['sync', 'sync']);
   assert.deepEqual(sent.map(([, count]) => count), [1, 0]);
 
   context.internalBrowserOpen = false;
+  layout.length = 0;
   frames.length = 0;
   vm.runInContext('focusTraps.change(1);', context);
-  assert.equal(syncs, 2);
+  assert.deepEqual(layout, []);
   frames.shift()();
-  assert.equal(syncs, 3);
+  assert.deepEqual(layout, ['sync']);
+  const entry = {};
+  context.pendingModalDownloadReveal = { key: 'download-1', entry };
   vm.runInContext('focusTraps.change(0);', context);
-  assert.equal(syncs, 3);
+  assert.deepEqual(layout, ['sync']);
   frames.shift()();
-  assert.equal(syncs, 4);
+  assert.deepEqual(layout, ['sync', 'sync', ['download-1', entry]]);
+  assert.equal(context.pendingModalDownloadReveal, null);
   assert.deepEqual(sent.map(([, count]) => count), [1, 0, 1, 0]);
 });
 

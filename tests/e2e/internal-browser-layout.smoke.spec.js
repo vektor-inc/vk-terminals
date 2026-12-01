@@ -32,8 +32,9 @@ test.beforeEach(async ({ page }) => {
     const internalBrowserSidebar = document.getElementById('internal-browser-sidebar');
     let internalBrowserOpen = false, internalBrowserHasPage = false, sidebarOpen = false;
     let internalBrowserPendingUrl = '', internalBrowserEmptyHomeGeneration = 0, internalBrowserHomeRequestGeneration = 0;
-    // 広く表示（issue #613）はこの spec では使わない。
+    // ペインの格納・復元を省いたレイアウト用の広く表示。
     let internalBrowserWide = null;
+    const exitInternalBrowserWide = () => { internalBrowserWide = null; };
     // レイアウト切り替えのアニメーション（issue #629）はこの spec では使わない。
     let layoutTransition = null;
     const cancelLayoutTransition = () => {};
@@ -365,6 +366,9 @@ test('Finder の失敗と再試行は全面表示・広く表示の予約を更�
     await page.evaluate(() => { showDownloadSucceeds = false; });
   }
   await page.evaluate(() => { setInternalBrowserOpen(false); window.notifyDownload({ status: 'session-closed' }); });
+  await expect(page.locator('#internal-browser-sidebar')).toBeHidden();
+  await expect(page.locator('#root')).not.toHaveClass(/internal-browser-wide/);
+  await expect(page.locator('#root')).not.toHaveClass(/internal-browser-toast-corner/);
   await finder.click();
   await expect(notice).toContainText('Finder で表示できませんでした');
   await expect(finder).toBeVisible();
@@ -393,20 +397,18 @@ test('集約された削除失敗と Finder の失敗を同じ通知で読み上
 test('通知更新中のモーダルを閉じると予約を戻し、最小画面でも最新通知を見せる', async ({ page }) => {
   await page.setViewportSize({ width: 600, height: 400 });
   await page.evaluate(() => {
-    document.body.style.zoom = '1.5';
+    // 600px の実寸でページと通知を上下に配置する。
+    internalBrowserWide = true;
+    internalBrowserHasPage = true;
     setInternalBrowserOpen(true);
     for (let id = 1; id <= 6; id++) window.notifyDownload({ status: 'completed', filename: `${id}.txt`, id });
   });
   const layer = page.locator('.vk-toast-layer');
   const pageArea = page.locator('.internal-browser-page');
+  const latest = page.locator('.vk-download-notice').last();
+  await expect(page.locator('#root')).toHaveClass(/internal-browser-toast-corner/);
   await expect.poll(() => layer.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
-  await expect.poll(async () => {
-    const last = await page.locator('.vk-download-notice').last().boundingBox();
-    const box = await layer.boundingBox();
-    return last.y >= box.y - 1 && last.y + last.height <= box.y + box.height + 1;
-  }).toBe(true);
-  const before = await pageArea.boundingBox();
-  expect(before.height).toBeGreaterThanOrEqual(0);
+  await expect(latest).toBeInViewport({ ratio: 0.99 });
   await page.evaluate(() => {
     const overlay = document.createElement('div');
     overlay.className = 'settings-overlay';
@@ -416,11 +418,15 @@ test('通知更新中のモーダルを閉じると予約を戻し、最小画�
     window.notifyDownload({ status: 'failed', filename: 'bad.txt' });
   });
   await expect.poll(() => layer.evaluate(el => el.style.maxHeight)).toBe('');
+  await expect(latest).toContainText('bad.txt');
+  await expect(latest).toBeInViewport({ ratio: 0.99 });
   await page.evaluate(() => { window.releaseTestModal(); document.querySelector('.settings-overlay').remove(); });
   await expect.poll(() => layer.evaluate(el => el.style.maxHeight !== '')).toBe(true);
   await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
   const [pageBox, layerBox] = [await pageArea.boundingBox(), await layer.boundingBox()];
+  expect(pageBox.height).toBeGreaterThan(0);
   expect(pageBox.y + pageBox.height).toBeLessThanOrEqual(layerBox.y - 15);
+  await expect(latest).toBeInViewport({ ratio: 0.99 });
 });
 
 test('ブラウザを閉じた状態で設定・確認モーダルを開くと通知層の制限が外れ、閉じると戻る', async ({ page }) => {

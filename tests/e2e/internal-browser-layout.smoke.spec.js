@@ -418,8 +418,12 @@ test('通知更新中のモーダルを閉じると予約を戻し、最小画�
     window.notifyDownload({ status: 'failed', filename: 'bad.txt' });
   });
   await expect.poll(() => layer.evaluate(el => el.style.maxHeight)).toBe('');
-  await expect(latest).toContainText('bad.txt');
-  await expect(latest).toBeInViewport({ ratio: 0.99 });
+  await expect(latest).toHaveAttribute('aria-live', 'polite');
+  await expect(latest).toMatchAriaSnapshot(`
+    - status:
+      - paragraph: bad.txt のダウンロードに失敗しました。
+  `);
+  await expect(latest).not.toBeInViewport();
   await page.evaluate(() => { window.releaseTestModal(); document.querySelector('.settings-overlay').remove(); });
   await expect.poll(() => layer.evaluate(el => el.style.maxHeight !== '')).toBe(true);
   await expect.poll(() => sentBoundsMatchPage(page)).toBe(true);
@@ -427,6 +431,8 @@ test('通知更新中のモーダルを閉じると予約を戻し、最小画�
   expect(pageBox.height).toBeGreaterThan(0);
   expect(pageBox.y + pageBox.height).toBeLessThanOrEqual(layerBox.y - 15);
   await expect(latest).toBeInViewport({ ratio: 0.99 });
+  await latest.getByRole('button', { name: '閉じる' }).click();
+  await expect(page.locator('.vk-download-notice')).toHaveCount(6);
 });
 
 test('ブラウザを閉じた状態で設定・確認モーダルを開くと通知層の制限が外れ、閉じると戻る', async ({ page }) => {

@@ -1491,15 +1491,8 @@ h4.settings-content-heading {
  * 領域以外がダイアログのクリックを吸わないようにする（安藤レビュー指摘・高）。
  * 通知が積まれて層内スクロールが必要な間だけ、層にも操作を許す。
  *
- * 設定パネル（.settings-overlay）・閉じる確認ダイアログ（.confirm-overlay）の
- * 表示中は左下へ寄せる（植草の確定仕様・issue #326）。両者とも画面中央配置で
- * ボタン列が下部の右寄りに並ぶ共通構造のため、最小ウィンドウ幅（600px）では
- * 右下のトーストがボタンに重なる（例: 設定パネルの「閉じる」がポインタでも
- * キーボードでも押せなくなる）。ウィンドウ高さで位置を変える案は境界付近で
- * トーストが飛び跳ねて「毎回同じ場所に出る」予測可能性を壊すため採らず、
- * 「モーダル表示中かどうか」という離散的な条件だけで切り替える。
- * 位置が変わる瞬間に transition は付けない。モーダルの開閉という別のイベントの
- * 副次的な移動であり、動かすと視線を引いて邪魔になるため。 */
+ * 設定・確認モーダルの表示中は、右下の操作ボタンを避けて左下へ寄せる（issue #326）。
+ * 最小サイズ（600×400）付近では、左下でも通知の列がモーダルの内容に重なる。 */
 .vk-toast-layer {
   position: fixed;
   bottom: 16px;
@@ -1516,6 +1509,19 @@ body:has(.settings-overlay) .vk-toast-layer,
 body:has(.confirm-overlay) .vk-toast-layer {
   right: auto;
   left: 16px;
+}
+@media (max-width: 640px) and (max-height: 480px) {
+  /* 最後のモーダルが閉じるまで描画をクリップし、aria-live の本文を読み上げ対象に残す。 */
+  body:has(.settings-overlay, .confirm-overlay) .vk-toast-layer {
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  /* 画面に出ない通知ボタンへのフォーカスも防ぐ。 */
+  body:has(.settings-overlay, .confirm-overlay) .vk-toast-layer .vk-toast-button {
+    visibility: hidden;
+  }
 }
 /* overflow: hidden（レビュー指摘・MEDIUM-3）: このトーストは issue #385 でホスト名を
  * 含む「◯◯ を開きました」文言も表示するようになった。ホストは DNS 上分割不能な

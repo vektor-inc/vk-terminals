@@ -6,7 +6,7 @@ const { createInternalBrowser } = require('../utils/internalBrowser');
 const { installBrowserLoad, flushBrowserLoads } = require('./helpers/browserLoad');
 const { prepareLoadingPageNavigation, navigateFromLoadingPage } = require('./helpers/pageNavigation');
 
-function setup({ failCommand, failAttach = false, bootstrap, createBrowser = createInternalBrowser } = {}) {
+function setup({ failCommand, failAttach = false, bootstrap, createBrowser = createInternalBrowser, app, shell } = {}) {
   const states = [];
   const messages = [];
   const session = new EventEmitter();
@@ -39,7 +39,7 @@ function setup({ failCommand, failAttach = false, bootstrap, createBrowser = cre
   const browser = createBrowser({
     isDestroyed: () => false,
     webContents: { send(channel, state) { messages.push({ channel, state }); if (channel === 'internal-browser:state') states.push(state); } },
-  }, { WebContentsView: View, session: { fromPartition: () => session }, dialog: { showMessageBoxSync: () => 1 } });
+  }, { WebContentsView: View, session: { fromPartition: () => session }, dialog: { showMessageBoxSync: () => 1 }, app, shell });
   browser.navigate('https://example.com/a', false, 1);
   return { browser, contents, session, states, messages, views };
 }
@@ -141,7 +141,7 @@ for (const outcome of ['completed', 'replaced', 'failed', 'destroy', 'detach', '
         assert.equal(states.at(-1).failedUrl, target);
       }
     }
-    assert.ok(states.every(state => ![state.url, state.failedUrl, state.downloadUrl, state.pendingUrl].includes('about:blank')));
+    assert.ok(states.every(state => ![state.url, state.failedUrl, state.pendingUrl].includes('about:blank')));
   });
 }
 
@@ -185,7 +185,7 @@ for (const end of ['destroy', 'detach', 'destroyed']) {
   });
 }
 
-for (const result of ['completed', 'cancelled', 'download-blocked', 'failed']) {
+for (const result of ['completed', 'cancelled', 'download-started', 'failed']) {
   test(`${result} の終了後も旧イベントと旧コマンド応答が要求結果を変更しない`, async () => {
     const { browser, contents, session, states } = setup();
     await flushBrowserLoads();
@@ -335,9 +335,9 @@ test('ダウンロード応答と debugger の切断を明示的に処理する'
   await flushBrowserLoads();
   contents.loads[0].resolve({ frameId: 'main', isDownload: true });
   await flushBrowserLoads();
-  assert.equal(states.at(-1).navigationResult, 'download-blocked');
+  assert.equal(states.at(-1).navigationResult, 'download-started');
   session.emit('will-download', { preventDefault() {} }, { getURLChain: () => ['https://example.com/a'] });
-  assert.equal(states.at(-1).navigationResult, 'download-blocked');
+  assert.equal(states.at(-1).navigationResult, 'download-started');
   browser.navigate('https://example.com/b', false, 2);
   await flushBrowserLoads();
   contents.debugger.emit('detach', {}, 'target closed');
@@ -352,7 +352,6 @@ test('同一 URL の旧 download は現在のコマンドが download を返す�
   await flushBrowserLoads();
   session.emit('will-download', { preventDefault() {} }, { getURLChain: () => ['https://example.com/a'] });
   assert.equal(states.at(-1).navigationResult, null);
-  assert.equal(states.at(-1).downloadUrl, '');
   await contents.complete('https://example.com/a');
   assert.equal(states.at(-1).navigationResult, 'completed');
   assert.equal(states.at(-1).navigationRequestId, 2);
@@ -560,10 +559,8 @@ for (const [via, disposition] of [['window.open', 'new-window'], ['target=_blank
       if (noticeFirst) notice();
       await opened.download();
       if (!noticeFirst) notice();
-      assert.equal(states.at(-1).navigationResult, 'download-blocked');
-      assert.equal(states.at(-1).downloadUrl, '');
+      assert.equal(states.at(-1).navigationResult, 'download-started');
       assert.equal(states.at(-1).url, '');
-      assert.deepEqual(notices(messages).map(message => message.state), [{ canOpenFromToolbar: false, tabId: 2, active: true }]);
       assert.equal(states.at(-1).navigationOperationId, operation);
       assert.equal(states.at(-1).navigationRequestId, null);
       // 元のタブの確定 URL は変わらない
@@ -586,7 +583,6 @@ test('同一URLの旧download通知・旧isDownload応答は新しい世代を�
   old.resolve({ frameId: 'main', isDownload: true });
   await flushBrowserLoads();
   assert.equal(states.at(-1).navigationResult, null);
-  assert.equal(states.at(-1).downloadUrl, '');
   await contents.complete(old.url);
   assert.equal(states.at(-1).navigationOperationId, operation);
   assert.equal(states.at(-1).navigationResult, 'completed');
@@ -1147,117 +1143,8 @@ function downloadNotice(session, url, contents) {
   emit();
   return emit;
 }
-const notices = messages => messages.filter(message => message.channel === 'internal-browser:download-blocked');
-
-for (const noticeFirst of [true, false]) {
-  test(`現在操作の通知はstate公開後にtrueを一度だけ送る: 通知先行=${noticeFirst}`, async () => {
-    const { browser, contents, session, states, messages } = setup();
-    await flushBrowserLoads();
-    let repeat;
-    if (noticeFirst) {
-      repeat = downloadNotice(session, 'HTTPS://EXAMPLE.COM:443/a', contents);
-      assert.equal(notices(messages).length, 0);
-      assert.equal(states.at(-1).navigationResult, null);
-    }
-    await contents.download();
-    if (!noticeFirst) repeat = downloadNotice(session, 'https://example.com/a', contents);
-    assert.deepEqual(notices(messages).map(message => message.state), [{ canOpenFromToolbar: true, tabId: 1, active: true }]);
-    const toastIndex = messages.findIndex(message => message.channel === 'internal-browser:download-blocked');
-    assert.equal(messages[toastIndex - 1].state.navigationResult, 'download-blocked');
-    assert.equal(messages[toastIndex - 1].state.downloadUrl, 'https://example.com/a');
-    repeat();
-    browser.publish();
-    assert.equal(notices(messages).length, 1);
-  });
-}
-
-for (const result of ['superseded', 'completed', 'failed', 'cancelled', 'detached', 'destroyed']) {
-  test(`未確定の保留通知を${result}でfalseとして一度だけ解放する`, async () => {
-    const { browser, contents, session, messages } = setup();
-    await flushBrowserLoads();
-    const repeat = downloadNotice(session, 'https://example.com/a', contents);
-    assert.equal(notices(messages).length, 0);
-    if (result === 'superseded') browser.navigate('https://example.com/b', false, 2);
-    else if (result === 'completed') await contents.complete('https://example.com/a');
-    else if (result === 'failed') await contents.fail(-105, 'https://example.com/a');
-    else if (result === 'cancelled') await contents.fail(-3, 'https://example.com/a');
-    else if (result === 'detached') contents.debugger.emit('detach');
-    else browser.destroy();
-    repeat();
-    assert.deepEqual(notices(messages).map(message => message.state), [{ canOpenFromToolbar: false, tabId: 1, active: true }]);
-  });
-}
-
-for (const oldResponseFirst of [true, false]) {
-  test(`同一URLの旧downloadは新世代に帰属しない: 旧応答先行=${oldResponseFirst}`, async () => {
-    const { browser, contents, session, states, messages } = setup();
-    await flushBrowserLoads();
-    const old = contents.loads[0];
-    contents.stop = () => {};
-    browser.navigate(old.url, false, 2);
-    await flushBrowserLoads();
-    if (oldResponseFirst) {
-      old.resolve({ frameId: 'main', isDownload: true });
-      await flushBrowserLoads();
-    }
-    downloadNotice(session, old.url, contents);
-    if (!oldResponseFirst) {
-      old.resolve({ frameId: 'main', isDownload: true });
-      await flushBrowserLoads();
-    }
-    assert.equal(states.at(-1).downloadUrl, '');
-    assert.equal(states.at(-1).navigationResult, null);
-    assert.deepEqual(notices(messages).map(message => message.state), [{ canOpenFromToolbar: false, tabId: 1, active: true }]);
-    await contents.complete(old.url);
-    assert.equal(states.at(-1).navigationResult, 'completed');
-    assert.equal(notices(messages).length, 1);
-  });
-}
-
-test('無関係・別contents・完了後のdownloadはfalseで操作を変更しない', async () => {
-  const { contents, session, states, messages } = setup();
-  await flushBrowserLoads();
-  downloadNotice(session, 'https://example.com/other', contents);
-  downloadNotice(session, 'https://example.com/a', {});
-  assert.equal(states.at(-1).downloadUrl, '');
-  assert.equal(states.at(-1).navigationResult, null);
-  await contents.complete('https://example.com/a');
-  downloadNotice(session, 'https://example.com/a', contents);
-  assert.deepEqual(notices(messages).map(message => message.state), Array(3).fill({ canOpenFromToolbar: false, tabId: 1, active: true }));
-});
-
-test('nativeのdownloadWillBeginだけではloader世代を確定せず一般案内を送る', async () => {
-  const { contents, session, states, messages } = setup();
-  await contents.complete('https://example.com/a');
-  contents.emit('will-navigate', { url: 'https://example.com/native' });
-  contents.startNative('https://example.com/native', 'native-download');
-  contents.debugger.emit('message', {}, 'Page.downloadWillBegin', {
-    frameId: 'main', guid: 'download-guid', url: 'https://example.com/native', suggestedFilename: 'file.zip',
-  });
-  downloadNotice(session, 'https://example.com/native', contents);
-  assert.equal(states.at(-1).navigationResult, null);
-  assert.equal(states.at(-1).downloadUrl, '');
-  contents.debugger.emit('message', {}, 'Network.loadingFailed', {
-    requestId: 'request-native-download', canceled: true, errorText: 'net::ERR_ABORTED',
-  });
-  assert.equal(states.at(-1).navigationResult, 'cancelled');
-  assert.deepEqual(notices(messages).map(message => message.state), [{ canOpenFromToolbar: false, tabId: 1, active: true }]);
-});
-
-test('配送済みdownloadの後に同一URLを再要求しても新しい通知を相関できる', async () => {
-  const { browser, contents, session, messages } = setup();
-  await flushBrowserLoads();
-  downloadNotice(session, 'https://example.com/a', contents);
-  await contents.download();
-  browser.navigate('https://example.com/a', false, 2);
-  await flushBrowserLoads();
-  await contents.download();
-  downloadNotice(session, 'https://example.com/a', contents);
-  assert.deepEqual(notices(messages).map(message => message.state), Array(2).fill({ canOpenFromToolbar: true, tabId: 1, active: true }));
-});
-
 // 終了した要求と現在文書を分離し、二つのイベント順序も両方確認する。
-for (const result of ['completed', 'cancelled', 'failed', 'download-blocked', 'superseded']) {
+for (const result of ['completed', 'cancelled', 'failed', 'download-started', 'superseded']) {
   for (const electronFirst of [false, true]) {
     test(`${result}後の現在文書のhash/history更新を一世代だけ反映: Electron先行=${electronFirst}`, async () => {
       const { browser, contents, states } = setup();
@@ -1265,7 +1152,7 @@ for (const result of ['completed', 'cancelled', 'failed', 'download-blocked', 's
       if (result !== 'completed') {
         browser.navigate('https://example.com/b', false, 2);
         await flushBrowserLoads();
-        if (result === 'download-blocked') await contents.download();
+        if (result === 'download-started') await contents.download();
         else if (result === 'superseded') {
           browser.navigate('https://example.com/c', false, 3);
           await flushBrowserLoads();
@@ -1283,72 +1170,11 @@ for (const result of ['completed', 'cancelled', 'failed', 'download-blocked', 's
         assert.equal(states.at(-1).navigationOperationId, operationId + 1);
         assert.equal(states.at(-1).navigationResult, 'completed');
         assert.equal(states.at(-1).navigationRequestId, null);
-        assert.equal(states.at(-1).downloadUrl, '');
         assert.equal(states.at(-1).failedUrl, '');
       }
     });
   }
 }
-
-for (const oldResponseFirst of [false, true]) {
-  test(`複数同一URL候補の別itemを消費し三回目を汚染しない: 旧応答先行=${oldResponseFirst}`, async () => {
-    const { browser, contents, session, states, messages } = setup();
-    await flushBrowserLoads();
-    const old = contents.loads[0];
-    contents.stop = () => {};
-    if (oldResponseFirst) await contents.download();
-    browser.navigate(old.url, false, 2);
-    await flushBrowserLoads();
-    await contents.download();
-    if (!oldResponseFirst) { old.resolve({ isDownload: true }); await flushBrowserLoads(); }
-    const operationId = states.at(-1).navigationOperationId;
-    downloadNotice(session, old.url, contents);
-    downloadNotice(session, old.url, contents);
-    assert.deepEqual(notices(messages).map(message => message.state), Array(2).fill({ canOpenFromToolbar: false, tabId: 1, active: true }));
-    assert.equal(states.at(-1).navigationOperationId, operationId);
-    browser.navigate(old.url, false, 3);
-    await flushBrowserLoads();
-    downloadNotice(session, old.url, contents);
-    await contents.download();
-    assert.equal(notices(messages).at(-1).state.canOpenFromToolbar, true);
-  });
-}
-
-test('通知欠落でも終了・置換した操作をSetに保持しない', async () => {
-  const fs = require('node:fs');
-  const vm = require('node:vm');
-  const sets = [];
-  class ObservedSet extends Set { constructor(...args) { super(...args); sets.push(this); } }
-  const module = { exports: {} };
-  vm.runInNewContext(fs.readFileSync(require.resolve('../utils/internalBrowser'), 'utf8'), {
-    module, Set: ObservedSet, URL,
-    require: name => name.startsWith('./') ? require(`../utils/${name.slice(2)}`) : require(name),
-  });
-  const { browser, contents } = setup({ createBrowser: module.exports.createInternalBrowser });
-  await flushBrowserLoads();
-  const retainedOperations = () => sets.flatMap(set => [...set]).filter(entry => entry && typeof entry === 'object' && 'commits' in entry);
-  assert.equal(retainedOperations().length, 1);
-  await contents.download();
-  assert.equal(retainedOperations().length, 0);
-  for (let id = 2; id < 10; id++) {
-    browser.navigate('https://example.com/a', false, id);
-    await flushBrowserLoads();
-    assert.equal(retainedOperations().length, 1);
-    await contents.download();
-    assert.equal(retainedOperations().length, 0);
-  }
-  browser.navigate('https://example.com/b', false, 10);
-  await flushBrowserLoads();
-  contents.stop = () => {};
-  browser.navigate('https://example.com/c', false, 11);
-  assert.equal(retainedOperations().length, 0);
-  await flushBrowserLoads();
-  assert.equal(retainedOperations().length, 1);
-  await contents.fail(-105, 'https://example.com/c');
-  assert.equal(retainedOperations().length, 0);
-  browser.destroy();
-  assert.equal(retainedOperations().length, 0);
-});
 
 // redirectResponse.url は A、request.url は失敗した最終遷移先 B。
 for (const order of ['network-first', 'page-first', 'failure-before-response', 'error-response-first']) {
@@ -1400,54 +1226,6 @@ for (const order of ['network-first', 'page-first', 'failure-before-response', '
     });
   }
 }
-
-for (const fromPage of [false, true]) {
-  for (const noticeFirst of [false, true]) {
-    test(`requestIdなしdownloadは確定URLと一般案内を維持: fromPage=${fromPage}, 通知先行=${noticeFirst}`, async () => {
-      const { browser, contents, session, states, messages } = setup();
-      await contents.complete('https://example.com/a');
-      const url = 'https://example.com/file';
-      browser.navigate(url, fromPage);
-      await flushBrowserLoads();
-      if (noticeFirst) downloadNotice(session, url, contents);
-      await contents.download();
-      if (!noticeFirst) downloadNotice(session, url, contents);
-      assert.equal(states.at(-1).downloadUrl, '');
-      assert.equal(states.at(-1).url, 'https://example.com/a');
-      assert.equal(states.at(-1).navigationResult, 'download-blocked');
-      assert.deepEqual(notices(messages).map(message => message.state), [{ canOpenFromToolbar: false, tabId: 1, active: true }]);
-    });
-  }
-}
-
-test('リダイレクト先追跡はdownloadの送信元照合を変更しない', async () => {
-  const { contents, session, states, messages } = setup();
-  await flushBrowserLoads();
-  const load = contents.loads[0];
-  contents.debugger.emit('message', {}, 'Network.requestWillBeSent', {
-    type: 'Document', frameId: 'main', loaderId: load.loaderId, requestId: load.requestId,
-    request: { url: 'https://cdn.example/file' }, redirectResponse: { url: load.url, status: 302 },
-  });
-  session.emit('will-download', { preventDefault() {} }, { getURLChain: () => [load.url, 'https://cdn.example/file'] }, contents);
-  await contents.download();
-  assert.equal(states.at(-1).downloadUrl, load.url);
-  assert.deepEqual(notices(messages).map(message => message.state), [{ canOpenFromToolbar: true, tabId: 1, active: true }]);
-});
-
-test('download応答前のNetwork中止を失敗として確定しない', async () => {
-  const { contents, session, states, messages } = setup();
-  await flushBrowserLoads();
-  const load = contents.loads[0];
-  contents.debugger.emit('message', {}, 'Network.loadingFailed', {
-    requestId: load.requestId, canceled: true, errorText: 'net::ERR_ABORTED',
-  });
-  assert.equal(states.at(-1).navigationResult, null);
-  downloadNotice(session, load.url, contents);
-  await contents.download();
-  assert.equal(states.at(-1).navigationResult, 'download-blocked');
-  assert.equal(states.at(-1).downloadUrl, load.url);
-  assert.deepEqual(notices(messages).map(message => message.state), [{ canOpenFromToolbar: true, tabId: 1, active: true }]);
-});
 
 test('HTTP操作から案内へ切り替え、失敗・再読込・HTTP復帰を別操作として追跡する', async () => {
   const { HELP_URL } = require('../utils/internalBrowserPolicy');
@@ -1580,4 +1358,64 @@ test('案内を確定した後に前のGitHub文書の404案内を復元しな�
   contents.emit('did-finish-load');
   assert.equal(states.at(-1).github404Url, '');
   browser.destroy();
+});
+
+
+test('ダウンロードを同名上書きせず保存し、完了後だけ Finder の対象にする', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-download-'));
+  const shown = [];
+  try {
+    fs.writeFileSync(path.join(directory, 'report.txt'), 'original');
+    const { browser, session, messages } = setup({
+      app: { getPath: name => { assert.equal(name, 'downloads'); return directory; } },
+      shell: { showItemInFolder: file => shown.push(file) },
+    });
+    const item = new EventEmitter();
+    item.getFilename = () => 'report.txt';
+    item.setSavePath = file => { item.savePath = file; };
+    let prevented = false;
+    session.emit('will-download', { preventDefault() { prevented = true; } }, item);
+    assert.equal(prevented, false);
+    assert.equal(path.basename(item.savePath), 'report (1).txt');
+    assert.equal(browser.showDownload(1), false);
+    fs.writeFileSync(item.savePath, 'new');
+    item.emit('done', {}, 'completed');
+    for (let attempt = 0; attempt < 30 && !messages.some(entry => entry.channel === 'internal-browser:download'); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const notice = messages.filter(entry => entry.channel === 'internal-browser:download').at(-1).state;
+    assert.deepEqual(notice, { status: 'completed', filename: 'report.txt', id: 1 });
+    assert.equal(fs.readFileSync(path.join(directory, 'report.txt'), 'utf8'), 'original');
+    assert.equal(browser.showDownload(1), true);
+    assert.deepEqual(shown, [item.savePath]);
+    assert.equal(browser.showDownload(item.savePath), false);
+    if (process.platform === 'darwin') {
+      const { execFileSync } = require('node:child_process');
+      assert.ok(execFileSync('xattr', ['-p', 'com.apple.quarantine', item.savePath]));
+    }
+    browser.destroy();
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('中断したダウンロードは Finder の対象にせず失敗を通知する', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-download-'));
+  try {
+    const { browser, session, messages } = setup({ app: { getPath: () => directory }, shell: { showItemInFolder() { assert.fail(); } } });
+    const item = new EventEmitter();
+    item.getFilename = () => 'file.zip';
+    item.setSavePath = file => { item.savePath = file; };
+    session.emit('will-download', { preventDefault() { assert.fail(); } }, item);
+    item.emit('done', {}, 'interrupted');
+    assert.deepEqual(messages.filter(entry => entry.channel === 'internal-browser:download').at(-1).state,
+      { status: 'failed', filename: 'file.zip' });
+    assert.equal(fs.existsSync(item.savePath), false);
+    assert.equal(browser.showDownload(1), false);
+    browser.destroy();
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

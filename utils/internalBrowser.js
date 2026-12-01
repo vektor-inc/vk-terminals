@@ -1,16 +1,14 @@
 'use strict';
 
 const electron = require('electron');
+const fs = require('node:fs');
+const { safeFilename, reserveDownloadPath, ensureQuarantine } = require('./internalBrowserDownload');
 const { pathToFileURL } = require('node:url');
 const { isSafeHelpDocument } = require('./helpFeature');
 const { PARTITION, HELP_URL, isHelpUrl, validateBrowserBounds, isBrowserUrl, isNavigationUrl, isAllowedBrowserPermission } = require('./internalBrowserPolicy');
 const { MAX_TABS, toTabMatchKey, pickTabAfterClose, shouldForegroundOpenedTab } = require('./internalBrowserTabPolicy');
 const { pickFaviconUrl, fetchFaviconDataUrl, isAllowedFaviconTarget } = require('./internalBrowserFavicon');
 const { isCloseShortcut } = require('./windowLifecycle');
-
-const normalizeDownloadUrl = url => {
-  try { return new URL(url).href; } catch { return ''; }
-};
 
 const isSameDocumentUrl = (left, right) => {
   try {
@@ -36,7 +34,6 @@ const isSameDocumentUrl = (left, right) => {
  * @param {string|null} host.helpDocumentPath 外部ブラウザで開く案内ファイルのパス
  * @param {Function} host.nextOperationId タブ全体で通しの操作番号を払い出す
  * @param {Function} host.sendState (tab, state) 状態を画面へ送る
- * @param {Function} host.sendDownloadNotice (tab, canOpenFromToolbar) ダウンロード停止案内を画面へ送る
  * @param {Function} host.syncBounds 選んでいるタブのページを表示位置へ付け外しする
  * @param {Function} host.releaseView (view) 画面に付いていれば外す
  * @param {Function} host.openFromPage (tab, url, disposition) ページの新しいタブ要求を開く
@@ -50,7 +47,6 @@ function createBrowserTab(id, host) {
   let view = null;
   let currentUrl = '';
   let pendingUrl = '';
-  let downloadUrl = '';
   let failedUrl = '';
   let github404Url = '';
   let navigationResult = null;
@@ -72,48 +68,6 @@ function createBrowserTab(id, host) {
   let activeLoad = null;
   let navigationReady = null;
   let navigationInitialized = false;
-  // 応答待ちの現在操作だけを保持し、終了・置換時に解放する。
-  const downloadCandidates = new Set();
-  // native の Page.downloadWillBegin は frameId/guid だけで loaderId がなく、
-  // 世代を特定できないため Page.navigate 応答のある操作だけを候補にする。
-  // 終了済み候補は保持せず、現在の結果待ち／確定済み download だけを見る。
-  const findDownloadCandidates = urls => [
-    ...downloadCandidates, ...(activeLoad?.done && activeLoad.downloadConfirmed ? [activeLoad] : []),
-  ].filter(load => urls.includes(normalizeDownloadUrl(load.downloadSourceUrl)));
-
-  /**
-   * 管理層がこのタブへ振り分けたダウンロードを、遷移操作と突き合わせて案内を出す。
-   *
-   * @param {string[]} urls 正規化済みのダウンロード URL の経路
-   * @param {boolean} fromOtherContents どのタブのページにも属さない配送か
-   */
-  function handleDownload(urls, fromOtherContents) {
-    const candidates = findDownloadCandidates(urls);
-    const load = candidates.length === 1 ? candidates[0] : null;
-    if (fromOtherContents || !load || load !== activeLoad
-      || load.noticeReceived || load.downloadAmbiguous) {
-      // 同一 URL の旧通知と区別できない配送は一般案内として消費する。
-      // 現在候補も消費し、次の要求へ曖昧さを持ち越さない。
-      if (!fromOtherContents) {
-        for (const candidate of candidates) {
-          candidate.noticeReceived = true;
-          candidate.flushDownloadNotice(false);
-          downloadCandidates.delete(candidate);
-        }
-      }
-      sendDownloadNotice(false);
-      return;
-    }
-    load.noticeReceived = true;
-    downloadCandidates.delete(load);
-    if (load.downloadConfirmed) sendDownloadNotice(load.canOpenDownloadFromToolbar);
-    else load.pendingDownloadNotice = true;
-  }
-
-  function sendDownloadNotice(canOpenFromToolbar) {
-    host.sendDownloadNotice(tab, canOpenFromToolbar);
-  }
-
   function syncBounds() {
     host.syncBounds();
   }
@@ -131,7 +85,6 @@ function createBrowserTab(id, host) {
     host.sendState(tab, {
       url: currentUrl,
       pendingUrl,
-      downloadUrl,
       failedUrl,
       github404Url,
       navigationResult,
@@ -155,8 +108,6 @@ function createBrowserTab(id, host) {
     navigationResult = null;
     pendingUrl = '';
     const previous = activeLoad;
-    previous?.flushDownloadNotice(false);
-    downloadCandidates.delete(previous);
     if (previous?.loaderId) retiredLoaders.add(previous.loaderId);
     for (const loaderId of previous?.commits.keys() || []) retiredLoaders.add(loaderId);
     for (const request of previous?.requests.values() || []) retiredLoaders.add(request.loaderId);
@@ -384,13 +335,9 @@ function createBrowserTab(id, host) {
       if (activeLoad !== load || load.done) return;
       if (!debuggerAvailable) throw new Error('Navigation debugger unavailable');
       load.started = true;
-      downloadCandidates.add(load);
       const result = await contents.debugger.sendCommand('Page.navigate', { url });
       load.downloadResponsePending = false;
-      load.downloadConfirmed = result.isDownload === true;
-      if (!load.downloadConfirmed) downloadCandidates.delete(load);
       if (activeLoad !== load || load.done) {
-        downloadCandidates.delete(load);
         if (result.loaderId) retiredLoaders.add(result.loaderId);
         return;
       }
@@ -405,7 +352,7 @@ function createBrowserTab(id, host) {
         return;
       }
       load.completeIfLoaded();
-    }).catch(error => { downloadCandidates.delete(load); load.finish(error); });
+    }).catch(error => { load.finish(error); });
     syncBounds();
     publish();
     return true;
@@ -534,30 +481,21 @@ function createBrowserTab(id, host) {
     const previous = supersedeNavigation(url);
     // アプリが次の遷移を開始する場合だけ、旧ロードを事前に止める。
     if (stopPrevious && previous?.started && !previous.done) view.webContents.stop?.();
-    failedUrl = ''; github404Url = ''; downloadUrl = '';
+    failedUrl = ''; github404Url = '';
     pendingUrl = fromPage ? '' : url;
     navigationRequestId = fromPage ? null : requestId ?? null;
     // 画面が古い通知を捨てる判定に使うため、番号はタブ全体で通しにする。
     navigationOperationId = host.nextOperationId();
     const contents = view.webContents;
     const load = {
-      url, sourceUrl: currentUrl, downloadSourceUrl: url, native, help, historyTarget, syntheticHelpBack,
+      url, sourceUrl: currentUrl, native, help, historyTarget, syntheticHelpBack,
       done: false, started: native,
       downloadResponsePending: !native && !help,
-      downloadAmbiguous: !!previous && normalizeDownloadUrl(previous.downloadSourceUrl) === normalizeDownloadUrl(url)
-        && previous.started && !previous.noticeReceived
-        && (previous.downloadResponsePending || previous.downloadConfirmed),
       commits: new Map(), loaded: new Map(),
       requests: new Map(), responses: new Map(),
     };
-    load.canOpenDownloadFromToolbar = !fromPage && requestId !== undefined && !load.downloadAmbiguous;
     load.acceptsHistoryUrl = candidate => !load.historyTarget || candidate === load.historyTarget;
     activeLoad = load;
-    load.flushDownloadNotice = canOpenFromToolbar => {
-      if (!load.pendingDownloadNotice) return;
-      load.pendingDownloadNotice = false;
-      sendDownloadNotice(canOpenFromToolbar);
-    };
     load.updateGithub404 = () => {
       if (activeLoad !== load || !documentLoaderId) return;
       const isCurrentDocument = load.loaderId === documentLoaderId && load.frameId === mainFrameId;
@@ -574,7 +512,6 @@ function createBrowserTab(id, host) {
       if (activeLoad !== load || load.done) return;
       if (!error && !isNavigationUrl(committedUrl)) error = new Error('Navigation URL unavailable');
       load.done = true;
-      downloadCandidates.delete(load);
       pendingUrl = '';
       if (error) {
         navigationResult = error.message.includes('ERR_ABORTED') ? 'cancelled' : 'failed';
@@ -594,17 +531,13 @@ function createBrowserTab(id, host) {
         navigationResult = 'completed';
       }
       publish();
-      load.flushDownloadNotice(false);
     };
     load.finishDownload = () => {
       if (activeLoad !== load || load.done) return;
       load.done = true;
-      downloadCandidates.delete(load);
-      downloadUrl = load.canOpenDownloadFromToolbar ? load.downloadSourceUrl : '';
       pendingUrl = '';
-      navigationResult = 'download-blocked';
+      navigationResult = 'download-started';
       publish();
-      load.flushDownloadNotice(load.canOpenDownloadFromToolbar);
     };
     // loader とメインフレームの両方が確定するまで、先着イベントを採用しない。
     // download 候補照合・完了 URL にはこの暫定文書 URL を使わない。
@@ -737,14 +670,12 @@ function createBrowserTab(id, host) {
   }
 
   function isEmpty() {
-    return !currentUrl && !pendingUrl && !failedUrl && !downloadUrl && !(activeLoad && !activeLoad.done);
+    return !currentUrl && !pendingUrl && !failedUrl && !(activeLoad && !activeLoad.done);
   }
 
   function destroy() {
     faviconSourceUrl = '';
     activeLoad?.cancelHelp?.();
-    activeLoad?.flushDownloadNotice(false);
-    downloadCandidates.clear();
     activeLoad = null;
     if (!view) return;
     debuggerAvailable = false;
@@ -755,10 +686,10 @@ function createBrowserTab(id, host) {
 
   const tab = {
     id,
-    navigate, openHelp, action, destroy, publish, handleDownload,
+    navigate, openHelp, action, destroy, publish,
     externalUrl(source) {
       if (source !== 'current' && source !== 'failed') return null;
-      const url = source === 'failed' ? failedUrl : (downloadUrl || currentUrl);
+      const url = source === 'failed' ? failedUrl : currentUrl;
       if (!isHelpUrl(url)) return null;
       if (!isSafeHelpDocument(helpDocumentPath)) return null;
       return pathToFileURL(helpDocumentPath).href + new URL(url).hash;
@@ -790,8 +721,6 @@ function createBrowserTab(id, host) {
     matchesUrl(key) {
       return !!key && toTabMatchKey(getTabUrl()) === key;
     },
-    ownsContents(contents) { return !!contents && contents === view?.webContents; },
-    hasDownloadCandidate(urls) { return findDownloadCandidates(urls).length > 0; },
   };
   return tab;
 }
@@ -807,7 +736,7 @@ function createBrowserTab(id, host) {
  *   fetchFavicon はファビコンの取得（省略時はアプリ内ブラウザのセッションで取得する）
  * @returns {object} アプリ内ブラウザの操作
  */
-function createInternalBrowser(win, { WebContentsView, session, dialog, helpDocumentPath = null, fetchFavicon = null } = electron) {
+function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, helpDocumentPath = null, fetchFavicon = null } = electron) {
   const browserSession = session.fromPartition(PARTITION);
   browserSession.setPermissionRequestHandler((_contents, permission, callback) => callback(isAllowedBrowserPermission(permission)));
   browserSession.setPermissionCheckHandler((_contents, permission) => isAllowedBrowserPermission(permission));
@@ -840,8 +769,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, helpDocu
       sendTabs();
       if (!win.isDestroyed()) win.webContents.send('internal-browser:state', { ...state, tabId: tab.id, active: tab === activeTab });
     },
-    sendDownloadNotice(tab, canOpenFromToolbar) {
-      if (!win.isDestroyed()) win.webContents.send('internal-browser:download-blocked', { canOpenFromToolbar, tabId: tab.id, active: tab === activeTab });
+    sendDownloadResult(result) {
+      if (!destroyed && !win.isDestroyed()) win.webContents.send('internal-browser:download', result);
     },
     syncBounds,
     releaseView(view) {
@@ -912,27 +841,51 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, helpDocu
     win.webContents.send('internal-browser:tabs', payload);
   }
 
-  // ダウンロードはセッション単位でしか検査できないため、配送元のページからタブを特定して渡す。
+  // ダウンロードの保存先は専用セッションの will-download で設定する。
   const seenDownloadItems = new WeakSet();
-  const cancelDownload = (event, item, contents) => {
-    event.preventDefault();
+  const completedDownloads = new Map();
+  let nextDownloadId = 0;
+  const saveDownload = (event, item) => {
+    // 保存先を指定できない場合は Electron の既定ダイアログへ流さず失敗を知らせる。
+    if (!item || typeof item.setSavePath !== 'function' || typeof item.once !== 'function' || !app?.getPath) {
+      event.preventDefault();
+      host.sendDownloadResult({ status: 'failed', filename: 'download' });
+      return;
+    }
     // 同じ DownloadItem の再配送で live 通知を重ねない。
     if (item && seenDownloadItems.has(item)) return;
     if (item) seenDownloadItems.add(item);
-    const chain = item?.getURLChain?.() || [];
-    const urls = chain.map(normalizeDownloadUrl).filter(Boolean);
-    let owner = null;
-    if (contents) owner = [...tabs.values()].find(tab => tab.ownsContents(contents)) || null;
-    else {
-      // 配送元のページが分からないときは、URL が一致する操作を持つタブが 1 つだけならそのタブとする。
-      const matched = [...tabs.values()].filter(tab => tab.hasDownloadCandidate(urls));
-      if (matched.length === 1) owner = matched[0];
+    const filename = safeFilename(item.getFilename?.());
+    let savePath;
+    try {
+      savePath = reserveDownloadPath(app.getPath('downloads'), filename);
+      item.setSavePath(savePath);
+    } catch (_) {
+      if (savePath) { try { fs.unlinkSync(savePath); } catch (_) {} }
+      event.preventDefault();
+      host.sendDownloadResult({ status: 'failed', filename });
+      return;
     }
-    const target = owner || activeTab;
-    if (!target) return;
-    target.handleDownload(urls, !!contents && !owner);
+    item.once('done', async (_doneEvent, state) => {
+      if (state !== 'completed') {
+        try { fs.unlinkSync(savePath); } catch (_) {}
+        host.sendDownloadResult({ status: 'failed', filename });
+        return;
+      }
+      try {
+        await ensureQuarantine(savePath);
+        if (destroyed) return;
+        const id = ++nextDownloadId;
+        completedDownloads.set(id, savePath);
+        if (completedDownloads.size > 30) completedDownloads.delete(completedDownloads.keys().next().value);
+        host.sendDownloadResult({ status: 'completed', filename, id });
+      } catch (_) {
+        try { fs.unlinkSync(savePath); } catch (_) {}
+        host.sendDownloadResult({ status: 'failed', filename });
+      }
+    });
   };
-  browserSession.on('will-download', cancelDownload);
+  browserSession.on('will-download', saveDownload);
 
   /**
    * タブを 1 つ作って一覧に足す（選びはしない）。上限に達しているときは作らない。
@@ -1073,7 +1026,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, helpDocu
 
   function destroy() {
     destroyed = true;
-    browserSession.removeListener('will-download', cancelDownload);
+    browserSession.removeListener('will-download', saveDownload);
     for (const tab of tabs.values()) tab.destroy();
   }
 
@@ -1111,6 +1064,11 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, helpDocu
     getTabIds() { return [...tabOrder]; },
     getActiveTabId() { return activeTab?.id ?? null; },
     destroy,
+    showDownload(id) {
+      if (!Number.isSafeInteger(id) || !completedDownloads.has(id)) return false;
+      shell.showItemInFolder(completedDownloads.get(id));
+      return true;
+    },
     setBounds(rect) { bounds = validateBrowserBounds(rect, win.getContentBounds()); syncBounds(); return !!bounds; },
     setVisible(value) { visible = value === true; syncBounds(); },
     setModalCount(value) { if (!Number.isInteger(value) || value < 0) return; modalCount = value; syncBounds(); },

@@ -706,18 +706,18 @@ test('持続通知は通常の通知と URL 失敗通知で上書きされない
   assert.equal(vm.runInNewContext("showGenericToast('ordinary')", context), false);
   assert.equal(toast.dataset.persistent, 'true');
   assert.equal(toast.hidden, false);
-  const downloadBlocked = renderer.slice(renderer.indexOf("VKIpc.on('internal-browser:download-blocked'"), renderer.indexOf('// ─── タブ（issue #644）', renderer.indexOf("VKIpc.on('internal-browser:download-blocked'")));
+  const downloadBlocked = renderer.slice(renderer.indexOf("VKIpc.on('internal-browser:download'"), renderer.indexOf('// ─── タブ（issue #644）', renderer.indexOf("VKIpc.on('internal-browser:download'")));
   let downloadHandler;
   context.VKIpc = { on(_channel, handler) { downloadHandler = handler; } };
   const fallbackMessages = [];
   context.setInternalBrowserNavigationStatus = text => fallbackMessages.push(text);
   context.externalUrlToastEl = { querySelector() { throw new Error('persistent message overwritten'); } };
   vm.runInNewContext(downloadBlocked, context);
-  downloadHandler({ canOpenFromToolbar: true });
-  downloadHandler({ canOpenFromToolbar: false });
+  downloadHandler({ status: 'completed', filename: 'one.txt', id: 1 });
+  downloadHandler({ status: 'failed', filename: 'two.txt' });
   assert.deepEqual(fallbackMessages, [
-    'ダウンロードはできません。操作列の「外部ブラウザで開く」から行ってください。',
-    'ダウンロードはできません。外部ブラウザでダウンロードしてください。',
+    'one.txt をダウンロードしました。',
+    'two.txt のダウンロードに失敗しました。',
   ]);
   assert.equal(toast.dataset.persistent, 'true');
   assert.equal(toast.hidden, false);
@@ -727,30 +727,25 @@ test('持続通知は通常の通知と URL 失敗通知で上書きされない
   assert.equal(toast.dataset.persistent, 'true');
 });
 
-test('ダウンロード案内の括弧と操作名を同じ改行禁止要素に入れる', () => {
+test('ダウンロード完了の通知だけ Finder 操作を表示する', () => {
   const renderer = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
-  const downloadBlocked = renderer.slice(renderer.indexOf("VKIpc.on('internal-browser:download-blocked'"), renderer.indexOf('// ─── タブ（issue #644）', renderer.indexOf("VKIpc.on('internal-browser:download-blocked'")));
+  const handlerSource = renderer.slice(renderer.indexOf("VKIpc.on('internal-browser:download'"),
+    renderer.indexOf('// ─── タブ（issue #644）', renderer.indexOf("VKIpc.on('internal-browser:download'")));
   let downloadHandler;
-  const children = [];
-  const message = {
-    replaceChildren(...nodes) { children.splice(0, children.length, ...nodes); },
-    append(...nodes) { children.push(...nodes); },
-  };
+  const button = { hidden: true, dataset: {} };
+  const messages = [];
   const context = {
     VKIpc: { on(_channel, handler) { downloadHandler = handler; } },
-    showGenericToast() { return true; },
-    externalUrlToastEl: { querySelector() { return message; } },
-    document: { createElement() { return {}; } },
+    showGenericToast(message) { messages.push(message); return true; },
+    externalUrlToastEl: { querySelector() { return button; } },
+    setExternalUrlToastInteractive() {},
+    Number,
   };
-  vm.runInNewContext(downloadBlocked, context);
-  downloadHandler({ canOpenFromToolbar: true });
-  assert.equal(children[0], 'ダウンロードはできません。操作列の');
-  assert.equal(children[1].className, 'vk-toast-phrase');
-  assert.equal(children[1].textContent, '「外部ブラウザで開く」');
-  assert.equal(children[2], 'から行ってください。');
-  const unrelatedMessages = [];
-  context.showGenericToast = text => { unrelatedMessages.push(text); return true; };
-  downloadHandler({ canOpenFromToolbar: false });
-  assert.equal(unrelatedMessages[0], 'ダウンロードはできません。外部ブラウザでダウンロードしてください。');
-  assert.equal(children[0], 'ダウンロードはできません。操作列の');
+  vm.runInNewContext(handlerSource, context);
+  downloadHandler({ status: 'completed', filename: 'file.zip', id: 3 });
+  assert.equal(button.hidden, false);
+  assert.equal(button.dataset.downloadId, '3');
+  downloadHandler({ status: 'failed', filename: 'file.zip' });
+  assert.equal(button.hidden, true);
+  assert.deepEqual(messages, ['file.zip をダウンロードしました。', 'file.zip のダウンロードに失敗しました。']);
 });

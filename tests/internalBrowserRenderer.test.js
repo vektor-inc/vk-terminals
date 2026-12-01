@@ -1389,11 +1389,8 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   click(false);
   state('', '', false, '');
   handlers['internal-browser:state']({ url: '', downloadUrl: 'https://download.example/file' });
-  assert.equal(external.disabled, false);
-  assert.equal(external.title, 'ダウンロード先を外部ブラウザで開く: https://download.example/file');
-  assert.equal(external['aria-label'], external.title);
-  assert.equal(target.textContent, '外部で開く: ダウンロード先 https://download.example/file');
-  click(false);
+  assert.equal(external.disabled, true);
+  assert.equal(target.hidden, true);
   state('');
   assert.equal(external.title, '確定済みの URL を外部ブラウザで開く: https://example.com/confirmed');
   assert.equal(external['aria-label'], external.title);
@@ -1401,7 +1398,7 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   assert.equal(external.disabled, true);
   assert.equal(external.title, '外部ブラウザで開く（確定済みの URL なし）');
   assert.equal(target.hidden, true);
-  assert.deepEqual(opened, ['https://failed.example/failed', 'https://example.com/confirmed', 'https://download.example/file']);
+  assert.deepEqual(opened, ['https://failed.example/failed', 'https://example.com/confirmed']);
   activeElement = controls;
   state('');
   assert.equal(activeElement, controls);
@@ -1437,7 +1434,7 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   click(true);
   click(false);
   assert.deepEqual(opened.slice(-2), [failed, confirmed]);
-  // CSS で可視文を2行に制限しても、長い失敗先・download 先の全情報と操作対象は残す。
+  // 長い失敗先の全情報と操作対象は残す。
   const longUrl = 'https://example.com/' + 'path'.repeat(350) + '?q=' + 'query'.repeat(100) + '#fragment';
   assert.ok(longUrl.length < 2048);
   state(longUrl, '', false, confirmed);
@@ -1447,29 +1444,27 @@ test('失敗表示は失敗 URL、操作列は確定 URL を安全な外部オ�
   click(true);
   assert.equal(opened.at(-1), longUrl);
   handlers['internal-browser:state']({ url: confirmed, failedUrl: '', downloadUrl: longUrl });
-  assert.equal(target.hidden, false);
-  assert.ok(target.title.endsWith(longUrl));
-  assert.equal(target.ariaLabel, target.title);
-  assert.ok(external['aria-label'].endsWith(longUrl));
+  assert.equal(target.hidden, true);
+  assert.ok(external['aria-label'].endsWith(confirmed));
   assert.equal(external.disabled, false);
   click(false);
-  assert.equal(opened.at(-1), longUrl);
-  handlers['internal-browser:state']({ url: '', failedUrl: '', downloadUrl: '' });
+  assert.equal(opened.at(-1), confirmed);
+  handlers['internal-browser:state']({ url: '', failedUrl: '' });
   assert.equal(target.title, '');
   assert.equal(target.ariaLabel, '');
   handlers['internal-browser:state']({ url: 'vk-terminals-help://guide/#current', failedUrl: 'vk-terminals-help://guide/#failed', downloadUrl: '' });
   click(false);
   click(true);
   assert.deepEqual(helpOpened, [['internal-browser:external', 'current'], ['internal-browser:external', 'failed']]);
-  assert.equal(opened.at(-1), longUrl);
+  assert.equal(opened.at(-1), confirmed);
 });
 
-test('main の遷移結果を順に受け、失敗・成功・中止・置換・ダウンロード阻止を通知する', async () => {
+test('main の遷移結果を順に受け、失敗・成功・中止・置換・ダウンロード開始を通知する', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
   const addressHandlers = source.match(/const internalBrowserAddress = internalBrowserSidebar\.querySelector\('\.internal-browser-url'\);[\s\S]*?(?=document\.getElementById\('internal-browser-toggle'\))/)?.[0];
   const stateHandler = source.match(/VKIpc\.on\('internal-browser:state', state => \{[\s\S]*?\n\}\);/)?.[0];
   // 案内の表示は、後ろのタブの案内をそのタブを選んだときに出し直せるよう関数に分けてある（issue #644）。
-  const downloadHandler = source.match(/VKIpc\.on\('internal-browser:download-blocked',[\s\S]*?\nfunction showInternalBrowserDownloadNotice\([\s\S]*?\n\}/)?.[0];
+  const downloadHandler = source.match(/VKIpc\.on\('internal-browser:download',[\s\S]*?\n\}\);/)?.[0];
   assert.ok(addressHandlers);
   assert.ok(stateHandler);
   assert.ok(downloadHandler);
@@ -1556,7 +1551,7 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
       isDestroyed: () => false,
       webContents: { send(channel, state) {
         channels.push(channel);
-        if (channel === 'internal-browser:download-blocked') {
+        if (channel === 'internal-browser:download') {
           downloadEvents.push(state);
           handlers[channel](state);
           return;
@@ -1688,50 +1683,18 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
     assert.equal(messages.at(-1).navigationResult, 'cancelled');
     assert.equal(navigationWrites, 6);
 
-    // ダウンロード阻止も専用結果で終え、既存トースト用 IPC は維持する。
+    // ダウンロード開始はページ遷移として終了し、外部ブラウザの対象を変えない。
     address.value = 'https://example.org/download';
     handlers.input();
     handlers.keydown({ key: 'Enter', preventDefault() {} });
-    assert.equal(messages.at(-1).navigationResult, null);
-    // 無関係なダウンロードは pending URL と読み込み中の案内を残す。
     await flushBrowserLoads();
-    browserSession.emit('will-download', { preventDefault() {} },
-      { getURLChain: () => ['https://example.org/other'] });
-    assert.deepEqual(downloadEvents.at(-1), { canOpenFromToolbar: false, tabId: 1, active: true });
-    assert.equal(toastMessages.at(-1), 'ダウンロードはできません。外部ブラウザでダウンロードしてください。');
-    assert.equal(target.textContent.includes('ダウンロード先'), false);
-    assert.equal(messages.at(-1).pendingUrl, 'https://example.org/download');
-    assert.equal(messages.at(-1).navigationResult, null);
-    assert.equal(navigationStatus.textContent, 'ページを読み込み中');
-    let blockedToast = 0;
-    await flushBrowserLoads();
-    browserSession.emit('will-download', { preventDefault() { blockedToast++; } },
-      { getURLChain: () => ['https://example.org/download'] });
     await contents.download();
-    assert.equal(blockedToast, 1);
-    assert.equal(channels.at(-2), 'internal-browser:state');
-    assert.equal(channels.at(-1), 'internal-browser:download-blocked');
-    assert.deepEqual(downloadEvents.at(-1), { canOpenFromToolbar: true, tabId: 1, active: true });
-    assert.equal(toastMessages.at(-1), 'ダウンロードはできません。操作列の「外部ブラウザで開く」から行ってください。');
-    assert.equal(toastMessages.length, 2);
-    assert.equal(target.textContent, '外部で開く: ダウンロード先 https://example.org/download');
-    assert.equal(messages.at(-1).navigationResult, 'download-blocked');
-    assert.equal(messages.at(-1).navigationRequestId, 4);
+    assert.equal(messages.at(-1).navigationResult, 'download-started');
     assert.equal(messages.at(-1).pendingUrl, '');
-    assert.equal(navigationStatus.textContent, '');
-    assert.equal(navigationWrites, 8);
+    assert.equal(navigationStatus.textContent, 'ダウンロードを開始しました');
+    assert.equal(target.textContent.includes('ダウンロード先'), false);
     browser.publish();
-    assert.equal(navigationWrites, 8);
-    assert.equal(toastMessages.length, 2);
     contents.emit('did-stop-loading');
-    assert.equal(navigationWrites, 8);
-
-    contents.emit('did-fail-load', {}, -105, 'old failure', failedUrl, true);
-    contents.emit('did-navigate', {}, failedUrl);
-    contents.emit('did-navigate-in-page', {}, `${failedUrl}#old`, true);
-    assert.equal(messages.at(-1).navigationResult, 'download-blocked');
-    assert.equal(target.textContent, '外部で開く: ダウンロード先 https://example.org/download');
-    assert.equal(navigationWrites, 8);
 
     // 再読み込みも独立した世代で開始と完了を通知する。
     contents.reload = () => contents.startNative('https://example.org/retry', 'reload-initial');
@@ -1938,22 +1901,10 @@ test('main の遷移結果を順に受け、失敗・成功・中止・置換・
       await contents.complete(nextUrl);
       assert.equal(navigationStatus.textContent, 'ページの読み込みが完了しました');
     }
-    // 持続トーストを守り、代替 live 通知は一配送につき一度だけ更新する。
+    // 持続トーストの代替 live 通知。
     context.showGenericToast = () => false;
-    for (const canOpenFromToolbar of [true, false]) {
-      const writesBeforeFallback = navigationWrites;
-      const toastsBeforeFallback = toastMessages.length;
-      handlers['internal-browser:download-blocked']({ canOpenFromToolbar });
-      assert.equal(navigationWrites, writesBeforeFallback + 1);
-      assert.equal(toastMessages.length, toastsBeforeFallback);
-      assert.equal(navigationStatus.textContent, canOpenFromToolbar
-        ? 'ダウンロードはできません。操作列の「外部ブラウザで開く」から行ってください。'
-        : 'ダウンロードはできません。外部ブラウザでダウンロードしてください。');
-      startPending('after-fallback');
-      assert.equal(navigationStatus.textContent, 'ページを読み込み中');
-      await contents.complete('https://example.org/after-fallback');
-      assert.equal(navigationStatus.textContent, 'ページの読み込みが完了しました');
-    }
+    handlers['internal-browser:download']({ status: 'failed', filename: 'file.zip' });
+    assert.equal(navigationStatus.textContent, 'file.zip のダウンロードに失敗しました。');
   }
 });
 
@@ -2003,7 +1954,7 @@ test('後ろにいる間に読み込みが終わった・中止した・置き�
     const clearStatus = () => { statusText = ''; };
     return { handlers, elements, read, announcements, clearStatus };
   };
-  const base = { pendingUrl: '', downloadUrl: '', failedUrl: '', github404Url: '', loading: false, canGoBack: true, canGoForward: false, tabId: 2, active: true };
+  const base = { pendingUrl: '', failedUrl: '', github404Url: '', loading: false, canGoBack: true, canGoForward: false, tabId: 2, active: true };
 
   // 後ろで読み込みが終わり、さらにページ側から別の遷移をして完了していた（操作番号 2・要求番号なし）
   const completed = make();

@@ -81,6 +81,7 @@ const INVOKE_CHANNELS = new Set([
   'internal-browser:tab-close',
   'internal-browser:open-tab',
   'internal-browser:home-available',
+  'internal-browser:show-download',
 ]);
 
 // renderer → main（応答なし）
@@ -123,7 +124,7 @@ const ON_CHANNELS = new Set([
   'terminal:engine-changed',
   'terminal:background-work',
   'internal-browser:state',
-  'internal-browser:download-blocked',
+  'internal-browser:download',
   'internal-browser:tabs',
   'internal-browser:tab-limit',
   'app:close-shortcut',

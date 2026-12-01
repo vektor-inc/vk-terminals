@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 仕様変更 ] アプリ内ブラウザからのダウンロードをフォルダへ保存し、完了・失敗を通知して Finder で表示できるように変更（[#678](https://github.com/vektor-inc/vk-terminals/issues/678)）
+
 ## 1.113.0
 
 - [ 機能追加 ] サイドバーに追加リストを表示し、カードから作業フォルダと初期プロンプトを指定した作業ペインを開ける機能を追加（[#675](https://github.com/vektor-inc/vk-terminals/issues/675)）

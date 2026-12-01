@@ -151,7 +151,6 @@ let internalBrowserUrl = '';
 let internalBrowserPendingUrl = '';
 let internalBrowserAddressHasDraft = false;
 let internalBrowserFailedUrl = '';
-let internalBrowserDownloadUrl = '';
 let preferredInternalBrowserWidth = Number(localStorage.getItem('vk-terminals.internalBrowserWidth'));
 let displayedInternalBrowserWidth = 0;
 let previousInternalBrowserLayout = null;
@@ -685,22 +684,19 @@ function formatInternalBrowserDestination(url) {
   } catch { return ''; }
 }
 function getInternalBrowserExternalTarget() {
-  return internalBrowserDownloadUrl
-    ? { url: internalBrowserDownloadUrl, kind: 'ダウンロード先' }
-    : { url: internalBrowserUrl, kind: '表示中のページ' };
+  return { url: internalBrowserUrl, kind: '表示中のページ' };
 }
 function syncInternalBrowserExternalTarget() {
   const { url, kind } = getInternalBrowserExternalTarget();
   const button = internalBrowserSidebar.querySelector('.internal-browser-toolbar [data-action="external"]');
   const status = internalBrowserSidebar.querySelector('.internal-browser-external-target');
   const label = !url ? '外部ブラウザで開く（確定済みの URL なし）'
-    : kind === 'ダウンロード先' ? `ダウンロード先を外部ブラウザで開く: ${url}`
-      : `確定済みの URL を外部ブラウザで開く: ${url}`;
+    : `確定済みの URL を外部ブラウザで開く: ${url}`;
   button.title = label;
   button.setAttribute('aria-label', label);
   button.disabled = !url;
   // 入力欄と開き先が異なるときだけ、実際の操作対象を画面にも示す。
-  const showTarget = Boolean(url) && (kind === 'ダウンロード先' || internalBrowserAddress.value !== url
+  const showTarget = Boolean(url) && (internalBrowserAddress.value !== url
     || /^http:\/\//i.test(url));
   const destination = showTarget ? formatInternalBrowserDestination(url) : '';
   const text = showTarget ? `外部で開く: ${kind} ${destination}` : '';
@@ -838,8 +834,7 @@ VKIpc.on('internal-browser:state', state => {
     // 失敗は既存の error role=status が具体的な対象とともに通知する。
     failed: '',
     cancelled: 'ページの移動を中止しました',
-    // ダウンロード阻止は既存のトーストだけで結果と操作を通知する。
-    'download-blocked': '',
+    'download-started': 'ダウンロードを開始しました',
     // 読み込み案内が消えるだけにならないよう、別操作による置換も通知する。
     superseded: '別の操作で読み込みが置き換えられました',
   };
@@ -878,7 +873,6 @@ VKIpc.on('internal-browser:state', state => {
   if (internalBrowserUrl || state.failedUrl) internalBrowserHasPage = true;
   syncInternalBrowserEmptyView();
   internalBrowserFailedUrl = state.failedUrl || '';
-  internalBrowserDownloadUrl = state.downloadUrl || '';
   // 消える案内から移る前に、次の URL と再読み込みの可用性を反映する。
   // main の action('reload') と同じく、確定 URL または再試行する失敗 URL が必要。
   internalBrowserSidebar.querySelector('.internal-browser-toolbar [data-action="reload"]').disabled = !(internalBrowserUrl || internalBrowserFailedUrl);
@@ -964,46 +958,33 @@ VKIpc.on('internal-browser:state', state => {
   }
   syncInternalBrowserLayout();
 });
-VKIpc.on('internal-browser:download-blocked', ({ canOpenFromToolbar, active, tabId } = {}) => {
-  // 選んでいないタブで止めたダウンロードの案内は、そのタブを選んだときに出す。
-  if (active === false) {
-    if (Number.isSafeInteger(tabId)) getInternalBrowserTabRecord(tabId).downloadNotice = !!canOpenFromToolbar;
+VKIpc.on('internal-browser:download', ({ status, filename, id } = {}) => {
+  const message = status === 'completed'
+    ? `${filename} をダウンロードしました。` : `${filename || 'ファイル'} のダウンロードに失敗しました。`;
+  if (!showGenericToast(message, status === 'completed' ? 'success' : 'default')) {
+    setInternalBrowserNavigationStatus(message);
     return;
   }
-  showInternalBrowserDownloadNotice(canOpenFromToolbar);
+  const button = externalUrlToastEl?.querySelector('.vk-toast-show-download');
+  if (button) {
+    button.hidden = status !== 'completed' || !Number.isSafeInteger(id);
+    button.dataset.downloadId = button.hidden ? '' : String(id);
+    setExternalUrlToastInteractive(externalUrlToastEl, !button.hidden);
+  }
 });
-function showInternalBrowserDownloadNotice(canOpenFromToolbar) {
-  const toastMessage = canOpenFromToolbar
-    ? 'ダウンロードはできません。操作列の「外部ブラウザで開く」から行ってください。'
-    : 'ダウンロードはできません。外部ブラウザでダウンロードしてください。';
-  // 持続通知が表示中なら、その本文をダウンロード案内で上書きしない。
-  if (!showGenericToast(toastMessage)) {
-    setInternalBrowserNavigationStatus(toastMessage);
-    return;
-  }
-  const message = externalUrlToastEl?.querySelector('.vk-toast-message');
-  if (message && canOpenFromToolbar) {
-    const [beforeAction, afterAction] = toastMessage.split('「外部ブラウザで開く」');
-    message.replaceChildren(beforeAction);
-    const action = document.createElement('span');
-    action.className = 'vk-toast-phrase';
-    action.textContent = '「外部ブラウザで開く」';
-    message.append(action, afterAction);
-  }
-}
 
 // ─── タブ（issue #644）─────────────────────────────────────────────────────
 // タブの一覧と選んでいるタブは main が持ち、画面は internal-browser:tabs の通知で表示するタブを切り替える。
 // 操作列・お知らせの状態は表示しているタブの分だけを上の変数で持ち、切り替えるときにタブごとの記録へ退避・復元する。
 let internalBrowserTabs = [];
 let internalBrowserMaxTabs = 10;
-// タブ番号 → { view: 退避した操作列・お知らせの状態, downloadNotice: 後ろで止めたダウンロードの案内, limitUrl: 上限で開けなかった URL }
+// タブ番号 → { view: 退避した操作列・お知らせの状態, limitUrl: 上限で開けなかった URL }
 const internalBrowserTabRecords = new Map();
 const internalBrowserTabList = internalBrowserSidebar.querySelector('.internal-browser-tablist');
 const internalBrowserTabStatus = internalBrowserSidebar.querySelector('.internal-browser-tab-status');
 
 function getInternalBrowserTabRecord(tabId) {
-  if (!internalBrowserTabRecords.has(tabId)) internalBrowserTabRecords.set(tabId, { view: null, downloadNotice: null, limitUrl: '' });
+  if (!internalBrowserTabRecords.has(tabId)) internalBrowserTabRecords.set(tabId, { view: null, limitUrl: '' });
   return internalBrowserTabRecords.get(tabId);
 }
 
@@ -1018,7 +999,7 @@ function captureInternalBrowserTabView() {
   const notice = internalBrowserSidebar.querySelector('.internal-browser-notice');
   return {
     url: internalBrowserUrl, pendingUrl: internalBrowserPendingUrl, failedUrl: internalBrowserFailedUrl,
-    downloadUrl: internalBrowserDownloadUrl, hasPage: internalBrowserHasPage,
+    hasPage: internalBrowserHasPage,
     addressValue: internalBrowserAddress.value, addressHasDraft: internalBrowserAddressHasDraft,
     addressError: internalBrowserAddressError.hidden ? '' : internalBrowserAddressError.textContent,
     navigationActive: internalBrowserNavigationActive, activeRequestId: internalBrowserActiveRequestId,
@@ -1038,7 +1019,7 @@ function captureInternalBrowserTabView() {
  */
 function restoreInternalBrowserTabView(view, summary) {
   const saved = view || {
-    url: '', pendingUrl: '', failedUrl: '', downloadUrl: '', hasPage: !!summary && !summary.empty,
+    url: '', pendingUrl: '', failedUrl: '', hasPage: !!summary && !summary.empty,
     addressValue: summary?.url || '', addressHasDraft: false, addressError: '',
     navigationActive: false, activeRequestId: null, submittedUrl: '', operationId: 0, finishedOperationId: 0,
     homeNotice: false, dismissed404Url: '',
@@ -1046,7 +1027,6 @@ function restoreInternalBrowserTabView(view, summary) {
   internalBrowserUrl = saved.url;
   internalBrowserPendingUrl = saved.pendingUrl;
   internalBrowserFailedUrl = saved.failedUrl;
-  internalBrowserDownloadUrl = saved.downloadUrl;
   internalBrowserHasPage = saved.hasPage;
   internalBrowserAddress.value = saved.addressValue;
   internalBrowserAddressHasDraft = saved.addressHasDraft;
@@ -1100,10 +1080,6 @@ function applyInternalBrowserTabs(payload) {
     const record = getInternalBrowserTabRecord(payload.activeTabId);
     restoreInternalBrowserTabView(record.view, internalBrowserTabs.find(tab => tab.id === payload.activeTabId));
     record.view = null;
-    if (record.downloadNotice !== null) {
-      showInternalBrowserDownloadNotice(record.downloadNotice);
-      record.downloadNotice = null;
-    }
   }
   syncInternalBrowserTabLimitNotice();
   renderInternalBrowserTabs({ scrollToSelected: switched });
@@ -2425,6 +2401,18 @@ function ensureExternalUrlToast() {
     setExternalUrlToastMessage(ok ? 'URLをコピーしました' : 'コピーできませんでした');
   });
   toast.appendChild(copyButton);
+  const showDownloadButton = document.createElement('button');
+  showDownloadButton.type = 'button';
+  showDownloadButton.className = 'vk-toast-button vk-toast-show-download';
+  showDownloadButton.textContent = 'Finder で表示';
+  showDownloadButton.hidden = true;
+  showDownloadButton.addEventListener('click', async () => {
+    const id = Number(showDownloadButton.dataset.downloadId);
+    try {
+      if (!await VKIpc.invoke('internal-browser:show-download', id)) showGenericToast('Finder で表示できませんでした。');
+    } catch (_) { showGenericToast('Finder で表示できませんでした。'); }
+  });
+  toast.appendChild(showDownloadButton);
   const closeButton = document.createElement('button');
   closeButton.type = 'button';
   closeButton.className = 'vk-toast-button vk-toast-close';
@@ -2498,6 +2486,8 @@ function showExternalUrlOpenFailedToast(url) {
   toast.classList.remove('vk-toast--success');
   const copyButton = toast.querySelector('.vk-toast-copy');
   if (copyButton) copyButton.hidden = false;
+  const downloadButton = toast.querySelector('.vk-toast-show-download');
+  if (downloadButton) downloadButton.hidden = true;
   const closeButton = toast.querySelector('.vk-toast-close');
   if (closeButton) closeButton.hidden = true;
   delete toast.dataset.persistent;
@@ -2523,6 +2513,8 @@ function showGenericToast(message, variant = 'default', { persistent = false } =
   toast.classList.toggle('vk-toast--success', variant === 'success');
   const copyButton = toast.querySelector('.vk-toast-copy');
   if (copyButton) copyButton.hidden = true;
+  const showDownloadButton = toast.querySelector('.vk-toast-show-download');
+  if (showDownloadButton) showDownloadButton.hidden = true;
   const closeButton = toast.querySelector('.vk-toast-close');
   if (closeButton) closeButton.hidden = !persistent;
   if (persistent) toast.dataset.persistent = 'true';

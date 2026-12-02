@@ -645,6 +645,8 @@ function createBrowserTab(id, host) {
       if (!entries[index]) return undefined;
       while (entries[index]?.url === referenceUrl) index += offset;
       const url = entries[index]?.url;
+      // 最初に作る空文書（about:blank）は利用者が見たページではない。戻る・進む先にしない（null は「移動先なし」）。
+      if (url === 'about:blank') return null;
       return isNavigationUrl(url) ? { url, index, adjacentIndex: activeIndex + offset } : undefined;
     } catch (_error) {
       return undefined;

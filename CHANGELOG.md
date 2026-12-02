@@ -4,6 +4,7 @@
 - [ 不具合修正 ] ps の一時的な失敗や子孫プロセスの異常で AI 本体の見張りが止まり、裏のコマンド・サブエージェントの作業中に「実行中」が表示されなくなる問題を修正し、止めたときの理由をログに記録（[#1136](https://github.com/vektor-inc/vk-orchestrator/issues/1136)）
 - [ 開発環境 ] 画面の変更に追従しておらず失敗していた E2E テストを、今の画面の動きに合わせて修正（[#682](https://github.com/vektor-inc/vk-terminals/issues/682)）
 - [ 開発環境 ] tmux を実際に起動するペイン保持のテストが、出力がそろう前に照合していたため、負荷の高い環境でときどき失敗するのを修正（[#677](https://github.com/vektor-inc/vk-terminals/issues/677)）
+- [ 開発環境 ] vk-agents の `/vk-kore` 手順書の変更に合わせて、Codex 操作一覧の出典の行番号を直し、再レビューで使う `git merge-base --is-ancestor` を固定入口が受けない操作として登録
 
 ## 1.113.1
 

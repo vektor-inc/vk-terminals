@@ -59,6 +59,7 @@ async function expectEmptyButtonsFit(win) {
       fontSize: parseFloat(style.fontSize),
       verticalSpace: parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth),
       whiteSpace: style.whiteSpace,
+      overflowWrap: style.overflowWrap,
       left: buttonRect.left - gridRect.left,
       right: gridRect.right - buttonRect.right,
       scrollWidth: button.scrollWidth,
@@ -67,7 +68,13 @@ async function expectEmptyButtonsFit(win) {
   }));
   expect(measurements.length).toBeGreaterThan(0);
   for (const button of measurements) {
-    expect(button.whiteSpace).toBe('nowrap');
+    // 幅 350px 以下は #679 で折り返し可（white-space: normal）に変えた。極端に狭いときに語の途中で
+    // 割って枠内へ収めるための安全策なので、折り返し可なら overflow-wrap: anywhere も必須とする。
+    // 実際に折り返していないことは、直後の 1 行分の高さ検査で確かめる。
+    if (button.whiteSpace !== 'nowrap') {
+      expect(button.whiteSpace).toBe('normal');
+      expect(button.overflowWrap).toBe('anywhere');
+    }
     expect(button.height).toBeLessThanOrEqual(button.fontSize * 1.6 + button.verticalSpace + 1);
     expect(button.left).toBeGreaterThanOrEqual(0);
     expect(button.right).toBeGreaterThanOrEqual(0);

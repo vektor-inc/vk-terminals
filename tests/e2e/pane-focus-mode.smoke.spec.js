@@ -69,6 +69,11 @@ test('390px の単独表示ではサイドバーを閉じ、操作群と格納�
     await expect(win.locator('#menu-btn')).toHaveAttribute('aria-expanded', 'false');
     await expect(win.locator('.pane')).toHaveCount(1);
 
+    // サイドバーは閉じるアニメーション（#631）で幅が縮むため、閉じ終えてから（幅 0 で）測る。
+    // 途中で測ると、まだ残っているサイドバー分だけペインが狭く、ボタンがはみ出して見える。
+    await expect.poll(() => win.locator('#sidebar').evaluate((el) => el.getBoundingClientRect().width)).toBe(0);
+    await expect.poll(() => win.locator('.pane').evaluate((el) => Math.round(el.getBoundingClientRect().width))).toBeGreaterThan(360);
+
     // display 状態だけでなく、すべての操作ボタンがペインと画面の内側に収まることを測る。
     expect(await clippedPaneActionButtons(win.locator('.pane'))).toEqual([]);
 

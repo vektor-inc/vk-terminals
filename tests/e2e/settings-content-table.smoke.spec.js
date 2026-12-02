@@ -293,7 +293,10 @@ test.describe.serial('設定パネル: コンテンツテーブル（issue #380,
     fs.writeFileSync(targetPath, externalContents);
     await win.locator('.settings-save').click();
     await expect(engineSavedCell).toHaveText('claude');
-    await expect(win.locator('[data-fieldvalue-key="engine"]')).toHaveText('Codex');
+    // 今の入力値のセルは、色だけに頼らない見出し語（情報）つきのバッジで Codex を示す。
+    const engineValueBadge = win.locator('[data-fieldvalue-key="engine"] .settings-content-table-badge');
+    await expect(engineValueBadge.locator('.settings-content-table-badge-label')).toHaveText('情報');
+    await expect(engineValueBadge).toHaveText('情報Codex');
     expect(fs.readFileSync(targetPath, 'utf8')).toBe(externalContents);
   });
 

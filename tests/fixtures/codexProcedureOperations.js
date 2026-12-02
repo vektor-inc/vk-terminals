@@ -22,7 +22,7 @@
 //   alternative: 代替になりうる固定入口の操作（無ければ null）
 
 // 写した時点の vk-agents のコミット（手元の clone の HEAD）。
-const SNAPSHOT_VK_AGENTS_COMMIT = '7c42897c6d193fccdffe6c192070c4c06131e0f4';
+const SNAPSHOT_VK_AGENTS_COMMIT = '5e55a8e3c2c93c375a8521cf36818ed6e3c5c0dc';
 
 const SHA_A = 'abc1234def5678abc1234def5678abc1234def56';
 const SHA_B = '0123456789abcdef0123456789abcdef01234567';
@@ -54,25 +54,25 @@ const requiredOperations = [
   { procedureOperation: 'gh-write.sh issue-comment', source: 'codex/vk-kore/step-1-2.md:16', argv: ['gh', 'issue', 'comment', '523', '--body-file', 'comment.md'], expected: { bin: 'gh', args: ['issue', 'comment', '523'] }, explicitRepo: true },
 
   // ── レビュー ──
-  { procedureOperation: 'gh-read.sh pr-view', source: 'codex/vk-kore/step-8-2b-split-review.md:21', argv: ['gh', 'pr', 'view', '529', '--json', 'baseRefName'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'baseRefName'] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh pr-view', source: 'codex/vk-kore/step-8-review-gate.md:109', argv: ['gh', 'pr', 'view', '529', '--json', 'headRefOid'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'headRefOid'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh pr-view', source: 'codex/vk-kore/step-8-2b-split-review.md:25', argv: ['gh', 'pr', 'view', '529', '--json', 'baseRefName'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'baseRefName'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh pr-view', source: 'codex/vk-kore/step-8-review-gate.md:113', argv: ['gh', 'pr', 'view', '529', '--json', 'headRefOid'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'headRefOid'] }, explicitRepo: true },
   { procedureOperation: 'gh-read.sh pr-diff', procedureNames: ['gh pr diff'], source: 'codex/vk-kore/step-8-review-gate.md:73', argv: ['gh', 'pr', 'diff', '529', '--name-only'], expected: { bin: 'gh', args: ['pr', 'diff', '529', '--name-only'] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh pr-diff', source: 'codex/vk-kore/step-8-review-gate.md:109', argv: ['gh', 'pr', 'diff', '529', '--patch'], expected: { bin: 'gh', args: ['pr', 'diff', '529', '--patch'] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh compare-merge-base', source: 'codex/vk-kore/step-8-2b-split-review.md:35', argv: ['git', 'merge-base', 'origin/main', SHA_A], expected: { bin: 'git', gitSubcommand: 'merge-base' }, explicitRepo: false, note: '手順は GitHub のコンペア API でマージベースを取る。固定入口には無いため、ローカルの git merge-base に読み替えた（先に git fetch が要る）。' },
-  { procedureOperation: 'git fetch', source: 'codex/vk-kore/step-8-2b-split-review.md:60', argv: ['git', 'fetch'], expected: { operation: 'fetch-default-branch' }, explicitRepo: false, note: '手順は git fetch origin <ベースブランチ名> と引数つき。固定入口の git fetch は引数なしで既定ブランチだけを取るため読み替えた。ベースが既定ブランチ以外の PR では同じ働きにならない。' },
-  { procedureOperation: 'git diff', source: 'codex/vk-kore/step-8-2b-split-review.md:70', argv: ['git', 'diff', '--no-renames', '--name-only', SHA_B, SHA_A], expected: { bin: 'git', gitSubcommand: 'diff' }, explicitRepo: false, note: '手順は git -C <dir> -c core.quotePath=false diff … > <ファイル> と書く。-C は作業フォルダの指定、リダイレクトは入口が受けないため外して読み替えた。-c core.quotePath=false を外した件は knownGaps に別項目で登録している。' },
-  { procedureOperation: 'git diff', source: 'codex/vk-kore/step-8-2b-split-review.md:236', argv: ['git', 'diff', '--no-renames', SHA_B, SHA_A, '--', 'utils/codexTaskOps.js'], expected: { bin: 'git', gitSubcommand: 'diff' }, explicitRepo: false, note: '出典は実行するコマンドの行（243 行は paths が空のまま実行しない注意書き）。-C・-c core.quotePath=false・pathspec の配列展開・リダイレクトを外し、パスを 1 つ直接書く形に読み替えた。' },
+  { procedureOperation: 'gh-read.sh pr-diff', source: 'codex/vk-kore/step-8-review-gate.md:113', argv: ['gh', 'pr', 'diff', '529', '--patch'], expected: { bin: 'gh', args: ['pr', 'diff', '529', '--patch'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh compare-merge-base', source: 'codex/vk-kore/step-8-2b-split-review.md:39', argv: ['git', 'merge-base', 'origin/main', SHA_A], expected: { bin: 'git', gitSubcommand: 'merge-base' }, explicitRepo: false, note: '手順は GitHub のコンペア API でマージベースを取る。固定入口には無いため、ローカルの git merge-base に読み替えた（先に git fetch が要る）。' },
+  { procedureOperation: 'git fetch', source: 'codex/vk-kore/step-8-2b-split-review.md:64', argv: ['git', 'fetch'], expected: { operation: 'fetch-default-branch' }, explicitRepo: false, note: '手順は git fetch origin <ベースブランチ名> と引数つき。固定入口の git fetch は引数なしで既定ブランチだけを取るため読み替えた。ベースが既定ブランチ以外の PR では同じ働きにならない。' },
+  { procedureOperation: 'git diff', source: 'codex/vk-kore/step-8-2b-split-review.md:74', argv: ['git', 'diff', '--no-renames', '--name-only', SHA_B, SHA_A], expected: { bin: 'git', gitSubcommand: 'diff' }, explicitRepo: false, note: '手順は git -C <dir> -c core.quotePath=false diff … > <ファイル> と書く。-C は作業フォルダの指定、リダイレクトは入口が受けないため外して読み替えた。-c core.quotePath=false を外した件は knownGaps に別項目で登録している。' },
+  { procedureOperation: 'git diff', source: 'codex/vk-kore/step-8-2b-split-review.md:241', argv: ['git', 'diff', '--no-renames', SHA_B, SHA_A, '--', 'utils/codexTaskOps.js'], expected: { bin: 'git', gitSubcommand: 'diff' }, explicitRepo: false, note: '出典は実行するコマンドの行（243 行は paths が空のまま実行しない注意書き）。-C・-c core.quotePath=false・pathspec の配列展開・リダイレクトを外し、パスを 1 つ直接書く形に読み替えた。' },
   { procedureOperation: 'run-member-agent.sh --engine codex', source: 'codex/vk-kore/step-1-2.md:14', argv: ['member', 'start', '--engine', 'codex', '--prompt', 'review-prompt.txt', '--schema', 'review-schema.json', '--out', 'review-result.json'], expected: { operation: 'member-start' }, explicitRepo: false },
   { procedureOperation: 'run-member-agent.sh --readonly', source: 'codex/vk-kore/step-1-2.md:14', argv: ['member', 'start', '--engine', 'codex', '--readonly', '--prompt', 'review-prompt.txt', '--schema', 'review-schema.json', '--out', 'review-result.json'], expected: { operation: 'member-start' }, explicitRepo: false },
   { procedureOperation: 'run-member-agent.sh --engine codex', source: 'codex/vk-kore/step-1-2.md:14', argv: ['member', 'status', MEMBER_RUN_ID], expected: { operation: 'member-status' }, explicitRepo: false },
 
   // ── レビュー完了マーカー・CI ──
-  { procedureOperation: 'gh-read.sh pr-checks', source: 'codex/vk-kore/step-9-markers.md:88', argv: ['gh', 'pr', 'checks', '529', '--json', 'name,bucket'], expected: { bin: 'gh', args: ['pr', 'checks', '529', '--json', 'name,bucket'] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh label-exists', source: 'codex/vk-kore/step-9-markers.md:115', argv: ['gh', 'label', 'exists', REVIEW_LABEL], expected: { operation: 'label-exists' }, explicitRepo: true },
-  { procedureOperation: 'gh-write.sh label-create', source: 'codex/vk-kore/step-9-markers.md:121', argv: ['gh', 'label', 'create', REVIEW_LABEL], expected: { operation: 'label-create' }, explicitRepo: true },
-  { procedureOperation: 'gh-write.sh label-add', source: 'codex/vk-kore/step-9-markers.md:127', argv: ['gh', 'pr', 'add-label', '529', REVIEW_LABEL], expected: { operation: 'pr-add-label' }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh issue-has-label', source: 'codex/vk-kore/step-9-markers.md:133', argv: ['gh', 'pr', 'has-label', '529', REVIEW_LABEL], expected: { operation: 'pr-has-label' }, explicitRepo: true },
-  { procedureOperation: 'gh-write.sh pr-comment', source: 'codex/vk-kore/step-9-markers.md:155', argv: ['gh', 'pr', 'comment', '529', '--body-file', 'marker.md'], expected: { bin: 'gh', args: ['pr', 'comment', '529'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh pr-checks', source: 'codex/vk-kore/step-9-markers.md:90', argv: ['gh', 'pr', 'checks', '529', '--json', 'name,bucket'], expected: { bin: 'gh', args: ['pr', 'checks', '529', '--json', 'name,bucket'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh label-exists', source: 'codex/vk-kore/step-9-markers.md:117', argv: ['gh', 'label', 'exists', REVIEW_LABEL], expected: { operation: 'label-exists' }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh label-create', source: 'codex/vk-kore/step-9-markers.md:123', argv: ['gh', 'label', 'create', REVIEW_LABEL], expected: { operation: 'label-create' }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh label-add', source: 'codex/vk-kore/step-9-markers.md:129', argv: ['gh', 'pr', 'add-label', '529', REVIEW_LABEL], expected: { operation: 'pr-add-label' }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh issue-has-label', source: 'codex/vk-kore/step-9-markers.md:135', argv: ['gh', 'pr', 'has-label', '529', REVIEW_LABEL], expected: { operation: 'pr-has-label' }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh pr-comment', source: 'codex/vk-kore/step-9-markers.md:157', argv: ['gh', 'pr', 'comment', '529', '--body-file', 'marker.md'], expected: { bin: 'gh', args: ['pr', 'comment', '529'] }, explicitRepo: true },
 
   // ── マージ・完了処理 ──
   { procedureOperation: 'gh-read.sh pr-view', sourceNeedle: 'headRefName', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:7', argv: ['gh', 'pr', 'view', '529', '--json', 'headRefName'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'headRefName'] }, explicitRepo: true },
@@ -169,7 +169,7 @@ const knownGaps = [
   },
   {
     procedureOperation: 'git cat-file',
-    source: 'codex/vk-kore/step-8-2b-split-review.md:53',
+    source: 'codex/vk-kore/step-8-2b-split-review.md:57',
     argv: ['git', 'cat-file', '-e', `${SHA_A}^{commit}`],
     expectedError: /git "cat-file" is not allowed/,
     reason: '分割レビューで、レビュー対象コミットとマージベースがローカルに存在するか `git cat-file -e` で確かめる。固定入口に `git cat-file` は無い。',
@@ -177,15 +177,23 @@ const knownGaps = [
   },
   {
     procedureOperation: 'git ls-tree',
-    source: 'codex/vk-kore/step-8-2b-split-review.md:102',
+    source: 'codex/vk-kore/step-8-2b-split-review.md:106',
     argv: ['git', 'ls-tree', SHA_B, '--', 'utils/codexTaskOps.js'],
     expectedError: /git "ls-tree" is not allowed/,
     reason: '分割レビューで、名前変更だけのファイルを mode と blob で判定するため `git ls-tree` を使う。固定入口に `git ls-tree` は無い。',
     alternative: null,
   },
   {
+    procedureOperation: 'git merge-base',
+    source: 'codex/vk-kore/step-8-review-gate.md:105',
+    argv: ['git', 'merge-base', '--is-ancestor', SHA_B, SHA_A],
+    expectedError: /flag not allowed: "--is-ancestor"/,
+    reason: '再レビューで、前回依頼時の SHA が今回の head の祖先かを `git merge-base --is-ancestor` で確かめる。固定入口の `git merge-base` はリビジョンちょうど 2 つだけを受け、フラグを受けない。',
+    alternative: null,
+  },
+  {
     procedureOperation: 'git diff',
-    source: 'codex/vk-kore/step-8-2b-split-review.md:92',
+    source: 'codex/vk-kore/step-8-2b-split-review.md:96',
     argv: ['git', 'diff', '-M', '--name-status', SHA_B, SHA_A],
     expectedError: /flag not allowed: "-M"/,
     reason: '分割レビューが名前変更の検出に使う `git diff -M`。固定入口の `git diff` は `-M` を受けない。',
@@ -193,7 +201,7 @@ const knownGaps = [
   },
   {
     procedureOperation: 'git diff',
-    source: 'codex/vk-kore/step-8-2b-split-review.md:70',
+    source: 'codex/vk-kore/step-8-2b-split-review.md:74',
     argv: ['git', '-c', 'core.quotePath=false', 'diff', '--no-renames', '--name-only', SHA_B, SHA_A],
     expectedError: /git "-c" is not allowed/,
     reason: '分割レビューが日本語パスを引用符で囲まない出力にするため付ける `git -c core.quotePath=false`。固定入口は `git` の直後に `-c` を受けない。',
@@ -238,12 +246,12 @@ const notApplicable = [
   },
   {
     procedureOperation: 'gh api compare',
-    source: 'codex/vk-kore/step-8-2b-split-review.md:197',
+    source: 'codex/vk-kore/step-8-2b-split-review.md:202',
     reason: 'GitHub のコンペア API を指す説明で、手順が生の `gh api` を実行するわけではない（マージベースの取得は gh-read.sh compare-merge-base の項目で照合する）。',
   },
   {
     procedureOperation: 'git mv',
-    source: 'codex/vk-kore/step-8-2b-split-review.md:95',
+    source: 'codex/vk-kore/step-8-2b-split-review.md:99',
     reason: '名前変更と実行ビット付与が同時に起きる例を説明する文中の例示で、手順が実行する操作ではない。',
   },
 ];

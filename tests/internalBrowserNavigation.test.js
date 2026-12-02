@@ -697,6 +697,23 @@ test('履歴復帰でCDPのloadイベントが欠けてもdid-navigateで操作�
   assert.equal(states.at(-1).pendingUrl, '');
 });
 
+test('履歴の先頭が最初に作る空文書（about:blank）だけなら戻れない状態にし、戻る操作も受け付けない', async () => {
+  const { browser, contents, states } = setup();
+  let moved = false;
+  contents.navigationHistory.canGoBack = () => true;
+  contents.navigationHistory.getActiveIndex = () => 1;
+  contents.navigationHistory.getAllEntries = () => [
+    { url: 'about:blank' },
+    { url: 'https://example.com/a' },
+  ];
+  contents.navigationHistory.goBack = () => { moved = true; };
+  await contents.complete('https://example.com/a');
+
+  assert.equal(states.at(-1).canGoBack, false);
+  assert.equal(browser.action('back'), false);
+  assert.equal(moved, false);
+});
+
 test('案内からの履歴復帰でdid-navigateも欠けた場合はdid-stop-loadingで完了する', async () => {
   const { browser, contents, states } = setup();
   await contents.complete('https://example.com/a');

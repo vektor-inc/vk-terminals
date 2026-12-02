@@ -1,7 +1,7 @@
 # Changelog
 
 - [ 不具合修正 ] アプリ内ブラウザで最初に開いたページでも「戻る」ボタンが押せ、押すと空白のページへ移動してしまう問題を修正（[#682](https://github.com/vektor-inc/vk-terminals/issues/682)）
-- [ 開発環境 ] 画面の変更後も成功しない E2E テスト 6 件を、今の画面の動きに合わせて修正（[#682](https://github.com/vektor-inc/vk-terminals/issues/682)）
+- [ 開発環境 ] 画面の変更に追従しておらず失敗していた E2E テストを、今の画面の動きに合わせて修正（[#682](https://github.com/vektor-inc/vk-terminals/issues/682)）
 
 ## 1.113.1
 

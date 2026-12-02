@@ -53,6 +53,28 @@ Claude Code 2.1.319、macOS、haiku、使い捨てディレクトリで確認し
 - Bash のバックグラウンド実行から多段シェルと sleep を起動した前回の試験で、子孫は Claude Code の配下に残った。Claude → zsh → sh → sh → sleep の親子関係と、Claude と別の PGID、tty なしを確認した。実際の Codex は呼び出していない。
 - 今回の試験は `claude -p` の短い実行。長時間常駐する実運用ペインのブラウザ操作と UI の実画面照合は別途行う。TeammateIdle は今回の終了判定には使用しない。
 
+## AI 本体の見張りを止める条件・止めない条件（#1136）
+
+AI 本体の見張り（`utils/agentLifecycle.js`）が止まると、`agentCommandState` が null になり、裏のコマンド・サブエージェントの検知がすべて無効になる。止まった見張りはペインの再起動またはアプリの再起動まで再開しないため、一時的な異常では止めない。
+
+止めない（追跡から外すだけで、AI 本体が生きている限り running を保つ）:
+
+- ps の失敗が連続 `PS_FAILURE_LIMIT` 回（20 回）に満たない間。失敗中は前回の状態を保ち、成功すると失敗回数を 0 に戻す。20 回は 100ms 間隔の確認でおよそ 2 秒（ps が 2 秒でタイムアウトする場合は最大 40 秒）にあたり、負荷や一時的な起動失敗では止まらず、取得できない状態が続くときだけ止まる値。
+- 子孫（AI 本体のグループ以外）の PID が再利用された（起動時刻が一致しない）とき。その PID だけを追跡から外す。
+- 子孫のプロセスグループ値が異常（0 以下・シェルと同じグループ）なとき。その PID だけを追跡から外す。
+- 子孫グループの追跡対象がすべて消え、同じグループ ID に別のプロセスだけが残ったとき。空になった子孫グループは通常の掃除で追跡から外れる（防御用に、同じ場面の最終確認でも止めずに外す）。
+
+止める（従来どおり）:
+
+- ps の失敗が連続 20 回に達したとき（state は null）。
+- AI 本体の PID が再利用された（起動時刻が一致しない）、または AI 本体のグループ値が異常なとき（終わった AI を running と誤判定しないための安全装置。state は null）。
+- AI 本体のグループに追跡対象外のプロセスだけが残ったとき（state は null）。
+- シェル自体が消えた・入れ替わったとき。
+- AI 本体が終了し、完了の合図を受けたとき（state は exited。vk-orchestrator は `agentCommandState` の exited で終了を判断する）。
+- 後継の取得待ちが時間切れになったとき。
+
+見張りを異常で止めたときは、`[vk-terminals] agent lifecycle watch stopped: pane <ID> reason=<理由>` を 1 行ログ（警告）に出す。AI 本体の正常な終了（`exited`）ではログを出さない。理由は ps-failed-consecutively / ai-process-start-time-mismatch / ai-process-group-invalid / ai-group-taken-by-unknown-process / unknown-descendants-after-completion / shell-gone-or-replaced / no-tracked-groups / acquisition-timeout-or-hook-failed。プロセスの中身やコマンド引数は出さない。
+
 ## 制約と採らなかった案
 
 ファイルの配置は確認した Claude Code の形式に依存する。将来の形式変更、ファイルの読み取り失敗、極端に長い無出力の思考では10分で解除される。API トークンを再発行した場合、既存フックの接続ファイルは起動時のトークンのため、ペインを再起動して配布し直す。

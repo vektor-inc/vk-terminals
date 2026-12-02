@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { PS_ARGS, DEFAULT_ACQUISITION_TIMEOUT_MS, MARKER_PREFIX, READY_MARKER_PREFIX, parseProcessTable, inspectLifecycle, buildPromptHookCommand, createAgentLifecycleStore, mergeAgentLifecycleStates } = require('../utils/agentLifecycle');
+const { PS_FAILURE_LIMIT, PS_ARGS, DEFAULT_ACQUISITION_TIMEOUT_MS, MARKER_PREFIX, READY_MARKER_PREFIX, parseProcessTable, inspectLifecycle, buildPromptHookCommand, createAgentLifecycleStore, mergeAgentLifecycleStates } = require('../utils/agentLifecycle');
 const { createBackgroundWorkStore } = require('../utils/backgroundWork');
 
 const START = 'Fri Oct 16 10:00:00 2026';
@@ -49,6 +49,127 @@ async function launchTracked(store, shell, command, shellPath = '/bin/zsh') {
   await store.activate('pty', 1, launchToken);
   shell.write(`${prepared.command}\r`);
 }
+
+// issue #1136: 見張りの途中停止で、ターンを閉じた後の「実行中」バッジが出なくなる問題。
+const withDescendant = () => ({
+  ...tracking(20, [[20, START], [30, START]]),
+  descendantGroupPgids: new Set([30]),
+  trackedGroups: new Map([[20, new Map([[20, START]])], [30, new Map([[30, START]])]]),
+});
+
+test('子孫のPIDが再利用されてもAI本体が生きていれば追跡から外すだけでrunning（#1136）', () => {
+  const result = inspectLifecycle(withDescendant(), table(
+    row(10, 1, 10, 20), row(20, 10, 20, 20), row(30, 1, 30, 20, 'S', LATER),
+  ));
+  assert.equal(result.state, 'running');
+  assert.equal(result.terminal, undefined);
+  assert.equal(result.trackedGroups.get(20).has(20), true);
+  assert.equal(result.trackedGroups.has(30), false);
+});
+
+test('子孫のプロセスグループ値が異常でもAI本体が生きていればrunning（#1136）', () => {
+  const result = inspectLifecycle(withDescendant(), table(
+    row(10, 1, 10, 20), row(20, 10, 20, 20), row(30, 20, 10, 20),
+  ));
+  assert.equal(result.state, 'running');
+  assert.equal(result.terminal, undefined);
+  assert.equal([...result.trackedGroups.values()].some((identities) => identities.has(30)), false);
+});
+
+test('AI本体のPIDが再利用された場合は従来どおり終了扱い（running にしない）', () => {
+  const result = inspectLifecycle(withDescendant(), table(
+    row(10, 1, 10, 20), row(20, 10, 20, 20, 'S', LATER), row(30, 20, 30, 20),
+  ));
+  assert.equal(result.state, null);
+  assert.equal(result.terminal, true);
+  assert.equal(result.reason, 'ai-process-start-time-mismatch');
+});
+
+test('AI本体が終了しcompletion後に追跡が全消失したらexited', () => {
+  const result = inspectLifecycle(tracking(20, [[20, START]], true), table(row(10, 1, 10, 10)));
+  assert.equal(result.state, 'exited');
+  assert.equal(result.terminal, true);
+});
+
+function lifecycleFixture(processesValue) {
+  let processes = processesValue;
+  const timers = []; const logs = [];
+  const store = createAgentLifecycleStore({
+    listProcesses: async () => { if (!processes) throw new Error('ps failed'); return processes; },
+    setTimer: (fn) => { timers.push(fn); return fn; }, clearTimer: () => {}, log: (message) => logs.push(message),
+  });
+  store.initialize('pane', 1);
+  return { store, logs, setProcesses: (value) => { processes = value; }, tick: async () => { await timers.pop()(); } };
+}
+
+test('psの一時的な失敗ではrunningを保ち、回復後は失敗回数を数え直す（#1136）', async () => {
+  const alive = table(row(10, 1, 10, 20), row(20, 10, 20, 20));
+  const f = lifecycleFixture(alive);
+  assert.equal(f.store.restore('pane', 1, 10, alive, [[20, START]]), true);
+  f.setProcesses(null);
+  for (let i = 0; i < PS_FAILURE_LIMIT - 1; i += 1) { await f.tick(); assert.equal(f.store.get('pane', 1), 'running'); }
+  f.setProcesses(alive); await f.tick();
+  f.setProcesses(null);
+  for (let i = 0; i < PS_FAILURE_LIMIT - 1; i += 1) { await f.tick(); }
+  assert.equal(f.store.get('pane', 1), 'running');
+  assert.deepEqual(f.logs, []);
+  await f.store.close();
+});
+
+test('同じentryでprepareし直すと、残っていたps失敗回数を0から数え直す（#1136）', async () => {
+  const alive = table(row(10, 1, 10, 10));
+  const f = lifecycleFixture(alive);
+  const token = f.store.initialize('pane', 1);
+  assert.equal((await f.store.prepare('pane', 1, token, 10, 'claude', '/bin/zsh')).status, 'ready');
+  assert.equal(await f.store.activate('pane', 1, token), true);
+  f.setProcesses(null);
+  for (let i = 0; i < PS_FAILURE_LIMIT - 1; i += 1) await f.tick();
+  // 同じ世代・同じトークンでの再起動（issue #621）。失敗回数が残っていてはいけない。
+  f.setProcesses(alive);
+  assert.equal((await f.store.prepare('pane', 1, token, 10, 'claude', '/bin/zsh')).status, 'ready');
+  assert.equal(await f.store.activate('pane', 1, token), true);
+  f.setProcesses(null);
+  await f.tick();
+  assert.deepEqual(f.logs, []);
+  await f.store.close();
+});
+
+test('psが連続して失敗したときだけ見張りを止め、理由を1行ログに残す（#1136）', async () => {
+  const alive = table(row(10, 1, 10, 20), row(20, 10, 20, 20));
+  const f = lifecycleFixture(alive);
+  f.store.restore('pane', 1, 10, alive, [[20, START]]);
+  f.setProcesses(null);
+  for (let i = 0; i < PS_FAILURE_LIMIT; i += 1) await f.tick();
+  assert.equal(f.store.get('pane', 1), null);
+  assert.equal(f.logs.length, 1);
+  assert.match(f.logs[0], /pane pane reason=ps-failed-consecutively/);
+  await f.store.close();
+});
+
+test('ストアでも子孫のPID再利用ではrunningが続き、AI本体が消えれば終了、止めた理由をログに残す（#1136）', async () => {
+  const initialTable = table(row(10, 1, 10, 20), row(20, 10, 20, 20), row(30, 20, 30, 20));
+  const f = lifecycleFixture(initialTable);
+  f.store.restore('pane', 1, 10, initialTable, [[20, START], [30, START]]);
+  f.setProcesses(table(row(10, 1, 10, 20), row(20, 10, 20, 20), row(30, 1, 30, 20, 'S', LATER)));
+  await f.tick();
+  assert.equal(f.store.get('pane', 1), 'running');
+  assert.deepEqual(f.logs, []);
+  f.setProcesses(table(row(10, 1, 10, 10)));
+  await f.tick();
+  assert.equal(f.store.get('pane', 1), 'exited');
+  // 正常終了は警告ログに出さない。
+  assert.deepEqual(f.logs, []);
+  await f.store.close();
+});
+
+test('取得待ちが時間切れで止まったときはペインIDと理由をログに残す（#1136）', async () => {
+  const f = lifecycleFixture(table(row(10, 1, 10, 10)));
+  const prepared = await f.store.prepare('pane', 1, f.store.initialize('pane', 1), 10, 'claude', '/bin/zsh');
+  assert.equal(prepared.status, 'ready');
+  await f.tick();
+  assert.deepEqual(f.logs, ['agent lifecycle watch stopped: pane pane reason=acquisition-timeout-or-hook-failed']);
+  await f.store.close();
+});
 
 test('psはshellを介さない固定引数で必要な列を取得する', () => {
   assert.deepEqual(PS_ARGS, ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,lstart=']);

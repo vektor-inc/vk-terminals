@@ -293,17 +293,22 @@ test('tmux が見つからなくても実行ディレクトリを作らない', 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-// 条件が満たされるまで待つ。時間切れのエラーには、その時点までに届いた出力の末尾を制御文字が読める形で含める。
-function waitForOutput(getOutput, predicate, label, timeoutMs, intervalMs = 20) {
+// check() が真になるまで待つ。時間切れのエラーには describe() が返す「その時点の状態」を含める。
+function waitUntil(check, describe, label, timeoutMs, intervalMs = 20) {
   return new Promise((resolve, reject) => {
     const poll = setInterval(() => {
-      if (predicate(getOutput())) { clearInterval(poll); clearTimeout(timeout); resolve(); }
+      if (check()) { clearInterval(poll); clearTimeout(timeout); resolve(); }
     }, intervalMs);
     const timeout = setTimeout(() => {
       clearInterval(poll);
-      reject(new Error(`${label} timeout (${timeoutMs}ms). 届いた出力の末尾: ${JSON.stringify(String(getOutput()).slice(-500))}`));
+      reject(new Error(`${label} timeout (${timeoutMs}ms). ${describe()}`));
     }, timeoutMs);
   });
+}
+
+// 出力が条件を満たすまで待つ。時間切れには届いた出力の末尾を制御文字が読める形で含める。
+function waitForOutput(getOutput, predicate, label, timeoutMs, intervalMs = 20) {
+  return waitUntil(() => predicate(getOutput()), () => `届いた出力の末尾: ${JSON.stringify(String(getOutput()).slice(-500))}`, label, timeoutMs, intervalMs);
 }
 
 test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さず、入力を返す', async t => {
@@ -338,7 +343,7 @@ test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さ�
     await waitForOutput(() => output, text => /\r?\n\s*2000\r?\n/.test(text), 'long input', 10000);
     const rawFile = path.join(dir, 'raw-input');
     pane.write(`stty -icanon -echo; cat > '${rawFile}'\r`);
-    await waitForOutput(() => fs.existsSync(rawFile) ? 'created' : '', text => text === 'created', 'raw input cat start', 5000);
+    await waitUntil(() => fs.existsSync(rawFile), () => `rawFile が作られていない: ${rawFile}`, 'raw input cat start', 5000);
     await new Promise(resolve => setTimeout(resolve, 100));
     const rawInput = 'éx'.repeat(12000);
     pane.write(rawInput);
@@ -398,12 +403,9 @@ test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さ�
     });
     const valueFile = path.join(dir, 'special-value');
     special.write(`printf '%s' "$SPECIAL" > '${valueFile}'\r`);
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('special environment value timeout')), 3000);
-      const poll = setInterval(() => {
-        if (fs.existsSync(valueFile)) { clearTimeout(timeout); clearInterval(poll); resolve(); }
-      }, 20);
-    });
+    // シェルは先に空ファイルを作ってから書き込むため、存在だけでなく書き込み後のサイズまで待つ。
+    const valueSize = () => fs.existsSync(valueFile) ? fs.statSync(valueFile).size : -1;
+    await waitUntil(() => valueSize() >= Buffer.byteLength(specialValue), () => `special-value のサイズ ${valueSize()} / 期待 ${Buffer.byteLength(specialValue)}（-1 は未作成）`, 'special environment value', 3000);
     assert.equal(fs.readFileSync(valueFile, 'utf8'), specialValue);
     special.kill();
   } finally {

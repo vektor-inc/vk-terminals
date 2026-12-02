@@ -293,6 +293,19 @@ test('tmux が見つからなくても実行ディレクトリを作らない', 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+// 条件が満たされるまで待つ。時間切れのエラーには、その時点までに届いた出力の末尾を制御文字が読める形で含める。
+function waitForOutput(getOutput, predicate, label, timeoutMs, intervalMs = 20) {
+  return new Promise((resolve, reject) => {
+    const poll = setInterval(() => {
+      if (predicate(getOutput())) { clearInterval(poll); clearTimeout(timeout); resolve(); }
+    }, intervalMs);
+    const timeout = setTimeout(() => {
+      clearInterval(poll);
+      reject(new Error(`${label} timeout (${timeoutMs}ms). 届いた出力の末尾: ${JSON.stringify(String(getOutput()).slice(-500))}`));
+    }, timeoutMs);
+  });
+}
+
 test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さず、入力を返す', async t => {
   const tmux = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'tmux')).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return true; } catch (_) { return false; } });
   if (!tmux) { t.skip('tmux is unavailable'); return; }
@@ -313,27 +326,19 @@ test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さ�
     holder.accept(`%output ${pane.paneId} SPL`);
     holder.accept('IT\n');
     assert.match(output, /SPLIT/);
-    pane.write('printf "INPUT_OK\\n"; if [ -z "$VK915_DUMMY_SECRET" ]; then echo SECRET_ABSENT; fi; printf "%s" "$TRICK"\r');
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error(`tmux output timeout: ${output}`)), 5000);
-      const poll = setInterval(() => {
-        if (output.includes('SECRET_ABSENT') && output.includes('INPUT_OK')) { clearInterval(poll); clearTimeout(timeout); resolve(); }
-      }, 20);
-    });
+    // 打ち込んだコマンド行は端末にエコーされるため、待つ文字列は「コマンド行には現れず、実行結果にだけ現れる」形で組み立てる（#677）。
+    pane.write('printf \'%s_%s\\n\' INPUT OK; if [ -z "$VK915_DUMMY_SECRET" ]; then printf \'%s_%s\\n\' SECRET ABSENT; fi; printf "%s" "$TRICK"; printf \'\\n%s_%s\\n\' VK END\r');
+    await waitForOutput(() => output, text => /(^|\n)VK_END\r?\n/.test(text), 'tmux output', 5000);
     assert.match(output, /INPUT_OK/);
     assert.match(output, /SECRET_ABSENT/);
     assert.equal(fs.existsSync(injectedFile), false);
     assert.ok(output.replace(/\r\n/g, '\n').includes(dangerousValue));
     const longInput = 'x'.repeat(2000);
     pane.write(`printf '%s' '${longInput}' | wc -c\r`);
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error(`long input timeout: ${output.slice(-300)}`)), 10000);
-      const poll = setInterval(() => {
-        if (/\r?\n\s*2000\r?\n/.test(output)) { clearInterval(poll); clearTimeout(timeout); resolve(); }
-      }, 20);
-    });
+    await waitForOutput(() => output, text => /\r?\n\s*2000\r?\n/.test(text), 'long input', 10000);
     const rawFile = path.join(dir, 'raw-input');
     pane.write(`stty -icanon -echo; cat > '${rawFile}'\r`);
+    await waitForOutput(() => fs.existsSync(rawFile) ? 'created' : '', text => text === 'created', 'raw input cat start', 5000);
     await new Promise(resolve => setTimeout(resolve, 100));
     const rawInput = 'éx'.repeat(12000);
     pane.write(rawInput);
@@ -350,16 +355,11 @@ test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さ�
     const bulk = 'y'.repeat(100 * 1024);
     const bulkStart = performance.now();
     pane.write(bulk);
-    other.write('echo OTHER_PANE_READY\r');
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('other pane was blocked by bulk input')), 5000);
-      const poll = setInterval(() => {
-        if (otherOutput.includes('OTHER_PANE_READY')) { clearInterval(poll); clearTimeout(timeout); resolve(); }
-      }, 10);
-    });
+    other.write('printf \'%s_%s\\n\' OTHER_PANE READY\r');
+    await waitForOutput(() => otherOutput, text => /(^|\n)OTHER_PANE_READY\r?\n/.test(text), 'other pane (blocked by bulk input?)', 5000, 10);
     const otherLatency = Math.round(performance.now() - bulkStart);
     await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('100KB input timeout')), 10000);
+      const timeout = setTimeout(() => reject(new Error(`100KB input timeout: raw-input size ${fs.statSync(rawFile).size}/${Buffer.byteLength(rawInput) + bulk.length}`)), 10000);
       const poll = setInterval(() => {
         if (fs.statSync(rawFile).size >= Buffer.byteLength(rawInput) + bulk.length) { clearInterval(poll); clearTimeout(timeout); resolve(); }
       }, 10);

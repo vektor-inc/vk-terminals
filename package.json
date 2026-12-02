@@ -1,6 +1,6 @@
 {
   "name": "vk-terminals",
-  "version": "1.113.1",
+  "version": "1.113.2",
   "description": "複数ターミナルを並べて表示するデスクトップアプリ",
   "main": "main.js",
   "engines": {

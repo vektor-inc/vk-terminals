@@ -15,6 +15,7 @@ const path = require('path');
 //     短いタイムアウトで必ず打ち切るため、固まっても最大でタイムアウト分に収まる。
 //     失敗時は呼び出し側が今までの動作（元の PATH のまま）に戻る。
 const DEFAULT_TIMEOUT_MS = 3000;
+const RETRY_TIMEOUT_MS = 15000;
 // 目印で囲まれた PATH 以外の出力（.zprofile の echo・メッセージ等）を切り捨てるための目印。
 const MARKER_PREFIX = '__VKT_LOGIN_PATH_';
 const MAX_OUTPUT_BYTES = 256 * 1024;
@@ -61,7 +62,7 @@ function sanitizePath(value) {
 // marker を渡すと、stdout に開始目印→終了目印が揃った時点でプロセスグループを kill して成功にする。
 // .zshrc の `some-daemon &` のように出力先を変えない背景プロセスがあるとパイプが閉じず close が来ないため、
 // close を待たずにデータを受けた時点で確定させる。close 時も、目印が揃っていれば終了コードを問わず成功とする。
-function defaultRunShell(shell, args, { timeoutMs, env, marker }) {
+function defaultRunShell(shell, args, { timeoutMs, env, marker, signal }) {
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -80,6 +81,11 @@ function defaultRunShell(shell, args, { timeoutMs, env, marker }) {
         try { child.kill('SIGKILL'); } catch (_e2) { /* 既に終了している */ }
       }
     };
+    const onAbort = () => {
+      killTree();
+      finish(reject, new Error('login shell aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       killTree();
       finish(reject, new Error('login shell timed out'));
@@ -88,8 +94,10 @@ function defaultRunShell(shell, args, { timeoutMs, env, marker }) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       fn(value);
     }
+    if (signal?.aborted) onAbort();
     child.stdout.on('data', (chunk) => {
       size += chunk.length;
       if (size > MAX_OUTPUT_BYTES) {
@@ -147,7 +155,7 @@ async function fetchLoginShellPath(options = {}) {
   try {
     const shell = pickShell(env, shellExists, platform);
     const script = `printf '%s%s%s' '${marker}S' "$PATH" '${marker}E'`;
-    const stdout = await runShell(shell, ['-l', '-i', '-c', script], { timeoutMs, env, marker });
+    const stdout = await runShell(shell, ['-l', '-i', '-c', script], { timeoutMs, env, marker, signal: options.signal });
     return sanitizePath(extractMarkedPath(stdout, marker));
   } catch (_e) {
     return null;
@@ -172,36 +180,39 @@ async function applyLoginShellPath(options = {}) {
   return true;
 }
 
-/**
- * ~/.local/bin が実在し、PATH に無い場合だけ末尾へ追加する（env を直接書き換える）。
- *
- * @param {object} [options]
- * @param {object} [options.env] 対象の環境変数（既定 process.env）
- * @param {string} [options.homeDir] ホームディレクトリ
- * @param {Function} [options.dirExists] テスト用のディレクトリ実在判定差し替え
- * @param {string} [options.platform] テスト用のプラットフォーム差し替え
- * @returns {boolean} 追加したか
- */
-function appendUserLocalBin(options = {}) {
+/** 実在する一般的なコマンドの置き場所を PATH の末尾へ追加する。 */
+function appendCommonBinDirectories(options = {}) {
   const env = options.env || process.env;
   const platform = options.platform || process.platform;
-  // Windows は PATH の区切り・変数名の大文字小文字が異なるため対象外にする。
   if (platform === 'win32') return false;
-
   const homeDir = options.homeDir || os.homedir();
   const dirExists = typeof options.dirExists === 'function' ? options.dirExists : defaultDirExists;
-  const userLocalBin = path.join(homeDir, '.local', 'bin');
-  // 相対 HOME 由来のパスを PATH に混入させない。
-  if (!path.isAbsolute(userLocalBin)) return false;
+  const candidates = [path.join(homeDir, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+  const entries = typeof env.PATH === 'string' ? env.PATH.split(path.delimiter).filter(Boolean) : [];
+  const normalize = (entry) => path.normalize(entry).replace(/\/+$/, '');
+  const known = new Set(entries.map(normalize));
+  let added = false;
+  for (const candidate of candidates) {
+    // 相対 HOME 由来の候補や既存要素は追加しない。
+    if (!path.isAbsolute(candidate) || known.has(normalize(candidate)) || !dirExists(candidate)) continue;
+    entries.push(candidate);
+    known.add(normalize(candidate));
+    added = true;
+  }
+  if (added) env.PATH = entries.join(path.delimiter);
+  return added;
+}
 
-  const currentPath = typeof env.PATH === 'string' ? env.PATH : '';
-  const entries = currentPath.split(path.delimiter).filter(Boolean);
-  const normalizedUserLocalBin = path.normalize(userLocalBin).replace(/\/+$/, '');
-  const alreadyIncluded = entries.some((entry) => path.normalize(entry).replace(/\/+$/, '') === normalizedUserLocalBin);
-
-  if (alreadyIncluded || !dirExists(userLocalBin)) return false;
-  env.PATH = [...entries, userLocalBin].join(path.delimiter);
-  return true;
+/** 起動時の取得に失敗した場合だけ、画面を待たせず一度取り直す。 */
+function initializeLoginShellPath(options = {}) {
+  const state = { retry: null };
+  state.initial = applyLoginShellPath({ ...options, timeoutMs: DEFAULT_TIMEOUT_MS }).then((ok) => {
+    if (ok) return 'ready';
+    state.retry = applyLoginShellPath({ ...options, timeoutMs: RETRY_TIMEOUT_MS })
+      .then((retried) => retried ? 'ready' : 'unavailable');
+    return 'retrying';
+  });
+  return state;
 }
 
 function defaultDirExists(dirPath) {
@@ -215,7 +226,8 @@ function defaultDirExists(dirPath) {
 module.exports = {
   fetchLoginShellPath,
   applyLoginShellPath,
-  appendUserLocalBin,
+  appendCommonBinDirectories,
+  initializeLoginShellPath,
   extractMarkedPath,
   sanitizePath,
   pickShell,

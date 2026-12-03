@@ -150,7 +150,7 @@
       li.appendChild(head);
       if (row.stateText) li.appendChild(el('p', 'setup-item-state', row.stateText));
       if (row.statusMessage) li.appendChild(el('p', 'setup-item-status-message', row.statusMessage));
-      if (row.showNotOnPathNote) li.appendChild(el('p', 'setup-item-note', T.notOnPathNote));
+      if (row.showNotOnPathNote) li.appendChild(el('p', 'setup-item-note', row.notOnPathNote));
       if (row.hint) {
         li.appendChild(el('p', 'setup-item-hint', row.hint));
       } else if (row.useSetupHint) {
@@ -293,7 +293,7 @@
         nodes.push(block);
       }
       if (view) {
-        const vm = S.buildSetupViewModel(view.status);
+        const vm = S.buildSetupViewModel(view.status, result?.shellPathState || view.shellPathState);
         const complete = vm.allRequiredOk === true;
         nodes.push(el('p', 'setup-lead', complete ? T.leadComplete : T.leadRemaining(vm.remaining)));
         if (complete) nodes.push(el('p', 'setup-sub', T.leadCompleteDetail));

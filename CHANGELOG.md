@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] アプリ起動時にコマンドが見つからない場合の確認と案内を改善（[#674](https://github.com/vektor-inc/vk-terminals/issues/674)）
+
 - [ 開発環境 ] Dependabot が作る依存ライブラリ更新の PR で、単体テストを自動で実行するように変更
 
 ## 1.113.2

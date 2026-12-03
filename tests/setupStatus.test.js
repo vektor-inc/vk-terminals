@@ -295,7 +295,7 @@ test('unavailableReasonText: 時間切れは秒数つき、それ以外は起動
 test('PATH 取得状態が未取得のときだけ、not-on-path の注記にシェル起動の案内を出す', () => {
   const normalized = normalizeSetupStatus(status([row({ ok: false, reason: 'not-on-path' })]));
   const getNote = (state) => buildSetupViewModel(normalized.status, state).groups[0].required.pending[0].notOnPathNote;
-  assert.match(getNote('retrying'), /zsh/);
-  assert.match(getNote('unavailable'), /zsh/);
+  assert.equal(getNote('retrying'), SETUP_TEXT.shellPathRetryingNote);
+  assert.equal(getNote('unavailable'), SETUP_TEXT.shellPathUnavailableNote);
   assert.equal(getNote('ready'), SETUP_TEXT.notOnPathNote);
 });

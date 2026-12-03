@@ -2138,12 +2138,16 @@ if (SETUP_FEATURE) {
 
   // 起動時に作るペインをセットアップ用ペインにするかの判断。記録がある（2 回目以降）ときは確認を待たずに返し、
   // 無いときだけ起動時に始めた確認の結果を最大 SETUP_INITIAL_WAIT_MS 待つ（判断の中身は utils/setupAutoOpen.js）。
-  ipcMain.handle('setup:initial-pane', () => decideSetupInitialPane({
+  ipcMain.handle('setup:initial-pane', async () => {
+    const decision = await decideSetupInitialPane({
     recorded: hasAutoOpenRecord(DATA_DIR),
     getResult: () => startupSetupCheck || setupStatusChecker.check(),
     waitMs: SETUP_INITIAL_WAIT_MS,
     writeRecord: () => writeAutoOpenRecord(DATA_DIR),
-  }));
+    });
+    // 初回表示にも PATH の取得状態を渡し、確認中に誤った対処を案内しない。
+    return decision.result ? { ...decision, result: { ...decision.result, shellPathState } } : decision;
+  });
 }
 
 // 追加リストの取得と、ペイン起動前の宣言検査。

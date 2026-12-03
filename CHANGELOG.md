@@ -1,6 +1,6 @@
 # Changelog
 
-- [ 不具合修正 ] アプリ起動時にコマンドが見つからない場合の確認と案内を改善（[#674](https://github.com/vektor-inc/vk-terminals/issues/674)）
+- [ 不具合修正 ] シェルの起動に時間がかかる環境で、入れてある Claude Code や GitHub CLI が「見つかりません」と表示される問題を修正し、原因をセットアップ画面に表示（[#674](https://github.com/vektor-inc/vk-terminals/issues/674)）
 
 - [ 開発環境 ] Dependabot が作る依存ライブラリ更新の PR で、単体テストを自動で実行するように変更
 

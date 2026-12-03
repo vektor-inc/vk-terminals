@@ -293,7 +293,7 @@
         nodes.push(block);
       }
       if (view) {
-        const vm = S.buildSetupViewModel(view.status, result?.shellPathState || view.shellPathState);
+        const vm = S.buildSetupViewModel(view.status, result?.shellPathState ?? view.shellPathState);
         const complete = vm.allRequiredOk === true;
         nodes.push(el('p', 'setup-lead', complete ? T.leadComplete : T.leadRemaining(vm.remaining)));
         if (complete) nodes.push(el('p', 'setup-sub', T.leadCompleteDetail));
@@ -325,9 +325,9 @@
       if (result && result.ok === true) {
         text = result.status.summary.allRequiredOk === true
           ? T.bandComplete
-          : T.bandIncomplete(S.buildSetupViewModel(result.status).remaining);
+          : T.bandIncomplete(S.buildSetupViewModel(result.status, result.shellPathState).remaining);
       } else if (lastGood && lastGood.status.summary.allRequiredOk === false) {
-        text = `${T.bandUnavailable}（${T.bandIncomplete(S.buildSetupViewModel(lastGood.status).remaining)}）`;
+        text = `${T.bandUnavailable}（${T.bandIncomplete(S.buildSetupViewModel(lastGood.status, lastGood.shellPathState).remaining)}）`;
       }
       // 「。」の後ろで折り返せるよう、文ごとに inline-block の span に分ける（文節の途中で割れない）。
       const parts = text.match(/[^。]+。?/g) || [text];
@@ -461,7 +461,7 @@
       if (announceResult) {
         if (result.ok === false) announce(T.unavailableHeading);
         else if (complete) announce(T.leadComplete);
-        else announce(T.leadRemaining(S.buildSetupViewModel(result.status).remaining));
+        else announce(T.leadRemaining(S.buildSetupViewModel(result.status, result.shellPathState).remaining));
       }
       if (layoutKey() !== before) deps.requestLayout();
       onStatusChange();

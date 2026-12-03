@@ -161,17 +161,56 @@ test('補完先は実在するものだけを順に末尾へ追加し、既存�
   assert.equal(env.PATH, `/usr/bin:/opt/homebrew/bin/:${USER_LOCAL_BIN}`);
 });
 
-test('起動時だけ短く待ち、失敗時だけ一度長く取り直して PATH に反映する', posixOnly, async () => {
+test('起動時のタイムアウト時だけ一度長く取り直して PATH に反映する', posixOnly, async () => {
   const env = { PATH: '/usr/bin:/original' };
   const timeouts = [];
   const started = initializeLoginShellPath({ ...base(async (_shell, _args, opts) => {
     timeouts.push(opts.timeoutMs);
-    return timeouts.length === 1 ? 'invalid' : wrap('/opt/bin:/usr/bin');
+    if (timeouts.length === 1) {
+      const error = new Error('login shell timed out');
+      error.code = 'LOGIN_SHELL_TIMEOUT';
+      throw error;
+    }
+    return wrap('/opt/bin:/usr/bin');
   }), env });
   assert.equal(await started.initial, 'retrying');
   assert.equal(await started.retry, 'ready');
   assert.deepEqual(timeouts, [3000, 15000]);
   assert.equal(env.PATH, '/opt/bin:/usr/bin:/original');
+});
+
+test('Windows では取り直さず従来の注記側へ進む', async () => {
+  let calls = 0;
+  const started = initializeLoginShellPath(base(async () => { calls++; return wrap('/a'); }, { platform: 'win32' }));
+  assert.equal(await started.initial, 'ready');
+  assert.equal(started.retry, null);
+  assert.equal(calls, 0);
+});
+
+test('目印なし・起動失敗では取り直さず従来の注記側へ進む', posixOnly, async () => {
+  for (const runShell of [async () => 'no marker', async () => { throw new Error('spawn failed'); }]) {
+    let calls = 0;
+    const started = initializeLoginShellPath(base(async (...args) => { calls++; return runShell(...args); }));
+    assert.equal(await started.initial, 'ready');
+    assert.equal(started.retry, null);
+    assert.equal(calls, 1);
+  }
+});
+
+test('取り直しも失敗した場合だけ unavailable になる', posixOnly, async () => {
+  let calls = 0;
+  const started = initializeLoginShellPath(base(async () => {
+    calls++;
+    if (calls === 1) {
+      const error = new Error('login shell timed out');
+      error.code = 'LOGIN_SHELL_TIMEOUT';
+      throw error;
+    }
+    return 'no marker';
+  }));
+  assert.equal(await started.initial, 'retrying');
+  assert.equal(await started.retry, 'unavailable');
+  assert.equal(calls, 2);
 });
 
 test('起動時に成功したら取り直さない', posixOnly, async () => {
@@ -184,7 +223,8 @@ test('起動時に成功したら取り直さない', posixOnly, async () => {
 
 test('既定の実行: 入力待ちで固まるシェルはタイムアウトで打ち切る', posixOnly, async () => {
   const started = Date.now();
-  await assert.rejects(defaultRunShell('/bin/sh', ['-c', 'read x; sleep 30'], { timeoutMs: 300, env: process.env }), /timed out/);
+  await assert.rejects(defaultRunShell('/bin/sh', ['-c', 'read x; sleep 30'], { timeoutMs: 300, env: process.env }),
+    { code: 'LOGIN_SHELL_TIMEOUT', message: 'login shell timed out' });
   assert.ok(Date.now() - started < 5000);
 });
 

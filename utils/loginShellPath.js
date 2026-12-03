@@ -88,7 +88,9 @@ function defaultRunShell(shell, args, { timeoutMs, env, marker, signal }) {
     signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       killTree();
-      finish(reject, new Error('login shell timed out'));
+      const error = new Error('login shell timed out');
+      error.code = 'LOGIN_SHELL_TIMEOUT';
+      finish(reject, error);
     }, timeoutMs);
     function finish(fn, value) {
       if (settled) return;
@@ -143,11 +145,11 @@ function defaultShellExists(shellPath) {
  * @param {string} [options.marker] テスト用の目印差し替え
  * @returns {Promise<string|null>}
  */
-async function fetchLoginShellPath(options = {}) {
+async function fetchLoginShellPathResult(options = {}) {
   const env = options.env || process.env;
   const platform = options.platform || process.platform;
   // Windows は PATH の区切り・変数名の大文字小文字が異なるため対象外（utils/ptyEnv.js と揃える）。
-  if (platform === 'win32') return null;
+  if (platform === 'win32') return { path: null, timedOut: false };
   const runShell = typeof options.runShell === 'function' ? options.runShell : defaultRunShell;
   const shellExists = typeof options.shellExists === 'function' ? options.shellExists : defaultShellExists;
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS;
@@ -156,10 +158,14 @@ async function fetchLoginShellPath(options = {}) {
     const shell = pickShell(env, shellExists, platform);
     const script = `printf '%s%s%s' '${marker}S' "$PATH" '${marker}E'`;
     const stdout = await runShell(shell, ['-l', '-i', '-c', script], { timeoutMs, env, marker, signal: options.signal });
-    return sanitizePath(extractMarkedPath(stdout, marker));
-  } catch (_e) {
-    return null;
+    return { path: sanitizePath(extractMarkedPath(stdout, marker)), timedOut: false };
+  } catch (error) {
+    return { path: null, timedOut: error?.code === 'LOGIN_SHELL_TIMEOUT' };
   }
+}
+
+async function fetchLoginShellPath(options = {}) {
+  return (await fetchLoginShellPathResult(options)).path;
 }
 
 /**
@@ -169,15 +175,19 @@ async function fetchLoginShellPath(options = {}) {
  *
  * @returns {Promise<boolean>} 反映したか
  */
-async function applyLoginShellPath(options = {}) {
+async function applyLoginShellPathResult(options = {}) {
   const env = options.env || process.env;
-  const fetched = await fetchLoginShellPath({ ...options, env });
-  if (fetched === null) return false;
+  const { path: fetched, timedOut } = await fetchLoginShellPathResult({ ...options, env });
+  if (fetched === null) return { ok: false, timedOut };
   const original = typeof env.PATH === 'string' ? env.PATH.split(path.delimiter).filter(Boolean) : [];
   const merged = fetched.split(path.delimiter);
   for (const entry of original) if (!merged.includes(entry)) merged.push(entry);
   env.PATH = merged.join(path.delimiter);
-  return true;
+  return { ok: true, timedOut: false };
+}
+
+async function applyLoginShellPath(options = {}) {
+  return (await applyLoginShellPathResult(options)).ok;
 }
 
 /** 実在する一般的なコマンドの置き場所を PATH の末尾へ追加する。 */
@@ -203,11 +213,13 @@ function appendCommonBinDirectories(options = {}) {
   return added;
 }
 
-/** 起動時の取得に失敗した場合だけ、画面を待たせず一度取り直す。 */
+/** 起動時の取得がタイムアウトした場合だけ、画面を待たせず一度取り直す。 */
 function initializeLoginShellPath(options = {}) {
   const state = { retry: null };
-  state.initial = applyLoginShellPath({ ...options, timeoutMs: DEFAULT_TIMEOUT_MS }).then((ok) => {
+  state.initial = applyLoginShellPathResult({ ...options, timeoutMs: DEFAULT_TIMEOUT_MS }).then(({ ok, timedOut }) => {
     if (ok) return 'ready';
+    // シェル起動以外の失敗で遅延の案内を出さない。
+    if (!timedOut) return 'ready';
     state.retry = applyLoginShellPath({ ...options, timeoutMs: RETRY_TIMEOUT_MS })
       .then((retried) => retried ? 'ready' : 'unavailable');
     return 'retrying';

@@ -24,6 +24,16 @@
     return node;
   }
 
+  function note(text) {
+    const paragraph = el('p', 'setup-item-note');
+    // 文字列は HTML として扱わず、短い括弧書きだけを改行しない要素にする。
+    root.VKSetupNoteSegments.splitSetupNote(text).forEach((segment) => {
+      if (segment.nowrap) paragraph.appendChild(el('span', 'setup-nowrap', segment.text));
+      else paragraph.appendChild(document.createTextNode(segment.text));
+    });
+    return paragraph;
+  }
+
   /**
    * @param {object} deps
    * @param {(channel: string, ...args: any[]) => Promise<any>} deps.invoke        IPC（setup:check）
@@ -150,7 +160,7 @@
       li.appendChild(head);
       if (row.stateText) li.appendChild(el('p', 'setup-item-state', row.stateText));
       if (row.statusMessage) li.appendChild(el('p', 'setup-item-status-message', row.statusMessage));
-      if (row.showNotOnPathNote) li.appendChild(el('p', 'setup-item-note', row.notOnPathNote));
+      if (row.showNotOnPathNote) li.appendChild(note(row.notOnPathNote));
       if (row.hint) {
         li.appendChild(el('p', 'setup-item-hint', row.hint));
       } else if (row.useSetupHint) {

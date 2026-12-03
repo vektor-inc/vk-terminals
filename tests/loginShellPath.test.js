@@ -7,7 +7,8 @@ const path = require('path');
 const {
   fetchLoginShellPath,
   applyLoginShellPath,
-  appendUserLocalBin,
+  appendCommonBinDirectories,
+  initializeLoginShellPath,
   extractMarkedPath,
   sanitizePath,
   pickShell,
@@ -97,64 +98,133 @@ test('applyLoginShellPath: 失敗時は PATH を変えない', posixOnly, async 
   assert.equal(env.PATH, '/usr/bin');
 });
 
-test('appendUserLocalBin: 実在し PATH に無ければ末尾へ追加する', posixOnly, () => {
+test('appendCommonBinDirectories: 実在し PATH に無ければ末尾へ追加する', posixOnly, () => {
   const env = { PATH: '/usr/bin:/bin' };
-  assert.equal(appendUserLocalBin({ env, homeDir: HOME, dirExists: () => true, platform: 'darwin' }), true);
-  assert.equal(env.PATH, `/usr/bin:/bin:${USER_LOCAL_BIN}`);
+  assert.equal(appendCommonBinDirectories({ env, homeDir: HOME, dirExists: () => true, platform: 'darwin' }), true);
+  assert.equal(env.PATH, `/usr/bin:/bin:${USER_LOCAL_BIN}:/opt/homebrew/bin:/usr/local/bin`);
 });
 
-test('appendUserLocalBin: 実在し PATH に既にあれば並びを変えない', posixOnly, () => {
+test('appendCommonBinDirectories: 実在し PATH に既にあれば並びを変えない', posixOnly, () => {
   const original = `${USER_LOCAL_BIN}:/usr/bin`;
   const env = { PATH: original };
-  assert.equal(appendUserLocalBin({ env, homeDir: HOME, dirExists: () => true, platform: 'darwin' }), false);
+  assert.equal(appendCommonBinDirectories({ env, homeDir: HOME, dirExists: (dir) => dir === USER_LOCAL_BIN, platform: 'darwin' }), false);
   assert.equal(env.PATH, original);
 });
 
-test('appendUserLocalBin: 相対 homeDir から生成したパスは追加しない', posixOnly, () => {
+test('appendCommonBinDirectories: 相対 homeDir から生成したパスは追加しない', posixOnly, () => {
   const original = '/usr/bin';
   const env = { PATH: original };
-  assert.equal(appendUserLocalBin({ env, homeDir: 'rel', dirExists: () => true, platform: 'darwin' }), false);
+  assert.equal(appendCommonBinDirectories({ env, homeDir: 'rel', dirExists: (dir) => dir === USER_LOCAL_BIN, platform: 'darwin' }), false);
   assert.equal(env.PATH, original);
 });
 
-test('appendUserLocalBin: 末尾スラッシュ付きで PATH に既にあれば重複させない', posixOnly, () => {
+test('appendCommonBinDirectories: 末尾スラッシュ付きで PATH に既にあれば重複させない', posixOnly, () => {
   const original = `${USER_LOCAL_BIN}/:/usr/bin`;
   const env = { PATH: original };
-  assert.equal(appendUserLocalBin({ env, homeDir: HOME, dirExists: () => true, platform: 'darwin' }), false);
+  assert.equal(appendCommonBinDirectories({ env, homeDir: HOME, dirExists: (dir) => dir === USER_LOCAL_BIN, platform: 'darwin' }), false);
   assert.equal(env.PATH, original);
 });
 
-test('appendUserLocalBin: 実在しなければ PATH を変えない', posixOnly, () => {
+test('appendCommonBinDirectories: 実在しなければ PATH を変えない', posixOnly, () => {
   const env = { PATH: '/usr/bin' };
-  assert.equal(appendUserLocalBin({ env, homeDir: HOME, dirExists: () => false, platform: 'darwin' }), false);
+  assert.equal(appendCommonBinDirectories({ env, homeDir: HOME, dirExists: () => false, platform: 'darwin' }), false);
   assert.equal(env.PATH, '/usr/bin');
 });
 
-test('appendUserLocalBin: 実在せず PATH に既にあっても並びを変えない', posixOnly, () => {
+test('appendCommonBinDirectories: 実在せず PATH に既にあっても並びを変えない', posixOnly, () => {
   const original = `/usr/bin:${USER_LOCAL_BIN}`;
   const env = { PATH: original };
-  assert.equal(appendUserLocalBin({ env, homeDir: HOME, dirExists: () => false, platform: 'darwin' }), false);
+  assert.equal(appendCommonBinDirectories({ env, homeDir: HOME, dirExists: () => false, platform: 'darwin' }), false);
   assert.equal(env.PATH, original);
 });
 
-test('appendUserLocalBin: Windows では実在判定も PATH の変更もしない', () => {
+test('appendCommonBinDirectories: Windows では実在判定も PATH の変更もしない', () => {
   let called = false;
   const env = { PATH: '/usr/bin' };
-  const result = appendUserLocalBin({ env, homeDir: HOME, dirExists: () => { called = true; return true; }, platform: 'win32' });
+  const result = appendCommonBinDirectories({ env, homeDir: HOME, dirExists: () => { called = true; return true; }, platform: 'win32' });
   assert.equal(result, false);
   assert.equal(called, false);
   assert.equal(env.PATH, '/usr/bin');
 });
 
-test('appendUserLocalBin: PATH が未定義でも空要素を作らない', posixOnly, () => {
+test('appendCommonBinDirectories: PATH が未定義でも空要素を作らない', posixOnly, () => {
   const env = {};
-  assert.equal(appendUserLocalBin({ env, homeDir: HOME, dirExists: () => true, platform: 'darwin' }), true);
-  assert.equal(env.PATH, USER_LOCAL_BIN);
+  assert.equal(appendCommonBinDirectories({ env, homeDir: HOME, dirExists: () => true, platform: 'darwin' }), true);
+  assert.equal(env.PATH, `${USER_LOCAL_BIN}:/opt/homebrew/bin:/usr/local/bin`);
+});
+
+test('補完先は実在するものだけを順に末尾へ追加し、既存の順序と末尾スラッシュ違いを保つ', posixOnly, () => {
+  const env = { PATH: '/usr/bin:/opt/homebrew/bin/' };
+  const result = appendCommonBinDirectories({ env, homeDir: HOME, platform: 'darwin',
+    dirExists: (dir) => dir !== '/usr/local/bin' });
+  assert.equal(result, true);
+  assert.equal(env.PATH, `/usr/bin:/opt/homebrew/bin/:${USER_LOCAL_BIN}`);
+});
+
+test('起動時のタイムアウト時だけ一度長く取り直して PATH に反映する', posixOnly, async () => {
+  const env = { PATH: '/usr/bin:/original' };
+  const timeouts = [];
+  const started = initializeLoginShellPath({ ...base(async (_shell, _args, opts) => {
+    timeouts.push(opts.timeoutMs);
+    if (timeouts.length === 1) {
+      const error = new Error('login shell timed out');
+      error.code = 'LOGIN_SHELL_TIMEOUT';
+      throw error;
+    }
+    return wrap('/opt/bin:/usr/bin');
+  }), env });
+  assert.equal(await started.initial, 'retrying');
+  assert.equal(await started.retry, 'ready');
+  assert.deepEqual(timeouts, [3000, 15000]);
+  assert.equal(env.PATH, '/opt/bin:/usr/bin:/original');
+});
+
+test('Windows では取り直さず従来の注記側へ進む', async () => {
+  let calls = 0;
+  const started = initializeLoginShellPath(base(async () => { calls++; return wrap('/a'); }, { platform: 'win32' }));
+  assert.equal(await started.initial, 'ready');
+  assert.equal(started.retry, null);
+  assert.equal(calls, 0);
+});
+
+test('目印なし・起動失敗では取り直さず従来の注記側へ進む', posixOnly, async () => {
+  for (const runShell of [async () => 'no marker', async () => { throw new Error('spawn failed'); }]) {
+    let calls = 0;
+    const started = initializeLoginShellPath(base(async (...args) => { calls++; return runShell(...args); }));
+    assert.equal(await started.initial, 'ready');
+    assert.equal(started.retry, null);
+    assert.equal(calls, 1);
+  }
+});
+
+test('取り直しも失敗した場合だけ unavailable になる', posixOnly, async () => {
+  let calls = 0;
+  const started = initializeLoginShellPath(base(async () => {
+    calls++;
+    if (calls === 1) {
+      const error = new Error('login shell timed out');
+      error.code = 'LOGIN_SHELL_TIMEOUT';
+      throw error;
+    }
+    return 'no marker';
+  }));
+  assert.equal(await started.initial, 'retrying');
+  assert.equal(await started.retry, 'unavailable');
+  assert.equal(calls, 2);
+});
+
+test('起動時に成功したら取り直さない', posixOnly, async () => {
+  let calls = 0;
+  const started = initializeLoginShellPath(base(async () => { calls++; return wrap('/a'); }));
+  assert.equal(await started.initial, 'ready');
+  assert.equal(started.retry, null);
+  assert.equal(calls, 1);
 });
 
 test('既定の実行: 入力待ちで固まるシェルはタイムアウトで打ち切る', posixOnly, async () => {
   const started = Date.now();
-  await assert.rejects(defaultRunShell('/bin/sh', ['-c', 'read x; sleep 30'], { timeoutMs: 300, env: process.env }), /timed out/);
+  await assert.rejects(defaultRunShell('/bin/sh', ['-c', 'read x; sleep 30'], { timeoutMs: 300, env: process.env }),
+    { code: 'LOGIN_SHELL_TIMEOUT', message: 'login shell timed out' });
   assert.ok(Date.now() - started < 5000);
 });
 
@@ -162,8 +232,8 @@ test('main.js: Codex 側へは起動時の PATH を渡し、PATH の反映は cr
   const source = require('node:fs').readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   assert.match(source, /const APP_ORIGINAL_PATH = typeof process\.env\.PATH === 'string' \? process\.env\.PATH : '';/);
   assert.match(source, /pathEnv: APP_ORIGINAL_PATH,/);
-  const apply = source.indexOf('await applyLoginShellPath();');
-  const append = source.indexOf('appendUserLocalBin();');
+  const apply = source.indexOf('shellPathState = await shellPathInit.initial;');
+  const append = source.indexOf('appendCommonBinDirectories();');
   const setupCheck = source.indexOf('startupSetupCheck = setupStatusChecker.check();');
   assert.ok(apply !== -1);
   assert.ok(append > apply);
@@ -195,6 +265,15 @@ test('既定の実行: タイムアウト時は孫プロセスまで終了する
   assert.ok(grandchild > 0);
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.throws(() => process.kill(grandchild, 0));
+});
+
+test('取り直し中に終了したら子プロセスを停止する', posixOnly, async () => {
+  const controller = new AbortController();
+  const running = defaultRunShell('/bin/sh', ['-c', 'sleep 30'], {
+    timeoutMs: 15000, env: process.env, signal: controller.signal,
+  });
+  controller.abort();
+  await assert.rejects(running, /aborted/);
 });
 
 test('既定の実行: exit 1 は reject、正常終了は stdout を返す', posixOnly, async () => {

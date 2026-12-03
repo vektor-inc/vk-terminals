@@ -177,7 +177,7 @@ const { MODE_FORMAT, buildInputModeSequence } = require('./utils/paneHolderResto
 const { bindToHolderPane, processStartTime, restoreHolderConnection, revokeDirectory, revokeStaleHolderDirectories } = require('./utils/holderBackgroundWork');
 const { writePrivateJson } = require('./utils/privateFile');
 // ログインシェルの PATH を本体・ペインへ反映する（issue #454）。
-const { applyLoginShellPath, appendUserLocalBin } = require('./utils/loginShellPath');
+const { initializeLoginShellPath, appendCommonBinDirectories } = require('./utils/loginShellPath');
 const { pickTerminalShell } = require('./utils/terminalShell');
 const { buildChangeDirectoryCommand, buildFileDropText } = require('./utils/shellQuoting');
 const {
@@ -1965,6 +1965,11 @@ function reopenWindowIfClosed() {
   return true;
 }
 
+let shellPathState = 'unavailable';
+const shellPathAbort = new AbortController();
+app.on('before-quit', () => shellPathAbort.abort());
+app.on('will-quit', () => shellPathAbort.abort());
+
 app.whenReady().then(async () => {
   if (blockedByAlreadyRunning) return;
   if (GUARD_ALREADY_RUNNING) {
@@ -1979,8 +1984,10 @@ app.whenReady().then(async () => {
   // ログインシェルの PATH を、ペインやセットアップ確認が動き出す前に確定させる。非同期で待つので
   // イベントループは止めず、取得に失敗・タイムアウトしても元の PATH のまま先へ進む。
   // embedded.js 経由でも同じ main.js のこの処理を通る。
-  await applyLoginShellPath();
-  appendUserLocalBin();
+  const shellPathInit = initializeLoginShellPath({ signal: shellPathAbort.signal });
+  shellPathState = await shellPathInit.initial;
+  if (shellPathInit.retry) shellPathInit.retry.then((state) => { shellPathState = state; });
+  appendCommonBinDirectories();
   // セットアップ状況の確認は、ウィンドウの用意と並行して先に始めておく（最初のペインの判断で待つため）。
   if (setupStatusChecker) startupSetupCheck = setupStatusChecker.check();
   if (HELP_FEATURE) {
@@ -2127,16 +2134,20 @@ ipcMain.handle('app:get-config', () => {
 // この if の外には setup:* のハンドラを作らない（部品が無いときは受け口自体を作らない）。
 if (SETUP_FEATURE) {
   // 「もう一度確認」。実行中ならその結果を共有する。
-  ipcMain.handle('setup:check', () => setupStatusChecker.check());
+  ipcMain.handle('setup:check', async () => ({ ...(await setupStatusChecker.check()), shellPathState }));
 
   // 起動時に作るペインをセットアップ用ペインにするかの判断。記録がある（2 回目以降）ときは確認を待たずに返し、
   // 無いときだけ起動時に始めた確認の結果を最大 SETUP_INITIAL_WAIT_MS 待つ（判断の中身は utils/setupAutoOpen.js）。
-  ipcMain.handle('setup:initial-pane', () => decideSetupInitialPane({
+  ipcMain.handle('setup:initial-pane', async () => {
+    const decision = await decideSetupInitialPane({
     recorded: hasAutoOpenRecord(DATA_DIR),
     getResult: () => startupSetupCheck || setupStatusChecker.check(),
     waitMs: SETUP_INITIAL_WAIT_MS,
     writeRecord: () => writeAutoOpenRecord(DATA_DIR),
-  }));
+    });
+    // 初回表示にも PATH の取得状態を渡し、確認中に誤った対処を案内しない。
+    return decision.result ? { ...decision, result: { ...decision.result, shellPathState } } : decision;
+  });
 }
 
 // 追加リストの取得と、ペイン起動前の宣言検査。

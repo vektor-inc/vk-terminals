@@ -155,6 +155,13 @@ test('renderer: 組み込みのオプションが無いときはパネルを作�
   assert.match(app, /VKIpc\.invoke\('setup:initial-pane'\)/);
 });
 
+test('main: 起動時のセットアップ結果にも PATH 取得状態を付けて renderer に返す', () => {
+  const main = read('main.js');
+  assert.match(main, /ipcMain\.handle\('setup:initial-pane', async \(\) => \{[\s\S]*?const decision = await decideSetupInitialPane\(/);
+  assert.match(main, /return decision\.result \? \{ \.\.\.decision, result: \{ \.\.\.decision\.result, shellPathState \} \} : decision;/);
+  assert.match(main, /ipcMain\.handle\('setup:check', async \(\) => \(\{ \.\.\.\(await setupStatusChecker\.check\(\)\), shellPathState \}\)\);/);
+});
+
 test('renderer/setupPanel.js: doctor の文字列は textContent だけで描き、innerHTML 系を使わない', () => {
   const source = read('renderer/setupPanel.js');
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|createContextualFragment/.test(source), false);

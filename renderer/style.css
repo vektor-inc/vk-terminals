@@ -4212,6 +4212,10 @@ body.pane-dragging * {
 .setup-item-hint {
   color: var(--vktm--setup-muted);
 }
+/* ボタン名や短い括弧書きが、狭いパネルで途中から改行されるのを防ぐ。 */
+.setup-nowrap {
+  white-space: nowrap;
+}
 .setup-item-detail > summary,
 .setup-satisfied > summary {
   color: var(--vktm--setup-muted);

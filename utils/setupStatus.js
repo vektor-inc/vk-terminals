@@ -68,6 +68,8 @@ const SETUP_TEXT = Object.freeze({
   stateNotOnPath: '入っていますが、見つかりません',
   stateNotAuthenticated: 'まだ認証していません',
   notOnPathNote: 'アプリを終了して開き直してください。それでも同じなら、入れた場所を確かめてください。',
+  shellPathUnavailableNote: 'シェル（zsh など）の起動に時間がかかり、コマンドの置き場所（PATH）を読み取れなかった可能性があります。~/.zshrc などで時間のかかる処理（nvm の読み込みなど）をしていないか確かめ、直したらアプリを開き直してください。',
+  shellPathRetryingNote: 'シェル（zsh など）の起動に時間がかかっているため、コマンドの置き場所（PATH）をまだ読み取れていません。少し待ってから「もう一度確認」を押してください。',
   unavailableHeading: 'セットアップ状況を確認できませんでした',
   unavailableTimeout: (seconds) => `確認に ${seconds} 秒以上かかったため、途中で止めました。`,
   unavailableError: '確認用のプログラムを起動できませんでした。',
@@ -181,7 +183,7 @@ function stateTextForReason(reason) {
   return '';
 }
 
-function buildRowView(row, { isFirstStep }) {
+function buildRowView(row, { isFirstStep, shellPathState }) {
   const isExternal = row.target === 'external';
   return {
     id: row.id,
@@ -194,6 +196,8 @@ function buildRowView(row, { isFirstStep }) {
     stateText: stateTextForReason(row.reason),
     statusMessage: !row.ok ? row.statusMessage : '',
     showNotOnPathNote: row.reason === 'not-on-path',
+    notOnPathNote: row.reason === 'not-on-path'
+      ? (shellPathState === 'retrying' ? SETUP_TEXT.shellPathRetryingNote : shellPathState === 'unavailable' ? SETUP_TEXT.shellPathUnavailableNote : SETUP_TEXT.notOnPathNote) : '',
     // 「自分で入れるもの」は hint をそのまま出す。「セットアップで設定するもの」は設定ファイルの
     // 書き換え方などが書かれているため、既定では固定の案内にして、元の文は「詳しく」に畳む。
     hint: isExternal ? row.hint : '',
@@ -203,7 +207,7 @@ function buildRowView(row, { isFirstStep }) {
   };
 }
 
-function buildGroupView(key, title, rows, claudeFirst) {
+function buildGroupView(key, title, rows, claudeFirst, shellPathState) {
   const split = (required) => {
     const subset = rows.filter((r) => r.required === required);
     const pending = subset.filter((r) => !r.ok);
@@ -212,6 +216,7 @@ function buildGroupView(key, title, rows, claudeFirst) {
   };
   const toViews = (list) => list.map((r) => buildRowView(r, {
     isFirstStep: claudeFirst && r.id === 'claude' && !r.ok,
+    shellPathState,
   }));
   const required = split(true);
   const optional = split(false);
@@ -234,7 +239,7 @@ function buildGroupView(key, title, rows, claudeFirst) {
  * 正規化済みの結果から、パネルが描く並びを作る。
  * @param {{ requirements: object[], summary: { allRequiredOk: boolean } }} status normalizeSetupStatus が返した status
  */
-function buildSetupViewModel(status) {
+function buildSetupViewModel(status, shellPathState) {
   const rows = status.requirements;
   const claudeRow = rows.find((r) => r.id === 'claude') || null;
   const remaining = rows.filter((r) => r.required && !r.ok).length;
@@ -245,8 +250,8 @@ function buildSetupViewModel(status) {
     remaining,
     claudeOk: !!(claudeRow && claudeRow.ok),
     groups: [
-      buildGroupView('external', SETUP_TEXT.groupExternal, external, true),
-      buildGroupView('setup', SETUP_TEXT.groupSetup, setup, false),
+      buildGroupView('external', SETUP_TEXT.groupExternal, external, true, shellPathState),
+      buildGroupView('setup', SETUP_TEXT.groupSetup, setup, false, shellPathState),
     ].filter((g) => !g.isEmpty),
   };
 }

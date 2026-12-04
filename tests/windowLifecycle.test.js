@@ -5,6 +5,21 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { destroyInternalBrowserOnWindowClosed } = require('../utils/windowLifecycle');
+
+test('閉じる操作がキャンセルされたらブラウザを残し、実際に閉じたら破棄する', () => {
+  const win = new EventEmitter();
+  let destroyed = 0;
+  win.on('close', event => event.preventDefault());
+  destroyInternalBrowserOnWindowClosed(win, { destroy() { destroyed++; } });
+
+  // 閉じる通知だけでは、組み込み先のキャンセル後も使える状態を保つ。
+  win.emit('close', { preventDefault() {} });
+  assert.equal(destroyed, 0);
+  win.emit('closed');
+  assert.equal(destroyed, 1);
+});
 const {
   isCloseShortcut,
   releasePendingPaneRestores,

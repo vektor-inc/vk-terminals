@@ -8,6 +8,16 @@ const TEXT_KEYS = ['taskTitle', 'apiTitle', 'apiUrl', 'apiPrUrl', 'apiPaneNote']
 const BOOLEAN_KEYS = ['apiPrMerged', 'apiWaitingMerge', 'externalWaiting', 'createdByAutomation'];
 
 /**
+ * ウィンドウが実際に閉じ終わったときにアプリ内ブラウザを破棄する。
+ * @param {object} win Electron のウィンドウ
+ * @param {object} browser このウィンドウ用のアプリ内ブラウザ
+ */
+function destroyInternalBrowserOnWindowClosed(win, browser) {
+  // close は組み込み先が後からキャンセルできるため、closed を待つ（issue #686）。
+  win.once('closed', () => browser.destroy());
+}
+
+/**
  * ⌘ + W（ウィンドウを閉じるショートカット）の押下かを判定する。
  * macOS 以外の Ctrl + W は、ターミナルの「直前の単語を消す」入力と重なるため対象にしない。
  *
@@ -208,6 +218,7 @@ function releasePendingPaneRestores(panes, outputReplay) {
 }
 
 module.exports = {
+  destroyInternalBrowserOnWindowClosed,
   releasePendingPaneRestores,
   isCloseShortcut,
   planLivePaneReattach,

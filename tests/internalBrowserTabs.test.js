@@ -47,7 +47,7 @@ function setup({ fetchFavicon } = {}) {
   });
   const states = () => sent.filter(entry => entry.channel === 'internal-browser:state').map(entry => entry.payload);
   const tabLists = () => sent.filter(entry => entry.channel === 'internal-browser:tabs').map(entry => entry.payload);
-  return { browser, session, sent, calls, views, states, tabLists };
+  return { browser, win, session, sent, calls, views, states, tabLists };
 }
 
 test('作成時はタブ 1 つを選んだ状態で始まり、状態にタブ番号と選択中かを載せる', () => {
@@ -138,6 +138,25 @@ test('破棄するとすべてのタブのページを閉じ、ダウンロー�
   browser.navigate('https://example.com/b', false, 2, { tabId: secondId });
   assert.equal(session.listenerCount('will-download'), 1);
   browser.destroy();
+  assert.deepEqual(views.map(view => view.webContents.closed), [true, true]);
+  assert.equal(session.listenerCount('will-download'), 0);
+});
+
+test('ウィンドウ破棄後はビューを外さず、全タブのページとダウンロード登録を片付ける', () => {
+  const { browser, win, session, calls, views } = setup();
+  browser.setBounds({ x: 500, y: 40, width: 480, height: 700 });
+  browser.setVisible(true);
+  browser.navigate('https://example.com/a', false, 1);
+  const secondId = browser.addTab();
+  browser.navigate('https://example.com/b', false, 2, { tabId: secondId });
+  assert.equal(calls.filter(call => call[0] === 'add').length, 1);
+
+  // closed の時点を再現し、contentView に触れれば失敗させる。
+  win.isDestroyed = () => true;
+  win.contentView.removeChildView = () => { throw new Error('Object has been destroyed'); };
+  browser.destroy();
+  browser.destroy();
+  assert.equal(calls.filter(call => call[0] === 'remove').length, 0);
   assert.deepEqual(views.map(view => view.webContents.closed), [true, true]);
   assert.equal(session.listenerCount('will-download'), 0);
 });

@@ -5,7 +5,7 @@ const { createInternalBrowser } = require('./utils/internalBrowser');
 const { handleHelpRequest } = require('./utils/helpFeature');
 const { PARTITION } = require('./utils/internalBrowserPolicy');
 const { INTERNAL_BROWSER_HOME_KEY, readOrchestratorOwners, resolveInternalBrowserHomeUrl } = require('./utils/internalBrowserHome');
-const { isCloseShortcut, planLivePaneReattach, applyTitleUpdateToLayout, applyEngineChangeToLayout, applyPaneStateToLayout, createOutputReplayBuffer, releasePendingPaneRestores } = require('./utils/windowLifecycle');
+const { isCloseShortcut, planLivePaneReattach, applyTitleUpdateToLayout, applyEngineChangeToLayout, applyPaneStateToLayout, createOutputReplayBuffer, releasePendingPaneRestores, destroyInternalBrowserOnWindowClosed } = require('./utils/windowLifecycle');
 const { resolvePaneNote } = require('./renderer/statusPresentation');
 const addonWidgets = require('./utils/addonWidgets');
 let internalBrowser = null;
@@ -1902,7 +1902,7 @@ function createWindow() {
   // 閉じたウィンドウの通知が作り直した後に届いても、新しいウィンドウを外さないよう、このウィンドウの分だけを片付ける。
   const createdWindow = win;
   const createdBrowser = internalBrowser;
-  win.on('close', () => createdBrowser.destroy());
+  destroyInternalBrowserOnWindowClosed(win, createdBrowser);
   win.on('closed', () => {
     if (internalBrowser === createdBrowser) internalBrowser = null;
     if (win !== createdWindow) return;

@@ -798,7 +798,8 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     syncBounds,
     releaseView(view) {
       if (attachedView !== view) return;
-      win.contentView.removeChildView(view);
+      // closed 後はウィンドウ本体が破棄済みなので、ビューの取り外しだけ省く（issue #686）。
+      if (!win.isDestroyed()) win.contentView.removeChildView(view);
       attachedView = null;
     },
     openFromPage,
@@ -1100,6 +1101,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   }
 
   function destroy() {
+    if (destroyed) return;
     destroyed = true;
     browserSession.removeListener('will-download', saveDownload);
     cancelActiveDownloads();

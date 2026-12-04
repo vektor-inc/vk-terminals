@@ -1,7 +1,9 @@
 # Changelog
 
-- [ 不具合修正 ] シェルの起動に時間がかかる環境で、入れてある Claude Code や GitHub CLI が「見つかりません」と表示される問題を修正し、原因をセットアップ画面に表示（[#674](https://github.com/vektor-inc/vk-terminals/issues/674)）
+## 1.113.3
 
+- [ 仕様変更 ] Electron を 44.3.0 から 44.9.1 にアップデート
+- [ 不具合修正 ] シェルの起動に時間がかかる環境で、入れてある Claude Code や GitHub CLI が「見つかりません」と表示される問題を修正し、原因をセットアップ画面に表示（[#674](https://github.com/vektor-inc/vk-terminals/issues/674)）
 - [ 開発環境 ] Dependabot が作る依存ライブラリ更新の PR で、単体テストを自動で実行するように変更
 
 ## 1.113.2

@@ -172,7 +172,26 @@ class PaneAdapter {
     // 制御クライアントへの入力は順序を保ち、長い入力も main を止めずに送る。
     for (let i = 0; i < keys.length; i += 128) this.holder.queueKeys(['send-keys', '-t', this.paneId, '-H', ...keys.slice(i, i + 128)]);
   }
-  resize(cols, rows) { if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1) throw new Error('invalid pane size'); if (!this.exited) this.holder.sendControl(['resize-window', '-t', this.windowId, '-x', String(cols), '-y', String(rows)]); }
+  resize(cols, rows) {
+    if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1) throw new Error('invalid pane size');
+    if (this.exited) return;
+    // 復元の取得中は tmux の大きさを変えない（画面・履歴・モードを同じ大きさの時点で揃えるため）。最後の大きさだけ覚える。
+    if (this.replay?.resizeHeld) { this.pendingSize = { cols, rows }; return; }
+    this.holder.sendControl(['resize-window', '-t', this.windowId, '-x', String(cols), '-y', String(rows)]);
+  }
+  // 取得の間だけリサイズを保留する。保留は、その取得が始めた復元に付ける（復元が替われば自然に消える）。
+  holdResize(replay) { if (replay && this.replay === replay) replay.resizeHeld = true; }
+  // 取得が終わったら（成功・失敗とも）保留した大きさを1回だけ反映する。作り直された復元には触れない。
+  releaseResize(replay) {
+    if (!replay || this.replay !== replay) return;
+    replay.resizeHeld = false;
+    this.flushResize();
+  }
+  flushResize() {
+    const size = this.pendingSize;
+    this.pendingSize = null;
+    if (size && !this.exited) this.resize(size.cols, size.rows);
+  }
   kill() {
     if (this.exited) return;
     this.holder.sendControl(['kill-pane', '-t', this.paneId]);
@@ -253,6 +272,7 @@ class PaneAdapter {
     for (const data of this.replay.outputs) this.events.emit('data', data);
     const inputs = this.replay.inputs;
     this.replay = null;
+    this.flushResize();
     for (const data of inputs) this.write(data);
   }
   exit() {
@@ -468,34 +488,34 @@ class TmuxHolder {
   }
   /**
    * 履歴・見えている行・入力モードをまとめて取る。
+   * - 取得の間は、そのペインのリサイズを tmux へ送らず保留する（取得が終わったら最後の大きさを1回だけ反映）。
+   *   tmux の大きさを変えるのはこのアプリの要求だけなので、画面・履歴・モードは同じ大きさの時点のものになる。
    * - 履歴の取得に失敗（またはタイムアウト）したときは、取得済みの画面を履歴の代わりにする。
    *   両方失敗したときだけ reject する（取得中の出力はペイン側に残り、復元時に流し直される）。
-   * - 画面の取得と履歴の取得のあいだに行数が変わったら、取り直す。
-   *   取り直しを使い切ったときは、履歴の直後に測った行数で分ける。
+   * - 取得を始めた復元（replay）だけを触る。取得の途中で復元が作り直されたら、新しい復元には何もしない。
    */
   async capturePaneWithMode(paneId, modeFormat) {
     const modeUsable = this.active && /^%\d+$/.test(paneId) && typeof modeFormat === 'string' && /^#\{[\w]+\}(?:[ #{}\w|])*$/u.test(modeFormat);
     if (!modeUsable) {
       return this.capturePane(paneId).then(value => ({ history: value, screen: undefined, modeOutput: '' }));
     }
-    const attempts = 3;
-    for (let attempt = 1; ; attempt++) {
-      // 応答は送った順に返るので、画面 → 履歴 → 行数 → モードの順で送る。
+    const pane = this.panes.get(paneId);
+    const replay = pane?.replay ?? null;
+    pane?.holdResize(replay);
+    try {
+      // 応答は送った順に返るので、画面 → 履歴 → モードの順で送る。
       // 画面の取得の終わりでは取得中を終えず、履歴の取得の完了でだけ終える。
       const screenRequest = this.capturePane(paneId, { visibleOnly: true, endsCapture: false }).catch(() => undefined);
       const historyRequest = this.capturePane(paneId).then(value => ({ value }), () => ({ value: undefined }));
-      const heightRequest = this.requestDisplay(paneId, '#{pane_height}').then(text => Number.parseInt(text, 10), () => NaN);
       const modeRequest = this.requestDisplay(paneId, modeFormat).catch(() => '');
-      const [screen, { value: history }, height, modeOutput] = await Promise.all([screenRequest, historyRequest, heightRequest, modeRequest]);
+      const [screen, { value: history }, modeOutput] = await Promise.all([screenRequest, historyRequest, modeRequest]);
       if (history === undefined) {
         if (screen === undefined) throw new Error('tmux capture failed');
         return { history: screen, screen, modeOutput, historyFailed: true };
       }
-      if (typeof screen !== 'string' || !(height >= 1) || screen.split('\r\n').length === height) return { history, screen, modeOutput };
-      if (attempt >= attempts) return { history, screen: Array(height).join('\r\n'), modeOutput };
-      // 取り直しの前に、前回の取得で貯めた出力を捨てて取得中へ戻す（次の履歴に含まれる）。
-      const replay = this.panes.get(paneId)?.replay;
-      if (replay) { replay.phase = 'capturing'; replay.outputs = []; replay.captured = []; }
+      return { history, screen, modeOutput };
+    } finally {
+      pane?.releaseResize(replay);
     }
   }
   accept(chunk) {

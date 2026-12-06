@@ -98,7 +98,7 @@ function loadHolderWithFakeControl() {
   const holder = Object.create(TmuxHolder.prototype);
   const PaneAdapter = loadPaneAdapter();
   const pane = new PaneAdapter({ queueKeys() {} }, '%1', 1, '@1');
-  Object.assign(holder, { active: true, panes: new Map([['%1', pane]]), controlRequests: [], controlBlock: null, initialControlBlock: false, buffer: '', control: { stdin: { destroyed: false, write() { return true; } } } });
+  Object.assign(holder, { active: true, panes: new Map([['%1', pane]]), controlRequests: [], controlBlock: null, initialControlBlock: false, buffer: '', control: { stdin: { destroyed: false, write(data) { holder.writes.push(data); return true; } } }, writes: [] });
   pane.holder = holder;
   return { holder, pane };
 }
@@ -118,8 +118,7 @@ test('代替画面の復元は、見えている行の取得ではなく履歴�
   assert.equal(pane.replay.phase, 'buffering');
   holder.accept('%output %1 after\n');
   assert.deepEqual([...pane.replay.outputs], ['after']);
-  holder.accept(block(3, ['2']));
-  holder.accept(block(4, ['1']));
+  holder.accept(block(3, ['1']));
   const value = await result;
   assert.equal(value.screen, 'S1\r\nS2');
   assert.equal(value.history, 'H0\r\nS1\r\nS2');
@@ -133,20 +132,11 @@ test('見えている行の取得に失敗しても、履歴は失わず、取�
   assert.equal(pane.replay.phase, 'capturing');
   holder.accept(block(2, ['H0', 'S1']));
   assert.equal(pane.replay.phase, 'buffering');
-  holder.accept(block(3, ['2']));
-  holder.accept(block(4, ['1']));
+  holder.accept(block(3, ['1']));
   const value = await result;
   assert.equal(value.screen, undefined);
   assert.equal(value.history, 'H0\r\nS1');
 });
-
-// 画面の取得 → 履歴の取得 → 高さの取得 → モードの取得、の順に4件の応答を返す。
-const answer = (holder, ids, { screen, history, height, historyEnd = 'end' }) => {
-  holder.accept(block(ids[0], screen));
-  if (history) holder.accept(block(ids[1], history, historyEnd));
-  holder.accept(block(ids[2], [String(height)]));
-  holder.accept(block(ids[3], ['0 0 0 1 0 1 1 1 0 4 |VT10x']));
-};
 
 test('履歴の取得が失敗したときは、取得済みの画面で復元し、履歴に含まれない出力も流し直す', async () => {
   const { holder, pane } = loadHolderWithFakeControl();
@@ -203,35 +193,67 @@ test('画面と履歴の両方が取れなかったときも、取得中の出�
   assert.equal(sent.join(''), 'lost');
 });
 
-test('画面の取得と履歴の取得のあいだに行数が変わったら、取り直して同じ行数で分ける', async () => {
+test('取得中に届いたリサイズは tmux へ送らず、取得が終わったら最後の大きさを1回だけ送る', async () => {
   const { holder, pane } = loadHolderWithFakeControl();
   pane.beginReplay();
   const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
-  // 1回目: 5行で画面を取ったあと6行になり、履歴は6行分の代替画面を含む
-  answer(holder, [1, 2, 3, 4], { screen: ['A', 'B', 'C', 'D', 'E'], history: ['n1', 'a', 'b', 'c', 'd', 'e', 'f'], height: 6 });
-  await new Promise(resolve => setImmediate(resolve));
-  holder.accept('%output %1 stale\n');
-  assert.equal(pane.replay.phase, 'capturing');
-  assert.deepEqual([...pane.replay.outputs], []);
-  // 2回目: 6行で揃う
-  answer(holder, [5, 6, 7, 8], { screen: ['a', 'b', 'c', 'd', 'e', 'f'], history: ['n1', 'a', 'b', 'c', 'd', 'e', 'f'], height: 6 });
+  const afterRequests = holder.writes.length;
+  pane.resize(100, 30);
+  pane.resize(90, 20);
+  assert.equal(holder.writes.length, afterRequests);
+  // 応答の対応づけ: 送った順は 画面 → 履歴 → モード だけで、リサイズは割り込まない
+  assert.equal(holder.controlRequests.length, 3);
+  assert.deepEqual(holder.writes.map(line => line.split(' ')[0]), ['capture-pane', 'capture-pane', 'display-message']);
+  holder.accept(block(1, ['S1', 'S2', 'S3', 'S4', 'S5']));
+  holder.accept(block(2, ['n1', 'S1', 'S2', 'S3', 'S4', 'S5']));
+  assert.equal(holder.writes.filter(line => line.startsWith('resize-window')).length, 0);
+  holder.accept(block(3, ['0 0 0 1 0 1 1 1 0 4 |VT10x']));
   const value = await result;
-  assert.equal(value.screen.split('\r\n').length, 6);
-  const text = (() => { pane.endCapture(); return pane.buildAlternateScreenReplay(value.history, value.screen); })();
+  // 取得中は行数が変わらないので、通常画面の行は代替画面へ混ざらない
+  const text = pane.buildAlternateScreenReplay(value.history, value.screen);
   assert.ok(text.startsWith('n1\r\n'));
-  assert.ok(text.includes('\x1b[1;1H\x1b[0ma\x1b[0m'));
+  assert.ok(text.includes('\x1b[1;1H\x1b[0mS1\x1b[0m') && text.includes('\x1b[5;1H\x1b[0mS5\x1b[0m'));
+  const resizes = holder.writes.filter(line => line.startsWith('resize-window'));
+  assert.equal(resizes.length, 1);
+  assert.match(resizes[0], /-x 90 -y 20/);
+  assert.equal(holder.controlRequests.length, 1);
 });
 
-test('行数が揃わないまま取り直しを使い切っても、直後に測った行数で分ける', async () => {
-  const { holder } = loadHolderWithFakeControl();
+test('取得が失敗しても、保留したリサイズは1回だけ反映する', async () => {
+  const { holder, pane } = loadHolderWithFakeControl();
+  pane.beginReplay();
   const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
-  for (let round = 0; round < 3; round++) {
-    const base = round * 4;
-    answer(holder, [base + 1, base + 2, base + 3, base + 4], { screen: ['A', 'B', 'C', 'D', 'E'], history: ['n1', 'a', 'b', 'c', 'd', 'e', 'f'], height: 6 });
-    await new Promise(resolve => setImmediate(resolve));
+  pane.resize(100, 30);
+  holder.accept(block(1, ['error'], 'error'));
+  holder.accept(block(2, ['error'], 'error'));
+  assert.equal(holder.writes.filter(line => line.startsWith('resize-window')).length, 0);
+  holder.accept(block(3, ['']));
+  await assert.rejects(result);
+  assert.equal(holder.writes.filter(line => line.startsWith('resize-window')).length, 1);
+});
+
+test('取得待ちの途中で復元が作り直されても、古い取得の完了・失敗は新しい復元の状態と出力に触れない', async () => {
+  for (const outcome of ['end', 'error']) {
+    const { holder, pane } = loadHolderWithFakeControl();
+    pane.beginReplay();
+    const stale = holder.capturePaneWithMode('%1', '#{alternate_on}');
+    stale.catch(() => {});
+    // ウィンドウの作り直し: 新しい復元が始まり、新しい画面の出力がためられる
+    pane.beginReplay();
+    const fresh = pane.replay;
+    holder.accept('%output %1 fresh\n');
+    pane.pendingSize = { cols: 100, rows: 30 };
+    holder.accept(block(1, ['S1'], outcome));
+    holder.accept(block(2, ['H1', 'S1'], outcome));
+    holder.accept(block(3, ['0 0 0 1 0 1 1 1 0 4 |VT10x']));
+    await stale.catch(() => {});
+    assert.equal(pane.replay, fresh, outcome);
+    assert.equal(fresh.phase, 'capturing', outcome);
+    assert.deepEqual([...fresh.captured], ['fresh'], outcome);
+    assert.deepEqual([...fresh.outputs], [], outcome);
+    // 保留中の大きさは、古い取得の終わりでは反映しない（新しい復元の取得の終わりまで待つ）
+    assert.equal(holder.writes.filter(line => line.startsWith('resize-window')).length, 0, outcome);
   }
-  const value = await result;
-  assert.equal(value.screen.split('\r\n').length, 6);
 });
 
 test('代替画面は、復元の取得を終えた時点の履歴の末尾から描く', () => {

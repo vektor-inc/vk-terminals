@@ -1907,6 +1907,7 @@ function createWindow() {
     if (internalBrowser === createdBrowser) internalBrowser = null;
     if (win !== createdWindow) return;
     win = null;
+    reportedPaneSizes.clear();
     // 作業ペインは止めずに残す。次に作るウィンドウの画面は、起動時の復元の代わりに生きているペインへつなぎ直す。
     reattachLivePanes = true;
     // 画面の準備完了を待っている復元は、もう届かない準備完了を待たずにここで終える。
@@ -2822,6 +2823,11 @@ ipcMain.on('terminal:restore-ready', async (event, readyPanes) => {
   // 履歴の取得を待つ間にウィンドウを閉じたら、この画面から始めた処理は以後どのペインにも触れない。
   // 閉じた時点で復元待ちはウィンドウの closed で終えてあり、作り直した画面の復元はその画面の準備完了が進める。
   const ownsScreen = () => event.sender === win?.webContents;
+  // 準備完了が届けた大きさがこの画面の最新なので、それより前に届いた大きさは捨てる。
+  // 以後に今の画面から届いた大きさだけが、準備完了の大きさより優先される（issue #691）。
+  for (const ready of Array.isArray(readyPanes) ? readyPanes : []) {
+    reportedPaneSizes.delete(String(typeof ready === 'object' && ready !== null ? ready.id : ready));
+  }
   for (const ready of Array.isArray(readyPanes) ? readyPanes : []) {
     // 前のペインの取得を待つ間に作り直していたら、残りのペインは新しい画面の分として扱わない。
     if (!ownsScreen()) return;
@@ -3571,12 +3577,14 @@ ipcMain.handle('terminal:format-dropped-paths', (_event, id, paths) => (
   buildFileDropText(paths, ptyShellExecutables.get(id))
 ));
 
-// 画面から最後に届いたペインごとの行列数。復元の取得を待つ間の大きさの変化を拾うために覚える（issue #691）。
+// 準備完了のあとに今の画面から届いたペインごとの行列数。復元の取得を待つ間の大きさの変化を拾うために覚える（issue #691）。
+// 準備完了の処理の入口とウィンドウの closed で消し、前の画面の大きさは使わない。
 const reportedPaneSizes = new Map();
 ipcMain.on('terminal:resize', (event, id, cols, rows) => {
   const p = ptys.get(id);
   if (p) {
-    reportedPaneSizes.set(id, { cols, rows });
+    // 閉じた画面など、今のウィンドウ以外から届いた大きさは復元に使わない。
+    if (event.sender === win?.webContents) reportedPaneSizes.set(id, { cols, rows });
     // 折り返し位置が変わるため、以前の画面識別値では Enter を許可しない。
     conditionalTerminalInput.markChanged(id);
     silentWriteRefresher.noteWrite(id);

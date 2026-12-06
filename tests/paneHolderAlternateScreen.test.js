@@ -93,6 +93,60 @@ test('main.js の復元は、最新の大きさを使って tmux を合わせる
   assert.match(ready, /pane\.finishReplay\(history, modes, screen\)/);
 });
 
+// control mode の応答を直接流し込み、取得の終わりと出力の振り分けを確かめる。
+function loadHolderWithFakeControl() {
+  const holder = Object.create(TmuxHolder.prototype);
+  const PaneAdapter = loadPaneAdapter();
+  const pane = new PaneAdapter({ queueKeys() {} }, '%1', 1, '@1');
+  Object.assign(holder, { active: true, panes: new Map([['%1', pane]]), controlRequests: [], controlBlock: null, initialControlBlock: false, buffer: '', control: { stdin: { destroyed: false, write() { return true; } } } });
+  pane.holder = holder;
+  return { holder, pane };
+}
+const block = (id, lines, end = 'end') => `%begin 1 ${id} 1\n${lines.join('\n')}\n%${end} 1 ${id} 1\n`;
+
+test('代替画面の復元は、見えている行の取得ではなく履歴の取得の完了で取得中を終える（二重反映しない）', async () => {
+  const { holder, pane } = loadHolderWithFakeControl();
+  pane.beginReplay();
+  const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
+  // 見えている行の取得が終わっても、まだ取得中（この間の出力は次の履歴の取得結果に含まれる）
+  holder.accept(block(1, ['S1', 'S2']));
+  assert.equal(pane.replay.phase, 'capturing');
+  holder.accept('%output %1 between\n');
+  assert.deepEqual([...pane.replay.outputs], []);
+  // 履歴の取得が終わったら、以後の出力だけを貯める
+  holder.accept(block(2, ['H0', 'S1', 'S2']));
+  assert.equal(pane.replay.phase, 'buffering');
+  holder.accept('%output %1 after\n');
+  assert.deepEqual([...pane.replay.outputs], ['after']);
+  holder.accept(block(3, ['1']));
+  const value = await result;
+  assert.equal(value.screen, 'S1\r\nS2');
+  assert.equal(value.history, 'H0\r\nS1\r\nS2');
+});
+
+test('見えている行の取得に失敗しても、履歴は失わず、取得中は履歴の取得で終える', async () => {
+  const { holder, pane } = loadHolderWithFakeControl();
+  pane.beginReplay();
+  const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
+  holder.accept(block(1, ['error'], 'error'));
+  assert.equal(pane.replay.phase, 'capturing');
+  holder.accept(block(2, ['H0', 'S1']));
+  assert.equal(pane.replay.phase, 'buffering');
+  holder.accept(block(3, ['1']));
+  const value = await result;
+  assert.equal(value.screen, undefined);
+  assert.equal(value.history, 'H0\r\nS1');
+});
+
+test('代替画面は、復元の取得を終えた時点の履歴の末尾から描く', () => {
+  const PaneAdapter = loadPaneAdapter();
+  const pane = new PaneAdapter({ queueKeys() {} }, '%1', 1, '@1');
+  const text = pane.buildAlternateScreenReplay('N1\r\nNEW1\r\nNEW2', 'OLD1\r\nOLD2');
+  assert.ok(text.includes('NEW1') && text.includes('NEW2'));
+  assert.ok(!text.includes('OLD'));
+  assert.ok(text.startsWith('N1\r\n'));
+});
+
 test('tmux 実物: 代替画面のペインは、画面の行だけを別に取得できる', async t => {
   const tmux = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'tmux')).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return true; } catch (_) { return false; } });
   if (!tmux) { t.skip('tmux is unavailable'); return; }

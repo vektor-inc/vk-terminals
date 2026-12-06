@@ -446,6 +446,64 @@ for (const oldFirst of [true, false]) {
   });
 }
 
+test('復元は、前の画面から残っていた大きさではなく、準備完了の大きさを使う（issue #691）', async () => {
+  const { handler, context, panes, captures, commands, beginRestore } = loadRestoreReadyHandler();
+  const firstWindow = { webContents: { id: 'first' } };
+  context.win = firstWindow;
+  beginRestore();
+  // 閉じた前の画面で届いた大きさが残っている
+  context.reportedPaneSizes.set('1', { cols: 200, rows: 50 });
+  const ready = handler({ sender: firstWindow.webContents }, readyAt(80, 24));
+  await flush();
+  assert.deepEqual(commands, ['resize-window -t @1 -x 80 -y 24']);
+  captures[0].done('h1');
+  await flush();
+  captures[1].done('h2');
+  await ready;
+  assert.deepEqual(panes['1'].finished, ['h1']);
+});
+
+test('復元は、準備完了のあとに今の画面から届いた大きさを優先する（issue #691）', async () => {
+  const { handler, context, captures, commands, beginRestore } = loadRestoreReadyHandler();
+  const firstWindow = { webContents: { id: 'first' } };
+  context.win = firstWindow;
+  beginRestore();
+  const ready = handler({ sender: firstWindow.webContents }, readyAt(80, 24));
+  await flush();
+  // 1 枚目の取得を待つ間に、2 枚目のペインの大きさが変わる
+  context.reportedPaneSizes.set('2', { cols: 100, rows: 30 });
+  captures[0].done('h1');
+  await flush();
+  captures[1].done('h2');
+  await ready;
+  assert.deepEqual(commands, ['resize-window -t @1 -x 80 -y 24', 'resize-window -t @2 -x 100 -y 30']);
+});
+
+test('terminal:resize は今のウィンドウから届いた大きさだけを覚え、閉じたら消す（issue #691）', () => {
+  const vm = require('node:vm');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const start = source.indexOf("ipcMain.on('terminal:resize',");
+  const body = source.slice(start, source.indexOf("ipcMain.on('terminal:kill',", start));
+  let handler;
+  const resized = [];
+  const reportedPaneSizes = new Map();
+  const current = { id: 'current' };
+  const context = {
+    ipcMain: { on: (_name, callback) => { handler = callback; } }, reportedPaneSizes, win: { webContents: current },
+    ptys: new Map([['1', { resize: (cols, rows) => resized.push([cols, rows]) }]]),
+    conditionalTerminalInput: { markChanged() {} }, silentWriteRefresher: { noteWrite() {} },
+  };
+  vm.runInNewContext(body, context);
+  handler({ sender: { id: 'closed' } }, '1', 150, 40);
+  assert.equal(reportedPaneSizes.size, 0);
+  handler({ sender: current }, '1', 100, 30);
+  assert.equal(JSON.stringify([...reportedPaneSizes]), JSON.stringify([['1', { cols: 100, rows: 30 }]]));
+  assert.equal(resized.length, 2);
+  const closed = source.slice(source.indexOf("win.on('closed', () => {"));
+  assert.ok(closed.indexOf('reportedPaneSizes.clear();') > closed.indexOf('win = null;'));
+  assert.ok(closed.indexOf('reportedPaneSizes.clear();') < closed.indexOf('releasePendingPaneRestores('));
+});
+
 test('作り直した画面がまだ復元を始めていなくても、古い画面の取得の結果は流さない', async () => {
   const { handler, context, panes, captures, commands, finishedOutput, beginRestore } = loadRestoreReadyHandler();
   const firstWindow = { webContents: { id: 'first' } };

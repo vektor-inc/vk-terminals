@@ -197,12 +197,42 @@ class PaneAdapter {
   }
   // replay を渡したときは、その復元が今も続いているときだけ進める（作り直した後の新しい復元に触れない）。
   endCapture(replay = this.replay) { if (this.replay && this.replay === replay) this.replay.phase = 'buffering'; }
-  finishReplay(history, modes) {
+  /**
+   * 代替画面（アプリが画面全体を描き替える表示）の復元用の文字列を組み立てる。
+   * 履歴の先頭には代替画面の裏にある通常画面の履歴が含まれるため、行数で分けて通常画面へ流し、
+   * 代替画面へは改行ではなく行位置を指定して描く（画面側の行数が tmux とずれても行が混ざらない）。
+   * 画面の行が取得できなかったときは、従来どおり代替画面へ切り替えてから履歴をそのまま流す。
+   *
+   * @param {string} history capture-pane -S - の結果（行は \r\n でつなぐ）
+   * @param {string|undefined} screen 代替画面の見えている行だけの取得結果
+   * @returns {string} 代替画面への切り替えを含む文字列
+   */
+  buildAlternateScreenReplay(history, screen) {
+    const alternate = '\x1b[?1049h';
+    if (typeof screen !== 'string' || screen === '') return alternate + history;
+    const historyLines = history.split('\r\n');
+    const screenLines = screen.split('\r\n');
+    // 履歴の末尾 screenLines.length 行が代替画面の行で、それより前が通常画面の履歴。
+    const normalLines = historyLines.slice(0, Math.max(0, historyLines.length - screenLines.length));
+    const normal = normalLines.length ? `${normalLines.join('\r\n')}\r\n` : '';
+    // 行末の折り返しを止め、幅いっぱいの行で次の行へ送られないようにする。
+    const painted = screenLines.map((line, index) => `\x1b[${index + 1};1H\x1b[0m${line}\x1b[0m`).join('');
+    return `${normal}\x1b[0m${alternate}\x1b[?7l${painted}\x1b[?7h`;
+  }
+  /**
+   * 取得した画面を、画面側（xterm.js）へ流して復元を終える。
+   * 代替画面のときは、履歴（通常画面の履歴＋代替画面の行）を分け、通常画面の履歴は通常画面へ、
+   * 代替画面の行は行位置を指定して描く。
+   *
+   * @param {string} history capture-pane -S - の結果
+   * @param {string} modes 入力モードなどを戻す制御シーケンス
+   * @param {string} [screen] 代替画面の見えている行だけの取得結果（取得できなかったときは未指定）
+   */
+  finishReplay(history, modes, screen) {
     if (!this.replay) return;
-    // 代替画面では先に切り替えないと、復元した画面が切替時に消える。
     const alternate = '\x1b[?1049h';
     if (modes.includes(alternate)) {
-      this.events.emit('data', alternate + history + modes.replace(alternate, ''));
+      this.events.emit('data', this.buildAlternateScreenReplay(history, screen) + modes.replace(alternate, ''));
     } else {
       this.events.emit('data', history + modes);
     }
@@ -397,7 +427,7 @@ class TmuxHolder {
     this.panes.set(identity.paneId, pane);
     return pane;
   }
-  capturePane(paneId) {
+  capturePane(paneId, { visibleOnly = false } = {}) {
     if (!this.active) return Promise.reject(new Error('tmux control client stopped'));
     if (!this.panes.has(paneId)) return Promise.reject(new Error('pane missing'));
     return new Promise((resolve, reject) => {
@@ -407,22 +437,25 @@ class TmuxHolder {
         request.reject(new Error('tmux capture timed out'));
         request.reject = null;
       }, 5000);
-      this.sendControl(['capture-pane', '-p', '-e', '-S', '-', '-t', paneId]);
+      // visibleOnly は履歴を含めず、今見えている画面の行だけを取る。
+      this.sendControl(visibleOnly ? ['capture-pane', '-p', '-e', '-t', paneId] : ['capture-pane', '-p', '-e', '-S', '-', '-t', paneId]);
       Object.assign(this.controlRequests[this.controlRequests.length - 1], request);
     });
   }
   capturePaneWithMode(paneId, modeFormat) {
     const history = this.capturePane(paneId);
     if (!this.active || !/^%\d+$/.test(paneId) || typeof modeFormat !== 'string' || !/^#\{[\w]+\}(?:[ #{}\w|])*$/u.test(modeFormat)) {
-      return history.then(value => ({ history: value, modeOutput: '' }));
+      return history.then(value => ({ history: value, screen: undefined, modeOutput: '' }));
     }
+    // 代替画面の復元用に、見えている行だけも取る。取れなくても復元は履歴だけで続ける。
+    const screen = this.capturePane(paneId, { visibleOnly: true }).catch(() => undefined);
     const mode = new Promise((resolve, reject) => {
       const request = { resolve, reject };
       request.timer = setTimeout(() => { request.reject(new Error('tmux mode timed out')); request.reject = null; }, 5000);
       this.controlRequests.push(request);
       this.control.stdin.write(`display-message -p -t ${paneId} "${modeFormat}"\n`);
     });
-    return Promise.all([history, mode.catch(() => '')]).then(([value, modeOutput]) => ({ history: value, modeOutput }));
+    return Promise.all([history, screen, mode.catch(() => '')]).then(([value, visible, modeOutput]) => ({ history: value, screen: visible, modeOutput }));
   }
   accept(chunk) {
     this.buffer += chunk;

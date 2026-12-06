@@ -308,7 +308,8 @@ test('履歴の取得待ちの途中でウィンドウを作り直しても、�
     ipcMain: { on: (_name, callback) => { handler = callback; } },
     ptys: new Map([['1', pane]]), tmuxHolder, win: firstWindow,
     outputReplay: { isHeld: () => false }, finishOutputReplay() {},
-    buildInputModeSequence: () => '', MODE_FORMAT: '', LOG_PREFIX: 'test', console: { warn() {} },
+    buildInputModeSequence: () => '', MODE_FORMAT: '',
+    resolveReplaySize: require('../utils/paneHolderRestore').resolveReplaySize, reportedPaneSizes: new Map(), LOG_PREFIX: 'test', console: { warn() {} },
     lastPaneLayout: null, saveHolderLayout() {},
   };
   vm.runInNewContext(source.slice(start, end), context);
@@ -375,7 +376,8 @@ function loadRestoreReadyHandler() {
     ptys: new Map(Object.entries(panes)), tmuxHolder, win: null,
     outputReplay,
     finishOutputReplay(id, _pane, ready) { held.delete(id); finishedOutput.push(`${id} ${ready.cols}x${ready.rows}`); },
-    buildInputModeSequence: () => '', MODE_FORMAT: '', LOG_PREFIX: 'test', console: { warn() {} },
+    buildInputModeSequence: () => '', MODE_FORMAT: '',
+    resolveReplaySize: require('../utils/paneHolderRestore').resolveReplaySize, reportedPaneSizes: new Map(), LOG_PREFIX: 'test', console: { warn() {} },
     lastPaneLayout: null, saveHolderLayout() {},
   };
   vm.runInNewContext(source.slice(start, end), context);

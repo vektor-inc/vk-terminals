@@ -22,4 +22,18 @@ function buildInputModeSequence(formatOutput) {
   ].join('');
 }
 
-module.exports = { MODE_FORMAT, buildInputModeSequence };
+/**
+ * 復元で tmux を合わせる行列数を決める。準備完了を送ったあとに画面の大きさが変わっていたら、
+ * 画面から届いた最新の大きさを使う（古い大きさへ戻すと、画面とペインの行列数がずれる）。
+ *
+ * @param {object} ready 画面が準備完了で送った { id, cols, rows }
+ * @param {object|undefined} reported terminal:resize で最後に届いた { cols, rows }
+ * @returns {{cols: number, rows: number}|null} 使える大きさ。無ければ null
+ */
+function resolveReplaySize(ready, reported) {
+  const usable = size => Number.isInteger(size?.cols) && Number.isInteger(size?.rows) && size.cols >= 2 && size.rows >= 2;
+  const chosen = usable(reported) ? reported : ready;
+  return usable(chosen) ? { cols: chosen.cols, rows: chosen.rows } : null;
+}
+
+module.exports = { MODE_FORMAT, buildInputModeSequence, resolveReplaySize };

@@ -247,8 +247,10 @@ class PaneAdapter {
     // 行末の折り返しを止め、幅いっぱいの行で次の行へ送られないようにする。
     // 描く行は、復元の取得を終えた時点の履歴の末尾から取る（行数だけ screen から借りる）。
     const paintedLines = historyLines.slice(normalLines.length);
-    const painted = paintedLines.map((line, index) => `\x1b[${index + 1};1H\x1b[0m${line}\x1b[0m`).join('');
-    return `${normal}\x1b[0m${alternate}\x1b[?7l${painted}\x1b[?7h`;
+    // tmux の capture-pane -e は色や装飾を行をまたいで持ち越して出す（行ごとにリセットしない）ため、
+    // 行の前後でリセットせず、行位置の指定だけを挟む。最後に1回だけ戻し、続く出力へ装飾を漏らさない。
+    const painted = paintedLines.map((line, index) => `\x1b[${index + 1};1H${line}`).join('');
+    return `${normal}${alternate}\x1b[?7l${painted}\x1b[0m\x1b[?7h`;
   }
   /**
    * 取得した画面を、画面側（xterm.js）へ流して復元を終える。

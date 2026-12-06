@@ -60,7 +60,46 @@ test('代替画面の復元でも、通常画面の履歴は通常画面へ戻�
   const screenRows = ['TOP', 'BOTTOM'];
   const history = ['normal-1', 'normal-2', ...screenRows].join('\r\n');
   const result = await replayIntoXterm({ cols: 40, rows: 2, history, screen: screenRows.join('\r\n'), modeOutput: '0 0 0 0 0 0 0 1 0 0 |VT10x' });
-  assert.ok(result.sent.startsWith('normal-1\r\nnormal-2\r\n\x1b[0m\x1b[?1049h'));
+  assert.ok(result.sent.startsWith('normal-1\r\nnormal-2\r\n\x1b[?1049h'));
+});
+
+// 画面側（xterm.js）の指定した位置のセルの色・装飾を返す。
+async function cellStyles(sent, cols, rows, positions) {
+  const { Terminal } = require('@xterm/xterm');
+  const term = new Terminal({ cols, rows, scrollback: 1000, allowProposedApi: true });
+  await new Promise(resolve => term.write(sent, resolve));
+  const buffer = term.buffer.active;
+  return positions.map(([row, col]) => {
+    const cell = buffer.getLine(row).getCell(col);
+    return { fg: cell.getFgColor(), fgMode: cell.getFgColorMode(), bg: cell.getBgColor(), bgMode: cell.getBgColorMode(), bold: cell.isBold() };
+  });
+}
+
+test('代替画面の復元で、行をまたぐ色・背景色・装飾が次の行へ保たれる', async () => {
+  // tmux の capture-pane -e は、赤字・背景色・太字を行をまたいで持ち越して出す（2行目は差分なし）
+  const screenRows = ['\x1b[31;44;1mRED1', 'RED2', '\x1b[0mPLAIN'];
+  const history = screenRows.join('\r\n');
+  const result = await replayIntoXterm({ cols: 40, rows: 3, history, screen: history, modeOutput: '0 0 0 0 0 0 0 1 0 0 |VT10x' });
+  const [row0, row1, row2] = await cellStyles(result.sent, 40, 3, [[0, 0], [1, 0], [2, 0]]);
+  assert.notEqual(row0.fgMode, 0);
+  assert.deepEqual(row1, row0);
+  assert.equal(row2.fgMode, 0);
+  assert.equal(row2.bgMode, 0);
+  assert.equal(row2.bold, 0);
+});
+
+test('通常画面の履歴の最後の装飾は、代替画面の先頭の行へ tmux と同じように引き継がれる', async () => {
+  // 通常画面の最終行で始まった赤字が、代替画面の先頭行（差分なし）でも続く。復元の末尾では漏らさない
+  const history = ['normal-1', '\x1b[31mnormal-2', 'TOP', '\x1b[0mBOTTOM'].join('\r\n');
+  const screen = ['TOP', '\x1b[0mBOTTOM'].join('\r\n');
+  const result = await replayIntoXterm({ cols: 40, rows: 2, history, screen, modeOutput: '0 0 0 0 0 0 0 1 0 0 |VT10x' });
+  const [top, bottom] = await cellStyles(result.sent, 40, 2, [[0, 0], [1, 0]]);
+  assert.equal(top.fg, 1);
+  assert.notEqual(top.fgMode, 0);
+  assert.equal(bottom.fgMode, 0);
+  // 復元の後に流れる出力は、既定の装飾から始まる
+  const [next] = await cellStyles(`${result.sent}\x1b[2;5Hq`, 40, 2, [[1, 4]]);
+  assert.equal(next.fgMode, 0);
 });
 
 test('代替画面でない復元は、従来どおり履歴をそのまま流す', async () => {
@@ -212,7 +251,7 @@ test('取得中に届いたリサイズは tmux へ送らず、取得が終わ�
   // 取得中は行数が変わらないので、通常画面の行は代替画面へ混ざらない
   const text = pane.buildAlternateScreenReplay(value.history, value.screen);
   assert.ok(text.startsWith('n1\r\n'));
-  assert.ok(text.includes('\x1b[1;1H\x1b[0mS1\x1b[0m') && text.includes('\x1b[5;1H\x1b[0mS5\x1b[0m'));
+  assert.ok(text.includes('\x1b[1;1HS1') && text.includes('\x1b[5;1HS5'));
   const resizes = holder.writes.filter(line => line.startsWith('resize-window'));
   assert.equal(resizes.length, 1);
   assert.match(resizes[0], /-x 90 -y 20/);

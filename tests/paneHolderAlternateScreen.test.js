@@ -118,7 +118,8 @@ test('代替画面の復元は、見えている行の取得ではなく履歴�
   assert.equal(pane.replay.phase, 'buffering');
   holder.accept('%output %1 after\n');
   assert.deepEqual([...pane.replay.outputs], ['after']);
-  holder.accept(block(3, ['1']));
+  holder.accept(block(3, ['2']));
+  holder.accept(block(4, ['1']));
   const value = await result;
   assert.equal(value.screen, 'S1\r\nS2');
   assert.equal(value.history, 'H0\r\nS1\r\nS2');
@@ -132,10 +133,105 @@ test('見えている行の取得に失敗しても、履歴は失わず、取�
   assert.equal(pane.replay.phase, 'capturing');
   holder.accept(block(2, ['H0', 'S1']));
   assert.equal(pane.replay.phase, 'buffering');
-  holder.accept(block(3, ['1']));
+  holder.accept(block(3, ['2']));
+  holder.accept(block(4, ['1']));
   const value = await result;
   assert.equal(value.screen, undefined);
   assert.equal(value.history, 'H0\r\nS1');
+});
+
+// 画面の取得 → 履歴の取得 → 高さの取得 → モードの取得、の順に4件の応答を返す。
+const answer = (holder, ids, { screen, history, height, historyEnd = 'end' }) => {
+  holder.accept(block(ids[0], screen));
+  if (history) holder.accept(block(ids[1], history, historyEnd));
+  holder.accept(block(ids[2], [String(height)]));
+  holder.accept(block(ids[3], ['0 0 0 1 0 1 1 1 0 4 |VT10x']));
+};
+
+test('履歴の取得が失敗したときは、取得済みの画面で復元し、履歴に含まれない出力も流し直す', async () => {
+  const { holder, pane } = loadHolderWithFakeControl();
+  const sent = [];
+  pane.onData(data => sent.push(data));
+  pane.beginReplay();
+  const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
+  holder.accept('%output %1 before\n');
+  holder.accept(block(1, ['S1', 'S2']));
+  holder.accept('%output %1 between\n');
+  holder.accept(block(2, ['error'], 'error'));
+  holder.accept(block(3, ['2']));
+  holder.accept(block(4, ['0 0 0 1 0 1 1 1 0 4 |VT10x']));
+  const value = await result;
+  assert.equal(value.history, 'S1\r\nS2');
+  pane.finishReplay(value.history, '\x1b[?1049h', value.screen);
+  const text = sent.join('');
+  assert.ok(text.includes('S1') && text.includes('S2'));
+  // 画面の取得より前の出力は画面に含まれるので流し直さない。取得後の出力は流し直す。
+  assert.ok(!text.includes('before'));
+  assert.ok(text.endsWith('between'));
+});
+
+test('履歴の取得がタイムアウトしたときも、取得済みの画面と取得中の出力で復元する', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { holder, pane } = loadHolderWithFakeControl();
+  const sent = [];
+  pane.onData(data => sent.push(data));
+  pane.beginReplay();
+  const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
+  holder.accept(block(1, ['S1', 'S2']));
+  holder.accept('%output %1 between\n');
+  t.mock.timers.tick(5000);
+  const value = await result;
+  assert.equal(value.history, 'S1\r\nS2');
+  pane.finishReplay(value.history, '', value.screen);
+  const text = sent.join('');
+  assert.ok(text.includes('S1') && text.endsWith('between'));
+});
+
+test('画面と履歴の両方が取れなかったときも、取得中の出力は捨てず流し直す', async () => {
+  const { holder, pane } = loadHolderWithFakeControl();
+  const sent = [];
+  pane.onData(data => sent.push(data));
+  pane.beginReplay();
+  const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
+  holder.accept('%output %1 lost\n');
+  holder.accept(block(1, ['error'], 'error'));
+  holder.accept(block(2, ['error'], 'error'));
+  holder.accept(block(3, ['2']));
+  holder.accept(block(4, ['']));
+  await assert.rejects(result);
+  pane.finishReplay('', '');
+  assert.equal(sent.join(''), 'lost');
+});
+
+test('画面の取得と履歴の取得のあいだに行数が変わったら、取り直して同じ行数で分ける', async () => {
+  const { holder, pane } = loadHolderWithFakeControl();
+  pane.beginReplay();
+  const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
+  // 1回目: 5行で画面を取ったあと6行になり、履歴は6行分の代替画面を含む
+  answer(holder, [1, 2, 3, 4], { screen: ['A', 'B', 'C', 'D', 'E'], history: ['n1', 'a', 'b', 'c', 'd', 'e', 'f'], height: 6 });
+  await new Promise(resolve => setImmediate(resolve));
+  holder.accept('%output %1 stale\n');
+  assert.equal(pane.replay.phase, 'capturing');
+  assert.deepEqual([...pane.replay.outputs], []);
+  // 2回目: 6行で揃う
+  answer(holder, [5, 6, 7, 8], { screen: ['a', 'b', 'c', 'd', 'e', 'f'], history: ['n1', 'a', 'b', 'c', 'd', 'e', 'f'], height: 6 });
+  const value = await result;
+  assert.equal(value.screen.split('\r\n').length, 6);
+  const text = (() => { pane.endCapture(); return pane.buildAlternateScreenReplay(value.history, value.screen); })();
+  assert.ok(text.startsWith('n1\r\n'));
+  assert.ok(text.includes('\x1b[1;1H\x1b[0ma\x1b[0m'));
+});
+
+test('行数が揃わないまま取り直しを使い切っても、直後に測った行数で分ける', async () => {
+  const { holder } = loadHolderWithFakeControl();
+  const result = holder.capturePaneWithMode('%1', '#{alternate_on}');
+  for (let round = 0; round < 3; round++) {
+    const base = round * 4;
+    answer(holder, [base + 1, base + 2, base + 3, base + 4], { screen: ['A', 'B', 'C', 'D', 'E'], history: ['n1', 'a', 'b', 'c', 'd', 'e', 'f'], height: 6 });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const value = await result;
+  assert.equal(value.screen.split('\r\n').length, 6);
 });
 
 test('代替画面は、復元の取得を終えた時点の履歴の末尾から描く', () => {

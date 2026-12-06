@@ -181,8 +181,13 @@ class PaneAdapter {
   onData(callback) { this.events.on('data', callback); return { dispose: () => this.events.off('data', callback) }; }
   onExit(callback) { this.events.on('exit', callback); return { dispose: () => this.events.off('exit', callback) }; }
   output(bytes) {
-    if (this.replay?.phase === 'capturing') return;
     const data = this.decoder.decode(bytes, { stream: true });
+    if (this.replay?.phase === 'capturing') {
+      // 取得中の出力は、取得結果に含まれれば捨てる。履歴の取得が失敗したときだけ、流し直すために残す。
+      this.replay.captured.push(data);
+      if (this.replay.captured.length > 10000) this.replay.captured.shift();
+      return;
+    }
     if (this.replay) {
       this.replay.outputs.push(data);
       if (this.replay.outputs.length > 10000) this.replay.outputs.shift();
@@ -193,10 +198,15 @@ class PaneAdapter {
     // 画面の準備前に履歴を流すと出力が失われるため、準備完了か描画放棄まで待つ。
     // 前の復元が終わらないうちに作り直した場合も、保留していた入力は捨てずに引き継ぐ（issue #649）。
     // 出力は新しい復元の履歴の採取に含まれるため引き継がない。
-    this.replay = { phase: 'capturing', outputs: [], inputs: this.replay?.inputs ?? [] };
+    this.replay = { phase: 'capturing', outputs: [], captured: [], inputs: this.replay?.inputs ?? [] };
   }
   // replay を渡したときは、その復元が今も続いているときだけ進める（作り直した後の新しい復元に触れない）。
-  endCapture(replay = this.replay) { if (this.replay && this.replay === replay) this.replay.phase = 'buffering'; }
+  endCapture(replay = this.replay) {
+    if (!this.replay || this.replay !== replay) return;
+    this.replay.phase = 'buffering';
+    // 履歴の取得に成功したので、取得中の出力は履歴に含まれている。
+    this.replay.captured = [];
+  }
   /**
    * 代替画面（アプリが画面全体を描き替える表示）の復元用の文字列を組み立てる。
    * 履歴の先頭には代替画面の裏にある通常画面の履歴が含まれるため、行数で分けて通常画面へ流し、
@@ -238,6 +248,8 @@ class PaneAdapter {
     } else {
       this.events.emit('data', history + modes);
     }
+    // 履歴を取得できなかったときに残っている、取得中の出力（取得済みの画面に含まれない分）も流し直す。
+    for (const data of this.replay.captured ?? []) this.events.emit('data', data);
     for (const data of this.replay.outputs) this.events.emit('data', data);
     const inputs = this.replay.inputs;
     this.replay = null;
@@ -445,22 +457,46 @@ class TmuxHolder {
       Object.assign(this.controlRequests[this.controlRequests.length - 1], request);
     });
   }
-  capturePaneWithMode(paneId, modeFormat) {
-    // 代替画面の復元用に、見えている行の行数を先に取る。取れなくても復元は履歴だけで続ける。
-    // 取得中の出力は取得結果に含まれるため捨てる。その終わりは最後の履歴の取得で迎える。
+  // 1行の結果を返す display-message を、応答の順序（controlRequests）を保って送る。
+  requestDisplay(paneId, format) {
+    return new Promise((resolve, reject) => {
+      const request = { resolve, reject };
+      request.timer = setTimeout(() => { request.reject(new Error('tmux display timed out')); request.reject = null; }, 5000);
+      this.controlRequests.push(request);
+      this.control.stdin.write(`display-message -p -t ${paneId} "${format}"\n`);
+    });
+  }
+  /**
+   * 履歴・見えている行・入力モードをまとめて取る。
+   * - 履歴の取得に失敗（またはタイムアウト）したときは、取得済みの画面を履歴の代わりにする。
+   *   両方失敗したときだけ reject する（取得中の出力はペイン側に残り、復元時に流し直される）。
+   * - 画面の取得と履歴の取得のあいだに行数が変わったら、取り直す。
+   *   取り直しを使い切ったときは、履歴の直後に測った行数で分ける。
+   */
+  async capturePaneWithMode(paneId, modeFormat) {
     const modeUsable = this.active && /^%\d+$/.test(paneId) && typeof modeFormat === 'string' && /^#\{[\w]+\}(?:[ #{}\w|])*$/u.test(modeFormat);
     if (!modeUsable) {
       return this.capturePane(paneId).then(value => ({ history: value, screen: undefined, modeOutput: '' }));
     }
-    const screen = this.capturePane(paneId, { visibleOnly: true, endsCapture: false }).catch(() => undefined);
-    const history = this.capturePane(paneId);
-    const mode = new Promise((resolve, reject) => {
-      const request = { resolve, reject };
-      request.timer = setTimeout(() => { request.reject(new Error('tmux mode timed out')); request.reject = null; }, 5000);
-      this.controlRequests.push(request);
-      this.control.stdin.write(`display-message -p -t ${paneId} "${modeFormat}"\n`);
-    });
-    return Promise.all([history, screen, mode.catch(() => '')]).then(([value, visible, modeOutput]) => ({ history: value, screen: visible, modeOutput }));
+    const attempts = 3;
+    for (let attempt = 1; ; attempt++) {
+      // 応答は送った順に返るので、画面 → 履歴 → 行数 → モードの順で送る。
+      // 画面の取得の終わりでは取得中を終えず、履歴の取得の完了でだけ終える。
+      const screenRequest = this.capturePane(paneId, { visibleOnly: true, endsCapture: false }).catch(() => undefined);
+      const historyRequest = this.capturePane(paneId).then(value => ({ value }), () => ({ value: undefined }));
+      const heightRequest = this.requestDisplay(paneId, '#{pane_height}').then(text => Number.parseInt(text, 10), () => NaN);
+      const modeRequest = this.requestDisplay(paneId, modeFormat).catch(() => '');
+      const [screen, { value: history }, height, modeOutput] = await Promise.all([screenRequest, historyRequest, heightRequest, modeRequest]);
+      if (history === undefined) {
+        if (screen === undefined) throw new Error('tmux capture failed');
+        return { history: screen, screen, modeOutput, historyFailed: true };
+      }
+      if (typeof screen !== 'string' || !(height >= 1) || screen.split('\r\n').length === height) return { history, screen, modeOutput };
+      if (attempt >= attempts) return { history, screen: Array(height).join('\r\n'), modeOutput };
+      // 取り直しの前に、前回の取得で貯めた出力を捨てて取得中へ戻す（次の履歴に含まれる）。
+      const replay = this.panes.get(paneId)?.replay;
+      if (replay) { replay.phase = 'capturing'; replay.outputs = []; replay.captured = []; }
+    }
   }
   accept(chunk) {
     this.buffer += chunk;
@@ -483,9 +519,14 @@ class TmuxHolder {
           if (request) this.controlRequests.shift();
           if (request) clearTimeout(request.timer);
           if (request?.paneId) {
-            if (request.endsCapture !== false) this.panes.get(request.paneId)?.endCapture(request.replay);
+            const pane = this.panes.get(request.paneId);
             if (ending[1] === 'error') request.reject?.(new Error('tmux capture failed'));
-            else request.resolve(Buffer.from(block.lines.join('\r\n'), 'latin1').toString('utf8'));
+            else {
+              if (request.endsCapture !== false) pane?.endCapture(request.replay);
+              // 見えている行の取得に成功したら、それまでの出力は取得結果に含まれる（以後の出力だけを残す）。
+              else if (pane?.replay && pane.replay === request.replay) pane.replay.captured = [];
+              request.resolve(Buffer.from(block.lines.join('\r\n'), 'latin1').toString('utf8'));
+            }
           } else if (request?.resolve) {
             if (ending[1] === 'error') request.reject?.(new Error('tmux control command failed'));
             else request.resolve(Buffer.from(block.lines.join('\r\n'), 'latin1').toString('utf8'));

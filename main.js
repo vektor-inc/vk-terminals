@@ -2857,7 +2857,7 @@ ipcMain.on('terminal:restore-ready', async (event, readyPanes) => {
     } catch (error) {
       console.warn(`${LOG_PREFIX} holder pane replay failed:`, error);
       if (isCurrentReplay()) {
-        pane.endCapture(pane.replay);
+        // 履歴も画面も取れなかったときも、取得中に届いた出力は捨てずに流し直す。
         pane.finishReplay('', '');
       }
     } finally { if (isCurrentReplay()) pane.pendingReplay = null; }

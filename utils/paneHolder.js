@@ -267,24 +267,25 @@ class PaneAdapter {
    * @returns {string} 例: '\x1b[1m\x1b[31m'
    */
   activeSgrAtEnd(text) {
-    let active = [];
+    // 追加順を保つ Map で持ち、指定ごとの全件走査をやめて処理時間を件数に比例させる。
+    const active = new Map();
     for (const match of text.matchAll(/\x1b\[([0-9;:]*)m/g)) {
       const tokens = match[1].split(';');
       for (let index = 0; index < tokens.length; index++) {
         const token = tokens[index];
-        if (token === '' || /^0+$/.test(token)) { active = []; continue; }
+        if (token === '' || /^0+$/.test(token)) { active.clear(); continue; }
         let entry = token;
         if (/^(38|48|58)$/.test(token)) {
           const length = tokens[index + 1] === '5' ? 3 : tokens[index + 1] === '2' ? 5 : 1;
           entry = tokens.slice(index, index + length).join(';');
           index += length - 1;
         }
-        active = active.filter(item => item !== entry);
-        active.push(entry);
+        active.delete(entry);
+        active.set(entry, entry);
       }
     }
     // xterm.js は1つの SGR から読む値が32個までのため、指定ごとに別の SGR にして出す。
-    return active.map(entry => `\x1b[${entry}m`).join('');
+    return Array.from(active.values(), entry => `\x1b[${entry}m`).join('');
   }
   /**
    * 取得した画面を、画面側（xterm.js）へ流して復元を終える。

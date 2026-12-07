@@ -397,3 +397,21 @@ test('tmux 実物: 代替画面のペインは、画面の行だけを別に取�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('異なる RGB 指定が大量にある履歴でも、復元の組み立てが短い時間で終わる（A9）', () => {
+  const PaneAdapter = loadPaneAdapter();
+  const pane = new PaneAdapter({ queueKeys() {} }, '%1', 1, '@1');
+  const lines = [];
+  let n = 0;
+  for (let row = 0; row < 10000; row++) {
+    let line = '';
+    for (let k = 0; k < 4; k++, n++) line += `\x1b[38;2;${n % 256};${Math.floor(n / 256) % 256};${Math.floor(n / 65536)}mx`;
+    lines.push(line);
+  }
+  const history = [...lines, 'TOP', 'BOTTOM'].join('\r\n');
+  const started = Date.now();
+  const text = pane.buildAlternateScreenReplay(history, 'TOP\r\nBOTTOM');
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 1000, `elapsed ${elapsed}ms`);
+  assert.ok(text.includes('\x1b[?1049h'));
+});

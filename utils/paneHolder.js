@@ -172,7 +172,26 @@ class PaneAdapter {
     // 制御クライアントへの入力は順序を保ち、長い入力も main を止めずに送る。
     for (let i = 0; i < keys.length; i += 128) this.holder.queueKeys(['send-keys', '-t', this.paneId, '-H', ...keys.slice(i, i + 128)]);
   }
-  resize(cols, rows) { if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1) throw new Error('invalid pane size'); if (!this.exited) this.holder.sendControl(['resize-window', '-t', this.windowId, '-x', String(cols), '-y', String(rows)]); }
+  resize(cols, rows) {
+    if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1) throw new Error('invalid pane size');
+    if (this.exited) return;
+    // 復元の取得中は tmux の大きさを変えない（画面・履歴・モードを同じ大きさの時点で揃えるため）。最後の大きさだけ覚える。
+    if (this.replay?.resizeHeld) { this.pendingSize = { cols, rows }; return; }
+    this.holder.sendControl(['resize-window', '-t', this.windowId, '-x', String(cols), '-y', String(rows)]);
+  }
+  // 取得の間だけリサイズを保留する。保留は、その取得が始めた復元に付ける（復元が替われば自然に消える）。
+  holdResize(replay) { if (replay && this.replay === replay) replay.resizeHeld = true; }
+  // 取得が終わったら（成功・失敗とも）保留した大きさを1回だけ反映する。作り直された復元には触れない。
+  releaseResize(replay) {
+    if (!replay || this.replay !== replay) return;
+    replay.resizeHeld = false;
+    this.flushResize();
+  }
+  flushResize() {
+    const size = this.pendingSize;
+    this.pendingSize = null;
+    if (size && !this.exited) this.resize(size.cols, size.rows);
+  }
   kill() {
     if (this.exited) return;
     this.holder.sendControl(['kill-pane', '-t', this.paneId]);
@@ -181,8 +200,13 @@ class PaneAdapter {
   onData(callback) { this.events.on('data', callback); return { dispose: () => this.events.off('data', callback) }; }
   onExit(callback) { this.events.on('exit', callback); return { dispose: () => this.events.off('exit', callback) }; }
   output(bytes) {
-    if (this.replay?.phase === 'capturing') return;
     const data = this.decoder.decode(bytes, { stream: true });
+    if (this.replay?.phase === 'capturing') {
+      // 取得中の出力は、取得結果に含まれれば捨てる。履歴の取得が失敗したときだけ、流し直すために残す。
+      this.replay.captured.push(data);
+      if (this.replay.captured.length > 10000) this.replay.captured.shift();
+      return;
+    }
     if (this.replay) {
       this.replay.outputs.push(data);
       if (this.replay.outputs.length > 10000) this.replay.outputs.shift();
@@ -193,22 +217,99 @@ class PaneAdapter {
     // 画面の準備前に履歴を流すと出力が失われるため、準備完了か描画放棄まで待つ。
     // 前の復元が終わらないうちに作り直した場合も、保留していた入力は捨てずに引き継ぐ（issue #649）。
     // 出力は新しい復元の履歴の採取に含まれるため引き継がない。
-    this.replay = { phase: 'capturing', outputs: [], inputs: this.replay?.inputs ?? [] };
+    this.replay = { phase: 'capturing', outputs: [], captured: [], inputs: this.replay?.inputs ?? [] };
   }
   // replay を渡したときは、その復元が今も続いているときだけ進める（作り直した後の新しい復元に触れない）。
-  endCapture(replay = this.replay) { if (this.replay && this.replay === replay) this.replay.phase = 'buffering'; }
-  finishReplay(history, modes) {
+  endCapture(replay = this.replay) {
+    if (!this.replay || this.replay !== replay) return;
+    this.replay.phase = 'buffering';
+    // 履歴の取得に成功したので、取得中の出力は履歴に含まれている。
+    this.replay.captured = [];
+  }
+  /**
+   * 代替画面（アプリが画面全体を描き替える表示）の復元用の文字列を組み立てる。
+   * 履歴の先頭には代替画面の裏にある通常画面の履歴が含まれるため、行数で分けて通常画面へ流し、
+   * 代替画面へは改行ではなく行位置を指定して描く（画面側の行数が tmux とずれても行が混ざらない）。
+   * 画面の行が取得できなかったときは、従来どおり代替画面へ切り替えてから履歴をそのまま流す。
+   *
+   * @param {string} history capture-pane -S - の結果（行は \r\n でつなぐ）
+   * @param {string|undefined} screen 代替画面の見えている行だけの取得結果（行数の目安にだけ使う）
+   * @returns {string} 代替画面への切り替えを含む文字列
+   */
+  buildAlternateScreenReplay(history, screen) {
+    const alternate = '\x1b[?1049h';
+    if (typeof screen !== 'string' || screen === '') return alternate + history;
+    const historyLines = history.split('\r\n');
+    const screenLines = screen.split('\r\n');
+    // 履歴の末尾 screenLines.length 行が代替画面の行で、それより前が通常画面の履歴。
+    const normalLines = historyLines.slice(0, Math.max(0, historyLines.length - screenLines.length));
+    const normal = normalLines.length ? `${normalLines.join('\r\n')}\r\n` : '';
+    // 行末の折り返しを止め、幅いっぱいの行で次の行へ送られないようにする。
+    // 描く行は、復元の取得を終えた時点の履歴の末尾から取る（行数だけ screen から借りる）。
+    const paintedLines = historyLines.slice(normalLines.length);
+    // tmux の capture-pane -e は色や装飾を行をまたいで持ち越して出す（行ごとにリセットしない）ため、
+    // 行の前後でリセットせず、行位置の指定だけを挟む。最後に1回だけ戻し、続く出力へ装飾を漏らさない。
+    const painted = paintedLines.map((line, index) => `\x1b[${index + 1};1H${line}`).join('');
+    // xterm は 1049h の時点のペン（次に書く文字の装飾）を保存し、代替画面を抜けると復元する。
+    // 通常画面の履歴の末尾の装飾（赤など）が残ったまま切り替えると、抜けた後の通常画面へ漏れるため、
+    // 切り替える前にリセットする。ただし代替画面の先頭の行は capture-pane -e の持ち越しで
+    // 通常画面の末尾の装飾を前提にしているため、切り替えた後でその装飾をかけ直す。
+    // （tmux 側で続いている装飾は取得できないため、末尾のリセットでは消える。）
+    const carried = this.activeSgrAtEnd(normal);
+    return `${normal}\x1b[0m${alternate}${carried}\x1b[?7l${painted}\x1b[0m\x1b[?7h`;
+  }
+  /**
+   * 文字列の末尾で有効な装飾（SGR）を、かけ直せる SGR の並び（指定ごとに別の SGR）として返す。何も有効でなければ空文字。
+   * 最後のリセット（0 や空）より後の指定を順に並べる。38/48/58 の 5;n・2;r;g;b は1つの指定として扱い、
+   * その中の 0 をリセットと誤認しない。同じ指定が繰り返されたときは最後の1つだけ残す。
+   *
+   * @param {string} text 制御シーケンスを含む文字列
+   * @returns {string} 例: '\x1b[1m\x1b[31m'
+   */
+  activeSgrAtEnd(text) {
+    // 追加順を保つ Map で持ち、指定ごとの全件走査をやめて処理時間を件数に比例させる。
+    const active = new Map();
+    for (const match of text.matchAll(/\x1b\[([0-9;:]*)m/g)) {
+      const tokens = match[1].split(';');
+      for (let index = 0; index < tokens.length; index++) {
+        const token = tokens[index];
+        if (token === '' || /^0+$/.test(token)) { active.clear(); continue; }
+        let entry = token;
+        if (/^(38|48|58)$/.test(token)) {
+          const length = tokens[index + 1] === '5' ? 3 : tokens[index + 1] === '2' ? 5 : 1;
+          entry = tokens.slice(index, index + length).join(';');
+          index += length - 1;
+        }
+        active.delete(entry);
+        active.set(entry, entry);
+      }
+    }
+    // xterm.js は1つの SGR から読む値が32個までのため、指定ごとに別の SGR にして出す。
+    return Array.from(active.values(), entry => `\x1b[${entry}m`).join('');
+  }
+  /**
+   * 取得した画面を、画面側（xterm.js）へ流して復元を終える。
+   * 代替画面のときは、履歴（通常画面の履歴＋代替画面の行）を分け、通常画面の履歴は通常画面へ、
+   * 代替画面の行は行位置を指定して描く。
+   *
+   * @param {string} history capture-pane -S - の結果
+   * @param {string} modes 入力モードなどを戻す制御シーケンス
+   * @param {string} [screen] 代替画面の見えている行だけの取得結果（取得できなかったときは未指定）
+   */
+  finishReplay(history, modes, screen) {
     if (!this.replay) return;
-    // 代替画面では先に切り替えないと、復元した画面が切替時に消える。
     const alternate = '\x1b[?1049h';
     if (modes.includes(alternate)) {
-      this.events.emit('data', alternate + history + modes.replace(alternate, ''));
+      this.events.emit('data', this.buildAlternateScreenReplay(history, screen) + modes.replace(alternate, ''));
     } else {
       this.events.emit('data', history + modes);
     }
+    // 履歴を取得できなかったときに残っている、取得中の出力（取得済みの画面に含まれない分）も流し直す。
+    for (const data of this.replay.captured ?? []) this.events.emit('data', data);
     for (const data of this.replay.outputs) this.events.emit('data', data);
     const inputs = this.replay.inputs;
     this.replay = null;
+    this.flushResize();
     for (const data of inputs) this.write(data);
   }
   exit() {
@@ -397,32 +498,62 @@ class TmuxHolder {
     this.panes.set(identity.paneId, pane);
     return pane;
   }
-  capturePane(paneId) {
+  // endsCapture が false の取得は、完了しても復元の「取得中」を終えない（続く取得の完了で終える）。
+  capturePane(paneId, { visibleOnly = false, endsCapture = true } = {}) {
     if (!this.active) return Promise.reject(new Error('tmux control client stopped'));
     if (!this.panes.has(paneId)) return Promise.reject(new Error('pane missing'));
     return new Promise((resolve, reject) => {
       // 取得を始めた時点の復元だけを、取得の完了（%end）で次の段階へ進める（issue #649）。
-      const request = { paneId, replay: this.panes.get(paneId).replay ?? null, resolve, reject, lines: [] };
+      const request = { paneId, replay: this.panes.get(paneId).replay ?? null, endsCapture, resolve, reject, lines: [] };
       request.timer = setTimeout(() => {
         request.reject(new Error('tmux capture timed out'));
         request.reject = null;
       }, 5000);
-      this.sendControl(['capture-pane', '-p', '-e', '-S', '-', '-t', paneId]);
+      // visibleOnly は履歴を含めず、今見えている画面の行だけを取る。
+      this.sendControl(visibleOnly ? ['capture-pane', '-p', '-e', '-t', paneId] : ['capture-pane', '-p', '-e', '-S', '-', '-t', paneId]);
       Object.assign(this.controlRequests[this.controlRequests.length - 1], request);
     });
   }
-  capturePaneWithMode(paneId, modeFormat) {
-    const history = this.capturePane(paneId);
-    if (!this.active || !/^%\d+$/.test(paneId) || typeof modeFormat !== 'string' || !/^#\{[\w]+\}(?:[ #{}\w|])*$/u.test(modeFormat)) {
-      return history.then(value => ({ history: value, modeOutput: '' }));
-    }
-    const mode = new Promise((resolve, reject) => {
+  // 1行の結果を返す display-message を、応答の順序（controlRequests）を保って送る。
+  requestDisplay(paneId, format) {
+    return new Promise((resolve, reject) => {
       const request = { resolve, reject };
-      request.timer = setTimeout(() => { request.reject(new Error('tmux mode timed out')); request.reject = null; }, 5000);
+      request.timer = setTimeout(() => { request.reject(new Error('tmux display timed out')); request.reject = null; }, 5000);
       this.controlRequests.push(request);
-      this.control.stdin.write(`display-message -p -t ${paneId} "${modeFormat}"\n`);
+      this.control.stdin.write(`display-message -p -t ${paneId} "${format}"\n`);
     });
-    return Promise.all([history, mode.catch(() => '')]).then(([value, modeOutput]) => ({ history: value, modeOutput }));
+  }
+  /**
+   * 履歴・見えている行・入力モードをまとめて取る。
+   * - 取得の間は、そのペインのリサイズを tmux へ送らず保留する（取得が終わったら最後の大きさを1回だけ反映）。
+   *   tmux の大きさを変えるのはこのアプリの要求だけなので、画面・履歴・モードは同じ大きさの時点のものになる。
+   * - 履歴の取得に失敗（またはタイムアウト）したときは、取得済みの画面を履歴の代わりにする。
+   *   両方失敗したときだけ reject する（取得中の出力はペイン側に残り、復元時に流し直される）。
+   * - 取得を始めた復元（replay）だけを触る。取得の途中で復元が作り直されたら、新しい復元には何もしない。
+   */
+  async capturePaneWithMode(paneId, modeFormat) {
+    const modeUsable = this.active && /^%\d+$/.test(paneId) && typeof modeFormat === 'string' && /^#\{[\w]+\}(?:[ #{}\w|])*$/u.test(modeFormat);
+    if (!modeUsable) {
+      return this.capturePane(paneId).then(value => ({ history: value, screen: undefined, modeOutput: '' }));
+    }
+    const pane = this.panes.get(paneId);
+    const replay = pane?.replay ?? null;
+    pane?.holdResize(replay);
+    try {
+      // 応答は送った順に返るので、画面 → 履歴 → モードの順で送る。
+      // 画面の取得の終わりでは取得中を終えず、履歴の取得の完了でだけ終える。
+      const screenRequest = this.capturePane(paneId, { visibleOnly: true, endsCapture: false }).catch(() => undefined);
+      const historyRequest = this.capturePane(paneId).then(value => ({ value }), () => ({ value: undefined }));
+      const modeRequest = this.requestDisplay(paneId, modeFormat).catch(() => '');
+      const [screen, { value: history }, modeOutput] = await Promise.all([screenRequest, historyRequest, modeRequest]);
+      if (history === undefined) {
+        if (screen === undefined) throw new Error('tmux capture failed');
+        return { history: screen, screen, modeOutput, historyFailed: true };
+      }
+      return { history, screen, modeOutput };
+    } finally {
+      pane?.releaseResize(replay);
+    }
   }
   accept(chunk) {
     this.buffer += chunk;
@@ -445,9 +576,14 @@ class TmuxHolder {
           if (request) this.controlRequests.shift();
           if (request) clearTimeout(request.timer);
           if (request?.paneId) {
-            this.panes.get(request.paneId)?.endCapture(request.replay);
+            const pane = this.panes.get(request.paneId);
             if (ending[1] === 'error') request.reject?.(new Error('tmux capture failed'));
-            else request.resolve(Buffer.from(block.lines.join('\r\n'), 'latin1').toString('utf8'));
+            else {
+              if (request.endsCapture !== false) pane?.endCapture(request.replay);
+              // 見えている行の取得に成功したら、それまでの出力は取得結果に含まれる（以後の出力だけを残す）。
+              else if (pane?.replay && pane.replay === request.replay) pane.replay.captured = [];
+              request.resolve(Buffer.from(block.lines.join('\r\n'), 'latin1').toString('utf8'));
+            }
           } else if (request?.resolve) {
             if (ending[1] === 'error') request.reject?.(new Error('tmux control command failed'));
             else request.resolve(Buffer.from(block.lines.join('\r\n'), 'latin1').toString('utf8'));

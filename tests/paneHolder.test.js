@@ -176,7 +176,7 @@ test('作り直す前の履歴取得が終わっても、新しい復元の取�
   assert.equal(pane.replay.phase, 'buffering');
   // 取得の要求は、始めた時点の復元を覚える
   assert.match(source, /const request = \{ paneId, replay: this\.panes\.get\(paneId\)\.replay \?\? null,/);
-  assert.match(source, /this\.panes\.get\(request\.paneId\)\?\.endCapture\(request\.replay\)/);
+  assert.match(source, /pane\?\.endCapture\(request\.replay\)/);
   assert.deepEqual(output, []);
 });
 

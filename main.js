@@ -173,7 +173,7 @@ const { resolveInitialPaneLaunch } = require('./utils/initialPaneLaunch');
 const { buildPtyEnv } = require('./utils/ptyEnv');
 const { TmuxHolder, metadataPath, readPaneMetadata, writePaneMetadata, touchPaneMetadata } = require('./utils/paneHolder');
 const { missingSavedPaneCount, chooseUntrackedPaneIdentity, resolveHolderPaneAgent } = require('./utils/paneHolderRestorePlan');
-const { MODE_FORMAT, buildInputModeSequence } = require('./utils/paneHolderRestore');
+const { MODE_FORMAT, buildInputModeSequence, resolveReplaySize } = require('./utils/paneHolderRestore');
 const { bindToHolderPane, processStartTime, restoreHolderConnection, revokeDirectory, revokeStaleHolderDirectories } = require('./utils/holderBackgroundWork');
 const { writePrivateJson } = require('./utils/privateFile');
 // ログインシェルの PATH を本体・ペインへ反映する（issue #454）。
@@ -1907,6 +1907,7 @@ function createWindow() {
     if (internalBrowser === createdBrowser) internalBrowser = null;
     if (win !== createdWindow) return;
     win = null;
+    reportedPaneSizes.clear();
     // 作業ペインは止めずに残す。次に作るウィンドウの画面は、起動時の復元の代わりに生きているペインへつなぎ直す。
     reattachLivePanes = true;
     // 画面の準備完了を待っている復元は、もう届かない準備完了を待たずにここで終える。
@@ -2717,7 +2718,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
     ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
-    reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id);
+    reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id); reportedPaneSizes.delete(id);
     launchInputQuiet.delete(id); userInputRevisions.delete(id);
     const responder = restartTrustResponders.get(id);
     if (responder) responder.dispose();
@@ -2822,6 +2823,11 @@ ipcMain.on('terminal:restore-ready', async (event, readyPanes) => {
   // 履歴の取得を待つ間にウィンドウを閉じたら、この画面から始めた処理は以後どのペインにも触れない。
   // 閉じた時点で復元待ちはウィンドウの closed で終えてあり、作り直した画面の復元はその画面の準備完了が進める。
   const ownsScreen = () => event.sender === win?.webContents;
+  // 準備完了が届けた大きさがこの画面の最新なので、それより前に届いた大きさは捨てる。
+  // 以後に今の画面から届いた大きさだけが、準備完了の大きさより優先される（issue #691）。
+  for (const ready of Array.isArray(readyPanes) ? readyPanes : []) {
+    reportedPaneSizes.delete(String(typeof ready === 'object' && ready !== null ? ready.id : ready));
+  }
   for (const ready of Array.isArray(readyPanes) ? readyPanes : []) {
     // 前のペインの取得を待つ間に作り直していたら、残りのペインは新しい画面の分として扱わない。
     if (!ownsScreen()) return;
@@ -2836,20 +2842,22 @@ ipcMain.on('terminal:restore-ready', async (event, readyPanes) => {
     const replayToken = pane.pendingReplay;
     const isCurrentReplay = () => ownsScreen() && pane.pendingReplay === replayToken;
     try {
-      if (Number.isInteger(ready.cols) && Number.isInteger(ready.rows) && ready.cols >= 2 && ready.rows >= 2) {
+      // 他のペインの取得を待つ間に画面の大きさが変わっていたら、準備完了の古い大きさではなく最新の大きさに合わせる（issue #691）。
+      const size = resolveReplaySize(ready, reportedPaneSizes.get(String(id)));
+      if (size) {
         // 履歴とカーソルは画面側と同じ行列数になってから採取する。
-        tmuxHolder.command(['resize-window', '-t', pane.windowId, '-x', String(ready.cols), '-y', String(ready.rows)]);
+        tmuxHolder.command(['resize-window', '-t', pane.windowId, '-x', String(size.cols), '-y', String(size.rows)]);
       }
-      const { history, modeOutput } = await tmuxHolder.capturePaneWithMode(pane.paneId, MODE_FORMAT);
+      const { history, screen, modeOutput } = await tmuxHolder.capturePaneWithMode(pane.paneId, MODE_FORMAT);
       if (!isCurrentReplay()) continue;
       let modes = '';
       try { modes = buildInputModeSequence(modeOutput); }
       catch (error) { console.warn(`${LOG_PREFIX} holder mode restore failed:`, error); }
-      pane.finishReplay(history, modes);
+      pane.finishReplay(history, modes, screen);
     } catch (error) {
       console.warn(`${LOG_PREFIX} holder pane replay failed:`, error);
       if (isCurrentReplay()) {
-        pane.endCapture(pane.replay);
+        // 履歴も画面も取れなかったときも、取得中に届いた出力は捨てずに流し直す。
         pane.finishReplay('', '');
       }
     } finally { if (isCurrentReplay()) pane.pendingReplay = null; }
@@ -3569,9 +3577,14 @@ ipcMain.handle('terminal:format-dropped-paths', (_event, id, paths) => (
   buildFileDropText(paths, ptyShellExecutables.get(id))
 ));
 
+// 準備完了のあとに今の画面から届いたペインごとの行列数。復元の取得を待つ間の大きさの変化を拾うために覚える（issue #691）。
+// 準備完了の処理の入口とウィンドウの closed で消し、前の画面の大きさは使わない。
+const reportedPaneSizes = new Map();
 ipcMain.on('terminal:resize', (event, id, cols, rows) => {
   const p = ptys.get(id);
   if (p) {
+    // 閉じた画面など、今のウィンドウ以外から届いた大きさは復元に使わない。
+    if (event.sender === win?.webContents) reportedPaneSizes.set(id, { cols, rows });
     // 折り返し位置が変わるため、以前の画面識別値では Enter を許可しない。
     conditionalTerminalInput.markChanged(id);
     silentWriteRefresher.noteWrite(id);
@@ -3588,6 +3601,7 @@ ipcMain.on('terminal:kill', (event, id) => {
     silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id);
     restartAgentOperations.delete(id);
+    reportedPaneSizes.delete(id);
     launchInputQuiet.delete(id); userInputRevisions.delete(id);
     // ptyProcess.onExit 側でも同じ後始末をするが、ここで管理している Map と食い違わない
     // よう、削除する Map を揃えておく（安藤の指摘・LOW-F）。

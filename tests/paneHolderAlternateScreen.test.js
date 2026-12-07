@@ -143,8 +143,31 @@ test('38;5;0 や 48;2;0;0;0 の 0 をリセットと誤認しない', () => {
 });
 
 test('複数の装飾が積み重なっているときは、すべてかけ直す', () => {
-  assert.equal(splitAtAlternate(['\x1b[1mnormal-1', '\x1b[31mnormal-2']).after, '\x1b[1;31m');
-  assert.equal(splitAtAlternate(['\x1b[0;1;4;38;5;196;44mnormal-1']).after, '\x1b[1;4;38;5;196;44m');
+  assert.equal(splitAtAlternate(['\x1b[1mnormal-1', '\x1b[31mnormal-2']).after, '\x1b[1m\x1b[31m');
+  assert.equal(splitAtAlternate(['\x1b[0;1;4;38;5;196;44mnormal-1']).after, '\x1b[1m\x1b[4m\x1b[38;5;196m\x1b[44m');
+});
+
+// 復元した代替画面の先頭のセルの装飾が、元の文字列（通常画面の履歴＋代替画面の行）をそのまま描いた結果と同じか確かめる（A8）。
+async function assertCarriedLikeOriginal(prefix, label) {
+  const history = ['normal-1', `${prefix}normal-2`, 'TOP', 'BOTTOM'].join('\r\n');
+  const PaneAdapter = loadPaneAdapter();
+  const pane = new PaneAdapter({ queueKeys() {} }, '%1', 1, '@1');
+  const sent = pane.buildAlternateScreenReplay(history, 'TOP\r\nBOTTOM');
+  const [restored] = await cellStyles(sent, 40, 2, [[0, 0]]);
+  // 元の文字列: 通常画面で装飾を指定し、そのまま「TOP」を書いたときの先頭のセル
+  const [original] = await cellStyles(`${prefix}TOP`, 40, 2, [[0, 0]]);
+  assert.deepEqual(restored, original, label);
+  return restored;
+}
+
+test('上書きされた色が積み重なっても、代替画面の先頭の行の装飾が欠けない（A8）', async () => {
+  const indexed = Array.from({ length: 11 }, (_, i) => `\x1b[38;5;${i + 1}m`).join('');
+  assert.equal((await assertCarriedLikeOriginal(indexed, '256色')).fg, 11);
+  const rgb = Array.from({ length: 7 }, (_, i) => `\x1b[38;2;${i + 10};20;30m`).join('');
+  assert.notEqual((await assertCarriedLikeOriginal(rgb, 'RGB')).fgMode, 0);
+  // 積み重なったあとの個別の解除も効く
+  assert.equal((await assertCarriedLikeOriginal(`${indexed}\x1b[1m\x1b[39m`, '39')).fgMode, 0);
+  assert.equal((await assertCarriedLikeOriginal(`${rgb}\x1b[1;44m\x1b[22m`, '22')).bold, 0);
 });
 
 test('代替画面でない復元は、従来どおり履歴をそのまま流す', async () => {

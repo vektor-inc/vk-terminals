@@ -259,12 +259,12 @@ class PaneAdapter {
     return `${normal}\x1b[0m${alternate}${carried}\x1b[?7l${painted}\x1b[0m\x1b[?7h`;
   }
   /**
-   * 文字列の末尾で有効な装飾（SGR）を、かけ直せる SGR の文字列として返す。何も有効でなければ空文字。
+   * 文字列の末尾で有効な装飾（SGR）を、かけ直せる SGR の並び（指定ごとに別の SGR）として返す。何も有効でなければ空文字。
    * 最後のリセット（0 や空）より後の指定を順に並べる。38/48/58 の 5;n・2;r;g;b は1つの指定として扱い、
    * その中の 0 をリセットと誤認しない。同じ指定が繰り返されたときは最後の1つだけ残す。
    *
    * @param {string} text 制御シーケンスを含む文字列
-   * @returns {string} 例: '\x1b[1;31m'
+   * @returns {string} 例: '\x1b[1m\x1b[31m'
    */
   activeSgrAtEnd(text) {
     let active = [];
@@ -283,7 +283,8 @@ class PaneAdapter {
         active.push(entry);
       }
     }
-    return active.length ? `\x1b[${active.join(';')}m` : '';
+    // xterm.js は1つの SGR から読む値が32個までのため、指定ごとに別の SGR にして出す。
+    return active.map(entry => `\x1b[${entry}m`).join('');
   }
   /**
    * 取得した画面を、画面側（xterm.js）へ流して復元を終える。

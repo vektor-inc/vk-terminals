@@ -250,7 +250,40 @@ class PaneAdapter {
     // tmux の capture-pane -e は色や装飾を行をまたいで持ち越して出す（行ごとにリセットしない）ため、
     // 行の前後でリセットせず、行位置の指定だけを挟む。最後に1回だけ戻し、続く出力へ装飾を漏らさない。
     const painted = paintedLines.map((line, index) => `\x1b[${index + 1};1H${line}`).join('');
-    return `${normal}${alternate}\x1b[?7l${painted}\x1b[0m\x1b[?7h`;
+    // xterm は 1049h の時点のペン（次に書く文字の装飾）を保存し、代替画面を抜けると復元する。
+    // 通常画面の履歴の末尾の装飾（赤など）が残ったまま切り替えると、抜けた後の通常画面へ漏れるため、
+    // 切り替える前にリセットする。ただし代替画面の先頭の行は capture-pane -e の持ち越しで
+    // 通常画面の末尾の装飾を前提にしているため、切り替えた後でその装飾をかけ直す。
+    // （tmux 側で続いている装飾は取得できないため、末尾のリセットでは消える。）
+    const carried = this.activeSgrAtEnd(normal);
+    return `${normal}\x1b[0m${alternate}${carried}\x1b[?7l${painted}\x1b[0m\x1b[?7h`;
+  }
+  /**
+   * 文字列の末尾で有効な装飾（SGR）を、かけ直せる SGR の文字列として返す。何も有効でなければ空文字。
+   * 最後のリセット（0 や空）より後の指定を順に並べる。38/48/58 の 5;n・2;r;g;b は1つの指定として扱い、
+   * その中の 0 をリセットと誤認しない。同じ指定が繰り返されたときは最後の1つだけ残す。
+   *
+   * @param {string} text 制御シーケンスを含む文字列
+   * @returns {string} 例: '\x1b[1;31m'
+   */
+  activeSgrAtEnd(text) {
+    let active = [];
+    for (const match of text.matchAll(/\x1b\[([0-9;:]*)m/g)) {
+      const tokens = match[1].split(';');
+      for (let index = 0; index < tokens.length; index++) {
+        const token = tokens[index];
+        if (token === '' || /^0+$/.test(token)) { active = []; continue; }
+        let entry = token;
+        if (/^(38|48|58)$/.test(token)) {
+          const length = tokens[index + 1] === '5' ? 3 : tokens[index + 1] === '2' ? 5 : 1;
+          entry = tokens.slice(index, index + length).join(';');
+          index += length - 1;
+        }
+        active = active.filter(item => item !== entry);
+        active.push(entry);
+      }
+    }
+    return active.length ? `\x1b[${active.join(';')}m` : '';
   }
   /**
    * 取得した画面を、画面側（xterm.js）へ流して復元を終える。

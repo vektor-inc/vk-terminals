@@ -60,7 +60,7 @@ test('代替画面の復元でも、通常画面の履歴は通常画面へ戻�
   const screenRows = ['TOP', 'BOTTOM'];
   const history = ['normal-1', 'normal-2', ...screenRows].join('\r\n');
   const result = await replayIntoXterm({ cols: 40, rows: 2, history, screen: screenRows.join('\r\n'), modeOutput: '0 0 0 0 0 0 0 1 0 0 |VT10x' });
-  assert.ok(result.sent.startsWith('normal-1\r\nnormal-2\r\n\x1b[?1049h'));
+  assert.ok(result.sent.startsWith('normal-1\r\nnormal-2\r\n\x1b[0m\x1b[?1049h'));
 });
 
 // 画面側（xterm.js）の指定した位置のセルの色・装飾を返す。
@@ -100,6 +100,51 @@ test('通常画面の履歴の最後の装飾は、代替画面の先頭の行�
   // 復元の後に流れる出力は、既定の装飾から始まる
   const [next] = await cellStyles(`${result.sent}\x1b[2;5Hq`, 40, 2, [[1, 4]]);
   assert.equal(next.fgMode, 0);
+});
+
+// 通常画面の履歴（normal）に続く代替画面の復元を組み立て、切り替えの前後の文字列に分けて返す。
+function splitAtAlternate(normalLines) {
+  const PaneAdapter = loadPaneAdapter();
+  const pane = new PaneAdapter({ queueKeys() {} }, '%1', 1, '@1');
+  const history = [...normalLines, 'TOP', 'BOTTOM'].join('\r\n');
+  const text = pane.buildAlternateScreenReplay(history, 'TOP\r\nBOTTOM');
+  const index = text.indexOf('\x1b[?1049h');
+  const rest = text.slice(index + '\x1b[?1049h'.length);
+  return { before: text.slice(0, index), after: rest.slice(0, rest.indexOf('\x1b[?7l')) };
+}
+
+test('通常画面の履歴の末尾が赤のとき、切り替えの直前でリセットし、直後に赤をかけ直す（A6）', async () => {
+  const { before, after } = splitAtAlternate(['normal-1', '\x1b[31mnormal-2']);
+  assert.ok(before.endsWith('\x1b[0m'));
+  assert.equal(after, '\x1b[31m');
+  // 代替画面を抜けた後の通常画面へ、赤が漏れない
+  const history = ['normal-1', '\x1b[31mnormal-2', 'TOP', 'BOTTOM'].join('\r\n');
+  const PaneAdapter = loadPaneAdapter();
+  const pane = new PaneAdapter({ queueKeys() {} }, '%1', 1, '@1');
+  const sent = pane.buildAlternateScreenReplay(history, 'TOP\r\nBOTTOM');
+  const [top] = await cellStyles(sent, 40, 2, [[0, 0]]);
+  assert.equal(top.fg, 1);
+  const [leaked] = await cellStyles(`${sent}\x1b[?1049lq`, 40, 3, [[2, 0]]);
+  assert.equal(leaked.fgMode, 0);
+});
+
+test('通常画面でリセットされたあとは、何もかけ直さない', () => {
+  assert.equal(splitAtAlternate(['\x1b[31mnormal-1', '\x1b[0mnormal-2']).after, '');
+  assert.equal(splitAtAlternate(['\x1b[31mnormal-1', '\x1b[mnormal-2']).after, '');
+  assert.equal(splitAtAlternate(['\x1b[1;31;0mnormal-1']).after, '');
+  assert.equal(splitAtAlternate(['normal-1']).after, '');
+});
+
+test('38;5;0 や 48;2;0;0;0 の 0 をリセットと誤認しない', () => {
+  assert.equal(splitAtAlternate(['\x1b[38;5;0mnormal-1']).after, '\x1b[38;5;0m');
+  assert.equal(splitAtAlternate(['\x1b[48;2;0;0;0mnormal-1']).after, '\x1b[48;2;0;0;0m');
+  // リセットの後に色が続く並びは、色だけをかけ直す
+  assert.equal(splitAtAlternate(['\x1b[1;0;38;5;0mnormal-1']).after, '\x1b[38;5;0m');
+});
+
+test('複数の装飾が積み重なっているときは、すべてかけ直す', () => {
+  assert.equal(splitAtAlternate(['\x1b[1mnormal-1', '\x1b[31mnormal-2']).after, '\x1b[1;31m');
+  assert.equal(splitAtAlternate(['\x1b[0;1;4;38;5;196;44mnormal-1']).after, '\x1b[1;4;38;5;196;44m');
 });
 
 test('代替画面でない復元は、従来どおり履歴をそのまま流す', async () => {

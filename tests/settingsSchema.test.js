@@ -99,12 +99,10 @@ test('buildBuiltinSettingsDescriptor: JSON から targetPath 付きの組み込�
   assert.deepEqual(descriptor.groups.map((group) => group.label), ['基本', 'アプリ内ブラウザ']);
 
   const fields = descriptor.groups.flatMap((group) => group.fields);
-  // apiRequireAuthAlways は末尾に置く（issue #313 レビュー対応）。apiHost の直後に
-  // 挿入すると、組み込みスキーマの描画順（apiHost=0 / newPaneStartupDir=1 / ...）に
-  // 依存する既存 e2e（tests/e2e/new-pane-startup.smoke.spec.js）の欄インデックスが
-  // ずれてしまうため。
+  // 公開 URL は API ホストの直後に置く。
   assert.deepEqual(fields.map((field) => field.key), [
     'apiHost',
+    'mobilePublicUrl',
     'newPaneStartupDir',
     'newPaneAutoLaunchClaude',
     'initialCommand',

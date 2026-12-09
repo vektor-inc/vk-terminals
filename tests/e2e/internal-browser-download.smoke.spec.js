@@ -60,7 +60,9 @@ test('アプリ内ブラウザのダウンロードを重複名なしで保存�
     await expect.poll(() => launched.app.evaluate(() => globalThis.__shownDownloads.length)).toBe(1);
     expect(await launched.app.evaluate(() => globalThis.__shownDownloads[0])).toBe(path.join(downloads, 'sample (1).txt'));
     expect(fs.readFileSync(path.join(downloads, 'sample.txt'), 'utf8')).toBe('existing');
-    expect(fs.readFileSync(path.join(downloads, 'sample (1).txt'), 'utf8')).toBe('downloaded');
+    // 保存先の作成直後は空の場合があるため、内容の書き込みまで待つ。
+    const firstDownload = path.join(downloads, 'sample (1).txt');
+    await expect.poll(() => fs.existsSync(firstDownload) ? fs.readFileSync(firstDownload, 'utf8') : null).toBe('downloaded');
     await launched.win.setViewportSize({ width: 600, height: 650 });
     expect(await notice.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     await notice.getByRole('button', { name: '閉じる' }).press('Enter');
@@ -71,9 +73,9 @@ test('アプリ内ブラウザのダウンロードを重複名なしで保存�
     await launched.win.locator('#internal-browser-toggle').click();
     await address.fill(`http://127.0.0.1:${server.address().port}/download`);
     await address.press('Enter');
-    await expect.poll(() => fs.existsSync(path.join(downloads, 'sample (2).txt'))).toBe(true);
+    const secondDownload = path.join(downloads, 'sample (2).txt');
+    await expect.poll(() => fs.existsSync(secondDownload) ? fs.readFileSync(secondDownload, 'utf8') : null).toBe('downloaded');
     await expect(launched.win.locator('.vk-download-notice')).toHaveCount(1);
-    expect(fs.readFileSync(path.join(downloads, 'sample (2).txt'), 'utf8')).toBe('downloaded');
     if (process.platform === 'darwin') {
       expect(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', path.join(downloads, 'sample (1).txt')])).toBeTruthy();
     }

@@ -291,7 +291,7 @@ WSL2 上で vk-terminals を動かしている場合は、Windows との間に�
 外出先から使う場合は、Tailscale などの信頼できるプライベートネットワーク経由で公開してください。方法は 2 つあり、どちらか一方を行えば開けます。
 
 - **方法 1: `apiHost` に Tailscale IP（`100.x.x.x`）を指定する** — 設定パネルだけで完結させたい場合はこちら。tailnet 内から `http://<Tailscale IP>:13847/` を開きます。`apiHost` は起動時に読み込むため保存後の再起動が必要です。Tailscale 未接続などで指定した `apiHost` が割り当てられていない場合、API サーバーは `127.0.0.1` にフォールバックして起動します（この場合スマートフォンからは開けないため、起動ログの `API server listening on ...` を確認してください）。`apiHost` が `127.0.0.1` 以外で実際に待ち受けているため、アクセストークンによる認証が自動的に必須になります。
-- **方法 2: `tailscale serve` で公開する** — ターミナル操作に抵抗がなければこちらも使えます。`apiHost` の変更は不要です。`tailscale serve --bg 13847` で vk-terminals を動かしているマシンの `127.0.0.1:13847` を tailnet に公開し、表示された URL を開きます（`--bg` は Tailscale 1.54 以降の書式）。tailnet の構成（MagicDNS・HTTPS 証明書の有効化など）や Tailscale の導入方法によっては、先に有効化などの準備が必要で、そのままでは実行できない場合があります。**既知の限界として、この方法による公開状態は vk-terminals 側からは自動で検知できません。** `tailscale serve` は TCP レベルでの転送のため、vk-terminals からは tailnet 経由のアクセスも通常のローカルアクセス（待ち受けアドレスは `127.0.0.1` のまま）と区別がつきません。設定パネルの「常にアクセストークン認証を必須にする」を**手動で**有効にして vk-terminals を再起動してください。設定が無効なままなら、tailnet 側の名前を使ったアクセスは安全のため `403 {"error":"forbidden host"}` で拒否されます。
+- **方法 2: `tailscale serve` で公開する** — ターミナル操作に抵抗がなければこちらも使えます。`apiHost` の変更は不要です。`tailscale serve --bg 13847` で vk-terminals を動かしているマシンの `127.0.0.1:13847` を tailnet に公開し、表示された URL を開きます（`--bg` は Tailscale 1.54 以降の書式）。tailnet の構成（MagicDNS・HTTPS 証明書の有効化など）や Tailscale の導入方法によっては、先に有効化などの準備が必要で、そのままでは実行できない場合があります。**必要な設定**: `tailscale serve` で公開しても、vk-terminals からは tailnet 経由のアクセスをこのパソコン上のアクセスと区別できないため、認証は自動では必須になりません。設定パネルの「常にアクセストークン認証を必須にする」を有効にして vk-terminals を再起動してください。無効なままだと、スマートフォンからのアクセスは `403 {"error":"forbidden host"}` で拒否されます。初回登録用の URL は公開アドレスを自動で探して作ります。見つからないときは「モバイルページの公開 URL」に `https://マシン名.tailnet名.ts.net` の形で入力してください。
 
 Tailscale IP は、Tailscale の管理コンソール（Machines の一覧）、または対象マシンで `tailscale ip -4` を実行して確認できます。
 
@@ -299,7 +299,7 @@ Tailscale IP は、Tailscale の管理コンソール（Machines の一覧）、
 
 ペインが入力待ち・マージ待ちになった瞬間に、登録済みのスマートフォンへ Web Push（ブラウザが標準で持つ、ページを閉じていても通知を受け取れる仕組み）で通知を送れます。**方法 2（`tailscale serve` で公開する）で開いている場合のみ**使えます。方法 1（`apiHost` に Tailscale IP を指定する方法）は HTTPS ではないため、ブラウザの仕様により通知を使えません。
 
-1. 方法 2 の手順で `tailscale serve` を実行し、表示された `https://` のアドレスをスマートフォンで開きます。
+1. 方法 2 の手順で `tailscale serve` を実行し、「初回登録用の URL」の作成元が tailscale serve の公開アドレスになっていることを確かめて、その URL をスマートフォンで開きます。
 2. iPhone の場合は、Safari の共有ボタンから「ホーム画面に追加」を行い、追加したアイコンから開き直してください（iOS 16.4 以降の仕様により、ホーム画面に追加したページでないと通知を受け取れません）。Android の Chrome ではこの操作は不要です。
 3. モバイルページ最上部の「🔔 通知」カードで「通知を受け取る」を押し、ブラウザの確認ダイアログで「許可」を選びます。
 
@@ -311,6 +311,8 @@ Tailscale IP は、Tailscale の管理コンソール（Machines の一覧）、
 - VK Terminals を動かしている Mac がインターネットにつながっていないと、通知は送れません（送信先はプッシュ配信サーバーのため、tailnet 内の通信だけでは届きません）。
 
 ### スマートフォンの初回登録
+
+tailscale serve の場合は、初回登録用 URL の作成元が公開アドレスになっていることを確かめてください。
 
 `apiHost` を変更した場合（方法 1）・`tailscale serve` で公開した場合（方法 2）のいずれも、最後にスマートフォンの登録が必要です（issue #313）。登録は端末ごとに 1 回だけ行えば、以降はブックマークから開くだけで使えます。
 
@@ -400,6 +402,7 @@ cp config.example.json ~/.vk-terminals/config.json
 - `confirmClose`：ペインの ✕ ボタンで閉じる時に確認ダイアログを表示する条件。`busy`（実行中・入力待ちのみ確認。省略時の既定）／`always`（常に確認）／`never`（確認なし）。HTTP API 経由（`POST /api/close-pane`）やプロセス自然終了などの自動クローズには適用されません。
 - `menuItems`：サイドバーに表示する追加メニュー項目（外部リンク・設定モーダル起動）のリスト。省略時は表示なし（後述の[サイドバーメニュー](#サイドバーメニュー)を参照）。
 - `apiHost`：HTTP API サーバーの待受ホスト。省略時は `127.0.0.1`。LAN やモバイル端末からアクセスさせたい場合に自ホストの IP などを指定します。`127.0.0.1` 以外を指定すると、アクセストークンによる認証が自動的に必須になります（詳細は[モバイルページ](#モバイルページ)を参照）。`0.0.0.0` を指定する使い方は、通信が暗号化されずトークンが平文で流れるため避けてください。
+- `mobilePublicUrl`：スマートフォンから開くための公開 URL。HTTP / HTTPS のオリジン（スキーム・ホスト・ポート）だけを使い、パス・クエリ・認証情報は除きます。不正な値は保存できません。未入力なら、ループバックで待ち受けている場合に tailscale serve の公開アドレスを自動で探します。保存後すぐ初回登録用 URL に反映され、再起動は不要です。
 - `apiRequireAuthAlways`：`true` にすると、`apiHost` が `127.0.0.1` のままでも常にアクセストークン認証を必須にします。`tailscale serve --bg` で公開する場合（[外出先からのアクセス](#外出先からのアクセス)の「方法 2」）に有効化が必要です。省略時は `false`。
 - `gpu`：GPU 起動モード（`off` / `default` / 未設定）。詳細は[GPU 起動モード](#gpu-起動モードvk_terminals_gpu)を参照。
 - `agentroom`：`true` にすると、各ペイン下部に開閉式の「エージェントルーム」を表示します（後述の[エージェントルーム](#エージェントルームissue-58)を参照）。省略時は `false`（非表示）。**現在は β 扱いで一旦無効化されており、設定パネルからは編集できません**（#70）。利用する場合は config.json に直接 `agentroom: true` を記述してください。
@@ -410,7 +413,7 @@ cp config.example.json ~/.vk-terminals/config.json
 
 タイトルバー右端の ⚙ ボタンから、設定を GUI 上で編集・保存できます。単体起動でも常に表示されます。
 
-- **単体起動時**（`VK_TERMINALS_SETTINGS` 未指定）：vk-terminals 自身の `config.json`（`apiHost` / `apiRequireAuthAlways` / `initialCommand` / `confirmClose` / `showUsage` / `gpu` / `menuItems` / `additionalPanes`）を編集します。編集対象は `loadUserConfig()` と同じ探索順で、既存の `config.json` があればそれ、無ければリポジトリ直下 `config.json` を作成します。`apiToken`（アクセストークン）はこの汎用フィールド経由では編集できません。「モバイルから確認」タブの専用パネル（初回登録用 URL の表示・コピーと、トークンの再発行）でのみ扱います（誤って伏せ字のまま保存してトークンを壊す事故を避けるため）。
+- **単体起動時**（`VK_TERMINALS_SETTINGS` 未指定）：vk-terminals 自身の `config.json`（`apiHost` / `mobilePublicUrl` / `apiRequireAuthAlways` / `initialCommand` / `confirmClose` / `showUsage` / `gpu` / `menuItems` / `additionalPanes`）を編集します。編集対象は `loadUserConfig()` と同じ探索順で、既存の `config.json` があればそれ、無ければリポジトリ直下 `config.json` を作成します。`apiToken`（アクセストークン）はこの汎用フィールド経由では編集できません。「モバイルから確認」タブの専用パネル（初回登録用 URL の表示・コピーと、トークンの再発行）でのみ扱います（誤って伏せ字のまま保存してトークンを壊す事故を避けるため）。
 - **呼び出し側から渡された場合**（`VK_TERMINALS_SETTINGS` に「設定ディスクリプタ JSON」のパスを指定）：そのディスクリプタが指す config ファイルを編集します（VK Orchestrator の統合 `config.json` など）。「アプリ内ブラウザ」のホームページ URL は組み込みの項目として表示し、VK Terminals 自身の設定ファイルに保存します。
 
 `waitingExcludeCwdPatterns` は設定 GUI では編集できず、config.json の直編集専用です。

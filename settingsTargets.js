@@ -1,3 +1,4 @@
+const { normalizeMobilePublicUrl } = require('./utils/tailscaleServe');
 'use strict';
 
 const { describeConfigError } = require('./utils/errorKind');
@@ -227,6 +228,11 @@ function resolveSavedFieldValues(descriptor, keys) {
 
 function coerceFieldValue(field, raw) {
   const label = field.label || field.key;
+  if (field.key === 'mobilePublicUrl') {
+    const value = normalizeMobilePublicUrl(raw);
+    if (raw != null && String(raw).trim() && !value) return { ok: false, error: `${label}: 有効な HTTP または HTTPS の URL を入力してください` };
+    return { ok: true, value };
+  }
   switch (field.type) {
     case 'http-url': {
       const value = normalizeOptionalHttpUrl(raw);

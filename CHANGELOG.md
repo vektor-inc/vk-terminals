@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] tailscale serve で公開したモバイルページの初回登録用 URL を、公開アドレスの自動検出または設定から作成するように修正（[#673](https://github.com/vektor-inc/vk-terminals/issues/673)）
+
 ## 1.113.5
 
 - [ 不具合修正 ] 再起動後に、Claude Code を全画面表示で動かしているペインの画面が崩れて見えなくなる問題を修正（[#691](https://github.com/vektor-inc/vk-terminals/issues/691)）

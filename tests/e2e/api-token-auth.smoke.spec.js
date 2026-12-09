@@ -205,3 +205,51 @@ test.describe.serial('HTTP API のアクセストークン認証（issue #313）
     expect(json.error).toBe('unauthorized');
   });
 });
+
+// 検出を停止した隔離 HOME で、実機の Tailscale 構成に依存せず確認する。
+test('登録 URL の作成元・注意・保存直後の公開 URL を表示する', async () => {
+  let launched;
+  try {
+    launched = await launchAppAndWait({
+      port: await getFreePort(),
+      prefix: 'vk-terminals-e2e-mobile-url-',
+      env: { VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1' },
+    });
+    const { win } = launched;
+    await win.evaluate(() => window.openSettingsModal());
+    await win.locator('#settings-tab-1').click();
+    const panel = win.locator('[data-apitoken-panel]');
+    await expect(panel.locator('[data-mobile-url-source]')).toHaveText('作成元: 待ち受けアドレス（127.0.0.1）');
+    const warning = panel.locator('[data-mobile-url-warning]');
+    await expect(warning).toContainText('このパソコンでしか開けません');
+    await expect(panel.locator('[data-apitoken-url-copy]')).toBeEnabled();
+    await warning.getByRole('button', { name: '公開 URL の設定へ移動' }).click();
+    const input = win.getByRole('textbox', { name: 'モバイルページの公開 URL', exact: true });
+    await expect(input).toBeFocused();
+    await input.fill('https://user:pass@mac.tail1234.ts.net/path?q=x');
+    await win.locator('.settings-save').click();
+    // 保存中のタブ移動は既存の自動クローズを取り消す。
+    await win.locator('#settings-tab-1').click();
+    await expect(panel.locator('[data-mobile-url-source]')).toHaveText('作成元: 公開 URL の設定（https://mac.tail1234.ts.net）');
+    await expect(warning).toContainText('有効にして vk-terminals を再起動');
+    await expect(warning.locator('[role="status"]')).toHaveCount(1);
+    await panel.locator('[data-apitoken-url-reveal]').click();
+    // トークンを失敗ログに出さず、オリジンだけを検証する。
+    expect(await panel.locator('[data-apitoken-url-value]').evaluate(el => new URL(el.textContent).origin)).toBe('https://mac.tail1234.ts.net');
+    const source = await win.evaluate(() => window.VKIpc.invoke('settings:mobile-url-source'));
+    expect(Object.keys(source).some(key => /token/i.test(key))).toBe(false);
+    await warning.getByRole('button').click();
+    await expect(win.getByRole('checkbox', { name: '常にアクセストークン認証を必須にする', exact: true })).toBeFocused();
+    // 不正値は保存させず、認証設定の保存後は注意を消す。
+    expect(await win.evaluate(async () => (await window.VKIpc.invoke('settings:save', { mobilePublicUrl: 'ftp://invalid.example' })).ok)).toBe(false);
+    await win.getByRole('checkbox', { name: '常にアクセストークン認証を必須にする', exact: true }).check();
+    await win.locator('.settings-save').click();
+    await win.locator('#settings-tab-1').click();
+    await expect(panel.locator('[data-mobile-url-source]')).toContainText('公開 URL の設定');
+    await expect(warning).toBeHidden();
+    expect(await win.evaluate(async () => new URL((await window.VKIpc.invoke('settings:reissue-api-token')).registrationUrl).origin)).toBe('https://mac.tail1234.ts.net');
+
+  } finally {
+    if (launched) await closeApp(launched);
+  }
+});

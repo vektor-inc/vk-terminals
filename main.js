@@ -1,3 +1,5 @@
+const { normalizeMobilePublicUrl, createTailscaleServeDetector } = require('./utils/tailscaleServe');
+const { isLoopbackDisplayValue } = require('./utils/loopbackHost');
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
 // パスを持つローカル変数 shell と名前がぶつかるため、紛らわしさを避けて別名にしている。
 const { app, BrowserWindow, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session } = require('electron');
@@ -2568,17 +2570,37 @@ ipcMain.handle('settings:content-table-saved-value', (_event, keys) => {
 function currentApiBaseUrl() {
   const actualHost = apiServerRuntimeStatus && apiServerRuntimeStatus.actualHost;
   const host = (typeof actualHost === 'string' && actualHost) || normalizeApiHost(loadUserConfig().apiHost);
-  return `http://${host}:${API_PORT}`;
+  return `http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${API_PORT}`;
 }
+
+// E2E では検出を停止できる。コマンドや引数を外部から差し替える入口は作らない。
+const detectTailscaleServe = createTailscaleServeDetector({
+  disabled: process.env.VK_TERMINALS_E2E === '1' && process.env.VK_TERMINALS_DISABLE_TAILSCALE_DETECTION === '1',
+});
+async function resolveMobileUrlSource() {
+  const config = loadUserConfig();
+  const fallback = currentApiBaseUrl();
+  const loopback = isLoopbackDisplayValue(new URL(fallback).hostname.replace(/^\[|\]$/g, ''));
+  const configured = normalizeMobilePublicUrl(config.mobilePublicUrl);
+  const detected = !configured && loopback ? await detectTailscaleServe(API_PORT) : '';
+  return {
+    source: configured ? 'configured' : detected ? 'tailscale' : 'listener',
+    origin: configured || detected || fallback,
+    loopback,
+    apiRequireAuthAlways: !!config.apiRequireAuthAlways,
+    invalidPublicUrl: !!config.mobilePublicUrl && !configured,
+  };
+}
+ipcMain.handle('settings:mobile-url-source', () => resolveMobileUrlSource());
 
 // トークン込みの初回登録用 URL（GET /?token=... 形式）を返す。設定パネルの
 // 「表示」「コピー」ボタン押下時にだけ呼ばれる想定（既定で伏せるため）。
 // トークン本体は返さない。設定パネルはトークン単体を表示しなくなったため
 // （手で curl を叩く場合は config.json の apiToken を直接参照する）。
-ipcMain.handle('settings:api-token-info', () => ({
-  persisted: apiTokenPersisted,
-  registrationUrl: `${currentApiBaseUrl()}/?token=${encodeURIComponent(API_TOKEN)}`,
-}));
+ipcMain.handle('settings:api-token-info', async () => {
+  const { origin } = await resolveMobileUrlSource();
+  return { persisted: apiTokenPersisted, registrationUrl: `${origin}/?token=${encodeURIComponent(API_TOKEN)}` };
+});
 
 // トークンを再発行する。登録済みの端末（Cookie）はすべて無効になる（個別無効化は
 // できない仕様）。永続化に失敗した場合は既存トークンを維持したまま失敗を返す
@@ -2598,7 +2620,7 @@ ipcMain.handle('settings:api-token-info', () => ({
 // 制御を入れていないのは、影響が可用性（一方の変更が消える・再登録が要る）に
 // とどまり、トークン漏えい等のセキュリティ上の実害が無いうえ、同じ HOME を複数
 // プロセスで同時に使う運用自体がまれなため。今回のスコープでは対応しない。
-ipcMain.handle('settings:reissue-api-token', () => {
+ipcMain.handle('settings:reissue-api-token', async () => {
   const newToken = generateApiToken();
   const persisted = persistApiToken(newToken);
   if (!persisted) {
@@ -2610,10 +2632,12 @@ ipcMain.handle('settings:reissue-api-token', () => {
   }
   API_TOKEN = newToken;
   apiTokenPersisted = true;
+  const { origin } = await resolveMobileUrlSource();
+  // 検出を待つ間に別の再発行があっても、現在有効なトークンを返す。
   return {
     ok: true,
     persisted: apiTokenPersisted,
-    registrationUrl: `${currentApiBaseUrl()}/?token=${encodeURIComponent(newToken)}`,
+    registrationUrl: `${origin}/?token=${encodeURIComponent(API_TOKEN)}`,
   };
 });
 

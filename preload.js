@@ -61,6 +61,7 @@ const INVOKE_CHANNELS = new Set([
   'settings:save',
   'settings:content-table-saved-value',
   'settings:api-token-info',
+  'settings:mobile-url-source',
   'settings:reissue-api-token',
   'terminal:create',
   'terminal:restore',

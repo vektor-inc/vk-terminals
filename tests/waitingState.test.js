@@ -14,6 +14,7 @@ const {
   detectBackgroundAgents,
   extractScreenLines,
   findStructuralWaitingMatch,
+  findManagedStructuralWaitingMatch,
   findWaitingMatch,
   isOutputQuiescent,
   isWaitingCwdExcluded,
@@ -27,7 +28,7 @@ const {
   stripVolatileForKey,
   waitingCheckDelayMs,
 } = require('../renderer/waitingState');
-const { deriveStatus } = require('../renderer/statusState');
+const { deriveDisplayWaiting, deriveStatus } = require('../renderer/statusState');
 const { stripAnsiForDisplay } = require('../utils/stripAnsi');
 
 test('構造的待ち: Claude Code の選択肢と定型フッターを検出する', () => {
@@ -1476,4 +1477,70 @@ test('状態名の行と本来の待ち文言が同じバッファにあれば�
   ].join('\n');
   assert.equal(matchesWaiting(text), true);
   assert.notEqual(findWaitingMatch(text), null);
+});
+
+// 実画面の採取ログではなく、本文・入力欄・バックグラウンド表示を組み合わせた再現画面。
+const backgroundWaitScreen = [
+  '● 状態: 作業継続中',
+  'E2E とサブエージェントの完了通知を待っています。',
+  '1. 許可画面（Yes, allow once）の回帰テストを実行中。',
+  '2. レビューエージェントの結果を待機中。',
+  '────────────────────',
+  '❯ ',
+  '────────────────────',
+  '2 background tasks · 1 agent running · esc to interrupt',
+].join('\n');
+
+function managedWaiting(screen, externalWaiting = false) {
+  const localWaiting = nextWaitingState({ prev: false, matches: matchesWaiting(screen), quiescent: true });
+  return deriveDisplayWaiting({ localWaiting,
+    structuralWaiting: localWaiting && findManagedStructuralWaitingMatch(screen) !== null,
+    externalWaiting, apiUrl: 'http://localhost:9000' });
+}
+
+test('管理ペイン: 作業継続中の番号付き本文とバックグラウンドフッターは入力待ちにしない', () => {
+  assert.equal(matchesWaiting(backgroundWaitScreen), true);
+  assert.equal(managedWaiting(backgroundWaitScreen), false);
+});
+
+test('構造的待ち: 状態行のない本文中の許可文言や番号付き箇条書きは選択UIではない', () => {
+  assert.equal(findStructuralWaitingMatch(backgroundWaitScreen.replace('● 状態: 作業継続中\n', '')), null);
+  assert.equal(findStructuralWaitingMatch('1. テスト完了\n2. レビュー待機\nesc to interrupt'), null);
+});
+
+test('管理ペイン: 作業継続中の後の本文だけの古い確認表現を打ち消す', () => {
+  assert.equal(managedWaiting('● 状態: 作業継続中\n確認方法: Press Enter を送るテストを実行中。\n❯ '), false);
+});
+
+test('管理ペイン: あなたの対応待ちの確認画面を検出する', () => {
+  assert.equal(managedWaiting('● 状態: あなたの対応待ち\nContinue? [y/N]'), true);
+});
+
+test('管理ペイン: 作業継続中より後の許可・AskUserQuestion・確認フッターを検出する', () => {
+  for (const dialog of [
+    'Allow this command?\n❯ 1. Yes\n  2. No\nEsc to cancel',
+    'どの方法ですか？\n❯ 1. 方法A\n  2. 方法B\nEnter to select',
+    'Continue? [y/N]',
+  ]) assert.equal(managedWaiting(backgroundWaitScreen + '\n' + dialog), true, dialog);
+});
+
+test('管理ペイン: 最新状態行と外部フラグを優先し非管理ペインの互換判定を保つ', () => {
+  assert.equal(managedWaiting('Continue? [y/N]\n● 状態: 作業継続中\n❯ '), false);
+  assert.equal(managedWaiting(backgroundWaitScreen, true), true);
+  assert.equal(deriveDisplayWaiting({ localWaiting: matchesWaiting(backgroundWaitScreen), structuralWaiting: false }), true);
+  assert.equal(managedWaiting(backgroundWaitScreen + '\n● 状態: あなたの対応待ち\nContinue? [y/N]'), true);
+});
+
+test('構造的待ち: 通常の入力欄と割り込みフッターだけでは箇条書きを選択肢と誤認しない', () => {
+  const screen = backgroundWaitScreen.replace('許可画面（Yes, allow once）の回帰テスト', '回帰テスト');
+  assert.equal(matchesWaiting(screen), false);
+  assert.equal(findStructuralWaitingMatch(screen), null);
+});
+
+test('構造的待ち: カーソルなしの操作フッター付き選択UIと折り返し許可UIを保つ', () => {
+  for (const screen of [
+    '1. 方法A\n2. 方法B\nEnter to select',
+    '1. 方法A\n2. 方法B\nEnter to confirm · Esc to exit',
+    'Allow this command?\n❯ 1. Yes, and do not ask again\n    /project/path\n  2. No',
+  ]) assert.notEqual(findStructuralWaitingMatch(screen), null, screen);
 });

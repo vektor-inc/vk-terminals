@@ -164,13 +164,14 @@ const WAITING_PATTERNS = [
 // vk-orchestrator 管理ペインでは、AI の地の文にも現れる依頼表現を表示・通知へ使わない。
 // TUI 固有の選択記号や定型フッターだけを構造的な待ちとして残す（issue #489）。
 // 従来の WAITING_PATTERNS / findWaitingMatch は GET /api/states の互換性のため変更しない。
+// 本文中の引用（例: 許可画面（Yes, allow once））で点灯しないよう、許可文言は行頭を確認する。
 const STRUCTURAL_WAITING_PATTERNS = [
   /\[y\/N\]/i, /\[Y\/n\]/i, /\(y\/n\)/i,
-  /Press Enter/i,
+  /^[ \t]*(?:│[ \t]*)?Press Enter\b/im,
   /\? .{1,60}[›>❯]\s*$/m,
-  /Yes,?\s+allow/i,
-  /No,?\s+don['']t allow/i,
-  /Allow\s+(once|always|this)/i,
+  /^[ \t]*(?:│[ \t]*)?Yes,?[ \t]+allow/im,
+  /^[ \t]*(?:│[ \t]*)?No,?[ \t]+don['']t allow/im,
+  /^[ \t]*(?:│[ \t]*)?Allow[ \t]+(once|always|this)/im,
   /❯\s*(Yes|No|Allow|Deny)\b/,
   /›\s*(Yes|No|Allow|Deny)\b/,
   /\[\s*A\s*\]llow/i,
@@ -247,7 +248,7 @@ function findStructuralWaitingMatch(cleanBuffer) {
   const footerPartPattern = /^(?:enter\s+to\s+(?:select|confirm|submit\s+answer)|press\s+enter\s+to\s+confirm(?:\s+or\s+esc\s+to\s+cancel)?|esc\s+to\s+(?:cancel|exit|interrupt)|tab\s+to\s+(?:queue|amend)\b|[↑↓](?:\/[↑↓])?\s+to\s+navigate)$/i;
   const isOptionFooter = (line) => {
     const content = line.trim().replace(/^│\s*/, '').replace(/\s*│$/, '').trim();
-    return content !== '' && content.split(/\s*·\s*/).every((part) => footerPartPattern.test(part));
+    return content !== '' && content.split('·').every((part) => footerPartPattern.test(part.trim()));
   };
   const numberedOptions = tailLines.filter((line) => numberedOptionPattern.test(line));
   const selectedClaudeOption = numberedOptions.length >= 2
@@ -269,7 +270,10 @@ function findStructuralWaitingMatch(cleanBuffer) {
     optionBlockCount = index - firstOption;
     break;
   }
-  if (optionBlockCount >= 2) {
+  // 番号だけでは本文の箇条書きと区別できない。選択カーソルか操作フッターを必須にする。
+  const hasOptionUi = tailLines.some((line) => /enter|confirm|select|submit|navigate|esc\s+to\s+(?:exit|cancel)/i.test(line) && isOptionFooter(line));
+  const hasSelectedOption = tailLines.some((line) => /^[ \t]*(?:│[ \t]*)?[›❯][ \t]*\d+\.[ \t]+\S/.test(line));
+  if (optionBlockCount >= 2 && (hasOptionUi || hasSelectedOption)) {
     const raw = tailLines[optionBlockStart];
     const index = tailLines.slice(0, optionBlockStart).join('\n').length + (optionBlockStart > 0 ? 1 : 0);
     if (best === null || index > best.index) best = { raw, index };
@@ -278,6 +282,20 @@ function findStructuralWaitingMatch(cleanBuffer) {
   const start = Math.max(0, best.index - WAITING_ONSET_CONTEXT_CHARS);
   const end = Math.min(tailBuffer.length, best.index + best.raw.length + WAITING_ONSET_CONTEXT_CHARS);
   return tailBuffer.slice(start, end);
+}
+
+// 管理ペインでは最新の作業継続宣言より前の確認画面を表示根拠にしない（issue #690）。
+// 宣言より後のダイアログは有効にし、外部フラグと API 互換のローカル判定は呼び出し側に残す。
+function findManagedStructuralWaitingMatch(cleanBuffer) {
+  if (typeof cleanBuffer !== 'string') return null;
+  const lines = cleanBuffer.split('\n');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const status = lines[index].match(/^[ \t]*(?:[●⏺][ \t]*)?状態[:：][ \t]*(作業継続中|あなたの対応待ち)[ \t]*$/);
+    if (!status) continue;
+    if (status[1] === '作業継続中') return findStructuralWaitingMatch(lines.slice(index + 1).join('\n'));
+    break;
+  }
+  return findStructuralWaitingMatch(cleanBuffer);
 }
 
 // WAITING_PATTERNS のいずれかに一致した箇所を、前後の文脈込みの文字列として返す
@@ -994,6 +1012,7 @@ return {
   extractScreenLines,
   findWaitingMatch,
   findStructuralWaitingMatch,
+  findManagedStructuralWaitingMatch,
   isOutputQuiescent,
   isWaitingCwdExcluded,
   matchesWaiting,

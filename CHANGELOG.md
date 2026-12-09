@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- [ 不具合修正 ] AI がバックグラウンドの処理を待っているだけのペインに「入力待ち」が表示される問題を修正（[#690](https://github.com/vektor-inc/vk-terminals/issues/690)）
+
 ## 1.113.5
 
 - [ 不具合修正 ] 再起動後に、Claude Code を全画面表示で動かしているペインの画面が崩れて見えなくなる問題を修正（[#691](https://github.com/vektor-inc/vk-terminals/issues/691)）

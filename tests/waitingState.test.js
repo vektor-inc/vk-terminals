@@ -1564,6 +1564,20 @@ test('管理ペイン: strict 判定は本文中の構造パターンの説明�
   ]) assert.equal(managedWaiting('⏺ 状態: 作業継続中\n' + body), false, body);
 });
 
+test('管理ペイン: strict 判定は本文途中の確認入力記号を除外する', () => {
+  for (const marker of ['[y/N]', '[Y/n]', '(y/n)']) {
+    assert.equal(managedWaiting(`⏺ 状態: 作業継続中\n  Continue? ${marker} の確認を自動で通す修正のテスト中です。`), false);
+  }
+});
+
+test('管理ペイン: strict 判定でも行末の確認入力記号を検出する', () => {
+  for (const marker of ['[y/N]', '[Y/n]', '(y/n)']) {
+    for (const suffix of ['', ' \t', '\n次の表示']) {
+      assert.equal(managedWaiting(`⏺ 状態: 作業継続中\n  Continue? ${marker}${suffix}`), true);
+    }
+  }
+});
+
 test('管理ペイン: Codex の状態行接頭辞を認める', () => {
   assert.equal(managedWaiting('Continue? [y/N]\n• 状態: 作業継続中\n  Press Enter を説明中'), false);
 });

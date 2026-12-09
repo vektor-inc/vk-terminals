@@ -183,6 +183,11 @@ const STRUCTURAL_WAITING_PATTERNS = [
   /Esc\s+to\s+cancel/i,
 ];
 
+// 作業継続中は、本文途中に引用された確認記号で点灯しないよう行末に限定する。
+const STRICT_STRUCTURAL_WAITING_PATTERNS = [
+  /\[y\/N\][ \t]*$/im, /\[Y\/n\][ \t]*$/im, /\(y\/n\)[ \t]*$/im,
+];
+
 // ダイアログは画面下端へ描画される。80 行の履歴全体を探すと、すでに流れた選択肢を
 // 現在の待ちと誤認するため、構造的待ちだけは末尾の表示相当範囲へ限定する。
 const STRUCTURAL_WAITING_TAIL_LINES = 15;
@@ -235,7 +240,7 @@ function findStructuralWaitingMatch(cleanBuffer, { strict = false } = {}) {
   const tailBuffer = cleanBuffer.split('\n').slice(-STRUCTURAL_WAITING_TAIL_LINES).join('\n');
   let best = null;
   // 作業継続中の本文では文言・記号単独を根拠にせず、確認入力か選択UIの構造を要求する。
-  const patterns = strict ? STRUCTURAL_WAITING_PATTERNS.slice(0, 3) : STRUCTURAL_WAITING_PATTERNS;
+  const patterns = strict ? STRICT_STRUCTURAL_WAITING_PATTERNS : STRUCTURAL_WAITING_PATTERNS;
   for (const pattern of patterns) {
     const match = pattern.exec(tailBuffer);
     if (match && match[0] !== '' && (best === null || match.index > best.index)) {

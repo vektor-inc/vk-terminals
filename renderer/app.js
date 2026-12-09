@@ -8175,7 +8175,7 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
           if (request !== sourceRequest || !modal.isConnected) return;
           const labels = { configured: '公開 URL の設定', tailscale: 'tailscale serve から自動検出', listener: '待ち受けアドレス' };
           const address = info.source === 'listener' ? new URL(info.origin).hostname : info.origin;
-          sourceEl.textContent = `作成元: ${labels[info.source]}（${address}）${info.invalidPublicUrl ? ' 公開 URL の設定が正しくないため使っていません。' : ''}`;
+          sourceEl.textContent = `作成元: ${labels[info.source]}（${address}）${info.invalidPublicUrl ? ' 公開 URL の設定が正しくないため使っていません。モバイルページの公開 URL を確認してください。' : ''}`;
           let message = '';
           let field = '';
           let label = '';
@@ -8183,13 +8183,22 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
             message = 'この URL はこのパソコンでしか開けません。スマートフォンで開くには、tailscale serve の公開アドレス（https://〜.ts.net）を「モバイルページの公開 URL」に入力してください。';
             field = 'mobilePublicUrl';
             label = '公開 URL の設定へ移動';
-          } else if (info.source !== 'listener' && !info.apiRequireAuthAlways) {
-            message = 'この URL を開くには、「常にアクセストークン認証を必須にする」を有効にして vk-terminals を再起動してください。';
+          } else if (info.source !== 'listener' && info.loopback && !info.apiRequireAuthAlwaysRuntime) {
+            message = info.apiRequireAuthAlways
+              ? '「常にアクセストークン認証を必須にする」はまだ反映されていません。vk-terminals を再起動すると、この URL を開けるようになります。'
+              : 'この URL を開くには、「常にアクセストークン認証を必須にする」を有効にして vk-terminals を再起動してください。';
             field = 'apiRequireAuthAlways';
             label = '「常にアクセストークン認証を必須にする」設定へ移動';
           }
           warningEl.innerHTML = message ? `<div class="settings-content-callout" data-tone="warning" role="status"><span class="settings-content-callout-label">注意</span><p class="settings-content-callout-text">${escText(message)}</p></div>${renderSettingsTabContent([{ type: 'tabLink', tab: 'general', field, label }], tabIndexById)}` : '';
-          warningEl.hidden = !message;
+          // 認証の案内に続けて、公開 URL の通信方式を案内する。
+          const publicUrl = new URL(info.origin);
+          const insecurePublicUrl = info.source === 'configured' && publicUrl.protocol === 'http:'
+            && !isLoopbackDisplayValue(publicUrl.hostname.replace(/^\[|\]$/g, ''));
+          if (insecurePublicUrl) {
+            warningEl.innerHTML += renderSettingsTabContent([{ type: 'callout', tone: 'warning', text: 'この公開 URL は暗号化されない http のため、アクセストークンがそのまま通信に流れます。https の公開アドレス（tailscale serve など）の利用をおすすめします。' }], tabIndexById);
+          }
+          warningEl.hidden = !message && !insecurePublicUrl;
         } catch {
           if (request === sourceRequest) sourceEl.textContent = '作成元: 確認できませんでした。タブを開き直してください。';
         }

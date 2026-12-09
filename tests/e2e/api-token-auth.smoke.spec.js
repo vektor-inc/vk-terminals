@@ -226,7 +226,7 @@ test('登録 URL の作成元・注意・保存直後の公開 URL を表示す�
     await warning.getByRole('button', { name: '公開 URL の設定へ移動' }).click();
     const input = win.getByRole('textbox', { name: 'モバイルページの公開 URL', exact: true });
     await expect(input).toBeFocused();
-    await input.fill('https://user:pass@mac.tail1234.ts.net/path?q=x');
+    await input.fill('https://mac.tail1234.ts.net/path?q=x');
     await win.locator('.settings-save').click();
     // 保存中のタブ移動は既存の自動クローズを取り消す。
     await win.locator('#settings-tab-1').click();
@@ -240,16 +240,56 @@ test('登録 URL の作成元・注意・保存直後の公開 URL を表示す�
     expect(Object.keys(source).some(key => /token/i.test(key))).toBe(false);
     await warning.getByRole('button').click();
     await expect(win.getByRole('checkbox', { name: '常にアクセストークン認証を必須にする', exact: true })).toBeFocused();
-    // 不正値は保存させず、認証設定の保存後は注意を消す。
+    // 不正値は保存させず、認証設定の保存後は再起動を案内する。
     expect(await win.evaluate(async () => (await window.VKIpc.invoke('settings:save', { mobilePublicUrl: 'ftp://invalid.example' })).ok)).toBe(false);
     await win.getByRole('checkbox', { name: '常にアクセストークン認証を必須にする', exact: true }).check();
     await win.locator('.settings-save').click();
     await win.locator('#settings-tab-1').click();
     await expect(panel.locator('[data-mobile-url-source]')).toContainText('公開 URL の設定');
-    await expect(warning).toBeHidden();
+    await expect(warning).toContainText('まだ反映されていません');
+    const afterSave = await win.evaluate(() => window.VKIpc.invoke('settings:mobile-url-source'));
+    expect(afterSave.apiRequireAuthAlways).toBe(true);
+    expect(afterSave.apiRequireAuthAlwaysRuntime).toBe(false);
     expect(await win.evaluate(async () => new URL((await window.VKIpc.invoke('settings:reissue-api-token')).registrationUrl).origin)).toBe('https://mac.tail1234.ts.net');
+    // HTTP の注意は認証の案内と同時に表示し、ループバックには出さない。
+    for (const [origin, insecure] of [['http://mac.example', true], ['http://127.0.0.1', false]]) {
+      await win.evaluate(origin => window.VKIpc.invoke('settings:save', { mobilePublicUrl: origin }), origin);
+      await win.locator('#settings-tab-0').click();
+      await win.locator('#settings-tab-1').click();
+      await expect(warning).toContainText('まだ反映されていません');
+      await expect(warning.locator('[data-tone="warning"]')).toHaveCount(insecure ? 2 : 1);
+      if (insecure) await expect(warning).toContainText('暗号化されない http');
+    }
+
 
   } finally {
     if (launched) await closeApp(launched);
   }
 });
+
+// 実行中に認証が必要な構成では、設定変更を促す注意を表示しない。
+for (const config of [
+  { apiRequireAuthAlways: true },
+  { apiHost: '0.0.0.0', apiRequireAuthAlways: false },
+]) {
+  test(`公開 URL の認証案内は実行中の構成に合わせる（${config.apiHost || 'loopback'}）`, async () => {
+    let launched;
+    try {
+      launched = await launchAppAndWait({
+        port: await getFreePort(),
+        prefix: 'vk-terminals-e2e-mobile-auth-',
+        config: { ...config, mobilePublicUrl: 'https://mac.tail1234.ts.net' },
+      });
+      await launched.win.evaluate(() => window.openSettingsModal());
+      await launched.win.locator('#settings-tab-1').click();
+      const panel = launched.win.locator('[data-apitoken-panel]');
+      await expect(panel.locator('[data-mobile-url-source]')).toContainText('公開 URL の設定');
+      await expect(panel.locator('[data-mobile-url-warning]')).toBeHidden();
+      const info = await launched.win.evaluate(() => window.VKIpc.invoke('settings:mobile-url-source'));
+      expect(info.apiRequireAuthAlwaysRuntime).toBe(!!config.apiRequireAuthAlways);
+      expect(info.loopback).toBe(!config.apiHost);
+    } finally {
+      if (launched) await closeApp(launched);
+    }
+  });
+}

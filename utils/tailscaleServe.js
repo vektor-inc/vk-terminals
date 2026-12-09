@@ -2,15 +2,13 @@
 
 const { execFile } = require('node:child_process');
 const fs = require('node:fs');
+const { normalizeOptionalHttpUrl } = require('../renderer/urlSafety');
 const { isLoopbackDisplayValue } = require('./loopbackHost');
 
 // 登録 URL には認証情報やパスを持ち込まず、オリジンだけを使う。
 function normalizeMobilePublicUrl(value) {
-  if (typeof value !== 'string' || !value.trim()) return '';
-  try {
-    const url = new URL(value.trim());
-    return ['http:', 'https:'].includes(url.protocol) ? url.origin : '';
-  } catch { return ''; }
+  const normalized = normalizeOptionalHttpUrl(value);
+  return normalized ? new URL(normalized).origin : '';
 }
 
 // 外部コマンドの結果は信頼せず、ルートからこのアプリへの転送だけを採用する。
@@ -19,7 +17,7 @@ function parseTailscaleServeStatus(json, apiPort) {
     const status = typeof json === 'string' ? JSON.parse(json) : json;
     for (const [address, web] of Object.entries(status?.Web || {})) {
       const match = address.match(/^([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?):(\d+)$/i);
-      if (!match) continue;
+      if (!match || status.AllowFunnel?.[address] === true) continue;
       const [, host, portText] = match;
       const port = Number(portText);
       if (host.length > 253 || !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) || port < 1 || port > 65535) continue;

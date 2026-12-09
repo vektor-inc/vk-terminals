@@ -8,12 +8,12 @@ function status(proxy = 'http://127.0.0.1:13847', port = 443, route = '/', https
 }
 
 test('公開 URL は HTTP(S) のオリジンに正規化し、不正な値を保存しない', () => {
-  assert.equal(normalizeMobilePublicUrl(' https://user:pass@mac.example:8443/path?q=x#hash '), 'https://mac.example:8443');
+  assert.equal(normalizeMobilePublicUrl(' https://mac.example:8443/path?q=x#hash '), 'https://mac.example:8443');
   for (const input of ['javascript:alert(1)', 'invalid', {}, null, '']) assert.equal(normalizeMobilePublicUrl(input), '');
   const field = { key: 'mobilePublicUrl', type: 'text' };
   assert.equal(coerceFieldValue(field, 'ftp://example.com').ok, false);
   assert.deepEqual(coerceFieldValue(field, '  '), { ok: true, value: '' });
-  assert.deepEqual(coerceFieldValue(field, 'https://user:pass@mac.example/path'), { ok: true, value: 'https://mac.example' });
+  assert.deepEqual(coerceFieldValue(field, 'https://mac.example/path'), { ok: true, value: 'https://mac.example' });
 });
 
 test('典型 JSON と localhost・ポート単体の転送から公開アドレスを取得する', () => {
@@ -69,4 +69,23 @@ test('成功結果をキャッシュし、PATH に無い場合だけアプリ同
   assert.equal(await detect(13847), process.platform === 'darwin' ? 'https://mac.tail1234.ts.net' : '');
   await detect(13847);
   assert.deepEqual(commands, process.platform === 'darwin' ? ['tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale'] : ['tailscale']);
+});
+
+// 保存時と読み込み時に同じ検証を適用する。
+test('公開 URL の検証を既存の URL 検証にそろえる', () => {
+  const field = { key: 'mobilePublicUrl', type: 'text' };
+  for (const input of ['https://good.example\\@other.example', 'https://good.example@other.example', 'https://user:pass@mac.example', 'https://mac.exa\nmple', 'https://mac.example/a b', 'https://mac.example/\u007f', 'https:mac.example', 'http:///mac.example']) {
+    assert.equal(normalizeMobilePublicUrl(input), '');
+    assert.equal(coerceFieldValue(field, input).ok, false);
+  }
+});
+
+test('Funnel のホストを除外し、後続の serve ホストを探す', () => {
+  const input = status();
+  input.AllowFunnel = { 'mac.tail1234.ts.net:443': true };
+  assert.equal(parseTailscaleServeStatus(input, 13847), '');
+  input.Web['private.tail1234.ts.net:443'] = input.Web['mac.tail1234.ts.net:443'];
+  assert.equal(parseTailscaleServeStatus(input, 13847), 'https://private.tail1234.ts.net');
+  input.AllowFunnel['mac.tail1234.ts.net:443'] = false;
+  assert.equal(parseTailscaleServeStatus(input, 13847), 'https://mac.tail1234.ts.net');
 });

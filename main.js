@@ -1,8 +1,8 @@
-const { normalizeMobilePublicUrl, createTailscaleServeDetector } = require('./utils/tailscaleServe');
-const { isLoopbackDisplayValue } = require('./utils/loopbackHost');
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
 // パスを持つローカル変数 shell と名前がぶつかるため、紛らわしさを避けて別名にしている。
 const { app, BrowserWindow, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session } = require('electron');
+const { normalizeMobilePublicUrl, createTailscaleServeDetector } = require('./utils/tailscaleServe');
+const { isLoopbackDisplayValue } = require('./utils/loopbackHost');
 const { createInternalBrowser } = require('./utils/internalBrowser');
 const { handleHelpRequest } = require('./utils/helpFeature');
 const { PARTITION } = require('./utils/internalBrowserPolicy');
@@ -786,6 +786,7 @@ const paneSendBroker = createPaneSendBroker(createPaneSender({
   },
 }));
 let httpServer = null;
+let apiRequireAuthAlwaysRuntime = false;
 let apiServerRuntimeStatus = {
   phase: 'pending',
   startupHost: '',
@@ -2588,6 +2589,7 @@ async function resolveMobileUrlSource() {
     origin: configured || detected || fallback,
     loopback,
     apiRequireAuthAlways: !!config.apiRequireAuthAlways,
+    apiRequireAuthAlwaysRuntime,
     invalidPublicUrl: !!config.mobilePublicUrl && !configured,
   };
 }
@@ -3905,6 +3907,7 @@ function startHttpApi() {
   // この認証設定は再起動後に反映するため、起動時に一度だけ読む
   // （毎リクエストで config.json を同期読みするのを避ける）。
   const requireAuthAlways = !!apiConfig.apiRequireAuthAlways;
+  apiRequireAuthAlwaysRuntime = requireAuthAlways;
 
   // ブラウザ起点の cross-origin リクエストを弾く CSRF 対策。
   //   Origin ヘッダはブラウザが cross-origin の POST 等で必ず送る。同一オリジンの

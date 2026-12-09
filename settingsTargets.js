@@ -1,6 +1,6 @@
-const { normalizeMobilePublicUrl } = require('./utils/tailscaleServe');
 'use strict';
 
+const { normalizeMobilePublicUrl } = require('./utils/tailscaleServe');
 const { describeConfigError } = require('./utils/errorKind');
 const { normalizeOptionalHttpUrl } = require('./renderer/urlSafety');
 const fs = require('fs');

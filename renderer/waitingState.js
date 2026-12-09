@@ -230,11 +230,13 @@ function findWaitingMatchDetail(cleanBuffer) {
   return best;
 }
 
-function findStructuralWaitingMatch(cleanBuffer) {
+function findStructuralWaitingMatch(cleanBuffer, { strict = false } = {}) {
   if (typeof cleanBuffer !== 'string' || cleanBuffer === '') return null;
   const tailBuffer = cleanBuffer.split('\n').slice(-STRUCTURAL_WAITING_TAIL_LINES).join('\n');
   let best = null;
-  for (const pattern of STRUCTURAL_WAITING_PATTERNS) {
+  // 作業継続中の本文では文言・記号単独を根拠にせず、確認入力か選択UIの構造を要求する。
+  const patterns = strict ? STRUCTURAL_WAITING_PATTERNS.slice(0, 3) : STRUCTURAL_WAITING_PATTERNS;
+  for (const pattern of patterns) {
     const match = pattern.exec(tailBuffer);
     if (match && match[0] !== '' && (best === null || match.index > best.index)) {
       best = { raw: match[0], index: match.index };
@@ -250,6 +252,14 @@ function findStructuralWaitingMatch(cleanBuffer) {
     const content = line.trim().replace(/^│\s*/, '').replace(/\s*│$/, '').trim();
     return content !== '' && content.split('·').every((part) => footerPartPattern.test(part.trim()));
   };
+  if (strict) {
+    for (let index = 0; index < tailLines.length; index += 1) {
+      const line = tailLines[index];
+      if (!isOptionFooter(line) || !/enter|navigate|esc\s+to\s+(?:exit|cancel)/i.test(line)) continue;
+      const offset = tailLines.slice(0, index).join('\n').length + (index > 0 ? 1 : 0);
+      if (best === null || offset > best.index) best = { raw: line, index: offset };
+    }
+  }
   const numberedOptions = tailLines.filter((line) => numberedOptionPattern.test(line));
   const selectedClaudeOption = numberedOptions.length >= 2
     ? tailBuffer.match(/^[ \t]*(?:│[ \t]*)?❯[ \t]*\d+\.[ \t]+\S.*$/m)
@@ -290,9 +300,9 @@ function findManagedStructuralWaitingMatch(cleanBuffer) {
   if (typeof cleanBuffer !== 'string') return null;
   const lines = cleanBuffer.split('\n');
   for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const status = lines[index].match(/^[ \t]*(?:[●⏺][ \t]*)?状態[:：][ \t]*(作業継続中|あなたの対応待ち)[ \t]*$/);
+    const status = lines[index].match(/^[ \t]*(?:[●⏺•][ \t]*)?状態[:：][ \t]*(作業継続中|あなたの対応待ち|完了)[ \t]*$/);
     if (!status) continue;
-    if (status[1] === '作業継続中') return findStructuralWaitingMatch(lines.slice(index + 1).join('\n'));
+    if (status[1] === '作業継続中') return findStructuralWaitingMatch(lines.slice(index + 1).join('\n'), { strict: true });
     break;
   }
   return findStructuralWaitingMatch(cleanBuffer);

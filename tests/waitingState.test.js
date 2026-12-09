@@ -1544,3 +1544,41 @@ test('構造的待ち: カーソルなしの操作フッター付き選択UIと�
     'Allow this command?\n❯ 1. Yes, and do not ask again\n    /project/path\n  2. No',
   ]) assert.notEqual(findStructuralWaitingMatch(screen), null, screen);
 });
+
+for (const [name, body] of [
+  ['折り返した許可文言', '  確認するのは許可画面（\n  Yes, allow once）の回帰テストです。'],
+  ['Press Enter の説明', '  Press Enter を送ったときに閉じることを確認中です。'],
+  ['Allow once の説明', '  Allow once と Allow always の違いを調査中'],
+]) {
+  test(`管理ペイン: 作業継続中の空白2文字付き本文「${name}」は入力待ちにしない`, () => {
+    assert.equal(managedWaiting('⏺ 状態: 作業継続中\n' + body), false);
+  });
+}
+
+test('管理ペイン: strict 判定は本文中の構造パターンの説明を除外する', () => {
+  for (const body of [
+    "  No, don't allow を説明中", '  質問? 確認 >', '  ❯ Yes を説明中',
+    '  › Allow を説明中', '  [A]llow を説明中', '  [D]eny を説明中',
+    '  Enter to select を説明中', '  enter to submit answer を説明中',
+    '  ↑/↓ to navigate を説明中', '  Esc to cancel を説明中',
+  ]) assert.equal(managedWaiting('⏺ 状態: 作業継続中\n' + body), false, body);
+});
+
+test('管理ペイン: Codex の状態行接頭辞を認める', () => {
+  assert.equal(managedWaiting('Continue? [y/N]\n• 状態: 作業継続中\n  Press Enter を説明中'), false);
+});
+
+test('管理ペイン: 最新の完了行で作業継続中の制限を解除する', () => {
+  assert.equal(managedWaiting('⏺ 状態: 作業継続中\n• 状態: 完了\n  Press Enter to continue'), true);
+});
+
+test('管理ペイン: strict 判定でも本物の許可・質問・Codex承認・確認入力を検出する', () => {
+  for (const dialog of [
+    '❯ 1. Yes\n  2. No\nEsc to cancel · Tab to amend',
+    'どの方法ですか？\n❯ 1. 方法A\n  2. 方法B\nEnter to select',
+    '› 1. Yes, proceed\n  2. No\nPress enter to confirm or esc to cancel',
+    '❯ 1. Yes\n  2. No', '› 1. Yes, proceed\n  2. No',
+    'Enter to select', 'Esc to cancel · Tab to amend',
+    'Continue? [y/N]', 'Continue? [Y/n]', 'Continue? (y/n)',
+  ]) assert.equal(managedWaiting('⏺ 状態: 作業継続中\n' + dialog), true, dialog);
+});

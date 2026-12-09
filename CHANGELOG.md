@@ -1,7 +1,5 @@
 # Changelog
 
-## [Unreleased]
-
 - [ 不具合修正 ] AI がバックグラウンドの処理を待っているだけのペインに「入力待ち」が表示される問題を修正（[#690](https://github.com/vektor-inc/vk-terminals/issues/690)）
 
 ## 1.113.5

@@ -71,7 +71,7 @@ test.describe('新規ペイン起動設定（issue #143 / PR #144）', () => {
       await expect(claudeCheck).not.toBeChecked();
       await expect(win.locator('#set-field-3-help')).toContainText('素のターミナル');
 
-      // (3) その下に初期コマンド（field-3）が続く（＝2 項目が API ホストと初期コマンドの間に入る）。
+      // (3) その下に初期コマンドが続く。
       await expect(win.locator('label[for="set-field-4"]')).toHaveText('初期コマンド');
 
       // .settings-modal は role="dialog" aria-modal="true" でフォーカストラップと

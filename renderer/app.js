@@ -8188,7 +8188,7 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
             field = 'apiRequireAuthAlways';
             label = '「常にアクセストークン認証を必須にする」設定へ移動';
           }
-          warningEl.innerHTML = message ? `<div class="settings-content-callout" data-tone="warning" role="status"><span class="settings-content-callout-label">注意</span><p class="settings-content-callout-text">${escText(message)}</p>${renderSettingsTabContent([{ type: 'tabLink', tab: 'general', field, label }], tabIndexById)}</div>` : '';
+          warningEl.innerHTML = message ? `<div class="settings-content-callout" data-tone="warning" role="status"><span class="settings-content-callout-label">注意</span><p class="settings-content-callout-text">${escText(message)}</p></div>${renderSettingsTabContent([{ type: 'tabLink', tab: 'general', field, label }], tabIndexById)}` : '';
           warningEl.hidden = !message;
         } catch {
           if (request === sourceRequest) sourceEl.textContent = '作成元: 確認できませんでした。タブを開き直してください。';

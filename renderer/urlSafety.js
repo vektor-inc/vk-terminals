@@ -35,9 +35,7 @@
     if (parsed.protocol !== 'http:') return false;
     const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
     if (host.endsWith('.ts.net') || host.startsWith('fd7a:115c:a1e0:')) return false;
-    const ipv4 = host.split('.');
-    const tailscaleIpv4 = ipv4.length === 4 && ipv4[0] === '100'
-      && Number(ipv4[1]) >= 64 && Number(ipv4[1]) <= 127;
+    const tailscaleIpv4 = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(host);
     return !tailscaleIpv4;
   }
 

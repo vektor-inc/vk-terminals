@@ -94,7 +94,7 @@ test('公開 URL の HTTP 注意は Tailscale の暗号化されるアドレス�
     'http://mac.tail1234.ts.net', 'http://MAC.TS.NET.:8080', 'https://192.168.1.1',
   ]) assert.equal(isUnencryptedPublicUrl(origin), false, origin);
   for (const origin of [
-    'http://100.63.255.255', 'http://100.128.0.0', 'http://192.168.1.1',
+    'http://100.63.255.255', 'http://100.128.0.0', 'http://192.168.1.1', 'http://100.64.foo.bar',
     'http://[fd7a:115c:a1df:ffff:ffff:ffff:ffff:ffff]', 'http://[fd7a:115c:a1e1::]',
     'http://mac.ts.net.example.com', 'http://not-ts.net', 'http://example.com',
   ]) assert.equal(isUnencryptedPublicUrl(origin), true, origin);

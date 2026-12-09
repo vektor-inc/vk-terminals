@@ -251,17 +251,24 @@ test('登録 URL の作成元・注意・保存直後の公開 URL を表示す�
     expect(afterSave.apiRequireAuthAlways).toBe(true);
     expect(afterSave.apiRequireAuthAlwaysRuntime).toBe(false);
     expect(await win.evaluate(async () => new URL((await window.VKIpc.invoke('settings:reissue-api-token')).registrationUrl).origin)).toBe('https://mac.tail1234.ts.net');
-    // HTTP の注意は認証の案内と同時に表示し、ループバックには出さない。
-    for (const [origin, insecure] of [['http://mac.example', true], ['http://127.0.0.1', false]]) {
+    // HTTP の注意は認証の案内と同時に表示し、ループバックと Tailscale には出さない。
+    for (const [origin, insecure] of [
+      ['http://mac.example', true], ['http://192.168.1.1', true],
+      ['http://127.0.0.1', false], ['http://100.64.0.1', false],
+      ['http://[fd7a:115c:a1e0::1]', false], ['http://mac.tail1234.ts.net', false],
+    ]) {
       await win.evaluate(origin => window.VKIpc.invoke('settings:save', { mobilePublicUrl: origin }), origin);
       await win.locator('#settings-tab-0').click();
       await win.locator('#settings-tab-1').click();
       await expect(warning).toContainText('まだ反映されていません');
       await expect(warning.locator('[data-tone="warning"]')).toHaveCount(insecure ? 2 : 1);
-      if (insecure) await expect(warning).toContainText('暗号化されない http');
+      if (insecure) {
+        await expect(warning).toContainText('アクセストークンが盗み見られるおそれがあります');
+        await warning.getByRole('button', { name: '公開 URL の設定へ移動', exact: true }).click();
+        await expect(win.getByRole('textbox', { name: 'モバイルページの公開 URL', exact: true })).toBeFocused();
+        await win.locator('#settings-tab-1').click();
+      }
     }
-
-
   } finally {
     if (launched) await closeApp(launched);
   }

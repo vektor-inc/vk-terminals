@@ -34,7 +34,7 @@ const { normalizeConfirmClose, shouldConfirmClose } = window.VKCloseConfirm;
 // 認証要否の実判定（shouldRequireAuth）に使う isLoopbackHost 自体には 'localhost' を
 // 足していないので、ここでは案内専用の関数だけを使う（PR #315 安藤のレビュー指摘）。
 const { isLoopbackDisplayValue } = window.VKLoopbackHost;
-const { isSafeHttpUrl, normalizeOptionalHttpUrl, resolveBrowserAddress } = window.VKUrlSafety;
+const { isSafeHttpUrl, isUnencryptedPublicUrl, normalizeOptionalHttpUrl, resolveBrowserAddress } = window.VKUrlSafety;
 // ペイン内 URL の Cmd/Ctrl+クリック対応（issue #349）。折り返し行をまたぐ URL の検出・
 // バッファ位置への変換は renderer/terminalLinkProvider.js（xterm.js の
 // registerLinkProvider を自前実装）が担う。詳しい採用理由は同ファイル冒頭のコメント参照。
@@ -8193,10 +8193,13 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
           warningEl.innerHTML = message ? `<div class="settings-content-callout" data-tone="warning" role="status"><span class="settings-content-callout-label">注意</span><p class="settings-content-callout-text">${escText(message)}</p></div>${renderSettingsTabContent([{ type: 'tabLink', tab: 'general', field, label }], tabIndexById)}` : '';
           // 認証の案内に続けて、公開 URL の通信方式を案内する。
           const publicUrl = new URL(info.origin);
-          const insecurePublicUrl = info.source === 'configured' && publicUrl.protocol === 'http:'
+          const insecurePublicUrl = info.source === 'configured' && isUnencryptedPublicUrl(info.origin)
             && !isLoopbackDisplayValue(publicUrl.hostname.replace(/^\[|\]$/g, ''));
           if (insecurePublicUrl) {
-            warningEl.innerHTML += renderSettingsTabContent([{ type: 'callout', tone: 'warning', text: 'この公開 URL は暗号化されない http のため、アクセストークンがそのまま通信に流れます。https の公開アドレス（tailscale serve など）の利用をおすすめします。' }], tabIndexById);
+            warningEl.innerHTML += renderSettingsTabContent([
+              { type: 'callout', tone: 'warning', text: 'この公開 URL は暗号化されない http のため、アクセストークンが盗み見られるおそれがあります。https の公開アドレスを「モバイルページの公開 URL」に入力してください。' },
+              { type: 'tabLink', tab: 'general', field: 'mobilePublicUrl', label: '公開 URL の設定へ移動' },
+            ], tabIndexById);
           }
           warningEl.hidden = !message && !insecurePublicUrl;
         } catch {

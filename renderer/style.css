@@ -801,6 +801,29 @@ h4.settings-content-heading {
   margin: 6px 0 8px;
   overflow-wrap: anywhere;
 }
+/* 注意文と移動ボタンをまとめ、複数の注意が接しないようにする。 */
+.settings-content-apitoken-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  margin-top: 24px;
+}
+.settings-content-apitoken-warnings[hidden] {
+  display: none;
+}
+.settings-content-apitoken-notice .settings-content-callout {
+  margin-bottom: 12px;
+}
+.settings-content-apitoken-notice .settings-content-tablink,
+.settings-content-apitoken-source .settings-content-tablink {
+  display: block;
+  width: fit-content;
+  margin-bottom: 0;
+  white-space: nowrap;
+}
+.settings-content-apitoken-source .settings-content-tablink {
+  margin-top: 8px;
+}
 .settings-content-apitoken-value {
   flex: 1 1 auto;
   min-width: 0;

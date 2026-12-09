@@ -7039,7 +7039,7 @@ function renderApiTokenPanel(persisted) {
       <button type="button" class="settings-content-apitoken-btn" data-apitoken-url-copy aria-label="コピー: 初回登録用の URL">コピー</button>
     </div>
     <p class="settings-content-apitoken-source" data-mobile-url-source>作成元: 確認中…</p>
-    <div data-mobile-url-warning hidden></div>
+    <div class="settings-content-apitoken-warnings" data-mobile-url-warning hidden></div>
     <span class="settings-content-copy-status" data-apitoken-copy-status role="status"></span>
     <span class="settings-content-apitoken-error" data-apitoken-error role="alert"></span>
 
@@ -8176,6 +8176,11 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
           const labels = { configured: '公開 URL の設定', tailscale: 'tailscale serve から自動検出', listener: '待ち受けアドレス' };
           const address = info.source === 'listener' ? new URL(info.origin).hostname : info.origin;
           sourceEl.textContent = `作成元: ${labels[info.source]}（${address}）${info.invalidPublicUrl ? ' 公開 URL の設定が正しくないため使っていません。モバイルページの公開 URL を確認してください。' : ''}`;
+          if (info.invalidPublicUrl) {
+            sourceEl.insertAdjacentHTML('beforeend', renderSettingsTabContent([
+              { type: 'tabLink', tab: 'general', field: 'mobilePublicUrl', label: '公開 URL の設定へ移動' },
+            ], tabIndexById));
+          }
           let message = '';
           let field = '';
           let label = '';
@@ -8188,18 +8193,18 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
               ? '「常にアクセストークン認証を必須にする」はまだ反映されていません。vk-terminals を再起動すると、この URL を開けるようになります。'
               : 'この URL を開くには、「常にアクセストークン認証を必須にする」を有効にして vk-terminals を再起動してください。';
             field = 'apiRequireAuthAlways';
-            label = '「常にアクセストークン認証を必須にする」設定へ移動';
+            label = '認証の設定へ移動';
           }
-          warningEl.innerHTML = message ? `<div class="settings-content-callout" data-tone="warning" role="status"><span class="settings-content-callout-label">注意</span><p class="settings-content-callout-text">${escText(message)}</p></div>${renderSettingsTabContent([{ type: 'tabLink', tab: 'general', field, label }], tabIndexById)}` : '';
+          warningEl.innerHTML = message ? `<div class="settings-content-apitoken-notice"><div class="settings-content-callout" data-tone="warning" role="status"><span class="settings-content-callout-label">注意</span><p class="settings-content-callout-text">${escText(message)}</p></div>${renderSettingsTabContent([{ type: 'tabLink', tab: 'general', field, label }], tabIndexById)}</div>` : '';
           // 認証の案内に続けて、公開 URL の通信方式を案内する。
           const publicUrl = new URL(info.origin);
           const insecurePublicUrl = info.source === 'configured' && isUnencryptedPublicUrl(info.origin)
             && !isLoopbackDisplayValue(publicUrl.hostname.replace(/^\[|\]$/g, ''));
           if (insecurePublicUrl) {
-            warningEl.innerHTML += renderSettingsTabContent([
+            warningEl.innerHTML += `<div class="settings-content-apitoken-notice">${renderSettingsTabContent([
               { type: 'callout', tone: 'warning', text: 'この公開 URL は暗号化されない http のため、アクセストークンが盗み見られるおそれがあります。https の公開アドレスを「モバイルページの公開 URL」に入力してください。' },
               { type: 'tabLink', tab: 'general', field: 'mobilePublicUrl', label: '公開 URL の設定へ移動' },
-            ], tabIndexById);
+            ], tabIndexById)}</div>`;
           }
           warningEl.hidden = !message && !insecurePublicUrl;
         } catch {

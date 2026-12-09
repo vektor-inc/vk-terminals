@@ -1,6 +1,6 @@
 # Changelog
 
-- [ 不具合修正 ] tailscale serve で公開したモバイルページの初回登録用 URL を、公開アドレスの自動検出または検証済みの設定から作成し、認証設定の反映状況と Tailscale 以外の http の公開 URL に注意を表示するように修正（[#673](https://github.com/vektor-inc/vk-terminals/issues/673)）
+- [ 不具合修正 ] tailscale serve で公開していると、設定パネルの初回登録用 URL がスマートフォンで開けないアドレスになる問題を修正し、「モバイルページの公開 URL」の設定を追加（[#673](https://github.com/vektor-inc/vk-terminals/issues/673)）
 
 ## 1.113.5
 

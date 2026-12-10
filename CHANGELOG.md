@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 開発環境 ] Codex 手順の操作一覧を確かめる補助テストを、vk-agents の手順書（codex/vk-kore/ の実装・レビュー・マーカーの各手順）の行の移動に追随
+
 ## 1.113.7
 
 - [ 不具合修正 ] 作業が終わったペインが「実行中」と表示され続け、閉じようとすると作業中の警告が出る問題を修正（[#696](https://github.com/vektor-inc/vk-terminals/issues/696)）

@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] 入力待ちのペインで、オーケストレーターやスマートフォン版へ渡す画面の入力欄に、打っていない「B」が表示される問題を修正（[#699](https://github.com/vektor-inc/vk-terminals/issues/699)）
+
 ## 1.113.7
 
 - [ 不具合修正 ] 作業が終わったペインが「実行中」と表示され続け、閉じようとすると作業中の警告が出る問題を修正（[#696](https://github.com/vektor-inc/vk-terminals/issues/696)）

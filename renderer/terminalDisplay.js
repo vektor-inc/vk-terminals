@@ -155,13 +155,20 @@
     const MAX_PENDING = 4096;
     let pending = '';
     // 持ち越しが上限を超えたあと、終端が来るまで中身を読み捨てている制御列の種類
-    // （'csi' または 'str' = OSC/DCS 等の文字列型）。null なら通常処理。
+    // （'csi'、'esc' = 中間バイト付き ESC 列、'str' = OSC/DCS 等の文字列型）。null なら通常処理。
     let discardMode = null;
     // 'str' の読み捨て中に、直前のチャンク末尾が ESC だったか（ESC と `\` の分割対策）。
     let discardEsc = false;
 
     // 読み捨て中のデータから終端までを取り除き、終端より後ろを返す。終端が無ければ null。
     const skipDiscarded = (str) => {
+      if (discardMode === 'esc') {
+        let k = 0;
+        while (k < str.length && /[\x20-\x2f]/.test(str[k])) k += 1;
+        if (k === str.length) return null;
+        discardMode = null;
+        return str.slice(/[\x30-\x7e]/.test(str[k]) ? k + 1 : k);
+      }
       if (discardMode === 'csi') {
         for (let k = 0; k < str.length; k += 1) {
           if (/[\x40-\x7e]/.test(str[k])) {
@@ -271,7 +278,16 @@
           i = j;
           continue;
         }
-        if (next) {
+        // 文字集合指定などは中間バイトと終端をまとめて捨て、指定文字が画面に漏れるのを防ぐ。
+        if (/[\x20-\x2f]/.test(next)) {
+          let j = i + 2;
+          while (j < str.length && /[\x20-\x2f]/.test(str[j])) j += 1;
+          if (j >= str.length) {
+            incomplete = i;
+            break;
+          }
+          i = /[\x30-\x7e]/.test(str[j]) ? j : j - 1;
+        } else if (next) {
           i += 1;
         }
         continue;
@@ -322,7 +338,8 @@
         pending = incomplete >= 0 ? str.slice(incomplete) : '';
         if (pending.length > MAX_PENDING) {
           // 中身は捨てるが制御列の種類は覚え、終端まで読み捨てる（続きが文字として混ざらないように）。
-          discardMode = pending[1] === '[' ? 'csi' : 'str';
+          discardMode = pending[1] === '[' ? 'csi'
+            : /[\x20-\x2f]/.test(pending[1]) ? 'esc' : 'str';
           discardEsc = discardMode === 'str' && pending.endsWith('\x1b');
           pending = '';
         }

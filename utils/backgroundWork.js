@@ -9,15 +9,52 @@ const { isSameProcessStart, isDescendant, listProcessTable } = require('./agentL
 const SUBAGENT_TTL_MS = 10 * 60 * 1000;
 const SAFE_ID = /^[a-zA-Z0-9_-]{1,160}$/;
 
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const execFileAsync = promisify(execFile);
+const FSMONITOR_WRAPPER = '/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh ';
+
+// 全プロセスの長い引数を毎秒取得せず、候補だけをまとめて問い合わせる。
+async function listProcessCommands(pids, run = execFileAsync) {
+  const commands = new Map();
+  for (let offset = 0; offset < pids.length; offset += 128) {
+    const batch = pids.slice(offset, offset + 128);
+    try {
+      const { stdout } = await run('ps', ['-ww', '-p', batch.join(','), '-o', 'pid=,lstart=,args='], {
+        encoding: 'utf8', timeout: 2000, maxBuffer: 4 * 1024 * 1024,
+        killSignal: 'SIGKILL', env: { ...process.env, LC_ALL: 'C' },
+      });
+      for (const line of stdout.split('\n')) {
+        const match = /^\s*(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(line);
+        if (match && batch.includes(Number(match[1]))) commands.set(Number(match[1]), { lstart: match[2], command: match[3] });
+      }
+    } catch (_) { /* 取得できない候補は除外せず、作業の見落としを防ぐ。 */ }
+  }
+  return commands;
+}
+
+function isFsmonitorCommand(command) {
+  if (typeof command !== 'string') return false;
+  // Claude Code の既知の watcher/stopper と git 本体だけを認める。
+  if (command.startsWith(FSMONITOR_WRAPPER)) command = command.slice(FSMONITOR_WRAPPER.length);
+  return /^(?:\/[^\s"';|&]+\/)?git(?:\s+-c\s+(?:[^\s"';|&]+|'[^']*'|"[^"$`]*"))*\s+fsmonitor--daemon\s+run\s*$/.test(command);
+}
+
 // 同じ PID でも開始時刻が変われば、次の確認から数え直す。
-function inspectBackgroundProcesses(snapshot, processes, previous = new Set()) {
+function inspectBackgroundProcesses(snapshot, processes, previous = new Set(), commands = new Map()) {
   if (!snapshot || !processes || snapshot.state !== 'running') return { alive: false, candidates: new Set(), running: false };
   const identities = [...(snapshot.trackedGroups || new Map()).values()].flatMap(group => [...group]);
   const roots = identities.map(([pid, start]) => processes.get(pid)).filter(p =>
     p && !/^[ZX]/.test(p.stat) && p.ppid === snapshot.shellPid && identities.some(([pid, start]) => pid === p.pid && isSameProcessStart(start, p.lstart)));
+  // PID 再利用時の取り違えを避けるため、追加取得の開始時刻は厳密に照合する。
+  const ignored = [...processes.values()].filter(p => {
+    const details = commands.get(p.pid);
+    const started = Date.parse(p.lstart);
+    return details && Number.isFinite(started) && started === Date.parse(details.lstart) && isFsmonitorCommand(details.command);
+  });
   const candidates = new Set();
   for (const p of processes.values()) {
-    if (/^[ZX]/.test(p.stat)) continue;
+    if (/^[ZX]/.test(p.stat) || ignored.some(parent => isDescendant(processes, p.pid, parent.pid, parent.lstart))) continue;
     if (roots.some(root => p.pgid !== root.pgid && p.tpgid <= 0 && isDescendant(processes, p.pid, root.pid, root.lstart))) {
       candidates.add(`${p.pid}:${p.lstart}`);
     }
@@ -91,7 +128,7 @@ function listSessionSubagents(project, session, homeDir = os.homedir(), fsImpl =
   return agents;
 }
 
-function createBackgroundWorkStore({ getEntry, onChange = () => {}, onSession = () => {}, now = Date.now, homeDir, readEvidence = readAgentEvidence, listProcesses = listProcessTable, listSubagents = listSessionSubagents } = {}) {
+function createBackgroundWorkStore({ getEntry, onChange = () => {}, onSession = () => {}, now = Date.now, homeDir, readEvidence = readAgentEvidence, listProcesses = listProcessTable, listProcessCommands: readProcessCommands = listProcessCommands, listSubagents = listSessionSubagents } = {}) {
   const entries = new Map();
   let polling = false;
   function publish(id, entry, running) {
@@ -174,8 +211,20 @@ function createBackgroundWorkStore({ getEntry, onChange = () => {}, onSession = 
       try {
         let table;
         try { if ([...entries].some(([id, entry]) => getEntry(id, entry.generation)?.state === 'running')) table = await listProcesses(); } catch (_) { table = null; }
+        // 複数ペインの候補を集約し、候補がなければ追加の ps は呼ばない。
+        const polledEntries = new Map(entries);
+        const snapshots = new Map([...polledEntries].map(([id, entry]) => [id, getEntry(id, entry.generation)]));
+        const pids = new Set();
+        for (const current of snapshots.values()) {
+          for (const key of inspectBackgroundProcesses(current, table).candidates) pids.add(Number(key.split(':')[0]));
+        }
+        let commands = new Map();
+        try { if (pids.size) commands = await readProcessCommands([...pids]); } catch (_) { /* コマンド取得失敗時も候補は作業として数える。 */ }
         for (const [id, entry] of entries) {
-          const result = inspectBackgroundProcesses(getEntry(id, entry.generation), table, entry.candidates);
+          const current = snapshots.get(id);
+          // 追加取得の待機中に起動世代が変わった場合は結果を使わない。
+          if (polledEntries.get(id) !== entry || getEntry(id, entry.generation)?.state !== current?.state) continue;
+          const result = inspectBackgroundProcesses(current, table, entry.candidates, commands);
           entry.candidates = result.candidates;
           entry.commandRunning = result.running;
           if (table && !result.alive) entry.agents.clear();
@@ -195,4 +244,4 @@ function createBackgroundWorkStore({ getEntry, onChange = () => {}, onSession = 
   };
 }
 
-module.exports = { SUBAGENT_TTL_MS, inspectBackgroundProcesses, agentTranscriptPaths, readAgentEvidence, listSessionSubagents, createBackgroundWorkStore };
+module.exports = { listProcessCommands, SUBAGENT_TTL_MS, inspectBackgroundProcesses, agentTranscriptPaths, readAgentEvidence, listSessionSubagents, createBackgroundWorkStore };

@@ -59,7 +59,7 @@ const {
   containsIgnoringWhitespace,
   detectBackgroundAgents,
   extractScreenLines,
-  findStructuralWaitingMatch,
+  findManagedStructuralWaitingMatch,
   findWaitingMatch,
   isOutputQuiescent,
   isWaitingCwdExcluded,
@@ -1663,7 +1663,7 @@ function checkWaiting(paneId) {
     ? containsIgnoringWhitespace(buffer, t.waitingOnsetMatch)
     : undefined;
   const waiting = nextWaitingState({ prev: t.waiting, matches, excluded, quiescent, onsetStillVisible });
-  const structuralWaiting = waiting && findStructuralWaitingMatch(buffer) !== null;
+  const structuralWaiting = waiting && findManagedStructuralWaitingMatch(buffer) !== null;
   // 点灯根拠（t.waitingOnsetMatch / t.waitingOnsetKey）の更新ルール自体は
   // nextWaitingOnset（純粋関数）に委ねる。判断基準の詳細・#91 への影響が無い理由は
   // 同関数のコメント参照。ここでは backfill 用の再探索だけを行う。

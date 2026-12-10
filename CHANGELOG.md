@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] 作業が終わったペインが「実行中」と表示され続け、閉じようとすると作業中の警告が出る問題を修正（[#696](https://github.com/vektor-inc/vk-terminals/issues/696)）
+
 ## 1.113.6
 
 - [ 不具合修正 ] tailscale serve で公開していると、設定パネルの初回登録用 URL がスマートフォンで開けないアドレスになる問題を修正し、「モバイルページの公開 URL」の設定を追加（[#673](https://github.com/vektor-inc/vk-terminals/issues/673)）

@@ -36,6 +36,98 @@ test('コマンドは連続した確認後に実行中になり、終了時は�
   f.processes(table(false)); await f.store.poll(); assert.equal(f.store.isRunning('pane'), false);
 });
 
+// Claude Code が作る watcher・git 本体・stopper を再現する。
+const watcherPrefix = '/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh ';
+function fsmonitorFixture(extraWork = false) {
+  const processes = table();
+  processes.set(22, { pid: 22, ppid: 20, pgid: 20, tpgid: 0, stat: 'S', lstart: start });
+  processes.set(23, { pid: 23, ppid: 21, pgid: 20, tpgid: 0, stat: 'S', lstart: start });
+  // 実機の ps args を省略せず使い、空白・引用符を含む設定値も再現する。
+  const git = "/opt/homebrew/bin/git -c protocol.ext.allow=never -c core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f -c submodule.recurse=false -c log.showSignature=false -c format.pretty=medium -c mailmap.blob= -c gc.auto=0 -c maintenance.auto=false -c diff.autoRefreshIndex=false -c hook.applypatch-msg.enabled=false -c hook.pre-applypatch.enabled=false -c hook.post-applypatch.enabled=false -c hook.pre-commit.enabled=false -c hook.pre-merge-commit.enabled=false -c hook.prepare-commit-msg.enabled=false -c hook.commit-msg.enabled=false -c hook.post-commit.enabled=false -c hook.pre-rebase.enabled=false -c hook.post-checkout.enabled=false -c hook.post-merge.enabled=false -c hook.pre-push.enabled=false -c hook.pre-receive.enabled=false -c hook.update.enabled=false -c hook.proc-receive.enabled=false -c hook.post-receive.enabled=false -c hook.post-update.enabled=false -c hook.reference-transaction.enabled=false -c hook.push-to-checkout.enabled=false -c hook.pre-auto-gc.enabled=false -c hook.post-rewrite.enabled=false -c hook.sendemail-validate.enabled=false -c hook.fsmonitor-watchman.enabled=false -c hook.p4-changelist.enabled=false -c hook.p4-prepare-changelist.enabled=false -c hook.p4-post-changelist.enabled=false -c hook.p4-pre-submit.enabled=false -c hook.post-index-change.enabled=false --literal-pathspecs -c core.hooksPath=/dev/null -c core.fsmonitor= -c core.askPass= -c core.quotePath=false -c core.safecrlf=false fsmonitor--daemon run";
+  const commands = new Map([
+    [20, { lstart: start, command: watcherPrefix + git }],
+    [21, { lstart: start, command: git }],
+    [22, { lstart: start, command: watcherPrefix + git }],
+    [23, { lstart: start, command: '/bin/sleep 60' }],
+  ]);
+  if (extraWork) processes.set(30, { pid: 30, ppid: 10, pgid: 30, tpgid: 0, stat: 'S', lstart: start });
+  return { processes, commands };
+}
+
+test('fsmonitor の3プロセス組とその子孫だけでは実行中にならない', async () => {
+  const { processes, commands } = fsmonitorFixture();
+  const f = fixture({ listProcessCommands: async () => commands });
+  f.processes(processes);
+  await f.store.poll(); await f.store.poll();
+  assert.equal(f.store.isRunning('pane'), false);
+  assert.equal(inspectBackgroundProcesses(snapshot, processes, new Set(), commands).candidates.size, 0);
+});
+
+test('実機の watcher・git 本体・stopper をそれぞれ単独でも除外する', () => {
+  const { commands } = fsmonitorFixture();
+  // 祖先の除外で git 本体の判定漏れが隠れないよう、1コマンドずつ検証する。
+  for (const pid of [20, 21, 22]) {
+    const details = new Map([[20, commands.get(pid)]]);
+    assert.equal(inspectBackgroundProcesses(snapshot, table(), new Set(), details).candidates.size, 0);
+  }
+});
+
+test('fsmonitor と本物の作業が同居すると実行中になる', async () => {
+  const { processes, commands } = fsmonitorFixture(true);
+  const f = fixture({ listProcessCommands: async () => commands }); f.processes(processes);
+  await f.store.poll(); await f.store.poll();
+  assert.equal(f.store.isRunning('pane'), true);
+  assert.equal(inspectBackgroundProcesses(snapshot, processes, new Set(), commands).candidates.size, 1);
+});
+
+test('コマンド取得失敗・欠落・開始時刻不一致では作業として数える', async () => {
+  for (const listProcessCommands of [async () => { throw Error('ps failed'); }, async () => new Map(),
+    async () => new Map([[20, { lstart: 'Fri Nov 6 12:00:01 2026', command: '/usr/bin/git fsmonitor--daemon run' }]])]) {
+    const f = fixture({ listProcessCommands }); f.processes(table());
+    await f.store.poll(); await f.store.poll();
+    assert.equal(f.store.isRunning('pane'), true);
+  }
+});
+
+test('fsmonitor を引数に含む別コマンドや run 以外は除外しない', () => {
+  for (const command of ['/bin/echo git fsmonitor--daemon run', '/usr/bin/git fsmonitor--daemon stop',
+    '/bin/sh -c git fsmonitor--daemon run', '/usr/bin/git fsmonitor--daemon run; sleep 60']) {
+    const commands = new Map([[20, { lstart: start, command }]]);
+    assert.equal(inspectBackgroundProcesses(snapshot, table(), new Set(), commands).candidates.size, 2);
+  }
+});
+
+test('追加 ps は候補だけを取得し、長い引数・欠落行・失敗を扱う', async () => {
+  const { listProcessCommands } = require('../utils/backgroundWork');
+  const commands = await listProcessCommands([20, 21], async (file, args, options) => {
+    assert.equal(file, 'ps');
+    assert.deepEqual(args, ['-ww', '-p', '20,21', '-o', 'pid=,lstart=,args=']);
+    assert.equal(options.timeout, 2000);
+    assert.equal(options.killSignal, 'SIGKILL');
+    return { stdout: ` 20 Fri Nov  6 12:00:00 2026 /usr/bin/git -c value=${'x'.repeat(2048)} fsmonitor--daemon run\ninvalid\n` };
+  });
+  assert.equal(commands.size, 1);
+  assert.equal(Date.parse(commands.get(20).lstart), Date.parse(start));
+  assert.ok(commands.get(20).command.endsWith('fsmonitor--daemon run'));
+  assert.equal((await listProcessCommands([20], async () => { throw Error('gone'); })).size, 0);
+});
+
+test('候補なしでは追加取得せず、fsmonitor の除外はサブエージェントを消さない', async () => {
+  let calls = 0;
+  const { processes, commands } = fsmonitorFixture();
+  const f = fixture({ listProcessCommands: async pids => {
+    calls++;
+    assert.deepEqual(pids, [20, 21, 22, 23]);
+    return commands;
+  } });
+  await f.store.poll(); assert.equal(calls, 0);
+  f.processes(processes); f.recordHookEvent();
+  await f.store.poll(); await f.store.poll();
+  assert.equal(calls, 2); assert.equal(f.store.isRunning('pane'), true);
+  f.recordHookEvent({ hook_event_name: 'SubagentStop' });
+  assert.equal(f.store.isRunning('pane'), false);
+});
+
 test('子孫のPID再利用後も追跡が続き、裏のコマンドを検出し続ける（#1136）', async () => {
   const { inspectLifecycle } = require('../utils/agentLifecycle');
   const mk = (pid, ppid, pgid, tpgid, lstart = start) => ({ pid, ppid, pgid, tpgid, stat: 'S', lstart });

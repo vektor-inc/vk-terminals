@@ -1,6 +1,6 @@
 # Changelog
 
-- [ 不具合修正 ] API ホストの変更が保存済みで再起動待ちだと分かり、ホストの種類に合った準備を確認できるよう修正（[#704](https://github.com/vektor-inc/vk-terminals/issues/704)）
+- [ 不具合修正 ] 設定パネルで API ホストを変えて保存すると、保存に失敗したように読める注意が出て、再起動前に何をすればよいか分からない問題を修正（[#704](https://github.com/vektor-inc/vk-terminals/issues/704)）
 
 ## 1.113.8
 

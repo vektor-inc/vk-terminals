@@ -64,23 +64,44 @@ test('保存値が実待ち受け先にも起動時設定にも未反映なら�
   assert.equal(result.address, 'http://127.0.0.1:13847/');
   assert.equal(result.copy, true);
   assert.match(result.message, /API ホストの変更（100\.101\.102\.103）は保存済みです/);
-  assert.match(result.message, /再起動すると反映されます/);
-  assert.match(result.message, /起動時のアドレス 127\.0\.0\.1/);
-  assert.match(result.message, /スマートフォンからは開けません/);
-  assert.match(result.message, /このパソコンを Tailscale に接続してください/);
-  assert.doesNotMatch(result.message, /ホスト名/);
+  assert.match(result.message, /反映するには、このパソコンを Tailscale に接続してから、vk-terminals を再起動してください。/);
+  assert.match(result.message, /今は起動時のアドレス 127\.0\.0\.1 で待ち受けていて、スマートフォンからは開けません。/);
+  assert.doesNotMatch(result.message, /この名前で|割り当てられていることを確かめて/);
 });
 
 test('ホスト名の保存待ちはホスト名向けの準備だけを案内する', () => {
   const result = getApiServerStatusPresentation(listening({ savedHost: 'my-pc.example.ts.net' }));
-  assert.match(result.message, /この名前でこのパソコンに接続できることを確かめてください/);
+  assert.match(result.message, /反映するには、この名前でこのパソコンに接続できることを確かめてから、vk-terminals を再起動してください。/);
   assert.doesNotMatch(result.message, /Tailscale に接続/);
 });
 
 test('通常の IP アドレスの保存待ちは割り当て確認だけを案内する', () => {
   const result = getApiServerStatusPresentation(listening({ savedHost: '192.0.2.20' }));
-  assert.match(result.message, /このアドレスがこのパソコンに割り当てられていることを確かめてください/);
+  assert.match(result.message, /反映するには、このアドレスがこのパソコンに割り当てられていることを確かめてから、vk-terminals を再起動してください。/);
   assert.doesNotMatch(result.message, /Tailscale に接続|この名前で/);
+});
+
+test('Tailscale の IPv4 境界と IPv6 は接続案内に分類し、それ以外の IP は割り当て確認にする', () => {
+  const cases = [
+    ['100.63.255.255', false],
+    ['100.64.0.1', true],
+    ['100.127.255.255', true],
+    ['100.128.0.1', false],
+    ['fd7a:115c:a1e0::1', true],
+    ['[FD7A:115C:A1E0::1]', true],
+    ['fe80::1', false],
+  ];
+  for (const [host, isTailscale] of cases) {
+    const result = getApiServerStatusPresentation(listening({ savedHost: host }));
+    assert.equal(result.message.includes('このパソコンを Tailscale に接続してから'), isTailscale, host);
+    assert.equal(result.message.includes('このアドレスがこのパソコンに割り当てられていることを確かめてから'), !isTailscale, host);
+  }
+});
+
+test('角括弧付き大文字の Tailscale IPv6 は接続案内を出す', () => {
+  const result = getApiServerStatusPresentation(listening({ savedHost: '[FD7A:115C:A1E0::1]' }));
+  assert.match(result.message, /反映するには、このパソコンを Tailscale に接続してから、vk-terminals を再起動してください。/);
+  assert.doesNotMatch(result.message, /割り当てられていることを確かめて|この名前で/);
 });
 
 test('常に使える保存値が未反映なら準備を求めず再起動だけを案内する', () => {
@@ -92,7 +113,7 @@ test('常に使える保存値が未反映なら準備を求めず再起動だ�
     }));
     assert.match(
       result.message,
-      /API ホストの変更（[^）]+）は保存済みです。vk-terminals を再起動すると反映されます。今は起動時のアドレス [^。]+。この状態では、このアドレスに届く端末からはまだ開けます。/
+      /API ホストの変更（[^）]+）は保存済みです。反映するには、vk-terminals を再起動してください。今は起動時のアドレス [^。]+で待ち受けていて、このアドレスに届く端末からは開けます。/
     );
     assert.doesNotMatch(result.message, /再起動する前に|Tailscale に接続|この名前で/);
   }
@@ -106,7 +127,7 @@ test('未反映でも実待ち受け先が外部到達可能ならスマート�
   }));
   assert.equal(result.tone, 'warning');
   assert.doesNotMatch(result.message, /スマートフォンからは開けません/);
-  assert.match(result.message, /この状態では、このアドレスに届く端末からはまだ開けます/);
+  assert.match(result.message, /このアドレスに届く端末からは開けます/);
 });
 
 test('フォールバック事実がある場合だけ割り当てエラーとして案内する', () => {
@@ -119,10 +140,9 @@ test('フォールバック事実がある場合だけ割り当てエラーと�
   assert.equal(result.tone, 'warning');
   assert.equal(result.label, '注意');
   assert.equal(result.address, 'http://127.0.0.1:13847/');
-  assert.match(result.message, /起動時の API ホスト/);
-  assert.match(result.message, /スマートフォンからは開けません/);
-  assert.match(result.message, /Tailscale に接続してください/);
-  assert.doesNotMatch(result.message, /ホスト名/);
+  assert.match(result.message, /起動時の API ホスト（100\.101\.102\.103）が、このパソコンで使えなかったため、127\.0\.0\.1 で待ち受けています。/);
+  assert.match(result.message, /Tailscale に接続してから vk-terminals を再起動すると、保存した API ホストで待ち受けます。/);
+  assert.doesNotMatch(result.message, /この名前で|割り当てられていることを確かめて/);
 });
 
 test('ホスト名へフォールバックした場合はホスト名向けの準備だけを案内する', () => {
@@ -130,7 +150,7 @@ test('ホスト名へフォールバックした場合はホスト名向けの�
     startupHost: 'my-pc.example.ts.net', savedHost: 'my-pc.example.ts.net',
     actualHost: '127.0.0.1', fellBack: true,
   }));
-  assert.match(result.message, /この名前でこのパソコンに接続できることを確かめてください/);
+  assert.match(result.message, /この名前でこのパソコンに接続できることを確かめてから vk-terminals を再起動すると、保存した API ホストで待ち受けます。/);
   assert.doesNotMatch(result.message, /Tailscale に接続/);
 });
 
@@ -168,7 +188,7 @@ test('MagicDNS 名が Tailscale IP へ解決されてもフォールバック警
   assert.equal(result.tone, 'success');
   assert.equal(result.label, '正常');
   assert.equal(result.address, 'http://100.101.102.103:13847/');
-  assert.doesNotMatch(result.message, /まだ反映されていません|割り当てられていなかった/);
+  assert.doesNotMatch(result.message, /再起動すると反映|起動時の API ホスト|反映するには/);
 });
 
 test('ポート使用中は API サーバーが起動していないエラーを表示する', () => {

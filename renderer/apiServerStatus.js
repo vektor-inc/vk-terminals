@@ -40,21 +40,45 @@ function isAlwaysAvailableHost(host) {
   return isLoopbackHost(host) || isWildcardHost(host) || host === 'localhost';
 }
 
-function getHostPreparationNote(host) {
-  // API ホストの許可リストは main プロセス専用で renderer から参照できないため、表示用の分類をここに置く。
-  if (isAlwaysAvailableHost(host)) return '';
-  if (/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:\d{1,3})\.(?:\d{1,3})$/.test(host)) {
-    return '再起動する前に、このパソコンを Tailscale に接続してください。';
-  }
-  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) || /^\[?[0-9a-f:]+\]?$/i.test(host) && host.includes(':')) {
-    return '再起動する前に、このアドレスがこのパソコンに割り当てられていることを確かめてください。';
-  }
-  return '再起動する前に、この名前でこのパソコンに接続できることを確かめてください。';
+function classifyHostPreparation(host) {
+  if (isAlwaysAvailableHost(host)) return 'always';
+  const normalizedHost = host.replace(/^\[|\]$/g, '').toLowerCase();
+  // renderer/urlSafety.js と同じ Tailscale 範囲を使い、URL パーサー相当の IPv6 括弧と大文字小文字の正規化を行う。
+  if (/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(normalizedHost)
+    || normalizedHost.startsWith('fd7a:115c:a1e0:')) return 'tailscale';
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(normalizedHost) || /^[0-9a-f:]+$/.test(normalizedHost) && normalizedHost.includes(':')) return 'ip';
+  return 'hostname';
 }
 
-function getRestartMessage(host, actualHost, currentNote) {
-  const preparationNote = getHostPreparationNote(host);
-  return `API ホストの変更（${host}）は保存済みです。vk-terminals を再起動すると反映されます。今は起動時のアドレス ${actualHost} で待ち受けています。${currentNote}${preparationNote}`;
+function getHostPreparationNote(host) {
+  const type = classifyHostPreparation(host);
+  if (type === 'always') return '';
+  if (type === 'tailscale') return 'このパソコンを Tailscale に接続してから、vk-terminals を再起動してください。';
+  if (type === 'ip') return 'このアドレスがこのパソコンに割り当てられていることを確かめてから、vk-terminals を再起動してください。';
+  return 'この名前でこのパソコンに接続できることを確かめてから、vk-terminals を再起動してください。';
+}
+
+function getPreparationAction(host, fallback) {
+  const type = classifyHostPreparation(host);
+  if (type === 'always') return fallback
+    ? 'vk-terminals を再起動すると、保存した API ホストで待ち受けます。'
+    : '反映するには、vk-terminals を再起動してください。';
+  if (type === 'tailscale') return fallback
+    ? 'Tailscale に接続してから vk-terminals を再起動すると、保存した API ホストで待ち受けます。'
+    : '反映するには、このパソコンを Tailscale に接続してから、vk-terminals を再起動してください。';
+  if (type === 'ip') return fallback
+    ? 'このアドレスがこのパソコンに割り当てられていることを確かめてから vk-terminals を再起動すると、保存した API ホストで待ち受けます。'
+    : '反映するには、このアドレスがこのパソコンに割り当てられていることを確かめてから、vk-terminals を再起動してください。';
+  return fallback
+    ? 'この名前でこのパソコンに接続できることを確かめてから vk-terminals を再起動すると、保存した API ホストで待ち受けます。'
+    : '反映するには、この名前でこのパソコンに接続できることを確かめてから、vk-terminals を再起動してください。';
+}
+
+function getRestartMessage(host, actualHost) {
+  const currentNote = isLoopbackHost(actualHost)
+    ? `今は起動時のアドレス ${actualHost} で待ち受けていて、スマートフォンからは開けません。`
+    : `今は起動時のアドレス ${actualHost} で待ち受けていて、このアドレスに届く端末からは開けます。`;
+  return `API ホストの変更（${host}）は保存済みです。${getPreparationAction(host, false)}${currentNote}`;
 }
 
 function getApiServerStatusPresentation(status) {
@@ -126,10 +150,13 @@ function getApiServerStatusPresentation(status) {
   }
 
   if (safeStatus.fellBack === true && savedHost !== actualHost) {
+    const impactNote = isLoopbackHost(actualHost)
+      ? 'この状態ではスマートフォンからは開けません。'
+      : 'このアドレスに届く端末からは開けます。';
     return {
       tone: 'warning',
       label: '注意',
-      message: `起動時の API ホスト（${startupHost}）を使えなかったため、${actualHost} で待ち受けています。${isLoopbackHost(actualHost) ? 'この状態ではスマートフォンからは開けません。' : 'このアドレスに届く端末からは開けます。'}vk-terminals を再起動すると保存済みの設定が反映されます。${getHostPreparationNote(savedHost)}`,
+      message: `起動時の API ホスト（${startupHost}）が、このパソコンで使えなかったため、${actualHost} で待ち受けています。${impactNote}${getPreparationAction(savedHost, true)}`,
       address,
       copy: !isWildcardHost(actualHost),
     };

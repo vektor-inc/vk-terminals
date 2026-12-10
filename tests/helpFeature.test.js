@@ -124,7 +124,7 @@ test('単体の通常保存では反映確認の例外後も成功表示で自�
     validatable: [], isInvalidVisibleEntry: () => false, msg, configFailedFiles: [],
     internalBrowserOpen: false, settingsInteractionRevision: 0,
     savedFieldValues: {}, getCurrentSettingValues: () => ({}),
-    lockSettingsFooter() {}, syncDirtyTabs() {}, refreshSettingsContentSavedValues() {},
+    lockSettingsFooter() {}, syncDirtyTabs() {}, refreshSettingsContentSavedValues() {}, refreshMobileUrlSource() {},
     autoClose,
     VKIpc: { async invoke(channel) {
       if (channel === 'settings:save') { saved = true; return { ok: true, writtenKeys: [] }; }

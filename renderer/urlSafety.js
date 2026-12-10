@@ -28,6 +28,17 @@
     return typeof url === 'string' && url.length <= MAX_SAFE_HTTP_URL_LENGTH && isHttpUrl(url);
   }
 
+  // Tailscale 経由の HTTP はトンネル側で暗号化されるため、平文通信の注意から除く。
+  // URL パーサーで IPv6 の省略表記・大文字小文字を正規化してから範囲を調べる。
+  function isUnencryptedPublicUrl(origin) {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (host.endsWith('.ts.net') || host.startsWith('fd7a:115c:a1e0:')) return false;
+    const tailscaleIpv4 = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(host);
+    return !tailscaleIpv4;
+  }
+
   // 保存する URL は HTTP(S) の絶対 URL に限定し、空欄と不正入力を区別する。
   function normalizeOptionalHttpUrl(input) {
     if (input == null) return '';
@@ -83,6 +94,7 @@
     MAX_SAFE_HTTP_URL_LENGTH,
     isHttpUrl,
     isSafeHttpUrl,
+    isUnencryptedPublicUrl,
     normalizeOptionalHttpUrl,
     resolveBrowserAddress,
     normalizeBrowserAddress,

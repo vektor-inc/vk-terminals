@@ -34,7 +34,7 @@ const { normalizeConfirmClose, shouldConfirmClose } = window.VKCloseConfirm;
 // 認証要否の実判定（shouldRequireAuth）に使う isLoopbackHost 自体には 'localhost' を
 // 足していないので、ここでは案内専用の関数だけを使う（PR #315 安藤のレビュー指摘）。
 const { isLoopbackDisplayValue } = window.VKLoopbackHost;
-const { isSafeHttpUrl, normalizeOptionalHttpUrl, resolveBrowserAddress } = window.VKUrlSafety;
+const { isSafeHttpUrl, isUnencryptedPublicUrl, normalizeOptionalHttpUrl, resolveBrowserAddress } = window.VKUrlSafety;
 // ペイン内 URL の Cmd/Ctrl+クリック対応（issue #349）。折り返し行をまたぐ URL の検出・
 // バッファ位置への変換は renderer/terminalLinkProvider.js（xterm.js の
 // registerLinkProvider を自前実装）が担う。詳しい採用理由は同ファイル冒頭のコメント参照。
@@ -7038,6 +7038,8 @@ function renderApiTokenPanel(persisted) {
       <button type="button" class="settings-content-apitoken-btn" data-apitoken-url-reveal aria-pressed="false">表示</button>
       <button type="button" class="settings-content-apitoken-btn" data-apitoken-url-copy aria-label="コピー: 初回登録用の URL">コピー</button>
     </div>
+    <p class="settings-content-apitoken-source" data-mobile-url-source>作成元: 確認中…</p>
+    <div class="settings-content-apitoken-warnings" data-mobile-url-warning hidden></div>
     <span class="settings-content-copy-status" data-apitoken-copy-status role="status"></span>
     <span class="settings-content-apitoken-error" data-apitoken-error role="alert"></span>
 
@@ -7894,6 +7896,7 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
   // ためのフック（issue #380 安藤のレビュー指摘）。保存でファイルの中身が変わったのに
   // 取り直さないと、保存後も編集を続けた場合に savedValue が古い値を表示し続ける。
   let refreshSettingsContentSavedValues = () => {};
+  let refreshMobileUrlSource = () => {};
 
   if (useTabbedSettings) {
     const tablist = modal.querySelector('.settings-tabs');
@@ -8159,6 +8162,58 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
       const tokenErrorEl = apiTokenPanel.querySelector('[data-apitoken-error]');
       const reissueBtn = apiTokenPanel.querySelector('[data-apitoken-reissue]');
       const reissueStatusEl = apiTokenPanel.querySelector('[data-apitoken-reissue-status]');
+      let sourceRequest = 0;
+      refreshMobileUrlSource = async () => {
+        if (apiTokenPanel.closest('[role="tabpanel"]')?.hidden) return;
+        const request = ++sourceRequest;
+        const sourceEl = apiTokenPanel.querySelector('[data-mobile-url-source]');
+        const warningEl = apiTokenPanel.querySelector('[data-mobile-url-warning]');
+        sourceEl.textContent = '作成元: 確認中…';
+        warningEl.hidden = true;
+        try {
+          const info = await VKIpc.invoke('settings:mobile-url-source');
+          if (request !== sourceRequest || !modal.isConnected) return;
+          const labels = { configured: '公開 URL の設定', tailscale: 'tailscale serve から自動検出', listener: '待ち受けアドレス' };
+          const address = info.source === 'listener' ? new URL(info.origin).hostname : info.origin;
+          sourceEl.textContent = `作成元: ${labels[info.source]}（${address}）${info.invalidPublicUrl ? ' 公開 URL の設定が正しくないため使っていません。モバイルページの公開 URL を確認してください。' : ''}`;
+          if (info.invalidPublicUrl) {
+            sourceEl.insertAdjacentHTML('beforeend', renderSettingsTabContent([
+              { type: 'tabLink', tab: 'general', field: 'mobilePublicUrl', label: '公開 URL の設定へ移動' },
+            ], tabIndexById));
+          }
+          let message = '';
+          let field = '';
+          let label = '';
+          if (info.source === 'listener' && info.loopback) {
+            message = 'この URL はこのパソコンでしか開けません。スマートフォンで開くには、tailscale serve の公開アドレス（https://〜.ts.net）を「モバイルページの公開 URL」に入力してください。';
+            field = 'mobilePublicUrl';
+            label = '公開 URL の設定へ移動';
+          } else if (info.source !== 'listener' && info.loopback && !info.apiRequireAuthAlwaysRuntime) {
+            message = info.apiRequireAuthAlways
+              ? '「常にアクセストークン認証を必須にする」はまだ反映されていません。vk-terminals を再起動すると、この URL を開けるようになります。'
+              : 'この URL を開くには、「常にアクセストークン認証を必須にする」を有効にして vk-terminals を再起動してください。';
+            field = 'apiRequireAuthAlways';
+            label = '認証の設定へ移動';
+          }
+          warningEl.innerHTML = message ? `<div class="settings-content-apitoken-notice"><div class="settings-content-callout" data-tone="warning" role="status"><span class="settings-content-callout-label">注意</span><p class="settings-content-callout-text">${escText(message)}</p></div>${renderSettingsTabContent([{ type: 'tabLink', tab: 'general', field, label }], tabIndexById)}</div>` : '';
+          // 認証の案内に続けて、公開 URL の通信方式を案内する。
+          const publicUrl = new URL(info.origin);
+          const insecurePublicUrl = info.source === 'configured' && isUnencryptedPublicUrl(info.origin)
+            && !isLoopbackDisplayValue(publicUrl.hostname.replace(/^\[|\]$/g, ''));
+          if (insecurePublicUrl) {
+            warningEl.innerHTML += `<div class="settings-content-apitoken-notice">${renderSettingsTabContent([
+              { type: 'callout', tone: 'warning', text: 'この公開 URL は暗号化されない http のため、アクセストークンが盗み見られるおそれがあります。https の公開アドレスを「モバイルページの公開 URL」に入力してください。' },
+              { type: 'tabLink', tab: 'general', field: 'mobilePublicUrl', label: '公開 URL の設定へ移動' },
+            ], tabIndexById)}</div>`;
+          }
+          warningEl.hidden = !message && !insecurePublicUrl;
+        } catch {
+          if (request === sourceRequest) sourceEl.textContent = '作成元: 確認できませんでした。タブを開き直してください。';
+        }
+      };
+      onSettingsTabChangedCallbacks.push(() => refreshMobileUrlSource());
+      refreshMobileUrlSource();
+
       let urlRevealed = false;
       let urlCopyResetTimer = null;
 
@@ -9031,7 +9086,10 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
       restoredHomeButton = null;
     }
     if (autoClose.isClosed) return !!res?.ok;
-    if (res?.ok || writtenKeys.length > 0) refreshSettingsContentSavedValues();
+    if (res?.ok || writtenKeys.length > 0) {
+      refreshSettingsContentSavedValues();
+      refreshMobileUrlSource();
+    }
     if (res?.ok) {
       // dirty 解除でフッターの構成が変わらないよう、先に固定してから解除する。
       lockSettingsFooter();

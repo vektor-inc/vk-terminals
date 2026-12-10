@@ -36,43 +36,43 @@ test.describe('新規ペイン起動設定（issue #143 / PR #144）', () => {
     });
 
     // ── (1) 設定パネルに新規ペイン設定が表示される ────────────────────────────
-    // 組み込みディスクリプタの描画順は apiHost=0 / newPaneStartupDir=1 /
-    // newPaneAutoLaunchClaude=2 / initialCommand=3。field id は描画順採番なので、
-    // 「API ホストの直下」に 2 項目が並ぶことを id の連番で担保する。
-    test('設定パネルに新規ペイン設定が API ホストの直下に表示される', async () => {
+    // 公開 URL の次に、新規ペインの設定が続くことを確認する。
+    test('設定パネルに新規ペイン設定が公開 URL の直下に表示される', async () => {
       // 設定モーダルを開く（組み込みディスクリプタで描画される）。
       await win.evaluate(() => window.openSettingsModal());
       await win.waitForSelector('.settings-modal', { state: 'visible' });
-      await win.waitForSelector('#set-field-1', { state: 'visible' });
+      await win.waitForSelector('#set-field-2', { state: 'visible' });
 
-      // 直上が API ホスト（field-0）であること（＝「API ホストの直下」に並ぶ）。
+      // 直上の公開 URL と API ホストを確認する。
       await expect(win.locator('label[for="set-field-0"]')).toHaveText('API ホスト');
 
+      await expect(win.locator('label[for="set-field-1"]')).toHaveText('モバイルページの公開 URL');
+
       // (1) 新規ペイン初期ディレクトリ（text）: ラベル・placeholder・help を確認。
-      const dirInput = win.locator('#set-field-1');
+      const dirInput = win.locator('#set-field-2');
       await expect(dirInput).toBeVisible();
       await expect(dirInput).toHaveAttribute('type', 'text');
       await expect(dirInput).toHaveAttribute('placeholder', '/path/to/project');
-      await expect(win.locator('label[for="set-field-1"]'))
+      await expect(win.locator('label[for="set-field-2"]'))
         .toHaveText('新規ペインを開く時の初期ディレクトリ');
       // help に「未入力／存在しないパスはホームで起動」の旨が含まれること。
-      await expect(win.locator('#set-field-1-help')).toContainText('ホームディレクトリで起動');
+      await expect(win.locator('#set-field-2-help')).toContainText('ホームディレクトリで起動');
 
       // (2) Claude 自動起動（boolean → checkbox）: ラベル・型・既定オフ・help を確認。
-      const claudeCheck = win.locator('#set-field-2');
+      const claudeCheck = win.locator('#set-field-3');
       await expect(claudeCheck).toBeVisible();
       await expect(claudeCheck).toHaveAttribute('type', 'checkbox');
       // boolean は <label class="settings-check"> 内の <span class="settings-label"> がラベル。
       await expect(
-        win.locator('label.settings-check', { has: win.locator('#set-field-2') })
+        win.locator('label.settings-check', { has: win.locator('#set-field-3') })
           .locator('.settings-label')
       ).toHaveText('AI（Claude Code / Codex）を自動的に起動する');
       // 既定 false（default:false）で未チェック表示。
       await expect(claudeCheck).not.toBeChecked();
-      await expect(win.locator('#set-field-2-help')).toContainText('素のターミナル');
+      await expect(win.locator('#set-field-3-help')).toContainText('素のターミナル');
 
-      // (3) その下に初期コマンド（field-3）が続く（＝2 項目が API ホストと初期コマンドの間に入る）。
-      await expect(win.locator('label[for="set-field-3"]')).toHaveText('初期コマンド');
+      // (3) その下に初期コマンドが続く。
+      await expect(win.locator('label[for="set-field-4"]')).toHaveText('初期コマンド');
 
       // .settings-modal は role="dialog" aria-modal="true" でフォーカストラップと
       // Escape レイヤを張る要素（renderer/app.js）。開いたまま次のテストへ渡さないよう、

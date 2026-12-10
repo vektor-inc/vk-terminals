@@ -21,6 +21,7 @@ function createSettingsSaveHarness(initialValues, save, labels = {}, isInvalid =
   const payloads = [];
   const notices = [];
   const refreshes = [];
+  const mobileUrlRefreshes = [];
   const msg = {};
   const autoCloses = [];
   const dirtyValues = {};
@@ -50,6 +51,7 @@ function createSettingsSaveHarness(initialValues, save, labels = {}, isInvalid =
       Object.assign(dirtyValues, changes);
     },
     refreshSettingsContentSavedValues() { refreshes.push('saved-values'); },
+    refreshMobileUrlSource() { mobileUrlRefreshes.push(true); },
     refreshConfigReflection() { refreshes.push('reflection'); },
   });
   const { saveSettings, edit } = vm.runInContext(`
@@ -62,7 +64,7 @@ function createSettingsSaveHarness(initialValues, save, labels = {}, isInvalid =
       clearStaleSettingsMessage();
     } })
   `, context);
-  return { saveSettings, edit, savedFieldValues, values, payloads, notices, refreshes, msg, autoCloses, dirtyValues, context };
+  return { saveSettings, edit, savedFieldValues, values, payloads, notices, refreshes, mobileUrlRefreshes, msg, autoCloses, dirtyValues, context };
 }
 
 test('ホームだけの保存と変更のない再保存では外部設定を送信しない', async () => {
@@ -496,13 +498,14 @@ test('部分成功の通知は編集・形式エラー・応答待ちを経て�
   assert.match(msg.textContent, /^保存しました。/);
 });
 
-test('変更なしの保存成功でも表の保存済み値と設定反映状態を取り直す', async () => {
-  const { saveSettings, payloads, refreshes } = createSettingsSaveHarness(
+test('変更なしの保存成功でも表・公開 URL の作成元・設定反映状態を取り直す', async () => {
+  const { saveSettings, payloads, refreshes, mobileUrlRefreshes } = createSettingsSaveHarness(
     { first: 'original' }, () => ({ ok: true, writtenKeys: [] }),
   );
   assert.equal(await saveSettings(), true);
   assert.deepEqual(payloads, [{}]);
   assert.deepEqual(refreshes, ['saved-values', 'reflection']);
+  assert.equal(mobileUrlRefreshes.length, 1);
 });
 
 test('閉じた後に案内を再表示し、ホームに残っているフォーカスだけを案内へ移す', async () => {

@@ -42,7 +42,8 @@ function fsmonitorFixture(extraWork = false) {
   const processes = table();
   processes.set(22, { pid: 22, ppid: 20, pgid: 20, tpgid: 0, stat: 'S', lstart: start });
   processes.set(23, { pid: 23, ppid: 21, pgid: 20, tpgid: 0, stat: 'S', lstart: start });
-  const git = '/opt/homebrew/bin/git -c core.fsmonitor= fsmonitor--daemon run';
+  // 実機の ps args を省略せず使い、空白・引用符を含む設定値も再現する。
+  const git = "/opt/homebrew/bin/git -c protocol.ext.allow=never -c core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f -c submodule.recurse=false -c log.showSignature=false -c format.pretty=medium -c mailmap.blob= -c gc.auto=0 -c maintenance.auto=false -c diff.autoRefreshIndex=false -c hook.applypatch-msg.enabled=false -c hook.pre-applypatch.enabled=false -c hook.post-applypatch.enabled=false -c hook.pre-commit.enabled=false -c hook.pre-merge-commit.enabled=false -c hook.prepare-commit-msg.enabled=false -c hook.commit-msg.enabled=false -c hook.post-commit.enabled=false -c hook.pre-rebase.enabled=false -c hook.post-checkout.enabled=false -c hook.post-merge.enabled=false -c hook.pre-push.enabled=false -c hook.pre-receive.enabled=false -c hook.update.enabled=false -c hook.proc-receive.enabled=false -c hook.post-receive.enabled=false -c hook.post-update.enabled=false -c hook.reference-transaction.enabled=false -c hook.push-to-checkout.enabled=false -c hook.pre-auto-gc.enabled=false -c hook.post-rewrite.enabled=false -c hook.sendemail-validate.enabled=false -c hook.fsmonitor-watchman.enabled=false -c hook.p4-changelist.enabled=false -c hook.p4-prepare-changelist.enabled=false -c hook.p4-post-changelist.enabled=false -c hook.p4-pre-submit.enabled=false -c hook.post-index-change.enabled=false --literal-pathspecs -c core.hooksPath=/dev/null -c core.fsmonitor= -c core.askPass= -c core.quotePath=false -c core.safecrlf=false fsmonitor--daemon run";
   const commands = new Map([
     [20, { lstart: start, command: watcherPrefix + git }],
     [21, { lstart: start, command: git }],
@@ -60,6 +61,15 @@ test('fsmonitor の3プロセス組とその子孫だけでは実行中になら
   await f.store.poll(); await f.store.poll();
   assert.equal(f.store.isRunning('pane'), false);
   assert.equal(inspectBackgroundProcesses(snapshot, processes, new Set(), commands).candidates.size, 0);
+});
+
+test('実機の watcher・git 本体・stopper をそれぞれ単独でも除外する', () => {
+  const { commands } = fsmonitorFixture();
+  // 祖先の除外で git 本体の判定漏れが隠れないよう、1コマンドずつ検証する。
+  for (const pid of [20, 21, 22]) {
+    const details = new Map([[20, commands.get(pid)]]);
+    assert.equal(inspectBackgroundProcesses(snapshot, table(), new Set(), details).candidates.size, 0);
+  }
 });
 
 test('fsmonitor と本物の作業が同居すると実行中になる', async () => {

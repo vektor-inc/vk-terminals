@@ -37,7 +37,8 @@ function isFsmonitorCommand(command) {
   if (typeof command !== 'string') return false;
   // Claude Code の既知の watcher/stopper と git 本体だけを認める。
   if (command.startsWith(FSMONITOR_WRAPPER)) command = command.slice(FSMONITOR_WRAPPER.length);
-  return /^(?:\/[^\s"';|&]+\/)?git(?:\s+-c\s+(?:[^\s"';|&]+|'[^']*'|"[^"$`]*"))*\s+fsmonitor--daemon\s+run\s*$/.test(command);
+  // ps の args は argv の空白連結なので、設定値の内部は構文解析しない。
+  return /^(?:\/[^\s]+\/)?git\s(?:.*\s)?fsmonitor--daemon\s+run$/.test(command);
 }
 
 // 同じ PID でも開始時刻が変われば、次の確認から数え直す。
@@ -54,8 +55,9 @@ function inspectBackgroundProcesses(snapshot, processes, previous = new Set(), c
   });
   const candidates = new Set();
   for (const p of processes.values()) {
-    if (/^[ZX]/.test(p.stat) || ignored.some(parent => isDescendant(processes, p.pid, parent.pid, parent.lstart))) continue;
+    if (/^[ZX]/.test(p.stat)) continue;
     if (roots.some(root => p.pgid !== root.pgid && p.tpgid <= 0 && isDescendant(processes, p.pid, root.pid, root.lstart))) {
+      if (ignored.some(parent => isDescendant(processes, p.pid, parent.pid, parent.lstart))) continue;
       candidates.add(`${p.pid}:${p.lstart}`);
     }
   }

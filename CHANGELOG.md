@@ -1,5 +1,7 @@
 # Changelog
 
+## 1.113.6
+
 - [ 不具合修正 ] tailscale serve で公開していると、設定パネルの初回登録用 URL がスマートフォンで開けないアドレスになる問題を修正し、「モバイルページの公開 URL」の設定を追加（[#673](https://github.com/vektor-inc/vk-terminals/issues/673)）
 - [ 不具合修正 ] AI がバックグラウンドの処理を待っているだけのペインに「入力待ち」が表示される問題を修正（[#690](https://github.com/vektor-inc/vk-terminals/issues/690)）
 - [ 開発環境 ] Codex 手順の操作一覧を確かめる補助テストが、vk-agents v0.48.25 の手順書の行の移動に追随しておらず失敗する問題を修正

@@ -488,8 +488,9 @@ test('保持役停止後も別ソケットの tmux サーバーは動く', t => 
   } finally {
     try { execFileSync(tmux, ['-S', otherSocket, 'kill-server'], { env }); } catch (_) {}
     try { holder?.disconnect(); } catch (_) {}
-    fs.rmSync(first, { recursive: true, force: true });
-    fs.rmSync(second, { recursive: true, force: true });
+    // 停止した tmux が終わりきる前に片付けると ENOTEMPTY になることがあるため、再試行する
+    fs.rmSync(first, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    fs.rmSync(second, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

@@ -50,14 +50,6 @@ function classifyHostPreparation(host) {
   return 'hostname';
 }
 
-function getHostPreparationNote(host) {
-  const type = classifyHostPreparation(host);
-  if (type === 'always') return '';
-  if (type === 'tailscale') return 'このパソコンを Tailscale に接続してから、vk-terminals を再起動してください。';
-  if (type === 'ip') return 'このアドレスがこのパソコンに割り当てられていることを確かめてから、vk-terminals を再起動してください。';
-  return 'この名前でこのパソコンに接続できることを確かめてから、vk-terminals を再起動してください。';
-}
-
 function getPreparationAction(host, fallback) {
   const type = classifyHostPreparation(host);
   if (type === 'always') return fallback
@@ -137,13 +129,10 @@ function getApiServerStatusPresentation(status) {
   // 直したケースなので「未反映」とは案内しない。起動時設定との一致も見ることで、
   // localhost → ::1 のような正常な名前解決を未反映と誤認しない。
   if (savedHost !== actualHost && savedHost !== startupHost) {
-    const currentNote = isLoopbackHost(actualHost)
-      ? 'この状態ではスマートフォンからは開けません。'
-      : 'この状態では、このアドレスに届く端末からはまだ開けます。';
     return {
       tone: 'warning',
       label: '注意',
-      message: getRestartMessage(savedHost, actualHost, currentNote),
+      message: getRestartMessage(savedHost, actualHost),
       address,
       copy: !isWildcardHost(actualHost),
     };

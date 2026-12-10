@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { applyDisplayControls } = require('../renderer/terminalDisplay');
+const { applyDisplayControls, createDisplayScreen } = require('../renderer/terminalDisplay');
 const { applyCarriageReturns, stripAnsi } = require('../renderer/mobilePreviewText');
 const { appendAnsiForDisplay, stripAnsiForDisplay } = require('../utils/stripAnsi');
 
@@ -19,6 +19,55 @@ const DISPLAY_CASES = [
   ['single esc removal', '\x1b7saved'],
   ['control char removal', 'a\x00b\x08c'],
 ];
+
+// tmux の文字集合指定が入力欄の文字として残らないことを確かめる。
+for (const [label, chunks] of [
+  ['single', ['❯ \x1b(B\x1b[m']],
+  ['repeated', ['❯ \x1b(B\x1b[m\x1b(B\x1b[m']],
+  ['split final', ['❯ \x1b(', 'B\x1b[m']],
+  ['split ESC', ['❯ \x1b', '(B\x1b[m']],
+]) {
+  test(`terminal display: charset ${label}`, () => {
+    const screen = createDisplayScreen();
+    for (const chunk of chunks) {
+      screen.write(chunk);
+      assert.equal(screen.text(), '❯ ');
+    }
+  });
+}
+
+test('terminal display: 中間バイトを含む文字集合指定を全チャンク境界で読み捨てる', () => {
+  for (const selector of ['(', ')', '*', '+', '-', '.', '/']) {
+    for (const intermediates of ['', '%']) {
+      const sequence = `\x1b${selector}${intermediates}B`;
+      for (let split = 1; split < sequence.length; split += 1) {
+        const screen = createDisplayScreen();
+        screen.write('❯ ' + sequence.slice(0, split));
+        assert.equal(screen.text(), '❯ ');
+        screen.write(sequence.slice(split) + 'ok');
+        assert.equal(screen.text(), '❯ ok');
+      }
+    }
+  }
+});
+
+test('terminal display: 長すぎる中間バイト列も終端まで捨てて通常出力へ戻る', () => {
+  const screen = createDisplayScreen();
+  screen.write('❯ \x1b(' + '%'.repeat(4096));
+  screen.write('%%');
+  assert.equal(screen.text(), '❯ ');
+  screen.write('Bok');
+  assert.equal(screen.text(), '❯ ok');
+});
+
+test('terminal display: 不正な文字集合指定の後ろの改行と ESC 列を処理する', () => {
+  for (const intermediates of ['(', '(' + '%'.repeat(4096)]) {
+    const screen = createDisplayScreen();
+    screen.write('abc\x1b' + intermediates);
+    screen.write('\x1b[2K\rOK\nnext');
+    assert.equal(screen.text(), 'OK\nnext');
+  }
+});
 
 test('terminal display: 全角・絵文字の列指定と BS で表示セルを描き直す', () => {
   assert.equal(applyDisplayControls('日\x1b[3G本\x1b[5G語'), '日本語');

@@ -40,6 +40,23 @@ function isAlwaysAvailableHost(host) {
   return isLoopbackHost(host) || isWildcardHost(host) || host === 'localhost';
 }
 
+function getHostPreparationNote(host) {
+  // API ホストの許可リストは main プロセス専用で renderer から参照できないため、表示用の分類をここに置く。
+  if (isAlwaysAvailableHost(host)) return '';
+  if (/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:\d{1,3})\.(?:\d{1,3})$/.test(host)) {
+    return '再起動する前に、このパソコンを Tailscale に接続してください。';
+  }
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) || /^\[?[0-9a-f:]+\]?$/i.test(host) && host.includes(':')) {
+    return '再起動する前に、このアドレスがこのパソコンに割り当てられていることを確かめてください。';
+  }
+  return '再起動する前に、この名前でこのパソコンに接続できることを確かめてください。';
+}
+
+function getRestartMessage(host, actualHost, currentNote) {
+  const preparationNote = getHostPreparationNote(host);
+  return `API ホストの変更（${host}）は保存済みです。vk-terminals を再起動すると反映されます。今は起動時のアドレス ${actualHost} で待ち受けています。${currentNote}${preparationNote}`;
+}
+
 function getApiServerStatusPresentation(status) {
   const safeStatus = status && typeof status === 'object' ? status : {};
   const port = Number.isInteger(safeStatus.port) ? safeStatus.port : 13847;
@@ -99,13 +116,10 @@ function getApiServerStatusPresentation(status) {
     const currentNote = isLoopbackHost(actualHost)
       ? 'この状態ではスマートフォンからは開けません。'
       : 'この状態では、このアドレスに届く端末からはまだ開けます。';
-    const restartNote = isAlwaysAvailableHost(savedHost)
-      ? '保存した API ホストを反映するには、vk-terminals を再起動してください。'
-      : '保存した API ホストを反映するには、そのアドレスをこのパソコンで使える状態にしてから、vk-terminals を再起動してください。Tailscale IP の場合は Tailscale に接続し、ホスト名の場合はその名前でこのパソコンに接続できることを確認してください。';
     return {
       tone: 'warning',
       label: '注意',
-      message: `保存した API ホスト（${savedHost}）は、まだ反映されていません。今は起動したときの設定のまま ${actualHost} で待ち受けています。${currentNote}${restartNote}`,
+      message: getRestartMessage(savedHost, actualHost, currentNote),
       address,
       copy: !isWildcardHost(actualHost),
     };
@@ -115,7 +129,7 @@ function getApiServerStatusPresentation(status) {
     return {
       tone: 'warning',
       label: '注意',
-      message: `起動したときの API ホスト（${startupHost}）がこのパソコンに割り当てられていなかったため、${actualHost} で待ち受けています。この状態ではスマートフォンからは開けません。そのアドレスがパソコンに割り当てられた状態（Tailscale IP なら Tailscale に接続した状態）にしてから、vk-terminals を再起動してください。`,
+      message: `起動時の API ホスト（${startupHost}）を使えなかったため、${actualHost} で待ち受けています。${isLoopbackHost(actualHost) ? 'この状態ではスマートフォンからは開けません。' : 'このアドレスに届く端末からは開けます。'}vk-terminals を再起動すると保存済みの設定が反映されます。${getHostPreparationNote(savedHost)}`,
       address,
       copy: !isWildcardHost(actualHost),
     };

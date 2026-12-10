@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] API ホストの変更が保存済みで再起動待ちだと分かり、ホストの種類に合った準備を確認できるよう修正（[#704](https://github.com/vektor-inc/vk-terminals/issues/704)）
+
 ## 1.113.8
 
 - [ 不具合修正 ] 入力待ちのペインで、オーケストレーターやスマートフォン版へ渡す画面の入力欄に、打っていない「B」が表示される問題を修正（[#699](https://github.com/vektor-inc/vk-terminals/issues/699)）

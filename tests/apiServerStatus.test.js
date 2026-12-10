@@ -63,12 +63,24 @@ test('保存値が実待ち受け先にも起動時設定にも未反映なら�
   assert.equal(result.label, '注意');
   assert.equal(result.address, 'http://127.0.0.1:13847/');
   assert.equal(result.copy, true);
-  assert.match(result.message, /保存した API ホスト（100\.101\.102\.103）は、まだ反映されていません/);
-  assert.match(result.message, /今は起動したときの設定のまま 127\.0\.0\.1/);
+  assert.match(result.message, /API ホストの変更（100\.101\.102\.103）は保存済みです/);
+  assert.match(result.message, /再起動すると反映されます/);
+  assert.match(result.message, /起動時のアドレス 127\.0\.0\.1/);
   assert.match(result.message, /スマートフォンからは開けません/);
-  assert.match(result.message, /そのアドレスをこのパソコンで使える状態にしてから/);
-  assert.match(result.message, /Tailscale IP の場合は Tailscale に接続し/);
-  assert.match(result.message, /ホスト名の場合はその名前でこのパソコンに接続できることを確認/);
+  assert.match(result.message, /このパソコンを Tailscale に接続してください/);
+  assert.doesNotMatch(result.message, /ホスト名/);
+});
+
+test('ホスト名の保存待ちはホスト名向けの準備だけを案内する', () => {
+  const result = getApiServerStatusPresentation(listening({ savedHost: 'my-pc.example.ts.net' }));
+  assert.match(result.message, /この名前でこのパソコンに接続できることを確かめてください/);
+  assert.doesNotMatch(result.message, /Tailscale に接続/);
+});
+
+test('通常の IP アドレスの保存待ちは割り当て確認だけを案内する', () => {
+  const result = getApiServerStatusPresentation(listening({ savedHost: '192.0.2.20' }));
+  assert.match(result.message, /このアドレスがこのパソコンに割り当てられていることを確かめてください/);
+  assert.doesNotMatch(result.message, /Tailscale に接続|この名前で/);
 });
 
 test('常に使える保存値が未反映なら準備を求めず再起動だけを案内する', () => {
@@ -80,9 +92,9 @@ test('常に使える保存値が未反映なら準備を求めず再起動だ�
     }));
     assert.match(
       result.message,
-      /保存した API ホストを反映するには、vk-terminals を再起動してください。$/
+      /API ホストの変更（[^）]+）は保存済みです。vk-terminals を再起動すると反映されます。今は起動時のアドレス [^。]+。この状態では、このアドレスに届く端末からはまだ開けます。/
     );
-    assert.doesNotMatch(result.message, /このパソコンで使える状態|Tailscale に接続/);
+    assert.doesNotMatch(result.message, /再起動する前に|Tailscale に接続|この名前で/);
   }
 });
 
@@ -107,9 +119,19 @@ test('フォールバック事実がある場合だけ割り当てエラーと�
   assert.equal(result.tone, 'warning');
   assert.equal(result.label, '注意');
   assert.equal(result.address, 'http://127.0.0.1:13847/');
-  assert.match(result.message, /このパソコンに割り当てられていなかった/);
-  assert.match(result.message, /起動したときの API ホスト/);
-  assert.match(result.message, /Tailscale IP なら Tailscale に接続した状態/);
+  assert.match(result.message, /起動時の API ホスト/);
+  assert.match(result.message, /スマートフォンからは開けません/);
+  assert.match(result.message, /Tailscale に接続してください/);
+  assert.doesNotMatch(result.message, /ホスト名/);
+});
+
+test('ホスト名へフォールバックした場合はホスト名向けの準備だけを案内する', () => {
+  const result = getApiServerStatusPresentation(listening({
+    startupHost: 'my-pc.example.ts.net', savedHost: 'my-pc.example.ts.net',
+    actualHost: '127.0.0.1', fellBack: true,
+  }));
+  assert.match(result.message, /この名前でこのパソコンに接続できることを確かめてください/);
+  assert.doesNotMatch(result.message, /Tailscale に接続/);
 });
 
 test('フォールバック後に保存値を実待ち受け先へ直した場合は通常表示に戻す', () => {
@@ -120,7 +142,7 @@ test('フォールバック後に保存値を実待ち受け先へ直した場�
     fellBack: true,
   }));
   assert.equal(result.tone, 'info');
-  assert.doesNotMatch(result.message, /まだ反映されていません|割り当てられていなかった/);
+  assert.doesNotMatch(result.message, /再起動すると反映|起動時の API ホスト/);
 });
 
 test('localhost が ::1 に名前解決されてもフォールバック警告を出さない', () => {

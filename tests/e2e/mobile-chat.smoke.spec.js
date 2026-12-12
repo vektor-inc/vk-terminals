@@ -233,12 +233,11 @@ test('mobile card outputs are bounded and follow only at the bottom', async () =
     await page.route('**/api/mobile-chat?*', route => route.fulfill({ json: {
       available: true, messages: [{ role: 'assistant', text: answer, tools: [] }],
     } }));
-    await page.route('**/api/states', async route => {
-      const response = await route.fetch();
-      const data = await response.json();
-      Object.values(data.terminals).forEach(term => { term.lastLines = answer; });
-      await route.fulfill({ json: data });
-    });
+    // 実端末の起動待ちに依存せず、同じカードへ出力を送り続ける。
+    await page.route('**/api/states', route => route.fulfill({ json: {
+      terminals: { '1': { termId: '1', status: 'idle', lastLines: answer } },
+      updatedAt: Date.now(),
+    } }));
     await page.goto('/');
     const card = page.locator('#list .card').first();
     const chat = card.locator('.chat-messages');

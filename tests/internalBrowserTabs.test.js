@@ -8,7 +8,7 @@ const { EventEmitter } = require('node:events');
 const { createInternalBrowser } = require('../utils/internalBrowser');
 const { installBrowserLoad, flushBrowserLoads } = require('./helpers/browserLoad');
 
-function setup({ fetchFavicon } = {}) {
+function setup({ fetchFavicon, ...deps } = {}) {
   const sent = [];
   const calls = [];
   const views = [];
@@ -43,7 +43,7 @@ function setup({ fetchFavicon } = {}) {
   };
   const browser = createInternalBrowser(win, {
     WebContentsView: View, session: { fromPartition: () => session }, dialog: { showMessageBoxSync: () => 1 },
-    fetchFavicon: fetchFavicon || (async () => ''),
+    fetchFavicon: fetchFavicon || (async () => ''), ...deps,
   });
   const states = () => sent.filter(entry => entry.channel === 'internal-browser:state').map(entry => entry.payload);
   const tabLists = () => sent.filter(entry => entry.channel === 'internal-browser:tabs').map(entry => entry.payload);
@@ -399,4 +399,32 @@ test('ファビコンの取得にはページの URL を渡し、外部のペー
   contents.emit('page-favicon-updated', {}, ['https://example.com/icon.png']);
   await flushBrowserLoads();
   assert.deepEqual(requested, [['https://example.com/icon.png', 'https://example.com/a']]);
+});
+
+
+test('リンク以外では popup せず、リンクメニューから要求元の右・前面に開き、上限を案内する', () => {
+  const menus = [];
+  const popups = [];
+  const { browser, views, sent, win } = setup({
+    Menu: { buildFromTemplate(template) { menus.push(template); return { popup: options => popups.push(options) }; } },
+    shell: { openExternal() {} }, clipboard: { writeText() {} },
+  });
+  browser.navigate('https://example.com/a');
+  const contents = views[0].webContents;
+  // ページ本文の右クリックはメニューを作らない。
+  contents.emit('context-menu', {}, { linkURL: '' });
+  assert.equal(popups.length, 0);
+  assert.equal(menus.length, 0);
+  browser.addTab();
+  contents.emit('context-menu', {}, { linkURL: 'https://example.com/b' });
+  assert.deepEqual(popups, [{ window: win }]);
+  menus[0][0].click();
+  assert.deepEqual(browser.getTabIds(), [1, 3, 2]);
+  assert.equal(browser.getActiveTabId(), 3);
+  // 最大数でも同じ操作を呼び、既存の案内へ接続する。
+  while (browser.getTabIds().length < 10) browser.addTab();
+  menus[0][0].click();
+  assert.equal(browser.getTabIds().length, 10);
+  assert.equal(sent.at(-1).channel, 'internal-browser:tab-limit');
+  assert.equal(sent.at(-1).payload.tabId, 1);
 });

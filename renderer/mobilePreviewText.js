@@ -74,7 +74,13 @@ function isSafeHttpUrl(u) {
   return urlSafety.isSafeHttpUrl(u);
 }
 
+// 小さな丸め誤差・タッチ操作のずれを末尾として扱う。
+function isNearOutputBottom(scrollHeight, scrollTop, clientHeight) {
+  return scrollHeight - scrollTop - clientHeight <= 24;
+}
+
   return {
+    isNearOutputBottom: isNearOutputBottom,
     applyCarriageReturns: applyCarriageReturns,
     stripAnsi: stripAnsi,
     sanitizeMobilePreviewText: sanitizeMobilePreviewText,

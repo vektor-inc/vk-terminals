@@ -220,3 +220,68 @@ test('mobile chat switches, remembers mode, opens history and shows choices', as
     await expect(page.locator('#list .card').first().locator('.chat-unavailable')).toContainText('チャット表示にできません');
   } finally { await browser.close(); await closeApp({ app, tmpRoot }); }
 });
+
+// カード内の実際の描画経路で、長い出力と読書位置の維持を確かめる。
+test('mobile card outputs are bounded and follow only at the bottom', async () => {
+  const port = await getFreePort();
+  const { app, tmpRoot } = await launchApp({ port, prefix: 'vk-terminals-e2e-output-scroll-' });
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, baseURL: `http://127.0.0.1:${port}` });
+    const lines = Array.from({ length: 200 }, (_, i) => `出力 ${i} abcdefghijklmnopqrstuvwxyz`).join('\n');
+    let answer = lines;
+    await page.route('**/api/mobile-chat?*', route => route.fulfill({ json: {
+      available: true, messages: [{ role: 'assistant', text: answer, tools: [] }],
+    } }));
+    await page.route('**/api/states', async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      Object.values(data.terminals).forEach(term => { term.lastLines = answer; });
+      await route.fulfill({ json: data });
+    });
+    await page.goto('/');
+    const card = page.locator('#list .card').first();
+    const chat = card.locator('.chat-messages');
+    await expect(chat.locator('.chat-text')).toHaveText(answer);
+    const bottomGap = node => node.scrollHeight - node.clientHeight - node.scrollTop;
+    // 初回は末尾。Tab でフォーカス可能で、出力の高さは半画面まで。
+    for (const output of [chat, card.locator('pre.lines')]) {
+      if (await output.getAttribute('class') === 'lines') {
+        await card.locator('.chat-mode button', { hasText: '端末' }).click();
+      }
+      await expect.poll(() => output.evaluate(bottomGap)).toBeLessThanOrEqual(1);
+      const size = await output.evaluate(node => ({ height: node.clientHeight, scroll: node.scrollHeight, viewport: innerHeight, tab: node.tabIndex }));
+      expect(size.height).toBeLessThanOrEqual(size.viewport / 2 + 24);
+      expect(size.scroll).toBeGreaterThan(size.height);
+      expect(size.tab).toBe(0);
+      await output.focus();
+      const beforeKey = await output.evaluate(node => node.scrollTop);
+      await page.keyboard.press('ArrowUp');
+      await page.waitForTimeout(200);
+      await expect(output).toBeFocused();
+      expect(await output.evaluate(node => node.scrollTop)).toBeLessThan(beforeKey);
+      const marker = await output.getAttribute('class');
+      // 上で読んでいる間は更新しても動かない。末尾へ戻ると追従を再開する。
+      await output.evaluate(node => { node.scrollTop = 80; node.dispatchEvent(new Event('scroll')); });
+      answer += Array.from({ length: 30 }, (_, i) => `\n追加出力 ${marker} ${i} abcdefghijklmnopqrstuvwxyz`).join('');
+      await expect.poll(() => output.textContent()).toContain(`追加出力 ${marker} 29`);
+      await expect.poll(() => output.evaluate(node => node.scrollTop)).toBe(80);
+      await output.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
+      answer += Array.from({ length: 30 }, (_, i) => `\n末尾更新 ${marker} ${i} abcdefghijklmnopqrstuvwxyz`).join('');
+      await expect.poll(() => output.textContent()).toContain(`末尾更新 ${marker} 29`);
+      await expect.poll(() => output.evaluate(bottomGap)).toBeLessThanOrEqual(1);
+    }
+    // 過去出力の展開は先頭へ移り、ポーリング後もその位置を保つ。
+    await card.getByRole('button', { name: '前の出力を表示', exact: true }).click();
+    const pre = card.locator('pre.lines');
+    await expect.poll(() => pre.evaluate(node => node.scrollTop)).toBe(0);
+    answer += '\n展開後の更新';
+    await expect.poll(() => pre.textContent()).toContain('展開後の更新');
+    expect(await pre.evaluate(node => node.scrollTop)).toBe(0);
+    await card.getByRole('button', { name: '前の出力をたたむ', exact: true }).first().click();
+    await expect.poll(() => pre.evaluate(bottomGap)).toBeLessThanOrEqual(1);
+  } finally {
+    await browser.close();
+    await closeApp({ app, tmpRoot });
+  }
+});

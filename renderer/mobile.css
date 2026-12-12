@@ -129,6 +129,21 @@ pre.lines { margin: 0; padding: 10px 12px; background: #0d0f13; color: #c8ccd2;
   font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 15px; line-height: 1.6;
   white-space: pre-wrap; word-break: break-word; min-height: 140px;
   border-top: 1px solid var(--card-border); }
+/* カード内出力のスクロール
+   ========================================================================== */
+pre.lines, .card .chat-messages {
+  /* 入力欄・キー操作に進みやすいよう半画面に抑え、短い画面でも既存の最低高を守る。 */
+  max-height: max(140px, 50vh);
+  max-height: max(140px, 50dvh);
+  overflow-y: auto;
+  /* 端まで読んだらページへ移動できるよう、スクロール連鎖を許可する。 */
+  overscroll-behavior-y: auto;
+  overflow-anchor: none;
+}
+pre.lines:focus-visible, .card .chat-messages:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: -2px;
+}
 .show-previous { display: block; margin: 8px 12px; padding: 10px 14px; min-height: 44px;
   border: 1px solid #606c7c; border-radius: 8px; background: #262b33; color: var(--fg);
   font-size: 14px; font-weight: 600; cursor: pointer; }

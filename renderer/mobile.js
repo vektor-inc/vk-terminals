@@ -781,6 +781,31 @@ var COLLAPSE_KEY = "vkt.collapsed";
 var collapsed = {}; // termId -> bool
 var expandedOutput = {}; // termId -> bool
 
+// 非表示中も読書位置を保持し、初めて見せる出力だけ末尾から表示する。
+function restoreOutputScroll(node) {
+  if (!node.getClientRects().length) return;
+  node.scrollTop = node.outputFollow !== false ? node.scrollHeight : (node.outputTop || 0);
+}
+function updateOutputScroll(node, update) {
+  if (node.getClientRects().length && node.outputInitialized) {
+    node.outputFollow = VKMobilePreview.isNearOutputBottom(node.scrollHeight, node.scrollTop, node.clientHeight);
+    node.outputTop = node.scrollTop;
+  }
+  update();
+  restoreOutputScroll(node);
+}
+function setupOutputScroll(node, label) {
+  node.tabIndex = 0;
+  node.setAttribute("role", "region");
+  node.setAttribute("aria-label", label);
+  node.addEventListener("scroll", function() {
+    if (!node.getClientRects().length) return;
+    node.outputInitialized = true;
+    node.outputTop = node.scrollTop;
+    node.outputFollow = VKMobilePreview.isNearOutputBottom(node.scrollHeight, node.scrollTop, node.clientHeight);
+  }, { passive: true });
+}
+
 // 表示文字数と開閉ボタンを、保持中の全文と開閉状態からそろえる。
 function syncPreviousOutput(card, termId) {
   var fullText = card.fullText || "";
@@ -794,7 +819,7 @@ function syncPreviousOutput(card, termId) {
   card.collapsePrevious.hidden = !expanded;
   card.collapsePrevious.setAttribute("aria-expanded", String(expanded));
   if (next !== card.lastText) {
-    card.pre.textContent = next;
+    updateOutputScroll(card.pre, function() { card.pre.textContent = next; });
     card.lastText = next;
   }
 }
@@ -817,6 +842,8 @@ function syncCollapseUI(c, termId) {
   c.root.classList.toggle("collapsed", isCollapsed);
   c.head.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
   c.chevron.textContent = isCollapsed ? "▲" : "▼";
+  restoreOutputScroll(c.pre);
+  restoreOutputScroll(c.chat);
 }
 
 function toggleCollapse(termId) {
@@ -904,6 +931,11 @@ function ensureCard(termId) {
     if (!card) return;
     expandedOutput[termId] = !expandedOutput[termId];
     syncPreviousOutput(card, termId);
+    // 展開した過去出力の先頭を見せ、直後のポーリングでも末尾へ飛ばさない。
+    card.pre.outputFollow = !expandedOutput[termId];
+    card.pre.outputTop = 0;
+    card.pre.outputInitialized = true;
+    restoreOutputScroll(card.pre);
     if (!expandedOutput[termId]) {
       card.showPrevious.focus({ preventScroll: true });
       var header = document.querySelector("header");
@@ -918,10 +950,12 @@ function ensureCard(termId) {
   showPrevious.addEventListener("click", togglePrevious);
   collapsePrevious.addEventListener("click", togglePrevious);
   var pre = document.createElement("pre"); pre.className = "lines";
+  setupOutputScroll(pre, "端末の出力");
   var mode = document.createElement("div"); mode.className = "chat-mode";
   var chatButton = document.createElement("button"); chatButton.textContent = "チャット";
   var terminalButton = document.createElement("button"); terminalButton.textContent = "端末";
   var chat = document.createElement("div"); chat.className = "chat-messages";
+  setupOutputScroll(chat, "チャットの会話");
   var unavailable = document.createElement("div"); unavailable.className = "chat-unavailable";
   unavailable.textContent = "このペインはチャット表示にできません。端末表示に切り替えてください。";
   var switchTerminal = document.createElement("button"); switchTerminal.textContent = "端末表示に切り替える";
@@ -1521,37 +1555,40 @@ function renderChatCard(id) {
   card.unavailable.firstChild.textContent = card.chatError ? "会話記録の取得に失敗しました。" : "このペインはチャット表示にできません。端末表示に切り替えてください。";
   card.fullButton.hidden = !isChat || !card.chatData || !card.chatData.available;
   card.question.hidden = !isChat;
+  restoreOutputScroll(isChat ? card.chat : card.pre);
   if (!isChat) return;
   var renderKey = JSON.stringify([card.chatData?.messages, card.chatData?.available, card.chatError, card.waiting, card.status, card.lastLines]);
   if (card.chatRenderKey === renderKey) return;
   card.chatRenderKey = renderKey;
-  if (!card.chatData) {
-    card.chat.textContent = "会話記録を読み込み中…";
-    card.chat.classList.add("chat-loading");
-    return;
-  }
-  card.chat.classList.remove("chat-loading");
-  if (!card.chatData.available) return;
-  var opened = !!card.chat.querySelector("details[open]");
-  card.chat.replaceChildren();
-  var messages = card.chatData.messages || [];
-  if (card.chatData.truncated && !messages.some(function(message) { return message.role === "assistant" && message.text; })) {
-    card.chat.textContent = "AI の最後の返答は、長い作業の記録より前にあります。全画面で読めます。";
-    if (card.status === "running") {
+  updateOutputScroll(card.chat, function() {
+    if (!card.chatData) {
+      card.chat.textContent = "会話記録を読み込み中…";
+      card.chat.classList.add("chat-loading");
+      return;
+    }
+    card.chat.classList.remove("chat-loading");
+    if (!card.chatData.available) return;
+    var opened = !!card.chat.querySelector("details[open]");
+    card.chat.replaceChildren();
+    var messages = card.chatData.messages || [];
+    if (card.chatData.truncated && !messages.some(function(message) { return message.role === "assistant" && message.text; })) {
+      card.chat.textContent = "AI の最後の返答は、長い作業の記録より前にあります。全画面で読めます。";
+      if (card.status === "running") {
+        var progress = document.createElement("div"); progress.textContent = "作業中…"; progress.setAttribute("role", "status"); progress.className = "chat-progress"; card.chat.appendChild(progress);
+      }
+      renderChatQuestion(card, card.question); return;
+    }
+    if (!messages.length) { card.chat.textContent = "まだ会話がありません"; renderChatQuestion(card, card.question); return; }
+    var lastAssistant = messages.findLastIndex(function(item) { return item.role === "assistant" && item.text; });
+    var lastUser = messages.slice(0, lastAssistant < 0 ? messages.length : lastAssistant).findLastIndex(function(item) { return item.role === "user"; });
+    if (lastUser >= 0) card.chat.appendChild(makeChatMessage(messages[lastUser]));
+    if (lastAssistant >= 0) card.chat.appendChild(makeChatMessage(messages[lastAssistant]));
+    if (!card.waiting && card.status === "running") {
       var progress = document.createElement("div"); progress.textContent = "作業中…"; progress.setAttribute("role", "status"); progress.className = "chat-progress"; card.chat.appendChild(progress);
     }
-    renderChatQuestion(card, card.question); return;
-  }
-  if (!messages.length) { card.chat.textContent = "まだ会話がありません"; renderChatQuestion(card, card.question); return; }
-  var lastAssistant = messages.findLastIndex(function(item) { return item.role === "assistant" && item.text; });
-  var lastUser = messages.slice(0, lastAssistant < 0 ? messages.length : lastAssistant).findLastIndex(function(item) { return item.role === "user"; });
-  if (lastUser >= 0) card.chat.appendChild(makeChatMessage(messages[lastUser]));
-  if (lastAssistant >= 0) card.chat.appendChild(makeChatMessage(messages[lastAssistant]));
-  if (!card.waiting && card.status === "running") {
-    var progress = document.createElement("div"); progress.textContent = "作業中…"; progress.setAttribute("role", "status"); progress.className = "chat-progress"; card.chat.appendChild(progress);
-  }
-  if (opened) { var detail = card.chat.querySelector("details"); if (detail) detail.open = true; }
-  renderChatQuestion(card, card.question);
+    if (opened) { var detail = card.chat.querySelector("details"); if (detail) detail.open = true; }
+    renderChatQuestion(card, card.question);
+  });
 }
 async function pollChatCards() {
   await Promise.all(Object.keys(cards).map(async function(id) {

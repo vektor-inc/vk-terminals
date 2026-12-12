@@ -435,7 +435,7 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       await expect(pre).toContainText('追加の新しい出力行です', { timeout: 6000 });
       await expect(pre).toContainText('出力 000');
       await expect(card.locator('.actions')).toBeVisible();
-      expect(await pre.evaluate((el) => getComputedStyle(el).overflowY)).not.toBe('auto');
+      expect(await pre.evaluate((el) => getComputedStyle(el).overflowY)).toBe('auto');
     } finally {
       await browser.close();
     }

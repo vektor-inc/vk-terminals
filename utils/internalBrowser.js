@@ -1,6 +1,7 @@
 'use strict';
 
 const electron = require('electron');
+const { buildLinkContextMenu } = require('./internalBrowserContextMenu');
 const fs = require('node:fs');
 const { safeFilename, reserveDownloadPath, ensureQuarantine } = require('./internalBrowserDownload');
 const { pathToFileURL } = require('node:url');
@@ -223,6 +224,14 @@ function createBrowserTab(id, host) {
       contents.setWindowOpenHandler(({ url: destination, disposition }) => {
         if (isNavigationUrl(destination)) host.openFromPage(tab, destination, disposition);
         return { action: 'deny' };
+      });
+      // リンクがある位置だけ、OS 標準のメニューでリンク操作を選べるようにする。
+      contents.on('context-menu', (_event, { linkURL }) => {
+        const template = buildLinkContextMenu(linkURL, {
+          openTab: (url, disposition) => host.openFromPage(tab, url, disposition),
+          shell: host.shell, clipboard: host.clipboard,
+        });
+        if (template.length) host.Menu.buildFromTemplate(template).popup({ window: win });
       });
       // ページで押した ⌘ + W は、ウィンドウを閉じずにこのタブを閉じる（issue #649）。
       // メニューのアクセラレータより先に届くこの段階で止めるため、組み込み元のメニューに ⌘ + W があっても閉じない。
@@ -757,7 +766,7 @@ function createBrowserTab(id, host) {
  *   fetchFavicon はファビコンの取得（省略時はアプリ内ブラウザのセッションで取得する）
  * @returns {object} アプリ内ブラウザの操作
  */
-function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, helpDocumentPath = null, fetchFavicon = null, quarantine = ensureQuarantine } = electron) {
+function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, Menu = electron.Menu, clipboard = electron.clipboard, helpDocumentPath = null, fetchFavicon = null, quarantine = ensureQuarantine } = electron) {
   const browserSession = session.fromPartition(PARTITION);
   browserSession.setPermissionRequestHandler((_contents, permission, callback) => callback(isAllowedBrowserPermission(permission)));
   browserSession.setPermissionCheckHandler((_contents, permission) => isAllowedBrowserPermission(permission));
@@ -785,7 +794,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   const loadFavicon = fetchFavicon || ((url, pageUrl) => fetchFaviconDataUrl(url, { pageUrl }));
 
   const host = {
-    win, WebContentsView, dialog, helpDocumentPath,
+    win, WebContentsView, dialog, helpDocumentPath, shell, Menu, clipboard,
     nextOperationId: () => ++navigationOperationId,
     // 画面はタブの一覧の通知で表示するタブを切り替えるため、一覧を状態より先に送る。
     sendState(tab, state) {

@@ -22,7 +22,8 @@ async function start(prefix) {
       const { pathname } = new URL(request.url);
       const titles = { '/a': 'ページ A', '/b': 'ページ B', '/c': 'ページ C' };
       const body = `<!doctype html><title>${titles[pathname] || 'その他'}</title>`
-        + '<a id="blank" href="/b" target="_blank">別タブで開く</a>';
+        + '<a id="blank" href="/b" target="_blank">別タブで開く</a>'
+        + '<a id="plain" href="/c">普通のリンク</a>';
       return new Response(body, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
     });
   }, { partition: PARTITION });
@@ -308,6 +309,26 @@ test('「アプリ内で開く」は同じページのタブへ切り替え、�
       const visible = list.getBoundingClientRect();
       return selected.left >= visible.left - 0.5 && selected.right <= visible.right + 0.5;
     })).toBe(true);
+  } finally {
+    await closeApp(launched);
+  }
+});
+
+// @title 普通のリンクを修飾キー付きでクリックすると、元のタブの右・後ろに開く
+test('普通のリンクを ⌘/Ctrl+クリックすると後ろの新しいタブに開く', async () => {
+  const launched = await start('vk-link-modifier-');
+  const { app, win } = launched;
+  try {
+    await win.locator('#internal-browser-toggle').click();
+    await openAddress(win, 'https://example.test/a');
+    // WebContentsView のページを Playwright の Page として操作し、実際の修飾キーを送る。
+    await expect.poll(async () => (await app.context().pages()).some(page => page.url() === 'https://example.test/a')).toBe(true);
+    const page = app.context().pages().find(page => page.url() === 'https://example.test/a');
+    await page.locator('#plain').click({ modifiers: [process.platform === 'darwin' ? 'Meta' : 'Control'] });
+    await expect(tabs(win)).toHaveCount(2);
+    await expect(tabs(win).first()).toHaveAttribute('aria-selected', 'true');
+    await expect(tabs(win).nth(1)).toContainText('ページ C');
+    expect(page.url()).toBe('https://example.test/a');
   } finally {
     await closeApp(launched);
   }

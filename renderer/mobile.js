@@ -792,16 +792,19 @@ function restoreOutputScroll(node, force) {
 // 先頭行だけでなく残る文字列全体を照合し、繰り返し行での誤一致を防ぐ。
 function removedOutputHeight(node, next) {
   var old = node.textContent;
-  if (!old || !next || next.indexOf(old) === 0 || !node.firstChild || !node.getClientRects().length) return 0;
+  if (!old || !next || next.startsWith(old) || !node.firstChild || !node.getClientRects().length) return 0;
   for (var k = old.indexOf("\n") + 1; k > 0 && k < old.length; k = old.indexOf("\n", k) + 1) {
-    if (next.indexOf(old.slice(k)) !== 0) continue;
+    if (!next.startsWith(old.slice(k))) continue;
     var range = document.createRange();
     range.setStart(node.firstChild, 0);
-    range.collapse(true);
-    var startTop = range.getBoundingClientRect().top;
+    range.setEnd(node.firstChild, 1);
+    var startRect = range.getBoundingClientRect();
     range.setStart(node.firstChild, k);
-    range.collapse(true);
-    return range.getBoundingClientRect().top - startTop;
+    range.setEnd(node.firstChild, k + 1);
+    var remainingRect = range.getBoundingClientRect();
+    // 空の矩形では位置を測れないため、読書位置を補正しない。
+    if ((!startRect.width && !startRect.height) || (!remainingRect.width && !remainingRect.height)) return 0;
+    return remainingRect.top - startRect.top;
   }
   return 0;
 }
@@ -1579,7 +1582,9 @@ function renderChatCard(id) {
   card.unavailable.firstChild.textContent = card.chatError ? "会話記録の取得に失敗しました。" : "このペインはチャット表示にできません。端末表示に切り替えてください。";
   card.fullButton.hidden = !isChat || !card.chatData || !card.chatData.available;
   card.question.hidden = !isChat;
-  restoreOutputScroll(isChat ? card.chat : card.pre);
+  // 隠れた側も記録し、ポーリング前の再表示でも位置を復元する。
+  restoreOutputScroll(card.pre);
+  restoreOutputScroll(card.chat);
   if (!isChat) return;
   var renderKey = JSON.stringify([card.chatData?.messages, card.chatData?.available, card.chatError, card.waiting, card.status, card.lastLines]);
   if (card.chatRenderKey === renderKey) return;

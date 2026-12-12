@@ -315,6 +315,23 @@ test('mobile card outputs are bounded and follow only at the bottom', async () =
       await expect.poll(() => output.textContent()).toContain(`末尾更新 ${marker} 29`);
       await expect.poll(() => output.evaluate(bottomGap)).toBeLessThanOrEqual(1);
     }
+    // 同じ JS タスク内で往復し、途中にポーリングを挟まない。
+    for (const mode of ['チャット', '端末']) {
+      await card.locator('.chat-mode button', { hasText: mode }).click();
+      const output = mode === 'チャット' ? chat : card.locator('pre.lines');
+      await expect.poll(() => output.evaluate(bottomGap)).toBeLessThanOrEqual(1);
+      await card.evaluate((node, mode) => {
+        const buttons = [...node.querySelectorAll('.chat-mode button')];
+        const current = buttons.find(button => button.textContent === mode);
+        const other = buttons.find(button => button !== current);
+        other.click();
+        current.click();
+      }, mode);
+      await expect.poll(() => output.evaluate(bottomGap)).toBeLessThanOrEqual(1);
+      answer += `\n高速切替後の更新 ${mode}`;
+      await expect.poll(() => output.textContent()).toContain(`高速切替後の更新 ${mode}`);
+      await expect.poll(() => output.evaluate(bottomGap)).toBeLessThanOrEqual(1);
+    }
     // 過去出力の展開は先頭へ移り、ポーリング後もその位置を保つ。
     await card.getByRole('button', { name: '前の出力を表示', exact: true }).click();
     const pre = card.locator('pre.lines');

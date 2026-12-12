@@ -782,17 +782,39 @@ var collapsed = {}; // termId -> bool
 var expandedOutput = {}; // termId -> bool
 
 // 非表示中も読書位置を保持し、初めて見せる出力だけ末尾から表示する。
-function restoreOutputScroll(node) {
-  if (!node.getClientRects().length) return;
+function restoreOutputScroll(node, force) {
+  var visible = node.getClientRects().length > 0;
+  var wasVisible = node.outputVisible;
+  node.outputVisible = visible;
+  if (!visible || (wasVisible && !force)) return;
   node.scrollTop = node.outputFollow !== false ? node.scrollHeight : (node.outputTop || 0);
 }
-function updateOutputScroll(node, update) {
+// 先頭行だけでなく残る文字列全体を照合し、繰り返し行での誤一致を防ぐ。
+function removedOutputHeight(node, next) {
+  var old = node.textContent;
+  if (!old || !next || next.indexOf(old) === 0 || !node.firstChild || !node.getClientRects().length) return 0;
+  for (var k = old.indexOf("\n") + 1; k > 0 && k < old.length; k = old.indexOf("\n", k) + 1) {
+    if (next.indexOf(old.slice(k)) !== 0) continue;
+    var range = document.createRange();
+    range.setStart(node.firstChild, 0);
+    range.collapse(true);
+    var startTop = range.getBoundingClientRect().top;
+    range.setStart(node.firstChild, k);
+    range.collapse(true);
+    return range.getBoundingClientRect().top - startTop;
+  }
+  return 0;
+}
+function updateOutputScroll(node, update, nextText) {
   if (node.getClientRects().length && node.outputInitialized) {
     node.outputFollow = VKMobilePreview.isNearOutputBottom(node.scrollHeight, node.scrollTop, node.clientHeight);
     node.outputTop = node.scrollTop;
   }
+  var removedHeight = node.outputFollow === false && typeof nextText === "string"
+    ? removedOutputHeight(node, nextText) : 0;
   update();
-  restoreOutputScroll(node);
+  node.outputTop = Math.max(0, (node.outputTop || 0) - removedHeight);
+  restoreOutputScroll(node, true);
 }
 function setupOutputScroll(node, label) {
   node.tabIndex = 0;
@@ -819,7 +841,7 @@ function syncPreviousOutput(card, termId) {
   card.collapsePrevious.hidden = !expanded;
   card.collapsePrevious.setAttribute("aria-expanded", String(expanded));
   if (next !== card.lastText) {
-    updateOutputScroll(card.pre, function() { card.pre.textContent = next; });
+    updateOutputScroll(card.pre, function() { card.pre.textContent = next; }, next);
     card.lastText = next;
   }
 }
@@ -935,7 +957,7 @@ function ensureCard(termId) {
     card.pre.outputFollow = !expandedOutput[termId];
     card.pre.outputTop = 0;
     card.pre.outputInitialized = true;
-    restoreOutputScroll(card.pre);
+    restoreOutputScroll(card.pre, true);
     if (!expandedOutput[termId]) {
       card.showPrevious.focus({ preventScroll: true });
       var header = document.querySelector("header");
@@ -1261,6 +1283,8 @@ function render(data) {
     // フォールバックしていた不具合を修正（issue: モバイル側でタスク名が出ない）。
     var title = t.displayTitle || t.apiTitle || t.taskTitle || "";
     c.name.textContent = title.trim() ? title : ("Terminal " + termId);
+    c.pre.setAttribute("aria-label", "端末の出力: " + c.name.textContent);
+    c.chat.setAttribute("aria-label", "チャットの会話: " + c.name.textContent);
     c.closeLocked = isCloseLocked(t);
     c.killBtn.classList.toggle("is-locked", c.closeLocked);
     if (c.closeLocked) {

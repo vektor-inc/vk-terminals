@@ -230,12 +230,13 @@ test('mobile card outputs are bounded and follow only at the bottom', async () =
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, baseURL: `http://127.0.0.1:${port}` });
     const lines = Array.from({ length: 200 }, (_, i) => `出力 ${i} abcdefghijklmnopqrstuvwxyz`).join('\n');
     let answer = lines;
+    let paneName = 'スクロール確認';
     await page.route('**/api/mobile-chat?*', route => route.fulfill({ json: {
       available: true, messages: [{ role: 'assistant', text: answer, tools: [] }],
     } }));
     // 実端末の起動待ちに依存せず、同じカードへ出力を送り続ける。
     await page.route('**/api/states', route => route.fulfill({ json: {
-      terminals: { '1': { termId: '1', status: 'idle', lastLines: answer } },
+      terminals: { '1': { termId: '1', status: 'idle', lastLines: answer, displayTitle: paneName } },
       updatedAt: Date.now(),
     } }));
     await page.goto('/');
@@ -243,11 +244,17 @@ test('mobile card outputs are bounded and follow only at the bottom', async () =
     const chat = card.locator('.chat-messages');
     await expect(chat.locator('.chat-text')).toHaveText(answer);
     const bottomGap = node => node.scrollHeight - node.clientHeight - node.scrollTop;
+    await expect(chat).toHaveAccessibleName('チャットの会話: スクロール確認');
+    await expect(card.locator('pre.lines')).toHaveAttribute('aria-label', '端末の出力: スクロール確認');
+    paneName = '変更したペイン名';
+    await expect(chat).toHaveAccessibleName('チャットの会話: 変更したペイン名');
+    await expect(card.locator('pre.lines')).toHaveAttribute('aria-label', '端末の出力: 変更したペイン名');
     // 初回は末尾。Tab でフォーカス可能で、出力の高さは半画面まで。
     for (const output of [chat, card.locator('pre.lines')]) {
       if (await output.getAttribute('class') === 'lines') {
         await card.locator('.chat-mode button', { hasText: '端末' }).click();
       }
+      await expect(output).toHaveAccessibleName((await output.getAttribute('class') === 'lines' ? '端末の出力: ' : 'チャットの会話: ') + paneName);
       await expect.poll(() => output.evaluate(bottomGap)).toBeLessThanOrEqual(1);
       const size = await output.evaluate(node => ({ height: node.clientHeight, scroll: node.scrollHeight, viewport: innerHeight, tab: node.tabIndex }));
       expect(size.height).toBeLessThanOrEqual(size.viewport / 2 + 24);
@@ -260,11 +267,49 @@ test('mobile card outputs are bounded and follow only at the bottom', async () =
       await expect(output).toBeFocused();
       expect(await output.evaluate(node => node.scrollTop)).toBeLessThan(beforeKey);
       const marker = await output.getAttribute('class');
-      // 上で読んでいる間は更新しても動かない。末尾へ戻ると追従を再開する。
-      await output.evaluate(node => { node.scrollTop = 80; node.dispatchEvent(new Event('scroll')); });
-      answer += Array.from({ length: 30 }, (_, i) => `\n追加出力 ${marker} ${i} abcdefghijklmnopqrstuvwxyz`).join('');
-      await expect.poll(() => output.textContent()).toContain(`追加出力 ${marker} 29`);
-      await expect.poll(() => output.evaluate(node => node.scrollTop)).toBe(80);
+      // 内容が同じポーリングでは scrollTop の setter 自体を呼ばない。
+      await output.evaluate(node => {
+        const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+        node.scrollWrites = 0;
+        Object.defineProperty(node, 'scrollTop', {
+          configurable: true,
+          get() { return descriptor.get.call(this); },
+          set(value) { this.scrollWrites++; descriptor.set.call(this, value); },
+        });
+      });
+      await page.waitForResponse(response => response.url().endsWith('/api/states'));
+      await page.waitForTimeout(150);
+      expect(await output.evaluate(node => node.scrollWrites)).toBe(0);
+      await output.evaluate(node => { delete node.scrollTop; });
+      // 3000文字を超えた末尾更新で先頭を削っても、残る読書中の行は同じ位置に見える。
+      await output.evaluate(node => { node.scrollTop = 500; node.dispatchEvent(new Event('scroll')); });
+      const anchor = await output.evaluate(node => {
+        const text = node.classList.contains('lines') ? node.firstChild : node.querySelector('.chat-paragraph').firstChild;
+        const range = document.createRange();
+        const content = text.textContent;
+        for (let index = 0; index < content.length; index = content.indexOf('\n', index) + 1) {
+          range.setStart(text, index);
+          range.setEnd(text, content.indexOf('\n', index) < 0 ? content.length : content.indexOf('\n', index));
+          const top = range.getBoundingClientRect().top - node.getBoundingClientRect().top;
+          if (top >= 0) return { line: range.toString(), top, firstLine: content.split('\n')[0] };
+          if (!content.includes('\n', index)) break;
+        }
+      });
+      answer += Array.from({ length: 5 }, (_, i) => `\n追加出力 ${marker} ${i} abcdefghijklmnopqrstuvwxyz`).join('');
+      await expect.poll(() => output.textContent()).toContain(`追加出力 ${marker} 4`);
+      if (marker === 'lines') {
+        expect(answer.length).toBeGreaterThan(3000);
+        expect((await output.textContent()).split('\n')[0]).not.toBe(anchor.firstLine);
+      }
+      const anchorTop = await output.evaluate((node, line) => {
+        const text = node.classList.contains('lines') ? node.firstChild : node.querySelector('.chat-paragraph').firstChild;
+        const index = text.textContent.indexOf(line);
+        if (index < 0) throw new Error('読書中の行が消えた');
+        const range = document.createRange();
+        range.setStart(text, index); range.setEnd(text, index + line.length);
+        return range.getBoundingClientRect().top - node.getBoundingClientRect().top;
+      }, anchor.line);
+      expect(Math.abs(anchorTop - anchor.top)).toBeLessThanOrEqual(1);
       await output.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
       answer += Array.from({ length: 30 }, (_, i) => `\n末尾更新 ${marker} ${i} abcdefghijklmnopqrstuvwxyz`).join('');
       await expect.poll(() => output.textContent()).toContain(`末尾更新 ${marker} 29`);

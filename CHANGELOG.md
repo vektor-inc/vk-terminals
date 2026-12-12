@@ -2,7 +2,7 @@
 
 - [ 機能追加 ] アプリ内ブラウザで、リンクを右クリックすると「新しいタブで開く」「既定のブラウザで開く」「リンクのアドレスをコピー」を選べるように変更（[#706](https://github.com/vektor-inc/vk-terminals/issues/706)）
 
-- [ 不具合修正 ] スマートフォン版のペイン出力を一定の高さでスクロールできるようにし、入力欄までの移動を改善（[#707](https://github.com/vektor-inc/vk-terminals/issues/707)）
+- [ 不具合修正 ] スマートフォン版でペインの出力が縦に長く伸び、入力欄やキー操作までたどり着きにくい問題を修正（[#707](https://github.com/vektor-inc/vk-terminals/issues/707)）
 
 ## 1.113.9
 

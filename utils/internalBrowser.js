@@ -209,8 +209,15 @@ function createBrowserTab(id, host) {
         beginLoad(event.url, true, undefined, { native: true });
       });
       contents.on('will-frame-navigate', event => {
+        let parentOrigin;
+        // 破棄済みフレームの情報を読めなくても、blob 移動を許可しない。
+        try {
+          parentOrigin = event.frame?.parent?.origin;
+        } catch {
+          parentOrigin = undefined;
+        }
         if (!isAllowedFrameNavigation({ url: event.url, isMainFrame: event.isMainFrame,
-          parentOrigin: event.frame?.parent?.origin })) event.preventDefault();
+          parentOrigin })) event.preventDefault();
       });
       contents.on('will-redirect', event => {
         if (!isNavigationUrl(event.url)) event.preventDefault();

@@ -21,6 +21,40 @@ test('blob サブフレームは親オリジンと完全一致する場合だけ
   }
 });
 
+test('親フレームの origin getter が例外を投げても blob 移動を拒否する', () => {
+  const { EventEmitter } = require('node:events');
+  const browserSession = new EventEmitter();
+  browserSession.webRequest = { onBeforeRequest() {}, onCompleted() {} };
+  browserSession.setPermissionRequestHandler = () => {};
+  browserSession.setPermissionCheckHandler = () => {};
+  let contents;
+  class FakeView {
+    constructor() {
+      contents = new EventEmitter();
+      contents.navigationHistory = { canGoBack: () => false, canGoForward: () => false };
+      contents.isLoading = () => false;
+      contents.getURL = () => '';
+      contents.setWindowOpenHandler = () => {};
+      contents.close = () => {};
+      this.webContents = contents;
+    }
+    setBounds() {}
+  }
+  const win = { isDestroyed: () => false, webContents: { send() {} }, contentView: { addChildView() {}, removeChildView() {} } };
+  const browser = createInternalBrowser(win, { WebContentsView: FakeView, session: { fromPartition: () => browserSession } });
+  try {
+    browser.navigate('https://example.com');
+    // 破棄済みフレームの getter を再現し、拒否処理まで到達することを確かめる。
+    const event = { url: 'blob:https://example.com/editor', isMainFrame: false,
+      frame: { parent: { get origin() { throw new Error('Render frame was disposed'); } } },
+      blocked: false, preventDefault() { this.blocked = true; } };
+    contents.emit('will-frame-navigate', event);
+    assert.equal(event.blocked, true);
+  } finally {
+    browser.destroy();
+  }
+});
+
 test('案内のハッシュを外部 URL に引き継ぎ、読み込み失敗は拒否する', async () => {
   const { EventEmitter } = require('node:events');
   const fs = require('node:fs');

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const { safeFilename, reserveDownloadPath, ensureQuarantine } = require('./internalBrowserDownload');
 const { pathToFileURL } = require('node:url');
 const { isSafeHelpDocument } = require('./helpFeature');
-const { PARTITION, HELP_URL, isHelpUrl, validateBrowserBounds, isBrowserUrl, isNavigationUrl, isAllowedBrowserPermission } = require('./internalBrowserPolicy');
+const { PARTITION, HELP_URL, isHelpUrl, validateBrowserBounds, isBrowserUrl, isNavigationUrl, isAllowedFrameNavigation, isAllowedBrowserPermission } = require('./internalBrowserPolicy');
 const { MAX_TABS, toTabMatchKey, pickTabAfterClose, shouldForegroundOpenedTab } = require('./internalBrowserTabPolicy');
 const { pickFaviconUrl, fetchFaviconDataUrl, isAllowedFaviconTarget } = require('./internalBrowserFavicon');
 const { isCloseShortcut } = require('./windowLifecycle');
@@ -208,7 +208,17 @@ function createBrowserTab(id, host) {
         // ページ起点の新遷移は既に始まっているので stop しない。
         beginLoad(event.url, true, undefined, { native: true });
       });
-      contents.on('will-frame-navigate', event => { if (!isNavigationUrl(event.url)) event.preventDefault(); });
+      contents.on('will-frame-navigate', event => {
+        let parentOrigin;
+        // 破棄済みフレームの情報を読めなくても、blob 移動を許可しない。
+        try {
+          parentOrigin = event.frame?.parent?.origin;
+        } catch {
+          parentOrigin = undefined;
+        }
+        if (!isAllowedFrameNavigation({ url: event.url, isMainFrame: event.isMainFrame,
+          parentOrigin })) event.preventDefault();
+      });
       contents.on('will-redirect', event => {
         if (!isNavigationUrl(event.url)) event.preventDefault();
       });

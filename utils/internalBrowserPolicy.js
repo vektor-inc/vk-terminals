@@ -30,4 +30,19 @@ function isAllowedBrowserPermission(permission) { return ALLOWED_BROWSER_PERMISS
 function isBrowserUrl(url) { return isSafeHttpUrl(url); }
 function isNavigationUrl(url) { return isHttpUrl(url) || isHelpUrl(url); }
 
-module.exports = { HELP_URL, isHelpUrl, PARTITION, clampBrowserWidth, validateBrowserBounds, isBrowserUrl, isNavigationUrl, isAllowedBrowserPermission };
+/** サブフレームの同一オリジン blob と、通常のページ遷移を許可する。 */
+function isAllowedFrameNavigation({ url, isMainFrame, parentOrigin }) {
+  if (isNavigationUrl(url)) return true;
+  if (isMainFrame !== false || typeof parentOrigin !== 'string' || parentOrigin === 'null') return false;
+  try {
+    const destination = new URL(url);
+    // WordPress の本文 iframe を許可し、別オリジンや不透明なオリジンは拒否する。
+    return destination.protocol === 'blob:' && destination.origin !== 'null'
+      && new URL(parentOrigin).origin === parentOrigin && destination.origin === parentOrigin;
+  } catch {
+    // 不正な URL や親オリジンは、安全側に倒して拒否する。
+    return false;
+  }
+}
+
+module.exports = { HELP_URL, isHelpUrl, PARTITION, clampBrowserWidth, validateBrowserBounds, isBrowserUrl, isNavigationUrl, isAllowedFrameNavigation, isAllowedBrowserPermission };

@@ -4,6 +4,8 @@
 
 - [ 不具合修正 ] スマートフォン版でペインの出力が縦に長く伸び、入力欄やキー操作までたどり着きにくい問題を修正（[#707](https://github.com/vektor-inc/vk-terminals/issues/707)）
 
+- [ 不具合修正 ] アプリ内ブラウザで WordPress の投稿・固定ページの編集画面を開くと、本文の部分が灰色のまま表示されず編集できない問題を修正（[#710](https://github.com/vektor-inc/vk-terminals/issues/710)）
+
 ## 1.113.9
 
 - [ 不具合修正 ] 設定パネルで API ホストを変えて保存すると、保存に失敗したように読める注意が出て、再起動前に何をすればよいか分からない問題を修正（[#704](https://github.com/vektor-inc/vk-terminals/issues/704)）

@@ -2,9 +2,58 @@
 const { installBrowserLoad, flushBrowserLoads } = require('./helpers/browserLoad');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { PARTITION, HELP_URL, isHelpUrl, clampBrowserWidth, validateBrowserBounds, isBrowserUrl, isNavigationUrl } = require('../utils/internalBrowserPolicy');
+const { PARTITION, HELP_URL, isHelpUrl, clampBrowserWidth, validateBrowserBounds, isBrowserUrl, isNavigationUrl, isAllowedFrameNavigation } = require('../utils/internalBrowserPolicy');
 const { createInternalBrowser } = require('../utils/internalBrowser');
 const { browserAvailableWidth, shouldFoldSetupPanel, browserWidthMax, wideBrowserWidth, shouldWrapToastPhrase, shouldSeparateSidebars, shouldOverlayBrowser, MIN_TERMINAL_WIDTH } = require('../utils/internalBrowserLayout');
+
+test('blob サブフレームは親オリジンと完全一致する場合だけ許可する', () => {
+  const navigation = { url: 'blob:https://example.com/editor', isMainFrame: false, parentOrigin: 'https://example.com' };
+  assert.equal(isAllowedFrameNavigation(navigation), true);
+  for (const parentOrigin of ['https://other.example', 'http://example.com', 'https://example.com:444',
+    'https://example.com/path', '', 'invalid', 'null', null, undefined]) {
+    assert.equal(isAllowedFrameNavigation({ ...navigation, parentOrigin }), false);
+  }
+  assert.equal(isAllowedFrameNavigation({ ...navigation, isMainFrame: true }), false);
+  assert.equal(isAllowedFrameNavigation({ ...navigation, url: 'blob:invalid' }), false);
+  assert.equal(isAllowedFrameNavigation({ ...navigation, url: 'blob:null/editor' }), false);
+  for (const url of ['http://example.com/frame', 'https://example.com/frame', HELP_URL]) {
+    assert.equal(isAllowedFrameNavigation({ url, isMainFrame: false }), true);
+  }
+});
+
+test('親フレームの origin getter が例外を投げても blob 移動を拒否する', () => {
+  const { EventEmitter } = require('node:events');
+  const browserSession = new EventEmitter();
+  browserSession.webRequest = { onBeforeRequest() {}, onCompleted() {} };
+  browserSession.setPermissionRequestHandler = () => {};
+  browserSession.setPermissionCheckHandler = () => {};
+  let contents;
+  class FakeView {
+    constructor() {
+      contents = new EventEmitter();
+      contents.navigationHistory = { canGoBack: () => false, canGoForward: () => false };
+      contents.isLoading = () => false;
+      contents.getURL = () => '';
+      contents.setWindowOpenHandler = () => {};
+      contents.close = () => {};
+      this.webContents = contents;
+    }
+    setBounds() {}
+  }
+  const win = { isDestroyed: () => false, webContents: { send() {} }, contentView: { addChildView() {}, removeChildView() {} } };
+  const browser = createInternalBrowser(win, { WebContentsView: FakeView, session: { fromPartition: () => browserSession } });
+  try {
+    browser.navigate('https://example.com');
+    // 破棄済みフレームの getter を再現し、拒否処理まで到達することを確かめる。
+    const event = { url: 'blob:https://example.com/editor', isMainFrame: false,
+      frame: { parent: { get origin() { throw new Error('Render frame was disposed'); } } },
+      blocked: false, preventDefault() { this.blocked = true; } };
+    contents.emit('will-frame-navigate', event);
+    assert.equal(event.blocked, true);
+  } finally {
+    browser.destroy();
+  }
+});
 
 test('案内のハッシュを外部 URL に引き継ぎ、読み込み失敗は拒否する', async () => {
   const { EventEmitter } = require('node:events');
@@ -396,6 +445,38 @@ test('専用ビューの遷移と権限、ダウンロード、確定 URL を制
   assert.equal(sent.at(-1)[1].url, 'https://example.com/first#part');
   assert.equal(sent.at(-1)[1].pendingUrl, '');
   assert.equal(sent.at(-1)[1].navigationResult, 'completed');
+  // WordPress の本文 iframe は、実際の親フレームと同じオリジンの blob だけ許可する。
+  const blobUrl = 'blob:http://localhost:8888/editor';
+  for (const [url, isMainFrame, parentOrigin, allowed] of [
+    [blobUrl, false, 'http://localhost:8888', true],
+    [blobUrl, false, 'http://localhost:9999', false],
+    [blobUrl, true, 'http://localhost:8888', false],
+    [blobUrl, undefined, 'http://localhost:8888', false],
+    [blobUrl, false, undefined, false],
+    [blobUrl, false, 'null', false],
+    [blobUrl, false, 'invalid', false],
+    ['blob:null/editor', false, 'null', false],
+    ['blob:invalid', false, 'http://localhost:8888', false],
+    ['http://example.com/frame', false, undefined, true],
+    ['https://example.com/frame', false, undefined, true],
+    ['data:text/html,test', false, 'http://localhost:8888', false],
+  ]) {
+    const event = { url, isMainFrame, frame: { parent: { origin: parentOrigin } },
+      blocked: false, preventDefault() { this.blocked = true; } };
+    contents.emit('will-frame-navigate', event);
+    assert.equal(event.blocked, !allowed, `frame navigation: ${url}, main=${isMainFrame}, parent=${parentOrigin}`);
+  }
+  const missingFrame = { url: blobUrl, isMainFrame: false, preventDefault() { this.blocked = true; } };
+  contents.emit('will-frame-navigate', missingFrame);
+  assert.equal(missingFrame.blocked, true);
+  for (const name of ['will-navigate', 'will-redirect']) {
+    const event = { url: blobUrl, preventDefault() { this.blocked = true; } };
+    contents.emit(name, event);
+    assert.equal(event.blocked, true);
+  }
+  browserSession.request({ resourceType: 'mainFrame', url: blobUrl }, result => assert.deepEqual(result, { cancel: true }));
+  browserSession.request({ resourceType: 'subFrame', url: blobUrl }, result => assert.deepEqual(result, { cancel: false }));
+  assert.deepEqual(contents.openHandler({ url: blobUrl }), { action: 'deny' });
   const blocked = { url: 'file:///tmp/a', preventDefault() { this.blocked = true; } };
   contents.emit('will-navigate', blocked);
   assert.equal(blocked.blocked, true);

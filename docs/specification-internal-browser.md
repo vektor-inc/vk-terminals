@@ -79,6 +79,8 @@ root の CSS 幅が `320px + 240px = 560px` 未満では、中央 320px と操�
 
 WebContentsView は `persist:vk-terminals-internal-browser` を使用し、ターミナル側と Cookie を分ける。単体版と同梱版の保存場所も分かれる。`sandbox: true`、`nodeIntegration: false`、`contextIsolation: true`、`webSecurity: true`、`allowRunningInsecureContent: false`。preload は渡さない。通常の開く URL は HTTP(S) のみ。組み込みの案内ページだけ `vk-terminals-help://guide/` をページ遷移・リダイレクト・新規ウィンドウ要求の例外として受け付ける。クエリ・別パス・別ファイル・`file:` は拒否し、ハッシュだけを許可する。専用プロトコルは特権スキーム登録を使わず、登録済み `help.documentPath` の HTML のみを返す。実体パスと一致しないリンクは拒否し、`O_NOFOLLOW` で開いた同じ fd から読む。応答には `Content-Security-Policy: frame-ancestors 'none'` と `X-Content-Type-Options: nosniff` を付ける。不正なアドレスや読み込み失敗はネットワークエラーとして扱う。案内ページ内の HTTPS リンクは同じサイドバーへ移動し、戻る操作で案内へ戻る。戻る・進むは Electron の履歴に従う。案内からリンク先へ進んだ後は、戻るで案内に戻り、さらに戻ると案内より前のページへ戻る。進むでリンク先へ再度進める。案内ページで外部ブラウザを選ぶと main 側が登録済み HTML の file URL と現在のハッシュを組み立てる。外部ブラウザで開けなければ再試行を促す通知を表示する。新規ウィンドウは作らず、同じサイドバーの新しいタブに開く（後述「タブ」）。専用セッションの権限要求は全て拒否する。証明書エラーの回避は設けない。IPC の送信元と座標を検証する。終了と再起動で WebContentsView を破棄する。
 
+iframe（サブフレーム）の移動では、通常の許可 URL に加え、親フレームのオリジンと完全一致する `blob:` URL だけを許可する。親オリジンが取得できない・不正・`null` の場合は拒否する。メインフレームの `blob:` 移動は許可しない。
+
 ログイン状態は再起動後も保持するが、外部ブラウザのログインは引き継がない。ログアウトは GitHub 上で行う。パスワードと認証アプリのコード、GitHub Mobile 承認、パスキー、企業 SSO の実機確認結果は未確認（PR で記録）。
 
 モバイル表示、開閉ショートカットは対象外。

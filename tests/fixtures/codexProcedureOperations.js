@@ -22,7 +22,7 @@
 //   alternative: 代替になりうる固定入口の操作（無ければ null）
 
 // 写した時点の vk-agents のコミット（手元の clone の HEAD）。
-const SNAPSHOT_VK_AGENTS_COMMIT = '4a8e2a21d9add42abc3e57d787028903d02931b3';
+const SNAPSHOT_VK_AGENTS_COMMIT = 'ac521645af1c8446e4512b2fe3f112a9a663694c';
 
 const SHA_A = 'abc1234def5678abc1234def5678abc1234def56';
 const SHA_B = '0123456789abcdef0123456789abcdef01234567';
@@ -33,25 +33,25 @@ const MEMBER_RUN_ID = 'a'.repeat(24);
 
 const requiredOperations = [
   // ── 事前準備・issue の分析 ──
-  { procedureOperation: 'gh-read.sh issue-view', source: 'codex/vk-kore/step-1-2.md:40', argv: ['gh', 'issue', 'view', '523', '--json', 'title,body,labels,assignees,comments'], expected: { bin: 'gh', args: ['issue', 'view', '523', '--json', 'title,body,labels,assignees,comments'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh issue-view', source: 'codex/vk-kore/step-1-2.md:42', argv: ['gh', 'issue', 'view', '523', '--json', 'title,body,labels,assignees,comments'], expected: { bin: 'gh', args: ['issue', 'view', '523', '--json', 'title,body,labels,assignees,comments'] }, explicitRepo: true },
   { procedureOperation: 'gh-read.sh issue-view', source: 'codex/vk-kore/step-2-1-split-into-sub-issues.md:27', argv: ['gh', 'issue', 'view', '518', '--json', 'assignees'], expected: { bin: 'gh', args: ['issue', 'view', '518', '--json', 'assignees'] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh issue-comments', source: 'codex/vk-kore/step-1-2.md:13', argv: ['gh', 'issue', 'view', '523', '--comments'], expected: { bin: 'gh', args: ['issue', 'view', '523', '--comments'] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh pr-comments', source: 'codex/vk-kore/step-1-2.md:13', argv: ['gh', 'pr', 'view', '529', '--comments'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--comments'] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh issue-labels', source: 'codex/vk-kore/step-1-2.md:13', argv: ['gh', 'issue', 'view', '523', '--json', 'labels'], expected: { bin: 'gh', args: ['issue', 'view', '523', '--json', 'labels'] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh issue-assets', source: 'codex/vk-kore/step-1-2.md:41', argv: ['gh', 'issue', 'save-image', ATTACHMENT_URL, '--out', 'asset-1.png'], expected: { bin: 'gh', operation: 'issue-image-save' }, explicitRepo: false },
-  { procedureOperation: 'repo-prepare.sh issue-worktree', source: 'codex/vk-kore/step-1-2.md:26', argv: ['prepare', 'worktree', 'main', '523', WORK_BRANCH, 'codex-1'], expected: { operation: 'prepare-worktree' }, explicitRepo: false },
-  { procedureOperation: 'repo-prepare.sh issue-worktree-adopt', source: 'codex/vk-kore/step-1-2.md:25', argv: ['prepare', 'adopt-worktree', 'main', '523', WORK_BRANCH, 'codex-1'], expected: { operation: 'prepare-adopt-worktree' }, explicitRepo: false },
-  { procedureOperation: 'git status', source: 'codex/vk-kore/step-3-7-implementation-and-pr.md:30', argv: ['git', 'status', '--porcelain'], expected: { bin: 'git', gitSubcommand: 'status' }, explicitRepo: false },
+  { procedureOperation: 'gh-read.sh issue-comments', source: 'codex/vk-kore/step-1-2.md:15', argv: ['gh', 'issue', 'view', '523', '--comments'], expected: { bin: 'gh', args: ['issue', 'view', '523', '--comments'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh pr-comments', source: 'codex/vk-kore/step-1-2.md:15', argv: ['gh', 'pr', 'view', '529', '--comments'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--comments'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh issue-labels', source: 'codex/vk-kore/step-1-2.md:15', argv: ['gh', 'issue', 'view', '523', '--json', 'labels'], expected: { bin: 'gh', args: ['issue', 'view', '523', '--json', 'labels'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh issue-assets', source: 'codex/vk-kore/step-1-2.md:43', argv: ['gh', 'issue', 'save-image', ATTACHMENT_URL, '--out', 'asset-1.png'], expected: { bin: 'gh', operation: 'issue-image-save' }, explicitRepo: false },
+  { procedureOperation: 'repo-prepare.sh issue-worktree', source: 'codex/vk-kore/step-1-2.md:28', argv: ['prepare', 'worktree', 'main', '523', WORK_BRANCH, 'codex-1'], expected: { operation: 'prepare-worktree' }, explicitRepo: false },
+  { procedureOperation: 'repo-prepare.sh issue-worktree-adopt', source: 'codex/vk-kore/step-1-2.md:27', argv: ['prepare', 'adopt-worktree', 'main', '523', WORK_BRANCH, 'codex-1'], expected: { operation: 'prepare-adopt-worktree' }, explicitRepo: false },
+  { procedureOperation: 'git status', source: 'codex/vk-kore/step-3-7-implementation-and-pr.md:32', argv: ['git', 'status', '--porcelain'], expected: { bin: 'git', gitSubcommand: 'status' }, explicitRepo: false },
 
   // ── 既存 PR の再開 ──
   { procedureOperation: 'git add', source: 'codex/vk-kore/guide-resume-pr.md:35', argv: ['git', 'add', '--', 'src/example.js'], expected: { bin: 'git', gitSubcommand: 'add' }, explicitRepo: false },
 
   // ── 実装・PR 作成 ──
-  { procedureOperation: 'gh-write.sh push', source: 'codex/vk-kore/step-3-7-implementation-and-pr.md:33', argv: ['git', 'push', WORK_BRANCH], expected: { operation: 'push' }, explicitRepo: false },
-  { procedureOperation: 'gh-write.sh pr-create', source: 'codex/vk-kore/step-3-7-implementation-and-pr.md:70', argv: ['gh', 'pr', 'create', '--head', WORK_BRANCH, '--title-file', 'pr-title.txt', '--body-file', 'pr-body.md'], expected: { bin: 'gh', args: ['pr', 'create', '--head', WORK_BRANCH] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh pr-view', procedureNames: ['gh pr view'], source: 'codex/vk-kore/step-3-7-implementation-and-pr.md:84', argv: ['gh', 'pr', 'view', '529', '--json', 'title,body'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'title,body'] }, explicitRepo: true },
-  { procedureOperation: 'gh-write.sh pr-edit', source: 'codex/vk-kore/step-3-7-implementation-and-pr.md:86', argv: ['gh', 'pr', 'edit', '529', '--title-file', 'pr-title.txt', '--body-file', 'pr-body.md'], expected: { operation: 'pr-edit' }, explicitRepo: false },
-  { procedureOperation: 'gh-write.sh issue-comment', source: 'codex/vk-kore/step-1-2.md:16', argv: ['gh', 'issue', 'comment', '523', '--body-file', 'comment.md'], expected: { bin: 'gh', args: ['issue', 'comment', '523'] }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh push', source: 'codex/vk-kore/step-3-7-implementation-and-pr.md:35', argv: ['git', 'push', WORK_BRANCH], expected: { operation: 'push' }, explicitRepo: false },
+  { procedureOperation: 'gh-write.sh pr-create', source: 'codex/vk-kore/step-3-7-implementation-and-pr.md:72', argv: ['gh', 'pr', 'create', '--head', WORK_BRANCH, '--title-file', 'pr-title.txt', '--body-file', 'pr-body.md'], expected: { bin: 'gh', args: ['pr', 'create', '--head', WORK_BRANCH] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh pr-view', procedureNames: ['gh pr view'], source: 'codex/vk-kore/step-3-7-implementation-and-pr.md:86', argv: ['gh', 'pr', 'view', '529', '--json', 'title,body'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'title,body'] }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh pr-edit', source: 'codex/vk-kore/step-3-7-implementation-and-pr.md:88', argv: ['gh', 'pr', 'edit', '529', '--title-file', 'pr-title.txt', '--body-file', 'pr-body.md'], expected: { operation: 'pr-edit' }, explicitRepo: false },
+  { procedureOperation: 'gh-write.sh issue-comment', source: 'codex/vk-kore/step-1-2.md:18', argv: ['gh', 'issue', 'comment', '523', '--body-file', 'comment.md'], expected: { bin: 'gh', args: ['issue', 'comment', '523'] }, explicitRepo: true },
 
   // ── レビュー ──
   { procedureOperation: 'gh-read.sh pr-view', source: 'codex/vk-kore/step-8-2b-split-review.md:25', argv: ['gh', 'pr', 'view', '529', '--json', 'baseRefName'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'baseRefName'] }, explicitRepo: true },
@@ -63,16 +63,16 @@ const requiredOperations = [
   { procedureOperation: 'git diff', source: 'codex/vk-kore/step-8-2b-split-review.md:74', argv: ['git', 'diff', '--no-renames', '--name-only', SHA_B, SHA_A], expected: { bin: 'git', gitSubcommand: 'diff' }, explicitRepo: false, note: '手順は git -C <dir> -c core.quotePath=false diff … > <ファイル> と書く。-C は作業フォルダの指定、リダイレクトは入口が受けないため外して読み替えた。-c core.quotePath=false を外した件は knownGaps に別項目で登録している。' },
   { procedureOperation: 'git diff', source: 'codex/vk-kore/step-8-2b-split-review.md:241', argv: ['git', 'diff', '--no-renames', SHA_B, SHA_A, '--', 'utils/codexTaskOps.js'], expected: { bin: 'git', gitSubcommand: 'diff' }, explicitRepo: false, note: '出典は実行するコマンドの行（243 行は paths が空のまま実行しない注意書き）。-C・-c core.quotePath=false・pathspec の配列展開・リダイレクトを外し、パスを 1 つ直接書く形に読み替えた。' },
   { procedureOperation: 'run-member-agent.sh --engine codex', source: 'codex/vk-kore/step-1-2.md:14', argv: ['member', 'start', '--engine', 'codex', '--prompt', 'review-prompt.txt', '--schema', 'review-schema.json', '--out', 'review-result.json'], expected: { operation: 'member-start' }, explicitRepo: false },
-  { procedureOperation: 'run-member-agent.sh --readonly', source: 'codex/vk-kore/step-1-2.md:14', argv: ['member', 'start', '--engine', 'codex', '--readonly', '--prompt', 'review-prompt.txt', '--schema', 'review-schema.json', '--out', 'review-result.json'], expected: { operation: 'member-start' }, explicitRepo: false },
+  { procedureOperation: 'run-member-agent.sh --readonly', source: 'codex/vk-kore/step-1-2.md:16', argv: ['member', 'start', '--engine', 'codex', '--readonly', '--prompt', 'review-prompt.txt', '--schema', 'review-schema.json', '--out', 'review-result.json'], expected: { operation: 'member-start' }, explicitRepo: false },
   { procedureOperation: 'run-member-agent.sh --engine codex', source: 'codex/vk-kore/step-1-2.md:14', argv: ['member', 'status', MEMBER_RUN_ID], expected: { operation: 'member-status' }, explicitRepo: false },
 
   // ── レビュー完了マーカー・CI ──
-  { procedureOperation: 'gh-read.sh pr-checks', source: 'codex/vk-kore/step-9-markers.md:102', argv: ['gh', 'pr', 'checks', '529', '--json', 'name,bucket'], expected: { bin: 'gh', args: ['pr', 'checks', '529', '--json', 'name,bucket'] }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh label-exists', source: 'codex/vk-kore/step-9-markers.md:131', argv: ['gh', 'label', 'exists', REVIEW_LABEL], expected: { operation: 'label-exists' }, explicitRepo: true },
-  { procedureOperation: 'gh-write.sh label-create', source: 'codex/vk-kore/step-9-markers.md:137', argv: ['gh', 'label', 'create', REVIEW_LABEL], expected: { operation: 'label-create' }, explicitRepo: true },
-  { procedureOperation: 'gh-write.sh label-add', source: 'codex/vk-kore/step-9-markers.md:143', argv: ['gh', 'pr', 'add-label', '529', REVIEW_LABEL], expected: { operation: 'pr-add-label' }, explicitRepo: true },
-  { procedureOperation: 'gh-read.sh issue-has-label', source: 'codex/vk-kore/step-9-markers.md:149', argv: ['gh', 'pr', 'has-label', '529', REVIEW_LABEL], expected: { operation: 'pr-has-label' }, explicitRepo: true },
-  { procedureOperation: 'gh-write.sh pr-comment', source: 'codex/vk-kore/step-9-markers.md:171', argv: ['gh', 'pr', 'comment', '529', '--body-file', 'marker.md'], expected: { bin: 'gh', args: ['pr', 'comment', '529'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh pr-checks', source: 'codex/vk-kore/step-9-markers.md:104', argv: ['gh', 'pr', 'checks', '529', '--json', 'name,bucket'], expected: { bin: 'gh', args: ['pr', 'checks', '529', '--json', 'name,bucket'] }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh label-exists', source: 'codex/vk-kore/step-9-markers.md:133', argv: ['gh', 'label', 'exists', REVIEW_LABEL], expected: { operation: 'label-exists' }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh label-create', source: 'codex/vk-kore/step-9-markers.md:139', argv: ['gh', 'label', 'create', REVIEW_LABEL], expected: { operation: 'label-create' }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh label-add', source: 'codex/vk-kore/step-9-markers.md:145', argv: ['gh', 'pr', 'add-label', '529', REVIEW_LABEL], expected: { operation: 'pr-add-label' }, explicitRepo: true },
+  { procedureOperation: 'gh-read.sh issue-has-label', source: 'codex/vk-kore/step-9-markers.md:151', argv: ['gh', 'pr', 'has-label', '529', REVIEW_LABEL], expected: { operation: 'pr-has-label' }, explicitRepo: true },
+  { procedureOperation: 'gh-write.sh pr-comment', source: 'codex/vk-kore/step-9-markers.md:173', argv: ['gh', 'pr', 'comment', '529', '--body-file', 'marker.md'], expected: { bin: 'gh', args: ['pr', 'comment', '529'] }, explicitRepo: true },
 
   // ── マージ・完了処理 ──
   { procedureOperation: 'gh-read.sh pr-view', sourceNeedle: 'headRefName', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:7', argv: ['gh', 'pr', 'view', '529', '--json', 'headRefName'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'headRefName'] }, explicitRepo: true },
@@ -128,7 +128,7 @@ const knownGaps = [
   },
   {
     procedureOperation: 'gh-read.sh auth-status',
-    source: 'codex/vk-kore/step-1-2.md:5',
+    source: 'codex/vk-kore/step-1-2.md:7',
     procedureNames: ['gh auth status'],
     argv: ['gh', 'auth', 'status'],
     expectedError: /gh "auth" "status" is not allowed/,
@@ -137,7 +137,7 @@ const knownGaps = [
   },
   {
     procedureOperation: 'gh-write.sh asset-upload',
-    source: 'codex/vk-kore/step-1-2.md:16',
+    source: 'codex/vk-kore/step-1-2.md:18',
     argv: ['gh', 'asset-upload', 'vektor-inc/review-assets', 'vk-terminals', 'issue-523', 'mock-1.png'],
     expectedError: /gh "asset-upload" "vektor-inc\/review-assets" is not allowed/,
     reason: '仕様の質問に添えるモック画像を画像置き場のリポジトリへ上げ、`ASSET_URL=` を本文に埋め込む操作。固定入口に画像のアップロードは無い。',
@@ -145,7 +145,7 @@ const knownGaps = [
   },
   {
     procedureOperation: 'repo-prepare.sh issue-branch',
-    source: 'codex/vk-kore/step-1-2.md:28',
+    source: 'codex/vk-kore/step-1-2.md:30',
     argv: ['prepare', 'branch', 'main', '523', WORK_BRANCH],
     expectedError: /prepare "branch" is not allowed/,
     reason: '連携起動でない場合の作業ブランチ準備（通常クローンで切り替える）。固定入口は worktree 方式の `prepare worktree` / `prepare adopt-worktree` だけで、同じ働きの操作が無い。',
@@ -153,7 +153,7 @@ const knownGaps = [
   },
   {
     procedureOperation: 'git clone',
-    source: 'codex/vk-kore/step-1-2.md:23',
+    source: 'codex/vk-kore/step-1-2.md:25',
     argv: ['git', 'clone', 'https://github.com/vektor-inc/vk-terminals.git'],
     expectedError: /git "clone" is not allowed/,
     reason: '`TARGET_REPO` が起動元から渡されないときだけ使う clone。固定入口は起動時に固定したリポジトリだけを扱い、clone は持たない。',
@@ -161,7 +161,7 @@ const knownGaps = [
   },
   {
     procedureOperation: 'git rev-parse',
-    source: 'codex/vk-kore/step-9-markers.md:91',
+    source: 'codex/vk-kore/step-9-markers.md:93',
     argv: ['git', 'rev-parse', `refs/heads/${WORK_BRANCH}`],
     expectedError: /git "rev-parse" is not allowed/,
     reason: 'マーカー付与前に、作業ブランチの先頭コミットを `git rev-parse` で控える。固定入口に `git rev-parse` は無い。',
@@ -221,12 +221,12 @@ const knownGaps = [
 const notApplicable = [
   {
     procedureOperation: 'gh-read.sh out-dir',
-    source: 'codex/vk-kore/step-1-2.md:13',
+    source: 'codex/vk-kore/step-1-2.md:15',
     reason: '本文ファイルの置き場所を返す操作。固定入口では起動時の案内（専用入出力フォルダの絶対パス）で渡されるため、コマンドが要らない。',
   },
   {
     procedureOperation: 'run-member-agent.sh out-dir',
-    source: 'codex/vk-kore/step-1-2.md:14',
+    source: 'codex/vk-kore/step-1-2.md:16',
     reason: 'メンバー起動用の入出力フォルダを返す操作。固定入口では起動時の案内で渡されるため、コマンドが要らない。',
   },
   {
@@ -236,7 +236,7 @@ const notApplicable = [
   },
   {
     procedureOperation: 'gh pr checkout',
-    source: 'codex/vk-kore/step-1-2.md:18',
+    source: 'codex/vk-kore/step-1-2.md:20',
     reason: '生の `gh pr checkout` は入口を通らない変更系として禁止されている文脈で、手順が実行する操作ではない。',
   },
   {

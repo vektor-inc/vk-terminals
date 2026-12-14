@@ -75,6 +75,16 @@ function validateRestartAgentRequest(value, validators) {
   if (value.model !== undefined && !validators.isValidModelForEngine(engine, value.model)) {
     return { ok: false, error: 'invalid model' };
   }
+  // 会話の再開（issue #713）。会話 ID は形式を厳格に検証し、モデルの指定を必須にする
+  // （省くと、その会話で最後に使ったモデルのまま再開されるため）。
+  if (value.resumeConversationId !== undefined) {
+    if (!validators.isValidConversationId(value.resumeConversationId)) {
+      return { ok: false, error: 'invalid resumeConversationId' };
+    }
+    if (value.model === undefined) {
+      return { ok: false, error: 'model required when resumeConversationId is specified' };
+    }
+  }
   const claudePreset = validators.validateClaudeSettingsPresetForEngine(
     engine,
     false,
@@ -103,6 +113,8 @@ function validateRestartAgentRequest(value, validators) {
     cwd: value.cwd,
     engine,
     model: value.model,
+    // 会話 ID を指定しない要求の検証結果は従来の形のまま変えない。
+    ...(value.resumeConversationId === undefined ? {} : { resumeConversationId: value.resumeConversationId }),
     claudeSettingsPreset: claudePreset.preset,
     approvalPolicy: codexOptions.approvalPolicy,
     sandboxMode: codexOptions.sandboxMode,

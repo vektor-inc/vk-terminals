@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] 再起動 API（`POST /api/restart-agent`）で再開する会話の ID を指定できるようにし、同じ会話をモデルを切り替えて続けられるように変更（[#713](https://github.com/vektor-inc/vk-terminals/issues/713)）
+
 ## 1.114.0
 
 - [ 機能追加 ] アプリ内ブラウザで、リンクを右クリックすると「新しいタブで開く」「既定のブラウザで開く」「リンクのアドレスをコピー」を選べるように変更（[#706](https://github.com/vektor-inc/vk-terminals/issues/706)）

@@ -137,10 +137,31 @@
     return `'${String(value).replace(/[\\']/g, (char) => `'\\${char}'`)}'`;
   }
 
+  // 再開する会話 ID（issue #713）。Claude Code・Codex が実際に振る会話 ID は小文字の UUID 形式
+  // （Claude Code は v4、Codex は v7）。形式を UUID に固定するため、制御文字・空白・シェル記号・
+  // オプション風の先頭 `-` は構造的に入らない。
+  const CONVERSATION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+  function isValidConversationId(value) {
+    return typeof value === 'string' && CONVERSATION_ID_PATTERN.test(value);
+  }
+
+  // 会話の再開では、モデルと会話 ID の両方が検証済みであることを最終防衛線として確かめる。
+  // 検証を通らない経路では素の新規起動へ倒さず、例外で止める（新しい会話へ黙って切り替えない）。
+  // モデルを必須にするのは、省くと会話で最後に使ったモデルのまま再開されるため。
+  function assertValidResumeOptions(options, isValidModel, model) {
+    if (!isValidConversationId(options.resumeConversationId)) throw new Error('Invalid resume conversation id');
+    if (!isValidModel(model)) throw new Error('Resume requires a valid model');
+  }
+
   // ペインへ書き込む claude の起動コマンド（末尾の改行は含めない）を返す。
   // 未指定・不正値では例外を投げず、従来どおりの素の `claude` へ倒す（安全側の既定）。
   function buildClaudeLaunchCommand(model, options = {}) {
     const parts = ['claude'];
+    if (options.resumeConversationId !== undefined) {
+      assertValidResumeOptions(options, isValidClaudeModel, model);
+      parts.push('--resume', quoteShellArgument(options.resumeConversationId));
+    }
     if (isValidClaudeModel(model)) parts.push('--model', `'${model}'`);
     if (options.claudeSettingsPreset !== undefined && !options.backgroundWorkSettingsPath) {
       if (typeof options.buildClaudeSettingsArgument !== 'function') {
@@ -172,6 +193,11 @@
   function buildCodexLaunchCommand(model, options = {}) {
     const validated = validateCodexLaunchOptions('codex', options);
     const parts = ['codex', '--no-daemon'];
+    // 会話の再開は `codex resume <会話ID>` の形にし、承認・サンドボックス等の既存オプションは後ろへ並べる。
+    if (options.resumeConversationId !== undefined) {
+      assertValidResumeOptions(options, isValidCodexModel, model);
+      parts.push('resume', quoteShellArgument(options.resumeConversationId));
+    }
     if (isValidCodexModel(model)) parts.push('--model', `'${model}'`);
     if (options.codexPolicy !== undefined && !validated.ok) {
       throw new Error('invalid codex task policy');
@@ -301,6 +327,8 @@
 
   return {
     quoteShellArgument,
+    CONVERSATION_ID_PATTERN,
+    isValidConversationId,
     MAX_CLAUDE_MODEL_LENGTH,
     CLAUDE_MODEL_PATTERN,
     isValidClaudeModel,

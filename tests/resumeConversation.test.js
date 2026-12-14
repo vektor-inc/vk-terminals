@@ -1,0 +1,165 @@
+'use strict';
+
+// 会話の再開（issue #713）の事前確認と、Codex のタスク用ポリシー付き再開での会話の引き継ぎ。
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const {
+  encodeClaudeProjectDirName,
+  isSameClaudeProjectDirName,
+  locateClaudeConversation,
+  findCodexRollout,
+  locateCodexConversation,
+  copyRolloutIntoPolicyHome,
+} = require('../utils/resumeConversation');
+
+const ID = '0429d088-232a-4a61-8254-d12fb9a8f526';
+const CODEX_ID = '01a22ac6-a5f0-7c53-b95e-eb8aa8b3fb6b';
+
+function makeTmp(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'resume-test-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function writeRollout(sessionsDir, id, day = ['2026', '11', '30']) {
+  const dir = path.join(sessionsDir, ...day);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `rollout-2026-11-30T13-46-31-${id}.jsonl`);
+  fs.writeFileSync(file, '{"type":"session_meta"}\n');
+  return file;
+}
+
+test('作業フォルダ名は英数字以外を - に置き換える', () => {
+  assert.equal(encodeClaudeProjectDirName('/Users/me/.app/work space'), '-Users-me--app-work-space');
+  assert.equal(isSameClaudeProjectDirName('-a-b', '-a-b'), true);
+  assert.equal(isSameClaudeProjectDirName('-a-c', '-a-b'), false);
+  const long = `/${'a'.repeat(300)}`;
+  assert.equal(isSameClaudeProjectDirName(`${encodeClaudeProjectDirName(long).slice(0, 200)}-abc123`, encodeClaudeProjectDirName(long)), true);
+});
+
+test('Claude: 作業フォルダに対応するフォルダに会話があれば ok', async (t) => {
+  const tmp = makeTmp(t);
+  const cwd = path.join(tmp, 'work.dir');
+  fs.mkdirSync(cwd);
+  const projectDir = path.join(tmp, 'claude', 'projects', encodeClaudeProjectDirName(cwd));
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.writeFileSync(path.join(projectDir, `${ID}.jsonl`), '{}\n');
+  assert.deepEqual(await locateClaudeConversation({ conversationId: ID, cwd, claudeConfigDir: path.join(tmp, 'claude') }), { ok: true });
+});
+
+test('Claude: 別の作業フォルダにだけ会話があるときは 409 で、黙って別の会話にしない', async (t) => {
+  const tmp = makeTmp(t);
+  const other = path.join(tmp, 'other');
+  const cwd = path.join(tmp, 'work');
+  fs.mkdirSync(other);
+  fs.mkdirSync(cwd);
+  const projectDir = path.join(tmp, 'claude', 'projects', encodeClaudeProjectDirName(other));
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.writeFileSync(path.join(projectDir, `${ID}.jsonl`), '{}\n');
+  const result = await locateClaudeConversation({ conversationId: ID, cwd, claudeConfigDir: path.join(tmp, 'claude') });
+  assert.deepEqual(result, { ok: false, status: 409, error: 'conversation belongs to a different working directory' });
+  // cwd 省略時は所在だけを確かめる。
+  assert.deepEqual(await locateClaudeConversation({ conversationId: ID, claudeConfigDir: path.join(tmp, 'claude') }), { ok: true });
+});
+
+test('Claude: 会話が無い・設定フォルダが無いときは 404', async (t) => {
+  const tmp = makeTmp(t);
+  assert.deepEqual(
+    await locateClaudeConversation({ conversationId: ID, cwd: tmp, claudeConfigDir: path.join(tmp, 'none') }),
+    { ok: false, status: 404, error: 'conversation not found' },
+  );
+  fs.mkdirSync(path.join(tmp, 'claude', 'projects', 'p'), { recursive: true });
+  assert.equal((await locateClaudeConversation({ conversationId: ID, claudeConfigDir: path.join(tmp, 'claude') })).status, 404);
+});
+
+test('Claude: 会話ファイルがシンボリックリンクなら見つかったことにしない', async (t) => {
+  const tmp = makeTmp(t);
+  const projectDir = path.join(tmp, 'claude', 'projects', 'p');
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.writeFileSync(path.join(tmp, 'real.jsonl'), '{}\n');
+  fs.symlinkSync(path.join(tmp, 'real.jsonl'), path.join(projectDir, `${ID}.jsonl`));
+  assert.equal((await locateClaudeConversation({ conversationId: ID, claudeConfigDir: path.join(tmp, 'claude') })).status, 404);
+});
+
+test('Claude: 不正な会話 ID はファイル探索をせず 400', async () => {
+  assert.equal((await locateClaudeConversation({ conversationId: '../x', claudeConfigDir: '/nonexistent' })).status, 400);
+});
+
+test('Codex: sessions/YYYY/MM/DD の rollout を会話 ID で見つける（新しい日付が先）', async (t) => {
+  const tmp = makeTmp(t);
+  const sessions = path.join(tmp, 'sessions');
+  const file = writeRollout(sessions, CODEX_ID);
+  writeRollout(sessions, '11111111-1111-4111-8111-111111111111', ['2026', '12', '01']);
+  const found = await findCodexRollout([sessions], CODEX_ID);
+  assert.equal(found.filePath, file);
+  assert.deepEqual(found.relativeDir, ['2026', '11', '30']);
+  assert.equal(await findCodexRollout([sessions], '22222222-2222-4222-8222-222222222222'), null);
+});
+
+test('Codex: ポリシー無しは個人の CODEX_HOME だけ、ポリシー付きはタスク専用 CODEX_HOME だけを探す', async (t) => {
+  const tmp = makeTmp(t);
+  const personal = path.join(tmp, 'personal');
+  const taskSessions = path.join(tmp, 'task-home', 'sessions');
+  const memberSessions = path.join(tmp, 'task-home', 'member', 'sessions');
+  writeRollout(path.join(personal, 'sessions'), CODEX_ID);
+  const taskId = '33333333-3333-4333-8333-333333333333';
+  const memberId = '44444444-4444-4444-8444-444444444444';
+  writeRollout(taskSessions, taskId);
+  writeRollout(memberSessions, memberId);
+  const listTaskSessionDirs = async () => [taskSessions, memberSessions];
+
+  assert.equal((await locateCodexConversation({ conversationId: CODEX_ID, taskPolicy: false, personalCodexHome: personal, listTaskSessionDirs })).ok, true);
+  assert.equal((await locateCodexConversation({ conversationId: taskId, taskPolicy: false, personalCodexHome: personal, listTaskSessionDirs })).status, 404);
+  assert.equal((await locateCodexConversation({ conversationId: taskId, taskPolicy: true, personalCodexHome: personal, listTaskSessionDirs })).ok, true);
+  // 個人の会話をタスク専用 CODEX_HOME へ持ち込まない。member 用の会話も対象外。
+  assert.equal((await locateCodexConversation({ conversationId: CODEX_ID, taskPolicy: true, personalCodexHome: personal, listTaskSessionDirs })).status, 404);
+  assert.equal((await locateCodexConversation({ conversationId: memberId, taskPolicy: true, personalCodexHome: personal, listTaskSessionDirs })).status, 404);
+});
+
+test('Codex: 列挙に失敗してもタスク用ポリシー付きの再開は 404 として返す', async () => {
+  const result = await locateCodexConversation({
+    conversationId: CODEX_ID, taskPolicy: true, personalCodexHome: '/nonexistent', listTaskSessionDirs: async () => { throw new Error('boom'); },
+  });
+  assert.equal(result.status, 404);
+});
+
+test('前の世代の会話を新しい専用 CODEX_HOME の sessions へ複製し、元は残す', async (t) => {
+  const tmp = makeTmp(t);
+  const oldSessions = path.join(tmp, 'old', 'sessions');
+  const source = writeRollout(oldSessions, CODEX_ID);
+  const newHome = path.join(tmp, 'new');
+  fs.mkdirSync(newHome, { mode: 0o700 });
+  const found = await findCodexRollout([oldSessions], CODEX_ID);
+  assert.deepEqual(copyRolloutIntoPolicyHome(found, newHome), { ok: true });
+  const copied = path.join(newHome, 'sessions', '2026', '11', '30', path.basename(source));
+  assert.equal(fs.readFileSync(copied, 'utf8'), fs.readFileSync(source, 'utf8'));
+  assert.equal(fs.existsSync(source), true);
+  assert.equal(fs.statSync(copied).mode & 0o777, 0o600);
+  // 複製先を上書きしない。
+  assert.equal(copyRolloutIntoPolicyHome(found, newHome).ok, false);
+});
+
+test('複製元がシンボリックリンク・複製先がリンクのときは引き継がない', async (t) => {
+  const tmp = makeTmp(t);
+  const oldSessions = path.join(tmp, 'old', 'sessions');
+  const source = writeRollout(oldSessions, CODEX_ID);
+  const found = await findCodexRollout([oldSessions], CODEX_ID);
+  const realHome = path.join(tmp, 'real-home');
+  fs.mkdirSync(realHome);
+  const linkHome = path.join(tmp, 'link-home');
+  fs.symlinkSync(realHome, linkHome);
+  assert.equal(copyRolloutIntoPolicyHome(found, linkHome).ok, false);
+  assert.equal(fs.existsSync(path.join(realHome, 'sessions')), false);
+
+  fs.rmSync(source);
+  fs.writeFileSync(path.join(tmp, 'elsewhere'), 'x');
+  fs.symlinkSync(path.join(tmp, 'elsewhere'), source);
+  const home = path.join(tmp, 'home');
+  fs.mkdirSync(home);
+  assert.deepEqual(copyRolloutIntoPolicyHome(found, home), { ok: false, error: 'conversation not found' });
+});

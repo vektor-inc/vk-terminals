@@ -120,7 +120,9 @@ const { createUsageTracker, createTtlMemo } = require('./usageTracker');
 const { createOauthUsageProvider } = require('./oauthUsage');
 const { createCodexUsageProvider } = require('./codexUsage');
 const { createCodexUsageTracker } = require('./codexUsageTracker');
-const { createCodexSessionDirsResolver, resolvePersonalCodexHome, isTaskCodexSessionsDir } = require('./utils/codexSessionDirs');
+const { createCodexSessionDirsResolver, resolvePersonalCodexHome, isTaskCodexSessionsDir, listTaskCodexSessionDirs } = require('./utils/codexSessionDirs');
+// 会話の再開（POST /api/restart-agent の resumeConversationId。issue #713）。
+const resumeConversation = require('./utils/resumeConversation');
 // GUI(Electron) の GPU 起動モード。WSL 2 以前の WSLg 等の Linux では Chromium の GPU 初期化が
 // 失敗して起動時にエラーが多発するため、既定で GPU を無効化する（macOS・WSL 3 以降は GPU を使う）。モードは
 // VK_TERMINALS_GPU（環境変数）または config.json の gpu で off/default を
@@ -138,6 +140,7 @@ const {
   isValidEngine,
   buildEngineAwareLaunchCommand,
   validateCodexLaunchOptions,
+  isValidConversationId,
 } = require('./renderer/claudeModel');
 // 自動処理用 Codex のタスク用ポリシー（専用 CODEX_HOME の生成。issue #428）。
 const { resolveCodexTaskPolicyLaunchOptions, resolveCodexPolicyContext, resolveCollapseTurnDetails } = require('./utils/codexTaskPolicy');
@@ -439,6 +442,9 @@ const launchInputQuiet = createLaunchInputQuietWindow();
 const userInputRevisions = createUserInputRevisions();
 // Codex が起動直後に終了したとみなす時間。これより後の終了では起動し直さない（issue #621）。
 const CODEX_EARLY_EXIT_WINDOW_MS = 5000;
+// 会話を再開した AI が、起動直後に終了したかを見張る時間（issue #713）。会話が見つからない等の再開失敗は
+// 起動直後に終了するため、この間に終了したら再開に失敗したものとして扱う。
+const RESUME_EARLY_EXIT_WINDOW_MS = 5000;
 const silentWriteRefresher = createSilentWriteRefresher({
   guard: conditionalTerminalInput,
   getGeneration: (termId) => agentGenerations.get(termId),
@@ -3791,6 +3797,25 @@ async function listProcessesForRestart() {
   return stdout;
 }
 
+// 再開する会話が再開できる場所にあるかを確かめる（AI を止める前の事前確認）。
+// Claude Code は設定フォルダの projects 配下と作業フォルダの対応、Codex はタスク用ポリシーの有無で探す場所を決める。
+// 戻り値の rollout は、タスク用ポリシー付きの Codex が新しい専用 CODEX_HOME へ複製する元のファイル。
+async function locateResumeConversation(request) {
+  if (request.engine === 'claude') {
+    return resumeConversation.locateClaudeConversation({
+      conversationId: request.resumeConversationId,
+      cwd: request.cwd,
+      claudeConfigDir: resumeConversation.resolveClaudeConfigDir(),
+    });
+  }
+  return resumeConversation.locateCodexConversation({
+    conversationId: request.resumeConversationId,
+    taskPolicy: request.codexPolicy !== undefined,
+    personalCodexHome: resolvePersonalCodexHome(),
+    listTaskSessionDirs: () => listTaskCodexSessionDirs(DATA_DIR),
+  });
+}
+
 async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand) {
   // stop 用 snapshot の取得中にも、作成時の遅延 launch は進み得る。公開 generation は
   // 停止成功まで進めず、内部 token だけを最初の await より前に同期更新して旧 write を止める。
@@ -3853,7 +3878,11 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
   if (changeDirectoryCommand !== null) {
     ptyProcess.write(`${changeDirectoryCommand}\r`);
   }
-  const { command: builtCommand, modelIgnored } = buildEngineAwareLaunchCommand(request.engine, request.model, launchOptions);
+  // 会話の再開は、起動オプション（承認・サンドボックス・設定プリセット等）に会話 ID を足して組み立てる。
+  const commandOptions = request.resumeConversationId === undefined
+    ? launchOptions
+    : { ...launchOptions, resumeConversationId: request.resumeConversationId };
+  const { command: builtCommand, modelIgnored } = buildEngineAwareLaunchCommand(request.engine, request.model, commandOptions);
   const command = ptyProcess.isTmuxPane ? `env -u TMUX -u TMUX_PANE ${builtCommand}` : builtCommand;
   if (modelIgnored) {
     console.warn(`${LOG_PREFIX} model is ignored for engine '${request.engine}'`);
@@ -4209,13 +4238,13 @@ function startHttpApi() {
       getProtectedSyncCapabilitiesAsync().then((protectedSync) => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         // launchAttempts: 起動試行の API（issue #657）の契約の版・受け付けるエージェント・本文の上限・受領判定の方式・帳簿の識別子。
-        res.end(JSON.stringify({ capabilities: { protectedSync, launchAttempts: launchAttempts.describeLaunchAttemptCapability(getLaunchAttemptLedger()) } }));
+        res.end(JSON.stringify({ capabilities: { protectedSync, launchAttempts: launchAttempts.describeLaunchAttemptCapability(getLaunchAttemptLedger()), restartAgentResume: resumeConversation.describeRestartAgentResumeCapability() } }));
       }).catch(() => {
         // 例外メッセージにはパスが含まれうるため、固定の理由だけを返す。
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ capabilities: { protectedSync: {
           available: false, reason: 'write-restricted execution is not available', targets: PROTECTED_SYNC_TARGETS,
-        }, launchAttempts: launchAttempts.describeLaunchAttemptCapability(getLaunchAttemptLedger()) } }));
+        }, launchAttempts: launchAttempts.describeLaunchAttemptCapability(getLaunchAttemptLedger()), restartAgentResume: resumeConversation.describeRestartAgentResumeCapability() } }));
       });
       return;
     }
@@ -5253,6 +5282,7 @@ function startHttpApi() {
             isValidModelForEngine,
             validateCodexLaunchOptions,
             validateClaudeSettingsPresetForEngine,
+            isValidConversationId,
           });
           if (!request.ok) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -5290,6 +5320,18 @@ function startHttpApi() {
             res.writeHead(503, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: policyCheck.error }));
             return;
+          }
+          // 会話の再開は、AI を止める前に「その会話が再開できる場所にあるか」を確かめ、無ければ止めずに失敗を返す。
+          // 直列化の待機ループから operation の登録までは同期で進める必要があるため、非同期の探索はこの前に済ませる。
+          let resumeRollout = null;
+          if (request.resumeConversationId !== undefined) {
+            const located = await locateResumeConversation(request);
+            if (!located.ok) {
+              res.writeHead(located.status, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: located.error }));
+              return;
+            }
+            resumeRollout = located.rollout || null;
           }
           const gate = await runGitHubReachabilityGate(policyCheck, { check: githubReachabilityCheck, proceed: async () => {
             // 到達確認後にだけ直列化・停止・再起動へ進む。待機中に終了状態が変わった場合も再確認する。
@@ -5377,6 +5419,17 @@ function startHttpApi() {
               res.end(JSON.stringify({ error: launchResolution.error }));
               return;
             }
+            // Codex のタスク用ポリシー付きの再開は、前の世代の専用 CODEX_HOME にある会話を新しい専用 CODEX_HOME へ複製する。
+            // 複製できなければ、AI を止める前に失敗を返す（新しい会話では起動しない）。
+            if (resumeRollout !== null && launchResolution.options.codexPolicyHome !== undefined) {
+              const handedOver = resumeConversation.copyRolloutIntoPolicyHome(resumeRollout, launchResolution.options.codexPolicyHome);
+              if (!handedOver.ok) {
+                launchResolution.discard();
+                res.writeHead(handedOver.error === 'conversation not found' ? 404 : 500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: handedOver.error }));
+                return;
+              }
+            }
             let launchOptions;
             try {
               launchOptions = resolveClaudeSettingsLaunchOptions(request.engine, false, {
@@ -5450,6 +5503,14 @@ function startHttpApi() {
                 win.webContents.send('terminal:engine-changed', request.termId, request.engine);
               } else {
                 lastPaneLayout = applyEngineChangeToLayout(lastPaneLayout, request.termId, request.engine);
+              }
+              // 再開した AI が起動直後に終了していたら、新しい会話へ切り替えず再開失敗として返す。
+              // 検知できるのは、起動完了検知（プロンプトフック）が有効で、時間窓の中に終了した場合だけ。
+              if (request.resumeConversationId !== undefined
+                && await agentLifecycles.waitForEarlyExit(request.termId, startedGeneration, startedLaunchToken, RESUME_EARLY_EXIT_WINDOW_MS)) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'resume failed: agent exited right after launch', generation: startedGeneration }));
+                return;
               }
               res.writeHead(200, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({

@@ -1,0 +1,152 @@
+'use strict';
+
+// POST /api/restart-agent の会話の再開（resumeConversationId。issue #713）の入力検証と起動コマンドの組み立て。
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const { validateRestartAgentRequest } = require('../utils/restartAgent');
+const { validateClaudeSettingsPresetForEngine } = require('../utils/claudeSettingsPreset');
+const {
+  isValidConversationId,
+  buildClaudeLaunchCommand,
+  buildCodexLaunchCommand,
+  buildEngineAwareLaunchCommand,
+  validateCodexLaunchOptions,
+  isValidModelForEngine,
+  isValidEngine,
+} = require('../renderer/claudeModel');
+const { describeRestartAgentResumeCapability } = require('../utils/resumeConversation');
+
+const ID = '0429d088-232a-4a61-8254-d12fb9a8f526';
+const CODEX_ID = '01a22ac6-a5f0-7c53-b95e-eb8aa8b3fb6b';
+
+const validators = {
+  isValidEngine,
+  isValidModelForEngine,
+  validateCodexLaunchOptions,
+  validateClaudeSettingsPresetForEngine,
+  isValidConversationId,
+};
+const base = { termId: '1', expectedGeneration: 1 };
+
+test('会話 ID は小文字の UUID 形式だけを受け付ける', () => {
+  assert.equal(isValidConversationId(ID), true);
+  assert.equal(isValidConversationId(CODEX_ID), true);
+  for (const bad of [
+    '', 'abc', ID.toUpperCase(), `${ID} `, ` ${ID}`, `${ID}\n`, `${ID};id`, `$(id)${ID}`, `--help`,
+    `${ID}'`, `${ID}\u0000`, ID.slice(1), `${ID}0`, '../../etc/passwd', 123, null, {}, [ID],
+  ]) {
+    assert.equal(isValidConversationId(bad), false, JSON.stringify(bad));
+  }
+});
+
+test('resumeConversationId を指定してモデルを省くと 400 相当のエラーになる', () => {
+  assert.deepEqual(
+    validateRestartAgentRequest({ ...base, resumeConversationId: ID }, validators),
+    { ok: false, error: 'model required when resumeConversationId is specified' },
+  );
+});
+
+test('不正な resumeConversationId は invalid resumeConversationId になる', () => {
+  for (const bad of ['x', `${ID};id`, 5, null, '']) {
+    assert.deepEqual(
+      validateRestartAgentRequest({ ...base, model: 'sonnet', resumeConversationId: bad }, validators),
+      { ok: false, error: 'invalid resumeConversationId' },
+    );
+  }
+});
+
+test('会話 ID とモデルが揃うと検証結果へ会話 ID が載る', () => {
+  const result = validateRestartAgentRequest({ ...base, engine: 'codex', model: 'gpt-5.6-sol', resumeConversationId: CODEX_ID }, validators);
+  assert.equal(result.ok, true);
+  assert.equal(result.resumeConversationId, CODEX_ID);
+  assert.equal(result.model, 'gpt-5.6-sol');
+});
+
+test('会話 ID を指定しない要求の検証結果は従来から変わらない（会話 ID は undefined）', () => {
+  const result = validateRestartAgentRequest({ ...base, model: 'sonnet' }, validators);
+  assert.equal(result.ok, true);
+  assert.equal(result.resumeConversationId, undefined);
+  assert.equal(result.model, 'sonnet');
+});
+
+test('Claude Code の再開コマンドは --resume と --model を引数として渡す', () => {
+  assert.equal(
+    buildClaudeLaunchCommand('sonnet', { resumeConversationId: ID }),
+    `claude --resume '${ID}' --model 'sonnet'`,
+  );
+});
+
+test('Claude Code の再開でも設定プリセットの引数を従来どおり付ける', () => {
+  const command = buildClaudeLaunchCommand('sonnet', {
+    resumeConversationId: ID,
+    claudeSettingsPreset: 'x',
+    claudeSettingsPath: '/tmp/s.json',
+    buildClaudeSettingsArgument: () => "--settings '/tmp/s.json'",
+  });
+  assert.equal(command, `claude --resume '${ID}' --model 'sonnet' --settings '/tmp/s.json'`);
+});
+
+test('Codex の再開コマンドは codex resume <ID> の後ろへ既存オプションを並べる', () => {
+  assert.equal(
+    buildCodexLaunchCommand('gpt-5.6-sol', { resumeConversationId: CODEX_ID, approvalPolicy: 'never', sandboxMode: 'workspace-write' }),
+    `codex --no-daemon resume '${CODEX_ID}' --model 'gpt-5.6-sol' --ask-for-approval 'never' --sandbox 'workspace-write'`,
+  );
+});
+
+test('Codex のタスク用ポリシー付き再開は専用 CODEX_HOME を向けたまま resume する', () => {
+  const home = '/Users/x/.vk-terminals/codex-task-policy/orchestrated-task/0123456789abcdef01234567';
+  const command = buildCodexLaunchCommand('gpt-5.6-sol', {
+    resumeConversationId: CODEX_ID,
+    codexPolicy: { preset: 'orchestrated-task' },
+    codexPolicyHome: home,
+    codexPolicyTmpdir: '/tmp/vk-task',
+  });
+  assert.ok(command.startsWith(`TMPDIR='/tmp/vk-task' CODEX_HOME='${home}' codex --no-daemon resume '${CODEX_ID}' --model 'gpt-5.6-sol'`), command);
+  assert.match(command, /--sandbox 'workspace-write'$/);
+});
+
+test('ビルダーは不正な会話 ID・モデル無しの再開を、新規起動へ倒さず例外で止める', () => {
+  for (const build of [buildClaudeLaunchCommand, buildCodexLaunchCommand]) {
+    assert.throws(() => build('sonnet', { resumeConversationId: `${ID};id` }), /Invalid resume conversation id/);
+    assert.throws(() => build(undefined, { resumeConversationId: ID }), /Resume requires a valid model/);
+    assert.throws(() => build("bad model'", { resumeConversationId: ID }), /Resume requires a valid model/);
+  }
+});
+
+test('buildEngineAwareLaunchCommand は再開の指定をエンジンごとのビルダーへ渡す', () => {
+  assert.equal(buildEngineAwareLaunchCommand('claude', 'sonnet', { resumeConversationId: ID }).command, `claude --resume '${ID}' --model 'sonnet'`);
+  assert.match(buildEngineAwareLaunchCommand('codex', 'gpt-5.6-sol', { resumeConversationId: CODEX_ID }).command, /^codex --no-daemon resume '/);
+});
+
+test('会話 ID を指定しない起動コマンドは従来と同じ', () => {
+  assert.equal(buildClaudeLaunchCommand('sonnet', {}), "claude --model 'sonnet'");
+  assert.equal(buildClaudeLaunchCommand(undefined, {}), 'claude');
+  assert.equal(buildCodexLaunchCommand(undefined, {}), 'codex --no-daemon');
+  assert.equal(
+    buildCodexLaunchCommand('gpt-5.6-sol', { approvalPolicy: 'never' }),
+    "codex --no-daemon --model 'gpt-5.6-sol' --ask-for-approval 'never'",
+  );
+});
+
+test('能力応答の restartAgentResume は対応エンジン・モデル必須・フィールド名を示す', () => {
+  assert.deepEqual(describeRestartAgentResumeCapability(), {
+    available: true,
+    requestField: 'resumeConversationId',
+    engines: ['claude', 'codex'],
+    modelRequired: true,
+    idFormat: 'uuid',
+  });
+});
+
+test('main.js は能力応答の両方の分岐へ restartAgentResume を載せ、再開の事前確認を停止前に行う', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  assert.equal(source.split('restartAgentResume: resumeConversation.describeRestartAgentResumeCapability()').length - 1, 2);
+  // 会話の所在確認は、AI を止める restartAgentInTerminal の呼び出しより前にある。
+  assert.ok(source.indexOf('await locateResumeConversation(request)') < source.indexOf('operation = restartAgentInTerminal('));
+  // 再開に失敗したときの新規起動へのフォールバックを作らない。
+  assert.doesNotMatch(source, /--resume[^\n]*\|\|\s*claude/);
+});

@@ -215,20 +215,25 @@ test('能力 API は非同期で照会し既存の認証規則を使う', async 
   assert.ok(gate !== -1 && start > gate);
   // 起動試行（issue #657）の告知は帳簿から作る。ここでは帳簿を持たない状態（available: false）で照会する。
   const launchAttempts = require('../utils/launchAttempts');
-  const route = new Function('req', 'url', 'res', 'getProtectedSyncCapabilitiesAsync', 'PROTECTED_SYNC_TARGETS', 'launchAttempts', 'getLaunchAttemptLedger', source.slice(start, end));
+  const resumeConversation = require('../utils/resumeConversation');
+  const route = new Function('req', 'url', 'res', 'getProtectedSyncCapabilitiesAsync', 'PROTECTED_SYNC_TARGETS', 'launchAttempts', 'getLaunchAttemptLedger', 'resumeConversation', source.slice(start, end));
   let body;
-  route({ method: 'GET' }, { pathname: '/api/codex-task-capabilities' }, { writeHead: (code) => assert.equal(code, 200), end: (text) => { body = JSON.parse(text); } }, async () => ({ available: false }), undefined, launchAttempts, () => null);
+  route({ method: 'GET' }, { pathname: '/api/codex-task-capabilities' }, { writeHead: (code) => assert.equal(code, 200), end: (text) => { body = JSON.parse(text); } }, async () => ({ available: false }), undefined, launchAttempts, () => null, resumeConversation);
   assert.equal(body, undefined);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(body.capabilities.protectedSync.available, false);
   assert.equal(body.capabilities.launchAttempts.available, false);
+  // 会話の再開（issue #713）への対応を告知する。
+  assert.deepEqual(body.capabilities.restartAgentResume, resumeConversation.describeRestartAgentResumeCapability());
+  assert.equal(body.capabilities.restartAgentResume.modelRequired, true);
   // 想定外の拒否でも接続を完了し、例外内のパスを公開しない。
   body = undefined;
-  route({ method: 'GET' }, { pathname: '/api/codex-task-capabilities' }, { writeHead: (code) => assert.equal(code, 200), end: (text) => { body = JSON.parse(text); } }, async () => { throw new Error('/private/secret'); }, PROTECTED_SYNC_TARGETS, launchAttempts, () => null);
+  route({ method: 'GET' }, { pathname: '/api/codex-task-capabilities' }, { writeHead: (code) => assert.equal(code, 200), end: (text) => { body = JSON.parse(text); } }, async () => { throw new Error('/private/secret'); }, PROTECTED_SYNC_TARGETS, launchAttempts, () => null, resumeConversation);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(body.capabilities.protectedSync, {
     available: false, reason: 'write-restricted execution is not available', targets: PROTECTED_SYNC_TARGETS,
   });
+  assert.equal(body.capabilities.restartAgentResume.available, true);
   assert.equal(require('../utils/apiAuth').isAuthExemptPath('GET', '/api/codex-task-capabilities'), false);
 });
 

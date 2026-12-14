@@ -445,6 +445,8 @@ const CODEX_EARLY_EXIT_WINDOW_MS = 5000;
 // 会話を再開した AI が、起動直後に終了したかを見張る時間（issue #713）。会話が見つからない等の再開失敗は
 // 起動直後に終了するため、この間に終了したら再開に失敗したものとして扱う。
 const RESUME_EARLY_EXIT_WINDOW_MS = 5000;
+// restartAgentInTerminal の戻り値の 1 つ。AI は停止したが、再開する会話の引き継ぎに失敗して起動しなかった。
+const RESTART_HANDOVER_FAILED = 'handover-failed';
 const silentWriteRefresher = createSilentWriteRefresher({
   guard: conditionalTerminalInput,
   getGeneration: (termId) => agentGenerations.get(termId),
@@ -3832,6 +3834,9 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
   });
   if (!stopped) return false;
 
+  // 会話の引き継ぎに失敗したら起動コマンドを書かない（新しい会話では起動しない）。AI は停止済みで、世代も進めない。
+  if (!lifecycleLaunch.afterStop()) return RESTART_HANDOVER_FAILED;
+
   // 再起動後の AI にも、ペイン作成時（terminal:create）と同じ信頼確認プロンプト自動応答を
   // 効かせる（issue #392 の追加対応。安藤の指摘・HIGH）。この仕組みが無いと、cwd を
   // 初めて開くディレクトリへ切り替えて再起動した場合に、新しい AI が信頼確認画面で
@@ -5419,17 +5424,6 @@ function startHttpApi() {
               res.end(JSON.stringify({ error: launchResolution.error }));
               return;
             }
-            // Codex のタスク用ポリシー付きの再開は、前の世代の専用 CODEX_HOME にある会話を新しい専用 CODEX_HOME へ複製する。
-            // 複製できなければ、AI を止める前に失敗を返す（新しい会話では起動しない）。
-            if (resumeRollout !== null && launchResolution.options.codexPolicyHome !== undefined) {
-              const handedOver = resumeConversation.copyRolloutIntoPolicyHome(resumeRollout, launchResolution.options.codexPolicyHome);
-              if (!handedOver.ok) {
-                launchResolution.discard();
-                res.writeHead(handedOver.error === 'conversation not found' ? 404 : 500, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ error: handedOver.error }));
-                return;
-              }
-            }
             let launchOptions;
             try {
               launchOptions = resolveClaudeSettingsLaunchOptions(request.engine, false, {
@@ -5470,6 +5464,12 @@ function startHttpApi() {
               prepareWrite(launch, command) {
                 return agentLifecycles.prepare(request.termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(request.termId));
               },
+              // Codex のタスク用ポリシー付きの再開は、前の世代の会話ファイルを新しい専用 CODEX_HOME へ複製する。
+              // 旧世代の Codex が書き終えた後に複製するため、AI を止めた直後（世代を進める前）に呼ばれる。
+              afterStop() {
+                if (resumeRollout === null || launchResolution.options.codexPolicyHome === undefined) return true;
+                return resumeConversation.copyRolloutIntoPolicyHome(resumeRollout, launchResolution.options.codexPolicyHome).ok;
+              },
               activate(launch) {
                 return agentLifecycles.activate(request.termId, launch.generation, launch.launchToken);
               },
@@ -5484,6 +5484,11 @@ function startHttpApi() {
             restartAgentOperations.set(request.termId, operation);
             try {
               const stopped = await operation;
+              if (stopped === RESTART_HANDOVER_FAILED) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'conversation could not be handed over' }));
+                return;
+              }
               // 停止中に PTY 自体が終了した場合も成功扱いにはせず、世代を進めない。
               if (!stopped || ptys.get(request.termId) !== ptyProcess) {
                 res.writeHead(500, { 'Content-Type': 'application/json' });

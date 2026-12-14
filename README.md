@@ -1148,7 +1148,7 @@ curl -s -X POST http://127.0.0.1:13847/api/restart-agent \
 - `resumeConversationId`：再開する会話の ID（任意）。Claude Code / Codex が振る小文字の UUID 形式（例: `0429d088-232a-4a61-8254-d12fb9a8f526`）だけを受け付けます。指定すると、新しい会話ではなく、その会話を `model` で指定したモデルで再開します（Claude Code: `claude --resume <会話ID> --model <モデル>`、Codex: `codex resume <会話ID> --model <モデル>`）。`claudeSettingsPreset` や Codex の `approvalPolicy` / `sandboxMode` / `codexPolicy` は、会話 ID を指定しない再起動と同じく付きます。**`model` が必須**です（省くと、その会話で最後に使ったモデルのまま再開されてしまうため）。会話 ID は起動コマンドの引数として渡され、ペインへの入力にそのまま埋め込まれることはありません。新しい会話への切り替え（フォールバック）はしません。会話が見つからない・再開できないときは下記のエラーを返します。
   - Claude Code: 会話は `CLAUDE_CONFIG_DIR`（無ければ `~/.claude`）の `projects/<作業フォルダ名>/<会話ID>.jsonl` から探します。`claude --resume` は作業フォルダごとの会話だけを見るため、`cwd` を指定したときはその作業フォルダの会話に限り、別の作業フォルダの会話は `409` で断ります。`cwd` を省略したときは、どこかの作業フォルダにあることだけを確かめます。
   - Codex（`codexPolicy` なし）: 個人の `CODEX_HOME`（無ければ `~/.codex`）の `sessions/` から探します。
-  - Codex（`codexPolicy` あり）: 起動ごとに専用の `CODEX_HOME` を作るため、前の世代の専用 `CODEX_HOME` の `sessions/` から会話ファイル（`rollout-*-<会話ID>.jsonl`）を探し、AI を止める前に新しい専用 `CODEX_HOME` の `sessions/` へ複製します（元のファイルは残し、リンクは辿りません）。個人の `CODEX_HOME` の会話は、タスク用ポリシー付きの起動へは引き継ぎません。
+  - Codex（`codexPolicy` あり）: 起動ごとに専用の `CODEX_HOME` を作るため、前の世代の専用 `CODEX_HOME` の `sessions/` から会話ファイル（`rollout-*-<会話ID>.jsonl`）を探し、AI を止めた直後（旧世代の書き込みが終わった後）に新しい専用 `CODEX_HOME` の `sessions/` へ複製します（元のファイルは残し、リンクは辿りません）。個人の `CODEX_HOME` の会話は、タスク用ポリシー付きの起動へは引き継ぎません。
 - `claudeSettingsPreset`：Claude Code へ追加する管理済み設定（任意）。許可値と組み合わせ制約は `POST /api/new-pane` と同じです。
 - `approvalPolicy` / `sandboxMode` / `codexPolicy`：Codex の承認方針・サンドボックス・タスク用ポリシー（任意）。許可値と制約は `POST /api/new-pane` と同じで、同じ指定なら新規作成と同じ実効ポリシーで起動し直します。`codexPolicy` を付けるときは `cwd` も必須です（省略すると `400 {"error":"codexPolicy requires cwd"}`）。専用設定は、対象ペインの存在と世代を確認した後、AI を止める前に用意します。`codexPolicy` を付けずに再起動すると、前回のポリシーは引き継がれません。再起動前に書き込める範囲を確認するには [`POST /api/codex-policy-context`](#post-apicodex-policy-context) を使います。
 
@@ -1160,7 +1160,7 @@ curl -s -X POST http://127.0.0.1:13847/api/restart-agent \
 - `resumeConversationId` を指定して `model` を省いた: `400 {"error":"model required when resumeConversationId is specified"}`
 - 再開する会話が見つからない: `404 {"error":"conversation not found"}`（実行中の AI は止めません）
 - 再開する会話が `cwd` と別の作業フォルダのもの（Claude Code）: `409 {"error":"conversation belongs to a different working directory"}`（実行中の AI は止めません）
-- 再開する会話を新しい専用 `CODEX_HOME` へ引き継げない（Codex のタスク用ポリシー）: `500 {"error":"conversation could not be handed over"}`（実行中の AI は止めません）
+- 再開する会話を新しい専用 `CODEX_HOME` へ引き継げない（Codex のタスク用ポリシー）: `500 {"error":"conversation could not be handed over"}`（AI を止めた後に引き継ぎを行うため、この場合は AI が停止してペインがシェルの状態で残ります。新しい会話では起動せず、世代も進めません）
 - 再開した AI が起動直後（5 秒以内）に終了した: `500 {"error":"resume failed: agent exited right after launch","generation":<次の世代>}`（会話が再開できなかった可能性が高い状態です。新しい会話では起動し直していません。AI は終了した状態のままで、世代は進んでいます）
 - `cwd` をペインのシェルで指定できない: `400 {"error":"invalid cwd"}`（実行中の AI は止めません）
 - Origin が不正: `403 {"error":"forbidden origin"}`

@@ -161,5 +161,38 @@ test('複製元がシンボリックリンク・複製先がリンクのとき�
   fs.symlinkSync(path.join(tmp, 'elsewhere'), source);
   const home = path.join(tmp, 'home');
   fs.mkdirSync(home);
-  assert.deepEqual(copyRolloutIntoPolicyHome(found, home), { ok: false, error: 'conversation not found' });
+  assert.deepEqual(copyRolloutIntoPolicyHome(found, home), { ok: false, error: 'conversation could not be handed over' });
+  assert.equal(fs.existsSync(path.join(home, 'sessions', '2026', '11', '30', found.fileName)), false);
+});
+
+test('途中のフォルダがリンクのときは引き継がない', async (t) => {
+  const tmp = makeTmp(t);
+  const sessions = path.join(tmp, 'old', 'sessions');
+  const outsideSessions = path.join(tmp, 'elsewhere', 'sessions');
+  writeRollout(outsideSessions, CODEX_ID);
+  fs.mkdirSync(path.join(sessions, '2026'), { recursive: true });
+  fs.symlinkSync(path.join(outsideSessions, '2026', '11'), path.join(sessions, '2026', '11'));
+  const rollout = {
+    sessionsDir: sessions,
+    relativeDir: ['2026', '11', '30'],
+    fileName: `rollout-2026-11-30T13-46-31-${CODEX_ID}.jsonl`,
+    filePath: path.join(sessions, '2026', '11', '30', `rollout-2026-11-30T13-46-31-${CODEX_ID}.jsonl`),
+  };
+  const home = path.join(tmp, 'home');
+  fs.mkdirSync(home);
+  assert.deepEqual(copyRolloutIntoPolicyHome(rollout, home), { ok: false, error: 'conversation could not be handed over' });
+  assert.equal(fs.existsSync(path.join(home, 'sessions', '2026', '11', '30', rollout.fileName)), false);
+});
+
+test('複製先に同名のファイルがあるときは上書きせず、そのファイルを残す', async (t) => {
+  const tmp = makeTmp(t);
+  const sessions = path.join(tmp, 'old', 'sessions');
+  writeRollout(sessions, CODEX_ID);
+  const found = await findCodexRollout([sessions], CODEX_ID);
+  const home = path.join(tmp, 'home');
+  const targetDir = path.join(home, 'sessions', '2026', '11', '30');
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.writeFileSync(path.join(targetDir, found.fileName), 'existing');
+  assert.equal(copyRolloutIntoPolicyHome(found, home).ok, false);
+  assert.equal(fs.readFileSync(path.join(targetDir, found.fileName), 'utf8'), 'existing');
 });

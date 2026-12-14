@@ -150,3 +150,24 @@ test('main.js は能力応答の両方の分岐へ restartAgentResume を載せ�
   // 再開に失敗したときの新規起動へのフォールバックを作らない。
   assert.doesNotMatch(source, /--resume[^\n]*\|\|\s*claude/);
 });
+
+test('会話ファイルの複製は AI の停止の後・世代を進める前に行い、失敗したら 500 で起動も世代更新もしない', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const start = source.indexOf('async function restartAgentInTerminal(');
+  const body = source.slice(start, source.indexOf('// ─── HTTP API', start));
+  const stopAt = body.indexOf('await stopAgentChildren(');
+  const afterStopAt = body.indexOf('lifecycleLaunch.afterStop()');
+  const beforeWriteAt = body.indexOf('lifecycleLaunch.beforeWrite()');
+  assert.ok(stopAt !== -1 && stopAt < afterStopAt && afterStopAt < beforeWriteAt);
+  // 失敗時は起動コマンドを書く前に戻る。
+  assert.match(body, /if \(!lifecycleLaunch\.afterStop\(\)\) return RESTART_HANDOVER_FAILED;/);
+  // 複製は停止前の同期区間では行わない（複製の呼び出しは afterStop の中だけ）。
+  assert.equal(source.split('copyRolloutIntoPolicyHome(').length - 1, 1);
+  assert.ok(source.indexOf('copyRolloutIntoPolicyHome(') > source.indexOf('afterStop() {'));
+  // 受け側: 500 を返して世代の更新・専用フォルダの採用（launchHomeInUse）より前に終わる。
+  const receiver = source.slice(source.indexOf('const stopped = await operation;'));
+  const failAt = receiver.indexOf('if (stopped === RESTART_HANDOVER_FAILED)');
+  const inUseAt = receiver.indexOf('launchHomeInUse = true;');
+  assert.ok(failAt !== -1 && failAt < inUseAt);
+  assert.match(receiver.slice(failAt, inUseAt), /res\.writeHead\(500[\s\S]*conversation could not be handed over[\s\S]*return;/);
+});

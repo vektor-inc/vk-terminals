@@ -153,28 +153,55 @@ async function locateCodexConversation({ conversationId, taskPolicy, personalCod
 }
 
 /**
- * 見つけた rollout を、新しい専用 CODEX_HOME の sessions へ複製する（同期処理。専用 CODEX_HOME の用意と同じ区間で行う）。
- * 移動・リンクにはしない: 元の世代の会話を残し、専用 CODEX_HOME 同士の分離（リンクを辿らない設計）を保つため。
- * 複製先は検証済みの年月日・ファイル名だけで組み立て、既にあるファイルは上書きしない。
- * @param {{ filePath: string, relativeDir: string[], fileName: string }} rollout findCodexRollout の結果
+ * 見つけた rollout を、新しい専用 CODEX_HOME の sessions へ複製する（同期処理）。
+ * 呼ぶのは旧世代の AI を止めた後（書き込みが終わってから）にする。
+ * 移動・リンクにはしない: 元の世代の会話を残し、専用 CODEX_HOME 同士の分離を保つため。
+ * 元ファイルは開く時点でリンクを辿らず、開いた記述子が実体のファイルであることを確かめて、その記述子から読む。
+ * 複製先は検証済みの年月日・ファイル名だけで組み立て、新規作成（既にあるファイルは上書きしない）・モード 0o600 で開く。
+ * @param {{ sessionsDir: string, filePath: string, relativeDir: string[], fileName: string }} rollout findCodexRollout の結果
  * @param {string} policyHome 新しい専用 CODEX_HOME（main.js が今作ったフォルダ）
  * @param {object} [fsImpl] テスト用
  * @returns {{ ok: true } | { ok: false, error: string }}
  */
 function copyRolloutIntoPolicyHome(rollout, policyHome, fsImpl = fs) {
+  const failure = { ok: false, error: 'conversation could not be handed over' };
+  let sourceFd = null;
+  let targetFd = null;
+  let target = null;
   try {
-    const sourceStat = fsImpl.lstatSync(rollout.filePath);
-    if (!sourceStat.isFile() || sourceStat.isSymbolicLink()) return { ok: false, error: 'conversation not found' };
+    // 元ファイルの置き場が、探索で見つけた sessions/YYYY/MM/DD の実パスと一致することを確かめる。
+    const expectedDir = path.join(rollout.sessionsDir, ...rollout.relativeDir);
+    if (fsImpl.realpathSync(path.dirname(rollout.filePath)) !== expectedDir) return failure;
     const homeStat = fsImpl.lstatSync(policyHome);
-    if (!homeStat.isDirectory() || homeStat.isSymbolicLink()) return { ok: false, error: 'conversation could not be handed over' };
+    if (!homeStat.isDirectory() || homeStat.isSymbolicLink()) return failure;
+
+    sourceFd = fsImpl.openSync(rollout.filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    if (!fsImpl.fstatSync(sourceFd).isFile()) return failure;
+
     const targetDir = path.join(policyHome, SESSIONS_DIR_NAME, ...rollout.relativeDir);
     fsImpl.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-    const target = path.join(targetDir, rollout.fileName);
-    fsImpl.copyFileSync(rollout.filePath, target, fs.constants.COPYFILE_EXCL);
-    fsImpl.chmodSync(target, 0o600);
+    target = path.join(targetDir, rollout.fileName);
+    targetFd = fsImpl.openSync(
+      target,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+      0o600,
+    );
+    const buffer = Buffer.alloc(64 * 1024);
+    let bytesRead;
+    while ((bytesRead = fsImpl.readSync(sourceFd, buffer, 0, buffer.length, null)) > 0) {
+      let written = 0;
+      while (written < bytesRead) written += fsImpl.writeSync(targetFd, buffer, written, bytesRead - written);
+    }
     return { ok: true };
   } catch (_error) {
-    return { ok: false, error: 'conversation could not be handed over' };
+    // 途中まで書いた複製は残さない（複製先は今回新規に作ったファイルだけ）。
+    if (targetFd !== null && target !== null) {
+      try { fsImpl.unlinkSync(target); } catch (_unlinkError) { /* 専用フォルダごと回収される */ }
+    }
+    return failure;
+  } finally {
+    if (sourceFd !== null) { try { fsImpl.closeSync(sourceFd); } catch (_error) { /* 閉じられなくても結果は変わらない */ } }
+    if (targetFd !== null) { try { fsImpl.closeSync(targetFd); } catch (_error) { /* 同上 */ } }
   }
 }
 

@@ -171,3 +171,62 @@ test('会話ファイルの複製は AI の停止の後・世代を進める前�
   assert.ok(failAt !== -1 && failAt < inUseAt);
   assert.match(receiver.slice(failAt, inUseAt), /res\.writeHead\(500[\s\S]*conversation could not be handed over[\s\S]*return;/);
 });
+
+// 直列化用 Map に入れる Promise は、ハンドラーの完了（finally）で解決するものでなければならない。
+// 停止処理の Promise（operation）を入れると、早期終了待ちの間に来た後発の待機ループが
+// 解決済み Promise との Promise.race をマイクロタスクだけで回り続け、イベントループが止まる。
+test('直列化: 先発の早期終了待ち中に来た後発はイベントループを止めず、先発の完了後に進む', async () => {
+  const operations = new Map();
+  const log = [];
+
+  async function handler(id, earlyExitMs) {
+    // main.js のハンドラーと同じ形の待機ループ（Promise.race に実タイマーを含む）。
+    const deadline = Date.now() + 2000;
+    let previous;
+    while ((previous = operations.get('t'))) {
+      const remaining = deadline - Date.now();
+      assert.ok(remaining > 0, `${id} timed out`);
+      let timerId;
+      try {
+        await Promise.race([
+          previous.catch(() => {}),
+          new Promise((resolve) => { timerId = setTimeout(resolve, remaining); }),
+        ]);
+      } finally {
+        clearTimeout(timerId);
+      }
+    }
+    const operation = Promise.resolve('stopped'); // 停止・起動書き込みは即解決する
+    let releaseSlot;
+    const slot = new Promise((resolve) => { releaseSlot = resolve; });
+    operations.set('t', slot);
+    try {
+      await operation;
+      log.push(`${id}:start`);
+      await new Promise((resolve) => setTimeout(resolve, earlyExitMs)); // waitForEarlyExit 相当
+      log.push(`${id}:end`);
+    } finally {
+      if (operations.get('t') === slot) operations.delete('t');
+      releaseSlot();
+    }
+  }
+
+  let ticks = 0;
+  const ticker = setInterval(() => { ticks += 1; }, 5);
+  const first = handler('a', 100);
+  await new Promise((resolve) => setImmediate(resolve));
+  const second = handler('b', 0);
+  await Promise.all([first, second]);
+  clearInterval(ticker);
+
+  assert.deepEqual(log, ['a:start', 'a:end', 'b:start', 'b:end']);
+  // 待機中もタイマーが動いている（マイクロタスクで空回りしていない）。
+  assert.ok(ticks >= 5, `timer ticks: ${ticks}`);
+});
+
+test('main.js は直列化用 Map へハンドラー完了で解決する slot を入れ、finally で解放する', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  assert.match(source, /restartAgentOperations\.set\(request\.termId, slot\);/);
+  assert.doesNotMatch(source, /restartAgentOperations\.set\(request\.termId, operation\)/);
+  assert.match(source, /restartAgentOperations\.get\(request\.termId\) === slot\) \{\s*restartAgentOperations\.delete\(request\.termId\);\s*\}\s*releaseSlot\(\);/);
+});

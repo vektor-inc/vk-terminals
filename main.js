@@ -5481,7 +5481,14 @@ function startHttpApi() {
             // 直前の確認結果を使った Enter が割り込まないようにする。
             conditionalTerminalInput.markChanged(request.termId);
             const operation = restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand);
-            restartAgentOperations.set(request.termId, operation);
+            // Map に入れるのは operation 自身ではなく「このハンドラーの完了（finally）で解決する
+            // Promise」にする。operation は停止と起動コマンドの書き込みで解決するが、その後に
+            // 早期終了待ち（会話の再開時は最大 RESUME_EARLY_EXIT_WINDOW_MS）が続く。解決済みの Promise を
+            // Map に残すと、後発の待機ループが Promise.race をマイクロタスクだけで回り続け、
+            // イベントループ（タイマー・PTY 入出力）へ制御を返さずメインプロセスが固まる。
+            let releaseSlot;
+            const slot = new Promise((resolve) => { releaseSlot = resolve; });
+            restartAgentOperations.set(request.termId, slot);
             try {
               const stopped = await operation;
               if (stopped === RESTART_HANDOVER_FAILED) {
@@ -5536,9 +5543,10 @@ function startHttpApi() {
                 launchResolution.discard();
                 stagedBackgroundWork.discard();
               }
-              if (restartAgentOperations.get(request.termId) === operation) {
+              if (restartAgentOperations.get(request.termId) === slot) {
                 restartAgentOperations.delete(request.termId);
               }
+              releaseSlot();
             }
           } });
           if (gate && !gate.ok) {

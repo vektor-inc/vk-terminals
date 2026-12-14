@@ -196,3 +196,25 @@ test('複製先に同名のファイルがあるときは上書きせず、そ�
   assert.equal(copyRolloutIntoPolicyHome(found, home).ok, false);
   assert.equal(fs.readFileSync(path.join(targetDir, found.fileName), 'utf8'), 'existing');
 });
+
+test('元のパスが通常のファイルでないときは、止まらずすぐに失敗を返す', (t) => {
+  const tmp = makeTmp(t);
+  const sessions = path.join(tmp, 'old', 'sessions');
+  const dayDir = path.join(sessions, '2026', '11', '30');
+  fs.mkdirSync(dayDir, { recursive: true });
+  const fileName = `rollout-2026-11-30T13-46-31-${CODEX_ID}.jsonl`;
+  const filePath = path.join(dayDir, fileName);
+  if (require('node:child_process').spawnSync('mkfifo', [filePath]).status !== 0) {
+    t.skip('mkfifo が使えない環境');
+    return;
+  }
+  const home = path.join(tmp, 'home');
+  fs.mkdirSync(home);
+  const rollout = { sessionsDir: sessions, relativeDir: ['2026', '11', '30'], fileName, filePath };
+  // 止まる実装でもテストが固まらないよう、別プロセスで時間制限つきに実行する。
+  const script = `const r = require(${JSON.stringify(path.join(__dirname, '../utils/resumeConversation'))}).copyRolloutIntoPolicyHome(${JSON.stringify(rollout)}, ${JSON.stringify(home)}); process.stdout.write(JSON.stringify(r));`;
+  const result = require('node:child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(result.error, undefined, '時間内に終わる');
+  assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: 'conversation could not be handed over' });
+  assert.equal(fs.existsSync(path.join(home, 'sessions')), false);
+});

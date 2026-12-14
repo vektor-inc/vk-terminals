@@ -175,7 +175,7 @@ function copyRolloutIntoPolicyHome(rollout, policyHome, fsImpl = fs) {
     const homeStat = fsImpl.lstatSync(policyHome);
     if (!homeStat.isDirectory() || homeStat.isSymbolicLink()) return failure;
 
-    sourceFd = fsImpl.openSync(rollout.filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    sourceFd = fsImpl.openSync(rollout.filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     if (!fsImpl.fstatSync(sourceFd).isFile()) return failure;
 
     const targetDir = path.join(policyHome, SESSIONS_DIR_NAME, ...rollout.relativeDir);

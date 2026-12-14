@@ -6,6 +6,8 @@
 
 - [ 不具合修正 ] アプリ内ブラウザで WordPress の投稿・固定ページの編集画面を開くと、本文の部分が灰色のまま表示されず編集できない問題を修正（[#710](https://github.com/vektor-inc/vk-terminals/issues/710)）
 
+- [ セキュリティ修正 ] Codex に許可した Git の操作の安全対策を強化
+
 ## 1.113.9
 
 - [ 不具合修正 ] 設定パネルで API ホストを変えて保存すると、保存に失敗したように読める注意が出て、再起動前に何をすればよいか分からない問題を修正（[#704](https://github.com/vektor-inc/vk-terminals/issues/704)）

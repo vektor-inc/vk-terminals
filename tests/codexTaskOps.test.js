@@ -41,11 +41,11 @@ const argv = (line) => line.split(' ');
 // ─── 許可する操作 ────────────────────────────────────────────────────────
 
 test('許可: 閲覧系の Git 操作は検証済みの値だけで組み立て直し、外部コマンドを呼ぶ機能を無効化する', () => {
-  assert.deepEqual(parseTaskCommand(argv('git status --short --branch')), { ok: true, bin: 'git', args: [...GIT_PREFIX, 'status', '--short', '--branch'], needsGitHub: false });
-  assert.deepEqual(parseTaskCommand(['git', 'diff', '--stat', 'origin/main...HEAD', '--', 'src/a.js']).args, [...GIT_PREFIX, 'diff', ...DIFF_SAFETY, '--stat', 'origin/main...HEAD', '--', 'src/a.js']);
-  assert.deepEqual(parseTaskCommand(argv('git log --oneline -n 5 main')).args, [...GIT_PREFIX, 'log', ...DIFF_SAFETY, '--oneline', '-n', '5', 'main']);
-  assert.deepEqual(parseTaskCommand(argv('git log -3 --max-count=2')).args, [...GIT_PREFIX, 'log', ...DIFF_SAFETY, '-3', '--max-count=2']);
-  assert.deepEqual(parseTaskCommand(argv('git show --stat HEAD~1')).args, [...GIT_PREFIX, 'show', ...DIFF_SAFETY, '--stat', 'HEAD~1']);
+  assert.deepEqual(parseTaskCommand(argv('git status --short --branch')), { ok: true, bin: 'git', args: [...GIT_PREFIX, 'status', '--ignore-submodules=all', '--short', '--branch'], needsGitHub: false });
+  assert.deepEqual(parseTaskCommand(['git', 'diff', '--stat', 'origin/main...HEAD', '--', 'src/a.js']).args, [...GIT_PREFIX, 'diff', ...DIFF_SAFETY, '--ignore-submodules=all', '--stat', 'origin/main...HEAD', '--', 'src/a.js']);
+  assert.deepEqual(parseTaskCommand(argv('git log --oneline -n 5 main')).args, [...GIT_PREFIX, 'log', ...DIFF_SAFETY, '--ignore-submodules=all', '--oneline', '-n', '5', 'main']);
+  assert.deepEqual(parseTaskCommand(argv('git log -3 --max-count=2')).args, [...GIT_PREFIX, 'log', ...DIFF_SAFETY, '--ignore-submodules=all', '-3', '--max-count=2']);
+  assert.deepEqual(parseTaskCommand(argv('git show --stat HEAD~1')).args, [...GIT_PREFIX, 'show', ...DIFF_SAFETY, '--ignore-submodules=all', '--stat', 'HEAD~1']);
   assert.deepEqual(parseTaskCommand(['git', 'add', '--', 'a.txt', 'dir/b.txt']).args, [...GIT_PREFIX, 'add', '--', 'a.txt', 'dir/b.txt']);
   assert.deepEqual(parseTaskCommand(['git', 'add', '-A']).args, [...GIT_PREFIX, 'add', '-A']);
   assert.deepEqual(parseTaskCommand(['git', 'commit', '-m', 'メッセージ', '--message=2段落目']).args, [...GIT_PREFIX, 'commit', '-m', 'メッセージ', '-m', '2段落目']);
@@ -7360,4 +7360,184 @@ test('拒否: 入出力フォルダの検証後・open の直前にフォルダ�
       fixture.cleanup();
     }
   }
+});
+
+// .gitmodules の指定で親の diff.ignoreSubmodules を上書きする入れ子を用意する。
+function nestedFilterFixture(fixture = createFixture(), repo = fixture.repo) {
+  const nested = path.join(repo, 'nested');
+  const marker = path.join(fixture.root, 'nested-filter-ran');
+  initRepo(nested);
+  fs.writeFileSync(path.join(nested, '.gitattributes'), 'a.txt filter=trip\n');
+  git(nested, 'add', '.gitattributes');
+  git(nested, 'commit', '-qm', 'attributes');
+  git(repo, 'add', '--', 'nested');
+  fs.writeFileSync(path.join(repo, '.gitmodules'), '[submodule "nested"]\n\tpath = nested\n\turl = ./nested\n\tignore = none\n');
+  git(repo, 'add', '.gitmodules');
+  git(repo, 'commit', '-qm', 'nested repository');
+  git(nested, 'config', 'filter.trip.clean', `touch '${marker}'; cat`);
+  // サイズ差だけで変更と判定させず、clean filter による内容比較を発生させる。
+  fs.writeFileSync(path.join(nested, 'a.txt'), 'two\n');
+  git(repo, 'config', 'status.submoduleSummary', 'true');
+  git(repo, 'config', 'diff.submodule', 'diff');
+  git(repo, 'config', 'submodule.recurse', 'true');
+  return { ...fixture, repo, nested, marker };
+}
+
+for (const command of [['status'], ['diff'], ['diff', '--cached'], ['log', '--stat'], ['show'], ['add', '-A'], ['add', '--', 'nested'], ['commit', '-m', 'nested changes'], ['commit', '-a', '-m', 'nested changes']]) {
+  test(`入れ子の filter を起動しない: git ${command.join(' ')}`, () => {
+    const fixture = nestedFilterFixture();
+    try {
+      // 素の Git では外部処理が実行されることを先に確かめる。
+      git(fixture.repo, '-c', 'diff.ignoreSubmodules=all', 'status');
+      assert.equal(fs.existsSync(fixture.marker), true);
+      fs.rmSync(fixture.marker);
+      const result = run(fixture, ['git', ...command]);
+      assert.equal(result.code, ['add', 'commit'].includes(command[0]) ? 2 : 0, result.messages.join(''));
+      assert.equal(fs.existsSync(fixture.marker), false);
+    } finally { fixture.cleanup(); }
+  });
+}
+
+test('入れ子の filter を起動しない: 未登録のリポジトリを git add で登録しない', () => {
+  const fixture = createFixture();
+  try {
+    const nested = path.join(fixture.repo, 'new', 'nested');
+    initRepo(nested);
+    const result = run(fixture, ['git', 'add', '-A']);
+    assert.equal(result.code, 2, result.messages.join(''));
+    assert.match(result.messages.join(''), /nested repositories/);
+    assert.match(result.messages.join(''), /Ask a human to perform this operation without the fixed entry point\./);
+    assert.equal(git(fixture.repo, 'ls-files', '--stage').includes('160000'), false);
+  } finally { fixture.cleanup(); }
+});
+
+test('入れ子の filter を起動しない: merge 前の status と書き込み拒否', () => {
+  const fixture = nestedFilterFixture();
+  try {
+    installLabelGh(fixture, { 'repos/vektor-inc/vk-terminals': { stdout: 'main\n' } });
+    git(fixture.repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    const calls = [];
+    const result = run(fixture, ['git', 'merge'], { spawnSync: recordingSpawn(calls) });
+    assert.equal(result.code, 2, result.messages.join(''));
+    assert.match(result.messages.join(''), /nested repositories/);
+    assert.match(result.messages.join(''), /Ask a human to perform this operation without the fixed entry point\./);
+    assert.ok(calls.find((call) => call.args.includes('status')).args.includes('--ignore-submodules=all'));
+    assert.equal(calls.some((call) => call.args.includes('merge')), false);
+    assert.equal(fs.existsSync(fixture.marker), false);
+  } finally { fixture.cleanup(); }
+});
+
+test('拒否: merge は取り込み先にだけ gitlink がある場合も実行しない', () => {
+  const fixture = nestedFilterFixture();
+  try {
+    git(fixture.repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    // 現在の index は通常ファイルだけに戻し、取り込み先の検査を通る経路を確かめる。
+    git(fixture.repo, 'reset', '--hard', '--no-recurse-submodules', 'HEAD~1');
+    fs.rmSync(fixture.nested, { recursive: true, force: true });
+    installLabelGh(fixture, { 'repos/vektor-inc/vk-terminals': { stdout: 'main\n' } });
+    const calls = [];
+    const record = recordingSpawn(calls);
+    const result = run(fixture, ['git', 'merge'], { spawnSync: (bin, args, options) => {
+      if (args.includes('ls-tree')) assert.equal(options.maxBuffer, 256 * 1024 * 1024);
+      return record(bin, args, options);
+    } });
+    assert.equal(result.code, 2, result.messages.join(''));
+    assert.match(result.messages.join(''), /nested repositories/);
+    assert.match(result.messages.join(''), /Ask a human to perform this operation without the fixed entry point\./);
+    assert.ok(calls.some((call) => call.args.includes('ls-tree')));
+    assert.equal(calls.some((call) => call.args.includes('merge')), false);
+    assert.equal(fs.existsSync(fixture.marker), false);
+  } finally { fixture.cleanup(); }
+});
+
+test('入れ子の filter を起動しない: worktree 引き受けの runPinned status', () => {
+  const fixture = createFixture();
+  try {
+    const worktree = createLaunchWorktree(fixture);
+    const nested = nestedFilterFixture(fixture, worktree);
+    // status の後は別ブランチとして拒否させ、取得前の確認だけを通す。
+    git(worktree, 'switch', '--no-recurse-submodules', '-qc', 'work/nested');
+    const calls = [];
+    const result = run(fixture, ADOPT_ARGS, { cwd: worktree, spawnSync: recordingSpawn(calls) });
+    assert.equal(result.code, 2, result.messages.join(''));
+    assert.match(result.messages.join(''), /on another branch/);
+    assert.ok(calls.find((call) => call.args.includes('status')).args.includes('--ignore-submodules=all'));
+    assert.equal(fs.existsSync(nested.marker), false);
+  } finally { fixture.cleanup(); }
+});
+
+test('入れ子の filter を起動しない: worktree 復帰の状態記録', () => {
+  const fixture = createFixture();
+  try {
+    const worktree = createLaunchWorktree(fixture);
+    const nested = nestedFilterFixture(fixture, worktree);
+    const { binding, identity } = recordedFixture(fixture, worktree);
+    const result = captureMemberWorktree(binding, worktree, childProcess.spawnSync, identity);
+    assert.equal(result.state, 'recorded');
+    assert.equal(fs.existsSync(nested.marker), false);
+  } finally { fixture.cleanup(); }
+});
+
+test('許可: 1MB を超える入れ子検査の出力でも git add を実行する', () => {
+  const fixture = createFixture();
+  try {
+    // 追跡・未追跡の両方で、既定の spawnSync 上限を超える一覧を返す。
+    const names = Array.from({ length: 12000 }, (_, index) => `files/${String(index).padStart(5, '0')}-${'x'.repeat(100)}.txt`);
+    const indexed = names.map((name) => `100644 ${'a'.repeat(40)} 0\t${name}\0`).join('');
+    const others = names.map((name) => `${name}\0`).join('');
+    assert.ok(Buffer.byteLength(indexed) > 1024 * 1024);
+    assert.ok(Buffer.byteLength(others) > 1024 * 1024);
+    let checks = 0;
+    let added = false;
+    const result = run(fixture, ['git', 'add', '-A'], { spawnSync: (bin, args, options) => {
+      if (args.includes('ls-files')) {
+        const stdout = args.includes('--stage') ? indexed : others;
+        assert.equal(options.maxBuffer, 256 * 1024 * 1024);
+        assert.ok(options.maxBuffer > Buffer.byteLength(stdout));
+        checks += 1;
+        return { status: 0, stdout, stderr: '' };
+      }
+      if (args[FIXED_GIT_PREFIX.length] === 'add') added = true;
+      return childProcess.spawnSync(bin, args, { ...options, stdio: 'pipe' });
+    } });
+    assert.equal(result.code, 0, result.messages.join(''));
+    assert.equal(checks, 2);
+    assert.equal(added, true);
+    assert.ok(FIXED_GIT_PREFIX.includes('submodule.recurse=false'));
+  } finally { fixture.cleanup(); }
+});
+
+test('拒否: 入れ子の検査を完了できなければ add / commit を実行しない', () => {
+  const fixture = createFixture();
+  try {
+    for (const command of [['add', '-A'], ['commit', '-m', 'test']]) {
+      let executed = false;
+      const result = run(fixture, ['git', ...command], { spawnSync: (bin, args, options) => {
+        if (args.includes('ls-files')) return { status: 1, stdout: '', stderr: 'unreadable' };
+        if (args[FIXED_GIT_PREFIX.length] === command[0]) executed = true;
+        return childProcess.spawnSync(bin, args, { ...options, stdio: 'pipe' });
+      } });
+      assert.equal(result.code, 2);
+      assert.match(result.messages.join(''), /nested repositories could not be checked/);
+      assert.equal(executed, false);
+    }
+  } finally { fixture.cleanup(); }
+});
+
+test('入れ子の filter を起動しない: worktree 準備と protected sync の非再帰 Git 操作', () => {
+  const fixture = nestedFilterFixture();
+  try {
+    // submodule.recurse=true でも、これらのコマンドは入れ子の内容に触れない。
+    for (const args of [
+      ['read-tree', '--reset', 'HEAD'],
+      ['checkout-index', '--all', '--force'],
+      ['ls-files', '--unmerged', '--', 'nested'],
+      ['ls-files', '--error-unmatch', '--', 'nested'],
+      ['merge-base', 'HEAD', 'HEAD'],
+    ]) {
+      git(fixture.repo, ...FIXED_GIT_PREFIX, ...args);
+      assert.equal(fs.existsSync(fixture.marker), false, args.join(' '));
+      assert.equal(fs.readFileSync(path.join(fixture.nested, 'a.txt'), 'utf8'), 'two\n');
+    }
+  } finally { fixture.cleanup(); }
 });

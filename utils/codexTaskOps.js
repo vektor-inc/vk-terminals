@@ -183,7 +183,12 @@ const GIT_SAFETY_CONFIG = Object.freeze([
   'commit.gpgsign=false',
   'tag.gpgsign=false',
   'diff.ignoreSubmodules=all',
+  'diff.submodule=short',
+  'status.submoduleSummary=false',
+  'submodule.recurse=false',
 ]);
+// 全パスの検査が既定の 1MB で途切れないよう、検査用の出力上限を広げる。
+const NESTED_CHECK_MAX_BYTES = 256 * 1024 * 1024;
 const FIXED_GIT_PREFIX = Object.freeze(['--no-pager', ...GIT_SAFETY_CONFIG.flatMap((setting) => ['-c', setting])]);
 
 // diff / show / log はユーザー指定の外部コマンド（diff.external・textconv）を呼べるため常に無効化する。
@@ -292,7 +297,9 @@ function parseGitReadCommand(subcommand, tokens, { numericPrefixes = [], allowRe
 }
 
 function buildGit(subcommand, flags, revisions, paths, { safety = false } = {}) {
-  const args = [...FIXED_GIT_PREFIX, subcommand, ...(safety ? DIFF_SAFETY_FLAGS : []), ...flags, ...revisions];
+  // .gitmodules の ignore 指定に負けないよう、設定だけでなくオプションで止める。
+  const submoduleFlags = ['status', 'diff', 'log', 'show'].includes(subcommand) ? ['--ignore-submodules=all'] : [];
+  const args = [...FIXED_GIT_PREFIX, subcommand, ...(safety ? DIFF_SAFETY_FLAGS : []), ...submoduleFlags, ...flags, ...revisions];
   if (paths.length > 0) args.push('--', ...paths);
   return { ok: true, bin: 'git', args, needsGitHub: false };
 }
@@ -1317,6 +1324,40 @@ function inspectRepository({ cwd, run, homeDir, fsImpl }) {
   return { ok: true, root, repo: parseGitHubRepo(originUrl), networkUnsafeKey: findNetworkUnsafeKey(listing.stdout), mergeUnsafeKey: findMergeUnsafeKey(listing.stdout) };
 }
 
+/**
+ * add / commit / merge が入れ子の Git 設定を読む状態を拒否する。
+ * index の gitlink と、対象になりうる追跡・未追跡パスの祖先にある .git を調べる。
+ * @param {{root: string, run: Function, fsImpl: object}} params 検査済みルート・固定環境での Git 実行・ファイルシステム
+ * @returns {string|null} 拒否理由。検査できない場合も拒否する。
+ */
+function checkNestedRepositories({ root, run, fsImpl }) {
+  const rejected = 'task command rejected: nested repositories are not supported for git add, commit or merge. Ask a human to perform this operation without the fixed entry point.';
+  try {
+    // ls-files は入れ子へ再帰せず、作業ファイルの filter も実行しない。
+    const indexed = run(['ls-files', '--stage', '--full-name', '-z'], root, { maxBuffer: NESTED_CHECK_MAX_BYTES });
+    const others = run(['ls-files', '--others', '--exclude-standard', '--full-name', '-z'], root, { maxBuffer: NESTED_CHECK_MAX_BYTES });
+    if (indexed.error || others.error || indexed.status !== 0 || others.status !== 0) return 'task command rejected: nested repositories could not be checked';
+    const entries = String(indexed.stdout).split('\0').filter(Boolean);
+    if (entries.some((entry) => entry.startsWith('160000 '))) return rejected;
+    const paths = [...entries.map((entry) => entry.slice(entry.indexOf('\t') + 1)), ...String(others.stdout).split('\0').filter(Boolean)];
+    const checked = new Set([root]);
+    for (const name of paths) {
+      let candidate = path.resolve(root, name);
+      if (!isWithinDirectory(candidate, root)) return rejected;
+      // Git の列挙したディレクトリ自身も調べ、未登録の入れ子を add させない。
+      while (!checked.has(candidate)) {
+        checked.add(candidate);
+        const stat = lstatOrNull(fsImpl, candidate);
+        if (stat && stat.isDirectory() && lstatOrNull(fsImpl, path.join(candidate, '.git')) !== null) return rejected;
+        candidate = path.dirname(candidate);
+      }
+    }
+    return null;
+  } catch (_error) {
+    return 'task command rejected: nested repositories could not be checked';
+  }
+}
+
 // ─── worktree の受け入れと既定ブランチの保護 ──────────────────────────────
 
 /**
@@ -2010,7 +2051,7 @@ function executeFetchDefaultBranch({ binding, cwd, fsImpl, runGit, spawnSync, ne
  * 作業ブランチ上であること（main / master・デフォルトブランチ・detached HEAD は実行前に拒否済み）・追跡ファイルの変更が無いこと・merge 中でないこと・取得済み ref があることを確かめる。
  * 競合したときは戻さず終了コード 1 で返し、Codex がファイルを直して既存の `git add` / `git commit -m` で完成させる。
  */
-function executeMergeDefaultBranch({ binding, cwd, runGit, spawnSync, plainEnv, reject, inspected }) {
+function executeMergeDefaultBranch({ binding, cwd, fsImpl, runGit, spawnSync, plainEnv, reject, inspected }) {
   if (inspected.mergeUnsafeKey) return reject(`task command rejected: repository configuration can change how merge works: ${JSON.stringify(inspected.mergeUnsafeKey)}`);
   const base = readDefaultBranch({ binding, cwd, env: plainEnv, spawnSync });
   if (base === null) return reject('task command rejected: default branch could not be read from GitHub');
@@ -2019,10 +2060,16 @@ function executeMergeDefaultBranch({ binding, cwd, runGit, spawnSync, plainEnv, 
   if (head.status === 0 && String(head.stdout).trim() === `refs/heads/${base}`) return reject(`task command rejected: cannot merge on the default branch ${JSON.stringify(base)}; switch to a working branch first`);
   const remoteRef = `refs/remotes/origin/${base}`;
   if (runGit(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], cwd).status === 0) return reject('task command rejected: a merge is already in progress; finish it with git add and git commit first');
-  const status = runGit(['status', '--porcelain', '--untracked-files=no'], cwd);
+  const status = runGit(['status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no'], cwd);
   if (status.status !== 0) return reject('task command rejected: working tree status could not be read');
   if (String(status.stdout).trim() !== '') return reject('task command rejected: uncommitted changes exist; commit them before git merge');
   if (runGit(['show-ref', '--verify', '--quiet', remoteRef], cwd).status !== 0) return reject(`task command rejected: ${remoteRef} has not been fetched; run git fetch first`);
+
+  const nestedError = checkNestedRepositories({ root: inspected.root, run: runGit, fsImpl });
+  if (nestedError !== null) return reject(nestedError);
+  const incoming = runGit(['ls-tree', '-r', '-z', remoteRef], cwd, { maxBuffer: NESTED_CHECK_MAX_BYTES });
+  if (incoming.error || incoming.status !== 0) return reject('task command rejected: merge tree could not be checked');
+  if (String(incoming.stdout).split('\0').some((entry) => entry.startsWith('160000 '))) return reject('task command rejected: nested repositories are not supported for git merge. Ask a human to perform this operation without the fixed entry point.');
 
   // 引数は固定。早送りで済む場合も merge commit を作り（--no-ff）、編集画面・フック・署名・stash は使わない。
   const args = [...FIXED_GIT_PREFIX, 'merge', '--no-ff', '--no-edit', '--no-squash', '--commit', '--strategy=ort', '--no-verify', '--no-verify-signatures', '--no-autostash', '--no-gpg-sign', '--no-rerere-autoupdate', remoteRef];
@@ -2766,7 +2813,7 @@ function executePrepareAdoptWorktree({ parsed, binding, cwd, fsImpl, runGit, spa
   const stdoutOf = (result) => String(result.stdout || '').trim();
 
   // 3) 未追跡を含む未コミット変更が無い（無視ファイルは対象外）。
-  const status = runPinned(['--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all']);
+  const status = runPinned(['--no-optional-locks', 'status', '--ignore-submodules=all', '--porcelain=v1', '--untracked-files=all']);
   if (status.error || status.status !== 0) return reject('task command rejected: could not read the worktree status');
   if (stdoutOf(status) !== '') return reject('task command rejected: the worktree has uncommitted changes');
 
@@ -2818,7 +2865,7 @@ function executePrepareAdoptWorktree({ parsed, binding, cwd, fsImpl, runGit, spa
     // 展開の前に、HEAD の木にあって基点の木に無いファイルを控える（展開だけでは消えないため）。
     let removed = [];
     if (headSha !== baseSha) {
-      const diff = runPinned(['diff-tree', '-r', '-z', '--name-only', '--diff-filter=D', '--no-renames', headSha, baseSha]);
+      const diff = runPinned(['diff-tree', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '-r', '-z', '--name-only', '--diff-filter=D', '--no-renames', headSha, baseSha]);
       if (diff.error || diff.status !== 0) return reject('task command rejected: could not compare HEAD with the base branch');
       removed = String(diff.stdout).split('\0').filter((name) => name !== '');
     }
@@ -3733,7 +3780,7 @@ function runTaskCommand(argv, deps = {}) {
   }
 
   const env = buildChildEnvironment(binding);
-  const runGit = (args, runCwd) => spawnSync(binding.git, [...FIXED_GIT_PREFIX, ...args], { cwd: runCwd, env, encoding: 'utf8' });
+  const runGit = (args, runCwd, options = {}) => spawnSync(binding.git, [...FIXED_GIT_PREFIX, ...args], { ...options, cwd: runCwd, env, encoding: 'utf8' });
 
   // 明示先の gh はローカル Git を使わない。owner を起動時の束縛と照合し、それ以外は従来どおりリポジトリを検査する。
   const explicitGitHubTarget = parsed.bin === 'gh' ? parsed.targetRepo : undefined;
@@ -3766,6 +3813,11 @@ function runTaskCommand(argv, deps = {}) {
     }
   }
 
+  if (parsed.bin === 'git' && ['add', 'commit'].includes(parsed.args?.[FIXED_GIT_PREFIX.length])) {
+    const nestedError = checkNestedRepositories({ root: inspected.root, run: runGit, fsImpl });
+    if (nestedError !== null) return reject(nestedError);
+  }
+
   if (parsed.operation === 'protected-sync') return executeProtectedSync({ parsed, binding, cwd, fsImpl, runGit, spawnSync, env, reject, inspected, deps });
 
   if (parsed.guardsDefaultBranch) {
@@ -3791,7 +3843,7 @@ function runTaskCommand(argv, deps = {}) {
     const networkEnv = networkEnvironment(binding);
     return executeFetchDefaultBranch({ binding, cwd, fsImpl, runGit, spawnSync, networkEnv, plainEnv: env, reject, inspected, writeOut, deps });
   }
-  if (parsed.operation === 'merge-default-branch') return executeMergeDefaultBranch({ binding, cwd, runGit, spawnSync, plainEnv: env, reject, inspected });
+  if (parsed.operation === 'merge-default-branch') return executeMergeDefaultBranch({ binding, cwd, fsImpl, runGit, spawnSync, plainEnv: env, reject, inspected });
 
   if (REVIEW_LABEL_OPERATIONS.has(parsed.operation)) {
     // 明示先の gh と同じく、呼び出し元 cwd の Git 設定に依存させない。

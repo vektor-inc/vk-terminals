@@ -1,11 +1,10 @@
 # Changelog
 
+## 1.114.0
+
 - [ 機能追加 ] アプリ内ブラウザで、リンクを右クリックすると「新しいタブで開く」「既定のブラウザで開く」「リンクのアドレスをコピー」を選べるように変更（[#706](https://github.com/vektor-inc/vk-terminals/issues/706)）
-
 - [ 不具合修正 ] スマートフォン版でペインの出力が縦に長く伸び、入力欄やキー操作までたどり着きにくい問題を修正（[#707](https://github.com/vektor-inc/vk-terminals/issues/707)）
-
 - [ 不具合修正 ] アプリ内ブラウザで WordPress の投稿・固定ページの編集画面を開くと、本文の部分が灰色のまま表示されず編集できない問題を修正（[#710](https://github.com/vektor-inc/vk-terminals/issues/710)）
-
 - [ セキュリティ修正 ] Codex に許可した Git の操作の安全対策を強化
 
 ## 1.113.9

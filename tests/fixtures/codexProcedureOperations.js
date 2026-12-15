@@ -79,7 +79,7 @@ const requiredOperations = [
   { procedureOperation: 'gh pr merge', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:9', argv: ['gh', 'pr', 'merge', '529'], expected: { operation: 'pr-merge' }, explicitRepo: false },
   { procedureOperation: 'gh-read.sh pr-view', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:11', argv: ['gh', 'pr', 'view', '529', '--json', 'state'], expected: { bin: 'gh', args: ['pr', 'view', '529', '--json', 'state'] }, explicitRepo: true },
   { procedureOperation: 'gh-write.sh label-remove', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:12', argv: ['gh', 'issue', 'edit', '523', '--remove-label', 'working'], expected: { operation: 'issue-remove-label' }, explicitRepo: false },
-  { procedureOperation: 'gh issue close', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:12', argv: ['gh', 'issue', 'close', '523'], expected: { operation: 'issue-close' }, explicitRepo: false },
+  { procedureOperation: 'gh issue close', source: 'codex/vk-kore/step-10-1-merge-on-instruction.md:12', sourceNeedle: 'のときだけ close します', argv: ['gh', 'issue', 'close', '523'], expected: { operation: 'issue-close' }, explicitRepo: false },
   { procedureOperation: 'prepare reattach-branch', source: 'codex/vk-kore/step-8-7-e2e.md:49', sourceNeedle: '作業ブランチへの復帰', argv: ['prepare', 'reattach-branch', '544', 'feature/544-reattach-branch', 'codex-544'], expected: { operation: 'prepare-reattach-branch' }, explicitRepo: false, note: '手順は vk-agents の docs/codex-prepared-worktree.md「作業ブランチへの復帰（正本）」を指し、正本が起動元の案内にある prepare reattach-branch を使うと定めている（vk-agents#732）。' },
 ];
 
@@ -209,6 +209,7 @@ const knownGaps = [
   },
   {
     procedureOperation: 'run-member-agent.sh --engine claude',
+    sourceNeedle: '`claude` に解決した場合の起動',
     source: 'codex/vk-kore/step-8-review-execution.md:74',
     argv: ['member', 'start', '--engine', 'claude', '--prompt', 'review-prompt.txt', '--schema', 'review-schema.json', '--out', 'review-result.json'],
     expectedError: /engine not supported: "claude"/,
@@ -231,7 +232,7 @@ const notApplicable = [
   },
   {
     procedureOperation: 'gh pr edit',
-    source: 'codex/vk-kore/step-1-2.md:18',
+    source: 'codex/vk-kore/step-1-2.md:20',
     reason: '生の `gh pr edit` は例外なく毎回承認と禁止されている文脈（step-9-markers.md:130 の `gh pr edit --add-label` も「使わない」）。PR の編集は gh-write.sh pr-edit の項目で照合する。',
   },
   {
@@ -241,7 +242,7 @@ const notApplicable = [
   },
   {
     procedureOperation: 'gh auth token',
-    source: 'codex/vk-kore/step-1-2.md:21',
+    source: 'codex/vk-kore/step-1-2.md:23',
     reason: 'トークン値を出力するコマンドとして実行を禁止されている文脈で、手順が実行する操作ではない。',
   },
   {

@@ -1,5 +1,7 @@
 # Changelog
 
+## 1.115.2
+
 - [ 開発環境 ] 手元の Codex CLI が応答しないと、テスト（npm test）が止まったまま終わらない問題を修正（[#715](https://github.com/vektor-inc/vk-terminals/issues/715)）
 
 ## 1.115.1

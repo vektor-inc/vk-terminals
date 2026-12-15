@@ -172,7 +172,7 @@ function listedOperationNames() {
   return names;
 }
 
-// 出典の行に含まれるべき語の候補。sourceNeedle があればそれだけ、無ければ操作名（と別名）の全体と最後の語。
+// 操作名の語の候補（specificNeedles の土台）。sourceNeedle があればそれだけ、無ければ操作名（と別名）の全体と最後の語。出典の行の照合には使わず、specificNeedles で絞った語だけを使う。
 function sourceNeedles(entry) {
   if (entry.sourceNeedle) return [entry.sourceNeedle];
   const names = [entry.procedureOperation.split(' (')[0], ...(entry.procedureNames || [])];
@@ -221,11 +221,10 @@ test('補助チェック: 一覧の出典は vk-agents の実ファイルを指�
       broken.push(`行が無い: ${entry.source}`);
       continue;
     }
-    // 出典の行に、操作名のどれか（全体・最後の語・`script.sh 操作名` の操作名）が含まれれば合格。
-    const needles = sourceNeedles(entry);
-    if (needles.some((needle) => lineHasNeedle(lines[Number(line) - 1], needle))) continue;
-    // 行がずれているだけなら失敗にせず、同じファイルの中で操作名を含む行を診断に出す（操作が手順から消えたときは失敗にする）。
+    // 出典の行に、操作名として特定できる語（specificNeedles）が含まれれば合格。codex など短い汎用語だけの一致では合格にしない。
     const strict = specificNeedles(entry);
+    if (strict.some((needle) => lineHasNeedle(lines[Number(line) - 1], needle))) continue;
+    // 行がずれているだけなら失敗にせず、同じファイルの中で操作名を含む行を診断に出す（操作が手順から消えたときは失敗にする）。
     const candidates = lines.map((text, index) => (strict.some((needle) => lineHasNeedle(text, needle)) ? index + 1 : 0)).filter(Boolean)
       .sort((a, b) => Math.abs(a - Number(line)) - Math.abs(b - Number(line)) || a - b);
     if (candidates.length === 0) {

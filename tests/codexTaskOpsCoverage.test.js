@@ -172,7 +172,7 @@ function listedOperationNames() {
   return names;
 }
 
-// 出典の行に含まれるべき語の候補。sourceNeedle があればそれだけ、無ければ操作名（と別名）の全体と最後の語。
+// 操作名の語の候補（specificNeedles の土台）。sourceNeedle があればそれだけ、無ければ操作名（と別名）の全体と最後の語。出典の行の照合には使わず、specificNeedles で絞った語だけを使う。
 function sourceNeedles(entry) {
   if (entry.sourceNeedle) return [entry.sourceNeedle];
   const names = [entry.procedureOperation.split(' (')[0], ...(entry.procedureNames || [])];
@@ -190,8 +190,25 @@ test('補助チェック: 手順（vk-agents の codex/vk-kore）が使う操作
   assert.deepEqual(missing, [], `手順に、一覧（tests/fixtures/codexProcedureOperations.js）に無い操作名があります。requiredOperations か knownGaps へ追加してください。\n${missing.join('\n')}`);
 });
 
-test('補助チェック: 一覧の出典は、vk-agents の実ファイルの存在する行を指し、その行に操作名が含まれる', { skip: skipReason }, () => {
+// ファイル全体を探すときに使う、操作名として特定できる語。sourceNeedles の結果から、
+// 空白かハイフンを含む語（`git status` の全体、issue-view など）だけに絞る。status / view / push / clone のような短い汎用語は他の行にも現れるので使わない。
+function specificNeedles(entry) {
+  if (entry.sourceNeedle) return [entry.sourceNeedle];
+  return sourceNeedles(entry).filter((needle) => /[\s-]/.test(needle));
+}
+
+// 語が行に含まれるか。前後が英数字・ハイフンの場合は一致にしない（issue-comment が issue-comments に、issue-worktree が issue-worktree-adopt に一致しないように）。
+// `git <サブコマンド>` は、collectProcedureOperations と同じく `git -C "<dir>" -c key=value <サブコマンド>` の形も一致にする。
+function lineHasNeedle(text, needle) {
+  const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const git = needle.match(/^git ([a-z][a-z-]*)$/);
+  const body = git ? `\\bgit\\s+(?:-C\\s+"[^"]*"\\s+)?(?:-c\\s+\\S+\\s+)*${escape(git[1])}` : escape(needle);
+  return new RegExp(`(?<![\\w-])${body}(?![\\w-])`).test(text);
+}
+
+test('補助チェック: 一覧の出典は vk-agents の実ファイルを指し、そのファイルに操作名が含まれる（行のずれは診断で示す）', { skip: skipReason }, (t) => {
   const broken = [];
+  let shifted = 0;
   for (const entry of [...requiredOperations, ...knownGaps, ...notApplicable]) {
     const [relativePath, line] = entry.source.split(':');
     const file = path.join(VK_AGENTS_DIR, relativePath);
@@ -204,9 +221,19 @@ test('補助チェック: 一覧の出典は、vk-agents の実ファイルの�
       broken.push(`行が無い: ${entry.source}`);
       continue;
     }
-    // 出典の行に、操作名のどれか（全体・最後の語・`script.sh 操作名` の操作名）が含まれること。
-    const needles = sourceNeedles(entry);
-    if (!needles.some((needle) => lines[Number(line) - 1].includes(needle))) broken.push(`行に操作名が無い: ${entry.source}（${needles.join(' / ')}）`);
+    // 出典の行に、操作名として特定できる語（specificNeedles）が含まれれば合格。codex など短い汎用語だけの一致では合格にしない。
+    const strict = specificNeedles(entry);
+    if (strict.some((needle) => lineHasNeedle(lines[Number(line) - 1], needle))) continue;
+    // 行がずれているだけなら失敗にせず、同じファイルの中で操作名を含む行を診断に出す（操作が手順から消えたときは失敗にする）。
+    const candidates = lines.map((text, index) => (strict.some((needle) => lineHasNeedle(text, needle)) ? index + 1 : 0)).filter(Boolean)
+      .sort((a, b) => Math.abs(a - Number(line)) - Math.abs(b - Number(line)) || a - b);
+    if (candidates.length === 0) {
+      broken.push(`ファイルの中に操作名が無い: ${entry.source}（${strict.join(' / ')}）`);
+      continue;
+    }
+    shifted += 1;
+    t.diagnostic(`出典の行がずれている: ${entry.source}（${entry.procedureOperation}）現在の行番号の候補: ${candidates.slice(0, 5).join(', ')}`);
   }
-  assert.deepEqual(broken, [], `一覧の出典が手順側とずれています（手順側のファイル・行の移動）。出典を更新してください。\n${broken.join('\n')}`);
+  if (shifted > 0) t.diagnostic(`出典の行がずれている件数: ${shifted} 件（tests/fixtures/codexProcedureOperations.js の出典を更新してください）`);
+  assert.deepEqual(broken, [], `一覧の出典が手順側とずれています（ファイルの移動・操作名の削除や改名）。出典を更新してください。\n${broken.join('\n')}`);
 });

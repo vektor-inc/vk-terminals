@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 開発環境 ] Codex 手順の操作一覧を確かめる補助テストが、vk-agents の手順書の行の移動で失敗しないように変更（[#712](https://github.com/vektor-inc/vk-terminals/issues/712)）
+
 ## 1.115.0
 
 - [ 機能追加 ] 再起動 API（`POST /api/restart-agent`）で再開する会話の ID を指定できるようにし、同じ会話をモデルを切り替えて続けられるように変更（[#713](https://github.com/vektor-inc/vk-terminals/issues/713)）

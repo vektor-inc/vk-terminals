@@ -24,7 +24,21 @@ const { ACCEPTED_GH_OPERATIONS, ISSUE_LIST_JSON_FIELDS, REPO_VIEW_JSON_FIELDS, p
 const { validateRestartAgentRequest } = require('../utils/restartAgent');
 
 const { validateCodexLaunchOptions, buildCodexLaunchCommand, buildEngineAwareLaunchCommand } = claudeModel;
-const CODEX_AVAILABLE = childProcess.spawnSync('codex', ['--version'], { encoding: 'utf8' }).status === 0;
+// 実物の Codex を起動する呼び出しは、応答しない Codex でテスト全体が止まったままにならないよう、待ち時間に上限を付ける。
+// `spawnSync` の `timeout` は既定で SIGTERM を送るだけで、SIGTERM を無視する子だと親は待ち続けるため、SIGKILL で確実に止める。
+const CODEX_PROBE_TIMEOUT_MS = 5000;
+const CODEX_SANDBOX_TIMEOUT_MS = 60000;
+const CODEX_APP_SERVER_TIMEOUT_MS = 30000;
+const codexProbe = childProcess.spawnSync('codex', ['--version'], { encoding: 'utf8', timeout: CODEX_PROBE_TIMEOUT_MS, killSignal: 'SIGKILL' });
+const CODEX_AVAILABLE = codexProbe.status === 0;
+// skip の理由。コマンドが無い場合と、応答しない（時間切れ）場合・異常終了する場合を区別して伝える。
+const CODEX_SKIP_REASON = CODEX_AVAILABLE
+  ? false
+  : (codexProbe.error && codexProbe.error.code === 'ETIMEDOUT'
+    ? `codex --version が ${CODEX_PROBE_TIMEOUT_MS / 1000} 秒以内に応答しない環境`
+    : (codexProbe.error && codexProbe.error.code === 'ENOENT'
+      ? 'codex コマンドが無い環境'
+      : 'codex --version が正常終了しない環境'));
 
 // 偽の codex。起動引数・環境・標準入力を記録し、`-o` の出力ファイルへ結果を書く。
 // 入力に FAIL が含まれれば終了コード 3、SLEEP が含まれれば短く待ってから終わる（状態の観測用）。
@@ -380,7 +394,7 @@ test('生成: `.codex/worktrees` はクローン本体からの起動だけに�
 });
 
 test('実機: 生成した config はクローン本体から `.codex/worktrees` だけを書け、`.codex` 直下は書けない',
-  { skip: !CODEX_AVAILABLE && 'codex コマンドが無い環境' },
+  { skip: CODEX_SKIP_REASON },
   () => {
     const sandbox = createSandbox();
     try {
@@ -394,13 +408,22 @@ test('実機: 生成した config はクローン本体から `.codex/worktrees`
         cwd: sandbox.repo,
         env: { ...process.env, CODEX_HOME: result.home },
         encoding: 'utf8',
+        timeout: CODEX_SANDBOX_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
       });
+      // 時間切れ・シグナル終了は status が null になり、`notEqual(status, 0)` を通ってしまうため、拒否ではなく失敗として扱う。
+      const assertFinished = (run, label) => {
+        assert.equal(run.error, undefined, `${label}: codex sandbox が時間切れ・起動失敗: ${run.error && run.error.message}`);
+        assert.equal(run.signal, null, `${label}: codex sandbox がシグナル ${run.signal} で終了した`);
+      };
       const worktreeFile = path.join(sandbox.repo, '.codex', 'worktrees', 'policy-write', 'a.txt');
       const allowed = runSandbox(`echo ok >> ${JSON.stringify(worktreeFile)}`);
+      assertFinished(allowed, '許可側');
       assert.equal(allowed.status, 0, allowed.stderr);
       assert.equal(fs.readFileSync(worktreeFile, 'utf8'), 'ok\n');
       const configPath = path.join(sandbox.repo, '.codex', 'config.toml');
       const denied = runSandbox(`echo bad >> ${JSON.stringify(configPath)}`);
+      assertFinished(denied, '拒否側');
       assert.notEqual(denied.status, 0);
       assert.equal(fs.readFileSync(configPath, 'utf8'), '# protected\n');
       assert.equal(generatedRoots.includes(path.join(fs.realpathSync(sandbox.repo), '.codex')), false);
@@ -418,14 +441,19 @@ function readEffectiveCodexConfig(codexHome, cwd) {
     const child = childProcess.spawn('codex', ['app-server'], { env: { ...process.env, CODEX_HOME: codexHome }, cwd, stdio: ['pipe', 'pipe', 'ignore'] });
     let buffer = '';
     let settled = false;
+    // 後始末で閉じた入出力への書き込みエラー（EPIPE など）でテストが落ちないようにする。
+    child.stdin.on('error', () => {});
     const finish = (value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      child.kill();
+      // SIGTERM を無視する Codex でもテストのプロセスが終わるよう、SIGKILL で止めて入出力も閉じる。
+      child.kill('SIGKILL');
+      child.stdin.destroy();
+      child.stdout.destroy();
       resolve(value);
     };
-    const timer = setTimeout(() => finish(null), 30000);
+    const timer = setTimeout(() => finish(null), CODEX_APP_SERVER_TIMEOUT_MS);
     child.on('error', () => finish(null));
     child.stdout.on('data', (chunk) => {
       buffer += chunk;
@@ -496,7 +524,7 @@ test('プロジェクト側の .codex: 特殊文字を含むパスも TOML の�
 });
 
 test('プロジェクト側の .codex: 実際の Codex で、リポジトリ側の config.toml が network_access や writable_roots を広げても実効設定に反映されない（信頼済みの対照つき）',
-  { skip: !CODEX_AVAILABLE && 'codex コマンドが無い環境' },
+  { skip: CODEX_SKIP_REASON },
   async () => {
     const sandbox = createSandbox();
     try {

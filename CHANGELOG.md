@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 開発環境 ] 手元の Codex CLI が応答しないと、テスト（npm test）が止まったまま終わらない問題を修正（[#715](https://github.com/vektor-inc/vk-terminals/issues/715)）
+
 ## 1.115.1
 
 - [ 開発環境 ] Codex 手順の操作一覧を確かめる補助テストが、vk-agents の手順書の行の移動で失敗しないように変更（[#712](https://github.com/vektor-inc/vk-terminals/issues/712)）

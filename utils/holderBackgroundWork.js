@@ -1,5 +1,7 @@
 'use strict';
 
+const { getPsPath } = require('./psPath');
+
 // 保持役（tmux）のペインに持たせるバックグラウンド作業の接続情報（issue #587）。
 // 合言葉（epoch）はペインごとの 0700 フォルダの 0600 ファイルにだけ置き、
 // tmux のユーザー定義の値にはフォルダ名と世代番号（秘密でない値）だけを置く。
@@ -36,7 +38,7 @@ function revokeDirectory(directory) {
 }
 
 function processStartTime(pid) {
-  return execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+  return execFileSync(getPsPath(), ['-p', String(pid), '-o', 'lstart='], {
     encoding: 'utf8', timeout: 2000, killSignal: 'SIGKILL', env: { ...process.env, LC_ALL: 'C' },
   }).trim();
 }

@@ -4,6 +4,8 @@
 
 - [ 不具合修正 ] Tailscale の公開設定の確認が応答しないと、時間切れやアプリ終了後もコマンドの子プロセスが残る問題を修正（[#721](https://github.com/vektor-inc/vk-terminals/issues/721)）
 
+- [ 不具合修正 ] AI の終了確認を共有し、プロセス一覧の取得回数とコマンド探索による Mac の負荷を軽減（[#723](https://github.com/vektor-inc/vk-terminals/issues/723)）
+
 ## 1.115.2
 
 - [ 開発環境 ] 手元の Codex CLI が応答しないと、テスト（npm test）が止まったまま終わらない問題を修正（[#715](https://github.com/vektor-inc/vk-terminals/issues/715)）

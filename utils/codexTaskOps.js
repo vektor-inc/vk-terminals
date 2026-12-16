@@ -52,6 +52,7 @@ const nodeFs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
 const childProcess = require('child_process');
+const { getPsPath } = require('./psPath');
 const https = require('https');
 const http = require('http');
 const { StringDecoder } = require('string_decoder');
@@ -3440,7 +3441,7 @@ function sleepSync(ms) {
 // プロセスグループに実行中（ゾンビ以外）のプロセスが残っているかを ps で調べる。取得できなければ null（確認できない）。
 function hasLiveProcessInGroup(pgid, deps) {
   if (deps.listProcessStates) return deps.listProcessStates(pgid);
-  const result = childProcess.spawnSync('ps', ['-A', '-o', 'pgid=,stat='], { encoding: 'utf8' });
+  const result = childProcess.spawnSync(getPsPath(), ['-A', '-o', 'pgid=,stat='], { encoding: 'utf8' });
   if (result.error || result.status !== 0) return null;
   return String(result.stdout).split('\n').some((line) => {
     const match = line.trim().match(/^(\d+)\s+(\S+)/);

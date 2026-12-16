@@ -1,5 +1,7 @@
 'use strict';
 
+const { getPsPath } = require('./psPath');
+
 const { quoteShellArgument: quoteForSingleShellArgument } = require('./restartAgent');
 
 const { execFile } = require('node:child_process');
@@ -13,9 +15,9 @@ const DEFAULT_ACQUISITION_TIMEOUT_MS = 750;
 const MARKER_PREFIX = '\x1b]1337;VKAgentLifecycle=';
 const READY_MARKER_PREFIX = '\x1b]1337;VKAgentLifecycleReady=';
 const MARKER_SUFFIX = '\x07';
-// ps の失敗が連続したときだけ見張りを止める。poll は 100ms 間隔なので 20 回は、すぐ失敗する場合で
-// 約 2 秒、ps が 2 秒でタイムアウトする場合は最大 40 秒続いた失敗にあたる。負荷や fork 一時失敗は
-// 数回で戻るため 1 回では止めず、止めた後は再開されないので、本当に取得できない場合だけ止める。
+// ps が連続 20 回失敗したペインだけ止める。即時失敗なら通常約 10 秒、
+// 高頻度時は約 2 秒。2 秒のタイムアウトが続く場合は待ち間隔込みで約 42〜50 秒。
+// 一時的な負荷では止めず、取得できない状態が続く場合だけ止める。
 const PS_FAILURE_LIMIT = 20;
 
 function isSameProcessStart(a, b) {
@@ -39,7 +41,7 @@ function parseProcessTable(output) {
 }
 
 async function listProcessTable() {
-  const { stdout } = await execFileAsync('ps', PS_ARGS, {
+  const { stdout } = await execFileAsync(getPsPath(), PS_ARGS, {
     encoding: 'utf8', timeout: 2000, maxBuffer: 4 * 1024 * 1024,
     killSignal: 'SIGKILL', env: { ...process.env, LC_ALL: 'C' },
   });
@@ -253,24 +255,42 @@ function pathBasename(filePath) {
 function createAgentLifecycleStore(options = {}) {
   const platform = options.platform || process.platform;
   const listProcesses = options.listProcesses || listProcessTable;
-  const pollIntervalMs = options.pollIntervalMs ?? 100;
+  const pollIntervalMs = options.pollIntervalMs ?? 500;
+  const fastPollIntervalMs = options.pollIntervalMs ?? 100;
+  const now = options.now || Date.now;
   const acquisitionTimeoutMs = options.acquisitionTimeoutMs ?? DEFAULT_ACQUISITION_TIMEOUT_MS;
   const setTimer = options.setTimer || setTimeout;
   const clearTimer = options.clearTimer || clearTimeout;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const states = new Map();
   let closed = false;
+  let pollTimer = null;
+  let pollDueAt = 0;
+  let polling = false;
+  let processRead = null;
+  // prepare / activate も含め、同じストアで ps を同時に起動しない。
+  const readProcesses = (read) => {
+    if (processRead) return processRead.then(() => readProcesses(read), () => readProcesses(read));
+    // 待ち行列が空ならその場で開始し、既存の起動キャンセルの待ちを増やさない。
+    let pending;
+    try { pending = Promise.resolve(read()); } catch (error) { pending = Promise.reject(error); }
+    processRead = pending;
+    const release = () => { if (processRead === pending) processRead = null; };
+    pending.then(release, release);
+    return pending;
+  };
+  const watchedEntries = () => [...states].filter(([, entry]) => entry.activated && !entry.cancelled);
+
   const stop = (entry) => {
     entry.cancelled = true;
     if (entry.readyResolve) entry.readyResolve(false);
     entry.readyResolve = null;
-    if (entry.timer) clearTimer(entry.timer);
     if (entry.acquisitionTimer) clearTimer(entry.acquisitionTimer);
     if (entry.readyTimer) clearTimer(entry.readyTimer);
-    entry.timer = null;
     entry.acquisitionTimer = null;
     entry.readyTimer = null;
     settleExitWaiter(entry, false);
+    schedule();
   };
   // 起動直後の終了待ち（waitForEarlyExit）を 1 度だけ解決する。
   const settleExitWaiter = (entry, exited) => {
@@ -280,28 +300,72 @@ function createAgentLifecycleStore(options = {}) {
     clearTimer(waiter.timer);
     waiter.resolve(exited);
   };
-  const schedule = (id, entry) => {
-    if (!entry.cancelled && !closed && states.get(id) === entry) entry.timer = setTimer(() => poll(id, entry), pollIntervalMs);
-  };
-  const poll = async (id, entry) => {
-    if (entry.polling || entry.cancelled || closed || states.get(id) !== entry) return;
-    entry.polling = true;
-    let processes;
-    try { processes = await listProcesses(); } catch (_error) {
-      entry.polling = false;
-      if (states.get(id) !== entry || entry.cancelled || closed) return;
-      // 一時的な失敗では前回の状態を保ち、連続して失敗したときだけ止める。
-      entry.psFailures = (entry.psFailures || 0) + 1;
-      if (entry.psFailures >= PS_FAILURE_LIMIT) {
-        entry.state = null;
-        log(`agent lifecycle watch stopped: pane ${id} reason=ps-failed-consecutively count=${entry.psFailures}`);
-        stop(entry);
-      } else {
-        schedule(id, entry);
-      }
+  // 全ペインで最も短い間隔を使い、予約済みの長い待ちも短縮する。
+  const schedule = () => {
+    const watched = closed ? [] : watchedEntries();
+    if (watched.length === 0) {
+      if (pollTimer) clearTimer(pollTimer);
+      pollTimer = null;
       return;
     }
-    if (states.get(id) !== entry || entry.cancelled || closed) { entry.polling = false; return; }
+    if (polling) return;
+    const fast = watched.some(([, entry]) => entry.fastUntil > now() || entry.exitWaiter || entry.acquisitionTimer);
+    const delay = fast ? fastPollIntervalMs : pollIntervalMs;
+    const dueAt = now() + delay;
+    if (pollTimer && pollDueAt <= dueAt) return;
+    if (pollTimer) clearTimer(pollTimer);
+    pollDueAt = dueAt;
+    pollTimer = setTimer(poll, delay);
+  };
+  const poll = async () => {
+    pollTimer = null;
+    if (closed || polling || watchedEntries().length === 0) return;
+    polling = true;
+    let targets = [];
+    // 実際に ps を始める時点の記録・世代・起動回だけに結果を適用する。
+    const isCurrent = ({ id, entry, revision, generation, launchToken }) => !closed && !entry.cancelled &&
+      entry.activated && states.get(id) === entry && entry.watchRevision === revision &&
+      entry.generation === generation && entry.launchToken === launchToken;
+    try {
+      let processes;
+      try {
+        processes = await readProcesses(() => {
+          targets = closed ? [] : watchedEntries().map(([id, entry]) => ({
+            id, entry, revision: entry.watchRevision, generation: entry.generation, launchToken: entry.launchToken,
+          }));
+          return targets.length > 0 ? listProcesses() : null;
+        });
+      } catch (_error) {
+        for (const target of targets) {
+          if (!isCurrent(target)) continue;
+          const { id, entry } = target;
+          entry.psFailures = (entry.psFailures || 0) + 1;
+          if (entry.psFailures >= PS_FAILURE_LIMIT) {
+            entry.state = null;
+            log(`agent lifecycle watch stopped: pane ${id} reason=ps-failed-consecutively count=${entry.psFailures}`);
+            stop(entry);
+          }
+        }
+        return;
+      }
+      for (const target of targets) {
+        if (!isCurrent(target)) continue;
+        const { id, entry } = target;
+        try {
+          applyProcesses(id, entry, processes);
+        } catch (_error) {
+          // 1 ペインの記録の異常で、他のペインの監視まで止めない。
+          entry.state = null;
+          log(`agent lifecycle watch stopped: pane ${id} reason=inspection-failed`);
+          stop(entry);
+        }
+      }
+    } finally {
+      polling = false;
+      schedule();
+    }
+  };
+  const applyProcesses = (id, entry, processes) => {
     entry.psFailures = 0;
     const result = inspectLifecycle(entry, processes);
     entry.state = result.state;
@@ -314,13 +378,12 @@ function createAgentLifecycleStore(options = {}) {
       // group 間の builtin 処理を許容しつつ、後継を確認できない状態は有限時間で null に倒す。
       entry.acquisitionTimer = setTimer(() => finishAcquisition(id, entry), acquisitionTimeoutMs);
     }
-    entry.polling = false;
     if (result.state === 'exited') settleExitWaiter(entry, true);
     if (result.terminal) {
       // 正常な終了（exited）は警告にせず、異常な停止だけを残す。terminal の異常停止は必ず reason を持つ。
       if (result.state !== 'exited') log(`agent lifecycle watch stopped: pane ${id} reason=${result.reason}`);
       stop(entry);
-    } else schedule(id, entry);
+    }
   };
   const finishAcquisition = (id, entry) => {
     log(`agent lifecycle watch stopped: pane ${id} reason=acquisition-timeout-or-hook-failed`);
@@ -331,21 +394,23 @@ function createAgentLifecycleStore(options = {}) {
     initialize(termId, generation) {
       const id = String(termId); const previous = states.get(id); if (previous) stop(previous);
       const launchToken = crypto.randomBytes(24).toString('hex');
-      states.set(id, { generation, launchToken, state: null, cancelled: false, timer: null, polling: false, psFailures: 0 });
+      states.set(id, { generation, launchToken, state: null, cancelled: false, psFailures: 0 });
       return launchToken;
     },
     async prepare(termId, generation, launchToken, shellPid, command, shellPath) {
       const id = String(termId);
       const entry = states.get(id);
-      const isCurrent = () => states.get(id) === entry && entry?.generation === generation && entry?.launchToken === launchToken && !closed;
-      if (!isCurrent()) return { status: 'cancelled' };
+      const revision = Symbol('watch');
+      const isCurrent = () => states.get(id) === entry && entry?.generation === generation && entry?.launchToken === launchToken && !closed && entry.watchRevision === revision;
+      if (!entry || entry.generation !== generation || entry.launchToken !== launchToken || closed) return { status: 'cancelled' };
+      entry.watchRevision = revision;
       // 起動直後に終了した AI を同じ世代で起動し直す場合（issue #621）も、追跡を最初からやり直す。
-      if (entry.timer) clearTimer(entry.timer);
-      Object.assign(entry, { cancelled: false, psFailures: 0, timer: null, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, markerBuffer: '', completionReceived: false, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
+      stop(entry);
+      Object.assign(entry, { cancelled: false, psFailures: 0, fastUntil: 0, state: null, shellPid, shellLstart: null, trackedGroups: new Map(), descendantGroupPgids: new Set(), baselinePgids: new Set(), baselineIdentities: new Map(), marker: null, markerBuffer: '', completionReceived: false, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: false });
       // プロンプトフックに未対応のシェルでは、そのまま起動コマンドを送る。
       if (!Object.hasOwn(PROMPT_HOOK_SHELLS, pathBasename(shellPath)) || platform === 'win32' || !Number.isSafeInteger(shellPid) || shellPid <= 0) return { status: 'passthrough', command };
       let processes;
-      try { processes = await listProcesses(); } catch (_error) {
+      try { processes = await readProcesses(() => isCurrent() ? listProcesses() : null); } catch (_error) {
         return isCurrent() ? { status: 'passthrough', command } : { status: 'cancelled' };
       }
       if (!isCurrent()) return { status: 'cancelled' };
@@ -368,10 +433,16 @@ function createAgentLifecycleStore(options = {}) {
     async activate(termId, generation, launchToken) {
       const id = String(termId);
       const entry = states.get(id);
-      const isCurrent = () => states.get(id) === entry && entry?.generation === generation && entry?.launchToken === launchToken && !closed;
-      if (!isCurrent() || entry.cancelled) return false;
+      const revision = Symbol('watch');
+      const isCurrent = () => states.get(id) === entry && entry?.generation === generation && entry?.launchToken === launchToken && !closed && entry.watchRevision === revision;
+      if (!entry || entry.generation !== generation || entry.launchToken !== launchToken || closed || entry.cancelled) return false;
+      entry.watchRevision = revision;
+      entry.activated = false;
+      if (entry.acquisitionTimer) clearTimer(entry.acquisitionTimer);
+      entry.acquisitionTimer = null;
+      schedule();
       let processes;
-      try { processes = await listProcesses(); } catch (_error) { return false; }
+      try { processes = await readProcesses(() => isCurrent() ? listProcesses() : null); } catch (_error) { return false; }
       if (!isCurrent() || entry.cancelled) return false;
       const shell = processes.get(entry.shellPid);
       if (!shell || !isSameProcessStart(shell.lstart, entry.shellLstart)) return false;
@@ -382,9 +453,10 @@ function createAgentLifecycleStore(options = {}) {
         entry.baselineIdentities.set(process.pid, process.lstart);
       }
       entry.activated = true;
+      entry.fastUntil = now() + 5000;
       entry.acquisitionOpen = true;
       entry.acquisitionTimer = setTimer(() => finishAcquisition(id, entry), acquisitionTimeoutMs);
-      schedule(id, entry);
+      schedule();
       return true;
     },
     // 起動直後に AI が終了したかを、timeoutMs まで待って返す（issue #621）。
@@ -403,6 +475,7 @@ function createAgentLifecycleStore(options = {}) {
           resolve(false);
         }, timeoutMs);
         entry.exitWaiter = waiter;
+        schedule();
       });
     },
     // アプリの再起動後に、保持役のペインのシェル（#{pane_pid}）から AI 本体の生死の記録を作り直す。
@@ -445,8 +518,9 @@ function createAgentLifecycleStore(options = {}) {
         baselinePgids.add(process.pgid);
         baselineIdentities.set(process.pid, process.lstart);
       }
-      Object.assign(entry, { psFailures: 0, shellPid, shellLstart: shell.lstart, trackedGroups, descendantGroupPgids, baselinePgids, baselineIdentities, marker: null, markerBuffer: '', completionReceived: true, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: true, state: 'running' });
-      schedule(id, entry);
+      stop(entry);
+      Object.assign(entry, { cancelled: false, watchRevision: Symbol('watch'), fastUntil: 0, psFailures: 0, shellPid, shellLstart: shell.lstart, trackedGroups, descendantGroupPgids, baselinePgids, baselineIdentities, marker: null, markerBuffer: '', completionReceived: true, acquisitionOpen: false, acquisitionTimer: null, readyResolve: null, readyTimer: null, activated: true, state: 'running' });
+      schedule();
       return true;
     },
     // 次の起動で記録を作り直せるよう、追跡中の AI 本体の PID と起動時刻を返す。
@@ -483,14 +557,16 @@ function createAgentLifecycleStore(options = {}) {
         }
       }
       if (visible.includes(marker)) {
+        entry.watchRevision = Symbol('watch');
         entry.completionReceived = true;
+        entry.fastUntil = Math.max(entry.fastUntil || 0, now() + 3000);
         if (entry.acquisitionOpen) {
           entry.acquisitionOpen = false;
           if (entry.acquisitionTimer) clearTimer(entry.acquisitionTimer);
           entry.acquisitionTimer = null;
         }
         // marker が先着しても、終了判定は必ず次の fresh process snapshot で行う。
-        if (entry.activated && !entry.cancelled && !closed && !entry.timer && !entry.polling) schedule(String(termId), entry);
+        schedule();
         visible = visible.replaceAll(marker, '');
       }
       // PTY は任意の位置でデータを分割するため、正しいマーカーの接頭辞だけを次回へ持ち越す。

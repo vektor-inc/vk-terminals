@@ -1,5 +1,7 @@
 'use strict';
 
+const { getPsPath } = require('./psPath');
+
 const { quoteShellArgument } = require('./restartAgent');
 const { classifyShell, quoteShellPath } = require('./shellQuoting');
 
@@ -198,7 +200,7 @@ function prepareBackgroundWorkSettings(dataDir, config, settingsPath, options = 
   const directory = fs.mkdtempSync(path.join(dataDir, 'background-work-'));
   fs.chmodSync(directory, 0o700);
   try {
-    processStartTime ??= require('node:child_process').execFileSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, killSignal: 'SIGKILL', env: { ...process.env, LC_ALL: 'C' } }).trim();
+    processStartTime ??= require('node:child_process').execFileSync(getPsPath(), ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, killSignal: 'SIGKILL', env: { ...process.env, LC_ALL: 'C' } }).trim();
     fs.writeFileSync(path.join(directory, 'owner.json'), JSON.stringify({ pid: process.pid, lstart: processStartTime }), { mode: 0o600, flag: 'wx' });
     const configPath = path.join(directory, 'connection.json');
     fs.writeFileSync(configPath, JSON.stringify(config), { mode: 0o600, flag: 'wx' });

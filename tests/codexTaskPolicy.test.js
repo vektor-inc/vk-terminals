@@ -227,7 +227,7 @@ test('起動コマンド: ポリシー無しの Codex（手動の通常セッシ
 // ─── 専用 CODEX_HOME の生成 ──────────────────────────────────────────────
 
 const OPS_SOURCE = fs.readFileSync(path.join(__dirname, '..', 'utils', 'codexTaskOps.js'), 'utf8');
-const HOME_ENTRIES = ['AGENTS.md', 'auth.json', 'config.toml', 'gh', 'gitconfig', 'member', 'member-runs', 'rules', 'vk-task-ops', 'vk-task-ops.js'];
+const HOME_ENTRIES = ['AGENTS.md', 'auth.json', 'config.toml', 'gh', 'gitconfig', 'member', 'member-runs', 'psPath.js', 'rules', 'vk-task-ops', 'vk-task-ops.js'];
 const modeOf = (target) => fs.lstatSync(target).mode & 0o777;
 const prepare = (sandbox, extra = {}) => prepareCodexTaskPolicyHome({ preset: 'orchestrated-task', ...sandbox.deps, ...extra });
 const launchHomes = (sandbox) => (fs.existsSync(sandbox.policyBase) ? fs.readdirSync(sandbox.policyBase) : []);
@@ -608,6 +608,7 @@ test('生成: rules は信頼済みランチャーの実行だけを許可し、
     }
     // 入口は検証ロジック本体の複製で、案内（AGENTS.md）は入口と許可する操作だけを示す。
     assert.equal(fs.readFileSync(path.join(home, 'vk-task-ops.js'), 'utf8'), OPS_SOURCE);
+    assert.equal(fs.readFileSync(path.join(home, 'psPath.js'), 'utf8'), fs.readFileSync(require.resolve('../utils/psPath'), 'utf8'));
     const guide = fs.readFileSync(path.join(home, 'AGENTS.md'), 'utf8');
     assert.ok(guide.includes(`${path.join(home, 'vk-task-ops')} <git|gh|prepare|protected-sync|member>`));
     assert.equal(guide.includes(`'${path.join(home, 'vk-task-ops')}'`), false);
@@ -840,7 +841,7 @@ test('検証: 許可した生成物以外のファイル・リンク・緩い権
     const expectedOf = (dir) => {
       const fileSpec = (name) => ({ content: fs.readFileSync(path.join(dir, name), 'utf8'), mode: modeOf(path.join(dir, name)) });
       return {
-        files: Object.fromEntries(['config.toml', 'AGENTS.md', 'gitconfig', 'vk-task-ops.js', 'vk-task-ops'].map((name) => [name, fileSpec(name)])),
+        files: Object.fromEntries(['config.toml', 'AGENTS.md', 'gitconfig', 'psPath.js', 'vk-task-ops.js', 'vk-task-ops'].map((name) => [name, fileSpec(name)])),
         ghFiles: { 'config.yml': fileSpec('gh/config.yml') },
         rulesBody: fs.readFileSync(path.join(dir, 'rules', 'vk-terminals-task.rules'), 'utf8'),
         authTarget,
@@ -1195,7 +1196,7 @@ test('生成: 固定ファイル・一時ファイルの位置にリンクが置
     // 名前が衝突した専用フォルダに、固定ファイル・一時ファイル名のリンクが先回りで置かれている状況。
     const planted = path.join(sandbox.policyBase, 'b'.repeat(24));
     fs.mkdirSync(planted, { recursive: true, mode: 0o700 });
-    for (const name of ['config.toml', 'AGENTS.md', 'vk-task-ops.js', 'vk-task-ops', 'gitconfig', 'config.toml.tmp', 'auth.json']) {
+    for (const name of ['config.toml', 'AGENTS.md', 'psPath.js', 'vk-task-ops.js', 'vk-task-ops', 'gitconfig', 'config.toml.tmp', 'auth.json']) {
       fs.symlinkSync(victim, path.join(planted, name));
     }
     const result = prepare(sandbox, { randomId: () => 'b'.repeat(24) });
@@ -1222,7 +1223,7 @@ test('権限: 緩い既存フォルダは 0700 に直し、生成物は所定の
     for (const dir of [path.dirname(sandbox.policyBase), sandbox.policyBase, result.home, path.join(result.home, 'rules')]) {
       assert.equal(modeOf(dir), 0o700, dir);
     }
-    const expectedModes = { 'config.toml': 0o600, 'AGENTS.md': 0o600, gitconfig: 0o600, 'vk-task-ops.js': 0o400, 'vk-task-ops': 0o500 };
+    const expectedModes = { 'config.toml': 0o600, 'AGENTS.md': 0o600, gitconfig: 0o600, 'psPath.js': 0o400, 'vk-task-ops.js': 0o400, 'vk-task-ops': 0o500 };
     for (const [file, mode] of Object.entries({ ...expectedModes, [path.join('rules', 'vk-terminals-task.rules')]: 0o600 })) {
       assert.equal(modeOf(path.join(result.home, file)), mode, file);
     }
@@ -1842,7 +1843,7 @@ test('生成: 子用 CODEX_HOME とランチャーが親と一緒に作られ、
     assert.deepEqual(fs.readdirSync(ioDir), []);
     assert.deepEqual(fs.readdirSync(runsDir), []);
     assert.equal(fs.readlinkSync(path.join(childHome, 'auth.json')), fs.readlinkSync(path.join(parentHome, 'auth.json')));
-    for (const name of ['gitconfig', 'vk-task-ops.js', 'gh/config.yml']) {
+    for (const name of ['gitconfig', 'psPath.js', 'vk-task-ops.js', 'gh/config.yml']) {
       assert.equal(fs.readFileSync(path.join(childHome, name), 'utf8'), fs.readFileSync(path.join(parentHome, name), 'utf8'), name);
     }
     assert.equal(modeOf(path.join(childHome, 'vk-task-ops')), 0o500);

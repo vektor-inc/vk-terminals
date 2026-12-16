@@ -1,6 +1,7 @@
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
 // パスを持つローカル変数 shell と名前がぶつかるため、紛らわしさを避けて別名にしている。
 const { app, BrowserWindow, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session } = require('electron');
+const { getPsPath } = require('./utils/psPath');
 const { normalizeMobilePublicUrl, createTailscaleServeDetector } = require('./utils/tailscaleServe');
 const { isLoopbackDisplayValue } = require('./utils/loopbackHost');
 const { createInternalBrowser } = require('./utils/internalBrowser');
@@ -3794,7 +3795,7 @@ async function listProcessesForRestart() {
   // 呼び出し環境のロケールに左右され、utils/restartAgent.js の isSameProcessStart が
   // Date.parse できない値になりうる。C ロケールなら "Wed Sep 10 18:20:00 2026" 形式に
   // 固定され、両 OS の ps・Date.parse の双方で安定する。
-  const { stdout } = await execFileAsync('ps', ['-A', '-o', 'pid=,ppid=,lstart='], {
+  const { stdout } = await execFileAsync(getPsPath(), ['-A', '-o', 'pid=,ppid=,lstart='], {
     maxBuffer: 1024 * 1024,
     timeout: 2000,
     killSignal: 'SIGKILL',

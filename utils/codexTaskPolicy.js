@@ -970,6 +970,8 @@ function prepareCodexTaskPolicyHome(params) {
           'AGENTS.md': { content: template.renderAgentsGuide(launcherPath, memberEnabled ? memberIoDir : null, !!binding.paneSend), mode: 0o600 },
           [GIT_CONFIG_NAME]: { content: template.renderGitConfig(identity), mode: 0o600 },
           [OPS_SCRIPT_NAME]: { content: fsImpl.readFileSync(OPS_SOURCE_PATH, 'utf8'), mode: 0o400 },
+          // 固定入口を複製した先でも、同じ ps の探索関数を読み込めるようにする。
+          'psPath.js': { content: fsImpl.readFileSync(path.join(__dirname, 'psPath.js'), 'utf8'), mode: 0o400 },
           [LAUNCHER_NAME]: { content: template.renderLauncher({ envPath, nodePath, opsScriptPath, launcherPath, memberEnabled, binding }), mode: 0o500 },
         },
         ghFiles: {

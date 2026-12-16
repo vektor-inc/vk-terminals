@@ -174,6 +174,7 @@ for (const member of [false, true]) {
     f.env.VK_TASK_REMOTE_BASE = remoteBase;
     const entry = path.join(f.root, member ? 'member-ops.js' : 'parent-ops.js');
     fs.copyFileSync(path.join(__dirname, '../utils/codexTaskOps.js'), entry);
+    fs.copyFileSync(path.join(__dirname, '../utils/psPath.js'), path.join(f.root, 'psPath.js'));
     const launcher = path.join(f.root, 'vk-task-ops');
     const binding = { ...readBinding(f.env), ...(!member ? { codex: process.execPath, memberHome: f.root, memberIo: f.root, memberRuns: f.root, parentCwd: f.repo, parentSandbox: 'workspace-write' } : {}) };
     fs.writeFileSync(launcher, CODEX_TASK_POLICY_PRESETS['orchestrated-task'].renderLauncher({ envPath: '/usr/bin/env', nodePath: process.execPath, opsScriptPath: entry, launcherPath: launcher, memberEnabled: !member, binding }), { mode: 0o500 });

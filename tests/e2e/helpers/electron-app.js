@@ -230,6 +230,8 @@ async function launchApp({ port, prefix, env = {}, unsetEnv = [], config = {}, l
       VK_TERMINALS_APP_TITLE: '',
       VK_TERMINALS_SETTINGS: '',
       VK_TERMINALS_INSTANCE_ID: '',
+      // 実機の Tailscale コマンドを起動しない。検出テストだけ env で '0' に戻す。
+      VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1',
       ...env,
     };
     // 空文字ではなく「未設定」の起動経路を再現する spec のため、指定キーを環境から外す。

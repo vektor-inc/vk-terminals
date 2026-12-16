@@ -108,7 +108,7 @@ const test = base.extend({
           };
         });
       `);
-      electronApp = await _electron.launch({ args: [entry] });
+      electronApp = await _electron.launch({ args: [entry], env: { ...process.env, VK_TERMINALS_E2E: '1', VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1' } });
       await expect.poll(() => electronApp.evaluate(() => !!globalThis.browserTest)).toBe(true);
       await use({ electronApp, origin, releaseImage: () => { imageReleased = true; releaseImage?.(); } });
     } finally {

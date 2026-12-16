@@ -213,7 +213,6 @@ test('登録 URL の作成元・注意・保存直後の公開 URL を表示す�
     launched = await launchAppAndWait({
       port: await getFreePort(),
       prefix: 'vk-terminals-e2e-mobile-url-',
-      env: { VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1' },
     });
     const { win } = launched;
     await win.evaluate(() => window.openSettingsModal());
@@ -329,7 +328,6 @@ test('不正な公開 URL の補足から公開 URL の設定へ移動できる'
       port: await getFreePort(),
       prefix: 'vk-terminals-e2e-invalid-mobile-url-',
       config: { apiRequireAuthAlways: true },
-      env: { VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1' },
     });
     // 検出済みの応答を固定し、実機の Tailscale や不正な設定の保存に依存させない。
     await launched.app.evaluate(({ ipcMain }) => {

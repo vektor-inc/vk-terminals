@@ -570,6 +570,7 @@ if (GUARD_ALREADY_RUNNING) {
     blockedByAlreadyRunning = true;
     app.whenReady().then(() => {
       showAlreadyRunningNotice('lock');
+      shellPathAbort.abort();
       app.exit(0);
     });
   } else {
@@ -1988,6 +1989,7 @@ app.whenReady().then(async () => {
     const apiHost = normalizeApiHost(loadUserConfig().apiHost);
     if (await isPortInUse(API_PORT, apiHost)) {
       showAlreadyRunningNotice('port');
+      shellPathAbort.abort();
       app.exit(0);
       return;
     }
@@ -2050,6 +2052,7 @@ const restartApplication = createRestartApplication({
   gate: ptyShutdownGate,
   cleanupPtys,
   cleanupBrowser: () => internalBrowser?.destroy(),
+  abortDetection: () => shellPathAbort.abort(),
   app,
   // 共通処理の失敗ログにも、検索に使うアプリの接頭辞を付ける。
   log: { error: (message, error) => console.error(`${LOG_PREFIX} ${message}`, error) },
@@ -2584,6 +2587,7 @@ function currentApiBaseUrl() {
 
 // E2E では検出を停止できる。コマンドや引数を外部から差し替える入口は作らない。
 const detectTailscaleServe = createTailscaleServeDetector({
+  signal: shellPathAbort.signal,
   disabled: process.env.VK_TERMINALS_E2E === '1' && process.env.VK_TERMINALS_DISABLE_TAILSCALE_DETECTION === '1',
 });
 async function resolveMobileUrlSource() {

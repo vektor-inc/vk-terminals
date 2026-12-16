@@ -97,3 +97,18 @@ test('ブラウザ cleanup の成功・失敗にかかわらず再起動を続�
     assert.deepEqual(calls, ['gate', 'browser', ...(failBrowserCleanup ? ['logged'] : []), 'ptys', 'relaunch', 'exit:0']);
   }
 });
+
+test('検出中止の例外を記録しても再起動と終了へ進む', async () => {
+  const calls = [];
+  const restart = createRestartApplication({
+    gate: { state: 'idle', markShuttingDown: () => calls.push('gate') },
+    abortDetection: () => { calls.push('abort'); throw new Error('detection abort'); },
+    cleanupBrowser: () => calls.push('browser'),
+    cleanupPtys: async () => calls.push('ptys'),
+    app: { relaunch: () => calls.push('relaunch'), exit: code => calls.push(`exit:${code}`) },
+    log: { error: (message, error) => calls.push(`${message}: ${error.message}`) },
+  });
+  // 中止に失敗しても既存の後始末と再起動を最後まで実行する。
+  assert.equal(await restart(), true);
+  assert.deepEqual(calls, ['gate', 'abort', 'detection abort failed: detection abort', 'browser', 'ptys', 'relaunch', 'exit:0']);
+});

@@ -1,12 +1,14 @@
 'use strict';
 
 // 更新後と設定パネルからの再起動で、安全な終了順序を共用する。
-function createRestartApplication({ gate, cleanupPtys, cleanupBrowser = () => {}, app, log }) {
+function createRestartApplication({ gate, cleanupPtys, cleanupBrowser = () => {}, abortDetection = () => {}, app, log }) {
   return async function restartApplication() {
     // idle 以外なら先行する終了処理に任せ、再起動はしない。
     if (gate.state !== 'idle') return false;
     // before-quit を通らない経路でも、新しいペインの作成を拒否する（LOW-C）。
     gate.markShuttingDown();
+    // 直接終了は quit イベントを通らないため、検出中の子プロセスを先に中止する。
+    try { abortDetection(); } catch (error) { log.error('detection abort failed', error); }
     try { cleanupBrowser(); } catch (error) { log.error('internal browser cleanup failed', error); }
     try {
       // 終了通知を待たないと Node 環境破棄と競合し SIGABRT になる（#409）。

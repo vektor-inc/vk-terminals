@@ -9,6 +9,7 @@ const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { spawn, execFile } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
+const { createRestartApplication } = require('../utils/restartApplication');
 const { createTailscaleServeDetector, runTailscaleCommand } = require('../utils/tailscaleServe');
 
 async function waitFor(check, message, timeout = 5000) {
@@ -43,7 +44,7 @@ function mainLifecycle(run) {
 }
 
 for (const wrapper of [false, true]) {
-  for (const ending of ['timeout', 'before-quit', 'will-quit', 'app.exit']) {
+  for (const ending of ['timeout', 'before-quit', 'will-quit', 'app.exit', 'restart']) {
     test(`応答しない ${wrapper ? 'シェル経由' : '本体'} を ${ending} で子ごと終了する`, { skip: process.platform === 'win32', timeout: 15000 }, async (t) => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-tailscale-process-'));
       const pidFile = path.join(dir, 'pid');
@@ -79,7 +80,23 @@ for (const wrapper of [false, true]) {
       await waitFor(() => fs.existsSync(pidFile), '偽コマンドが起動しない');
       pid = Number(fs.readFileSync(pidFile, 'utf8'));
       assert.ok(alive(pid));
-      if (ending === 'app.exit') {
+      if (ending === 'restart') {
+        // main.js の結線と共有の再起動処理を通し、別ファイルの直接終了も検証する。
+        const calls = [];
+        Object.assign(lifecycle.context, {
+          createRestartApplication,
+          ptyShutdownGate: { state: 'idle', markShuttingDown() {} },
+          cleanupPtys: async () => {},
+          internalBrowser: null,
+          LOG_PREFIX: 'test',
+          console,
+        });
+        lifecycle.app.relaunch = () => calls.push('relaunch');
+        lifecycle.app.exit = code => calls.push(`exit:${code}`);
+        vm.runInContext(lifecycle.source.match(/const restartApplication = createRestartApplication\([\s\S]*?\n\}\);/)[0], lifecycle.context);
+        await vm.runInContext('restartApplication()', lifecycle.context);
+        assert.deepEqual(calls, ['relaunch', 'exit:0']);
+      } else if (ending === 'app.exit') {
         assert.equal(lifecycle.directExits.length, 2);
         for (const match of lifecycle.directExits) {
           const before = lifecycle.source.slice(0, match.index).trimEnd().split('\n').at(-1).trim();

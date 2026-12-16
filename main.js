@@ -2052,6 +2052,7 @@ const restartApplication = createRestartApplication({
   gate: ptyShutdownGate,
   cleanupPtys,
   cleanupBrowser: () => internalBrowser?.destroy(),
+  abortDetection: () => shellPathAbort.abort(),
   app,
   // 共通処理の失敗ログにも、検索に使うアプリの接頭辞を付ける。
   log: { error: (message, error) => console.error(`${LOG_PREFIX} ${message}`, error) },

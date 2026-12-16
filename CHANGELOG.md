@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] Codex の自動タスクから GitHub Actions の失敗ステップ名とログを取得する操作を追加（[#718](https://github.com/vektor-inc/vk-terminals/issues/718)）
+
 ## 1.115.2
 
 - [ 開発環境 ] 手元の Codex CLI が応答しないと、テスト（npm test）が止まったまま終わらない問題を修正（[#715](https://github.com/vektor-inc/vk-terminals/issues/715)）

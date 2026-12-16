@@ -39,6 +39,18 @@ function fixture(t, options = {}) {
   return {
     store, timers, logs, add, start, next,
     tick: async () => { await start(); },
+    sleep: (delay) => new Promise((resolve) => { timers.set(++nextTimer, { callback: resolve, at: time + delay, delay }); }),
+    advance: async (until) => {
+      let failure;
+      while (next() && next()[1].at <= until) {
+        const pending = start();
+        if (pending?.then) pending.catch((error) => { failure = error; });
+        await flush();
+        if (failure) throw failure;
+      }
+      time = until;
+      await flush();
+    },
     calls: () => calls, now: () => time, setTime: (value) => { time = value; },
     setTable: (value) => { processes = value; }, setRead: (value) => { read = value; },
     delay: () => next()?.[1].at - time,
@@ -260,4 +272,204 @@ test('観測の制約: 親の終了前に未観測の別グループの子が孤
   const orphaned = table(row(10, 1, 10, 10), row(30, 1, 30, 10));
   assert.equal(inspectLifecycle({ ...snapshot, trackedGroups: observed.trackedGroups, descendantGroupPgids: observed.descendantGroupPgids, completionReceived: true }, orphaned).state, 'running');
   assert.equal(inspectLifecycle({ ...snapshot, completionReceived: true }, orphaned).state, 'exited');
+});
+
+
+for (const found of [true, false]) {
+  test(`共有監視: 取得期限が最初の確認より先でも${found ? 'runningを保つ' : 'AI不在の最初の結果で打ち切る'}`, async (t) => {
+    const f = fixture(t); await activate(f);
+    let resolve;
+    f.setRead(() => new Promise((done) => { resolve = done; }));
+    const pending = f.start(); await flush();
+    await f.advance(750);
+    const entry = f.store.getEntry('pane', 1);
+    assert.equal(entry.cancelled, false);
+    assert.equal(entry.acquisitionDeadline.expired, true);
+    resolve(found ? alive() : table(row(10, 1, 10, 10))); await pending;
+    assert.equal(f.store.get('pane', 1), found ? 'running' : null);
+    assert.equal(entry.cancelled, !found);
+    assert.equal(entry.acquisitionDeadline, null);
+  });
+}
+
+for (const found of [true, false]) {
+  test(`共有監視: 後継期限が最初の確認より先でも${found ? '後継を取得する' : '後継不在の最初の結果で打ち切る'}`, async (t) => {
+    const f = fixture(t); await reachNormal(f);
+    f.setTable(table(row(10, 1, 10, 10))); await f.tick();
+    let resolve;
+    f.setRead(() => new Promise((done) => { resolve = done; }));
+    const pending = f.start(); await flush();
+    await f.advance(6250);
+    assert.equal(f.store.get('pane', 1), 'running');
+    assert.equal(f.store.getEntry('pane', 1).acquisitionDeadline.expired, true);
+    resolve(found ? table(row(10, 1, 10, 30), row(30, 10, 30, 30)) : table(row(10, 1, 10, 10)));
+    await pending;
+    assert.equal(f.store.get('pane', 1), found ? 'running' : null);
+    assert.equal(f.store.getEntry('pane', 1).acquisitionDeadline, null);
+    if (found) assert.equal(f.delay(), 500);
+  });
+}
+
+test('共有監視: 期限開始前のps結果だけでは後継待ちを打ち切らない', async (t) => {
+  const f = fixture(t); await reachNormal(f);
+  // 後継待ちを始めた結果自身は、期限開始後の確認には数えない。
+  f.setTable(table(row(10, 1, 10, 10))); await f.tick();
+  const entry = f.store.getEntry('pane', 1);
+  f.setRead(() => Promise.reject(new Error('ps failed')));
+  await f.advance(6250);
+  assert.equal(entry.cancelled, false);
+  assert.equal(entry.acquisitionDeadline.expired, true);
+  assert.equal(f.delay(), 50);
+  await f.advance(6300);
+  assert.equal(f.delay(), 100);
+  // 期限切れの印があっても20回の連続失敗で確実に止まる。
+  while (!entry.cancelled) await f.tick();
+  assert.equal(entry.psFailures, PS_FAILURE_LIMIT);
+  assert.equal(entry.acquisitionDeadline, null);
+  assert.equal(f.timers.size, 0);
+});
+
+test('共有監視: 一度確認した初回取得待ちは期限で打ち切る', async (t) => {
+  const f = fixture(t); await activate(f);
+  f.setTable(table(row(10, 1, 10, 10)));
+  await f.advance(750);
+  assert.equal(f.store.getEntry('pane', 1).cancelled, true);
+  assert.equal(f.timers.size, 0);
+});
+
+for (const action of ['complete', 'delete', 'prepare', 'restore', 'close']) {
+  test(`共有監視: 期限切れの印は${action}で消え、待機中の古い結果で戻らない`, async (t) => {
+    const f = fixture(t); const token = await activate(f);
+    let resolve;
+    f.setRead(() => new Promise((done) => { resolve = done; }));
+    const pending = f.start(); await flush(); await f.advance(750);
+    const entry = f.store.getEntry('pane', 1);
+    assert.equal(entry.acquisitionDeadline.expired, true);
+    let changed;
+    if (action === 'complete') complete(f);
+    if (action === 'delete') f.store.delete('pane');
+    if (action === 'prepare') changed = f.store.prepare('pane', 1, token, 10, 'claude', '/bin/zsh');
+    if (action === 'restore') f.store.restore('pane', 1, 10, alive(), [[20, START]]);
+    if (action === 'close') await f.store.close();
+    assert.equal(entry.acquisitionDeadline, null);
+    f.setRead(null); f.setTable(table(row(10, 1, 10, 10)));
+    resolve(table()); await pending;
+    if (changed) assert.equal((await changed).status, 'ready');
+    assert.equal(entry.acquisitionDeadline, null);
+  });
+}
+
+// 各ペインのAIはactivateが返った直後に現れる。psの表は開始時点の写しにする。
+function launchFixture(t, duration, count) {
+  const f = fixture(t);
+  const launched = new Set();
+  const processes = () => table(...Array.from({ length: count }, (_, i) => {
+    const pid = 10 + i * 100;
+    return launched.has(i) ? [row(pid, 1, pid, pid + 10), row(pid + 10, pid, pid + 10, pid + 10)] : [row(pid, 1, pid, pid)];
+  }).flat());
+  let concurrent = 0; let maximum = 0;
+  const launchTimes = [];
+  f.setRead(async () => {
+    const snapshot = processes();
+    maximum = Math.max(maximum, ++concurrent);
+    await f.sleep(duration);
+    concurrent -= 1;
+    return snapshot;
+  });
+  const launch = async (i) => {
+    const started = f.now();
+    const id = String(i);
+    const token = f.store.initialize(id, 1);
+    const prepared = await f.store.prepare(id, 1, token, 10 + i * 100, 'claude', '/bin/zsh');
+    assert.equal(prepared.status, 'ready');
+    f.store.filterOutput(id, `${READY_MARKER_PREFIX}${f.store.getEntry(id, 1).marker}:ok\x07`);
+    assert.equal(await f.store.activate(id, 1, token), true);
+    launched.add(i);
+    launchTimes.push(f.now() - started);
+  };
+  return { ...f, launch, maximum: () => maximum, launchTimes };
+}
+
+test('共有監視: 8ペイン同時起動の待機要求を次のpsにまとめ待ちをペイン数に比例させない', async (t) => {
+  const f = launchFixture(t, 2000, 8);
+  const launches = Array.from({ length: 8 }, (_, i) => f.launch(i));
+  await f.advance(8000);
+  assert.equal(f.launchTimes.length, 8);
+  await Promise.all(launches);
+  assert.equal(f.maximum(), 1);
+  assert.ok(Math.max(...f.launchTimes) <= 8000);
+  // prepare・activateの4回と、待っていた定期確認の1回だけ。
+  assert.equal(f.calls(), 5);
+  await f.advance(14000);
+  for (let i = 0; i < 8; i += 1) assert.equal(f.store.get(String(i), 1), 'running');
+});
+
+for (const [count, interval, duration] of [[4, 1000, 300], [8, 100, 200], [8, 100, 100]]) {
+  test(`共有監視: 実測条件${count}ペイン・${interval}ms間隔・ps${duration}msでも全ペインrunning`, async (t) => {
+    const f = launchFixture(t, duration, count);
+    const launches = [];
+    for (let i = 0; i < count; i += 1) {
+      await f.advance(i * interval);
+      launches.push(f.launch(i));
+      // 失敗は最後のPromise.allまで保持して未処理の拒否にしない。
+      launches.at(-1).catch(() => {});
+    }
+    await f.advance(count * interval + duration * count * 3 + 6000);
+    await Promise.all(launches);
+    for (let i = 0; i < count; i += 1) {
+      assert.equal(f.store.get(String(i), 1), 'running', `pane ${i}`);
+      assert.equal(f.store.getEntry(String(i), 1).cancelled, false);
+    }
+    assert.equal(f.maximum(), 1);
+  });
+}
+
+test('共有監視: 実行中の古い結果は待機したprepareとactivateへ使わない', async (t) => {
+  const f = fixture(t);
+  let resolve;
+  f.setRead(() => new Promise((done) => { resolve = done; }));
+  const first = f.store.initialize('first', 1);
+  const second = f.store.initialize('second', 1);
+  const firstPrepare = f.store.prepare('first', 1, first, 10, 'claude', '/bin/zsh');
+  const secondPrepare = f.store.prepare('second', 1, second, 110, 'claude', '/bin/zsh');
+  assert.equal(f.calls(), 1);
+  resolve(table(row(10, 1, 10, 10))); await firstPrepare; await flush();
+  assert.equal(f.calls(), 2);
+  resolve(table(row(110, 1, 110, 110))); assert.equal((await secondPrepare).status, 'ready');
+  for (const id of ['first', 'second']) f.store.filterOutput(id, `${READY_MARKER_PREFIX}${f.store.getEntry(id, 1).marker}:ok\x07`);
+  const firstActivate = f.store.activate('first', 1, first);
+  const secondActivate = f.store.activate('second', 1, second);
+  resolve(table(row(10, 1, 10, 10))); assert.equal(await firstActivate, true); await flush();
+  assert.equal(f.calls(), 4);
+  resolve(table(row(110, 1, 110, 110))); assert.equal(await secondActivate, true);
+});
+
+test('共有監視: まとめたpsの失敗を全員に返し次の要求を止めない', async (t) => {
+  const f = fixture(t);
+  const reads = [];
+  f.setRead(() => new Promise((resolve, reject) => reads.push({ resolve, reject })));
+  const tokens = ['a', 'b', 'c'].map((id) => f.store.initialize(id, 1));
+  const prepares = ['a', 'b', 'c'].map((id, i) => f.store.prepare(id, 1, tokens[i], 10, 'claude', '/bin/zsh'));
+  reads[0].resolve(table(row(10, 1, 10, 10))); await prepares[0]; await flush();
+  assert.equal(f.calls(), 2);
+  reads[1].reject(new Error('shared ps failure'));
+  await flush();
+  assert.equal(f.calls(), 2);
+  assert.equal((await prepares[1]).status, 'passthrough');
+  assert.equal((await prepares[2]).status, 'passthrough');
+  const next = f.store.prepare('b', 1, tokens[1], 10, 'claude', '/bin/zsh');
+  assert.equal(f.calls(), 3);
+  reads[2].resolve(table(row(10, 1, 10, 10))); assert.equal((await next).status, 'ready');
+});
+
+test('共有監視: 待機要求がすべて取消済みなら次のpsを開始しない', async (t) => {
+  const f = fixture(t);
+  let resolve;
+  f.setRead(() => new Promise((done) => { resolve = done; }));
+  const tokens = ['a', 'b', 'c'].map((id) => f.store.initialize(id, 1));
+  const prepares = ['a', 'b', 'c'].map((id, i) => f.store.prepare(id, 1, tokens[i], 10, 'claude', '/bin/zsh'));
+  f.store.delete('b'); f.store.delete('c');
+  resolve(table(row(10, 1, 10, 10))); await Promise.all(prepares);
+  assert.equal(f.calls(), 1);
+  assert.deepEqual((await Promise.all(prepares)).map((value) => value.status), ['ready', 'cancelled', 'cancelled']);
 });

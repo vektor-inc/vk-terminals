@@ -29,16 +29,17 @@ vk-orchestrator などが自動処理用の Codex を起動するとき、次の
 
 1. VK Terminals が起動のたびに、固定内容の専用 `CODEX_HOME`（`~/.vk-terminals/codex-task-policy/<preset>/<ランダム名>/`）を**新規に**作る（実装: `utils/codexTaskPolicy.js`）。前回の専用フォルダは使い回さない。
 2. その Codex の起動だけ、`CODEX_HOME='<専用フォルダ>' codex --no-daemon …` のように環境変数を前置する。ペインのシェルへ書き込む文字列は、固定の実行ファイル名と検証済みの許可値だけで組み立てる。
-3. 専用フォルダの中身は次の 10 個だけ（`codex` が見つかった場合。見つからなければ末尾の `member` / `member-runs` を除く 8 つ）。作った直後に一覧を検証し、これ以外があれば Codex を起動しない。
+3. 専用フォルダの中身は次の 11 個だけ（`codex` が見つかった場合。見つからなければ末尾の `member` / `member-runs` を除く 9 つ）。作った直後に一覧を検証し、これ以外があれば Codex を起動しない。
    - `config.toml`: `sandbox_mode = "workspace-write"`、`network_access = false`、`web_search = "disabled"`、`[features] apps = false`（GitHub 連携など、固定入口を通らないアプリ経由のツールを無効化）、追加の書き込み先は会話整理の引き継ぎ先 `~/.claude/handoff`、メンバー起動の入出力フォルダ（下記「メンバー起動」。`codex` が見つかった場合だけ）、クローン本体を cwd にする起動だけ `<実ルート>/.codex/worktrees`。`.codex` 自体は追加しない。拘束するリポジトリと作業フォルダ（実パス）は `[projects."<パス>"] trust_level = "untrusted"` で記録する（下記「リポジトリ側の `.codex` で広げられない」）。Codex が起動するコマンドへ `LD_*`・`DYLD_*`・`NODE_*`・`BASH_ENV`・`ENV`・`GIT_*`・`GH_*`・`GITHUB_*` の環境変数を渡さない設定（`shell_environment_policy.exclude`）も入る
    - `rules/vk-terminals-task.rules`: 承認なしで実行してよいもの。信頼済みランチャー 1 つ（`<専用フォルダ>/vk-task-ops`）の実行だけ
    - `vk-task-ops`: 信頼済みランチャー（0500 の `sh` スクリプト）。下記
    - `vk-task-ops.js`: 承認なしの Git / GitHub 操作の入口（`utils/codexTaskOps.js` の複製。0400）
+   - `psPath.js`: `ps` の場所を探す関数（`utils/psPath.js` の複製。0400）
    - `gitconfig`: Git の global 設定の代わりに使う、author 情報（`user.name` / `user.email`）だけの設定。利用者の global 設定から読み取った値のみで、外部コマンドを起動する設定は持たない
    - `gh/`: gh 専用の設定フォルダ（0700）。固定内容の `config.yml`（通信設定・ブラウザ・エディタ・alias を持たない）と、個人の `hosts.yml` から github.com のユーザー名とトークンだけを再生成した `hosts.yml`（0600。個人側に無い・読み取れる認証項目が無ければ作らない）だけが入る。個人の `~/.config/gh` は読み込まず、通信設定や他のホストは引き継がない
    - `AGENTS.md`: 入口の使い方の案内（Codex がこの入口を知るための固定文）
    - `auth.json`: 個人の `auth.json`（最終的な実体）へのシンボリックリンク（ログイン状態を引き継ぐためだけ。個人の設定ファイルは共有しない）。個人側に無ければ作らない
-   - `member/`: メンバー起動の子の Codex 用の `CODEX_HOME`（0700）。親と同じ作り方で、上の 8 つ（`member/` 自身を除く）が入る。親との違いは「`member` 操作を持たない」「承認を求めない（`approval_policy = "never"`）」の 2 点だけ。下記「メンバー起動」
+   - `member/`: メンバー起動の子の Codex 用の `CODEX_HOME`（0700）。親と同じ作り方で、上の 9 つ（`member/` 自身を除く）が入る。親との違いは「`member` 操作を持たない」「承認を求めない（`approval_policy = "never"`）」の 2 点だけ。下記「メンバー起動」
    - `member-runs/`: メンバー起動の実行の記録（終了コード・ログ）の置き場（0700。作った時点では空）。子の書き込み範囲に入れない
 4. `--ask-for-approval` と `--sandbox` は従来どおりコマンドライン引数で渡す。`sandboxMode` を省略してもポリシー付きなら `workspace-write` を明示する。
 

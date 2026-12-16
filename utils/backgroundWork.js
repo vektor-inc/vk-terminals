@@ -1,5 +1,7 @@
 'use strict';
 
+const { getPsPath } = require('./psPath');
+
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -20,7 +22,7 @@ async function listProcessCommands(pids, run = execFileAsync) {
   for (let offset = 0; offset < pids.length; offset += 128) {
     const batch = pids.slice(offset, offset + 128);
     try {
-      const { stdout } = await run('ps', ['-ww', '-p', batch.join(','), '-o', 'pid=,lstart=,args='], {
+      const { stdout } = await run(getPsPath(), ['-ww', '-p', batch.join(','), '-o', 'pid=,lstart=,args='], {
         encoding: 'utf8', timeout: 2000, maxBuffer: 4 * 1024 * 1024,
         killSignal: 'SIGKILL', env: { ...process.env, LC_ALL: 'C' },
       });

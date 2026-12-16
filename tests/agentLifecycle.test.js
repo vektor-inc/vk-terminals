@@ -580,9 +580,11 @@ test('completion marker spoofと取得期限切れはnullへ確定する', async
   const markerToken = prepared.setupCommand.match(/VKAgentLifecycle=([a-f0-9]+)/)[1];
   store.filterOutput('1', `${READY_MARKER_PREFIX}${markerToken}:ok${String.fromCharCode(7)}`);
   await store.activate('1', 1, token);
+  // 期限開始後の不在を一度確認し、期限後に現れたAIで監視が復活しないことを確かめる。
+  await timers[2]();
   timers[1]();
   processes = table(row(10, 1, 10, 20), row(20, 10, 20, 20));
-  await timers[2]();
+  await timers[3]();
   assert.equal(store.get('1', 1), null);
   assert.equal(store.filterOutput('1', `${MARKER_PREFIX}wrong${String.fromCharCode(7)}`), `${MARKER_PREFIX}wrong${String.fromCharCode(7)}`);
 });
@@ -615,6 +617,9 @@ test('group消失後にmarker未受信のまま後継取得期限が切れた場
 
   processes = table(row(10, 1, 10, 10));
   await runTimer(3);
+  assert.equal(store.get('1', 1), 'running');
+  // 後継待ちを始めた表の次に、不在を一度確認してから期限を発火する。
+  await runTimer(5);
   assert.equal(store.get('1', 1), 'running');
   await runTimer(4);
   assert.equal(store.get('1', 1), null);

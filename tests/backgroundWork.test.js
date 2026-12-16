@@ -100,7 +100,7 @@ test('fsmonitor を引数に含む別コマンドや run 以外は除外しな�
 test('追加 ps は候補だけを取得し、長い引数・欠落行・失敗を扱う', async () => {
   const { listProcessCommands } = require('../utils/backgroundWork');
   const commands = await listProcessCommands([20, 21], async (file, args, options) => {
-    assert.equal(file, 'ps');
+    assert.equal(file, require('../utils/psPath').getPsPath());
     assert.deepEqual(args, ['-ww', '-p', '20,21', '-o', 'pid=,lstart=,args=']);
     assert.equal(options.timeout, 2000);
     assert.equal(options.killSignal, 'SIGKILL');
@@ -231,7 +231,7 @@ test('起動設定は Stop を保持し、接続情報を非公開にして起�
   const a = prepareBackgroundWorkSettings(dir, { token: 'synthetic', termId: 'a' }, original, { nodeSearchDirs: [tools] });
   const b = prepareBackgroundWorkSettings(dir, { token: 'synthetic', termId: 'b' }, null, { nodeSearchDirs: [tools] });
   assert.equal(psCalls.length, 1);
-  assert.equal(psCalls[0][0], 'ps');
+  assert.equal(psCalls[0][0], require('../utils/psPath').getPsPath());
   assert.equal(psCalls[0][2].timeout, 2000);
   assert.equal(psCalls[0][2].killSignal, 'SIGKILL');
   for (const prepared of [a, b]) {

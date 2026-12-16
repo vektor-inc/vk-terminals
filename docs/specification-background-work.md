@@ -61,13 +61,25 @@ Claude Code 2.1.319、macOS、haiku、使い捨てディレクトリで確認し
 - Bash のバックグラウンド実行から多段シェルと sleep を起動した前回の試験で、子孫は Claude Code の配下に残った。Claude → zsh → sh → sh → sleep の親子関係と、Claude と別の PGID、tty なしを確認した。実際の Codex は呼び出していない。
 - 今回の試験は `claude -p` の短い実行。長時間常駐する実運用ペインのブラウザ操作と UI の実画面照合は別途行う。TeammateIdle は今回の終了判定には使用しない。
 
+## AI 本体の共有監視（#723）
+
+ライフサイクルの定期監視は全ペインで1本のタイマーと1回の `ps` の表を共有し、実行を重ねない。表の取得開始時に監視中だった記録・世代・prepare / activate / restore の回が一致するペインだけに適用する。prepare / activate / 定期確認の要求は、空いていれば即座に開始する。実行中に来た要求は、その終了後に始める次の1回の `ps` にまとめ、待っていた全員で結果・失敗を共有する。要求より前に始まった表は使わず、対象と世代は実際の開始時に確定する。待っていた要求がすべて取消済みなら実行しない。失敗後も次の要求を実行できる。対象が無いとき・close 後はタイマーも新しい `ps` も起動しない。失敗回数と判定異常による停止はペインごとに扱う。
+
+通常は確認完了から500ms後、activate 後5秒間・waitForEarlyExit 待機中・初回または後継の取得待ちの間・完了の合図から3秒間は100ms後に確認する。1ペインでも短い間隔が必要なら全体に適用し、予約済みの500ms待ちも短縮する。復元時の completionReceived だけでは短縮しない。pollIntervalMs を指定した呼び出しは全期間で指定値を使う。
+
+初回・後継の取得期限（既定750ms）は、期限開始後に始めた `ps` の結果をそのペインへ一度も適用していなければ、期限切れの印だけを付けて待つ。その間も100ms間隔を保ち、次の該当結果で AI・後継が見つかれば印と期限を消し、見つからなければ監視を止める。一度適用済みなら期限で止める。失敗は適用に数えず、連続20回で止める。完了の合図・停止・再 prepare / activate・restore・close で期限と印を消す。プロンプトフックの準備確認期限は、プロセス取得期限とは別に扱う。
+
+製品コードの `ps` の場所は共通の `getPsPath()` が `/bin/ps`、`/usr/bin/ps` の順に存在を確認し、どちらも無ければ `ps` を使う。探索結果はプロセス内で保持する。
+
+観測の制約: 通常の500msの確認間隔中に、未観測の別グループの子が生まれて親が先に終了すると、孤児化した子の由来を確認できない。100msなら親子関係を観測できた場合でも、完了後に running ではなく exited（孤児がシェルの子孫でもなくなった場合）または null になり得る。起動後・合図後の高頻度監視で窓を小さくするが、ポーリングのみでは完全には防げない。既に観測した PID と起動時刻の追跡、inspectLifecycle の判定は維持する。
+
 ## AI 本体の見張りを止める条件・止めない条件（#1136）
 
 AI 本体の見張り（`utils/agentLifecycle.js`）が止まると、`agentCommandState` が null になり、裏のコマンド・サブエージェントの検知がすべて無効になる。止まった見張りはペインの再起動またはアプリの再起動まで再開しないため、一時的な異常では止めない。
 
 止めない（追跡から外すだけで、AI 本体が生きている限り running を保つ）:
 
-- ps の失敗が連続 `PS_FAILURE_LIMIT` 回（20 回）に満たない間。失敗中は前回の状態を保ち、成功すると失敗回数を 0 に戻す。20 回は 100ms 間隔の確認でおよそ 2 秒（ps が 2 秒でタイムアウトする場合は最大 40 秒）にあたり、負荷や一時的な起動失敗では止まらず、取得できない状態が続くときだけ止まる値。
+- ps の失敗が連続 `PS_FAILURE_LIMIT` 回（20 回）に満たない間。失敗中は前回の状態を保ち、成功すると失敗回数を 0 に戻す。20 回は即時失敗なら通常およそ 10 秒・高頻度時およそ 2 秒（ps が 2 秒でタイムアウトする場合は待ち間隔込みでおよそ 42〜50 秒）にあたり、負荷や一時的な起動失敗では止まらず、取得できない状態が続くときだけ止まる値。
 - 子孫（AI 本体のグループ以外）の PID が再利用された（起動時刻が一致しない）とき。その PID だけを追跡から外す。
 - 子孫のプロセスグループ値が異常（0 以下・シェルと同じグループ）なとき。その PID だけを追跡から外す。
 - 子孫グループの追跡対象がすべて消え、同じグループ ID に別のプロセスだけが残ったとき。空になった子孫グループは通常の掃除で追跡から外れる（防御用に、同じ場面の最終確認でも止めずに外す）。
@@ -81,7 +93,7 @@ AI 本体の見張り（`utils/agentLifecycle.js`）が止まると、`agentComm
 - AI 本体が終了し、完了の合図を受けたとき（state は exited。vk-orchestrator は `agentCommandState` の exited で終了を判断する）。
 - 後継の取得待ちが時間切れになったとき。
 
-見張りを異常で止めたときは、`[vk-terminals] agent lifecycle watch stopped: pane <ID> reason=<理由>` を 1 行ログ（警告）に出す。AI 本体の正常な終了（`exited`）ではログを出さない。理由は ps-failed-consecutively / ai-process-start-time-mismatch / ai-process-group-invalid / ai-group-taken-by-unknown-process / unknown-descendants-after-completion / shell-gone-or-replaced / no-tracked-groups / acquisition-timeout-or-hook-failed。プロセスの中身やコマンド引数は出さない。
+見張りを異常で止めたときは、`[vk-terminals] agent lifecycle watch stopped: pane <ID> reason=<理由>` を 1 行ログ（警告）に出す。AI 本体の正常な終了（`exited`）ではログを出さない。理由は ps-failed-consecutively / ai-process-start-time-mismatch / ai-process-group-invalid / ai-group-taken-by-unknown-process / unknown-descendants-after-completion / shell-gone-or-replaced / no-tracked-groups / acquisition-timeout-or-hook-failed / inspection-failed。プロセスの中身やコマンド引数は出さない。
 
 ## 制約と採らなかった案
 

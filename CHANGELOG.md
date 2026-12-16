@@ -2,6 +2,8 @@
 
 - [ 機能追加 ] Codex の自動タスクから GitHub Actions の失敗ステップ名とログを取得する操作を追加（[#718](https://github.com/vektor-inc/vk-terminals/issues/718)）
 
+- [ 不具合修正 ] Tailscale の公開設定の確認が応答しないと、時間切れやアプリ終了後もコマンドの子プロセスが残る問題を修正（[#721](https://github.com/vektor-inc/vk-terminals/issues/721)）
+
 ## 1.115.2
 
 - [ 開発環境 ] 手元の Codex CLI が応答しないと、テスト（npm test）が止まったまま終わらない問題を修正（[#715](https://github.com/vektor-inc/vk-terminals/issues/715)）

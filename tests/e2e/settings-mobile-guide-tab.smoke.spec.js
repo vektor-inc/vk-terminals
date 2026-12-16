@@ -11,7 +11,7 @@ const { restoreInvoke, stubSlowSave } = require('./helpers/settings-descriptor')
 // 個々の文言だけでなく前後関係も固定する。
 // specs は { 名前: { selector?, text? } } で、両方指定なら AND 条件。
 async function contentBlockIndexes(win, panelSelector, specs) {
-  return await win.locator(`${panelSelector} .settings-content`).evaluate((root, specList) => {
+  return await win.locator(`${panelSelector} > .settings-content`).evaluate((root, specList) => {
     const blocks = Array.from(root.children);
     const result = {};
     for (const [name, spec] of Object.entries(specList)) {
@@ -170,7 +170,7 @@ test.describe.serial('設定パネルの説明タブ「モバイルから確認�
     // 指定値どおりでも実際の余白だけが広がって区切りが崩れるため。手順 4 の直前は
     // 状態表示のセクション、「うまく開けないときは」の直前はトークンパネルで、いずれも
     // 相殺が効かない並びになっている。
-    const gaps = await win.locator(`${PANEL_MOBILE} .settings-content`).evaluate((root) => {
+    const gaps = await win.locator(`${PANEL_MOBILE} > .settings-content`).evaluate((root) => {
       const result = {};
       for (const el of Array.from(root.children)) {
         if (!el.classList.contains('settings-content-heading')) continue;
@@ -255,18 +255,19 @@ test.describe.serial('設定パネルの説明タブ「モバイルから確認�
     // issue #313: 「保護されている」安心情報（info）と「0.0.0.0 は暗号化されない」
     // 警告（warning）を 2 ブロックに分けている（安心情報と警告を 1 つに同居させない）。
     // issue #396: 「通知を受け取る（方法 2 でお使いの場合）」節にも info トーンの
-    // callout が 2 件あるため、callout 総数は 4 件（info 3 + warning 1）になる。
+    // callout が 2 件あるため、本文直下の固定案内は 4 件（info 3 + warning 1）になる。
+    // URL の検出結果で増減するトークンパネル内の案内は数えない。
     // 「保護されています」の callout はテキストで絞って特定する（data-tone="info"
     // だけでは新設の2件も含めて複数ヒットしてしまうため）。
-    const callouts = win.locator(`${PANEL_MOBILE} .settings-content-callout`);
+    const callouts = win.locator(`${PANEL_MOBILE} > .settings-content > .settings-content-callout`);
     await expect(callouts).toHaveCount(4);
-    const infoCallout = win.locator(`${PANEL_MOBILE} .settings-content-callout[data-tone="info"]`, {
+    const infoCallout = win.locator(`${PANEL_MOBILE} > .settings-content > .settings-content-callout[data-tone="info"]`, {
       hasText: 'アクセストークンによる認証で保護されています',
     });
     await expect(infoCallout).toHaveAttribute('role', 'note');
     await expect(infoCallout.locator('.settings-content-callout-label')).toHaveText('補足');
     await expect(infoCallout).toContainText('アクセストークンによる認証で保護されています');
-    const warningCallout = win.locator(`${PANEL_MOBILE} .settings-content-callout[data-tone="warning"]`);
+    const warningCallout = win.locator(`${PANEL_MOBILE} > .settings-content > .settings-content-callout[data-tone="warning"]`);
     await expect(warningCallout).toHaveAttribute('role', 'note');
     await expect(warningCallout.locator('.settings-content-callout-label')).toHaveText('注意');
     await expect(warningCallout).toContainText('0.0.0.0');

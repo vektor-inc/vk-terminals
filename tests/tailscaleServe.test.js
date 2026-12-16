@@ -89,3 +89,94 @@ test('Funnel のホストを除外し、後続の serve ホストを探す', () 
   input.AllowFunnel['mac.tail1234.ts.net:443'] = false;
   assert.equal(parseTailscaleServeStatus(input, 13847), 'https://mac.tail1234.ts.net');
 });
+
+// 実コマンドを使わずに、出力上限と終了後の PID 保護を確かめる。
+test('実行器は出力を返し、完了後の中止で終了済み PID に送信しない', async () => {
+  const { runTailscaleCommand } = require('../utils/tailscaleServe');
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const controller = new AbortController();
+  const child = new EventEmitter();
+  Object.assign(child, { pid: 123, stdout: new PassThrough(), stderr: new PassThrough() });
+  const result = new Promise(resolve => runTailscaleCommand('tailscale', ['serve', 'status', '--json'], {
+    timeout: 3000, maxBuffer: 1024, signal: controller.signal,
+  }, (error, stdout) => resolve({ error, stdout }), {
+    spawnProcess: (_command, _args, options) => {
+      assert.equal(options.detached, true);
+      return child;
+    }, platform: 'darwin', kill: () => assert.fail('終了済み PID へ送らない'),
+  }));
+  child.stdout.write('公開設定');
+  child.emit('exit', 0);
+  child.emit('close', 0);
+  assert.deepEqual(await result, { error: null, stdout: '公開設定' });
+  controller.abort();
+});
+
+test('実行器は stdout と stderr の上限超過でグループを停止する', async () => {
+  const { runTailscaleCommand } = require('../utils/tailscaleServe');
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  for (const output of ['stdout', 'stderr']) {
+    const child = new EventEmitter();
+    Object.assign(child, { pid: 123, stdout: new PassThrough(), stderr: new PassThrough() });
+    const signals = [];
+    const result = new Promise(resolve => runTailscaleCommand('tailscale', [], {
+      timeout: 3000, maxBuffer: 4,
+    }, error => resolve(error), {
+      spawnProcess: () => child, platform: 'darwin', kill: (...args) => signals.push(args),
+    }));
+    child[output].write('12345');
+    assert.match((await result).message, /output too large/);
+    assert.deepEqual(signals, [[-123, 'SIGKILL']]);
+  }
+});
+
+test('Windows の中止はプロセス自身を終了し、POSIX グループへ送信しない', async () => {
+  const { runTailscaleCommand } = require('../utils/tailscaleServe');
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const controller = new AbortController();
+  const child = new EventEmitter();
+  let killed = 0;
+  Object.assign(child, { pid: 123, stdout: new PassThrough(), stderr: new PassThrough(), kill: signal => {
+    assert.equal(signal, 'SIGKILL');
+    killed++;
+  } });
+  const result = new Promise(resolve => runTailscaleCommand('tailscale', [], {
+    timeout: 3000, maxBuffer: 1024, signal: controller.signal,
+  }, error => resolve(error), {
+    spawnProcess: (_command, _args, options) => {
+      assert.equal(options.detached, false);
+      return child;
+    }, platform: 'win32', kill: () => assert.fail('グループには送らない'),
+  }));
+  controller.abort();
+  assert.match((await result).message, /aborted/);
+  assert.equal(killed, 1);
+});
+
+test('中止済みの検出器はコマンドを起動しない', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const detect = createTailscaleServeDetector({ signal: controller.signal, run: () => assert.fail('起動しない') });
+  assert.equal(await detect(13847), '');
+});
+
+test('exit 済みで close 待ちでも、終了済み PID のグループへ送信しない', async () => {
+  const { runTailscaleCommand } = require('../utils/tailscaleServe');
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const controller = new AbortController();
+  const child = new EventEmitter();
+  Object.assign(child, { pid: 123, stdout: new PassThrough(), stderr: new PassThrough() });
+  const result = new Promise(resolve => runTailscaleCommand('tailscale', [], {
+    timeout: 3000, maxBuffer: 1024, signal: controller.signal,
+  }, error => resolve(error), {
+    spawnProcess: () => child, platform: 'darwin', kill: () => assert.fail('終了済み PID へ送らない'),
+  }));
+  // 子が出力パイプを保持する場合も、exit を受け取った PID は再利用しない。
+  child.emit('exit', 0);
+  controller.abort();
+  assert.match((await result).message, /aborted/);
+});

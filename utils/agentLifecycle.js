@@ -270,22 +270,9 @@ function createAgentLifecycleStore(options = {}) {
   let processReadInFlight = false;
   let readSequence = 0;
   let readQueue = [];
-  // 実行中に来た要求は次の一回にまとめ、要求より前に始まった表は渡さない。
-  const drainReads = () => {
-    if (processReadInFlight || readQueue.length === 0) return;
-    const requests = readQueue;
-    readQueue = [];
-    const sequence = readSequence + 1;
-    const active = [];
-    for (const request of requests) {
-      try {
-        if (request.select(sequence)) active.push(request);
-        else request.resolve(null);
-      } catch (error) { request.reject(error); }
-    }
-    if (active.length === 0) return;
+  const startRead = (active) => {
     processReadInFlight = true;
-    readSequence = sequence;
+    readSequence += 1;
     let pending;
     try { pending = Promise.resolve(listProcesses()); } catch (error) { pending = Promise.reject(error); }
     const release = (failed, value) => {
@@ -296,11 +283,30 @@ function createAgentLifecycleStore(options = {}) {
       drainReads();
     };
     pending.then((value) => release(false, value), (error) => release(true, error));
+    return pending;
   };
-  const readProcesses = (select) => new Promise((resolve, reject) => {
-    readQueue.push({ select, resolve, reject });
-    drainReads();
-  });
+  // 実行中に来た要求は次の一回にまとめ、要求より前に始まった表は渡さない。
+  const drainReads = () => {
+    if (processReadInFlight || readQueue.length === 0) return;
+    const requests = readQueue;
+    readQueue = [];
+    const active = [];
+    for (const request of requests) {
+      try {
+        if (request.select(readSequence + 1)) active.push(request);
+        else request.resolve(null);
+      } catch (error) { request.reject(error); }
+    }
+    if (active.length > 0) startRead(active);
+  };
+  const readProcesses = (select) => {
+    if (!processReadInFlight) {
+      // 空いているときは取得のPromiseを直接返し、起動キャンセルの完了通知を遅らせない。
+      try { return select(readSequence + 1) ? startRead([]) : Promise.resolve(null); }
+      catch (error) { return Promise.reject(error); }
+    }
+    return new Promise((resolve, reject) => { readQueue.push({ select, resolve, reject }); });
+  };
   const watchedEntries = () => [...states].filter(([, entry]) => entry.activated && !entry.cancelled);
 
   const stop = (entry) => {

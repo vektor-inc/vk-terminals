@@ -91,3 +91,55 @@ test('renderer の開閉描画は bounds を毎回送り直す', () => {
   assert.equal(row.hidden, true);
   assert.equal(bounds, 2);
 });
+
+for (const query of ['猫', '']) {
+  test(`停止した裏タブも別ページへの遷移を通知する（検索語: ${query || '空欄'}）`, () => {
+    const sent = [];
+    const contents = { getURL: () => 'https://example.test/a', findInPage: () => 1, stopFindInPage() {} };
+    const find = createPageFind(() => contents, result => sent.push(result));
+    find.run({ query, serial: 1, forward: true });
+    // タブ切替・サイドバー非表示と同じ停止経路を通す。
+    find.stop();
+    assert.equal(find.isActive(), false);
+    find.navigation('https://example.test/a');
+    find.navigation('https://example.test/a#section');
+    assert.deepEqual(sent, []);
+    find.navigation('https://example.test/b');
+    find.navigation('https://example.test/c');
+    assert.deepEqual(sent, [{ closed: true }]);
+    find.run({ query, serial: 2, forward: true });
+    find.run({ stop: true, serial: 3 });
+    find.navigation('https://example.test/d');
+    assert.equal(sent.length, 1);
+  });
+}
+
+test('裏タブの遷移後に戻ると検索行は閉じ、他タブと検索語は保持する', () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../renderer/app.js'), 'utf8');
+  const states = new Map([['a', { open: true, query: '猫' }], ['b', { open: true, query: '犬' }]]);
+  let handler, closes = 0;
+  const context = vm.createContext({
+    VKIpc: { on: (_name, callback) => { handler = callback; } },
+    browserFindStates: states, internalBrowserDisplayedTabId: 'b',
+    closeBrowserFind: () => { closes++; },
+    browserFindState: () => states.get(context.internalBrowserDisplayedTabId),
+    browserFindRow: {}, browserFindInput: {}, browserFindCount: {}, browserFindButtons: [{}, {}],
+    syncInternalBrowserLayout() {},
+  });
+  vm.runInContext(source.match(/VKIpc.on\('internal-browser:find-result',[\s\S]*?\n\}\);/)[0], context);
+  handler({ tabId: 'a', closed: true });
+  assert.equal(states.get('a').open, false);
+  assert.equal(states.get('a').query, '猫');
+  assert.equal(states.get('b').open, true);
+  assert.equal(closes, 0);
+  // タブを戻したときの実際の描画を確認する。
+  context.internalBrowserDisplayedTabId = 'a';
+  vm.runInContext(source.match(/function renderBrowserFind\(\) \{[\s\S]*?\n\}/)[0] + '\nrenderBrowserFind();', context);
+  assert.equal(context.browserFindRow.hidden, true);
+  handler({ tabId: 'a', closed: true });
+  assert.equal(closes, 1);
+  handler({ tabId: 'removed', closed: true });
+  assert.equal(states.has('removed'), false);
+});

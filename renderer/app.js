@@ -1067,13 +1067,19 @@ document.addEventListener('keydown', event => {
   }
 }, true);
 VKIpc.on('internal-browser:find-result', result => {
+  // 非表示タブの遷移も保存状態へ反映し、再選択時の再検索を防ぐ。
+  if (result.closed) {
+    const state = browserFindStates.get(result.tabId);
+    if (state) state.open = false;
+    if (result.tabId === internalBrowserDisplayedTabId) closeBrowserFind(false);
+    return;
+  }
   if (result.tabId !== internalBrowserDisplayedTabId) return;
   if (result.shortcut) {
     if (result.shortcut === 'open') openBrowserFind(true);
     else if (browserFindState().open && browserFindState().query) runBrowserFind(result.shortcut === 'next');
     return;
   }
-  if (result.closed) { closeBrowserFind(false); return; }
   const state = browserFindState();
   if (!state.open || result.serial !== state.serial || !state.query) return;
   state.count = result.matches ? `${result.activeMatchOrdinal} / ${result.matches} 件` : '見つかりません';

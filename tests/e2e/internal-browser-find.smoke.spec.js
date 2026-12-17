@@ -49,8 +49,9 @@ test('ページ内検索の開閉・件数・移動・タブ保持', async () =>
     await expect(input).toBeVisible();
     await win.evaluate(() => VKIpc.invoke('internal-browser:open', 'https://find.test/c', undefined, internalBrowserDisplayedTabId));
     await expect(input).toBeHidden();
-    // ブラウザ外への入力は検索行を開かない。
-    await win.locator('#internal-browser-toggle').focus();
+    // 作業ペインの端末入力は検索行を開かない。
+    await win.evaluate(async () => { await addPane(null, { noClaude: true }); });
+    await win.locator('.xterm-helper-textarea').first().focus();
     await win.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f');
     await expect(input).toBeHidden();
   } finally { await closeApp(launched); }

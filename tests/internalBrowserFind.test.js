@@ -44,3 +44,50 @@ test('再読み込みと hash は保持し別ページで終了', () => {
   assert.deepEqual(sent, [{ closed: true }]);
   assert.equal(calls.at(-1), 'clearSelection');
 });
+
+test('renderer は IME の確定後だけ検索し、変換確定 Enter で移動しない', () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../renderer/app.js'), 'utf8');
+  const handlers = {};
+  const calls = [];
+  const context = vm.createContext({
+    browserFindComposing: false,
+    browserFindInput: { addEventListener: (name, handler) => { handlers[name] = handler; } },
+    updateBrowserFindQuery: () => calls.push('query'),
+    runBrowserFind: forward => calls.push(forward),
+    browserFindState: () => ({ query: '猫' }),
+  });
+  // 実際の登録コードを実行して、変換中・確定・通常 Enter の境界を確認する。
+  const composition = source.match(/browserFindInput.addEventListener\('compositionstart',[\s\S]*?(?=function updateBrowserFindQuery)/)[0];
+  const inputAndKeys = source.match(/browserFindInput.addEventListener\('input',[\s\S]*?(?=browserFindButtons\[0\])/)[0];
+  vm.runInContext(composition + inputAndKeys, context);
+  handlers.compositionstart();
+  handlers.input({ isComposing: true });
+  handlers.keydown({ key: 'Enter', keyCode: 229 });
+  assert.deepEqual(calls, []);
+  handlers.compositionend();
+  assert.deepEqual(calls, ['query']);
+  handlers.keydown({ key: 'Enter', keyCode: 229 });
+  assert.deepEqual(calls, ['query']);
+  handlers.keydown({ key: 'Enter', shiftKey: true, preventDefault() {} });
+  assert.deepEqual(calls, ['query', false]);
+});
+
+test('renderer の開閉描画は bounds を毎回送り直す', () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../renderer/app.js'), 'utf8');
+  const state = { open: true, query: '' };
+  const row = {}, input = {}, buttons = [{}, {}];
+  let bounds = 0;
+  const context = vm.createContext({ browserFindState: () => state, browserFindRow: row, browserFindInput: input, browserFindCount: {}, browserFindButtons: buttons, syncInternalBrowserLayout: () => bounds++ });
+  vm.runInContext(source.match(/function renderBrowserFind\(\) \{[\s\S]*?\n\}/)[0], context);
+  vm.runInContext('renderBrowserFind()', context);
+  assert.equal(row.hidden, false);
+  assert.equal(buttons[0].disabled, true);
+  state.open = false;
+  vm.runInContext('renderBrowserFind()', context);
+  assert.equal(row.hidden, true);
+  assert.equal(bounds, 2);
+});

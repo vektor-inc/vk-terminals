@@ -428,3 +428,59 @@ test('リンク以外では popup せず、リンクメニューから要求元�
   assert.equal(sent.at(-1).channel, 'internal-browser:tab-limit');
   assert.equal(sent.at(-1).payload.tabId, 1);
 });
+
+test('検索は切替・破棄・セッション終了で停止し、一時非表示では停止しない', async () => {
+  const { browser, views } = setup();
+  browser.setSessionOpen(true);
+  browser.navigate('https://example.com/find');
+  await flushBrowserLoads();
+  const contents = views[0].webContents;
+  const stopped = [];
+  contents.findInPage = () => 1;
+  contents.stopFindInPage = mode => stopped.push(mode);
+  const operation = { query: 'cat', serial: 1, forward: true };
+  assert.equal(browser.find(-1, operation), false);
+  assert.equal(browser.find(1, operation), true);
+  browser.setVisible(false);
+  assert.deepEqual(stopped, []);
+  const nextId = browser.newTab();
+  assert.deepEqual(stopped, ['clearSelection']);
+  assert.equal(browser.find(1, operation), false);
+  browser.selectTab(1);
+  browser.find(1, operation);
+  browser.setSessionOpen(false);
+  assert.equal(stopped.at(-1), 'clearSelection');
+  browser.closeTab(1);
+  assert.equal(contents.closed, true);
+  assert.equal(stopped.length, 3);
+  browser.closeTab(nextId);
+});
+
+
+test('同一文書の URL 更新と読み込み停止は再検索せず、文書の再読み込み完了は再検索する', async () => {
+  const { browser, views, sent } = setup();
+  browser.setSessionOpen(true);
+  browser.navigate('https://example.com/find');
+  await flushBrowserLoads();
+  const contents = views[0].webContents;
+  const searches = [];
+  contents.findInPage = (query, options) => { searches.push({ query, options }); return searches.length; };
+  browser.find(1, { query: 'cat', serial: 1, forward: true });
+  browser.find(1, { query: 'cat', serial: 2, forward: true });
+  // hash と History API が通知する同一文書の遷移を通す。
+  for (const url of ['https://example.com/find#section', 'https://example.com/replaced', 'https://example.com/pushed']) {
+    contents.commitInPage(url);
+    contents.emit('did-stop-loading');
+    assert.equal(searches.length, 2);
+    contents.emit('found-in-page', {}, { requestId: 2, matches: 3, activeMatchOrdinal: 2, finalUpdate: true });
+    const result = sent.filter(entry => entry.channel === 'internal-browser:find-result').at(-1).payload;
+    assert.equal(result.activeMatchOrdinal, 2);
+    assert.equal(result.matches, 3);
+    assert.equal(result.closed, undefined);
+  }
+  // 再読み込みでは同じ URL で文書の読み込みが完了する。
+  contents.emit('did-navigate', {}, contents.getURL());
+  contents.emit('did-finish-load');
+  assert.equal(searches.length, 3);
+  assert.equal(searches.at(-1).options.findNext, true);
+});

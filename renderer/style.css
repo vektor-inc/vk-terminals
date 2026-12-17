@@ -4539,7 +4539,8 @@ body.pane-dragging * {
 .internal-browser-tab-new { flex: 0 0 26px; width: 26px; height: 28px; margin-left: 4px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #e6edf3; cursor: pointer; }
 .internal-browser-tab-new:hover { background: #21262d; }
 .internal-browser-tab-new:disabled { color: #6e7681; background: transparent; cursor: default; }
-.internal-browser-toolbar .internal-browser-url::placeholder { color: #8b949e; }
+.internal-browser-toolbar .internal-browser-url::placeholder,
+.internal-browser-find-field input::placeholder { color: #8b949e; }
 .internal-browser-toolbar .internal-browser-url[aria-invalid="true"] { border-color: #f85149; }
 .internal-browser-external-target { margin: 6px 8px 4px; color: #c9d1d9; font-size: 12px; line-height: 1.6; line-break: strict; overflow-wrap: anywhere; }
 .internal-browser-external-target[hidden] { display: none; }
@@ -4720,4 +4721,23 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   ::view-transition-new(*) {
     animation: none;
   }
+}
+
+.internal-browser-find { display: flex; align-items: center; flex: 0 0 40px; box-sizing: border-box; height: 40px; padding: 6px 7px; color: #8b949e; gap: 2px; border-bottom: 1px solid #30363d; }
+.internal-browser-find[hidden] { display: none; }
+.internal-browser-find-field { display: flex; flex: 1; min-width: 100px; height: 28px; box-sizing: border-box; margin-left: 4px; margin-right: 12px; background: #161b22; border: 1px solid #6e7681; border-radius: 5px; align-items: center; }
+/* 入力単体の枠が件数に重ならないよう、件数を含む外箱でフォーカスを示す。 */
+.internal-browser-find-field:focus-within { outline: var(--vktm--outline--focus-ring); outline-offset: var(--vktm--outline-offset--focus-ring); }
+.internal-browser-find-field input { outline: none; width: 100%; min-width: 0; flex: 1; background: transparent; border: 0; color: #e6edf3; font-size: 12px; padding: 0 7px; }
+.internal-browser-find-field span { flex: none; padding-right: 7px; white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
+.internal-browser-find button { flex: 0 0 26px; width: 26px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #e6edf3; cursor: pointer; }
+.internal-browser-find button:hover { background: #21262d; }
+.internal-browser-find button:disabled { color: #6e7681; cursor: default; }
+.internal-browser-find button:last-of-type { margin-left: 6px; }
+.internal-browser-find-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+@container internal-browser (width < 320px) {
+  /* 操作列と検索行の閉じるアイコンが縦に揃うよう、両方を同じ幅に縮める。 */
+  .internal-browser-find { padding-inline: 3px; }
+  .internal-browser-find button { flex-basis: 24px; width: 24px; padding-inline: 1px; }
 }

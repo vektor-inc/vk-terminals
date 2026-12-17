@@ -73,6 +73,7 @@ const INVOKE_CHANNELS = new Set([
   // （無いときに呼ぶと reject される）。
   'setup:check',
   'setup:initial-pane',
+  'internal-browser:find',
   'internal-browser:open',
   'internal-browser:action',
   'internal-browser:external',
@@ -126,6 +127,7 @@ const ON_CHANNELS = new Set([
   // 入れ替わったことを renderer の terminals[paneId].engine へ反映するための通知。
   'terminal:engine-changed',
   'terminal:background-work',
+  'internal-browser:find-result',
   'internal-browser:state',
   'internal-browser:download',
   'internal-browser:tabs',

@@ -1,5 +1,7 @@
 # Changelog
 
+## 1.117.0
+
 - [ 機能追加 ] アプリ内ブラウザでページ内のキーワード検索と一致箇所の前後移動に対応（[#726](https://github.com/vektor-inc/vk-terminals/issues/726)）
 
 ## 1.116.1

@@ -128,7 +128,10 @@ function createBrowserTab(id, host) {
       const contents = view.webContents;
       contents.on('found-in-page', (_event, result) => pageFind.result(contents, result));
       contents.on('did-navigate', (_event, url) => pageFind.navigation(url));
-      contents.on('did-navigate-in-page', () => pageFind.restart());
+      // 同一文書の URL を覚え、再読み込みを別ページへの遷移と誤認しない。
+      contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
+        if (isMainFrame) pageFind.navigation(url, true);
+      });
       // この専用ビューの CDP 接続は遷移追跡だけに使う。
       contents.debugger?.on('message', (_event, method, params) => {
         const load = activeLoad;
@@ -276,8 +279,9 @@ function createBrowserTab(id, host) {
         updateFavicon('');
       });
       contents.on('did-start-loading', () => publish());
+      // hash 移動でも読み込み停止が届くため、文書の読み込み完了時だけ再検索する。
+      contents.on('did-finish-load', () => pageFind.restart());
       contents.on('did-stop-loading', () => {
-        pageFind.restart();
         publish();
         const load = activeLoad;
         const url = contents.getURL();
@@ -820,10 +824,10 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   const host = {
     win, WebContentsView, dialog, helpDocumentPath, shell, Menu, clipboard,
     nextOperationId: () => ++navigationOperationId,
-    // 画面はタブの一覧の通知で表示するタブを切り替えるため、一覧を状態より先に送る。
     sendFind(tab, payload) {
       if (!destroyed && !win.isDestroyed()) win.webContents.send('internal-browser:find-result', { ...payload, tabId: tab.id });
     },
+    // 画面はタブの一覧の通知で表示するタブを切り替えるため、一覧を状態より先に送る。
     sendState(tab, state) {
       sendTabs();
       if (!win.isDestroyed()) win.webContents.send('internal-browser:state', { ...state, tabId: tab.id, active: tab === activeTab });

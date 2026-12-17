@@ -24,6 +24,38 @@ test('ページ内検索の開閉・件数・移動・タブ保持', async () =>
     await expect(win.locator('.internal-browser-find-field span')).toHaveText('1 / 3 件');
     await input.press('Enter');
     await expect(win.locator('.internal-browser-find-field span')).toHaveText('2 / 3 件');
+    // 同一文書の URL 更新後も Electron の検索位置と表示件数を揃える。
+    for (const script of ["location.hash = 'section'", "history.replaceState({}, '', '/replaced')", "history.pushState({}, '', '/pushed')"]) {
+      await app.evaluate(async ({ webContents }, script) => {
+        const page = webContents.getAllWebContents().find(contents => contents.getURL().startsWith('https://find.test/'));
+        await page.executeJavaScript(script);
+        // URL 更新に続くイベント処理まで待ち、遅延した再検索も検出する。
+        await page.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+      }, script);
+      await expect(input).toBeVisible();
+      await expect(win.locator('.internal-browser-find-field span')).toHaveText('2 / 3 件');
+      await input.press('Enter');
+      await expect(win.locator('.internal-browser-find-field span')).toHaveText('3 / 3 件');
+      await input.press('Shift+Enter');
+      await expect(win.locator('.internal-browser-find-field span')).toHaveText('2 / 3 件');
+    }
+    // 再読み込み後の文書でも検索結果が更新されることを確認する。
+    await app.evaluate(async ({ webContents }) => {
+      const page = webContents.getAllWebContents().find(contents => contents.getURL().startsWith('https://find.test/'));
+      globalThis.findReloadResults = [];
+      page.on('found-in-page', (_event, result) => { if (result.finalUpdate) globalThis.findReloadResults.push(result); });
+      await new Promise(resolve => { page.once('did-finish-load', resolve); page.reload(); });
+    });
+    await expect.poll(() => app.evaluate(() => globalThis.findReloadResults.length)).toBeGreaterThan(0);
+    const reloaded = await app.evaluate(() => globalThis.findReloadResults.at(-1));
+    expect(reloaded.matches).toBe(3);
+    await expect(input).toBeVisible();
+    await expect(win.locator('.internal-browser-find-field span')).toHaveText(`${reloaded.activeMatchOrdinal} / 3 件`);
+    await input.fill('');
+    await input.fill('apple');
+    await expect(win.locator('.internal-browser-find-field span')).toHaveText('1 / 3 件');
+    await input.press('Enter');
+    await expect(win.locator('.internal-browser-find-field span')).toHaveText('2 / 3 件');
     await input.press('Shift+Enter');
     await expect(win.locator('.internal-browser-find-field span')).toHaveText('1 / 3 件');
     await input.fill('missing');
@@ -41,7 +73,7 @@ test('ページ内検索の開閉・件数・移動・タブ保持', async () =>
     // WebContentsView で押したショートカットも、ページ独自の検索より優先される。
     await win.evaluate(() => closeBrowserFind(false));
     await app.evaluate(({ webContents }) => {
-      const page = webContents.getAllWebContents().find(contents => contents.getURL() === 'https://find.test/a');
+      const page = webContents.getAllWebContents().find(contents => contents.getURL().startsWith('https://find.test/'));
       page.focus();
       page.sendInputEvent({ type: 'keyDown', keyCode: 'F', modifiers: [process.platform === 'darwin' ? 'meta' : 'control'] });
       page.sendInputEvent({ type: 'keyUp', keyCode: 'F', modifiers: [process.platform === 'darwin' ? 'meta' : 'control'] });

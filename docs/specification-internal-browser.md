@@ -205,7 +205,7 @@ GitHub のログイン（github.com/login からのフォーム送信と、ロ�
 - macOS は ⌘ + G / ⌘ + Shift + G、Windows / Linux は F3 / Shift + F3 で次 / 前へ。検索行が開いていてページかサイドバーにフォーカスがある場合に限る。
 - ページの before-input-event でアプリ側の検索ショートカットを優先して preventDefault し renderer に通知する。macOS は Meta のみ、Windows / Linux は Control のみ。⌘ + F では Shift・Alt・余分な修飾キーを除外し、Control + Command + F と区別する。押し続けによる再通知はしない。
 - タブごとに開閉と入力を保持。切り替え前に検索を止め、戻ったら同じ語で再検索し件数を更新する。タブ破棄前にも止める。
-- 別ページへ遷移すると検索行を閉じ、語は保持。再読み込みと # 移動は開いたまま再検索する。
+- 別ページへ遷移すると検索行を閉じ、語は保持。再読み込みは開いたまま再検索する。# 移動・history.replaceState / pushState による同一文書内の URL 更新では再検索せず、検索行と現在の一致位置を保持する。
 - 閉じると stopFindInPage('keepSelection')。activateSelection はリンクを作動させるため使わない。フォーカスは起動元のページまたはサイドバーの部品へ返し、部品が消えた・無効ならページへ返す。
 - サイドバー終了は setSessionOpen(false) に結び付けて検索を終了する。幅ドラッグ等の一時的な setVisible(false) では終了しない。モーダル中はページとともに隠れ、復帰後は件数を保つ。
 - 行は role="search"、aria-label「ページ内検索」。視覚的件数は aria-hidden とし、別の role="status" / aria-live="polite" 領域で「7 件中 3 件目」「見つかりません」を読む。found-in-page の finalUpdate だけを採用し、最後の入力から 500ms 待って通知する。

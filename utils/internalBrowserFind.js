@@ -50,9 +50,9 @@ function createPageFind(getContents, send) {
     run, stop,
     isActive() { return opened; },
     restart() { if (operation && query) run({ ...operation, restart: true }); },
-    navigation(nextUrl) {
+    navigation(nextUrl, sameDocument = false) {
       const previous = url.split('#')[0];
-      if (findRowOpen && previous && previous !== nextUrl.split('#')[0]) {
+      if (!sameDocument && findRowOpen && previous && previous !== nextUrl.split('#')[0]) {
         findRowOpen = false;
         stop();
         send({ closed: true });

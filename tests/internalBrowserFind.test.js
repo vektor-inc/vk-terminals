@@ -38,7 +38,10 @@ test('再読み込みと hash は保持し別ページで終了', () => {
   const contents = { getURL: () => 'https://example.test/a', findInPage: (_q, options) => { calls.push(options); return calls.length; }, stopFindInPage: mode => calls.push(mode) };
   const find = createPageFind(() => contents, result => sent.push(result));
   find.run({ query: '猫', serial: 1, forward: true });
-  find.navigation('https://example.test/a#b'); find.restart();
+  find.navigation('https://example.test/a#b');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sent, []);
+  find.restart();
   assert.equal(calls.length, 2);
   find.navigation('https://example.test/b');
   assert.deepEqual(sent, [{ closed: true }]);

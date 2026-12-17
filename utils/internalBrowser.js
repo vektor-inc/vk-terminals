@@ -11,6 +11,8 @@ const { MAX_TABS, toTabMatchKey, pickTabAfterClose, shouldForegroundOpenedTab } 
 const { pickFaviconUrl, fetchFaviconDataUrl, isAllowedFaviconTarget } = require('./internalBrowserFavicon');
 const { isCloseShortcut } = require('./windowLifecycle');
 
+const { findShortcut, createPageFind } = require('./internalBrowserFind');
+
 const isSameDocumentUrl = (left, right) => {
   try {
     const a = new URL(left);
@@ -46,6 +48,7 @@ const isSameDocumentUrl = (left, right) => {
 function createBrowserTab(id, host) {
   const { win, WebContentsView, dialog, helpDocumentPath = null } = host;
   let view = null;
+  const pageFind = createPageFind(() => view?.webContents, payload => host.sendFind(tab, payload));
   let currentUrl = '';
   let pendingUrl = '';
   let failedUrl = '';
@@ -123,6 +126,10 @@ function createBrowserTab(id, host) {
         webSecurity: true, allowRunningInsecureContent: false,
       } });
       const contents = view.webContents;
+      contents.on('found-in-page', (_event, result) => pageFind.result(contents, result));
+      contents.on('did-navigate', (_event, url) => pageFind.navigation(url));
+      contents.on('did-stop-loading', () => pageFind.restart());
+      contents.on('did-navigate-in-page', () => pageFind.restart());
       // この専用ビューの CDP 接続は遷移追跡だけに使う。
       contents.debugger?.on('message', (_event, method, params) => {
         const load = activeLoad;
@@ -246,6 +253,12 @@ function createBrowserTab(id, host) {
       // ページで押した ⌘ + W は、ウィンドウを閉じずにこのタブを閉じる（issue #649）。
       // メニューのアクセラレータより先に届くこの段階で止めるため、組み込み元のメニューに ⌘ + W があっても閉じない。
       contents.on('before-input-event', (event, input) => {
+        const shortcut = findShortcut(input, process.platform);
+        if (shortcut && (shortcut === 'open' || pageFind.isActive())) {
+          event.preventDefault();
+          if (!input.isAutoRepeat) host.sendFind(tab, { shortcut });
+          return;
+        }
         if (!isCloseShortcut(input)) return;
         event.preventDefault();
         if (!input.isAutoRepeat) host.requestCloseShortcut(tab);
@@ -695,6 +708,7 @@ function createBrowserTab(id, host) {
   }
 
   function destroy() {
+    pageFind.stop();
     faviconSourceUrl = '';
     activeLoad?.cancelHelp?.();
     activeLoad = null;
@@ -707,7 +721,7 @@ function createBrowserTab(id, host) {
 
   const tab = {
     id,
-    navigate, openHelp, action, destroy, publish,
+    navigate, openHelp, action, destroy, publish, pageFind,
     externalUrl(source) {
       if (source !== 'current' && source !== 'failed') return null;
       const url = source === 'failed' ? failedUrl : currentUrl;
@@ -807,6 +821,9 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     win, WebContentsView, dialog, helpDocumentPath, shell, Menu, clipboard,
     nextOperationId: () => ++navigationOperationId,
     // 画面はタブの一覧の通知で表示するタブを切り替えるため、一覧を状態より先に送る。
+    sendFind(tab, payload) {
+      if (!destroyed && !win.isDestroyed()) win.webContents.send('internal-browser:find-result', { ...payload, tabId: tab.id });
+    },
     sendState(tab, state) {
       sendTabs();
       if (!win.isDestroyed()) win.webContents.send('internal-browser:state', { ...state, tabId: tab.id, active: tab === activeTab });
@@ -1002,6 +1019,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     const tab = resolveTab(tabId);
     if (!tab) return false;
     if (tab === activeTab) return true;
+    activeTab?.pageFind.stop();
     activeTab = tab;
     syncBounds();
     sendTabs();
@@ -1152,6 +1170,12 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       if (id !== null) sendTabs();
       return id;
     },
+    find(tabId, operation) {
+      const tab = resolveTab(tabId);
+      if (!tab || tab !== activeTab || tab.isEmpty()) return false;
+      if (operation?.focus === true) { tab.getView()?.webContents.focus(); return true; }
+      return tab.pageFind.run(operation);
+    },
     selectTab,
     newTab,
     closeTab,
@@ -1177,6 +1201,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
       sessionOpen = value;
       sessionGeneration++;
       if (!value) {
+        for (const tab of tabs.values()) tab.pageFind.stop();
         cancelActiveDownloads();
         automaticDownloadUsed = false;
         additionalDownloadsRejected = false;

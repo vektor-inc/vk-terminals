@@ -4721,3 +4721,14 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
     animation: none;
   }
 }
+
+.internal-browser-find { display: flex; align-items: center; flex: 0 0 40px; box-sizing: border-box; height: 40px; padding: 6px 7px; color: #8b949e; gap: 2px; border-bottom: 1px solid #30363d; }
+.internal-browser-find[hidden] { display: none; }
+.internal-browser-find-field { display: flex; flex: 1; min-width: 100px; height: 28px; box-sizing: border-box; margin-left: 4px; margin-right: 4px; background: #161b22; border: 1px solid #6e7681; border-radius: 5px; align-items: center; }
+.internal-browser-find-field input { width: 100%; min-width: 0; flex: 1; background: transparent; border: 0; color: #e6edf3; font-size: 12px; padding: 0 7px; }
+.internal-browser-find-field span { flex: none; padding-right: 7px; white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
+.internal-browser-find button { flex: 0 0 26px; width: 26px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #e6edf3; cursor: pointer; }
+.internal-browser-find button:hover { background: #21262d; }
+.internal-browser-find button:disabled { color: #6e7681; cursor: default; }
+.internal-browser-find button:last-of-type { margin-left: 6px; }
+.internal-browser-find-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

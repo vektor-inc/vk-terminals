@@ -191,3 +191,27 @@ GitHub のログイン（github.com/login からのフォーム送信と、ロ�
 新しいタブは、右クリックしたタブのすぐ右に開いて前面に出す。URL の制限は `target="_blank"` と同じとし、最大10個では既存の上限案内を表示する。普通のリンクの ⌘（Windows/Linux は Ctrl）+クリックは、元のタブのすぐ右・後ろに開く。
 
 「既定のブラウザで開く」は HTTP(S) の URL だけを OS に渡し、それ以外では項目を無効にする。「リンクのアドレスをコピー」はリンク先 URL をクリップボードに書き込み、通知は出さない。
+
+
+## ページ内検索（issue #726）
+
+- macOS は ⌘ + F、Windows / Linux は Ctrl + F で表示中タブの検索行を開く。ページまたはブラウザのサイドバーにフォーカスがある場合だけ受け、作業ペイン（xterm）のキーは奪わない。空の新規タブでは開かない。
+- 操作列直下に高さ 40px の行を追加する。広く表示・最小幅 280px でも同位置とし、入力領域は 100px 以上を確保する。開閉時は syncInternalBrowserLayout / internal-browser:bounds で WebContentsView の位置とサイズを送り直す。
+- 左から虫めがね（aria-hidden、#8b949e）、入力領域、前へ、次へ、閉じる ×。入力領域は URL 欄に合わせ高さ 28px・背景 #161b22・枠 #6e7681・文字 12px。枠内右端の件数は「3 / 7 件」、#8b949e、tabular-nums。入力領域から前へは 6px、前後ボタン間 2px、閉じる前 8px。ボタンは 26 × 28px。前後は lucide chevron-up / chevron-down。
+- 入力の placeholder / aria-label は「ページ内を検索」。0 件は「見つかりません」（nowrap、通常の色と枠）。空欄は件数を隠し、前後を無効にする。
+- 前へは aria-label「前の一致へ移動」・title「前へ（Shift + Enter）」、次へは「次の一致へ移動」・「次へ（Enter）」、閉じるは「ページ内検索を閉じる」・「検索を閉じる（Esc）」。操作列には検索ボタンを追加しない。大文字小文字などのオプションは設けない。
+- インクリメンタル検索とし、日本語変換中（isComposing / keyCode 229）は検索せず compositionend 後に検索する。空欄で stopFindInPage('clearSelection')。Enter / Shift + Enter で次 / 前（循環）へ進むが、変換確定 Enter では移動しない。
+- 検索行内の Esc は escapeLayers に登録して先に受け、閉じる。ページにフォーカスがある場合の Esc はページに渡す。再度 ⌘ + F を押すと閉じずに入力へフォーカスし全選択。閉じた状態から開くとそのタブの前の語を全選択して再検索する。
+- macOS は ⌘ + G / ⌘ + Shift + G、Windows / Linux は F3 / Shift + F3 で次 / 前へ。検索行が開いていてページかサイドバーにフォーカスがある場合に限る。
+- ページの before-input-event でアプリ側の検索ショートカットを優先して preventDefault し renderer に通知する。macOS は Meta のみ、Windows / Linux は Control のみ。⌘ + F では Shift・Alt・余分な修飾キーを除外し、Control + Command + F と区別する。押し続けによる再通知はしない。
+- タブごとに開閉と入力を保持。切り替え前に検索を止め、戻ったら同じ語で再検索し件数を更新する。タブ破棄前にも止める。
+- 別ページへ遷移すると検索行を閉じ、語は保持。再読み込みと # 移動は開いたまま再検索する。
+- 閉じると stopFindInPage('keepSelection')。activateSelection はリンクを作動させるため使わない。フォーカスは起動元のページまたはサイドバーの部品へ返し、部品が消えた・無効ならページへ返す。
+- サイドバー終了は setSessionOpen(false) に結び付けて検索を終了する。幅ドラッグ等の一時的な setVisible(false) では終了しない。モーダル中はページとともに隠れ、復帰後は件数を保つ。
+- 行は role="search"、aria-label「ページ内検索」。視覚的件数は aria-hidden とし、別の role="status" / aria-live="polite" 領域で「7 件中 3 件目」「見つかりません」を読む。found-in-page の finalUpdate だけを採用し、最後の入力から 500ms 待って通知する。
+- DOM は renderer、findInPage / stopFindInPage は main。Electron 44.9.1 では新しい語は findNext: true、同じ語の前後移動は findNext: false と forward を指定する。main は発行元 WebContents と最新 requestId、renderer はタブ ID と操作通し番号を照合して古い結果を捨てる。
+
+### ページ内検索の IPC
+
+- `internal-browser:find`（invoke）: タブ ID と `{ query, serial, forward, restart }` を渡す。`{ stop: true, serial }` は終了、`{ focus: true }` はページへフォーカス。isInternalBrowserSender で送信元、utils/internalBrowser.js でタブ番号を検証する。
+- `internal-browser:find-result`（main → renderer）: タブ ID と操作番号・件数・選択位置・finalUpdate、またはショートカット・遷移による終了を通知。両チャンネルを preload.js の許可リストに登録する。

@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] アプリ内ブラウザでページ内のキーワード検索と一致箇所の前後移動に対応（[#726](https://github.com/vektor-inc/vk-terminals/issues/726)）
+
 ## 1.116.1
 
 - [ 開発環境 ] サイドバー使用量の取得とテスト描画の競合で、閉状態のはみ出しを確認する E2E テストが不安定になる問題を修正（[#720](https://github.com/vektor-inc/vk-terminals/issues/720)）

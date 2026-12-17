@@ -5686,3 +5686,8 @@ function startHttpApi() {
 
   listen(apiHost);
 }
+
+ipcMain.handle('internal-browser:find', (event, tabId, operation) => {
+  if (!isInternalBrowserSender(event)) return false;
+  return internalBrowser?.find(tabId, operation) ?? false;
+});

@@ -428,3 +428,30 @@ test('リンク以外では popup せず、リンクメニューから要求元�
   assert.equal(sent.at(-1).channel, 'internal-browser:tab-limit');
   assert.equal(sent.at(-1).payload.tabId, 1);
 });
+
+test('検索は切替・破棄・セッション終了で停止し、一時非表示では停止しない', async () => {
+  const { browser, views } = setup();
+  browser.setSessionOpen(true);
+  browser.navigate('https://example.com/find');
+  await flushBrowserLoads();
+  const contents = views[0].webContents;
+  const stopped = [];
+  contents.findInPage = () => 1;
+  contents.stopFindInPage = mode => stopped.push(mode);
+  const operation = { query: 'cat', serial: 1, forward: true };
+  assert.equal(browser.find(-1, operation), false);
+  assert.equal(browser.find(1, operation), true);
+  browser.setVisible(false);
+  assert.deepEqual(stopped, []);
+  const nextId = browser.newTab();
+  assert.deepEqual(stopped, ['clearSelection']);
+  assert.equal(browser.find(1, operation), false);
+  browser.selectTab(1);
+  browser.find(1, operation);
+  browser.setSessionOpen(false);
+  assert.equal(stopped.at(-1), 'clearSelection');
+  browser.closeTab(1);
+  assert.equal(contents.closed, true);
+  assert.equal(stopped.length, 3);
+  browser.closeTab(nextId);
+});

@@ -20,9 +20,11 @@ function createPageFind(getContents, send) {
   let operation = null;
   let query = '';
   let url = '';
+  let opened = false;
   function stop(mode = 'clearSelection') {
     requestId = null;
     operation = null;
+    opened = false;
     const contents = getContents();
     if (contents && !contents.isDestroyed?.()) contents.stopFindInPage?.(mode);
   }
@@ -36,17 +38,18 @@ function createPageFind(getContents, send) {
     requestId = null;
     operation = next;
     url = contents.getURL();
-    if (!query) { stop(); return true; }
+    opened = true;
+    if (!query) { stop(); opened = true; return true; }
     requestId = contents.findInPage(query, { findNext: fresh, forward: next.forward });
     return true;
   }
   return {
     run, stop,
-    isActive() { return operation !== null; },
+    isActive() { return opened; },
     restart() { if (operation && query) run({ ...operation, restart: true }); },
     navigation(nextUrl) {
       const previous = url.split('#')[0];
-      if (previous && previous !== nextUrl.split('#')[0]) { stop(); send({ closed: true }); }
+      if (opened && previous && previous !== nextUrl.split('#')[0]) { stop(); send({ closed: true }); }
       url = nextUrl;
     },
     result(source, result) {

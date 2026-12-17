@@ -128,7 +128,6 @@ function createBrowserTab(id, host) {
       const contents = view.webContents;
       contents.on('found-in-page', (_event, result) => pageFind.result(contents, result));
       contents.on('did-navigate', (_event, url) => pageFind.navigation(url));
-      contents.on('did-stop-loading', () => pageFind.restart());
       contents.on('did-navigate-in-page', () => pageFind.restart());
       // この専用ビューの CDP 接続は遷移追跡だけに使う。
       contents.debugger?.on('message', (_event, method, params) => {
@@ -278,6 +277,7 @@ function createBrowserTab(id, host) {
       });
       contents.on('did-start-loading', () => publish());
       contents.on('did-stop-loading', () => {
+        pageFind.restart();
         publish();
         const load = activeLoad;
         const url = contents.getURL();

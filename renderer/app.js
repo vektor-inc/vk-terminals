@@ -976,6 +976,118 @@ VKIpc.on('internal-browser:state', state => {
   }
   syncInternalBrowserLayout();
 });
+// ページ内検索の入力・開閉はタブ単位で覚え、検索結果は操作番号で照合する。
+const browserFindStates = new Map();
+let browserFindSerial = 0;
+let browserFindComposing = false;
+let browserFindTimer;
+let browserFindEscape;
+const browserFindRow = document.createElement('div');
+browserFindRow.className = 'internal-browser-find';
+browserFindRow.hidden = true;
+browserFindRow.setAttribute('role', 'search');
+browserFindRow.setAttribute('aria-label', 'ページ内検索');
+browserFindRow.innerHTML = `<svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#search"></use></svg><div class="internal-browser-find-field"><input aria-label="ページ内を検索" placeholder="ページ内を検索" autocomplete="off"><span aria-hidden="true"></span></div><button type="button" aria-label="前の一致へ移動" title="前へ（Shift + Enter）"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#chevron-up"></use></svg></button><button type="button" aria-label="次の一致へ移動" title="次へ（Enter）"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#chevron-down"></use></svg></button><button type="button" aria-label="ページ内検索を閉じる" title="検索を閉じる（Esc）"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#x"></use></svg></button><span class="internal-browser-find-status" role="status" aria-live="polite"></span>`;
+internalBrowserSidebar.querySelector('.internal-browser-toolbar').after(browserFindRow);
+const browserFindInput = browserFindRow.querySelector('input');
+const browserFindCount = browserFindRow.querySelector('.internal-browser-find-field span');
+const browserFindButtons = browserFindRow.querySelectorAll('button');
+function browserFindState() {
+  const id = internalBrowserDisplayedTabId;
+  if (!browserFindStates.has(id)) browserFindStates.set(id, { open: false, query: '', serial: 0, origin: null });
+  return browserFindStates.get(id);
+}
+function renderBrowserFind() {
+  const state = browserFindState();
+  browserFindRow.hidden = !state.open;
+  browserFindInput.value = state.query;
+  browserFindCount.textContent = state.query ? (state.count || '') : '';
+  browserFindButtons[0].disabled = browserFindButtons[1].disabled = !state.query;
+  syncInternalBrowserLayout();
+}
+function runBrowserFind(forward = true, restart = false) {
+  const state = browserFindState();
+  clearTimeout(browserFindTimer);
+  browserFindRow.querySelector('[role="status"]').textContent = '';
+  state.serial = ++browserFindSerial;
+  state.changedAt = Date.now();
+  VKIpc.invoke('internal-browser:find', internalBrowserDisplayedTabId, { query: state.query, serial: state.serial, forward, restart }).catch(error => console.error('ページ内検索の IPC に失敗しました', error));
+}
+function closeBrowserFind(restore = true) {
+  const state = browserFindState();
+  state.open = false;
+  state.serial = ++browserFindSerial;
+  clearTimeout(browserFindTimer);
+  browserFindEscape?.(); browserFindEscape = null;
+  VKIpc.invoke('internal-browser:find', internalBrowserDisplayedTabId, { stop: true, serial: state.serial }).catch(error => console.error('ページ内検索の IPC に失敗しました', error));
+  renderBrowserFind();
+  if (!restore) return;
+  if (state.origin?.isConnected && !state.origin.disabled && state.origin.getClientRects().length) state.origin.focus();
+  else VKIpc.invoke('internal-browser:find', internalBrowserDisplayedTabId, { focus: true }).catch(error => console.error('ページ内検索の IPC に失敗しました', error));
+}
+function openBrowserFind(fromPage = false) {
+  if (!internalBrowserOpen || !internalBrowserHasPage) return;
+  const state = browserFindState();
+  if (!browserFindRow.contains(document.activeElement)) state.origin = fromPage ? null : document.activeElement;
+  state.open = true;
+  renderBrowserFind();
+  browserFindInput.focus(); browserFindInput.select();
+  runBrowserFind(true, true);
+}
+browserFindRow.addEventListener('focusin', () => {
+  if (!browserFindEscape) browserFindEscape = escapeLayers.register(() => closeBrowserFind());
+});
+browserFindRow.addEventListener('focusout', event => {
+  if (!browserFindRow.contains(event.relatedTarget)) { browserFindEscape?.(); browserFindEscape = null; }
+});
+browserFindInput.addEventListener('compositionstart', () => { browserFindComposing = true; });
+browserFindInput.addEventListener('compositionend', () => { browserFindComposing = false; updateBrowserFindQuery(); });
+function updateBrowserFindQuery() {
+  const state = browserFindState();
+  state.query = browserFindInput.value; state.count = '';
+  renderBrowserFind(); runBrowserFind();
+}
+browserFindInput.addEventListener('input', event => { if (!browserFindComposing && !event.isComposing) updateBrowserFindQuery(); });
+browserFindInput.addEventListener('keydown', event => {
+  if (event.isComposing || browserFindComposing || event.keyCode === 229) return;
+  if (event.key === 'Enter') { event.preventDefault(); if (browserFindState().query) runBrowserFind(!event.shiftKey); }
+});
+browserFindButtons[0].onclick = () => runBrowserFind(false);
+browserFindButtons[1].onclick = () => runBrowserFind(true);
+browserFindButtons[2].onclick = () => closeBrowserFind();
+document.addEventListener('keydown', event => {
+  if (!internalBrowserOpen || !internalBrowserSidebar.contains(event.target) || event.isComposing || event.keyCode === 229) return;
+  const mac = /Mac/.test(navigator.platform);
+  const modifier = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  const key = event.key.toLowerCase();
+  if (!event.altKey && modifier && !event.shiftKey && key === 'f') {
+    event.preventDefault(); if (!event.repeat) openBrowserFind();
+  } else if (!event.altKey && browserFindState().open && (mac ? modifier && key === 'g' : !event.ctrlKey && !event.metaKey && key === 'f3')) {
+    event.preventDefault(); if (!event.repeat && browserFindState().query) runBrowserFind(!event.shiftKey);
+  }
+}, true);
+VKIpc.on('internal-browser:find-result', result => {
+  if (result.tabId !== internalBrowserDisplayedTabId) return;
+  if (result.shortcut) {
+    if (result.shortcut === 'open') openBrowserFind(true);
+    else if (browserFindState().open && browserFindState().query) runBrowserFind(result.shortcut === 'next');
+    return;
+  }
+  if (result.closed) { closeBrowserFind(false); return; }
+  const state = browserFindState();
+  if (!state.open || result.serial !== state.serial || !state.query) return;
+  state.count = result.matches ? `${result.activeMatchOrdinal} / ${result.matches} 件` : '見つかりません';
+  browserFindCount.textContent = state.count;
+  if (result.finalUpdate) {
+    clearTimeout(browserFindTimer);
+    browserFindTimer = setTimeout(() => {
+      if (state.open && state.serial === result.serial && result.tabId === internalBrowserDisplayedTabId) browserFindRow.querySelector('[role="status"]').textContent = result.matches ? `${result.matches} 件中 ${result.activeMatchOrdinal} 件目` : '見つかりません';
+    }, Math.max(0, 500 - (Date.now() - state.changedAt)));
+  }
+});
+
+
+
 const internalBrowserDownloadNotices = new Map();
 let latestInternalBrowserDownloadKey;
 const INTERNAL_BROWSER_RESULT_NOTICE_LIMIT = 30;
@@ -1118,117 +1230,6 @@ function showInternalBrowserDownloadNotice({ status, filename, id, evictedId, cl
     revealInternalBrowserDownloadNotice(key, entry);
   }
 }
-// ページ内検索の入力・開閉はタブ単位で覚え、検索結果は操作番号で照合する。
-const browserFindStates = new Map();
-let browserFindSerial = 0;
-let browserFindComposing = false;
-let browserFindTimer;
-let browserFindEscape;
-const browserFindRow = document.createElement('div');
-browserFindRow.className = 'internal-browser-find';
-browserFindRow.hidden = true;
-browserFindRow.setAttribute('role', 'search');
-browserFindRow.setAttribute('aria-label', 'ページ内検索');
-browserFindRow.innerHTML = `<svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#search"></use></svg><div class="internal-browser-find-field"><input aria-label="ページ内を検索" placeholder="ページ内を検索" autocomplete="off"><span aria-hidden="true"></span></div><button type="button" aria-label="前の一致へ移動" title="前へ（Shift + Enter）"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#chevron-up"></use></svg></button><button type="button" aria-label="次の一致へ移動" title="次へ（Enter）"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#chevron-down"></use></svg></button><button type="button" aria-label="ページ内検索を閉じる" title="検索を閉じる（Esc）"><svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#x"></use></svg></button><span class="internal-browser-find-status" role="status" aria-live="polite"></span>`;
-internalBrowserSidebar.querySelector('.internal-browser-toolbar').after(browserFindRow);
-const browserFindInput = browserFindRow.querySelector('input');
-const browserFindCount = browserFindRow.querySelector('.internal-browser-find-field span');
-const browserFindButtons = browserFindRow.querySelectorAll('button');
-function browserFindState() {
-  const id = internalBrowserDisplayedTabId;
-  if (!browserFindStates.has(id)) browserFindStates.set(id, { open: false, query: '', serial: 0, origin: null });
-  return browserFindStates.get(id);
-}
-function renderBrowserFind() {
-  const state = browserFindState();
-  browserFindRow.hidden = !state.open;
-  browserFindInput.value = state.query;
-  browserFindCount.textContent = state.query ? (state.count || '') : '';
-  browserFindButtons[0].disabled = browserFindButtons[1].disabled = !state.query;
-  syncInternalBrowserLayout();
-}
-function runBrowserFind(forward = true, restart = false) {
-  const state = browserFindState();
-  clearTimeout(browserFindTimer);
-  browserFindRow.querySelector('[role="status"]').textContent = '';
-  state.serial = ++browserFindSerial;
-  state.changedAt = Date.now();
-  VKIpc.invoke('internal-browser:find', internalBrowserDisplayedTabId, { query: state.query, serial: state.serial, forward, restart }).catch(error => console.error('ページ内検索の IPC に失敗しました', error));
-}
-function closeBrowserFind(restore = true) {
-  const state = browserFindState();
-  state.open = false;
-  state.serial = ++browserFindSerial;
-  clearTimeout(browserFindTimer);
-  browserFindEscape?.(); browserFindEscape = null;
-  VKIpc.invoke('internal-browser:find', internalBrowserDisplayedTabId, { stop: true, serial: state.serial }).catch(error => console.error('ページ内検索の IPC に失敗しました', error));
-  renderBrowserFind();
-  if (!restore) return;
-  if (state.origin?.isConnected && !state.origin.disabled && state.origin.getClientRects().length) state.origin.focus();
-  else VKIpc.invoke('internal-browser:find', internalBrowserDisplayedTabId, { focus: true }).catch(error => console.error('ページ内検索の IPC に失敗しました', error));
-}
-function openBrowserFind(fromPage = false) {
-  if (!internalBrowserOpen || !internalBrowserHasPage) return;
-  const state = browserFindState();
-  if (!browserFindRow.contains(document.activeElement)) state.origin = fromPage ? null : document.activeElement;
-  state.open = true;
-  renderBrowserFind();
-  browserFindInput.focus(); browserFindInput.select();
-  runBrowserFind(true, true);
-}
-browserFindRow.addEventListener('focusin', () => {
-  if (!browserFindEscape) browserFindEscape = escapeLayers.register(() => closeBrowserFind());
-});
-browserFindRow.addEventListener('focusout', event => {
-  if (!browserFindRow.contains(event.relatedTarget)) { browserFindEscape?.(); browserFindEscape = null; }
-});
-browserFindInput.addEventListener('compositionstart', () => { browserFindComposing = true; });
-browserFindInput.addEventListener('compositionend', () => { browserFindComposing = false; updateBrowserFindQuery(); });
-function updateBrowserFindQuery() {
-  const state = browserFindState();
-  state.query = browserFindInput.value; state.count = '';
-  renderBrowserFind(); runBrowserFind();
-}
-browserFindInput.addEventListener('input', event => { if (!browserFindComposing && !event.isComposing) updateBrowserFindQuery(); });
-browserFindInput.addEventListener('keydown', event => {
-  if (event.isComposing || browserFindComposing || event.keyCode === 229) return;
-  if (event.key === 'Enter') { event.preventDefault(); if (browserFindState().query) runBrowserFind(!event.shiftKey); }
-});
-browserFindButtons[0].onclick = () => runBrowserFind(false);
-browserFindButtons[1].onclick = () => runBrowserFind(true);
-browserFindButtons[2].onclick = () => closeBrowserFind();
-document.addEventListener('keydown', event => {
-  if (!internalBrowserOpen || !internalBrowserSidebar.contains(event.target) || event.isComposing || event.keyCode === 229) return;
-  const mac = /Mac/.test(navigator.platform);
-  const modifier = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-  const key = event.key.toLowerCase();
-  if (!event.altKey && modifier && !event.shiftKey && key === 'f') {
-    event.preventDefault(); if (!event.repeat) openBrowserFind();
-  } else if (!event.altKey && browserFindState().open && (mac ? modifier && key === 'g' : !event.ctrlKey && !event.metaKey && key === 'f3')) {
-    event.preventDefault(); if (!event.repeat && browserFindState().query) runBrowserFind(!event.shiftKey);
-  }
-}, true);
-VKIpc.on('internal-browser:find-result', result => {
-  if (result.tabId !== internalBrowserDisplayedTabId) return;
-  if (result.shortcut) {
-    if (result.shortcut === 'open') openBrowserFind(true);
-    else if (browserFindState().open && browserFindState().query) runBrowserFind(result.shortcut === 'next');
-    return;
-  }
-  if (result.closed) { closeBrowserFind(false); return; }
-  const state = browserFindState();
-  if (!state.open || result.serial !== state.serial || !state.query) return;
-  state.count = result.matches ? `${result.activeMatchOrdinal} / ${result.matches} 件` : '見つかりません';
-  browserFindCount.textContent = state.count;
-  if (result.finalUpdate) {
-    clearTimeout(browserFindTimer);
-    browserFindTimer = setTimeout(() => {
-      if (state.open && state.serial === result.serial && result.tabId === internalBrowserDisplayedTabId) browserFindRow.querySelector('[role="status"]').textContent = result.matches ? `${result.matches} 件中 ${result.activeMatchOrdinal} 件目` : '見つかりません';
-    }, Math.max(0, 500 - (Date.now() - state.changedAt)));
-  }
-});
-
-
 VKIpc.on('internal-browser:download', showInternalBrowserDownloadNotice);
 
 // ─── タブ（issue #644）─────────────────────────────────────────────────────

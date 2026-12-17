@@ -88,3 +88,51 @@ test('ページ内検索の開閉・件数・移動・タブ保持', async () =>
     await expect(input).toBeHidden();
   } finally { await closeApp(launched); }
 });
+
+
+test('検索欄のフォーカス枠は420px・280pxで件数表示に重ならない', async () => {
+  const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'browser-find-focus', config: { confirmClose: 'never', openInitialPane: false } });
+  const { app, win } = launched;
+  try {
+    // 実際の検索結果で、件数あり・該当なしの両方を確認する。
+    await app.evaluate(({ session }, partition) => {
+      session.fromPartition(partition).protocol.handle('https', () => new Response(`<!doctype html><p>${'apple '.repeat(180)}</p>`, { headers: { 'Content-Type': 'text/html' } }));
+    }, PARTITION);
+    await win.evaluate(async () => { setInternalBrowserOpen(true); await VKIpc.invoke('internal-browser:open-tab', 'https://find.test/focus'); });
+    await expect.poll(() => win.evaluate(() => internalBrowserHasPage)).toBe(true);
+    const address = win.locator('.internal-browser-url');
+    await address.focus();
+    const reference = await address.evaluate(el => {
+      const s = getComputedStyle(el);
+      return { outline: s.outline, offset: s.outlineOffset, radius: s.borderRadius };
+    });
+    await win.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f');
+    const input = win.getByRole('textbox', { name: 'ページ内を検索', exact: true });
+    for (const width of [420, 280]) {
+      await win.locator('#internal-browser-sidebar').evaluate((el, width) => {
+        Object.assign(el.style, { width: `${width}px`, minWidth: `${width}px`, maxWidth: `${width}px` });
+      }, width);
+      await expect(win.locator('#internal-browser-sidebar')).toHaveCSS('width', `${width}px`);
+      for (const [query, count] of [['apple', '1 / 180 件'], ['missing', '見つかりません']]) {
+        await input.fill(query);
+        await expect(input).toBeFocused();
+        await expect(win.locator('.internal-browser-find-field span')).toHaveText(count);
+        const geometry = await input.evaluate(el => {
+          const field = el.parentElement;
+          const style = getComputedStyle(field);
+          const bounds = field.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(field.querySelector('span'));
+          const text = range.getBoundingClientRect();
+          return {
+            outline: style.outline, offset: style.outlineOffset, radius: style.borderRadius,
+            inputOutline: getComputedStyle(el).outlineStyle,
+            inside: text.left > bounds.left && text.right < bounds.right && text.top > bounds.top && text.bottom < bounds.bottom,
+          };
+        });
+        expect(geometry).toEqual({ ...reference, inputOutline: 'none', inside: true });
+        expect(reference.outline).toContain('2px');
+      }
+    }
+  } finally { await closeApp(launched); }
+});

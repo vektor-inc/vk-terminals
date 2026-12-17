@@ -127,11 +127,13 @@ test('案内の待機は前ページの中断を無視し、案内完了また�
     contents.emit('did-fail-load', {}, -3, 'aborted', 'https://example.com/previous', true);
     contents.currentUrl = 'https://example.com/previous';
     contents.emit('did-finish-load');
-    assert.equal(contents.listenerCount('did-finish-load'), 1);
+    // 検索の常設リスナーに加え、案内待機のリスナーだけが残る。
+    assert.equal(contents.listenerCount('did-finish-load'), 2);
     contents.currentUrl = `${HELP_URL}#section`;
     contents.emit('did-finish-load');
     assert.equal(await succeeded, true);
-    assert.equal(contents.listenerCount('did-finish-load'), 0);
+    // 案内待機を解除すると、検索の常設リスナーだけが残る。
+    assert.equal(contents.listenerCount('did-finish-load'), 1);
     assert.equal(contents.listenerCount('destroyed'), 0);
     const destroyed = browser.openHelp();
     contents.emit('destroyed');
@@ -171,7 +173,8 @@ test('未確定の案内へ別ナビゲーションが割り込むと待機を�
     contents.currentUrl = 'https://example.com/other';
     contents.emit('did-stop-loading');
     await assert.rejects(Promise.race([pending, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 100))]), /Help document/);
-    assert.equal(contents.listenerCount('did-finish-load'), 0);
+    // 案内待機を解除すると、検索の常設リスナーだけが残る。
+    assert.equal(contents.listenerCount('did-finish-load'), 1);
     assert.equal(contents.listenerCount('did-fail-load'), 0);
     assert.equal(contents.listenerCount('did-stop-loading'), 1);
     // HTTP navigation installs a persistent CDP destruction watcher.
@@ -212,7 +215,8 @@ test('読み込み中の案内を開き直しても中断を失敗としない',
     contents.emit('did-stop-loading');
     assert.equal(await first, true);
     assert.equal(await second, true);
-    assert.equal(contents.listenerCount('did-finish-load'), 0);
+    // 案内待機を解除すると、検索の常設リスナーだけが残る。
+    assert.equal(contents.listenerCount('did-finish-load'), 1);
     assert.equal(contents.listenerCount('did-fail-load'), 0);
     assert.equal(contents.listenerCount('did-stop-loading'), 1);
     assert.equal(contents.listenerCount('destroyed'), 0);

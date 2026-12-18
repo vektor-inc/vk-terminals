@@ -3653,3 +3653,181 @@ test('あとから始まった読み込みが終わるまで待ち、待つ間�
     expect(await completionSentences(win)).toEqual([]);
   } finally { await closeApp(running); }
 });
+
+// ---- 第19回・再レビューの差し戻し（A119〜A124）。状態の変化の読み上げは residentSidebar.js の1か所で決める ----
+// 偽のサイドバーの「ペイン」は、表示文（label）と、実際に見えているか（visible）を答える。変えたら sync() で反映する。
+const FAKE_LIVE = { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true };
+async function mountStatusFake(win, state, pane = {}) {
+  await mountFakeSidebar(win, { state, pane: { displayStatus: 'idle', backgroundWorkRunning: false, label: '', visible: true, ...pane } });
+  await win.evaluate(state => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(state); }, state);
+}
+const setFakePane = (win, patch) => win.evaluate(patch => { Object.assign(window.__fake.pane, patch); window.__fake.mount.sync(); }, patch);
+const waitingCount = win => win.evaluate(() => window.__fake.sentences().filter(text => text === 'Fakeが入力待ちになりました').length);
+
+// @title 入力待ちは、見出しが先でもカードが先でも1回だけ読み上げる
+// @check 再開の直後に CLI の生存確認の前に入力待ちになり、見出し側で読んだあと確認が届いても、カード側で重ねて読まない。
+test('生存確認の前に見出しが入力待ちになったら見出しで1回読み、確認が届いてもカードで重ねて読まない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountStatusFake(win, { ...FAKE_LIVE, liveConfirmed: false });
+    await setFakePane(win, { displayStatus: 'waiting', label: '入力待ち' });
+    await expect.poll(() => waitingCount(win)).toBe(1);
+    await flushAnnounce(win, 'MARK-A119-1'); // 文が読み上げ領域へ反映されたあとで、生存確認が届く
+    await win.evaluate(state => window.__fake.mount.applyChanged(state), FAKE_LIVE);
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('入力待ち');
+    await flushAnnounce(win, 'MARK-A119-2');
+    expect(await waitingCount(win)).toBe(1);
+  } finally { await closeApp(running); }
+});
+
+// @title カードが先に入力待ちを読んだら、見出しが重ねて読まない。入力待ちを抜けてまた入力待ちになれば読む
+// @check 隠れている間にカードが入力待ちを読み、見えるようになっても読まない。入力待ち→処理中→入力待ちは2回読み、処理中の「実行中」も1回読む。
+test('カードが先に読んだ入力待ちは見出しで重ねて読まず、入力待ち→処理中→入力待ちは2回読む', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountStatusFake(win, FAKE_LIVE, { visible: false });
+    await setFakePane(win, { displayStatus: 'waiting', label: '入力待ち' }); // 隠れていても、カードの状態が入力待ちになったので読む
+    await expect.poll(() => waitingCount(win)).toBe(1);
+    await setFakePane(win, { visible: true }); // 見えるようになった瞬間は読まない
+    await flushAnnounce(win, 'MARK-A119-3');
+    expect(await waitingCount(win)).toBe(1);
+    await setFakePane(win, { displayStatus: 'running', label: '実行中' });
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().filter(text => text === 'Fakeが実行中になりました').length)).toBe(1);
+    await setFakePane(win, { displayStatus: 'waiting', label: '入力待ち' });
+    await expect.poll(() => waitingCount(win)).toBe(2);
+    await flushAnnounce(win, 'MARK-A119-4');
+    expect(await waitingCount(win)).toBe(2);
+  } finally { await closeApp(running); }
+});
+
+// @title 隠れている間の表示文の変化は読まず、見えるようになった瞬間も読まない
+// @check 見えていない間に実行中へ変わっても読まず、見えるようになった瞬間にも読まない。そのあと見えている間に変わった文は読む。定義の読み直しでは読まない。
+test('見えていない間の表示文の変化は読まず、見えるようになったあとの変化から読む。読み直しでは読まない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountStatusFake(win, FAKE_LIVE, { visible: false });
+    await setFakePane(win, { displayStatus: 'running', label: '実行中' });
+    await setFakePane(win, { visible: true });
+    await flushAnnounce(win, 'MARK-A119-5');
+    expect((await sentencesOf(win)).filter(text => text.includes('になりました'))).toEqual([]);
+    await setFakePane(win, { displayStatus: 'idle', label: '完了' });
+    await expect.poll(() => sentencesOf(win)).toContain('Fakeが完了になりました');
+    await win.evaluate(async () => { window.__fake.pane.label = '見守り中'; await window.__fake.mount.load(); }); // 読み直しでは読まない
+    await flushAnnounce(win, 'MARK-A119-6');
+    expect((await sentencesOf(win)).filter(text => text.includes('になりました'))).toEqual(['Fakeが完了になりました']);
+  } finally { await closeApp(running); }
+});
+
+// @title ブラウザの全面表示で隠れている間の常駐の状態の変化は読まない（実アプリ）
+// @check 狭い幅でブラウザを全面表示している間に実行中へ変わっても読まず、全面表示を閉じた瞬間も読まない。そのあと見えている間の実行中は1回読む。
+test('ブラウザの全面表示で隠れている常駐の実行中は読み上げず、見えるようになってからの変化は読む', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await waitShownPaneFocused(win);
+    const paneId = await win.evaluate(() => paneFocusMode.selectedId);
+    await watchLive(win);
+    // 全面表示になる幅（560px 未満）は、ウィンドウの最小幅（600px）より狭いため、最小幅を外してから狭める。
+    await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setMinimumSize(300, 300));
+    await setWindowWidth(running, 500);
+    await waitWidth(win, 500);
+    await win.evaluate(() => setInternalBrowserOpen(true));
+    await expect(win.locator('#root')).toHaveClass(/internal-browser-overlay/);
+    const startRunning = () => win.evaluate(id => { terminals[id].lastOutputTime = Date.now(); recomputeStatus(id); }, paneId);
+    await startRunning();
+    await expect.poll(() => win.evaluate(id => terminals[id].displayStatus, paneId)).toBe('running');
+    await waitPaneIdle(win, paneId);
+    await win.evaluate(() => setInternalBrowserOpen(false));
+    await expect(win.locator('#root')).not.toHaveClass(/internal-browser-overlay/);
+    await flushLive(win, 'MARK-A119-7');
+    expect(await statusSentences(win)).toEqual([]);
+    await startRunning();
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Alphaが実行中になりました']);
+  } finally { await closeApp(running); }
+});
+
+// @title 注記の更新は、確定した状態で1回だけ反映し、途中の文を読まない
+// @check 入力待ちの印が先に付いている常駐へ注記「完了」を送っても、「完了になりました」は読まず、確定した「入力待ち」だけを1回読む。
+test('terminal:title の注記の更新は、状態の再計算のあとに1回だけ反映する', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await waitShownPaneFocused(win);
+    const paneId = await win.evaluate(() => paneFocusMode.selectedId);
+    const termId = await residentTermId(win);
+    await watchLive(win);
+    // 再計算の前の状態（入力待ちの印だけが先に付いている）を作る。表示の状態はまだ待機中のまま。
+    await win.evaluate(id => { terminals[id].externalWaiting = true; }, paneId);
+    const response = await post(running, 'set-title', { termId, title: 'Alpha task', paneNote: 'done' });
+    expect(response.ok).toBe(true);
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Alphaが入力待ちになりました']);
+    await flushLive(win, 'MARK-A120');
+    expect(await statusSentences(win)).toEqual(['Alphaが入力待ちになりました']);
+  } finally { await closeApp(running); }
+});
+
+// ---- A122: 終わる常駐ペイン自身のターミナルで入力していたときは、フォーカスを動かさない ----
+const focusIsLost = win => win.evaluate(() => !document.activeElement || document.activeElement === document.body);
+for (const sidebarIsOpen of [true, false]) {
+  for (const reason of ['予期しない終了', '停止の完了']) {
+    test(`常駐で入力中に${reason}になっても、フォーカスは通常のペインやカードへ移らない（サイドバー${sidebarIsOpen ? '開' : '閉'}）`, async () => {
+      const running = await launch([residentDefinition('a1', 'Alpha')]);
+      const { win } = running;
+      try {
+        await waitResidentsRunning(running, 1);
+        await card(win, 'a1').locator('.resident-card-main').click();
+        await waitShownPaneFocused(win);
+        const normal = await win.evaluate(() => Object.keys(terminals).find(id => !terminals[id].resident));
+        const normalTermId = await win.evaluate(id => terminals[id].termId, normal);
+        if (!sidebarIsOpen) {
+          await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+          await expect.poll(() => sidebarInert(win)).toBe(true);
+          await win.waitForTimeout(800);
+        }
+        await win.locator('.pane .xterm-helper-textarea').focus();
+        await recordTerminalInput(win);
+        if (reason === '停止の完了') await ipc(win, 'stop', 'a1');
+        else await killShownResident(win);
+        await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+        await win.waitForTimeout(500);
+        // 予期しない終了は自動復旧で新しい常駐ペインへ移ることがある。通常のペインやカードへ移っていないことを確かめる（停止の完了は復旧しないので、body のまま）。
+        expect(await win.evaluate(normal => { const el = document.activeElement; return !!el && (!!el.closest(`.pane[data-id="${normal}"], .stash-item[data-id="${normal}"], .resident-card`)); }, normal)).toBe(false);
+        if (reason === '停止の完了') expect(await focusIsLost(win)).toBe(true);
+        await win.keyboard.type('zq');
+        await win.waitForTimeout(200);
+        expect(await inputsFor(win, normalTermId)).toBe('');
+      } finally { await closeApp(running); }
+    });
+  }
+}
+
+// @title 完了の読み上げを待つ間に定義が削除されたら、読み上げを取り消す（A124）
+// @check 停止の応答のあと、定義の読み込みを待っている間に削除の通知が届くと、読み込みが終わっても「停止しました」を読み上げない。
+test('完了の読み上げを待つ間に削除の通知が届いたら、読み込みが終わっても読み上げない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountRunningFake(win);
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+    await gateReads(win, 1);
+    await win.evaluate(() => { window.__fake.calls.states = [{ id: 'f1', status: 'stopped', termId: null }]; });
+    await startLoad(win);
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', deleted: true })); // 読み込みの結果にはまだ定義が残っている
+    await openGate(win, 0);
+    await finishLoads(win);
+    await flushAnnounce(win, 'MARK-A124');
+    expect(await completionSentences(win)).toEqual([]);
+  } finally { await closeApp(running); }
+});

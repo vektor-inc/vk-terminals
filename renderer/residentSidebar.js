@@ -185,6 +185,9 @@
       loadsInFlight: 0, loadWaiters: [],
       // カードごとの操作の通し番号。新しい操作（停止・再開）が始まったら増やし、待っている間に古くなった完了の読み上げを捨てる。
       operationSeq: new Map(),
+      // 状態の変化の読み上げの控え（カードごと）。pane は前回の { termId, label, visible }。
+      // 入力待ちは、同じペイン（termId）の同じ入力待ちが続く間は見出し側・カード側のどちらが先でも1回だけ読むため、読んだペインの termId を控える。
+      panes: new Map(), waitingSaid: new Map(),
     };
 
     const section = document.createElement('section');
@@ -312,6 +315,36 @@
       }));
     }
 
+    // 状態の変化の読み上げは、この1か所で決める（カードの状態 key の変化と、見出しのバッジの表示文の変化）。
+    // - カード: 入力待ち・異常になったとき（announcement）。見えていなくても読む。
+    // - 見出しの表示文（実行中・完了・見守り中・入力待ち）: 前回と変わり、空でなく、前回も今回も実際に見えているときだけ「○○が△△になりました」。
+    //   表示文は見えていなくても毎回控える。表示した瞬間・隠れていたものが見えるようになった瞬間・初回の描画・定義の読み直しでは読まない（前回の控えが無い・見えていなかったため）。
+    // - 入力待ちは、同じペイン（termId）の同じ入力待ちが続く間は1回だけ（どちらが先でも）。カードの key も表示文も入力待ちでなくなったとき、またはペインが替わったときに控えを外す。
+    // 戻り値は読み上げる文（発生順）。読み上げ領域への入れ方（announce）は呼び出し側。
+    function statusSentences(agent, model, previousKey, previousReason) {
+      const id = agent.id;
+      const termId = model.state?.termId ?? null;
+      const label = model.pane?.label || '';
+      const visible = model.pane?.visible === true;
+      const before = view.panes.get(id);
+      const sentences = [];
+      if (view.waitingSaid.has(id) && view.waitingSaid.get(id) !== termId) view.waitingSaid.delete(id);
+      const said = view.waitingSaid.get(id) === termId && termId !== null;
+      const markWaiting = () => { if (termId !== null) view.waitingSaid.set(id, termId); };
+      const card = view.loaded ? announcement(previousKey, model.key, agent.name, model.state?.error, model.state?.reason, previousReason) : null;
+      if (card) {
+        if (model.key !== 'waiting') sentences.push(card);
+        else if (!said) { sentences.push(card); markWaiting(); }
+      }
+      if (view.loaded && before && before.termId === termId && before.visible && visible && label && label !== before.label) {
+        if (label !== '入力待ち') sentences.push(`${agent.name}が${label}になりました`);
+        else if (!view.waitingSaid.has(id)) { sentences.push(`${agent.name}が${label}になりました`); markWaiting(); }
+      }
+      if (model.key !== 'waiting' && label !== '入力待ち') view.waitingSaid.delete(id);
+      view.panes.set(id, { termId, label, visible });
+      return sentences;
+    }
+
     function syncCards() {
       for (const agent of view.definitions) {
         const entry = view.cards.get(agent.id);
@@ -320,7 +353,7 @@
         const previous = view.keys.get(agent.id);
         const previousReason = view.reasons.get(agent.id) || '';
         updateCard(entry, model);
-        if (view.loaded) announce(announcement(previous, model.key, agent.name, model.state?.error, model.state?.reason, previousReason));
+        for (const text of statusSentences(agent, model, previous, previousReason)) announce(text);
         view.keys.set(agent.id, model.key);
         view.reasons.set(agent.id, model.state?.reason || '');
       }
@@ -603,8 +636,11 @@
     function setState(state) {
       if (!state || typeof state.id !== 'string') return;
       const previous = view.states.get(state.id) || null;
-      if (state.deleted === true) view.states.delete(state.id);
-      else view.states.set(state.id, state);
+      if (state.deleted === true) {
+        view.states.delete(state.id);
+        // 待機中の完了の読み上げ（定義の読み込みを待っているもの）を取り消す。
+        view.operationSeq.set(state.id, (view.operationSeq.get(state.id) || 0) + 1);
+      } else view.states.set(state.id, state);
       // 状態が変わったら前の失敗表示は消す。停止に失敗したあと、周期の確認で停止が完了した（状態の値は前後とも stopped のまま、ペインだけ無くなる）ときも消す。
       const stopCompleted = state.deleted !== true && !isStopCompleted(previous) && isStopCompleted(state);
       if (previous?.status !== state.status || stopCompleted) view.failures.delete(state.id);
@@ -667,9 +703,14 @@
         for (const state of states) if (state && typeof state.id === 'string') known.set(state.id, state);
         view.states = known;
       }
-      for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) { view.keys.delete(id); view.reasons.delete(id); }
+      for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) { view.keys.delete(id); view.reasons.delete(id); view.panes.delete(id); view.waitingSaid.delete(id); }
       // 初回の表示や再読み込みは読み上げず、以後の変化だけを読み上げる。
-      for (const agent of view.definitions) { const model = modelOf(agent); view.keys.set(agent.id, model.key); view.reasons.set(agent.id, model.state?.reason || ''); }
+      for (const agent of view.definitions) {
+        const model = modelOf(agent);
+        view.keys.set(agent.id, model.key);
+        view.reasons.set(agent.id, model.state?.reason || '');
+        view.panes.set(agent.id, { termId: model.state?.termId ?? null, label: model.pane?.label || '', visible: model.pane?.visible === true });
+      }
       view.loaded = true;
       // 読み込みでは保留を消さない。関係のないカードの再開を待つ読み上げを失うため。状態に合わせて続行・読み上げ・終了する。
       settleResumeAnnouncements();
@@ -695,11 +736,6 @@
         return null;
       },
       stateOf(id) { return view.states.get(id) || null; },
-      // ペインの termId に対応するカードの表示キー（waiting など）。対応するカードが無ければ null。
-      cardKeyForTermId(termId) {
-        const agent = this.definitionForTermId(termId);
-        return agent ? modelOf(agent).key : null;
-      },
       isOperating(id) { return view.operations.has(id); },
       definitionForTermId(termId) {
         const id = this.agentIdForTermId(termId);

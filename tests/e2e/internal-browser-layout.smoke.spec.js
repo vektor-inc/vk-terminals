@@ -881,3 +881,29 @@ test('A99: 左サイドバーの inert は「閉じている、または全面�
   await expect(page.locator('#menu-btn')).toBeFocused();
   expect((await expectConsistent()).inert).toBe(true);
 });
+
+// 狭い幅でブラウザを全面表示したままメニューボタンで左サイドバーを開くと、ブラウザを開いたボタンへ戻らず、サイドバーの先頭へ移る。
+for (const reducedMotion of ['no-preference', 'reduce']) {
+  test(`A123: 全面表示のままメニューボタンで左サイドバーを開くと、フォーカスはサイドバーの先頭へ移る（動き: ${reducedMotion}）`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion });
+    await page.setViewportSize({ width: 500, height: 800 });
+    await page.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await page.locator('#internal-browser-toggle').focus();
+    await page.evaluate(() => setInternalBrowserOpen(true));
+    await expect(page.locator('#root')).toHaveClass(/internal-browser-overlay/);
+    await page.locator('#menu-btn').click();
+    await expect(page.locator('#root')).not.toHaveClass(/internal-browser-overlay/);
+    await expect(page.locator('#left-item')).toBeFocused();
+    await page.waitForTimeout(400);
+    await expect(page.locator('#left-item')).toBeFocused();
+  });
+}
+test('A123: ふだんのブラウザを閉じる操作では、全面表示の前にいた要素へフォーカスが戻る', async ({ page }) => {
+  await page.setViewportSize({ width: 500, height: 800 });
+  await page.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+  await page.locator('#internal-browser-toggle').focus();
+  await page.evaluate(() => setInternalBrowserOpen(true));
+  await expect(page.locator('#root')).toHaveClass(/internal-browser-overlay/);
+  await page.evaluate(() => setInternalBrowserOpen(false));
+  await expect(page.locator('#internal-browser-toggle')).toBeFocused();
+});

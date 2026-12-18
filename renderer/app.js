@@ -171,6 +171,8 @@ let preferredInternalBrowserWidth = Number(localStorage.getItem('vk-terminals.in
 let displayedInternalBrowserWidth = 0;
 let previousInternalBrowserLayout = null;
 let internalBrowserOverlayFocusOrigin = null;
+// 常駐エージェントのグループ（createResidentAgentsGroup で作る）。レイアウトの同期など、作る前から呼ばれうる関数が参照するため、先頭で宣言する。
+let residentSidebar = null;
 let internalBrowserHasPage = false;
 let internalBrowserChoice = null;
 let unregisterInternalBrowserEscape = null;
@@ -397,6 +399,8 @@ function syncInternalBrowserLayout() {
     internalBrowserOverlayFocusOrigin = active && !internalBrowserSidebar.contains(active) ? active : null;
   }
   root.classList.toggle('internal-browser-overlay', browserMustOverlay);
+  // 全面表示で常駐ペインが隠れる・見えるようになったことを、状態の変化の読み上げに伝える（見えるようになった瞬間は読まないため）。
+  if (browserMustOverlay !== browserWasOverlay && typeof residentSidebar !== 'undefined') residentSidebar?.sync();
   // 全面表示で覆われたペインをキーボード操作からも除外する。render() が root の
   // 子を作り直した場合も、毎回現在の子へ inert を反映する。
   // 左サイドバーだけは、全面表示で覆われているとき、または閉じているときに inert にする（判定は syncSidebarInert の1か所）。
@@ -2080,9 +2084,10 @@ function armRunningIdleTimer(paneId) {
 
 // status を waiting フラグ・外部権威フラグ・最終出力時刻・最終入力時刻から再計算してセットする。
 // 派生フィールドのため、ここ以外から t.status を直接書き換えないこと。
+// 戻り値: 中で updatePaneStatus を呼んだか（呼び出し元が二重に反映しないために使う）。
 function recomputeStatus(paneId) {
   const t = terminals[paneId];
-  if (!t) return;
+  if (!t) return false;
   const next = deriveStatus({
     localWaiting: t.waiting,
     externalWaiting: t.externalWaiting,
@@ -2108,14 +2113,12 @@ function recomputeStatus(paneId) {
   } else {
     clearRunningIdleTimer(t);
   }
-  if (next !== t.status) {
-    t.status = next;
-    updatePaneStatus(paneId);
-  }
-  if (nextDisplay !== t.displayStatus) {
-    t.displayStatus = nextDisplay;
-    updatePaneStatus(paneId);
-  }
+  // status と displayStatus は、両方を確定してから1回だけ反映する（片方だけ新しい途中の状態でバッジを描き、読み上げない）。
+  const updated = next !== t.status || nextDisplay !== t.displayStatus;
+  t.status = next;
+  t.displayStatus = nextDisplay;
+  if (updated) updatePaneStatus(paneId);
+  return updated;
 }
 
 function isPaneDisplayWaiting(t) {
@@ -3526,7 +3529,6 @@ function createSidebar() {
 
 // 常駐エージェントのグループ（issue #730）。「使い方・ヘルプ」とタスク一覧の間に置く。
 // 一覧の組み立てと更新は renderer/residentSidebar.js が持ち、ここでは画面全体の部品（ペイン・確認・編集画面）を渡す。
-let residentSidebar = null;
 function createResidentAgentsGroup() {
   residentSidebar = createResidentSidebar({
     document,
@@ -3537,7 +3539,8 @@ function createResidentAgentsGroup() {
     focusPane,
     hideShownPane: termId => {
       const shown = paneFocusMode?.resident ? terminals[paneFocusMode.selectedId] : null;
-      if (shown && termId != null && String(shown.termId) === String(termId)) hideResidentPane({ focus: 'none' });
+      // 終わる常駐ペイン自身のターミナルで入力していたときは、フォーカスを動かさない（続けて打つ文字を別のペインへ届けない）。
+      if (shown && termId != null && String(shown.termId) === String(termId)) hideResidentPane({ focus: terminalPaneIdOfFocus() === paneFocusMode.selectedId ? 'caller' : 'none' });
     },
     confirmStop: openResidentStopConfirmDialog,
     openEditor: (id, options) => openResidentAgents(id || undefined, options),
@@ -4578,6 +4581,8 @@ function setSidebarOpen(open, options = {}) {
   const btn = document.getElementById('menu-btn');
   // 狭幅で左側を手動で開いた場合は、その操作を優先する。
   if (open && internalBrowserOpen && root && window.VKInternalBrowserLayout.shouldSeparateSidebars(root.clientWidth, getSidebarWidth())) {
+    // サイドバーを開くためにブラウザを閉じるので、全面表示の前にいた要素へは戻さない（行き先はこの関数が1回だけ決める）。
+    internalBrowserOverlayFocusOrigin = null;
     setInternalBrowserOpen(false);
   }
   // 開閉トランジション（transform）はラッパー .sidebar 側に付いている（issue #89）。
@@ -4862,17 +4867,6 @@ function syncPaneStatusRole(badge, isResident, ariaLabel) {
   else if (badge.getAttribute('aria-live') !== 'polite') badge.setAttribute('aria-live', 'polite');
 }
 
-// 表示中の常駐ペインの見出しのバッジの表示文が変わったとき、「○○が実行中になりました」の形で1回伝える（格納したペインの updateStashItem と同じ形）。
-// 名前はカードの読み上げと同じ定義の名前。表示した瞬間の描画は表示文を合わせて作るため、ここへは来ない。しまっている間は .pane が無く updatePaneStatus が先に戻る。
-// 入力待ち・異常はカードの読み上げが伝える。カードが入力待ち（key が waiting）の間の「入力待ち」は、カードが伝えたか伝えるので重ねない。
-// カードが伝えない場合（まだ起動中など、key が waiting でないとき）の表示文だけは、ここで伝える。
-function announceResidentPaneStatus(t, label) {
-  const definition = residentSidebar?.definitionForTermId(t.termId);
-  if (!definition?.name) return;
-  if (label === '入力待ち' && residentSidebar.cardKeyForTermId(t.termId) === 'waiting') return;
-  residentSidebar.announce(`${definition.name}が${label}になりました`);
-}
-
 // .pane-status バッジ（ペインIDバッジの右）と .pane.waiting 枠点滅の両方を更新する。
 // status は派生フィールドのため、waiting 系フラグ / t.status は呼び出し側で先にセット済みである前提。
 function updatePaneStatus(paneId) {
@@ -4891,8 +4885,6 @@ function updatePaneStatus(paneId) {
   if (!badge) return;
   // paneNote（issue #536）が効いているときは、文言と色だけを差し替える（displayStatus は変えない）。
   const { label, ariaLabel, visualStatus } = getStatusPresentation(t.displayStatus || 'idle', t.apiPaneNote);
-  // 表示中の常駐ペインの見出しのバッジは読み上げない（live にしない）ため、表示文が変わったときはここで body 直下の読み上げ領域へ伝える。
-  if (t.resident && label && badge.textContent !== label) announceResidentPaneStatus(t, label);
   badge.dataset.status = visualStatus;
   badge.title = t.backgroundWorkRunning ? BACKGROUND_WORK_REASON : '';
   // 視覚: ラベルテキスト（ドットは CSS の ::before で描画）。
@@ -5806,7 +5798,11 @@ function residentPaneSnapshot(termId) {
   const paneId = findResidentPaneIdByTermId(termId);
   if (!paneId) return null;
   const t = terminals[paneId];
-  return { paneId, displayStatus: t.displayStatus || 'idle', backgroundWorkRunning: t.backgroundWorkRunning === true };
+  // label: 見出しのバッジの今の表示文（getStatusPresentation）。visible: 利用者に実際に見えているか（表示中で、ブラウザの全面表示に覆われていない。
+  // モーダルを開いている間も見えている扱いで、#root の inert では判定しない）。状態の変化の読み上げ（residentSidebar.js）がこの2つで決める。
+  const { label } = getStatusPresentation(t.displayStatus || 'idle', t.apiPaneNote);
+  const visible = isResidentShown(paneId) && !document.getElementById('root')?.classList.contains('internal-browser-overlay');
+  return { paneId, displayStatus: t.displayStatus || 'idle', backgroundWorkRunning: t.backgroundWorkRunning === true, label, visible };
 }
 
 // 通常の単独表示の解除（enterInternalBrowserWide と同じ。ペインへのフォーカス移動を伴わない）。
@@ -6009,11 +6005,11 @@ function handleResidentAgentState({ id, previous, next }) {
   const typingInShown = !!view?.resident && terminalPaneIdOfFocus() === view.selectedId;
   const follow = ResidentHandoff.followShown({ shownTermId, previous, next });
   if (follow.action === 'hide') {
-    hideResidentPane({ focus: 'none' });
+    hideResidentPane({ focus: typingInShown ? 'caller' : 'none' });
   } else if (follow.action === 'move') {
     const moved = findResidentPaneIdByTermId(follow.termId);
     if (moved) showRecoveredResidentPane(moved, typingInShown);
-    else hideResidentPane({ focus: 'auto' });
+    else hideResidentPane({ focus: typingInShown ? 'caller' : 'auto' });
   }
   // 表示できるペインが実在してから待ちを消費する（古い termId の通知では消費しない）。
   const candidate = next?.termId != null ? findResidentPaneIdByTermId(next.termId) : null;
@@ -6097,10 +6093,11 @@ function closeResidentPane(paneId) {
   if (isResidentShown(paneId)) {
     const operating = agentId && residentSidebar.isOperating(agentId);
     // 利用者の停止操作ではない終了は、復旧で新しいペインになったときに引き継げるよう覚えておく。
-    // 利用者の停止以外の終了では、終了の時点でフォーカスがこのペインのターミナルの中にあったかを控える。
-    // あった（入力していた）ときだけ、しまう処理が入力先を探す（'auto'）。別の場所にいたときは、その場所に残す（'none'）。
-    const typing = !operating && terminalPaneIdOfFocus() === paneId;
-    hideResidentPane({ focus: operating || !typing ? 'none' : 'auto' });
+    // 終了の時点でフォーカスがこのペインのターミナルの中にあったか（入力していたか）を控える。理由（予期しない終了・停止の完了・削除）にかかわらず、
+    // 入力していたときはフォーカスを動かさない（'caller'。続けて打つ文字を別のペインやカードへ届けない）。別の場所にいたときは、その場所に残す（'none'）。
+    // 復旧で新しいペインになったときの入力の引き継ぎは、利用者の停止以外の終了だけ（residentRecoveryTyping）。
+    const typing = terminalPaneIdOfFocus() === paneId;
+    hideResidentPane({ focus: typing ? 'caller' : 'none' });
     if (!operating && agentId) { residentHandoff.arm(agentId, Date.now()); residentRecoveryTyping.set(agentId, typing); }
   }
   disposePaneTerminal(paneId);
@@ -10443,9 +10440,9 @@ VKIpc.on('terminal:title', (termId, title, url, prUrl, prMerged, waitingMerge, p
     terminals[paneId].apiWaitingMerge = waitingMerge;
   }
   updatePaneTitle(paneId);
-  // paneNote だけが変わったときも、displayStatus 不変で recomputeStatus は再描画しないため明示的に更新する。
-  updatePaneStatus(paneId);
-  recomputeStatus(paneId);
+  // 状態を先に確定してから、バッジを1回だけ反映する（新しい注記と古い displayStatus の途中の組み合わせを反映・読み上げしない）。
+  // paneNote だけが変わったときは、displayStatus 不変で recomputeStatus は再描画しないため、ここで明示的に更新する。
+  if (!recomputeStatus(paneId)) updatePaneStatus(paneId);
 });
 
 // ─── Engine change notification from main (HTTP API POST /api/restart-agent) ──

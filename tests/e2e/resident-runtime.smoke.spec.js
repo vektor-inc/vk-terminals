@@ -20,7 +20,7 @@ if (!resident) { setInterval(()=>{},1000); } else {
 let id = args.includes('--resume') ? args[args.indexOf('--resume')+1] : args[0]==='resume' ? args[1] : args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : crypto.randomUUID();
 let fd;
 if(engine==='codex') {
-const dir=path.join(process.env.HOME,'.codex/sessions/2026/12/18');fs.mkdirSync(dir,{recursive:true});fd=fs.openSync(path.join(dir,'rollout-2026-12-18T00-00-00-'+id+'.jsonl'),'a');fs.writeSync(fd,JSON.stringify({type:'session_meta',payload:{id,source:'cli'}})+'\\n');
+const dir=path.join(process.env.HOME,'.codex/sessions/2026/12/18');fs.mkdirSync(dir,{recursive:true});fd=fs.openSync(path.join(dir,'rollout-2026-12-18T00-00-00-'+id+'.jsonl'),'a');fs.writeSync(fd,JSON.stringify({type:'session_meta',payload:{id,source:'cli',base_instructions:{text:'x'.repeat(24000)}}})+'\\n');
 } else {
 const dir=path.join(process.env.HOME,'.claude/projects',process.cwd().replace(/[^a-zA-Z0-9]/g,'-'));fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,id+'.jsonl'),'{}');
 }
@@ -52,6 +52,9 @@ for (const engine of ['claude', 'codex']) {
       let { win, tmpHome } = running;
       await expect.poll(() => launches(tmpHome).length, { timeout: 30000 }).toBe(1);
       await expect.poll(async () => (await states(win))[0]?.conversationId, { timeout: 15000 }).toBe(launches(tmpHome)[0].id);
+      // A15: 稼働中の再開を連打しても会話とプロセスを維持する。
+      await Promise.all([ipc(win, 'resume', 'resident-one'), ipc(win, 'resume', 'resident-one')]);
+      expect(launches(tmpHome)).toHaveLength(1);
       const first = (await states(win))[0];
       expect(first.status).toBe('running');
       const instructionName = fs.readdirSync(path.join(tmpHome, '.vk-terminals/resident-agents')).find(name => name.endsWith('.md'));

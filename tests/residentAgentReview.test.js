@@ -16,7 +16,7 @@ test('A7: Codex の会話切替を追跡し、子会話・曖昧な分岐では�
   const directory = path.join(root, 'sessions/2026/12/18'); fs.mkdirSync(directory, { recursive: true });
   function rollout(id, source) {
     const file = path.join(directory, `rollout-date-${id}.jsonl`);
-    fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id, source } }) + '\n');
+    fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id, source, base_instructions: { text: 'x'.repeat(24000) } } }) + '\n');
     return 'n' + file;
   }
   const parent = rollout(UUID, 'cli');
@@ -87,4 +87,18 @@ test('A4: 共通のPTY終了処理は最初に常駐監視を閉じる', async (
 test('U1: 古い Claude Code の恒久エラーを表示文ではなくコードで返す', () => {
   const { buildResidentArguments } = require('../utils/residentAgentFiles');
   assert.throws(() => buildResidentArguments({ engine: 'claude', model: '', supportsSnapshot: false }), error => error.reason === 'claude-outdated');
+});
+
+
+test('A7: 途中・上限超過・壊れた候補が混じると既存IDを上書きしない', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-large-header-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'sessions/2026/12/18'); fs.mkdirSync(dir, { recursive: true });
+  const file = id => path.join(dir, `rollout-date-${id}.jsonl`);
+  fs.writeFileSync(file(UUID), JSON.stringify({ type: 'session_meta', payload: { id: UUID, source: 'cli', base_instructions: { text: 'x'.repeat(24000) } } }) + '\n');
+  const execute = command => command === 'ps' ? '10 1' : 'n' + file(OTHER) + '\nn' + file(UUID);
+  for (const bad of ['{', 'x'.repeat(1024 * 1024 + 1), '{}\n']) {
+    fs.writeFileSync(file(OTHER), bad);
+    assert.equal(ownedCodexConversation(10, execute), null);
+  }
 });

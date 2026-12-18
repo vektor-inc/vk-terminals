@@ -75,14 +75,22 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       conversationId: config.engine === 'claude' ? config.conversationId || record.conversationId || conversationId : conversationId, cwd: config.cwd || getPty(record.termId)?.cwd };
   }
   async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart }) {
-    let cwd = recordedCwd || getPty(existingTermId)?.cwd || getStartupDir();
+    const existingCwd = getPty(existingTermId)?.cwd;
+    let cwd = existingCwd || (conversationId && recordedCwd) || getStartupDir();
     try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
     cwd = fs.realpathSync(cwd);
     if (conversationId) {
       const found = agent.engine === 'claude'
         ? (await locateClaudeConversation({ conversationId, cwd, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude') })).ok
         : await findCodexRollout([path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions')], conversationId);
-      if (!found) conversationId = null;
+      if (!found) {
+        conversationId = null;
+        if (!existingCwd) {
+          cwd = getStartupDir();
+          try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
+          cwd = fs.realpathSync(cwd);
+        }
+      }
     }
     const instructionsFile = files.writeInstructions(agent.id, buildResidentInstructions(agent, agents));
     const file = launchFile(dataDirectory, agent.id, token);
@@ -97,10 +105,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const previousOwner = owners.get(termId);
     if (!previousOwner) {
       owners.set(termId, { token, file, id: agent.id });
-      // 後始末まで失敗しても、新規ペインの所有権を調停側に残す。
-      onPane(termId);
     }
     try {
+      // 後始末まで失敗しても、新規ペインの所有権を調停側に残す。
+      if (!previousOwner) onPane(termId);
       const p = getPty(termId);
       protectPane(termId);
       const kind = classifyShell(shell(termId));
@@ -162,19 +170,27 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     }
   }
   return { launch, stop, restore, alive,
-    async retainErrorPane(record) {
+    async retainErrorPane(record, onPane = () => {}) {
       const pane = await createPane(record.cwd || getStartupDir());
       const termId = String(pane?.termId || '');
       if (!/^\d+$/.test(termId)) throw new Error('Resident error pane creation failed');
       const token = randomUUID();
       const file = launchFile(dataDirectory, record.id, token);
-      atomicWrite(file, JSON.stringify({ ...record, token }));
-      atomicWrite(file + '.result', JSON.stringify({ token, exited: true, reason: record.reason, conversationId: record.conversationId }));
+      // 作成直後から所有権を持ち、書き込みが失敗しても同じペインを回収する。
       owners.set(termId, { token, file, id: record.id });
-      const p = getPty(termId);
-      if (p?.isTmuxPane) holder().command(['set-option', '-w', '-t', p.windowId, '@vk_resident_token', token]);
-      protectPane(termId);
-      return { token, termId };
+      try {
+        onPane({ token, termId });
+        atomicWrite(file, JSON.stringify({ ...record, token }));
+        atomicWrite(file + '.result', JSON.stringify({ token, exited: true, reason: record.reason, conversationId: record.conversationId }));
+        const p = getPty(termId);
+        if (p?.isTmuxPane) holder().command(['set-option', '-w', '-t', p.windowId, '@vk_resident_token', token]);
+        protectPane(termId);
+        return { token, termId };
+      } catch (error) {
+        await stop({ termId, token });
+        error.residentPaneReleased = true;
+        throw error;
+      }
     },
     showError(record) {
       const key = record.ownerToken + record.error;

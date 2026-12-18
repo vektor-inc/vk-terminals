@@ -35,23 +35,31 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   function current(entry, revision) {
     return !closed && validDefinitions && entry.desired && !entry.record.stopped && entry.revision === revision;
   }
+  // 状態・理由・回数・再起動要求を一緒に更新し、復旧後に異常理由を残さない。
+  function transition(entry, { status = entry.record.status, reason = '', failures = entry.record.failures, needsRestart = entry.needsRestart } = {}) {
+    Object.assign(entry.record, { status, reason, failures,
+      error: reason ? residentMessage(reason, entry.record.engine) : '' });
+    if (failures >= MAX_FAILURES && reason && !['cli-missing', 'claude-outdated', 'record-corrupt', 'duplicate-panes'].includes(reason)) {
+      entry.record.error = '3 回続けて起動が止まったため、自動の起動を止めました。' + entry.record.error;
+    }
+    entry.needsRestart = needsRestart;
+  }
+  function retry(entry) {
+    const needsRestart = entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
+    transition(entry, { status: entry.record.stopped ? 'stopped' : needsRestart ? 'starting' : entry.record.status, failures: 0, needsRestart });
+  }
   async function release(entry) {
     if (!entry.record.termId) return;
     await stop({ ...entry.record, token: entry.token });
     entry.record.termId = null;
-    entry.record.status = entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting';
+    transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.reason });
     entry.runningSince = null;
     entry.token = null;
     publish(entry);
   }
   function failed(entry, reason) {
-    entry.record.failures = Math.min(MAX_FAILURES, entry.record.failures + 1);
-    entry.record.reason = reason || 'launch-failed';
-    entry.record.error = residentMessage(entry.record.reason, entry.record.engine);
-    if (entry.record.failures >= MAX_FAILURES && !['cli-missing', 'claude-outdated'].includes(reason)) {
-      entry.record.error = '3 回続けて起動が止まったため、自動の起動を止めました。' + entry.record.error;
-    }
-    entry.record.status = entry.record.failures >= MAX_FAILURES ? 'error' : 'starting';
+    const failures = Math.min(MAX_FAILURES, entry.record.failures + 1);
+    transition(entry, { failures, reason: reason || 'launch-failed', status: failures >= MAX_FAILURES ? 'error' : 'starting' });
     publish(entry);
     if (entry.record.status === 'error') showError(entry.record);
   }
@@ -70,7 +78,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         canRestart: () => current(entry, revision) && screenCurrent(),
         onPane: termId => {
           entry.record.termId = termId; entry.token = token; entry.record.ownerToken = token;
-          entry.record.status = 'starting'; publish(entry);
+          transition(entry, { status: 'starting' }); publish(entry);
         } });
       if (result?.cancelled) return;
       if (!result || !/^\d+$/.test(result.termId) || (result.conversationId !== null && !isValidConversationId(result.conversationId))) throw new Error('invalid resident launch result');
@@ -88,9 +96,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       entry.record.termId = result.termId;
       if (entry.record.conversationId === previousConversation) entry.record.conversationId = result.conversationId;
       entry.record.definitionHash = definitionHash(agent);
-      entry.record.error = ''; entry.record.reason = '';
       if (result.cwd) entry.record.cwd = result.cwd;
-      entry.record.status = 'running';
+      transition(entry, { status: 'running', needsRestart: false });
       entry.token = token;
       entry.record.ownerToken = token;
       entry.runningSince = now();
@@ -108,7 +115,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     for (const key of ['termId', 'engine', 'conversationId', 'definitionHash', 'cwd']) {
       if (restored[key] !== undefined) entry.record[key] = restored[key];
     }
-    entry.record.status = entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'running';
+    transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'running', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
   }
   async function recoverOwnership(entry) {
     if (!entry.restoreError) return;
@@ -116,6 +123,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (restored) adopt(entry, restored);
     else { entry.record.termId = null; entry.token = null; }
     entry.restoreError = null;
+    if (entry.retryAfterRestore && !entry.record.stopped && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) retry(entry);
+    entry.retryAfterRestore = false;
+    if (!restored) transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
+    publish(entry);
   }
   async function settle(entry) {
     if (closed || !validDefinitions) return;
@@ -129,19 +140,24 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     if (entry.record.stopped) {
       await release(entry);
-      entry.record.status = 'stopped';
+      transition(entry, { status: 'stopped', needsRestart: false });
       publish(entry);
       return;
     }
     if (entry.needsRestart && entry.record.failures < MAX_FAILURES) {
       await start(entry, !!entry.record.termId);
-      if (entry.record.status === 'running') entry.needsRestart = false;
       return;
     }
     if (entry.record.failures >= MAX_FAILURES) {
-      if (!entry.record.termId && retainErrorPane) {
-        const restored = await retainErrorPane({ ...entry.record });
-        adopt(entry, restored); publish(entry);
+      if (!entry.corrupt && !entry.record.termId && retainErrorPane && !entry.errorPaneAttempted && canLaunch()) {
+        entry.errorPaneAttempted = true;
+        try {
+          const restored = await retainErrorPane({ ...entry.record }, owned => { adopt(entry, owned); publish(entry); });
+          adopt(entry, restored); publish(entry);
+        } catch (error) {
+          if (error.residentPaneReleased) { entry.record.termId = null; entry.token = null; }
+          throw error;
+        }
       }
       showError(entry.record); return;
     }
@@ -159,7 +175,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   async function isolate(entry, operation) {
     try { await operation(); } catch (error) {
       console.warn('Resident operation:', error.message);
-      entry.record.status = 'error'; entry.record.reason = error.reason || 'launch-failed'; entry.record.error = residentMessage(entry.record.reason, entry.record.engine);
+      transition(entry, { status: 'error', reason: error.reason || 'launch-failed' });
       try { publish(entry); } catch (saveError) { console.error('Resident state could not be saved:', saveError.message); }
     }
   }
@@ -179,10 +195,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (JSON.stringify(next) !== JSON.stringify(entry.desired)) {
         entry.revision++;
         if (!entry.corrupt && !entry.restoreError) {
-          entry.record.failures = 0; entry.record.error = ''; entry.record.reason = '';
-          if (entry.record.status === 'error') entry.needsRestart = true;
+          retry(entry);
         }
       }
+      if (next && entry.record.status === 'error' && !entry.corrupt && !entry.restoreError && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) retry(entry);
       entry.desired = next;
     }
     return enqueue(async () => {
@@ -193,7 +209,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           entries.set(orphan.id, entry);
           if (orphan.termId) {
             let restored;
-            try { restored = await restore(orphan); } catch (error) { entry.restoreError = error.message; orphan.reason = error.reason || 'restore-failed'; orphan.error = residentMessage(orphan.reason, orphan.engine); orphan.status = 'error'; }
+            try { restored = await restore(orphan); } catch (error) { entry.restoreError = error.message; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' }); }
             if (restored) adopt(entry, restored); else if (!entry.restoreError) orphan.termId = null;
           }
         }
@@ -206,19 +222,20 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         const record = stored || { version: 1, id: agent.id, engine: agent.engine, stopped: false,
           status: 'starting', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' };
         const entry = { record, desired: agent, revision: 0, token: null, runningSince: null, corrupt };
-        if (corrupt) { console.warn('Resident record:', corrupt); record.status = 'error'; record.reason = 'record-corrupt'; record.error = residentMessage(record.reason, record.engine); record.failures = MAX_FAILURES; }
-        else if (record.error && !record.reason) { record.reason = 'launch-failed'; record.error = residentMessage(record.reason, record.engine); }
+        if (corrupt) { console.warn('Resident record:', corrupt); transition(entry, { status: 'error', reason: 'record-corrupt', failures: MAX_FAILURES }); }
+        else if (record.error && !record.reason) { transition(entry, { reason: 'launch-failed' }); }
         entries.set(agent.id, entry);
         publish(entry);
         // 保持役の復元は番号だけで判断せず、アダプター側で所有権を照合する。
         if (!corrupt) {
+          entry.retryAfterRestore = record.failures >= MAX_FAILURES;
           let restored;
-          try { restored = await restore({ ...record }); } catch (error) { entry.restoreError = error.message; record.reason = error.reason || 'restore-failed'; record.error = residentMessage(record.reason, record.engine); record.status = 'error'; }
+          try { restored = await restore({ ...record }); } catch (error) { entry.restoreError = error.message; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' }); }
           if (restored) adopt(entry, restored);
           else if (!entry.restoreError) record.termId = null;
-          if (!entry.restoreError && (record.definitionHash !== definitionHash(agent) || ['cli-missing', 'claude-outdated'].includes(record.reason))) {
-            if (record.failures >= MAX_FAILURES) entry.needsRestart = true;
-            record.failures = 0; record.error = ''; record.reason = '';
+          if (!entry.restoreError && !record.stopped && !['record-corrupt', 'duplicate-panes'].includes(record.reason)) {
+            retry(entry);
+            entry.retryAfterRestore = false;
           }
         }
       }
@@ -228,8 +245,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         if (JSON.stringify(next) !== JSON.stringify(entry.desired)) {
           entry.revision++;
           if (!entry.corrupt && !entry.restoreError) {
-            entry.record.failures = 0; entry.record.error = ''; entry.record.reason = '';
-            if (entry.record.status === 'error') entry.needsRestart = true;
+            retry(entry);
+            entry.retryAfterRestore = false;
           }
         }
         entry.desired = next;
@@ -241,15 +258,16 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const entry = entries.get(id);
     if (!entry || !entry.desired) return Promise.reject(new Error('resident agent not found'));
     if (entry.corrupt) return Promise.reject(new Error(entry.corrupt));
+    if (!stopped && !entry.record.stopped && entry.record.status !== 'error' && entry.record.failures < MAX_FAILURES && entry.record.termId) return enqueue(() => {});
     entry.revision++;
+    if (!stopped) retry(entry);
     entry.record.stopped = stopped;
-    if (!stopped) { entry.needsRestart = true; entry.record.reason = ''; entry.record.failures = 0; entry.record.error = ''; entry.record.status = entry.record.termId ? 'running' : 'starting'; }
     publish(entry); // 停止要求はプロセス終了待ちより前に永続化する。
     return enqueue(async () => {
       await recoverOwnership(entry);
       if (stopped) {
         await release(entry);
-        entry.record.status = 'stopped';
+        transition(entry, { status: 'stopped', needsRestart: false });
         publish(entry);
       } else await settle(entry);
     });
@@ -270,11 +288,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
             if (closed || entry.record.stopped || entry.token !== token) return;
             if (live === false || live?.exited === true) {
               if (live?.paneLost) await release(entry);
-              entry.needsRestart = true;
-              if (live?.permanent) entry.record.failures = MAX_FAILURES - 1;
+              transition(entry, { needsRestart: true, failures: live?.permanent ? MAX_FAILURES - 1 : entry.record.failures });
               failed(entry, live?.reason || 'cli-exited');
-            } else if (live === true && entry.runningSince !== null && now() - entry.runningSince >= STABLE_RUNNING_MS && entry.record.failures) {
-              entry.record.failures = 0;
+            } else if (live === true) {
+              transition(entry, { status: 'running', failures: entry.runningSince !== null && now() - entry.runningSince >= STABLE_RUNNING_MS ? 0 : entry.record.failures });
               publish(entry);
             }
           }

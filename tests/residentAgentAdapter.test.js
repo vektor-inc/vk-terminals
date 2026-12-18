@@ -130,3 +130,31 @@ test('A5: 初回起動と後始末が両方失敗してもペインの所有権�
   assert.equal(registered, '9');
   assert.equal(adapter.owns('9'), true);
 });
+
+for (const conversationId of [null, OTHER]) {
+  test(`A17: 新規会話では古いcwdを捨てて設定の開始フォルダを使う (${conversationId})`, async t => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-cwd-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const files = createResidentFiles(directory);
+    let created;
+    const adapter = createResidentAdapter({ dataDirectory: directory, files, getPty: () => null, getStartupDir: () => directory,
+      createPane: async cwd => { created = cwd; return { termId: '9' }; }, send() {}, shell: () => '/bin/zsh', executable: process.execPath,
+      restart: async (id, engine, cmd, current, prepare) => { prepare({}); return true; } });
+    await adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex' }, agents: [],
+      cwd: os.tmpdir(), conversationId, token: TOKEN, isCurrent: () => true, onPane() {} });
+    assert.equal(created, fs.realpathSync(directory));
+  });
+}
+for (const cleanupFails of [false, true]) {
+  test(`A18: 異常表示ペインの書き込み失敗も所有権を登録して回収する (${cleanupFails})`, async t => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-error-pane-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    let stopped = 0, registered;
+    const adapter = createResidentAdapter({ dataDirectory: directory, getStartupDir: () => directory,
+      createPane: async () => ({ termId: '9' }), stopPane: async () => { stopped++; if (cleanupFails) throw new Error('cleanup failed'); } });
+    // 専用フォルダを用意しないことで atomicWrite を必ず失敗させる。
+    await assert.rejects(adapter.retainErrorPane({ id: 'one' }, owned => { registered = owned; }));
+    assert.equal(registered.termId, '9'); assert.equal(stopped, 1);
+    assert.equal(adapter.owns('9'), cleanupFails);
+  });
+}

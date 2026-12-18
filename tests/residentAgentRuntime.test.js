@@ -325,16 +325,82 @@ test('A4: 終了待ちの生存確認結果は失敗を加算しない', async (
   assert.equal(f.launches.length, 1);
 });
 
-test('U2: 保持役なしでアプリを起動し直しても異常理由のペインを復元する', async () => {
+test('U2/A16: 保持役なしでアプリを起動し直すと失敗回数を戻して起動する', async () => {
   const f = fixture();
   await f.runtime.reconcile({ agents: [agent()], error: '' });
   f.setLive(false);
   for (let i = 0; i < 3; i++) await f.runtime.tick();
   const next = fixture({ files: f.options.files, retainErrorPane: async () => ({ termId: '9', token: UUID }) });
   await next.runtime.reconcile({ agents: [agent()], error: '' });
-  assert.equal(next.runtime.states()[0].status, 'error');
-  assert.equal(next.runtime.states()[0].termId, '9');
-  assert.equal(next.launches.length, 0);
+  assert.equal(next.runtime.states()[0].status, 'running');
+  assert.equal(next.runtime.states()[0].termId, '1');
+  assert.equal(next.launches.length, 1);
   await next.runtime.stop('one');
-  assert.equal(next.stops[0].termId, '9');
+  assert.equal(next.stops[0].termId, '1');
+});
+
+// レビュー4回目: 操作と復旧の入口ごとに、同じ状態の組を検証する。
+test('A15: 稼働中の再開の連打は応答や書きかけに触れない', async () => {
+  const f = fixture(); await f.runtime.reconcile({ agents: [agent()] });
+  f.setScreen(idleScreen('入力中'));
+  await Promise.all([f.runtime.resume('one'), f.runtime.resume('one'), f.runtime.resume('one')]);
+  assert.equal(f.launches.length, 1); assert.equal(f.stops.length, 0);
+});
+for (const reason of ['cli-exited', 'launch-failed', 'launcher-timeout', 'cli-missing', 'claude-outdated', 'ownership-mismatch', 'restore-failed', 'unknown']) {
+  test(`A16/U4: ${reason} はアプリ再起動と同内容の保存で3回まで再試行する`, async () => {
+    const f = fixture(); await f.runtime.reconcile({ agents: [agent()] });
+    const record = { ...f.stored.get('one'), status: 'error', failures: 3, reason, error: 'error' };
+    f.stored.set('one', record);
+    const next = fixture({ files: f.options.files });
+    await next.runtime.reconcile({ agents: [agent()] });
+    assert.equal(next.launches.length, 1); assert.equal(next.runtime.states()[0].failures, 0);
+    next.setLive(false); for (let i = 0; i < 3; i++) await next.runtime.tick();
+    assert.equal(next.runtime.states()[0].failures, 3);
+    const count = next.launches.length;
+    await next.runtime.reconcile({ agents: [agent()] });
+    assert.equal(next.launches.length, count + 1); assert.equal(next.runtime.states()[0].failures, 0);
+    await next.runtime.stop('one');
+    const stopped = fixture({ files: f.options.files }); await stopped.runtime.reconcile({ agents: [agent()] });
+    assert.equal(stopped.launches.length, 0);
+  });
+}
+test('A18: 異常ペインの作成失敗は同じ起動中に繰り返さず、ウィンドウ無しと記録破損は作らない', async () => {
+  let attempts = 0, window = false;
+  const f = fixture({ canLaunch: () => window, retainErrorPane: async () => { attempts++; throw new Error('write failed'); } });
+  await f.runtime.reconcile({ agents: [agent()] });
+  window = true; await f.runtime.tick(); f.setLive(false);
+  for (let i = 0; i < 3; i++) await f.runtime.tick();
+  const broken = fixture({ files: { read() { throw new Error('corrupt'); }, save() { throw new Error('must not save'); } }, retainErrorPane: async () => { attempts++; } });
+  await broken.runtime.reconcile({ agents: [agent()] }); await broken.runtime.tick();
+  assert.equal(attempts, 0);
+  const missing = fixture({ launch: async () => { throw new Error('no CLI'); }, retainErrorPane: f.options.retainErrorPane, canLaunch: () => window });
+  await missing.runtime.reconcile({ agents: [agent()] }); await missing.runtime.tick();
+  window = false; await missing.runtime.tick(); assert.equal(attempts, 0);
+  window = true; await missing.runtime.tick();
+  for (let i = 0; i < 4; i++) await missing.runtime.tick();
+  assert.equal(attempts, 1);
+});
+test('A19: 所有権の復元と一時的な生存確認例外の回復は保存・通知からも理由を消す', async () => {
+  let fail = true;
+  const f = fixture({ restore: async () => { if (fail) throw new Error('temporary'); return { termId: '9', token: UUID }; } });
+  await f.runtime.reconcile({ agents: [agent()] });
+  fail = false; await f.runtime.tick();
+  for (const value of [f.runtime.states()[0], f.stored.get('one'), f.notifications.at(-1)]) {
+    assert.equal(value.status, 'running'); assert.equal(value.error, ''); assert.equal(value.reason, '');
+  }
+  // 一時的な生存確認エラーが消えた場合も保存と通知を確かめる。
+  const g = fixture({ alive: async () => { if (fail) throw new Error('temporary'); return true; } });
+  await g.runtime.reconcile({ agents: [agent()] }); fail = true; await g.runtime.tick();
+  fail = false; await g.runtime.tick();
+  assert.equal(g.stored.get('one').status, 'running'); assert.equal(g.notifications.at(-1).reason, '');
+});
+
+
+test('A16: 上限後の所有権復元が一時的に失敗しても、回復したら試行回数を戻す', async () => {
+  const f = fixture(); await f.runtime.reconcile({ agents: [agent()] });
+  f.stored.set('one', { ...f.stored.get('one'), failures: 3, status: 'error', reason: 'cli-exited', error: 'error' });
+  let fail = true;
+  const g = fixture({ files: f.options.files, restore: async () => { if (fail) throw new Error('temporary'); return { termId: '9', token: UUID }; } });
+  await g.runtime.reconcile({ agents: [agent()] }); fail = false; await g.runtime.tick();
+  assert.equal(g.launches.length, 1); assert.equal(g.runtime.states()[0].failures, 0);
 });

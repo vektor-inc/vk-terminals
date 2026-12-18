@@ -166,7 +166,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (!process) return false;
       if (!result.lstart) return null;
       if (!isSameProcessStart(process.lstart, result.lstart)) return false;
-      return true;
+      // ランナーは CLI を起動する前から結果ファイルを書くため、ランナーが動いているだけでは CLI の生存とは言えない。
+      // CLI（ランナーの子プロセス）が実在するときだけ true を返し、まだ見えないあいだは不明として扱う。
+      for (const candidate of processes.values()) if (candidate.ppid === result.pid) return true;
+      return null;
     } catch (error) {
       if (error.code === 'ENOENT') {
         const age = Date.now() - fs.statSync(owner.file).mtimeMs;

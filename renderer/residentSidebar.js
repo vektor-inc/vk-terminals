@@ -117,11 +117,11 @@
    * サイドバーのグループを作る。依存は呼び出し側から受け取る。
    *
    * @param {object} deps 依存。ipc・getPane・getShownPaneId・showPane・focusPane・hideShownPane・confirmStop・
-   *   openEditor・createHeader・backgroundReason・document・onAgentState
+   *   openEditor・createHeader・backgroundReason・document・onAgentState・onDefinitionsLoaded
    * @returns {object} section と、読み込み・更新・状態反映の操作
    */
   function createResidentSidebar(deps) {
-    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {} } = deps;
+    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {} } = deps;
     const view = {
       loaded: false, definitions: [], readError: '', availability: { supported: true, reason: null },
       states: new Map(), operations: new Map(), failures: new Map(), keys: new Map(),
@@ -382,8 +382,15 @@
       view.operations.set(id, action);
       view.failures.delete(id);
       view.pendingResume.delete(id);
+      // 動いていない状態からの再開だけを「再開しました」の読み上げ待ちにする（すでに動いているなら何も起きない）。
+      const waitsForStart = action === 'resume' && ['stopped', 'error'].includes(model.state?.status);
       updateCard(entry, modelOf(agent));
       const hadFocus = document.activeElement === entry.toggle;
+      // 応答を待つ間に、利用者が別の場所をクリックする・別の要素へフォーカスを移したかを覚える。
+      let movedAway = false;
+      const markMoved = event => { if (event.type === 'pointerdown' ? !entry.toggle.contains(event.target) : event.target !== entry.toggle) movedAway = true; };
+      document.addEventListener('pointerdown', markMoved, true);
+      document.addEventListener('focusin', markMoved, true);
       try {
         const states = await ipc.invoke(`resident-agents:${action}`, id);
         applyStates(states);
@@ -392,11 +399,10 @@
           if (after?.status !== 'stopped') throw new Error('not stopped');
           hideShownPane(model.state?.termId);
           announce(`${agent.name}を停止しました`);
-        } else if (after?.status === 'running' && paneOf(after)) {
-          announce(`${agent.name}を再開しました`);
-        } else if (after?.status === 'starting' || after?.status === 'running') {
-          // ペインの作成に失敗して自動で再試行している間などは、まだ動いていない。動き出した通知で読み上げる。
-          view.pendingResume.add(id);
+        } else {
+          // 応答でも後続の通知でも同じ判定で読み上げる（起動中・CLI の生存が未確認のあいだは待つ）。
+          if (waitsForStart) view.pendingResume.add(id);
+          settleResumeAnnouncements();
         }
       } catch (error) {
         const text = action === 'stop' ? TEXT.stopFailed : TEXT.resumeFailed;
@@ -404,13 +410,15 @@
         view.pendingResume.delete(id);
         announce(text);
       } finally {
+        document.removeEventListener('pointerdown', markMoved, true);
+        document.removeEventListener('focusin', markMoved, true);
         view.operations.delete(id);
         const latest = view.cards.get(id);
         if (latest) {
           updateCard(latest, modelOf(agent));
           // 応答を待つ間に別の要素へ移っていたら、入力中のフォーカスを奪わない。ボタンの作り直しで行き先を失ったときだけ戻す。
           const active = document.activeElement;
-          if (hadFocus && (!active || active === document.body)) latest.toggle.focus();
+          if (hadFocus && !movedAway && (!active || active === document.body)) latest.toggle.focus();
         }
       }
     }
@@ -431,13 +439,14 @@
       settleResumeAnnouncements();
     }
 
-    // 再開の応答時にまだ動いていなかったカードを、動き出した時点で読み上げる。止まった・異常・削除なら読み上げずに終える。
+    // 再開を待つカードを、状態に合わせて続行・読み上げ・終了する。起動中は待ち、CLI の生存を確かめて（liveConfirmed）
+    // ペインも動いたら一度だけ読み上げる。止まった・異常・削除なら読み上げずに終える。
     function settleResumeAnnouncements() {
       for (const id of [...view.pendingResume]) {
         const state = view.states.get(id);
         const agent = view.definitions.find(item => item.id === id);
         if (!state || !agent || (state.status !== 'starting' && state.status !== 'running')) view.pendingResume.delete(id);
-        else if (state.status === 'running' && paneOf(state)) {
+        else if (state.status === 'running' && state.liveConfirmed === true && paneOf(state)) {
           view.pendingResume.delete(id);
           announce(`${agent.name}を再開しました`);
         }
@@ -460,13 +469,18 @@
       const known = new Map();
       for (const state of Array.isArray(states) ? states : []) if (state && typeof state.id === 'string') known.set(state.id, state);
       view.states = known;
-      view.pendingResume.clear();
+      // 読み込みでは保留を消さない。関係のないカードの再開を待つ読み上げを失うため。状態に合わせて続行・読み上げ・終了する。
+      settleResumeAnnouncements();
       for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) view.keys.delete(id);
       // 初回の表示や再読み込みは読み上げず、以後の変化だけを読み上げる。
       for (const agent of view.definitions) view.keys.set(agent.id, modelOf(agent).key);
       view.loaded = true;
+      // 読み込みでは保留を消さない。関係のないカードの再開を待つ読み上げを失うため。状態に合わせて続行・読み上げ・終了する。
+      settleResumeAnnouncements();
       render();
       if (focus) focusTarget(focus);
+      // 最新の読み込みが定義を反映した直後に、画面側の名前の表示（ペインの見出しなど）を合わせる。
+      onDefinitionsLoaded();
     }
 
     return {

@@ -3523,6 +3523,7 @@ function createResidentAgentsGroup() {
     createHeader: createSidebarSectionHeader,
     backgroundReason: BACKGROUND_WORK_REASON,
     onAgentState: handleResidentAgentState,
+    onDefinitionsLoaded: refreshResidentPaneNames,
   });
   residentSidebar.load();
   return residentSidebar.section;
@@ -5783,6 +5784,8 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   const shownTermId = terminals[view.selectedId]?.termId;
   const agentId = residentSidebar?.agentIdForTermId(shownTermId) || null;
   const restoreIds = ResidentPaneView.panesToRestore(view.stashedIds, tree.stashOrder || [], terminals);
+  // 再描画で #root の子が差し替わりフォーカスが外れるため、直前にフォーカスしていた要素を覚えておく（しまう操作のあと戻す）。
+  const focusedBefore = focus === 'none' ? document.activeElement : null;
   paneFocusMode = null;
   tree.order = tree.order.filter(id => id !== view.selectedId);
   for (const id of restoreIds) unstashPane(id, { renderNow: false });
@@ -5791,6 +5794,8 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   if (sizing) { tree.colFr = sizing.colFr; tree.rowFr = sizing.rowFr; }
   focusedPaneId = [focusPaneId, view.focusedPaneId].find(id => id && tree.order.includes(id)) || tree.order[0] || null;
   render();
+  // 直前の要素が文書に残っていて、再描画でフォーカスを失っただけなら戻す。ペインごと消えた要素には戻さない。
+  if (focusedBefore && focusedBefore !== document.body && focusedBefore.isConnected && (!document.activeElement || document.activeElement === document.body)) focusedBefore.focus({ preventScroll: true });
   requestAnimationFrame(() => {
     fitAll();
     if (focusPaneId && paneExists(focusPaneId)) { focusPane(focusPaneId); return; }
@@ -10237,11 +10242,11 @@ VKIpc.on('terminal:auto-input', (termId) => {
 
 // 定義 ID を指定する将来の編集入口も同じモーダルへ接続する。
 // 編集画面を閉じたら、サイドバーの一覧を読み直して押したボタンへフォーカスを戻す。
-const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTraps, escapeLayers, createSingleOpenGuard, models: window.VKClaudeModel, onClosed: () => Promise.resolve(residentSidebar?.afterEditorClosed()).then(refreshResidentPaneNames) });
+const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTraps, escapeLayers, createSingleOpenGuard, models: window.VKClaudeModel, onClosed: () => residentSidebar?.afterEditorClosed() });
 
 // 常駐エージェントの状態・定義の変更を、サイドバーの一覧へ反映する。
 VKIpc.on('resident-agents:changed', state => residentSidebar?.applyChanged(state));
-VKIpc.on('resident-agents:definitions-changed', () => Promise.resolve(residentSidebar?.load()).then(refreshResidentPaneNames));
+VKIpc.on('resident-agents:definitions-changed', () => residentSidebar?.load());
 
 // 定義を読み直したあと、表示中の常駐ペインの見出しと「しまう」の名前を新しい定義に合わせる。名前は文字として入れる（HTML として解釈しない）。
 function refreshResidentPaneNames() {

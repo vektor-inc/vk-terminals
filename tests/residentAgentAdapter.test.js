@@ -69,7 +69,10 @@ test('A2: 非同期プロセス表の取得失敗は不明、PIDの消失だけ�
     listProcesses: async () => { if (!table) throw new Error('timeout'); return table; } });
   await adapter.restore({ id: 'one' });
   assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), null);
-  table = new Map([[123, { lstart: 'Fri Dec 18 10:00:00 2026' }]]);
+  // ランナーだけが動いていて、CLI（子プロセス）がまだ無いあいだは、生存とは言わない（起動に失敗しているかもしれない）。
+  table = new Map([[123, { pid: 123, ppid: 1, lstart: 'Fri Dec 18 10:00:00 2026' }]]);
+  assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), null);
+  table.set(124, { pid: 124, ppid: 123, lstart: 'Fri Dec 18 10:00:01 2026' });
   assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), true);
   table.clear();
   assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), false);

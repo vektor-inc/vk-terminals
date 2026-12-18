@@ -454,3 +454,38 @@ test('U5: 壊れた実行記録は案内どおり定義を削除・作り直す�
   assert.equal(files.read('one').status, 'running');
   await f.runtime.close();
 });
+
+test('生存の確認の印は、起動直後は無く、tick の生存確認で付き、失敗・停止・再起動で下りる。起動票には保存しない', async () => {
+  const f = fixture();
+  f.setLive(null);
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  // 起動の成功を通知した時点（CLI の起動結果が出る前）では、running でも印は無い。
+  assert.equal(f.runtime.states()[0].status, 'running');
+  assert.equal(f.runtime.states()[0].liveConfirmed, false);
+  assert.equal(f.notifications.at(-1).liveConfirmed, false);
+  // 生存を確かめられない（不明）あいだは付かない。
+  await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].liveConfirmed, false);
+  // 生存を確かめたら付き、通知にも載る。記録（起動票）の形は変えない。
+  f.setLive(true);
+  await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].liveConfirmed, true);
+  assert.equal(f.notifications.at(-1).liveConfirmed, true);
+  assert.equal('liveConfirmed' in f.stored.get('one'), false);
+  // CLI が終了していたら、失敗として下りる。
+  f.setLive({ exited: true, reason: 'cli-missing' });
+  await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].liveConfirmed, false);
+  assert.equal(f.notifications.at(-1).liveConfirmed, false);
+  // 再び確認できたあと、停止でも下りる。
+  f.setLive(true);
+  await f.runtime.resume('one');
+  await f.runtime.tick();
+  await f.runtime.stop('one');
+  assert.equal(f.runtime.states()[0].liveConfirmed, false);
+  // 再開した新しい起動は、確認するまで未確認。
+  f.setLive(null);
+  await f.runtime.resume('one');
+  assert.equal(f.runtime.states()[0].status, 'running');
+  assert.equal(f.runtime.states()[0].liveConfirmed, false);
+});

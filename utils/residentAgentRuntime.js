@@ -25,12 +25,15 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     queue = result.catch(() => {}); // 呼び出し元へ失敗を返し、後続の停止操作は受け付ける。
     return result;
   }
+  // liveConfirmed は「この起動の CLI が生きていることを確かめた」印。画面への通知と states() にだけ載せ、記録（起動票のファイル）には保存しない。
   function publish(entry) {
     const serialized = JSON.stringify(entry.record);
-    if (entry.published === serialized) return;
-    if (!entry.corrupt) files.save(entry.record);
+    const confirmed = entry.liveConfirmed === true;
+    if (entry.published === serialized && entry.publishedConfirmed === confirmed) return;
+    if (!entry.corrupt && entry.published !== serialized) files.save(entry.record);
     entry.published = serialized;
-    notify({ ...entry.record });
+    entry.publishedConfirmed = confirmed;
+    notify({ ...entry.record, liveConfirmed: confirmed });
   }
   function current(entry, revision) {
     return !closed && validDefinitions && entry.desired && !entry.record.stopped && entry.revision === revision;
@@ -43,6 +46,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       entry.record.error = '3 回続けて起動が止まったため、自動の起動を止めました。' + entry.record.error;
     }
     entry.needsRestart = needsRestart;
+    // 動いていない状態へ移ったら、生存の確認は無効にする。
+    if (status !== 'running') entry.liveConfirmed = false;
   }
   function retry(entry) {
     const needsRestart = entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
@@ -71,6 +76,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (entry.record.engine !== agent.engine) entry.record.conversationId = null;
     entry.record.engine = agent.engine;
     const token = randomUUID();
+    entry.liveConfirmed = false; // 新しい起動は、生存を確かめるまで未確認。
     const previousConversation = entry.record.conversationId;
     try {
       const result = await launch({ termId: replacing ? entry.record.termId : null, definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), cwd: entry.record.cwd, conversationId: entry.record.conversationId, token,
@@ -98,6 +104,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       entry.record.definitionHash = definitionHash(agent);
       if (result.cwd) entry.record.cwd = result.cwd;
       transition(entry, { status: 'running', needsRestart: false });
+      entry.liveConfirmed = false;
       entry.token = token;
       entry.record.ownerToken = token;
       entry.runningSince = now();
@@ -111,6 +118,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   function adopt(entry, restored) {
     entry.token = restored.token; entry.record.ownerToken = restored.token;
+    entry.liveConfirmed = false; // 復元しただけでは未確認。次の生存確認で印を付ける。
     entry.runningSince = now();
     for (const key of ['termId', 'engine', 'conversationId', 'definitionHash', 'cwd']) {
       if (restored[key] !== undefined) entry.record[key] = restored[key];
@@ -277,7 +285,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     reconcile,
     stop: id => setStopped(id, true),
     resume: id => setStopped(id, false),
-    states: () => [...entries.values()].map(entry => ({ ...entry.record })),
+    states: () => [...entries.values()].map(entry => ({ ...entry.record, liveConfirmed: entry.liveConfirmed === true })),
     tick: () => enqueue(async () => {
       if (closed || !validDefinitions) return;
       for (const entry of entries.values()) {
@@ -293,6 +301,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
               failed(entry, live?.reason || 'cli-exited');
             } else if (live === true) {
               transition(entry, { status: 'running', failures: entry.runningSince !== null && now() - entry.runningSince >= STABLE_RUNNING_MS ? 0 : entry.record.failures });
+              entry.liveConfirmed = true;
               publish(entry);
             }
           }

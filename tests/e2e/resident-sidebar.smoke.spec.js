@@ -278,9 +278,9 @@ test('表示中の常駐エージェントを改名すると、ペインの見�
 });
 
 // 実際のサイドバーとは別に、応答を自分で返せる通信を渡した常駐サイドバーを画面へ作る（再開・停止の応答待ちを再現する）。
-async function mountFakeSidebar(win, { state, pane }) {
-  await win.evaluate(({ state, pane }) => {
-    const calls = { announced: [], resolve: {}, status: state };
+async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 'Fake', role: '' }] }) {
+  await win.evaluate(({ state, pane, agents }) => {
+    const calls = { announced: [], resolve: {}, status: state, agents };
     const root = document.createElement('div');
     root.id = 'fake-sidebar-root';
     const outside = document.createElement('input');
@@ -292,9 +292,9 @@ async function mountFakeSidebar(win, { state, pane }) {
       document,
       ipc: {
         invoke: (channel, id) => {
-          if (channel === 'resident-agents:read') return Promise.resolve({ agents: [{ id: 'f1', name: 'Fake', role: '' }] });
+          if (channel === 'resident-agents:read') return Promise.resolve({ agents: calls.agents });
           if (channel === 'resident-agents:availability') return Promise.resolve({ supported: true, reason: null });
-          if (channel === 'resident-agents:states') return Promise.resolve([calls.status]);
+          if (channel === 'resident-agents:states') return Promise.resolve(calls.states || [calls.status]);
           return new Promise(resolve => { calls.resolve[channel] = value => resolve(value); });
         },
       },
@@ -309,7 +309,7 @@ async function mountFakeSidebar(win, { state, pane }) {
     new MutationObserver(() => { if (mount.section.querySelector('.resident-agents-live').textContent) log.push(mount.section.querySelector('.resident-agents-live').textContent); })
       .observe(mount.section.querySelector('.resident-agents-live'), { childList: true, characterData: true, subtree: true });
     window.__fake = { mount, calls, log };
-  }, { state, pane });
+  }, { state, pane, agents });
   await win.evaluate(() => window.__fake.mount.load());
 }
 
@@ -329,10 +329,15 @@ test('再開の応答がペイン無しの起動中なら読み上げず、動�
     await win.evaluate(() => window.__fake.mount.announce('MARK-1'));
     await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-1'))).toBe(true);
     expect(await win.evaluate(() => window.__fake.log.filter(text => text.includes('再開しました')))).toEqual([]);
-    // 再試行が成功してペインが動き出したら、一度だけ読み上げる。
-    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }); });
+    // ランナーだけが動いて CLI の生存を確かめていない間は、ペインがあっても読み上げない。
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: false }); });
+    await win.evaluate(() => window.__fake.mount.announce('MARK-0'));
+    await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-0'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.log.filter(text => text.includes('再開しました')))).toEqual([]);
+    // 生存を確かめたら、一度だけ読み上げる。
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }));
     await expect.poll(() => win.evaluate(() => window.__fake.log.filter(text => text === 'Fakeを再開しました').length)).toBe(1);
-    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }));
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }));
     await win.evaluate(() => window.__fake.mount.announce('MARK-2'));
     await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-2'))).toBe(true);
     expect(await win.evaluate(() => window.__fake.log.filter(text => text === 'Fakeを再開しました').length)).toBe(1);
@@ -351,7 +356,7 @@ test('再開の応答が起動中のあと、再試行の末に異常になっ�
     await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
     await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'error', termId: null, reason: 'launch-failed', error: '起動できません' }));
     // 異常のあとで動き出した通知が来ても、前の再開の成功としては読み上げない。
-    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }); });
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }); });
     await win.evaluate(() => window.__fake.mount.announce('MARK-1'));
     await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-1'))).toBe(true);
     expect(await win.evaluate(() => window.__fake.log.filter(text => text.includes('再開しました')))).toEqual([]);
@@ -387,6 +392,112 @@ test('停止の応答待ちの間に別の要素へ移ったら、応答が届�
     await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null }]));
     await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
     await expect(toggle).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 再開の応答待ち中に関係のない読み込みや別の定義の保存があっても、読み上げを失わない
+// @check 別カードの定義が読み直されても再開待ちは残り、生存の確認後に一度だけ読み上げる。停止・削除で終わった待ちは読み上げない。
+test('再開を待つ間に定義が読み直されても読み上げを失わず、削除された待ちは読み上げない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const agents = [{ id: 'f1', name: 'Fake', role: '' }, { id: 'f2', name: 'Other', role: '' }];
+    await mountFakeSidebar(win, { agents, pane: { displayStatus: 'idle', backgroundWorkRunning: false }, state: { id: 'f1', status: 'stopped', termId: null } });
+    await win.evaluate(() => {
+      window.__fake.calls.states = [{ id: 'f1', status: 'stopped', termId: null }, { id: 'f2', status: 'stopped', termId: null }];
+      return window.__fake.mount.load();
+    });
+    await win.locator('#fake-sidebar-root .resident-card[data-id="f1"] .resident-card-toggle').click();
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:resume']([{ id: 'f1', status: 'starting', termId: null }, { id: 'f2', status: 'stopped', termId: null }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    // 別の常駐の編集・保存で、定義と状態が読み直される（f1 はまだ起動中）。
+    await win.evaluate(() => {
+      window.__fake.calls.states = [{ id: 'f1', status: 'starting', termId: null }, { id: 'f2', status: 'stopped', termId: null }];
+      return window.__fake.mount.load();
+    });
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }); });
+    await expect.poll(() => win.evaluate(() => window.__fake.log.filter(text => text === 'Fakeを再開しました').length)).toBe(1);
+
+    // 削除された定義の待ちは、読み直しで終わり、あとから動き出しても読み上げない。
+    await win.evaluate(() => { window.__fake.calls.states = [{ id: 'f2', status: 'stopped', termId: null }]; });
+    await win.locator('#fake-sidebar-root .resident-card[data-id="f2"] .resident-card-toggle').click();
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:resume']([{ id: 'f2', status: 'starting', termId: null }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f2'))).toBe(false);
+    await win.evaluate(() => { window.__fake.calls.agents = [window.__fake.calls.agents[0]]; window.__fake.calls.states = [{ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }]; return window.__fake.mount.load(); });
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f2', status: 'running', termId: 't9', liveConfirmed: true }));
+    await win.evaluate(() => window.__fake.mount.announce('MARK-1'));
+    await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-1'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.log.filter(text => text === 'Otherを再開しました').length)).toBe(0);
+  } finally { await closeApp(running); }
+});
+
+// @title 表示中の停止の応答待ちに別の場所へ移っても、フォーカスを奪われない
+// @check 別のサイドバーボタンへ移る・空白をクリックして選択を外すと、停止の再描画のあとも移った先のまま。待たずにいれば「再開」に残る。
+test('表示中の常駐の停止を待つ間に別のサイドバーボタンへ移っても、停止の再描画でフォーカスを失わない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const alpha = card(win, 'a1');
+    await alpha.locator('.resident-card-main').click();
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    // 停止の応答を、こちらが許すまで止める。
+    await win.evaluate(() => {
+      const original = window.VKIpc.invoke.bind(window.VKIpc);
+      window.__gate = new Promise(resolve => { window.__openGate = resolve; });
+      window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
+    });
+    await alpha.locator('.resident-card-toggle').click();
+    await win.locator('#sidebar-settings button').first().focus();
+    await win.evaluate(() => window.__openGate());
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('停止中');
+    await expect(win.locator('.pane')).toHaveCount(1);
+    await expect(win.locator('#sidebar-settings button').first()).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 表示中の停止の応答待ちに空白をクリックしても、フォーカスを奪われない
+// @check 待機中に空白をクリックして選択を外した場合も、停止後に「再開」へ戻されない。
+test('表示中の常駐の停止を待つ間に空白をクリックしたら、停止後も「再開」へフォーカスを戻さない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const alpha = card(win, 'a1');
+    await alpha.locator('.resident-card-main').click();
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await win.evaluate(() => {
+      const original = window.VKIpc.invoke.bind(window.VKIpc);
+      window.__gate = new Promise(resolve => { window.__openGate = resolve; });
+      window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
+    });
+    await alpha.locator('.resident-card-toggle').click();
+    // フォーカスできない余白をクリックして、フォーカスを外す。
+    const box = await win.locator('#resident-agents-body').boundingBox();
+    await win.mouse.click(box.x + box.width - 1, box.y + box.height - 1);
+    expect(await win.evaluate(() => document.activeElement === document.body)).toBe(true);
+    await win.evaluate(() => window.__openGate());
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('停止中');
+    await expect(win.locator('.pane')).toHaveCount(1);
+    expect(await win.evaluate(() => document.activeElement === document.body)).toBe(true);
+  } finally { await closeApp(running); }
+});
+
+// @title 「再読み込み」でも、ペインの見出しと「しまう」が新しい名前になる
+// @check サイドバーが定義を読み直したら、表示中のペインの名前も合わせる（編集画面の終了に限らない）。
+test('サイドバーの定義の読み直しだけでも、表示中のペインの見出しと「しまう」が新しい名前になる', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win, tmpHome } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    const pane = win.locator('.pane');
+    await expect(pane.locator('.resident-pane-name')).toHaveText('Alpha');
+    require('fs').writeFileSync(require('path').join(tmpHome, '.vk-terminals', 'resident-agents.json'), JSON.stringify({ version: 1, agents: [residentDefinition('a1', 'Renamed')] }));
+    // エラー表示の「再読み込み」ボタンが呼ぶのと同じ読み込み。
+    await win.evaluate(() => residentSidebar.load());
+    await expect(pane.locator('.resident-pane-name')).toHaveText('Renamed');
+    await expect(pane.locator('.btn-resident-hide')).toHaveAttribute('aria-label', 'Renamedをしまう');
   } finally { await closeApp(running); }
 });
 

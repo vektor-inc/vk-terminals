@@ -168,9 +168,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (!entry.restoreError) return true;
     let restored;
     try { restored = await restore({ ...entry.record }); } catch (error) {
+      if (!entry.desired) return false; // 照合の間に定義が無くなったものは、例外も採用せず、手放す調停に任せる。
       console.warn('Resident ownership recovery:', error.message);
       return false;
     }
+    if (!entry.desired) return false; // 照合の間に定義が無くなったものは、結果を採用せず、手放す調停に任せる。
     if (restored) adopt(entry, restored);
     else { entry.record.termId = null; entry.token = null; }
     entry.restoreError = null;
@@ -300,7 +302,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       const toConfirm = await restorePendingEntries();
       // 定義が保存直後に変わることもあるため、作成後に最新の一覧を使う。
       for (const entry of entries.values()) {
-        if (entry.restorePending) continue; // 復元が済んでいないものは、復元より先に調停しない（次の tick で復元する）。
+        if (entry.restorePending && entry.desired) continue; // 復元が済んでいないものは、復元より先に調停しない（次の tick で復元する）。定義が無いものは手放す。
         const next = agents.find(agent => agent.id === entry.record.id) || null;
         if (JSON.stringify(next) !== JSON.stringify(entry.desired)) {
           entry.revision++;
@@ -324,11 +326,16 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     for (const entry of [...entries.values()]) {
       if (!entry.restorePending) continue;
       if (closed || !validDefinitions) break; // 定義が直るか次の調停で、残りを復元する。
-      if (!entry.desired) { entry.restorePending = false; continue; } // 復元待ちの間に定義が無くなったものは、復元せず手放す（調停が引き取る）。
+      if (!entry.desired) continue; // 復元待ちの間に定義が無くなったものは、復元せず手放す（調停が引き取る）。印は下ろさず、定義が戻れば次の復元で扱う。
       const record = entry.record;
+      let discarded = false; // 復元の間に定義が無くなったら、結果も例外も採用せず捨てる（手放しは調停に任せる）。
       try {
         let restored;
-        try { restored = await restore({ ...record }); } catch (error) { entry.restoreError = error.message; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' }); }
+        try { restored = await restore({ ...record }); } catch (error) {
+          if (!entry.desired) { discarded = true; continue; }
+          entry.restoreError = error.message; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' });
+        }
+        if (!entry.desired) { discarded = true; continue; }
         if (restored) adopt(entry, restored);
         else if (!entry.restoreError) record.termId = null;
         if (!entry.restoreError && !record.stopped && !['record-corrupt', 'duplicate-panes'].includes(record.reason)) {
@@ -338,7 +345,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         if (restored && entry.desired) toConfirm.push(entry);
       } catch (error) {
         console.warn('Resident restore:', error.message);
-      } finally { entry.restorePending = false; }
+      } finally { if (!discarded) entry.restorePending = false; }
       publishSafe(entry);
     }
     return toConfirm;
@@ -388,14 +395,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       // 調停が途中で止まって残った復元待ちを、監視・調停より先に復元する。
       const toConfirm = await restorePendingEntries();
       for (const entry of entries.values()) {
-        if (entry.restorePending) continue; // 復元を終えられなかったものは、復元より先に監視・調停しない。
+        if (entry.restorePending && entry.desired) continue; // 復元を終えられなかったものは、復元より先に監視・調停しない。定義が無いものは手放す。
         await isolate(entry, async () => {
           if (!entry.desired) { await settle(entry); return; } // 定義が無くなったものは、監視も所有権の再照合もせず手放す。
           if (!await recoverOwnership(entry)) return;
           if (entry.record.termId && !entry.record.stopped && entry.record.failures < MAX_FAILURES && !entry.needsRestart) {
             const token = entry.token;
             const live = await alive({ ...entry.record, token });
-            if (closed || entry.record.stopped || entry.token !== token) return;
+            if (closed || !entry.desired || entry.record.stopped || entry.token !== token) return; // 確認の間に定義が無くなったら、結果を採用せず、手放す調停に任せる。
             if (live === false || live?.exited === true) {
               if (live?.paneLost) await release(entry);
               transition(entry, { needsRestart: true, failures: live?.permanent ? MAX_FAILURES - 1 : entry.record.failures });

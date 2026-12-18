@@ -1074,3 +1074,137 @@ test('定義の無い常駐ペインの扱いを揃える: 起動時に記録は
   await f.runtime.close();
 });
 
+// 復元の途中に定義が無くなった常駐ペインの扱いを揃える: 復元の結果は、戻った時点で定義が無ければ採用せず、手放す調停に任せる。
+const tick = () => new Promise(resolve => setImmediate(resolve));
+function midRestoreFixture(restore, stored = [], overrides = {}) {
+  const saves = [];
+  const f = deletionFixture({ restore, ...overrides });
+  const save = f.options.files.save;
+  f.options.files.save = value => { saves.push({ ...value }); save(value); };
+  for (const record of stored) f.stored.set(record.id, { version: 1, engine: 'claude', stopped: false, status: 'starting', termId: '5', conversationId: null, failures: 0, error: '', definitionHash: '', ...record });
+  return { ...f, saves, deletedCount: id => f.notifications.filter(state => state.id === id && state.deleted === true).length };
+}
+const gateOf = () => { let open; const promise = new Promise(resolve => { open = resolve; }); return { promise, open }; };
+
+for (const outcome of ['result', 'exception']) {
+  test(`復元の途中に定義が無くなった常駐ペインの扱いを揃える: 初回の復元の途中に削除が届いたら、結果も例外も採用せず手放す (${outcome})`, async () => {
+    const gate = gateOf();
+    const second = gateOf();
+    const warn = console.warn; console.warn = () => {};
+    const f = midRestoreFixture(async request => {
+      if (request.id === 'one') { await gate.promise; if (outcome === 'exception') throw new Error('lsof failed'); return { ...request, token: UUID }; }
+      await second.promise; return null; // 後続の復元は保留
+    }, [{ id: 'one' }, { id: 'two', termId: '6' }]);
+    try {
+      const first = f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
+      await tick();
+      const deleting = f.runtime.reconcile({ agents: [agent('two')], error: '' });
+      gate.open();
+      await tick(); await tick();
+      // 後続の復元が保留のまま: 削除済みの常駐は、動作中として返らず、保存も通知もされていない。
+      assert.notEqual(f.runtime.states().find(state => state.id === 'one')?.status, 'running');
+      assert.equal(f.notifications.some(state => state.id === 'one' && ['running', 'error'].includes(state.status)), false);
+      assert.equal(f.saves.some(record => record.id === 'one' && ['running', 'error'].includes(record.status)), false);
+      second.open();
+      await Promise.all([first, deleting]);
+      assert.equal(f.stops.length, 0);
+      assert.deepEqual(f.forgotten, ['one']);
+      assert.equal(f.deletedCount('one'), 1);
+      assert.equal(f.notifications.some(state => state.id === 'one' && ['running', 'error'].includes(state.status)), false);
+      assert.equal(f.saves.some(record => record.id === 'one' && ['running', 'error'].includes(record.status)), false);
+      assert.deepEqual(f.runtime.states().map(state => state.id), ['two']);
+    } finally { console.warn = warn; }
+    await f.runtime.close();
+  });
+}
+
+for (const outcome of ['result', 'exception']) {
+  test(`復元の途中に定義が無くなった常駐ペインの扱いを揃える: 停止済みの記録の再照合の途中に削除が届いたら、終了せず手放す (${outcome})`, async () => {
+    const gate = gateOf();
+    let calls = 0;
+    const warn = console.warn; console.warn = () => {};
+    const f = midRestoreFixture(async request => {
+      calls++;
+      if (calls === 1) throw new Error('lsof failed'); // 最初の復元は失敗し、同じ調停の中の再照合で止まる
+      await gate.promise;
+      if (outcome === 'exception') throw new Error('lsof failed again');
+      return { ...request, token: UUID };
+    }, [{ id: 'one', stopped: true, status: 'stopped' }]);
+    try {
+      const reconciling = f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      await tick();
+      const deleting = f.runtime.reconcile({ agents: [], error: '' });
+      gate.open();
+      await Promise.all([reconciling, deleting]);
+      assert.equal(calls, 2);
+      assert.equal(f.stops.length, 0);
+      assert.deepEqual(f.forgotten, ['one']);
+      assert.equal(f.deletedCount('one'), 1);
+      assert.deepEqual(f.runtime.states(), []);
+      await f.runtime.tick();
+      assert.equal(calls, 2); // 手放したあとは触らない
+    } finally { console.warn = warn; }
+    await f.runtime.close();
+  });
+}
+
+test('復元の途中に定義が無くなった常駐ペインの扱いを揃える: 周期の確認の再照合の途中でも、終了せず手放す', async () => {
+  const gate = gateOf();
+  let calls = 0;
+  const f = midRestoreFixture(async request => {
+    calls++;
+    if (calls <= 2) throw new Error('lsof failed');
+    await gate.promise; return { ...request, token: UUID };
+  }, [{ id: 'one', status: 'running' }]);
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  const ticking = f.runtime.tick();
+  await tick();
+  const deleting = f.runtime.reconcile({ agents: [], error: '' });
+  gate.open();
+  await Promise.all([ticking, deleting]);
+  assert.equal(f.stops.length, 0);
+  assert.deepEqual(f.forgotten, ['one']);
+  assert.equal(f.deletedCount('one'), 1);
+  await f.runtime.close();
+});
+
+test('復元の途中に定義が無くなった常駐ペインの扱いを揃える: 削除のあと調停の前に同じ ID の定義が戻ったら、復元待ちのまま残らず、通常どおり復元・起動される', async () => {
+  const gate = gateOf();
+  const second = gateOf();
+  let oneCalls = 0;
+  const f = midRestoreFixture(async request => {
+    if (request.id === 'one') { oneCalls++; if (oneCalls === 1) await gate.promise; return null; } // 復元しても所有するペインは無い
+    await second.promise; return null;
+  }, [{ id: 'one' }, { id: 'two', termId: '6' }]);
+  const first = f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
+  await tick();
+  const deleting = f.runtime.reconcile({ agents: [agent('two')], error: '' });
+  gate.open();
+  await tick(); await tick(); // one の復元の結果は捨てられ、two の復元で止まる
+  const returning = f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' }); // 調停の前に戻る
+  second.open();
+  await Promise.all([first, deleting, returning]);
+  assert.equal(oneCalls, 2);
+  assert.equal(f.deletedCount('one'), 0);
+  assert.deepEqual(f.forgotten, []);
+  const state = f.runtime.states().find(value => value.id === 'one');
+  assert.equal(state.restoring, false);
+  assert.equal(state.status, 'running');
+  assert.equal(f.launches.length, 2); // one と two が起動される
+  await f.runtime.close();
+});
+
+test('復元の途中に定義が無くなった常駐ペインの扱いを揃える: 生存確認の途中に削除が届いたら、確認の結果を通知せず手放す', async () => {
+  const gate = gateOf();
+  const f = midRestoreFixture(async request => ({ ...request, token: UUID }), [{ id: 'one', status: 'running' }], { alive: async () => { await gate.promise; return true; } });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  const ticking = f.runtime.tick(); // 生存確認の待ちに入る
+  await tick();
+  const deleting = f.runtime.reconcile({ agents: [], error: '' });
+  gate.open();
+  await Promise.all([ticking, deleting]);
+  assert.equal(f.notifications.some(state => state.id === 'one' && state.liveConfirmed === true), false);
+  assert.equal(f.deletedCount('one'), 1);
+  assert.deepEqual(f.forgotten, ['one']);
+  await f.runtime.close();
+});

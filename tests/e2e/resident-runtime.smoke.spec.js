@@ -104,8 +104,14 @@ for (const engine of ['claude', 'codex']) {
       expect((await states(win))[0].termId).toBe(recoveryTermId);
       expect((await states(win))[0].reason).toBe('cli-exited');
       expect((await states(win))[0].error).toContain('定義を直して保存');
-      await ipc(win, 'resume', 'resident-one');
+      // A10/U2: アプリを起動し直しても異常ペインを表示し、修正保存で復旧する。
+      await restartApp(running); win = running.win;
+      await expect.poll(async () => (await states(win))[0]?.status).toBe('error');
+      const retainedTermId = (await states(win))[0].termId;
+      expect(retainedTermId).not.toBeNull();
+      await ipc(win, 'save', { ...definition(engine), role: 'RECOVERED_DEFINITION' });
       await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(6);
+      expect((await states(win))[0].termId).toBe(retainedTermId);
       const deadPid = launches(tmpHome)[5].pid;
       const shellTerm = (await states(win))[0].termId;
       await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), shellTerm);

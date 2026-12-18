@@ -20,7 +20,7 @@ test('A7: Codex の会話切替を追跡し、子会話・曖昧な分岐では�
     return 'n' + file;
   }
   const parent = rollout(UUID, 'cli');
-  const child = rollout(OTHER, { subagent: { thread_spawn: { parent_thread_id: UUID } } });
+  const child = rollout(OTHER, { subAgent: { thread_spawn: { parent_thread_id: UUID } } });
   let output = [parent, child].join('\n');
   const execute = command => command === 'ps' ? '10 1\n11 10' : output;
   assert.equal(ownedCodexConversation(10, execute), UUID);
@@ -49,4 +49,42 @@ test('A9: Windows では常駐処理を始めず、状態問い合わせは未�
   });
   assert.equal(result[0].reason, 'platform-unsupported');
   assert.equal(result[0].termId, null);
+});
+
+test('A1: HTTP の閉じる・保護解除は常駐ペインだけ409で拒否する', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  for (const endpoint of ['close-pane', 'set-lock']) {
+    const begin = source.indexOf(`    if (req.method === 'POST' && url.pathname === '/api/${endpoint}')`);
+    const end = endpoint === 'close-pane' ? source.indexOf('\n    res.writeHead(404', begin) : source.indexOf("\n    if (req.method === 'POST'", begin + 5);
+    let status;
+    const body = { termId: '9', lock: null };
+    vm.runInNewContext(`(function(){${source.slice(begin, end)}\n})()`, {
+      req: { method: 'POST' }, url: { pathname: `/api/${endpoint}` },
+      isForbiddenOrigin: () => false, readJsonBody: (_req, _res, _limit, callback) => callback(JSON.stringify(body)),
+      res: { writeHead: code => { status = code; }, end() {} }, ptys: new Map([['9', {}]]),
+      residentAdapter: { owns: () => true }, win: { isDestroyed: () => false, webContents: { send() {} } },
+      nextClosePaneRequestId: 1, setTimeout: () => 0, pendingClosePaneCallbacks: new Map(),
+    });
+    assert.equal(status, 409, endpoint);
+  }
+});
+
+test('A4: 共通のPTY終了処理は最初に常駐監視を閉じる', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const begin = source.indexOf('async function cleanupPtys()');
+  const end = source.indexOf('async function checkAndUpdate()', begin);
+  const events = [];
+  await vm.runInNewContext(source.slice(begin, end) + '\ncleanupPtys()', {
+    clearInterval: () => events.push('timer'), residentTimer: 1,
+    residentRuntime: { close: async () => events.push('resident') },
+    saveHolderBackgroundWorkOwners: () => events.push('save'), lastPaneLayout: null,
+    tmuxHolder: null, ptys: new Map(), exitingPtys: new Map(),
+    terminateAllPtysAndWaitIncludingExiting: async () => events.push('pty'), agentLifecycles: { close: async () => {} },
+  });
+  assert.deepEqual(events.slice(0, 2), ['timer', 'resident']);
+});
+
+test('U1: 古い Claude Code の恒久エラーを表示文ではなくコードで返す', () => {
+  const { buildResidentArguments } = require('../utils/residentAgentFiles');
+  assert.throws(() => buildResidentArguments({ engine: 'claude', model: '', supportsSnapshot: false }), error => error.reason === 'claude-outdated');
 });

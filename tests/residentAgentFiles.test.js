@@ -1,0 +1,160 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { agentKey, createResidentFiles, buildResidentArguments } = require('../utils/residentAgentFiles');
+const { collectKnowledge, buildResidentInstructions } = require('../utils/residentAgentInstructions');
+const UUID = '11111111-1111-4111-8111-111111111111';
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-files-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+const record = (id = '../unsafe') => ({ version: 1, id, engine: 'claude', stopped: true,
+  status: 'stopped', termId: null, conversationId: UUID, failures: 2, error: '', definitionHash: 'hash' });
+
+test('状態の保存・復元・置換・削除と専用パスの権限', t => {
+  const directory = fixture(t);
+  const files = createResidentFiles(directory);
+  assert.equal(files.read('../unsafe'), null);
+  files.save(record());
+  const restored = createResidentFiles(directory);
+  assert.deepEqual(restored.read('../unsafe'), record());
+  restored.save({ ...record(), stopped: false });
+  assert.equal(restored.read('../unsafe').stopped, false);
+  const instructions = restored.writeInstructions('../unsafe', '名前\n$(touch sentinel)\u001b');
+  assert.equal(path.basename(instructions), `${agentKey('../unsafe')}.md`);
+  assert.equal(fs.readFileSync(instructions, 'utf8'), '名前\n$(touch sentinel)\u001b');
+  assert.equal(fs.statSync(instructions).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(path.dirname(instructions)).mode & 0o777, 0o700);
+  assert.equal(fs.readdirSync(path.dirname(instructions)).some(name => name.endsWith('.tmp')), false);
+  restored.remove('../unsafe');
+  assert.equal(files.read('../unsafe'), null);
+});
+
+test('不正な記録・ディレクトリのリンクを拒否し、外部へ書かない', t => {
+  const directory = fixture(t);
+  const files = createResidentFiles(directory);
+  assert.throws(() => files.save({ ...record(), conversationId: '../escape' }));
+  files.save(record());
+  const file = path.join(directory, 'resident-agents', `${agentKey('../unsafe')}.json`);
+  const linked = path.join(directory, 'linked.json');
+  fs.writeFileSync(linked, JSON.stringify(record()), { mode: 0o600 });
+  fs.rmSync(file);
+  fs.symlinkSync(linked, file);
+  assert.throws(() => files.read('../unsafe'));
+  fs.rmSync(file);
+  fs.writeFileSync(file, '{broken');
+  assert.throws(() => files.read('../unsafe'));
+  fs.rmSync(path.dirname(file), { recursive: true });
+  const outside = path.join(directory, 'outside');
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.dirname(file));
+  assert.throws(() => files.writeInstructions('../unsafe', 'secret'));
+  assert.deepEqual(fs.readdirSync(outside), []);
+});
+
+test('知識は順序を固定し、必要時の知識は中身を含めない', t => {
+  const directory = fixture(t);
+  fs.writeFileSync(path.join(directory, 'b.txt'), 'SECOND');
+  fs.writeFileSync(path.join(directory, 'a.md'), 'FIRST');
+  fs.writeFileSync(path.join(directory, 'c.bin'), Buffer.from([0, 1]));
+  const whenNeeded = path.join(directory, 'private.txt');
+  fs.writeFileSync(whenNeeded, 'DO_NOT_INLINE');
+  const agent = { id: 'one', name: '名前\n$(echo data)', role: '実装', persona: '丁寧', knowledge: [
+    { name: '常時', path: directory, when: 'いつも', alwaysRead: true },
+    { name: '必要時', path: whenNeeded, when: 'レビュー', alwaysRead: false },
+  ] };
+  const result = collectKnowledge(directory);
+  assert.deepEqual(result.documents.map(item => path.basename(item.path)), ['a.md', 'b.txt', 'private.txt']);
+  const text = buildResidentInstructions({ ...agent, knowledge: agent.knowledge.slice(1) }, [agent, { id: 'two', name: '司', role: '管理' }]);
+  assert.match(text, /名前\n\$\(echo data\)/);
+  assert.match(text, /読むべき場面: レビュー/);
+  assert.match(text, /名前: 司\n役割: 管理/);
+  assert.ok(!text.includes('DO_NOT_INLINE'));
+});
+
+test('上限超過・循環リンク・FIFO・不正 UTF-8 の場所を未読として残す', t => {
+  const directory = fixture(t);
+  fs.writeFileSync(path.join(directory, 'a.md'), '12345');
+  fs.writeFileSync(path.join(directory, 'b.md'), '67890');
+  fs.writeFileSync(path.join(directory, 'invalid.txt'), Buffer.from([0xff]));
+  fs.symlinkSync(directory, path.join(directory, 'loop'));
+  if (process.platform !== 'win32') require('node:child_process').execFileSync('mkfifo', [path.join(directory, 'pipe.txt')]);
+  const result = collectKnowledge(directory, { maxBytes: 6 });
+  assert.equal(result.documents.length, 1);
+  assert.ok(result.unread.includes(path.join(directory, 'b.md')));
+  assert.ok(result.unread.includes(path.join(directory, 'loop')));
+  assert.ok(result.unread.includes(path.join(directory, 'invalid.txt')));
+  if (process.platform !== 'win32') assert.ok(result.unread.includes(path.join(directory, 'pipe.txt')));
+  const bounded = collectKnowledge(directory, { maxEntries: 2 });
+  assert.deepEqual(bounded.documents, []);
+  assert.deepEqual(bounded.unread, [directory]);
+  const instructions = buildResidentInstructions({ id: 'one', name: '司', role: '', persona: '', knowledge: [
+    { name: '常時', path: directory, when: '', alwaysRead: true },
+  ] }, [], { maxBytes: 0 });
+  assert.match(instructions, /最初に読むこと:/);
+});
+
+test('起動引数は既存検証を通し、モデル省略 resume を曖昧にしない', () => {
+  const claude = { engine: 'claude', model: '', instructionsFile: '/private/resident.md', supportsSnapshot: true, sessionId: UUID };
+  assert.deepEqual(buildResidentArguments(claude), ['--system-prompt-snapshot', 'off', '--append-system-prompt-file', '/private/resident.md', '--session-id', UUID]);
+  assert.throws(() => buildResidentArguments({ ...claude, supportsSnapshot: false }));
+  assert.throws(() => buildResidentArguments({ ...claude, conversationId: UUID }));
+  const resumed = buildResidentArguments({ ...claude, conversationId: UUID, defaultModel: 'default' });
+  assert.deepEqual(resumed.slice(0, 2), ['--model', 'default']);
+  assert.ok(resumed.includes('--resume'));
+  const instructions = '名前: $(touch sentinel)\n"quoted"\u001b';
+  const args = buildResidentArguments({ engine: 'codex', model: 'gpt-5.4', instructionsFile: '/private/resident.md', instructions });
+  assert.equal(args[0], '--model');
+  assert.ok(args[3].includes('/private/resident.md'));
+  assert.ok(!args.join(' ').includes(instructions));
+  assert.throws(() => buildResidentArguments({ engine: 'codex', model: 'bad; echo', instructions }));
+  assert.throws(() => buildResidentArguments({ ...claude, conversationId: '../escape' }));
+});
+
+test('Codex は指示本文を引数にせず、変更された再開だけに固定通知を渡す', () => {
+  const options = { engine: 'codex', model: '', instructionsFile: '/private/resident.md', defaultModel: 'gpt-5.4', conversationId: UUID };
+  const unchanged = buildResidentArguments(options);
+  const changed = buildResidentArguments({ ...options, definitionChanged: true });
+  assert.equal(changed.length, unchanged.length + 1);
+  assert.match(changed.at(-1), /Read it again/);
+  assert.ok(unchanged.includes('gpt-5.4'));
+  assert.ok(unchanged.some(arg => arg.includes('after compaction')));
+  assert.ok(!unchanged.includes('--dangerously-bypass-approvals-and-sandbox'));
+});
+
+test('起動票はリンク・FIFO・過大ファイルを開かず、列挙も安全な記録に限定する', t => {
+  const directory = fixture(t);
+  const { readPrivateJson } = require('../utils/residentAgentFiles');
+  const file = path.join(directory, 'manifest');
+  fs.writeFileSync(file, '{}', { mode: 0o600 });
+  assert.deepEqual(readPrivateJson(file), {});
+  fs.writeFileSync(file, 'x'.repeat(65537));
+  assert.throws(() => readPrivateJson(file));
+  fs.rmSync(file);
+  fs.symlinkSync(path.join(directory, 'outside'), file);
+  assert.throws(() => readPrivateJson(file));
+  fs.rmSync(file);
+  if (process.platform !== 'win32') {
+    require('node:child_process').execFileSync('mkfifo', [file]);
+    assert.throws(() => readPrivateJson(file));
+  }
+  const files = createResidentFiles(directory);
+  files.save(record());
+  assert.deepEqual(files.list().map(value => value.id), ['../unsafe']);
+});
+
+test('A8: 直接指定した未対応形式も最初に読む場所に残す', () => {
+  const { collectKnowledge } = require('../utils/residentAgentInstructions');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-unread-'));
+  try {
+    for (const extension of ['html', 'pdf']) {
+      const file = path.join(directory, `document.${extension}`);
+      fs.writeFileSync(file, 'document');
+      assert.deepEqual(collectKnowledge(file).unread, [file]);
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});

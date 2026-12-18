@@ -1050,6 +1050,7 @@ Codex の固定入口では `prepare reattach-branch <issue番号> <ブランチ
 - `engine` が不正: `400 {"error": "invalid engine (allowed: \"claude\", \"codex\")"}`
 - `model` が不正: `400 {"error": "invalid model"}`
 - 不正な JSON: `400 {"error": "invalid JSON"}`
+- 常駐エージェントのペイン: `409 {"error": "resident pane is protected"}`（停止・削除は常駐用IPCを使用）
 - ウィンドウが利用できない: `503 {"error": "window not available"}`
 - `claudeSettingsPreset` の設定を用意できない: `503 {"error": "Claude settings preset hook is unavailable"}`。ペインは作成されません。事前確認後の状態変化によりペイン作成側の再準備だけが失敗した場合も、同じ固定文言を `500` で返します。
 - `codexPolicy` を固定できない（専用設定を作れない・検証できない）: `503 {"error": "codex task policy unavailable: <理由>"}`。ペインは作成されず、承認方針だけを付けた Codex も起動しません。事前確認の後でペイン作成側だけが失敗した場合も、PTY を作らずに `500` で理由を返します。
@@ -1175,6 +1176,10 @@ curl -s -X POST http://127.0.0.1:13847/api/restart-agent \
 停止時はまず `SIGTERM` を送り、猶予後も残る子孫プロセスには `SIGKILL` を送ります。ログインシェル配下のすべての子孫プロセスが対象になるため、そのペインで手動起動した `npm run dev` 等の常駐プロセスも停止します。PTY のログインシェル自身は停止せず、対象 PID が実際に消えたことを確認してから新しい AI を起動します。Windows ではこの操作に対応していません。
 
 新しい `cwd` が初めて開くディレクトリの場合、起動し直した AI にも信頼確認プロンプトが出ることがあります。この画面には、ペイン新規作成時と同じ自動応答（既定では再起動から 30 秒以内、かつ起動完了検知から 3 秒以内）が効きます。起点は「ペインを作成した時刻」ではなく「この API で再起動した時刻」です。
+
+#### `POST /api/set-lock`
+
+`{ "termId": "3", "lock": { "close": false } }` で閉じる保護を設定します。`lock: null` または `close: true` で解除できます。常駐エージェントのペインは `close: false` 以外を409で拒否します。存在しないペインは404を返します。
 
 #### `POST /api/close-pane`
 

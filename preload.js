@@ -46,6 +46,7 @@ function isSafeHttpUrl(url) {
 // renderer → main（応答あり）
 const INVOKE_CHANNELS = new Set([
   'resident-agents:read', 'resident-agents:save', 'resident-agents:remove',
+  'resident-agents:stop', 'resident-agents:resume', 'resident-agents:states',
   'app:get-config',
   'app:restart-required',
   'app:config-reflection',
@@ -120,6 +121,7 @@ const ON_CHANNELS = new Set([
   'terminal:title',
   'terminal:set-status',
   'terminal:set-lock',
+  'resident-agents:changed',
   'terminal:auto-input',
   'terminal:agentroom',
   'terminal:request-new-pane',

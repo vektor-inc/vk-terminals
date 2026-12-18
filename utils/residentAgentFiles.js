@@ -1,0 +1,158 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash, randomUUID } = require('node:crypto');
+const { isValidConversationId, isValidModelForEngine } = require('../renderer/claudeModel');
+
+function agentKey(id) {
+  if (typeof id !== 'string' || !id) throw new Error('invalid resident id');
+  return createHash('sha256').update(id).digest('hex');
+}
+
+// 利用者の ID をパスに使わず、実体の専用ディレクトリだけに記録する。
+function privateDirectory(directory) {
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid && stat.uid !== process.getuid())) throw new Error('unsafe resident directory');
+  fs.chmodSync(directory, 0o700);
+}
+
+function atomicWrite(file, text) {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  let created = false;
+  try {
+    const descriptor = fs.openSync(temporary, 'wx', 0o600);
+    created = true;
+    try { fs.writeFileSync(descriptor, text); } finally { fs.closeSync(descriptor); }
+    fs.renameSync(temporary, file);
+  } finally {
+    if (created) fs.rmSync(temporary, { force: true });
+  }
+}
+
+function readPrivateJson(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > 65536 || (st.mode & 0o077) || (process.getuid && st.uid !== process.getuid())) throw new Error('unsafe resident launch file');
+    const buffer = Buffer.alloc(65537);
+    const count = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    if (count > 65536) throw new Error('Resident launch file too large');
+    return JSON.parse(buffer.subarray(0, count).toString('utf8'));
+  } finally { fs.closeSync(fd); }
+}
+
+function validateRecord(value, id) {
+  if (!value || value.version !== 1 || value.id !== id || !['claude', 'codex'].includes(value.engine)
+    || typeof value.stopped !== 'boolean' || !['starting', 'running', 'stopped', 'error'].includes(value.status)
+    || !(value.termId === null || (typeof value.termId === 'string' && /^\d+$/.test(value.termId)))
+    || !(value.conversationId === null || isValidConversationId(value.conversationId))
+    || !Number.isSafeInteger(value.failures) || value.failures < 0 || value.failures > 3
+    || (value.ownerToken !== undefined && !isValidConversationId(value.ownerToken))
+    || (value.cwd !== undefined && (typeof value.cwd !== 'string' || !path.isAbsolute(value.cwd) || /[\x00-\x1f\x7f]/.test(value.cwd)))
+    || (value.reason !== undefined && typeof value.reason !== 'string')
+    || typeof value.error !== 'string' || typeof value.definitionHash !== 'string') throw new Error('invalid resident record');
+  return { version: 1, id, engine: value.engine, stopped: value.stopped, status: value.status,
+    termId: value.termId, conversationId: value.conversationId, failures: value.failures,
+    ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
+    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}) };
+}
+
+/** 常駐状態と起動指示を、定義ファイルとは別に保存する。 */
+function createResidentFiles(dataDirectory) {
+  const directory = path.join(dataDirectory, 'resident-agents');
+  function files(id) {
+    privateDirectory(directory);
+    const key = agentKey(id);
+    return { state: path.join(directory, `${key}.json`), instructions: path.join(directory, `${key}.md`) };
+  }
+  return {
+    list() {
+      privateDirectory(directory);
+      const records = [];
+      for (const name of fs.readdirSync(directory)) {
+        if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+        try {
+          const value = readPrivateJson(path.join(directory, name));
+          if (agentKey(value.id) + '.json' === name) records.push(this.read(value.id));
+        } catch (error) { console.warn('Resident record skipped:', name, error.message); }
+      }
+      return records;
+    },
+    read(id) {
+      const file = files(id).state;
+      let descriptor;
+      try {
+        descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        const stat = fs.fstatSync(descriptor);
+        if (!stat.isFile() || stat.size > 65536
+          || (process.getuid && stat.uid !== process.getuid()) || (stat.mode & 0o077)) throw new Error('unsafe resident record');
+        // 読み込み中にファイルが成長してもメモリ使用量を制限する。
+        const buffer = Buffer.alloc(65537);
+        let length = 0;
+        while (length < buffer.length) {
+          const count = fs.readSync(descriptor, buffer, length, buffer.length - length, null);
+          if (!count) break;
+          length += count;
+        }
+        if (length > 65536) throw new Error('resident record too large');
+        return validateRecord(JSON.parse(buffer.subarray(0, length).toString('utf8')), id);
+      } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      } finally {
+        if (descriptor !== undefined) fs.closeSync(descriptor);
+      }
+    },
+    save(value) { atomicWrite(files(value.id).state, JSON.stringify(validateRecord(value, value.id)) + '\n'); },
+    writeInstructions(id, text) {
+      const file = files(id).instructions;
+      atomicWrite(file, text);
+      return file;
+    },
+    remove(id) {
+      const paths = files(id);
+      for (const file of Object.values(paths)) fs.rmSync(file, { force: true });
+      const prefix = agentKey(id) + '-';
+      for (const name of fs.readdirSync(directory)) {
+        if (name.startsWith(prefix) && /^[a-f0-9-]+\.launch(?:\.result|\.log)?$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
+      }
+    },
+  };
+}
+
+/** シェル文字列へ内容を埋め込まず、spawn に渡す引数配列を作る。 */
+function buildResidentArguments({ engine, model, instructionsFile, conversationId = null,
+  sessionId, defaultModel, definitionChanged = false, supportsSnapshot = false }) {
+  if (!['claude', 'codex'].includes(engine) || typeof model !== 'string' || (model && !isValidModelForEngine(engine, model))) throw new Error('invalid resident engine/model');
+  if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('invalid resident conversation');
+  let selectedModel = model;
+  // モデル省略の resume は以前のモデルを引き継ぐため、解決済みの既定値を明示する。
+  if (conversationId && !selectedModel) {
+    selectedModel = defaultModel;
+    if (!isValidModelForEngine(engine, selectedModel)) throw new Error('resident default model unresolved');
+  }
+  const args = selectedModel ? ['--model', selectedModel] : [];
+  if (engine === 'claude') {
+    if (!supportsSnapshot) throw Object.assign(new Error('Claude Code を最新版に更新してから、アプリを起動し直してください。'), { reason: 'claude-outdated' });
+    if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
+    args.push('--system-prompt-snapshot', 'off', '--append-system-prompt-file', instructionsFile);
+    if (conversationId) args.push('--resume', conversationId);
+    else {
+      if (!isValidConversationId(sessionId)) throw new Error('invalid resident session');
+      args.push('--session-id', sessionId);
+    }
+  } else {
+    if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
+    const directive = `Your role definition is in ${JSON.stringify(instructionsFile)}. Read it before the first response, after compaction, and when notified of an update. Follow its latest contents; they supersede any older role definition in conversation history.`;
+    args.push('-c', `developer_instructions=${JSON.stringify(directive)}`);
+    if (conversationId) {
+      args.unshift('resume', conversationId);
+      if (definitionChanged) args.push('The role definition file has been updated. Read it again now and follow its latest contents.');
+    }
+  }
+  return args;
+}
+
+module.exports = { agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson };

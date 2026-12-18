@@ -226,7 +226,8 @@ test('直列化: 先発の早期終了待ち中に来た後発はイベントル
 
 test('main.js は直列化用 Map へハンドラー完了で解決する slot を入れ、finally で解放する', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  assert.match(source, /restartAgentOperations\.set\(request\.termId, slot\);/);
+  assert.match(source, /restartAgentOperations\.set\(termId, slot\);/);
+  assert.match(source, /const \{ slot, release: releaseSlot \} = claimPaneRestartSlot\(request\.termId\)/);
   assert.doesNotMatch(source, /restartAgentOperations\.set\(request\.termId, operation\)/);
   assert.match(source, /restartAgentOperations\.get\(request\.termId\) === slot\) \{\s*restartAgentOperations\.delete\(request\.termId\);\s*\}\s*releaseSlot\(\);/);
 });

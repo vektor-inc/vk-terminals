@@ -1714,3 +1714,72 @@ test('A78: 異常表示用ペインの作成待ちに同じ内容で保存する
   assert.equal(f.notifications.some(view => view.reason === 'cli-missing'), false);
   assert.equal(f.runtime.states()[0].status, 'running');
 });
+
+// 差し戻し: 失敗でも旧 CLI の終了後は入力枠を待たない・起動したペインの会話 ID・同じエンジンの会話 ID を戻さない。
+const existingSeed = { termId: '5', status: 'running', definitionHash: 'old' };
+const adoptExisting = async () => ({ token: UUID, termId: '5', engine: 'claude', conversationId: UUID, definitionHash: 'old' });
+
+test('A75: 改訂が変わらない失敗でも、旧 CLI の終了後なら入力枠を待たずに起動し直し、失敗は1回ずつ数えて3回で異常にする', async () => {
+  const f = cancelFixture({}, existingSeed);
+  f.impl.restore = adoptExisting;
+  let screens = 0; const seen = [];
+  f.impl.screen = async () => { screens++; return idleScreen(); };
+  f.impl.launch = async request => {
+    seen.push(request.agent.role);
+    request.onPane(request.termId);
+    const error = new Error('write failed'); error.residentCliStopped = true; throw error;
+  };
+  await f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' });
+  assert.equal(screens, 1);
+  assert.equal(f.runtime.states()[0].failures, 1);
+  await f.runtime.tick();
+  assert.equal(seen.length, 2);
+  assert.equal(f.runtime.states()[0].failures, 2);
+  await f.runtime.tick();
+  assert.equal(seen.length, 3);
+  assert.equal(screens, 1); // 画面の確認は最初の1回だけ
+  assert.equal(f.runtime.states()[0].status, 'error');
+});
+
+test('A77: 新しい会話で起動した直後に編集が届いても、起動したペインの会話 ID を記録し、次の再起動へ渡す', async () => {
+  const f = cancelFixture({}, { conversationId: null });
+  f.impl.screen = async () => idleScreen();
+  let first = true;
+  f.impl.launch = async request => {
+    if (first) {
+      first = false;
+      request.onPane('7');
+      void f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' });
+      return { termId: '7', conversationId: OTHER_UUID, cwd: '/tmp' };
+    }
+    f.launches.push(request);
+    return { termId: request.termId || '8', conversationId: request.conversationId };
+  };
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await flush(); await f.runtime.tick();
+  assert.equal(f.stored.get('one').conversationId, OTHER_UUID);
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.launches[0].conversationId, OTHER_UUID);
+});
+
+test('A77: 同じエンジンのままの起動待ちに届いた会話 ID は、その起動が取り消されても残る', async () => {
+  const f = cancelFixture({}, existingSeed);
+  f.impl.restore = adoptExisting;
+  f.impl.screen = async () => idleScreen();
+  let first = true;
+  f.impl.launch = async request => {
+    if (first) {
+      first = false;
+      request.onPane('5');
+      f.runtime.rememberConversation('one', request.token, OTHER_UUID);
+      void f.runtime.reconcile({ agents: [{ ...agent(), role: '変更2' }], error: '' });
+      const error = new Error('Resident launch cancelled'); error.residentCliStopped = true; throw error;
+    }
+    f.launches.push(request);
+    return { termId: '5', conversationId: request.conversationId };
+  };
+  await f.runtime.reconcile({ agents: [{ ...agent(), role: '変更1' }], error: '' });
+  await flush();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.launches[0].conversationId, OTHER_UUID);
+});

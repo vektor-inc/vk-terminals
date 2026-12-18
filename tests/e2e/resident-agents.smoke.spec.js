@@ -195,3 +195,74 @@ test('長い名前とモデル名を持つ複製を一覧の列内で折り返�
     await expect(selected).toHaveCSS('background-color', 'rgb(33, 38, 45)');
   } finally { if (running) await closeApp(running); }
 });
+
+// @title 複製時の保存・破棄の反映
+// @check 保存済みの内容だけを複製し、破棄したペルソナを引き継がない。
+for (const choice of ['破棄して移動', '保存して移動']) {
+  test(`編集後の複製で「${choice}」を選ぶ`, async () => {
+    let running;
+    try {
+      running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-duplicate-' });
+      const win = running.win;
+      await win.locator('#settings-btn').click();
+      await win.locator('.resident-open').click();
+      const modal = win.locator('.resident-modal');
+      await modal.getByRole('button', { name: '追加', exact: true }).click();
+      await modal.getByLabel('名前（必須）', { exact: true }).fill('複製元');
+      await modal.getByLabel('ペルソナ', { exact: true }).fill('保存済み');
+      await modal.getByRole('button', { name: '保存', exact: true }).click();
+      await expect(modal.locator('.settings-msg')).toHaveText('保存しました。');
+      // キーボードから複製しても、確認の選択に応じた内容とフォーカスになる。
+      await modal.getByLabel('ペルソナ', { exact: true }).fill('編集した内容');
+      await modal.getByRole('button', { name: '複製', exact: true }).focus();
+      await win.keyboard.press('Enter');
+      await win.getByRole('button', { name: choice, exact: true }).click();
+      const expected = choice === '保存して移動' ? '編集した内容' : '保存済み';
+      await expect(modal.getByLabel('名前（必須）', { exact: true })).toHaveValue('複製元 のコピー');
+      await expect(modal.getByLabel('名前（必須）', { exact: true })).toBeFocused();
+      await expect(modal.getByLabel('ペルソナ', { exact: true })).toHaveValue(expected);
+      const stored = await win.evaluate(async () => (await window.VKIpc.invoke('resident-agents:read')).agents);
+      expect(stored).toHaveLength(1);
+      expect(stored[0].persona).toBe(expected);
+    } finally { if (running) await closeApp(running); }
+  });
+}
+
+// @title 未保存の新規定義を破棄したときの複製中止
+// @check 複製を作らず通知し、先頭の定義または追加ボタンへフォーカスを戻す。
+for (const hasSavedAgent of [false, true]) {
+  test(`未保存の定義の複製を破棄する（保存済み定義${hasSavedAgent ? 'あり' : 'なし'}）`, async () => {
+    let running;
+    try {
+      running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-discard-new-' });
+      const win = running.win;
+      await win.locator('#settings-btn').click();
+      await win.locator('.resident-open').click();
+      const modal = win.locator('.resident-modal');
+      const add = modal.getByRole('button', { name: '追加', exact: true });
+      if (hasSavedAgent) {
+        await add.click();
+        await modal.getByLabel('名前（必須）', { exact: true }).fill('保存済み定義');
+        await modal.getByRole('button', { name: '保存', exact: true }).click();
+        await expect(modal.locator('.settings-msg')).toHaveText('保存しました。');
+      }
+      // 新規定義は保存せず、その変更を破棄して複製を試みる。
+      await add.click();
+      await modal.getByLabel('名前（必須）', { exact: true }).fill('破棄する新規定義');
+      await modal.getByLabel('ペルソナ', { exact: true }).fill('破棄する内容');
+      await modal.getByRole('button', { name: '複製', exact: true }).click();
+      await win.getByRole('button', { name: '破棄して移動', exact: true }).click();
+      await expect(modal.locator('.settings-msg')).toHaveText('保存していない定義を破棄したため、複製しませんでした。');
+      await expect(modal.locator('.resident-list button')).toHaveCount(hasSavedAgent ? 1 : 0);
+      if (hasSavedAgent) {
+        await expect(modal.locator('.resident-list [aria-current="true"]')).toBeFocused();
+        await expect(modal.getByLabel('名前（必須）', { exact: true })).toHaveValue('保存済み定義');
+        await expect(modal.getByLabel('ペルソナ', { exact: true })).toHaveValue('');
+      } else {
+        await expect(add).toBeFocused();
+        await expect(modal.locator('.resident-editor')).toBeEmpty();
+      }
+      expect(await win.evaluate(async () => (await window.VKIpc.invoke('resident-agents:read')).agents)).toHaveLength(hasSavedAgent ? 1 : 0);
+    } finally { if (running) await closeApp(running); }
+  });
+}

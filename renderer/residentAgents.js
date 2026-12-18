@@ -200,7 +200,15 @@
           const actions = document.createElement('div'); actions.className = 'confirm-actions'; editor.append(actions);
           button(actions, '保存', save).classList.add('settings-save');
           button(actions, '複製', () => transition(() => {
-            const copy = structuredClone(draft); copy.id = crypto.randomUUID();
+            // 破棄した編集内容を複製しないよう、保存済みの定義を使う。
+            const source = agents.find(a => a.id === draft.id);
+            if (!source) {
+              select(agents[0]);
+              message('保存していない定義を破棄したため、複製しませんでした。');
+              (list.querySelector('[aria-current="true"]') || modal.querySelector('.resident-add')).focus();
+              return;
+            }
+            const copy = structuredClone(source); copy.id = crypto.randomUUID();
             const base = `${copy.name.trim()} のコピー`; let name = base; let n = 2;
             while (agents.some(a => a.name.trim().toLowerCase() === name.toLowerCase())) name = `${base} ${n++}`;
             copy.name = name; select(copy, true); editor.querySelector('#resident-name').select(); message(`『${name}』を作成しました。名前を確認して保存してください。`);

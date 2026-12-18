@@ -299,7 +299,12 @@ async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 
       document,
       ipc: {
         invoke: (channel, id) => {
-          if (channel === 'resident-agents:read') return calls.readFails ? Promise.reject(new Error('read failed')) : Promise.resolve(calls.readError ? { agents: [], error: calls.readError } : { agents: calls.agents });
+          if (channel === 'resident-agents:read') {
+            // 読み込みの応答を、テストが許すまで止められる（readGates に積んだ順に、読み込み1回ごとに1つ使う）。止めた読み込みの結果は、許したときの値で決まる。
+            const produce = () => (calls.readFails ? Promise.reject(new Error('read failed')) : Promise.resolve(calls.readError ? { agents: [], error: calls.readError } : { agents: calls.agents }));
+            const gate = calls.readGates?.shift();
+            return gate ? gate.then(produce) : produce();
+          }
           if (channel === 'resident-agents:availability') return Promise.resolve({ supported: true, reason: null });
           if (channel === 'resident-agents:states') return calls.statesFail ? Promise.reject(new Error('states failed')) : Promise.resolve(calls.states || [calls.status]);
           (calls.invoked ||= []).push(channel);
@@ -3398,5 +3403,253 @@ test('常駐への入力中に別の通常ペインが閉じても、常駐の�
     await win.waitForTimeout(300);
     expect(await shownPaneHasFocus(win)).toBe(true);
     expect(await typedReaches(win, [termId])).toEqual([termId]);
+  } finally { await closeApp(running); }
+});
+
+// ---- 第19回・レビューの差し戻し（A112 の残り / A116 / A117） ----
+// @title 表示中の常駐の停止が完了するまで、サイドバーは外れず、操作ボタンへフォーカスが入り直さない
+// @check 表示中の常駐の停止を確定してから「再開」に変わるまで、同じ操作ボタンへの focusin が増えず、サイドバーの要素は #root から外れずフォーカスもそのまま。
+test('表示中の常駐の停止を確定してから「再開」に変わるまで、操作ボタンへの focusin は増えず、サイドバーも外れない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const alpha = card(win, 'a1');
+    await alpha.locator('.resident-card-main').click();
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await waitShownPaneFocused(win);
+    await win.evaluate(() => {
+      const original = window.VKIpc.invoke.bind(window.VKIpc);
+      window.__gate = new Promise(resolve => { window.__openGate = resolve; });
+      window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
+    });
+    await confirmStopOnCard(win, alpha);
+    const toggle = alpha.locator('.resident-card-toggle');
+    await expect(toggle).toBeFocused(); // 確認を閉じたときに戻る1回は、ここまでに済んでいる。
+    await win.evaluate(() => {
+      const sidebar = document.getElementById('sidebar');
+      window.__toggleFocusins = 0;
+      window.__sidebarRemoved = 0;
+      window.__sidebarNode = sidebar;
+      document.addEventListener('focusin', event => { if (event.target.closest?.('.resident-card-toggle')) window.__toggleFocusins++; }, true);
+      new MutationObserver(records => { for (const record of records) for (const node of record.removedNodes) if (node === sidebar) window.__sidebarRemoved++; }).observe(document.getElementById('root'), { childList: true });
+      window.__openGate();
+    });
+    await expect(toggle).toHaveAttribute('aria-label', 'Alphaを再開');
+    await expect.poll(() => win.evaluate(() => !!paneFocusMode?.resident)).toBe(false);
+    await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await win.evaluate(() => window.__toggleFocusins)).toBe(0);
+    expect(await win.evaluate(() => window.__sidebarRemoved)).toBe(0);
+    expect(await win.evaluate(() => document.getElementById('sidebar') === window.__sidebarNode)).toBe(true);
+    await expect(toggle).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 描画しても、サイドバーは #root の先頭のまま並びが変わらない
+// @check render() を呼んでも、サイドバーは外れず先頭にあり、その後ろにグリッド、最後にアプリ内ブラウザの順で並ぶ。サイドバーを一度外した状態（初回）では先頭へ付け直される。
+test('render() はサイドバーを付けたまま、後ろの子だけを差し替える。外れていれば先頭へ付け直す', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const order = () => win.evaluate(() => Array.from(document.getElementById('root').children).map(el => el.id || el.className.split(' ')[0]));
+    const before = await order();
+    expect(before[0]).toBe('sidebar');
+    await win.evaluate(() => {
+      const root = document.getElementById('root');
+      window.__sidebarNode = document.getElementById('sidebar');
+      window.__gridNode = root.querySelector('.grid');
+      window.__removed = [];
+      new MutationObserver(records => { for (const record of records) for (const node of record.removedNodes) window.__removed.push(node.id || node.className); }).observe(root, { childList: true });
+      render();
+    });
+    await win.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
+    expect(await order()).toEqual(before);
+    expect(await win.evaluate(() => document.getElementById('sidebar') === window.__sidebarNode)).toBe(true);
+    expect(await win.evaluate(() => window.__removed.includes('sidebar'))).toBe(false);
+    expect(await win.evaluate(() => document.querySelector('#root .grid') !== window.__gridNode)).toBe(true); // グリッドは今までどおり作り直す
+    // サイドバーが外れているとき（初回など）は、先頭へ付け直す。
+    await win.evaluate(() => { document.getElementById('sidebar').remove(); render(); });
+    expect(await order()).toEqual(before); // 外れていたサイドバーは作り直され、先頭に付く（#sidebar は1つだけ）
+    expect(await win.evaluate(() => document.querySelectorAll('#sidebar').length)).toBe(1);
+  } finally { await closeApp(running); }
+});
+
+// @title 表示中の常駐ペインの状態の変化を、その間だけ読み上げ領域で伝える
+// @check 表示中に実行中・完了・見守り中へ変わると「Alphaが…になりました」を1回ずつ、入力待ちはカードの1回だけ。しまっている間と、表示した瞬間は伝えない。
+test('表示中の常駐の見出しのバッジが実行中・完了・見守り中へ変わると1回ずつ伝え、入力待ちは1回だけ。しまっている間は伝えない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const alpha = card(win, 'a1');
+    await alpha.locator('.resident-card-main').click();
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await waitShownPaneFocused(win);
+    const paneId = await win.evaluate(() => paneFocusMode.selectedId);
+    await watchLive(win);
+    const termId = await residentTermId(win);
+    const startRunning = () => win.evaluate(id => { terminals[id].lastOutputTime = Date.now(); recomputeStatus(id); }, paneId);
+    // 実行中（出力があった直後だけ。時間がたてば表示なしへ戻る）。
+    await startRunning();
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Alphaが実行中になりました']);
+    await waitPaneIdle(win, paneId);
+    await setNote(win, paneId, 'done');
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Alphaが実行中になりました', 'Alphaが完了になりました']);
+    await setNote(win, paneId, 'watching');
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Alphaが実行中になりました', 'Alphaが完了になりました', 'Alphaが見守り中になりました']);
+    await setNote(win, paneId, null); // 表示なしへ戻る変化は伝えない
+    // 入力待ちは、カードの読み上げの1回だけ（見出しのバッジの文は重ならない）。
+    await post(running, 'set-status', { termId, waiting: true });
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toHaveLength(4);
+    await flushLive(win, 'MARK-A116-1');
+    const afterWaiting = await statusSentences(win);
+    expect(afterWaiting).toEqual(['Alphaが実行中になりました', 'Alphaが完了になりました', 'Alphaが見守り中になりました', 'Alphaが入力待ちになりました']);
+    await post(running, 'set-status', { termId, waiting: false });
+    await expect.poll(() => win.evaluate(id => terminals[id].displayStatus, paneId)).not.toBe('waiting');
+    await waitPaneIdle(win, paneId);
+    // しまっている間は、実行中になっても伝えない。表示し直した瞬間も伝えない。
+    await win.locator('.pane .btn-resident-hide').click();
+    await expect.poll(() => win.evaluate(() => !!paneFocusMode?.resident)).toBe(false);
+    await startRunning();
+    await flushLive(win, 'MARK-A116-2');
+    expect(await statusSentences(win)).toEqual(afterWaiting);
+    await alpha.locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    await flushLive(win, 'MARK-A116-3');
+    expect(await statusSentences(win)).toEqual(afterWaiting);
+  } finally { await closeApp(running); }
+});
+
+// ---- A117: 停止・再開の完了の読み上げは、進行中の定義の読み込みが終わるまで待つ ----
+const gateReads = (win, count) => win.evaluate(count => {
+  const calls = window.__fake.calls;
+  calls.gateOpen = [];
+  calls.readGates = Array.from({ length: count }, (_, index) => new Promise(resolve => { calls.gateOpen[index] = resolve; }));
+}, count);
+const openGate = (win, index) => win.evaluate(index => window.__fake.calls.gateOpen[index](), index);
+const startLoad = win => win.evaluate(() => { window.__fake.loads = [...(window.__fake.loads || []), window.__fake.mount.load()]; });
+const finishLoads = win => win.evaluate(() => Promise.all(window.__fake.loads || []).then(() => undefined));
+const completionSentences = win => win.evaluate(() => window.__fake.sentences().filter(text => /停止しました|再開しました/.test(text)));
+const stoppedState = { id: 'f1', status: 'stopped', termId: null };
+
+// @title 停止の応答が先、定義の読み込みがあとなら、停止の完了の読み上げは新しい名前になる
+// @check 読み込みの途中で停止の応答が返っても、読み込みが終わるまで読み上げず、終わったあとに新しい名前で1回読み上げる。カードの表示は応答の時点で変わる。
+test('停止の応答が先で定義の読み込みがあとでも、「停止しました」は新しい名前で、読み込みの終わりまで待つ', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountRunningFake(win);
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+    await gateReads(win, 1);
+    await win.evaluate(() => { window.__fake.calls.agents = [{ id: 'f1', name: 'Renamed', role: '' }]; window.__fake.calls.states = [{ id: 'f1', status: 'stopped', termId: null }]; });
+    await startLoad(win);
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await expect(fakeToggle(win)).toHaveAttribute('aria-label', 'Fakeを再開'); // カードの表示は読み込みを待たず応答の時点で変わる
+    await flushAnnounce(win, 'MARK-A117-1');
+    expect(await completionSentences(win)).toEqual([]);
+    await openGate(win, 0);
+    await finishLoads(win);
+    await flushAnnounce(win, 'MARK-A117-2');
+    expect(await completionSentences(win)).toEqual(['Renamedを停止しました']);
+  } finally { await closeApp(running); }
+});
+
+// @title 再開の応答が先、定義の読み込みがあとなら、再開の完了の読み上げは新しい名前になる
+// @check 読み込みの途中で再開が完了しても、読み込みが終わるまで読み上げず、終わったあとに新しい名前で1回読み上げる。
+test('再開の応答が先で定義の読み込みがあとでも、「再開しました」は新しい名前で、読み込みの終わりまで待つ', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: stoppedState, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:resume' in window.__fake.calls.resolve)).toBe(true);
+    await gateReads(win, 1);
+    const resumed = { id: 'f1', status: 'running', termId: 't9', liveConfirmed: true, restoring: false };
+    await win.evaluate(resumed => { window.__fake.calls.agents = [{ id: 'f1', name: 'Renamed', role: '' }]; window.__fake.calls.states = [resumed]; window.__fake.calls.paneReady = true; }, resumed);
+    await startLoad(win);
+    await win.evaluate(resumed => window.__fake.calls.resolve['resident-agents:resume']([resumed]), resumed);
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await flushAnnounce(win, 'MARK-A117-3');
+    expect(await completionSentences(win)).toEqual([]);
+    await openGate(win, 0);
+    await finishLoads(win);
+    await flushAnnounce(win, 'MARK-A117-4');
+    expect(await completionSentences(win)).toEqual(['Renamedを再開しました']);
+  } finally { await closeApp(running); }
+});
+
+// @title 読み込みが失敗したときは手元の名前で、定義が削除されたときは読み上げない
+// @check 待っている間の読み込みが失敗したら、手元の定義の名前で「停止しました」を1回読み上げる。読み込みで定義が無くなっていれば読み上げない。
+test('定義の読み込みが失敗したら手元の名前で停止の完了を読み上げ、削除されていたら読み上げない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    for (const outcome of ['failed', 'deleted']) {
+      await mountRunningFake(win);
+      await fakeToggle(win).click();
+      await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+      await gateReads(win, 1);
+      await win.evaluate(outcome => {
+        if (outcome === 'failed') window.__fake.calls.readFails = true;
+        else { window.__fake.calls.agents = []; window.__fake.calls.states = []; }
+      }, outcome);
+      await startLoad(win);
+      await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null }]));
+      await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+      await flushAnnounce(win, `MARK-A117-${outcome}-1`);
+      expect(await completionSentences(win)).toEqual([]);
+      await openGate(win, 0);
+      await finishLoads(win);
+      await flushAnnounce(win, `MARK-A117-${outcome}-2`);
+      expect(await completionSentences(win)).toEqual(outcome === 'failed' ? ['Fakeを停止しました'] : []);
+      await win.evaluate(() => { document.getElementById('fake-sidebar-root')?.remove(); document.getElementById('fake-outside')?.remove(); });
+    }
+  } finally { await closeApp(running); }
+});
+
+// @title 待っている間に別の読み込みが始まったら最後の読み込みまで待つ。次の操作が始まったら古い完了は読み上げない
+// @check 最初の読み込みが終わっても、あとから始まった読み込みが終わるまで読み上げず、最新の名前で読み上げる。待つ間に再開が始まったら、停止の完了は読み上げない。
+test('あとから始まった読み込みが終わるまで待ち、待つ間に次の操作が始まったら古い完了は読み上げない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    // 追い越し: 1つ目の読み込みが終わっても、あとの読み込みが終わるまで読み上げない。
+    await mountRunningFake(win);
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+    await gateReads(win, 2);
+    await win.evaluate(() => { window.__fake.calls.states = [{ id: 'f1', status: 'stopped', termId: null }]; });
+    await startLoad(win);
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await startLoad(win);
+    await win.evaluate(() => { window.__fake.calls.agents = [{ id: 'f1', name: 'Latest', role: '' }]; });
+    await openGate(win, 0);
+    await flushAnnounce(win, 'MARK-A117-5');
+    expect(await completionSentences(win)).toEqual([]);
+    await openGate(win, 1);
+    await finishLoads(win);
+    await flushAnnounce(win, 'MARK-A117-6');
+    expect(await completionSentences(win)).toEqual(['Latestを停止しました']);
+    await win.evaluate(() => { document.getElementById('fake-sidebar-root')?.remove(); document.getElementById('fake-outside')?.remove(); });
+    // 次の操作: 待つ間に再開を押したら、古い停止の完了は読み上げない。
+    await mountRunningFake(win);
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+    await gateReads(win, 1);
+    await win.evaluate(() => { window.__fake.calls.states = [{ id: 'f1', status: 'stopped', termId: null }]; });
+    await startLoad(win);
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await expect(fakeToggle(win)).toHaveAttribute('aria-label', 'Fakeを再開');
+    await win.evaluate(() => { delete window.__fake.calls.resolve['resident-agents:resume']; });
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:resume' in window.__fake.calls.resolve)).toBe(true);
+    await openGate(win, 0);
+    await finishLoads(win);
+    await flushAnnounce(win, 'MARK-A117-7');
+    expect(await completionSentences(win)).toEqual([]);
   } finally { await closeApp(running); }
 });

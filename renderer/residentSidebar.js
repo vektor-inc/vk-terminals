@@ -181,6 +181,10 @@
       // 外す条件: 定義の削除、次の操作（停止・再開）の開始、停止へ向かわなくなった通知（記録の stopped が false）。
       // 停止の要求は先に stopped: true で保存され、失敗しても（status が running のまま・error になっても）true のまま届くため、status では外さない。
       pendingStop: new Set(),
+      // 進行中の定義の読み込みの数と、それが全部終わるのを待つ呼び出し。停止・再開の完了の読み上げは、読み込みが終わるまで待ってから名前を引き直す。
+      loadsInFlight: 0, loadWaiters: [],
+      // カードごとの操作の通し番号。新しい操作（停止・再開）が始まったら増やし、待っている間に古くなった完了の読み上げを捨てる。
+      operationSeq: new Map(),
     };
 
     const section = document.createElement('section');
@@ -473,6 +477,20 @@
     // 待ち（確認・応答）のあとは、押した時点の定義を使い回さず、毎回 ID から最新の定義を取り直す（名前の変更・削除が待ちの間にあるため）。
     const latestAgent = id => view.definitions.find(item => item.id === id) || null;
 
+    // 停止の完了・再開の完了の読み上げは、必ずこの1つの関数を通す（応答の成功・応答は失敗でも完了していた場合・周期の確認の通知・再開の完了）。
+    // 定義の読み込みが進行中なら、その読み込み（あとから始まったものを含む、最後の1つ）が終わるまで待ち、ID から最新の定義を引き直して文を作る。
+    // 読み込みが失敗したときは、手元の定義の名前で読み上げる。定義が削除されていれば読み上げない。
+    // 待っている間に同じカードの次の操作が始まったら、古い完了は読み上げない。待つのは読み上げだけで、カードの表示・フォーカスは待たない。
+    async function announceCompletion(id, suffix) {
+      const seq = view.operationSeq.get(id) || 0;
+      while (view.loadsInFlight > 0) {
+        await new Promise(resolve => view.loadWaiters.push(resolve));
+        if ((view.operationSeq.get(id) || 0) !== seq) return;
+      }
+      const agent = latestAgent(id);
+      if (agent) announce(`${agent.name}を${suffix}`);
+    }
+
     async function onToggle(id) {
       let entry = view.cards.get(id);
       let agent = latestAgent(id);
@@ -517,6 +535,7 @@
         }
       }
       view.operations.set(id, action);
+      view.operationSeq.set(id, (view.operationSeq.get(id) || 0) + 1);
       view.failures.delete(id);
       view.pendingResume.delete(id);
       view.pendingStop.delete(id);
@@ -540,7 +559,7 @@
           if (!isStopCompleted(after)) throw new Error('not stopped');
           // 表示中のペインをしまう本流は、状態の通知（followShown）。ここは押した時点の termId との一致だけを見る保険で、食い違えばしまわない（誤って別のペインをしまわない）。
           hideShownPane(model.state?.termId);
-          announce(`${named.name}を停止しました`);
+          announceCompletion(id, '停止しました');
         } else {
           // 応答でも後続の通知でも同じ判定で読み上げる（起動中・CLI の生存が未確認のあいだは待つ）。
           if (waitsForStart) view.pendingResume.add(id);
@@ -552,7 +571,7 @@
         if (action === 'stop' && isStopCompleted(view.states.get(id))) {
           // 応答は失敗でも、待つ間に届いた通知で停止が完了していた。失敗にせず、停止の成功として1回だけ読み上げる。
           hideShownPane(model.state?.termId);
-          announce(`${named.name}を停止しました`);
+          announceCompletion(id, '停止しました');
         } else {
           // 停止の要求が受け付けられていれば（届いている最新の状態で stopped が true）、ランタイムが自動でやり直す。受け付けられていなければ、やり直しは起きないので利用者に促す。
           const accepted = view.states.get(id)?.stopped === true;
@@ -593,7 +612,7 @@
       if (view.pendingStop.has(state.id)) {
         const agent = view.definitions.find(item => item.id === state.id);
         if (state.deleted === true || state.stopped === false || !agent) view.pendingStop.delete(state.id);
-        else if (isStopCompleted(state)) { view.pendingStop.delete(state.id); announce(`${agent.name}を停止しました`); }
+        else if (isStopCompleted(state)) { view.pendingStop.delete(state.id); announceCompletion(state.id, '停止しました'); }
       }
       onAgentState({ id: state.id, previous, next: state.deleted === true ? null : state });
       settleResumeAnnouncements();
@@ -609,7 +628,7 @@
         if (!state || !agent || (state.status !== 'starting' && state.status !== 'running')) view.pendingResume.delete(id);
         else if (state.status === 'running' && state.liveConfirmed === true && paneOf(state)) {
           view.pendingResume.delete(id);
-          announce(`${agent.name}を再開しました`);
+          announceCompletion(id, '再開しました');
         }
       }
     }
@@ -618,10 +637,13 @@
     async function load({ focus = null } = {}) {
       // 応答を待つ間に、利用者が別の場所へ移ったら、待ちのあとのフォーカスは奪わない（戻し先へ移る分は数えない）。
       const watch = focus ? watchUserMove(node => !!targetElement(focus)?.contains(node)) : null;
+      view.loadsInFlight++;
       try {
         await loadAndRender(focus, watch);
       } finally {
         watch?.stop();
+        // 全部の読み込みが終わったら、完了の読み上げを待っていた呼び出しを再開する（あとから始まった読み込みがあれば、その終わりまで待たせる）。
+        if (--view.loadsInFlight === 0) view.loadWaiters.splice(0).forEach(resolve => resolve());
       }
     }
 
@@ -673,6 +695,11 @@
         return null;
       },
       stateOf(id) { return view.states.get(id) || null; },
+      // ペインの termId に対応するカードの表示キー（waiting など）。対応するカードが無ければ null。
+      cardKeyForTermId(termId) {
+        const agent = this.definitionForTermId(termId);
+        return agent ? modelOf(agent).key : null;
+      },
       isOperating(id) { return view.operations.has(id); },
       definitionForTermId(termId) {
         const id = this.agentIdForTermId(termId);

@@ -4862,6 +4862,17 @@ function syncPaneStatusRole(badge, isResident, ariaLabel) {
   else if (badge.getAttribute('aria-live') !== 'polite') badge.setAttribute('aria-live', 'polite');
 }
 
+// 表示中の常駐ペインの見出しのバッジの表示文が変わったとき、「○○が実行中になりました」の形で1回伝える（格納したペインの updateStashItem と同じ形）。
+// 名前はカードの読み上げと同じ定義の名前。表示した瞬間の描画は表示文を合わせて作るため、ここへは来ない。しまっている間は .pane が無く updatePaneStatus が先に戻る。
+// 入力待ち・異常はカードの読み上げが伝える。カードが入力待ち（key が waiting）の間の「入力待ち」は、カードが伝えたか伝えるので重ねない。
+// カードが伝えない場合（まだ起動中など、key が waiting でないとき）の表示文だけは、ここで伝える。
+function announceResidentPaneStatus(t, label) {
+  const definition = residentSidebar?.definitionForTermId(t.termId);
+  if (!definition?.name) return;
+  if (label === '入力待ち' && residentSidebar.cardKeyForTermId(t.termId) === 'waiting') return;
+  residentSidebar.announce(`${definition.name}が${label}になりました`);
+}
+
 // .pane-status バッジ（ペインIDバッジの右）と .pane.waiting 枠点滅の両方を更新する。
 // status は派生フィールドのため、waiting 系フラグ / t.status は呼び出し側で先にセット済みである前提。
 function updatePaneStatus(paneId) {
@@ -4880,6 +4891,8 @@ function updatePaneStatus(paneId) {
   if (!badge) return;
   // paneNote（issue #536）が効いているときは、文言と色だけを差し替える（displayStatus は変えない）。
   const { label, ariaLabel, visualStatus } = getStatusPresentation(t.displayStatus || 'idle', t.apiPaneNote);
+  // 表示中の常駐ペインの見出しのバッジは読み上げない（live にしない）ため、表示文が変わったときはここで body 直下の読み上げ領域へ伝える。
+  if (t.resident && label && badge.textContent !== label) announceResidentPaneStatus(t, label);
   badge.dataset.status = visualStatus;
   badge.title = t.backgroundWorkRunning ? BACKGROUND_WORK_REASON : '';
   // 視覚: ラベルテキスト（ドットは CSS の ::before で描画）。
@@ -6381,7 +6394,14 @@ function render() {
   const newContent = renderGrid(tree);
   // セットアップ状況のパネルがあるときだけ、グリッドの右（または上端の帯の下）に並べる。
   const mainNodes = setupPanel ? setupPanel.layout(newContent) : [newContent];
-  root.replaceChildren(sidebar, ...mainNodes, internalBrowserSidebar);
+  // サイドバーがすでに先頭の子なら付けたままにし、後ろの子（グリッド・セットアップのパネル・アプリ内ブラウザ）だけを差し替える。
+  // 付け直すと、フォーカス中のボタンが外れて同じボタンへ入り直し、読み上げが重なる（常駐の停止の完了など）。まだ付いていないとき（初回など）は丸ごと組む。
+  if (root.firstChild === sidebar) {
+    while (sidebar.nextSibling) sidebar.nextSibling.remove();
+    sidebar.after(...mainNodes, internalBrowserSidebar);
+  } else {
+    root.replaceChildren(sidebar, ...mainNodes, internalBrowserSidebar);
+  }
   ensureAddonWidgetView();
   root.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();

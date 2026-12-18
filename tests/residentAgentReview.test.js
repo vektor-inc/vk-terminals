@@ -148,7 +148,7 @@ test('A1: HTTP の閉じる・保護解除は常駐ペインだけ409で拒否�
       req: { method: 'POST' }, url: { pathname: `/api/${endpoint}` },
       isForbiddenOrigin: () => false, readJsonBody: (_req, _res, _limit, callback) => callback(JSON.stringify(body)),
       res: { writeHead: code => { status = code; }, end() {} }, ptys: new Map([['9', {}]]),
-      residentAdapter: { owns: () => true }, win: { isDestroyed: () => false, webContents: { send() {} } },
+      isProtectedResidentPane: () => true, win: { isDestroyed: () => false, webContents: { send() {} } },
       nextClosePaneRequestId: 1, setTimeout: () => 0, pendingClosePaneCallbacks: new Map(),
     });
     assert.equal(status, 409, endpoint);

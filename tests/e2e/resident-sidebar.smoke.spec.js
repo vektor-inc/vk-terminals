@@ -1482,6 +1482,15 @@ test('待機中のペインでも停止の確認が出て、キャンセルす�
   } finally { await closeApp(running); }
 });
 
+// main が定義の削除で出す通知を、実際の順（削除の通知 → 通常のペインの通知）で画面へ送る。
+function sendDeletionNotices(running, agentId, termId) {
+  return running.app.evaluate(({ BrowserWindow }, { agentId, termId }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    contents.send('resident-agents:changed', { id: agentId, status: 'stopped', termId: null, deleted: true });
+    contents.send('resident-agents:demoted', [termId]);
+  }, { agentId, termId });
+}
+
 // @title 定義の無くなった常駐ペインを通常ペインとして並べる
 // @check 画面が常駐でなくなったペインの知らせを受けると、常駐の印とロックを外して通常の並びへ入れる。端末の中身は残り、閉じられる。
 test('定義の無くなった常駐ペインは、知らせを受けると通常の並びに出て、端末の中身が残り、閉じられる', async () => {
@@ -1491,8 +1500,7 @@ test('定義の無くなった常駐ペインは、知らせを受けると通�
     await waitResidentsRunning(running, 1);
     await expect(win.locator('.pane')).toHaveCount(1); // 起動時の通常ペイン。常駐はしまわれている。
     const termId = await residentTermId(win);
-    // main からの知らせ（resident-agents:demoted）の受け口を呼ぶ。
-    await win.evaluate(termId => demoteResidentPanes([termId]), termId);
+    await sendDeletionNotices(running, 'a1', termId);
     await expect(win.locator('.pane')).toHaveCount(2);
     const state = await win.evaluate(termId => {
       const paneId = Object.keys(terminals).find(id => String(terminals[id].termId) === String(termId));
@@ -1524,7 +1532,7 @@ test('表示中の常駐が通常ペインになるときは、しまう流れ�
     expect(await shownResidentCount(win)).toBe(1);
     const termId = await residentTermId(win);
     await win.locator('.pane .xterm-helper-textarea').focus(); // 表示中のペインへ入力しているところ
-    await win.evaluate(termId => demoteResidentPanes([termId]), termId);
+    await sendDeletionNotices(running, 'a1', termId); // 削除の通知では表示中のペインをしまわず、続く通常ペインの通知が引き継ぐ
     await expect(win.locator('.pane')).toHaveCount(2);
     expect(await shownResidentCount(win)).toBe(0);
     // 入力の場所は、通常ペインになった同じペインのまま。
@@ -1561,7 +1569,8 @@ test('正常な常駐の定義を削除すると、ペインは終了し、一�
 });
 
 // 常駐を動かしたアプリを終了し、終了中に定義を消して（任意で運用記録も壊して）起動し直す。assertions へ起動し直したアプリを渡す。
-async function relaunchWithDefinitionRemoved({ prefix, corruptRecord = false, extraArgs = [], assertions }) {
+// assertions の restart(args) は、今のアプリを終了して、同じホームで起動し直す（args は起動引数）。
+async function relaunchWithDefinitionRemoved({ prefix, corruptRecord = false, extraArgs = [], definitionsText = null, assertions }) {
   const fs = require('node:fs');
   const path = require('node:path');
   const { execFileSync } = require('node:child_process');
@@ -1569,6 +1578,17 @@ async function relaunchWithDefinitionRemoved({ prefix, corruptRecord = false, ex
   const holderDir = fs.realpathSync(fs.mkdtempSync('/tmp/vr-'));
   const entry = path.resolve(__dirname, '../fixtures/embeddedHolderLauncher.js');
   let running;
+  const start = async args => {
+    running.app = await _electron.launch({ args: [entry, ...args], cwd: path.resolve(__dirname, '../..'), env: {
+      ...process.env, HOME: running.tmpHome, USERPROFILE: running.tmpHome, SHELL: '/bin/zsh', VK_TERMINALS_E2E: '1',
+      VK_TERMINALS_API_PORT: String(await getFreePort()), VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1',
+      VK_TERMINALS_HOLDER_RUN_DIR: holderDir, PATH: path.join(running.tmpHome, 'bin') + path.delimiter + process.env.PATH,
+    } });
+    running.closed = false;
+    running.win = await running.app.firstWindow();
+    await running.win.waitForSelector('#sidebar', { state: 'attached' });
+    return running.win;
+  };
   try {
     running = await launchAppAndWait({
       port: await getFreePort(), prefix, entry, launchAi: true,
@@ -1577,26 +1597,21 @@ async function relaunchWithDefinitionRemoved({ prefix, corruptRecord = false, ex
       seedHome: home => seedResidents(home, [residentDefinition('a1', 'Alpha')]),
     });
     await waitResidentsRunning(running, 1);
-    await running.win.waitForTimeout(800);
+    // 起動票の結果ファイル（CLI の起動の記録）が書かれてから終了する。
+    await expect.poll(() => readLaunches(running.tmpHome).length).toBeGreaterThan(0);
     await running.app.close(); running.closed = true;
     // 終了中に、定義を消す（運用記録は、正常なままか、壊す）。
     const dataDir = path.join(running.tmpHome, '.vk-terminals');
     const recordDir = path.join(dataDir, 'resident-agents');
-    if (extraArgs.length === 0) fs.writeFileSync(path.join(dataDir, 'resident-agents.json'), JSON.stringify({ version: 1, agents: [] }));
+    if (extraArgs.length === 0) fs.writeFileSync(path.join(dataDir, 'resident-agents.json'), definitionsText ?? JSON.stringify({ version: 1, agents: [] }));
     if (corruptRecord) {
       for (const name of fs.readdirSync(recordDir)) {
         if (/^[a-f0-9]{64}\.json$/.test(name)) fs.writeFileSync(path.join(recordDir, name), '{broken', { mode: 0o600 });
       }
     }
-    running.app = await _electron.launch({ args: [entry, ...extraArgs], cwd: path.resolve(__dirname, '../..'), env: {
-      ...process.env, HOME: running.tmpHome, USERPROFILE: running.tmpHome, SHELL: '/bin/zsh', VK_TERMINALS_E2E: '1',
-      VK_TERMINALS_API_PORT: String(await getFreePort()), VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1',
-      VK_TERMINALS_HOLDER_RUN_DIR: holderDir, PATH: path.join(running.tmpHome, 'bin') + path.delimiter + process.env.PATH,
-    } });
-    running.closed = false;
-    running.win = await running.app.firstWindow();
-    await running.win.waitForSelector('#sidebar', { state: 'attached' });
-    await assertions({ win: running.win, recordDir, dataDir, tmpHome: running.tmpHome });
+    await start(extraArgs);
+    const restart = async args => { await running.app.close(); running.closed = true; return start(args); };
+    await assertions({ win: running.win, recordDir, dataDir, tmpHome: running.tmpHome, restart });
   } finally {
     if (running) await closeApp(running);
     try { execFileSync('tmux', ['-S', path.join(holderDir, 'tmux.sock'), 'kill-server'], { stdio: 'ignore' }); } catch { /* 自分の保持役が既に終了 */ }
@@ -1653,7 +1668,49 @@ test('--plain の起動で定義を削除すると、定義のペインが通常
     const target = win.locator('.pane').filter({ has: win.locator('.xterm', { hasText: 'FAKE-RESIDENT' }) });
     await expect(target).toHaveCount(1);
     expect(await win.evaluate(() => Object.values(terminals).filter(t => t.resident || t.lock?.close === false).length)).toBe(0);
-    await expect(win.getByRole('status').filter({ hasText: '通常のペインとして表示しました' })).toBeVisible();
+    await expect(win.getByRole('status').filter({ hasText: '通常のペインとして残しました' })).toBeVisible();
+    await target.locator('.btn-close').click();
+    await expect(win.locator('.pane')).toHaveCount(1);
+  } });
+});
+
+// @title 手放した常駐ペインは、定義が戻って起動し直しても通常のまま
+// @check --plain の起動で定義を削除して手放したあと、同じ ID の定義を戻して通常に起動し直しても、そのペインは通常のペインのままで、終了されず、常駐として所有されない。
+test('--plain で手放したペインは、同じ ID の定義が戻って通常に起動し直しても、通常のペインのまま終了されない', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  await relaunchWithDefinitionRemoved({ prefix: 'resident-sidebar-handoff-', extraArgs: ['--plain'], assertions: async ({ win, dataDir, tmpHome, restart }) => {
+    await expect.poll(() => win.evaluate(() => Object.values(terminals).filter(t => t.resident).length), { timeout: 30000 }).toBe(1);
+    expect((await ipc(win, 'remove', 'a1')).ok).toBe(true);
+    await expect(win.locator('.pane')).toHaveCount(2, { timeout: 20000 });
+    const pid = readLaunches(tmpHome)[0].pid;
+    fs.writeFileSync(path.join(dataDir, 'resident-agents.json'), JSON.stringify({ version: 1, agents: [residentDefinition('a1', 'Alpha')] })); // 同じ ID の定義が戻る
+    const again = await restart([]);
+    await expect.poll(async () => (await states(again)).filter(state => state.status === 'running' && state.termId).length, { timeout: 40000 }).toBe(1);
+    const old = again.locator('.pane').filter({ has: again.locator('.xterm', { hasText: 'FAKE-RESIDENT' }) });
+    await expect(old).toHaveCount(1); // 手放したペインは通常の並びのまま（新しい常駐は別のペイン）
+    await expect(again.locator('.pane')).toHaveCount(2);
+    expect(await again.evaluate(() => Object.values(terminals).filter(t => t.resident).length)).toBe(1);
+    expect(await again.evaluate(() => Object.values(terminals).filter(t => !t.resident && t.lock?.close === false).length)).toBe(0);
+    expect(() => process.kill(pid, 0)).not.toThrow(); // 終了されていない
+    await expect.poll(() => readLaunches(tmpHome).length, { timeout: 20000 }).toBe(2); // 新しい常駐が起動した（手放したペインは起動し直されていない）
+  } });
+});
+
+// @title 定義を読めずに起動し、直ったあとに削除する
+// @check 定義を読めない状態で起動したときは常駐のままで、直ったあとの定義の削除で、ランタイムに登録されていなかったペインも通常のペインとして並び、閉じられる。
+test('定義を読めずに起動し、直ったあとに削除すると、登録されていなかった常駐ペインも通常のペインとして出る', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  await relaunchWithDefinitionRemoved({ prefix: 'resident-sidebar-unreadable-', definitionsText: '{broken', assertions: async ({ win, dataDir }) => {
+    await expect.poll(() => win.evaluate(() => Object.values(terminals).filter(t => t.resident).length), { timeout: 30000 }).toBe(1); // 読めない間は常駐のまま
+    await expect(win.locator('.pane')).toHaveCount(1);
+    fs.writeFileSync(path.join(dataDir, 'resident-agents.json'), JSON.stringify({ version: 1, agents: [residentDefinition('a1', 'Alpha')] })); // 直る
+    expect((await ipc(win, 'remove', 'a1')).ok).toBe(true);
+    await expect(win.locator('.pane')).toHaveCount(2, { timeout: 20000 });
+    expect(await win.evaluate(() => Object.values(terminals).filter(t => t.resident || t.lock?.close === false).length)).toBe(0);
+    const target = win.locator('.pane').filter({ has: win.locator('.xterm', { hasText: 'FAKE-RESIDENT' }) });
+    await expect(target).toHaveCount(1);
     await target.locator('.btn-close').click();
     await expect(win.locator('.pane')).toHaveCount(1);
   } });

@@ -765,3 +765,21 @@ test('常駐ペインの保護の判定を揃える: attachPane は一覧のト�
   assert.deepEqual(commands.at(-1), ['set-option', '-w', '-t', '@2', '@vk_resident_token', other]);
   assert.throws(() => pane.setResidentToken('bad'), /invalid resident token/);
 });
+
+test('定義の無い常駐ペインを手放す処理を揃える: setResidentToken(null) は tmux の印とメモリの値を消し、tmux への指示が失敗してもメモリは消す', () => {
+  const { TmuxHolder } = require('../utils/paneHolder');
+  const TOKEN = '11111111-1111-4111-8111-111111111111';
+  const holder = Object.create(TmuxHolder.prototype);
+  holder.panes = new Map();
+  const commands = [];
+  let failing = false;
+  holder.command = args => { commands.push(args); if (failing) throw new Error('tmux failed'); return ''; };
+  const pane = holder.attachPane({ paneId: '%1', pid: 100, windowId: '@2', residentToken: TOKEN });
+  pane.setResidentToken(null);
+  assert.equal(pane.residentToken, null);
+  assert.deepEqual(commands.at(-1), ['set-option', '-w', '-u', '-t', '@2', '@vk_resident_token']);
+  const again = holder.attachPane({ paneId: '%3', pid: 101, windowId: '@4', residentToken: TOKEN });
+  failing = true;
+  assert.throws(() => again.setResidentToken(null), /tmux failed/);
+  assert.equal(again.residentToken, null); // アプリ内では手放したものとして扱う
+});

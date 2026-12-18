@@ -46,7 +46,7 @@ function ticketKeys(directory) {
  * その鍵が今の定義（definitionIds）のどれかに一致する。起動票の中身・運用記録は見ない。
  * 定義を読めないとき（definitionIds が null）は、起動票の名前だけで決める。フォルダを読めないときは、トークンを持つペインを常駐とする
  * （トークンは常駐のペインにしか付かない）。トークンが無いペインは、ファイルも見ずに通常ペイン。
- * アダプターが所有しているペインの扱い（常駐のまま）は呼び出し側が決める。
+ * アダプターが所有しているペインの扱い（常駐のまま）は呼び出し側が決める。鍵の一致の条件は、手放す前（起動直後の復元の表示など）に必要な分。
  */
 function isResidentPane(directory, pane, definitionIds = null) {
   const token = pane?.residentToken;
@@ -57,6 +57,24 @@ function isResidentPane(directory, pane, definitionIds = null) {
   if (!key) return false;
   return definitionIds === null || definitionIds.some(id => agentKey(id) === key);
 }
+/**
+ * ペインを常駐から手放す: 常駐のトークンを消す（ペインの値と tmux の `@vk_resident_token`）。トークンの無いペインは通常のペインとして扱われ、
+ * 復元の照合にも一致しない。tmux 側の消去に失敗しても、アプリ内では手放したものとして扱い、警告だけ残す。
+ * 動いているペインの番号の一覧を返す（終了して無いペインは含めない）。onEach は手放す前の後始末（所有の解除など）。
+ */
+function handOffPanes(getPty, termIds, onEach = () => {}) {
+  const running = [];
+  for (const termId of termIds) {
+    const id = String(termId);
+    onEach(id);
+    const pane = getPty(id);
+    if (!pane) continue;
+    try { if (typeof pane.setResidentToken === 'function') pane.setResidentToken(null); }
+    catch (error) { console.warn('Resident token could not be cleared:', error.message); }
+    running.push(id);
+  }
+  return running;
+}
 function removeQuietly(...files) {
   for (const file of files) {
     try { fs.rmSync(file, { force: true }); } catch (error) { console.warn('Resident file could not be removed:', error.message); }
@@ -66,14 +84,12 @@ function removeQuietly(...files) {
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
 function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, listProcesses = listProcessTable, settleCreatedPane = () => {} }) {
   const owners = new Map();
-  const released = new Set(); // 手放したペイン。あとから所有も終了もしない。
   const displayedErrors = new Map();
   let runtime;
   function protectPane(id) { send('terminal:set-lock', id, { close: false }); }
   async function restore(record) {
     const candidates = [];
     for (const [id, pane] of listPtys()) {
-      if (released.has(String(id))) continue;
       const matched = matchLaunch(dataDirectory, record.id, pane?.residentToken); // トークンは保持役の一覧で受け取った値（照会しない）。起動票の中身（ID・トークン）は照合する。
       if (matched) candidates.push({ id, ...matched });
     }
@@ -175,14 +191,13 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。
     removeQuietly(owner.file, owner.file + '.result', owner.file + '.log');
   }
-  // 定義が無くなった常駐のペインを手放す（所有を外し、あとから復元・終了の対象にしない）。ペインそのものは終了しない。
+  // ペインを手放す（所有を外し、トークンを消す）。ペインそのものは終了しない。動いているペインの番号を返す。
+  function handOff(termIds) {
+    return handOffPanes(getPty, termIds, id => { owners.delete(id); displayedErrors.delete(id); });
+  }
+  // 定義が無くなった常駐の、アダプターが所有しているペインを手放す。
   function forget(id) {
-    for (const [termId, owner] of [...owners]) {
-      if (owner.id !== id) continue;
-      owners.delete(termId);
-      released.add(termId);
-      displayedErrors.delete(termId);
-    }
+    return handOff([...owners].filter(([, owner]) => owner.id === id).map(([termId]) => termId));
   }
   async function alive(record) {
     const owner = owners.get(record.termId);
@@ -214,7 +229,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       throw error;
     }
   }
-  return { launch, stop, restore, alive, forget,
+  return { launch, stop, restore, alive, forget, handOff,
     async retainErrorPane(record, onPane = () => {}) {
       const pane = await createPane(record.cwd || getStartupDir());
       const termId = String(pane?.termId || '');
@@ -265,4 +280,4 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     notify(state) { if (state.termId) protectPane(state.termId); send('resident-agents:changed', state); },
   };
 }
-module.exports = { createResidentAdapter, isResidentPane };
+module.exports = { createResidentAdapter, isResidentPane, handOffPanes };

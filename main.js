@@ -513,11 +513,7 @@ ipcMain.handle('resident-agents:save', (event, value) => {
 ipcMain.handle('resident-agents:remove', (event, id) => {
   assertResidentDefinitionSender(event);
   const result = residentAgents.remove(id);
-  if (result.ok) {
-    reconcileResidents(); notifyResidentDefinitionsChanged();
-    // ランタイムが動いていない起動（--plain など）では、ペインを終了せず、同じ判定で通常のペインとして知らせる。
-    if (!residentRuntime) announceDemotedResidentPanes();
-  }
+  if (result.ok) { reconcileResidents({ cleanup: true }); notifyResidentDefinitionsChanged(); }
   return result;
 });
 // サイドバーの一覧が、再起動しなくても定義の追加・編集・削除に追従できるようにする。
@@ -3760,7 +3756,7 @@ function createAdditionalPane(cwd, options = {}) {
     const finish = (result) => {
       if (!resident) return result;
       const mapped = provisionalResidentPanes.termIdFor(requestId);
-      if (result?.error || !mapped || String(result?.termId) !== mapped) {
+      if (result?.error || !mapped || typeof result?.termId !== 'string' || result.termId !== mapped) {
         const failedTermId = provisionalResidentPanes.fail(requestId);
         try { if (failedTermId) killPane(failedTermId); } catch (error) { console.warn('Resident pane cleanup:', error.message); }
         return { error: result?.error || 'resident pane creation failed' };
@@ -3809,32 +3805,38 @@ function currentResidentDefinitionIds() {
   const state = residentAgents.read();
   return state.error ? null : state.agents.map(agent => agent.id);
 }
-// 定義の削除のあと、まだ動いていて常駐でなくなったペイン（起動票の鍵に対応する定義が無く、アダプターも所有していない）を画面へ知らせる。
-// 画面は常駐の印とロックを外して通常ペインとして並べる。通知を受けられなくても、ウィンドウの作り直し・アプリの起動し直しで同じ判定により通常ペインとして出る。
-// ランタイムの通知を画面へ流す。定義の削除が済んだ（ペインの終了を含む）通知のあとで、常駐でなくなって残ったペインを知らせる。
+// ランタイムの通知を画面へ流す。定義の削除が済んだ（ペインの終了・手放しを含む）通知のあとで、手放して残ったペインを知らせる。
 function notifyResidentState(state) {
-  residentAdapter.notify(state);
-  if (state.deleted) announceDemotedResidentPanes();
+  const { demoted, ...shown } = state;
+  residentAdapter.notify(shown);
+  if (state.deleted) announceDemotedResidentPanes(demoted);
 }
-function announceDemotedResidentPanes() {
+// 手放したペイン（常駐のトークンを消したもの）を通常のペインとして画面へ知らせる。画面は常駐の印とロックを外して並べる。
+// 並びの記録に残る常駐のロックも外す。通知を受けられなくても、トークンが無いので、作り直し・起動し直しでも通常ペインとして出る。
+function announceDemotedResidentPanes(termIds) {
+  if (!Array.isArray(termIds) || !termIds.length) return;
+  for (const id of termIds) lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, id, { lock: null });
+  try { if (lastPaneLayout) saveHolderLayout(lastPaneLayout); } catch (error) { console.warn('Resident layout save:', error.message); }
   if (!win || win.isDestroyed()) return;
-  try {
-    // 常駐のトークンを持つペインに絞る（元から通常のペインの番号は送らない）。
-    const termIds = [...ptys].filter(([id, pane]) => pane?.residentToken && !isProtectedResidentPane(id)).map(([id]) => id);
-    if (termIds.length) win.webContents.send('resident-agents:demoted', termIds);
-  } catch (error) { console.warn('Resident demotion notice:', error.message); } // 通知できなくても、作り直し・起動し直しの判定で通常ペインとして出る。
+  try { win.webContents.send('resident-agents:demoted', termIds); } catch (error) { console.warn('Resident demotion notice:', error.message); }
+}
+// 定義を正しく読めた状態で、トークンを持つのに、所有も作成の途中でもなく、起動票の鍵がどの定義にも一致しない（または起動票が無い）ペインを手放す。
+// ペインは終了しない。定義か起動票のフォルダを読めないときは何もしない。
+function releaseUnownedResidentPanes() {
+  const ids = currentResidentDefinitionIds();
+  if (!ids) return;
+  const termIds = [...ptys].filter(([id, pane]) => pane?.residentToken && !isProtectedResidentPane(id)).map(([id]) => id);
+  if (!termIds.length) return;
+  const { handOffPanes } = require('./utils/residentAgentAdapter');
+  announceDemotedResidentPanes(residentAdapter ? residentAdapter.handOff(termIds) : handOffPanes(id => ptys.get(id), termIds));
 }
 // 常駐なら、印・ロック・エージェントありを一緒に付ける（復元時もウィンドウの再作成時も同じ判定）。
 function residentMarks(termId) {
-  if (isProtectedResidentPane(termId)) return { lock: { close: false }, hasAgent: true, resident: true };
-  // トークンを持つのに常駐でなくなったペインは、以前の版が保存した常駐のロックを外す（利用者・API が付けたロックは、トークンの無いペインだけ残る）。
-  return ptys.get(String(termId))?.residentToken ? { lock: null } : {};
+  return isProtectedResidentPane(termId) ? { lock: { close: false }, hasAgent: true, resident: true } : {};
 }
 function startResidents() {
-  if (process.platform === 'win32' || globalPlainMode || SETUP_SHELL || residentRuntime) {
-    residentAdapter?.protect();
-    return;
-  }
+  if (residentRuntime) { residentAdapter?.protect(); return; }
+  if (process.platform === 'win32' || globalPlainMode || SETUP_SHELL) { reconcileResidents({ cleanup: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。
   const { createResidentFiles } = require('./utils/residentAgentFiles');
   const files = createResidentFiles(DATA_DIR);
   residentAdapter = require('./utils/residentAgentAdapter').createResidentAdapter({
@@ -3894,11 +3896,21 @@ function startResidents() {
     notify: notifyResidentState,
   });
   residentAdapter.setRuntime(residentRuntime);
-  reconcileResidents();
+  reconcileResidents({ cleanup: true });
   residentTimer = setInterval(() => residentRuntime.tick().catch(error => console.error('Resident tick:', error.message)), 2000);
 }
-function reconcileResidents() {
-  if (residentRuntime) residentRuntime.reconcile(residentAgents.read()).catch(error => console.error('Resident reconciliation:', error.message));
+// 定義の調停。cleanup、または定義を読めない状態から読めるようになったときは、調停（定義の削除によるペインの終了・手放しを含む）のあとに、残ったペインの手放しを行う。
+let residentDefinitionsUnreadable = false;
+function reconcileResidents(options) {
+  const cleanup = options?.cleanup === true;
+  const state = residentAgents.read();
+  const recovered = residentDefinitionsUnreadable && !state.error;
+  residentDefinitionsUnreadable = !!state.error;
+  const done = () => {
+    try { if (cleanup || recovered) releaseUnownedResidentPanes(); } catch (error) { console.warn('Resident hand-off:', error.message); }
+  };
+  if (!residentRuntime) { done(); return; }
+  residentRuntime.reconcile(state).catch(error => console.error('Resident reconciliation:', error.message)).then(done);
 }
 async function handleResidentCommand(event, action, id) {
   assertResidentDefinitionSender(event);

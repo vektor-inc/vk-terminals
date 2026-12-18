@@ -5948,7 +5948,7 @@ function demoteResidentPanes(termIds) {
   }
   render();
   restoreRenderFocus(focusedBefore);
-  showGenericToast('定義を削除した常駐エージェントのペインが残っています。通常のペインとして表示しました。不要なら閉じてください。'); // 複数でも1回
+  showGenericToast('定義を削除した常駐エージェントのペインが残っています。通常のペインとして残しました。不要なら閉じてください。'); // 複数でも1回
   requestAnimationFrame(() => {
     fitAll();
     if (typingPaneId && !document.activeElement?.closest?.('.pane, .stash-item') && paneExists(typingPaneId) && tree.order.includes(typingPaneId)) focusPane(typingPaneId);

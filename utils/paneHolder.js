@@ -186,7 +186,13 @@ class PaneAdapter {
     this.replay = null;
   }
   // 保持役のウィンドウの印とメモリの値を一緒に更新する（以後ペインごとの照会は不要）。設定に失敗したらメモリも変えない。
+  // null は消去（手放し）。消去は、tmux への指示が失敗してもメモリの値を先に消し、失敗は呼び出し側へ返す。
   setResidentToken(token) {
+    if (token === null) {
+      this.residentToken = null;
+      this.holder.command(['set-option', '-w', '-u', '-t', this.windowId, '@vk_resident_token']);
+      return;
+    }
     if (!isValidConversationId(token)) throw new Error('invalid resident token');
     this.holder.command(['set-option', '-w', '-t', this.windowId, '@vk_resident_token', token]);
     this.residentToken = token;

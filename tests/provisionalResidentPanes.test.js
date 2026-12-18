@@ -81,8 +81,8 @@ test('常駐ペインの保護を作成の時点から付ける: PTY の登録�
   assert.equal(f.provisionalResidentPanes.has('7'), false);
 });
 
-test('作成に失敗した常駐ペインを片付ける: PTY の登録後に応答が失敗・時間切れ・番号の不一致で終わると、対応づけた PTY を終了して印を外す', async () => {
-  for (const outcome of ['error', 'timeout', 'mismatch', 'missing']) {
+test('作成の応答の照合を揃える: PTY の登録後に応答が失敗・時間切れ・番号の不一致（文字列でない番号を含む）で終わると、対応づけた PTY を終了して印を外す', async () => {
+  for (const outcome of ['error', 'timeout', 'mismatch', 'missing', 'number']) {
     const f = mainFlow();
     const { promise, requestId } = f.request({ resident: true });
     f.create('/tmp', { residentRequestId: requestId });
@@ -90,6 +90,7 @@ test('作成に失敗した常駐ペインを片付ける: PTY の登録後に�
     if (outcome === 'error') f.callbacks.get(requestId)({ error: 'resident pane creation failed' }); // 画面の初期化の失敗
     else if (outcome === 'timeout') f.timers.at(-1)(); // 登録のあとに応答が遅れる
     else if (outcome === 'mismatch') f.callbacks.get(requestId)({ termId: '8' });
+    else if (outcome === 'number') f.callbacks.get(requestId)({ termId: 7 }); // 文字列でない番号は、対応づけた番号と同じ値でも失敗として扱う
     else f.callbacks.get(requestId)({});
     assert.ok((await promise).error, outcome);
     assert.deepEqual(f.killed, ['7'], outcome);

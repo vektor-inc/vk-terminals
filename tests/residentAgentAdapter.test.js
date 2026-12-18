@@ -17,19 +17,19 @@ function fixture(t) {
   files.writeInstructions('one', 'ROLE');
   const panes = new Map();
   const notifications = [];
-  const stopped = []; const failStop = new Set();
+  const stopped = []; const failStop = new Set(); const cleared = [];
   const adapter = createResidentAdapter({ dataDirectory: directory, files,
     listPtys: () => [...panes], getPty: id => panes.get(id),
     stopPane: async id => { if (failStop.has(id)) throw new Error('cannot stop'); stopped.push(id); panes.delete(id); },
     restoreLifecycle: async () => {}, send: (...args) => notifications.push(args),
   });
   function add(id, token) {
-    panes.set(id, { isTmuxPane: true, windowId: '@' + id, residentToken: token });
+    panes.set(id, { isTmuxPane: true, windowId: '@' + id, residentToken: token, setResidentToken(value) { cleared.push([id, value]); this.residentToken = value; } });
     const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${token}.launch`);
     atomicWrite(file, JSON.stringify({ id: 'one', token, engine: 'codex', definitionHash: 'hash', conversationId: OTHER }));
     atomicWrite(file + '.result', JSON.stringify({ token, pid: 123, exited: true, conversationId: OTHER }));
   }
-  return { adapter, add, notifications, directory, stopped, failStop };
+  return { adapter, add, notifications, directory, stopped, failStop, cleared, panes };
 }
 
 test('保持役の token と起動票を照合し、保存前に変わったペイン番号も復元する', async t => {
@@ -215,12 +215,39 @@ test('定義の無い常駐ペインの扱いを揃える: 手放したペイン
   f.failStop.add('9'); // 終了に失敗するペイン
   await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN }), /cannot stop/);
   assert.equal(f.adapter.owns('9'), true);
-  f.adapter.forget('one'); // 終了できなかったので手放す
+  assert.deepEqual(f.adapter.forget('one'), ['9']); // 終了できなかったので手放す（動いているペインの番号を返す）
   assert.equal(f.adapter.owns('9'), false);
+  assert.deepEqual(f.cleared, [['9', null]]); // 手放した事実は、ペインのトークンを消すことで表す
+  assert.equal(f.panes.get('9').residentToken, null);
   assert.equal(await f.adapter.restore({ id: 'one' }), null); // ペインが残っていても、あとから所有し直さない
   assert.equal(f.adapter.owns('9'), false);
   await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN }), error => error.reason === 'ownership-mismatch');
   assert.deepEqual(f.stopped, []); // 手放したあとは終了を試みない
+});
+
+test('定義の無い常駐ペインを手放す処理を揃える: 手放しは所有を外してトークンを消し、動いているペインの番号だけを返す。tmux の消去に失敗しても手放す', async t => {
+  const f = fixture(t);
+  f.add('9', TOKEN); f.add('8', OTHER);
+  await f.adapter.restore({ id: 'one' }).catch(() => {}); // 同じ定義を名乗る2枚: 全候補を所有する
+  assert.equal(f.adapter.owns('9') && f.adapter.owns('8'), true);
+  f.panes.get('8').setResidentToken = function () { this.residentToken = null; throw new Error('tmux failed'); }; // メモリは先に消え、tmux への指示だけ失敗する
+  f.panes.delete('7');
+  const originalWarn = console.warn; console.warn = () => {};
+  let ids;
+  try { ids = f.adapter.handOff(['9', '8', '7']); } finally { console.warn = originalWarn; } // 7 は終了済み
+  assert.deepEqual(ids, ['9', '8']);
+  assert.equal(f.adapter.owns('9') || f.adapter.owns('8'), false);
+  assert.equal(f.panes.get('9').residentToken, null);
+  assert.equal(await f.adapter.restore({ id: 'one' }).catch(() => 'x'), null); // トークンの無いペインは、定義が戻っても復元の照合に一致しない
+});
+
+test('定義の無い常駐ペインを手放す処理を揃える: 保持役を使わないペイン（トークンを持たない）も、所有を外して番号を返す', async t => {
+  const f = fixture(t);
+  f.add('9', TOKEN);
+  await f.adapter.restore({ id: 'one' });
+  f.panes.set('9', {}); // トークンを設定する関数を持たないペイン
+  assert.deepEqual(f.adapter.forget('one'), ['9']);
+  assert.equal(f.adapter.owns('9'), false);
 });
 
 test('A39: ペインの終了後の起動票の削除の失敗は、停止の失敗にしない', async t => {

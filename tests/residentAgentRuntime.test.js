@@ -945,7 +945,7 @@ function deletionFixture(overrides = {}) {
   const f = fixture({
     files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, list: () => [...stored.values()].map(value => ({ ...value })),
       save: value => stored.set(value.id, { ...value }), remove: id => { removed.push(id); stored.delete(id); } },
-    forget: id => forgotten.push(id), ...overrides,
+    forget: id => { forgotten.push(id); return ['p-' + id]; }, ...overrides, // 手放した、まだ動いているペインの番号を返す
   });
   return { ...f, stored, forgotten, removed };
 }
@@ -960,6 +960,24 @@ test('定義の無い常駐ペインの扱いを揃える: 所有しているペ
   assert.equal(f.notifications.at(-1).deleted, true);
   assert.deepEqual(f.runtime.states(), []);
   await f.runtime.close();
+});
+
+test('定義の無い常駐ペインを手放す処理を揃える: 削除の通知に、手放した動いているペインの番号を載せる。手放しが例外でも削除は終える', async () => {
+  const f = deletionFixture();
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  await f.runtime.reconcile({ agents: [], error: '' });
+  assert.deepEqual(f.notifications.at(-1).demoted, ['p-one']);
+  await f.runtime.close();
+  const failing = deletionFixture({ forget: () => { throw new Error('boom'); } });
+  const warn = console.warn; console.warn = () => {};
+  try {
+    await failing.runtime.reconcile({ agents: [agent('one')], error: '' });
+    await failing.runtime.reconcile({ agents: [], error: '' });
+  } finally { console.warn = warn; }
+  assert.deepEqual(failing.notifications.at(-1).demoted, []);
+  assert.equal(failing.notifications.at(-1).deleted, true);
+  assert.deepEqual(failing.runtime.states(), []);
+  await failing.runtime.close();
 });
 
 test('定義の無い常駐ペインの扱いを揃える: 復元に失敗中のペインは、再照合も終了もせず手放す', async () => {

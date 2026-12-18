@@ -14,7 +14,7 @@ const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => {} }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [] }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -188,10 +188,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (!entry.restoreError && entry.record.termId) {
       try { await stop({ ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on delete:', error.message); }
     }
-    forget(id);
+    let demoted = [];
+    try { demoted = forget(id) || []; } catch (error) { console.warn('Resident hand-off:', error.message); }
     try { files.remove(id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
     entries.delete(id);
-    try { notify({ ...entry.record, status: 'stopped', termId: null, deleted: true }); } catch (error) { console.warn('Resident deletion could not be notified:', error.message); }
+    try { notify({ ...entry.record, status: 'stopped', termId: null, deleted: true, demoted }); } catch (error) { console.warn('Resident deletion could not be notified:', error.message); }
   }
   async function settle(entry) {
     if (closed || !validDefinitions) return;

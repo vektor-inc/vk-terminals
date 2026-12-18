@@ -68,9 +68,9 @@ test('同じ termId の更新・別エージェントの変化・表示中でな
   assert.deepEqual(followShown({ shownTermId: null, previous: running('t1'), next: running('t2') }), { action: null });
 });
 
-test('停止・削除では表示をしまう', () => {
+test('停止では表示をしまい、削除ではしまわない（残るペインは通常のペインの通知、終了したペインは終了の通知が片付ける）', () => {
   assert.deepEqual(followShown({ shownTermId: 't1', previous: running('t1'), next: { status: 'stopped', termId: 't1' } }), { action: 'hide' });
-  assert.deepEqual(followShown({ shownTermId: 't1', previous: running('t1'), next: null }), { action: 'hide' });
+  assert.deepEqual(followShown({ shownTermId: 't1', previous: running('t1'), next: null }), { action: null });
 });
 
 // app.js の配線の確認。表示操作の入口がすべて世代を進めないと、復旧待ちが取り消されない。

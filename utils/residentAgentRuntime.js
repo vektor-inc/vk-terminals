@@ -80,8 +80,15 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   // needsRestart（入力枠を待たず、次の調停で起動し直す印）を書く箇所: retry（立てる・既に立っていれば保つ）、tick の生存確認の失敗（立てる）、
   // start の catch（旧 CLI を終了したあとの失敗・取り消しで立てる）。下ろすのは、start の成功（改訂が変わっても起動したペインを使う場合を含む）と、停止の完了（settle・setStopped の停止）だけ。
-  function retry(entry) {
+  // keepStopFailure: 定義の保存（内容を変えた保存・同じ内容での保存）による呼び出し。停止を求められていて、ペインが残り、前回の終了に失敗している
+  // （理由が stop-failed）あいだは、停止のやり直しが続いているため状態と理由を保つ（保存で「停止中」に戻さず、次の失敗で同じ案内を繰り返さない）。
+  // 「再開」（setStopped(false)）・停止の完了（release の成功）・定義の削除では、この保持を使わず、今までどおり解除される。
+  function retry(entry, { keepStopFailure = false } = {}) {
     const needsRestart = entry.needsRestart || entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
+    if (keepStopFailure && entry.record.stopped && entry.record.termId && entry.record.reason === 'stop-failed') {
+      transition(entry, { status: entry.record.status, reason: 'stop-failed', failures: 0, needsRestart });
+      return;
+    }
     transition(entry, { status: entry.record.stopped ? 'stopped' : needsRestart ? 'starting' : entry.record.status, failures: 0, needsRestart });
   }
   // ペインの終了は、ここだけを通す。終了に失敗したとき、定義がもう無ければ、削除の処理は同じペインを終了し直さず手放す（終了のやり直しはしない）。
@@ -104,7 +111,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (!entry.record.termId) return;
     await stopPane(entry, { ...entry.record, token: entry.token });
     clearPane(entry);
-    transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.reason });
+    // 停止の完了（停止を求められていて、ペインを片付けた）なら、前回の停止の失敗の理由は残さない。
+    transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.stopped ? '' : entry.record.reason });
     entry.runningSince = null;
     publishSafe(entry); // ペインはもう片付けた。保存の失敗で呼び出し元の操作を失敗にせず、保存は次の機会にやり直す。
   }
@@ -330,12 +338,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (JSON.stringify(next) !== JSON.stringify(entry.desired)) {
         entry.revision++;
         if (!entry.corrupt && !entry.restoreError) {
-          retry(entry);
+          retry(entry, { keepStopFailure: true });
         }
       }
       if (next && entry.record.id === retryId && entry.record.status === 'error' && !entry.corrupt && !entry.restoreError && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) {
         entry.revision++; // 同じ内容での保存でも、再試行より前に始まった処理の古い失敗を採用しない。内容が変わって既に進めていても、改訂は比べるだけなので二重に進めて害は無い。
-        retry(entry);
+        retry(entry, { keepStopFailure: true });
       }
       setDesired(entry, next);
     }

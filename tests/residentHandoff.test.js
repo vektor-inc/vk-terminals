@@ -140,7 +140,7 @@ test('A88: 停止の完了の判定は、サイドバーの isStopCompleted と�
   for (const sample of samples) assert.equal(isStopCompleted(sample), sidebar.isStopCompleted(sample), JSON.stringify(sample));
 });
 
-test('A88: 停止中の印だけが付いてペインが残っている状態では、復旧待ちは取り消さない（停止を求めた時点で取り消す）ことの確認', () => {
+test('A88: 停止中の通知では、ペインが残っていても（termId があっても）復旧待ちを取り消す', () => {
   const handoff = create();
   handoff.arm('a1', 1000);
   // 停止を求めたら取り消す（status が stopped の通知。termId の有無によらない）。

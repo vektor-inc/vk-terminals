@@ -1991,3 +1991,226 @@ test('画面の初期化が失敗した常駐ペインは、ペイン・置き�
     expect((await states(win))[0].termId ?? null).toBeNull(); // 失敗した作成のペインを、状態にも残さない
   } finally { await closeApp(running); }
 });
+
+// ---- A89 / U22 / A93 / A94（第14回の差し戻し） ----
+const RUNNING_FAKE = { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true };
+async function mountRunningFake(win) {
+  await mountFakeSidebar(win, { state: RUNNING_FAKE, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+  await win.evaluate(state => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(state); }, RUNNING_FAKE);
+}
+const renameFake = async (win, name) => {
+  await win.evaluate(async name => { window.__fake.calls.agents = [{ id: 'f1', name, role: '' }]; await window.__fake.mount.load(); }, name);
+};
+const sentencesOf = win => win.evaluate(() => window.__fake.sentences());
+const flushAnnounce = async (win, mark) => {
+  await win.evaluate(mark => window.__fake.mount.announce(mark), mark);
+  await expect.poll(() => win.evaluate(mark => window.__fake.sentences().includes(mark), mark)).toBe(true);
+};
+
+// @title 停止の応答を待つ間に名前を変えても、応答のあとのカード・読み上げは新しい名前になる（成功）
+// @check 停止の応答を止めたまま名前を変えて、応答が成功で返っても、カードの名前・ボタンのラベル・「停止しました」の読み上げが新しい名前になる。
+test('停止の応答を待つ間に名前を変えても、成功のあとのカード・ボタンのラベル・読み上げは新しい名前', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountRunningFake(win);
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+    await renameFake(win, 'Renamed');
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await expect(win.locator('#fake-sidebar-root .resident-card-name')).toHaveText('Renamed');
+    await expect(fakeToggle(win)).toHaveAttribute('aria-label', 'Renamedを再開');
+    await flushAnnounce(win, 'MARK-R1');
+    const sentences = await sentencesOf(win);
+    expect(sentences.filter(text => text === 'Renamedを停止しました')).toHaveLength(1);
+    expect(sentences.some(text => text.includes('Fake'))).toBe(false);
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の応答を待つ間に名前を変えても、応答のあとのカード・ボタンのラベルは新しい名前になる（失敗）
+// @check 停止の応答を止めたまま名前を変えて、応答が失敗で返っても、カードの名前・ボタンのラベルは新しい名前のまま。
+test('停止の応答を待つ間に名前を変えても、失敗のあとのカードとボタンのラベルは新しい名前のまま', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountRunningFake(win);
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+    await renameFake(win, 'Renamed');
+    await win.evaluate(() => window.__fake.calls.reject['resident-agents:stop'](new Error('stop failed')));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await expect(win.locator('#fake-sidebar-root .resident-card-name')).toHaveText('Renamed');
+    await expect(fakeToggle(win)).toHaveAttribute('aria-label', 'Renamedを停止');
+    await expect(win.locator('#fake-sidebar-root .resident-card')).toContainText('停止できませんでした');
+  } finally { await closeApp(running); }
+});
+
+// @title 再開の応答を待つ間に名前を変えても、応答のあとのカードは新しい名前になる
+// @check 再開の応答を止めたまま名前を変えて、応答が返っても、カードの名前・ボタンのラベルは新しい名前のまま。
+test('再開の応答を待つ間に名前を変えても、応答のあとのカードとボタンのラベルは新しい名前のまま', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'stopped', termId: null }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:resume' in window.__fake.calls.resolve)).toBe(true);
+    await renameFake(win, 'Renamed');
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:resume']([{ id: 'f1', status: 'stopped', termId: null }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await expect(win.locator('#fake-sidebar-root .resident-card-name')).toHaveText('Renamed');
+    await expect(fakeToggle(win)).toHaveAttribute('aria-label', 'Renamedを再開');
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の確認を開いている間に名前を変えても、確認のあとの停止は新しい名前で扱う
+// @check 停止の確認を開いたまま名前を変え、確認に答えて停止が成功しても、カードと「停止しました」の読み上げは新しい名前になる。
+test('停止の確認を開いている間に名前を変えても、確認のあとの停止の読み上げは新しい名前', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountRunningFake(win);
+    await win.evaluate(() => { window.__fake.calls.confirmGate = new Promise(resolve => { window.__fake.calls.openConfirm = resolve; }); });
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => window.__fake.calls.confirmations.length)).toBe(1);
+    await renameFake(win, 'Renamed');
+    await win.evaluate(() => window.__fake.calls.openConfirm());
+    await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await expect(win.locator('#fake-sidebar-root .resident-card-name')).toHaveText('Renamed');
+    await flushAnnounce(win, 'MARK-R2');
+    const sentences = await sentencesOf(win);
+    expect(sentences.filter(text => text === 'Renamedを停止しました')).toHaveLength(1);
+    expect(sentences.some(text => text.includes('Fake'))).toBe(false);
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の応答を待つ間に定義が削除されたら、成功も失敗も表示・読み上げしない
+// @check 停止の応答を止めたまま定義を削除し、応答が成功でも失敗でも、読み上げも失敗の表示も出ない。
+test('停止の応答を待つ間に定義が削除されたら、成功の応答でも失敗の応答でも何も出さない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    for (const outcome of ['resolve', 'reject']) {
+      await mountRunningFake(win);
+      await fakeToggle(win).click();
+      await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+      await win.evaluate(async () => { window.__fake.calls.agents = []; window.__fake.calls.states = []; await window.__fake.mount.load(); });
+      await expect(win.locator('#fake-sidebar-root .resident-card')).toHaveCount(0);
+      await win.evaluate(outcome => {
+        if (outcome === 'resolve') window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null }]);
+        else window.__fake.calls.reject['resident-agents:stop'](new Error('stop failed'));
+      }, outcome);
+      await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+      await flushAnnounce(win, `MARK-DEL-${outcome}`);
+      expect((await sentencesOf(win)).filter(text => text.includes('停止'))).toEqual([]);
+      await expect(win.locator('#fake-sidebar-root .resident-card')).toHaveCount(0);
+      await win.evaluate(() => { window.__fake.root?.remove(); document.getElementById('fake-sidebar-root')?.remove(); document.getElementById('fake-outside')?.remove(); });
+    }
+  } finally { await closeApp(running); }
+});
+
+// @title 停止に失敗して自動でやり直している間の通知は、案内を繰り返し読み上げない。起動の失敗から停止の失敗へ変わったときは1回読み上げる
+// @check 異常（stop-failed）のまま同じ通知が続いても「停止できませんでした」の読み上げは1回。起動の失敗（異常）から stop-failed へ理由だけが変わったら1回読み上げる。
+test('停止の失敗の通知が続いても案内は1回だけ。起動の失敗の異常から停止の失敗へ変わったら1回読み上げる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const text = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
+    await failStop(win);
+    await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: text });
+    // 定義の保存のあとも状態と理由が変わらない（ランタイムは通知しない）。同じ通知が来ても読み上げは増えない。
+    for (let i = 0; i < 2; i++) await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: text });
+    await flushAnnounce(win, 'MARK-ONCE');
+    expect((await sentencesOf(win)).filter(sentence => sentence === 'Fakeを停止できませんでした')).toHaveLength(1);
+
+    // 起動の失敗の異常から、理由だけが stop-failed へ変わる（表示キーは error のまま）。
+    await win.evaluate(() => { window.__fake.log.length = 0; });
+    await apply(win, { status: 'running', stopped: false, termId: 't9', reason: '', error: '' });
+    await apply(win, { status: 'error', stopped: false, termId: 't9', reason: 'launch-failed', error: '起動できませんでした。' });
+    await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: text });
+    await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: text });
+    await flushAnnounce(win, 'MARK-CHANGED');
+    const sentences = await sentencesOf(win);
+    expect(sentences.filter(sentence => sentence === 'Fakeを停止できませんでした')).toHaveLength(1);
+    expect(sentences.filter(sentence => sentence.includes('異常で止まりました'))).toHaveLength(1); // 起動の失敗は今までどおり
+    // ほかの理由どうしの変化は読み上げない。
+    await win.evaluate(() => { window.__fake.log.length = 0; });
+    await apply(win, { status: 'error', stopped: false, termId: 't9', reason: 'cli-missing', error: 'CLI が見つかりません。' });
+    await apply(win, { status: 'error', stopped: false, termId: 't9', reason: 'launch-failed', error: '起動できませんでした。' });
+    await flushAnnounce(win, 'MARK-OTHER');
+    expect((await sentencesOf(win)).filter(sentence => sentence.includes('異常で止まりました') || sentence.includes('停止できませんでした'))).toEqual([]);
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の失敗の直後の文は、自動でやり直される場合と、やり直されない場合で変える
+// @check 停止の要求が受け付けられた（stopped が true）ときの失敗は「停止できませんでした。自動でやり直します。」、受け付けられていないときは「停止できませんでした。もう一度お試しください。」。
+test('停止の失敗の直後の文は、要求が受け付けられていれば「自動でやり直します」、受け付けられていなければ「もう一度お試しください」', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await failStop(win); // 停止の要求の保存の通知（stopped: true）が届いたあとの失敗
+    await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toHaveText('停止できませんでした。自動でやり直します。');
+    await flushAnnounce(win, 'MARK-U22A');
+    const accepted = await sentencesOf(win);
+    expect(accepted).toContain('自動でやり直します');
+    expect(accepted).not.toContain('もう一度お試しください');
+    await win.evaluate(() => { window.__fake.root?.remove(); document.getElementById('fake-sidebar-root')?.remove(); document.getElementById('fake-outside')?.remove(); });
+
+    await mountRunningFake(win);
+    await fakeToggle(win).click();
+    await win.evaluate(() => window.__fake.calls.reject['resident-agents:stop'](new Error('rejected'))); // 要求が受け付けられていない（stopped は false のまま）
+    await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toHaveText('停止できませんでした。もう一度お試しください。');
+    await flushAnnounce(win, 'MARK-U22B');
+    const rejected = await sentencesOf(win);
+    expect(rejected).toContain('もう一度お試しください');
+    expect(rejected).not.toContain('自動でやり直します');
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の確認の本文は、ダイアログの説明として関連付けられている
+// @check 停止の確認を開いたとき、aria-describedby が指す要素の文が、状態ごとの確認文と一致し、初期フォーカスはキャンセル。
+test('停止の確認の aria-describedby が指す要素の文は、状態ごとの確認文と一致する', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const messages = await win.evaluate(() => {
+      const { stopConfirmation } = window.VKResidentSidebar;
+      return [stopConfirmation('Alpha', 'idle', false), stopConfirmation('Alpha', 'busy', true), stopConfirmation('Alpha', 'waiting', false), stopConfirmation('Alpha', 'waiting', true)];
+    });
+    expect(new Set(messages).size).toBe(4);
+    for (const message of messages) {
+      await win.evaluate(message => { window.__stopConfirm = openResidentStopConfirmDialog(message); }, message);
+      const dialog = win.getByRole('alertdialog');
+      await expect(dialog).toBeVisible();
+      const describedBy = await dialog.getAttribute('aria-describedby');
+      expect(describedBy).toBeTruthy();
+      expect(await win.evaluate(id => document.getElementById(id)?.textContent, describedBy)).toBe(message);
+      await expect(dialog.getByRole('button', { name: 'キャンセル' })).toBeFocused();
+      await win.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+      expect(await win.evaluate(() => window.__stopConfirm)).toBe(false);
+    }
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の確認を開いている間にカードが作り直されても、閉じたあとのフォーカスは新しいカードの「停止」へ戻る
+// @check 停止の確認を開いたまま定義が増えて一覧が作り直され、キャンセルで閉じると、新しいカードの停止ボタンにフォーカスが戻る。
+test('停止の確認を開いている間に一覧が作り直されても、閉じたあと新しいカードの停止ボタンへフォーカスが戻る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-toggle').click();
+    const dialog = win.getByRole('alertdialog');
+    await expect(dialog).toBeVisible();
+    // 開いている間に定義が増え、一覧のカードが作り直される。
+    const saved = await win.evaluate(draft => window.VKIpc.invoke('resident-agents:save', draft), residentDefinition('b2', 'Beta'));
+    expect(saved.ok).toBe(true);
+    await expect(card(win, 'b2')).toBeVisible();
+    await win.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await expect(card(win, 'a1').locator('.resident-card-toggle')).toBeFocused();
+  } finally { await closeApp(running); }
+});

@@ -99,7 +99,14 @@ test('読み上げは前の状態があるときの入力待ち・異常への�
   // 停止の失敗は止まっていないので、「異常で止まりました」とは言わず、理由の文で伝える。
   const stopFailed = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
   assert.equal(announcement('idle', 'error', '和田', stopFailed, 'stop-failed'), `和田を${stopFailed}`);
-  assert.equal(announcement('error', 'error', '和田', stopFailed, 'stop-failed'), null);
+  assert.equal(announcement('error', 'error', '和田', stopFailed, 'stop-failed', 'stop-failed'), null);
+  // 表示キーが同じ error でも、理由が stop-failed 以外から stop-failed へ変わったら1回読み上げる。stop-failed のままなら読み上げない。
+  assert.equal(announcement('error', 'error', '和田', stopFailed, 'stop-failed', 'launch-failed'), `和田を${stopFailed}`);
+  assert.equal(announcement('error', 'error', '和田', stopFailed, 'stop-failed', ''), `和田を${stopFailed}`);
+  assert.equal(announcement('error', 'error', '和田', stopFailed, 'stop-failed', 'stop-failed'), null);
+  assert.equal(announcement('error', 'error', '和田', '別の理由です。', 'launch-failed', 'cli-missing'), null);
+  assert.equal(announcement('error', 'error', '和田', '別の理由です。', 'launch-failed', 'stop-failed'), null);
+  assert.equal(announcement(undefined, 'error', '和田', stopFailed, 'stop-failed', 'launch-failed'), null);
   assert.equal(announcement('waiting', 'idle', '和田', ''), null);
 });
 

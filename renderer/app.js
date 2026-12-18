@@ -3544,7 +3544,9 @@ function openResidentStopConfirmDialog(message) {
     modal.setAttribute('aria-label', '常駐エージェントを停止する確認');
     const msgEl = document.createElement('p');
     msgEl.className = 'confirm-message';
+    msgEl.id = 'resident-stop-confirm-body';
     msgEl.textContent = message;
+    modal.setAttribute('aria-describedby', msgEl.id);
     const actions = document.createElement('div');
     actions.className = 'confirm-actions';
     const cancelBtn = document.createElement('button');

@@ -31,6 +31,7 @@
     stopping: '停止しています…',
     resuming: '再開しています…',
     stopFailed: '停止できませんでした。もう一度お試しください。',
+    stopFailedRetrying: '停止できませんでした。自動でやり直します。',
     resumeFailed: '再開できませんでした。もう一度お試しください。',
     loadFailed: '定義を読み込めませんでした。ファイルを確認してください。',
   });
@@ -133,8 +134,13 @@
 
   // 状態が変わったときに読み上げる文。初回（前の状態が無い）と変化なしは null。
   // 停止の失敗は止まっていないので、「異常で止まりました」とは言わず、理由の文（「停止できませんでした。…」で始まる。ランタイムは停止の失敗に定型の接頭辞を付けない）で伝える。
-  function announcement(previousKey, nextKey, name, error, reason) {
-    if (!previousKey || previousKey === nextKey) return null;
+  // previousReason: 前回の通知の理由。表示キーが同じ error のままでも、起動の失敗などから停止の失敗（stop-failed）へ理由だけが変わったときは1回読み上げる。
+  // stop-failed のまま変わらない通知（停止のやり直しの途中の保存・周期の通知）と、ほかの理由どうしの変化は読み上げない。
+  function announcement(previousKey, nextKey, name, error, reason, previousReason = '') {
+    if (!previousKey) return null;
+    if (previousKey === nextKey) {
+      return nextKey === 'error' && reason === 'stop-failed' && previousReason !== 'stop-failed' ? `${name}を${error || ''}` : null;
+    }
     if (nextKey === 'waiting') return `${name}が入力待ちになりました`;
     if (nextKey === 'error' && reason === 'stop-failed') {
       return `${name}を${error || ''}`;
@@ -165,7 +171,7 @@
     const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {} } = deps;
     const view = {
       loaded: false, definitions: [], readError: '', availability: { supported: true, reason: null },
-      states: new Map(), operations: new Map(), failures: new Map(), keys: new Map(),
+      states: new Map(), operations: new Map(), failures: new Map(), keys: new Map(), reasons: new Map(),
       cards: new Map(), structure: '', loadToken: 0, editorOpener: null,
       // 再開を受け付けたが、まだペインが動いていないカード。動き出してから「再開しました」を読み上げる。
       pendingResume: new Set(),
@@ -222,7 +228,7 @@
       const state = view.states.get(agent.id) || null;
       const pane = paneOf(state);
       const key = supported() ? statusKey(state, pane) : 'inactive';
-      return { agent, state, pane, key, restoring: supported() && isOperationBlocked(state) };
+      return { agent, state, pane, key, operationBlocked: supported() && isOperationBlocked(state) };
     }
 
     // ---- 描画（その場で書き換える） ----
@@ -233,7 +239,7 @@
     const setFlag = (el, name, on) => { if (on) setAttr(el, name, 'true'); else if (el.hasAttribute(name)) el.removeAttribute(name); };
 
     function updateCard(entry, model) {
-      const { agent, state, pane, key, restoring } = model;
+      const { agent, state, pane, key, operationBlocked } = model;
       const operation = view.operations.get(agent.id) || null;
       const failure = view.failures.get(agent.id) || '';
       const shown = !!pane && getShownPaneId() === pane.paneId;
@@ -269,7 +275,7 @@
         setText(entry.toggle, text);
         setAttr(entry.toggle, 'aria-label', operation ? text : `${agent.name}を${label}`);
         // 復元が済むまで（状態が届くまでを含む）は押せない。aria-disabled のためフォーカスは失わない。
-        setAttr(entry.toggle, 'aria-disabled', operation || restoring ? 'true' : 'false');
+        setAttr(entry.toggle, 'aria-disabled', operation || operationBlocked ? 'true' : 'false');
       }
       setHidden(entry.failure, !failure);
       setText(entry.failure, failure);
@@ -297,9 +303,11 @@
         if (!entry) continue;
         const model = modelOf(agent);
         const previous = view.keys.get(agent.id);
+        const previousReason = view.reasons.get(agent.id) || '';
         updateCard(entry, model);
-        if (view.loaded) announce(announcement(previous, model.key, agent.name, model.state?.error, model.state?.reason));
+        if (view.loaded) announce(announcement(previous, model.key, agent.name, model.state?.error, model.state?.reason, previousReason));
         view.keys.set(agent.id, model.key);
+        view.reasons.set(agent.id, model.state?.reason || '');
       }
       updateSummary();
     }
@@ -432,23 +440,31 @@
       openEditor(id, {});
     }
 
+    // 待ち（確認・応答）のあとは、押した時点の定義を使い回さず、毎回 ID から最新の定義を取り直す（名前の変更・削除が待ちの間にあるため）。
+    const latestAgent = id => view.definitions.find(item => item.id === id) || null;
+
     async function onToggle(id) {
       let entry = view.cards.get(id);
-      const agent = view.definitions.find(item => item.id === id);
+      let agent = latestAgent(id);
       if (!entry || !agent || view.operations.has(id) || entry.toggle.getAttribute('aria-disabled') === 'true') return;
       let model = modelOf(agent);
-      if (model.restoring) return;
+      if (model.operationBlocked) return;
       let action = toggleAction(model.key);
       if (action === 'stop') {
         const message = stopConfirmation(agent.name, confirmKey(model.state, model.pane), model.pane?.backgroundWorkRunning === true);
-        if (!(await confirmStop(message))) return;
+        const hadFocusBeforeConfirm = document.activeElement === entry.toggle;
+        const confirmed = await confirmStop(message);
         // 確認を開いている間に、状態が変わる・カードが作り直される・別の操作が始まることがある。確認後に今の状態を見直す。
         // 停止済み・異常になっていたら、押した操作はもう意味がない（再開に読み替えない）。復元待ちに戻っていたら受け付けない。
         const latest = view.cards.get(id);
-        if (!latest || view.operations.has(id) || !view.definitions.some(item => item.id === id)) return;
+        agent = latestAgent(id);
+        // 確認の間にカードが作り直されていると、確認が戻す先（押したボタン）はもう無い。フォーカスが失われていたら、新しいボタンへ戻す。
+        if (hadFocusBeforeConfirm && latest && (!document.activeElement || document.activeElement === document.body)) latest.toggle.focus();
+        if (!confirmed) return;
+        if (!latest || !agent || view.operations.has(id)) return;
         entry = latest;
         model = modelOf(agent);
-        if (model.restoring) return;
+        if (model.operationBlocked) return;
         action = toggleAction(model.key);
         if (action !== 'stop') return;
       }
@@ -462,31 +478,40 @@
       const hadFocus = document.activeElement === entry.toggle;
       // 応答を待つ間に、利用者が別の場所をクリックする・別の要素へフォーカスを移したかを覚える。
       let movedAway = false;
-      const markMoved = event => { if (event.type === 'pointerdown' ? !entry.toggle.contains(event.target) : event.target !== entry.toggle) movedAway = true; };
+      // 比べる先は、そのときのカードのボタン（待つ間にカードが作り直されても、古いボタンと比べない）。
+      const currentToggle = () => view.cards.get(id)?.toggle || entry.toggle;
+      const markMoved = event => { if (event.type === 'pointerdown' ? !currentToggle().contains(event.target) : event.target !== currentToggle()) movedAway = true; };
       document.addEventListener('pointerdown', markMoved, true);
       document.addEventListener('focusin', markMoved, true);
       try {
         const states = await ipc.invoke(`resident-agents:${action}`, id);
         applyStates(states);
-        // 応答の一覧に対象の行が無ければ、待っている間に削除されたもの。成功・失敗の読み上げも失敗の記録もしない（ペインの後始末は削除の通知・手放しの通知が行う）。
+        // 応答の一覧に対象の行が無い、または定義が無くなっていれば、待っている間に削除されたもの。成功・失敗の読み上げも失敗の記録もしない（ペインの後始末は削除の通知・手放しの通知が行う）。
         if (Array.isArray(states) && !states.some(state => state?.id === id)) return;
+        const named = latestAgent(id);
+        if (!named) return;
         const after = view.states.get(id);
         if (action === 'stop') {
           if (!isStopCompleted(after)) throw new Error('not stopped');
+          // 表示中のペインをしまう本流は、状態の通知（followShown）。ここは押した時点の termId との一致だけを見る保険で、食い違えばしまわない（誤って別のペインをしまわない）。
           hideShownPane(model.state?.termId);
-          announce(`${agent.name}を停止しました`);
+          announce(`${named.name}を停止しました`);
         } else {
           // 応答でも後続の通知でも同じ判定で読み上げる（起動中・CLI の生存が未確認のあいだは待つ）。
           if (waitsForStart) view.pendingResume.add(id);
           settleResumeAnnouncements();
         }
       } catch (error) {
+        const named = latestAgent(id);
+        if (!named) return; // 待つ間に定義が無くなった。失敗の表示も読み上げもしない。
         if (action === 'stop' && isStopCompleted(view.states.get(id))) {
           // 応答は失敗でも、待つ間に届いた通知で停止が完了していた。失敗にせず、停止の成功として1回だけ読み上げる。
           hideShownPane(model.state?.termId);
-          announce(`${agent.name}を停止しました`);
+          announce(`${named.name}を停止しました`);
         } else {
-          const text = action === 'stop' ? TEXT.stopFailed : TEXT.resumeFailed;
+          // 停止の要求が受け付けられていれば（届いている最新の状態で stopped が true）、ランタイムが自動でやり直す。受け付けられていなければ、やり直しは起きないので利用者に促す。
+          const accepted = view.states.get(id)?.stopped === true;
+          const text = action === 'stop' ? (accepted ? TEXT.stopFailedRetrying : TEXT.stopFailed) : TEXT.resumeFailed;
           if (action === 'stop') view.pendingStop.add(id);
           view.failures.set(id, text);
           view.pendingResume.delete(id);
@@ -497,8 +522,9 @@
         document.removeEventListener('focusin', markMoved, true);
         view.operations.delete(id);
         const latest = view.cards.get(id);
-        if (latest) {
-          updateCard(latest, modelOf(agent));
+        const named = latestAgent(id);
+        if (latest && named) {
+          updateCard(latest, modelOf(named));
           // 応答を待つ間に別の要素へ移っていたら、入力中のフォーカスを奪わない。ボタンの作り直しで行き先を失ったときだけ戻す。
           const active = document.activeElement;
           if (hadFocus && !movedAway && (!active || active === document.body)) latest.toggle.focus();
@@ -565,9 +591,9 @@
         for (const state of states) if (state && typeof state.id === 'string') known.set(state.id, state);
         view.states = known;
       }
-      for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) view.keys.delete(id);
+      for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) { view.keys.delete(id); view.reasons.delete(id); }
       // 初回の表示や再読み込みは読み上げず、以後の変化だけを読み上げる。
-      for (const agent of view.definitions) view.keys.set(agent.id, modelOf(agent).key);
+      for (const agent of view.definitions) { const model = modelOf(agent); view.keys.set(agent.id, model.key); view.reasons.set(agent.id, model.state?.reason || ''); }
       view.loaded = true;
       // 読み込みでは保留を消さない。関係のないカードの再開を待つ読み上げを失うため。状態に合わせて続行・読み上げ・終了する。
       settleResumeAnnouncements();

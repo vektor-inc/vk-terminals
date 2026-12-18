@@ -384,3 +384,48 @@ test('A89: 起動の失敗が3回に達したあとに停止を求めて失敗�
   assert.equal(view.failures, 3); // 失敗回数は変えない
   assert.equal(view.error, '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。');
 });
+
+// A89 の続き: 停止の失敗のやり直しが続いているあいだ（停止を求められている・ペインが残っている・理由が stop-failed）は、定義の保存で状態と理由を変えない。
+async function failStopTwice(w) {
+  await boot(w);
+  w.state.failStops = 10;
+  await assert.rejects(w.runtime.stop('one'), /cannot stop/);
+  await w.runtime.tick(); // 自動のやり直しの失敗 → 異常（stop-failed）
+  assert.equal(w.view().status, 'error');
+  assert.equal(w.view().reason, 'stop-failed');
+  w.state.notes.length = 0;
+}
+
+test('A89: 停止のやり直しの途中で、同じ内容の保存・内容を変えた保存をしても、状態と理由は変わらず通知も増えない（停止中に戻らない）', async t => {
+  const w = world(t);
+  await failStopTwice(w);
+  await w.runtime.reconcile({ agents: [agent()], error: '' }, { retryId: 'one' }); // 同じ内容での保存
+  assert.deepEqual([w.view().status, w.view().reason, w.view().stopped, w.view().termId], ['error', 'stop-failed', true, '5']);
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' }, { retryId: 'one' }); // 内容を変えた保存
+  assert.deepEqual([w.view().status, w.view().reason, w.view().stopped, w.view().termId], ['error', 'stop-failed', true, '5']);
+  await w.runtime.tick(); // さらに失敗
+  assert.deepEqual([w.view().status, w.view().reason], ['error', 'stop-failed']);
+  assert.equal(w.view().failures, 0);
+  assert.deepEqual(w.state.notes, [], '保存を挟んでも、同じ失敗の通知は増えない（「停止中」の通知も出ない）');
+});
+
+test('A89: 停止のやり直しが続いているあいだの保存は、停止の完了・再開・削除では今までどおり解除される', async t => {
+  // 停止の完了: 保存のあとにやり直しが成功すると、理由が消えて停止中。完了の通知に stop-failed は残らない。
+  const done = world(t);
+  await failStopTwice(done);
+  done.state.failStops = 0;
+  await done.runtime.reconcile({ agents: [agent('変更')], error: '' }, { retryId: 'one' });
+  assert.deepEqual([done.view().status, done.view().termId, done.view().reason, done.view().error], ['stopped', null, '', '']);
+  assert.ok(done.state.notes.every(note => !(note.status === 'stopped' && !note.termId && note.reason)), '完了の通知に前回の失敗の理由は残らない');
+  // 再開: 停止の要求を取り消し、理由を消して動作中へ戻る。
+  const resumed = world(t);
+  await failStopTwice(resumed);
+  await resumed.runtime.reconcile({ agents: [agent('変更')], error: '' }, { retryId: 'one' });
+  await resumed.runtime.resume('one');
+  assert.deepEqual([resumed.view().stopped, resumed.view().reason, resumed.view().status], [false, '', 'running']);
+  // 削除: 削除の通知が出る（定義が無くなった常駐の状態は出口で止まる）。
+  const removed = world(t);
+  await failStopTwice(removed);
+  await removed.runtime.reconcile({ agents: [], error: '' });
+  assert.equal(removed.state.notes.at(-1).deleted, true);
+});

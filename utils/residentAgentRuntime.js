@@ -131,6 +131,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   async function settle(entry) {
     if (closed || !validDefinitions) return;
     await recoverOwnership(entry);
+    publish(entry);
     if (!entry.desired) {
       await release(entry);
       files.remove(entry.record.id);

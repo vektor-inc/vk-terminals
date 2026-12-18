@@ -404,3 +404,13 @@ test('A16: 上限後の所有権復元が一時的に失敗しても、回復し
   await g.runtime.reconcile({ agents: [agent()] }); fail = false; await g.runtime.tick();
   assert.equal(g.launches.length, 1); assert.equal(g.runtime.states()[0].failures, 0);
 });
+
+
+test('A19: 起動時の復元成功も最初の問い合わせ前に正常状態を保存・通知する', async () => {
+  const f = fixture(); await f.runtime.reconcile({ agents: [agent()] });
+  f.stored.set('one', { ...f.stored.get('one'), status: 'error', reason: 'restore-failed', error: 'error' });
+  const next = fixture({ files: f.options.files, restore: async record => ({ ...record, token: UUID, termId: '9' }) });
+  await next.runtime.reconcile({ agents: [agent()] });
+  assert.equal(f.stored.get('one').status, 'running');
+  assert.equal(next.notifications.at(-1).reason, ''); assert.equal(next.notifications.at(-1).status, 'running');
+});

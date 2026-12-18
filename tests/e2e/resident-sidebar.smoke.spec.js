@@ -654,6 +654,7 @@ test('表示中の常駐の停止を待つ間に別のサイドバーボタン�
     const alpha = card(win, 'a1');
     await alpha.locator('.resident-card-main').click();
     await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     // 停止の応答を、こちらが許すまで止める。
     await win.evaluate(() => {
       const original = window.VKIpc.invoke.bind(window.VKIpc);
@@ -794,6 +795,9 @@ test('表示中にアプリを再起動しても、常駐ペインはしまわ�
 
 const wideButton = win => win.locator('.internal-browser-toolbar [data-action="wide"]');
 const residentTermId = win => win.evaluate(() => Object.values(terminals).find(t => t.resident && t.termId)?.termId ?? null);
+// 常駐ペインの表示（showResidentPane）は、最後の requestAnimationFrame でフォーカスをペインのターミナルへ移す。
+// 表示のすぐあとに別の場所へフォーカスを動かすテストは、これが済んでから動かす（負荷で遅れると、あとから奪い返されて競合する）。
+const waitShownPaneFocused = win => expect.poll(() => win.evaluate(() => !!paneFocusMode?.selectedId && document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode.selectedId)).toBe(true);
 const shownResidentCount = win => win.evaluate(() => (paneFocusMode?.resident ? 1 : 0));
 const isWide = win => win.locator('#root').evaluate(root => root.classList.contains('internal-browser-wide'));
 
@@ -1137,6 +1141,7 @@ test('表示中の常駐の停止を待つ間に格納済みペインのボタ�
     const alpha = card(win, 'a1');
     await alpha.locator('.resident-card-main').click();
     await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     await win.evaluate(() => {
       const original = window.VKIpc.invoke.bind(window.VKIpc);
       window.__gate = new Promise(resolve => { window.__openGate = resolve; });
@@ -1302,6 +1307,7 @@ test('表示中の常駐の停止を待つ間に格納済みペインのタス�
     const alpha = card(win, 'a1');
     await alpha.locator('.resident-card-main').click();
     await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     await win.evaluate(() => {
       const original = window.VKIpc.invoke.bind(window.VKIpc);
       window.__gate = new Promise(resolve => { window.__openGate = resolve; });
@@ -1333,6 +1339,7 @@ test('表示中の常駐の停止を待つ間に「下へ移動」へ移り、�
     const alpha = card(win, 'a1');
     await alpha.locator('.resident-card-main').click();
     await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     // 表示のために一時的に格納されたペインが後ろに並ぶので、いまは「下へ移動」が押せる。
     const down = win.locator(`.stash-item[data-id="${stashed}"] .btn-stash-down`);
     await expect(down).toBeEnabled();
@@ -1380,6 +1387,7 @@ test('表示中の常駐が終了したとき別の場所にフォーカスが�
     await waitResidentsRunning(running, 1);
     await card(win, 'a1').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     const settings = win.locator('#sidebar-settings button').first();
     await settings.focus();
     const old = await killShownResident(win);
@@ -1623,6 +1631,7 @@ test('表示中の常駐が終了して復旧しても、アプリ内ブラウ�
     await win.evaluate(() => setSidebarWidth(330));
     await card(win, 'a1').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     // 左サイドバーを閉じ、アプリ内ブラウザを開いて URL 欄へ入る（この幅では、左サイドバーとブラウザは同時に開けない）。
     await win.evaluate(() => { setSidebarOpen(false, { focusFirst: false }); setInternalBrowserOpen(true, { focus: 'address' }); });
     const url = win.locator('.internal-browser-url');
@@ -1653,6 +1662,7 @@ test('表示中の常駐が終了して復旧しても、手動で開いた左�
     await win.evaluate(() => setSidebarWidth(330));
     await card(win, 'a1').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     // この幅では、表示で左サイドバーが自動で閉じる。手動で開き直して、設定ボタンへ移る。
     expect(await win.evaluate(() => shouldOpenSidebarForPane(window.innerWidth, getSidebarWidth()))).toBe(false);
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));

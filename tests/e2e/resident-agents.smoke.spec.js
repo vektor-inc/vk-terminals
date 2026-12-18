@@ -127,3 +127,41 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await expect(win.locator('.resident-modal')).toHaveCount(0);
   } finally { if (running) await closeApp(running); }
 });
+
+// @title 長い常駐エージェント名の折り返し
+// @check 複製した未保存の名前と長いモデル名が一覧の列からはみ出さない。
+test('長い名前とモデル名を持つ複製を一覧の列内で折り返す', async () => {
+  let running;
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-wrap-' });
+    const win = running.win;
+    await win.locator('#settings-btn').click();
+    await win.locator('.resident-open').click();
+    const modal = win.locator('.resident-modal');
+    await modal.getByRole('button', { name: '追加', exact: true }).click();
+    await modal.getByLabel('名前（必須）', { exact: true }).fill('Wada Reviewer');
+    await modal.getByLabel('モデル', { exact: true }).fill('claude-sonnet-4-6-20260101');
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    // コピーを保存してから元を再度複製し、「のコピー 2」と未保存表示を生成する。
+    await modal.getByRole('button', { name: '複製', exact: true }).click();
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await modal.locator('.resident-list button').first().click();
+    await modal.getByRole('button', { name: '複製', exact: true }).click();
+    const selected = modal.locator('.resident-list [aria-current="true"]');
+    await expect(selected).toContainText('Wada Reviewer のコピー 2 ・未保存');
+    await expect(selected).toContainText('claude-sonnet-4-6-20260101');
+    // 枠だけ収まって文字がはみ出す場合も検出する。
+    const bounds = await selected.evaluate(button => {
+      const list = button.closest('.resident-list').getBoundingClientRect();
+      const rect = button.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(button.firstChild);
+      return { right: rect.right, listRight: list.right, scrollWidth: button.scrollWidth, clientWidth: button.clientWidth, lines: range.getClientRects().length };
+    });
+    expect(bounds.right).toBeLessThanOrEqual(bounds.listRight);
+    expect(bounds.scrollWidth).toBeLessThanOrEqual(bounds.clientWidth);
+    expect(bounds.lines).toBeGreaterThan(1);
+    await expect(selected).toHaveCSS('border-left-width', '4px');
+    await expect(selected).toHaveCSS('background-color', 'rgb(33, 38, 45)');
+  } finally { if (running) await closeApp(running); }
+});

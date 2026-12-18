@@ -33,14 +33,15 @@ function atomicWrite(file, text) {
 
 function validateRecord(value, id) {
   if (!value || value.version !== 1 || value.id !== id || !['claude', 'codex'].includes(value.engine)
-    || typeof value.stopped !== 'boolean' || !['running', 'stopped', 'error'].includes(value.status)
+    || typeof value.stopped !== 'boolean' || !['starting', 'running', 'stopped', 'error'].includes(value.status)
     || !(value.termId === null || (typeof value.termId === 'string' && /^\d+$/.test(value.termId)))
     || !(value.conversationId === null || isValidConversationId(value.conversationId))
     || !Number.isSafeInteger(value.failures) || value.failures < 0 || value.failures > 3
+    || (value.ownerToken !== undefined && !isValidConversationId(value.ownerToken))
     || typeof value.error !== 'string' || typeof value.definitionHash !== 'string') throw new Error('invalid resident record');
   return { version: 1, id, engine: value.engine, stopped: value.stopped, status: value.status,
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
-    error: value.error, definitionHash: value.definitionHash };
+    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}) };
 }
 
 /** 常駐状態と起動指示を、定義ファイルとは別に保存する。 */
@@ -52,6 +53,20 @@ function createResidentFiles(dataDirectory) {
     return { state: path.join(directory, `${key}.json`), instructions: path.join(directory, `${key}.md`) };
   }
   return {
+    list() {
+      privateDirectory(directory);
+      const records = [];
+      for (const name of fs.readdirSync(directory)) {
+        if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+        try {
+          const stat = fs.lstatSync(path.join(directory, name));
+          if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536) continue;
+          const value = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'));
+          if (agentKey(value.id) + '.json' === name) records.push(this.read(value.id));
+        } catch (error) { console.warn('Resident record skipped:', name, error.message); }
+      }
+      return records;
+    },
     read(id) {
       const file = files(id).state;
       let descriptor;
@@ -88,8 +103,8 @@ function createResidentFiles(dataDirectory) {
 }
 
 /** シェル文字列へ内容を埋め込まず、spawn に渡す引数配列を作る。 */
-function buildResidentArguments({ engine, model, instructionsFile, instructions, conversationId = null,
-  sessionId, defaultModel, supportsSnapshot = false }) {
+function buildResidentArguments({ engine, model, instructionsFile, conversationId = null,
+  sessionId, defaultModel, definitionChanged = false, supportsSnapshot = false }) {
   if (!['claude', 'codex'].includes(engine) || typeof model !== 'string' || (model && !isValidModelForEngine(engine, model))) throw new Error('invalid resident engine/model');
   if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('invalid resident conversation');
   let selectedModel = model;
@@ -100,7 +115,7 @@ function buildResidentArguments({ engine, model, instructionsFile, instructions,
   }
   const args = selectedModel ? ['--model', selectedModel] : [];
   if (engine === 'claude') {
-    if (!supportsSnapshot) throw new Error('resident agents require --system-prompt-snapshot support');
+    if (!supportsSnapshot) throw new Error('Claude Code を更新してください（--system-prompt-snapshot が必要です）');
     if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
     args.push('--system-prompt-snapshot', 'off', '--append-system-prompt-file', instructionsFile);
     if (conversationId) args.push('--resume', conversationId);
@@ -109,11 +124,15 @@ function buildResidentArguments({ engine, model, instructionsFile, instructions,
       args.push('--session-id', sessionId);
     }
   } else {
-    if (typeof instructions !== 'string') throw new Error('missing resident instructions');
-    args.push('-c', `developer_instructions=${JSON.stringify(instructions)}`);
-    if (conversationId) args.unshift('resume', conversationId);
+    if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
+    const directive = `Your role definition is in ${JSON.stringify(instructionsFile)}. Read it before the first response, after compaction, and when notified of an update. Follow its latest contents; they supersede any older role definition in conversation history.`;
+    args.push('-c', `developer_instructions=${JSON.stringify(directive)}`);
+    if (conversationId) {
+      args.unshift('resume', conversationId);
+      if (definitionChanged) args.push('The role definition file has been updated. Read it again now and follow its latest contents.');
+    }
   }
   return args;
 }
 
-module.exports = { agentKey, createResidentFiles, buildResidentArguments };
+module.exports = { agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory };

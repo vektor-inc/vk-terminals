@@ -13,7 +13,7 @@ const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, now = Date.now, notify = () => {} }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {} }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -25,7 +25,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     return result;
   }
   function publish(entry) {
-    files.save(entry.record);
+    const serialized = JSON.stringify(entry.record);
+    if (entry.published === serialized) return;
+    if (!entry.corrupt) files.save(entry.record);
+    entry.published = serialized;
     notify({ ...entry.record });
   }
   function current(entry, revision) {
@@ -42,18 +45,19 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   function failed(entry, message) {
     entry.record.failures = Math.min(MAX_FAILURES, entry.record.failures + 1);
     entry.record.error = message;
-    entry.record.status = entry.record.failures >= MAX_FAILURES ? 'error' : 'running';
+    entry.record.status = entry.record.failures >= MAX_FAILURES ? 'error' : 'starting';
     publish(entry);
   }
   async function start(entry) {
     const revision = entry.revision;
     if (!current(entry, revision) || entry.record.failures >= MAX_FAILURES || entry.record.termId) return;
+    if (!canLaunch()) return;
     const agent = entry.desired;
     if (entry.record.engine !== agent.engine) entry.record.conversationId = null;
     entry.record.engine = agent.engine;
     const token = randomUUID();
     try {
-      const result = await launch({ agent, agents: agents.slice(), conversationId: entry.record.conversationId, token,
+      const result = await launch({ definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), conversationId: entry.record.conversationId, token,
         isCurrent: () => current(entry, revision) });
       if (!result || !/^\d+$/.test(result.termId) || (result.conversationId !== null && !isValidConversationId(result.conversationId))) throw new Error('invalid resident launch result');
       // 起動待ちに停止・削除・再編集が届いたら、古い起動を回収する。
@@ -67,6 +71,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       entry.record.error = '';
       entry.record.status = 'running';
       entry.token = token;
+      entry.record.ownerToken = token;
       entry.runningSince = now();
       publish(entry);
     } catch (error) {
@@ -98,6 +103,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     await start(entry);
   }
+  async function isolate(entry, operation) {
+    try { await operation(); } catch (error) {
+      entry.record.status = 'error'; entry.record.error = error.message;
+      try { publish(entry); } catch (saveError) { console.error('Resident state could not be saved:', saveError.message); }
+    }
+  }
   function reconcile(state) {
     // 壊れた定義は「0 件」と区別し、既存ペインや記録を削除しない。
     validDefinitions = !state.error;
@@ -116,15 +127,32 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     return enqueue(async () => {
       if (closed || !validDefinitions) return;
+      for (const orphan of files.list?.() || []) {
+        if (!agents.some(agent => agent.id === orphan.id) && !entries.has(orphan.id)) {
+          const entry = { record: orphan, desired: null, revision: 0, token: null, runningSince: null };
+          entries.set(orphan.id, entry);
+          if (orphan.termId) {
+            let restored;
+            try { restored = await restore(orphan); } catch (error) { orphan.error = error.message; }
+            if (restored) entry.token = restored.token; else orphan.termId = null;
+          }
+        }
+      }
       for (const agent of agents) {
         if (entries.has(agent.id)) continue;
-        const record = files.read(agent.id) || { version: 1, id: agent.id, engine: agent.engine, stopped: false,
-          status: 'running', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' };
-        const entry = { record, desired: agent, revision: 0, token: null, runningSince: null };
+        let stored;
+        let corrupt = '';
+        try { stored = files.read(agent.id); } catch (error) { corrupt = error.message; }
+        const record = stored || { version: 1, id: agent.id, engine: agent.engine, stopped: false,
+          status: 'starting', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' };
+        const entry = { record, desired: agent, revision: 0, token: null, runningSince: null, corrupt };
+        if (corrupt) { record.status = 'error'; record.error = corrupt; record.failures = MAX_FAILURES; }
         entries.set(agent.id, entry);
+        publish(entry);
         // 保持役の復元は番号だけで判断せず、アダプター側で所有権を照合する。
         if (record.termId) {
-          const restored = await restore({ ...record });
+          let restored;
+          try { restored = await restore({ ...record }); } catch (error) { record.error = error.message; }
           if (restored) { entry.token = restored.token; entry.runningSince = now(); }
           else record.termId = null;
         }
@@ -134,13 +162,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         const next = agents.find(agent => agent.id === entry.record.id) || null;
         if (JSON.stringify(next) !== JSON.stringify(entry.desired)) entry.revision++;
         entry.desired = next;
-        await settle(entry);
+        await isolate(entry, () => settle(entry));
       }
     });
   }
   function setStopped(id, stopped) {
     const entry = entries.get(id);
     if (!entry || !entry.desired) return Promise.reject(new Error('resident agent not found'));
+    if (entry.corrupt) return Promise.reject(new Error(entry.corrupt));
     entry.revision++;
     entry.record.stopped = stopped;
     if (!stopped) { entry.record.failures = 0; entry.record.error = ''; }
@@ -161,10 +190,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     tick: () => enqueue(async () => {
       if (closed || !validDefinitions) return;
       for (const entry of entries.values()) {
+        await isolate(entry, async () => {
         if (entry.record.termId && !entry.record.stopped) {
           const token = entry.token;
           const live = await alive({ ...entry.record, token });
-          if (closed || entry.record.stopped || entry.token !== token) continue;
+          if (closed || entry.record.stopped || entry.token !== token) return;
           if (live === false) {
             await release(entry);
             failed(entry, 'resident process exited unexpectedly');
@@ -174,6 +204,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           }
         }
         await settle(entry);
+        });
       }
     }),
     rememberConversation(id, token, conversationId) {

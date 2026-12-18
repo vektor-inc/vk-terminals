@@ -218,3 +218,40 @@ test('入力枠の確認後に画面が変わったら編集の反映を待つ',
   assert.equal(f.stops.length, 0);
   assert.equal(f.launches.length, 1);
 });
+
+test('状態が変わらない停止中の tick は保存・通知しない', async () => {
+  const f = fixture();
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await f.runtime.stop('one');
+  const count = f.notifications.length;
+  for (let i = 0; i < 5; i++) await f.runtime.tick();
+  assert.equal(f.notifications.length, count);
+});
+
+test('壊れた1件の記録はほかの起動を妨げず、破損内容を上書きしない', async () => {
+  const saved = [];
+  const f = fixture({ files: {
+    read: id => { if (id === 'one') throw new Error('broken record'); return null; },
+    save: record => saved.push(record.id), remove: () => {},
+  } });
+  await f.runtime.reconcile({ agents: [agent(), agent('two')], error: '' });
+  assert.equal(f.runtime.states()[0].status, 'error');
+  assert.equal(f.launches.length, 1);
+  assert.ok(!saved.includes('one'));
+});
+
+test('生存確認と停止の例外は同じ tick の別エージェントへ波及しない', async () => {
+  const checked = [];
+  const f = fixture({ alive: async record => { checked.push(record.id); if (record.id === 'one') throw new Error('probe failed'); return false; } });
+  await f.runtime.reconcile({ agents: [agent(), agent('two')], error: '' });
+  await f.runtime.tick();
+  assert.deepEqual(checked, ['one', 'two']);
+  assert.equal(f.launches.length, 3);
+});
+
+test('再試行中はペイン無しの running として通知しない', async () => {
+  const f = fixture({ launch: async () => { throw new Error('unavailable'); } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(f.runtime.states()[0].status, 'starting');
+  assert.equal(f.runtime.states()[0].termId, null);
+});

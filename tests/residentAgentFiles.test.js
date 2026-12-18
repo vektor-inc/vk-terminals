@@ -107,8 +107,10 @@ test('起動引数は既存検証を通し、モデル省略 resume を曖昧に
   assert.deepEqual(resumed.slice(0, 2), ['--model', 'default']);
   assert.ok(resumed.includes('--resume'));
   const instructions = '名前: $(touch sentinel)\n"quoted"\u001b';
-  const args = buildResidentArguments({ engine: 'codex', model: 'gpt-5.4', instructions });
-  assert.deepEqual(args, ['--model', 'gpt-5.4', '-c', `developer_instructions=${JSON.stringify(instructions)}`]);
+  const args = buildResidentArguments({ engine: 'codex', model: 'gpt-5.4', instructionsFile: '/private/resident.md', instructions });
+  assert.equal(args[0], '--model');
+  assert.ok(args[3].includes('/private/resident.md'));
+  assert.ok(!args.join(' ').includes(instructions));
   assert.throws(() => buildResidentArguments({ engine: 'codex', model: 'bad; echo', instructions }));
   assert.throws(() => buildResidentArguments({ ...claude, conversationId: '../escape' }));
 });

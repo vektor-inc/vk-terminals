@@ -2985,3 +2985,162 @@ test('常駐が通常ペインへ戻るとき、格納項目のボタンにあ�
     expect(await win.evaluate(id => document.activeElement?.closest('.stash-item')?.dataset.id === id && document.activeElement.classList.contains('btn-stash-toggle'), stashed)).toBe(true);
   } finally { await closeApp(running); }
 });
+
+// ---- 第17回・再レビューの差し戻し（A107 / A110 / A111） ----
+// 画面に出ているフォーカスの移動を、どこへ入ったか分かる文字列で記録する（常駐のペイン・メニューボタン・カードの停止ボタンを見分ける）。
+const watchFocusKinds = win => win.evaluate(() => {
+  window.__kinds = [];
+  document.addEventListener('focusin', e => {
+    const el = e.target;
+    const pane = el.closest?.('.pane');
+    window.__kinds.push(el.closest?.('.resident-card-toggle') ? 'toggle'
+      : el.id === 'menu-btn' ? 'menu'
+      : pane ? `${terminals[pane.dataset.id]?.resident ? 'resident' : 'normal'}-pane`
+      : 'other');
+  }, true);
+});
+const focusKinds = win => win.evaluate(() => window.__kinds.slice());
+const activeKind = win => win.evaluate(() => {
+  const el = document.activeElement;
+  const pane = el?.closest?.('.pane');
+  return !el || el === document.body ? 'body' : el.id === 'menu-btn' ? 'menu' : el.closest('.resident-card-toggle') ? 'toggle' : pane ? `${terminals[pane.dataset.id]?.resident ? 'resident' : 'normal'}-pane` : 'other';
+});
+
+// @title 常駐を表示したまま編集を閉じたとき、サイドバーが閉じていても、表示中の常駐の入力欄へは移らない
+// @check 常駐を表示したまま編集画面を開き、サイドバーが閉じてから編集画面を閉じると、通常ペインが画面に無いのでメニューボタンへ移る（表示中の常駐の入力欄へは移らない）。
+test('常駐の表示中に編集画面を閉じたとき、サイドバーが閉じていれば、常駐の入力欄ではなくメニューボタンへ移る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    await card(win, 'a1').locator('.resident-card-edit').click();
+    await expect(win.locator('.resident-modal')).toBeVisible();
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(800);
+    await watchFocusKinds(win);
+    await win.locator('.resident-close').click();
+    await expect(win.locator('.resident-modal')).toHaveCount(0);
+    await expect.poll(() => activeKind(win), { timeout: 5000 }).toBe('menu');
+    await win.waitForTimeout(500);
+    expect(await activeKind(win)).toBe('menu');
+    expect((await focusKinds(win)).filter(kind => kind.endsWith('-pane'))).toEqual([]);
+  } finally { await closeApp(running); }
+});
+
+// @title 表示中の常駐の停止を、サイドバーが閉じたあとに確定しても、終了するペインを経由せずメニューボタンへ移る
+// @check 常駐を表示して停止の確認を開き、サイドバーが閉じてから「停止する」を押すと、フォーカスは常駐のペイン・通常ペインのどちらへも入らず、メニューボタンに残る。
+test('表示中の常駐の停止を、サイドバーが閉じたあとに確定しても、フォーカスは終了するペインを経由せずメニューボタンへ移る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    await card(win, 'a1').locator('.resident-card-toggle').click();
+    const dialog = win.getByRole('alertdialog');
+    await expect(dialog).toBeVisible();
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await watchFocusKinds(win);
+    await dialog.getByRole('button', { name: '停止する' }).click();
+    await expect.poll(async () => (await states(win)).find(state => state.id === 'a1').status, { timeout: 30000 }).not.toBe('running');
+    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+    await win.waitForTimeout(500);
+    expect(await activeKind(win)).toBe('menu');
+    expect((await focusKinds(win)).filter(kind => kind.endsWith('-pane'))).toEqual([]);
+  } finally { await closeApp(running); }
+});
+
+// 聞き直しになる状況（確認を開いたまま入力待ちへ変わる）を作り、「停止する」を押して聞き直しの確認を出す。
+async function reaskStopConfirm(running, { rebuild = false } = {}) {
+  const { win } = running;
+  await card(win, 'a1').locator('.resident-card-toggle').click();
+  const dialog = win.getByRole('alertdialog');
+  await expect(dialog).toBeVisible();
+  if (rebuild) {
+    expect((await win.evaluate(draft => window.VKIpc.invoke('resident-agents:save', draft), residentDefinition('b2', 'Beta'))).ok).toBe(true);
+    await expect(card(win, 'b2')).toBeVisible();
+  }
+  const termId = (await states(win)).find(state => state.id === 'a1').termId;
+  await post(running, 'set-status', { termId, waiting: true });
+  await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('入力待ち', { timeout: 15000 });
+  await watchFocusKinds(win);
+  await dialog.getByRole('button', { name: '停止する' }).click();
+  await expect(dialog).toContainText('確認している間に状態が変わりました。');
+  return dialog;
+}
+
+// @title 停止の確認を聞き直すとき、カードの停止ボタンへ一度も戻らず、最後のキャンセルのあとで1回だけ戻る
+// @check 確認を開いたまま入力待ちへ変わり「停止する」を押すと聞き直し、その間フォーカスはカードの停止ボタンへ入らない。キャンセルで閉じると停止ボタンへ1回だけ戻る（一覧が作り直された場合も）。
+for (const rebuild of [false, true]) {
+  test(`停止の確認の聞き直しの間、カードの停止ボタンへ戻らず、キャンセルのあとで1回だけ戻る（一覧の作り直し${rebuild ? 'あり' : 'なし'}）`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')]);
+    const { win } = running;
+    try {
+      await waitResidentsRunning(running, 1);
+      const dialog = await reaskStopConfirm(running, { rebuild });
+      await win.waitForTimeout(300);
+      expect(await focusKinds(win)).not.toContain('toggle'); // 聞き直す間は、確認の外へ動かさない
+      await expect(dialog.getByRole('button', { name: 'キャンセル' })).toBeFocused();
+      await dialog.getByRole('button', { name: 'キャンセル' }).click();
+      await expect(dialog).toHaveCount(0);
+      await expect(card(win, 'a1').locator('.resident-card-toggle')).toBeFocused();
+      await win.waitForTimeout(300);
+      expect((await focusKinds(win)).filter(kind => kind === 'toggle')).toHaveLength(1);
+    } finally { await closeApp(running); }
+  });
+}
+
+// @title 停止の確認を押した時点でフォーカスが停止ボタンに無くても、確認を閉じたあと body に残らない
+// @check フォーカスの無い状態から停止の確認を開いてキャンセルすると、フォーカスは body ではなく、カードの停止ボタンにある。
+test('フォーカスの無い状態から停止の確認を開いてキャンセルしても、フォーカスは body に残らない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await win.evaluate(() => { document.activeElement?.blur(); document.querySelector('.resident-card[data-id="a1"] .resident-card-toggle').click(); });
+    const dialog = win.getByRole('alertdialog');
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'キャンセル' }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(await activeKind(win)).not.toBe('body');
+  } finally { await closeApp(running); }
+});
+
+// @title 格納中の常駐が通常ペインへ戻るとき、グリッドの通常ペインのボタンのフォーカスを失わない
+// @check 常駐を表示せず、グリッドの通常ペインのヘッダーのボタンにフォーカスがあるとき、定義の削除の通知で常駐が通常ペインへ戻っても、フォーカスは同じペインの同じボタンにある。
+test('格納中の常駐が通常ペインに戻っても、グリッドの通常ペインのヘッダーのボタンにあったフォーカスは同じボタンへ戻る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const target = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
+    const termId = await residentTermId(win);
+    await win.locator(`.pane[data-id="${target}"] .btn-split`).focus();
+    await sendDeletionNotices(running, 'a1', termId);
+    await expect(win.locator('.pane')).toHaveCount(3);
+    await win.waitForTimeout(500);
+    expect(await win.evaluate(id => document.activeElement?.closest('.pane')?.dataset.id === id && document.activeElement.classList.contains('btn-split'), target)).toBe(true);
+  } finally { await closeApp(running); }
+});
+
+// @title 別の常駐の「しまう」ボタンにフォーカスがあるまま、格納中の常駐が通常ペインへ戻っても、その「しまう」に残る
+// @check 常駐Bを表示してその「しまう」ボタンにフォーカスがあるとき、格納中の常駐Aの定義の削除の通知が届いても、フォーカスは常駐Bの「しまう」ボタンにある。
+test('別の常駐の「しまう」にフォーカスがあるまま格納中の常駐が通常ペインへ戻っても、フォーカスはその「しまう」に残る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha'), residentDefinition('a2', 'Beta')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 2);
+    await card(win, 'a2').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    const termId = (await states(win)).find(state => state.id === 'a1').termId;
+    await win.locator('.pane .btn-resident-hide').focus();
+    await sendDeletionNotices(running, 'a1', termId);
+    await expect.poll(() => win.evaluate(termId => Object.values(terminals).some(t => String(t.termId) === String(termId) && !t.resident), termId)).toBe(true);
+    await win.waitForTimeout(500);
+    expect(await win.evaluate(() => document.activeElement?.classList.contains('btn-resident-hide') && terminals[document.activeElement.closest('.pane').dataset.id].resident === true)).toBe(true);
+  } finally { await closeApp(running); }
+});

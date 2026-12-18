@@ -484,19 +484,24 @@
         // 確認に使った状態（confirmKey）と裏作業の有無を控える。「停止する」のあとの最新の状態と比べ、影響が重いまま変わっていたら聞き直す。
         let asked = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
         let message = stopConfirmation(agent.name, asked.key, asked.background);
-        // 押した時点でフォーカスが停止ボタンにあったか（聞き直しの確認が続いても、最初の押した時点で決める）。
-        const hadFocusBeforeConfirm = document.activeElement === entry.toggle;
-        // 確認を終える（聞き直さない）ときだけ、最新のボタンへ戻しても body に残るなら、画面側の共通の行き先へ移す。
-        // 確認を開いている間にサイドバーが閉じる・隠れると、ボタンは inert でフォーカスできない。聞き直す間は確認の外へ動かさない。
-        const settleFocus = () => { if (hadFocusBeforeConfirm && (!document.activeElement || document.activeElement === document.body)) focusFallback(id); };
+        // 確認ダイアログは閉じるときにフォーカスを戻さない。戻すのは、聞き直さずに終える全部の出口で1回だけ（この関数）。
+        // 戻し先は、押す前にフォーカスがあった要素（停止ボタンに限らない。作り直されて無ければ最新の停止ボタン）。
+        // どちらも画面に出ていてフォーカスできなければ（確認の間にサイドバーが閉じたなど）、画面側の共通の行き先へ移す。
+        // すでに body 以外にフォーカスがあれば動かさない。聞き直すときは何も戻さず、次の確認がキャンセルへ置く。
+        const focusBeforeConfirm = document.activeElement;
+        const reachable = element => !!element && element !== document.body && element.isConnected && !element.disabled && !element.closest('[hidden], [inert]') && element.getClientRects().length > 0;
+        const settleFocus = () => {
+          if (document.activeElement && document.activeElement !== document.body) return;
+          const target = [focusBeforeConfirm, view.cards.get(id)?.toggle].find(reachable);
+          target?.focus();
+          if (!document.activeElement || document.activeElement === document.body) focusFallback(id);
+        };
         for (;;) {
           const confirmed = await confirmStop(message);
           // 確認を開いている間に、状態が変わる・カードが作り直される・別の操作が始まることがある。確認後に今の状態を見直す。
           // 停止済み・異常になっていたら、押した操作はもう意味がない（再開に読み替えない）。復元待ちに戻っていたら受け付けない。
           const latest = view.cards.get(id);
           agent = latestAgent(id);
-          // 確認の間にカードが作り直されていると、確認が戻す先（押したボタン）はもう無い。フォーカスが失われていたら、新しいボタンへ戻す。
-          if (hadFocusBeforeConfirm && latest && (!document.activeElement || document.activeElement === document.body)) latest.toggle.focus();
           if (!confirmed) { settleFocus(); return; }
           if (!latest || !agent || view.operations.has(id)) { settleFocus(); return; }
           entry = latest;

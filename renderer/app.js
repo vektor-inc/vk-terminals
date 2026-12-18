@@ -3557,7 +3557,6 @@ function createResidentAgentsGroup() {
 function openResidentStopConfirmDialog(message) {
   return new Promise(resolve => {
     hideTermLinkTooltip();
-    const restoreFocusElement = document.activeElement;
     const overlay = document.createElement('div');
     overlay.className = 'confirm-overlay';
     const modal = document.createElement('div');
@@ -3593,10 +3592,9 @@ function openResidentStopConfirmDialog(message) {
       settled = true;
       unregisterEscapeLayer();
       releaseFocusTrap();
-      const active = document.activeElement;
-      const shouldRestore = !active || active === document.body || overlay.contains(active);
+      // 閉じるときに自分ではフォーカスを戻さない。聞き直すときに一度停止ボタンへ戻ってから次のキャンセルへ移らないよう、
+      // 戻すのは呼び出し元（residentSidebar の onToggle）が、聞き直さずに終える出口で1回だけ行う。
       overlay.remove();
-      if (shouldRestore && canRestoreModalFocus(restoreFocusElement)) restoreFocusElement.focus();
       resolve(answer);
     };
     unregisterEscapeLayer = escapeLayers.register(() => finish(false));
@@ -5848,7 +5846,14 @@ function captureRenderFocus() {
   if (!active || active === document.body) return null;
   const stashItem = active.closest?.('.stash-item');
   const setupKey = active.closest?.('.setup-panel') ? active.dataset?.setupKey || null : null;
-  return { element: active, stash: stashItem ? { id: stashItem.dataset.id, key: stashFocusKey(stashItem, active) } : null, setupKey };
+  // グリッドのペインの中の要素（ヘッダーのボタンなど）は、描画のたびに作り直される。ペインの ID と、同じタグ・同じクラスのうち何番目かで控える。
+  const paneItem = stashItem ? null : active.closest?.('.pane');
+  return {
+    element: active,
+    stash: stashItem ? { id: stashItem.dataset.id, key: stashFocusKey(stashItem, active) } : null,
+    pane: paneItem?.dataset.id ? { id: paneItem.dataset.id, key: stashFocusKey(paneItem, active) } : null,
+    setupKey,
+  };
 }
 // 再描画のあと、フォーカスが body へ落ちていたときだけ戻す。利用者が移した先は動かさない。
 // 格納項目の要素は、同じ項目の同じ要素へ戻し、その要素が無い・無効・非表示なら同じ項目の「ターミナルを表示」へ戻す。
@@ -5863,6 +5868,15 @@ function restoreRenderFocus(saved) {
       const key = saved.stash.key;
       const same = key ? Array.from(item.querySelectorAll(RENDER_FOCUSABLE_SELECTOR)).filter(candidate => candidate.tagName === key.tag && candidate.className === key.className) : [];
       target = [same[key?.index], item.querySelector('.btn-stash-toggle')].find(isFocusableNow) || null;
+    }
+  }
+  // 同じペインの同じ要素へ戻す。ペインごと消えた（しまった常駐ペインなど）・同じ要素が無いときは戻さない。
+  if (!target && saved.pane?.key && !saved.element.isConnected) {
+    const item = document.querySelector(`.pane[data-id="${CSS.escape(saved.pane.id)}"]`);
+    if (item) {
+      const key = saved.pane.key;
+      const same = Array.from(item.querySelectorAll(RENDER_FOCUSABLE_SELECTOR)).filter(candidate => candidate.tagName === key.tag && candidate.className === key.className);
+      target = same[key.index] || null;
     }
   }
   if (!target && saved.setupKey && !saved.element.isConnected) target = document.querySelector(`.setup-panel [data-setup-key="${CSS.escape(saved.setupKey)}"]`);
@@ -5924,8 +5938,13 @@ const isFocusLost = () => !document.activeElement || document.activeElement === 
 // フォーカスを失ったときの行き先（body に残さない）。サイドバーが開いていればカードの本体ボタン、無ければグリッドの通常ペイン、どちらも無ければメニューボタン。
 function focusAfterResidentHidden(agentId = null) {
   if (sidebarOpen && agentId && residentSidebar.focusMainButton(agentId)) return;
-  // 代わりの行き先は、画面に出ていてフォーカスできる通常ペインのうち、フォーカス中のペイン（使えなければ先頭）。
-  const candidates = (tree?.order || []).filter(id => isFocusableNow(document.querySelector(`.pane[data-id="${CSS.escape(id)}"]`)));
+  // 代わりの行き先は、画面に出ていて入力欄へフォーカスできる、常駐でない通常ペインのうち、フォーカス中のペイン（使えなければ先頭）。
+  // 表示中の常駐ペインは候補にしない（終了・しまう途中のペインを経由させない）。
+  const candidates = (tree?.order || []).filter(id => {
+    if (!terminals[id] || terminals[id].resident) return false;
+    const pane = document.querySelector(`.pane[data-id="${CSS.escape(id)}"]`);
+    return isFocusableNow(pane) && !!pane.querySelector('.xterm-helper-textarea');
+  });
   const target = candidates.includes(focusedPaneId) ? focusedPaneId : candidates[0];
   if (target) focusPane(target);
   if (isFocusLost()) document.getElementById('menu-btn')?.focus();
@@ -6011,7 +6030,8 @@ function demoteResidentPanes(termIds) {
   render();
   restoreRenderFocus(focusedBefore);
   // 入力していなかった場合（「しまう」ボタンにいたなど）で body に残ったときだけ、しまったあとの行き先へ移す。
-  if (hidden && !typingPaneId && isFocusLost()) focusAfterResidentHidden(hiddenAgentId);
+  // 作り直された要素へ戻せず失われたままなら（しまった・しまわないにかかわらず）、行き先へ移す。元からフォーカスが無かったときは動かさない。
+  if (!typingPaneId && isFocusLost() && (hidden || focusedBefore)) focusAfterResidentHidden(hiddenAgentId);
   showGenericToast('定義を削除した常駐エージェントのペインが残っています。通常のペインとして残しました。不要なら閉じてください。'); // 複数でも1回
   requestAnimationFrame(() => {
     fitAll();

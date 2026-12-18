@@ -4750,6 +4750,8 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-modal h2 { margin: 0; font-size: 20px; }
 .resident-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 32px; overflow: auto; }
 .resident-list { display: grid; gap: 8px; margin-top: 16px; }
+/* 案内と確認本文の語句が途中で分断されるのを防ぐ。 */
+.resident-empty, .resident-confirm .confirm-message { word-break: auto-phrase; }
 .resident-list button { text-align: left; white-space: normal; overflow-wrap: anywhere; border-left: 4px solid transparent; }
 .resident-list [aria-current="true"] { border-left-color: currentColor; font-weight: bold; }
 .resident-list small { display: block; font-weight: normal; }

@@ -13,6 +13,25 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     const open = async () => { await win.locator('#settings-btn').click(); await win.locator('.resident-open').click(); };
     await open();
     const modal = win.locator('.resident-modal');
+    // PC の一覧列と最小幅の両方で、ボタン名「追加」が同じ行に収まる。
+    for (const width of [1280, 600]) {
+      await win.setViewportSize({ width, height: 900 });
+      const empty = modal.locator('.resident-empty');
+      await expect(empty).toBeVisible();
+      const lines = await empty.evaluate(element => {
+        const text = element.firstChild;
+        const start = text.textContent.indexOf('追加');
+        if (start < 0) throw new Error('案内に追加がありません');
+        return [0, 1].map(offset => {
+          const range = document.createRange();
+          range.setStart(text, start + offset);
+          range.setEnd(text, start + offset + 1);
+          return range.getBoundingClientRect().top;
+        });
+      });
+      expect(lines[0]).toBe(lines[1]);
+    }
+    await win.setViewportSize({ width: 1280, height: 900 });
     await modal.getByRole('button', { name: '追加', exact: true }).click();
     await modal.getByRole('button', { name: '保存', exact: true }).click();
     await expect(modal.getByText('名前を入力してください。', { exact: true })).toBeVisible();
@@ -118,6 +137,17 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await expect(win.getByRole('button', { name: 'キャンセル', exact: true }).last()).toBeFocused();
     await expect(win.locator('#resident-confirm-title')).toHaveClass('confirm-title');
     await expect(win.locator('#resident-confirm-body')).toHaveClass('confirm-message');
+    // 削除確認の末尾も「ん。」だけを次の行へ残さない。
+    const endingLines = await win.locator('#resident-confirm-body').evaluate(element => {
+      const text = element.firstChild;
+      const start = text.textContent.indexOf('戻せません。');
+      if (start < 0) throw new Error('削除確認の末尾がありません');
+      const range = document.createRange();
+      range.setStart(text, start);
+      range.setEnd(text, text.length);
+      return range.getClientRects().length;
+    });
+    expect(endingLines).toBe(1);
     await expect(win.getByRole('button', { name: '削除する', exact: true })).toHaveCSS('background-color', 'rgb(218, 54, 51)');
     await expect(win.locator('.confirm-modal .confirm-cancel')).toHaveCSS('background-color', 'rgb(33, 38, 45)');
     await win.getByRole('button', { name: '削除する', exact: true }).click();

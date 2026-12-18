@@ -35,7 +35,7 @@
           confirming = true;
           return new Promise(resolve => {
             const cover = document.createElement('div');
-            cover.className = 'confirm-overlay';
+            cover.className = 'confirm-overlay resident-confirm';
             cover.innerHTML = '<div class="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="resident-confirm-title" aria-describedby="resident-confirm-body"><h2 class="confirm-title" id="resident-confirm-title"></h2><p class="confirm-message" id="resident-confirm-body"></p><div class="confirm-actions"></div></div>';
             cover.querySelector('h2').textContent = title;
             cover.querySelector('p').textContent = body;
@@ -64,7 +64,12 @@
           list.replaceChildren();
           const rows = agents.slice();
           if (draft && !rows.some(a => a.id === draft.id)) rows.push(draft);
-          if (!rows.length) list.textContent = '常駐エージェントはまだありません。「追加」を押して、名前・役割・ペルソナを入力します。';
+          if (!rows.length) {
+            const empty = document.createElement('p');
+            empty.className = 'resident-empty';
+            empty.textContent = '常駐エージェントはまだありません。「追加」を押して、名前・役割・ペルソナを入力します。';
+            list.append(empty);
+          }
           for (const agent of rows) {
             const current = draft?.id === agent.id;
             const value = current ? draft : agent;

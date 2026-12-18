@@ -2790,7 +2790,7 @@ function normalizeHolderPane(pane, tmuxPaneId) {
     paneId: safeText(pane.paneId).slice(0, 64), termId, tmuxPaneId,
     cwd: safeText(pane.cwd), engine: pane.engine === 'codex' ? 'codex' : 'claude',
     createdByAutomation: pane.createdByAutomation === true,
-    hasAgent: pane.hasAgent === true || (pane.hasAgent === undefined && agentGenerations.get(termId) > 0),
+    hasAgent: residentAdapter?.owns(termId) || pane.hasAgent === true || (pane.hasAgent === undefined && agentGenerations.get(termId) > 0),
     generation: Number.isSafeInteger(pane.generation) && pane.generation >= 0 ? pane.generation : agentGenerations.get(termId),
     taskTitle: safeText(pane.taskTitle), apiTitle: safeText(pane.apiTitle),
     apiUrl: safeText(pane.apiUrl), apiPrUrl: safeText(pane.apiPrUrl),
@@ -2838,7 +2838,7 @@ function reattachLiveTerminalPanes() {
     const ptyProcess = ptys.get(pane.id);
     // 裏の作業の実行中かは main が持つ値を正として画面へ渡す。
     pane.backgroundWorkRunning = backgroundWork.isRunning(pane.id);
-    if (residentAdapter?.owns(pane.id)) pane.lock = { close: false };
+    if (residentAdapter?.owns(pane.id)) { pane.lock = { close: false }; pane.hasAgent = true; }
     if (ptyProcess.isTmuxPane) {
       ptyProcess.beginReplay();
       // 履歴の取得待ちの途中でウィンドウを作り直しても、古い取得の完了で新しい復元を終わらせないよう、
@@ -3740,23 +3740,33 @@ function startResidents() {
   const { createResidentFiles } = require('./utils/residentAgentFiles');
   const files = createResidentFiles(DATA_DIR);
   residentAdapter = require('./utils/residentAgentAdapter').createResidentAdapter({
-    dataDirectory: DATA_DIR, files, getPty: id => ptys.get(id),
+    dataDirectory: DATA_DIR, files, getPty: id => ptys.get(id), listPtys: () => [...ptys],
     createPane: cwd => createAdditionalPane(cwd, { noClaude: true }),
-    getStartupDir: () => loadUserConfig().newPaneStartupDir || os.homedir(),
-    restart: async (termId, engine, command, isCurrent) => {
+    getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
+    restart: async (termId, engine, command, isCurrent, configure, canRestart) => {
       let previous;
       while ((previous = restartAgentOperations.get(termId))) await previous;
       if (!isCurrent()) return false;
+      if (!canRestart()) return 'deferred';
       const p = ptys.get(termId);
       if (!p) return false;
       const { slot, release } = claimPaneRestartSlot(termId);
+      let staged;
+      let launched = false;
       try {
+        staged = stagePaneBackgroundWork(termId, agentGenerations.get(termId) + 1, engine, {}, ptyShellExecutables.get(termId));
+        configure(staged.options);
         conditionalTerminalInput.markChanged(termId);
         const result = await restartAgentInTerminal(p, { termId, engine }, { residentCommand: command },
           createPaneAgentLaunch(termId, p, { isCurrent }), null);
-        if (result === true && win && !win.isDestroyed()) win.webContents.send('terminal:engine-changed', termId, engine);
+        if (result === true) {
+          launched = true; staged.commit(); bindHolderBackgroundWork(termId, p, agentGenerations.get(termId));
+          if (win && !win.isDestroyed()) win.webContents.send('terminal:engine-changed', termId, engine);
+        }
         return result === true;
-      } finally { if (restartAgentOperations.get(termId) === slot) restartAgentOperations.delete(termId); release(); }
+      } finally {
+        if (!launched) staged?.discard();
+        if (restartAgentOperations.get(termId) === slot) restartAgentOperations.delete(termId); release(); }
     },
     stopPane: async id => {
       const p = ptys.get(id);
@@ -3770,6 +3780,12 @@ function startResidents() {
     shell: id => ptyShellExecutables.get(id),
     executable: process.execPath,
     holder: () => tmuxHolder,
+    restoreLifecycle: async (id, runnerPid) => {
+      const p = ptys.get(id);
+      const processes = await listProcessTable();
+      const runner = processes.get(runnerPid);
+      if (p && runner) agentLifecycles.restore(id, agentGenerations.get(id), p.pid, processes, [[runner.pid, runner.lstart]]);
+    },
   });
   residentRuntime = require('./utils/residentAgentRuntime').createResidentRuntime({
     files, ...residentAdapter,
@@ -3786,13 +3802,16 @@ function startResidents() {
 function reconcileResidents() {
   if (residentRuntime) residentRuntime.reconcile(residentAgents.read()).catch(error => console.error('Resident reconciliation:', error.message));
 }
-for (const action of ['stop', 'resume', 'states']) ipcMain.handle(`resident-agents:${action}`, async (event, id) => {
+async function handleResidentCommand(event, action, id) {
   if (event.sender !== win?.webContents) throw new Error('Invalid resident IPC sender');
   if (action === 'states') return residentRuntime?.states() || [];
   if (!residentRuntime || typeof id !== 'string') throw new Error('Resident runtime unavailable');
   await residentRuntime[action](id);
   return residentRuntime.states();
-});
+}
+ipcMain.handle('resident-agents:stop', (event, id) => handleResidentCommand(event, 'stop', id));
+ipcMain.handle('resident-agents:resume', (event, id) => handleResidentCommand(event, 'resume', id));
+ipcMain.handle('resident-agents:states', event => handleResidentCommand(event, 'states'));
 app.on('before-quit', () => { clearInterval(residentTimer); residentRuntime?.close(); });
 
 // renderer 初期化完了 → config.additionalPanes に従って追加ペインを順次作成

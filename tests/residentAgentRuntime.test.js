@@ -17,8 +17,12 @@ function fixture(overrides = {}) {
     files: { read: id => stored.has(id) ? { ...stored.get(id) } : null,
       save: record => stored.set(record.id, { ...record }), remove: id => stored.delete(id) },
     launch: async request => {
+      if (request.termId) {
+        await options.stop({ termId: request.termId });
+        if (!request.isCurrent()) return { termId: request.termId, conversationId: request.conversationId };
+      }
       launches.push(request);
-      return { termId: String(launches.length), conversationId: request.conversationId || UUID };
+      return { termId: request.termId || String(launches.length), conversationId: request.conversationId || UUID };
     },
     stop: async request => { stops.push(request); },
     restore: async () => null,
@@ -171,7 +175,11 @@ test('終了待ちに次の編集と停止が届いたら、次の起動を取�
   let stopping;
   let complete;
   const barrier = new Promise(resolve => { stopping = resolve; });
-  const f = fixture({ stop: () => { stopping(); return new Promise(resolve => { complete = resolve; }); } });
+  let stops = 0;
+  const f = fixture({ stop: () => {
+    if (stops++ > 0) return Promise.resolve();
+    stopping(); return new Promise(resolve => { complete = resolve; });
+  } });
   f.setScreen(idleScreen());
   await f.runtime.reconcile({ agents: [agent()], error: '' });
   const editing = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' });
@@ -254,4 +262,24 @@ test('再試行中はペイン無しの running として通知しない', async
   await f.runtime.reconcile({ agents: [agent()], error: '' });
   assert.equal(f.runtime.states()[0].status, 'starting');
   assert.equal(f.runtime.states()[0].termId, null);
+});
+
+test('起動準備中に画面が変わった編集は、失敗として数えず待機へ戻す', async () => {
+  let current = true;
+  let attempts = 0;
+  const f = fixture({ isScreenCurrent: () => current, launch: async request => {
+    attempts++;
+    if (request.termId) {
+      current = false;
+      if (!request.canRestart()) return { cancelled: true };
+    }
+    return { termId: '1', conversationId: UUID };
+  } });
+  f.setScreen(idleScreen());
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await f.runtime.reconcile({ agents: [{ ...agent(), role: 'edited' }], error: '' });
+  assert.equal(attempts, 2);
+  assert.equal(f.runtime.states()[0].status, 'running');
+  assert.equal(f.runtime.states()[0].failures, 0);
+  assert.equal(f.runtime.states()[0].termId, '1');
 });

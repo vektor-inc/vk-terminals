@@ -6,7 +6,7 @@ const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-
 const definition = engine => ({ id: 'resident-one', engine, model: engine === 'claude' ? 'sonnet' : 'gpt-5.4', name: 'Resident', role: 'ROLE_ALPHA $(touch sentinel)', persona: '丁寧', knowledge: [] });
 const ipc = (win, action, value) => win.evaluate(([action, value]) => window.VKIpc.invoke(`resident-agents:${action}`, value), [action, value]);
 const states = win => ipc(win, 'states');
-function seed({ tmpHome, configDir }, engine, saved) {
+function seed({ tmpHome, configDir }, engine) {
   const bin = path.join(tmpHome, 'bin'); fs.mkdirSync(bin);
   const source = `#!${process.execPath}
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
@@ -26,17 +26,16 @@ const dir=path.join(process.env.HOME,'.claude/projects',process.cwd().replace(/[
 }
 fs.appendFileSync(path.join(process.env.HOME,'launches.jsonl'),JSON.stringify({engine,args,id,pid:process.pid,cwd:process.cwd()})+'\\n');
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
-function draw(text='') { process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[H'+(engine==='claude'?'Claude Code':'OpenAI Codex')+'\\r\\n'+(engine==='claude'?'❯':'›')+' '+text+'\\r\\n────────────────────\\r\\n? for shortcuts\\x1b[2;'+(3+text.length)+'H'); }
-draw();process.stdin.on('data',data=>{ if(data.includes(3))process.exit(0); if(data.toString().includes('draft'))draw('draft'); if(data.toString().includes('clear'))draw(); });
+function draw(text='') { const row=engine==='codex'?Math.max(2,(process.stdout.rows||24)-2):2; process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[H'+(engine==='claude'?'Claude Code':'OpenAI Codex')+'\\x1b['+row+';1H'+(engine==='claude'?'❯':'›')+' '+(text || '\\x1b[2mAsk anything\\x1b[22m')+'\\r\\n────────────────────\\r\\n? for shortcuts\\x1b['+row+';'+(3+text.length)+'H'); }
+process.stdout.on('resize',()=>draw());
+draw();process.stdin.on('data',data=>{ if(data.includes(3))process.exit(0); if(data.toString().includes('kill-shell')) { const parent=Number(require('child_process').execFileSync('ps',['-p',String(process.ppid),'-o','ppid='],{encoding:'utf8'}).trim()); process.kill(parent,'SIGKILL'); } if(data.toString().includes('draft'))draw('draft'); if(data.toString().includes('clear'))draw(); });
 setInterval(()=>{},1000);
 }}
 `;
   for (const name of ['claude', 'codex']) fs.writeFileSync(path.join(bin, name), source, { mode: 0o755 });
   fs.writeFileSync(path.join(tmpHome, '.zshenv'), `export PATH='${bin}':$PATH\n`);
   fs.writeFileSync(path.join(configDir, 'resident-agents.json'), JSON.stringify({ version: 1, agents: [definition(engine)] }));
-  if (saved) for (const [name, contents] of saved) {
-    const file = path.join(tmpHome, name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, contents, { mode: 0o600 });
-  }
+
 }
 function launches(home) {
   try { return fs.readFileSync(path.join(home, 'launches.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; }
@@ -54,6 +53,11 @@ for (const engine of ['claude', 'codex']) {
       await expect.poll(async () => (await states(win))[0]?.conversationId, { timeout: 15000 }).toBe(launches(tmpHome)[0].id);
       const first = (await states(win))[0];
       expect(first.status).toBe('running');
+      const instructionName = fs.readdirSync(path.join(tmpHome, '.vk-terminals/resident-agents')).find(name => name.endsWith('.md'));
+      const instruction = fs.readFileSync(path.join(tmpHome, '.vk-terminals/resident-agents', instructionName), 'utf8');
+      expect(instruction).toContain('ROLE_ALPHA $(touch sentinel)');
+      expect(instruction).toContain('丁寧');
+      expect(launches(tmpHome)[0].args.join(' ')).not.toContain('ROLE_ALPHA');
       expect(launches(tmpHome)[0].cwd).toBe(fs.realpathSync(tmpHome));
       const termId = first.termId;
       // 閉じる要求を直接送ってもプロセスは残る。
@@ -68,6 +72,7 @@ for (const engine of ['claude', 'codex']) {
       await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'clear'), termId);
       await expect.poll(() => launches(tmpHome).length, { timeout: 25000 }).toBe(2);
       expect(launches(tmpHome)[1].id).toBe(first.conversationId);
+      expect((await states(win))[0].termId).toBe(termId);
       expect(launches(tmpHome)[1].args).toContain('--model');
       if (engine === 'codex') expect(launches(tmpHome)[1].args).toContain('The role definition file has been updated. Read it again now and follow its latest contents.');
       // 停止と再開は同じ会話を引き継ぐ。
@@ -88,9 +93,145 @@ for (const engine of ['claude', 'codex']) {
       expect((await states(win))[0].failures).toBe(3);
       await ipc(win, 'resume', 'resident-one');
       await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(6);
+      const deadPid = launches(tmpHome)[5].pid;
+      const shellTerm = (await states(win))[0].termId;
+      await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), shellTerm);
+      await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(7);
+      expect(launches(tmpHome)[6].id).toBe(first.conversationId);
+      await expect.poll(() => { try { process.kill(deadPid, 0); return true; } catch { return false; } }).toBe(false);
       await ipc(win, 'remove', 'resident-one');
       await expect.poll(() => states(win)).toEqual([]);
       expect(fs.existsSync(path.join(tmpHome, 'sentinel'))).toBe(false);
     } finally { if (running) await closeApp(running); }
   });
 }
+
+async function restartApp(running, entry = '.') {
+  if (!running.closed) await running.app.close();
+  const { _electron } = require('@playwright/test');
+  const { tmpHome } = running;
+  const env = { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, SHELL: '/bin/zsh',
+    VK_TERMINALS_E2E: '1', VK_TERMINALS_API_PORT: String(await getFreePort()), VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1',
+    VK_TERMINALS_HOLDER_RUN_DIR: running.holderDir || '', PATH: path.join(tmpHome, 'bin') + path.delimiter + process.env.PATH };
+  delete env.CLAUDE_CONFIG_DIR; delete env.CODEX_HOME; delete env.ELECTRON_RUN_AS_NODE;
+  running.app = await _electron.launch({ args: [entry], cwd: path.resolve(__dirname, '../..'), env });
+  running.closed = false;
+  running.win = await running.app.firstWindow();
+  await running.win.waitForSelector('#sidebar', { state: 'attached' });
+}
+for (const engine of ['claude', 'codex']) {
+  // @title アプリとウィンドウの再作成後の停止状態と保護
+  // @check 停止状態・会話ID・閉じる保護が再起動後も維持される。
+  test(`${engine}: 停止状態をアプリの再起動後も保つ`, async () => {
+    let running;
+    try {
+      running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-runtime-persist-', launchAi: true,
+        env: { SHELL: '/bin/zsh' }, config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }), seedHome: home => seed(home, engine) });
+      const home = running.tmpHome;
+      await expect.poll(() => launches(home).length, { timeout: 20000 }).toBe(1);
+      await expect.poll(async () => (await states(running.win))[0]?.conversationId, { timeout: 15000 }).toBe(launches(home)[0].id);
+      await ipc(running.win, 'stop', 'resident-one');
+      await restartApp(running);
+      await expect.poll(async () => (await states(running.win))[0]?.status).toBe('stopped');
+      expect(launches(home).length).toBe(1);
+      await ipc(running.win, 'resume', 'resident-one');
+      await expect.poll(() => launches(home).length, { timeout: 20000 }).toBe(2);
+      expect(launches(home)[1].id).toBe(launches(home)[0].id);
+      const before = (await states(running.win))[0];
+      if (process.platform === 'darwin') {
+        await expect.poll(() => running.win.evaluate(id => Object.values(terminals).find(t => t.termId === id)?.lock?.close, before.termId)).toBe(false);
+        await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+        await expect.poll(() => running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(0);
+        const [win] = await Promise.all([running.app.waitForEvent('window'), running.app.evaluate(({ app }) => { app.emit('activate'); })]);
+        running.win = win;
+        await win.waitForSelector('#sidebar', { state: 'attached' });
+        await expect.poll(async () => (await states(win))[0]?.termId).toBe(before.termId);
+        await expect.poll(() => win.evaluate(id => Object.values(terminals).find(t => t.termId === id)?.lock?.close, before.termId)).toBe(false);
+        expect(launches(home).length).toBe(2);
+      }
+      await ipc(running.win, 'remove', 'resident-one');
+      await expect.poll(() => states(running.win)).toEqual([]);
+    } finally { if (running) await closeApp(running); }
+  });
+
+  // @title 保持役からの所有権復元とオフライン編集・削除
+  // @check 同じ保持ペインを復元し、変更は一度だけ反映し、消えた定義のペインを回収する。
+  test(`${engine}: tmux 復元とアプリ終了中の定義変更を整合する`, async () => {
+    const { execFileSync } = require('node:child_process');
+    const holderDir = fs.realpathSync(fs.mkdtempSync('/tmp/vr-'));
+    const entry = path.resolve(__dirname, '../fixtures/embeddedHolderLauncher.js');
+    let running;
+    try {
+      running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-runtime-holder-', entry, launchAi: true,
+        env: { SHELL: '/bin/zsh', VK_TERMINALS_HOLDER_RUN_DIR: holderDir }, config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }), seedHome: home => seed(home, engine) });
+      running.holderDir = holderDir;
+      const home = running.tmpHome;
+      await expect.poll(() => launches(home).length, { timeout: 30000 }).toBe(1);
+      await expect.poll(async () => (await states(running.win))[0]?.conversationId, { timeout: 15000 }).toBe(launches(home)[0].id);
+      const before = (await states(running.win))[0];
+      await restartApp(running, entry);
+      await expect.poll(async () => (await states(running.win))[0]?.termId).toBe(before.termId);
+      expect(launches(home).length).toBe(1);
+      await running.app.close(); running.closed = true;
+      fs.writeFileSync(path.join(home, '.vk-terminals/resident-agents.json'), JSON.stringify({ version: 1, agents: [{ ...definition(engine), role: 'OFFLINE_UPDATE' }] }));
+      await restartApp(running, entry);
+      await expect.poll(() => launches(home).length, { timeout: 30000 }).toBe(2);
+      expect(launches(home)[1].id).toBe(launches(home)[0].id);
+      await running.app.close(); running.closed = true;
+      fs.writeFileSync(path.join(home, '.vk-terminals/resident-agents.json'), JSON.stringify({ version: 1, agents: [] }));
+      await restartApp(running, entry);
+      await expect.poll(() => states(running.win)).toEqual([]);
+      await expect.poll(() => { try { process.kill(launches(home)[1].pid, 0); return true; } catch { return false; } }).toBe(false);
+    } finally {
+      if (running) await closeApp(running);
+      try { execFileSync('tmux', ['-S', path.join(holderDir, 'tmux.sock'), 'kill-server'], { stdio: 'ignore' }); } catch { /* 自分の保持役が既に終了 */ }
+      fs.rmSync(holderDir, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const mode of ['no-claude', 'plain', 'setup']) {
+  // @title 素のシェルとセットアップでは常駐起動を除外
+  // @check 定義を残したまま、常駐用プロセス・記録を作らない。
+  test(`${mode}: 常駐エージェントを起動しない`, async () => {
+    let running;
+    try {
+      running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-runtime-exclude-', launchAi: mode === 'setup',
+        entry: mode === 'setup' ? path.resolve(__dirname, '../fixtures/embeddedSetupShellLauncher.js') : '.',
+        env: { SHELL: '/bin/zsh' }, seedHome: home => seed(home, 'claude') });
+      if (mode === 'plain') {
+        await running.app.close(); running.closed = true;
+        const { _electron } = require('@playwright/test');
+        running.app = await _electron.launch({ args: ['.', '--plain'], cwd: path.resolve(__dirname, '../..'), env: {
+          ...process.env, HOME: running.tmpHome, USERPROFILE: running.tmpHome, VK_TERMINALS_E2E: '1',
+          VK_TERMINALS_API_PORT: String(await getFreePort()), VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1', SHELL: '/bin/zsh',
+        } });
+        running.closed = false;
+        running.win = await running.app.firstWindow();
+        await running.win.waitForSelector('#sidebar', { state: 'attached' });
+      }
+      await running.win.waitForTimeout(2200);
+      expect(await states(running.win)).toEqual([]);
+      expect((await ipc(running.win, 'read')).agents).toHaveLength(1);
+      if (mode !== 'plain') expect(launches(running.tmpHome)).toEqual([]);
+    } finally { if (running) await closeApp(running); }
+  });
+}
+
+// @title 同じフォルダの Codex 会話を取り違えない
+// @check 各ランナーが自分の子の rollout だけを記録する。
+test('同じフォルダの Codex 2件を別々の会話として追跡する', async () => {
+  let running;
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-runtime-owners-', launchAi: true,
+      env: { SHELL: '/bin/zsh' }, config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }),
+      seedHome: home => { seed(home, 'codex'); fs.writeFileSync(path.join(home.configDir, 'resident-agents.json'), JSON.stringify({version: 1, agents: [definition('codex'), { ...definition('codex'), id: 'two', name: 'Other' }] })); } });
+    await expect.poll(() => launches(running.tmpHome).length, { timeout: 30000 }).toBe(2);
+    await expect.poll(async () => (await states(running.win)).filter(state => state.conversationId).length, { timeout: 15000 }).toBe(2);
+    const current = await states(running.win);
+    expect(new Set(current.map(state => state.conversationId)).size).toBe(2);
+    expect(current.map(state => state.conversationId).sort()).toEqual(launches(running.tmpHome).map(item => item.id).sort());
+    await ipc(running.win, 'stop', 'resident-one');
+    expect((await states(running.win)).find(state => state.id === 'two').status).toBe('running');
+  } finally { if (running) await closeApp(running); }
+});

@@ -1,31 +1,24 @@
 'use strict';
 // ペインにはこのランナーと 0600 の起動票のパスだけを渡す。
-const fs = require('node:fs');
-const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
-const { atomicWrite, buildResidentArguments } = require('./residentAgentFiles');
+const { atomicWrite, buildResidentArguments, readPrivateJson } = require('./residentAgentFiles');
 const { isValidConversationId, isValidModelForEngine } = require('../renderer/claudeModel');
-
-function readPrivateJson(file) {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > 65536 || (st.mode & 0o077) || (process.getuid && st.uid !== process.getuid())) throw new Error('unsafe resident launch file');
-    const buffer = Buffer.alloc(65537);
-    const count = fs.readSync(fd, buffer, 0, buffer.length, 0);
-    if (count > 65536) throw new Error('Resident launch file too large');
-    return JSON.parse(buffer.subarray(0, count).toString('utf8'));
-  } finally { fs.closeSync(fd); }
-}
 
 /** 設定を読む代わりに、CLI が解決した既定モデルを空の一時会話から問い合わせる。 */
 function resolveCodexDefault(cwd) {
   return new Promise((resolve, reject) => {
     const child = spawn('codex', ['app-server'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     let buffer = '';
-    const finish = (error, model) => { clearTimeout(timer); child.kill(); error ? reject(error) : resolve(model); };
+    let settled = false;
+    const finish = (error, model) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); child.stdin.destroy(); child.kill();
+      error ? reject(error) : resolve(model);
+    };
     const timer = setTimeout(() => finish(new Error('Codex default model query timed out')), 15000);
     child.on('error', error => finish(error));
+    child.on('exit', () => { if (!settled) finish(new Error('Codex default model query exited')); });
+    child.stdin.on('error', error => finish(error));
     child.stdout.on('data', data => {
       buffer += data;
       let end;
@@ -73,6 +66,7 @@ async function run(file) {
     const defaultModel = config.engine === 'claude' ? 'default' : config.conversationId && !config.model ? await resolveCodexDefault(process.cwd()) : undefined;
     const args = buildResidentArguments({ ...config, supportsSnapshot, defaultModel });
     if (config.engine === 'codex') args.push('--no-daemon');
+    if (config.engine === 'claude' && config.backgroundWorkSettingsPath) args.push('--settings', config.backgroundWorkSettingsPath);
     save();
     const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE; delete env.TMUX; delete env.TMUX_PANE;
     const child = spawn(config.engine, args, { stdio: 'inherit', env });
@@ -87,4 +81,4 @@ async function run(file) {
   } catch (error) { state.exited = true; state.error = error.message; save(); console.error(error.message); }
 }
 if (require.main === module) run(process.argv[2]).catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { readPrivateJson, resolveCodexDefault, ownedCodexConversation };
+module.exports = { resolveCodexDefault, ownedCodexConversation };

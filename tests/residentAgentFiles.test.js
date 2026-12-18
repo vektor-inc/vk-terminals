@@ -114,3 +114,35 @@ test('起動引数は既存検証を通し、モデル省略 resume を曖昧に
   assert.throws(() => buildResidentArguments({ engine: 'codex', model: 'bad; echo', instructions }));
   assert.throws(() => buildResidentArguments({ ...claude, conversationId: '../escape' }));
 });
+
+test('Codex は指示本文を引数にせず、変更された再開だけに固定通知を渡す', () => {
+  const options = { engine: 'codex', model: '', instructionsFile: '/private/resident.md', defaultModel: 'gpt-5.4', conversationId: UUID };
+  const unchanged = buildResidentArguments(options);
+  const changed = buildResidentArguments({ ...options, definitionChanged: true });
+  assert.equal(changed.length, unchanged.length + 1);
+  assert.match(changed.at(-1), /Read it again/);
+  assert.ok(unchanged.includes('gpt-5.4'));
+  assert.ok(unchanged.some(arg => arg.includes('after compaction')));
+  assert.ok(!unchanged.includes('--dangerously-bypass-approvals-and-sandbox'));
+});
+
+test('起動票はリンク・FIFO・過大ファイルを開かず、列挙も安全な記録に限定する', t => {
+  const directory = fixture(t);
+  const { readPrivateJson } = require('../utils/residentAgentFiles');
+  const file = path.join(directory, 'manifest');
+  fs.writeFileSync(file, '{}', { mode: 0o600 });
+  assert.deepEqual(readPrivateJson(file), {});
+  fs.writeFileSync(file, 'x'.repeat(65537));
+  assert.throws(() => readPrivateJson(file));
+  fs.rmSync(file);
+  fs.symlinkSync(path.join(directory, 'outside'), file);
+  assert.throws(() => readPrivateJson(file));
+  fs.rmSync(file);
+  if (process.platform !== 'win32') {
+    require('node:child_process').execFileSync('mkfifo', [file]);
+    assert.throws(() => readPrivateJson(file));
+  }
+  const files = createResidentFiles(directory);
+  files.save(record());
+  assert.deepEqual(files.list().map(value => value.id), ['../unsafe']);
+});

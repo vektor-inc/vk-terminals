@@ -38,6 +38,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (!entry.record.termId) return;
     await stop({ ...entry.record, token: entry.token });
     entry.record.termId = null;
+    entry.record.status = entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting';
     entry.runningSince = null;
     entry.token = null;
     publish(entry);
@@ -48,17 +49,23 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.record.status = entry.record.failures >= MAX_FAILURES ? 'error' : 'starting';
     publish(entry);
   }
-  async function start(entry) {
+  async function start(entry, replacing = false, screenCurrent = () => true) {
     const revision = entry.revision;
-    if (!current(entry, revision) || entry.record.failures >= MAX_FAILURES || entry.record.termId) return;
+    if (!current(entry, revision) || entry.record.failures >= MAX_FAILURES || (entry.record.termId && !replacing)) return;
     if (!canLaunch()) return;
     const agent = entry.desired;
     if (entry.record.engine !== agent.engine) entry.record.conversationId = null;
     entry.record.engine = agent.engine;
     const token = randomUUID();
     try {
-      const result = await launch({ definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), conversationId: entry.record.conversationId, token,
-        isCurrent: () => current(entry, revision) });
+      const result = await launch({ termId: replacing ? entry.record.termId : null, definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), conversationId: entry.record.conversationId, token,
+        isCurrent: () => current(entry, revision),
+        canRestart: () => current(entry, revision) && screenCurrent(),
+        onPane: termId => {
+          entry.record.termId = termId; entry.token = token; entry.record.ownerToken = token;
+          entry.record.status = 'starting'; publish(entry);
+        } });
+      if (result?.cancelled) return;
       if (!result || !/^\d+$/.test(result.termId) || (result.conversationId !== null && !isValidConversationId(result.conversationId))) throw new Error('invalid resident launch result');
       // 起動待ちに停止・削除・再編集が届いたら、古い起動を回収する。
       if (!current(entry, revision)) {
@@ -75,16 +82,27 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       entry.runningSince = now();
       publish(entry);
     } catch (error) {
+      if (error.residentPaneReleased) { entry.record.termId = null; entry.token = null; }
       if (current(entry, revision)) failed(entry, error.message);
       else throw error;
     }
   }
+  function adopt(entry, restored) {
+    entry.token = restored.token; entry.record.ownerToken = restored.token;
+    entry.runningSince = now();
+    for (const key of ['termId', 'engine', 'conversationId', 'definitionHash']) {
+      if (restored[key] !== undefined) entry.record[key] = restored[key];
+    }
+    entry.record.status = entry.record.stopped ? 'stopped' : 'running';
+  }
   async function settle(entry) {
     if (closed || !validDefinitions) return;
+    if (entry.restoreError) { publish(entry); return; }
     if (!entry.desired) {
       await release(entry);
       files.remove(entry.record.id);
       entries.delete(entry.record.id);
+      notify({ ...entry.record, status: 'stopped', termId: null, deleted: true });
       return;
     }
     if (entry.record.stopped) {
@@ -99,7 +117,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       // 既存の入力枠・状態判定を再利用し、書きかけや不明時には触れない。
       if (!current(entry, revision) || targetReason(snapshot, now()) !== null
         || !isScreenCurrent(entry.record.termId, snapshot)) return;
-      await release(entry);
+      await start(entry, true, () => isScreenCurrent(entry.record.termId, snapshot));
+      return;
     }
     await start(entry);
   }
@@ -133,8 +152,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           entries.set(orphan.id, entry);
           if (orphan.termId) {
             let restored;
-            try { restored = await restore(orphan); } catch (error) { orphan.error = error.message; }
-            if (restored) entry.token = restored.token; else orphan.termId = null;
+            try { restored = await restore(orphan); } catch (error) { entry.restoreError = error.message; orphan.error = error.message; orphan.status = 'error'; orphan.failures = MAX_FAILURES; }
+            if (restored) adopt(entry, restored); else orphan.termId = null;
           }
         }
       }
@@ -150,10 +169,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         entries.set(agent.id, entry);
         publish(entry);
         // 保持役の復元は番号だけで判断せず、アダプター側で所有権を照合する。
-        if (record.termId) {
+        if (!corrupt) {
           let restored;
-          try { restored = await restore({ ...record }); } catch (error) { record.error = error.message; }
-          if (restored) { entry.token = restored.token; entry.runningSince = now(); }
+          try { restored = await restore({ ...record }); } catch (error) { entry.restoreError = error.message; record.error = error.message; record.status = 'error'; record.failures = MAX_FAILURES; }
+          if (restored) adopt(entry, restored);
           else record.termId = null;
         }
       }
@@ -172,7 +191,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (entry.corrupt) return Promise.reject(new Error(entry.corrupt));
     entry.revision++;
     entry.record.stopped = stopped;
-    if (!stopped) { entry.record.failures = 0; entry.record.error = ''; }
+    if (!stopped) { entry.record.failures = 0; entry.record.error = ''; entry.record.status = entry.record.termId ? 'running' : 'starting'; }
     publish(entry); // 停止要求はプロセス終了待ちより前に永続化する。
     return enqueue(async () => {
       if (stopped) {
@@ -195,9 +214,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           const token = entry.token;
           const live = await alive({ ...entry.record, token });
           if (closed || entry.record.stopped || entry.token !== token) return;
-          if (live === false) {
+          if (live === false || live?.exited === true) {
             await release(entry);
-            failed(entry, 'resident process exited unexpectedly');
+            if (live?.permanent) entry.record.failures = MAX_FAILURES - 1;
+            failed(entry, live?.error || 'resident process exited unexpectedly');
           } else if (live === true && entry.runningSince !== null && now() - entry.runningSince >= STABLE_RUNNING_MS && entry.record.failures) {
             entry.record.failures = 0;
             publish(entry);

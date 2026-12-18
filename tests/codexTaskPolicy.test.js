@@ -1660,7 +1660,7 @@ test('restart-agent: 到達確認前と待機後に存在・世代を確認し�
   assert.ok(earlyNotFoundAt < earlyMismatchAt && earlyMismatchAt < dryRunAt);
   assert.ok(dryRunAt < waitAt && waitAt < notFoundAt && notFoundAt < mismatchAt && mismatchAt < prepareAt && prepareAt < operationAt);
   // 本番の準備から operation の登録までに await を挟まない（直列化の隙間を作らない）。
-  assert.equal(/await/.test(handler.slice(prepareAt, at('restartAgentOperations.set('))), false);
+  assert.equal(/await/.test(handler.slice(prepareAt, at('claimPaneRestartSlot(request.termId)'))), false);
   // 停止失敗・PTY 消滅・例外のどれでも、起動に使われなかった専用フォルダを回収する。
   assert.ok(/finally \{\s*if \(!launchHomeInUse\) \{?\s*launchResolution\.discard\(\);/.test(handler));
   assert.ok(handler.indexOf('launchHomeInUse = true;') > handler.indexOf("error: 'failed to stop agent'"));

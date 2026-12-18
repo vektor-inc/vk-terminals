@@ -31,6 +31,18 @@ function atomicWrite(file, text) {
   }
 }
 
+function readPrivateJson(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > 65536 || (st.mode & 0o077) || (process.getuid && st.uid !== process.getuid())) throw new Error('unsafe resident launch file');
+    const buffer = Buffer.alloc(65537);
+    const count = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    if (count > 65536) throw new Error('Resident launch file too large');
+    return JSON.parse(buffer.subarray(0, count).toString('utf8'));
+  } finally { fs.closeSync(fd); }
+}
+
 function validateRecord(value, id) {
   if (!value || value.version !== 1 || value.id !== id || !['claude', 'codex'].includes(value.engine)
     || typeof value.stopped !== 'boolean' || !['starting', 'running', 'stopped', 'error'].includes(value.status)
@@ -59,9 +71,7 @@ function createResidentFiles(dataDirectory) {
       for (const name of fs.readdirSync(directory)) {
         if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
         try {
-          const stat = fs.lstatSync(path.join(directory, name));
-          if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536) continue;
-          const value = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'));
+          const value = readPrivateJson(path.join(directory, name));
           if (agentKey(value.id) + '.json' === name) records.push(this.read(value.id));
         } catch (error) { console.warn('Resident record skipped:', name, error.message); }
       }
@@ -98,7 +108,14 @@ function createResidentFiles(dataDirectory) {
       atomicWrite(file, text);
       return file;
     },
-    remove(id) { for (const file of Object.values(files(id))) fs.rmSync(file, { force: true }); },
+    remove(id) {
+      const paths = files(id);
+      for (const file of Object.values(paths)) fs.rmSync(file, { force: true });
+      const prefix = agentKey(id) + '-';
+      for (const name of fs.readdirSync(directory)) {
+        if (name.startsWith(prefix) && /^[a-f0-9-]+\.launch(?:\.result)?$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
+      }
+    },
   };
 }
 
@@ -135,4 +152,4 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
   return args;
 }
 
-module.exports = { agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory };
+module.exports = { agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson };

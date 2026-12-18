@@ -152,6 +152,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         owners.set(termId, { token, file, id: agent.id });
       }
     } finally { settleCreatedPane(termId); } // 作成の途中の保護の印は、所有者になったとき・作成に失敗したときに外す。
+    let cliStopped = false; // 既存の AI を終了したか。終了のあとに起動へ至らなかった失敗には、residentCliStopped の印を付ける。
     try {
       // 後始末まで失敗しても、新規ペインの所有権を調停側に残す。
       if (!previousOwner) onPane(termId);
@@ -165,7 +166,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (p?.isTmuxPane) p.setResidentToken(token);
         owners.set(termId, { token, file, id: agent.id });
         onPane(termId);
-      }, canRestart);
+      }, canRestart, () => { cliStopped = true; });
       if (restarted === 'deferred') { removeQuietly(file); return { cancelled: true }; }
       if (!restarted) throw new Error('Resident launch cancelled');
       if (previousOwner) {
@@ -177,6 +178,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (!previousOwner && owners.get(termId)?.token === token) {
         await stopOwnedPane({ termId, token }); error.residentPaneReleased = true;
       }
+      if (cliStopped && error && typeof error === 'object') error.residentCliStopped = true;
       throw error;
     }
   }

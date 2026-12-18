@@ -3850,7 +3850,7 @@ function startResidents() {
     createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
-    restart: async (termId, engine, command, isCurrent, configure, canRestart) => {
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => {
       let previous;
       while ((previous = restartAgentOperations.get(termId))) await previous;
       if (!isCurrent()) return false;
@@ -3865,7 +3865,7 @@ function startResidents() {
         configure(staged.options);
         conditionalTerminalInput.markChanged(termId);
         const result = await restartAgentInTerminal(p, { termId, engine }, { residentCommand: command },
-          createPaneAgentLaunch(termId, p, { isCurrent }), null);
+          createPaneAgentLaunch(termId, p, { isCurrent, afterStop: () => { afterStop?.(); return true; } }), null);
         if (result === true) {
           launched = true; staged.commit(); bindHolderBackgroundWork(termId, p, agentGenerations.get(termId));
           if (win && !win.isDestroyed()) win.webContents.send('terminal:engine-changed', termId, engine);

@@ -277,3 +277,27 @@ test('常駐のペインへのトークンの設定は、設定とメモリの�
   assert.deepEqual(sets, [TOKEN]);
   assert.equal(pane.residentToken, TOKEN);
 });
+
+// A75: 既存のペインを使う再起動で、旧 CLI の終了のあとに起動へ至らなかった失敗には residentCliStopped の印が付く。終了の前の取り消しには付かない。
+for (const [label, restart, marked] of [
+  ['終了のあとに失敗', async (id, engine, cmd, current, prepare, canRestart, afterStop) => { prepare({}); afterStop(); throw new Error('write failed'); }, true],
+  ['終了のあとに取り消し', async (id, engine, cmd, current, prepare, canRestart, afterStop) => { prepare({}); afterStop(); return false; }, true],
+  ['終了の前に取り消し（isCurrent が偽）', async () => false, false],
+  ['終了の前に保留（deferred）', async () => 'deferred', false],
+]) {
+  test(`A75: 既存のペインの再起動の印 (${label})`, async t => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-cli-stopped-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const files = createResidentFiles(directory); files.writeInstructions('one', '');
+    let behave = async (id, engine, cmd, current, prepare) => { prepare({}); return true; };
+    const adapter = createResidentAdapter({ dataDirectory: directory, files, getPty: () => ({}), getStartupDir: () => directory,
+      createPane: async () => ({ termId: '9' }), send() {}, shell: () => '/bin/zsh', executable: process.execPath,
+      restart: (...args) => behave(...args), stopPane: async () => {} });
+    const request = { agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex' }, agents: [], isCurrent: () => true, onPane() {}, canRestart: () => true };
+    await adapter.launch({ ...request, token: TOKEN });
+    behave = restart;
+    const outcome = await adapter.launch({ ...request, token: OTHER, termId: '9' }).then(value => ({ value }), error => ({ error }));
+    if (label.includes('deferred')) { assert.deepEqual(outcome.value, { cancelled: true }); return; }
+    assert.equal(outcome.error.residentCliStopped === true, marked);
+  });
+}

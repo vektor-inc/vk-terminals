@@ -107,11 +107,19 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     publishSafe(entry);
     if (entry.record.status === 'error') showErrorPane(entry);
   }
+  // 起動が取り消されたときの扱い（start が書き換える値）:
+  //  - engine・conversationId: 起動の前の組へ、組ごと戻す。採用された起動（成功・改訂は変わったが起動したペインを使う・current のままの失敗）だけ新しい値にする。
+  //  - termId・token・ownerToken: onPane が書く。新しいペインは片付けて外し、既存のペインは残す（アダプターの所有と一致している）。
+  //  - definitionHash・runningSince: 成功のときだけ書く（取り消しでは変えない）。
+  //  - status・liveConfirmed: onPane の遷移で starting・未確認になる。生存の確認と調停が決め直す。
+  //  - needsRestart: 旧 CLI を終了したあとの取り消し（residentCliStopped）は、入力枠を待つ意味が無いため true に戻す。失敗回数には数えない。
   async function start(entry, replacing = false, screenCurrent = () => true) {
     const revision = entry.revision;
     if (!current(entry, revision) || entry.record.failures >= MAX_FAILURES || (entry.record.termId && !replacing)) return;
     if (!canLaunch()) return;
     const agent = entry.desired;
+    const before = { engine: entry.record.engine, conversationId: entry.record.conversationId };
+    let adopted = false; // 起動の結果を採用したか。採用しなかった起動は、engine・conversationId を元の組へ戻す。
     if (entry.record.engine !== agent.engine) entry.record.conversationId = null;
     entry.record.engine = agent.engine;
     const token = randomUUID();
@@ -135,9 +143,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         } else {
           entry.record.termId = result.termId; entry.token = token; entry.record.ownerToken = token;
           entry.record.definitionHash = definitionHash(agent);
+          adopted = true; // 起動したペインはそのまま使う。
         }
         return;
       }
+      adopted = true;
       entry.record.termId = result.termId;
       if (entry.record.conversationId === previousConversation) entry.record.conversationId = result.conversationId;
       entry.record.definitionHash = definitionHash(agent);
@@ -154,7 +164,16 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       giveUpOnDeletedStop(entry, error);
       // 起動の途中で改訂が変わった（編集・停止・再開・削除）ときは、取り消した古い起動の失敗として数えず、異常にもしない。
       // 残ったペインの後始末の結果（上）だけを反映して正常に戻り、キューに積まれた後続の調停・停止の処理が新しい状態で進める。
-      if (current(entry, revision)) failed(entry, error.reason);
+      if (current(entry, revision)) { adopted = true; failed(entry, error.reason); }
+      else if (error.residentCliStopped === true && entry.record.termId && entry.desired && !entry.record.stopped && !closed) {
+        entry.needsRestart = true; // 旧 CLI はもう居ない。画面の入力枠を待たず、次の調停で最新の定義を起動する。
+      }
+    } finally {
+      if (!adopted && (entry.record.engine !== before.engine || entry.record.conversationId !== before.conversationId)) {
+        entry.record.engine = before.engine;
+        entry.record.conversationId = before.conversationId;
+        publishSafe(entry);
+      }
     }
   }
   function adopt(entry, restored) {
@@ -277,7 +296,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       publishSafe(entry);
     }
   }
-  // retryId: 保存した定義の ID。異常になっている常駐の失敗回数を戻して再試行するのは、その常駐だけ（ほかの常駐の保存・削除・読み直し・回復では戻さない）。
+  // retryId: 保存した定義の ID（同じ内容での保存を含む）。異常になっている常駐の失敗回数を戻して再試行するのは、その常駐だけ（ほかの常駐の保存・削除・読み直し・回復では戻さない）。
   function reconcile(state, { retryId } = {}) {
     // 壊れた定義は「0 件」と区別し、既存ペインや記録を削除しない。
     validDefinitions = !state.error;
@@ -297,7 +316,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           retry(entry);
         }
       }
-      if (next && entry.record.id === retryId && entry.record.status === 'error' && !entry.corrupt && !entry.restoreError && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) retry(entry);
+      if (next && entry.record.id === retryId && entry.record.status === 'error' && !entry.corrupt && !entry.restoreError && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) {
+        entry.revision++; // 同じ内容での保存でも、再試行より前に始まった処理の古い失敗を採用しない。内容が変わって既に進めていても、改訂は比べるだけなので二重に進めて害は無い。
+        retry(entry);
+      }
       setDesired(entry, next);
     }
     return enqueue(async () => {

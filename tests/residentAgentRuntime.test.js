@@ -1574,3 +1574,143 @@ test('起動待ちに停止が届き、古い起動の回収の終了が失敗�
   } finally { console.warn = warn; }
   await f.runtime.close();
 });
+
+// 起動が取り消されたときの扱い（A75 の残り・A77・A78）。
+// 起動・復元・画面の関数は、あとから f.impl で差し替える（ランタイムは作成時の関数を持つため、間接で呼ぶ）。
+const cancelFixture = (overrides = {}, seed = null) => {
+  const impl = {};
+  const f = fixture({ launch: request => impl.launch(request), restore: record => impl.restore ? impl.restore(record) : Promise.resolve(null),
+    screen: () => impl.screen ? impl.screen() : Promise.resolve(null), ...overrides });
+  f.impl = impl;
+  if (seed) f.stored.set('one', { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'starting', termId: null,
+    conversationId: UUID, failures: 0, error: '', definitionHash: '', ...seed });
+  return f;
+};
+const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+for (const stoppedCli of [true, false]) {
+  test(`A75: 再起動の途中でもう一度保存して取り消されたとき、旧 CLI を終了したあとなら入力枠を待たず最新の定義を起動する (終了後=${stoppedCli})`, async () => {
+    let screens = 0; let nextEdit;
+    const f = cancelFixture();
+    let mode = 'normal';
+    f.impl.launch = async request => {
+      if (mode === 'cancel') {
+        request.onPane(request.termId);
+        void f.runtime.reconcile({ agents: [nextEdit], error: '' });
+        mode = 'normal';
+        const error = new Error('Resident launch cancelled');
+        if (stoppedCli) error.residentCliStopped = true;
+        throw error;
+      }
+      f.launches.push(request);
+      return { termId: request.termId || '1', conversationId: request.conversationId || UUID };
+    };
+    await f.runtime.reconcile({ agents: [agent()], error: '' });
+    nextEdit = { ...agent(), role: '変更2' };
+    mode = 'cancel';
+    f.impl.screen = async () => { screens++; return screens > 1 ? { ...idleScreen(), status: 'running' } : idleScreen(); };
+    await f.runtime.reconcile({ agents: [{ ...agent(), role: '変更1' }], error: '' }).catch(() => {});
+    await flush(); await f.runtime.tick();
+    assert.ok(stoppedCli ? screens === 1 : screens >= 2); // 終了後の取り消しでは、画面の確認を呼ばない
+    const state = f.runtime.states()[0];
+    assert.equal(state.failures, 0);
+    assert.notEqual(state.status, 'error');
+    assert.equal(state.error, '');
+    if (stoppedCli) {
+      assert.equal(f.launches.length, 2);
+      assert.equal(f.launches[1].agent.role, '変更2');
+    } else assert.equal(f.launches.length, 1); // 旧 CLI は居るため、入力枠を待つ（画面は空きでないと返す）
+  });
+}
+
+for (const via of ['throw', 'cancelled', 'newPane']) {
+  test(`A77: エンジンを切り替えた起動を取り消して元のエンジンへ戻すと、元の会話 ID が最後の起動へ渡る (${via})`, async () => {
+    const fresh = via === 'newPane';
+    const f = cancelFixture({}, fresh ? {} : { termId: '5', status: 'running', definitionHash: 'old' });
+    f.impl.restore = async record => (fresh ? null : { token: UUID, termId: '5', engine: 'claude', conversationId: UUID, definitionHash: 'old' });
+    f.impl.screen = async () => idleScreen();
+    let first = true;
+    f.impl.launch = async request => {
+      if (first) {
+        first = false;
+        request.onPane(request.termId || '7');
+        f.runtime.rememberConversation('one', request.token, OTHER_UUID); // 取り消された起動の途中で届いた会話 ID
+        void f.runtime.reconcile({ agents: [{ ...agent(), role: '戻す' }], error: '' });
+        if (via === 'cancelled') return { cancelled: true };
+        const error = new Error('Resident launch cancelled');
+        if (fresh) error.residentPaneReleased = true; else error.residentCliStopped = true;
+        throw error;
+      }
+      f.launches.push(request);
+      return { termId: request.termId || '8', conversationId: request.conversationId || OTHER_UUID };
+    };
+    await f.runtime.reconcile({ agents: [{ ...agent(), engine: 'codex' }], error: '' });
+    await flush();
+    await f.runtime.tick();
+    assert.equal(f.launches.length, 1);
+    assert.equal(f.launches[0].agent.engine, 'claude');
+    assert.equal(f.launches[0].conversationId, UUID);
+    assert.equal(f.stored.get('one').engine, 'claude');
+  });
+}
+
+test('A77: 内容の違う同じエンジンへ続けて保存した起動は、元の会話 ID を渡さない', async () => {
+  const f = cancelFixture({}, {});
+  let first = true;
+  f.impl.launch = async request => {
+    if (first) {
+      first = false;
+      request.onPane('7');
+      void f.runtime.reconcile({ agents: [{ ...agent(), engine: 'codex', role: 'B' }], error: '' });
+      const error = new Error('Resident launch cancelled'); error.residentPaneReleased = true; throw error;
+    }
+    f.launches.push(request);
+    return { termId: '8', conversationId: request.conversationId || OTHER_UUID };
+  };
+  await f.runtime.reconcile({ agents: [{ ...agent(), engine: 'codex', role: 'A' }], error: '' });
+  await flush();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.launches[0].agent.role, 'B');
+  assert.equal(f.launches[0].conversationId, null);
+});
+
+test('A77: 起動の準備中に停止し、あとで元のエンジンへ戻して再開すると、元の会話 ID が渡る', async () => {
+  const f = cancelFixture({}, {});
+  let first = true; let stopping;
+  f.impl.launch = async request => {
+    if (first) {
+      first = false;
+      request.onPane('7');
+      stopping = f.runtime.stop('one');
+      const error = new Error('Resident launch cancelled'); error.residentPaneReleased = true; throw error;
+    }
+    f.launches.push(request);
+    return { termId: '8', conversationId: request.conversationId || OTHER_UUID };
+  };
+  await f.runtime.reconcile({ agents: [{ ...agent(), engine: 'codex' }], error: '' });
+  await stopping;
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await f.runtime.resume('one');
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.launches[0].agent.engine, 'claude');
+  assert.equal(f.launches[0].conversationId, UUID);
+});
+
+test('A78: 異常表示用ペインの作成待ちに同じ内容で保存すると、古い失敗の理由は通知されない', async () => {
+  let release; const gate = new Promise(resolve => { release = resolve; });
+  let called = false;
+  const f = cancelFixture({ retainErrorPane: async () => { called = true; await gate; const error = new Error('late'); error.reason = 'cli-missing'; throw error; } });
+  f.impl.launch = async () => { throw new Error('boom'); };
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await f.runtime.tick(); await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].status, 'error');
+  const pending = f.runtime.tick();
+  await flush();
+  assert.equal(called, true);
+  f.impl.launch = async request => { f.launches.push(request); return { termId: '9', conversationId: UUID }; };
+  const saved = f.runtime.reconcile({ agents: [agent()], error: '' }, { retryId: 'one' });
+  release();
+  await Promise.all([pending, saved]);
+  assert.equal(f.notifications.some(view => view.reason === 'cli-missing'), false);
+  assert.equal(f.runtime.states()[0].status, 'running');
+});

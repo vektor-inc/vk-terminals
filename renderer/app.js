@@ -86,6 +86,11 @@ const { createWideState, planWideRestore, layoutBeforeWide, forgetWidePane } = w
 const ResidentPaneView = window.VKResidentPaneView;
 const ResidentHandoff = window.VKResidentHandoff;
 const residentHandoff = ResidentHandoff.create(); // 表示操作の世代を持ち、終了後の復旧で引き継ぐか決める
+// 利用者が通常ペインのクリック・キー入力・格納一覧からの復帰・新規ペインの操作などを始めたら、表示を選び直したものとして記録する。
+// 個別の入口へ足すと漏れるため、実際の利用者の操作（isTrusted）を文書全体で1か所に集めて受ける。内部の自動フォーカス・並びの復元は対象外。
+for (const type of ['pointerdown', 'keydown']) {
+  document.addEventListener(type, event => { if (event.isTrusted) residentHandoff.noteDisplayChoice(); }, true);
+}
 const { createResidentSidebar } = window.VKResidentSidebar;
 const { resolveQueueIssuesListUrl } = window.VKTaskQueueLink;
 const { isPatternValid } = window.VKSettingsValidation;
@@ -5806,9 +5811,10 @@ function handleResidentAgentState({ id, previous, next }) {
     if (moved) showResidentPane(moved, { focus: false });
     else hideResidentPane({ focus: 'auto' });
   }
-  const termId = residentHandoff.take({ id, next, now: Date.now(), canShow: !paneFocusMode && !internalBrowserWide });
-  const pane = termId != null ? findResidentPaneIdByTermId(termId) : null;
-  if (pane) showResidentPane(pane, { focus: false });
+  // 表示できるペインが実在してから待ちを消費する（古い termId の通知では消費しない）。
+  const candidate = next?.termId != null ? findResidentPaneIdByTermId(next.termId) : null;
+  const termId = residentHandoff.take({ id, next, now: Date.now(), canShow: !!candidate && !paneFocusMode && !internalBrowserWide });
+  if (termId != null && candidate) showResidentPane(candidate, { focus: false });
 }
 
 // 常駐ペインを閉じる（プロセスの終了・停止・削除）。表示中ならしまってから片付ける。

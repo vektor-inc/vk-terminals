@@ -447,3 +447,67 @@ test('表示中の常駐が終了し、何も選ばないまま復旧したら�
     expect(String(shown)).not.toBe(String(old));
   } finally { await closeApp(running); }
 });
+
+// @title 常駐の終了後に通常ペインを選んだら、復旧しても元の常駐を出さない
+// @check 終了から復旧までの間に通常ペインをクリックしたら、復旧しても常駐が表示を奪わない。
+test('表示中の常駐が終了し、通常ペインをクリックしてから復旧しても、元の常駐は表示されない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const normalId = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const old = await killShownResident(win);
+    await expect(win.locator(`.pane[data-id="${normalId}"]`)).toBeVisible();
+    await win.locator(`.pane[data-id="${normalId}"] .xterm`).click();
+    await waitRecovered(win, 'a1', old);
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
+    expect(await shownResidentCount(win)).toBe(0);
+    await expect(win.locator(`.pane[data-id="${normalId}"]`)).toBeVisible();
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐の終了後に格納中の通常ペインを戻したら、復旧しても元の常駐を出さない
+// @check 終了から復旧までの間に格納一覧からペインを戻したら、復旧しても常駐が表示を奪わない。
+test('表示中の常駐が終了し、格納中の通常ペインを戻してから復旧しても、元の常駐は表示されない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const stashedId = await win.evaluate(async () => { const p = await addPane(null, { noClaude: true }); stashPane(p.paneId); return p.paneId; });
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const old = await killShownResident(win);
+    await win.locator(`.stash-item[data-id="${stashedId}"] .btn-stash-restore`).click();
+    await expect(win.locator(`.pane[data-id="${stashedId}"]`)).toBeVisible();
+    await waitRecovered(win, 'a1', old);
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
+    expect(await shownResidentCount(win)).toBe(0);
+    await expect(win.locator(`.pane[data-id="${stashedId}"]`)).toBeVisible();
+  } finally { await closeApp(running); }
+});
+
+// @title 古い termId の通知で復旧待ちを消費しない
+// @check 古い termId の通知のあと、新しいペインができて新しい termId の通知が来たら、最後に表示される。
+test('復旧待ちは、古い termId の通知では消費されず、新しいペインの通知で表示される', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    // 終了を再現する: 表示中のペインを片付けずにしまい、復旧待ちだけを記録する。ペインは実在のまま「新しいペイン」とみなす。
+    const result = await win.evaluate(() => {
+      const paneId = paneFocusMode.selectedId;
+      const real = terminals[paneId].termId;
+      hideResidentPane({ focus: 'none' });
+      residentHandoff.arm('a1', Date.now());
+      handleResidentAgentState({ id: 'a1', previous: { termId: 'gone' }, next: { status: 'starting', termId: 'stale-term' } });
+      const afterStale = paneFocusMode?.resident ? 1 : 0;
+      handleResidentAgentState({ id: 'a1', previous: { termId: 'stale-term' }, next: { status: 'running', termId: real } });
+      return { afterStale, afterNew: paneFocusMode?.resident ? 1 : 0 };
+    });
+    expect(result).toEqual({ afterStale: 0, afterNew: 1 });
+  } finally { await closeApp(running); }
+});

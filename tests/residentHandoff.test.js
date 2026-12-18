@@ -90,10 +90,14 @@ test('エリアの見せ方を選ぶ入口は、すべて表示操作として�
   }
 });
 
+test('利用者の操作は文書全体で1か所に集めて世代を進める', () => {
+  assert.match(appSource, /for \(const type of \['pointerdown', 'keydown'\]\) \{\n  document\.addEventListener\(type, event => \{ if \(event\.isTrusted\) residentHandoff\.noteDisplayChoice\(\)/);
+});
+
 test('終了の記録は、しまう処理の後に行い、復旧待ちは表示がないときだけ引き継ぐ', () => {
   const body = functionBody(appSource, 'closeResidentPane');
   assert.ok(body.indexOf('hideResidentPane(') < body.indexOf('residentHandoff.arm('));
-  assert.match(functionBody(appSource, 'handleResidentAgentState'), /canShow: !paneFocusMode && !internalBrowserWide/);
+  assert.match(functionBody(appSource, 'handleResidentAgentState'), /canShow: !!candidate && !paneFocusMode && !internalBrowserWide/);
 });
 
 test('常駐の定義を読み書きする受け口は、すべて送信元の確認を通す', () => {

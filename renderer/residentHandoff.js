@@ -1,0 +1,47 @@
+// 常駐ペインの表示を、プロセスの終了・復旧にまたがって引き継ぐかどうかの判断（issue #730）。
+// 表示操作（常駐の表示・しまう・通常ペインの単独表示・ブラウザの広い表示とその解除）は
+// すべて noteDisplayChoice() を通し、世代番号を進める。終了を記録した後に世代が進んでいれば、
+// 利用者が次の表示を選んだものとして、復旧しても元の常駐を勝手に表示しない。
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.VKResidentHandoff = api;
+})(typeof window !== 'undefined' ? window : globalThis, function () {
+  const WAIT_MS = 15000;
+  const same = (a, b) => a != null && b != null && String(a) === String(b);
+
+  function create() {
+    let generation = 0;
+    let pending = null; // { agentId, until, generation }
+
+    return {
+      // エリアの見せ方を選ぶ操作が起きたときに呼ぶ。
+      noteDisplayChoice() { generation += 1; },
+      // 利用者の停止以外で、表示中の常駐が終了したときに呼ぶ（しまう処理のあとに呼ぶこと）。
+      arm(agentId, now) { pending = { agentId, until: now + WAIT_MS, generation }; },
+      clear() { pending = null; },
+      // 状態の通知ごとに呼ぶ。引き継いで表示してよいときだけ、表示する termId を返す。
+      take({ id, next, now, canShow }) {
+        if (!pending || pending.agentId !== id) return null;
+        if (!next || next.status === 'stopped' || now > pending.until || pending.generation !== generation) {
+          pending = null;
+          return null;
+        }
+        if (next.termId == null || !canShow) return null;
+        pending = null;
+        return next.termId;
+      },
+    };
+  }
+
+  // 表示中の常駐ペインの持ち主の状態が変わったときの扱い。
+  // hide: 停止・削除で termId が消えた。move: 復旧で別の termId になった（新しいペインへ引き継ぐ）。
+  function followShown({ shownTermId, previous, next }) {
+    if (!same(previous?.termId, shownTermId)) return { action: null };
+    if (!next || next.status === 'stopped') return { action: 'hide' };
+    if (next.termId != null && !same(next.termId, shownTermId)) return { action: 'move', termId: next.termId };
+    return { action: null };
+  }
+
+  return { create, followShown, WAIT_MS };
+});

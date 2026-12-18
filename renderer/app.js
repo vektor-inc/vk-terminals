@@ -84,6 +84,8 @@ const { getPaneIdBadgeLabel } = window.VKPaneIdBadge;
 const { panesToStash, panesToRestore, shouldOpenSidebarForPane, orderBeforeFocusMode } = window.VKPaneFocusMode;
 const { createWideState, planWideRestore, layoutBeforeWide, forgetWidePane } = window.VKInternalBrowserWideMode;
 const ResidentPaneView = window.VKResidentPaneView;
+const ResidentHandoff = window.VKResidentHandoff;
+const residentHandoff = ResidentHandoff.create(); // 表示操作の世代を持ち、終了後の復旧で引き継ぐか決める
 const { createResidentSidebar } = window.VKResidentSidebar;
 const { resolveQueueIssuesListUrl } = window.VKTaskQueueLink;
 const { isPatternValid } = window.VKSettingsValidation;
@@ -482,6 +484,7 @@ function syncInternalBrowserWideToggle(wide) {
 // グリッドのペインを全部格納し、ブラウザをメインエリアの全幅で表示する（issue #613）。
 function enterInternalBrowserWide() {
   if (internalBrowserWide || !internalBrowserOpen || !tree) return;
+  residentHandoff.noteDisplayChoice();
   // 常駐の表示中は、先に常駐をしまって元の並びへ戻してから入る。
   if (paneFocusMode?.resident) hideResidentPane({ focus: 'none' });
   // ペインの広く表示が使われていれば、先に解除して格納前の並びへ戻す。
@@ -503,6 +506,7 @@ function enterInternalBrowserWide() {
 function exitInternalBrowserWide({ focusPaneId = null } = {}) {
   const wide = internalBrowserWide;
   if (!wide) return;
+  residentHandoff.noteDisplayChoice();
   const { restoreIds, sizing } = planWideRestore(wide, tree?.stashOrder || [], terminals);
   // 先に状態を消し、unstashPane から解除処理へ再び入らないようにする。
   internalBrowserWide = null;
@@ -5567,6 +5571,7 @@ function movePane(paneId, dir) {
 
 // 切替開始時の対象だけを記録し、既存の格納ペインには触れない。
 function togglePaneFocusMode(paneId) {
+  residentHandoff.noteDisplayChoice();
   // 常駐の表示は専用の「しまう」で解除する。通常ペインの単独表示とは混ぜない。
   if (paneFocusMode?.resident) {
     hideResidentPane({ focus: 'auto' });
@@ -5727,6 +5732,7 @@ function releaseNormalPaneFocusMode() {
 function showResidentPane(paneId, { focus = true } = {}) {
   flushPendingLayoutUpdate();
   if (!tree || !terminals[paneId]?.resident) return;
+  residentHandoff.noteDisplayChoice();
   if (isResidentShown(paneId)) {
     if (focus) focusPane(paneId);
     return;
@@ -5766,6 +5772,7 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   flushPendingLayoutUpdate();
   const view = paneFocusMode;
   if (!view?.resident || !tree) return;
+  residentHandoff.noteDisplayChoice();
   const shownTermId = terminals[view.selectedId]?.termId;
   const agentId = residentSidebar?.agentIdForTermId(shownTermId) || null;
   const restoreIds = ResidentPaneView.panesToRestore(view.stashedIds, tree.stashOrder || [], terminals);
@@ -5787,25 +5794,21 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
 }
 
 // 停止・削除で termId が消えたものはしまい、復旧で別の termId になったものは新しいペインへ引き継ぐ。
-let residentHandoff = null; // { agentId, until }
+// 終了後の引き継ぎは、利用者が次の表示を選んでいない（表示操作の世代が同じ）ときだけ行う。
 function handleResidentAgentState({ id, previous, next }) {
   const view = paneFocusMode;
   const shownTermId = view?.resident ? terminals[view.selectedId]?.termId : null;
-  const ownsShown = shownTermId != null && previous?.termId != null && String(previous.termId) === String(shownTermId);
-  if (ownsShown) {
-    if (!next || next.status === 'stopped') {
-      hideResidentPane({ focus: 'none' });
-    } else if (next.termId != null && String(next.termId) !== String(shownTermId)) {
-      const moved = findResidentPaneIdByTermId(next.termId);
-      if (moved) showResidentPane(moved, { focus: false });
-      else hideResidentPane({ focus: 'auto' });
-    }
+  const follow = ResidentHandoff.followShown({ shownTermId, previous, next });
+  if (follow.action === 'hide') {
+    hideResidentPane({ focus: 'none' });
+  } else if (follow.action === 'move') {
+    const moved = findResidentPaneIdByTermId(follow.termId);
+    if (moved) showResidentPane(moved, { focus: false });
+    else hideResidentPane({ focus: 'auto' });
   }
-  if (residentHandoff?.agentId === id) {
-    const pane = next?.termId != null ? findResidentPaneIdByTermId(next.termId) : null;
-    if (!next || next.status === 'stopped' || Date.now() > residentHandoff.until) residentHandoff = null;
-    else if (pane && !paneFocusMode) { residentHandoff = null; showResidentPane(pane, { focus: false }); }
-  }
+  const termId = residentHandoff.take({ id, next, now: Date.now(), canShow: !paneFocusMode && !internalBrowserWide });
+  const pane = termId != null ? findResidentPaneIdByTermId(termId) : null;
+  if (pane) showResidentPane(pane, { focus: false });
 }
 
 // 常駐ペインを閉じる（プロセスの終了・停止・削除）。表示中ならしまってから片付ける。
@@ -5815,8 +5818,8 @@ function closeResidentPane(paneId) {
   if (isResidentShown(paneId)) {
     const operating = agentId && residentSidebar.isOperating(agentId);
     // 利用者の停止操作ではない終了は、復旧で新しいペインになったときに引き継げるよう覚えておく。
-    if (!operating && agentId) residentHandoff = { agentId, until: Date.now() + 15000 };
     hideResidentPane({ focus: operating ? 'none' : 'auto' });
+    if (!operating && agentId) residentHandoff.arm(agentId, Date.now());
   }
   disposePaneTerminal(paneId);
   if (focusedPaneId === paneId) focusedPaneId = tree?.order?.length ? tree.order[tree.order.length - 1] : null;

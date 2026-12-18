@@ -494,13 +494,22 @@ let nextClosePaneRequestId = 1;
 // ─── Terminal state & HTTP API ───────────────────────────────────────────────
 const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
 const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR);
-ipcMain.handle('resident-agents:read', () => residentAgents.read());
-ipcMain.handle('resident-agents:save', (_event, value) => {
+// 送信元の確認を満たさない呼び出しは、保存先に触れずに拒否する。
+function assertResidentDefinitionSender(event) {
+  if (!isInternalBrowserSender(event)) throw new Error('Invalid resident IPC sender');
+}
+ipcMain.handle('resident-agents:read', event => {
+  assertResidentDefinitionSender(event);
+  return residentAgents.read();
+});
+ipcMain.handle('resident-agents:save', (event, value) => {
+  assertResidentDefinitionSender(event);
   const result = residentAgents.save(value);
   if (result.ok) { reconcileResidents(); notifyResidentDefinitionsChanged(); }
   return result;
 });
-ipcMain.handle('resident-agents:remove', (_event, id) => {
+ipcMain.handle('resident-agents:remove', (event, id) => {
+  assertResidentDefinitionSender(event);
   const result = residentAgents.remove(id);
   if (result.ok) { reconcileResidents(); notifyResidentDefinitionsChanged(); }
   return result;
@@ -510,7 +519,7 @@ function notifyResidentDefinitionsChanged() {
   if (win && !win.isDestroyed()) win.webContents.send('resident-agents:definitions-changed');
 }
 ipcMain.handle('resident-agents:availability', event => {
-  if (event.sender !== win?.webContents) throw new Error('Invalid resident IPC sender');
+  assertResidentDefinitionSender(event);
   return require('./utils/residentAvailability').residentAvailability({
     platform: process.platform, plain: globalPlainMode, setupShell: SETUP_SHELL,
   });

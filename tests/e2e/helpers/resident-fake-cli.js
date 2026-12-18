@@ -5,6 +5,7 @@ const path = require('node:path');
 // 偽 CLI は、起動の記録（launches.jsonl）を残し、入力に応じて画面を描く。
 //   - 'work' を受け取ると、約 6 秒のあいだ出力を続ける（処理中の状態を作る）
 //   - 'draft' を受け取ると、入力枠に書きかけを残す
+//   - 'kill-shell' を受け取ると、親のシェルを終了させる（常駐ペインの終了と復旧を作る）
 // 入力待ちは偽の画面ではなく、POST /api/set-status の外部権威フラグで作る。
 const SOURCE = `#!${process.execPath}
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
@@ -26,6 +27,7 @@ draw();
 process.stdin.on('data',data=>{
   const text = data.toString();
   if (data.includes(3)) process.exit(0);
+  if (text.includes('kill-shell')) { const parent = Number(require('child_process').execFileSync('ps', ['-p', String(process.ppid), '-o', 'ppid='], { encoding: 'utf8' }).trim()); process.kill(parent, 'SIGKILL'); }
   if (text.includes('draft')) { typed = 'draft'; draw(typed); }
   if (text.includes('clear')) { typed = ''; draw(); }
   if (text.includes('work')) { let n = 0; const timer = setInterval(() => { process.stdout.write('\\r\\nworking ' + (++n)); if (n >= 30) clearInterval(timer); }, 200); }

@@ -329,3 +329,121 @@ test('表示中にアプリを再起動しても、常駐ペインはしまわ�
     fs.rmSync(holderDir, { recursive: true, force: true });
   }
 });
+
+const wideButton = win => win.locator('.internal-browser-toolbar [data-action="wide"]');
+const residentTermId = win => win.evaluate(() => Object.values(terminals).find(t => t.resident && t.termId)?.termId ?? null);
+const shownResidentCount = win => win.evaluate(() => (paneFocusMode?.resident ? 1 : 0));
+const isWide = win => win.locator('#root').evaluate(root => root.classList.contains('internal-browser-wide'));
+
+async function openBrowser(win) {
+  await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+  await win.locator('#internal-browser-toggle').click();
+  await expect(win.locator('#root')).toHaveClass(/\binternal-browser-open\b/);
+}
+
+// @title アプリ内ブラウザの広い表示と常駐の全面表示の行き来
+// @check 広い表示中にカードを押すと常駐が出て、常駐の表示中に広い表示を押すと切り替わり、戻すと通常ペインが元の並びへ戻る。
+test('アプリ内ブラウザの広い表示と常駐の全面表示を行き来しても、通常ペインが元の並びへ戻る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await win.evaluate(async () => { await addPane(null, { noClaude: true }); await addPane(null, { noClaude: true }); });
+    const before = await win.evaluate(() => tree.order.slice());
+    expect(before.length).toBeGreaterThan(1);
+    await openBrowser(win);
+
+    // 広い表示中にカードを押す。広い表示は解け、常駐がエリアいっぱいに出る。
+    await wideButton(win).click();
+    await expect(win.locator('#root')).toHaveClass(/\binternal-browser-wide\b/);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('#root')).not.toHaveClass(/\binternal-browser-wide\b/);
+    await expect(win.locator('.pane')).toHaveCount(1);
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    expect(await shownResidentCount(win)).toBe(1);
+
+    // 常駐の表示中に広い表示を押す。常駐はしまわれ、広い表示になる。
+    await wideButton(win).click();
+    await expect(win.locator('#root')).toHaveClass(/\binternal-browser-wide\b/);
+    await expect(win.locator('.pane')).toHaveCount(0);
+    expect(await shownResidentCount(win)).toBe(0);
+
+    // 広い表示を戻すと、通常ペインは元の並びで戻る。
+    await wideButton(win).click();
+    await expect(win.locator('#root')).not.toHaveClass(/\binternal-browser-wide\b/);
+    await expect(win.locator('.pane')).toHaveCount(before.length);
+    expect(await win.evaluate(() => tree.order.slice())).toEqual(before);
+  } finally { await closeApp(running); }
+});
+
+// 表示中の常駐の CLI を、親のシェルごと終了させる。連続3回の終了は異常になるため、1つのテストで1回だけ使う。
+async function killShownResident(win) {
+  const termId = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
+  await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), termId);
+  // 表示中のペインが片付くまで待つ（復旧の新しいペインはこの後に現れる）。
+  await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+  return termId;
+}
+async function waitRecovered(win, agentId, oldTermId) {
+  await expect.poll(async () => (await states(win)).find(s => s.id === agentId)?.termId, { timeout: 40000 }).not.toBe(oldTermId);
+  await expect.poll(async () => (await states(win)).find(s => s.id === agentId)?.status, { timeout: 40000 }).toBe('running');
+}
+
+// @title 常駐の終了後にブラウザを広く表示したら、復旧しても広い表示のまま
+// @check 終了から復旧までの間にブラウザを広く表示すると、復旧しても元の常駐は表示されず、広い表示も解除されない。
+test('表示中の常駐が終了し、復旧までにブラウザを広く表示したら、復旧しても広い表示のまま', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await openBrowser(win);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const old = await killShownResident(win);
+    await wideButton(win).click();
+    await expect.poll(() => isWide(win)).toBe(true);
+    await waitRecovered(win, 'a1', old);
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
+    expect(await isWide(win)).toBe(true);
+    expect(await shownResidentCount(win)).toBe(0);
+    await expect(win.locator('.pane')).toHaveCount(0);
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐の終了後に別カードを表示してしまったら、復旧しても元の常駐を出さない
+// @check 終了 → 別カードを表示 → しまう → 復旧の順でも、元の常駐は勝手に表示されない。
+test('表示中の常駐が終了し、別カードを表示してしまってから復旧しても、元の常駐は表示されない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha'), residentDefinition('b2', 'Beta')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 2);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const old = await killShownResident(win);
+    await card(win, 'b2').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Beta');
+    await win.getByRole('button', { name: 'Betaをしまう' }).click();
+    await expect.poll(() => shownResidentCount(win)).toBe(0);
+    await waitRecovered(win, 'a1', old);
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
+    expect(await shownResidentCount(win)).toBe(0);
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐の終了後に何も選ばなければ、復旧した新しいペインへ表示を引き継ぐ
+// @check 復旧で termId が変わっても、表示は新しいペインへ引き継がれる。
+test('表示中の常駐が終了し、何も選ばないまま復旧したら、新しいペインへ表示が引き継がれる', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const old = await killShownResident(win);
+    await waitRecovered(win, 'a1', old);
+    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(1);
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const shown = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
+    expect(String(shown)).not.toBe(String(old));
+  } finally { await closeApp(running); }
+});

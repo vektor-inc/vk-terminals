@@ -10319,6 +10319,7 @@ VKIpc.on('terminal:engine-changed', (termId, engine) => {
   const t = terminals[paneId];
   if (!t || typeof engine !== 'string') return;
   t.engine = engine;
+  schedulePaneLayoutSave(); // 変わったエンジンを保持役の保存へ残す（起動し直したあとの復元で、同じエンジンとして扱う）。
   // 同じペインでエージェントが起動し直したので、入力前に保持した画面は返さない（issue #623）。
   updateLinesBeforeInput(t, { restarted: true });
 });

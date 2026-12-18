@@ -170,14 +170,14 @@ for (const engine of ['claude', 'codex']) {
       expect(launches(home)[1].id).toBe(launches(home)[0].id);
       const before = (await states(running.win))[0];
       if (process.platform === 'darwin') {
-        await expect.poll(() => running.win.evaluate(id => Object.values(terminals).find(t => t.termId === id)?.lock?.close, before.termId)).toBe(false);
+        await expect.poll(() => running.win.evaluate(id => { const t = Object.values(terminals).find(t => t.termId === id); return !!t && t.resident === true && t.lock === null && isCloseLocked(t); }, before.termId)).toBe(true);
         await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
         await expect.poll(() => running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(0);
         const [win] = await Promise.all([running.app.waitForEvent('window'), running.app.evaluate(({ app }) => { app.emit('activate'); })]);
         running.win = win;
         await win.waitForSelector('#sidebar', { state: 'attached' });
         await expect.poll(async () => (await states(win))[0]?.termId).toBe(before.termId);
-        await expect.poll(() => win.evaluate(id => Object.values(terminals).find(t => t.termId === id)?.lock?.close, before.termId)).toBe(false);
+        await expect.poll(() => win.evaluate(id => { const t = Object.values(terminals).find(t => t.termId === id); return !!t && t.resident === true && t.lock === null && isCloseLocked(t); }, before.termId)).toBe(true);
         expect(launches(home).length).toBe(2);
       }
       await ipc(running.win, 'remove', 'resident-one');

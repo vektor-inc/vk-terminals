@@ -135,7 +135,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       entry.record.conversationId = before.conversationId;
       reverted = true;
     };
-    if (entry.record.engine !== agent.engine) entry.record.conversationId = null;
+    // エンジンを切り替える起動の間（旧 CLI が動いている準備中を含む）、記録は新しいエンジンと空の会話 ID のまま保つ。
+    // 旧トークンで届く旧 CLI の会話 ID は記録へ書かず、戻す先（before）だけに反映する（rememberConversation）。保存される記録で、新しいエンジンと旧エンジンの会話 ID が組み合わさらない。
+    if (entry.record.engine !== agent.engine) { entry.record.conversationId = null; entry.engineChange = before; }
     entry.record.engine = agent.engine;
     const token = randomUUID();
     const previousConversation = entry.record.conversationId;
@@ -183,6 +185,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (error.residentCliStopped === true && entry.record.termId && entry.desired && !entry.record.stopped && !closed) entry.needsRestart = true;
       if (current(entry, revision)) failed(entry, error.reason, agent.engine); // 取り消しではない失敗は、1回と数える。
     } finally {
+      entry.engineChange = null;
       restoreEngine(); // 失敗以外の戻り（取り消し・回収）も、ここで戻す。
       if (reverted) publishSafe(entry);
     }
@@ -491,6 +494,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     rememberConversation(id, token, conversationId) {
       const entry = entries.get(id);
       if (!entry || !entry.desired || entry.token !== token || !isValidConversationId(conversationId)) return false;
+      if (entry.engineChange && entry.engineChange.token === token) { entry.engineChange.conversationId = conversationId; return true; } // 旧 CLI の会話 ID: 取り消したとき戻す先だけに反映する。
       entry.record.conversationId = conversationId;
       publishSafe(entry);
       return true;

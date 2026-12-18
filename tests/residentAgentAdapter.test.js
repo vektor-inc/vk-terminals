@@ -85,20 +85,22 @@ test('A5/A6: 所有権の移行前の失敗では旧ペインを解放せず、�
   const files = createResidentFiles(directory); files.writeInstructions('one', '');
   const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
   atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine: 'codex', cwd: directory }));
-  let stopped = 0;
+  let stopped = 0; let candidate;
+  const candidatePath = path.join(directory, 'resident-agents', `${agentKey('one')}-${OTHER}.launch`);
   const adapter = createResidentAdapter({ dataDirectory: directory, files,
     listPtys: () => [['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN }]],
     getPty: () => ({ cwd: directory }), getStartupDir: () => '/does/not/exist',
     restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath,
-    stopPane: async () => { stopped++; }, restart: async () => { throw new Error('staging failed'); } });
+    stopPane: async () => { stopped++; },
+    restart: async () => { candidate = JSON.parse(fs.readFileSync(candidatePath)); throw new Error('staging failed'); } }); // 失敗の時点の候補の起動票を控える
   await adapter.restore({ id: 'one' });
   await assert.rejects(adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex', model: '' }, agents: [],
     conversationId: null, token: OTHER, termId: '9', isCurrent: () => true }), error => !error.residentPaneReleased && !error.residentStopFailed); // 旧ペインには触れず、終了も試みていない
   assert.equal(stopped, 0);
   assert.equal(adapter.owns('9'), true);
-  const config = JSON.parse(fs.readFileSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${OTHER}.launch`)));
-  assert.equal(config.cwd, fs.realpathSync(directory));
+  assert.equal(candidate.cwd, fs.realpathSync(directory)); // 失敗の時点の候補には、実際の開始フォルダが入っていた
+  assert.equal(fs.existsSync(candidatePath), false); // 取り消された候補は残さない（A84。以前は残ることを前提にしていた）
   await adapter.stop({ termId: '9', token: TOKEN });
   assert.equal(stopped, 1);
 });
@@ -299,5 +301,30 @@ for (const [label, restart, marked] of [
     const outcome = await adapter.launch({ ...request, token: OTHER, termId: '9' }).then(value => ({ value }), error => ({ error }));
     if (label.includes('deferred')) { assert.deepEqual(outcome.value, { cancelled: true }); return; }
     assert.equal(outcome.error.residentCliStopped === true, marked);
+  });
+}
+
+// A84: 候補の起動票は、採用した場合と、後続の片付けが参照している場合を除いて、取り消し・早期の戻り・ペインの作成の失敗・起動の失敗のどれでも消える。
+for (const [label, setup, expectKept] of [
+  ['書いた直後に isCurrent が偽で戻る', { isCurrent: () => false }, false],
+  ['ペインの作成の失敗', { createPane: async () => ({ error: 'no pane' }) }, false],
+  ['新しいペインの起動の失敗（終了できた）', { restart: async () => { throw new Error('fail'); } }, false],
+  ['新しいペインの起動の失敗で、終了にも失敗（持ち主が候補のまま。調停が回収するため参照中）', { restart: async () => { throw new Error('fail'); }, stopPane: async () => { throw new Error('cannot stop'); } }, true],
+  ['採用（起動に成功）', { restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => { configure({}); afterStop(); return true; } }, true],
+]) {
+  test(`A84: 候補の起動票 (${label})`, async t => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-candidate-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const files = createResidentFiles(directory); files.writeInstructions('one', '');
+    const adapter = createResidentAdapter({ dataDirectory: directory, files, getPty: () => ({}), getStartupDir: () => directory,
+      createPane: setup.createPane || (async () => ({ termId: '9' })), send() {}, shell: () => '/bin/zsh', executable: process.execPath,
+      stopPane: setup.stopPane || (async () => {}), restart: setup.restart || (async () => true) });
+    const warn = console.warn; console.warn = () => {};
+    try {
+      await adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex', model: '' }, agents: [],
+        conversationId: null, token: TOKEN, isCurrent: setup.isCurrent || (() => true), onPane() {}, canRestart: () => true }).catch(() => {});
+    } finally { console.warn = warn; }
+    const exists = fs.existsSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`));
+    assert.equal(exists, expectKept);
   });
 }

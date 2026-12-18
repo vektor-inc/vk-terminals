@@ -505,6 +505,61 @@ test('停止の応答が失敗でも、待つ間に停止が完了していた�
   } finally { await closeApp(running); }
 });
 
+// 停止の要求が失敗したあと、実ランタイムが送る通知の順（停止の印 stopped: true は、失敗しても完了まで付いたまま）に合わせた読み上げ待ちの確認。
+async function failStop(win) {
+  await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9' }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+  await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }); });
+  await win.locator('#fake-sidebar-root .resident-card-toggle').click();
+  await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', stopped: true, termId: 't9' })); // 停止の要求の保存の通知
+  await win.evaluate(() => window.__fake.calls.reject['resident-agents:stop'](new Error('stop failed')));
+  await expect(win.locator('#fake-sidebar-root .resident-card')).toContainText('停止できませんでした');
+}
+const stoppedCount = win => win.evaluate(() => window.__fake.sentences().filter(text => text === 'Fakeを停止しました').length);
+const apply = (win, state) => win.evaluate(state => window.__fake.mount.applyChanged({ id: 'f1', ...state }), state);
+
+// @title 停止の失敗のあと、自動のやり直しも失敗して異常になっても、成功したら一度だけ読み上げる
+// @check 停止の失敗 → 動作中のままの通知 → 異常（失敗の表示は消える）→ 停止中・ペイン無し、の順で、「停止しました」が1回だけ読み上げられる。
+test('停止の失敗のあと、自動のやり直しが失敗して異常になり失敗の表示が消えても、成功したら一度だけ「停止しました」と読み上げる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await failStop(win);
+    await apply(win, { status: 'running', stopped: true, termId: 't9' });
+    await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'launch-failed' });
+    await expect(win.locator('#fake-sidebar-root .resident-card')).not.toContainText('停止できませんでした');
+    expect(await stoppedCount(win)).toBe(0);
+    await apply(win, { status: 'stopped', stopped: true, termId: null });
+    await apply(win, { status: 'stopped', stopped: true, termId: null });
+    await win.evaluate(() => window.__fake.mount.announce('MARK-A'));
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-A'))).toBe(true);
+    expect(await stoppedCount(win)).toBe(1);
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の失敗のあと再開した・削除されたときは、あとで停止しても読み上げない
+// @check 停止の失敗のあと、再開の印（stopped: false）が届く・定義が削除されると、そのあとの停止中・ペイン無しの通知では読み上げない。
+test('停止の失敗のあとに再開された・削除されたときは、読み上げ待ちを外し、あとの停止の完了を読み上げない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await failStop(win);
+    await apply(win, { status: 'starting', stopped: false, termId: 't9' }); // 再開された
+    await apply(win, { status: 'stopped', stopped: true, termId: null });
+    await win.evaluate(() => window.__fake.mount.announce('MARK-B'));
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-B'))).toBe(true);
+    expect(await stoppedCount(win)).toBe(0);
+  } finally { await closeApp(running); }
+  const second = await launch([]);
+  try {
+    await failStop(second.win);
+    await apply(second.win, { status: 'error', stopped: true, termId: 't9', deleted: true }); // 定義の削除の通知
+    await apply(second.win, { status: 'stopped', stopped: true, termId: null });
+    await second.win.evaluate(() => window.__fake.mount.announce('MARK-C'));
+    await expect.poll(() => second.win.evaluate(() => window.__fake.sentences().includes('MARK-C'))).toBe(true);
+    expect(await stoppedCount(second.win)).toBe(0);
+  } finally { await closeApp(second); }
+});
+
 // @title 表示中の停止の応答待ちに別の場所へ移っても、フォーカスを奪われない
 // @check 別のサイドバーボタンへ移る・空白をクリックして選択を外すと、停止の再描画のあとも移った先のまま。待たずにいれば「再開」に残る。
 test('表示中の常駐の停止を待つ間に別のサイドバーボタンへ移っても、停止の再描画でフォーカスを失わない', async () => {

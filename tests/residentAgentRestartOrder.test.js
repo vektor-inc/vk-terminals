@@ -28,7 +28,7 @@ function world(t, shared = null) {
   t.after(() => { if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfigDir; });
   const panes = shared?.panes || new Map();
   const state = { gen: 1, cli: false, signals: [], written: [], tokenSets: [], marks: 0, screens: 0, restarts: 0,
-    hook: null, afterStopHook: null, failAfterStop: null, cancelAfterStop: false, onRestart: null, screenGate: null };
+    hook: null, notes: [], failStops: 0, afterStopHook: null, failAfterStop: null, cancelAfterStop: false, onRestart: null, screenGate: null };
   const files = createResidentFiles(directory);
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
   // 本体の startResidents の restart と同じ順序。確認が通ったときだけ画面の識別値を更新する。
@@ -67,9 +67,9 @@ function world(t, shared = null) {
         setResidentToken(value) { state.tokenSets.push(value); this.residentToken = value; } });
       return { termId: '5' };
     },
-    getStartupDir: () => directory, restart, stopPane: async id => { panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
+    getStartupDir: () => directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => new Map() });
-  const runtime = createResidentRuntime({ files, ...adapter, notify() {},
+  const runtime = createResidentRuntime({ files, ...adapter, notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true }),
     screen: async () => { state.screens++; await state.screenGate?.promise; return idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
   adapter.setRuntime(runtime);
@@ -136,6 +136,7 @@ test('終了の直前に改訂が変わったら、シグナルを1つも送ら�
   assert.equal(w.state.tokenSets.length, tokenSets);
   assert.equal(w.state.written.length, 1);
   assertOriginal(w, original);
+  assert.equal(w.launchFiles().length, 1); // 改訂の変更による取り消しでも、候補の起動票は残らない（A84）
   assert.equal(w.view().failures, 0);
   assert.notEqual(w.view().status, 'error');
   w.state.screenGate.open();
@@ -226,4 +227,63 @@ test('ペインの解放が確定したら、番号・ランタイムの token�
   assert.ok(!view.ownerToken);
   assert.equal('ownerToken' in w.files.read('one'), false); // 保存された記録にも残らない（null で保存すると、記録の検証で読めなくなる）
   assert.equal(w.runtime.rememberConversation('one', original.token, original.conversationId), false); // ランタイムの token も消えている
+});
+
+test('A87: エンジンの切り替えの準備中に旧 CLI の会話 ID が届き、その起動が取り消されたら、届いた会話 ID が戻る先になり、次の起動へ渡る', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  const arrived = '33333333-3333-4333-8333-333333333333';
+  w.seedConversation(arrived);
+  let second; let during;
+  w.state.onRestart = () => {
+    if (w.state.restarts !== 2) return;
+    assert.equal(w.runtime.rememberConversation('one', original.token, arrived), true); // 旧トークンで受理される
+    during = { engine: w.view().engine, conversationId: w.view().conversationId, saved: w.files.read('one') };
+    second = w.runtime.reconcile({ agents: [agent('さらに変更')], error: '' }); // 改訂が変わり、この起動は取り消される
+  };
+  await w.runtime.reconcile({ agents: [agent('変更', 'codex')], error: '' });
+  // 準備中の記録は、新しいエンジンと空の会話 ID のまま（新しいエンジンと旧エンジンの会話 ID が組み合わさって保存されない）。
+  assert.equal(during.engine, 'codex');
+  assert.equal(during.conversationId, null);
+  assert.notEqual(during.saved.conversationId, arrived);
+  await second;
+  const view = w.view();
+  assert.equal(view.engine, 'claude');
+  assert.equal(view.conversationId, arrived);
+  assert.equal(w.state.written.length, 2);
+  const fresh = w.launchFiles().find(name => name.endsWith(`-${view.ownerToken}.launch`));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(w.directory, 'resident-agents', fresh), 'utf8')).conversationId, arrived);
+});
+
+test('A87: 新しいトークンで届いた会話 ID は、取り消しのときに捨てる。エンジンを変えない起動では、届いた ID が残る', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  const other = '44444444-4444-4444-8444-444444444444';
+  // エンジンを変えない起動: 準備中に旧トークンで届いた ID は記録へ書かれ、取り消しても残る。
+  w.state.onRestart = () => {
+    if (w.state.restarts !== 2) return;
+    w.runtime.rememberConversation('one', original.token, other);
+    w.state.hook = () => { w.state.gen++; };
+  };
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.equal(w.view().conversationId, other);
+});
+
+test('停止の要求が失敗し、自動のやり直しが失敗（異常）してから成功する間、通知の記録の停止の印は付いたまま。完了は停止中・ペイン無しで届く', async t => {
+  const w = world(t);
+  await boot(w);
+  w.state.notes.length = 0;
+  w.state.failStops = 2;
+  await assert.rejects(w.runtime.stop('one'), /cannot stop/);
+  await w.runtime.tick(); // 自動のやり直しの失敗 → 異常
+  assert.equal(w.view().status, 'error');
+  await w.runtime.tick(); // 成功
+  assert.ok(w.state.notes.length >= 2);
+  assert.ok(w.state.notes.some(note => note.status === 'error'));
+  assert.ok(w.state.notes.every(note => note.stopped === true), '停止の要求のあとの通知は、停止の印が付いたまま');
+  const done = note => note.status === 'stopped' && !note.termId;
+  const first = w.state.notes.findIndex(done);
+  assert.ok(first > 1); // 動作中のまま（停止の印だけ）→ 異常 → 完了の順
+  assert.deepEqual(w.state.notes.slice(0, first).map(note => note.status), ['running', 'error']);
+  assert.ok(w.state.notes.slice(first).every(done), '完了のあとに完了でない通知は来ない');
 });

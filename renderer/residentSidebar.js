@@ -164,6 +164,11 @@
       cards: new Map(), structure: '', loadToken: 0, editorOpener: null,
       // 再開を受け付けたが、まだペインが動いていないカード。動き出してから「再開しました」を読み上げる。
       pendingResume: new Set(),
+      // 停止の要求が失敗したカード。停止が完了した通知（isStopCompleted）が届いたら一度だけ「停止しました」を読み上げる。
+      // 失敗の表示（failures）とは分けて持つ（自動のやり直しが error になって表示が消えても、そのあとの成功を読み上げられるように）。
+      // 外す条件: 定義の削除、次の操作（停止・再開）の開始、停止へ向かわなくなった通知（記録の stopped が false）。
+      // 停止の要求は先に stopped: true で保存され、失敗しても（status が running のまま・error になっても）true のまま届くため、status では外さない。
+      pendingStop: new Set(),
     };
 
     const section = document.createElement('section');
@@ -445,6 +450,7 @@
       view.operations.set(id, action);
       view.failures.delete(id);
       view.pendingResume.delete(id);
+      view.pendingStop.delete(id);
       // 動いていない状態からの再開だけを「再開しました」の読み上げ待ちにする（すでに動いているなら何も起きない）。
       const waitsForStart = action === 'resume' && ['stopped', 'error'].includes(model.state?.status);
       updateCard(entry, modelOf(agent));
@@ -476,6 +482,7 @@
           announce(`${agent.name}を停止しました`);
         } else {
           const text = action === 'stop' ? TEXT.stopFailed : TEXT.resumeFailed;
+          if (action === 'stop') view.pendingStop.add(id);
           view.failures.set(id, text);
           view.pendingResume.delete(id);
           announce(text);
@@ -506,11 +513,12 @@
       else view.states.set(state.id, state);
       // 状態が変わったら前の失敗表示は消す。停止に失敗したあと、周期の確認で停止が完了した（状態の値は前後とも stopped のまま、ペインだけ無くなる）ときも消す。
       const stopCompleted = state.deleted !== true && !isStopCompleted(previous) && isStopCompleted(state);
-      if (previous?.status !== state.status || stopCompleted) {
-        const stopFailureShown = view.failures.get(state.id) === TEXT.stopFailed;
-        view.failures.delete(state.id);
+      if (previous?.status !== state.status || stopCompleted) view.failures.delete(state.id);
+      // 停止の読み上げ待ち: 削除・停止へ向かわなくなった（再開された）なら外し、停止が完了したら一度だけ読み上げて外す。
+      if (view.pendingStop.has(state.id)) {
         const agent = view.definitions.find(item => item.id === state.id);
-        if (stopCompleted && stopFailureShown && agent) announce(`${agent.name}を停止しました`);
+        if (state.deleted === true || state.stopped === false || !agent) view.pendingStop.delete(state.id);
+        else if (isStopCompleted(state)) { view.pendingStop.delete(state.id); announce(`${agent.name}を停止しました`); }
       }
       onAgentState({ id: state.id, previous, next: state.deleted === true ? null : state });
       settleResumeAnnouncements();
@@ -519,6 +527,7 @@
     // 再開を待つカードを、状態に合わせて続行・読み上げ・終了する。起動中は待ち、CLI の生存を確かめて（liveConfirmed）
     // ペインも動いたら一度だけ読み上げる。止まった・異常・削除なら読み上げずに終える。
     function settleResumeAnnouncements() {
+      for (const id of [...view.pendingStop]) if (!view.definitions.some(item => item.id === id)) view.pendingStop.delete(id); // 定義が無くなった（読み直しで消えた）待ちは外す。
       for (const id of [...view.pendingResume]) {
         const state = view.states.get(id);
         const agent = view.definitions.find(item => item.id === id);

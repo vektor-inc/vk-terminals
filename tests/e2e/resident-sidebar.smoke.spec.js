@@ -302,19 +302,20 @@ async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 
           if (channel === 'resident-agents:read') return calls.readFails ? Promise.reject(new Error('read failed')) : Promise.resolve(calls.readError ? { agents: [], error: calls.readError } : { agents: calls.agents });
           if (channel === 'resident-agents:availability') return Promise.resolve({ supported: true, reason: null });
           if (channel === 'resident-agents:states') return calls.statesFail ? Promise.reject(new Error('states failed')) : Promise.resolve(calls.states || [calls.status]);
+          (calls.invoked ||= []).push(channel);
           return new Promise((resolve, reject) => { calls.resolve[channel] = value => resolve(value); calls.reject[channel] = value => reject(value); });
         },
       },
       getPane: termId => (calls.paneReady && termId === 't9' ? pane : null),
       getShownPaneId: () => null, showPane: () => {}, focusPane: () => {}, hideShownPane: () => {},
-      confirmStop: message => { calls.confirmations.push(message); return calls.confirmGate ? calls.confirmGate.then(() => true) : Promise.resolve(calls.confirmResult !== false); }, openEditor: () => {},
+      confirmStop: message => { calls.confirmations.push(message); if (calls.confirmQueue?.length) return Promise.resolve(calls.confirmQueue.shift()); return calls.confirmGate ? calls.confirmGate.then(() => true) : Promise.resolve(calls.confirmResult !== false); }, openEditor: () => {},
       createHeader: (section, { body }) => ({ header: document.createElement('div') }),
       backgroundReason: '',
     });
     root.append(mount.section);
     const log = [];
-    new MutationObserver(() => { if (mount.section.querySelector('.resident-agents-live').textContent) log.push(mount.section.querySelector('.resident-agents-live').textContent); })
-      .observe(mount.section.querySelector('.resident-agents-live'), { childList: true, characterData: true, subtree: true });
+    new MutationObserver(() => { if (document.getElementById('resident-agents-live').textContent) log.push(document.getElementById('resident-agents-live').textContent); })
+      .observe(document.getElementById('resident-agents-live'), { childList: true, characterData: true, subtree: true });
     window.__fake = { mount, calls, log, pane, sentences: () => log.flatMap(text => text.split('。')).filter(Boolean) };
   }, { state, pane, agents });
   await win.evaluate(() => window.__fake.mount.load());
@@ -603,8 +604,8 @@ test('実行記録が壊れた常駐のカードは、異常と理由を出し�
 });
 
 // @title 表示中の常駐の停止が失敗しているあいだは、ペインを表示したまま。完了したらしまって一度だけ読み上げる
-// @check 停止の失敗と自動のやり直しの失敗のあと、同じ定義を保存して停止中の印と元の termId が届いても、ペインは表示されたままでフォーカスも残る。停止が完了した通知でしまわれ、「停止しました」を1回読み上げる。
-test('表示中の常駐の停止と自動のやり直しが失敗し、同じ定義を保存しても、ペインは表示されたままでフォーカスも残る。停止が完了したらしまって一度だけ読み上げる', async () => {
+// @check 停止の失敗と自動のやり直しの失敗のあと、停止中の印と元の termId が付いた通知（停止中＋ペイン番号あり）が届いても、ペインは表示されたままでフォーカスも残る。停止が完了した通知でしまわれ、「停止しました」を1回読み上げる。
+test('表示中の常駐の停止と自動のやり直しが失敗したあと、停止中＋ペイン番号ありの通知が届いても、ペインは表示されたままでフォーカスも残る。停止が完了したらしまって一度だけ読み上げる', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha', '役割')]);
   const { win } = running;
   try {
@@ -1187,7 +1188,7 @@ test('同時に予約された読み上げは、漏れずに発生順で1回に�
     await expect.poll(() => win.evaluate(() => window.__fake.log.at(-1))).toBe('C1');
     expect(await win.evaluate(() => window.__fake.log.filter(text => text.includes('A1')).length)).toBe(1);
     // 画面上でも、領域が直前の読み上げを消すのは、新しい読み上げを入れる直前だけ（次の反映までの間は残る）。
-    expect(await win.evaluate(() => window.__fake.mount.section.querySelector('.resident-agents-live').textContent)).toBe('C1');
+    expect(await win.evaluate(() => window.__fake.document.getElementById('resident-agents-live').textContent)).toBe('C1');
   } finally { await closeApp(running); }
 });
 
@@ -2212,5 +2213,153 @@ test('停止の確認を開いている間に一覧が作り直されても、�
     await win.keyboard.press('Escape');
     await expect(dialog).toHaveCount(0);
     await expect(card(win, 'a1').locator('.resident-card-toggle')).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// ---- A97 / A98 / A99（第15回の差し戻し） ----
+// @title 定義の編集画面を開いている間も、読み上げ領域に文が入り、その領域と祖先に inert が無い
+// @check 編集画面（モーダル）を開いたまま入力待ちの通知・停止の失敗の通知が届くと、document.body 直下に1つだけの読み上げ領域へ文が入る。領域とその祖先に inert は無く、再描画しても領域は増えない。
+test('定義の編集画面を開いたまま通知が届いても、読み上げ領域に文が入り、領域と祖先は inert にならない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-edit').click();
+    await expect(win.locator('.resident-modal')).toBeVisible();
+    expect(await win.evaluate(() => document.getElementById('root').inert)).toBe(true); // 背後の #root は inert
+    const live = await win.evaluate(() => { const el = document.getElementById('resident-agents-live'); return { count: document.querySelectorAll('#resident-agents-live').length, parent: el.parentElement === document.body, exempt: el.hasAttribute('data-vk-inert-exempt'), inInert: !!el.closest('[inert]'), focusable: el.tabIndex >= 0 && el.matches('a, button, input, [tabindex]') }; });
+    expect(live).toEqual({ count: 1, parent: true, exempt: true, inInert: false, focusable: false });
+    const termId = (await states(win)).find(state => state.id === 'a1').termId;
+    await post(running, 'set-status', { termId, waiting: true });
+    await expect(win.locator('#resident-agents-live')).toHaveText('Alphaが入力待ちになりました', { timeout: 10000 });
+    const text = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
+    await win.evaluate(([termId, text]) => residentSidebar.applyChanged({ id: 'a1', status: 'error', stopped: true, termId, reason: 'stop-failed', error: text }), [termId, text]);
+    await expect(win.locator('#resident-agents-live')).toContainText('Alphaを停止できませんでした', { timeout: 10000 });
+    expect(await win.evaluate(() => !!document.getElementById('resident-agents-live').closest('[inert]'))).toBe(false);
+    // 描き直しても増えない。
+    await win.evaluate(async () => { await residentSidebar.load(); residentSidebar.render(); });
+    expect(await win.evaluate(() => document.querySelectorAll('#resident-agents-live').length)).toBe(1);
+  } finally { await closeApp(running); }
+});
+
+const changedHead = '確認している間に状態が変わりました。';
+async function openConfirmFake(win, { pane = { displayStatus: 'idle', backgroundWorkRunning: false }, queue = [] } = {}) {
+  await mountFakeSidebar(win, { state: RUNNING_FAKE, pane });
+  await win.evaluate(([state, queue]) => { window.__fake.calls.paneReady = true; window.__fake.calls.confirmQueue = queue; window.__fake.mount.applyChanged(state); }, [RUNNING_FAKE, queue]);
+}
+const stopRequests = win => win.evaluate(() => (window.__fake.calls.invoked || []).filter(channel => channel === 'resident-agents:stop').length);
+const setPane = (win, patch) => win.evaluate(patch => Object.assign(window.__fake.pane, patch), patch);
+const confirmations = win => win.evaluate(() => window.__fake.calls.confirmations.slice());
+
+// @title 確認を開いている間に影響が重く変わったら、最新の文で聞き直す
+// @check 確認の間に 待機中→処理中、待機中→入力待ち、処理中→裏作業あり へ変わると、「確認している間に状態が変わりました。」＋最新の文で聞き直し、答えるまで停止の要求を出さない。
+test('確認を開いている間に、待機中が処理中・入力待ちへ変わったら、最新の文で聞き直してから停止する', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    for (const [patch, expected] of [
+      [{ displayStatus: 'running' }, `${changedHead}「Fake」は処理中です。停止すると、実行中の応答が中断されます。会話は残り、「再開」で続きから始められます。停止しますか？`],
+      [{ displayStatus: 'waiting' }, `${changedHead}「Fake」は入力待ちです。停止すると、待っている質問に答えられなくなります。会話は残り、「再開」で続きから始められます。停止しますか？`],
+    ]) {
+      await openConfirmFake(win);
+      await win.evaluate(() => { window.__fake.calls.confirmQueue = [new Promise(resolve => { window.__fake.calls.answerFirst = resolve; })]; });
+      await fakeToggle(win).click();
+      await expect.poll(async () => (await confirmations(win)).length).toBe(1);
+      await setPane(win, patch);
+      await win.evaluate(() => { window.__fake.calls.confirmQueue = [true]; window.__fake.calls.answerFirst(true); });
+      await expect.poll(async () => (await confirmations(win)).length).toBe(2);
+      expect((await confirmations(win))[1]).toBe(expected);
+      await expect.poll(() => stopRequests(win)).toBe(1); // 聞き直しに答えたあとの1回だけ
+      await win.evaluate(() => { document.getElementById('fake-sidebar-root')?.remove(); document.getElementById('fake-outside')?.remove(); });
+    }
+  } finally { await closeApp(running); }
+});
+
+// @title 確認のあとに影響が軽くなった・名前だけが変わったときは、聞き直さない
+// @check 処理中→待機中、名前だけの変更では聞き直さず、停止の要求を1回だけ出す。
+test('確認を開いている間に、処理中が待機中へ軽くなった・名前だけ変わったときは、聞き直さずに停止する', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    for (const change of ['lighter', 'rename']) {
+      await openConfirmFake(win, { pane: { displayStatus: 'running', backgroundWorkRunning: false } });
+      await win.evaluate(() => { window.__fake.calls.confirmQueue = [new Promise(resolve => { window.__fake.calls.answerFirst = resolve; })]; });
+      await fakeToggle(win).click();
+      await expect.poll(async () => (await confirmations(win)).length).toBe(1);
+      if (change === 'lighter') await setPane(win, { displayStatus: 'idle' });
+      else await renameFake(win, 'Renamed');
+      await win.evaluate(() => window.__fake.calls.answerFirst(true));
+      await expect.poll(() => stopRequests(win)).toBe(1);
+      expect((await confirmations(win)).length).toBe(1);
+      await win.evaluate(() => { document.getElementById('fake-sidebar-root')?.remove(); document.getElementById('fake-outside')?.remove(); });
+    }
+  } finally { await closeApp(running); }
+});
+
+// @title 聞き直している間にまた変わったら、同じ判定を繰り返す。聞き直しでキャンセルすれば停止しない
+// @check 待機中→処理中で聞き直している間に入力待ちへ変わると、もう一度聞き直す。そこでキャンセルすると停止の要求を出さず、フォーカスは停止ボタンに残る。
+test('聞き直している間にまた変わったら、さらに聞き直す。キャンセルすれば停止せず、フォーカスは停止ボタンのまま', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await openConfirmFake(win);
+    await win.evaluate(() => { window.__fake.calls.confirmQueue = [new Promise(resolve => { window.__fake.calls.answerFirst = resolve; })]; });
+    await fakeToggle(win).click();
+    await expect.poll(async () => (await confirmations(win)).length).toBe(1);
+    await setPane(win, { displayStatus: 'running' });
+    await win.evaluate(() => { window.__fake.calls.confirmQueue = [new Promise(resolve => { window.__fake.calls.answerSecond = resolve; })]; window.__fake.calls.answerFirst(true); });
+    await expect.poll(async () => (await confirmations(win)).length).toBe(2);
+    await setPane(win, { displayStatus: 'waiting' }); // 聞き直している間に、また変わる
+    await win.evaluate(() => { window.__fake.calls.confirmQueue = [false]; window.__fake.calls.answerSecond(true); });
+    await expect.poll(async () => (await confirmations(win)).length).toBe(3);
+    expect((await confirmations(win))[2].startsWith(`${changedHead}「Fake」は入力待ちです。`)).toBe(true);
+    await settleTurn(win);
+    expect(await stopRequests(win)).toBe(0);
+    await expect(fakeToggle(win)).toHaveAttribute('aria-label', 'Fakeを停止');
+  } finally { await closeApp(running); }
+});
+
+// @title 左サイドバーを閉じている間は、Tab / Shift+Tab でカードへ移らない。開けば移れる
+// @check 手動で閉じる・狭い幅で自動で閉じる状態で、メニューボタンから Tab・Shift+Tab を繰り返しても、サイドバーの中へフォーカスが入らない。開けば先頭の項目へ入り、Tab でカードの操作へ移れる。
+test('左サイドバーを閉じている間は Tab / Shift+Tab でサイドバーの中へ入らず、開けば入れる（手動・自動・起動時）', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const sidebarState = () => win.evaluate(() => ({ inert: document.getElementById('sidebar').inert, open: sidebarOpen, overlay: document.getElementById('root').classList.contains('internal-browser-overlay') }));
+    const insideSidebar = () => win.evaluate(() => !!document.activeElement?.closest('#sidebar'));
+    const expectNoEntry = async () => {
+      await win.locator('#menu-btn').focus();
+      for (let i = 0; i < 4; i++) { await win.keyboard.press('Tab'); expect(await insideSidebar()).toBe(false); }
+      await win.locator('#menu-btn').focus();
+      for (let i = 0; i < 4; i++) { await win.keyboard.press('Shift+Tab'); expect(await insideSidebar()).toBe(false); }
+    };
+    // 起動時（開いている）。inert は無い。
+    let state = await sidebarState();
+    expect(state.inert).toBe(!state.open || state.overlay);
+    // 手動で閉じる。
+    await win.locator('#menu-btn').click();
+    await expect.poll(async () => (await sidebarState()).open).toBe(false);
+    expect((await sidebarState()).inert).toBe(true);
+    await expectNoEntry();
+    // 開く: 先頭の項目へフォーカスが入り（inert が外れたあとに動く）、Tab でカードの操作へ移れる。
+    await win.locator('#menu-btn').click();
+    await expect.poll(async () => (await sidebarState()).open).toBe(true);
+    expect((await sidebarState()).inert).toBe(false);
+    await expect.poll(insideSidebar).toBe(true);
+    await card(win, 'a1').locator('.resident-card-main').focus();
+    await win.keyboard.press('Tab');
+    await expect(card(win, 'a1').locator('.resident-card-edit')).toBeFocused();
+    // 自動で閉じる（狭い幅で常駐ペインを表示）。フォーカスは常駐のペインへ移り、body へ落ちない。
+    await running.app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setContentSize(600, 800); });
+    await expect.poll(() => win.evaluate(() => Math.round(window.innerWidth))).toBe(600);
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    await expect.poll(async () => (await sidebarState()).open).toBe(false);
+    expect((await sidebarState()).inert).toBe(true);
+    await expect.poll(() => win.evaluate(() => document.activeElement === document.body)).toBe(false);
+    expect(await insideSidebar()).toBe(false);
+    await expectNoEntry();
   } finally { await closeApp(running); }
 });

@@ -439,3 +439,70 @@ test('A89: 停止のやり直しが成功したとき、完了の通知（停止
   assert.ok(completed.length >= 1);
   assert.ok(completed.every(note => !note.reason && !note.error), JSON.stringify(completed));
 });
+
+// A89 の続き: 停止の失敗（stop-failed）を保存したままアプリを終了し、起動し直したときの通知の順と理由。
+// 停止の要求（stopped）とペイン番号は残し、前回の異常は引き継がない（復元完了の通知に載せない）。
+async function savedStopFailure(t) {
+  const first = world(t);
+  await failStopTwice(first);
+  assert.equal(first.files.read('one').reason, 'stop-failed'); // 保存されている
+  assert.equal(first.files.read('one').stopped, true);
+  return first;
+}
+const errorNotes = w => w.state.notes.filter(note => note.status === 'error' || note.reason);
+
+test('A89: 停止の失敗を保存して起動し直したとき、ペインが消えていれば、前回の理由を通知せず、停止中に落ち着く', async t => {
+  const first = await savedStopFailure(t);
+  first.panes.delete('5');
+  const second = world(t, first);
+  await second.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.deepEqual(errorNotes(second), [], '異常の通知も理由の通知も出ない');
+  assert.deepEqual([second.view().status, second.view().termId, second.view().reason, second.view().stopped], ['stopped', null, '', true]);
+  assert.equal(second.files.read('one').reason ?? '', ''); // 保存も戻る
+});
+
+test('A89: 停止の失敗を保存して起動し直したとき、ペインが残っていて停止が成功すれば、異常を経ずに停止中になる', async t => {
+  const first = await savedStopFailure(t);
+  const second = world(t, first);
+  await second.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.deepEqual(errorNotes(second), []);
+  assert.deepEqual([second.view().status, second.view().termId, second.view().reason], ['stopped', null, '']);
+});
+
+test('A89: 停止の失敗を保存して起動し直したとき、ペインが残っていて停止がまた失敗したら、そのときに stop-failed を1回だけ通知する', async t => {
+  const first = await savedStopFailure(t);
+  const second = world(t, first);
+  second.state.failStops = 1;
+  await second.runtime.reconcile({ agents: [agent()], error: '' });
+  const firstError = second.state.notes.findIndex(note => note.status === 'error');
+  assert.ok(firstError > 0, '復元の通知（停止中）が先に出る');
+  assert.ok(second.state.notes.slice(0, firstError).every(note => note.status !== 'error' && !note.reason));
+  assert.deepEqual(errorNotes(second).map(note => note.reason), ['stop-failed']);
+  assert.equal(second.view().termId, '5');
+  await second.runtime.tick();
+  assert.deepEqual([second.view().status, second.view().termId, second.view().reason], ['stopped', null, '']);
+});
+
+test('A89: 停止の失敗を保存して起動し直したとき、復元に失敗したら、その復元の失敗の理由を出す（stop-failed は出さない）', async t => {
+  const first = await savedStopFailure(t);
+  first.panes.set('6', { ...first.panes.get('5'), residentToken: first.panes.get('5').residentToken }); // 同じ持ち主を名乗るペインが2つ
+  const second = world(t, first);
+  await second.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.deepEqual(errorNotes(second).map(note => note.reason).filter((reason, index, all) => all.indexOf(reason) === index), ['duplicate-panes']);
+  assert.equal(second.view().reason, 'duplicate-panes');
+});
+
+test('A89: 停止済みの記録にほかの理由（起動の失敗・復元の失敗）が保存されていても、ペインが見つからなければ停止中に落ち着く', async t => {
+  for (const reason of ['launch-failed', 'restore-failed', 'ownership-mismatch']) {
+    const first = world(t);
+    await boot(first);
+    first.state.failStops = 0;
+    await first.runtime.stop('one');
+    first.panes.clear();
+    first.files.save({ ...first.files.read('one'), stopped: true, status: 'error', reason, error: '前回の異常', failures: 3 });
+    const second = world(t, first);
+    await second.runtime.reconcile({ agents: [agent()], error: '' });
+    assert.deepEqual(errorNotes(second), [], reason);
+    assert.deepEqual([second.view().status, second.view().termId, second.view().reason, second.view().error], ['stopped', null, '', ''], reason);
+  }
+});

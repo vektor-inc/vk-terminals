@@ -31,6 +31,7 @@
     stopping: '停止しています…',
     resuming: '再開しています…',
     stopFailed: '停止できませんでした。もう一度お試しください。',
+    stopChanged: '確認している間に状態が変わりました。',
     stopFailedRetrying: '停止できませんでした。自動でやり直します。',
     resumeFailed: '再開できませんでした。もう一度お試しください。',
     loadFailed: '定義を読み込めませんでした。ファイルを確認してください。',
@@ -192,13 +193,23 @@
     body.className = 'resident-agents-body sidebar-section-body';
     const summary = document.createElement('span');
     summary.className = 'resident-agents-summary';
-    const live = document.createElement('div');
-    live.className = 'resident-agents-live';
-    live.setAttribute('role', 'status');
-    live.setAttribute('aria-live', 'polite');
-    live.setAttribute('aria-atomic', 'true');
+    // 読み上げ領域は、サイドバー（#root の中）ではなく document.body の直下に1つだけ置く。モーダルを開くと #root は inert になり、
+    // 中の領域の文が伝わらなくなるため。汎用トーストと同じ data-vk-inert-exempt を付け、focusTrap.js の inert の対象から外す。
+    // 見えず、フォーカスもできない（tabindex なし・操作を受けない）。サイドバーを描き直しても、画面を作り直さない限り増やさず、既にあれば使い回す。
+    const LIVE_ID = 'resident-agents-live';
+    let live = document.getElementById(LIVE_ID);
+    if (!live) {
+      live = document.createElement('div');
+      live.id = LIVE_ID;
+      live.className = 'resident-agents-live';
+      live.setAttribute('role', 'status');
+      live.setAttribute('aria-live', 'polite');
+      live.setAttribute('aria-atomic', 'true');
+      live.setAttribute('data-vk-inert-exempt', '');
+      document.body.appendChild(live);
+    }
     const { header } = createHeader(section, { sectionId: 'resident-agents', labelText: TEXT.label, body, controls: [summary] });
-    section.append(header, body, live);
+    section.append(header, body);
 
     // 読み上げは、同じ領域（aria-atomic）への続けての上書きで一方が漏れないよう、文をためて1回で入れる。
     // 予約中のタイマーがあればそれに相乗りし、反映時に発生順でつなげる（同じ文は1つ）。反映後に届いた文は次の1回で入れる。
@@ -451,22 +462,31 @@
       if (model.operationBlocked) return;
       let action = toggleAction(model.key);
       if (action === 'stop') {
-        const message = stopConfirmation(agent.name, confirmKey(model.state, model.pane), model.pane?.backgroundWorkRunning === true);
-        const hadFocusBeforeConfirm = document.activeElement === entry.toggle;
-        const confirmed = await confirmStop(message);
-        // 確認を開いている間に、状態が変わる・カードが作り直される・別の操作が始まることがある。確認後に今の状態を見直す。
-        // 停止済み・異常になっていたら、押した操作はもう意味がない（再開に読み替えない）。復元待ちに戻っていたら受け付けない。
-        const latest = view.cards.get(id);
-        agent = latestAgent(id);
-        // 確認の間にカードが作り直されていると、確認が戻す先（押したボタン）はもう無い。フォーカスが失われていたら、新しいボタンへ戻す。
-        if (hadFocusBeforeConfirm && latest && (!document.activeElement || document.activeElement === document.body)) latest.toggle.focus();
-        if (!confirmed) return;
-        if (!latest || !agent || view.operations.has(id)) return;
-        entry = latest;
-        model = modelOf(agent);
-        if (model.operationBlocked) return;
-        action = toggleAction(model.key);
-        if (action !== 'stop') return;
+        // 確認に使った状態（confirmKey）と裏作業の有無を控える。「停止する」のあとの最新の状態と比べ、影響が重いまま変わっていたら聞き直す。
+        let asked = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
+        let message = stopConfirmation(agent.name, asked.key, asked.background);
+        for (;;) {
+          const hadFocusBeforeConfirm = document.activeElement === entry.toggle;
+          const confirmed = await confirmStop(message);
+          // 確認を開いている間に、状態が変わる・カードが作り直される・別の操作が始まることがある。確認後に今の状態を見直す。
+          // 停止済み・異常になっていたら、押した操作はもう意味がない（再開に読み替えない）。復元待ちに戻っていたら受け付けない。
+          const latest = view.cards.get(id);
+          agent = latestAgent(id);
+          // 確認の間にカードが作り直されていると、確認が戻す先（押したボタン）はもう無い。フォーカスが失われていたら、新しいボタンへ戻す。
+          if (hadFocusBeforeConfirm && latest && (!document.activeElement || document.activeElement === document.body)) latest.toggle.focus();
+          if (!confirmed) return;
+          if (!latest || !agent || view.operations.has(id)) return;
+          entry = latest;
+          model = modelOf(agent);
+          if (model.operationBlocked) return;
+          action = toggleAction(model.key);
+          if (action !== 'stop') return;
+          // 最新の状態が処理中・入力待ちで、確認した内容（状態・裏作業の有無）と違うときだけ、最新の文で聞き直す。軽くなった場合（処理中から待機中など）と名前だけの変更では聞き直さない。
+          const now = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
+          if (!['busy', 'waiting'].includes(now.key) || (now.key === asked.key && now.background === asked.background)) break;
+          asked = now;
+          message = TEXT.stopChanged + stopConfirmation(agent.name, now.key, now.background);
+        }
       }
       view.operations.set(id, action);
       view.failures.delete(id);

@@ -362,6 +362,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         if (corrupt) { console.warn('Resident record:', corrupt); transition(entry, { status: 'error', reason: 'record-corrupt', failures: MAX_FAILURES }); }
         else {
           if (record.error && !record.reason) transition(entry, { reason: 'launch-failed' });
+          // 停止を求められている記録は、前回のプロセスで保存された異常（停止の失敗・起動の失敗・復元の失敗など）を引き継がず、停止中・理由なしから始める。
+          // 停止の要求（stopped）とペイン番号は残し、復元のあとの終了が失敗したとき、または復元に失敗したときに、その時点の理由を新たに出す（最初の通知に前回の異常を載せない）。
+          if (record.stopped && (record.status === 'error' || record.reason || record.error)) transition(entry, { status: 'stopped', reason: '' });
           // 保持役の復元は番号だけで判断せず、アダプター側で所有権を照合する。復元までは未確認として扱う。
           entry.restorePending = true;
           entry.retryAfterRestore = record.failures >= MAX_FAILURES && !['record-corrupt', 'duplicate-panes'].includes(record.reason);

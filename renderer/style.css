@@ -2286,7 +2286,8 @@ button.sidebar-section-header:hover {
   display: inline-flex;
 }
 .resident-agents-live {
-  position: absolute;
+  position: fixed;
+  pointer-events: none;
   width: 1px;
   height: 1px;
   padding: 0;

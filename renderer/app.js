@@ -315,6 +315,19 @@ function animateLayoutChange(update, { direction = 'enter', shouldAnimate = () =
   record.transition.finished.then(() => endLayoutTransition(record), () => endLayoutTransition(record));
 }
 
+// 左サイドバーの inert は「閉じている、またはブラウザの全面表示で隠れている」の1か所で決める（モーダルの inert は body 直下の要素だけに付くため、これとは重ならない）。
+// 閉じる瞬間にフォーカスが中にあれば、inert にする前に行き先へ移す（そのまま付けるとフォーカスが body へ落ちる）。行き先は、常駐ペインの表示中はそのペイン、そうでなければメニューボタン。
+// 全面表示のときは、上の復帰先の保存と、全面表示のツールバーへのフォーカスが既に扱うので、ここでは移さない。
+function syncSidebarInert(aside, overlay) {
+  const inert = overlay || !sidebarOpen;
+  if (inert && !aside.inert && !overlay && aside.contains(document.activeElement)) {
+    const shown = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
+    if (shown && terminals[shown]) focusPane(shown);
+    else document.getElementById('menu-btn')?.focus();
+  }
+  if (aside.inert !== inert) aside.inert = inert;
+}
+
 function syncInternalBrowserLayout() {
   const root = document.getElementById('root');
   if (!root) return;
@@ -383,8 +396,12 @@ function syncInternalBrowserLayout() {
   root.classList.toggle('internal-browser-overlay', browserMustOverlay);
   // 全面表示で覆われたペインをキーボード操作からも除外する。render() が root の
   // 子を作り直した場合も、毎回現在の子へ inert を反映する。
+  // 左サイドバーだけは、全面表示で覆われているとき、または閉じているときに inert にする（判定は syncSidebarInert の1か所）。
+  // 閉じたサイドバーは画面外へ移すだけで、中のボタンへ Tab で入れてしまうため。
   for (const child of root.children) {
-    if (child !== internalBrowserSidebar) child.inert = browserMustOverlay;
+    if (child === internalBrowserSidebar) continue;
+    if (child.id === 'sidebar') syncSidebarInert(child, browserMustOverlay);
+    else child.inert = browserMustOverlay;
   }
   if (browserMustOverlay && !browserWasOverlay) {
     requestAnimationFrame(() => {

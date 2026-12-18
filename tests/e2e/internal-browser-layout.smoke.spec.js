@@ -34,7 +34,7 @@ test.beforeEach(async ({ page }) => {
     const internalBrowserSidebar = document.getElementById('internal-browser-sidebar');
     let internalBrowserOpen = false, internalBrowserHasPage = false, sidebarOpen = false;
     // 左サイドバーを閉じるときのフォーカスの行き先（常駐ペインの表示中はそのペイン）。この spec では常駐ペインを使わない。
-    let paneFocusMode = null; let sidebarFocusSettledOnClose = false; const terminals = {}; const focusPane = () => {};
+    let paneFocusMode = null; let sidebarFocusSettledOnClose = false; const terminals = {}; const focusPane = () => {}; const isFocusLost = () => !document.activeElement || document.activeElement === document.body;
     let internalBrowserPendingUrl = '', internalBrowserEmptyHomeGeneration = 0, internalBrowserHomeRequestGeneration = 0;
     // ペインの格納・復元を省いたレイアウト用の広く表示。
     let internalBrowserWide = null;

@@ -99,6 +99,14 @@ test('U1: 理由コードから日本語の実行できる復旧手順を返す'
   }
 });
 
+test('U13・U14: restore-failed と ownership-mismatch の文は「所有権」を使わず、待つ目安と次の操作を案内する', () => {
+  const failed = residentMessage('restore-failed', 'codex');
+  assert.equal(failed, '前回のペインを引き継げませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。定義の編集と削除はできます。');
+  const mismatch = residentMessage('ownership-mismatch', 'codex');
+  assert.match(mismatch, /^前回のペインを確認できません。/);
+  for (const code of ['restore-failed', 'ownership-mismatch', 'duplicate-panes', 'record-corrupt']) assert.doesNotMatch(residentMessage(code, 'codex'), /所有権/);
+});
+
 test('A9: Windows では常駐処理を始めず、状態問い合わせは未対応を返す', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
   const start = source.slice(source.indexOf('function startResidents()'), source.indexOf('function reconcileResidents()'));

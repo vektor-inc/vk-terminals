@@ -5920,6 +5920,35 @@ function showRecoveredResidentPane(paneId, typingInTerminal) {
   });
 }
 
+// 定義が無くなり、常駐でなくなったペインを、通常ペインとして並べる（main の判定を受け取る）。
+// 端末の中身と入力は失わない。表示中の常駐だったときは、先に「しまう」と同じ流れを通す。
+function demoteResidentPanes(termIds) {
+  if (!tree || !Array.isArray(termIds)) return;
+  flushPendingLayoutUpdate();
+  const known = new Set(termIds.map(String));
+  const targets = Object.keys(terminals).filter(id => terminals[id]?.resident && known.has(String(terminals[id].termId)));
+  if (!targets.length) return;
+  // 表示中のペインへ入力していたときは、通常ペインになった同じペインへ入力の場所を戻す（しまう流れで一度置き場へ移るため）。
+  const typingPaneId = targets.find(id => terminalPaneIdOfFocus() === id) || null;
+  const focusedBefore = typingPaneId ? null : captureRenderFocus();
+  for (const id of targets) if (isResidentShown(id)) hideResidentPane({ focus: 'none' });
+  for (const id of targets) {
+    const t = terminals[id];
+    if (!t?.resident) continue;
+    t.resident = false;
+    t.lock = null; // 常駐の保護で付けた閉じるロックを外す。
+    placeNewPane(id);
+    updatePaneCloseLock(id);
+  }
+  render();
+  restoreRenderFocus(focusedBefore);
+  requestAnimationFrame(() => {
+    fitAll();
+    if (typingPaneId && !document.activeElement?.closest?.('.pane, .stash-item') && paneExists(typingPaneId) && tree.order.includes(typingPaneId)) focusPane(typingPaneId);
+  });
+  schedulePaneLayoutSave();
+}
+
 // 常駐ペインを閉じる（プロセスの終了・停止・削除）。表示中ならしまってから片付ける。
 function closeResidentPane(paneId) {
   const t = terminals[paneId];
@@ -10125,7 +10154,7 @@ VKIpc.on('terminal:request-new-pane', async (payload = {}) => {
     }
     // 常駐エージェントのペインは、作成の瞬間からグリッドへ置かない。
     if (resident === true) {
-      const created = await addResidentPane(cwd, typeof noClaude === 'boolean' ? { noClaude } : {});
+      const created = await addResidentPane(cwd, { ...(typeof noClaude === 'boolean' ? { noClaude } : {}), residentRequestId: requestId });
       reply(created?.termId ? { termId: created.termId } : { error: 'resident pane creation failed' });
       return;
     }
@@ -10346,6 +10375,7 @@ const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTra
 // 常駐エージェントの状態・定義の変更を、サイドバーの一覧へ反映する。
 VKIpc.on('resident-agents:changed', state => residentSidebar?.applyChanged(state));
 VKIpc.on('resident-agents:definitions-changed', () => residentSidebar?.load());
+VKIpc.on('resident-agents:demoted', termIds => demoteResidentPanes(termIds));
 
 // 定義を読み直したあと、表示中の常駐ペインの見出しと「しまう」の名前を新しい定義に合わせる。名前は文字として入れる（HTML として解釈しない）。
 function refreshResidentPaneNames() {

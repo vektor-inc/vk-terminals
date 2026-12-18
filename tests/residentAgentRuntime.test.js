@@ -870,6 +870,42 @@ test('A38: 所有権の復元に失敗している間は、停止も再開も保
   await f.runtime.close();
 });
 
+test('A38: 復元の失敗が続いても、最初の通知から複数回の tick まで理由は変わらず、「再開」を案内せず、監視・起動へ進まず、失敗回数に数えない。回復すれば理由が消えて操作できる', { timeout: 5000 }, async () => {
+  const f = ownershipFailureFixture();
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  const reasons = [f.runtime.states()[0].reason];
+  for (let i = 0; i < 4; i++) { await f.runtime.tick(); reasons.push(f.runtime.states()[0].reason); }
+  assert.deepEqual(reasons, Array(5).fill('restore-failed'));
+  const state = f.runtime.states()[0];
+  assert.equal(state.failures, 0);
+  assert.equal(state.ownershipPending, true);
+  assert.equal(state.error.includes('「再開」'), false);
+  assert.equal(f.launches.length, 0);
+  assert.equal(f.notifications.some(item => item.reason === 'launch-failed'), false);
+  f.recover();
+  await f.runtime.tick();
+  const recovered = f.runtime.states()[0];
+  assert.equal(recovered.reason, '');
+  assert.equal(recovered.ownershipPending, false);
+  assert.equal(recovered.status, 'running');
+  await f.runtime.close();
+});
+
+test('A38: 復元の失敗の元の理由（duplicate-panes など）も、周期の再照合で別の理由に置き換えない', { timeout: 5000 }, async () => {
+  const stored = new Map();
+  stored.set('one', { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '7', conversationId: null, failures: 0, error: '', definitionHash: '' });
+  const f = fixture({
+    files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, list: () => [],
+      save: value => stored.set(value.id, { ...value }), remove: id => stored.delete(id) },
+    restore: async () => { throw Object.assign(new Error('many'), { reason: 'duplicate-panes' }); },
+  });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  await f.runtime.tick(); await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].reason, 'duplicate-panes');
+  assert.equal(f.launches.length, 0);
+  await f.runtime.close();
+});
+
 test('A38: 所有権の復元の失敗が続いても、定義の編集と削除はできる', { timeout: 5000 }, async () => {
   const f = ownershipFailureFixture();
   await f.runtime.reconcile({ agents: [agent('one')], error: '' });
@@ -883,36 +919,3 @@ test('A38: 所有権の復元の失敗が続いても、定義の編集と削除
   await f.runtime.close();
 });
 
-test('定義の削除時に常駐のペインを回収する: 記録に termId が無くても回収を呼んでから記録を消し、回収できなければ記録を残して次の周期でやり直す', { timeout: 5000 }, async () => {
-  const reclaimed = [];
-  let failing = true;
-  const stored = new Map();
-  const f = fixture({
-    files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, list: () => [],
-      save: value => stored.set(value.id, { ...value }), remove: id => stored.delete(id) },
-    reclaimDefinition: async id => { reclaimed.push(id); if (failing) throw new Error('cannot stop'); },
-  });
-  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
-  f.stored.clear();
-  stored.set('one', { ...stored.get('one'), termId: null });
-  await f.runtime.reconcile({ agents: [], error: '' });
-  assert.deepEqual(reclaimed, ['one']);
-  assert.equal(stored.has('one'), true); // 終了を確かめられないあいだは、記録を残す
-  failing = false;
-  await f.runtime.tick();
-  assert.equal(reclaimed.length, 2);
-  assert.equal(stored.has('one'), false);
-  await f.runtime.close();
-});
-
-test('定義の削除時に常駐のペインを回収する: 定義を読めているときだけ、どの定義にも無い起動票のペインを回収する', { timeout: 5000 }, async () => {
-  const calls = [];
-  const f = fixture({ reclaimOrphans: async ids => { calls.push([...ids]); } });
-  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
-  assert.deepEqual(calls.at(-1), ['one']);
-  const count = calls.length;
-  await f.runtime.reconcile({ agents: [], error: '定義を読み込めませんでした。' });
-  await f.runtime.tick();
-  assert.equal(calls.length, count); // 定義を読めない間は回収しない
-  await f.runtime.close();
-});

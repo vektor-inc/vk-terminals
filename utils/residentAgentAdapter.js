@@ -42,15 +42,20 @@ function ticketKeys(directory) {
   return keys;
 }
 /**
- * 常駐ペインか。有効な形式の residentToken を持ち、resident-agents フォルダに `<鍵>-<そのトークン>.launch` の名前の起動票がある。
- * 起動票の中身・運用記録・定義は見ない。フォルダを読めないときは、トークンを持つペインを常駐とする（トークンは常駐のペインにしか付かない）。
- * トークンが無いペインは、ファイルも見ずに通常ペイン。
+ * 常駐ペインか。有効な形式の residentToken を持ち、resident-agents フォルダに `<鍵>-<そのトークン>.launch` の名前の起動票があり、
+ * その鍵が今の定義（definitionIds）のどれかに一致する。起動票の中身・運用記録は見ない。
+ * 定義を読めないとき（definitionIds が null）は、起動票の名前だけで決める。フォルダを読めないときは、トークンを持つペインを常駐とする
+ * （トークンは常駐のペインにしか付かない）。トークンが無いペインは、ファイルも見ずに通常ペイン。
+ * アダプターが所有しているペインの扱い（常駐のまま）は呼び出し側が決める。
  */
-function isResidentPane(directory, pane) {
+function isResidentPane(directory, pane, definitionIds = null) {
   const token = pane?.residentToken;
   if (!isValidConversationId(token)) return false;
   const keys = ticketKeys(directory);
-  return keys === null || keys.has(token);
+  if (keys === null) return true;
+  const key = keys.get(token);
+  if (!key) return false;
+  return definitionIds === null || definitionIds.some(id => agentKey(id) === key);
 }
 function removeQuietly(...files) {
   for (const file of files) {
@@ -59,7 +64,7 @@ function removeQuietly(...files) {
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, listProcesses = listProcessTable }) {
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, listProcesses = listProcessTable, settleCreatedPane = () => {} }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
@@ -127,11 +132,14 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const pane = existingTermId && owners.has(existingTermId) && getPty(existingTermId)
       ? { termId: existingTermId } : await createPane(cwd);
     const termId = String(pane?.termId || '');
-    if (pane?.error || !/^\d+$/.test(termId)) throw new Error(pane?.error || 'Resident pane creation failed');
-    const previousOwner = owners.get(termId);
-    if (!previousOwner) {
-      owners.set(termId, { token, file, id: agent.id });
-    }
+    let previousOwner;
+    try {
+      if (pane?.error || !/^\d+$/.test(termId)) throw new Error(pane?.error || 'Resident pane creation failed');
+      previousOwner = owners.get(termId);
+      if (!previousOwner) {
+        owners.set(termId, { token, file, id: agent.id });
+      }
+    } finally { settleCreatedPane(termId); } // 作成の途中の保護の印は、所有者になったとき・作成に失敗したときに外す。
     try {
       // 後始末まで失敗しても、新規ペインの所有権を調停側に残す。
       if (!previousOwner) onPane(termId);
@@ -169,40 +177,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。
     removeQuietly(owner.file, owner.file + '.result', owner.file + '.log');
   }
-  // 起動票の名前（鍵・トークン）と、動いているペインの residentToken が一致する全ペインを終了する。1つでも終了を確かめられなければ例外。
-  async function reclaimPanes(shouldReclaim) {
-    const keys = ticketKeys(dataDirectory);
-    if (!keys) return [];
-    const reclaimed = [];
-    let failure = null;
-    for (const [termId, pane] of listPtys()) {
-      const key = isValidConversationId(pane?.residentToken) ? keys.get(pane.residentToken) : undefined;
-      if (!key || !shouldReclaim(key)) continue;
-      try {
-        await stopPane(String(termId));
-        owners.delete(String(termId));
-        reclaimed.push(key);
-      } catch (error) { failure = failure || error; }
-    }
-    if (failure) throw failure;
-    return reclaimed;
-  }
-  // 削除された定義のペインを、記録の termId の有無によらず回収する。
-  function reclaimDefinition(id) {
-    const key = agentKey(id);
-    return reclaimPanes(candidate => candidate === key);
-  }
-  // 定義を正しく読めているのに、どの定義・記録にも無い鍵の起動票を持つペインを回収し、その鍵のファイルを片付ける。
-  async function reclaimOrphans(knownIds) {
-    const known = new Set(knownIds.map(agentKey));
-    const reclaimed = await reclaimPanes(key => !known.has(key));
-    const directory = path.join(dataDirectory, 'resident-agents');
-    for (const key of new Set(reclaimed)) {
-      let names = [];
-      try { names = fs.readdirSync(directory); } catch { /* 読めなければ片付けない */ }
-      for (const name of names) if (name === `${key}.json` || name === `${key}.md` || (name.startsWith(key + '-') && /\.launch(?:\.result|\.log)?$/.test(name))) removeQuietly(path.join(directory, name));
-    }
-  }
   async function alive(record) {
     const owner = owners.get(record.termId);
     if (!owner || owner.token !== record.token) return null;
@@ -233,15 +207,18 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       throw error;
     }
   }
-  return { launch, stop, restore, alive, reclaimDefinition, reclaimOrphans,
+  return { launch, stop, restore, alive,
     async retainErrorPane(record, onPane = () => {}) {
       const pane = await createPane(record.cwd || getStartupDir());
       const termId = String(pane?.termId || '');
-      if (!/^\d+$/.test(termId)) throw new Error('Resident error pane creation failed');
-      const token = randomUUID();
-      const file = launchFile(dataDirectory, record.id, token);
-      // 作成直後から所有権を持ち、書き込みが失敗しても同じペインを回収する。
-      owners.set(termId, { token, file, id: record.id });
+      let token; let file;
+      try {
+        if (!/^\d+$/.test(termId)) throw new Error('Resident error pane creation failed');
+        token = randomUUID();
+        file = launchFile(dataDirectory, record.id, token);
+        // 作成直後から所有権を持ち、書き込みが失敗しても同じペインを回収する。
+        owners.set(termId, { token, file, id: record.id });
+      } finally { settleCreatedPane(termId); }
       try {
         onPane({ token, termId });
         atomicWrite(file, JSON.stringify({ ...record, token }));

@@ -10,7 +10,7 @@ const { createResidentFiles, agentKey, atomicWrite } = require('../utils/residen
 const TOKEN = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
 
-function fixture(t, { stopPane = false } = {}) {
+function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-adapter-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const files = createResidentFiles(directory);
@@ -182,6 +182,22 @@ test('常駐ペインの保護の判定を揃える: 有効な形式のトーク
   assert.equal(isResidentPane(directory, pane(OTHER)), false); // 鍵が64桁の16進でない名前は対象外
 });
 
+test('定義の無い常駐ペインは通常のペイン: 起動票の鍵が今の定義のどれかに一致するときだけ常駐。定義を読めない（null）ときは起動票の名前だけで決める', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-definition-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(directory, 'resident-agents'), { recursive: true });
+  fs.writeFileSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`), '{}');
+  const pane = { residentToken: TOKEN };
+  assert.equal(isResidentPane(directory, pane, ['one', 'two']), true);
+  assert.equal(isResidentPane(directory, pane, ['two']), false);
+  assert.equal(isResidentPane(directory, pane, []), false); // 定義が0件（読めていて空）
+  assert.equal(isResidentPane(directory, pane, null), true); // 定義を読めない
+  assert.equal(isResidentPane(directory, pane), true);
+  assert.equal(isResidentPane(directory, { residentToken: null }, ['one']), false);
+  fs.rmSync(path.join(directory, 'resident-agents'), { recursive: true });
+  assert.equal(isResidentPane(directory, pane, ['two']), true); // 起動票のフォルダを読めないときはトークンだけで常駐
+});
+
 test('常駐ペインの保護の判定を揃える: 復元は保持役の一覧で受け取ったトークンを使い、照会しない。起動票の中身が違えば引き継がない', async t => {
   const f = fixture(t);
   f.add('9', TOKEN);
@@ -191,38 +207,8 @@ test('常駐ペインの保護の判定を揃える: 復元は保持役の一覧
   assert.equal(f.adapter.owns('9'), false);
 });
 
-test('定義の削除時に常駐のペインを回収する: 記録の termId によらず、起動票の名前とペインのトークンが一致する全ペインを終了する', async t => {
-  const f = fixture(t, { stopPane: true });
-  f.add('9', TOKEN);
-  await f.adapter.reclaimDefinition('one'); // 記録も ownerToken も渡さない
-  assert.deepEqual(f.stopped, ['9']);
-  f.add('10', OTHER);
-  await f.adapter.reclaimDefinition('two'); // 別の定義のペインは終了しない
-  assert.deepEqual(f.stopped, ['9']);
-});
-
-test('定義の削除時に常駐のペインを回収する: 終了を確かめられないペインが残れば例外にして、起動票は消さない', async t => {
-  const f = fixture(t, { stopPane: true });
-  f.add('9', TOKEN);
-  f.failStop.add('9');
-  await assert.rejects(f.adapter.reclaimDefinition('one'), /cannot stop/);
-  assert.equal(fs.existsSync(path.join(f.directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`)), true);
-});
-
-test('定義の削除時に常駐のペインを回収する: どの定義にも無い鍵の起動票を持つペインだけを回収し、その鍵のファイルを片付ける', async t => {
-  const f = fixture(t, { stopPane: true });
-  f.add('9', TOKEN);
-  const dir = path.join(f.directory, 'resident-agents');
-  fs.writeFileSync(path.join(dir, `${agentKey('one')}.json`), '{broken');
-  await f.adapter.reclaimOrphans(['one']); // 定義 one がある
-  assert.deepEqual(f.stopped, []);
-  await f.adapter.reclaimOrphans(['two']);
-  assert.deepEqual(f.stopped, ['9']);
-  assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith(agentKey('one'))), []);
-});
-
 test('A39: ペインの終了後の起動票の削除の失敗は、停止の失敗にしない', async t => {
-  const f = fixture(t, { stopPane: true });
+  const f = fixture(t);
   f.add('9', TOKEN);
   await f.adapter.restore({ id: 'one' });
   const original = fs.rmSync;

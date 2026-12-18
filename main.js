@@ -487,6 +487,8 @@ const globalPlainMode = process.argv.includes('--no-claude') || process.argv.inc
 // /api/new-pane の HTTP レスポンスを待つコールバック（requestId → resolver）
 // 並行リクエストでも取り違えが起きないように requestId で相関付ける
 const pendingNewPaneCallbacks = new Map();
+// 常駐ペインの作成の途中（PTY の登録からアダプターの所有まで）の保護の印。
+const provisionalResidentPanes = require('./utils/provisionalResidentPanes').createProvisionalResidentPanes();
 let nextNewPaneRequestId = 1;
 const pendingClosePaneCallbacks = new Map();
 let nextClosePaneRequestId = 1;
@@ -2790,7 +2792,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
   ptyProcess.onExit(() => {
     stopPromptWatcher();
     outputReplay.delete(id);
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id); reportedPaneSizes.delete(id);
@@ -3068,7 +3070,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     if (!pane.isTmuxPane || !pane.pendingReplay || (Array.isArray(ids) && !abandonedIds.has(id))) continue;
     pane.replay = null;
     pane.pendingReplay = null;
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id);
@@ -3090,7 +3092,12 @@ ipcMain.handle('terminal:create', (_event, cwd, options = {}) => {
   }
   // 起動試行（issue #657）のペインは、受け付け済みで未作成の attemptId だけを 1 回作る。
   // 時間切れの後に画面側が遅れて作ろうとした場合・同じ attemptId の 2 枚目はここで弾く。
-  if (!options || options.launchAttemptId === undefined) return createTerminalPane(cwd, options);
+  if (!options || options.launchAttemptId === undefined) {
+    const created = createTerminalPane(cwd, options);
+    // main が出した常駐の作成要求の番号と一致するときだけ、登録した直後（画面との往復の前）に常駐の印を付ける。
+    provisionalResidentPanes.claim(options?.residentRequestId, created?.id);
+    return created;
+  }
   const ledger = getLaunchAttemptLedger();
   if (!ledger || typeof options.launchAttemptId !== 'string') throw new Error('Launch attempt is not pending.');
   const claim = ledger.claimPane(options.launchAttemptId);
@@ -3677,6 +3684,7 @@ ipcMain.on('terminal:kill', (event, id) => {
   const p = ptys.get(id);
   if (p) {
     ptys.delete(id);
+    provisionalResidentPanes.release(id);
     agentGenerations.delete(id);
     conditionalTerminalInput.delete(id);
     silentWriteRefresher.delete(id);
@@ -3733,14 +3741,25 @@ function createAdditionalPane(cwd, options = {}) {
       return;
     }
     const requestId = String(nextNewPaneRequestId++);
+    // 常駐ペインは、main が PTY を登録する時点から保護の対象にする（この要求の番号に対応づける）。終わったとき、結果に応じて印の扱いを決める。
+    const resident = options.resident === true;
+    if (resident) provisionalResidentPanes.issue(requestId);
+    const finish = (result) => {
+      if (!resident) return;
+      if (result?.error || !result?.termId) provisionalResidentPanes.fail(requestId);
+      else provisionalResidentPanes.succeed(requestId);
+    };
     const timeoutId = setTimeout(() => {
       if (pendingNewPaneCallbacks.has(requestId)) {
         pendingNewPaneCallbacks.delete(requestId);
-        resolve({ error: 'timeout waiting for new pane' });
+        const result = { error: 'timeout waiting for new pane' };
+        finish(result);
+        resolve(result);
       }
     }, 15000);
     pendingNewPaneCallbacks.set(requestId, (result) => {
       clearTimeout(timeoutId);
+      finish(result);
       resolve(result);
     });
     const payload = { requestId, cwd };
@@ -3752,7 +3771,9 @@ function createAdditionalPane(cwd, options = {}) {
     } catch (_error) {
       clearTimeout(timeoutId);
       pendingNewPaneCallbacks.delete(requestId);
-      resolve({ error: 'failed to request new pane' });
+      const result = { error: 'failed to request new pane' };
+      finish(result);
+      resolve(result);
     }
   });
 }
@@ -3764,7 +3785,29 @@ let residentTimer = null;
 // 閉鎖・保護解除の拒否などの対象。アダプターの所有、または常駐ペインの判定（保持役の一覧で受け取ったトークンと起動票の名前）をその場で計算する。
 function isProtectedResidentPane(termId) {
   const id = String(termId);
-  return residentAdapter?.owns(id) === true || require('./utils/residentAgentAdapter').isResidentPane(DATA_DIR, ptys.get(id));
+  if (residentAdapter?.owns(id) === true || provisionalResidentPanes.has(id)) return true;
+  const pane = ptys.get(id);
+  // トークンの無いペインは、起動票も定義も読まずに通常ペイン。
+  return !!pane?.residentToken && require('./utils/residentAgentAdapter').isResidentPane(DATA_DIR, pane, currentResidentDefinitionIds());
+}
+// 起動票の名前の鍵と突き合わせる、今の定義の ID。定義を読めないときは null（起動票の名前だけで決める）。
+function currentResidentDefinitionIds() {
+  const state = residentAgents.read();
+  return state.error ? null : state.agents.map(agent => agent.id);
+}
+// 定義の削除のあと、まだ動いていて常駐でなくなったペイン（起動票の鍵に対応する定義が無く、アダプターも所有していない）を画面へ知らせる。
+// 画面は常駐の印とロックを外して通常ペインとして並べる。通知を受けられなくても、ウィンドウの作り直し・アプリの起動し直しで同じ判定により通常ペインとして出る。
+// ランタイムの通知を画面へ流す。定義の削除が済んだ（ペインの終了を含む）通知のあとで、常駐でなくなって残ったペインを知らせる。
+function notifyResidentState(state) {
+  residentAdapter.notify(state);
+  if (state.deleted) announceDemotedResidentPanes();
+}
+function announceDemotedResidentPanes() {
+  if (!win || win.isDestroyed()) return;
+  try {
+    const termIds = [...ptys.keys()].filter(id => !isProtectedResidentPane(id));
+    if (termIds.length) win.webContents.send('resident-agents:demoted', termIds);
+  } catch (error) { console.warn('Resident demotion notice:', error.message); } // 通知できなくても、作り直し・起動し直しの判定で通常ペインとして出る。
 }
 // 常駐なら、印・ロック・エージェントありを一緒に付ける（復元時もウィンドウの再作成時も同じ判定）。
 function residentMarks(termId) {
@@ -3780,6 +3823,7 @@ function startResidents() {
   residentAdapter = require('./utils/residentAgentAdapter').createResidentAdapter({
     dataDirectory: DATA_DIR, files, getPty: id => ptys.get(id), listPtys: () => [...ptys],
     createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
+    settleCreatedPane: termId => provisionalResidentPanes.release(termId),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
     restart: async (termId, engine, command, isCurrent, configure, canRestart) => {
       let previous;
@@ -3830,7 +3874,7 @@ function startResidents() {
     screen: requestPaneScreen,
     isScreenCurrent: (id, state) => state?.screenIdentifierGeneration === agentGenerations.get(id)
       && conditionalTerminalInput.isCurrent(id, { agentGeneration: agentGenerations.get(id), screenIdentifier: state.screenIdentifier }),
-    notify: state => residentAdapter.notify(state),
+    notify: notifyResidentState,
   });
   residentAdapter.setRuntime(residentRuntime);
   reconcileResidents();

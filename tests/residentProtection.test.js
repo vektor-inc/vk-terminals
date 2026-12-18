@@ -20,9 +20,12 @@ function braceBlock(text, startMarker) {
   }
   throw new Error('unbalanced');
 }
-function mainWiring({ ptys, owned, directory }) {
-  const wiring = braceBlock(source, 'function isProtectedResidentPane');
-  const context = { require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request), ptys, residentAdapter: { owns: id => owned.has(String(id)) }, DATA_DIR: directory };
+// definitions: 今の定義（既定は one だけ）。null は定義を読めない状態。provisional: 作成の途中の保護の印を持つ番号。
+function mainWiring({ ptys, owned, directory, definitions = [{ id: 'one' }], provisional = new Set() }) {
+  const wiring = braceBlock(source, 'function isProtectedResidentPane') + braceBlock(source, 'function currentResidentDefinitionIds');
+  const context = { require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request), ptys, residentAdapter: { owns: id => owned.has(String(id)) }, DATA_DIR: directory,
+    residentAgents: { read: () => definitions ? { agents: definitions, error: '' } : { agents: [], error: '読めません' } },
+    provisionalResidentPanes: { has: id => provisional.has(String(id)) } };
   vm.runInNewContext(wiring, context);
   return context;
 }
@@ -84,6 +87,83 @@ test('常駐ペインの保護の判定を揃える: 起動票が無くなった
   assert.equal((await lock({ termId: '7', lock: null })).status, 200);
   ptys.delete('7'); ptys.set('7', {}); // 終了して、同じ番号が別のペインへ使い回された
   assert.equal((await lock({ termId: '7', lock: null })).status, 200);
+});
+
+test('常駐ペインの保護を作成の時点から付ける: 作成の途中の印があるペインは、アダプターの所有の前から HTTP の閉鎖を409で拒否し、印が消えれば通常ペイン', async t => {
+  const ptys = new Map([['7', {}]]);
+  const provisional = new Set(['7']);
+  const context = mainWiring({ ptys, owned: new Set(), directory: protectionDirectory(t, { ticket: false }), provisional });
+  const close = endpoint('close-pane', context);
+  assert.equal((await close({ termId: '7' })).status, 409);
+  provisional.delete('7'); // 所有者になった・作成に失敗した・終了した
+  assert.notEqual((await close({ termId: '7' })).status, 409);
+});
+
+test('定義の無い常駐ペインは通常のペイン: 起動票の鍵が今の定義のどれにも一致しなければ、トークンがあっても保護しない。アダプターが所有している間は保護する', async t => {
+  const ptys = new Map([['7', { residentToken: TOKEN }]]);
+  const owned = new Set();
+  const definitions = [{ id: 'two' }];
+  const context = mainWiring({ ptys, owned, directory: protectionDirectory(t), definitions });
+  const close = endpoint('close-pane', context);
+  const lock = endpoint('set-lock', context);
+  assert.notEqual((await close({ termId: '7' })).status, 409); // 鍵 one の定義が無い
+  assert.equal((await lock({ termId: '7', lock: null })).status, 200);
+  owned.add('7');
+  assert.equal((await close({ termId: '7' })).status, 409); // 所有している間は常駐のまま
+  owned.delete('7');
+  definitions.push({ id: 'one' }); // 定義が戻れば常駐
+  assert.equal((await close({ termId: '7' })).status, 409);
+});
+
+test('定義の無い常駐ペインは通常のペイン: 定義を読めないときは、今までどおり起動票の名前だけで常駐とする', async t => {
+  const ptys = new Map([['7', { residentToken: TOKEN }]]);
+  const context = mainWiring({ ptys, owned: new Set(), directory: protectionDirectory(t), definitions: null });
+  const close = endpoint('close-pane', context);
+  assert.equal((await close({ termId: '7' })).status, 409);
+});
+
+// 定義の削除が済んだ通知のあとに、常駐でなくなったペインを画面へ知らせる（main の実物）。
+function demotionWiring({ ptys, owned, directory, definitions = [], sent = [] }) {
+  const context = mainWiring({ ptys, owned, directory, definitions });
+  const wiring = braceBlock(source, 'function notifyResidentState') + braceBlock(source, 'function announceDemotedResidentPanes');
+  const notified = [];
+  context.residentAdapter.notify = state => notified.push(state);
+  context.win = { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } };
+  vm.runInNewContext(wiring, context);
+  return { context, sent, notified };
+}
+
+test('定義の無い常駐ペインは通常のペイン: 定義の削除が済んだ通知のあと、まだ動いていて常駐でなくなったペインだけを画面へ知らせる', t => {
+  const ptys = new Map([['7', { residentToken: TOKEN }], ['8', { residentToken: null }]]);
+  const f = demotionWiring({ ptys, owned: new Set(), directory: protectionDirectory(t), definitions: [] });
+  f.context.notifyResidentState({ id: 'one', status: 'running' }); // 削除ではない通知では知らせない
+  assert.deepEqual(f.sent, []);
+  f.context.notifyResidentState({ id: 'one', deleted: true });
+  assert.equal(f.notified.length, 2); // 通常の通知も必ず流す
+  assert.equal(JSON.stringify(f.sent), JSON.stringify([['resident-agents:demoted', ['7', '8']]])); // 8 は元から通常。画面は常駐の印を持つものだけを扱う
+});
+
+test('定義の無い常駐ペインは通常のペイン: 正常な削除でペインが終了した後、所有しているペイン・定義が読めない間は知らせない（一度も通常ペインとして出ない）', t => {
+  const ptys = new Map([['7', { residentToken: TOKEN }]]);
+  const owned = new Set(['7']);
+  const f = demotionWiring({ ptys, owned, directory: protectionDirectory(t), definitions: [] });
+  f.context.notifyResidentState({ id: 'one', deleted: true });
+  assert.deepEqual(f.sent, []); // 所有している間は常駐のまま
+  owned.delete('7'); ptys.delete('7'); // ランタイムがペインを終了し終えた
+  f.context.notifyResidentState({ id: 'one', deleted: true });
+  assert.deepEqual(f.sent, []);
+  const unreadable = demotionWiring({ ptys: new Map([['7', { residentToken: TOKEN }]]), owned: new Set(), directory: protectionDirectory(t), definitions: null });
+  unreadable.context.notifyResidentState({ id: 'one', deleted: true });
+  assert.deepEqual(unreadable.sent, []); // 定義を読めない間は常駐のまま
+  const noWindow = demotionWiring({ ptys: new Map([['7', { residentToken: TOKEN }]]), owned: new Set(), directory: protectionDirectory(t), definitions: [] });
+  noWindow.context.win = null;
+  noWindow.context.notifyResidentState({ id: 'one', deleted: true }); // ウィンドウが無くても例外にしない
+  assert.equal(noWindow.notified.length, 1);
+  const failing = demotionWiring({ ptys: new Map([['7', { residentToken: TOKEN }]]), owned: new Set(), directory: protectionDirectory(t), definitions: [] });
+  failing.context.console = { warn: () => {} };
+  failing.context.win = { isDestroyed: () => false, webContents: { send: () => { throw new Error('Object has been destroyed'); } } };
+  failing.context.notifyResidentState({ id: 'one', deleted: true }); // 送れなくても、削除の処理を失敗にしない
+  assert.equal(failing.notified.length, 1);
 });
 
 // 通常ペイン用の再起動 API は、常駐ペインを対象にしない（常駐ペインの保護の判定を揃える）。

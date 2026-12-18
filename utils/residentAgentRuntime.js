@@ -14,7 +14,7 @@ const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, reclaimDefinition = async () => {}, reclaimOrphans = async () => {} }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -162,9 +162,17 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.liveConfirmed = true;
     publishSafe(entry);
   }
+  // 所有権の再照合。復元の失敗は異常の理由（元の reason）のまま保って false を返し、呼び出し側はその常駐の監視・起動へ進まない（失敗の回数にも数えない）。
   async function recoverOwnership(entry) {
-    if (!entry.restoreError) return;
-    const restored = await restore({ ...entry.record, removing: !entry.desired });
+    if (!entry.restoreError) return true;
+    let restored;
+    try { restored = await restore({ ...entry.record, removing: !entry.desired }); } catch (error) {
+      console.warn('Resident ownership recovery:', error.message);
+      entry.restoreError = error.message;
+      transition(entry, { status: 'error', reason: error.reason || 'restore-failed' });
+      publishSafe(entry);
+      return false;
+    }
     if (restored) adopt(entry, restored);
     else { entry.record.termId = null; entry.token = null; }
     entry.restoreError = null;
@@ -172,14 +180,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.retryAfterRestore = false;
     if (!restored) transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
     publishSafe(entry); // 所有権の照合は済んでいる。保存の失敗で、あとの停止・再開を失敗にしない。
+    return true;
   }
   async function settle(entry) {
     if (closed || !validDefinitions) return;
-    await recoverOwnership(entry);
+    if (!await recoverOwnership(entry)) return; // 復元できるまで、削除・停止・起動へ進まない。
     publishSafe(entry);
     if (!entry.desired) {
       await release(entry);
-      await reclaimDefinition(entry.record.id); // 記録の termId の有無によらず、定義の起動票と一致するペインを終了してから、記録と起動票を消す。終了を確かめられなければ例外（記録と起動票は残り、次の周期でやり直す）。
       files.remove(entry.record.id);
       entries.delete(entry.record.id);
       notify({ ...entry.record, status: 'stopped', termId: null, deleted: true });
@@ -284,7 +292,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           }
         }
       }
-      await reclaimUnknownPanes();
       // 登録だけ済んで復元していない entry（前回の調停が途中で止まった分を含む）を、まとめて復元する。
       const toConfirm = await restorePendingEntries();
       // 定義が保存直後に変わることもあるため、作成後に最新の一覧を使う。
@@ -304,11 +311,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       // 全定義の登録と調停が済んでから、待たせない別経路で生存確認する（遅い確認が後続を塞がない）。
       for (const entry of toConfirm) void confirmRestored(entry);
     });
-  }
-  // 定義を正しく読めているときだけ、どの定義・記録にも無い起動票を持つペインを回収する（終了中に削除された定義）。失敗は次の周期でやり直す。
-  async function reclaimUnknownPanes() {
-    if (closed || !validDefinitions) return;
-    try { await reclaimOrphans([...entries.keys()]); } catch (error) { console.warn('Resident orphan reclaim:', error.message); }
   }
   // 復元待ちの entry を順に復元する。初回の調停と tick() で共用し、必ずキューの中から呼ぶ。
   // 1件の失敗（復元・保存・通知）がほかの entry を止めない。復元待ちの印は、結果によらず必ず下ろして通知する。
@@ -363,7 +365,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.published = JSON.stringify(entry.record); // 停止要求はプロセス終了待ちより前に永続化した。通知の失敗は保存の結果と分ける。
     publishSafe(entry);
     return enqueue(async () => {
-      await recoverOwnership(entry);
+      if (!await recoverOwnership(entry)) return; // 保存済みの要求は、復元できたあとの周期で実行される。
       if (stopped) {
         await release(entry);
         transition(entry, { status: 'stopped', needsRestart: false });
@@ -380,11 +382,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (closed || !validDefinitions) return;
       // 調停が途中で止まって残った復元待ちを、監視・調停より先に復元する。
       const toConfirm = await restorePendingEntries();
-      await reclaimUnknownPanes();
       for (const entry of entries.values()) {
         if (entry.restorePending) continue; // 復元を終えられなかったものは、復元より先に監視・調停しない。
         await isolate(entry, async () => {
-          await recoverOwnership(entry);
+          if (!await recoverOwnership(entry)) return;
           if (entry.record.termId && !entry.record.stopped && entry.record.failures < MAX_FAILURES && !entry.needsRestart) {
             const token = entry.token;
             const live = await alive({ ...entry.record, token });

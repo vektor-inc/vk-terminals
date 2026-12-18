@@ -13,7 +13,7 @@ const OTHER = '22222222-2222-4222-8222-222222222222';
 
 // 起動時の復元（main.js の terminal:restore）を、保持役と所有権の記録だけ差し替えて実際に動かす。
 // 常駐かどうかの判定（isProtectedResidentPane・residentMarks）は main.js の実物のまま使う。
-async function restore(t, { saved, live, tickets = [], owned = new Set(), folder = true }) {
+async function restore(t, { saved, live, tickets = [], owned = new Set(), folder = true, definitions = ['one', 'two'] }) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-restore-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dataDir, 'resident-agents'), { recursive: true });
@@ -30,6 +30,8 @@ async function restore(t, { saved, live, tickets = [], owned = new Set(), folder
   const commands = [];
   const context = {
     residentAdapter: { owns: id => owned.has(String(id)) },
+    residentAgents: { read: () => definitions ? { agents: definitions.map(id => ({ id })), error: '' } : { agents: [], error: '読めません' } },
+    provisionalResidentPanes: { has: () => false },
     ipcMain: { handle: (_name, callback) => { handler = callback; } },
     reattachLivePanes: false, restoreAttempted: false, PANE_HOLDER: 'tmux', SETUP_SHELL: null, tmuxUnavailable: false,
     tmuxHolder: null, path, os, process: { env: { SHELL: '/bin/sh' } }, DATA_DIR: dataDir, HOLDER_TMUX: 'tmux', LOG_PREFIX: 'test',
@@ -81,11 +83,35 @@ test('常駐ペインの保護の判定を揃える: 保持役の一覧のトー
   assert.equal(commands.length, 0);
 });
 
-test('常駐ペインの保護の判定を揃える: 起動票の中身・運用記録・定義は見ない（壊れていても、名前があれば常駐）', async t => {
+test('常駐ペインの保護の判定を揃える: 起動票の中身・運用記録は見ない（壊れていても、名前があり、鍵に対応する定義があれば常駐）', async t => {
   const { result, isProtected } = await restore(t, {
     saved: [{ termId: '4', paneId: 'pane-4', tmuxPaneId: '%4', cwd: '/tmp' }],
     live: [identity('4', 4, TOKEN)],
     tickets: [['one', TOKEN, '{broken']],
+  });
+  assert.equal(marksOf(result, '4').resident, true);
+  assert.equal(isProtected('4'), true);
+});
+
+test('定義の無い常駐ペインは通常のペイン: アプリの終了中に定義が消え、記録も壊れていても、起動し直したときに通常ペインとして出る（印・ロック・保護なし）', async t => {
+  const { result, isProtected } = await restore(t, {
+    saved: [{ termId: '4', paneId: 'pane-4', tmuxPaneId: '%4', cwd: '/tmp' }],
+    live: [identity('4', 4, TOKEN)],
+    tickets: [['one', TOKEN, '{broken']],
+    definitions: ['two'], // 鍵 one の定義が無い
+  });
+  const pane = marksOf(result, '4');
+  assert.equal(pane.resident, undefined);
+  assert.equal(pane.lock, undefined);
+  assert.equal(isProtected('4'), false);
+});
+
+test('定義の無い常駐ペインは通常のペイン: 定義を読めない間は、起動票の名前だけで常駐のまま（ウィンドウの作り直しでも）', async t => {
+  const { result, isProtected } = await restore(t, {
+    saved: [{ termId: '4', paneId: 'pane-4', tmuxPaneId: '%4', cwd: '/tmp' }],
+    live: [identity('4', 4, TOKEN)],
+    tickets: [['one', TOKEN]],
+    definitions: null,
   });
   assert.equal(marksOf(result, '4').resident, true);
   assert.equal(isProtected('4'), true);

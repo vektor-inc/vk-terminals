@@ -4769,3 +4769,6 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-modal button { font: inherit; padding: 8px 12px; cursor: pointer; }
 .resident-modal :where(label, legend, button) { line-height: 1.4; }
 .resident-modal .settings-help { padding-block: 4px; }
+
+.resident-reading-option { display: flex; align-items: baseline; gap: 8px; }
+.resident-reading-option input { margin: 0; flex-shrink: 0; }

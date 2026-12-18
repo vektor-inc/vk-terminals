@@ -163,9 +163,10 @@
             [false, true].forEach(always => {
               const input = document.createElement('input'); input.type = 'radio'; input.name = `knowledge-mode-${i}`; input.id = `knowledge-mode-${i}-${always}`; input.checked = item.alwaysRead === always;
               input.onchange = () => { item.alwaysRead = always; renderList(); };
-              const label = document.createElement('label'); label.htmlFor = input.id; label.textContent = always ? '常に読み込む' : '必要な場面で読む（既定）'; mode.append(input, label);
+              const label = document.createElement('label'); label.htmlFor = input.id; label.textContent = always ? '常に読み込む' : '必要な場面で読む（既定）';
+              const option = document.createElement('div'); option.className = 'resident-reading-option'; option.append(input, label); mode.append(option);
             });
-            button(section, 'この知識を削除', () => { draft.knowledge.splice(i, 1); renderForm(); renderList(); (editor.querySelector(`#knowledge-${Math.max(0, i - 1)}-name`) || editor.querySelector('.resident-knowledge-add')).focus(); }).setAttribute('aria-label', `知識 ${i + 1} を削除`);
+            button(section, 'この知識を削除', () => { draft.knowledge.splice(i, 1); renderForm(); renderList(); ((i > 0 && editor.querySelector(`#knowledge-${i - 1}-name`)) || editor.querySelector('.resident-knowledge-add')).focus(); }).setAttribute('aria-label', `知識 ${i + 1} を削除`);
           });
           button(knowledge, '知識を追加', () => { draft.knowledge.push({ name: '', path: '', when: '', alwaysRead: false }); renderForm(); renderList(); editor.querySelector(`#knowledge-${draft.knowledge.length - 1}-name`).focus(); }).className = 'resident-knowledge-add';
           const actions = document.createElement('div'); actions.className = 'confirm-actions'; editor.append(actions);

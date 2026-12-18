@@ -51,7 +51,8 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
       const a = options[0].getBoundingClientRect();
       const b = options[1].getBoundingClientRect();
       const next = mode.nextElementSibling.getBoundingClientRect();
-      const leading = (parseFloat(getComputedStyle(options[1]).lineHeight) - parseFloat(getComputedStyle(options[1]).fontSize)) / 2;
+      const labelStyle = getComputedStyle(options[1].querySelector('label'));
+      const leading = (parseFloat(labelStyle.lineHeight) - parseFloat(labelStyle.fontSize)) / 2;
       return { within: b.top - a.bottom + leading * 2, between: next.top - b.bottom + leading };
     });
     console.log('resident spacing (visible-edge approximation px)', spacing);

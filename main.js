@@ -2790,7 +2790,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
   ptyProcess.onExit(() => {
     stopPromptWatcher();
     outputReplay.delete(id);
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); residentProtection.release(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id); reportedPaneSizes.delete(id);
@@ -2814,13 +2814,13 @@ function normalizeHolderPane(pane, tmuxPaneId) {
     paneId: safeText(pane.paneId).slice(0, 64), termId, tmuxPaneId,
     cwd: safeText(pane.cwd), engine: pane.engine === 'codex' ? 'codex' : 'claude',
     createdByAutomation: pane.createdByAutomation === true,
-    hasAgent: residentAdapter?.owns(termId) || pane.hasAgent === true || (pane.hasAgent === undefined && agentGenerations.get(termId) > 0),
+    hasAgent: isProtectedResidentPane(termId) || pane.hasAgent === true || (pane.hasAgent === undefined && agentGenerations.get(termId) > 0),
     generation: Number.isSafeInteger(pane.generation) && pane.generation >= 0 ? pane.generation : agentGenerations.get(termId),
     taskTitle: safeText(pane.taskTitle), apiTitle: safeText(pane.apiTitle),
     apiUrl: safeText(pane.apiUrl), apiPrUrl: safeText(pane.apiPrUrl),
     apiPrMerged: pane.apiPrMerged === true, apiWaitingMerge: pane.apiWaitingMerge === true,
     apiPaneNote: safeText(pane.apiPaneNote),
-    ...(residentAdapter?.owns(termId) ? { lock: { close: false } } : {}),
+    ...(isProtectedResidentPane(termId) ? { lock: { close: false } } : {}),
   };
 }
 
@@ -2862,7 +2862,7 @@ function reattachLiveTerminalPanes() {
     const ptyProcess = ptys.get(pane.id);
     // 裏の作業の実行中かは main が持つ値を正として画面へ渡す。
     pane.backgroundWorkRunning = backgroundWork.isRunning(pane.id);
-    if (residentAdapter?.owns(pane.id)) { pane.lock = { close: false }; pane.hasAgent = true; pane.resident = true; }
+    if (isProtectedResidentPane(pane.id)) { pane.lock = { close: false }; pane.hasAgent = true; pane.resident = true; }
     if (ptyProcess.isTmuxPane) {
       ptyProcess.beginReplay();
       // 履歴の取得待ちの途中でウィンドウを作り直しても、古い取得の完了で新しい復元を終わらせないよう、
@@ -3016,7 +3016,9 @@ ipcMain.handle('terminal:restore', async (event) => {
     registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.generation });
     nextId = Math.max(nextId, Number(id) + 1);
     const normalized = normalizeHolderPane({ ...saved, hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
-    panes.push({ ...normalized, ...require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, identity.termId, pane, tmuxHolder), id, cwd: normalized.cwd || os.homedir() });
+    const marks = require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, identity.termId, pane, tmuxHolder);
+    if (marks.resident) residentProtection.mark(id, pane);
+    panes.push({ ...normalized, ...marks, id, cwd: normalized.cwd || os.homedir() });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
   const matchedSavedCount = panes.length;
@@ -3040,7 +3042,9 @@ ipcMain.handle('terminal:restore', async (event) => {
     usedPaneIds.add(paneId);
     const normalized = normalizeHolderPane({ termId: id, paneId, cwd: os.homedir(), hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
     // 番号を付け直す前の termId で所有権を照合する。確認できたペインは常駐として通常グリッドに出さない。
-    panes.push({ ...normalized, ...require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, identity.termId, pane, tmuxHolder), id });
+    const marks = require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, identity.termId, pane, tmuxHolder);
+    if (marks.resident) residentProtection.mark(id, pane); // 番号を付け直した場合は、現在の番号（id）を覚える。
+    panes.push({ ...normalized, ...marks, id });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
   // 全生存ペインの登録を終えてから復元する。ペインが指す接続情報は守り、旧世代だけを回収する。
@@ -3066,7 +3070,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     if (!pane.isTmuxPane || !pane.pendingReplay || (Array.isArray(ids) && !abandonedIds.has(id))) continue;
     pane.replay = null;
     pane.pendingReplay = null;
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); residentProtection.release(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id);
@@ -3671,7 +3675,7 @@ ipcMain.on('terminal:resize', (event, id, cols, rows) => {
 });
 
 ipcMain.on('terminal:kill', (event, id) => {
-  if (residentAdapter?.owns(String(id))) return;
+  if (isProtectedResidentPane(id)) return;
   const p = ptys.get(id);
   if (p) {
     ptys.delete(id);
@@ -3759,6 +3763,12 @@ function createAdditionalPane(cwd, options = {}) {
 let residentRuntime = null;
 let residentAdapter = null;
 let residentTimer = null;
+// 閉鎖・保護解除の拒否などの対象。アダプターの所有に加え、保持役からの復元で常駐と照合できたペインを、所有権の復元が済む前から含める。
+const residentProtection = require('./utils/residentProtection').createResidentProtection({
+  isOwned: id => residentAdapter?.owns(id) === true,
+  isLive: (id, pane) => ptys.get(id) === pane,
+});
+function isProtectedResidentPane(termId) { return residentProtection.isProtected(termId); }
 function startResidents() {
   if (process.platform === 'win32' || globalPlainMode || SETUP_SHELL || residentRuntime) {
     residentAdapter?.protect();
@@ -3821,6 +3831,7 @@ function startResidents() {
     isScreenCurrent: (id, state) => state?.screenIdentifierGeneration === agentGenerations.get(id)
       && conditionalTerminalInput.isCurrent(id, { agentGeneration: agentGenerations.get(id), screenIdentifier: state.screenIdentifier }),
     notify: state => residentAdapter.notify(state),
+    onRestoreSettled: () => residentProtection.settle(),
   });
   residentAdapter.setRuntime(residentRuntime);
   reconcileResidents();
@@ -5000,7 +5011,7 @@ function startHttpApi() {
             return;
           }
 
-          if (residentAdapter?.owns(termId) && parsed?.lock?.close !== false) {
+          if (isProtectedResidentPane(termId) && parsed?.lock?.close !== false) {
             res.writeHead(409, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'resident pane is protected' }));
             return;
@@ -5738,7 +5749,7 @@ function startHttpApi() {
           res.end(JSON.stringify({ error: 'terminal ' + termId + ' not found' }));
           return;
         }
-        if (residentAdapter?.owns(String(termId))) {
+        if (isProtectedResidentPane(termId)) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'resident pane is protected' }));
           return;

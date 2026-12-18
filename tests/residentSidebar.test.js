@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { statusKey, confirmKey, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, STATUS } = require('../renderer/residentSidebar');
+const { statusKey, confirmKey, isRestoring, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, STATUS } = require('../renderer/residentSidebar');
 const { residentAvailability } = require('../utils/residentAvailability');
 
 test('本体の状態を優先して、動作中だけペイン側の状態で細分する', () => {
@@ -103,4 +103,20 @@ test('Windows・--no-claude / --plain・セットアップ用の起動では常�
   assert.deepEqual(residentAvailability({ platform: 'win32', plain: false, setupShell: false }), { supported: false, reason: 'windows' });
   assert.deepEqual(residentAvailability({ platform: 'linux', plain: true, setupShell: false }), { supported: false, reason: 'plain' });
   assert.deepEqual(residentAvailability({ platform: 'darwin', plain: false, setupShell: true }), { supported: false, reason: 'setup-shell' });
+});
+
+test('復元が済んでいない常駐と、状態がまだ届いていない定義は、起動中として扱い、停止の確認の対象にしない', () => {
+  const pane = { displayStatus: 'running', backgroundWorkRunning: true };
+  assert.equal(isRestoring(null), true);
+  assert.equal(isRestoring({ status: 'starting', restoring: true }), true);
+  assert.equal(isRestoring({ status: 'running', restoring: false }), false);
+  assert.equal(isRestoring({ status: 'running' }), false);
+  // 復元前の状態が停止・異常・動作中を名乗っても、起動中。
+  for (const status of ['running', 'stopped', 'error']) {
+    assert.equal(statusKey({ status, restoring: true, liveConfirmed: true }, pane), 'starting');
+  }
+  assert.equal(statusKey(null, pane), 'starting');
+  // 復元が済んだら実際のペインの状態で決まる（印が無くても処理中は確認の対象）。
+  assert.equal(confirmKey({ status: 'running', restoring: false }, pane), 'busy');
+  assert.equal(confirmKey({ status: 'running', restoring: true }, pane), 'starting');
 });

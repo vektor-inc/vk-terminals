@@ -300,7 +300,7 @@ async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 
       },
       getPane: termId => (calls.paneReady && termId === 't9' ? pane : null),
       getShownPaneId: () => null, showPane: () => {}, focusPane: () => {}, hideShownPane: () => {},
-      confirmStop: message => { calls.confirmations.push(message); return Promise.resolve(true); }, openEditor: () => {},
+      confirmStop: message => { calls.confirmations.push(message); return calls.confirmGate ? calls.confirmGate.then(() => true) : Promise.resolve(true); }, openEditor: () => {},
       createHeader: (section, { body }) => ({ header: document.createElement('div') }),
       backgroundReason: '',
     });
@@ -1218,5 +1218,184 @@ test('停止の応答待ちに一時格納されたペインの入力欄へ移�
     await win.keyboard.insertText('echo STASH-FOCUS-OK');
     await expect(win.locator(`.pane[data-id="${ids.a}"] .xterm`)).toContainText('echo STASH-FOCUS-OK');
     await expect(win.locator(`.pane[data-id="${ids.b}"] .xterm`)).not.toContainText('STASH-FOCUS-OK');
+  } finally { await closeApp(running); }
+});
+
+// イベントループを1周させる（待ち時間ではなく、先に積まれた処理が終わるまでの区切り）。
+const settleTurn = win => win.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
+const fakeToggle = win => win.locator('#fake-sidebar-root .resident-card-toggle');
+
+// @title 復元が済むまでカードの「停止」は押せない
+// @check 復元待ちのカードは「起動中」と出て「停止」を押せず（フォーカスは失わない）、復元が済むと押せる。処理中のペインなら、押せるようになったあとの停止に確認が出る。
+test('復元が済むまでカードの「停止」は押せず、済むと押せて、処理中のペインなら停止に確認が出る', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'starting', termId: null, restoring: true, liveConfirmed: false }, pane: { displayStatus: 'running', backgroundWorkRunning: false } });
+    const toggle = fakeToggle(win);
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('起動中');
+    await expect(toggle).toHaveText('停止');
+    await expect(toggle).toHaveAttribute('aria-disabled', 'true');
+    await toggle.focus();
+    await toggle.click({ force: true }); // aria-disabled のため、Playwright の操作可能の判定は外して押す
+    await settleTurn(win);
+    // 押しても何も起きない（確認も、停止の要求も出ない）。フォーカスはボタンに残る。
+    expect(await win.evaluate(() => ({ confirmations: window.__fake.calls.confirmations.length, stop: 'resident-agents:stop' in window.__fake.calls.resolve }))).toEqual({ confirmations: 0, stop: false });
+    await expect(toggle).toBeFocused();
+    // 本体のクリック・編集は今までどおり押せる状態（無効にしない）。
+    await expect(win.locator('#fake-sidebar-root .resident-card-edit')).not.toHaveAttribute('aria-disabled', 'true');
+    // 復元が済む。ペインは処理中で、生存の印はまだ無い。
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: false }); });
+    await expect(toggle).toHaveAttribute('aria-disabled', 'false');
+    await expect(toggle).toBeFocused();
+    await toggle.click();
+    await expect.poll(() => win.evaluate(() => window.__fake.calls.confirmations.length)).toBe(1);
+    expect(await win.evaluate(() => window.__fake.calls.confirmations[0])).toContain('処理中です');
+  } finally { await closeApp(running); }
+});
+
+// @title 追加直後で状態がまだ届いていない定義の「停止」は押せない
+// @check 状態がまだ届いていない定義（追加直後）のカードは「起動中」と出て「停止」を押せず、失敗表示も出ない。状態が届くと押せて、停止できる。
+test('状態がまだ届いていない定義のカードは「停止」を押せず、失敗表示も出ない。状態が届くと停止できる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: null, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+    const toggle = fakeToggle(win);
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('起動中');
+    await expect(toggle).toHaveAttribute('aria-disabled', 'true');
+    await toggle.click({ force: true });
+    await settleTurn(win);
+    expect(await win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(false);
+    await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toBeHidden();
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true }); });
+    await expect(toggle).toHaveAttribute('aria-disabled', 'false');
+    await toggle.click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null, restoring: false }]));
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('停止中');
+    await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toBeHidden();
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の確認を開いている間に状態が変わったら、確認後に今の状態を見直す
+// @check 処理中の常駐の停止の確認を開いている間に、停止済み・復元待ちに変わったら、確認に「停止する」と答えても停止の要求を出さない。
+test('停止の確認を開いている間に、停止済み・復元待ちへ変わったら、確認後に停止の要求を出さない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true }, pane: { displayStatus: 'running', backgroundWorkRunning: false } });
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true }); });
+    const toggle = fakeToggle(win);
+    for (const changed of [{ id: 'f1', status: 'stopped', termId: null, restoring: false }, { id: 'f1', status: 'starting', termId: null, restoring: true }]) {
+      await win.evaluate(() => { window.__fake.calls.confirmations.length = 0; window.__fake.calls.confirmGate = new Promise(resolve => { window.__fake.calls.openConfirm = resolve; }); });
+      await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true }));
+      await expect(toggle).toHaveAttribute('aria-disabled', 'false');
+      await toggle.click();
+      await expect.poll(() => win.evaluate(() => window.__fake.calls.confirmations.length)).toBe(1);
+      // 確認を開いている間に、状態が変わる。
+      await win.evaluate(state => window.__fake.mount.applyChanged(state), changed);
+      await win.evaluate(() => window.__fake.calls.openConfirm());
+      await settleTurn(win);
+      expect(await win.evaluate(() => ({ stop: 'resident-agents:stop' in window.__fake.calls.resolve, resume: 'resident-agents:resume' in window.__fake.calls.resolve, operating: window.__fake.mount.isOperating('f1') }))).toEqual({ stop: false, resume: false, operating: false });
+    }
+    // 状態が変わらなければ、確認のあとに停止の要求が出る。
+    await win.evaluate(() => { window.__fake.calls.confirmGate = null; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true }); });
+    await toggle.click();
+    await expect.poll(() => win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(true);
+  } finally { await closeApp(running); }
+});
+
+// ---- A17: 自動復旧は、左右のサイドバーの開閉と、入力中のフォーカスを変えない ----
+const setWindowWidth = (running, width) => running.app.evaluate(({ BrowserWindow }, width) => { BrowserWindow.getAllWindows()[0].setContentSize(width, 800); }, width);
+const waitWidth = (win, width) => expect.poll(() => win.evaluate(() => Math.round(window.innerWidth))).toBe(width);
+
+// @title 自動復旧で、一時格納した通常ペインの入力欄が閉じない
+// @check 常駐の表示中に一時格納された通常ペインのターミナルを開いて入力していて、常駐が終了して復旧しても、同じ入力欄が開いたままでフォーカスが残り、打った文字が届く。
+test('表示中の常駐が終了して復旧しても、一時格納した通常ペインの入力欄は開いたままで、打った文字が届く', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const ids = await win.evaluate(async () => {
+      const a = (await addPane(null, { noClaude: true })).paneId;
+      const b = (await addPane(null, { noClaude: true })).paneId;
+      focusPane(b);
+      return { a, b };
+    });
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const item = win.locator(`.stash-item[data-id="${ids.a}"]`);
+    await item.locator('.btn-stash-toggle').click();
+    await item.locator('.term-container textarea').click({ force: true });
+    await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.stash-item')?.dataset.id)).toBe(ids.a);
+    const old = await killShownResident(win);
+    await waitRecovered(win, 'a1', old);
+    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(1);
+    // 復旧で再格納されても、入力欄は開いたままで、同じ入力欄にフォーカスがある。
+    await expect(item).toHaveClass(/\bstash-xterm-open\b/);
+    await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.stash-item')?.dataset.id)).toBe(ids.a);
+    await win.keyboard.insertText('echo AUTO-RECOVER-OK');
+    await expect(win.locator(`.stash-item[data-id="${ids.a}"] .xterm`)).toContainText('echo AUTO-RECOVER-OK');
+  } finally { await closeApp(running); }
+});
+
+// @title 自動復旧で、アプリ内ブラウザの URL 欄とそのフォーカスを動かさない
+// @check 幅 950px・左サイドバー幅 330px で、アプリ内ブラウザの URL 欄にフォーカスしているとき、常駐が終了して復旧しても、左サイドバーは開かず、ブラウザは開いたまま URL 欄にフォーカスが残る。
+test('表示中の常駐が終了して復旧しても、アプリ内ブラウザの URL 欄が見えたままフォーカスが残り、左サイドバーは開かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await setWindowWidth(running, 950);
+    await waitWidth(win, 950);
+    await win.evaluate(() => setSidebarWidth(330));
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    // 左サイドバーを閉じ、アプリ内ブラウザを開いて URL 欄へ入る（この幅では、左サイドバーとブラウザは同時に開けない）。
+    await win.evaluate(() => { setSidebarOpen(false, { focusFirst: false }); setInternalBrowserOpen(true, { focus: 'address' }); });
+    const url = win.locator('.internal-browser-url');
+    await url.focus();
+    expect(await win.evaluate(() => window.VKInternalBrowserLayout.shouldSeparateSidebars(document.getElementById('root').clientWidth, getSidebarWidth()))).toBe(true);
+    const old = await killShownResident(win);
+    // 終了の直後（しまう処理のあと）も、ブラウザは開いたまま URL 欄にフォーカスがある。
+    await expect(url).toBeFocused();
+    await waitRecovered(win, 'a1', old);
+    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(1);
+    await expect(url).toBeFocused();
+    await expect(url).toBeVisible();
+    expect(await win.evaluate(() => ({ browser: internalBrowserOpen, sidebar: sidebarOpen }))).toEqual({ browser: true, sidebar: false });
+    await win.keyboard.insertText('example');
+    await expect(url).toHaveValue('example');
+  } finally { await closeApp(running); }
+});
+
+// @title 自動復旧で、手動で開いた左サイドバーを自動で閉じない
+// @check 左サイドバーを自動で閉じる幅でも、手動で開いて設定ボタンにフォーカスしていれば、常駐が終了して復旧しても、サイドバーは開いたままで設定ボタンが画面内にありフォーカスが残る。
+test('表示中の常駐が終了して復旧しても、手動で開いた左サイドバーと設定ボタンのフォーカスは残り、画面内にある', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await setWindowWidth(running, 650);
+    await waitWidth(win, 650);
+    await win.evaluate(() => setSidebarWidth(330));
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    // この幅では、表示で左サイドバーが自動で閉じる。手動で開き直して、設定ボタンへ移る。
+    expect(await win.evaluate(() => shouldOpenSidebarForPane(window.innerWidth, getSidebarWidth()))).toBe(false);
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    const settings = win.locator('#sidebar-settings button').first();
+    await settings.focus();
+    const old = await killShownResident(win);
+    await expect(settings).toBeFocused();
+    await waitRecovered(win, 'a1', old);
+    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(1);
+    await expect(settings).toBeFocused();
+    expect(await win.evaluate(() => sidebarOpen)).toBe(true);
+    const box = await settings.boundingBox();
+    const width = await win.evaluate(() => window.innerWidth);
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
   } finally { await closeApp(running); }
 });

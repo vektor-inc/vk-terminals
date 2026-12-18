@@ -582,57 +582,74 @@ function pendingRestoreFixture(overrides = {}) {
   return { f, stored, hold, restored, stateOf: id => f.runtime.states().find(state => state.id === id) };
 }
 
-test('A14: 先頭の復元が遅くても全定義が先に登録され、後続への停止が失敗せず、復元の順番が来たら所有権を照合してペインを片付けて停止する', { timeout: 5000 }, async () => {
+test('A14: 復元が済むまで restoring を通知と states() に載せ、停止・再開は何も変えずに失敗する。済んだら印が下り、停止できる', { timeout: 5000 }, async () => {
   const { f, stored, hold, restored, stateOf } = pendingRestoreFixture();
   const releaseOne = hold('one');
   const reconciling = f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
   await new Promise(resolve => setImmediate(resolve)); // 調停が復元で止まるところまで進める
-  // 先頭の復元が止まっている間も、後続は登録されている。復元前の古い status・termId を「動いている」と見せない。
+  // 先頭の復元が止まっている間も、全定義は登録され、復元前の古い status・termId を「動いている」と見せない。
   assert.deepEqual(f.runtime.states().map(state => state.id), ['one', 'two']);
   for (const id of ['one', 'two']) {
+    assert.equal(stateOf(id).restoring, true);
     assert.equal(stateOf(id).status, 'starting');
     assert.equal(stateOf(id).termId, null);
     assert.equal(stateOf(id).liveConfirmed, false);
   }
-  assert.equal(f.notifications.every(value => value.status !== 'running' && value.termId === null), true);
-  // 後続への停止は「見つからない」で失敗しない（キューで順番を待つ）。
-  const stopping = f.runtime.stop('two');
+  assert.equal(f.notifications.every(value => value.restoring === true && value.status !== 'running' && value.termId === null), true);
+  assert.equal(JSON.stringify(stored.get('two')).includes('restoring'), false); // 記録には保存しない
+  // 復元待ちへの停止・再開は、記録も revision も変えずに失敗する。
+  const before = JSON.stringify(stored.get('two'));
+  const savesBefore = f.notifications.length;
+  await assert.rejects(f.runtime.stop('two'), /restoring/);
+  await assert.rejects(f.runtime.resume('two'), /restoring/);
+  assert.equal(JSON.stringify(stored.get('two')), before);
+  assert.equal(f.notifications.length, savesBefore);
+  assert.equal(stateOf('two').restoring, true);
+  assert.deepEqual(restored, ['one']);
+  releaseOne();
+  await reconciling;
+  assert.deepEqual(restored, ['one', 'two']);
+  for (const id of ['one', 'two']) {
+    assert.equal(stateOf(id).restoring, false);
+    assert.equal(stateOf(id).status, 'running');
+    assert.equal(f.notifications.filter(value => value.id === id).at(-1).restoring, false); // 下りたことを必ず通知する
+  }
+  // 復元が済んだら停止できる。所有権を照合したペインを片付けて止まる。
+  await f.runtime.stop('two');
   assert.equal(stateOf('two').status, 'stopped');
   assert.equal(stored.get('two').stopped, true);
-  assert.deepEqual(restored, ['one']); // 後続の復元はまだ始まっていない
-  releaseOne();
-  await reconciling; await stopping;
-  assert.deepEqual(restored, ['one', 'two']);
-  // 停止済みなので起動も再試行もせず、所有権を照合したうえでペインを片付けて stopped になる。
-  assert.equal(f.launches.length, 0);
   assert.deepEqual(f.stops.map(request => request.termId), ['6']);
-  assert.equal(stateOf('two').status, 'stopped');
-  assert.equal(stateOf('two').termId, null);
-  assert.equal(stored.get('two').status, 'stopped');
-  assert.equal(f.notifications.filter(value => value.id === 'two').at(-1).status, 'stopped');
-  // 停止していない先頭は、復元されて動いている。
-  assert.equal(stateOf('one').status, 'running');
   await f.runtime.close();
 });
 
-test('A14: 復元の前に届いた再開・編集・削除は、復元の順番が来たときに正しく扱われる', { timeout: 5000 }, async () => {
+test('A14: 復元を止めている間に追加した定義は、登録されるまで停止が失敗し、記録を作らない。済んだら復元して停止できる', { timeout: 5000 }, async () => {
   const { f, stored, hold, stateOf } = pendingRestoreFixture();
-  stored.set('two', { ...stored.get('two'), stopped: true, status: 'stopped' });
   const releaseOne = hold('one');
   const reconciling = f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(stateOf('two').status, 'stopped');
-  // 再開が復元より先に届いても、復元の順番が来るまで起動せず、その後に起動する。
-  const resuming = f.runtime.resume('two');
-  assert.equal(f.launches.length, 0);
-  // 編集（定義の変更）と削除も、復元の前に届く。
+  const adding = f.runtime.reconcile({ agents: [agent('one'), agent('two'), agent('three')], error: '' });
+  assert.equal(stateOf('three'), undefined); // 登録は復元のあと
+  await assert.rejects(f.runtime.stop('three'), /not found/);
+  assert.equal(stored.has('three'), false);
+  releaseOne();
+  await reconciling; await adding;
+  assert.equal(stateOf('three').restoring, false);
+  assert.equal(stateOf('three').status, 'running');
+  await f.runtime.stop('three');
+  assert.equal(stateOf('three').status, 'stopped');
+  await f.runtime.close();
+});
+
+test('A14: 復元待ちの間に届いた編集・削除は、復元のあとに正しく扱われる', { timeout: 5000 }, async () => {
+  const { f, hold, stateOf } = pendingRestoreFixture();
+  const releaseOne = hold('one');
+  const reconciling = f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
+  await new Promise(resolve => setImmediate(resolve));
   const edited = f.runtime.reconcile({ agents: [{ ...agent('one'), role: '変更後' }, agent('two')], error: '' });
   releaseOne();
-  await reconciling; await resuming; await edited;
-  assert.equal(stateOf('two').status, 'running');
-  assert.equal(stored.get('two').stopped, false);
-  assert.equal(stateOf('two').termId, '6'); // 復元で所有権を照合した既存のペインを引き継ぐ
+  await reconciling; await edited;
   assert.equal(stateOf('one').status, 'running');
+  assert.equal(stateOf('one').termId, '5'); // 復元で所有権を照合した既存のペインを使う
   // 削除は復元の前に届いても、所有権を照合したうえでペインを片付けて記録を消す。
   const second = pendingRestoreFixture();
   const release = second.hold('one');
@@ -644,22 +661,92 @@ test('A14: 復元の前に届いた再開・編集・削除は、復元の順番
   assert.equal(second.stored.has('two'), false);
   assert.deepEqual(second.f.stops.map(request => request.termId), ['6']);
   assert.deepEqual(second.f.runtime.states().map(state => state.id), ['one']);
+  // 終了は復元の待ちの間に届いても、復元を終えてから受け付ける。
+  const third = pendingRestoreFixture();
+  const releaseThird = third.hold('one');
+  const reconcilingThird = third.f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
+  await new Promise(resolve => setImmediate(resolve));
+  const closing = third.f.runtime.close();
+  releaseThird();
+  await reconcilingThird; await closing;
+  assert.equal(third.f.launches.length, 0);
   await f.runtime.close(); await second.f.runtime.close();
 });
 
-test('A14: 登録だけ済んで復元していない entry は、調停が途中で失敗しても、次の調停で取り残されず復元される', { timeout: 5000 }, async () => {
-  let failSave = true;
+test('A14: 1件の保存の失敗は、ほかの定義の登録・復元を止めない。復元は進み、印は下り、保存は次の機会にやり直す', { timeout: 5000 }, async () => {
+  let failing = 2; // 登録時と復元後の保存を1回ずつ失敗させる
   const base = pendingRestoreFixture();
   const f = fixture({
     files: { read: id => base.stored.has(id) ? { ...base.stored.get(id) } : null, list: () => [],
-      save: value => { if (failSave && value.id === 'two') { failSave = false; throw new Error('ENOSPC'); } base.stored.set(value.id, { ...value }); }, remove: () => {} },
+      save: value => { if (failing > 0 && value.id === 'one') { failing--; throw new Error('ENOSPC'); } base.stored.set(value.id, { ...value }); }, remove: () => {} },
     restore: async request => ({ ...request, token: UUID }),
   });
-  await assert.rejects(f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' }), /ENOSPC/);
-  assert.equal(f.runtime.states().find(state => state.id === 'two').status, 'starting'); // 登録済みで未復元
+  await f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' }); // 保存の失敗では reject しない
+  const stateOf = id => f.runtime.states().find(state => state.id === id);
+  assert.deepEqual(f.runtime.states().map(state => state.id), ['one', 'two']);
+  // 失敗した 'one' も復元は進み、restoring が下りたことは画面へ通知される。
+  assert.equal(stateOf('one').restoring, false);
+  assert.equal(f.notifications.filter(value => value.id === 'one').at(-1).restoring, false);
+  assert.equal(stateOf('two').restoring, false);
+  assert.equal(stateOf('two').status, 'running');
+  // reconcile() を呼び直さず、tick() だけで保存がやり直され、停止できる。
+  await f.runtime.tick();
+  assert.equal(failing, 0);
+  assert.equal(base.stored.get('one').status, 'running');
+  await f.runtime.stop('one');
+  assert.equal(stateOf('one').status, 'stopped');
+  assert.equal(base.stored.get('one').stopped, true);
+  await f.runtime.close();
+});
+
+test('A18: 復元の失敗・例外が1件あっても、ほかの定義は復元され、失敗した定義の印も下りる。次の tick で復元をやり直す', { timeout: 5000 }, async () => {
+  const base = pendingRestoreFixture();
+  let failOne = 2; // 復元の1回目と、調停内の再試行の両方を失敗させる
+  const f = fixture({
+    files: { read: id => base.stored.has(id) ? { ...base.stored.get(id) } : null, list: () => [], save: value => base.stored.set(value.id, { ...value }), remove: () => {} },
+    restore: async request => {
+      if (request.id === 'one' && failOne > 0) { failOne--; throw new Error('process table unavailable'); }
+      return { ...request, token: UUID };
+    },
+  });
   await f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
-  const two = f.runtime.states().find(state => state.id === 'two');
-  assert.equal(two.status, 'running');
-  assert.equal(two.termId, '6');
+  const stateOf = id => f.runtime.states().find(state => state.id === id);
+  assert.equal(stateOf('one').restoring, false);
+  assert.equal(stateOf('one').status, 'error');
+  assert.equal(stateOf('two').restoring, false);
+  assert.equal(stateOf('two').status, 'running');
+  await f.runtime.tick(); // 所有権の復元をやり直す
+  assert.equal(stateOf('one').status, 'running');
+  await f.runtime.close();
+});
+
+test('復元が全て済んだときだけ onRestoreSettled を呼ぶ（復元待ち・復元の失敗が残る間と、定義が壊れている間は呼ばない）', { timeout: 5000 }, async () => {
+  let settled = 0;
+  let failing = true;
+  const base = pendingRestoreFixture();
+  const gate = new Map();
+  const f = fixture({
+    files: { read: id => base.stored.has(id) ? { ...base.stored.get(id) } : null, list: () => [], save: value => base.stored.set(value.id, { ...value }), remove: () => {} },
+    restore: async request => {
+      if (gate.has(request.id)) await gate.get(request.id);
+      if (request.id === 'one' && failing) throw new Error('process table unavailable');
+      return { ...request, token: UUID };
+    },
+    onRestoreSettled: () => { settled++; },
+  });
+  let release;
+  gate.set('two', new Promise(resolve => { release = resolve; }));
+  const reconciling = f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, 0); // 復元待ちの間
+  release();
+  await reconciling;
+  assert.equal(settled, 0); // 'one' の復元の失敗が残っている間
+  failing = false;
+  await f.runtime.tick();
+  assert.equal(settled, 1);
+  await f.runtime.reconcile({ agents: [], error: 'broken' });
+  await f.runtime.tick();
+  assert.equal(settled, 1); // 定義が壊れている間は呼ばない
   await f.runtime.close();
 });

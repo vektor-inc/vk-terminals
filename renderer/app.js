@@ -5606,7 +5606,8 @@ function togglePaneFocusMode(paneId) {
 }
 
 // グリッドのペインをサイドバーへ格納する。
-function stashPane(paneId, { renderNow = true } = {}) {
+// keepXtermOpen: 格納一覧のターミナルを開いたままにする（自動復旧の再格納で、入力中のペインの入力欄を失わないため）。
+function stashPane(paneId, { renderNow = true, keepXtermOpen = false } = {}) {
   flushPendingLayoutUpdate();
   if (!tree || !Array.isArray(tree.order)) return;
   const i = tree.order.indexOf(paneId);
@@ -5617,7 +5618,7 @@ function stashPane(paneId, { renderNow = true } = {}) {
   tree.stashOrder.push(paneId);
   // 格納直後は xterm を折り畳んだコンパクト表示にする。
   const t = terminals[paneId];
-  if (t) t.stashXtermOpen = false;
+  if (t && !keepXtermOpen) t.stashXtermOpen = false;
   // グリッドの寸法が変わるため手動リサイズ比率を均等に戻す。
   resetGridSizing();
   // 格納したペインにフォーカスがあった場合はグリッドの残ペインへ移す。
@@ -5737,7 +5738,9 @@ function releaseNormalPaneFocusMode() {
 
 // 常駐ペインをエリアいっぱいに表示する。別の表示中のもの（通常ペインの単独表示・ブラウザの広く表示・
 // 別の常駐）があれば切り替える。表示中のものをもう一度選んだらフォーカスだけ移す。
-function showResidentPane(paneId, { focus = true } = {}) {
+// preserveSidebar: 左右のサイドバーの開閉を変えない（自動復旧用。利用者が開いた・閉じた状態と、そこにあるフォーカスを動かさない）。
+// keepXtermOpenFor: 再格納しても、格納一覧のターミナルを開いたままにするペインの ID（自動復旧で、入力中のペインの入力欄を残す）。
+function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepXtermOpenFor = null } = {}) {
   flushPendingLayoutUpdate();
   if (!tree || !terminals[paneId]?.resident) return;
   residentHandoff.noteDisplayChoice();
@@ -5761,13 +5764,13 @@ function showResidentPane(paneId, { focus = true } = {}) {
       rowFr: Array.isArray(tree.rowFr) ? tree.rowFr.slice() : null,
       focusedPaneId,
     };
-    for (const id of stashedIds) stashPane(id, { renderNow: false });
+    for (const id of stashedIds) stashPane(id, { renderNow: false, keepXtermOpen: id === keepXtermOpenFor });
     tree.order.push(paneId);
     resetGridSizing();
   }
   focusedPaneId = paneId;
   render();
-  setSidebarOpen(shouldOpenSidebarForPane(window.innerWidth, getSidebarWidth()), { focusFirst: false });
+  if (!preserveSidebar) setSidebarOpen(shouldOpenSidebarForPane(window.innerWidth, getSidebarWidth()), { focusFirst: false });
   requestAnimationFrame(() => {
     fitAll();
     if (focus && isResidentShown(paneId)) focusPane(paneId);
@@ -5895,9 +5898,11 @@ const residentRecoveryTyping = new Map();
 // 復旧した新しい常駐ペインを表示する。終了の時点でフォーカスがターミナルの中にあったときだけ、新しいペインへフォーカスを移す。
 // 無かったときは、表示の切り替えの再描画で外れたフォーカスを元の場所へ戻す（別の場所にいた利用者から奪わない）。
 // フォーカスの移動は描画のあと（requestAnimationFrame）に行うため、実行の直前に利用者の操作が無いことを確かめ直す。
+// 自動の復旧は利用者の操作ではないため、左右のサイドバーの開閉は変えず（ブラウザの入力欄・サイドバーのボタンを動かさない）、
+// 入力中だった格納ペインのターミナルは、再格納しても開いたままにする。
 function showRecoveredResidentPane(paneId, typingInTerminal) {
   const before = typingInTerminal ? null : captureRenderFocus();
-  showResidentPane(paneId, { focus: false });
+  showResidentPane(paneId, { focus: false, preserveSidebar: true, keepXtermOpenFor: typingInTerminal ? null : terminalPaneIdOfFocus() });
   if (!typingInTerminal) { restoreRenderFocus(before); return; }
   const generation = residentHandoff.generation();
   requestAnimationFrame(() => {

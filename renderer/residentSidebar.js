@@ -54,18 +54,24 @@
   // 本体の状態を優先し、動作中（running）のときだけペイン側の既存の判定で細分する。
   // 動作中でも、ペインが未登録・CLI の生存が未確認（liveConfirmed）のあいだは起動中として扱う。
   // ランナーは CLI の起動前（claude --help の確認中など）から動いているため、ペインが待機して見えても CLI は動いていない。
+  // 状態がまだ届いていない定義（追加直後）と、復元が済んでいない常駐（restoring）も起動中として扱う。
   function statusKey(state, pane) {
-    if (!state) return 'starting';
+    if (!state || state.restoring === true) return 'starting';
     if (state.status === 'stopped') return 'stopped';
     if (state.status === 'error') return 'error';
     if (state.status !== 'running' || !pane || state.liveConfirmed !== true) return 'starting';
     return paneKey(pane);
   }
 
+  // 復元が済んでいない常駐か（状態がまだ届いていない定義を含む）。停止・再開は受け付けず、カードのボタンを押せなくする。
+  function isRestoring(state) {
+    return !state || state.restoring === true;
+  }
+
   // 停止の確認を出すかどうかを決める状態。確認は実際のペインの状態（処理中・裏作業・入力待ち）で決め、
   // 生存確認の印が無いだけで確認なしに止めない（アプリの起動し直しで復元した直後など）。
   function confirmKey(state, pane) {
-    if (state?.status === 'running' && pane) return paneKey(pane);
+    if (state?.status === 'running' && state.restoring !== true && pane) return paneKey(pane);
     return statusKey(state, pane);
   }
 
@@ -194,7 +200,7 @@
       const state = view.states.get(agent.id) || null;
       const pane = paneOf(state);
       const key = supported() ? statusKey(state, pane) : 'inactive';
-      return { agent, state, pane, key };
+      return { agent, state, pane, key, restoring: supported() && isRestoring(state) };
     }
 
     // ---- 描画（その場で書き換える） ----
@@ -205,7 +211,7 @@
     const setFlag = (el, name, on) => { if (on) setAttr(el, name, 'true'); else if (el.hasAttribute(name)) el.removeAttribute(name); };
 
     function updateCard(entry, model) {
-      const { agent, state, pane, key } = model;
+      const { agent, state, pane, key, restoring } = model;
       const operation = view.operations.get(agent.id) || null;
       const failure = view.failures.get(agent.id) || '';
       const shown = !!pane && getShownPaneId() === pane.paneId;
@@ -240,7 +246,8 @@
         setAttr(entry.toggle, 'data-action', action);
         setText(entry.toggle, text);
         setAttr(entry.toggle, 'aria-label', operation ? text : `${agent.name}を${label}`);
-        setAttr(entry.toggle, 'aria-disabled', operation ? 'true' : 'false');
+        // 復元が済むまで（状態が届くまでを含む）は押せない。aria-disabled のためフォーカスは失わない。
+        setAttr(entry.toggle, 'aria-disabled', operation || restoring ? 'true' : 'false');
       }
       setHidden(entry.failure, !failure);
       setText(entry.failure, failure);
@@ -404,14 +411,26 @@
     }
 
     async function onToggle(id) {
-      const entry = view.cards.get(id);
+      let entry = view.cards.get(id);
       const agent = view.definitions.find(item => item.id === id);
       if (!entry || !agent || view.operations.has(id) || entry.toggle.getAttribute('aria-disabled') === 'true') return;
-      const model = modelOf(agent);
-      const action = toggleAction(model.key);
+      let model = modelOf(agent);
+      if (model.restoring) return;
+      let action = toggleAction(model.key);
       if (action === 'stop') {
         const message = stopConfirmation(agent.name, confirmKey(model.state, model.pane), model.pane?.backgroundWorkRunning === true);
-        if (message && !(await confirmStop(message))) return;
+        if (message) {
+          if (!(await confirmStop(message))) return;
+          // 確認を開いている間に、状態が変わる・カードが作り直される・別の操作が始まることがある。確認後に今の状態を見直す。
+          // 停止済み・異常になっていたら、押した操作はもう意味がない（再開に読み替えない）。復元待ちに戻っていたら受け付けない。
+          const latest = view.cards.get(id);
+          if (!latest || view.operations.has(id) || !view.definitions.some(item => item.id === id)) return;
+          entry = latest;
+          model = modelOf(agent);
+          if (model.restoring) return;
+          action = toggleAction(model.key);
+          if (action !== 'stop') return;
+        }
       }
       view.operations.set(id, action);
       view.failures.delete(id);
@@ -553,5 +572,5 @@
     };
   }
 
-  return { STATUS, TEXT, statusKey, confirmKey, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
+  return { STATUS, TEXT, statusKey, confirmKey, isRestoring, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
 });

@@ -510,7 +510,7 @@ ipcMain.handle('resident-agents:read', event => {
 ipcMain.handle('resident-agents:save', (event, value) => {
   assertResidentDefinitionSender(event);
   const result = residentAgents.save(value);
-  if (result.ok) { reconcileResidents(); notifyResidentDefinitionsChanged(); }
+  if (result.ok) { reconcileResidents({ retryId: result.agent?.id }); notifyResidentDefinitionsChanged(); }
   return result;
 });
 ipcMain.handle('resident-agents:remove', (event, id) => {
@@ -3922,7 +3922,7 @@ function reconcileResidents(options) {
     try { if (cleanup || recovered) releaseUnownedResidentPanes(); } catch (error) { console.warn('Resident hand-off:', error.message); }
   };
   if (!residentRuntime) { done(); return; }
-  residentRuntime.reconcile(state).catch(error => console.error('Resident reconciliation:', error.message)).then(done);
+  residentRuntime.reconcile(state, { retryId: options?.retryId }).catch(error => console.error('Resident reconciliation:', error.message)).then(done);
 }
 async function handleResidentCommand(event, action, id) {
   assertResidentDefinitionSender(event);

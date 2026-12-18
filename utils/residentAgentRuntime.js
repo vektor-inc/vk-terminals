@@ -26,7 +26,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     return result;
   }
   // liveConfirmed は「この起動の CLI が生きていることを確かめた」印。画面への通知と states() にだけ載せ、記録（起動票のファイル）には保存しない。
+  // 外へ出す口（保存・通知・異常表示・状態の取得・会話の記録）は、定義が無くなった常駐には何も出さない（削除の通知は handOffDeleted だけが出す）。
   function publish(entry) {
+    if (!entry.desired) return;
     const serialized = JSON.stringify(entry.record);
     const shown = JSON.stringify(view(entry));
     if (entry.published === serialized && entry.publishedView === shown) return;
@@ -38,6 +40,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   // 1件の保存の失敗がほかの定義の登録・復元を止めないよう、1件ずつ捕まえる。保存に失敗しても画面への通知は出し、
   // 保存は次の publish（調停・周期の確認）でやり直す（published を更新しないため、差分として残る）。
   function publishSafe(entry) {
+    if (!entry.desired) return;
     try { publish(entry); } catch (error) {
       console.error('Resident state could not be saved:', error.message);
       const shown = JSON.stringify(view(entry));
@@ -48,6 +51,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   // 復元の前の entry は、前回保存された status・termId を「動いている」と見せない（記録そのものは変えない）。
   // restoring は「復元が済んでいない」印。通知と states() にだけ載せ、記録には保存しない。復元が済めば必ず下ろして通知する。
+  function showErrorPane(entry) {
+    if (entry.desired) showError(entry.record);
+  }
   function view(entry) {
     const confirmed = entry.liveConfirmed === true && !entry.restorePending;
     // ownershipPending は「所有権の復元に失敗していて、停止・再開を受け付けない」印。通知と states() にだけ載せ、記録には保存しない。
@@ -87,7 +93,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const failures = Math.min(MAX_FAILURES, entry.record.failures + 1);
     transition(entry, { failures, reason: reason || 'launch-failed', status: failures >= MAX_FAILURES ? 'error' : 'starting' });
     publishSafe(entry);
-    if (entry.record.status === 'error') showError(entry.record);
+    if (entry.record.status === 'error') showErrorPane(entry);
   }
   async function start(entry, replacing = false, screenCurrent = () => true) {
     const revision = entry.revision;
@@ -230,10 +236,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           take(restored);
         } catch (error) {
           if (error.residentPaneReleased) { entry.record.termId = null; entry.token = null; }
+          else if (!entry.desired) entry.ownedOnDelete = false; // 片付けの終了も失敗したペインは、定義が無ければ、終了をやり直さず手放す。
           throw error;
         }
       }
-      showError(entry.record); return;
+      showErrorPane(entry); return;
     }
     if (entry.record.termId && entry.record.definitionHash !== definitionHash(entry.desired)) {
       const revision = entry.revision;
@@ -249,12 +256,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   async function isolate(entry, operation) {
     try { await operation(); } catch (error) {
       console.warn('Resident operation:', error.message);
-      if (!entry.desired) return; // 処理の間に定義が無くなったものは、異常として保存・通知せず、削除の調停に任せる。
+      if (!entry.desired) return; // 処理の間に定義が無くなったものは、異常という結果を採用せず（状態を変えず）、削除の調停に任せる。
       transition(entry, { status: 'error', reason: error.reason || 'launch-failed' });
       publishSafe(entry);
     }
   }
-  function reconcile(state) {
+  // retryId: 保存した定義の ID。異常になっている常駐の失敗回数を戻して再試行するのは、その常駐だけ（ほかの常駐の保存・削除・読み直し・回復では戻さない）。
+  function reconcile(state, { retryId } = {}) {
     // 壊れた定義は「0 件」と区別し、既存ペインや記録を削除しない。
     validDefinitions = !state.error;
     if (!validDefinitions) return enqueue(() => {});
@@ -273,7 +281,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           retry(entry);
         }
       }
-      if (next && entry.record.status === 'error' && !entry.corrupt && !entry.restoreError && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) retry(entry);
+      if (next && entry.record.id === retryId && entry.record.status === 'error' && !entry.corrupt && !entry.restoreError && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) retry(entry);
       setDesired(entry, next);
     }
     return enqueue(async () => {
@@ -396,7 +404,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     reconcile,
     stop: id => setStopped(id, true),
     resume: id => setStopped(id, false),
-    states: () => [...entries.values()].map(view),
+    states: () => [...entries.values()].filter(entry => entry.desired).map(view),
     tick: () => enqueue(async () => {
       if (closed || !validDefinitions) return;
       // 調停が途中で止まって残った復元待ちを、監視・調停より先に復元する。
@@ -427,7 +435,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }),
     rememberConversation(id, token, conversationId) {
       const entry = entries.get(id);
-      if (!entry || entry.token !== token || !isValidConversationId(conversationId)) return false;
+      if (!entry || !entry.desired || entry.token !== token || !isValidConversationId(conversationId)) return false;
       entry.record.conversationId = conversationId;
       publishSafe(entry);
       return true;

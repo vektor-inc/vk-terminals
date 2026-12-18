@@ -366,7 +366,7 @@ for (const reason of ['cli-exited', 'launch-failed', 'launcher-timeout', 'cli-mi
     next.setLive(false); for (let i = 0; i < 3; i++) await next.runtime.tick();
     assert.equal(next.runtime.states()[0].failures, 3);
     const count = next.launches.length;
-    await next.runtime.reconcile({ agents: [agent()] });
+    await next.runtime.reconcile({ agents: [agent()] }, { retryId: 'one' }); // 同じ内容のまま保存した定義だけを再試行する
     assert.equal(next.launches.length, count + 1); assert.equal(next.runtime.states()[0].failures, 0);
     await next.runtime.stop('one');
     const stopped = fixture({ files: f.options.files }); await stopped.runtime.reconcile({ agents: [agent()] });
@@ -1212,8 +1212,7 @@ test('復元の途中に定義が無くなった常駐ペインの扱いを揃�
 // 異常表示用のペインの作成・生存確認の途中に定義が無くなった常駐の扱いを揃える。
 function retainFixture(retainErrorPane, overrides = {}) {
   const f = midRestoreFixture(async () => null, [], { launch: async () => { throw Object.assign(new Error('no CLI'), { reason: 'launch-failed' }); }, retainErrorPane, ...overrides });
-  const afterDelete = { notifications: 0, saves: 0 };
-  return { ...f, afterDelete };
+  return f;
 }
 async function driveToRetain(f) {
   await f.runtime.reconcile({ agents: [agent('one')], error: '' });
@@ -1286,3 +1285,206 @@ test('生存確認の途中に定義が無くなった常駐の扱いを揃え�
   } finally { console.warn = warn; }
   await f.runtime.close();
 });
+
+// 定義が無くなった常駐は、削除の要求を受けたあと、ランタイムの外へ出る口（保存・通知・異常表示・状態の取得・会話の記録・起動）から何も出さない。
+// 出てよいのは「削除の通知1回」と、規則で決めた終了・手放し（stops と forgotten で数える）だけ。場面ごとの違いは、表の drive に書く。
+function exitHarness(factory) {
+  const h = { showErrors: [], mark: null, seen: [], sessions: [], gates: { a: gateOf(), b: gateOf() } };
+  const options = factory(h);
+  h.f = midRestoreFixture(options.restore || (async () => null), options.stored || [], { showError: record => h.showErrors.push(record), ...(options.overrides || {}) });
+  h.deleteNow = () => {
+    h.mark = { saves: h.f.saves.length, notifications: h.f.notifications.length, showErrors: h.showErrors.length, stops: h.f.stops.length, launches: h.f.launches.length };
+    return h.f.runtime.reconcile({ agents: [], error: '' });
+  };
+  h.probe = () => { if (h.f.runtime.states().some(state => state.id === 'one')) h.seen.push('states'); };
+  h.session = token => h.sessions.push(h.f.runtime.rememberConversation('one', token, OTHER_UUID));
+  return h;
+}
+function assertOnlyDeletion(h, { stops, forgotten = ['one'] }) {
+  const { f, mark } = h;
+  assert.deepEqual(f.notifications.slice(mark.notifications).map(state => state.deleted), [true], '削除の通知1回のほかに通知が出た');
+  assert.equal(f.saves.length, mark.saves, '保存が出た');
+  assert.equal(h.showErrors.length, mark.showErrors, '異常表示が出た');
+  assert.equal(f.launches.length, mark.launches, '起動が出た');
+  assert.equal(f.stops.length - mark.stops, stops, '終了の回数');
+  assert.deepEqual(h.seen, [], '状態の取得に載った');
+  assert.deepEqual(h.sessions.filter(result => result !== false), [], '会話の記録を受け付けた');
+  assert.deepEqual(f.runtime.states(), []);
+  assert.deepEqual(f.forgotten, forgotten);
+  assert.equal(f.deletedCount('one'), 1);
+}
+const runningStop = h => async request => { h.f.stops.push(request); if (h.stopGate) await h.stopGate.promise; };
+const launchWithPane = h => async request => {
+  h.f.launches.push(request);
+  await h.gates.a.promise; request.onPane('9');
+  await h.gates.b.promise; h.session(request.token);
+  return { termId: '9', conversationId: UUID };
+};
+const failingLaunch = h => async request => { h.f.launches.push(request); throw Object.assign(new Error('no CLI'), { reason: 'launch-failed' }); };
+// 失敗が上限に届いたあとの調停で、異常表示用のペインの作成に入るところまで進める。
+async function driveToRetainPane(h) {
+  await h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  for (let i = 0; i < 2; i++) await h.f.runtime.tick();
+  const ticking = h.f.runtime.tick();
+  await tick();
+  return { ticking };
+}
+const retainScenario = (name, retainErrorPane, stops) => ({ name, stops,
+  build: h => ({ overrides: { launch: failingLaunch(h), retainErrorPane: retainErrorPane(h) } }),
+  drive: async h => {
+    const { ticking } = await driveToRetainPane(h);
+    const deleting = h.deleteNow(); h.probe(); h.gates.a.open(); await tick(); h.probe(); h.gates.b.open();
+    return [ticking, deleting];
+  } });
+const deleteScenarios = [
+  ...['before-onPane', 'after-onPane'].map(when => ({ name: `AI の起動の途中 (${when})`, stops: 1, // 起動し終えたペインは、削除の要求より前に作っていたので、起動の側が回収する
+    build: h => ({ overrides: { launch: launchWithPane(h), stop: runningStop(h) } }),
+    drive: async h => {
+      const reconciling = h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      await tick();
+      let deleting;
+      if (when === 'before-onPane') { deleting = h.deleteNow(); h.probe(); h.gates.a.open(); await tick(); }
+      else { h.gates.a.open(); await tick(); deleting = h.deleteNow(); h.probe(); }
+      h.gates.b.open();
+      return [reconciling, deleting];
+    } })),
+  retainScenario('異常表示用のペインの作成: 作成の途中に削除（コールバックの前）', h => async (record, onPane) => { await h.gates.a.promise; onPane({ termId: '9', token: UUID }); await h.gates.b.promise; return { termId: '9', token: UUID }; }, 1),
+  retainScenario('異常表示用のペインの作成: 作成の途中に削除（コールバックと戻りの間）', h => async (record, onPane) => { onPane({ termId: '9', token: UUID }); await h.gates.a.promise; return { termId: '9', token: UUID }; }, 1),
+  retainScenario('異常表示用のペインの作成: ペインを作れずに失敗', h => async () => { await h.gates.a.promise; throw Object.assign(new Error('no pane'), { reason: 'cli-missing' }); }, 0),
+  retainScenario('異常表示用のペインの作成: 作成に失敗し、片付けの終了も失敗（終了をやり直さず手放す）', h => async (record, onPane) => { onPane({ termId: '9', token: UUID }); await h.gates.a.promise; throw new Error('stop failed'); }, 0),
+  { name: 'カードからの停止の終了待ち（その間にセッションの通知）', stops: 0, // 終了は削除の要求より前に始まっている。削除は二重に終了しない
+    build: h => ({ overrides: { stop: runningStop(h) } }),
+    drive: async h => {
+      await h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      h.stopGate = gateOf();
+      const stopping = h.f.runtime.stop('one');
+      await tick();
+      const deleting = h.deleteNow(); h.probe(); h.session(h.f.launches[0].token);
+      h.stopGate.open();
+      return [stopping, deleting];
+    } },
+  { name: '削除の終了待ちの間のセッションの通知', stops: 1,
+    build: h => ({ overrides: { stop: runningStop(h) } }),
+    drive: async h => {
+      await h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      h.stopGate = gateOf();
+      const deleting = h.deleteNow();
+      await tick(); h.probe(); h.session(h.f.launches[0].token); h.probe();
+      h.stopGate.open();
+      return [deleting];
+    } },
+  { name: '周期の確認からの片付けの途中', stops: 0, // 片付けの終了は削除の要求より前に始まっている
+    build: h => ({ stored: [{ id: 'one', status: 'running', termId: '5', failures: 2 }], restore: async request => ({ ...request, token: UUID }),
+      overrides: { alive: async () => ({ exited: true, paneLost: true, reason: 'cli-exited' }), stop: runningStop(h) } }),
+    drive: async h => {
+      await h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      h.stopGate = gateOf();
+      const ticking = h.f.runtime.tick();
+      await tick();
+      const deleting = h.deleteNow(); h.probe(); h.stopGate.open();
+      return [ticking, deleting];
+    } },
+  ...['result', 'exception'].map(outcome => ({ name: `初回の復元の途中 (${outcome})`, stops: 0,
+    build: h => ({ stored: [{ id: 'one' }], restore: async request => { await h.gates.a.promise; if (outcome === 'exception') throw new Error('lsof failed'); return { ...request, token: UUID }; } }),
+    drive: async h => {
+      const reconciling = h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      await tick();
+      const deleting = h.deleteNow(); h.probe(); h.gates.a.open(); await tick(); h.probe();
+      return [reconciling, deleting];
+    } })),
+  { name: '復元に失敗したあとの再照合の途中', stops: 0,
+    build: h => { let calls = 0; return { stored: [{ id: 'one', stopped: true, status: 'stopped' }], restore: async request => { if (++calls === 1) throw new Error('lsof failed'); await h.gates.a.promise; return { ...request, token: UUID }; } }; },
+    drive: async h => {
+      const reconciling = h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      await tick();
+      const deleting = h.deleteNow(); h.probe(); h.gates.a.open();
+      return [reconciling, deleting];
+    } },
+  ...['result', 'exception'].map(outcome => ({ name: `周期の確認の生存確認の途中 (${outcome})`, stops: 1, // 削除を受けた時点で所有していたペインは終了する
+    build: h => ({ stored: [{ id: 'one', status: 'running' }], restore: async request => ({ ...request, token: UUID }),
+      overrides: { alive: async () => { await h.gates.a.promise; if (outcome === 'exception') throw new Error('ps failed'); return true; } } }),
+    drive: async h => {
+      await h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      const ticking = h.f.runtime.tick();
+      await tick();
+      const deleting = h.deleteNow(); h.probe(); h.gates.a.open();
+      return [ticking, deleting];
+    } })),
+];
+for (const scenario of deleteScenarios) {
+  test(`定義が無くなった常駐は外へ何も出さない: ${scenario.name}`, async () => {
+    const warn = console.warn; console.warn = () => {};
+    const h = exitHarness(scenario.build);
+    try {
+      await Promise.all(await scenario.drive(h));
+      await tick(); h.probe();
+      assertOnlyDeletion(h, { stops: scenario.stops });
+    } finally { console.warn = warn; }
+    await h.f.runtime.close();
+  });
+}
+
+test('定義が無くなった常駐は外へ何も出さない: 削除のあと調停の前に同じ ID の定義が戻ったら、状態が保存と通知へ出し直される', async () => {
+  const h = exitHarness(h => ({ overrides: { launch: launchWithPane(h), stop: runningStop(h) } }));
+  const first = h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  await tick();
+  const deleting = h.f.runtime.reconcile({ agents: [], error: '' });
+  h.gates.a.open(); await tick(); // 削除の間に出したペインの状態は、保存も通知もされない
+  assert.deepEqual(h.f.runtime.states(), []);
+  assert.equal(h.f.saves.some(record => record.termId === '9'), false);
+  const returning = h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  assert.equal(h.f.runtime.states().length, 1); // 戻った定義は、また状態の取得に載る
+  h.gates.b.open();
+  await Promise.all([first, deleting, returning]);
+  assert.equal(h.f.deletedCount('one'), 0);
+  assert.equal(h.f.saves.at(-1).termId, '9');
+  assert.equal(h.f.notifications.at(-1).termId, '9');
+  assert.equal(h.f.runtime.states()[0].termId, '9');
+  assert.equal(h.f.runtime.rememberConversation('one', h.f.launches[0].token, OTHER_UUID), true);
+  await h.f.runtime.close();
+});
+
+// 保存した定義だけを再試行する。ほかの常駐の保存・削除・追加では、異常のままの常駐の失敗回数を戻さない。
+function retryFixture() {
+  const attempts = [];
+  const f = fixture({ launch: async request => {
+    attempts.push(request.agent.id + ':' + request.agent.role);
+    if (request.agent.id === 'a') throw Object.assign(new Error('no CLI'), { reason: 'launch-failed' });
+    return { termId: String(10 + attempts.length), conversationId: UUID };
+  } });
+  return { ...f, attempts, count: id => attempts.filter(value => value.startsWith(id + ':')).length };
+}
+async function failToError(f) {
+  await f.runtime.reconcile({ agents: [agent('a'), agent('b')], error: '' });
+  for (let i = 0; i < 3; i++) await f.runtime.tick();
+  assert.equal(f.runtime.states().find(state => state.id === 'a').status, 'error');
+  return f.count('a');
+}
+for (const [label, state, options] of [
+  ['別の常駐の保存', [agent('a'), { ...agent('b'), role: '変更' }], { retryId: 'b' }],
+  ['別の常駐の追加', [agent('a'), agent('b'), agent('c')], { retryId: 'c' }],
+  ['別の常駐の削除', [agent('a')], {}],
+  ['読み直し・回復', [agent('a'), agent('b')], {}],
+]) {
+  test(`異常の常駐は、保存した定義だけを再試行する: ${label}では異常のまま`, async () => {
+    const f = retryFixture();
+    const before = await failToError(f);
+    await f.runtime.reconcile({ agents: state, error: '' }, options);
+    await f.runtime.tick();
+    assert.equal(f.count('a'), before);
+    const a = f.runtime.states().find(value => value.id === 'a');
+    assert.equal(a.status, 'error');
+    assert.equal(a.failures, 3);
+    await f.runtime.close();
+  });
+}
+for (const [label, role] of [['同じ内容のまま保存', ''], ['内容を変えて保存', '変更']]) {
+  test(`異常の常駐は、保存した定義だけを再試行する: ${label}すると再試行する`, async () => {
+    const f = retryFixture();
+    const before = await failToError(f);
+    await f.runtime.reconcile({ agents: [{ ...agent('a'), role: role || agent('a').role }, agent('b')], error: '' }, { retryId: 'a' });
+    assert.equal(f.count('a'), before + 1);
+    assert.equal(f.runtime.states().find(value => value.id === 'a').failures, 1); // 回数を 0 に戻して再試行し、1 回失敗した
+    await f.runtime.close();
+  });
+}

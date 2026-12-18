@@ -40,7 +40,7 @@ function collectKnowledge(root, limits = {}) {
         return;
       }
       if (stat.isSymbolicLink() || !stat.isFile()) { unread.push(file); return; }
-      if (!TEXT_EXTENSIONS.has(path.extname(file).toLowerCase())) return;
+      if (!TEXT_EXTENSIONS.has(path.extname(file).toLowerCase())) { unread.push(file); return; }
       if (stat.size > remaining) { unread.push(file); return; }
       // lstat 後の差し替えでも FIFO やリンクに追従して停止しない。
       descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);

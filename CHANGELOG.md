@@ -2,7 +2,7 @@
 
 - [ 機能追加 ] 常駐エージェントの名前・役割・ペルソナ・知識の定義を追加・編集・複製・削除する画面を追加（[#728](https://github.com/vektor-inc/vk-terminals/issues/728)）
 
-- [ 機能追加 ] 定義した常駐エージェントの専用ペイン起動・停止・会話を保った再開・定義更新・異常終了からの復旧に対応（[#729](https://github.com/vektor-inc/vk-terminals/issues/729)）
+- [ 機能追加 ] 定義した常駐エージェントの専用ペイン起動・停止・会話を保った再開・定義更新・ペイン位置を保った異常復旧に対応（Windows は常駐機能未対応）（[#729](https://github.com/vektor-inc/vk-terminals/issues/729)）
 
 ## 1.117.0
 

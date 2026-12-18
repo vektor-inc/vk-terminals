@@ -99,7 +99,7 @@ test('正常終了コード相当も予期しない終了は数え、3 回で止
   assert.equal(f.launches.length, 3);
   assert.equal(f.runtime.states()[0].status, 'error');
   assert.equal(f.runtime.states()[0].failures, 3);
-  assert.equal(f.runtime.states()[0].termId, null);
+  assert.equal(f.runtime.states()[0].termId, '1');
   await f.runtime.tick();
   assert.equal(f.launches.length, 3);
   f.setLive(true);
@@ -136,7 +136,7 @@ test('起動自体の失敗も3 回で止まり、定義が壊れても状態と
   await f.runtime.tick();
   assert.equal(count, 3);
   assert.equal(f.runtime.states()[0].status, 'error');
-  assert.match(f.runtime.states()[0].error, /launch unavailable/);
+  assert.match(f.runtime.states()[0].error, /定義を確かめて保存/);
 });
 
 test('起動待ち中に停止・削除が届いても遅れた起動を残さない', async () => {
@@ -282,4 +282,59 @@ test('起動準備中に画面が変わった編集は、失敗として数え�
   assert.equal(f.runtime.states()[0].status, 'running');
   assert.equal(f.runtime.states()[0].failures, 0);
   assert.equal(f.runtime.states()[0].termId, '1');
+});
+
+test('A3: 所有権の一時的な復元失敗は停止・再開・削除の前に再試行する', async () => {
+  for (const action of ['stop', 'resume', 'delete']) {
+    let recover = false;
+    const f = fixture({ restore: async () => { if (!recover) throw new Error('ps timeout'); return { termId: '8', token: UUID }; } });
+    await f.runtime.reconcile({ agents: [agent()], error: '' });
+    assert.equal(f.launches.length, 0);
+    recover = true;
+    if (action === 'delete') await f.runtime.reconcile({ agents: [], error: '' });
+    else await f.runtime[action]('one');
+    assert.equal(f.stops[0].termId, '8');
+    if (action === 'delete') assert.deepEqual(f.runtime.states(), []);
+  }
+});
+
+test('A10/U2: 3回失敗後も同じペインを残し、編集保存で同じペインを起動し直す', async () => {
+  const reasons = [];
+  const f = fixture({ showError: record => reasons.push(record.error) });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  f.setLive({ exited: true, reason: 'cli-exited' });
+  for (let i = 0; i < 3; i++) await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].termId, '1');
+  assert.ok(reasons.some(text => text.includes('定義を直して保存')));
+  assert.ok(f.launches.slice(1).every(request => request.termId === '1'));
+  await f.runtime.reconcile({ agents: [{ ...agent(), model: 'sonnet' }], error: '' });
+  assert.equal(f.launches.at(-1).termId, '1');
+  assert.equal(f.runtime.states()[0].failures, 0);
+});
+
+test('A4: 終了待ちの生存確認結果は失敗を加算しない', async () => {
+  let finish;
+  const f = fixture({ alive: () => new Promise(resolve => { finish = resolve; }) });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  const tick = f.runtime.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  const closing = f.runtime.close();
+  finish(false);
+  await Promise.all([tick, closing]);
+  assert.equal(f.runtime.states()[0].failures, 0);
+  assert.equal(f.launches.length, 1);
+});
+
+test('U2: 保持役なしでアプリを起動し直しても異常理由のペインを復元する', async () => {
+  const f = fixture();
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  f.setLive(false);
+  for (let i = 0; i < 3; i++) await f.runtime.tick();
+  const next = fixture({ files: f.options.files, retainErrorPane: async () => ({ termId: '9', token: UUID }) });
+  await next.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(next.runtime.states()[0].status, 'error');
+  assert.equal(next.runtime.states()[0].termId, '9');
+  assert.equal(next.launches.length, 0);
+  await next.runtime.stop('one');
+  assert.equal(next.stops[0].termId, '9');
 });

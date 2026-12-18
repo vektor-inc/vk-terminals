@@ -146,3 +146,15 @@ test('起動票はリンク・FIFO・過大ファイルを開かず、列挙も�
   files.save(record());
   assert.deepEqual(files.list().map(value => value.id), ['../unsafe']);
 });
+
+test('A8: 直接指定した未対応形式も最初に読む場所に残す', () => {
+  const { collectKnowledge } = require('../utils/residentAgentInstructions');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-unread-'));
+  try {
+    for (const extension of ['html', 'pdf']) {
+      const file = path.join(directory, `document.${extension}`);
+      fs.writeFileSync(file, 'document');
+      assert.deepEqual(collectKnowledge(file).unread, [file]);
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});

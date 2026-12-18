@@ -302,7 +302,10 @@ const backgroundWork = createBackgroundWorkStore({
   onChange: (id, running) => {
     if (win && !win.isDestroyed()) win.webContents.send('terminal:background-work', id, running);
   },
-  onSession: (id, generation, session) => saveHolderBackgroundWorkOwner(id, generation, session),
+  onSession: (id, generation, session) => {
+    saveHolderBackgroundWorkOwner(id, generation, session);
+    if (agentGenerations.get(String(id)) === generation) residentAdapter?.rememberSession(String(id), session.session);
+  },
 });
 const backgroundWorkTimer = setInterval(() => { backgroundWork.poll().catch(() => {}); }, 1000);
 backgroundWorkTimer.unref();
@@ -1731,6 +1734,8 @@ function compareSemver(a, b) {
  * @returns {Promise<void>}
  */
 async function cleanupPtys() {
+  clearInterval(residentTimer);
+  await residentRuntime?.close();
   // 生死の記録を閉じる前に、次の起動で作り直すための AI 本体の PID と起動時刻を残す。
   try { saveHolderBackgroundWorkOwners(); }
   catch (error) { console.warn(`${LOG_PREFIX} holder background work save failed:`, error); }
@@ -3733,7 +3738,7 @@ let residentRuntime = null;
 let residentAdapter = null;
 let residentTimer = null;
 function startResidents() {
-  if (globalPlainMode || SETUP_SHELL || residentRuntime) {
+  if (process.platform === 'win32' || globalPlainMode || SETUP_SHELL || residentRuntime) {
     residentAdapter?.protect();
     return;
   }
@@ -3804,7 +3809,9 @@ function reconcileResidents() {
 }
 async function handleResidentCommand(event, action, id) {
   if (event.sender !== win?.webContents) throw new Error('Invalid resident IPC sender');
-  if (action === 'states') return residentRuntime?.states() || [];
+  if (action === 'states') return process.platform === 'win32'
+    ? residentAgents.read().agents.map(agent => ({ id: agent.id, status: 'error', termId: null, reason: 'platform-unsupported', error: 'Windows では常駐エージェントを利用できません。' }))
+    : residentRuntime?.states() || [];
   if (!residentRuntime || typeof id !== 'string') throw new Error('Resident runtime unavailable');
   await residentRuntime[action](id);
   return residentRuntime.states();
@@ -4971,6 +4978,11 @@ function startHttpApi() {
             return;
           }
 
+          if (residentAdapter?.owns(termId) && parsed?.lock?.close !== false) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'resident pane is protected' }));
+            return;
+          }
           const rawLock = parsed?.lock;
           let lock = null;
           if (rawLock === null) {
@@ -5702,6 +5714,11 @@ function startHttpApi() {
         if (!ptys.has(String(termId))) {
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'terminal ' + termId + ' not found' }));
+          return;
+        }
+        if (residentAdapter?.owns(String(termId))) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'resident pane is protected' }));
           return;
         }
         const requestId = String(nextClosePaneRequestId++);

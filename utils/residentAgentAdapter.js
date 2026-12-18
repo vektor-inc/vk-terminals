@@ -1,7 +1,8 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { listProcessTable, isSameProcessStart } = require('./agentLifecycle');
+const { residentError } = require('./residentAgentErrors');
 const { randomUUID } = require('node:crypto');
 const { agentKey, atomicWrite, createResidentFiles, readPrivateJson } = require('./residentAgentFiles');
 const { buildResidentInstructions } = require('./residentAgentInstructions');
@@ -25,8 +26,9 @@ function isResidentPane(directory, id, pane, holder) {
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, holder, restoreLifecycle, listPtys }) {
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, holder, restoreLifecycle, listPtys, listProcesses = listProcessTable }) {
   const owners = new Map();
+  const displayedErrors = new Map();
   let runtime;
   function protectPane(id) { send('terminal:set-lock', id, { close: false }); }
   async function restore(record) {
@@ -42,7 +44,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       }
       if (config.id === record.id && config.token === token) candidates.push({ id, token, file, config });
     }
-    if (candidates.length > 1) throw new Error('Multiple resident panes claim this definition');
+    if (candidates.length > 1 && record.removing) {
+      for (const c of candidates) { owners.set(String(c.id), { token: c.token, file: c.file, id: record.id }); await stop({ termId: String(c.id), token: c.token }); }
+      return null;
+    }
+    if (candidates.length > 1) {
+      // 曖昧なときは選ばず、全候補を保護・削除できるよう所有権だけ登録する。
+      for (const c of candidates) { owners.set(String(c.id), { token: c.token, file: c.file, id: record.id }); protectPane(c.id); }
+      throw residentError('duplicate-panes', 'Multiple resident panes claim this definition');
+    }
     if (!candidates.length) return null;
     const candidate = candidates[0];
     record = { ...record, termId: candidate.id, ownerToken: candidate.token };
@@ -53,7 +63,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       const result = readPrivateJson(file + '.result');
       if (result.token === record.ownerToken && !result.exited) await restoreLifecycle(record.termId, result.pid);
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+      console.warn('Resident lifecycle restoration:', error.message);
     }
     protectPane(record.termId);
     let result;
@@ -62,10 +72,12 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const conversationId = result?.conversationId || config.conversationId || config.sessionId || null;
     if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('Invalid resident conversation');
     return { token: record.ownerToken, termId: record.termId, engine: config.engine, definitionHash: config.definitionHash,
-      conversationId };
+      conversationId: config.engine === 'claude' ? config.conversationId || record.conversationId || conversationId : conversationId, cwd: config.cwd || getPty(record.termId)?.cwd };
   }
-  async function launch({ agent, agents, conversationId, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart }) {
-    const cwd = getStartupDir();
+  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart }) {
+    let cwd = recordedCwd || getPty(existingTermId)?.cwd || getStartupDir();
+    try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
+    cwd = fs.realpathSync(cwd);
     if (conversationId) {
       const found = agent.engine === 'claude'
         ? (await locateClaudeConversation({ conversationId, cwd, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude') })).ok
@@ -75,7 +87,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const instructionsFile = files.writeInstructions(agent.id, buildResidentInstructions(agent, agents));
     const file = launchFile(dataDirectory, agent.id, token);
     const sessionId = agent.engine === 'claude' && !conversationId ? randomUUID() : null;
-    const config = { id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, definitionChanged, definitionHash: require('./residentAgentRuntime').definitionHash(agent) };
+    const config = { cwd, id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, definitionChanged, definitionHash: require('./residentAgentRuntime').definitionHash(agent) };
     atomicWrite(file, JSON.stringify(config));
     if (!isCurrent()) return null;
     const pane = existingTermId && owners.has(existingTermId) && getPty(existingTermId)
@@ -102,41 +114,83 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (previousOwner) {
         fs.rmSync(previousOwner.file, { force: true }); fs.rmSync(previousOwner.file + '.result', { force: true });
       }
-      return { termId, conversationId: conversationId || sessionId };
-    } catch (error) { await stop({ termId, token }); error.residentPaneReleased = true; throw error; }
+      return { termId, conversationId: conversationId || sessionId, cwd };
+    } catch (error) {
+      // 所有権の移行前なら旧ペインに触れず、次の調停で同じ場所を使う。
+      if (!previousOwner && owners.get(termId)?.token === token) {
+        await stop({ termId, token }); error.residentPaneReleased = true;
+      }
+      throw error;
+    }
   }
   async function stop(record) {
     const owner = owners.get(record.termId);
-    if (!owner || owner.token !== record.token) return;
+    if (!owner || owner.token !== record.token) throw residentError('ownership-mismatch', 'Resident ownership mismatch');
     await stopPane(record.termId);
     owners.delete(record.termId);
     fs.rmSync(owner.file, { force: true }); fs.rmSync(owner.file + '.result', { force: true });
   }
   async function alive(record) {
     const owner = owners.get(record.termId);
-    if (!owner || owner.token !== record.token || !getPty(record.termId)) return false;
+    if (!owner || owner.token !== record.token) return null;
+    if (!getPty(record.termId)) return { exited: true, paneLost: true, reason: 'cli-exited' };
     try {
       const result = readPrivateJson(owner.file + '.result');
       if (result.token !== owner.token) throw new Error('Resident launch ownership mismatch');
-      if (result.conversationId) runtime.rememberConversation(owner.id, owner.token, result.conversationId);
+      if (result.conversationId && record.engine === 'codex') runtime.rememberConversation(owner.id, owner.token, result.conversationId);
       if (result.exited) {
-        return { exited: true, error: result.error, permanent: result.error?.includes('Claude Code を更新') };
+        return { exited: true, reason: result.reason || 'cli-exited', permanent: ['claude-outdated', 'cli-missing'].includes(result.reason) };
       }
-      try {
-        const command = execFileSync('ps', ['-p', String(result.pid), '-o', 'args='], { encoding: 'utf8', timeout: 2000 });
-        if (!command.includes(owner.file)) return false;
-      } catch { return false; }
+      let processes;
+      try { processes = await listProcesses(); } catch { return null; }
+      const process = processes.get(result.pid);
+      if (!process) return false;
+      if (!result.lstart) return null;
+      if (!isSameProcessStart(process.lstart, result.lstart)) return false;
       return true;
     } catch (error) {
       if (error.code === 'ENOENT') {
         const age = Date.now() - fs.statSync(owner.file).mtimeMs;
-        if (age > 30000) return { exited: true, error: 'Resident launcher did not start' };
+        if (age > 30000) return { exited: true, reason: 'launcher-timeout' };
         return null;
       }
       throw error;
     }
   }
   return { launch, stop, restore, alive,
+    async retainErrorPane(record) {
+      const pane = await createPane(record.cwd || getStartupDir());
+      const termId = String(pane?.termId || '');
+      if (!/^\d+$/.test(termId)) throw new Error('Resident error pane creation failed');
+      const token = randomUUID();
+      const file = launchFile(dataDirectory, record.id, token);
+      atomicWrite(file, JSON.stringify({ ...record, token }));
+      atomicWrite(file + '.result', JSON.stringify({ token, exited: true, reason: record.reason, conversationId: record.conversationId }));
+      owners.set(termId, { token, file, id: record.id });
+      const p = getPty(termId);
+      if (p?.isTmuxPane) holder().command(['set-option', '-w', '-t', p.windowId, '@vk_resident_token', token]);
+      protectPane(termId);
+      return { token, termId };
+    },
+    showError(record) {
+      const key = record.ownerToken + record.error;
+      if (displayedErrors.get(record.termId) === key) return;
+      displayedErrors.set(record.termId, key);
+      const pane = getPty(record.termId);
+      if (pane) {
+        const text = '\r\n' + record.error.replace(/[\x00-\x1f\x7f]/g, ' ') + '\r\n';
+        // ランナーも終了時に同じ理由を出す。ここではシェル入力には送らない。
+        send('terminal:data', record.termId, text);
+      }
+    },
+    rememberSession(termId, conversationId) {
+      const owner = owners.get(termId);
+      if (!owner || !isValidConversationId(conversationId)) return;
+      // 復元時にも起動票の古い ID へ戻らないよう同期する。
+      const config = readPrivateJson(owner.file);
+      atomicWrite(owner.file, JSON.stringify({ ...config, conversationId }));
+      runtime?.rememberConversation(owner.id, owner.token, conversationId);
+    },
     setRuntime(value) { runtime = value; },
     owns: id => owners.has(String(id)),
     protect() { for (const id of owners.keys()) protectPane(id); },

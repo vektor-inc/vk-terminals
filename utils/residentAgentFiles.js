@@ -50,9 +50,12 @@ function validateRecord(value, id) {
     || !(value.conversationId === null || isValidConversationId(value.conversationId))
     || !Number.isSafeInteger(value.failures) || value.failures < 0 || value.failures > 3
     || (value.ownerToken !== undefined && !isValidConversationId(value.ownerToken))
+    || (value.cwd !== undefined && (typeof value.cwd !== 'string' || !path.isAbsolute(value.cwd) || /[\x00-\x1f\x7f]/.test(value.cwd)))
+    || (value.reason !== undefined && typeof value.reason !== 'string')
     || typeof value.error !== 'string' || typeof value.definitionHash !== 'string') throw new Error('invalid resident record');
   return { version: 1, id, engine: value.engine, stopped: value.stopped, status: value.status,
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
+    ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
     error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}) };
 }
 
@@ -132,7 +135,7 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
   }
   const args = selectedModel ? ['--model', selectedModel] : [];
   if (engine === 'claude') {
-    if (!supportsSnapshot) throw new Error('Claude Code を更新してください（--system-prompt-snapshot が必要です）');
+    if (!supportsSnapshot) throw Object.assign(new Error('Claude Code を最新版に更新してから、アプリを起動し直してください。'), { reason: 'claude-outdated' });
     if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
     args.push('--system-prompt-snapshot', 'off', '--append-system-prompt-file', instructionsFile);
     if (conversationId) args.push('--resume', conversationId);

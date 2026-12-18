@@ -20,7 +20,7 @@ if (!resident) { setInterval(()=>{},1000); } else {
 let id = args.includes('--resume') ? args[args.indexOf('--resume')+1] : args[0]==='resume' ? args[1] : args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : crypto.randomUUID();
 let fd;
 if(engine==='codex') {
-const dir=path.join(process.env.HOME,'.codex/sessions/2026/12/18');fs.mkdirSync(dir,{recursive:true});fd=fs.openSync(path.join(dir,'rollout-2026-12-18T00-00-00-'+id+'.jsonl'),'a');
+const dir=path.join(process.env.HOME,'.codex/sessions/2026/12/18');fs.mkdirSync(dir,{recursive:true});fd=fs.openSync(path.join(dir,'rollout-2026-12-18T00-00-00-'+id+'.jsonl'),'a');fs.writeSync(fd,JSON.stringify({type:'session_meta',payload:{id,source:'cli'}})+'\\n');
 } else {
 const dir=path.join(process.env.HOME,'.claude/projects',process.cwd().replace(/[^a-zA-Z0-9]/g,'-'));fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,id+'.jsonl'),'{}');
 }
@@ -46,7 +46,8 @@ for (const engine of ['claude', 'codex']) {
   test(`${engine}: 常駐起動から停止・再開・異常復旧・削除まで`, async () => {
     let running;
     try {
-      running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-runtime-', launchAi: true,
+      const port = await getFreePort();
+      running = await launchAppAndWait({ port, prefix: 'resident-runtime-', launchAi: true,
         env: { SHELL: '/bin/zsh' }, config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }), seedHome: home => seed(home, engine) });
       let { win, tmpHome } = running;
       await expect.poll(() => launches(tmpHome).length, { timeout: 30000 }).toBe(1);
@@ -60,6 +61,14 @@ for (const engine of ['claude', 'codex']) {
       expect(launches(tmpHome)[0].args.join(' ')).not.toContain('ROLE_ALPHA');
       expect(launches(tmpHome)[0].cwd).toBe(fs.realpathSync(tmpHome));
       const termId = first.termId;
+      // A1: 常駐ペインだけは HTTP からも閉じる・保護解除を拒否する。
+      for (const [endpoint, body, expected] of [
+        ['close-pane', { termId }, 409], ['set-lock', { termId, lock: null }, 409],
+        ['set-lock', { termId, lock: { close: true } }, 409], ['set-lock', { termId, lock: { close: false } }, 200],
+      ]) {
+        const response = await fetch(`http://127.0.0.1:${port}/api/${endpoint}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        expect(response.status).toBe(expected);
+      }
       // 閉じる要求を直接送ってもプロセスは残る。
       await win.evaluate(id => window.VKIpc.send('terminal:kill', id), termId);
       expect((await states(win))[0].termId).toBe(termId);
@@ -81,6 +90,7 @@ for (const engine of ['claude', 'codex']) {
       await ipc(win, 'resume', 'resident-one');
       await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(3);
       expect(launches(tmpHome)[2].id).toBe(first.conversationId);
+      const recoveryTermId = (await states(win))[0].termId;
       // 外部から CLI を3回終え、同じ会話での復旧と連続失敗の上限を確認する。
       for (let index = 3; index <= 5; index++) {
         process.kill(launches(tmpHome)[index - 1].pid, 'SIGTERM');
@@ -91,6 +101,9 @@ for (const engine of ['claude', 'codex']) {
       }
       await expect.poll(async () => (await states(win))[0]?.status, { timeout: 15000 }).toBe('error');
       expect((await states(win))[0].failures).toBe(3);
+      expect((await states(win))[0].termId).toBe(recoveryTermId);
+      expect((await states(win))[0].reason).toBe('cli-exited');
+      expect((await states(win))[0].error).toContain('定義を直して保存');
       await ipc(win, 'resume', 'resident-one');
       await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(6);
       const deadPid = launches(tmpHome)[5].pid;

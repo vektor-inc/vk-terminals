@@ -1,0 +1,220 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { createResidentRuntime, STABLE_RUNNING_MS } = require('../utils/residentAgentRuntime');
+const UUID = '11111111-1111-4111-8111-111111111111';
+const OTHER_UUID = '22222222-2222-4222-8222-222222222222';
+const agent = (id = 'one') => ({ id, engine: 'claude', model: '', name: id, role: '実装', persona: '', knowledge: [] });
+function fixture(overrides = {}) {
+  const stored = new Map();
+  const launches = [];
+  const stops = [];
+  const notifications = [];
+  let time = 2000;
+  let live = true;
+  let idle = null;
+  const options = {
+    files: { read: id => stored.has(id) ? { ...stored.get(id) } : null,
+      save: record => stored.set(record.id, { ...record }), remove: id => stored.delete(id) },
+    launch: async request => {
+      launches.push(request);
+      return { termId: String(launches.length), conversationId: request.conversationId || UUID };
+    },
+    stop: async request => { stops.push(request); },
+    restore: async () => null,
+    screen: async () => idle,
+    isScreenCurrent: () => true,
+    alive: async () => live,
+    now: () => time,
+    notify: value => notifications.push(value),
+    ...overrides,
+  };
+  const runtime = createResidentRuntime(options);
+  return { runtime, stored, launches, stops, options, notifications,
+    setTime: value => { time = value; }, setLive: value => { live = value; }, setScreen: value => { idle = value; } };
+}
+function idleScreen(text = '', engine = 'claude') {
+  return { engine, status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2 + text.length, cursorY: 0,
+    lines: [{ text: `${engine === 'claude' ? '❯' : '›'} ${text}` }, { text: '────' }, { text: '? for shortcuts' }] };
+}
+
+test('定義ごとに一度だけ起動し、停止と会話はランタイムを作り直しても残る', async () => {
+  const f = fixture();
+  await f.runtime.reconcile({ agents: [agent(), agent('two')], error: '' });
+  await f.runtime.reconcile({ agents: [agent(), agent('two')], error: '' });
+  assert.equal(f.launches.length, 2);
+  await f.runtime.stop('one');
+  assert.equal(f.stored.get('one').stopped, true);
+  assert.equal(f.stops.length, 1);
+  await f.runtime.close();
+  const next = fixture({ files: f.options.files });
+  await next.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(next.launches.length, 0);
+  await next.runtime.resume('one');
+  assert.equal(next.launches[0].conversationId, UUID);
+  assert.equal(next.runtime.states()[0].status, 'running');
+});
+
+test('編集は待機と空の入力枠を待ち、最新の定義だけを同じ会話へ反映する', async () => {
+  const f = fixture();
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  f.setScreen(idleScreen('書きかけ'));
+  await f.runtime.reconcile({ agents: [{ ...agent(), role: '変更1' }], error: '' });
+  await f.runtime.reconcile({ agents: [{ ...agent(), role: '変更2' }], error: '' });
+  assert.equal(f.stops.length, 0);
+  for (const state of [null, { ...idleScreen(), status: 'running' }, { ...idleScreen(), status: 'waiting' },
+    { ...idleScreen(), backgroundWorkRunning: true }, { ...idleScreen(), bracketedPaste: false }]) {
+    f.setScreen(state);
+    await f.runtime.tick();
+    assert.equal(f.launches.length, 1);
+  }
+  f.setScreen(idleScreen());
+  await f.runtime.tick();
+  assert.equal(f.stops.length, 1);
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.launches[1].agent.role, '変更2');
+  assert.equal(f.launches[1].conversationId, UUID);
+});
+
+test('エンジンを切り替えると会話を捨て、ほかの定義の変更だけでは再起動しない', async () => {
+  const f = fixture();
+  f.setScreen(idleScreen());
+  await f.runtime.reconcile({ agents: [agent(), agent('two')], error: '' });
+  await f.runtime.reconcile({ agents: [{ ...agent(), engine: 'codex' }, agent('two')], error: '' });
+  assert.equal(f.launches.length, 3);
+  assert.equal(f.launches[2].conversationId, null);
+  assert.equal(f.stops.length, 1);
+  assert.equal(f.launches[2].agents.length, 2);
+});
+
+test('正常終了コード相当も予期しない終了は数え、3 回で止めて再開で回数を戻す', async () => {
+  const f = fixture();
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  f.setLive(false);
+  for (let index = 0; index < 3; index++) await f.runtime.tick();
+  assert.equal(f.launches.length, 3);
+  assert.equal(f.runtime.states()[0].status, 'error');
+  assert.equal(f.runtime.states()[0].failures, 3);
+  assert.equal(f.runtime.states()[0].termId, null);
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 3);
+  f.setLive(true);
+  await f.runtime.resume('one');
+  assert.equal(f.launches.length, 4);
+  assert.equal(f.runtime.states()[0].failures, 0);
+  assert.equal(f.launches[3].conversationId, UUID);
+});
+
+test('安定稼働後に連続回数を戻し、生存が不明なときは再起動しない', async () => {
+  const f = fixture();
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  f.setLive(false);
+  await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].failures, 1);
+  f.setLive(null);
+  f.setTime(2000 + STABLE_RUNNING_MS);
+  await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].failures, 1);
+  f.setLive(true);
+  await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].failures, 0);
+});
+
+test('起動自体の失敗も3 回で止まり、定義が壊れても状態とペインを削除しない', async () => {
+  let count = 0;
+  const f = fixture({ launch: async () => { count++; throw new Error('launch unavailable'); } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await f.runtime.reconcile({ agents: [], error: 'broken' });
+  await f.runtime.tick();
+  assert.equal(count, 1);
+  assert.equal(f.stored.size, 1);
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await f.runtime.tick();
+  assert.equal(count, 3);
+  assert.equal(f.runtime.states()[0].status, 'error');
+  assert.match(f.runtime.states()[0].error, /launch unavailable/);
+});
+
+test('起動待ち中に停止・削除が届いても遅れた起動を残さない', async () => {
+  let complete;
+  let started;
+  const barrier = new Promise(resolve => { started = resolve; });
+  const f = fixture({ launch: () => { started(); return new Promise(resolve => { complete = resolve; }); } });
+  const reconciling = f.runtime.reconcile({ agents: [agent()], error: '' });
+  await barrier;
+  const stopping = f.runtime.stop('one');
+  const deleting = f.runtime.reconcile({ agents: [], error: '' });
+  complete({ termId: '42', conversationId: UUID });
+  await Promise.all([reconciling, stopping, deleting]);
+  assert.equal(f.stops.length, 1);
+  assert.equal(f.stops[0].termId, '42');
+  assert.deepEqual(f.runtime.states(), []);
+  assert.equal(f.stored.size, 0);
+});
+
+test('保持役から照合済みのペインを復元し、重複起動せず、削除はそのペインを止める', async () => {
+  const f = fixture();
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await f.runtime.close();
+  const next = fixture({ files: f.options.files, restore: async () => ({ token: 'verified-owner' }) });
+  await next.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(next.launches.length, 0);
+  assert.equal(next.runtime.states()[0].termId, '1');
+  assert.equal(next.runtime.rememberConversation('one', 'wrong-owner', OTHER_UUID), false);
+  assert.equal(next.runtime.rememberConversation('one', 'verified-owner', OTHER_UUID), true);
+  await next.runtime.reconcile({ agents: [], error: '' });
+  assert.equal(next.stops[0].token, 'verified-owner');
+  assert.equal(next.stored.size, 0);
+});
+
+test('終了待ちに次の編集と停止が届いたら、次の起動を取りやめる', async () => {
+  let stopping;
+  let complete;
+  const barrier = new Promise(resolve => { stopping = resolve; });
+  const f = fixture({ stop: () => { stopping(); return new Promise(resolve => { complete = resolve; }); } });
+  f.setScreen(idleScreen());
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  const editing = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' });
+  await barrier;
+  const stopped = f.runtime.stop('one');
+  complete();
+  await Promise.all([editing, stopped]);
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.runtime.states()[0].status, 'stopped');
+});
+
+for (const engine of ['claude', 'codex']) {
+  test(`${engine}: 同じエンジンのモデル編集は会話を保ち、終了開始後は起動しない`, async () => {
+    const f = fixture();
+    f.setScreen(idleScreen('', engine));
+    const definition = { ...agent(), engine };
+    await f.runtime.reconcile({ agents: [definition], error: '' });
+    await f.runtime.reconcile({ agents: [{ ...definition, model: engine === 'claude' ? 'sonnet' : 'gpt-5.4' }], error: '' });
+    assert.equal(f.launches.length, 2);
+    assert.equal(f.launches[1].conversationId, UUID);
+    await f.runtime.close();
+    await f.runtime.tick();
+    await f.runtime.reconcile({ agents: [definition], error: '' });
+    assert.equal(f.launches.length, 2);
+  });
+}
+
+test('停止に失敗したペインがあるときは二重に起動しない', async () => {
+  const f = fixture({ stop: async () => { throw new Error('stop failed'); } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await assert.rejects(f.runtime.stop('one'), /stop failed/);
+  assert.equal(f.stored.get('one').stopped, true);
+  await f.runtime.resume('one');
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.runtime.states()[0].termId, '1');
+});
+
+
+test('入力枠の確認後に画面が変わったら編集の反映を待つ', async () => {
+  const f = fixture({ isScreenCurrent: () => false });
+  f.setScreen(idleScreen());
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' });
+  assert.equal(f.stops.length, 0);
+  assert.equal(f.launches.length, 1);
+});

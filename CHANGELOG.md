@@ -2,6 +2,8 @@
 
 - [ 機能追加 ] 常駐エージェントの名前・役割・ペルソナ・知識の定義を追加・編集・複製・削除する画面を追加（[#728](https://github.com/vektor-inc/vk-terminals/issues/728)）
 
+- [ 機能追加 ] 常駐エージェント起動に向けた状態保存・知識の読み込み・再起動制御の基盤を追加（アプリ本体への接続は未完了、[#729](https://github.com/vektor-inc/vk-terminals/issues/729)）
+
 ## 1.117.0
 
 - [ 機能追加 ] アプリ内ブラウザでページ内のキーワード検索と一致箇所の前後移動に対応（[#726](https://github.com/vektor-inc/vk-terminals/issues/726)）

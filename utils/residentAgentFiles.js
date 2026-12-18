@@ -1,0 +1,106 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash, randomUUID } = require('node:crypto');
+const { isValidConversationId, isValidModelForEngine } = require('../renderer/claudeModel');
+
+function agentKey(id) {
+  if (typeof id !== 'string' || !id) throw new Error('invalid resident id');
+  return createHash('sha256').update(id).digest('hex');
+}
+
+// 利用者の ID をパスに使わず、実体の専用ディレクトリだけに記録する。
+function privateDirectory(directory) {
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid && stat.uid !== process.getuid())) throw new Error('unsafe resident directory');
+  fs.chmodSync(directory, 0o700);
+}
+
+function atomicWrite(file, text) {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  let created = false;
+  try {
+    const descriptor = fs.openSync(temporary, 'wx', 0o600);
+    created = true;
+    try { fs.writeFileSync(descriptor, text); } finally { fs.closeSync(descriptor); }
+    fs.renameSync(temporary, file);
+  } finally {
+    if (created) fs.rmSync(temporary, { force: true });
+  }
+}
+
+function validateRecord(value, id) {
+  if (!value || value.version !== 1 || value.id !== id || !['claude', 'codex'].includes(value.engine)
+    || typeof value.stopped !== 'boolean' || !['running', 'stopped', 'error'].includes(value.status)
+    || !(value.termId === null || (typeof value.termId === 'string' && /^\d+$/.test(value.termId)))
+    || !(value.conversationId === null || isValidConversationId(value.conversationId))
+    || !Number.isSafeInteger(value.failures) || value.failures < 0 || value.failures > 3
+    || typeof value.error !== 'string' || typeof value.definitionHash !== 'string') throw new Error('invalid resident record');
+  return { version: 1, id, engine: value.engine, stopped: value.stopped, status: value.status,
+    termId: value.termId, conversationId: value.conversationId, failures: value.failures,
+    error: value.error, definitionHash: value.definitionHash };
+}
+
+/** 常駐状態と起動指示を、定義ファイルとは別に保存する。 */
+function createResidentFiles(dataDirectory) {
+  const directory = path.join(dataDirectory, 'resident-agents');
+  function files(id) {
+    privateDirectory(directory);
+    const key = agentKey(id);
+    return { state: path.join(directory, `${key}.json`), instructions: path.join(directory, `${key}.md`) };
+  }
+  return {
+    read(id) {
+      const file = files(id).state;
+      try {
+        const stat = fs.lstatSync(file);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536
+          || (process.getuid && stat.uid !== process.getuid()) || (stat.mode & 0o077)) throw new Error('unsafe resident record');
+        return validateRecord(JSON.parse(fs.readFileSync(file, 'utf8')), id);
+      } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }
+    },
+    save(value) { atomicWrite(files(value.id).state, JSON.stringify(validateRecord(value, value.id)) + '\n'); },
+    writeInstructions(id, text) {
+      const file = files(id).instructions;
+      atomicWrite(file, text);
+      return file;
+    },
+    remove(id) { for (const file of Object.values(files(id))) fs.rmSync(file, { force: true }); },
+  };
+}
+
+/** シェル文字列へ内容を埋め込まず、spawn に渡す引数配列を作る。 */
+function buildResidentArguments({ engine, model, instructionsFile, instructions, conversationId = null,
+  sessionId, defaultModel, supportsSnapshot = false }) {
+  if (!['claude', 'codex'].includes(engine) || typeof model !== 'string' || (model && !isValidModelForEngine(engine, model))) throw new Error('invalid resident engine/model');
+  if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('invalid resident conversation');
+  let selectedModel = model;
+  // モデル省略の resume は以前のモデルを引き継ぐため、解決済みの既定値を明示する。
+  if (conversationId && !selectedModel) {
+    selectedModel = defaultModel;
+    if (!isValidModelForEngine(engine, selectedModel)) throw new Error('resident default model unresolved');
+  }
+  const args = selectedModel ? ['--model', selectedModel] : [];
+  if (engine === 'claude') {
+    if (!supportsSnapshot) throw new Error('resident agents require --system-prompt-snapshot support');
+    if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
+    args.push('--system-prompt-snapshot', 'off', '--append-system-prompt-file', instructionsFile);
+    if (conversationId) args.push('--resume', conversationId);
+    else {
+      if (!isValidConversationId(sessionId)) throw new Error('invalid resident session');
+      args.push('--session-id', sessionId);
+    }
+  } else {
+    if (typeof instructions !== 'string') throw new Error('missing resident instructions');
+    args.push('-c', `developer_instructions=${JSON.stringify(instructions)}`);
+    if (conversationId) args.unshift('resume', conversationId);
+  }
+  return args;
+}
+
+module.exports = { agentKey, createResidentFiles, buildResidentArguments };

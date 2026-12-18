@@ -69,7 +69,7 @@ function world(t, shared = null) {
     },
     getStartupDir: () => directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => new Map() });
-  const runtime = createResidentRuntime({ files, ...adapter, notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true }),
+  const runtime = createResidentRuntime({ files, ...adapter, notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
     screen: async () => { state.screens++; await state.screenGate?.promise; return idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
   adapter.setRuntime(runtime);
@@ -428,4 +428,14 @@ test('A89: 停止のやり直しが続いているあいだの保存は、停止
   await failStopTwice(removed);
   await removed.runtime.reconcile({ agents: [], error: '' });
   assert.equal(removed.state.notes.at(-1).deleted, true);
+});
+
+test('A89: 停止のやり直しが成功したとき、完了の通知（停止中・ペイン無し）に前回の停止の失敗の理由を残さない', async t => {
+  const w = world(t);
+  await failStopTwice(w);
+  w.state.failStops = 0;
+  await w.runtime.tick(); // 成功
+  const completed = w.state.notes.filter(note => note.status === 'stopped' && !note.termId);
+  assert.ok(completed.length >= 1);
+  assert.ok(completed.every(note => !note.reason && !note.error), JSON.stringify(completed));
 });

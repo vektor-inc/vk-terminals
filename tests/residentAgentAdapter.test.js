@@ -116,3 +116,17 @@ test('A7: Claude Code のフックで更新した ID をランナーの古い ID
   // 起動票も更新され、復元後に元の ID へ戻らない。
   assert.equal(restored.conversationId, TOKEN);
 });
+
+test('A5: 初回起動と後始末が両方失敗してもペインの所有権を調停側へ渡す', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-initial-failure-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const files = createResidentFiles(directory); files.writeInstructions('one', '');
+  let registered;
+  const adapter = createResidentAdapter({ dataDirectory: directory, files, getPty: () => ({}), getStartupDir: () => directory,
+    createPane: async () => ({ termId: '9' }), send() {}, shell: () => '/bin/zsh', executable: process.execPath,
+    restart: async () => { throw new Error('prepare failed'); }, stopPane: async () => { throw new Error('stop failed'); } });
+  await assert.rejects(adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex' }, agents: [],
+    token: TOKEN, isCurrent: () => true, onPane: id => { registered = id; } }));
+  assert.equal(registered, '9');
+  assert.equal(adapter.owns('9'), true);
+});

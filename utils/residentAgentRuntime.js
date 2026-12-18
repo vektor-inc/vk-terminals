@@ -263,22 +263,22 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (closed || !validDefinitions) return;
       for (const entry of entries.values()) {
         await isolate(entry, async () => {
-        await recoverOwnership(entry);
-        if (entry.record.termId && !entry.record.stopped && entry.record.failures < MAX_FAILURES && !entry.needsRestart) {
-          const token = entry.token;
-          const live = await alive({ ...entry.record, token });
-          if (closed || entry.record.stopped || entry.token !== token) return;
-          if (live === false || live?.exited === true) {
-            if (live?.paneLost) await release(entry);
-            entry.needsRestart = true;
-            if (live?.permanent) entry.record.failures = MAX_FAILURES - 1;
-            failed(entry, live?.reason || 'cli-exited');
-          } else if (live === true && entry.runningSince !== null && now() - entry.runningSince >= STABLE_RUNNING_MS && entry.record.failures) {
-            entry.record.failures = 0;
-            publish(entry);
+          await recoverOwnership(entry);
+          if (entry.record.termId && !entry.record.stopped && entry.record.failures < MAX_FAILURES && !entry.needsRestart) {
+            const token = entry.token;
+            const live = await alive({ ...entry.record, token });
+            if (closed || entry.record.stopped || entry.token !== token) return;
+            if (live === false || live?.exited === true) {
+              if (live?.paneLost) await release(entry);
+              entry.needsRestart = true;
+              if (live?.permanent) entry.record.failures = MAX_FAILURES - 1;
+              failed(entry, live?.reason || 'cli-exited');
+            } else if (live === true && entry.runningSince !== null && now() - entry.runningSince >= STABLE_RUNNING_MS && entry.record.failures) {
+              entry.record.failures = 0;
+              publish(entry);
+            }
           }
-        }
-        await settle(entry);
+          await settle(entry);
         });
       }
     }),

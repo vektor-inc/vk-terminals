@@ -95,7 +95,11 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const termId = String(pane?.termId || '');
     if (pane?.error || !/^\d+$/.test(termId)) throw new Error(pane?.error || 'Resident pane creation failed');
     const previousOwner = owners.get(termId);
-    if (!previousOwner) owners.set(termId, { token, file, id: agent.id });
+    if (!previousOwner) {
+      owners.set(termId, { token, file, id: agent.id });
+      // 後始末まで失敗しても、新規ペインの所有権を調停側に残す。
+      onPane(termId);
+    }
     try {
       const p = getPty(termId);
       protectPane(termId);

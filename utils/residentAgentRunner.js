@@ -42,7 +42,7 @@ function resolveCodexDefault(cwd) {
   });
 }
 
-/** 開いている rollout のファイル名だけを、その CLI の子孫 PID に限定して読む。 */
+/** CLI の子孫 PID が開く rollout の先頭メタデータだけで会話を照合する。 */
 function ownedCodexConversation(pid, execute = execFileSync, read = fs.readSync) {
   try {
     const rows = execute('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8', timeout: 2000 }).trim().split('\n').map(line => line.trim().split(/\s+/).map(Number));
@@ -93,7 +93,7 @@ async function run(file) {
     };
     timer = setTimeout(poll, 3000);
     const finish = (reason, detail) => {
-      clearInterval(timer); state.exited = true; state.reason = reason; state.error = residentMessage(reason, config.engine);
+      clearTimeout(timer); state.exited = true; state.reason = reason; state.error = residentMessage(reason, config.engine);
       atomicWrite(file + '.log', String(detail) + '\n'); console.error(state.error); save();
     };
     child.on('error', error => finish(error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed', error.message));

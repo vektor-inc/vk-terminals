@@ -623,6 +623,9 @@ test('表示中の常駐の停止と自動のやり直しが失敗し、同じ�
     });
     await confirmStopOnCard(win, card(win, 'a1'));
     await expect(card(win, 'a1')).toContainText('停止できませんでした');
+    // 停止を押したときにフォーカスはカードへ移っているため、ペインの中へ戻す。ペインが残っているあいだは、ここから動かさない。
+    await win.locator('.pane .xterm').click();
+    await expect.poll(inShown).toBe(true);
     const note = state => win.evaluate(state => residentSidebar.applyChanged({ id: 'a1', ...state }), state);
     const text = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
     await note({ status: 'running', stopped: true, termId, liveConfirmed: true }); // 停止の要求の保存（失敗しても、完了まで停止の印は付いたまま）
@@ -636,7 +639,8 @@ test('表示中の常駐の停止と自動のやり直しが失敗し、同じ�
     await note({ status: 'stopped', stopped: true, termId: null });
     await note({ status: 'stopped', stopped: true, termId: null });
     await expect.poll(() => win.evaluate(() => !!paneFocusMode?.resident)).toBe(false);
-    await expect(win.locator('.resident-agents-live')).toHaveText('Alphaを停止しました');
+    await expect(win.locator('.resident-agents-live')).toContainText('Alphaを停止しました');
+    expect((await win.locator('.resident-agents-live').textContent()).split('Alphaを停止しました')).toHaveLength(2); // 読み上げは1回
   } finally { await closeApp(running); }
 });
 

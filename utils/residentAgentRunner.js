@@ -133,8 +133,9 @@ async function run(file) {
   try { lstart = (await listProcessTable()).get(process.pid)?.lstart; } catch { /* 生存判定は不明として後でやり直す。 */ }
   const state = { lstart, token: config.token, pid: process.pid, conversationId: config.conversationId || config.sessionId, exited: false, error: '' };
   const save = () => atomicWrite(resultFile, JSON.stringify(state));
+  // 取り直しは CLI の起動直後から始める。起動前（claude --help・既定モデルの問い合わせ中）に結果ファイルを書くと、
+  // 一時的な子プロセス（codex app-server など）がランナーの子として見え、本体の CLI が無いのに生存と判定される。
   const startTime = keepStartTime(state, save);
-  startTime.start();
   try {
     let supportsSnapshot = false;
     if (config.engine === 'claude') supportsSnapshot = execFileSync('claude', ['--help'], { encoding: 'utf8', timeout: 10000 }).includes('--system-prompt-snapshot');
@@ -145,6 +146,7 @@ async function run(file) {
     save();
     const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE; delete env.TMUX; delete env.TMUX_PANE;
     const child = spawn(config.engine, args, { stdio: 'inherit', env });
+    startTime.start();
     let timer;
     const poll = () => {
       if (config.engine !== 'codex' || !child.pid) return;

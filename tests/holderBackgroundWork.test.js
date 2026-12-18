@@ -490,7 +490,7 @@ test('tmux 実物: 秘密でない値（フォルダ名と世代番号）だけ�
   try {
     holder = new TmuxHolder({ env, home: dir, tmux });
     const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env, termId: '7' });
-    assert.deepEqual(holder.listPanes().find(item => item.paneId === pane.paneId), { paneId: pane.paneId, pid: pane.pid, windowId: pane.windowId, termId: '7', backgroundWorkDir: null, agentGeneration: null });
+    assert.deepEqual(holder.listPanes().find(item => item.paneId === pane.paneId), { paneId: pane.paneId, pid: pane.pid, windowId: pane.windowId, termId: '7', backgroundWorkDir: null, agentGeneration: null, residentToken: null });
     holder.setBackgroundWorkValues(pane.windowId, { backgroundWorkDir: 'background-work-abc123', agentGeneration: 3 });
     const listed = holder.listPanes().find(item => item.paneId === pane.paneId);
     assert.equal(listed.backgroundWorkDir, 'background-work-abc123');
@@ -498,6 +498,14 @@ test('tmux 実物: 秘密でない値（フォルダ名と世代番号）だけ�
     assert.throws(() => holder.setBackgroundWorkValues(pane.windowId, { backgroundWorkDir: '../x', agentGeneration: 3 }), /invalid background work directory name/);
     holder.setBackgroundWorkValues(pane.windowId, { backgroundWorkDir: null, agentGeneration: 4 });
     assert.equal(holder.listPanes().find(item => item.paneId === pane.paneId).backgroundWorkDir, null);
+    // 常駐のトークンも同じ一覧で受け取れる（背景の作業フォルダ・世代が空でも崩れない）。
+    const residentToken = '11111111-1111-4111-8111-111111111111';
+    pane.setResidentToken(residentToken);
+    const withToken = holder.listPanes().find(item => item.paneId === pane.paneId);
+    assert.equal(withToken.residentToken, residentToken);
+    holder.setBackgroundWorkValues(pane.windowId, { backgroundWorkDir: null, agentGeneration: 4 });
+    assert.equal(holder.listPanes().find(item => item.paneId === pane.paneId).residentToken, residentToken);
+    assert.equal(holder.attachPane(withToken).residentToken, residentToken);
   } finally {
     try { holder?.close(); } catch (_) {}
     try { execFileSync(tmux, ['-S', path.join(dir, 'tmux.sock'), 'kill-server'], { env, stdio: 'ignore' }); } catch (_) {}

@@ -92,7 +92,7 @@ test('U1: 理由コードから日本語の実行できる復旧手順を返す'
     assert.doesNotMatch(message, /ENOENT|--system-prompt/);
   }
   // 再開しても直らない理由は、従来どおり定義の削除・アプリの起動し直しを案内する。
-  for (const code of ['duplicate-panes', 'record-corrupt']) {
+  for (const code of ['duplicate-panes', 'record-corrupt', 'restore-failed']) {
     const message = residentMessage(code, 'codex');
     assert.match(message, /削除/);
     assert.doesNotMatch(message, /「再開」|ENOENT|--system-prompt/);

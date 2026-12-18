@@ -2,53 +2,12 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
-const { createResidentProtection } = require('../utils/residentProtection');
+const { agentKey } = require('../utils/residentAgentFiles');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-
-function protection({ owned = new Set(), live = new Map(), results = new Map(), clock = { value: 1000 } } = {}) {
-  const queries = [];
-  const subject = createResidentProtection({ isOwned: id => owned.has(id), isLive: (id, pane) => live.get(id) === pane,
-    recheck: id => { queries.push(id); const result = results.get(id) ?? 'match'; if (result instanceof Error) throw result; return result; }, now: () => clock.value });
-  return { subject, owned, live, results, queries, clock };
-}
-const paneA = { name: 'a' };
-
-test('復元直後も閉鎖の保護を適用する: 復元で照合できたペインは、アダプターへの登録の前から保護の対象', () => {
-  const { subject, live } = protection();
-  live.set('7', paneA);
-  assert.equal(subject.isProtected('7'), false);
-  subject.mark(7, paneA);
-  assert.equal(subject.isProtected('7'), true);
-  assert.equal(subject.isProtected(7), true);
-  assert.equal(subject.isProtected('8'), false);
-});
-
-test('復元直後の保護の記録は、アダプターへ引き継がれたとき・ペインが終了したとき・所有権が無いと分かったときに消える', () => {
-  const { subject, owned, live, results } = protection();
-  for (const id of ['7', '8', '9']) { live.set(id, { id }); subject.mark(id, live.get(id)); }
-  // アダプターへ引き継がれた: 以後はアダプターの所有が正で、覚えた番号は消える。
-  owned.add('7');
-  assert.equal(subject.isProtected('7'), true);
-  assert.equal(subject.size(), 2);
-  owned.delete('7');
-  assert.equal(subject.isProtected('7'), false);
-  // ペインが終了した: 同じ番号が別のペインに使われても保護し続けない。
-  live.delete('8');
-  live.set('8', { other: true }); // 判定の前に、同じ番号が別のペインに使われた
-  assert.equal(subject.isProtected('8'), false);
-  // 復元が済み、照合し直して常駐に該当しないと分かった。
-  results.set('9', 'none');
-  subject.settle();
-  assert.equal(subject.isProtected('9'), false);
-  assert.equal(subject.size(), 0);
-  // 明示的な解放（ペインの終了通知）。
-  live.set('10', paneA); subject.mark('10', paneA);
-  subject.release('10');
-  assert.equal(subject.isProtected('10'), false);
-});
 
 // main.js の、保護の対象の判定（アダプターの所有 または 復元で照合済み）と、HTTP の閉鎖・保護解除の入口を、実物のまま動かす。
 function braceBlock(text, startMarker) {
@@ -61,11 +20,10 @@ function braceBlock(text, startMarker) {
   }
   throw new Error('unbalanced');
 }
-function mainWiring({ ptys, owned }) {
-  const wiring = source.slice(source.indexOf('const residentProtection = '), source.indexOf('function startResidents() {'));
-  const context = { require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request), ptys, residentAdapter: { owns: id => owned.has(String(id)) }, residentProtection: null,
-    residentAgents: { read: () => ({ agents: [], error: '' }) }, DATA_DIR: require('node:fs').mkdtempSync(path.join(require('node:os').tmpdir(), 'resident-protection-')), tmuxHolder: null, LOG_PREFIX: 'test' };
-  vm.runInNewContext(wiring.replace('const residentProtection =', 'residentProtection ='), context);
+function mainWiring({ ptys, owned, directory }) {
+  const wiring = braceBlock(source, 'function isProtectedResidentPane');
+  const context = { require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request), ptys, residentAdapter: { owns: id => owned.has(String(id)) }, DATA_DIR: directory };
+  vm.runInNewContext(wiring, context);
   return context;
 }
 function endpoint(name, context) {
@@ -86,43 +44,46 @@ function endpoint(name, context) {
   };
 }
 
-test('復元直後（アダプターへの登録の前）の常駐ペインは、HTTP の閉鎖と保護解除を409で拒否する', async () => {
-  const pane7 = {};
-  const ptys = new Map([['7', pane7], ['8', {}]]);
+const TOKEN = '11111111-1111-4111-8111-111111111111';
+function protectionDirectory(t, { ticket = true } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-protect-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(directory, 'resident-agents'));
+  if (ticket) fs.writeFileSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`), '{}');
+  return directory;
+}
+
+test('常駐ペインの保護の判定を揃える: トークンと起動票の名前を持つペインは、アダプターへの登録の前から HTTP の閉鎖と保護解除を409で拒否する', async t => {
+  const ptys = new Map([['7', { residentToken: TOKEN }], ['8', { residentToken: null }], ['9', { residentToken: TOKEN }]]);
   const owned = new Set();
-  const context = mainWiring({ ptys, owned });
+  const directory = protectionDirectory(t);
+  const context = mainWiring({ ptys, owned, directory });
   const close = endpoint('close-pane', context);
   const lock = endpoint('set-lock', context);
-  // 照合されていないペインは、通常のペインと同じ（拒否しない）。
-  assert.notEqual((await close({ termId: '7' })).status, 409);
-  context.residentProtection.mark('7', pane7);
   assert.equal((await close({ termId: '7' })).status, 409);
   assert.equal((await close({ termId: 7 })).status, 409);
   assert.equal((await lock({ termId: '7', lock: null })).status, 409);
   assert.equal((await lock({ termId: '7', lock: { close: true } })).status, 409);
   assert.equal((await lock({ termId: '7', lock: { close: false } })).status, 200);
-  // 照合できていない別のペインは拒否しない。
+  // トークンの無いペインは通常のペインと同じ。
   assert.notEqual((await close({ termId: '8' })).status, 409);
   assert.equal((await lock({ termId: '8', lock: null })).status, 200);
-  // アダプターへ引き継がれたあとも、拒否は続く。
-  owned.add('7');
-  assert.equal((await close({ termId: '7' })).status, 409);
-  assert.equal(context.residentProtection.size(), 0);
+  // アダプターが所有するペインは、トークンが無くても拒否する。
+  owned.add('8');
+  assert.equal((await close({ termId: '8' })).status, 409);
 });
 
-test('復元直後の保護は、ペインの終了・所有権が無いと分かったあとは使い回しの番号に残らない', async () => {
-  const pane7 = {}; const pane9 = {};
-  const ptys = new Map([['7', pane7], ['9', pane9]]);
-  const context = mainWiring({ ptys, owned: new Set() });
+test('常駐ペインの保護の判定を揃える: 起動票が無くなった・ペインが終了した番号は、保護が残らない（その場の計算で、覚えた表を持たない）', async t => {
+  const pane7 = { residentToken: TOKEN };
+  const ptys = new Map([['7', pane7]]);
+  const directory = protectionDirectory(t);
+  const context = mainWiring({ ptys, owned: new Set(), directory });
   const lock = endpoint('set-lock', context);
-  context.residentProtection.mark('7', pane7); context.residentProtection.mark('9', pane9);
   assert.equal((await lock({ termId: '7', lock: null })).status, 409);
-  ptys.delete('7'); // 終了
-  ptys.set('7', {}); // 同じ番号が別のペインへ使い回された
+  fs.rmSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`)); // 停止・削除で起動票が消えた
   assert.equal((await lock({ termId: '7', lock: null })).status, 200);
-  context.residentProtection.settle(); // 復元が済み、照合し直しても常駐の起動票と一致しない
-  // （この配線では候補が無いため照合は「該当しない」になる）
-  assert.equal((await lock({ termId: '9', lock: null })).status, 200);
+  ptys.delete('7'); ptys.set('7', {}); // 終了して、同じ番号が別のペインへ使い回された
+  assert.equal((await lock({ termId: '7', lock: null })).status, 200);
 });
 
 // 通常ペイン用の再起動 API は、常駐ペインを対象にしない（常駐ペインの保護の判定を揃える）。
@@ -168,56 +129,4 @@ test('常駐ペインの保護の判定を揃える: 通常ペイン用の再起
   // 常駐ペインでなければ従来どおり進む（409 にならない）。
   const normal = await restartEndpoint({ protectedNow: { value: false } })();
   assert.notEqual(normal.status, 409);
-});
-
-test('常駐ペインの保護の判定を揃える: 見直しは残った番号だけを1件ずつ照合し、残りが0件なら照会しない', () => {
-  const { subject, live, results, queries, clock } = protection();
-  subject.settle();
-  assert.deepEqual(queries, []);
-  live.set('7', { n: 7 }); live.set('8', { n: 8 });
-  subject.mark('7', live.get('7')); subject.mark('8', live.get('8'));
-  results.set('8', 'none');
-  subject.settle();
-  assert.deepEqual(queries.sort(), ['7', '8']); // 初回は両方を見直す
-  assert.equal(subject.isProtected('7'), true); // 一致は保つ
-  assert.equal(subject.isProtected('8'), false); // 該当しないは外す
-  queries.length = 0;
-  subject.settle(); // 一致した番号は間隔を空けて確かめ直す
-  assert.deepEqual(queries, []);
-  clock.value += 60000;
-  subject.settle();
-  assert.deepEqual(queries, ['7']);
-});
-
-test('常駐ペインの保護の判定を揃える: 確かめられない照会が続くときは、1回の見直しを打ち切り、間隔を空ける', () => {
-  const { subject, live, results, queries, clock } = protection();
-  for (const id of ['7', '8', '9']) { live.set(id, { id }); subject.mark(id, live.get(id)); results.set(id, 'unknown'); }
-  subject.settle();
-  assert.equal(queries.length, 1); // 最初の失敗でその回は終える（照会は同期で、保持役が応答しないと長く塞ぐ）
-  subject.settle();
-  assert.equal(queries.length, 2); // 次の回は、まだ間隔が空いていない別の番号
-  subject.settle();
-  assert.equal(queries.length, 3);
-  subject.settle();
-  assert.equal(queries.length, 3); // 全て間隔の途中
-  clock.value += 4000;
-  subject.settle();
-  assert.equal(queries.length, 4);
-  assert.equal(['7', '8', '9'].every(id => subject.isProtected(id)), true); // 確かめられないあいだは保つ
-  for (const id of ['7', '8', '9']) results.set(id, 'none');
-  clock.value += 120000;
-  for (let i = 0; i < 3; i++) subject.settle();
-  assert.equal(subject.size(), 0);
-});
-
-test('常駐ペインの保護の判定を揃える: 照合が例外になっても確かめられない扱いで保ち、アダプターの所有・ペインの終了は照会なしで外す', () => {
-  const { subject, live, owned, results, queries } = protection();
-  live.set('7', { id: 7 }); live.set('8', { id: 8 }); live.set('9', { id: 9 });
-  for (const id of ['7', '8', '9']) subject.mark(id, live.get(id));
-  results.set('7', new Error('boom'));
-  owned.add('8'); live.delete('9');
-  subject.settle();
-  assert.deepEqual(queries, ['7']);
-  assert.equal(subject.size(), 1);
-  assert.equal(subject.isProtected('7'), true);
 });

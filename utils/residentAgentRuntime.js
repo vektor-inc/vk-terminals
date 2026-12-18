@@ -14,7 +14,7 @@ const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, onRestoreSettled = () => {} }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, reclaimDefinition = async () => {}, reclaimOrphans = async () => {} }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -50,8 +50,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   // restoring は「復元が済んでいない」印。通知と states() にだけ載せ、記録には保存しない。復元が済めば必ず下ろして通知する。
   function view(entry) {
     const confirmed = entry.liveConfirmed === true && !entry.restorePending;
-    if (!entry.restorePending) return { ...entry.record, liveConfirmed: confirmed, restoring: false };
-    return { ...entry.record, termId: null, liveConfirmed: false, restoring: true,
+    // ownershipPending は「所有権の復元に失敗していて、停止・再開を受け付けない」印。通知と states() にだけ載せ、記録には保存しない。
+    const ownershipPending = !!entry.restoreError;
+    if (!entry.restorePending) return { ...entry.record, liveConfirmed: confirmed, restoring: false, ownershipPending };
+    return { ...entry.record, termId: null, liveConfirmed: false, restoring: true, ownershipPending,
       status: entry.record.stopped ? 'stopped' : entry.record.status === 'error' ? 'error' : 'starting' };
   }
   function current(entry, revision) {
@@ -177,6 +179,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     publishSafe(entry);
     if (!entry.desired) {
       await release(entry);
+      await reclaimDefinition(entry.record.id); // 記録の termId の有無によらず、定義の起動票と一致するペインを終了してから、記録と起動票を消す。終了を確かめられなければ例外（記録と起動票は残り、次の周期でやり直す）。
       files.remove(entry.record.id);
       entries.delete(entry.record.id);
       notify({ ...entry.record, status: 'stopped', termId: null, deleted: true });
@@ -281,6 +284,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           }
         }
       }
+      await reclaimUnknownPanes();
       // 登録だけ済んで復元していない entry（前回の調停が途中で止まった分を含む）を、まとめて復元する。
       const toConfirm = await restorePendingEntries();
       // 定義が保存直後に変わることもあるため、作成後に最新の一覧を使う。
@@ -297,10 +301,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         entry.desired = next;
         await isolate(entry, () => settle(entry));
       }
-      notifyRestoreSettled();
       // 全定義の登録と調停が済んでから、待たせない別経路で生存確認する（遅い確認が後続を塞がない）。
       for (const entry of toConfirm) void confirmRestored(entry);
     });
+  }
+  // 定義を正しく読めているときだけ、どの定義・記録にも無い起動票を持つペインを回収する（終了中に削除された定義）。失敗は次の周期でやり直す。
+  async function reclaimUnknownPanes() {
+    if (closed || !validDefinitions) return;
+    try { await reclaimOrphans([...entries.keys()]); } catch (error) { console.warn('Resident orphan reclaim:', error.message); }
   }
   // 復元待ちの entry を順に復元する。初回の調停と tick() で共用し、必ずキューの中から呼ぶ。
   // 1件の失敗（復元・保存・通知）がほかの entry を止めない。復元待ちの印は、結果によらず必ず下ろして通知する。
@@ -328,18 +336,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     return toConfirm;
   }
-  // 復元待ち・復元の失敗が1件も残っていないとき、本体へ知らせる（復元直後の保護の記録を片付けられる）。
-  function notifyRestoreSettled() {
-    if (closed || !validDefinitions) return;
-    if ([...entries.values()].some(entry => entry.restorePending || entry.restoreError)) return;
-    try { onRestoreSettled(); } catch (error) { console.warn('Resident restore settled:', error.message); }
-  }
   function setStopped(id, stopped) {
     const entry = entries.get(id);
     if (!entry || !entry.desired) return Promise.reject(new Error('resident agent not found'));
     // 復元が済んでいない常駐には、停止も再開も受け付けない（記録・revision を変えない）。画面は押せなくしている。
     if (entry.restorePending) return Promise.reject(new Error('resident agent is restoring'));
     if (entry.corrupt) return Promise.reject(new Error(entry.corrupt));
+    // 所有権の復元に失敗している間は、保存の前に拒否する（記録・改訂番号を何も変えない）。周期の再照合に成功すれば受け付ける。
+    if (entry.restoreError) return Promise.reject(new Error('resident ownership is not restored'));
     if (!stopped && !entry.record.stopped && entry.record.status !== 'error' && entry.record.failures < MAX_FAILURES && entry.record.termId) return enqueue(() => {});
     // 複製した候補に適用し、保存に成功してから entry へ反映する。保存に失敗したら、記録・改訂番号・遷移用の値を何も変えない
     // （失敗を返した要求が、あとの周期の確認で実行されない）。
@@ -376,6 +380,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (closed || !validDefinitions) return;
       // 調停が途中で止まって残った復元待ちを、監視・調停より先に復元する。
       const toConfirm = await restorePendingEntries();
+      await reclaimUnknownPanes();
       for (const entry of entries.values()) {
         if (entry.restorePending) continue; // 復元を終えられなかったものは、復元より先に監視・調停しない。
         await isolate(entry, async () => {
@@ -397,7 +402,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           await settle(entry);
         });
       }
-      notifyRestoreSettled();
       for (const entry of toConfirm) void confirmRestored(entry);
     }),
     rememberConversation(id, token, conversationId) {

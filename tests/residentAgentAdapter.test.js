@@ -4,32 +4,32 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { createResidentAdapter, matchResidentPane } = require('../utils/residentAgentAdapter');
+const { createResidentAdapter, isResidentPane } = require('../utils/residentAgentAdapter');
 const { createResidentRuntime } = require('../utils/residentAgentRuntime');
 const { createResidentFiles, agentKey, atomicWrite } = require('../utils/residentAgentFiles');
 const TOKEN = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
 
-function fixture(t) {
+function fixture(t, { stopPane = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-adapter-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const files = createResidentFiles(directory);
   files.writeInstructions('one', 'ROLE');
   const panes = new Map();
-  const tokens = new Map();
   const notifications = [];
+  const stopped = []; const failStop = new Set();
   const adapter = createResidentAdapter({ dataDirectory: directory, files,
     listPtys: () => [...panes], getPty: id => panes.get(id),
-    holder: () => ({ command: args => tokens.get(args[args.indexOf('-t') + 1]) || '' }),
+    stopPane: async id => { if (failStop.has(id)) throw new Error('cannot stop'); stopped.push(id); panes.delete(id); },
     restoreLifecycle: async () => {}, send: (...args) => notifications.push(args),
   });
   function add(id, token) {
-    panes.set(id, { isTmuxPane: true, windowId: '@' + id }); tokens.set('@' + id, token);
+    panes.set(id, { isTmuxPane: true, windowId: '@' + id, residentToken: token });
     const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${token}.launch`);
     atomicWrite(file, JSON.stringify({ id: 'one', token, engine: 'codex', definitionHash: 'hash', conversationId: OTHER }));
     atomicWrite(file + '.result', JSON.stringify({ token, pid: 123, exited: true, conversationId: OTHER }));
   }
-  return { adapter, add, notifications, directory };
+  return { adapter, add, notifications, directory, stopped, failStop };
 }
 
 test('保持役の token と起動票を照合し、保存前に変わったペイン番号も復元する', async t => {
@@ -65,8 +65,8 @@ test('A2: 非同期プロセス表の取得失敗は不明、PIDの消失だけ�
   atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine: 'codex' }));
   atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 123, lstart: 'Fri Dec 18 10:00:00 2026' }));
   let table;
-  const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [['9', { isTmuxPane: true, windowId: '@9' }]],
-    holder: () => ({ command: () => TOKEN }), getPty: () => ({}), restoreLifecycle: async () => { throw new Error('timeout'); }, send() {},
+  const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN }]],
+    getPty: () => ({}), restoreLifecycle: async () => { throw new Error('timeout'); }, send() {},
     listProcesses: async () => { if (!table) throw new Error('timeout'); return table; } });
   await adapter.restore({ id: 'one' });
   assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), null);
@@ -87,9 +87,9 @@ test('A5/A6: 所有権の移行前の失敗では旧ペインを解放せず、�
   atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine: 'codex', cwd: directory }));
   let stopped = 0;
   const adapter = createResidentAdapter({ dataDirectory: directory, files,
-    listPtys: () => [['9', { isTmuxPane: true, windowId: '@9' }]],
+    listPtys: () => [['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN }]],
     getPty: () => ({ cwd: directory }), getStartupDir: () => '/does/not/exist',
-    holder: () => ({ command: () => TOKEN }), restoreLifecycle: async () => {}, send() {},
+    restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath,
     stopPane: async () => { stopped++; }, restart: async () => { throw new Error('staging failed'); } });
   await adapter.restore({ id: 'one' });
@@ -163,54 +163,88 @@ for (const cleanupFails of [false, true]) {
   });
 }
 
-test('常駐ペインの保護の判定を揃える: 照合の結果は一致・該当しない・確かめられないに分かれ、候補が0件なら保持役へ照会しない', t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-match-'));
+test('常駐ペインの保護の判定を揃える: 有効な形式のトークンと、その名前の起動票があるペインだけが常駐。トークンが無ければフォルダも読まない', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-judge-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const pane = token => ({ isTmuxPane: true, windowId: '@1', residentToken: token });
+  // フォルダを読めない: トークンを持つペインは常駐、持たないペインは通常。
+  assert.equal(isResidentPane(directory, pane(TOKEN)), true);
+  assert.equal(isResidentPane(directory, pane(null)), false);
+  assert.equal(isResidentPane(directory, pane('not-a-uuid')), false);
+  assert.equal(isResidentPane(directory, undefined), false);
   fs.mkdirSync(path.join(directory, 'resident-agents'), { recursive: true });
-  const pane = { isTmuxPane: true, windowId: '@1' };
-  let queries = 0; let token = TOKEN; let failing = false;
-  const holder = { command: () => { queries++; if (failing) throw new Error('timed out'); return token; } };
-  const ticket = id => path.join(directory, 'resident-agents', `${agentKey(id)}-${TOKEN}.launch`);
-  assert.deepEqual(matchResidentPane(directory, holder, pane, []), { state: 'none' });
-  assert.equal(queries, 0);
-  assert.equal(matchResidentPane(directory, holder, pane, [], { complete: false }).state, 'unknown'); // 候補の一覧を読めなかった
-  assert.equal(matchResidentPane(directory, holder, pane, ['one']).state, 'none'); // 起動票が無い
-  atomicWrite(ticket('one'), JSON.stringify({ id: 'other', token: TOKEN }));
-  assert.equal(matchResidentPane(directory, holder, pane, ['one']).state, 'none'); // 内容が違う
-  atomicWrite(ticket('one'), '{broken');
-  assert.equal(matchResidentPane(directory, holder, pane, ['one']).state, 'unknown'); // 読み取りの失敗（ENOENT 以外）
-  atomicWrite(ticket('two'), JSON.stringify({ id: 'two', token: TOKEN }));
-  assert.equal(matchResidentPane(directory, holder, pane, ['one', 'two']).state, 'match'); // 1つでも一致すれば一致を優先する
-  assert.equal(matchResidentPane(directory, holder, pane, ['two'], { complete: false }).state, 'match');
-  failing = true;
-  assert.equal(matchResidentPane(directory, holder, pane, ['two']).state, 'unknown'); // 保持役への照会の失敗
-  failing = false; token = '';
-  assert.equal(matchResidentPane(directory, holder, pane, ['two']).state, 'none'); // トークンが無い
-  token = 'not-a-uuid';
-  assert.equal(matchResidentPane(directory, holder, pane, ['two']).state, 'none'); // 形式が違う
-  assert.equal(matchResidentPane(directory, holder, { isTmuxPane: false }, ['two']).state, 'none');
+  assert.equal(isResidentPane(directory, pane(TOKEN)), false); // 起動票が無い
+  // 起動票の中身は見ない（名前だけ）。
+  fs.writeFileSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`), '{broken');
+  assert.equal(isResidentPane(directory, pane(TOKEN)), true);
+  assert.equal(isResidentPane(directory, pane(OTHER)), false);
+  fs.writeFileSync(path.join(directory, 'resident-agents', `short-${OTHER}.launch`), '{}');
+  assert.equal(isResidentPane(directory, pane(OTHER)), false); // 鍵が64桁の16進でない名前は対象外
 });
 
-test('常駐ペインの保護の判定を揃える: 保持役への照会の失敗は復元の失敗として扱い、新しく起動せず、回復後に同じペインを引き継ぐ', async t => {
+test('常駐ペインの保護の判定を揃える: 復元は保持役の一覧で受け取ったトークンを使い、照会しない。起動票の中身が違えば引き継がない', async t => {
   const f = fixture(t);
   f.add('9', TOKEN);
-  let failing = true; let launches = 0; const stored = new Map();
-  const adapter = createResidentAdapter({ dataDirectory: f.directory, files: createResidentFiles(f.directory),
-    listPtys: () => [['9', { isTmuxPane: true, windowId: '@9' }]], getPty: () => ({ isTmuxPane: true, windowId: '@9' }),
-    holder: () => ({ command: () => { if (failing) throw new Error('timed out'); return TOKEN; } }),
-    restoreLifecycle: async () => {}, send: () => {} });
-  const runtime = createResidentRuntime({
-    files: { read: id => stored.get(id) || null, list: () => [], save: record => stored.set(record.id, { ...record }), remove: id => stored.delete(id) },
-    launch: async () => { launches++; return { termId: '10', conversationId: OTHER }; },
-    stop: adapter.stop, restore: adapter.restore, alive: async () => true, screen: async () => null,
-  });
-  const definition = { id: 'one', engine: 'claude', model: '', name: 'one', role: '実装', persona: '', knowledge: [] };
-  await runtime.reconcile({ agents: [definition], error: '' });
-  assert.equal(launches, 0); // 照会に失敗したあいだ、同じペインを無視して新しいペインを起動しない
-  failing = false;
-  await runtime.tick();
-  assert.equal(launches, 0);
-  assert.equal(adapter.owns('9'), true);
-  assert.equal(runtime.states()[0].termId, '9');
-  await runtime.close();
+  const file = path.join(f.directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
+  atomicWrite(file, JSON.stringify({ id: 'another', token: TOKEN, engine: 'codex' }));
+  assert.equal(await f.adapter.restore({ id: 'one' }), null); // 中身の ID が違う
+  assert.equal(f.adapter.owns('9'), false);
+});
+
+test('定義の削除時に常駐のペインを回収する: 記録の termId によらず、起動票の名前とペインのトークンが一致する全ペインを終了する', async t => {
+  const f = fixture(t, { stopPane: true });
+  f.add('9', TOKEN);
+  await f.adapter.reclaimDefinition('one'); // 記録も ownerToken も渡さない
+  assert.deepEqual(f.stopped, ['9']);
+  f.add('10', OTHER);
+  await f.adapter.reclaimDefinition('two'); // 別の定義のペインは終了しない
+  assert.deepEqual(f.stopped, ['9']);
+});
+
+test('定義の削除時に常駐のペインを回収する: 終了を確かめられないペインが残れば例外にして、起動票は消さない', async t => {
+  const f = fixture(t, { stopPane: true });
+  f.add('9', TOKEN);
+  f.failStop.add('9');
+  await assert.rejects(f.adapter.reclaimDefinition('one'), /cannot stop/);
+  assert.equal(fs.existsSync(path.join(f.directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`)), true);
+});
+
+test('定義の削除時に常駐のペインを回収する: どの定義にも無い鍵の起動票を持つペインだけを回収し、その鍵のファイルを片付ける', async t => {
+  const f = fixture(t, { stopPane: true });
+  f.add('9', TOKEN);
+  const dir = path.join(f.directory, 'resident-agents');
+  fs.writeFileSync(path.join(dir, `${agentKey('one')}.json`), '{broken');
+  await f.adapter.reclaimOrphans(['one']); // 定義 one がある
+  assert.deepEqual(f.stopped, []);
+  await f.adapter.reclaimOrphans(['two']);
+  assert.deepEqual(f.stopped, ['9']);
+  assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith(agentKey('one'))), []);
+});
+
+test('A39: ペインの終了後の起動票の削除の失敗は、停止の失敗にしない', async t => {
+  const f = fixture(t, { stopPane: true });
+  f.add('9', TOKEN);
+  await f.adapter.restore({ id: 'one' });
+  const original = fs.rmSync;
+  fs.rmSync = () => { throw new Error('EACCES'); };
+  try { await f.adapter.stop({ termId: '9', token: TOKEN }); } finally { fs.rmSync = original; }
+  assert.deepEqual(f.stopped, ['9']);
+  assert.equal(f.adapter.owns('9'), false);
+});
+
+test('常駐のペインへのトークンの設定は、設定とメモリの値を一緒に更新する', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-token-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const files = createResidentFiles(directory);
+  const sets = [];
+  const pane = { isTmuxPane: true, windowId: '@5', residentToken: null, setResidentToken(token) { sets.push(token); this.residentToken = token; } };
+  const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [['5', pane]], getPty: () => pane,
+    createPane: async () => ({ termId: '5' }), getStartupDir: () => directory, shell: () => '/bin/zsh', executable: process.execPath,
+    restart: async (termId, engine, command, isCurrent, configure) => { configure({ backgroundWorkSettingsPath: '/tmp/x' }); return true; },
+    restoreLifecycle: async () => {}, send() {}, stopPane: async () => {} });
+  const result = await adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex', model: '' }, agents: [],
+    conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {}, canRestart: () => true });
+  assert.equal(result.termId, '5');
+  assert.deepEqual(sets, [TOKEN]);
+  assert.equal(pane.residentToken, TOKEN);
 });

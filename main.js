@@ -2790,7 +2790,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
   ptyProcess.onExit(() => {
     stopPromptWatcher();
     outputReplay.delete(id);
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); residentProtection.release(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id); reportedPaneSizes.delete(id);
@@ -2862,7 +2862,7 @@ function reattachLiveTerminalPanes() {
     const ptyProcess = ptys.get(pane.id);
     // 裏の作業の実行中かは main が持つ値を正として画面へ渡す。
     pane.backgroundWorkRunning = backgroundWork.isRunning(pane.id);
-    if (isProtectedResidentPane(pane.id)) { pane.lock = { close: false }; pane.hasAgent = true; pane.resident = true; }
+    Object.assign(pane, residentMarks(pane.id));
     if (ptyProcess.isTmuxPane) {
       ptyProcess.beginReplay();
       // 履歴の取得待ちの途中でウィンドウを作り直しても、古い取得の完了で新しい復元を終わらせないよう、
@@ -2999,8 +2999,6 @@ ipcMain.handle('terminal:restore', async (event) => {
     return { panes: [], order: [], stashOrder: [], missing, holderWarning: error.code === 'HOLDER_VERIFICATION_FAILED' ? EMBEDDED_OPTIONS?.paneHolderWarning : null };
   }
   const live = new Map(tmuxHolder.listPanes().map(pane => [pane.paneId, pane]));
-  // 復元直後の仮の保護は、保持役の現在のトークンと検証済みの起動票の照合で決める（保存されたペイン番号には依存しない）。
-  const residentIds = residentCandidateIds();
   const panes = [];
   let holderWarning = false;
   const rejectedPaneIds = new Set();
@@ -3018,7 +3016,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.generation });
     nextId = Math.max(nextId, Number(id) + 1);
     const normalized = normalizeHolderPane({ ...saved, hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
-    const marks = restoredResidentMarks(id, pane, residentIds);
+    const marks = residentMarks(id);
     panes.push({ ...normalized, ...marks, id, cwd: normalized.cwd || os.homedir() });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
@@ -3043,7 +3041,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     usedPaneIds.add(paneId);
     const normalized = normalizeHolderPane({ termId: id, paneId, cwd: os.homedir(), hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
     // 番号を付け直す前の termId で所有権を照合する。確認できたペインは常駐として通常グリッドに出さない。
-    const marks = restoredResidentMarks(id, pane, residentIds); // 番号を付け直した場合は、現在の番号（id）を覚える。
+    const marks = residentMarks(id); // 番号を付け直した場合も、現在の番号（id）で判定する。
     panes.push({ ...normalized, ...marks, id });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
@@ -3070,7 +3068,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     if (!pane.isTmuxPane || !pane.pendingReplay || (Array.isArray(ids) && !abandonedIds.has(id))) continue;
     pane.replay = null;
     pane.pendingReplay = null;
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); residentProtection.release(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id);
@@ -3763,33 +3761,14 @@ function createAdditionalPane(cwd, options = {}) {
 let residentRuntime = null;
 let residentAdapter = null;
 let residentTimer = null;
-// 閉鎖・保護解除の拒否などの対象。アダプターの所有に加え、保持役からの復元で常駐と照合できたペインを、所有権の復元が済む前から含める。
-const residentProtection = require('./utils/residentProtection').createResidentProtection({
-  isOwned: id => residentAdapter?.owns(id) === true,
-  isLive: (id, pane) => ptys.get(id) === pane,
-  recheck: (id, pane) => matchRestoredResidentPane(pane, residentCandidateIds()).state,
-});
-function isProtectedResidentPane(termId) { return residentProtection.isProtected(termId); }
-// 起動票と照合する定義 ID。運用記録と定義の両方（アダプターの復元が調べる対象と同じ範囲）。
-// 読み取りに失敗した側があれば complete を偽にし、照合は「確かめられない」へ倒す。
-function residentCandidateIds() {
-  const ids = new Set();
-  let complete = true;
-  try { for (const record of require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR).list()) ids.add(record.id); } catch (error) { complete = false; console.warn(`${LOG_PREFIX} resident records unreadable:`, error.message); }
-  const definitions = residentAgents.read();
-  if (definitions.error) { complete = false; console.warn(`${LOG_PREFIX} resident definitions unreadable`); }
-  for (const agent of definitions.agents || []) ids.add(agent.id);
-  return { ids: [...ids], complete };
+// 閉鎖・保護解除の拒否などの対象。アダプターの所有、または常駐ペインの判定（保持役の一覧で受け取ったトークンと起動票の名前）をその場で計算する。
+function isProtectedResidentPane(termId) {
+  const id = String(termId);
+  return residentAdapter?.owns(id) === true || require('./utils/residentAgentAdapter').isResidentPane(DATA_DIR, ptys.get(id));
 }
-function matchRestoredResidentPane(pane, candidates) {
-  return require('./utils/residentAgentAdapter').matchResidentPane(DATA_DIR, tmuxHolder, pane, candidates.ids, { complete: candidates.complete });
-}
-// 復元したペインへ付ける印。「一致」は常駐の印と保護、「確かめられない」は仮の保護だけ（常駐の印は付けず、通常ペインを隠さない）。
-function restoredResidentMarks(id, pane, candidates) {
-  const { state } = matchRestoredResidentPane(pane, candidates);
-  if (state === 'none') return {};
-  residentProtection.mark(id, pane);
-  return state === 'match' ? { lock: { close: false }, resident: true } : {};
+// 常駐なら、印・ロック・エージェントありを一緒に付ける（復元時もウィンドウの再作成時も同じ判定）。
+function residentMarks(termId) {
+  return isProtectedResidentPane(termId) ? { lock: { close: false }, hasAgent: true, resident: true } : {};
 }
 function startResidents() {
   if (process.platform === 'win32' || globalPlainMode || SETUP_SHELL || residentRuntime) {
@@ -3838,7 +3817,6 @@ function startResidents() {
     send: (channel, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(channel, ...args); },
     shell: id => ptyShellExecutables.get(id),
     executable: process.execPath,
-    holder: () => tmuxHolder,
     restoreLifecycle: async (id, runnerPid) => {
       const p = ptys.get(id);
       const processes = await listProcessTable();
@@ -3853,7 +3831,6 @@ function startResidents() {
     isScreenCurrent: (id, state) => state?.screenIdentifierGeneration === agentGenerations.get(id)
       && conditionalTerminalInput.isCurrent(id, { agentGeneration: agentGenerations.get(id), screenIdentifier: state.screenIdentifier }),
     notify: state => residentAdapter.notify(state),
-    onRestoreSettled: () => residentProtection.settle(),
   });
   residentAdapter.setRuntime(residentRuntime);
   reconcileResidents();

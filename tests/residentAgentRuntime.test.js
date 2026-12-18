@@ -292,7 +292,14 @@ test('A3: 所有権の一時的な復元失敗は停止・再開・削除の前�
     assert.equal(f.launches.length, 0);
     recover = true;
     if (action === 'delete') await f.runtime.reconcile({ agents: [], error: '' });
-    else await f.runtime[action]('one');
+    else {
+      // 復元に失敗している間の停止・再開は拒否する（A38）。周期の再照合で復元してから受け付ける。
+      await assert.rejects(f.runtime[action]('one'), /ownership/);
+      await f.runtime.tick();
+      assert.equal(f.runtime.states()[0].termId, '8');
+      if (action === 'resume') { assert.equal(f.launches.length, 0); continue; }
+      await f.runtime.stop('one');
+    }
     assert.equal(f.stops[0].termId, '8');
     if (action === 'delete') assert.deepEqual(f.runtime.states(), []);
   }
@@ -720,37 +727,6 @@ test('A18: 復元の失敗・例外が1件あっても、ほかの定義は復�
   await f.runtime.close();
 });
 
-test('復元が全て済んだときだけ onRestoreSettled を呼ぶ（復元待ち・復元の失敗が残る間と、定義が壊れている間は呼ばない）', { timeout: 5000 }, async () => {
-  let settled = 0;
-  let failing = true;
-  const base = pendingRestoreFixture();
-  const gate = new Map();
-  const f = fixture({
-    files: { read: id => base.stored.has(id) ? { ...base.stored.get(id) } : null, list: () => [], save: value => base.stored.set(value.id, { ...value }), remove: () => {} },
-    restore: async request => {
-      if (gate.has(request.id)) await gate.get(request.id);
-      if (request.id === 'one' && failing) throw new Error('process table unavailable');
-      return { ...request, token: UUID };
-    },
-    onRestoreSettled: () => { settled++; },
-  });
-  let release;
-  gate.set('two', new Promise(resolve => { release = resolve; }));
-  const reconciling = f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(settled, 0); // 復元待ちの間
-  release();
-  await reconciling;
-  assert.equal(settled, 0); // 'one' の復元の失敗が残っている間
-  failing = false;
-  await f.runtime.tick();
-  assert.equal(settled, 1);
-  await f.runtime.reconcile({ agents: [], error: 'broken' });
-  await f.runtime.tick();
-  assert.equal(settled, 1); // 定義が壊れている間は呼ばない
-  await f.runtime.close();
-});
-
 test('A23: 停止の保存に失敗したら何も変えず、周期の確認でも停止されない。次の停止は成功する', { timeout: 5000 }, async () => {
   let failing = false;
   const stored = new Map();
@@ -811,33 +787,29 @@ test('A23: 停止の後段（ペインを片付けたあと）の保存の失敗
   await f.runtime.close();
 });
 
-test('A23: 停止前の所有権の再照合のあとの保存の失敗は、停止の失敗として返さず、保存は次の周期でやり直す', { timeout: 5000 }, async () => {
+test('A23: 周期の所有権の再照合のあとの保存の失敗は、異常にも操作の失敗にもせず、保存は次の周期でやり直す', { timeout: 5000 }, async () => {
   let armed = false;
-  let stopSaved = false;
+  let recovered = false;
   const stored = new Map();
   stored.set('one', { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '7', conversationId: null, failures: 0, error: '', definitionHash: '' });
   const f = fixture({
     files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, list: () => [],
-      save: value => {
-        if (armed && stopSaved) throw new Error('ENOSPC');
-        if (armed && value.stopped) stopSaved = true;
-        stored.set(value.id, { ...value });
-      }, remove: id => stored.delete(id) },
+      save: value => { if (armed) throw new Error('ENOSPC'); stored.set(value.id, { ...value }); }, remove: id => stored.delete(id) },
     restore: async () => {
-      if (!armed) throw new Error('lsof failed'); // 復元の間は失敗し続け、所有権を未確定のままにする
+      if (!recovered) throw new Error('lsof failed');
       return { token: UUID, termId: '7', engine: 'claude', conversationId: null };
     },
   });
   await f.runtime.reconcile({ agents: [agent('one')], error: '' }); // 復元に失敗して所有権が未確定
-  armed = true;
-  await f.runtime.stop('one'); // 停止の要求は保存できた。所有権の再照合のあとの保存だけが失敗する
-  assert.equal(f.stops.length, 1);
-  assert.equal(f.runtime.states()[0].status, 'stopped');
+  armed = true; recovered = true;
+  await f.runtime.tick(); // 再照合に成功し、そのあとの保存だけが失敗する
+  assert.notEqual(f.runtime.states()[0].status, 'error');
+  assert.equal(f.runtime.states()[0].failures, 0);
+  assert.equal(f.runtime.states()[0].ownershipPending, false);
   armed = false;
   await f.runtime.tick();
-  assert.equal(stored.get('one').stopped, true);
-  assert.equal(stored.get('one').status, 'stopped');
-  assert.equal(stored.get('one').termId, null);
+  assert.equal(stored.get('one').ownerToken, UUID);
+  assert.equal(stored.get('one').status, 'running');
   await f.runtime.close();
 });
 
@@ -856,5 +828,91 @@ test('A23: CLI の起動直後の保存の失敗（異常の保存も失敗す�
   assert.equal(f.launches.length, 1); // 起動し直さない
   assert.equal(stored.get('one').status, 'running');
   assert.equal(stored.get('one').failures, 0);
+  await f.runtime.close();
+});
+
+function ownershipFailureFixture() {
+  let recovered = false;
+  const stored = new Map();
+  stored.set('one', { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '7', conversationId: null, failures: 0, error: '', definitionHash: '' });
+  const f = fixture({
+    files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, list: () => [],
+      save: value => stored.set(value.id, { ...value }), remove: id => stored.delete(id) },
+    restore: async () => {
+      if (!recovered) throw new Error('lsof failed');
+      return { token: UUID, termId: '7', engine: 'claude', conversationId: null };
+    },
+  });
+  return { ...f, stored, recover: () => { recovered = true; } };
+}
+
+test('A38: 所有権の復元に失敗している間は、停止も再開も保存の前に拒否し、あとの周期で実行されない。復元できれば受け付ける', { timeout: 5000 }, async () => {
+  const f = ownershipFailureFixture();
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  let state = f.runtime.states()[0];
+  assert.equal(state.ownershipPending, true); // 状態は異常のまま見せ、操作できない印だけを載せる
+  assert.equal(state.status, 'error');
+  assert.equal(f.notifications.at(-1).ownershipPending, true);
+  const before = JSON.stringify(f.stored.get('one'));
+  const revision = JSON.stringify(f.runtime.states());
+  await assert.rejects(f.runtime.stop('one'), /ownership/);
+  await assert.rejects(f.runtime.resume('one'), /ownership/);
+  assert.equal(JSON.stringify(f.stored.get('one')), before);
+  assert.equal(JSON.stringify(f.runtime.states()), revision);
+  await f.runtime.tick(); // まだ復元できない。拒否した要求は実行されない
+  assert.equal(f.stored.get('one').stopped, false);
+  assert.equal(f.stops.length, 0);
+  f.recover();
+  await f.runtime.tick(); // 周期の再照合に成功
+  assert.equal(f.runtime.states()[0].ownershipPending, false);
+  await f.runtime.stop('one');
+  assert.equal(f.runtime.states()[0].status, 'stopped');
+  await f.runtime.close();
+});
+
+test('A38: 所有権の復元の失敗が続いても、定義の編集と削除はできる', { timeout: 5000 }, async () => {
+  const f = ownershipFailureFixture();
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  await f.runtime.reconcile({ agents: [{ ...agent('one'), role: '編集' }], error: '' });
+  assert.equal(f.runtime.states().length, 1);
+  await f.runtime.reconcile({ agents: [], error: '' }).catch(() => {});
+  assert.equal(f.notifications.some(item => item.deleted), false); // 復元できないあいだは回収せず保留
+  f.recover();
+  await f.runtime.tick();
+  assert.equal(f.notifications.some(item => item.deleted), true);
+  await f.runtime.close();
+});
+
+test('定義の削除時に常駐のペインを回収する: 記録に termId が無くても回収を呼んでから記録を消し、回収できなければ記録を残して次の周期でやり直す', { timeout: 5000 }, async () => {
+  const reclaimed = [];
+  let failing = true;
+  const stored = new Map();
+  const f = fixture({
+    files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, list: () => [],
+      save: value => stored.set(value.id, { ...value }), remove: id => stored.delete(id) },
+    reclaimDefinition: async id => { reclaimed.push(id); if (failing) throw new Error('cannot stop'); },
+  });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  f.stored.clear();
+  stored.set('one', { ...stored.get('one'), termId: null });
+  await f.runtime.reconcile({ agents: [], error: '' });
+  assert.deepEqual(reclaimed, ['one']);
+  assert.equal(stored.has('one'), true); // 終了を確かめられないあいだは、記録を残す
+  failing = false;
+  await f.runtime.tick();
+  assert.equal(reclaimed.length, 2);
+  assert.equal(stored.has('one'), false);
+  await f.runtime.close();
+});
+
+test('定義の削除時に常駐のペインを回収する: 定義を読めているときだけ、どの定義にも無い起動票のペインを回収する', { timeout: 5000 }, async () => {
+  const calls = [];
+  const f = fixture({ reclaimOrphans: async ids => { calls.push([...ids]); } });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  assert.deepEqual(calls.at(-1), ['one']);
+  const count = calls.length;
+  await f.runtime.reconcile({ agents: [], error: '定義を読み込めませんでした。' });
+  await f.runtime.tick();
+  assert.equal(calls.length, count); // 定義を読めない間は回収しない
   await f.runtime.close();
 });

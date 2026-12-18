@@ -9,6 +9,7 @@ function residentMessage(reason, engine) {
     case 'duplicate-panes': return '同じ定義のペインが複数見つかりました。この定義を削除して保存し、アプリを起動し直してから定義を作り直してください。';
     case 'record-corrupt': return '常駐エージェントの実行記録が壊れています。この定義を削除して、作り直してください。';
     case 'ownership-mismatch': return 'ペインの所有権を確認できません。サイドバーの「再開」でもう一度確認し、直らないときはアプリを起動し直してください。';
+    case 'restore-failed': return 'ペインの所有権を確認できませんでした。自動でやり直しています。直らないときは、アプリを起動し直してください。定義の編集と削除はできます。';
     case 'cli-exited': return `${name} が終了しました。起動が繰り返し止まる場合は定義を直して保存するか、CLI を更新してから、サイドバーの「再開」を押してください。`;
     default: return '常駐エージェントの起動を確認できません。定義を確かめて保存するか、CLI を確認してから、サイドバーの「再開」を押してください。';
   }

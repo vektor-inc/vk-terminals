@@ -68,6 +68,12 @@
     return !state || state.restoring === true;
   }
 
+  // 停止・再開を受け付けない状態か。復元が済んでいない常駐に加え、所有権の復元に失敗している常駐（ownershipPending）も含む。
+  // カードは状態と理由をそのまま出し、ボタンだけを aria-disabled にする。周期の再照合に成功すると自動で押せるようになる。
+  function isOperationBlocked(state) {
+    return isRestoring(state) || state.ownershipPending === true;
+  }
+
   // 停止の確認の文を選ぶための状態。確認は常に出し、文だけを実際のペインの状態（処理中・裏作業・入力待ち）で選ぶ。
   // 生存確認の印が無いだけで処理中を見落とさない（アプリの起動し直しで復元した直後など）。
   function confirmKey(state, pane) {
@@ -200,7 +206,7 @@
       const state = view.states.get(agent.id) || null;
       const pane = paneOf(state);
       const key = supported() ? statusKey(state, pane) : 'inactive';
-      return { agent, state, pane, key, restoring: supported() && isRestoring(state) };
+      return { agent, state, pane, key, restoring: supported() && isOperationBlocked(state) };
     }
 
     // ---- 描画（その場で書き換える） ----
@@ -570,5 +576,5 @@
     };
   }
 
-  return { STATUS, TEXT, statusKey, confirmKey, isRestoring, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
+  return { STATUS, TEXT, statusKey, confirmKey, isRestoring, isOperationBlocked, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
 });

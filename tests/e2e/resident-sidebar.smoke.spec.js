@@ -1261,6 +1261,26 @@ test('復元が済むまでカードの「停止」は押せず、済むと押�
   } finally { await closeApp(running); }
 });
 
+// @title 所有権の復元に失敗している常駐のカードは状態と理由を出したまま、停止・再開を押せない
+// @check 所有権の復元に失敗した常駐のカードは「異常」と理由を出したまま「再開」を押せず（押しても何も起きない）、復元できると押せる。編集は押せる。
+test('所有権の復元に失敗している常駐のカードは、異常と理由を出したまま再開を押せず、復元できると押せる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'error', reason: 'restore-failed', error: 'ペインの所有権を確認できませんでした。', termId: null, restoring: false, ownershipPending: true, liveConfirmed: false }, pane: null });
+    const toggle = fakeToggle(win);
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('異常');
+    await expect(toggle).toHaveText('再開');
+    await expect(toggle).toHaveAttribute('aria-disabled', 'true');
+    await toggle.click({ force: true });
+    await settleTurn(win);
+    expect(await win.evaluate(() => ({ resume: 'resident-agents:resume' in window.__fake.calls.resolve, confirmations: window.__fake.calls.confirmations.length }))).toEqual({ resume: false, confirmations: 0 });
+    await expect(win.locator('#fake-sidebar-root .resident-card-edit')).not.toHaveAttribute('aria-disabled', 'true');
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'error', reason: 'restore-failed', error: '', termId: null, restoring: false, ownershipPending: false, liveConfirmed: false }));
+    await expect(toggle).toHaveAttribute('aria-disabled', 'false');
+  } finally { await closeApp(running); }
+});
+
 // @title 追加直後で状態がまだ届いていない定義の「停止」は押せない
 // @check 状態がまだ届いていない定義（追加直後）のカードは「起動中」と出て「停止」を押せず、失敗表示も出ない。状態が届くと押せて、停止できる。
 test('状態がまだ届いていない定義のカードは「停止」を押せず、失敗表示も出ない。状態が届くと停止できる', async () => {

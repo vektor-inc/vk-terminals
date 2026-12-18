@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { statusKey, confirmKey, isRestoring, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, STATUS } = require('../renderer/residentSidebar');
+const { statusKey, confirmKey, isRestoring, isOperationBlocked, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, STATUS } = require('../renderer/residentSidebar');
 const { residentAvailability } = require('../utils/residentAvailability');
 
 test('本体の状態を優先して、動作中だけペイン側の状態で細分する', () => {
@@ -127,4 +127,14 @@ test('復元が済んでいない常駐と、状態がまだ届いていない�
   // 復元が済んだら実際のペインの状態で文が選ばれる（印が無くても処理中の文）。
   assert.equal(confirmKey({ status: 'running', restoring: false }, pane), 'busy');
   assert.equal(confirmKey({ status: 'running', restoring: true }, pane), 'starting');
+});
+
+test('A38: 所有権の復元に失敗している常駐は、状態と理由を出したまま、停止・再開の操作だけを受け付けない', () => {
+  const failed = { status: 'error', reason: 'restore-failed', termId: '7', restoring: false, ownershipPending: true };
+  assert.equal(isOperationBlocked(failed), true);
+  assert.equal(statusKey(failed, null), 'error'); // 状態は異常のまま
+  assert.equal(isOperationBlocked({ ...failed, ownershipPending: false }), false);
+  assert.equal(isOperationBlocked({ status: 'running', restoring: true }), true);
+  assert.equal(isOperationBlocked(undefined), true);
+  assert.equal(isOperationBlocked({ status: 'running', restoring: false }), false);
 });

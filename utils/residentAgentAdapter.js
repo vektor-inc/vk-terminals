@@ -4,7 +4,7 @@ const path = require('node:path');
 const { listProcessTable, isSameProcessStart } = require('./agentLifecycle');
 const { residentError } = require('./residentAgentErrors');
 const { randomUUID } = require('node:crypto');
-const { agentKey, atomicWrite, createResidentFiles, readPrivateJson } = require('./residentAgentFiles');
+const { agentKey, atomicWrite, readPrivateJson } = require('./residentAgentFiles');
 const { buildResidentInstructions } = require('./residentAgentInstructions');
 const { classifyShell, quoteShellPath } = require('./shellQuoting');
 const { locateClaudeConversation, findCodexRollout } = require('./resumeConversation');
@@ -15,13 +15,8 @@ function launchFile(directory, id, token) {
   if (!isValidConversationId(token)) throw new Error('Invalid resident owner token');
   return path.join(directory, 'resident-agents', `${agentKey(id)}-${token}.launch`);
 }
-/** 保持役のペインのトークン。保持役のペインでなければ null、照会に失敗したら例外（トークンが無いのとは区別する）。 */
-function holderTokenOrThrow(holder, pane) {
-  if (!pane?.isTmuxPane || !holder) return null;
-  return holder.command(['show-option', '-wqv', '-t', pane.windowId, '@vk_resident_token']).trim();
-}
 /**
- * 保持役のトークンと、検証済みの起動票を突き合わせる（定義 ID ごと）。アダプターの復元と、main の復元直後の仮の保護で共用する。
+ * 保持役のトークンと、検証済みの起動票を突き合わせる（定義 ID ごと）。アダプターの復元で、所有権を引き継ぐときに使う。
  * 起動票が無ければ null、開けない・安全でない起動票は例外。保存されたペイン番号には依存しない。
  */
 function matchLaunch(directory, recordId, token) {
@@ -34,38 +29,37 @@ function matchLaunch(directory, recordId, token) {
   }
   return config.id === recordId && config.token === token ? { token, file, config } : null;
 }
-/**
- * 保持役のペインが、定義 ID のどれかの現在の起動票と一致するか。結果は3つに分ける。
- *   { state: 'match', id, token, file, config }: どれか1つの ID で一致した（ほかの ID が確かめられなくても一致を優先する）。
- *   { state: 'none' }: トークンが無い・形式が違う、または全 ID で起動票が無い・内容が違うと確定した。
- *   { state: 'unknown' }: 確かめられない（保持役への照会の失敗、ENOENT 以外の起動票の読み取りの失敗、候補 ID の一覧を読めなかった）。
- * recordIds が0件で一覧も全て読めているなら、保持役へ照会せずに 'none' を返す。complete は、recordIds が全て読めたかどうか。
- */
-function matchResidentPane(directory, holder, pane, recordIds, { complete = true } = {}) {
-  if (!recordIds.length && complete) return { state: 'none' };
-  let token;
-  try { token = holderTokenOrThrow(holder, pane); } catch { return { state: 'unknown' }; }
-  if (!isValidConversationId(token)) return { state: 'none' };
-  let unknown = !complete;
-  for (const recordId of recordIds) {
-    try {
-      const matched = matchLaunch(directory, recordId, token);
-      if (matched) return { state: 'match', id: recordId, ...matched };
-    } catch { unknown = true; }
+const TICKET_NAME = /^([a-f0-9]{64})-([0-9a-f-]+)\.launch$/;
+/** resident-agents フォルダの起動票の名前から、トークン → 定義の鍵（agentKey）を作る。フォルダを読めなければ null。 */
+function ticketKeys(directory) {
+  let names;
+  try { names = fs.readdirSync(path.join(directory, 'resident-agents')); } catch { return null; }
+  const keys = new Map();
+  for (const name of names) {
+    const match = TICKET_NAME.exec(name);
+    if (match && isValidConversationId(match[2])) keys.set(match[2], match[1]);
   }
-  return { state: unknown ? 'unknown' : 'none' };
+  return keys;
 }
 /**
- * 復元したペインへ付ける常駐の印。現在のトークンと検証済みの起動票を照合できたペインだけに付ける。
- * 保存済みのペインも、レイアウトに未記録の生存ペインも同じ照合を通す。保存されたペイン番号・記録の番号には依存しない。
- * recordIds は照合する定義 ID（記録と定義の両方）。
+ * 常駐ペインか。有効な形式の residentToken を持ち、resident-agents フォルダに `<鍵>-<そのトークン>.launch` の名前の起動票がある。
+ * 起動票の中身・運用記録・定義は見ない。フォルダを読めないときは、トークンを持つペインを常駐とする（トークンは常駐のペインにしか付かない）。
+ * トークンが無いペインは、ファイルも見ずに通常ペイン。
  */
-function residentPaneMarks(directory, pane, holder, recordIds = createResidentFiles(directory).list().map(record => record.id)) {
-  return matchResidentPane(directory, holder, pane, recordIds).state === 'match' ? { lock: { close: false }, resident: true } : {};
+function isResidentPane(directory, pane) {
+  const token = pane?.residentToken;
+  if (!isValidConversationId(token)) return false;
+  const keys = ticketKeys(directory);
+  return keys === null || keys.has(token);
+}
+function removeQuietly(...files) {
+  for (const file of files) {
+    try { fs.rmSync(file, { force: true }); } catch (error) { console.warn('Resident file could not be removed:', error.message); }
+  }
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, holder, restoreLifecycle, listPtys, listProcesses = listProcessTable }) {
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, listProcesses = listProcessTable }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
@@ -73,8 +67,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   async function restore(record) {
     const candidates = [];
     for (const [id, pane] of listPtys()) {
-      const token = holderTokenOrThrow(holder(), pane); // 照会に失敗したら、無いものとして新しく起動せず、復元の失敗として次の周期で再試行する。
-      const matched = matchLaunch(dataDirectory, record.id, token);
+      const matched = matchLaunch(dataDirectory, record.id, pane?.residentToken); // トークンは保持役の一覧で受け取った値（照会しない）。起動票の中身（ID・トークン）は照合する。
       if (matched) candidates.push({ id, ...matched });
     }
     if (candidates.length > 1 && record.removing) {
@@ -150,14 +143,14 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       const prefix = kind === 'powershell' ? '$env:ELECTRON_RUN_AS_NODE="1"; & ' : 'ELECTRON_RUN_AS_NODE=1 ';
       const restarted = await restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {
         atomicWrite(file, JSON.stringify({ ...config, backgroundWorkSettingsPath: options.backgroundWorkSettingsPath }));
-        if (p?.isTmuxPane) holder().command(['set-option', '-w', '-t', p.windowId, '@vk_resident_token', token]);
+        if (p?.isTmuxPane) p.setResidentToken(token);
         owners.set(termId, { token, file, id: agent.id });
         onPane(termId);
       }, canRestart);
-      if (restarted === 'deferred') { fs.rmSync(file, { force: true }); return { cancelled: true }; }
+      if (restarted === 'deferred') { removeQuietly(file); return { cancelled: true }; }
       if (!restarted) throw new Error('Resident launch cancelled');
       if (previousOwner) {
-        fs.rmSync(previousOwner.file, { force: true }); fs.rmSync(previousOwner.file + '.result', { force: true }); fs.rmSync(previousOwner.file + '.log', { force: true });
+        removeQuietly(previousOwner.file, previousOwner.file + '.result', previousOwner.file + '.log');
       }
       return { termId, conversationId: conversationId || sessionId, cwd };
     } catch (error) {
@@ -173,7 +166,42 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (!owner || owner.token !== record.token) throw residentError('ownership-mismatch', 'Resident ownership mismatch');
     await stopPane(record.termId);
     owners.delete(record.termId);
-    fs.rmSync(owner.file, { force: true }); fs.rmSync(owner.file + '.result', { force: true }); fs.rmSync(owner.file + '.log', { force: true });
+    // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。
+    removeQuietly(owner.file, owner.file + '.result', owner.file + '.log');
+  }
+  // 起動票の名前（鍵・トークン）と、動いているペインの residentToken が一致する全ペインを終了する。1つでも終了を確かめられなければ例外。
+  async function reclaimPanes(shouldReclaim) {
+    const keys = ticketKeys(dataDirectory);
+    if (!keys) return [];
+    const reclaimed = [];
+    let failure = null;
+    for (const [termId, pane] of listPtys()) {
+      const key = isValidConversationId(pane?.residentToken) ? keys.get(pane.residentToken) : undefined;
+      if (!key || !shouldReclaim(key)) continue;
+      try {
+        await stopPane(String(termId));
+        owners.delete(String(termId));
+        reclaimed.push(key);
+      } catch (error) { failure = failure || error; }
+    }
+    if (failure) throw failure;
+    return reclaimed;
+  }
+  // 削除された定義のペインを、記録の termId の有無によらず回収する。
+  function reclaimDefinition(id) {
+    const key = agentKey(id);
+    return reclaimPanes(candidate => candidate === key);
+  }
+  // 定義を正しく読めているのに、どの定義・記録にも無い鍵の起動票を持つペインを回収し、その鍵のファイルを片付ける。
+  async function reclaimOrphans(knownIds) {
+    const known = new Set(knownIds.map(agentKey));
+    const reclaimed = await reclaimPanes(key => !known.has(key));
+    const directory = path.join(dataDirectory, 'resident-agents');
+    for (const key of new Set(reclaimed)) {
+      let names = [];
+      try { names = fs.readdirSync(directory); } catch { /* 読めなければ片付けない */ }
+      for (const name of names) if (name === `${key}.json` || name === `${key}.md` || (name.startsWith(key + '-') && /\.launch(?:\.result|\.log)?$/.test(name))) removeQuietly(path.join(directory, name));
+    }
   }
   async function alive(record) {
     const owner = owners.get(record.termId);
@@ -205,7 +233,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       throw error;
     }
   }
-  return { launch, stop, restore, alive,
+  return { launch, stop, restore, alive, reclaimDefinition, reclaimOrphans,
     async retainErrorPane(record, onPane = () => {}) {
       const pane = await createPane(record.cwd || getStartupDir());
       const termId = String(pane?.termId || '');
@@ -219,7 +247,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         atomicWrite(file, JSON.stringify({ ...record, token }));
         atomicWrite(file + '.result', JSON.stringify({ token, exited: true, reason: record.reason, conversationId: record.conversationId }));
         const p = getPty(termId);
-        if (p?.isTmuxPane) holder().command(['set-option', '-w', '-t', p.windowId, '@vk_resident_token', token]);
+        if (p?.isTmuxPane) p.setResidentToken(token);
         protectPane(termId);
         return { token, termId };
       } catch (error) {
@@ -253,4 +281,4 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     notify(state) { if (state.termId) protectPane(state.termId); send('resident-agents:changed', state); },
   };
 }
-module.exports = { createResidentAdapter, matchResidentPane, residentPaneMarks };
+module.exports = { createResidentAdapter, isResidentPane };

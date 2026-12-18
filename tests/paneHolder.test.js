@@ -727,3 +727,41 @@ test('ダウンロード通知は汎用トーストと独立し、保存ごと�
   assert.match(notice, /internal-browser:show-download/);
   assert.doesNotMatch(notice, /showGenericToast\(/);
 });
+
+test('常駐ペインの保護の判定を揃える: 一覧の行は、背景の作業フォルダ・世代・トークンが空の全組み合わせでも崩れず読める', t => {
+  const { parseListedPanes, LIST_PANES_FORMAT } = require('../utils/paneHolder');
+  const TOKEN = '11111111-1111-4111-8111-111111111111';
+  assert.match(LIST_PANES_FORMAT, /#\{@vk_bg_dir\} #\{@vk_agent_generation\} #\{@vk_resident_token\}$/);
+  for (const bg of ['', 'background-work-abc123']) for (const generation of ['', '3']) for (const token of ['', TOKEN]) {
+    const [pane] = parseListedPanes(`%1 100 @2 7 ${bg} ${generation} ${token}`);
+    assert.deepEqual(pane, { paneId: '%1', pid: 100, windowId: '@2', termId: '7',
+      backgroundWorkDir: bg || null, agentGeneration: generation ? 3 : null, residentToken: token || null }, JSON.stringify([bg, generation, token]));
+  }
+  // 無効な形式のトークンは持たないものとして読む。不正な作業フォルダ・世代の行は従来どおり読み飛ばす。
+  assert.equal(parseListedPanes(`%1 100 @2 7   not-a-token`)[0].residentToken, null);
+  assert.deepEqual(parseListedPanes('%1 100 @2 7 ../x 3 \n%2 101 @3 8   '), [
+    { paneId: '%2', pid: 101, windowId: '@3', termId: '8', backgroundWorkDir: null, agentGeneration: null, residentToken: null }]);
+  assert.deepEqual(parseListedPanes('%1 100 @2 7 background-work-a 3 \n\nbroken line').length, 1);
+});
+
+test('常駐ペインの保護の判定を揃える: attachPane は一覧のトークンを持ち、setResidentToken は設定の成功後だけメモリを更新する', t => {
+  const { TmuxHolder } = require('../utils/paneHolder');
+  const TOKEN = '11111111-1111-4111-8111-111111111111';
+  const holder = Object.create(TmuxHolder.prototype);
+  holder.panes = new Map();
+  const commands = [];
+  let failing = false;
+  holder.command = args => { commands.push(args); if (failing) throw new Error('tmux failed'); return ''; };
+  const pane = holder.attachPane({ paneId: '%1', pid: 100, windowId: '@2', residentToken: TOKEN });
+  assert.equal(pane.residentToken, TOKEN);
+  assert.equal(holder.attachPane({ paneId: '%3', pid: 101, windowId: '@4' }).residentToken, null);
+  const other = '22222222-2222-4222-8222-222222222222';
+  failing = true;
+  assert.throws(() => pane.setResidentToken(other), /tmux failed/);
+  assert.equal(pane.residentToken, TOKEN);
+  failing = false;
+  pane.setResidentToken(other);
+  assert.equal(pane.residentToken, other);
+  assert.deepEqual(commands.at(-1), ['set-option', '-w', '-t', '@2', '@vk_resident_token', other]);
+  assert.throws(() => pane.setResidentToken('bad'), /invalid resident token/);
+});

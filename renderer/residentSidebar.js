@@ -43,18 +43,30 @@
     return '';
   }
 
-  // 本体の状態を優先し、動作中（running）のときだけペイン側の既存の判定で細分する。
+  // ペイン側の既存の判定（入力待ち・処理中・待機中）。動作中のペインについてだけ意味を持つ。
   // pane は { displayStatus, backgroundWorkRunning } で、displayStatus は入力待ち・裏作業を含む表示用の値。
-  // 動作中なのにペインが未登録のときは起動中として扱う。
+  function paneKey(pane) {
+    if (pane.displayStatus === 'waiting') return 'waiting';
+    if (pane.displayStatus === 'running' || pane.backgroundWorkRunning === true) return 'busy';
+    return 'idle';
+  }
+
+  // 本体の状態を優先し、動作中（running）のときだけペイン側の既存の判定で細分する。
+  // 動作中でも、ペインが未登録・CLI の生存が未確認（liveConfirmed）のあいだは起動中として扱う。
+  // ランナーは CLI の起動前（claude --help の確認中など）から動いているため、ペインが待機して見えても CLI は動いていない。
   function statusKey(state, pane) {
     if (!state) return 'starting';
     if (state.status === 'stopped') return 'stopped';
     if (state.status === 'error') return 'error';
-    if (state.status !== 'running') return 'starting';
-    if (!pane) return 'starting';
-    if (pane.displayStatus === 'waiting') return 'waiting';
-    if (pane.displayStatus === 'running' || pane.backgroundWorkRunning === true) return 'busy';
-    return 'idle';
+    if (state.status !== 'running' || !pane || state.liveConfirmed !== true) return 'starting';
+    return paneKey(pane);
+  }
+
+  // 停止の確認を出すかどうかを決める状態。確認は実際のペインの状態（処理中・裏作業・入力待ち）で決め、
+  // 生存確認の印が無いだけで確認なしに止めない（アプリの起動し直しで復元した直後など）。
+  function confirmKey(state, pane) {
+    if (state?.status === 'running' && pane) return paneKey(pane);
+    return statusKey(state, pane);
   }
 
   // 役割の最初の空でない1行。空なら ''。
@@ -215,7 +227,8 @@
 
     function updateSummary() {
       const keys = view.definitions.map(agent => modelOf(agent).key);
-      const counts = supported() ? summaryCounts(keys) : [];
+      // 読み取りに失敗している間は、カードを出さないので件数も出さない。
+      const counts = supported() && !view.readError ? summaryCounts(keys) : [];
       const signature = counts.map(count => count.text).join('|');
       if (summary.dataset.signature === signature) return;
       summary.dataset.signature = signature;
@@ -376,7 +389,7 @@
       const model = modelOf(agent);
       const action = toggleAction(model.key);
       if (action === 'stop') {
-        const message = stopConfirmation(agent.name, model.key, model.pane?.backgroundWorkRunning === true);
+        const message = stopConfirmation(agent.name, confirmKey(model.state, model.pane), model.pane?.backgroundWorkRunning === true);
         if (message && !(await confirmStop(message))) return;
       }
       view.operations.set(id, action);
@@ -458,19 +471,22 @@
       const token = ++view.loadToken;
       let read = null;
       let availability = { supported: true, reason: null };
-      let states = [];
+      // 状態の取得に失敗したときは null。空の一覧とは区別し、前の状態を残す。
+      let states = null;
       try { read = await ipc.invoke('resident-agents:read'); } catch (error) { read = { agents: [], error: TEXT.loadFailed }; }
       try { availability = await ipc.invoke('resident-agents:availability'); } catch (error) { availability = { supported: true, reason: null }; }
-      try { states = await ipc.invoke('resident-agents:states'); } catch (error) { states = []; }
+      try { states = await ipc.invoke('resident-agents:states'); } catch (error) { states = null; }
       if (token !== view.loadToken) return;
-      view.definitions = Array.isArray(read?.agents) ? read.agents : [];
-      view.readError = typeof read?.error === 'string' ? read.error : '';
+      view.readError = typeof read?.error === 'string' && read.error ? read.error : '';
+      // 読み取りに失敗したときは、定義が「0 件になった」のではなく「読めなかった」。前の一覧を残し、再開の待ちを消さない。
+      // （画面はエラー文と「再読み込み」だけにする。）
+      if (!view.readError) view.definitions = Array.isArray(read?.agents) ? read.agents : [];
       view.availability = availability && typeof availability.supported === 'boolean' ? availability : { supported: true, reason: null };
-      const known = new Map();
-      for (const state of Array.isArray(states) ? states : []) if (state && typeof state.id === 'string') known.set(state.id, state);
-      view.states = known;
-      // 読み込みでは保留を消さない。関係のないカードの再開を待つ読み上げを失うため。状態に合わせて続行・読み上げ・終了する。
-      settleResumeAnnouncements();
+      if (Array.isArray(states)) {
+        const known = new Map();
+        for (const state of states) if (state && typeof state.id === 'string') known.set(state.id, state);
+        view.states = known;
+      }
       for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) view.keys.delete(id);
       // 初回の表示や再読み込みは読み上げず、以後の変化だけを読み上げる。
       for (const agent of view.definitions) view.keys.set(agent.id, modelOf(agent).key);
@@ -516,5 +532,5 @@
     };
   }
 
-  return { STATUS, TEXT, statusKey, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, createResidentSidebar };
+  return { STATUS, TEXT, statusKey, confirmKey, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, createResidentSidebar };
 });

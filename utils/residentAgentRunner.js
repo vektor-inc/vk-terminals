@@ -94,6 +94,38 @@ function ownedCodexConversation(pid, execute = execFileSync, read = fs.readSync)
     return newest.length === 1 ? newest[0][0] : null;
   } catch { return null; } // 未特定なら、他ペインの会話を推測しない。
 }
+/**
+ * ランナー自身の起動時刻（lstart）を結果ファイルへ載せ続ける。
+ * 最初のプロセス表の取得が負荷で失敗すると lstart が空のままになり、CLI が動いても生存を確かめられない。
+ * 取れるまで間隔をあけて取り直し、CLI の終了（stop）で打ち切る。タイマーはランナーの終了を妨げない。
+ */
+function keepStartTime(state, save, { list = listProcessTable, interval = 1000 } = {}) {
+  let timer = null;
+  let stopped = false;
+  const pending = () => !stopped && !state.exited && !state.lstart;
+  const schedule = () => {
+    if (!pending()) return;
+    timer = setTimeout(attempt, interval);
+    timer.unref?.();
+  };
+  async function attempt() {
+    timer = null;
+    if (!pending()) return;
+    try {
+      const lstart = (await list()).get(state.pid)?.lstart;
+      // 待っている間に終了・別経路での設定があれば、何も書かない。
+      if (lstart && pending()) {
+        // state は同じオブジェクトを共有するため、会話 ID の保存（save）と競合して値を失わない。
+        state.lstart = lstart;
+        try { save(); } catch { /* 次の save で同じ state ごと書かれる。 */ }
+        return;
+      }
+    } catch { /* 取れなければ次の周期でやり直す。 */ }
+    schedule();
+  }
+  return { start: schedule, stop() { stopped = true; clearTimeout(timer); timer = null; } };
+}
+
 async function run(file) {
   const config = readPrivateJson(file);
   const resultFile = file + '.result';
@@ -101,6 +133,8 @@ async function run(file) {
   try { lstart = (await listProcessTable()).get(process.pid)?.lstart; } catch { /* 生存判定は不明として後でやり直す。 */ }
   const state = { lstart, token: config.token, pid: process.pid, conversationId: config.conversationId || config.sessionId, exited: false, error: '' };
   const save = () => atomicWrite(resultFile, JSON.stringify(state));
+  const startTime = keepStartTime(state, save);
+  startTime.start();
   try {
     let supportsSnapshot = false;
     if (config.engine === 'claude') supportsSnapshot = execFileSync('claude', ['--help'], { encoding: 'utf8', timeout: 10000 }).includes('--system-prompt-snapshot');
@@ -120,12 +154,12 @@ async function run(file) {
     };
     timer = setTimeout(poll, 3000);
     const finish = (reason, detail) => {
-      clearTimeout(timer); state.exited = true; state.reason = reason; state.error = residentMessage(reason, config.engine);
+      clearTimeout(timer); startTime.stop(); state.exited = true; state.reason = reason; state.error = residentMessage(reason, config.engine);
       atomicWrite(file + '.log', String(detail) + '\n'); console.error(state.error); save();
     };
     child.on('error', error => finish(error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed', error.message));
     child.on('exit', (code, signal) => finish('cli-exited', `exit=${code}, signal=${signal}`));
-  } catch (error) { state.exited = true; state.reason = error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed'); state.error = residentMessage(state.reason, config.engine); save(); atomicWrite(file + '.log', error.message + '\n'); console.error(state.error); }
+  } catch (error) { startTime.stop(); state.exited = true; state.reason = error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed'); state.error = residentMessage(state.reason, config.engine); save(); atomicWrite(file + '.log', error.message + '\n'); console.error(state.error); }
 }
 if (require.main === module) run(process.argv[2]).catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { resolveCodexDefault, ownedCodexConversation };
+module.exports = { resolveCodexDefault, ownedCodexConversation, keepStartTime };

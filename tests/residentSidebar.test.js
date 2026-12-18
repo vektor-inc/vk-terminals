@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { statusKey, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, STATUS } = require('../renderer/residentSidebar');
+const { statusKey, confirmKey, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, STATUS } = require('../renderer/residentSidebar');
 const { residentAvailability } = require('../utils/residentAvailability');
 
 test('本体の状態を優先して、動作中だけペイン側の状態で細分する', () => {
@@ -8,15 +8,42 @@ test('本体の状態を優先して、動作中だけペイン側の状態で�
   assert.equal(statusKey({ status: 'starting' }, null), 'starting');
   assert.equal(statusKey({ status: 'stopped' }, pane('running')), 'stopped');
   assert.equal(statusKey({ status: 'error' }, pane('waiting')), 'error');
-  assert.equal(statusKey({ status: 'running' }, pane('idle')), 'idle');
-  assert.equal(statusKey({ status: 'running' }, pane('running')), 'busy');
-  assert.equal(statusKey({ status: 'running' }, pane('waiting')), 'waiting');
+  assert.equal(statusKey({ status: 'running', liveConfirmed: true }, pane('idle')), 'idle');
+  assert.equal(statusKey({ status: 'running', liveConfirmed: true }, pane('running')), 'busy');
+  assert.equal(statusKey({ status: 'running', liveConfirmed: true }, pane('waiting')), 'waiting');
+});
+
+test('動作中でも CLI の生存が未確認のあいだは、ペインが待機中・処理中・入力待ちに見えても起動中', () => {
+  for (const displayStatus of ['idle', 'running', 'waiting']) {
+    const pane = { displayStatus, backgroundWorkRunning: displayStatus === 'idle' };
+    assert.equal(statusKey({ status: 'running' }, pane), 'starting');
+    assert.equal(statusKey({ status: 'running', liveConfirmed: false }, pane), 'starting');
+    assert.equal(statusKey({ status: 'running', liveConfirmed: 'yes' }, pane), 'starting');
+  }
+  // 停止中・異常は、生存の印によらず本体の状態を優先する。
+  assert.equal(statusKey({ status: 'stopped', liveConfirmed: false }, { displayStatus: 'idle' }), 'stopped');
+  assert.equal(statusKey({ status: 'error', liveConfirmed: false }, { displayStatus: 'idle' }), 'error');
+});
+
+test('停止の確認に使う状態は、生存の印によらずペインの実際の状態（処理中・裏作業・入力待ち）で決める', () => {
+  const pane = (displayStatus, backgroundWorkRunning = false) => ({ displayStatus, backgroundWorkRunning });
+  // 復元した直後など、印が無くても処理中・入力待ちは確認の対象。
+  assert.equal(confirmKey({ status: 'running' }, pane('running')), 'busy');
+  assert.equal(confirmKey({ status: 'running' }, pane('idle', true)), 'busy');
+  assert.equal(confirmKey({ status: 'running' }, pane('waiting')), 'waiting');
+  assert.equal(confirmKey({ status: 'running' }, pane('idle')), 'idle');
+  // ペインがまだ無い・起動中・停止中・異常は、見た目の状態と同じ。
+  assert.equal(confirmKey({ status: 'running' }, null), 'starting');
+  assert.equal(confirmKey({ status: 'starting' }, pane('running')), 'starting');
+  assert.equal(confirmKey({ status: 'stopped' }, pane('running')), 'stopped');
+  assert.equal(confirmKey({ status: 'error' }, pane('running')), 'error');
+  assert.equal(stopConfirmation('和田', confirmKey({ status: 'running' }, pane('running')), false) !== null, true);
 });
 
 test('動作中でもペインが未登録なら起動中、裏作業があれば処理中、状態が無ければ起動中', () => {
   assert.equal(statusKey({ status: 'running' }, null), 'starting');
-  assert.equal(statusKey({ status: 'running' }, { displayStatus: 'idle', backgroundWorkRunning: true }), 'busy');
-  assert.equal(statusKey({ status: 'running' }, { displayStatus: 'waiting', backgroundWorkRunning: true }), 'waiting');
+  assert.equal(statusKey({ status: 'running', liveConfirmed: true }, { displayStatus: 'idle', backgroundWorkRunning: true }), 'busy');
+  assert.equal(statusKey({ status: 'running', liveConfirmed: true }, { displayStatus: 'waiting', backgroundWorkRunning: true }), 'waiting');
   assert.equal(statusKey(undefined, null), 'starting');
 });
 

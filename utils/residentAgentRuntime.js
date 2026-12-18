@@ -125,6 +125,18 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'running', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
   }
+  // 復元で所有権を照合した直後に生存確認を1回行い、動いている CLI の「起動中」表示を2秒間隔の確認まで待たせない。
+  // 確かめられたとき（true）だけ印を付け、不明（null）・停止の判定は通常の確認（tick）に任せる。
+  async function confirmRestored(entry) {
+    if (entry.record.status !== 'running' || !entry.record.termId || entry.record.stopped || entry.needsRestart) return;
+    const token = entry.token;
+    let live;
+    try { live = await alive({ ...entry.record, token }); } catch { return; }
+    if (live === true && !closed && entry.token === token && !entry.record.stopped && entry.record.status === 'running') {
+      entry.liveConfirmed = true;
+      publish(entry);
+    }
+  }
   async function recoverOwnership(entry) {
     if (!entry.restoreError) return;
     const restored = await restore({ ...entry.record, removing: !entry.desired });
@@ -219,7 +231,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           if (orphan.termId) {
             let restored;
             try { restored = await restore(orphan); } catch (error) { entry.restoreError = error.message; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' }); }
-            if (restored) adopt(entry, restored); else if (!entry.restoreError) orphan.termId = null;
+            if (restored) { adopt(entry, restored); await confirmRestored(entry); } else if (!entry.restoreError) orphan.termId = null;
           }
         }
       }
@@ -246,6 +258,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
             retry(entry);
             entry.retryAfterRestore = false;
           }
+          if (restored) await confirmRestored(entry);
         }
       }
       // 定義が保存直後に変わることもあるため、作成後に最新の一覧を使う。

@@ -489,3 +489,39 @@ test('生存の確認の印は、起動直後は無く、tick の生存確認で
   assert.equal(f.runtime.states()[0].status, 'running');
   assert.equal(f.runtime.states()[0].liveConfirmed, false);
 });
+
+test('復元で所有権を照合した直後に生存確認を1回行い、確かめられたときだけ印を付ける。一度付いた印は不明になっても下ろさない', async () => {
+  const stored = { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '5', conversationId: UUID, failures: 0, error: '', definitionHash: '' };
+  const restoredFixture = (live, alive) => {
+    const f = fixture({ restore: async record => ({ ...record, termId: '5', token: UUID }), ...(alive ? { alive } : {}) });
+    f.stored.set('one', { ...stored });
+    f.setLive(live);
+    return { f };
+  };
+  // CLI が動いている: 最初の生存確認（tick）を待たずに、復元の直後で印が付き、通知にも載る。
+  const confirmed = restoredFixture(true);
+  await confirmed.f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(confirmed.f.runtime.states()[0].status, 'running');
+  assert.equal(confirmed.f.runtime.states()[0].liveConfirmed, true);
+  assert.equal(confirmed.f.notifications.at(-1).liveConfirmed, true);
+  assert.equal('liveConfirmed' in confirmed.f.stored.get('one'), false);
+  // 起動し直しの復元では新しい起動をしない。
+  assert.equal(confirmed.f.launches.length, 0);
+  // 不明（null）のときは付けない。確認は通常の周期（tick）に任せ、付いたあとの不明では下ろさない。
+  const unknown = restoredFixture(null);
+  await unknown.f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(unknown.f.runtime.states()[0].liveConfirmed, false);
+  unknown.f.setLive(true);
+  await unknown.f.runtime.tick();
+  assert.equal(unknown.f.runtime.states()[0].liveConfirmed, true);
+  unknown.f.setLive(null);
+  await unknown.f.runtime.tick();
+  assert.equal(unknown.f.runtime.states()[0].liveConfirmed, true);
+  assert.equal(unknown.f.notifications.at(-1).liveConfirmed, true);
+  // 生存確認が例外でも、復元と調停は止めない（次の周期でやり直す）。
+  const failing = restoredFixture(true, async () => { throw new Error('ps timeout'); });
+  await failing.f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(failing.f.runtime.states()[0].status, 'running');
+  assert.equal(failing.f.runtime.states()[0].liveConfirmed, false);
+  await unknown.f.runtime.close(); await confirmed.f.runtime.close(); await failing.f.runtime.close();
+});

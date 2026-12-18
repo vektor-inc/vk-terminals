@@ -5774,6 +5774,33 @@ function showResidentPane(paneId, { focus = true } = {}) {
   });
 }
 
+// render() は #root の子を差し替えるため、残る要素もフォーカスを失い、作り直される要素は別の要素になる。
+// 再描画の前後でフォーカスを戻すための控え。作り直す領域は次のとおり（render() の呼び出し順）。
+//   - #sidebar（常駐エージェントの一覧・他のグループ・アドオンのウィジェットを含む）: 同じ要素のまま残る（identity で戻す）。
+//   - グリッド（renderGrid）: 毎回作り直す。常駐の表示中は常駐ペインだけが入っており、しまうと消える（戻さない）。
+//   - セットアップ状況のパネル: 同じ要素のまま残る。中身はペインの開閉で変わったときだけ作り直す（data-setup-key で戻す）。
+//   - アプリ内ブラウザのサイドバー: 同じ要素のまま残る（identity で戻す）。
+//   - 格納一覧（renderPaneStash）: 毎回作り直す（data-id とボタンの種別で戻す）。
+//   - 置き場（#resident-dock）: inert のため、フォーカスは戻らない。
+const STASH_FOCUS_KINDS = ['btn-stash-up', 'btn-stash-down', 'btn-stash-toggle', 'btn-stash-restore', 'btn-close'];
+function captureRenderFocus() {
+  const active = document.activeElement;
+  if (!active || active === document.body) return null;
+  const stashItem = active.closest?.('.stash-item');
+  const stashKind = stashItem ? STASH_FOCUS_KINDS.find(kind => active.classList.contains(kind)) : null;
+  const setupKey = active.closest?.('.setup-panel') ? active.dataset?.setupKey || null : null;
+  return { element: active, stash: stashKind ? { id: stashItem.dataset.id, kind: stashKind } : null, setupKey };
+}
+// 再描画のあと、フォーカスが body へ落ちていたときだけ戻す。利用者が移した先は動かさない。
+// 消えた要素（しまった常駐ペイン・グリッドへ戻った格納ペインのボタン）には戻さない。
+function restoreRenderFocus(saved) {
+  if (!saved || (document.activeElement && document.activeElement !== document.body)) return;
+  let target = saved.element.isConnected ? saved.element : null;
+  if (!target && saved.stash) target = document.querySelector(`.stash-item[data-id="${CSS.escape(saved.stash.id)}"] .${saved.stash.kind}`);
+  if (!target && saved.setupKey) target = document.querySelector(`.setup-panel [data-setup-key="${CSS.escape(saved.setupKey)}"]`);
+  if (target && !target.disabled && !target.hidden) target.focus({ preventScroll: true });
+}
+
 // 常駐の表示をしまい、開始時に格納した通常ペインを元の並び・列幅で戻す。
 // focus は 'auto'（サイドバーが開いていればカードの本体ボタン、閉じていればグリッドのペイン）・'none'。
 function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
@@ -5785,7 +5812,7 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   const agentId = residentSidebar?.agentIdForTermId(shownTermId) || null;
   const restoreIds = ResidentPaneView.panesToRestore(view.stashedIds, tree.stashOrder || [], terminals);
   // 再描画で #root の子が差し替わりフォーカスが外れるため、直前にフォーカスしていた要素を覚えておく（しまう操作のあと戻す）。
-  const focusedBefore = focus === 'none' ? document.activeElement : null;
+  const focusedBefore = focus === 'none' ? captureRenderFocus() : null;
   paneFocusMode = null;
   tree.order = tree.order.filter(id => id !== view.selectedId);
   for (const id of restoreIds) unstashPane(id, { renderNow: false });
@@ -5794,8 +5821,8 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   if (sizing) { tree.colFr = sizing.colFr; tree.rowFr = sizing.rowFr; }
   focusedPaneId = [focusPaneId, view.focusedPaneId].find(id => id && tree.order.includes(id)) || tree.order[0] || null;
   render();
-  // 直前の要素が文書に残っていて、再描画でフォーカスを失っただけなら戻す。ペインごと消えた要素には戻さない。
-  if (focusedBefore && focusedBefore !== document.body && focusedBefore.isConnected && (!document.activeElement || document.activeElement === document.body)) focusedBefore.focus({ preventScroll: true });
+  // 再描画でフォーカスを失っただけなら戻す（残った要素はそのまま、作り直した要素は同じ ID・種別の新しい要素へ）。ペインごと消えた要素には戻さない。
+  restoreRenderFocus(focusedBefore);
   requestAnimationFrame(() => {
     fitAll();
     if (focusPaneId && paneExists(focusPaneId)) { focusPane(focusPaneId); return; }

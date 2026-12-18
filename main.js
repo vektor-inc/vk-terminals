@@ -3835,8 +3835,8 @@ function residentMarks(termId) {
   return isProtectedResidentPane(termId) ? { lock: { close: false }, hasAgent: true, resident: true } : {};
 }
 function startResidents() {
-  if (residentRuntime) { residentAdapter?.protect(); return; }
-  if (process.platform === 'win32' || globalPlainMode || SETUP_SHELL) { reconcileResidents({ cleanup: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。
+  if (process.platform === 'win32' || SETUP_SHELL || residentRuntime) { residentAdapter?.protect(); return; }
+  if (globalPlainMode) { reconcileResidents({ cleanup: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。
   const { createResidentFiles } = require('./utils/residentAgentFiles');
   const files = createResidentFiles(DATA_DIR);
   residentAdapter = require('./utils/residentAgentAdapter').createResidentAdapter({

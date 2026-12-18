@@ -109,7 +109,7 @@ test('U13・U14: restore-failed と ownership-mismatch の文は「所有権」�
 
 test('A9: Windows では常駐処理を始めず、状態問い合わせは未対応を返す', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
-  const start = source.slice(source.indexOf('function startResidents()'), source.indexOf('function reconcileResidents()'));
+  const start = source.slice(source.indexOf('function startResidents()'), source.indexOf('let residentDefinitionsUnreadable'));
   vm.runInNewContext(start + '\nstartResidents();', { process: { platform: 'win32' }, residentAdapter: null });
   const handle = source.slice(source.indexOf('async function handleResidentCommand('), source.indexOf("ipcMain.handle('resident-agents:stop'"));
   const sender = {};

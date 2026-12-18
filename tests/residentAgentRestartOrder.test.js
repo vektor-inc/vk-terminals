@@ -178,7 +178,7 @@ test('旧 CLI の終了のあとに取り消されたら、失敗に数えず、
   let second; let snapshot;
   w.state.afterStopHook = () => { second = w.runtime.reconcile({ agents: [agent('さらに変更')], error: '' }); };
   w.state.cancelAfterStop = true;
-  w.state.onRestart = () => { if (w.state.restarts === 2) snapshot = { owner: w.view().ownerToken, conversationId: w.view().conversationId, paneToken: w.panes.get('5').residentToken, failures: w.view().failures }; };
+  w.state.onRestart = () => { if (w.state.restarts === 3) snapshot = { owner: w.view().ownerToken, conversationId: w.view().conversationId, paneToken: w.panes.get('5').residentToken, failures: w.view().failures }; };
   await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
   await second;
   assert.deepEqual(snapshot, { owner: original.token, conversationId: original.conversationId, paneToken: original.token, failures: 0 }); // 取り消しの直後は元の持ち主
@@ -213,4 +213,16 @@ test('起動に成功してペインを使うときは、新しい持ち主へ�
   assert.equal(w.launchFiles().length, 1);
   assert.ok(w.launchFiles()[0].endsWith(`-${view.ownerToken}.launch`));
   assert.equal(view.conversationId, original.conversationId);
+});
+
+test('ペインの解放が確定したら、番号・ランタイムの token・記録の ownerToken を一緒に消す', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  assert.equal(w.view().ownerToken, original.token);
+  await w.runtime.stop('one');
+  const view = w.view();
+  assert.equal(view.status, 'stopped');
+  assert.equal(view.termId, null);
+  assert.ok(!view.ownerToken);
+  assert.equal(w.runtime.rememberConversation('one', original.token, original.conversationId), false); // ランタイムの token も消えている
 });

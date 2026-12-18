@@ -3016,7 +3016,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.generation });
     nextId = Math.max(nextId, Number(id) + 1);
     const normalized = normalizeHolderPane({ ...saved, hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
-    panes.push({ ...normalized, ...(require('./utils/residentAgentAdapter').isResidentPane(DATA_DIR, id, pane, tmuxHolder) ? { lock: { close: false }, resident: true } : {}), id, cwd: normalized.cwd || os.homedir() });
+    panes.push({ ...normalized, ...require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, identity.termId, pane, tmuxHolder), id, cwd: normalized.cwd || os.homedir() });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
   const matchedSavedCount = panes.length;
@@ -3039,7 +3039,8 @@ ipcMain.handle('terminal:restore', async (event) => {
     registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.hasAgent ? agent.generation : 1 });
     usedPaneIds.add(paneId);
     const normalized = normalizeHolderPane({ termId: id, paneId, cwd: os.homedir(), hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
-    panes.push({ ...normalized, id });
+    // 番号を付け直す前の termId で所有権を照合する。確認できたペインは常駐として通常グリッドに出さない。
+    panes.push({ ...normalized, ...require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, identity.termId, pane, tmuxHolder), id });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
   // 全生存ペインの登録を終えてから復元する。ペインが指す接続情報は守り、旧世代だけを回収する。

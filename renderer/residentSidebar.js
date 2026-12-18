@@ -126,6 +126,8 @@
       loaded: false, definitions: [], readError: '', availability: { supported: true, reason: null },
       states: new Map(), operations: new Map(), failures: new Map(), keys: new Map(),
       cards: new Map(), structure: '', loadToken: 0, editorOpener: null,
+      // 再開を受け付けたが、まだペインが動いていないカード。動き出してから「再開しました」を読み上げる。
+      pendingResume: new Set(),
     };
 
     const section = document.createElement('section');
@@ -379,6 +381,7 @@
       }
       view.operations.set(id, action);
       view.failures.delete(id);
+      view.pendingResume.delete(id);
       updateCard(entry, modelOf(agent));
       const hadFocus = document.activeElement === entry.toggle;
       try {
@@ -389,19 +392,25 @@
           if (after?.status !== 'stopped') throw new Error('not stopped');
           hideShownPane(model.state?.termId);
           announce(`${agent.name}を停止しました`);
-        } else if (after?.status !== 'error') {
+        } else if (after?.status === 'running' && paneOf(after)) {
           announce(`${agent.name}を再開しました`);
+        } else if (after?.status === 'starting' || after?.status === 'running') {
+          // ペインの作成に失敗して自動で再試行している間などは、まだ動いていない。動き出した通知で読み上げる。
+          view.pendingResume.add(id);
         }
       } catch (error) {
         const text = action === 'stop' ? TEXT.stopFailed : TEXT.resumeFailed;
         view.failures.set(id, text);
+        view.pendingResume.delete(id);
         announce(text);
       } finally {
         view.operations.delete(id);
         const latest = view.cards.get(id);
         if (latest) {
           updateCard(latest, modelOf(agent));
-          if (hadFocus) latest.toggle.focus();
+          // 応答を待つ間に別の要素へ移っていたら、入力中のフォーカスを奪わない。ボタンの作り直しで行き先を失ったときだけ戻す。
+          const active = document.activeElement;
+          if (hadFocus && (!active || active === document.body)) latest.toggle.focus();
         }
       }
     }
@@ -419,6 +428,20 @@
       // 状態が変わったら前の失敗表示は消す。
       if (previous?.status !== state.status) view.failures.delete(state.id);
       onAgentState({ id: state.id, previous, next: state.deleted === true ? null : state });
+      settleResumeAnnouncements();
+    }
+
+    // 再開の応答時にまだ動いていなかったカードを、動き出した時点で読み上げる。止まった・異常・削除なら読み上げずに終える。
+    function settleResumeAnnouncements() {
+      for (const id of [...view.pendingResume]) {
+        const state = view.states.get(id);
+        const agent = view.definitions.find(item => item.id === id);
+        if (!state || !agent || (state.status !== 'starting' && state.status !== 'running')) view.pendingResume.delete(id);
+        else if (state.status === 'running' && paneOf(state)) {
+          view.pendingResume.delete(id);
+          announce(`${agent.name}を再開しました`);
+        }
+      }
     }
 
     // ---- 読み込み ----
@@ -437,6 +460,7 @@
       const known = new Map();
       for (const state of Array.isArray(states) ? states : []) if (state && typeof state.id === 'string') known.set(state.id, state);
       view.states = known;
+      view.pendingResume.clear();
       for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) view.keys.delete(id);
       // 初回の表示や再読み込みは読み上げず、以後の変化だけを読み上げる。
       for (const agent of view.definitions) view.keys.set(agent.id, modelOf(agent).key);
@@ -451,7 +475,7 @@
       render,
       applyChanged(state) { setState(state); if (view.loaded) render(); },
       // ペイン側の状態・表示中の切り替えを、作り直さずに反映する。
-      sync() { if (view.loaded) syncCards(); },
+      sync() { if (view.loaded) { syncCards(); settleResumeAnnouncements(); } },
       agentIdForTermId(termId) {
         for (const [id, state] of view.states) if (state.termId && String(state.termId) === String(termId)) return id;
         return null;

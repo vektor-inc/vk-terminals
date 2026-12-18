@@ -229,6 +229,60 @@ test('ページで ⌘ + W を押してタブを閉じたときだけ、次に�
   assert.equal(viewA.webContents.focusCalls, 0);
 });
 
+test('ページで利用者が押した・タッチした・キーを打ったときだけ、中身を送らずに画面へ知らせる', () => {
+  const { createInternalBrowser } = require('../utils/internalBrowser');
+  const { installBrowserLoad } = require('./helpers/browserLoad');
+  const views = [];
+  const sent = [];
+  class View {
+    constructor() {
+      const contents = new EventEmitter();
+      installBrowserLoad(contents);
+      contents.isLoading = () => false;
+      contents.isFocused = () => false;
+      contents.focus = () => {};
+      contents.navigationHistory = { canGoBack: () => false, canGoForward: () => false };
+      contents.setWindowOpenHandler = () => {};
+      contents.close = () => {};
+      this.webContents = contents;
+      views.push(this);
+    }
+    setBounds() {}
+  }
+  const session = new EventEmitter();
+  session.setPermissionRequestHandler = () => {};
+  session.setPermissionCheckHandler = () => {};
+  session.webRequest = { onBeforeRequest() {}, onCompleted() {} };
+  const win = {
+    isDestroyed: () => false, isFocused: () => true,
+    getContentBounds: () => ({ width: 1000, height: 800 }),
+    webContents: { send(channel, payload) { sent.push({ channel, payload }); }, focus() {} },
+    contentView: { addChildView() {}, removeChildView() {} },
+  };
+  const browser = createInternalBrowser(win, {
+    WebContentsView: View, session: { fromPartition: () => session }, dialog: { showMessageBoxSync: () => 1 },
+    fetchFavicon: async () => '',
+  });
+  browser.setBounds({ x: 500, y: 40, width: 480, height: 700 });
+  browser.setVisible(true);
+  browser.navigate('https://example.com/a', false, 1);
+  const contents = views[0].webContents;
+  const notices = () => sent.filter(entry => entry.channel === 'internal-browser:user-input');
+  const event = { preventDefault() {} };
+  contents.emit('before-input-event', event, { type: 'keyDown', key: 'a', isAutoRepeat: false });
+  assert.equal(notices().length, 1);
+  assert.equal(notices()[0].payload, undefined);
+  // 押しっぱなしの繰り返し・キーを離す動き・マウスの移動・スクロールは、表示を選び直す操作ではない。
+  contents.emit('before-input-event', event, { type: 'keyDown', key: 'a', isAutoRepeat: true });
+  contents.emit('before-input-event', event, { type: 'keyUp', key: 'a' });
+  contents.emit('input-event', {}, { type: 'mouseMove' });
+  contents.emit('input-event', {}, { type: 'mouseWheel' });
+  assert.equal(notices().length, 1);
+  contents.emit('input-event', {}, { type: 'mouseDown' });
+  contents.emit('input-event', {}, { type: 'touchStart' });
+  assert.equal(notices().length, 3);
+});
+
 test('閉じる保護と外部からの入力待ちも、作り直したウィンドウへ戻す', () => {
   const layout = {
     order: ['pane-1', 'pane-2', 'pane-3'],

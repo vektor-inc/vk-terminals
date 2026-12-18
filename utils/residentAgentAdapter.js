@@ -24,6 +24,13 @@ function isResidentPane(directory, id, pane, holder) {
   return createResidentFiles(directory).list().some(record => record.termId === String(id) && record.ownerToken
     && holderToken(holder, pane) === record.ownerToken);
 }
+/**
+ * 復元したペインへ付ける常駐の印。所有権を照合できたペインだけに付ける。
+ * 保存済みのペインも、レイアウトに未記録の生存ペインも同じ照合を通す。照合は復元前の termId で行う（番号を付け直す前）。
+ */
+function residentPaneMarks(directory, termId, pane, holder) {
+  return isResidentPane(directory, termId, pane, holder) ? { lock: { close: false }, resident: true } : {};
+}
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
 function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, holder, restoreLifecycle, listPtys, listProcesses = listProcessTable }) {
@@ -217,4 +224,4 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     notify(state) { if (state.termId) protectPane(state.termId); send('resident-agents:changed', state); },
   };
 }
-module.exports = { createResidentAdapter, isResidentPane };
+module.exports = { createResidentAdapter, isResidentPane, residentPaneMarks };

@@ -136,6 +136,7 @@ const ON_CHANNELS = new Set([
   'internal-browser:tabs',
   'internal-browser:tab-limit',
   'app:close-shortcut',
+  'internal-browser:user-input',
 ]);
 
 // clipboard へ渡してよい文字列の上限（issue #325）。定義は utils/clipboardLimits.js の

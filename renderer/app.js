@@ -88,7 +88,7 @@ const ResidentHandoff = window.VKResidentHandoff;
 const residentHandoff = ResidentHandoff.create(); // 表示操作の世代を持ち、終了後の復旧で引き継ぐか決める
 // 利用者が通常ペインのクリック・キー入力・格納一覧からの復帰・新規ペインの操作などを始めたら、表示を選び直したものとして記録する。
 // 個別の入口へ足すと漏れるため、実際の利用者の操作（isTrusted）を文書全体で1か所に集めて受ける。内部の自動フォーカス・並びの復元は対象外。
-for (const type of ['pointerdown', 'keydown']) {
+for (const type of ['pointerdown', 'keydown', 'click']) {
   document.addEventListener(type, event => { if (event.isTrusted) residentHandoff.noteDisplayChoice(); }, true);
 }
 const { createResidentSidebar } = window.VKResidentSidebar;
@@ -1520,6 +1520,8 @@ VKIpc.on('app:close-shortcut', ({ tabId } = {}) => {
   if (!internalBrowserOpen || !internalBrowserSidebar.contains(document.activeElement)) return;
   if (internalBrowserDisplayedTabId !== undefined) closeInternalBrowserTab(internalBrowserDisplayedTabId);
 });
+// ページ本体は別の WebContents のため、document の pointerdown / keydown に届かない。main が知らせた利用者の入力を同じ記録へつなぐ。
+VKIpc.on('internal-browser:user-input', () => residentHandoff.noteDisplayChoice());
 VKIpc.on('internal-browser:tab-limit', ({ tabId, url } = {}) => setInternalBrowserTabLimit(tabId, url));
 // 起動時のタブ一覧は通知では届かない（画面の読み込み前に送られる）ため、取りに行く。
 VKIpc.invoke('internal-browser:get-tabs').then(payload => { if (internalBrowserDisplayedTabId === undefined) applyInternalBrowserTabs(payload); }).catch(() => {});
@@ -6606,6 +6608,8 @@ function renderLeaf(node) {
       .map(f => VKFiles.getPath(f))
       .filter(Boolean);
 
+    // ドロップで通常ペインを選ぶのは利用者の操作（pointerdown / keydown を通らない）。復旧待ちの引き継ぎを取り消す。
+    if (e.isTrusted) residentHandoff.noteDisplayChoice();
     focusPane(node.id);
     const t = terminals[node.id];
     if (t) insertDroppedPaths(node.id, t.termId, paths);
@@ -10233,8 +10237,23 @@ VKIpc.on('terminal:auto-input', (termId) => {
 
 // 定義 ID を指定する将来の編集入口も同じモーダルへ接続する。
 // 編集画面を閉じたら、サイドバーの一覧を読み直して押したボタンへフォーカスを戻す。
-const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTraps, escapeLayers, createSingleOpenGuard, models: window.VKClaudeModel, onClosed: () => residentSidebar?.afterEditorClosed() });
+const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTraps, escapeLayers, createSingleOpenGuard, models: window.VKClaudeModel, onClosed: () => Promise.resolve(residentSidebar?.afterEditorClosed()).then(refreshResidentPaneNames) });
 
 // 常駐エージェントの状態・定義の変更を、サイドバーの一覧へ反映する。
 VKIpc.on('resident-agents:changed', state => residentSidebar?.applyChanged(state));
-VKIpc.on('resident-agents:definitions-changed', () => residentSidebar?.load());
+VKIpc.on('resident-agents:definitions-changed', () => Promise.resolve(residentSidebar?.load()).then(refreshResidentPaneNames));
+
+// 定義を読み直したあと、表示中の常駐ペインの見出しと「しまう」の名前を新しい定義に合わせる。名前は文字として入れる（HTML として解釈しない）。
+function refreshResidentPaneNames() {
+  for (const [paneId, t] of Object.entries(terminals)) {
+    if (!t?.resident) continue;
+    const el = document.querySelector(`.pane[data-id="${paneId}"]`);
+    if (!el) continue;
+    const name = residentSidebar?.definitionForTermId(t.termId)?.name || '';
+    const label = `${name || '常駐エージェント'}をしまう`;
+    const badge = el.querySelector('.resident-pane-name');
+    if (badge) { badge.textContent = name; badge.title = name; }
+    const hide = el.querySelector('.btn-resident-hide');
+    if (hide) { hide.title = label; hide.setAttribute('aria-label', label); }
+  }
+}

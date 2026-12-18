@@ -91,7 +91,7 @@ test('エリアの見せ方を選ぶ入口は、すべて表示操作として�
 });
 
 test('利用者の操作は文書全体で1か所に集めて世代を進める', () => {
-  assert.match(appSource, /for \(const type of \['pointerdown', 'keydown'\]\) \{\n  document\.addEventListener\(type, event => \{ if \(event\.isTrusted\) residentHandoff\.noteDisplayChoice\(\)/);
+  assert.match(appSource, /for \(const type of \['pointerdown', 'keydown', 'click'\]\) \{\n  document\.addEventListener\(type, event => \{ if \(event\.isTrusted\) residentHandoff\.noteDisplayChoice\(\)/);
 });
 
 test('終了の記録は、しまう処理の後に行い、復旧待ちは表示がないときだけ引き継ぐ', () => {

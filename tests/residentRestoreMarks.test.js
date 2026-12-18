@@ -1,0 +1,92 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const vm = require('node:vm');
+const { createResidentFiles } = require('../utils/residentAgentFiles');
+const { chooseUntrackedPaneIdentity, resolveHolderPaneAgent, missingSavedPaneCount } = require('../utils/paneHolderRestorePlan');
+
+const TOKEN = '11111111-1111-4111-8111-111111111111';
+const OTHER = '22222222-2222-4222-8222-222222222222';
+
+// 起動時の復元（main.js の terminal:restore）を、保持役と所有権の記録だけ差し替えて実際に動かす。
+async function restore(t, { saved, live, records, tokens }) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-restore-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const files = createResidentFiles(dataDir);
+  for (const record of records) {
+    files.save({ version: 1, engine: 'claude', stopped: false, status: 'running', conversationId: null, failures: 0, error: '', definitionHash: 'h', ...record });
+  }
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const start = source.indexOf("ipcMain.handle('terminal:restore', async (event) => {");
+  const end = source.indexOf("ipcMain.on('terminal:restore-abandon'", start);
+  assert.ok(start !== -1 && end > start);
+  let handler;
+  const ptys = new Map();
+  const commands = [];
+  const context = {
+    ipcMain: { handle: (_name, callback) => { handler = callback; } },
+    reattachLivePanes: false, restoreAttempted: false, PANE_HOLDER: 'tmux', SETUP_SHELL: null, tmuxUnavailable: false,
+    tmuxHolder: null, path, os, process: { env: { SHELL: '/bin/sh' } }, DATA_DIR: dataDir, HOLDER_TMUX: 'tmux', LOG_PREFIX: 'test',
+    console: { warn: () => {} }, EMBEDDED_OPTIONS: null, win: null, nextId: 100,
+    require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request),
+    TmuxHolder: class {
+      constructor() {
+        this.socket = '/tmp/holder.sock'; this.reattached = true; this.panes = new Map();
+      }
+      listPanes() { return live.map(identity => ({ ...identity })); }
+      command(args) {
+        commands.push(args);
+        if (args[0] === 'show-option') return tokens[args[args.indexOf('-t') + 1]] || '';
+        return '';
+      }
+      attachPane(identity) { return { isTmuxPane: true, windowId: identity.windowId, paneId: identity.paneId, beginReplay() {}, replay: null }; }
+    },
+    holderOptions: () => ({}), holderFailure: () => {}, hasRecentHolderMetadata: () => false,
+    readPaneMetadata: () => ({ panes: saved, order: [] }), fallbackHolderMetadata: () => ({ panes: [] }),
+    verifyHolder: () => true, blockHolderPaneCreation: () => {},
+    resolveHolderPaneAgent, chooseUntrackedPaneIdentity, missingSavedPaneCount,
+    registerTerminalProcess: (id, pane) => { ptys.set(id, pane); },
+    ptys,
+    normalizeHolderPane: (pane, tmuxPaneId) => ({ paneId: pane.paneId, termId: String(pane.termId), tmuxPaneId, cwd: pane.cwd || '' }),
+    restoreHolderBackgroundWork: async () => {}, restoredPaneCount: 0, firstTerminalCreated: false,
+  };
+  vm.runInNewContext(source.slice(start, end), context);
+  const result = await handler({ sender: null });
+  return { result, commands };
+}
+
+const identity = (termId, n) => ({ termId, paneId: `%${n}`, windowId: `@${n}`, agentGeneration: null, backgroundWorkDir: null });
+
+test('レイアウトに未記録の生存ペインも、所有権を確認できれば常駐として返し、通常グリッドに出さない', async t => {
+  const { result } = await restore(t, {
+    saved: [{ termId: '4', paneId: 'pane-4', tmuxPaneId: '%4', cwd: '/tmp' }],
+    live: [identity('4', 4), identity('7', 7), identity('8', 8)],
+    records: [{ id: 'one', termId: '7', ownerToken: TOKEN }],
+    tokens: { '@7': TOKEN, '@8': OTHER },
+  });
+  const byTerm = new Map(result.panes.map(pane => [pane.termId, pane]));
+  assert.equal(byTerm.get('7').resident, true);
+  assert.deepEqual(byTerm.get('7').lock, { close: false });
+  // 所有者の印が合わないペインと、保存済みの通常ペインには付けない。
+  assert.equal(byTerm.get('8').resident, undefined);
+  assert.equal(byTerm.get('8').lock, undefined);
+  assert.equal(byTerm.get('4').resident, undefined);
+});
+
+test('未記録の生存ペインの番号を付け直す場合も、付け直す前の termId で所有権を照合する', async t => {
+  // 保存済みの termId 7 と、レイアウトに未記録の生存ペイン（termId 7、別のペイン）が重なり、番号が付け直される。
+  const { result } = await restore(t, {
+    saved: [{ termId: '7', paneId: 'pane-7', tmuxPaneId: '%1', cwd: '/tmp' }],
+    live: [identity('7', 1), identity('7', 2)],
+    records: [{ id: 'one', termId: '7', ownerToken: TOKEN }],
+    tokens: { '@1': OTHER, '@2': TOKEN },
+  });
+  const renumbered = result.panes.find(pane => pane.tmuxPaneId === '%2');
+  assert.notEqual(renumbered.termId, '7');
+  assert.equal(renumbered.resident, true);
+  assert.deepEqual(renumbered.lock, { close: false });
+  assert.equal(result.panes.find(pane => pane.tmuxPaneId === '%1').resident, undefined);
+});

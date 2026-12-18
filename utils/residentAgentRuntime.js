@@ -78,7 +78,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (status !== 'running') entry.liveConfirmed = false;
   }
   // needsRestart（入力枠を待たず、次の調停で起動し直す印）を書く箇所: retry（立てる・既に立っていれば保つ）、tick の生存確認の失敗（立てる）、
-  // start の catch（旧 CLI を終了したあとの失敗・取り消しで立てる）。下ろすのは、start の成功と、停止の完了（settle・setStopped の停止）だけ。
+  // start の catch（旧 CLI を終了したあとの失敗・取り消しで立てる）。下ろすのは、start の成功（改訂が変わっても起動したペインを使う場合を含む）と、停止の完了（settle・setStopped の停止）だけ。
   function retry(entry) {
     const needsRestart = entry.needsRestart || entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
     transition(entry, { status: entry.record.stopped ? 'stopped' : needsRestart ? 'starting' : entry.record.status, failures: 0, needsRestart });
@@ -165,6 +165,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       entry.token = token;
       entry.record.ownerToken = token;
       entry.runningSince = now();
+      entry.needsRestart = false; // 起動に成功した。改訂が変わっていても、起動した CLI は居る（定義の違いは、入力枠を待つ調停が扱う）。
       if (!stillCurrent) return;
       transition(entry, { status: 'running', needsRestart: false });
       entry.liveConfirmed = false;

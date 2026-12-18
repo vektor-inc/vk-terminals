@@ -1208,3 +1208,81 @@ test('復元の途中に定義が無くなった常駐ペインの扱いを揃�
   assert.deepEqual(f.forgotten, ['one']);
   await f.runtime.close();
 });
+
+// 異常表示用のペインの作成・生存確認の途中に定義が無くなった常駐の扱いを揃える。
+function retainFixture(retainErrorPane, overrides = {}) {
+  const f = midRestoreFixture(async () => null, [], { launch: async () => { throw Object.assign(new Error('no CLI'), { reason: 'launch-failed' }); }, retainErrorPane, ...overrides });
+  const afterDelete = { notifications: 0, saves: 0 };
+  return { ...f, afterDelete };
+}
+async function driveToRetain(f) {
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  for (let i = 0; i < 2; i++) await f.runtime.tick();
+  const ticking = f.runtime.tick(); // 失敗が上限に届いたあとの調停で、異常表示用のペインの作成に入る
+  await tick();
+  return { ticking };
+}
+for (const timing of ['before-callback', 'between-callback-and-return']) {
+  test(`異常表示用のペインの作成の途中に定義が無くなった常駐の扱いを揃える: 保存・通知せず、作ったペインを1回だけ終了する (${timing})`, async () => {
+    const g1 = gateOf(); const g2 = gateOf();
+    const warn = console.warn; console.warn = () => {};
+    const f = retainFixture(async (record, onPane) => {
+      await g1.promise; onPane({ termId: '9', token: UUID });
+      await g2.promise; return { termId: '9', token: UUID };
+    });
+    try {
+      const { ticking } = await driveToRetain(f);
+      let deleting;
+      const markers = () => ({ n: f.notifications.length, s: f.saves.length });
+      let before;
+      if (timing === 'before-callback') { before = markers(); deleting = f.runtime.reconcile({ agents: [], error: '' }); g1.open(); await tick(); g2.open(); }
+      else { g1.open(); await tick(); before = markers(); deleting = f.runtime.reconcile({ agents: [], error: '' }); g2.open(); }
+      await Promise.all([ticking, deleting]);
+      assert.equal(f.stops.filter(stop => stop.termId === '9').length, 1);
+      assert.equal(f.deletedCount('one'), 1);
+      assert.deepEqual(f.notifications.slice(before.n).map(state => state.deleted), [true]); // 削除の通知のほかに、作成の結果の通知は出ない
+      assert.equal(f.notifications.slice(before.n).some(state => state.status === 'running'), false);
+      assert.equal(f.saves.slice(before.s).length, 0);
+      assert.deepEqual(f.runtime.states(), []);
+    } finally { console.warn = warn; }
+    await f.runtime.close();
+  });
+}
+
+test('異常表示用のペインの作成の途中に定義が無くなった常駐の扱いを揃える: 作成が例外で終わっても、異常として保存・通知しない', async () => {
+  const gate = gateOf();
+  const warn = console.warn; console.warn = () => {};
+  const f = retainFixture(async () => { await gate.promise; throw Object.assign(new Error('write failed'), { reason: 'cli-missing' }); });
+  try {
+    const { ticking } = await driveToRetain(f);
+    const before = { n: f.notifications.length, s: f.saves.length };
+    const deleting = f.runtime.reconcile({ agents: [], error: '' });
+    gate.open();
+    await Promise.all([ticking, deleting]);
+    assert.deepEqual(f.notifications.slice(before.n).map(state => state.deleted), [true]);
+    assert.equal(f.saves.slice(before.s).length, 0);
+    assert.equal(f.deletedCount('one'), 1);
+    assert.equal(f.stops.length, 0); // 作られたペインは無い
+  } finally { console.warn = warn; }
+  await f.runtime.close();
+});
+
+test('生存確認の途中に定義が無くなった常駐の扱いを揃える: 生存確認が例外で終わっても、異常として保存・通知しない', async () => {
+  const gate = gateOf();
+  const warn = console.warn; console.warn = () => {};
+  const f = midRestoreFixture(async () => null, [], { alive: async () => { await gate.promise; throw Object.assign(new Error('ps failed'), { reason: 'cli-missing' }); } });
+  try {
+    await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+    const ticking = f.runtime.tick();
+    await tick();
+    const before = { n: f.notifications.length, s: f.saves.length };
+    const deleting = f.runtime.reconcile({ agents: [], error: '' });
+    gate.open();
+    await Promise.all([ticking, deleting]);
+    assert.equal(f.notifications.slice(before.n).some(state => state.status === 'error'), false);
+    assert.equal(f.saves.slice(before.s).length, 0);
+    assert.equal(f.deletedCount('one'), 1);
+    assert.equal(f.stops.length, 1); // 削除を受けた時点で所有していたペインは終了する
+  } finally { console.warn = warn; }
+  await f.runtime.close();
+});

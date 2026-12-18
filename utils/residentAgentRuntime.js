@@ -220,8 +220,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (!entry.corrupt && !entry.record.termId && retainErrorPane && !entry.errorPaneAttempted && canLaunch()) {
         entry.errorPaneAttempted = true;
         try {
-          const restored = await retainErrorPane({ ...entry.record }, owned => { adopt(entry, owned); publishSafe(entry); });
-          adopt(entry, restored); publishSafe(entry);
+          // 作っている最中に定義が無くなったペインは、状態の変更・保存・通知をせず、番号と token だけを控える。
+          // 作成の途中だったペインは所有しているものとして扱い、後続の調停（handOffDeleted）が終了する。
+          const take = owned => {
+            if (entry.desired) { adopt(entry, owned); publishSafe(entry); return; }
+            entry.ownedOnDelete = true; entry.record.termId = owned.termId; entry.token = owned.token;
+          };
+          const restored = await retainErrorPane({ ...entry.record }, take);
+          take(restored);
         } catch (error) {
           if (error.residentPaneReleased) { entry.record.termId = null; entry.token = null; }
           throw error;
@@ -243,6 +249,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   async function isolate(entry, operation) {
     try { await operation(); } catch (error) {
       console.warn('Resident operation:', error.message);
+      if (!entry.desired) return; // 処理の間に定義が無くなったものは、異常として保存・通知せず、削除の調停に任せる。
       transition(entry, { status: 'error', reason: error.reason || 'launch-failed' });
       publishSafe(entry);
     }

@@ -21,6 +21,8 @@ let id = args.includes('--resume') ? args[args.indexOf('--resume')+1] : args[0]=
 let fd;
 if(engine==='codex') {
 const dir=path.join(process.env.HOME,'.codex/sessions/2026/12/18');fs.mkdirSync(dir,{recursive:true});fd=fs.openSync(path.join(dir,'rollout-2026-12-18T00-00-00-'+id+'.jsonl'),'a');fs.writeSync(fd,JSON.stringify({type:'session_meta',payload:{id,source:'cli',base_instructions:{text:'x'.repeat(24000)}}})+'\\n');
+// 実 CLI の小文字 subagent 会話も開いたままにして親の照合を検証する。
+const childId=crypto.randomUUID();const childFd=fs.openSync(path.join(dir,'rollout-2026-12-18T00-00-01-'+childId+'.jsonl'),'a');fs.writeSync(childFd,JSON.stringify({type:'session_meta',payload:{id:childId,source:{subagent:{thread_spawn:{parent_thread_id:id,depth:1,agent_path:'/child',agent_nickname:'Child',agent_role:null}}}}})+'\\n');
 } else {
 const dir=path.join(process.env.HOME,'.claude/projects',process.cwd().replace(/[^a-zA-Z0-9]/g,'-'));fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,id+'.jsonl'),'{}');
 }
@@ -264,3 +266,32 @@ test('同じフォルダの Codex 2件を別々の会話として追跡する', 
     expect((await states(running.win)).find(state => state.id === 'two').status).toBe('running');
   } finally { if (running) await closeApp(running); }
 });
+
+for (const engine of ['claude', 'codex']) {
+  // @title 壊れた実行記録の復旧案内
+  // @check 案内どおり定義を削除して作り直すと記録が消えて起動する。
+  test(`${engine}: 壊れた実行記録から定義の削除・作り直しで復旧する`, async () => {
+    let running;
+    let record;
+    try {
+      running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-corrupt-', launchAi: true,
+        env: { SHELL: '/bin/zsh' }, config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }),
+        seedHome: home => {
+          seed(home, engine);
+          const { agentKey } = require('../../utils/residentAgentFiles');
+          const directory = path.join(home.configDir, 'resident-agents');
+          fs.mkdirSync(directory, { mode: 0o700 });
+          record = path.join(directory, agentKey('resident-one') + '.json');
+          fs.writeFileSync(record, '{broken', { mode: 0o600 });
+        } });
+      await expect.poll(async () => (await states(running.win))[0]?.reason).toBe('record-corrupt');
+      expect((await states(running.win))[0].error).toBe('常駐エージェントの実行記録が壊れています。この定義を削除して、作り直してください。');
+      expect(launches(running.tmpHome)).toHaveLength(0);
+      await ipc(running.win, 'remove', 'resident-one');
+      await expect.poll(() => fs.existsSync(record)).toBe(false);
+      await ipc(running.win, 'save', definition(engine));
+      await expect.poll(() => launches(running.tmpHome).length, { timeout: 30000 }).toBe(1);
+      await expect.poll(async () => (await states(running.win))[0]?.status).toBe('running');
+    } finally { if (running) await closeApp(running); }
+  });
+}

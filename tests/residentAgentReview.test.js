@@ -20,10 +20,19 @@ test('A7: Codex の会話切替を追跡し、子会話・曖昧な分岐では�
     return 'n' + file;
   }
   const parent = rollout(UUID, 'cli');
-  const child = rollout(OTHER, { subAgent: { thread_spawn: { parent_thread_id: UUID } } });
+  const child = rollout(OTHER, { subagent: { thread_spawn: { parent_thread_id: UUID, depth: 1, agent_path: '/child', agent_nickname: 'Child', agent_role: null } } });
   let output = [parent, child].join('\n');
   const execute = command => command === 'ps' ? '10 1\n11 10' : output;
   assert.equal(ownedCodexConversation(10, execute), UUID);
+  output = child;
+  assert.equal(ownedCodexConversation(10, execute), null);
+  // 未確認の内部種別や壊れた形では既存 ID を維持する。
+  for (const source of [{ subagent: { other: 'guardian' } }, { internal: 'unknown' },
+    { subagent: {} }, { subagent: { thread_spawn: null } }, { subagent: { future: {} } },
+    { subAgent: { thread_spawn: {} } }, { subagent: { thread_spawn: { parent_thread_id: UUID, depth: 1 } }, future: true }]) {
+    output = [parent, rollout(OTHER, source)].join('\n');
+    assert.equal(ownedCodexConversation(10, execute), null);
+  }
   output = rollout(OTHER, 'cli');
   assert.equal(ownedCodexConversation(10, execute), OTHER);
   output += '\n' + parent;

@@ -7,7 +7,7 @@ function residentMessage(reason, engine) {
     case 'cli-missing': return `${name} が見つかりません。インストールと PATH を確認してから、アプリを起動し直してください。`;
     case 'claude-outdated': return 'Claude Code が古いため起動できません。最新版に更新してから、アプリを起動し直してください。';
     case 'duplicate-panes': return '同じ定義のペインが複数見つかりました。この定義を削除して保存し、アプリを起動し直してから定義を作り直してください。';
-    case 'record-corrupt': return '常駐エージェントの実行記録を読み込めません。アプリのログを確認してください。';
+    case 'record-corrupt': return '常駐エージェントの実行記録が壊れています。この定義を削除して、作り直してください。';
     case 'ownership-mismatch': return 'ペインの所有権を確認できません。アプリを起動し直してください。';
     case 'cli-exited': return `${name} が終了しました。起動が繰り返し止まる場合は定義を直して保存するか、CLI を更新してアプリを起動し直してください。`;
     default: return '常駐エージェントの起動を確認できません。定義を確かめて保存するか、CLI を確認してアプリを起動し直してください。';

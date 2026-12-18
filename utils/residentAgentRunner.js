@@ -73,8 +73,15 @@ function ownedCodexConversation(pid, execute = execFileSync, read = fs.readSync)
           if (end < 0 || end >= count) throw new Error('incomplete rollout header');
           const header = JSON.parse(buffer.subarray(0, end).toString('utf8'));
           if (header.type !== 'session_meta' || header.payload?.id !== match[1]) throw new Error('invalid rollout header');
-          if (header.payload.source === 'cli') ids.add(match[1]);
-          else if (!header.payload.source?.subAgent) unknown = true;
+          const source = header.payload.source;
+          const child = source?.subagent?.thread_spawn;
+          if (source === 'cli') ids.add(match[1]);
+          // 対話 CLI の実記録で確認した種別だけを除外し、未知の形は曖昧として扱う。
+          else if (!(source && Object.keys(source).length === 1
+            && source.subagent && Object.keys(source.subagent).length === 1
+            && child && typeof child === 'object' && !Array.isArray(child)
+            && isValidConversationId(child.parent_thread_id)
+            && Number.isSafeInteger(child.depth) && child.depth > 0)) unknown = true;
         } catch { unknown = true; } // 不明な候補があれば現在の ID を保持する。
         finally { if (fd !== undefined) fs.closeSync(fd); }
       }

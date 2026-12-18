@@ -424,3 +424,33 @@ for (const reason of ['record-corrupt', 'duplicate-panes']) {
     await next.runtime.tick(); assert.equal(next.launches.length, 0); assert.equal(next.runtime.states()[0].failures, 3);
   });
 }
+
+
+test('U5: 壊れた実行記録は案内どおり定義を削除・作り直すと起動する', async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { createResidentFiles, agentKey } = require('../utils/residentAgentFiles');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-corrupt-recovery-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const files = createResidentFiles(root);
+  files.writeInstructions('one', 'role');
+  const stateFile = path.join(root, 'resident-agents', agentKey('one') + '.json');
+  fs.writeFileSync(stateFile, '{broken', { mode: 0o600 });
+  const f = fixture({ files });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  const state = f.runtime.states()[0];
+  assert.equal(state.reason, 'record-corrupt');
+  assert.equal(f.launches.length, 0);
+  assert.equal(fs.readFileSync(stateFile, 'utf8'), '{broken');
+  assert.equal(state.error, '常駐エージェントの実行記録が壊れています。この定義を削除して、作り直してください。');
+  // 案内された操作で、実ファイルの削除から新規起動までを通す。
+  await f.runtime.reconcile({ agents: [], error: '' });
+  assert.equal(fs.existsSync(stateFile), false);
+  assert.deepEqual(f.runtime.states(), []);
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.runtime.states()[0].status, 'running');
+  assert.equal(files.read('one').status, 'running');
+  await f.runtime.close();
+});

@@ -66,18 +66,16 @@ function removeQuietly(...files) {
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
 function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, listProcesses = listProcessTable, settleCreatedPane = () => {} }) {
   const owners = new Map();
+  const released = new Set(); // 手放したペイン。あとから所有も終了もしない。
   const displayedErrors = new Map();
   let runtime;
   function protectPane(id) { send('terminal:set-lock', id, { close: false }); }
   async function restore(record) {
     const candidates = [];
     for (const [id, pane] of listPtys()) {
+      if (released.has(String(id))) continue;
       const matched = matchLaunch(dataDirectory, record.id, pane?.residentToken); // トークンは保持役の一覧で受け取った値（照会しない）。起動票の中身（ID・トークン）は照合する。
       if (matched) candidates.push({ id, ...matched });
-    }
-    if (candidates.length > 1 && record.removing) {
-      for (const c of candidates) { owners.set(String(c.id), { token: c.token, file: c.file, id: record.id }); await stop({ termId: String(c.id), token: c.token }); }
-      return null;
     }
     if (candidates.length > 1) {
       // 曖昧なときは選ばず、全候補を保護・削除できるよう所有権だけ登録する。
@@ -177,6 +175,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。
     removeQuietly(owner.file, owner.file + '.result', owner.file + '.log');
   }
+  // 定義が無くなった常駐のペインを手放す（所有を外し、あとから復元・終了の対象にしない）。ペインそのものは終了しない。
+  function forget(id) {
+    for (const [termId, owner] of [...owners]) {
+      if (owner.id !== id) continue;
+      owners.delete(termId);
+      released.add(termId);
+      displayedErrors.delete(termId);
+    }
+  }
   async function alive(record) {
     const owner = owners.get(record.termId);
     if (!owner || owner.token !== record.token) return null;
@@ -207,7 +214,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       throw error;
     }
   }
-  return { launch, stop, restore, alive,
+  return { launch, stop, restore, alive, forget,
     async retainErrorPane(record, onPane = () => {}) {
       const pane = await createPane(record.cwd || getStartupDir());
       const termId = String(pane?.termId || '');

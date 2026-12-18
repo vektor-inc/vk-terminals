@@ -300,8 +300,10 @@ test('A3: 所有権の一時的な復元失敗は停止・再開・削除の前�
       if (action === 'resume') { assert.equal(f.launches.length, 0); continue; }
       await f.runtime.stop('one');
     }
-    assert.equal(f.stops[0].termId, '8');
-    if (action === 'delete') assert.deepEqual(f.runtime.states(), []);
+    if (action === 'delete') {
+      assert.equal(f.stops.length, 0); // 復元に失敗中のペインは所有していないため、再照合も終了もせず手放す
+      assert.deepEqual(f.runtime.states(), []);
+    } else assert.equal(f.stops[0].termId, '8');
   }
 });
 
@@ -556,7 +558,7 @@ test('A14: 復元直後の生存確認が遅くても、後続の定義の登録
   // 後続のカードの停止は「見つからない」で失敗せず、キューも塞がれていない。
   await f.runtime.stop('two');
   assert.equal(stateOf('two').status, 'stopped');
-  // 削除対象の残存ペイン（定義に無いもの）は、生存確認を省いて削除される。
+  // 起動時に定義に無い記録は、ペインに触れず記録だけが片付き、生存確認もされない。
   assert.equal(aliveCalls.includes('gone'), false);
   assert.equal(stored.has('gone'), false);
   // 確認の間に停止・再開が来たら、古い確認の結果で印を付けない（再開した新しい起動は、確認するまで未確認）。
@@ -906,16 +908,131 @@ test('A38: 復元の失敗の元の理由（duplicate-panes など）も、周�
   await f.runtime.close();
 });
 
-test('A38: 所有権の復元の失敗が続いても、定義の編集と削除はできる', { timeout: 5000 }, async () => {
+test('A38: 所有権の復元の失敗が続いても、定義の編集と削除はできる（削除は再照合せず手放す）', { timeout: 5000 }, async () => {
   const f = ownershipFailureFixture();
   await f.runtime.reconcile({ agents: [agent('one')], error: '' });
   await f.runtime.reconcile({ agents: [{ ...agent('one'), role: '編集' }], error: '' });
   assert.equal(f.runtime.states().length, 1);
-  await f.runtime.reconcile({ agents: [], error: '' }).catch(() => {});
-  assert.equal(f.notifications.some(item => item.deleted), false); // 復元できないあいだは回収せず保留
-  f.recover();
-  await f.runtime.tick();
+  await f.runtime.reconcile({ agents: [], error: '' });
   assert.equal(f.notifications.some(item => item.deleted), true);
+  assert.equal(f.runtime.states().length, 0);
+  assert.equal(f.stops.length, 0);
+  await f.runtime.close();
+});
+
+test('A38: 復元の失敗の理由は、あとの周期で別の理由の例外が続いても、最初に付いた理由のまま変わらない', { timeout: 5000 }, async () => {
+  let calls = 0;
+  const stored = new Map([['one', { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '7', conversationId: null, failures: 0, error: '', definitionHash: '' }]]);
+  const f = fixture({
+    files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, list: () => [], save: value => stored.set(value.id, { ...value }), remove: id => stored.delete(id) },
+    restore: async () => { calls++; throw calls === 1 ? Object.assign(new Error('many'), { reason: 'duplicate-panes' }) : new Error('lsof failed'); },
+  });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  const first = JSON.stringify([f.runtime.states()[0].reason, f.runtime.states()[0].error, f.runtime.states()[0].failures]);
+  assert.equal(f.runtime.states()[0].reason, 'duplicate-panes');
+  for (let i = 0; i < 3; i++) await f.runtime.tick();
+  assert.ok(calls >= 3); // 再照合は続けている
+  assert.equal(JSON.stringify([f.runtime.states()[0].reason, f.runtime.states()[0].error, f.runtime.states()[0].failures]), first);
+  assert.equal(f.launches.length, 0);
+  await f.runtime.close();
+});
+
+// 定義の無くなった常駐の扱い: 定義が無くなった時点でアダプターが所有しているペインだけを終了し、所有していない・終了できなかったものは手放す。
+function deletionFixture(overrides = {}) {
+  const forgotten = [];
+  const removed = [];
+  const stored = new Map();
+  const f = fixture({
+    files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, list: () => [...stored.values()].map(value => ({ ...value })),
+      save: value => stored.set(value.id, { ...value }), remove: id => { removed.push(id); stored.delete(id); } },
+    forget: id => forgotten.push(id), ...overrides,
+  });
+  return { ...f, stored, forgotten, removed };
+}
+
+test('定義の無い常駐ペインの扱いを揃える: 所有しているペインは終了し、手放しの通知も出る', async () => {
+  const f = deletionFixture();
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  await f.runtime.reconcile({ agents: [], error: '' });
+  assert.deepEqual(f.stops.map(stop => stop.termId), ['1']);
+  assert.deepEqual(f.forgotten, ['one']);
+  assert.deepEqual(f.removed, ['one']);
+  assert.equal(f.notifications.at(-1).deleted, true);
+  assert.deepEqual(f.runtime.states(), []);
+  await f.runtime.close();
+});
+
+test('定義の無い常駐ペインの扱いを揃える: 復元に失敗中のペインは、再照合も終了もせず手放す', async () => {
+  let restoreCalls = 0;
+  const f = deletionFixture({ restore: async () => { restoreCalls++; throw new Error('lsof failed'); } });
+  f.stored.set('one', { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '7', conversationId: null, failures: 0, error: '', definitionHash: '' });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  const before = restoreCalls;
+  await f.runtime.reconcile({ agents: [], error: '' });
+  assert.equal(restoreCalls, before);
+  assert.equal(f.stops.length, 0);
+  assert.deepEqual(f.forgotten, ['one']);
+  assert.equal(f.notifications.at(-1).deleted, true);
+  await f.runtime.tick(); await f.runtime.tick();
+  assert.equal(restoreCalls, before); // 手放したあとは触らない
+  await f.runtime.close();
+});
+
+test('定義の無い常駐ペインの扱いを揃える: 復元がまだ済んでいない常駐は、復元の結果を見てから、所有していれば終了する', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = deletionFixture({ restore: async () => { await gate; return { token: UUID, termId: '5', engine: 'claude', conversationId: null }; } });
+  f.stored.set('one', { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '5', conversationId: null, failures: 0, error: '', definitionHash: '' });
+  const first = f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  await new Promise(resolve => setImmediate(resolve)); // 復元の待ちに入るまで進める
+  const second = f.runtime.reconcile({ agents: [], error: '' }); // 復元の待ちの間に削除が届く
+  assert.equal(f.stops.length, 0);
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(f.stops.map(stop => stop.termId), ['5']);
+  assert.deepEqual(f.runtime.states(), []);
+  await f.runtime.close();
+});
+
+test('定義の無い常駐ペインの扱いを揃える: 終了に失敗したら所有を外して手放し、周期ごとに終了をやり直さない', async () => {
+  let attempts = 0;
+  const f = deletionFixture({ stop: async () => { attempts++; throw new Error('cannot stop'); } });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  await f.runtime.reconcile({ agents: [], error: '' });
+  assert.equal(attempts, 1);
+  assert.deepEqual(f.forgotten, ['one']);
+  assert.equal(f.notifications.at(-1).deleted, true);
+  for (let i = 0; i < 3; i++) await f.runtime.tick();
+  assert.equal(attempts, 1);
+  assert.deepEqual(f.runtime.states(), []);
+  await f.runtime.close();
+});
+
+test('定義の無い常駐ペインの扱いを揃える: 記録・起動票の削除に失敗しても、手放しと通知は終える', async () => {
+  const f = deletionFixture();
+  f.options.files.remove = () => { throw new Error('EACCES'); };
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  await f.runtime.reconcile({ agents: [], error: '' });
+  assert.deepEqual(f.forgotten, ['one']);
+  assert.equal(f.notifications.at(-1).deleted, true);
+  assert.deepEqual(f.runtime.states(), []);
+  await f.runtime.close();
+});
+
+test('定義の無い常駐ペインの扱いを揃える: 起動時に記録はあるが定義が無いものは、ペインに触れず記録と起動票だけを片付ける。定義を読めないときは何も片付けない', async () => {
+  let restoreCalls = 0;
+  const f = deletionFixture({ restore: async () => { restoreCalls++; return null; } });
+  f.stored.set('gone', { version: 1, id: 'gone', engine: 'claude', stopped: false, status: 'running', termId: '9', conversationId: null, failures: 0, error: '', definitionHash: '' });
+  await f.runtime.reconcile({ agents: [], error: '定義を読み込めませんでした。' });
+  assert.deepEqual(f.removed, []);
+  await f.runtime.reconcile({ agents: [], error: '' });
+  assert.deepEqual(f.removed, ['gone']);
+  assert.equal(restoreCalls, 0);
+  assert.equal(f.stops.length, 0);
+  assert.deepEqual(f.forgotten, []);
+  assert.deepEqual(f.runtime.states(), []);
+  await f.runtime.tick();
+  assert.equal(f.stops.length, 0);
   await f.runtime.close();
 });
 

@@ -5038,9 +5038,15 @@ async function addResidentPane(overrideCwd = null, options = {}) {
   flushPendingLayoutUpdate();
   if (!initialRenderDone) throw new Error('renderer not initialized');
   const newPaneId = newId();
-  await createTerminal(newPaneId, overrideCwd || null, { ...options, resident: true });
-  attachHiddenResidents();
-  residentSidebar?.sync();
+  try {
+    await createTerminal(newPaneId, overrideCwd || null, { ...options, resident: true });
+    attachHiddenResidents();
+    residentSidebar?.sync();
+  } catch (error) {
+    // 初期化に失敗したら、画面側のペイン・置き場・サイドバーに何も残さない（main も作成の失敗として PTY を終了する）。
+    if (terminals[newPaneId]) closeResidentPane(newPaneId);
+    throw error;
+  }
   return { paneId: newPaneId, termId: terminals[newPaneId]?.termId };
 }
 
@@ -5942,6 +5948,7 @@ function demoteResidentPanes(termIds) {
   }
   render();
   restoreRenderFocus(focusedBefore);
+  showGenericToast('定義を削除した常駐エージェントのペインが残っています。通常のペインとして表示しました。不要なら閉じてください。'); // 複数でも1回
   requestAnimationFrame(() => {
     fitAll();
     if (typingPaneId && !document.activeElement?.closest?.('.pane, .stash-item') && paneExists(typingPaneId) && tree.order.includes(typingPaneId)) focusPane(typingPaneId);
@@ -6219,7 +6226,7 @@ function savePaneLayout() {
     apiPrUrl: t.apiPrUrl, apiPrMerged: t.apiPrMerged,
     apiWaitingMerge: t.apiWaitingMerge, apiPaneNote: t.apiPaneNote,
     // 閉じる保護と外部からの入力待ちは、ウィンドウを作り直したときに戻すために送る（ファイルには保存しない）。
-    lock: t.lock || null, externalWaiting: t.externalWaiting === true,
+    lock: t.resident ? null : t.lock || null, externalWaiting: t.externalWaiting === true, // 常駐のロックは保護で付けたものなので、並びの記録へ入れない。
   }));
   // 広く表示中に終了しても、次の起動で全ペインが格納されたままにならないよう前の並びを保存する。
   // 常駐ペインは並びに含めない。常駐の表示中は、表示を始める前の並びとして保存する。

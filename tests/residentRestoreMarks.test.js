@@ -77,9 +77,10 @@ test('常駐ペインの保護の判定を揃える: 保持役の一覧のトー
   // トークンはあるが起動票の名前が無いペイン、トークンの無いペインは通常。
   for (const termId of ['4', '8']) {
     assert.equal(marksOf(result, termId).resident, undefined);
-    assert.equal(marksOf(result, termId).lock, undefined);
     assert.equal(isProtected(termId), false);
   }
+  assert.equal(marksOf(result, '4').lock, undefined); // トークンの無いペインのロックには触れない
+  assert.equal(marksOf(result, '8').lock, null); // トークンを持つのに常駐でないペインは、以前保存された常駐のロックを外す
   assert.equal(commands.length, 0);
 });
 
@@ -102,7 +103,7 @@ test('定義の無い常駐ペインは通常のペイン: アプリの終了中
   });
   const pane = marksOf(result, '4');
   assert.equal(pane.resident, undefined);
-  assert.equal(pane.lock, undefined);
+  assert.equal(pane.lock, null);
   assert.equal(isProtected('4'), false);
 });
 

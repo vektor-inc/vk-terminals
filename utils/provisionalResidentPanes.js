@@ -20,13 +20,18 @@ function createProvisionalResidentPanes() {
       panes.add(String(termId));
       return true;
     },
-    /** 作成要求が失敗・時間切れで終わったとき。要求の番号と、対応づけた印を消す。 */
+    /** 作成要求が失敗・時間切れで終わったとき。要求の番号と、対応づけた印を消し、対応づけていた PTY の番号（無ければ null）を返す。 */
     fail(requestId) {
       const key = String(requestId);
-      const termId = requests.get(key);
+      const termId = requests.get(key) || null;
       requests.delete(key);
       if (termId) panes.delete(termId);
+      return termId;
     },
+    /** main が出した要求で、まだ PTY を対応づけていないか（対応する要求がもう無い・対応づけ済みの番号は false）。 */
+    isPending(requestId) { return typeof requestId === 'string' && requests.get(requestId) === null; },
+    /** 要求に対応づけた PTY の番号。無ければ null。 */
+    termIdFor(requestId) { return requests.get(String(requestId)) || null; },
     /** 作成要求が成功で終わったとき。要求の番号だけ消し、印はアダプターが所有者になるまで残す。 */
     succeed(requestId) { requests.delete(String(requestId)); },
     /** アダプターが所有者になった・作成に失敗した・ペインが終了したとき。 */

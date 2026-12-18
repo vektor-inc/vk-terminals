@@ -513,7 +513,11 @@ ipcMain.handle('resident-agents:save', (event, value) => {
 ipcMain.handle('resident-agents:remove', (event, id) => {
   assertResidentDefinitionSender(event);
   const result = residentAgents.remove(id);
-  if (result.ok) { reconcileResidents(); notifyResidentDefinitionsChanged(); }
+  if (result.ok) {
+    reconcileResidents(); notifyResidentDefinitionsChanged();
+    // ランタイムが動いていない起動（--plain など）では、ペインを終了せず、同じ判定で通常のペインとして知らせる。
+    if (!residentRuntime) announceDemotedResidentPanes();
+  }
   return result;
 });
 // サイドバーの一覧が、再起動しなくても定義の追加・編集・削除に追従できるようにする。
@@ -3092,6 +3096,10 @@ ipcMain.handle('terminal:create', (_event, cwd, options = {}) => {
   }
   // 起動試行（issue #657）のペインは、受け付け済みで未作成の attemptId だけを 1 回作る。
   // 時間切れの後に画面側が遅れて作ろうとした場合・同じ attemptId の 2 枚目はここで弾く。
+  // 常駐の作成要求の番号を持つ作成は、main が出した要求で、まだ PTY を対応づけていないものだけ受け付ける（時間切れの後の遅れた呼び出しは作らずに拒否）。
+  if (options && options.residentRequestId !== undefined && !provisionalResidentPanes.isPending(options.residentRequestId)) {
+    throw new Error('Resident pane request is not pending.');
+  }
   if (!options || options.launchAttemptId === undefined) {
     const created = createTerminalPane(cwd, options);
     // main が出した常駐の作成要求の番号と一致するときだけ、登録した直後（画面との往復の前）に常駐の印を付ける。
@@ -3681,6 +3689,10 @@ ipcMain.on('terminal:resize', (event, id, cols, rows) => {
 
 ipcMain.on('terminal:kill', (event, id) => {
   if (isProtectedResidentPane(id)) return;
+  killPane(id);
+});
+// ペインのプロセスを終了して管理から外す（保護の判定は呼び出し側が行う）。画面へは PTY の終了通知で伝わる。
+function killPane(id) {
   const p = ptys.get(id);
   if (p) {
     ptys.delete(id);
@@ -3708,7 +3720,7 @@ ipcMain.on('terminal:kill', (event, id) => {
     });
     exitingPtys.set(id, exitPromise);
   }
-});
+}
 
 // renderer が新規ペインを作成し終えたら HTTP レスポンスを返す
 ipcMain.on('terminal:new-pane-created', (event, payload = {}) => {
@@ -3744,23 +3756,27 @@ function createAdditionalPane(cwd, options = {}) {
     // 常駐ペインは、main が PTY を登録する時点から保護の対象にする（この要求の番号に対応づける）。終わったとき、結果に応じて印の扱いを決める。
     const resident = options.resident === true;
     if (resident) provisionalResidentPanes.issue(requestId);
+    // 作成の結果を確かめる。失敗・時間切れ・対応づけた番号との不一致では、対応づけた PTY を終了して印を外し、失敗として返す（画面は終了通知で片付ける）。
     const finish = (result) => {
-      if (!resident) return;
-      if (result?.error || !result?.termId) provisionalResidentPanes.fail(requestId);
-      else provisionalResidentPanes.succeed(requestId);
+      if (!resident) return result;
+      const mapped = provisionalResidentPanes.termIdFor(requestId);
+      if (result?.error || !mapped || String(result?.termId) !== mapped) {
+        const failedTermId = provisionalResidentPanes.fail(requestId);
+        try { if (failedTermId) killPane(failedTermId); } catch (error) { console.warn('Resident pane cleanup:', error.message); }
+        return { error: result?.error || 'resident pane creation failed' };
+      }
+      provisionalResidentPanes.succeed(requestId);
+      return { termId: mapped };
     };
     const timeoutId = setTimeout(() => {
       if (pendingNewPaneCallbacks.has(requestId)) {
         pendingNewPaneCallbacks.delete(requestId);
-        const result = { error: 'timeout waiting for new pane' };
-        finish(result);
-        resolve(result);
+        resolve(finish({ error: 'timeout waiting for new pane' }));
       }
     }, 15000);
     pendingNewPaneCallbacks.set(requestId, (result) => {
       clearTimeout(timeoutId);
-      finish(result);
-      resolve(result);
+      resolve(finish(result));
     });
     const payload = { requestId, cwd };
     if (typeof options.noClaude === 'boolean') payload.noClaude = options.noClaude;
@@ -3771,9 +3787,7 @@ function createAdditionalPane(cwd, options = {}) {
     } catch (_error) {
       clearTimeout(timeoutId);
       pendingNewPaneCallbacks.delete(requestId);
-      const result = { error: 'failed to request new pane' };
-      finish(result);
-      resolve(result);
+      resolve(finish({ error: 'failed to request new pane' }));
     }
   });
 }
@@ -3805,13 +3819,16 @@ function notifyResidentState(state) {
 function announceDemotedResidentPanes() {
   if (!win || win.isDestroyed()) return;
   try {
-    const termIds = [...ptys.keys()].filter(id => !isProtectedResidentPane(id));
+    // 常駐のトークンを持つペインに絞る（元から通常のペインの番号は送らない）。
+    const termIds = [...ptys].filter(([id, pane]) => pane?.residentToken && !isProtectedResidentPane(id)).map(([id]) => id);
     if (termIds.length) win.webContents.send('resident-agents:demoted', termIds);
   } catch (error) { console.warn('Resident demotion notice:', error.message); } // 通知できなくても、作り直し・起動し直しの判定で通常ペインとして出る。
 }
 // 常駐なら、印・ロック・エージェントありを一緒に付ける（復元時もウィンドウの再作成時も同じ判定）。
 function residentMarks(termId) {
-  return isProtectedResidentPane(termId) ? { lock: { close: false }, hasAgent: true, resident: true } : {};
+  if (isProtectedResidentPane(termId)) return { lock: { close: false }, hasAgent: true, resident: true };
+  // トークンを持つのに常駐でなくなったペインは、以前の版が保存した常駐のロックを外す（利用者・API が付けたロックは、トークンの無いペインだけ残る）。
+  return ptys.get(String(termId))?.residentToken ? { lock: null } : {};
 }
 function startResidents() {
   if (process.platform === 'win32' || globalPlainMode || SETUP_SHELL || residentRuntime) {
@@ -5072,7 +5089,7 @@ function startHttpApi() {
           }
 
           if (win && !win.isDestroyed()) win.webContents.send('terminal:set-lock', termId, lock);
-          else lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, termId, { lock });
+          else if (!isProtectedResidentPane(termId)) lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, termId, { lock }); // 常駐の保護のロックは、並びの記録へ入れない。
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true }));
         } catch (e) {

@@ -133,14 +133,14 @@ function demotionWiring({ ptys, owned, directory, definitions = [], sent = [] })
   return { context, sent, notified };
 }
 
-test('定義の無い常駐ペインは通常のペイン: 定義の削除が済んだ通知のあと、まだ動いていて常駐でなくなったペインだけを画面へ知らせる', t => {
-  const ptys = new Map([['7', { residentToken: TOKEN }], ['8', { residentToken: null }]]);
-  const f = demotionWiring({ ptys, owned: new Set(), directory: protectionDirectory(t), definitions: [] });
+test('定義の無い常駐ペインは通常のペイン: 定義の削除が済んだ通知のあと、まだ動いていて常駐でなくなったペイン（トークンを持つもの）だけを画面へ知らせる', t => {
+  const ptys = new Map([['7', { residentToken: TOKEN }], ['8', { residentToken: null }], ['9', { residentToken: TOKEN }]]);
+  const f = demotionWiring({ ptys, owned: new Set(['9']), directory: protectionDirectory(t), definitions: [] });
   f.context.notifyResidentState({ id: 'one', status: 'running' }); // 削除ではない通知では知らせない
   assert.deepEqual(f.sent, []);
   f.context.notifyResidentState({ id: 'one', deleted: true });
   assert.equal(f.notified.length, 2); // 通常の通知も必ず流す
-  assert.equal(JSON.stringify(f.sent), JSON.stringify([['resident-agents:demoted', ['7', '8']]])); // 8 は元から通常。画面は常駐の印を持つものだけを扱う
+  assert.equal(JSON.stringify(f.sent), JSON.stringify([['resident-agents:demoted', ['7']]])); // 元から通常のペイン（8）・所有しているペイン（9）は送らない
 });
 
 test('定義の無い常駐ペインは通常のペイン: 正常な削除でペインが終了した後、所有しているペイン・定義が読めない間は知らせない（一度も通常ペインとして出ない）', t => {
@@ -164,6 +164,50 @@ test('定義の無い常駐ペインは通常のペイン: 正常な削除でペ
   failing.context.win = { isDestroyed: () => false, webContents: { send: () => { throw new Error('Object has been destroyed'); } } };
   failing.context.notifyResidentState({ id: 'one', deleted: true }); // 送れなくても、削除の処理を失敗にしない
   assert.equal(failing.notified.length, 1);
+});
+
+test('定義の無い常駐ペインの扱いを揃える: ランタイムが動いていない起動では、定義の削除の保存の直後に main が同じ判定をして知らせる（ペインは終了しない）', t => {
+  for (const runtime of [null, {}]) {
+    const ptys = new Map([['7', { residentToken: TOKEN }]]);
+    const f = demotionWiring({ ptys, owned: new Set(), directory: protectionDirectory(t), definitions: [] });
+    const handlers = new Map();
+    const calls = [];
+    Object.assign(f.context, { ipcMain: { handle: (name, callback) => handlers.set(name, callback) }, assertResidentDefinitionSender() {}, residentRuntime: runtime,
+      residentAgents: { read: () => ({ agents: [], error: '' }), remove: () => ({ ok: true }) }, reconcileResidents: () => calls.push('reconcile'), notifyResidentDefinitionsChanged: () => calls.push('definitions') });
+    const start = source.indexOf("ipcMain.handle('resident-agents:remove'");
+    vm.runInNewContext(source.slice(start, source.indexOf('// サイドバーの一覧が、再起動しなくても', start)), f.context);
+    assert.equal(f.context.ipcMain.handle !== undefined, true);
+    handlers.get('resident-agents:remove')({}, 'one');
+    assert.equal(f.sent.length, runtime ? 0 : 1); // ランタイムがあれば、ランタイムの削除処理のあとの通知に任せる
+    assert.equal(ptys.has('7'), true); // ペインは終了しない
+  }
+});
+
+// 保存・復元で、常駐の保護のロックを利用者・API のロックとして残さない（ウィンドウの作り直し）。
+test('定義の無い常駐ペインの扱いを揃える: ウィンドウの作り直しで、トークンを持ち常駐でなくなったペインは以前保存されたロックを外し、利用者・API のロックは残す', t => {
+  const ptys = new Map([['7', { residentToken: TOKEN }], ['8', {}], ['9', { residentToken: TOKEN }]]);
+  const owned = new Set(['9']);
+  const definitions = [];
+  const context = mainWiring({ ptys, owned, directory: protectionDirectory(t), definitions });
+  const { planLivePaneReattach } = require('../utils/windowLifecycle');
+  context.planLivePaneReattach = planLivePaneReattach;
+  context.os = os;
+  context.backgroundWork = { isRunning: () => false };
+  context.outputReplay = { hold() {} };
+  context.lastPaneLayout = { order: [], stashOrder: [], focusedPaneId: null, panes: [
+    { termId: '7', paneId: 'pane-7', lock: { close: false } }, // 以前の版が保存した常駐のロック
+    { termId: '8', paneId: 'pane-8', lock: { close: false } }, // 利用者・API が付けたロック
+    { termId: '9', paneId: 'pane-9', lock: { close: false } },
+  ] };
+  for (const pane of ptys.values()) pane.isTmuxPane = false;
+  vm.runInNewContext(braceBlock(source, 'function residentMarks') + braceBlock(source, 'function reattachLiveTerminalPanes'), context);
+  const plan = context.reattachLiveTerminalPanes();
+  const lockOf = id => plan.panes.find(pane => pane.id === id).lock;
+  assert.equal(lockOf('7'), null); // 定義が無く、所有もしていない: 外す
+  assert.equal(lockOf('8').close, false); // トークンの無いペインのロックは残す
+  assert.equal(lockOf('9').close, false); // 所有している常駐は、保護のロックを付ける
+  assert.equal(plan.panes.find(pane => pane.id === '9').resident, true);
+  assert.equal(plan.panes.find(pane => pane.id === '7').resident, undefined);
 });
 
 // 通常ペイン用の再起動 API は、常駐ペインを対象にしない（常駐ペインの保護の判定を揃える）。

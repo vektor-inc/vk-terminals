@@ -1560,9 +1560,8 @@ test('正常な常駐の定義を削除すると、ペインは終了し、一�
   } finally { await closeApp(running); }
 });
 
-// @title アプリの終了中に消えた定義の、記録が壊れた常駐ペイン
-// @check アプリの終了中に定義が消え、運用記録も壊れているとき、起動し直すと通常ペインとして出て、閉じられる。
-test('アプリの終了中に定義が消え、記録も壊れていると、起動後に通常ペインとして出て、閉じられる', async () => {
+// 常駐を動かしたアプリを終了し、終了中に定義を消して（任意で運用記録も壊して）起動し直す。assertions へ起動し直したアプリを渡す。
+async function relaunchWithDefinitionRemoved({ prefix, corruptRecord = false, extraArgs = [], assertions }) {
   const fs = require('node:fs');
   const path = require('node:path');
   const { execFileSync } = require('node:child_process');
@@ -1572,7 +1571,7 @@ test('アプリの終了中に定義が消え、記録も壊れていると、�
   let running;
   try {
     running = await launchAppAndWait({
-      port: await getFreePort(), prefix: 'resident-sidebar-orphan-', entry, launchAi: true,
+      port: await getFreePort(), prefix, entry, launchAi: true,
       env: { SHELL: '/bin/zsh', VK_TERMINALS_HOLDER_RUN_DIR: holderDir },
       config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome, confirmClose: 'never' }),
       seedHome: home => seedResidents(home, [residentDefinition('a1', 'Alpha')]),
@@ -1580,13 +1579,16 @@ test('アプリの終了中に定義が消え、記録も壊れていると、�
     await waitResidentsRunning(running, 1);
     await running.win.waitForTimeout(800);
     await running.app.close(); running.closed = true;
-    // 終了中に、定義を消し、運用記録を壊す。
+    // 終了中に、定義を消す（運用記録は、正常なままか、壊す）。
     const dataDir = path.join(running.tmpHome, '.vk-terminals');
-    fs.writeFileSync(path.join(dataDir, 'resident-agents.json'), JSON.stringify({ version: 1, agents: [] }));
-    for (const name of fs.readdirSync(path.join(dataDir, 'resident-agents'))) {
-      if (/^[a-f0-9]{64}\.json$/.test(name)) fs.writeFileSync(path.join(dataDir, 'resident-agents', name), '{broken', { mode: 0o600 });
+    const recordDir = path.join(dataDir, 'resident-agents');
+    if (extraArgs.length === 0) fs.writeFileSync(path.join(dataDir, 'resident-agents.json'), JSON.stringify({ version: 1, agents: [] }));
+    if (corruptRecord) {
+      for (const name of fs.readdirSync(recordDir)) {
+        if (/^[a-f0-9]{64}\.json$/.test(name)) fs.writeFileSync(path.join(recordDir, name), '{broken', { mode: 0o600 });
+      }
     }
-    running.app = await _electron.launch({ args: [entry], cwd: path.resolve(__dirname, '../..'), env: {
+    running.app = await _electron.launch({ args: [entry, ...extraArgs], cwd: path.resolve(__dirname, '../..'), env: {
       ...process.env, HOME: running.tmpHome, USERPROFILE: running.tmpHome, SHELL: '/bin/zsh', VK_TERMINALS_E2E: '1',
       VK_TERMINALS_API_PORT: String(await getFreePort()), VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1',
       VK_TERMINALS_HOLDER_RUN_DIR: holderDir, PATH: path.join(running.tmpHome, 'bin') + path.delimiter + process.env.PATH,
@@ -1594,17 +1596,82 @@ test('アプリの終了中に定義が消え、記録も壊れていると、�
     running.closed = false;
     running.win = await running.app.firstWindow();
     await running.win.waitForSelector('#sidebar', { state: 'attached' });
-    // 定義が無いため、常駐ではなく通常ペインとして並ぶ（起動時の1枚＋復元した1枚）。
-    await expect(running.win.locator('.pane')).toHaveCount(2, { timeout: 30000 });
-    const layout = await running.win.evaluate(() => ({ residents: Object.values(terminals).filter(t => t.resident).length, locked: Object.values(terminals).filter(t => t.lock?.close === false).length }));
-    expect(layout).toEqual({ residents: 0, locked: 0 });
-    const target = running.win.locator('.pane').filter({ has: running.win.locator('.xterm', { hasText: 'FAKE-RESIDENT' }) });
-    await expect(target).toHaveCount(1);
-    await target.locator('.btn-close').click();
-    await expect(running.win.locator('.pane')).toHaveCount(1);
+    await assertions({ win: running.win, recordDir, dataDir, tmpHome: running.tmpHome });
   } finally {
     if (running) await closeApp(running);
     try { execFileSync('tmux', ['-S', path.join(holderDir, 'tmux.sock'), 'kill-server'], { stdio: 'ignore' }); } catch { /* 自分の保持役が既に終了 */ }
     fs.rmSync(holderDir, { recursive: true, force: true });
   }
+}
+
+// 起動し直したあとの、通常ペインとして残った常駐だったペインの確認。
+async function expectOrphanPaneStaysNormal(win) {
+  await expect(win.locator('.pane')).toHaveCount(2, { timeout: 30000 }); // 起動時の1枚＋復元した1枚
+  const layout = await win.evaluate(() => ({ residents: Object.values(terminals).filter(t => t.resident).length, locked: Object.values(terminals).filter(t => t.lock?.close === false).length }));
+  expect(layout).toEqual({ residents: 0, locked: 0 });
+  return win.locator('.pane').filter({ has: win.locator('.xterm', { hasText: 'FAKE-RESIDENT' }) });
+}
+
+// @title アプリの終了中に消えた定義の、記録が壊れた常駐ペイン
+// @check アプリの終了中に定義が消え、運用記録も壊れているとき、起動し直すと通常ペインとして出て、閉じられる。
+test('アプリの終了中に定義が消え、記録も壊れていると、起動後に通常ペインとして出て、閉じられる', async () => {
+  await relaunchWithDefinitionRemoved({ prefix: 'resident-sidebar-orphan-', corruptRecord: true, assertions: async ({ win }) => {
+    const target = await expectOrphanPaneStaysNormal(win);
+    await expect(target).toHaveCount(1);
+    await target.locator('.btn-close').click();
+    await expect(win.locator('.pane')).toHaveCount(1);
+  } });
+});
+
+// @title アプリの終了中に消えた定義の、記録が正常な常駐ペイン
+// @check 運用記録が正常なまま定義だけが消えた起動では、ペインは終了せず通常ペインとして残り、記録と起動票だけが片付き、数回の周期のあとも残っていて、閉じられる。
+test('アプリの終了中に定義だけが消えた起動では、ペインは終了せず通常ペインとして残り、記録だけが片付く', async () => {
+  const fs = require('node:fs');
+  await relaunchWithDefinitionRemoved({ prefix: 'resident-sidebar-orphan-ok-', assertions: async ({ win, recordDir, tmpHome }) => {
+    const target = await expectOrphanPaneStaysNormal(win);
+    await expect(target).toHaveCount(1);
+    // 記録と起動票だけが片付く（起動時の掃除）。
+    await expect.poll(() => fs.readdirSync(recordDir).filter(name => /\.(json|launch)$/.test(name)).length, { timeout: 20000 }).toBe(0);
+    const pid = readLaunches(tmpHome).at(-1).pid;
+    // 周期の確認（2 秒ごと）を数回またぐ間も、ペインと CLI は残る。
+    await win.waitForTimeout(7000);
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    await expect(target).toHaveCount(1);
+    await expect(target.locator('.xterm')).toContainText('FAKE-RESIDENT');
+    await target.locator('.btn-close').click();
+    await expect(win.locator('.pane')).toHaveCount(1);
+  } });
+});
+
+// @title ランタイムが動かない起動での常駐定義の削除
+// @check --plain の起動で定義を削除すると、そのペインは終了せず、画面の常駐の印が外れて通常のペインとして並び、閉じられる。
+test('--plain の起動で定義を削除すると、定義のペインが通常の並びに出て、閉じられる', async () => {
+  await relaunchWithDefinitionRemoved({ prefix: 'resident-sidebar-plain-', extraArgs: ['--plain'], assertions: async ({ win }) => {
+    await expect.poll(() => win.evaluate(() => Object.values(terminals).filter(t => t.resident).length), { timeout: 30000 }).toBe(1);
+    expect((await ipc(win, 'remove', 'a1')).ok).toBe(true);
+    await expect(win.locator('.pane')).toHaveCount(2, { timeout: 20000 });
+    const target = win.locator('.pane').filter({ has: win.locator('.xterm', { hasText: 'FAKE-RESIDENT' }) });
+    await expect(target).toHaveCount(1);
+    expect(await win.evaluate(() => Object.values(terminals).filter(t => t.resident || t.lock?.close === false).length)).toBe(0);
+    await expect(win.getByRole('status').filter({ hasText: '通常のペインとして表示しました' })).toBeVisible();
+    await target.locator('.btn-close').click();
+    await expect(win.locator('.pane')).toHaveCount(1);
+  } });
+});
+
+// @title 作成に失敗した常駐ペインを片付ける
+// @check 画面の初期化が失敗して常駐ペインの作成が失敗しても、画面のペイン・置き場・サイドバーに何も残らない。
+test('画面の初期化が失敗した常駐ペインは、ペイン・置き場・サイドバーに何も残らない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await win.evaluate(() => { window.__realAttach = attachHiddenResidents; attachHiddenResidents = () => { throw new Error('attach failed'); }; });
+    await ipc(win, 'save', residentDefinition('a1', 'Alpha'));
+    // 作成は失敗して再試行される。失敗が返るたびに、PTY・置き場・サイドバーを片付ける。
+    await expect.poll(async () => (await states(win))[0]?.failures ?? 0, { timeout: 40000 }).toBeGreaterThan(0);
+    await expect.poll(() => win.evaluate(() => Object.values(terminals).filter(t => t.resident).length), { timeout: 20000 }).toBe(0);
+    expect(await win.evaluate(() => document.querySelectorAll('#resident-dock > *').length)).toBe(0);
+    await win.evaluate(() => { attachHiddenResidents = window.__realAttach; });
+    expect((await states(win))[0].termId ?? null).toBeNull(); // 失敗した作成のペインを、状態にも残さない
+  } finally { await closeApp(running); }
 });

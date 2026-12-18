@@ -207,6 +207,22 @@ test('常駐ペインの保護の判定を揃える: 復元は保持役の一覧
   assert.equal(f.adapter.owns('9'), false);
 });
 
+test('定義の無い常駐ペインの扱いを揃える: 手放したペインは所有を外し、復元でも停止でも二度と対象にしない（終了に失敗していても）', async t => {
+  const f = fixture(t);
+  f.add('9', TOKEN);
+  await f.adapter.restore({ id: 'one' });
+  assert.equal(f.adapter.owns('9'), true);
+  f.failStop.add('9'); // 終了に失敗するペイン
+  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN }), /cannot stop/);
+  assert.equal(f.adapter.owns('9'), true);
+  f.adapter.forget('one'); // 終了できなかったので手放す
+  assert.equal(f.adapter.owns('9'), false);
+  assert.equal(await f.adapter.restore({ id: 'one' }), null); // ペインが残っていても、あとから所有し直さない
+  assert.equal(f.adapter.owns('9'), false);
+  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN }), error => error.reason === 'ownership-mismatch');
+  assert.deepEqual(f.stopped, []); // 手放したあとは終了を試みない
+});
+
 test('A39: ペインの終了後の起動票の削除の失敗は、停止の失敗にしない', async t => {
   const f = fixture(t);
   f.add('9', TOKEN);

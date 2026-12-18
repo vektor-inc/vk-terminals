@@ -14,7 +14,7 @@ const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => {} }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -162,15 +162,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.liveConfirmed = true;
     publishSafe(entry);
   }
-  // 所有権の再照合。復元の失敗は異常の理由（元の reason）のまま保って false を返し、呼び出し側はその常駐の監視・起動へ進まない（失敗の回数にも数えない）。
+  // 所有権の再照合。失敗の例外はログに残すだけで、カードの理由・状態・失敗回数は変えない（最初の失敗で付いた理由を、復元できるまで保つ）。
+  // false を返し、呼び出し側はその常駐の監視・起動へ進まない。
   async function recoverOwnership(entry) {
     if (!entry.restoreError) return true;
     let restored;
-    try { restored = await restore({ ...entry.record, removing: !entry.desired }); } catch (error) {
+    try { restored = await restore({ ...entry.record }); } catch (error) {
       console.warn('Resident ownership recovery:', error.message);
-      entry.restoreError = error.message;
-      transition(entry, { status: 'error', reason: error.reason || 'restore-failed' });
-      publishSafe(entry);
       return false;
     }
     if (restored) adopt(entry, restored);
@@ -182,17 +180,24 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     publishSafe(entry); // 所有権の照合は済んでいる。保存の失敗で、あとの停止・再開を失敗にしない。
     return true;
   }
+  // 定義が無くなった常駐の扱い: 定義が無くなった時点でアダプターが所有しているペインだけを終了する。
+  // 所有していない（復元に失敗中など）・終了できなかったペインは、所有権の再照合も終了のやり直しもせず手放し、通常のペインとして残す。
+  // 記録・起動票の削除の失敗は通知を止めない（残ったファイルは次の起動の掃除で片付く）。
+  async function handOffDeleted(entry) {
+    const id = entry.record.id;
+    if (!entry.restoreError && entry.record.termId) {
+      try { await stop({ ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on delete:', error.message); }
+    }
+    forget(id);
+    try { files.remove(id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
+    entries.delete(id);
+    try { notify({ ...entry.record, status: 'stopped', termId: null, deleted: true }); } catch (error) { console.warn('Resident deletion could not be notified:', error.message); }
+  }
   async function settle(entry) {
     if (closed || !validDefinitions) return;
-    if (!await recoverOwnership(entry)) return; // 復元できるまで、削除・停止・起動へ進まない。
+    if (!entry.desired) { await handOffDeleted(entry); return; }
+    if (!await recoverOwnership(entry)) return; // 復元できるまで、停止・起動へ進まない。
     publishSafe(entry);
-    if (!entry.desired) {
-      await release(entry);
-      files.remove(entry.record.id);
-      entries.delete(entry.record.id);
-      notify({ ...entry.record, status: 'stopped', termId: null, deleted: true });
-      return;
-    }
     if (entry.record.stopped) {
       await release(entry);
       transition(entry, { status: 'stopped', needsRestart: false });
@@ -258,7 +263,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     return enqueue(async () => {
       if (closed || !validDefinitions) return;
-      // 復元は遅い（プロセス表の取得を含む）。復元を1件も始める前に、全定義の entry を登録する（定義に無い残存ペインの復元より前）。
+      // 復元は遅い（プロセス表の取得を含む）。復元を1件も始める前に、全定義の entry を登録する。
       // 復元が済むまでの entry は restoring として見せ、停止・再開は受け付けない（画面もボタンを押せなくしている）。
       for (const agent of agents) {
         if (entries.has(agent.id)) continue;
@@ -278,19 +283,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         entries.set(agent.id, entry);
         publishSafe(entry);
       }
+      // 起動時に、記録はあるが定義が無いもの: ペインには触れず（通常のペインのまま残る）、記録と起動票だけを片付ける。定義を読めないときは、ここへ来ない。
       let orphans = [];
       try { orphans = files.list?.() || []; } catch (error) { console.warn('Resident record list:', error.message); }
       for (const orphan of orphans) {
-        if (!agents.some(agent => agent.id === orphan.id) && !entries.has(orphan.id)) {
-          const entry = { record: orphan, desired: null, revision: 0, token: null, runningSince: null };
-          entries.set(orphan.id, entry);
-          if (orphan.termId) {
-            let restored;
-            try { restored = await restore(orphan); } catch (error) { entry.restoreError = error.message; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' }); }
-            // 定義に無い残存ペインはこのあと削除するため、生存確認はしない。
-            if (restored) adopt(entry, restored); else if (!entry.restoreError) orphan.termId = null;
-          }
-        }
+        if (agents.some(agent => agent.id === orphan.id) || entries.has(orphan.id)) continue;
+        try { files.remove(orphan.id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
       }
       // 登録だけ済んで復元していない entry（前回の調停が途中で止まった分を含む）を、まとめて復元する。
       const toConfirm = await restorePendingEntries();
@@ -365,7 +363,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.published = JSON.stringify(entry.record); // 停止要求はプロセス終了待ちより前に永続化した。通知の失敗は保存の結果と分ける。
     publishSafe(entry);
     return enqueue(async () => {
-      if (!await recoverOwnership(entry)) return; // 保存済みの要求は、復元できたあとの周期で実行される。
+      if (!entry.desired || !await recoverOwnership(entry)) return; // 保存済みの要求は、復元できたあとの周期で実行される。定義が無くなっていたら、手放す処理に任せる。
       if (stopped) {
         await release(entry);
         transition(entry, { status: 'stopped', needsRestart: false });
@@ -385,6 +383,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       for (const entry of entries.values()) {
         if (entry.restorePending) continue; // 復元を終えられなかったものは、復元より先に監視・調停しない。
         await isolate(entry, async () => {
+          if (!entry.desired) { await settle(entry); return; } // 定義が無くなったものは、監視も所有権の再照合もせず手放す。
           if (!await recoverOwnership(entry)) return;
           if (entry.record.termId && !entry.record.stopped && entry.record.failures < MAX_FAILURES && !entry.needsRestart) {
             const token = entry.token;

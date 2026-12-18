@@ -28,12 +28,19 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   // liveConfirmed は「この起動の CLI が生きていることを確かめた」印。画面への通知と states() にだけ載せ、記録（起動票のファイル）には保存しない。
   function publish(entry) {
     const serialized = JSON.stringify(entry.record);
-    const confirmed = entry.liveConfirmed === true;
-    if (entry.published === serialized && entry.publishedConfirmed === confirmed) return;
+    const shown = JSON.stringify(view(entry));
+    if (entry.published === serialized && entry.publishedView === shown) return;
     if (!entry.corrupt && entry.published !== serialized) files.save(entry.record);
     entry.published = serialized;
-    entry.publishedConfirmed = confirmed;
-    notify({ ...entry.record, liveConfirmed: confirmed });
+    entry.publishedView = shown;
+    notify(view(entry));
+  }
+  // 復元の前の entry は、前回保存された status・termId を「動いている」と見せない（記録そのものは変えない）。
+  function view(entry) {
+    const confirmed = entry.liveConfirmed === true && !entry.restorePending;
+    if (!entry.restorePending) return { ...entry.record, liveConfirmed: confirmed };
+    return { ...entry.record, termId: null, liveConfirmed: false,
+      status: entry.record.stopped ? 'stopped' : entry.record.status === 'error' ? 'error' : 'starting' };
   }
   function current(entry, revision) {
     return !closed && validDefinitions && entry.desired && !entry.record.stopped && entry.revision === revision;
@@ -228,6 +235,27 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     return enqueue(async () => {
       if (closed || !validDefinitions) return;
+      const toConfirm = [];
+      // 復元は遅い（プロセス表の取得を含む）。復元を1件も始める前に、全定義の entry を登録し、
+      // 先頭の復元の間も後続の「停止」などが見つかるようにする（定義に無い残存ペインの復元より前）。
+      for (const agent of agents) {
+        if (entries.has(agent.id)) continue;
+        let stored;
+        let corrupt = '';
+        try { stored = files.read(agent.id); } catch (error) { corrupt = error.message; }
+        const record = stored || { version: 1, id: agent.id, engine: agent.engine, stopped: false,
+          status: 'starting', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' };
+        const entry = { record, desired: agent, revision: 0, token: null, runningSince: null, corrupt };
+        if (corrupt) { console.warn('Resident record:', corrupt); transition(entry, { status: 'error', reason: 'record-corrupt', failures: MAX_FAILURES }); }
+        else {
+          if (record.error && !record.reason) transition(entry, { reason: 'launch-failed' });
+          // 保持役の復元は番号だけで判断せず、アダプター側で所有権を照合する。復元までは未確認として扱う。
+          entry.restorePending = true;
+          entry.retryAfterRestore = record.failures >= MAX_FAILURES && !['record-corrupt', 'duplicate-panes'].includes(record.reason);
+        }
+        entries.set(agent.id, entry);
+        publish(entry);
+      }
       for (const orphan of files.list?.() || []) {
         if (!agents.some(agent => agent.id === orphan.id) && !entries.has(orphan.id)) {
           const entry = { record: orphan, desired: null, revision: 0, token: null, runningSince: null };
@@ -240,32 +268,23 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           }
         }
       }
-      const toConfirm = [];
-      for (const agent of agents) {
-        if (entries.has(agent.id)) continue;
-        let stored;
-        let corrupt = '';
-        try { stored = files.read(agent.id); } catch (error) { corrupt = error.message; }
-        const record = stored || { version: 1, id: agent.id, engine: agent.engine, stopped: false,
-          status: 'starting', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' };
-        const entry = { record, desired: agent, revision: 0, token: null, runningSince: null, corrupt };
-        if (corrupt) { console.warn('Resident record:', corrupt); transition(entry, { status: 'error', reason: 'record-corrupt', failures: MAX_FAILURES }); }
-        else if (record.error && !record.reason) { transition(entry, { reason: 'launch-failed' }); }
-        entries.set(agent.id, entry);
-        publish(entry);
-        // 保持役の復元は番号だけで判断せず、アダプター側で所有権を照合する。
-        if (!corrupt) {
-          entry.retryAfterRestore = record.failures >= MAX_FAILURES && !['record-corrupt', 'duplicate-panes'].includes(record.reason);
+      // 登録だけ済んで復元していない entry は、前回の調停が途中で失敗した分も含め、ここで復元する。
+      for (const entry of [...entries.values()]) {
+        if (!entry.restorePending) continue;
+        const record = entry.record;
+        try {
           let restored;
           try { restored = await restore({ ...record }); } catch (error) { entry.restoreError = error.message; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' }); }
+          // 復元の前に届いた停止・再開・編集・削除は、record・revision・desired に残っている。ここでは上書きしない。
           if (restored) adopt(entry, restored);
           else if (!entry.restoreError) record.termId = null;
           if (!entry.restoreError && !record.stopped && !['record-corrupt', 'duplicate-panes'].includes(record.reason)) {
             retry(entry);
             entry.retryAfterRestore = false;
           }
-          if (restored) toConfirm.push(entry);
-        }
+          if (restored && entry.desired) toConfirm.push(entry);
+        } finally { entry.restorePending = false; }
+        publish(entry);
       }
       // 定義が保存直後に変わることもあるため、作成後に最新の一覧を使う。
       for (const entry of entries.values()) {
@@ -306,7 +325,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     reconcile,
     stop: id => setStopped(id, true),
     resume: id => setStopped(id, false),
-    states: () => [...entries.values()].map(entry => ({ ...entry.record, liveConfirmed: entry.liveConfirmed === true })),
+    states: () => [...entries.values()].map(view),
     tick: () => enqueue(async () => {
       if (closed || !validDefinitions) return;
       for (const entry of entries.values()) {

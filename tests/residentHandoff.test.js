@@ -115,3 +115,11 @@ test('常駐の定義を読み書きする受け口は、すべて送信元の�
   for (const channel of ['stop', 'resume', 'states']) assert.match(main, new RegExp(`ipcMain\\.handle\\('resident-agents:${channel}', \\(?event[^\\n]*handleResidentCommand\\(event`), channel);
   assert.match(main, /function assertResidentDefinitionSender\(event\) \{\n  if \(!isInternalBrowserSender\(event\)\) throw/);
 });
+
+test('表示操作の世代は、表示操作のたびに進み、遅れて実行する処理が待っている間の操作を検出できる', () => {
+  const handoff = create();
+  const before = handoff.generation();
+  assert.equal(handoff.generation(), before);
+  handoff.noteDisplayChoice();
+  assert.equal(handoff.generation(), before + 1);
+});

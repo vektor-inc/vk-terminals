@@ -5804,7 +5804,8 @@ function captureRenderFocus() {
 }
 // 再描画のあと、フォーカスが body へ落ちていたときだけ戻す。利用者が移した先は動かさない。
 // 格納項目の要素は、同じ項目の同じ要素へ戻し、その要素が無い・無効・非表示なら同じ項目の「ターミナルを表示」へ戻す。
-// 項目ごと消えたとき（グリッドへ戻った）や、グリッド・しまった常駐ペインの要素には戻さない。
+// 要素そのものが消えるもの（格納項目のボタン・リンク、グリッドへ戻った項目、しまった常駐ペインの要素）には戻さない。
+// 要素が消えずに画面へ残るもの（格納項目のターミナルの入力欄は DOM を再利用してグリッドの同じペインへ移る）は、フォーカスもそこに残す。
 function restoreRenderFocus(saved) {
   if (!saved || (document.activeElement && document.activeElement !== document.body)) return;
   let target = saved.element.isConnected && isFocusableNow(saved.element) ? saved.element : null;
@@ -5818,6 +5819,13 @@ function restoreRenderFocus(saved) {
   }
   if (!target && saved.setupKey && !saved.element.isConnected) target = document.querySelector(`.setup-panel [data-setup-key="${CSS.escape(saved.setupKey)}"]`);
   if (target && isFocusableNow(target)) target.focus({ preventScroll: true });
+}
+
+// フォーカスが、グリッドのペインのターミナル（xterm の入力欄）の中にあるとき、そのペインの ID。無ければ null。
+function terminalPaneIdOfFocus() {
+  const active = document.activeElement;
+  const pane = active && active !== document.body ? active.closest?.('.pane') : null;
+  return pane?.dataset.id && pane.querySelector('.term-container')?.contains(active) ? pane.dataset.id : null;
 }
 
 // 常駐の表示をしまい、開始時に格納した通常ペインを元の並び・列幅で戻す。
@@ -5842,6 +5850,12 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   render();
   // 再描画でフォーカスを失っただけなら戻す（残った要素はそのまま、作り直した要素は同じ ID・種別の新しい要素へ）。ペインごと消えた要素には戻さない。
   restoreRenderFocus(focusedBefore);
+  // フォーカスがグリッドのペインのターミナルの入力欄に残った（格納項目から DOM を再利用して戻った）ときは、
+  // アプリの「フォーカス中のペイン」と枠も同じペインに揃える（打った文字が入るペインと枠を食い違わせない）。
+  if (!focusPaneId) {
+    const typingPane = terminalPaneIdOfFocus();
+    if (typingPane) focusPane(typingPane);
+  }
   requestAnimationFrame(() => {
     fitAll();
     if (focusPaneId && paneExists(focusPaneId)) { focusPane(focusPaneId); return; }
@@ -5856,18 +5870,39 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
 function handleResidentAgentState({ id, previous, next }) {
   const view = paneFocusMode;
   const shownTermId = view?.resident ? terminals[view.selectedId]?.termId : null;
+  // 移り変わりの時点で、フォーカスが表示中の常駐ペインのターミナルの中にあったか。
+  const typingInShown = !!view?.resident && terminalPaneIdOfFocus() === view.selectedId;
   const follow = ResidentHandoff.followShown({ shownTermId, previous, next });
   if (follow.action === 'hide') {
     hideResidentPane({ focus: 'none' });
   } else if (follow.action === 'move') {
     const moved = findResidentPaneIdByTermId(follow.termId);
-    if (moved) showResidentPane(moved, { focus: false });
+    if (moved) showRecoveredResidentPane(moved, typingInShown);
     else hideResidentPane({ focus: 'auto' });
   }
   // 表示できるペインが実在してから待ちを消費する（古い termId の通知では消費しない）。
   const candidate = next?.termId != null ? findResidentPaneIdByTermId(next.termId) : null;
   const termId = residentHandoff.take({ id, next, now: Date.now(), canShow: !!candidate && !paneFocusMode && !internalBrowserWide });
-  if (termId != null && candidate) showResidentPane(candidate, { focus: false });
+  if (termId != null && candidate) {
+    const typing = residentRecoveryTyping.get(id) === true;
+    residentRecoveryTyping.delete(id);
+    showRecoveredResidentPane(candidate, typing);
+  }
+}
+
+// 予期せず終了した常駐について、終了の時点でフォーカスがそのターミナルの中にあったか（復旧で新しいペインへ移すかの判断）。
+const residentRecoveryTyping = new Map();
+// 復旧した新しい常駐ペインを表示する。終了の時点でフォーカスがターミナルの中にあったときだけ、新しいペインへフォーカスを移す。
+// 無かったときは、表示の切り替えの再描画で外れたフォーカスを元の場所へ戻す（別の場所にいた利用者から奪わない）。
+// フォーカスの移動は描画のあと（requestAnimationFrame）に行うため、実行の直前に利用者の操作が無いことを確かめ直す。
+function showRecoveredResidentPane(paneId, typingInTerminal) {
+  const before = typingInTerminal ? null : captureRenderFocus();
+  showResidentPane(paneId, { focus: false });
+  if (!typingInTerminal) { restoreRenderFocus(before); return; }
+  const generation = residentHandoff.generation();
+  requestAnimationFrame(() => {
+    if (generation === residentHandoff.generation() && isResidentShown(paneId)) focusPane(paneId);
+  });
 }
 
 // 常駐ペインを閉じる（プロセスの終了・停止・削除）。表示中ならしまってから片付ける。
@@ -5877,8 +5912,11 @@ function closeResidentPane(paneId) {
   if (isResidentShown(paneId)) {
     const operating = agentId && residentSidebar.isOperating(agentId);
     // 利用者の停止操作ではない終了は、復旧で新しいペインになったときに引き継げるよう覚えておく。
-    hideResidentPane({ focus: operating ? 'none' : 'auto' });
-    if (!operating && agentId) residentHandoff.arm(agentId, Date.now());
+    // 利用者の停止以外の終了では、終了の時点でフォーカスがこのペインのターミナルの中にあったかを控える。
+    // あった（入力していた）ときだけ、しまう処理が入力先を探す（'auto'）。別の場所にいたときは、その場所に残す（'none'）。
+    const typing = !operating && terminalPaneIdOfFocus() === paneId;
+    hideResidentPane({ focus: operating || !typing ? 'none' : 'auto' });
+    if (!operating && agentId) { residentHandoff.arm(agentId, Date.now()); residentRecoveryTyping.set(agentId, typing); }
   }
   disposePaneTerminal(paneId);
   if (focusedPaneId === paneId) focusedPaneId = tree?.order?.length ? tree.order[tree.order.length - 1] : null;

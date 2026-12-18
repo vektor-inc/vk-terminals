@@ -139,14 +139,14 @@ function keepStartTime(state, save, { list = listProcessTable, interval = 1000 }
 /**
  * 結果ファイルの保存を、失敗しても例外にせず、成功するまで間隔をあけて再試行する。
  * 保存に失敗しても CLI は動き続けるため、ランナーを落とさない。state は同じオブジェクトなので、再試行は最新の値を書く。
- * CLI の終了後（state.exited）は、書き終えるまでランナーを生かす（上限あり）。
+ * CLI の稼働中は成功するまで再試行を続け、上限は CLI の終了後（state.exited）の待機にだけ適用する。終了後は、書き終えるまでランナーを生かす。
  */
 function createPersist(save, { interval = 1000, limit = 30, exited = () => false } = {}) {
   let timer = null;
   let failures = 0;
   const persist = () => {
     try { save(); failures = 0; clearTimeout(timer); timer = null; return true; } catch {
-      if (!timer && ++failures <= limit) {
+      if (!timer && (!exited() || ++failures <= limit)) {
         timer = setTimeout(() => { timer = null; persist(); }, interval);
         if (!exited()) timer.unref?.();
       }

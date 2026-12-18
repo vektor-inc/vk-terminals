@@ -1137,3 +1137,86 @@ test('表示中の常駐の停止を待つ間に「下へ移動」へ移り、�
     await expect(win.locator(`.stash-item[data-id="${stashed}"] .btn-stash-toggle`)).toBeFocused();
   } finally { await closeApp(running); }
 });
+
+// @title 常駐の終了時にターミナルへ入力していたら、復旧した新しいペインへフォーカスが移る
+// @check 表示中の常駐のターミナルに入力している最中に終了し、利用者が何もせず自動復旧を待つと、復旧後に打った文字が新しいペインへ届く。
+test('表示中の常駐のターミナルに入力していて終了しても、復旧後に打った文字が新しいペインへ届く', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    await expect.poll(() => win.evaluate(() => !!paneFocusMode?.selectedId && document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode.selectedId)).toBe(true);
+    const old = await killShownResident(win);
+    await waitRecovered(win, 'a1', old);
+    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(1);
+    // 何も操作していないのに、新しいペインのターミナルの中にフォーカスがある。
+    await expect.poll(() => win.evaluate(() => !!paneFocusMode?.selectedId && document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode.selectedId)).toBe(true);
+    await win.keyboard.insertText('draft');
+    await expect(win.locator('.pane .xterm')).toContainText('❯ draft');
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐の終了時に別の場所にいたら、復旧後もそこにフォーカスが残る
+// @check 表示中の常駐が終了したとき、サイドバーの設定ボタンにフォーカスがあれば、自動復旧で新しいペインが表示されても、フォーカスは設定ボタンに残る。
+test('表示中の常駐が終了したとき別の場所にフォーカスがあれば、復旧して新しいペインが表示されてもそこに残る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const settings = win.locator('#sidebar-settings button').first();
+    await settings.focus();
+    const old = await killShownResident(win);
+    // 終了の直後（しまう処理のあと）も、フォーカスは奪われない。
+    await expect(settings).toBeFocused();
+    await waitRecovered(win, 'a1', old);
+    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(1);
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    await expect(settings).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 一時格納されたペインの入力欄にいたまま停止しても、入力先と枠が一致する
+// @check 常駐の表示中に一時格納された通常ペインのターミナルを開いて入力欄へ移り、停止の応答待ちを経て格納項目が消えても、フォーカスは入力欄に残り、フォーカス中のペインの枠も同じペインで、打った文字がそのペインに届く。
+test('停止の応答待ちに一時格納されたペインの入力欄へ移ったまま停止が完了しても、同じペインの枠が付き、打った文字がそのペインに届く', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    // 通常ペインを2枚用意し、表示の前にフォーカスしているのは後ろの1枚（一時格納されるうちの別のペイン）。
+    const ids = await win.evaluate(async () => {
+      const a = (await addPane(null, { noClaude: true })).paneId;
+      const b = (await addPane(null, { noClaude: true })).paneId;
+      focusPane(b);
+      return { a, b };
+    });
+    const alpha = card(win, 'a1');
+    await alpha.locator('.resident-card-main').click();
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await win.evaluate(() => {
+      const original = window.VKIpc.invoke.bind(window.VKIpc);
+      window.__gate = new Promise(resolve => { window.__openGate = resolve; });
+      window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
+    });
+    await alpha.locator('.resident-card-toggle').click();
+    // 一時格納された a のターミナルを開き、入力欄（xterm の textarea）へ移る。
+    const item = win.locator(`.stash-item[data-id="${ids.a}"]`);
+    await item.locator('.btn-stash-toggle').click();
+    await item.locator('.term-container textarea').click({ force: true });
+    await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.stash-item')?.dataset.id)).toBe(ids.a);
+    await win.evaluate(() => window.__openGate());
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('停止中');
+    await expect(win.locator('.stash-item')).toHaveCount(0);
+    // フォーカスは同じ入力欄（グリッドへ戻った a のペイン）に残り、フォーカス中のペインの枠も a になる。
+    await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.pane')?.dataset.id)).toBe(ids.a);
+    await expect.poll(() => win.evaluate(() => focusedPaneId)).toBe(ids.a);
+    await expect.poll(() => win.evaluate(() => Array.from(document.querySelectorAll('.pane.focused')).map(el => el.dataset.id))).toEqual([ids.a]);
+    // 続けて打った文字は、その a のペインに届く。
+    await win.keyboard.insertText('echo STASH-FOCUS-OK');
+    await expect(win.locator(`.pane[data-id="${ids.a}"] .xterm`)).toContainText('echo STASH-FOCUS-OK');
+    await expect(win.locator(`.pane[data-id="${ids.b}"] .xterm`)).not.toContainText('STASH-FOCUS-OK');
+  } finally { await closeApp(running); }
+});

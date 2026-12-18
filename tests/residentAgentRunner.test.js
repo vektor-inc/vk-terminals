@@ -134,9 +134,48 @@ test('保存の失敗は例外にせず、成功するまで再試行して最�
   let attempts = 0;
   const last = {};
   const lastTry = new Promise(resolve => { last.resolve = resolve; });
-  const hopeless = createPersist(() => { attempts++; if (attempts === 4) last.resolve(); throw new Error('EIO'); }, { interval: 1, limit: 3 });
+  const hopeless = createPersist(() => { attempts++; if (attempts === 4) last.resolve(); throw new Error('EIO'); }, { interval: 1, limit: 3, exited: () => true });
   hopeless();
   await lastTry;
   await new Promise(resolve => setTimeout(resolve, 5)); // 4回目の後にタイマーが残らないことを確かめる
   assert.equal(attempts, 4); // 最初の1回 + 再試行3回
+});
+
+test('A16: 稼働中は上限を越えて失敗しても再試行を続け、書き込みが戻れば、頼み直さなくても同じ ID を保存する', { timeout: 5000 }, async () => {
+  const state = { conversationId: 'a', exited: false };
+  let attempts = 0;
+  let recovered;
+  const done = new Promise(resolve => { recovered = resolve; });
+  const written = [];
+  // 上限（3）の3倍を越える失敗のあと、書き込みが戻る。
+  const persist = createPersist(() => {
+    attempts++;
+    if (attempts <= 10) throw new Error('ENOSPC');
+    written.push(state.conversationId); recovered();
+  }, { interval: 1, limit: 3, exited: () => state.exited });
+  persist(); // poll が頼むのはこの1回だけ（同じ ID では頼み直さない）
+  await done;
+  assert.deepEqual(written, ['a']);
+  assert.equal(attempts, 11);
+});
+
+test('A16: 終了後の上限は、稼働中の失敗の回数に影響されず、終了の時点から数える', { timeout: 5000 }, async () => {
+  const state = { exited: false };
+  let attempts = 0;
+  let atExit = 0;
+  const last = {};
+  const lastTry = new Promise(resolve => { last.resolve = resolve; });
+  const persist = createPersist(() => {
+    attempts++;
+    if (state.exited && attempts - atExit === 4) last.resolve();
+    throw new Error('EIO');
+  }, { interval: 1, limit: 3, exited: () => state.exited });
+  persist();
+  // 稼働中に上限を越えて失敗してから、CLI が終了する。
+  await new Promise(resolve => { const watch = setInterval(() => { if (attempts >= 10) { clearInterval(watch); resolve(); } }, 1); });
+  state.exited = true; atExit = attempts;
+  persist.settleExit();
+  await lastTry;
+  await new Promise(resolve => setTimeout(resolve, 5)); // 上限のあとにタイマーが残らないことを確かめる
+  assert.equal(attempts - atExit, 4); // 終了後は、再試行の上限（3）まで試して諦める
 });

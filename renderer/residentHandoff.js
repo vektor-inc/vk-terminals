@@ -17,6 +17,8 @@
     return {
       // エリアの見せ方を選ぶ操作が起きたときに呼ぶ。
       noteDisplayChoice() { generation += 1; },
+      // 表示操作の世代。遅れて実行する処理が、待っている間の利用者の操作を検出するために使う。
+      generation() { return generation; },
       // 利用者の停止以外で、表示中の常駐が終了したときに呼ぶ（しまう処理のあとに呼ぶこと）。
       arm(agentId, now) { pending = { agentId, until: now + WAIT_MS, generation }; },
       clear() { pending = null; },

@@ -2637,3 +2637,62 @@ test('実際の確認ダイアログの聞き直しでキャンセルしたあ�
     expect((await states(win)).find(state => state.id === 'a1').stopped).not.toBe(true);
   } finally { await closeApp(running); }
 });
+
+// ---- フォーカスを body に残さない（しまう・編集画面を閉じる） ----
+// @title しまう常駐ペインの中の要素にフォーカスがあり、要素が消えても、フォーカスは body に残らない
+// @check 「しまう」ボタンにフォーカスがある状態で focus 'none' でしまうと、サイドバーが開いていればカードの本体ボタン、閉じていればグリッドの通常ペインへ移る。別の場所にあったフォーカスは動かさない。
+test('しまう常駐ペインの「しまう」ボタンにいて、フォーカスなしでしまっても、フォーカスは body に残らない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const showAndFocusHide = async () => {
+      await card(win, 'a1').locator('.resident-card-main').click();
+      await waitShownPaneFocused(win);
+      await win.locator('.pane .btn-resident-hide').focus();
+    };
+    const hideQuietly = async () => {
+      await win.evaluate(() => hideResidentPane({ focus: 'none' }));
+      await expect.poll(() => win.evaluate(() => !!paneFocusMode?.resident)).toBe(false);
+      await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    };
+    // サイドバーが開いている: カードの本体ボタン。
+    await showAndFocusHide();
+    await hideQuietly();
+    await expect(card(win, 'a1').locator('.resident-card-main')).toBeFocused();
+    // 閉じている: グリッドの通常ペイン。
+    await showAndFocusHide();
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(800);
+    await win.locator('.pane .btn-resident-hide').focus();
+    await hideQuietly();
+    expect(await win.evaluate(() => document.activeElement?.closest('.pane')?.dataset.id === focusedPaneId && !terminals[focusedPaneId].resident)).toBe(true);
+    // 別の場所にあったフォーカスは動かさない。
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(false);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    await win.locator('#sidebar-settings button').first().focus();
+    await hideQuietly();
+    await expect(win.locator('#sidebar-settings button').first()).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 編集画面を閉じたとき、戻し先が使えなくても、フォーカスは body に残らない
+// @check 編集画面を開いたままサイドバーを閉じ、編集画面を閉じると、フォーカスは body ではなく、グリッドの通常ペインかメニューボタンにある。
+test('編集画面を閉じたとき、サイドバーが閉じていて戻し先が使えなくても、フォーカスは body に残らない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-edit').click();
+    await expect(win.locator('.resident-modal')).toBeVisible();
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(800);
+    await win.locator('.resident-close').click();
+    await expect(win.locator('.resident-modal')).toHaveCount(0);
+    await expect.poll(() => win.evaluate(() => !!document.activeElement && document.activeElement !== document.body && !document.activeElement.closest('#sidebar'))).toBe(true);
+  } finally { await closeApp(running); }
+});

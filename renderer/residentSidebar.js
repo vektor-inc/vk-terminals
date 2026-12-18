@@ -169,7 +169,7 @@
    * @returns {object} section と、読み込み・更新・状態反映の操作
    */
   function createResidentSidebar(deps) {
-    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {} } = deps;
+    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {}, focusFallback = () => {} } = deps;
     const view = {
       loaded: false, definitions: [], readError: '', availability: { supported: true, reason: null },
       states: new Map(), operations: new Map(), failures: new Map(), keys: new Map(), reasons: new Map(),
@@ -643,7 +643,11 @@
       // 読み込みでは保留を消さない。関係のないカードの再開を待つ読み上げを失うため。状態に合わせて続行・読み上げ・終了する。
       settleResumeAnnouncements();
       render();
-      if (focus && !watch.moved()) focusTarget(focus);
+      if (focus && !watch.moved()) {
+        focusTarget(focus);
+        // 戻し先が使えず（サイドバーが閉じているなど）フォーカスが body のままなら、画面側が決めた行き先へ移す。
+        if (!document.activeElement || document.activeElement === document.body) focusFallback();
+      }
       // 最新の読み込みが定義を反映した直後に、画面側の名前の表示（ペインの見出しなど）を合わせる。
       onDefinitionsLoaded();
     }

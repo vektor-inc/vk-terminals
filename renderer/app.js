@@ -3544,6 +3544,8 @@ function createResidentAgentsGroup() {
     backgroundReason: BACKGROUND_WORK_REASON,
     onAgentState: handleResidentAgentState,
     onDefinitionsLoaded: refreshResidentPaneNames,
+    // 戻し先が使えず（サイドバーが閉じているなど）フォーカスが body のままのときの行き先。
+    focusFallback: () => { if (isFocusLost()) focusAfterResidentHidden(null); },
   });
   residentSidebar.load();
   return residentSidebar.section;
@@ -5891,6 +5893,8 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   render();
   // 再描画でフォーカスを失っただけなら戻す（残った要素はそのまま、作り直した要素は同じ ID・種別の新しい要素へ）。ペインごと消えた要素には戻さない。
   restoreRenderFocus(focusedBefore);
+  // しまった常駐ペインの中の要素（「しまう」ボタンなど）にフォーカスがあり、要素が消えて失われたときだけ、上と同じ順で行き先へ移す（別の場所にあったフォーカスは動かさない）。
+  if (focusedBefore && isFocusLost()) focusAfterResidentHidden(agentId);
   // フォーカスがグリッドのペインのターミナルの入力欄に残った（格納項目から DOM を再利用して戻った）ときは、
   // アプリの「フォーカス中のペイン」と枠も同じペインに揃える（打った文字が入るペインと枠を食い違わせない）。
   if (!focusPaneId) {
@@ -5902,13 +5906,16 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
     if (focusPaneId && paneExists(focusPaneId)) { focusPane(focusPaneId); return; }
     if (focus !== 'auto') return;
     // 描画を待つ間に利用者が別の場所へ移っていたら奪わない（フォーカスが失われたままのときだけ行き先へ移す）。
-    const lost = () => !document.activeElement || document.activeElement === document.body;
-    if (!lost()) return;
-    if (sidebarOpen && agentId && residentSidebar.focusMainButton(agentId)) return;
-    if (focusedPaneId && paneExists(focusedPaneId)) focusPane(focusedPaneId);
-    // カードにも通常のペインにも移せなかったときは、フォーカスを body に残さず、メニューボタンへ移す。
-    if (lost()) document.getElementById('menu-btn')?.focus();
+    if (isFocusLost()) focusAfterResidentHidden(agentId);
   });
+}
+
+const isFocusLost = () => !document.activeElement || document.activeElement === document.body;
+// フォーカスを失ったときの行き先（body に残さない）。サイドバーが開いていればカードの本体ボタン、無ければグリッドの通常ペイン、どちらも無ければメニューボタン。
+function focusAfterResidentHidden(agentId = null) {
+  if (sidebarOpen && agentId && residentSidebar.focusMainButton(agentId)) return;
+  if (focusedPaneId && paneExists(focusedPaneId)) focusPane(focusedPaneId);
+  if (isFocusLost()) document.getElementById('menu-btn')?.focus();
 }
 
 // 停止・削除で termId が消えたものはしまい、復旧で別の termId になったものは新しいペインへ引き継ぐ。

@@ -116,7 +116,7 @@ function createResidentFiles(dataDirectory) {
       for (const file of Object.values(paths)) fs.rmSync(file, { force: true });
       const prefix = agentKey(id) + '-';
       for (const name of fs.readdirSync(directory)) {
-        if (name.startsWith(prefix) && /^[a-f0-9-]+\.launch(?:\.result)?$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
+        if (name.startsWith(prefix) && /^[a-f0-9-]+\.launch(?:\.result|\.log)?$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
       }
     },
   };

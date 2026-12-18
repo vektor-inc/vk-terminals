@@ -94,11 +94,11 @@ async function run(file) {
     timer = setTimeout(poll, 3000);
     const finish = (reason, detail) => {
       clearInterval(timer); state.exited = true; state.reason = reason; state.error = residentMessage(reason, config.engine);
-      console.error('Resident CLI:', detail); console.error(state.error); save();
+      atomicWrite(file + '.log', String(detail) + '\n'); console.error(state.error); save();
     };
     child.on('error', error => finish(error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed', error.message));
     child.on('exit', (code, signal) => finish('cli-exited', `exit=${code}, signal=${signal}`));
-  } catch (error) { state.exited = true; state.reason = error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed'); state.error = residentMessage(state.reason, config.engine); save(); console.error('Resident launch:', error.message); console.error(state.error); }
+  } catch (error) { state.exited = true; state.reason = error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed'); state.error = residentMessage(state.reason, config.engine); save(); atomicWrite(file + '.log', error.message + '\n'); console.error(state.error); }
 }
 if (require.main === module) run(process.argv[2]).catch(error => { console.error(error.message); process.exitCode = 1; });
 module.exports = { resolveCodexDefault, ownedCodexConversation };

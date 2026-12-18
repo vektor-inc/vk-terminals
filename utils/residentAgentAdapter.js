@@ -112,7 +112,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (restarted === 'deferred') { fs.rmSync(file, { force: true }); return { cancelled: true }; }
       if (!restarted) throw new Error('Resident launch cancelled');
       if (previousOwner) {
-        fs.rmSync(previousOwner.file, { force: true }); fs.rmSync(previousOwner.file + '.result', { force: true });
+        fs.rmSync(previousOwner.file, { force: true }); fs.rmSync(previousOwner.file + '.result', { force: true }); fs.rmSync(previousOwner.file + '.log', { force: true });
       }
       return { termId, conversationId: conversationId || sessionId, cwd };
     } catch (error) {
@@ -128,7 +128,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (!owner || owner.token !== record.token) throw residentError('ownership-mismatch', 'Resident ownership mismatch');
     await stopPane(record.termId);
     owners.delete(record.termId);
-    fs.rmSync(owner.file, { force: true }); fs.rmSync(owner.file + '.result', { force: true });
+    fs.rmSync(owner.file, { force: true }); fs.rmSync(owner.file + '.result', { force: true }); fs.rmSync(owner.file + '.log', { force: true });
   }
   async function alive(record) {
     const owner = owners.get(record.termId);

@@ -40,6 +40,12 @@ test('不正な記録・ディレクトリのリンクを拒否し、外部へ�
   assert.throws(() => files.save({ ...record(), conversationId: '../escape' }));
   files.save(record());
   const file = path.join(directory, 'resident-agents', `${agentKey('../unsafe')}.json`);
+  const linked = path.join(directory, 'linked.json');
+  fs.writeFileSync(linked, JSON.stringify(record()), { mode: 0o600 });
+  fs.rmSync(file);
+  fs.symlinkSync(linked, file);
+  assert.throws(() => files.read('../unsafe'));
+  fs.rmSync(file);
   fs.writeFileSync(file, '{broken');
   assert.throws(() => files.read('../unsafe'));
   fs.rmSync(path.dirname(file), { recursive: true });

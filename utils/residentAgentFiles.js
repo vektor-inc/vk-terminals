@@ -54,14 +54,27 @@ function createResidentFiles(dataDirectory) {
   return {
     read(id) {
       const file = files(id).state;
+      let descriptor;
       try {
-        const stat = fs.lstatSync(file);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536
+        descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        const stat = fs.fstatSync(descriptor);
+        if (!stat.isFile() || stat.size > 65536
           || (process.getuid && stat.uid !== process.getuid()) || (stat.mode & 0o077)) throw new Error('unsafe resident record');
-        return validateRecord(JSON.parse(fs.readFileSync(file, 'utf8')), id);
+        // 読み込み中にファイルが成長してもメモリ使用量を制限する。
+        const buffer = Buffer.alloc(65537);
+        let length = 0;
+        while (length < buffer.length) {
+          const count = fs.readSync(descriptor, buffer, length, buffer.length - length, null);
+          if (!count) break;
+          length += count;
+        }
+        if (length > 65536) throw new Error('resident record too large');
+        return validateRecord(JSON.parse(buffer.subarray(0, length).toString('utf8')), id);
       } catch (error) {
         if (error.code === 'ENOENT') return null;
         throw error;
+      } finally {
+        if (descriptor !== undefined) fs.closeSync(descriptor);
       }
     },
     save(value) { atomicWrite(files(value.id).state, JSON.stringify(validateRecord(value, value.id)) + '\n'); },

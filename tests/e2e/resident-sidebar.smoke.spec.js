@@ -3144,3 +3144,185 @@ test('別の常駐の「しまう」にフォーカスがあるまま格納中�
     expect(await win.evaluate(() => document.activeElement?.classList.contains('btn-resident-hide') && terminals[document.activeElement.closest('.pane').dataset.id].resident === true)).toBe(true);
   } finally { await closeApp(running); }
 });
+
+// ---- 第18回・レビューの差し戻し（A112 / A113 / A114） ----
+const shownPaneHasFocus = win => win.evaluate(() => !!paneFocusMode?.selectedId && document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode.selectedId);
+const focusIsBody = win => win.evaluate(() => !document.activeElement || document.activeElement === document.body);
+
+// @title 常駐への入力中に通常ペインが追加・終了されても、フォーカスは常駐の入力欄に残り、打った文字が届く
+// @check 常駐を表示して入力中に、自動化（API）で通常ペインを追加する（格納される）・格納中の通常ペインを終了すると、フォーカスは常駐のペインの入力欄に残り、続けて打った文字が常駐のペインへ届く。
+for (const sidebarIsOpen of [true, false]) {
+  test(`常駐への入力中に通常ペインが追加・終了されても、フォーカスは常駐の入力欄に残り、続けて打った文字が届く（サイドバー${sidebarIsOpen ? '開' : '閉'}）`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')]);
+    const { win } = running;
+    try {
+      await waitResidentsRunning(running, 1);
+      await card(win, 'a1').locator('.resident-card-main').click();
+      await waitShownPaneFocused(win);
+      const termId = await residentTermId(win);
+      await recordTerminalInput(win);
+      if (!sidebarIsOpen) {
+        await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+        await expect.poll(() => sidebarInert(win)).toBe(true);
+        await win.waitForTimeout(800);
+        await waitShownPaneFocused(win);
+      }
+      // 追加: グリッドには置かれず格納される。
+      const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
+      expect(await win.evaluate(id => tree.stashOrder.includes(id) && !tree.order.includes(id), added)).toBe(true);
+      await win.waitForTimeout(300);
+      expect(await shownPaneHasFocus(win)).toBe(true);
+      await win.keyboard.type('zq');
+      await expect.poll(() => inputsFor(win, termId)).toContain('zq');
+      // 終了: 格納中の通常ペインを閉じる。
+      await win.evaluate(id => closePane(id, { force: true, skipConfirm: true }), added);
+      await expect.poll(() => win.evaluate(id => !terminals[id], added)).toBe(true);
+      await win.waitForTimeout(300);
+      expect(await shownPaneHasFocus(win)).toBe(true);
+      await win.keyboard.type('xy');
+      await expect.poll(() => inputsFor(win, termId)).toContain('zqxy');
+    } finally { await closeApp(running); }
+  });
+}
+
+// @title フォーカスが元から無いとき、通常ペインの追加・終了ではフォーカスを動かさない
+// @check 常駐の表示中にフォーカスをどこにも置かない状態で通常ペインを追加・終了しても、フォーカスは body のままで、どこへも移らない。
+test('フォーカスが元から無いときは、通常ペインの追加・終了でもフォーカスを動かさない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    await win.evaluate(() => document.activeElement?.blur());
+    const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
+    await win.waitForTimeout(300);
+    expect(await focusIsBody(win)).toBe(true);
+    await win.evaluate(id => closePane(id, { force: true, skipConfirm: true }), added);
+    await expect.poll(() => win.evaluate(id => !terminals[id], added)).toBe(true);
+    await win.waitForTimeout(300);
+    expect(await focusIsBody(win)).toBe(true);
+  } finally { await closeApp(running); }
+});
+
+// @title 格納項目の「上へ移動」「下へ移動」をキーボードで押しても、フォーカスは body に残らない
+// @check 常駐の表示中に格納項目の「下へ移動」にフォーカスして Enter を押すと、動いたあとも同じボタンにある。端に着いてボタンが無効になったときは、同じ項目の「ターミナルを表示」にある。「上へ移動」も同じ。
+test('格納項目の上下の移動をキーボードで押しても、フォーカスは同じボタン（端では「ターミナルを表示」）に残る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const ids = await win.evaluate(async () => {
+      const made = [];
+      for (let i = 0; i < 3; i += 1) { const id = (await addPane(null, { noClaude: true })).paneId; stashPane(id); made.push(id); }
+      return made;
+    });
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    const [first] = ids;
+    const count = await win.evaluate(() => tree.stashOrder.length); // 常駐の表示で格納された元のペインも含む
+    expect(count).toBeGreaterThanOrEqual(4);
+    const indexOfFirst = () => win.evaluate(id => tree.stashOrder.indexOf(id), first);
+    const focusedIs = (cls) => win.evaluate(([id, cls]) => document.activeElement?.closest('.stash-item')?.dataset.id === id && document.activeElement.classList.contains(cls), [first, cls]);
+    // 下へ: 末尾の1つ手前までは同じ「下へ移動」に残り、末尾に着いて無効になったら「ターミナルを表示」へ移る。
+    await win.locator(`.stash-item[data-id="${first}"] .btn-stash-down`).focus();
+    for (let index = 1; index < count; index += 1) {
+      await win.keyboard.press('Enter');
+      await expect.poll(indexOfFirst).toBe(index);
+      await win.waitForTimeout(200);
+      expect(await focusedIs(index === count - 1 ? 'btn-stash-toggle' : 'btn-stash-down')).toBe(true);
+    }
+    // 上へ: 先頭の1つ手前までは同じ「上へ移動」に残り、先頭に着いて無効になったら「ターミナルを表示」へ移る。
+    await win.locator(`.stash-item[data-id="${first}"] .btn-stash-up`).focus();
+    for (let index = count - 2; index >= 0; index -= 1) {
+      await win.keyboard.press('Enter');
+      await expect.poll(indexOfFirst).toBe(index);
+      await win.waitForTimeout(200);
+      expect(await focusedIs(index === 0 ? 'btn-stash-toggle' : 'btn-stash-up')).toBe(true);
+    }
+  } finally { await closeApp(running); }
+});
+
+// @title 通常ペインの終了後に、フォーカスが body に残らない
+// @check 通常ペインが2つあり、一方のヘッダーの閉じるボタンにフォーカスして Enter で閉じると、フォーカスは残ったペインか、画面に出ているボタンにあり、body に残らない。
+test('通常ペインを閉じるボタンのキーボード操作で閉じても、フォーカスは body に残らない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const target = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
+    await expect(win.locator(`.pane[data-id="${target}"]`)).toBeVisible();
+    await win.locator(`.pane[data-id="${target}"] .btn-close`).focus();
+    await win.keyboard.press('Enter');
+    await expect.poll(() => win.evaluate(id => !terminals[id], target)).toBe(true);
+    await win.waitForTimeout(500);
+    expect(await focusIsBody(win)).toBe(false);
+  } finally { await closeApp(running); }
+});
+
+// @title サイドバーを開く間に別の場所へフォーカスを移したら、開き終わっても奪わない
+// @check サイドバーを開く操作の直後に常駐のペインへフォーカスを移すと、開き終わったあとも、フォーカスは常駐のペインにある（動きを減らす設定でも同じ）。移さなければ、先頭の項目へ移る。
+for (const reduced of [false, true]) {
+  test(`サイドバーを開く間に別の場所へ移ったら奪わず、移さなければ先頭の項目へ移る（${reduced ? '動きを減らす' : '通常'}）`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')]);
+    const { win } = running;
+    try {
+      await waitResidentsRunning(running, 1);
+      if (reduced) await win.emulateMedia({ reducedMotion: 'reduce' });
+      await card(win, 'a1').locator('.resident-card-main').click();
+      await waitShownPaneFocused(win);
+      await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+      await expect.poll(() => sidebarInert(win)).toBe(true);
+      await win.waitForTimeout(800);
+      // メニューボタンで開く操作の直後（開き終わる前）に、利用者がペインへフォーカスを移す。
+      await win.evaluate(() => { document.getElementById('menu-btn').focus(); setSidebarOpen(true); focusPane(paneFocusMode.selectedId); });
+      await win.waitForTimeout(1000);
+      expect(await shownPaneHasFocus(win)).toBe(true);
+      // 移さなければ、先頭の項目へ移る（メニューボタンで開く、ふだんの動き）。
+      await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+      await expect.poll(() => sidebarInert(win)).toBe(true);
+      await win.waitForTimeout(800);
+      await win.locator('#menu-btn').click();
+      await expect.poll(() => win.evaluate(() => !!document.activeElement?.closest('#sidebar-menu'))).toBe(true);
+      // フォーカスが失われているときも、先頭の項目へ移る。
+      await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+      await expect.poll(() => sidebarInert(win)).toBe(true);
+      await win.waitForTimeout(800);
+      await win.evaluate(() => { document.activeElement?.blur(); setSidebarOpen(true); });
+      await expect.poll(() => win.evaluate(() => !!document.activeElement?.closest('#sidebar-menu'))).toBe(true);
+    } finally { await closeApp(running); }
+  });
+}
+
+// @title 表示中の常駐のペインの状態バッジは読み上げの対象にせず、通常のペインのバッジは対象のまま
+// @check 常駐のペインの見出しの状態バッジに role="status" と aria-live は付かず、aria-label は残る。入力待ちになるとカード側の文が1回だけ入る。通常のペインのバッジは role="status" と aria-live="polite" のまま。常駐が通常のペインになったあとは、そのバッジに role="status" が付く。
+test('常駐ペインの状態バッジには live の属性が付かず、カード側の文は1回だけ。通常のペインのバッジは今のまま', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const badge = id => win.evaluate(id => {
+      const el = document.querySelector(`.pane[data-id="${id}"] .pane-status`);
+      return el ? { role: el.getAttribute('role'), live: el.getAttribute('aria-live'), label: el.getAttribute('aria-label') } : null;
+    }, id);
+    const normalId = await win.evaluate(() => tree.order.find(id => !terminals[id].resident));
+    expect(await badge(normalId)).toMatchObject({ role: 'status', live: 'polite' });
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    const residentId = await win.evaluate(() => paneFocusMode.selectedId);
+    await watchLive(win);
+    const termId = await residentTermId(win);
+    await post(running, 'set-status', { termId, waiting: true });
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Alphaが入力待ちになりました']);
+    await expect.poll(async () => (await badge(residentId)).label).toBe('ステータス: 入力待ち');
+    expect(await badge(residentId)).toMatchObject({ live: null });
+    expect((await badge(residentId)).role).not.toBe('status');
+    await flushLive(win, 'MARK-A114');
+    expect(await statusSentences(win)).toEqual(['Alphaが入力待ちになりました']);
+    // 通常のペインになったあとは、通常のバッジ。
+    await sendDeletionNotices(running, 'a1', termId);
+    await expect.poll(() => win.evaluate(() => Object.values(terminals).filter(t => t.resident).length)).toBe(0);
+    await expect.poll(() => badge(residentId)).toMatchObject({ role: 'status', live: 'polite' });
+    expect(await badge(normalId)).toMatchObject({ role: 'status', live: 'polite' });
+  } finally { await closeApp(running); }
+});

@@ -4572,6 +4572,8 @@ function focusFirstSidebarItem() {
 }
 
 function setSidebarOpen(open, options = {}) {
+  // 開く間に利用者が別の場所へフォーカスを移したら、開き終わりに先頭の項目へ奪い返さないため、操作を始めたときの要素を控える。
+  const focusAtStart = document.activeElement;
   const root = document.getElementById('root');
   const btn = document.getElementById('menu-btn');
   // 狭幅で左側を手動で開いた場合は、その操作を優先する。
@@ -4592,7 +4594,8 @@ function setSidebarOpen(open, options = {}) {
 
   const focusAfterLayout = () => {
     if (sidebarOpen && options.focusFirst !== false) {
-      focusFirstSidebarItem();
+      // フォーカスが操作を始めたときのまま、または失われているときだけ先頭の項目へ移す。
+      if (isFocusLost() || document.activeElement === focusAtStart) focusFirstSidebarItem();
     } else if (!sidebarOpen && options.focusToggle && !sidebarFocusSettledOnClose) {
       btn?.focus();
     }
@@ -4845,6 +4848,22 @@ function updatePaneTitle(paneId) {
 
 // .pane-status バッジ（ペインIDバッジの右）と .pane.waiting 枠点滅の両方を更新する。
 // status は派生フィールドのため、waiting 系フラグ / t.status は呼び出し側で先にセット済みである前提。
+// ペインの見出しの状態バッジの role / aria-live。通常のペインは変化を読み上げる（role="status"）。
+// 常駐のペインはサイドバーのカードの読み上げ領域が同じ変化を伝えるため、バッジは読み上げず（live にしない）、
+// 見たまま読める情報として aria-label を残す（role の無い span の aria-label は読まれないため role="img" で表す）。
+function paneStatusRoleAttrs(isResident, ariaLabel) {
+  if (!isResident) return ' role="status" aria-live="polite"';
+  return ariaLabel ? ' role="img"' : '';
+}
+function syncPaneStatusRole(badge, isResident, ariaLabel) {
+  const wanted = isResident ? (ariaLabel ? 'img' : null) : 'status';
+  if (badge.getAttribute('role') !== wanted) {
+    if (wanted) badge.setAttribute('role', wanted); else badge.removeAttribute('role');
+  }
+  if (isResident) badge.removeAttribute('aria-live');
+  else if (badge.getAttribute('aria-live') !== 'polite') badge.setAttribute('aria-live', 'polite');
+}
+
 function updatePaneStatus(paneId) {
   const t = terminals[paneId];
   if (!t) return;
@@ -4868,6 +4887,7 @@ function updatePaneStatus(paneId) {
   //       idle は visibility:hidden により読み上げ対象外（aria-live 非発火）。
   // ラベル / aria-label のマッピングは getStatusPresentation に集約（renderLeaf と共用）。
   if (badge.textContent !== label) badge.textContent = label;
+  syncPaneStatusRole(badge, !!t.resident, ariaLabel);
   if (ariaLabel) {
     if (badge.getAttribute('aria-label') !== ariaLabel) badge.setAttribute('aria-label', ariaLabel);
   } else {
@@ -5058,7 +5078,10 @@ async function addPane(overrideCwd = null, options = {}) {
   }
 
   const placedInGrid = placeNewPane(newPaneId);
+  // グリッドに置かれず格納されたときは、新しいペインへ移さないため、再描画で外れる今のフォーカスを戻す。
+  const focusedBefore = placedInGrid ? null : captureRenderFocus();
   render();
+  restoreFocusAfterRender(focusedBefore);
   if (placedInGrid) {
     requestAnimationFrame(() => {
       fitAll();
@@ -5139,6 +5162,8 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
     closeResidentPane(paneId);
     return;
   }
+  // 残るペインがあるときの再描画で外れるフォーカスを戻すため、片付ける前に控える（閉じるペイン自身の要素なら、戻せず行き先へ移る）。
+  const focusedBefore = captureRenderFocus();
   if (paneFocusMode?.selectedId === paneId) togglePaneFocusMode(paneId);
   disposePaneTerminal(paneId);
 
@@ -5171,6 +5196,7 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
   }
 
   render();
+  restoreFocusAfterRender(focusedBefore);
   requestAnimationFrame(fitAll);
 }
 
@@ -5950,6 +5976,16 @@ function focusAfterResidentHidden(agentId = null) {
   if (isFocusLost()) document.getElementById('menu-btn')?.focus();
 }
 
+// render() の前に captureRenderFocus で控えた要素を、描画のあとに戻す。戻せず失われたままのときは、常駐の表示中は表示中の常駐ペインの入力欄へ、
+// それ以外は「しまう」のあとと同じ行き先へ移す。元からフォーカスが無かった（saved が null）ときと、別の場所へ移っていたときは動かさない。
+function restoreFocusAfterRender(saved) {
+  if (!saved) return;
+  restoreRenderFocus(saved);
+  if (!isFocusLost()) return;
+  if (paneFocusMode?.resident && terminals[paneFocusMode.selectedId]) focusPane(paneFocusMode.selectedId);
+  if (isFocusLost()) focusAfterResidentHidden(null);
+}
+
 // 停止・削除で termId が消えたものはしまい、復旧で別の termId になったものは新しいペインへ引き継ぐ。
 // 終了後の引き継ぎは、利用者が次の表示を選んでいない（表示操作の世代が同じ）ときだけ行う。
 function handleResidentAgentState({ id, previous, next }) {
@@ -6070,7 +6106,9 @@ function moveStashPane(paneId, dir) {
   const j = dir === 'up' ? i - 1 : i + 1;
   if (j < 0 || j >= arr.length) return;
   [arr[i], arr[j]] = [arr[j], arr[i]];
+  const focusedBefore = captureRenderFocus();
   render();
+  restoreFocusAfterRender(focusedBefore);
   requestAnimationFrame(fitAll);
 }
 
@@ -6650,7 +6688,7 @@ function renderLeaf(node) {
   //   - paneIdLabel: termId（main.js の nextId 由来の番号）から作る。ステータスバッジの aria-live には含めず、独立した静的バッジにする（issue #460）
   header.innerHTML = `
     <span class="pane-badge pane-id-badge"${paneIdLabel ? ` title="${escAttr(paneIdLabel)}"` : ' hidden'}>${escText(paneIdLabel)}</span>
-    <span class="pane-badge pane-status" title="${t?.backgroundWorkRunning ? BACKGROUND_WORK_REASON : ''}" data-status="${escAttr(status)}" role="status" aria-live="polite"${statusAriaLabel ? ` aria-label="${escAttr(statusAriaLabel)}"` : ''}>${escText(statusLabel)}</span>
+    <span class="pane-badge pane-status" title="${t?.backgroundWorkRunning ? BACKGROUND_WORK_REASON : ''}" data-status="${escAttr(status)}"${paneStatusRoleAttrs(isResident, statusAriaLabel)}${statusAriaLabel ? ` aria-label="${escAttr(statusAriaLabel)}"` : ''}>${escText(statusLabel)}</span>
     ${isResident ? `<span class="pane-badge resident-pane-name" title="${escAttr(residentName)}">${escText(residentName)}</span>` : ''}
     <span class="pane-cwd" title="${escAttr(cwd)}">${escText(cwd)}</span>
     <div class="pane-actions">

@@ -66,9 +66,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     return !closed && validDefinitions && entry.desired && !entry.record.stopped && entry.revision === revision;
   }
   // 状態・理由・回数・再起動要求を一緒に更新し、復旧後に異常理由を残さない。
-  function transition(entry, { status = entry.record.status, reason = '', failures = entry.record.failures, needsRestart = entry.needsRestart } = {}) {
+  // engine は理由の文に出すエンジン（既定は記録の engine）。取り消しで記録の engine を元へ戻したあとも、失敗の文は定義の engine を指す。
+  function transition(entry, { status = entry.record.status, reason = '', failures = entry.record.failures, needsRestart = entry.needsRestart, engine = entry.record.engine } = {}) {
     Object.assign(entry.record, { status, reason, failures,
-      error: reason ? residentMessage(reason, entry.record.engine) : '' });
+      error: reason ? residentMessage(reason, engine) : '' });
     if (failures >= MAX_FAILURES && reason && !['cli-missing', 'claude-outdated', 'record-corrupt', 'duplicate-panes'].includes(reason)) {
       entry.record.error = '3 回続けて起動が止まったため、自動の起動を止めました。' + entry.record.error;
     }
@@ -76,8 +77,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     // 動いていない状態へ移ったら、生存の確認は無効にする。
     if (status !== 'running') entry.liveConfirmed = false;
   }
+  // needsRestart（入力枠を待たず、次の調停で起動し直す印）を書く箇所: retry（立てる・既に立っていれば保つ）、tick の生存確認の失敗（立てる）、
+  // start の catch（旧 CLI を終了したあとの失敗・取り消しで立てる）。下ろすのは、start の成功と、停止の完了（settle・setStopped の停止）だけ。
   function retry(entry) {
-    const needsRestart = entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
+    const needsRestart = entry.needsRestart || entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
     transition(entry, { status: entry.record.stopped ? 'stopped' : needsRestart ? 'starting' : entry.record.status, failures: 0, needsRestart });
   }
   // ペインの終了は、ここだけを通す。終了に失敗したとき、定義がもう無ければ、削除の処理は同じペインを終了し直さず手放す（終了のやり直しはしない）。
@@ -92,40 +95,49 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   function giveUpOnDeletedStop(entry, error) {
     if (error?.residentStopFailed === true && !entry.desired) entry.ownedOnDelete = false;
   }
+  // ペインの解放が確定したとき、番号・トークン・記録の持ち主のトークンを一緒に消す。
+  function clearPane(entry) {
+    entry.record.termId = null; entry.token = null; entry.record.ownerToken = null;
+  }
   async function release(entry) {
     if (!entry.record.termId) return;
     await stopPane(entry, { ...entry.record, token: entry.token });
-    entry.record.termId = null;
+    clearPane(entry);
     transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.reason });
     entry.runningSince = null;
-    entry.token = null;
     publishSafe(entry); // ペインはもう片付けた。保存の失敗で呼び出し元の操作を失敗にせず、保存は次の機会にやり直す。
   }
-  function failed(entry, reason) {
+  function failed(entry, reason, engine) {
     const failures = Math.min(MAX_FAILURES, entry.record.failures + 1);
-    transition(entry, { failures, reason: reason || 'launch-failed', status: failures >= MAX_FAILURES ? 'error' : 'starting' });
+    transition(entry, { failures, reason: reason || 'launch-failed', status: failures >= MAX_FAILURES ? 'error' : 'starting', engine });
     publishSafe(entry);
     if (entry.record.status === 'error') showErrorPane(entry);
   }
-  // 起動が取り消されたときの扱い（start が書き換える値）:
-  //  - engine・conversationId: 起動の前の組へ、組ごと戻す。採用された起動（成功・改訂は変わったが起動したペインを使う・current のままの失敗）だけ新しい値にする。
-  //  - termId・token・ownerToken: onPane が書く。新しいペインは片付けて外し、既存のペインは残す（アダプターの所有と一致している）。
-  //  - definitionHash・runningSince: 成功のとき（definitionHash は、改訂が変わっても起動したペインを使うときも）だけ書く。取り消しでは変えない。
-  //  - conversationId は、起動したペインを使うときも成功と同じ条件で記録する。
-  //  - status・liveConfirmed: onPane の遷移で starting・未確認になる。生存の確認と調停が決め直す。
-  //  - engine・conversationId を戻すのは、エンジンを書き換えた起動だけ（同じエンジンなら何も書き換えていない）。
-  //  - needsRestart: 旧 CLI を終了したあとの取り消し・失敗（residentCliStopped）は、入力枠を待つ意味が無いため true にする。取り消しは失敗回数に数えず、current のままの失敗は1回と数える。
+  // 起動が成功しなかったときは、書き換えた値をすべて元へ戻す（採用するのは、起動が成功してペインを使う場合だけ）:
+  //  - engine・conversationId: 起動の前の組へ、組ごと戻す（エンジンを書き換えた起動だけ。同じエンジンなら何も書き換えていない）。改訂が変わらないままの失敗も含む。
+  //  - termId・token・ownerToken: アダプターが持ち主を切り替えたときだけ onPane が書く。新しいペインは片付けて外す（clearPane）。既存のペインは、
+  //    アダプターが持ち主を戻した印（residentOwnershipRestored）があれば、token・ownerToken を起動の前の値へ戻す。
+  //  - definitionHash・runningSince・cwd: 成功のとき（改訂が変わっても起動したペインを使うときを含む）だけ書く。
+  //  - status・liveConfirmed: 持ち主を切り替えたときだけ onPane の遷移で starting・未確認になる。生存の確認と調停が決め直す。
+  //  - needsRestart: 旧 CLI を終了したあとの取り消し・失敗（residentCliStopped）は、入力枠を待つ意味が無いため true にする。取り消しは失敗回数に数えず、失敗は1回と数える。
+  //  - 失敗の理由の文は、戻した記録の engine ではなく、定義の engine を指す。
   async function start(entry, replacing = false, screenCurrent = () => true) {
     const revision = entry.revision;
     if (!current(entry, revision) || entry.record.failures >= MAX_FAILURES || (entry.record.termId && !replacing)) return;
     if (!canLaunch()) return;
     const agent = entry.desired;
-    const before = { engine: entry.record.engine, conversationId: entry.record.conversationId };
-    let adopted = false; // 起動の結果を採用したか。採用しなかった起動は、engine・conversationId を元の組へ戻す。
+    const before = { engine: entry.record.engine, conversationId: entry.record.conversationId, token: entry.token, ownerToken: entry.record.ownerToken };
+    let launched = false; // 起動に成功してペインを使うか。使わない起動は、engine・conversationId を元の組へ戻す。
+    let reverted = false;
+    const restoreEngine = () => {
+      if (launched || before.engine === agent.engine || entry.record.engine === before.engine) return;
+      entry.record.engine = before.engine;
+      entry.record.conversationId = before.conversationId;
+      reverted = true;
+    };
     if (entry.record.engine !== agent.engine) entry.record.conversationId = null;
     entry.record.engine = agent.engine;
     const token = randomUUID();
-    entry.liveConfirmed = false; // 新しい起動は、生存を確かめるまで未確認。
     const previousConversation = entry.record.conversationId;
     try {
       const result = await launch({ termId: replacing ? entry.record.termId : null, definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), cwd: entry.record.cwd, conversationId: entry.record.conversationId, token,
@@ -141,39 +153,37 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       const stillCurrent = current(entry, revision);
       if (!stillCurrent && (!entry.desired || entry.record.stopped || closed)) {
         await stopPane(entry, { ...entry.record, termId: result.termId, token });
-        entry.record.termId = null; entry.token = null;
+        clearPane(entry);
         return;
       }
       // 起動したペインは、改訂が変わっていても使う（成功と同じ記録）。
-      adopted = true;
+      launched = true;
       entry.record.termId = result.termId;
       if (entry.record.conversationId === previousConversation) entry.record.conversationId = result.conversationId;
       entry.record.definitionHash = definitionHash(agent);
       if (result.cwd) entry.record.cwd = result.cwd;
       entry.token = token;
       entry.record.ownerToken = token;
+      entry.runningSince = now();
       if (!stillCurrent) return;
       transition(entry, { status: 'running', needsRestart: false });
       entry.liveConfirmed = false;
-      entry.runningSince = now();
       publishSafe(entry); // CLI はもう起動している。保存の失敗を起動の失敗として数えず、保存は次の機会にやり直す。
     } catch (error) {
       console.warn('Resident launch:', error.message);
-      if (error.residentPaneReleased) { entry.record.termId = null; entry.token = null; }
+      if (error.residentPaneReleased) clearPane(entry);
+      else if (error.residentOwnershipRestored === true) { entry.token = before.token; entry.record.ownerToken = before.ownerToken; }
       giveUpOnDeletedStop(entry, error);
+      restoreEngine(); // failed() の保存・通知より前に戻す。
       // 起動の途中で改訂が変わった（編集・停止・再開・削除）ときは、取り消した古い起動の失敗として数えず、異常にもしない。
       // 残ったペインの後始末の結果（上）だけを反映して正常に戻り、キューに積まれた後続の調停・停止の処理が新しい状態で進める。
       // 旧 CLI を終了したあとに起動へ至らなかったなら、改訂が変わったかによらず、画面の入力枠を待たず次の調停で起動し直す（旧 CLI はもう居ない）。
       // failed() の保存・通知より前に立てる。
       if (error.residentCliStopped === true && entry.record.termId && entry.desired && !entry.record.stopped && !closed) entry.needsRestart = true;
-      if (current(entry, revision)) { adopted = true; failed(entry, error.reason); } // 取り消しではない失敗は、1回と数える。
+      if (current(entry, revision)) failed(entry, error.reason, agent.engine); // 取り消しではない失敗は、1回と数える。
     } finally {
-      // エンジンを書き換えていない起動は、何も戻さない（待ちの間に届いた会話 ID を古い値へ戻さない）。
-      if (!adopted && before.engine !== agent.engine) {
-        entry.record.engine = before.engine;
-        entry.record.conversationId = before.conversationId;
-        publishSafe(entry);
-      }
+      restoreEngine(); // 失敗以外の戻り（取り消し・回収）も、ここで戻す。
+      if (reverted) publishSafe(entry);
     }
   }
   function adopt(entry, restored) {
@@ -213,7 +223,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     if (!entry.desired) return false; // 照合の間に定義が無くなったものは、結果を採用せず、手放す調停に任せる。
     if (restored) adopt(entry, restored);
-    else { entry.record.termId = null; entry.token = null; }
+    else clearPane(entry);
     entry.restoreError = null;
     if (entry.retryAfterRestore && !entry.record.stopped && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) retry(entry);
     entry.retryAfterRestore = false;
@@ -268,7 +278,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           const restored = await retainErrorPane({ ...entry.record }, take);
           take(restored);
         } catch (error) {
-          if (error.residentPaneReleased) { entry.record.termId = null; entry.token = null; }
+          if (error.residentPaneReleased) clearPane(entry);
           giveUpOnDeletedStop(entry, error); // 片付けの終了も失敗したペインは、定義が無ければ、終了をやり直さず手放す。
           throw error;
         }
@@ -390,7 +400,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         }
         if (!entry.desired) { discarded = true; continue; }
         if (restored) adopt(entry, restored);
-        else if (!entry.restoreError) record.termId = null;
+        else if (!entry.restoreError) record.termId = null; // 復元で見つからなかった。解放が確定したのではなく、復元の間に進んだ起動の token は触れない。
         if (!entry.restoreError && !record.stopped && !['record-corrupt', 'duplicate-panes'].includes(record.reason)) {
           retry(entry);
           entry.retryAfterRestore = false;

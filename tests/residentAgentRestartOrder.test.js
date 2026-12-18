@@ -1,0 +1,216 @@
+'use strict';
+// 既存のペインでの常駐の起動し直しの順序（準備 → 終了の直前の確認 → 終了 → 持ち主の切り替え → 起動、成功しなければすべて元へ戻す）を、
+// 実物のアダプター・ランタイム・stopAgentChildren をつないで確かめる（#730）。
+// 本体（main.js）の restart は、同じ順序の模擬（restart 関数）で置き換える。プロセス表・シグナル・ペインの書き込みだけが偽物。
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { createResidentAdapter } = require('../utils/residentAgentAdapter');
+const { createResidentRuntime, definitionHash } = require('../utils/residentAgentRuntime');
+const { createResidentFiles } = require('../utils/residentAgentFiles');
+const { stopAgentChildren, STOP_GUARDED } = require('../utils/restartAgent');
+const { encodeClaudeProjectDirName } = require('../utils/resumeConversation');
+
+const agent = (role = '実装', engine = 'claude') => ({ id: 'one', engine, model: '', name: 'one', role, persona: '', knowledge: [] });
+const idle = gen => ({ engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 0,
+  lines: [{ text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }], gen });
+const gate = () => { let open; const promise = new Promise(resolve => { open = resolve; }); return { promise, open }; };
+const SHELL = 100;
+
+// 1つのアプリの起動に当たるもの。shared を渡すと、同じフォルダ・ペインのまま、ランタイムとアダプターだけを作り直す（アプリの終了のあとの起動）。
+function world(t, shared = null) {
+  const directory = shared?.directory || fs.mkdtempSync(path.join(os.tmpdir(), 'resident-order-'));
+  if (!shared) t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = path.join(directory, 'claude');
+  t.after(() => { if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfigDir; });
+  const panes = shared?.panes || new Map();
+  const state = { gen: 1, cli: false, signals: [], written: [], tokenSets: [], marks: 0, screens: 0, restarts: 0,
+    hook: null, afterStopHook: null, failAfterStop: null, cancelAfterStop: false, onRestart: null, screenGate: null };
+  const files = createResidentFiles(directory);
+  const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
+  // 本体の startResidents の restart と同じ順序。確認が通ったときだけ画面の識別値を更新する。
+  const restart = async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => {
+    if (!isCurrent()) return false;
+    if (!canRestart()) return 'deferred';
+    state.restarts++;
+    state.onRestart?.();
+    configure({ backgroundWorkSettingsPath: path.join(directory, 'background.json') });
+    let guarded = false; let passed = false;
+    const guard = () => {
+      if (!isCurrent()) { guarded = false; return false; }
+      if (!canRestart()) { guarded = 'deferred'; return false; }
+      state.marks++; passed = true; return true;
+    };
+    const stopped = await stopAgentChildren(SHELL, {
+      platform: 'darwin',
+      listProcesses: async () => { const hook = state.hook; state.hook = null; await hook?.(); return table(); },
+      killProcess: (pid, signal) => { state.signals.push([pid, signal]); state.cli = false; },
+      beforeFirstSignal: guard,
+    }, { pollIntervalMs: 1, termGraceMs: 50, timeoutMs: 2000 });
+    if (stopped === STOP_GUARDED) return guarded;
+    if (!stopped) return false;
+    if (!passed && !guard()) return guarded;
+    afterStop();
+    const hook = state.afterStopHook; state.afterStopHook = null; hook?.();
+    if (state.failAfterStop) { const error = state.failAfterStop; state.failAfterStop = null; throw error; }
+    if (state.cancelAfterStop) { state.cancelAfterStop = false; return false; }
+    state.written.push(command); state.cli = true;
+    return true;
+  };
+  const adapter = createResidentAdapter({ dataDirectory: directory, files,
+    listPtys: () => [...panes], getPty: id => panes.get(id),
+    createPane: async () => {
+      panes.set('5', { cwd: directory, isTmuxPane: true, windowId: '@5', residentToken: null,
+        setResidentToken(value) { state.tokenSets.push(value); this.residentToken = value; } });
+      return { termId: '5' };
+    },
+    getStartupDir: () => directory, restart, stopPane: async id => { panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
+    shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => new Map() });
+  const runtime = createResidentRuntime({ files, ...adapter, notify() {},
+    screen: async () => { state.screens++; await state.screenGate?.promise; return idle(state.gen); },
+    isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
+  adapter.setRuntime(runtime);
+  const launchFiles = () => fs.readdirSync(path.join(directory, 'resident-agents')).filter(name => name.endsWith('.launch'));
+  const seedConversation = id => {
+    const dir = path.join(directory, 'claude', 'projects', encodeClaudeProjectDirName(fs.realpathSync(directory)));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${id}.jsonl`), '{}\n');
+  };
+  const view = () => runtime.states()[0];
+  return { directory, panes, state, files, adapter, runtime, launchFiles, seedConversation, view };
+}
+
+// 最初の起動（新しいペイン）。元の持ち主・会話 ID を返す。
+async function boot(w) {
+  await w.runtime.reconcile({ agents: [agent()], error: '' });
+  const view = w.view();
+  assert.equal(view.status, 'running');
+  w.seedConversation(view.conversationId);
+  return { token: view.ownerToken, conversationId: view.conversationId };
+}
+// 元の状態のまま（持ち主・会話 ID・エンジン・ペインのトークン・旧起動票）。
+function assertOriginal(w, original, { engine = 'claude' } = {}) {
+  const view = w.view();
+  assert.equal(view.termId, '5');
+  assert.equal(view.ownerToken, original.token);
+  assert.equal(view.conversationId, original.conversationId);
+  assert.equal(view.engine, engine);
+  assert.equal(w.panes.get('5').residentToken, original.token);
+  assert.equal(w.adapter.owns('5'), true);
+  assert.ok(w.launchFiles().some(name => name.endsWith(`-${original.token}.launch`)), '旧起動票が残っている');
+  assert.equal(w.runtime.rememberConversation('one', original.token, original.conversationId), true); // ランタイムの token も元のまま
+}
+
+test('終了の直前に画面の識別値が変わったら、シグナルを1つも送らず、旧起動票・トークン・会話 ID はそのまま。入力枠が空いたら起動し直す', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  const tokenSets = w.state.tokenSets.length;
+  w.state.hook = () => { w.state.gen++; }; // プロセス表の取得の間に、利用者が入力を始めた
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.deepEqual(w.state.signals, []);
+  assert.equal(w.state.marks, 1); // 識別値を更新したのは最初の起動だけ（確認が通らなかった起動し直しでは更新しない）
+  assert.equal(w.state.tokenSets.length, tokenSets);
+  assert.equal(w.state.written.length, 1);
+  assert.equal(w.launchFiles().length, 1); // 候補の起動票は消えている
+  assertOriginal(w, original);
+  assert.equal(w.view().failures, 0);
+  assert.equal(w.view().definitionHash !== definitionHash(agent('変更')), true);
+  await w.runtime.tick(); // 入力枠が空いた（画面の識別値を採り直した）
+  assert.ok(w.state.signals.length > 0);
+  assert.equal(w.state.written.length, 2);
+  assert.equal(w.view().definitionHash, definitionHash(agent('変更')));
+  assert.equal(w.view().status, 'running');
+});
+
+test('終了の直前に改訂が変わったら、シグナルを1つも送らず、旧起動票・トークン・会話 ID はそのまま。新しい定義はあとの調停で起動する', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  const tokenSets = w.state.tokenSets.length;
+  let second;
+  w.state.hook = () => { w.state.screenGate = gate(); second = w.runtime.reconcile({ agents: [agent('さらに変更')], error: '' }); };
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.deepEqual(w.state.signals, []);
+  assert.equal(w.state.tokenSets.length, tokenSets);
+  assert.equal(w.state.written.length, 1);
+  assertOriginal(w, original);
+  assert.equal(w.view().failures, 0);
+  assert.notEqual(w.view().status, 'error');
+  w.state.screenGate.open();
+  await second;
+  assert.equal(w.state.written.length, 2);
+  assert.equal(w.view().definitionHash, definitionHash(agent('さらに変更')));
+  assert.equal(w.view().conversationId, original.conversationId);
+});
+
+test('旧 CLI の終了のあとに起動に失敗したら、持ち主・トークン・engine・会話 ID が元へ戻り、アプリを起動し直しても元の会話 ID で起動する', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  w.state.failAfterStop = Object.assign(new Error('write failed'), { reason: 'cli-missing' });
+  await w.runtime.reconcile({ agents: [agent('変更', 'codex')], error: '' }); // エンジンも切り替える起動
+  assert.ok(w.state.signals.length > 0); // 旧 CLI は終了した
+  assert.equal(w.state.written.length, 1);
+  assertOriginal(w, original); // engine は claude、会話 ID も元
+  assert.deepEqual(w.state.tokenSets.map(value => value === original.token), [true, false, true]); // 切り替えて、元へ戻した
+  assert.equal(w.launchFiles().length, 1); // 候補の起動票は消えている
+  assert.equal(w.view().failures, 1);
+  assert.match(w.view().error, /Codex/); // 失敗の理由の文は、定義の engine を指す
+  await w.runtime.close();
+
+  // アプリの終了のあと（旧 CLI は居ない）: 復元して、元の会話 ID を渡し、最新の定義で起動し直す。
+  const next = world(t, { directory: w.directory, panes: w.panes });
+  await next.runtime.reconcile({ agents: [agent('最新')], error: '' });
+  assert.equal(next.state.written.length, 1);
+  const view = next.view();
+  assert.equal(view.definitionHash, definitionHash(agent('最新')));
+  assert.equal(view.conversationId, original.conversationId);
+  const fresh = next.launchFiles().find(name => !name.endsWith(`-${original.token}.launch`));
+  const config = JSON.parse(fs.readFileSync(path.join(next.directory, 'resident-agents', fresh), 'utf8'));
+  assert.equal(config.conversationId, original.conversationId);
+  assert.equal(config.engine, 'claude');
+});
+
+test('旧 CLI の終了のあとに取り消されたら、失敗に数えず、元へ戻してから、入力枠を待たず起動し直す', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  let second; let snapshot;
+  w.state.afterStopHook = () => { second = w.runtime.reconcile({ agents: [agent('さらに変更')], error: '' }); };
+  w.state.cancelAfterStop = true;
+  w.state.onRestart = () => { if (w.state.restarts === 2) snapshot = { owner: w.view().ownerToken, conversationId: w.view().conversationId, paneToken: w.panes.get('5').residentToken, failures: w.view().failures }; };
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  await second;
+  assert.deepEqual(snapshot, { owner: original.token, conversationId: original.conversationId, paneToken: original.token, failures: 0 }); // 取り消しの直後は元の持ち主
+  assert.equal(w.state.written.length, 2);
+  assert.equal(w.state.screens, 1); // 入力枠を待たない（最初の settle の画面の確認だけ）
+  assert.equal(w.view().failures, 0);
+  assert.equal(w.view().definitionHash, definitionHash(agent('さらに変更')));
+});
+
+test('失敗のあと、自動の再試行までの間に定義を保存しても、入力枠を待たず（画面を呼ばずに）起動する', async t => {
+  const w = world(t);
+  await boot(w);
+  w.state.failAfterStop = Object.assign(new Error('write failed'), { reason: 'launch-failed' });
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.equal(w.state.written.length, 1);
+  const screens = w.state.screens;
+  w.state.screenGate = gate(); // 画面を呼んだら、ここで止まって気づく（開かないと入力枠を待つ起動は進まない）
+  await w.runtime.reconcile({ agents: [agent('保存し直し')], error: '' });
+  await w.runtime.tick();
+  assert.equal(w.state.screens, screens);
+  assert.equal(w.state.written.length, 2);
+  assert.equal(w.view().definitionHash, definitionHash(agent('保存し直し')));
+});
+
+test('起動に成功してペインを使うときは、新しい持ち主へ切り替わり、旧起動票を消す', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  const view = w.view();
+  assert.notEqual(view.ownerToken, original.token);
+  assert.equal(w.panes.get('5').residentToken, view.ownerToken);
+  assert.equal(w.launchFiles().length, 1);
+  assert.ok(w.launchFiles()[0].endsWith(`-${view.ownerToken}.launch`));
+  assert.equal(view.conversationId, original.conversationId);
+});

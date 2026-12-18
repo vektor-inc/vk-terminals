@@ -124,6 +124,12 @@
     ];
   }
 
+  // 停止が完了した状態か。停止中で、ペインももう無い。停止に失敗したあとの状態（停止中の印は付いても、ペインが残っている）と区別する。
+  // 停止の成功の応答も、失敗のあとの周期の確認による完了の通知も、この1つの判定で見る。
+  function isStopCompleted(state) {
+    return !!state && state.status === 'stopped' && !state.termId;
+  }
+
   // 状態が変わったときに読み上げる文。初回（前の状態が無い）と変化なしは null。
   function announcement(previousKey, nextKey, name, error) {
     if (!previousKey || previousKey === nextKey) return null;
@@ -455,7 +461,7 @@
         if (Array.isArray(states) && !states.some(state => state?.id === id)) return;
         const after = view.states.get(id);
         if (action === 'stop') {
-          if (after?.status !== 'stopped') throw new Error('not stopped');
+          if (!isStopCompleted(after)) throw new Error('not stopped');
           hideShownPane(model.state?.termId);
           announce(`${agent.name}を停止しました`);
         } else {
@@ -464,10 +470,16 @@
           settleResumeAnnouncements();
         }
       } catch (error) {
-        const text = action === 'stop' ? TEXT.stopFailed : TEXT.resumeFailed;
-        view.failures.set(id, text);
-        view.pendingResume.delete(id);
-        announce(text);
+        if (action === 'stop' && isStopCompleted(view.states.get(id))) {
+          // 応答は失敗でも、待つ間に届いた通知で停止が完了していた。失敗にせず、停止の成功として1回だけ読み上げる。
+          hideShownPane(model.state?.termId);
+          announce(`${agent.name}を停止しました`);
+        } else {
+          const text = action === 'stop' ? TEXT.stopFailed : TEXT.resumeFailed;
+          view.failures.set(id, text);
+          view.pendingResume.delete(id);
+          announce(text);
+        }
       } finally {
         document.removeEventListener('pointerdown', markMoved, true);
         document.removeEventListener('focusin', markMoved, true);
@@ -492,8 +504,14 @@
       const previous = view.states.get(state.id) || null;
       if (state.deleted === true) view.states.delete(state.id);
       else view.states.set(state.id, state);
-      // 状態が変わったら前の失敗表示は消す。
-      if (previous?.status !== state.status) view.failures.delete(state.id);
+      // 状態が変わったら前の失敗表示は消す。停止に失敗したあと、周期の確認で停止が完了した（状態の値は前後とも stopped のまま、ペインだけ無くなる）ときも消す。
+      const stopCompleted = state.deleted !== true && !isStopCompleted(previous) && isStopCompleted(state);
+      if (previous?.status !== state.status || stopCompleted) {
+        const stopFailureShown = view.failures.get(state.id) === TEXT.stopFailed;
+        view.failures.delete(state.id);
+        const agent = view.definitions.find(item => item.id === state.id);
+        if (stopCompleted && stopFailureShown && agent) announce(`${agent.name}を停止しました`);
+      }
       onAgentState({ id: state.id, previous, next: state.deleted === true ? null : state });
       settleResumeAnnouncements();
     }
@@ -578,5 +596,5 @@
     };
   }
 
-  return { STATUS, TEXT, statusKey, confirmKey, isRestoring, isOperationBlocked, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
+  return { STATUS, TEXT, isStopCompleted, statusKey, confirmKey, isRestoring, isOperationBlocked, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
 });

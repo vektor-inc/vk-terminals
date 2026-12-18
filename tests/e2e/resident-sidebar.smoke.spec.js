@@ -287,7 +287,7 @@ test('表示中の常駐エージェントを改名すると、ペインの見�
 // 実際のサイドバーとは別に、応答を自分で返せる通信を渡した常駐サイドバーを画面へ作る（再開・停止の応答待ちを再現する）。
 async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 'Fake', role: '' }] }) {
   await win.evaluate(({ state, pane, agents }) => {
-    const calls = { announced: [], confirmations: [], resolve: {}, status: state, agents };
+    const calls = { announced: [], confirmations: [], resolve: {}, reject: {}, status: state, agents };
     const root = document.createElement('div');
     root.id = 'fake-sidebar-root';
     const outside = document.createElement('input');
@@ -302,7 +302,7 @@ async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 
           if (channel === 'resident-agents:read') return calls.readFails ? Promise.reject(new Error('read failed')) : Promise.resolve(calls.readError ? { agents: [], error: calls.readError } : { agents: calls.agents });
           if (channel === 'resident-agents:availability') return Promise.resolve({ supported: true, reason: null });
           if (channel === 'resident-agents:states') return calls.statesFail ? Promise.reject(new Error('states failed')) : Promise.resolve(calls.states || [calls.status]);
-          return new Promise(resolve => { calls.resolve[channel] = value => resolve(value); });
+          return new Promise((resolve, reject) => { calls.resolve[channel] = value => resolve(value); calls.reject[channel] = value => reject(value); });
         },
       },
       getPane: termId => (calls.paneReady && termId === 't9' ? pane : null),
@@ -460,6 +460,48 @@ test('停止の応答に対象の行が無ければ、読み上げもカード�
     await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'running', termId: 't9' }]));
     await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('停止できませんでした'))).toBe(true);
     await expect(win.locator('#fake-sidebar-root .resident-card')).toContainText('停止できませんでした');
+  } finally { await closeApp(running); }
+});
+
+// @title 停止に失敗したあと、停止が完了した通知が届くと、失敗の表示を消して一度だけ「停止しました」と読み上げる
+// @check 停止の失敗のあと、状態の値が停止中のまま、ペインだけが無くなった通知が届くと、カードの「停止できませんでした」が消え、「停止しました」が1回だけ読み上げられる。
+test('停止に失敗したあと、停止の完了の通知（停止中のまま、ペインが無くなる）が届くと、失敗の表示を消して一度だけ読み上げる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9' }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }); });
+    await win.locator('#fake-sidebar-root .resident-card-toggle').click();
+    // 応答を待つ間に、停止中の印が付いてペインは残った状態の通知が届き、そのあと停止の応答が失敗で返る。
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'stopped', termId: 't9' }));
+    await win.evaluate(() => window.__fake.calls.reject['resident-agents:stop'](new Error('stop failed')));
+    await expect(win.locator('#fake-sidebar-root .resident-card')).toContainText('停止できませんでした');
+    // 周期の確認が停止をやり直して完了した。状態の値は前後とも stopped で、termId だけが空になる。
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'stopped', termId: null }));
+    await expect(win.locator('#fake-sidebar-root .resident-card')).not.toContainText('停止できませんでした');
+    await win.evaluate(() => window.__fake.mount.announce('MARK-STOP'));
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-STOP'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.sentences().filter(text => text === 'Fakeを停止しました').length)).toBe(1);
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の応答が失敗でも、待つ間に停止が完了していたら、失敗にせず一度だけ読み上げる
+// @check 停止の応答が失敗で返っても、その前に停止の完了の通知が届いていたら、「停止できませんでした」は出ず、「停止しました」が1回だけ読み上げられる。
+test('停止の応答が失敗でも、待つ間に停止が完了していたら、失敗の表示も読み上げも出さず、「停止しました」を一度だけ読み上げる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9' }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }); });
+    await win.locator('#fake-sidebar-root .resident-card-toggle').click();
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'stopped', termId: null }));
+    await win.evaluate(() => window.__fake.calls.reject['resident-agents:stop'](new Error('stop failed')));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await win.evaluate(() => window.__fake.mount.announce('MARK-DONE'));
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-DONE'))).toBe(true);
+    await expect(win.locator('#fake-sidebar-root .resident-card')).not.toContainText('停止できませんでした');
+    expect(await win.evaluate(() => window.__fake.sentences().filter(text => text === 'Fakeを停止しました').length)).toBe(1);
+    expect(await win.evaluate(() => window.__fake.sentences().includes('停止できませんでした'))).toBe(false);
   } finally { await closeApp(running); }
 });
 

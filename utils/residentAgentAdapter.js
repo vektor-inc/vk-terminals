@@ -153,6 +153,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       }
     } finally { settleCreatedPane(termId); } // 作成の途中の保護の印は、所有者になったとき・作成に失敗したときに外す。
     let cliStopped = false; // 既存の AI を終了したか。終了のあとに起動へ至らなかった失敗には、residentCliStopped の印を付ける。
+    let switched = false; // 既存のペインの持ち主（所有・ペインのトークン・ランタイムの記録）を新しい起動票へ切り替えたか。
     try {
       // 後始末まで失敗しても、新規ペインの所有権を調停側に残す。
       if (!previousOwner) onPane(termId);
@@ -161,12 +162,17 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       const paths = [executable, path.join(__dirname, 'residentAgentRunner.js'), file].map(value => quoteShellPath(value, kind));
       if (paths.some(value => !value)) throw new Error('Unsupported resident launch shell');
       const prefix = kind === 'powershell' ? '$env:ELECTRON_RUN_AS_NODE="1"; & ' : 'ELECTRON_RUN_AS_NODE=1 ';
+      // 起動し直しの順序: (1) 起動票の候補を書く（持ち主には触れない） (2) 旧 CLI へ最初の終了シグナルを送る直前に、本体が改訂・画面を確かめる
+      // (3) 旧 CLI の終了のあと、起動コマンドを書く前に、持ち主を新しい起動票へ切り替える（afterStop） (4) 起動に成功しなければ、持ち主をすべて元へ戻す（下の catch）。
       const restarted = await restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {
         atomicWrite(file, JSON.stringify({ ...config, backgroundWorkSettingsPath: options.backgroundWorkSettingsPath }));
+      }, canRestart, () => {
+        cliStopped = true;
+        switched = true;
         if (p?.isTmuxPane) p.setResidentToken(token);
         owners.set(termId, { token, file, id: agent.id });
         onPane(termId);
-      }, canRestart, () => { cliStopped = true; });
+      });
       if (restarted === 'deferred') { removeQuietly(file); return { cancelled: true }; }
       if (!restarted) throw new Error('Resident launch cancelled');
       if (previousOwner) {
@@ -174,9 +180,19 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       }
       return { termId, conversationId: conversationId || sessionId, cwd };
     } catch (error) {
-      // 所有権の移行前なら旧ペインに触れず、次の調停で同じ場所を使う。
       if (!previousOwner && owners.get(termId)?.token === token) {
+        // 新しいペイン: 終了して片付ける。
         await stopOwnedPane({ termId, token }); error.residentPaneReleased = true;
+      } else if (previousOwner) {
+        // 既存のペイン: 持ち主を切り替えたあとなら元へ戻し、旧起動票は残したまま、候補の起動票を消す（アプリを終了しても、旧起動票から元の会話を引き継ぐ）。
+        // 切り替える前の失敗は、旧ペインに触れず、次の調停で同じ場所を使う。
+        if (switched) {
+          owners.set(termId, previousOwner);
+          try { const p = getPty(termId); if (p?.isTmuxPane) p.setResidentToken(previousOwner.token); }
+          catch (restoreError) { console.warn('Resident token could not be restored:', restoreError.message); }
+          if (error && typeof error === 'object') error.residentOwnershipRestored = true;
+          removeQuietly(file, file + '.result', file + '.log');
+        }
       }
       if (cliStopped && error && typeof error === 'object') error.residentCliStopped = true;
       throw error;

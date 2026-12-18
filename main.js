@@ -190,6 +190,7 @@ const {
   createAgentGenerationStore,
   validateRestartAgentRequest,
   stopAgentChildren,
+  STOP_GUARDED,
 } = require('./utils/restartAgent');
 const { resolveInstanceId, buildHealthResponse } = require('./utils/instanceId');
 // 組み込み用の入口（embedded.js）から渡される起動オプションと、その解決（issue #455）。
@@ -451,6 +452,8 @@ const CODEX_EARLY_EXIT_WINDOW_MS = 5000;
 const RESUME_EARLY_EXIT_WINDOW_MS = 5000;
 // restartAgentInTerminal の戻り値の 1 つ。AI は停止したが、再開する会話の引き継ぎに失敗して起動しなかった。
 const RESTART_HANDOVER_FAILED = 'handover-failed';
+// restartAgentInTerminal の戻り値の 1 つ。終了の直前の確認（lifecycleLaunch.beforeStop）が偽だったため、何も終了せずにやめた。beforeStop を渡す呼び出しだけが受け取る。
+const RESTART_GUARDED = 'guarded';
 const silentWriteRefresher = createSilentWriteRefresher({
   guard: conditionalTerminalInput,
   getGeneration: (termId) => agentGenerations.get(termId),
@@ -3860,12 +3863,23 @@ function startResidents() {
       const { slot, release } = claimPaneRestartSlot(termId);
       let staged;
       let launched = false;
+      let guarded = false; // 終了の直前の確認で止めた理由: false=改訂が変わった（取り消し）、'deferred'=画面が変わっただけ（入力枠が空いたら起動し直す）
       try {
         staged = stagePaneBackgroundWork(termId, agentGenerations.get(termId) + 1, engine, {}, ptyShellExecutables.get(termId));
-        configure(staged.options);
-        conditionalTerminalInput.markChanged(termId);
+        configure(staged.options); // 起動票の候補を書くだけ。持ち主の切り替えは、旧 CLI の終了のあと（afterStop）。
         const result = await restartAgentInTerminal(p, { termId, engine }, { residentCommand: command },
-          createPaneAgentLaunch(termId, p, { isCurrent, afterStop: () => { afterStop?.(); return true; } }), null);
+          createPaneAgentLaunch(termId, p, {
+            isCurrent,
+            // 旧 CLI へ最初の終了シグナルを送る直前に、改訂と画面の識別値を同期で確かめる。通ったときだけ識別値を更新する（先に更新すると比較が必ず外れる）。
+            beforeStop: () => {
+              if (!isCurrent()) { guarded = false; return false; }
+              if (!canRestart()) { guarded = 'deferred'; return false; }
+              conditionalTerminalInput.markChanged(termId);
+              return true;
+            },
+            afterStop: () => { afterStop?.(); return true; },
+          }), null);
+        if (result === RESTART_GUARDED) return guarded;
         if (result === true) {
           launched = true; staged.commit(); bindHolderBackgroundWork(termId, p, agentGenerations.get(termId));
           if (win && !win.isDestroyed()) win.webContents.send('terminal:engine-changed', termId, engine);
@@ -4061,6 +4075,8 @@ function createPaneAgentLaunch(termId, ptyProcess, hooks = {}) {
     },
     prepareWrite: (launch, command) => agentLifecycles.prepare(termId, launch.generation, launch.launchToken, ptyProcess.pid, command, ptyShellExecutables.get(termId)),
     afterStop: () => hooks.afterStop ? hooks.afterStop() : true,
+    // 任意。あると restartAgentInTerminal は、旧 CLI へ最初の終了シグナルを送る直前に呼ぶ（偽なら何も終了せずにやめる）。
+    ...(hooks.beforeStop ? { beforeStop: hooks.beforeStop } : {}),
     activate: launch => agentLifecycles.activate(termId, launch.generation, launch.launchToken),
     isCurrent: launch => (!hooks.isCurrent || hooks.isCurrent()) && agentLifecycles.isCurrent(termId, launch.generation, launch.launchToken),
   };
@@ -4075,7 +4091,16 @@ function claimPaneRestartSlot(termId) {
 async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecycleLaunch, changeDirectoryCommand) {
   // stop 用 snapshot の取得中にも、作成時の遅延 launch は進み得る。公開 generation は
   // 停止成功まで進めず、内部 token だけを最初の await より前に同期更新して旧 write を止める。
-  lifecycleLaunch.cancelPending();
+  // 終了の直前の確認（beforeStop）を渡された呼び出しは、確認が通るまで動いている AI の生死の管理（agentLifecycles）に触れない
+  // （止めてやめた場合に、動いている AI の追跡を壊さないため）。通った時点で同じ cancelPending を行う。渡さない呼び出し（HTTP）は従来どおり最初に行う。
+  let guardPassed = false;
+  const guard = lifecycleLaunch.beforeStop ? () => {
+    if (!lifecycleLaunch.beforeStop()) return false;
+    guardPassed = true;
+    lifecycleLaunch.cancelPending();
+    return true;
+  } : null;
+  if (!guard) lifecycleLaunch.cancelPending();
   const shellReady = shellStartupReadiness.get(ptyProcess);
   if (shellReady) {
     await shellReady;
@@ -4085,8 +4110,12 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
     platform: process.platform,
     listProcesses: listProcessesForRestart,
     killProcess: (pid, signal) => process.kill(pid, signal),
+    ...(guard ? { beforeFirstSignal: guard } : {}),
   });
+  if (stopped === STOP_GUARDED) return RESTART_GUARDED;
   if (!stopped) return false;
+  // 終了の対象が居なかった（確認が呼ばれていない）場合も、起動コマンドを書く前に必ず確認する。
+  if (guard && !guardPassed && !guard()) return RESTART_GUARDED;
 
   // 会話の引き継ぎに失敗したら起動コマンドを書かない（新しい会話では起動しない）。AI は停止済みで、世代も進めない。
   if (!lifecycleLaunch.afterStop()) return RESTART_HANDOVER_FAILED;

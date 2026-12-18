@@ -269,7 +269,7 @@ test('常駐のペインへのトークンの設定は、設定とメモリの�
   const pane = { isTmuxPane: true, windowId: '@5', residentToken: null, setResidentToken(token) { sets.push(token); this.residentToken = token; } };
   const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [['5', pane]], getPty: () => pane,
     createPane: async () => ({ termId: '5' }), getStartupDir: () => directory, shell: () => '/bin/zsh', executable: process.execPath,
-    restart: async (termId, engine, command, isCurrent, configure) => { configure({ backgroundWorkSettingsPath: '/tmp/x' }); return true; },
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => { configure({ backgroundWorkSettingsPath: '/tmp/x' }); assert.deepEqual(sets, []); afterStop(); return true; }, // 持ち主の切り替えは、旧 CLI の終了のあと（afterStop）
     restoreLifecycle: async () => {}, send() {}, stopPane: async () => {} });
   const result = await adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex', model: '' }, agents: [],
     conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {}, canRestart: () => true });

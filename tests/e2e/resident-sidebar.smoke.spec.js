@@ -2696,3 +2696,88 @@ test('編集画面を閉じたとき、サイドバーが閉じていて戻し�
     await expect.poll(() => win.evaluate(() => !!document.activeElement && document.activeElement !== document.body && !document.activeElement.closest('#sidebar'))).toBe(true);
   } finally { await closeApp(running); }
 });
+
+// terminal:input の送信を記録する（打った文字がどの端末へ届いたかを確かめる）。
+const recordTerminalInput = win => win.evaluate(() => {
+  window.__inputs = [];
+  const original = window.VKIpc.send.bind(window.VKIpc);
+  window.VKIpc.send = (channel, ...args) => { if (channel === 'terminal:input') window.__inputs.push({ termId: args[0], data: args[1] }); return original(channel, ...args); };
+});
+const inputsFor = (win, termId) => win.evaluate(termId => window.__inputs.filter(i => String(i.termId) === String(termId)).map(i => i.data).join(''), termId);
+
+// @title 入力中に常駐が通常ペインへ戻っても、同じペインに入力が届く
+// @check 表示中の常駐ペインで入力しているときに定義の削除の通知が届いても、フォーカスは同じペインに残り、続けて打った文字がそのペインへ届く（サイドバーが開いていても閉じていても）。
+for (const sidebarIsOpen of [true, false]) {
+  test(`入力中の常駐が通常ペインに戻っても、同じペインへフォーカスが残り、続けて打った文字が届く（サイドバー${sidebarIsOpen ? '開' : '閉'}）`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')]);
+    const { win } = running;
+    try {
+      await waitResidentsRunning(running, 1);
+      await card(win, 'a1').locator('.resident-card-main').click();
+      await expect(win.locator('.pane')).toHaveCount(1);
+      await waitShownPaneFocused(win);
+      const termId = await residentTermId(win);
+      if (!sidebarIsOpen) {
+        await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+        await expect.poll(() => sidebarInert(win)).toBe(true);
+        await win.waitForTimeout(800);
+      }
+      await win.locator('.pane .xterm-helper-textarea').focus();
+      await recordTerminalInput(win);
+      await sendDeletionNotices(running, 'a1', termId);
+      await expect(win.locator('.pane')).toHaveCount(2);
+      const isSamePane = () => win.evaluate(termId => {
+        const pane = document.activeElement?.closest('.pane');
+        return !!pane && !!document.activeElement.closest('.xterm') && String(terminals[pane.dataset.id]?.termId) === String(termId);
+      }, termId);
+      await expect.poll(isSamePane).toBe(true);
+      await win.waitForTimeout(500); // 描画の最後の requestAnimationFrame のあとも動かない
+      expect(await isSamePane()).toBe(true);
+      await win.keyboard.type('zq');
+      await expect.poll(() => inputsFor(win, termId)).toContain('zq');
+    } finally { await closeApp(running); }
+  });
+}
+
+// @title 「しまう」ボタンにいたまま常駐が通常ペインへ戻っても、body に残らない
+// @check 「しまう」ボタンにフォーカスがあるときに定義の削除の通知が届くと、フォーカスは body ではなく、カードの本体ボタンかグリッドのペインにある。
+test('「しまう」ボタンにフォーカスがあるまま常駐が通常ペインに戻っても、フォーカスは body に残らない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    const termId = await residentTermId(win);
+    await win.locator('.pane .btn-resident-hide').focus();
+    await sendDeletionNotices(running, 'a1', termId);
+    await expect(win.locator('.pane')).toHaveCount(2);
+    await win.waitForTimeout(500);
+    expect(await win.evaluate(() => !!document.activeElement && document.activeElement !== document.body)).toBe(true);
+  } finally { await closeApp(running); }
+});
+
+// @title ブラウザの広く表示へ入るとき、途中でカードや別のペインへフォーカスが移らない
+// @check 表示中の常駐の「しまう」ボタンにフォーカスがあるまま広く表示へ入っても、その間にカードの本体ボタンやグリッドのペインへフォーカスが移らない。
+test('常駐の表示中にブラウザの広く表示へ入るとき、途中でカードや別のペインへフォーカスが移らない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await openBrowser(win);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    await win.locator('.pane .btn-resident-hide').focus();
+    await win.evaluate(() => {
+      window.__focusins = [];
+      document.addEventListener('focusin', e => {
+        const el = e.target;
+        window.__focusins.push(el.closest?.('.resident-card-main') ? 'card' : el.closest?.('.pane') ? 'pane' : 'other');
+      }, true);
+      enterInternalBrowserWide();
+    });
+    await expect(win.locator('#root')).toHaveClass(/\binternal-browser-wide\b/);
+    await win.waitForTimeout(500);
+    expect(await win.evaluate(() => window.__focusins.filter(kind => kind !== 'other'))).toEqual([]);
+  } finally { await closeApp(running); }
+});

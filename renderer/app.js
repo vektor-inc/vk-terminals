@@ -511,7 +511,7 @@ function enterInternalBrowserWide() {
   if (internalBrowserWide || !internalBrowserOpen || !tree) return;
   residentHandoff.noteDisplayChoice();
   // 常駐の表示中は、先に常駐をしまって元の並びへ戻してから入る。
-  if (paneFocusMode?.resident) hideResidentPane({ focus: 'none' });
+  if (paneFocusMode?.resident) hideResidentPane({ focus: 'caller' });
   // ペインの広く表示が使われていれば、先に解除して格納前の並びへ戻す。
   // togglePaneFocusMode はペインへフォーカスを移すため、描画と移動を伴わない形で解除する。
   // 戻したペインは末尾に付くため、単独表示を始めたときの並びに組み直してから記録する。
@@ -5684,7 +5684,7 @@ function unstashPane(paneId, { renderNow = true } = {}) {
   }
   // 常駐の表示中にペインをグリッドへ出したら、表示をしまって格納したペインを全部戻す。
   if (paneFocusMode?.resident) {
-    hideResidentPane({ focus: 'none', focusPaneId: paneId });
+    hideResidentPane({ focus: 'caller', focusPaneId: paneId });
     if (!Array.isArray(tree.stashOrder) || !tree.stashOrder.includes(paneId)) return;
   }
   tree.stashOrder = Array.isArray(tree.stashOrder) ? tree.stashOrder : [];
@@ -5872,7 +5872,9 @@ function terminalPaneIdOfFocus() {
 }
 
 // 常駐の表示をしまい、開始時に格納した通常ペインを元の並び・列幅で戻す。
-// focus は 'auto'（サイドバーが開いていればカードの本体ボタン、閉じていればグリッドのペイン）・'none'。
+// focus は 'auto'（サイドバーが開いていればカードの本体ボタン、閉じていればグリッドのペイン）・
+// 'none'（描画で外れたフォーカスだけ戻し、戻せず失われたときは行き先へ移す）・
+// 'caller'（フォーカスの行き先は呼び出し元が決めるため、ここでは行き先へ移さない）。
 function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   flushPendingLayoutUpdate();
   const view = paneFocusMode;
@@ -5882,7 +5884,7 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   const agentId = residentSidebar?.agentIdForTermId(shownTermId) || null;
   const restoreIds = ResidentPaneView.panesToRestore(view.stashedIds, tree.stashOrder || [], terminals);
   // 再描画で #root の子が差し替わりフォーカスが外れるため、直前にフォーカスしていた要素を覚えておく（しまう操作のあと戻す）。
-  const focusedBefore = focus === 'none' ? captureRenderFocus() : null;
+  const focusedBefore = focus !== 'auto' ? captureRenderFocus() : null;
   paneFocusMode = null;
   tree.order = tree.order.filter(id => id !== view.selectedId);
   for (const id of restoreIds) unstashPane(id, { renderNow: false });
@@ -5894,7 +5896,7 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   // 再描画でフォーカスを失っただけなら戻す（残った要素はそのまま、作り直した要素は同じ ID・種別の新しい要素へ）。ペインごと消えた要素には戻さない。
   restoreRenderFocus(focusedBefore);
   // しまった常駐ペインの中の要素（「しまう」ボタンなど）にフォーカスがあり、要素が消えて失われたときだけ、上と同じ順で行き先へ移す（別の場所にあったフォーカスは動かさない）。
-  if (focusedBefore && isFocusLost()) focusAfterResidentHidden(agentId);
+  if (focus === 'none' && focusedBefore && isFocusLost()) focusAfterResidentHidden(agentId);
   // フォーカスがグリッドのペインのターミナルの入力欄に残った（格納項目から DOM を再利用して戻った）ときは、
   // アプリの「フォーカス中のペイン」と枠も同じペインに揃える（打った文字が入るペインと枠を食い違わせない）。
   if (!focusPaneId) {
@@ -5979,7 +5981,15 @@ function demoteResidentPanes(termIds) {
   // 表示中のペインへ入力していたときは、通常ペインになった同じペインへ入力の場所を戻す（しまう流れで一度置き場へ移るため）。
   const typingPaneId = targets.find(id => terminalPaneIdOfFocus() === id) || null;
   const focusedBefore = typingPaneId ? null : captureRenderFocus();
-  for (const id of targets) if (isResidentShown(id)) hideResidentPane({ focus: 'none' });
+  // 行き先はこの関数で決める（入力していたペインへ戻す、または失われたときだけ行き先へ移す）。しまう側では動かさない。
+  let hiddenAgentId = null;
+  let hidden = false;
+  for (const id of targets) {
+    if (!isResidentShown(id)) continue;
+    hidden = true;
+    hiddenAgentId = residentSidebar?.agentIdForTermId(terminals[id]?.termId) || null;
+    hideResidentPane({ focus: 'caller' });
+  }
   for (const id of targets) {
     const t = terminals[id];
     if (!t?.resident) continue;
@@ -5989,6 +5999,8 @@ function demoteResidentPanes(termIds) {
   }
   render();
   restoreRenderFocus(focusedBefore);
+  // 入力していなかった場合（「しまう」ボタンにいたなど）で body に残ったときだけ、しまったあとの行き先へ移す。
+  if (hidden && !typingPaneId && isFocusLost()) focusAfterResidentHidden(hiddenAgentId);
   showGenericToast('定義を削除した常駐エージェントのペインが残っています。通常のペインとして残しました。不要なら閉じてください。'); // 複数でも1回
   requestAnimationFrame(() => {
     fitAll();

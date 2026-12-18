@@ -20,16 +20,39 @@ function holderToken(holder, pane) {
   try { return holder.command(['show-option', '-wqv', '-t', pane.windowId, '@vk_resident_token']).trim(); }
   catch { return null; }
 }
-function isResidentPane(directory, id, pane, holder) {
-  return createResidentFiles(directory).list().some(record => record.termId === String(id) && record.ownerToken
-    && holderToken(holder, pane) === record.ownerToken);
+/**
+ * 保持役のトークンと、検証済みの起動票を突き合わせる（定義 ID ごと）。アダプターの復元と、main の復元直後の仮の保護で共用する。
+ * 起動票が無ければ null、開けない・安全でない起動票は例外。保存されたペイン番号には依存しない。
+ */
+function matchLaunch(directory, recordId, token) {
+  if (!isValidConversationId(token)) return null;
+  const file = launchFile(directory, recordId, token);
+  let config;
+  try { config = readPrivateJson(file); } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  return config.id === recordId && config.token === token ? { token, file, config } : null;
+}
+/** 保持役のペインが、定義 ID のどれかの現在の起動票と一致するか。照合できなければ null（例外は照合できない扱い）。 */
+function matchResidentPane(directory, holder, pane, recordIds) {
+  const token = holderToken(holder, pane);
+  if (!isValidConversationId(token)) return null;
+  for (const recordId of recordIds) {
+    try {
+      const matched = matchLaunch(directory, recordId, token);
+      if (matched) return { id: recordId, ...matched };
+    } catch { /* 照合できないペインは常駐扱いにしない */ }
+  }
+  return null;
 }
 /**
- * 復元したペインへ付ける常駐の印。所有権を照合できたペインだけに付ける。
- * 保存済みのペインも、レイアウトに未記録の生存ペインも同じ照合を通す。照合は復元前の termId で行う（番号を付け直す前）。
+ * 復元したペインへ付ける常駐の印。現在のトークンと検証済みの起動票を照合できたペインだけに付ける。
+ * 保存済みのペインも、レイアウトに未記録の生存ペインも同じ照合を通す。保存されたペイン番号・記録の番号には依存しない。
+ * recordIds は照合する定義 ID（記録と定義の両方）。
  */
-function residentPaneMarks(directory, termId, pane, holder) {
-  return isResidentPane(directory, termId, pane, holder) ? { lock: { close: false }, resident: true } : {};
+function residentPaneMarks(directory, pane, holder, recordIds = createResidentFiles(directory).list().map(record => record.id)) {
+  return matchResidentPane(directory, holder, pane, recordIds) ? { lock: { close: false }, resident: true } : {};
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
@@ -42,14 +65,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const candidates = [];
     for (const [id, pane] of listPtys()) {
       const token = holderToken(holder(), pane);
-      if (!isValidConversationId(token)) continue;
-      const file = launchFile(dataDirectory, record.id, token);
-      let config;
-      try { config = readPrivateJson(file); } catch (error) {
-        if (error.code === 'ENOENT') continue;
-        throw error;
-      }
-      if (config.id === record.id && config.token === token) candidates.push({ id, token, file, config });
+      const matched = matchLaunch(dataDirectory, record.id, token);
+      if (matched) candidates.push({ id, ...matched });
     }
     if (candidates.length > 1 && record.removing) {
       for (const c of candidates) { owners.set(String(c.id), { token: c.token, file: c.file, id: record.id }); await stop({ termId: String(c.id), token: c.token }); }
@@ -227,4 +244,4 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     notify(state) { if (state.termId) protectPane(state.termId); send('resident-agents:changed', state); },
   };
 }
-module.exports = { createResidentAdapter, isResidentPane, residentPaneMarks };
+module.exports = { createResidentAdapter, matchResidentPane, residentPaneMarks };

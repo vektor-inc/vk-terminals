@@ -25,9 +25,9 @@ test('動作中でも CLI の生存が未確認のあいだは、ペインが待
   assert.equal(statusKey({ status: 'error', liveConfirmed: false }, { displayStatus: 'idle' }), 'error');
 });
 
-test('停止の確認に使う状態は、生存の印によらずペインの実際の状態（処理中・裏作業・入力待ち）で決める', () => {
+test('停止の確認の文は、生存の印によらずペインの実際の状態（処理中・裏作業・入力待ち）で選ぶ', () => {
   const pane = (displayStatus, backgroundWorkRunning = false) => ({ displayStatus, backgroundWorkRunning });
-  // 復元した直後など、印が無くても処理中・入力待ちは確認の対象。
+  // 復元した直後など、印が無くても処理中・入力待ちの文が選ばれる。
   assert.equal(confirmKey({ status: 'running' }, pane('running')), 'busy');
   assert.equal(confirmKey({ status: 'running' }, pane('idle', true)), 'busy');
   assert.equal(confirmKey({ status: 'running' }, pane('waiting')), 'waiting');
@@ -61,9 +61,9 @@ test('2行目は役割の1行抜粋・停止中と起動中の案内・異常の
   assert.deepEqual(subtitle('error', '実装', long), { kind: 'error', text: long });
 });
 
-test('停止の確認は処理中・裏作業あり・入力待ちのときだけ出す', () => {
-  assert.equal(stopConfirmation('和田', 'idle', false), null);
-  assert.equal(stopConfirmation('和田', 'starting', false), null);
+test('停止の確認はいつも出し、処理中・裏作業あり・入力待ちでは影響も添える', () => {
+  const plain = '「和田」を停止しますか？会話は残り、「再開」で続きから始められます。';
+  for (const key of ['idle', 'starting', 'stopped', 'error']) assert.equal(stopConfirmation('和田', key, false), plain);
   assert.equal(stopConfirmation('和田', 'busy', false),
     '「和田」は処理中です。停止すると、実行中の応答が中断されます。会話は残り、「再開」で続きから始められます。停止しますか？');
   assert.match(stopConfirmation('和田', 'busy', true), /^「和田」は処理中です。裏で作業が動いています。停止すると/);
@@ -105,7 +105,7 @@ test('Windows・--no-claude / --plain・セットアップ用の起動では常�
   assert.deepEqual(residentAvailability({ platform: 'darwin', plain: false, setupShell: true }), { supported: false, reason: 'setup-shell' });
 });
 
-test('復元が済んでいない常駐と、状態がまだ届いていない定義は、起動中として扱い、停止の確認の対象にしない', () => {
+test('復元が済んでいない常駐と、状態がまだ届いていない定義は、起動中として扱う', () => {
   const pane = { displayStatus: 'running', backgroundWorkRunning: true };
   assert.equal(isRestoring(null), true);
   assert.equal(isRestoring({ status: 'starting', restoring: true }), true);
@@ -116,7 +116,7 @@ test('復元が済んでいない常駐と、状態がまだ届いていない�
     assert.equal(statusKey({ status, restoring: true, liveConfirmed: true }, pane), 'starting');
   }
   assert.equal(statusKey(null, pane), 'starting');
-  // 復元が済んだら実際のペインの状態で決まる（印が無くても処理中は確認の対象）。
+  // 復元が済んだら実際のペインの状態で文が選ばれる（印が無くても処理中の文）。
   assert.equal(confirmKey({ status: 'running', restoring: false }, pane), 'busy');
   assert.equal(confirmKey({ status: 'running', restoring: true }, pane), 'starting');
 });

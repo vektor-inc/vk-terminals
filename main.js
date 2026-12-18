@@ -2999,6 +2999,8 @@ ipcMain.handle('terminal:restore', async (event) => {
     return { panes: [], order: [], stashOrder: [], missing, holderWarning: error.code === 'HOLDER_VERIFICATION_FAILED' ? EMBEDDED_OPTIONS?.paneHolderWarning : null };
   }
   const live = new Map(tmuxHolder.listPanes().map(pane => [pane.paneId, pane]));
+  // 復元直後の仮の保護は、保持役の現在のトークンと検証済みの起動票の照合で決める（保存されたペイン番号には依存しない）。
+  const residentIds = residentCandidateIds();
   const panes = [];
   let holderWarning = false;
   const rejectedPaneIds = new Set();
@@ -3016,7 +3018,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.generation });
     nextId = Math.max(nextId, Number(id) + 1);
     const normalized = normalizeHolderPane({ ...saved, hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
-    const marks = require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, identity.termId, pane, tmuxHolder);
+    const marks = require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, pane, tmuxHolder, residentIds);
     if (marks.resident) residentProtection.mark(id, pane);
     panes.push({ ...normalized, ...marks, id, cwd: normalized.cwd || os.homedir() });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
@@ -3042,7 +3044,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     usedPaneIds.add(paneId);
     const normalized = normalizeHolderPane({ termId: id, paneId, cwd: os.homedir(), hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
     // 番号を付け直す前の termId で所有権を照合する。確認できたペインは常駐として通常グリッドに出さない。
-    const marks = require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, identity.termId, pane, tmuxHolder);
+    const marks = require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, pane, tmuxHolder, residentIds);
     if (marks.resident) residentProtection.mark(id, pane); // 番号を付け直した場合は、現在の番号（id）を覚える。
     panes.push({ ...normalized, ...marks, id });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
@@ -3769,6 +3771,13 @@ const residentProtection = require('./utils/residentProtection').createResidentP
   isLive: (id, pane) => ptys.get(id) === pane,
 });
 function isProtectedResidentPane(termId) { return residentProtection.isProtected(termId); }
+// 起動票と照合する定義 ID。運用記録と定義の両方（アダプターの復元が調べる対象と同じ範囲）。読み取りに失敗した側は含めない。
+function residentCandidateIds() {
+  const ids = new Set();
+  try { for (const record of require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR).list()) ids.add(record.id); } catch (error) { console.warn(`${LOG_PREFIX} resident records unreadable:`, error.message); }
+  try { for (const agent of residentAgents.read().agents || []) ids.add(agent.id); } catch (error) { console.warn(`${LOG_PREFIX} resident definitions unreadable:`, error.message); }
+  return [...ids];
+}
 function startResidents() {
   if (process.platform === 'win32' || globalPlainMode || SETUP_SHELL || residentRuntime) {
     residentAdapter?.protect();
@@ -5486,6 +5495,12 @@ function startHttpApi() {
             res.end(JSON.stringify({ error: `terminal ${request.termId} not found` }));
             return;
           }
+          // 常駐ペインはこの再起動 API の対象にしない（常駐ペインの保護の判定を揃える）。
+          if (isProtectedResidentPane(request.termId)) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'resident pane is protected' }));
+            return;
+          }
           const generationBeforeReachabilityCheck = agentGenerations.get(request.termId);
           if (request.expectedGeneration !== generationBeforeReachabilityCheck) {
             res.writeHead(409, { 'Content-Type': 'application/json' });
@@ -5573,6 +5588,12 @@ function startHttpApi() {
             if (!ptyProcess) {
               res.writeHead(404, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ error: `terminal ${request.termId} not found` }));
+              return;
+            }
+            // 直列化の待ちの間に常駐ペインになっていないかも確かめる（常駐ペインの保護の判定を揃える）。
+            if (isProtectedResidentPane(request.termId)) {
+              res.writeHead(409, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'resident pane is protected' }));
               return;
             }
             const currentGeneration = agentGenerations.get(request.termId);

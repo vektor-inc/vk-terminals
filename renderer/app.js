@@ -5824,10 +5824,12 @@ function restoreRenderFocus(saved) {
   if (target && isFocusableNow(target)) target.focus({ preventScroll: true });
 }
 
-// フォーカスが、グリッドのペインのターミナル（xterm の入力欄）の中にあるとき、そのペインの ID。無ければ null。
+// フォーカスが、ペインのターミナル（xterm の入力欄）の中にあるとき、そのペインの ID。無ければ null。
+// グリッドのペインに加え、サイドバーの格納一覧に開いたターミナルも含む（DOM を再利用して同じ入力欄が移る）。
 function terminalPaneIdOfFocus() {
   const active = document.activeElement;
-  const pane = active && active !== document.body ? active.closest?.('.pane') : null;
+  if (!active || active === document.body) return null;
+  const pane = active.closest?.('.pane, .stash-item');
   return pane?.dataset.id && pane.querySelector('.term-container')?.contains(active) ? pane.dataset.id : null;
 }
 
@@ -5902,8 +5904,16 @@ const residentRecoveryTyping = new Map();
 // 入力中だった格納ペインのターミナルは、再格納しても開いたままにする。
 function showRecoveredResidentPane(paneId, typingInTerminal) {
   const before = typingInTerminal ? null : captureRenderFocus();
-  showResidentPane(paneId, { focus: false, preserveSidebar: true, keepXtermOpenFor: typingInTerminal ? null : terminalPaneIdOfFocus() });
-  if (!typingInTerminal) { restoreRenderFocus(before); return; }
+  const keepOpenFor = typingInTerminal ? null : terminalPaneIdOfFocus();
+  showResidentPane(paneId, { focus: false, preserveSidebar: true, keepXtermOpenFor: keepOpenFor });
+  if (!typingInTerminal) {
+    restoreRenderFocus(before);
+    // 入力欄へフォーカスが実際に戻ったときだけ、アプリの「フォーカス中のペイン」と枠も同じペインに揃える
+    // （表示の切り替えで常駐ペインへ移った選択のままだと、打つ先と新しいペインの引き継ぎ元が食い違う）。
+    // focusPane は選択・枠・入力欄のフォーカスだけを変え、格納の解除や表示の切り替え・操作の記録は起こさない。
+    if (keepOpenFor && terminalPaneIdOfFocus() === keepOpenFor) focusPane(keepOpenFor);
+    return;
+  }
   const generation = residentHandoff.generation();
   requestAnimationFrame(() => {
     if (generation === residentHandoff.generation() && isResidentShown(paneId)) focusPane(paneId);

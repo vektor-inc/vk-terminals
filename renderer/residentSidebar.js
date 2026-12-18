@@ -68,8 +68,8 @@
     return !state || state.restoring === true;
   }
 
-  // 停止の確認を出すかどうかを決める状態。確認は実際のペインの状態（処理中・裏作業・入力待ち）で決め、
-  // 生存確認の印が無いだけで確認なしに止めない（アプリの起動し直しで復元した直後など）。
+  // 停止の確認の文を選ぶための状態。確認は常に出し、文だけを実際のペインの状態（処理中・裏作業・入力待ち）で選ぶ。
+  // 生存確認の印が無いだけで処理中を見落とさない（アプリの起動し直しで復元した直後など）。
   function confirmKey(state, pane) {
     if (state?.status === 'running' && state.restoring !== true && pane) return paneKey(pane);
     return statusKey(state, pane);
@@ -90,7 +90,7 @@
     return { kind: text ? 'role' : 'none', text };
   }
 
-  // 停止を押したとき、確認が要る状態だけ確認文を返す。要らなければ null。
+  // 停止を押したときの確認文。停止はいつも確認する（待機中・起動中などは短い確認、処理中・入力待ちは影響も添える）。
   function stopConfirmation(name, key, backgroundWorkRunning) {
     if (key === 'busy') {
       const background = backgroundWorkRunning ? '裏で作業が動いています。' : '';
@@ -99,7 +99,7 @@
     if (key === 'waiting') {
       return `「${name}」は入力待ちです。停止すると、待っている質問に答えられなくなります。会話は残り、「再開」で続きから始められます。停止しますか？`;
     }
-    return null;
+    return `「${name}」を停止しますか？会話は残り、「再開」で続きから始められます。`;
   }
 
   // 停止・再開のどちらを出すか。停止は起動中・動作中、再開は停止中・異常のとき。
@@ -419,18 +419,16 @@
       let action = toggleAction(model.key);
       if (action === 'stop') {
         const message = stopConfirmation(agent.name, confirmKey(model.state, model.pane), model.pane?.backgroundWorkRunning === true);
-        if (message) {
-          if (!(await confirmStop(message))) return;
-          // 確認を開いている間に、状態が変わる・カードが作り直される・別の操作が始まることがある。確認後に今の状態を見直す。
-          // 停止済み・異常になっていたら、押した操作はもう意味がない（再開に読み替えない）。復元待ちに戻っていたら受け付けない。
-          const latest = view.cards.get(id);
-          if (!latest || view.operations.has(id) || !view.definitions.some(item => item.id === id)) return;
-          entry = latest;
-          model = modelOf(agent);
-          if (model.restoring) return;
-          action = toggleAction(model.key);
-          if (action !== 'stop') return;
-        }
+        if (!(await confirmStop(message))) return;
+        // 確認を開いている間に、状態が変わる・カードが作り直される・別の操作が始まることがある。確認後に今の状態を見直す。
+        // 停止済み・異常になっていたら、押した操作はもう意味がない（再開に読み替えない）。復元待ちに戻っていたら受け付けない。
+        const latest = view.cards.get(id);
+        if (!latest || view.operations.has(id) || !view.definitions.some(item => item.id === id)) return;
+        entry = latest;
+        model = modelOf(agent);
+        if (model.restoring) return;
+        action = toggleAction(model.key);
+        if (action !== 'stop') return;
       }
       view.operations.set(id, action);
       view.failures.delete(id);

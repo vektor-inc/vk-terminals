@@ -256,7 +256,8 @@ function createBrowserTab(id, host) {
       // メニューのアクセラレータより先に届くこの段階で止めるため、組み込み元のメニューに ⌘ + W があっても閉じない。
       contents.on('before-input-event', (event, input) => {
         // ページへの利用者の入力は画面側の pointerdown / keydown に届かないため、操作があったことだけを知らせる（キーの中身は送らない）。
-        if (input.type === 'keyDown' && !input.isAutoRepeat) host.notifyUserInput(tab);
+        // 押しっぱなしの繰り返しも利用者の操作（繰り返しの間も表示の切り替えを止める）。通知は中身の無い1通で、検索・閉じるの isAutoRepeat の扱いは変えない。
+        if (input.type === 'keyDown') host.notifyUserInput(tab);
         const shortcut = findShortcut(input, process.platform);
         if (shortcut && (shortcut === 'open' || pageFind.isActive())) {
           event.preventDefault();

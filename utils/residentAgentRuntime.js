@@ -79,7 +79,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.reason });
     entry.runningSince = null;
     entry.token = null;
-    publish(entry);
+    publishSafe(entry); // ペインはもう片付けた。保存の失敗で呼び出し元の操作を失敗にせず、保存は次の機会にやり直す。
   }
   function failed(entry, reason) {
     const failures = Math.min(MAX_FAILURES, entry.record.failures + 1);
@@ -341,16 +341,29 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (entry.restorePending) return Promise.reject(new Error('resident agent is restoring'));
     if (entry.corrupt) return Promise.reject(new Error(entry.corrupt));
     if (!stopped && !entry.record.stopped && entry.record.status !== 'error' && entry.record.failures < MAX_FAILURES && entry.record.termId) return enqueue(() => {});
+    // 複製した候補に適用し、保存に成功してから entry へ反映する。保存に失敗したら、記録・改訂番号・遷移用の値を何も変えない
+    // （失敗を返した要求が、あとの周期の確認で実行されない）。
+    const candidate = { record: { ...entry.record }, needsRestart: entry.needsRestart, liveConfirmed: entry.liveConfirmed };
+    if (!stopped) retry(candidate);
+    candidate.record.stopped = stopped;
+    if (!entry.corrupt) {
+      try { files.save(candidate.record); } catch (error) {
+        console.error('Resident state could not be saved:', error.message);
+        return Promise.reject(error);
+      }
+    }
     entry.revision++;
-    if (!stopped) retry(entry);
-    entry.record.stopped = stopped;
-    publish(entry); // 停止要求はプロセス終了待ちより前に永続化する。
+    Object.assign(entry.record, candidate.record);
+    entry.needsRestart = candidate.needsRestart;
+    entry.liveConfirmed = candidate.liveConfirmed;
+    entry.published = JSON.stringify(entry.record); // 停止要求はプロセス終了待ちより前に永続化した。通知の失敗は保存の結果と分ける。
+    publishSafe(entry);
     return enqueue(async () => {
       await recoverOwnership(entry);
       if (stopped) {
         await release(entry);
         transition(entry, { status: 'stopped', needsRestart: false });
-        publish(entry);
+        publishSafe(entry);
       } else await settle(entry);
     });
   }

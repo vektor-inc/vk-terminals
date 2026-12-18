@@ -21,6 +21,14 @@ async function waitResidentsRunning(running, count) {
   await expect.poll(async () => (await states(running.win)).filter(state => state.status === 'running' && state.termId).length, { timeout: 40000 }).toBe(count);
 }
 
+// カードの「停止」を押し、確認ダイアログ（いつも出る）で「停止する」を選ぶ。
+async function confirmStopOnCard(win, cardLocator, expectedText = null) {
+  await cardLocator.locator('.resident-card-toggle').click();
+  const dialog = win.getByRole('alertdialog');
+  if (expectedText) await expect(dialog).toContainText(expectedText);
+  await dialog.getByRole('button', { name: '停止する' }).click();
+}
+
 const post = (running, endpoint, body) => fetch(`http://127.0.0.1:${running.port}/api/${endpoint}`, {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 });
@@ -230,10 +238,9 @@ test('表示中のペインを停止すると元の並びへ戻り、編集後�
     const alpha = card(win, 'a1');
     await alpha.locator('.resident-card-main').click();
     await expect(win.locator('.pane')).toHaveCount(1);
-    // 表示した直後は画面の描き直しで一瞬「処理中」になるため、待機中になってから停止する（確認なしで止まる）。
+    // 表示した直後は画面の描き直しで一瞬「処理中」になるため、待機中になってから停止する（待機中でも確認が出る）。
     await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
-    await alpha.locator('.resident-card-toggle').click();
-    await expect(win.getByRole('alertdialog')).toHaveCount(0);
+    await confirmStopOnCard(win, alpha, '「Alpha」を停止しますか？会話は残り、「再開」で続きから始められます。');
     await expect(alpha.locator('.resident-card-badge')).toHaveText('停止中');
     await expect(win.locator('.pane')).toHaveCount(before.length);
     expect(await win.evaluate(() => tree.order.slice())).toEqual(before);
@@ -300,7 +307,7 @@ async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 
       },
       getPane: termId => (calls.paneReady && termId === 't9' ? pane : null),
       getShownPaneId: () => null, showPane: () => {}, focusPane: () => {}, hideShownPane: () => {},
-      confirmStop: message => { calls.confirmations.push(message); return calls.confirmGate ? calls.confirmGate.then(() => true) : Promise.resolve(true); }, openEditor: () => {},
+      confirmStop: message => { calls.confirmations.push(message); return calls.confirmGate ? calls.confirmGate.then(() => true) : Promise.resolve(calls.confirmResult !== false); }, openEditor: () => {},
       createHeader: (section, { body }) => ({ header: document.createElement('div') }),
       backgroundReason: '',
     });
@@ -447,7 +454,7 @@ test('表示中の常駐の停止を待つ間に別のサイドバーボタン�
       window.__gate = new Promise(resolve => { window.__openGate = resolve; });
       window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
     });
-    await alpha.locator('.resident-card-toggle').click();
+    await confirmStopOnCard(win, alpha);
     await win.locator('#sidebar-settings button').first().focus();
     await win.evaluate(() => window.__openGate());
     await expect(alpha.locator('.resident-card-badge')).toHaveText('停止中');
@@ -471,7 +478,7 @@ test('表示中の常駐の停止を待つ間に空白をクリックしたら�
       window.__gate = new Promise(resolve => { window.__openGate = resolve; });
       window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
     });
-    await alpha.locator('.resident-card-toggle').click();
+    await confirmStopOnCard(win, alpha);
     // フォーカスできない余白をクリックして、フォーカスを外す。
     const box = await win.locator('#resident-agents-body').boundingBox();
     await win.mouse.click(box.x + box.width - 1, box.y + box.height - 1);
@@ -929,7 +936,7 @@ test('表示中の常駐の停止を待つ間に格納済みペインのボタ�
       window.__gate = new Promise(resolve => { window.__openGate = resolve; });
       window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
     });
-    await alpha.locator('.resident-card-toggle').click();
+    await confirmStopOnCard(win, alpha);
     const button = win.locator(`.stash-item[data-id="${stashed}"] .btn-stash-toggle`);
     await button.focus();
     await win.evaluate(() => window.__openGate());
@@ -1094,7 +1101,7 @@ test('表示中の常駐の停止を待つ間に格納済みペインのタス�
       window.__gate = new Promise(resolve => { window.__openGate = resolve; });
       window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
     });
-    await alpha.locator('.resident-card-toggle').click();
+    await confirmStopOnCard(win, alpha);
     const link = win.locator(`.stash-item[data-id="${stashed}"] .pane-task-title-link`);
     await link.focus();
     await win.evaluate(() => window.__openGate());
@@ -1128,7 +1135,7 @@ test('表示中の常駐の停止を待つ間に「下へ移動」へ移り、�
       window.__gate = new Promise(resolve => { window.__openGate = resolve; });
       window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
     });
-    await alpha.locator('.resident-card-toggle').click();
+    await confirmStopOnCard(win, alpha);
     await down.focus();
     await win.evaluate(() => window.__openGate());
     await expect(alpha.locator('.resident-card-badge')).toHaveText('停止中');
@@ -1201,7 +1208,7 @@ test('停止の応答待ちに一時格納されたペインの入力欄へ移�
       window.__gate = new Promise(resolve => { window.__openGate = resolve; });
       window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
     });
-    await alpha.locator('.resident-card-toggle').click();
+    await confirmStopOnCard(win, alpha);
     // 一時格納された a のターミナルを開き、入力欄（xterm の textarea）へ移る。
     const item = win.locator(`.stash-item[data-id="${ids.a}"]`);
     await item.locator('.btn-stash-toggle').click();
@@ -1337,6 +1344,44 @@ test('表示中の常駐が終了して復旧しても、一時格納した通�
     await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.stash-item')?.dataset.id)).toBe(ids.a);
     await win.keyboard.insertText('echo AUTO-RECOVER-OK');
     await expect(win.locator(`.stash-item[data-id="${ids.a}"] .xterm`)).toContainText('echo AUTO-RECOVER-OK');
+    // フォーカス中のペインと枠も、入力欄のあるペインに揃い、新しいペインはそのエンジンを引き継ぐ。
+    expect(await win.evaluate(() => focusedPaneId)).toBe(ids.a);
+    expect(await win.evaluate(() => Array.from(document.querySelectorAll('.stash-item.focused, .pane.focused')).map(el => el.dataset.id))).toEqual([ids.a]);
+    expect(await win.evaluate(() => ({ resident: paneFocusMode?.resident === true, selected: paneFocusMode?.selectedId }))).toMatchObject({ resident: true });
+    expect(await win.evaluate(id => { terminals[id].engine = 'codex'; return withInheritedEngine({}, focusedPaneId).engine; }, ids.a)).toBe('codex');
+  } finally { await closeApp(running); }
+});
+
+// @title 終了・復旧で、一時格納でない格納ペインの入力欄のフォーカスと枠を保つ
+// @check あらかじめ格納してあった通常ペインの入力欄で入力していて常駐が終了・復旧しても、フォーカス中のペインと枠はその入力欄のペインのまま。
+test('表示中の常駐が終了して復旧しても、あらかじめ格納してあったペインの入力欄のフォーカスと枠はそのペインのまま', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const ids = await win.evaluate(async () => {
+      const a = (await addPane(null, { noClaude: true })).paneId;
+      const b = (await addPane(null, { noClaude: true })).paneId;
+      stashPane(a);
+      focusPane(b);
+      return { a, b };
+    });
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const item = win.locator(`.stash-item[data-id="${ids.a}"]`);
+    await item.locator('.btn-stash-toggle').click();
+    await item.locator('.term-container textarea').click({ force: true });
+    await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.stash-item')?.dataset.id)).toBe(ids.a);
+    const old = await killShownResident(win);
+    // しまう処理のあとも、復旧のあとも、入力欄・選択・枠は a のまま。
+    await expect.poll(() => win.evaluate(() => focusedPaneId)).toBe(ids.a);
+    await waitRecovered(win, 'a1', old);
+    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(1);
+    await expect.poll(() => win.evaluate(() => focusedPaneId)).toBe(ids.a);
+    await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.stash-item')?.dataset.id)).toBe(ids.a);
+    expect(await win.evaluate(() => Array.from(document.querySelectorAll('.stash-item.focused, .pane.focused')).map(el => el.dataset.id))).toEqual([ids.a]);
+    await win.keyboard.insertText('echo STASHED-OK');
+    await expect(win.locator(`.stash-item[data-id="${ids.a}"] .xterm`)).toContainText('echo STASHED-OK');
   } finally { await closeApp(running); }
 });
 
@@ -1397,5 +1442,22 @@ test('表示中の常駐が終了して復旧しても、手動で開いた左�
     const width = await win.evaluate(() => window.innerWidth);
     expect(box.x).toBeGreaterThanOrEqual(0);
     expect(box.x + box.width).toBeLessThanOrEqual(width);
+  } finally { await closeApp(running); }
+});
+
+// @title 待機中・起動中でも停止の確認が出る
+// @check カードの「停止」は、待機中のペインでもいつも確認を出し、キャンセルすれば停止の要求を出さない。
+test('待機中のペインでも停止の確認が出て、キャンセルすると停止の要求を出さない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.calls.confirmResult = false; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true }); });
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('待機中');
+    await fakeToggle(win).click();
+    await expect.poll(() => win.evaluate(() => window.__fake.calls.confirmations.length)).toBe(1);
+    expect(await win.evaluate(() => window.__fake.calls.confirmations[0])).toBe('「Fake」を停止しますか？会話は残り、「再開」で続きから始められます。');
+    await settleTurn(win);
+    expect(await win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(false);
   } finally { await closeApp(running); }
 });

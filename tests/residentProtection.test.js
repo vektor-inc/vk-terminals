@@ -120,3 +120,48 @@ test('復元直後の保護は、ペインの終了・所有権が無いと分�
   context.residentProtection.settle(); // 復元が済み、所有権が無いと分かった
   assert.equal((await lock({ termId: '9', lock: null })).status, 200);
 });
+
+// 通常ペイン用の再起動 API は、常駐ペインを対象にしない（常駐ペインの保護の判定を揃える）。
+function restartEndpoint({ protectedNow, onGate = () => {} }) {
+  const block = braceBlock(source, "if (req.method === 'POST' && url.pathname === '/api/restart-agent')");
+  const calls = { policy: 0, slot: 0 };
+  const request = { ok: true, termId: '7', engine: 'claude', expectedGeneration: 1 };
+  const context = {
+    isForbiddenOrigin: () => false,
+    readJsonBody: (req, res, limit, callback) => { context.pending = callback(JSON.stringify(request)); },
+    validateRestartAgentRequest: () => ({ ...request }), isValidEngine: () => true, isValidModelForEngine: () => true,
+    validateCodexLaunchOptions: () => true, validateClaudeSettingsPresetForEngine: () => true, isValidConversationId: () => true,
+    isExistingDirectory: async () => true, ptys: new Map([['7', {}]]), agentGenerations: new Map([['7', 1]]),
+    isProtectedResidentPane: () => protectedNow.value,
+    resolveCodexLaunchOptions: () => { calls.policy++; return { ok: true }; },
+    locateResumeConversation: async () => ({ ok: true }),
+    githubReachabilityCheck: () => {},
+    runGitHubReachabilityGate: async (_policy, { proceed }) => { onGate(); return proceed(); },
+    ptyShutdownGate: { isPaneCreationBlocked: () => false }, win: { isDestroyed: () => false },
+    restartAgentOperations: new Map(), RESTART_AGENT_QUEUE_TIMEOUT_MS: 1000,
+    claimPaneRestartSlot: () => { calls.slot++; return { slot: {}, release() {} }; },
+    Date, Promise, setTimeout, clearTimeout, console: { error() {}, warn() {} }, LOG_PREFIX: 'test',
+  };
+  const run = vm.runInNewContext(`(function (req, res, url) { ${block} })`, context);
+  return async () => {
+    const res = { status: null, headersSent: false, writeHead(status) { this.status = status; }, end() {} };
+    run({ method: 'POST' }, res, { pathname: '/api/restart-agent' });
+    await context.pending;
+    return { status: res.status, calls };
+  };
+}
+
+test('常駐ペインの保護の判定を揃える: 通常ペイン用の再起動 API は、対象の取得直後と直列化の待ちのあとの両方で、常駐ペインを409で拒否する', async () => {
+  const atStart = { value: true };
+  const first = await restartEndpoint({ protectedNow: atStart })();
+  assert.equal(first.status, 409);
+  assert.equal(first.calls.policy, 0); // 外部通信・準備の前に断る
+  // 待ちの間に常駐ペインになった場合（到達確認のあと）も、起動の準備へ進まず断る。
+  const later = { value: false };
+  const second = await restartEndpoint({ protectedNow: later, onGate: () => { later.value = true; } })();
+  assert.equal(second.status, 409);
+  assert.equal(second.calls.slot, 0);
+  // 常駐ペインでなければ従来どおり進む（409 にならない）。
+  const normal = await restartEndpoint({ protectedNow: { value: false } })();
+  assert.notEqual(normal.status, 409);
+});

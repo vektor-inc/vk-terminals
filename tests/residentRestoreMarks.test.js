@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
-const { createResidentFiles } = require('../utils/residentAgentFiles');
+const { createResidentFiles, agentKey } = require('../utils/residentAgentFiles');
 const { createResidentProtection } = require('../utils/residentProtection');
 const { chooseUntrackedPaneIdentity, resolveHolderPaneAgent, missingSavedPaneCount } = require('../utils/paneHolderRestorePlan');
 
@@ -17,8 +17,13 @@ async function restore(t, { saved, live, records, tokens }) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-restore-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const files = createResidentFiles(dataDir);
+  fs.mkdirSync(path.join(dataDir, 'resident-agents'), { recursive: true });
   for (const record of records) {
     files.save({ version: 1, engine: 'claude', stopped: false, status: 'running', conversationId: null, failures: 0, error: '', definitionHash: 'h', ...record });
+    // 保持役のトークンと照合する検証済みの起動票。記録の番号・トークンとは独立に、現在のトークンごとに置く。
+    for (const token of record.launchTokens ?? [record.ownerToken]) {
+      fs.writeFileSync(path.join(dataDir, 'resident-agents', `${agentKey(record.id)}-${token}.launch`), JSON.stringify({ id: record.id, token, engine: 'claude' }), { mode: 0o600 });
+    }
   }
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const start = source.indexOf("ipcMain.handle('terminal:restore', async (event) => {");
@@ -30,7 +35,7 @@ async function restore(t, { saved, live, records, tokens }) {
   // 復元直後も閉鎖の保護を適用する判定。アダプターへの登録は、この時点ではまだ無い。
   const residentProtection = createResidentProtection({ isOwned: () => false, isLive: (id, pane) => ptys.get(id) === pane });
   const context = {
-    residentProtection,
+    residentProtection, residentCandidateIds: () => records.map(record => record.id),
     ipcMain: { handle: (_name, callback) => { handler = callback; } },
     reattachLivePanes: false, restoreAttempted: false, PANE_HOLDER: 'tmux', SETUP_SHELL: null, tmuxUnavailable: false,
     tmuxHolder: null, path, os, process: { env: { SHELL: '/bin/sh' } }, DATA_DIR: dataDir, HOLDER_TMUX: 'tmux', LOG_PREFIX: 'test',
@@ -100,4 +105,30 @@ test('未記録の生存ペインの番号を付け直す場合も、付け直�
   // 保護するのは main が割り当てた現在の番号。付け直す前の番号（別のペインが使っている）は保護しない。
   assert.equal(residentProtection.isProtected(renumbered.termId), true);
   assert.equal(residentProtection.isProtected('7'), false);
+});
+
+test('記録の番号とトークンが古くても、保持役の現在のトークンと起動票が一致するペインは、現在の番号で仮の保護と常駐の印が付く', async t => {
+  // 番号の付け直しが記録に反映される前に中断した次の起動: 記録の termId・ownerToken は古く、現在のペイン（番号 9）のトークンは起動票と一致する。
+  const { result, residentProtection } = await restore(t, {
+    saved: [{ termId: '9', paneId: 'pane-9', tmuxPaneId: '%9', cwd: '/tmp' }],
+    live: [identity('9', 9)],
+    records: [{ id: 'one', termId: '3', ownerToken: OTHER, launchTokens: [TOKEN] }],
+    tokens: { '@9': TOKEN },
+  });
+  const pane = result.panes.find(entry => entry.termId === '9');
+  assert.equal(pane.resident, true);
+  assert.deepEqual(pane.lock, { close: false });
+  assert.equal(residentProtection.isProtected('9'), true);
+  assert.equal(residentProtection.isProtected('3'), false);
+});
+
+test('起動票と照合できないペインは、番号やトークンが記録と一致していても常駐扱いにしない', async t => {
+  const { result, residentProtection } = await restore(t, {
+    saved: [{ termId: '4', paneId: 'pane-4', tmuxPaneId: '%4', cwd: '/tmp' }, { termId: '5', paneId: 'pane-5', tmuxPaneId: '%5', cwd: '/tmp' }],
+    live: [identity('4', 4), identity('5', 5)],
+    // 記録は番号・トークンとも一致するが、起動票が無い（4）／起動票は別のトークンのもの（5）。
+    records: [{ id: 'one', termId: '4', ownerToken: TOKEN, launchTokens: [] }, { id: 'two', termId: '5', ownerToken: OTHER, launchTokens: ['33333333-3333-4333-8333-333333333333'] }],
+    tokens: { '@4': TOKEN, '@5': OTHER },
+  });
+  for (const pane of result.panes) { assert.equal(pane.resident, undefined); assert.equal(residentProtection.isProtected(pane.termId), false); }
 });

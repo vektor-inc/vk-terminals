@@ -272,15 +272,18 @@ test('ページで利用者が押した・タッチした・キーを打った�
   contents.emit('before-input-event', event, { type: 'keyDown', key: 'a', isAutoRepeat: false });
   assert.equal(notices().length, 1);
   assert.equal(notices()[0].payload, undefined);
-  // 押しっぱなしの繰り返し・キーを離す動き・マウスの移動・スクロールは、表示を選び直す操作ではない。
-  contents.emit('before-input-event', event, { type: 'keyDown', key: 'a', isAutoRepeat: true });
+  // キーを離す動き・マウスの移動・スクロールは、表示を選び直す操作ではない。
   contents.emit('before-input-event', event, { type: 'keyUp', key: 'a' });
   contents.emit('input-event', {}, { type: 'mouseMove' });
   contents.emit('input-event', {}, { type: 'mouseWheel' });
   assert.equal(notices().length, 1);
+  // 押しっぱなしの繰り返しも利用者の操作として知らせる（キーの中身は送らない）。
+  contents.emit('before-input-event', event, { type: 'keyDown', key: 'a', isAutoRepeat: true });
+  assert.equal(notices().length, 2);
+  assert.equal(notices()[1].payload, undefined);
   contents.emit('input-event', {}, { type: 'mouseDown' });
   contents.emit('input-event', {}, { type: 'touchStart' });
-  assert.equal(notices().length, 3);
+  assert.equal(notices().length, 4);
 });
 
 test('閉じる保護と外部からの入力待ちも、作り直したウィンドウへ戻す', () => {

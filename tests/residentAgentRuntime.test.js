@@ -750,3 +750,63 @@ test('復元が全て済んだときだけ onRestoreSettled を呼ぶ（復元�
   assert.equal(settled, 1); // 定義が壊れている間は呼ばない
   await f.runtime.close();
 });
+
+test('A23: 停止の保存に失敗したら何も変えず、周期の確認でも停止されない。次の停止は成功する', { timeout: 5000 }, async () => {
+  let failing = false;
+  const stored = new Map();
+  const f = fixture({ files: { read: id => stored.has(id) ? { ...stored.get(id) } : null,
+    save: value => { if (failing) throw new Error('ENOSPC'); stored.set(value.id, { ...value }); }, remove: id => stored.delete(id) } });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  const before = JSON.stringify(f.runtime.states());
+  const savedBefore = JSON.stringify(stored.get('one'));
+  failing = true;
+  await assert.rejects(f.runtime.stop('one'), /ENOSPC/);
+  assert.equal(JSON.stringify(f.runtime.states()), before);
+  failing = false; // 空きが戻る
+  await f.runtime.tick();
+  assert.equal(JSON.stringify(stored.get('one')), savedBefore);
+  assert.equal(f.stops.length, 0);
+  assert.equal(f.runtime.states()[0].status, 'running');
+  await f.runtime.stop('one');
+  assert.equal(f.runtime.states()[0].status, 'stopped');
+  assert.equal(stored.get('one').stopped, true);
+  await f.runtime.close();
+});
+
+test('A23: 再開の保存に失敗したら何も変えず、周期の確認でも起動されない。次の再開は成功する', { timeout: 5000 }, async () => {
+  let failing = false;
+  const stored = new Map();
+  const f = fixture({ files: { read: id => stored.has(id) ? { ...stored.get(id) } : null,
+    save: value => { if (failing) throw new Error('ENOSPC'); stored.set(value.id, { ...value }); }, remove: id => stored.delete(id) } });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  await f.runtime.stop('one');
+  const before = JSON.stringify(f.runtime.states());
+  const launchesBefore = f.launches.length;
+  failing = true;
+  await assert.rejects(f.runtime.resume('one'), /ENOSPC/);
+  assert.equal(JSON.stringify(f.runtime.states()), before);
+  failing = false;
+  await f.runtime.tick();
+  assert.equal(f.launches.length, launchesBefore);
+  assert.equal(f.runtime.states()[0].status, 'stopped');
+  assert.equal(stored.get('one').stopped, true);
+  await f.runtime.resume('one');
+  assert.equal(f.runtime.states()[0].status, 'running');
+  assert.equal(stored.get('one').stopped, false);
+  await f.runtime.close();
+});
+
+test('A23: 停止の後段（ペインを片付けたあと）の保存の失敗は、停止の失敗として返さず、保存は次の機会にやり直す', { timeout: 5000 }, async () => {
+  let failing = false;
+  const stored = new Map();
+  const f = fixture({ files: { read: id => stored.has(id) ? { ...stored.get(id) } : null,
+    save: value => { if (failing && value.status === 'stopped') { failing = false; throw new Error('ENOSPC'); } stored.set(value.id, { ...value }); }, remove: id => stored.delete(id) } });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' });
+  failing = true;
+  await f.runtime.stop('one'); // ペインは実際に止まったので、成功として返す
+  assert.equal(f.runtime.states()[0].status, 'stopped');
+  assert.equal(f.stops.length, 1);
+  await f.runtime.tick(); // 保存をやり直す
+  assert.equal(stored.get('one').status, 'stopped');
+  await f.runtime.close();
+});

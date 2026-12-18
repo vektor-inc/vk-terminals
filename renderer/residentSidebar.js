@@ -331,11 +331,30 @@
       return { part: ['add', 'reload'].find(part => active.classList.contains(`resident-agents-${part}`)) };
     }
 
+    // 非同期の待ちの間に、利用者が別の場所へ移った（クリック・フォーカス移動）かを覚える。待ちのあとにフォーカスを戻すかの判断に使う。
+    // isInside は「移ったと数えない場所」（戻し先そのもの）か。アプリ自身が戻し先へ動かす分は、利用者が移ったことにしない。
+    function watchUserMove(isInside) {
+      let moved = false;
+      const mark = event => { if (!isInside(event.target)) moved = true; };
+      document.addEventListener('pointerdown', mark, true);
+      document.addEventListener('focusin', mark, true);
+      return {
+        moved: () => moved,
+        stop() {
+          document.removeEventListener('pointerdown', mark, true);
+          document.removeEventListener('focusin', mark, true);
+        },
+      };
+    }
+
+    // focusTarget の戻し先の要素（無ければ null）。
+    function targetElement(target) {
+      return target.id ? view.cards.get(target.id)?.[target.part] : body.querySelector(`.resident-agents-${target.part}`);
+    }
+
     function focusTarget(target) {
       if (!target) return;
-      const el = target.id
-        ? view.cards.get(target.id)?.[target.part]
-        : body.querySelector(`.resident-agents-${target.part}`);
+      const el = targetElement(target);
       const usable = el && !el.hidden && el.isConnected ? el : null;
       (usable || body.querySelector('button:not([hidden])') || section.querySelector('.sidebar-section-toggle'))?.focus();
     }
@@ -481,9 +500,9 @@
           if (model.operationBlocked) return;
           action = toggleAction(model.key);
           if (action !== 'stop') return;
-          // 最新の状態が処理中・入力待ちで、確認した内容（状態・裏作業の有無）と違うときだけ、最新の文で聞き直す。軽くなった場合（処理中から待機中など）と名前だけの変更では聞き直さない。
+          // 最新の状態が処理中・入力待ちで、状態（confirmKey）が変わったか、裏作業が新しく始まったときだけ、最新の文で聞き直す。軽くなった場合（処理中から待機中、裏作業が終わっただけなど）と名前だけの変更では聞き直さない。
           const now = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
-          if (!['busy', 'waiting'].includes(now.key) || (now.key === asked.key && now.background === asked.background)) break;
+          if (!['busy', 'waiting'].includes(now.key) || (now.key === asked.key && (asked.background || !now.background))) break;
           asked = now;
           message = TEXT.stopChanged + stopConfirmation(agent.name, now.key, now.background);
         }
@@ -497,12 +516,9 @@
       updateCard(entry, modelOf(agent));
       const hadFocus = document.activeElement === entry.toggle;
       // 応答を待つ間に、利用者が別の場所をクリックする・別の要素へフォーカスを移したかを覚える。
-      let movedAway = false;
       // 比べる先は、そのときのカードのボタン（待つ間にカードが作り直されても、古いボタンと比べない）。
       const currentToggle = () => view.cards.get(id)?.toggle || entry.toggle;
-      const markMoved = event => { if (event.type === 'pointerdown' ? !currentToggle().contains(event.target) : event.target !== currentToggle()) movedAway = true; };
-      document.addEventListener('pointerdown', markMoved, true);
-      document.addEventListener('focusin', markMoved, true);
+      const watch = watchUserMove(node => currentToggle().contains(node));
       try {
         const states = await ipc.invoke(`resident-agents:${action}`, id);
         applyStates(states);
@@ -538,8 +554,7 @@
           announce(text);
         }
       } finally {
-        document.removeEventListener('pointerdown', markMoved, true);
-        document.removeEventListener('focusin', markMoved, true);
+        watch.stop();
         view.operations.delete(id);
         const latest = view.cards.get(id);
         const named = latestAgent(id);
@@ -547,7 +562,7 @@
           updateCard(latest, modelOf(named));
           // 応答を待つ間に別の要素へ移っていたら、入力中のフォーカスを奪わない。ボタンの作り直しで行き先を失ったときだけ戻す。
           const active = document.activeElement;
-          if (hadFocus && !movedAway && (!active || active === document.body)) latest.toggle.focus();
+          if (hadFocus && !watch.moved() && (!active || active === document.body)) latest.toggle.focus();
         }
       }
     }
@@ -592,6 +607,16 @@
 
     // ---- 読み込み ----
     async function load({ focus = null } = {}) {
+      // 応答を待つ間に、利用者が別の場所へ移ったら、待ちのあとのフォーカスは奪わない（戻し先へ移る分は数えない）。
+      const watch = focus ? watchUserMove(node => !!targetElement(focus)?.contains(node)) : null;
+      try {
+        await loadAndRender(focus, watch);
+      } finally {
+        watch?.stop();
+      }
+    }
+
+    async function loadAndRender(focus, watch) {
       const token = ++view.loadToken;
       let read = null;
       let availability = { supported: true, reason: null };
@@ -618,7 +643,7 @@
       // 読み込みでは保留を消さない。関係のないカードの再開を待つ読み上げを失うため。状態に合わせて続行・読み上げ・終了する。
       settleResumeAnnouncements();
       render();
-      if (focus) focusTarget(focus);
+      if (focus && !watch.moved()) focusTarget(focus);
       // 最新の読み込みが定義を反映した直後に、画面側の名前の表示（ペインの見出しなど）を合わせる。
       onDefinitionsLoaded();
     }

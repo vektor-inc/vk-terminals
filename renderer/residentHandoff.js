@@ -38,7 +38,7 @@
 
   // 停止が完了した状態か。停止中で、ペインももう無い。renderer/residentSidebar.js の isStopCompleted と同じ条件
   // （読み込みの構成上、別ファイルの関数を共有できないため同じ条件を書き、両方の結果を揃えるテストを置いている）。
-  // 停止に失敗したあとに同じ定義を保存すると、status は stopped のまま元の termId が届く。その間はペインが残っているので、しまわない。
+  // ペイン番号（termId）が残っている間は停止の完了と扱わないので、しまわない。
   function isStopCompleted(state) {
     return !!state && state.status === 'stopped' && !state.termId;
   }

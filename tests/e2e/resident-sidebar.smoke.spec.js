@@ -2363,3 +2363,277 @@ test('左サイドバーを閉じている間は Tab / Shift+Tab でサイドバ
     await expectNoEntry();
   } finally { await closeApp(running); }
 });
+
+// ---- U23 / A101 / A102 / A103 / A104 / A105（第16回の差し戻し） ----
+// 実際の読み上げ領域へ入った文を、入った順に記録する（ほかのテストの偽サイドバーとは別の、アプリ本体の領域）。
+const watchLive = win => win.evaluate(() => {
+  window.__liveLog = [];
+  const live = document.getElementById('resident-agents-live');
+  new MutationObserver(() => { if (live.textContent) window.__liveLog.push(live.textContent); }).observe(live, { childList: true, characterData: true, subtree: true });
+});
+const liveSentences = win => win.evaluate(() => window.__liveLog.flatMap(text => text.split('。')).filter(Boolean));
+// 目印の文が領域へ入るまで待つ。それより前に入るはずの読み上げは、この時点までに入っている。
+const flushLive = async (win, mark) => {
+  await win.evaluate(mark => residentSidebar.announce(mark), mark);
+  await expect.poll(async () => (await liveSentences(win)).includes(mark), { timeout: 10000 }).toBe(true);
+};
+const statusSentences = async win => (await liveSentences(win)).filter(text => text.includes('になりました'));
+const sidebarInert = win => win.evaluate(() => document.getElementById('sidebar').inert);
+const setSidebar = async (win, open) => {
+  await win.evaluate(open => setSidebarOpen(open, { focusFirst: false }), open);
+  await expect.poll(() => sidebarInert(win)).toBe(!open);
+};
+
+// 格納した通常のペインを1つ作る（名前は Task-A）。
+async function stashOnePane(win) {
+  return win.evaluate(() => {
+    const id = tree.order[0];
+    terminals[id].apiTitle = 'Task-A';
+    stashPane(id);
+    return id;
+  });
+}
+
+// 入力待ちは、実際の通知口（POST /api/set-status の外部権威フラグ）で作る。画面側の値を直接書くと、ペインの実際の出力で上書きされるため。
+const setWaiting = async (running, id, waiting) => post(running, 'set-status', { termId: await running.win.evaluate(id => terminals[id].termId, id), waiting });
+const setNote = (win, id, note) => win.evaluate(([id, note]) => { terminals[id].apiPaneNote = note; updatePaneStatus(id); }, [id, note]);
+const waitPaneIdle = (win, id) => expect.poll(() => win.evaluate(id => terminals[id].displayStatus, id), { timeout: 20000 }).toBe('idle');
+
+// @title サイドバーが inert の間だけ、格納したペインの状態の変化を読み上げ領域で伝える
+// @check サイドバーを閉じている間、格納したペインが入力待ち・見守り中へ変わると、読み上げ領域に「Task-Aが入力待ちになりました」と1回ずつ入る。開いている間・開閉・格納の操作・idle への変化・同じ状態の再通知では入らない。
+test('サイドバーを閉じている間だけ、格納したペインの状態の変化を読み上げ領域へ1回伝える', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await watchLive(win);
+    const id = await stashOnePane(win);
+    await expect(win.locator(`.stash-item[data-id="${id}"]`)).toBeVisible();
+    await waitPaneIdle(win, id);
+    await setSidebar(win, false);
+    // 閉じている間: 入力待ちになる → 1回だけ。
+    await setWaiting(running, id, true);
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Task-Aが入力待ちになりました']);
+    await setWaiting(running, id, true); // 同じ状態の再通知
+    // 閉じている間: 格納の操作・開閉は読み上げない（状態は入力待ちのまま）。
+    await win.evaluate(id => { unstashPane(id); stashPane(id); }, id);
+    await setSidebar(win, true);
+    await setSidebar(win, false);
+    // 開いている間は、バッジの読み上げに任せて領域には入れない。
+    await setSidebar(win, true);
+    await setWaiting(running, id, false);
+    await setNote(win, id, 'done');
+    await expect(win.locator(`.stash-item[data-id="${id}"] .pane-status`)).toHaveText('完了');
+    await setSidebar(win, false);
+    // 閉じている間: idle へ戻る（表示文が空になる）のは、バッジが読み上げていなかった変化なので伝えない。そのあとの見守り中は伝える。
+    await setNote(win, id, null);
+    await setNote(win, id, 'watching');
+    await flushLive(win, 'MARK-U23');
+    expect(await statusSentences(win)).toEqual(['Task-Aが入力待ちになりました', 'Task-Aが見守り中になりました']);
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐の一覧が無い起動（--plain）でも、格納したペインの状態の変化が伝わる
+// @check --plain で起動し、サイドバーを閉じて格納したペインが入力待ちになると、読み上げ領域へ「Task-Aが入力待ちになりました」が入る。
+test('--plain の起動でも、サイドバーを閉じている間の格納ペインの入力待ちが読み上げ領域へ入る', async () => {
+  const path = require('node:path');
+  const { _electron } = require('@playwright/test');
+  let running;
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-sidebar-plain-live-', launchAi: false, env: { SHELL: '/bin/zsh' }, config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome, confirmClose: 'never' }) });
+    await running.app.close(); running.closed = true;
+    running.port = await getFreePort();
+    running.app = await _electron.launch({ args: ['.', '--plain'], cwd: path.resolve(__dirname, '../..'), env: {
+      ...process.env, HOME: running.tmpHome, USERPROFILE: running.tmpHome, VK_TERMINALS_E2E: '1',
+      VK_TERMINALS_API_PORT: String(running.port), VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1', SHELL: '/bin/zsh',
+    } });
+    running.closed = false;
+    running.win = await running.app.firstWindow();
+    await running.win.waitForSelector('#sidebar', { state: 'attached' });
+    const { win } = running;
+    await expect.poll(() => win.evaluate(() => typeof tree !== 'undefined' && !!tree?.order?.length)).toBe(true);
+    // 常駐の一覧は出ない（定義が無い・使えない起動）。
+    expect(await win.evaluate(() => document.querySelectorAll('#resident-agents .resident-card').length)).toBe(0);
+    await watchLive(win);
+    const id = await stashOnePane(win);
+    await waitPaneIdle(win, id);
+    await setSidebar(win, false);
+    await setWaiting(running, id, true);
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Task-Aが入力待ちになりました']);
+  } finally { if (running) await closeApp(running); }
+});
+
+// @title 常駐のペインの状態は、カードの読み上げだけで、格納一覧の読み上げと重ならない
+// @check サイドバーを閉じて常駐が入力待ちになると、読み上げ領域には「Alphaが入力待ちになりました」の1文だけが入る（格納一覧の文は入らない）。
+test('常駐のペインの入力待ちは、サイドバーを閉じていてもカードの読み上げ1回だけ', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await watchLive(win);
+    expect(await win.evaluate(() => document.querySelectorAll('.stash-item').length)).toBe(0); // 常駐は格納一覧に出ない
+    await setSidebar(win, false);
+    const termId = (await states(win)).find(state => state.id === 'a1').termId;
+    await post(running, 'set-status', { termId, waiting: true });
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Alphaが入力待ちになりました']);
+    await flushLive(win, 'MARK-U23-R');
+    expect(await statusSentences(win)).toEqual(['Alphaが入力待ちになりました']);
+  } finally { await closeApp(running); }
+});
+
+// @title サイドバーを Esc で閉じたとき、フォーカスは1回だけ動き、常駐のペインに残る
+// @check 常駐のペインを表示中にカードへフォーカスして Esc を押すと、レイアウトの反映が終わったあとも、フォーカスは常駐のペインにあり、打った文字がペインへ届く。常駐の表示が無いときは、メニューボタンへ移る。
+test('Esc でサイドバーを閉じても、常駐の表示中はペインにフォーカスが残り、無いときはメニューボタンへ移る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    // 表示が無いとき: メニューボタン。
+    await card(win, 'a1').locator('.resident-card-main').focus();
+    await win.keyboard.press('Escape');
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(800); // 開閉の遷移の完了と、そのあとのフォーカス移動を待つ
+    await expect(win.locator('#menu-btn')).toBeFocused();
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(false);
+    // 表示中: ペイン。
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await waitShownPaneFocused(win);
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(false);
+    await card(win, 'a1').locator('.resident-card-main').focus();
+    await win.keyboard.press('Escape');
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(800);
+    await waitShownPaneFocused(win);
+    expect(await win.evaluate(() => document.activeElement === document.getElementById('menu-btn'))).toBe(false);
+    await win.keyboard.insertText('draft');
+    await expect(win.locator('.pane .xterm')).toContainText('❯ draft');
+  } finally { await closeApp(running); }
+});
+
+// @title 通常のペインが無いとき、「しまう」のあとフォーカスはメニューボタンへ移る
+// @check 通常のペインが無く、サイドバーを閉じて常駐を表示中に「しまう」を押すと、フォーカスは body ではなくメニューボタンにある。
+test('通常のペインが無いとき、サイドバーを閉じて「しまう」を押すと、フォーカスはメニューボタンへ移る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await win.evaluate(() => { for (const id of [...tree.order]) if (!terminals[id]?.resident) closePane(id, { force: true, skipConfirm: true }); });
+    await expect.poll(() => win.evaluate(() => tree.order.filter(id => !terminals[id]?.resident).length + tree.stashOrder.filter(id => !terminals[id]?.resident).length)).toBe(0);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(800);
+    await win.locator('.pane .btn-resident-hide').click();
+    await expect.poll(() => win.evaluate(() => !!paneFocusMode?.resident)).toBe(false);
+    await expect(win.locator('#menu-btn')).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 「しまう」の描画を待つ間に別の場所へ移っても、フォーカスを奪わない
+// @check 「しまう」の直後（描画の前）に別のボタンへ移ると、描画のあとのフォーカス移動は行われず、移った先に残る。
+test('「しまう」の描画を待つ間に別の場所へ移ったら、描画のあとにカードへ戻さない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    await win.evaluate(() => {
+      hideResidentPane({ focus: 'auto' });
+      document.querySelector('#sidebar-settings button').focus(); // 描画（requestAnimationFrame）の前に、利用者が移った
+    });
+    await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(win.locator('#sidebar-settings button').first()).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 編集画面を閉じたあと、読み込みを待つ間に別の場所へ移ったら、フォーカスを奪わない
+// @check 編集画面を閉じて、定義の読み込みの応答を止めている間に別のボタンへ移ると、応答が届いても移った先のまま。移らなければ編集ボタンへ戻る。
+test('編集画面を閉じたあと、読み込みを待つ間に別の場所へ移っても、読み込みのあとにフォーカスを奪われない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const holdRead = () => win.evaluate(() => {
+      const original = window.__originalInvoke || (window.__originalInvoke = window.VKIpc.invoke.bind(window.VKIpc));
+      window.__readGate = new Promise(resolve => { window.__openRead = resolve; });
+      window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:read') await window.__readGate; return original(channel, ...args); };
+    });
+    const releaseRead = () => win.evaluate(() => { window.VKIpc.invoke = window.__originalInvoke; window.__openRead(); });
+    // 移らない: 編集ボタンへ戻る。
+    await card(win, 'a1').locator('.resident-card-edit').click();
+    await expect(win.locator('.resident-modal')).toBeVisible();
+    await holdRead();
+    await win.locator('.resident-close').click();
+    await expect(win.locator('.resident-modal')).toHaveCount(0);
+    await releaseRead();
+    await expect(card(win, 'a1').locator('.resident-card-edit')).toBeFocused();
+    // 移る: 移った先のまま。
+    await card(win, 'a1').locator('.resident-card-edit').click();
+    await expect(win.locator('.resident-modal')).toBeVisible();
+    await holdRead();
+    await win.locator('.resident-close').click();
+    await expect(win.locator('.resident-modal')).toHaveCount(0);
+    await win.locator('#sidebar-settings button').first().focus();
+    await releaseRead();
+    await win.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)));
+    await expect(win.locator('#sidebar-settings button').first()).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 裏作業の有無だけが変わったときの聞き直し
+// @check 確認のあとに、状態は同じで裏作業が新しく始まったときだけ聞き直し、答える前は停止の要求を出さない。裏作業が終わっただけのときは聞き直さず、停止の要求を1回だけ出す（処理中・入力待ちの両方）。
+test('確認の間に裏作業が始まったときだけ聞き直し、裏作業が終わっただけなら聞き直さない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    for (const status of ['running', 'waiting']) {
+      for (const started of [true, false]) {
+        await openConfirmFake(win, { pane: { displayStatus: status, backgroundWorkRunning: !started } });
+        await win.evaluate(() => { window.__fake.calls.confirmQueue = [new Promise(resolve => { window.__fake.calls.answerFirst = resolve; }), new Promise(resolve => { window.__fake.calls.answerSecond = resolve; })]; });
+        await fakeToggle(win).click();
+        await expect.poll(async () => (await confirmations(win)).length).toBe(1);
+        await setPane(win, { backgroundWorkRunning: started });
+        await win.evaluate(() => window.__fake.calls.answerFirst(true));
+        if (started) {
+          await expect.poll(async () => (await confirmations(win)).length).toBe(2);
+          expect((await confirmations(win))[1].startsWith(changedHead)).toBe(true);
+          await settleTurn(win);
+          expect(await stopRequests(win)).toBe(0); // 聞き直しに答える前は、停止の要求を出さない
+          await win.evaluate(() => window.__fake.calls.answerSecond(true));
+        }
+        await expect.poll(() => stopRequests(win)).toBe(1);
+        await settleTurn(win);
+        expect((await confirmations(win)).length).toBe(started ? 2 : 1);
+        await win.evaluate(() => { document.getElementById('fake-sidebar-root')?.remove(); document.getElementById('fake-outside')?.remove(); });
+      }
+    }
+  } finally { await closeApp(running); }
+});
+
+// @title 実際の確認ダイアログでキャンセルしたあと、フォーカスは停止ボタンへ戻る
+// @check 確認を開いたまま状態が入力待ちへ変わり「停止する」を押すと聞き直し、そこでキャンセルすると、停止の要求は出ず、フォーカスは停止ボタンにある。
+test('実際の確認ダイアログの聞き直しでキャンセルしたあと、停止の要求は出ず、フォーカスは停止ボタンへ戻る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const toggle = card(win, 'a1').locator('.resident-card-toggle');
+    await toggle.click();
+    const dialog = win.getByRole('alertdialog');
+    await expect(dialog).toBeVisible();
+    const termId = (await states(win)).find(state => state.id === 'a1').termId;
+    await post(running, 'set-status', { termId, waiting: true });
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('入力待ち', { timeout: 15000 });
+    await dialog.getByRole('button', { name: '停止する' }).click();
+    await expect(dialog).toContainText('確認している間に状態が変わりました。');
+    expect((await states(win)).find(state => state.id === 'a1').stopped).not.toBe(true); // 答える前は停止の要求を出さない
+    await dialog.getByRole('button', { name: 'キャンセル' }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(toggle).toBeFocused();
+    expect((await states(win)).find(state => state.id === 'a1').stopped).not.toBe(true);
+  } finally { await closeApp(running); }
+});

@@ -318,12 +318,15 @@ function animateLayoutChange(update, { direction = 'enter', shouldAnimate = () =
 // 左サイドバーの inert は「閉じている、またはブラウザの全面表示で隠れている」の1か所で決める（モーダルの inert は body 直下の要素だけに付くため、これとは重ならない）。
 // 閉じる瞬間にフォーカスが中にあれば、inert にする前に行き先へ移す（そのまま付けるとフォーカスが body へ落ちる）。行き先は、常駐ペインの表示中はそのペイン、そうでなければメニューボタン。
 // 全面表示のときは、上の復帰先の保存と、全面表示のツールバーへのフォーカスが既に扱うので、ここでは移さない。
+// 閉じるときのフォーカスの行き先は、ここで1回だけ決める。移した場合は印を残し、setSidebarOpen の focusAfterLayout（メニューボタンへ戻す動き）が重ねて動かさないようにする。
+let sidebarFocusSettledOnClose = false;
 function syncSidebarInert(aside, overlay) {
   const inert = overlay || !sidebarOpen;
   if (inert && !aside.inert && !overlay && aside.contains(document.activeElement)) {
     const shown = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
     if (shown && terminals[shown]) focusPane(shown);
     else document.getElementById('menu-btn')?.focus();
+    sidebarFocusSettledOnClose = true;
   }
   if (aside.inert !== inert) aside.inert = inert;
 }
@@ -4520,6 +4523,12 @@ function updateStashItem(paneId) {
   const badge = li.querySelector('.pane-status');
   if (badge) {
     const { label, ariaLabel, visualStatus } = getStatusPresentation(t.displayStatus || 'idle', t.apiPaneNote);
+    // 左サイドバーが inert の間（閉じている・全面表示で隠れている）は、バッジの role="status" が読み上げられない。
+    // 変化したときだけ、常駐の読み上げ領域で代わりに伝える。開いている間はバッジの読み上げに任せ、二重にしない。
+    // 読み上げるのは、バッジが今まで読み上げていた変化（表示文が変わり、新しい文が空でない。idle は表示しないので伝えない）。
+    if (badge.textContent !== label && label && !t.resident && document.getElementById('sidebar')?.inert) {
+      residentSidebar?.announce(`${getDisplayTitle(t) || getPaneIdBadgeLabel(t.termId) || 'ペイン'}が${label}になりました`);
+    }
     badge.dataset.status = visualStatus;
     badge.title = t.backgroundWorkRunning ? BACKGROUND_WORK_REASON : '';
     if (badge.textContent !== label) badge.textContent = label;
@@ -4569,6 +4578,7 @@ function setSidebarOpen(open, options = {}) {
     sidebarTransitionCleanup = null;
   }
   sidebarOpen = !!open;
+  sidebarFocusSettledOnClose = false;
   root?.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();
   btn?.setAttribute('aria-expanded', sidebarOpen ? 'true' : 'false');
@@ -4576,7 +4586,7 @@ function setSidebarOpen(open, options = {}) {
   const focusAfterLayout = () => {
     if (sidebarOpen && options.focusFirst !== false) {
       focusFirstSidebarItem();
-    } else if (!sidebarOpen && options.focusToggle) {
+    } else if (!sidebarOpen && options.focusToggle && !sidebarFocusSettledOnClose) {
       btn?.focus();
     }
   };
@@ -5891,8 +5901,13 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
     fitAll();
     if (focusPaneId && paneExists(focusPaneId)) { focusPane(focusPaneId); return; }
     if (focus !== 'auto') return;
+    // 描画を待つ間に利用者が別の場所へ移っていたら奪わない（フォーカスが失われたままのときだけ行き先へ移す）。
+    const lost = () => !document.activeElement || document.activeElement === document.body;
+    if (!lost()) return;
     if (sidebarOpen && agentId && residentSidebar.focusMainButton(agentId)) return;
     if (focusedPaneId && paneExists(focusedPaneId)) focusPane(focusedPaneId);
+    // カードにも通常のペインにも移せなかったときは、フォーカスを body に残さず、メニューボタンへ移す。
+    if (lost()) document.getElementById('menu-btn')?.focus();
   });
 }
 

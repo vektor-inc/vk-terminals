@@ -80,9 +80,21 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const needsRestart = entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
     transition(entry, { status: entry.record.stopped ? 'stopped' : needsRestart ? 'starting' : entry.record.status, failures: 0, needsRestart });
   }
+  // ペインの終了は、ここだけを通す。終了に失敗したとき、定義がもう無ければ、削除の処理は同じペインを終了し直さず手放す（終了のやり直しはしない）。
+  // アダプターの中の片付けの終了の失敗（launch・retainErrorPane の catch）は、例外に residentStopFailed の印が付いて届く。
+  async function stopPane(entry, request) {
+    try { await stop(request); } catch (error) {
+      if (error && typeof error === 'object') error.residentStopFailed = true;
+      giveUpOnDeletedStop(entry, error);
+      throw error;
+    }
+  }
+  function giveUpOnDeletedStop(entry, error) {
+    if (error?.residentStopFailed === true && !entry.desired) entry.ownedOnDelete = false;
+  }
   async function release(entry) {
     if (!entry.record.termId) return;
-    await stop({ ...entry.record, token: entry.token });
+    await stopPane(entry, { ...entry.record, token: entry.token });
     entry.record.termId = null;
     transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.reason });
     entry.runningSince = null;
@@ -118,7 +130,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       // 起動待ちに停止・削除・再編集が届いたら、古い起動を回収する。
       if (!current(entry, revision)) {
         if (!entry.desired || entry.record.stopped || closed) {
-          await stop({ ...entry.record, termId: result.termId, token });
+          await stopPane(entry, { ...entry.record, termId: result.termId, token });
           entry.record.termId = null; entry.token = null;
         } else {
           entry.record.termId = result.termId; entry.token = token; entry.record.ownerToken = token;
@@ -139,8 +151,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     } catch (error) {
       console.warn('Resident launch:', error.message);
       if (error.residentPaneReleased) { entry.record.termId = null; entry.token = null; }
+      giveUpOnDeletedStop(entry, error);
+      // 起動の途中で改訂が変わった（編集・停止・再開・削除）ときは、取り消した古い起動の失敗として数えず、異常にもしない。
+      // 残ったペインの後始末の結果（上）だけを反映して正常に戻り、キューに積まれた後続の調停・停止の処理が新しい状態で進める。
       if (current(entry, revision)) failed(entry, error.reason);
-      else throw error;
     }
   }
   function adopt(entry, restored) {
@@ -199,7 +213,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   async function handOffDeleted(entry) {
     const id = entry.record.id;
     if (entry.ownedOnDelete && entry.record.termId) {
-      try { await stop({ ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on delete:', error.message); }
+      try { await stopPane(entry, { ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on delete:', error.message); }
     }
     let demoted = [];
     try { demoted = forget(id) || []; } catch (error) { console.warn('Resident hand-off:', error.message); }
@@ -236,7 +250,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           take(restored);
         } catch (error) {
           if (error.residentPaneReleased) { entry.record.termId = null; entry.token = null; }
-          else if (!entry.desired) entry.ownedOnDelete = false; // 片付けの終了も失敗したペインは、定義が無ければ、終了をやり直さず手放す。
+          giveUpOnDeletedStop(entry, error); // 片付けの終了も失敗したペインは、定義が無ければ、終了をやり直さず手放す。
           throw error;
         }
       }
@@ -254,9 +268,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     await start(entry);
   }
   async function isolate(entry, operation) {
+    const revision = entry.revision;
     try { await operation(); } catch (error) {
       console.warn('Resident operation:', error.message);
-      if (!entry.desired) return; // 処理の間に定義が無くなったものは、異常という結果を採用せず（状態を変えず）、削除の調停に任せる。
+      // 処理の間に定義が無くなった・改訂が変わったものは、古い処理の失敗を異常として採用せず（状態を変えず）、あとの調停に任せる。
+      if (!entry.desired || entry.revision !== revision) return;
       transition(entry, { status: 'error', reason: error.reason || 'launch-failed' });
       publishSafe(entry);
     }
@@ -393,11 +409,17 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     publishSafe(entry);
     return enqueue(async () => {
       if (!entry.desired || !await recoverOwnership(entry)) return; // 保存済みの要求は、復元できたあとの周期で実行される。定義が無くなっていたら、手放す処理に任せる。
-      if (stopped) {
-        await release(entry);
-        transition(entry, { status: 'stopped', needsRestart: false });
-        publishSafe(entry);
-      } else await settle(entry);
+      try {
+        if (stopped) {
+          await release(entry);
+          transition(entry, { status: 'stopped', needsRestart: false });
+          publishSafe(entry);
+        } else await settle(entry);
+      } catch (error) {
+        // 待ちの途中で定義が無くなったものは、失敗を呼び出し元へ返さない（ペインは手放しの通知で伝わる）。ログは残す。
+        if (entry.desired) throw error;
+        console.warn('Resident operation after deletion:', error.message);
+      }
     });
   }
   return {

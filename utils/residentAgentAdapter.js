@@ -175,7 +175,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     } catch (error) {
       // 所有権の移行前なら旧ペインに触れず、次の調停で同じ場所を使う。
       if (!previousOwner && owners.get(termId)?.token === token) {
-        await stop({ termId, token }); error.residentPaneReleased = true;
+        await stopOwnedPane({ termId, token }); error.residentPaneReleased = true;
       }
       throw error;
     }
@@ -187,6 +187,13 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     owners.delete(record.termId);
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。
     removeQuietly(owner.file, owner.file + '.result', owner.file + '.log');
+  }
+  // アダプターの中の片付けの終了。失敗したら、例外に residentStopFailed の印を付ける（ランタイムが、定義の削除のあとに終了をやり直さず手放すかの判断に使う）。
+  async function stopOwnedPane(record) {
+    try { await stop(record); } catch (error) {
+      if (error && typeof error === 'object') error.residentStopFailed = true;
+      throw error;
+    }
   }
   // ペインを手放す（所有を外し、トークンを消す）。ペインそのものは終了しない。動いているペインの番号を返す。
   function handOff(termIds) {
@@ -246,7 +253,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (p?.isTmuxPane) p.setResidentToken(token);
         return { token, termId };
       } catch (error) {
-        await stop({ termId, token });
+        await stopOwnedPane({ termId, token });
         error.residentPaneReleased = true;
         throw error;
       }

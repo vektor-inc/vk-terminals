@@ -451,6 +451,8 @@
       try {
         const states = await ipc.invoke(`resident-agents:${action}`, id);
         applyStates(states);
+        // 応答の一覧に対象の行が無ければ、待っている間に削除されたもの。成功・失敗の読み上げも失敗の記録もしない（ペインの後始末は削除の通知・手放しの通知が行う）。
+        if (Array.isArray(states) && !states.some(state => state?.id === id)) return;
         const after = view.states.get(id);
         if (action === 'stop') {
           if (after?.status !== 'stopped') throw new Error('not stopped');

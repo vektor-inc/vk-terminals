@@ -94,7 +94,7 @@ test('A5/A6: 所有権の移行前の失敗では旧ペインを解放せず、�
     stopPane: async () => { stopped++; }, restart: async () => { throw new Error('staging failed'); } });
   await adapter.restore({ id: 'one' });
   await assert.rejects(adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex', model: '' }, agents: [],
-    conversationId: null, token: OTHER, termId: '9', isCurrent: () => true }), error => !error.residentPaneReleased);
+    conversationId: null, token: OTHER, termId: '9', isCurrent: () => true }), error => !error.residentPaneReleased && !error.residentStopFailed); // 旧ペインには触れず、終了も試みていない
   assert.equal(stopped, 0);
   assert.equal(adapter.owns('9'), true);
   const config = JSON.parse(fs.readFileSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${OTHER}.launch`)));
@@ -130,7 +130,7 @@ test('A5: 初回起動と後始末が両方失敗してもペインの所有権�
     createPane: async () => ({ termId: '9' }), send() {}, shell: () => '/bin/zsh', executable: process.execPath,
     restart: async () => { throw new Error('prepare failed'); }, stopPane: async () => { throw new Error('stop failed'); } });
   await assert.rejects(adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex' }, agents: [],
-    token: TOKEN, isCurrent: () => true, onPane: id => { registered = id; } }));
+    token: TOKEN, isCurrent: () => true, onPane: id => { registered = id; } }), error => error.residentStopFailed === true); // 片付けの終了に失敗した印
   assert.equal(registered, '9');
   assert.equal(adapter.owns('9'), true);
 });
@@ -157,7 +157,8 @@ for (const cleanupFails of [false, true]) {
     const adapter = createResidentAdapter({ dataDirectory: directory, getStartupDir: () => directory,
       createPane: async () => ({ termId: '9' }), stopPane: async () => { stopped++; if (cleanupFails) throw new Error('cleanup failed'); } });
     // 専用フォルダを用意しないことで atomicWrite を必ず失敗させる。
-    await assert.rejects(adapter.retainErrorPane({ id: 'one' }, owned => { registered = owned; }));
+    await assert.rejects(adapter.retainErrorPane({ id: 'one' }, owned => { registered = owned; }),
+      error => (error.residentStopFailed === true) === cleanupFails && (error.residentPaneReleased === true) === !cleanupFails);
     assert.equal(registered.termId, '9'); assert.equal(stopped, 1);
     assert.equal(adapter.owns('9'), cleanupFails);
   });

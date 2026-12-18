@@ -1313,7 +1313,7 @@ function assertOnlyDeletion(h, { stops, forgotten = ['one'] }) {
   assert.deepEqual(f.forgotten, forgotten);
   assert.equal(f.deletedCount('one'), 1);
 }
-const runningStop = h => async request => { h.f.stops.push(request); if (h.stopGate) await h.stopGate.promise; };
+const runningStop = h => async request => { h.f.stops.push(request); if (h.stopGate) await h.stopGate.promise; if (h.stopFails) throw new Error('stop failed'); };
 const launchWithPane = h => async request => {
   h.f.launches.push(request);
   await h.gates.a.promise; request.onPane('9');
@@ -1351,18 +1351,18 @@ const deleteScenarios = [
   retainScenario('異常表示用のペインの作成: 作成の途中に削除（コールバックの前）', h => async (record, onPane) => { await h.gates.a.promise; onPane({ termId: '9', token: UUID }); await h.gates.b.promise; return { termId: '9', token: UUID }; }, 1),
   retainScenario('異常表示用のペインの作成: 作成の途中に削除（コールバックと戻りの間）', h => async (record, onPane) => { onPane({ termId: '9', token: UUID }); await h.gates.a.promise; return { termId: '9', token: UUID }; }, 1),
   retainScenario('異常表示用のペインの作成: ペインを作れずに失敗', h => async () => { await h.gates.a.promise; throw Object.assign(new Error('no pane'), { reason: 'cli-missing' }); }, 0),
-  retainScenario('異常表示用のペインの作成: 作成に失敗し、片付けの終了も失敗（終了をやり直さず手放す）', h => async (record, onPane) => { onPane({ termId: '9', token: UUID }); await h.gates.a.promise; throw new Error('stop failed'); }, 0),
-  { name: 'カードからの停止の終了待ち（その間にセッションの通知）', stops: 0, // 終了は削除の要求より前に始まっている。削除は二重に終了しない
+  retainScenario('異常表示用のペインの作成: 作成に失敗し、片付けの終了も失敗（終了をやり直さず手放す）', h => async (record, onPane) => { onPane({ termId: '9', token: UUID }); await h.gates.a.promise; throw Object.assign(new Error('stop failed'), { residentStopFailed: true }); }, 0),
+  ...[false, true].map(fails => ({ name: `カードからの停止の終了待ち（その間にセッションの通知）${fails ? '、終了が失敗しても呼び出し元へは返さず、手放す' : ''}`, stops: 0, // 終了は削除の要求より前に始まっている。削除は二重に終了しない
     build: h => ({ overrides: { stop: runningStop(h) } }),
     drive: async h => {
       await h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
-      h.stopGate = gateOf();
+      h.stopFails = fails; h.stopGate = gateOf();
       const stopping = h.f.runtime.stop('one');
       await tick();
       const deleting = h.deleteNow(); h.probe(); h.session(h.f.launches[0].token);
       h.stopGate.open();
       return [stopping, deleting];
-    } },
+    } })),
   { name: '削除の終了待ちの間のセッションの通知', stops: 1,
     build: h => ({ overrides: { stop: runningStop(h) } }),
     drive: async h => {
@@ -1373,16 +1373,32 @@ const deleteScenarios = [
       h.stopGate.open();
       return [deleting];
     } },
-  { name: '周期の確認からの片付けの途中', stops: 0, // 片付けの終了は削除の要求より前に始まっている
+  ...[false, true].map(fails => ({ name: `周期の確認からの片付けの途中${fails ? '（終了が失敗）' : ''}`, stops: 0, // 片付けの終了は削除の要求より前に始まっている
     build: h => ({ stored: [{ id: 'one', status: 'running', termId: '5', failures: 2 }], restore: async request => ({ ...request, token: UUID }),
       overrides: { alive: async () => ({ exited: true, paneLost: true, reason: 'cli-exited' }), stop: runningStop(h) } }),
     drive: async h => {
       await h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
-      h.stopGate = gateOf();
+      h.stopFails = fails; h.stopGate = gateOf();
       const ticking = h.f.runtime.tick();
       await tick();
       const deleting = h.deleteNow(); h.probe(); h.stopGate.open();
       return [ticking, deleting];
+    } })),
+  { name: '起動の回収の終了が失敗（終了をやり直さず手放す）', stops: 1,
+    build: h => { h.stopFails = true; return { overrides: { launch: launchWithPane(h), stop: runningStop(h) } }; },
+    drive: async h => {
+      const reconciling = h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      await tick(); h.gates.a.open(); await tick();
+      const deleting = h.deleteNow(); h.probe(); h.gates.b.open();
+      return [reconciling, deleting];
+    } },
+  { name: 'アダプターの起動の失敗の片付けの終了も失敗（終了をやり直さず手放す）', stops: 0,
+    build: h => ({ overrides: { launch: async request => { h.f.launches.push(request); await h.gates.a.promise; request.onPane('9'); await h.gates.b.promise; throw Object.assign(new Error('stop failed'), { residentStopFailed: true }); } } }),
+    drive: async h => {
+      const reconciling = h.f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      await tick(); h.gates.a.open(); await tick();
+      const deleting = h.deleteNow(); h.probe(); h.gates.b.open();
+      return [reconciling, deleting];
     } },
   ...['result', 'exception'].map(outcome => ({ name: `初回の復元の途中 (${outcome})`, stops: 0,
     build: h => ({ stored: [{ id: 'one' }], restore: async request => { await h.gates.a.promise; if (outcome === 'exception') throw new Error('lsof failed'); return { ...request, token: UUID }; } }),
@@ -1488,3 +1504,73 @@ for (const [label, role] of [['同じ内容のまま保存', ''], ['内容を変
     await f.runtime.close();
   });
 }
+
+// 起動待ちに改訂が変わる（編集・停止・削除して戻す）と、取り消した古い起動の結果は、失敗にも異常にもならない。
+function launchOutcomeFixture(mode) {
+  const gate = gateOf();
+  const launches = [];
+  const f = fixture({ launch: async request => {
+    launches.push(request);
+    if (launches.length === 1) { await gate.promise; if (mode === 'null') return null; throw Object.assign(new Error('boom'), { reason: 'launch-failed' }); }
+    return { termId: '7', conversationId: UUID };
+  } });
+  return { ...f, launches, gate };
+}
+const noErrorSeen = f => {
+  assert.equal(f.notifications.some(state => state.status === 'error'), false);
+  assert.equal([...f.stored.values()].some(record => record.status === 'error'), false);
+};
+for (const mode of ['null', 'exception']) {
+  test(`起動待ちに定義を編集して保存しても、取り消した古い起動の結果は異常にならず、新しい定義で起動し直される (${mode})`, async () => {
+    const warn = console.warn; console.warn = () => {};
+    const f = launchOutcomeFixture(mode);
+    try {
+      const first = f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      await tick();
+      const editing = f.runtime.reconcile({ agents: [{ ...agent('one'), role: '変更' }], error: '' });
+      f.gate.open();
+      await Promise.all([first, editing]);
+      noErrorSeen(f);
+      assert.equal(f.launches.length, 2);
+      assert.equal(f.launches[1].agent.role, '変更');
+      const state = f.runtime.states()[0];
+      assert.deepEqual([state.status, state.failures, state.termId], ['running', 0, '7']);
+    } finally { console.warn = warn; }
+    await f.runtime.close();
+  });
+  test(`起動待ちに削除して同じ ID で戻しても、取り消した古い起動の結果は異常にならない (${mode})`, async () => {
+    const warn = console.warn; console.warn = () => {};
+    const f = launchOutcomeFixture(mode);
+    try {
+      const first = f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      await tick();
+      const deleting = f.runtime.reconcile({ agents: [], error: '' });
+      const returning = f.runtime.reconcile({ agents: [agent('one')], error: '' });
+      f.gate.open();
+      await Promise.all([first, deleting, returning]);
+      noErrorSeen(f);
+      const state = f.runtime.states()[0];
+      assert.deepEqual([state.status, state.failures], ['running', 0]);
+    } finally { console.warn = warn; }
+    await f.runtime.close();
+  });
+}
+
+test('起動待ちに停止が届き、古い起動の回収の終了が失敗したら、後続の停止の処理がもう一度終了を試み、失敗は利用者へ返り、失敗回数には数えない', async () => {
+  const warn = console.warn; console.warn = () => {};
+  const a = gateOf(); const b = gateOf();
+  const f = fixture({ launch: async request => { await a.promise; request.onPane('9'); await b.promise; return { termId: '9', conversationId: UUID }; },
+    stop: async request => { f.stops.push(request); throw new Error('stop failed'); } });
+  try {
+    const reconciling = f.runtime.reconcile({ agents: [agent('one')], error: '' });
+    await tick(); a.open(); await tick();
+    const stopping = f.runtime.stop('one');
+    const result = assert.rejects(stopping, /stop failed/);
+    b.open();
+    await Promise.all([reconciling, result]);
+    assert.equal(f.stops.length, 2); // 回収の終了と、停止の処理の終了
+    assert.equal(f.notifications.some(state => state.status === 'error'), false);
+    assert.equal(f.runtime.states()[0].failures, 0);
+  } finally { console.warn = warn; }
+  await f.runtime.close();
+});

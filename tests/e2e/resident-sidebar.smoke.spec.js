@@ -438,6 +438,31 @@ test('再開を待つ間に定義が読み直されても読み上げを失わ�
   } finally { await closeApp(running); }
 });
 
+// @title 停止の応答に対象の行が無い（待つ間に削除された）ときは、成功も失敗も読み上げない
+// @check 応答の一覧に対象の ID の行が無ければ、「停止しました」も「停止できませんでした」も出さず、カードに失敗表示も残さない。行があって stopped でなければ、今までどおり失敗。
+test('停止の応答に対象の行が無ければ、読み上げもカードの失敗表示も出さず、行があって stopped でなければ失敗にする', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9' }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }); });
+    const toggle = win.locator('#fake-sidebar-root .resident-card-toggle');
+    await toggle.click();
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'other', status: 'stopped', termId: null }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await win.evaluate(() => window.__fake.mount.announce('MARK-A'));
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-A'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.sentences().filter(text => text.includes('停止')))).toEqual([]);
+    await expect(win.locator('#fake-sidebar-root .resident-card')).not.toContainText('停止できませんでした');
+
+    // 行があって stopped でなければ、失敗として読み上げ、カードにも出す。
+    await toggle.click();
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'running', termId: 't9' }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('停止できませんでした'))).toBe(true);
+    await expect(win.locator('#fake-sidebar-root .resident-card')).toContainText('停止できませんでした');
+  } finally { await closeApp(running); }
+});
+
 // @title 表示中の停止の応答待ちに別の場所へ移っても、フォーカスを奪われない
 // @check 別のサイドバーボタンへ移る・空白をクリックして選択を外すと、停止の再描画のあとも移った先のまま。待たずにいれば「再開」に残る。
 test('表示中の常駐の停止を待つ間に別のサイドバーボタンへ移っても、停止の再描画でフォーカスを失わない', async () => {

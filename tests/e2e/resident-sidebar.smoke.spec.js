@@ -3326,3 +3326,77 @@ test('常駐ペインの状態バッジには live の属性が付かず、カ�
     expect(await badge(normalId)).toMatchObject({ role: 'status', live: 'polite' });
   } finally { await closeApp(running); }
 });
+
+// ---- 第18回・再レビューの差し戻し（入力中のペイン自身が閉じたとき） ----
+// フォーカスが body にあるか、閉じたペイン以外のターミナルの入力欄にあるか。続けて打った文字が届いたペインの数も数える。
+const typedReaches = async (win, termIds) => {
+  await win.keyboard.type('qz');
+  await win.waitForTimeout(300);
+  const reached = [];
+  for (const id of termIds) if ((await inputsFor(win, id)).includes('qz')) reached.push(id);
+  return reached;
+};
+
+// @title 入力中のペインが閉じたとき、別のペインへ入力先を移さない
+// @check 2枚のペインの一方で入力中に、そのペインが終了しても、フォーカスはもう一方のペインへ移らず、続けて打った文字はどのペインにも届かない。
+test('入力中のペインが閉じても、もう一方のペインへ入力先を移さず、続けて打った文字は届かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const { closing, other } = await win.evaluate(async () => {
+      const closing = (await addPane(null, { noClaude: true })).paneId;
+      return { closing, other: tree.order.find(id => id !== closing && !terminals[id].resident) };
+    });
+    const otherTermId = await win.evaluate(id => terminals[id].termId, other);
+    await expect.poll(() => win.evaluate(id => !!document.querySelector(`.pane[data-id="${id}"] .xterm-helper-textarea`), closing)).toBe(true);
+    await win.waitForTimeout(300);
+    await win.locator(`.pane[data-id="${closing}"] .xterm-helper-textarea`).focus();
+    await recordTerminalInput(win);
+    await win.evaluate(id => closePane(id, { force: true }), closing);
+    await expect.poll(() => win.evaluate(id => !terminals[id], closing)).toBe(true);
+    await win.waitForTimeout(500);
+    expect(await win.evaluate(id => document.activeElement?.closest('.pane')?.dataset.id === id, other)).toBe(false);
+    expect(await typedReaches(win, [otherTermId])).toEqual([]);
+  } finally { await closeApp(running); }
+});
+
+// @title 格納項目に開いたターミナルで入力中に、そのペインが閉じても、常駐の入力欄へ入力先を移さない
+// @check 常駐の表示中に、格納項目に開いたターミナルで入力しているときそのペインが終了しても、フォーカスは常駐のペインへ移らず、続けて打った文字は常駐のペインへ届かない。
+test('格納項目のターミナルで入力中のペインが閉じても、常駐の表示中でも入力先を移さない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const stashed = await stashThenShowResident(win);
+    const residentTermId2 = await residentTermId(win);
+    await win.evaluate(id => toggleStashXterm(id), stashed);
+    await expect.poll(() => win.evaluate(id => document.activeElement?.closest('.stash-item')?.dataset.id === id, stashed)).toBe(true);
+    await recordTerminalInput(win);
+    await win.evaluate(id => closePane(id, { force: true }), stashed);
+    await expect.poll(() => win.evaluate(id => !terminals[id], stashed)).toBe(true);
+    await win.waitForTimeout(500);
+    expect(await shownPaneHasFocus(win)).toBe(false);
+    expect(await typedReaches(win, [residentTermId2])).toEqual([]);
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐への入力中に別の通常ペインが閉じても、常駐の入力欄に残る
+// @check 常駐を表示して入力中に、グリッドに無い通常ペインが終了しても、フォーカスは常駐のペインにあり、続けて打った文字が常駐のペインへ届く。
+test('常駐への入力中に別の通常ペインが閉じても、常駐の入力欄に残り、続けて打った文字が届く', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    const termId = await residentTermId(win);
+    const stashed = await win.evaluate(() => tree.stashOrder.find(id => !terminals[id].resident));
+    await recordTerminalInput(win);
+    await win.evaluate(id => closePane(id, { force: true }), stashed);
+    await expect.poll(() => win.evaluate(id => !terminals[id], stashed)).toBe(true);
+    await win.waitForTimeout(300);
+    expect(await shownPaneHasFocus(win)).toBe(true);
+    expect(await typedReaches(win, [termId])).toEqual([termId]);
+  } finally { await closeApp(running); }
+});

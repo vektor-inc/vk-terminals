@@ -4846,8 +4846,6 @@ function updatePaneTitle(paneId) {
   el.classList.toggle('has-pr', !!prUrl);
 }
 
-// .pane-status バッジ（ペインIDバッジの右）と .pane.waiting 枠点滅の両方を更新する。
-// status は派生フィールドのため、waiting 系フラグ / t.status は呼び出し側で先にセット済みである前提。
 // ペインの見出しの状態バッジの role / aria-live。通常のペインは変化を読み上げる（role="status"）。
 // 常駐のペインはサイドバーのカードの読み上げ領域が同じ変化を伝えるため、バッジは読み上げず（live にしない）、
 // 見たまま読める情報として aria-label を残す（role の無い span の aria-label は読まれないため role="img" で表す）。
@@ -4864,6 +4862,8 @@ function syncPaneStatusRole(badge, isResident, ariaLabel) {
   else if (badge.getAttribute('aria-live') !== 'polite') badge.setAttribute('aria-live', 'polite');
 }
 
+// .pane-status バッジ（ペインIDバッジの右）と .pane.waiting 枠点滅の両方を更新する。
+// status は派生フィールドのため、waiting 系フラグ / t.status は呼び出し側で先にセット済みである前提。
 function updatePaneStatus(paneId) {
   const t = terminals[paneId];
   if (!t) return;
@@ -5162,8 +5162,9 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
     closeResidentPane(paneId);
     return;
   }
-  // 残るペインがあるときの再描画で外れるフォーカスを戻すため、片付ける前に控える（閉じるペイン自身の要素なら、戻せず行き先へ移る）。
-  const focusedBefore = captureRenderFocus();
+  // 残るペインがあるときの再描画で外れるフォーカスを戻すため、片付ける前に控える。
+  // 閉じるペイン自身のターミナルで入力中だったときは控えず、動かさない（続けて打つ文字を別のペインへ届けない）。
+  const focusedBefore = terminalPaneIdOfFocus() === paneId ? null : captureRenderFocus();
   if (paneFocusMode?.selectedId === paneId) togglePaneFocusMode(paneId);
   disposePaneTerminal(paneId);
 

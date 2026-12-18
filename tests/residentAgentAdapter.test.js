@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { createResidentAdapter } = require('../utils/residentAgentAdapter');
+const { createResidentAdapter, matchResidentPane } = require('../utils/residentAgentAdapter');
+const { createResidentRuntime } = require('../utils/residentAgentRuntime');
 const { createResidentFiles, agentKey, atomicWrite } = require('../utils/residentAgentFiles');
 const TOKEN = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
@@ -161,3 +162,55 @@ for (const cleanupFails of [false, true]) {
     assert.equal(adapter.owns('9'), cleanupFails);
   });
 }
+
+test('常駐ペインの保護の判定を揃える: 照合の結果は一致・該当しない・確かめられないに分かれ、候補が0件なら保持役へ照会しない', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-match-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(directory, 'resident-agents'), { recursive: true });
+  const pane = { isTmuxPane: true, windowId: '@1' };
+  let queries = 0; let token = TOKEN; let failing = false;
+  const holder = { command: () => { queries++; if (failing) throw new Error('timed out'); return token; } };
+  const ticket = id => path.join(directory, 'resident-agents', `${agentKey(id)}-${TOKEN}.launch`);
+  assert.deepEqual(matchResidentPane(directory, holder, pane, []), { state: 'none' });
+  assert.equal(queries, 0);
+  assert.equal(matchResidentPane(directory, holder, pane, [], { complete: false }).state, 'unknown'); // 候補の一覧を読めなかった
+  assert.equal(matchResidentPane(directory, holder, pane, ['one']).state, 'none'); // 起動票が無い
+  atomicWrite(ticket('one'), JSON.stringify({ id: 'other', token: TOKEN }));
+  assert.equal(matchResidentPane(directory, holder, pane, ['one']).state, 'none'); // 内容が違う
+  atomicWrite(ticket('one'), '{broken');
+  assert.equal(matchResidentPane(directory, holder, pane, ['one']).state, 'unknown'); // 読み取りの失敗（ENOENT 以外）
+  atomicWrite(ticket('two'), JSON.stringify({ id: 'two', token: TOKEN }));
+  assert.equal(matchResidentPane(directory, holder, pane, ['one', 'two']).state, 'match'); // 1つでも一致すれば一致を優先する
+  assert.equal(matchResidentPane(directory, holder, pane, ['two'], { complete: false }).state, 'match');
+  failing = true;
+  assert.equal(matchResidentPane(directory, holder, pane, ['two']).state, 'unknown'); // 保持役への照会の失敗
+  failing = false; token = '';
+  assert.equal(matchResidentPane(directory, holder, pane, ['two']).state, 'none'); // トークンが無い
+  token = 'not-a-uuid';
+  assert.equal(matchResidentPane(directory, holder, pane, ['two']).state, 'none'); // 形式が違う
+  assert.equal(matchResidentPane(directory, holder, { isTmuxPane: false }, ['two']).state, 'none');
+});
+
+test('常駐ペインの保護の判定を揃える: 保持役への照会の失敗は復元の失敗として扱い、新しく起動せず、回復後に同じペインを引き継ぐ', async t => {
+  const f = fixture(t);
+  f.add('9', TOKEN);
+  let failing = true; let launches = 0; const stored = new Map();
+  const adapter = createResidentAdapter({ dataDirectory: f.directory, files: createResidentFiles(f.directory),
+    listPtys: () => [['9', { isTmuxPane: true, windowId: '@9' }]], getPty: () => ({ isTmuxPane: true, windowId: '@9' }),
+    holder: () => ({ command: () => { if (failing) throw new Error('timed out'); return TOKEN; } }),
+    restoreLifecycle: async () => {}, send: () => {} });
+  const runtime = createResidentRuntime({
+    files: { read: id => stored.get(id) || null, list: () => [], save: record => stored.set(record.id, { ...record }), remove: id => stored.delete(id) },
+    launch: async () => { launches++; return { termId: '10', conversationId: OTHER }; },
+    stop: adapter.stop, restore: adapter.restore, alive: async () => true, screen: async () => null,
+  });
+  const definition = { id: 'one', engine: 'claude', model: '', name: 'one', role: '実装', persona: '', knowledge: [] };
+  await runtime.reconcile({ agents: [definition], error: '' });
+  assert.equal(launches, 0); // 照会に失敗したあいだ、同じペインを無視して新しいペインを起動しない
+  failing = false;
+  await runtime.tick();
+  assert.equal(launches, 0);
+  assert.equal(adapter.owns('9'), true);
+  assert.equal(runtime.states()[0].termId, '9');
+  await runtime.close();
+});

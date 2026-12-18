@@ -71,6 +71,14 @@ test('停止の確認はいつも出し、処理中・裏作業あり・入力�
     '「和田」は入力待ちです。停止すると、待っている質問に答えられなくなります。会話は残り、「再開」で続きから始められます。停止しますか？');
 });
 
+test('入力待ちの停止の確認にも、裏で作業が動いていることを添える', () => {
+  assert.match(stopConfirmation('和田', 'waiting', true), /^「和田」は入力待ちです。裏で作業が動いています。停止すると、待っている質問に答えられなくなります。/);
+  assert.doesNotMatch(stopConfirmation('和田', 'waiting', false), /裏で作業/);
+  // 実際のペインの組み合わせ（入力待ちを表示しつつ裏作業あり）から文が作られる
+  const message = stopConfirmation('和田', confirmKey({ status: 'running', liveConfirmed: true }, { displayStatus: 'waiting', backgroundWorkRunning: true }), true);
+  assert.match(message, /入力待ちです。裏で作業が動いています。/);
+});
+
 test('停止は起動中・動作中、再開は停止中・異常のときに出す', () => {
   for (const key of ['starting', 'idle', 'busy', 'waiting']) assert.equal(toggleAction(key), 'stop');
   for (const key of ['stopped', 'error']) assert.equal(toggleAction(key), 'resume');

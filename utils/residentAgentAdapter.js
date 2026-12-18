@@ -15,10 +15,10 @@ function launchFile(directory, id, token) {
   if (!isValidConversationId(token)) throw new Error('Invalid resident owner token');
   return path.join(directory, 'resident-agents', `${agentKey(id)}-${token}.launch`);
 }
-function holderToken(holder, pane) {
+/** 保持役のペインのトークン。保持役のペインでなければ null、照会に失敗したら例外（トークンが無いのとは区別する）。 */
+function holderTokenOrThrow(holder, pane) {
   if (!pane?.isTmuxPane || !holder) return null;
-  try { return holder.command(['show-option', '-wqv', '-t', pane.windowId, '@vk_resident_token']).trim(); }
-  catch { return null; }
+  return holder.command(['show-option', '-wqv', '-t', pane.windowId, '@vk_resident_token']).trim();
 }
 /**
  * 保持役のトークンと、検証済みの起動票を突き合わせる（定義 ID ごと）。アダプターの復元と、main の復元直後の仮の保護で共用する。
@@ -34,17 +34,26 @@ function matchLaunch(directory, recordId, token) {
   }
   return config.id === recordId && config.token === token ? { token, file, config } : null;
 }
-/** 保持役のペインが、定義 ID のどれかの現在の起動票と一致するか。照合できなければ null（例外は照合できない扱い）。 */
-function matchResidentPane(directory, holder, pane, recordIds) {
-  const token = holderToken(holder, pane);
-  if (!isValidConversationId(token)) return null;
+/**
+ * 保持役のペインが、定義 ID のどれかの現在の起動票と一致するか。結果は3つに分ける。
+ *   { state: 'match', id, token, file, config }: どれか1つの ID で一致した（ほかの ID が確かめられなくても一致を優先する）。
+ *   { state: 'none' }: トークンが無い・形式が違う、または全 ID で起動票が無い・内容が違うと確定した。
+ *   { state: 'unknown' }: 確かめられない（保持役への照会の失敗、ENOENT 以外の起動票の読み取りの失敗、候補 ID の一覧を読めなかった）。
+ * recordIds が0件で一覧も全て読めているなら、保持役へ照会せずに 'none' を返す。complete は、recordIds が全て読めたかどうか。
+ */
+function matchResidentPane(directory, holder, pane, recordIds, { complete = true } = {}) {
+  if (!recordIds.length && complete) return { state: 'none' };
+  let token;
+  try { token = holderTokenOrThrow(holder, pane); } catch { return { state: 'unknown' }; }
+  if (!isValidConversationId(token)) return { state: 'none' };
+  let unknown = !complete;
   for (const recordId of recordIds) {
     try {
       const matched = matchLaunch(directory, recordId, token);
-      if (matched) return { id: recordId, ...matched };
-    } catch { /* 照合できないペインは常駐扱いにしない */ }
+      if (matched) return { state: 'match', id: recordId, ...matched };
+    } catch { unknown = true; }
   }
-  return null;
+  return { state: unknown ? 'unknown' : 'none' };
 }
 /**
  * 復元したペインへ付ける常駐の印。現在のトークンと検証済みの起動票を照合できたペインだけに付ける。
@@ -52,7 +61,7 @@ function matchResidentPane(directory, holder, pane, recordIds) {
  * recordIds は照合する定義 ID（記録と定義の両方）。
  */
 function residentPaneMarks(directory, pane, holder, recordIds = createResidentFiles(directory).list().map(record => record.id)) {
-  return matchResidentPane(directory, holder, pane, recordIds) ? { lock: { close: false }, resident: true } : {};
+  return matchResidentPane(directory, holder, pane, recordIds).state === 'match' ? { lock: { close: false }, resident: true } : {};
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
@@ -64,7 +73,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   async function restore(record) {
     const candidates = [];
     for (const [id, pane] of listPtys()) {
-      const token = holderToken(holder(), pane);
+      const token = holderTokenOrThrow(holder(), pane); // 照会に失敗したら、無いものとして新しく起動せず、復元の失敗として次の周期で再試行する。
       const matched = matchLaunch(dataDirectory, record.id, token);
       if (matched) candidates.push({ id, ...matched });
     }

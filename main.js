@@ -3018,8 +3018,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.generation });
     nextId = Math.max(nextId, Number(id) + 1);
     const normalized = normalizeHolderPane({ ...saved, hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
-    const marks = require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, pane, tmuxHolder, residentIds);
-    if (marks.resident) residentProtection.mark(id, pane);
+    const marks = restoredResidentMarks(id, pane, residentIds);
     panes.push({ ...normalized, ...marks, id, cwd: normalized.cwd || os.homedir() });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
@@ -3044,8 +3043,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     usedPaneIds.add(paneId);
     const normalized = normalizeHolderPane({ termId: id, paneId, cwd: os.homedir(), hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
     // 番号を付け直す前の termId で所有権を照合する。確認できたペインは常駐として通常グリッドに出さない。
-    const marks = require('./utils/residentAgentAdapter').residentPaneMarks(DATA_DIR, pane, tmuxHolder, residentIds);
-    if (marks.resident) residentProtection.mark(id, pane); // 番号を付け直した場合は、現在の番号（id）を覚える。
+    const marks = restoredResidentMarks(id, pane, residentIds); // 番号を付け直した場合は、現在の番号（id）を覚える。
     panes.push({ ...normalized, ...marks, id });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
@@ -3769,14 +3767,29 @@ let residentTimer = null;
 const residentProtection = require('./utils/residentProtection').createResidentProtection({
   isOwned: id => residentAdapter?.owns(id) === true,
   isLive: (id, pane) => ptys.get(id) === pane,
+  recheck: (id, pane) => matchRestoredResidentPane(pane, residentCandidateIds()).state,
 });
 function isProtectedResidentPane(termId) { return residentProtection.isProtected(termId); }
-// 起動票と照合する定義 ID。運用記録と定義の両方（アダプターの復元が調べる対象と同じ範囲）。読み取りに失敗した側は含めない。
+// 起動票と照合する定義 ID。運用記録と定義の両方（アダプターの復元が調べる対象と同じ範囲）。
+// 読み取りに失敗した側があれば complete を偽にし、照合は「確かめられない」へ倒す。
 function residentCandidateIds() {
   const ids = new Set();
-  try { for (const record of require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR).list()) ids.add(record.id); } catch (error) { console.warn(`${LOG_PREFIX} resident records unreadable:`, error.message); }
-  try { for (const agent of residentAgents.read().agents || []) ids.add(agent.id); } catch (error) { console.warn(`${LOG_PREFIX} resident definitions unreadable:`, error.message); }
-  return [...ids];
+  let complete = true;
+  try { for (const record of require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR).list()) ids.add(record.id); } catch (error) { complete = false; console.warn(`${LOG_PREFIX} resident records unreadable:`, error.message); }
+  const definitions = residentAgents.read();
+  if (definitions.error) { complete = false; console.warn(`${LOG_PREFIX} resident definitions unreadable`); }
+  for (const agent of definitions.agents || []) ids.add(agent.id);
+  return { ids: [...ids], complete };
+}
+function matchRestoredResidentPane(pane, candidates) {
+  return require('./utils/residentAgentAdapter').matchResidentPane(DATA_DIR, tmuxHolder, pane, candidates.ids, { complete: candidates.complete });
+}
+// 復元したペインへ付ける印。「一致」は常駐の印と保護、「確かめられない」は仮の保護だけ（常駐の印は付けず、通常ペインを隠さない）。
+function restoredResidentMarks(id, pane, candidates) {
+  const { state } = matchRestoredResidentPane(pane, candidates);
+  if (state === 'none') return {};
+  residentProtection.mark(id, pane);
+  return state === 'match' ? { lock: { close: false }, resident: true } : {};
 }
 function startResidents() {
   if (process.platform === 'win32' || globalPlainMode || SETUP_SHELL || residentRuntime) {

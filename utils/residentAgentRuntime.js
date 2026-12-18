@@ -84,7 +84,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   function failed(entry, reason) {
     const failures = Math.min(MAX_FAILURES, entry.record.failures + 1);
     transition(entry, { failures, reason: reason || 'launch-failed', status: failures >= MAX_FAILURES ? 'error' : 'starting' });
-    publish(entry);
+    publishSafe(entry);
     if (entry.record.status === 'error') showError(entry.record);
   }
   async function start(entry, replacing = false, screenCurrent = () => true) {
@@ -103,7 +103,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         canRestart: () => current(entry, revision) && screenCurrent(),
         onPane: termId => {
           entry.record.termId = termId; entry.token = token; entry.record.ownerToken = token;
-          transition(entry, { status: 'starting' }); publish(entry);
+          transition(entry, { status: 'starting' }); publishSafe(entry);
         } });
       if (result?.cancelled) return;
       if (!result || !/^\d+$/.test(result.termId) || (result.conversationId !== null && !isValidConversationId(result.conversationId))) throw new Error('invalid resident launch result');
@@ -127,7 +127,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       entry.token = token;
       entry.record.ownerToken = token;
       entry.runningSince = now();
-      publish(entry);
+      publishSafe(entry); // CLI はもう起動している。保存の失敗を起動の失敗として数えず、保存は次の機会にやり直す。
     } catch (error) {
       console.warn('Resident launch:', error.message);
       if (error.residentPaneReleased) { entry.record.termId = null; entry.token = null; }
@@ -158,7 +158,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       || entry.token !== token || entry.revision !== revision
       || entry.record.stopped || entry.needsRestart || entry.record.status !== 'running') return;
     entry.liveConfirmed = true;
-    try { publish(entry); } catch (error) { console.error('Resident state could not be saved:', error.message); }
+    publishSafe(entry);
   }
   async function recoverOwnership(entry) {
     if (!entry.restoreError) return;
@@ -169,12 +169,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (entry.retryAfterRestore && !entry.record.stopped && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) retry(entry);
     entry.retryAfterRestore = false;
     if (!restored) transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
-    publish(entry);
+    publishSafe(entry); // 所有権の照合は済んでいる。保存の失敗で、あとの停止・再開を失敗にしない。
   }
   async function settle(entry) {
     if (closed || !validDefinitions) return;
     await recoverOwnership(entry);
-    publish(entry);
+    publishSafe(entry);
     if (!entry.desired) {
       await release(entry);
       files.remove(entry.record.id);
@@ -185,7 +185,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (entry.record.stopped) {
       await release(entry);
       transition(entry, { status: 'stopped', needsRestart: false });
-      publish(entry);
+      publishSafe(entry);
       return;
     }
     if (entry.needsRestart && entry.record.failures < MAX_FAILURES) {
@@ -196,8 +196,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (!entry.corrupt && !entry.record.termId && retainErrorPane && !entry.errorPaneAttempted && canLaunch()) {
         entry.errorPaneAttempted = true;
         try {
-          const restored = await retainErrorPane({ ...entry.record }, owned => { adopt(entry, owned); publish(entry); });
-          adopt(entry, restored); publish(entry);
+          const restored = await retainErrorPane({ ...entry.record }, owned => { adopt(entry, owned); publishSafe(entry); });
+          adopt(entry, restored); publishSafe(entry);
         } catch (error) {
           if (error.residentPaneReleased) { entry.record.termId = null; entry.token = null; }
           throw error;
@@ -220,7 +220,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     try { await operation(); } catch (error) {
       console.warn('Resident operation:', error.message);
       transition(entry, { status: 'error', reason: error.reason || 'launch-failed' });
-      try { publish(entry); } catch (saveError) { console.error('Resident state could not be saved:', saveError.message); }
+      publishSafe(entry);
     }
   }
   function reconcile(state) {
@@ -391,7 +391,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
             } else if (live === true) {
               transition(entry, { status: 'running', failures: entry.runningSince !== null && now() - entry.runningSince >= STABLE_RUNNING_MS ? 0 : entry.record.failures });
               entry.liveConfirmed = true;
-              publish(entry);
+              publishSafe(entry);
             }
           }
           await settle(entry);
@@ -404,7 +404,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       const entry = entries.get(id);
       if (!entry || entry.token !== token || !isValidConversationId(conversationId)) return false;
       entry.record.conversationId = conversationId;
-      publish(entry);
+      publishSafe(entry);
       return true;
     },
     close() { closed = true; return queue; },

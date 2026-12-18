@@ -810,3 +810,51 @@ test('A23: 停止の後段（ペインを片付けたあと）の保存の失敗
   assert.equal(stored.get('one').status, 'stopped');
   await f.runtime.close();
 });
+
+test('A23: 停止前の所有権の再照合のあとの保存の失敗は、停止の失敗として返さず、保存は次の周期でやり直す', { timeout: 5000 }, async () => {
+  let armed = false;
+  let stopSaved = false;
+  const stored = new Map();
+  stored.set('one', { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '7', conversationId: null, failures: 0, error: '', definitionHash: '' });
+  const f = fixture({
+    files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, list: () => [],
+      save: value => {
+        if (armed && stopSaved) throw new Error('ENOSPC');
+        if (armed && value.stopped) stopSaved = true;
+        stored.set(value.id, { ...value });
+      }, remove: id => stored.delete(id) },
+    restore: async () => {
+      if (!armed) throw new Error('lsof failed'); // 復元の間は失敗し続け、所有権を未確定のままにする
+      return { token: UUID, termId: '7', engine: 'claude', conversationId: null };
+    },
+  });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' }); // 復元に失敗して所有権が未確定
+  armed = true;
+  await f.runtime.stop('one'); // 停止の要求は保存できた。所有権の再照合のあとの保存だけが失敗する
+  assert.equal(f.stops.length, 1);
+  assert.equal(f.runtime.states()[0].status, 'stopped');
+  armed = false;
+  await f.runtime.tick();
+  assert.equal(stored.get('one').stopped, true);
+  assert.equal(stored.get('one').status, 'stopped');
+  assert.equal(stored.get('one').termId, null);
+  await f.runtime.close();
+});
+
+test('A23: CLI の起動直後の保存の失敗（異常の保存も失敗する場合を含む）は、起動の失敗として数えず、保存は次の周期でやり直す', { timeout: 5000 }, async () => {
+  let failing = true;
+  const stored = new Map();
+  const f = fixture({ files: { read: id => stored.has(id) ? { ...stored.get(id) } : null,
+    save: value => { if (failing && value.termId) throw new Error('ENOSPC'); stored.set(value.id, { ...value }); }, remove: id => stored.delete(id) } });
+  await f.runtime.reconcile({ agents: [agent('one')], error: '' }); // 起動した直後の保存が失敗する
+  assert.equal(f.launches.length, 1);
+  let state = f.runtime.states()[0];
+  assert.equal(state.status, 'running');
+  assert.equal(state.failures, 0);
+  failing = false;
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 1); // 起動し直さない
+  assert.equal(stored.get('one').status, 'running');
+  assert.equal(stored.get('one').failures, 0);
+  await f.runtime.close();
+});

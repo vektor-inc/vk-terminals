@@ -92,12 +92,12 @@
 
   // 停止を押したときの確認文。停止はいつも確認する（待機中・起動中などは短い確認、処理中・入力待ちは影響も添える）。
   function stopConfirmation(name, key, backgroundWorkRunning) {
+    const background = backgroundWorkRunning ? '裏で作業が動いています。' : '';
     if (key === 'busy') {
-      const background = backgroundWorkRunning ? '裏で作業が動いています。' : '';
       return `「${name}」は処理中です。${background}停止すると、実行中の応答が中断されます。会話は残り、「再開」で続きから始められます。停止しますか？`;
     }
     if (key === 'waiting') {
-      return `「${name}」は入力待ちです。停止すると、待っている質問に答えられなくなります。会話は残り、「再開」で続きから始められます。停止しますか？`;
+      return `「${name}」は入力待ちです。${background}停止すると、待っている質問に答えられなくなります。会話は残り、「再開」で続きから始められます。停止しますか？`;
     }
     return `「${name}」を停止しますか？会話は残り、「再開」で続きから始められます。`;
   }

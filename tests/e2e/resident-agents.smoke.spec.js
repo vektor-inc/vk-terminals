@@ -1,0 +1,65 @@
+const { test, expect } = require('@playwright/test');
+const fs = require('fs');
+const path = require('path');
+const { launchAppAndWait, closeApp, getFreePort } = require('./helpers/electron-app');
+
+// @title 常駐エージェントの定義管理
+// @check 隔離 HOME で CRUD・検証・永続化・キーボード操作を確認する。
+test('定義の追加・編集・複製・削除と再起動後の復元', async () => {
+  let running;
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-e2e-' });
+    let win = running.win;
+    const open = async () => { await win.locator('#settings-btn').click(); await win.locator('.resident-open').click(); };
+    await open();
+    const modal = win.locator('.resident-modal');
+    await modal.getByRole('button', { name: '追加', exact: true }).click();
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(modal.getByText('名前を入力してください。', { exact: true })).toBeVisible();
+    await modal.getByLabel('名前（必須）', { exact: true }).fill('Wada');
+    await modal.getByLabel('役割', { exact: true }).fill('実装担当');
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(modal.locator('.settings-msg')).toHaveText('保存しました。');
+    // 知識なしでも保存でき、Tab は定義モーダルから抜けない。
+    for (let i = 0; i < 18; i++) {
+      await win.keyboard.press('Tab');
+      expect(await win.evaluate(() => Boolean(document.activeElement.closest('.resident-modal')))).toBe(true);
+    }
+    await modal.getByRole('button', { name: '知識を追加', exact: true }).click();
+    await modal.getByLabel('知識の名前', { exact: true }).fill('ルール');
+    await modal.getByLabel('場所', { exact: true }).fill('/missing/resident-728');
+    await modal.getByRole('button', { name: '知識を追加', exact: true }).click();
+    await modal.locator('#knowledge-1-name').fill('追加ルール');
+    await modal.locator('#knowledge-1-path').fill(running.tmpHome);
+    await modal.locator('#knowledge-mode-1-true').check();
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(modal.locator('.resident-warning')).toContainText('この場所は現在見つかりません');
+    await modal.getByRole('button', { name: '複製', exact: true }).click();
+    await expect(modal.getByLabel('名前（必須）', { exact: true })).toHaveValue('Wada のコピー');
+    await modal.getByLabel('名前（必須）', { exact: true }).fill(' wada ');
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(modal.locator('.settings-error')).toContainText('すでに使われています');
+    await modal.getByLabel('名前（必須）', { exact: true }).fill('Copy');
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(modal.locator('[role="status"]').last()).toContainText('保存しました');
+    await modal.getByLabel('ペルソナ', { exact: true }).fill('丁寧');
+    await win.keyboard.press('Escape');
+    await expect(win.locator('.confirm-modal')).toBeVisible();
+    await win.keyboard.press('Escape');
+    await expect(modal).toBeVisible();
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    const stored = fs.readFileSync(path.join(running.tmpHome, '.vk-terminals/resident-agents.json'), 'utf8');
+    await closeApp(running); running = null;
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-restart-', seedHome: ({ configDir }) => fs.writeFileSync(path.join(configDir, 'resident-agents.json'), stored) });
+    win = running.win;
+    await open();
+    await win.locator('.resident-list button').filter({ hasText: 'Copy' }).click();
+    await expect(win.getByLabel('ペルソナ', { exact: true })).toHaveValue('丁寧');
+    await win.locator('.resident-modal').getByRole('button', { name: '削除', exact: true }).click();
+    await expect(win.getByRole('button', { name: 'キャンセル', exact: true }).last()).toBeFocused();
+    await win.getByRole('button', { name: '削除する', exact: true }).click();
+    await expect(win.locator('.resident-list button')).toHaveCount(1);
+    await win.keyboard.press('Escape');
+    await expect(win.locator('.resident-modal')).toHaveCount(0);
+  } finally { if (running) await closeApp(running); }
+});

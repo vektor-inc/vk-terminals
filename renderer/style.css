@@ -4741,3 +4741,31 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   .internal-browser-find { padding-inline: 3px; }
   .internal-browser-find button { flex-basis: 24px; width: 24px; padding-inline: 1px; }
 }
+
+/* ==========================================================================
+   常駐エージェントの定義
+   ========================================================================== */
+.resident-modal { width: min(1000px, calc(100vw - 48px)); padding: 24px; gap: 24px; box-sizing: border-box; }
+.resident-modal header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.resident-modal h2 { margin: 0; font-size: 20px; }
+.resident-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 32px; overflow: auto; }
+.resident-list { display: grid; gap: 8px; margin-top: 16px; }
+.resident-list button { text-align: left; overflow-wrap: anywhere; border-left: 4px solid transparent; }
+.resident-list [aria-current="true"] { border-left-color: currentColor; font-weight: bold; }
+.resident-list small { display: block; font-weight: normal; }
+.resident-editor { display: grid; gap: 24px; min-width: 0; }
+.resident-modal fieldset { margin: 0; padding: 16px; border: 1px solid currentColor; min-width: 0; display: grid; gap: 16px; }
+.resident-field { display: grid; gap: 8px; }
+.resident-field :where(input, select, textarea) { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: inherit; border: 1px solid currentColor; border-radius: 4px; padding: 8px; }
+.resident-field :where(input, select) { height: 36px; }
+.resident-field textarea { min-height: 96px; resize: vertical; }
+.resident-modal p { margin: 0; line-height: 1.6; }
+.resident-warning { color: #b8860b; }
+.resident-entry { margin-bottom: 24px; }
+@media (width < 700px) {
+  .resident-layout { grid-template-columns: minmax(0, 1fr); }
+  .resident-modal .confirm-actions { display: grid; grid-template-columns: 1fr; }
+}
+.resident-modal button { font: inherit; padding: 8px 12px; cursor: pointer; }
+.resident-modal :where(label, legend, button) { line-height: 1.4; }
+.resident-modal .settings-help { padding-block: 4px; }

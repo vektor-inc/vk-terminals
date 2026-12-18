@@ -7591,7 +7591,7 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
             : '';
           const restartNoticeHtml = `<div id="settings-restart-${escAttr(tab.id)}" class="settings-restart-notice"${restartRequiredState.tabs.includes(tab.id) ? '' : ' hidden'} data-tab-id="${escAttr(tab.id)}" role="status"><p>設定の反映にアプリの再起動が必要です。各ペインでの作業を終えてから再起動してください。</p><button type="button" class="settings-restart-button settings-secondary-button">アプリを再起動</button></div>`;
           return `<section class="settings-tab-panel" id="${escAttr(panelId)}" role="tabpanel" aria-labelledby="${escAttr(tabId)}" tabindex="0"${tabIndex === 0 ? '' : ' hidden'}>
-            ${restartNoticeHtml}${targetHtml}${noteHtml}${contentHtml}${tabGroupsHtml[tabIndex]}${contentAfterHtml}${emptyHtml}
+            ${tab.id === 'app' || tab.id === 'general' ? '<div class="resident-entry"><p>常駐エージェントの名前・役割・ペルソナ・知識を登録します。</p><button type="button" class="resident-open">常駐エージェントの定義を開く</button></div>' : ''}${restartNoticeHtml}${targetHtml}${noteHtml}${contentHtml}${tabGroupsHtml[tabIndex]}${contentAfterHtml}${emptyHtml}
           </section>`;
         }).join('')
         : settingsGroups.map(g => renderGroupHtml(g)).join(''))
@@ -7662,6 +7662,7 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
   });
 
   const modal = overlay.querySelector('.settings-modal');
+  modal.querySelectorAll('.resident-open').forEach(button => button.addEventListener('click', () => openResidentAgents()));
   updateConfigReadErrorNotices();
   updatePartialConfigReflectionNotices();
   if (restartTabId && restartTabId !== VKHelpEntry.TAB_ID) {
@@ -9879,3 +9880,6 @@ VKIpc.on('terminal:auto-input', (termId) => {
     }, 3000));
   }
 });
+
+// 定義 ID を指定する将来の編集入口も同じモーダルへ接続する。
+const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTraps, escapeLayers, createSingleOpenGuard, models: window.VKClaudeModel });

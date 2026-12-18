@@ -490,6 +490,10 @@ let nextClosePaneRequestId = 1;
 
 // ─── Terminal state & HTTP API ───────────────────────────────────────────────
 const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
+const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR);
+ipcMain.handle('resident-agents:read', () => residentAgents.read());
+ipcMain.handle('resident-agents:save', (_event, value) => residentAgents.save(value));
+ipcMain.handle('resident-agents:remove', (_event, id) => residentAgents.remove(id));
 const { readRestartRequired } = require('./utils/restartRequired');
 const { USER_CONFIG_MAX_BYTES, normalizeLiveConfig, changedLiveKeys, normalizeReflection, readSmallJson, advanceReflection } = require('./utils/configLiveReload');
 const { createRestartApplication } = require('./utils/restartApplication');

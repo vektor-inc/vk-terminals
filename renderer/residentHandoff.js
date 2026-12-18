@@ -36,7 +36,6 @@
     };
   }
 
-  // 表示中の常駐ペインの持ち主の状態が変わったときの扱い。
   // 停止が完了した状態か。停止中で、ペインももう無い。renderer/residentSidebar.js の isStopCompleted と同じ条件
   // （読み込みの構成上、別ファイルの関数を共有できないため同じ条件を書き、両方の結果を揃えるテストを置いている）。
   // 停止に失敗したあとに同じ定義を保存すると、status は stopped のまま元の termId が届く。その間はペインが残っているので、しまわない。
@@ -44,6 +43,7 @@
     return !!state && state.status === 'stopped' && !state.termId;
   }
 
+  // 表示中の常駐ペインの持ち主の状態が変わったときの扱い。
   // hide: 停止が完了して termId が消えた。move: 復旧で別の termId になった（新しいペインへ引き継ぐ）。
   // 削除（next が無い）では何もしない。ペインは、残れば通常のペインとして（demoted）、終了すれば終了の通知で、既存の処理が片付ける。
   function followShown({ shownTermId, previous, next }) {

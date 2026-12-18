@@ -132,14 +132,12 @@
   }
 
   // 状態が変わったときに読み上げる文。初回（前の状態が無い）と変化なしは null。
-  // 停止の失敗は、止まっていない（異常で止まったのではない）ため、理由の文で伝える。理由の文は「停止できませんでした。…」で始まる。
-  const STOP_FAILED_HEAD = '停止できませんでした';
+  // 停止の失敗は止まっていないので、「異常で止まりました」とは言わず、理由の文（「停止できませんでした。…」で始まる。ランタイムは停止の失敗に定型の接頭辞を付けない）で伝える。
   function announcement(previousKey, nextKey, name, error, reason) {
     if (!previousKey || previousKey === nextKey) return null;
     if (nextKey === 'waiting') return `${name}が入力待ちになりました`;
     if (nextKey === 'error' && reason === 'stop-failed') {
-      const text = typeof error === 'string' ? error : '';
-      return text.startsWith(STOP_FAILED_HEAD) ? `${name}を${text}` : `${name}を${STOP_FAILED_HEAD}。${text}`;
+      return `${name}を${error || ''}`;
     }
     if (nextKey === 'error') return `${name}が異常で止まりました。${error || ''}`;
     return null;

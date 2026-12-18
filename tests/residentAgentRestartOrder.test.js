@@ -363,3 +363,24 @@ test('A89: 停止に失敗して「stop-failed」の間に「再開」を押す�
   assert.equal(view.status, 'running');
   assert.equal(view.termId, '5');
 });
+
+test('A89: 起動の失敗が3回に達したあとに停止を求めて失敗しても、停止の失敗の文に「自動の起動を止めました」は付かない', async t => {
+  const w = world(t);
+  await boot(w);
+  const fail = () => { w.state.failAfterStop = new Error('write failed'); };
+  fail();
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' }); // 失敗 1
+  fail(); await w.runtime.tick(); // 失敗 2
+  fail(); await w.runtime.tick(); // 失敗 3
+  assert.equal(w.view().status, 'error');
+  assert.equal(w.view().failures, 3);
+  assert.match(w.view().error, /自動の起動を止めました/); // 起動の失敗には付く
+  w.state.failStops = 2;
+  await assert.rejects(w.runtime.stop('one'), /cannot stop/);
+  await w.runtime.tick();
+  const view = w.view();
+  assert.equal(view.status, 'error');
+  assert.equal(view.reason, 'stop-failed');
+  assert.equal(view.failures, 3); // 失敗回数は変えない
+  assert.equal(view.error, '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。');
+});

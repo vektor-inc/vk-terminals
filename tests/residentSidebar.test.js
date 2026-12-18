@@ -100,7 +100,6 @@ test('読み上げは前の状態があるときの入力待ち・異常への�
   const stopFailed = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
   assert.equal(announcement('idle', 'error', '和田', stopFailed, 'stop-failed'), `和田を${stopFailed}`);
   assert.equal(announcement('error', 'error', '和田', stopFailed, 'stop-failed'), null);
-  assert.equal(announcement('idle', 'error', '和田', '3 回続けて起動が止まったため、自動の起動を止めました。' + stopFailed, 'stop-failed'), '和田を停止できませんでした。3 回続けて起動が止まったため、自動の起動を止めました。' + stopFailed);
   assert.equal(announcement('waiting', 'idle', '和田', ''), null);
 });
 

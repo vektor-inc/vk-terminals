@@ -70,7 +70,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   function transition(entry, { status = entry.record.status, reason = '', failures = entry.record.failures, needsRestart = entry.needsRestart, engine = entry.record.engine } = {}) {
     Object.assign(entry.record, { status, reason, failures,
       error: reason ? residentMessage(reason, engine) : '' });
-    if (failures >= MAX_FAILURES && reason && !['cli-missing', 'claude-outdated', 'record-corrupt', 'duplicate-panes'].includes(reason)) {
+    // stop-failed は起動の失敗ではなく、停止のやり直しが続いているため、「自動の起動を止めました」を付けない。
+    if (failures >= MAX_FAILURES && reason && !['cli-missing', 'claude-outdated', 'record-corrupt', 'duplicate-panes', 'stop-failed'].includes(reason)) {
       entry.record.error = '3 回続けて起動が止まったため、自動の起動を止めました。' + entry.record.error;
     }
     entry.needsRestart = needsRestart;

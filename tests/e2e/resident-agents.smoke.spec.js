@@ -34,6 +34,13 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await modal.locator('#knowledge-mode-1-true').check();
     await modal.getByRole('button', { name: '保存', exact: true }).click();
     await expect(modal.locator('.resident-warning')).toContainText('この場所は現在見つかりません');
+    // 保存後の入力も現在の定義へ反映し、再起動して確認する。
+    const correctedPath = running.tmpHome;
+    await modal.locator('#knowledge-0-path').fill(correctedPath);
+    await expect(modal.locator('.resident-list')).toContainText('未保存');
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(modal.locator('.resident-warning')).toHaveCount(0);
+    await expect(modal.getByRole('button', { name: '保存', exact: true })).toBeFocused();
     await modal.getByRole('button', { name: '複製', exact: true }).click();
     await expect(modal.getByLabel('名前（必須）', { exact: true })).toHaveValue('Wada のコピー');
     await modal.getByLabel('名前（必須）', { exact: true }).fill(' wada ');
@@ -54,11 +61,15 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     win = running.win;
     await open();
     await win.locator('.resident-list button').filter({ hasText: 'Copy' }).click();
+    await expect(win.locator('.resident-list button').filter({ hasText: 'Copy' })).toBeFocused();
+    await expect(win.locator('.resident-modal .settings-msg')).toHaveText('');
+    await expect(win.locator('#knowledge-0-path')).toHaveValue(correctedPath);
     await expect(win.getByLabel('ペルソナ', { exact: true })).toHaveValue('丁寧');
     await win.locator('.resident-modal').getByRole('button', { name: '削除', exact: true }).click();
     await expect(win.getByRole('button', { name: 'キャンセル', exact: true }).last()).toBeFocused();
     await win.getByRole('button', { name: '削除する', exact: true }).click();
     await expect(win.locator('.resident-list button')).toHaveCount(1);
+    await expect(win.locator('.resident-modal .settings-msg')).toHaveText('『Copy』を削除しました。');
     await win.keyboard.press('Escape');
     await expect(win.locator('.resident-modal')).toHaveCount(0);
   } finally { if (running) await closeApp(running); }

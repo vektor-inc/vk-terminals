@@ -4754,14 +4754,15 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-list [aria-current="true"] { border-left-color: currentColor; font-weight: bold; }
 .resident-list small { display: block; font-weight: normal; }
 .resident-editor { display: grid; gap: 24px; min-width: 0; }
-.resident-modal fieldset { margin: 0; padding: 16px; border: 1px solid currentColor; min-width: 0; display: grid; gap: 16px; }
+.resident-modal fieldset { margin: 0; padding: 16px; border: 1px solid #21262d; border-radius: 6px; min-width: 0; display: grid; gap: 16px; }
 .resident-field { display: grid; gap: 8px; }
-.resident-field :where(input, select, textarea) { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: inherit; border: 1px solid currentColor; border-radius: 4px; padding: 8px; }
+.resident-field :where(input, select, textarea) { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: #010409; border: 1px solid var(--vktm--color--border-interactive); border-radius: 4px; padding: 8px; }
 .resident-field :where(input, select) { height: 36px; }
 .resident-field textarea { min-height: 96px; resize: vertical; }
 .resident-modal p { margin: 0; line-height: 1.6; }
-.resident-warning { color: #b8860b; }
-.resident-entry { margin-bottom: 24px; }
+.resident-warning { color: #d29922; font-size: 12px; }
+.resident-modal .resident-knowledge, .resident-modal .resident-reading-mode { border: 0; padding: 0; }
+.resident-entry { margin-top: 24px; }
 @media (width < 700px) {
   .resident-layout { grid-template-columns: minmax(0, 1fr); }
   .resident-modal .confirm-actions { display: grid; grid-template-columns: 1fr; }
@@ -4772,3 +4773,7 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 
 .resident-reading-option { display: flex; align-items: baseline; gap: 8px; }
 .resident-reading-option input { margin: 0; flex-shrink: 0; }
+
+/* 共通の二次ボタンより優先し、削除の危険色を保つ。 */
+.resident-modal .settings-content-apitoken-btn-danger { background: #da3633; color: #fff; --vktm--color--border-override: #f85149; }
+.resident-modal .settings-content-apitoken-btn-danger:hover { background: #f85149; }

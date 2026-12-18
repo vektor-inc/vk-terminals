@@ -70,8 +70,9 @@ function createStore(directory) {
       const agent = normalize(value);
       const error = agent && nameError(agent, state.agents);
       if (!agent || error) return { ok: false, error: error || '入力の形式を確認してください。', field: error ? 'name' : null };
-      const agents = state.agents.filter(a => a.id !== agent.id);
-      agents.push(agent);
+      const agents = state.agents.slice();
+      const index = agents.findIndex(a => a.id === agent.id);
+      if (index < 0) agents.push(agent); else agents[index] = agent;
       write(agents);
       const missing = agent.knowledge.map(k => {
         try { const stat = fs.statSync(k.path); return !stat.isFile() && !stat.isDirectory(); }

@@ -16,7 +16,7 @@
         let confirming = false;
         const overlay = document.createElement('div');
         overlay.className = 'settings-overlay resident-overlay';
-        overlay.innerHTML = '<div class="settings-modal resident-modal" role="dialog" aria-modal="true" aria-labelledby="resident-title" tabindex="-1"><header><h2 id="resident-title">常駐エージェントの定義</h2><button type="button" class="resident-close">閉じる</button></header><div class="resident-layout"><nav aria-label="常駐エージェントの一覧"><button type="button" class="resident-add">追加</button><div class="resident-list"></div></nav><div class="resident-editor"></div></div><p class="settings-msg" role="status"></p></div>';
+        overlay.innerHTML = '<div class="settings-modal resident-modal" role="dialog" aria-modal="true" aria-labelledby="resident-title" tabindex="-1"><header><h2 id="resident-title">常駐エージェントの定義</h2><button type="button" class="resident-close settings-secondary-button">閉じる</button></header><div class="resident-layout"><nav aria-label="常駐エージェントの一覧"><button type="button" class="resident-add settings-secondary-button">追加</button><div class="resident-list"></div></nav><div class="resident-editor"></div></div><p class="settings-msg" role="status"></p></div>';
         document.body.append(overlay);
         const modal = overlay.firstElementChild;
         const list = modal.querySelector('.resident-list');
@@ -27,7 +27,7 @@
         const cleanup = () => { unescape(); untrap(); overlay.remove(); release(); };
         setFailureCleanup(cleanup);
         const dirty = () => draft && JSON.stringify(draft) !== baseline;
-        const message = text => { status.textContent = text; };
+        const message = (text, error = false) => { status.textContent = text; status.classList.toggle('ok', Boolean(text) && !error); status.classList.toggle('err', Boolean(text) && error); };
         // 確認も共通の重なり順・フォーカス管理を使い、Esc は最前面だけを閉じる。
         function confirm(title, body, choices) {
           if (confirming) return Promise.resolve('cancel');
@@ -52,6 +52,8 @@
           });
         }
         function renderList() {
+          // 一覧を作り直しても、操作していた定義のボタンへ戻す。
+          const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.id : null;
           list.replaceChildren();
           const rows = agents.slice();
           if (draft && !rows.some(a => a.id === draft.id)) rows.push(draft);
@@ -70,6 +72,7 @@
             button.onclick = () => { if (!current) transition(() => select(agent)); };
             list.append(button);
           }
+          if (focusedId) Array.from(list.querySelectorAll('button')).find(button => button.dataset.id === focusedId)?.focus();
         }
         function clearErrors() {
           editor.querySelectorAll('.settings-error, .resident-warning').forEach(el => el.remove());
@@ -89,9 +92,16 @@
           input.setAttribute('aria-describedby', `${input.dataset.help || ''} ${error.id}`.trim());
           input.after(error);
         }
+        let focusBeforeBusy;
         function setBusy(value) {
+          if (value) focusBeforeBusy = document.activeElement;
           busy = value;
+          modal.setAttribute('aria-busy', String(value));
           modal.querySelectorAll('input, select, textarea, button').forEach(input => { input.disabled = value; });
+          if (!value) {
+            const target = focusBeforeBusy?.isConnected ? focusBeforeBusy : list.querySelector('[aria-current="true"]') || modal.querySelector('.resident-add');
+            target.focus();
+          }
         }
         async function save() {
           if (!draft || busy || state.error) return false;
@@ -103,11 +113,11 @@
           else if (agents.some(a => a.id !== draft.id && a.name.trim().toLowerCase() === name.toLowerCase())) fail('resident-name', `『${name}』はすでに使われています。別の名前にしてください。`);
           if (draft.model && !models.isValidModelForEngine(draft.engine, draft.model)) fail('resident-model', 'モデル名の形式を確認してください。');
           draft.knowledge.forEach((k, index) => { if (!/^(\/|[A-Za-z]:[\\/])/.test(k.path)) fail(`knowledge-${index}-path`, 'ファイルまたはフォルダの絶対パスを入力してください。'); });
-          if (invalid) { message('入力に不備があります。赤字の項目を直してください。'); invalid.focus(); return false; }
+          if (invalid) { message('入力に不備があります。メッセージが出ている項目を直してください。', true); invalid.focus(); return false; }
           setBusy(true);
           try {
             const result = await ipc.invoke('resident-agents:save', draft);
-            if (!result.ok) { message(result.error); if (result.field) fieldError(editor.querySelector('#resident-name'), result.error); return false; }
+            if (!result.ok) { message(result.error, true); if (result.field) fieldError(editor.querySelector('#resident-name'), result.error); return false; }
             draft = result.agent;
             const index = agents.findIndex(a => a.id === draft.id);
             if (index < 0) agents.push(structuredClone(draft)); else agents[index] = structuredClone(draft);
@@ -115,7 +125,7 @@
             renderList();
             result.missing.forEach((missing, i) => { if (missing) fieldError(editor.querySelector(`#knowledge-${i}-path`), 'この場所は現在見つかりません。保存はしましたが、起動時に読めない場合があります。', true); });
             message('保存しました。'); return true;
-          } catch { message('保存できませんでした。もう一度お試しください。'); return false; }
+          } catch { message('保存できませんでした。もう一度お試しください。', true); return false; }
           finally { setBusy(false); }
         }
         async function transition(action, closing = false) {
@@ -140,7 +150,7 @@
           if (help) { const p = document.createElement('p'); p.className = 'settings-help'; p.id = `${key}-help`; p.textContent = help; input.dataset.help = p.id; input.setAttribute('aria-describedby', p.id); wrap.append(p); }
           parent.append(wrap); return input;
         }
-        function button(parent, text, action) { const el = document.createElement('button'); el.type = 'button'; el.textContent = text; el.onclick = action; parent.append(el); return el; }
+        function button(parent, text, action) { const el = document.createElement('button'); el.type = 'button'; el.className = 'settings-secondary-button'; el.textContent = text; el.onclick = action; parent.append(el); return el; }
         function group(parent, title) { const el = document.createElement('fieldset'); const legend = document.createElement('legend'); legend.textContent = title; el.append(legend); parent.append(el); return el; }
         function renderForm() {
           editor.replaceChildren();
@@ -151,26 +161,27 @@
           field(basic, 'resident-model', 'モデル', draft.model, v => draft.model = v, '空欄はエンジンの既定です。');
           field(basic, 'resident-role', '役割', draft.role, v => draft.role = v, '何を担当する常駐エージェントかを書きます。', 'textarea');
           field(basic, 'resident-persona', 'ペルソナ', draft.persona, v => draft.persona = v, '口調や性格を書きます。', 'textarea');
-          const knowledge = group(editor, '知識');
+          const knowledge = group(editor, '知識'); knowledge.className = 'resident-knowledge';
           const description = document.createElement('p'); description.textContent = '判断の土台にするファイルやフォルダを登録します。スキルコマンドとは別のものです。'; knowledge.append(description);
           if (!draft.knowledge.length) { const empty = document.createElement('p'); empty.textContent = '知識はまだ登録していません。'; knowledge.append(empty); }
+          // 保存で draft が置き換わるため、入力時に現在の知識を参照する。
           draft.knowledge.forEach((item, i) => {
             const section = group(knowledge, `知識 ${i + 1}`);
-            field(section, `knowledge-${i}-name`, '知識の名前', item.name, v => item.name = v);
-            field(section, `knowledge-${i}-path`, '場所', item.path, v => item.path = v, 'ファイルまたはフォルダの絶対パスを入力します。');
-            field(section, `knowledge-${i}-when`, '読むべき場面', item.when, v => item.when = v, '', 'textarea');
-            const mode = group(section, '読み込み方');
+            field(section, `knowledge-${i}-name`, '知識の名前', item.name, v => draft.knowledge[i].name = v);
+            field(section, `knowledge-${i}-path`, '場所', item.path, v => draft.knowledge[i].path = v, 'ファイルまたはフォルダの絶対パスを入力します。');
+            field(section, `knowledge-${i}-when`, '読むべき場面', item.when, v => draft.knowledge[i].when = v, '', 'textarea');
+            const mode = group(section, '読み込み方'); mode.className = 'resident-reading-mode';
             [false, true].forEach(always => {
               const input = document.createElement('input'); input.type = 'radio'; input.name = `knowledge-mode-${i}`; input.id = `knowledge-mode-${i}-${always}`; input.checked = item.alwaysRead === always;
-              input.onchange = () => { item.alwaysRead = always; renderList(); };
+              input.onchange = () => { draft.knowledge[i].alwaysRead = always; renderList(); };
               const label = document.createElement('label'); label.htmlFor = input.id; label.textContent = always ? '常に読み込む' : '必要な場面で読む（既定）';
               const option = document.createElement('div'); option.className = 'resident-reading-option'; option.append(input, label); mode.append(option);
             });
             button(section, 'この知識を削除', () => { draft.knowledge.splice(i, 1); renderForm(); renderList(); ((i > 0 && editor.querySelector(`#knowledge-${i - 1}-name`)) || editor.querySelector('.resident-knowledge-add')).focus(); }).setAttribute('aria-label', `知識 ${i + 1} を削除`);
           });
-          button(knowledge, '知識を追加', () => { draft.knowledge.push({ name: '', path: '', when: '', alwaysRead: false }); renderForm(); renderList(); editor.querySelector(`#knowledge-${draft.knowledge.length - 1}-name`).focus(); }).className = 'resident-knowledge-add';
+          button(knowledge, '知識を追加', () => { draft.knowledge.push({ name: '', path: '', when: '', alwaysRead: false }); renderForm(); renderList(); editor.querySelector(`#knowledge-${draft.knowledge.length - 1}-name`).focus(); }).classList.add('resident-knowledge-add');
           const actions = document.createElement('div'); actions.className = 'confirm-actions'; editor.append(actions);
-          button(actions, '保存', save);
+          button(actions, '保存', save).classList.add('settings-save');
           button(actions, '複製', () => transition(() => {
             const copy = structuredClone(draft); copy.id = crypto.randomUUID();
             const base = `${copy.name.trim()} のコピー`; let name = base; let n = 2;
@@ -185,20 +196,22 @@
             try {
               const index = agents.findIndex(a => a.id === draft.id);
               const result = await ipc.invoke('resident-agents:remove', draft.id);
-              if (!result.ok) { message(result.error); return; }
+              if (!result.ok) { message(result.error, true); return; }
+              const deletedName = draft.name;
               agents = agents.filter(a => a.id !== draft.id); select(agents[Math.max(0, Math.min(index, agents.length - 1))]);
+              message(`『${deletedName}』を削除しました。`);
               (list.querySelector('[aria-current="true"]') || modal.querySelector('.resident-add')).focus();
-            } catch { message('削除できませんでした。'); } finally { setBusy(false); }
-          });
+            } catch { message('削除できませんでした。', true); } finally { setBusy(false); }
+          }).classList.add('settings-content-apitoken-btn-danger');
         }
-        function select(agent, fresh = false) { draft = agent ? structuredClone(agent) : null; baseline = fresh ? '' : JSON.stringify(draft); renderList(); renderForm(); }
+        function select(agent, fresh = false) { message(''); draft = agent ? structuredClone(agent) : null; baseline = fresh ? '' : JSON.stringify(draft); renderList(); renderForm(); }
         modal.querySelector('.resident-add').onclick = () => transition(() => { select({ id: crypto.randomUUID(), engine: 'claude', model: '', name: '', role: '', persona: '', knowledge: [] }, true); editor.querySelector('#resident-name').focus(); });
         const close = () => transition(cleanup, true);
         modal.querySelector('.resident-close').onclick = close;
         unescape = escapeLayers.register(close);
         untrap = focusTraps.activate(modal, { initialFocus: modal });
         select(agents.find(a => a.id === id) || agents[0]);
-        if (state.error) { message(state.error); modal.querySelector('.resident-add').disabled = true; }
+        if (state.error) { message(state.error, true); modal.querySelector('.resident-add').disabled = true; }
       });
     };
   }

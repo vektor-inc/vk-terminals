@@ -37,3 +37,16 @@ test('定義の保存・再読込・更新・削除と破損時の上書き防�
     assert.equal(fs.readFileSync(path.join(directory, 'resident-agents.json'), 'utf8'), value);
   }
 });
+
+test('既存定義の保存で並び順と先頭の定義を変えない', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-order-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const store = createStore(directory);
+  for (const [id, name] of [['one', '先頭'], ['two', '中央'], ['three', '末尾']]) {
+    assert.equal(store.save({ ...agent, id, name }).ok, true);
+  }
+  for (const [id, name] of [['one', '先頭更新'], ['two', '中央更新']]) {
+    assert.equal(store.save({ ...agent, id, name }).ok, true);
+    assert.deepEqual(createStore(directory).read().agents.map(value => value.id), ['one', 'two', 'three']);
+  }
+});

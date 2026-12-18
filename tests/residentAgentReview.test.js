@@ -10,33 +10,78 @@ const { residentMessage } = require('../utils/residentAgentErrors');
 const UUID = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
 
-test('A7: Codex の会話切替を追跡し、子会話・曖昧な分岐では推測しない', t => {
+// 実ファイルの更新時刻を固定し、同じ CLI が複数会話を開く状態を再現する。
+function conversationFixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-conversation-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const directory = path.join(root, 'sessions/2026/12/18'); fs.mkdirSync(directory, { recursive: true });
-  function rollout(id, source) {
+  const files = new Map();
+  const rollout = (id, source, time = 100) => {
     const file = path.join(directory, `rollout-date-${id}.jsonl`);
     fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id, source, base_instructions: { text: 'x'.repeat(24000) } } }) + '\n');
+    fs.utimesSync(file, time, time); files.set(id, file);
     return 'n' + file;
+  };
+  let output = '';
+  return { rollout, files, output: value => { output = value; },
+    execute: command => command === 'ps' ? '10 1\n11 10\n12 11\n20 1' : output };
+}
+
+test('A7: /new 後の初回書き込みがある cli 会話を選ぶ', t => {
+  const f = conversationFixture(t);
+  f.output(['p11', f.rollout(UUID, 'cli', 100), f.rollout(OTHER, 'cli', 200)].join('\n'));
+  assert.equal(ownedCodexConversation(10, f.execute), OTHER);
+});
+
+test('A7: 元の会話に戻って書き込むと元の ID を選ぶ', t => {
+  const f = conversationFixture(t);
+  f.output(['p11', f.rollout(UUID, 'cli', 300), f.rollout(OTHER, 'cli', 200)].join('\n'));
+  assert.equal(ownedCodexConversation(10, f.execute), UUID);
+});
+
+test('A7: 遅延書き込みで旧会話に戻っても次の書き込みで新会話を選び直す', t => {
+  const f = conversationFixture(t);
+  f.output(['p11', f.rollout(UUID, 'cli', 100), f.rollout(OTHER, 'cli', 200)].join('\n'));
+  assert.equal(ownedCodexConversation(10, f.execute), OTHER);
+  fs.utimesSync(f.files.get(UUID), 300, 300);
+  assert.equal(ownedCodexConversation(10, f.execute), UUID);
+  fs.utimesSync(f.files.get(OTHER), 400, 400);
+  assert.equal(ownedCodexConversation(10, f.execute), OTHER);
+});
+
+test('A7: 最新時刻が同じなら null、同じファイルの複数 FD は重複候補にしない', t => {
+  const f = conversationFixture(t);
+  const parent = f.rollout(UUID, 'cli');
+  f.output(['p11', parent, parent].join('\n'));
+  assert.equal(ownedCodexConversation(10, f.execute), UUID);
+  f.output(['p11', parent, f.rollout(OTHER, 'cli')].join('\n'));
+  assert.equal(ownedCodexConversation(10, f.execute), null);
+});
+
+test('A27: cli と未知の種別が同時に開いていても cli を選ぶ', t => {
+  const f = conversationFixture(t);
+  const parent = f.rollout(UUID, 'cli');
+  for (const source of [{ subagent: { thread_spawn: { parent_thread_id: UUID, depth: 1 } } },
+    { subagent: { other: 'guardian' } }, { internal: 'unknown' }, 'future', null,
+    { subagent: {} }, { subagent: { thread_spawn: null } }, { subAgent: {} }]) {
+    const child = f.rollout(OTHER, source, 500);
+    f.output(['p11', parent, child].join('\n'));
+    assert.equal(ownedCodexConversation(10, f.execute), UUID);
+    f.output(['p11', child].join('\n'));
+    assert.equal(ownedCodexConversation(10, f.execute), null);
   }
-  const parent = rollout(UUID, 'cli');
-  const child = rollout(OTHER, { subagent: { thread_spawn: { parent_thread_id: UUID, depth: 1, agent_path: '/child', agent_nickname: 'Child', agent_role: null } } });
-  let output = [parent, child].join('\n');
-  const execute = command => command === 'ps' ? '10 1\n11 10' : output;
-  assert.equal(ownedCodexConversation(10, execute), UUID);
-  output = child;
-  assert.equal(ownedCodexConversation(10, execute), null);
-  // 未確認の内部種別や壊れた形では既存 ID を維持する。
-  for (const source of [{ subagent: { other: 'guardian' } }, { internal: 'unknown' },
-    { subagent: {} }, { subagent: { thread_spawn: null } }, { subagent: { future: {} } },
-    { subAgent: { thread_spawn: {} } }, { subagent: { thread_spawn: { parent_thread_id: UUID, depth: 1 } }, future: true }]) {
-    output = [parent, rollout(OTHER, source)].join('\n');
-    assert.equal(ownedCodexConversation(10, execute), null);
+});
+
+test('A7: 内側の別 Codex と他ペインの新しい cli 会話を選ばない', t => {
+  const f = conversationFixture(t);
+  const parent = f.rollout(UUID, 'cli', 100);
+  const nested = f.rollout(OTHER, 'cli', 500);
+  // lsof の列挙順に依存せず、起動 CLI に最も近い保持プロセスを選ぶ。
+  for (const output of [[ 'p12', nested, 'p11', parent, 'p20', nested ],
+    [ 'p11', parent, 'p12', nested ], [ 'p10', parent, 'p11', nested ]]) {
+    f.output(output.join('\n'));
+    assert.equal(ownedCodexConversation(10, f.execute), UUID);
   }
-  output = rollout(OTHER, 'cli');
-  assert.equal(ownedCodexConversation(10, execute), OTHER);
-  output += '\n' + parent;
-  assert.equal(ownedCodexConversation(10, execute), null);
 });
 
 test('U1: 理由コードから日本語の実行できる復旧手順を返す', () => {
@@ -105,8 +150,8 @@ test('A7: 途中・上限超過・壊れた候補が混じると既存IDを上�
   const dir = path.join(root, 'sessions/2026/12/18'); fs.mkdirSync(dir, { recursive: true });
   const file = id => path.join(dir, `rollout-date-${id}.jsonl`);
   fs.writeFileSync(file(UUID), JSON.stringify({ type: 'session_meta', payload: { id: UUID, source: 'cli', base_instructions: { text: 'x'.repeat(24000) } } }) + '\n');
-  const execute = command => command === 'ps' ? '10 1' : 'n' + file(OTHER) + '\nn' + file(UUID);
-  for (const bad of ['{', 'x'.repeat(1024 * 1024 + 1), '{}\n']) {
+  const execute = command => command === 'ps' ? '10 1' : 'p10\nn' + file(OTHER) + '\nn' + file(UUID);
+  for (const bad of ['{', 'x'.repeat(1024 * 1024 + 1), '{}\n', JSON.stringify({ type: 'session_meta', payload: { id: UUID, source: 'future' } }) + '\n']) {
     fs.writeFileSync(file(OTHER), bad);
     assert.equal(ownedCodexConversation(10, execute), null);
   }

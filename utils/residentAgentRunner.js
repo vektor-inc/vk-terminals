@@ -46,47 +46,52 @@ function resolveCodexDefault(cwd) {
 function ownedCodexConversation(pid, execute = execFileSync, read = fs.readSync) {
   try {
     const rows = execute('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8', timeout: 2000 }).trim().split('\n').map(line => line.trim().split(/\s+/).map(Number));
-    const owned = new Set([pid]);
+    const distances = new Map([[pid, 0]]);
     let added;
-    do { added = false; for (const [child, parent] of rows) if (owned.has(parent) && !owned.has(child)) { owned.add(child); added = true; } } while (added);
-    const output = execute('lsof', ['-a', '-p', [...owned].join(','), '-Fn'], { encoding: 'utf8', timeout: 2000, maxBuffer: 4 * 1024 * 1024 });
-    const ids = new Set();
-    let unknown = false;
+    do { added = false; for (const [child, parent] of rows) if (distances.has(parent) && !distances.has(child)) { distances.set(child, distances.get(parent) + 1); added = true; } } while (added);
+    const output = execute('lsof', ['-a', '-p', [...distances.keys()].join(','), '-Fn'], { encoding: 'utf8', timeout: 2000, maxBuffer: 4 * 1024 * 1024 });
+    // 内側で起動された別 CLI の会話を拾わないよう、最も近い保持プロセスだけに絞る。
+    let distance;
+    let nearest = Infinity;
+    const files = new Map();
     for (const line of output.split('\n')) {
+      if (/^p\d+$/.test(line)) { distance = distances.get(Number(line.slice(1))); continue; }
       const match = line.match(/^n.*\/sessions\/\d{4}\/\d{2}\/\d{2}\/rollout-.*-([0-9a-f-]{36})\.jsonl$/i);
-      if (match && isValidConversationId(match[1])) {
-        // 子孫 CLI の rollout も開くため、サブエージェントの会話は候補にしない。
-        let fd;
-        try {
-          fd = fs.openSync(line.slice(1), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-          if (!fs.fstatSync(fd).isFile()) throw new Error('not a rollout file');
-          // 実際の session_meta は 20KB を超える。改行まで読み、異常な入力には上限を設ける。
-          const buffer = Buffer.alloc(1024 * 1024);
-          let count = 0;
-          let end = -1;
-          while (count < buffer.length && end < 0) {
-            const size = read(fd, buffer, count, Math.min(8192, buffer.length - count), count);
-            if (!size) break;
-            end = buffer.indexOf(10, count);
-            count += size;
-          }
-          if (end < 0 || end >= count) throw new Error('incomplete rollout header');
-          const header = JSON.parse(buffer.subarray(0, end).toString('utf8'));
-          if (header.type !== 'session_meta' || header.payload?.id !== match[1]) throw new Error('invalid rollout header');
-          const source = header.payload.source;
-          const child = source?.subagent?.thread_spawn;
-          if (source === 'cli') ids.add(match[1]);
-          // 対話 CLI の実記録で確認した種別だけを除外し、未知の形は曖昧として扱う。
-          else if (!(source && Object.keys(source).length === 1
-            && source.subagent && Object.keys(source.subagent).length === 1
-            && child && typeof child === 'object' && !Array.isArray(child)
-            && isValidConversationId(child.parent_thread_id)
-            && Number.isSafeInteger(child.depth) && child.depth > 0)) unknown = true;
-        } catch { unknown = true; } // 不明な候補があれば現在の ID を保持する。
-        finally { if (fd !== undefined) fs.closeSync(fd); }
-      }
+      if (distance === undefined || !match || !isValidConversationId(match[1]) || distance > nearest) continue;
+      if (distance < nearest) { files.clear(); nearest = distance; }
+      files.set(line.slice(1), match[1]);
     }
-    return !unknown && ids.size === 1 ? [...ids][0] : null;
+    const ids = new Map();
+    let unknown = false;
+    for (const [file, id] of files) {
+      let fd;
+      try {
+        fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        const stat = fs.fstatSync(fd, { bigint: true });
+        if (!stat.isFile()) throw new Error('not a rollout file');
+        // 実際の session_meta は 20KB を超える。改行まで読み、異常な入力には上限を設ける。
+        const buffer = Buffer.alloc(1024 * 1024);
+        let count = 0;
+        let end = -1;
+        while (count < buffer.length && end < 0) {
+          const size = read(fd, buffer, count, Math.min(8192, buffer.length - count), count);
+          if (!size) break;
+          end = buffer.indexOf(10, count);
+          count += size;
+        }
+        if (end < 0 || end >= count) throw new Error('incomplete rollout header');
+        const header = JSON.parse(buffer.subarray(0, end).toString('utf8'));
+        if (header.type !== 'session_meta' || header.payload?.id !== id) throw new Error('invalid rollout header');
+        // 正しい先頭行なら、cli 以外は種別の形によらず除外する。
+        if (header.payload.source === 'cli') ids.set(id, stat.mtimeNs);
+      } catch { unknown = true; } // 不明な候補があれば現在の ID を保持する。
+      finally { if (fd !== undefined) fs.closeSync(fd); }
+    }
+    if (unknown || !ids.size) return null;
+    // /new・/resume 後の書き込みを追う。同時刻なら前の ID を保つ。
+    const latest = [...ids.values()].reduce((a, b) => a > b ? a : b);
+    const newest = [...ids].filter(([, time]) => time === latest);
+    return newest.length === 1 ? newest[0][0] : null;
   } catch { return null; } // 未特定なら、他ペインの会話を推測しない。
 }
 async function run(file) {

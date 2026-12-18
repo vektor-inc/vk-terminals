@@ -107,19 +107,26 @@ for (const engine of ['claude', 'codex']) {
       expect((await states(win))[0].termId).toBe(recoveryTermId);
       expect((await states(win))[0].reason).toBe('cli-exited');
       expect((await states(win))[0].error).toContain('定義を直して保存');
-      // A10/U2: アプリを起動し直しても異常ペインを表示し、修正保存で復旧する。
+      // A16/U4: アプリの再起動で回数を戻し、再び上限に達した後は同内容の保存でも復旧する。
       await restartApp(running); win = running.win;
+      await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(6);
+      await expect.poll(async () => (await states(win))[0]?.status).toBe('running');
+      expect((await states(win))[0].failures).toBe(0);
+      for (let index = 6; index <= 8; index++) {
+        process.kill(launches(tmpHome)[index - 1].pid, 'SIGTERM');
+        if (index < 8) await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(index + 1);
+      }
       await expect.poll(async () => (await states(win))[0]?.status).toBe('error');
       const retainedTermId = (await states(win))[0].termId;
       expect(retainedTermId).not.toBeNull();
-      await ipc(win, 'save', { ...definition(engine), role: 'RECOVERED_DEFINITION' });
-      await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(6);
+      await ipc(win, 'save', { ...definition(engine), role: 'ROLE_GAMMA', model: '' });
+      await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(9);
       expect((await states(win))[0].termId).toBe(retainedTermId);
-      const deadPid = launches(tmpHome)[5].pid;
+      const deadPid = launches(tmpHome)[8].pid;
       const shellTerm = (await states(win))[0].termId;
       await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), shellTerm);
-      await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(7);
-      expect(launches(tmpHome)[6].id).toBe(first.conversationId);
+      await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(10);
+      expect(launches(tmpHome)[9].id).toBe(first.conversationId);
       await expect.poll(() => { try { process.kill(deadPid, 0); return true; } catch { return false; } }).toBe(false);
       await ipc(win, 'remove', 'resident-one');
       await expect.poll(() => states(win)).toEqual([]);

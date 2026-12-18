@@ -49,6 +49,27 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await modal.getByLabel('名前（必須）', { exact: true }).fill('Copy');
     await modal.getByRole('button', { name: '保存', exact: true }).click();
     await expect(modal.locator('[role="status"]').last()).toContainText('保存しました');
+    // 未保存の確認を各入口からキャンセルすると、元の操作へ戻る。
+    await modal.getByLabel('ペルソナ', { exact: true }).fill('確認用');
+    const original = modal.locator('.resident-list button').filter({ hasText: 'Wada' });
+    for (const opener of [original, modal.getByRole('button', { name: '追加', exact: true }), modal.getByRole('button', { name: '複製', exact: true }), modal.getByRole('button', { name: '閉じる', exact: true }), modal.getByRole('button', { name: '削除', exact: true })]) {
+      await opener.focus();
+      await win.keyboard.press('Enter');
+      await win.getByRole('button', { name: 'キャンセル', exact: true }).last().click();
+      await expect(opener).toBeFocused();
+    }
+    // 保存・破棄のどちらで移動しても、新しい選択項目へ着地する。
+    await original.focus();
+    await win.keyboard.press('Enter');
+    await win.getByRole('button', { name: '保存して移動', exact: true }).click();
+    await expect(modal.locator('[aria-current="true"]')).toContainText('Wada');
+    await expect(modal.locator('[aria-current="true"]')).toBeFocused();
+    await modal.getByLabel('ペルソナ', { exact: true }).fill('破棄する変更');
+    await modal.locator('.resident-list button').filter({ hasText: 'Copy' }).focus();
+    await win.keyboard.press('Enter');
+    await win.getByRole('button', { name: '破棄して移動', exact: true }).click();
+    await expect(modal.locator('[aria-current="true"]')).toContainText('Copy');
+    await expect(modal.locator('[aria-current="true"]')).toBeFocused();
     await modal.getByLabel('ペルソナ', { exact: true }).fill('丁寧');
     await win.keyboard.press('Escape');
     await expect(win.locator('.confirm-modal')).toBeVisible();

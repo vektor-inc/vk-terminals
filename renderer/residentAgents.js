@@ -31,6 +31,7 @@
         // 確認も共通の重なり順・フォーカス管理を使い、Esc は最前面だけを閉じる。
         function confirm(title, body, choices) {
           if (confirming) return Promise.resolve('cancel');
+          const opener = document.activeElement;
           confirming = true;
           return new Promise(resolve => {
             const cover = document.createElement('div');
@@ -48,7 +49,12 @@
             document.body.append(cover);
             const undoEscape = escapeLayers.register(() => close('cancel'));
             const undoTrap = focusTraps.activate(cover.firstElementChild, { initialFocus: buttons[0] });
-            function close(key) { undoEscape(); undoTrap(); cover.remove(); confirming = false; resolve(key); }
+            function close(key) {
+              undoEscape(); undoTrap(); cover.remove(); confirming = false;
+              // 確認を閉じたら、背後の操作元へ戻してフォーカスの消失を防ぐ。
+              if (opener?.isConnected && modal.contains(opener)) opener.focus();
+              resolve(key);
+            }
           });
         }
         function renderList() {
@@ -69,7 +75,11 @@
             const detail = document.createElement('small');
             detail.textContent = `${value.engine === 'codex' ? 'Codex' : 'Claude Code'}・${value.model || 'エンジンの既定'}`;
             button.append(detail);
-            button.onclick = () => { if (!current) transition(() => select(agent)); };
+            button.onclick = () => { if (!current) transition(() => {
+              select(agent);
+              // 保存中の一覧再描画で操作元が消えても、移動先へ確実に着地する。
+              list.querySelector('[aria-current="true"]').focus();
+            }); };
             list.append(button);
           }
           if (focusedId) Array.from(list.querySelectorAll('button')).find(button => button.dataset.id === focusedId)?.focus();
@@ -99,7 +109,7 @@
           modal.setAttribute('aria-busy', String(value));
           modal.querySelectorAll('input, select, textarea, button').forEach(input => { input.disabled = value; });
           if (!value) {
-            const target = focusBeforeBusy?.isConnected ? focusBeforeBusy : list.querySelector('[aria-current="true"]') || modal.querySelector('.resident-add');
+            const target = focusBeforeBusy?.isConnected && modal.contains(focusBeforeBusy) ? focusBeforeBusy : list.querySelector('[aria-current="true"]') || modal.querySelector('.resident-add');
             target.focus();
           }
         }

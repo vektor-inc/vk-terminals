@@ -224,5 +224,6 @@ test('ペインの解放が確定したら、番号・ランタイムの token�
   assert.equal(view.status, 'stopped');
   assert.equal(view.termId, null);
   assert.ok(!view.ownerToken);
+  assert.equal('ownerToken' in w.files.read('one'), false); // 保存された記録にも残らない（null で保存すると、記録の検証で読めなくなる）
   assert.equal(w.runtime.rememberConversation('one', original.token, original.conversationId), false); // ランタイムの token も消えている
 });

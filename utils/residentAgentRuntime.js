@@ -97,7 +97,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   // ペインの解放が確定したとき、番号・トークン・記録の持ち主のトークンを一緒に消す。
   function clearPane(entry) {
-    entry.record.termId = null; entry.token = null; entry.record.ownerToken = null;
+    entry.record.termId = null; entry.token = null; delete entry.record.ownerToken; // 記録の検証は ownerToken の null を認めないため、項目ごと消す。
   }
   async function release(entry) {
     if (!entry.record.termId) return;

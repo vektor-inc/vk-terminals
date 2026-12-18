@@ -120,7 +120,7 @@ function createHarness() {
     VKShell: { beep: () => beeps.push(now) },
     VKIpc: { on: (name, fn) => { handlers[name] = fn; } },
     isPaneDisplayWaiting: (t) => t.waiting === true,
-    recomputeStatus: () => {},
+    recomputeStatus: () => {}, schedulePaneLayoutSave: () => {},
     scheduleWaitingCheck: () => {},
     clearWaitingCheckTimer: (t) => { t.waitingCheckTimer = null; },
     formatCwd: (p) => p,

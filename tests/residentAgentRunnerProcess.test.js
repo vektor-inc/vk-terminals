@@ -95,3 +95,50 @@ test('最初のプロセス表の取得が失敗しても、CLI の起動前に�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// 結果ファイルの保存が一時的に失敗する（ディスク容量不足など）状況を、rename の失敗で再現する。
+// 実行中（CLI の起動後）と、CLI の終了を書く段階で、それぞれ2回だけ失敗させる。
+const FAILING_SAVE_PRELOAD = PRELOAD + `
+const renameSync = fs.renameSync;
+const bump = name => { const file = process.env.FAKE_DIR + '/fail-' + name; fs.appendFileSync(file, 'x'); return fs.statSync(file).size; };
+fs.renameSync = (from, to) => {
+  if (String(to).endsWith('.result')) {
+    const phase = fs.existsSync(process.env.FAKE_DIR + '/stop') ? 'exit' : fs.existsSync(process.env.FAKE_DIR + '/main-started') ? 'run' : null;
+    if (phase && bump(phase) <= 2) throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+  }
+  return renameSync(from, to);
+};
+`;
+
+test('結果ファイルの保存が一時的に失敗しても、起動時刻と終了の記録を書き終えるまで再試行し、ランナーは落ちない', async () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-runner-')));
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'codex'), FAKE_CODEX, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'preload.js'), FAILING_SAVE_PRELOAD);
+  const file = path.join(dir, 'launch.json');
+  const result = file + '.result';
+  fs.writeFileSync(file, JSON.stringify({ engine: 'codex', model: '', conversationId: UUID, token: 'token-2', instructionsFile: path.join(dir, 'instructions.md') }), { mode: 0o600 });
+  const child = spawn(process.execPath, ['-r', path.join(dir, 'preload.js'), RUNNER, file], {
+    env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, FAKE_DIR: dir, FAKE_RESULT: result }, stdio: 'ignore',
+  });
+  const exited = new Promise(resolve => child.on('exit', code => resolve(code)));
+  try {
+    await until(() => fs.existsSync(path.join(dir, 'main-started')), '本体の CLI の起動');
+    // 起動時刻は取れていても、保存に失敗した周期のあとも、書き込みだけを再試行して保存し終える。
+    const saved = await until(() => { const value = readJson(result); return value?.lstart ? value : null; }, '起動時刻の保存', 15000);
+    assert.equal(saved.pid, child.pid);
+    assert.equal(fs.statSync(path.join(dir, 'fail-run')).size, 3);
+    // CLI の終了の記録が保存に失敗しても、ランナーは落ちず、再試行して exited を書く。
+    fs.writeFileSync(path.join(dir, 'stop'), '');
+    assert.equal(await exited, 0);
+    const final = readJson(result);
+    assert.equal(final.exited, true);
+    assert.equal(final.reason, 'cli-exited');
+    assert.equal(fs.statSync(path.join(dir, 'fail-exit')).size, 3);
+  } finally {
+    child.kill('SIGKILL');
+    try { process.kill(Number(fs.readFileSync(path.join(dir, 'main-started'), 'utf8')), 'SIGKILL'); } catch { /* 終了済み */ }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

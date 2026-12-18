@@ -525,3 +525,39 @@ test('復元で所有権を照合した直後に生存確認を1回行い、確�
   assert.equal(failing.f.runtime.states()[0].liveConfirmed, false);
   await unknown.f.runtime.close(); await confirmed.f.runtime.close(); await failing.f.runtime.close();
 });
+
+test('A14: 復元直後の生存確認が遅くても、後続の定義の登録・停止を塞がず、確認の間の変更で古い結果の印を付けない', { timeout: 5000 }, async () => {
+  const record = (id, termId) => ({ version: 1, id, engine: 'claude', stopped: false, status: 'running', termId, conversationId: UUID, failures: 0, error: '', definitionHash: '' });
+  const stored = new Map([['one', record('one', '5')], ['two', record('two', '6')], ['gone', record('gone', '7')]]);
+  const aliveCalls = [];
+  let releaseFirst;
+  const f = fixture({
+    files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, list: () => [...stored.values()].map(value => ({ ...value })),
+      save: value => stored.set(value.id, { ...value }), remove: id => stored.delete(id) },
+    restore: async request => ({ ...request, token: UUID }),
+    // 'one' の最初の確認だけ、解放されるまで終わらない。
+    alive: request => {
+      aliveCalls.push(request.id);
+      return request.id === 'one' && aliveCalls.filter(id => id === 'one').length === 1 ? new Promise(resolve => { releaseFirst = resolve; }) : Promise.resolve(true);
+    },
+  });
+  const stateOf = id => f.runtime.states().find(state => state.id === id);
+  // 先頭の定義の確認が終わらなくても、reconcile は完了し、後続の定義が登録される。
+  await f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
+  assert.deepEqual(f.runtime.states().map(state => state.id).sort(), ['one', 'two']);
+  assert.equal(stateOf('one').liveConfirmed, false);
+  // 後続のカードの停止は「見つからない」で失敗せず、キューも塞がれていない。
+  await f.runtime.stop('two');
+  assert.equal(stateOf('two').status, 'stopped');
+  // 削除対象の残存ペイン（定義に無いもの）は、生存確認を省いて削除される。
+  assert.equal(aliveCalls.includes('gone'), false);
+  assert.equal(stored.has('gone'), false);
+  // 確認の間に停止・再開が来たら、古い確認の結果で印を付けない（再開した新しい起動は、確認するまで未確認）。
+  await f.runtime.stop('one');
+  f.setLive(null);
+  await f.runtime.resume('one');
+  releaseFirst(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stateOf('one').liveConfirmed, false);
+  await f.runtime.close();
+});

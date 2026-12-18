@@ -308,7 +308,7 @@ async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 
     const log = [];
     new MutationObserver(() => { if (mount.section.querySelector('.resident-agents-live').textContent) log.push(mount.section.querySelector('.resident-agents-live').textContent); })
       .observe(mount.section.querySelector('.resident-agents-live'), { childList: true, characterData: true, subtree: true });
-    window.__fake = { mount, calls, log, pane };
+    window.__fake = { mount, calls, log, pane, sentences: () => log.flatMap(text => text.split('。')).filter(Boolean) };
   }, { state, pane, agents });
   await win.evaluate(() => window.__fake.mount.load());
 }
@@ -327,20 +327,20 @@ test('再開の応答がペイン無しの起動中なら読み上げず、動�
     await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('起動中');
     // 同じ読み上げ領域へ入る順序で、ここまでに読み上げが無かったことを確かめる。
     await win.evaluate(() => window.__fake.mount.announce('MARK-1'));
-    await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-1'))).toBe(true);
-    expect(await win.evaluate(() => window.__fake.log.filter(text => text.includes('再開しました')))).toEqual([]);
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-1'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.sentences().filter(text => text.includes('再開しました')))).toEqual([]);
     // ランナーだけが動いて CLI の生存を確かめていない間は、ペインがあっても読み上げない。
     await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: false }); });
     await win.evaluate(() => window.__fake.mount.announce('MARK-0'));
-    await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-0'))).toBe(true);
-    expect(await win.evaluate(() => window.__fake.log.filter(text => text.includes('再開しました')))).toEqual([]);
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-0'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.sentences().filter(text => text.includes('再開しました')))).toEqual([]);
     // 生存を確かめたら、一度だけ読み上げる。
     await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }));
-    await expect.poll(() => win.evaluate(() => window.__fake.log.filter(text => text === 'Fakeを再開しました').length)).toBe(1);
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().filter(text => text === 'Fakeを再開しました').length)).toBe(1);
     await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }));
     await win.evaluate(() => window.__fake.mount.announce('MARK-2'));
-    await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-2'))).toBe(true);
-    expect(await win.evaluate(() => window.__fake.log.filter(text => text === 'Fakeを再開しました').length)).toBe(1);
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-2'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.sentences().filter(text => text === 'Fakeを再開しました').length)).toBe(1);
   } finally { await closeApp(running); }
 });
 
@@ -358,8 +358,8 @@ test('再開の応答が起動中のあと、再試行の末に異常になっ�
     // 異常のあとで動き出した通知が来ても、前の再開の成功としては読み上げない。
     await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }); });
     await win.evaluate(() => window.__fake.mount.announce('MARK-1'));
-    await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-1'))).toBe(true);
-    expect(await win.evaluate(() => window.__fake.log.filter(text => text.includes('再開しました')))).toEqual([]);
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-1'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.sentences().filter(text => text.includes('再開しました')))).toEqual([]);
   } finally { await closeApp(running); }
 });
 
@@ -416,7 +416,7 @@ test('再開を待つ間に定義が読み直されても読み上げを失わ�
       return window.__fake.mount.load();
     });
     await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }); });
-    await expect.poll(() => win.evaluate(() => window.__fake.log.filter(text => text === 'Fakeを再開しました').length)).toBe(1);
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().filter(text => text === 'Fakeを再開しました').length)).toBe(1);
 
     // 削除された定義の待ちは、読み直しで終わり、あとから動き出しても読み上げない。
     await win.evaluate(() => { window.__fake.calls.states = [{ id: 'f2', status: 'stopped', termId: null }]; });
@@ -426,8 +426,8 @@ test('再開を待つ間に定義が読み直されても読み上げを失わ�
     await win.evaluate(() => { window.__fake.calls.agents = [window.__fake.calls.agents[0]]; window.__fake.calls.states = [{ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }]; return window.__fake.mount.load(); });
     await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f2', status: 'running', termId: 't9', liveConfirmed: true }));
     await win.evaluate(() => window.__fake.mount.announce('MARK-1'));
-    await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-1'))).toBe(true);
-    expect(await win.evaluate(() => window.__fake.log.filter(text => text === 'Otherを再開しました').length)).toBe(0);
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-1'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.sentences().filter(text => text === 'Otherを再開しました').length)).toBe(0);
   } finally { await closeApp(running); }
 });
 
@@ -825,10 +825,10 @@ test('再開を待つ間に定義の読み取り失敗や状態取得の失敗�
       await win.evaluate(() => window.__fake.calls.resolve['resident-agents:resume']([{ id: 'f1', status: 'starting', termId: null }]));
       await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
     };
-    const confirmedCount = () => win.evaluate(() => window.__fake.log.filter(text => text === 'Fakeを再開しました').length);
+    const confirmedCount = () => win.evaluate(() => window.__fake.sentences().filter(text => text === 'Fakeを再開しました').length);
     const markSeen = async mark => {
       await win.evaluate(text => window.__fake.mount.announce(text), mark);
-      await expect.poll(() => win.evaluate(text => window.__fake.log.includes(text), mark)).toBe(true);
+      await expect.poll(() => win.evaluate(text => window.__fake.sentences().includes(text), mark)).toBe(true);
     };
 
     // 1) 定義の読み取りが失敗（不正な JSON など）。画面はエラー文と「再読み込み」だけで、待ちは残る。
@@ -907,8 +907,8 @@ test('生存の確認前は起動中と表示し、処理中なら停止の確�
     await expect(badge).toHaveText('入力待ち');
     await win.evaluate(() => { window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true }); window.__fake.mount.sync(); });
     await win.evaluate(() => window.__fake.mount.announce('MARK-W'));
-    await expect.poll(() => win.evaluate(() => window.__fake.log.includes('MARK-W'))).toBe(true);
-    expect(await win.evaluate(() => window.__fake.log.filter(text => text === 'Fakeが入力待ちになりました').length)).toBe(1);
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-W'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.sentences().filter(text => text === 'Fakeが入力待ちになりました').length)).toBe(1);
   } finally { await closeApp(running); }
 });
 
@@ -936,5 +936,204 @@ test('表示中の常駐の停止を待つ間に格納済みペインのボタ�
     await expect(alpha.locator('.resident-card-badge')).toHaveText('停止中');
     await expect(button).toBeVisible();
     await expect(button).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 同時に起きた読み上げは1回にまとめる
+// @check 「再開しました」と「入力待ちになりました」が同じ通知で重なっても、複数カードの変化が重なっても、読み上げが漏れず、発生順で1回に入る。
+test('同時に予約された読み上げは、漏れずに発生順で1回にまとめて入り、同じ文は1つで、直前の読み上げをすぐ消さない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const agents = [{ id: 'f1', name: 'Fake', role: '' }, { id: 'f2', name: 'Other', role: '' }];
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'stopped', termId: null }, pane: { displayStatus: 'idle', backgroundWorkRunning: false }, agents });
+    await win.evaluate(() => { window.__fake.calls.states = [{ id: 'f1', status: 'stopped', termId: null }, { id: 'f2', status: 'running', termId: 't9', liveConfirmed: true }]; window.__fake.mount.sync(); });
+    // 再開の応答待ち（ペインが動き出すまで読み上げない）。
+    await win.locator('#fake-sidebar-root .resident-card[data-id="f1"] .resident-card-toggle').click();
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:resume']([{ id: 'f1', status: 'starting', termId: 't8' }, { id: 'f2', status: 'running', termId: 't9', liveConfirmed: true }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    // 1回の通知で、f1 の再開と f2 の入力待ちが同時に予約される。
+    await win.evaluate(() => {
+      window.__fake.calls.paneReady = true;
+      window.__fake.pane.displayStatus = 'waiting';
+      window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true });
+    });
+    await expect.poll(() => win.evaluate(() => window.__fake.log.length)).toBeGreaterThan(0);
+    const first = await win.evaluate(() => window.__fake.log.slice());
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatch(/^Fakeを再開しました。.+入力待ちになりました$/);
+    // 同じ文は1つ。反映のあとに届いた文は、直前の読み上げを消さずに次の1回で入る。
+    await win.evaluate(() => { const { announce } = window.__fake.mount; announce('A1'); announce('B1'); announce('A1'); });
+    await expect.poll(() => win.evaluate(() => window.__fake.log.at(-1))).toBe('A1。B1');
+    await win.evaluate(() => window.__fake.mount.announce('C1'));
+    await expect.poll(() => win.evaluate(() => window.__fake.log.at(-1))).toBe('C1');
+    expect(await win.evaluate(() => window.__fake.log.filter(text => text.includes('A1')).length)).toBe(1);
+    // 画面上でも、領域が直前の読み上げを消すのは、新しい読み上げを入れる直前だけ（次の反映までの間は残る）。
+    expect(await win.evaluate(() => window.__fake.mount.section.querySelector('.resident-agents-live').textContent)).toBe('C1');
+  } finally { await closeApp(running); }
+});
+
+// @title 再描画での格納一覧のフォーカスの戻り先（全要素）
+// @check 格納項目のフォーカスできる要素すべてについて、同じ要素・代わりの要素（同じ項目の「ターミナルを表示」）・戻さない、のとおりになる。格納一覧以外は残る。
+test('再描画で、格納項目のフォーカスできる要素は同じ要素か同じ項目の「ターミナルを表示」へ戻り、項目が消えたら戻さず、格納一覧以外の要素は残る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const ids = await win.evaluate(async () => {
+      const made = [];
+      for (let i = 0; i < 3; i++) made.push((await addPane(null, { noClaude: true })).paneId);
+      for (const id of made) stashPane(id);
+      Object.assign(terminals[made[0]], { apiTitle: 'タイトル', apiUrl: 'https://example.com/t', apiPrUrl: 'https://github.com/o/r/pull/1' });
+      terminals[made[1]].stashXtermOpen = true;
+      terminals[made[2]].lock = { close: false };
+      render();
+      return made;
+    });
+    const [first, second, third] = ids;
+    // 要素を取って（focus）、控え → 再描画 → 戻す。戻った先を（項目 ID・クラス）で返す。
+    const probe = ({ item, selector, mutate }) => win.evaluate(({ item, selector, mutate, ids }) => {
+      const el = document.querySelector(`.stash-item[data-id="${item}"] ${selector}`);
+      if (!el) return { missing: selector };
+      el.focus();
+      if (document.activeElement !== el) return { notFocused: selector };
+      const saved = captureRenderFocus();
+      if (mutate) new Function('ids', 'terminals', 'tree', mutate)(ids, terminals, tree);
+      render();
+      restoreRenderFocus(saved);
+      const active = document.activeElement;
+      return { item: active.closest?.('.stash-item')?.dataset.id || null, className: active.className, isBody: active === document.body };
+    }, { item, selector, mutate, ids: { first, second, third } });
+    const THIS = 'same';
+    const cases = [
+      // 同じ要素へ戻る（全件）
+      { name: '1枚目: タイトルのリンク', item: first, selector: 'a.pane-task-title-link', expect: THIS },
+      { name: '1枚目: PR のリンク', item: first, selector: '.pane-task-title a:not(.pane-task-title-link)', expect: THIS },
+      { name: '1枚目: 下へ移動', item: first, selector: '.btn-stash-down', expect: THIS },
+      { name: '1枚目: ターミナルを表示', item: first, selector: '.btn-stash-toggle', expect: THIS },
+      { name: '1枚目: グリッドへ戻す', item: first, selector: '.btn-stash-restore', expect: THIS },
+      { name: '1枚目: 閉じる', item: first, selector: '.btn-close', expect: THIS },
+      { name: '2枚目: 上へ移動', item: second, selector: '.btn-stash-up', expect: THIS },
+      { name: '2枚目: 下へ移動', item: second, selector: '.btn-stash-down', expect: THIS },
+      { name: '2枚目: ターミナルを表示', item: second, selector: '.btn-stash-toggle', expect: THIS },
+      { name: '2枚目: グリッドへ戻す', item: second, selector: '.btn-stash-restore', expect: THIS },
+      { name: '2枚目: 閉じる', item: second, selector: '.btn-close', expect: THIS },
+      { name: '2枚目: ターミナルの入力欄（xterm）', item: second, selector: '.term-container textarea', expect: THIS },
+      { name: '3枚目: 上へ移動', item: third, selector: '.btn-stash-up', expect: THIS },
+      { name: '3枚目: 閉じる（保護中）', item: third, selector: '.btn-close', expect: THIS },
+      // 代わりの要素（同じ項目の「ターミナルを表示」）へ戻る
+      { name: '代替: リンクが無くなる', item: first, selector: 'a.pane-task-title-link', mutate: "terminals[ids.first].apiUrl = '';", expect: 'btn-stash-toggle' },
+      { name: '代替: PR のリンクの種類が変わる', item: first, selector: '.pane-task-title a:not(.pane-task-title-link)', mutate: 'terminals[ids.first].apiPrMerged = true;', expect: 'btn-stash-toggle' },
+      { name: '代替: 先頭になり「上へ移動」が無効', item: second, selector: '.btn-stash-up', mutate: 'tree.stashOrder = [ids.second, ids.first, ids.third];', expect: 'btn-stash-toggle' },
+      { name: '代替: 末尾になり「下へ移動」が無効', item: second, selector: '.btn-stash-down', mutate: 'tree.stashOrder = [ids.first, ids.third, ids.second];', expect: 'btn-stash-toggle' },
+      { name: '代替: ターミナルを隠して入力欄が見えない', item: second, selector: '.term-container textarea', mutate: 'terminals[ids.second].stashXtermOpen = false;', expect: 'btn-stash-toggle' },
+      // 戻さない（項目が一覧から消える）
+      { name: '戻さない: グリッドへ戻って項目が消える', item: third, selector: '.btn-stash-restore', mutate: 'unstashPane(ids.third, { renderNow: false });', expect: 'body' },
+    ];
+    // ケースごとに状態を作り直す（前のケースの変更を持ち越さない）。
+    const reset = () => win.evaluate(ids => {
+      for (const id of ids.all) if (tree.order.includes(id)) stashPane(id, { renderNow: false });
+      tree.stashOrder = ids.all.slice();
+      terminals[ids.first].apiUrl = 'https://example.com/t'; terminals[ids.first].apiPrMerged = false;
+      terminals[ids.second].stashXtermOpen = true;
+      render();
+    }, { first, second, third, all: ids });
+    const results = [];
+    for (const item of cases) {
+      await reset();
+      const result = await probe(item);
+      const fine = item.expect === THIS ? result.item === item.item && !result.isBody && result.className === await win.evaluate(({ item, selector }) => document.querySelector(`.stash-item[data-id="${item}"] ${selector}`)?.className, item)
+        : item.expect === 'body' ? result.isBody === true
+          : result.item === item.item && String(result.className).includes(item.expect);
+      results.push({ name: item.name, fine, result });
+    }
+    expect(results.filter(entry => !entry.fine), JSON.stringify(results.filter(entry => !entry.fine))).toEqual([]);
+    expect(results).toHaveLength(cases.length);
+
+    // 格納一覧以外（他のサイドバーのグループ・常駐のカード・アドオンのウィジェット・アプリ内ブラウザの欄）は、同じ要素のまま残る。
+    await win.evaluate(() => {
+      const holder = document.getElementById('addon-widget-lists');
+      const button = document.createElement('button'); button.id = 'probe-addon'; button.textContent = 'probe'; holder.append(button);
+      setInternalBrowserOpen(true, { focus: 'preserve' });
+    });
+    const others = ['#sidebar-settings button', '.resident-card-main', '#probe-addon', '.internal-browser-url'];
+    for (const selector of others) {
+      const outcome = await win.evaluate(selector => {
+        const el = document.querySelector(selector);
+        if (!el) return 'missing';
+        el.focus();
+        if (document.activeElement !== el) return 'notFocused';
+        const saved = captureRenderFocus();
+        render();
+        restoreRenderFocus(saved);
+        return document.activeElement === el ? 'kept' : 'lost';
+      }, selector);
+      expect(outcome, selector).toBe('kept');
+    }
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の応答待ちに、操作前から格納されていたペインのリンクへ移っても戻る
+// @check 常駐の表示中に Tab で格納済みペインのタスク名リンクへ移っても、停止後に同じリンクへフォーカスが残る。
+test('表示中の常駐の停止を待つ間に格納済みペインのタスク名リンクへ移っても、停止後に同じリンクへフォーカスが残る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const stashed = await win.evaluate(async () => {
+      const id = (await addPane(null, { noClaude: true })).paneId;
+      Object.assign(terminals[id], { apiTitle: 'タイトル', apiUrl: 'https://example.com/t', apiPrUrl: 'https://github.com/o/r/pull/1' });
+      stashPane(id);
+      return id;
+    });
+    const alpha = card(win, 'a1');
+    await alpha.locator('.resident-card-main').click();
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    await win.evaluate(() => {
+      const original = window.VKIpc.invoke.bind(window.VKIpc);
+      window.__gate = new Promise(resolve => { window.__openGate = resolve; });
+      window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
+    });
+    await alpha.locator('.resident-card-toggle').click();
+    const link = win.locator(`.stash-item[data-id="${stashed}"] .pane-task-title-link`);
+    await link.focus();
+    await win.evaluate(() => window.__openGate());
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('停止中');
+    await expect(win.locator('.pane')).toHaveCount(1);
+    await expect(link).toBeVisible();
+    await expect(link).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 停止でグリッドへ戻った結果「下へ移動」が無効になっても、同じ項目へ戻る
+// @check 一時的に格納されたペインがグリッドへ戻って、フォーカス中の「下へ移動」が無効になっても、同じ項目の「ターミナルを表示」へフォーカスが移る。
+test('表示中の常駐の停止を待つ間に「下へ移動」へ移り、停止でそれが無効になっても、同じ項目の「ターミナルを表示」へフォーカスが移る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const stashed = await win.evaluate(async () => {
+      const id = (await addPane(null, { noClaude: true })).paneId;
+      stashPane(id);
+      return id;
+    });
+    const alpha = card(win, 'a1');
+    await alpha.locator('.resident-card-main').click();
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    // 表示のために一時的に格納されたペインが後ろに並ぶので、いまは「下へ移動」が押せる。
+    const down = win.locator(`.stash-item[data-id="${stashed}"] .btn-stash-down`);
+    await expect(down).toBeEnabled();
+    await win.evaluate(() => {
+      const original = window.VKIpc.invoke.bind(window.VKIpc);
+      window.__gate = new Promise(resolve => { window.__openGate = resolve; });
+      window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
+    });
+    await alpha.locator('.resident-card-toggle').click();
+    await down.focus();
+    await win.evaluate(() => window.__openGate());
+    await expect(alpha.locator('.resident-card-badge')).toHaveText('停止中');
+    await expect(win.locator('.stash-item')).toHaveCount(1);
+    await expect(down).toBeDisabled();
+    await expect(win.locator(`.stash-item[data-id="${stashed}"] .btn-stash-toggle`)).toBeFocused();
   } finally { await closeApp(running); }
 });

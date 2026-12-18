@@ -3830,7 +3830,7 @@ function reconcileResidents() {
   if (residentRuntime) residentRuntime.reconcile(residentAgents.read()).catch(error => console.error('Resident reconciliation:', error.message));
 }
 async function handleResidentCommand(event, action, id) {
-  if (event.sender !== win?.webContents) throw new Error('Invalid resident IPC sender');
+  assertResidentDefinitionSender(event);
   if (action === 'states') return process.platform === 'win32'
     ? residentAgents.read().agents.map(agent => ({ id: agent.id, status: 'error', termId: null, reason: 'platform-unsupported', error: 'Windows では常駐エージェントを利用できません。' }))
     : residentRuntime?.states() || [];

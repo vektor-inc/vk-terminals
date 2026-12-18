@@ -5780,25 +5780,44 @@ function showResidentPane(paneId, { focus = true } = {}) {
 //   - グリッド（renderGrid）: 毎回作り直す。常駐の表示中は常駐ペインだけが入っており、しまうと消える（戻さない）。
 //   - セットアップ状況のパネル: 同じ要素のまま残る。中身はペインの開閉で変わったときだけ作り直す（data-setup-key で戻す）。
 //   - アプリ内ブラウザのサイドバー: 同じ要素のまま残る（identity で戻す）。
-//   - 格納一覧（renderPaneStash）: 毎回作り直す（data-id とボタンの種別で戻す）。
+//   - 格納一覧（renderPaneStash）: 毎回作り直す（項目の data-id と、項目内で要素を一意にする印で戻す。無ければ「ターミナルを表示」）。
 //   - 置き場（#resident-dock）: inert のため、フォーカスは戻らない。
-const STASH_FOCUS_KINDS = ['btn-stash-up', 'btn-stash-down', 'btn-stash-toggle', 'btn-stash-restore', 'btn-close'];
+// フォーカスできる要素の見分け方。格納項目の中は操作の種類を並べず、これで汎用に印を付ける。
+const RENDER_FOCUSABLE_SELECTOR = 'a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]';
+// 同じ項目の中で、同じタグ・同じクラスの要素のうち何番目か。作り直したあとに同じ要素を見つける手がかり。
+function stashFocusKey(item, element) {
+  if (!element.matches?.(RENDER_FOCUSABLE_SELECTOR)) return null;
+  const same = Array.from(item.querySelectorAll(RENDER_FOCUSABLE_SELECTOR))
+    .filter(candidate => candidate.tagName === element.tagName && candidate.className === element.className);
+  const index = same.indexOf(element);
+  return index < 0 ? null : { tag: element.tagName, className: element.className, index };
+}
+function isFocusableNow(element) {
+  return !!element && !element.disabled && !element.closest('[hidden], [inert]') && element.getClientRects().length > 0;
+}
 function captureRenderFocus() {
   const active = document.activeElement;
   if (!active || active === document.body) return null;
   const stashItem = active.closest?.('.stash-item');
-  const stashKind = stashItem ? STASH_FOCUS_KINDS.find(kind => active.classList.contains(kind)) : null;
   const setupKey = active.closest?.('.setup-panel') ? active.dataset?.setupKey || null : null;
-  return { element: active, stash: stashKind ? { id: stashItem.dataset.id, kind: stashKind } : null, setupKey };
+  return { element: active, stash: stashItem ? { id: stashItem.dataset.id, key: stashFocusKey(stashItem, active) } : null, setupKey };
 }
 // 再描画のあと、フォーカスが body へ落ちていたときだけ戻す。利用者が移した先は動かさない。
-// 消えた要素（しまった常駐ペイン・グリッドへ戻った格納ペインのボタン）には戻さない。
+// 格納項目の要素は、同じ項目の同じ要素へ戻し、その要素が無い・無効・非表示なら同じ項目の「ターミナルを表示」へ戻す。
+// 項目ごと消えたとき（グリッドへ戻った）や、グリッド・しまった常駐ペインの要素には戻さない。
 function restoreRenderFocus(saved) {
   if (!saved || (document.activeElement && document.activeElement !== document.body)) return;
-  let target = saved.element.isConnected ? saved.element : null;
-  if (!target && saved.stash) target = document.querySelector(`.stash-item[data-id="${CSS.escape(saved.stash.id)}"] .${saved.stash.kind}`);
-  if (!target && saved.setupKey) target = document.querySelector(`.setup-panel [data-setup-key="${CSS.escape(saved.setupKey)}"]`);
-  if (target && !target.disabled && !target.hidden) target.focus({ preventScroll: true });
+  let target = saved.element.isConnected && isFocusableNow(saved.element) ? saved.element : null;
+  if (!target && saved.stash) {
+    const item = document.querySelector(`.stash-item[data-id="${CSS.escape(saved.stash.id)}"]`);
+    if (item) {
+      const key = saved.stash.key;
+      const same = key ? Array.from(item.querySelectorAll(RENDER_FOCUSABLE_SELECTOR)).filter(candidate => candidate.tagName === key.tag && candidate.className === key.className) : [];
+      target = [same[key?.index], item.querySelector('.btn-stash-toggle')].find(isFocusableNow) || null;
+    }
+  }
+  if (!target && saved.setupKey && !saved.element.isConnected) target = document.querySelector(`.setup-panel [data-setup-key="${CSS.escape(saved.setupKey)}"]`);
+  if (target && isFocusableNow(target)) target.focus({ preventScroll: true });
 }
 
 // 常駐の表示をしまい、開始時に格納した通常ペインを元の並び・列幅で戻す。

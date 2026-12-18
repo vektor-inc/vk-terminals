@@ -108,5 +108,10 @@ test('常駐の定義を読み書きする受け口は、すべて送信元の�
     const end = main.indexOf('\n});', start);
     assert.match(main.slice(start, end), /assertResidentDefinitionSender\(event\)/, channel);
   }
+  // 状態の取得・停止・再開も、同じ送信元の確認を通す（送信元の確認を揃える）。
+  const handle = main.slice(main.indexOf('async function handleResidentCommand('), main.indexOf("ipcMain.handle('resident-agents:stop'"));
+  assert.match(handle, /assertResidentDefinitionSender\(event\);\n  if \(action === 'states'\)/);
+  assert.doesNotMatch(handle, /event\.sender !==/);
+  for (const channel of ['stop', 'resume', 'states']) assert.match(main, new RegExp(`ipcMain\\.handle\\('resident-agents:${channel}', \\(?event[^\\n]*handleResidentCommand\\(event`), channel);
   assert.match(main, /function assertResidentDefinitionSender\(event\) \{\n  if \(!isInternalBrowserSender\(event\)\) throw/);
 });

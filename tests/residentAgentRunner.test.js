@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { keepStartTime } = require('../utils/residentAgentRunner');
+const { keepStartTime, createPersist } = require('../utils/residentAgentRunner');
 
 const flush = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
 
@@ -77,4 +77,66 @@ test('すでに lstart があれば何もしない', async () => {
   f.retry.start();
   await flush();
   assert.equal(calls, 0);
+});
+
+test('起動時刻が取れたあとに保存が失敗しても、取り直さずに書き込みだけを再試行し、成功した時点で終える', { timeout: 5000 }, async () => {
+  let calls = 0;
+  const list = async () => { calls++; return new Map([[4321, { lstart: 'L1' }]]); };
+  const saves = [];
+  const waiters = [];
+  const state = { pid: 4321, token: 't', conversationId: null, exited: false, error: '' };
+  let failures = 2;
+  const save = () => {
+    if (failures-- > 0) throw new Error('ENOSPC');
+    saves.push({ ...state }); waiters.splice(0).forEach(resolve => resolve());
+  };
+  const retry = keepStartTime(state, save, { list, interval: 1 });
+  const done = new Promise(resolve => waiters.push(resolve));
+  retry.start();
+  await done;
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].lstart, 'L1');
+  assert.equal(calls, 1); // 取得済みの時刻を使い、プロセス表は取り直さない。
+  await flush();
+  assert.equal(failures, -1);
+  assert.equal(saves.length, 1); // 成功したあとは書かない。
+});
+
+test('起動時刻の保存を再試行している間に CLI が終了したら打ち切る', { timeout: 5000 }, async () => {
+  let saves = 0;
+  const state = { pid: 4321, token: 't', exited: false };
+  const gate = {};
+  const retry = keepStartTime(state, () => { saves++; if (saves === 2) { state.exited = true; gate.resolve(); } throw new Error('ENOSPC'); },
+    { list: async () => new Map([[4321, { lstart: 'L1' }]]), interval: 1 });
+  const done = new Promise(resolve => { gate.resolve = resolve; });
+  retry.start();
+  await done;
+  await flush();
+  assert.equal(saves, 2);
+});
+
+test('保存の失敗は例外にせず、成功するまで再試行して最新の state を書く。上限を超えたら諦める', async () => {
+  const written = [];
+  const waiters = [];
+  const state = { conversationId: 'a' };
+  let failures = 2;
+  const persist = createPersist(() => {
+    if (failures-- > 0) throw new Error('ENOSPC');
+    written.push(state.conversationId); waiters.splice(0).forEach(resolve => resolve());
+  }, { interval: 1 });
+  const done = new Promise(resolve => waiters.push(resolve));
+  assert.equal(persist(), false); // 例外にならない
+  state.conversationId = 'b'; // 失敗中に state が更新されても、再試行は最新を書く
+  await done;
+  assert.deepEqual(written, ['b']);
+  await flush();
+  assert.deepEqual(written, ['b']);
+  let attempts = 0;
+  const last = {};
+  const lastTry = new Promise(resolve => { last.resolve = resolve; });
+  const hopeless = createPersist(() => { attempts++; if (attempts === 4) last.resolve(); throw new Error('EIO'); }, { interval: 1, limit: 3 });
+  hopeless();
+  await lastTry;
+  await new Promise(resolve => setTimeout(resolve, 5)); // 4回目の後にタイマーが残らないことを確かめる
+  assert.equal(attempts, 4); // 最初の1回 + 再試行3回
 });

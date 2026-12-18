@@ -120,6 +120,12 @@
     return null;
   }
 
+  const ANNOUNCE_GAP_MS = 1000;
+  // 複数の文を、区切りが崩れないよう「。」でつなぐ（例: 「Aを再開しました。Bが入力待ちになりました」）。
+  function joinAnnouncements(texts) {
+    return texts.map((text, index) => index < texts.length - 1 && !text.endsWith('。') ? text + '。' : text).join('');
+  }
+
   // 定義の並び（定義順）と、グループの表示内容が変わったかを判定する鍵。変わったときだけ作り直す。
   function structureKey({ mode, ids, note }) {
     return JSON.stringify([mode, ids, note]);
@@ -160,10 +166,25 @@
     const { header } = createHeader(section, { sectionId: 'resident-agents', labelText: TEXT.label, body, controls: [summary] });
     section.append(header, body, live);
 
+    // 読み上げは、同じ領域（aria-atomic）への続けての上書きで一方が漏れないよう、文をためて1回で入れる。
+    // 予約中のタイマーがあればそれに相乗りし、反映時に発生順でつなげる（同じ文は1つ）。反映後に届いた文は次の1回で入れる。
+    // 直前の読み上げをすぐ消さないよう、前の反映から ANNOUNCE_GAP_MS は次の反映へ進まない。
+    let announceQueue = [];
+    let announceTimer = null;
+    let announcedAt = -Infinity;
     function announce(text) {
-      if (!text) return;
-      live.textContent = '';
-      setTimeout(() => { live.textContent = text; }, 30);
+      if (!text || announceQueue.includes(text)) return;
+      announceQueue.push(text);
+      if (announceTimer) return;
+      announceTimer = setTimeout(() => {
+        live.textContent = ''; // 同じ文を続けて読み上げるときも、変化として伝わるよう一度空にする。
+        announceTimer = setTimeout(() => {
+          announceTimer = null;
+          live.textContent = joinAnnouncements(announceQueue);
+          announceQueue = [];
+          announcedAt = Date.now();
+        }, 30);
+      }, Math.max(0, announcedAt + ANNOUNCE_GAP_MS - Date.now()));
     }
 
     const supported = () => view.availability.supported === true;
@@ -532,5 +553,5 @@
     };
   }
 
-  return { STATUS, TEXT, statusKey, confirmKey, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, createResidentSidebar };
+  return { STATUS, TEXT, statusKey, confirmKey, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
 });

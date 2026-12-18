@@ -106,10 +106,35 @@ test('A9: Windows では常駐処理を始めず、状態問い合わせは未�
   const handle = source.slice(source.indexOf('async function handleResidentCommand('), source.indexOf("ipcMain.handle('resident-agents:stop'"));
   const sender = {};
   const result = await vm.runInNewContext(handle + "\nhandleResidentCommand({ sender }, 'states');", {
-    process: { platform: 'win32' }, win: { webContents: sender }, sender, residentAgents: { read: () => ({ agents: [{ id: 'one' }] }) },
+    process: { platform: 'win32' }, assertResidentDefinitionSender: () => {}, sender, residentAgents: { read: () => ({ agents: [{ id: 'one' }] }) },
   });
   assert.equal(result[0].reason, 'platform-unsupported');
   assert.equal(result[0].termId, null);
+});
+
+test('S2: 状態の取得・停止・再開も、定義の IPC と同じ送信元の確認を通す（送信元の確認を揃える）', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const assertSender = source.slice(source.indexOf('function assertResidentDefinitionSender('), source.indexOf("ipcMain.handle('resident-agents:read'"));
+  const handle = source.slice(source.indexOf('async function handleResidentCommand('), source.indexOf("ipcMain.handle('resident-agents:stop'"));
+  const { isInternalBrowserSender } = require('../utils/internalBrowserSender');
+  const calls = [];
+  const webContents = { mainFrame: { id: 'main' } };
+  const win = { webContents, isDestroyed: () => false };
+  const context = {
+    process: { platform: 'darwin' }, win, calls,
+    isInternalBrowserSender: event => isInternalBrowserSender(event, win),
+    residentAgents: { read: () => ({ agents: [] }) },
+    residentRuntime: { states: () => [], stop: async id => { calls.push(['stop', id]); }, resume: async id => { calls.push(['resume', id]); } },
+  };
+  vm.createContext(context);
+  vm.runInContext(assertSender + handle, context);
+  const run = (event, action, id) => { context.event = event; return vm.runInContext(`handleResidentCommand(event, ${JSON.stringify(action)}, ${JSON.stringify(id)})`, context); };
+  const rejected = [{ sender: {} }, { sender: webContents, senderFrame: { id: 'child' } }, { sender: webContents }];
+  for (const action of ['stop', 'resume', 'states']) {
+    for (const event of rejected) await assert.rejects(run(event, action, 'one'), /Invalid resident IPC sender/, action);
+    await run({ sender: webContents, senderFrame: webContents.mainFrame }, action, 'one');
+  }
+  assert.deepEqual(calls, [['stop', 'one'], ['resume', 'one']]);
 });
 
 test('A1: HTTP の閉じる・保護解除は常駐ペインだけ409で拒否する', () => {

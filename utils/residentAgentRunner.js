@@ -97,12 +97,15 @@ function ownedCodexConversation(pid, execute = execFileSync, read = fs.readSync)
 /**
  * ランナー自身の起動時刻（lstart）を結果ファイルへ載せ続ける。
  * 最初のプロセス表の取得が負荷で失敗すると lstart が空のままになり、CLI が動いても生存を確かめられない。
- * 取れるまで間隔をあけて取り直し、CLI の終了（stop）で打ち切る。タイマーはランナーの終了を妨げない。
+ * 起動時刻の取得と、結果ファイルへの保存の完了は別に管理する。save() が成功するまで、
+ * 取れていなければ取り直し、取れていれば書き込みだけを間隔をあけて再試行し、CLI の終了（stop）で打ち切る。
+ * タイマーはランナーの終了を妨げない。
  */
 function keepStartTime(state, save, { list = listProcessTable, interval = 1000 } = {}) {
   let timer = null;
   let stopped = false;
-  const pending = () => !stopped && !state.exited && !state.lstart;
+  let saved = false;
+  const pending = () => !stopped && !state.exited && !saved;
   const schedule = () => {
     if (!pending()) return;
     timer = setTimeout(attempt, interval);
@@ -112,18 +115,47 @@ function keepStartTime(state, save, { list = listProcessTable, interval = 1000 }
     timer = null;
     if (!pending()) return;
     try {
-      const lstart = (await list()).get(state.pid)?.lstart;
-      // 待っている間に終了・別経路での設定があれば、何も書かない。
-      if (lstart && pending()) {
-        // state は同じオブジェクトを共有するため、会話 ID の保存（save）と競合して値を失わない。
-        state.lstart = lstart;
-        try { save(); } catch { /* 次の save で同じ state ごと書かれる。 */ }
-        return;
+      if (!state.lstart) {
+        const lstart = (await list()).get(state.pid)?.lstart;
+        // 待っている間に終了・別経路での設定があれば、何も書かない。
+        if (!pending()) return;
+        // state は同じオブジェクトを共有するため、会話 ID の保存と競合して値を失わない。
+        if (lstart && !state.lstart) state.lstart = lstart;
       }
-    } catch { /* 取れなければ次の周期でやり直す。 */ }
+      if (state.lstart) { save(); saved = true; return; }
+    } catch { /* 取得か保存に失敗した。取得済みの時刻は残し、次の周期でやり直す。 */ }
     schedule();
   }
-  return { start: schedule, stop() { stopped = true; clearTimeout(timer); timer = null; } };
+  return {
+    start() {
+      // CLI 起動前の保存で lstart が書けていれば、取り直しは要らない。
+      if (state.lstart) saved = true;
+      schedule();
+    },
+    stop() { stopped = true; clearTimeout(timer); timer = null; },
+  };
+}
+
+/**
+ * 結果ファイルの保存を、失敗しても例外にせず、成功するまで間隔をあけて再試行する。
+ * 保存に失敗しても CLI は動き続けるため、ランナーを落とさない。state は同じオブジェクトなので、再試行は最新の値を書く。
+ * CLI の終了後（state.exited）は、書き終えるまでランナーを生かす（上限あり）。
+ */
+function createPersist(save, { interval = 1000, limit = 30, exited = () => false } = {}) {
+  let timer = null;
+  let failures = 0;
+  const persist = () => {
+    try { save(); failures = 0; clearTimeout(timer); timer = null; return true; } catch {
+      if (!timer && ++failures <= limit) {
+        timer = setTimeout(() => { timer = null; persist(); }, interval);
+        if (!exited()) timer.unref?.();
+      }
+      return false;
+    }
+  };
+  // CLI の終了を書く段階では、書き終えるまでランナーを生かす。
+  persist.settleExit = () => { failures = 0; timer?.ref?.(); };
+  return persist;
 }
 
 async function run(file) {
@@ -133,6 +165,7 @@ async function run(file) {
   try { lstart = (await listProcessTable()).get(process.pid)?.lstart; } catch { /* 生存判定は不明として後でやり直す。 */ }
   const state = { lstart, token: config.token, pid: process.pid, conversationId: config.conversationId || config.sessionId, exited: false, error: '' };
   const save = () => atomicWrite(resultFile, JSON.stringify(state));
+  const persist = createPersist(save, { exited: () => state.exited });
   // 取り直しは CLI の起動直後から始める。起動前（claude --help・既定モデルの問い合わせ中）に結果ファイルを書くと、
   // 一時的な子プロセス（codex app-server など）がランナーの子として見え、本体の CLI が無いのに生存と判定される。
   const startTime = keepStartTime(state, save);
@@ -151,17 +184,18 @@ async function run(file) {
     const poll = () => {
       if (config.engine !== 'codex' || !child.pid) return;
       const id = ownedCodexConversation(child.pid);
-      if (id && id !== state.conversationId) { state.conversationId = id; save(); }
+      if (id && id !== state.conversationId) { state.conversationId = id; persist(); }
       timer = setTimeout(poll, 10000);
     };
     timer = setTimeout(poll, 3000);
     const finish = (reason, detail) => {
       clearTimeout(timer); startTime.stop(); state.exited = true; state.reason = reason; state.error = residentMessage(reason, config.engine);
-      atomicWrite(file + '.log', String(detail) + '\n'); console.error(state.error); save();
+      try { atomicWrite(file + '.log', String(detail) + '\n'); } catch { /* ログが書けなくても結果は書く。 */ }
+      console.error(state.error); persist.settleExit(); persist();
     };
     child.on('error', error => finish(error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed', error.message));
     child.on('exit', (code, signal) => finish('cli-exited', `exit=${code}, signal=${signal}`));
-  } catch (error) { startTime.stop(); state.exited = true; state.reason = error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed'); state.error = residentMessage(state.reason, config.engine); save(); atomicWrite(file + '.log', error.message + '\n'); console.error(state.error); }
+  } catch (error) { startTime.stop(); state.exited = true; state.reason = error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed'); state.error = residentMessage(state.reason, config.engine); persist.settleExit(); persist(); try { atomicWrite(file + '.log', error.message + '\n'); } catch { /* ログが書けなくても結果は書く。 */ } console.error(state.error); }
 }
 if (require.main === module) run(process.argv[2]).catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { resolveCodexDefault, ownedCodexConversation, keepStartTime };
+module.exports = { resolveCodexDefault, ownedCodexConversation, keepStartTime, createPersist };

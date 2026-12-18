@@ -125,17 +125,21 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'running', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
   }
-  // 復元で所有権を照合した直後に生存確認を1回行い、動いている CLI の「起動中」表示を2秒間隔の確認まで待たせない。
+  // 復元で所有権を照合したあと、動いている CLI の「起動中」表示を2秒間隔の確認まで待たせないよう、生存確認を1回行う。
+  // 調停のキューの外で行い（reconcile は待たない）、遅い確認が後続の定義の登録・停止の受け付けを塞がない。
   // 確かめられたとき（true）だけ印を付け、不明（null）・停止の判定は通常の確認（tick）に任せる。
+  // 確認の間に停止・再開・編集・削除・終了が来たら、古い結果は捨てる（要求のたびに revision が進み、起動し直せば token が変わる）。
   async function confirmRestored(entry) {
-    if (entry.record.status !== 'running' || !entry.record.termId || entry.record.stopped || entry.needsRestart) return;
+    if (entry.record.status !== 'running' || !entry.record.termId || entry.record.stopped || entry.needsRestart || !entry.desired) return;
     const token = entry.token;
+    const revision = entry.revision;
     let live;
     try { live = await alive({ ...entry.record, token }); } catch { return; }
-    if (live === true && !closed && entry.token === token && !entry.record.stopped && entry.record.status === 'running') {
-      entry.liveConfirmed = true;
-      publish(entry);
-    }
+    if (live !== true || closed || entries.get(entry.record.id) !== entry || !entry.desired
+      || entry.token !== token || entry.revision !== revision
+      || entry.record.stopped || entry.needsRestart || entry.record.status !== 'running') return;
+    entry.liveConfirmed = true;
+    try { publish(entry); } catch (error) { console.error('Resident state could not be saved:', error.message); }
   }
   async function recoverOwnership(entry) {
     if (!entry.restoreError) return;
@@ -231,10 +235,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           if (orphan.termId) {
             let restored;
             try { restored = await restore(orphan); } catch (error) { entry.restoreError = error.message; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' }); }
-            if (restored) { adopt(entry, restored); await confirmRestored(entry); } else if (!entry.restoreError) orphan.termId = null;
+            // 定義に無い残存ペインはこのあと削除するため、生存確認はしない。
+            if (restored) adopt(entry, restored); else if (!entry.restoreError) orphan.termId = null;
           }
         }
       }
+      const toConfirm = [];
       for (const agent of agents) {
         if (entries.has(agent.id)) continue;
         let stored;
@@ -258,7 +264,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
             retry(entry);
             entry.retryAfterRestore = false;
           }
-          if (restored) await confirmRestored(entry);
+          if (restored) toConfirm.push(entry);
         }
       }
       // 定義が保存直後に変わることもあるため、作成後に最新の一覧を使う。
@@ -274,6 +280,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         entry.desired = next;
         await isolate(entry, () => settle(entry));
       }
+      // 全定義の登録と調停が済んでから、待たせない別経路で生存確認する（遅い確認が後続を塞がない）。
+      for (const entry of toConfirm) void confirmRestored(entry);
     });
   }
   function setStopped(id, stopped) {

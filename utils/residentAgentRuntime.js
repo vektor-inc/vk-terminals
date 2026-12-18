@@ -181,11 +181,16 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     return true;
   }
   // 定義が無くなった常駐の扱い: 定義が無くなった時点でアダプターが所有しているペインだけを終了する。
-  // 所有していない（復元に失敗中など）・終了できなかったペインは、所有権の再照合も終了のやり直しもせず手放し、通常のペインとして残す。
+  // 所有していない（復元待ち・復元に失敗中など）・終了できなかったペインは、復元も所有権の再照合も終了のやり直しもせず手放し、通常のペインとして残す。
   // 記録・起動票の削除の失敗は通知を止めない（残ったファイルは次の起動の掃除で片付く）。
+  // 定義が無くなったとき、そのペインを終了するかは、削除を受けた時点で所有していたか（復元が済み、所有権の復元に失敗していない）で決める。
+  function setDesired(entry, next) {
+    if (!next && entry.desired) entry.ownedOnDelete = !entry.restorePending && !entry.restoreError;
+    entry.desired = next;
+  }
   async function handOffDeleted(entry) {
     const id = entry.record.id;
-    if (!entry.restoreError && entry.record.termId) {
+    if (entry.ownedOnDelete && entry.record.termId) {
       try { await stop({ ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on delete:', error.message); }
     }
     let demoted = [];
@@ -260,7 +265,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         }
       }
       if (next && entry.record.status === 'error' && !entry.corrupt && !entry.restoreError && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) retry(entry);
-      entry.desired = next;
+      setDesired(entry, next);
     }
     return enqueue(async () => {
       if (closed || !validDefinitions) return;
@@ -304,7 +309,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
             entry.retryAfterRestore = false;
           }
         }
-        entry.desired = next;
+        setDesired(entry, next);
         await isolate(entry, () => settle(entry));
       }
       // 全定義の登録と調停が済んでから、待たせない別経路で生存確認する（遅い確認が後続を塞がない）。
@@ -319,6 +324,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     for (const entry of [...entries.values()]) {
       if (!entry.restorePending) continue;
       if (closed || !validDefinitions) break; // 定義が直るか次の調停で、残りを復元する。
+      if (!entry.desired) { entry.restorePending = false; continue; } // 復元待ちの間に定義が無くなったものは、復元せず手放す（調停が引き取る）。
       const record = entry.record;
       try {
         let restored;

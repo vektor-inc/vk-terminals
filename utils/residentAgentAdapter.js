@@ -86,7 +86,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
-  function protectPane(id) { send('terminal:set-lock', id, { close: false }); }
   async function restore(record) {
     const candidates = [];
     for (const [id, pane] of listPtys()) {
@@ -95,7 +94,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     }
     if (candidates.length > 1) {
       // 曖昧なときは選ばず、全候補を保護・削除できるよう所有権だけ登録する。
-      for (const c of candidates) { owners.set(String(c.id), { token: c.token, file: c.file, id: record.id }); protectPane(c.id); }
+      for (const c of candidates) owners.set(String(c.id), { token: c.token, file: c.file, id: record.id });
       throw residentError('duplicate-panes', 'Multiple resident panes claim this definition');
     }
     if (!candidates.length) return null;
@@ -110,7 +109,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     } catch (error) {
       console.warn('Resident lifecycle restoration:', error.message);
     }
-    protectPane(record.termId);
     let result;
     try { result = readPrivateJson(file + '.result'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (result && result.token !== record.ownerToken) throw new Error('Resident result ownership mismatch');
@@ -158,7 +156,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       // 後始末まで失敗しても、新規ペインの所有権を調停側に残す。
       if (!previousOwner) onPane(termId);
       const p = getPty(termId);
-      protectPane(termId);
       const kind = classifyShell(shell(termId));
       const paths = [executable, path.join(__dirname, 'residentAgentRunner.js'), file].map(value => quoteShellPath(value, kind));
       if (paths.some(value => !value)) throw new Error('Unsupported resident launch shell');
@@ -247,7 +244,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         atomicWrite(file + '.result', JSON.stringify({ token, exited: true, reason: record.reason, conversationId: record.conversationId }));
         const p = getPty(termId);
         if (p?.isTmuxPane) p.setResidentToken(token);
-        protectPane(termId);
         return { token, termId };
       } catch (error) {
         await stop({ termId, token });
@@ -276,8 +272,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     },
     setRuntime(value) { runtime = value; },
     owns: id => owners.has(String(id)),
-    protect() { for (const id of owners.keys()) protectPane(id); },
-    notify(state) { if (state.termId) protectPane(state.termId); send('resident-agents:changed', state); },
+    notify(state) { send('resident-agents:changed', state); },
   };
 }
 module.exports = { createResidentAdapter, isResidentPane, handOffPanes };

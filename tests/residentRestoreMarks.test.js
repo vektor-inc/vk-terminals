@@ -71,7 +71,7 @@ test('常駐ペインの保護の判定を揃える: 保持役の一覧のトー
   });
   const resident = marksOf(result, '7');
   assert.equal(resident.resident, true);
-  assert.equal(JSON.stringify(resident.lock), '{"close":false}');
+  assert.equal(resident.lock, undefined); // 常駐の保護は印（resident）で持ち、API・利用者のロックと分ける
   assert.equal(resident.hasAgent, true);
   assert.equal(isProtected('7'), true);
   // トークンはあるが起動票の名前が無いペイン、トークンの無いペインは通常。
@@ -118,7 +118,7 @@ test('定義の無い常駐ペインは通常のペイン: 定義を読めない
   assert.equal(isProtected('4'), true);
 });
 
-test('未記録の生存ペインの番号を付け直す場合も、現在の番号で判定し、印とロックを一緒に付ける', async t => {
+test('未記録の生存ペインの番号を付け直す場合も、現在の番号で判定し、印を一緒に付ける', async t => {
   const { result, isProtected } = await restore(t, {
     saved: [{ termId: '7', paneId: 'pane-7', tmuxPaneId: '%1', cwd: '/tmp' }],
     live: [identity('7', 1), identity('7', 2, TOKEN)],
@@ -127,7 +127,7 @@ test('未記録の生存ペインの番号を付け直す場合も、現在の�
   const renumbered = marksOf(result, result.panes.find(pane => pane.tmuxPaneId === '%2').termId);
   assert.notEqual(renumbered.termId, '7');
   assert.equal(renumbered.resident, true);
-  assert.equal(JSON.stringify(renumbered.lock), '{"close":false}');
+  assert.equal(renumbered.lock, undefined);
   assert.equal(isProtected(renumbered.termId), true);
   assert.equal(isProtected('7'), false); // 付け直す前の番号（別のペインが使っている）は保護しない
 });

@@ -3993,7 +3993,8 @@ function renderPaneStash() {
 // 並べ替えの ↑↓ とは向き（縦↔横起点）で区別する。
 function stashToggleGlyph(open) { return open ? '▾' : '▸'; }
 function stashToggleLabel(open) { return open ? 'ターミナルを隠す' : 'ターミナルを表示'; }
-function isCloseLocked(t) { return t?.lock?.close === false; }
+// 閉じられないか。常駐の保護（resident の印）と、API・利用者が付けたロック（lock.close）は別に持ち、どちらかがあれば閉じられない。
+function isCloseLocked(t) { return t?.resident === true || t?.lock?.close === false; }
 function closeButtonLabel(locked) { return locked ? 'このペインは保護されています（閉じられません）' : '閉じる'; }
 
 function applyCloseButtonLock(button, locked) {
@@ -4479,7 +4480,7 @@ function renderStashItem(id, idx, count) {
   head.querySelector('.btn-stash-restore').addEventListener('click', e => { e.stopPropagation(); unstashPane(id); });
   head.querySelector('.btn-close').addEventListener('click', e => {
     e.stopPropagation();
-    if (terminals[id]?.lock?.close === false) return;
+    if (isCloseLocked(terminals[id])) return;
     closePane(id);
   });
   li.addEventListener('mousedown', () => {
@@ -5088,7 +5089,7 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
   flushPendingLayoutUpdate();
   if (!paneExists(paneId)) return;
   const _t = terminals[paneId];
-  if (!force && _t?.lock?.close === false) return;
+  if (!force && isCloseLocked(_t)) return;
   // 誤クローズ防止（issue #184）: 非 force パスでは confirmClose 設定と表示用 status に応じて
   // アプリ内確認ダイアログを挟む。force（HTTP API / PTY exit などの自動系）は従来どおり即閉じ。
   // lock.close === false のガードが確認より優先される（上の early return）。
@@ -5942,7 +5943,6 @@ function demoteResidentPanes(termIds) {
     const t = terminals[id];
     if (!t?.resident) continue;
     t.resident = false;
-    t.lock = null; // 常駐の保護で付けた閉じるロックを外す。
     placeNewPane(id);
     updatePaneCloseLock(id);
   }
@@ -5951,7 +5951,7 @@ function demoteResidentPanes(termIds) {
   showGenericToast('定義を削除した常駐エージェントのペインが残っています。通常のペインとして残しました。不要なら閉じてください。'); // 複数でも1回
   requestAnimationFrame(() => {
     fitAll();
-    if (typingPaneId && !document.activeElement?.closest?.('.pane, .stash-item') && paneExists(typingPaneId) && tree.order.includes(typingPaneId)) focusPane(typingPaneId);
+    if (typingPaneId && (!document.activeElement || document.activeElement === document.body) && paneExists(typingPaneId) && tree.order.includes(typingPaneId)) focusPane(typingPaneId);
   });
   schedulePaneLayoutSave();
 }
@@ -6226,7 +6226,7 @@ function savePaneLayout() {
     apiPrUrl: t.apiPrUrl, apiPrMerged: t.apiPrMerged,
     apiWaitingMerge: t.apiWaitingMerge, apiPaneNote: t.apiPaneNote,
     // 閉じる保護と外部からの入力待ちは、ウィンドウを作り直したときに戻すために送る（ファイルには保存しない）。
-    lock: t.resident ? null : t.lock || null, externalWaiting: t.externalWaiting === true, // 常駐のロックは保護で付けたものなので、並びの記録へ入れない。
+    lock: t.lock || null, externalWaiting: t.externalWaiting === true,
   }));
   // 広く表示中に終了しても、次の起動で全ペインが格納されたままにならないよう前の並びを保存する。
   // 常駐ペインは並びに含めない。常駐の表示中は、表示を始める前の並びとして保存する。
@@ -6648,7 +6648,7 @@ function renderLeaf(node) {
   });
   header.querySelector('.btn-close')?.addEventListener('click', e => {
     e.stopPropagation();
-    if (terminals[node.id]?.lock?.close === false) return;
+    if (isCloseLocked(terminals[node.id])) return;
     closePane(node.id);
   });
   el.addEventListener('mousedown', () => {
@@ -10110,7 +10110,8 @@ setInterval(() => {
       // stashed: サイドバーへ格納中かどうか（issue #89）。外部監視ツール向けの新規フィールド。
       stashed: !!(tree && Array.isArray(tree.stashOrder) && tree.stashOrder.includes(paneId)),
       // lock: HTTP API POST /api/set-lock 由来の操作ロック状態。未設定は null（全許可）。
-      lock: (t.lock && typeof t.lock.close === 'boolean') ? { close: t.lock.close } : null,
+      // 常駐の保護は、lock を持たなくても閉じられない状態として返す（以前と同じ値）。
+      lock: (t.lock && typeof t.lock.close === 'boolean') ? { close: t.lock.close } : (t.resident === true ? { close: false } : null),
       // agentRoom（issue #58）: 解決済みのルーム状態 { name: state }。
       // agentroom 有効時のみ出力（モバイルページ等の将来連携用）。
       ...(agentRoomEnabled ? { agentRoom: resolveRoomAgents(t) } : {}),

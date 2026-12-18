@@ -40,7 +40,7 @@ test('保持役の token と起動票を照合し、保存前に変わったペ�
   assert.equal(restored.token, TOKEN);
   assert.equal(restored.conversationId, OTHER);
   assert.equal(f.adapter.owns('9'), true);
-  assert.deepEqual(f.notifications[0], ['terminal:set-lock', '9', { close: false }]);
+  assert.deepEqual(f.notifications, []); // 常駐の保護は印で持つ。閉じるロックを画面へ送らない
 });
 
 test('同じ定義を名乗る保持ペインが複数なら推測で1件を選ばない', async t => {
@@ -231,7 +231,6 @@ test('定義の無い常駐ペインを手放す処理を揃える: 手放しは
   await f.adapter.restore({ id: 'one' }).catch(() => {}); // 同じ定義を名乗る2枚: 全候補を所有する
   assert.equal(f.adapter.owns('9') && f.adapter.owns('8'), true);
   f.panes.get('8').setResidentToken = function () { this.residentToken = null; throw new Error('tmux failed'); }; // メモリは先に消え、tmux への指示だけ失敗する
-  f.panes.delete('7');
   const originalWarn = console.warn; console.warn = () => {};
   let ids;
   try { ids = f.adapter.handOff(['9', '8', '7']); } finally { console.warn = originalWarn; } // 7 は終了済み

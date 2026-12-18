@@ -11,14 +11,17 @@
     return viewportWidth - sidebarWidth >= MIN_FOCUSED_PANE_WIDTH;
   }
 
+  // 閉じられないペイン（常駐の保護、または API が付けた lock.close = false）。
+  function isProtected(t) { return t?.resident === true || t?.lock?.close === false; }
+
   // 操作開始時にグリッドにいた他のペインだけを記録する。
   function panesToStash(order, selectedId, terminals) {
-    return order.filter(id => id !== selectedId && terminals[id]?.lock?.close !== false);
+    return order.filter(id => id !== selectedId && !isProtected(terminals[id]));
   }
 
   // 手動復元・削除済みのペインと、API で閉鎖が保護された管理ペインは戻さない。
   function panesToRestore(stashedIds, stashOrder, terminals) {
-    return stashedIds.filter(id => stashOrder.includes(id) && terminals[id] && terminals[id].lock?.close !== false);
+    return stashedIds.filter(id => stashOrder.includes(id) && terminals[id] && !isProtected(terminals[id]));
   }
 
   // 単独表示の開始時の並び（originalOrder）の順に組み直す。開始後に増えたペインは末尾に残す。

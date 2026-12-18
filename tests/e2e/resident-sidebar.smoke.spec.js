@@ -1492,7 +1492,7 @@ function sendDeletionNotices(running, agentId, termId) {
 }
 
 // @title 定義の無くなった常駐ペインを通常ペインとして並べる
-// @check 画面が常駐でなくなったペインの知らせを受けると、常駐の印とロックを外して通常の並びへ入れる。端末の中身は残り、閉じられる。
+// @check 画面が常駐でなくなったペインの知らせを受けると、常駐の印を外して通常の並びへ入れる。端末の中身は残り、閉じられる。
 test('定義の無くなった常駐ペインは、知らせを受けると通常の並びに出て、端末の中身が残り、閉じられる', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha')]);
   const { win } = running;
@@ -1597,7 +1597,7 @@ async function relaunchWithDefinitionRemoved({ prefix, corruptRecord = false, ex
       seedHome: home => seedResidents(home, [residentDefinition('a1', 'Alpha')]),
     });
     await waitResidentsRunning(running, 1);
-    // 起動票の結果ファイル（CLI の起動の記録）が書かれてから終了する。
+    // 偽 CLI の起動ログ（launches.jsonl）に起動の記録が出てから終了する。
     await expect.poll(() => readLaunches(running.tmpHome).length).toBeGreaterThan(0);
     await running.app.close(); running.closed = true;
     // 終了中に、定義を消す（運用記録は、正常なままか、壊す）。
@@ -1694,6 +1694,8 @@ test('--plain で手放したペインは、同じ ID の定義が戻って通�
     expect(await again.evaluate(() => Object.values(terminals).filter(t => !t.resident && t.lock?.close === false).length)).toBe(0);
     expect(() => process.kill(pid, 0)).not.toThrow(); // 終了されていない
     await expect.poll(() => readLaunches(tmpHome).length, { timeout: 20000 }).toBe(2); // 新しい常駐が起動した（手放したペインは起動し直されていない）
+    const launches = readLaunches(tmpHome);
+    expect(launches[1].id).not.toBe(launches[0].id); // 削除した定義の運用記録は片付いているので、前の会話を引き継がない
   } });
 });
 
@@ -1714,6 +1716,47 @@ test('定義を読めずに起動し、直ったあとに削除すると、登�
     await target.locator('.btn-close').click();
     await expect(win.locator('.pane')).toHaveCount(1);
   } });
+});
+
+// @title 「再読み込み」だけで、読めなかった定義の無いペインが出る
+// @check 定義を読めない状態で起動し、ファイルを直したあと、保存も削除もせずサイドバーの読み直しだけで、定義の無い常駐ペインが通常の並びに出て、閉じられる。
+test('定義を読めずに起動し、直したあとのサイドバーの読み直しだけで、定義の無いペインが通常の並びに出て、閉じられる', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  await relaunchWithDefinitionRemoved({ prefix: 'resident-sidebar-reload-', definitionsText: '{broken', assertions: async ({ win, dataDir }) => {
+    await expect.poll(() => win.evaluate(() => Object.values(terminals).filter(t => t.resident).length), { timeout: 30000 }).toBe(1); // 読めない間は常駐のまま
+    await expect(win.locator('.pane')).toHaveCount(1);
+    fs.writeFileSync(path.join(dataDir, 'resident-agents.json'), JSON.stringify({ version: 1, agents: [] })); // 直る（定義は無い）
+    await win.evaluate(() => residentSidebar.load()); // 「再読み込み」
+    await expect(win.locator('.pane')).toHaveCount(2, { timeout: 20000 });
+    expect(await win.evaluate(() => Object.values(terminals).filter(t => t.resident || t.lock?.close === false).length)).toBe(0);
+    const target = win.locator('.pane').filter({ has: win.locator('.xterm', { hasText: 'FAKE-RESIDENT' }) });
+    await expect(target).toHaveCount(1);
+    await target.locator('.btn-close').click();
+    await expect(win.locator('.pane')).toHaveCount(1);
+  } });
+});
+
+// @title API が付けたロックは、常駐でなくなっても残る
+// @check 常駐の間は lock を持たずに閉じられず、API が付けたロックは、通常のペインになったあとも残って閉じられない。ロックの無いペインは閉じられる。
+test('API が付けたロックは、通常のペインになったあとも残り、ロックの無いペインは閉じられる', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const termId = await residentTermId(win);
+    const paneIdOf = () => win.evaluate(termId => Object.keys(terminals).find(id => String(terminals[id].termId) === String(termId)), termId);
+    const paneId = await paneIdOf();
+    expect(await win.evaluate(id => ({ lock: terminals[id].lock, closeLocked: isCloseLocked(terminals[id]) }), paneId)).toEqual({ lock: null, closeLocked: true }); // 常駐の保護は lock に書かない
+    await running.app.evaluate(({ BrowserWindow }, termId) => BrowserWindow.getAllWindows()[0].webContents.send('terminal:set-lock', termId, { close: false }), termId); // API が付けたロック
+    await sendDeletionNotices(running, 'a1', termId);
+    await expect(win.locator('.pane')).toHaveCount(2);
+    expect(await win.evaluate(id => ({ resident: terminals[id].resident, lock: terminals[id].lock, closeLocked: isCloseLocked(terminals[id]) }), paneId)).toEqual({ resident: false, lock: { close: false }, closeLocked: true });
+    await expect(win.locator(`.pane[data-id="${paneId}"] .btn-close`)).toHaveAttribute('aria-disabled', 'true');
+    await win.evaluate(id => { terminals[id].lock = null; updatePaneCloseLock(id); }, paneId); // ロックを外せば閉じられる
+    await win.locator(`.pane[data-id="${paneId}"] .btn-close`).click();
+    await expect(win.locator('.pane')).toHaveCount(1);
+  } finally { await closeApp(running); }
 });
 
 // @title 作成に失敗した常駐ペインを片付ける

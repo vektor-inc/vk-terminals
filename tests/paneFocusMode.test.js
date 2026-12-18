@@ -15,6 +15,14 @@ test('選択ペインと閉鎖保護ペインは格納候補にしない', () =>
   assert.deepEqual(panesToStash(['a', 'b', 'c', 'd'], 'b', terminals), ['a', 'd']);
 });
 
+test('常駐の保護（resident の印）は、lock を持たなくても閉鎖保護ペインと同じに扱う。印が外れた後は lock だけで決まる', () => {
+  const terminals = { a: {}, r: { resident: true }, l: { resident: false, lock: { close: false } } };
+  assert.deepEqual(panesToStash(['a', 'r', 'l'], 'x', terminals), ['a']);
+  assert.deepEqual(panesToRestore(['a', 'r', 'l'], ['a', 'r', 'l'], terminals), ['a']);
+  terminals.r.resident = false; // 手放し: 印だけを外す
+  assert.deepEqual(panesToStash(['a', 'r', 'l'], 'x', terminals), ['a', 'r']);
+});
+
 test('手動復元・削除済みと管理ペインを復元しない', () => {
   const ids = ['a', 'b', 'c'];
   const stashOrder = ['manual', 'a', 'c'];

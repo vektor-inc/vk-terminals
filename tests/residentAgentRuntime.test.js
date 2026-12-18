@@ -659,7 +659,7 @@ test('A14: 復元待ちの間に届いた編集・削除は、復元のあとに
   await reconciling; await edited;
   assert.equal(stateOf('one').status, 'running');
   assert.equal(stateOf('one').termId, '5'); // 復元で所有権を照合した既存のペインを使う
-  // 削除は復元の前に届いても、所有権を照合したうえでペインを片付けて記録を消す。
+  // 削除が復元の前に届いたものは、復元せず、終了もせず手放して記録を消す（削除を受けた時点で所有していないため）。
   const second = pendingRestoreFixture();
   const release = second.hold('one');
   const reconcilingSecond = second.f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
@@ -668,7 +668,7 @@ test('A14: 復元待ちの間に届いた編集・削除は、復元のあとに
   release();
   await reconcilingSecond; await deleting;
   assert.equal(second.stored.has('two'), false);
-  assert.deepEqual(second.f.stops.map(request => request.termId), ['6']);
+  assert.deepEqual(second.f.stops.map(request => request.termId), []);
   assert.deepEqual(second.f.runtime.states().map(state => state.id), ['one']);
   // 終了は復元の待ちの間に届いても、復元を終えてから受け付ける。
   const third = pendingRestoreFixture();
@@ -996,7 +996,26 @@ test('定義の無い常駐ペインの扱いを揃える: 復元に失敗中の
   await f.runtime.close();
 });
 
-test('定義の無い常駐ペインの扱いを揃える: 復元がまだ済んでいない常駐は、復元の結果を見てから、所有していれば終了する', async () => {
+test('復元待ちの間に定義が無くなった常駐ペインの扱いを揃える: 復元も停止も呼ばずに手放す', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const restored = [];
+  const f = deletionFixture({ restore: async request => { restored.push(request.id); if (request.id === 'one') await gate; return { token: UUID, termId: request.termId, engine: 'claude', conversationId: null }; } });
+  for (const [id, termId] of [['one', '5'], ['two', '6']]) f.stored.set(id, { version: 1, id, engine: 'claude', stopped: false, status: 'running', termId, conversationId: null, failures: 0, error: '', definitionHash: '' });
+  const first = f.runtime.reconcile({ agents: [agent('one'), agent('two')], error: '' });
+  await new Promise(resolve => setImmediate(resolve)); // 先頭の復元で止まり、two は復元待ちのまま
+  const second = f.runtime.reconcile({ agents: [agent('one')], error: '' }); // two の削除が届く
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(restored, ['one']); // two は復元を呼ばない
+  assert.equal(f.stops.length, 0);
+  assert.deepEqual(f.forgotten, ['two']);
+  assert.equal(f.notifications.some(state => state.id === 'two' && state.deleted === true), true);
+  assert.deepEqual(f.runtime.states().map(state => state.id), ['one']);
+  await f.runtime.close();
+});
+
+test('復元待ちの間に定義が無くなった常駐ペインの扱いを揃える: 復元の処理の途中に削除が届いても、終了せず手放す', async () => {
   let release;
   const gate = new Promise(resolve => { release = resolve; });
   const f = deletionFixture({ restore: async () => { await gate; return { token: UUID, termId: '5', engine: 'claude', conversationId: null }; } });
@@ -1007,7 +1026,8 @@ test('定義の無い常駐ペインの扱いを揃える: 復元がまだ済ん
   assert.equal(f.stops.length, 0);
   release();
   await Promise.all([first, second]);
-  assert.deepEqual(f.stops.map(stop => stop.termId), ['5']);
+  assert.equal(f.stops.length, 0); // 削除を受けた時点で所有していなかったので、終了しない
+  assert.deepEqual(f.forgotten, ['one']);
   assert.deepEqual(f.runtime.states(), []);
   await f.runtime.close();
 });

@@ -502,7 +502,10 @@ function assertResidentDefinitionSender(event) {
 }
 ipcMain.handle('resident-agents:read', event => {
   assertResidentDefinitionSender(event);
-  return residentAgents.read();
+  const state = residentAgents.read();
+  // 読めなくなったことを記録し、読めない状態から読めるようになったときだけ、同じ state で調停と掃除を行う（普通の読み取りでは何もしない）。
+  if (recordResidentDefinitionsRead(state)) reconcileResidents({ state, recovered: true });
+  return state;
 });
 ipcMain.handle('resident-agents:save', (event, value) => {
   assertResidentDefinitionSender(event);
@@ -513,7 +516,13 @@ ipcMain.handle('resident-agents:save', (event, value) => {
 ipcMain.handle('resident-agents:remove', (event, id) => {
   assertResidentDefinitionSender(event);
   const result = residentAgents.remove(id);
-  if (result.ok) { reconcileResidents({ cleanup: true }); notifyResidentDefinitionsChanged(); }
+  if (result.ok) {
+    // ランタイムが動いていない起動でも、その定義の運用記録・起動票を片付ける（失敗は警告だけ。手放しと通知は続ける）。
+    if (!residentRuntime) {
+      try { require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR).remove(id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
+    }
+    reconcileResidents({ cleanup: true }); notifyResidentDefinitionsChanged();
+  }
   return result;
 });
 // サイドバーの一覧が、再起動しなくても定義の追加・編集・削除に追従できるようにする。
@@ -2822,7 +2831,6 @@ function normalizeHolderPane(pane, tmuxPaneId) {
     apiUrl: safeText(pane.apiUrl), apiPrUrl: safeText(pane.apiPrUrl),
     apiPrMerged: pane.apiPrMerged === true, apiWaitingMerge: pane.apiWaitingMerge === true,
     apiPaneNote: safeText(pane.apiPaneNote),
-    ...(isProtectedResidentPane(termId) ? { lock: { close: false } } : {}),
   };
 }
 
@@ -3811,12 +3819,10 @@ function notifyResidentState(state) {
   residentAdapter.notify(shown);
   if (state.deleted) announceDemotedResidentPanes(demoted);
 }
-// 手放したペイン（常駐のトークンを消したもの）を通常のペインとして画面へ知らせる。画面は常駐の印とロックを外して並べる。
-// 並びの記録に残る常駐のロックも外す。通知を受けられなくても、トークンが無いので、作り直し・起動し直しでも通常ペインとして出る。
+// 手放したペイン（常駐のトークンを消したもの）を通常のペインとして画面へ知らせる。画面は常駐の印を外して並べる。
+// 常駐の保護は印だけで持ち、API・利用者が付けたロック（lock）には触れない。通知を受けられなくても、トークンが無いので、作り直し・起動し直しでも通常ペインとして出る。
 function announceDemotedResidentPanes(termIds) {
   if (!Array.isArray(termIds) || !termIds.length) return;
-  for (const id of termIds) lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, id, { lock: null });
-  try { if (lastPaneLayout) saveHolderLayout(lastPaneLayout); } catch (error) { console.warn('Resident layout save:', error.message); }
   if (!win || win.isDestroyed()) return;
   try { win.webContents.send('resident-agents:demoted', termIds); } catch (error) { console.warn('Resident demotion notice:', error.message); }
 }
@@ -3832,10 +3838,10 @@ function releaseUnownedResidentPanes() {
 }
 // 常駐なら、印・ロック・エージェントありを一緒に付ける（復元時もウィンドウの再作成時も同じ判定）。
 function residentMarks(termId) {
-  return isProtectedResidentPane(termId) ? { lock: { close: false }, hasAgent: true, resident: true } : {};
+  return isProtectedResidentPane(termId) ? { hasAgent: true, resident: true } : {};
 }
 function startResidents() {
-  if (process.platform === 'win32' || SETUP_SHELL || residentRuntime) { residentAdapter?.protect(); return; }
+  if (process.platform === 'win32' || SETUP_SHELL || residentRuntime) return;
   if (globalPlainMode) { reconcileResidents({ cleanup: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。
   const { createResidentFiles } = require('./utils/residentAgentFiles');
   const files = createResidentFiles(DATA_DIR);
@@ -3901,11 +3907,17 @@ function startResidents() {
 }
 // 定義の調停。cleanup、または定義を読めない状態から読めるようになったときは、調停（定義の削除によるペインの終了・手放しを含む）のあとに、残ったペインの手放しを行う。
 let residentDefinitionsUnreadable = false;
-function reconcileResidents(options) {
-  const cleanup = options?.cleanup === true;
-  const state = residentAgents.read();
+// 定義の読み取りの結果を記録し、読めない状態から読めるようになったか（回復）を返す。読み取りのどの入口もここを通す。
+function recordResidentDefinitionsRead(state) {
   const recovered = residentDefinitionsUnreadable && !state.error;
   residentDefinitionsUnreadable = !!state.error;
+  return recovered;
+}
+// options.state を渡すと、読み取りの結果（記録済み、回復なら recovered: true）をそのまま使う。
+function reconcileResidents(options) {
+  const cleanup = options?.cleanup === true;
+  const state = options?.state || residentAgents.read();
+  const recovered = options?.state ? options.recovered === true : recordResidentDefinitionsRead(state);
   const done = () => {
     try { if (cleanup || recovered) releaseUnownedResidentPanes(); } catch (error) { console.warn('Resident hand-off:', error.message); }
   };
@@ -5101,7 +5113,7 @@ function startHttpApi() {
           }
 
           if (win && !win.isDestroyed()) win.webContents.send('terminal:set-lock', termId, lock);
-          else if (!isProtectedResidentPane(termId)) lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, termId, { lock }); // 常駐の保護のロックは、並びの記録へ入れない。
+          else lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, termId, { lock });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true }));
         } catch (e) {

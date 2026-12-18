@@ -1949,6 +1949,8 @@ button.sidebar-section-header:hover {
   }
   /* 無限ループのパルス（待機・注意喚起）は reduced-motion で停止する（前庭系への配慮 / WCAG 2.3.3）。 */
   .stash-item.waiting,
+  .resident-card.is-waiting,
+  .resident-card-badge[data-tone="waiting"],
   .pane.waiting,
   .pane-status[data-status="waiting"],
   .task-item[data-emphasis="attention"]::before {
@@ -2052,6 +2054,281 @@ button.sidebar-section-header:hover {
 }
 .stash-item.stash-xterm-open .term-container {
   display: block;
+}
+
+/* ─── 常駐エージェント（サイドバーのグループ、issue #730）─────────────────────────
+ * カードの余白・角丸・背景は格納ペイン（.stash-item）に合わせる。状態は色だけでなく文字でも示す。 */
+.resident-agents-body {
+  min-width: 0;
+}
+.resident-agents-note,
+.resident-agents-empty,
+.resident-agents-error {
+  margin: 0 0 8px;
+  color: #8b949e;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.resident-agents-error {
+  color: #f85149;
+}
+.resident-agents-add,
+.resident-agents-reload {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 12px;
+  white-space: normal;
+}
+.resident-agent-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.resident-card {
+  margin-bottom: 8px;
+  border: 1px solid #21262d;
+  border-radius: var(--vktm--border-radius--md);
+  background: #0d1117;
+  overflow: hidden;
+}
+.resident-card:last-child {
+  margin-bottom: 0;
+}
+.resident-card.is-shown {
+  /* 表示中は、格納ペインの選択（.stash-item.focused）と同じ青の線で示す。 */
+  box-shadow: inset 3px 0 0 #388bfd;
+}
+.resident-card.is-waiting {
+  border-color: #d29922;
+  animation: waiting-pulse 1.5s ease-in-out infinite;
+}
+.resident-card.is-error {
+  border-color: #f85149;
+}
+.resident-card-main {
+  display: block;
+  width: 100%;
+  min-height: 24px;
+  padding: 6px 8px 2px;
+  border: 0;
+  background: transparent;
+  color: #c9d1d9;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.resident-card-main:hover {
+  background: #161b22;
+}
+.resident-card-main[aria-disabled="true"] {
+  cursor: default;
+}
+.resident-card-main[aria-disabled="true"]:hover {
+  background: transparent;
+}
+.resident-card-main:focus-visible {
+  outline: var(--vktm--outline--focus-ring);
+  outline-offset: -2px;
+}
+.resident-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.resident-card-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.resident-card-badge,
+.resident-agents-summary-item {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.resident-card-badge[hidden] {
+  display: none;
+}
+.resident-card-badge::before {
+  content: "";
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentcolor;
+}
+.resident-card-badge[data-tone="starting"] {
+  color: #58a6ff;
+  background-color: rgba(88, 166, 255, 0.15);
+  border-color: rgba(88, 166, 255, 0.3);
+}
+.resident-card-badge[data-tone="idle"],
+.resident-card-badge[data-tone="stopped"] {
+  color: #8b949e;
+  background-color: rgba(139, 148, 158, 0.15);
+  border-color: rgba(139, 148, 158, 0.3);
+}
+.resident-card-badge[data-tone="busy"] {
+  color: #3fb950;
+  background-color: rgba(63, 185, 80, 0.15);
+  border-color: rgba(63, 185, 80, 0.3);
+}
+.resident-card-badge[data-tone="waiting"],
+.resident-agents-summary-item[data-kind="waiting"] {
+  color: #d29922;
+  background-color: rgba(210, 153, 34, 0.15);
+  border-color: rgba(210, 153, 34, 0.3);
+}
+.resident-card-badge[data-tone="waiting"] {
+  animation: badge-pulse 1.5s ease-in-out infinite;
+}
+.resident-card-badge[data-tone="error"],
+.resident-agents-summary-item[data-kind="error"] {
+  color: #f85149;
+  background-color: rgba(248, 81, 73, 0.15);
+  border-color: rgba(248, 81, 73, 0.3);
+}
+.resident-card-sub {
+  display: block;
+  margin-top: 2px;
+  color: #8b949e;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.resident-card-sub[hidden] {
+  display: none;
+}
+.resident-card-sub[data-kind="role"] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.resident-card-sub[data-kind="error"] {
+  color: #f85149;
+}
+.resident-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 4px 8px 6px;
+}
+.resident-card-shown {
+  margin-right: auto;
+  color: #58a6ff;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.resident-card-shown[hidden] {
+  display: none;
+}
+.resident-card-button {
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--vktm--color--border-interactive);
+  border-radius: var(--vktm--border-radius--sm);
+  background: #21262d;
+  color: #c9d1d9;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.resident-card-button[hidden] {
+  display: none;
+}
+.resident-card-button:hover {
+  background: #30363d;
+}
+.resident-card-button:focus-visible {
+  outline: var(--vktm--outline--focus-ring);
+  outline-offset: var(--vktm--outline-offset--focus-ring);
+}
+.resident-card-button[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.7;
+}
+.resident-card-failure {
+  margin: 0;
+  padding: 0 8px 6px;
+  color: #f85149;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.resident-card-failure[hidden] {
+  display: none;
+}
+/* 件数の見出し表示は、グループを折りたたんでいる間だけ出す。 */
+.resident-agents-summary {
+  display: none;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.sidebar-section-card.collapsed .resident-agents-summary {
+  display: inline-flex;
+}
+.resident-agents-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+/* 常駐ペインのヘッダー（表示中）。名前は縮め、「しまう」は文字と一緒に残す。 */
+.resident-pane-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  padding: 0 6px;
+  margin-right: 6px;
+  overflow: hidden;
+  color: #c9d1d9;
+  text-overflow: ellipsis;
+}
+.btn.btn-resident-hide {
+  width: auto;
+  gap: 4px;
+  padding: 0 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+/* しまってある常駐ペインの置き場。画面の外で xterm を保持し、操作も読み上げも届かない。 */
+/* 縦横 960×600 は xterm が文字の大きさを測れる実寸にするためで、値自体に意味はない。 */
+.resident-dock {
+  position: fixed;
+  top: 0;
+  left: -10000px;
+  width: 960px;
+  height: 600px;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+.resident-dock .resident-dock-item {
+  width: 960px;
+  height: 600px;
 }
 
 /* 格納/復帰（←→）と並べ替え（◀▶ / ↑↓）を視覚的に分ける区切り線。 */

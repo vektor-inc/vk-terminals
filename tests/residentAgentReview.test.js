@@ -85,9 +85,16 @@ test('A7: 内側の別 Codex と他ペインの新しい cli 会話を選ばな�
 });
 
 test('U1: 理由コードから日本語の実行できる復旧手順を返す', () => {
-  for (const code of ['cli-missing', 'claude-outdated', 'duplicate-panes', 'launcher-timeout', 'cli-exited']) {
+  // #730 でカードから再開できるようになったため、再開で復旧を試せる理由だけ「再開」を案内する。
+  for (const code of ['cli-missing', 'claude-outdated', 'launcher-timeout', 'cli-exited', 'ownership-mismatch']) {
     const message = residentMessage(code, 'codex');
-    assert.match(message, /保存|起動し直/);
+    assert.match(message, /サイドバーの「再開」/);
+    assert.doesNotMatch(message, /ENOENT|--system-prompt/);
+  }
+  // 再開しても直らない理由は、従来どおり定義の削除・アプリの起動し直しを案内する。
+  for (const code of ['duplicate-panes', 'record-corrupt']) {
+    const message = residentMessage(code, 'codex');
+    assert.match(message, /削除/);
     assert.doesNotMatch(message, /「再開」|ENOENT|--system-prompt/);
   }
 });

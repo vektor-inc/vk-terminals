@@ -497,13 +497,23 @@ const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR);
 ipcMain.handle('resident-agents:read', () => residentAgents.read());
 ipcMain.handle('resident-agents:save', (_event, value) => {
   const result = residentAgents.save(value);
-  if (result.ok) reconcileResidents();
+  if (result.ok) { reconcileResidents(); notifyResidentDefinitionsChanged(); }
   return result;
 });
 ipcMain.handle('resident-agents:remove', (_event, id) => {
   const result = residentAgents.remove(id);
-  if (result.ok) reconcileResidents();
+  if (result.ok) { reconcileResidents(); notifyResidentDefinitionsChanged(); }
   return result;
+});
+// サイドバーの一覧が、再起動しなくても定義の追加・編集・削除に追従できるようにする。
+function notifyResidentDefinitionsChanged() {
+  if (win && !win.isDestroyed()) win.webContents.send('resident-agents:definitions-changed');
+}
+ipcMain.handle('resident-agents:availability', event => {
+  if (event.sender !== win?.webContents) throw new Error('Invalid resident IPC sender');
+  return require('./utils/residentAvailability').residentAvailability({
+    platform: process.platform, plain: globalPlainMode, setupShell: SETUP_SHELL,
+  });
 });
 const { readRestartRequired } = require('./utils/restartRequired');
 const { USER_CONFIG_MAX_BYTES, normalizeLiveConfig, changedLiveKeys, normalizeReflection, readSmallJson, advanceReflection } = require('./utils/configLiveReload');
@@ -2843,7 +2853,7 @@ function reattachLiveTerminalPanes() {
     const ptyProcess = ptys.get(pane.id);
     // 裏の作業の実行中かは main が持つ値を正として画面へ渡す。
     pane.backgroundWorkRunning = backgroundWork.isRunning(pane.id);
-    if (residentAdapter?.owns(pane.id)) { pane.lock = { close: false }; pane.hasAgent = true; }
+    if (residentAdapter?.owns(pane.id)) { pane.lock = { close: false }; pane.hasAgent = true; pane.resident = true; }
     if (ptyProcess.isTmuxPane) {
       ptyProcess.beginReplay();
       // 履歴の取得待ちの途中でウィンドウを作り直しても、古い取得の完了で新しい復元を終わらせないよう、
@@ -2997,7 +3007,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.generation });
     nextId = Math.max(nextId, Number(id) + 1);
     const normalized = normalizeHolderPane({ ...saved, hasAgent: agent.hasAgent, engine: agent.engine, generation: agent.generation }, identity.paneId);
-    panes.push({ ...normalized, ...(require('./utils/residentAgentAdapter').isResidentPane(DATA_DIR, id, pane, tmuxHolder) ? { lock: { close: false } } : {}), id, cwd: normalized.cwd || os.homedir() });
+    panes.push({ ...normalized, ...(require('./utils/residentAgentAdapter').isResidentPane(DATA_DIR, id, pane, tmuxHolder) ? { lock: { close: false }, resident: true } : {}), id, cwd: normalized.cwd || os.homedir() });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
   const matchedSavedCount = panes.length;
@@ -3723,6 +3733,8 @@ function createAdditionalPane(cwd, options = {}) {
     });
     const payload = { requestId, cwd };
     if (typeof options.noClaude === 'boolean') payload.noClaude = options.noClaude;
+    // 常駐ペインは作成の瞬間からグリッドへ出さないよう、画面へ最初から伝える。
+    if (options.resident === true) payload.resident = true;
     try {
       win.webContents.send('terminal:request-new-pane', payload);
     } catch (_error) {
@@ -3746,7 +3758,7 @@ function startResidents() {
   const files = createResidentFiles(DATA_DIR);
   residentAdapter = require('./utils/residentAgentAdapter').createResidentAdapter({
     dataDirectory: DATA_DIR, files, getPty: id => ptys.get(id), listPtys: () => [...ptys],
-    createPane: cwd => createAdditionalPane(cwd, { noClaude: true }),
+    createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
     restart: async (termId, engine, command, isCurrent, configure, canRestart) => {
       let previous;

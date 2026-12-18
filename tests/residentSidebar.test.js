@@ -1,0 +1,79 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { statusKey, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, STATUS } = require('../renderer/residentSidebar');
+const { residentAvailability } = require('../utils/residentAvailability');
+
+test('本体の状態を優先して、動作中だけペイン側の状態で細分する', () => {
+  const pane = displayStatus => ({ displayStatus, backgroundWorkRunning: false });
+  assert.equal(statusKey({ status: 'starting' }, null), 'starting');
+  assert.equal(statusKey({ status: 'stopped' }, pane('running')), 'stopped');
+  assert.equal(statusKey({ status: 'error' }, pane('waiting')), 'error');
+  assert.equal(statusKey({ status: 'running' }, pane('idle')), 'idle');
+  assert.equal(statusKey({ status: 'running' }, pane('running')), 'busy');
+  assert.equal(statusKey({ status: 'running' }, pane('waiting')), 'waiting');
+});
+
+test('動作中でもペインが未登録なら起動中、裏作業があれば処理中、状態が無ければ起動中', () => {
+  assert.equal(statusKey({ status: 'running' }, null), 'starting');
+  assert.equal(statusKey({ status: 'running' }, { displayStatus: 'idle', backgroundWorkRunning: true }), 'busy');
+  assert.equal(statusKey({ status: 'running' }, { displayStatus: 'waiting', backgroundWorkRunning: true }), 'waiting');
+  assert.equal(statusKey(undefined, null), 'starting');
+});
+
+test('状態ごとに文字のラベルを持つ（待機中も表示する）', () => {
+  assert.deepEqual(Object.values(STATUS).map(item => item.label), ['起動中', '待機中', '処理中', '入力待ち', '停止中', '異常']);
+});
+
+test('2行目は役割の1行抜粋・停止中と起動中の案内・異常の全文', () => {
+  assert.equal(roleExcerpt('  \n実装を担当する\n二行目'), '実装を担当する');
+  assert.deepEqual(subtitle('idle', '', ''), { kind: 'none', text: '' });
+  assert.deepEqual(subtitle('busy', '実装', ''), { kind: 'role', text: '実装' });
+  assert.deepEqual(subtitle('stopped', '実装', ''), { kind: 'stopped', text: '「再開」で会話の続きから始めます' });
+  assert.deepEqual(subtitle('starting', '実装', ''), { kind: 'starting', text: '起動しています…' });
+  const long = 'あ'.repeat(200);
+  assert.deepEqual(subtitle('error', '実装', long), { kind: 'error', text: long });
+});
+
+test('停止の確認は処理中・裏作業あり・入力待ちのときだけ出す', () => {
+  assert.equal(stopConfirmation('和田', 'idle', false), null);
+  assert.equal(stopConfirmation('和田', 'starting', false), null);
+  assert.equal(stopConfirmation('和田', 'busy', false),
+    '「和田」は処理中です。停止すると、実行中の応答が中断されます。会話は残り、「再開」で続きから始められます。停止しますか？');
+  assert.match(stopConfirmation('和田', 'busy', true), /^「和田」は処理中です。裏で作業が動いています。停止すると/);
+  assert.equal(stopConfirmation('和田', 'waiting', false),
+    '「和田」は入力待ちです。停止すると、待っている質問に答えられなくなります。会話は残り、「再開」で続きから始められます。停止しますか？');
+});
+
+test('停止は起動中・動作中、再開は停止中・異常のときに出す', () => {
+  for (const key of ['starting', 'idle', 'busy', 'waiting']) assert.equal(toggleAction(key), 'stop');
+  for (const key of ['stopped', 'error']) assert.equal(toggleAction(key), 'resume');
+});
+
+test('折りたたみ中の件数は、0件のものを出さない', () => {
+  assert.deepEqual(summaryCounts(['idle', 'stopped']), []);
+  assert.deepEqual(summaryCounts(['waiting', 'idle', 'waiting', 'error']), [
+    { kind: 'waiting', text: '入力待ち 2' }, { kind: 'error', text: '異常 1' },
+  ]);
+});
+
+test('読み上げは前の状態があるときの入力待ち・異常への変化だけ', () => {
+  assert.equal(announcement(undefined, 'waiting', '和田', ''), null);
+  assert.equal(announcement('waiting', 'waiting', '和田', ''), null);
+  assert.equal(announcement('busy', 'waiting', '和田', ''), '和田が入力待ちになりました');
+  assert.equal(announcement('idle', 'error', '和田', '理由です。'), '和田が異常で止まりました。理由です。');
+  assert.equal(announcement('waiting', 'idle', '和田', ''), null);
+});
+
+test('動いていない起動の理由ごとに短い説明を返し、動く起動は空', () => {
+  assert.equal(inactiveNote('windows'), 'Windows では常駐エージェントを利用できません。');
+  assert.match(inactiveNote('plain'), /--no-claude/);
+  assert.match(inactiveNote('setup-shell'), /セットアップ/);
+  assert.equal(inactiveNote(null), '');
+});
+
+test('Windows・--no-claude / --plain・セットアップ用の起動では常駐処理が動かない', () => {
+  assert.deepEqual(residentAvailability({ platform: 'darwin', plain: false, setupShell: false }), { supported: true, reason: null });
+  assert.deepEqual(residentAvailability({ platform: 'win32', plain: false, setupShell: false }), { supported: false, reason: 'windows' });
+  assert.deepEqual(residentAvailability({ platform: 'linux', plain: true, setupShell: false }), { supported: false, reason: 'plain' });
+  assert.deepEqual(residentAvailability({ platform: 'darwin', plain: false, setupShell: true }), { supported: false, reason: 'setup-shell' });
+});

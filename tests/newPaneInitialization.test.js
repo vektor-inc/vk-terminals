@@ -31,6 +31,8 @@ function makeHandler({ mockClock = false } = {}) {
       on: (_channel, callback) => { handler = callback; },
       send: (_channel, result) => { replies.push(result); },
     },
+    terminals: {},
+    ResidentPaneView: require('../renderer/residentPaneView'),
     findLargestVisiblePaneId: () => null,
     getPaneRect: () => null,
     addPane: async () => { created++; return { paneId: 'pane-1', termId: '1' }; },

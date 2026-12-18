@@ -1,0 +1,482 @@
+// サイドバーの「常駐エージェント」グループ（issue #730）。
+// 状態の対応・文言・件数の計算は純粋な関数に分け、DOM の組み立てと更新は createResidentSidebar が持つ。
+// 名前・役割・異常の理由は必ず textContent で入れ、HTML として解釈させない。
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.VKResidentSidebar = api;
+})(typeof window !== 'undefined' ? window : globalThis, function () {
+  'use strict';
+
+  const STATUS = Object.freeze({
+    starting: { label: '起動中', tone: 'starting' },
+    idle: { label: '待機中', tone: 'idle' },
+    busy: { label: '処理中', tone: 'busy' },
+    waiting: { label: '入力待ち', tone: 'waiting' },
+    stopped: { label: '停止中', tone: 'stopped' },
+    error: { label: '異常', tone: 'error' },
+  });
+
+  const TEXT = Object.freeze({
+    label: '常駐エージェント',
+    empty: '常駐エージェントはまだありません。名前・役割・ペルソナを決めると、専用のペインで動かし続けられます。',
+    add: '常駐エージェントを追加',
+    reload: '再読み込み',
+    windows: 'Windows では常駐エージェントを利用できません。',
+    plain: 'この起動では常駐エージェントは動いていません（--no-claude / --plain で起動中）。',
+    setupShell: 'このセットアップ用の起動では、常駐エージェントは動いていません。',
+    shown: '表示中',
+    stopped: '「再開」で会話の続きから始めます',
+    starting: '起動しています…',
+    stopping: '停止しています…',
+    resuming: '再開しています…',
+    stopFailed: '停止できませんでした。もう一度お試しください。',
+    resumeFailed: '再開できませんでした。もう一度お試しください。',
+    loadFailed: '定義を読み込めませんでした。ファイルを確認してください。',
+  });
+
+  // 動いていない起動の理由コードから、グループに出す短い説明を返す。
+  function inactiveNote(reason) {
+    if (reason === 'windows') return TEXT.windows;
+    if (reason === 'plain') return TEXT.plain;
+    if (reason === 'setup-shell') return TEXT.setupShell;
+    return '';
+  }
+
+  // 本体の状態を優先し、動作中（running）のときだけペイン側の既存の判定で細分する。
+  // pane は { displayStatus, backgroundWorkRunning } で、displayStatus は入力待ち・裏作業を含む表示用の値。
+  // 動作中なのにペインが未登録のときは起動中として扱う。
+  function statusKey(state, pane) {
+    if (!state) return 'starting';
+    if (state.status === 'stopped') return 'stopped';
+    if (state.status === 'error') return 'error';
+    if (state.status !== 'running') return 'starting';
+    if (!pane) return 'starting';
+    if (pane.displayStatus === 'waiting') return 'waiting';
+    if (pane.displayStatus === 'running' || pane.backgroundWorkRunning === true) return 'busy';
+    return 'idle';
+  }
+
+  // 役割の最初の空でない1行。空なら ''。
+  function roleExcerpt(role) {
+    if (typeof role !== 'string') return '';
+    return role.split(/\r?\n/).map(line => line.trim()).find(Boolean) || '';
+  }
+
+  // 2行目に出す文言と種類。異常は理由の全文を省略せずに出す。
+  function subtitle(key, role, error) {
+    if (key === 'error') return { kind: 'error', text: typeof error === 'string' ? error : '' };
+    if (key === 'stopped') return { kind: 'stopped', text: TEXT.stopped };
+    if (key === 'starting') return { kind: 'starting', text: TEXT.starting };
+    const text = roleExcerpt(role);
+    return { kind: text ? 'role' : 'none', text };
+  }
+
+  // 停止を押したとき、確認が要る状態だけ確認文を返す。要らなければ null。
+  function stopConfirmation(name, key, backgroundWorkRunning) {
+    if (key === 'busy') {
+      const background = backgroundWorkRunning ? '裏で作業が動いています。' : '';
+      return `「${name}」は処理中です。${background}停止すると、実行中の応答が中断されます。会話は残り、「再開」で続きから始められます。停止しますか？`;
+    }
+    if (key === 'waiting') {
+      return `「${name}」は入力待ちです。停止すると、待っている質問に答えられなくなります。会話は残り、「再開」で続きから始められます。停止しますか？`;
+    }
+    return null;
+  }
+
+  // 停止・再開のどちらを出すか。停止は起動中・動作中、再開は停止中・異常のとき。
+  function toggleAction(key) {
+    if (key === 'stopped' || key === 'error') return 'resume';
+    return 'stop';
+  }
+
+  // 折りたたみ中の見出しに出す件数。0 件のものは含めない。
+  function summaryCounts(keys) {
+    const waiting = keys.filter(key => key === 'waiting').length;
+    const error = keys.filter(key => key === 'error').length;
+    return [
+      ...(waiting ? [{ kind: 'waiting', text: `入力待ち ${waiting}` }] : []),
+      ...(error ? [{ kind: 'error', text: `異常 ${error}` }] : []),
+    ];
+  }
+
+  // 状態が変わったときに読み上げる文。初回（前の状態が無い）と変化なしは null。
+  function announcement(previousKey, nextKey, name, error) {
+    if (!previousKey || previousKey === nextKey) return null;
+    if (nextKey === 'waiting') return `${name}が入力待ちになりました`;
+    if (nextKey === 'error') return `${name}が異常で止まりました。${error || ''}`;
+    return null;
+  }
+
+  // 定義の並び（定義順）と、グループの表示内容が変わったかを判定する鍵。変わったときだけ作り直す。
+  function structureKey({ mode, ids, note }) {
+    return JSON.stringify([mode, ids, note]);
+  }
+
+  /**
+   * サイドバーのグループを作る。依存は呼び出し側から受け取る。
+   *
+   * @param {object} deps 依存。ipc・getPane・getShownPaneId・showPane・focusPane・hideShownPane・confirmStop・
+   *   openEditor・createHeader・backgroundReason・document・onAgentState
+   * @returns {object} section と、読み込み・更新・状態反映の操作
+   */
+  function createResidentSidebar(deps) {
+    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {} } = deps;
+    const view = {
+      loaded: false, definitions: [], readError: '', availability: { supported: true, reason: null },
+      states: new Map(), operations: new Map(), failures: new Map(), keys: new Map(),
+      cards: new Map(), structure: '', loadToken: 0, editorOpener: null,
+    };
+
+    const section = document.createElement('section');
+    section.id = 'resident-agents';
+    section.className = 'resident-agents sidebar-section-card';
+    section.hidden = true;
+    section.setAttribute('aria-label', TEXT.label);
+    const body = document.createElement('div');
+    body.id = 'resident-agents-body';
+    body.className = 'resident-agents-body sidebar-section-body';
+    const summary = document.createElement('span');
+    summary.className = 'resident-agents-summary';
+    const live = document.createElement('div');
+    live.className = 'resident-agents-live';
+    live.setAttribute('role', 'status');
+    live.setAttribute('aria-live', 'polite');
+    live.setAttribute('aria-atomic', 'true');
+    const { header } = createHeader(section, { sectionId: 'resident-agents', labelText: TEXT.label, body, controls: [summary] });
+    section.append(header, body, live);
+
+    function announce(text) {
+      if (!text) return;
+      live.textContent = '';
+      setTimeout(() => { live.textContent = text; }, 30);
+    }
+
+    const supported = () => view.availability.supported === true;
+    const paneOf = state => (state?.termId ? getPane(state.termId) : null);
+
+    function modelOf(agent) {
+      const state = view.states.get(agent.id) || null;
+      const pane = paneOf(state);
+      const key = supported() ? statusKey(state, pane) : 'inactive';
+      return { agent, state, pane, key };
+    }
+
+    // ---- 描画（その場で書き換える） ----
+    // 出力のたびに呼ばれうるため、値が変わらない書き込みはしない（読み上げ・再描画を増やさない）。
+    const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+    const setAttr = (el, name, value) => { if (el.getAttribute(name) !== value) el.setAttribute(name, value); };
+    const setHidden = (el, value) => { if (el.hidden !== value) el.hidden = value; };
+    const setFlag = (el, name, on) => { if (on) setAttr(el, name, 'true'); else if (el.hasAttribute(name)) el.removeAttribute(name); };
+
+    function updateCard(entry, model) {
+      const { agent, state, pane, key } = model;
+      const operation = view.operations.get(agent.id) || null;
+      const failure = view.failures.get(agent.id) || '';
+      const shown = !!pane && getShownPaneId() === pane.paneId;
+      const li = entry.li;
+      setAttr(li, 'data-status', key);
+      li.classList.toggle('is-shown', shown);
+      li.classList.toggle('is-waiting', key === 'waiting');
+      li.classList.toggle('is-error', key === 'error');
+      setText(entry.name, agent.name);
+      setAttr(entry.name, 'title', agent.name);
+      setHidden(entry.badge, key === 'inactive');
+      if (key !== 'inactive') {
+        setText(entry.badge, STATUS[key].label);
+        setAttr(entry.badge, 'data-tone', STATUS[key].tone);
+        setAttr(entry.badge, 'title', key === 'busy' && pane?.backgroundWorkRunning ? backgroundReason : '');
+      }
+      const sub = key === 'inactive' ? { kind: roleExcerpt(agent.role) ? 'role' : 'none', text: roleExcerpt(agent.role) } : subtitle(key, agent.role, state?.error);
+      setText(entry.sub, sub.text);
+      setAttr(entry.sub, 'data-kind', sub.kind);
+      setHidden(entry.sub, !sub.text);
+      const openable = !!pane;
+      setAttr(entry.main, 'aria-disabled', openable ? 'false' : 'true');
+      setFlag(entry.main, 'aria-current', shown);
+      setAttr(entry.main, 'title', openable ? `${agent.name}のペインを表示` : `${agent.name}のペインはまだありません`);
+      setHidden(entry.shown, !shown);
+      setAttr(entry.edit, 'aria-label', `${agent.name}を編集`);
+      setHidden(entry.toggle, key === 'inactive');
+      if (key !== 'inactive') {
+        const action = toggleAction(key);
+        const label = action === 'stop' ? '停止' : '再開';
+        const text = operation ? (operation === 'stop' ? TEXT.stopping : TEXT.resuming) : label;
+        setAttr(entry.toggle, 'data-action', action);
+        setText(entry.toggle, text);
+        setAttr(entry.toggle, 'aria-label', operation ? text : `${agent.name}を${label}`);
+        setAttr(entry.toggle, 'aria-disabled', operation ? 'true' : 'false');
+      }
+      setHidden(entry.failure, !failure);
+      setText(entry.failure, failure);
+    }
+
+    function updateSummary() {
+      const keys = view.definitions.map(agent => modelOf(agent).key);
+      const counts = supported() ? summaryCounts(keys) : [];
+      const signature = counts.map(count => count.text).join('|');
+      if (summary.dataset.signature === signature) return;
+      summary.dataset.signature = signature;
+      summary.replaceChildren(...counts.map(count => {
+        const el = document.createElement('span');
+        el.className = 'resident-agents-summary-item';
+        el.dataset.kind = count.kind;
+        el.textContent = count.text;
+        return el;
+      }));
+    }
+
+    function syncCards() {
+      for (const agent of view.definitions) {
+        const entry = view.cards.get(agent.id);
+        if (!entry) continue;
+        const model = modelOf(agent);
+        const previous = view.keys.get(agent.id);
+        updateCard(entry, model);
+        if (view.loaded) announce(announcement(previous, model.key, agent.name, model.state?.error));
+        view.keys.set(agent.id, model.key);
+      }
+      updateSummary();
+    }
+
+    function activeTarget() {
+      const active = document.activeElement;
+      if (!active || !section.contains(active)) return null;
+      const card = active.closest?.('.resident-card');
+      if (card) return { id: card.dataset.id, part: ['main', 'edit', 'toggle'].find(part => active.classList.contains(`resident-card-${part}`)) };
+      return { part: ['add', 'reload'].find(part => active.classList.contains(`resident-agents-${part}`)) };
+    }
+
+    function focusTarget(target) {
+      if (!target) return;
+      const el = target.id
+        ? view.cards.get(target.id)?.[target.part]
+        : body.querySelector(`.resident-agents-${target.part}`);
+      const usable = el && !el.hidden && el.isConnected ? el : null;
+      (usable || body.querySelector('button:not([hidden])') || section.querySelector('.sidebar-section-toggle'))?.focus();
+    }
+
+    function button(className, text, onClick = null) {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = className;
+      el.textContent = text;
+      if (onClick) el.addEventListener('click', onClick);
+      return el;
+    }
+
+    function paragraph(className, text) {
+      const el = document.createElement('p');
+      el.className = className;
+      el.textContent = text;
+      return el;
+    }
+
+    function createCard(agent) {
+      const li = document.createElement('li');
+      li.className = 'resident-card';
+      li.dataset.id = agent.id;
+      const main = document.createElement('button');
+      main.type = 'button';
+      main.className = 'resident-card-main';
+      const title = document.createElement('span');
+      title.className = 'resident-card-title';
+      const name = document.createElement('span');
+      name.className = 'resident-card-name';
+      const badge = document.createElement('span');
+      badge.className = 'resident-card-badge';
+      title.append(name, badge);
+      const sub = document.createElement('span');
+      sub.className = 'resident-card-sub';
+      main.append(title, sub);
+      const actions = document.createElement('div');
+      actions.className = 'resident-card-actions';
+      const shown = document.createElement('span');
+      shown.className = 'resident-card-shown';
+      shown.textContent = TEXT.shown;
+      const edit = button('resident-card-edit resident-card-button', '編集');
+      const toggle = button('resident-card-toggle resident-card-button', '');
+      actions.append(shown, edit, toggle);
+      const failure = document.createElement('p');
+      failure.className = 'resident-card-failure';
+      failure.hidden = true;
+      li.append(main, actions, failure);
+      main.addEventListener('click', () => onMain(agent.id));
+      edit.addEventListener('click', () => onEdit(agent.id));
+      toggle.addEventListener('click', () => onToggle(agent.id));
+      return { li, main, name, badge, sub, shown, edit, toggle, failure };
+    }
+
+    function rebuild() {
+      const supportedNow = supported();
+      const reason = view.availability.reason;
+      const windows = reason === 'windows';
+      const mode = view.readError ? 'error' : windows ? 'windows' : view.definitions.length ? 'list' : 'empty';
+      const note = inactiveNote(reason);
+      const key = structureKey({ mode, ids: view.definitions.map(agent => agent.id), note });
+      if (key === view.structure) return false;
+      const target = activeTarget();
+      view.structure = key;
+      view.cards.clear();
+      const nodes = [];
+      if (mode === 'windows') {
+        nodes.push(paragraph('resident-agents-note', TEXT.windows));
+      } else if (mode === 'error') {
+        nodes.push(paragraph('resident-agents-error', view.readError));
+        nodes.push(button('resident-agents-reload settings-secondary-button', TEXT.reload, () => load({ focus: { part: 'reload' } })));
+      } else {
+        if (note && !supportedNow) nodes.push(paragraph('resident-agents-note', note));
+        if (mode === 'empty') {
+          nodes.push(paragraph('resident-agents-empty', TEXT.empty));
+          nodes.push(button('resident-agents-add settings-secondary-button', TEXT.add, () => { view.editorOpener = { part: 'add' }; openEditor(null, { startNew: true }); }));
+        } else {
+          const list = document.createElement('ul');
+          list.className = 'resident-agent-list';
+          for (const agent of view.definitions) {
+            const entry = createCard(agent);
+            view.cards.set(agent.id, entry);
+            list.append(entry.li);
+          }
+          nodes.push(list);
+        }
+      }
+      body.replaceChildren(...nodes);
+      if (target) focusTarget(target);
+      return true;
+    }
+
+    function render() {
+      if (!view.loaded) { section.hidden = true; return; }
+      section.hidden = false;
+      rebuild();
+      syncCards();
+    }
+
+    // ---- 操作 ----
+    function onMain(id) {
+      const entry = view.cards.get(id);
+      if (!entry || entry.main.getAttribute('aria-disabled') === 'true') return;
+      const pane = paneOf(view.states.get(id));
+      if (!pane) return;
+      if (getShownPaneId() === pane.paneId) focusPane(pane.paneId);
+      else showPane(pane.paneId);
+    }
+
+    function onEdit(id) {
+      view.editorOpener = { id, part: 'edit' };
+      openEditor(id, {});
+    }
+
+    async function onToggle(id) {
+      const entry = view.cards.get(id);
+      const agent = view.definitions.find(item => item.id === id);
+      if (!entry || !agent || view.operations.has(id) || entry.toggle.getAttribute('aria-disabled') === 'true') return;
+      const model = modelOf(agent);
+      const action = toggleAction(model.key);
+      if (action === 'stop') {
+        const message = stopConfirmation(agent.name, model.key, model.pane?.backgroundWorkRunning === true);
+        if (message && !(await confirmStop(message))) return;
+      }
+      view.operations.set(id, action);
+      view.failures.delete(id);
+      updateCard(entry, modelOf(agent));
+      const hadFocus = document.activeElement === entry.toggle;
+      try {
+        const states = await ipc.invoke(`resident-agents:${action}`, id);
+        applyStates(states);
+        const after = view.states.get(id);
+        if (action === 'stop') {
+          if (after?.status !== 'stopped') throw new Error('not stopped');
+          hideShownPane(model.state?.termId);
+          announce(`${agent.name}を停止しました`);
+        } else if (after?.status !== 'error') {
+          announce(`${agent.name}を再開しました`);
+        }
+      } catch (error) {
+        const text = action === 'stop' ? TEXT.stopFailed : TEXT.resumeFailed;
+        view.failures.set(id, text);
+        announce(text);
+      } finally {
+        view.operations.delete(id);
+        const latest = view.cards.get(id);
+        if (latest) {
+          updateCard(latest, modelOf(agent));
+          if (hadFocus) latest.toggle.focus();
+        }
+      }
+    }
+
+    function applyStates(states) {
+      if (!Array.isArray(states)) return;
+      for (const state of states) setState(state);
+    }
+
+    function setState(state) {
+      if (!state || typeof state.id !== 'string') return;
+      const previous = view.states.get(state.id) || null;
+      if (state.deleted === true) view.states.delete(state.id);
+      else view.states.set(state.id, state);
+      // 状態が変わったら前の失敗表示は消す。
+      if (previous?.status !== state.status) view.failures.delete(state.id);
+      onAgentState({ id: state.id, previous, next: state.deleted === true ? null : state });
+    }
+
+    // ---- 読み込み ----
+    async function load({ focus = null } = {}) {
+      const token = ++view.loadToken;
+      let read = null;
+      let availability = { supported: true, reason: null };
+      let states = [];
+      try { read = await ipc.invoke('resident-agents:read'); } catch (error) { read = { agents: [], error: TEXT.loadFailed }; }
+      try { availability = await ipc.invoke('resident-agents:availability'); } catch (error) { availability = { supported: true, reason: null }; }
+      try { states = await ipc.invoke('resident-agents:states'); } catch (error) { states = []; }
+      if (token !== view.loadToken) return;
+      view.definitions = Array.isArray(read?.agents) ? read.agents : [];
+      view.readError = typeof read?.error === 'string' ? read.error : '';
+      view.availability = availability && typeof availability.supported === 'boolean' ? availability : { supported: true, reason: null };
+      const known = new Map();
+      for (const state of Array.isArray(states) ? states : []) if (state && typeof state.id === 'string') known.set(state.id, state);
+      view.states = known;
+      for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) view.keys.delete(id);
+      // 初回の表示や再読み込みは読み上げず、以後の変化だけを読み上げる。
+      for (const agent of view.definitions) view.keys.set(agent.id, modelOf(agent).key);
+      view.loaded = true;
+      render();
+      if (focus) focusTarget(focus);
+    }
+
+    return {
+      section,
+      load,
+      render,
+      applyChanged(state) { setState(state); if (view.loaded) render(); },
+      // ペイン側の状態・表示中の切り替えを、作り直さずに反映する。
+      sync() { if (view.loaded) syncCards(); },
+      agentIdForTermId(termId) {
+        for (const [id, state] of view.states) if (state.termId && String(state.termId) === String(termId)) return id;
+        return null;
+      },
+      stateOf(id) { return view.states.get(id) || null; },
+      isOperating(id) { return view.operations.has(id); },
+      definitionForTermId(termId) {
+        const id = this.agentIdForTermId(termId);
+        return id ? view.definitions.find(agent => agent.id === id) || null : null;
+      },
+      // 編集画面を閉じたら定義を読み直し、押したボタン（無ければ先頭のボタン）へ戻る。
+      afterEditorClosed() {
+        const focus = view.editorOpener;
+        view.editorOpener = null;
+        return load({ focus });
+      },
+      focusMainButton(id) {
+        const el = view.cards.get(id)?.main;
+        if (!el || !el.isConnected) return false;
+        el.focus();
+        return document.activeElement === el;
+      },
+      announce,
+    };
+  }
+
+  return { STATUS, TEXT, statusKey, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, createResidentSidebar };
+});

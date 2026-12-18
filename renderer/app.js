@@ -511,6 +511,7 @@ function enterInternalBrowserWide() {
   if (internalBrowserWide || !internalBrowserOpen || !tree) return;
   residentHandoff.noteDisplayChoice();
   // 常駐の表示中は、先に常駐をしまって元の並びへ戻してから入る。
+  // フォーカスの行き先は、呼び出し元（toggleInternalBrowserWide が広く表示のボタンへ最後に1回戻す）が決める。
   if (paneFocusMode?.resident) hideResidentPane({ focus: 'caller' });
   // ペインの広く表示が使われていれば、先に解除して格納前の並びへ戻す。
   // togglePaneFocusMode はペインへフォーカスを移すため、描画と移動を伴わない形で解除する。
@@ -3545,7 +3546,7 @@ function createResidentAgentsGroup() {
     onAgentState: handleResidentAgentState,
     onDefinitionsLoaded: refreshResidentPaneNames,
     // 戻し先が使えず（サイドバーが閉じているなど）フォーカスが body のままのときの行き先。
-    focusFallback: () => { if (isFocusLost()) focusAfterResidentHidden(null); },
+    focusFallback: agentId => { if (isFocusLost()) focusAfterResidentHidden(agentId ?? null); },
   });
   residentSidebar.load();
   return residentSidebar.section;
@@ -4529,7 +4530,13 @@ function updateStashItem(paneId) {
     // 変化したときだけ、常駐の読み上げ領域で代わりに伝える。開いている間はバッジの読み上げに任せ、二重にしない。
     // 読み上げるのは、バッジが今まで読み上げていた変化（表示文が変わり、新しい文が空でない。idle は表示しないので伝えない）。
     if (badge.textContent !== label && label && !t.resident && document.getElementById('sidebar')?.inert) {
-      residentSidebar?.announce(`${getDisplayTitle(t) || getPaneIdBadgeLabel(t.termId) || 'ペイン'}が${label}になりました`);
+      // 同じ表示タイトルの格納ペインがほかにもあるときだけ、ペインの番号を添えて区別する
+      // （同じ文は読み上げの待ち行列で1つにまとめられ、同時に変わった2つ目が伝わらなくなるため）。
+      const title = getDisplayTitle(t);
+      const sameTitle = !!title && (tree?.stashOrder || []).some(id => id !== paneId && terminals[id] && getDisplayTitle(terminals[id]) === title);
+      const idLabel = getPaneIdBadgeLabel(t.termId);
+      const name = sameTitle && idLabel ? `${title}（${idLabel}）` : title || idLabel || 'ペイン';
+      residentSidebar?.announce(`${name}が${label}になりました`);
     }
     badge.dataset.status = visualStatus;
     badge.title = t.backgroundWorkRunning ? BACKGROUND_WORK_REASON : '';
@@ -5884,7 +5891,8 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   const agentId = residentSidebar?.agentIdForTermId(shownTermId) || null;
   const restoreIds = ResidentPaneView.panesToRestore(view.stashedIds, tree.stashOrder || [], terminals);
   // 再描画で #root の子が差し替わりフォーカスが外れるため、直前にフォーカスしていた要素を覚えておく（しまう操作のあと戻す）。
-  const focusedBefore = focus !== 'auto' ? captureRenderFocus() : null;
+  // 'caller' は呼び出し元が最後の描画のあとに1回だけ決めるため、ここでは控えも復帰もしない（同じボタンへ2回入らない）。
+  const focusedBefore = focus === 'none' ? captureRenderFocus() : null;
   paneFocusMode = null;
   tree.order = tree.order.filter(id => id !== view.selectedId);
   for (const id of restoreIds) unstashPane(id, { renderNow: false });
@@ -5916,7 +5924,10 @@ const isFocusLost = () => !document.activeElement || document.activeElement === 
 // フォーカスを失ったときの行き先（body に残さない）。サイドバーが開いていればカードの本体ボタン、無ければグリッドの通常ペイン、どちらも無ければメニューボタン。
 function focusAfterResidentHidden(agentId = null) {
   if (sidebarOpen && agentId && residentSidebar.focusMainButton(agentId)) return;
-  if (focusedPaneId && paneExists(focusedPaneId)) focusPane(focusedPaneId);
+  // 代わりの行き先は、画面に出ていてフォーカスできる通常ペインのうち、フォーカス中のペイン（使えなければ先頭）。
+  const candidates = (tree?.order || []).filter(id => isFocusableNow(document.querySelector(`.pane[data-id="${CSS.escape(id)}"]`)));
+  const target = candidates.includes(focusedPaneId) ? focusedPaneId : candidates[0];
+  if (target) focusPane(target);
   if (isFocusLost()) document.getElementById('menu-btn')?.focus();
 }
 

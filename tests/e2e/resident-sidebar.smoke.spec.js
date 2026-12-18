@@ -2560,7 +2560,13 @@ test('編集画面を閉じたあと、読み込みを待つ間に別の場所�
     const holdRead = () => win.evaluate(() => {
       const original = window.__originalInvoke || (window.__originalInvoke = window.VKIpc.invoke.bind(window.VKIpc));
       window.__readGate = new Promise(resolve => { window.__openRead = resolve; });
-      window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:read') await window.__readGate; return original(channel, ...args); };
+      window.VKIpc.invoke = async (channel, ...args) => {
+        if (channel !== 'resident-agents:read') return original(channel, ...args);
+        await window.__readGate;
+        const result = await original(channel, ...args);
+        // 解放のあとの応答に新しい定義名を入れ、読み込みの反映が終わったことをカードの名前で見分けられるようにする。
+        return window.__readRename ? { ...result, agents: result.agents.map(agent => ({ ...agent, name: window.__readRename })) } : result;
+      };
     });
     const releaseRead = () => win.evaluate(() => { window.VKIpc.invoke = window.__originalInvoke; window.__openRead(); });
     // 移らない: 編集ボタンへ戻る。
@@ -2578,8 +2584,10 @@ test('編集画面を閉じたあと、読み込みを待つ間に別の場所�
     await win.locator('.resident-close').click();
     await expect(win.locator('.resident-modal')).toHaveCount(0);
     await win.locator('#sidebar-settings button').first().focus();
+    await win.evaluate(() => { window.__readRename = 'Alpha-2'; });
     await releaseRead();
-    await win.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)));
+    // 読み込みの反映が終わるのを、カードに新しい名前が出ることで待つ（反映のあとも、移った先のまま）。
+    await expect(card(win, 'a1').locator('.resident-card-name')).toHaveText('Alpha-2');
     await expect(win.locator('#sidebar-settings button').first()).toBeFocused();
   } finally { await closeApp(running); }
 });
@@ -2779,5 +2787,201 @@ test('常駐の表示中にブラウザの広く表示へ入るとき、途中�
     await expect(win.locator('#root')).toHaveClass(/\binternal-browser-wide\b/);
     await win.waitForTimeout(500);
     expect(await win.evaluate(() => window.__focusins.filter(kind => kind !== 'other'))).toEqual([]);
+  } finally { await closeApp(running); }
+});
+
+// ---- 第17回の差し戻し（U23 / A106 / A107 / A108） ----
+// @title 同じ名前の格納ペイン2つが同時に入力待ちになっても、読み上げ領域で区別して両方伝える
+// @check サイドバーを閉じて、同じ名前（Task-A）の格納ペイン2つが同時に入力待ちになると、読み上げ領域に両方の文が入り、ペインの番号で区別できる。同名が無いときの文は「Task-Aが入力待ちになりました」のまま。
+test('同じ名前の格納ペイン2つが同時に入力待ちになったら、両方を区別して読み上げ領域へ伝える', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await watchLive(win);
+    const ids = await win.evaluate(async () => {
+      const a = tree.order[0];
+      const b = (await addPane(null, { noClaude: true })).paneId;
+      terminals[a].apiTitle = 'Task-A';
+      terminals[b].apiTitle = 'Task-A';
+      stashPane(a);
+      stashPane(b);
+      return [a, b];
+    });
+    for (const id of ids) await waitPaneIdle(win, id);
+    await setSidebar(win, false);
+    const termIds = await win.evaluate(ids => ids.map(id => terminals[id].termId), ids);
+    await Promise.all(ids.map(id => setWaiting(running, id, true)));
+    await expect.poll(async () => (await statusSentences(win)).length, { timeout: 10000 }).toBe(2);
+    const sentences = await statusSentences(win);
+    expect(new Set(sentences).size).toBe(2);
+    for (const termId of termIds) expect(sentences.some(text => text.startsWith('Task-A') && text.includes(`ペイン ${termId}`) && text.endsWith('入力待ちになりました'))).toBe(true);
+    // 同名が無くなれば、番号を添えない文に戻る。
+    for (const id of ids) await setWaiting(running, id, false);
+    for (const id of ids) await waitPaneIdle(win, id);
+    await win.evaluate(id => { terminals[id].apiTitle = 'Task-B'; updateStashItem(id); }, ids[1]);
+    await win.evaluate(() => { window.__liveLog = []; });
+    await Promise.all(ids.map(id => setWaiting(running, id, true)));
+    await expect.poll(async () => (await statusSentences(win)).length, { timeout: 10000 }).toBe(2);
+    expect((await statusSentences(win)).sort()).toEqual(['Task-Aが入力待ちになりました', 'Task-Bが入力待ちになりました']);
+  } finally { await closeApp(running); }
+});
+
+// @title 停止の確認を開いたままウィンドウを狭めて左サイドバーが閉じても、確認を閉じたあと body に残らない
+// @check 確認を開いたまま、アプリ内ブラウザを開いた状態でウィンドウを狭めて左サイドバーを自動で閉じ、キャンセルでも「停止する」でも、フォーカスは body に残らない。
+for (const answer of ['キャンセル', '停止する']) {
+  test(`停止の確認を開いたままサイドバーが自動で閉じても、「${answer}」のあとフォーカスは body に残らない`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')]);
+    const { win } = running;
+    try {
+      await waitResidentsRunning(running, 1);
+      await setWindowWidth(running, 1500);
+      await waitWidth(win, 1500);
+      await openBrowser(win);
+      await expect.poll(() => win.evaluate(() => sidebarOpen)).toBe(true);
+      await card(win, 'a1').locator('.resident-card-toggle').click();
+      const dialog = win.getByRole('alertdialog');
+      await expect(dialog).toBeVisible();
+      await setWindowWidth(running, 900);
+      await waitWidth(win, 900);
+      await expect.poll(() => sidebarInert(win)).toBe(true);
+      await dialog.getByRole('button', { name: answer }).click();
+      await expect(dialog).toHaveCount(0);
+      await expect.poll(() => win.evaluate(() => !!document.activeElement && document.activeElement !== document.body && !document.activeElement.closest('#sidebar')), { timeout: 5000 }).toBe(true);
+      await win.waitForTimeout(500);
+      expect(await win.evaluate(() => !!document.activeElement && document.activeElement !== document.body)).toBe(true);
+    } finally { await closeApp(running); }
+  });
+}
+
+// @title 格納ペインを最後に選んでから編集を開き、サイドバーが閉じてから編集を閉じても、グリッドの通常ペインへ移る
+// @check 格納ペインを選んだあとに編集画面を開き、サイドバーを閉じて編集画面を閉じると、グリッドに通常ペインがあるので、メニューボタンではなくそのペインにフォーカスがある。
+test('格納ペインを最後に選んで編集を閉じたとき、グリッドに通常ペインがあれば、メニューボタンではなくそのペインへ移る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const ids = await win.evaluate(async () => {
+      const grid = tree.order[0];
+      const stashed = (await addPane(null, { noClaude: true })).paneId;
+      stashPane(stashed);
+      focusPane(stashed);
+      return { grid, stashed };
+    });
+    await card(win, 'a1').locator('.resident-card-edit').click();
+    await expect(win.locator('.resident-modal')).toBeVisible();
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(800);
+    await win.locator('.resident-close').click();
+    await expect(win.locator('.resident-modal')).toHaveCount(0);
+    await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.pane')?.dataset.id ?? null), { timeout: 5000 }).toBe(ids.grid);
+  } finally { await closeApp(running); }
+});
+
+// @title 通常ペインが0枚から、表示中の常駐が通常のペインとして残ったとき、そのペインへ移る
+// @check 通常ペインをすべて格納し、サイドバーを閉じて常駐を表示し、「しまう」ボタンにフォーカスがあるまま定義の削除の通知が届くと、フォーカスはメニューボタンではなく、通常のペインとして残ったそのペインにある。
+test('通常ペインが0枚の状態から常駐が通常のペインとして残ったとき、メニューボタンではなくそのペインへ移る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await win.evaluate(() => { for (const id of tree.order.slice()) stashPane(id); });
+    expect(await win.evaluate(() => tree.order.length)).toBe(0);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    const termId = await residentTermId(win);
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(800);
+    await win.locator('.pane .btn-resident-hide').focus();
+    await sendDeletionNotices(running, 'a1', termId);
+    await expect.poll(() => win.evaluate(termId => {
+      const pane = document.activeElement?.closest('.pane');
+      return !!pane && !terminals[pane.dataset.id].resident && String(terminals[pane.dataset.id].termId) === String(termId);
+    }, termId), { timeout: 5000 }).toBe(true);
+  } finally { await closeApp(running); }
+});
+
+// フォーカスの移動（focusin）を、どの要素へ入ったか分かる文字列で記録する。
+const watchFocusins = win => win.evaluate(() => {
+  window.__focusins = [];
+  document.addEventListener('focusin', e => {
+    const el = e.target;
+    const item = el.closest?.('.stash-item');
+    window.__focusins.push(el.closest?.('.resident-card-main') ? 'card'
+      : item ? `stash:${item.dataset.id}:${el.className}`
+      : el.closest?.('.pane') ? `pane:${el.closest('.pane').dataset.id}`
+      : el.closest?.('[data-action="wide"]') ? 'wide' : 'other');
+  }, true);
+});
+const focusinLog = win => win.evaluate(() => window.__focusins.slice());
+
+// 格納した通常ペイン S を1つ作り、常駐を表示する。
+async function stashThenShowResident(win) {
+  const stashed = await win.evaluate(async () => {
+    const id = (await addPane(null, { noClaude: true })).paneId;
+    stashPane(id);
+    return id;
+  });
+  await card(win, 'a1').locator('.resident-card-main').click();
+  await waitShownPaneFocused(win);
+  return stashed;
+}
+
+// @title 常駐の表示中に、格納ペインの「グリッドへ戻す」をキーボードで押しても、フォーカスは1回だけ動く
+// @check 常駐の表示中に格納ペインの「グリッドへ戻す」ボタンへフォーカスして Enter を押すと、フォーカスの移動はそのペインへの1回だけで、戻したペインのターミナルに残る。
+test('常駐の表示中に格納ペインの「グリッドへ戻す」をキーボードで押すと、フォーカスは戻したペインへ1回だけ動く', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const stashed = await stashThenShowResident(win);
+    await win.locator(`.stash-item[data-id="${stashed}"] .btn-stash-restore`).focus();
+    await watchFocusins(win);
+    await win.keyboard.press('Enter');
+    await expect.poll(() => win.evaluate(id => document.activeElement?.closest('.pane')?.dataset.id === id, stashed)).toBe(true);
+    await win.waitForTimeout(500);
+    expect(await focusinLog(win)).toEqual([`pane:${stashed}`]);
+    expect(await win.evaluate(id => document.activeElement?.closest('.pane')?.dataset.id === id, stashed)).toBe(true);
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐の表示中にブラウザの「広く表示」をキーボードで押しても、フォーカスは1回だけで、そのボタンに残る
+// @check 常駐の表示中に広く表示のボタンへフォーカスして Enter を押すと、フォーカスの移動はそのボタンへの1回以下で、最後もそのボタンにある。
+test('常駐の表示中にブラウザの広く表示をキーボードで押すと、フォーカスは広く表示のボタンに残り、ほかへ動かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await openBrowser(win);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    await wideButton(win).focus();
+    await watchFocusins(win);
+    await win.keyboard.press('Enter');
+    await expect(win.locator('#root')).toHaveClass(/\binternal-browser-wide\b/);
+    await win.waitForTimeout(500);
+    expect((await focusinLog(win)).filter(kind => kind !== 'wide')).toEqual([]);
+    expect((await focusinLog(win)).length).toBeLessThanOrEqual(1);
+    await expect(wideButton(win)).toBeFocused();
+  } finally { await closeApp(running); }
+});
+
+// @title 入力していない常駐が通常ペインへ戻るとき、同じボタンへフォーカスが2回入らない
+// @check 常駐の表示中に、格納ペインの「ターミナルを表示」ボタンへフォーカスして定義の削除の通知が届くと、フォーカスの移動はその格納項目のボタンへの1回だけで、最後もそのボタンにある。
+test('常駐が通常ペインへ戻るとき、格納項目のボタンにあったフォーカスは1回だけ戻る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const stashed = await stashThenShowResident(win);
+    const termId = await residentTermId(win);
+    await win.locator(`.stash-item[data-id="${stashed}"] .btn-stash-toggle`).focus();
+    await watchFocusins(win);
+    await sendDeletionNotices(running, 'a1', termId);
+    await expect(win.locator('.pane')).toHaveCount(2);
+    await win.waitForTimeout(500);
+    expect((await focusinLog(win)).filter(kind => kind.startsWith('stash:'))).toHaveLength(1);
+    expect(await win.evaluate(id => document.activeElement?.closest('.stash-item')?.dataset.id === id && document.activeElement.classList.contains('btn-stash-toggle'), stashed)).toBe(true);
   } finally { await closeApp(running); }
 });

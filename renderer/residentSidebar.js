@@ -484,8 +484,12 @@
         // 確認に使った状態（confirmKey）と裏作業の有無を控える。「停止する」のあとの最新の状態と比べ、影響が重いまま変わっていたら聞き直す。
         let asked = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
         let message = stopConfirmation(agent.name, asked.key, asked.background);
+        // 押した時点でフォーカスが停止ボタンにあったか（聞き直しの確認が続いても、最初の押した時点で決める）。
+        const hadFocusBeforeConfirm = document.activeElement === entry.toggle;
+        // 確認を終える（聞き直さない）ときだけ、最新のボタンへ戻しても body に残るなら、画面側の共通の行き先へ移す。
+        // 確認を開いている間にサイドバーが閉じる・隠れると、ボタンは inert でフォーカスできない。聞き直す間は確認の外へ動かさない。
+        const settleFocus = () => { if (hadFocusBeforeConfirm && (!document.activeElement || document.activeElement === document.body)) focusFallback(id); };
         for (;;) {
-          const hadFocusBeforeConfirm = document.activeElement === entry.toggle;
           const confirmed = await confirmStop(message);
           // 確認を開いている間に、状態が変わる・カードが作り直される・別の操作が始まることがある。確認後に今の状態を見直す。
           // 停止済み・異常になっていたら、押した操作はもう意味がない（再開に読み替えない）。復元待ちに戻っていたら受け付けない。
@@ -493,16 +497,16 @@
           agent = latestAgent(id);
           // 確認の間にカードが作り直されていると、確認が戻す先（押したボタン）はもう無い。フォーカスが失われていたら、新しいボタンへ戻す。
           if (hadFocusBeforeConfirm && latest && (!document.activeElement || document.activeElement === document.body)) latest.toggle.focus();
-          if (!confirmed) return;
-          if (!latest || !agent || view.operations.has(id)) return;
+          if (!confirmed) { settleFocus(); return; }
+          if (!latest || !agent || view.operations.has(id)) { settleFocus(); return; }
           entry = latest;
           model = modelOf(agent);
-          if (model.operationBlocked) return;
+          if (model.operationBlocked) { settleFocus(); return; }
           action = toggleAction(model.key);
-          if (action !== 'stop') return;
+          if (action !== 'stop') { settleFocus(); return; }
           // 最新の状態が処理中・入力待ちで、状態（confirmKey）が変わったか、裏作業が新しく始まったときだけ、最新の文で聞き直す。軽くなった場合（処理中から待機中、裏作業が終わっただけなど）と名前だけの変更では聞き直さない。
           const now = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
-          if (!['busy', 'waiting'].includes(now.key) || (now.key === asked.key && (asked.background || !now.background))) break;
+          if (!['busy', 'waiting'].includes(now.key) || (now.key === asked.key && (asked.background || !now.background))) { settleFocus(); break; }
           asked = now;
           message = TEXT.stopChanged + stopConfirmation(agent.name, now.key, now.background);
         }

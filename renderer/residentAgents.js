@@ -1,0 +1,244 @@
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.VKResidentAgents = api;
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+  function create({ ipc, focusTraps, escapeLayers, createSingleOpenGuard, models }) {
+    const guard = createSingleOpenGuard();
+    return function openResidentAgents(id) {
+      return guard.protect(async ({ release, setFailureCleanup }) => {
+        const state = await ipc.invoke('resident-agents:read');
+        let agents = state.agents;
+        let draft = null;
+        let baseline = '';
+        let busy = false;
+        let confirming = false;
+        const overlay = document.createElement('div');
+        overlay.className = 'settings-overlay resident-overlay';
+        overlay.innerHTML = '<div class="settings-modal resident-modal" role="dialog" aria-modal="true" aria-labelledby="resident-title" tabindex="-1"><header><h2 id="resident-title">常駐エージェントの定義</h2><button type="button" class="resident-close settings-secondary-button">閉じる</button></header><div class="resident-layout"><nav aria-label="常駐エージェントの一覧"><button type="button" class="resident-add settings-secondary-button">追加</button><div class="resident-list"></div></nav><div class="resident-editor"></div></div><p class="settings-msg" role="status"></p></div>';
+        document.body.append(overlay);
+        const modal = overlay.firstElementChild;
+        const list = modal.querySelector('.resident-list');
+        const editor = modal.querySelector('.resident-editor');
+        const status = modal.querySelector('[role="status"]');
+        let unescape = () => {};
+        let untrap = () => {};
+        const cleanup = () => { unescape(); untrap(); overlay.remove(); release(); };
+        setFailureCleanup(cleanup);
+        const dirty = () => draft && JSON.stringify(draft) !== baseline;
+        const message = (text, error = false) => { status.textContent = text; status.classList.toggle('ok', Boolean(text) && !error); status.classList.toggle('err', Boolean(text) && error); };
+        // 確認も共通の重なり順・フォーカス管理を使い、Esc は最前面だけを閉じる。
+        function confirm(title, body, choices) {
+          if (confirming) return Promise.resolve('cancel');
+          const opener = document.activeElement;
+          confirming = true;
+          return new Promise(resolve => {
+            const cover = document.createElement('div');
+            cover.className = 'confirm-overlay resident-confirm';
+            cover.innerHTML = '<div class="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="resident-confirm-title" aria-describedby="resident-confirm-body"><h2 class="confirm-title" id="resident-confirm-title"></h2><p class="confirm-message" id="resident-confirm-body"></p><div class="confirm-actions"></div></div>';
+            cover.querySelector('h2').textContent = title;
+            cover.querySelector('p').textContent = body;
+            const buttons = choices.map(([key, label]) => {
+              const button = document.createElement('button');
+              button.type = 'button'; button.textContent = label;
+              button.className = key === 'delete' || key === 'discard' ? 'confirm-close-pane' : 'confirm-cancel';
+              button.onclick = () => close(key);
+              cover.querySelector('.confirm-actions').append(button);
+              return button;
+            });
+            document.body.append(cover);
+            const undoEscape = escapeLayers.register(() => close('cancel'));
+            const undoTrap = focusTraps.activate(cover.firstElementChild, { initialFocus: buttons[0] });
+            function close(key) {
+              undoEscape(); undoTrap(); cover.remove(); confirming = false;
+              // 確認を閉じたら、背後の操作元へ戻してフォーカスの消失を防ぐ。
+              if (opener?.isConnected && modal.contains(opener)) opener.focus();
+              resolve(key);
+            }
+          });
+        }
+        function renderList() {
+          // 一覧を作り直しても、操作していた定義のボタンへ戻す。
+          const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+          list.replaceChildren();
+          const rows = agents.slice();
+          if (draft && !rows.some(a => a.id === draft.id)) rows.push(draft);
+          if (!rows.length) {
+            const empty = document.createElement('p');
+            empty.className = 'resident-empty';
+            empty.textContent = '常駐エージェントはまだありません。「追加」を押して、名前・役割・ペルソナを入力します。';
+            list.append(empty);
+          }
+          for (const agent of rows) {
+            const current = draft?.id === agent.id;
+            const value = current ? draft : agent;
+            const button = document.createElement('button');
+            button.type = 'button'; button.dataset.id = agent.id;
+            button.className = 'settings-secondary-button';
+            button.setAttribute('aria-current', String(current));
+            button.textContent = `${value.name || '（名前未入力）'}${current && dirty() ? ' ・未保存' : ''}`;
+            if (current && dirty()) button.setAttribute('aria-label', `${value.name || '名前未入力'}、未保存の変更あり`);
+            const detail = document.createElement('small');
+            detail.textContent = `${value.engine === 'codex' ? 'Codex' : 'Claude Code'}・${value.model || 'エンジンの既定'}`;
+            button.append(detail);
+            button.onclick = () => { if (!current) transition(() => {
+              select(agent);
+              // 保存中の一覧再描画で操作元が消えても、移動先へ確実に着地する。
+              list.querySelector('[aria-current="true"]').focus();
+            }); };
+            list.append(button);
+          }
+          if (focusedId) Array.from(list.querySelectorAll('button')).find(button => button.dataset.id === focusedId)?.focus();
+        }
+        function clearErrors() {
+          editor.querySelectorAll('.settings-error, .resident-warning').forEach(el => el.remove());
+          editor.querySelectorAll('[aria-invalid]').forEach(el => {
+            el.removeAttribute('aria-invalid');
+            if (el.dataset.help) el.setAttribute('aria-describedby', el.dataset.help);
+            else el.removeAttribute('aria-describedby');
+          });
+        }
+        function fieldError(input, text, warning = false) {
+          const error = document.createElement('p');
+          error.id = `${input.id}-error`;
+          error.className = warning ? 'resident-warning' : 'settings-error';
+          error.setAttribute('role', warning ? 'status' : 'alert');
+          error.textContent = warning ? `⚠ 警告：${text}` : text;
+          input.setAttribute('aria-invalid', 'true');
+          input.setAttribute('aria-describedby', `${input.dataset.help || ''} ${error.id}`.trim());
+          input.after(error);
+        }
+        let focusBeforeBusy;
+        function setBusy(value) {
+          if (value) focusBeforeBusy = document.activeElement;
+          busy = value;
+          modal.setAttribute('aria-busy', String(value));
+          modal.querySelectorAll('input, select, textarea, button').forEach(input => { input.disabled = value; });
+          if (!value) {
+            const target = focusBeforeBusy?.isConnected && modal.contains(focusBeforeBusy) ? focusBeforeBusy : list.querySelector('[aria-current="true"]') || modal.querySelector('.resident-add');
+            target.focus();
+          }
+        }
+        async function save() {
+          if (!draft || busy || state.error) return false;
+          clearErrors();
+          const name = draft.name.trim();
+          let invalid = null;
+          const fail = (key, text) => { const input = editor.querySelector(`#${key}`); fieldError(input, text); invalid ||= input; };
+          if (!name) fail('resident-name', '名前を入力してください。');
+          else if (agents.some(a => a.id !== draft.id && a.name.trim().toLowerCase() === name.toLowerCase())) fail('resident-name', `『${name}』はすでに使われています。別の名前にしてください。`);
+          if (draft.model && !models.isValidModelForEngine(draft.engine, draft.model)) fail('resident-model', 'モデル名の形式を確認してください。');
+          draft.knowledge.forEach((k, index) => { if (!/^(\/|[A-Za-z]:[\\/])/.test(k.path)) fail(`knowledge-${index}-path`, 'ファイルまたはフォルダの絶対パスを入力してください。'); });
+          if (invalid) { message('入力に不備があります。メッセージが出ている項目を直してください。', true); invalid.focus(); return false; }
+          setBusy(true);
+          try {
+            const result = await ipc.invoke('resident-agents:save', draft);
+            if (!result.ok) { message(result.error, true); if (result.field) fieldError(editor.querySelector('#resident-name'), result.error); return false; }
+            draft = result.agent;
+            const index = agents.findIndex(a => a.id === draft.id);
+            if (index < 0) agents.push(structuredClone(draft)); else agents[index] = structuredClone(draft);
+            baseline = JSON.stringify(draft);
+            renderList();
+            result.missing.forEach((missing, i) => { if (missing) fieldError(editor.querySelector(`#knowledge-${i}-path`), 'この場所は現在見つかりません。保存はしましたが、起動時に読めない場合があります。', true); });
+            message('保存しました。'); return true;
+          } catch { message('保存できませんでした。もう一度お試しください。', true); return false; }
+          finally { setBusy(false); }
+        }
+        async function transition(action, closing = false) {
+          if (busy || confirming) return;
+          if (dirty()) {
+            const suffix = closing ? '閉じる' : '移動';
+            const choice = await confirm('未保存の変更があります', '変更を保存しますか？', [['cancel', 'キャンセル'], ['discard', `破棄して${suffix}`], ['save', `保存して${suffix}`]]);
+            if (choice === 'cancel' || (choice === 'save' && !await save())) return;
+          }
+          action();
+        }
+        // 入力値を HTML に埋め込まず、関連ラベルと説明を各欄へ結び付ける。
+        function field(parent, key, label, value, update, help = '', type = 'input') {
+          const wrap = document.createElement('div'); wrap.className = 'resident-field';
+          const caption = document.createElement('label'); caption.htmlFor = key; caption.textContent = label;
+          const input = document.createElement(type); input.id = key;
+          if (type === 'input') input.type = 'text';
+          if (type === 'select') input.innerHTML = '<option value="claude">Claude Code（既定）</option><option value="codex">Codex</option>';
+          input.value = value;
+          input.oninput = () => { update(input.value); renderList(); };
+          wrap.append(caption, input);
+          if (help) { const p = document.createElement('p'); p.className = 'settings-help'; p.id = `${key}-help`; p.textContent = help; input.dataset.help = p.id; input.setAttribute('aria-describedby', p.id); wrap.append(p); }
+          parent.append(wrap); return input;
+        }
+        function button(parent, text, action) { const el = document.createElement('button'); el.type = 'button'; el.className = 'settings-secondary-button'; el.textContent = text; el.onclick = action; parent.append(el); return el; }
+        function group(parent, title) { const el = document.createElement('fieldset'); const legend = document.createElement('legend'); legend.textContent = title; el.append(legend); parent.append(el); return el; }
+        function renderForm() {
+          editor.replaceChildren();
+          if (!draft) return;
+          const basic = group(editor, '基本');
+          field(basic, 'resident-name', '名前（必須）', draft.name, v => draft.name = v, '他の常駐エージェントと同じ名前は使えません。相談ルームでこの名前を使って呼び出します。').required = true;
+          field(basic, 'resident-engine', 'エンジン', draft.engine, v => draft.engine = v, '', 'select');
+          field(basic, 'resident-model', 'モデル', draft.model, v => draft.model = v, '空欄はエンジンの既定です。');
+          field(basic, 'resident-role', '役割', draft.role, v => draft.role = v, '何を担当する常駐エージェントかを書きます。', 'textarea');
+          field(basic, 'resident-persona', 'ペルソナ', draft.persona, v => draft.persona = v, '口調や性格を書きます。', 'textarea');
+          const knowledge = group(editor, '知識'); knowledge.className = 'resident-knowledge';
+          const description = document.createElement('p'); description.textContent = '判断の土台にするファイルやフォルダを登録します。スキルコマンドとは別のものです。'; knowledge.append(description);
+          if (!draft.knowledge.length) { const empty = document.createElement('p'); empty.textContent = '知識はまだ登録していません。'; knowledge.append(empty); }
+          // 保存で draft が置き換わるため、入力時に現在の知識を参照する。
+          draft.knowledge.forEach((item, i) => {
+            const section = group(knowledge, `知識 ${i + 1}`);
+            field(section, `knowledge-${i}-name`, '知識の名前', item.name, v => draft.knowledge[i].name = v);
+            field(section, `knowledge-${i}-path`, '場所', item.path, v => draft.knowledge[i].path = v, 'ファイルまたはフォルダの絶対パスを入力します。');
+            field(section, `knowledge-${i}-when`, '読むべき場面', item.when, v => draft.knowledge[i].when = v, '', 'textarea');
+            const mode = group(section, '読み込み方'); mode.className = 'resident-reading-mode';
+            [false, true].forEach(always => {
+              const input = document.createElement('input'); input.type = 'radio'; input.name = `knowledge-mode-${i}`; input.id = `knowledge-mode-${i}-${always}`; input.checked = item.alwaysRead === always;
+              input.onchange = () => { draft.knowledge[i].alwaysRead = always; renderList(); };
+              const label = document.createElement('label'); label.htmlFor = input.id; label.textContent = always ? '常に読み込む' : '必要な場面で読む（既定）';
+              const option = document.createElement('div'); option.className = 'resident-reading-option'; option.append(input, label); mode.append(option);
+            });
+            button(section, 'この知識を削除', () => { draft.knowledge.splice(i, 1); renderForm(); renderList(); ((i > 0 && editor.querySelector(`#knowledge-${i - 1}-name`)) || editor.querySelector('.resident-knowledge-add')).focus(); }).setAttribute('aria-label', `知識 ${i + 1} を削除`);
+          });
+          button(knowledge, '知識を追加', () => { draft.knowledge.push({ name: '', path: '', when: '', alwaysRead: false }); renderForm(); renderList(); editor.querySelector(`#knowledge-${draft.knowledge.length - 1}-name`).focus(); }).classList.add('resident-knowledge-add');
+          const actions = document.createElement('div'); actions.className = 'confirm-actions'; editor.append(actions);
+          button(actions, '保存', save).classList.add('settings-save');
+          button(actions, '複製', () => transition(() => {
+            // 破棄した編集内容を複製しないよう、保存済みの定義を使う。
+            const source = agents.find(a => a.id === draft.id);
+            if (!source) {
+              select(agents[0]);
+              message('保存していない定義を破棄したため、複製しませんでした。');
+              (list.querySelector('[aria-current="true"]') || modal.querySelector('.resident-add')).focus();
+              return;
+            }
+            const copy = structuredClone(source); copy.id = crypto.randomUUID();
+            const base = `${copy.name.trim()} のコピー`; let name = base; let n = 2;
+            while (agents.some(a => a.name.trim().toLowerCase() === name.toLowerCase())) name = `${base} ${n++}`;
+            copy.name = name; select(copy, true); editor.querySelector('#resident-name').select(); message(`『${name}』を作成しました。名前を確認して保存してください。`);
+          }));
+          button(actions, '削除', async () => {
+            if (busy || confirming) return;
+            const choice = await confirm(`『${draft.name || '名前未入力'}』を削除しますか？`, '役割・ペルソナ・知識の登録がすべて消え、元に戻せません。', [['cancel', 'キャンセル'], ['delete', '削除する']]);
+            if (choice !== 'delete') return;
+            setBusy(true);
+            try {
+              const index = agents.findIndex(a => a.id === draft.id);
+              const result = await ipc.invoke('resident-agents:remove', draft.id);
+              if (!result.ok) { message(result.error, true); return; }
+              const deletedName = draft.name;
+              agents = agents.filter(a => a.id !== draft.id); select(agents[Math.max(0, Math.min(index, agents.length - 1))]);
+              message(`『${deletedName}』を削除しました。`);
+              (list.querySelector('[aria-current="true"]') || modal.querySelector('.resident-add')).focus();
+            } catch { message('削除できませんでした。', true); } finally { setBusy(false); }
+          }).classList.add('settings-content-apitoken-btn-danger');
+        }
+        function select(agent, fresh = false) { message(''); draft = agent ? structuredClone(agent) : null; baseline = fresh ? '' : JSON.stringify(draft); renderList(); renderForm(); }
+        modal.querySelector('.resident-add').onclick = () => transition(() => { select({ id: crypto.randomUUID(), engine: 'claude', model: '', name: '', role: '', persona: '', knowledge: [] }, true); editor.querySelector('#resident-name').focus(); });
+        const close = () => transition(cleanup, true);
+        modal.querySelector('.resident-close').onclick = close;
+        unescape = escapeLayers.register(close);
+        untrap = focusTraps.activate(modal, { initialFocus: modal });
+        select(agents.find(a => a.id === id) || agents[0]);
+        if (state.error) { message(state.error, true); modal.querySelector('.resident-add').disabled = true; }
+      });
+    };
+  }
+  return { create };
+});

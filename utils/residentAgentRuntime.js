@@ -229,7 +229,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         publish(entry);
         // 保持役の復元は番号だけで判断せず、アダプター側で所有権を照合する。
         if (!corrupt) {
-          entry.retryAfterRestore = record.failures >= MAX_FAILURES;
+          entry.retryAfterRestore = record.failures >= MAX_FAILURES && !['record-corrupt', 'duplicate-panes'].includes(record.reason);
           let restored;
           try { restored = await restore({ ...record }); } catch (error) { entry.restoreError = error.message; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' }); }
           if (restored) adopt(entry, restored);

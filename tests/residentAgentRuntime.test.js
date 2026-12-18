@@ -414,3 +414,13 @@ test('A19: 起動時の復元成功も最初の問い合わせ前に正常状態
   assert.equal(f.stored.get('one').status, 'running');
   assert.equal(next.notifications.at(-1).reason, ''); assert.equal(next.notifications.at(-1).status, 'running');
 });
+
+
+for (const reason of ['record-corrupt', 'duplicate-panes']) {
+  test(`A16: ${reason} はアプリ起動でも自動再試行しない`, async () => {
+    const f = fixture(); await f.runtime.reconcile({ agents: [agent()] });
+    f.stored.set('one', { ...f.stored.get('one'), failures: 3, status: 'error', reason, error: 'error' });
+    const next = fixture({ files: f.options.files }); await next.runtime.reconcile({ agents: [agent()] });
+    await next.runtime.tick(); assert.equal(next.launches.length, 0); assert.equal(next.runtime.states()[0].failures, 3);
+  });
+}

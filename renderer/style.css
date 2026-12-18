@@ -4771,6 +4771,8 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-modal :where(label, legend, button) { line-height: 1.4; }
 .resident-modal .settings-help { padding-block: 4px; }
 
+/* 選択肢間を隣接項目との間隔より狭くし、読み込み方をひとまとまりにする。 */
+.resident-modal .resident-reading-mode { gap: 8px; }
 .resident-reading-option { display: flex; align-items: baseline; gap: 8px; }
 .resident-reading-option input { margin: 0; flex-shrink: 0; }
 

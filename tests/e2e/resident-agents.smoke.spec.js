@@ -17,6 +17,7 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await modal.getByRole('button', { name: '保存', exact: true }).click();
     await expect(modal.getByText('名前を入力してください。', { exact: true })).toBeVisible();
     await modal.getByLabel('名前（必須）', { exact: true }).fill('Wada');
+    await expect(modal.locator('.resident-list button')).toHaveCSS('background-color', 'rgb(33, 38, 45)');
     await modal.getByLabel('役割', { exact: true }).fill('実装担当');
     // 不正なモデルは名前と同じ項目エラーになり、追加されない。
     await modal.getByLabel('モデル', { exact: true }).fill('invalid model');
@@ -44,6 +45,17 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await modal.locator('#knowledge-1-name').fill('追加ルール');
     await modal.locator('#knowledge-1-path').fill(running.tmpHome);
     await modal.locator('#knowledge-mode-1-true').check();
+    // 行の余分を含めても、選択肢間は群と次のボタンの間隔より狭い。
+    const spacing = await modal.locator('.resident-reading-mode').first().evaluate(mode => {
+      const options = mode.querySelectorAll('.resident-reading-option');
+      const a = options[0].getBoundingClientRect();
+      const b = options[1].getBoundingClientRect();
+      const next = mode.nextElementSibling.getBoundingClientRect();
+      const leading = (parseFloat(getComputedStyle(options[1]).lineHeight) - parseFloat(getComputedStyle(options[1]).fontSize)) / 2;
+      return { within: b.top - a.bottom + leading * 2, between: next.top - b.bottom + leading };
+    });
+    console.log('resident spacing (visible-edge approximation px)', spacing);
+    expect(spacing.within).toBeLessThan(spacing.between);
     await modal.getByRole('button', { name: '保存', exact: true }).click();
     await expect(modal.locator('.resident-warning')).toContainText('この場所は現在見つかりません');
     // 保存後の入力も現在の定義へ反映し、再起動して確認する。
@@ -79,6 +91,8 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await modal.getByLabel('ペルソナ', { exact: true }).fill('破棄する変更');
     await modal.locator('.resident-list button').filter({ hasText: 'Copy' }).focus();
     await win.keyboard.press('Enter');
+    // 変更の破棄も削除と同じ危険色で示す。
+    await expect(win.getByRole('button', { name: '破棄して移動', exact: true })).toHaveClass('confirm-close-pane');
     await win.getByRole('button', { name: '破棄して移動', exact: true }).click();
     await expect(modal.locator('[aria-current="true"]')).toContainText('Copy');
     await expect(modal.locator('[aria-current="true"]')).toBeFocused();
@@ -101,6 +115,10 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await expect(win.getByLabel('モデル', { exact: true })).toHaveValue('claude-sonnet-4-6');
     await win.locator('.resident-modal').getByRole('button', { name: '削除', exact: true }).click();
     await expect(win.getByRole('button', { name: 'キャンセル', exact: true }).last()).toBeFocused();
+    await expect(win.locator('#resident-confirm-title')).toHaveClass('confirm-title');
+    await expect(win.locator('#resident-confirm-body')).toHaveClass('confirm-message');
+    await expect(win.getByRole('button', { name: '削除する', exact: true })).toHaveCSS('background-color', 'rgb(218, 54, 51)');
+    await expect(win.locator('.confirm-modal .confirm-cancel')).toHaveCSS('background-color', 'rgb(33, 38, 45)');
     await win.getByRole('button', { name: '削除する', exact: true }).click();
     await expect(win.locator('.resident-list button')).toHaveCount(1);
     await expect(win.locator('.resident-modal .settings-msg')).toHaveText('『Copy』を削除しました。');

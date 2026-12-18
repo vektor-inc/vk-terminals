@@ -36,12 +36,13 @@
           return new Promise(resolve => {
             const cover = document.createElement('div');
             cover.className = 'confirm-overlay';
-            cover.innerHTML = '<div class="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="resident-confirm-title" aria-describedby="resident-confirm-body"><h2 id="resident-confirm-title"></h2><p id="resident-confirm-body"></p><div class="confirm-actions"></div></div>';
+            cover.innerHTML = '<div class="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="resident-confirm-title" aria-describedby="resident-confirm-body"><h2 class="confirm-title" id="resident-confirm-title"></h2><p class="confirm-message" id="resident-confirm-body"></p><div class="confirm-actions"></div></div>';
             cover.querySelector('h2').textContent = title;
             cover.querySelector('p').textContent = body;
             const buttons = choices.map(([key, label]) => {
               const button = document.createElement('button');
               button.type = 'button'; button.textContent = label;
+              button.className = key === 'delete' || key === 'discard' ? 'confirm-close-pane' : 'confirm-cancel';
               button.onclick = () => close(key);
               cover.querySelector('.confirm-actions').append(button);
               return button;
@@ -69,6 +70,7 @@
             const value = current ? draft : agent;
             const button = document.createElement('button');
             button.type = 'button'; button.dataset.id = agent.id;
+            button.className = 'settings-secondary-button';
             button.setAttribute('aria-current', String(current));
             button.textContent = `${value.name || '（名前未入力）'}${current && dirty() ? ' ・未保存' : ''}`;
             if (current && dirty()) button.setAttribute('aria-label', `${value.name || '名前未入力'}、未保存の変更あり`);

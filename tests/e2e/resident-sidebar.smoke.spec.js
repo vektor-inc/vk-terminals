@@ -560,6 +560,86 @@ test('停止の失敗のあとに再開された・削除されたときは、�
   } finally { await closeApp(second); }
 });
 
+// @title 停止の失敗は、異常で止まったのではなく停止できなかったと伝え、やり直しが続いても読み上げは増えない
+// @check 理由が stop-failed の異常は、カードに理由の文を出し、「停止できませんでした。自動でやり直しています。…」と1回だけ読み上げる。ボタンは「再開」のまま。
+test('停止の失敗の異常（stop-failed）は、止まったとは読み上げず、理由の文で伝える。やり直しが続いても読み上げは増えない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const text = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
+    await failStop(win);
+    await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: text });
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('異常');
+    await expect(win.locator('#fake-sidebar-root .resident-card-sub')).toHaveText(text);
+    await expect(fakeToggle(win)).toHaveText('再開');
+    for (let i = 0; i < 3; i++) await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: text }); // 周期のやり直しの失敗
+    await win.evaluate(() => window.__fake.mount.announce('MARK-D'));
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-D'))).toBe(true);
+    const sentences = await win.evaluate(() => window.__fake.sentences());
+    expect(sentences.filter(sentence => sentence === 'Fakeを停止できませんでした')).toHaveLength(1);
+    expect(sentences.filter(sentence => sentence === '自動でやり直しています')).toHaveLength(1);
+    expect(sentences.some(sentence => sentence.includes('異常で止まりました'))).toBe(false);
+  } finally { await closeApp(running); }
+});
+
+// @title 実行記録が壊れた常駐のカードは、再開を押せず、編集は押せる
+// @check 理由が record-corrupt のカードは、異常と理由を出したまま「再開」が aria-disabled で、押しても再開の要求も確認も出ない。編集は押せる。
+test('実行記録が壊れた常駐のカードは、異常と理由を出したまま再開を押せず、要求も出ない。編集は押せる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const error = '常駐エージェントの実行記録が壊れています。この定義を削除して、作り直してください。';
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'error', reason: 'record-corrupt', error, termId: null, restoring: false, ownershipPending: false, liveConfirmed: false, failures: 3 }, pane: null });
+    const toggle = fakeToggle(win);
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('異常');
+    await expect(win.locator('#fake-sidebar-root .resident-card-sub')).toHaveText(error);
+    await expect(toggle).toHaveText('再開');
+    await expect(toggle).toHaveAttribute('aria-disabled', 'true');
+    await toggle.click({ force: true });
+    await settleTurn(win);
+    expect(await win.evaluate(() => ({ resume: 'resident-agents:resume' in window.__fake.calls.resolve, confirmations: window.__fake.calls.confirmations.length }))).toEqual({ resume: false, confirmations: 0 });
+    await expect(win.locator('#fake-sidebar-root .resident-card-edit')).not.toHaveAttribute('aria-disabled', 'true');
+  } finally { await closeApp(running); }
+});
+
+// @title 表示中の常駐の停止が失敗しているあいだは、ペインを表示したまま。完了したらしまって一度だけ読み上げる
+// @check 停止の失敗と自動のやり直しの失敗のあと、同じ定義を保存して停止中の印と元の termId が届いても、ペインは表示されたままでフォーカスも残る。停止が完了した通知でしまわれ、「停止しました」を1回読み上げる。
+test('表示中の常駐の停止と自動のやり直しが失敗し、同じ定義を保存しても、ペインは表示されたままでフォーカスも残る。停止が完了したらしまって一度だけ読み上げる', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha', '役割')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    const inShown = () => win.evaluate(() => !!paneFocusMode?.selectedId && document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode.selectedId);
+    await expect.poll(inShown).toBe(true);
+    const termId = (await states(win)).find(state => state.id === 'a1').termId;
+    expect(termId).toBeTruthy();
+    // 停止の要求だけが失敗で返る（実ランタイムの通知は、下で本体の通知口へ同じ順で入れる）。
+    await win.evaluate(() => {
+      const original = window.VKIpc.invoke.bind(window.VKIpc);
+      window.VKIpc.invoke = (channel, ...args) => channel === 'resident-agents:stop' ? Promise.reject(new Error('stop failed')) : original(channel, ...args);
+    });
+    await confirmStopOnCard(win, card(win, 'a1'));
+    await expect(card(win, 'a1')).toContainText('停止できませんでした');
+    const note = state => win.evaluate(state => residentSidebar.applyChanged({ id: 'a1', ...state }), state);
+    const text = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
+    await note({ status: 'running', stopped: true, termId, liveConfirmed: true }); // 停止の要求の保存（失敗しても、完了まで停止の印は付いたまま）
+    await note({ status: 'error', stopped: true, termId, reason: 'stop-failed', error: text }); // 自動のやり直しの失敗
+    // 同じ定義を保存した（停止中の印と、元の termId が届く）。ペインはまだあるので、しまわない。
+    await note({ status: 'stopped', stopped: true, termId });
+    await expect(win.locator('.pane')).toHaveCount(1);
+    expect(await win.evaluate(() => !!paneFocusMode?.resident)).toBe(true);
+    expect(await inShown()).toBe(true);
+    // 停止が完了した（停止中・ペイン無し）。しまわれて、一度だけ読み上げる。
+    await note({ status: 'stopped', stopped: true, termId: null });
+    await note({ status: 'stopped', stopped: true, termId: null });
+    await expect.poll(() => win.evaluate(() => !!paneFocusMode?.resident)).toBe(false);
+    await expect(win.locator('.resident-agents-live')).toHaveText('Alphaを停止しました');
+  } finally { await closeApp(running); }
+});
+
 // @title 表示中の停止の応答待ちに別の場所へ移っても、フォーカスを奪われない
 // @check 別のサイドバーボタンへ移る・空白をクリックして選択を外すと、停止の再描画のあとも移った先のまま。待たずにいれば「再開」に残る。
 test('表示中の常駐の停止を待つ間に別のサイドバーボタンへ移っても、停止の再描画でフォーカスを失わない', async () => {

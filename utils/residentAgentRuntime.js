@@ -306,7 +306,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       console.warn('Resident operation:', error.message);
       // 処理の間に定義が無くなった・改訂が変わったものは、古い処理の失敗を異常として採用せず（状態を変えず）、あとの調停に任せる。
       if (!entry.desired || entry.revision !== revision) return;
-      transition(entry, { status: 'error', reason: error.reason || 'launch-failed' });
+      // 停止を求められている常駐のペインを終了できなかったときは、起動の失敗ではなく停止の失敗として伝える（次の調停でやり直す）。
+      const stopFailed = error?.residentStopFailed === true && entry.record.stopped;
+      transition(entry, { status: 'error', reason: entry.corrupt ? 'record-corrupt' : stopFailed ? 'stop-failed' : error.reason || 'launch-failed' });
       publishSafe(entry);
     }
   }
@@ -404,7 +406,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         }
         if (!entry.desired) { discarded = true; continue; }
         if (restored) adopt(entry, restored);
-        else if (!entry.restoreError) record.termId = null; // 復元で見つからなかった。解放が確定したのではなく、復元の間に進んだ起動の token は触れない。
+        else if (!entry.restoreError) clearPane(entry); // 復元で見つからなかった。復元の待ちの間、起動はキューの順で進まず（start は調停・tick からだけ、復元待ちの常駐は復元より先に調停しない）、token は記録の ownerToken しか無いため、古い ownerToken も一緒に消す。
         if (!entry.restoreError && !record.stopped && !['record-corrupt', 'duplicate-panes'].includes(record.reason)) {
           retry(entry);
           entry.retryAfterRestore = false;

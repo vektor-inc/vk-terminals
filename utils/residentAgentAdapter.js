@@ -190,7 +190,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           // 新しいペイン: 終了して片付ける。
           await stopOwnedPane({ termId, token }); error.residentPaneReleased = true;
         } else if (previousOwner) {
-          // 既存のペイン: 持ち主を切り替えたあとなら元へ戻し、旧起動票は残したまま（候補の起動票は、上の finally が消す。アプリを終了しても、旧起動票から元の会話を引き継ぐ）。
+          // 既存のペイン: 持ち主を切り替えたあとなら元へ戻し、旧起動票は残したまま（候補の起動票は、下の finally が消す。アプリを終了しても、旧起動票から元の会話を引き継ぐ）。
           // 切り替える前の失敗は、旧ペインに触れず、次の調停で同じ場所を使う。
           if (switched) {
             owners.set(termId, previousOwner);
@@ -202,7 +202,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (cliStopped && error && typeof error === 'object') error.residentCliStopped = true;
         throw error;
       }
-    
     };
     try { return await attempt(); } finally {
       if (!adopted && !(paneId && owners.get(paneId)?.token === token)) removeQuietly(file, file + '.result', file + '.log');

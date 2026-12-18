@@ -255,7 +255,7 @@ test('A87: エンジンの切り替えの準備中に旧 CLI の会話 ID が届
   assert.equal(JSON.parse(fs.readFileSync(path.join(w.directory, 'resident-agents', fresh), 'utf8')).conversationId, arrived);
 });
 
-test('A87: 新しいトークンで届いた会話 ID は、取り消しのときに捨てる。エンジンを変えない起動では、届いた ID が残る', async t => {
+test('A87: エンジンを変えない起動では、準備中に旧トークンで届いた会話 ID が記録へ書かれ、取り消しても残る', async t => {
   const w = world(t);
   const original = await boot(w);
   const other = '44444444-4444-4444-8444-444444444444';
@@ -267,6 +267,27 @@ test('A87: 新しいトークンで届いた会話 ID は、取り消しのと�
   };
   await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
   assert.equal(w.view().conversationId, other);
+});
+
+test('A91: エンジンを切り替える起動で、新しいトークンで届いた会話 ID は、起動が取り消されたとき捨てられ、旧エンジンの会話 ID と組み合わさらない', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  const thrown = '55555555-5555-4555-8555-555555555555';
+  w.seedConversation(thrown);
+  let accepted = null;
+  w.state.afterStopHook = () => {
+    const next = w.view().ownerToken; // 旧 CLI を終了したあと、持ち主が新しいトークンへ切り替わっている
+    assert.notEqual(next, original.token);
+    accepted = w.runtime.rememberConversation('one', next, thrown);
+    w.state.cancelAfterStop = true; // 続いて起動が取り消される
+  };
+  await w.runtime.reconcile({ agents: [agent('変更', 'codex')], error: '' });
+  assert.equal(accepted, true); // 新しいトークンでは、記録へ受理される
+  const view = w.view();
+  assert.equal(view.engine, 'claude'); // 取り消しで、エンジンと会話 ID は元の組へ戻る
+  assert.equal(view.conversationId, original.conversationId);
+  assert.notEqual(view.conversationId, thrown);
+  assert.equal(w.files.read('one').conversationId, original.conversationId);
 });
 
 test('停止の要求が失敗し、自動のやり直しが失敗（異常）してから成功する間、通知の記録の停止の印は付いたまま。完了は停止中・ペイン無しで届く', async t => {
@@ -286,4 +307,59 @@ test('停止の要求が失敗し、自動のやり直しが失敗（異常）�
   assert.ok(first > 1); // 動作中のまま（停止の印だけ）→ 異常 → 完了の順
   assert.deepEqual(w.state.notes.slice(0, first).map(note => note.status), ['running', 'error']);
   assert.ok(w.state.notes.slice(first).every(done), '完了のあとに完了でない通知は来ない');
+});
+
+test('A89: 停止を求められた常駐のペインを終了できないときは、理由が stop-failed になり、やり直しが続いても通知は増えない。停止が完了したら理由が消える', async t => {
+  const w = world(t);
+  await boot(w);
+  w.state.notes.length = 0;
+  w.state.failStops = 3;
+  await assert.rejects(w.runtime.stop('one'), /cannot stop/);
+  await w.runtime.tick(); // 自動のやり直しの失敗
+  const failed = w.view();
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.reason, 'stop-failed');
+  assert.equal(failed.error, '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。');
+  assert.equal(failed.stopped, true);
+  assert.equal(failed.failures, 0); // 失敗回数は数えない
+  const count = w.state.notes.length;
+  await w.runtime.tick(); // 同じ失敗の繰り返し
+  assert.equal(w.view().reason, 'stop-failed');
+  assert.equal(w.state.notes.length, count, '同じ失敗の繰り返しでは通知しない');
+  await w.runtime.tick(); // 成功
+  const done = w.view();
+  assert.equal(done.status, 'stopped');
+  assert.equal(done.termId, null);
+  assert.equal(done.reason, '');
+  assert.equal(done.error, '');
+});
+
+test('A89: アプリの起動のあとで、停止済みの常駐のペインが残っていて停止に失敗しても、理由は stop-failed になる', async t => {
+  const first = world(t);
+  await boot(first);
+  first.state.failStops = 1;
+  await assert.rejects(first.runtime.stop('one'), /cannot stop/); // 停止の要求は保存され、ペインは残る
+  const second = world(t, first);
+  second.state.failStops = 1;
+  await second.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(second.view().status, 'error');
+  assert.equal(second.view().reason, 'stop-failed');
+  await second.runtime.tick();
+  assert.equal(second.view().status, 'stopped');
+});
+
+test('A89: 停止に失敗して「stop-failed」の間に「再開」を押すと、停止の要求を取り消し、動作中に戻る', async t => {
+  const w = world(t);
+  await boot(w);
+  w.state.failStops = 2;
+  await assert.rejects(w.runtime.stop('one'), /cannot stop/);
+  await w.runtime.tick();
+  assert.equal(w.view().reason, 'stop-failed');
+  await w.runtime.resume('one');
+  const view = w.view();
+  assert.equal(view.stopped, false);
+  assert.equal(view.reason, '');
+  assert.equal(view.error, '');
+  assert.equal(view.status, 'running');
+  assert.equal(view.termId, '5');
 });

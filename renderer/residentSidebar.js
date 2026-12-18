@@ -68,10 +68,11 @@
     return !state || state.restoring === true;
   }
 
-  // 停止・再開を受け付けない状態か。復元が済んでいない常駐に加え、所有権の復元に失敗している常駐（ownershipPending）も含む。
-  // カードは状態と理由をそのまま出し、ボタンだけを aria-disabled にする。周期の再照合に成功すると自動で押せるようになる。
+  // 停止・再開を受け付けない状態か。ランタイムの setStopped の先頭の拒否（復元待ち・実行記録の破損・所有権の復元失敗）と1対1で揃える。
+  // 復元が済んでいない常駐、所有権の復元に失敗している常駐（ownershipPending）、実行記録が壊れている常駐（理由が record-corrupt）が当たる。
+  // カードは状態と理由をそのまま出し、ボタンだけを aria-disabled にする（編集と削除はできる）。所有権の復元失敗は、周期の再照合に成功すると自動で押せるようになる。
   function isOperationBlocked(state) {
-    return isRestoring(state) || state.ownershipPending === true;
+    return isRestoring(state) || state.ownershipPending === true || state.reason === 'record-corrupt';
   }
 
   // 停止の確認の文を選ぶための状態。確認は常に出し、文だけを実際のペインの状態（処理中・裏作業・入力待ち）で選ぶ。
@@ -131,9 +132,15 @@
   }
 
   // 状態が変わったときに読み上げる文。初回（前の状態が無い）と変化なしは null。
-  function announcement(previousKey, nextKey, name, error) {
+  // 停止の失敗は、止まっていない（異常で止まったのではない）ため、理由の文で伝える。理由の文は「停止できませんでした。…」で始まる。
+  const STOP_FAILED_HEAD = '停止できませんでした';
+  function announcement(previousKey, nextKey, name, error, reason) {
     if (!previousKey || previousKey === nextKey) return null;
     if (nextKey === 'waiting') return `${name}が入力待ちになりました`;
+    if (nextKey === 'error' && reason === 'stop-failed') {
+      const text = typeof error === 'string' ? error : '';
+      return text.startsWith(STOP_FAILED_HEAD) ? `${name}を${text}` : `${name}を${STOP_FAILED_HEAD}。${text}`;
+    }
     if (nextKey === 'error') return `${name}が異常で止まりました。${error || ''}`;
     return null;
   }
@@ -293,7 +300,7 @@
         const model = modelOf(agent);
         const previous = view.keys.get(agent.id);
         updateCard(entry, model);
-        if (view.loaded) announce(announcement(previous, model.key, agent.name, model.state?.error));
+        if (view.loaded) announce(announcement(previous, model.key, agent.name, model.state?.error, model.state?.reason));
         view.keys.set(agent.id, model.key);
       }
       updateSummary();

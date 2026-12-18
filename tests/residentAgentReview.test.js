@@ -91,6 +91,8 @@ test('U1: 理由コードから日本語の実行できる復旧手順を返す'
     assert.match(message, /サイドバーの「再開」/);
     assert.doesNotMatch(message, /ENOENT|--system-prompt/);
   }
+  // 停止の失敗は、自動でやり直す理由（restore-failed と同じ書き方）。
+  assert.equal(residentMessage('stop-failed', 'codex'), '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。');
   // 再開しても直らない理由は、従来どおり定義の削除・アプリの起動し直しを案内する。
   for (const code of ['duplicate-panes', 'record-corrupt', 'restore-failed']) {
     const message = residentMessage(code, 'codex');

@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { create, followShown, WAIT_MS } = require('../renderer/residentHandoff');
+const { create, followShown, isStopCompleted, WAIT_MS } = require('../renderer/residentHandoff');
+const sidebar = require('../renderer/residentSidebar');
 
 const running = termId => ({ status: 'running', termId });
 
@@ -69,7 +70,7 @@ test('同じ termId の更新・別エージェントの変化・表示中でな
 });
 
 test('停止では表示をしまい、削除ではしまわない（残るペインは通常のペインの通知、終了したペインは終了の通知が片付ける）', () => {
-  assert.deepEqual(followShown({ shownTermId: 't1', previous: running('t1'), next: { status: 'stopped', termId: 't1' } }), { action: 'hide' });
+  assert.deepEqual(followShown({ shownTermId: 't1', previous: running('t1'), next: { status: 'stopped', termId: null } }), { action: 'hide' });
   assert.deepEqual(followShown({ shownTermId: 't1', previous: running('t1'), next: null }), { action: null });
 });
 
@@ -122,4 +123,27 @@ test('表示操作の世代は、表示操作のたびに進み、遅れて実�
   assert.equal(handoff.generation(), before);
   handoff.noteDisplayChoice();
   assert.equal(handoff.generation(), before + 1);
+});
+
+test('A88: 表示中のペインをしまうのは、停止が完了したとき（停止中で termId が無い）だけ。停止中の印だけで元の termId が残っているあいだはしまわない', () => {
+  const previous = running('t1');
+  assert.deepEqual(followShown({ shownTermId: 't1', previous, next: { status: 'stopped', termId: null } }), { action: 'hide' });
+  assert.deepEqual(followShown({ shownTermId: 't1', previous, next: { status: 'stopped' } }), { action: 'hide' });
+  // 停止に失敗したあとの保存し直し: 停止中の印と元の termId が届く。ペインは残っているのでしまわない。
+  assert.deepEqual(followShown({ shownTermId: 't1', previous, next: { status: 'stopped', stopped: true, termId: 't1' } }), { action: null });
+  assert.deepEqual(followShown({ shownTermId: 't1', previous: { status: 'stopped', termId: 't1' }, next: { status: 'stopped', termId: null } }), { action: 'hide' });
+});
+
+test('A88: 停止の完了の判定は、サイドバーの isStopCompleted と同じ結果になる', () => {
+  const samples = [undefined, null, {}, { status: 'running', termId: 't1' }, { status: 'running', termId: null }, { status: 'error', termId: 't1' },
+    { status: 'stopped' }, { status: 'stopped', termId: null }, { status: 'stopped', termId: '' }, { status: 'stopped', termId: 't1' }, { status: 'stopped', termId: 0 }, { status: 'stopped', termId: '0' }];
+  for (const sample of samples) assert.equal(isStopCompleted(sample), sidebar.isStopCompleted(sample), JSON.stringify(sample));
+});
+
+test('A88: 停止中の印だけが付いてペインが残っている状態では、復旧待ちは取り消さない（停止を求めた時点で取り消す）ことの確認', () => {
+  const handoff = create();
+  handoff.arm('a1', 1000);
+  // 停止を求めたら取り消す（status が stopped の通知。termId の有無によらない）。
+  assert.equal(handoff.take({ id: 'a1', next: { status: 'stopped', termId: 't1' }, now: 1100, canShow: true }), null);
+  assert.equal(handoff.take({ id: 'a1', next: running('t2'), now: 1200, canShow: true }), null);
 });

@@ -96,6 +96,11 @@ test('読み上げは前の状態があるときの入力待ち・異常への�
   assert.equal(announcement('waiting', 'waiting', '和田', ''), null);
   assert.equal(announcement('busy', 'waiting', '和田', ''), '和田が入力待ちになりました');
   assert.equal(announcement('idle', 'error', '和田', '理由です。'), '和田が異常で止まりました。理由です。');
+  // 停止の失敗は止まっていないので、「異常で止まりました」とは言わず、理由の文で伝える。
+  const stopFailed = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
+  assert.equal(announcement('idle', 'error', '和田', stopFailed, 'stop-failed'), `和田を${stopFailed}`);
+  assert.equal(announcement('error', 'error', '和田', stopFailed, 'stop-failed'), null);
+  assert.equal(announcement('idle', 'error', '和田', '3 回続けて起動が止まったため、自動の起動を止めました。' + stopFailed, 'stop-failed'), '和田を停止できませんでした。3 回続けて起動が止まったため、自動の起動を止めました。' + stopFailed);
   assert.equal(announcement('waiting', 'idle', '和田', ''), null);
 });
 
@@ -136,5 +141,9 @@ test('A38: 所有権の復元に失敗している常駐は、状態と理由を
   assert.equal(isOperationBlocked({ ...failed, ownershipPending: false }), false);
   assert.equal(isOperationBlocked({ status: 'running', restoring: true }), true);
   assert.equal(isOperationBlocked(undefined), true);
+  // 実行記録が壊れた常駐（理由が record-corrupt）は、ランタイムの setStopped が必ず拒否する。ほかの理由の異常は押せる。
+  assert.equal(isOperationBlocked({ status: 'error', reason: 'record-corrupt' }), true);
+  assert.equal(isOperationBlocked({ status: 'error', reason: 'stop-failed' }), false);
+  assert.equal(isOperationBlocked({ status: 'error', reason: 'launch-failed' }), false);
   assert.equal(isOperationBlocked({ status: 'running', restoring: false }), false);
 });

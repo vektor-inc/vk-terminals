@@ -1188,7 +1188,7 @@ test('同時に予約された読み上げは、漏れずに発生順で1回に�
     await expect.poll(() => win.evaluate(() => window.__fake.log.at(-1))).toBe('C1');
     expect(await win.evaluate(() => window.__fake.log.filter(text => text.includes('A1')).length)).toBe(1);
     // 画面上でも、領域が直前の読み上げを消すのは、新しい読み上げを入れる直前だけ（次の反映までの間は残る）。
-    expect(await win.evaluate(() => window.__fake.document.getElementById('resident-agents-live').textContent)).toBe('C1');
+    expect(await win.evaluate(() => document.getElementById('resident-agents-live').textContent)).toBe('C1');
   } finally { await closeApp(running); }
 });
 

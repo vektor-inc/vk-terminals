@@ -186,7 +186,7 @@ for (const engine of ['claude', 'codex']) {
   });
 
   // @title 保持役からの所有権復元とオフライン編集・削除
-  // @check 同じ保持ペインを復元し、変更は一度だけ反映し、消えた定義のペインを回収する。
+  // @check 同じ保持ペインを復元し、変更は一度だけ反映し、消えた定義の記録だけを片付けてペインは終了せず通常のペインとして残す。
   test(`${engine}: tmux 復元とアプリ終了中の定義変更を整合する`, async () => {
     const { execFileSync } = require('node:child_process');
     const holderDir = fs.realpathSync(fs.mkdtempSync('/tmp/vr-'));
@@ -212,7 +212,14 @@ for (const engine of ['claude', 'codex']) {
       fs.writeFileSync(path.join(home, '.vk-terminals/resident-agents.json'), JSON.stringify({ version: 1, agents: [] }));
       await restartApp(running, entry);
       await expect.poll(() => states(running.win)).toEqual([]);
-      await expect.poll(() => { try { process.kill(launches(home)[1].pid, 0); return true; } catch { return false; } }).toBe(false);
+      // 起動時に定義の無い記録・起動票は片付くが、ペインには触れず、通常のペインのまま残る。
+      const recordDir = path.join(home, '.vk-terminals/resident-agents');
+      await expect.poll(() => fs.readdirSync(recordDir).filter(name => /\.(json|launch)$/.test(name)).length, { timeout: 20000 }).toBe(0);
+      const alive = () => { try { process.kill(launches(home)[1].pid, 0); return true; } catch { return false; } };
+      expect(alive()).toBe(true);
+      expect(await running.win.evaluate(() => Object.values(terminals).filter(t => t.resident).length)).toBe(0);
+      await running.win.waitForTimeout(5000); // 周期の確認（2 秒ごと）を数回またぐ間も、終了されない
+      expect(alive()).toBe(true);
     } finally {
       if (running) await closeApp(running);
       try { execFileSync('tmux', ['-S', path.join(holderDir, 'tmux.sock'), 'kill-server'], { stdio: 'ignore' }); } catch { /* 自分の保持役が既に終了 */ }

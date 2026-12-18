@@ -18,8 +18,20 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await expect(modal.getByText('名前を入力してください。', { exact: true })).toBeVisible();
     await modal.getByLabel('名前（必須）', { exact: true }).fill('Wada');
     await modal.getByLabel('役割', { exact: true }).fill('実装担当');
+    // 不正なモデルは名前と同じ項目エラーになり、追加されない。
+    await modal.getByLabel('モデル', { exact: true }).fill('invalid model');
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(modal.getByText('モデル名の形式を確認してください。', { exact: true })).toBeVisible();
+    await expect(modal.getByLabel('モデル', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+    expect(await win.evaluate(async () => (await window.VKIpc.invoke('resident-agents:read')).agents)).toHaveLength(0);
+    await modal.getByLabel('モデル', { exact: true }).fill('claude-sonnet-4-6');
     await modal.getByRole('button', { name: '保存', exact: true }).click();
     await expect(modal.locator('.settings-msg')).toHaveText('保存しました。');
+    await win.keyboard.press('Escape');
+    await expect(modal).toHaveCount(0);
+    await win.locator('.resident-open').click();
+    await modal.locator('.resident-list button').filter({ hasText: 'Wada' }).click();
+    await expect(modal.getByLabel('モデル', { exact: true })).toHaveValue('claude-sonnet-4-6');
     // 知識なしでも保存でき、Tab は定義モーダルから抜けない。
     for (let i = 0; i < 18; i++) {
       await win.keyboard.press('Tab');
@@ -86,6 +98,7 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await expect(win.locator('.resident-modal .settings-msg')).toHaveText('');
     await expect(win.locator('#knowledge-0-path')).toHaveValue(correctedPath);
     await expect(win.getByLabel('ペルソナ', { exact: true })).toHaveValue('丁寧');
+    await expect(win.getByLabel('モデル', { exact: true })).toHaveValue('claude-sonnet-4-6');
     await win.locator('.resident-modal').getByRole('button', { name: '削除', exact: true }).click();
     await expect(win.getByRole('button', { name: 'キャンセル', exact: true }).last()).toBeFocused();
     await win.getByRole('button', { name: '削除する', exact: true }).click();

@@ -2229,9 +2229,7 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     // 渡り、main 側の型チェックに弾かれるだけならまだしも、意図と違う値が混入する余地を
     // 残す）事故を避けるための保険として残している。既定値 'claude' が main.js の
     // resolvedEngine（isValidEngine(options.engine) ? options.engine : 'claude'）と
-    // 2箇所に散っている点は把握済み。共有定数化も検討したが、renderer/app.js は
-    // ブラウザ側で renderer/claudeModel.js を script 読み込みしておらず、それだけの
-    // ために読み込みを追加するほどの重複ではないと判断し、現状のリテラル維持とした。
+    // そろえる。
     engine: resolvedEngine || 'claude',
     createdByAutomation: options.createdByAutomation === true,
     waiting: false,

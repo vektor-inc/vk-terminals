@@ -106,7 +106,12 @@ test('A13（4 回目）: 起点を指す別名は、途中の各フォルダが�
     fs.symlinkSync(path.join(root, 'real', 'config'), path.join(root, 'alias'));
     assert.equal(trusted.trustedDirectory(path.join(root, 'alias'), []), path.join(root, 'real', 'config'));
     // OS 標準の別名（root 所有のリンク）を含む一時フォルダの経路は通る。
-    assert.equal(trusted.trustedDirectory(os.tmpdir(), []) !== null || os.tmpdir().length > 0, true);
+    // 標準の別名（macOS の /tmp・/var など）が実際に解決される。一時フォルダ配下の本人所有のフォルダは、別名の経路でも通る。
+    const viaTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trusted-alias-'));
+    try {
+      assert.equal(trusted.trustedDirectory(viaTmp, []), fs.realpathSync(viaTmp));
+      assert.equal(trusted.resolveTrustedPath(os.tmpdir()), fs.realpathSync(os.tmpdir()));
+    } finally { fs.rmSync(viaTmp, { recursive: true, force: true }); }
     // 別名の経路の途中に、ほかの利用者が書き込めるフォルダがあれば、実体が信頼できても通さない。
     fs.chmodSync(path.join(root, 'shared'), 0o777);
     fs.symlinkSync(path.join(root, 'real', 'config'), path.join(root, 'shared', 'via'));
@@ -121,25 +126,40 @@ test('A13（4 回目）: 起点を指す別名は、途中の各フォルダが�
   } finally { fs.chmodSync(root, 0o755); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('A13（4 回目）: Linux のユーザー専用グループ（本人の主グループで、グループ ID がユーザー ID と同じ値）の書き込み権限は受け入れ、それ以外の条件は緩めない', () => {
+const accountFiles = ({ group, passwd }) => ({ readAccountFile: file => (file === '/etc/group' ? group : file === '/etc/passwd' ? passwd : null) });
+const PASSWD = 'root:x:0:0::/root:/bin/sh\nme:x:1000:1000::/home/me:/bin/sh\nother:x:1001:1001::/home/o:/bin/sh\n';
+
+test('A13（5 回目）: グループの書き込みは、Linux で本人だけのグループと確かめられたときだけ受け入れる', () => {
   const stat = (mode, gid) => ({ mode, gid });
-  const linuxPrivate = { platform: 'linux', uid: 1000, gid: 1000 };
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), linuxPrivate), false, '0775・グループは本人の主グループで、ユーザー ID と同じ値');
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1001), linuxPrivate), true, '別のグループの書き込みは許さない');
-  assert.equal(trusted.writableByOthers(stat(0o40777, 1000), linuxPrivate), true, 'ほかの利用者の書き込みは常に許さない');
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { platform: 'linux', uid: 1000, gid: 100 }), true, '主グループが共有のグループ（ID がユーザー ID と違う）なら許さない');
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { platform: 'darwin', uid: 501, gid: 1000 }), true, 'Linux 以外は緩めない');
-  assert.equal(trusted.writableByOthers(stat(0o40755, 1000), linuxPrivate), false);
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { platform: 'darwin', uid: 1000, gid: 1000 }), true);
+  const base = { platform: 'linux', uid: 1000, gid: 1000 };
+  const dedicated = { ...base, ...accountFiles({ group: 'me:x:1000:\n', passwd: PASSWD }) };
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), dedicated), false, '専用グループ（メンバー欄が空）');
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'me:x:1000:me\n', passwd: PASSWD }) }), false, 'メンバー欄が本人だけ');
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'me:x:1000:me,other\n', passwd: PASSWD }) }), true, 'ほかの利用者がメンバー');
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'me:x:1000:\n', passwd: PASSWD + 'third:x:1002:1000::/h:/bin/sh\n' }) }), true, '同じ主グループのほかの利用者が居る');
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'wheel:x:10:\n', passwd: PASSWD }) }), true, '/etc/group に行が無い（NSS など）');
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: null, passwd: PASSWD }) }), true, '/etc/group を読めない');
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'me:x:1000:\n', passwd: null }) }), true, '/etc/passwd を読めない');
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'me:x:1000:\nagain:x:1000:\n', passwd: PASSWD }) }), true, '同じ ID の行が複数');
+  // UID と GID の値が同じだけでは決めない。共有されている構成は拒否する。
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'team:x:1000:other\n', passwd: PASSWD }) }), true);
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1001), dedicated), true, '別のグループの書き込みは許さない');
+  assert.equal(trusted.writableByOthers(stat(0o40777, 1000), dedicated), true, 'ほかの利用者の書き込みは常に許さない');
+  assert.equal(trusted.writableByOthers(stat(0o40755, 1000), { ...base, ...accountFiles({ group: null, passwd: null }) }), false, 'グループに書き込み権限が無ければ、情報を読まない');
+  // 専用の ID でも、macOS・Windows は書き込み権限があれば拒否する。
+  for (const platform of ['darwin', 'win32']) assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...dedicated, platform }), true, platform);
+  // 主グループが本人の ID と違う構成（共有のグループ）。
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { platform: 'linux', uid: 1000, gid: 100, ...accountFiles({ group: 'me:x:1000:\n', passwd: PASSWD }) }), true);
 });
 
-test('A13（4 回目）: 実際のフォルダでも、ユーザー専用グループの 0775 は Linux だけで通す', () => {
+test('A13（5 回目）: 実際のフォルダでは、グループ書き込みの 0775 は、実機のアカウント情報で専用と確かめられるときだけ Linux で通す', () => {
   if (process.platform === 'win32' || !process.getgid) return;
   const root = temp();
   try {
     fs.mkdirSync(path.join(root, 'a'));
     fs.chmodSync(path.join(root, 'a'), 0o775);
-    const privateGroup = process.platform === 'linux' && process.getgid() === process.getuid() && fs.statSync(path.join(root, 'a')).gid === process.getgid();
-    assert.equal(trusted.trustedDirectory(root, ['a']) !== null, privateGroup);
+    const expected = process.platform === 'linux' && fs.statSync(path.join(root, 'a')).gid === process.getgid()
+      && trusted.isPrivateGroup({ uid: process.getuid(), gid: process.getgid() });
+    assert.equal(trusted.trustedDirectory(root, ['a']) !== null, expected);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

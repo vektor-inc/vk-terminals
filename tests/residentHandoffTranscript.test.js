@@ -198,8 +198,8 @@ test('A3（4 回目）: 知識の読み込みで 2 MiB を超えた通常の最�
   const readers = createHandoffReaders({ claudeConfigDir: () => config });
   const record = { engine: 'claude', conversationId: ID };
   const results = [];
-  for (let i = 0; i < 4; i += 1) { results.push(readers.completionSeen(record, requestId)); if (results.at(-1) === true) break; }
-  assert.equal(results.at(-1), true, `5 MiB を超える最初のターンの印を、数回の周期で確かめられる（${results.join(',')}）`);
+  for (let i = 0; i < 4; i += 1) { results.push(readers.completionSeen(record, requestId)); if (results.at(-1) === 'ack') break; }
+  assert.equal(results.at(-1), 'ack', `5 MiB を超える最初のターンの印を、数回の周期で確かめられる（${results.join(',')}）`);
   assert.ok(results.length >= 2, '1 回の周期で読む量は抑える');
   const limited = createHandoffReaders({ claudeConfigDir: () => config, firstTurnStepBytes: 1024 * 1024, firstTurnMaxBytes: 2 * 1024 * 1024 });
   const outcomes = [];

@@ -74,7 +74,7 @@ function sanitizeHandoff(value) {
   // 引き継ぎを取りやめたあとも、停止・編集で外す候補の会話の起動票のトークン。候補の CLI が終了するまで保つ（再起動をまたいでも、その会話の ID を元の会話の ID にしない）。
   if (Array.isArray(value.discardedTokens)) {
     const tokens = [...new Set(value.discardedTokens.filter(token => isValidConversationId(token)))].slice(-4);
-    if (tokens.length) out.discardedTokens = tokens;
+    if (tokens.length) { out.discardedTokens = tokens; if (value.discardedGone === true) out.discardedGone = true; }
   }
   if (value.handoffSummaryId !== undefined && isValidConversationId(value.handoffSummaryId)) out.handoffSummaryId = value.handoffSummaryId;
   return out;

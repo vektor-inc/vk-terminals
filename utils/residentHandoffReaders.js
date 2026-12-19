@@ -64,13 +64,13 @@ function createHandoffReaders({ firstTurnStepBytes = transcript.FIRST_TURN_STEP_
     /**
      * 新しい会話（record.conversationId）の最初のターンの最終応答の末尾に、この依頼の完了印があるか。
      * 記録は候補の会話のものだけを、先頭から行単位で読み進める（1 回の呼び出しで読む量は抑え、続きは次の周期で読む）。
-     * @returns {boolean|null|'limit'} true: 印がある / false: まだ無い（ターンが終わっていない・印が無い・完了にエラーがある） / null: 会話 ID が未定・記録を読めない /
-     *   'limit': 最初のターンが読み取りの上限まで読んでも終わらない（確かめられない。呼び出し側が明示的に扱う）
+     * @returns {'ack'|'no-ack'|'pending'|'unreadable'|'limit'} ack: 印がある / no-ack: 最初のターンが終わり、印が無い・完了にエラーがある / pending: 読み途中（続きを次の周期で読む）・ターンが終わっていない /
+     *   unreadable: 会話 ID が未定・記録を読めない（一時的かもしれない） / limit: 最初のターンが読み取りの上限まで読んでも終わらない（確かめられない。呼び出し側が明示的に扱う）
      */
     completionSeen(record, requestId) {
-      if (!record.conversationId) return null;
+      if (!record.conversationId) return 'unreadable';
       const file = transcriptFile(record);
-      if (!file) return null;
+      if (!file) return 'unreadable';
       let scan = firstTurnScans.get(file);
       if (!scan || scan.engine !== record.engine) {
         if (firstTurnScans.size >= 16) firstTurnScans.delete(firstTurnScans.keys().next().value);
@@ -78,11 +78,11 @@ function createHandoffReaders({ firstTurnStepBytes = transcript.FIRST_TURN_STEP_
         firstTurnScans.set(file, scan);
       }
       const result = transcript.advanceFirstTurn(file, scan, { stepBytes: firstTurnStepBytes, maxBytes: firstTurnMaxBytes });
-      if (result.state === 'unreadable') return null;
+      if (result.state === 'unreadable') return 'unreadable';
       if (result.state === 'limit') { firstTurnScans.delete(file); return 'limit'; }
       const seen = transcript.bodyEndsWithMark(result.final, policy.ackMark(requestId));
-      if (seen) firstTurnScans.delete(file);
-      return seen;
+      if (seen) { firstTurnScans.delete(file); return 'ack'; }
+      return result.state === 'done' ? 'no-ack' : 'pending';
     },
   };
 }

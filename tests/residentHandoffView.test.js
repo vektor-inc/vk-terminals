@@ -65,7 +65,9 @@ test('止められた端末への入力は、文字・貼り付けだけを書�
   assert.equal(apply('', '/path/to/file.png '), '/path/to/file.png ');
   assert.equal(apply('x', '\r'), 'x');
   assert.equal(apply('x', 5), 'x');
-  assert.equal(apply('', 'a'.repeat(5000)).length, 4000);
+  assert.equal(apply('', 'a'.repeat(5000)).length, 5000, '上限で黙って切らない（入りきるかは fitsDraft で確かめる）');
+  assert.equal(View.fitsDraft('a'.repeat(4000)), true);
+  assert.equal(View.fitsDraft('a'.repeat(4001)), false);
 });
 
 function fakeDocument() {
@@ -361,4 +363,69 @@ test('上限を超えて預かれなかった入力は、欄の近くに知ら�
   band.update(running());
   assert.equal(band.overflowNote.hidden, true);
   assert.equal(band.dock.hidden, true);
+});
+
+test('A22: 「今すぐやり直す」の理由と実行中は、共有の入れ物に持ち、帯が作り直されても同じ通知なら復元され、種類が変わる・押す・閉じると消える', async () => {
+  const store = View.createDraftStore();
+  const results = [{ ok: false, reason: 'save-failed' }, { ok: true }];
+  const make = () => View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry: async () => results.shift(), onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const first = make();
+  first.update(running({ handoffNotice: 'failed' }));
+  await first.retry.click();
+  const sentence = first.retryNote.textContent;
+  assert.equal(first.retryNote.hidden, false);
+  const second = make(); // 画面の再構築で帯が作り直される
+  second.update(running({ handoffNotice: 'failed' }));
+  assert.equal(second.retryNote.hidden, false, '作り直された帯にも理由を出す');
+  assert.equal(second.retryNote.textContent, sentence);
+  second.update(running({ handoffNotice: 'request-unconfirmed' }));
+  assert.equal(second.retryNote.hidden, true, '帯の種類が変わったら消す');
+  const third = make();
+  third.update(running({ handoffNotice: 'request-unconfirmed' }));
+  assert.equal(third.retryNote.hidden, true, '消えたものは、作り直しても戻らない');
+});
+
+test('A22: 実行中の印も共有する（作り直した帯でも二重に押せない）', async () => {
+  const store = View.createDraftStore();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const make = () => View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry: async () => { calls += 1; await gate; return { ok: true }; }, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const first = make();
+  first.update(running({ handoffNotice: 'failed' }));
+  const pressing = first.retry.click();
+  assert.equal(store.retrying, true);
+  const second = make();
+  second.update(running({ handoffNotice: 'failed' }));
+  await second.retry.click();
+  assert.equal(calls, 1, '作り直した帯からは、実行中の再押下を受けない');
+  release();
+  await pressing;
+  assert.equal(store.retrying, false);
+});
+
+test('A21: 欄に入りきらない入力は、下書きと合わせて判定し、途中で切らず待たせて知らせる。欄が空けば順に入れる', async () => {
+  const { band, store } = makeBand();
+  band.update(switching());
+  store.setText('あ'.repeat(3990));
+  band.appendInput('い'.repeat(20)); // 合計 4010: 入りきらない
+  assert.equal(store.text.length, 3990, '一部だけ入れない');
+  assert.equal(store.overflow(), true);
+  assert.equal(store.holds('い'.repeat(20)), true, '全文はどこかに残る');
+  assert.equal(band.overflowNote.hidden, false, '知らせを出す');
+  assert.match(band.overflowNote.textContent, /4,000/);
+  band.appendInput('う'); // 先に待っている入力の後ろに並べる（順序を変えない）
+  assert.equal(store.text.length, 3990);
+  store.setText('');
+  assert.equal(store.text, 'い'.repeat(20) + 'う', '空いたら、順序どおりにすべて入る');
+  assert.equal(store.overflow(), false);
+});
+
+test('A21: 4,000 文字を超える貼り付け 1 回も、欄を空にしたうえで丸ごと待たせ、消さない', () => {
+  const { band, store } = makeBand();
+  band.update(switching());
+  band.appendInput('x'.repeat(4001));
+  assert.equal(store.text, '');
+  assert.equal(store.overflow(), true);
+  assert.equal(store.holds('x'.repeat(4001)), true);
 });

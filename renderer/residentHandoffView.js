@@ -7,6 +7,9 @@
 })(typeof window !== 'undefined' ? window : globalThis, function () {
   'use strict';
 
+  // 書く欄に入れられる文字数（欄の maxLength と、止めた入力を欄へ移す判定で同じ値を使う）。
+  const MAX_DRAFT_CHARS = 4000;
+
   const TEXT = Object.freeze({
     badge: '引き継ぎ中',
     summarizingTitle: '新しい会話へ引き継いでいます（1/2 要点をまとめています）',
@@ -40,6 +43,7 @@
     // 理由が上の 2 つ以外のとき（保存できなかった・常駐エージェントが使えない・引き継ぎの最中・応答がない）も、押したのに何も起きないように見せない。
     retryRefusedGeneric: '今は始められません。少し待ってから、もう一度「今すぐやり直す」を押してください。',
     heldOverflow: '入力が長すぎるため、一部を預かれませんでした。引き継ぎが済んでから、もう一度入力してください。',
+    inputTooLong: `止めていた入力が長く、欄に入りきりません（${MAX_DRAFT_CHARS.toLocaleString('en-US')} 文字まで）。欄の文を送るか短くすると、続きを入れます。`,
     remove: '取り消す',
     subtitleHandoff: '要点を新しい会話へ引き継いでいます…',
     cardFailed: '会話を引き継げませんでした。元の会話はそのまま使えます。',
@@ -124,13 +128,14 @@
    * ペイン下部（端末の入力欄の位置）の欄の中身。段階 2/2 は書く欄を出し、終わったあとも書きかけ（draft）か送信待ちがあれば残す。
    * @param {object|null} state
    * @param {boolean} hasDraft 書く欄に書きかけがあるか
+   * @param {boolean} [screenOverflow] 止めていた入力が欄に入りきらず、欄の外で待っているか
    * @returns {{compose: boolean, switching: boolean, pending: Array}|null}
    */
-  function dockModel(state, hasDraft) {
+  function dockModel(state, hasDraft, screenOverflow = false) {
     const value = info(state);
     const switching = value?.phase === 'switching';
     const pending = value ? value.pending : [];
-    const overflow = value?.overflow === true;
+    const overflow = value?.overflow === true || screenOverflow === true;
     if (!switching && !hasDraft && !pending.length && !overflow) return null;
     return { compose: switching || hasDraft, switching, pending, overflow };
   }
@@ -138,9 +143,10 @@
   /**
    * 端末へ届いて止められた入力を、書く欄へ入れる文に直す。文字・貼り付けた文・ファイルの場所だけを残し、
    * 矢印などのエスケープ列と Enter は捨てる（Enter は自動の送信になるため入れない）。Backspace は直前の 1 文字を消す。
+   * 欄の上限（MAX_DRAFT_CHARS）では切らない。入りきるかは fitsDraft で確かめ、入りきらない入力は欄へ入れずに知らせる（createDraftStore の addInput）。
    * @param {string} current 欄の今の文
    * @param {string} data 端末への入力
-   * @returns {string} 新しい文（最大 4000 文字）
+   * @returns {string} 新しい文（上限で切らない）
    */
   function applyTerminalInput(current, data) {
     if (typeof data !== 'string') return current;
@@ -152,8 +158,10 @@
       else if (ch === '\r' || ch === '\n') { if (pasted) out += '\n'; } // 貼り付けた文の改行だけ残す。Enter は入れない（自動の送信にしない）。
       else if (ch === '\t' || ch >= ' ') out += ch;
     }
-    return out.replace(/\n{3,}/g, '\n\n').slice(0, 4000);
+    return out.replace(/\n{3,}/g, '\n\n');
   }
+  /** 欄に入る長さか（欄の maxLength と同じ数え方）。 */
+  const fitsDraft = text => String(text).length <= MAX_DRAFT_CHARS;
 
   /**
    * 書く欄の下書きを、エージェント単位で持つ共有の入れ物。本文・改訂番号・送信中の状態をここに置き、欄の部品（描き直しで作り直される）には持たせない。
@@ -164,14 +172,34 @@
     const refs = new Set();
     const store = {
       text: '', revision: 0, sending: false,
+      // 欄に入りきらず、欄の外で待っている入力（先頭から順に、入るようになったら入れる）。空でない間は、知らせを出す。
+      backlog: [],
+      // 「今すぐやり直す」の途中かどうかと、断られた理由（理由の種類 = 帯の種類つき）。帯が作り直されても同じ通知なら復元する。
+      retrying: false, retryNote: '', retryNoteKind: null,
       subscribe(listener) { refs.add(new WeakRef(listener)); },
       notify() { for (const ref of [...refs]) { const listener = ref.deref(); if (listener) listener(); else refs.delete(ref); } },
-      setText(text) { store.text = String(text); store.revision += 1; store.notify(); },
+      setText(text) { store.text = String(text); store.revision += 1; store.flushBacklog(); store.notify(); },
+      /** 止めていた入力を欄へ足す。既存の下書きを含めて入りきらないときは、丸ごと反映せず（途中で切らず）待たせて、知らせる。 */
+      addInput(data) { store.backlog.push(data); store.flushBacklog(); store.notify(); },
+      /** 待っている入力を、入るものから順に欄へ入れる（順序は変えない）。 */
+      flushBacklog() {
+        while (store.backlog.length) {
+          const next = applyTerminalInput(store.text, store.backlog[0]);
+          if (!fitsDraft(next)) break;
+          store.backlog.shift();
+          if (next !== store.text) { store.text = next; store.revision += 1; }
+        }
+      },
+      overflow() { return store.backlog.length > 0; },
+      holds(text) { return store.backlog.some(chunk => chunk.includes(text)); },
+      setRetryNote(text, kind) { store.retryNote = String(text || ''); store.retryNoteKind = store.retryNote ? kind : null; store.notify(); },
+      setRetrying(value) { store.retrying = value === true; store.notify(); },
       /** 送信の前に控えた改訂番号のまま変わっていなければ、本文を空にする。 */
       clearIfUnchanged(revision) {
         if (store.revision !== revision) return false;
         store.text = '';
         store.revision += 1;
+        store.flushBacklog();
         store.notify();
         return true;
       },
@@ -215,21 +243,21 @@
     settings.type = 'button';
     actions.append(retry, settings, dismiss);
     band.append(body, actions);
-    let retrying = false;
-    let noteKind = null;
+    let bandKind = null; // いま出している帯の種類（理由の文は、この種類の間だけ出す）
+    // 「今すぐやり直す」の途中かどうかと、断られた理由は、下書きと同じ共有の入れ物（draft）に持つ。帯が作り直されても、同じ通知の間は復元される。
     retry.addEventListener('click', async () => {
-      if (retrying) return;
-      retrying = true;
-      retryNote.hidden = true; // 押した時点で前の理由は消す（始まれば消えたまま、始められなければ新しい理由を出す）。
+      if (draft.retrying) return;
+      draft.retryNote = ''; draft.retryNoteKind = null; // 押した時点で前の理由は消す（始まれば消えたまま、始められなければ新しい理由を出す）。
+      draft.setRetrying(true);
+      const kindAtClick = bandKind;
       let result;
       try { result = await handlers.onRetry(); } catch (_) { result = { ok: false, reason: 'failed' }; }
-      retrying = false;
+      draft.retrying = false;
       // 確かめられなかったときは、案内と操作を残し、理由を知らせる。
       const refused = result && result.ok === true ? '' : (result && TEXT.retryRefused[result.reason]) || TEXT.retryRefusedGeneric;
-      retryNote.textContent = refused;
-      retryNote.hidden = !refused;
+      draft.setRetryNote(refused, kindAtClick);
     });
-    dismiss.addEventListener('click', () => handlers.onDismiss());
+    dismiss.addEventListener('click', () => { draft.setRetryNote('', null); handlers.onDismiss(); }); // 帯を閉じたら、理由も消す。
     settings.addEventListener('click', () => { if (handlers.onOpenSettings) handlers.onOpenSettings(); });
 
     const dock = element(document, 'section', 'resident-handoff-dock');
@@ -244,7 +272,7 @@
     const textarea = element(document, 'textarea', 'resident-handoff-draft');
     textarea.id = textareaId;
     textarea.rows = 2;
-    textarea.maxLength = 4000;
+    textarea.maxLength = MAX_DRAFT_CHARS;
     textarea.placeholder = TEXT.composePlaceholder;
     textarea.value = draft.text;
     const send = element(document, 'button', 'resident-handoff-button', TEXT.composeSendSwitching);
@@ -269,7 +297,7 @@
     function render() {
       const model = bandModel(lastState);
       band.hidden = !model;
-      if (!model) { noteKind = null; retryNote.hidden = true; }
+      if (!model) { bandKind = null; draft.retryNote = ''; draft.retryNoteKind = null; }
       if (model) {
         band.dataset.kind = model.kind;
         // 括弧の中（段階・時刻）は 1 つのかたまりとして折り返し、末尾の 1 文字だけが次の行に落ちないようにする。
@@ -281,20 +309,24 @@
         else text.textContent = model.text;
         text.hidden = !model.text;
         // 理由の文は、帯の種類が変わったとき・やり直しを押したとき・帯を閉じたときだけ消す（同じ帯のまま届く状態の通知では消さない）。
-        if (model.kind !== noteKind) retryNote.hidden = true;
-        noteKind = model.kind;
+        if (draft.retryNoteKind !== null && draft.retryNoteKind !== model.kind) { draft.retryNote = ''; draft.retryNoteKind = null; }
+        bandKind = model.kind;
         retry.hidden = !model.retry;
         dismiss.hidden = !model.dismiss;
         settings.hidden = !model.settings || !handlers.onOpenSettings;
         actions.hidden = !model.retry && !model.dismiss && settings.hidden;
       }
+      retryNote.textContent = draft.retryNote;
+      retryNote.hidden = !draft.retryNote || !model;
+      if (draft.retrying) retry.setAttribute('aria-disabled', 'true'); else retry.removeAttribute('aria-disabled');
       if (textarea.value !== draft.text) textarea.value = draft.text;
       if (draft.sending) send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
-      const dockInfo = dockModel(lastState, draft.text.trim() !== '' || draft.sending);
+      const dockInfo = dockModel(lastState, draft.text.trim() !== '' || draft.sending, draft.overflow());
       dock.hidden = !dockInfo;
       if (!dockInfo) { error.hidden = true; overflowNote.hidden = true; return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
       overflowNote.hidden = !dockInfo.overflow;
+      overflowNote.textContent = lastState?.heldInputOverflow === true ? TEXT.heldOverflow : draft.overflow() ? TEXT.inputTooLong : TEXT.heldOverflow;
       queue.hidden = !dockInfo.pending.length;
       queueNote.hidden = !dockInfo.pending.some(item => item.state === 'unknown'); // 確認できない文の行の近くに、次にすることを出す。
       const nextKey = JSON.stringify(dockInfo.pending);
@@ -357,14 +389,10 @@
       render();
     });
     /** 端末へ届いて止められた入力を、書く欄へ足す。 */
-    function appendInput(data) {
-      const next = applyTerminalInput(draft.text, data);
-      if (next === draft.text) return;
-      draft.setText(next);
-    }
+    function appendInput(data) { draft.addInput(data); }
     draft.subscribe(sync);
     return { element: band, dock, update, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' };
   }
 
-  return { TEXT, createDraftStore, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, createBand };
+  return { TEXT, MAX_DRAFT_CHARS, fitsDraft, createDraftStore, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, createBand };
 });

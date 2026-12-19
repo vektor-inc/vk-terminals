@@ -3,7 +3,7 @@
 // 前提: 信頼する起点から対象までの各フォルダが、本人の所有で、ほかの利用者が書き込めない実体（リンクではない）であること。
 // 起点を指す別名（シンボリックリンク）の経路も、たどる各フォルダを同じ条件で確かめてから解決する。リンク自体は、本人か root の所有であること（OS 標準の別名は root 所有）。
 // 起点より上の祖先も、所有者が本人か root で、ほかの利用者が書き込めない（スティッキービット付きの共有フォルダは可）こと。
-// Linux のユーザー専用グループ（本人の主グループで、グループ ID がユーザー ID と同じ値）の書き込み権限は、ほかの利用者の権限とは数えない。
+// グループに書き込み権限があるものは、Linux で本人専用のグループと確かめられたときだけ受け入れる（確かめ方は isPrivateGroup）。確かめられない・macOS などは拒否する。
 // 確かめたら、以後の読み書きは確かめた実体のパスを基準にする。同じ利用者の別プロセスによる差し替え・OS 固有の ACL までは防がない。
 const fs = require('node:fs');
 const path = require('node:path');
@@ -18,16 +18,42 @@ function currentIdentity() {
   return { platform: process.platform, uid: process.getuid ? process.getuid() : undefined, gid: process.getgid ? process.getgid() : undefined };
 }
 
+/** アカウント情報のファイルを読む（読めなければ null）。ディレクトリサービス（NSS）だけにある利用者は、ここでは読めない。 */
+function readAccountFile(file) {
+  try { return fs.readFileSync(file, 'utf8'); } catch (_) { return null; }
+}
+
 /**
- * ほかの利用者が書き込める権限があるか。ほかの利用者（others）の書き込みは常に不可。グループの書き込みは、Linux のユーザー専用グループ
- * （グループが本人の主グループで、グループ ID がユーザー ID と同じ値）のときだけ許す。
+ * gid が、本人だけのグループか。/etc/group に gid の行があり、メンバー欄が空か本人だけで、/etc/passwd に同じ主グループのほかの利用者が居ないとき true。
+ * 行が無い・ファイルを読めない（NSS など）ときは false（確かめられないため拒否する）。Linux だけで呼ぶ。
+ * @param {{uid: number|undefined, gid: number|undefined, readAccountFile?: (file: string) => string|null}} identity
+ */
+function isPrivateGroup(identity) {
+  if (identity.uid === undefined || identity.gid === undefined) return false;
+  const read = identity.readAccountFile || readAccountFile;
+  const groups = read('/etc/group');
+  const passwd = read('/etc/passwd');
+  if (typeof groups !== 'string' || typeof passwd !== 'string') return false;
+  const users = passwd.split('\n').map(line => line.split(':')).filter(fields => fields.length >= 4 && !fields[0].startsWith('#'));
+  const self = users.find(fields => Number(fields[2]) === identity.uid);
+  if (!self) return false;
+  const rows = groups.split('\n').map(line => line.split(':')).filter(fields => fields.length >= 4 && Number(fields[2]) === identity.gid);
+  if (rows.length !== 1) return false;
+  const members = rows[0][3].split(',').map(name => name.trim()).filter(Boolean);
+  if (members.some(name => name !== self[0])) return false;
+  return !users.some(fields => Number(fields[3]) === identity.gid && Number(fields[2]) !== identity.uid);
+}
+
+/**
+ * ほかの利用者が書き込める権限があるか。ほかの利用者（others）の書き込みは常に不可。グループの書き込みは、Linux で、そのグループが
+ * 本人の主グループであり、本人だけのグループと確かめられたとき（isPrivateGroup）だけ許す。UID と GID の値が同じというだけでは決めない。
  * @param {fs.Stats} stat
- * @param {{platform: string, uid: number|undefined, gid: number|undefined}} [identity]
+ * @param {{platform: string, uid: number|undefined, gid: number|undefined, readAccountFile?: Function}} [identity]
  */
 function writableByOthers(stat, identity = currentIdentity()) {
   if (stat.mode & 0o002) return true;
   if (!(stat.mode & 0o020)) return false;
-  const privateGroup = identity.platform === 'linux' && identity.gid !== undefined && identity.gid === identity.uid && stat.gid === identity.gid;
+  const privateGroup = identity.platform === 'linux' && identity.gid !== undefined && stat.gid === identity.gid && isPrivateGroup(identity);
   return !privateGroup;
 }
 
@@ -120,4 +146,4 @@ function trustedFilePath(origin, segments, fileName) {
   return path.join(directory, fileName);
 }
 
-module.exports = { isTrustedDirectory, isTrustedAncestor, hasTrustedAncestors, resolveTrustedPath, writableByOthers, trustedDirectory, trustedFilePath };
+module.exports = { isPrivateGroup, isTrustedDirectory, isTrustedAncestor, hasTrustedAncestors, resolveTrustedPath, writableByOthers, trustedDirectory, trustedFilePath };

@@ -848,7 +848,8 @@ test('A2: 停止の要求と外す候補のトークンは保存され、アプ�
   const stopping = f.runtime.stop('one');
   const saved = f.records.get('one'); // 停止の要求は、ペインの終了を待つ前に保存される
   assert.equal(saved.stopped, true, '停止の意図');
-  assert.deepEqual(saved.discardedTokens, [token], '破棄する候補のトークン');
+  assert.equal(saved.discardedTokens.length, 2, '破棄する候補のトークンと、終了を始めた旧 CLI のトークン');
+  assert.ok(saved.discardedTokens.includes(token), '破棄する候補のトークン');
   assert.equal(saved.handoff, undefined);
   assert.equal(f.runtime.handoff.isHolding('1'), true, '候補の CLI が終了するまで、入力先は固定する');
   assert.equal(f.view().handoff.phase, 'switching', '欄も残す');

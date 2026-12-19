@@ -198,11 +198,26 @@ test('取りやめの案内は、次に文を送ると消える。取りやめ�
   assert.equal(f.view().handoffNotice, null);
 });
 
-test('元の会話の終了の直前に画面が変わっていたら、終了せずに取りやめる', async () => {
+test('元の会話の終了の直前に画面が取り直されただけなら、終了せず取りやめの案内も出さず、画面を取り直してやり直す', async () => {
   const f = await started();
   await tick(f.runtime);
   f.state.summary = { ok: true, text: '要点' };
-  f.state.screenCurrent = false;
+  f.state.screenCurrent = false; // ペインの表示・サイズの変更などで、取った画面の照合が外れた（利用者の入力ではない）
+  await tick(f.runtime);
+  assert.equal(f.calls.stops.length, 0, '元の会話は止めない');
+  assert.equal(f.view().handoffNotice, null, '取りやめの案内は出さない');
+  assert.equal(f.view().handoff?.phase, 'summarizing', '要点の確認へ戻る');
+  assert.equal(f.view().conversationId, ORIGINAL);
+  f.state.screenCurrent = true;
+  await tick(f.runtime);
+  assert.equal(f.view().handoff?.phase, 'switching', '画面を取り直して段階 2/2 へ進む');
+});
+
+test('元の会話の終了の直前に文字の入力があったときは、終了せずに取りやめる', async () => {
+  const f = await started();
+  await tick(f.runtime);
+  f.state.summary = { ok: true, text: '要点' };
+  f.state.humanChanged = true;
   await tick(f.runtime);
   assert.equal(f.calls.stops.length, 0);
   assert.equal(f.view().handoff, null);

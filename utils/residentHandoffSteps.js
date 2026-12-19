@@ -246,7 +246,15 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       return end(entry, { notice: 'failed', failed: true });
     }
     if (run.saveFailed) return end(entry, { notice: 'failed', failed: true }); // 状態を保存できず、旧 CLI は終了していない。
-    return end(entry, { notice: 'cancelled', backoff: true }); // 終了の直前の確認で外れた。元の会話はそのまま。
+    if (!entry.handoffCancel && !(mark !== null && human.changed(record.termId, mark))) {
+      // 入力ではなく、画面の取り直し（ペインの表示・サイズの変更など）で照合が外れた。元の会話は止めておらず、利用者も何もしていないため、
+      // 取りやめの案内は出さず、要点の確認へ戻して、次の調停で画面を取り直してやり直す。要点の待ちの上限（startedAt から）は変えない。
+      record.handoff = handoff;
+      entry.handoffRun = { requestId: handoff.requestId, launched: false };
+      publishSafe(entry);
+      return true;
+    }
+    return end(entry, { notice: 'cancelled', backoff: true }); // 入力・変換で外れた。元の会話はそのまま。
   }
 
   async function candidateResponded(entry, handoff) {

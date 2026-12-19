@@ -1498,3 +1498,32 @@ test('A20（4 回目）: 「今すぐやり直す」は、保存できなけれ�
   failing = false;
   assert.equal((await f.runtime.handoff.retryNow('one')).ok, true);
 });
+
+test('入力の預かり: 上限（64 KiB）を超える 1 回の入力は途中で切らず預からず、知らせを出す。引き継ぎが済めば下ろす。上限内の入力は預かれる', async () => {
+  const f = await switching();
+  assert.equal(f.runtime.handoff.holdInput('1', 'a'.repeat(40_000)), 'dock');
+  assert.equal(f.view().heldInputOverflow, false);
+  assert.equal(f.runtime.handoff.holdInput('1', 'b'.repeat(40_000)), 'overflow', '入りきらない 1 回は丸ごと預からない');
+  assert.equal(f.view().heldInputOverflow, true, '預かれなかったことを知らせる');
+  const held = f.runtime.handoff.takeHeld('one');
+  assert.deepEqual(held, ['a'.repeat(40_000)], '途中までは預からない');
+  assert.equal(f.runtime.handoff.holdInput('1', 'c'), 'dock', '上限内ならそのあとも預かれる');
+  assert.equal(f.view().heldInputOverflow, true, '引き継ぎが続く間は知らせを残す');
+  f.state.seen = true;
+  await tick(f.runtime);
+  assert.equal(f.view().handoffNotice, 'done');
+  assert.equal(f.view().heldInputOverflow, false, '済んだら下ろす');
+});
+
+test('入力の預かり: 依頼の貼り付け中（旧 CLI へ渡す列）で上限を超えても、同じく知らせる', async () => {
+  const f = await started();
+  const gate = deferred();
+  f.state.requestGate = gate.promise;
+  f.state.time += 20_000;
+  const running = tick(f.runtime);
+  await settleLoop();
+  assert.equal(f.runtime.handoff.holdInput('1', 'x'.repeat(70_000)), 'overflow', '旧 CLI へ渡す列でも、黙って捨てない');
+  assert.equal(f.view().heldInputOverflow, true);
+  gate.release();
+  await running;
+});

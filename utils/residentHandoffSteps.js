@@ -85,6 +85,12 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   // 利用者の入力を止めている間か。文を送っている間（予約を含む）と、pinned の間。
   // 段階 1/2・旧 CLI の終了の直前までは止めず、旧 CLI へそのまま届ける（取りやめのきっかけとして覚える）。
   const isHolding = entry => !!entry.sendLock || pinned(entry);
+  function heldOverflowShown(entry) {
+    if (entry.heldOverflow !== true) return false;
+    if (entry.record.handoff || entry.requestingSummary === true || isHolding(entry)) return true;
+    entry.heldOverflow = false;
+    return false;
+  }
 
   // 要点のファイルを掃除する。いまの引き継ぎの要点と、確定した要点だけ残す。候補の CLI が居なくなってから呼ぶ。
   function cleanup(entry) {
@@ -672,14 +678,19 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     /**
      * 止めている間に届いた入力を、定義にひも付けて預かる（画面の有無によらず残る）。
      * 依頼の貼り付け中の打鍵は、書く欄へは回さず、旧 CLI へ渡す順に控える（forwardTypedInput）。
-     * @returns {'dock'|'forward'|null} 書く欄へ預けたか・旧 CLI へ渡す列に控えたか
+     * @returns {'dock'|'forward'|'overflow'|null} 書く欄へ預けたか・旧 CLI へ渡す列に控えたか・上限を超えて預かれなかったか（知らせを出す）
      */
     holdInput(entry, data) {
       if (typeof data !== 'string' || !data) return null;
       const target = entry.requestingSummary === true ? 'forwardInput' : 'heldInput';
       const held = entry[target] || [];
       const total = held.reduce((sum, chunk) => sum + chunk.length, 0);
-      if (total + data.length > MAX_HELD_CHARS) return null;
+      if (total + data.length > MAX_HELD_CHARS) {
+        // 1 回の入力は途中で切らず、入るか入らないかのどちらかにする。入らなかったことは、画面の欄の近くで知らせる（黙って捨てない）。
+        entry.heldOverflow = true;
+        publishSafe(entry);
+        return 'overflow';
+      }
       entry[target] = [...held, data];
       if (target === 'heldInput') { publishSafe(entry); return 'dock'; }
       return 'forward';
@@ -835,6 +846,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         handoffAutoStopped: (record.handoffFailures || 0) >= policy.MAX_HANDOFF_FAILURES,
         pendingTexts: (entry.pendingItems || []).map(({ id, text, state }) => ({ id, text, state: state || 'queued' })),
         hasHeldInput: (entry.heldInput || []).length > 0,
+        // 上限を超えて預かれなかった入力があるか。引き継ぎが終わる（入力先を止める必要が無くなる）まで知らせ、終わったら下ろす。
+        heldInputOverflow: heldOverflowShown(entry),
       };
     },
   };

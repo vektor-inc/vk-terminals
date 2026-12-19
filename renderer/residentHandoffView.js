@@ -39,6 +39,7 @@
     }),
     // 理由が上の 2 つ以外のとき（保存できなかった・常駐エージェントが使えない・引き継ぎの最中・応答がない）も、押したのに何も起きないように見せない。
     retryRefusedGeneric: '今は始められません。少し待ってから、もう一度「今すぐやり直す」を押してください。',
+    heldOverflow: '入力が長すぎるため、一部を預かれませんでした。引き継ぎが済んでから、もう一度入力してください。',
     remove: '取り消す',
     subtitleHandoff: '要点を新しい会話へ引き継いでいます…',
     cardFailed: '会話を引き継げませんでした。元の会話はそのまま使えます。',
@@ -78,8 +79,9 @@
     const notice = ['done', 'cancelled', 'failed', 'halted', 'request-unconfirmed'].includes(state.handoffNotice) ? state.handoffNotice : null;
     const pending = Array.isArray(state.pendingTexts) ? state.pendingTexts.filter(item => item && typeof item.id === 'string' && typeof item.text === 'string') : [];
     const held = state.hasHeldInput === true;
-    if (!phase && !notice && !pending.length && !held) return null;
-    return { phase, notice, autoStopped: state.handoffAutoStopped === true, pending, held, noticeAt: Number.isFinite(state.handoffNoticeAt) ? state.handoffNoticeAt : null };
+    const overflow = state.heldInputOverflow === true;
+    if (!phase && !notice && !pending.length && !held && !overflow) return null;
+    return { phase, notice, overflow, autoStopped: state.handoffAutoStopped === true, pending, held, noticeAt: Number.isFinite(state.handoffNoticeAt) ? state.handoffNoticeAt : null };
   }
 
   /** 引き継ぎ中か（見出し・カードの青い「引き継ぎ中」を出すか）。 */
@@ -128,8 +130,9 @@
     const value = info(state);
     const switching = value?.phase === 'switching';
     const pending = value ? value.pending : [];
-    if (!switching && !hasDraft && !pending.length) return null;
-    return { compose: switching || hasDraft, switching, pending };
+    const overflow = value?.overflow === true;
+    if (!switching && !hasDraft && !pending.length && !overflow) return null;
+    return { compose: switching || hasDraft, switching, pending, overflow };
   }
 
   /**
@@ -213,9 +216,11 @@
     actions.append(retry, settings, dismiss);
     band.append(body, actions);
     let retrying = false;
+    let noteKind = null;
     retry.addEventListener('click', async () => {
       if (retrying) return;
       retrying = true;
+      retryNote.hidden = true; // 押した時点で前の理由は消す（始まれば消えたまま、始められなければ新しい理由を出す）。
       let result;
       try { result = await handlers.onRetry(); } catch (_) { result = { ok: false, reason: 'failed' }; }
       retrying = false;
@@ -247,11 +252,14 @@
     field.append(textarea, send);
     const queueNote = element(document, 'p', 'resident-handoff-queue-note', TEXT.queueUnknownNote);
     queueNote.hidden = true;
+    const overflowNote = element(document, 'p', 'resident-handoff-error resident-handoff-overflow-note', TEXT.heldOverflow);
+    overflowNote.setAttribute('role', 'alert');
+    overflowNote.hidden = true;
     const error = element(document, 'p', 'resident-handoff-error');
     error.setAttribute('role', 'alert');
     error.hidden = true;
     compose.append(label, field, error);
-    dock.append(queue, queueNote, compose);
+    dock.append(queue, queueNote, overflowNote, compose);
 
     let lastState = null;
     let lastKey = '';
@@ -261,6 +269,7 @@
     function render() {
       const model = bandModel(lastState);
       band.hidden = !model;
+      if (!model) { noteKind = null; retryNote.hidden = true; }
       if (model) {
         band.dataset.kind = model.kind;
         // 括弧の中（段階・時刻）は 1 つのかたまりとして折り返し、末尾の 1 文字だけが次の行に落ちないようにする。
@@ -271,7 +280,9 @@
         if (quoted.length > 1) text.replaceChildren(...quoted.map(part => (part.startsWith('「') ? element(document, 'span', 'resident-handoff-stage', part) : part)));
         else text.textContent = model.text;
         text.hidden = !model.text;
-        if (model.kind !== 'unconfirmed') retryNote.hidden = true;
+        // 理由の文は、帯の種類が変わったとき・やり直しを押したとき・帯を閉じたときだけ消す（同じ帯のまま届く状態の通知では消さない）。
+        if (model.kind !== noteKind) retryNote.hidden = true;
+        noteKind = model.kind;
         retry.hidden = !model.retry;
         dismiss.hidden = !model.dismiss;
         settings.hidden = !model.settings || !handlers.onOpenSettings;
@@ -281,8 +292,9 @@
       if (draft.sending) send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
       const dockInfo = dockModel(lastState, draft.text.trim() !== '' || draft.sending);
       dock.hidden = !dockInfo;
-      if (!dockInfo) { error.hidden = true; return; }
+      if (!dockInfo) { error.hidden = true; overflowNote.hidden = true; return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
+      overflowNote.hidden = !dockInfo.overflow;
       queue.hidden = !dockInfo.pending.length;
       queueNote.hidden = !dockInfo.pending.some(item => item.state === 'unknown'); // 確認できない文の行の近くに、次にすることを出す。
       const nextKey = JSON.stringify(dockInfo.pending);
@@ -351,7 +363,7 @@
       draft.setText(next);
     }
     draft.subscribe(sync);
-    return { element: band, dock, update, appendInput, textarea, send, queue, queueNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' };
+    return { element: band, dock, update, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' };
   }
 
   return { TEXT, createDraftStore, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, createBand };

@@ -204,10 +204,11 @@ test('新しい会話が応答しないときは元の会話へ戻り、預け�
 });
 
 // @title 常駐エージェントの会話の引き継ぎ（「今すぐやり直す」が始められないときの理由）
-// @check 失敗の帯の「今すぐやり直す」を、本物の IPC を通して押し、始められなかった（記録を保存できない）とき、帯に理由の文が出て、案内と操作が残る。保存できるようにして押し直すと始まり、理由の文が消える。
+// @check 失敗の帯の「今すぐやり直す」を、本物の IPC を通して押し、始められなかった（記録を保存できない）とき、帯に理由の文が出て、案内と操作が残る。しばらく待っても文は消えない。保存できるようにして押し直すと始まり、理由の文が消える。
 test('「今すぐやり直す」が始められないときは、帯に理由の文が出る', async () => {
   let running;
   const directory = () => path.join(running.tmpHome, '.vk-terminals', 'resident-agents');
+  const recordFile = () => path.join(directory(), fs.readdirSync(directory()).find(name => /^[a-f0-9]{64}\.json$/.test(name)));
   try {
     running = await start({ HANDOFF_FIRST_EXIT_MS: '10000' });
     const { win, tmpHome } = running;
@@ -217,17 +218,24 @@ test('「今すぐやり直す」が始められないときは、帯に理由�
     await win.locator('.resident-card-main').click();
     const retry = win.getByRole('button', { name: '今すぐやり直す' });
     await expect(retry).toBeVisible();
-    // 記録の置き場を書き込めなくして、始められない状態を作る（アプリ側の処理は本物のまま）。
-    fs.chmodSync(directory(), 0o500);
+    // 記録のファイルの場所に、中身のあるフォルダを置いて、保存を確実に失敗させる（保存のたびに置き場の権限は戻されるため、権限では防げない）。アプリ側の処理は本物のまま。
+    const file = recordFile();
+    fs.rmSync(file);
+    fs.mkdirSync(path.join(file, 'blocker'), { recursive: true });
     await retry.click();
     const note = win.locator('.resident-handoff-retry-note');
     await expect(note).toBeVisible();
     await expect(note).toContainText('今は始められません。少し待ってから、もう一度「今すぐやり直す」を押してください。');
     await expect(retry).toBeVisible();
-    fs.chmodSync(directory(), 0o700);
+    // しばらく待っても（周期の更新が届いても）、理由の文は残る。同じ帯のまま通知が届く場合は、単体テスト（residentHandoffView.test.js）で確かめる。
+    await win.waitForTimeout(1500);
+    await expect(note).toBeVisible();
+    // 保存できるようにして押し直すと、始まって理由の文が消える。
+    fs.rmSync(file, { recursive: true, force: true });
     await retry.click();
+    await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 15000 }).not.toBe('failed');
     await expect(note).toBeHidden();
-  } finally { try { if (running) fs.chmodSync(directory(), 0o700); } catch { /* 無い */ } if (running) await closeApp(running); }
+  } finally { if (running) await closeApp(running); }
 });
 
 // アプリの終了をまたぐ段階 2/2 の復旧。保持役（tmux）にペインを残したまま終了し、同じホームで起動し直す。

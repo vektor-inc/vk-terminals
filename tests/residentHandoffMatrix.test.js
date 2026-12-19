@@ -25,7 +25,7 @@ const flush = async () => { for (let i = 0; i < 40; i += 1) await Promise.resolv
 
 const STATES = ['REQ', 'UNCONF', 'SUMM', 'TERM', 'CAND', 'ROLL', 'ABORT'];
 const CANDIDATE_STATES = new Set(['TERM', 'CAND', 'ROLL', 'ABORT']);
-const INTERRUPTS = ['none', 'stop', 'edit', 'delete', 'restart', 'restartRetry', 'human', 'phone', 'timeout', 'retry'];
+const INTERRUPTS = ['none', 'stop', 'edit', 'delete', 'restart', 'restartRetry', 'human', 'huge', 'phone', 'timeout', 'retry'];
 // 失敗: 記録の保存・結果ファイルの読み取り・画面が取れない・画面の状態が不明・プロセス表・所有権の復元・起動後の状態の復元（再起動のあとの最初の 1 回だけ失敗）。
 const FAILURES = [['none', 'none'], ['save', 'once'], ['save', 'persist'], ['read', 'once'], ['read', 'persist'], ['screenNull', 'once'], ['screenNull', 'persist'],
   ['screenUnknown', 'once'], ['screenUnknown', 'persist'], ['procTable', 'persist'], ['restore', 'once'], ['restore', 'persist'], ['lifecycle', 'once']];
@@ -171,6 +171,17 @@ function type(w, text) {
     if (!destination) w.violate('I2', `打った文字「${text}」を預けられない`);
   } else write(w, text, '人の入力');
 }
+// 上限（64 KiB）を超える 1 回の入力は、途中で切らずに預からず、預かれなかったことを画面へ知らせる（黙って捨てない）。
+function typeHuge(w) {
+  const rt = w.rt;
+  const text = 'あ'.repeat(70_000);
+  rt.handoff.noteUserInput('1', text);
+  if (!rt.handoff.isHolding('1')) { write(w, text, '人の入力'); return; }
+  const destination = rt.handoff.holdInput('1', text);
+  if (destination !== 'overflow') w.violate('I2', `上限を超える入力を預かった・黙って捨てた（${destination}）`);
+  else if (memState(w)?.heldInputOverflow !== true) w.violate('I2', '上限を超えて預かれなかった入力を、画面へ知らせていない');
+  if (rt.handoff.takeHeld('one').some(chunk => chunk === text)) w.violate('I2', '上限を超える入力を途中まで預かった');
+}
 async function phoneSend(w) {
   const rt = w.rt;
   w.phone.push((async () => {
@@ -201,6 +212,7 @@ async function interrupt(w, kind) {
       try { w.retry = { before, result: await w.rt.handoff.retryNow('one') }; } catch (error) { w.retry = { before, error }; }
     }
   } else if (kind === 'human') { type(w, 't1'); type(w, 't2'); }
+  else if (kind === 'huge') typeHuge(w);
   else if (kind === 'phone') await phoneSend(w);
   else if (kind === 'timeout') w.time += SUMMARY_TIMEOUT_MS + CONFIRM_TIMEOUT_MS;
   else if (kind === 'retry') {

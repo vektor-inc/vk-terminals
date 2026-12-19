@@ -319,3 +319,46 @@ test('U14: 「今すぐやり直す」を断られた理由が上の 2 つ以外
   await thrown.band.retry.click();
   assert.match(thrown.band.retryNote.textContent, generic, '呼び出しが例外でも示す');
 });
+
+test('U14（続き）: 理由の文は、同じ帯のまま状態の通知が届いても消えず、帯の種類が変わったとき・やり直しを押したとき・帯を閉じたときに消える（「引き継げませんでした」の帯でも）', async () => {
+  const results = [{ ok: false, reason: 'save-failed' }, { ok: true }, { ok: false, reason: 'unconfirmed' }];
+  const { band } = makeBand({ onRetry: async () => results.shift() });
+  const failed = () => running({ handoffNotice: 'failed' });
+  band.update(failed());
+  await band.retry.click();
+  assert.equal(band.retryNote.hidden, false);
+  const sentence = band.retryNote.textContent;
+  band.update(failed());
+  band.update({ ...failed(), pendingTexts: [] });
+  assert.equal(band.retryNote.hidden, false, '同じ帯のまま通知が届いても消さない');
+  assert.equal(band.retryNote.textContent, sentence);
+  band.update(running({ handoffNotice: 'request-unconfirmed' }));
+  assert.equal(band.retryNote.hidden, true, '帯の種類が変わったら消す');
+  band.update(failed());
+  await band.retry.click(); // ok
+  assert.equal(band.retryNote.hidden, true, 'やり直しが始まったら消す');
+  band.update(failed());
+  await band.retry.click();
+  assert.equal(band.retryNote.hidden, false);
+  band.update(running());
+  assert.equal(band.retryNote.hidden, true, '帯を閉じたら消す');
+  band.update(failed());
+  assert.equal(band.retryNote.hidden, true, '閉じたあとに同じ帯が出ても、前の理由は出さない');
+});
+
+test('上限を超えて預かれなかった入力は、欄の近くに知らせを出す。引き継ぎが終われば消える', () => {
+  const sentence = /入力が長すぎるため、一部を預かれませんでした。引き継ぎが済んでから、もう一度入力してください。/;
+  const { band } = makeBand();
+  band.update(switching());
+  assert.equal(band.overflowNote.hidden, true);
+  band.update(switching({ heldInputOverflow: true }));
+  assert.equal(band.overflowNote.hidden, false);
+  assert.match(band.overflowNote.textContent, sentence);
+  assert.equal(band.dock.hidden, false);
+  band.update(running({ handoff: null, heldInputOverflow: true, handoffNotice: null, handoff: { phase: 'summarizing' } }));
+  assert.equal(band.dock.hidden, false, '依頼の貼り付け中（段階 1/2）でも知らせる');
+  assert.equal(band.overflowNote.hidden, false);
+  band.update(running());
+  assert.equal(band.overflowNote.hidden, true);
+  assert.equal(band.dock.hidden, true);
+});

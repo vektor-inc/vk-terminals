@@ -4305,7 +4305,8 @@ test('ターミナル以外の入力欄で Enter を押し続けて、フォー�
     });
     await holdKey(win, 'Enter', { repeats: 6, settle: 200 });
     expect(await win.evaluate(() => document.activeElement.classList.contains('xterm-helper-textarea'))).toBe(true);
-    expect(await allInputs(win)).toBe('');
+    // ターミナルがフォーカスを受けたときの通知（フォーカスの報告）は届いてよい。押し続けた Enter（CR）だけが届かない。
+    expect(await allInputs(win)).not.toContain('\r');
   } finally { await closeApp(running); }
 });
 

@@ -3669,7 +3669,11 @@ ipcMain.on('terminal:input', (event, id, data) => {
     // 常駐エージェントの引き継ぎ（#731）: 段階 1/2 は入力を取りやめのきっかけとして覚えるだけで止めず、段階 2/2 は利用者の入力を入口で止める（端末の自動応答は通す）。
     if (residentRuntime && containsUserTerminalInput(data)) {
       residentRuntime.handoff.noteUserInput(id, data);
-      if (residentRuntime.handoff.isHolding(id)) return;
+      if (residentRuntime.handoff.isHolding(id)) {
+        // 捨てずに、ペインの下部の欄へ渡す（打った文字・貼り付け・ファイルのドロップが黙って消えないように）。
+        try { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:handoff-input-held', id, data); } catch (error) { console.warn('Resident held input:', error.message); }
+        return;
+      }
     }
     // Codex の起動直後は、端末が自発的に返すフォーカス・マウス通知を流さない（issue #621）。
     if (launchInputQuiet.shouldDrop(id, data)) return;

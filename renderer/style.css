@@ -2316,15 +2316,17 @@ button.sidebar-section-header:hover {
   font-size: 11px;
   white-space: nowrap;
 }
-/* 常駐ペインの引き継ぎの案内の帯（#731）
+/* 常駐ペインの引き継ぎの案内の帯と、下部の欄（#731）
    ========================================================================== */
-/* 枠・背景は帯（グループ全体）だけに付け、中の項目には付けない。 */
+/* 枠・背景は帯と下部の欄（グループ全体）だけに付け、中の項目には付けない。 */
 .resident-handoff-band {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
   flex: 0 0 auto;
-  padding: 10px 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
   border-left: 3px solid #58a6ff;
   background-color: rgba(88, 166, 255, 0.1);
   color: #c9d1d9;
@@ -2332,7 +2334,9 @@ button.sidebar-section-header:hover {
   line-height: 1.4;
 }
 .resident-handoff-band[hidden],
-.resident-handoff-band [hidden] {
+.resident-handoff-band [hidden],
+.resident-handoff-dock[hidden],
+.resident-handoff-dock [hidden] {
   display: none;
 }
 .resident-handoff-band[data-kind="failed"],
@@ -2340,9 +2344,16 @@ button.sidebar-section-header:hover {
   border-left-color: #f85149;
   background-color: rgba(248, 81, 73, 0.1);
 }
+.resident-handoff-band[data-kind="failed"] .resident-handoff-title,
+.resident-handoff-band[data-kind="halted"] .resident-handoff-title {
+  color: #f85149;
+}
+.resident-handoff-body {
+  flex: 1 1 240px;
+  min-width: 0;
+}
 .resident-handoff-title,
 .resident-handoff-text,
-.resident-handoff-queue-label,
 .resident-handoff-error {
   margin: 0;
   overflow-wrap: anywhere;
@@ -2350,45 +2361,76 @@ button.sidebar-section-header:hover {
 .resident-handoff-title {
   font-weight: 700;
 }
-.resident-handoff-queue-label {
-  color: #8b949e;
+.resident-handoff-stage {
+  white-space: nowrap;
 }
-.resident-handoff-queue-list {
+.resident-handoff-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.resident-handoff-dock {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid rgba(88, 166, 255, 0.3);
+  background-color: #0d1117;
+  color: #c9d1d9;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.resident-handoff-queue {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin: 4px 0 0;
+  margin: 0;
   padding: 0;
   list-style: none;
 }
 .resident-handoff-queue-item {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
+}
+.resident-handoff-queue-label {
+  flex: 0 0 auto;
+  color: #58a6ff;
+  font-weight: 600;
+  white-space: nowrap;
 }
 .resident-handoff-queue-text {
   flex: 1 1 auto;
   min-width: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .resident-handoff-compose {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
   gap: 4px;
 }
 .resident-handoff-compose-label {
-  color: #8b949e;
+  font-weight: 600;
+}
+.resident-handoff-compose-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
 }
 .resident-handoff-draft {
   box-sizing: border-box;
-  width: 100%;
+  flex: 1 1 200px;
+  min-width: 0;
   max-height: 120px;
   padding: 6px 8px;
   border: 1px solid var(--vktm--color--border-interactive);
   border-radius: var(--vktm--border-radius--sm);
-  background: #0d1117;
+  background: #010409;
   color: #c9d1d9;
   font: inherit;
   resize: vertical;
@@ -2399,12 +2441,8 @@ button.sidebar-section-header:hover {
   outline-offset: var(--vktm--outline-offset--focus-ring);
 }
 .resident-handoff-error {
+  margin-top: 4px;
   color: #f85149;
-}
-.resident-handoff-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 .resident-handoff-button {
   flex: 0 0 auto;

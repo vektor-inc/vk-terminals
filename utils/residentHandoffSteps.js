@@ -4,8 +4,23 @@
 // 改訂番号・needsRestart・取り消しは、ランタイムの既存の仕組みに乗せる（start の戻り値と記録の handoff の項目だけで連携する）。
 const { randomUUID } = require('node:crypto');
 const policy = require('./residentHandoffPolicy');
+const { targetReason } = require('./paneSend');
 
-const HANDOFF_KEYS = Object.freeze(['handoff', 'handoffFailures', 'handoffRetryAt', 'handoffNotice', 'handoffHalted', 'handoffSummaryId']);
+// 「いま届けてよいか」で返す、だめな理由。見回り（#733）・相談ルーム（#734）が、待ち行列を持たずに届ける・見送るを決めるための値。
+const DELIVERY_REASONS = Object.freeze({
+  'not-found': '指定した常駐エージェントは定義されていません。',
+  stopped: '常駐エージェントは停止中です。',
+  error: '常駐エージェントは異常で止まっています。',
+  starting: '常駐エージェントは起動中です。',
+  handoff: '常駐エージェントは会話を新しい会話へ引き継いでいます。',
+  busy: '常駐エージェントは処理中です。',
+  waiting: '常駐エージェントは確認操作を待っています。',
+  'input-not-empty': '常駐エージェントの入力欄に書きかけの文字があります。',
+  unknown: '常駐エージェントの状態を確認できません。',
+});
+const deliveryResult = reason => (reason ? { ok: false, reason, message: DELIVERY_REASONS[reason] } : { ok: true, reason: null, message: '' });
+
+const HANDOFF_KEYS = Object.freeze(['handoff', 'handoffFailures', 'handoffRetryAt', 'handoffNotice', 'handoffHalted', 'handoffSummaryId', 'handoffNoticeAt']);
 // 測る間隔。statusline のファイルが無いとき、会話の記録の末尾を毎回読まないための間引き。
 const MEASURE_INTERVAL_MS = 10_000;
 
@@ -39,7 +54,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, c
       const retryAt = policy.nextRetryAt(failures, now());
       if (retryAt === null) delete record.handoffRetryAt; else record.handoffRetryAt = retryAt;
     }
-    if (notice === null) delete record.handoffNotice; else if (notice) record.handoffNotice = notice;
+    if (notice === null) delete record.handoffNotice; else if (notice) { record.handoffNotice = notice; record.handoffNoticeAt = now(); }
     if (backoff) entry.handoffBackoffUntil = now() + policy.VISIBLE_QUIET_MS;
     // 使わなかった要点は、いまの会話が参照している要点（直近に確定した依頼のもの）だけ残して消す。
     try { deps.removeSummaries(record.id, record.handoffSummaryId || null); } catch (error) { console.warn('Resident handoff cleanup:', error.message); }
@@ -53,6 +68,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, c
     delete record.handoffFailures;
     delete record.handoffRetryAt;
     record.handoffNotice = 'done';
+    record.handoffNoticeAt = now();
     record.handoffSummaryId = handoff.requestId;
     entry.handoffRun = null;
     entry.handoffCancel = null;
@@ -242,6 +258,27 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, c
         publishSafe(entry);
       }
     },
+    /**
+     * いま文を届けてよいか（見回り・相談ルーム向けの入口。待ち行列は作らず、見た時点の答えだけを返す）。
+     * @returns {Promise<{ok: boolean, reason: string|null, message: string}>}
+     */
+    async canDeliver(entry) {
+      const record = entry.record;
+      if (!entry.desired) return deliveryResult('not-found');
+      if (record.stopped) return deliveryResult('stopped');
+      if (record.status === 'error') return deliveryResult('error');
+      if (!record.termId || record.status !== 'running' || entry.liveConfirmed !== true || entry.needsRestart || entry.restorePending) return deliveryResult('starting');
+      if (record.handoff) return deliveryResult('handoff');
+      const revision = entry.revision;
+      let snapshot = null;
+      try { snapshot = await screen(record.termId); } catch (error) { console.warn('Resident delivery check:', error.message); }
+      if (!current(entry, revision) || entry.record.handoff) return deliveryResult(entry.record.handoff ? 'handoff' : 'unknown');
+      if (!snapshot) return deliveryResult('unknown');
+      if (snapshot.composing === true) return deliveryResult('input-not-empty');
+      const reason = targetReason(snapshot, now());
+      const map = { 'target-waiting': 'waiting', 'target-busy': 'busy', 'target-input-not-empty': 'input-not-empty' };
+      return deliveryResult(reason ? map[reason] || 'unknown' : null);
+    },
     /** 引き継ぎ中（段階 2/2）か。入力の入口がこれを見て入力を止める。 */
     isHolding: entry => entry.record.handoff?.phase === 'switching',
     /** 利用者が引き継ぎ中に預ける文。段階 2/2 のときだけ預かる。 */
@@ -275,6 +312,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, c
       return {
         handoff: record.handoff ? { phase: record.handoff.phase, startedAt: record.handoff.startedAt } : null,
         handoffNotice: record.handoffNotice || null,
+        handoffNoticeAt: Number.isFinite(record.handoffNoticeAt) ? record.handoffNoticeAt : null,
         handoffAutoStopped: (record.handoffFailures || 0) >= policy.MAX_HANDOFF_FAILURES,
         pendingTexts: (entry.pendingItems || []).map(({ id, text }) => ({ id, text })),
       };
@@ -282,4 +320,4 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, c
   };
 }
 
-module.exports = { createHandoffSteps, HANDOFF_KEYS, MEASURE_INTERVAL_MS };
+module.exports = { createHandoffSteps, HANDOFF_KEYS, MEASURE_INTERVAL_MS, DELIVERY_REASONS };

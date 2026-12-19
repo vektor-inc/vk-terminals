@@ -493,3 +493,47 @@ test('「閉じる」で案内を消せる。引き継ぎを使わない構成�
   assert.equal('handoff' in plain.view(), false);
   assert.equal(plain.runtime.handoff.isHolding('1'), false);
 });
+
+test('canDeliver: 定義 ID で「いま届けてよいか」を返し、だめなら理由を返す（待ち行列は作らない）', async () => {
+  const f = await started();
+  f.state.percent = 10; // 引き継ぎは始めない
+  await tick(f.runtime);
+  assert.deepEqual(await f.runtime.canDeliver('one'), { ok: true, reason: null, message: '' });
+  assert.equal((await f.runtime.canDeliver('missing')).reason, 'not-found');
+  assert.equal((await f.runtime.canDeliver(undefined)).reason, 'not-found');
+  const cases = [
+    [idle('claude', { status: 'running' }), 'busy'], [idle('claude', { backgroundWorkRunning: true }), 'busy'],
+    [idle('claude', { status: 'waiting' }), 'waiting'], [idle('claude', { composing: true }), 'input-not-empty'],
+    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
+    [null, 'unknown'], [idle('claude', { bracketedPaste: false }), 'unknown'],
+  ];
+  for (const [screen, reason] of cases) {
+    f.state.screen = screen;
+    const result = await f.runtime.canDeliver('one');
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, reason);
+    assert.ok(result.message.length > 0);
+  }
+  assert.equal(f.calls.requests.length, 0, '調べるだけで何も届けない');
+});
+
+test('canDeliver: 引き継ぎ中・停止中は理由を返す', async () => {
+  const f = await started();
+  await tick(f.runtime);
+  assert.equal(f.view().handoff.phase, 'summarizing');
+  assert.equal((await f.runtime.canDeliver('one')).reason, 'handoff');
+  await f.runtime.stop('one');
+  assert.equal((await f.runtime.canDeliver('one')).reason, 'stopped');
+});
+
+test('完了の案内には、確定した時刻を添える', async () => {
+  const f = await started();
+  f.state.summary = { ok: true, text: '要点' };
+  await tick(f.runtime);
+  await tick(f.runtime);
+  f.state.seen = true;
+  f.state.time += 5_000;
+  await tick(f.runtime);
+  assert.equal(f.view().handoffNotice, 'done');
+  assert.equal(f.view().handoffNoticeAt, f.state.time);
+});

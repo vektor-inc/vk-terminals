@@ -19,72 +19,129 @@ test('表示の優先順位: 停止中 > 異常 > 復元待ちの起動中 > 引
   assert.equal(STATUS.handoff.label, '引き継ぎ中');
 });
 
-test('カードの 2 行目は段階ごとに替わり、失敗の知らせは待機中のままカードの失敗の行に出る', () => {
-  assert.equal(subtitle('handoff', '', '', true, running({ handoff: { phase: 'summarizing' } })).text, '要点をまとめています…');
-  assert.equal(subtitle('handoff', '', '', true, running({ handoff: { phase: 'switching' } })).text, '新しい会話へ切り替えています…');
+test('カードの 2 行目は両段階とも同じ文で、失敗の知らせは待機中のままカードの失敗の行に出る', () => {
+  for (const phase of ['summarizing', 'switching']) assert.equal(subtitle('handoff', '', '', true, running({ handoff: { phase } })).text, '要点を新しい会話へ引き継いでいます…');
   const failed = running({ handoffNotice: 'failed' });
   assert.equal(statusKey(failed, pane), 'idle');
   assert.equal(View.cardFailureText(failed), '会話を引き継げませんでした。元の会話はそのまま使えます。');
-  assert.match(View.cardFailureText(running({ handoffNotice: 'failed', handoffAutoStopped: true })), /自動のやり直しは止めました。$/);
+  assert.match(View.cardFailureText(running({ handoffNotice: 'failed', handoffAutoStopped: true })), /自動のやり直しは止めています。$/);
   assert.match(View.cardFailureText(running({ handoffNotice: 'halted' })), /基準を超えている/);
   assert.equal(View.cardFailureText(running({ handoffNotice: 'done' })), '');
 });
 
-test('帯の中身: 段階 2/2 だけ預ける欄が出て、失敗だけ「今すぐやり直す」が出る', () => {
+test('帯は案内だけ。完了には時刻、失敗は見出しと説明に分け、3 回失敗したあとは止めたことを伝える', () => {
   const model = state => View.bandModel(state);
   assert.equal(model(running()), null);
   assert.equal(model(running({ restoring: true, handoff: { phase: 'switching' } })), null);
-  assert.deepEqual([model(running({ handoff: { phase: 'summarizing' } })).compose, model(running({ handoff: { phase: 'switching' } })).compose], [false, true]);
+  assert.equal(model(running({ handoff: { phase: 'summarizing' } })).title, '新しい会話へ引き継いでいます（1/2 要点をまとめています）');
+  assert.equal(model(running({ handoff: { phase: 'switching' } })).title, '新しい会話へ引き継いでいます（2/2 新しい会話を始めています）');
+  const at = new Date(2026, 11, 20, 14, 32).getTime();
+  assert.equal(model(running({ handoffNotice: 'done', handoffNoticeAt: at })).title, '新しい会話に切り替わりました（14:32）');
+  assert.equal(model(running({ handoffNotice: 'done' })).title, '新しい会話に切り替わりました');
   const failed = model(running({ handoffNotice: 'failed' }));
-  assert.deepEqual([failed.retry, failed.dismiss, failed.title], [true, true, '会話を引き継げませんでした。元の会話はそのまま使えます。']);
+  assert.deepEqual([failed.retry, failed.dismiss, failed.title, failed.text], [true, true, '会話を引き継げませんでした', '元の会話はそのまま使えます。しばらくしてから、自動でやり直します。']);
+  assert.equal(model(running({ handoffNotice: 'failed', handoffAutoStopped: true })).text, '元の会話はそのまま使えます。自動のやり直しは止めています。');
   assert.equal(model(running({ handoffNotice: 'cancelled' })).title, '引き継ぎを取りやめました。今の会話を続けられます。');
   assert.equal(model(running({ handoffNotice: 'done' })).retry, false);
-  assert.equal(model(running({ pendingTexts: [{ id: 'a', text: '待ち' }] })).kind, 'queue', '済んだあとも、届くまでは送信待ちの文を出す');
-  assert.equal(model(running({ pendingTexts: [{ id: 5, text: 'x' }, null] })), null);
+  assert.equal(model(running({ pendingTexts: [{ id: 'a', text: '待ち' }] })), null, '送信待ちの文は上部の帯ではなく下部の欄に出す');
+});
+
+test('下部の欄: 段階 2/2 で書く欄を出し、終わったあとは書きかけか送信待ちがあるときだけ残す', () => {
+  const dock = (state, draft = false) => View.dockModel(state, draft);
+  assert.equal(dock(running({ handoff: { phase: 'summarizing' } })), null);
+  assert.deepEqual([dock(running({ handoff: { phase: 'switching' } })).compose, dock(running({ handoff: { phase: 'switching' } })).switching], [true, true]);
+  assert.equal(dock(running()), null);
+  assert.deepEqual([dock(running(), true).compose, dock(running(), true).switching], [true, false]);
+  const queued = dock(running({ pendingTexts: [{ id: 'a', text: '待ち' }] }));
+  assert.deepEqual([queued.compose, queued.pending.length], [false, 1]);
+  assert.equal(dock(running({ pendingTexts: [{ id: 5, text: 'x' }, null] })), null);
+});
+
+test('止められた端末への入力は、文字・貼り付けだけを書く欄へ入れ、矢印・Enter は入れない', () => {
+  const apply = View.applyTerminalInput;
+  assert.equal(apply('ab', '\x1b[Ac\x7f\rd'), 'abd');
+  assert.equal(apply('', '\x1b[200~x\ry\x1b[201~'), 'x\ny');
+  assert.equal(apply('', '日本語'), '日本語');
+  assert.equal(apply('', '/path/to/file.png '), '/path/to/file.png ');
+  assert.equal(apply('x', '\r'), 'x');
+  assert.equal(apply('x', 5), 'x');
+  assert.equal(apply('', 'a'.repeat(5000)).length, 4000);
 });
 
 function fakeDocument() {
   class El {
     constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.dataset = {}; this.attrs = {}; this.hidden = false; this._text = ''; this.value = ''; }
     set textContent(value) { this._text = String(value); this.children = []; }
-    get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
+    get textContent() { return this._text + this.children.map(child => (typeof child === 'string' ? child : child.textContent)).join(''); }
     append(...nodes) { this.children.push(...nodes); }
     replaceChildren(...nodes) { this.children = nodes; this._text = ''; }
     addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
     setAttribute(name, value) { this.attrs[name] = value; }
     removeAttribute(name) { delete this.attrs[name]; }
     async click() { for (const fn of this.listeners.click || []) await fn(); }
+    input(value) { this.value = value; for (const fn of this.listeners.input || []) fn(); }
   }
   return { createElement: tag => new El(tag) };
 }
-
-test('帯は文を textContent で入れ、HTML として解釈しない。書きかけの文は更新でも消えない', async () => {
-  const document = fakeDocument();
+function makeBand(overrides = {}) {
+  const calls = { add: [], now: [], removed: [] };
   let draft = '';
-  const added = [];
-  const band = View.createBand(document, { agentId: 'one', getDraft: () => draft, setDraft: text => { draft = text; }, onRetry() {}, onDismiss() {},
-    onAdd: async text => { added.push(text); return { ok: true }; }, onRemove() {} });
-  band.update(running({ handoff: { phase: 'switching' }, pendingTexts: [{ id: 'a', text: '<img src=x onerror=alert(1)>' }] }));
-  assert.equal(band.element.hidden, false);
-  assert.equal(band.list.children[0].children[0].textContent, '<img src=x onerror=alert(1)>');
-  band.textarea.value = '書きかけ';
-  band.textarea.listeners.input[0]();
-  band.update(running({ handoff: { phase: 'switching' } }));
+  const band = View.createBand(fakeDocument(), { agentId: 'one', getDraft: () => draft, setDraft: text => { draft = text; }, onRetry() {}, onDismiss() {},
+    onAdd: async text => { calls.add.push(text); return { ok: true }; }, onSendNow: async text => { calls.now.push(text); return { ok: true }; },
+    onRemove: id => calls.removed.push(id), ...overrides });
+  return { band, calls, draft: () => draft };
+}
+const switching = extra => running({ handoff: { phase: 'switching' }, ...extra });
+
+test('下部の欄は文を textContent で入れ、書きかけは更新でも消えない。段階 2/2 は「済んだら送る」で預ける', async () => {
+  const { band, calls, draft } = makeBand();
+  band.update(switching({ pendingTexts: [{ id: 'a', text: '<img src=x onerror=alert(1)>' }] }));
+  assert.equal(band.dock.hidden, false);
+  assert.equal(band.queue.children[0].children[1].textContent, '<img src=x onerror=alert(1)>');
+  assert.equal(band.send.textContent, '済んだら送る');
+  band.textarea.input('書きかけ');
+  band.update(switching());
   assert.equal(band.textarea.value, '書きかけ');
-  assert.equal(draft, '書きかけ');
+  assert.equal(draft(), '書きかけ');
   await band.send.click();
-  assert.deepEqual(added, ['書きかけ']);
+  assert.deepEqual(calls.add, ['書きかけ']);
   assert.equal(band.textarea.value, '');
   band.update(running());
+  assert.equal(band.dock.hidden, true);
   assert.equal(band.element.hidden, true);
 });
 
+test('段階 2/2 が終わったとき、書きかけがあれば欄を残してボタンを「送る」にし、自動では送らない', async () => {
+  const { band, calls } = makeBand();
+  band.update(switching());
+  band.appendInput('打った文字');
+  assert.equal(band.textarea.value, '打った文字');
+  band.update(running({ handoffNotice: 'done' }));
+  assert.equal(band.dock.hidden, false);
+  assert.equal(band.send.textContent, '送る');
+  assert.deepEqual(calls.now.concat(calls.add), [], '自動では送らない');
+  await band.send.click();
+  assert.deepEqual(calls.now, ['打った文字']);
+  assert.equal(band.dock.hidden, true);
+});
+
+test('段階 2/2 に入った・出たときの知らせ（フォーカスの移し方は呼び出し側が決める）', () => {
+  const { band } = makeBand();
+  const log = [];
+  const hooks = { onEnterSwitching: () => log.push('enter'), onLeaveSwitching: () => log.push('leave') };
+  band.update(running(), hooks);
+  band.update(switching(), hooks);
+  band.update(switching(), hooks);
+  band.update(running({ handoffNotice: 'done' }), hooks);
+  band.update(running(), hooks);
+  assert.deepEqual(log, ['enter', 'leave']);
+});
+
 test('預けられなかったときは、理由に合う案内を出して文を残す', async () => {
-  const document = fakeDocument();
   let reason = 'full';
-  const band = View.createBand(document, { agentId: 'one', getDraft: () => '', setDraft() {}, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: false, reason }), onRemove() {} });
-  band.update(running({ handoff: { phase: 'switching' } }));
-  band.textarea.value = '送りたい文';
+  const { band } = makeBand({ onAdd: async () => ({ ok: false, reason }) });
+  band.update(switching());
+  band.textarea.input('送りたい文');
   await band.send.click();
   assert.equal(band.error.hidden, false);
   assert.match(band.error.textContent, /10 件まで/);
@@ -92,7 +149,7 @@ test('預けられなかったときは、理由に合う案内を出して文�
   reason = 'not-switching';
   await band.send.click();
   assert.match(band.error.textContent, /もう終わっています/);
-  band.textarea.value = '  ';
+  band.textarea.input('  ');
   await band.send.click();
   assert.match(band.error.textContent, /預かれません/);
 });

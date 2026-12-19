@@ -4,7 +4,7 @@ const path = require('node:path');
 // 会話の引き継ぎ（#731）の E2E で使う偽の Claude CLI。resident-fake-cli.js との違いは、会話の記録（assistant の応答と使用量）を書くこと。
 //   - 'bigturn' を送ると、使用量の大きい応答を会話の記録へ書く（会話が長くなった状態を作る）
 //   - 要点の依頼の固定文を送ると、依頼ごとの識別子で囲んだ要点を応答として書く（HANDOFF_MODE=silent なら何も書かない）
-//   - 起動の最後の引数が要点のファイルを指す最初の発言なら、小さな応答を書く
+//   - 起動の最後の引数が要点のファイルを指す最初の発言なら、小さな応答を書く（HANDOFF_FIRST_DELAY_MS で遅らせる。HANDOFF_FIRST_EXIT_MS を指定すると、応答せずにその時間後に終了する）
 // 送られた文は submitted.jsonl、起動は launches.jsonl に残す。
 const SOURCE = `#!${process.execPath}
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
@@ -23,7 +23,11 @@ fs.appendFileSync(path.join(home,'launches.jsonl'),JSON.stringify({args,id,pid:p
 function reply(text, tokens) {
   fs.appendFileSync(file, JSON.stringify({type:'assistant',message:{role:'assistant',content:[{type:'text',text}],usage:{input_tokens:tokens,cache_creation_input_tokens:0,cache_read_input_tokens:0}}})+'\\n');
 }
-if (first) reply('引き継ぎました。', 20000);
+if (first) {
+  // 新しい会話の最初の応答を遅らせる・応答せずに終了する（段階 2/2 の時間を作る）。
+  if (process.env.HANDOFF_FIRST_EXIT_MS) setTimeout(() => process.exit(1), Number(process.env.HANDOFF_FIRST_EXIT_MS));
+  else setTimeout(() => reply('引き継ぎました。', 20000), Number(process.env.HANDOFF_FIRST_DELAY_MS || 0));
+}
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 let typed = '';
 // 実際の Claude Code と同じ並び（入力枠・罫線・フッター）で描き、入力の判定が使えるようにする。長い入力は、全角を 2 桁として折り返した行ごとに置く。

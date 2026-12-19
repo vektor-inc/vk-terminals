@@ -54,6 +54,7 @@ function sanitizeHandoff(value) {
   if (Number.isSafeInteger(value.handoffFailures) && value.handoffFailures > 0 && value.handoffFailures <= 3) out.handoffFailures = value.handoffFailures;
   if (Number.isFinite(value.handoffRetryAt) && value.handoffRetryAt > 0) out.handoffRetryAt = value.handoffRetryAt;
   if (['done', 'cancelled', 'failed', 'halted'].includes(value.handoffNotice)) out.handoffNotice = value.handoffNotice;
+  if (Number.isFinite(value.handoffNoticeAt) && value.handoffNoticeAt > 0) out.handoffNoticeAt = value.handoffNoticeAt;
   if (value.handoffHalted === true) out.handoffHalted = true;
   if (value.handoffSummaryId !== undefined && isValidConversationId(value.handoffSummaryId)) out.handoffSummaryId = value.handoffSummaryId;
   return out;

@@ -11,11 +11,12 @@ const launches = home => readJsonLines(path.join(home, 'launches.jsonl'));
 const submitted = home => readJsonLines(path.join(home, 'submitted.jsonl'));
 
 async function start(env = {}) {
-  const running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-handoff-', launchAi: true,
+  const port = await getFreePort();
+  const running = await launchAppAndWait({ port, prefix: 'resident-handoff-', launchAi: true,
     env: { SHELL: '/bin/zsh', ...env }, config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }), seedHome: home => seedHandoffResident(home, definition) });
   await expect.poll(() => launches(running.tmpHome).length, { timeout: 30000 }).toBe(1);
   await expect.poll(async () => (await states(running.win))[0]?.conversationId, { timeout: 15000 }).toBe(launches(running.tmpHome)[0].id);
-  return running;
+  return { ...running, port };
 }
 // 会話が長くなった状態にする（偽の CLI が使用量の大きい応答を会話の記録へ書く）。
 const makeLong = async ({ win }) => win.evaluate(id => window.VKIpc.send('terminal:input', id, 'bigturn\r'), (await states(win))[0].termId);
@@ -94,5 +95,110 @@ test('要点をまとめている間に入力すると取りやめて元の会�
     await win.evaluate(id => window.VKIpc.send('terminal:input', id, '\r'), termId);
     await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 10000 }).toBeNull();
     await expect(win.locator('.resident-handoff-band:not([hidden])')).toHaveCount(0);
+  } finally { if (running) await closeApp(running); }
+});
+
+const focusInTerminal = win => win.evaluate(() => !!document.activeElement?.closest('.term-container'));
+const focusInDraft = win => win.evaluate(() => document.activeElement?.classList.contains('resident-handoff-draft') === true);
+
+// 段階 2/2 に入るまで進め、ペインを表示して端末にフォーカスを置く（始まるのを待たないよう、段階 1/2 になってから表示する）。
+async function enterSwitchingWithTerminalFocus(running, onRows = () => {}) {
+  const { win } = running;
+  await makeLong(running);
+  await expect.poll(async () => (await states(win))[0].handoff?.phase, { timeout: 60000 }).toBe('summarizing');
+  await win.locator('.resident-card-main').click();
+  await win.locator('.pane .xterm').click();
+  expect(await focusInTerminal(win)).toBe(true);
+  onRows(await win.evaluate(() => Object.values(terminals).find(t => t.resident).term.rows));
+  await expect.poll(async () => (await states(win))[0].handoff?.phase, { timeout: 60000 }).toBe('switching');
+}
+
+// @title 常駐エージェントの会話の引き継ぎ（段階 2/2 の入力）
+// @check 段階 2/2 に入ると端末のフォーカスが下部の欄へ移り、打った文字・止められた入力が欄に残り、/api/send は 409 を返し、預けた文は新しい会話へ届き、済んだあとはフォーカスが端末へ戻る。
+test('段階 2/2: 端末の入力が欄に入り、預けた文が新しい会話へ届き、/api/send は 409', async () => {
+  let running;
+  try {
+    running = await start({ HANDOFF_FIRST_DELAY_MS: '15000' });
+    const { win, tmpHome } = running;
+    const port = running.port;
+    let rowsBefore = 0;
+    await enterSwitchingWithTerminalFocus(running, rows => { rowsBefore = rows; });
+    // 端末にあったフォーカスは、下部の欄へ移る。
+    await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);
+    // 欄は端末の下にあり、帯は案内だけ（欄を含まない）。
+    const geometry = await win.evaluate(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect();
+      return { band: box('.resident-handoff-band'), term: box('.pane .term-container'), dock: box('.resident-handoff-dock'), bandHasDraft: !!document.querySelector('.resident-handoff-band .resident-handoff-draft') };
+    });
+    expect(geometry.bandHasDraft).toBe(false);
+    expect(geometry.dock.top).toBeGreaterThanOrEqual(geometry.term.bottom - 1);
+    expect(geometry.band.bottom).toBeLessThanOrEqual(geometry.term.top + 1);
+    // 欄の分だけ端末の行数が減り（画面の照合は採り直される）、済んだあとに戻る。
+    const rowsDuring = await win.evaluate(() => Object.values(terminals).find(t => t.resident).term.rows);
+    expect(rowsDuring).toBeLessThan(rowsBefore);
+    // 打った文字は欄に入る。端末へ届いた入力（止められたもの）も欄へ回る。
+    await win.keyboard.type('abc');
+    const termId = (await states(win))[0].termId;
+    await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'def'), termId);
+    await expect(win.locator('.resident-handoff-draft')).toHaveValue('abcdef');
+    expect(submitted(tmpHome).some(item => item.text.includes('abcdef'))).toBe(false);
+    // /api/send は溜めずに 409 を返す。
+    const response = await fetch(`http://127.0.0.1:${port}/api/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ termId, input: 'x' }) });
+    expect(response.status).toBe(409);
+    expect((await response.json()).error).toBe('resident-handoff-in-progress');
+    // 欄の文を預けると送信待ちに出る。
+    await win.getByRole('button', { name: '済んだら送る' }).click();
+    await expect(win.locator('.resident-handoff-queue-text')).toHaveText('abcdef');
+    // 引き継ぎが済むと、預けた文が新しい会話へ届く。欄は空でフォーカスが欄にあったため、フォーカスは端末へ戻る。
+    await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 60000 }).toBe('done');
+    const newId = launches(tmpHome)[1].id;
+    await expect.poll(() => submitted(tmpHome).filter(item => item.text === 'abcdef').map(item => item.id), { timeout: 30000 }).toEqual([newId]);
+    await expect.poll(() => focusInTerminal(win), { timeout: 5000 }).toBe(true);
+    await expect(win.locator('.resident-handoff-dock')).toBeHidden();
+    await expect.poll(() => win.evaluate(() => Object.values(terminals).find(t => t.resident).term.rows), { timeout: 5000 }).toBe(rowsBefore);
+    // 済んだあとは、通常どおり /api/send を受け付ける。
+    const after = await fetch(`http://127.0.0.1:${port}/api/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ termId, input: 'hello' }) });
+    expect(after.status).not.toBe(409);
+  } finally { if (running) await closeApp(running); }
+});
+
+// @title 常駐エージェントの会話の引き継ぎ（書きかけが残る）
+// @check 段階 2/2 の間に欄へ書いて預けなかった文は、済んだあとも欄に残り、自動では送られず、ボタンが「送る」になる。
+test('段階 2/2 の書きかけは、済んだあとも欄に残り、自動では送られない', async () => {
+  let running;
+  try {
+    running = await start({ HANDOFF_FIRST_DELAY_MS: '12000' });
+    const { win, tmpHome } = running;
+    await enterSwitchingWithTerminalFocus(running);
+    await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);
+    await win.keyboard.type('書きかけ');
+    await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 60000 }).toBe('done');
+    await expect(win.locator('.resident-handoff-draft')).toHaveValue('書きかけ');
+    await expect(win.locator('.resident-handoff-dock .resident-handoff-button').last()).toHaveText('送る');
+    await win.waitForTimeout(3000);
+    expect(submitted(tmpHome).some(item => item.text === '書きかけ')).toBe(false);
+    await win.getByRole('button', { name: '送る', exact: true }).click();
+    await expect.poll(() => submitted(tmpHome).filter(item => item.text === '書きかけ').length, { timeout: 15000 }).toBe(1);
+  } finally { if (running) await closeApp(running); }
+});
+
+// @title 常駐エージェントの会話の引き継ぎ（新しい会話が応答しない）
+// @check 新しい会話が応答せず終了したら元の会話へ戻り、預けた文も元の会話へ届き、起動の失敗の回数には数えない。
+test('新しい会話が応答しないときは元の会話へ戻り、預けた文も元の会話へ届く', async () => {
+  let running;
+  try {
+    running = await start({ HANDOFF_FIRST_EXIT_MS: '10000' });
+    const { win, tmpHome } = running;
+    const originalId = (await states(win))[0].conversationId;
+    await makeLong(running);
+    await expect.poll(async () => (await states(win))[0].handoff?.phase, { timeout: 60000 }).toBe('switching');
+    const added = await ipc(win, 'handoff-pending-add', 'resident-one', '戻っても届ける');
+    expect(added.ok).toBe(true);
+    // 新しい会話が終了し、元の会話が同じ会話 ID で開き直される。
+    await expect.poll(() => launches(tmpHome).length, { timeout: 90000 }).toBe(3);
+    expect(launches(tmpHome)[2].id).toBe(originalId);
+    await expect.poll(async () => { const [state] = await states(win); return [state.conversationId, state.handoff, state.handoffNotice, state.failures]; }, { timeout: 30000 }).toEqual([originalId, null, 'failed', 0]);
+    await expect.poll(() => submitted(tmpHome).filter(item => item.text === '戻っても届ける').map(item => item.id), { timeout: 30000 }).toEqual([originalId]);
+    await expect.poll(async () => (await states(win))[0].pendingTexts.length).toBe(0);
   } finally { if (running) await closeApp(running); }
 });

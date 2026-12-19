@@ -4,7 +4,7 @@ const { normalize } = require('./residentAgents');
 const { isValidConversationId } = require('../renderer/claudeModel');
 const { residentMessage } = require('./residentAgentErrors');
 const { targetReason } = require('./paneSend');
-const { createHandoffSteps, HANDOFF_KEYS } = require('./residentHandoffSteps');
+const { createHandoffSteps, HANDOFF_KEYS, DELIVERY_REASONS } = require('./residentHandoffSteps');
 
 // 起動直後の一時的な成功だけでは失敗回数を戻さず、1 分の継続稼働を復旧の目安にする。
 const STABLE_RUNNING_MS = 60_000;
@@ -554,6 +554,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     // まとめて同時に始め、全部の結果を待って完了する（失敗はログだけ）。終了の停止は、アダプターの終了専用の停止（所有の照合とペインの停止だけ。会話 ID の取り直し・起動票の削除はしない）を使う。起動票・記録の削除、トークンの消去、画面への通知はしない（次の起動の片付けが、記録はあるが定義の無いものとして引き取る）。
     // 定義が残っている常駐は、ここでは止めない（保持役のペインは裏で動き続ける。保持役を使わない起動では、ペインはアプリの終了処理 cleanupPtys が通常のペインと同じく終了し、次の起動で記録の会話 ID から起動し直す）。定義の読み込みに失敗しているとき（validDefinitions が false）は、何も終了しない。
     // 引き継ぎ（#731）の入口。端末への入力の入口・画面からの操作から呼ぶ。引き継ぎを使わない構成では何もしない。
+    // いま届けてよいか（#733 見回り・#734 相談ルーム向け）。定義 ID で引き、だめなら理由を返す。待ち行列は持たない。
+    async canDeliver(id) {
+      const entry = typeof id === 'string' ? entries.get(id) : null;
+      if (!entry || !entry.desired || !steps) return { ok: false, reason: 'not-found', message: DELIVERY_REASONS['not-found'] };
+      return steps.canDeliver(entry);
+    },
     handoff: {
       byTermId: termId => [...entries.values()].find(entry => entry.desired && entry.record.termId === String(termId)),
       noteUserInput(termId, data) { const entry = this.byTermId(termId); if (entry && steps) steps.noteUserInput(entry, data); },

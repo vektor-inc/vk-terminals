@@ -4905,9 +4905,19 @@ function ensureResidentHandoffBand(paneEl, t) {
     onRetry: () => VKIpc.invoke('resident-agents:handoff-retry', agentId),
     onDismiss: () => VKIpc.invoke('resident-agents:handoff-dismiss', agentId),
     onAdd: text => VKIpc.invoke('resident-agents:handoff-pending-add', agentId, text),
+    // 引き継ぎが済んだあとの「送る」。端末へ貼り付けて送信する（自動では送らず、利用者が押したときだけ）。
+    onSendNow: async text => {
+      const termId = terminals[paneEl.dataset.id]?.termId;
+      if (!termId) return { ok: false, reason: 'failed' };
+      VKIpc.send('terminal:input', termId, `\x1b[200~${text}\x1b[201~`);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      VKIpc.send('terminal:input', termId, '\r');
+      return { ok: true };
+    },
     onRemove: itemId => VKIpc.invoke('resident-agents:handoff-pending-remove', agentId, itemId),
   });
   paneEl.insertBefore(band.element, container);
+  paneEl.appendChild(band.dock); // 書く欄と送信待ちは、端末の入力欄の位置（ペイン下部）に置く。
   paneEl.residentHandoffBand = band;
   return band;
 }
@@ -4917,9 +4927,27 @@ function refreshResidentHandoffView(paneId) {
   if (!t?.resident) return;
   const paneEl = document.querySelector(`.pane[data-id="${paneId}"]`);
   if (!paneEl) return;
-  ensureResidentHandoffBand(paneEl, t)?.update(residentSidebar?.stateForTermId(t.termId) || null);
+  updateResidentHandoffBand(paneEl, t);
   updatePaneStatus(paneId);
 }
+// 帯を状態へ合わせる。段階 2/2 に入ったとき、端末にフォーカスがあれば書く欄へ移す（別の場所のフォーカスは奪わない）。
+// 終わったとき、書く欄が空でフォーカスが欄にあるときだけ端末へ戻す（書きかけがあれば欄を残し、自動では送らない）。
+function updateResidentHandoffBand(paneEl, t) {
+  const band = ensureResidentHandoffBand(paneEl, t);
+  if (!band) return;
+  const hadFocus = band.dock.contains(document.activeElement); // 書く欄とその横のボタン（押した直後はボタンにフォーカスがある）
+  const terminalFocused = !!paneEl.querySelector('.term-container')?.contains(document.activeElement);
+  band.update(residentSidebar?.stateForTermId(t.termId) || null, {
+    onEnterSwitching: () => { if (terminalFocused) band.textarea.focus(); },
+    onLeaveSwitching: () => { if (hadFocus && !band.hasDraft()) t.term?.focus(); },
+  });
+}
+// 段階 2/2 で端末へ届いて止められた入力は、そのペインの書く欄へ入れる。
+VKIpc.on('resident-agents:handoff-input-held', (termId, data) => {
+  const paneId = findResidentPaneIdByTermId(termId);
+  const band = paneId ? document.querySelector(`.pane[data-id="${paneId}"]`)?.residentHandoffBand : null;
+  if (band) band.appendInput(data);
+});
 // 引き継ぎの判断に渡す「利用者に見えているか」。常駐ペインは表示中のとき、通常ペインは格納されていないとき。
 function isPaneVisibleForHandoff(t) {
   const paneId = Object.keys(terminals).find(id => terminals[id] === t);
@@ -6812,7 +6840,7 @@ function renderLeaf(node) {
 
   el.appendChild(header);
   el.appendChild(termContainer);
-  if (isResident && t) ensureResidentHandoffBand(el, t)?.update(residentSidebar?.stateForTermId(t.termId) || null);
+  if (isResident && t) updateResidentHandoffBand(el, t);
 
   // ─── エージェントルーム（issue #58） ───────────────────────────────────────
   // config.json の `agentroom: true` のときだけ、ペイン下部に開閉式の

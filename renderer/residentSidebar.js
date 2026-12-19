@@ -229,29 +229,33 @@
     section.append(header, body);
 
     // 読み上げは、同じ領域（aria-atomic）への続けての上書きで一方が漏れないよう、文をためて1回で入れる。
-    // 予約中のタイマーがあればそれに相乗りし、反映時に発生順でつなげる（同じ文は1つ）。反映後に届いた文は次の1回で入れる。
+    // 予約中のタイマーがあればそれに相乗りし、反映時に発生順でつなげる（同じ文は1つ。待ち行列の項目は、どの常駐の文か（owners）も持つ）。反映後に届いた文は次の1回で入れる。
     // 直前の読み上げをすぐ消さないよう、前の反映から ANNOUNCE_GAP_MS は次の反映へ進まない。
     let announceQueue = [];
     let announceTimer = null;
     let announcedAt = -Infinity;
-    function announce(text) {
-      if (!text || announceQueue.includes(text)) return;
-      announceQueue.push(text);
+    // owner は、あとで取り下げる（retract）ときに「その常駐の分だけ」を外すための印。同じ文が重なったら、文は1つのまま owner だけが増える。印の無い文は取り下げられない。
+    function announce(text, owner = null) {
+      if (!text) return;
+      const queued = announceQueue.find(item => item.text === text);
+      if (queued) { queued.owners.add(owner); return; }
+      announceQueue.push({ text, owners: new Set([owner]) });
       if (announceTimer) return;
       announceTimer = setTimeout(() => {
         live.textContent = ''; // 同じ文を続けて読み上げるときも、変化として伝わるよう一度空にする。
         announceTimer = setTimeout(() => {
           announceTimer = null;
-          live.textContent = joinAnnouncements(announceQueue);
+          live.textContent = joinAnnouncements(announceQueue.map(item => item.text));
           announceQueue = [];
           announcedAt = Date.now();
         }, 30);
       }, Math.max(0, announcedAt + ANNOUNCE_GAP_MS - Date.now()));
     }
 
-    // まだ読み上げ領域へ入れていない文（キューに残っているもの）を取り下げる。すでに読み終えた文は取り消さない。
-    function retract(text) {
-      announceQueue = announceQueue.filter(queued => queued !== text);
+    // まだ読み上げ領域へ入れていない文（キューに残っているもの）のうち、owner の分を取り下げる。ほかの常駐の分が残っていれば文は残す。すでに読み終えた文は取り消さない。
+    function retract(text, owner) {
+      for (const item of announceQueue) if (item.text === text) item.owners.delete(owner);
+      announceQueue = announceQueue.filter(item => item.owners.size > 0);
     }
     // 最新の状態が、停止の失敗（異常・stop-failed）の案内を状態の理由の文で出しているか。出しているときは、応答の失敗の文を重ねない。
     const stopFailureShownByState = id => { const state = view.states.get(id); return state?.status === 'error' && state?.reason === 'stop-failed'; };
@@ -631,7 +635,7 @@
           if (action === 'stop') view.pendingStop.add(id); // 停止の完了を待つ登録は、案内のしかたによらず残す（あとで停止できたら「停止しました」を1回読む）。
           view.pendingResume.delete(id);
           // 停止の失敗は、最新の状態が異常・stop-failed なら、状態の理由の文だけで案内する（応答の失敗の文は出さず、読み上げない）。
-          if (!(action === 'stop' && stopFailureShownByState(id))) { view.failures.set(id, text); announce(text); }
+          if (!(action === 'stop' && stopFailureShownByState(id))) { view.failures.set(id, text); announce(text, id); }
         }
       } finally {
         watch.stop();
@@ -664,7 +668,7 @@
       const stopCompleted = state.deleted !== true && !isStopCompleted(previous) && isStopCompleted(state);
       // 先に届いていた応答の失敗の文は、停止の失敗の状態（異常・stop-failed）の理由の文と重なるため、消す前に、まだ読み上げていなければ取り下げる。
       if (state.deleted !== true && stopFailureShownByState(state.id) && [TEXT.stopFailed, TEXT.stopFailedRetrying].includes(view.failures.get(state.id))) {
-        retract(view.failures.get(state.id));
+        retract(view.failures.get(state.id), state.id);
         view.failures.delete(state.id);
       }
       if (previous?.status !== state.status || stopCompleted) view.failures.delete(state.id);

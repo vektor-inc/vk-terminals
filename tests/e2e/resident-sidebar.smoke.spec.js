@@ -317,10 +317,13 @@ async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 
           if (channel === 'resident-agents:availability') return Promise.resolve({ supported: true, reason: null });
           if (channel === 'resident-agents:states') return calls.statesFail ? Promise.reject(new Error('states failed')) : Promise.resolve(calls.states || [calls.status]);
           (calls.invoked ||= []).push(channel);
-          return new Promise((resolve, reject) => { calls.resolve[channel] = value => resolve(value); calls.reject[channel] = value => reject(value); });
+          return new Promise((resolve, reject) => {
+            calls.resolve[channel] = value => resolve(value); calls.reject[channel] = value => reject(value);
+            calls.resolve[`${channel}:${id}`] = value => resolve(value); calls.reject[`${channel}:${id}`] = value => reject(value); // 複数の常駐が同じ操作を待つとき用（常駐ごとに応答を返す）
+          });
         },
       },
-      getPane: termId => (calls.paneReady && termId === 't9' ? pane : null),
+      getPane: termId => (calls.paneReady && (termId === 't9' || termId === 't8') ? pane : null),
       getShownPaneId: () => null, showPane: () => {}, focusPane: () => {}, hideShownPane: () => {},
       confirmStop: message => { calls.confirmations.push(message); if (calls.confirmQueue?.length) return Promise.resolve(calls.confirmQueue.shift()); return calls.confirmGate ? calls.confirmGate.then(() => true) : Promise.resolve(calls.confirmResult !== false); }, openEditor: () => {},
       createHeader: (section, { body }) => ({ header: document.createElement('div') }),
@@ -2322,12 +2325,11 @@ test('停止の失敗の応答が先に届いても、あとから stop-failed �
   try {
     await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9' }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
     await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }); });
-    await flushAnnounce(win, 'MARK-A173B0'); // 直前に読み上げた直後は、次の読み上げの反映が1秒待たされる（応答の失敗の文が、読まれる前に残る時間を作る）
     await fakeToggle(win).click();
     await apply(win, { status: 'running', stopped: true, termId: 't9' });
-    await win.evaluate(() => window.__fake.calls.reject['resident-agents:stop'](new Error('stop failed')));
-    await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toHaveText('停止できませんでした。自動でやり直します。'); // 応答が先に届いた
-    await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: STOP_FAILED_TEXT }); // 読み上げの前に、停止の失敗の状態が届く
+    // 応答の失敗と、停止の失敗の状態の通知を、待ちを挟まない同じ流れの中で続けて届ける（読み上げの1秒の待ちが実時間で進んでも、取り下げの前に読み上げられない）。
+    const shown = await failThenNotify(win, ['f1'], [{ id: 'f1', status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: STOP_FAILED_TEXT }]);
+    expect(shown).toBe(1); // 応答の失敗の行が、状態の通知より先に出ていた（前提）
     await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
     await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toBeHidden();
     await flushAnnounce(win, 'MARK-A173B');
@@ -2348,6 +2350,44 @@ test('状態が stop-failed にならない停止の失敗は、応答の失敗�
     await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toHaveText('停止できませんでした。もう一度お試しください。');
     await flushAnnounce(win, 'MARK-A173C');
     expect(await sentencesOf(win)).toContain('もう一度お試しください');
+  } finally { await closeApp(running); }
+});
+
+// 応答の失敗（停止の応答を失敗で返す）を届け、待ちを挟まずに（タイマーを進めない微小な待ちだけで）失敗の行が出たのを見てから、続けて状態の通知を届ける。
+// 実時間に頼らず「読み上げの待ち行列に残っている間に、応答と状態の通知が続けて届く」状況を作る。戻り値は、状態の通知の直前に出ていた失敗の行の数。
+const failThenNotify = (win, ids, notices) => win.evaluate(async ({ ids, notices }) => {
+  for (const id of ids) window.__fake.calls.reject[`resident-agents:stop:${id}`](new Error('stop failed'));
+  const rows = () => [...document.querySelectorAll('#fake-sidebar-root .resident-card-failure')].filter(node => !node.hidden).length;
+  for (let i = 0; i < 200 && rows() < ids.length; i++) await Promise.resolve();
+  const shown = rows();
+  for (const notice of notices) window.__fake.mount.applyChanged(notice);
+  return shown;
+}, { ids, notices });
+
+// @title 2体の停止の失敗が同じ読み上げ待ちに重なっても、片方の取り下げでもう片方の読み上げは消えない
+// @check 常駐2体の最初の停止が、応答の失敗（自動でやり直します）で同時に読み上げ待ちになり、片方だけ停止の失敗の状態（異常・stop-failed）が届くと、その常駐の失敗の行は消えるが、もう片方の行と「自動でやり直します」の読み上げは残り、1回だけ読む。
+test('2体の停止の失敗の文が同じ読み上げ待ちに重なっても、片方の取り下げでもう片方の読み上げは消えず、同じ文は1回だけ読む', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const f1 = { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true };
+    const f2 = { id: 'f2', status: 'running', termId: 't8', restoring: false, liveConfirmed: true };
+    await mountFakeSidebar(win, { state: f1, pane: { displayStatus: 'idle', backgroundWorkRunning: false }, agents: [{ id: 'f1', name: 'Fake', role: '' }, { id: 'f2', name: 'Other', role: '' }] });
+    await win.evaluate(states => { window.__fake.calls.states = states; window.__fake.calls.paneReady = true; for (const state of states) window.__fake.mount.applyChanged(state); }, [f1, f2]);
+    await fakeToggle(win).nth(0).click();
+    await fakeToggle(win).nth(1).click();
+    await expect.poll(() => win.evaluate(() => ['f1', 'f2'].every(id => `resident-agents:stop:${id}` in window.__fake.calls.reject))).toBe(true);
+    await apply(win, { status: 'running', stopped: true, termId: 't9' });
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f2', status: 'running', stopped: true, termId: 't8' }));
+    // 2体とも応答の失敗が先に届き（同じ文が1件にまとまる）、そのあとで f1 だけ停止の失敗の状態が届く。
+    const shown = await failThenNotify(win, ['f1', 'f2'], [{ id: 'f1', status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: STOP_FAILED_TEXT }]);
+    expect(shown).toBe(2);
+    await flushAnnounce(win, 'MARK-A176');
+    const failures = win.locator('#fake-sidebar-root .resident-card-failure');
+    await expect(failures.nth(0)).toBeHidden(); // f1: 状態の理由の文だけで案内する
+    await expect(failures.nth(1)).toHaveText('停止できませんでした。自動でやり直します。'); // f2: 応答の失敗の文のまま
+    const retrying = (await sentencesOf(win)).filter(text => text === '自動でやり直します');
+    expect(retrying).toHaveLength(1); // f2 の分は読み上げられ、同じ文を続けて2回は読まない
   } finally { await closeApp(running); }
 });
 

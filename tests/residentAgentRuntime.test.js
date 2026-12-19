@@ -348,6 +348,25 @@ test('U2/A16: 保持役なしでアプリを起動し直すと失敗回数を戻
   assert.equal(next.stops[0].termId, '1');
 });
 
+// A179: 保持役を使わない起動では、アプリの終了でペインも終わる（保持役のペインのように裏で動き続けない）。次の起動では、停止していない常駐が、記録の会話 ID で会話の続きから起動し直す。
+test('A179: 保持役なしでアプリを終了して起動し直すと、停止していない常駐は記録の会話 ID を使って続きから起動し直し、停止中のものは起動しない', async () => {
+  const f = fixture();
+  await f.runtime.reconcile({ agents: [agent(), agent('two')], error: '' });
+  assert.equal(f.runtime.rememberConversation('one', f.runtime.states()[0].token ?? f.launches[0].token, OTHER_UUID), true);
+  await f.runtime.stop('two');
+  await f.runtime.close(); // 定義が残る常駐は、ランタイムの終了では止めない（ペインを終わらせるのはアプリの終了処理）
+  assert.equal(f.stored.get('one').conversationId, OTHER_UUID);
+  assert.equal(f.stored.get('one').stopped, false);
+  // 次の起動: 保持役が無く、前回のペインはどこにも残っていない（restore が何も見つけない）。
+  const next = fixture({ files: f.options.files, restore: async () => null });
+  await next.runtime.reconcile({ agents: [agent(), agent('two')], error: '' });
+  assert.deepEqual(next.launches.map(launch => launch.agent.id), ['one']); // 停止していない常駐だけを起動する
+  assert.equal(next.launches[0].conversationId, OTHER_UUID); // 記録の会話 ID を渡す（会話の続き）
+  assert.equal(next.launches[0].termId, null); // 前回のペイン番号は引き継がず、新しいペインを作る
+  assert.equal(next.runtime.states().find(state => state.id === 'one').status, 'running');
+  assert.equal(next.runtime.states().find(state => state.id === 'two').status, 'stopped');
+});
+
 // レビュー4回目: 操作と復旧の入口ごとに、同じ状態の組を検証する。
 test('A15: 稼働中の再開の連打は応答や書きかけに触れない', async () => {
   const f = fixture(); await f.runtime.reconcile({ agents: [agent()] });

@@ -2272,7 +2272,8 @@ button.sidebar-section-header:hover {
   color: #f85149;
   font-size: 11px;
   line-height: 1.4;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: auto-phrase;
 }
 .resident-card-failure[hidden] {
   display: none;
@@ -2356,7 +2357,9 @@ button.sidebar-section-header:hover {
 .resident-handoff-text,
 .resident-handoff-error {
   margin: 0;
-  overflow-wrap: anywhere;
+  /* 日本語を語句の途中で折り返さない（auto-phrase は文節単位で改行する。長い URL などはあふれる前に折る）。 */
+  overflow-wrap: break-word;
+  word-break: auto-phrase;
 }
 .resident-handoff-title {
   font-weight: 700;
@@ -2394,6 +2397,9 @@ button.sidebar-section-header:hover {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.resident-handoff-queue-label[data-state="unknown"] {
+  color: #f85149;
 }
 .resident-handoff-queue-label {
   flex: 0 0 auto;

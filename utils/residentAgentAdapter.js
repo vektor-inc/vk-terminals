@@ -76,11 +76,19 @@ function handOffPanes(getPty, termIds, onEach = () => {}) {
   }
   return running;
 }
-// 起動票へ書く・起動票から読む statusline のファイルの場所。アプリのデータフォルダの下の context.json だけを認める。
+// 起動票へ書く・起動票から読む statusline のファイルの場所。アプリのデータフォルダの実体の下にある、context.json だけを認める。
+// 文字列の包含だけでなく、置き場のフォルダの実体（リンクをたどった先）がデータフォルダの実体の下にあり、本人所有であることまで確かめる。
 function safeContextFile(dataDirectory, value) {
   if (typeof value !== 'string' || !path.isAbsolute(value) || /[\x00-\x1f\x7f]/.test(value) || path.basename(value) !== 'context.json') return null;
-  const root = path.resolve(dataDirectory) + path.sep;
-  return path.resolve(value).startsWith(root) ? path.resolve(value) : null;
+  const resolved = path.resolve(value);
+  if (!resolved.startsWith(path.resolve(dataDirectory) + path.sep)) return null;
+  try {
+    const directory = path.dirname(resolved);
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid && stat.uid !== process.getuid())) return null;
+    if (!fs.realpathSync(directory).startsWith(fs.realpathSync(dataDirectory) + path.sep)) return null;
+  } catch (_) { return null; }
+  return resolved;
 }
 function removeQuietly(...files) {
   for (const file of files) {
@@ -140,7 +148,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     return { token: record.ownerToken, termId: record.termId, engine: config.engine, definitionHash: config.definitionHash,
       conversationId: config.engine === 'claude' ? config.conversationId || record.conversationId || conversationId : conversationId, cwd: config.cwd || getPty(record.termId)?.cwd };
   }
-  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null }) {
+  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, beforeTerminate }) {
     const existingCwd = getPty(existingTermId)?.cwd;
     let cwd = existingCwd || (conversationId && recordedCwd) || getStartupDir();
     try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
@@ -149,6 +157,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       const found = agent.engine === 'claude'
         ? (await locateClaudeConversation({ conversationId, cwd, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude') })).ok
         : await findCodexRollout([path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions')], conversationId);
+      // 元の会話へ戻す起動（引き継ぎの取りやめ）は、元の会話の記録が無いとき、黙って新しい会話にせず、失敗として伝える。
+      if (!found && requireConversation) throw residentError('conversation-missing', 'Original resident conversation could not be found');
       if (!found) {
         conversationId = null;
         if (!existingCwd) {
@@ -160,7 +170,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     }
     const instructionsFile = files.writeInstructions(agent.id, buildResidentInstructions(agent, agents));
     const file = launchFile(dataDirectory, agent.id, token);
-    const sessionId = agent.engine === 'claude' && !conversationId ? randomUUID() : null;
+    const sessionId = agent.engine === 'claude' && !conversationId ? (isValidConversationId(candidateSessionId) ? candidateSessionId : randomUUID()) : null;
     const config = { cwd, id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, handoffFile: typeof handoffFile === 'string' && handoffFile ? handoffFile : undefined, definitionChanged, definitionHash: require('./residentAgentRuntime').definitionHash(agent) };
     atomicWrite(file, JSON.stringify(config));
     // 候補の起動票（上で書いた file）は、採用した場合と、後続の片付けが参照している場合（持ち主が候補のトークンのまま残った場合）を除いて消す。
@@ -203,7 +213,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           if (p?.isTmuxPane) p.setResidentToken(token);
           owners.set(termId, { token, file, id: agent.id, contextFile });
           onPane(termId);
-        });
+        }, beforeTerminate);
         if (restarted === 'deferred') return { cancelled: true };
         if (!restarted) throw new Error('Resident launch cancelled');
         if (previousOwner) {
@@ -270,7 +280,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   }
   async function stop(record) {
     const owner = ownerOf(record);
-    await refreshCodexConversation(record, owner);
+    // 引き継ぎを取りやめて停止するときは、動いている新しい会話の ID を取り直さない（元の会話の ID を上書きしない）。通常の停止では取り直す。
+    if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner);
     await stopPane(record.termId);
     owners.delete(record.termId);
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。
@@ -334,7 +345,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     handoffReaders: {
       measure: async record => readers.measure(record, ownedContextFile(record)),
       readSummary: async ({ record, requestId }) => readers.readSummary(record, requestId),
-      firstResponseSeen: async ({ record }) => readers.firstResponseSeen(record),
+      completionSeen: async ({ record, requestId }) => readers.completionSeen(record, requestId),
     },
     async retainErrorPane(record, onPane = () => {}) {
       const pane = await createPane(record.cwd || getStartupDir());

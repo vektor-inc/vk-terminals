@@ -41,11 +41,17 @@ test('使用量: Claude Code は最後の返答の入力 + キャッシュ、Cod
   assert.equal(t.codexLastUsage(line({ type: 'event_msg', payload: { type: 'token_count', info: null } })), null);
 });
 
-test('新しい会話の最初の応答があるかを、両エンジンの記録で判定する', () => {
-  assert.equal(t.hasAssistantResponse('claude', claude('はい')), true);
-  assert.equal(t.hasAssistantResponse('claude', line({ type: 'user', message: {} })), false);
-  assert.equal(t.hasAssistantResponse('codex', codex('はい')), true);
-  assert.equal(t.hasAssistantResponse('codex', ''), false);
+test('完了印は、返答の文章にあるときだけ確かめる（ツール呼び出し・思考だけの記録・利用者の発言・別の印では確定しない）', () => {
+  const mark = '（引き継ぎ済み 1a2b3c4d）';
+  assert.equal(t.containsAck('claude', claude(`読みました\n${mark}`), mark), true);
+  assert.equal(t.containsAck('codex', codex(`読みました\n${mark}`), mark), true);
+  assert.equal(t.containsAck('claude', claude('要点を読み込みます'), mark), false, '読み取り前の途中経過');
+  assert.equal(t.containsAck('claude', claude('要点を読めませんでした'), mark), false, '読み取れなかった旨');
+  assert.equal(t.containsAck('claude', line({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: mark } }] } }), mark), false, 'ツール呼び出しだけ');
+  assert.equal(t.containsAck('claude', line({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: mark }] } }), mark), false, '思考だけ');
+  assert.equal(t.containsAck('claude', line({ type: 'user', message: { content: [{ type: 'text', text: mark }] } }), mark), false, '利用者の発言・ツールの結果');
+  assert.equal(t.containsAck('claude', claude('（引き継ぎ済み 00000000）'), mark), false, '別の依頼の印');
+  assert.equal(t.containsAck('claude', '', mark), false);
 });
 
 test('記録のファイルは、末尾だけを・通常ファイルだけを読み、リンクは辿らない', () => {

@@ -202,3 +202,90 @@ test('新しい会話が応答しないときは元の会話へ戻り、預け�
     await expect.poll(async () => (await states(win))[0].pendingTexts.length).toBe(0);
   } finally { if (running) await closeApp(running); }
 });
+
+// アプリの終了をまたぐ段階 2/2 の復旧。保持役（tmux）にペインを残したまま終了し、同じホームで起動し直す。
+async function withRestart(env, body) {
+  const { execFileSync } = require('node:child_process');
+  const { _electron } = require('@playwright/test');
+  const holderDir = fs.realpathSync(fs.mkdtempSync('/tmp/vh-'));
+  const entry = path.resolve(__dirname, '../fixtures/embeddedHolderLauncher.js');
+  let running;
+  const relaunch = async (downMs = 0) => {
+    await running.app.close(); running.closed = true;
+    if (downMs) await new Promise(resolve => setTimeout(resolve, downMs)); // アプリが止まっている間に、保持役の中の CLI が進む
+    running.app = await _electron.launch({ args: [entry], cwd: path.resolve(__dirname, '../..'), env: {
+      ...process.env, HOME: running.tmpHome, USERPROFILE: running.tmpHome, SHELL: '/bin/zsh', VK_TERMINALS_E2E: '1', ...env,
+      VK_TERMINALS_API_PORT: String(await getFreePort()), VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1',
+      VK_TERMINALS_HOLDER_RUN_DIR: holderDir, PATH: path.join(running.tmpHome, 'bin') + path.delimiter + process.env.PATH,
+    } });
+    running.closed = false;
+    running.win = await running.app.firstWindow();
+    await running.win.waitForSelector('#sidebar', { state: 'attached' });
+    return running.win;
+  };
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-handoff-restart-', entry, launchAi: true,
+      env: { SHELL: '/bin/zsh', VK_TERMINALS_HOLDER_RUN_DIR: holderDir, ...env },
+      config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome, confirmClose: 'never' }), seedHome: home => seedHandoffResident(home, definition) });
+    await expect.poll(() => launches(running.tmpHome).length, { timeout: 30000 }).toBe(1);
+    await expect.poll(async () => (await states(running.win))[0]?.conversationId, { timeout: 15000 }).toBe(launches(running.tmpHome)[0].id);
+    await body({ running, relaunch, recordFile: () => { const dir = path.join(running.tmpHome, '.vk-terminals', 'resident-agents'); return JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir).find(name => /^[a-f0-9]{64}\.json$/.test(name))), 'utf8')); } });
+  } finally {
+    if (running) await closeApp(running);
+    try { execFileSync('tmux', ['-S', path.join(holderDir, 'tmux.sock'), 'kill-server'], { stdio: 'ignore' }); } catch { /* 保持役が既に終了 */ }
+    fs.rmSync(holderDir, { recursive: true, force: true });
+  }
+}
+
+// @title 常駐エージェントの会話の引き継ぎ（段階 2/2 の最中にアプリが終了・応答なし）
+// @check 新しい会話が応答する前にアプリを終了して起動し直すと、残っていた新しい会話を使わず、元の会話を同じ会話 ID で開き直し、取りやめの記録を残さない。
+test('段階 2/2 の最中にアプリを終了し、新しい会話の応答が無いまま起動し直すと元の会話へ戻る', async () => {
+  await withRestart({ HANDOFF_FIRST_DELAY_MS: '600000' }, async ({ running, relaunch, recordFile }) => {
+    const originalId = (await states(running.win))[0].conversationId;
+    await makeLong(running);
+    await expect.poll(async () => (await states(running.win))[0].handoff?.phase, { timeout: 60000 }).toBe('switching');
+    await expect.poll(() => launches(running.tmpHome).length, { timeout: 30000 }).toBe(2);
+    await expect.poll(() => recordFile().handoff?.candidateToken, { timeout: 10000 }).toBeTruthy(); // 旧 CLI の終了前に保存している
+    expect(recordFile().conversationId).toBe(originalId);
+    const win = await relaunch();
+    await expect.poll(async () => { const [state] = (await states(win)); return [state?.conversationId, state?.handoff, state?.handoffNotice]; }, { timeout: 90000 }).toEqual([originalId, null, 'failed']);
+    await expect.poll(() => launches(running.tmpHome).length, { timeout: 30000 }).toBe(3); // 元の会話の開き直し
+    const reopened = launches(running.tmpHome).at(-1);
+    expect(reopened.id).toBe(originalId);
+    expect(reopened.args).toContain('--resume');
+    expect(reopened.first).toBeNull();
+  });
+});
+
+// @title 常駐エージェントの会話の引き継ぎ（段階 2/2 の最中にアプリが終了・応答あり）
+// @check アプリの終了中に新しい会話が要点を読んで完了印つきで応答していれば、起動し直したときに新しい会話で確定し、元の会話を開き直さない。
+test('段階 2/2 の最中にアプリを終了し、終了中に新しい会話が応答していれば、新しい会話で確定する', async () => {
+  await withRestart({ HANDOFF_FIRST_DELAY_MS: '9000' }, async ({ running, relaunch, recordFile }) => {
+    await makeLong(running);
+    await expect.poll(async () => (await states(running.win))[0].handoff?.phase, { timeout: 60000 }).toBe('switching');
+    await expect.poll(() => launches(running.tmpHome).length, { timeout: 30000 }).toBe(2);
+    const candidate = launches(running.tmpHome)[1];
+    await expect.poll(() => recordFile().handoff?.candidateId, { timeout: 10000 }).toBe(candidate.id);
+    const win = await relaunch(12000); // 新しい会話の応答（9 秒後）が、アプリの停止中に書かれる
+    await expect.poll(async () => { const [state] = (await states(win)); return [state?.conversationId, state?.handoff, state?.handoffNotice]; }, { timeout: 90000 }).toEqual([candidate.id, null, 'done']);
+    expect(launches(running.tmpHome)).toHaveLength(2);
+  });
+});
+
+// @title 常駐エージェントの会話の引き継ぎ（完了印が無い応答）
+// @check 新しい会話が要点を読まずに応答しても（完了印が無い）、確定せず、一定時間のあとに元の会話へ戻る。
+test('完了印が無い応答では確定しない', async () => {
+  let running;
+  try {
+    running = await start({ HANDOFF_NO_ACK: '1' });
+    const { win, tmpHome } = running;
+    const originalId = (await states(win))[0].conversationId;
+    await makeLong(running);
+    await expect.poll(() => launches(tmpHome).length, { timeout: 60000 }).toBe(2);
+    await win.waitForTimeout(6000);
+    const [state] = await states(win);
+    expect(state.handoff?.phase).toBe('switching');
+    expect(state.conversationId).toBe(originalId);
+    expect(state.handoffNotice).not.toBe('done');
+  } finally { if (running) await closeApp(running); }
+});

@@ -18,6 +18,10 @@ function readStatuslinePercent(file, conversationId) {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return null;
   let fd;
   try {
+    // 置き場のフォルダが、リンクではなく、本人だけが書けるものであることを確かめてから開く。
+    const directory = path.dirname(file);
+    const directoryStat = fs.lstatSync(directory);
+    if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || (directoryStat.mode & 0o022) || (process.getuid && directoryStat.uid !== process.getuid())) return null;
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.size > STATUSLINE_MAX_BYTES || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid())) return null;
@@ -54,10 +58,14 @@ function createHandoffReaders({ claudeConfigDir = () => process.env.CLAUDE_CONFI
       if (text === null) return { ok: false, reason: 'unreadable' };
       return transcript.extractSummary(transcript.assistantTexts(record.engine, text), requestId);
     },
-    /** 新しい会話の最初の応答が会話の記録に残ったか。会話 ID が未定・記録が無いときは null。 */
-    firstResponseSeen(record) {
+    /**
+     * 新しい会話（record.conversationId）の返答に、この依頼の完了印があるか。会話 ID が未定・記録が無いときは null。
+     * 記録は候補の会話のものだけを読む（元の会話の記録は、会話 ID が違うため読まない）。
+     */
+    completionSeen(record, requestId) {
+      if (!record.conversationId) return null;
       const text = tail(record, transcript.TAIL_BYTES);
-      return text === null ? null : transcript.hasAssistantResponse(record.engine, text);
+      return text === null ? null : transcript.containsAck(record.engine, text, policy.ackMark(requestId));
     },
   };
 }

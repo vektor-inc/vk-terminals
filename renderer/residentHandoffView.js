@@ -19,7 +19,8 @@
     failedText: '元の会話はそのまま使えます。しばらくしてから、自動でやり直します。',
     failedStopped: '元の会話はそのまま使えます。自動のやり直しは止めています。',
     haltedTitle: '引き継いだ直後から、会話の量が基準を超えています。',
-    haltedText: '常に読み込む知識が大きいときに起こります。自動の引き継ぎは止めました。設定のタイミングを上げるか、知識を見直してください。',
+    haltedText: '常に読み込む知識が大きいときに起こります。自動の引き継ぎは止めました。「設定」タブの「常駐エージェント」で引き継ぐタイミングを上げるか、カードの「編集」で知識を見直してください。',
+    openSettings: '設定を開く',
     retry: '今すぐやり直す',
     dismiss: '閉じる',
     composeLabelSwitching: '引き継ぎが済んだら届ける文',
@@ -28,6 +29,7 @@
     composeSendSwitching: '済んだら送る',
     composeSendAfter: '送る',
     queueLabel: '送信待ち',
+    queueUnknownLabel: '届いたか確認できません',
     remove: '取り消す',
     subtitleHandoff: '要点を新しい会話へ引き継いでいます…',
     cardFailed: '会話を引き継げませんでした。元の会話はそのまま使えます。',
@@ -38,6 +40,13 @@
       invalid: '空の文・長すぎる文・使えない文字を含む文は預かれません。',
       'not-switching': '引き継ぎはもう終わっています。「送る」で送ってください。',
       failed: '文を預けられませんでした。もう一度お試しください。',
+      unavailable: '常駐エージェントが使える状態になってから、もう一度送ってください。文は欄に残しています。',
+      handoff: '引き継ぎの最中です。「済んだら送る」で預けてください。文は欄に残しています。',
+      'busy-sending': '前の文を送っている最中です。終わってからもう一度送ってください。',
+      'input-not-empty': '会話の入力欄に書きかけの文字があります。消すか送ってから、もう一度送ってください。文は欄に残しています。',
+      waiting: '会話が確認を待っています。確認を済ませてから、もう一度送ってください。文は欄に残しています。',
+      'not-sent': '送れませんでした。文は欄に残しています。もう一度送ってください。',
+      unconfirmed: '届いたか確認できませんでした。会話を見て、届いていなければもう一度送ってください。文は欄に残しています。',
     }),
   });
 
@@ -59,8 +68,9 @@
     const phase = ['summarizing', 'switching'].includes(state.handoff?.phase) ? state.handoff.phase : null;
     const notice = ['done', 'cancelled', 'failed', 'halted'].includes(state.handoffNotice) ? state.handoffNotice : null;
     const pending = Array.isArray(state.pendingTexts) ? state.pendingTexts.filter(item => item && typeof item.id === 'string' && typeof item.text === 'string') : [];
-    if (!phase && !notice && !pending.length) return null;
-    return { phase, notice, autoStopped: state.handoffAutoStopped === true, pending, noticeAt: Number.isFinite(state.handoffNoticeAt) ? state.handoffNoticeAt : null };
+    const held = state.hasHeldInput === true;
+    if (!phase && !notice && !pending.length && !held) return null;
+    return { phase, notice, autoStopped: state.handoffAutoStopped === true, pending, held, noticeAt: Number.isFinite(state.handoffNoticeAt) ? state.handoffNoticeAt : null };
   }
 
   /** 引き継ぎ中か（見出し・カードの青い「引き継ぎ中」を出すか）。 */
@@ -83,7 +93,7 @@
 
   /**
    * ペイン上部の帯（案内だけ）の中身を決める。出すものが無ければ null。預かった文・書く欄は下部の欄（dockModel）が持つ。
-   * @returns {{kind: string, title: string, text: string, retry: boolean, dismiss: boolean}|null}
+   * @returns {{kind: string, title: string, text: string, retry: boolean, dismiss: boolean, settings?: boolean}|null}
    */
   function bandModel(state) {
     const value = info(state);
@@ -94,7 +104,7 @@
     if (notice === 'done') return { kind: 'done', title: doneTitle(value.noticeAt), text: TEXT.doneText, retry: false, dismiss: true };
     if (notice === 'cancelled') return { kind: 'cancelled', title: TEXT.cancelledTitle, text: '', retry: false, dismiss: true };
     if (notice === 'failed') return { kind: 'failed', title: TEXT.failedTitle, text: value.autoStopped ? TEXT.failedStopped : TEXT.failedText, retry: true, dismiss: true };
-    if (notice === 'halted') return { kind: 'halted', title: TEXT.haltedTitle, text: TEXT.haltedText, retry: false, dismiss: true };
+    if (notice === 'halted') return { kind: 'halted', title: TEXT.haltedTitle, text: TEXT.haltedText, retry: false, dismiss: true, settings: true };
     return null;
   }
 
@@ -142,7 +152,7 @@
   /**
    * 案内の帯（ペイン上部）と、書く欄・送信待ち（ペイン下部）を作る。update(state) で中身を書き換える（作り直さないため、書きかけの文は残る）。
    * @param {Document} document
-   * @param {{agentId: string, getDraft: () => string, setDraft: (text: string) => void, onRetry: () => void, onDismiss: () => void,
+   * @param {{agentId: string, onOpenSettings?: () => void, getDraft: () => string, setDraft: (text: string) => void, onRetry: () => void, onDismiss: () => void,
    *   onAdd: (text: string) => Promise<{ok: boolean, reason?: string}>, onSendNow: (text: string) => Promise<{ok: boolean, reason?: string}>,
    *   onRemove: (itemId: string) => void}} handlers
    */
@@ -159,10 +169,13 @@
     retry.type = 'button';
     const dismiss = element(document, 'button', 'resident-handoff-button', TEXT.dismiss);
     dismiss.type = 'button';
-    actions.append(retry, dismiss);
+    const settings = element(document, 'button', 'resident-handoff-button', TEXT.openSettings);
+    settings.type = 'button';
+    actions.append(retry, settings, dismiss);
     band.append(body, actions);
     retry.addEventListener('click', () => handlers.onRetry());
     dismiss.addEventListener('click', () => handlers.onDismiss());
+    settings.addEventListener('click', () => { if (handlers.onOpenSettings) handlers.onOpenSettings(); });
 
     const dock = element(document, 'section', 'resident-handoff-dock');
     dock.setAttribute('role', 'group');
@@ -190,6 +203,7 @@
 
     let lastState = null;
     let lastKey = '';
+    let sending = false; // 送信・預け中。同じ操作の再入を拒否し、返事までに足された文字を消さない。
     let queueKey = '';
     let phase = null;
     function render() {
@@ -204,9 +218,10 @@
         text.hidden = !model.text;
         retry.hidden = !model.retry;
         dismiss.hidden = !model.dismiss;
-        actions.hidden = !model.retry && !model.dismiss;
+        settings.hidden = !model.settings || !handlers.onOpenSettings;
+        actions.hidden = !model.retry && !model.dismiss && settings.hidden;
       }
-      const dockInfo = dockModel(lastState, textarea.value.trim() !== '');
+      const dockInfo = dockModel(lastState, textarea.value.trim() !== '' || sending);
       dock.hidden = !dockInfo;
       if (!dockInfo) { error.hidden = true; return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
@@ -216,7 +231,10 @@
         queueKey = nextKey;
         queue.replaceChildren(...dockInfo.pending.map(item => {
           const li = element(document, 'li', 'resident-handoff-queue-item');
-          li.append(element(document, 'span', 'resident-handoff-queue-label', TEXT.queueLabel), element(document, 'span', 'resident-handoff-queue-text', item.text));
+          const unknown = item.state === 'unknown';
+          const stateLabel = element(document, 'span', 'resident-handoff-queue-label', unknown ? TEXT.queueUnknownLabel : TEXT.queueLabel);
+          if (unknown) stateLabel.dataset.state = 'unknown';
+          li.append(stateLabel, element(document, 'span', 'resident-handoff-queue-text', item.text));
           const remove = element(document, 'button', 'resident-handoff-button', TEXT.remove);
           remove.type = 'button';
           remove.setAttribute('aria-label', `送信待ちの文を取り消す: ${item.text.slice(0, 30)}`);
@@ -243,16 +261,30 @@
     }
     textarea.addEventListener('input', () => { handlers.setDraft(textarea.value); render(); });
     send.addEventListener('click', async () => {
+      if (sending) return; // 返事を待つ間の連打は受け付けない。
       const value = textarea.value;
       if (!value.trim()) { error.textContent = TEXT.errors.invalid; error.hidden = false; return; }
+      sending = true;
       send.setAttribute('aria-disabled', 'true');
       const switching = dock.dataset.switching === 'true';
       let result;
       try { result = await (switching ? handlers.onAdd(value) : handlers.onSendNow(value)); } catch (_) { result = { ok: false, reason: 'failed' }; }
+      sending = false;
       send.removeAttribute('aria-disabled');
-      if (result?.ok) { textarea.value = ''; handlers.setDraft(''); error.hidden = true; render(); if (switching && typeof textarea.focus === 'function') textarea.focus(); return; }
+      if (result?.ok) {
+        // 受理された文だけを消す。返事を待つ間に足した文字・書き換えた文は残す。
+        const current = textarea.value;
+        if (current === value) textarea.value = '';
+        else if (current.startsWith(value)) textarea.value = current.slice(value.length).replace(/^\n+/, '');
+        handlers.setDraft(textarea.value);
+        error.hidden = true;
+        render();
+        if (switching && typeof textarea.focus === 'function') textarea.focus();
+        return;
+      }
       error.textContent = TEXT.errors[result?.reason] || TEXT.errors.failed;
       error.hidden = false;
+      render();
     });
     /** 端末へ届いて止められた入力を、書く欄へ足す。 */
     function appendInput(data) {
@@ -262,7 +294,7 @@
       handlers.setDraft(next);
       render();
     }
-    return { element: band, dock, update, appendInput, textarea, send, queue, error, retry, dismiss, hasDraft: () => textarea.value.trim() !== '' };
+    return { element: band, dock, update, appendInput, textarea, send, queue, error, retry, dismiss, settings, hasDraft: () => textarea.value.trim() !== '' };
   }
 
   return { TEXT, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, createBand };

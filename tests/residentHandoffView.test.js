@@ -153,3 +153,61 @@ test('預けられなかったときは、理由に合う案内を出して文�
   await band.send.click();
   assert.match(band.error.textContent, /預かれません/);
 });
+
+test('送る・預ける: 返事を待つ間の連打は受け付けず、受理された文だけを消し、後から足した文字と受理されなかった文は残す', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { band, calls } = makeBand({ onAdd: async text => { calls.add.push(text); await gate; return { ok: true }; } });
+  band.update(switching());
+  band.textarea.input('最初の文');
+  const first = band.send.click();
+  const second = band.send.click(); // 二重の送信
+  band.textarea.input('最初の文\n続きに足した文');
+  release();
+  await first; await second;
+  assert.deepEqual(calls.add, ['最初の文'], '同じ操作の再入は拒否する');
+  assert.equal(band.textarea.value, '続きに足した文', '受理された分だけ消し、足した文字は残す');
+  const rejected = makeBand({ onSendNow: async () => ({ ok: false, reason: 'unconfirmed' }) });
+  rejected.band.update(running({ handoffNotice: 'done' }));
+  rejected.band.textarea.input('届かなかった文');
+  await rejected.band.send.click();
+  assert.equal(rejected.band.textarea.value, '届かなかった文');
+  assert.match(rejected.band.error.textContent, /届いたか確認できませんでした/);
+  const changed = makeBand({ onAdd: async () => { return { ok: true }; } });
+  changed.band.update(switching());
+  changed.band.textarea.input('書いた文');
+  const pending = changed.band.send.click();
+  changed.band.textarea.input('全く別の文に書き換えた');
+  await pending;
+  assert.equal(changed.band.textarea.value, '全く別の文に書き換えた', '書き換えた文は消さない');
+});
+
+test('引き継ぎが止まった帯は、操作する場所を文に入れ、設定を開くボタンを付ける。失敗・完了の文は文節で折り返せる', () => {
+  const halted = View.bandModel(running({ handoffNotice: 'halted' }));
+  assert.match(halted.text, /「設定」タブの「常駐エージェント」/);
+  assert.match(halted.text, /カードの「編集」/);
+  assert.equal(halted.settings, true);
+  let opened = 0;
+  const { band } = makeBand({ onOpenSettings: () => { opened += 1; } });
+  band.update(running({ handoffNotice: 'halted' }));
+  assert.equal(band.settings.hidden, false);
+  band.settings.click();
+  assert.equal(opened, 1);
+  band.update(running({ handoffNotice: 'failed' }));
+  assert.equal(band.settings.hidden, true, '設定を開くのは止めた帯だけ');
+  const css = require('node:fs').readFileSync(require('node:path').join(__dirname, '../renderer/style.css'), 'utf8');
+  const block = selector => css.slice(css.indexOf(selector), css.indexOf('}', css.indexOf(selector)));
+  for (const selector of ['.resident-handoff-title,\n.resident-handoff-text,\n.resident-handoff-error {', '.resident-card-failure {']) {
+    assert.match(block(selector), /overflow-wrap: break-word/);
+    assert.match(block(selector), /word-break: auto-phrase/);
+    assert.doesNotMatch(block(selector), /overflow-wrap: anywhere/);
+  }
+});
+
+test('預かった入力があるときは、書く欄が無くても帯の対象になり、確認できない文には別の見出しを付ける', () => {
+  assert.equal(View.info(running({ hasHeldInput: true })).held, true);
+  assert.notEqual(View.dockModel(running({ pendingTexts: [{ id: 'a', text: 'x', state: 'unknown' }] }), false), null);
+  const { band } = makeBand();
+  band.update(running({ pendingTexts: [{ id: 'a', text: 'x', state: 'unknown' }] }));
+  assert.equal(band.queue.children[0].children[0].textContent, '届いたか確認できません');
+});

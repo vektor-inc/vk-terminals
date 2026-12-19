@@ -2248,8 +2248,12 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
   element.addEventListener('compositionstart', () => {
     try { term.scrollToBottom(); } catch (_e) {}
     if (terminals[paneId]) terminals[paneId].composing = true; // 引き継ぎ（#731）は変換中には始めず、段階 1/2 では取りやめる。
+    if (terminals[paneId]?.resident && terminals[paneId].termId) VKIpc.send('terminal:composition', terminals[paneId].termId, true); // 本体へも即座に知らせる（旧 CLI を終了する直前の照合に使う）。
   }, true);
-  element.addEventListener('compositionend', () => { if (terminals[paneId]) terminals[paneId].composing = false; }, true);
+  element.addEventListener('compositionend', () => {
+    if (terminals[paneId]) terminals[paneId].composing = false;
+    if (terminals[paneId]?.resident && terminals[paneId].termId) VKIpc.send('terminal:composition', terminals[paneId].termId, false);
+  }, true);
 
   // Input: terminal -> pty
   term.onData((data) => {
@@ -4905,15 +4909,10 @@ function ensureResidentHandoffBand(paneEl, t) {
     onRetry: () => VKIpc.invoke('resident-agents:handoff-retry', agentId),
     onDismiss: () => VKIpc.invoke('resident-agents:handoff-dismiss', agentId),
     onAdd: text => VKIpc.invoke('resident-agents:handoff-pending-add', agentId, text),
-    // 引き継ぎが済んだあとの「送る」。端末へ貼り付けて送信する（自動では送らず、利用者が押したときだけ）。
-    onSendNow: async text => {
-      const termId = terminals[paneEl.dataset.id]?.termId;
-      if (!termId) return { ok: false, reason: 'failed' };
-      VKIpc.send('terminal:input', termId, `\x1b[200~${text}\x1b[201~`);
-      await new Promise(resolve => setTimeout(resolve, 150));
-      VKIpc.send('terminal:input', termId, '\r');
-      return { ok: true };
-    },
+    // 引き継ぎが済んだあとの「送る」。本体が本文・入力欄の状態を確かめて送り、受理を確認できたときだけ ok が返る（利用者が押したときだけ送る）。
+    onSendNow: text => VKIpc.invoke('resident-agents:handoff-send-now', agentId, text),
+    // 停止の案内の「設定を開く」。既にある設定画面を、引き継ぐタイミングの項目へ合わせて開く。
+    onOpenSettings: () => openSettingsModal(null, 'residentHandoffThresholdPercent'),
     onRemove: itemId => VKIpc.invoke('resident-agents:handoff-pending-remove', agentId, itemId),
   });
   paneEl.insertBefore(band.element, container);
@@ -4935,6 +4934,8 @@ function refreshResidentHandoffView(paneId) {
 function updateResidentHandoffBand(paneEl, t) {
   const band = ensureResidentHandoffBand(paneEl, t);
   if (!band) return;
+  // 本体が預かっている入力（引き継ぎ・送信の間に端末へ打たれた文字）を、画面の有無によらず、帯があれば欄へ移す。
+  if (residentSidebar?.stateForTermId(t.termId)?.hasHeldInput === true) takeResidentHeldInput(paneEl, t.termId);
   const hadFocus = band.dock.contains(document.activeElement); // 書く欄とその横のボタン（押した直後はボタンにフォーカスがある）
   const terminalFocused = !!paneEl.querySelector('.term-container')?.contains(document.activeElement);
   band.update(residentSidebar?.stateForTermId(t.termId) || null, {
@@ -4943,10 +4944,20 @@ function updateResidentHandoffBand(paneEl, t) {
   });
 }
 // 段階 2/2 で端末へ届いて止められた入力は、そのペインの書く欄へ入れる。
-VKIpc.on('resident-agents:handoff-input-held', (termId, data) => {
+async function takeResidentHeldInput(paneEl, termId) {
+  const band = paneEl?.residentHandoffBand;
+  const agentId = residentSidebar?.agentIdForTermId(termId);
+  if (!band || !agentId) return;
+  let chunks = [];
+  try { chunks = await VKIpc.invoke('resident-agents:handoff-take-held', agentId); } catch (_) { return; }
+  for (const chunk of Array.isArray(chunks) ? chunks : []) band.appendInput(chunk);
+  // 端末にフォーカスがあるときは、文字が入った欄へ移す（打った文字がどこへ行ったか分かるように）。
+  if (chunks.length && paneEl.querySelector('.term-container')?.contains(document.activeElement)) band.textarea.focus();
+}
+VKIpc.on('resident-agents:handoff-input-held', termId => {
   const paneId = findResidentPaneIdByTermId(termId);
-  const band = paneId ? document.querySelector(`.pane[data-id="${paneId}"]`)?.residentHandoffBand : null;
-  if (band) band.appendInput(data);
+  const paneEl = paneId ? document.querySelector(`.pane[data-id="${paneId}"]`) : null;
+  if (paneEl) takeResidentHeldInput(paneEl, termId);
 });
 // 引き継ぎの判断に渡す「利用者に見えているか」。常駐ペインは表示中のとき、通常ペインは格納されていないとき。
 function isPaneVisibleForHandoff(t) {

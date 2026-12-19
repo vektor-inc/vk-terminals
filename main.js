@@ -3670,8 +3670,9 @@ ipcMain.on('terminal:input', (event, id, data) => {
     if (residentRuntime && containsUserTerminalInput(data)) {
       residentRuntime.handoff.noteUserInput(id, data);
       if (residentRuntime.handoff.isHolding(id)) {
-        // 捨てずに、ペインの下部の欄へ渡す（打った文字・貼り付け・ファイルのドロップが黙って消えないように）。
-        try { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:handoff-input-held', id, data); } catch (error) { console.warn('Resident held input:', error.message); }
+        // 捨てずに、定義にひも付けて預かり、ペインの下部の欄へ渡す（打った文字・貼り付け・ファイルのドロップが黙って消えないように）。画面が無くても残る。
+        residentRuntime.handoff.holdInput(id, data);
+        try { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:handoff-input-held', id); } catch (error) { console.warn('Resident held input:', error.message); }
         return;
       }
     }
@@ -3867,15 +3868,25 @@ function createResidentHandoffDeps() {
     ...residentAdapter.handoffReaders,
     saveSummary: (id, requestId, text) => handoffFiles.saveSummary(id, requestId, text),
     removeSummaries: (id, keep) => handoffFiles.removeSummaries(id, keep),
-    requestSummary: ({ record, text, snapshot }) => deliverPaneText(record.termId, text, snapshot),
-    deliverPending: ({ record, item, snapshot }) => deliverPaneText(record.termId, item.text, snapshot),
+    sweepOrphans: ids => handoffFiles.sweepOrphans(ids),
+    requestSummary: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
+    deliverText: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
+    // 変換（IME）の開始・終了。画面の取得より後に始まった変換も、旧 CLI を終了する直前に照合できるよう、開始の回数も数える。
+    humanInput: {
+      mark: id => imeStarts.get(String(id)) || 0,
+      changedSince: (id, mark) => (imeStarts.get(String(id)) || 0) !== mark || imeComposing.has(String(id)),
+    },
     pending: {
       list: id => handoffFiles.listPending(id),
       add: (id, text) => handoffFiles.addPending(id, text),
       remove: (id, itemId) => handoffFiles.removePending(id, itemId),
+      setState: (id, itemId, state) => handoffFiles.setPendingState(id, itemId, state),
     },
   };
 }
+// 常駐エージェントの引き継ぎ（#731）が見る、端末の変換（IME）の状態。画面から専用の通知で受け取る。
+const imeStarts = new Map();
+const imeComposing = new Set();
 function startResidents() {
   if (process.platform === 'win32' || SETUP_SHELL || residentRuntime) return;
   if (globalPlainMode) { reconcileResidents({ cleanup: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。
@@ -3886,7 +3897,7 @@ function startResidents() {
     createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
-    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => {
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate) => {
       let previous;
       while ((previous = restartAgentOperations.get(termId))) await previous;
       if (!isCurrent()) return false;
@@ -3907,6 +3918,8 @@ function startResidents() {
             beforeStop: () => {
               if (!isCurrent()) { guarded = false; return false; }
               if (!canRestart()) { guarded = 'deferred'; return false; }
+              // 引き継ぎ: 候補の状態を保存できたときだけ終了する（保存に失敗したら、旧 CLI は終了しない）。
+              if (beforeTerminate && beforeTerminate() !== true) { guarded = 'deferred'; return false; }
               conditionalTerminalInput.markChanged(termId);
               return true;
             },
@@ -3995,6 +4008,23 @@ ipcMain.handle('resident-agents:handoff-pending-remove', (event, id, itemId) => 
   assertResidentDefinitionSender(event);
   if (!residentRuntime || typeof id !== 'string' || typeof itemId !== 'string') return false;
   try { residentRuntime.handoff.removePending(id, itemId); return true; } catch (error) { console.warn('Resident pending:', error.message); return false; }
+});
+ipcMain.handle('resident-agents:handoff-take-held', (event, id) => {
+  assertResidentDefinitionSender(event);
+  if (!residentRuntime || typeof id !== 'string') return [];
+  try { return residentRuntime.handoff.takeHeld(id); } catch (error) { console.warn('Resident held input:', error.message); return []; }
+});
+// 引き継ぎが済んだあとの「送る」。本体が入力欄の状態と本文を確かめ、貼り付けと Enter の受理を確認できたときだけ ok を返す。
+ipcMain.handle('resident-agents:handoff-send-now', async (event, id, text) => {
+  assertResidentDefinitionSender(event);
+  if (!residentRuntime || typeof id !== 'string' || typeof text !== 'string') return { ok: false, reason: 'unavailable' };
+  try { return await residentRuntime.handoff.sendNow(id, text); } catch (error) { console.warn('Resident send:', error.message); return { ok: false, reason: 'unconfirmed' }; }
+});
+// 端末の変換（IME）の開始・終了の通知。
+ipcMain.on('terminal:composition', (event, id, composing) => {
+  if (typeof id !== 'string' || !ptys.has(id)) return;
+  if (composing === true) { imeStarts.set(id, (imeStarts.get(id) || 0) + 1); imeComposing.add(id); } else imeComposing.delete(id);
+  residentRuntime?.handoff.noteComposition(id, composing === true);
 });
 ipcMain.handle('resident-agents:handoff-retry', (event, id) => {
   assertResidentDefinitionSender(event);
@@ -4936,8 +4966,8 @@ function startHttpApi() {
             const bodyPart = input.slice(0, input.length - trailingNewline[0].length);
             p.write(bodyPart);
             setTimeout(() => {
-              // 待機中にターミナルが閉じられている可能性があるので存在を再確認する
-              if (ptys.get(String(termId)) === p) {
+              // 待機中にターミナルが閉じられている可能性があるので存在を再確認する。常駐エージェントが引き継ぎを始めていたら、Enter は送らない。
+              if (ptys.get(String(termId)) === p && !residentRuntime?.handoff.isHolding(String(termId))) {
                 p.write(trailingNewline[0]);
               }
             }, SEND_ENTER_SPLIT_DELAY_MS);

@@ -7,11 +7,17 @@ const { randomUUID } = require('node:crypto');
 const { agentKey, atomicWrite, privateDirectory } = require('./residentAgentFiles');
 const { isValidConversationId } = require('../renderer/claudeModel');
 const { MAX_SUMMARY_BYTES } = require('./residentHandoffTranscript');
+const { summaryFooter } = require('./residentHandoffPolicy');
+const { normalizeDeliveryText } = require('./paneSend');
 
 const MAX_PENDING_TEXT_CHARS = 4000;
 const MAX_PENDING_ITEMS = 10;
-const MAX_PENDING_FILE_BYTES = 64 * 1024;
-const FORBIDDEN_TEXT = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u206f\ufeff]/;
+// 預かる文の保存の上限。4,000 文字が 1 文字 4 バイト（UTF-8 の補助平面）でも 10 件が収まる大きさにし、書き込みの前の確認と読み込みの上限を同じ値にする。
+// 1 件の最大 = 4,000 × 4 バイト + 項目の枠（id・時刻・状態）≒ 16.2 KB。10 件で約 162 KB なので、192 KiB を上限にする。
+const MAX_PENDING_FILE_BYTES = 192 * 1024;
+const PENDING_STATES = Object.freeze(['queued', 'sending', 'unknown']);
+// 要点のファイルは、要点の本文の上限に、完了印の案内の行を足した大きさまで読む。
+const SUMMARY_FILE_EXTRA_BYTES = 2048;
 
 function readSmallPrivateFile(file, maxBytes) {
   let fd;
@@ -48,13 +54,18 @@ function createHandoffFiles(dataDirectory) {
       throw error;
     }
     if (!value || value.version !== 1 || !Array.isArray(value.items)) throw new Error('invalid pending file');
-    return value.items.filter(item => item && isValidConversationId(item.id) && typeof item.text === 'string' && Number.isFinite(item.at)).slice(0, MAX_PENDING_ITEMS)
-      .map(item => ({ id: item.id, text: item.text, at: item.at }));
+    // 読み込みでも、登録のときと同じ本文の検査を通す（ファイルを書き換えられても、制御文字を含む文は届けない）。
+    return value.items.filter(item => item && isValidConversationId(item.id) && typeof item.text === 'string' && Number.isFinite(item.at) && normalizeDeliveryText(item.text, MAX_PENDING_TEXT_CHARS).ok)
+      .slice(0, MAX_PENDING_ITEMS)
+      .map(item => ({ id: item.id, text: normalizeDeliveryText(item.text, MAX_PENDING_TEXT_CHARS).text, at: item.at, state: PENDING_STATES.includes(item.state) ? item.state : 'queued' }));
   }
+  // 書き込みの前に、読み込みと同じ上限を超えないことを確かめる（書けても読めないファイルを作らない）。
   function writePendingFile(id, items) {
     const file = pendingFile(id);
     if (!items.length) { fs.rmSync(file, { force: true }); return; }
-    atomicWrite(file, JSON.stringify({ version: 1, items }));
+    const serialized = JSON.stringify({ version: 1, items });
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_PENDING_FILE_BYTES) throw Object.assign(new Error('pending file too large'), { code: 'pending-too-large' });
+    atomicWrite(file, serialized);
   }
   return {
     summaryFile,
@@ -62,34 +73,68 @@ function createHandoffFiles(dataDirectory) {
     saveSummary(id, requestId, text) {
       if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text, 'utf8') > MAX_SUMMARY_BYTES) throw new Error('invalid handoff summary');
       const file = summaryFile(id, requestId);
-      atomicWrite(file, text);
+      // 要点の末尾に、依頼ごとの完了印の案内を付ける。完了印はこのファイルを読まないと分からないため、返答に印があれば、要点を読んだ証拠になる。
+      atomicWrite(file, `${text.trim()}\n${summaryFooter(requestId)}\n`);
       return file;
     },
     /** 要点を読む。読めない・安全でない・上限超過は例外。 */
-    readSummary(id, requestId) { return readSmallPrivateFile(summaryFile(id, requestId), MAX_SUMMARY_BYTES); },
-    /** 指定した依頼 ID（keep）のほかの要点を消す。keep が無ければこの定義の要点をすべて消す。 */
+    readSummary(id, requestId) { return readSmallPrivateFile(summaryFile(id, requestId), MAX_SUMMARY_BYTES + SUMMARY_FILE_EXTRA_BYTES); },
+    /** 指定した依頼 ID（keep。1 つか配列）のほかの要点を消す。keep が無ければこの定義の要点をすべて消す。 */
     removeSummaries(id, keep = null) {
       const prefix = `${agentKey(id)}-`;
+      const kept = new Set((Array.isArray(keep) ? keep : [keep]).filter(Boolean).map(value => `${prefix}${value}.handoff`));
       let names = [];
       try { names = fs.readdirSync(directory); } catch (_) { return; }
       for (const name of names) {
-        if (!name.startsWith(prefix) || !name.endsWith('.handoff')) continue;
-        if (keep && name === `${prefix}${keep}.handoff`) continue;
+        if (!name.startsWith(prefix) || !name.endsWith('.handoff') || kept.has(name)) continue;
         try { fs.rmSync(path.join(directory, name), { force: true }); } catch (error) { console.warn('Resident handoff file could not be removed:', error.message); }
       }
+    },
+    /**
+     * 定義が無い常駐の、要点・預かった文のファイルを回収する。状態ファイルの有無に依存せず、名前が自分の形式で、通常ファイル・本人所有のものだけを消す。
+     * @param {string[]} definitionIds 今ある定義の ID
+     * @returns {number} 消した数
+     */
+    sweepOrphans(definitionIds) {
+      const keys = new Set(definitionIds.map(agentKey));
+      let names = [];
+      try { names = fs.readdirSync(directory); } catch (_) { return 0; }
+      let removed = 0;
+      for (const name of names) {
+        const match = /^([a-f0-9]{64})(?:-[0-9a-f-]+\.handoff|\.pending)$/.exec(name);
+        if (!match || keys.has(match[1])) continue;
+        const file = path.join(directory, name);
+        try {
+          const stat = fs.lstatSync(file);
+          if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) continue;
+          fs.rmSync(file, { force: true });
+          removed += 1;
+        } catch (error) { console.warn('Resident orphan file could not be removed:', error.message); }
+      }
+      return removed;
     },
     /** 預かっている文。読めないファイルは例外。 */
     listPending: readPendingFile,
     /** 文を預かる。空・上限超過・制御文字を含む文は { ok: false, reason }。 */
     addPending(id, text, now = Date.now()) {
-      if (typeof text !== 'string') return { ok: false, reason: 'invalid' };
-      const normalized = text.replace(/\r\n?/g, '\n');
-      if (!normalized.trim() || [...normalized].length > MAX_PENDING_TEXT_CHARS || FORBIDDEN_TEXT.test(normalized.replace(/\n/g, ''))) return { ok: false, reason: 'invalid' };
+      const checked = normalizeDeliveryText(text, MAX_PENDING_TEXT_CHARS);
+      if (!checked.ok) return { ok: false, reason: 'invalid' };
       const items = readPendingFile(id);
       if (items.length >= MAX_PENDING_ITEMS) return { ok: false, reason: 'full' };
-      const item = { id: randomUUID(), text: normalized, at: now };
-      writePendingFile(id, [...items, item]);
+      const item = { id: randomUUID(), text: checked.text, at: now, state: 'queued' };
+      try { writePendingFile(id, [...items, item]); } catch (error) {
+        if (error.code === 'pending-too-large') return { ok: false, reason: 'full' };
+        throw error;
+      }
       return { ok: true, item };
+    },
+    /** 預かった文の送信の状態を書く（'sending' は Enter を書く前、'unknown' は受理を確認できなかったとき）。項目が無ければ false。 */
+    setPendingState(id, itemId, state) {
+      if (!PENDING_STATES.includes(state)) throw new Error('invalid pending state');
+      const items = readPendingFile(id);
+      if (!items.some(item => item.id === itemId)) return false;
+      writePendingFile(id, items.map(item => (item.id === itemId ? { ...item, state } : item)));
+      return true;
     },
     /** 預かった文を取り消す。 */
     removePending(id, itemId) {
@@ -99,4 +144,4 @@ function createHandoffFiles(dataDirectory) {
   };
 }
 
-module.exports = { createHandoffFiles, MAX_PENDING_TEXT_CHARS, MAX_PENDING_ITEMS };
+module.exports = { createHandoffFiles, MAX_PENDING_TEXT_CHARS, MAX_PENDING_ITEMS, MAX_PENDING_FILE_BYTES };

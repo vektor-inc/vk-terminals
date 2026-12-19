@@ -39,6 +39,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.publishedView = shown;
     notify(view(entry));
   }
+  // 保存だけを行い、失敗は例外にする（旧 CLI を終了する前に、段階 2/2 の復旧に必要な状態を残せたかを確かめるために使う）。通知はしない。
+  function saveStrict(entry) {
+    if (!entry.desired || entry.corrupt) throw new Error('resident record cannot be saved');
+    files.save(entry.record);
+    entry.published = JSON.stringify(entry.record);
+  }
   // 1件の保存の失敗がほかの定義の登録・復元を止めないよう、1件ずつ捕まえる。保存に失敗しても画面への通知は出し、
   // 保存は次の publish（調停・周期の確認）でやり直す（published を更新しないため、差分として残る）。
   function publishSafe(entry) {
@@ -123,7 +129,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   async function release(entry) {
     if (!entry.record.termId) return;
-    await stopPane(entry, { ...entry.record, token: entry.token });
+    await stopPane(entry, { ...entry.record, token: entry.token, preserveConversationId: !!entry.frozenToken && entry.frozenToken === entry.token });
     clearPane(entry);
     // 停止の完了（停止を求められていて、ペインを片付けた）なら、前回の停止の失敗の理由は残さない。
     transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.stopped ? '' : entry.record.reason });
@@ -168,6 +174,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const previousConversation = entry.record.conversationId;
     try {
       const result = await launch({ termId: replacing ? entry.record.termId : null, definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), cwd: entry.record.cwd, conversationId: handoffRun ? null : entry.record.conversationId, handoffFile: handoffRun ? handoffRun.file : null, token,
+        candidateSessionId: handoffRun ? handoffRun.candidateId : null,
+        requireConversation: !handoffRun && entry.record.handoff?.rollback === true,
+        beforeTerminate: handoffRun ? () => handoffRun.beforeStop(token) : undefined,
         isCurrent: () => current(entry, revision),
         canRestart: () => current(entry, revision) && screenCurrent(),
         onPane: termId => {
@@ -186,7 +195,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       // 起動したペインは、改訂が変わっていても使う（成功と同じ記録）。
       launched = true;
       entry.record.termId = result.termId;
-      if (entry.record.conversationId === previousConversation) entry.record.conversationId = result.conversationId;
+      // 引き継ぎの新しい会話の ID は候補として handoff に持つ。確定するまで、元の会話の ID は書き換えない。
+      if (!handoffRun && entry.record.conversationId === previousConversation) entry.record.conversationId = result.conversationId;
       entry.record.definitionHash = definitionHash(agent);
       if (result.cwd) entry.record.cwd = result.cwd;
       entry.token = token;
@@ -197,6 +207,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       transition(entry, { status: 'running', needsRestart: false });
       entry.liveConfirmed = false;
       publishSafe(entry); // CLI はもう起動している。保存の失敗を起動の失敗として数えず、保存は次の機会にやり直す。
+      if (!handoffRun) steps?.finishRollback(entry); // 元の会話を開き直せた。
       return 'ok';
     } catch (error) {
       console.warn('Resident launch:', error.message);
@@ -217,13 +228,21 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (reverted) publishSafe(entry);
     }
   }
-  const steps = handoffDeps ? createHandoffSteps({ deps: handoffDeps, now, screen, isScreenCurrent, publishSafe, current, start, maxFailures: MAX_FAILURES }) : null;
+  const steps = handoffDeps ? createHandoffSteps({ deps: handoffDeps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES }) : null;
   function adopt(entry, restored) {
     entry.token = restored.token; entry.record.ownerToken = restored.token;
     entry.liveConfirmed = false; // 復元しただけでは未確認。次の生存確認で印を付ける。
     entry.runningSince = now();
+    const switching = entry.record.handoff?.phase === 'switching';
     for (const key of ['termId', 'engine', 'conversationId', 'definitionHash', 'cwd']) {
-      if (restored[key] !== undefined) entry.record[key] = restored[key];
+      if (restored[key] === undefined) continue;
+      // 段階 2/2 の復元: 動いているペインが候補なら、その会話 ID は候補として控える。元の会話の ID は書き換えない。
+      if (key === 'conversationId' && switching) {
+        const handoff = entry.record.handoff;
+        if (restored.token === handoff.candidateToken && restored.conversationId && !handoff.candidateId) handoff.candidateId = restored.conversationId;
+        continue;
+      }
+      entry.record[key] = restored[key];
     }
     transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'running', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
   }
@@ -288,14 +307,21 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (!entry.desired) { await handOffDeleted(entry); return; }
     if (!await recoverOwnership(entry) || closed) return; // 復元できるまで、停止・起動へ進まない。
     publishSafe(entry);
+    if (steps && !entry.record.stopped) {
+      await steps.recover(entry); // 再起動をまたいだ段階 2/2 は、通常の起動より先に、候補の応答を確かめて確定か元の会話への復旧を決める。
+      if (closed) return;
+    }
+    if (steps && !entry.summaryChecked) { entry.summaryChecked = true; steps.cleanup(entry); } // 起動後の最初の調停で、使われていない要点を片付ける。
     if (entry.record.stopped) {
       await release(entry);
       transition(entry, { status: 'stopped', needsRestart: false });
       publishSafe(entry);
+      steps?.cleanup(entry);
       return;
     }
     if (entry.needsRestart && entry.record.failures < MAX_FAILURES) {
       await start(entry, !!entry.record.termId);
+      if (!entry.needsRestart) steps?.cleanup(entry);
       return;
     }
     if (entry.record.failures >= MAX_FAILURES) {
@@ -404,6 +430,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         if (agents.some(agent => agent.id === orphan.id) || entries.has(orphan.id)) continue;
         try { files.remove(orphan.id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
       }
+      // 定義が無い常駐の要点・預かった文のファイルを、状態ファイルの有無によらず回収する。
+      try { handoffDeps?.sweepOrphans?.(agents.map(agent => agent.id)); } catch (error) { console.warn('Resident orphan sweep:', error.message); }
       // 登録だけ済んで復元していない entry（前回の調停が途中で止まった分を含む）を、まとめて復元する。
       const toConfirm = await restorePendingEntries();
       // 定義が保存直後に変わることもあるため、作成後に最新の一覧を使う。
@@ -473,7 +501,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const keepPane = !stopped && entry.record.stopped && !!entry.record.termId && !!entry.token && !entry.needsRestart;
     if (!stopped) retry(candidate, { keepPane });
     candidate.record.stopped = stopped;
-    steps?.abortForStop(entry, candidate.record, { resume: !stopped }); // 引き継ぎの途中の停止は、引き継ぎをやめて元の会話を保つ。
+    const aborted = steps?.abortForStop(entry, candidate.record, { resume: !stopped }); // 引き継ぎの途中の停止は、引き継ぎをやめて元の会話を保つ。
+    const freezeToken = stopped && aborted?.preserveConversationId === true ? entry.token : null;
     if (!entry.corrupt) {
       try { files.save(candidate.record); } catch (error) {
         console.error('Resident state could not be saved:', error.message);
@@ -481,6 +510,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       }
     }
     entry.revision++;
+    if (freezeToken) entry.frozenToken = freezeToken; // 停止で外す新しい会話の ID を、元の会話の ID として書かない。
     Object.assign(entry.record, candidate.record);
     for (const key of HANDOFF_KEYS) if (!(key in candidate.record)) delete entry.record[key];
     entry.needsRestart = candidate.needsRestart;
@@ -495,6 +525,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           await release(entry);
           transition(entry, { status: 'stopped', needsRestart: false });
           publishSafe(entry);
+          steps?.cleanup(entry); // 候補の CLI を終了したあとに、取りやめた依頼の要点を削除する。
         } else await settle(entry);
       } catch (error) {
         // 待ちの途中で定義が無くなったものは、失敗を呼び出し元へ返さない（ペインは手放しの通知で伝わる）。ログは残す。
@@ -545,6 +576,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     rememberConversation(id, token, conversationId) {
       const entry = entries.get(id);
       if (!entry || !entry.desired || entry.token !== token || !isValidConversationId(conversationId)) return false;
+      if (entry.frozenToken && entry.frozenToken === token) return false; // 引き継ぎを取りやめた新しい会話の ID は、元の会話の ID にしない。
+      const handoff = entry.record.handoff;
+      if (handoff?.phase === 'switching' && handoff.candidateToken === token && !handoff.rollback) { // 候補の会話 ID。確定するまで元の会話の ID は変えない。
+        if (handoff.candidateId !== conversationId) { handoff.candidateId = conversationId; publishSafe(entry); }
+        return true;
+      }
       if (entry.engineChange && entry.engineChange.token === token) { entry.engineChange.conversationId = conversationId; return true; } // 旧 CLI の会話 ID: 取り消したとき戻す先だけに反映する。
       entry.record.conversationId = conversationId;
       publishSafe(entry);
@@ -564,6 +601,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       byTermId: termId => [...entries.values()].find(entry => entry.desired && entry.record.termId === String(termId)),
       noteUserInput(termId, data) { const entry = this.byTermId(termId); if (entry && steps) steps.noteUserInput(entry, data); },
       isHolding(termId) { const entry = this.byTermId(termId); return !!(entry && steps && steps.isHolding(entry)); },
+      noteComposition(termId, composing) { const entry = this.byTermId(termId); if (entry && steps) steps.noteComposition(entry, composing === true); },
+      holdInput(termId, data) { const entry = this.byTermId(termId); if (entry && steps) steps.holdInput(entry, data); },
+      takeHeld(id) { const entry = entries.get(id); return entry?.desired && steps ? steps.takeHeld(entry) : []; },
+      sendNow(id, text) { const entry = entries.get(id); return entry?.desired && steps ? steps.sendNow(entry, text) : Promise.resolve({ ok: false, reason: 'unavailable' }); },
       addPending(id, text) { const entry = entries.get(id); return entry?.desired && steps ? steps.addPending(entry, text) : { ok: false, reason: 'not-found' }; },
       removePending(id, itemId) { const entry = entries.get(id); if (entry?.desired && steps) steps.removePending(entry, itemId); },
       retryNow(id) { const entry = entries.get(id); if (entry?.desired && steps) steps.retryNow(entry); },

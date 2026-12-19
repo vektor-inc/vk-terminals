@@ -21,7 +21,7 @@ function readTail(file, bytes = TAIL_BYTES) {
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) return null;
+    if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) return null; // 本人の会話の記録だけを読む
     const length = Math.min(stat.size, bytes);
     const buffer = Buffer.alloc(length);
     let read = 0;
@@ -36,6 +36,15 @@ function readTail(file, bytes = TAIL_BYTES) {
   } catch (_) { return null; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (_) { /* 閉じられなければ捨てる */ } }
 }
 
+/** file の実体が、root の実体の下にあるか（途中のリンクで外へ出ていないか）。root 自体のリンクは認める（設定フォルダを別の場所へ置く構成のため）。 */
+function resolvesInside(root, file) {
+  try {
+    const base = fs.realpathSync(root);
+    const real = fs.realpathSync(file);
+    return real.startsWith(base + path.sep);
+  } catch (_) { return false; }
+}
+
 /**
  * Claude Code の会話の記録のパスを探す（<設定フォルダ>/projects/<作業フォルダ名>/<会話 ID>.jsonl）。
  * @returns {string|null}
@@ -47,7 +56,7 @@ function claudeTranscriptFile(configDir, conversationId) {
     for (const entry of fs.readdirSync(projects, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const file = path.join(projects, entry.name, `${conversationId}.jsonl`);
-      try { if (fs.lstatSync(file).isFile()) return file; } catch (_) { /* 次の候補へ */ }
+      try { if (fs.lstatSync(file).isFile() && resolvesInside(configDir, file)) return file; } catch (_) { /* 次の候補へ */ }
     }
   } catch (_) { /* フォルダが無い */ }
   return null;
@@ -67,7 +76,7 @@ function codexRolloutFile(sessionsDir, conversationId) {
       for (const day of names(path.join(sessionsDir, year, month), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
         const dir = path.join(sessionsDir, year, month, day);
         const found = names(dir, e => e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith(suffix))[0];
-        if (found) return path.join(dir, found);
+        if (found && resolvesInside(sessionsDir, path.join(dir, found))) return path.join(dir, found);
       }
     }
   }
@@ -142,12 +151,12 @@ function codexLastUsage(text) {
   return null;
 }
 
-/** 会話に返答が 1 つ以上あるか（新しい会話の最初の応答が記録に残ったかの確認に使う）。 */
-function hasAssistantResponse(engine, text) {
-  return assistantTexts(engine, text).length > 0 || (engine === 'claude' && parseLines(text).some(entry => entry?.type === 'assistant'));
+/** 返答の文章のどれかに、完了印が含まれるか（新しい会話が要点を読み終えたかの確認に使う。ツール呼び出し・思考だけの記録は文章を持たないため数えない）。 */
+function containsAck(engine, text, mark) {
+  return typeof mark === 'string' && mark.length > 0 && assistantTexts(engine, text).some(value => value.includes(mark));
 }
 
 module.exports = {
   TAIL_BYTES, MAX_SUMMARY_BYTES, BEGIN, END,
-  readTail, claudeTranscriptFile, codexRolloutFile, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, hasAssistantResponse,
+  readTail, claudeTranscriptFile, codexRolloutFile, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, containsAck,
 };

@@ -4,7 +4,7 @@ const path = require('node:path');
 // 会話の引き継ぎ（#731）の E2E で使う偽の Claude CLI。resident-fake-cli.js との違いは、会話の記録（assistant の応答と使用量）を書くこと。
 //   - 'bigturn' を送ると、使用量の大きい応答を会話の記録へ書く（会話が長くなった状態を作る）
 //   - 要点の依頼の固定文を送ると、依頼ごとの識別子で囲んだ要点を応答として書く（HANDOFF_MODE=silent なら何も書かない）
-//   - 起動の最後の引数が要点のファイルを指す最初の発言なら、小さな応答を書く（HANDOFF_FIRST_DELAY_MS で遅らせる。HANDOFF_FIRST_EXIT_MS を指定すると、応答せずにその時間後に終了する）
+//   - 起動の最後の引数が要点のファイルを指す最初の発言なら、要点のファイルの末尾の完了印を末尾に付けた小さな応答を書く（HANDOFF_FIRST_DELAY_MS で遅らせる。HANDOFF_FIRST_EXIT_MS を指定すると、応答せずにその時間後に終了する）
 // 送られた文は submitted.jsonl、起動は launches.jsonl に残す。
 const SOURCE = `#!${process.execPath}
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
@@ -26,7 +26,15 @@ function reply(text, tokens) {
 if (first) {
   // 新しい会話の最初の応答を遅らせる・応答せずに終了する（段階 2/2 の時間を作る）。
   if (process.env.HANDOFF_FIRST_EXIT_MS) setTimeout(() => process.exit(1), Number(process.env.HANDOFF_FIRST_EXIT_MS));
-  else setTimeout(() => reply('引き継ぎました。', 20000), Number(process.env.HANDOFF_FIRST_DELAY_MS || 0));
+  else setTimeout(() => {
+    // 要点のファイルを読み、末尾にある完了印の行を、最後の返答の末尾にそのまま書く（HANDOFF_NO_ACK なら、読んだふりだけで印は書かない）。
+    let mark = '';
+    try {
+      const file = first.split(' ').find(part => part.endsWith('.handoff'));
+      mark = (new RegExp('（引き継ぎ済み [0-9a-f]{8}）').exec(fs.readFileSync(file, 'utf8')) || [''])[0];
+    } catch (error) { mark = ''; }
+    reply('引き継ぎました。' + (process.env.HANDOFF_NO_ACK ? '' : String.fromCharCode(10) + mark), 20000);
+  }, Number(process.env.HANDOFF_FIRST_DELAY_MS || 0));
 }
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 let typed = '';
@@ -36,16 +44,21 @@ function draw() {
   const rows = [''];
   let width = 0;
   for (const ch of typed) { const w = ch.charCodeAt(0) > 0x2e7f ? 2 : 1; if (width + w > cols) { rows.push(''); width = 0; } rows[rows.length - 1] += ch; width += w; }
+  // 実際の CLI と同じく、罫線とフッターは画面の下に固定し、入力が増えると上へ伸ばす（本文の照合が、フッターの位置の違いで外れないように）。
+  const total = process.stdout.rows || 24;
+  const first = total - 1 - rows.length;
   let out = '\x1b[?2004h\x1b[2J\x1b[H' + 'FAKE-HANDOFF id=' + id;
-  rows.forEach((row, index) => { out += '\x1b[' + (3 + index) + ';1H' + (index === 0 ? '❯ ' : '  ') + (typed ? row : '\x1b[2mAsk anything\x1b[22m'); });
-  out += '\x1b[' + (3 + rows.length) + ';1H' + '─'.repeat(40) + '\x1b[' + (4 + rows.length) + ';1H  ? for shortcuts';
-  out += '\x1b[' + (2 + rows.length) + ';' + (3 + width) + 'H';
+  rows.forEach((row, index) => { out += '\x1b[' + (first + index) + ';1H' + (index === 0 ? '❯ ' : '  ') + (typed ? row : '\x1b[2mAsk anything\x1b[22m'); });
+  out += '\x1b[' + (total - 1) + ';1H' + '─'.repeat(40) + '\x1b[' + total + ';1H  ? for shortcuts';
+  out += '\x1b[' + (total - 2) + ';' + (3 + width) + 'H';
   process.stdout.write(out);
 }
 draw();
+process.stdout.on('resize', draw);
+const decoder = new (require('string_decoder').StringDecoder)('utf8');
 process.stdin.on('data', data => {
   if (data.includes(3)) process.exit(0);
-  const text = data.toString().replace(/\\x1b\\[20[01]~/g, '');
+  const text = decoder.write(data).replace(/\\x1b\\[20[01]~/g, '');
   for (const ch of text) {
     if (ch === '\\r') {
       const sent = typed; typed = '';

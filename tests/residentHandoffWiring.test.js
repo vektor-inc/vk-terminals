@@ -76,3 +76,53 @@ test('引き継ぎ中の常駐ペインへは、ペイン間送信が target-han
   assert.equal(result.reason, 'target-handoff');
   assert.deepEqual(writes, []);
 });
+
+test('ペイン間送信は、画面を待つ間に引き継ぎが始まったら、本文を書かずに断る', async () => {
+  const writes = [];
+  let held = false;
+  const state = { engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 0, screenIdentifier: 'a', screenIdentifierGeneration: 1,
+    lines: [{ text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }] };
+  const send = createPaneSender({ getPty: () => ({ write: text => writes.push(text) }), getGeneration: () => 1, guard: { isCurrent: () => true, capture: () => null }, getState: () => ({ engine: 'codex' }),
+    requestScreen: async () => { held = true; return state; }, isTargetHeld: () => held, audit() {}, getSourceName: () => '実装', getWriteVersion: () => 0, readFile: () => Buffer.from('msg'), now: () => 1_000_000, sleep: async () => {} });
+  const result = await send({ termId: '1', generation: 1, cwd: '/w', name: '実装' }, '2', 'msg');
+  assert.equal(result.reason, 'target-handoff');
+  assert.deepEqual(writes, []);
+});
+
+test('statusline の書き込みは、リンクや他人が書けるフォルダ・リンクの置き換え先では行わず、一時ファイルは予測できない名前で排他的に作る', t => {
+  const { writeContext } = require('../utils/residentStatusline');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-handoff-trust-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const good = path.join(dir, 'good');
+  fs.mkdirSync(good, { mode: 0o700 });
+  assert.equal(writeContext(path.join(good, 'context.json'), { percent: 1 }), true);
+  assert.deepEqual(fs.readdirSync(good), ['context.json'], '一時ファイルは残らない');
+  const link = path.join(dir, 'link');
+  fs.symlinkSync(good, link);
+  assert.equal(writeContext(path.join(link, 'context.json'), { percent: 2 }), false, 'フォルダがリンクなら書かない');
+  const open = path.join(dir, 'open');
+  fs.mkdirSync(open, { mode: 0o700 });
+  fs.chmodSync(open, 0o777);
+  assert.equal(writeContext(path.join(open, 'context.json'), { percent: 3 }), false, '他人が書けるフォルダには書かない');
+  assert.equal(readStatuslinePercent(path.join(open, 'context.json'), null), null);
+  const outside = path.join(dir, 'outside.txt');
+  fs.writeFileSync(outside, 'keep');
+  const target = path.join(good, 'context.json');
+  fs.rmSync(target);
+  fs.symlinkSync(outside, target);
+  assert.equal(writeContext(target, { percent: 4 }), false, '置き換え先がリンクなら書かない');
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep');
+  assert.equal(writeContext(path.join(good, 'other.json'), {}), false, 'context.json 以外は書かない');
+});
+
+test('完了印は要点のファイルの中だけにあり、最初の発言・依頼の文には含まれない。短い 1 行で、依頼ごとに違う', () => {
+  const policy = require('../utils/residentHandoffPolicy');
+  const a = '11111111-1111-4111-8111-111111111111';
+  const b = '22222222-2222-4222-8222-222222222222';
+  assert.match(policy.ackMark(a), /^（引き継ぎ済み [0-9a-f]{8}）$/);
+  assert.notEqual(policy.ackMark(a), policy.ackMark(b));
+  assert.equal(policy.firstMessageText('/tmp/x.handoff').includes(policy.ackMark(a)), false);
+  assert.equal(policy.summaryRequestText(a).includes(policy.ackMark(a)), false);
+  assert.ok(policy.summaryFooter(a).includes(policy.ackMark(a)));
+  assert.match(policy.firstMessageText('/tmp/x.handoff'), /3 行以内/, '最初の発言で要点を短く伝える仕様は保つ');
+});

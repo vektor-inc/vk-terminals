@@ -272,7 +272,7 @@ async function handleNotifyRequestClick() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ subscription: subscription.toJSON() })
     });
-    if (res.status === 401) { showAuthExpired(); return; }
+    if (res.status === 401) { showAuthExpired(); return false; }
     if (!res.ok) {
       setNotifyError(await describePushRequestFailure(res));
       await refreshNotifyCard();
@@ -613,6 +613,7 @@ function renderWidget(fromPoll) {
   }
 }
 
+// 送信の成否を返す（true: 受け付けられた）。断られた・通信に失敗したときは false を返し、呼び出し側は入力欄の文を残す。
 async function send(termId, input) {
   try {
     var res = await fetch("/api/send", {
@@ -625,12 +626,20 @@ async function send(termId, input) {
       var body = await res.json().catch(function(){ return {}; });
       showErr(res.status === 409 && body && body.error === "resident-handoff-in-progress"
         ? RESIDENT_HANDOFF_SEND_ERROR_MESSAGE : TASK_COMMAND_SEND_ERROR_MESSAGE);
-    } else {
-      showErr("");
+      return false;
     }
+    showErr("");
+    return true;
   } catch (e) {
     showErr(TASK_COMMAND_SEND_ERROR_MESSAGE);
+    return false;
   }
+}
+
+// 送信に成功した分の文だけを入力欄から消す。待つ間に利用者が足した文字は残す（先頭が送った文のままなら、その続きを残す）。
+function clearSentText(field, sent) {
+  if (field.value === sent) field.value = "";
+  else if (field.value.indexOf(sent) === 0) field.value = field.value.slice(sent.length);
 }
 
 async function closeTerm(termId, label) {
@@ -1003,11 +1012,14 @@ function ensureCard(termId) {
   inp.type = "text"; inp.placeholder = "コマンド/テキスト"; inp.autocapitalize = "off";
   inp.autocomplete = "off"; inp.spellcheck = false;
   var sbtn = document.createElement("button"); sbtn.textContent = "送信";
-  function doSend() {
+  var sending = false;
+  async function doSend() {
     var v = inp.value;
-    if (v === "") return;
-    send(termId, getChatMode(termId) === "chat" || nlToggle.checked ? v + "\r" : v);
-    inp.value = "";
+    if (v === "" || sending) return;
+    sending = true;
+    var ok = await send(termId, getChatMode(termId) === "chat" || nlToggle.checked ? v + "\r" : v);
+    sending = false;
+    if (ok) clearSentText(inp, v);
   }
   sbtn.addEventListener("click", doSend);
   inp.addEventListener("keydown", function(e) { if (e.key === "Enter") doSend(); });
@@ -1770,7 +1782,15 @@ async function openChatFull(id) {
   var sendrow = document.createElement("div"); sendrow.className = "sendrow";
   var input = document.createElement("input"); input.placeholder = "返信を入力";
   var button = document.createElement("button"); button.textContent = "送信";
-  function submit() { if (input.value) { send(id, input.value + "\r"); input.value = ""; } }
+  var submitting = false;
+  async function submit() {
+    var v = input.value;
+    if (!v || submitting) return;
+    submitting = true;
+    var ok = await send(id, v + "\r");
+    submitting = false;
+    if (ok) clearSentText(input, v);
+  }
   button.addEventListener("click", submit);
   input.addEventListener("keydown", function(event) { if (event.key === "Enter") submit(); });
   sendrow.appendChild(input); sendrow.appendChild(button); bottom.appendChild(sendrow); overlay.appendChild(bottom);

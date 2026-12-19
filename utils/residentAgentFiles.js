@@ -50,12 +50,21 @@ function sanitizeHandoff(value) {
   if (handoff && typeof handoff === 'object' && ['summarizing', 'switching'].includes(handoff.phase) && isValidConversationId(handoff.requestId)
     && (handoff.previousConversationId === null || isValidConversationId(handoff.previousConversationId)) && Number.isFinite(handoff.startedAt)) {
     out.handoff = { phase: handoff.phase, requestId: handoff.requestId, previousConversationId: handoff.previousConversationId, startedAt: handoff.startedAt };
+    // 段階 2/2 の復旧に使う項目: 候補の起動票のトークン・候補の会話 ID・元の会話へ戻している途中の印。旧 CLI を終了する前に保存する。
+    if (handoff.phase === 'switching') {
+      if (isValidConversationId(handoff.candidateToken)) out.handoff.candidateToken = handoff.candidateToken;
+      if (isValidConversationId(handoff.candidateId)) out.handoff.candidateId = handoff.candidateId;
+      if (handoff.rollback === true) out.handoff.rollback = true;
+    }
   }
   if (Number.isSafeInteger(value.handoffFailures) && value.handoffFailures > 0 && value.handoffFailures <= 3) out.handoffFailures = value.handoffFailures;
   if (Number.isFinite(value.handoffRetryAt) && value.handoffRetryAt > 0) out.handoffRetryAt = value.handoffRetryAt;
   if (['done', 'cancelled', 'failed', 'halted'].includes(value.handoffNotice)) out.handoffNotice = value.handoffNotice;
   if (Number.isFinite(value.handoffNoticeAt) && value.handoffNoticeAt > 0) out.handoffNoticeAt = value.handoffNoticeAt;
   if (value.handoffHalted === true) out.handoffHalted = true;
+  // 引き継いだ直後の測定待ち・止めた理由は、対象の会話 ID にひも付ける（アプリの再起動をまたいでも、別の会話には効かせない）。
+  if (value.handoffGuardId !== undefined && isValidConversationId(value.handoffGuardId)) out.handoffGuardId = value.handoffGuardId;
+  if (value.handoffHaltedId !== undefined && isValidConversationId(value.handoffHaltedId)) out.handoffHaltedId = value.handoffHaltedId;
   if (value.handoffSummaryId !== undefined && isValidConversationId(value.handoffSummaryId)) out.handoffSummaryId = value.handoffSummaryId;
   return out;
 }

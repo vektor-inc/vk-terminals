@@ -351,6 +351,8 @@ var TASK_PENDING_TIMEOUT_MS = 30000;
 var TASK_START_TIMEOUT_MS = 60000;
 // コマンド送信失敗時のエラーメッセージ（send() などでも共用）。
 var TASK_COMMAND_SEND_ERROR_MESSAGE = "送信に失敗しました（再試行してください）";
+// 常駐エージェントが会話を新しい会話へ引き継いでいる間（#731）は、本体が 409 を返して入力を受け付けない。
+var RESIDENT_HANDOFF_SEND_ERROR_MESSAGE = "送信できませんでした。会話を新しい会話へ引き継いでいる最中です。しばらくしてからもう一度送ってください";
 // dual-write 期間: 新 tasks-widget.json が無く旧 tasks-view.json だけがある場合の後方互換注記。
 var WIDGET_LEGACY_NOTICE_TEXT = "orchestrator の更新が必要な可能性があります";
 
@@ -620,8 +622,9 @@ async function send(termId, input) {
     });
     if (res.status === 401) { showAuthExpired(); return; }
     if (!res.ok) {
-      await res.json().catch(function(){ return {}; });
-      showErr(TASK_COMMAND_SEND_ERROR_MESSAGE);
+      var body = await res.json().catch(function(){ return {}; });
+      showErr(res.status === 409 && body && body.error === "resident-handoff-in-progress"
+        ? RESIDENT_HANDOFF_SEND_ERROR_MESSAGE : TASK_COMMAND_SEND_ERROR_MESSAGE);
     } else {
       showErr("");
     }

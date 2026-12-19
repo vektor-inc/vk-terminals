@@ -2247,7 +2247,9 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
   //   「xterm.css の注入」コメント参照）であり、このリスナはその修正ではない。
   element.addEventListener('compositionstart', () => {
     try { term.scrollToBottom(); } catch (_e) {}
+    if (terminals[paneId]) terminals[paneId].composing = true; // 引き継ぎ（#731）は変換中には始めず、段階 1/2 では取りやめる。
   }, true);
+  element.addEventListener('compositionend', () => { if (terminals[paneId]) terminals[paneId].composing = false; }, true);
 
   // Input: terminal -> pty
   term.onData((data) => {
@@ -2468,6 +2470,8 @@ VKIpc.on('terminal:pane-screen-request', (requestId, id, expected) => {
       engine: t.engine, status: t.status || 'idle', displayStatus: t.displayStatus || 'idle',
       waiting: t.waiting, structuralWaiting: t.structuralWaiting, externalWaiting: t.externalWaiting,
       backgroundWorkRunning: t.backgroundWorkRunning, lastOutputTime: t.lastOutputTime,
+      // 常駐エージェントの引き継ぎ（#731）が、始めてよいかの判断に使う値。入力の最後の時刻・変換中か・利用者に見えているか（しまっているペインは待たずに始める）。
+      lastInputTime: t.lastInputTime, composing: t.composing === true, visible: isPaneVisibleForHandoff(t),
       screenIdentifier: expected.screenIdentifier, screenIdentifierGeneration: expected.agentGeneration,
     });
   });
@@ -4879,6 +4883,51 @@ function syncPaneStatusRole(badge, isResident, ariaLabel) {
   else if (badge.getAttribute('aria-live') !== 'polite') badge.setAttribute('aria-live', 'polite');
 }
 
+// 見出しの状態バッジの表示。常駐ペインが会話を引き継いでいる間は、青い「引き継ぎ中」を優先する（入力待ち・処理中より上）。
+function presentPaneStatus(t) {
+  if (t?.resident === true && ResidentHandoffView.isHandingOff(residentSidebar?.stateForTermId(t.termId))) {
+    return { label: ResidentHandoffView.TEXT.badge, ariaLabel: `ステータス: ${ResidentHandoffView.TEXT.badge}`, visualStatus: 'handoff' };
+  }
+  return getStatusPresentation(t?.displayStatus || 'idle', t?.apiPaneNote);
+}
+
+// 引き継ぎの案内の帯（常駐ペインの上部）。ペインの描き直しのたびに作り直されるため、書きかけの文は常駐エージェントごとに控える。
+const residentHandoffDrafts = new Map();
+function ensureResidentHandoffBand(paneEl, t) {
+  if (paneEl.residentHandoffBand) return paneEl.residentHandoffBand;
+  const agentId = residentSidebar?.agentIdForTermId(t.termId);
+  const container = paneEl.querySelector('.term-container');
+  if (!agentId || !container) return null;
+  const band = ResidentHandoffView.createBand(document, {
+    agentId,
+    getDraft: () => residentHandoffDrafts.get(agentId) || '',
+    setDraft: text => residentHandoffDrafts.set(agentId, text),
+    onRetry: () => VKIpc.invoke('resident-agents:handoff-retry', agentId),
+    onDismiss: () => VKIpc.invoke('resident-agents:handoff-dismiss', agentId),
+    onAdd: text => VKIpc.invoke('resident-agents:handoff-pending-add', agentId, text),
+    onRemove: itemId => VKIpc.invoke('resident-agents:handoff-pending-remove', agentId, itemId),
+  });
+  paneEl.insertBefore(band.element, container);
+  paneEl.residentHandoffBand = band;
+  return band;
+}
+// 常駐ペインの帯と見出しのバッジを、本体から届いた状態に合わせる。
+function refreshResidentHandoffView(paneId) {
+  const t = terminals[paneId];
+  if (!t?.resident) return;
+  const paneEl = document.querySelector(`.pane[data-id="${paneId}"]`);
+  if (!paneEl) return;
+  ensureResidentHandoffBand(paneEl, t)?.update(residentSidebar?.stateForTermId(t.termId) || null);
+  updatePaneStatus(paneId);
+}
+// 引き継ぎの判断に渡す「利用者に見えているか」。常駐ペインは表示中のとき、通常ペインは格納されていないとき。
+function isPaneVisibleForHandoff(t) {
+  const paneId = Object.keys(terminals).find(id => terminals[id] === t);
+  if (!paneId) return true;
+  if (t.resident === true) return isResidentShown(paneId) && !document.getElementById('root')?.classList.contains('internal-browser-overlay');
+  return !(tree?.stashOrder || []).includes(paneId);
+}
+
 // .pane-status バッジ（ペインIDバッジの右）と .pane.waiting 枠点滅の両方を更新する。
 // status は派生フィールドのため、waiting 系フラグ / t.status は呼び出し側で先にセット済みである前提。
 function updatePaneStatus(paneId) {
@@ -4896,7 +4945,7 @@ function updatePaneStatus(paneId) {
   const badge = paneEl.querySelector('.pane-status');
   if (!badge) return;
   // paneNote（issue #536）が効いているときは、文言と色だけを差し替える（displayStatus は変えない）。
-  const { label, ariaLabel, visualStatus } = getStatusPresentation(t.displayStatus || 'idle', t.apiPaneNote);
+  const { label, ariaLabel, visualStatus } = presentPaneStatus(t);
   badge.dataset.status = visualStatus;
   badge.title = t.backgroundWorkRunning ? BACKGROUND_WORK_REASON : '';
   // 視覚: ラベルテキスト（ドットは CSS の ::before で描画）。
@@ -6027,6 +6076,8 @@ function restoreFocusAfterRender(saved, { userInitiated = true } = {}) {
 // 停止・削除で termId が消えたものはしまい、復旧で別の termId になったものは新しいペインへ引き継ぐ。
 // 終了後の引き継ぎは、利用者が次の表示を選んでいない（表示操作の世代が同じ）ときだけ行う。
 function handleResidentAgentState({ id, previous, next }) {
+  const handoffPaneId = findResidentPaneIdByTermId(next?.termId ?? previous?.termId);
+  if (handoffPaneId) refreshResidentHandoffView(handoffPaneId);
   const view = paneFocusMode;
   const shownTermId = view?.resident ? terminals[view.selectedId]?.termId : null;
   // 移り変わりの時点で、フォーカスが表示中の常駐ペインのターミナルの中にあったか。
@@ -6661,7 +6712,7 @@ function renderLeaf(node) {
   // 表示用ステータス（issue #23, #27）。idle 時は CSS の visibility:hidden で不可視のまま幅は保持。
   // ドットは CSS の .pane-status::before（currentColor）で描画するため、ラベルはテキストのみ。
   // ラベル / aria-label の対応は getStatusPresentation に集約（updatePaneStatus と共用）。
-  const { label: statusLabel, ariaLabel: statusAriaLabel, visualStatus: status } = getStatusPresentation(t?.displayStatus || 'idle', t?.apiPaneNote);
+  const { label: statusLabel, ariaLabel: statusAriaLabel, visualStatus: status } = presentPaneStatus(t);
   const focused = node.id === focusedPaneId;
   // 画面側の node.id（pane-3 形式）ではなく、main.js の nextId で振られた termId（API・タスク管理と同じ番号）を表示する。
   const paneIdLabel = getPaneIdBadgeLabel(t?.termId);
@@ -6761,6 +6812,7 @@ function renderLeaf(node) {
 
   el.appendChild(header);
   el.appendChild(termContainer);
+  if (isResident && t) ensureResidentHandoffBand(el, t)?.update(residentSidebar?.stateForTermId(t.termId) || null);
 
   // ─── エージェントルーム（issue #58） ───────────────────────────────────────
   // config.json の `agentroom: true` のときだけ、ペイン下部に開閉式の

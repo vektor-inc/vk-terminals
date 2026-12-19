@@ -2172,7 +2172,8 @@ button.sidebar-section-header:hover {
   border-radius: 50%;
   background: currentcolor;
 }
-.resident-card-badge[data-tone="starting"] {
+.resident-card-badge[data-tone="starting"],
+.resident-card-badge[data-tone="handoff"] {
   color: #58a6ff;
   background-color: rgba(88, 166, 255, 0.15);
   border-color: rgba(88, 166, 255, 0.3);
@@ -2315,6 +2316,116 @@ button.sidebar-section-header:hover {
   font-size: 11px;
   white-space: nowrap;
 }
+/* 常駐ペインの引き継ぎの案内の帯（#731）
+   ========================================================================== */
+/* 枠・背景は帯（グループ全体）だけに付け、中の項目には付けない。 */
+.resident-handoff-band {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(88, 166, 255, 0.3);
+  background-color: rgba(88, 166, 255, 0.1);
+  color: #c9d1d9;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.resident-handoff-band[hidden],
+.resident-handoff-band [hidden] {
+  display: none;
+}
+.resident-handoff-band[data-kind="failed"],
+.resident-handoff-band[data-kind="halted"] {
+  border-bottom-color: rgba(248, 81, 73, 0.3);
+  background-color: rgba(248, 81, 73, 0.1);
+}
+.resident-handoff-title,
+.resident-handoff-text,
+.resident-handoff-queue-label,
+.resident-handoff-error {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.resident-handoff-title {
+  font-weight: 700;
+}
+.resident-handoff-queue-label {
+  color: #8b949e;
+}
+.resident-handoff-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.resident-handoff-queue-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.resident-handoff-queue-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.resident-handoff-compose {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.resident-handoff-compose-label {
+  color: #8b949e;
+}
+.resident-handoff-draft {
+  box-sizing: border-box;
+  width: 100%;
+  max-height: 120px;
+  padding: 6px 8px;
+  border: 1px solid var(--vktm--color--border-interactive);
+  border-radius: var(--vktm--border-radius--sm);
+  background: #0d1117;
+  color: #c9d1d9;
+  font: inherit;
+  resize: vertical;
+}
+.resident-handoff-draft:focus-visible,
+.resident-handoff-button:focus-visible {
+  outline: var(--vktm--outline--focus-ring);
+  outline-offset: var(--vktm--outline-offset--focus-ring);
+}
+.resident-handoff-error {
+  color: #f85149;
+}
+.resident-handoff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.resident-handoff-button {
+  flex: 0 0 auto;
+  min-height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--vktm--color--border-interactive);
+  border-radius: var(--vktm--border-radius--sm);
+  background: #21262d;
+  color: #c9d1d9;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.resident-handoff-button:hover {
+  background: #30363d;
+}
+.resident-handoff-button[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.7;
+}
+
 /* しまってある常駐ペインの置き場。画面の外で xterm を保持し、操作も読み上げも届かない。 */
 /* 縦横 960×600 は xterm が文字の大きさを測れる実寸にするためで、値自体に意味はない。 */
 .resident-dock {
@@ -3600,6 +3711,13 @@ button.sidebar-section-header:hover {
   border: 1px solid rgba(210, 153, 34, 0.3);
   /* .pane.waiting 枠の waiting-pulse(1.5s) と位相を揃える */
   animation: badge-pulse 1.5s ease-in-out infinite;
+}
+
+/* 引き継ぎ中（#731）。起動中と同じ青で、状態の一種として扱う。点滅はさせない。 */
+.pane-status[data-status="handoff"] {
+  color: #58a6ff;
+  background-color: rgba(88, 166, 255, 0.15);
+  border: 1px solid rgba(88, 166, 255, 0.3);
 }
 
 /* 見守り中・完了（issue #536）。入力待ちのような注意喚起ではないため、点滅させない。 */

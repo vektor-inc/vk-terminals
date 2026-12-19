@@ -14,7 +14,7 @@ const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], closeLimitMs = 5000 }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [] }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -85,9 +85,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   // （理由が stop-failed）あいだは、停止のやり直しが続いているため状態と理由を保つ（保存で「停止中」に戻さず、次の失敗で同じ案内を繰り返さない）。
   // 「再開」（setStopped(false)）・停止の完了（release の成功）・定義の削除では、この保持を使わず、今までどおり解除される。
   // keepStopFailure の分岐（停止を求められていてペインが残っている間）では、起動し直す印（needsRestart）を計算し直さず、もとの値を保つ（停止の失敗中・停止の終了を待つ間の保存で、あとの「再開」が CLI を起動し直さないため）。
-  // resumeAfterStopFailure: 停止の失敗（stop-failed）のあとの「再開」。ペインが残っていて旧 CLI が生きているかもしれないため、起動し直す印を立てず、次の生存確認で決める。
-  function retry(entry, { keepStopFailure = false, resumeAfterStopFailure = false } = {}) {
-    if (resumeAfterStopFailure) {
+  // keepPane: 「再開」のとき、停止を求められていて、所有しているペインが残っていて、起動し直す印がもともと無い常駐。理由（停止の失敗か、停止の待ちの途中か）によらず、
+  // 旧 CLI が生きているかもしれないため、起動し直す印を立てない。先の停止が終わったあと、ペインが消えていれば settle が起動し、残っていれば次の生存確認が決める。
+  function retry(entry, { keepStopFailure = false, keepPane = false } = {}) {
+    if (keepPane) {
       transition(entry, { status: 'starting', reason: '', failures: 0, needsRestart: entry.needsRestart });
       return;
     }
@@ -224,6 +225,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   // 確認の間に停止・再開・編集・削除・終了が来たら、古い結果は捨てる（要求のたびに revision が進み、起動し直せば token が変わる）。
   async function confirmRestored(entry) {
     if (entry.record.status !== 'running' || !entry.record.termId || entry.record.stopped || entry.needsRestart || !entry.desired) return;
+    if (closed) return;
     const token = entry.token;
     const revision = entry.revision;
     let live;
@@ -276,7 +278,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   async function settle(entry) {
     if (closed || !validDefinitions) return;
     if (!entry.desired) { await handOffDeleted(entry); return; }
-    if (!await recoverOwnership(entry)) return; // 復元できるまで、停止・起動へ進まない。
+    if (!await recoverOwnership(entry) || closed) return; // 復元できるまで、停止・起動へ進まない。
     publishSafe(entry);
     if (entry.record.stopped) {
       await release(entry);
@@ -319,16 +321,20 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     await start(entry);
   }
+  // 処理の失敗を異常として状態へ反映する（周期の確認・停止の要求で共用）。
+  // 処理の間に定義が無くなった・改訂が変わったものは、古い処理の失敗を採用せず（状態を変えず）、あとの調停に任せる。
+  function markFailed(entry, revision, error) {
+    if (!entry.desired || entry.revision !== revision) return;
+    // 停止を求められている常駐のペインを終了できなかったときは、起動の失敗ではなく停止の失敗として伝える（次の調停でやり直す）。
+    const stopFailed = error?.residentStopFailed === true && entry.record.stopped;
+    transition(entry, { status: 'error', reason: entry.corrupt ? 'record-corrupt' : stopFailed ? 'stop-failed' : error.reason || 'launch-failed' });
+    publishSafe(entry);
+  }
   async function isolate(entry, operation) {
     const revision = entry.revision;
     try { await operation(); } catch (error) {
       console.warn('Resident operation:', error.message);
-      // 処理の間に定義が無くなった・改訂が変わったものは、古い処理の失敗を異常として採用せず（状態を変えず）、あとの調停に任せる。
-      if (!entry.desired || entry.revision !== revision) return;
-      // 停止を求められている常駐のペインを終了できなかったときは、起動の失敗ではなく停止の失敗として伝える（次の調停でやり直す）。
-      const stopFailed = error?.residentStopFailed === true && entry.record.stopped;
-      transition(entry, { status: 'error', reason: entry.corrupt ? 'record-corrupt' : stopFailed ? 'stop-failed' : error.reason || 'launch-failed' });
-      publishSafe(entry);
+      markFailed(entry, revision, error);
     }
   }
   // retryId: 保存した定義の ID（同じ内容での保存を含む）。異常になっている常駐の失敗回数を戻して再試行するのは、その常駐だけ（ほかの常駐の保存・削除・読み直し・回復では戻さない）。
@@ -453,9 +459,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     // 複製した候補に適用し、保存に成功してから entry へ反映する。保存に失敗したら、記録・改訂番号・遷移用の値を何も変えない
     // （失敗を返した要求が、あとの周期の確認で実行されない）。
     const candidate = { record: { ...entry.record }, needsRestart: entry.needsRestart, liveConfirmed: entry.liveConfirmed };
-    // 停止の失敗のあとの「再開」: 所有しているペインが残っていて、起動し直す印がもともと無いときだけ、CLI をそのまま使えるかを次の生存確認に任せる。
-    const resumeAfterStopFailure = !stopped && entry.record.stopped && entry.record.reason === 'stop-failed' && !!entry.record.termId && !!entry.token && !entry.needsRestart;
-    if (!stopped) retry(candidate, { resumeAfterStopFailure });
+    // 停止を求められている常駐の「再開」: 所有しているペインが残っていて、起動し直す印がもともと無いときは、理由によらず、CLI をそのまま使えるかを次の生存確認に任せる。
+    const keepPane = !stopped && entry.record.stopped && !!entry.record.termId && !!entry.token && !entry.needsRestart;
+    if (!stopped) retry(candidate, { keepPane });
     candidate.record.stopped = stopped;
     if (!entry.corrupt) {
       try { files.save(candidate.record); } catch (error) {
@@ -469,6 +475,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.liveConfirmed = candidate.liveConfirmed;
     entry.published = JSON.stringify(entry.record); // 停止要求はプロセス終了待ちより前に永続化した。通知の失敗は保存の結果と分ける。
     publishSafe(entry);
+    const revision = entry.revision;
     return enqueue(async () => {
       if (!entry.desired || !await recoverOwnership(entry)) return; // 保存済みの要求は、復元できたあとの周期で実行される。定義が無くなっていたら、手放す処理に任せる。
       try {
@@ -479,8 +486,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         } else await settle(entry);
       } catch (error) {
         // 待ちの途中で定義が無くなったものは、失敗を呼び出し元へ返さない（ペインは手放しの通知で伝わる）。ログは残す。
-        if (entry.desired) throw error;
-        console.warn('Resident operation after deletion:', error.message);
+        if (!entry.desired) { console.warn('Resident operation after deletion:', error.message); return; }
+        // 停止の失敗は、周期の確認と同じ形（stop-failed の異常）で、応答を返す前に状態へ反映する（改訂が変わっていれば、あとの調停に任せる）。
+        if (stopped) markFailed(entry, revision, error);
+        throw error;
       }
     });
   }
@@ -494,10 +503,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       // 調停が途中で止まって残った復元待ちを、監視・調停より先に復元する。
       const toConfirm = await restorePendingEntries();
       for (const entry of entries.values()) {
+        if (closed) return; // アプリの終了が始まったら、次の常駐の監視・調停へ進まない。
         if (entry.restorePending && entry.desired) continue; // 復元を終えられなかったものは、復元より先に監視・調停しない。定義が無いものは手放す。
         await isolate(entry, async () => {
           if (!entry.desired) { await settle(entry); return; } // 定義が無くなったものは、監視も所有権の再照合もせず手放す。
-          if (!await recoverOwnership(entry)) return;
+          if (!await recoverOwnership(entry) || closed) return;
           if (entry.record.termId && !entry.record.stopped && entry.record.failures < MAX_FAILURES && !entry.needsRestart) {
             const token = entry.token;
             const live = await alive({ ...entry.record, token });
@@ -525,23 +535,17 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       publishSafe(entry);
       return true;
     },
-    // アプリの終了。新しい起動・復元・監視は止める。そのうえで、すでに受け付けた削除のうち、まだ終了を試みていないもの（調停が closed で戻って手放していないもの）だけを、
-    // 既存の手放す処理（handOffDeleted: 所有しているペインだけ終了し、失敗したら手放す）に1回通してから完了する。定義が残っている常駐は止めない（裏で動き続ける）。
-    // 定義の読み込みに失敗しているとき（validDefinitions が false）は、何も終了しない。終了の待ちは、先の操作の待ちに加えて closeLimitMs までに限る。
+    // アプリの終了。新しい起動・復元・監視は止める。そのうえで、すでに受け付けた削除のうち、まだ終了を試みていない・所有しているペイン（ownedOnDelete と termId があるもの）の終了だけを、
+    // まとめて同時に始め、全部の結果を待って完了する（失敗はログだけ）。起動票・記録の削除、トークンの消去、画面への通知はしない（次の起動の片付けが、記録はあるが定義の無いものとして引き取る）。
+    // 定義が残っている常駐は止めない（裏で動き続ける）。定義の読み込みに失敗しているとき（validDefinitions が false）は、何も終了しない。
     close() {
       closed = true;
       if (!closing) closing = enqueue(async () => {
         if (!validDefinitions) return;
-        const pending = [...entries.values()].filter(entry => !entry.desired);
-        if (!pending.length) return;
-        let timer;
-        const limit = new Promise(resolve => { timer = setTimeout(resolve, closeLimitMs); timer.unref?.(); });
-        const drain = (async () => {
-          for (const entry of pending) {
-            try { await handOffDeleted(entry); } catch (error) { console.warn('Resident hand-off on close:', error.message); }
-          }
-        })();
-        try { await Promise.race([drain, limit]); } finally { clearTimeout(timer); }
+        const pending = [...entries.values()].filter(entry => !entry.desired && entry.ownedOnDelete && entry.record.termId);
+        await Promise.all(pending.map(async entry => {
+          try { await stopPane(entry, { ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on close:', error.message); }
+        }));
       });
       return closing;
     },

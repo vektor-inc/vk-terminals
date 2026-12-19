@@ -2664,7 +2664,7 @@ test('実際の確認ダイアログの聞き直しでキャンセルしたあ�
 // @title しまう常駐ペインの中の要素にフォーカスがあり、要素が消えても、フォーカスは body に残らない
 // @check 「しまう」ボタンにフォーカスがある状態で focus 'none' でしまうと、サイドバーが開いていればカードの本体ボタン、閉じていればメニューボタン（利用者の操作と明示したときだけグリッドの通常ペイン）へ移る。別の場所にあったフォーカスは動かさない。
 test('しまう常駐ペインの「しまう」ボタンにいて、フォーカスなしでしまっても、フォーカスは body に残らない', async () => {
-  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
@@ -2906,7 +2906,7 @@ test('格納ペインを最後に選んで編集を閉じたとき、グリッ�
 // @title 通常ペインが0枚から、表示中の常駐が通常のペインとして残ったとき、「しまう」にいたならそのペインの入力欄へは移らない
 // @check 通常ペインをすべて格納し、サイドバーを閉じて常駐を表示し、「しまう」ボタンにフォーカスがあるまま定義の削除の通知が届くと（利用者の操作によらない）、フォーカスは通常のペインとして残ったそのペインの入力欄ではなくメニューボタンにあり、続けて打った文字はどの端末へも届かない。
 test('通常ペインが0枚の状態から常駐が通常のペインとして残ったとき、「しまう」にいたなら通常ペインの入力欄へ移らず、メニューボタンへ移る', async () => {
-  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
@@ -4365,7 +4365,7 @@ for (const key of ['Enter', ' ', 'Escape']) {
   // @title 押し始めをアプリが見ていない繰り返し（アプリ内ブラウザのページで押し始めたもの）は、常駐の端末へ届かない（A139）
   // @check 常駐のターミナルの入力欄にフォーカスがある状態で、押し始めの keydown が無い Enter・Space・Escape の繰り返しだけが届いても、端末へ1つも送られない。
   test(`押し始めの無い ${key === ' ' ? 'Space' : key} の繰り返しは、常駐の端末へ届かない`, async () => {
-    const running = await launch([residentDefinition('a1', 'Alpha')]);
+    const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
     const { win } = running;
     try {
       await showResidentWithStashedPane(running);
@@ -4380,7 +4380,7 @@ for (const key of ['Enter', ' ', 'Escape']) {
 // @title 通常の Enter でカードを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない（A140）
 // @check カードを Enter で押して常駐の端末へフォーカスが移り、押したままテンキーの Enter を押して離したあとも、通常の Enter の繰り返し（6回）は端末へ届かない。
 test('通常の Enter でカードを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない', async () => {
-  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
   const { win } = running;
   const cdp = await win.context().newCDPSession(win);
   try {
@@ -4446,7 +4446,7 @@ test('サイドバーを閉じて「しまう」にいる間に常駐が自然�
 // @title フォーカスを失ったときの行き先に端末の入力欄を使うのは、利用者がその場で操作したときだけ（A141）
 // @check 通常ペインがグリッドにある状態で、既定ではメニューボタン（サイドバーが開いていればカードの本体ボタン）へ移り、利用者の操作だと明示したときだけ通常ペインの入力欄へ移る。「しまう」を押したときは通常ペインの入力欄へ移る。
 test('フォーカスを失ったときの行き先は、既定では端末の入力欄を使わず、利用者の操作と明示したときだけ使う', async () => {
-  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
@@ -4469,7 +4469,7 @@ test('フォーカスを失ったときの行き先は、既定では端末の�
 // @title 利用者が「しまう」を押したときは、サイドバーが閉じていれば通常ペインの入力欄へ移る（A141）
 // @check サイドバーを閉じた状態で常駐の「しまう」を Enter で押すと、フォーカスは通常ペインの入力欄へ移る。
 test('サイドバーを閉じて「しまう」を押したときは、通常ペインの入力欄へ移る', async () => {
-  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
   const { win } = running;
   try {
     await showResidentWithGridPaneAndClosedSidebar(running);
@@ -4482,7 +4482,7 @@ test('サイドバーを閉じて「しまう」を押したときは、通常�
 // @title 利用者の操作によらずサイドバーが閉じたとき、中にあったフォーカスは常駐の入力欄へ移らず、メニューボタンへ移る（A141）
 // @check 常駐の表示中にサイドバーのボタンへフォーカスがあるまま、サイドバーが自動で閉じる（Esc・メニューボタン以外）と、フォーカスは常駐の入力欄ではなくメニューボタンへ移り、続けて打った文字がどの端末へも届かない。Esc で閉じたときは、今までどおり常駐の入力欄へ移る。
 test('利用者の操作によらずサイドバーが閉じたときは、フォーカスが常駐の入力欄へ移らない（Esc で閉じたときは移る）', async () => {
-  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
   const { win } = running;
   try {
     const added = await showResidentWithStashedPane(running);

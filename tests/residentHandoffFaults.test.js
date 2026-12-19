@@ -64,6 +64,7 @@ function legitTarget(U, cli) {
   if (!saved) return true;
   // 引き継ぎのための根拠（保存された記録）。破棄した候補の起動票のトークンは、その CLI が居なくなれば、ほかの CLI への入力を妨げない。
   const pinned = !!saved.handoff?.candidateToken || saved.handoff?.rollback === true;
+  if (!cli) return true; // ペイン自体が無い（起動の前）。入力の届く先が無い。
   const state = cliState(U, cli);
   if (state === 'none' || state === 'dead') return !pinned;
   if (cli.kind === 'old') return !(state === 'terminating' && cli.signaledFor !== 'plain') && !pinned;
@@ -149,6 +150,7 @@ function snapshotFor(U) {
 }
 
 function buildRuntime(U) {
+  U.restoredRequests = new Set([...U.records.values()].map(v => JSON.parse(v).handoff?.requestId).filter(Boolean)); // 引き継ぎの途中の記録を持って再起動した（その依頼）
   const f = U.flow;
   const readers = createHandoffReaders({ claudeConfigDir: () => U.configDir, firstTurnStepBytes: f.stepBytes || 4 * 1024 * 1024 });
   const files = {
@@ -191,10 +193,9 @@ function buildRuntime(U) {
       if (mode === 'throw') throw new Error('transcript failed');
       // 読み取れない（ファイルが一時的に開けない）。本物の読み取りがその値を返す。
       const file = path.join(U.configDir, 'projects', 'p', `${record.conversationId}.jsonl`);
-      const hidden = `${file}.hidden`;
-      const moved = fs.existsSync(file);
-      if (moved) fs.renameSync(file, hidden);
-      try { return readers.completionSeen(record, requestId); } finally { if (moved) fs.renameSync(hidden, file); }
+      const exists = fs.existsSync(file);
+      if (exists) fs.chmodSync(file, 0o000); // ファイルはあるが開けない（記録が無いのとは別の「一時的に読めない」）
+      try { return readers.completionSeen(record, requestId); } finally { if (exists) fs.chmodSync(file, 0o644); }
     }),
     deliverText: async ({ text, shouldContinue }) => extAsync(U, 'deliver', async () => {
       if (!shouldContinue()) return 'not-sent';
@@ -341,7 +342,7 @@ function probeSync(U, label) {
   const saved = savedRecord(U);
   const cli = currentCli(U);
   // I1: 入力を止めていないとき、入力が届く相手は、判定上の正当な相手であること。
-  if (!holding && saved && !state.restoring && !legitTarget(U, cli)) U.violate('I1', `${label}: 入力を通す状態で、相手が ${describe(U, cli)}（保存: ${JSON.stringify({ h: saved.handoff && { p: saved.handoff.phase, c: !!saved.handoff.candidateToken, r: !!saved.handoff.rollback }, d: (saved.discardedTokens || []).length })}）`);
+  if (!holding && saved && !state.restoring && !legitTarget(U, cli)) U.violate('I1', `${label}: 入力を通す状態で、相手が ${describe(U, cli)}（状態 ${JSON.stringify({ status: state.status, termId: state.termId, restoreError: state.restoreError })}）（保存: ${JSON.stringify({ h: saved.handoff && { p: saved.handoff.phase, c: !!saved.handoff.candidateToken, r: !!saved.handoff.rollback }, d: (saved.discardedTokens || []).length })}）`);
   // 預かった打鍵が消えない（止めている間に打てば、欄へ預かれる）。スマホの送信の予約は止めている間は取れない。
   // I3: 入力を止めている根拠は保存されている。
   if (saved) {
@@ -445,12 +446,19 @@ const FLOWS = {
 function openGateOf(U) { const name = U.flow.gate; let open; U.gates[name] = new Promise(resolve => { open = resolve; }); U.openGate = () => { open(); U.gates[name] = null; }; }
 
 function settleTargets(U) { return !!memState(U) || U.deleted; }
+// 失敗を当てていない（再起動だけの）ときに、落ち着くまでに許す周期数。120 秒の確認の期限（12 周期）に頼らず、数周期で終わること。
+const CLEAN_SETTLE_TICKS = 8;
 async function settle(U, label) {
+  U.cleanSettle = U.restoredRequests?.has(savedRecord(U)?.handoff?.requestId) && U.plan.every(item => item.mode === 'crashBefore' || item.mode === 'crashAfter');
+  U.settleTicks = 0;
+  if (process.env.FAULT_TRACE) console.log('SETTLE', label, U.cleanSettle, U.restoredWithHandoff, U.n, U.log.slice(-3).join(','), JSON.stringify(savedRecord(U)?.handoff || null).slice(0, 120), U.dead);
   U.plan = []; U.percent = 10; U.screenOverride = null; U.launchFails = false; U.requestResult = 'delivered'; U.flow = { ...U.flow, candScreen: null };
   if (U.openGate && U.gates[U.flow.gate]) U.openGate();
   await flush();
   for (let i = 0; i < 40; i += 1) {
     U.time += 10_000;
+    U.settleTicks = i + 1;
+    if (!String(label).endsWith('再起動')) U.firstTicks = i + 1;
     try { await U.rt.tick(); } catch (error) { U.violate('I4', `${label}: 周期の確認が例外になった: ${error.message}`); }
     await flush();
     probeSync(U, `${label} 収束 ${i}`);
@@ -469,6 +477,7 @@ function finalChecks(U, label, side) {
   // 起動の失敗が上限（3 回）に達した常駐は、自動の起動を止めて利用者の操作を待つ（既存の仕様）。収束の対象外。
   if (state.status === 'error' && saved0?.failures >= 3) return;
   // I4: 失敗が収まれば、保留が終わり、入力の固定が残らない。
+  if (U.cleanSettle && U.settleTicks > CLEAN_SETTLE_TICKS) U.violate('I4', `${label}: 失敗を当てていない再起動なのに、落ち着くまでに ${U.settleTicks} 周期かかった（上限 ${CLEAN_SETTLE_TICKS}）`);
   if (U.rt.handoff.isHolding('1') || state.handoff) U.violate('I4', `${label}: 収束しない（handoff=${JSON.stringify(state.handoff)} holding=${U.rt.handoff.isHolding('1')} status=${state.status}）`);
   const saved = savedRecord(U);
   // I10: 落ち着いたあと、保存された会話の CLI が 1 つ生きている。
@@ -500,7 +509,7 @@ function crashAndRestart(U) {
   const lost = new Set(U.typed.filter(text => !U.writes.some(item => item.text === text) && !U.pendingStore.some(item => item.text === text)));
   for (const text of lost) U.excused.add(text);
   const cli = currentCli(U);
-  if (cli?.kind === 'cand' && cliState(U, cli) === 'alive') U.candidateRetainedAtCrash = true; // 候補の CLI が動いたまま、アプリが終了した。
+  if (cli?.kind === 'cand' && cliState(U, cli) === 'alive') U.candidateRetainedAtCrash = U.candidateAcked === true; // 完了印を書き終えた候補が動いたまま、アプリが終了した（まだ応答の無い候補は、仕様どおり元の会話へ戻してよい）。 // 候補の CLI が動いたまま、アプリが終了した。
   U.dead = false; U.onDeath = null; U.plan = []; U.draft = View.createDraftStore(); U.gates = {}; U.openGate = null; U.screenOverride = null;
 }
 const timeBudget = 4000;
@@ -551,7 +560,7 @@ async function runCase(flowName, plan, { restartAfter = false } = {}) {
     const outcome = await Promise.race([body.then(() => 'done'), hang]);
     if (outcome === 'hang') U.violate('CRASH', '終わらない（待ちが外れない）');
   } catch (error) { U.violate('CRASH', error.stack); } finally { clearTimeout(timer); fs.rmSync(caseDir, { recursive: true, force: true }); }
-  return { label, violations: U.violations, log: U.log.slice(), n: U.n };
+  return { label, violations: U.violations, log: U.log.slice(), n: U.n, ticks: U.firstTicks, finalConversation: savedRecord(U)?.conversationId, holding: U.rt?.handoff.isHolding('1') };
 }
 
 // ---- 全件の実行 ----
@@ -625,6 +634,22 @@ test('外部呼び出しの通し番号 × 失敗・終了: 流れの数・件�
   console.log(`# 通し番号の組み合わせテスト: 流れ ${results.flows}、${results.cases} 件（二重の失敗 ${results.doubles} 件）、${Math.round(results.ms)} ms`);
   assert.ok(process.env.FAULT_FILTER || process.env.FAULT_FLOWS || results.cases >= 1000, `件数 ${results.cases}`);
   assert.ok(results.ms < 30_000 || process.env.FAULT_FILTER || process.env.FAULT_FLOWS, `${results.ms} ms`);
+});
+test('再起動: 失敗を当てていない再起動で、新しい会話の返答が無ければ、数周期のうちに元の会話へ戻り、入力の固定が外れる（120 秒の期限を待たない）', async () => {
+  ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-faults-'));
+  try {
+  for (const flow of ['noResponse', 'noAck']) {
+    for (const n of [23, 24]) { // 候補の起動の直後（起動と、その保存の直後に、アプリが終了する）
+      for (const mode of ['crashAfter', 'crashBefore']) {
+        const outcome = await runCase(flow, [{ mode, n }]);
+        assert.deepEqual(outcome.violations.map(v => v.message || String(v)), [], `${flow} ${mode}${n}`);
+        assert.ok(outcome.ticks <= CLEAN_SETTLE_TICKS, `${flow} ${mode}${n}: ${outcome.ticks} 周期`);
+        assert.equal(outcome.finalConversation, ORIGINAL, `${flow} ${mode}${n}: 元の会話へ戻る`);
+        assert.equal(outcome.holding, false, `${flow} ${mode}${n}: 入力の固定が外れる`);
+      }
+    }
+  }
+  } finally { fs.rmSync(ROOT, { recursive: true, force: true }); ROOT = null; }
 });
 test('通し番号 CRASH: テスト自体が例外で止まらず、待ちが外れる', () => expectNone('CRASH'));
 test('通し番号 I1: 確定前の候補・終了中の旧 CLI・戻している途中の CLI へ、入力が届かない', () => expectNone('I1'));

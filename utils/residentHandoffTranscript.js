@@ -233,7 +233,7 @@ function feedFirstTurnBytes(scan, bytes) {
 /**
  * 記録の先頭から、最初のターンの終わりまで行単位で読み進める（続きは scan に残り、次の呼び出しが続けて読む）。
  * 1 回の呼び出しで読むのは stepBytes まで。最初のターンの終わりで止め、maxBytes まで読んでも終わらなければ 'limit' を返す（黙って失敗にしない）。
- * @returns {{state: 'unreadable'|'limit'|'pending'|'done', final: string|null}} done: 最初のターンが終わった / pending: 続きを次の周期で読む（記録の終わりまで読んだ場合を含む）
+ * @returns {{state: 'unreadable'|'limit'|'pending'|'done', final: string|null, atEnd?: boolean}} done: 最初のターンが終わった / pending: ターンが終わっていない（atEnd=true: 記録の終わりまで読んだ＝今ある記録に最初の応答は無い / atEnd=false: 読み途中で、続きを次の周期で読む）
  */
 function advanceFirstTurn(file, scan, { stepBytes = FIRST_TURN_STEP_BYTES, maxBytes = FIRST_TURN_MAX_BYTES } = {}) {
   const opened = openTranscript(file);
@@ -252,7 +252,8 @@ function advanceFirstTurn(file, scan, { stepBytes = FIRST_TURN_STEP_BYTES, maxBy
     if (scan.done) return { state: 'done', final: firstTurnFinalOf(scan) };
     if (scan.offset >= maxBytes) return { state: 'limit', final: null };
     // 記録の終わりまで読んで、ターンの終わり（次の発言）が無い場合も、ここまでの最終本文を返す（Claude Code は最後の assistant の終了を示す値で判定する）。
-    return { state: 'pending', final: scan.offset >= stat.size && scan.engine === 'claude' ? firstTurnFinalOf(scan) : null };
+    const atEnd = scan.offset >= stat.size;
+    return { state: 'pending', atEnd, final: atEnd && scan.engine === 'claude' ? firstTurnFinalOf(scan) : null };
   } catch (_) { return { state: 'unreadable', final: null }; } finally { try { fs.closeSync(opened.fd); } catch (_) { /* 閉じられなければ捨てる */ } }
 }
 

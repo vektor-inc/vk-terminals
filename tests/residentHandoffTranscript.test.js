@@ -206,3 +206,26 @@ test('A3（4 回目）: 知識の読み込みで 2 MiB を超えた通常の最�
   for (let i = 0; i < 6; i += 1) outcomes.push(limited.completionSeen(record, requestId));
   assert.ok(outcomes.includes('limit'), `上限を超えたら、確かめられない旨を明示する（${outcomes.join(',')}）`);
 });
+
+test('A3（6 回目）: completionSeen は、読み途中（reading）と、記録の終わりまで読んでも応答が無い・記録がまだ無い（unanswered）と、一時的に読めない（unreadable）を分ける', t0 => {
+  const { createHandoffReaders } = require('../utils/residentHandoffReaders');
+  const config = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-handoff-seen-'));
+  t0.after(() => fs.rmSync(config, { recursive: true, force: true }));
+  fs.chmodSync(config, 0o700);
+  const project = path.join(config, 'projects', '-tmp-x');
+  fs.mkdirSync(project, { recursive: true, mode: 0o700 });
+  const requestId = '0a0b0c0d-0e0f-4a0b-8c0d-0e0f0a0b0c0d';
+  const record = { engine: 'claude', conversationId: ID };
+  const readers = createHandoffReaders({ claudeConfigDir: () => config });
+  assert.equal(readers.completionSeen(record, requestId), 'unanswered', '記録のファイルがまだ無い');
+  assert.equal(readers.completionSeen({ engine: 'claude', conversationId: null }, requestId), 'unanswered', '会話 ID が未定');
+  const file = path.join(project, `${ID}.jsonl`);
+  fs.writeFileSync(file, userTurn('依頼') + claudeToolUse, { mode: 0o600 });
+  assert.equal(readers.completionSeen(record, requestId), 'unanswered', '記録の終わりまで読んでも、最初のターンが終わっていない');
+  const filler = line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'x'.repeat(100 * 1024) }] } });
+  fs.writeFileSync(file, userTurn('依頼') + claudeToolUse + filler.repeat(20), { mode: 0o600 });
+  const small = createHandoffReaders({ claudeConfigDir: () => config, firstTurnStepBytes: 64 * 1024 });
+  assert.equal(small.completionSeen(record, requestId), 'reading', '読み取りの枠で途中まで読んだ');
+  fs.chmodSync(file, 0o000);
+  try { assert.equal(readers.completionSeen({ ...record }, requestId), 'unreadable', 'ファイルはあるが開けない'); } finally { fs.chmodSync(file, 0o600); }
+});

@@ -420,12 +420,13 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   }
 
   // 候補の最初のターンの最終応答に、完了印があるか。
-  //   'ack': 印がある / 'no-ack': 最初のターンが終わり、印が無い / 'pending': まだ読み途中（続きを次の周期で読む・ターンが終わっていない）
-  //   'unreadable': 記録を読めない・会話 ID が未定（一時的かもしれない） / 'limit': 読み取りの上限まで読んでも最初のターンが終わらない。
+  //   'ack': 印がある / 'no-ack': 最初のターンが終わり、印が無い / 'reading': まだ読み途中（続きを次の周期で読む）
+  //   'unanswered': 記録の終わりまで読んでも最初のターンが終わっていない・記録がまだ無い・会話 ID が未定（今ある記録に応答は無い）
+  //   'unreadable': 記録を読めない（一時的かもしれない） / 'limit': 読み取りの上限まで読んでも最初のターンが終わらない。
   // 旧い形の値（true / false / null）も同じ意味に直す。例外は 'unreadable'。
   async function candidateResponded(entry, handoff) {
     const record = entry.record;
-    if (!handoff.candidateId) return 'unreadable';
+    if (!handoff.candidateId) return 'unanswered';
     let value;
     try { value = await deps.completionSeen({ record: { ...record, conversationId: handoff.candidateId }, requestId: handoff.requestId }); } catch (error) {
       console.warn('Resident handoff confirm:', error.message);
@@ -433,7 +434,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     }
     if (value === true) return 'ack';
     if (value === false) return 'no-ack';
-    return ['ack', 'no-ack', 'pending', 'limit'].includes(value) ? value : 'unreadable';
+    if (value === 'pending') return 'reading'; // 旧い名前
+    return ['ack', 'no-ack', 'reading', 'unanswered', 'limit'].includes(value) ? value : 'unreadable';
   }
 
   // 最初のターンが読み取りの上限まで読んでも終わらない。確かめられないため、黙って待たず、ここで元の会話へ戻す（帯に失敗を出す）。
@@ -539,7 +541,13 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       if (stale()) return true;
       const verdict = screenVerdict(snapshot);
       if (verdict === 'rollback') return beginRollback(entry) ? true : 'wait';
-      if (verdict === 'wait') return waitOrRollback();
+      if (verdict === 'wait') {
+        // 画面の状態を判別できなくても、新しい会話に応答が無いと確かめられたなら、確定できる材料は無い。元の会話へ戻す（戻す間も入力は固定のまま）。
+        const early = await candidateResponded(entry, handoff);
+        if (stale()) return true;
+        if (early === 'unanswered' || early === 'no-ack') return beginRollback(entry) ? true : 'wait';
+        return waitOrRollback();
+      }
     }
     const seen = await candidateResponded(entry, handoff);
     if (stale()) return true;
@@ -554,7 +562,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       }
       return confirm(entry, record.handoff) ? true : 'wait'; // 保存できなければ確定せず、次の周期でやり直す。
     }
-    if (seen === 'pending' || seen === 'unreadable') return waitOrRollback();
+    // アプリの再起動をまたいだ復旧では、応答が無い（unanswered）なら、仕様どおり待たずに元の会話へ戻す。読み途中・一時的に読めないときだけ期限まで読み直す。
+    if (seen === 'reading' || seen === 'unreadable') return waitOrRollback();
     // 最初のターンが終わっても印が無い。候補の起動票がペインに付いている、またはペインが無い: 旧 CLI はもう居ない。元の会話を開き直す。
     // 別のトークンのペイン（終了中かもしれない旧 CLI）も、終了を確かめられないため、同じく元の会話で開き直す（入力は固定したまま）。
     return beginRollback(entry) ? true : 'wait';

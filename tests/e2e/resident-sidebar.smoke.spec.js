@@ -2387,7 +2387,10 @@ test('左サイドバーを閉じている間は Tab / Shift+Tab でサイドバ
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     await expect.poll(async () => (await sidebarState()).open).toBe(false);
     expect((await sidebarState()).inert).toBe(true);
-    await expect.poll(() => win.evaluate(() => document.activeElement === document.body)).toBe(false);
+    // フォーカスの行き先は、表示の最後の描画（requestAnimationFrame）で1回だけ決まる。それまでは閉じたサイドバーの中の要素が残って見えるため、外へ移るのを待つ。
+    await expect.poll(() => win.evaluate(() => !!document.activeElement && document.activeElement !== document.body && !document.activeElement.closest('#sidebar'))).toBe(true);
+    await win.waitForTimeout(300);
+    expect(await win.evaluate(() => document.activeElement === document.body)).toBe(false);
     expect(await insideSidebar()).toBe(false);
     await expectNoEntry();
   } finally { await closeApp(running); }

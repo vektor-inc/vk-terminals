@@ -321,7 +321,8 @@
     //   表示文は見えていなくても毎回控える。表示した瞬間・隠れていたものが見えるようになった瞬間・初回の描画・定義の読み直しでは読まない（前回の控えが無い・見えていなかったため）。
     // - 入力待ちは、同じペイン（termId）の同じ入力待ちが続く間は1回だけ（どちらが先でも）。カードの key も表示文も入力待ちでなくなったとき、またはペインが替わったときに控えを外す。
     // 戻り値は読み上げる文（発生順）。読み上げ領域への入れ方（announce）は呼び出し側。
-    function statusSentences(agent, model, previousKey, previousReason) {
+    // hasCard が false（定義の読み込みに失敗してカードが無い間）は、カード由来の文（入力待ち・異常）を読まない。見出しの表示文は見えていれば読む。
+    function statusSentences(agent, model, previousKey, previousReason, hasCard = true) {
       const id = agent.id;
       const termId = model.state?.termId ?? null;
       const label = model.pane?.label || '';
@@ -331,7 +332,7 @@
       if (view.waitingSaid.has(id) && view.waitingSaid.get(id) !== termId) view.waitingSaid.delete(id);
       const said = view.waitingSaid.get(id) === termId && termId !== null;
       const markWaiting = () => { if (termId !== null) view.waitingSaid.set(id, termId); };
-      const card = view.loaded ? announcement(previousKey, model.key, agent.name, model.state?.error, model.state?.reason, previousReason) : null;
+      const card = view.loaded && hasCard ? announcement(previousKey, model.key, agent.name, model.state?.error, model.state?.reason, previousReason) : null;
       if (card) {
         if (model.key !== 'waiting') sentences.push(card);
         else if (!said) { sentences.push(card); markWaiting(); }
@@ -347,13 +348,14 @@
 
     function syncCards() {
       for (const agent of view.definitions) {
+        // カードが無い間（定義の読み込みに失敗して一覧がエラー表示のとき）も、保持している定義ごとに判定と控えの更新を行う。
+        // 常駐ペインを表示したままでも、見出しの状態の変化を読み上げ、カードが戻ったときに同じ変化を重ねて読まないため。
         const entry = view.cards.get(agent.id);
-        if (!entry) continue;
         const model = modelOf(agent);
         const previous = view.keys.get(agent.id);
         const previousReason = view.reasons.get(agent.id) || '';
-        updateCard(entry, model);
-        for (const text of statusSentences(agent, model, previous, previousReason)) announce(text);
+        if (entry) updateCard(entry, model);
+        for (const text of statusSentences(agent, model, previous, previousReason, !!entry)) announce(text);
         view.keys.set(agent.id, model.key);
         view.reasons.set(agent.id, model.state?.reason || '');
       }
@@ -736,7 +738,9 @@
         return null;
       },
       stateOf(id) { return view.states.get(id) || null; },
+      // 利用者の停止の操作中（応答待ち）か。再開の応答待ちは含まない。
       isOperating(id) { return view.operations.has(id); },
+      isStopping(id) { return view.operations.get(id) === 'stop'; },
       definitionForTermId(termId) {
         const id = this.agentIdForTermId(termId);
         return id ? view.definitions.find(agent => agent.id === id) || null : null;

@@ -6091,14 +6091,14 @@ function closeResidentPane(paneId) {
   const t = terminals[paneId];
   const agentId = residentSidebar?.agentIdForTermId(t?.termId) || null;
   if (isResidentShown(paneId)) {
-    const operating = agentId && residentSidebar.isOperating(agentId);
-    // 利用者の停止操作ではない終了は、復旧で新しいペインになったときに引き継げるよう覚えておく。
+    const stopping = agentId && residentSidebar.isStopping(agentId);
+    // 利用者の停止操作ではない終了（再開の応答待ちの間の終了を含む）は、復旧で新しいペインになったときに引き継げるよう覚えておく。
     // 終了の時点でフォーカスがこのペインのターミナルの中にあったか（入力していたか）を控える。理由（予期しない終了・停止の完了・削除）にかかわらず、
     // 入力していたときはフォーカスを動かさない（'caller'。続けて打つ文字を別のペインやカードへ届けない）。別の場所にいたときは、その場所に残す（'none'）。
     // 復旧で新しいペインになったときの入力の引き継ぎは、利用者の停止以外の終了だけ（residentRecoveryTyping）。
     const typing = terminalPaneIdOfFocus() === paneId;
     hideResidentPane({ focus: typing ? 'caller' : 'none' });
-    if (!operating && agentId) { residentHandoff.arm(agentId, Date.now()); residentRecoveryTyping.set(agentId, typing); }
+    if (!stopping && agentId) { residentHandoff.arm(agentId, Date.now()); residentRecoveryTyping.set(agentId, typing); }
   }
   disposePaneTerminal(paneId);
   if (focusedPaneId === paneId) focusedPaneId = tree?.order?.length ? tree.order[tree.order.length - 1] : null;

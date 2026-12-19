@@ -3831,3 +3831,120 @@ test('完了の読み上げを待つ間に削除の通知が届いたら、読�
     expect(await completionSentences(win)).toEqual([]);
   } finally { await closeApp(running); }
 });
+
+// ---- 第20回・差し戻し（A125 / A127） ----
+const loadFails = win => win.evaluate(() => { window.__fake.calls.readError = '定義を読み込めませんでした。'; return window.__fake.mount.load(); });
+const loadRecovers = win => win.evaluate(() => { window.__fake.calls.readError = null; return window.__fake.mount.load(); });
+const sentenceCount = (win, text) => win.evaluate(text => window.__fake.sentences().filter(s => s === text).length, text);
+
+// @title 定義の読み込みに失敗してカードが無くても、見えている常駐の状態の変化は読み上げる（A125）
+// @check 常駐を表示したまま定義の読み込みが失敗しカードが消えても、実行中・完了を1回ずつ読み上げ、読み込みが直ってカードが戻っても重ねて読まない。
+test('読み込みの失敗でカードが無い間も、見出しの状態の変化は読み上げ、カードが戻っても重ねて読まない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountStatusFake(win, FAKE_LIVE);
+    await loadFails(win);
+    await expect(win.locator('#fake-sidebar-root .resident-card')).toHaveCount(0);
+    await setFakePane(win, { displayStatus: 'running', label: '実行中' });
+    await expect.poll(() => sentenceCount(win, 'Fakeが実行中になりました')).toBe(1);
+    await setFakePane(win, { displayStatus: 'idle', label: '完了' });
+    await expect.poll(() => sentenceCount(win, 'Fakeが完了になりました')).toBe(1);
+    await loadRecovers(win);
+    await expect(win.locator('#fake-sidebar-root .resident-card')).toHaveCount(1);
+    await setFakePane(win, {});
+    await flushAnnounce(win, 'MARK-A125-1');
+    expect([await sentenceCount(win, 'Fakeが実行中になりました'), await sentenceCount(win, 'Fakeが完了になりました')]).toEqual([1, 1]);
+  } finally { await closeApp(running); }
+});
+
+// @title カードが無い間の入力待ちは見出しが1回だけ読み、カードが戻っても重ねない（A125）
+// @check 読み込みの失敗中に入力待ちになったら1回だけ読み、読み込みが直っても、同じ入力待ちが続く間は読まない。
+test('読み込みの失敗中に入力待ちになっても1回だけ読み、カードが戻っても重ねて読まない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountStatusFake(win, FAKE_LIVE);
+    await loadFails(win);
+    await setFakePane(win, { displayStatus: 'waiting', label: '入力待ち' });
+    await expect.poll(() => waitingCount(win)).toBe(1);
+    await loadRecovers(win);
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('入力待ち');
+    await setFakePane(win, {});
+    await flushAnnounce(win, 'MARK-A125-2');
+    expect(await waitingCount(win)).toBe(1);
+  } finally { await closeApp(running); }
+});
+
+// ---- A127: 再開の応答待ちの間の終了は、ふだんの予期しない終了と同じに復旧待ちを登録する ----
+// 主プロセス側の応答だけを、解放されるまで止める（処理そのものは実行する）。
+async function gateOperationReply(running, action) {
+  await running.app.evaluate(({ ipcMain }, channel) => {
+    const original = ipcMain._invokeHandlers.get(channel);
+    const gate = new Promise(resolve => { globalThis.__release ||= {}; globalThis.__release[channel] = resolve; });
+    ipcMain.removeHandler(channel);
+    ipcMain.handle(channel, async (...args) => { const result = await original(...args); await gate; return result; });
+  }, `resident-agents:${action}`);
+}
+const releaseOperationReply = (running, action) => running.app.evaluate((_, channel) => globalThis.__release?.[channel]?.(), `resident-agents:${action}`);
+
+async function startOperationWithShownPane(running, operation) {
+  const { win } = running;
+  await waitResidentsRunning(running, 1);
+  if (operation === 'resume') {
+    await ipc(win, 'stop', 'a1');
+    await expect(card(win, 'a1').locator('.resident-card-toggle')).toHaveText('再開');
+    await gateOperationReply(running, 'resume');
+    await card(win, 'a1').locator('.resident-card-toggle').click();
+    await expect(card(win, 'a1').locator('.resident-card-toggle')).toHaveText('再開しています…');
+    await expect(card(win, 'a1').locator('.resident-card-main')).toHaveAttribute('aria-disabled', 'false', { timeout: 20000 });
+  } else {
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    await gateOperationReply(running, 'stop');
+    await confirmStopOnCard(win, card(win, 'a1'));
+    await expect(card(win, 'a1').locator('.resident-card-toggle')).toHaveText('停止しています…');
+    return;
+  }
+  await card(win, 'a1').locator('.resident-card-main').click();
+  await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+}
+
+for (const typing of [false, true]) {
+  // @title 再開の応答待ちの間に表示中のペインが終了しても、復旧した新しいペインを表示する（A127）
+  // @check 再開の応答待ちの間にカードから開いたペインが予期せず終了したら、15秒以内にできた新しいペインを自動で表示し、入力中だったときだけ入力欄を引き継ぐ。
+  test(`再開の応答待ちの間にペインが予期せず終了しても、新しいペインを表示する（入力${typing ? '中' : 'していない'}）`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')]);
+    const { win } = running;
+    try {
+      await startOperationWithShownPane(running, 'resume');
+      await waitShownPaneFocused(win);
+      const oldTermId = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
+      if (typing) await win.locator('.pane .xterm-helper-textarea').focus();
+      else await win.evaluate(() => document.querySelector('.btn-resident-hide')?.focus());
+      await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), oldTermId);
+      await expect.poll(async () => (await states(win)).find(s => s.id === 'a1')?.termId, { timeout: 60000 }).not.toBe(oldTermId);
+      // 応答はまだ止めたまま。新しいペインが自動で表示される。
+      await expect.poll(() => win.evaluate(old => !!paneFocusMode?.resident && terminals[paneFocusMode.selectedId].termId !== old, oldTermId), { timeout: 20000 }).toBe(true);
+      if (typing) {
+        await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode.selectedId && document.activeElement.classList.contains('xterm-helper-textarea'))).toBe(true);
+      } else {
+        expect(await win.evaluate(() => !!document.activeElement?.closest('.pane') && document.activeElement.classList.contains('xterm-helper-textarea'))).toBe(false);
+      }
+    } finally { await releaseOperationReply(running, 'resume').catch(() => {}); await closeApp(running); }
+  });
+}
+
+// @title 停止の応答待ちの間に表示中のペインが終了しても、新しいペインを勝手に表示しない（A127）
+// @check 利用者の停止の操作中にペインが終了したら、復旧待ちを登録せず、あとからペインができても表示しない。
+test('停止の応答待ちの間にペインが終了しても、新しいペインを表示しない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await startOperationWithShownPane(running, 'stop');
+    // 停止の処理そのものは実行済みで、応答だけを止めている。ペインが片付いたあとに、新しいペインが表示されないことを確かめる。
+    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+    await win.waitForTimeout(1500);
+    expect(await shownResidentCount(win)).toBe(0);
+  } finally { await releaseOperationReply(running, 'stop').catch(() => {}); await closeApp(running); }
+});

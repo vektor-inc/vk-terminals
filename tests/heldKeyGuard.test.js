@@ -3,27 +3,28 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const { createHeldKeyGuard, installHeldKeyGuard, isTextEntry } = require('../renderer/heldKeyGuard');
+const { createHeldKeyGuard, installHeldKeyGuard, isTerminalInput } = require('../renderer/heldKeyGuard');
 
-const el = (tagName, extra = {}) => ({ tagName, isConnected: true, ...extra });
+const el = (tagName, extra = {}) => ({ tagName, isConnected: true, classList: { contains: () => false }, ...extra });
+const term = () => el('TEXTAREA', { classList: { contains: name => name === 'xterm-helper-textarea' } });
 const down = (key, target, extra = {}) => ({ key, target, repeat: false, ...extra });
 const repeat = (key, target, extra = {}) => ({ key, target, repeat: true, ...extra });
 
-test('isTextEntry は textarea・input・contenteditable だけを入力欄とする', () => {
-  assert.equal(isTextEntry(el('TEXTAREA')), true);
-  assert.equal(isTextEntry(el('INPUT')), true);
-  assert.equal(isTextEntry(el('DIV', { isContentEditable: true })), true);
-  assert.equal(isTextEntry(el('BUTTON')), false);
-  assert.equal(isTextEntry(el('BODY')), false);
-  assert.equal(isTextEntry(null), false);
+test('isTerminalInput は xterm の textarea だけをターミナルの入力欄とする', () => {
+  assert.equal(isTerminalInput(term()), true);
+  assert.equal(isTerminalInput(el('TEXTAREA')), false);
+  assert.equal(isTerminalInput(el('INPUT')), false);
+  assert.equal(isTerminalInput(el('DIV', { isContentEditable: true })), false);
+  assert.equal(isTerminalInput(el('BUTTON')), false);
+  assert.equal(isTerminalInput(null), false);
 });
 
-test('入力欄以外で押し始め、いまの対象が別の要素なら、Enter と Space の繰り返しを遮る', () => {
-  for (const key of ['Enter', ' ']) {
+test('ターミナルの入力欄以外で押し始め、いまの対象が別の要素なら、Enter・Space・Escape の繰り返しを遮る', () => {
+  for (const key of ['Enter', ' ', 'Escape']) {
     const guard = createHeldKeyGuard();
     const start = el('BUTTON');
     assert.equal(guard.shouldBlock(down(key, start)), false);
-    assert.equal(guard.shouldBlock(repeat(key, el('TEXTAREA'))), true);
+    assert.equal(guard.shouldBlock(repeat(key, term())), true);
     assert.equal(guard.shouldBlock(repeat(key, el('BUTTON'))), true);
     assert.equal(guard.shouldBlock(repeat(key, el('BODY'))), true);
   }
@@ -36,21 +37,32 @@ test('同じ要素の上での繰り返しは通す。押し始めた要素が D
   assert.equal(guard.shouldBlock(repeat('Enter', start)), false);
   start.isConnected = false;
   assert.equal(guard.shouldBlock(repeat('Enter', start)), true);
-  assert.equal(guard.shouldBlock(repeat('Enter', el('TEXTAREA'))), true);
+  assert.equal(guard.shouldBlock(repeat('Enter', term())), true);
 });
 
-test('入力欄で押し始めた繰り返しは、対象が変わっても通す', () => {
-  const guard = createHeldKeyGuard();
-  guard.shouldBlock(down('Enter', el('TEXTAREA')));
-  assert.equal(guard.shouldBlock(repeat('Enter', el('TEXTAREA'))), false);
-  assert.equal(guard.shouldBlock(repeat('Enter', el('BUTTON'))), false);
+test('ターミナルの入力欄で押し始めた繰り返しは、対象が変わっても通す（Enter・Space・Escape）', () => {
+  for (const key of ['Enter', ' ', 'Escape']) {
+    const guard = createHeldKeyGuard();
+    guard.shouldBlock(down(key, term()));
+    assert.equal(guard.shouldBlock(repeat(key, term())), false);
+    assert.equal(guard.shouldBlock(repeat(key, el('BUTTON'))), false);
+  }
+});
+
+test('ターミナル以外の入力欄（input・textarea・contenteditable・チェックボックス）で押し始めて、対象がターミナルへ移っても遮る。同じ要素の上なら通す', () => {
+  for (const start of [el('INPUT'), el('TEXTAREA'), el('DIV', { isContentEditable: true }), el('INPUT', { type: 'checkbox' })]) {
+    const guard = createHeldKeyGuard();
+    assert.equal(guard.shouldBlock(down('Enter', start)), false);
+    assert.equal(guard.shouldBlock(repeat('Enter', start)), false);
+    assert.equal(guard.shouldBlock(repeat('Enter', term())), true);
+  }
 });
 
 test('ほかのキー・IME の変換中・最初の keydown は遮らない', () => {
   const guard = createHeldKeyGuard();
   guard.shouldBlock(down('Enter', el('BUTTON')));
   assert.equal(guard.shouldBlock(repeat('a', el('TEXTAREA'))), false);
-  assert.equal(guard.shouldBlock(repeat('Escape', el('TEXTAREA'))), false);
+  assert.equal(guard.shouldBlock(repeat('Tab', el('TEXTAREA'))), false);
   assert.equal(guard.shouldBlock(repeat('Enter', el('TEXTAREA'), { isComposing: true })), false);
   assert.equal(guard.shouldBlock(repeat('Enter', el('TEXTAREA'), { keyCode: 229 })), false);
   assert.equal(guard.shouldBlock(down('Enter', el('TEXTAREA'))), false);

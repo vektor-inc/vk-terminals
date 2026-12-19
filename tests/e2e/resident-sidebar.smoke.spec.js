@@ -4089,6 +4089,7 @@ for (const layout of A133_LAYOUTS) {
 const KEY_PARAMS = {
   Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
   ' ': { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
+  Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
 };
 async function holdKey(win, key, { repeats = 6, settle = 500 } = {}) {
   const cdp = await win.context().newCDPSession(win);
@@ -4246,5 +4247,83 @@ test('Space を押し始めたボタンと別のボタンの上で離しても�
     await cdp.detach();
     await win.waitForTimeout(300);
     expect(await win.evaluate(() => window.__clicks)).toEqual([]);
+  } finally { await closeApp(running); }
+});
+
+// ---- A135 追補: Escape・ターミナル以外の入力欄・常駐の表示中の行き先 ----
+const focusWhere = win => win.evaluate(() => {
+  const el = document.activeElement;
+  if (!el || el === document.body) return 'body';
+  if (el.classList.contains('resident-card-main') && el.closest('.resident-card')?.dataset.id === 'a1') return 'card';
+  if (el.id === 'menu-btn') return 'menu';
+  return `other:${el.tagName}.${el.className}`;
+});
+
+// @title サイドバーのボタンで Escape を押し続けてサイドバーを閉じても、常駐の端末へ ESC が届かない（A135 追補）
+// @check 常駐を表示してサイドバーのボタンにフォーカスがある状態で Escape を押し続けると、サイドバーは閉じ、常駐を含むどの端末へも ESC が1つも送られない。
+test('サイドバーのボタンで Escape を押し続けてサイドバーを閉じても、ESC が端末へ届かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    const added = await showResidentWithStashedPane(running);
+    await win.locator(`.stash-item[data-id="${added}"] .btn-stash-restore`).focus();
+    await holdKey(win, 'Escape');
+    expect(await win.evaluate(() => sidebarOpen)).toBe(false);
+    expect(await allInputs(win)).toBe('');
+  } finally { await closeApp(running); }
+});
+
+// @title ターミナルの入力欄で Escape を押し続けたときは、今までどおり届く（A135 追補）
+// @check 常駐のターミナルの入力欄で Escape を押し続けると、繰り返しの分も ESC が端末へ届く。
+test('ターミナルの入力欄で Escape を押し続けたときは、繰り返しが今までどおり届く', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await showResidentWithStashedPane(running);
+    await win.locator('.pane .xterm-helper-textarea').focus();
+    await win.evaluate(() => { window.__inputs = []; });
+    await holdKey(win, 'Escape', { repeats: 6, settle: 200 });
+    expect((await allInputs(win)).split('\x1b').length - 1).toBeGreaterThanOrEqual(7);
+  } finally { await closeApp(running); }
+});
+
+// @title ターミナル以外の入力欄で Enter を押し続けて、フォーカスがターミナルへ移っても、繰り返しが端末へ届かない（A135 追補）
+// @check 検索などの入力欄で Enter を押して確定し、フォーカスが常駐のターミナルへ移っても、押し続けた Enter が端末へ届かない。
+test('ターミナル以外の入力欄で Enter を押し続けて、フォーカスがターミナルへ移っても、端末へ届かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await showResidentWithStashedPane(running);
+    await win.evaluate(() => {
+      const input = document.createElement('input');
+      input.id = 'held-search'; input.type = 'text';
+      input.style.cssText = 'position:fixed;top:0;left:0;z-index:99999';
+      // 確定の Enter で、フォーカスがターミナルへ移る（検索の確定で結果の端末へ移る動きを模す）。
+      input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.repeat) document.querySelector('.pane .xterm-helper-textarea').focus(); });
+      document.body.appendChild(input);
+      input.focus();
+    });
+    await holdKey(win, 'Enter', { repeats: 6, settle: 200 });
+    expect(await win.evaluate(() => document.activeElement.classList.contains('xterm-helper-textarea'))).toBe(true);
+    expect(await allInputs(win)).toBe('');
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐の表示中に、格納した通常ペインを自分で閉じたあと、フォーカスはカードかメニューボタンにある（A135 追補）
+// @check 常駐を表示したまま格納した通常ペインの「閉じる」を押すと、フォーカスは常駐の入力欄ではなくカードの本体ボタン（無ければメニューボタン）へ移り、次に押した Enter が常駐の端末へ届かない。
+test('常駐の表示中に格納ペインを自分で閉じたあと、フォーカスはカードかメニューボタンにあり、次の Enter が届かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    const added = await showResidentWithStashedPane(running);
+    await win.locator(`.stash-item[data-id="${added}"] .btn-close`).focus();
+    await win.keyboard.press('Enter');
+    await expect(win.locator(`.stash-item[data-id="${added}"]`)).toHaveCount(0);
+    await win.waitForTimeout(500);
+    expect(['card', 'menu']).toContain(await focusWhere(win));
+    await win.evaluate(() => { window.__inputs = []; });
+    await win.keyboard.press('Enter');
+    await win.waitForTimeout(300);
+    expect(await allInputs(win)).toBe('');
   } finally { await closeApp(running); }
 });

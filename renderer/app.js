@@ -86,7 +86,7 @@ const { createWideState, planWideRestore, layoutBeforeWide, forgetWidePane } = w
 const ResidentPaneView = window.VKResidentPaneView;
 const ResidentHandoff = window.VKResidentHandoff;
 const residentHandoff = ResidentHandoff.create(); // 表示操作の世代を持ち、終了後の復旧で引き継ぐか決める
-// Enter / Space の押しっぱなしを、押し始めた場所と別の場所へ届けない。他の keydown の capture より前に登録する（Escape・フォーカストラップ・下の表示操作の記録は、遮った繰り返しを受けない）。
+// Enter / Space / Escape の押しっぱなしを、押し始めた場所と別の場所へ届けない。他の keydown の capture より前に登録する（Escape・フォーカストラップ・下の表示操作の記録は、遮った繰り返しを受けない）。
 window.VKHeldKeyGuard.installHeldKeyGuard(document, window);
 // 利用者が通常ペインのクリック・キー入力・格納一覧からの復帰・新規ペインの操作などを始めたら、表示を選び直したものとして記録する。
 // 個別の入口へ足すと漏れるため、実際の利用者の操作（isTrusted）を文書全体で1か所に集めて受ける。内部の自動フォーカス・並びの復元は対象外。
@@ -5990,24 +5990,22 @@ function focusAfterResidentHidden(agentId = null) {
   if (isFocusLost()) document.getElementById('menu-btn')?.focus();
 }
 
-// render() の前に captureRenderFocus で控えた要素を、描画のあとに戻す。戻せず失われたままのときの行き先は、きっかけで分ける。
-// 利用者の操作（userInitiated）: 常駐の表示中は表示中の常駐ペインの入力欄へ、それ以外は「しまう」のあとと同じ行き先へ移す。
-// 利用者の操作によらない（ペインの自然な終了・HTTP API による終了と追加）: 押したキーを入力欄へ届けないよう、ターミナルの入力欄へは移さない。
-//   常駐の表示中は、その常駐のカード（見えていれば）→メニューボタン、表示していないときはメニューボタンへ移す。
-// 元の要素（ターミナルの入力欄を含む）へ戻せたときは、どちらでもそのまま。元からフォーカスが無かった（saved が null）ときと、別の場所へ移っていたときは動かさない。
+// render() の前に captureRenderFocus で控えた要素を、描画のあとに戻す。元からフォーカスが無かった（saved が null）ときと、別の場所へ移っていたときは動かさない。
+// 元の要素（ターミナルの入力欄を含む）へ戻せたときは、そのまま。戻せず失われたままのときの行き先は次のとおり。
+//   常駐の表示中（利用者の操作かどうかによらない）: 押したキーが常駐へ届かないよう入力欄へは移さず、その常駐のカードの本体ボタン（サイドバーが開いて見えているとき）、無ければメニューボタンへ移す。
+//   常駐を表示していないとき: 利用者の操作（userInitiated）なら「しまう」のあとと同じ行き先へ、利用者の操作によらない（ペインの自然な終了・HTTP API による終了と追加）なら、通常ペインの入力欄へは移さずメニューボタンへ移す。
 function restoreFocusAfterRender(saved, { userInitiated = true } = {}) {
   if (!saved) return;
   restoreRenderFocus(saved);
   if (!isFocusLost()) return;
   const shownId = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
-  if (!userInitiated) {
+  if (shownId || !userInitiated) {
     const agentId = shownId ? residentSidebar?.agentIdForTermId(terminals[shownId]?.termId) || null : null;
     if (sidebarOpen && agentId && residentSidebar.focusMainButton(agentId)) return;
     document.getElementById('menu-btn')?.focus();
     return;
   }
-  if (shownId && terminals[shownId]) focusPane(shownId);
-  if (isFocusLost()) focusAfterResidentHidden(null);
+  focusAfterResidentHidden(null);
 }
 
 // 停止・削除で termId が消えたものはしまい、復旧で別の termId になったものは新しいペインへ引き継ぐ。

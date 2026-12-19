@@ -320,15 +320,17 @@ function animateLayoutChange(update, { direction = 'enter', shouldAnimate = () =
 }
 
 // 左サイドバーの inert は「閉じている、またはブラウザの全面表示で隠れている」の1か所で決める（モーダルの inert は body 直下の要素だけに付くため、これとは重ならない）。
-// 閉じる瞬間にフォーカスが中にあれば、inert にする前に行き先へ移す（そのまま付けるとフォーカスが body へ落ちる）。行き先は、常駐ペインの表示中はそのペイン、そうでなければメニューボタン。
+// 閉じる瞬間にフォーカスが中にあれば、inert にする前に行き先へ移す（そのまま付けるとフォーカスが body へ落ちる）。行き先は、利用者がその場でサイドバーを閉じる操作（Esc・メニューボタン）をし、常駐ペインを表示中のときはそのペイン、それ以外（幅に合わせた自動の閉じ・HTTP API の格納など）はメニューボタン（自動で端末の入力欄へ移すと、次に押したキーが意図しない端末へ入るため）。
 // 全面表示のときは、上の復帰先の保存と、全面表示のツールバーへのフォーカスが既に扱うので、ここでは移さない。
 // 閉じるときのフォーカスの行き先は、ここで1回だけ決める。移した場合は印を残し、setSidebarOpen の focusAfterLayout（メニューボタンへ戻す動き）が重ねて動かさないようにする。
 let sidebarFocusSettledOnClose = false;
+// 今の開閉が、利用者がその場でサイドバーを閉じる・開く操作（setSidebarOpen の userInitiated）によるものか。
+let sidebarToggledByUser = false;
 function syncSidebarInert(aside, overlay) {
   const inert = overlay || !sidebarOpen;
   if (inert && !aside.inert && !overlay && aside.contains(document.activeElement)) {
     const shown = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
-    if (shown && terminals[shown]) focusPane(shown);
+    if (shown && terminals[shown] && sidebarToggledByUser) focusPane(shown);
     else document.getElementById('menu-btn')?.focus();
     sidebarFocusSettledOnClose = true;
   }
@@ -3551,7 +3553,8 @@ function createResidentAgentsGroup() {
     onAgentState: handleResidentAgentState,
     onDefinitionsLoaded: refreshResidentPaneNames,
     // 戻し先が使えず（サイドバーが閉じているなど）フォーカスが body のままのときの行き先。
-    focusFallback: agentId => { if (isFocusLost()) focusAfterResidentHidden(agentId ?? null); },
+    // 呼ぶのは、利用者が確認ダイアログ・編集画面を閉じたときだけ（利用者の操作の結果）。
+    focusFallback: agentId => { if (isFocusLost()) focusAfterResidentHidden(agentId ?? null, { userInitiated: true }); },
   });
   residentSidebar.load();
   return residentSidebar.section;
@@ -4595,6 +4598,7 @@ function setSidebarOpen(open, options = {}) {
   }
   sidebarOpen = !!open;
   sidebarFocusSettledOnClose = false;
+  sidebarToggledByUser = options.userInitiated === true;
   root?.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();
   btn?.setAttribute('aria-expanded', sidebarOpen ? 'true' : 'false');
@@ -4688,13 +4692,13 @@ function setupSidebarMenu() {
   const btn = document.getElementById('menu-btn');
   if (btn) {
     // 保留中のレイアウト切り替えが後から走ってサイドバーの操作を巻き戻さないよう、先に打ち切る（issue #629）。
-    btn.addEventListener('click', () => { cancelLayoutTransition(); setSidebarOpen(!sidebarOpen, { focusFirst: true }); });
+    btn.addEventListener('click', () => { cancelLayoutTransition(); setSidebarOpen(!sidebarOpen, { focusFirst: true, userInitiated: true }); });
   }
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || !sidebarOpen) return;
     event.preventDefault();
     cancelLayoutTransition();
-    setSidebarOpen(false, { focusToggle: true });
+    setSidebarOpen(false, { focusToggle: true, userInitiated: true });
   });
   VKIpc.on('menu:update', (sections) => {
     sidebarMenuSections = Array.isArray(sections) ? sections : [];
@@ -5661,7 +5665,7 @@ function togglePaneFocusMode(paneId) {
   residentHandoff.noteDisplayChoice();
   // 常駐の表示は専用の「しまう」で解除する。通常ペインの単独表示とは混ぜない。
   if (paneFocusMode?.resident) {
-    hideResidentPane({ focus: 'auto' });
+    hideResidentPane({ focus: 'auto', userInitiated: true });
     return;
   }
   if (terminals[paneId]?.resident) return;
@@ -5936,7 +5940,8 @@ function terminalPaneIdOfFocus() {
 // focus は 'auto'（サイドバーが開いていればカードの本体ボタン、閉じていればグリッドのペイン）・
 // 'none'（描画で外れたフォーカスだけ戻し、戻せず失われたときは行き先へ移す）・
 // 'caller'（フォーカスの行き先は呼び出し元が決めるため、ここでは行き先へ移さない）。
-function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
+// userInitiated は、利用者がその場で「しまう」などを操作したときだけ true（行き先に通常ペインの入力欄を使ってよい）。自然な終了・停止の完了・削除・復旧の失敗は既定の false。
+function hideResidentPane({ focus = 'auto', focusPaneId = null, userInitiated = false } = {}) {
   flushPendingLayoutUpdate();
   const view = paneFocusMode;
   if (!view?.resident || !tree) return;
@@ -5958,7 +5963,7 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
   // 再描画でフォーカスを失っただけなら戻す（残った要素はそのまま、作り直した要素は同じ ID・種別の新しい要素へ）。ペインごと消えた要素には戻さない。
   restoreRenderFocus(focusedBefore);
   // しまった常駐ペインの中の要素（「しまう」ボタンなど）にフォーカスがあり、要素が消えて失われたときだけ、上と同じ順で行き先へ移す（別の場所にあったフォーカスは動かさない）。
-  if (focus === 'none' && focusedBefore && isFocusLost()) focusAfterResidentHidden(agentId);
+  if (focus === 'none' && focusedBefore && isFocusLost()) focusAfterResidentHidden(agentId, { userInitiated });
   // フォーカスがグリッドのペインのターミナルの入力欄に残った（格納項目から DOM を再利用して戻った）ときは、
   // アプリの「フォーカス中のペイン」と枠も同じペインに揃える（打った文字が入るペインと枠を食い違わせない）。
   if (!focusPaneId) {
@@ -5970,42 +5975,41 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null } = {}) {
     if (focusPaneId && paneExists(focusPaneId)) { focusPane(focusPaneId); return; }
     if (focus !== 'auto') return;
     // 描画を待つ間に利用者が別の場所へ移っていたら奪わない（フォーカスが失われたままのときだけ行き先へ移す）。
-    if (isFocusLost()) focusAfterResidentHidden(agentId);
+    if (isFocusLost()) focusAfterResidentHidden(agentId, { userInitiated });
   });
 }
 
 const isFocusLost = () => !document.activeElement || document.activeElement === document.body;
-// フォーカスを失ったときの行き先（body に残さない）。サイドバーが開いていればカードの本体ボタン、無ければグリッドの通常ペイン、どちらも無ければメニューボタン。
-function focusAfterResidentHidden(agentId = null) {
+// フォーカスを失ったときの行き先（body に残さない）の唯一の決まり。
+//   サイドバーが開いて見えていれば、その常駐のカードの本体ボタン。
+//   無ければ、利用者がその場で「しまう」・確認や編集画面を閉じるなどの操作をしたとき（userInitiated: true）だけ、画面に出ている通常ペインの入力欄。
+//   それ以外（既定。ペインの自然な終了・停止の完了・削除・復旧・HTTP API の操作）と、常駐の表示中は、メニューボタン。
+// 自動で端末の入力欄へ移すと、利用者が次に押した Enter や文字が、意図しない端末へ入るため。
+function focusAfterResidentHidden(agentId = null, { userInitiated = false } = {}) {
   if (sidebarOpen && agentId && residentSidebar.focusMainButton(agentId)) return;
-  // 代わりの行き先は、画面に出ていて入力欄へフォーカスできる、常駐でない通常ペインのうち、フォーカス中のペイン（使えなければ先頭）。
-  // 表示中の常駐ペインは候補にしない（終了・しまう途中のペインを経由させない）。
-  const candidates = (tree?.order || []).filter(id => {
-    if (!terminals[id] || terminals[id].resident) return false;
-    const pane = document.querySelector(`.pane[data-id="${CSS.escape(id)}"]`);
-    return isFocusableNow(pane) && !!pane.querySelector('.xterm-helper-textarea');
-  });
-  const target = candidates.includes(focusedPaneId) ? focusedPaneId : candidates[0];
-  if (target) focusPane(target);
+  if (userInitiated && !paneFocusMode?.resident) {
+    // 代わりの行き先は、画面に出ていて入力欄へフォーカスできる、常駐でない通常ペインのうち、フォーカス中のペイン（使えなければ先頭）。
+    const candidates = (tree?.order || []).filter(id => {
+      if (!terminals[id] || terminals[id].resident) return false;
+      const pane = document.querySelector(`.pane[data-id="${CSS.escape(id)}"]`);
+      return isFocusableNow(pane) && !!pane.querySelector('.xterm-helper-textarea');
+    });
+    const target = candidates.includes(focusedPaneId) ? focusedPaneId : candidates[0];
+    if (target) focusPane(target);
+  }
   if (isFocusLost()) document.getElementById('menu-btn')?.focus();
 }
 
 // render() の前に captureRenderFocus で控えた要素を、描画のあとに戻す。元からフォーカスが無かった（saved が null）ときと、別の場所へ移っていたときは動かさない。
-// 元の要素（ターミナルの入力欄を含む）へ戻せたときは、そのまま。戻せず失われたままのときの行き先は次のとおり。
-//   常駐の表示中（利用者の操作かどうかによらない）: 押したキーが常駐へ届かないよう入力欄へは移さず、その常駐のカードの本体ボタン（サイドバーが開いて見えているとき）、無ければメニューボタンへ移す。
-//   常駐を表示していないとき: 利用者の操作（userInitiated）なら「しまう」のあとと同じ行き先へ、利用者の操作によらない（ペインの自然な終了・HTTP API による終了と追加）なら、通常ペインの入力欄へは移さずメニューボタンへ移す。
+// 元の要素（ターミナルの入力欄を含む）へ戻せたときは、そのまま。戻せず失われたままのときの行き先は focusAfterResidentHidden の決まりに従う
+// （利用者の操作（userInitiated）で、常駐を表示していないときだけ通常ペインの入力欄を使える。常駐の表示中は、その常駐のカード→メニューボタン）。
 function restoreFocusAfterRender(saved, { userInitiated = true } = {}) {
   if (!saved) return;
   restoreRenderFocus(saved);
   if (!isFocusLost()) return;
   const shownId = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
-  if (shownId || !userInitiated) {
-    const agentId = shownId ? residentSidebar?.agentIdForTermId(terminals[shownId]?.termId) || null : null;
-    if (sidebarOpen && agentId && residentSidebar.focusMainButton(agentId)) return;
-    document.getElementById('menu-btn')?.focus();
-    return;
-  }
-  focusAfterResidentHidden(null);
+  const agentId = shownId ? residentSidebar?.agentIdForTermId(terminals[shownId]?.termId) || null : null;
+  focusAfterResidentHidden(agentId, { userInitiated });
 }
 
 // 停止・削除で termId が消えたものはしまい、復旧で別の termId になったものは新しいペインへ引き継ぐ。
@@ -6776,7 +6780,7 @@ function renderLeaf(node) {
 
   header.querySelector('.btn-resident-hide')?.addEventListener('click', e => {
     e.stopPropagation();
-    hideResidentPane({ focus: 'auto' });
+    hideResidentPane({ focus: 'auto', userInitiated: true });
   });
   header.querySelector('.btn-focus-mode')?.addEventListener('click', e => {
     e.stopPropagation();

@@ -2662,7 +2662,7 @@ test('実際の確認ダイアログの聞き直しでキャンセルしたあ�
 
 // ---- フォーカスを body に残さない（しまう・編集画面を閉じる） ----
 // @title しまう常駐ペインの中の要素にフォーカスがあり、要素が消えても、フォーカスは body に残らない
-// @check 「しまう」ボタンにフォーカスがある状態で focus 'none' でしまうと、サイドバーが開いていればカードの本体ボタン、閉じていればグリッドの通常ペインへ移る。別の場所にあったフォーカスは動かさない。
+// @check 「しまう」ボタンにフォーカスがある状態で focus 'none' でしまうと、サイドバーが開いていればカードの本体ボタン、閉じていればメニューボタン（利用者の操作と明示したときだけグリッドの通常ペイン）へ移る。別の場所にあったフォーカスは動かさない。
 test('しまう常駐ペインの「しまう」ボタンにいて、フォーカスなしでしまっても、フォーカスは body に残らない', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha')]);
   const { win } = running;
@@ -2673,8 +2673,9 @@ test('しまう常駐ペインの「しまう」ボタンにいて、フォー�
       await waitShownPaneFocused(win);
       await win.locator('.pane .btn-resident-hide').focus();
     };
-    const hideQuietly = async () => {
-      await win.evaluate(() => hideResidentPane({ focus: 'none' }));
+    // userInitiated は、利用者がその場で「しまう」などを操作したときだけ true（通常ペインの入力欄を行き先に使える）。既定は false。
+    const hideQuietly = async (userInitiated = false) => {
+      await win.evaluate(userInitiated => hideResidentPane({ focus: 'none', userInitiated }), userInitiated);
       await expect.poll(() => win.evaluate(() => !!paneFocusMode?.resident)).toBe(false);
       await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     };
@@ -2682,13 +2683,23 @@ test('しまう常駐ペインの「しまう」ボタンにいて、フォー�
     await showAndFocusHide();
     await hideQuietly();
     await expect(card(win, 'a1').locator('.resident-card-main')).toBeFocused();
-    // 閉じている: グリッドの通常ペイン。
+    // 閉じている: 利用者の操作によらないときはメニューボタン（通常ペインの入力欄へは移さない）、利用者の操作のときはグリッドの通常ペイン。
     await showAndFocusHide();
     await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
     await expect.poll(() => sidebarInert(win)).toBe(true);
     await win.waitForTimeout(800);
     await win.locator('.pane .btn-resident-hide').focus();
     await hideQuietly();
+    expect(await win.evaluate(() => document.activeElement?.id)).toBe('menu-btn');
+    // サイドバーを開き直してカードから表示し、もう一度閉じて、利用者の操作としてしまう。
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(false);
+    await showAndFocusHide();
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(800);
+    await win.locator('.pane .btn-resident-hide').focus();
+    await hideQuietly(true);
     expect(await win.evaluate(() => document.activeElement?.closest('.pane')?.dataset.id === focusedPaneId && !terminals[focusedPaneId].resident)).toBe(true);
     // 別の場所にあったフォーカスは動かさない。
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
@@ -2892,9 +2903,9 @@ test('格納ペインを最後に選んで編集を閉じたとき、グリッ�
   } finally { await closeApp(running); }
 });
 
-// @title 通常ペインが0枚から、表示中の常駐が通常のペインとして残ったとき、そのペインへ移る
-// @check 通常ペインをすべて格納し、サイドバーを閉じて常駐を表示し、「しまう」ボタンにフォーカスがあるまま定義の削除の通知が届くと、フォーカスはメニューボタンではなく、通常のペインとして残ったそのペインにある。
-test('通常ペインが0枚の状態から常駐が通常のペインとして残ったとき、メニューボタンではなくそのペインへ移る', async () => {
+// @title 通常ペインが0枚から、表示中の常駐が通常のペインとして残ったとき、「しまう」にいたならそのペインの入力欄へは移らない
+// @check 通常ペインをすべて格納し、サイドバーを閉じて常駐を表示し、「しまう」ボタンにフォーカスがあるまま定義の削除の通知が届くと（利用者の操作によらない）、フォーカスは通常のペインとして残ったそのペインの入力欄ではなくメニューボタンにあり、続けて打った文字はどの端末へも届かない。
+test('通常ペインが0枚の状態から常駐が通常のペインとして残ったとき、「しまう」にいたなら通常ペインの入力欄へ移らず、メニューボタンへ移る', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha')]);
   const { win } = running;
   try {
@@ -2909,10 +2920,13 @@ test('通常ペインが0枚の状態から常駐が通常のペインとして�
     await win.waitForTimeout(800);
     await win.locator('.pane .btn-resident-hide').focus();
     await sendDeletionNotices(running, 'a1', termId);
-    await expect.poll(() => win.evaluate(termId => {
-      const pane = document.activeElement?.closest('.pane');
-      return !!pane && !terminals[pane.dataset.id].resident && String(terminals[pane.dataset.id].termId) === String(termId);
-    }, termId), { timeout: 5000 }).toBe(true);
+    await expect.poll(() => win.evaluate(termId => Object.values(terminals).some(t => !t.resident && String(t.termId) === String(termId)), termId), { timeout: 5000 }).toBe(true);
+    await win.waitForTimeout(500);
+    expect(await win.evaluate(() => document.activeElement?.id)).toBe('menu-btn');
+    await recordTerminalInput(win);
+    await win.keyboard.type('zq');
+    await win.waitForTimeout(300);
+    expect(await win.evaluate(() => window.__inputs)).toEqual([]);
   } finally { await closeApp(running); }
 });
 
@@ -4011,12 +4025,15 @@ for (const layout of ['サイドバーを閉じている', '常駐と格納の�
 // ---- A133: 復旧でフォーカスが失われたときの行き先は、その常駐のカードが見えていればカードの本体ボタン ----
 // 終了から復旧までの間に通常のペインを足して入力欄へフォーカスを入れ、復旧でそのペインが格納一覧へ移って戻せなくなる状況を作る。
 // 復旧した新しい常駐ペインの表示（引き継ぎの待ちの消費）を止める。通知が届いたら内容を控え、release で改めて処理する。
+// 控えている間も引き継ぎの15秒の期限が進むと、負荷が高いときに期限切れで表示されず誤って落ちるため、
+// 期限の判定に渡す時刻は、控え始めた時刻に固定する（控えを外したあとの処理も同じ時刻で判定する）。
 const holdRecoveredPaneNotice = (win, oldTermId) => win.evaluate(oldTermId => {
   const original = residentHandoff.take.bind(residentHandoff);
+  const frozenNow = Date.now();
   window.__heldRecovery = null;
   residentHandoff.take = args => {
     if (args?.next?.termId != null && String(args.next.termId) !== String(oldTermId)) window.__heldRecovery = { id: args.id, next: args.next };
-    return window.__heldRecovery ? null : original(args);
+    return window.__heldRecovery ? null : original({ ...args, now: frozenNow });
   };
   window.__releaseTake = () => { residentHandoff.take = original; };
 }, oldTermId);
@@ -4326,5 +4343,166 @@ test('常駐の表示中に格納ペインを自分で閉じたあと、フォ�
     await win.keyboard.press('Enter');
     await win.waitForTimeout(300);
     expect(await allInputs(win)).toBe('');
+  } finally { await closeApp(running); }
+});
+
+// ---- 第23回: 記録の無い繰り返し・同じ名前の別のキー・自動でしまう経路の行き先 ----
+// CDP の押し始めを送らず、繰り返し（autoRepeat）だけを送る。別の WebContents（アプリ内ブラウザのページ）で押し始めて、アプリ側へフォーカスが移った状況を模す。
+async function repeatOnly(win, key, { repeats = 6 } = {}) {
+  const cdp = await win.context().newCDPSession(win);
+  try {
+    const params = KEY_PARAMS[key];
+    for (let i = 0; i < repeats; i += 1) {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', autoRepeat: true, ...params });
+      await win.waitForTimeout(40);
+    }
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: params.key, code: params.code, windowsVirtualKeyCode: params.windowsVirtualKeyCode });
+    await win.waitForTimeout(300);
+  } finally { await cdp.detach().catch(() => {}); }
+}
+
+for (const key of ['Enter', ' ', 'Escape']) {
+  // @title 押し始めをアプリが見ていない繰り返し（アプリ内ブラウザのページで押し始めたもの）は、常駐の端末へ届かない（A139）
+  // @check 常駐のターミナルの入力欄にフォーカスがある状態で、押し始めの keydown が無い Enter・Space・Escape の繰り返しだけが届いても、端末へ1つも送られない。
+  test(`押し始めの無い ${key === ' ' ? 'Space' : key} の繰り返しは、常駐の端末へ届かない`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')]);
+    const { win } = running;
+    try {
+      await showResidentWithStashedPane(running);
+      await win.locator('.pane .xterm-helper-textarea').focus();
+      await win.evaluate(() => { window.__inputs = []; });
+      await repeatOnly(win, key);
+      expect(await allInputs(win)).toBe('');
+    } finally { await closeApp(running); }
+  });
+}
+
+// @title 通常の Enter でカードを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない（A140）
+// @check カードを Enter で押して常駐の端末へフォーカスが移り、押したままテンキーの Enter を押して離したあとも、通常の Enter の繰り返し（6回）は端末へ届かない。
+test('通常の Enter でカードを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  const cdp = await win.context().newCDPSession(win);
+  try {
+    await waitResidentsRunning(running, 1);
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await recordTerminalInput(win);
+    await card(win, 'a1').locator('.resident-card-main').focus();
+    const normal = KEY_PARAMS.Enter;
+    const numpad = { key: 'Enter', code: 'NumpadEnter', windowsVirtualKeyCode: 13, text: '\r', location: 3 };
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...normal });
+    await waitShownPaneFocused(win);
+    await win.waitForTimeout(500);
+    // 押したまま、テンキーの Enter を押して離す（端末へ1回の Enter が届くのは、利用者が押した分なので正しい）。
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...numpad });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'NumpadEnter', windowsVirtualKeyCode: 13, location: 3 });
+    await win.evaluate(() => { window.__inputs = []; });
+    for (let i = 0; i < 6; i += 1) {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', autoRepeat: true, ...normal });
+      await win.waitForTimeout(40);
+    }
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await win.waitForTimeout(300);
+    expect(await allInputs(win)).toBe('');
+  } finally { await cdp.detach().catch(() => {}); await closeApp(running); }
+});
+
+// 通常ペインを1つ足してから常駐を表示し（通常ペインは格納される）、サイドバーを閉じて、「しまう」へフォーカスを置く。
+async function showResidentWithGridPaneAndClosedSidebar(running) {
+  const { win } = running;
+  await waitResidentsRunning(running, 1);
+  await win.evaluate(async () => { await addPane(null, { noClaude: true }); });
+  await card(win, 'a1').locator('.resident-card-main').click();
+  await waitShownPaneFocused(win);
+  await expect.poll(async () => (await states(win)).find(s => s.id === 'a1')?.liveConfirmed, { timeout: 30000 }).toBe(true);
+  await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+  await expect.poll(() => sidebarInert(win)).toBe(true);
+  await win.waitForTimeout(800);
+  await win.locator('.pane .btn-resident-hide').focus();
+}
+
+// @title 利用者の操作によらず表示中の常駐が終了したとき、フォーカスは通常ペインの入力欄へ移らず、続けて打った文字がどの端末へも届かない（A141）
+// @check サイドバーを閉じ、表示中の常駐の「しまう」にフォーカスがあるときに常駐が予期せず終了すると、フォーカスはメニューボタンへ移り、そのあと打った文字は通常ペインを含むどの端末へも届かない。
+test('サイドバーを閉じて「しまう」にいる間に常駐が自然に終了しても、通常ペインの入力欄へ移らず、続けて打った文字が届かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
+  const { win } = running;
+  try {
+    await showResidentWithGridPaneAndClosedSidebar(running);
+    const old = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
+    // 復旧した新しい常駐ペインの表示を止め、終了した直後の行き先を確かめる。
+    await holdRecoveredPaneNotice(win, old);
+    await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), old);
+    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+    await win.waitForTimeout(500);
+    expect(await win.evaluate(() => document.activeElement?.id)).toBe('menu-btn');
+    await recordTerminalInput(win);
+    await win.keyboard.type('zq');
+    await win.keyboard.press('Enter');
+    await win.waitForTimeout(300);
+    expect(await win.evaluate(() => window.__inputs)).toEqual([]);
+  } finally { await closeApp(running); }
+});
+
+// @title フォーカスを失ったときの行き先に端末の入力欄を使うのは、利用者がその場で操作したときだけ（A141）
+// @check 通常ペインがグリッドにある状態で、既定ではメニューボタン（サイドバーが開いていればカードの本体ボタン）へ移り、利用者の操作だと明示したときだけ通常ペインの入力欄へ移る。「しまう」を押したときは通常ペインの入力欄へ移る。
+test('フォーカスを失ったときの行き先は、既定では端末の入力欄を使わず、利用者の操作と明示したときだけ使う', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await win.evaluate(async () => { await addPane(null, { noClaude: true }); });
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(800);
+    const where = () => win.evaluate(() => (document.activeElement?.classList.contains('xterm-helper-textarea') ? 'terminal' : document.activeElement?.id || 'body'));
+    await win.evaluate(() => { document.activeElement?.blur(); focusAfterResidentHidden('a1'); });
+    expect(await where()).toBe('menu-btn');
+    await win.evaluate(() => { document.activeElement?.blur(); focusAfterResidentHidden('a1', { userInitiated: true }); });
+    expect(await where()).toBe('terminal');
+    // サイドバーが開いて見えていれば、既定はカードの本体ボタン。
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await win.evaluate(() => { document.activeElement?.blur(); focusAfterResidentHidden('a1'); });
+    expect(await win.evaluate(() => document.activeElement?.classList.contains('resident-card-main'))).toBe(true);
+  } finally { await closeApp(running); }
+});
+
+// @title 利用者が「しまう」を押したときは、サイドバーが閉じていれば通常ペインの入力欄へ移る（A141）
+// @check サイドバーを閉じた状態で常駐の「しまう」を Enter で押すと、フォーカスは通常ペインの入力欄へ移る。
+test('サイドバーを閉じて「しまう」を押したときは、通常ペインの入力欄へ移る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await showResidentWithGridPaneAndClosedSidebar(running);
+    await win.keyboard.press('Enter');
+    await expect.poll(() => shownResidentCount(win), { timeout: 10000 }).toBe(0);
+    await expect.poll(() => win.evaluate(() => !!document.activeElement?.closest('.pane') && document.activeElement.classList.contains('xterm-helper-textarea'))).toBe(true);
+  } finally { await closeApp(running); }
+});
+
+// @title 利用者の操作によらずサイドバーが閉じたとき、中にあったフォーカスは常駐の入力欄へ移らず、メニューボタンへ移る（A141）
+// @check 常駐の表示中にサイドバーのボタンへフォーカスがあるまま、サイドバーが自動で閉じる（Esc・メニューボタン以外）と、フォーカスは常駐の入力欄ではなくメニューボタンへ移り、続けて打った文字がどの端末へも届かない。Esc で閉じたときは、今までどおり常駐の入力欄へ移る。
+test('利用者の操作によらずサイドバーが閉じたときは、フォーカスが常駐の入力欄へ移らない（Esc で閉じたときは移る）', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    const added = await showResidentWithStashedPane(running);
+    // 自動の閉じ（幅に合わせた閉じ・HTTP API の格納など、利用者がサイドバーを閉じる操作をしていないもの）。
+    await win.locator(`.stash-item[data-id="${added}"] .btn-stash-restore`).focus();
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await win.waitForTimeout(500);
+    expect(await win.evaluate(() => document.activeElement?.id)).toBe('menu-btn');
+    await win.evaluate(() => { window.__inputs = []; });
+    await win.keyboard.type('zq');
+    await win.keyboard.press('Enter');
+    await win.waitForTimeout(300);
+    expect(await allInputs(win)).toBe('');
+    // 利用者が Esc で閉じたときは、常駐の入力欄へ移る。
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(false);
+    await win.locator(`.stash-item[data-id="${added}"] .btn-stash-restore`).focus();
+    await win.keyboard.press('Escape');
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode?.selectedId && document.activeElement.classList.contains('xterm-helper-textarea'))).toBe(true);
   } finally { await closeApp(running); }
 });

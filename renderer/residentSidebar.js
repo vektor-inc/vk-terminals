@@ -738,8 +738,8 @@
         return null;
       },
       stateOf(id) { return view.states.get(id) || null; },
-      // 利用者の停止の操作中（応答待ち）か。再開の応答待ちは含まない。
       isOperating(id) { return view.operations.has(id); },
+      // 利用者の停止の操作中（応答待ち）か。再開の応答待ちは含まない。
       isStopping(id) { return view.operations.get(id) === 'stop'; },
       definitionForTermId(termId) {
         const id = this.agentIdForTermId(termId);

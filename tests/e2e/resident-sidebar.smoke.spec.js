@@ -3735,8 +3735,16 @@ test('ブラウザの全面表示で隠れている常駐の実行中は読み�
     await watchLive(win);
     // 全面表示になる幅（560px 未満）は、ウィンドウの最小幅（600px）より狭いため、最小幅を外してから狭める。
     await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setMinimumSize(300, 300));
+    const outputBeforeResize = await win.evaluate(id => terminals[id].lastOutputTime || 0, paneId);
     await setWindowWidth(running, 500);
     await waitWidth(win, 500);
+    // 幅を変えると端末の大きさが変わり、CLI が画面を描き直した出力で「実行中」になることがある（見えている間の本当の変化なので、読み上げる）。
+    // 全面表示に入る前にそれが落ち着くまで待つ（待機中で、最後の出力から十分に時間が経つまで）。落ち着いたあとの変化だけを、隠れている間の変化として確かめる。
+    // 端末の大きさの変更が CLI へ届いて出力が来るのは、幅が変わったあとの少し先。先に出力が来るのを待ってから落ち着くのを待つ（出力が来なければ2秒で諦める）。
+    await expect.poll(() => win.evaluate(([id, before]) => (terminals[id].lastOutputTime || 0) > before, [paneId, outputBeforeResize]), { timeout: 2000 }).toBe(true).catch(() => {});
+    await expect.poll(() => win.evaluate(id => terminals[id].displayStatus === 'idle' && Date.now() - (terminals[id].lastOutputTime || 0) > 500, paneId), { timeout: 20000 }).toBe(true);
+    await flushLive(win, 'MARK-A119-6');
+    const resizeSentences = await statusSentences(win);
     await win.evaluate(() => setInternalBrowserOpen(true));
     await expect(win.locator('#root')).toHaveClass(/internal-browser-overlay/);
     const startRunning = () => win.evaluate(id => { terminals[id].lastOutputTime = Date.now(); recomputeStatus(id); }, paneId);
@@ -3746,9 +3754,10 @@ test('ブラウザの全面表示で隠れている常駐の実行中は読み�
     await win.evaluate(() => setInternalBrowserOpen(false));
     await expect(win.locator('#root')).not.toHaveClass(/internal-browser-overlay/);
     await flushLive(win, 'MARK-A119-7');
-    expect(await statusSentences(win)).toEqual([]);
+    // 全面表示で隠れている間の「実行中」は読み上げていない（幅の変更で見えている間に読んだ分は、全面表示に入る前に出ているので除く）。
+    expect(await statusSentences(win)).toEqual(resizeSentences);
     await startRunning();
-    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Alphaが実行中になりました']);
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual([...resizeSentences, 'Alphaが実行中になりました']);
   } finally { await closeApp(running); }
 });
 

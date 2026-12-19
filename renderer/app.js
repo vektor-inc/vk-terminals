@@ -86,6 +86,8 @@ const { createWideState, planWideRestore, layoutBeforeWide, forgetWidePane } = w
 const ResidentPaneView = window.VKResidentPaneView;
 const ResidentHandoff = window.VKResidentHandoff;
 const residentHandoff = ResidentHandoff.create(); // 表示操作の世代を持ち、終了後の復旧で引き継ぐか決める
+// Enter / Space の押しっぱなしを、押し始めた場所と別の場所へ届けない。他の keydown の capture より前に登録する（Escape・フォーカストラップ・下の表示操作の記録は、遮った繰り返しを受けない）。
+window.VKHeldKeyGuard.installHeldKeyGuard(document, window);
 // 利用者が通常ペインのクリック・キー入力・格納一覧からの復帰・新規ペインの操作などを始めたら、表示を選び直したものとして記録する。
 // 個別の入口へ足すと漏れるため、実際の利用者の操作（isTrusted）を文書全体で1か所に集めて受ける。内部の自動フォーカス・並びの復元は対象外。
 for (const type of ['pointerdown', 'keydown', 'click']) {
@@ -5068,7 +5070,7 @@ function holderPaneCreationMessage(reason) {
     : 'ターミナルを保持する仕組みを起動できませんでした。';
 }
 
-async function addPane(overrideCwd = null, options = {}) {
+async function addPane(overrideCwd = null, { apiInitiated = false, ...options } = {}) {
   flushPendingLayoutUpdate();
   // 初期化中の端末生成は後続のレイアウト初期化で失われるため、生成前に止める。
   if (!initialRenderDone) throw new Error('renderer not initialized');
@@ -5086,7 +5088,8 @@ async function addPane(overrideCwd = null, options = {}) {
   // グリッドに置かれず格納されたときは、新しいペインへ移さないため、再描画で外れる今のフォーカスを戻す。
   const focusedBefore = placedInGrid ? null : captureRenderFocus();
   render();
-  restoreFocusAfterRender(focusedBefore);
+  // HTTP API による追加は利用者の操作ではない。
+  restoreFocusAfterRender(focusedBefore, { userInitiated: !apiInitiated });
   if (placedInGrid) {
     requestAnimationFrame(() => {
       fitAll();
@@ -5202,7 +5205,8 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
   }
 
   render();
-  restoreFocusAfterRender(focusedBefore);
+  // force（HTTP API・PTY の終了などの自動系）は利用者の操作ではない。
+  restoreFocusAfterRender(focusedBefore, { userInitiated: !force });
   requestAnimationFrame(fitAll);
 }
 
@@ -5986,13 +5990,23 @@ function focusAfterResidentHidden(agentId = null) {
   if (isFocusLost()) document.getElementById('menu-btn')?.focus();
 }
 
-// render() の前に captureRenderFocus で控えた要素を、描画のあとに戻す。戻せず失われたままのときは、常駐の表示中は表示中の常駐ペインの入力欄へ、
-// それ以外は「しまう」のあとと同じ行き先へ移す。元からフォーカスが無かった（saved が null）ときと、別の場所へ移っていたときは動かさない。
-function restoreFocusAfterRender(saved) {
+// render() の前に captureRenderFocus で控えた要素を、描画のあとに戻す。戻せず失われたままのときの行き先は、きっかけで分ける。
+// 利用者の操作（userInitiated）: 常駐の表示中は表示中の常駐ペインの入力欄へ、それ以外は「しまう」のあとと同じ行き先へ移す。
+// 利用者の操作によらない（ペインの自然な終了・HTTP API による終了と追加）: 押したキーを入力欄へ届けないよう、ターミナルの入力欄へは移さない。
+//   常駐の表示中は、その常駐のカード（見えていれば）→メニューボタン、表示していないときはメニューボタンへ移す。
+// 元の要素（ターミナルの入力欄を含む）へ戻せたときは、どちらでもそのまま。元からフォーカスが無かった（saved が null）ときと、別の場所へ移っていたときは動かさない。
+function restoreFocusAfterRender(saved, { userInitiated = true } = {}) {
   if (!saved) return;
   restoreRenderFocus(saved);
   if (!isFocusLost()) return;
-  if (paneFocusMode?.resident && terminals[paneFocusMode.selectedId]) focusPane(paneFocusMode.selectedId);
+  const shownId = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
+  if (!userInitiated) {
+    const agentId = shownId ? residentSidebar?.agentIdForTermId(terminals[shownId]?.termId) || null : null;
+    if (sidebarOpen && agentId && residentSidebar.focusMainButton(agentId)) return;
+    document.getElementById('menu-btn')?.focus();
+    return;
+  }
+  if (shownId && terminals[shownId]) focusPane(shownId);
   if (isFocusLost()) focusAfterResidentHidden(null);
 }
 
@@ -10352,6 +10366,8 @@ VKIpc.on('terminal:request-new-pane', async (payload = {}) => {
     if (createdByAutomation === true) splitOptions = { ...splitOptions, createdByAutomation: true };
     // 起動試行（issue #657）の attemptId。main 側の terminal:create が帳簿と照合し、1 回だけペインを作る。
     if (typeof launchAttemptId === 'string') splitOptions = { ...splitOptions, launchAttemptId };
+    // この入口（HTTP API・モバイル・orchestrator）は、画面の前にいる利用者の操作ではない（描画で外れたフォーカスを入力欄へ移さない）。
+    splitOptions = { ...splitOptions, apiInitiated: true };
     const result = targetPaneId
       ? await splitPane(targetPaneId, direction, effectiveCwd, splitOptions)
       : await addPane(effectiveCwd, splitOptions);

@@ -4010,6 +4010,22 @@ for (const layout of ['サイドバーを閉じている', '常駐と格納の�
 
 // ---- A133: 復旧でフォーカスが失われたときの行き先は、その常駐のカードが見えていればカードの本体ボタン ----
 // 終了から復旧までの間に通常のペインを足して入力欄へフォーカスを入れ、復旧でそのペインが格納一覧へ移って戻せなくなる状況を作る。
+// 復旧した新しい常駐ペインの表示（引き継ぎの待ちの消費）を止める。通知が届いたら内容を控え、release で改めて処理する。
+const holdRecoveredPaneNotice = (win, oldTermId) => win.evaluate(oldTermId => {
+  const original = residentHandoff.take.bind(residentHandoff);
+  window.__heldRecovery = null;
+  residentHandoff.take = args => {
+    if (args?.next?.termId != null && String(args.next.termId) !== String(oldTermId)) window.__heldRecovery = { id: args.id, next: args.next };
+    return window.__heldRecovery ? null : original(args);
+  };
+  window.__releaseTake = () => { residentHandoff.take = original; };
+}, oldTermId);
+const releaseRecoveredPaneNotice = win => win.evaluate(() => {
+  const held = window.__heldRecovery;
+  window.__releaseTake();
+  window.__heldRecovery = null;
+  handleResidentAgentState({ id: held.id, previous: null, next: held.next });
+});
 const A133_LAYOUTS = [
   { name: '常駐グループだけ展開（格納グループは折りたたみ）', collapse: ['pane-stash'], sidebarOpen: true, destination: 'card' },
   { name: '常駐と格納の両グループを折りたたみ', collapse: ['resident-agents', 'pane-stash'], sidebarOpen: true, destination: 'menu' },
@@ -4038,13 +4054,18 @@ for (const layout of A133_LAYOUTS) {
       }
       await win.evaluate(() => document.querySelector('.btn-resident-hide')?.focus());
       const old = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
+      // 新しい常駐ペインの通知（表示の引き継ぎ）をテスト側で止める。通常ペインが入力できる状態になる前に、復旧が表示を始めないように。
+      await holdRecoveredPaneNotice(win, old);
       await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), old);
       await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
       // 復旧までの間に通常のペインを足し、その入力欄にフォーカスを置く（復旧でこのペインが格納一覧へ移る）。
       const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
       await win.evaluate(id => document.querySelector(`.pane[data-id="${id}"] .xterm-helper-textarea`)?.focus(), added);
+      await expect.poll(() => win.evaluate(id => document.activeElement?.closest('.pane')?.dataset.id === id && document.activeElement.classList.contains('xterm-helper-textarea'), added)).toBe(true);
       await recordTerminalInput(win);
-      await expect.poll(() => win.evaluate(old => !!paneFocusMode?.resident && terminals[paneFocusMode.selectedId].termId !== old, old), { timeout: 70000 }).toBe(true);
+      await expect.poll(() => win.evaluate(() => !!window.__heldRecovery), { timeout: 70000 }).toBe(true);
+      await releaseRecoveredPaneNotice(win);
+      await expect.poll(() => win.evaluate(old => !!paneFocusMode?.resident && terminals[paneFocusMode.selectedId].termId !== old, old), { timeout: 20000 }).toBe(true);
       await win.waitForTimeout(500);
       const where = await win.evaluate(() => {
         const el = document.activeElement;
@@ -4054,9 +4075,176 @@ for (const layout of A133_LAYOUTS) {
         return `other:${el.tagName}.${el.className}`;
       });
       expect(where).toBe(layout.destination);
+      // 記録を空にしてから打ち、どの端末へも1件も送られていないことを確かめる。
+      await win.evaluate(() => { window.__inputs = []; });
       await win.keyboard.type('zq');
-      await win.waitForTimeout(200);
-      expect(await win.evaluate(() => window.__inputs.map(i => i.data).join(''))).not.toContain('zq');
+      await win.waitForTimeout(300);
+      expect(await win.evaluate(() => window.__inputs)).toEqual([]);
     } finally { await closeApp(running); }
   });
 }
+
+// ---- A135: 押しっぱなしのキーが、押し始めた場所と別の場所（常駐・別のペイン・カード）へ届かない ----
+// 押し続けは CDP の Input.dispatchKeyEvent（autoRepeat: true）で作る。renderer では event.repeat が true の keydown になる。
+const KEY_PARAMS = {
+  Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
+  ' ': { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
+};
+async function holdKey(win, key, { repeats = 6, settle = 500 } = {}) {
+  const cdp = await win.context().newCDPSession(win);
+  try {
+    const params = KEY_PARAMS[key];
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...params });
+    // 押し始めの操作で動くフォーカスが落ち着いてから、押し続けの繰り返しを送る。
+    await win.waitForTimeout(settle);
+    for (let i = 0; i < repeats; i += 1) {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', autoRepeat: true, ...params });
+      await win.waitForTimeout(40);
+    }
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: params.key, code: params.code, windowsVirtualKeyCode: params.windowsVirtualKeyCode });
+    await win.waitForTimeout(300);
+  } finally { await cdp.detach().catch(() => {}); }
+}
+const allInputs = win => win.evaluate(() => (window.__inputs || []).map(i => i.data).join(''));
+
+// 常駐を表示し、通常のペイン（格納される）を1つ足し、左サイドバーを開いた状態にする。戻り値は格納された通常ペインの ID。
+async function showResidentWithStashedPane(running) {
+  const { win } = running;
+  await waitResidentsRunning(running, 1);
+  const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
+  await card(win, 'a1').locator('.resident-card-main').click();
+  await waitShownPaneFocused(win);
+  await expect.poll(async () => (await states(win)).find(s => s.id === 'a1')?.liveConfirmed, { timeout: 30000 }).toBe(true);
+  await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+  await expect(win.locator(`.stash-item[data-id="${added}"] .btn-close`)).toBeVisible();
+  await recordTerminalInput(win);
+  await win.waitForTimeout(500);
+  return added;
+}
+
+for (const confirmClose of ['never', 'always']) {
+  // @title 常駐の表示中に、格納した通常ペインの「閉じる」を Enter で押し続けても、常駐の端末へ届かない（A135）
+  // @check 常駐を表示してサイドバーを開いたまま、格納した通常ペインの「閉じる」（確認なし・確認ダイアログの確定）を Enter で押し続けても、常駐を含むどの端末へも1文字も送られず、カードが押されて表示が変わることもない。
+  test(`常駐の表示中に格納ペインの「閉じる」を Enter で押し続けても、端末へ届かない（確認${confirmClose === 'never' ? 'なし' : 'あり'}）`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')], { config: { confirmClose } });
+    const { win } = running;
+    try {
+      const added = await showResidentWithStashedPane(running);
+      const shown = await win.evaluate(() => paneFocusMode.selectedId);
+      const closeButton = win.locator(`.stash-item[data-id="${added}"] .btn-close`);
+      await closeButton.focus();
+      await holdKey(win, 'Enter');
+      if (confirmClose === 'always') {
+        // 押し続けで確認の「キャンセル」が押されて消えることも、確定されることもない。確定は、確認の「閉じる」を押し続けて確かめる。
+        await expect(win.getByRole('alertdialog')).toHaveCount(1);
+        await expect(win.locator(`.stash-item[data-id="${added}"]`)).toHaveCount(1);
+        await win.locator('.confirm-close-pane').focus();
+        await holdKey(win, 'Enter');
+      }
+      await expect(win.locator(`.stash-item[data-id="${added}"]`)).toHaveCount(0);
+      expect(await allInputs(win)).toBe('');
+      expect(await win.evaluate(() => [paneFocusMode?.resident === true, paneFocusMode?.selectedId])).toEqual([true, shown]);
+    } finally { await closeApp(running); }
+  });
+}
+
+// @title 常駐の表示中に、格納項目のボタンにいる間にそのペインが自然に終了しても、次の Enter が常駐へ届かない（A135）
+// @check 常駐を表示して格納項目のボタンにフォーカスがあるときにそのペインが終了すると、フォーカスは常駐のカードの本体ボタン（見えていなければメニューボタン）へ移り、そのあと押した Enter は常駐の端末へ届かない。
+test('格納項目のボタンにいる間にそのペインが自然に終了しても、フォーカスは常駐の入力欄へ移らず、次の Enter が届かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    const added = await showResidentWithStashedPane(running);
+    await win.locator(`.stash-item[data-id="${added}"] .btn-stash-restore`).focus();
+    await win.evaluate(id => window.VKIpc.send('terminal:input', terminals[id].termId, 'exit\r'), added);
+    await expect(win.locator(`.stash-item[data-id="${added}"]`)).toHaveCount(0, { timeout: 20000 });
+    await win.waitForTimeout(500);
+    const where = await win.evaluate(() => {
+      const el = document.activeElement;
+      if (!el || el === document.body) return 'body';
+      if (el.classList.contains('resident-card-main') && el.closest('.resident-card')?.dataset.id === 'a1') return 'card';
+      if (el.id === 'menu-btn') return 'menu';
+      return `other:${el.tagName}.${el.className}`;
+    });
+    expect(['card', 'menu']).toContain(where);
+    await win.evaluate(() => { window.__inputs = []; });
+    await win.keyboard.press('Enter');
+    await win.waitForTimeout(300);
+    expect(await allInputs(win)).toBe('');
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐を表示していないとき、グリッドのペインの「閉じる」を Enter で押し続けても、残ったペインの端末へ届かない（A135）
+// @check グリッドの通常ペインの「閉じる」を Enter で押し続けても、残ったペインを含むどの端末へも1文字も送られない。
+test('グリッドのペインの「閉じる」を Enter で押し続けても、残ったペインの端末へ届かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
+    await expect(win.locator(`.pane[data-id="${added}"] .btn-close`)).toBeVisible();
+    await recordTerminalInput(win);
+    await win.locator(`.pane[data-id="${added}"] .btn-close`).focus();
+    await holdKey(win, 'Enter');
+    await expect(win.locator(`.pane[data-id="${added}"]`)).toHaveCount(0);
+    expect(await allInputs(win)).toBe('');
+  } finally { await closeApp(running); }
+});
+
+// @title 「しまう」を Enter で押し続けても、常駐が再び表示されず、どの端末へも届かない（A135）
+// @check 表示中の常駐の「しまう」を Enter で押し続けると、しまわれたまま（カードの本体ボタンが押されて再表示されない）で、どの端末へも1文字も送られない。
+test('「しまう」を Enter で押し続けても、常駐が再び表示されず、端末へ届かない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await showResidentWithStashedPane(running);
+    await win.locator('.btn-resident-hide').focus();
+    await holdKey(win, 'Enter');
+    expect(await shownResidentCount(win)).toBe(0);
+    expect(await allInputs(win)).toBe('');
+  } finally { await closeApp(running); }
+});
+
+// @title ターミナルの入力欄で Enter を押し続けたときは、繰り返しがそのまま届く（A135）
+// @check 常駐のターミナルの入力欄で Enter を押し続けると、繰り返しの分も端末へ届く（押し始めが入力欄なら遮らない）。
+test('ターミナルの入力欄で Enter を押し続けたときは、繰り返しが今までどおり届く', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await showResidentWithStashedPane(running);
+    await win.evaluate(() => { window.__repeats = 0; window.addEventListener('keydown', e => { if (e.repeat && e.key === 'Enter') window.__repeats += 1; }, true); });
+    await win.locator('.pane .xterm-helper-textarea').focus();
+    await win.evaluate(() => { window.__inputs = []; });
+    await holdKey(win, 'Enter', { repeats: 6, settle: 200 });
+    expect(await win.evaluate(() => window.__repeats)).toBe(6);
+    expect((await allInputs(win)).length).toBeGreaterThanOrEqual(7);
+  } finally { await closeApp(running); }
+});
+
+// @title Space を押し始めたボタンと別のボタンの上で離しても、離した側のボタンは押されない（A135）
+// @check Space を押し始めてからフォーカスが別のボタンへ移り、そこで離しても、どちらのボタンも押されない（ブラウザの標準の動き。押しっぱなしの決まりでは足していない）。
+test('Space を押し始めたボタンと別のボタンの上で離しても、離した側のボタンは押されない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await win.evaluate(() => {
+      window.__clicks = [];
+      for (const id of ['hold-a', 'hold-b']) {
+        const button = document.createElement('button');
+        button.id = id; button.type = 'button'; button.textContent = id;
+        button.style.cssText = 'position:fixed;top:0;left:0;z-index:99999';
+        button.addEventListener('click', () => window.__clicks.push(id));
+        document.body.appendChild(button);
+      }
+      document.getElementById('hold-a').focus();
+    });
+    const cdp = await win.context().newCDPSession(win);
+    const params = KEY_PARAMS[' '];
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...params });
+    await win.evaluate(() => document.getElementById('hold-b').focus());
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: params.key, code: params.code, windowsVirtualKeyCode: params.windowsVirtualKeyCode });
+    await cdp.detach();
+    await win.waitForTimeout(300);
+    expect(await win.evaluate(() => window.__clicks)).toEqual([]);
+  } finally { await closeApp(running); }
+});

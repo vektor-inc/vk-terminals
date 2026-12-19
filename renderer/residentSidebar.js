@@ -662,12 +662,12 @@
       } else view.states.set(state.id, state);
       // 状態が変わったら前の失敗表示は消す。停止に失敗したあと、周期の確認で停止が完了した（状態の値は前後とも stopped のまま、ペインだけ無くなる）ときも消す。
       const stopCompleted = state.deleted !== true && !isStopCompleted(previous) && isStopCompleted(state);
-      if (previous?.status !== state.status || stopCompleted) view.failures.delete(state.id);
-      // 先に届いていた応答の失敗の文は、停止の失敗の状態（異常・stop-failed）の理由の文と重なるため、消して、まだ読み上げていなければ取り下げる。
+      // 先に届いていた応答の失敗の文は、停止の失敗の状態（異常・stop-failed）の理由の文と重なるため、消す前に、まだ読み上げていなければ取り下げる。
       if (state.deleted !== true && stopFailureShownByState(state.id) && [TEXT.stopFailed, TEXT.stopFailedRetrying].includes(view.failures.get(state.id))) {
         retract(view.failures.get(state.id));
         view.failures.delete(state.id);
       }
+      if (previous?.status !== state.status || stopCompleted) view.failures.delete(state.id);
       // 停止の読み上げ待ち: 削除・停止へ向かわなくなった（再開された）なら外し、停止が完了したら一度だけ読み上げて外す。
       if (view.pendingStop.has(state.id)) {
         const agent = view.definitions.find(item => item.id === state.id);

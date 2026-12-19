@@ -3919,6 +3919,8 @@ for (const typing of [false, true]) {
     try {
       await startOperationWithShownPane(running, 'resume');
       await waitShownPaneFocused(win);
+      // 起動の直後（CLI の生存確認の前）の終了は起動の失敗として扱われ、復旧の時期が変わるため、確認が済んでから終了させる。
+      await expect.poll(async () => (await states(win)).find(s => s.id === 'a1')?.liveConfirmed, { timeout: 30000 }).toBe(true);
       const oldTermId = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
       if (typing) await win.locator('.pane .xterm-helper-textarea').focus();
       else await win.evaluate(() => document.querySelector('.btn-resident-hide')?.focus());

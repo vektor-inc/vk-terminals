@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] サイドバーに「常駐エージェント」グループを追加し、状態の確認・ペインのエリアいっぱいの表示・停止・再開・編集をカードから操作できるように変更（[#730](https://github.com/vektor-inc/vk-terminals/issues/730)）
+
 - [ 機能追加 ] 常駐エージェントの名前・役割・ペルソナ・知識の定義を追加・編集・複製・削除する画面を追加（[#728](https://github.com/vektor-inc/vk-terminals/issues/728)）
 
 - [ 機能追加 ] 定義した常駐エージェントの専用ペイン起動・停止・会話を保った再開・定義更新・ペイン位置を保った異常復旧・アプリ再起動時の再試行に対応（Windows は常駐機能未対応）（[#729](https://github.com/vektor-inc/vk-terminals/issues/729)）

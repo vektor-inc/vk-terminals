@@ -46,7 +46,7 @@ function isSafeHttpUrl(url) {
 // renderer → main（応答あり）
 const INVOKE_CHANNELS = new Set([
   'resident-agents:read', 'resident-agents:save', 'resident-agents:remove',
-  'resident-agents:stop', 'resident-agents:resume', 'resident-agents:states',
+  'resident-agents:stop', 'resident-agents:resume', 'resident-agents:states', 'resident-agents:availability',
   'app:get-config',
   'app:restart-required',
   'app:config-reflection',
@@ -121,7 +121,7 @@ const ON_CHANNELS = new Set([
   'terminal:title',
   'terminal:set-status',
   'terminal:set-lock',
-  'resident-agents:changed',
+  'resident-agents:changed', 'resident-agents:definitions-changed', 'resident-agents:demoted',
   'terminal:auto-input',
   'terminal:agentroom',
   'terminal:request-new-pane',
@@ -136,6 +136,7 @@ const ON_CHANNELS = new Set([
   'internal-browser:tabs',
   'internal-browser:tab-limit',
   'app:close-shortcut',
+  'internal-browser:user-input',
 ]);
 
 // clipboard へ渡してよい文字列の上限（issue #325）。定義は utils/clipboardLimits.js の

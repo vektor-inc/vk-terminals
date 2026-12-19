@@ -133,7 +133,7 @@ test.describe.serial('デスクトップのサイドバー使用量カード（i
     expect(await card.evaluate((element) => ({
       previous: element.previousElementSibling?.className,
       next: element.nextElementSibling?.id,
-    }))).toEqual({ previous: 'sidebar-menu-inner', next: 'task-list' });
+    }))).toEqual({ previous: 'sidebar-menu-inner', next: 'resident-agents' });
 
     const positions = await header.evaluate((element) => {
       const headerRect = element.getBoundingClientRect();

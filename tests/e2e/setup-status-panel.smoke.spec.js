@@ -147,6 +147,21 @@ test.describe('セットアップ状況の一覧（組み込み用の入口か�
     await expect(setupItem.locator('details')).not.toHaveAttribute('open', '');
   });
 
+  test('再描画（常駐のペインをしまうときなど）でフォーカスが外れても、パネルのフォーカスできる要素へ戻る', async () => {
+    const { win } = ctx;
+    const outcome = await win.evaluate(() => {
+      const target = document.querySelector('.setup-panel [data-setup-key]');
+      if (!target) return 'missing';
+      target.focus();
+      if (document.activeElement !== target) return 'notFocused';
+      const saved = captureRenderFocus();
+      render();
+      restoreRenderFocus(saved);
+      return document.activeElement?.dataset?.setupKey === target.dataset.setupKey ? 'kept' : 'lost';
+    });
+    expect(outcome).toBe('kept');
+  });
+
   test('コマンド欄・理由欄が無いときは、コマンド枠もコピーボタンも状態の文言も出さず、説明文だけを出す', async () => {
     const { win } = ctx;
     await expect(win.locator('.setup-cmd')).toHaveCount(0);

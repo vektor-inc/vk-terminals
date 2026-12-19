@@ -67,7 +67,7 @@ for (const closed of [false, true]) {
     // 停止処理までの実コードを使い、準備待ちより先に旧起動を取り消すことも確かめる。
     const restart = vm.runInNewContext(`(${source.slice(start, end)} return stopped; })`, {
       shellStartupReadiness: new WeakMap([[ptyProcess, ready]]), ptys,
-      stopAgentChildren: async () => { events.push('stop'); return false; },
+      stopAgentChildren: async () => { events.push('stop'); return false; }, STOP_GUARDED: 'guarded',
       process: { platform: 'darwin' }, listProcessesForRestart() {},
     });
     const result = restart(ptyProcess, { termId: '1' }, {}, { cancelPending: () => events.push('cancel') });

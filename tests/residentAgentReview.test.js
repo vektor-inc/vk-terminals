@@ -85,24 +85,66 @@ test('A7: 内側の別 Codex と他ペインの新しい cli 会話を選ばな�
 });
 
 test('U1: 理由コードから日本語の実行できる復旧手順を返す', () => {
-  for (const code of ['cli-missing', 'claude-outdated', 'duplicate-panes', 'launcher-timeout', 'cli-exited']) {
+  // #730 でカードから再開できるようになったため、再開で復旧を試せる理由だけ「再開」を案内する。
+  for (const code of ['cli-missing', 'claude-outdated', 'launcher-timeout', 'cli-exited', 'ownership-mismatch']) {
     const message = residentMessage(code, 'codex');
-    assert.match(message, /保存|起動し直/);
+    assert.match(message, /サイドバーの「再開」/);
+    assert.doesNotMatch(message, /ENOENT|--system-prompt/);
+  }
+  // 停止の失敗は、自動でやり直す理由（restore-failed と同じ書き方）。
+  assert.equal(residentMessage('stop-failed', 'codex'), '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。');
+  // 再開しても直らない理由は、従来どおり定義の削除・アプリの起動し直しを案内する。
+  for (const code of ['duplicate-panes', 'record-corrupt', 'restore-failed']) {
+    const message = residentMessage(code, 'codex');
+    assert.match(message, /削除/);
     assert.doesNotMatch(message, /「再開」|ENOENT|--system-prompt/);
   }
 });
 
+test('U13・U14: restore-failed と ownership-mismatch の文は「所有権」を使わず、待つ目安と次の操作を案内する', () => {
+  const failed = residentMessage('restore-failed', 'codex');
+  assert.equal(failed, '前回のペインを引き継げませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。定義の編集と削除はできます。');
+  const mismatch = residentMessage('ownership-mismatch', 'codex');
+  assert.match(mismatch, /^前回のペインを確認できません。/);
+  for (const code of ['restore-failed', 'ownership-mismatch', 'duplicate-panes', 'record-corrupt']) assert.doesNotMatch(residentMessage(code, 'codex'), /所有権/);
+});
+
 test('A9: Windows では常駐処理を始めず、状態問い合わせは未対応を返す', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
-  const start = source.slice(source.indexOf('function startResidents()'), source.indexOf('function reconcileResidents()'));
+  const start = source.slice(source.indexOf('function startResidents()'), source.indexOf('let residentDefinitionsUnreadable'));
   vm.runInNewContext(start + '\nstartResidents();', { process: { platform: 'win32' }, residentAdapter: null });
   const handle = source.slice(source.indexOf('async function handleResidentCommand('), source.indexOf("ipcMain.handle('resident-agents:stop'"));
   const sender = {};
   const result = await vm.runInNewContext(handle + "\nhandleResidentCommand({ sender }, 'states');", {
-    process: { platform: 'win32' }, win: { webContents: sender }, sender, residentAgents: { read: () => ({ agents: [{ id: 'one' }] }) },
+    process: { platform: 'win32' }, assertResidentDefinitionSender: () => {}, sender, residentAgents: { read: () => ({ agents: [{ id: 'one' }] }) },
   });
   assert.equal(result[0].reason, 'platform-unsupported');
   assert.equal(result[0].termId, null);
+});
+
+test('S2: 状態の取得・停止・再開も、定義の IPC と同じ送信元の確認を通す（送信元の確認を揃える）', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const assertSender = source.slice(source.indexOf('function assertResidentDefinitionSender('), source.indexOf("ipcMain.handle('resident-agents:read'"));
+  const handle = source.slice(source.indexOf('async function handleResidentCommand('), source.indexOf("ipcMain.handle('resident-agents:stop'"));
+  const { isInternalBrowserSender } = require('../utils/internalBrowserSender');
+  const calls = [];
+  const webContents = { mainFrame: { id: 'main' } };
+  const win = { webContents, isDestroyed: () => false };
+  const context = {
+    process: { platform: 'darwin' }, win, calls,
+    isInternalBrowserSender: event => isInternalBrowserSender(event, win),
+    residentAgents: { read: () => ({ agents: [] }) },
+    residentRuntime: { states: () => [], stop: async id => { calls.push(['stop', id]); }, resume: async id => { calls.push(['resume', id]); } },
+  };
+  vm.createContext(context);
+  vm.runInContext(assertSender + handle, context);
+  const run = (event, action, id) => { context.event = event; return vm.runInContext(`handleResidentCommand(event, ${JSON.stringify(action)}, ${JSON.stringify(id)})`, context); };
+  const rejected = [{ sender: {} }, { sender: webContents, senderFrame: { id: 'child' } }, { sender: webContents }];
+  for (const action of ['stop', 'resume', 'states']) {
+    for (const event of rejected) await assert.rejects(run(event, action, 'one'), /Invalid resident IPC sender/, action);
+    await run({ sender: webContents, senderFrame: webContents.mainFrame }, action, 'one');
+  }
+  assert.deepEqual(calls, [['stop', 'one'], ['resume', 'one']]);
 });
 
 test('A1: HTTP の閉じる・保護解除は常駐ペインだけ409で拒否する', () => {
@@ -116,7 +158,7 @@ test('A1: HTTP の閉じる・保護解除は常駐ペインだけ409で拒否�
       req: { method: 'POST' }, url: { pathname: `/api/${endpoint}` },
       isForbiddenOrigin: () => false, readJsonBody: (_req, _res, _limit, callback) => callback(JSON.stringify(body)),
       res: { writeHead: code => { status = code; }, end() {} }, ptys: new Map([['9', {}]]),
-      residentAdapter: { owns: () => true }, win: { isDestroyed: () => false, webContents: { send() {} } },
+      isProtectedResidentPane: () => true, win: { isDestroyed: () => false, webContents: { send() {} } },
       nextClosePaneRequestId: 1, setTimeout: () => 0, pendingClosePaneCallbacks: new Map(),
     });
     assert.equal(status, 409, endpoint);

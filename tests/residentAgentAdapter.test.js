@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { createResidentAdapter } = require('../utils/residentAgentAdapter');
+const { createResidentAdapter, isResidentPane } = require('../utils/residentAgentAdapter');
+const { createResidentRuntime } = require('../utils/residentAgentRuntime');
 const { createResidentFiles, agentKey, atomicWrite } = require('../utils/residentAgentFiles');
 const TOKEN = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
@@ -15,20 +16,20 @@ function fixture(t) {
   const files = createResidentFiles(directory);
   files.writeInstructions('one', 'ROLE');
   const panes = new Map();
-  const tokens = new Map();
   const notifications = [];
+  const stopped = []; const failStop = new Set(); const cleared = [];
   const adapter = createResidentAdapter({ dataDirectory: directory, files,
     listPtys: () => [...panes], getPty: id => panes.get(id),
-    holder: () => ({ command: args => tokens.get(args[args.indexOf('-t') + 1]) || '' }),
+    stopPane: async id => { if (failStop.has(id)) throw new Error('cannot stop'); stopped.push(id); panes.delete(id); },
     restoreLifecycle: async () => {}, send: (...args) => notifications.push(args),
   });
   function add(id, token) {
-    panes.set(id, { isTmuxPane: true, windowId: '@' + id }); tokens.set('@' + id, token);
+    panes.set(id, { isTmuxPane: true, windowId: '@' + id, residentToken: token, setResidentToken(value) { cleared.push([id, value]); this.residentToken = value; } });
     const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${token}.launch`);
     atomicWrite(file, JSON.stringify({ id: 'one', token, engine: 'codex', definitionHash: 'hash', conversationId: OTHER }));
     atomicWrite(file + '.result', JSON.stringify({ token, pid: 123, exited: true, conversationId: OTHER }));
   }
-  return { adapter, add, notifications, directory };
+  return { adapter, add, notifications, directory, stopped, failStop, cleared, panes };
 }
 
 test('保持役の token と起動票を照合し、保存前に変わったペイン番号も復元する', async t => {
@@ -39,7 +40,7 @@ test('保持役の token と起動票を照合し、保存前に変わったペ�
   assert.equal(restored.token, TOKEN);
   assert.equal(restored.conversationId, OTHER);
   assert.equal(f.adapter.owns('9'), true);
-  assert.deepEqual(f.notifications[0], ['terminal:set-lock', '9', { close: false }]);
+  assert.deepEqual(f.notifications, []); // 常駐の保護は印で持つ。閉じるロックを画面へ送らない
 });
 
 test('同じ定義を名乗る保持ペインが複数なら推測で1件を選ばない', async t => {
@@ -64,12 +65,15 @@ test('A2: 非同期プロセス表の取得失敗は不明、PIDの消失だけ�
   atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine: 'codex' }));
   atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 123, lstart: 'Fri Dec 18 10:00:00 2026' }));
   let table;
-  const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [['9', { isTmuxPane: true, windowId: '@9' }]],
-    holder: () => ({ command: () => TOKEN }), getPty: () => ({}), restoreLifecycle: async () => { throw new Error('timeout'); }, send() {},
+  const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN }]],
+    getPty: () => ({}), restoreLifecycle: async () => { throw new Error('timeout'); }, send() {},
     listProcesses: async () => { if (!table) throw new Error('timeout'); return table; } });
   await adapter.restore({ id: 'one' });
   assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), null);
-  table = new Map([[123, { lstart: 'Fri Dec 18 10:00:00 2026' }]]);
+  // ランナーだけが動いていて、CLI（子プロセス）がまだ無いあいだは、生存とは言わない（起動に失敗しているかもしれない）。
+  table = new Map([[123, { pid: 123, ppid: 1, lstart: 'Fri Dec 18 10:00:00 2026' }]]);
+  assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), null);
+  table.set(124, { pid: 124, ppid: 123, lstart: 'Fri Dec 18 10:00:01 2026' });
   assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), true);
   table.clear();
   assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), false);
@@ -81,20 +85,22 @@ test('A5/A6: 所有権の移行前の失敗では旧ペインを解放せず、�
   const files = createResidentFiles(directory); files.writeInstructions('one', '');
   const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
   atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine: 'codex', cwd: directory }));
-  let stopped = 0;
+  let stopped = 0; let candidate;
+  const candidatePath = path.join(directory, 'resident-agents', `${agentKey('one')}-${OTHER}.launch`);
   const adapter = createResidentAdapter({ dataDirectory: directory, files,
-    listPtys: () => [['9', { isTmuxPane: true, windowId: '@9' }]],
+    listPtys: () => [['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN }]],
     getPty: () => ({ cwd: directory }), getStartupDir: () => '/does/not/exist',
-    holder: () => ({ command: () => TOKEN }), restoreLifecycle: async () => {}, send() {},
+    restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath,
-    stopPane: async () => { stopped++; }, restart: async () => { throw new Error('staging failed'); } });
+    stopPane: async () => { stopped++; },
+    restart: async () => { candidate = JSON.parse(fs.readFileSync(candidatePath)); throw new Error('staging failed'); } }); // 失敗の時点の候補の起動票を控える
   await adapter.restore({ id: 'one' });
   await assert.rejects(adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex', model: '' }, agents: [],
-    conversationId: null, token: OTHER, termId: '9', isCurrent: () => true }), error => !error.residentPaneReleased);
+    conversationId: null, token: OTHER, termId: '9', isCurrent: () => true }), error => !error.residentPaneReleased && !error.residentStopFailed); // 旧ペインには触れず、終了も試みていない
   assert.equal(stopped, 0);
   assert.equal(adapter.owns('9'), true);
-  const config = JSON.parse(fs.readFileSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${OTHER}.launch`)));
-  assert.equal(config.cwd, fs.realpathSync(directory));
+  assert.equal(candidate.cwd, fs.realpathSync(directory)); // 失敗の時点の候補には、実際の開始フォルダが入っていた
+  assert.equal(fs.existsSync(candidatePath), false); // 取り消された候補は残さない（A84。以前は残ることを前提にしていた）
   await adapter.stop({ termId: '9', token: TOKEN });
   assert.equal(stopped, 1);
 });
@@ -126,7 +132,7 @@ test('A5: 初回起動と後始末が両方失敗してもペインの所有権�
     createPane: async () => ({ termId: '9' }), send() {}, shell: () => '/bin/zsh', executable: process.execPath,
     restart: async () => { throw new Error('prepare failed'); }, stopPane: async () => { throw new Error('stop failed'); } });
   await assert.rejects(adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex' }, agents: [],
-    token: TOKEN, isCurrent: () => true, onPane: id => { registered = id; } }));
+    token: TOKEN, isCurrent: () => true, onPane: id => { registered = id; } }), error => error.residentStopFailed === true); // 片付けの終了に失敗した印
   assert.equal(registered, '9');
   assert.equal(adapter.owns('9'), true);
 });
@@ -153,8 +159,347 @@ for (const cleanupFails of [false, true]) {
     const adapter = createResidentAdapter({ dataDirectory: directory, getStartupDir: () => directory,
       createPane: async () => ({ termId: '9' }), stopPane: async () => { stopped++; if (cleanupFails) throw new Error('cleanup failed'); } });
     // 専用フォルダを用意しないことで atomicWrite を必ず失敗させる。
-    await assert.rejects(adapter.retainErrorPane({ id: 'one' }, owned => { registered = owned; }));
+    await assert.rejects(adapter.retainErrorPane({ id: 'one' }, owned => { registered = owned; }),
+      error => (error.residentStopFailed === true) === cleanupFails && (error.residentPaneReleased === true) === !cleanupFails);
     assert.equal(registered.termId, '9'); assert.equal(stopped, 1);
     assert.equal(adapter.owns('9'), cleanupFails);
   });
 }
+
+test('常駐ペインの保護の判定を揃える: 有効な形式のトークンと、その名前の起動票があるペインだけが常駐。トークンが無ければフォルダも読まない', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-judge-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const pane = token => ({ isTmuxPane: true, windowId: '@1', residentToken: token });
+  // フォルダを読めない: トークンを持つペインは常駐、持たないペインは通常。
+  assert.equal(isResidentPane(directory, pane(TOKEN)), true);
+  assert.equal(isResidentPane(directory, pane(null)), false);
+  assert.equal(isResidentPane(directory, pane('not-a-uuid')), false);
+  assert.equal(isResidentPane(directory, undefined), false);
+  fs.mkdirSync(path.join(directory, 'resident-agents'), { recursive: true });
+  assert.equal(isResidentPane(directory, pane(TOKEN)), false); // 起動票が無い
+  // 起動票の中身は見ない（名前だけ）。
+  fs.writeFileSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`), '{broken');
+  assert.equal(isResidentPane(directory, pane(TOKEN)), true);
+  assert.equal(isResidentPane(directory, pane(OTHER)), false);
+  fs.writeFileSync(path.join(directory, 'resident-agents', `short-${OTHER}.launch`), '{}');
+  assert.equal(isResidentPane(directory, pane(OTHER)), false); // 鍵が64桁の16進でない名前は対象外
+});
+
+test('定義の無い常駐ペインは通常のペイン: 起動票の鍵が今の定義のどれかに一致するときだけ常駐。定義を読めない（null）ときは起動票の名前だけで決める', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-definition-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(directory, 'resident-agents'), { recursive: true });
+  fs.writeFileSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`), '{}');
+  const pane = { residentToken: TOKEN };
+  assert.equal(isResidentPane(directory, pane, ['one', 'two']), true);
+  assert.equal(isResidentPane(directory, pane, ['two']), false);
+  assert.equal(isResidentPane(directory, pane, []), false); // 定義が0件（読めていて空）
+  assert.equal(isResidentPane(directory, pane, null), true); // 定義を読めない
+  assert.equal(isResidentPane(directory, pane), true);
+  assert.equal(isResidentPane(directory, { residentToken: null }, ['one']), false);
+  fs.rmSync(path.join(directory, 'resident-agents'), { recursive: true });
+  assert.equal(isResidentPane(directory, pane, ['two']), true); // 起動票のフォルダを読めないときはトークンだけで常駐
+});
+
+test('常駐ペインの保護の判定を揃える: 復元は保持役の一覧で受け取ったトークンを使い、照会しない。起動票の中身が違えば引き継がない', async t => {
+  const f = fixture(t);
+  f.add('9', TOKEN);
+  const file = path.join(f.directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
+  atomicWrite(file, JSON.stringify({ id: 'another', token: TOKEN, engine: 'codex' }));
+  assert.equal(await f.adapter.restore({ id: 'one' }), null); // 中身の ID が違う
+  assert.equal(f.adapter.owns('9'), false);
+});
+
+test('定義の無い常駐ペインの扱いを揃える: 手放したペインは所有を外し、復元でも停止でも二度と対象にしない（終了に失敗していても）', async t => {
+  const f = fixture(t);
+  f.add('9', TOKEN);
+  await f.adapter.restore({ id: 'one' });
+  assert.equal(f.adapter.owns('9'), true);
+  f.failStop.add('9'); // 終了に失敗するペイン
+  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN }), /cannot stop/);
+  assert.equal(f.adapter.owns('9'), true);
+  assert.deepEqual(f.adapter.forget('one'), ['9']); // 終了できなかったので手放す（動いているペインの番号を返す）
+  assert.equal(f.adapter.owns('9'), false);
+  assert.deepEqual(f.cleared, [['9', null]]); // 手放した事実は、ペインのトークンを消すことで表す
+  assert.equal(f.panes.get('9').residentToken, null);
+  assert.equal(await f.adapter.restore({ id: 'one' }), null); // ペインが残っていても、あとから所有し直さない
+  assert.equal(f.adapter.owns('9'), false);
+  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN }), error => error.reason === 'ownership-mismatch');
+  assert.deepEqual(f.stopped, []); // 手放したあとは終了を試みない
+});
+
+test('定義の無い常駐ペインを手放す処理を揃える: 手放しは所有を外してトークンを消し、動いているペインの番号だけを返す。tmux の消去に失敗しても手放す', async t => {
+  const f = fixture(t);
+  f.add('9', TOKEN); f.add('8', OTHER);
+  await f.adapter.restore({ id: 'one' }).catch(() => {}); // 同じ定義を名乗る2枚: 全候補を所有する
+  assert.equal(f.adapter.owns('9') && f.adapter.owns('8'), true);
+  f.panes.get('8').setResidentToken = function () { this.residentToken = null; throw new Error('tmux failed'); }; // メモリは先に消え、tmux への指示だけ失敗する
+  const originalWarn = console.warn; console.warn = () => {};
+  let ids;
+  try { ids = f.adapter.handOff(['9', '8', '7']); } finally { console.warn = originalWarn; } // 7 は終了済み
+  assert.deepEqual(ids, ['9', '8']);
+  assert.equal(f.adapter.owns('9') || f.adapter.owns('8'), false);
+  assert.equal(f.panes.get('9').residentToken, null);
+  assert.equal(await f.adapter.restore({ id: 'one' }).catch(() => 'x'), null); // トークンの無いペインは、定義が戻っても復元の照合に一致しない
+});
+
+test('定義の無い常駐ペインを手放す処理を揃える: 保持役を使わないペイン（トークンを持たない）も、所有を外して番号を返す', async t => {
+  const f = fixture(t);
+  f.add('9', TOKEN);
+  await f.adapter.restore({ id: 'one' });
+  f.panes.set('9', {}); // トークンを設定する関数を持たないペイン
+  assert.deepEqual(f.adapter.forget('one'), ['9']);
+  assert.equal(f.adapter.owns('9'), false);
+});
+
+test('A39: ペインの終了後の起動票の削除の失敗は、停止の失敗にしない', async t => {
+  const f = fixture(t);
+  f.add('9', TOKEN);
+  await f.adapter.restore({ id: 'one' });
+  const original = fs.rmSync;
+  fs.rmSync = () => { throw new Error('EACCES'); };
+  try { await f.adapter.stop({ termId: '9', token: TOKEN }); } finally { fs.rmSync = original; }
+  assert.deepEqual(f.stopped, ['9']);
+  assert.equal(f.adapter.owns('9'), false);
+});
+
+test('常駐のペインへのトークンの設定は、設定とメモリの値を一緒に更新する', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-token-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const files = createResidentFiles(directory);
+  const sets = [];
+  const pane = { isTmuxPane: true, windowId: '@5', residentToken: null, setResidentToken(token) { sets.push(token); this.residentToken = token; } };
+  const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [['5', pane]], getPty: () => pane,
+    createPane: async () => ({ termId: '5' }), getStartupDir: () => directory, shell: () => '/bin/zsh', executable: process.execPath,
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => { configure({ backgroundWorkSettingsPath: '/tmp/x' }); assert.deepEqual(sets, []); afterStop(); return true; }, // 持ち主の切り替えは、旧 CLI の終了のあと（afterStop）
+    restoreLifecycle: async () => {}, send() {}, stopPane: async () => {} });
+  const result = await adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex', model: '' }, agents: [],
+    conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {}, canRestart: () => true });
+  assert.equal(result.termId, '5');
+  assert.deepEqual(sets, [TOKEN]);
+  assert.equal(pane.residentToken, TOKEN);
+});
+
+// A75: 既存のペインを使う再起動で、旧 CLI の終了のあとに起動へ至らなかった失敗には residentCliStopped の印が付く。終了の前の取り消しには付かない。
+for (const [label, restart, marked] of [
+  ['終了のあとに失敗', async (id, engine, cmd, current, prepare, canRestart, afterStop) => { prepare({}); afterStop(); throw new Error('write failed'); }, true],
+  ['終了のあとに取り消し', async (id, engine, cmd, current, prepare, canRestart, afterStop) => { prepare({}); afterStop(); return false; }, true],
+  ['終了の前に取り消し（isCurrent が偽）', async () => false, false],
+  ['終了の前に保留（deferred）', async () => 'deferred', false],
+]) {
+  test(`A75: 既存のペインの再起動の印 (${label})`, async t => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-cli-stopped-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const files = createResidentFiles(directory); files.writeInstructions('one', '');
+    let behave = async (id, engine, cmd, current, prepare) => { prepare({}); return true; };
+    const adapter = createResidentAdapter({ dataDirectory: directory, files, getPty: () => ({}), getStartupDir: () => directory,
+      createPane: async () => ({ termId: '9' }), send() {}, shell: () => '/bin/zsh', executable: process.execPath,
+      restart: (...args) => behave(...args), stopPane: async () => {} });
+    const request = { agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex' }, agents: [], isCurrent: () => true, onPane() {}, canRestart: () => true };
+    await adapter.launch({ ...request, token: TOKEN });
+    behave = restart;
+    const outcome = await adapter.launch({ ...request, token: OTHER, termId: '9' }).then(value => ({ value }), error => ({ error }));
+    if (label.includes('deferred')) { assert.deepEqual(outcome.value, { cancelled: true }); return; }
+    assert.equal(outcome.error.residentCliStopped === true, marked);
+  });
+}
+
+// A84: 候補の起動票は、採用した場合と、後続の片付けが参照している場合を除いて、取り消し・早期の戻り・ペインの作成の失敗・起動の失敗のどれでも消える。
+for (const [label, setup, expectKept] of [
+  ['書いた直後に isCurrent が偽で戻る', { isCurrent: () => false }, false],
+  ['ペインの作成の失敗', { createPane: async () => ({ error: 'no pane' }) }, false],
+  ['新しいペインの起動の失敗（終了できた）', { restart: async () => { throw new Error('fail'); } }, false],
+  ['新しいペインの起動の失敗で、終了にも失敗（持ち主が候補のまま。調停が回収するため参照中）', { restart: async () => { throw new Error('fail'); }, stopPane: async () => { throw new Error('cannot stop'); } }, true],
+  ['採用（起動に成功）', { restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => { configure({}); afterStop(); return true; } }, true],
+]) {
+  test(`A84: 候補の起動票 (${label})`, async t => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-candidate-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const files = createResidentFiles(directory); files.writeInstructions('one', '');
+    const adapter = createResidentAdapter({ dataDirectory: directory, files, getPty: () => ({}), getStartupDir: () => directory,
+      createPane: setup.createPane || (async () => ({ termId: '9' })), send() {}, shell: () => '/bin/zsh', executable: process.execPath,
+      stopPane: setup.stopPane || (async () => {}), restart: setup.restart || (async () => true) });
+    const warn = console.warn; console.warn = () => {};
+    try {
+      await adapter.launch({ agent: { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex', model: '' }, agents: [],
+        conversationId: null, token: TOKEN, isCurrent: setup.isCurrent || (() => true), onPane() {}, canRestart: () => true }).catch(() => {});
+    } finally { console.warn = warn; }
+    const exists = fs.existsSync(path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`));
+    assert.equal(exists, expectKept);
+  });
+}
+
+// A152: Codex の会話を /new・/resume で切り替えた直後に停止しても、停止のあとの「再開」は最新の会話の続きから始まる。
+const NEW_CONVERSATION = '33333333-3333-4333-8333-333333333333';
+const RESULT_LSTART = 'Fri Dec 18 10:00:00 2026';
+function codexStopFixture(t, { engine = 'codex', resultConversation = OTHER, processes = new Map([[4321, { pid: 4321, ppid: 1, lstart: RESULT_LSTART }]]), ...options } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-stop-conversation-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const files = createResidentFiles(directory); files.writeInstructions('one', '');
+  const panes = new Map([['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN, setResidentToken() {} }]]);
+  const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
+  atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine, definitionHash: 'h', conversationId: OTHER, cwd: directory }));
+  const writeResult = (extra = {}) => atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 4321, lstart: 'Fri Dec 18 10:00:00 2026', conversationId: resultConversation, ...extra }));
+  writeResult();
+  const order = [];
+  const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [...panes], getPty: id => panes.get(id),
+    restoreLifecycle: async () => {}, send() {}, listProcesses: async () => { if (!processes) throw new Error('ps failed'); return processes; },
+    stopPane: async id => { order.push('stop'); panes.delete(id); },
+    ...options });
+  return { directory, files, adapter, order, file, writeResult };
+}
+const codexAgent = { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex', model: '' };
+
+test('A152: 停止の前にランナーの子プロセスから最新の会話 ID を取り直し、停止のあとの記録の保存まで残る', async t => {
+  const lookups = [];
+  const f = codexStopFixture(t, { findConversation: pid => { lookups.push(pid); f.order.push('find'); return NEW_CONVERSATION; } });
+  const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+  f.adapter.setRuntime(runtime);
+  await runtime.reconcile({ agents: [codexAgent], error: '' });
+  assert.equal(runtime.states()[0].conversationId, OTHER);
+  await runtime.stop('one');
+  assert.deepEqual(lookups, [4321]);
+  assert.deepEqual(f.order, ['find', 'stop']); // 終了の前に取り直す
+  assert.equal(f.files.read('one').conversationId, NEW_CONVERSATION); // 停止のあとに保存された記録
+  assert.equal(f.files.read('one').stopped, true);
+  assert.equal(f.files.read('one').termId ?? null, null);
+  assert.equal(runtime.states()[0].conversationId, NEW_CONVERSATION);
+});
+
+for (const [label, options, expected] of [
+  ['取り直しが例外で失敗しても、停止は成功し、今の記録のまま', { findConversation: () => { throw new Error('lsof failed'); }, resultConversation: null }, OTHER],
+  ['取り直しが終わらなくても、時間の上限で停止を続け、今の記録のまま', { findConversation: () => new Promise(() => {}), conversationLookupMs: 30, resultConversation: null }, OTHER],
+  ['求められなければ、結果ファイルの会話 ID は使わず、今の記録のまま停止する', { findConversation: () => null, resultConversation: NEW_CONVERSATION }, OTHER],
+  ['求められず結果ファイルにも無ければ、今の記録のまま停止する', { findConversation: () => null, resultConversation: null }, OTHER],
+  ['Claude は取り直さない（会話 ID は通知で届く）', { engine: 'claude', findConversation: () => { throw new Error('must not be called'); }, resultConversation: null }, OTHER],
+]) {
+  test(`A152: ${label}`, async t => {
+    const f = codexStopFixture(t, options);
+    const remembered = [];
+    f.adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args); return true; } });
+    const restored = await f.adapter.restore({ id: 'one' });
+    assert.equal(restored.conversationId, options.resultConversation ?? OTHER);
+    const warn = console.warn; console.warn = () => {};
+    try { await f.adapter.stop({ termId: '9', token: TOKEN, engine: options.engine || 'codex' }); } finally { console.warn = warn; }
+    assert.deepEqual(f.order, ['stop']);
+    assert.equal(f.adapter.owns('9'), false);
+    const last = remembered.at(-1);
+    if (expected === NEW_CONVERSATION) assert.deepEqual(last, ['one', TOKEN, NEW_CONVERSATION]);
+    else assert.equal(remembered.filter(args => args[2] !== OTHER).length, 0);
+  });
+}
+
+// A156: 会話を調べる前に、記録したプロセスと同じかを確かめる。
+for (const [label, options] of [
+  ['プロセス表にそのプロセスが無い', { processes: new Map() }],
+  ['プロセスの開始時刻が結果ファイルと一致しない', { processes: new Map([[4321, { pid: 4321, ppid: 1, lstart: 'Fri Dec 18 11:00:00 2026' }]]) }],
+  ['プロセス表が取れない', { processes: null }],
+  ['結果ファイルに開始時刻が無い', { writeLstart: false }],
+]) {
+  test(`A156: 会話を調べる前に、記録したプロセスと同じかを確かめる（${label}と、調べず今の記録のまま停止する）`, async t => {
+    const lookups = [];
+    const f = codexStopFixture(t, { ...options, findConversation: pid => { lookups.push(pid); return NEW_CONVERSATION; } });
+    if (options.writeLstart === false) f.writeResult({ lstart: undefined });
+    const remembered = [];
+    f.adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args); return true; } });
+    await f.adapter.restore({ id: 'one' });
+    await f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' });
+    assert.deepEqual(lookups, []);
+    assert.deepEqual(remembered.filter(args => args[2] !== OTHER), []);
+    assert.deepEqual(f.order, ['stop']);
+  });
+}
+
+test('A156: プロセス表の取得が終わらなくても、全体の上限で停止を続ける', async t => {
+  const lookups = [];
+  const f = codexStopFixture(t, { conversationLookupMs: 30, listProcesses: () => new Promise(() => {}), findConversation: pid => { lookups.push(pid); return NEW_CONVERSATION; } });
+  f.adapter.setRuntime({ rememberConversation: () => true });
+  await f.adapter.restore({ id: 'one' });
+  await f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' });
+  assert.deepEqual(lookups, []);
+  assert.deepEqual(f.order, ['stop']);
+});
+
+// A152: 取り直した ID は、結果ファイルの古い ID で上書きしない（停止の失敗のあとの「再開」で、ランナーの次の確認までの間も）。
+test('A152: 停止の終了だけ失敗し、やり直しの取り直しも失敗しても、記録の会話 ID を結果ファイルの古い ID に戻さない', async t => {
+  let failStop = true; let lookup = () => NEW_CONVERSATION;
+  const f = codexStopFixture(t, { findConversation: () => lookup(), stopPane: async id => { if (failStop) throw new Error('cannot stop'); } });
+  const remembered = [];
+  f.adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args[2]); return true; } });
+  await f.adapter.restore({ id: 'one' });
+  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }), /cannot stop/);
+  assert.deepEqual(remembered, [NEW_CONVERSATION]);
+  lookup = () => null; // やり直しの取り直しは求められない
+  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }), /cannot stop/);
+  assert.deepEqual(remembered, [NEW_CONVERSATION]); // 結果ファイルの古い ID（OTHER）で上書きしない
+});
+
+test('A152: 取り直した ID は、「再開」後の周期の確認が古い結果ファイルの ID で戻さず、結果ファイルの ID が変わったら従う', async t => {
+  const f = codexStopFixture(t, { findConversation: () => NEW_CONVERSATION, stopPane: async () => { throw new Error('cannot stop'); } });
+  const remembered = [];
+  f.adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args[2]); return true; } });
+  await f.adapter.restore({ id: 'one' });
+  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }), /cannot stop/);
+  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
+  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
+  assert.deepEqual(remembered.filter((id, i) => i > 0 && id !== NEW_CONVERSATION), []); // 古い結果ファイルの ID に戻らない
+  const NEWER = '44444444-4444-4444-8444-444444444444';
+  f.writeResult({ conversationId: NEWER }); // ランナーの確認で結果ファイルが更新された
+  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
+  assert.equal(remembered.at(-1), NEWER);
+});
+
+test('A152: 取り直しを待つ間に所有が外れたら、会話 ID を反映しない（停止は続く）', async t => {
+  let adapter;
+  const f = codexStopFixture(t, { findConversation: () => { adapter.forget('one'); return NEW_CONVERSATION; } });
+  adapter = f.adapter;
+  const remembered = [];
+  adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args); return true; } });
+  await adapter.restore({ id: 'one' });
+  await adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }).catch(() => {});
+  assert.deepEqual(remembered, []);
+});
+
+// A168・A172: アプリの終了時の停止は、所有の照合とペインの停止だけをする。会話の取り直し・起動票の削除はしない（次の起動の片付けが引き取る）。
+const shutdownPaths = f => ['', '.result', '.log'].map(suffix => f.file + suffix);
+async function shutdownFixture(t) {
+  const lookups = [];
+  const f = codexStopFixture(t, { findConversation: pid => { lookups.push(pid); return NEW_CONVERSATION; } });
+  atomicWrite(f.file + '.log', 'log');
+  const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+  f.adapter.setRuntime(runtime);
+  await runtime.reconcile({ agents: [codexAgent], error: '' });
+  return { f, runtime, lookups };
+}
+
+test('A168: 削除した常駐のペインはアプリの終了で停止するが、会話を探す処理は呼ばず、起動票・結果・ログは残す', async t => {
+  const second = await shutdownFixture(t);
+  // 終了の直前に削除が届いた状況: 調停より先にアプリの終了が始まる。
+  const deleting = second.runtime.reconcile({ agents: [], error: '' });
+  const closing = second.runtime.close();
+  await deleting; await closing;
+  assert.equal(second.lookups.length, 0); // 会話を探す処理（同期の ps・lsof）を呼ばない
+  assert.deepEqual(shutdownPaths(second.f).map(file => fs.existsSync(file)), [true, true, true]);
+  assert.equal(second.f.order.filter(step => step === 'stop').length, 1);
+  assert.equal(second.f.files.read('one') !== null, true); // 運用記録も消さない
+});
+
+test('A168: 終了時の停止は、所有が合わなければペインを停止しない', async t => {
+  const { f } = await shutdownFixture(t);
+  await assert.rejects(f.adapter.stopForShutdown({ termId: '9', token: OTHER }), /ownership mismatch/);
+  await assert.rejects(f.adapter.stopForShutdown({ termId: '8', token: TOKEN }), /ownership mismatch/);
+  assert.deepEqual(f.order, []);
+});
+
+test('A168: 終了時に残した起動票・結果・ログと運用記録は、次の起動で定義の無いものとして片付く', async t => {
+  const { f, runtime } = await shutdownFixture(t);
+  const deleting = runtime.reconcile({ agents: [], error: '' });
+  const closing = runtime.close();
+  await deleting; await closing;
+  assert.deepEqual(shutdownPaths(f).map(file => fs.existsSync(file)), [true, true, true]);
+  const next = createResidentRuntime({ files: f.files, ...createResidentAdapter({ dataDirectory: f.directory, files: f.files, listPtys: () => [], getPty: () => null,
+    restoreLifecycle: async () => {}, send() {}, stopPane: async () => {} }), screen: async () => null, canLaunch: () => true });
+  await next.reconcile({ agents: [], error: '' });
+  assert.deepEqual(shutdownPaths(f).map(file => fs.existsSync(file)), [false, false, false]);
+  assert.equal(f.files.read('one'), null);
+});

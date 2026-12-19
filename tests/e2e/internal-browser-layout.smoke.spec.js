@@ -8,7 +8,7 @@ test.beforeEach(async ({ page }) => {
   const source = fs.readFileSync(path.resolve(__dirname, '../../renderer/app.js'), 'utf8');
   const toolbar = source.match(/internalBrowserSidebar.innerHTML = `([^`]+)`;/)[1];
   const functions = [
-    'syncInternalBrowserLayout', 'syncInternalBrowserWideToggle', 'setInternalBrowserOpen', 'focusInternalBrowserToolbar', 'setSidebarOpen',
+    'syncInternalBrowserLayout', 'syncSidebarInert', 'syncInternalBrowserWideToggle', 'setInternalBrowserOpen', 'focusInternalBrowserToolbar', 'setSidebarOpen',
     'setInternalBrowserHomeNotice',
     // 空の新規タブの案内（issue #644）。
     'syncInternalBrowserEmptyView', 'hideInternalBrowserContent',
@@ -33,6 +33,8 @@ test.beforeEach(async ({ page }) => {
   await page.addScriptTag({ content: `
     const internalBrowserSidebar = document.getElementById('internal-browser-sidebar');
     let internalBrowserOpen = false, internalBrowserHasPage = false, sidebarOpen = false;
+    // 左サイドバーを閉じるときのフォーカスの行き先（常駐ペインの表示中はそのペイン）。この spec では常駐ペインを使わない。
+    let paneFocusMode = null; let sidebarFocusSettledOnClose = false; const terminals = {}; const focusPane = () => {}; const isFocusLost = () => !document.activeElement || document.activeElement === document.body;
     let internalBrowserPendingUrl = '', internalBrowserEmptyHomeGeneration = 0, internalBrowserHomeRequestGeneration = 0;
     // ペインの格納・復元を省いたレイアウト用の広く表示。
     let internalBrowserWide = null;
@@ -847,4 +849,61 @@ test('全面表示中にモーダルを開いても、トーストは操作で�
   const copy = page.getByRole('button', { name: '開けなかったURLをコピー' });
   await copy.click();
   await expect(page.locator('.vk-toast-message')).toHaveText('URLをコピーしました');
+});
+
+test('A99: 左サイドバーの inert は「閉じている、または全面表示で隠れている」で決まり、全面表示の開閉のあとも食い違わない。開けば Tab で中へ入れる', async ({ page }) => {
+  const state = () => page.evaluate(() => ({ inert: document.getElementById('sidebar').inert, open: sidebarOpen, overlay: document.getElementById('root').classList.contains('internal-browser-overlay'), others: [...document.getElementById('root').children].filter(el => el.id !== 'sidebar' && el.id !== 'internal-browser-sidebar').map(el => el.inert) }));
+  const expectConsistent = async () => { const s = await state(); expect(s.inert).toBe(!s.open || s.overlay); expect(s.others.every(value => value === s.overlay)).toBe(true); return s; };
+  await page.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+  expect((await expectConsistent()).inert).toBe(true);
+  // 閉じている間は、Tab / Shift+Tab でサイドバーの中へ入らない。
+  await page.locator('#menu-btn').focus();
+  for (const key of ['Tab', 'Tab', 'Shift+Tab', 'Shift+Tab', 'Shift+Tab']) {
+    await page.keyboard.press(key);
+    expect(await page.evaluate(() => !!document.activeElement?.closest('#sidebar'))).toBe(false);
+  }
+  await page.evaluate(() => setSidebarOpen(true, { focusFirst: true }));
+  await expect(page.locator('#left-item')).toBeFocused();
+  expect((await expectConsistent()).inert).toBe(false);
+  // 全面表示（狭幅）を開閉したあとも、開閉の状態と一致する。
+  await page.setViewportSize({ width: 500, height: 800 });
+  await page.evaluate(() => setInternalBrowserOpen(true));
+  await expect(page.locator('#root')).toHaveClass(/internal-browser-overlay/);
+  await expectConsistent();
+  await page.evaluate(() => setInternalBrowserOpen(false));
+  await expect(page.locator('#root')).not.toHaveClass(/internal-browser-overlay/);
+  await expectConsistent();
+  await page.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+  expect((await expectConsistent()).inert).toBe(false);
+  // 中にフォーカスがある状態で閉じても、フォーカスは body へ落ちず、メニューボタンへ移る。
+  await page.locator('#left-item').focus();
+  await page.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+  await expect(page.locator('#menu-btn')).toBeFocused();
+  expect((await expectConsistent()).inert).toBe(true);
+});
+
+// 狭い幅でブラウザを全面表示したままメニューボタンで左サイドバーを開くと、ブラウザを開いたボタンへ戻らず、サイドバーの先頭へ移る。
+for (const reducedMotion of ['no-preference', 'reduce']) {
+  test(`A123: 全面表示のままメニューボタンで左サイドバーを開くと、フォーカスはサイドバーの先頭へ移る（動き: ${reducedMotion}）`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion });
+    await page.setViewportSize({ width: 500, height: 800 });
+    await page.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await page.locator('#internal-browser-toggle').focus();
+    await page.evaluate(() => setInternalBrowserOpen(true));
+    await expect(page.locator('#root')).toHaveClass(/internal-browser-overlay/);
+    await page.locator('#menu-btn').click();
+    await expect(page.locator('#root')).not.toHaveClass(/internal-browser-overlay/);
+    await expect(page.locator('#left-item')).toBeFocused();
+    await page.waitForTimeout(400);
+    await expect(page.locator('#left-item')).toBeFocused();
+  });
+}
+test('A123: ふだんのブラウザを閉じる操作では、全面表示の前にいた要素へフォーカスが戻る', async ({ page }) => {
+  await page.setViewportSize({ width: 500, height: 800 });
+  await page.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+  await page.locator('#internal-browser-toggle').focus();
+  await page.evaluate(() => setInternalBrowserOpen(true));
+  await expect(page.locator('#root')).toHaveClass(/internal-browser-overlay/);
+  await page.evaluate(() => setInternalBrowserOpen(false));
+  await expect(page.locator('#internal-browser-toggle')).toBeFocused();
 });

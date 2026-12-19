@@ -6,6 +6,7 @@ const path = require('node:path');
 const { spawn, execFile, execFileSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { isTerminalQueryReplyOnly } = require('./terminalUserInput');
+const { isValidConversationId } = require('../renderer/claudeModel');
 
 const SERVER_ENV_KEYS = Object.freeze(['HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TERMINFO', 'TERMINFO_DIRS']);
 
@@ -153,6 +154,24 @@ function stopHolder(socket, tmux = 'tmux', env = process.env) {
   return true;
 }
 
+// 末尾の3項目（@vk_bg_dir・@vk_agent_generation・@vk_resident_token）は空のことがあるため、空白1つ区切りの固定の順序で受ける。
+const LIST_PANES_FORMAT = '#{pane_id} #{pane_pid} #{window_id} #{@vk_term_id} #{@vk_bg_dir} #{@vk_agent_generation} #{@vk_resident_token}';
+const LIST_PANES_LINE = /^(%\d+) (\d+) (@\d+) (\d+)(?: ([^ ]*)(?: ([^ ]*)(?: ([^ ]*))?)?)?$/;
+function parseListedPanes(output) {
+  const panes = [];
+  for (const line of output.split('\n')) {
+    const match = LIST_PANES_LINE.exec(line);
+    if (!match) continue;
+    const [, paneId, pid, windowId, termId, backgroundWorkDir = '', generation = '', residentToken = ''] = match;
+    if ((backgroundWorkDir && !/^background-work-[A-Za-z0-9]+$/.test(backgroundWorkDir)) || (generation && !/^\d{1,15}$/.test(generation))) continue;
+    panes.push({ paneId, pid: Number(pid), windowId, termId,
+      backgroundWorkDir: backgroundWorkDir || null,
+      agentGeneration: generation ? Number(generation) : null,
+      residentToken: isValidConversationId(residentToken) ? residentToken : null });
+  }
+  return panes;
+}
+
 class PaneAdapter {
   constructor(holder, paneId, pid, windowId) {
     this.holder = holder;
@@ -160,10 +179,23 @@ class PaneAdapter {
     this.windowId = windowId;
     this.pid = Number(pid);
     this.isTmuxPane = true;
+    this.residentToken = null; // 常駐ペインの所有者トークン。設定とメモリの値は setResidentToken だけが更新する。
     this.events = new EventEmitter();
     this.decoder = new TextDecoder();
     this.exited = false;
     this.replay = null;
+  }
+  // 保持役のウィンドウの印とメモリの値を一緒に更新する（以後ペインごとの照会は不要）。設定に失敗したらメモリも変えない。
+  // null は消去（手放し）。消去は、tmux への指示が失敗してもメモリの値を先に消し、失敗は呼び出し側へ返す。
+  setResidentToken(token) {
+    if (token === null) {
+      this.residentToken = null;
+      this.holder.command(['set-option', '-w', '-u', '-t', this.windowId, '@vk_resident_token']);
+      return;
+    }
+    if (!isValidConversationId(token)) throw new Error('invalid resident token');
+    this.holder.command(['set-option', '-w', '-t', this.windowId, '@vk_resident_token', token]);
+    this.residentToken = token;
   }
   write(data) {
     if (this.exited || isTerminalQueryReplyOnly(data)) return;
@@ -477,12 +509,7 @@ class TmuxHolder {
   }
   listPanes() {
     if (!isSafeSocketPresent(this.socket)) return [];
-    const output = this.command(['list-panes', '-a', '-F', '#{pane_id} #{pane_pid} #{window_id} #{@vk_term_id} #{@vk_bg_dir} #{@vk_agent_generation}']);
-    return output.split('\n').map(line => /^(%\d+) (\d+) (@\d+) (\d+)(?: (background-work-[A-Za-z0-9]+)?(?: (\d{1,15})?)?)?$/.exec(line)).filter(Boolean).map(([, paneId, pid, windowId, termId, backgroundWorkDir, generation]) => ({
-      paneId, pid: Number(pid), windowId, termId,
-      backgroundWorkDir: backgroundWorkDir || null,
-      agentGeneration: generation ? Number(generation) : null,
-    }));
+    return parseListedPanes(this.command(['list-panes', '-a', '-F', LIST_PANES_FORMAT]));
   }
   // 秘密でない値（接続情報のフォルダ名と世代番号）だけをペインのウィンドウに置く（issue #587）。
   setBackgroundWorkValues(windowId, { backgroundWorkDir, agentGeneration }) {
@@ -495,6 +522,7 @@ class TmuxHolder {
   }
   attachPane(identity) {
     const pane = new PaneAdapter(this, identity.paneId, identity.pid, identity.windowId);
+    pane.residentToken = identity.residentToken ?? null;
     this.panes.set(identity.paneId, pane);
     return pane;
   }
@@ -623,4 +651,4 @@ class TmuxHolder {
   }
 }
 
-module.exports = { metadataPath, readPaneMetadata, writePaneMetadata, touchPaneMetadata, stopHolder, SERVER_ENV_KEYS, serverEnvironment, supportsHolderCommands, isSafeSocketPresent, createHolderSocketPath, createPaneEnvironmentScript, encodeKeys, decodeOutput, TmuxHolder };
+module.exports = { parseListedPanes, LIST_PANES_FORMAT, metadataPath, readPaneMetadata, writePaneMetadata, touchPaneMetadata, stopHolder, SERVER_ENV_KEYS, serverEnvironment, supportsHolderCommands, isSafeSocketPresent, createHolderSocketPath, createPaneEnvironmentScript, encodeKeys, decodeOutput, TmuxHolder };

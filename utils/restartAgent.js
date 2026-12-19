@@ -18,6 +18,8 @@ const DEFAULT_POLL_INTERVAL_MS = 100;
 // procps の再計算誤差）に対して余裕を持たせつつ、PID 再利用との取り違えを避けられる
 // 範囲として 2000ms を既定にしている。
 const DEFAULT_LSTART_TOLERANCE_MS = 2000;
+// stopAgentChildren の戻り値の 1 つ。beforeFirstSignal が偽を返したため、何も終了せずにやめた（成功の true・失敗の false と区別する）。
+const STOP_GUARDED = 'guarded';
 
 // ペインごとの AI 世代番号を main プロセスだけで保持する。
 // renderer 由来の状態へ依存させないことで、再起動完了との更新順を一意にする。
@@ -232,6 +234,8 @@ function delay(ms) {
 
 // PTY のログインシェル自身は対象にせず、その配下に存在した全 PID の消滅を確認する。
 // 親の終了で孤児化した子も見失わないよう、観測済み PID は完了まで追跡し続ける。
+// dependencies.beforeFirstSignal（任意）: 終了の対象が居て、最初の終了シグナルを送る直前に、1回だけ同期で呼ぶ。偽を返したら何も送らず STOP_GUARDED を返す。
+// プロセス表の取得は非同期なので、取得の前に確かめた条件（画面・改訂）が、送る直前までに変わっていないかを確かめるために使う。渡さない呼び出しの挙動は変わらない。
 async function stopAgentChildren(shellPid, dependencies, options = {}) {
   if (dependencies.platform === 'win32') {
     throw new Error('restart-agent is not supported on Windows');
@@ -255,6 +259,7 @@ async function stopAgentChildren(shellPid, dependencies, options = {}) {
   // 親がどこへ変わっても同じプロセスとして追跡を続けてよい。
   const targets = new Map(); // pid -> 発見時の起動時刻（lstart）
   const operationStartedAt = now();
+  let guardChecked = false;
 
   while (true) {
     const { childrenByParent, livePids, startedAtByPid } = parseProcessTable(
@@ -278,6 +283,10 @@ async function stopAgentChildren(shellPid, dependencies, options = {}) {
 
     const elapsedMs = now() - operationStartedAt;
     if (elapsedMs >= timeoutMs) return false;
+    if (!guardChecked && dependencies.beforeFirstSignal) {
+      guardChecked = true;
+      if (!dependencies.beforeFirstSignal()) return STOP_GUARDED;
+    }
     const signal = stopSignalForElapsed(elapsedMs, termGraceMs);
     // 親子の停止順は保証せず、各ポーリングで残っている追跡対象へ同じ信号を送る。
     for (const pid of remaining) {
@@ -296,6 +305,7 @@ module.exports = {
   DEFAULT_STOP_TIMEOUT_MS,
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_LSTART_TOLERANCE_MS,
+  STOP_GUARDED,
   createAgentGenerationStore,
   mergeAgentGenerations,
   validateRestartAgentRequest,

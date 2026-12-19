@@ -255,6 +255,9 @@ function createBrowserTab(id, host) {
       // ページで押した ⌘ + W は、ウィンドウを閉じずにこのタブを閉じる（issue #649）。
       // メニューのアクセラレータより先に届くこの段階で止めるため、組み込み元のメニューに ⌘ + W があっても閉じない。
       contents.on('before-input-event', (event, input) => {
+        // ページへの利用者の入力は画面側の pointerdown / keydown に届かないため、操作があったことだけを知らせる（キーの中身は送らない）。
+        // 押しっぱなしの繰り返しも利用者の操作（繰り返しの間も表示の切り替えを止める）。通知は中身の無い1通で、検索・閉じるの isAutoRepeat の扱いは変えない。
+        if (input.type === 'keyDown') host.notifyUserInput(tab);
         const shortcut = findShortcut(input, process.platform);
         if (shortcut && (shortcut === 'open' || pageFind.isActive())) {
           event.preventDefault();
@@ -264,6 +267,9 @@ function createBrowserTab(id, host) {
         if (!isCloseShortcut(input)) return;
         event.preventDefault();
         if (!input.isAutoRepeat) host.requestCloseShortcut(tab);
+      });
+      contents.on('input-event', (_event, inputEvent) => {
+        if (inputEvent?.type === 'mouseDown' || inputEvent?.type === 'touchStart') host.notifyUserInput(tab);
       });
       contents.on('page-title-updated', (_event, nextTitle) => {
         const value = typeof nextTitle === 'string' ? nextTitle.slice(0, 300) : '';
@@ -844,6 +850,11 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     },
     openFromPage,
     sendTabs,
+    // ページで利用者が押した・タッチした・キーを打ったことを画面へ知らせる。中身は送らない。
+    notifyUserInput(tab) {
+      if (destroyed || win.isDestroyed() || tabs.get(tab.id) !== tab) return;
+      win.webContents.send('internal-browser:user-input');
+    },
     // 最後のタブを閉じたときのサイドバーの閉じ方をタブの × と揃えるため、閉じる処理は画面に任せる。
     requestCloseShortcut(tab) {
       if (destroyed || win.isDestroyed() || tabs.get(tab.id) !== tab) return;

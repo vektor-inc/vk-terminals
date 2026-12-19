@@ -4,9 +4,9 @@
   else root.VKResidentAgents = api;
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
-  function create({ ipc, focusTraps, escapeLayers, createSingleOpenGuard, models }) {
+  function create({ ipc, focusTraps, escapeLayers, createSingleOpenGuard, models, onClosed = () => {} }) {
     const guard = createSingleOpenGuard();
-    return function openResidentAgents(id) {
+    return function openResidentAgents(id, { startNew = false } = {}) {
       return guard.protect(async ({ release, setFailureCleanup }) => {
         const state = await ipc.invoke('resident-agents:read');
         let agents = state.agents;
@@ -24,7 +24,7 @@
         const status = modal.querySelector('[role="status"]');
         let unescape = () => {};
         let untrap = () => {};
-        const cleanup = () => { unescape(); untrap(); overlay.remove(); release(); };
+        const cleanup = () => { unescape(); untrap(); overlay.remove(); release(); onClosed(); };
         setFailureCleanup(cleanup);
         const dirty = () => draft && JSON.stringify(draft) !== baseline;
         const message = (text, error = false) => { status.textContent = text; status.classList.toggle('ok', Boolean(text) && !error); status.classList.toggle('err', Boolean(text) && error); };
@@ -235,7 +235,11 @@
         modal.querySelector('.resident-close').onclick = close;
         unescape = escapeLayers.register(close);
         untrap = focusTraps.activate(modal, { initialFocus: modal });
-        select(agents.find(a => a.id === id) || agents[0]);
+        const initial = agents.find(a => a.id === id) || agents[0];
+        if (initial) select(initial);
+        // 定義が1件も無いときだけ、サイドバーの追加入口から新規の下書きで始める。
+        else if (startNew && !state.error) modal.querySelector('.resident-add').onclick();
+        else select(undefined);
         if (state.error) { message(state.error, true); modal.querySelector('.resident-add').disabled = true; }
       });
     };

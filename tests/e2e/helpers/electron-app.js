@@ -183,9 +183,11 @@ async function getFreePort() {
 // 別の失敗は、devicePixelRatio 1 の環境でも再現しており上記とは無関係だった。原因と
 // 対応（spec 側の座標計算のみで解決し、この関数・アプリ本体は無改造）は
 // escape-modal-layer-regression.smoke.spec.js 側のコメントを参照。
+// isolatedProfile: true なら Electron の userData（localStorage を含む）を一時フォルダ内の専用プロファイルにする（--user-data-dir）。
+//   サイドバーの折りたたみなど localStorage へ書く操作をする spec が、開発用アプリと共有の保存先を書き換えないために使う。既定は false（従来どおり）。
 // seedHome: 起動前に隔離した HOME へファイルを置くための関数 ({ tmpHome, configDir }) => void。
 //   ~/.vk-terminals/ 配下に「2 回目以降の起動」の記録（setup-auto-open.json 等）を作っておきたい spec が使う。
-async function launchApp({ port, prefix, env = {}, unsetEnv = [], config = {}, launchAi = false, entry = '.', seedHome = null, budget = createBootBudget(BOOT_TOTAL_BUDGET_MS) }) {
+async function launchApp({ port, prefix, env = {}, unsetEnv = [], config = {}, launchAi = false, entry = '.', seedHome = null, isolatedProfile = false, budget = createBootBudget(BOOT_TOTAL_BUDGET_MS) }) {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   let app = null;
   try {
@@ -246,7 +248,7 @@ async function launchApp({ port, prefix, env = {}, unsetEnv = [], config = {}, l
     app = await runStage(budget, 'electron-launch', (fnTimeoutMs) => _electron.launch({
       // --force-device-scale-factor を付けない理由は launchApp 冒頭のコメントを参照（issue #357）。
       // entry は起動する入口（既定は '.' ＝ main.js）。組み込み用の入口を試す spec だけが別のファイルを渡す。
-      args: launchAi ? [entry] : [entry, '--no-claude'],
+      args: [...(launchAi ? [entry] : [entry, '--no-claude']), ...(isolatedProfile ? [`--user-data-dir=${path.join(tmpRoot, 'profile')}`] : [])],
       cwd: repoRoot,
       timeout: fnTimeoutMs,
       env: launchEnv,

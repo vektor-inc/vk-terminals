@@ -13,6 +13,7 @@ const {
   isSameProcessStart,
   quoteShellArgument,
   stopAgentChildren,
+  STOP_GUARDED,
 } = require('../utils/restartAgent');
 const { validateClaudeSettingsPresetForEngine } = require('../utils/claudeSettingsPreset');
 
@@ -505,4 +506,40 @@ test('直列化のキュー待ちタイムアウト: 上限内に先行処理が
 
   const result = await waitForPreviousOperationWithTimeout(operations, 'term-1', 1000);
   assert.equal(result.timedOut, false);
+});
+
+test('子プロセス停止: beforeFirstSignal は最初のシグナルの前に1回だけ呼ばれ、偽なら何も送らず STOP_GUARDED を返す（成功・失敗とは区別できる）', async () => {
+  for (const allow of [false, true]) {
+    let clock = 0;
+    let reads = 0;
+    const events = [];
+    const tables = ['10 1 T0\n20 10 T0\n', '10 1 T0\n20 10 T0\n', '10 1 T0\n'];
+    const result = await stopAgentChildren(10, {
+      platform: 'darwin', now: () => clock, wait: async (ms) => { clock += ms; },
+      listProcesses: async () => tables[Math.min(reads++, tables.length - 1)],
+      killProcess: (pid, signal) => events.push(['signal', pid, signal]),
+      beforeFirstSignal: () => { events.push(['guard']); return allow; },
+    }, { termGraceMs: 100, timeoutMs: 300, pollIntervalMs: 50 });
+    if (!allow) {
+      assert.equal(result, STOP_GUARDED);
+      assert.notEqual(result, true);
+      assert.notEqual(result, false);
+      assert.deepEqual(events, [['guard']]); // シグナルは1つも送られない
+    } else {
+      assert.equal(result, true);
+      assert.deepEqual(events[0], ['guard']); // 最初のシグナルより前
+      assert.equal(events.filter(event => event[0] === 'guard').length, 1); // 1回だけ（2回目以降のポーリングでは呼ばない）
+      assert.ok(events.some(event => event[0] === 'signal'));
+    }
+  }
+});
+
+test('子プロセス停止: 終了の対象が居ないときは beforeFirstSignal を呼ばない。渡さない呼び出しの挙動は変わらない', async () => {
+  let called = 0;
+  const stopped = await stopAgentChildren(10, {
+    platform: 'darwin', listProcesses: async () => '10 1 T0\n', killProcess: () => {},
+    beforeFirstSignal: () => { called++; return false; },
+  });
+  assert.equal(stopped, true);
+  assert.equal(called, 0);
 });

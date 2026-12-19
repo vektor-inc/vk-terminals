@@ -83,6 +83,17 @@ const taskTitleRenderTracker = window.VKTaskTitleRenderState.createTaskTitleRend
 const { getPaneIdBadgeLabel } = window.VKPaneIdBadge;
 const { panesToStash, panesToRestore, shouldOpenSidebarForPane, orderBeforeFocusMode } = window.VKPaneFocusMode;
 const { createWideState, planWideRestore, layoutBeforeWide, forgetWidePane } = window.VKInternalBrowserWideMode;
+const ResidentPaneView = window.VKResidentPaneView;
+const ResidentHandoff = window.VKResidentHandoff;
+const residentHandoff = ResidentHandoff.create(); // 表示操作の世代を持ち、終了後の復旧で引き継ぐか決める
+// Enter / Space / Escape の押しっぱなしを、押し始めた場所と別の場所へ届けない。他の keydown の capture より前に登録する（Escape・フォーカストラップ・下の表示操作の記録は、遮った繰り返しを受けない）。
+window.VKHeldKeyGuard.installHeldKeyGuard(document, window);
+// 利用者が通常ペインのクリック・キー入力・格納一覧からの復帰・新規ペインの操作などを始めたら、表示を選び直したものとして記録する。
+// 個別の入口へ足すと漏れるため、実際の利用者の操作（isTrusted）を文書全体で1か所に集めて受ける。内部の自動フォーカス・並びの復元は対象外。
+for (const type of ['pointerdown', 'keydown', 'click']) {
+  document.addEventListener(type, event => { if (event.isTrusted) residentHandoff.noteDisplayChoice(); }, true);
+}
+const { createResidentSidebar } = window.VKResidentSidebar;
 const { resolveQueueIssuesListUrl } = window.VKTaskQueueLink;
 const { isPatternValid } = window.VKSettingsValidation;
 const { comboOptions, comboDisplayValue, comboStoredValue } = window.VKSettingsComboField;
@@ -162,6 +173,8 @@ let preferredInternalBrowserWidth = Number(localStorage.getItem('vk-terminals.in
 let displayedInternalBrowserWidth = 0;
 let previousInternalBrowserLayout = null;
 let internalBrowserOverlayFocusOrigin = null;
+// 常駐エージェントのグループ（createResidentAgentsGroup で作る）。レイアウトの同期など、作る前から呼ばれうる関数が参照するため、先頭で宣言する。
+let residentSidebar = null;
 let internalBrowserHasPage = false;
 let internalBrowserChoice = null;
 let unregisterInternalBrowserEscape = null;
@@ -306,6 +319,29 @@ function animateLayoutChange(update, { direction = 'enter', shouldAnimate = () =
   record.transition.finished.then(() => endLayoutTransition(record), () => endLayoutTransition(record));
 }
 
+// 左サイドバーの inert は「閉じている、またはブラウザの全面表示で隠れている」の1か所で決める（モーダルの inert は body 直下の要素だけに付くため、これとは重ならない）。
+// 閉じる瞬間にフォーカスが中にあれば、inert にする前に行き先へ移す（そのまま付けるとフォーカスが body へ落ちる）。行き先は、利用者がその場でサイドバーを閉じる操作（Esc・メニューボタン）をし、常駐ペインを表示中のときはそのペイン、それ以外（幅に合わせた自動の閉じ・HTTP API の格納など）はメニューボタン（自動で端末の入力欄へ移すと、次に押したキーが意図しない端末へ入るため）。
+// 全面表示のときは、上の復帰先の保存と、全面表示のツールバーへのフォーカスが既に扱うので、ここでは移さない。
+// 閉じるときのフォーカスの行き先は、ここで1回だけ決める。移した場合は印を残し、setSidebarOpen の focusAfterLayout（メニューボタンへ戻す動き）が重ねて動かさないようにする。
+let sidebarFocusSettledOnClose = false;
+// 今の開閉が、利用者がその場でサイドバーを閉じる・開く操作（setSidebarOpen の userInitiated）によるものか。
+let sidebarToggledByUser = false;
+// 今の開閉の、中にあったフォーカスの行き先を呼び出し元が決めるか（setSidebarOpen の focusDecidedByCaller。カードから常駐を表示するとき）。
+// 決めるなら、ここでは動かさない（メニューボタンを経由して二度動かさない）。
+let sidebarFocusDecidedByCaller = false;
+function syncSidebarInert(aside, overlay) {
+  const inert = overlay || !sidebarOpen;
+  if (inert && !aside.inert && !overlay && aside.contains(document.activeElement) && sidebarFocusDecidedByCaller) {
+    sidebarFocusSettledOnClose = true;
+  } else if (inert && !aside.inert && !overlay && aside.contains(document.activeElement)) {
+    const shown = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
+    if (shown && terminals[shown] && sidebarToggledByUser) focusPane(shown);
+    else document.getElementById('menu-btn')?.focus();
+    sidebarFocusSettledOnClose = true;
+  }
+  if (aside.inert !== inert) aside.inert = inert;
+}
+
 function syncInternalBrowserLayout() {
   const root = document.getElementById('root');
   if (!root) return;
@@ -372,10 +408,16 @@ function syncInternalBrowserLayout() {
     internalBrowserOverlayFocusOrigin = active && !internalBrowserSidebar.contains(active) ? active : null;
   }
   root.classList.toggle('internal-browser-overlay', browserMustOverlay);
+  // 全面表示で常駐ペインが隠れる・見えるようになったことを、状態の変化の読み上げに伝える（見えるようになった瞬間は読まないため）。
+  if (browserMustOverlay !== browserWasOverlay && typeof residentSidebar !== 'undefined') residentSidebar?.sync();
   // 全面表示で覆われたペインをキーボード操作からも除外する。render() が root の
   // 子を作り直した場合も、毎回現在の子へ inert を反映する。
+  // 左サイドバーだけは、全面表示で覆われているとき、または閉じているときに inert にする（判定は syncSidebarInert の1か所）。
+  // 閉じたサイドバーは画面外へ移すだけで、中のボタンへ Tab で入れてしまうため。
   for (const child of root.children) {
-    if (child !== internalBrowserSidebar) child.inert = browserMustOverlay;
+    if (child === internalBrowserSidebar) continue;
+    if (child.id === 'sidebar') syncSidebarInert(child, browserMustOverlay);
+    else child.inert = browserMustOverlay;
   }
   if (browserMustOverlay && !browserWasOverlay) {
     requestAnimationFrame(() => {
@@ -480,6 +522,10 @@ function syncInternalBrowserWideToggle(wide) {
 // グリッドのペインを全部格納し、ブラウザをメインエリアの全幅で表示する（issue #613）。
 function enterInternalBrowserWide() {
   if (internalBrowserWide || !internalBrowserOpen || !tree) return;
+  residentHandoff.noteDisplayChoice();
+  // 常駐の表示中は、先に常駐をしまって元の並びへ戻してから入る。
+  // フォーカスの行き先は、呼び出し元（toggleInternalBrowserWide が広く表示のボタンへ最後に1回戻す）が決める。
+  if (paneFocusMode?.resident) hideResidentPane({ focus: 'caller' });
   // ペインの広く表示が使われていれば、先に解除して格納前の並びへ戻す。
   // togglePaneFocusMode はペインへフォーカスを移すため、描画と移動を伴わない形で解除する。
   // 戻したペインは末尾に付くため、単独表示を始めたときの並びに組み直してから記録する。
@@ -499,6 +545,7 @@ function enterInternalBrowserWide() {
 function exitInternalBrowserWide({ focusPaneId = null } = {}) {
   const wide = internalBrowserWide;
   if (!wide) return;
+  residentHandoff.noteDisplayChoice();
   const { restoreIds, sizing } = planWideRestore(wide, tree?.stashOrder || [], terminals);
   // 先に状態を消し、unstashPane から解除処理へ再び入らないようにする。
   internalBrowserWide = null;
@@ -1507,6 +1554,8 @@ VKIpc.on('app:close-shortcut', ({ tabId } = {}) => {
   if (!internalBrowserOpen || !internalBrowserSidebar.contains(document.activeElement)) return;
   if (internalBrowserDisplayedTabId !== undefined) closeInternalBrowserTab(internalBrowserDisplayedTabId);
 });
+// ページ本体は別の WebContents のため、document の pointerdown / keydown に届かない。main が知らせた利用者の入力を同じ記録へつなぐ。
+VKIpc.on('internal-browser:user-input', () => residentHandoff.noteDisplayChoice());
 VKIpc.on('internal-browser:tab-limit', ({ tabId, url } = {}) => setInternalBrowserTabLimit(tabId, url));
 // 起動時のタブ一覧は通知では届かない（画面の読み込み前に送られる）ため、取りに行く。
 VKIpc.invoke('internal-browser:get-tabs').then(payload => { if (internalBrowserDisplayedTabId === undefined) applyInternalBrowserTabs(payload); }).catch(() => {});
@@ -1569,7 +1618,7 @@ new ResizeObserver(() => {
 
 // ─── State ────────────────────────────────────────────────────────────────────
 let tree = null;       // Layout tree root
-let paneFocusMode = null; // { selectedId, stashedIds }
+let paneFocusMode = null; // { selectedId, stashedIds, originalOrder }。常駐の表示中は resident: true と colFr / rowFr / focusedPaneId を持つ（issue #730）
 // ペイン D&D 中の状態（issue #40）。リサイズ用の dragState とは別変数で衝突回避。
 //   - srcId: ドラッグ中のペイン id
 //   - lastTargetId / lastDir: 直前フレームで描画したオーバーレイの対象と方向（再描画スキップ判定用）
@@ -2044,9 +2093,10 @@ function armRunningIdleTimer(paneId) {
 
 // status を waiting フラグ・外部権威フラグ・最終出力時刻・最終入力時刻から再計算してセットする。
 // 派生フィールドのため、ここ以外から t.status を直接書き換えないこと。
+// 戻り値: 中で updatePaneStatus を呼んだか（呼び出し元が二重に反映しないために使う）。
 function recomputeStatus(paneId) {
   const t = terminals[paneId];
-  if (!t) return;
+  if (!t) return false;
   const next = deriveStatus({
     localWaiting: t.waiting,
     externalWaiting: t.externalWaiting,
@@ -2072,14 +2122,12 @@ function recomputeStatus(paneId) {
   } else {
     clearRunningIdleTimer(t);
   }
-  if (next !== t.status) {
-    t.status = next;
-    updatePaneStatus(paneId);
-  }
-  if (nextDisplay !== t.displayStatus) {
-    t.displayStatus = nextDisplay;
-    updatePaneStatus(paneId);
-  }
+  // status と displayStatus は、両方を確定してから1回だけ反映する（片方だけ新しい途中の状態でバッジを描き、読み上げない）。
+  const updated = next !== t.status || nextDisplay !== t.displayStatus;
+  t.status = next;
+  t.displayStatus = nextDisplay;
+  if (updated) updatePaneStatus(paneId);
+  return updated;
 }
 
 function isPaneDisplayWaiting(t) {
@@ -2232,6 +2280,9 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     // そろえる。
     engine: resolvedEngine || 'claude',
     createdByAutomation: options.createdByAutomation === true,
+    // 常駐エージェントのペイン（issue #730）。main が所有権から判定した値で、閉じる保護（lock）とは別に持つ。
+    // グリッド・格納一覧には置かず、常駐のカードから表示するときだけグリッドへ出す。
+    resident: options.resident === true,
     waiting: false,
     structuralWaiting: false,
     // externalWaiting: オーケストレーター等が POST /api/set-status で明示 push する外部権威の入力待ちフラグ。
@@ -3473,6 +3524,7 @@ function createSidebar() {
     card.classList.add('sidebar-help-entry');
     nav.appendChild(card);
   }
+  nav.appendChild(createResidentAgentsGroup());
   nav.appendChild(createTaskListContainer());
   const addonLists = document.createElement('div');
   addonLists.id = 'addon-widget-lists';
@@ -3482,6 +3534,92 @@ function createSidebar() {
   aside.appendChild(nav);
   aside.appendChild(createSidebarResizer());
   return aside;
+}
+
+// 常駐エージェントのグループ（issue #730）。「使い方・ヘルプ」とタスク一覧の間に置く。
+// 一覧の組み立てと更新は renderer/residentSidebar.js が持ち、ここでは画面全体の部品（ペイン・確認・編集画面）を渡す。
+function createResidentAgentsGroup() {
+  residentSidebar = createResidentSidebar({
+    document,
+    ipc: VKIpc,
+    getPane: residentPaneSnapshot,
+    getShownPaneId: () => (paneFocusMode?.resident ? paneFocusMode.selectedId : null),
+    showPane: paneId => showResidentPane(paneId),
+    focusPane,
+    hideShownPane: termId => {
+      const shown = paneFocusMode?.resident ? terminals[paneFocusMode.selectedId] : null;
+      // 終わる常駐ペイン自身のターミナルで入力していたときは、フォーカスを動かさない（続けて打つ文字を別のペインへ届けない）。
+      if (shown && termId != null && String(shown.termId) === String(termId)) hideResidentPane({ focus: terminalPaneIdOfFocus() === paneFocusMode.selectedId ? 'caller' : 'none' });
+    },
+    confirmStop: openResidentStopConfirmDialog,
+    openEditor: (id, options) => openResidentAgents(id || undefined, options),
+    createHeader: createSidebarSectionHeader,
+    backgroundReason: BACKGROUND_WORK_REASON,
+    onAgentState: handleResidentAgentState,
+    onDefinitionsLoaded: refreshResidentPaneNames,
+    // 戻し先が使えず（サイドバーが閉じているなど）フォーカスが body のままのときの行き先。
+    // 呼ぶのは、利用者が確認ダイアログ・編集画面を閉じたときだけ（利用者の操作の結果）。
+    focusFallback: agentId => { if (isFocusLost()) focusAfterResidentHidden(agentId ?? null, { userInitiated: true }); },
+  });
+  residentSidebar.load();
+  return residentSidebar.section;
+}
+
+// 常駐エージェントの停止の確認。既存の確認ダイアログと同じ作りで、初期フォーカスはキャンセル。
+// 「停止する」なら true、キャンセル・Esc・背景クリックなら false で解決する。
+function openResidentStopConfirmDialog(message) {
+  return new Promise(resolve => {
+    hideTermLinkTooltip();
+    const overlay = document.createElement('div');
+    overlay.className = 'confirm-overlay';
+    const modal = document.createElement('div');
+    modal.className = 'confirm-modal';
+    modal.setAttribute('role', 'alertdialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-label', '常駐エージェントを停止する確認');
+    const msgEl = document.createElement('p');
+    msgEl.className = 'confirm-message';
+    msgEl.id = 'resident-stop-confirm-body';
+    msgEl.textContent = message;
+    modal.setAttribute('aria-describedby', msgEl.id);
+    const actions = document.createElement('div');
+    actions.className = 'confirm-actions';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'confirm-cancel';
+    cancelBtn.textContent = 'キャンセル';
+    const stopBtn = document.createElement('button');
+    stopBtn.type = 'button';
+    stopBtn.className = 'confirm-close-pane resident-stop-confirm';
+    stopBtn.textContent = '停止する';
+    actions.append(cancelBtn, stopBtn);
+    modal.append(msgEl, actions);
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+
+    let unregisterEscapeLayer = () => {};
+    let releaseFocusTrap = () => {};
+    let settled = false;
+    const finish = answer => {
+      if (settled) return;
+      settled = true;
+      unregisterEscapeLayer();
+      releaseFocusTrap();
+      // 閉じるときに自分ではフォーカスを戻さない。聞き直すときに一度停止ボタンへ戻ってから次のキャンセルへ移らないよう、
+      // 戻すのは呼び出し元（residentSidebar の onToggle）が、聞き直さずに終える出口で1回だけ行う。
+      overlay.remove();
+      resolve(answer);
+    };
+    unregisterEscapeLayer = escapeLayers.register(() => finish(false));
+    overlay.addEventListener('mousedown', e => {
+      if (e.target !== overlay) return;
+      e.preventDefault();
+      finish(false);
+    });
+    cancelBtn.addEventListener('click', () => finish(false));
+    stopBtn.addEventListener('click', () => finish(true));
+    releaseFocusTrap = focusTraps.activate(modal, { initialFocus: cancelBtn });
+  });
 }
 
 function createSidebarSettingsCard({ id = 'sidebar-settings', labelText = '設定', onClick = () => openSettingsModal() } = {}) {
@@ -3891,7 +4029,8 @@ function renderPaneStash() {
 // 並べ替えの ↑↓ とは向き（縦↔横起点）で区別する。
 function stashToggleGlyph(open) { return open ? '▾' : '▸'; }
 function stashToggleLabel(open) { return open ? 'ターミナルを隠す' : 'ターミナルを表示'; }
-function isCloseLocked(t) { return t?.lock?.close === false; }
+// 閉じられないか。常駐の保護（resident の印）と、API・利用者が付けたロック（lock.close）は別に持ち、どちらかがあれば閉じられない。
+function isCloseLocked(t) { return t?.resident === true || t?.lock?.close === false; }
 function closeButtonLabel(locked) { return locked ? 'このペインは保護されています（閉じられません）' : '閉じる'; }
 
 function applyCloseButtonLock(button, locked) {
@@ -4377,7 +4516,7 @@ function renderStashItem(id, idx, count) {
   head.querySelector('.btn-stash-restore').addEventListener('click', e => { e.stopPropagation(); unstashPane(id); });
   head.querySelector('.btn-close').addEventListener('click', e => {
     e.stopPropagation();
-    if (terminals[id]?.lock?.close === false) return;
+    if (isCloseLocked(terminals[id])) return;
     closePane(id);
   });
   li.addEventListener('mousedown', () => {
@@ -4398,6 +4537,18 @@ function updateStashItem(paneId) {
   const badge = li.querySelector('.pane-status');
   if (badge) {
     const { label, ariaLabel, visualStatus } = getStatusPresentation(t.displayStatus || 'idle', t.apiPaneNote);
+    // 左サイドバーが inert の間（閉じている・全面表示で隠れている）は、バッジの role="status" が読み上げられない。
+    // 変化したときだけ、常駐の読み上げ領域で代わりに伝える。開いている間はバッジの読み上げに任せ、二重にしない。
+    // 読み上げるのは、バッジが今まで読み上げていた変化（表示文が変わり、新しい文が空でない。idle は表示しないので伝えない）。
+    if (badge.textContent !== label && label && !t.resident && document.getElementById('sidebar')?.inert) {
+      // 同じ表示タイトルの格納ペインがほかにもあるときだけ、ペインの番号を添えて区別する
+      // （同じ文は読み上げの待ち行列で1つにまとめられ、同時に変わった2つ目が伝わらなくなるため）。
+      const title = getDisplayTitle(t);
+      const sameTitle = !!title && (tree?.stashOrder || []).some(id => id !== paneId && terminals[id] && getDisplayTitle(terminals[id]) === title);
+      const idLabel = getPaneIdBadgeLabel(t.termId);
+      const name = sameTitle && idLabel ? `${title}（${idLabel}）` : title || idLabel || 'ペイン';
+      residentSidebar?.announce(`${name}が${label}になりました`);
+    }
     badge.dataset.status = visualStatus;
     badge.title = t.backgroundWorkRunning ? BACKGROUND_WORK_REASON : '';
     if (badge.textContent !== label) badge.textContent = label;
@@ -4434,10 +4585,14 @@ function focusFirstSidebarItem() {
 }
 
 function setSidebarOpen(open, options = {}) {
+  // 開く間に利用者が別の場所へフォーカスを移したら、開き終わりに先頭の項目へ奪い返さないため、操作を始めたときの要素を控える。
+  const focusAtStart = document.activeElement;
   const root = document.getElementById('root');
   const btn = document.getElementById('menu-btn');
   // 狭幅で左側を手動で開いた場合は、その操作を優先する。
   if (open && internalBrowserOpen && root && window.VKInternalBrowserLayout.shouldSeparateSidebars(root.clientWidth, getSidebarWidth())) {
+    // サイドバーを開くためにブラウザを閉じるので、全面表示の前にいた要素へは戻さない（行き先はこの関数が1回だけ決める）。
+    internalBrowserOverlayFocusOrigin = null;
     setInternalBrowserOpen(false);
   }
   // 開閉トランジション（transform）はラッパー .sidebar 側に付いている（issue #89）。
@@ -4447,14 +4602,18 @@ function setSidebarOpen(open, options = {}) {
     sidebarTransitionCleanup = null;
   }
   sidebarOpen = !!open;
+  sidebarFocusSettledOnClose = false;
+  sidebarToggledByUser = options.userInitiated === true;
+  sidebarFocusDecidedByCaller = options.focusDecidedByCaller === true;
   root?.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();
   btn?.setAttribute('aria-expanded', sidebarOpen ? 'true' : 'false');
 
   const focusAfterLayout = () => {
     if (sidebarOpen && options.focusFirst !== false) {
-      focusFirstSidebarItem();
-    } else if (!sidebarOpen && options.focusToggle) {
+      // フォーカスが操作を始めたときのまま、または失われているときだけ先頭の項目へ移す。
+      if (isFocusLost() || document.activeElement === focusAtStart) focusFirstSidebarItem();
+    } else if (!sidebarOpen && options.focusToggle && !sidebarFocusSettledOnClose) {
       btn?.focus();
     }
   };
@@ -4539,13 +4698,13 @@ function setupSidebarMenu() {
   const btn = document.getElementById('menu-btn');
   if (btn) {
     // 保留中のレイアウト切り替えが後から走ってサイドバーの操作を巻き戻さないよう、先に打ち切る（issue #629）。
-    btn.addEventListener('click', () => { cancelLayoutTransition(); setSidebarOpen(!sidebarOpen, { focusFirst: true }); });
+    btn.addEventListener('click', () => { cancelLayoutTransition(); setSidebarOpen(!sidebarOpen, { focusFirst: true, userInitiated: true }); });
   }
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || !sidebarOpen) return;
     event.preventDefault();
     cancelLayoutTransition();
-    setSidebarOpen(false, { focusToggle: true });
+    setSidebarOpen(false, { focusToggle: true, userInitiated: true });
   });
   VKIpc.on('menu:update', (sections) => {
     sidebarMenuSections = Array.isArray(sections) ? sections : [];
@@ -4704,11 +4863,29 @@ function updatePaneTitle(paneId) {
   el.classList.toggle('has-pr', !!prUrl);
 }
 
+// ペインの見出しの状態バッジの role / aria-live。通常のペインは変化を読み上げる（role="status"）。
+// 常駐のペインはサイドバーのカードの読み上げ領域が同じ変化を伝えるため、バッジは読み上げず（live にしない）、
+// 見たまま読める情報として aria-label を残す（role の無い span の aria-label は読まれないため role="img" で表す）。
+function paneStatusRoleAttrs(isResident, ariaLabel) {
+  if (!isResident) return ' role="status" aria-live="polite"';
+  return ariaLabel ? ' role="img"' : '';
+}
+function syncPaneStatusRole(badge, isResident, ariaLabel) {
+  const wanted = isResident ? (ariaLabel ? 'img' : null) : 'status';
+  if (badge.getAttribute('role') !== wanted) {
+    if (wanted) badge.setAttribute('role', wanted); else badge.removeAttribute('role');
+  }
+  if (isResident) badge.removeAttribute('aria-live');
+  else if (badge.getAttribute('aria-live') !== 'polite') badge.setAttribute('aria-live', 'polite');
+}
+
 // .pane-status バッジ（ペインIDバッジの右）と .pane.waiting 枠点滅の両方を更新する。
 // status は派生フィールドのため、waiting 系フラグ / t.status は呼び出し側で先にセット済みである前提。
 function updatePaneStatus(paneId) {
   const t = terminals[paneId];
   if (!t) return;
+  // 常駐ペインの状態は、サイドバーのカードへ反映する。
+  if (t.resident) residentSidebar?.sync();
   // 格納中ならコンパクト表示の状態バッジを更新する（.pane が無いため下の処理は素通りする）。
   updateStashItem(paneId);
   const paneEl = document.querySelector(`.pane[data-id="${paneId}"]`);
@@ -4727,6 +4904,7 @@ function updatePaneStatus(paneId) {
   //       idle は visibility:hidden により読み上げ対象外（aria-live 非発火）。
   // ラベル / aria-label のマッピングは getStatusPresentation に集約（renderLeaf と共用）。
   if (badge.textContent !== label) badge.textContent = label;
+  syncPaneStatusRole(badge, !!t.resident, ariaLabel);
   if (ariaLabel) {
     if (badge.getAttribute('aria-label') !== ariaLabel) badge.setAttribute('aria-label', ariaLabel);
   } else {
@@ -4776,7 +4954,8 @@ function getAllLeafIds(t = tree) {
 // D&D はグリッド内限定のため、格納分を含まないグリッドの order 件数で判定する（issue #89）。
 // グリッドに 2 枚以上あるときのみドラッグ可（1 枚だと移動先が無い）。
 function canDragGridPane() {
-  return !!(tree && Array.isArray(tree.order) && tree.order.length > 1);
+  // 常駐の表示中はペインの並べ替えの元にも先にもならない。
+  return !!(tree && !paneFocusMode?.resident && Array.isArray(tree.order) && tree.order.length > 1);
 }
 
 // ペインがグリッド・格納のいずれかに存在するか（issue #89 で格納分も含める）。
@@ -4784,7 +4963,8 @@ function paneExists(id) {
   if (!tree) return false;
   const inGrid = Array.isArray(tree.order) && tree.order.includes(id);
   const inStash = Array.isArray(tree.stashOrder) && tree.stashOrder.includes(id);
-  return inGrid || inStash;
+  // しまってある常駐ペインは、グリッドにも格納一覧にも無いが存在する。
+  return inGrid || inStash || terminals[id]?.resident === true;
 }
 
 function getPaneRect(paneId) {
@@ -4800,6 +4980,8 @@ function findLargestVisiblePaneId() {
   let bestPaneId = null;
   let bestArea = -1;
   for (const paneId of getAllLeafIds(tree)) {
+    // 常駐ペインは、追加するペインの分割元として数えない。
+    if (terminals[paneId]?.resident) continue;
     const rect = getPaneRect(paneId);
     if (!rect) continue;
     const area = rect.width * rect.height;
@@ -4818,13 +5000,23 @@ function findLargestVisiblePaneId() {
 // 手動ペインが引き継ぎ元ならそのエンジンを使い、自動処理用ペインなら初期設定を使う。
 // 初期設定へ戻る場合は Codex のモデル設定も使う。
 function withInheritedEngine(options, paneId) {
-  return VKPaneEnginePolicy.withInheritedEngine(options, terminals[paneId], initialPaneEngine, initialPaneCodexModel);
+  // 常駐ペインのエンジン・モデルは、新しい通常ペインへ引き継がない。
+  const source = ResidentPaneView.canInheritFrom(terminals, paneId) ? terminals[paneId] : null;
+  return VKPaneEnginePolicy.withInheritedEngine(options, source, initialPaneEngine, initialPaneCodexModel);
 }
 
 // 新しく作ったペインを配置する。新規ペインは必ずここを通し、tree.order へ直接追加しない。
 // ブラウザの広く表示中は格納しておき、解除時にグリッドへ出す（issue #613）。
 // グリッドへ置いたときは true を返す。
 function placeNewPane(paneId) {
+  // 常駐の表示中に増えた通常ペインは、表示を邪魔せず格納しておき、しまうときにグリッドへ戻す。
+  if (paneFocusMode?.resident) {
+    tree.stashOrder = Array.isArray(tree.stashOrder) ? tree.stashOrder : [];
+    tree.stashOrder.push(paneId);
+    if (terminals[paneId]) terminals[paneId].stashXtermOpen = false;
+    paneFocusMode.stashedIds.push(paneId);
+    return false;
+  }
   if (internalBrowserWide) {
     tree.stashOrder = Array.isArray(tree.stashOrder) ? tree.stashOrder : [];
     tree.stashOrder.push(paneId);
@@ -4888,7 +5080,7 @@ function holderPaneCreationMessage(reason) {
     : 'ターミナルを保持する仕組みを起動できませんでした。';
 }
 
-async function addPane(overrideCwd = null, options = {}) {
+async function addPane(overrideCwd = null, { apiInitiated = false, ...options } = {}) {
   flushPendingLayoutUpdate();
   // 初期化中の端末生成は後続のレイアウト初期化で失われるため、生成前に止める。
   if (!initialRenderDone) throw new Error('renderer not initialized');
@@ -4903,7 +5095,11 @@ async function addPane(overrideCwd = null, options = {}) {
   }
 
   const placedInGrid = placeNewPane(newPaneId);
+  // グリッドに置かれず格納されたときは、新しいペインへ移さないため、再描画で外れる今のフォーカスを戻す。
+  const focusedBefore = placedInGrid ? null : captureRenderFocus();
   render();
+  // HTTP API による追加は利用者の操作ではない。
+  restoreFocusAfterRender(focusedBefore, { userInitiated: !apiInitiated });
   if (placedInGrid) {
     requestAnimationFrame(() => {
       fitAll();
@@ -4915,6 +5111,23 @@ async function addPane(overrideCwd = null, options = {}) {
   return { paneId: newPaneId, termId: terminals[newPaneId]?.termId };
 }
 
+// 常駐エージェントのペインを作る。グリッドにも格納一覧にも置かず、置き場へ保持する（issue #730）。
+async function addResidentPane(overrideCwd = null, options = {}) {
+  flushPendingLayoutUpdate();
+  if (!initialRenderDone) throw new Error('renderer not initialized');
+  const newPaneId = newId();
+  try {
+    await createTerminal(newPaneId, overrideCwd || null, { ...options, resident: true });
+    attachHiddenResidents();
+    residentSidebar?.sync();
+  } catch (error) {
+    // 初期化に失敗したら、画面側のペイン・置き場・サイドバーに何も残さない（main も作成の失敗として PTY を終了する）。
+    if (terminals[newPaneId]) closeResidentPane(newPaneId);
+    throw error;
+  }
+  return { paneId: newPaneId, termId: terminals[newPaneId]?.termId };
+}
+
 // グリッド化により「分割」は入れ子を作らず、新ペインをグリッド末尾に追加する操作。
 // 分割元ペインの cwd は継承しない（task-queue 等の特定ディレクトリにいるペインから分割しても
 // 新ペインはデフォルト位置で開かせる方針）。
@@ -4923,20 +5136,8 @@ async function splitPane(paneId, direction, overrideCwd, options = {}) {
   return addPane(overrideCwd, options);
 }
 
-function closePane(paneId, { force = false, skipConfirm = false } = {}) {
-  flushPendingLayoutUpdate();
-  if (!paneExists(paneId)) return;
-  const _t = terminals[paneId];
-  if (!force && _t?.lock?.close === false) return;
-  // 誤クローズ防止（issue #184）: 非 force パスでは confirmClose 設定と表示用 status に応じて
-  // アプリ内確認ダイアログを挟む。force（HTTP API / PTY exit などの自動系）は従来どおり即閉じ。
-  // lock.close === false のガードが確認より優先される（上の early return）。
-  if (!force && !skipConfirm && shouldConfirmClose(confirmClosePref, _t?.displayStatus || 'idle')) {
-    openCloseConfirmDialog(paneId);
-    return;
-  }
-
-  if (paneFocusMode?.selectedId === paneId) togglePaneFocusMode(paneId);
+// ペインの端末・タイマー・表示を片付けて terminals から外す。並び（order / stashOrder）には触れない。
+function disposePaneTerminal(paneId) {
   const t = terminals[paneId];
   if (t) {
     // status の自動 idle 復帰タイマーが残っているとクロージャ経由で terminals[paneId] を
@@ -4959,6 +5160,31 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
     VKIpc.send('terminal:kill', t.termId);
     delete terminals[paneId];
   }
+}
+
+function closePane(paneId, { force = false, skipConfirm = false } = {}) {
+  flushPendingLayoutUpdate();
+  if (!paneExists(paneId)) return;
+  const _t = terminals[paneId];
+  if (!force && isCloseLocked(_t)) return;
+  // 誤クローズ防止（issue #184）: 非 force パスでは confirmClose 設定と表示用 status に応じて
+  // アプリ内確認ダイアログを挟む。force（HTTP API / PTY exit などの自動系）は従来どおり即閉じ。
+  // lock.close === false のガードが確認より優先される（上の early return）。
+  if (!force && !skipConfirm && shouldConfirmClose(confirmClosePref, _t?.displayStatus || 'idle')) {
+    openCloseConfirmDialog(paneId);
+    return;
+  }
+
+  // 常駐ペインはグリッドにも格納一覧にも並んでいないため、表示中だけしまってから片付ける。
+  if (_t?.resident) {
+    closeResidentPane(paneId);
+    return;
+  }
+  // 残るペインがあるときの再描画で外れるフォーカスを戻すため、片付ける前に控える。
+  // 閉じるペイン自身のターミナルで入力中だったときは控えず、動かさない（続けて打つ文字を別のペインへ届けない）。
+  const focusedBefore = terminalPaneIdOfFocus() === paneId ? null : captureRenderFocus();
+  if (paneFocusMode?.selectedId === paneId) togglePaneFocusMode(paneId);
+  disposePaneTerminal(paneId);
 
   // グリッド・格納のどちらに居ても取り除く（issue #89）。
   if (paneFocusMode) {
@@ -4989,6 +5215,8 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
   }
 
   render();
+  // force（HTTP API・PTY の終了などの自動系）は利用者の操作ではない。
+  restoreFocusAfterRender(focusedBefore, { userInitiated: !force });
   requestAnimationFrame(fitAll);
 }
 
@@ -5440,6 +5668,13 @@ function movePane(paneId, dir) {
 
 // 切替開始時の対象だけを記録し、既存の格納ペインには触れない。
 function togglePaneFocusMode(paneId) {
+  residentHandoff.noteDisplayChoice();
+  // 常駐の表示は専用の「しまう」で解除する。通常ペインの単独表示とは混ぜない。
+  if (paneFocusMode?.resident) {
+    hideResidentPane({ focus: 'auto', userInitiated: true });
+    return;
+  }
+  if (terminals[paneId]?.resident) return;
   if (paneFocusMode) {
     // 開始時に格納したペインだけを戻し、単独表示の状態を解除する。
     const restoreIds = panesToRestore(paneFocusMode.stashedIds, tree.stashOrder || [], terminals);
@@ -5460,7 +5695,8 @@ function togglePaneFocusMode(paneId) {
 }
 
 // グリッドのペインをサイドバーへ格納する。
-function stashPane(paneId, { renderNow = true } = {}) {
+// keepXtermOpen: 格納一覧のターミナルを開いたままにする（自動復旧の再格納で、入力中のペインの入力欄を失わないため）。
+function stashPane(paneId, { renderNow = true, keepXtermOpen = false } = {}) {
   flushPendingLayoutUpdate();
   if (!tree || !Array.isArray(tree.order)) return;
   const i = tree.order.indexOf(paneId);
@@ -5471,7 +5707,7 @@ function stashPane(paneId, { renderNow = true } = {}) {
   tree.stashOrder.push(paneId);
   // 格納直後は xterm を折り畳んだコンパクト表示にする。
   const t = terminals[paneId];
-  if (t) t.stashXtermOpen = false;
+  if (t && !keepXtermOpen) t.stashXtermOpen = false;
   // グリッドの寸法が変わるため手動リサイズ比率を均等に戻す。
   resetGridSizing();
   // 格納したペインにフォーカスがあった場合はグリッドの残ペインへ移す。
@@ -5497,6 +5733,11 @@ function unstashPane(paneId, { renderNow = true } = {}) {
     exitInternalBrowserWide({ focusPaneId: paneId });
     if (!Array.isArray(tree.stashOrder) || !tree.stashOrder.includes(paneId)) return;
   }
+  // 常駐の表示中にペインをグリッドへ出したら、表示をしまって格納したペインを全部戻す。
+  if (paneFocusMode?.resident) {
+    hideResidentPane({ focus: 'caller', focusPaneId: paneId });
+    if (!Array.isArray(tree.stashOrder) || !tree.stashOrder.includes(paneId)) return;
+  }
   tree.stashOrder = Array.isArray(tree.stashOrder) ? tree.stashOrder : [];
   const i = tree.stashOrder.indexOf(paneId);
   if (i < 0) return;
@@ -5513,6 +5754,391 @@ function unstashPane(paneId, { renderNow = true } = {}) {
   });
 }
 
+// ─── 常駐エージェントのペイン（issue #730）──────────────────────────────────────
+// 常駐ペインはグリッドにも格納一覧にも並べず、画面外の置き場（#resident-dock）で xterm を保持する。
+// 出力・状態判定・通知はしまっている間も続く。カードから表示するときだけ、既存の単独表示
+// （paneFocusMode）を常駐用に広げ、グリッドの通常ペインを（保護したものも）格納して 1 枚だけ出す。
+
+function ensureResidentDock() {
+  let dock = document.getElementById('resident-dock');
+  if (!dock) {
+    dock = document.createElement('div');
+    dock.id = 'resident-dock';
+    dock.className = 'resident-dock';
+    // フォーカスも読み上げも届かない置き場にする。
+    dock.setAttribute('inert', '');
+    dock.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(dock);
+  }
+  return dock;
+}
+
+// しまってある常駐ペインの xterm 要素を、描画のたびに作り直されない置き場へ付ける。
+function attachHiddenResidents() {
+  const dock = ensureResidentDock();
+  const placed = new Set(getAllLeafIds(tree));
+  for (const [paneId, t] of Object.entries(terminals)) {
+    if (!t?.resident || placed.has(paneId)) continue;
+    let host = Array.from(dock.children).find(el => el.dataset.id === paneId);
+    if (!host) {
+      host = document.createElement('div');
+      host.className = 'term-container resident-dock-item';
+      host.dataset.id = paneId;
+      dock.appendChild(host);
+    }
+    if (t.element.parentNode !== host) host.appendChild(t.element);
+    if (!t.opened) {
+      t.term.open(t.element);
+      t.opened = true;
+    }
+  }
+  // 表示中・閉じた常駐ペインの空の置き場は片付ける。
+  for (const host of Array.from(dock.children)) {
+    const t = terminals[host.dataset.id];
+    if (!t?.resident || placed.has(host.dataset.id)) host.remove();
+  }
+}
+
+function isResidentShown(paneId) {
+  return paneFocusMode?.resident === true && paneFocusMode.selectedId === paneId;
+}
+
+function findResidentPaneIdByTermId(termId) {
+  return Object.keys(terminals).find(id => terminals[id]?.resident && String(terminals[id].termId) === String(termId)) || null;
+}
+
+// カードの状態表示に使う、ペイン側の既存の状態判定（入力待ち・裏作業を含む表示用の値）。
+function residentPaneSnapshot(termId) {
+  const paneId = findResidentPaneIdByTermId(termId);
+  if (!paneId) return null;
+  const t = terminals[paneId];
+  // label: 見出しのバッジの今の表示文（getStatusPresentation）。visible: 利用者に実際に見えているか（表示中で、ブラウザの全面表示に覆われていない。
+  // モーダルを開いている間も見えている扱いで、#root の inert では判定しない）。状態の変化の読み上げ（residentSidebar.js）がこの2つで決める。
+  const { label } = getStatusPresentation(t.displayStatus || 'idle', t.apiPaneNote);
+  const visible = isResidentShown(paneId) && !document.getElementById('root')?.classList.contains('internal-browser-overlay');
+  return { paneId, displayStatus: t.displayStatus || 'idle', backgroundWorkRunning: t.backgroundWorkRunning === true, label, visible };
+}
+
+// 通常の単独表示の解除（enterInternalBrowserWide と同じ。ペインへのフォーカス移動を伴わない）。
+function releaseNormalPaneFocusMode() {
+  if (!paneFocusMode || paneFocusMode.resident) return;
+  const { originalOrder } = paneFocusMode;
+  const restoreIds = panesToRestore(paneFocusMode.stashedIds, tree.stashOrder || [], terminals);
+  paneFocusMode = null;
+  for (const id of restoreIds) unstashPane(id, { renderNow: false });
+  tree.order = orderBeforeFocusMode(originalOrder, tree.order);
+}
+
+// 常駐ペインをエリアいっぱいに表示する。別の表示中のもの（通常ペインの単独表示・ブラウザの広く表示・
+// 別の常駐）があれば切り替える。表示中のものをもう一度選んだらフォーカスだけ移す。
+// preserveSidebar: 左右のサイドバーの開閉を変えない（自動復旧用。利用者が開いた・閉じた状態と、そこにあるフォーカスを動かさない）。
+// keepXtermOpenFor: 再格納しても、格納一覧のターミナルを開いたままにするペインの ID（自動復旧で、入力中のペインの入力欄を残す）。
+function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepXtermOpenFor = null } = {}) {
+  flushPendingLayoutUpdate();
+  if (!tree || !terminals[paneId]?.resident) return;
+  residentHandoff.noteDisplayChoice();
+  if (isResidentShown(paneId)) {
+    if (focus) focusPane(paneId);
+    return;
+  }
+  if (internalBrowserWide) exitInternalBrowserWide();
+  releaseNormalPaneFocusMode();
+  if (paneFocusMode?.resident) {
+    // 別の常駐へ切り替える。格納したペインはそのままにし、表示するペインだけ入れ替える。
+    tree.order = tree.order.filter(id => id !== paneFocusMode.selectedId);
+    tree.order.push(paneId);
+    paneFocusMode.selectedId = paneId;
+    resetGridSizing();
+  } else {
+    const stashedIds = ResidentPaneView.panesToStash(tree.order, terminals);
+    paneFocusMode = {
+      selectedId: paneId, stashedIds, originalOrder: tree.order.slice(), resident: true,
+      colFr: Array.isArray(tree.colFr) ? tree.colFr.slice() : null,
+      rowFr: Array.isArray(tree.rowFr) ? tree.rowFr.slice() : null,
+      focusedPaneId,
+    };
+    for (const id of stashedIds) stashPane(id, { renderNow: false, keepXtermOpen: id === keepXtermOpenFor });
+    tree.order.push(paneId);
+    resetGridSizing();
+  }
+  focusedPaneId = paneId;
+  render();
+  // フォーカスを移すとき（focus: true）は、サイドバーが閉じて中のフォーカスが外れても、行き先は下の描画のあとに1回だけ決める（メニューボタンを経由しない）。
+  // 移さないとき（focus: false）は、今までどおり閉じる処理がメニューボタンへ移す。
+  if (!preserveSidebar) setSidebarOpen(shouldOpenSidebarForPane(window.innerWidth, getSidebarWidth()), { focusFirst: false, focusDecidedByCaller: focus });
+  requestAnimationFrame(() => {
+    fitAll();
+    if (!focus) return;
+    if (isResidentShown(paneId)) focusPane(paneId);
+    // 描画を待つ間に表示が取り消されていたら、フォーカスを body に残さない（端末の入力欄へは移さない）。
+    // サイドバーが inert になった直後は、中の要素が activeElement に残ったまま、あとのフォーカスの補正で body へ落ちる。inert の中も「失われた」とみなす。
+    else if (isFocusLost() || document.activeElement?.closest('[inert]')) document.getElementById('menu-btn')?.focus();
+  });
+}
+
+// render() は #root の子を差し替えるため、残る要素もフォーカスを失い、作り直される要素は別の要素になる。
+// 再描画の前後でフォーカスを戻すための控え。作り直す領域は次のとおり（render() の呼び出し順）。
+//   - #sidebar（常駐エージェントの一覧・他のグループ・アドオンのウィジェットを含む）: 同じ要素のまま残る（identity で戻す）。
+//   - グリッド（renderGrid）: 毎回作り直す。常駐の表示中は常駐ペインだけが入っており、しまうと消える（戻さない）。
+//   - セットアップ状況のパネル: 同じ要素のまま残る。中身はペインの開閉で変わったときだけ作り直す（data-setup-key で戻す）。
+//   - アプリ内ブラウザのサイドバー: 同じ要素のまま残る（identity で戻す）。
+//   - 格納一覧（renderPaneStash）: 毎回作り直す（項目の data-id と、項目内で要素を一意にする印で戻す。無ければ「ターミナルを表示」）。
+//   - 置き場（#resident-dock）: inert のため、フォーカスは戻らない。
+// フォーカスできる要素の見分け方。格納項目の中は操作の種類を並べず、これで汎用に印を付ける。
+const RENDER_FOCUSABLE_SELECTOR = 'a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]';
+// 同じ項目の中で、同じタグ・同じクラスの要素のうち何番目か。作り直したあとに同じ要素を見つける手がかり。
+function stashFocusKey(item, element) {
+  if (!element.matches?.(RENDER_FOCUSABLE_SELECTOR)) return null;
+  const same = Array.from(item.querySelectorAll(RENDER_FOCUSABLE_SELECTOR))
+    .filter(candidate => candidate.tagName === element.tagName && candidate.className === element.className);
+  const index = same.indexOf(element);
+  return index < 0 ? null : { tag: element.tagName, className: element.className, index };
+}
+function isFocusableNow(element) {
+  return !!element && !element.disabled && !element.closest('[hidden], [inert]') && element.getClientRects().length > 0;
+}
+function captureRenderFocus() {
+  const active = document.activeElement;
+  if (!active || active === document.body) return null;
+  const stashItem = active.closest?.('.stash-item');
+  const setupKey = active.closest?.('.setup-panel') ? active.dataset?.setupKey || null : null;
+  // グリッドのペインの中の要素（ヘッダーのボタンなど）は、描画のたびに作り直される。ペインの ID と、同じタグ・同じクラスのうち何番目かで控える。
+  const paneItem = stashItem ? null : active.closest?.('.pane');
+  return {
+    element: active,
+    stash: stashItem ? { id: stashItem.dataset.id, key: stashFocusKey(stashItem, active) } : null,
+    pane: paneItem?.dataset.id ? { id: paneItem.dataset.id, key: stashFocusKey(paneItem, active) } : null,
+    setupKey,
+  };
+}
+// 再描画のあと、フォーカスが body へ落ちていたときだけ戻す。利用者が移した先は動かさない。
+// 格納項目の要素は、同じ項目の同じ要素へ戻し、その要素が無い・無効・非表示なら同じ項目の「ターミナルを表示」へ戻す。
+// 要素そのものが消えるもの（格納項目のボタン・リンク、グリッドへ戻った項目、しまった常駐ペインの要素）には戻さない。
+// 要素が消えずに画面へ残るもの（格納項目のターミナルの入力欄は DOM を再利用してグリッドの同じペインへ移る）は、フォーカスもそこに残す。
+function restoreRenderFocus(saved) {
+  if (!saved || (document.activeElement && document.activeElement !== document.body)) return;
+  let target = saved.element.isConnected && isFocusableNow(saved.element) ? saved.element : null;
+  if (!target && saved.stash) {
+    const item = document.querySelector(`.stash-item[data-id="${CSS.escape(saved.stash.id)}"]`);
+    if (item) {
+      const key = saved.stash.key;
+      const same = key ? Array.from(item.querySelectorAll(RENDER_FOCUSABLE_SELECTOR)).filter(candidate => candidate.tagName === key.tag && candidate.className === key.className) : [];
+      target = [same[key?.index], item.querySelector('.btn-stash-toggle')].find(isFocusableNow) || null;
+    }
+  }
+  // 同じペインの同じ要素へ戻す。ペインごと消えた（しまった常駐ペインなど）・同じ要素が無いときは戻さない。
+  if (!target && saved.pane?.key && !saved.element.isConnected) {
+    const item = document.querySelector(`.pane[data-id="${CSS.escape(saved.pane.id)}"]`);
+    if (item) {
+      const key = saved.pane.key;
+      const same = Array.from(item.querySelectorAll(RENDER_FOCUSABLE_SELECTOR)).filter(candidate => candidate.tagName === key.tag && candidate.className === key.className);
+      target = same[key.index] || null;
+    }
+  }
+  if (!target && saved.setupKey && !saved.element.isConnected) target = document.querySelector(`.setup-panel [data-setup-key="${CSS.escape(saved.setupKey)}"]`);
+  if (target && isFocusableNow(target)) target.focus({ preventScroll: true });
+}
+
+// フォーカスが、ペインのターミナル（xterm の入力欄）の中にあるとき、そのペインの ID。無ければ null。
+// グリッドのペインに加え、サイドバーの格納一覧に開いたターミナルも含む（DOM を再利用して同じ入力欄が移る）。
+function terminalPaneIdOfFocus() {
+  const active = document.activeElement;
+  if (!active || active === document.body) return null;
+  const pane = active.closest?.('.pane, .stash-item');
+  return pane?.dataset.id && pane.querySelector('.term-container')?.contains(active) ? pane.dataset.id : null;
+}
+
+// 常駐の表示をしまい、開始時に格納した通常ペインを元の並び・列幅で戻す。
+// focus は 'auto'（サイドバーが開いていればカードの本体ボタン、閉じていればグリッドのペイン）・
+// 'none'（描画で外れたフォーカスだけ戻し、戻せず失われたときは行き先へ移す）・
+// 'caller'（フォーカスの行き先は呼び出し元が決めるため、ここでは行き先へ移さない）。
+// userInitiated は、利用者がその場で「しまう」などを操作したときだけ true（行き先に通常ペインの入力欄を使ってよい）。自然な終了・停止の完了・削除・復旧の失敗は既定の false。
+function hideResidentPane({ focus = 'auto', focusPaneId = null, userInitiated = false } = {}) {
+  flushPendingLayoutUpdate();
+  const view = paneFocusMode;
+  if (!view?.resident || !tree) return;
+  residentHandoff.noteDisplayChoice();
+  const shownTermId = terminals[view.selectedId]?.termId;
+  const agentId = residentSidebar?.agentIdForTermId(shownTermId) || null;
+  const restoreIds = ResidentPaneView.panesToRestore(view.stashedIds, tree.stashOrder || [], terminals);
+  // 再描画で #root の子が差し替わりフォーカスが外れるため、直前にフォーカスしていた要素を覚えておく（しまう操作のあと戻す）。
+  // 'caller' は呼び出し元が最後の描画のあとに1回だけ決めるため、ここでは控えも復帰もしない（同じボタンへ2回入らない）。
+  const focusedBefore = focus === 'none' ? captureRenderFocus() : null;
+  paneFocusMode = null;
+  tree.order = tree.order.filter(id => id !== view.selectedId);
+  for (const id of restoreIds) unstashPane(id, { renderNow: false });
+  tree.order = orderBeforeFocusMode(view.originalOrder, tree.order);
+  const sizing = ResidentPaneView.sizingToRestore(view, tree.order);
+  if (sizing) { tree.colFr = sizing.colFr; tree.rowFr = sizing.rowFr; }
+  focusedPaneId = [focusPaneId, view.focusedPaneId].find(id => id && tree.order.includes(id)) || tree.order[0] || null;
+  render();
+  // 再描画でフォーカスを失っただけなら戻す（残った要素はそのまま、作り直した要素は同じ ID・種別の新しい要素へ）。ペインごと消えた要素には戻さない。
+  restoreRenderFocus(focusedBefore);
+  // しまった常駐ペインの中の要素（「しまう」ボタンなど）にフォーカスがあり、要素が消えて失われたときだけ、上と同じ順で行き先へ移す（別の場所にあったフォーカスは動かさない）。
+  if (focus === 'none' && focusedBefore && isFocusLost()) focusAfterResidentHidden(agentId, { userInitiated });
+  // フォーカスがグリッドのペインのターミナルの入力欄に残った（格納項目から DOM を再利用して戻った）ときは、
+  // アプリの「フォーカス中のペイン」と枠も同じペインに揃える（打った文字が入るペインと枠を食い違わせない）。
+  if (!focusPaneId) {
+    const typingPane = terminalPaneIdOfFocus();
+    if (typingPane) focusPane(typingPane);
+  }
+  requestAnimationFrame(() => {
+    fitAll();
+    if (focusPaneId && paneExists(focusPaneId)) { focusPane(focusPaneId); return; }
+    if (focus !== 'auto') return;
+    // 描画を待つ間に利用者が別の場所へ移っていたら奪わない（フォーカスが失われたままのときだけ行き先へ移す）。
+    if (isFocusLost()) focusAfterResidentHidden(agentId, { userInitiated });
+  });
+}
+
+const isFocusLost = () => !document.activeElement || document.activeElement === document.body;
+// フォーカスを失ったときの行き先（body に残さない）の唯一の決まり。
+//   サイドバーが開いて見えていれば、その常駐のカードの本体ボタン。
+//   無ければ、利用者がその場で「しまう」・確認や編集画面を閉じるなどの操作をしたとき（userInitiated: true）だけ、画面に出ている通常ペインの入力欄。
+//   それ以外（既定。ペインの自然な終了・停止の完了・削除・復旧・HTTP API の操作）と、常駐の表示中は、メニューボタン。
+// 自動で端末の入力欄へ移すと、利用者が次に押した Enter や文字が、意図しない端末へ入るため。
+function focusAfterResidentHidden(agentId = null, { userInitiated = false } = {}) {
+  if (sidebarOpen && agentId && residentSidebar.focusMainButton(agentId)) return;
+  if (userInitiated && !paneFocusMode?.resident) {
+    // 代わりの行き先は、画面に出ていて入力欄へフォーカスできる、常駐でない通常ペインのうち、フォーカス中のペイン（使えなければ先頭）。
+    const candidates = (tree?.order || []).filter(id => {
+      if (!terminals[id] || terminals[id].resident) return false;
+      const pane = document.querySelector(`.pane[data-id="${CSS.escape(id)}"]`);
+      return isFocusableNow(pane) && !!pane.querySelector('.xterm-helper-textarea');
+    });
+    const target = candidates.includes(focusedPaneId) ? focusedPaneId : candidates[0];
+    if (target) focusPane(target);
+  }
+  if (isFocusLost()) document.getElementById('menu-btn')?.focus();
+}
+
+// render() の前に captureRenderFocus で控えた要素を、描画のあとに戻す。元からフォーカスが無かった（saved が null）ときと、別の場所へ移っていたときは動かさない。
+// 元の要素（ターミナルの入力欄を含む）へ戻せたときは、そのまま。戻せず失われたままのときの行き先は focusAfterResidentHidden の決まりに従う
+// （利用者の操作（userInitiated）で、常駐を表示していないときだけ通常ペインの入力欄を使える。常駐の表示中は、その常駐のカード→メニューボタン）。
+function restoreFocusAfterRender(saved, { userInitiated = true } = {}) {
+  if (!saved) return;
+  restoreRenderFocus(saved);
+  if (!isFocusLost()) return;
+  const shownId = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
+  const agentId = shownId ? residentSidebar?.agentIdForTermId(terminals[shownId]?.termId) || null : null;
+  focusAfterResidentHidden(agentId, { userInitiated });
+}
+
+// 停止・削除で termId が消えたものはしまい、復旧で別の termId になったものは新しいペインへ引き継ぐ。
+// 終了後の引き継ぎは、利用者が次の表示を選んでいない（表示操作の世代が同じ）ときだけ行う。
+function handleResidentAgentState({ id, previous, next }) {
+  const view = paneFocusMode;
+  const shownTermId = view?.resident ? terminals[view.selectedId]?.termId : null;
+  // 移り変わりの時点で、フォーカスが表示中の常駐ペインのターミナルの中にあったか。
+  const typingInShown = !!view?.resident && terminalPaneIdOfFocus() === view.selectedId;
+  const follow = ResidentHandoff.followShown({ shownTermId, previous, next });
+  if (follow.action === 'hide') {
+    hideResidentPane({ focus: typingInShown ? 'caller' : 'none' });
+  } else if (follow.action === 'move') {
+    const moved = findResidentPaneIdByTermId(follow.termId);
+    if (moved) showRecoveredResidentPane(moved, typingInShown, id);
+    else hideResidentPane({ focus: typingInShown ? 'caller' : 'auto' });
+  }
+  // 表示できるペインが実在してから待ちを消費する（古い termId の通知では消費しない）。
+  const candidate = next?.termId != null ? findResidentPaneIdByTermId(next.termId) : null;
+  const termId = residentHandoff.take({ id, next, now: Date.now(), canShow: !!candidate && !paneFocusMode && !internalBrowserWide });
+  if (termId != null && candidate) {
+    const typing = residentRecoveryTyping.get(id) === true;
+    residentRecoveryTyping.delete(id);
+    showRecoveredResidentPane(candidate, typing, id);
+  }
+}
+
+// 予期せず終了した常駐について、終了の時点でフォーカスがそのターミナルの中にあったか（復旧で新しいペインへ移すかの判断）。
+const residentRecoveryTyping = new Map();
+// 復旧した新しい常駐ペインを表示する。終了の時点でフォーカスがターミナルの中にあったときだけ、新しいペインへフォーカスを移す。
+// 無かったときは、表示の切り替えの再描画で外れたフォーカスを元の場所へ戻す（別の場所にいた利用者から奪わない）。
+// フォーカスの移動は描画のあと（requestAnimationFrame）に行うため、実行の直前に利用者の操作が無いことを確かめ直す。
+// 自動の復旧は利用者の操作ではないため、左右のサイドバーの開閉は変えず（ブラウザの入力欄・サイドバーのボタンを動かさない）、
+// 入力中だった格納ペインのターミナルは、再格納しても開いたままにする。
+function showRecoveredResidentPane(paneId, typingInTerminal, agentId = null) {
+  const before = typingInTerminal ? null : captureRenderFocus();
+  const keepOpenFor = typingInTerminal ? null : terminalPaneIdOfFocus();
+  showResidentPane(paneId, { focus: false, preserveSidebar: true, keepXtermOpenFor: keepOpenFor });
+  if (!typingInTerminal) {
+    restoreRenderFocus(before);
+    // 入力欄へフォーカスが実際に戻ったときだけ、アプリの「フォーカス中のペイン」と枠も同じペインに揃える
+    // （表示の切り替えで常駐ペインへ移った選択のままだと、打つ先と新しいペインの引き継ぎ元が食い違う）。
+    // focusPane は選択・枠・入力欄のフォーカスだけを変え、格納の解除や表示の切り替え・操作の記録は起こさない。
+    if (keepOpenFor && terminalPaneIdOfFocus() === keepOpenFor) focusPane(keepOpenFor);
+    // 描き直しの前にフォーカスがどこかにあり（before が非 null。body なら null）、いまは失われたままなら、「しまう」のあとと同じ行き先へ移す
+    // （通常ペインが閉じたサイドバーなどへ格納され戻せないときに body に残さない）。入力中だった・別の場所にいた場合は動かさない。
+    // 行き先のカードは、復旧した常駐の ID（呼び出し元が持つ ID、無ければ新しい termId から引く）。サイドバーが開いてカードが見えていればその本体ボタンへ移る。
+    if (before && isFocusLost()) focusAfterResidentHidden(agentId || residentSidebar?.agentIdForTermId(terminals[paneId]?.termId) || null);
+    return;
+  }
+  const generation = residentHandoff.generation();
+  requestAnimationFrame(() => {
+    if (generation === residentHandoff.generation() && isResidentShown(paneId)) focusPane(paneId);
+  });
+}
+
+// 定義が無くなり、常駐でなくなったペインを、通常ペインとして並べる（main の判定を受け取る）。
+// 端末の中身と入力は失わない。表示中の常駐だったときは、先に「しまう」と同じ流れを通す。
+function demoteResidentPanes(termIds) {
+  if (!tree || !Array.isArray(termIds)) return;
+  flushPendingLayoutUpdate();
+  const known = new Set(termIds.map(String));
+  const targets = Object.keys(terminals).filter(id => terminals[id]?.resident && known.has(String(terminals[id].termId)));
+  if (!targets.length) return;
+  // 表示中のペインへ入力していたときは、通常ペインになった同じペインへ入力の場所を戻す（しまう流れで一度置き場へ移るため）。
+  const typingPaneId = targets.find(id => terminalPaneIdOfFocus() === id) || null;
+  const focusedBefore = typingPaneId ? null : captureRenderFocus();
+  // 行き先はこの関数で決める（入力していたペインへ戻す、または失われたときだけ行き先へ移す）。しまう側では動かさない。
+  let hiddenAgentId = null;
+  let hidden = false;
+  for (const id of targets) {
+    if (!isResidentShown(id)) continue;
+    hidden = true;
+    hiddenAgentId = residentSidebar?.agentIdForTermId(terminals[id]?.termId) || null;
+    hideResidentPane({ focus: 'caller' });
+  }
+  for (const id of targets) {
+    const t = terminals[id];
+    if (!t?.resident) continue;
+    t.resident = false;
+    placeNewPane(id);
+    updatePaneCloseLock(id);
+  }
+  render();
+  restoreRenderFocus(focusedBefore);
+  // 入力していなかった場合（「しまう」ボタンにいたなど）で body に残ったときだけ、しまったあとの行き先へ移す。
+  // 作り直された要素へ戻せず失われたままなら（しまった・しまわないにかかわらず）、行き先へ移す。元からフォーカスが無かったときは動かさない。
+  if (!typingPaneId && isFocusLost() && (hidden || focusedBefore)) focusAfterResidentHidden(hiddenAgentId);
+  showGenericToast('定義を削除した常駐エージェントのペインが残っています。通常のペインとして残しました。不要なら閉じてください。'); // 複数でも1回
+  requestAnimationFrame(() => {
+    fitAll();
+    if (typingPaneId && (!document.activeElement || document.activeElement === document.body) && paneExists(typingPaneId) && tree.order.includes(typingPaneId)) focusPane(typingPaneId);
+  });
+  schedulePaneLayoutSave();
+}
+
+// 常駐ペインを閉じる（プロセスの終了・停止・削除）。表示中ならしまってから片付ける。
+function closeResidentPane(paneId) {
+  const t = terminals[paneId];
+  const agentId = residentSidebar?.agentIdForTermId(t?.termId) || null;
+  if (isResidentShown(paneId)) {
+    const stopping = agentId && residentSidebar.isStopping(agentId);
+    // 利用者の停止操作ではない終了（再開の応答待ちの間の終了を含む）は、復旧で新しいペインになったときに引き継げるよう覚えておく。
+    // 終了の時点でフォーカスがこのペインのターミナルの中にあったか（入力していたか）を控える。理由（予期しない終了・停止の完了・削除）にかかわらず、
+    // 入力していたときはフォーカスを動かさない（'caller'。続けて打つ文字を別のペインやカードへ届けない）。別の場所にいたときは、その場所に残す（'none'）。
+    // 復旧で新しいペインになったときの入力の引き継ぎは、利用者の停止以外の終了だけ（residentRecoveryTyping）。
+    const typing = terminalPaneIdOfFocus() === paneId;
+    hideResidentPane({ focus: typing ? 'caller' : 'none' });
+    if (!stopping && agentId) { residentHandoff.arm(agentId, Date.now()); residentRecoveryTyping.set(agentId, typing); }
+  }
+  disposePaneTerminal(paneId);
+  if (focusedPaneId === paneId) focusedPaneId = tree?.order?.length ? tree.order[tree.order.length - 1] : null;
+  // 通常ペインの入力を妨げないよう、描画し直さず置き場の空の枠だけを外す。
+  Array.from(ensureResidentDock().children).find(el => el.dataset.id === paneId)?.remove();
+  residentSidebar?.sync();
+}
+
 // 格納エリア内でペインを上下に入れ替える（stashOrder の index swap）。
 function moveStashPane(paneId, dir) {
   flushPendingLayoutUpdate();
@@ -5523,7 +6149,9 @@ function moveStashPane(paneId, dir) {
   const j = dir === 'up' ? i - 1 : i + 1;
   if (j < 0 || j >= arr.length) return;
   [arr[i], arr[j]] = [arr[j], arr[i]];
+  const focusedBefore = captureRenderFocus();
   render();
+  restoreFocusAfterRender(focusedBefore);
   requestAnimationFrame(fitAll);
 }
 
@@ -5717,6 +6345,8 @@ function fitTerminal(paneId) {
   // 非表示（格納中で xterm を折り畳み中など、祖先が display:none）のときは
   // 0 サイズでのフィット→pty への誤リサイズを避けるためスキップする（issue #89）。
   if (t.element && t.element.offsetParent === null) return;
+  // しまってある常駐ペインは、画面外の置き場の大きさに合わせて CLI の画面を崩さないよう合わせない。
+  if (t.resident && !isResidentShown(paneId)) return;
   try {
     const dims = t.fitAddon.proposeDimensions();
     if (!dims || Number.isNaN(dims.cols) || Number.isNaN(dims.rows)) return;
@@ -5764,7 +6394,11 @@ function savePaneLayout() {
     lock: t.lock || null, externalWaiting: t.externalWaiting === true,
   }));
   // 広く表示中に終了しても、次の起動で全ペインが格納されたままにならないよう前の並びを保存する。
-  const layout = layoutBeforeWide(tree.order, tree.stashOrder || [], focusedPaneId, internalBrowserWide);
+  // 常駐ペインは並びに含めない。常駐の表示中は、表示を始める前の並びとして保存する。
+  const layout = paneFocusMode?.resident
+    ? ResidentPaneView.layoutForSave({ order: tree.order, stashOrder: tree.stashOrder || [], focusedPaneId, view: paneFocusMode, terminals })
+    : layoutBeforeWide(ResidentPaneView.withoutResidents(tree.order, terminals), ResidentPaneView.withoutResidents(tree.stashOrder || [], terminals),
+      ResidentPaneView.canInheritFrom(terminals, focusedPaneId) ? focusedPaneId : null, internalBrowserWide);
   VKIpc.send('terminal:save-layout', { order: layout.order, stashOrder: layout.stashOrder, focusedPaneId: layout.focusedPaneId, panes });
 }
 function schedulePaneLayoutSave() {
@@ -5789,7 +6423,14 @@ function render() {
   const newContent = renderGrid(tree);
   // セットアップ状況のパネルがあるときだけ、グリッドの右（または上端の帯の下）に並べる。
   const mainNodes = setupPanel ? setupPanel.layout(newContent) : [newContent];
-  root.replaceChildren(sidebar, ...mainNodes, internalBrowserSidebar);
+  // サイドバーがすでに先頭の子なら付けたままにし、後ろの子（グリッド・セットアップのパネル・アプリ内ブラウザ）だけを差し替える。
+  // 付け直すと、フォーカス中のボタンが外れて同じボタンへ入り直し、読み上げが重なる（常駐の停止の完了など）。まだ付いていないとき（初回など）は丸ごと組む。
+  if (root.firstChild === sidebar) {
+    while (sidebar.nextSibling) sidebar.nextSibling.remove();
+    sidebar.after(...mainNodes, internalBrowserSidebar);
+  } else {
+    root.replaceChildren(sidebar, ...mainNodes, internalBrowserSidebar);
+  }
   ensureAddonWidgetView();
   root.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();
@@ -5815,6 +6456,10 @@ function render() {
       }
     }
   });
+
+  // しまってある常駐ペインの xterm は、置き場へ保持する。
+  attachHiddenResidents();
+  residentSidebar?.sync();
 
   // Observe pane resizes
   observePanes();
@@ -6031,6 +6676,10 @@ function renderLeaf(node) {
   const closeLocked = isCloseLocked(t);
   const closeLabel = closeButtonLabel(closeLocked);
   const focusModeLabel = paneFocusMode ? '格納したペインを戻す' : 'このペインを広く表示';
+  // 常駐ペインのヘッダーは、単独表示・格納・左右移動・閉じる・追加を出さず「しまう」だけを出す（issue #730）。
+  const isResident = t?.resident === true;
+  const residentName = isResident ? (residentSidebar?.definitionForTermId(t.termId)?.name || '') : '';
+  const residentHideLabel = `${residentName || '常駐エージェント'}をしまう`;
 
   const el = document.createElement('div');
   el.className = 'pane'
@@ -6043,7 +6692,7 @@ function renderLeaf(node) {
   // apiUrl があるときは .has-link を付与し、内部を <a> 化する（renderTaskTitleContent）。
   // ペイン D&D の可否判定（issue #40 / #89）。判定式は canDragGridPane に集約。
   // 空タイトル時も D&D 可なら .empty を付けず、ハンドルとして掴める高さを確保する。
-  const canDragPane = canDragGridPane();
+  const canDragPane = canDragGridPane() && !isResident;
   const taskTitleEl = document.createElement('div');
   // empty 判定はタイトル本文・ドラッグ可・PR ボタンのいずれもないとき。
   // PR ボタンだけでも表示するためにこの条件で扱う（issue #44）。
@@ -6089,17 +6738,19 @@ function renderLeaf(node) {
   //   - paneIdLabel: termId（main.js の nextId 由来の番号）から作る。ステータスバッジの aria-live には含めず、独立した静的バッジにする（issue #460）
   header.innerHTML = `
     <span class="pane-badge pane-id-badge"${paneIdLabel ? ` title="${escAttr(paneIdLabel)}"` : ' hidden'}>${escText(paneIdLabel)}</span>
-    <span class="pane-badge pane-status" title="${t?.backgroundWorkRunning ? BACKGROUND_WORK_REASON : ''}" data-status="${escAttr(status)}" role="status" aria-live="polite"${statusAriaLabel ? ` aria-label="${escAttr(statusAriaLabel)}"` : ''}>${escText(statusLabel)}</span>
+    <span class="pane-badge pane-status" title="${t?.backgroundWorkRunning ? BACKGROUND_WORK_REASON : ''}" data-status="${escAttr(status)}"${paneStatusRoleAttrs(isResident, statusAriaLabel)}${statusAriaLabel ? ` aria-label="${escAttr(statusAriaLabel)}"` : ''}>${escText(statusLabel)}</span>
+    ${isResident ? `<span class="pane-badge resident-pane-name" title="${escAttr(residentName)}">${escText(residentName)}</span>` : ''}
     <span class="pane-cwd" title="${escAttr(cwd)}">${escText(cwd)}</span>
     <div class="pane-actions">
       <span class="pane-badge auto-input-badge" hidden></span>
+      ${isResident ? `<button class="btn btn-resident-hide" title="${escAttr(residentHideLabel)}" aria-label="${escAttr(residentHideLabel)}">${paneIconSvg('minimize')}<span class="btn-resident-hide-label">しまう</span></button>` : `
       <button class="btn btn-focus-mode" title="${focusModeLabel}" aria-label="${focusModeLabel}" aria-pressed="${paneFocusMode ? 'true' : 'false'}">${paneIconSvg(paneFocusMode ? 'minimize' : 'maximize')}</button>
       <button class="btn btn-stash" title="サイドバーに格納" aria-label="サイドバーに格納">${paneIconSvg('panel-left-close')}</button>
       <span class="pane-actions-sep" aria-hidden="true"></span>
       <button class="btn btn-move btn-move-left" title="左へ移動" aria-label="左へ移動">${paneIconSvg('chevron-left')}</button>
       <button class="btn btn-move btn-move-right" title="右へ移動" aria-label="右へ移動">${paneIconSvg('chevron-right')}</button>
       <button class="btn btn-split" title="ペインを追加" aria-label="ペインを追加">${paneIconSvg('plus')}</button>
-      <button class="btn btn-close${closeLocked ? ' is-locked' : ''}" title="${escAttr(closeLabel)}" aria-label="${escAttr(closeLabel)}"${closeLocked ? ' aria-disabled="true"' : ''}>${paneIconSvg('x')}</button>
+      <button class="btn btn-close${closeLocked ? ' is-locked' : ''}" title="${escAttr(closeLabel)}" aria-label="${escAttr(closeLabel)}"${closeLocked ? ' aria-disabled="true"' : ''}>${paneIconSvg('x')}</button>`}
     </div>
   `;
   // ドラッグ中に複数ファイルのヒントを表示
@@ -6139,23 +6790,27 @@ function renderLeaf(node) {
     el.appendChild(room);
   }
 
-  header.querySelector('.btn-focus-mode').addEventListener('click', e => {
+  header.querySelector('.btn-resident-hide')?.addEventListener('click', e => {
+    e.stopPropagation();
+    hideResidentPane({ focus: 'auto', userInitiated: true });
+  });
+  header.querySelector('.btn-focus-mode')?.addEventListener('click', e => {
     e.stopPropagation();
     animateLayoutChange(() => togglePaneFocusMode(node.id), { direction: paneFocusMode ? 'exit' : 'enter' });
   });
-  header.querySelector('.btn-stash').addEventListener('click', e => {
+  header.querySelector('.btn-stash')?.addEventListener('click', e => {
     e.stopPropagation();
     stashPane(node.id);
   });
-  header.querySelector('.btn-move-left').addEventListener('click', e => {
+  header.querySelector('.btn-move-left')?.addEventListener('click', e => {
     e.stopPropagation();
     movePane(node.id, 'left');
   });
-  header.querySelector('.btn-move-right').addEventListener('click', e => {
+  header.querySelector('.btn-move-right')?.addEventListener('click', e => {
     e.stopPropagation();
     movePane(node.id, 'right');
   });
-  header.querySelector('.btn-split').addEventListener('click', e => {
+  header.querySelector('.btn-split')?.addEventListener('click', e => {
     e.stopPropagation();
     // 操作元ペイン（この ＋ ボタンが属するペイン＝ node.id）の engine を新ペインへ
     // 引き継ぐ（issue #394）。Codex のペインから追加すれば Codex が、Claude Code の
@@ -6163,9 +6818,9 @@ function renderLeaf(node) {
     const options = withInheritedEngine({ noClaude: !newPaneAutoLaunchClaude }, node.id);
     splitPane(node.id, 'h', newPaneStartupDir || null, options);
   });
-  header.querySelector('.btn-close').addEventListener('click', e => {
+  header.querySelector('.btn-close')?.addEventListener('click', e => {
     e.stopPropagation();
-    if (terminals[node.id]?.lock?.close === false) return;
+    if (isCloseLocked(terminals[node.id])) return;
     closePane(node.id);
   });
   el.addEventListener('mousedown', () => {
@@ -6265,6 +6920,8 @@ function renderLeaf(node) {
       .map(f => VKFiles.getPath(f))
       .filter(Boolean);
 
+    // ドロップで通常ペインを選ぶのは利用者の操作（pointerdown / keydown を通らない）。復旧待ちの引き継ぎを取り消す。
+    if (e.isTrusted) residentHandoff.noteDisplayChoice();
     focusPane(node.id);
     const t = terminals[node.id];
     if (t) insertDroppedPaths(node.id, t.termId, paths);
@@ -9365,16 +10022,18 @@ async function initApp() {
       focusedPaneId = null;
       const validPanes = restored.panes.filter(p => /^pane-\d+$/.test(p.paneId) && /^\d+$/.test(String(p.id)));
       const ids = new Set(validPanes.map(p => p.paneId));
+      // 常駐ペインは、保存された並びのどこにあっても（古い保存も含めて）グリッドにも格納一覧にも置かない。
+      const restoredLayout = ResidentPaneView.layoutForRestore(restored.order, restored.stashOrder, validPanes);
       tree = {
-        type: 'grid', order: (restored.order || []).filter(id => ids.has(id)),
-        colFr: null, rowFr: null, stashOrder: (restored.stashOrder || []).filter(id => ids.has(id)),
+        type: 'grid', order: restoredLayout.order.filter(id => ids.has(id)),
+        colFr: null, rowFr: null, stashOrder: restoredLayout.stashOrder.filter(id => ids.has(id)),
         sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
       };
       let readyScheduled = false;
       try {
       for (const saved of validPanes) {
-        if (!tree.order.includes(saved.paneId) && !tree.stashOrder.includes(saved.paneId)) tree.order.push(saved.paneId);
-        await createTerminal(saved.paneId, saved.cwd, { createdByAutomation: saved.createdByAutomation === true }, { id: saved.id, cwd: saved.cwd, engine: saved.engine });
+        if (saved.resident !== true && !tree.order.includes(saved.paneId) && !tree.stashOrder.includes(saved.paneId)) tree.order.push(saved.paneId);
+        await createTerminal(saved.paneId, saved.cwd, { createdByAutomation: saved.createdByAutomation === true, resident: saved.resident === true }, { id: saved.id, cwd: saved.cwd, engine: saved.engine });
         const t = terminals[saved.paneId];
         for (const key of ['taskTitle', 'apiTitle', 'apiUrl', 'apiPrUrl', 'apiPrMerged', 'apiWaitingMerge', 'apiPaneNote', 'externalWaiting', 'backgroundWorkRunning']) {
           if (Object.hasOwn(saved, key)) t[key] = saved[key];
@@ -9384,7 +10043,7 @@ async function initApp() {
         if (!isSafeExternalUrl(t.apiPrUrl)) t.apiPrUrl = '';
         _idCounter = Math.max(_idCounter, Number(saved.paneId.slice(5)));
       }
-      focusedPaneId = ids.has(restored.focusedPaneId) ? restored.focusedPaneId : (tree.order[0] || tree.stashOrder[0]);
+      focusedPaneId = [...tree.order, ...tree.stashOrder].includes(restored.focusedPaneId) ? restored.focusedPaneId : (tree.order[0] || tree.stashOrder[0]);
       render();
       // 戻した閉じる保護・入力待ち・裏の作業の状態を表示へ反映する。
       for (const saved of validPanes) {
@@ -9623,7 +10282,8 @@ setInterval(() => {
       // stashed: サイドバーへ格納中かどうか（issue #89）。外部監視ツール向けの新規フィールド。
       stashed: !!(tree && Array.isArray(tree.stashOrder) && tree.stashOrder.includes(paneId)),
       // lock: HTTP API POST /api/set-lock 由来の操作ロック状態。未設定は null（全許可）。
-      lock: (t.lock && typeof t.lock.close === 'boolean') ? { close: t.lock.close } : null,
+      // 常駐の保護は、lock を持たなくても閉じられない状態として返す（以前と同じ値）。
+      lock: (t.lock && typeof t.lock.close === 'boolean') ? { close: t.lock.close } : (t.resident === true ? { close: false } : null),
       // agentRoom（issue #58）: 解決済みのルーム状態 { name: state }。
       // agentroom 有効時のみ出力（モバイルページ等の将来連携用）。
       ...(agentRoomEnabled ? { agentRoom: resolveRoomAgents(t) } : {}),
@@ -9652,7 +10312,7 @@ VKIpc.on('terminal:agentroom', (termId, agents, replace) => {
 
 // ─── New pane request from HTTP API ──────────────────────────────────────────
 VKIpc.on('terminal:request-new-pane', async (payload = {}) => {
-  const { requestId, cwd, noClaude, engine, stashed, useDefaults, createdByAutomation, model, approvalPolicy, sandboxMode, codexPolicy, launchAttemptId, claudeSettingsPreset } = payload;
+  const { requestId, cwd, noClaude, engine, stashed, resident, useDefaults, createdByAutomation, model, approvalPolicy, sandboxMode, codexPolicy, launchAttemptId, claudeSettingsPreset } = payload;
   const reply = (result) => VKIpc.send('terminal:new-pane-created', { requestId, ...result });
   const receivedAt = Date.now();
   try {
@@ -9672,7 +10332,15 @@ VKIpc.on('terminal:request-new-pane', async (payload = {}) => {
       reply({ error: '起動中のため追加できませんでした。少し待ってからもう一度お試しください' });
       return;
     }
-    const targetPaneId = findLargestVisiblePaneId() || focusedPaneId || (tree ? getAllLeafIds(tree)[0] : null);
+    // 常駐エージェントのペインは、作成の瞬間からグリッドへ置かない。
+    if (resident === true) {
+      const created = await addResidentPane(cwd, { ...(typeof noClaude === 'boolean' ? { noClaude } : {}), residentRequestId: requestId });
+      reply(created?.termId ? { termId: created.termId } : { error: 'resident pane creation failed' });
+      return;
+    }
+    // 常駐ペインを分割元にしない。通常ペインが無いときは分割元なしで追加する。
+    const normalIds = ResidentPaneView.visibleNormalIds(tree ? getAllLeafIds(tree) : [], terminals);
+    const targetPaneId = findLargestVisiblePaneId() || (ResidentPaneView.canInheritFrom(terminals, focusedPaneId) ? focusedPaneId : null) || normalIds[0] || null;
     // 表示面積が最大のペインを長辺方向に分割し、全体の空きが大きい場所へ追加する
     const rect = getPaneRect(targetPaneId);
     const direction = (rect && rect.height > rect.width) ? 'v' : 'h';
@@ -9712,6 +10380,8 @@ VKIpc.on('terminal:request-new-pane', async (payload = {}) => {
     if (createdByAutomation === true) splitOptions = { ...splitOptions, createdByAutomation: true };
     // 起動試行（issue #657）の attemptId。main 側の terminal:create が帳簿と照合し、1 回だけペインを作る。
     if (typeof launchAttemptId === 'string') splitOptions = { ...splitOptions, launchAttemptId };
+    // この入口（HTTP API・モバイル・orchestrator）は、画面の前にいる利用者の操作ではない（描画で外れたフォーカスを入力欄へ移さない）。
+    splitOptions = { ...splitOptions, apiInitiated: true };
     const result = targetPaneId
       ? await splitPane(targetPaneId, direction, effectiveCwd, splitOptions)
       : await addPane(effectiveCwd, splitOptions);
@@ -9722,6 +10392,7 @@ VKIpc.on('terminal:request-new-pane', async (payload = {}) => {
     if (stashed === true) {
       // 格納の指定は広く表示の解除後も保つ。
       forgetWidePane(internalBrowserWide, result.paneId);
+      if (paneFocusMode?.resident) paneFocusMode.stashedIds = paneFocusMode.stashedIds.filter(id => id !== result.paneId);
       stashPane(result.paneId);
     }
     reply({ termId: result.termId });
@@ -9803,9 +10474,9 @@ VKIpc.on('terminal:title', (termId, title, url, prUrl, prMerged, waitingMerge, p
     terminals[paneId].apiWaitingMerge = waitingMerge;
   }
   updatePaneTitle(paneId);
-  // paneNote だけが変わったときも、displayStatus 不変で recomputeStatus は再描画しないため明示的に更新する。
-  updatePaneStatus(paneId);
-  recomputeStatus(paneId);
+  // 状態を先に確定してから、バッジを1回だけ反映する（新しい注記と古い displayStatus の途中の組み合わせを反映・読み上げしない）。
+  // paneNote だけが変わったときは、displayStatus 不変で recomputeStatus は再描画しないため、ここで明示的に更新する。
+  if (!recomputeStatus(paneId)) updatePaneStatus(paneId);
 });
 
 // ─── Engine change notification from main (HTTP API POST /api/restart-agent) ──
@@ -9822,6 +10493,7 @@ VKIpc.on('terminal:engine-changed', (termId, engine) => {
   const t = terminals[paneId];
   if (!t || typeof engine !== 'string') return;
   t.engine = engine;
+  schedulePaneLayoutSave(); // 変わったエンジンを保持役の保存へ残す（起動し直したあとの復元で、同じエンジンとして扱う）。
   // 同じペインでエージェントが起動し直したので、入力前に保持した画面は返さない（issue #623）。
   updateLinesBeforeInput(t, { restarted: true });
 });
@@ -9880,4 +10552,25 @@ VKIpc.on('terminal:auto-input', (termId) => {
 });
 
 // 定義 ID を指定する将来の編集入口も同じモーダルへ接続する。
-const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTraps, escapeLayers, createSingleOpenGuard, models: window.VKClaudeModel });
+// 編集画面を閉じたら、サイドバーの一覧を読み直して押したボタンへフォーカスを戻す。
+const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTraps, escapeLayers, createSingleOpenGuard, models: window.VKClaudeModel, onClosed: () => residentSidebar?.afterEditorClosed() });
+
+// 常駐エージェントの状態・定義の変更を、サイドバーの一覧へ反映する。
+VKIpc.on('resident-agents:changed', state => residentSidebar?.applyChanged(state));
+VKIpc.on('resident-agents:definitions-changed', () => residentSidebar?.load());
+VKIpc.on('resident-agents:demoted', termIds => demoteResidentPanes(termIds));
+
+// 定義を読み直したあと、表示中の常駐ペインの見出しと「しまう」の名前を新しい定義に合わせる。名前は文字として入れる（HTML として解釈しない）。
+function refreshResidentPaneNames() {
+  for (const [paneId, t] of Object.entries(terminals)) {
+    if (!t?.resident) continue;
+    const el = document.querySelector(`.pane[data-id="${paneId}"]`);
+    if (!el) continue;
+    const name = residentSidebar?.definitionForTermId(t.termId)?.name || '';
+    const label = `${name || '常駐エージェント'}をしまう`;
+    const badge = el.querySelector('.resident-pane-name');
+    if (badge) { badge.textContent = name; badge.title = name; }
+    const hide = el.querySelector('.btn-resident-hide');
+    if (hide) { hide.title = label; hide.setAttribute('aria-label', label); }
+  }
+}

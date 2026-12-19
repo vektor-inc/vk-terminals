@@ -326,9 +326,14 @@ function animateLayoutChange(update, { direction = 'enter', shouldAnimate = () =
 let sidebarFocusSettledOnClose = false;
 // 今の開閉が、利用者がその場でサイドバーを閉じる・開く操作（setSidebarOpen の userInitiated）によるものか。
 let sidebarToggledByUser = false;
+// 今の開閉の、中にあったフォーカスの行き先を呼び出し元が決めるか（setSidebarOpen の focusDecidedByCaller。カードから常駐を表示するとき）。
+// 決めるなら、ここでは動かさない（メニューボタンを経由して二度動かさない）。
+let sidebarFocusDecidedByCaller = false;
 function syncSidebarInert(aside, overlay) {
   const inert = overlay || !sidebarOpen;
-  if (inert && !aside.inert && !overlay && aside.contains(document.activeElement)) {
+  if (inert && !aside.inert && !overlay && aside.contains(document.activeElement) && sidebarFocusDecidedByCaller) {
+    sidebarFocusSettledOnClose = true;
+  } else if (inert && !aside.inert && !overlay && aside.contains(document.activeElement)) {
     const shown = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
     if (shown && terminals[shown] && sidebarToggledByUser) focusPane(shown);
     else document.getElementById('menu-btn')?.focus();
@@ -4599,6 +4604,7 @@ function setSidebarOpen(open, options = {}) {
   sidebarOpen = !!open;
   sidebarFocusSettledOnClose = false;
   sidebarToggledByUser = options.userInitiated === true;
+  sidebarFocusDecidedByCaller = options.focusDecidedByCaller === true;
   root?.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();
   btn?.setAttribute('aria-expanded', sidebarOpen ? 'true' : 'false');
@@ -5857,10 +5863,15 @@ function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepX
   }
   focusedPaneId = paneId;
   render();
-  if (!preserveSidebar) setSidebarOpen(shouldOpenSidebarForPane(window.innerWidth, getSidebarWidth()), { focusFirst: false });
+  // フォーカスを移すとき（focus: true）は、サイドバーが閉じて中のフォーカスが外れても、行き先は下の描画のあとに1回だけ決める（メニューボタンを経由しない）。
+  // 移さないとき（focus: false）は、今までどおり閉じる処理がメニューボタンへ移す。
+  if (!preserveSidebar) setSidebarOpen(shouldOpenSidebarForPane(window.innerWidth, getSidebarWidth()), { focusFirst: false, focusDecidedByCaller: focus });
   requestAnimationFrame(() => {
     fitAll();
-    if (focus && isResidentShown(paneId)) focusPane(paneId);
+    if (!focus) return;
+    if (isResidentShown(paneId)) focusPane(paneId);
+    // 描画を待つ間に表示が取り消されていたら、フォーカスを body に残さない（端末の入力欄へは移さない）。
+    else if (isFocusLost()) document.getElementById('menu-btn')?.focus();
   });
 }
 

@@ -858,11 +858,14 @@ test('アプリ内ブラウザの広い表示と常駐の全面表示を行き�
 });
 
 // 表示中の常駐の CLI を、親のシェルごと終了させる。連続3回の終了は異常になるため、1つのテストで1回だけ使う。
-async function killShownResident(win) {
+// 終了から復旧で新しいペインが表示されるまでは最短で数十ミリ秒のため、「表示の枚数が0になる」瞬間は待てない。元の termId が renderer の terminals から消えたことを待つ。
+// hold: true なら、終了を起こす前に復旧した新しいペインの表示を保留する（終了と復旧の間に操作をするテスト用。操作のあとで releaseRecoveredPaneNotice で流す）。
+const waitPaneGone = (win, termId) => expect.poll(() => win.evaluate(id => !Object.values(terminals).some(t => String(t.termId) === String(id)), termId), { timeout: 20000 }).toBe(true);
+async function killShownResident(win, { hold = false } = {}) {
   const termId = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
+  if (hold) await holdRecoveredPaneNotice(win, termId);
   await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), termId);
-  // 表示中のペインが片付くまで待つ（復旧の新しいペインはこの後に現れる）。
-  await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+  await waitPaneGone(win, termId);
   return termId;
 }
 async function waitRecovered(win, agentId, oldTermId) {
@@ -880,9 +883,11 @@ test('表示中の常駐が終了し、復旧までにブラウザを広く表�
     await openBrowser(win);
     await card(win, 'a1').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
-    const old = await killShownResident(win);
+    const old = await killShownResident(win, { hold: true });
     await wideButton(win).click();
     await expect.poll(() => isWide(win)).toBe(true);
+    // 操作のあとで、保留していた復旧の通知を流す（復旧の速さに左右されない）。
+    await releaseRecoveredPaneNotice(win);
     await waitRecovered(win, 'a1', old);
     await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
     expect(await isWide(win)).toBe(true);
@@ -900,11 +905,13 @@ test('表示中の常駐が終了し、別カードを表示してしまって�
     await waitResidentsRunning(running, 2);
     await card(win, 'a1').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
-    const old = await killShownResident(win);
+    const old = await killShownResident(win, { hold: true });
     await card(win, 'b2').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Beta');
     await win.getByRole('button', { name: 'Betaをしまう' }).click();
     await expect.poll(() => shownResidentCount(win)).toBe(0);
+    // 操作のあとで、保留していた復旧の通知を流す（復旧の速さに左右されない）。
+    await releaseRecoveredPaneNotice(win);
     await waitRecovered(win, 'a1', old);
     await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
     expect(await shownResidentCount(win)).toBe(0);
@@ -939,9 +946,11 @@ test('表示中の常駐が終了し、通常ペインをクリックしてか�
     const normalId = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
     await card(win, 'a1').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
-    const old = await killShownResident(win);
+    const old = await killShownResident(win, { hold: true });
     await expect(win.locator(`.pane[data-id="${normalId}"]`)).toBeVisible();
     await win.locator(`.pane[data-id="${normalId}"] .xterm`).click();
+    // 操作のあとで、保留していた復旧の通知を流す（復旧の速さに左右されない）。
+    await releaseRecoveredPaneNotice(win);
     await waitRecovered(win, 'a1', old);
     await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
     expect(await shownResidentCount(win)).toBe(0);
@@ -959,7 +968,7 @@ test('表示中の常駐が終了し、通常ペインへファイルをドロ�
     const normalId = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
     await card(win, 'a1').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
-    const old = await killShownResident(win);
+    const old = await killShownResident(win, { hold: true });
     const pane = win.locator(`.pane[data-id="${normalId}"]`);
     await expect(pane).toBeVisible();
     // 実際の利用者のドロップ（isTrusted）を、開発者ツールの入力経路で作る。pointerdown / keydown は通らない。
@@ -973,6 +982,8 @@ test('表示中の常駐が終了し、通常ペインへファイルをドロ�
       } finally { contents.debugger.detach(); }
     }, { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2), file: __filename });
     await expect(pane).toHaveClass(/\bfocused\b/);
+    // 操作のあとで、保留していた復旧の通知を流す（復旧の速さに左右されない）。
+    await releaseRecoveredPaneNotice(win);
     await waitRecovered(win, 'a1', old);
     await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
     expect(await shownResidentCount(win)).toBe(0);
@@ -990,10 +1001,12 @@ test('表示中の常駐が終了し、アプリ内ブラウザのページを�
     const normalId = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
     await card(win, 'a1').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
-    const old = await killShownResident(win);
+    const old = await killShownResident(win, { hold: true });
     await expect(win.locator(`.pane[data-id="${normalId}"]`)).toBeVisible();
     // ページ本体（別の WebContents）の入力は、main が画面へ知らせる。
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('internal-browser:user-input'));
+    // 操作のあとで、保留していた復旧の通知を流す（復旧の速さに左右されない）。
+    await releaseRecoveredPaneNotice(win);
     await waitRecovered(win, 'a1', old);
     await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
     expect(await shownResidentCount(win)).toBe(0);
@@ -1010,9 +1023,11 @@ test('表示中の常駐が終了し、格納中の通常ペインを戻して�
     const stashedId = await win.evaluate(async () => { const p = await addPane(null, { noClaude: true }); stashPane(p.paneId); return p.paneId; });
     await card(win, 'a1').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
-    const old = await killShownResident(win);
+    const old = await killShownResident(win, { hold: true });
     await win.locator(`.stash-item[data-id="${stashedId}"] .btn-stash-restore`).click();
     await expect(win.locator(`.pane[data-id="${stashedId}"]`)).toBeVisible();
+    // 操作のあとで、保留していた復旧の通知を流す（復旧の速さに左右されない）。
+    await releaseRecoveredPaneNotice(win);
     await waitRecovered(win, 'a1', old);
     await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
     expect(await shownResidentCount(win)).toBe(0);
@@ -3826,9 +3841,13 @@ for (const sidebarIsOpen of [true, false]) {
         }
         await win.locator('.pane .xterm-helper-textarea').focus();
         await recordTerminalInput(win);
-        if (reason === '停止の完了') await ipc(win, 'stop', 'a1');
-        else await killShownResident(win);
-        await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+        if (reason === '停止の完了') {
+          await ipc(win, 'stop', 'a1');
+          await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+        } else {
+          // 予期しない終了は復旧で表示が戻りうるため、枚数ではなく元のペインが消えたことを待つ。
+          await killShownResident(win);
+        }
         await win.waitForTimeout(500);
         // 予期しない終了は自動復旧で新しい常駐ペインへ移ることがある。通常のペインやカードへ移っていないことを確かめる（停止の完了は復旧しないので、body のまま）。
         expect(await win.evaluate(normal => { const el = document.activeElement; return !!el && (!!el.closest(`.pane[data-id="${normal}"], .stash-item[data-id="${normal}"], .resident-card`)); }, normal)).toBe(false);
@@ -4031,18 +4050,27 @@ const holdRecoveredPaneNotice = (win, oldTermId) => win.evaluate(oldTermId => {
   const original = residentHandoff.take.bind(residentHandoff);
   const frozenNow = Date.now();
   window.__heldRecovery = null;
+  window.__holdingRecovery = true;
   residentHandoff.take = args => {
-    if (args?.next?.termId != null && String(args.next.termId) !== String(oldTermId)) window.__heldRecovery = { id: args.id, next: args.next };
-    return window.__heldRecovery ? null : original({ ...args, now: frozenNow });
+    if (window.__holdingRecovery && args?.next?.termId != null && String(args.next.termId) !== String(oldTermId)) window.__heldRecovery = { id: args.id, next: args.next };
+    return window.__holdingRecovery && window.__heldRecovery ? null : original({ ...args, now: frozenNow });
   };
   window.__releaseTake = () => { residentHandoff.take = original; };
 }, oldTermId);
-const releaseRecoveredPaneNotice = win => win.evaluate(() => {
-  const held = window.__heldRecovery;
-  window.__releaseTake();
-  window.__heldRecovery = null;
-  handleResidentAgentState({ id: held.id, previous: null, next: held.next });
-});
+// 保留した復旧の通知を流す（通知が届くまで待つ）。流し終わるまで時刻の固定を保ち、終わったら元の take へ戻す。
+async function releaseRecoveredPaneNotice(win) {
+  await expect.poll(() => win.evaluate(() => !!window.__heldRecovery), { timeout: 70000 }).toBe(true);
+  await win.evaluate(() => {
+    const held = window.__heldRecovery;
+    window.__holdingRecovery = false;
+    try {
+      handleResidentAgentState({ id: held.id, previous: null, next: held.next });
+    } finally {
+      window.__releaseTake();
+      window.__heldRecovery = null;
+    }
+  });
+}
 const A133_LAYOUTS = [
   { name: '常駐グループだけ展開（格納グループは折りたたみ）', collapse: ['pane-stash'], sidebarOpen: true, destination: 'card' },
   { name: '常駐と格納の両グループを折りたたみ', collapse: ['resident-agents', 'pane-stash'], sidebarOpen: true, destination: 'menu' },
@@ -4074,7 +4102,7 @@ for (const layout of A133_LAYOUTS) {
       // 新しい常駐ペインの通知（表示の引き継ぎ）をテスト側で止める。通常ペインが入力できる状態になる前に、復旧が表示を始めないように。
       await holdRecoveredPaneNotice(win, old);
       await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), old);
-      await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+      await waitPaneGone(win, old);
       // 復旧までの間に通常のペインを足し、その入力欄にフォーカスを置く（復旧でこのペインが格納一覧へ移る）。
       const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
       await win.evaluate(id => document.querySelector(`.pane[data-id="${id}"] .xterm-helper-textarea`)?.focus(), added);
@@ -4432,7 +4460,7 @@ test('サイドバーを閉じて「しまう」にいる間に常駐が自然�
     // 復旧した新しい常駐ペインの表示を止め、終了した直後の行き先を確かめる。
     await holdRecoveredPaneNotice(win, old);
     await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), old);
-    await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+    await waitPaneGone(win, old);
     await win.waitForTimeout(500);
     expect(await win.evaluate(() => document.activeElement?.id)).toBe('menu-btn');
     await recordTerminalInput(win);
@@ -4506,3 +4534,84 @@ test('利用者の操作によらずサイドバーが閉じたときは、フ�
     await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode?.selectedId && document.activeElement.classList.contains('xterm-helper-textarea'))).toBe(true);
   } finally { await closeApp(running); }
 });
+
+// ---- 第23回の追補: 狭いウィンドウでカードから表示したときのフォーカスの動き・HTTP API の格納 ----
+// @title 狭いウィンドウでカードを Enter で押したとき、フォーカスはメニューボタンを経由せず、常駐の入力欄へ1回だけ動く（A144）
+// @check 幅600でサイドバーを開き、カードを Enter で押して常駐を表示すると、フォーカスの移動は常駐の入力欄への1回だけ（メニューボタンへは入らない）。
+test('幅600でカードを Enter で押したとき、フォーカスは常駐の入力欄へ1回だけ動く', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await setWindowWidth(running, 600);
+    await waitWidth(win, 600);
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(false);
+    await win.waitForTimeout(500);
+    await card(win, 'a1').locator('.resident-card-main').focus();
+    await win.evaluate(() => {
+      window.__focusLog = [];
+      document.addEventListener('focusin', e => window.__focusLog.push(e.target.id || (e.target.classList.contains('xterm-helper-textarea') ? 'xterm-helper-textarea' : e.target.className || e.target.tagName)), true);
+    });
+    await win.keyboard.press('Enter');
+    await waitShownPaneFocused(win);
+    await win.waitForTimeout(500);
+    expect(await win.evaluate(() => window.__focusLog)).toEqual(['xterm-helper-textarea']);
+  } finally { await closeApp(running); }
+});
+
+// @title カードから表示した常駐の表示が、フォーカスを動かす前に取り消されても、フォーカスは body に残らず、端末の入力欄へも移らない（A144）
+// @check 幅600でサイドバーが閉じる表示の直後に表示を取り消すと、フォーカスはメニューボタンにある。
+test('幅600で表示の直後に取り消されても、フォーカスはメニューボタンへ移り、body に残らない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await setWindowWidth(running, 600);
+    await waitWidth(win, 600);
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(false);
+    await win.waitForTimeout(500);
+    await card(win, 'a1').locator('.resident-card-main').focus();
+    await win.evaluate(() => {
+      const id = Object.keys(terminals).find(key => terminals[key].resident);
+      showResidentPane(id);
+      hideResidentPane({ focus: 'caller' });
+    });
+    await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await win.evaluate(() => document.activeElement?.id)).toBe('menu-btn');
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐の表示中に HTTP API で通常ペインを格納つきで追加しても、フォーカスは常駐の入力欄へ移らず、続けて打った文字がどの端末へも届かない（A143）
+// @check 常駐を表示しサイドバーのカードにフォーカスがあるまま、POST /api/new-pane（stashed: true）で通常ペインを追加すると、フォーカスは常駐の入力欄へ移らず（幅1400ではカードのまま）、続けて打った文字はどの端末へも届かない。
+for (const width of [1400, 600]) {
+  test(`HTTP API で格納つきに追加しても、フォーカスは常駐の入力欄へ移らない（幅${width}）`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
+    const { win } = running;
+    try {
+      await waitResidentsRunning(running, 1);
+      await setWindowWidth(running, width);
+      await waitWidth(win, width);
+      await card(win, 'a1').locator('.resident-card-main').click();
+      await waitShownPaneFocused(win);
+      await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
+      await expect.poll(() => sidebarInert(win)).toBe(false);
+      await win.waitForTimeout(500);
+      await card(win, 'a1').locator('.resident-card-main').focus();
+      const before = await win.evaluate(() => Object.keys(terminals).length);
+      await recordTerminalInput(win);
+      const response = await post(running, 'new-pane', { noClaude: true, stashed: true });
+      expect(response.ok).toBe(true);
+      await expect.poll(() => win.evaluate(() => Object.keys(terminals).length)).toBe(before + 1);
+      await win.waitForTimeout(800);
+      const where = await win.evaluate(() => (document.activeElement?.classList.contains('xterm-helper-textarea') ? 'terminal' : document.activeElement?.classList.contains('resident-card-main') ? 'card' : document.activeElement?.id || 'body'));
+      expect(where).not.toBe('terminal');
+      if (width === 1400) expect(where).toBe('card');
+      await win.evaluate(() => { window.__inputs = []; });
+      await win.keyboard.type('zq');
+      await win.waitForTimeout(300);
+      expect(await win.evaluate(() => window.__inputs.filter(i => /[zq]/.test(i.data)))).toEqual([]);
+    } finally { await closeApp(running); }
+  });
+}

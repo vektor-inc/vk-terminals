@@ -130,6 +130,16 @@ test('通常の Enter とテンキーの Enter は別のキーとして記録す
   assert.equal(guard.shouldBlock({ key: 'Enter', code: 'NumpadEnter', target: term(), repeat: true }), false);
 });
 
+test('通常の Enter をカードで、テンキーの Enter を端末で押している間（どちらも離す前）は、通常の Enter の繰り返しを遮り、テンキー側の繰り返しは通す', () => {
+  const guard = createHeldKeyGuard();
+  assert.equal(guard.shouldBlock({ key: 'Enter', code: 'Enter', target: el('BUTTON'), repeat: false }), false);
+  assert.equal(guard.shouldBlock({ key: 'Enter', code: 'NumpadEnter', target: term(), repeat: false }), false);
+  // どちらも離していない。通常の Enter の繰り返し（端末へ届く先）は押し始めの要素と違うので遮る。
+  assert.equal(guard.shouldBlock({ key: 'Enter', code: 'Enter', target: term(), repeat: true }), true);
+  // テンキーの Enter は端末で押し始めたので、繰り返しは通す。
+  assert.equal(guard.shouldBlock({ key: 'Enter', code: 'NumpadEnter', target: term(), repeat: true }), false);
+});
+
 test('keydown と keyup で event.key が食い違っても（修飾キーの途中の押し離しなど）、同じ物理キーの記録は消え、残ったままにならない', () => {
   const guard = createHeldKeyGuard();
   guard.shouldBlock({ key: ' ', code: 'Space', target: term(), repeat: false });

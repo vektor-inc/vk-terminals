@@ -4036,10 +4036,11 @@ ipcMain.on('terminal:composition', (event, id, composing) => {
   if (composing === true) { imeStarts.set(id, (imeStarts.get(id) || 0) + 1); imeComposing.add(id); } else imeComposing.delete(id);
   residentRuntime?.handoff.noteComposition(id, composing === true);
 });
-ipcMain.handle('resident-agents:handoff-retry', (event, id) => {
+// 「今すぐやり直す」。始められたか（ok）と、始められなかった理由（reason）を、そのまま画面へ返す。画面が理由の文を出す。
+ipcMain.handle('resident-agents:handoff-retry', async (event, id) => {
   assertResidentDefinitionSender(event);
-  if (residentRuntime && typeof id === 'string') residentRuntime.handoff.retryNow(id);
-  return true;
+  if (!residentRuntime || typeof id !== 'string') return { ok: false, reason: 'unavailable' };
+  try { return await residentRuntime.handoff.retryNow(id); } catch (error) { console.warn('Resident retry:', error.message); return { ok: false, reason: 'failed' }; }
 });
 ipcMain.handle('resident-agents:handoff-dismiss', (event, id) => {
   assertResidentDefinitionSender(event);

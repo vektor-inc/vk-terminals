@@ -39,11 +39,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.publishedView = shown;
     notify(view(entry));
   }
-  // 保存だけを行い、失敗は例外にする（旧 CLI を終了する前に、段階 2/2 の復旧に必要な状態を残せたかを確かめるために使う）。通知はしない。
-  function saveStrict(entry) {
+  // 保存だけを行い、失敗は例外にする（引き継ぎの遷移は、保存に成功してから実行中の値を変える）。通知はしない。record は保存する次の記録（省略時は今の記録）。
+  function saveStrict(entry, record = entry.record) {
     if (!entry.desired || entry.corrupt) throw new Error('resident record cannot be saved');
-    files.save(entry.record);
-    entry.published = JSON.stringify(entry.record);
+    files.save(record);
+    entry.published = JSON.stringify(record);
   }
   // 1件の保存の失敗がほかの定義の登録・復元を止めないよう、1件ずつ捕まえる。保存に失敗しても画面への通知は出し、
   // 保存は次の publish（調停・周期の確認）でやり直す（published を更新しないため、差分として残る）。
@@ -204,6 +204,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (result.cwd) entry.record.cwd = result.cwd;
       entry.token = token;
       entry.record.ownerToken = token;
+      entry.restored = false;
       entry.runningSince = now();
       entry.needsRestart = false; // 起動に成功した。改訂が変わっていても、起動した CLI は居る（定義の違いは、入力枠を待つ調停が扱う）。
       if (!stillCurrent) return handoffRun ? 'ok' : undefined;
@@ -231,9 +232,20 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (reverted) publishSafe(entry);
     }
   }
-  const steps = handoffDeps ? createHandoffSteps({ deps: handoffDeps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES }) : null;
+  // 復元した CLI の画面の状態を取れなかった周期に、所有トークンと起動の世代を照合し直し、同じ CLI の状態（プロセスの追跡）の復元をやり直す。同じ CLI だと確かめられたときだけ true。
+  async function reverify(entry) {
+    const token = entry.token;
+    const revision = entry.revision;
+    const termId = entry.record.termId;
+    if (!token || !termId || !entry.desired) return false;
+    let restored;
+    try { restored = await restore({ ...entry.record }); } catch (error) { console.warn('Resident re-verification:', error.message); return false; }
+    return !!restored && restored.token === token && String(restored.termId) === String(termId) && !!entry.desired && entry.token === token && entry.revision === revision;
+  }
+  const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES }) : null;
   function adopt(entry, restored) {
     entry.token = restored.token; entry.record.ownerToken = restored.token;
+    entry.restored = true; // アプリの再起動で復元した CLI。画面の状態を取れない周期は、状態の復元をやり直す。
     entry.liveConfirmed = false; // 復元しただけでは未確認。次の生存確認で印を付ける。
     entry.runningSince = now();
     const switching = entry.record.handoff?.phase === 'switching';
@@ -277,12 +289,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     try { restored = await restore({ ...entry.record }); } catch (error) {
       if (!entry.desired) return false; // 照合の間に定義が無くなったものは、例外も採用せず、手放す調停に任せる。
       console.warn('Resident ownership recovery:', error.message);
+      entry.restoreToken = error.matchedToken || entry.restoreToken || null; // 照合できた起動票のトークン（候補かの見分けに使う）
       return false;
     }
     if (!entry.desired) return false; // 照合の間に定義が無くなったものは、結果を採用せず、手放す調停に任せる。
     if (restored) adopt(entry, restored);
     else clearPane(entry);
     entry.restoreError = null;
+    entry.restoreToken = null;
     if (entry.retryAfterRestore && !entry.record.stopped && !['record-corrupt', 'duplicate-panes'].includes(entry.record.reason)) retry(entry);
     entry.retryAfterRestore = false;
     if (!restored) transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
@@ -316,6 +330,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (closed || !validDefinitions) return;
     if (!entry.desired) { await handOffDeleted(entry); return; }
     if (!await recoverOwnership(entry) || closed) return; // 復元できるまで、停止・起動へ進まない。
+    if (steps && !steps.flushAbort(entry)) { publishSafe(entry); return; } // 編集・削除の取りやめを保存できるまで、確認も起動し直しも進めない（入力先は固定のまま、次の周期でやり直す）。
     publishSafe(entry);
     if (steps && !entry.record.stopped) {
       await steps.recover(entry); // 再起動をまたいだ段階 2/2 は、通常の起動より先に、候補の応答を確かめて確定か元の会話への復旧を決める。
@@ -478,7 +493,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         let restored;
         try { restored = await restore({ ...record }); } catch (error) {
           if (!entry.desired) { discarded = true; continue; }
-          entry.restoreError = error.message; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' });
+          entry.restoreError = error.message; entry.restoreToken = error.matchedToken || null; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' });
         }
         if (!entry.desired) { discarded = true; continue; }
         if (restored) adopt(entry, restored);
@@ -568,6 +583,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
             if (live === false || live?.exited === true) {
               // 引き継ぎの新しい会話が終了したときは、起動の失敗に数えず、元の会話へ戻す。
               const handoffConsumed = steps ? steps.onLiveFailed(entry) : false;
+              if (handoffConsumed === 'deferred') return; // 元の会話へ戻す記録を保存できない。保留を続け、次の周期でやり直す。
               if (live?.paneLost) await release(entry);
               transition(entry, { needsRestart: true, failures: live?.permanent && !handoffConsumed ? MAX_FAILURES - 1 : entry.record.failures });
               if (handoffConsumed) publishSafe(entry); else failed(entry, live?.reason || 'cli-exited');
@@ -577,6 +593,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
               publishSafe(entry);
               steps?.onLiveConfirmed(entry); // 元の会話を開き直した CLI が生きていれば、復旧を終える。
             }
+          }
+          if (steps && entry.record.termId && !entry.record.stopped && entry.record.failures >= MAX_FAILURES && steps.isPinned(entry)) {
+            // 起動の失敗が続いて止まったペイン。固定の根拠だった CLI（候補・終了中・戻している途中）が終了したと確かめるまで、入力先は固定したまま。読み取れない・確かめられないときは固定を保つ。
+            const token = entry.token;
+            let live = null;
+            try { live = await alive({ ...entry.record, token }); } catch (error) { console.warn('Resident liveness check:', error.message); }
+            if (closed || !entry.desired || entry.record.stopped || entry.token !== token) return;
+            if (live === false || live?.exited === true) steps.confirmCliGone(entry);
           }
           if (steps && await steps.step(entry)) return; // 引き継ぎが進んだ回は、通常の調停へ進まない。
           await settle(entry);
@@ -609,13 +633,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       return steps.canDeliver(entry);
     },
     handoff: {
-      byTermId: termId => [...entries.values()].find(entry => entry.desired && entry.record.termId === String(termId)),
+      // 定義が無くなったあとも、そのペインの CLI を終了するか所有権を手放すまで（entries から外れるまで）、入力先の判定の対象に残す。
+      byTermId: termId => [...entries.values()].find(entry => entry.record.termId === String(termId)),
       noteUserInput(termId, data) { const entry = this.byTermId(termId); if (entry && steps) steps.noteUserInput(entry, data); },
       isHolding(termId) { const entry = this.byTermId(termId); return !!(entry && steps && steps.isHolding(entry)); },
       noteComposition(termId, composing) { const entry = this.byTermId(termId); if (entry && steps) steps.noteComposition(entry, composing === true); },
       holdInput(termId, data) { const entry = this.byTermId(termId); return entry && steps ? steps.holdInput(entry, data) : null; },
       reserveSend(termId) { const entry = this.byTermId(termId); return entry && steps ? steps.reserveSend(entry) : null; },
-      takeHeld(id) { const entry = entries.get(id); return entry?.desired && steps ? steps.takeHeld(entry) : []; },
+      takeHeld(id) { const entry = entries.get(id); return entry && steps ? steps.takeHeld(entry) : []; }, // 定義が無くなったあとも、終了するまでに預かった文字は取り出せる。
       sendNow(id, text) { const entry = entries.get(id); return entry?.desired && steps ? steps.sendNow(entry, text) : Promise.resolve({ ok: false, reason: 'unavailable' }); },
       addPending(id, text) { const entry = entries.get(id); return entry?.desired && steps ? steps.addPending(entry, text) : { ok: false, reason: 'not-found' }; },
       removePending(id, itemId) { const entry = entries.get(id); if (entry?.desired && steps) steps.removePending(entry, itemId); },

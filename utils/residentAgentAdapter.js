@@ -130,6 +130,13 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     }
     if (!candidates.length) return null;
     const candidate = candidates[0];
+    try { return await restoreMatched(record, candidate); } catch (error) {
+      // 起動票とペインのトークンが照合できたあとの失敗。呼び出し側が、そのペインが引き継ぎの候補かを見分けられるよう、照合できたトークンを添える。
+      if (error && typeof error === 'object') error.matchedToken = candidate.token;
+      throw error;
+    }
+  }
+  async function restoreMatched(record, candidate) {
     record = { ...record, termId: candidate.id, ownerToken: candidate.token };
     const { file, config } = candidate;
     if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');

@@ -173,3 +173,19 @@ test('配線（3 回目）: 分けて送る Enter は PTY と CLI の世代の�
   assert.match(mobile, /watchDraft\(input, "full:" \+ id\)/);
   assert.match(mobile, /var drafts = \{\}/);
 });
+
+test('A5・U14: 「今すぐやり直す」の IPC は retryNow の結果をそのまま返し、実行環境が無い・例外のときも理由つきで返す。ほかの IPC も結果を捨てない', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const block = source.slice(source.indexOf("ipcMain.handle('resident-agents:handoff-retry'"));
+  const handler = block.slice(0, block.indexOf('\n});') + 4);
+  assert.match(handler, /async \(event, id\)/);
+  assert.match(handler, /return await residentRuntime\.handoff\.retryNow\(id\)/, 'retryNow の結果を返す');
+  assert.match(handler, /reason: 'unavailable'/, '実行環境が無いとき');
+  assert.match(handler, /catch[\s\S]*reason: 'failed'/, '例外のとき');
+  assert.doesNotMatch(handler, /return true/, '結果を捨てて true を返さない');
+  for (const name of ['handoff-take-held', 'handoff-send-now', 'handoff-pending-add']) {
+    const start = source.indexOf(`'resident-agents:${name}'`);
+    assert.ok(start > 0, name);
+    assert.match(source.slice(start, start + 700), /return /, `${name} は結果を返す`);
+  }
+});

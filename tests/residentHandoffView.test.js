@@ -299,3 +299,23 @@ test('U12: 「今すぐやり直す」を確かめられず断られたときは
   await band.retry.click();
   assert.equal(band.retryNote.hidden, true);
 });
+
+test('U14: 「今すぐやり直す」を断られた理由が上の 2 つ以外（保存できない・使えない・応答なし・例外）でも、汎用の文を出し、何も起きないように見せない', async () => {
+  const generic = /今は始められません。少し待ってから、もう一度「今すぐやり直す」を押してください。/;
+  const results = [{ ok: false, reason: 'save-failed' }, { ok: false, reason: 'unavailable' }, { ok: false, reason: 'something-new' }, { ok: false }, undefined, true, { ok: true }];
+  const { band } = makeBand({ onRetry: async () => results.shift() });
+  band.update(running({ handoffNotice: 'request-unconfirmed' }));
+  for (let i = 0; i < 5; i += 1) {
+    await band.retry.click();
+    assert.equal(band.retryNote.hidden, false, `${i} 回目`);
+    assert.match(band.retryNote.textContent, generic);
+  }
+  await band.retry.click();
+  assert.match(band.retryNote.textContent, generic, 'ok が true 以外の形でも理由を示す');
+  await band.retry.click();
+  assert.equal(band.retryNote.hidden, true, '始められたら出さない');
+  const thrown = makeBand({ onRetry: async () => { throw new Error('ipc'); } });
+  thrown.band.update(running({ handoffNotice: 'request-unconfirmed' }));
+  await thrown.band.retry.click();
+  assert.match(thrown.band.retryNote.textContent, generic, '呼び出しが例外でも示す');
+});

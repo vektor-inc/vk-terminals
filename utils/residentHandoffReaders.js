@@ -34,11 +34,13 @@ function readStatuslinePercent(file, conversationId) {
   } catch (_) { return null; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (_) { /* 閉じられなければ捨てる */ } }
 }
 
-function createHandoffReaders({ claudeConfigDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
+function createHandoffReaders({ firstTurnStepBytes = transcript.FIRST_TURN_STEP_BYTES, firstTurnMaxBytes = transcript.FIRST_TURN_MAX_BYTES, claudeConfigDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
   codexSessionsDir = () => path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions') } = {}) {
   const transcriptFile = record => (record.engine === 'claude'
     ? transcript.claudeTranscriptFile(claudeConfigDir(), record.conversationId)
     : record.engine === 'codex' ? transcript.codexRolloutFile(codexSessionsDir(), record.conversationId) : null);
+  // 新しい会話の最初のターンを、先頭から読み進めている状態（記録のパスごと）。1 回の周期で読む量を抑え、続きを次の周期で読むために持つ。
+  const firstTurnScans = new Map();
   const tail = (record, bytes) => { const file = transcriptFile(record); return file ? transcript.readTail(file, bytes) : null; };
   return {
     /** 会話の量（%）。Claude Code は statusline の使用率を優先し、無ければ会話の記録から。取れない回は null。 */
@@ -60,14 +62,27 @@ function createHandoffReaders({ claudeConfigDir = () => process.env.CLAUDE_CONFI
       return transcript.extractSummary(transcript.assistantTexts(record.engine, text), requestId);
     },
     /**
-     * 新しい会話（record.conversationId）の返答に、この依頼の完了印があるか。会話 ID が未定・記録が無いときは null。
-     * 記録は候補の会話のものだけを読む（元の会話の記録は、会話 ID が違うため読まない）。
+     * 新しい会話（record.conversationId）の最初のターンの最終応答の末尾に、この依頼の完了印があるか。
+     * 記録は候補の会話のものだけを、先頭から行単位で読み進める（1 回の呼び出しで読む量は抑え、続きは次の周期で読む）。
+     * @returns {boolean|null|'limit'} true: 印がある / false: まだ無い（ターンが終わっていない・印が無い・完了にエラーがある） / null: 会話 ID が未定・記録を読めない /
+     *   'limit': 最初のターンが読み取りの上限まで読んでも終わらない（確かめられない。呼び出し側が明示的に扱う）
      */
     completionSeen(record, requestId) {
       if (!record.conversationId) return null;
       const file = transcriptFile(record);
-      const text = file ? transcript.readHead(file, transcript.TAIL_BYTES) : null; // 最初のターンは記録の先頭から読む
-      return text === null ? null : transcript.finalAckSeen(record.engine, text, policy.ackMark(requestId));
+      if (!file) return null;
+      let scan = firstTurnScans.get(file);
+      if (!scan || scan.engine !== record.engine) {
+        if (firstTurnScans.size >= 16) firstTurnScans.delete(firstTurnScans.keys().next().value);
+        scan = transcript.createFirstTurnScan(record.engine);
+        firstTurnScans.set(file, scan);
+      }
+      const result = transcript.advanceFirstTurn(file, scan, { stepBytes: firstTurnStepBytes, maxBytes: firstTurnMaxBytes });
+      if (result.state === 'unreadable') return null;
+      if (result.state === 'limit') { firstTurnScans.delete(file); return 'limit'; }
+      const seen = transcript.bodyEndsWithMark(result.final, policy.ackMark(requestId));
+      if (seen) firstTurnScans.delete(file);
+      return seen;
     },
   };
 }

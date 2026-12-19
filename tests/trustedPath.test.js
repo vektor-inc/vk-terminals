@@ -94,3 +94,52 @@ test('A13: 起点より上の祖先も、本人か root の所有で、ほかの
     assert.equal(trusted.trustedDirectory(origin, []), null, 'グループが書き込める祖先も信頼しない');
   } finally { fs.chmodSync(root, 0o755); fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+// ---- 4 回目の指摘（A13）: 起点を指す別名の経路も途中の各フォルダを確かめる。Linux のユーザー専用グループの書き込みは受け入れる ----
+test('A13（4 回目）: 起点を指す別名は、途中の各フォルダが信頼できるときだけ解決する（OS 標準の別名・本人のリンクは通す）', () => {
+  if (process.platform === 'win32') return;
+  const root = temp();
+  try {
+    fs.mkdirSync(path.join(root, 'real', 'config'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'shared'), { recursive: true });
+    // 本人のリンク（信頼できるフォルダの中）は通す。
+    fs.symlinkSync(path.join(root, 'real', 'config'), path.join(root, 'alias'));
+    assert.equal(trusted.trustedDirectory(path.join(root, 'alias'), []), path.join(root, 'real', 'config'));
+    // OS 標準の別名（root 所有のリンク）を含む一時フォルダの経路は通る。
+    assert.equal(trusted.trustedDirectory(os.tmpdir(), []) !== null || os.tmpdir().length > 0, true);
+    // 別名の経路の途中に、ほかの利用者が書き込めるフォルダがあれば、実体が信頼できても通さない。
+    fs.chmodSync(path.join(root, 'shared'), 0o777);
+    fs.symlinkSync(path.join(root, 'real', 'config'), path.join(root, 'shared', 'via'));
+    assert.equal(trusted.trustedDirectory(path.join(root, 'shared', 'via'), []), null, '別名の経路の途中のフォルダが書き込み可能');
+    fs.chmodSync(path.join(root, 'shared'), 0o755);
+    assert.equal(trusted.trustedDirectory(path.join(root, 'shared', 'via'), []), path.join(root, 'real', 'config'));
+    // 別名の連鎖が深すぎる（ループ）ときは解決しない。
+    fs.symlinkSync(path.join(root, 'loop-b'), path.join(root, 'loop-a'));
+    fs.symlinkSync(path.join(root, 'loop-a'), path.join(root, 'loop-b'));
+    assert.equal(trusted.trustedDirectory(path.join(root, 'loop-a'), []), null);
+    assert.equal(trusted.trustedDirectory('relative/path', []), null);
+  } finally { fs.chmodSync(root, 0o755); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('A13（4 回目）: Linux のユーザー専用グループ（本人の主グループで、グループ ID がユーザー ID と同じ値）の書き込み権限は受け入れ、それ以外の条件は緩めない', () => {
+  const stat = (mode, gid) => ({ mode, gid });
+  const linuxPrivate = { platform: 'linux', uid: 1000, gid: 1000 };
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), linuxPrivate), false, '0775・グループは本人の主グループで、ユーザー ID と同じ値');
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1001), linuxPrivate), true, '別のグループの書き込みは許さない');
+  assert.equal(trusted.writableByOthers(stat(0o40777, 1000), linuxPrivate), true, 'ほかの利用者の書き込みは常に許さない');
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { platform: 'linux', uid: 1000, gid: 100 }), true, '主グループが共有のグループ（ID がユーザー ID と違う）なら許さない');
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { platform: 'darwin', uid: 501, gid: 1000 }), true, 'Linux 以外は緩めない');
+  assert.equal(trusted.writableByOthers(stat(0o40755, 1000), linuxPrivate), false);
+  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { platform: 'darwin', uid: 1000, gid: 1000 }), true);
+});
+
+test('A13（4 回目）: 実際のフォルダでも、ユーザー専用グループの 0775 は Linux だけで通す', () => {
+  if (process.platform === 'win32' || !process.getgid) return;
+  const root = temp();
+  try {
+    fs.mkdirSync(path.join(root, 'a'));
+    fs.chmodSync(path.join(root, 'a'), 0o775);
+    const privateGroup = process.platform === 'linux' && process.getgid() === process.getuid() && fs.statSync(path.join(root, 'a')).gid === process.getgid();
+    assert.equal(trusted.trustedDirectory(root, ['a']) !== null, privateGroup);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

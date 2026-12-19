@@ -137,3 +137,72 @@ test('A13: 開いた会話の記録は、所有者に加えて、ほかの利用
     assert.equal(t.readTail(file), null, 'グループが書き込める記録も読まない');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ---- 4 回目の指摘（A3）: Codex は空でない turn_id の完全一致と、エラーの無い完了だけ。読み取りは先頭から行単位で、上限は明示的に扱う ----
+const taskCompleteWith = (id, text, extra = {}) => line({ type: 'event_msg', payload: { type: 'task_complete', turn_id: id, last_agent_message: text, ...extra } });
+test('A3（4 回目）: Codex は、最初の task_started に空でない turn_id が無い記録・完了にエラーがある記録・別の turn_id の完了では確定しない', () => {
+  const started = line({ type: 'event_msg', payload: { type: 'task_started' } });
+  assert.equal(t.finalAckSeen('codex', started + taskCompleteWith('t2', `印\n${MARK3}`), MARK3), false, 'turn_id が無い開始は、後続のターンの完了と対応づけない');
+  assert.equal(t.finalAckSeen('codex', line({ type: 'event_msg', payload: { type: 'task_started', turn_id: '' } }) + taskCompleteWith('', `印\n${MARK3}`), MARK3), false, '空の turn_id');
+  assert.equal(t.finalAckSeen('codex', taskStarted('t1') + taskCompleteWith('t1', `印\n${MARK3}`, { error: { message: 'failed' } }), MARK3), false, '完了にエラーがある');
+  assert.equal(t.finalAckSeen('codex', taskStarted('t1') + taskCompleteWith('t9', `印\n${MARK3}`), MARK3), false, '別の turn_id');
+  assert.equal(t.finalAckSeen('codex', taskStarted('t1') + taskCompleteWith('t1', `印\n${MARK3}`, { error: null }), MARK3), true, 'エラーが null の完了は確定できる');
+  assert.equal(t.finalAckSeen('codex', taskStarted('t1') + taskCompleteWith('t1', `印\n${MARK3}`), MARK3), true);
+});
+
+function scanFixture(t0, entries) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-handoff-scan-'));
+  t0.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.chmodSync(dir, 0o700);
+  const file = path.join(dir, 'a.jsonl');
+  fs.writeFileSync(file, entries, { mode: 0o600 });
+  return { dir, file };
+}
+test('A3（4 回目）: 最初のターンは先頭から行単位で読み進め、1 回の読み取り量を抑えて続きを次の回に読み、最初のターンの終わりで止まる', t0 => {
+  const filler = line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'x'.repeat(2000) }] } });
+  const first = userTurn('依頼') + filler.repeat(40) + claudeEnd(`読みました\n${MARK3}`);
+  const after = userTurn('次の話') + claudeEnd('はい');
+  const { file } = scanFixture(t0, first + after);
+  const scan = t.createFirstTurnScan('claude');
+  const options = { stepBytes: 10 * 1024, maxBytes: 1024 * 1024 };
+  let result;
+  let calls = 0;
+  do { result = t.advanceFirstTurn(file, scan, options); calls += 1; } while (result.state === 'pending' && calls < 50 && result.final === null);
+  assert.ok(calls > 1, '1 回では読み切らない（続きを次の回に読む）');
+  assert.equal(result.state === 'done' || result.final !== null, true);
+  assert.equal(t.bodyEndsWithMark(result.final, MARK3), true);
+  assert.ok(scan.offset < fs.statSync(file).size || scan.done, '最初のターンの終わりで止まる');
+});
+test('A3（4 回目）: 読み取りの上限まで読んでも最初のターンが終わらないときは、黙って失敗にせず limit を返す。上限内なら長い最初のターンも確定できる', t0 => {
+  const filler = line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'x'.repeat(2000) }] } });
+  const { file } = scanFixture(t0, userTurn('依頼') + filler.repeat(60) + claudeToolUse);
+  const scan = t.createFirstTurnScan('claude');
+  const small = { stepBytes: 8 * 1024, maxBytes: 32 * 1024 };
+  let result;
+  for (let i = 0; i < 20; i += 1) { result = t.advanceFirstTurn(file, scan, small); if (result.state !== 'pending') break; }
+  assert.equal(result.state, 'limit');
+  assert.equal(t.advanceFirstTurn(path.join(path.dirname(file), 'none.jsonl'), t.createFirstTurnScan('claude')).state, 'unreadable');
+});
+test('A3（4 回目）: 知識の読み込みで 2 MiB を超えた通常の最初のターンも、完了印を確かめられる（以前の先頭 2 MiB の上限では読めなかった）', t0 => {
+  const { createHandoffReaders } = require('../utils/residentHandoffReaders');
+  const policy = require('../utils/residentHandoffPolicy');
+  const config = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-handoff-long-'));
+  t0.after(() => fs.rmSync(config, { recursive: true, force: true }));
+  fs.chmodSync(config, 0o700);
+  const project = path.join(config, 'projects', '-tmp-x');
+  fs.mkdirSync(project, { recursive: true, mode: 0o700 });
+  const requestId = '0a0b0c0d-0e0f-4a0b-8c0d-0e0f0a0b0c0d';
+  const mark = policy.ackMark(requestId);
+  const filler = line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'x'.repeat(100 * 1024) }] } });
+  fs.writeFileSync(path.join(project, `${ID}.jsonl`), userTurn('依頼') + claudeToolUse + filler.repeat(50) + claudeEnd(`読みました\n${mark}`), { mode: 0o600 });
+  const readers = createHandoffReaders({ claudeConfigDir: () => config });
+  const record = { engine: 'claude', conversationId: ID };
+  const results = [];
+  for (let i = 0; i < 4; i += 1) { results.push(readers.completionSeen(record, requestId)); if (results.at(-1) === true) break; }
+  assert.equal(results.at(-1), true, `5 MiB を超える最初のターンの印を、数回の周期で確かめられる（${results.join(',')}）`);
+  assert.ok(results.length >= 2, '1 回の周期で読む量は抑える');
+  const limited = createHandoffReaders({ claudeConfigDir: () => config, firstTurnStepBytes: 1024 * 1024, firstTurnMaxBytes: 2 * 1024 * 1024 });
+  const outcomes = [];
+  for (let i = 0; i < 6; i += 1) outcomes.push(limited.completionSeen(record, requestId));
+  assert.ok(outcomes.includes('limit'), `上限を超えたら、確かめられない旨を明示する（${outcomes.join(',')}）`);
+});

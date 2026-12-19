@@ -7,35 +7,53 @@ const { isValidConversationId } = require('../renderer/claudeModel');
 const trusted = require('./trustedPath');
 
 const TAIL_BYTES = 2 * 1024 * 1024;
+// 新しい会話の最初のターンを先頭から読む上限。知識ファイルなどを読み込んで長くなった通常の最初のターンが収まる大きさにする。
+const FIRST_TURN_MAX_BYTES = 64 * 1024 * 1024;
+// 1 回の周期の確認で読む量。上限までは、続きを次の周期で読む（1 回で重い読み取りをしない）。
+const FIRST_TURN_STEP_BYTES = 4 * 1024 * 1024;
 const MAX_SUMMARY_BYTES = 24 * 1024;
 const BEGIN = id => `<<<VK_HANDOFF_BEGIN ${id}>>>`;
 const END = id => `<<<VK_HANDOFF_END ${id}>>>`;
 
 /**
- * ファイルの末尾（fromStart が真なら先頭）を最大 bytes バイト読む。シンボリックリンクと通常ファイル以外は読まない。
- * 本人の所有で、ほかの利用者が書き込めない記録だけを読む。途中で切れた行は捨てる。
- * @returns {string|null} 読めなければ null
+ * 会話の記録を、リンクをたどらずに開く。通常ファイルで、本人の所有で、ほかの利用者が書き込めないものだけ。
+ * @returns {{fd: number, stat: fs.Stats}|null} 開けなければ null（開いたときは、呼び出し側が閉じる）
  */
-function readRegion(file, bytes, fromStart) {
+function openTranscript(file) {
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) return null; // 本人の会話の記録だけを読む
-    if (process.platform !== 'win32' && (stat.mode & 0o022)) return null; // ほかの利用者が書き込める記録は読まない（所有者と書き込み権限の両方を確かめる）
+    if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) { fs.closeSync(fd); return null; } // 本人の会話の記録だけを読む
+    if (trusted.writableByOthers(stat)) { fs.closeSync(fd); return null; } // ほかの利用者が書き込める記録は読まない（所有者と書き込み権限の両方を確かめる）
+    return { fd, stat };
+  } catch (_) { if (fd !== undefined) try { fs.closeSync(fd); } catch (__) { /* 閉じられなければ捨てる */ } return null; }
+}
+function readFully(fd, length, offset) {
+  const buffer = Buffer.alloc(length);
+  let read = 0;
+  while (read < length) {
+    const count = fs.readSync(fd, buffer, read, length - read, offset + read);
+    if (!count) break;
+    read += count;
+  }
+  return buffer.subarray(0, read);
+}
+/**
+ * ファイルの末尾（fromStart が真なら先頭）を最大 bytes バイト読む。途中で切れた行は捨てる。
+ * @returns {string|null} 読めなければ null
+ */
+function readRegion(file, bytes, fromStart) {
+  const opened = openTranscript(file);
+  if (!opened) return null;
+  try {
+    const { fd, stat } = opened;
     const length = Math.min(stat.size, bytes);
     const offset = fromStart ? 0 : stat.size - length;
-    const buffer = Buffer.alloc(length);
-    let read = 0;
-    while (read < length) {
-      const count = fs.readSync(fd, buffer, read, length - read, offset + read);
-      if (!count) break;
-      read += count;
-    }
-    let text = buffer.subarray(0, read).toString('utf8');
+    let text = readFully(fd, length, offset).toString('utf8');
     if (stat.size > length) text = fromStart ? text.slice(0, text.lastIndexOf('\n') + 1) : text.slice(text.indexOf('\n') + 1);
     return text;
-  } catch (_) { return null; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (_) { /* 閉じられなければ捨てる */ } }
+  } catch (_) { return null; } finally { try { fs.closeSync(opened.fd); } catch (_) { /* 閉じられなければ捨てる */ } }
 }
 const readTail = (file, bytes = TAIL_BYTES) => readRegion(file, bytes, false);
 /** ファイルの先頭を最大 bytes バイト読む（新しい会話の最初のターンを読むため）。 */
@@ -157,57 +175,109 @@ const textOf = (content, type) => (Array.isArray(content) ? content.filter(block
 const isToolResultEntry = entry => Array.isArray(entry?.message?.content) && entry.message.content.some(block => block?.type === 'tool_result');
 
 /**
- * Claude Code: 最初のターン（最初の利用者の発言から、次の利用者の発言の前まで）の最終本文。
- * ターンの終了を示す値（最後の assistant の stop_reason が end_turn）があり、ツール呼び出しを伴わないときだけ返す。値が無い版・書きかけは null（確定しない側）。
+ * 最初のターンの終わりまでを、行ごとに読み進める状態。必要な値だけを控え、最初のターンが終わった（done）あとの行は読まない。
+ * Claude Code: 最初の利用者の発言から、次の利用者の発言の前まで。Codex: 最初の task_started から、同じ turn_id の task_complete まで。
  */
-function claudeFirstTurnFinal(entries) {
-  const relevant = entries.filter(entry => (entry?.type === 'assistant' || entry?.type === 'user') && entry.isSidechain !== true);
-  const isPrompt = entry => entry.type === 'user' && !isToolResultEntry(entry) && entry.isMeta !== true;
-  const start = relevant.findIndex(isPrompt);
-  if (start < 0) return null;
-  let end = relevant.length;
-  for (let i = start + 1; i < relevant.length; i += 1) if (isPrompt(relevant[i])) { end = i; break; }
-  const assistants = relevant.slice(start + 1, end).filter(entry => entry.type === 'assistant');
-  const last = assistants[assistants.length - 1];
-  if (!last || last.message?.stop_reason !== 'end_turn') return null;
-  const id = last.message?.id;
-  const sameMessage = id ? assistants.filter(entry => entry.message?.id === id) : [last];
-  if (sameMessage.some(entry => Array.isArray(entry.message?.content) && entry.message.content.some(block => block?.type === 'tool_use'))) return null;
-  const texts = sameMessage.flatMap(entry => textOf(entry.message?.content, 'text'));
-  return texts.length ? texts.join('\n') : null;
+function createFirstTurnScan(engine) {
+  return { engine, started: false, done: false, assistants: [], turnId: null, complete: null, invalid: false, offset: 0, carry: Buffer.alloc(0) };
 }
-
+const isPromptEntry = entry => entry.type === 'user' && !isToolResultEntry(entry) && entry.isMeta !== true;
+function feedFirstTurn(scan, entry) {
+  if (scan.done || !entry || typeof entry !== 'object') return;
+  if (scan.engine === 'claude') {
+    if ((entry.type !== 'assistant' && entry.type !== 'user') || entry.isSidechain === true) return;
+    if (isPromptEntry(entry)) { if (scan.started) scan.done = true; else scan.started = true; return; }
+    if (!scan.started || entry.type !== 'assistant') return;
+    const content = Array.isArray(entry.message?.content) ? entry.message.content : [];
+    scan.assistants.push({ id: entry.message?.id, stopReason: entry.message?.stop_reason, toolUse: content.some(block => block?.type === 'tool_use'), texts: textOf(content, 'text') });
+    return;
+  }
+  if (entry.type !== 'event_msg') return;
+  const payload = entry.payload;
+  if (payload?.type === 'task_started' && !scan.started) {
+    scan.started = true;
+    // 空でない turn_id が無い開始の記録は、終了の記録と対応づけられない。確定しない側へ倒す。
+    if (typeof payload.turn_id === 'string' && payload.turn_id) scan.turnId = payload.turn_id; else { scan.invalid = true; scan.done = true; }
+    return;
+  }
+  if (payload?.type === 'task_complete' && scan.started && scan.turnId && payload.turn_id === scan.turnId) { scan.complete = payload; scan.done = true; }
+}
+/** 読み進めた範囲の、最初のターンの最終本文。ターンが終わっていない・確定できない記録は null。 */
+function firstTurnFinalOf(scan) {
+  if (scan.invalid) return null;
+  if (scan.engine === 'claude') {
+    const last = scan.assistants[scan.assistants.length - 1];
+    if (!scan.started || !last || last.stopReason !== 'end_turn') return null;
+    const sameMessage = last.id ? scan.assistants.filter(item => item.id === last.id) : [last];
+    if (sameMessage.some(item => item.toolUse)) return null;
+    const texts = sameMessage.flatMap(item => item.texts);
+    return texts.length ? texts.join('\n') : null;
+  }
+  const complete = scan.complete;
+  // 完了の記録にエラーがあるときは、最終応答として扱わない。
+  if (!complete || (complete.error !== undefined && complete.error !== null)) return null;
+  return typeof complete.last_agent_message === 'string' ? complete.last_agent_message : null;
+}
+/** 行の区切りで切った文字列を読み進める。書きかけの行は、次の呼び出しへ持ち越す。 */
+function feedFirstTurnBytes(scan, bytes) {
+  const data = scan.carry.length ? Buffer.concat([scan.carry, bytes]) : bytes;
+  let start = 0;
+  for (let index = data.indexOf(10, start); index >= 0 && !scan.done; index = data.indexOf(10, start)) {
+    const line = data.subarray(start, index).toString('utf8');
+    start = index + 1;
+    if (!line.startsWith('{')) continue;
+    try { feedFirstTurn(scan, JSON.parse(line)); } catch (_) { /* 書きかけの行・壊れた行は読み飛ばす */ }
+  }
+  scan.carry = scan.done ? Buffer.alloc(0) : Buffer.from(data.subarray(start));
+}
 /**
- * Codex: 最初のターン（最初の task_started）の終了（同じ turn_id の task_complete）の最後の返答。開始・終了の記録が無い版は null。
+ * 記録の先頭から、最初のターンの終わりまで行単位で読み進める（続きは scan に残り、次の呼び出しが続けて読む）。
+ * 1 回の呼び出しで読むのは stepBytes まで。最初のターンの終わりで止め、maxBytes まで読んでも終わらなければ 'limit' を返す（黙って失敗にしない）。
+ * @returns {{state: 'unreadable'|'limit'|'pending'|'done', final: string|null}} done: 最初のターンが終わった / pending: 続きを次の周期で読む（記録の終わりまで読んだ場合を含む）
  */
-function codexFirstTurnFinal(entries) {
-  const started = entries.find(entry => entry?.type === 'event_msg' && entry.payload?.type === 'task_started');
-  if (!started) return null;
-  const turnId = started.payload.turn_id;
-  const complete = entries.slice(entries.indexOf(started) + 1).find(entry => entry?.type === 'event_msg' && entry.payload?.type === 'task_complete'
-    && (turnId === undefined || entry.payload.turn_id === turnId));
-  return complete && typeof complete.payload.last_agent_message === 'string' ? complete.payload.last_agent_message : null;
+function advanceFirstTurn(file, scan, { stepBytes = FIRST_TURN_STEP_BYTES, maxBytes = FIRST_TURN_MAX_BYTES } = {}) {
+  const opened = openTranscript(file);
+  if (!opened) return { state: 'unreadable', final: null };
+  try {
+    const { fd, stat } = opened;
+    if (stat.size < scan.offset) Object.assign(scan, createFirstTurnScan(scan.engine)); // 記録が短くなった（作り直された）。最初から読む。
+    if (!scan.done) {
+      const length = Math.min(stat.size - scan.offset, stepBytes, Math.max(0, maxBytes - scan.offset));
+      if (length > 0) {
+        const bytes = readFully(fd, length, scan.offset);
+        scan.offset += bytes.length;
+        feedFirstTurnBytes(scan, bytes);
+      }
+    }
+    if (scan.done) return { state: 'done', final: firstTurnFinalOf(scan) };
+    if (scan.offset >= maxBytes) return { state: 'limit', final: null };
+    // 記録の終わりまで読んで、ターンの終わり（次の発言）が無い場合も、ここまでの最終本文を返す（Claude Code は最後の assistant の終了を示す値で判定する）。
+    return { state: 'pending', final: scan.offset >= stat.size && scan.engine === 'claude' ? firstTurnFinalOf(scan) : null };
+  } catch (_) { return { state: 'unreadable', final: null }; } finally { try { fs.closeSync(opened.fd); } catch (_) { /* 閉じられなければ捨てる */ } }
 }
 
-/** 新しい会話の最初のターンの最終本文。最初のターンが終わっていない・読み取れないときは null。 */
+/** 新しい会話の最初のターンの最終本文（テキスト全体から）。最初のターンが終わっていない・読み取れないときは null。 */
 function firstTurnFinal(engine, text) {
-  const entries = parseLines(text);
-  return engine === 'claude' ? claudeFirstTurnFinal(entries) : codexFirstTurnFinal(entries);
+  const scan = createFirstTurnScan(engine);
+  feedFirstTurnBytes(scan, Buffer.from(`${String(text || '')}\n`, 'utf8'));
+  return firstTurnFinalOf(scan);
 }
 
 /**
  * 新しい会話の最初のターンの最終本文の末尾の行が、完了印と完全に一致するか。後続のターン・途中経過・引用・文中の言及では確定しない。
  * 空行を除いた最後の行だけを見る（行の前後の空白は許さない）。
  */
-function finalAckSeen(engine, text, mark) {
-  if (typeof mark !== 'string' || !mark) return false;
-  const body = firstTurnFinal(engine, text);
-  if (body === null) return false;
+function bodyEndsWithMark(body, mark) {
+  if (typeof mark !== 'string' || !mark || typeof body !== 'string') return false;
   const lines = body.replace(/\r/g, '').split('\n').filter(line => line.trim() !== '');
   return lines.length > 0 && lines[lines.length - 1] === mark;
 }
+function finalAckSeen(engine, text, mark) {
+  return bodyEndsWithMark(firstTurnFinal(engine, text), mark);
+}
 
 module.exports = {
-  TAIL_BYTES, MAX_SUMMARY_BYTES, BEGIN, END,
+  TAIL_BYTES, FIRST_TURN_MAX_BYTES, FIRST_TURN_STEP_BYTES, MAX_SUMMARY_BYTES, BEGIN, END,
   readTail, readHead, claudeTranscriptFile, codexRolloutFile, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, firstTurnFinal, finalAckSeen,
+  createFirstTurnScan, advanceFirstTurn, bodyEndsWithMark,
 };

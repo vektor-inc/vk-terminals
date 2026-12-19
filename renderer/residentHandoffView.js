@@ -37,6 +37,8 @@
       'input-not-empty': '会話の入力欄にまだ文字があります。消してから、もう一度「今すぐやり直す」を押してください。',
       unconfirmed: '会話の入力欄が空か確かめられませんでした。会話の画面を確かめて、もう一度「今すぐやり直す」を押してください。',
     }),
+    // 理由が上の 2 つ以外のとき（保存できなかった・常駐エージェントが使えない・引き継ぎの最中・応答がない）も、押したのに何も起きないように見せない。
+    retryRefusedGeneric: '今は始められません。少し待ってから、もう一度「今すぐやり直す」を押してください。',
     remove: '取り消す',
     subtitleHandoff: '要点を新しい会話へ引き継いでいます…',
     cardFailed: '会話を引き継げませんでした。元の会話はそのまま使えます。',
@@ -215,11 +217,11 @@
       if (retrying) return;
       retrying = true;
       let result;
-      try { result = await handlers.onRetry(); } catch (_) { result = { ok: false, reason: 'unconfirmed' }; }
+      try { result = await handlers.onRetry(); } catch (_) { result = { ok: false, reason: 'failed' }; }
       retrying = false;
       // 確かめられなかったときは、案内と操作を残し、理由を知らせる。
-      const refused = result && result.ok === false ? TEXT.retryRefused[result.reason] : '';
-      retryNote.textContent = refused || '';
+      const refused = result && result.ok === true ? '' : (result && TEXT.retryRefused[result.reason]) || TEXT.retryRefusedGeneric;
+      retryNote.textContent = refused;
       retryNote.hidden = !refused;
     });
     dismiss.addEventListener('click', () => handlers.onDismiss());

@@ -1291,3 +1291,210 @@ test('A3: 確定の直前に画面を照合し直し、古ければ取り直し�
   await tick(f.runtime);
   assert.equal(f.view().handoffNotice, 'done');
 });
+
+// ---- 4 回目の指摘（A3・A4・A5・A17・A20）。全状態 × 割り込み × 失敗の組み合わせは tests/residentHandoffMatrix.test.js。ここは道筋ごとの確認 ----
+test('A3（4 回目）: 画面から CLI の状態を判別できない間は確定せず、期限内に取り直す。期限を超えたら戻す', async () => {
+  const f = await switching();
+  f.state.seen = true;
+  f.state.screen = idle('claude', { bracketedPaste: false }); // 状態を判別できない（target-state-unknown）
+  await tick(f.runtime);
+  assert.equal(f.view().handoff.phase, 'switching', '判別できない間は確定しない');
+  assert.equal(f.view().conversationId, ORIGINAL);
+  f.state.screen = idle('claude');
+  await tick(f.runtime);
+  assert.equal(f.view().handoffNotice, 'done', '判別できたら、期限内に確定する');
+  const late = await switching();
+  late.state.seen = true;
+  late.state.screen = idle('claude', { bracketedPaste: false });
+  late.state.time += CONFIRM_TIMEOUT_MS;
+  await tick(late.runtime);
+  assert.equal(late.records.get('one').handoff.rollback, true, '期限を超えたら元の会話へ戻す');
+});
+
+test('A3（4 回目）: 復元した候補も、画面から状態を判別できない間は確定しない', async () => {
+  const f = fixture({ stored: switchingRecord(), overrides: { restore: restoreAs(CANDIDATE_TOKEN, ORIGINAL) } });
+  f.state.seen = true;
+  f.state.percent = 10;
+  f.state.screen = idle('claude', { bracketedPaste: false });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(f.view().conversationId, ORIGINAL, '判別できない間は確定しない');
+  assert.equal(f.view().handoff.phase, 'switching');
+  f.state.screen = idle('claude');
+  await tick(f.runtime);
+  assert.equal(f.view().conversationId, CANDIDATE_ID, '判別できたら、期限内に確定する');
+});
+
+test('A3（4 回目）: 最初のターンが読み取りの上限まで読んでも終わらないときは、黙って待たず、元の会話へ戻して失敗の案内を出す', async () => {
+  const f = await switching();
+  f.state.seen = 'limit';
+  await tick(f.runtime);
+  assert.equal(f.records.get('one').handoff.rollback, true, '確かめられないため戻す（120 秒を待たない）');
+  await tick(f.runtime);
+  await tick(f.runtime);
+  assert.equal(f.view().handoffNotice, 'failed');
+  assert.equal(f.view().conversationId, ORIGINAL);
+});
+
+test('A4（4 回目）: 結果ファイルを読めない（生存確認が例外）だけでは、候補の CLI を固定したまま外さない', async () => {
+  let unreadable = false;
+  const f = await switching({ overrides: { alive: async () => { if (unreadable) throw new Error('result file unreadable'); return true; } } });
+  assert.equal(f.runtime.handoff.isHolding('1'), true);
+  unreadable = true;
+  await tick(f.runtime);
+  assert.equal(f.view().status, 'error', '表示は異常になる');
+  assert.equal(f.runtime.handoff.isHolding('1'), true, '候補が終わったと確かめるまで、入力先は固定する');
+  assert.equal(f.runtime.handoff.reserveSend('1').ok, false, 'スマートフォンの送信も通さない');
+  assert.equal(f.view().handoff.phase, 'switching', '画面の欄も同じ判定');
+  unreadable = false;
+  await tick(f.runtime);
+  assert.equal(f.view().status, 'running');
+  assert.equal(f.runtime.handoff.isHolding('1'), true, '確定するまで固定を続ける');
+});
+
+test('A4（4 回目）: 所有権を復元できない間は、照合できた起動票のトークンで候補を見分ける（候補なら固定し、別の世代なら固定しない）', async () => {
+  for (const [matched, expected] of [[CANDIDATE_TOKEN, true], ['99999999-9999-4999-8999-999999999999', false], [undefined, true]]) {
+    const f = fixture({ stored: switchingRecord(), overrides: { restore: async () => { throw Object.assign(new Error('result unreadable'), { reason: 'restore-failed', matchedToken: matched }); } } });
+    f.state.percent = 10;
+    await f.runtime.reconcile({ agents: [agent()], error: '' });
+    assert.equal(f.view().ownershipPending, true);
+    assert.equal(f.runtime.handoff.isHolding('1'), expected, `照合できたトークン ${matched}`);
+    assert.equal(f.runtime.handoff.reserveSend('1')?.ok === true, !expected);
+    assert.equal(f.view().handoff?.phase === 'switching', expected, '欄の判定も同じ');
+  }
+});
+
+test('A4（4 回目）: 定義の削除でも、候補の終了を確かめるまで入力先の判定の対象に残す', async () => {
+  const gate = deferred();
+  let gated = false;
+  const f = await switching({ overrides: { stop: async () => { if (gated) await gate.promise; } } });
+  gated = true;
+  const deleting = f.runtime.reconcile({ agents: [], error: '' });
+  await settleLoop();
+  assert.equal(f.runtime.handoff.isHolding('1'), true, '終了を待つ間は固定');
+  assert.equal(f.runtime.handoff.reserveSend('1')?.ok, false);
+  assert.equal(f.runtime.handoff.holdInput('1', 'x'), 'dock');
+  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['x'], '預かった文字を取り出せる');
+  gate.release();
+  await deleting;
+  assert.equal(f.runtime.handoff.isHolding('1'), false, '終了したら対象から外れる');
+});
+
+test('A4（4 回目）: 起動の失敗が続いて止まったペインでも、固定の根拠の CLI が終了したと確かめるまで固定し、確かめたら外す', async () => {
+  const f = await switching();
+  f.state.seen = false;
+  f.state.live = false; // 候補が終了した
+  f.state.failAll = true; // 元の会話を開き直せない
+  await tick(f.runtime);
+  f.state.live = true; // 終了を確かめられない状態へ（起動し直しの試みは、生存確認を通らない）
+  for (let i = 0; i < 8; i += 1) await tick(f.runtime);
+  assert.equal(f.view().status, 'error', '起動の失敗が続いて異常になった');
+  assert.equal(f.records.get('one').handoff?.rollback, true);
+  f.state.live = true; // 終了を確かめられない（生きている）
+  await tick(f.runtime);
+  assert.equal(f.runtime.handoff.isHolding('1'), true, '終了を確かめるまで固定');
+  assert.equal(f.view().handoff.phase, 'switching');
+  f.state.live = false;
+  await tick(f.runtime);
+  assert.equal(f.runtime.handoff.isHolding('1'), false, '終了を確かめたら外す');
+  assert.equal(f.records.get('one').handoff, undefined);
+  assert.equal(f.view().handoffNotice, 'failed');
+});
+
+test('A5（4 回目）: 所有権の復元が済んでいない間の「今すぐやり直す」は unconfirmed を返し、確認待ちを外さない', async () => {
+  const stored = { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '1', conversationId: ORIGINAL, failures: 0, error: '', definitionHash: '',
+    ownerToken: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', handoffRequestPending: { requestId: REQUEST, token: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', at: 1 } };
+  const f = fixture({ stored, overrides: { restore: async () => { throw Object.assign(new Error('unreadable'), { reason: 'restore-failed', matchedToken: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }); } } });
+  f.state.percent = 10;
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  const result = await f.runtime.handoff.retryNow('one');
+  assert.deepEqual(result, { ok: false, reason: 'unconfirmed' });
+  assert.ok(f.records.get('one').handoffRequestPending, '確認待ちを外さない');
+  // 別の世代と確かめられたとき（復元済み・トークンが違う）は外す。
+  const g = fixture({ stored, overrides: { restore: restoreAs('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', ORIGINAL) } });
+  g.state.percent = 10;
+  await g.runtime.reconcile({ agents: [agent()], error: '' });
+  await tick(g.runtime);
+  assert.equal(g.records.get('one').handoffRequestPending, undefined, '別の世代の CLI なら、入力欄は新しくなっている');
+  const unknown = await f.runtime.handoff.retryNow('nobody');
+  assert.deepEqual(unknown, { ok: false, reason: 'unavailable' });
+});
+
+test('A17（4 回目）: 復元した CLI の状態を取れない周期は、所有トークンと世代を照合し直し、状態の復元をやり直してから画面を取る', async () => {
+  let restores = 0;
+  let lifecycle = false;
+  const f = fixture({ stored: switchingRecord(), overrides: {
+    restore: async () => { restores += 1; lifecycle = restores >= 2; return { token: CANDIDATE_TOKEN, termId: '1', engine: 'claude', conversationId: ORIGINAL, definitionHash: definitionHash(agent()), cwd: '/tmp' }; },
+    screen: async () => (lifecycle ? idle('claude') : null),
+  } });
+  f.state.seen = true;
+  f.state.percent = 10;
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.ok(restores >= 2, '状態を取れない周期に、同じ CLI の状態の復元をやり直した');
+  assert.equal(f.view().conversationId, CANDIDATE_ID, '期限内に確定する（巻き戻さない）');
+  assert.equal(f.calls.launches.length, 0);
+});
+
+test('A20（4 回目）: 依頼の貼り付けの前に、確認待ちを保存する。保存できなければ貼り付けない', async () => {
+  const holder = {};
+  const savedBeforePaste = [];
+  const f = await started({ deps: { requestSummary: async () => { savedBeforePaste.push(!!holder.f.records.get('one')?.handoffRequestPending); return 'delivered'; } } });
+  holder.f = f;
+  let failing = true;
+  f.options.files.save = record => { if (failing && record.handoff) throw new Error('disk full'); f.records.set(record.id, JSON.parse(JSON.stringify(record))); };
+  f.state.time += 20_000;
+  await tick(f.runtime);
+  assert.deepEqual(savedBeforePaste, [], '保存できなければ依頼を貼り付けない');
+  assert.equal(f.view().handoff, null);
+  failing = false;
+  f.state.time += 20_000;
+  await tick(f.runtime);
+  assert.deepEqual(savedBeforePaste, [true], '保存できれば次の周期で始め、貼り付けの前に確認待ちが保存されている');
+});
+
+test('A20（4 回目）: 確定・巻き戻しを保存できなければ保留を続け、次の周期でやり直す', async () => {
+  for (const [name, setup] of [['確定', f => { f.state.seen = true; }], ['巻き戻し', f => { f.state.screen = idle('claude', { status: 'waiting' }); }]]) {
+    const f = await switching();
+    let failing = true;
+    f.options.files.save = record => { if (failing) throw new Error('disk full'); f.records.set(record.id, JSON.parse(JSON.stringify(record))); };
+    setup(f);
+    const before = JSON.stringify(f.records.get('one'));
+    await tick(f.runtime);
+    assert.equal(f.runtime.handoff.isHolding('1'), true, `${name}: 保留を続ける`);
+    assert.equal(f.view().conversationId, ORIGINAL, `${name}: 進めない`);
+    assert.equal(JSON.stringify(f.records.get('one')), before, `${name}: 保存した記録は変わらない`);
+    failing = false;
+    await tick(f.runtime);
+    await tick(f.runtime);
+    await tick(f.runtime);
+    assert.equal(f.runtime.handoff.isHolding('1'), false, `${name}: 保存できたら、次の周期で進む`);
+  }
+});
+
+test('A20（4 回目）: 編集・削除の取りやめも、保存できるまで実行中の値と入力先を変えず、次の周期でやり直す', async () => {
+  const f = await switching();
+  let failing = true;
+  f.options.files.save = record => { if (failing) throw new Error('disk full'); f.records.set(record.id, JSON.parse(JSON.stringify(record))); };
+  await f.runtime.reconcile({ agents: [{ ...agent(), role: '編集後' }], error: '' });
+  assert.equal(f.runtime.handoff.isHolding('1'), true);
+  assert.ok(f.records.get('one').handoff.candidateToken, '保存した記録はそのまま');
+  f.state.seen = true;
+  await tick(f.runtime);
+  assert.equal(f.view().conversationId, ORIGINAL, '編集を受けたあとは、保存できるまでも、候補を確定しない');
+  failing = false;
+  await tick(f.runtime);
+  assert.equal(f.records.get('one').handoff, undefined, '保存できたら取りやめる');
+  assert.equal(f.calls.launches.at(-1).conversationId, ORIGINAL, '元の会話で起動し直す');
+  assert.equal(f.view().conversationId, ORIGINAL);
+});
+
+test('A20（4 回目）: 「今すぐやり直す」は、保存できなければ何も変えず save-failed を返す', async () => {
+  const f = await started();
+  f.state.requestSent = 'unconfirmed';
+  await tick(f.runtime);
+  let failing = true;
+  f.options.files.save = record => { if (failing) throw new Error('disk full'); f.records.set(record.id, JSON.parse(JSON.stringify(record))); };
+  assert.deepEqual(await f.runtime.handoff.retryNow('one'), { ok: false, reason: 'save-failed' });
+  assert.equal(f.view().handoffNotice, 'request-unconfirmed', '案内を残す');
+  failing = false;
+  assert.equal((await f.runtime.handoff.retryNow('one')).ok, true);
+});

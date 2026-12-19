@@ -203,6 +203,33 @@ test('新しい会話が応答しないときは元の会話へ戻り、預け�
   } finally { if (running) await closeApp(running); }
 });
 
+// @title 常駐エージェントの会話の引き継ぎ（「今すぐやり直す」が始められないときの理由）
+// @check 失敗の帯の「今すぐやり直す」を、本物の IPC を通して押し、始められなかった（記録を保存できない）とき、帯に理由の文が出て、案内と操作が残る。保存できるようにして押し直すと始まり、理由の文が消える。
+test('「今すぐやり直す」が始められないときは、帯に理由の文が出る', async () => {
+  let running;
+  const directory = () => path.join(running.tmpHome, '.vk-terminals', 'resident-agents');
+  try {
+    running = await start({ HANDOFF_FIRST_EXIT_MS: '10000' });
+    const { win, tmpHome } = running;
+    await makeLong(running);
+    await expect.poll(() => launches(tmpHome).length, { timeout: 90000 }).toBe(3);
+    await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 30000 }).toBe('failed');
+    await win.locator('.resident-card-main').click();
+    const retry = win.getByRole('button', { name: '今すぐやり直す' });
+    await expect(retry).toBeVisible();
+    // 記録の置き場を書き込めなくして、始められない状態を作る（アプリ側の処理は本物のまま）。
+    fs.chmodSync(directory(), 0o500);
+    await retry.click();
+    const note = win.locator('.resident-handoff-retry-note');
+    await expect(note).toBeVisible();
+    await expect(note).toContainText('今は始められません。少し待ってから、もう一度「今すぐやり直す」を押してください。');
+    await expect(retry).toBeVisible();
+    fs.chmodSync(directory(), 0o700);
+    await retry.click();
+    await expect(note).toBeHidden();
+  } finally { try { if (running) fs.chmodSync(directory(), 0o700); } catch { /* 無い */ } if (running) await closeApp(running); }
+});
+
 // アプリの終了をまたぐ段階 2/2 の復旧。保持役（tmux）にペインを残したまま終了し、同じホームで起動し直す。
 async function withRestart(env, body) {
   const { execFileSync } = require('node:child_process');

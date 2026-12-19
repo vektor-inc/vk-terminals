@@ -1783,3 +1783,65 @@ test('A77: 同じエンジンのままの起動待ちに届いた会話 ID は�
   assert.equal(f.launches.length, 1);
   assert.equal(f.launches[0].conversationId, OTHER_UUID);
 });
+
+// A153: 停止に失敗して CLI が残っているときの「再開」は、動いている CLI を確認なしで終了しない。次の生存確認で決める。
+async function stopFailedFixture() {
+  let failStop = true;
+  const f = fixture({ stop: async request => { if (failStop) throw new Error('cannot stop'); f.stops.push(request); } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(f.launches.length, 1);
+  await assert.rejects(f.runtime.stop('one'), /cannot stop/);
+  await f.runtime.tick(); // 周期のやり直しも失敗し、停止の失敗（stop-failed）の異常として状態に出る
+  const failed = f.runtime.states()[0];
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.reason, 'stop-failed');
+  assert.equal(failed.stopped, true);
+  assert.ok(failed.termId);
+  return { f, allowStop: () => { failStop = false; } };
+}
+
+test('A153: 停止に失敗したあとの「再開」は、CLI が生きていれば終了も起動もせず、起動中から実行中へ戻る', async () => {
+  const { f } = await stopFailedFixture();
+  const stopsBefore = f.stops.length;
+  f.notifications.length = 0;
+  f.setLive(true);
+  await f.runtime.resume('one');
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.stops.length, stopsBefore);
+  const resumed = f.runtime.states()[0];
+  assert.equal(resumed.status, 'starting'); // 生存確認までは起動中。印も理由も残さない
+  assert.equal(resumed.stopped, false);
+  assert.equal(resumed.reason, '');
+  assert.equal(resumed.liveConfirmed, false);
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.stops.length, stopsBefore);
+  const running = f.runtime.states()[0];
+  assert.equal(running.status, 'running');
+  assert.equal(running.liveConfirmed, true);
+  assert.equal(running.termId, resumed.termId);
+  await f.runtime.tick();
+  // カードの表示は、起動中（未確認）→ 実行中（確認済み）を1回ずつだけ通る。読み上げの条件（実行中かつ確認済み）が満たされるのは1回。
+  const seen = f.notifications.map(state => `${state.status}:${state.liveConfirmed}`);
+  assert.deepEqual(seen.filter((value, index) => value !== seen[index - 1]), ['starting:false', 'running:true']);
+  assert.equal(f.notifications.filter(state => state.status === 'running' && state.liveConfirmed === true).length, 1);
+});
+
+test('A153: 停止に失敗したあとの「再開」で CLI が終了していれば、今までどおり生存確認の失敗から起動し直す', async () => {
+  const { f, allowStop } = await stopFailedFixture();
+  allowStop();
+  f.setLive(false);
+  await f.runtime.resume('one');
+  assert.equal(f.launches.length, 1); // まだ起動し直さない（生存確認で決める）
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.runtime.states()[0].status, 'running');
+});
+
+test('A153: 停止が完了したあとの「再開」は、今までどおり起動し直す', async () => {
+  const done = fixture();
+  await done.runtime.reconcile({ agents: [agent()], error: '' });
+  await done.runtime.stop('one');
+  await done.runtime.resume('one');
+  assert.equal(done.launches.length, 2);
+});

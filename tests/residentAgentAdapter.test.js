@@ -328,3 +328,73 @@ for (const [label, setup, expectKept] of [
     assert.equal(exists, expectKept);
   });
 }
+
+// A152: Codex の会話を /new・/resume で切り替えた直後に停止しても、停止のあとの「再開」は最新の会話の続きから始まる。
+const NEW_CONVERSATION = '33333333-3333-4333-8333-333333333333';
+function codexStopFixture(t, { engine = 'codex', resultConversation = OTHER, ...options } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-stop-conversation-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const files = createResidentFiles(directory); files.writeInstructions('one', '');
+  const panes = new Map([['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN, setResidentToken() {} }]]);
+  const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
+  atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine, definitionHash: 'h', conversationId: OTHER, cwd: directory }));
+  const writeResult = (extra = {}) => atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 4321, lstart: 'Fri Dec 18 10:00:00 2026', conversationId: resultConversation, ...extra }));
+  writeResult();
+  const order = [];
+  const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [...panes], getPty: id => panes.get(id),
+    restoreLifecycle: async () => {}, send() {}, listProcesses: async () => new Map(),
+    stopPane: async id => { order.push('stop'); panes.delete(id); },
+    ...options });
+  return { directory, files, adapter, order, file, writeResult };
+}
+const codexAgent = { id: 'one', name: 'One', role: '', persona: '', knowledge: [], engine: 'codex', model: '' };
+
+test('A152: 停止の前にランナーの子プロセスから最新の会話 ID を取り直し、停止のあとの記録の保存まで残る', async t => {
+  const lookups = [];
+  const f = codexStopFixture(t, { findConversation: pid => { lookups.push(pid); f.order.push('find'); return NEW_CONVERSATION; } });
+  const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+  f.adapter.setRuntime(runtime);
+  await runtime.reconcile({ agents: [codexAgent], error: '' });
+  assert.equal(runtime.states()[0].conversationId, OTHER);
+  await runtime.stop('one');
+  assert.deepEqual(lookups, [4321]);
+  assert.deepEqual(f.order, ['find', 'stop']); // 終了の前に取り直す
+  assert.equal(f.files.read('one').conversationId, NEW_CONVERSATION); // 停止のあとに保存された記録
+  assert.equal(f.files.read('one').stopped, true);
+  assert.equal(f.files.read('one').termId ?? null, null);
+  assert.equal(runtime.states()[0].conversationId, NEW_CONVERSATION);
+});
+
+for (const [label, options, expected] of [
+  ['取り直しが例外で失敗しても、停止は成功し、今の記録のまま', { findConversation: () => { throw new Error('lsof failed'); }, resultConversation: null }, OTHER],
+  ['取り直しが終わらなくても、時間の上限で停止を続け、今の記録のまま', { findConversation: () => new Promise(() => {}), conversationLookupMs: 30, resultConversation: null }, OTHER],
+  ['求められなければ、結果ファイルの会話 ID を使う', { findConversation: () => null, resultConversation: NEW_CONVERSATION }, NEW_CONVERSATION],
+  ['求められず結果ファイルにも無ければ、今の記録のまま停止する', { findConversation: () => null, resultConversation: null }, OTHER],
+  ['Claude は取り直さない（会話 ID は通知で届く）', { engine: 'claude', findConversation: () => { throw new Error('must not be called'); }, resultConversation: null }, OTHER],
+]) {
+  test(`A152: ${label}`, async t => {
+    const f = codexStopFixture(t, options);
+    const remembered = [];
+    f.adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args); return true; } });
+    const restored = await f.adapter.restore({ id: 'one' });
+    assert.equal(restored.conversationId, options.resultConversation ?? OTHER);
+    const warn = console.warn; console.warn = () => {};
+    try { await f.adapter.stop({ termId: '9', token: TOKEN, engine: options.engine || 'codex' }); } finally { console.warn = warn; }
+    assert.deepEqual(f.order, ['stop']);
+    assert.equal(f.adapter.owns('9'), false);
+    const last = remembered.at(-1);
+    if (expected === NEW_CONVERSATION) assert.deepEqual(last, ['one', TOKEN, NEW_CONVERSATION]);
+    else assert.equal(remembered.filter(args => args[2] !== OTHER).length, 0);
+  });
+}
+
+test('A152: 取り直しを待つ間に所有が外れたら、会話 ID を反映しない（停止は続く）', async t => {
+  let adapter;
+  const f = codexStopFixture(t, { findConversation: () => { adapter.forget('one'); return NEW_CONVERSATION; } });
+  adapter = f.adapter;
+  const remembered = [];
+  adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args); return true; } });
+  await adapter.restore({ id: 'one' });
+  await adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }).catch(() => {});
+  assert.deepEqual(remembered, []);
+});

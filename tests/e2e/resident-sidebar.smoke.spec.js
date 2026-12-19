@@ -597,6 +597,35 @@ test('停止の失敗の異常（stop-failed）は、止まったとは読み上
   } finally { await closeApp(running); }
 });
 
+// @title 停止の失敗のあとの「再開」で CLI をそのまま使うときも、起動中から動き出すまで読み上げず、動き出したら一度だけ「再開しました」
+// @check 停止の失敗（stop-failed）の異常で「再開」を押すと、応答の起動中（ペインは残る・未確認）のあいだは読み上げず、生存を確かめた通知で一度だけ「再開しました」と読み上げ、バッジは起動中から待機中へ変わる。
+test('停止の失敗のあとの「再開」は、ペインが残ったままの起動中から動き出したら、一度だけ「再開しました」と読み上げる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const text = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
+    await failStop(win);
+    await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: text });
+    await expect(fakeToggle(win)).toHaveText('再開');
+    await fakeToggle(win).click();
+    // 応答: CLI を終了せず、停止の印と理由を外して起動中へ戻す（ペインは残る・生存は未確認）。
+    await win.evaluate(() => window.__fake.calls.resolve['resident-agents:resume']([{ id: 'f1', status: 'starting', stopped: false, termId: 't9', reason: '', liveConfirmed: false }]));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('起動中');
+    await win.evaluate(() => window.__fake.mount.announce('MARK-A'));
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-A'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.sentences().filter(sentence => sentence.includes('再開しました')))).toEqual([]);
+    // 次の生存確認で CLI が生きていた（実行中・確認済み）。
+    await apply(win, { status: 'running', stopped: false, termId: 't9', reason: '', liveConfirmed: true });
+    await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('待機中');
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().filter(sentence => sentence === 'Fakeを再開しました').length)).toBe(1);
+    await apply(win, { status: 'running', stopped: false, termId: 't9', reason: '', liveConfirmed: true });
+    await win.evaluate(() => window.__fake.mount.announce('MARK-B'));
+    await expect.poll(() => win.evaluate(() => window.__fake.sentences().includes('MARK-B'))).toBe(true);
+    expect(await win.evaluate(() => window.__fake.sentences().filter(sentence => sentence === 'Fakeを再開しました').length)).toBe(1);
+  } finally { await closeApp(running); }
+});
+
 // @title 実行記録が壊れた常駐のカードは、再開を押せず、編集は押せる
 // @check 理由が record-corrupt のカードは、異常と理由を出したまま「再開」が aria-disabled で、押しても再開の要求も確認も出ない。編集は押せる。
 test('実行記録が壊れた常駐のカードは、異常と理由を出したまま再開を押せず、要求も出ない。編集は押せる', async () => {
@@ -1910,12 +1939,16 @@ test('アプリの終了中に定義だけが消えた起動では、ペイン�
 
 // @title ランタイムが動かない起動での常駐定義の削除
 // @check --plain の起動で定義を削除すると、そのペインは終了せず、画面の常駐の印が外れて通常のペインとして並び、閉じられる。
-// @check 常駐を動かしたままアプリを終了して --plain で起動し直すと、元の CLI のプロセスは生きたままで、サイドバーには「起動や停止はできません…前回から動いているものは、そのまま動き続けます」と出る。
+// @check 常駐を動かしたままアプリを終了して --plain で起動し直すと、元の CLI のプロセスは生きたままで、ペインはグリッドにも格納一覧にも無く、サイドバーには「起動や停止はできません…前回から動いているものは、この画面には出ませんが、そのまま動き続けます」と出る。
 test('--plain の起動で定義を削除すると、定義のペインが通常の並びに出て、閉じられる', async () => {
   await relaunchWithDefinitionRemoved({ prefix: 'resident-sidebar-plain-', extraArgs: ['--plain'], assertions: async ({ win, tmpHome }) => {
     await expect.poll(() => win.evaluate(() => Object.values(terminals).filter(t => t.resident).length), { timeout: 30000 }).toBe(1);
     expect(() => process.kill(readLaunches(tmpHome)[0].pid, 0)).not.toThrow(); // 元の CLI は生きている
-    await expect(win.locator('#sidebar .resident-agents-note')).toHaveText('この起動では、常駐エージェントの起動や停止はできません（--no-claude / --plain で起動中）。前回から動いているものは、そのまま動き続けます。');
+    // 前回のペインは、グリッドにも格納一覧にも並ばず、画面外の置き場（#resident-dock）で動き続ける。
+    await expect(win.locator('.pane')).toHaveCount(1);
+    await expect(win.locator('.stash-item')).toHaveCount(0);
+    await expect(win.locator('#resident-dock .xterm', { hasText: 'FAKE-RESIDENT' })).toHaveCount(1);
+    await expect(win.locator('#sidebar .resident-agents-note')).toHaveText('この起動では、常駐エージェントの起動や停止はできません（--no-claude / --plain で起動中）。前回から動いているものは、この画面には出ませんが、そのまま動き続けます。');
     expect((await ipc(win, 'remove', 'a1')).ok).toBe(true);
     await expect(win.locator('.pane')).toHaveCount(2, { timeout: 20000 });
     const target = win.locator('.pane').filter({ has: win.locator('.xterm', { hasText: 'FAKE-RESIDENT' }) });
@@ -4064,8 +4097,12 @@ const holdRecoveredPaneNotice = (win, oldTermId, agentId) => win.evaluate(({ old
   window.__holdingRecovery = true;
   window.__holdingAgentId = agentId;
   residentHandoff.take = args => {
-    if (window.__holdingRecovery && String(args?.id) === String(agentId) && args?.next?.termId != null && String(args.next.termId) !== String(oldTermId)) window.__heldRecovery = { id: args.id, next: args.next };
-    return window.__holdingRecovery && window.__heldRecovery ? null : original({ ...args, now: frozenNow });
+    // 今回の呼び出しが保留の条件（保留中・対象の常駐・新しい termId）を満たすときだけ控えて null を返す。それ以外は、時刻を固定したまま元の take へ渡す。
+    if (window.__holdingRecovery && String(args?.id) === String(agentId) && args?.next?.termId != null && String(args.next.termId) !== String(oldTermId)) {
+      window.__heldRecovery = { id: args.id, next: args.next };
+      return null;
+    }
+    return original({ ...args, now: frozenNow });
   };
   window.__releaseTake = () => { residentHandoff.take = original; };
 }, { oldTermId, agentId });

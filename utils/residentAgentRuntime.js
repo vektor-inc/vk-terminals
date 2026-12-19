@@ -83,7 +83,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   // keepStopFailure: 定義の保存（内容を変えた保存・同じ内容での保存）による呼び出し。停止を求められていて、ペインが残り、前回の終了に失敗している
   // （理由が stop-failed）あいだは、停止のやり直しが続いているため状態と理由を保つ（保存で「停止中」に戻さず、次の失敗で同じ案内を繰り返さない）。
   // 「再開」（setStopped(false)）・停止の完了（release の成功）・定義の削除では、この保持を使わず、今までどおり解除される。
-  function retry(entry, { keepStopFailure = false } = {}) {
+  // resumeAfterStopFailure は、理由が stop-failed でペインが残っているときの「再開」だけで、起動し直す印を立てず（もともと立っていれば保つ）、次の生存確認に任せる。
+  // resumeAfterStopFailure: 停止の失敗（stop-failed）のあとの「再開」。ペインが残っていて旧 CLI が生きているかもしれないため、起動し直す印を立てず、次の生存確認で決める。
+  function retry(entry, { keepStopFailure = false, resumeAfterStopFailure = false } = {}) {
+    if (resumeAfterStopFailure) {
+      transition(entry, { status: 'starting', reason: '', failures: 0, needsRestart: entry.needsRestart });
+      return;
+    }
     const needsRestart = entry.needsRestart || entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
     if (keepStopFailure && entry.record.stopped && entry.record.termId && entry.record.reason === 'stop-failed') {
       transition(entry, { status: entry.record.status, reason: 'stop-failed', failures: 0, needsRestart });
@@ -443,7 +449,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     // 複製した候補に適用し、保存に成功してから entry へ反映する。保存に失敗したら、記録・改訂番号・遷移用の値を何も変えない
     // （失敗を返した要求が、あとの周期の確認で実行されない）。
     const candidate = { record: { ...entry.record }, needsRestart: entry.needsRestart, liveConfirmed: entry.liveConfirmed };
-    if (!stopped) retry(candidate);
+    // 停止の失敗のあとの「再開」: 所有しているペインが残っていて、起動し直す印がもともと無いときだけ、CLI をそのまま使えるかを次の生存確認に任せる。
+    const resumeAfterStopFailure = !stopped && entry.record.stopped && entry.record.reason === 'stop-failed' && !!entry.record.termId && !!entry.token && !entry.needsRestart;
+    if (!stopped) retry(candidate, { resumeAfterStopFailure });
     candidate.record.stopped = stopped;
     if (!entry.corrupt) {
       try { files.save(candidate.record); } catch (error) {

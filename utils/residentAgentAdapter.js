@@ -81,8 +81,24 @@ function removeQuietly(...files) {
   }
 }
 
+// 停止の前の会話 ID の取り直しに使う既定の探し方。ランナーの周期の確認と同じ照合（ownedCodexConversation）を、1回だけ短い時間の上限で行う。
+// 同期の呼び出し（ps・lsof）が本体を止める時間を抑えるため、外部コマンドの待ちを1秒に制限する。
+function ownedCodexConversationQuickly(pid) {
+  const { execFileSync } = require('node:child_process');
+  const { ownedCodexConversation } = require('./residentAgentRunner');
+  return ownedCodexConversation(pid, (command, args, options) => execFileSync(command, args, { ...options, timeout: 1000 }));
+}
+// 取り直しの上限の時間。上限までに終わらなければ null（取り直せなかった）を返す。例外も null にする。
+function withinLimit(operation, ms) {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve(null), ms);
+    timer.unref?.();
+    Promise.resolve().then(operation).then(value => { clearTimeout(timer); resolve(value); }, () => { clearTimeout(timer); resolve(null); });
+  });
+}
+
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, listProcesses = listProcessTable, settleCreatedPane = () => {} }) {
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, listProcesses = listProcessTable, settleCreatedPane = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
@@ -207,9 +223,29 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (!adopted && !(paneId && owners.get(paneId)?.token === token)) removeQuietly(file, file + '.result', file + '.log');
     }
   }
+  // Codex の会話 ID は、ランナーが10秒おきに、ランタイムへは2秒おきに反映される。/new・/resume で切り替えた直後に停止すると、前の会話の ID のまま起動票と結果ファイルを消し、
+  // 「再開」で前の会話が開くため、ペインを終了する前に、そのペインの最新の会話 ID を1回取り直して記録へ反映する（Claude の会話 ID は通知で届くため対象外）。
+  // ランナーの子プロセスから求め、求められなければ結果ファイルの ID を使い、それも無ければ今の記録のまま停止を続ける。失敗・遅れで停止は止めず、失敗にもしない。
+  async function refreshCodexConversation(record, owner) {
+    if (record.engine !== 'codex' || !runtime) return;
+    try {
+      let result = null;
+      try { result = readPrivateJson(owner.file + '.result'); } catch { /* 結果ファイルが無い・読めないときは取り直せない。 */ }
+      if (result && result.token !== owner.token) result = null;
+      let id = null;
+      if (result && !result.exited && Number.isInteger(result.pid)) id = await withinLimit(() => findConversation(result.pid), conversationLookupMs);
+      if (!isValidConversationId(id)) id = result?.conversationId;
+      if (!isValidConversationId(id)) return;
+      if (owners.get(record.termId) !== owner) return; // 待つ間に所有が外れた・変わった。
+      runtime.rememberConversation(owner.id, owner.token, id); // 定義が無くなっている・持ち主が変わっていれば、ランタイムが反映しない。
+    } catch (error) {
+      console.warn('Resident conversation refresh:', error.message);
+    }
+  }
   async function stop(record) {
     const owner = owners.get(record.termId);
     if (!owner || owner.token !== record.token) throw residentError('ownership-mismatch', 'Resident ownership mismatch');
+    await refreshCodexConversation(record, owner);
     await stopPane(record.termId);
     owners.delete(record.termId);
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。

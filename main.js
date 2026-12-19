@@ -329,7 +329,7 @@ function stagePaneBackgroundWork(id, generation, engine, options, shellExecutabl
       prepared = prepareBackgroundWorkSettings(DATA_DIR, {
         termId: id, epoch, token: API_TOKEN,
         url: `http://${host}:${API_PORT}/api/background-work`,
-      }, options.claudeSettingsPath, { homeDir: os.homedir(), pathEnv: APP_ORIGINAL_PATH, ...resolveEmbeddedHookRuntimeOptions() });
+      }, options.claudeSettingsPath, { homeDir: os.homedir(), pathEnv: APP_ORIGINAL_PATH, ...resolveEmbeddedHookRuntimeOptions(), residentStatusline: options.residentStatusline === true });
     } catch (_) {
       console.warn(`${LOG_PREFIX} Background work hooks unavailable; monitoring commands only`);
     }
@@ -3865,7 +3865,7 @@ function startResidents() {
       let launched = false;
       let guarded = false; // 終了の直前の確認で止めた理由: false=改訂が変わった（取り消し）、'deferred'=画面が変わっただけ（入力枠が空いたら起動し直す）
       try {
-        staged = stagePaneBackgroundWork(termId, agentGenerations.get(termId) + 1, engine, {}, ptyShellExecutables.get(termId));
+        staged = stagePaneBackgroundWork(termId, agentGenerations.get(termId) + 1, engine, { residentStatusline: true }, ptyShellExecutables.get(termId));
         configure(staged.options); // 起動票の候補を書くだけ。持ち主の切り替えは、旧 CLI の終了のあと（afterStop）。
         const result = await restartAgentInTerminal(p, { termId, engine }, { residentCommand: command },
           createPaneAgentLaunch(termId, p, {

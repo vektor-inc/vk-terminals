@@ -10,6 +10,7 @@ const { classifyShell, quoteShellPath } = require('./shellQuoting');
 const { locateClaudeConversation, findCodexRollout } = require('./resumeConversation');
 const { isValidConversationId } = require('../renderer/claudeModel');
 const os = require('node:os');
+const { createHandoffReaders } = require('./residentHandoffReaders');
 
 function launchFile(directory, id, token) {
   if (!isValidConversationId(token)) throw new Error('Invalid resident owner token');
@@ -75,6 +76,12 @@ function handOffPanes(getPty, termIds, onEach = () => {}) {
   }
   return running;
 }
+// 起動票へ書く・起動票から読む statusline のファイルの場所。アプリのデータフォルダの下の context.json だけを認める。
+function safeContextFile(dataDirectory, value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value) || /[\x00-\x1f\x7f]/.test(value) || path.basename(value) !== 'context.json') return null;
+  const root = path.resolve(dataDirectory) + path.sep;
+  return path.resolve(value).startsWith(root) ? path.resolve(value) : null;
+}
 function removeQuietly(...files) {
   for (const file of files) {
     try { fs.rmSync(file, { force: true }); } catch (error) { console.warn('Resident file could not be removed:', error.message); }
@@ -118,7 +125,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     record = { ...record, termId: candidate.id, ownerToken: candidate.token };
     const { file, config } = candidate;
     if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
-    owners.set(record.termId, { token: record.ownerToken, file, id: record.id });
+    owners.set(record.termId, { token: record.ownerToken, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile) });
     try {
       const result = readPrivateJson(file + '.result');
       if (result.token === record.ownerToken && !result.exited) await restoreLifecycle(record.termId, result.pid);
@@ -133,7 +140,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     return { token: record.ownerToken, termId: record.termId, engine: config.engine, definitionHash: config.definitionHash,
       conversationId: config.engine === 'claude' ? config.conversationId || record.conversationId || conversationId : conversationId, cwd: config.cwd || getPty(record.termId)?.cwd };
   }
-  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart }) {
+  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null }) {
     const existingCwd = getPty(existingTermId)?.cwd;
     let cwd = existingCwd || (conversationId && recordedCwd) || getStartupDir();
     try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
@@ -154,11 +161,11 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const instructionsFile = files.writeInstructions(agent.id, buildResidentInstructions(agent, agents));
     const file = launchFile(dataDirectory, agent.id, token);
     const sessionId = agent.engine === 'claude' && !conversationId ? randomUUID() : null;
-    const config = { cwd, id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, definitionChanged, definitionHash: require('./residentAgentRuntime').definitionHash(agent) };
+    const config = { cwd, id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, handoffFile: typeof handoffFile === 'string' && handoffFile ? handoffFile : undefined, definitionChanged, definitionHash: require('./residentAgentRuntime').definitionHash(agent) };
     atomicWrite(file, JSON.stringify(config));
     // 候補の起動票（上で書いた file）は、採用した場合と、後続の片付けが参照している場合（持ち主が候補のトークンのまま残った場合）を除いて消す。
     // 改訂の変更・候補を書いた直後の取り消し・ペインの作成の失敗・起動の失敗のどれでも、ここを通る。
-    let adopted = false; let paneId = '';
+    let adopted = false; let paneId = ''; let contextFile = null;
     const attempt = async () => {
       if (!isCurrent()) return null;
       const pane = existingTermId && owners.has(existingTermId) && getPty(existingTermId)
@@ -170,7 +177,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (pane?.error || !/^\d+$/.test(termId)) throw new Error(pane?.error || 'Resident pane creation failed');
         previousOwner = owners.get(termId);
         if (!previousOwner) {
-          owners.set(termId, { token, file, id: agent.id });
+          owners.set(termId, { token, file, id: agent.id, contextFile: null });
         }
       } finally { settleCreatedPane(termId); } // 作成の途中の保護の印は、所有者になったとき・作成に失敗したときに外す。
       let cliStopped = false; // 既存の AI を終了したか。終了のあとに起動へ至らなかった失敗には、residentCliStopped の印を付ける。
@@ -186,12 +193,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         // 起動し直しの順序: (1) 起動票の候補を書く（持ち主には触れない） (2) 旧 CLI へ最初の終了シグナルを送る直前に、本体が改訂・画面を確かめる
         // (3) 旧 CLI の終了のあと、起動コマンドを書く前に、持ち主を新しい起動票へ切り替える（afterStop） (4) 起動に成功しなければ、持ち主をすべて元へ戻す（下の catch）。
         const restarted = await restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {
-          atomicWrite(file, JSON.stringify({ ...config, backgroundWorkSettingsPath: options.backgroundWorkSettingsPath }));
+          contextFile = safeContextFile(dataDirectory, options.residentContextFile);
+          atomicWrite(file, JSON.stringify({ ...config, backgroundWorkSettingsPath: options.backgroundWorkSettingsPath, contextFile: contextFile || undefined }));
+          const candidateOwner = owners.get(termId);
+          if (candidateOwner && candidateOwner.token === token) candidateOwner.contextFile = contextFile;
         }, canRestart, () => {
           cliStopped = true;
           switched = true;
           if (p?.isTmuxPane) p.setResidentToken(token);
-          owners.set(termId, { token, file, id: agent.id });
+          owners.set(termId, { token, file, id: agent.id, contextFile });
           onPane(termId);
         });
         if (restarted === 'deferred') return { cancelled: true };
@@ -317,7 +327,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       throw error;
     }
   }
+  // 引き継ぎ（#731）の読み取り。所有を照合したペインの statusline のファイルと、会話の記録だけを読む。
+  const readers = createHandoffReaders();
+  const ownedContextFile = record => { const owner = owners.get(record.termId); return owner && owner.token === (record.token || record.ownerToken) ? owner.contextFile || null : null; };
   return { launch, stop, stopForShutdown, restore, alive, forget, handOff,
+    handoffReaders: {
+      measure: async record => readers.measure(record, ownedContextFile(record)),
+      readSummary: async ({ record, requestId }) => readers.readSummary(record, requestId),
+      firstResponseSeen: async ({ record }) => readers.firstResponseSeen(record),
+    },
     async retainErrorPane(record, onPane = () => {}) {
       const pane = await createPane(record.cwd || getStartupDir());
       const termId = String(pane?.termId || '');

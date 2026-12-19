@@ -6,6 +6,7 @@ const { residentMessage } = require('./residentAgentErrors');
 const { spawn, execFileSync } = require('node:child_process');
 const { atomicWrite, buildResidentArguments, readPrivateJson } = require('./residentAgentFiles');
 const { isValidConversationId, isValidModelForEngine } = require('../renderer/claudeModel');
+const { firstMessageText } = require('./residentHandoffPolicy');
 
 /** 設定を読む代わりに、CLI が解決した既定モデルを空の一時会話から問い合わせる。 */
 function resolveCodexDefault(cwd) {
@@ -176,6 +177,11 @@ async function run(file) {
     const args = buildResidentArguments({ ...config, supportsSnapshot, defaultModel });
     if (config.engine === 'codex') args.push('--no-daemon');
     if (config.engine === 'claude' && config.backgroundWorkSettingsPath) args.push('--settings', config.backgroundWorkSettingsPath);
+    // 引き継いだ新しい会話の最初の発言は固定文。要点の中身は渡さず、アプリが作ったファイルのパスだけを渡す（CLI の引数配列で渡し、シェルを通さない）。
+    if (config.handoffFile !== undefined && config.handoffFile !== null) {
+      if (typeof config.handoffFile !== 'string' || !require('node:path').isAbsolute(config.handoffFile) || /[\x00-\x1f\x7f]/.test(config.handoffFile) || !config.handoffFile.endsWith('.handoff')) throw new Error('invalid handoff file');
+      args.push(firstMessageText(config.handoffFile));
+    }
     save();
     const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE; delete env.TMUX; delete env.TMUX_PANE;
     const child = spawn(config.engine, args, { stdio: 'inherit', env });

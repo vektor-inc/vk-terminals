@@ -61,6 +61,29 @@ test('2行目は役割の1行抜粋・停止中と起動中の案内・異常の
   assert.deepEqual(subtitle('error', '実装', long), { kind: 'error', text: long });
 });
 
+test('A157: 「再開」の直後（起動中のままペインが動いている間）は、ペインの実際の状態で確認の文を選ぶ。ふつうの起動中・復元待ちは選ばない', () => {
+  const pane = (displayStatus, backgroundWorkRunning = false) => ({ displayStatus, backgroundWorkRunning });
+  const resumed = { status: 'starting', termId: '9', liveConfirmed: false };
+  assert.equal(confirmKey(resumed, pane('running')), 'busy');
+  assert.equal(confirmKey(resumed, pane('idle', true)), 'busy');
+  assert.equal(confirmKey(resumed, pane('waiting')), 'waiting');
+  assert.equal(confirmKey(resumed, pane('idle')), 'idle');
+  assert.equal(confirmKey({ ...resumed, restoring: true }, pane('running')), 'starting'); // 復元待ちは選ばない
+  assert.equal(confirmKey({ status: 'starting', termId: null }, pane('running')), 'starting'); // 新しいペインで起動している間は、記録に termId が無い
+  assert.equal(confirmKey(resumed, null), 'starting'); // ペインが画面に無い
+  assert.equal(statusKey(resumed, pane('running')), 'starting'); // カードの「起動中」の表示は変えない
+});
+
+test('A158: 会話 ID が記録に無いときは、「続きから」と案内しない', () => {
+  assert.deepEqual(subtitle('stopped', '実装', '', false), { kind: 'stopped', text: '「再開」で起動します' });
+  assert.deepEqual(subtitle('stopped', '実装', '', true), { kind: 'stopped', text: '「再開」で会話の続きから始めます' });
+  const none = '「和田」を停止しますか？「再開」でもう一度起動できます。';
+  assert.equal(stopConfirmation('和田', 'idle', false, false), none);
+  assert.equal(stopConfirmation('和田', 'busy', false, false), '「和田」は処理中です。停止すると、実行中の応答が中断されます。「再開」でもう一度起動できます。停止しますか？');
+  assert.equal(stopConfirmation('和田', 'waiting', true, false), '「和田」は入力待ちです。裏で作業が動いています。停止すると、待っている質問に答えられなくなります。「再開」でもう一度起動できます。停止しますか？');
+  for (const text of [none, stopConfirmation('和田', 'busy', false, false)]) assert.doesNotMatch(text, /続きから|会話は残り/);
+});
+
 test('停止の確認はいつも出し、処理中・裏作業あり・入力待ちでは影響も添える', () => {
   const plain = '「和田」を停止しますか？会話は残り、「再開」で続きから始められます。';
   for (const key of ['idle', 'starting', 'stopped', 'error']) assert.equal(stopConfirmation('和田', key, false), plain);

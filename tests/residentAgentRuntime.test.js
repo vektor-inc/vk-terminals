@@ -1838,6 +1838,39 @@ test('A153: 停止に失敗したあとの「再開」で CLI が終了してい
   assert.equal(f.runtime.states()[0].status, 'running');
 });
 
+test('A153: 停止の失敗中に同じ内容で保存しても、そのあとの「再開」は CLI が生きていれば起動も終了も増やさない', async () => {
+  const { f } = await stopFailedFixture();
+  const stopsBefore = f.stops.length;
+  await f.runtime.reconcile({ agents: [agent()], error: '' }, { retryId: 'one' }); // 同じ内容のまま保存
+  assert.equal(f.runtime.states()[0].reason, 'stop-failed'); // 停止のやり直しが続いている
+  f.setLive(true);
+  await f.runtime.resume('one');
+  assert.equal(f.runtime.states()[0].status, 'starting');
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.stops.length, stopsBefore);
+  assert.equal(f.runtime.states()[0].status, 'running');
+  assert.equal(f.runtime.states()[0].liveConfirmed, true);
+});
+
+test('A153: 停止の失敗中に内容を変えて保存し、そのあとの「再開」では、すぐに終了せず、入力枠を待って起動し直す', async () => {
+  const { f, allowStop } = await stopFailedFixture();
+  const stopsBefore = f.stops.length;
+  await f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
+  f.setLive(true);
+  await f.runtime.resume('one');
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 1); // 入力枠が空くまで、終了も起動もしない
+  assert.equal(f.stops.length, stopsBefore);
+  assert.equal(f.runtime.states()[0].status, 'running');
+  allowStop();
+  f.setScreen(idleScreen());
+  f.setTime(60 * 60 * 1000);
+  await f.runtime.tick();
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 2); // 入力枠が空いたので、今までどおり起動し直す
+});
+
 test('A153: 停止が完了したあとの「再開」は、今までどおり起動し直す', async () => {
   const done = fixture();
   await done.runtime.reconcile({ agents: [agent()], error: '' });

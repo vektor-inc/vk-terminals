@@ -225,19 +225,24 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   }
   // Codex の会話 ID は、ランナーが10秒おきに、ランタイムへは2秒おきに反映される。/new・/resume で切り替えた直後に停止すると、前の会話の ID のまま起動票と結果ファイルを消し、
   // 「再開」で前の会話が開くため、ペインを終了する前に、そのペインの最新の会話 ID を1回取り直して記録へ反映する（Claude の会話 ID は通知で届くため対象外）。
-  // ランナーの子プロセスから求め、求められなければ結果ファイルの ID を使い、それも無ければ今の記録のまま停止を続ける。失敗・遅れで停止は止めず、失敗にもしない。
+  // 会話を調べる前に、記録したプロセスと同じかを確かめる（alive と同じ照合: プロセス表と、結果ファイルの lstart）。一致したときだけ、ランナーの子プロセスから求める。
+  // 求められなければ（照合に通らない・表が取れない・時間切れを含む）、結果ファイルの ID は使わず、今の記録のまま停止を続ける（結果ファイルの ID は alive が反映する）。
+  // 失敗・遅れで停止は止めず、失敗にもしない。取り直した ID は owner.refreshed に控え、alive が古い結果ファイルの ID で戻さないようにする。
   async function refreshCodexConversation(record, owner) {
     if (record.engine !== 'codex' || !runtime) return;
     try {
       let result = null;
       try { result = readPrivateJson(owner.file + '.result'); } catch { /* 結果ファイルが無い・読めないときは取り直せない。 */ }
-      if (result && result.token !== owner.token) result = null;
-      let id = null;
-      if (result && !result.exited && Number.isInteger(result.pid)) id = await withinLimit(() => findConversation(result.pid), conversationLookupMs);
-      if (!isValidConversationId(id)) id = result?.conversationId;
+      if (!result || result.token !== owner.token || result.exited || !Number.isInteger(result.pid) || !result.lstart) return;
+      const id = await withinLimit(async () => {
+        const process = (await listProcesses()).get(result.pid);
+        if (!process || !isSameProcessStart(process.lstart, result.lstart)) return null;
+        return findConversation(result.pid);
+      }, conversationLookupMs);
       if (!isValidConversationId(id)) return;
       if (owners.get(record.termId) !== owner) return; // 待つ間に所有が外れた・変わった。
-      runtime.rememberConversation(owner.id, owner.token, id); // 定義が無くなっている・持ち主が変わっていれば、ランタイムが反映しない。
+      // 定義が無くなっている・持ち主が変わっていれば、ランタイムが反映しない。
+      if (runtime.rememberConversation(owner.id, owner.token, id)) owner.refreshed = { id, staleResultId: result.conversationId };
     } catch (error) {
       console.warn('Resident conversation refresh:', error.message);
     }
@@ -273,7 +278,13 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try {
       const result = readPrivateJson(owner.file + '.result');
       if (result.token !== owner.token) throw new Error('Resident launch ownership mismatch');
-      if (result.conversationId && record.engine === 'codex') runtime.rememberConversation(owner.id, owner.token, result.conversationId);
+      // 停止の前に取り直した ID があるあいだは、結果ファイルがその前の ID のままである限り、取り直した ID を優先する（ランナーの次の確認までの間、古い ID で戻さない）。
+      let conversationId = result.conversationId;
+      if (owner.refreshed) {
+        if (conversationId === owner.refreshed.staleResultId) conversationId = owner.refreshed.id;
+        else owner.refreshed = null;
+      }
+      if (conversationId && record.engine === 'codex') runtime.rememberConversation(owner.id, owner.token, conversationId);
       if (result.exited) {
         return { exited: true, reason: result.reason || 'cli-exited', permanent: ['claude-outdated', 'cli-missing'].includes(result.reason) };
       }

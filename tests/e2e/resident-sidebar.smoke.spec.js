@@ -1750,14 +1750,62 @@ test('待機中のペインでも停止の確認が出て、キャンセルす�
   const running = await launch([]);
   const { win } = running;
   try {
-    await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
-    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.calls.confirmResult = false; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true }); });
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true, conversationId: 'c1' }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.calls.confirmResult = false; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true, conversationId: 'c1' }); });
     await expect(win.locator('#fake-sidebar-root .resident-card-badge')).toHaveText('待機中');
     await fakeToggle(win).click();
     await expect.poll(() => win.evaluate(() => window.__fake.calls.confirmations.length)).toBe(1);
     expect(await win.evaluate(() => window.__fake.calls.confirmations[0])).toBe('「Fake」を停止しますか？会話は残り、「再開」で続きから始められます。');
     await settleTurn(win);
     expect(await win.evaluate(() => 'resident-agents:stop' in window.__fake.calls.resolve)).toBe(false);
+  } finally { await closeApp(running); }
+});
+
+// @title 「再開」の直後の「停止」の確認は、ペインの実際の状態で文を選ぶ
+// @check 停止の失敗のあとに「再開」して CLI をそのまま使うあいだ（状態は起動中のまま、ペインは動いている）に「停止」を押すと、処理中・入力待ちの文で確認する。カードは「起動中」のまま。新しいペインで起動している間（記録にペインが無い）は、処理中の文を出さない。
+test('A157: 「再開」の直後に停止を押すと、起動中のままでも、ペインが処理中・入力待ちならその文で確認する', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const resumed = { id: 'f1', status: 'starting', termId: 't9', restoring: false, liveConfirmed: false, conversationId: 'c1' };
+    await mountFakeSidebar(win, { state: resumed, pane: { displayStatus: 'running', backgroundWorkRunning: false } });
+    await win.evaluate(state => { window.__fake.calls.paneReady = true; window.__fake.calls.confirmResult = false; window.__fake.mount.applyChanged(state); }, resumed);
+    await expect(win.locator('#fake-sidebar-root .resident-card')).toHaveAttribute('data-status', 'starting'); // カードの表示は起動中のまま
+    await fakeToggle(win).click();
+    await expect.poll(async () => (await confirmations(win)).length).toBe(1);
+    expect((await confirmations(win))[0]).toBe('「Fake」は処理中です。停止すると、実行中の応答が中断されます。会話は残り、「再開」で続きから始められます。停止しますか？');
+    await setPane(win, { displayStatus: 'waiting' });
+    await fakeToggle(win).click();
+    await expect.poll(async () => (await confirmations(win)).length).toBe(2);
+    expect((await confirmations(win))[1]).toBe('「Fake」は入力待ちです。停止すると、待っている質問に答えられなくなります。会話は残り、「再開」で続きから始められます。停止しますか？');
+    // 新しいペインで起動している間（記録にペインが無い）は、処理中の文を出さない。
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'starting', termId: null, restoring: false, liveConfirmed: false, conversationId: 'c1' }));
+    await fakeToggle(win).click();
+    await expect.poll(async () => (await confirmations(win)).length).toBe(3);
+    expect((await confirmations(win))[2]).toBe('「Fake」を停止しますか？会話は残り、「再開」で続きから始められます。');
+    expect(await stopRequests(win)).toBe(0);
+  } finally { await closeApp(running); }
+});
+
+// @title 保存済みの会話が無いときは「続きから」と案内しない
+// @check 会話 ID が記録に無い常駐は、停止中のカードの2行目が「「再開」で起動します」、停止の確認が「「再開」でもう一度起動できます。」になる。会話 ID が届くと、「続きから」の文に変わる。
+test('A158: 会話 ID が無い常駐は、停止中の2行目・停止の確認で「続きから」と案内せず、会話 ID が届くと案内が変わる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const noConversation = { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true, conversationId: null };
+    await mountFakeSidebar(win, { state: noConversation, pane: { displayStatus: 'running', backgroundWorkRunning: false } });
+    await win.evaluate(state => { window.__fake.calls.paneReady = true; window.__fake.calls.confirmResult = false; window.__fake.mount.applyChanged(state); }, noConversation);
+    await fakeToggle(win).click();
+    await expect.poll(async () => (await confirmations(win)).length).toBe(1);
+    expect((await confirmations(win))[0]).toBe('「Fake」は処理中です。停止すると、実行中の応答が中断されます。「再開」でもう一度起動できます。停止しますか？');
+    const sub = win.locator('#fake-sidebar-root .resident-card-sub');
+    const stopped = { id: 'f1', status: 'stopped', stopped: true, termId: null, restoring: false, liveConfirmed: false, conversationId: null };
+    await win.evaluate(state => window.__fake.mount.applyChanged(state), stopped);
+    await expect(sub).toHaveText('「再開」で起動します');
+    // 停止の応答のあと、取り直した会話 ID がカードの文に反映される。
+    await win.evaluate(state => window.__fake.mount.applyChanged(state), { ...stopped, conversationId: '33333333-3333-4333-8333-333333333333' });
+    await expect(sub).toHaveText('「再開」で会話の続きから始めます');
   } finally { await closeApp(running); }
 });
 
@@ -2063,7 +2111,7 @@ test('画面の初期化が失敗した常駐ペインは、ペイン・置き�
 });
 
 // ---- A89 / U22 / A93 / A94（第14回の差し戻し） ----
-const RUNNING_FAKE = { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true };
+const RUNNING_FAKE = { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true, conversationId: 'c1' };
 async function mountRunningFake(win) {
   await mountFakeSidebar(win, { state: RUNNING_FAKE, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
   await win.evaluate(state => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(state); }, RUNNING_FAKE);

@@ -27,6 +27,7 @@
     setupShell: 'このセットアップ用の起動では、常駐エージェントの起動や停止はできません。前回から動いているものは、この画面には出ませんが、そのまま動き続けます。',
     shown: '表示中',
     stopped: '「再開」で会話の続きから始めます',
+    stoppedNoConversation: '「再開」で起動します',
     starting: '起動しています…',
     stopping: '停止しています…',
     resuming: '再開しています…',
@@ -79,8 +80,11 @@
 
   // 停止の確認の文を選ぶための状態。確認は常に出し、文だけを実際のペインの状態（処理中・裏作業・入力待ち）で選ぶ。
   // 生存確認の印が無いだけで処理中を見落とさない（アプリの起動し直しで復元した直後など）。
+  // 起動中（starting）でも、ペイン（termId）が画面にあるときは、ペインの実際の状態で選ぶ（停止の失敗のあとの「再開」で CLI をそのまま使うあいだは、生存確認まで starting のままペインが動いている）。
+  // 新しいペインで CLI を起動している間は、記録に termId が無い（または画面にペインが無い）ため、これに当たらない。カードの表示（statusKey）は変えない。
   function confirmKey(state, pane) {
     if (state?.status === 'running' && state.restoring !== true && pane) return paneKey(pane);
+    if (state?.status === 'starting' && state.restoring !== true && state.termId && pane) return paneKey(pane);
     return statusKey(state, pane);
   }
 
@@ -91,24 +95,30 @@
   }
 
   // 2行目に出す文言と種類。異常は理由の全文を省略せずに出す。
-  function subtitle(key, role, error) {
+  // 保存済みの会話（会話 ID）が記録に無いとき（Codex を起動して会話を始める前など）は、「続きから」と案内しない。
+  function hasConversationId(state) {
+    return typeof state?.conversationId === 'string' && state.conversationId !== '';
+  }
+  function subtitle(key, role, error, hasConversation = true) {
     if (key === 'error') return { kind: 'error', text: typeof error === 'string' ? error : '' };
-    if (key === 'stopped') return { kind: 'stopped', text: TEXT.stopped };
+    if (key === 'stopped') return { kind: 'stopped', text: hasConversation ? TEXT.stopped : TEXT.stoppedNoConversation };
     if (key === 'starting') return { kind: 'starting', text: TEXT.starting };
     const text = roleExcerpt(role);
     return { kind: text ? 'role' : 'none', text };
   }
 
   // 停止を押したときの確認文。停止はいつも確認する（待機中・起動中などは短い確認、処理中・入力待ちは影響も添える）。
-  function stopConfirmation(name, key, backgroundWorkRunning) {
+  // 会話 ID が記録に無いときは、「会話は残り、「再開」で続きから始められます。」を「「再開」でもう一度起動できます。」に置き換える。
+  function stopConfirmation(name, key, backgroundWorkRunning, hasConversation = true) {
     const background = backgroundWorkRunning ? '裏で作業が動いています。' : '';
+    const after = hasConversation ? '会話は残り、「再開」で続きから始められます。' : '「再開」でもう一度起動できます。';
     if (key === 'busy') {
-      return `「${name}」は処理中です。${background}停止すると、実行中の応答が中断されます。会話は残り、「再開」で続きから始められます。停止しますか？`;
+      return `「${name}」は処理中です。${background}停止すると、実行中の応答が中断されます。${after}停止しますか？`;
     }
     if (key === 'waiting') {
-      return `「${name}」は入力待ちです。${background}停止すると、待っている質問に答えられなくなります。会話は残り、「再開」で続きから始められます。停止しますか？`;
+      return `「${name}」は入力待ちです。${background}停止すると、待っている質問に答えられなくなります。${after}停止しますか？`;
     }
-    return `「${name}」を停止しますか？会話は残り、「再開」で続きから始められます。`;
+    return `「${name}」を停止しますか？${after}`;
   }
 
   // 停止・再開のどちらを出すか。停止は起動中・動作中、再開は停止中・異常のとき。
@@ -274,7 +284,7 @@
         setAttr(entry.badge, 'data-tone', STATUS[key].tone);
         setAttr(entry.badge, 'title', key === 'busy' && pane?.backgroundWorkRunning ? backgroundReason : '');
       }
-      const sub = key === 'inactive' ? { kind: roleExcerpt(agent.role) ? 'role' : 'none', text: roleExcerpt(agent.role) } : subtitle(key, agent.role, state?.error);
+      const sub = key === 'inactive' ? { kind: roleExcerpt(agent.role) ? 'role' : 'none', text: roleExcerpt(agent.role) } : subtitle(key, agent.role, state?.error, hasConversationId(state));
       setText(entry.sub, sub.text);
       setAttr(entry.sub, 'data-kind', sub.kind);
       setHidden(entry.sub, !sub.text);
@@ -536,7 +546,7 @@
       if (action === 'stop') {
         // 確認に使った状態（confirmKey）と裏作業の有無を控える。「停止する」のあとの最新の状態と比べ、影響が重いまま変わっていたら聞き直す。
         let asked = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
-        let message = stopConfirmation(agent.name, asked.key, asked.background);
+        let message = stopConfirmation(agent.name, asked.key, asked.background, hasConversationId(model.state));
         // 確認ダイアログは閉じるときにフォーカスを戻さない。戻すのは、聞き直さずに終える全部の出口で1回だけ（この関数）。
         // 戻し先は、押す前にフォーカスがあった要素（停止ボタンに限らない。作り直されて無ければ最新の停止ボタン）。
         // どちらも画面に出ていてフォーカスできなければ（確認の間にサイドバーが閉じたなど）、画面側の共通の行き先へ移す。
@@ -566,7 +576,7 @@
           const now = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
           if (!['busy', 'waiting'].includes(now.key) || (now.key === asked.key && (asked.background || !now.background))) { settleFocus(); break; }
           asked = now;
-          message = TEXT.stopChanged + stopConfirmation(agent.name, now.key, now.background);
+          message = TEXT.stopChanged + stopConfirmation(agent.name, now.key, now.background, hasConversationId(model.state));
         }
       }
       view.operations.set(id, action);

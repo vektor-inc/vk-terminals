@@ -83,18 +83,18 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   // keepStopFailure: 定義の保存（内容を変えた保存・同じ内容での保存）による呼び出し。停止を求められていて、ペインが残り、前回の終了に失敗している
   // （理由が stop-failed）あいだは、停止のやり直しが続いているため状態と理由を保つ（保存で「停止中」に戻さず、次の失敗で同じ案内を繰り返さない）。
   // 「再開」（setStopped(false)）・停止の完了（release の成功）・定義の削除では、この保持を使わず、今までどおり解除される。
-  // resumeAfterStopFailure は、理由が stop-failed でペインが残っているときの「再開」だけで、起動し直す印を立てず（もともと立っていれば保つ）、次の生存確認に任せる。
+  // keepStopFailure の分岐では、起動し直す印（needsRestart）を計算し直さず、もとの値を保つ（停止の失敗中の保存で、あとの「再開」が CLI を起動し直さないため）。
   // resumeAfterStopFailure: 停止の失敗（stop-failed）のあとの「再開」。ペインが残っていて旧 CLI が生きているかもしれないため、起動し直す印を立てず、次の生存確認で決める。
   function retry(entry, { keepStopFailure = false, resumeAfterStopFailure = false } = {}) {
     if (resumeAfterStopFailure) {
       transition(entry, { status: 'starting', reason: '', failures: 0, needsRestart: entry.needsRestart });
       return;
     }
-    const needsRestart = entry.needsRestart || entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
     if (keepStopFailure && entry.record.stopped && entry.record.termId && entry.record.reason === 'stop-failed') {
-      transition(entry, { status: entry.record.status, reason: 'stop-failed', failures: 0, needsRestart });
+      transition(entry, { status: entry.record.status, reason: 'stop-failed', failures: 0, needsRestart: entry.needsRestart });
       return;
     }
+    const needsRestart = entry.needsRestart || entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
     transition(entry, { status: entry.record.stopped ? 'stopped' : needsRestart ? 'starting' : entry.record.status, failures: 0, needsRestart });
   }
   // ペインの終了は、ここだけを通す。終了に失敗したとき、定義がもう無ければ、削除の処理は同じペインを終了し直さず手放す（終了のやり直しはしない）。

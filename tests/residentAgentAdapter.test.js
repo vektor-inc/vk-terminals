@@ -331,7 +331,8 @@ for (const [label, setup, expectKept] of [
 
 // A152: Codex の会話を /new・/resume で切り替えた直後に停止しても、停止のあとの「再開」は最新の会話の続きから始まる。
 const NEW_CONVERSATION = '33333333-3333-4333-8333-333333333333';
-function codexStopFixture(t, { engine = 'codex', resultConversation = OTHER, ...options } = {}) {
+const RESULT_LSTART = 'Fri Dec 18 10:00:00 2026';
+function codexStopFixture(t, { engine = 'codex', resultConversation = OTHER, processes = new Map([[4321, { pid: 4321, ppid: 1, lstart: RESULT_LSTART }]]), ...options } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-stop-conversation-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const files = createResidentFiles(directory); files.writeInstructions('one', '');
@@ -342,7 +343,7 @@ function codexStopFixture(t, { engine = 'codex', resultConversation = OTHER, ...
   writeResult();
   const order = [];
   const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [...panes], getPty: id => panes.get(id),
-    restoreLifecycle: async () => {}, send() {}, listProcesses: async () => new Map(),
+    restoreLifecycle: async () => {}, send() {}, listProcesses: async () => { if (!processes) throw new Error('ps failed'); return processes; },
     stopPane: async id => { order.push('stop'); panes.delete(id); },
     ...options });
   return { directory, files, adapter, order, file, writeResult };
@@ -368,7 +369,7 @@ test('A152: 停止の前にランナーの子プロセスから最新の会話 I
 for (const [label, options, expected] of [
   ['取り直しが例外で失敗しても、停止は成功し、今の記録のまま', { findConversation: () => { throw new Error('lsof failed'); }, resultConversation: null }, OTHER],
   ['取り直しが終わらなくても、時間の上限で停止を続け、今の記録のまま', { findConversation: () => new Promise(() => {}), conversationLookupMs: 30, resultConversation: null }, OTHER],
-  ['求められなければ、結果ファイルの会話 ID を使う', { findConversation: () => null, resultConversation: NEW_CONVERSATION }, NEW_CONVERSATION],
+  ['求められなければ、結果ファイルの会話 ID は使わず、今の記録のまま停止する', { findConversation: () => null, resultConversation: NEW_CONVERSATION }, OTHER],
   ['求められず結果ファイルにも無ければ、今の記録のまま停止する', { findConversation: () => null, resultConversation: null }, OTHER],
   ['Claude は取り直さない（会話 ID は通知で届く）', { engine: 'claude', findConversation: () => { throw new Error('must not be called'); }, resultConversation: null }, OTHER],
 ]) {
@@ -387,6 +388,66 @@ for (const [label, options, expected] of [
     else assert.equal(remembered.filter(args => args[2] !== OTHER).length, 0);
   });
 }
+
+// A156: 会話を調べる前に、記録したプロセスと同じかを確かめる。
+for (const [label, options] of [
+  ['プロセス表にそのプロセスが無い', { processes: new Map() }],
+  ['プロセスの開始時刻が結果ファイルと一致しない', { processes: new Map([[4321, { pid: 4321, ppid: 1, lstart: 'Fri Dec 18 11:00:00 2026' }]]) }],
+  ['プロセス表が取れない', { processes: null }],
+  ['結果ファイルに開始時刻が無い', { writeLstart: false }],
+]) {
+  test(`A156: 会話を調べる前に、記録したプロセスと同じかを確かめる（${label}と、調べず今の記録のまま停止する）`, async t => {
+    const lookups = [];
+    const f = codexStopFixture(t, { ...options, findConversation: pid => { lookups.push(pid); return NEW_CONVERSATION; } });
+    if (options.writeLstart === false) f.writeResult({ lstart: undefined });
+    const remembered = [];
+    f.adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args); return true; } });
+    await f.adapter.restore({ id: 'one' });
+    await f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' });
+    assert.deepEqual(lookups, []);
+    assert.deepEqual(remembered.filter(args => args[2] !== OTHER), []);
+    assert.deepEqual(f.order, ['stop']);
+  });
+}
+
+test('A156: プロセス表の取得が終わらなくても、全体の上限で停止を続ける', async t => {
+  const lookups = [];
+  const f = codexStopFixture(t, { conversationLookupMs: 30, listProcesses: () => new Promise(() => {}), findConversation: pid => { lookups.push(pid); return NEW_CONVERSATION; } });
+  f.adapter.setRuntime({ rememberConversation: () => true });
+  await f.adapter.restore({ id: 'one' });
+  await f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' });
+  assert.deepEqual(lookups, []);
+  assert.deepEqual(f.order, ['stop']);
+});
+
+// A152: 取り直した ID は、結果ファイルの古い ID で上書きしない（停止の失敗のあとの「再開」で、ランナーの次の確認までの間も）。
+test('A152: 停止の終了だけ失敗し、やり直しの取り直しも失敗しても、記録の会話 ID を結果ファイルの古い ID に戻さない', async t => {
+  let failStop = true; let lookup = () => NEW_CONVERSATION;
+  const f = codexStopFixture(t, { findConversation: () => lookup(), stopPane: async id => { if (failStop) throw new Error('cannot stop'); } });
+  const remembered = [];
+  f.adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args[2]); return true; } });
+  await f.adapter.restore({ id: 'one' });
+  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }), /cannot stop/);
+  assert.deepEqual(remembered, [NEW_CONVERSATION]);
+  lookup = () => null; // やり直しの取り直しは求められない
+  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }), /cannot stop/);
+  assert.deepEqual(remembered, [NEW_CONVERSATION]); // 結果ファイルの古い ID（OTHER）で上書きしない
+});
+
+test('A152: 取り直した ID は、「再開」後の周期の確認が古い結果ファイルの ID で戻さず、結果ファイルの ID が変わったら従う', async t => {
+  const f = codexStopFixture(t, { findConversation: () => NEW_CONVERSATION, stopPane: async () => { throw new Error('cannot stop'); } });
+  const remembered = [];
+  f.adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args[2]); return true; } });
+  await f.adapter.restore({ id: 'one' });
+  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }), /cannot stop/);
+  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
+  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
+  assert.deepEqual(remembered.filter((id, i) => i > 0 && id !== NEW_CONVERSATION), []); // 古い結果ファイルの ID に戻らない
+  const NEWER = '44444444-4444-4444-8444-444444444444';
+  f.writeResult({ conversationId: NEWER }); // ランナーの確認で結果ファイルが更新された
+  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
+  assert.equal(remembered.at(-1), NEWER);
+});
 
 test('A152: 取り直しを待つ間に所有が外れたら、会話 ID を反映しない（停止は続く）', async t => {
   let adapter;

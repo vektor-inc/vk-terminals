@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const { test, expect } = require('@playwright/test');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
 const { seedResidents, residentDefinition, readLaunches } = require('./helpers/resident-fake-cli');
@@ -9,12 +11,19 @@ const card = (win, id) => win.locator(`.resident-card[data-id="${id}"]`);
 async function launch(definitions, options = {}) {
   const port = await getFreePort();
   const running = await launchAppAndWait({
-    port, prefix: 'resident-sidebar-', launchAi: true, env: { SHELL: '/bin/zsh' },
+    port, prefix: 'resident-sidebar-', launchAi: true, isolatedProfile: options.isolatedProfile === true, env: { SHELL: '/bin/zsh' },
     config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome, confirmClose: 'never', ...(options.config || {}) }),
     seedHome: home => seedResidents(home, definitions),
   });
   running.port = port;
   return running;
+}
+
+// 専用プロファイルで起動していること（userData が、このテストの一時フォルダの中）を確かめる。
+async function expectIsolatedProfile(running) {
+  const userData = await running.app.evaluate(({ app }) => app.getPath('userData'));
+  // macOS の一時フォルダは /var が /private/var への別名のため、実体のパスで比べる。
+  expect(fs.realpathSync(userData).startsWith(fs.realpathSync(running.tmpRoot) + path.sep)).toBe(true);
 }
 
 async function waitResidentsRunning(running, count) {
@@ -161,7 +170,7 @@ test('しまっている間も出力と状態判定が続き、表示すると�
 // @title 状態表示・停止・再開
 // @check 待機中・処理中・入力待ち・停止中・異常を文字で示し、停止の確認と再開が動く。
 test('状態の変化・停止の確認・再開・異常の表示', async () => {
-  const running = await launch([residentDefinition('a1', 'Alpha', '役割')]);
+  const running = await launch([residentDefinition('a1', 'Alpha', '役割')], { isolatedProfile: true }); // 折りたたみを操作するため専用プロファイル
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
@@ -3968,9 +3977,11 @@ for (const layout of ['サイドバーを閉じている', '常駐と格納の�
   // @title 「しまう」にいたとき、復旧で通常のペインが格納されても、フォーカスは body に残らない（A128）
   // @check 常駐ペインの「しまう」にフォーカスがある状態でペインが予期せず終了し復旧しても、フォーカスは body に残らず、利用者の次の入力の行き先がある。
   test(`「しまう」にいる間に予期せず終了して復旧しても、フォーカスは body に残らない（${layout}）`, async () => {
-    const running = await launch([residentDefinition('a1', 'Alpha')]);
+    // グループの折りたたみは localStorage へ保存されるため、専用プロファイル（一時フォルダ内）で起動し、開発用アプリと共有の保存先を書き換えない。
+    const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
     const { win } = running;
     try {
+      await expectIsolatedProfile(running);
       await waitResidentsRunning(running, 1);
       await card(win, 'a1').locator('.resident-card-main').click();
       await waitShownPaneFocused(win);
@@ -3992,9 +4003,60 @@ for (const layout of ['サイドバーを閉じている', '常駐と格納の�
       await win.waitForTimeout(500);
       expect(await focusIsLost(win)).toBe(false);
     } finally {
-      // グループの折りたたみは Electron の localStorage（実環境の開発用プロファイル）へ残るため、他のテストへ持ち越さないよう消す。
-      await win.evaluate(() => localStorage.removeItem('vkt.sidebarSectionsCollapsed')).catch(() => {});
       await closeApp(running);
     }
+  });
+}
+
+// ---- A133: 復旧でフォーカスが失われたときの行き先は、その常駐のカードが見えていればカードの本体ボタン ----
+// 終了から復旧までの間に通常のペインを足して入力欄へフォーカスを入れ、復旧でそのペインが格納一覧へ移って戻せなくなる状況を作る。
+const A133_LAYOUTS = [
+  { name: '常駐グループだけ展開（格納グループは折りたたみ）', collapse: ['pane-stash'], sidebarOpen: true, destination: 'card' },
+  { name: '常駐と格納の両グループを折りたたみ', collapse: ['resident-agents', 'pane-stash'], sidebarOpen: true, destination: 'menu' },
+  { name: 'サイドバーを閉じている', collapse: [], sidebarOpen: false, destination: 'menu' },
+];
+for (const layout of A133_LAYOUTS) {
+  // @title 復旧でフォーカスが失われたら、見えている常駐のカードの本体ボタンへ移す（A133）
+  // @check 通常ペインの入力欄にいる間に常駐が復旧し、そのペインが折りたたまれた格納一覧へ移っても、常駐のカードが見えていればカードの本体ボタンへ、見えていなければメニューボタンへフォーカスが移り、続けて打った文字はどのペインにも届かない。
+  test(`復旧でフォーカスが失われたときの行き先（${layout.name}）`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
+    const { win } = running;
+    try {
+      await expectIsolatedProfile(running);
+      await waitResidentsRunning(running, 1);
+      await card(win, 'a1').locator('.resident-card-main').click();
+      await waitShownPaneFocused(win);
+      await expect.poll(async () => (await states(win)).find(s => s.id === 'a1')?.liveConfirmed, { timeout: 30000 }).toBe(true);
+      for (const id of layout.collapse) {
+        if (await win.locator(`#${id}:not(.collapsed) .sidebar-section-toggle`).count()) await win.locator(`#${id}:not(.collapsed) .sidebar-section-toggle`).click();
+        await expect(win.locator(`#${id}.collapsed`)).toHaveCount(1);
+      }
+      if (!layout.sidebarOpen) {
+        await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+        await expect.poll(() => sidebarInert(win)).toBe(true);
+        await win.waitForTimeout(800);
+      }
+      await win.evaluate(() => document.querySelector('.btn-resident-hide')?.focus());
+      const old = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
+      await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), old);
+      await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+      // 復旧までの間に通常のペインを足し、その入力欄にフォーカスを置く（復旧でこのペインが格納一覧へ移る）。
+      const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
+      await win.evaluate(id => document.querySelector(`.pane[data-id="${id}"] .xterm-helper-textarea`)?.focus(), added);
+      await recordTerminalInput(win);
+      await expect.poll(() => win.evaluate(old => !!paneFocusMode?.resident && terminals[paneFocusMode.selectedId].termId !== old, old), { timeout: 70000 }).toBe(true);
+      await win.waitForTimeout(500);
+      const where = await win.evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body) return 'body';
+        if (el.classList.contains('resident-card-main') && el.closest('.resident-card')?.dataset.id === 'a1') return 'card';
+        if (el.id === 'menu-btn') return 'menu';
+        return `other:${el.tagName}.${el.className}`;
+      });
+      expect(where).toBe(layout.destination);
+      await win.keyboard.type('zq');
+      await win.waitForTimeout(200);
+      expect(await win.evaluate(() => window.__inputs.map(i => i.data).join(''))).not.toContain('zq');
+    } finally { await closeApp(running); }
   });
 }

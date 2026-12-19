@@ -6008,7 +6008,7 @@ function handleResidentAgentState({ id, previous, next }) {
     hideResidentPane({ focus: typingInShown ? 'caller' : 'none' });
   } else if (follow.action === 'move') {
     const moved = findResidentPaneIdByTermId(follow.termId);
-    if (moved) showRecoveredResidentPane(moved, typingInShown);
+    if (moved) showRecoveredResidentPane(moved, typingInShown, id);
     else hideResidentPane({ focus: typingInShown ? 'caller' : 'auto' });
   }
   // 表示できるペインが実在してから待ちを消費する（古い termId の通知では消費しない）。
@@ -6017,7 +6017,7 @@ function handleResidentAgentState({ id, previous, next }) {
   if (termId != null && candidate) {
     const typing = residentRecoveryTyping.get(id) === true;
     residentRecoveryTyping.delete(id);
-    showRecoveredResidentPane(candidate, typing);
+    showRecoveredResidentPane(candidate, typing, id);
   }
 }
 
@@ -6028,7 +6028,7 @@ const residentRecoveryTyping = new Map();
 // フォーカスの移動は描画のあと（requestAnimationFrame）に行うため、実行の直前に利用者の操作が無いことを確かめ直す。
 // 自動の復旧は利用者の操作ではないため、左右のサイドバーの開閉は変えず（ブラウザの入力欄・サイドバーのボタンを動かさない）、
 // 入力中だった格納ペインのターミナルは、再格納しても開いたままにする。
-function showRecoveredResidentPane(paneId, typingInTerminal) {
+function showRecoveredResidentPane(paneId, typingInTerminal, agentId = null) {
   const before = typingInTerminal ? null : captureRenderFocus();
   const keepOpenFor = typingInTerminal ? null : terminalPaneIdOfFocus();
   showResidentPane(paneId, { focus: false, preserveSidebar: true, keepXtermOpenFor: keepOpenFor });
@@ -6040,7 +6040,8 @@ function showRecoveredResidentPane(paneId, typingInTerminal) {
     if (keepOpenFor && terminalPaneIdOfFocus() === keepOpenFor) focusPane(keepOpenFor);
     // 描き直しの前にフォーカスがどこかにあり（before が非 null。body なら null）、いまは失われたままなら、「しまう」のあとと同じ行き先へ移す
     // （通常ペインが閉じたサイドバーなどへ格納され戻せないときに body に残さない）。入力中だった・別の場所にいた場合は動かさない。
-    if (before && isFocusLost()) focusAfterResidentHidden();
+    // 行き先のカードは、復旧した常駐の ID（呼び出し元が持つ ID、無ければ新しい termId から引く）。サイドバーが開いてカードが見えていればその本体ボタンへ移る。
+    if (before && isFocusLost()) focusAfterResidentHidden(agentId || residentSidebar?.agentIdForTermId(terminals[paneId]?.termId) || null);
     return;
   }
   const generation = residentHandoff.generation();

@@ -43,6 +43,22 @@ function readPrivateJson(file) {
   } finally { fs.closeSync(fd); }
 }
 
+// 引き継ぎ（#731）の任意項目。不正な値は異常にせず、その項目だけ捨てる。
+function sanitizeHandoff(value) {
+  const out = {};
+  const handoff = value.handoff;
+  if (handoff && typeof handoff === 'object' && ['summarizing', 'switching'].includes(handoff.phase) && isValidConversationId(handoff.requestId)
+    && (handoff.previousConversationId === null || isValidConversationId(handoff.previousConversationId)) && Number.isFinite(handoff.startedAt)) {
+    out.handoff = { phase: handoff.phase, requestId: handoff.requestId, previousConversationId: handoff.previousConversationId, startedAt: handoff.startedAt };
+  }
+  if (Number.isSafeInteger(value.handoffFailures) && value.handoffFailures > 0 && value.handoffFailures <= 3) out.handoffFailures = value.handoffFailures;
+  if (Number.isFinite(value.handoffRetryAt) && value.handoffRetryAt > 0) out.handoffRetryAt = value.handoffRetryAt;
+  if (['done', 'cancelled', 'failed', 'halted'].includes(value.handoffNotice)) out.handoffNotice = value.handoffNotice;
+  if (value.handoffHalted === true) out.handoffHalted = true;
+  if (value.handoffSummaryId !== undefined && isValidConversationId(value.handoffSummaryId)) out.handoffSummaryId = value.handoffSummaryId;
+  return out;
+}
+
 function validateRecord(value, id) {
   if (!value || value.version !== 1 || value.id !== id || !['claude', 'codex'].includes(value.engine)
     || typeof value.stopped !== 'boolean' || !['starting', 'running', 'stopped', 'error'].includes(value.status)
@@ -56,7 +72,7 @@ function validateRecord(value, id) {
   return { version: 1, id, engine: value.engine, stopped: value.stopped, status: value.status,
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
     ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
-    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}) };
+    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...sanitizeHandoff(value) };
 }
 
 /** 常駐状態と起動指示を、定義ファイルとは別に保存する。 */
@@ -65,7 +81,7 @@ function createResidentFiles(dataDirectory) {
   function files(id) {
     privateDirectory(directory);
     const key = agentKey(id);
-    return { state: path.join(directory, `${key}.json`), instructions: path.join(directory, `${key}.md`) };
+    return { state: path.join(directory, `${key}.json`), instructions: path.join(directory, `${key}.md`), pending: path.join(directory, `${key}.pending`) };
   }
   return {
     list() {
@@ -116,7 +132,7 @@ function createResidentFiles(dataDirectory) {
       for (const file of Object.values(paths)) fs.rmSync(file, { force: true });
       const prefix = agentKey(id) + '-';
       for (const name of fs.readdirSync(directory)) {
-        if (name.startsWith(prefix) && /^[a-f0-9-]+\.launch(?:\.result|\.log)?$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
+        if (name.startsWith(prefix) && /^[a-f0-9-]+(?:\.launch(?:\.result|\.log)?|\.handoff)$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
       }
     },
   };

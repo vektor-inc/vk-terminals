@@ -4232,6 +4232,8 @@ test('グリッドのペインの「閉じる」を Enter で押し続けても�
     await waitResidentsRunning(running, 1);
     const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
     await expect(win.locator(`.pane[data-id="${added}"] .btn-close`)).toBeVisible();
+    // ペインを足したあとの描画（requestAnimationFrame）で、新しいペインの入力欄へフォーカスが移る。その移動が終わってから「閉じる」へフォーカスを置く（負荷が高いと、あとから入力欄へ移って Enter が「閉じる」に届かない）。
+    await expect.poll(() => win.evaluate(id => document.activeElement?.closest('.pane')?.dataset.id === id, added)).toBe(true);
     await recordTerminalInput(win);
     await win.locator(`.pane[data-id="${added}"] .btn-close`).focus();
     await holdKey(win, 'Enter');

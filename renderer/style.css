@@ -2325,7 +2325,7 @@ button.sidebar-section-header:hover {
   gap: 8px;
   flex: 0 0 auto;
   padding: 10px 12px;
-  border-bottom: 1px solid rgba(88, 166, 255, 0.3);
+  border-left: 3px solid #58a6ff;
   background-color: rgba(88, 166, 255, 0.1);
   color: #c9d1d9;
   font-size: 12px;
@@ -2337,7 +2337,7 @@ button.sidebar-section-header:hover {
 }
 .resident-handoff-band[data-kind="failed"],
 .resident-handoff-band[data-kind="halted"] {
-  border-bottom-color: rgba(248, 81, 73, 0.3);
+  border-left-color: #f85149;
   background-color: rgba(248, 81, 73, 0.1);
 }
 .resident-handoff-title,

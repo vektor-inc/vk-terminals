@@ -84,7 +84,7 @@ test('要点をまとめている間に入力すると取りやめて元の会�
     // ペインを表示すると、見出しに青い「引き継ぎ中」、上部に案内の帯が出る（しまってある間は、始めるのを待たずに始めるため、始まってから表示する）。
     await win.locator('.resident-card-main').click();
     await expect(win.locator('.pane-status[data-status="handoff"]')).toHaveText('引き継ぎ中');
-    await expect(win.locator('.resident-handoff-band:not([hidden]) .resident-handoff-title')).toContainText('引き継ぐ準備をしています');
+    await expect(win.locator('.resident-handoff-band:not([hidden]) .resident-handoff-title')).toContainText('1/2 要点をまとめています');
     await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'a'), termId);
     await expect.poll(async () => { const [state] = await states(win); return [state.handoff, state.handoffNotice]; }, { timeout: 30000 }).toEqual([null, 'cancelled']);
     expect(launches(tmpHome)).toHaveLength(1);

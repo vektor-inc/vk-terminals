@@ -11,6 +11,7 @@ const REASONS = Object.freeze({
   'target-not-found': '指定したペインは開いていません。画面でペイン番号を確かめて、もう一度指定してください。',
   'self-target': '送信元と送信先が同じペインです。別の送信先を指定してください。',
   'target-busy': '送信先は別の処理を実行中です。処理が止まってから、もう一度送ってください。',
+  'target-handoff': '送信先の常駐エージェントは、会話を新しい会話へ引き継いでいます。引き継ぎが済んでから、もう一度送ってください。',
   'target-waiting': '送信先は確認操作を待っています。相手側で確認を終えてから、もう一度送ってください。',
   'target-input-not-empty': '送信先の入力欄に未送信の文字があります。相手側で入力を送信または消去してから、もう一度送ってください。',
   'target-state-unknown': '送信先の状態を確認できません。少し待ってから、もう一度送ってください。それでも送れない場合は、送信先ペインの画面で入力欄が見える状態か確かめてください。',
@@ -99,13 +100,14 @@ function envelope(source, text, id) {
 }
 
 /** 本体だけが状態・本文・画面世代を検証し、同一送信先の到達確認を直列化する。 */
-function createPaneSender({ getPty, getState, requestScreen, getSourceName = () => undefined, audit = () => {}, getGeneration, guard, evidence, getWriteVersion = () => 0, readFile = readPaneMessageFile, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now }) {
+function createPaneSender({ isTargetHeld = () => false, getPty, getState, requestScreen, getSourceName = () => undefined, audit = () => {}, getGeneration, guard, evidence, getWriteVersion = () => 0, readFile = readPaneMessageFile, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now }) {
   const pending = new Set();
   const execute = async (source, target, file, request) => {
     if (!ID.test(target)) return result('target-not-found');
     if (target === source.termId) return result('self-target');
     if (!getPty(target)) return { ...result('target-not-found'), message: `送信しませんでした。ペイン『${target}』は開いていません。VK Terminals の画面でペイン番号を確かめて、もう一度指定してください。` };
     if (!getPty(source.termId) || getGeneration(source.termId) !== source.generation || getState(source.termId)?.engine !== 'codex') return result('source-state-unknown');
+    if (isTargetHeld(target)) return result('target-handoff');
     if (pending.has(target)) return result('delivery-pending');
     let bytes;
     try { bytes = readFile(source.cwd, file); } catch (error) { return result(error.code === 'message-too-large' ? error.code : 'message-invalid'); }

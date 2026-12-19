@@ -823,6 +823,7 @@ function requestPaneScreen(id) {
 }
 const paneSendBroker = createPaneSendBroker(createPaneSender({
   getPty: id => ptys.get(id),
+  isTargetHeld: id => residentRuntime?.handoff.isHolding(id) === true,
   requestScreen: requestPaneScreen,
   getSourceName: id => Object.values(cachedStates).find(state => String(state.termId) === id)?.apiTitle,
   audit: require('./utils/paneSendLog').createPaneSendLog(DATA_DIR),
@@ -3665,6 +3666,11 @@ ipcMain.on('terminal:input', (event, id, data) => {
     // 信頼関連の自動 Enter を止める。
     disarmTrustAutomationForUserInput(id, data);
     userInputRevisions.note(id, data);
+    // 常駐エージェントの引き継ぎ（#731）: 段階 1/2 は入力を取りやめのきっかけとして覚えるだけで止めず、段階 2/2 は利用者の入力を入口で止める（端末の自動応答は通す）。
+    if (residentRuntime && containsUserTerminalInput(data)) {
+      residentRuntime.handoff.noteUserInput(id, data);
+      if (residentRuntime.handoff.isHolding(id)) return;
+    }
     // Codex の起動直後は、端末が自発的に返すフォーカス・マウス通知を流さない（issue #621）。
     if (launchInputQuiet.shouldDrop(id, data)) return;
     p.write(data);
@@ -3843,6 +3849,29 @@ function releaseUnownedResidentPanes() {
 function residentMarks(termId) {
   return isProtectedResidentPane(termId) ? { hasAgent: true, resident: true } : {};
 }
+// 常駐エージェントの会話の引き継ぎ（#731）の、外との境界。判断と段階の進行は utils/residentHandoffSteps.js が持ち、ここでは読み書きと入力の実行だけを渡す。
+function createResidentHandoffDeps() {
+  const { createHandoffFiles } = require('./utils/residentHandoffFiles');
+  const { normalizeThresholdPercent } = require('./utils/residentHandoffPolicy');
+  const handoffFiles = createHandoffFiles(DATA_DIR);
+  const deliverPaneText = require('./utils/paneTextDelivery').createPaneTextDelivery({
+    getPty: id => ptys.get(id), requestScreen: requestPaneScreen, getGeneration: id => agentGenerations.get(id),
+    getWriteVersion: id => conditionalTerminalInput.getWriteVersion(id), guard: conditionalTerminalInput,
+  });
+  return {
+    threshold: () => normalizeThresholdPercent(liveConfig ? liveConfig.residentHandoffThresholdPercent : undefined),
+    ...residentAdapter.handoffReaders,
+    saveSummary: (id, requestId, text) => handoffFiles.saveSummary(id, requestId, text),
+    removeSummaries: (id, keep) => handoffFiles.removeSummaries(id, keep),
+    requestSummary: ({ record, text, snapshot }) => deliverPaneText(record.termId, text, snapshot),
+    deliverPending: ({ record, item, snapshot }) => deliverPaneText(record.termId, item.text, snapshot),
+    pending: {
+      list: id => handoffFiles.listPending(id),
+      add: (id, text) => handoffFiles.addPending(id, text),
+      remove: (id, itemId) => handoffFiles.removePending(id, itemId),
+    },
+  };
+}
 function startResidents() {
   if (process.platform === 'win32' || SETUP_SHELL || residentRuntime) return;
   if (globalPlainMode) { reconcileResidents({ cleanup: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。
@@ -3914,6 +3943,7 @@ function startResidents() {
     isScreenCurrent: (id, state) => state?.screenIdentifierGeneration === agentGenerations.get(id)
       && conditionalTerminalInput.isCurrent(id, { agentGeneration: agentGenerations.get(id), screenIdentifier: state.screenIdentifier }),
     notify: notifyResidentState,
+    handoff: createResidentHandoffDeps(),
   });
   residentAdapter.setRuntime(residentRuntime);
   reconcileResidents({ cleanup: true });
@@ -3951,6 +3981,27 @@ async function handleResidentCommand(event, action, id) {
 ipcMain.handle('resident-agents:stop', (event, id) => handleResidentCommand(event, 'stop', id));
 ipcMain.handle('resident-agents:resume', (event, id) => handleResidentCommand(event, 'resume', id));
 ipcMain.handle('resident-agents:states', event => handleResidentCommand(event, 'states'));
+// 引き継ぎ（#731）の画面からの操作。送信元を確かめ、定義の ID と文だけを受け取る。
+ipcMain.handle('resident-agents:handoff-pending-add', (event, id, text) => {
+  assertResidentDefinitionSender(event);
+  if (!residentRuntime || typeof id !== 'string' || typeof text !== 'string') return { ok: false, reason: 'unavailable' };
+  try { return residentRuntime.handoff.addPending(id, text); } catch (error) { console.warn('Resident pending:', error.message); return { ok: false, reason: 'failed' }; }
+});
+ipcMain.handle('resident-agents:handoff-pending-remove', (event, id, itemId) => {
+  assertResidentDefinitionSender(event);
+  if (!residentRuntime || typeof id !== 'string' || typeof itemId !== 'string') return false;
+  try { residentRuntime.handoff.removePending(id, itemId); return true; } catch (error) { console.warn('Resident pending:', error.message); return false; }
+});
+ipcMain.handle('resident-agents:handoff-retry', (event, id) => {
+  assertResidentDefinitionSender(event);
+  if (residentRuntime && typeof id === 'string') residentRuntime.handoff.retryNow(id);
+  return true;
+});
+ipcMain.handle('resident-agents:handoff-dismiss', (event, id) => {
+  assertResidentDefinitionSender(event);
+  if (residentRuntime && typeof id === 'string') residentRuntime.handoff.dismiss(id);
+  return true;
+});
 app.on('before-quit', () => { clearInterval(residentTimer); residentRuntime?.close(); });
 
 // renderer 初期化完了 → config.additionalPanes に従って追加ペインを順次作成
@@ -4829,6 +4880,13 @@ function startHttpApi() {
             res.end(JSON.stringify({ error: 'termId and input required' }));
             return;
           }
+          // 常駐エージェントの引き継ぎ（#731）: 段階 2/2 の間は溜めずに 409 を返す。段階 1/2 の入力は取りやめのきっかけとして覚える。
+          if (residentRuntime?.handoff.isHolding(String(termId))) {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'resident-handoff-in-progress', message: '常駐エージェントが会話を引き継いでいる間は送れません。済んでからもう一度送ってください。' }));
+            return;
+          }
+          residentRuntime?.handoff.noteUserInput(String(termId), input);
           const conditionalRequest = validateConditionalEnterRequest(parsed);
           if (conditionalRequest.conditional) {
             if (!conditionalRequest.ok) {

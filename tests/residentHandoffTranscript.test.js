@@ -43,10 +43,11 @@ test('使用量: Claude Code は最後の返答の入力 + キャッシュ、Cod
 
 test('完了印は、最終応答の末尾の行が完全に一致するときだけ確かめる（途中経過・引用・ツール呼び出し・利用者の発言・別の印では確定しない）', () => {
   const mark = '（引き継ぎ済み 1a2b3c4d）';
+  const claude = text => line({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '依頼' }] } }) + line({ type: 'assistant', message: { id: 'm', content: [{ type: 'text', text }], stop_reason: 'end_turn' } });
   const user = text => line({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } });
   const toolUse = line({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: '/x' } }], stop_reason: 'tool_use' } });
   const toolResult = line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] } });
-  assert.equal(t.finalAckSeen('claude', user('依頼') + claude(`読みました\n${mark}`), mark), true);
+  assert.equal(t.finalAckSeen('claude', claude(`読みました\n${mark}`), mark), true);
   assert.equal(t.finalAckSeen('claude', claude(`読みました\n${mark}\n`), mark), true, '末尾の空行は無視する');
   assert.equal(t.finalAckSeen('claude', claude('要点を読み込みます'), mark), false, '読み取り前の途中経過');
   assert.equal(t.finalAckSeen('claude', claude('要点を読めませんでした'), mark), false, '読み取れなかった旨');
@@ -61,14 +62,15 @@ test('完了印は、最終応答の末尾の行が完全に一致するとき�
   assert.equal(t.finalAckSeen('claude', claude(`印は ${mark} と書きます`), mark), false, '文中の言及');
   assert.equal(t.finalAckSeen('claude', claude(`${mark}\n以上です`), mark), false, '末尾の行が印ではない');
   assert.equal(t.finalAckSeen('claude', claude(`読みました\n ${mark}`), mark), false, '前後の空白を足した行は一致としない');
-  // Codex: 1 回の依頼の終了（task_complete）の最後の返答、または final_answer の段階の返答だけを最終応答とする。
-  const complete = text => line({ type: 'event_msg', payload: { type: 'task_complete', last_agent_message: text } });
+  // Codex: 最初のターンの終了（task_complete）の最後の返答だけを最終応答とする。
+  const complete = text => line({ type: 'event_msg', payload: { type: 'task_complete', turn_id: 't1', last_agent_message: text } });
   const phased = (text, phase) => line({ type: 'response_item', payload: { type: 'message', role: 'assistant', phase, content: [{ type: 'output_text', text }] } });
-  assert.equal(t.finalAckSeen('codex', codex(`読みました\n${mark}`) + complete(`読みました\n${mark}`), mark), true);
-  assert.equal(t.finalAckSeen('codex', phased(`読みました\n${mark}`, 'final_answer'), mark), true);
+  const begin = line({ type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } });
+  assert.equal(t.finalAckSeen('codex', begin + codex(`読みました\n${mark}`) + complete(`読みました\n${mark}`), mark), true);
+  assert.equal(t.finalAckSeen('codex', begin + phased(`読みました\n${mark}`, 'final_answer'), mark), false, '終了（task_complete）が無い最終応答の候補は確定しない');
   assert.equal(t.finalAckSeen('codex', phased(`次に書く印です\n${mark}`, 'commentary'), mark), false, '途中経過（commentary）');
   assert.equal(t.finalAckSeen('codex', codex(`引用します\n${mark}`), mark), false, '終了の記録が無い返答');
-  assert.equal(t.finalAckSeen('codex', codex(`引用します\n${mark}`) + complete('作業しました'), mark), false, '最後の返答に印が無い');
+  assert.equal(t.finalAckSeen('codex', begin + codex(`引用します\n${mark}`) + complete('作業しました'), mark), false, '最後の返答に印が無い');
 });
 
 test('記録のファイルは、末尾だけを・通常ファイルだけを読み、リンクは辿らない', () => {
@@ -92,5 +94,46 @@ test('記録のファイルは、末尾だけを・通常ファイルだけを�
     fs.writeFileSync(path.join(day, `rollout-2026-12-19T10-00-00-${ID}.jsonl`), '');
     assert.equal(t.codexRolloutFile(path.join(dir, 'sessions'), ID), path.join(real, 'sessions', '2026', '12', '19', `rollout-2026-12-19T10-00-00-${ID}.jsonl`));
     assert.equal(t.codexRolloutFile(path.join(dir, 'sessions'), '22222222-2222-4222-8222-222222222222'), null);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 3 回目の指摘（A3）: 最初のターンの終了と、その最終本文だけで判定する。
+const MARK3 = '（引き継ぎ済み 1a2b3c4d）';
+const userTurn = text => line({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } });
+const claudeEnd = (text, extra = {}) => line({ type: 'assistant', message: { id: 'm', content: [{ type: 'text', text }], stop_reason: 'end_turn', ...extra } });
+const claudeStreaming = text => line({ type: 'assistant', message: { id: 'm', content: [{ type: 'text', text }], stop_reason: null } });
+const claudeToolUse = line({ type: 'assistant', message: { id: 't', content: [{ type: 'tool_use', name: 'Read', input: {} }], stop_reason: 'tool_use' } });
+const claudeToolResult = line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] } });
+const taskStarted = id => line({ type: 'event_msg', payload: { type: 'task_started', turn_id: id } });
+const taskComplete = (id, text) => line({ type: 'event_msg', payload: { type: 'task_complete', turn_id: id, last_agent_message: text } });
+
+test('A3: Claude Code は、ターンの終了を示す値（end_turn）がある本文だけを最終応答とし、書きかけ・ツール呼び出しが続きうる時点は確定しない', () => {
+  assert.equal(t.finalAckSeen('claude', userTurn('依頼') + claudeEnd(`読みました\n${MARK3}`), MARK3), true);
+  assert.equal(t.finalAckSeen('claude', userTurn('依頼') + claudeStreaming(`読みました\n${MARK3}`), MARK3), false, '終了を示す値が無い版・書きかけは確定しない');
+  assert.equal(t.finalAckSeen('claude', userTurn('依頼') + line({ type: 'assistant', message: { content: [{ type: 'text', text: `読みました\n${MARK3}` }] } }), MARK3), false, 'stop_reason の無い記録');
+  assert.equal(t.finalAckSeen('claude', userTurn('依頼') + claudeEnd(`印です\n${MARK3}`) + claudeToolUse, MARK3), false, '文章のあとにツール呼び出しが追記された');
+});
+
+test('A3: 最初のターンの最終本文だけを見る。後続のターンの印では確定しない（Claude Code・Codex）', () => {
+  assert.equal(t.finalAckSeen('claude', userTurn('依頼') + claudeToolUse + claudeToolResult + claudeEnd('読めませんでした') + userTurn('次の話') + claudeEnd(`印\n${MARK3}`), MARK3), false, '後続のターンの印');
+  assert.equal(t.finalAckSeen('claude', userTurn('依頼') + claudeToolUse + claudeToolResult + claudeEnd(`読みました\n${MARK3}`) + userTurn('次の話') + claudeEnd('はい'), MARK3), true, '最初のターンに印があれば、後続のターンがあっても確定する');
+  const turn1 = taskStarted('t1') + taskComplete('t1', '読めませんでした');
+  const turn2 = taskStarted('t2') + taskComplete('t2', `印\n${MARK3}`);
+  assert.equal(t.finalAckSeen('codex', turn1 + turn2, MARK3), false, 'Codex の後続のターンの印');
+  assert.equal(t.finalAckSeen('codex', taskStarted('t1') + taskComplete('t1', `読みました\n${MARK3}`) + turn2, MARK3), true);
+  assert.equal(t.finalAckSeen('codex', taskStarted('t1') + codex(`印\n${MARK3}`), MARK3), false, '終了（task_complete）が無い最初のターン');
+  assert.equal(t.finalAckSeen('codex', taskComplete('t1', `印\n${MARK3}`), MARK3), false, '開始の記録が無い版は確定しない側へ倒す');
+});
+
+test('A13: 開いた会話の記録は、所有者に加えて、ほかの利用者が書き込める権限が無いことも確かめる', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-handoff-perm-'));
+  try {
+    const file = path.join(dir, 'a.jsonl');
+    fs.writeFileSync(file, claude('本文'), { mode: 0o600 });
+    assert.ok(t.readTail(file).includes('本文'));
+    fs.chmodSync(file, 0o666);
+    assert.equal(t.readTail(file), null, 'ほかの利用者が書き込める記録は読まない');
+    fs.chmodSync(file, 0o620);
+    assert.equal(t.readTail(file), null, 'グループが書き込める記録も読まない');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

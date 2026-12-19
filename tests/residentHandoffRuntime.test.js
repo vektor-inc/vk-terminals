@@ -17,10 +17,10 @@ function fixture({ engine = 'claude', stored = null, overrides = {}, deps = {} }
   const calls = { launches: [], stops: [], requests: [], saved: [], removed: [], delivered: [], notifications: [], completion: [], swept: [], states: [], forwarded: [] };
   const state = { time: 200_000, live: true, screen: idle(engine), percent: 60, summary: { ok: false, reason: 'missing' }, seen: false,
     threshold: 50, screenCurrent: true, launchFails: false, failAll: false, pending: [], deliver: 'delivered', requestSent: 'delivered', humanChanged: false,
-    saveFails: false, missingOriginal: false, completion: [], requestGate: null, beforeStopGate: null, stopFails: false, removeFails: false };
+    saveFails: false, missingOriginal: false, completion: [], requestGate: null, beforeStopGate: null, terminateGate: null, measureGate: null, stopFails: false, removeFails: false, saveFailsStop: false };
   const handoff = {
     threshold: () => state.threshold,
-    measure: async () => (state.percent === null ? null : { percent: state.percent, source: 'test' }),
+    measure: async () => { if (state.measureGate) await state.measureGate; return state.percent === null ? null : { percent: state.percent, source: 'test' }; },
     requestSummary: async request => { calls.requests.push(request); if (state.requestGate) await state.requestGate; return state.requestSent === true ? 'delivered' : state.requestSent === false ? 'not-sent' : state.requestSent; },
     readSummary: async () => state.summary,
     saveSummary: (id, requestId, text) => { calls.saved.push(text); return `/data/${id}-${requestId}.handoff`; },
@@ -39,13 +39,14 @@ function fixture({ engine = 'claude', stored = null, overrides = {}, deps = {} }
     ...deps,
   };
   const options = {
-    files: { read: id => (records.has(id) ? { ...records.get(id) } : null), save: record => { if (state.saveFails && record.handoff?.candidateToken) throw new Error('disk full'); records.set(record.id, JSON.parse(JSON.stringify(record))); }, remove: id => records.delete(id) },
+    files: { read: id => (records.has(id) ? { ...records.get(id) } : null), save: record => { if (state.saveFails && record.handoff?.candidateToken) throw new Error('disk full'); if (state.saveFailsStop && record.stopped) throw new Error('disk full'); records.set(record.id, JSON.parse(JSON.stringify(record))); }, remove: id => records.delete(id) },
     launch: async request => {
       if (request.requireConversation && state.missingOriginal) throw Object.assign(new Error('missing'), { reason: 'conversation-missing' });
       if (request.termId) {
         if (request.canRestart && !request.canRestart()) return { cancelled: true };
         if (request.handoffFile && state.beforeStopGate) await state.beforeStopGate;
         if (request.beforeTerminate && request.beforeTerminate() !== true) return { cancelled: true };
+        if (state.terminateGate) await state.terminateGate; // 旧 CLI の終了を待つ間
         calls.terminated = (calls.terminated || 0) + 1;
         await options.stop({ termId: request.termId });
         request.onPane?.(request.termId); // 実際のアダプターと同じく、旧 CLI の終了のあとに持ち主を新しい起動票へ切り替える。
@@ -1065,4 +1066,228 @@ test('A15: スマートフォンの送信は本文と Enter を 1 つの送信�
   await tick(f.runtime);
   assert.equal(f.calls.requests.length, 1, '終わったら始められる');
   assert.equal(f.runtime.handoff.reserveSend('99'), null, '常駐ペインではない端末は予約の対象外');
+});
+
+// ---- 3 回目の指摘（入力先・確認待ち・予約・候補の生存を、保存した値から決める） ----
+const settleLoop = async () => { for (let i = 0; i < 6; i += 1) await new Promise(resolve => setImmediate(resolve)); };
+
+test('A2: 候補の停止に失敗したあと、アプリを閉じずに再開すると、破棄済みの候補を残さず元の会話を起動する', async () => {
+  const f = await switching();
+  f.state.stopFails = true;
+  await assert.rejects(f.runtime.stop('one'));
+  f.state.stopFails = false;
+  f.state.percent = 10;
+  const before = f.calls.launches.length;
+  await f.runtime.resume('one');
+  assert.equal(f.calls.launches.length, before + 1, '候補を残さず、起動し直す');
+  assert.equal(f.calls.launches.at(-1).conversationId, ORIGINAL, '元の会話を開く');
+  assert.equal(f.view().conversationId, ORIGINAL);
+  assert.equal(f.records.get('one').discardedTokens, undefined, '候補は居なくなった');
+  assert.equal(f.runtime.handoff.isHolding('1'), false);
+});
+
+test('A4: 旧 CLI の終了を待つ間に停止・編集しても、候補を除去するまで入力先は固定される（トークンの切り替えより前も）', async () => {
+  for (const how of ['stop', 'edit']) {
+    const f = await started();
+    await tick(f.runtime);
+    f.state.summary = { ok: true, text: '要点' };
+    const gate = deferred();
+    f.state.terminateGate = gate.promise;
+    const running = tick(f.runtime);
+    await settleLoop();
+    assert.ok(f.records.get('one').handoff.candidateToken, '旧 CLI の終了を始めた');
+    const requested = how === 'stop' ? f.runtime.stop('one') : f.runtime.reconcile({ agents: [{ ...agent(), role: 'レビュー' }], error: '' });
+    assert.equal(f.runtime.handoff.isHolding('1'), true, `${how}: 終了処理中の旧 CLI へ入力を通さない`);
+    assert.equal(f.runtime.handoff.holdInput('1', 'x'), 'dock', `${how}: 書く欄へ預かる`);
+    assert.equal(f.runtime.handoff.reserveSend('1').ok, false, `${how}: スマートフォンの送信も通さない`);
+    f.state.terminateGate = null;
+    gate.release();
+    await running;
+    await requested.catch(() => {});
+  }
+});
+
+test('A4: 候補の停止が失敗して異常の表示になっても、候補が残る間は入力先を固定する', async () => {
+  const f = await switching();
+  f.state.stopFails = true;
+  await assert.rejects(f.runtime.stop('one'));
+  assert.equal(f.view().status, 'error');
+  assert.equal(f.runtime.handoff.isHolding('1'), true, '表示上の異常と関係なく固定');
+  assert.equal(f.runtime.handoff.holdInput('1', 'x'), 'dock');
+  assert.equal(f.runtime.handoff.reserveSend('1').ok, false);
+});
+
+test('A4: 段階 1/2 の貼り付け中のスマートフォン送信は、拒否する前に取りやめを記録し、後始末のあとで元の CLI へ渡す', async () => {
+  const f = await started();
+  const gate = deferred();
+  f.state.requestGate = gate.promise;
+  f.state.requestSent = 'not-sent';
+  const running = tick(f.runtime);
+  await settleLoop();
+  const reservation = f.runtime.handoff.reserveSend('1');
+  assert.equal(reservation?.ok, false);
+  assert.equal(reservation?.reason, 'requesting-summary', '貼り付けの後始末を待たせる');
+  gate.release();
+  await running;
+  assert.equal(await reservation?.settled, 'not-sent', '後始末が済んだ結果を返す');
+  const next = f.runtime.handoff.reserveSend('1');
+  assert.equal(next.ok, true, '後始末のあとは元の CLI へ渡せる');
+  next.release();
+  await tick(f.runtime);
+  assert.equal(f.view().handoffNotice, 'cancelled', '取りやめは、拒否する前に記録している');
+  assert.equal(f.view().handoff, null);
+});
+
+test('A4: 貼り付けた依頼を除けたか確かめられなかったときは、スマートフォンの送信を元の CLI へ渡さない', async () => {
+  const f = await started();
+  const gate = deferred();
+  f.state.requestGate = gate.promise;
+  f.state.requestSent = 'unconfirmed';
+  const running = tick(f.runtime);
+  await settleLoop();
+  const reservation = f.runtime.handoff.reserveSend('1');
+  gate.release();
+  await running;
+  assert.equal(await reservation?.settled, 'unconfirmed');
+  assert.equal(f.view().handoffNotice, 'request-unconfirmed');
+});
+
+test('A5・U12: 依頼が残っているか未確認の値は、案内と別に貼り付けの直前から保存し、閉じる・再起動で消えず、自動の開始を止める', async () => {
+  const f = await started();
+  const gate = deferred();
+  f.state.requestGate = gate.promise;
+  f.state.requestSent = 'unconfirmed';
+  const running = tick(f.runtime);
+  await settleLoop();
+  assert.ok(f.records.get('one').handoffRequestPending, '貼り付けの直前から保存する');
+  const token = f.calls.launches[0].token;
+  gate.release();
+  await running;
+  assert.equal(f.view().handoffNotice, 'request-unconfirmed');
+  f.runtime.handoff.dismiss('one');
+  assert.equal(f.view().handoffNotice, 'request-unconfirmed', '「閉じる」では消えない');
+  f.state.time += 600_000;
+  await tick(f.runtime);
+  assert.equal(f.calls.requests.length, 1, '確かめるまで、自動では始めない');
+  // アプリを閉じて再起動しても、同じ世代の CLI なら案内を出し、自動では始めない。
+  const restarted = fixture({ stored: f.records.get('one'), overrides: { restore: restoreAs(token, ORIGINAL) } });
+  await restarted.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(restarted.view().handoffNotice, 'request-unconfirmed', '再起動後も案内を出す');
+  await tick(restarted.runtime);
+  assert.equal(restarted.calls.requests.length, 0);
+  // 貼り付けの途中でアプリが終わった記録（段階 1/2）も、確認待ちを残す。
+  const crashed = fixture({ stored: { ...f.records.get('one'), handoff: { phase: 'summarizing', requestId: REQUEST, previousConversationId: ORIGINAL, startedAt: 1 } }, overrides: { restore: restoreAs(token, ORIGINAL) } });
+  await crashed.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(crashed.view().handoffNotice, 'request-unconfirmed');
+});
+
+test('A5・U12: 依頼を受理した・除いたと確かめられたときは、確認待ちを残さない', async () => {
+  for (const sent of ['delivered', 'not-sent']) {
+    const f = await started();
+    f.state.requestSent = sent;
+    await tick(f.runtime);
+    assert.equal(f.records.get('one').handoffRequestPending, undefined, sent);
+    assert.equal(f.view().handoffNotice === 'request-unconfirmed', false);
+  }
+});
+
+test('A5・U12: 「今すぐやり直す」は、同じ世代の入力欄が空と確かめられたときだけ解除して始め、確かめられなければ案内を残す', async () => {
+  const f = await started();
+  f.state.requestSent = 'unconfirmed';
+  await tick(f.runtime);
+  assert.equal(f.view().handoffNotice, 'request-unconfirmed');
+  const withText = idle('claude', { cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
+  f.state.screen = withText;
+  const filled = await f.runtime.handoff.retryNow('one');
+  assert.equal(filled?.ok, false, '入力欄に文字が残っている');
+  assert.equal(filled?.reason, 'input-not-empty');
+  assert.equal(f.view().handoffNotice, 'request-unconfirmed', '案内を残す');
+  f.state.screen = null;
+  const unknown = await f.runtime.handoff.retryNow('one');
+  assert.equal(unknown?.ok, false, '画面が取れないときも解除しない');
+  assert.equal(f.view().handoffNotice, 'request-unconfirmed');
+  f.state.screen = idle('claude');
+  f.state.screenCurrent = false;
+  assert.equal((await f.runtime.handoff.retryNow('one'))?.ok, false, '照合できない画面では解除しない');
+  f.state.screenCurrent = true;
+  const empty = await f.runtime.handoff.retryNow('one');
+  assert.equal(empty?.ok, true);
+  assert.equal(f.view().handoffNotice, null);
+  f.state.requestSent = 'delivered';
+  f.state.time += 60_000;
+  await tick(f.runtime);
+  assert.equal(f.calls.requests.length, 2, '解除したあとは始める');
+});
+
+test('A16: 引き継ぎの開始は、最後の await のあとで送信の予約を確かめ直し、予約を解放できるのは取った処理だけ', async () => {
+  const f = await started();
+  const gate = deferred();
+  f.state.measureGate = gate.promise;
+  const running = tick(f.runtime);
+  await settleLoop();
+  const reservation = f.runtime.handoff.reserveSend('1');
+  assert.equal(reservation.ok, true, '測っている間に、スマートフォンの送信が予約を取った');
+  gate.release();
+  await running;
+  assert.equal(f.calls.requests.length, 0, '予約の間は要点を頼まない');
+  assert.equal(f.runtime.handoff.reserveSend('1').ok, false, '開始処理が予約を解放していない');
+  f.state.measureGate = null;
+  reservation.release();
+  reservation.release();
+  f.state.time += 20_000;
+  await tick(f.runtime);
+  assert.equal(f.calls.requests.length, 1, '予約が済めば始められる');
+  assert.equal(f.runtime.handoff.reserveSend('1').ok, true, '引き継ぎの開始処理が済んだあと、予約は空いている');
+});
+
+test('A16: 予約の持ち主でない処理が、別の予約を解放しない', async () => {
+  const f = await started();
+  const first = f.runtime.handoff.reserveSend('1');
+  first.release();
+  const second = f.runtime.handoff.reserveSend('1');
+  first.release();
+  assert.equal(f.runtime.handoff.reserveSend('1').ok, false, '古い予約の解放が、新しい予約を外さない');
+  second.release();
+  assert.equal(f.runtime.handoff.reserveSend('1').ok, true);
+});
+
+test('A17: 再起動で復元した候補の確認にも期限を設け、画面や状態を取れないまま超えたら元の会話へ戻す', async () => {
+  const f = fixture({ stored: switchingRecord(), overrides: { restore: restoreAs(CANDIDATE_TOKEN, ORIGINAL) } });
+  f.state.seen = true;
+  f.state.percent = 10;
+  f.state.screen = null;
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(f.view().handoff.phase, 'switching', '期限内は、同じ所有者の CLI の画面を取り直して待つ');
+  assert.equal(f.records.get('one').handoff.rollback, undefined);
+  for (let i = 0; i < 5; i += 1) { f.state.time += CONFIRM_TIMEOUT_MS / 2; await tick(f.runtime); }
+  assert.ok(f.calls.launches.length > 0, '期限を超えたら元の会話を開き直す');
+  assert.equal(f.calls.launches.at(-1).conversationId, ORIGINAL);
+  assert.equal(f.view().handoff, null, '開き直した CLI の生存を確かめて復旧を終える');
+  assert.equal(f.view().handoffNotice, 'failed');
+});
+
+test('A19: 停止の保存に失敗したら、実行中の引き継ぎの確認と期限は保たれる（保存に成功してから戻す）', async () => {
+  const f = await switching();
+  f.state.seen = false;
+  f.state.saveFailsStop = true;
+  await assert.rejects(f.runtime.stop('one'));
+  await tick(f.runtime);
+  assert.equal(f.view().handoff.phase, 'switching', '候補の確認を続ける');
+  assert.equal(f.records.get('one').handoff.rollback, undefined, '応答期限内の候補を巻き戻さない');
+  f.state.saveFailsStop = false;
+  f.state.seen = true;
+  await tick(f.runtime);
+  assert.equal(f.view().handoffNotice, 'done');
+});
+
+test('A3: 確定の直前に画面を照合し直し、古ければ取り直して、確かめられるまで確定しない', async () => {
+  const f = await switching();
+  f.state.seen = true;
+  f.state.screenCurrent = false;
+  await tick(f.runtime);
+  assert.equal(f.view().handoff.phase, 'switching', '古い画面のままでは確定しない');
+  assert.equal(f.view().conversationId, ORIGINAL);
+  f.state.screenCurrent = true;
+  await tick(f.runtime);
+  assert.equal(f.view().handoffNotice, 'done');
 });

@@ -169,16 +169,18 @@ test('引き継ぎの復旧に使う項目（rollbackToken・discardedTokens・�
     const files = createResidentFiles(dir);
     const token = '66666666-6666-4666-8666-666666666666';
     const base = { version: 1, id: 'one', engine: 'claude', stopped: true, status: 'stopped', termId: '1', conversationId: null, failures: 0, error: '', definitionHash: '' };
-    files.save({ ...base, discardedTokens: [token, 'bad token', token], handoffNotice: 'request-unconfirmed',
+    files.save({ ...base, discardedTokens: [token, 'bad token', token], handoffNotice: 'failed', handoffRequestPending: { requestId: token, token, at: 5 },
       handoff: { phase: 'switching', requestId: token, previousConversationId: null, startedAt: 1, candidateToken: token, rollback: true, rollbackToken: token } });
     const read = files.read('one');
     assert.deepEqual(read.discardedTokens, [token], '不正な値と重複は捨てる');
-    assert.equal(read.handoffNotice, 'request-unconfirmed');
+    assert.equal(read.handoffNotice, 'failed');
+    assert.deepEqual(read.handoffRequestPending, { requestId: token, token, at: 5 }, '依頼が残っているか未確認の印は、案内とは別に保存する');
     assert.equal(read.handoff.rollbackToken, token);
-    files.save({ ...base, discardedTokens: ['x'], handoffNotice: 'unknown-notice', handoff: { phase: 'switching', requestId: token, previousConversationId: null, startedAt: 1, rollbackToken: '../x' } });
+    files.save({ ...base, discardedTokens: ['x'], handoffNotice: 'request-unconfirmed', handoffRequestPending: { requestId: 'bad' }, handoff: { phase: 'switching', requestId: token, previousConversationId: null, startedAt: 1, rollbackToken: '../x' } });
     const bad = files.read('one');
     assert.equal(bad.discardedTokens, undefined);
-    assert.equal(bad.handoffNotice, undefined);
+    assert.equal(bad.handoffNotice, undefined, '案内に request-unconfirmed は使わない（別の値から出す）');
+    assert.equal(bad.handoffRequestPending, undefined);
     assert.equal(bad.handoff.rollbackToken, undefined);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

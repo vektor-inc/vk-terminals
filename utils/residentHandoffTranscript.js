@@ -12,30 +12,34 @@ const BEGIN = id => `<<<VK_HANDOFF_BEGIN ${id}>>>`;
 const END = id => `<<<VK_HANDOFF_END ${id}>>>`;
 
 /**
- * ファイルの末尾を最大 bytes バイト読む。シンボリックリンクと通常ファイル以外は読まない。途中から始まる最初の行は捨てる。
- * @param {string} file
- * @param {number} bytes
+ * ファイルの末尾（fromStart が真なら先頭）を最大 bytes バイト読む。シンボリックリンクと通常ファイル以外は読まない。
+ * 本人の所有で、ほかの利用者が書き込めない記録だけを読む。途中で切れた行は捨てる。
  * @returns {string|null} 読めなければ null
  */
-function readTail(file, bytes = TAIL_BYTES) {
+function readRegion(file, bytes, fromStart) {
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) return null; // 本人の会話の記録だけを読む
+    if (process.platform !== 'win32' && (stat.mode & 0o022)) return null; // ほかの利用者が書き込める記録は読まない（所有者と書き込み権限の両方を確かめる）
     const length = Math.min(stat.size, bytes);
+    const offset = fromStart ? 0 : stat.size - length;
     const buffer = Buffer.alloc(length);
     let read = 0;
     while (read < length) {
-      const count = fs.readSync(fd, buffer, read, length - read, stat.size - length + read);
+      const count = fs.readSync(fd, buffer, read, length - read, offset + read);
       if (!count) break;
       read += count;
     }
     let text = buffer.subarray(0, read).toString('utf8');
-    if (stat.size > length) text = text.slice(text.indexOf('\n') + 1);
+    if (stat.size > length) text = fromStart ? text.slice(0, text.lastIndexOf('\n') + 1) : text.slice(text.indexOf('\n') + 1);
     return text;
   } catch (_) { return null; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (_) { /* 閉じられなければ捨てる */ } }
 }
+const readTail = (file, bytes = TAIL_BYTES) => readRegion(file, bytes, false);
+/** ファイルの先頭を最大 bytes バイト読む（新しい会話の最初のターンを読むため）。 */
+const readHead = (file, bytes = TAIL_BYTES) => readRegion(file, bytes, true);
 
 /**
  * Claude Code の会話の記録のパスを探す（<設定フォルダ>/projects/<作業フォルダ名>/<会話 ID>.jsonl）。
@@ -149,58 +153,61 @@ function codexLastUsage(text) {
   return null;
 }
 
-/** Claude Code の assistant の 1 件が、最終応答の本文として読めるか（ツール呼び出しを伴わない文章だけを持つか）。 */
-function claudeFinalText(entry) {
-  const content = entry?.message?.content;
-  if (entry?.type !== 'assistant' || !Array.isArray(content) || entry.message?.stop_reason === 'tool_use') return null;
-  if (content.some(block => block?.type === 'tool_use')) return null;
-  const texts = content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text);
+const textOf = (content, type) => (Array.isArray(content) ? content.filter(block => block?.type === type && typeof block.text === 'string').map(block => block.text) : []);
+const isToolResultEntry = entry => Array.isArray(entry?.message?.content) && entry.message.content.some(block => block?.type === 'tool_result');
+
+/**
+ * Claude Code: 最初のターン（最初の利用者の発言から、次の利用者の発言の前まで）の最終本文。
+ * ターンの終了を示す値（最後の assistant の stop_reason が end_turn）があり、ツール呼び出しを伴わないときだけ返す。値が無い版・書きかけは null（確定しない側）。
+ */
+function claudeFirstTurnFinal(entries) {
+  const relevant = entries.filter(entry => (entry?.type === 'assistant' || entry?.type === 'user') && entry.isSidechain !== true);
+  const isPrompt = entry => entry.type === 'user' && !isToolResultEntry(entry) && entry.isMeta !== true;
+  const start = relevant.findIndex(isPrompt);
+  if (start < 0) return null;
+  let end = relevant.length;
+  for (let i = start + 1; i < relevant.length; i += 1) if (isPrompt(relevant[i])) { end = i; break; }
+  const assistants = relevant.slice(start + 1, end).filter(entry => entry.type === 'assistant');
+  const last = assistants[assistants.length - 1];
+  if (!last || last.message?.stop_reason !== 'end_turn') return null;
+  const id = last.message?.id;
+  const sameMessage = id ? assistants.filter(entry => entry.message?.id === id) : [last];
+  if (sameMessage.some(entry => Array.isArray(entry.message?.content) && entry.message.content.some(block => block?.type === 'tool_use'))) return null;
+  const texts = sameMessage.flatMap(entry => textOf(entry.message?.content, 'text'));
   return texts.length ? texts.join('\n') : null;
 }
 
 /**
- * 最終応答の文章を古い順に返す（途中経過の文章・ツール呼び出しの前の文章は含めない）。
- *  Claude Code: ツール呼び出しを伴わない assistant の文章で、次の記録が無い、または利用者の発言（ツールの結果ではない）のもの。
- *  Codex: 1 回の依頼の終了（task_complete）の最後の返答、または final_answer の段階の返答。
+ * Codex: 最初のターン（最初の task_started）の終了（同じ turn_id の task_complete）の最後の返答。開始・終了の記録が無い版は null。
  */
-function finalResponses(engine, text) {
+function codexFirstTurnFinal(entries) {
+  const started = entries.find(entry => entry?.type === 'event_msg' && entry.payload?.type === 'task_started');
+  if (!started) return null;
+  const turnId = started.payload.turn_id;
+  const complete = entries.slice(entries.indexOf(started) + 1).find(entry => entry?.type === 'event_msg' && entry.payload?.type === 'task_complete'
+    && (turnId === undefined || entry.payload.turn_id === turnId));
+  return complete && typeof complete.payload.last_agent_message === 'string' ? complete.payload.last_agent_message : null;
+}
+
+/** 新しい会話の最初のターンの最終本文。最初のターンが終わっていない・読み取れないときは null。 */
+function firstTurnFinal(engine, text) {
   const entries = parseLines(text);
-  const finals = [];
-  if (engine === 'claude') {
-    const relevant = entries.filter(entry => entry?.type === 'assistant' || entry?.type === 'user');
-    relevant.forEach((entry, index) => {
-      const body = claudeFinalText(entry);
-      if (body === null) return;
-      const next = relevant[index + 1];
-      const nextContent = next?.message?.content;
-      const nextIsToolResult = Array.isArray(nextContent) && nextContent.some(block => block?.type === 'tool_result');
-      if (!next || (next.type === 'user' && !nextIsToolResult)) finals.push(body);
-    });
-    return finals;
-  }
-  for (const entry of entries) {
-    if (entry?.type === 'event_msg' && entry.payload?.type === 'task_complete' && typeof entry.payload.last_agent_message === 'string') finals.push(entry.payload.last_agent_message);
-    else if (entry?.type === 'response_item' && entry.payload?.type === 'message' && entry.payload.role === 'assistant' && entry.payload.phase === 'final_answer' && Array.isArray(entry.payload.content)) {
-      const body = entry.payload.content.filter(block => block?.type === 'output_text' && typeof block.text === 'string').map(block => block.text).join('\n');
-      if (body) finals.push(body);
-    }
-  }
-  return finals;
+  return engine === 'claude' ? claudeFirstTurnFinal(entries) : codexFirstTurnFinal(entries);
 }
 
 /**
- * 新しい会話の最終応答の末尾の行が、完了印と完全に一致するか。途中経過・引用・文中の言及では確定しない。
+ * 新しい会話の最初のターンの最終本文の末尾の行が、完了印と完全に一致するか。後続のターン・途中経過・引用・文中の言及では確定しない。
  * 空行を除いた最後の行だけを見る（行の前後の空白は許さない）。
  */
 function finalAckSeen(engine, text, mark) {
   if (typeof mark !== 'string' || !mark) return false;
-  return finalResponses(engine, text).some(body => {
-    const lines = body.replace(/\r/g, '').split('\n').filter(line => line.trim() !== '');
-    return lines.length > 0 && lines[lines.length - 1] === mark;
-  });
+  const body = firstTurnFinal(engine, text);
+  if (body === null) return false;
+  const lines = body.replace(/\r/g, '').split('\n').filter(line => line.trim() !== '');
+  return lines.length > 0 && lines[lines.length - 1] === mark;
 }
 
 module.exports = {
   TAIL_BYTES, MAX_SUMMARY_BYTES, BEGIN, END,
-  readTail, claudeTranscriptFile, codexRolloutFile, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, finalResponses, finalAckSeen,
+  readTail, readHead, claudeTranscriptFile, codexRolloutFile, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, firstTurnFinal, finalAckSeen,
 };

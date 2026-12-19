@@ -4895,8 +4895,12 @@ function presentPaneStatus(t) {
   return getStatusPresentation(t?.displayStatus || 'idle', t?.apiPaneNote);
 }
 
-// 引き継ぎの案内の帯（常駐ペインの上部）。ペインの描き直しのたびに作り直されるため、書きかけの文は常駐エージェントごとに控える。
+// 引き継ぎの案内の帯（常駐ペインの上部）。ペインの描き直しのたびに作り直されるため、下書きの本文・改訂番号・送信中の状態は、欄の部品ではなく常駐エージェントごとの共有の入れ物に持つ。
 const residentHandoffDrafts = new Map();
+function residentHandoffDraft(agentId) {
+  if (!residentHandoffDrafts.has(agentId)) residentHandoffDrafts.set(agentId, ResidentHandoffView.createDraftStore());
+  return residentHandoffDrafts.get(agentId);
+}
 function ensureResidentHandoffBand(paneEl, t) {
   if (paneEl.residentHandoffBand) return paneEl.residentHandoffBand;
   const agentId = residentSidebar?.agentIdForTermId(t.termId);
@@ -4904,8 +4908,7 @@ function ensureResidentHandoffBand(paneEl, t) {
   if (!agentId || !container) return null;
   const band = ResidentHandoffView.createBand(document, {
     agentId,
-    getDraft: () => residentHandoffDrafts.get(agentId) || '',
-    setDraft: text => residentHandoffDrafts.set(agentId, text),
+    draft: residentHandoffDraft(agentId),
     onRetry: () => VKIpc.invoke('resident-agents:handoff-retry', agentId),
     onDismiss: () => VKIpc.invoke('resident-agents:handoff-dismiss', agentId),
     onAdd: text => VKIpc.invoke('resident-agents:handoff-pending-add', agentId, text),

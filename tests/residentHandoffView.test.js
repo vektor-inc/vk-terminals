@@ -85,11 +85,12 @@ function fakeDocument() {
 }
 function makeBand(overrides = {}) {
   const calls = { add: [], now: [], removed: [] };
-  let draft = '';
-  const band = View.createBand(fakeDocument(), { agentId: 'one', getDraft: () => draft, setDraft: text => { draft = text; }, onRetry() {}, onDismiss() {},
+  const store = View.createDraftStore();
+  const draft = () => store.text;
+  const band = View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry() {}, onDismiss() {},
     onAdd: async text => { calls.add.push(text); return { ok: true }; }, onSendNow: async text => { calls.now.push(text); return { ok: true }; },
     onRemove: id => calls.removed.push(id), ...overrides });
-  return { band, calls, draft: () => draft };
+  return { band, calls, draft, store };
 }
 const switching = extra => running({ handoff: { phase: 'switching' }, ...extra });
 
@@ -226,12 +227,75 @@ test('U9: 届いたか確認できない文があるときだけ、一覧の近�
   assert.match(band.queue.children[0].children[2].attrs['aria-label'], /^送信待ちの文を取り消す/);
 });
 
-test('依頼が入力欄に残っているか確認できないときの帯は、確かめる行動を書き、「今すぐやり直す」と「閉じる」を出す', () => {
+test('U12・依頼が入力欄に残っているか確認できないときの帯は、確かめる行動を書き、出口を「今すぐやり直す」に一本化する（「閉じる」を出さない）', () => {
   const model = View.bandModel(running({ handoffNotice: 'request-unconfirmed' }));
   assert.equal(model.kind, 'unconfirmed');
   assert.match(model.title, /入力欄に残っているか確認できません/);
   assert.match(model.text, /入力欄を確かめて/);
   assert.equal(model.retry, true);
-  assert.equal(model.dismiss, true);
+  assert.equal(model.dismiss, false, '閉じても自動の引き継ぎは再開しないが、出口は 1 つにする');
+  assert.match(model.text, /今すぐやり直す/);
   assert.equal(View.info(running({ handoffNotice: 'request-unconfirmed' })).notice, 'request-unconfirmed');
+});
+
+// ---- 3 回目の指摘 ----
+// 下書きの共有の入れ物（createDraftStore）があるときはそれを、無い版（23cdc8a）では従来の getDraft / setDraft を使う（旧コードで失敗を確かめるため、同じ書き方で両方に通す）。
+function sharedBands() {
+  let legacy = '';
+  const store = typeof View.createDraftStore === 'function' ? View.createDraftStore() : null;
+  const calls = { add: [] };
+  const gate = {};
+  const handlers = { agentId: 'one', getDraft: () => legacy, setDraft: text => { legacy = text; }, ...(store ? { draft: store } : {}), onRetry() {}, onDismiss() {},
+    onAdd: text => { calls.add.push(text); return new Promise(resolve => { gate.release = () => resolve({ ok: true }); }); }, onSendNow: async () => ({ ok: true }), onRemove() {} };
+  const document = fakeDocument();
+  return { make: () => View.createBand(document, handlers), shared: () => (store ? store.text : legacy), calls, gate };
+}
+
+test('A7: 送信を待つ間にペインをしまって開き直し（欄が作り直される）、新しい欄を編集しても、古い欄の成功応答がその編集を消さない', async () => {
+  const { make, shared, calls, gate } = sharedBands();
+  const first = make();
+  first.update(switching());
+  first.textarea.input('最初の文');
+  const sending = first.send.click(); // 応答を待つ
+  const second = make(); // ペインをしまって開き直した
+  second.update(switching());
+  assert.equal(second.textarea.value, '最初の文', '共有の下書きから欄を作る');
+  second.textarea.input('最初の文 と、新しく足した文');
+  gate.release();
+  await sending;
+  assert.deepEqual(calls.add, ['最初の文']);
+  assert.equal(shared(), '最初の文 と、新しく足した文', '書き換えたあとの下書きは、古い応答では空にならない');
+  assert.equal(second.textarea.value, '最初の文 と、新しく足した文');
+  second.update(switching());
+  assert.equal(second.textarea.value, '最初の文 と、新しく足した文', '次の描き直しでも消えない');
+});
+
+test('A7: 送信のあとに編集が無ければ、作り直された欄も含めて空になる', async () => {
+  const { make, shared, gate } = sharedBands();
+  const first = make();
+  first.update(switching());
+  first.textarea.input('送る文');
+  const sending = first.send.click();
+  const second = make();
+  second.update(switching());
+  gate.release();
+  await sending;
+  assert.equal(shared(), '');
+  assert.equal(second.textarea.value, '', '作り直された欄にも反映する');
+});
+
+test('U12: 「今すぐやり直す」を確かめられず断られたときは、案内と操作を残し、理由を知らせる', async () => {
+  const results = [{ ok: false, reason: 'input-not-empty' }, { ok: false, reason: 'unconfirmed' }, { ok: true }];
+  const { band } = makeBand({ onRetry: async () => results.shift() });
+  band.update(running({ handoffNotice: 'request-unconfirmed' }));
+  assert.equal(band.dismiss.hidden, true, '閉じるは出さない');
+  assert.equal(band.retry.hidden, false);
+  await band.retry.click();
+  assert.equal(band.retryNote.hidden, false);
+  assert.match(band.retryNote.textContent, /まだ文字があります/);
+  assert.equal(band.element.hidden, false, '案内を残す');
+  await band.retry.click();
+  assert.match(band.retryNote.textContent, /確かめられませんでした/);
+  await band.retry.click();
+  assert.equal(band.retryNote.hidden, true);
 });

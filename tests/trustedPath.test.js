@@ -79,3 +79,18 @@ test('statusline のファイルは、専用フォルダの親から確かめ、
     assert.equal(writeContext(path.join(root, 'background-work-link', 'context.json'), { percent: 1 }), false, '専用フォルダがリンクなら書かない');
   } finally { fs.chmodSync(root, 0o755); fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('A13: 起点より上の祖先も、本人か root の所有で、ほかの利用者が書き込めないこと（スティッキービット付きは可）を確かめる', () => {
+  const root = temp();
+  try {
+    const origin = path.join(root, 'config');
+    fs.mkdirSync(path.join(origin, 'sub'), { recursive: true });
+    assert.equal(trusted.trustedDirectory(origin, ['sub']), path.join(origin, 'sub'), '通常の置き場（macOS・Linux の一時フォルダ配下）は今までどおり使える');
+    fs.chmodSync(root, 0o777); // 起点の親が、ほかの利用者に書き込める
+    assert.equal(trusted.trustedDirectory(origin, ['sub']), null, '起点の親が書き込み可能なら信頼しない');
+    fs.chmodSync(root, 0o1777); // スティッキービット付き（共有の一時フォルダと同じ）
+    assert.equal(trusted.trustedDirectory(origin, ['sub']), path.join(origin, 'sub'), 'スティッキービット付きは認める');
+    fs.chmodSync(root, 0o775);
+    assert.equal(trusted.trustedDirectory(origin, []), null, 'グループが書き込める祖先も信頼しない');
+  } finally { fs.chmodSync(root, 0o755); fs.rmSync(root, { recursive: true, force: true }); }
+});

@@ -209,8 +209,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (!stillCurrent) return handoffRun ? 'ok' : undefined;
       transition(entry, { status: 'running', needsRestart: false });
       entry.liveConfirmed = false;
-      publishSafe(entry); // CLI はもう起動している。保存の失敗を起動の失敗として数えず、保存は次の機会にやり直す。
       if (!handoffRun) delete entry.record.discardedTokens; // 取りやめた候補の CLI は、この起動で終了した。復旧は、開き直した CLI の生存確認（onLiveConfirmed）が終える。
+      publishSafe(entry); // CLI はもう起動している。保存の失敗を起動の失敗として数えず、保存は次の機会にやり直す。
       return 'ok';
     } catch (error) {
       console.warn('Resident launch:', error.message);
@@ -508,7 +508,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     // （失敗を返した要求が、あとの周期の確認で実行されない）。
     const candidate = { record: { ...entry.record }, needsRestart: entry.needsRestart, liveConfirmed: entry.liveConfirmed };
     // 停止を求められている常駐の「再開」: 所有しているペインが残っていて、起動し直す印がもともと無いときは、理由によらず、CLI をそのまま使えるかを次の生存確認に任せる。
-    const keepPane = !stopped && entry.record.stopped && !!entry.record.termId && !!entry.token && !entry.needsRestart;
+    // 破棄する候補（取りやめた引き継ぎの新しい会話）のペインは残さない。元の会話で起動し直す。
+    const keepPane = !stopped && entry.record.stopped && !!entry.record.termId && !!entry.token && !entry.needsRestart && steps?.isDiscarded(entry, entry.token) !== true;
     if (!stopped) retry(candidate, { keepPane });
     candidate.record.stopped = stopped;
     steps?.abortForStop(entry, candidate.record, { resume: !stopped }); // 引き継ぎの途中の停止は、引き継ぎをやめて元の会話を保つ（外す候補のトークンも同じ保存で残す）。
@@ -519,6 +520,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       }
     }
     entry.revision++;
+    steps?.commitAbort(entry); // 保存に成功してから、実行中の引き継ぎの値を戻す（保存に失敗したときは、確認と期限をそのまま続ける）。
     Object.assign(entry.record, candidate.record);
     for (const key of HANDOFF_KEYS) if (!(key in candidate.record)) delete entry.record[key];
     entry.needsRestart = candidate.needsRestart;
@@ -617,7 +619,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       sendNow(id, text) { const entry = entries.get(id); return entry?.desired && steps ? steps.sendNow(entry, text) : Promise.resolve({ ok: false, reason: 'unavailable' }); },
       addPending(id, text) { const entry = entries.get(id); return entry?.desired && steps ? steps.addPending(entry, text) : { ok: false, reason: 'not-found' }; },
       removePending(id, itemId) { const entry = entries.get(id); if (entry?.desired && steps) steps.removePending(entry, itemId); },
-      retryNow(id) { const entry = entries.get(id); if (entry?.desired && steps) steps.retryNow(entry); },
+      retryNow(id) { const entry = entries.get(id); return entry?.desired && steps ? steps.retryNow(entry) : Promise.resolve({ ok: false, reason: 'unavailable' }); },
       dismiss(id) { const entry = entries.get(id); if (entry?.desired && steps) steps.dismissNotice(entry); },
     },
     isClosed: () => closed,

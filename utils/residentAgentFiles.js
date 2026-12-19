@@ -60,7 +60,12 @@ function sanitizeHandoff(value) {
   }
   if (Number.isSafeInteger(value.handoffFailures) && value.handoffFailures > 0 && value.handoffFailures <= 3) out.handoffFailures = value.handoffFailures;
   if (Number.isFinite(value.handoffRetryAt) && value.handoffRetryAt > 0) out.handoffRetryAt = value.handoffRetryAt;
-  if (['done', 'cancelled', 'failed', 'halted', 'request-unconfirmed'].includes(value.handoffNotice)) out.handoffNotice = value.handoffNotice;
+  if (['done', 'cancelled', 'failed', 'halted'].includes(value.handoffNotice)) out.handoffNotice = value.handoffNotice;
+  // 要点の依頼が入力欄に残っているか未確認の印。案内の表示とは別に、貼り付けの直前から、受理か除去を確かめるまで保つ（CLI の世代はトークンで見分ける）。
+  const pending = value.handoffRequestPending;
+  if (pending && typeof pending === 'object' && isValidConversationId(pending.requestId)) {
+    out.handoffRequestPending = { requestId: pending.requestId, ...(isValidConversationId(pending.token) ? { token: pending.token } : {}), ...(Number.isFinite(pending.at) && pending.at > 0 ? { at: pending.at } : {}) };
+  }
   if (Number.isFinite(value.handoffNoticeAt) && value.handoffNoticeAt > 0) out.handoffNoticeAt = value.handoffNoticeAt;
   if (value.handoffHalted === true) out.handoffHalted = true;
   // 引き継いだ直後の測定待ち・止めた理由は、対象の会話 ID にひも付ける（アプリの再起動をまたいでも、別の会話には効かせない）。

@@ -638,16 +638,24 @@ async function send(termId, input) {
   }
 }
 
-// 入力欄の下書きの改訂番号。利用者の入力のたびに 1 つ進める。送信の前に控え、成功したときに変わっていなければ、送った文のまま（変更なし）として空にする。
-// 文字列の前方一致で「送った文」を見分けない（選び直して書き換えた文の先頭だけが消えるため）。
-function watchDraft(field) {
-  field._draftRevision = 0;
-  field.addEventListener("input", function() { field._draftRevision += 1; });
+// 入力欄の下書きの本文・改訂番号は、欄の部品（カードの描き直しで作り直される）ではなく、ペイン・欄の種類ごとの共有の入れ物に持つ。
+// 利用者の入力のたびに改訂番号を 1 つ進める。送信の前に控え、成功したときに変わっていなければ、送った文のまま（変更なし）として空にする。
+// 文字列の前方一致で「送った文」を見分けない（選び直して書き換えた文の先頭だけが消えるため）。欄が作り直されても、今の欄へ本文を戻す。
+var drafts = {};
+function draftStore(key) { return drafts[key] || (drafts[key] = { text: "", revision: 0, field: null }); }
+function watchDraft(field, key) {
+  var store = draftStore(key);
+  store.field = field;
+  field.value = store.text;
+  field.addEventListener("input", function() { store.revision += 1; store.text = field.value; });
 }
-function draftRevision(field) { return field._draftRevision || 0; }
-// 送信に成功したとき、送信のあとに変更が無い（改訂番号が同じ）ときだけ入力欄を空にする。待つ間に足した・書き換えた文は、そのまま残す。
-function clearSentDraft(field, revision) {
-  if (draftRevision(field) === revision) field.value = "";
+function draftRevision(key) { return draftStore(key).revision; }
+// 送信に成功したとき、送信のあとに変更が無い（共有の改訂番号が同じ）ときだけ、今の入力欄を空にする。待つ間に足した・書き換えた文は、そのまま残す。
+function clearSentDraft(key, revision) {
+  var store = draftStore(key);
+  if (store.revision !== revision) return;
+  store.text = ""; store.revision += 1;
+  if (store.field) store.field.value = "";
 }
 
 async function closeTerm(termId, label) {
@@ -1019,17 +1027,17 @@ function ensureCard(termId) {
   var inp = document.createElement("input");
   inp.type = "text"; inp.placeholder = "コマンド/テキスト"; inp.autocapitalize = "off";
   inp.autocomplete = "off"; inp.spellcheck = false;
-  watchDraft(inp);
+  watchDraft(inp, "card:" + termId);
   var sbtn = document.createElement("button"); sbtn.textContent = "送信";
   var sending = false;
   async function doSend() {
     var v = inp.value;
     if (v === "" || sending) return;
     sending = true;
-    var revision = draftRevision(inp);
+    var revision = draftRevision("card:" + termId);
     var ok = await send(termId, getChatMode(termId) === "chat" || nlToggle.checked ? v + "\r" : v);
     sending = false;
-    if (ok) clearSentDraft(inp, revision);
+    if (ok) clearSentDraft("card:" + termId, revision);
   }
   sbtn.addEventListener("click", doSend);
   inp.addEventListener("keydown", function(e) { if (e.key === "Enter") doSend(); });
@@ -1791,17 +1799,17 @@ async function openChatFull(id) {
   var question = document.createElement("div"); question.className = "chat-question"; bottom.appendChild(question);
   var sendrow = document.createElement("div"); sendrow.className = "sendrow";
   var input = document.createElement("input"); input.placeholder = "返信を入力";
-  watchDraft(input);
+  watchDraft(input, "full:" + id);
   var button = document.createElement("button"); button.textContent = "送信";
   var submitting = false;
   async function submit() {
     var v = input.value;
     if (!v || submitting) return;
     submitting = true;
-    var revision = draftRevision(input);
+    var revision = draftRevision("full:" + id);
     var ok = await send(id, v + "\r");
     submitting = false;
-    if (ok) clearSentDraft(input, revision);
+    if (ok) clearSentDraft("full:" + id, revision);
   }
   button.addEventListener("click", submit);
   input.addEventListener("keydown", function(event) { if (event.key === "Enter") submit(); });

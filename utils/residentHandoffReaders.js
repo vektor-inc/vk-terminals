@@ -65,7 +65,8 @@ function createHandoffReaders({ claudeConfigDir = () => process.env.CLAUDE_CONFI
      */
     completionSeen(record, requestId) {
       if (!record.conversationId) return null;
-      const text = tail(record, transcript.TAIL_BYTES);
+      const file = transcriptFile(record);
+      const text = file ? transcript.readHead(file, transcript.TAIL_BYTES) : null; // 最初のターンは記録の先頭から読む
       return text === null ? null : transcript.finalAckSeen(record.engine, text, policy.ackMark(requestId));
     },
   };

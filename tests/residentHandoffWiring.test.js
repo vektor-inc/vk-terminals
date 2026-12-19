@@ -155,3 +155,21 @@ test('配線: 設定画面の「ブラウザが閉じていれば開かない」
   assert.match(app, /if \(focusFieldKey === INTERNAL_BROWSER_HOME_KEY && \(!internalBrowserOpen \|\| internalBrowserSidebar\.closest\('\[inert\]'\)\)\)/);
   assert.doesNotMatch(app, /if \(focusFieldKey && \(!internalBrowserOpen/);
 });
+
+test('配線（3 回目）: 分けて送る Enter は PTY と CLI の世代の両方が一致するときだけ送り、貼り付け中の送信は後始末を待ち、下書きは共有の入れ物に持つ', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  assert.match(main, /agentGenerations\.get\(String\(termId\)\) === sentGeneration/);
+  assert.match(main, /ptys\.get\(String\(termId\)\) === p && agentGenerations/);
+  assert.match(main, /first\.reason === 'requesting-summary'/);
+  assert.match(main, /first\.settled\.then/);
+  assert.match(main, /status === 'unconfirmed'/);
+  const app = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  assert.match(app, /draft: residentHandoffDraft\(agentId\)/);
+  assert.doesNotMatch(app, /getDraft|setDraft/);
+  const mobile = fs.readFileSync(path.join(__dirname, '../renderer/mobile.js'), 'utf8');
+  assert.match(mobile, /watchDraft\(inp, "card:" \+ termId\)/);
+  assert.match(mobile, /watchDraft\(input, "full:" \+ id\)/);
+  assert.match(mobile, /var drafts = \{\}/);
+});

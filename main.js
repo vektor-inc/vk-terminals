@@ -4925,85 +4925,106 @@ function startHttpApi() {
             res.end(JSON.stringify({ error: 'termId and input required' }));
             return;
           }
+          const sendMessage = termId => (residentRuntime?.handoff.reserveSend(String(termId)) || null);
           // 常駐エージェントの引き継ぎ（#731）: 段階 2/2 の間は溜めずに 409 を返す。段階 1/2 の入力は取りやめのきっかけとして覚える。
           // 本文と Enter を 1 つの送信として予約し、終わるまで、引き継ぎの開始・デスクトップの送信が割り込まないようにする。
-          const reservation = residentRuntime?.handoff.reserveSend(String(termId)) || null;
-          if (reservation && reservation.ok !== true) {
+          // 依頼の貼り付け中は、取りやめを記録したうえで、貼り付けの後始末が済むのを待ってから元の CLI へ渡す（依頼を除けたか確かめられなかったときは渡さない）。
+          const refuseInProgress = (message) => {
             res.writeHead(409, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'resident-handoff-in-progress', message: '常駐エージェントが会話を引き継いでいる間は送れません。済んでからもう一度送ってください。' }));
-            return;
-          }
-          releaseReservation = () => { try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); } };
-          residentRuntime?.handoff.noteUserInput(String(termId), input);
-          const conditionalRequest = validateConditionalEnterRequest(parsed);
-          if (conditionalRequest.conditional) {
-            if (!conditionalRequest.ok) {
+            res.end(JSON.stringify({ error: 'resident-handoff-in-progress', message }));
+          };
+          const IN_PROGRESS_MESSAGE = '常駐エージェントが会話を引き継いでいる間は送れません。済んでからもう一度送ってください。';
+          const dispatch = (reservation) => {
+            try {
+              if (reservation && reservation.ok !== true) { refuseInProgress(IN_PROGRESS_MESSAGE); return; }
+              releaseReservation = () => { try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); } };
+              residentRuntime?.handoff.noteUserInput(String(termId), input);
+              const conditionalRequest = validateConditionalEnterRequest(parsed);
+              if (conditionalRequest.conditional) {
+                if (!conditionalRequest.ok) {
+                  releaseReservation();
+                  res.writeHead(400, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({ error: conditionalRequest.error }));
+                  return;
+                }
+                const result = conditionalTerminalInput.writeEnter(conditionalRequest.request, {
+                  getPty: (id) => ptys.get(id),
+                  getGeneration: (id) => agentGenerations.get(id),
+                });
+                releaseReservation();
+                if (!result.ok) {
+                  const status = result.reason === 'pane-not-found' ? 404 : (result.reason === 'input-failed' ? 500 : 409);
+                  res.writeHead(status, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({
+                    error: result.reason,
+                    ...(result.currentGeneration !== undefined ? { currentGeneration: result.currentGeneration } : {}),
+                  }));
+                  return;
+                }
+                userInputRevisions.note(termId, '\r');
+                if (win && !win.isDestroyed()) {
+                  win.webContents.send('terminal:auto-input', termId);
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: true, termId: String(termId) }));
+                return;
+              }
+              const p = ptys.get(String(termId));
+              if (!p) {
+                releaseReservation();
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: `terminal ${termId} not found` }));
+                return;
+              }
+              // 認証済みの自動化経路は確認画面より先に入力しうるため、信頼確認の監視を止めない。
+              // 「本文 + 末尾 Enter」を 1 リクエストで受け取った場合は、本文と Enter を
+              // 別々の write に分割して送る（まとめて送ると Claude Code が末尾 \r を
+              // ペーストの改行として吸収し Enter 確定にならないため。SEND_ENTER_SPLIT_DELAY_MS 参照）。
+              userInputRevisions.note(termId, input);
+              const trailingNewline = input.match(/[\r\n]+$/);
+              const hasBodyBeforeNewline = trailingNewline && input.length > trailingNewline[0].length;
+              if (hasBodyBeforeNewline) {
+                const bodyPart = input.slice(0, input.length - trailingNewline[0].length);
+                const sentGeneration = agentGenerations.get(String(termId)); // 本文を書いた時点の CLI の世代。
+                p.write(bodyPart);
+                // 本文と Enter は 1 つの送信。Enter まで書けたときだけ成功を返す（予約が引き継ぎの開始を止めているため、待つ間に Enter を取りやめない）。
+                setTimeout(() => {
+                  let enterSent = false;
+                  // 待機中にターミナルが閉じられている可能性があるので、同じ端末か再確認する。
+                  // 同じ PTY で、CLI の世代も同じときだけ送る（同じ PTY のまま CLI が起動し直された場合に、別の CLI へ Enter を送らない）。
+                  if (ptys.get(String(termId)) === p && agentGenerations.get(String(termId)) === sentGeneration) {
+                    try { p.write(trailingNewline[0]); enterSent = true; } catch (writeError) { console.warn('Send Enter failed:', writeError.message); }
+                  }
+                  releaseReservation();
+                  if (win && !win.isDestroyed()) win.webContents.send('terminal:auto-input', termId);
+                  res.writeHead(enterSent ? 200 : 409, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify(enterSent ? { ok: true, termId } : { error: 'enter-not-sent', message: '本文は送りましたが、Enter を送れませんでした。会話を確かめてください。' }));
+                }, SEND_ENTER_SPLIT_DELAY_MS);
+                return;
+              }
+              p.write(input);
+              releaseReservation();
+              // renderer に通知（バッジ表示用）
+              if (win && !win.isDestroyed()) {
+                win.webContents.send('terminal:auto-input', termId);
+              }
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: true, termId }));
+            } catch (e) {
               releaseReservation();
               res.writeHead(400, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ error: conditionalRequest.error }));
-              return;
+              res.end(JSON.stringify({ error: 'invalid JSON' }));
             }
-            const result = conditionalTerminalInput.writeEnter(conditionalRequest.request, {
-              getPty: (id) => ptys.get(id),
-              getGeneration: (id) => agentGenerations.get(id),
-            });
-            releaseReservation();
-            if (!result.ok) {
-              const status = result.reason === 'pane-not-found' ? 404 : (result.reason === 'input-failed' ? 500 : 409);
-              res.writeHead(status, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({
-                error: result.reason,
-                ...(result.currentGeneration !== undefined ? { currentGeneration: result.currentGeneration } : {}),
-              }));
-              return;
-            }
-            userInputRevisions.note(termId, '\r');
-            if (win && !win.isDestroyed()) {
-              win.webContents.send('terminal:auto-input', termId);
-            }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true, termId: String(termId) }));
+          };
+          const first = sendMessage(termId);
+          if (first && first.reason === 'requesting-summary') {
+            first.settled.then((status) => {
+              if (status === 'unconfirmed') { refuseInProgress('引き継ぎの依頼が入力欄に残っているか確認できないため、送れません。会話の入力欄を確かめてください。'); return; }
+              dispatch(sendMessage(termId));
+            }).catch(() => { if (!res.headersSent) refuseInProgress(IN_PROGRESS_MESSAGE); });
             return;
           }
-          const p = ptys.get(String(termId));
-          if (!p) {
-            releaseReservation();
-            res.writeHead(404, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: `terminal ${termId} not found` }));
-            return;
-          }
-          // 認証済みの自動化経路は確認画面より先に入力しうるため、信頼確認の監視を止めない。
-          // 「本文 + 末尾 Enter」を 1 リクエストで受け取った場合は、本文と Enter を
-          // 別々の write に分割して送る（まとめて送ると Claude Code が末尾 \r を
-          // ペーストの改行として吸収し Enter 確定にならないため。SEND_ENTER_SPLIT_DELAY_MS 参照）。
-          userInputRevisions.note(termId, input);
-          const trailingNewline = input.match(/[\r\n]+$/);
-          const hasBodyBeforeNewline = trailingNewline && input.length > trailingNewline[0].length;
-          if (hasBodyBeforeNewline) {
-            const bodyPart = input.slice(0, input.length - trailingNewline[0].length);
-            p.write(bodyPart);
-            // 本文と Enter は 1 つの送信。Enter まで書けたときだけ成功を返す（予約が引き継ぎの開始を止めているため、待つ間に Enter を取りやめない）。
-            setTimeout(() => {
-              let enterSent = false;
-              // 待機中にターミナルが閉じられている可能性があるので、同じ端末か再確認する。
-              if (ptys.get(String(termId)) === p) {
-                try { p.write(trailingNewline[0]); enterSent = true; } catch (writeError) { console.warn('Send Enter failed:', writeError.message); }
-              }
-              releaseReservation();
-              if (win && !win.isDestroyed()) win.webContents.send('terminal:auto-input', termId);
-              res.writeHead(enterSent ? 200 : 409, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify(enterSent ? { ok: true, termId } : { error: 'enter-not-sent', message: '本文は送りましたが、Enter を送れませんでした。会話を確かめてください。' }));
-            }, SEND_ENTER_SPLIT_DELAY_MS);
-            return;
-          }
-          p.write(input);
-          releaseReservation();
-          // renderer に通知（バッジ表示用）
-          if (win && !win.isDestroyed()) {
-            win.webContents.send('terminal:auto-input', termId);
-          }
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, termId }));
+          dispatch(first);
         } catch (e) {
           releaseReservation();
           res.writeHead(400, { 'Content-Type': 'application/json' });

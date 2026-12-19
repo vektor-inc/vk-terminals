@@ -21,9 +21,11 @@ const last = args[args.length-1];
 const first = typeof last === 'string' && /\\.handoff /.test(last) ? last : null;
 fs.appendFileSync(path.join(home,'launches.jsonl'),JSON.stringify({args,id,pid:process.pid,first})+'\\n');
 function reply(text, tokens) {
-  fs.appendFileSync(file, JSON.stringify({type:'assistant',message:{role:'assistant',content:[{type:'text',text}],usage:{input_tokens:tokens,cache_creation_input_tokens:0,cache_read_input_tokens:0}}})+'\\n');
+  fs.appendFileSync(file, JSON.stringify({type:'assistant',message:{id:crypto.randomUUID(),role:'assistant',content:[{type:'text',text}],stop_reason:'end_turn',usage:{input_tokens:tokens,cache_creation_input_tokens:0,cache_read_input_tokens:0}}})+'\\n');
 }
 if (first) {
+  // 実際の記録と同じく、最初のターンは利用者の発言（要点を読む指示）から始まる。
+  fs.appendFileSync(file, JSON.stringify({type:'user',message:{role:'user',content:[{type:'text',text:first}]}})+'\\n');
   // 新しい会話の最初の応答を遅らせる・応答せずに終了する（段階 2/2 の時間を作る）。
   if (process.env.HANDOFF_FIRST_EXIT_MS) setTimeout(() => process.exit(1), Number(process.env.HANDOFF_FIRST_EXIT_MS));
   else setTimeout(() => {

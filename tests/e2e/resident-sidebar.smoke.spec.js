@@ -3732,19 +3732,18 @@ test('ブラウザの全面表示で隠れている常駐の実行中は読み�
     await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
     await waitShownPaneFocused(win);
     const paneId = await win.evaluate(() => paneFocusMode.selectedId);
-    await watchLive(win);
     // 全面表示になる幅（560px 未満）は、ウィンドウの最小幅（600px）より狭いため、最小幅を外してから狭める。
+    // 幅を変えると端末の大きさが変わり、CLI が画面を描き直した出力で「実行中」になることがある（見えている間の本当の変化）。
+    // その遅れた出力が確かめの途中で状態を変えないよう、幅の変更と出力の落ち着きの確認を、監視を始める前に済ませる。
     await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setMinimumSize(300, 300));
     const outputBeforeResize = await win.evaluate(id => terminals[id].lastOutputTime || 0, paneId);
     await setWindowWidth(running, 500);
     await waitWidth(win, 500);
-    // 幅を変えると端末の大きさが変わり、CLI が画面を描き直した出力で「実行中」になることがある（見えている間の本当の変化なので、読み上げる）。
-    // 全面表示に入る前にそれが落ち着くまで待つ（待機中で、最後の出力から十分に時間が経つまで）。落ち着いたあとの変化だけを、隠れている間の変化として確かめる。
-    // 端末の大きさの変更が CLI へ届いて出力が来るのは、幅が変わったあとの少し先。先に出力が来るのを待ってから落ち着くのを待つ（出力が来なければ2秒で諦める）。
-    await expect.poll(() => win.evaluate(([id, before]) => (terminals[id].lastOutputTime || 0) > before, [paneId, outputBeforeResize]), { timeout: 2000 }).toBe(true).catch(() => {});
+    // 描き直しの出力が実際に届くのを待つ（待ちは握りつぶさない）。そのあと、待機中で、最後の出力から十分に時間が経つまで待つ。
+    await expect.poll(() => win.evaluate(([id, before]) => (terminals[id].lastOutputTime || 0) > before, [paneId, outputBeforeResize]), { timeout: 20000 }).toBe(true);
     await expect.poll(() => win.evaluate(id => terminals[id].displayStatus === 'idle' && Date.now() - (terminals[id].lastOutputTime || 0) > 500, paneId), { timeout: 20000 }).toBe(true);
-    await flushLive(win, 'MARK-A119-6');
-    const resizeSentences = await statusSentences(win);
+    // ここから監視を始める。以降の状態の変化は、テストが注入したものだけ。
+    await watchLive(win);
     await win.evaluate(() => setInternalBrowserOpen(true));
     await expect(win.locator('#root')).toHaveClass(/internal-browser-overlay/);
     const startRunning = () => win.evaluate(id => { terminals[id].lastOutputTime = Date.now(); recomputeStatus(id); }, paneId);
@@ -3754,10 +3753,10 @@ test('ブラウザの全面表示で隠れている常駐の実行中は読み�
     await win.evaluate(() => setInternalBrowserOpen(false));
     await expect(win.locator('#root')).not.toHaveClass(/internal-browser-overlay/);
     await flushLive(win, 'MARK-A119-7');
-    // 全面表示で隠れている間の「実行中」は読み上げていない（幅の変更で見えている間に読んだ分は、全面表示に入る前に出ているので除く）。
-    expect(await statusSentences(win)).toEqual(resizeSentences);
+    // 全面表示で隠れている間の「実行中」は読み上げていない。
+    expect(await statusSentences(win)).toEqual([]);
     await startRunning();
-    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual([...resizeSentences, 'Alphaが実行中になりました']);
+    await expect.poll(() => statusSentences(win), { timeout: 10000 }).toEqual(['Alphaが実行中になりました']);
   } finally { await closeApp(running); }
 });
 
@@ -3946,16 +3945,56 @@ for (const typing of [false, true]) {
   });
 }
 
-// @title 停止の応答待ちの間に表示中のペインが終了しても、新しいペインを勝手に表示しない（A127）
-// @check 利用者の停止の操作中にペインが終了したら、復旧待ちを登録せず、あとからペインができても表示しない。
-test('停止の応答待ちの間にペインが終了しても、新しいペインを表示しない', async () => {
+// @title 停止の応答待ちの間に表示中のペインが終了しても、復旧待ちを登録しない（A127 / A130）
+// @check 利用者の停止の操作中にペインが終了したら、終了の直後に復旧待ちが登録されておらず、あとからペインができても表示しない。
+test('停止の応答待ちの間にペインが終了しても、復旧待ちを登録せず、新しいペインを表示しない', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha')]);
   const { win } = running;
   try {
+    await waitResidentsRunning(running, 1);
+    // 復旧待ちの登録（arm）を数える。停止の応答は止めたまま、旧ペインが終了した直後に登録が無いことを確かめる。
+    await win.evaluate(() => { window.__armCalls = []; const arm = residentHandoff.arm.bind(residentHandoff); residentHandoff.arm = (...args) => { window.__armCalls.push(args[0]); return arm(...args); }; });
     await startOperationWithShownPane(running, 'stop');
-    // 停止の処理そのものは実行済みで、応答だけを止めている。ペインが片付いたあとに、新しいペインが表示されないことを確かめる。
+    // 停止の処理そのものは実行済みで、応答だけを止めている。ペインが片付いた直後（登録は片付けの中で同期的に行われる）を確かめる。
     await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(0);
+    expect(await win.evaluate(() => window.__armCalls)).toEqual([]);
     await win.waitForTimeout(1500);
     expect(await shownResidentCount(win)).toBe(0);
   } finally { await releaseOperationReply(running, 'stop').catch(() => {}); await closeApp(running); }
 });
+
+// ---- A128: 予期しない終了の復旧で、通常のペインが格納されても、フォーカスを body に残さない ----
+for (const layout of ['サイドバーを閉じている', '常駐と格納のグループを折りたたんでいる']) {
+  // @title 「しまう」にいたとき、復旧で通常のペインが格納されても、フォーカスは body に残らない（A128）
+  // @check 常駐ペインの「しまう」にフォーカスがある状態でペインが予期せず終了し復旧しても、フォーカスは body に残らず、利用者の次の入力の行き先がある。
+  test(`「しまう」にいる間に予期せず終了して復旧しても、フォーカスは body に残らない（${layout}）`, async () => {
+    const running = await launch([residentDefinition('a1', 'Alpha')]);
+    const { win } = running;
+    try {
+      await waitResidentsRunning(running, 1);
+      await card(win, 'a1').locator('.resident-card-main').click();
+      await waitShownPaneFocused(win);
+      await expect.poll(async () => (await states(win)).find(s => s.id === 'a1')?.liveConfirmed, { timeout: 30000 }).toBe(true);
+      if (layout === 'サイドバーを閉じている') {
+        await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+        await expect.poll(() => sidebarInert(win)).toBe(true);
+        await win.waitForTimeout(800);
+      } else {
+        for (const id of ['resident-agents', 'pane-stash']) {
+          if (await win.locator(`#${id}:not(.collapsed) .sidebar-section-toggle`).count()) await win.locator(`#${id}:not(.collapsed) .sidebar-section-toggle`).click();
+          await expect(win.locator(`#${id}.collapsed`)).toHaveCount(1);
+        }
+      }
+      await win.evaluate(() => document.querySelector('.btn-resident-hide')?.focus());
+      const old = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
+      await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), old);
+      await expect.poll(() => win.evaluate(old => !!paneFocusMode?.resident && terminals[paneFocusMode.selectedId].termId !== old, old), { timeout: 70000 }).toBe(true);
+      await win.waitForTimeout(500);
+      expect(await focusIsLost(win)).toBe(false);
+    } finally {
+      // グループの折りたたみは Electron の localStorage（実環境の開発用プロファイル）へ残るため、他のテストへ持ち越さないよう消す。
+      await win.evaluate(() => localStorage.removeItem('vkt.sidebarSectionsCollapsed')).catch(() => {});
+      await closeApp(running);
+    }
+  });
+}

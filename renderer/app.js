@@ -6038,6 +6038,9 @@ function showRecoveredResidentPane(paneId, typingInTerminal) {
     // （表示の切り替えで常駐ペインへ移った選択のままだと、打つ先と新しいペインの引き継ぎ元が食い違う）。
     // focusPane は選択・枠・入力欄のフォーカスだけを変え、格納の解除や表示の切り替え・操作の記録は起こさない。
     if (keepOpenFor && terminalPaneIdOfFocus() === keepOpenFor) focusPane(keepOpenFor);
+    // 描き直しの前にフォーカスがどこかにあり（before が非 null。body なら null）、いまは失われたままなら、「しまう」のあとと同じ行き先へ移す
+    // （通常ペインが閉じたサイドバーなどへ格納され戻せないときに body に残さない）。入力中だった・別の場所にいた場合は動かさない。
+    if (before && isFocusLost()) focusAfterResidentHidden();
     return;
   }
   const generation = residentHandoff.generation();

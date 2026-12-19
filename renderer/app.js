@@ -5871,7 +5871,8 @@ function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepX
     if (!focus) return;
     if (isResidentShown(paneId)) focusPane(paneId);
     // 描画を待つ間に表示が取り消されていたら、フォーカスを body に残さない（端末の入力欄へは移さない）。
-    else if (isFocusLost()) document.getElementById('menu-btn')?.focus();
+    // サイドバーが inert になった直後は、中の要素が activeElement に残ったまま、あとのフォーカスの補正で body へ落ちる。inert の中も「失われた」とみなす。
+    else if (isFocusLost() || document.activeElement?.closest('[inert]')) document.getElementById('menu-btn')?.focus();
   });
 }
 

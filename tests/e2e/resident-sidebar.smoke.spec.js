@@ -4579,7 +4579,8 @@ test('幅600で表示の直後に取り消されても、フォーカスはメ�
       hideResidentPane({ focus: 'caller' });
     });
     await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    expect(await win.evaluate(() => document.activeElement?.id)).toBe('menu-btn');
+    await win.waitForTimeout(300);
+    expect(await win.evaluate(() => { const el = document.activeElement; return el?.id || `${el?.tagName}.${el?.className}|inert=${document.getElementById('sidebar')?.inert}|open=${sidebarOpen}`; })).toBe('menu-btn');
   } finally { await closeApp(running); }
 });
 

@@ -249,6 +249,13 @@
       }, Math.max(0, announcedAt + ANNOUNCE_GAP_MS - Date.now()));
     }
 
+    // まだ読み上げ領域へ入れていない文（キューに残っているもの）を取り下げる。すでに読み終えた文は取り消さない。
+    function retract(text) {
+      announceQueue = announceQueue.filter(queued => queued !== text);
+    }
+    // 最新の状態が、停止の失敗（異常・stop-failed）の案内を状態の理由の文で出しているか。出しているときは、応答の失敗の文を重ねない。
+    const stopFailureShownByState = id => { const state = view.states.get(id); return state?.status === 'error' && state?.reason === 'stop-failed'; };
+
     const supported = () => view.availability.supported === true;
     const paneOf = state => (state?.termId ? getPane(state.termId) : null);
 
@@ -621,10 +628,10 @@
           // 停止の要求が受け付けられていれば（届いている最新の状態で stopped が true）、ランタイムが自動でやり直す。受け付けられていなければ、やり直しは起きないので利用者に促す。
           const accepted = view.states.get(id)?.stopped === true;
           const text = action === 'stop' ? (accepted ? TEXT.stopFailedRetrying : TEXT.stopFailed) : TEXT.resumeFailed;
-          if (action === 'stop') view.pendingStop.add(id);
-          view.failures.set(id, text);
+          if (action === 'stop') view.pendingStop.add(id); // 停止の完了を待つ登録は、案内のしかたによらず残す（あとで停止できたら「停止しました」を1回読む）。
           view.pendingResume.delete(id);
-          announce(text);
+          // 停止の失敗は、最新の状態が異常・stop-failed なら、状態の理由の文だけで案内する（応答の失敗の文は出さず、読み上げない）。
+          if (!(action === 'stop' && stopFailureShownByState(id))) { view.failures.set(id, text); announce(text); }
         }
       } finally {
         watch.stop();
@@ -656,6 +663,11 @@
       // 状態が変わったら前の失敗表示は消す。停止に失敗したあと、周期の確認で停止が完了した（状態の値は前後とも stopped のまま、ペインだけ無くなる）ときも消す。
       const stopCompleted = state.deleted !== true && !isStopCompleted(previous) && isStopCompleted(state);
       if (previous?.status !== state.status || stopCompleted) view.failures.delete(state.id);
+      // 先に届いていた応答の失敗の文は、停止の失敗の状態（異常・stop-failed）の理由の文と重なるため、消して、まだ読み上げていなければ取り下げる。
+      if (state.deleted !== true && stopFailureShownByState(state.id) && [TEXT.stopFailed, TEXT.stopFailedRetrying].includes(view.failures.get(state.id))) {
+        retract(view.failures.get(state.id));
+        view.failures.delete(state.id);
+      }
       // 停止の読み上げ待ち: 削除・停止へ向かわなくなった（再開された）なら外し、停止が完了したら一度だけ読み上げて外す。
       if (view.pendingStop.has(state.id)) {
         const agent = view.definitions.find(item => item.id === state.id);

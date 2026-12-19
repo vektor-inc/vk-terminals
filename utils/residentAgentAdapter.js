@@ -247,9 +247,19 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       console.warn('Resident conversation refresh:', error.message);
     }
   }
-  async function stop(record) {
+  // 所有の照合。一致しなければ停止しない。ふだんの停止と終了時の停止で共用する。
+  function ownerOf(record) {
     const owner = owners.get(record.termId);
     if (!owner || owner.token !== record.token) throw residentError('ownership-mismatch', 'Resident ownership mismatch');
+    return owner;
+  }
+  // アプリの終了時の停止: 所有の照合とペインの停止だけ。会話 ID の取り直し（同期の ps・lsof）も、起動票・結果・ログの削除もしない（次の起動の片付けが引き取る）。
+  async function stopForShutdown(record) {
+    ownerOf(record);
+    await stopPane(record.termId);
+  }
+  async function stop(record) {
+    const owner = ownerOf(record);
     await refreshCodexConversation(record, owner);
     await stopPane(record.termId);
     owners.delete(record.termId);
@@ -307,7 +317,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       throw error;
     }
   }
-  return { launch, stop, restore, alive, forget, handOff,
+  return { launch, stop, stopForShutdown, restore, alive, forget, handOff,
     async retainErrorPane(record, onPane = () => {}) {
       const pane = await createPane(record.cwd || getStartupDir());
       const termId = String(pane?.termId || '');

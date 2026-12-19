@@ -459,3 +459,47 @@ test('A152: 取り直しを待つ間に所有が外れたら、会話 ID を反�
   await adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }).catch(() => {});
   assert.deepEqual(remembered, []);
 });
+
+// A168・A172: アプリの終了時の停止は、所有の照合とペインの停止だけをする。会話の取り直し・起動票の削除はしない（次の起動の片付けが引き取る）。
+const shutdownPaths = f => ['', '.result', '.log'].map(suffix => f.file + suffix);
+async function shutdownFixture(t) {
+  const lookups = [];
+  const f = codexStopFixture(t, { findConversation: pid => { lookups.push(pid); return NEW_CONVERSATION; } });
+  atomicWrite(f.file + '.log', 'log');
+  const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+  f.adapter.setRuntime(runtime);
+  await runtime.reconcile({ agents: [codexAgent], error: '' });
+  return { f, runtime, lookups };
+}
+
+test('A168: 削除した常駐のペインはアプリの終了で停止するが、会話を探す処理は呼ばず、起動票・結果・ログは残す', async t => {
+  const second = await shutdownFixture(t);
+  // 終了の直前に削除が届いた状況: 調停より先にアプリの終了が始まる。
+  const deleting = second.runtime.reconcile({ agents: [], error: '' });
+  const closing = second.runtime.close();
+  await deleting; await closing;
+  assert.equal(second.lookups.length, 0); // 会話を探す処理（同期の ps・lsof）を呼ばない
+  assert.deepEqual(shutdownPaths(second.f).map(file => fs.existsSync(file)), [true, true, true]);
+  assert.equal(second.f.order.filter(step => step === 'stop').length, 1);
+  assert.equal(second.f.files.read('one') !== null, true); // 運用記録も消さない
+});
+
+test('A168: 終了時の停止は、所有が合わなければペインを停止しない', async t => {
+  const { f } = await shutdownFixture(t);
+  await assert.rejects(f.adapter.stopForShutdown({ termId: '9', token: OTHER }), /ownership mismatch/);
+  await assert.rejects(f.adapter.stopForShutdown({ termId: '8', token: TOKEN }), /ownership mismatch/);
+  assert.deepEqual(f.order, []);
+});
+
+test('A168: 終了時に残した起動票・結果・ログと運用記録は、次の起動で定義の無いものとして片付く', async t => {
+  const { f, runtime } = await shutdownFixture(t);
+  const deleting = runtime.reconcile({ agents: [], error: '' });
+  const closing = runtime.close();
+  await deleting; await closing;
+  assert.deepEqual(shutdownPaths(f).map(file => fs.existsSync(file)), [true, true, true]);
+  const next = createResidentRuntime({ files: f.files, ...createResidentAdapter({ dataDirectory: f.directory, files: f.files, listPtys: () => [], getPty: () => null,
+    restoreLifecycle: async () => {}, send() {}, stopPane: async () => {} }), screen: async () => null, canLaunch: () => true });
+  await next.reconcile({ agents: [], error: '' });
+  assert.deepEqual(shutdownPaths(f).map(file => fs.existsSync(file)), [false, false, false]);
+  assert.equal(f.files.read('one'), null);
+});

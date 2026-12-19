@@ -3933,6 +3933,7 @@ function reconcileResidents(options) {
   const state = options?.state || residentAgents.read();
   const recovered = options?.state ? options.recovered === true : recordResidentDefinitionsRead(state);
   const done = () => {
+    if (residentRuntime?.isClosed()) return; // アプリの終了が始まっていれば、同期の tmux 呼び出しへ進まず、次の起動の掃除に任せる。
     try { if (cleanup || recovered) releaseUnownedResidentPanes(); } catch (error) { console.warn('Resident hand-off:', error.message); }
   };
   if (!residentRuntime) { done(); return; }

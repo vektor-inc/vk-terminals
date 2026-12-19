@@ -2205,3 +2205,18 @@ test('A153: 最初の停止が失敗したら、応答の時点で状態が停�
   assert.equal(errors.length, 1); // 周期の確認が同じ状態を重ねて通知しない（読み上げが2回にならない）
   assert.equal(f.stored.get('one').reason, 'stop-failed');
 });
+
+// A168: アプリの終了の停止は、アダプターの終了専用の停止（stopForShutdown）を使い、ふだんの停止の後処理を通さない。
+test('A168: 終了は、終了専用の停止があればそれを使い、なければふだんの停止を使う。終了の開始は isClosed で分かる', async () => {
+  const shutdown = [];
+  const f = fixture({ stopForShutdown: async request => { shutdown.push(request.termId); } });
+  await f.runtime.reconcile({ agents: [agent('a'), agent('b')], error: '' });
+  assert.equal(f.runtime.isClosed(), false);
+  const stopsBefore = f.stops.length;
+  const deleting = f.runtime.reconcile({ agents: [agent('a')], error: '' });
+  const closing = f.runtime.close();
+  assert.equal(f.runtime.isClosed(), true);
+  await deleting; await closing;
+  assert.deepEqual(shutdown, ['2']);
+  assert.equal(f.stops.length, stopsBefore); // ふだんの停止は呼ばない
+});

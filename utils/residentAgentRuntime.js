@@ -14,7 +14,7 @@ const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [] }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -536,15 +536,16 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       return true;
     },
     // アプリの終了。新しい起動・復元・監視は止める。そのうえで、すでに受け付けた削除のうち、まだ終了を試みていない・所有しているペイン（ownedOnDelete と termId があるもの）の終了だけを、
-    // まとめて同時に始め、全部の結果を待って完了する（失敗はログだけ）。起動票・記録の削除、トークンの消去、画面への通知はしない（次の起動の片付けが、記録はあるが定義の無いものとして引き取る）。
+    // まとめて同時に始め、全部の結果を待って完了する（失敗はログだけ）。終了の停止は、アダプターの終了専用の停止（所有の照合とペインの停止だけ。会話 ID の取り直し・起動票の削除はしない）を使う。起動票・記録の削除、トークンの消去、画面への通知はしない（次の起動の片付けが、記録はあるが定義の無いものとして引き取る）。
     // 定義が残っている常駐は止めない（裏で動き続ける）。定義の読み込みに失敗しているとき（validDefinitions が false）は、何も終了しない。
+    isClosed: () => closed,
     close() {
       closed = true;
       if (!closing) closing = enqueue(async () => {
         if (!validDefinitions) return;
         const pending = [...entries.values()].filter(entry => !entry.desired && entry.ownedOnDelete && entry.record.termId);
         await Promise.all(pending.map(async entry => {
-          try { await stopPane(entry, { ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on close:', error.message); }
+          try { await stopForShutdown({ ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on close:', error.message); }
         }));
       });
       return closing;

@@ -2287,6 +2287,110 @@ test('停止の失敗の直後の文は、要求が受け付けられていれ�
   } finally { await closeApp(running); }
 });
 
+// ---- A173・U28: 停止の失敗の案内は、最新の状態が異常・stop-failed なら、状態の理由の文だけ ----
+const STOP_FAILED_TEXT = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
+// 読み上げ領域の文は「。」で区切って控えられる。応答の失敗の文の先頭（停止できませんでした）と、状態の理由の文の先頭（Fakeを停止できませんでした）を数える。
+const stopFailedSentences = win => win.evaluate(() => window.__fake.sentences().filter(text => text === '停止できませんでした' || text === 'Fakeを停止できませんでした'));
+
+// @title 最初の停止が失敗し、状態の通知（stop-failed）が応答より先に届いても、案内は状態の理由の文1つだけ
+// @check 停止の失敗の状態（異常・stop-failed）が先に届いたあと応答が失敗で返っても、カードの失敗の行は出ず、理由の文だけが出る。読み上げは「○○を（理由の文）」の1回で、応答の失敗の文（自動でやり直します）は読まない。そのあと停止できたら「停止しました」を1回読む。
+test('停止の失敗の状態が応答より先に届いたら、理由の文だけで案内し、応答の失敗の文は出さず読み上げない。停止できたら1回読む', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await failStopState(win);
+    await win.evaluate(() => window.__fake.calls.reject['resident-agents:stop'](new Error('stop failed')));
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toBeHidden();
+    await expect(win.locator('#fake-sidebar-root .resident-card-sub')).toHaveText(STOP_FAILED_TEXT);
+    await flushAnnounce(win, 'MARK-A173A');
+    const sentences = await stopFailedSentences(win);
+    expect(sentences).toEqual(['Fakeを停止できませんでした']); // 名前つきの理由の文が1回だけ
+    expect(await sentencesOf(win)).not.toContain('自動でやり直します');
+    // 停止の完了を待つ登録は残り、あとで停止できたら1回読む。
+    await apply(win, { status: 'stopped', stopped: true, termId: null });
+    await flushAnnounce(win, 'MARK-A173A2');
+    expect(await stoppedCount(win)).toBe(1);
+  } finally { await closeApp(running); }
+});
+
+// @title 最初の停止の失敗の応答が先に届いても、あとから stop-failed の状態が届いたら、応答の失敗の文を消して取り下げる
+// @check 応答の失敗（自動でやり直します）が先に表示され、まだ読み上げる前に状態（異常・stop-failed）が届くと、失敗の行が消え、その文は読み上げない。読み上げは理由の文の1回だけ。
+test('停止の失敗の応答が先に届いても、あとから stop-failed の状態が届けば、応答の失敗の文を消し、未読なら取り下げる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9' }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }); });
+    await fakeToggle(win).click();
+    await apply(win, { status: 'running', stopped: true, termId: 't9' });
+    // 応答の失敗と、状態の通知を、読み上げの反映（30ms 以上先）より前に続けて届ける。
+    await win.evaluate(() => {
+      window.__fake.calls.reject['resident-agents:stop'](new Error('stop failed'));
+      return new Promise(resolve => setTimeout(resolve, 0)).then(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。' }));
+    });
+    await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
+    await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toBeHidden();
+    await flushAnnounce(win, 'MARK-A173B');
+    expect(await sentencesOf(win)).not.toContain('自動でやり直します');
+    expect(await stopFailedSentences(win)).toEqual(['Fakeを停止できませんでした']);
+  } finally { await closeApp(running); }
+});
+
+// @title 状態が stop-failed にならない停止の失敗は、今までどおり応答の失敗の文を出して読み上げる
+// @check 状態が異常・stop-failed でない（実行中のまま・復元中・保存の失敗など）停止の失敗は、カードに失敗の行を出し、その文を読み上げる。
+test('状態が stop-failed にならない停止の失敗は、応答の失敗の文を出して読み上げる', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountRunningFake(win);
+    await fakeToggle(win).click();
+    await win.evaluate(() => window.__fake.calls.reject['resident-agents:stop'](new Error('disk full')));
+    await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toHaveText('停止できませんでした。もう一度お試しください。');
+    await flushAnnounce(win, 'MARK-A173C');
+    expect(await sentencesOf(win)).toContain('もう一度お試しください');
+  } finally { await closeApp(running); }
+});
+
+async function failStopState(win) {
+  await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9' }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
+  await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }); });
+  await fakeToggle(win).click();
+  await apply(win, { status: 'running', stopped: true, termId: 't9' }); // 停止の要求の保存の通知
+  await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: STOP_FAILED_TEXT }); // 最初の停止の失敗（応答より先に届く）
+}
+
+// @title 実アプリで、最初の停止が失敗しても、カードの表示は1つ・読み上げは1回で、やり直しで停止できたら1回読む
+// @check 実ランタイムの通知の順（停止の要求の保存→停止の失敗の状態→応答の失敗）で、カードに失敗の行は出ず理由の文だけ。読み上げは理由の文1回と、やり直しの完了の「停止しました」1回。
+test('実アプリで、最初の停止が失敗しても、案内はカード1つ・読み上げ1回で、やり直しで停止できたら「停止しました」を1回読む', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha', '役割')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 15000 });
+    const termId = (await states(win)).find(state => state.id === 'a1').termId;
+    await win.evaluate(() => {
+      const original = window.VKIpc.invoke.bind(window.VKIpc);
+      window.VKIpc.invoke = (channel, ...args) => channel === 'resident-agents:stop'
+        ? new Promise((resolve, reject) => { window.__rejectStop = () => reject(new Error('stop failed')); })
+        : original(channel, ...args);
+    });
+    await confirmStopOnCard(win, card(win, 'a1'));
+    const note = state => win.evaluate(state => residentSidebar.applyChanged({ id: 'a1', ...state }), state);
+    await note({ status: 'running', stopped: true, termId, liveConfirmed: true });
+    await note({ status: 'error', stopped: true, termId, reason: 'stop-failed', error: STOP_FAILED_TEXT });
+    await win.evaluate(() => window.__rejectStop());
+    await expect(card(win, 'a1').locator('.resident-card-sub')).toHaveText(STOP_FAILED_TEXT);
+    await expect(card(win, 'a1').locator('.resident-card-failure')).toBeHidden();
+    await expect(win.locator('.resident-agents-live')).toContainText('Alphaを停止できませんでした', { timeout: 10000 });
+    await note({ status: 'stopped', stopped: true, termId: null });
+    await expect(win.locator('.resident-agents-live')).toContainText('Alphaを停止しました', { timeout: 10000 });
+    const sentences = (await win.locator('.resident-agents-live').textContent());
+    expect(sentences).not.toContain('自動でやり直します');
+    expect(sentences.split('Alphaを停止しました')).toHaveLength(2);
+  } finally { await closeApp(running); }
+});
+
 // @title 停止の確認の本文は、ダイアログの説明として関連付けられている
 // @check 停止の確認を開いたとき、aria-describedby が指す要素の文が、状態ごとの確認文と一致し、初期フォーカスはキャンセル。
 test('停止の確認の aria-describedby が指す要素の文は、状態ごとの確認文と一致する', async () => {

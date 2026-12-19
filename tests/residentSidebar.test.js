@@ -112,8 +112,8 @@ test('読み上げは前の状態があるときの入力待ち・異常への�
 
 test('動いていない起動の理由ごとに短い説明を返し、動く起動は空', () => {
   assert.equal(inactiveNote('windows'), 'Windows では常駐エージェントを利用できません。');
-  assert.match(inactiveNote('plain'), /--no-claude/);
-  assert.match(inactiveNote('setup-shell'), /セットアップ/);
+  assert.equal(inactiveNote('plain'), 'この起動では、常駐エージェントの起動や停止はできません（--no-claude / --plain で起動中）。前回から動いているものは、そのまま動き続けます。');
+  assert.match(inactiveNote('setup-shell'), /セットアップ用の起動では、常駐エージェントの起動や停止はできません。前回から動いているもの/);
   assert.equal(inactiveNote(null), '');
 });
 

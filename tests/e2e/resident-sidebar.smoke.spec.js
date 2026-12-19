@@ -863,7 +863,11 @@ test('アプリ内ブラウザの広い表示と常駐の全面表示を行き�
 const waitPaneGone = (win, termId) => expect.poll(() => win.evaluate(id => !Object.values(terminals).some(t => String(t.termId) === String(id)), termId), { timeout: 20000 }).toBe(true);
 async function killShownResident(win, { hold = false } = {}) {
   const termId = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
-  if (hold) await holdRecoveredPaneNotice(win, termId);
+  if (hold) {
+    const agentId = (await states(win)).find(state => String(state.termId) === String(termId))?.id;
+    expect(agentId).toBeTruthy();
+    await holdRecoveredPaneNotice(win, termId, agentId);
+  }
   await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), termId);
   await waitPaneGone(win, termId);
   return termId;
@@ -1906,9 +1910,12 @@ test('アプリの終了中に定義だけが消えた起動では、ペイン�
 
 // @title ランタイムが動かない起動での常駐定義の削除
 // @check --plain の起動で定義を削除すると、そのペインは終了せず、画面の常駐の印が外れて通常のペインとして並び、閉じられる。
+// @check 常駐を動かしたままアプリを終了して --plain で起動し直すと、元の CLI のプロセスは生きたままで、サイドバーには「起動や停止はできません…前回から動いているものは、そのまま動き続けます」と出る。
 test('--plain の起動で定義を削除すると、定義のペインが通常の並びに出て、閉じられる', async () => {
-  await relaunchWithDefinitionRemoved({ prefix: 'resident-sidebar-plain-', extraArgs: ['--plain'], assertions: async ({ win }) => {
+  await relaunchWithDefinitionRemoved({ prefix: 'resident-sidebar-plain-', extraArgs: ['--plain'], assertions: async ({ win, tmpHome }) => {
     await expect.poll(() => win.evaluate(() => Object.values(terminals).filter(t => t.resident).length), { timeout: 30000 }).toBe(1);
+    expect(() => process.kill(readLaunches(tmpHome)[0].pid, 0)).not.toThrow(); // 元の CLI は生きている
+    await expect(win.locator('#sidebar .resident-agents-note')).toHaveText('この起動では、常駐エージェントの起動や停止はできません（--no-claude / --plain で起動中）。前回から動いているものは、そのまま動き続けます。');
     expect((await ipc(win, 'remove', 'a1')).ok).toBe(true);
     await expect(win.locator('.pane')).toHaveCount(2, { timeout: 20000 });
     const target = win.locator('.pane').filter({ has: win.locator('.xterm', { hasText: 'FAKE-RESIDENT' }) });
@@ -4049,17 +4056,19 @@ for (const layout of ['サイドバーを閉じている', '常駐と格納の�
 // 復旧した新しい常駐ペインの表示（引き継ぎの待ちの消費）を止める。通知が届いたら内容を控え、release で改めて処理する。
 // 控えている間も引き継ぎの15秒の期限が進むと、負荷が高いときに期限切れで表示されず誤って落ちるため、
 // 期限の判定に渡す時刻は、控え始めた時刻に固定する（控えを外したあとの処理も同じ時刻で判定する）。
-const holdRecoveredPaneNotice = (win, oldTermId) => win.evaluate(oldTermId => {
+// 保留するのは、対象の常駐（agentId）の通知だけ。別の常駐の通知は、時刻だけ固定して元の take へ渡す。
+const holdRecoveredPaneNotice = (win, oldTermId, agentId) => win.evaluate(({ oldTermId, agentId }) => {
   const original = residentHandoff.take.bind(residentHandoff);
   const frozenNow = Date.now();
   window.__heldRecovery = null;
   window.__holdingRecovery = true;
+  window.__holdingAgentId = agentId;
   residentHandoff.take = args => {
-    if (window.__holdingRecovery && args?.next?.termId != null && String(args.next.termId) !== String(oldTermId)) window.__heldRecovery = { id: args.id, next: args.next };
+    if (window.__holdingRecovery && String(args?.id) === String(agentId) && args?.next?.termId != null && String(args.next.termId) !== String(oldTermId)) window.__heldRecovery = { id: args.id, next: args.next };
     return window.__holdingRecovery && window.__heldRecovery ? null : original({ ...args, now: frozenNow });
   };
   window.__releaseTake = () => { residentHandoff.take = original; };
-}, oldTermId);
+}, { oldTermId, agentId });
 // 保留した復旧の通知を流す（通知が届くまで待つ）。流し終わるまで時刻の固定を保ち、終わったら元の take へ戻す。
 async function releaseRecoveredPaneNotice(win) {
   await expect.poll(() => win.evaluate(() => !!window.__heldRecovery), { timeout: 70000 }).toBe(true);
@@ -4067,6 +4076,7 @@ async function releaseRecoveredPaneNotice(win) {
     const held = window.__heldRecovery;
     window.__holdingRecovery = false;
     try {
+      if (String(held.id) !== String(window.__holdingAgentId)) throw new Error(`保留した通知が対象の常駐ではありません: ${held.id}`);
       handleResidentAgentState({ id: held.id, previous: null, next: held.next });
     } finally {
       window.__releaseTake();
@@ -4103,7 +4113,7 @@ for (const layout of A133_LAYOUTS) {
       await win.evaluate(() => document.querySelector('.btn-resident-hide')?.focus());
       const old = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
       // 新しい常駐ペインの通知（表示の引き継ぎ）をテスト側で止める。通常ペインが入力できる状態になる前に、復旧が表示を始めないように。
-      await holdRecoveredPaneNotice(win, old);
+      await holdRecoveredPaneNotice(win, old, 'a1');
       await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), old);
       await waitPaneGone(win, old);
       // 復旧までの間に通常のペインを足し、その入力欄にフォーカスを置く（復旧でこのペインが格納一覧へ移る）。
@@ -4463,7 +4473,7 @@ test('サイドバーを閉じて「しまう」にいる間に常駐が自然�
     await showResidentWithGridPaneAndClosedSidebar(running);
     const old = await win.evaluate(() => terminals[paneFocusMode.selectedId].termId);
     // 復旧した新しい常駐ペインの表示を止め、終了した直後の行き先を確かめる。
-    await holdRecoveredPaneNotice(win, old);
+    await holdRecoveredPaneNotice(win, old, 'a1');
     await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), old);
     await waitPaneGone(win, old);
     await win.waitForTimeout(500);
@@ -4590,7 +4600,7 @@ test('幅600で表示の直後に取り消されても、フォーカスはメ�
 });
 
 // @title 常駐の表示中に HTTP API で通常ペインを格納つきで追加しても、フォーカスは常駐の入力欄へ移らず、続けて打った文字がどの端末へも届かない（A143）
-// @check 常駐を表示しサイドバーのカードにフォーカスがあるまま、POST /api/new-pane（stashed: true）で通常ペインを追加すると、フォーカスは常駐の入力欄へ移らず（幅1400ではカードのまま）、続けて打った文字はどの端末へも届かない。
+// @check 常駐を表示しサイドバーのカードにフォーカスがあるまま、POST /api/new-pane（stashed: true）で通常ペインを追加すると、フォーカスは常駐の入力欄へ移らず（どちらの幅でも元のカードの本体ボタンのまま）、続けて打った文字はどの端末へも届かない。
 for (const width of [1400, 600]) {
   test(`HTTP API で格納つきに追加しても、フォーカスは常駐の入力欄へ移らない（幅${width}）`, async () => {
     const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
@@ -4613,7 +4623,8 @@ for (const width of [1400, 600]) {
       await win.waitForTimeout(800);
       const where = await win.evaluate(() => (document.activeElement?.classList.contains('xterm-helper-textarea') ? 'terminal' : document.activeElement?.classList.contains('resident-card-main') ? 'card' : document.activeElement?.id || 'body'));
       expect(where).not.toBe('terminal');
-      if (width === 1400) expect(where).toBe('card');
+      expect(where).toBe('card');
+      await expect(card(win, 'a1').locator('.resident-card-main')).toBeFocused(); // 元のカードの本体ボタンに残っている（どちらの幅でも）
       await win.evaluate(() => { window.__inputs = []; });
       await win.keyboard.type('zq');
       await win.waitForTimeout(300);

@@ -30,6 +30,9 @@
     composeSendAfter: '送る',
     queueLabel: '送信待ち',
     queueUnknownLabel: '届いたか確認できません',
+    queueUnknownNote: '会話を見て、届いていなければ欄に書き直してください。自動では送り直しません。',
+    requestUnconfirmedTitle: '引き継ぎの依頼が、会話の入力欄に残っているか確認できません',
+    requestUnconfirmedText: '会話の入力欄を確かめて、依頼の文が残っていれば消してください。確かめて「今すぐやり直す」を押すまで、自動の引き継ぎは始めません。',
     remove: '取り消す',
     subtitleHandoff: '要点を新しい会話へ引き継いでいます…',
     cardFailed: '会話を引き継げませんでした。元の会話はそのまま使えます。',
@@ -66,7 +69,7 @@
   function info(state) {
     if (!state || state.restoring === true) return null;
     const phase = ['summarizing', 'switching'].includes(state.handoff?.phase) ? state.handoff.phase : null;
-    const notice = ['done', 'cancelled', 'failed', 'halted'].includes(state.handoffNotice) ? state.handoffNotice : null;
+    const notice = ['done', 'cancelled', 'failed', 'halted', 'request-unconfirmed'].includes(state.handoffNotice) ? state.handoffNotice : null;
     const pending = Array.isArray(state.pendingTexts) ? state.pendingTexts.filter(item => item && typeof item.id === 'string' && typeof item.text === 'string') : [];
     const held = state.hasHeldInput === true;
     if (!phase && !notice && !pending.length && !held) return null;
@@ -104,6 +107,7 @@
     if (notice === 'done') return { kind: 'done', title: doneTitle(value.noticeAt), text: TEXT.doneText, retry: false, dismiss: true };
     if (notice === 'cancelled') return { kind: 'cancelled', title: TEXT.cancelledTitle, text: '', retry: false, dismiss: true };
     if (notice === 'failed') return { kind: 'failed', title: TEXT.failedTitle, text: value.autoStopped ? TEXT.failedStopped : TEXT.failedText, retry: true, dismiss: true };
+    if (notice === 'request-unconfirmed') return { kind: 'unconfirmed', title: TEXT.requestUnconfirmedTitle, text: TEXT.requestUnconfirmedText, retry: true, dismiss: true };
     if (notice === 'halted') return { kind: 'halted', title: TEXT.haltedTitle, text: TEXT.haltedText, retry: false, dismiss: true, settings: true };
     return null;
   }
@@ -195,15 +199,19 @@
     const send = element(document, 'button', 'resident-handoff-button', TEXT.composeSendSwitching);
     send.type = 'button';
     field.append(textarea, send);
+    const queueNote = element(document, 'p', 'resident-handoff-queue-note', TEXT.queueUnknownNote);
+    queueNote.hidden = true;
     const error = element(document, 'p', 'resident-handoff-error');
     error.setAttribute('role', 'alert');
     error.hidden = true;
     compose.append(label, field, error);
-    dock.append(queue, compose);
+    dock.append(queue, queueNote, compose);
 
     let lastState = null;
     let lastKey = '';
     let sending = false; // 送信・預け中。同じ操作の再入を拒否し、返事までに足された文字を消さない。
+    // 下書きの改訂番号。利用者の入力・端末から預かった入力のたびに進める。送信に成功したとき、送信の前から変わっていなければ空にする（文字列の前方一致で見分けない）。
+    let draftRevision = 0;
     let queueKey = '';
     let phase = null;
     function render() {
@@ -226,6 +234,7 @@
       if (!dockInfo) { error.hidden = true; return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
       queue.hidden = !dockInfo.pending.length;
+      queueNote.hidden = !dockInfo.pending.some(item => item.state === 'unknown'); // 確認できない文の行の近くに、次にすることを出す。
       const nextKey = JSON.stringify(dockInfo.pending);
       if (nextKey !== queueKey) {
         queueKey = nextKey;
@@ -237,7 +246,7 @@
           li.append(stateLabel, element(document, 'span', 'resident-handoff-queue-text', item.text));
           const remove = element(document, 'button', 'resident-handoff-button', TEXT.remove);
           remove.type = 'button';
-          remove.setAttribute('aria-label', `送信待ちの文を取り消す: ${item.text.slice(0, 30)}`);
+          remove.setAttribute('aria-label', `${unknown ? '届いたか確認できない文' : '送信待ちの文'}を取り消す: ${item.text.slice(0, 30)}`);
           remove.addEventListener('click', () => handlers.onRemove(item.id));
           li.append(remove);
           return li;
@@ -259,12 +268,13 @@
       if (before !== 'switching' && nextPhase === 'switching' && hooks.onEnterSwitching) hooks.onEnterSwitching();
       if (before === 'switching' && nextPhase !== 'switching' && hooks.onLeaveSwitching) hooks.onLeaveSwitching();
     }
-    textarea.addEventListener('input', () => { handlers.setDraft(textarea.value); render(); });
+    textarea.addEventListener('input', () => { draftRevision += 1; handlers.setDraft(textarea.value); render(); });
     send.addEventListener('click', async () => {
       if (sending) return; // 返事を待つ間の連打は受け付けない。
       const value = textarea.value;
       if (!value.trim()) { error.textContent = TEXT.errors.invalid; error.hidden = false; return; }
       sending = true;
+      const revision = draftRevision;
       send.setAttribute('aria-disabled', 'true');
       const switching = dock.dataset.switching === 'true';
       let result;
@@ -272,10 +282,8 @@
       sending = false;
       send.removeAttribute('aria-disabled');
       if (result?.ok) {
-        // 受理された文だけを消す。返事を待つ間に足した文字・書き換えた文は残す。
-        const current = textarea.value;
-        if (current === value) textarea.value = '';
-        else if (current.startsWith(value)) textarea.value = current.slice(value.length).replace(/^\n+/, '');
+        // 変更が無いときだけ空にする。返事を待つ間に足した文字・書き換えた文は、そのまま残す。
+        if (draftRevision === revision) textarea.value = '';
         handlers.setDraft(textarea.value);
         error.hidden = true;
         render();
@@ -290,11 +298,12 @@
     function appendInput(data) {
       const next = applyTerminalInput(textarea.value, data);
       if (next === textarea.value) return;
+      draftRevision += 1;
       textarea.value = next;
       handlers.setDraft(next);
       render();
     }
-    return { element: band, dock, update, appendInput, textarea, send, queue, error, retry, dismiss, settings, hasDraft: () => textarea.value.trim() !== '' };
+    return { element: band, dock, update, appendInput, textarea, send, queue, queueNote, error, retry, dismiss, settings, hasDraft: () => textarea.value.trim() !== '' };
   }
 
   return { TEXT, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, createBand };

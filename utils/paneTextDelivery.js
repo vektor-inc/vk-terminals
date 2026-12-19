@@ -2,8 +2,8 @@
 // 常駐エージェントのペインへ、アプリが決めた文（引き継ぎの依頼・預かった文・利用者が書いた文）を貼り付けて送信する（#731）。
 // 既存の paneSend と同じ本文の照合（pasteEcho）と受理の確認（入力欄が空になること）を使い、結果を 3 つに分ける。
 //   'delivered'  : 本文が入力欄に現れ、Enter のあと入力欄が空になった（受理を確認した）。
-//   'not-sent'   : 何も送っていない、または貼り付けた自動挿入分を取り除いて取りやめた。
-//   'unconfirmed': 貼り付け・Enter のどちらかを書いたが、受理を確認できなかった。呼び出し側は自動で再送しない。
+//   'not-sent'   : 何も送っていない、または貼り付けた自動挿入分を、同じ入力欄で照合できたうえで取り除いて取りやめた。
+//   'unconfirmed': 貼り付け・Enter のどちらかを書いたが、受理を確認できなかった。自動挿入分を照合して取り除けたと確かめられなかった場合も含む。呼び出し側は自動で再送しない。
 // 貼り付けの直前と Enter の直前に shouldContinue() を同期で確かめ、取り消された・世代が変わったときは Enter を送らない。
 const { inputField, normalizeDeliveryText, pasteEcho } = require('./paneSend');
 
@@ -35,16 +35,26 @@ function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWrite
     const afterWrite = guard.capture(termId, generation);
     const writeVersion = getWriteVersion(termId);
     const unchanged = () => getPty(termId) === pty && getGeneration(termId) === generation && getWriteVersion(termId) === writeVersion;
-    // 自動で入れた文だけを取り除く。入力は引き継ぎ・送信の間は本体が止めているため、入力欄には貼り付けた文しかない。取り除けたと確かめられなければ、確認できなかったものとして返す。
+    // 自動で入れた文だけを取り除く。同じ世代の入力欄が、貼り付けた本文と照合できたときだけ Ctrl+U を書く。
+    // 照合できない（利用者の文が混ざった・画面が取れない・世代が変わった）ときは何も消さず、確認できなかったものとして返す。
+    // 空の入力欄は、貼り付けを書いたあとに画面が描き直されている（識別値が変わっている）ときだけ、取り除けたと認める（まだ表示されていないだけの空と区別する）。
     const abort = async () => {
-      if (getPty(termId) !== pty || getGeneration(termId) !== generation) return 'unconfirmed';
-      for (let attempt = 0; attempt < CLEAR_ATTEMPTS; attempt += 1) {
-        pty.write('\x15');
-        await sleep(150);
+      for (let attempt = 0; attempt <= CLEAR_ATTEMPTS; attempt += 1) {
         if (getPty(termId) !== pty || getGeneration(termId) !== generation) return 'unconfirmed';
         const state = await requestScreen(termId);
+        if (getPty(termId) !== pty || getGeneration(termId) !== generation) return 'unconfirmed';
         const field = state ? inputField(state) : null;
-        if (field && field.text === '') return 'not-sent';
+        if (!field || state.bracketedPaste !== true || !current(state)) { await sleep(150); continue; }
+        if (field.text === '') {
+          if (afterWrite && afterWrite.screenIdentifier !== state.screenIdentifier) return 'not-sent';
+          await sleep(150);
+          continue;
+        }
+        const echo = pasteEcho({ state: snapshot, echoed: state, field, originalField, text, endMarker });
+        if (echo.footerChanged || !echo.matched) return 'unconfirmed';
+        if (attempt === CLEAR_ATTEMPTS) break;
+        pty.write('\x15');
+        await sleep(150);
       }
       return 'unconfirmed';
     };
@@ -65,7 +75,8 @@ function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWrite
     await sleep(100);
     if (!unchanged()) return 'unconfirmed';
     if (!shouldContinue()) return abort();
-    if (guard.writeEnter({ termId, expectedGeneration: generation, expectedScreenIdentifier: echoed.screenIdentifier }, { getPty, getGeneration }).ok !== true) return 'unconfirmed';
+    // Enter を書けなかった（画面の取り直しなど）。貼り付けた本文は入力欄に残っているため、照合できたときだけ取り除く。
+    if (guard.writeEnter({ termId, expectedGeneration: generation, expectedScreenIdentifier: echoed.screenIdentifier }, { getPty, getGeneration }).ok !== true) return abort();
     const enterVersion = getWriteVersion(termId);
     // Enter の書き込みだけでは受理とは言わない。入力欄が空になったことを確かめる。
     for (let attempt = 0; attempt < 10; attempt += 1) {

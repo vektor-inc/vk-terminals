@@ -2341,12 +2341,14 @@ button.sidebar-section-header:hover {
   display: none;
 }
 .resident-handoff-band[data-kind="failed"],
-.resident-handoff-band[data-kind="halted"] {
+.resident-handoff-band[data-kind="halted"],
+.resident-handoff-band[data-kind="unconfirmed"] {
   border-left-color: #f85149;
   background-color: rgba(248, 81, 73, 0.1);
 }
 .resident-handoff-band[data-kind="failed"] .resident-handoff-title,
-.resident-handoff-band[data-kind="halted"] .resident-handoff-title {
+.resident-handoff-band[data-kind="halted"] .resident-handoff-title,
+.resident-handoff-band[data-kind="unconfirmed"] .resident-handoff-title {
   color: #f85149;
 }
 .resident-handoff-body {
@@ -2355,6 +2357,7 @@ button.sidebar-section-header:hover {
 }
 .resident-handoff-title,
 .resident-handoff-text,
+.resident-handoff-queue-note,
 .resident-handoff-error {
   margin: 0;
   /* 日本語を語句の途中で折り返さない（auto-phrase は文節単位で改行する。長い URL などはあふれる前に折る）。 */

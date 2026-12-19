@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { isValidConversationId } = require('../renderer/claudeModel');
+const trusted = require('./trustedPath');
 
 const TAIL_BYTES = 2 * 1024 * 1024;
 const MAX_SUMMARY_BYTES = 24 * 1024;
@@ -36,27 +37,20 @@ function readTail(file, bytes = TAIL_BYTES) {
   } catch (_) { return null; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (_) { /* 閉じられなければ捨てる */ } }
 }
 
-/** file の実体が、root の実体の下にあるか（途中のリンクで外へ出ていないか）。root 自体のリンクは認める（設定フォルダを別の場所へ置く構成のため）。 */
-function resolvesInside(root, file) {
-  try {
-    const base = fs.realpathSync(root);
-    const real = fs.realpathSync(file);
-    return real.startsWith(base + path.sep);
-  } catch (_) { return false; }
-}
-
 /**
  * Claude Code の会話の記録のパスを探す（<設定フォルダ>/projects/<作業フォルダ名>/<会話 ID>.jsonl）。
+ * 設定フォルダから対象までの各フォルダが信頼できないときは探さない（読まない）。返すのは確かめた実体のパス。
  * @returns {string|null}
  */
 function claudeTranscriptFile(configDir, conversationId) {
   if (!isValidConversationId(conversationId)) return null;
-  const projects = path.join(configDir, 'projects');
+  const projects = trusted.trustedDirectory(configDir, ['projects']);
+  if (!projects) return null;
   try {
     for (const entry of fs.readdirSync(projects, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const file = path.join(projects, entry.name, `${conversationId}.jsonl`);
-      try { if (fs.lstatSync(file).isFile() && resolvesInside(configDir, file)) return file; } catch (_) { /* 次の候補へ */ }
+      const file = trusted.trustedFilePath(configDir, ['projects', entry.name], `${conversationId}.jsonl`);
+      try { if (file && fs.lstatSync(file).isFile()) return file; } catch (_) { /* 次の候補へ */ }
     }
   } catch (_) { /* フォルダが無い */ }
   return null;
@@ -64,19 +58,23 @@ function claudeTranscriptFile(configDir, conversationId) {
 
 /**
  * Codex の rollout のパスを探す（<sessions>/YYYY/MM/DD/rollout-<日時>-<会話 ID>.jsonl）。新しい日付から探す。
+ * sessions から対象までの各フォルダが信頼できないときは読まない。返すのは確かめた実体のパス。
  * @returns {string|null}
  */
 function codexRolloutFile(sessionsDir, conversationId) {
   if (!isValidConversationId(conversationId)) return null;
+  const base = trusted.trustedDirectory(sessionsDir, []);
+  if (!base) return null;
   const suffix = `-${conversationId}.jsonl`;
   const list = dir => { try { return fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return []; } };
   const names = (dir, test) => list(dir).filter(entry => test(entry)).map(entry => entry.name).sort().reverse();
-  for (const year of names(sessionsDir, e => e.isDirectory() && /^\d{4}$/.test(e.name))) {
-    for (const month of names(path.join(sessionsDir, year), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
-      for (const day of names(path.join(sessionsDir, year, month), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
-        const dir = path.join(sessionsDir, year, month, day);
+  for (const year of names(base, e => e.isDirectory() && /^\d{4}$/.test(e.name))) {
+    for (const month of names(path.join(base, year), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
+      for (const day of names(path.join(base, year, month), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
+        const dir = trusted.trustedDirectory(sessionsDir, [year, month, day]);
+        if (!dir) continue;
         const found = names(dir, e => e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith(suffix))[0];
-        if (found && resolvesInside(sessionsDir, path.join(dir, found))) return path.join(dir, found);
+        if (found) return path.join(dir, found);
       }
     }
   }
@@ -151,12 +149,58 @@ function codexLastUsage(text) {
   return null;
 }
 
-/** 返答の文章のどれかに、完了印が含まれるか（新しい会話が要点を読み終えたかの確認に使う。ツール呼び出し・思考だけの記録は文章を持たないため数えない）。 */
-function containsAck(engine, text, mark) {
-  return typeof mark === 'string' && mark.length > 0 && assistantTexts(engine, text).some(value => value.includes(mark));
+/** Claude Code の assistant の 1 件が、最終応答の本文として読めるか（ツール呼び出しを伴わない文章だけを持つか）。 */
+function claudeFinalText(entry) {
+  const content = entry?.message?.content;
+  if (entry?.type !== 'assistant' || !Array.isArray(content) || entry.message?.stop_reason === 'tool_use') return null;
+  if (content.some(block => block?.type === 'tool_use')) return null;
+  const texts = content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text);
+  return texts.length ? texts.join('\n') : null;
+}
+
+/**
+ * 最終応答の文章を古い順に返す（途中経過の文章・ツール呼び出しの前の文章は含めない）。
+ *  Claude Code: ツール呼び出しを伴わない assistant の文章で、次の記録が無い、または利用者の発言（ツールの結果ではない）のもの。
+ *  Codex: 1 回の依頼の終了（task_complete）の最後の返答、または final_answer の段階の返答。
+ */
+function finalResponses(engine, text) {
+  const entries = parseLines(text);
+  const finals = [];
+  if (engine === 'claude') {
+    const relevant = entries.filter(entry => entry?.type === 'assistant' || entry?.type === 'user');
+    relevant.forEach((entry, index) => {
+      const body = claudeFinalText(entry);
+      if (body === null) return;
+      const next = relevant[index + 1];
+      const nextContent = next?.message?.content;
+      const nextIsToolResult = Array.isArray(nextContent) && nextContent.some(block => block?.type === 'tool_result');
+      if (!next || (next.type === 'user' && !nextIsToolResult)) finals.push(body);
+    });
+    return finals;
+  }
+  for (const entry of entries) {
+    if (entry?.type === 'event_msg' && entry.payload?.type === 'task_complete' && typeof entry.payload.last_agent_message === 'string') finals.push(entry.payload.last_agent_message);
+    else if (entry?.type === 'response_item' && entry.payload?.type === 'message' && entry.payload.role === 'assistant' && entry.payload.phase === 'final_answer' && Array.isArray(entry.payload.content)) {
+      const body = entry.payload.content.filter(block => block?.type === 'output_text' && typeof block.text === 'string').map(block => block.text).join('\n');
+      if (body) finals.push(body);
+    }
+  }
+  return finals;
+}
+
+/**
+ * 新しい会話の最終応答の末尾の行が、完了印と完全に一致するか。途中経過・引用・文中の言及では確定しない。
+ * 空行を除いた最後の行だけを見る（行の前後の空白は許さない）。
+ */
+function finalAckSeen(engine, text, mark) {
+  if (typeof mark !== 'string' || !mark) return false;
+  return finalResponses(engine, text).some(body => {
+    const lines = body.replace(/\r/g, '').split('\n').filter(line => line.trim() !== '');
+    return lines.length > 0 && lines[lines.length - 1] === mark;
+  });
 }
 
 module.exports = {
   TAIL_BYTES, MAX_SUMMARY_BYTES, BEGIN, END,
-  readTail, claudeTranscriptFile, codexRolloutFile, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, containsAck,
+  readTail, claudeTranscriptFile, codexRolloutFile, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, finalResponses, finalAckSeen,
 };

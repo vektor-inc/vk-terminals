@@ -55,16 +55,22 @@ function sanitizeHandoff(value) {
       if (isValidConversationId(handoff.candidateToken)) out.handoff.candidateToken = handoff.candidateToken;
       if (isValidConversationId(handoff.candidateId)) out.handoff.candidateId = handoff.candidateId;
       if (handoff.rollback === true) out.handoff.rollback = true;
+      if (isValidConversationId(handoff.rollbackToken)) out.handoff.rollbackToken = handoff.rollbackToken; // 元の会話を開き直した起動票のトークン。その CLI の生存を確かめて復旧を終える。
     }
   }
   if (Number.isSafeInteger(value.handoffFailures) && value.handoffFailures > 0 && value.handoffFailures <= 3) out.handoffFailures = value.handoffFailures;
   if (Number.isFinite(value.handoffRetryAt) && value.handoffRetryAt > 0) out.handoffRetryAt = value.handoffRetryAt;
-  if (['done', 'cancelled', 'failed', 'halted'].includes(value.handoffNotice)) out.handoffNotice = value.handoffNotice;
+  if (['done', 'cancelled', 'failed', 'halted', 'request-unconfirmed'].includes(value.handoffNotice)) out.handoffNotice = value.handoffNotice;
   if (Number.isFinite(value.handoffNoticeAt) && value.handoffNoticeAt > 0) out.handoffNoticeAt = value.handoffNoticeAt;
   if (value.handoffHalted === true) out.handoffHalted = true;
   // 引き継いだ直後の測定待ち・止めた理由は、対象の会話 ID にひも付ける（アプリの再起動をまたいでも、別の会話には効かせない）。
   if (value.handoffGuardId !== undefined && isValidConversationId(value.handoffGuardId)) out.handoffGuardId = value.handoffGuardId;
   if (value.handoffHaltedId !== undefined && isValidConversationId(value.handoffHaltedId)) out.handoffHaltedId = value.handoffHaltedId;
+  // 引き継ぎを取りやめたあとも、停止・編集で外す候補の会話の起動票のトークン。候補の CLI が終了するまで保つ（再起動をまたいでも、その会話の ID を元の会話の ID にしない）。
+  if (Array.isArray(value.discardedTokens)) {
+    const tokens = [...new Set(value.discardedTokens.filter(token => isValidConversationId(token)))].slice(-4);
+    if (tokens.length) out.discardedTokens = tokens;
+  }
   if (value.handoffSummaryId !== undefined && isValidConversationId(value.handoffSummaryId)) out.handoffSummaryId = value.handoffSummaryId;
   return out;
 }

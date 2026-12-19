@@ -4,7 +4,7 @@ const path = require('node:path');
 // 会話の引き継ぎ（#731）の E2E で使う偽の Claude CLI。resident-fake-cli.js との違いは、会話の記録（assistant の応答と使用量）を書くこと。
 //   - 'bigturn' を送ると、使用量の大きい応答を会話の記録へ書く（会話が長くなった状態を作る）
 //   - 要点の依頼の固定文を送ると、依頼ごとの識別子で囲んだ要点を応答として書く（HANDOFF_MODE=silent なら何も書かない）
-//   - 起動の最後の引数が要点のファイルを指す最初の発言なら、要点のファイルの末尾の完了印を末尾に付けた小さな応答を書く（HANDOFF_FIRST_DELAY_MS で遅らせる。HANDOFF_FIRST_EXIT_MS を指定すると、応答せずにその時間後に終了する）
+//   - 起動の最後の引数が要点のファイルを指す最初の発言なら、要点のファイルの末尾の完了印を末尾に付けた小さな応答を書く（HANDOFF_FIRST_DELAY_MS で遅らせる。HANDOFF_FIRST_TOKENS で応答の使用量を変える。HANDOFF_FIRST_EXIT_MS を指定すると、応答せずにその時間後に終了する）
 // 送られた文は submitted.jsonl、起動は launches.jsonl に残す。
 const SOURCE = `#!${process.execPath}
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
@@ -33,7 +33,7 @@ if (first) {
       const file = first.split(' ').find(part => part.endsWith('.handoff'));
       mark = (new RegExp('（引き継ぎ済み [0-9a-f]{8}）').exec(fs.readFileSync(file, 'utf8')) || [''])[0];
     } catch (error) { mark = ''; }
-    reply('引き継ぎました。' + (process.env.HANDOFF_NO_ACK ? '' : String.fromCharCode(10) + mark), 20000);
+    reply('引き継ぎました。' + (process.env.HANDOFF_NO_ACK ? '' : String.fromCharCode(10) + mark), Number(process.env.HANDOFF_FIRST_TOKENS || 20000));
   }, Number(process.env.HANDOFF_FIRST_DELAY_MS || 0));
 }
 if (process.stdin.isTTY) process.stdin.setRawMode(true);

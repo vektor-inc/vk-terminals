@@ -5,31 +5,28 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const trusted = require('./trustedPath');
 
 const MAX_INPUT_BYTES = 1024 * 1024;
 
-/** 置き場のフォルダ（アプリが 0700 で作る、このペイン専用のフォルダ）が、リンクではなく、本人だけが書ける本人所有の実体か。 */
-function trustedDirectory(directory) {
-  const stat = fs.lstatSync(directory);
-  return stat.isDirectory() && !stat.isSymbolicLink() && !(stat.mode & 0o022) && (!process.getuid || stat.uid === process.getuid());
-}
-
 /**
- * 値を target へ書く。予測できない名前の一時ファイルを排他的に作り、置き換える。置き換え先が通常ファイル以外（リンクなど）なら書かない。
+ * 値を target へ書く。専用フォルダとその親が信頼できる実体であることを確かめ、確かめた実体のパスの下へ、予測できない名前の一時ファイルを排他的に作って置き換える。
+ * 置き換え先が通常ファイル以外（リンクなど）なら書かない。
  * @returns {boolean} 書いたか
  */
 function writeContext(target, value) {
   if (typeof target !== 'string' || !path.isAbsolute(target) || path.basename(target) !== 'context.json') return false;
-  const directory = path.dirname(target);
-  if (!trustedDirectory(directory)) return false;
-  try { if (!fs.lstatSync(target).isFile()) return false; } catch (error) { if (error.code !== 'ENOENT') return false; }
+  const directory = trusted.trustedDirectory(path.dirname(path.dirname(target)), [path.basename(path.dirname(target))]);
+  if (!directory) return false;
+  const real = path.join(directory, 'context.json');
+  try { if (!fs.lstatSync(real).isFile()) return false; } catch (error) { if (error.code !== 'ENOENT') return false; }
   const temporary = path.join(directory, `.context-${crypto.randomUUID()}.tmp`);
   let created = false;
   try {
     const descriptor = fs.openSync(temporary, 'wx', 0o600);
     created = true;
     try { fs.writeFileSync(descriptor, JSON.stringify(value)); } finally { fs.closeSync(descriptor); }
-    fs.renameSync(temporary, target);
+    fs.renameSync(temporary, real);
     created = false;
     return true;
   } finally { if (created) fs.rmSync(temporary, { force: true }); }
@@ -49,4 +46,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { writeContext, trustedDirectory };
+module.exports = { writeContext };

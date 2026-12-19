@@ -166,7 +166,7 @@ test('送る・預ける: 返事を待つ間の連打は受け付けず、受理
   release();
   await first; await second;
   assert.deepEqual(calls.add, ['最初の文'], '同じ操作の再入は拒否する');
-  assert.equal(band.textarea.value, '続きに足した文', '受理された分だけ消し、足した文字は残す');
+  assert.equal(band.textarea.value, '最初の文\n続きに足した文', '送信のあとに変更があれば、文字列の前方一致で一部だけを消さず、そのまま残す');
   const rejected = makeBand({ onSendNow: async () => ({ ok: false, reason: 'unconfirmed' }) });
   rejected.band.update(running({ handoffNotice: 'done' }));
   rejected.band.textarea.input('届かなかった文');
@@ -197,7 +197,7 @@ test('引き継ぎが止まった帯は、操作する場所を文に入れ、�
   assert.equal(band.settings.hidden, true, '設定を開くのは止めた帯だけ');
   const css = require('node:fs').readFileSync(require('node:path').join(__dirname, '../renderer/style.css'), 'utf8');
   const block = selector => css.slice(css.indexOf(selector), css.indexOf('}', css.indexOf(selector)));
-  for (const selector of ['.resident-handoff-title,\n.resident-handoff-text,\n.resident-handoff-error {', '.resident-card-failure {']) {
+  for (const selector of ['.resident-handoff-title,\n.resident-handoff-text,\n.resident-handoff-queue-note,\n.resident-handoff-error {', '.resident-card-failure {']) {
     assert.match(block(selector), /overflow-wrap: break-word/);
     assert.match(block(selector), /word-break: auto-phrase/);
     assert.doesNotMatch(block(selector), /overflow-wrap: anywhere/);
@@ -210,4 +210,28 @@ test('預かった入力があるときは、書く欄が無くても帯の対�
   const { band } = makeBand();
   band.update(running({ pendingTexts: [{ id: 'a', text: 'x', state: 'unknown' }] }));
   assert.equal(band.queue.children[0].children[0].textContent, '届いたか確認できません');
+});
+
+test('U9: 届いたか確認できない文があるときだけ、一覧の近くに「会話を見て…自動では送り直しません」を 1 行出す。取り消すボタンの読み上げも合わせる', () => {
+  const note = '会話を見て、届いていなければ欄に書き直してください。自動では送り直しません。';
+  assert.equal(View.TEXT.queueUnknownNote, note);
+  const { band } = makeBand();
+  band.update(running({ pendingTexts: [{ id: 'a', text: '待つ文', state: 'queued' }] }));
+  assert.equal(band.queueNote.hidden, true, '確認できない文が無ければ出さない');
+  band.update(running({ pendingTexts: [{ id: 'a', text: '待つ文', state: 'queued' }, { id: 'b', text: '確認できない文', state: 'unknown' }] }));
+  assert.equal(band.queueNote.hidden, false);
+  assert.equal(band.queueNote.textContent, note);
+  assert.equal(band.dock.children.indexOf(band.queueNote), band.dock.children.indexOf(band.queue) + 1, '一覧の直後に置く');
+  assert.match(band.queue.children[1].children[2].attrs['aria-label'], /^届いたか確認できない文を取り消す/);
+  assert.match(band.queue.children[0].children[2].attrs['aria-label'], /^送信待ちの文を取り消す/);
+});
+
+test('依頼が入力欄に残っているか確認できないときの帯は、確かめる行動を書き、「今すぐやり直す」と「閉じる」を出す', () => {
+  const model = View.bandModel(running({ handoffNotice: 'request-unconfirmed' }));
+  assert.equal(model.kind, 'unconfirmed');
+  assert.match(model.title, /入力欄に残っているか確認できません/);
+  assert.match(model.text, /入力欄を確かめて/);
+  assert.equal(model.retry, true);
+  assert.equal(model.dismiss, true);
+  assert.equal(View.info(running({ handoffNotice: 'request-unconfirmed' })).notice, 'request-unconfirmed');
 });

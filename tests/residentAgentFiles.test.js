@@ -158,3 +158,27 @@ test('A8: 直接指定した未対応形式も最初に読む場所に残す', (
     }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+test('引き継ぎの復旧に使う項目（rollbackToken・discardedTokens・要点の依頼が残っているか確認できない案内）を保存し、不正な値は捨てる', () => {
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { createResidentFiles } = require('../utils/residentAgentFiles');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-resident-files-'));
+  try {
+    const files = createResidentFiles(dir);
+    const token = '66666666-6666-4666-8666-666666666666';
+    const base = { version: 1, id: 'one', engine: 'claude', stopped: true, status: 'stopped', termId: '1', conversationId: null, failures: 0, error: '', definitionHash: '' };
+    files.save({ ...base, discardedTokens: [token, 'bad token', token], handoffNotice: 'request-unconfirmed',
+      handoff: { phase: 'switching', requestId: token, previousConversationId: null, startedAt: 1, candidateToken: token, rollback: true, rollbackToken: token } });
+    const read = files.read('one');
+    assert.deepEqual(read.discardedTokens, [token], '不正な値と重複は捨てる');
+    assert.equal(read.handoffNotice, 'request-unconfirmed');
+    assert.equal(read.handoff.rollbackToken, token);
+    files.save({ ...base, discardedTokens: ['x'], handoffNotice: 'unknown-notice', handoff: { phase: 'switching', requestId: token, previousConversationId: null, startedAt: 1, rollbackToken: '../x' } });
+    const bad = files.read('one');
+    assert.equal(bad.discardedTokens, undefined);
+    assert.equal(bad.handoffNotice, undefined);
+    assert.equal(bad.handoff.rollbackToken, undefined);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

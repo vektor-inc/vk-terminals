@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const policy = require('./residentHandoffPolicy');
 const transcript = require('./residentHandoffTranscript');
+const trusted = require('./trustedPath');
 
 const STATUSLINE_MAX_BYTES = 4096;
 
@@ -18,11 +19,11 @@ function readStatuslinePercent(file, conversationId) {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return null;
   let fd;
   try {
-    // 置き場のフォルダが、リンクではなく、本人だけが書けるものであることを確かめてから開く。
+    // 専用フォルダとその親が信頼できる実体であることを確かめ、確かめた実体のパスで開く。
     const directory = path.dirname(file);
-    const directoryStat = fs.lstatSync(directory);
-    if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || (directoryStat.mode & 0o022) || (process.getuid && directoryStat.uid !== process.getuid())) return null;
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const verified = trusted.trustedFilePath(path.dirname(directory), [path.basename(directory)], path.basename(file));
+    if (!verified) return null;
+    fd = fs.openSync(verified, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.size > STATUSLINE_MAX_BYTES || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid())) return null;
     const buffer = Buffer.alloc(stat.size);
@@ -65,7 +66,7 @@ function createHandoffReaders({ claudeConfigDir = () => process.env.CLAUDE_CONFI
     completionSeen(record, requestId) {
       if (!record.conversationId) return null;
       const text = tail(record, transcript.TAIL_BYTES);
-      return text === null ? null : transcript.containsAck(record.engine, text, policy.ackMark(requestId));
+      return text === null ? null : transcript.finalAckSeen(record.engine, text, policy.ackMark(requestId));
     },
   };
 }

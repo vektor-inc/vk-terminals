@@ -353,6 +353,8 @@ var TASK_START_TIMEOUT_MS = 60000;
 var TASK_COMMAND_SEND_ERROR_MESSAGE = "送信に失敗しました（再試行してください）";
 // 常駐エージェントが会話を新しい会話へ引き継いでいる間（#731）は、本体が 409 を返して入力を受け付けない。
 var RESIDENT_HANDOFF_SEND_ERROR_MESSAGE = "送信できませんでした。会話を新しい会話へ引き継いでいる最中です。しばらくしてからもう一度送ってください";
+// 本文は届いたが Enter を送れなかったとき（/api/send は本文と Enter を 1 つの送信として扱い、成功にしない）。入力欄の文は残る。
+var ENTER_NOT_SENT_ERROR_MESSAGE = "本文は送りましたが、Enter を送れませんでした。会話を確かめてください。入力した文は残しています";
 // dual-write 期間: 新 tasks-widget.json が無く旧 tasks-view.json だけがある場合の後方互換注記。
 var WIDGET_LEGACY_NOTICE_TEXT = "orchestrator の更新が必要な可能性があります";
 
@@ -624,8 +626,8 @@ async function send(termId, input) {
     if (res.status === 401) { showAuthExpired(); return; }
     if (!res.ok) {
       var body = await res.json().catch(function(){ return {}; });
-      showErr(res.status === 409 && body && body.error === "resident-handoff-in-progress"
-        ? RESIDENT_HANDOFF_SEND_ERROR_MESSAGE : TASK_COMMAND_SEND_ERROR_MESSAGE);
+      showErr(res.status === 409 && body && body.error === "resident-handoff-in-progress" ? RESIDENT_HANDOFF_SEND_ERROR_MESSAGE
+        : res.status === 409 && body && body.error === "enter-not-sent" ? ENTER_NOT_SENT_ERROR_MESSAGE : TASK_COMMAND_SEND_ERROR_MESSAGE);
       return false;
     }
     showErr("");
@@ -636,10 +638,16 @@ async function send(termId, input) {
   }
 }
 
-// 送信に成功した分の文だけを入力欄から消す。待つ間に利用者が足した文字は残す（先頭が送った文のままなら、その続きを残す）。
-function clearSentText(field, sent) {
-  if (field.value === sent) field.value = "";
-  else if (field.value.indexOf(sent) === 0) field.value = field.value.slice(sent.length);
+// 入力欄の下書きの改訂番号。利用者の入力のたびに 1 つ進める。送信の前に控え、成功したときに変わっていなければ、送った文のまま（変更なし）として空にする。
+// 文字列の前方一致で「送った文」を見分けない（選び直して書き換えた文の先頭だけが消えるため）。
+function watchDraft(field) {
+  field._draftRevision = 0;
+  field.addEventListener("input", function() { field._draftRevision += 1; });
+}
+function draftRevision(field) { return field._draftRevision || 0; }
+// 送信に成功したとき、送信のあとに変更が無い（改訂番号が同じ）ときだけ入力欄を空にする。待つ間に足した・書き換えた文は、そのまま残す。
+function clearSentDraft(field, revision) {
+  if (draftRevision(field) === revision) field.value = "";
 }
 
 async function closeTerm(termId, label) {
@@ -1011,15 +1019,17 @@ function ensureCard(termId) {
   var inp = document.createElement("input");
   inp.type = "text"; inp.placeholder = "コマンド/テキスト"; inp.autocapitalize = "off";
   inp.autocomplete = "off"; inp.spellcheck = false;
+  watchDraft(inp);
   var sbtn = document.createElement("button"); sbtn.textContent = "送信";
   var sending = false;
   async function doSend() {
     var v = inp.value;
     if (v === "" || sending) return;
     sending = true;
+    var revision = draftRevision(inp);
     var ok = await send(termId, getChatMode(termId) === "chat" || nlToggle.checked ? v + "\r" : v);
     sending = false;
-    if (ok) clearSentText(inp, v);
+    if (ok) clearSentDraft(inp, revision);
   }
   sbtn.addEventListener("click", doSend);
   inp.addEventListener("keydown", function(e) { if (e.key === "Enter") doSend(); });
@@ -1781,15 +1791,17 @@ async function openChatFull(id) {
   var question = document.createElement("div"); question.className = "chat-question"; bottom.appendChild(question);
   var sendrow = document.createElement("div"); sendrow.className = "sendrow";
   var input = document.createElement("input"); input.placeholder = "返信を入力";
+  watchDraft(input);
   var button = document.createElement("button"); button.textContent = "送信";
   var submitting = false;
   async function submit() {
     var v = input.value;
     if (!v || submitting) return;
     submitting = true;
+    var revision = draftRevision(input);
     var ok = await send(id, v + "\r");
     submitting = false;
-    if (ok) clearSentText(input, v);
+    if (ok) clearSentDraft(input, revision);
   }
   button.addEventListener("click", submit);
   input.addEventListener("keydown", function(event) { if (event.key === "Enter") submit(); });

@@ -126,3 +126,32 @@ test('完了印は要点のファイルの中だけにあり、最初の発言�
   assert.ok(policy.summaryFooter(a).includes(policy.ackMark(a)));
   assert.match(policy.firstMessageText('/tmp/x.handoff'), /3 行以内/, '最初の発言で要点を短く伝える仕様は保つ');
 });
+
+// 2 回目のレビュー指摘（A7・A15・U8）の配線。実際の動きは E2E と単体テストで確かめ、ここでは配線の取りこぼしを防ぐ。
+test('配線: /api/send は本文と Enter を 1 つの送信として予約し、Enter を送れなかったら成功を返さない', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  assert.match(main, /handoff\.reserveSend\(String\(termId\)\)/);
+  assert.match(main, /enter-not-sent/);
+  assert.doesNotMatch(main, /!residentRuntime\?\.handoff\.isHolding\(String\(termId\)\)\) \{\s*p\.write\(trailingNewline/, '待機のあとに引き継ぎの状態で Enter を捨てない');
+  assert.match(main, /forwardInput: \(\{ record, chunks \}\)/);
+});
+
+test('配線: 送信後の下書きは改訂番号で判定し、前方一致で一部だけ消さない（デスクトップ・スマートフォンの通常カードと全画面）', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const mobile = fs.readFileSync(path.join(__dirname, '../renderer/mobile.js'), 'utf8');
+  assert.equal((mobile.match(/clearSentDraft\(/g) || []).length, 3, '定義 1 + 通常カード + 全画面');
+  assert.doesNotMatch(mobile, /clearSentText|indexOf\(sent\) === 0/);
+  const view = fs.readFileSync(path.join(__dirname, '../renderer/residentHandoffView.js'), 'utf8');
+  assert.doesNotMatch(view, /current\.startsWith\(value\)/);
+});
+
+test('配線: 設定画面の「ブラウザが閉じていれば開かない」分岐は、アプリ内ブラウザのホーム設定のときだけ', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const app = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  assert.match(app, /if \(focusFieldKey === INTERNAL_BROWSER_HOME_KEY && \(!internalBrowserOpen \|\| internalBrowserSidebar\.closest\('\[inert\]'\)\)\)/);
+  assert.doesNotMatch(app, /if \(focusFieldKey && \(!internalBrowserOpen/);
+});

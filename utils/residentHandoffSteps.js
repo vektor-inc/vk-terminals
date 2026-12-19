@@ -7,6 +7,8 @@
 //                            → 新しい会話を起動 → 完了印が候補の会話の返答に出たら確定（confirm）。
 //   rollback（switching の中の印）: 確定できなかった。元の会話を開き直して確かめるまで、入力を止めたまま保つ（finishRollback）。
 // アプリの再起動をまたいだ段階 2/2 は、通常の起動より先に recover が候補の返答を確かめ、確定か元の会話への復旧を決める。
+// 状態ごとの「保存・入力の行き先・フォーカス・各イベントの行き先」の表は docs/specification-resident-agents.md にある。変えるときは表・テストとそろえる。
+// 取りやめた候補の起動票のトークンは record.discardedTokens に残し、候補の CLI が終了するまで、その会話の ID を元の会話の ID にしない（再起動をまたぐ）。
 const { randomUUID } = require('node:crypto');
 const policy = require('./residentHandoffPolicy');
 const { targetReason, normalizeDeliveryText } = require('./paneSend');
@@ -25,11 +27,17 @@ const DELIVERY_REASONS = Object.freeze({
 });
 const deliveryResult = reason => (reason ? { ok: false, reason, message: DELIVERY_REASONS[reason] } : { ok: true, reason: null, message: '' });
 
-const HANDOFF_KEYS = Object.freeze(['handoff', 'handoffFailures', 'handoffRetryAt', 'handoffNotice', 'handoffHalted', 'handoffHaltedId', 'handoffGuardId', 'handoffSummaryId', 'handoffNoticeAt']);
+const HANDOFF_KEYS = Object.freeze(['handoff', 'discardedTokens', 'handoffFailures', 'handoffRetryAt', 'handoffNotice', 'handoffHalted', 'handoffHaltedId', 'handoffGuardId', 'handoffSummaryId', 'handoffNoticeAt']);
 // 測る間隔。statusline のファイルが無いとき、会話の記録の末尾を毎回読まないための間引き。
 const MEASURE_INTERVAL_MS = 10_000;
 // 止めた入力の預かりの上限（文字数）。
 const MAX_HELD_CHARS = 64 * 1024;
+
+const isDiscardedToken = (record, token) => !!token && Array.isArray(record.discardedTokens) && record.discardedTokens.includes(token);
+function addDiscardedToken(record, token) {
+  if (!token) return;
+  record.discardedTokens = [...(record.discardedTokens || []).filter(value => value !== token), token].slice(-4);
+}
 
 /**
  * @param {object} context
@@ -52,9 +60,14 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     changed: (termId, mark) => { try { return deps.humanInput.changedSince(termId, mark) === true; } catch (_) { return true; } },
   };
 
+  // 取りやめた候補の CLI がまだ動いているか（停止・編集のあと、その CLI が終了するまで入力先を固定する）。
+  const discardedRunning = entry => !!entry.record.termId && isDiscardedToken(entry.record, entry.token) && entry.record.status !== 'error';
+
   // 利用者の入力を止めている間か。旧 CLI を終了する直前に候補を保存した時点から、確定または元の会話の復旧確認まで。文を送っている間も止める。
+  // 段階 1/2・旧 CLI の終了の直前までは止めず、旧 CLI へそのまま届ける（取りやめのきっかけとして覚える）。
   const isHolding = entry => {
     if (entry.delivering === true) return true;
+    if (discardedRunning(entry)) return true;
     const handoff = entry.record.handoff;
     return handoff?.phase === 'switching' && (!!handoff.candidateToken || handoff.rollback === true) && entry.record.status !== 'error';
   };
@@ -64,6 +77,11 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     const record = entry.record;
     const keep = [record.handoff?.requestId, record.handoffSummaryId].filter(Boolean);
     try { deps.removeSummaries(record.id, keep); } catch (error) { console.warn('Resident handoff cleanup:', error.message); }
+  }
+
+  // 引き継ぎが無く、取りやめた候補の CLI も居ないときに、使われていない要点を片付ける（定義の編集で取りやめた依頼の要点も、ここで消える）。
+  function cleanupIfIdle(entry) {
+    if (!entry.record.handoff && !discardedRunning(entry)) cleanup(entry);
   }
 
   // 引き継ぎを終える。failed は連続の失敗として数え、次の自動のやり直しの時刻を決める。
@@ -97,6 +115,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     delete record.handoffHaltedId;
     record.handoffNotice = 'done';
     record.handoffNoticeAt = now();
+    delete record.discardedTokens;
     record.handoffSummaryId = handoff.requestId;
     record.handoffGuardId = handoff.candidateId; // 引き継いだ直後から基準を超えていないか、この会話の最初の測定で確かめる（再起動をまたぐ）。
     entry.handoffRun = null;
@@ -112,6 +131,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     const handoff = record.handoff;
     if (!handoff) return true;
     record.handoff = { ...handoff, phase: 'switching', rollback: true };
+    addDiscardedToken(record, handoff.candidateToken); // 元の会話へ戻す間も、候補の会話の ID を元の会話の ID にしない。
     entry.handoffRun = null;
     entry.handoffCancel = null;
     if (record.termId) entry.needsRestart = true;
@@ -119,14 +139,39 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     return true;
   }
 
-  // 元の会話を開き直せた（ランタイムの通常の起動が成功した）。ここで初めて、引き継ぎの失敗として数える。
+  // 元の会話を開き直した CLI の生存を確かめた。ここで初めて、入力を止めるのをやめ、引き継ぎの失敗として数える。
   function finishRollback(entry) {
     if (!entry.record.handoff?.rollback) return false;
+    delete entry.record.discardedTokens; // 候補の CLI はこのペインから外れた。
     return end(entry, { notice: 'failed', failed: true });
+  }
+
+  // 生存確認が「生きている」だった CLI が、元の会話を開き直した起動票のものなら、復旧を終える（復元したペインも同じ判定）。
+  function onLiveConfirmed(entry) {
+    const handoff = entry.record.handoff;
+    if (!handoff?.rollback || !handoff.rollbackToken || entry.token !== handoff.rollbackToken) return false;
+    return finishRollback(entry);
+  }
+
+  // 依頼の貼り付け中に打たれた文字を、自動で入れた分を除いた（または届いた）あとで、順番どおり旧 CLI へ渡す。
+  // 依頼を取り除けたか確かめられなかったとき（unconfirmed）は、旧 CLI へ渡さず、書く欄へ回して利用者に確かめてもらう。
+  function forwardTypedInput(entry, status) {
+    const chunks = entry.forwardInput || [];
+    entry.forwardInput = [];
+    if (!chunks.length) return;
+    if (status !== 'unconfirmed') {
+      let forwarded = false;
+      try { forwarded = deps.forwardInput({ record: { ...entry.record }, chunks }) === true; } catch (error) { console.warn('Resident handoff forward:', error.message); }
+      if (forwarded) return;
+    }
+    entry.heldInput = [...(entry.heldInput || []), ...chunks];
+    publishSafe(entry);
   }
 
   async function begin(entry) {
     const record = entry.record;
+    if (entry.delivering || discardedRunning(entry)) return false; // 文を送っている最中（スマートフォンの送信を含む）・取りやめた候補が動いている間は始めない。
+    if (record.handoffNotice === 'request-unconfirmed') return false; // 前回の依頼が入力欄に残っているか確認できていない。利用者が確かめるまで、自動では始めない。
     if ((record.handoffFailures || 0) >= policy.MAX_HANDOFF_FAILURES) return false;
     if (!record.handoffHalted) {
       if (record.handoffRetryAt && now() < record.handoffRetryAt) return false;
@@ -170,13 +215,17 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     entry.handoffCancel = null;
     publishSafe(entry);
     let status = 'not-sent';
-    entry.delivering = true; // 依頼の文を入力欄へ入れている間は、利用者の入力を止める（自動の文と混ざらないように）。止めた文字は書く欄へ渡す。
+    entry.delivering = true; // 依頼の文を入力欄へ入れている間は、利用者の入力を止める（自動の文と混ざらないように）。
+    entry.requestingSummary = true; // この間の打鍵は取りやめとして記録し、自動で入れた分を除いてから、順番どおり旧 CLI へ渡す。
     try {
       status = await deps.requestSummary({ record: { ...record }, requestId, text: policy.summaryRequestText(requestId), snapshot,
         isScreenCurrent: () => isScreenCurrent(record.termId, snapshot),
         shouldContinue: () => current(entry, revision) && record.handoff?.requestId === requestId && !entry.handoffCancel });
-    } catch (error) { console.warn('Resident handoff request:', error.message); status = 'unconfirmed'; } finally { entry.delivering = false; }
+    } catch (error) { console.warn('Resident handoff request:', error.message); status = 'unconfirmed'; } finally { entry.delivering = false; entry.requestingSummary = false; }
+    forwardTypedInput(entry, status);
     if (record.handoff?.requestId !== requestId) return true; // 依頼を入れている間に取りやめられた（編集・停止など）。
+    // 自動で入れた依頼を取り除けたと確かめられなかった。元の会話を続ける前に確認が必要だと知らせ、確かめられるまで自動では始めない。
+    if (status === 'unconfirmed') { end(entry, { notice: 'request-unconfirmed' }); return true; }
     if (status !== 'delivered') end(entry, { notice: entry.handoffCancel ? 'cancelled' : null, backoff: true }); // 届かなかった。要点は頼んでいないため、失敗には数えない。
     return true;
   }
@@ -192,6 +241,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     if (!stillThis()) return true;
     if (entry.handoffCancel || snapshot?.composing === true) return end(entry, { notice: 'cancelled', backoff: true });
     if (snapshot && targetReason(snapshot, now()) === 'target-waiting') return end(entry, { notice: null, backoff: true }); // 元の会話が確認を求めてきた。「入力待ち」の表示に任せる。
+    // 期限は要点が見つかったかより前に判定する（画面の照合が外れ続けても、180 秒を過ぎたら元の CLI を止めず失敗の案内を出す）。
+    if (now() - handoff.startedAt >= policy.SUMMARY_TIMEOUT_MS) return end(entry, { notice: 'failed', failed: true });
     let found;
     try { found = await deps.readSummary({ record: { ...record }, requestId: handoff.requestId, since: handoff.startedAt }); } catch (error) { found = { ok: false, reason: 'unreadable' }; }
     if (!stillThis()) return true;
@@ -203,7 +254,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       }
       return switching(entry, handoff, snapshot, file, mark);
     }
-    if (found.reason === 'too-large' || now() - handoff.startedAt >= policy.SUMMARY_TIMEOUT_MS) return end(entry, { notice: 'failed', failed: true }); // 元の会話は止めていない。
+    if (found.reason === 'too-large') return end(entry, { notice: 'failed', failed: true }); // 元の会話は止めていない。
     return true;
   }
 
@@ -211,11 +262,13 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     const record = entry.record;
     const candidateId = record.engine === 'claude' ? randomUUID() : null; // Claude は候補の会話 ID を先に決め、保存できるようにする。Codex は起動後に分かる。
     record.handoff = { ...handoff, phase: 'switching' };
-    const run = { requestId: handoff.requestId, launched: false, file, candidateId, saveFailed: false,
+    // screenMismatch: 画面の照合が外れたと、照合が明示的に返した。入力・期限・保存の失敗とは区別して、やり直すのは画面の照合の不一致のときだけ。
+    const run = { requestId: handoff.requestId, launched: false, file, candidateId, saveFailed: false, screenMismatch: false, timedOut: false,
       // 旧 CLI へ最初の終了シグナルを送る直前に、本体から同期で呼ばれる。保存に成功したときだけ終了してよい（true）。
       beforeStop: token => {
         if (record.handoff?.requestId !== handoff.requestId || record.handoff.phase !== 'switching') return false;
         if (entry.handoffCancel || (mark !== null && human.changed(record.termId, mark))) { entry.handoffCancel = entry.handoffCancel || 'input'; return false; }
+        if (now() - handoff.startedAt >= policy.SUMMARY_TIMEOUT_MS) { run.timedOut = true; return false; } // 終了の直前にも期限を確かめる。
         const previous = record.handoff;
         record.handoff = { ...previous, candidateToken: token, ...(candidateId ? { candidateId } : {}) };
         try { saveStrict(entry); } catch (error) {
@@ -224,14 +277,16 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
           run.saveFailed = true;
           return false;
         }
+        publishSafe(entry); // 終了へ進むことが確定した。ここで初めて、画面の欄を開いてフォーカスを移す（旧 CLI を終了するまで、端末の入力経路は変えない）。
         return true; // この時点から入力を止める（isHolding）。
       } };
     entry.handoffRun = run;
     publishSafe(entry);
-    const status = await start(entry, true, () => isScreenCurrent(record.termId, snapshot), run);
+    const screenCurrent = () => { const ok = isScreenCurrent(record.termId, snapshot); if (!ok) run.screenMismatch = true; return ok; };
+    const status = await start(entry, true, screenCurrent, run);
     if (record.handoff?.requestId !== handoff.requestId) {
       // 起動の途中で編集・停止が届いて取りやめられた。起動してしまった新しい会話は使わず、元の会話を開き直す（元の会話の ID は変えていない）。
-      if (status === 'ok') { entry.frozenToken = entry.token; entry.needsRestart = true; publishSafe(entry); }
+      if (status === 'ok') { addDiscardedToken(record, entry.token); entry.needsRestart = true; publishSafe(entry); }
       return true;
     }
     if (status === 'ok') {
@@ -245,10 +300,11 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       if (entry.needsRestart) return beginRollback(entry);
       return end(entry, { notice: 'failed', failed: true });
     }
-    if (run.saveFailed) return end(entry, { notice: 'failed', failed: true }); // 状態を保存できず、旧 CLI は終了していない。
+    if (run.saveFailed || run.timedOut) return end(entry, { notice: 'failed', failed: true }); // 状態を保存できなかった・期限を過ぎた。旧 CLI は終了していない。
     if (!entry.handoffCancel && !(mark !== null && human.changed(record.termId, mark))) {
+      if (!run.screenMismatch) return end(entry, { notice: null, backoff: true }); // 画面の照合の不一致ではない理由で起動しなかった。繰り返さず、元の会話を続ける。
       // 入力ではなく、画面の取り直し（ペインの表示・サイズの変更など）で照合が外れた。元の会話は止めておらず、利用者も何もしていないため、
-      // 取りやめの案内は出さず、要点の確認へ戻して、次の調停で画面を取り直してやり直す。要点の待ちの上限（startedAt から）は変えない。
+      // 取りやめの案内は出さず、要点の確認へ戻して、次の調停で画面を取り直してやり直す。要点の待ちの上限（startedAt から）は変えず、超えていれば次の確認で失敗にする。
       record.handoff = handoff;
       entry.handoffRun = { requestId: handoff.requestId, launched: false };
       publishSafe(entry);
@@ -275,11 +331,13 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     if (!run || !run.launched || handoff.rollback) return true;
     const snapshot = await screen(record.termId);
     if (!stillThis()) return true;
-    if (snapshot && targetReason(snapshot, now()) === 'target-waiting') return beginRollback(entry); // 新しい会話が確認を求めた。元の会話へ戻す。
+    const timedOut = now() - run.launchedAt >= policy.CONFIRM_TIMEOUT_MS;
+    if (!snapshot) return timedOut ? beginRollback(entry) : true; // 画面が取れないときは、確認待ちかを確かめられないため、確定しない。
+    if (targetReason(snapshot, now()) === 'target-waiting') return beginRollback(entry); // 新しい会話が確認を求めた。元の会話へ戻す。
     const seen = await candidateResponded(entry, record.handoff);
     if (!stillThis()) return true;
     if (seen === true) return confirm(entry, record.handoff);
-    if (now() - run.launchedAt >= policy.CONFIRM_TIMEOUT_MS) return beginRollback(entry); // 新しい会話が要点を読んで返さない。
+    if (timedOut) return beginRollback(entry); // 新しい会話が要点を読んで返さない。
     return true;
   }
 
@@ -293,17 +351,28 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     if (!handoff || entry.handoffRun) return false;
     if (handoff.phase === 'summarizing') { end(entry, { notice: null }); return true; }
     if (handoff.rollback) {
-      // 元の会話を開き直す途中で終わった。候補の CLI が残っているペインは、使わずに元の会話で起動し直す。通常の起動が続ける。
+      // 元の会話を開き直す途中で終わった。開き直した CLI を復元したペインは、生存確認で復旧を終える。候補の CLI が残っているペインは、使わずに元の会話で起動し直す。
+      if (record.termId && handoff.rollbackToken && entry.token === handoff.rollbackToken) return false;
       if (record.termId && entry.token === handoff.candidateToken) entry.needsRestart = true;
       return false;
     }
     const revision = entry.revision;
     if (!handoff.candidateToken) { end(entry, { notice: null }); return true; } // 旧 CLI を終了する前に止まった。元の会話はそのまま。
+    const retained = !!record.termId && entry.token === handoff.candidateToken; // 候補の CLI が動いているペインを復元した。
+    const stale = () => !entry.desired || entry.revision !== revision || record.handoff?.requestId !== handoff.requestId;
+    if (retained) {
+      // 保持ペインがあれば、確認待ち（新しい会話が確認を求めている）を先に調べる。画面が取れないときは確定も取りやめもせず、次の周期で調べ直す。
+      let snapshot = null;
+      try { snapshot = await screen(record.termId); } catch (error) { console.warn('Resident handoff recover screen:', error.message); }
+      if (stale()) return true;
+      if (!snapshot) return true;
+      if (targetReason(snapshot, now()) === 'target-waiting') { beginRollback(entry); return true; }
+    }
     const seen = await candidateResponded(entry, handoff);
-    if (!entry.desired || entry.revision !== revision || record.handoff?.requestId !== handoff.requestId) return true;
+    if (stale()) return true;
     if (seen === true) { confirm(entry, record.handoff); return true; }
     // 候補の起動票がペインに付いている、またはペインが無い: 旧 CLI はもう居ない。元の会話を開き直す。別のトークンのペインは、旧 CLI が残っている。
-    if (!record.termId || entry.token === handoff.candidateToken) { beginRollback(entry); return true; }
+    if (!record.termId || retained) { beginRollback(entry); return true; }
     end(entry, { notice: null });
     return true;
   }
@@ -327,12 +396,12 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   async function deliverPending(entry) {
     const record = entry.record;
     loadPending(entry);
-    if (!entry.pendingItems?.length || entry.delivering) return;
+    if (!entry.pendingItems?.length || entry.delivering || discardedRunning(entry)) return;
     if (entry.pendingItems.some(item => item.state === 'unknown')) return; // 届いたか確認できない文がある間は、あとの文も届けない（順序を保つ）。
     const revision = entry.revision;
     const item = entry.pendingItems[0];
     const snapshot = await screen(record.termId);
-    const stillQueued = () => current(entry, revision) && !record.handoff && (entry.pendingItems || []).some(value => value.id === item.id && value.state !== 'unknown');
+    const stillQueued = () => current(entry, revision) && !record.handoff && !discardedRunning(entry) && (entry.pendingItems || []).some(value => value.id === item.id && value.state !== 'unknown');
     if (!snapshot || !stillQueued() || entry.delivering || !policy.canStopOriginal(snapshot, now())) return;
     try { deps.pending.setState(record.id, item.id, 'sending'); } catch (error) { console.warn('Resident handoff pending:', error.message); return; } // 状態を書けないときは送らない。
     entry.pendingItems = entry.pendingItems.map(value => (value.id === item.id ? { ...value, state: 'sending' } : value));
@@ -343,8 +412,11 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       status = await deps.deliverText({ record: { ...record }, text: item.text, snapshot, shouldContinue: () => stillQueued() });
     } catch (error) { console.warn('Resident handoff delivery:', error.message); } finally { entry.delivering = false; }
     if (status === 'delivered') {
-      entry.pendingItems = (entry.pendingItems || []).filter(value => value.id !== item.id);
-      try { deps.pending.remove(record.id, item.id); } catch (error) { console.warn('Resident handoff pending:', error.message); } // 残っても sending のまま。再起動後は届いたか不明として扱い、再送しない。
+      // 届いた。保存からの削除に失敗したときは、項目を画面と配達順に残す（届いたか確認できない文として、再送しない）。
+      let removed = true;
+      try { deps.pending.remove(record.id, item.id); } catch (error) { removed = false; console.warn('Resident handoff pending:', error.message); }
+      if (removed) entry.pendingItems = (entry.pendingItems || []).filter(value => value.id !== item.id);
+      else setItemState(entry, item.id, 'unknown');
     } else if (status === 'not-sent') setItemState(entry, item.id, 'queued');
     else setItemState(entry, item.id, 'unknown');
     publishSafe(entry);
@@ -354,9 +426,12 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     HANDOFF_KEYS,
     /** 引き継ぎ・文の送信の間か。入力の入口がこれを見て入力を止める。 */
     isHolding,
+    isDiscarded: (entry, token) => isDiscardedToken(entry.record, token),
     cleanup,
+    cleanupIfIdle,
     recover,
     finishRollback,
+    onLiveConfirmed,
     /** 周期の確認から呼ぶ。true なら、この回は引き継ぎが進めたので、通常の調停へ進まない。 */
     async step(entry) {
       if (!eligible(entry)) return false;
@@ -378,26 +453,30 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       beginRollback(entry);
       return true;
     },
-    /** 定義の編集・削除の受け付けで呼ぶ（同期）。引き継ぎを取りやめ、元の会話を保つ。失敗の回数・止めた印も戻す。 */
+    /**
+     * 定義の編集・削除の受け付けで呼ぶ（同期）。引き継ぎを取りやめ、元の会話を保つ。失敗の回数・止めた印も戻す。
+     * 候補の起動票のトークンは discardedTokens に残し、その CLI が終了するまで、会話の ID を元の会話の ID にしない。
+     * 旧 CLI の終了の前の取りやめなら、使わない要点を直ちに消す。候補を起動したあとの要点は、その CLI の終了のあと（cleanupIfIdle）に消す。
+     */
     abortForChange(entry) {
       const record = entry.record;
       const handoff = record.handoff;
-      if (handoff?.phase === 'switching' && handoff.candidateToken && record.termId && entry.token === handoff.candidateToken) {
-        entry.needsRestart = true; // 新しい会話が動いている。元の会話で起動し直す。
-        entry.frozenToken = entry.token; // その会話の ID を、元の会話の ID として書かない。
+      if (handoff?.phase === 'switching' && handoff.candidateToken) {
+        addDiscardedToken(record, handoff.candidateToken);
+        if (record.termId && entry.token === handoff.candidateToken) entry.needsRestart = true; // 新しい会話が動いている。元の会話で起動し直す。
       }
       delete record.handoff;
       delete record.handoffFailures; delete record.handoffRetryAt; delete record.handoffHalted; delete record.handoffHaltedId;
       entry.handoffRun = null; entry.handoffCancel = null; entry.handoffBackoffUntil = 0;
+      if (handoff && !handoff.candidateToken) cleanup(entry);
     },
-    /** 停止・再開の要求を保存する候補（複製した記録）へ適用する。引き継ぎをやめ、元の会話を保つ。停止で外す新しい会話の ID は書かない印を返す。 */
+    /** 停止・再開の要求を保存する候補（複製した記録）へ適用する。引き継ぎをやめ、元の会話を保つ。外す候補の起動票のトークンも、同じ保存で残す（アプリを閉じても保たれる）。 */
     abortForStop(entry, candidate, { resume }) {
       const handoff = candidate.handoff;
-      const preserve = handoff?.phase === 'switching' && !!handoff.candidateToken;
+      if (handoff?.phase === 'switching' && handoff.candidateToken) addDiscardedToken(candidate, handoff.candidateToken);
       delete candidate.handoff;
       if (resume) { delete candidate.handoffFailures; delete candidate.handoffRetryAt; delete candidate.handoffHalted; delete candidate.handoffHaltedId; }
       entry.handoffRun = null; entry.handoffCancel = null;
-      return { preserveConversationId: preserve };
     },
     /** 端末への入力の入口から呼ぶ（同期）。取りやめるきっかけを覚え、次に文を送ったら案内を消す。 */
     noteUserInput(entry, data) {
@@ -416,14 +495,20 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       const cancellable = handoff?.phase === 'summarizing' || (handoff?.phase === 'switching' && !handoff.candidateToken && !handoff.rollback);
       if (composing === true && cancellable) entry.handoffCancel = 'input';
     },
-    /** 止めている間に届いた入力を、定義にひも付けて預かる（画面の有無によらず残る）。 */
+    /**
+     * 止めている間に届いた入力を、定義にひも付けて預かる（画面の有無によらず残る）。
+     * 依頼の貼り付け中の打鍵は、書く欄へは回さず、旧 CLI へ渡す順に控える（forwardTypedInput）。
+     * @returns {'dock'|'forward'|null} 書く欄へ預けたか・旧 CLI へ渡す列に控えたか
+     */
     holdInput(entry, data) {
-      if (typeof data !== 'string' || !data) return;
-      const held = entry.heldInput || [];
+      if (typeof data !== 'string' || !data) return null;
+      const target = entry.requestingSummary === true ? 'forwardInput' : 'heldInput';
+      const held = entry[target] || [];
       const total = held.reduce((sum, chunk) => sum + chunk.length, 0);
-      if (total + data.length > MAX_HELD_CHARS) return;
-      entry.heldInput = [...held, data];
-      publishSafe(entry);
+      if (total + data.length > MAX_HELD_CHARS) return null;
+      entry[target] = [...held, data];
+      if (target === 'heldInput') { publishSafe(entry); return 'dock'; }
+      return 'forward';
     },
     /** 預かった入力を取り出す（取り出すと空になる）。 */
     takeHeld(entry) {
@@ -431,6 +516,16 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       entry.heldInput = [];
       if (held.length) publishSafe(entry);
       return held;
+    },
+    /**
+     * スマートフォンの送信（/api/send）の予約。本文と Enter を 1 つの送信として扱い、終わる（release）まで、引き継ぎの開始・デスクトップの送信・預かった文の配達を始めさせない。
+     * @returns {{ok: true, release: () => void}|{ok: false, reason: string}}
+     */
+    reserveSend(entry) {
+      if (isHolding(entry)) return { ok: false, reason: 'holding' };
+      entry.delivering = true;
+      let released = false;
+      return { ok: true, release: () => { if (released) return; released = true; entry.delivering = false; publishSafe(entry); } };
     },
     /**
      * いま文を届けてよいか（見回り・相談ルーム向けの入口。待ち行列は作らず、見た時点の答えだけを返す）。
@@ -444,6 +539,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       if (!record.termId || record.status !== 'running' || entry.liveConfirmed !== true || entry.needsRestart || entry.restorePending) return deliveryResult('starting');
       if (record.handoff) return deliveryResult('handoff');
       if (entry.delivering) return deliveryResult('busy');
+      if (discardedRunning(entry)) return deliveryResult('handoff');
       const revision = entry.revision;
       let snapshot = null;
       try { snapshot = await screen(record.termId); } catch (error) { console.warn('Resident delivery check:', error.message); }
@@ -456,7 +552,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     },
     /** 利用者が引き継ぎ中に預ける文。段階 2/2 のときだけ預かる。 */
     addPending(entry, text) {
-      if (entry.record.handoff?.phase !== 'switching') return { ok: false, reason: 'not-switching' };
+      if (entry.record.handoff?.phase !== 'switching' && !discardedRunning(entry)) return { ok: false, reason: 'not-switching' };
       loadPending(entry);
       const result = deps.pending.add(entry.record.id, text);
       if (result.ok) { entry.pendingItems = [...(entry.pendingItems || []), result.item]; publishSafe(entry); }
@@ -477,7 +573,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       const checked = normalizeDeliveryText(text);
       if (!checked.ok) return { ok: false, reason: 'invalid' };
       if (!entry.desired || record.stopped || !record.termId || record.status !== 'running' || entry.liveConfirmed !== true || entry.needsRestart) return { ok: false, reason: 'unavailable' };
-      if (record.handoff) return { ok: false, reason: 'handoff' };
+      if (record.handoff || discardedRunning(entry)) return { ok: false, reason: 'handoff' };
       if (entry.delivering) return { ok: false, reason: 'busy-sending' };
       const revision = entry.revision;
       entry.delivering = true; // 検査から受理の確認まで、二重の送信と利用者の入力を止める。
@@ -512,8 +608,12 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     view(entry) {
       const record = entry.record;
       const showPhase = record.handoff && record.status !== 'error';
+      // 旧 CLI を終了する前（候補をまだ保存していない）は、段階 1/2 のまま見せる。書く欄を開く・フォーカスを移すのは、終了へ進むことが確定した時点から。
+      const closing = record.handoff?.phase === 'switching' && !record.handoff.candidateToken && record.handoff.rollback !== true;
+      let handoff = showPhase ? { phase: closing ? 'summarizing' : record.handoff.phase, startedAt: record.handoff.startedAt } : null;
+      if (!handoff && !record.handoff && discardedRunning(entry)) handoff = { phase: 'switching', startedAt: null }; // 取りやめた候補が終了するまで、入力先は書く欄のまま。
       return {
-        handoff: showPhase ? { phase: record.handoff.phase, startedAt: record.handoff.startedAt } : null,
+        handoff,
         handoffNotice: record.handoffNotice || null,
         handoffNoticeAt: Number.isFinite(record.handoffNoticeAt) ? record.handoffNoticeAt : null,
         handoffAutoStopped: (record.handoffFailures || 0) >= policy.MAX_HANDOFF_FAILURES,

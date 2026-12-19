@@ -8208,7 +8208,8 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
     desc = null;
   }
   // 読み込みを待つ間にブラウザが閉じたり、別のモーダルが開いたりした場合は開かない。
-  if (focusFieldKey && (!internalBrowserOpen || internalBrowserSidebar.closest('[inert]'))) {
+  // アプリ内ブラウザのホーム設定用の分岐。ほかの項目（常駐エージェントの設定など）は、ブラウザを閉じていても開く。
+  if (focusFieldKey === INTERNAL_BROWSER_HOME_KEY && (!internalBrowserOpen || internalBrowserSidebar.closest('[inert]'))) {
     release();
     return;
   }

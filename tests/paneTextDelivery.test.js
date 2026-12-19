@@ -6,7 +6,7 @@ const { createPaneTextDelivery } = require('../utils/paneTextDelivery');
 const screen = (text, id = 'a', extra = {}) => ({ engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2 + text.length, cursorY: 0, screenIdentifier: id, screenIdentifierGeneration: 1,
   lines: [{ text: `❯ ${text}` }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
 // 画面の流れ: 貼り付け後の応答（echoes）を順に返し、Enter のあとは入力欄が空の画面を返す。
-function harness({ echoes = [screen('依頼', 'b')], change = null, afterEnter = null, clearWorks = true } = {}) {
+function harness({ echoes = [screen('依頼', 'b')], change = null, afterEnter = null, clearWorks = true, enterRejected = false } = {}) {
   const writes = [];
   const enters = [];
   let version = 0;
@@ -24,7 +24,7 @@ function harness({ echoes = [screen('依頼', 'b')], change = null, afterEnter =
       step += 1;
       return value;
     },
-    guard: { isCurrent: (id, expected) => expected.agentGeneration === generation, capture: () => ({ screenIdentifier: 'a2' }), writeEnter: request => { enters.push(request); return { ok: true }; } },
+    guard: { isCurrent: (id, expected) => expected.agentGeneration === generation, capture: () => ({ screenIdentifier: 'a2' }), writeEnter: request => { if (enterRejected) return { ok: false, reason: 'screen-changed' }; enters.push(request); return { ok: true }; } },
   });
   return { deliver, writes, enters };
 }
@@ -39,8 +39,20 @@ test('入力欄に貼り付けた本文が現れ、Enter のあと入力欄が�
 
 test('本文と違う文が入力欄にあるときは、Enter を送らない（別の文を確定しない）', async () => {
   const h = harness({ echoes: [screen('人が書いた別の文', 'b')] });
-  assert.equal(await h.deliver('1', '依頼', screen('')), 'not-sent', '自動で入れた文を取り除けたら、送っていない');
+  assert.equal(await h.deliver('1', '依頼', screen('')), 'unconfirmed', '入力欄が貼り付けた本文と照合できないときは、何も消さず、確認できなかったものとして返す');
   assert.equal(h.enters.length, 0);
+  assert.equal(h.writes.includes('\x15'), false, '利用者の文が混ざっているかもしれない欄に、Ctrl+U を書かない');
+});
+
+test('Enter を書けなかったとき（画面の取り直しなど）は、貼り付けた本文を照合できた場合だけ取り除く。照合できなければ確認できないものとして残す', async () => {
+  const matched = harness({ enterRejected: true });
+  assert.equal(await matched.deliver('1', '依頼', screen('')), 'not-sent');
+  assert.ok(matched.writes.includes('\x15'), '照合できたので取り除く');
+  const mixed = harness({ enterRejected: true, echoes: [screen('依頼', 'b'), screen('依頼と利用者の文', 'e')] });
+  assert.equal(await mixed.deliver('1', '依頼', screen('')), 'unconfirmed', '利用者の文が混ざっていれば、取り除かず残す');
+  assert.equal(mixed.writes.includes('\x15'), false);
+  const stuck = harness({ enterRejected: true, clearWorks: false });
+  assert.equal(await stuck.deliver('1', '依頼', screen('')), 'unconfirmed', '取り除けたと確かめられなければ、確認できないまま');
 });
 
 test('Enter のあと入力欄が空にならなければ、届いたか確認できない', async () => {

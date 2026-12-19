@@ -289,3 +289,26 @@ test('完了印が無い応答では確定しない', async () => {
     expect(state.handoffNotice).not.toBe('done');
   } finally { if (running) await closeApp(running); }
 });
+
+// @title 常駐エージェントの会話の引き継ぎ（停止の帯の「設定を開く」）
+// @check アプリ内ブラウザを閉じていても、「設定を開く」で設定画面が開き、「設定」タブの「常駐エージェント」の項目が見える位置に出てフォーカスが当たる。
+test('停止の帯の「設定を開く」は、アプリ内ブラウザが閉じていても設定画面を開き、引き継ぐタイミングの項目へ移す', async () => {
+  let running;
+  try {
+    // 引き継いだ直後の新しい会話が基準を超えたままになるよう、最初の応答の使用量を大きくする（自動の引き継ぎが止まり、案内の帯に「設定を開く」が出る）。
+    running = await start({ HANDOFF_FIRST_TOKENS: '150000' });
+    const { win } = running;
+    await makeLong(running);
+    await expect.poll(async () => (await states(win))[0]?.handoffNotice, { timeout: 90000 }).toBe('halted');
+    // アプリ内ブラウザは閉じたまま（開いていない）。常駐ペインを表示して、案内の帯のボタンを押す。
+    expect(await win.evaluate(() => document.getElementById('root')?.classList.contains('internal-browser-overlay') === true)).toBe(false);
+    await win.locator('.resident-card-main').click();
+    await win.getByRole('button', { name: '設定を開く' }).click();
+    await expect(win.locator('.settings-modal')).toBeVisible();
+    const field = win.getByLabel('新しい会話へ自動で引き継ぐタイミング', { exact: true });
+    await expect(win.locator('.settings-modal').getByText('常駐エージェント', { exact: true }).first()).toBeVisible();
+    await expect(field).toBeVisible();
+    await expect(field).toBeInViewport();
+    await expect(field).toBeFocused();
+  } finally { if (running) await closeApp(running); }
+});

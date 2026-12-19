@@ -1,0 +1,74 @@
+const fs = require('node:fs');
+const path = require('node:path');
+
+// 会話の引き継ぎ（#731）の E2E で使う偽の Claude CLI。resident-fake-cli.js との違いは、会話の記録（assistant の応答と使用量）を書くこと。
+//   - 'bigturn' を送ると、使用量の大きい応答を会話の記録へ書く（会話が長くなった状態を作る）
+//   - 要点の依頼の固定文を送ると、依頼ごとの識別子で囲んだ要点を応答として書く（HANDOFF_MODE=silent なら何も書かない）
+//   - 起動の最後の引数が要点のファイルを指す最初の発言なら、小さな応答を書く
+// 送られた文は submitted.jsonl、起動は launches.jsonl に残す。
+const SOURCE = `#!${process.execPath}
+const fs = require('fs'), path = require('path'), crypto = require('crypto');
+const args = process.argv.slice(2);
+if (args.includes('--help')) { console.log('--system-prompt-snapshot'); process.exit(0); }
+const home = process.env.HOME;
+const resident = args.includes('--append-system-prompt-file');
+if (!resident) { setInterval(()=>{},1000); } else {
+const id = args.includes('--resume') ? args[args.indexOf('--resume')+1] : args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : crypto.randomUUID();
+const dir = path.join(home,'.claude/projects',process.cwd().replace(/[^a-zA-Z0-9]/g,'-')); fs.mkdirSync(dir,{recursive:true});
+const file = path.join(dir,id+'.jsonl');
+if (!fs.existsSync(file)) fs.writeFileSync(file,'{}\\n');
+const last = args[args.length-1];
+const first = typeof last === 'string' && /\\.handoff /.test(last) ? last : null;
+fs.appendFileSync(path.join(home,'launches.jsonl'),JSON.stringify({args,id,pid:process.pid,first})+'\\n');
+function reply(text, tokens) {
+  fs.appendFileSync(file, JSON.stringify({type:'assistant',message:{role:'assistant',content:[{type:'text',text}],usage:{input_tokens:tokens,cache_creation_input_tokens:0,cache_read_input_tokens:0}}})+'\\n');
+}
+if (first) reply('引き継ぎました。', 20000);
+if (process.stdin.isTTY) process.stdin.setRawMode(true);
+let typed = '';
+// 実際の Claude Code と同じ並び（入力枠・罫線・フッター）で描き、入力の判定が使えるようにする。長い入力は、全角を 2 桁として折り返した行ごとに置く。
+function draw() {
+  const cols = Math.max(20, (process.stdout.columns || 80) - 2);
+  const rows = [''];
+  let width = 0;
+  for (const ch of typed) { const w = ch.charCodeAt(0) > 0x2e7f ? 2 : 1; if (width + w > cols) { rows.push(''); width = 0; } rows[rows.length - 1] += ch; width += w; }
+  let out = '\x1b[?2004h\x1b[2J\x1b[H' + 'FAKE-HANDOFF id=' + id;
+  rows.forEach((row, index) => { out += '\x1b[' + (3 + index) + ';1H' + (index === 0 ? '❯ ' : '  ') + (typed ? row : '\x1b[2mAsk anything\x1b[22m'); });
+  out += '\x1b[' + (3 + rows.length) + ';1H' + '─'.repeat(40) + '\x1b[' + (4 + rows.length) + ';1H  ? for shortcuts';
+  out += '\x1b[' + (2 + rows.length) + ';' + (3 + width) + 'H';
+  process.stdout.write(out);
+}
+draw();
+process.stdin.on('data', data => {
+  if (data.includes(3)) process.exit(0);
+  const text = data.toString().replace(/\\x1b\\[20[01]~/g, '');
+  for (const ch of text) {
+    if (ch === '\\r') {
+      const sent = typed; typed = '';
+      fs.appendFileSync(path.join(home,'submitted.jsonl'), JSON.stringify({id, text: sent})+'\\n');
+      const request = /<<<VK_HANDOFF_BEGIN ([0-9a-f-]+)>>>/.exec(sent);
+      if (request && process.env.HANDOFF_MODE !== 'silent') reply('<<<VK_HANDOFF_BEGIN ' + request[1] + '>>>\\n進行中: テスト用の要点です。\\n<<<VK_HANDOFF_END ' + request[1] + '>>>', 150000);
+      else if (sent.includes('bigturn')) reply('長い応答', 150000);
+    } else if (ch >= ' ') typed += ch;
+  }
+  draw();
+});
+setInterval(()=>{},1000);
+}
+`;
+
+/** 偽の Claude CLI と定義ファイルを置く。 */
+function seedHandoffResident({ tmpHome, configDir }, definition) {
+  const bin = path.join(tmpHome, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'claude'), SOURCE, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'codex'), SOURCE, { mode: 0o755 });
+  fs.writeFileSync(path.join(tmpHome, '.zshenv'), `export PATH='${bin}':$PATH\n`);
+  fs.writeFileSync(path.join(configDir, 'resident-agents.json'), JSON.stringify({ version: 1, agents: [definition] }));
+}
+
+function readJsonLines(file) {
+  try { return fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)); } catch { return []; }
+}
+
+module.exports = { seedHandoffResident, readJsonLines };

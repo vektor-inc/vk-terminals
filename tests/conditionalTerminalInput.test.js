@@ -248,6 +248,7 @@ function terminalInputHarness() {
     ipcMain: { on: (name, callback) => handlers.set(name, callback) },
     ptys: new Map([['1', ptyProcess]]),
     disarmTrustAutomationForUserInput: () => {},
+    residentRuntime: null, // 引き継ぎ（#731）の入力の入口。常駐エージェントが動いていない状態。
     // Codex の起動直後の抑制（issue #621）は始めていないため、入力は落とさない。
     launchInputQuiet: require('../utils/launchInputQuiet').createLaunchInputQuietWindow(),
     userInputRevisions: require('../utils/terminalUserInput').createUserInputRevisions(),

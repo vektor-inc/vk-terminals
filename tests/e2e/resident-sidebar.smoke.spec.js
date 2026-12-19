@@ -2322,13 +2322,12 @@ test('停止の失敗の応答が先に届いても、あとから stop-failed �
   try {
     await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9' }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
     await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' }); });
+    await flushAnnounce(win, 'MARK-A173B0'); // 直前に読み上げた直後は、次の読み上げの反映が1秒待たされる（応答の失敗の文が、読まれる前に残る時間を作る）
     await fakeToggle(win).click();
     await apply(win, { status: 'running', stopped: true, termId: 't9' });
-    // 応答の失敗と、状態の通知を、読み上げの反映（30ms 以上先）より前に続けて届ける。
-    await win.evaluate(() => {
-      window.__fake.calls.reject['resident-agents:stop'](new Error('stop failed'));
-      return new Promise(resolve => setTimeout(resolve, 0)).then(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。' }));
-    });
+    await win.evaluate(() => window.__fake.calls.reject['resident-agents:stop'](new Error('stop failed')));
+    await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toHaveText('停止できませんでした。自動でやり直します。'); // 応答が先に届いた
+    await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: STOP_FAILED_TEXT }); // 読み上げの前に、停止の失敗の状態が届く
     await expect.poll(() => win.evaluate(() => window.__fake.mount.isOperating('f1'))).toBe(false);
     await expect(win.locator('#fake-sidebar-root .resident-card-failure')).toBeHidden();
     await flushAnnounce(win, 'MARK-A173B');

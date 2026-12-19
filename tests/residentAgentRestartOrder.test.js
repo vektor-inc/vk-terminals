@@ -348,20 +348,24 @@ test('A89: アプリの起動のあとで、停止済みの常駐のペインが
   assert.equal(second.view().status, 'stopped');
 });
 
-test('A89: 停止に失敗して「stop-failed」の間に「再開」を押すと、停止の要求を取り消し、動作中に戻る', async t => {
+test('A89: 停止に失敗して「stop-failed」の間に「再開」を押すと、停止の要求を取り消し、CLI を終了も起動もせず起動中に戻る（実行中へは次の生存確認）', async t => {
   const w = world(t);
   await boot(w);
   w.state.failStops = 2;
   await assert.rejects(w.runtime.stop('one'), /cannot stop/);
   await w.runtime.tick();
   assert.equal(w.view().reason, 'stop-failed');
+  const restartsBefore = w.state.restarts;
   await w.runtime.resume('one');
+  assert.equal(w.state.restarts, restartsBefore); // 再開の時点では CLI を終了も起動もしない（A153）
   const view = w.view();
   assert.equal(view.stopped, false);
   assert.equal(view.reason, '');
   assert.equal(view.error, '');
-  assert.equal(view.status, 'running');
+  assert.equal(view.status, 'starting'); // 次の生存確認で決める
   assert.equal(view.termId, '5');
+  // 実行中へ戻るのは次の生存確認（生きていれば実行中、終了していれば起動し直す）。その流れは residentAgentRuntime.test.js の A153 で確かめる。
+  assert.equal(w.view().termId, '5');
 });
 
 test('A89: 起動の失敗が3回に達したあとに停止を求めて失敗しても、停止の失敗の文に「自動の起動を止めました」は付かない', async t => {

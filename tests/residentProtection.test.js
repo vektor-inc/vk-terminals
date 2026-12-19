@@ -234,10 +234,10 @@ test('定義の無い常駐ペインを手放す処理を揃える: 調停のあ
     const ptys = new Map([['7', tokenPane()]]);
     let state = { agents: [], error: '' };
     const c = handOffWiring({ ptys, directory: protectionDirectory(t), definitions: [] });
-    const order = [];
+    const order = []; let closed = false;
     c.residentAgents = { read: () => state };
     c.releaseUnownedResidentPanes = () => order.push('release');
-    c.residentRuntime = withRuntime ? { reconcile: async () => { order.push('reconcile'); } } : null;
+    c.residentRuntime = withRuntime ? { reconcile: async () => { order.push('reconcile'); }, isClosed: () => closed } : null;
     const settle = () => new Promise(resolve => setImmediate(resolve));
     c.reconcileResidents(); await settle();
     assert.deepEqual(order, withRuntime ? ['reconcile'] : []); // 保存などの通常の調停では掃除しない
@@ -252,6 +252,12 @@ test('定義の無い常駐ペインを手放す処理を揃える: 調停のあ
     order.length = 0;
     c.reconcileResidents(); await settle();
     assert.deepEqual(order, withRuntime ? ['reconcile'] : []);
+    if (withRuntime) {
+      // アプリの終了が始まったあとは、調停が終わっても掃除（同期の tmux 呼び出し）へ進まない（次の起動の掃除に任せる）。
+      closed = true; order.length = 0;
+      c.reconcileResidents({ cleanup: true }); await settle();
+      assert.deepEqual(order, ['reconcile']);
+    }
   }
 });
 

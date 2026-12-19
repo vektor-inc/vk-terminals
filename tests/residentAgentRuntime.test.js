@@ -1784,6 +1784,61 @@ test('A77: 同じエンジンのままの起動待ちに届いた会話 ID は�
   assert.equal(f.launches[0].conversationId, OTHER_UUID);
 });
 
+// A162: アプリの終了（close）は、受け付けた削除のうち、まだ終了を試みていない常駐のペインを終了してから完了する。
+async function closeWhileStoppingFixture({ failB = false, forget } = {}) {
+  let release;
+  const hold = new Promise(resolve => { release = resolve; });
+  const f = fixture({ ...(forget ? { forget } : {}), stop: async request => { f.stops.push(request); if (request.termId === '1') await hold; if (failB && request.termId === '2') throw new Error('cannot stop b'); } });
+  await f.runtime.reconcile({ agents: [agent('a'), agent('b'), agent('c')], error: '' });
+  assert.deepEqual(f.launches.map(launch => launch.agent.id), ['a', 'b', 'c']);
+  const stoppingA = f.runtime.stop('a'); // a の停止の終了を待つ間に、調停のキューが止まる
+  return { f, stoppingA, release };
+}
+
+test('A162: 常駐 A の停止を待つ間に常駐 B を削除してアプリを終了すると、B のペインを終了してから完了する。定義が残る C は止めない', async () => {
+  const { f, stoppingA, release } = await closeWhileStoppingFixture();
+  const deleting = f.runtime.reconcile({ agents: [agent('a'), agent('c')], error: '' });
+  const closing = f.runtime.close();
+  release();
+  await stoppingA; await deleting; await closing;
+  assert.deepEqual(f.stops.map(request => request.termId).sort(), ['1', '2']); // a（停止の要求）と b（削除）だけ。c は止めない
+  assert.equal(f.runtime.states().some(state => state.id === 'b'), false);
+  assert.equal(f.stored.has('b'), false);
+});
+
+test('A162: アプリの終了を2回呼んでも、B のペインの終了は1回だけ。終了のあとは新しい起動・監視をしない', async () => {
+  const { f, stoppingA, release } = await closeWhileStoppingFixture();
+  const deleting = f.runtime.reconcile({ agents: [agent('a'), agent('c')], error: '' });
+  const first = f.runtime.close(); const second = f.runtime.close();
+  release();
+  await stoppingA; await deleting; await first; await second;
+  assert.equal(f.stops.filter(request => request.termId === '2').length, 1);
+  const launches = f.launches.length;
+  f.setLive(false);
+  await f.runtime.tick();
+  assert.equal(f.launches.length, launches);
+});
+
+test('A162: 定義の読み込みに失敗しているときの終了は、削除と取り違えず、どのペインも終了しない', async () => {
+  const { f, stoppingA, release } = await closeWhileStoppingFixture();
+  const failing = f.runtime.reconcile({ agents: [], error: 'broken definitions' });
+  const closing = f.runtime.close();
+  release();
+  await stoppingA; await failing; await closing;
+  assert.deepEqual(f.stops.map(request => request.termId), ['1']); // a の停止の要求だけ
+});
+
+test('A162: 削除したペインの終了に失敗しても、アプリの終了は完了し、終了をやり直さず手放す', async () => {
+  const handedOff = [];
+  const { f, stoppingA, release } = await closeWhileStoppingFixture({ failB: true, forget: id => { handedOff.push(id); return []; } });
+  const deleting = f.runtime.reconcile({ agents: [agent('a'), agent('c')], error: '' });
+  const closing = f.runtime.close();
+  release();
+  await stoppingA; await deleting; await closing;
+  assert.equal(f.stops.filter(request => request.termId === '2').length, 1);
+  assert.deepEqual(handedOff, ['b']);
+});
+
 // A153: 停止に失敗して CLI が残っているときの「再開」は、動いている CLI を確認なしで終了しない。次の生存確認で決める。
 async function stopFailedFixture() {
   let failStop = true;
@@ -1871,10 +1926,99 @@ test('A153: 停止の失敗中に内容を変えて保存し、そのあとの�
   assert.equal(f.launches.length, 2); // 入力枠が空いたので、今までどおり起動し直す
 });
 
+// 最初の停止の終了を待っている間（理由がまだ stop-failed でない）の保存でも、起動し直す印を立てない。
+async function pendingStopFixture() {
+  let mode = 'hold'; let release;
+  const hold = new Promise(resolve => { release = resolve; });
+  const f = fixture({ stop: async request => { f.stops.push(request); if (mode === 'hold') await hold; if (mode !== 'ok') throw new Error('cannot stop'); } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(f.launches.length, 1);
+  const stopping = f.runtime.stop('one');
+  stopping.catch(() => {});
+  return { f, stopping, release: next => { mode = next; release(); }, setMode: next => { mode = next; } };
+}
+
+test('A153: 最初の停止を待つ間に内容を変えて保存し、停止とやり直しが失敗したあとの「再開」は、生きている CLI をすぐに終了も起動もしない', async () => {
+  const { f, stopping, release } = await pendingStopFixture();
+  const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
+  release('fail');
+  await assert.rejects(stopping, /cannot stop/);
+  await saving;
+  await f.runtime.tick(); // やり直しも失敗する
+  assert.equal(f.runtime.states()[0].reason, 'stop-failed');
+  const stopsBefore = f.stops.length;
+  f.setLive(true);
+  await f.runtime.resume('one');
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.stops.length, stopsBefore); // 入力枠も生存も確かめずに終了しない
+  assert.equal(f.runtime.states()[0].status, 'running');
+  assert.equal(f.runtime.states()[0].liveConfirmed, true);
+});
+
+test('A153: 最初の停止を待つ間に保存した内容の差は、停止の失敗のあとの「再開」で、入力枠が空いてから起動し直す', async () => {
+  const { f, stopping, release, setMode } = await pendingStopFixture();
+  const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
+  release('fail');
+  await assert.rejects(stopping, /cannot stop/);
+  await saving;
+  await f.runtime.tick();
+  f.setLive(true);
+  await f.runtime.resume('one');
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 1);
+  setMode('ok');
+  f.setScreen(idleScreen());
+  f.setTime(60 * 60 * 1000);
+  await f.runtime.tick();
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 2); // 入力枠が空いたので、定義の差で今までどおり起動し直す
+});
+
+test('A153: 最初の停止を待つ間に保存しても、停止が成功すれば今までどおり、「再開」で起動し直す', async () => {
+  const { f, stopping, release } = await pendingStopFixture();
+  const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
+  release('ok');
+  await stopping; await saving;
+  assert.equal(f.runtime.states()[0].status, 'stopped');
+  await f.runtime.resume('one');
+  assert.equal(f.launches.length, 2);
+});
+
+test('A153: 最初の停止を待つ間に同じ内容で保存しても、停止の失敗のあとの「再開」は CLI が生きていれば起動も終了もしない', async () => {
+  const { f, stopping, release } = await pendingStopFixture();
+  const saving = f.runtime.reconcile({ agents: [agent()], error: '' }, { retryId: 'one' });
+  release('fail');
+  await assert.rejects(stopping, /cannot stop/);
+  await saving;
+  await f.runtime.tick();
+  const stopsBefore = f.stops.length;
+  f.setLive(true);
+  await f.runtime.resume('one');
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.stops.length, stopsBefore);
+  assert.equal(f.runtime.states()[0].status, 'running');
+});
+
 test('A153: 停止が完了したあとの「再開」は、今までどおり起動し直す', async () => {
   const done = fixture();
   await done.runtime.reconcile({ agents: [agent()], error: '' });
   await done.runtime.stop('one');
   await done.runtime.resume('one');
   assert.equal(done.launches.length, 2);
+});
+
+test('A162: 削除したペインの終了が終わらなくても、アプリの終了は上限の時間で完了する', async () => {
+  let releaseA;
+  const holdA = new Promise(resolve => { releaseA = resolve; });
+  const f = fixture({ closeLimitMs: 30, stop: async request => { f.stops.push(request); if (request.termId === '1') await holdA; else await new Promise(() => {}); } });
+  await f.runtime.reconcile({ agents: [agent('a'), agent('b')], error: '' });
+  const stoppingA = f.runtime.stop('a');
+  const deleting = f.runtime.reconcile({ agents: [agent('a')], error: '' });
+  const closing = f.runtime.close();
+  releaseA();
+  await stoppingA; await deleting;
+  await Promise.race([closing, new Promise((_, reject) => setTimeout(() => reject(new Error('close did not finish')), 2000))]);
+  assert.equal(f.stops.filter(request => request.termId === '2').length, 1); // 終了は試みたが、待ちは上限で打ち切った
 });

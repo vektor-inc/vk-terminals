@@ -14,10 +14,11 @@ const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [] }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], closeLimitMs = 5000 }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
+  let closing = null;
   let validDefinitions = true;
   let agents = [];
   function enqueue(operation) {
@@ -83,15 +84,18 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   // keepStopFailure: 定義の保存（内容を変えた保存・同じ内容での保存）による呼び出し。停止を求められていて、ペインが残り、前回の終了に失敗している
   // （理由が stop-failed）あいだは、停止のやり直しが続いているため状態と理由を保つ（保存で「停止中」に戻さず、次の失敗で同じ案内を繰り返さない）。
   // 「再開」（setStopped(false)）・停止の完了（release の成功）・定義の削除では、この保持を使わず、今までどおり解除される。
-  // keepStopFailure の分岐では、起動し直す印（needsRestart）を計算し直さず、もとの値を保つ（停止の失敗中の保存で、あとの「再開」が CLI を起動し直さないため）。
+  // keepStopFailure の分岐（停止を求められていてペインが残っている間）では、起動し直す印（needsRestart）を計算し直さず、もとの値を保つ（停止の失敗中・停止の終了を待つ間の保存で、あとの「再開」が CLI を起動し直さないため）。
   // resumeAfterStopFailure: 停止の失敗（stop-failed）のあとの「再開」。ペインが残っていて旧 CLI が生きているかもしれないため、起動し直す印を立てず、次の生存確認で決める。
   function retry(entry, { keepStopFailure = false, resumeAfterStopFailure = false } = {}) {
     if (resumeAfterStopFailure) {
       transition(entry, { status: 'starting', reason: '', failures: 0, needsRestart: entry.needsRestart });
       return;
     }
-    if (keepStopFailure && entry.record.stopped && entry.record.termId && entry.record.reason === 'stop-failed') {
-      transition(entry, { status: entry.record.status, reason: 'stop-failed', failures: 0, needsRestart: entry.needsRestart });
+    if (keepStopFailure && entry.record.stopped && entry.record.termId) {
+      // 停止を求められていてペインが残っている間は、最初の停止の終了を待つ間（理由がまだ stop-failed でない）も、起動し直す印を計算し直さず、もとの値を保つ。
+      // 状態と理由は、前回の終了に失敗している（stop-failed）ときだけ保ち、そうでなければ停止中にする。
+      const keep = entry.record.reason === 'stop-failed';
+      transition(entry, { status: keep ? entry.record.status : 'stopped', reason: keep ? 'stop-failed' : '', failures: 0, needsRestart: entry.needsRestart });
       return;
     }
     const needsRestart = entry.needsRestart || entry.record.stopped || entry.record.status === 'error' || entry.record.failures >= MAX_FAILURES || !entry.record.termId;
@@ -521,7 +525,26 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       publishSafe(entry);
       return true;
     },
-    close() { closed = true; return queue; },
+    // アプリの終了。新しい起動・復元・監視は止める。そのうえで、すでに受け付けた削除のうち、まだ終了を試みていないもの（調停が closed で戻って手放していないもの）だけを、
+    // 既存の手放す処理（handOffDeleted: 所有しているペインだけ終了し、失敗したら手放す）に1回通してから完了する。定義が残っている常駐は止めない（裏で動き続ける）。
+    // 定義の読み込みに失敗しているとき（validDefinitions が false）は、何も終了しない。終了の待ちは、先の操作の待ちに加えて closeLimitMs までに限る。
+    close() {
+      closed = true;
+      if (!closing) closing = enqueue(async () => {
+        if (!validDefinitions) return;
+        const pending = [...entries.values()].filter(entry => !entry.desired);
+        if (!pending.length) return;
+        let timer;
+        const limit = new Promise(resolve => { timer = setTimeout(resolve, closeLimitMs); timer.unref?.(); });
+        const drain = (async () => {
+          for (const entry of pending) {
+            try { await handOffDeleted(entry); } catch (error) { console.warn('Resident hand-off on close:', error.message); }
+          }
+        })();
+        try { await Promise.race([drain, limit]); } finally { clearTimeout(timer); }
+      });
+      return closing;
+    },
   };
 }
 module.exports = { createResidentRuntime, definitionHash, STABLE_RUNNING_MS, MAX_FAILURES };

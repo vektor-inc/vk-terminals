@@ -981,7 +981,10 @@ test.describe.serial('設定パネル: タブ・保存先表示系（issue #348 
       )
         .map((el) => el.className.split(' ')[0]));
 
-      expect(order).toEqual(['settings-restart-notice', 'settings-content', 'settings-group', 'settings-content']);
+      // この構成には app / general タブも引き継ぎの項目も無いので、常駐エージェントの入口
+      // （issue #731 の優先順 (4)）は、項目を持つ最初のタブ（orchestrator）の末尾、つまり
+      // contentAfter のさらに後ろに 1 つだけ付く。入力欄グループ → contentAfter の順は変わらない。
+      expect(order).toEqual(['settings-restart-notice', 'settings-content', 'settings-group', 'settings-content', 'resident-entry']);
 
       // VK Agents 側も入力欄グループを挟んで、前後に説明を描く。
       const agentsOrder = await win.evaluate(() => Array.from(

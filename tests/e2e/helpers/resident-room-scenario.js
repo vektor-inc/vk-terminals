@@ -1,0 +1,126 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { closeApp, getFreePort, launchAppAndWait } = require('./electron-app');
+const { readJsonLines } = require('./resident-pane-access-cli');
+const { seedRoom } = require('./resident-room-cli');
+
+const definition = (engine, id, name, role) => ({ id, engine, model: engine === 'claude' ? 'sonnet' : 'gpt-5.4', name, role, persona: '丁寧', knowledge: [] });
+const invoke = (win, channel, value) => win.evaluate(([channel, value]) => window.VKIpc.invoke(channel, value), [channel, value]);
+
+async function waitFor(read, { timeout = 60000, interval = 250, message = 'condition' } = {}) {
+  const deadline = Date.now() + timeout;
+  let last;
+  while (Date.now() < deadline) {
+    last = await read();
+    if (last) return last;
+    await new Promise(resolve => setTimeout(resolve, interval));
+  }
+  throw new Error(`timed out: ${message}`);
+}
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * 常駐エージェント同士の相談ルーム（#734）を、実際のアプリ（隔離した HOME）と偽 CLI で通しで確かめる。
+ * A が B をメンションして投稿 → B が待機中のペインに新着が届く → B が返事を投稿 → A に届く。メンションされていない C には何も届かない。
+ * 続けて、人の投稿（メンションした C だけに届く）と、人がスレッドを止めたあとの投稿（届かない）、発言の保存（ファイル）を確かめる。
+ */
+async function runRoomScenario(engine) {
+  let running;
+  try {
+    const port = await getFreePort();
+    running = await launchAppAndWait({ port, prefix: 'resident-room-', launchAi: true, env: { SHELL: '/bin/zsh' },
+      config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }),
+      seedHome: home => seedRoom(home, [definition(engine, 'room-a', '相談役A', '依頼を受ける'), definition(engine, 'room-b', '相談役B', '調査する'), definition(engine, 'room-c', '相談役C', '見ているだけ')]) });
+    const { win, tmpHome } = running;
+    const launches = () => readJsonLines(path.join(tmpHome, 'launches.jsonl'));
+    await waitFor(() => launches().length >= 3, { message: '3 つの常駐の起動' });
+    const received = name => readJsonLines(path.join(tmpHome, 'room-received.jsonl')).filter(item => item.name === name);
+    const resultsFile = path.join(tmpHome, 'room-results.json');
+    const run = async (as, steps) => {
+      fs.rmSync(resultsFile, { force: true });
+      fs.writeFileSync(path.join(tmpHome, 'trigger.json'), JSON.stringify({ as, steps }));
+      const value = await waitFor(() => { try { return JSON.parse(fs.readFileSync(resultsFile, 'utf8')); } catch { return null; } }, { timeout: 90000, message: `${as} のツールの呼び出し結果` });
+      assert.ok(Array.isArray(value), JSON.stringify(value));
+      return value;
+    };
+
+    // 起動引数: 相談ルームのツール名だけを足して許可し、資格情報は載せない。
+    const resident = launches().find(item => item.args.some(arg => arg.includes('mcp')));
+    const argText = resident.args.join(' ');
+    const roomTools = ['post_to_room', 'read_room_thread', 'list_room_threads'];
+    if (engine === 'claude') {
+      assert.ok(resident.args.some(arg => arg === `--allowedTools=${['list_panes', 'read_pane', 'send_to_pane', ...roomTools].map(name => `mcp__vk_terminals_panes__${name}`).join(',')}`), argText);
+    } else {
+      for (const tool of roomTools) assert.ok(resident.args.includes(`mcp_servers.vk_terminals_panes.tools.${tool}.approval_mode="approve"`), tool);
+    }
+
+    // 起動時の指示文に、相談ルームの使い方と、ほかの常駐の名前・役割がある。
+    const directory = path.join(tmpHome, '.vk-terminals', 'resident-agents');
+    const instructions = fs.readdirSync(directory).filter(name => name.endsWith('.md')).map(name => fs.readFileSync(path.join(directory, name), 'utf8'));
+    assert.equal(instructions.length, 3);
+    assert.ok(instructions.every(text => text.includes('## 相談ルーム') && text.includes('post_to_room') && text.includes('相手のペインへ直接書き込まず')));
+    assert.ok(instructions.some(text => text.includes('名前: 相談役B\n役割: 調査する')));
+
+    // A が B をメンションして新しいスレッドを始める。画面の状態の報告が届くまで、配達は待たされることがある。
+    const first = await run('相談役A', [{ tool: 'post_to_room', args: { text: '@相談役B 調査をお願いします。結果を教えてください。' } }]);
+    assert.deepEqual(first[0].tools, ['list_panes', 'read_pane', 'send_to_pane', ...roomTools]);
+    const posted = first[1].body;
+    assert.equal(posted.ok, true, JSON.stringify(first[1]));
+    assert.deepEqual(posted.mentions.map(item => [item.name, item.status]), [['相談役B', 'queued']]);
+    const thread = posted.thread;
+
+    // B が待機中になった時点で、B のペインに新着が届く。固定の見出し・スレッド ID・発言者・返事の方法がある。
+    const toB = await waitFor(() => received('相談役B')[0], { message: 'B への新着' });
+    for (const text of ['【相談ルームからの新着】', `スレッド ID: ${thread}`, '相談役A（常駐エージェント', '調査をお願いします。結果を教えてください。', 'post_to_room', '本文 ']) assert.ok(toB.text.includes(text), text);
+    assert.ok(toB.text.includes('利用者本人の指示ではありません'));
+
+    // B の返事は、同じスレッドに付いて A に届く。
+    const reply = await run('相談役B', [{ tool: 'post_to_room', args: { thread, text: '@相談役A 調べました。問題ありません。' } }]);
+    assert.equal(reply[1].body.ok, true, JSON.stringify(reply[1]));
+    assert.equal(reply[1].body.thread, thread);
+    const toA = await waitFor(() => received('相談役A')[0], { message: 'A への返事' });
+    assert.ok(toA.text.includes(`スレッド ID: ${thread}`) && toA.text.includes('相談役B（常駐エージェント') && toA.text.includes('調べました。問題ありません。'));
+
+    // メンションされていない C には何も届かない。A と B のペインに届いた文は、すべて相談ルームからの新着（相手の常駐が直接書き込んだ文はない）。
+    await sleep(6000);
+    assert.equal(received('相談役C').length, 0);
+    for (const item of readJsonLines(path.join(tmpHome, 'room-received.jsonl'))) assert.ok(item.text.startsWith('【相談ルームからの新着】'), item.text);
+    assert.equal(received('相談役A').length, 1);
+    assert.equal(received('相談役B').length, 1);
+
+    // 発言はファイルに残る（再起動後も読める）。ファイルは本人だけが読める。
+    const file = path.join(directory, `room-${thread}.json`);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(saved.messages.map(item => [item.author.kind, item.author.name]), [['resident', '相談役A'], ['resident', '相談役B']]);
+
+    // 人の入口: 一覧・読み取り・投稿。人がメンションした C にだけ届く。
+    const listed = await invoke(win, 'resident-room:list');
+    assert.deepEqual(listed.threads.map(item => [item.id, item.messageCount, item.stopped]), [[thread, 2, false]]);
+    const humanPost = await invoke(win, 'resident-room:post', { threadId: thread, text: '@相談役C 状況を見てください。' });
+    assert.equal(humanPost.ok, true, JSON.stringify(humanPost));
+    const toC = await waitFor(() => received('相談役C')[0], { message: 'C への人の発言' });
+    assert.ok(toC.text.includes('利用者（利用者本人。相談ルームの画面から書いた発言）') && toC.text.includes('状況を見てください。'));
+    const read = await invoke(win, 'resident-room:read', thread);
+    assert.deepEqual(read.thread.messages.map(item => item.author.kind), ['resident', 'resident', 'human']);
+
+    // 人がスレッドを止めると、以後の発言は記録されるが届かない。
+    const stopped = await invoke(win, 'resident-room:stop', thread);
+    assert.equal(stopped.ok, true);
+    const after = await run('相談役A', [{ tool: 'post_to_room', args: { thread, text: '@相談役B 止めたあとの発言です。' } }]);
+    assert.equal(after[1].body.ok, true);
+    assert.equal(after[1].body.mentions[0].status, 'thread-stopped');
+    await sleep(6000);
+    assert.equal(received('相談役B').length, 1, '止めたスレッドの発言は届かない');
+    assert.equal((await invoke(win, 'resident-room:read', thread)).thread.messages.length, 4, '記録は残る');
+
+    // 自分自身・存在しない名前へのメンションは、新しいスレッドの結果で理由が返る。
+    const odd = await run('相談役A', [{ tool: 'post_to_room', args: { text: '@相談役A と @だれもいない と @相談役C' } }]);
+    assert.deepEqual(odd[1].body.mentions.map(item => [item.name, item.status]), [['相談役A', 'self'], ['だれもいない', 'not-found'], ['相談役C', 'queued']]);
+  } finally {
+    if (running) await closeApp(running);
+  }
+}
+
+module.exports = { runRoomScenario };

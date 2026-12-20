@@ -1,9 +1,9 @@
 'use strict';
-// 常駐エージェントが、PC 操作を使わずに、ほかのペインの一覧・画面の読み取り・作業ペインへの送信を行う入口の本体側（#732）。
+// 常駐エージェントが、PC 操作を使わずに、ほかのペインの一覧・画面の読み取り・作業ペインへの送信と、相談ルームの投稿・読み返し（#734）を行う入口の本体側（#732）。
 // 常駐の CLI は MCP サーバー（utils/residentPaneMcp.js）経由で、この専用待受へ届く。待受は、本人だけが入れる専用ディレクトリ（0700）の Unix ドメインソケット。
 //   - 認証は常駐の起動（起動票のトークン）ごとに別の乱数の資格情報。通常の API の資格情報とは別で、通常の API の権限にはならない。
 //   - 「どの常駐か」は資格情報に結び付けた本体側の記録だけで決める。送信元の名前・ID は呼び出し側の申告を信用しない。
-//   - 許可する操作は list・read・send の 3 つだけ。それ以外のパスは拒否する。
+//   - 許可する操作は list・read・send と、相談ルームの post・thread・threads だけ。それ以外のパスは拒否する。
 //   - 資格情報は 0600 のアクセスファイルで渡す（引数・ログには載せない）。アプリの起動し直しでは、新しい資格情報とポートで書き直す。
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -80,7 +80,8 @@ function readPane(states, pane, requestedLines, { isOpen, isResident }) {
     note: UNTRUSTED_NOTE };
 }
 
-// 許可する 3 つの操作。入力の形はここで厳密に確かめる（送る文の中身の検査は、送信側の validateMessage が行う）。
+// 許可する操作。入力の形はここで厳密に確かめる（送る文の中身の検査は、送信側の validateMessage が行う）。
+// 相談ルーム（#734）の post・thread・threads は、発言者を呼び出し側が申告する鍵を持たない（発言者は資格情報から本体が決める）。
 const OPERATIONS = Object.freeze({
   list: { keys: [], parse: () => ({}) },
   read: { keys: ['lines', 'pane'], required: ['pane'],
@@ -88,6 +89,12 @@ const OPERATIONS = Object.freeze({
       ? { pane: value.pane, lines: value.lines } : null },
   send: { keys: ['pane', 'text'], required: ['pane', 'text'],
     parse: value => typeof value.pane === 'string' && ID.test(value.pane) && typeof value.text === 'string' ? { pane: value.pane, text: value.text } : null },
+  post: { keys: ['text', 'thread'], required: ['text'],
+    parse: value => typeof value.text === 'string' && (value.thread === undefined || typeof value.thread === 'string') ? { text: value.text, thread: value.thread } : null },
+  thread: { keys: ['after', 'limit', 'thread'], required: ['thread'],
+    parse: value => typeof value.thread === 'string' && (value.after === undefined || (Number.isSafeInteger(value.after) && value.after >= 0))
+      && (value.limit === undefined || (Number.isInteger(value.limit) && value.limit >= 1 && value.limit <= 50)) ? { thread: value.thread, after: value.after, limit: value.limit } : null },
+  threads: { keys: [], parse: () => ({}) },
 });
 
 // 同じアプリの別プロセスが動いているか。終了したプロセスのソケットだけを片付けるために使う。
@@ -200,9 +207,10 @@ function prepareSocket(directory, options) {
  * @param {(id: string) => boolean} deps.isOpen ペインが開いているか
  * @param {(id: string) => boolean} deps.isResident 常駐エージェントのペインか（起動途中・復元直後を含む）
  * @param {Function} deps.send paneSend の send.fromResident（本文の検査・空欄の確認・到達確認はそこで行う）
+ * @param {{post: Function, readForResident: Function, listForResident: Function}} [deps.room] 相談ルーム（utils/residentRoom.js）。無ければ相談ルームの操作は使えない
  * @param {string} deps.socketDirectory 待受のソケットを置くディレクトリ（作成して 0700・本人所有を確かめる。パスが長すぎるときは一時フォルダの下の専用ディレクトリへ置く）
  */
-function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident, send, socketDirectory, temporaryParents, writeFile = atomicWrite, platform = process.platform }) {
+function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident, send, room = null, socketDirectory, temporaryParents, writeFile = atomicWrite, platform = process.platform }) {
   const capabilities = new Map();
   const server = http.createServer((req, res) => {
     const finish = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
@@ -228,7 +236,7 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
       // 認可の改訂番号が受付時と同じ（受け付けてから一度も無効になっていない）ことも条件にする。
       return fresh && fresh.termId === resolved.termId && fresh.epoch === resolved.epoch ? fresh : null;
     };
-    const source = { termId: resolved.termId, name: resolved.name, isCurrent: () => current() !== null && resolved.isCurrent() === true, inHandoff: () => { const fresh = current(); return !fresh || fresh.inHandoff() === true; } };
+    const source = { residentId: granted.residentId, termId: resolved.termId, name: resolved.name, isCurrent: () => current() !== null && resolved.isCurrent() === true, inHandoff: () => { const fresh = current(); return !fresh || fresh.inHandoff() === true; } };
     const chunks = []; let size = 0; let tooLarge = false;
     req.on('data', chunk => {
       size += chunk.length;
@@ -248,6 +256,15 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
         if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: '入力の形が正しくありません。ペイン番号は数字、送る文章は文字列で指定してください。' }); return; }
         if (name === 'list') { finish(200, { ok: true, panes: listPanes(getStates(), { isOpen, isResident, selfTermId: source.termId }), note: UNTRUSTED_NOTE }); return; }
         if (name === 'read') { finish(200, readPane(getStates(), input.pane, input.lines, { isOpen, isResident })); return; }
+        if (name === 'post' || name === 'thread' || name === 'threads') {
+          if (!room) { finish(200, { ok: false, reason: 'room-unavailable', message: '相談ルームを使えません。人に伝えてください。' }); return; }
+          if (name === 'threads') { finish(200, room.listForResident()); return; }
+          if (name === 'thread') { finish(200, room.readForResident(input.thread, { after: input.after, limit: input.limit })); return; }
+          // 発言者は、資格情報から本体が決めた常駐（呼び出し側の申告は受け付けない）。保存の直前にも、送信元がいまも有効かを確かめる。
+          const posted = room.post({ author: { kind: 'resident', id: source.residentId, name: source.name }, threadId: input.thread, text: input.text, isCurrent: source.isCurrent });
+          if (posted.ok === false && posted.reason === 'source-expired') { finish(403, { ...posted, accepted: true }); return; }
+          finish(200, posted); return;
+        }
         finish(200, await send(source, input.pane, input.text));
       } catch (_) { finish(500, { ok: false, result: 'not-sent', reason: 'send-failed', message: `送信しませんでした。${REASONS['send-failed']}` }); }
     });

@@ -122,6 +122,7 @@ test('buildBuiltinSettingsDescriptor: JSON から targetPath 付きの組み込�
     'initialCodexModel',
     'internalBrowserHomeUrl',
     'residentHandoffThresholdPercent',
+    'residentRoomMaxRounds',
   ]);
   const [homeUrl] = descriptor.groups[1].fields;
   assert.equal(homeUrl.type, 'http-url');

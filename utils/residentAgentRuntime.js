@@ -701,6 +701,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (!entry || !entry.desired || !steps) return { ok: false, reason: 'not-found', message: DELIVERY_REASONS['not-found'] };
       return steps.canDeliver(entry);
     },
+    // 相談ルーム（#734）の新着を、常駐のペインへ届ける。待機中でなければ何も書かず理由を返す。届いたか確認できないとき（unconfirmed）は、呼ぶ側が自動で送り直さない。
+    async deliverRoom(id, text, options = {}) {
+      const entry = typeof id === 'string' ? entries.get(id) : null;
+      if (!entry || !entry.desired || !steps) return { status: 'not-sent', reason: 'not-found' };
+      return steps.deliverRoomText(entry, text, options.shouldContinue);
+    },
     handoff: {
       // 定義が無くなったあとも、そのペインの CLI を終了するか所有権を手放すまで（entries から外れるまで）、入力先の判定の対象に残す。
       byTermId: termId => [...entries.values()].find(entry => entry.record.termId === String(termId)),

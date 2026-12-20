@@ -1632,3 +1632,80 @@ test('A27: いまの会話の記録を信頼できる場所で読めない間は
     assert.equal(f.calls.requests.length, 1, `${located}: 始めてよくなったら始める`);
   }
 });
+
+// ---- 相談ルーム（#734）の新着の配達 ----------------------------------------------------------
+
+test('deliverRoom: 待機中で入力欄が空のときだけ、引き継ぎと同じ貼り付けの経路で届ける。結果は 3 つに分かれる', async () => {
+  const f = await started();
+  f.state.percent = 10;
+  await tick(f.runtime);
+  const delivered = await f.runtime.deliverRoom('one', '【相談ルームからの新着】\nこんにちは');
+  assert.deepEqual(delivered, { status: 'delivered' });
+  assert.deepEqual(f.calls.delivered, ['【相談ルームからの新着】\nこんにちは']);
+  f.state.deliver = 'unconfirmed';
+  assert.deepEqual(await f.runtime.deliverRoom('one', '二通目'), { status: 'unconfirmed' });
+  f.state.deliver = 'not-sent';
+  assert.deepEqual(await f.runtime.deliverRoom('one', '三通目'), { status: 'not-sent' });
+  assert.deepEqual(await f.runtime.deliverRoom('missing', 'x'), { status: 'not-sent', reason: 'not-found' });
+  assert.deepEqual(await f.runtime.deliverRoom(undefined, 'x'), { status: 'not-sent', reason: 'not-found' });
+});
+
+test('deliverRoom: 処理中・裏作業・入力待ち・書きかけ・変換中・入力欄不明では何も書かない（引き継ぎの預かった文と違い、処理中にも割り込まない）', async () => {
+  const f = await started();
+  f.state.percent = 10;
+  await tick(f.runtime);
+  const cases = [
+    [idle('claude', { status: 'running' }), 'busy'], [idle('claude', { backgroundWorkRunning: true }), 'busy'],
+    [idle('claude', { status: 'waiting' }), 'waiting'], [idle('claude', { composing: true }), 'input-not-empty'],
+    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
+    [null, 'unknown'], [idle('claude', { bracketedPaste: false }), 'unknown'],
+  ];
+  for (const [screen, reason] of cases) {
+    f.state.screen = screen;
+    const result = await f.runtime.deliverRoom('one', '新着');
+    assert.deepEqual(result, { status: 'not-sent', reason }, reason);
+  }
+  assert.equal(f.calls.delivered.length, 0, '何も書いていない');
+});
+
+test('deliverRoom: 使えない本文（空・制御文字・4,000 文字超）は書かない。呼び出し側の事情（スレッドの停止など）で続けられないときも、書かない', async () => {
+  const f = await started();
+  f.state.percent = 10;
+  await tick(f.runtime);
+  for (const text of ['  ', 'a\u001bb', 'a\u200bb', 'a'.repeat(4001), 5]) assert.deepEqual(await f.runtime.deliverRoom('one', text), { status: 'not-sent', reason: 'invalid' });
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着', { shouldContinue: () => false }), { status: 'not-sent' });
+  assert.equal(f.calls.delivered.length, 0);
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着', { shouldContinue: () => true }), { status: 'delivered' });
+});
+
+test('deliverRoom: 引き継ぎ中・停止中・異常は書かない', async () => {
+  const f = await started();
+  await tick(f.runtime); // 量が基準に達していて、引き継ぎの段階 1/2 に入る
+  assert.equal(f.view().handoff.phase, 'summarizing');
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'handoff' });
+  await f.runtime.stop('one');
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'stopped' });
+  assert.equal(f.calls.delivered.length, 0);
+});
+
+test('deliverRoom: 配達の間は送信の予約を取り、POST /api/send・引き継ぎ・別の配達と混ざらない。終わったら必ず外す（例外でも）', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = await started({ overrides: {}, deps: { deliverText: async () => { await gate; return 'delivered'; } } });
+  f.state.percent = 10;
+  await tick(f.runtime);
+  const first = f.runtime.deliverRoom('one', '新着');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.runtime.handoff.reserveSend('1').ok, false, '配達の最中は、/api/send の予約を取れない');
+  assert.equal(f.runtime.handoff.isHolding('1'), true);
+  assert.deepEqual(await f.runtime.deliverRoom('one', '別の配達'), { status: 'not-sent', reason: 'busy' });
+  assert.equal((await f.runtime.canDeliver('one')).reason, 'busy');
+  release();
+  assert.deepEqual(await first, { status: 'delivered' });
+  assert.equal(f.runtime.handoff.reserveSend('1').ok, true, '終わったら予約を外す');
+  const thrown = await started({ deps: { deliverText: async () => { throw new Error('boom'); } } });
+  thrown.state.percent = 10;
+  await tick(thrown.runtime);
+  assert.deepEqual(await thrown.runtime.deliverRoom('one', '新着'), { status: 'unconfirmed' });
+  assert.equal(thrown.runtime.handoff.isHolding('1'), false);
+});

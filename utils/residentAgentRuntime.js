@@ -74,7 +74,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   // 入口（#732）が受け付けた要求を、あとの照合で見分けるための認可の改訂番号（accessEpoch）。「いま許可されているか」ではなく、
   // 「受け付けた時から一度も無効になっていないか」を照合できるよう、許可が途切れうる操作のたびに進める。進める操作:
-  // 持ち主のトークンの変更・起動し直しの要求が立つこと（trackAccess の setter）・定義の変更や削除（setDesired）・停止と再開の保存（setStopped）・定義の読み取り失敗（noteDefinitionsUnreadable）・アプリの終了（close）。
+  // 持ち主のトークンの変更・起動し直しの要求が立つこと（trackAccess の setter）・定義の変更や削除（setDesired）・停止と再開の保存（setStopped）・定義の読み取りの結果（observeDefinitions: 失敗、定義の内容の変更・欠落）・アプリの終了（close）。
   // 状態が変わっていない保存・再確認では進めない（正当な送信が途中で unconfirmed にならない）。
   function trackAccess(entry) {
     let token = entry.token;
@@ -418,7 +418,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   function reconcile(state, { retryId } = {}) {
     // 壊れた定義は「0 件」と区別し、既存ペインや記録を削除しない。
     validDefinitions = !state.error;
-    if (!validDefinitions) { noteDefinitionsUnreadable(); return enqueue(() => {}); }
+    if (!validDefinitions) { observeDefinitions(state); return enqueue(() => {}); }
     const normalized = state.agents.map(normalize);
     if (normalized.some(agent => !agent) || new Set(normalized.map(agent => agent.id)).size !== normalized.length) {
       validDefinitions = false;
@@ -529,7 +529,17 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     return toConfirm;
   }
   // 定義を読む入口のどれかが、読み取りの失敗を検知したとき。受け付け済みの要求は、読めるように戻っても通さない。
-  function noteDefinitionsUnreadable() { for (const entry of entries.values()) entry.accessEpoch += 1; }
+  // 定義を読んだ結果を受け取る（保存先のどの入口の読み取りでも同じ）。読み取りの失敗は全常駐の番号を進める。
+  // 読めたときは、常駐ごとに前回観測した定義と比べ、内容が変わった・一覧から消えた常駐だけ進める（初めての観測は比べない）。
+  function observeDefinitions(state) {
+    if (state.error) { for (const entry of entries.values()) entry.accessEpoch += 1; return; }
+    for (const entry of entries.values()) {
+      const agent = state.agents.find(item => item.id === entry.record.id);
+      const observed = agent ? definitionHash(agent) : null;
+      if (entry.observedDefinition !== undefined && entry.observedDefinition !== observed) entry.accessEpoch += 1;
+      entry.observedDefinition = observed;
+    }
+  }
   // 入口の資格情報がいま有効か。許可なら認可の改訂番号を、そうでなければ null を返す。受付時に番号を控え、あとの照合で一致を条件にする。
   // 許可の条件: 最新の定義（latestDefinition。読めない・無いときは不許可）のハッシュが、起動した CLI の定義のハッシュと同じ・停止の要求が無い・
   // CLI の終了が分かっていない（起動し直しの要求が無い）・停止後の再開で同じ CLI の生存確認と接続情報の更新が済んでいる（ignoreHold で、その更新の判断だけ除く）・取りやめた引き継ぎの候補でない・所有トークンとペインが一致・アプリが終了していない。
@@ -614,8 +624,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
      * 停止後の再開で同じ CLI の生存を確かめ終えている・所有トークンとペインが一致・アプリが終了していない。
      */
     paneAccessEpoch,
-    /** 定義を読む入口のどれかが、読み取りの失敗を検知した。 */
-    noteDefinitionsUnreadable,
+    /** 定義を読む入口のどれかが読み取った結果（失敗・内容の変更を失効に反映する）。 */
+    observeDefinitions,
     /** 停止後に同じ CLI のまま再開して、生存確認と接続情報の更新が済むのを待っているか（アダプターが、更新するかの判断に使う）。 */
     isAccessHeld: (id, token) => { const entry = entries.get(id); return !!entry && entry.accessHold === true && entry.token === token; },
     /** 接続情報の更新が済んだ。以後の新しい要求だけを受け付ける。 */

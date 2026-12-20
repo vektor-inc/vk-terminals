@@ -1828,7 +1828,7 @@ test('A4 定義の保存先は、画面の読み取り・保存・削除・最�
 
 test('A4 main.js: 定義の保存先の読み取りの失敗は、ランタイムの失効の処理へ渡す', () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  assert.ok(main.includes("createStore(DATA_DIR, { onRead: state => { if (state.error) residentRuntime?.noteDefinitionsUnreadable(); } })"));
+  assert.ok(main.includes("createStore(DATA_DIR, { onRead: state => residentRuntime?.observeDefinitions(state) })"));
 });
 
 test('A4 定義の読み取りの失敗を、どの入口が見つけても、受け付け済みの要求は読めるように戻っても通さない。同じ内容の保存・生存確認では進まない', async () => {
@@ -1839,7 +1839,7 @@ test('A4 定義の読み取りの失敗を、どの入口が見つけても、�
   await f.runtime.tick();
   await f.runtime.reconcile({ agents: [{ ...runtimeAgent }], error: '' });
   assert.equal(f.runtime.paneAccessEpoch(who), accepted);
-  f.runtime.noteDefinitionsUnreadable(); // 定義画面など、ランタイムの調停を通らない入口の検知
+  f.runtime.observeDefinitions({ agents: [], error: '読めない' }); // 定義画面など、ランタイムの調停を通らない入口の検知
   assert.notEqual(f.runtime.paneAccessEpoch(who), accepted); // 読めるように戻っても、受け付け済みの要求の番号とは一致しない
 });
 
@@ -1884,4 +1884,52 @@ test('A4 ランナーが CLI の終了を記録した起動は、ペインと持
   assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), '9');
   fs.writeFileSync(resultFile, JSON.stringify({ token: TOKEN, pid: 4242, exited: true, reason: 'cli-exited' }), { mode: 0o600 });
   assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), null);
+});
+
+// 定義の読み取りの結果（内容の変更・欠落）が、受け付け済みの要求の失効に反映される
+
+const two = { ...runtimeAgent, id: 'two', name: 'two' };
+test('定義を読んだ結果で、その常駐の内容が変わった・一覧から消えたときだけ、受け付け済みの要求の番号が進む。元へ戻っても通さない', async () => {
+  const f = runtimeFixture();
+  await f.runtime.reconcile({ agents: [runtimeAgent, two], error: '' });
+  const who = runtimeWho(f);
+  const accepted = f.runtime.paneAccessEpoch(who);
+  f.runtime.observeDefinitions({ agents: [runtimeAgent, two], error: '' }); // 最初の観測
+  f.runtime.observeDefinitions({ agents: [runtimeAgent, two], error: '' }); // 同じ内容の読み取り
+  f.runtime.observeDefinitions({ agents: [runtimeAgent, { ...two, persona: '別の常駐だけの変更' }], error: '' });
+  assert.equal(f.runtime.paneAccessEpoch(who), accepted);
+  f.runtime.observeDefinitions({ agents: [{ ...runtimeAgent, persona: '変更' }, two], error: '' }); // 設定画面・別の常駐の要求などでの読み取り
+  f.runtime.observeDefinitions({ agents: [runtimeAgent, two], error: '' }); // 次の照合までに元へ戻った
+  const after = f.runtime.paneAccessEpoch(who);
+  assert.ok(Number.isSafeInteger(after));
+  assert.notEqual(after, accepted);
+  f.runtime.observeDefinitions({ agents: [two], error: '' }); // 一覧から消えた
+  f.runtime.observeDefinitions({ agents: [runtimeAgent, two], error: '' });
+  assert.notEqual(f.runtime.paneAccessEpoch(who), after);
+});
+
+test('定義の読み取りで、通常の生存確認・同じ内容の保存・会話 ID の更新は番号を進めない。調停は新しく走らない', async () => {
+  const f = runtimeFixture();
+  await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const who = runtimeWho(f);
+  f.runtime.observeDefinitions({ agents: [runtimeAgent], error: '' });
+  const accepted = f.runtime.paneAccessEpoch(who);
+  await f.runtime.tick();
+  f.runtime.rememberConversation('one', f.launches[0].token, OTHER);
+  f.runtime.observeDefinitions({ agents: [runtimeAgent], error: '' });
+  assert.equal(f.runtime.paneAccessEpoch(who), accepted);
+  assert.equal(f.launches.length, 1);
+});
+
+test('定義の保存先の読み取りは、画面の読み取りでも別の常駐の要求の読み取りでも、同じ観測の関数へ結果を渡す', () => {
+  const { createStore } = require('../utils/residentAgents');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-store-'));
+  try {
+    const seen = [];
+    const store = createStore(directory, { onRead: state => seen.push(state.agents.map(agent => agent.persona)) });
+    store.save({ id: 'one', name: '見回り役', role: '役割', persona: 'a', knowledge: [], engine: 'claude', model: '' });
+    seen.length = 0;
+    store.read();
+    assert.deepEqual(seen, [['a']]);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

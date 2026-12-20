@@ -498,8 +498,8 @@ let nextClosePaneRequestId = 1;
 
 // ─── Terminal state & HTTP API ───────────────────────────────────────────────
 const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
-// 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの失敗は、どの入口で見つけても同じ失効の処理へ渡す。
-const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR, { onRead: state => { if (state.error) residentRuntime?.noteDefinitionsUnreadable(); } });
+// 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの結果（失敗・内容の変更）は、どの入口で読んでも同じ失効の処理へ渡す。
+const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR, { onRead: state => residentRuntime?.observeDefinitions(state) });
 // 送信元の確認を満たさない呼び出しは、保存先に触れずに拒否する。
 function assertResidentDefinitionSender(event) {
   if (!isInternalBrowserSender(event)) throw new Error('Invalid resident IPC sender');

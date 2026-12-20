@@ -430,6 +430,11 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       runtime?.rememberConversation(owner.id, owner.token, conversationId);
     },
     setRuntime(value) { runtime = value; },
+    /** 停止のあとに同じ CLI のまま再開したとき、生存を確かめたあとで接続情報を新しい資格情報に更新する。更新できたら true。 */
+    renewAccess({ termId, token }) {
+      const owner = owners.get(String(termId));
+      return !!owner && owner.token === token && issueAccess(owner.id, owner.token, owner.file);
+    },
     owns: id => owners.has(String(id)),
     // 入口の資格情報から、いまの常駐ペインを引く。持ち主のトークンが今の起動のものと一致するときだけ（停止・起動し直し・定義の削除・会話の切り替えのあとは null）。
     paneOf({ residentId, ownerToken }) {

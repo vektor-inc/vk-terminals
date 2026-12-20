@@ -15,7 +15,7 @@ const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, renewAccess = null }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -71,6 +71,17 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (!entry.restorePending) return { ...entry.record, ...handoffView, liveConfirmed: confirmed, restoring: false, ownershipPending };
     return { ...entry.record, ...handoffView, termId: null, liveConfirmed: false, restoring: true, ownershipPending,
       status: entry.record.stopped ? 'stopped' : entry.record.status === 'error' ? 'error' : 'starting' };
+  }
+  // 入口（#732）が受け付けた要求を、あとの照合で見分けるための認可の改訂番号（accessEpoch）。「いま許可されているか」ではなく、
+  // 「受け付けた時から一度も無効になっていないか」を照合できるよう、許可が途切れうる操作のたびに進める。進める操作:
+  // 持ち主のトークンの変更（trackAccess の setter）・定義の変更や削除（setDesired）・停止と再開の保存（setStopped）・アプリの終了（close）。
+  // 状態が変わっていない保存・再確認では進めない（正当な送信が途中で unconfirmed にならない）。
+  function trackAccess(entry) {
+    let token = entry.token;
+    entry.accessEpoch = 0;
+    entry.accessHold = false; // 停止を求められてから、同じ CLI の生存を確かめて接続情報を更新するまで、新しい要求も受け付けない印。
+    Object.defineProperty(entry, 'token', { enumerable: true, get: () => token, set: value => { if (value !== token) { token = value; entry.accessEpoch += 1; } } });
+    return entry;
   }
   function current(entry, revision) {
     return !closed && validDefinitions && entry.desired && !entry.record.stopped && entry.revision === revision;
@@ -201,6 +212,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       entry.record.termId = result.termId;
       // 引き継ぎの新しい会話の ID は候補として handoff に持つ。確定するまで、元の会話の ID は書き換えない。
       if (!handoffRun && entry.record.conversationId === previousConversation) entry.record.conversationId = result.conversationId;
+      entry.accessHold = false; // 新しく起動した CLI（新しい持ち主のトークン）。
       entry.record.definitionHash = definitionHash(agent);
       if (result.cwd) entry.record.cwd = result.cwd;
       entry.token = token;
@@ -311,6 +323,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   // 定義が無くなったとき、そのペインを終了するかは、削除を受けた時点で所有していたか（復元が済み、所有権の復元に失敗していない）で決める。
   function setDesired(entry, next) {
     if (!next && entry.desired) entry.ownedOnDelete = !entry.restorePending && !entry.restoreError;
+    if (JSON.stringify(next) !== JSON.stringify(entry.desired)) entry.accessEpoch += 1;
     entry.desired = next;
   }
   async function handOffDeleted(entry) {
@@ -436,7 +449,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         try { stored = files.read(agent.id); } catch (error) { corrupt = error.message; }
         const record = stored || { version: 1, id: agent.id, engine: agent.engine, stopped: false,
           status: 'starting', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' };
-        const entry = { record, desired: agent, revision: 0, token: null, runningSince: null, corrupt };
+        const entry = trackAccess({ record, desired: agent, revision: 0, token: null, runningSince: null, corrupt });
         if (corrupt) { console.warn('Resident record:', corrupt); transition(entry, { status: 'error', reason: 'record-corrupt', failures: MAX_FAILURES }); }
         else {
           if (record.error && !record.reason) transition(entry, { reason: 'launch-failed' });
@@ -512,6 +525,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     return toConfirm;
   }
+  function paneAccessEpoch({ residentId, ownerToken, termId }) {
+    const entry = entries.get(residentId);
+    const allowed = !!entry && !closed && validDefinitions && entry.desired && !entry.record.stopped && !entry.accessHold
+      && entry.record.definitionHash === definitionHash(entry.desired)
+      && !!entry.token && entry.token === ownerToken && !!entry.record.termId && String(entry.record.termId) === String(termId);
+    return allowed ? entry.accessEpoch : null;
+  }
   function setStopped(id, stopped) {
     const entry = entries.get(id);
     if (!entry || !entry.desired) return Promise.reject(new Error('resident agent not found'));
@@ -537,6 +557,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       }
     }
     entry.revision++;
+    entry.accessEpoch += 1; // 停止・再開のどちらも、それより前に受け付けた入口の要求を無効にする。
+    if (stopped) entry.accessHold = true;
     steps?.commitAbort(entry); // 保存に成功してから、実行中の引き継ぎの値を戻す（保存に失敗したときは、確認と期限をそのまま続ける）。
     Object.assign(entry.record, candidate.record);
     for (const key of HANDOFF_KEYS) if (!(key in candidate.record)) delete entry.record[key];
@@ -569,11 +591,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
      * ほかのペインの入口（#732）の資格情報を、いま有効にしてよいか。受付時と、処理の途中（本文の受信後・本文の直前・Enter の直前）で共用する。
      * 現在の定義・所有トークン・ペイン・停止の要求（停止の保存から終了の完了・失敗まで）・アプリの終了を、本体の記録で確かめる。
      */
-    isPaneAccessAllowed({ residentId, ownerToken, termId }) {
-      const entry = entries.get(residentId);
-      return !!entry && !closed && validDefinitions && entry.desired && !entry.record.stopped
-        && !!entry.token && entry.token === ownerToken && !!entry.record.termId && String(entry.record.termId) === String(termId);
-    },
+    isPaneAccessAllowed: who => paneAccessEpoch(who) !== null,
+    /**
+     * 入口の資格情報がいま有効なら、認可の改訂番号を返す。無効なら null。受付時に控え、処理の途中の照合で一致を条件にする。
+     * 許可の条件: 現在の定義と起動時の定義（起動票に対応する定義のハッシュ）が同じ（再起動の保留中は許可しない）・停止の要求が無い・
+     * 停止後の再開で同じ CLI の生存を確かめ終えている・所有トークンとペインが一致・アプリが終了していない。
+     */
+    paneAccessEpoch,
     /** 常駐の改訂番号（停止・編集などで増える）。長い待ちの前後で、同じ状態のままかを確かめるために使う。 */
     revisionOf: id => entries.get(id)?.revision,
     stop: id => setStopped(id, true),
@@ -603,6 +627,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
             } else if (live === true) {
               transition(entry, { status: 'running', failures: entry.runningSince !== null && now() - entry.runningSince >= STABLE_RUNNING_MS ? 0 : entry.record.failures });
               entry.liveConfirmed = true;
+              // 停止を求められたあとに同じ CLI のまま再開した場合は、生存を確かめたあとで接続情報を更新し、以後の新しい要求だけを受け付ける。更新できなければ、次の確認でやり直す。
+              if (entry.accessHold && (renewAccess ? renewAccess({ ...entry.record, token }) !== false : true)) entry.accessHold = false;
               publishSafe(entry);
               steps?.onLiveConfirmed(entry); // 元の会話を開き直した CLI が生きていれば、復旧を終える。
             }

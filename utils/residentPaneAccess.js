@@ -101,13 +101,41 @@ function isPrivateOwnedDirectory(directory) {
   return stat.isDirectory() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0 && (process.getuid === undefined || stat.uid === process.getuid());
 }
 
+/**
+ * directory を、確かめながら 1 段ずつ作る。既にある最も深い祖先を、解決して祖先まで確かめてから、その実体のパスの下に、足りない子を 1 段ずつ作って確かめる。
+ * 確かめに失敗したときは何も作らない。確かめた実体のパスを返す（使えなければ null）。
+ */
+function createTrustedDirectory(directory) {
+  let existing = directory;
+  const missing = [];
+  for (let depth = 0; depth < 256; depth += 1) {
+    try { fs.lstatSync(existing); break; } catch (error) {
+      if (error.code !== 'ENOENT') return null;
+      const parent = path.dirname(existing);
+      if (parent === existing) return null;
+      missing.unshift(path.basename(existing));
+      existing = parent;
+    }
+  }
+  let current = resolveTrustedPath(existing);
+  if (!current || !hasTrustedAncestors(current)) return null;
+  if (missing.length === 0) return isTrustedDirectory(current) ? current : null;
+  if (!isTrustedAncestor(current)) return null;
+  for (const name of missing) {
+    const child = path.join(current, name);
+    fs.mkdirSync(child, { mode: 0o700 });
+    if (!isTrustedDirectory(child)) return null;
+    current = child;
+  }
+  return current;
+}
+
 /** 置き場の候補を、そのつど作って確かめる。確かめた実体のフォルダ（と、起動ごとに作ったか）を返す。使えなければ null。 */
 function preparePlace(candidate) {
   try {
     if (candidate.persistent) {
-      fs.mkdirSync(candidate.directory, { recursive: true, mode: 0o700 });
-      const resolved = resolveTrustedPath(candidate.directory);
-      if (!resolved || !isTrustedDirectory(resolved) || !hasTrustedAncestors(resolved)) return null;
+      const resolved = createTrustedDirectory(candidate.directory);
+      if (!resolved) return null;
       fs.chmodSync(resolved, 0o700);
       return isPrivateOwnedDirectory(resolved) ? { directory: resolved, owned: false } : null;
     }
@@ -120,35 +148,48 @@ function preparePlace(candidate) {
   } catch (_) { return null; }
 }
 
+/** 終了済みのプロセスが残したソケット（通常ファイルは対象外）を消す。同時に別の起動が同じものを消していても、その項目は飛ばして続ける。 */
+function sweepStaleSockets(directory) {
+  for (const entry of fs.readdirSync(directory)) {
+    const match = SOCKET_NAME.exec(entry);
+    if (!match || Number(match[1]) === process.pid || processAlive(Number(match[1]))) continue;
+    const file = path.join(directory, entry);
+    try { if (fs.lstatSync(file).isSocket()) fs.rmSync(file, { force: true }); } catch (_) { /* 別の起動が先に消した・調べられない項目は飛ばす */ }
+  }
+}
+
 /**
- * 待受のソケットのパスを決め、置き場のディレクトリを用意する。
+ * 待受のソケットの候補を、使える順に 1 つずつ作って返す（次の候補は、呼び出し側が次を求めたときに初めて準備する）。
  * 置き場の候補は、通常の置き場・OS の一時フォルダ・短い一時領域の順。候補ごとに、置き場までの各フォルダの所有者と書き込み権限（trustedPath）を確かめ、
- * 完成したソケットのパス（macOS は約 104 バイトが上限）が上限を超える候補は使わず、次の安全な候補へ進む。
- * 一時領域は、確かめた親の下に起動ごとに作った本人専用の領域で、終了時に片付ける。
- * 通常の置き場では、前回の異常終了で残った、終了済みのプロセスのソケット（通常ファイルは対象外）を消す。ほかの起動中のアプリのソケットには触れない。
+ * 完成したソケットのパス（macOS は約 104 バイトが上限）が上限を超える候補、準備で失敗した候補は使わず、次の安全な候補へ進む。
+ * 一時領域は、確かめた親の下に起動ごとに作った本人専用の領域で、cleanup で片付ける。
+ * 通常の置き場では、前回の異常終了で残った、終了済みのプロセスのソケットを消す。ほかの起動中のアプリのソケットには触れない。
  * @param {string} directory 通常の置き場
  * @param {{temporaryParents?: string[]}} [options] 一時領域の親の候補（既定は OS の一時フォルダと /tmp）
- * @returns {{path: string, cleanup: () => void}} ソケットのパスと、終了時の後片付け
+ * @returns {Generator<{path: string, cleanup: () => void}>} ソケットのパスと、その候補が作った領域の後片付け
  */
-function prepareSocket(directory, { temporaryParents = [os.tmpdir(), '/tmp'] } = {}) {
+function* socketCandidates(directory, { temporaryParents = [os.tmpdir(), '/tmp'] } = {}) {
   const name = `${process.pid}-${crypto.randomBytes(6).toString('hex')}.sock`;
   const candidates = [{ directory, persistent: true }, ...temporaryParents.map(parent => ({ directory: parent, persistent: false }))];
   for (const candidate of candidates) {
     if (typeof candidate.directory !== 'string' || !path.isAbsolute(candidate.directory)) continue;
     const place = preparePlace(candidate);
     if (!place) continue;
+    const discard = () => { if (place.owned) fs.rmSync(place.directory, { recursive: true, force: true }); };
     const target = path.join(place.directory, name);
-    if (Buffer.byteLength(target) > SOCKET_PATH_LIMIT) { if (place.owned) fs.rmSync(place.directory, { recursive: true, force: true }); continue; }
+    if (Buffer.byteLength(target) > SOCKET_PATH_LIMIT) { discard(); continue; }
     if (!place.owned) {
-      for (const entry of fs.readdirSync(place.directory)) {
-        const match = SOCKET_NAME.exec(entry);
-        const file = path.join(place.directory, entry);
-        if (match && Number(match[1]) !== process.pid && !processAlive(Number(match[1])) && fs.lstatSync(file).isSocket()) fs.rmSync(file, { force: true });
-      }
+      try { sweepStaleSockets(place.directory); } catch (_) { continue; }
     }
-    return { path: target, cleanup() { fs.rmSync(target, { force: true }); if (place.owned) try { fs.rmdirSync(place.directory); } catch (_) { /* 空でなければ残す */ } } };
+    yield { path: target, cleanup() { fs.rmSync(target, { force: true }); if (place.owned) try { fs.rmdirSync(place.directory); } catch (_) { /* 空でなければ残す */ } } };
   }
-  throw new Error('no trusted socket location');
+}
+
+/** 最初に使える待受のソケットの候補（なければ例外）。 */
+function prepareSocket(directory, options) {
+  const first = socketCandidates(directory, options).next();
+  if (first.done) throw new Error('no trusted socket location');
+  return first.value;
 }
 
 /**
@@ -184,7 +225,8 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
     const current = () => {
       if (capabilities.get(credential) !== granted) return null;
       const fresh = resolveSource(who);
-      return fresh && fresh.termId === resolved.termId ? fresh : null;
+      // 認可の改訂番号が受付時と同じ（受け付けてから一度も無効になっていない）ことも条件にする。
+      return fresh && fresh.termId === resolved.termId && fresh.epoch === resolved.epoch ? fresh : null;
     };
     const source = { termId: resolved.termId, name: resolved.name, isCurrent: () => current() !== null && resolved.isCurrent() === true, inHandoff: () => { const fresh = current(); return !fresh || fresh.inHandoff() === true; } };
     const chunks = []; let size = 0; let tooLarge = false;
@@ -214,12 +256,36 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
   server.on('error', () => {});
   let socketPath = null;
   let socket = null;
+  let attempting = null;
+  let closed = false;
   let settleReady;
-  const ready = new Promise(resolve => { settleReady = resolve; server.once('listening', resolve); server.once('error', resolve); });
+  const ready = new Promise(resolve => { settleReady = resolve; });
+  // 候補は、待受が始まった（listening）あとで確定する。listen が失敗したら、その試行が作った領域だけを片付けて次の候補を試す。
+  // すべて失敗したときは警告を出し、入口なしで起動する。試している途中で close されたら、待受も領域も残さない。
+  const listenOn = candidates => {
+    if (closed) { settleReady(); return; }
+    let next;
+    try { next = candidates.next(); } catch (error) { console.warn('Resident pane access:', error.message); settleReady(); return; }
+    if (next.done) { console.warn('Resident pane access:', 'no trusted socket location'); settleReady(); return; }
+    const candidate = next.value;
+    const fail = () => {
+      server.off('listening', onListening); server.off('error', onError); attempting = null;
+      try { candidate.cleanup(); } catch (_) { /* 片付けに失敗しても次の候補へ進む */ }
+      listenOn(candidates);
+    };
+    const onError = () => fail();
+    const onListening = () => {
+      server.off('error', onError); attempting = null;
+      if (closed) { server.close(); try { candidate.cleanup(); } catch (_) { /* 終了を止めない */ } settleReady(); return; }
+      socket = candidate; socketPath = candidate.path; settleReady();
+    };
+    attempting = candidate;
+    server.once('error', onError); server.once('listening', onListening);
+    try { server.listen(candidate.path); } catch (_) { fail(); }
+  };
   // Windows では常駐エージェントを使えない。待受を作らず、発行も常に失敗させる（入口なしで動く）。
-  if (platform !== 'win32') {
-    try { socket = prepareSocket(socketDirectory, temporaryParents ? { temporaryParents } : undefined); socketPath = socket.path; server.listen(socketPath); } catch (error) { socketPath = null; socket = null; settleReady(); console.warn('Resident pane access:', error.message); }
-  } else settleReady();
+  if (platform !== 'win32') listenOn(socketCandidates(socketDirectory, temporaryParents ? { temporaryParents } : undefined));
+  else settleReady();
   server.unref();
   return {
     server,
@@ -236,8 +302,12 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
       capabilities.set(credential, Object.freeze({ residentId, ownerToken }));
     },
     revoke(ownerToken) { for (const [key, previous] of capabilities) if (previous.ownerToken === ownerToken) capabilities.delete(key); },
-    close() { capabilities.clear(); server.close(); try { socket?.cleanup(); } catch (_) { /* 後片付けに失敗しても終了は止めない */ } },
+    close() {
+      closed = true; capabilities.clear(); server.close(); settleReady();
+      // 待受が始まる前に閉じられたときは、始まりかけの試行が作った領域も片付ける（始まったあとの片付けは onListening が行う）。
+      try { (socket || attempting)?.cleanup(); } catch (_) { /* 後片付けに失敗しても終了は止めない */ }
+    },
   };
 }
 
-module.exports = { createResidentPaneAccess, prepareSocket, UNTRUSTED_NOTE, formatScreen, listPanes, readPane, OPERATIONS, MAX_BODY_BYTES, MAX_LINES, MAX_SCREEN_BYTES };
+module.exports = { createResidentPaneAccess, prepareSocket, socketCandidates, UNTRUSTED_NOTE, formatScreen, listPanes, readPane, OPERATIONS, MAX_BODY_BYTES, MAX_LINES, MAX_SCREEN_BYTES };

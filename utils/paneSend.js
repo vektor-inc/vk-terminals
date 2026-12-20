@@ -26,7 +26,7 @@ const REASONS = Object.freeze({
   'target-resident': '送信先は常駐エージェントのペインです。常駐エージェントへ、この入口では送れません。作業ペインを指定してください。',
   'target-external-send': '送信先へ、ほかの送信（Orchestrator など）が進行中です。数秒待ってから、もう一度送ってください。',
   'source-handoff': 'あなたの会話は新しい会話へ引き継いでいる最中のため、送れません。引き継ぎが済んでから、もう一度送ってください。',
-  'source-expired': 'この入口の資格情報が失効しました（停止・再起動・定義の削除・会話の切り替えのあと）。人に伝えて、常駐エージェントを起動し直してもらってください。',
+  'source-expired': 'この入口の資格情報が失効しました（停止・再起動・定義の編集や削除・会話の切り替えのあと）。定義の更新を反映する再起動を待っている間も使えません。人に伝えて、常駐エージェントを起動し直してもらってください。',
 });
 
 const RESIDENT_REASONS = Object.freeze({
@@ -181,7 +181,7 @@ function envelope(source, text, id) {
 }
 
 /** 本体だけが状態・本文・画面世代を検証し、同一送信先の到達確認を直列化する。 */
-function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () => false, getTargetActivity = () => null, getPty, getState, requestScreen, getSourceName = () => undefined, audit = () => {}, getGeneration, guard, evidence, getWriteVersion = () => 0, holdTarget = () => () => {}, humanInput = { mark: () => 0, changedSince: () => false }, readFile = readPaneMessageFile, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now }) {
+function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () => false, getTargetActivity = () => null, getPty, getState, requestScreen, getSourceName = () => undefined, audit = () => {}, getGeneration, guard, evidence, getWriteVersion = () => 0, getRenderGeneration = () => 0, holdTarget = () => () => {}, humanInput = { mark: () => 0, changedSince: () => false }, readFile = readPaneMessageFile, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now }) {
   const pending = new Set();
   // 送信元が今も有効か。Codex タスクは起動世代とエンジンで、常駐エージェント（#732）は本体が引いた持ち主の照合（resident.isCurrent）で確かめる。
   const sourceCurrent = (source, resident) => (resident
@@ -224,8 +224,11 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
   const deliver = async (source, target, request, resident, validated, id) => {
     const busyReason = activityReason(target);
     if (busyReason) return result(busyReason);
+    // 画面（描画の文書）の世代。再読み込み・描画プロセスの異常終了・ウィンドウの終了で進む。画面の確認結果は、この世代のものだけを使う。
+    const renderGeneration = getRenderGeneration();
     let state;
     try { state = await requestScreen(target); } catch (_) { return result('target-state-unknown'); }
+    if (getRenderGeneration() !== renderGeneration) return result('target-state-unknown');
     if (!getPty(source.termId) || !sourceCurrent(source, resident)) return result(sourceChangedReason(resident));
     request.engine = state?.engine;
     const reason = targetReason(state, now());
@@ -246,6 +249,8 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
     // 送信元の資格情報・定義・持ち主・引き継ぎの状態も、本文を書く直前に確かめる（待つ間に失効していれば、何も書かない）。
     if (!getPty(source.termId) || !sourceCurrent(source, resident)) return result(sourceChangedReason(resident));
     if (resident && resident.source.inHandoff() === true) return result('source-handoff');
+    // 本文を書く直前に、確認した画面の文書が消えていないかを確かめる（消えていれば何も書かない）。
+    if (getRenderGeneration() !== renderGeneration) return result('target-state-unknown');
     const inputMark = humanInput.mark(target);
     const text = resident
       ? residentEnvelope(resident.source, validated.text, id)
@@ -279,6 +284,8 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
       const expected = { screenIdentifier: echoed.screenIdentifier };
       await sleep(100);
       if (getPty(target) !== pty || getGeneration(target) !== generation || getWriteVersion(target) !== writeVersion || isTargetHeld(target)) return result('target-changed-after-body', true, id);
+      // 確認した画面の文書が、Enter の前に消えて（再読み込み・描画の異常終了・ウィンドウの終了）いれば、消えた画面の確認結果では Enter を書かない。
+      if (getRenderGeneration() !== renderGeneration) return result('target-changed-after-body', true, id);
       // Enter の直前（await を挟まない）に、利用者の変換（貼り付けのあとに始まったもの・終わったものを含む）と、送信元の資格情報・定義・持ち主・引き継ぎを確かめる。
       // どれかに当たれば Enter を書かず、本文が入力欄に残っている可能性として返す。
       if (humanInput.changedSince(target, inputMark) || echoed.composing === true || activityReason(target) === 'target-input-not-empty') return result('target-changed-after-body', true, id);

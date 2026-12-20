@@ -34,7 +34,7 @@ function screen(engine = 'claude', text = '') {
 }
 
 // 実際の条件付き Enter ガードで、本文・エコー・確定を順に再現する（tests/paneSend.test.js と同じ形）。
-function fixture({ engine = 'claude', accept = true, activity = () => null, resident = new Set(), inHandoff = false, current = true, audit = () => {}, query, held = () => false, getState = () => undefined, holdTarget, humanInput } = {}) {
+function fixture({ engine = 'claude', accept = true, activity = () => null, resident = new Set(), inHandoff = false, current = true, audit = () => {}, query, held = () => false, getState = () => undefined, holdTarget, humanInput, getRenderGeneration } = {}) {
   const guard = createConditionalTerminalInputGuard();
   guard.initialize('2');
   const target = screen(engine);
@@ -46,7 +46,7 @@ function fixture({ engine = 'claude', accept = true, activity = () => null, resi
   const ptys = new Map([['1', {}], ['2', pty]]);
   const send = createPaneSender({ getPty: id => ptys.get(id), getGeneration: id => generations.get(id), guard, getState,
     isTargetHeld: held, isResidentTarget: id => resident.has(id), getTargetActivity: id => activity(id),
-    requestScreen: async () => query ? query(target) : ({ ...target }), audit, holdTarget, humanInput, getWriteVersion: () => writeVersion, now: () => 5000,
+    requestScreen: async () => query ? query(target) : ({ ...target }), audit, holdTarget, humanInput, getRenderGeneration, getWriteVersion: () => writeVersion, now: () => 5000,
     sleep: async () => {
       sleeps += 1;
       if (sleeps === 1) { Object.assign(target, screen(engine, writes[0].slice(6, -6))); guard.markChanged('2'); refresh(); }
@@ -1166,8 +1166,9 @@ test('A4 入口の認可: 停止の要求（終了待ちの間・停止に失敗
 test('A4 main.js: 受付時と処理の途中の送信元の照合が、ランタイムの認可（停止の要求を含む）を通る', () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const block = main.slice(main.indexOf('resolveSource: ({ residentId, ownerToken }) => {'), main.indexOf('getStates: () => Object.values(cachedStates || {}),'));
-  assert.ok(block.includes('residentRuntime?.isPaneAccessAllowed({ residentId, ownerToken, termId }) !== true'));
-  assert.ok(block.indexOf('isPaneAccessAllowed') < block.indexOf('return {\n      termId, name: agent.name'));
+  assert.ok(block.includes('residentRuntime?.paneAccessEpoch({ residentId, ownerToken, termId })'));
+  assert.ok(block.includes('if (!Number.isSafeInteger(epoch)) return null;'));
+  assert.ok(block.indexOf('paneAccessEpoch') < block.indexOf('return {\n      termId, name: agent.name'));
 });
 
 // 復元のとき書けなかった接続情報の再発行で、生存確認の待ち（プロセス表の取得）の間に状況が変わった場合。
@@ -1248,8 +1249,10 @@ test('A12 変換の記録: ペインを外す経路は共通の後片付けで�
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   assert.equal((main.match(/forgetPaneComposition\(id\);/g) || []).length, 3);
   assert.ok(!/provisionalResidentPanes\.release\(id\); imeComposing\.delete\(id\);/.test(main));
-  for (const hook of ["win.webContents.on('did-start-loading', resetCompositionState);", "win.webContents.on('render-process-gone', resetCompositionState);"]) assert.ok(main.includes(hook), hook);
-  assert.ok(main.slice(main.indexOf("win.on('closed', () => {"), main.indexOf("// ⌘ + W")).includes('resetCompositionState();'));
+  for (const hook of ["win.webContents.on('did-start-navigation', details => { if (details.isMainFrame && !details.isSameDocument) advanceRenderGeneration(); });", "win.webContents.on('render-process-gone', advanceRenderGeneration);"]) assert.ok(main.includes(hook), hook);
+  assert.ok(!main.includes("'did-start-loading'"));
+  assert.ok(main.slice(main.indexOf("win.on('closed', () => {"), main.indexOf("// ⌘ + W")).includes('advanceRenderGeneration();'));
+  assert.ok(main.slice(main.indexOf('function advanceRenderGeneration'), main.indexOf('function requestPaneScreen')).includes('resetCompositionState();'));
   // 取り出した関数を、実際に動かして確かめる。
   const functions = ['function forgetPaneComposition', 'function resetCompositionState'].map(head => { const start = main.indexOf(head); return main.slice(start, main.indexOf('\n}', start) + 2); }).join('\n');
   const api = new Function('imeStarts', 'imeComposing', `${functions}\nreturn { forgetPaneComposition, resetCompositionState };`);
@@ -1265,4 +1268,282 @@ test('A12 変換の記録: ペインを外す経路は共通の後片付けで�
   forgetPaneComposition('2');
   assert.equal(imeComposing.has('2'), false);
   assert.equal(imeStarts.has('2'), false);
+});
+
+// ---- 再レビュー（3回目）への対応（#732） ---------------------------------------------------
+// A4（3回目）: 受け付けたあとに状態が変わった要求を、あとの照合が見分ける
+
+const runtimeWho = (f, termId = '1') => ({ residentId: 'one', ownerToken: f.launches[0].token, termId });
+
+test('A4 受付後に停止 → 停止の失敗 → 再開 → 生存確認を経ても、受け付けた要求は失効したまま。再開した直後は新しい要求も受け付けず、生存確認と接続情報の更新のあとで受け付ける', async () => {
+  let failStop = false; const renewed = [];
+  const f = runtimeFixture({ stop: async () => { if (failStop) throw new Error('stop failed'); }, renewAccess: record => { renewed.push(record.termId); return true; } });
+  await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const who = runtimeWho(f);
+  const accepted = f.runtime.paneAccessEpoch(who);
+  assert.ok(Number.isSafeInteger(accepted));
+  failStop = true;
+  await assert.rejects(f.runtime.stop('one'), /stop failed/);
+  await f.runtime.resume('one');
+  assert.equal(f.launches.length, 1); // 同じ CLI のまま再開した
+  assert.equal(f.runtime.paneAccessEpoch(who), null); // 生存を確かめるまでは、新しい要求も受け付けない
+  await f.runtime.tick();
+  const renewedEpoch = f.runtime.paneAccessEpoch(who);
+  assert.ok(Number.isSafeInteger(renewedEpoch));
+  assert.notEqual(renewedEpoch, accepted); // 停止の前に受け付けた要求は、再開後の照合で一致しない
+  assert.deepEqual(renewed, ['1']); // 接続情報を更新した
+});
+
+test('A4 認可の改訂番号: 停止・再開・定義の編集・所有者の切り替え・定義の削除で進み、状態が変わらない再確認・同じ内容の保存では進まない', async () => {
+  const f = runtimeFixture({ screen: async () => idleForRuntime(), isScreenCurrent: () => true });
+  await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const who = runtimeWho(f);
+  const first = f.runtime.paneAccessEpoch(who);
+  await f.runtime.tick();
+  await f.runtime.reconcile({ agents: [{ ...runtimeAgent }], error: '' }); // 同じ内容の保存
+  assert.equal(f.runtime.paneAccessEpoch(who), first);
+  await f.runtime.stop('one');
+  assert.equal(f.runtime.paneAccessEpoch(who), null);
+  await f.runtime.resume('one'); // 停止が完了したあとの再開は、新しい CLI（新しい持ち主）を起動する
+  const second = f.runtime.paneAccessEpoch(runtimeWho({ launches: [f.launches[1]] }));
+  assert.ok(second > first);
+  const edited = { ...runtimeAgent, persona: '編集後' };
+  await f.runtime.reconcile({ agents: [edited], error: '' });
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 3); // 定義の編集で CLI を起動し直した（持ち主が替わった）
+  assert.ok(f.runtime.paneAccessEpoch(runtimeWho({ launches: [f.launches[2]] })) > second);
+  await f.runtime.reconcile({ agents: [], error: '' });
+  assert.equal(f.runtime.paneAccessEpoch(runtimeWho({ launches: [f.launches[2]] })), null);
+});
+
+function idleForRuntime() {
+  return { engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 0, lines: [{ text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }] };
+}
+
+test('A4 定義の編集で CLI の再起動が保留されている間は許可せず、再起動が済めば許可に戻る。理由は再起動待ちが分かる文言', async () => {
+  let snapshot = null;
+  const f = runtimeFixture({ screen: async () => snapshot, isScreenCurrent: () => true });
+  await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const who = runtimeWho(f);
+  assert.ok(Number.isSafeInteger(f.runtime.paneAccessEpoch(who)));
+  await f.runtime.reconcile({ agents: [{ ...runtimeAgent, persona: '編集後' }], error: '' }); // 入力枠が見えない間は再起動できず、保留される
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.runtime.paneAccessEpoch(who), null);
+  assert.equal(f.runtime.isPaneAccessAllowed(who), false);
+  assert.match(REASONS['source-expired'], /定義の更新を反映する再起動を待っている/);
+  snapshot = idleForRuntime();
+  await f.runtime.tick(); // 入力枠が空いて、再起動が済む
+  assert.equal(f.launches.length, 2);
+  assert.ok(Number.isSafeInteger(f.runtime.paneAccessEpoch(runtimeWho({ launches: [f.launches[1]] }))));
+});
+
+test('A4 アプリの再起動後の復元でも、起動票の定義と現在の定義が違う間は許可せず、同じなら許可する', async () => {
+  const first = runtimeFixture();
+  await first.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const record = first.stored.get('one');
+  assert.ok(record.definitionHash);
+  const restoredFixture = (agent) => {
+    const second = runtimeFixture({ restore: async stored => ({ token: stored.ownerToken, termId: stored.termId, engine: 'claude', definitionHash: record.definitionHash, conversationId: stored.conversationId, cwd: '/w' }) });
+    second.stored.set('one', { ...record });
+    return second;
+  };
+  const same = restoredFixture(runtimeAgent);
+  await same.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  assert.ok(Number.isSafeInteger(same.runtime.paneAccessEpoch({ residentId: 'one', ownerToken: record.ownerToken, termId: record.termId })));
+  const changed = restoredFixture({ ...runtimeAgent, persona: '編集後' });
+  await changed.runtime.reconcile({ agents: [{ ...runtimeAgent, persona: '編集後' }], error: '' });
+  assert.equal(changed.launches.length, 0); // 復元しただけで、起動し直していない
+  assert.equal(changed.runtime.paneAccessEpoch({ residentId: 'one', ownerToken: record.ownerToken, termId: record.termId }), null);
+});
+
+test('A4 入口の本体: 受付時の改訂番号と処理の途中の照合が一致しなければ、資格情報・持ち主が同じでも失効として扱う', async t => {
+  let epoch = 7;
+  const seen = [];
+  const f = await brokerFixture(t, {
+    resolveSource: () => ({ termId: '1', name: '見回り役', epoch, isCurrent: () => true, inHandoff: () => false }),
+    send: async source => { seen.push(source); return { result: 'delivered' }; },
+  });
+  const one = f.issue('one', TOKEN);
+  assert.equal((await request(one.socket, one.credential, '/send', { pane: '2', text: 'a' })).status, 200);
+  const source = seen[0];
+  assert.equal(source.isCurrent(), true);
+  epoch = 8; // 停止して再開したように、いまは許可されていても、受け付けた時から無効になった
+  assert.equal(source.isCurrent(), false);
+  assert.equal(source.inHandoff(), true);
+  epoch = 7;
+  assert.equal(source.isCurrent(), true);
+});
+
+// A11（2回目）: 確認の前にフォルダを作らない
+
+test('A11 通常の置き場: 既にある親が信頼できないときは、何も作らず次の候補へ進む', t => {
+  const base = scratch(t);
+  const good = path.join(base, 'good'); fs.mkdirSync(good, { mode: 0o700 });
+  const unsafe = path.join(base, 'unsafe'); fs.mkdirSync(unsafe, { mode: 0o700 }); fs.chmodSync(unsafe, 0o777); // ほかの利用者が書き込める親
+  const place = prepareSocket(path.join(unsafe, 'a', 'b'), { temporaryParents: [good] });
+  t.after(() => place.cleanup());
+  assert.ok(place.path.startsWith(path.join(good, 'vkt-')));
+  assert.deepEqual(fs.readdirSync(unsafe), []); // 確認の前に、フォルダを作っていない
+  fs.chmodSync(unsafe, 0o700);
+});
+
+test('A11 通常の置き場: 確かめた親の下に、足りないフォルダを 1 段ずつ 0700 で作る', t => {
+  const base = scratch(t);
+  const place = prepareSocket(path.join(base, 'a', 'b'));
+  t.after(() => place.cleanup());
+  assert.equal(path.dirname(place.path), path.join(base, 'a', 'b'));
+  assert.equal(fs.statSync(path.join(base, 'a')).mode & 0o077, 0);
+  assert.equal(fs.statSync(path.join(base, 'a', 'b')).mode & 0o777, 0o700);
+});
+
+// A12（2回目）: 描画の文書の世代
+
+test('A12 paneSend: 本文の反映を確かめた直後に画面（描画の文書）が消えたら、Enter を書かず unconfirmed にする。変換中でなかったペインでも同じ', async () => {
+  let generation = 1; let f;
+  f = fixture({ getRenderGeneration: () => generation, held: () => { if (f && f.writes.length > 0) generation += 1; return false; } });
+  const answer = await f.send(f.source, '2', '確認');
+  assert.equal(answer.result, 'unconfirmed');
+  assert.equal(answer.reason, 'target-changed-after-body');
+  assert.equal(f.writes.includes('\r'), false);
+  const task = fixture({ getRenderGeneration: () => 1 });
+  assert.equal((await task.send(task.source, '2', '確認')).result, 'delivered'); // 世代が変わらなければ、これまでどおり届く
+});
+
+test('A12 paneSend: 画面の確認の待ちの間に画面が消えたら、本文を書かずに断る。本文の直前に消えた場合も同じ', async () => {
+  let generation = 1; let f;
+  f = fixture({ getRenderGeneration: () => generation, query: target => { generation += 1; return { ...target }; } });
+  const before = await f.send(f.source, '2', '確認');
+  assert.equal(before.result, 'not-sent');
+  assert.equal(before.reason, 'target-state-unknown');
+  assert.equal(f.writes.length, 0);
+  let late = 1; let g; let calls = 0;
+  g = fixture({ getRenderGeneration: () => late, inHandoff: () => { calls += 1; if (calls === 2) late += 1; return false; } });
+  const direct = await g.send(g.source, '2', '確認');
+  assert.equal(direct.result, 'not-sent');
+  assert.equal(g.writes.length, 0);
+  const codexTask = fixture({ getRenderGeneration: () => 1 });
+  assert.equal(typeof codexTask.taskSend, 'function'); // Codex タスクの送信も同じ経路（世代の照合は同じ関数を通る）
+});
+
+// main.js の画面要求の部分を取り出して、実際に動かす。
+function loadScreenRequests() {
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const start = main.indexOf('const paneScreenRequests = new Map();');
+  const code = main.slice(start, main.indexOf('const paneSender = createPaneSender({'));
+  const sent = []; let handler; let resets = 0;
+  const sender = { send: (...args) => sent.push(args) };
+  const api = new Function('ipcMain', 'isInternalBrowserSender', 'getWin', 'agentGenerations', 'agentLifecycles', 'conditionalTerminalInput', 'resetCompositionState', 'require',
+    `${code}\nreturn { requestPaneScreen, advanceRenderGeneration, respond: (event, id, state) => handler(event, id, state), generation: () => renderGeneration };`.replace('ipcMain.on(', 'registerHandler(').replace(/\bwin\b/g, 'getWin()'));
+  const registered = api({ on() {} }, () => true, () => ({ isDestroyed: () => false, webContents: sender }), new Map([['2', 1]]), { get: () => 'running' }, { capture: () => ({ snapshot: true }) }, () => { resets += 1; }, require);
+  return { api: registered, sent, resets: () => resets, setHandler: value => { handler = value; } };
+}
+
+test('A12 画面要求: 待機中の再読み込み・描画プロセスの異常終了・ウィンドウの終了は、待っている要求を null で完了させ、古い文書からの応答は使わない', async () => {
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const start = main.indexOf('const paneScreenRequests = new Map();');
+  const code = main.slice(start, main.indexOf('const paneSender = createPaneSender({'));
+  const sent = []; let handler; let resets = 0;
+  const sender = { send: (...args) => sent.push(args) };
+  const win = { isDestroyed: () => false, webContents: sender };
+  const api = new Function('ipcMain', 'isInternalBrowserSender', 'win', 'agentGenerations', 'agentLifecycles', 'conditionalTerminalInput', 'resetCompositionState', 'require',
+    `${code}\nreturn { requestPaneScreen, advanceRenderGeneration, generation: () => renderGeneration };`)(
+    { on: (name, fn) => { handler = fn; } }, () => true, win, new Map([['2', 1]]), { get: () => 'running' }, { capture: () => ({ snapshot: true }) }, () => { resets += 1; }, require);
+  // 待機中の要求は、再読み込みで null になる
+  const pending = api.requestPaneScreen('2');
+  const [, requestId] = sent[0];
+  api.advanceRenderGeneration();
+  assert.equal(await pending, null);
+  assert.equal(resets, 1); // 変換の記録も空にする
+  handler({ sender }, requestId, { screenIdentifier: 'old' }); // 消えた文書からの遅れた応答は、何も起こさない
+  // 新しい文書への要求は、通常どおり応答を受け取れる
+  const next = api.requestPaneScreen('2');
+  const [, nextId] = sent[1];
+  handler({ sender }, nextId, { screenIdentifier: 'new' });
+  assert.deepEqual(await next, { screenIdentifier: 'new' });
+  // 応答の前に世代が進めば、同じ要求の応答は使わない
+  const third = api.requestPaneScreen('2');
+  const [, thirdId] = sent[2];
+  api.advanceRenderGeneration();
+  handler({ sender }, thirdId, { screenIdentifier: 'late' });
+  assert.equal(await third, null);
+  assert.equal(api.generation(), 2);
+});
+
+// A16: 候補の準備後の失敗でも、残りの候補を試す
+
+function failingListen(t, failures) {
+  const original = http.Server.prototype.listen;
+  let count = 0;
+  http.Server.prototype.listen = function (...args) {
+    count += 1;
+    if (count <= failures) { process.nextTick(() => this.emit('error', Object.assign(new Error('listen failed'), { code: 'EACCES' }))); return this; }
+    return original.apply(this, args);
+  };
+  t.after(() => { http.Server.prototype.listen = original; });
+  return () => count;
+}
+const accessArgs = overrides => ({ resolveSource: () => null, getStates: () => [], isOpen: () => true, isResident: () => false, send: async () => ({}), ...overrides });
+
+test('A16 掃除中に別の起動が同じソケットを消して ENOENT になっても、候補探しを打ち切らず、通常の置き場を使う', async t => {
+  const base = scratch(t);
+  const persistent = path.join(base, 'p'); fs.mkdirSync(persistent, { mode: 0o700 });
+  const stale = '2999999-bbbbbbbbbbbb.sock';
+  fs.writeFileSync(path.join(persistent, stale), '');
+  const original = fs.lstatSync;
+  fs.lstatSync = function (target, ...rest) {
+    if (String(target).endsWith(stale)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); // 調べる直前に、別の起動が消した
+    return original.call(this, target, ...rest);
+  };
+  t.after(() => { fs.lstatSync = original; });
+  const place = prepareSocket(persistent, { temporaryParents: [base] });
+  fs.lstatSync = original;
+  assert.equal(path.dirname(place.path), persistent);
+  place.cleanup();
+});
+
+test('A16 選んだ候補で listen が失敗したら、その試行が作った領域だけを片付けて次の候補を試す', async t => {
+  const base = scratch(t);
+  const first = path.join(base, 'first'); const second = path.join(base, 'second');
+  fs.mkdirSync(first, { mode: 0o700 }); fs.mkdirSync(second, { mode: 0o700 });
+  fs.writeFileSync(path.join(first, 'ほかのファイル'), 'x');
+  const attempts = failingListen(t, 1);
+  const access = createResidentPaneAccess(accessArgs({ socketDirectory: path.join(base, 'x'.repeat(120)), temporaryParents: [first, second] }));
+  t.after(() => access.close());
+  await access.ready;
+  assert.equal(attempts(), 2);
+  assert.equal(access.available(), true);
+  assert.ok(access.socketPath().startsWith(path.join(second, 'vkt-')));
+  assert.deepEqual(fs.readdirSync(first), ['ほかのファイル']); // 失敗した試行の領域だけが消え、ほかのものは残る
+  access.close();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(fs.readdirSync(second), []);
+});
+
+test('A16 すべての候補で失敗したときは、警告を出して入口なしで起動し、領域を残さない', async t => {
+  const base = scratch(t);
+  const only = path.join(base, 'only'); fs.mkdirSync(only, { mode: 0o700 });
+  failingListen(t, 100);
+  const warnings = []; const warn = console.warn; console.warn = (...args) => warnings.push(args.join(' ')); t.after(() => { console.warn = warn; });
+  const access = createResidentPaneAccess(accessArgs({ socketDirectory: path.join(base, 'x'.repeat(120)), temporaryParents: [only] }));
+  await access.ready;
+  assert.equal(access.available(), false);
+  assert.equal(access.socketPath(), null);
+  assert.ok(warnings.some(line => line.includes('no trusted socket location')));
+  assert.deepEqual(fs.readdirSync(only), []);
+  assert.throws(() => access.issue({ residentId: 'one', ownerToken: TOKEN, file: path.join(base, 'a') }), /unavailable/);
+  access.close();
+});
+
+test('A16 待受が始まる前に close されたら、待受も領域も残さない', async t => {
+  const base = scratch(t);
+  const only = path.join(base, 'only'); fs.mkdirSync(only, { mode: 0o700 });
+  const original = http.Server.prototype.listen;
+  http.Server.prototype.listen = function () { return this; }; // 待受が始まらないまま止まっている状態
+  t.after(() => { http.Server.prototype.listen = original; });
+  const access = createResidentPaneAccess(accessArgs({ socketDirectory: path.join(base, 'x'.repeat(120)), temporaryParents: [only] }));
+  assert.equal(fs.readdirSync(only).length, 1); // 試している最中の領域
+  access.close();
+  await access.ready;
+  assert.deepEqual(fs.readdirSync(only), []);
+  assert.equal(access.available(), false);
 });

@@ -799,6 +799,7 @@ const { createPaneSender, createPaneSendBroker } = require('./utils/paneSend');
 // 個々の問い合わせは期限内だけ有効。別ウィンドウからの応答は受け付けない。
 const paneScreenRequests = new Map();
 ipcMain.on('terminal:pane-screen-response', (event, requestId, state) => {
+  if (!isInternalBrowserSender(event)) return; // 送信元の確認を、隣の処理と揃える。
   const pending = paneScreenRequests.get(requestId);
   if (pending && event.sender === pending.sender) pending.finish(state);
 });
@@ -3660,6 +3661,7 @@ function disarmTrustAutomationForUserInput(id, data) {
 }
 
 ipcMain.on('terminal:input', (event, id, data, kind) => {
+  if (!isInternalBrowserSender(event)) return; // 送信元の確認を、隣の処理と揃える。
   const p = ptys.get(id);
   if (p) {
     // 端末の自動応答・通知では監視を維持し、実際の入力後だけ過去の表示を根拠とする

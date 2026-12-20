@@ -289,7 +289,7 @@ test('最新画面 IPC は対応する renderer の返答だけを採用し、�
   const code = main.slice(main.indexOf('const paneScreenRequests ='), main.indexOf('const paneSendBroker ='));
   let listener; let requested; const sender = { send: (...args) => { requested = args; } };
   const context = { require, Promise, Map, setTimeout: fn => setTimeout(fn, 15), clearTimeout,
-    ipcMain: { on: (_channel, fn) => { listener = fn; } }, win: { isDestroyed: () => false, webContents: sender },
+    ipcMain: { on: (_channel, fn) => { listener = fn; } }, isInternalBrowserSender: () => true, win: { isDestroyed: () => false, webContents: sender },
     conditionalTerminalInput: { capture: () => ({ screenIdentifier: 'paired', agentGeneration: 1 }) }, agentLifecycles: { get: () => 'running' }, agentGenerations: new Map([['2', 1]]) };
   vm.createContext(context); vm.runInContext(code, context);
   const pending = context.requestPaneScreen('2');

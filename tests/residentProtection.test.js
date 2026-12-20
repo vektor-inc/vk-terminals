@@ -399,3 +399,30 @@ test('端末の変換（IME）の通知: 送信元の確認を隣の引き継ぎ
   composition({ trusted: true }, '7', false);
   assert.equal(imeComposing.has('7'), false);
 });
+
+test('端末の入力とペイン画面の応答: 送信元の確認を隣の処理と揃え、正しい送信元だけが働く', () => {
+  const handlers = new Map();
+  const writes = [];
+  const finished = [];
+  const requests = new Map([['req', { sender: 'main-sender', finish: state => finished.push(state) }]]);
+  const context = { ipcMain: { on: (name, callback) => handlers.set(name, callback) }, isInternalBrowserSender: event => event.trusted === true,
+    ptys: new Map([['7', { write: data => writes.push(data) }]]), paneScreenRequests: requests, residentRuntime: null,
+    disarmTrustAutomationForUserInput() {}, userInputRevisions: { note() {} }, launchInputQuiet: { shouldDrop: () => false },
+    silentWriteRefresher: { noteWrite() {} }, isTerminalQueryReplyOnly: () => false, isTerminalFocusNotificationOnly: () => false };
+  const response = source.indexOf("ipcMain.on('terminal:pane-screen-response'");
+  vm.runInNewContext(source.slice(response, source.indexOf('function requestPaneScreen', response)), context);
+  const input = source.indexOf("ipcMain.on('terminal:input'");
+  vm.runInNewContext(source.slice(input, source.indexOf("ipcMain.handle('terminal:format-dropped-paths'", input)), context);
+  const screen = handlers.get('terminal:pane-screen-response');
+  assert.doesNotThrow(() => screen({ trusted: false, sender: 'main-sender' }, 'req', { ok: 1 }));
+  assert.equal(finished.length, 0);
+  screen({ trusted: true, sender: 'other' }, 'req', { ok: 1 }); // 問い合わせた送信元でなければ、これまでどおり受け付けない
+  assert.equal(finished.length, 0);
+  screen({ trusted: true, sender: 'main-sender' }, 'req', { ok: 1 });
+  assert.deepEqual(finished, [{ ok: 1 }]);
+  const terminalInput = handlers.get('terminal:input');
+  assert.doesNotThrow(() => terminalInput({ trusted: false }, '7', 'a'));
+  assert.deepEqual(writes, []);
+  terminalInput({ trusted: true }, '7', 'a');
+  assert.deepEqual(writes, ['a']);
+});

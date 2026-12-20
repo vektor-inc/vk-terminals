@@ -421,11 +421,51 @@ test('A21: 欄に入りきらない入力は、下書きと合わせて判定し
   assert.equal(store.overflow(), false);
 });
 
-test('A21: 4,000 文字を超える貼り付け 1 回も、欄を空にしたうえで丸ごと待たせ、消さない', () => {
+test('A21（6 回目）: 空の欄にも入らない 1 回の入力は預からず、欄の近くで知らせる。そのあとに打った文字は、これまでどおり欄に入る', () => {
   const { band, store } = makeBand();
   band.update(switching());
+  assert.equal(store.addInput('x'.repeat(4001)), 'too-long');
+  assert.equal(store.text, '', '一部も欄に入れない');
+  assert.equal(store.overflow(), false, '待たせもしない（あとで欄へ入れる文を作らない）');
+  assert.equal(store.holds('x'), false, '預からない');
+  assert.equal(store.tooLong, true);
   band.appendInput('x'.repeat(4001));
-  assert.equal(store.text, '');
-  assert.equal(store.overflow(), true);
-  assert.equal(store.holds('x'.repeat(4001)), true);
+  assert.equal(band.overflowNote.hidden, false, '知らせを出す');
+  assert.match(band.overflowNote.textContent, /入力が長すぎるため、一部を預かれませんでした。引き継ぎが済んでから、もう一度入力してください。/);
+  band.appendInput('short');
+  assert.equal(store.text, 'short', 'あとに打った短い文は、これまでどおり欄に入る');
+  assert.equal(band.overflowNote.hidden, false, '知らせは、引き継ぎが続く間残る');
+  band.update(running());
+  assert.equal(store.tooLong, false, '引き継ぎが済んだら下ろす');
+  assert.equal(band.overflowNote.hidden, true);
+});
+
+test('A21（6 回目）: 欄を空にすれば入る入力は、これまでどおり待たせる（預かれなかった知らせではなく、欄が空き次第入れる旨）', () => {
+  const { band, store } = makeBand();
+  band.update(switching());
+  store.setText('あ'.repeat(3000));
+  assert.equal(store.addInput('い'.repeat(2000)), 'waiting');
+  assert.equal(store.tooLong, false);
+  assert.equal(store.holds('い'), true);
+  store.setText('');
+  assert.equal(store.text, 'い'.repeat(2000));
+});
+
+test('A22（6 回目）: 描き直し（update）で共有の入れ物を書き換えない。作り直した帯の destroy() のあと、古い帯は通知の購読を外れ、遅れて届いた結果は、今の通知の種類と違えば捨てる', async () => {
+  const store = View.createDraftStore();
+  let finish;
+  const late = new Promise(resolve => { finish = resolve; });
+  const old = View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry: () => late, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  old.update(running({ handoffNotice: 'failed' }));
+  const pressing = old.retry.click();
+  old.update(running({ handoffNotice: 'request-unconfirmed' })); // 通知の種類が変わった
+  assert.equal(store.noticeKind, 'unconfirmed', '通知の種類は、共有の入れ物が覚える');
+  finish({ ok: false, reason: 'save-failed' });
+  await pressing;
+  assert.equal(store.retryNote, '', '別の通知になったあとに届いた結果は、今の帯に出さない');
+  assert.equal(typeof old.destroy, 'function');
+  const notesBefore = old.retryNote.textContent;
+  old.destroy();
+  store.setRetryNote('別の帯の理由', store.noticeKind); // 共有の入れ物が変わっても、破棄した帯は描き直されない
+  assert.equal(old.retryNote.textContent, notesBefore, '破棄した帯は、購読を外れて描き直されない');
 });

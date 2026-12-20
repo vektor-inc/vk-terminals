@@ -126,40 +126,21 @@ test('A13（4 回目）: 起点を指す別名は、途中の各フォルダが�
   } finally { fs.chmodSync(root, 0o755); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-const accountFiles = ({ group, passwd }) => ({ readAccountFile: file => (file === '/etc/group' ? group : file === '/etc/passwd' ? passwd : null) });
-const PASSWD = 'root:x:0:0::/root:/bin/sh\nme:x:1000:1000::/home/me:/bin/sh\nother:x:1001:1001::/home/o:/bin/sh\n';
-
-test('A13（5 回目）: グループの書き込みは、Linux で本人だけのグループと確かめられたときだけ受け入れる', () => {
-  const stat = (mode, gid) => ({ mode, gid });
-  const base = { platform: 'linux', uid: 1000, gid: 1000 };
-  const dedicated = { ...base, ...accountFiles({ group: 'me:x:1000:\n', passwd: PASSWD }) };
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), dedicated), false, '専用グループ（メンバー欄が空）');
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'me:x:1000:me\n', passwd: PASSWD }) }), false, 'メンバー欄が本人だけ');
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'me:x:1000:me,other\n', passwd: PASSWD }) }), true, 'ほかの利用者がメンバー');
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'me:x:1000:\n', passwd: PASSWD + 'third:x:1002:1000::/h:/bin/sh\n' }) }), true, '同じ主グループのほかの利用者が居る');
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'wheel:x:10:\n', passwd: PASSWD }) }), true, '/etc/group に行が無い（NSS など）');
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: null, passwd: PASSWD }) }), true, '/etc/group を読めない');
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'me:x:1000:\n', passwd: null }) }), true, '/etc/passwd を読めない');
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'me:x:1000:\nagain:x:1000:\n', passwd: PASSWD }) }), true, '同じ ID の行が複数');
-  // UID と GID の値が同じだけでは決めない。共有されている構成は拒否する。
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...base, ...accountFiles({ group: 'team:x:1000:other\n', passwd: PASSWD }) }), true);
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1001), dedicated), true, '別のグループの書き込みは許さない');
-  assert.equal(trusted.writableByOthers(stat(0o40777, 1000), dedicated), true, 'ほかの利用者の書き込みは常に許さない');
-  assert.equal(trusted.writableByOthers(stat(0o40755, 1000), { ...base, ...accountFiles({ group: null, passwd: null }) }), false, 'グループに書き込み権限が無ければ、情報を読まない');
-  // 専用の ID でも、macOS・Windows は書き込み権限があれば拒否する。
-  for (const platform of ['darwin', 'win32']) assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { ...dedicated, platform }), true, platform);
-  // 主グループが本人の ID と違う構成（共有のグループ）。
-  assert.equal(trusted.writableByOthers(stat(0o40775, 1000), { platform: 'linux', uid: 1000, gid: 100, ...accountFiles({ group: 'me:x:1000:\n', passwd: PASSWD }) }), true);
+test('A13（6 回目）: グループまたはほかの利用者に書き込み権限があるものは、一律に書き込み可能として扱う', () => {
+  for (const mode of [0o40775, 0o40777, 0o40770, 0o40772, 0o100664, 0o100666]) assert.equal(trusted.writableByOthers({ mode }), true, mode.toString(8));
+  for (const mode of [0o40755, 0o40700, 0o40750, 0o100644, 0o100600]) assert.equal(trusted.writableByOthers({ mode }), false, mode.toString(8));
 });
 
-test('A13（5 回目）: 実際のフォルダでは、グループ書き込みの 0775 は、実機のアカウント情報で専用と確かめられるときだけ Linux で通す', () => {
-  if (process.platform === 'win32' || !process.getgid) return;
+test('A13（6 回目）: 実際のフォルダでは、0775（グループ書き込み）のフォルダは、どの環境でも信頼しない', () => {
+  if (process.platform === 'win32') return;
   const root = temp();
   try {
     fs.mkdirSync(path.join(root, 'a'));
     fs.chmodSync(path.join(root, 'a'), 0o775);
-    const expected = process.platform === 'linux' && fs.statSync(path.join(root, 'a')).gid === process.getgid()
-      && trusted.isPrivateGroup({ uid: process.getuid(), gid: process.getgid() });
-    assert.equal(trusted.trustedDirectory(root, ['a']) !== null, expected);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    assert.equal(trusted.trustedDirectory(root, ['a']), null, 'グループ書き込みのフォルダ');
+    fs.chmodSync(path.join(root, 'a'), 0o755);
+    assert.equal(trusted.trustedDirectory(root, ['a']), path.join(fs.realpathSync(root), 'a'));
+    fs.chmodSync(root, 0o775);
+    assert.equal(trusted.trustedDirectory(root, ['a']), null, '起点がグループ書き込み');
+  } finally { fs.chmodSync(root, 0o755); fs.rmSync(root, { recursive: true, force: true }); }
 });

@@ -1528,3 +1528,75 @@ test('入力の預かり: 依頼の貼り付け中（旧 CLI へ渡す列）で�
   gate.release();
   await running;
 });
+
+// ---- 6 回目の指摘（A20・A23・A24・A25）----
+const edited = { ...agent(), name: 'one-edited' }; // 定義（definitionHash）が変わる編集
+
+test('A20（6 回目）: 候補を起動する前に、候補の定義の指紋を保存する。再起動のとき、ペインが残っていなくても、いまの定義と違えば、その候補を確定しない', async () => {
+  const f = await switching();
+  const saved = f.records.get('one');
+  assert.equal(saved.handoff.candidateDefinitionHash, definitionHash(agent()), '候補の定義の指紋を、候補の起動の保存と一緒に残す');
+  for (const withPane of [true, false]) {
+    const restart = fixture({ stored: JSON.parse(JSON.stringify(f.records.get('one'))), overrides: withPane ? { restore: restoreAs(CANDIDATE_TOKEN, ORIGINAL) } : {} });
+    restart.state.seen = true; restart.state.percent = 10;
+    await restart.runtime.reconcile({ agents: [edited], error: '' }); // 再起動の前に、定義が編集されていた
+    assert.notEqual(restart.view().conversationId, saved.handoff.candidateId || CANDIDATE_ID, `${withPane ? 'ペインあり' : 'ペインなし'}: 編集前の定義で起動した候補を確定しない`);
+    assert.equal(restart.view().handoffNotice === 'done', false);
+  }
+});
+
+test('A23（6 回目）: Codex の候補の会話 ID がまだ分からない間は、応答が無いのとは別に扱い、期限までは待って、期限が来たら元の会話へ戻る', async () => {
+  const f = fixture({ stored: switchingRecord({ candidateId: undefined }, { engine: 'codex', status: 'running' }), overrides: { restore: async () => ({ token: CANDIDATE_TOKEN, termId: '1', engine: 'codex', conversationId: null, definitionHash: definitionHash(agent('codex')), cwd: '/tmp' }) } });
+  f.state.seen = true; f.state.percent = 10;
+  await f.runtime.reconcile({ agents: [agent('codex')], error: '' });
+  assert.equal(f.view().conversationId, ORIGINAL);
+  assert.equal(f.calls.launches.length, 0, '会話 ID が分からない間は、元の会話へ戻さず、候補をそのまま待つ');
+  assert.ok(f.records.get('one').handoff, '引き継ぎを保つ');
+  f.state.time += CONFIRM_TIMEOUT_MS + 1000;
+  await tick(f.runtime); await tick(f.runtime);
+  assert.equal(f.calls.launches.at(-1)?.conversationId, ORIGINAL, '期限が来たら元の会話を開き直す');
+});
+
+test('A24（6 回目）: 取りやめた候補のペインを元の会話で起動し直せないまま、その CLI の終了を確かめたら、入力の固定を外す。終了を確かめたことを覚える（discardedGone）ときは起動票も残し、遅れて届く通知で候補の会話の ID を採用しない（組み合わせは通し番号の I10・I11 が受け持つ）', async () => {
+  const stored = { ...switchingRecord({}, { ownerToken: CANDIDATE_TOKEN, discardedTokens: [CANDIDATE_TOKEN] }) };
+  delete stored.handoff;
+  const f = fixture({ stored, overrides: { restore: restoreAs(CANDIDATE_TOKEN, CANDIDATE_ID) } });
+  f.state.percent = 10;
+  f.state.failAll = true; // 元の会話を開き直せない（ペインは取りやめた候補のまま）
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  f.state.live = false; // 候補の CLI が終了した
+  for (let i = 0; i < 3; i += 1) await tick(f.runtime);
+  const record = f.records.get('one');
+  assert.equal(f.runtime.handoff.isHolding('1'), false, '終了を確かめたら入力の固定は外れる');
+  assert.equal(record.discardedGone === true ? Array.isArray(record.discardedTokens) && record.discardedTokens.includes(CANDIDATE_TOKEN) : true, true, '終了を確かめたことを覚えるときは、起動票も残す（ペインを手放すまで）');
+  assert.equal(f.runtime.rememberConversation('one', CANDIDATE_TOKEN, CANDIDATE_ID), false, '遅れて届く通知で、候補の会話の ID を採用しない');
+  assert.equal(f.view().conversationId, ORIGINAL);
+});
+
+test('A25（6 回目）: 送信待ちの一覧を読めなかった間は「読み込み済み」にせず、次の周期で読み直し、読めたら 1 度だけ配達する', async () => {
+  const f = await started();
+  let failing = true;
+  let listCalls = 0;
+  const list = f.options.handoff.pending.list;
+  f.options.handoff.pending.list = (...args) => { listCalls += 1; if (failing) throw new Error('read error'); return list(...args); };
+  f.state.pending = [{ id: 'item-1', text: '預けた文', at: 1, state: 'queued' }];
+  f.state.percent = 10;
+  await tick(f.runtime);
+  assert.equal(f.calls.delivered.length, 0, '一覧を読めない間は配達しない');
+  const failedCalls = listCalls;
+  failing = false;
+  f.state.time += 20_000;
+  await tick(f.runtime);
+  assert.ok(listCalls > failedCalls, '次の周期で読み直す');
+  f.state.time += 20_000;
+  await tick(f.runtime); await tick(f.runtime);
+  assert.deepEqual(f.calls.delivered, ['預けた文'], '読めたら 1 度だけ配達する（再送しない）');
+});
+
+test('入力の預かり（6 回目）: 貼り付けの区切り（ESC[200~ … ESC[201~）の間は 1 回の入力として扱い、途中で切れても欄の一部だけを残さない', async () => {
+  const f = await switching();
+  assert.equal(f.runtime.handoff.holdInput('1', '\x1b[200~' + 'a'.repeat(100)), 'pending', '貼り付けの途中は、まだ決めない');
+  assert.equal(f.runtime.handoff.holdInput('1', 'b'.repeat(100) + '\x1b[201~'), 'dock', '終わりが来たら、まとめて預かる');
+  const held = f.runtime.handoff.takeHeld('one');
+  assert.equal(held.join('').includes('a'.repeat(100) + 'b'.repeat(100)), true, '貼り付けは、1 まとまりで残る');
+});

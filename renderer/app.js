@@ -4901,11 +4901,13 @@ function residentHandoffDraft(agentId) {
   if (!residentHandoffDrafts.has(agentId)) residentHandoffDrafts.set(agentId, ResidentHandoffView.createDraftStore());
   return residentHandoffDrafts.get(agentId);
 }
+const residentHandoffBands = new Map(); // 常駐エージェントごとの、いまの案内の帯（ペインの描き直しで作り直すとき、前の帯を破棄する）
 function ensureResidentHandoffBand(paneEl, t) {
   if (paneEl.residentHandoffBand) return paneEl.residentHandoffBand;
   const agentId = residentSidebar?.agentIdForTermId(t.termId);
   const container = paneEl.querySelector('.term-container');
   if (!agentId || !container) return null;
+  residentHandoffBands.get(agentId)?.destroy();
   const band = ResidentHandoffView.createBand(document, {
     agentId,
     draft: residentHandoffDraft(agentId),
@@ -4921,6 +4923,7 @@ function ensureResidentHandoffBand(paneEl, t) {
   paneEl.insertBefore(band.element, container);
   paneEl.appendChild(band.dock); // 書く欄と送信待ちは、端末の入力欄の位置（ペイン下部）に置く。
   paneEl.residentHandoffBand = band;
+  residentHandoffBands.set(agentId, band);
   return band;
 }
 // 常駐ペインの帯と見出しのバッジを、本体から届いた状態に合わせる。

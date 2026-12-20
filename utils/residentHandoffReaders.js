@@ -36,12 +36,13 @@ function readStatuslinePercent(file, conversationId) {
 
 function createHandoffReaders({ firstTurnStepBytes = transcript.FIRST_TURN_STEP_BYTES, firstTurnMaxBytes = transcript.FIRST_TURN_MAX_BYTES, claudeConfigDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
   codexSessionsDir = () => path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions') } = {}) {
-  const transcriptFile = record => (record.engine === 'claude'
-    ? transcript.claudeTranscriptFile(claudeConfigDir(), record.conversationId)
-    : record.engine === 'codex' ? transcript.codexRolloutFile(codexSessionsDir(), record.conversationId) : null);
+  // 記録を探す。{ state: 'found'|'missing'|'unreadable', file }。会話 ID が未定・エンジンが未知なら missing。
+  const locate = record => (record.engine === 'claude'
+    ? transcript.locateClaudeTranscript(claudeConfigDir(), record.conversationId)
+    : record.engine === 'codex' ? transcript.locateCodexRollout(codexSessionsDir(), record.conversationId) : { state: 'missing', file: null });
   // 新しい会話の最初のターンを、先頭から読み進めている状態（記録のパスごと）。1 回の周期で読む量を抑え、続きを次の周期で読むために持つ。
   const firstTurnScans = new Map();
-  const tail = (record, bytes) => { const file = transcriptFile(record); return file ? transcript.readTail(file, bytes) : null; };
+  const tail = (record, bytes) => { const { file } = locate(record); return file ? transcript.readTail(file, bytes) : null; };
   return {
     /** 会話の量（%）。Claude Code は statusline の使用率を優先し、無ければ会話の記録から。取れない回は null。 */
     measure(record, contextFile) {
@@ -65,13 +66,14 @@ function createHandoffReaders({ firstTurnStepBytes = transcript.FIRST_TURN_STEP_
      * 新しい会話（record.conversationId）の最初のターンの最終応答の末尾に、この依頼の完了印があるか。
      * 記録は候補の会話のものだけを、先頭から行単位で読み進める（1 回の呼び出しで読む量は抑え、続きは次の周期で読む）。
      * @returns {'ack'|'no-ack'|'reading'|'unanswered'|'unreadable'|'limit'} ack: 印がある / no-ack: 最初のターンが終わり、印が無い・完了にエラーがある / reading: 読み途中（記録の終わりまで読めていない。続きを次の周期で読む） /
-     *   unanswered: 記録の終わりまで読んでも最初のターンが終わっていない・記録のファイルがまだ無い・会話 ID が未定（今ある記録に応答は無い） / unreadable: 記録を読めない（一時的かもしれない） / limit: 最初のターンが読み取りの上限まで読んでも終わらない（確かめられない。呼び出し側が明示的に扱う）
+     *   unanswered: 記録を探し終えて無い・記録の終わりまで読んでも最初のターンが終わっていない・会話 ID が未定（今ある記録に応答は無い） / unreadable: 記録を探しきれない・読めない（一時的かもしれない） / limit: 最初のターンが読み取りの上限まで読んでも終わらない（確かめられない。呼び出し側が明示的に扱う）
      */
     completionSeen(record, requestId) {
       if (!record.conversationId) return 'unanswered';
-      const file = transcriptFile(record);
-      if (!file) return record.engine === 'claude' || record.engine === 'codex' ? 'unanswered' : 'unreadable'; // 新しい会話がまだ記録を書き始めていない（記録のファイルが無い）。
-      if (!fs.existsSync(file)) return 'unanswered';
+      const found = locate(record);
+      if (found.state === 'unreadable') return 'unreadable'; // 探しきれなかった（列挙の失敗など）。無いとは言えないため、期限内に読み直す。
+      if (found.state === 'missing') return 'unanswered'; // 探し終えて無い。新しい会話がまだ記録を書き始めていない。
+      const file = found.file;
       let scan = firstTurnScans.get(file);
       if (!scan || scan.engine !== record.engine) {
         if (firstTurnScans.size >= 16) firstTurnScans.delete(firstTurnScans.keys().next().value);

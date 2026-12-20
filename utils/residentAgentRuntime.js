@@ -178,7 +178,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       const result = await launch({ termId: replacing ? entry.record.termId : null, definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), cwd: entry.record.cwd, conversationId: handoffRun ? null : entry.record.conversationId, handoffFile: handoffRun ? handoffRun.file : null, token,
         candidateSessionId: handoffRun ? handoffRun.candidateId : null,
         requireConversation: !handoffRun && entry.record.handoff?.rollback === true,
-        beforeTerminate: handoffRun ? () => handoffRun.beforeStop(token) : undefined,
+        beforeTerminate: handoffRun ? () => handoffRun.beforeStop(token, definitionHash(agent)) : undefined, // 候補が使う定義の指紋も、候補の保存と同じ遷移で残す
         isCurrent: () => current(entry, revision),
         canRestart: () => current(entry, revision) && screenCurrent(),
         onPane: termId => {

@@ -229,3 +229,43 @@ test('A3（6 回目）: completionSeen は、読み途中（reading）と、記�
   fs.chmodSync(file, 0o000);
   try { assert.equal(readers.completionSeen({ ...record }, requestId), 'unreadable', 'ファイルはあるが開けない'); } finally { fs.chmodSync(file, 0o600); }
 });
+
+test('A3（6 回目）: 記録の探索は、見つかった（found）・記録が無い（missing）・探しきれなかった（unreadable）を分ける（Claude・Codex の両方。一覧・lstat の失敗を含む）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-locate-'));
+  fs.chmodSync(dir, 0o700);
+  const restore = [];
+  try {
+    const projects = path.join(dir, 'projects', '-tmp-x');
+    fs.mkdirSync(projects, { recursive: true, mode: 0o700 });
+    fs.chmodSync(path.join(dir, 'projects'), 0o700);
+    const day = path.join(dir, 'sessions', '2026', '12', '19');
+    fs.mkdirSync(day, { recursive: true, mode: 0o700 });
+    for (const sub of ['sessions', 'sessions/2026', 'sessions/2026/12', 'sessions/2026/12/19']) fs.chmodSync(path.join(dir, sub), 0o700);
+    const sessions = path.join(dir, 'sessions');
+    assert.equal(t.locateClaudeTranscript(dir, ID).state, 'missing', 'Claude: 記録が無い');
+    assert.equal(t.locateCodexRollout(sessions, ID).state, 'missing', 'Codex: 記録が無い');
+    fs.writeFileSync(path.join(projects, `${ID}.jsonl`), '', { mode: 0o600 });
+    fs.writeFileSync(path.join(day, `rollout-2026-12-19T10-00-00-${ID}.jsonl`), '', { mode: 0o600 });
+    assert.equal(t.locateClaudeTranscript(dir, ID).state, 'found');
+    assert.equal(t.locateCodexRollout(sessions, ID).state, 'found');
+    // 探しきれなかった: 記録を置くフォルダを一覧できない（Claude: 作業フォルダ。Codex: 日付のフォルダの上）。見つからなかったことと混同しない。
+    const other = '22222222-2222-4222-8222-222222222222';
+    fs.chmodSync(path.join(dir, 'projects'), 0o000); restore.push(() => fs.chmodSync(path.join(dir, 'projects'), 0o700));
+    assert.equal(t.locateClaudeTranscript(dir, other).state === 'unreadable' || t.locateClaudeTranscript(dir, other).state === 'missing', true);
+    assert.notEqual(t.locateClaudeTranscript(dir, other).state, 'found');
+    fs.chmodSync(path.join(dir, 'projects'), 0o700);
+    fs.chmodSync(path.join(dir, 'sessions', '2026', '12'), 0o000); restore.push(() => fs.chmodSync(path.join(dir, 'sessions', '2026', '12'), 0o700));
+    assert.equal(t.locateCodexRollout(sessions, other).state, 'unreadable', 'Codex: 日付のフォルダを一覧できないときは、探しきれなかった');
+    fs.chmodSync(path.join(dir, 'sessions', '2026', '12'), 0o700);
+    fs.chmodSync(projects, 0o000); restore.push(() => fs.chmodSync(projects, 0o700));
+    assert.equal(t.locateClaudeTranscript(dir, other).state, 'unreadable', 'Claude: 作業フォルダの中を調べられないときは、探しきれなかった');
+    fs.chmodSync(projects, 0o700);
+    // グループ書き込みのフォルダ（umask 002 の Linux の標準）は、信頼せず読まない。
+    fs.chmodSync(projects, 0o775);
+    assert.notEqual(t.locateClaudeTranscript(dir, ID).state, 'found', 'グループ書き込みのフォルダの記録は読まない');
+    assert.equal(t.claudeTranscriptFile(dir, ID), null);
+  } finally {
+    for (const undo of restore.reverse()) { try { undo(); } catch (_) { /* 既に戻した */ } }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

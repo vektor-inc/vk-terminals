@@ -49,6 +49,7 @@ function write(w, text, source) {
   if (!mayWrite(w)) w.violate('I1', `${source} の「${text}」が確定前の候補（終了中を含む）へ届く`);
   w.written.push(text);
 }
+const { validateRecord } = require('../utils/residentAgentFiles');
 const savedRecord = w => (w.records.has('one') ? JSON.parse(w.records.get('one')) : null);
 
 function buildRuntime(w) {
@@ -58,7 +59,8 @@ function buildRuntime(w) {
       if (w.fail.save && (w.trip('save'))) throw new Error('disk full');
       // I5: 候補の会話で確定する記録を保存するとき、完了の証拠（印と、状態を判別できた画面）がそろっていること。
       if (w.candidateId && record.conversationId === w.candidateId && (!w.ack || w.lastScreen !== 'ok' || !w.candidateStarted)) w.violate('I5', `証拠が無いまま確定した（ack=${w.ack} screen=${w.lastScreen}）`);
-      w.records.set(record.id, JSON.stringify(record));
+      // 実物の保存時の検証（sanitizeHandoff を含む）を通し、保存できなかった・落とされた欄は、そのまま不変条件の違反として現れる。
+      w.records.set(record.id, JSON.stringify(validateRecord(record, record.id)));
     },
     remove: id => w.records.delete(id), list: () => [],
   };
@@ -78,7 +80,7 @@ function buildRuntime(w) {
     removeSummaries: () => {},
     forwardInput: ({ chunks }) => { for (const chunk of chunks) write(w, chunk, '預かった打鍵の転送'); return true; },
     completionSeen: async ({ record }) => (record.conversationId === w.candidateId && w.candidateStarted ? w.ack : null),
-    deliverText: async ({ text, shouldContinue }) => { if (!shouldContinue()) return 'not-sent'; write(w, text, '預けた文の配達'); w.pendingStore = w.pendingStore.filter(item => item.text !== text); return 'delivered'; },
+    deliverText: async ({ text, shouldContinue }) => { if (!shouldContinue()) return 'not-sent'; write(w, text, '預けた文の配達'); return 'delivered'; }, // 配達は書くだけ。保存からの削除は、本体が行う。
     humanInput: { mark: () => 0, changedSince: () => false },
     sweepOrphans: () => {},
     pending: {

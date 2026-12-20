@@ -54,6 +54,8 @@ function sanitizeHandoff(value) {
     if (handoff.phase === 'switching') {
       if (isValidConversationId(handoff.candidateToken)) out.handoff.candidateToken = handoff.candidateToken;
       if (isValidConversationId(handoff.candidateId)) out.handoff.candidateId = handoff.candidateId;
+      if (isValidConversationId(handoff.terminatingToken)) out.handoff.terminatingToken = handoff.terminatingToken; // 終了を始めた旧 CLI の起動票のトークン（終了したか分からない間、入力先を固定する根拠）。
+      if (typeof handoff.candidateDefinitionHash === 'string' && /^[a-f0-9]{64}$/.test(handoff.candidateDefinitionHash)) out.handoff.candidateDefinitionHash = handoff.candidateDefinitionHash; // 候補が使う定義の指紋（復元時に、いまの定義と照合する）。
       if (handoff.rollback === true) out.handoff.rollback = true;
       if (isValidConversationId(handoff.rollbackToken)) out.handoff.rollbackToken = handoff.rollbackToken; // 元の会話を開き直した起動票のトークン。その CLI の生存を確かめて復旧を終える。
     }
@@ -192,4 +194,4 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
   return args;
 }
 
-module.exports = { agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson };
+module.exports = { agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord };

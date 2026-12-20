@@ -172,15 +172,28 @@
     const refs = new Set();
     const store = {
       text: '', revision: 0, sending: false,
-      // 欄に入りきらず、欄の外で待っている入力（先頭から順に、入るようになったら入れる）。空でない間は、知らせを出す。
-      backlog: [],
+      // 欄に入りきらず、欄の外で待っている入力（先頭から順に、入るようになったら入れる）。空でない間は、知らせを出す。欄を空けても入らない入力は、待たせずに預からない（tooLong）。
+      backlog: [], tooLong: false,
       // 「今すぐやり直す」の途中かどうかと、断られた理由（理由の種類 = 帯の種類つき）。帯が作り直されても同じ通知なら復元する。
-      retrying: false, retryNote: '', retryNoteKind: null,
+      // noticeKind は、いま出している帯の種類（通知の識別子）。理由の消去と、遅れて返った結果の採否は、これで決める（欄の部品の描き直しでは変えない）。
+      retrying: false, retryNote: '', retryNoteKind: null, noticeKind: null,
       subscribe(listener) { refs.add(new WeakRef(listener)); },
+      /** 通知先から外す（破棄する欄が、共有の入れ物から通知を受けないように）。 */
+      unsubscribe(listener) { for (const ref of [...refs]) { const target = ref.deref(); if (!target || target === listener) refs.delete(ref); } },
       notify() { for (const ref of [...refs]) { const listener = ref.deref(); if (listener) listener(); else refs.delete(ref); } },
       setText(text) { store.text = String(text); store.revision += 1; store.flushBacklog(); store.notify(); },
-      /** 止めていた入力を欄へ足す。既存の下書きを含めて入りきらないときは、丸ごと反映せず（途中で切らず）待たせて、知らせる。 */
-      addInput(data) { store.backlog.push(data); store.flushBacklog(); store.notify(); },
+      /**
+       * 止めていた入力（1 回の入力）を欄へ足す。途中で切らない。
+       * 空の欄にも入らない長さなら、待たせずに預からず、知らせる（tooLong）。既存の下書きを含めて入りきらないだけなら、待たせて、知らせる（欄を空ければ入る）。
+       * @returns {'added'|'waiting'|'too-long'}
+       */
+      addInput(data) {
+        if (!fitsDraft(applyTerminalInput('', data))) { store.tooLong = true; store.notify(); return 'too-long'; }
+        store.backlog.push(data);
+        store.flushBacklog();
+        store.notify();
+        return store.backlog.length ? 'waiting' : 'added';
+      },
       /** 待っている入力を、入るものから順に欄へ入れる（順序は変えない）。 */
       flushBacklog() {
         while (store.backlog.length) {
@@ -191,8 +204,26 @@
         }
       },
       overflow() { return store.backlog.length > 0; },
+      /** 欄の近くに、入りきらなかった入力の知らせを出すか（預からなかった入力か、待っている入力がある）。 */
+      hasNotice() { return store.tooLong || store.backlog.length > 0; },
+      /**
+       * 帯の種類（通知の識別子）を知らせる。種類が変わったら、前の種類の理由を消す（同じ種類のままなら残す）。帯を出さないときは null。
+       * 段階 2/2 でなくなったら（引き継ぎが終わった）、預からなかった入力の知らせも下ろす。状態の通知を受けた欄（update）だけが呼ぶ。
+       */
+      setNotice(kind, { switching = true } = {}) {
+        store.noticeKind = kind;
+        if (store.retryNoteKind !== null && store.retryNoteKind !== kind) { store.retryNote = ''; store.retryNoteKind = null; }
+        if (!switching) store.tooLong = false;
+      },
       holds(text) { return store.backlog.some(chunk => chunk.includes(text)); },
-      setRetryNote(text, kind) { store.retryNote = String(text || ''); store.retryNoteKind = store.retryNote ? kind : null; store.notify(); },
+      /** 断られた理由を出す。押した時点の帯の種類（kind）が、いまの帯の種類と同じときだけ採る（遅れて返った結果を、別の帯に出さない）。空にするのは、いつでもよい。 */
+      setRetryNote(text, kind) {
+        const note = String(text || '');
+        if (note && kind !== store.noticeKind) return;
+        store.retryNote = note;
+        store.retryNoteKind = note ? kind : null;
+        store.notify();
+      },
       setRetrying(value) { store.retrying = value === true; store.notify(); },
       /** 送信の前に控えた改訂番号のまま変わっていなければ、本文を空にする。 */
       clearIfUnchanged(revision) {
@@ -243,13 +274,12 @@
     settings.type = 'button';
     actions.append(retry, settings, dismiss);
     band.append(body, actions);
-    let bandKind = null; // いま出している帯の種類（理由の文は、この種類の間だけ出す）
     // 「今すぐやり直す」の途中かどうかと、断られた理由は、下書きと同じ共有の入れ物（draft）に持つ。帯が作り直されても、同じ通知の間は復元される。
     retry.addEventListener('click', async () => {
       if (draft.retrying) return;
       draft.retryNote = ''; draft.retryNoteKind = null; // 押した時点で前の理由は消す（始まれば消えたまま、始められなければ新しい理由を出す）。
       draft.setRetrying(true);
-      const kindAtClick = bandKind;
+      const kindAtClick = draft.noticeKind;
       let result;
       try { result = await handlers.onRetry(); } catch (_) { result = { ok: false, reason: 'failed' }; }
       draft.retrying = false;
@@ -297,7 +327,6 @@
     function render() {
       const model = bandModel(lastState);
       band.hidden = !model;
-      if (!model) { bandKind = null; draft.retryNote = ''; draft.retryNoteKind = null; }
       if (model) {
         band.dataset.kind = model.kind;
         // 括弧の中（段階・時刻）は 1 つのかたまりとして折り返し、末尾の 1 文字だけが次の行に落ちないようにする。
@@ -308,25 +337,24 @@
         if (quoted.length > 1) text.replaceChildren(...quoted.map(part => (part.startsWith('「') ? element(document, 'span', 'resident-handoff-stage', part) : part)));
         else text.textContent = model.text;
         text.hidden = !model.text;
-        // 理由の文は、帯の種類が変わったとき・やり直しを押したとき・帯を閉じたときだけ消す（同じ帯のまま届く状態の通知では消さない）。
-        if (draft.retryNoteKind !== null && draft.retryNoteKind !== model.kind) { draft.retryNote = ''; draft.retryNoteKind = null; }
-        bandKind = model.kind;
         retry.hidden = !model.retry;
         dismiss.hidden = !model.dismiss;
         settings.hidden = !model.settings || !handlers.onOpenSettings;
         actions.hidden = !model.retry && !model.dismiss && settings.hidden;
       }
-      retryNote.textContent = draft.retryNote;
-      retryNote.hidden = !draft.retryNote || !model;
+      // 理由の文は、いまの帯の種類に付いたものだけを出す。ここでは共有の状態を変えない（消すのは setNotice・やり直し・閉じるだけ）。
+      const note = model && draft.retryNoteKind === model.kind ? draft.retryNote : '';
+      retryNote.textContent = note;
+      retryNote.hidden = !note;
       if (draft.retrying) retry.setAttribute('aria-disabled', 'true'); else retry.removeAttribute('aria-disabled');
       if (textarea.value !== draft.text) textarea.value = draft.text;
       if (draft.sending) send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
-      const dockInfo = dockModel(lastState, draft.text.trim() !== '' || draft.sending, draft.overflow());
+      const dockInfo = dockModel(lastState, draft.text.trim() !== '' || draft.sending || draft.overflow(), draft.hasNotice());
       dock.hidden = !dockInfo;
       if (!dockInfo) { error.hidden = true; overflowNote.hidden = true; return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
       overflowNote.hidden = !dockInfo.overflow;
-      overflowNote.textContent = lastState?.heldInputOverflow === true ? TEXT.heldOverflow : draft.overflow() ? TEXT.inputTooLong : TEXT.heldOverflow;
+      overflowNote.textContent = lastState?.heldInputOverflow === true || draft.tooLong ? TEXT.heldOverflow : TEXT.inputTooLong;
       queue.hidden = !dockInfo.pending.length;
       queueNote.hidden = !dockInfo.pending.some(item => item.state === 'unknown'); // 確認できない文の行の近くに、次にすることを出す。
       const nextKey = JSON.stringify(dockInfo.pending);
@@ -358,6 +386,7 @@
     function update(state, hooks = {}) {
       lastState = state;
       const nextPhase = info(state)?.phase || null;
+      draft.setNotice(bandModel(state)?.kind || null, { switching: nextPhase === 'switching' });
       const before = phase;
       phase = nextPhase;
       render();
@@ -391,7 +420,9 @@
     /** 端末へ届いて止められた入力を、書く欄へ足す。 */
     function appendInput(data) { draft.addInput(data); }
     draft.subscribe(sync);
-    return { element: band, dock, update, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' };
+    /** 欄を破棄するとき（ペインの描き直しで作り直すとき）に呼ぶ。共有の入れ物からの通知を受けなくする。 */
+    function destroy() { draft.unsubscribe(sync); }
+    return { element: band, dock, update, destroy, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' };
   }
 
   return { TEXT, MAX_DRAFT_CHARS, fitsDraft, createDraftStore, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, createBand };

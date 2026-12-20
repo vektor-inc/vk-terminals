@@ -184,3 +184,19 @@ test('引き継ぎの復旧に使う項目（rollbackToken・discardedTokens・�
     assert.equal(bad.handoff.rollbackToken, undefined);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('A4（6 回目）: 引き継ぎの記録の全ての項目（HANDOFF_KEYS と、switching の中の全てのキー）が、保存・読み戻しで落ちない。terminatingToken と candidateDefinitionHash も残る', () => {
+  const { validateRecord } = require('../utils/residentAgentFiles');
+  const { HANDOFF_KEYS } = require('../utils/residentHandoffSteps');
+  const token = '66666666-6666-4666-8666-666666666666';
+  const other = '77777777-7777-4777-8777-777777777777';
+  const base = { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '1', conversationId: token, failures: 0, error: '', definitionHash: 'a'.repeat(64) };
+  const handoff = { phase: 'switching', requestId: token, previousConversationId: token, startedAt: 5, candidateToken: token, candidateId: other, terminatingToken: other,
+    candidateDefinitionHash: 'b'.repeat(64), rollback: true, rollbackToken: other };
+  const full = { ...base, handoff, discardedTokens: [token], discardedGone: true, handoffRequestPending: { requestId: token, token, at: 5 }, handoffFailures: 2, handoffRetryAt: 9,
+    handoffNotice: 'failed', handoffHalted: true, handoffHaltedId: other, handoffGuardId: other, handoffSummaryId: token, handoffNoticeAt: 7 };
+  const roundTrip = validateRecord(JSON.parse(JSON.stringify(validateRecord(full, 'one'))), 'one');
+  for (const key of HANDOFF_KEYS) assert.ok(key in roundTrip, `${key} が保存・読み戻しで落ちない`);
+  assert.deepEqual(roundTrip.handoff, handoff, 'switching の中の全てのキーが残る（terminatingToken・candidateDefinitionHash を含む）');
+  assert.equal(validateRecord({ ...full, handoff: { ...handoff, candidateDefinitionHash: 'zz' } }, 'one').handoff.candidateDefinitionHash, undefined, '不正な指紋は捨てる');
+});

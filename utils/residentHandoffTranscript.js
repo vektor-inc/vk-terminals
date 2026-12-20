@@ -59,49 +59,75 @@ const readTail = (file, bytes = TAIL_BYTES) => readRegion(file, bytes, false);
 /** ファイルの先頭を最大 bytes バイト読む（新しい会話の最初のターンを読むため）。 */
 const readHead = (file, bytes = TAIL_BYTES) => readRegion(file, bytes, true);
 
+// 記録を探した結果。found: 見つかった / missing: 探し終えて、無かった / unreadable: 探しきれなかった（一時的な読み取りの失敗かもしれない。呼び出し側が期限内に読み直す）。
+const FOUND = file => ({ state: 'found', file });
+const MISSING = Object.freeze({ state: 'missing', file: null });
+const UNREADABLE = Object.freeze({ state: 'unreadable', file: null });
+// 存在しない（ENOENT・ENOTDIR）は「無い」。それ以外の失敗（権限・I/O など）は「探せなかった」。
+const isAbsent = error => error?.code === 'ENOENT' || error?.code === 'ENOTDIR';
+/** 信頼できないと確かめられた起点（trustedDirectory が null）を、無いのか探せないのかに分ける。無ければ記録も無い。有る・確かめられないなら、探せなかったものとして扱う。 */
+function untrustedOrigin(directory) {
+  try { fs.lstatSync(directory); return UNREADABLE; } catch (error) { return isAbsent(error) ? MISSING : UNREADABLE; }
+}
+/** 調べられなかったか（存在しないのではなく、ファイル情報を取得できなかった）。信頼できないと確かめたフォルダ（確かめられた）は、調べられなかったことにしない。 */
+function statFailed(target) {
+  try { fs.lstatSync(target); return false; } catch (error) { return !isAbsent(error); }
+}
+/** フォルダの一覧。{ entries, failed }: 無いフォルダは entries が空で failed が偽、読めなかったフォルダは failed が真。 */
+function listDirectory(directory) {
+  try { return { entries: fs.readdirSync(directory, { withFileTypes: true }), failed: false }; } catch (error) { return { entries: [], failed: !isAbsent(error) }; }
+}
+
 /**
  * Claude Code の会話の記録のパスを探す（<設定フォルダ>/projects/<作業フォルダ名>/<会話 ID>.jsonl）。
- * 設定フォルダから対象までの各フォルダが信頼できないときは探さない（読まない）。返すのは確かめた実体のパス。
- * @returns {string|null}
+ * 設定フォルダから対象までの各フォルダが信頼できないときは探さない（読まない）。見つかったのは確かめた実体のパス。
+ * @returns {{state: 'found'|'missing'|'unreadable', file: string|null}}
  */
-function claudeTranscriptFile(configDir, conversationId) {
-  if (!isValidConversationId(conversationId)) return null;
+function locateClaudeTranscript(configDir, conversationId) {
+  if (!isValidConversationId(conversationId)) return MISSING;
   const projects = trusted.trustedDirectory(configDir, ['projects']);
-  if (!projects) return null;
-  try {
-    for (const entry of fs.readdirSync(projects, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const file = trusted.trustedFilePath(configDir, ['projects', entry.name], `${conversationId}.jsonl`);
-      try { if (file && fs.lstatSync(file).isFile()) return file; } catch (_) { /* 次の候補へ */ }
-    }
-  } catch (_) { /* フォルダが無い */ }
-  return null;
+  if (!projects) return untrustedOrigin(path.join(configDir, 'projects')); // 信頼できないフォルダは探さない。フォルダが無ければ記録も無い。
+  const listing = listDirectory(projects);
+  let failed = listing.failed;
+  for (const entry of listing.entries) {
+    if (!entry.isDirectory()) continue;
+    const file = trusted.trustedFilePath(configDir, ['projects', entry.name], `${conversationId}.jsonl`);
+    if (!file) { if (statFailed(path.join(projects, entry.name))) failed = true; continue; } // 信頼できない作業フォルダは、探す対象にしない（調べられなかったときは、探しきれなかったことにする）。
+    try { if (fs.lstatSync(file).isFile()) return FOUND(file); } catch (error) { if (!isAbsent(error)) failed = true; }
+  }
+  return failed ? UNREADABLE : MISSING;
 }
 
 /**
  * Codex の rollout のパスを探す（<sessions>/YYYY/MM/DD/rollout-<日時>-<会話 ID>.jsonl）。新しい日付から探す。
- * sessions から対象までの各フォルダが信頼できないときは読まない。返すのは確かめた実体のパス。
- * @returns {string|null}
+ * sessions から対象までの各フォルダが信頼できないときは読まない。見つかったのは確かめた実体のパス。
+ * @returns {{state: 'found'|'missing'|'unreadable', file: string|null}}
  */
-function codexRolloutFile(sessionsDir, conversationId) {
-  if (!isValidConversationId(conversationId)) return null;
+function locateCodexRollout(sessionsDir, conversationId) {
+  if (!isValidConversationId(conversationId)) return MISSING;
   const base = trusted.trustedDirectory(sessionsDir, []);
-  if (!base) return null;
+  if (!base) return untrustedOrigin(sessionsDir);
   const suffix = `-${conversationId}.jsonl`;
-  const list = dir => { try { return fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return []; } };
-  const names = (dir, test) => list(dir).filter(entry => test(entry)).map(entry => entry.name).sort().reverse();
+  let failed = false;
+  const names = (dir, test) => {
+    const listing = listDirectory(dir);
+    if (listing.failed) failed = true;
+    return listing.entries.filter(entry => test(entry)).map(entry => entry.name).sort().reverse();
+  };
   for (const year of names(base, e => e.isDirectory() && /^\d{4}$/.test(e.name))) {
     for (const month of names(path.join(base, year), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
       for (const day of names(path.join(base, year, month), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
         const dir = trusted.trustedDirectory(sessionsDir, [year, month, day]);
-        if (!dir) continue;
+        if (!dir) { if (statFailed(path.join(base, year, month, day))) failed = true; continue; }
         const found = names(dir, e => e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith(suffix))[0];
-        if (found) return path.join(dir, found);
+        if (found) return FOUND(path.join(dir, found));
       }
     }
   }
-  return null;
+  return failed ? UNREADABLE : MISSING;
 }
+const claudeTranscriptFile = (configDir, conversationId) => locateClaudeTranscript(configDir, conversationId).file;
+const codexRolloutFile = (sessionsDir, conversationId) => locateCodexRollout(sessionsDir, conversationId).file;
 
 function parseLines(text) {
   const entries = [];
@@ -279,6 +305,6 @@ function finalAckSeen(engine, text, mark) {
 
 module.exports = {
   TAIL_BYTES, FIRST_TURN_MAX_BYTES, FIRST_TURN_STEP_BYTES, MAX_SUMMARY_BYTES, BEGIN, END,
-  readTail, readHead, claudeTranscriptFile, codexRolloutFile, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, firstTurnFinal, finalAckSeen,
+  readTail, readHead, claudeTranscriptFile, codexRolloutFile, locateClaudeTranscript, locateCodexRollout, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, firstTurnFinal, finalAckSeen,
   createFirstTurnScan, advanceFirstTurn, bodyEndsWithMark,
 };

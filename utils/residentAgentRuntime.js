@@ -258,7 +258,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     try { restored = await restore({ ...entry.record }); } catch (error) { console.warn('Resident re-verification:', error.message); return false; }
     return !!restored && restored.token === token && String(restored.termId) === String(termId) && !!entry.desired && entry.token === token && entry.revision === revision;
   }
-  const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash }) : null;
+  const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
+    deliveryEpoch: entry => paneAccessEpoch({ residentId: entry.record.id, ownerToken: entry.token, termId: entry.record.termId }) }) : null;
   function adopt(entry, restored) {
     entry.token = restored.token; entry.record.ownerToken = restored.token;
     entry.restored = true; // アプリの再起動で復元した CLI。画面の状態を取れない周期は、状態の復元をやり直す。
@@ -389,11 +390,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     if (entry.record.termId && entry.record.definitionHash !== definitionHash(entry.desired)) {
       const revision = entry.revision;
+      if (entry.sendLock) return; // 文を届けている最中（相談ルームの配達・送信）は、定義の反映による起動し直しを始めない（次の周期でやり直す）。
       const snapshot = await screen(entry.record.termId);
       // 既存の入力枠・状態判定を再利用し、書きかけや不明時には触れない。
-      if (!current(entry, revision) || targetReason(snapshot, now()) !== null
+      if (!current(entry, revision) || entry.sendLock || targetReason(snapshot, now()) !== null
         || !isScreenCurrent(entry.record.termId, snapshot)) return;
-      await start(entry, true, () => isScreenCurrent(entry.record.termId, snapshot));
+      await start(entry, true, () => !entry.sendLock && isScreenCurrent(entry.record.termId, snapshot));
       return;
     }
     await start(entry);

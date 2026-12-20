@@ -217,3 +217,53 @@ test('人の入口（IPC）: 一覧・読み取り・投稿・スレッド停止
   assert.ok(preload.includes("'resident-room:changed'") && main.includes("win.webContents.send('resident-room:changed'"));
   assert.ok(main.includes('room: residentRoom,'), '常駐の入口へ相談ルームを渡している');
 });
+
+test('MCP の境界: 最大の入力（4,000 文字・多数の宛先）の投稿でも、確定済みの結果が MCP の応答の上限（256 KiB）に収まって返る。宛先は名前と状態コード、説明文は状態ごとに 1 度', async t => {
+  const f = await fixture(t);
+  const one = f.issue('one', TOKEN);
+  const call = async (args, name = 'post_to_room') => {
+    const reply = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, one.file);
+    return { reply, text: reply.result.content[0].text, value: JSON.parse(reply.result.content[0].text) };
+  };
+  // 短い名前を数百個（4,000 文字に収まる最大数に近い）。長い名前（60 文字）の宛先も混ぜる。
+  const manyShort = Array.from({ length: 800 }, (_, index) => `@n${index}`).join(' ').slice(0, 4000);
+  const manyLong = Array.from({ length: 150 }, (_, index) => `@${String(index).padStart(3, '0')}${'あ'.repeat(16)}`).join(' ');
+  assert.ok(Buffer.byteLength(manyLong, 'utf8') <= 8192 && Array.from(manyLong).length <= 4000);
+  for (const text of [manyShort, manyLong]) {
+    const result = await call({ text });
+    assert.equal(result.reply.result.isError, false);
+    assert.equal(result.value.ok, true, '投稿は確定していて、その結果を受け取れる（response-lost にならない）');
+    assert.ok(Buffer.byteLength(result.text, 'utf8') < 64 * 1024, `応答が小さい: ${Buffer.byteLength(result.text, 'utf8')} バイト`);
+    assert.ok(result.value.mentions.length <= 30);
+    assert.ok(result.value.mentionsOmitted > 0);
+    assert.ok(result.value.mentions.every(item => Object.keys(item).sort().join() === 'name,status'), '宛先ごとは名前と状態コードだけ');
+    assert.deepEqual(Object.keys(result.value.statusNotes), ['not-found'], '説明文は状態ごとに 1 度');
+  }
+  // 記録には全件が残る（応答に載せなかった宛先も、記録の本文から読める）。
+  const listed = await call({}, 'list_room_threads');
+  assert.equal(listed.value.total, 2);
+  // 結果に、各状態の説明文は 1 度ずつだけ。
+  const sample = await call({ text: '@見回り役 @別の常駐 @誰もいない @だれか' });
+  assert.deepEqual(Object.keys(sample.value.statusNotes).sort(), ['not-found', 'queued', 'self']);
+  assert.equal(sample.text.split('誰にも届きません').length - 1, 1, 'not-found の説明は 1 度だけ');
+});
+
+test('入力の形が正しくないときの案内（400）は、操作ごとに、直すべき引数を示す。ペイン番号・送る文章を、相談ルームの操作へ案内しない', async t => {
+  const f = await fixture(t);
+  const one = f.issue('one', TOKEN);
+  const answer = async (operation, body) => { const result = await request(one.socket, one.credential, operation, body); assert.equal(result.status, 400, `${operation} ${JSON.stringify(body)}`); return result.value.message; };
+  const post = await answer('/post', { text: 5 });
+  assert.ok(post.includes('text') && post.includes('thread'), post);
+  assert.ok(!post.includes('ペイン番号') && !post.includes('送る文章'), post);
+  const thread = await answer('/thread', { thread: 5 });
+  assert.ok(thread.includes('thread') && thread.includes('after') && thread.includes('limit'), thread);
+  assert.ok(!thread.includes('ペイン番号') && !thread.includes('送る文章'), thread);
+  const threads = await answer('/threads', { x: 1 });
+  assert.ok(threads.includes('引数なし'), threads);
+  assert.ok(!threads.includes('ペイン番号'), threads);
+  const send = await answer('/send', { pane: 'x', text: 5 });
+  assert.equal(send, '入力の形が正しくありません。ペイン番号は数字、送る文章は文字列で指定してください。', '送信の案内は変えない');
+  const read = await answer('/read', { pane: 'x' });
+  assert.ok(read.includes('pane') && !read.includes('送る文章'), read);
+  assert.ok(await answer('/post', { text: 'x', thread: 5 }) === post, '同じ操作の案内は同じ');
+});

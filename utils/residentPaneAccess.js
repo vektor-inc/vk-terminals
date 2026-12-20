@@ -82,19 +82,20 @@ function readPane(states, pane, requestedLines, { isOpen, isResident }) {
 
 // 許可する操作。入力の形はここで厳密に確かめる（送る文の中身の検査は、送信側の validateMessage が行う）。
 // 相談ルーム（#734）の post・thread・threads は、発言者を呼び出し側が申告する鍵を持たない（発言者は資格情報から本体が決める）。
+// invalid は、入力の形が正しくないとき（400）に返す案内。操作ごとに、直すべき引数を示す。
 const OPERATIONS = Object.freeze({
-  list: { keys: [], parse: () => ({}) },
-  read: { keys: ['lines', 'pane'], required: ['pane'],
+  list: { keys: [], invalid: '入力の形が正しくありません。この操作は引数を取りません。引数なしで呼んでください。', parse: () => ({}) },
+  read: { keys: ['lines', 'pane'], required: ['pane'], invalid: '入力の形が正しくありません。pane にペイン番号（数字の文字列）を指定してください。lines は 1〜120 の整数で指定してください。',
     parse: value => typeof value.pane === 'string' && ID.test(value.pane) && (value.lines === undefined || (Number.isInteger(value.lines) && value.lines >= 1 && value.lines <= MAX_LINES))
       ? { pane: value.pane, lines: value.lines } : null },
-  send: { keys: ['pane', 'text'], required: ['pane', 'text'],
+  send: { keys: ['pane', 'text'], required: ['pane', 'text'], invalid: '入力の形が正しくありません。ペイン番号は数字、送る文章は文字列で指定してください。',
     parse: value => typeof value.pane === 'string' && ID.test(value.pane) && typeof value.text === 'string' ? { pane: value.pane, text: value.text } : null },
-  post: { keys: ['text', 'thread'], required: ['text'],
+  post: { keys: ['text', 'thread'], required: ['text'], invalid: '入力の形が正しくありません。text に文章（文字列）、thread にスレッド ID（文字列。新しいスレッドを始めるなら省略）を指定してください。',
     parse: value => typeof value.text === 'string' && (value.thread === undefined || typeof value.thread === 'string') ? { text: value.text, thread: value.thread } : null },
-  thread: { keys: ['after', 'limit', 'thread'], required: ['thread'],
+  thread: { keys: ['after', 'limit', 'thread'], required: ['thread'], invalid: '入力の形が正しくありません。thread にスレッド ID（文字列）を指定してください。after は 0 以上の整数、limit は 1〜50 の整数で指定してください。',
     parse: value => typeof value.thread === 'string' && (value.after === undefined || (Number.isSafeInteger(value.after) && value.after >= 0))
       && (value.limit === undefined || (Number.isInteger(value.limit) && value.limit >= 1 && value.limit <= 50)) ? { thread: value.thread, after: value.after, limit: value.limit } : null },
-  threads: { keys: [], parse: () => ({}) },
+  threads: { keys: [], invalid: '入力の形が正しくありません。この操作は引数を取りません。引数なしで呼んでください。', parse: () => ({}) },
 });
 
 // 同じアプリの別プロセスが動いているか。終了したプロセスのソケットだけを片付けるために使う。
@@ -249,11 +250,11 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
         // 本文を受け取り終えた時点で、もう一度、資格情報・定義・持ち主を確かめる（受信の間に失効していれば、何も処理しない）。
         if (!source.isCurrent()) { finish(403, { ok: false, result: 'not-sent', reason: 'source-expired', message: REASONS['source-expired'], accepted: true }); return; } // accepted: 受付のあとの失効（呼び出し側は自動で再試行しない）
         let value;
-        try { value = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch (_) { finish(400, { ok: false, reason: 'message-invalid', message: '入力の形が正しくありません。' }); return; }
+        try { value = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch (_) { finish(400, { ok: false, reason: 'message-invalid', message: operation.invalid }); return; }
         const keys = value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).sort() : null;
         const allowed = new Set(operation.keys);
         const input = keys && keys.every(key => allowed.has(key)) && (operation.required || []).every(key => keys.includes(key)) ? operation.parse(value) : null;
-        if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: '入力の形が正しくありません。ペイン番号は数字、送る文章は文字列で指定してください。' }); return; }
+        if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: operation.invalid }); return; }
         if (name === 'list') { finish(200, { ok: true, panes: listPanes(getStates(), { isOpen, isResident, selfTermId: source.termId }), note: UNTRUSTED_NOTE }); return; }
         if (name === 'read') { finish(200, readPane(getStates(), input.pane, input.lines, { isOpen, isResident })); return; }
         if (name === 'post' || name === 'thread' || name === 'threads') {

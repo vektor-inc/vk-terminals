@@ -3990,6 +3990,7 @@ function createResidentHandoffDeps() {
     },
     deliverText: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
     // 変換（IME）の開始・終了。画面の取得より後に始まった変換も、旧 CLI を終了する直前に照合できるよう、開始の回数も数える。
+    userInputRevision: id => userInputRevisions.get(String(id)),
     humanInput: {
       mark: id => imeStarts.get(String(id)) || 0,
       changedSince: (id, mark) => (imeStarts.get(String(id)) || 0) !== mark || imeComposing.has(String(id)),

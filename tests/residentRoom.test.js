@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createRoomFiles, validateThread, MAX_MESSAGES } = require('../utils/residentRoomFiles');
-const { createResidentRoom } = require('../utils/residentRoom');
+const { createResidentRoom, REFUSALS } = require('../utils/residentRoom');
 const { parseMentions } = require('../utils/residentRoomMentions');
 const { composeNewMessages, composeLimitNotice, MAX_DELIVERY_CHARS } = require('../utils/residentRoomText');
 const { normalizeMaxRounds, maxCountedMessages } = require('../utils/residentRoomPolicy');
@@ -32,9 +32,15 @@ const uuidOf = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 // 配達の外との境界（常駐の状態・届ける処理）を、テストから操作できる形にした相談ルーム。
 function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds = 10 } = {}) {
   const state = { agents, stopped: new Set(), gate: {}, outcome: { status: 'delivered' }, delivered: [], gates: [], rounds, time: 1_000, uuid: 0, notified: [], hook: null, definitionsUnreadable: false };
-  const files = createRoomFiles(directory);
-  const make = () => createResidentRoom({
-    files,
+  const fixture = { files: createRoomFiles(directory) };
+  // make() は、アプリを起動し直したのと同じ（前の起動の所有権を手放し、保存先から読み直す新しい起動を作る）。
+  const make = () => {
+    fixture.files.releaseOwnership();
+    fixture.files = createRoomFiles(directory);
+    return build(fixture.files);
+  };
+  const build = files => createResidentRoom({
+    files, retryOwnershipMs: 0,
     listDefinitions: () => { state.hook?.(); return state.definitionsUnreadable ? null : { agents: state.agents }; },
     isStopped: id => state.stopped.has(id),
     canDeliver: async id => { state.gates.push(id); return state.gate[id] || { ok: true, reason: null, message: '' }; },
@@ -47,9 +53,10 @@ function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds 
     notify: change => state.notified.push(change.threadId),
     now: () => (state.time += 1), uuid: () => uuidOf(++state.uuid), autoPump: false, warn: () => {},
   });
-  const room = make();
+  fixture.room = build(fixture.files);
+  t.after(() => fixture.files.releaseOwnership());
   const resident = (id, name) => ({ kind: 'resident', id, name });
-  return { room, state, files, directory, make, resident, human: { kind: 'human' } };
+  return Object.assign(fixture, { state, directory, make, resident, human: { kind: 'human' } });
 }
 const post = (f, author, text, threadId) => f.room.post({ author, threadId, text });
 
@@ -163,7 +170,7 @@ test('保存: 発言者・時刻・本文・スレッドが 0600 のファイル
   assert.ok(restored.thread.messages.every(item => Number.isFinite(item.at) && item.at > 0));
   assert.equal(restored.thread.title, '@和田 相談です');
   // 配達の未読・往復数・上限の状態も残る。
-  assert.equal(restored.thread.rounds, 2);
+  assert.equal(restored.thread.countedMessages, 2);
   assert.deepEqual(restored.thread.deliveries.map(item => [item.to, item.state]), [['wada', 'unread'], ['ueki', 'unread']]);
 });
 
@@ -205,7 +212,7 @@ test('保存: リンク・他の権限（0644）・過大なファイル・中�
   const f = roomFixture(t);
   const folder = path.join(f.directory, 'resident-agents');
   fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-  const valid = id => ({ version: 1, id, title: 't', createdAt: 1, updatedAt: 1, stopped: false, limitReached: false, rounds: 0, participants: [], messages: [{ seq: 1, at: 1, author: { kind: 'human', name: '利用者' }, text: 'x', mentions: [], counted: false }], deliveries: [] });
+  const valid = id => ({ version: 1, id, title: 't', createdAt: 1, updatedAt: 1, stopped: false, limitReached: false, countedMessages: 0, participants: [], messages: [{ seq: 1, at: 1, author: { kind: 'human', name: '利用者' }, text: 'x', mentions: [], counted: false }], deliveries: [] });
   const write = (id, value, mode = 0o600) => fs.writeFileSync(path.join(folder, `room-${id}.json`), typeof value === 'string' ? value : JSON.stringify(value), { mode });
   fs.writeFileSync(path.join(f.directory, 'outside.json'), JSON.stringify(valid(uuidOf(11))));
   fs.symlinkSync(path.join(f.directory, 'outside.json'), path.join(folder, `room-${uuidOf(11)}.json`));
@@ -215,7 +222,7 @@ test('保存: リンク・他の権限（0644）・過大なファイル・中�
   const bad = valid(uuidOf(15)); bad.messages[0].text = 'a\u0007b';
   write(uuidOf(15), bad);
   write(uuidOf(16), valid(uuidOf(16)));
-  const result = createRoomFiles(f.directory).list();
+  const result = createRoomFiles(f.directory).loadIndex();
   assert.deepEqual(result.threads.map(item => item.id), [uuidOf(16)]);
   assert.deepEqual(result.corrupt.sort(), [uuidOf(11), uuidOf(12), uuidOf(13), uuidOf(14), uuidOf(15)]);
   assert.ok(fs.lstatSync(path.join(folder, `room-${uuidOf(11)}.json`)).isSymbolicLink(), 'リンクは触らない');
@@ -280,7 +287,7 @@ test('メンション無しの発言は記録だけで、誰にも届けない�
   assert.equal(f.room.readFull(result.thread).thread.deliveries.length, 0);
   await f.room.pump();
   assert.equal(f.state.delivered.length, 0);
-  assert.equal(f.room.readFull(result.thread).thread.rounds, 0, '宛先のない発言は往復に数えない');
+  assert.equal(f.room.readFull(result.thread).thread.countedMessages, 0, '宛先のない発言は往復に数えない');
 });
 
 test('宛先ごとの結果: 自分自身・存在しない名前・停止中は、発言を記録したうえで理由を返し、届けない。停止中の相手には後から届け直さない', async t => {
@@ -289,8 +296,9 @@ test('宛先ごとの結果: 自分自身・存在しない名前・停止中は
   const result = post(f, f.resident('ueki', 'Ueki'), '@Ueki 自分 @幽霊 いない @安藤 停止中 @和田 通常');
   assert.equal(result.ok, true);
   assert.deepEqual(result.mentions.map(item => [item.name, item.status]), [['Ueki', 'self'], ['幽霊', 'not-found'], ['安藤', 'stopped'], ['和田', 'queued']]);
-  for (const item of result.mentions) assert.ok(item.message.length > 0);
-  assert.ok(result.mentions[0].message.includes('自分自身'));
+  for (const item of result.mentions) assert.ok(result.statusNotes[item.status].length > 0, '状態ごとの説明は、1 度だけ付く');
+  assert.deepEqual(Object.keys(result.statusNotes).sort(), ['not-found', 'queued', 'self', 'stopped']);
+  assert.ok(result.statusNotes.self.includes('自分自身'));
   const thread = f.room.readFull(result.thread).thread;
   assert.equal(thread.messages.length, 1, '発言は記録されている');
   assert.deepEqual(thread.deliveries.map(item => item.to), ['wada']);
@@ -430,7 +438,7 @@ test('二重配達の防止: 書き込みの前に sending として保存する
   // 保存できないときは、書き込まない。
   const g = roomFixture(t);
   post(g, g.resident('ueki', 'Ueki'), '@和田 相談です');
-  const failing = createResidentRoom({ files: { list: () => g.files.list(), save: () => { throw new Error('disk full'); } }, listDefinitions: () => ({ agents: AGENTS }), isStopped: () => false,
+  const failing = createResidentRoom({ files: { acquireOwnership: () => ({ ok: true }), loadIndex: () => g.files.loadIndex(), read: id => g.files.read(id), save: () => { throw new Error('disk full'); } }, listDefinitions: () => ({ agents: AGENTS }), isStopped: () => false,
     canDeliver: async () => ({ ok: true }), deliver: async () => { g.state.delivered.push('written'); return { status: 'delivered' }; }, maxRounds: () => 10, autoPump: false, warn: () => {} });
   await failing.pump();
   assert.equal(g.state.delivered.length, 0);
@@ -470,13 +478,17 @@ test('往復の上限: 既定は 10 往復（常駐のメンション付き発�
   const threadId = results[0].thread;
   assert.ok(results.slice(0, 19).every(item => item.mentions[0].status === 'queued' && !item.limit.reached), '19 件目までは通常どおり');
   assert.deepEqual([results[19].mentions[0].status, results[19].limit.reached], ['queued', true], '20 件目が上限に当たる発言: 届ける');
-  assert.ok(results[19].notice.includes('上限'));
+  assert.equal(results[19].limit.reachedByThisMessage, true);
+  assert.equal(results[19].limit.reachedAtRounds, 10);
+  assert.ok(results[19].limit.note.includes('この発言は届けます'));
   assert.deepEqual([results[20].mentions[0].status, results[20].limit.reached], ['limit-reached', true], '21 件目は記録だけ');
   assert.equal(results[21].mentions[0].status, 'limit-reached');
-  assert.ok(results[20].notice.includes('記録しましたが、誰にも届きません'));
+  assert.ok(results[20].statusNotes['limit-reached'].includes('記録しましたが、届けません'));
+  assert.equal(results[20].limit.note, undefined, '到達後の応答に、報告して止まる指示は載せない');
   const thread = f.room.readFull(threadId).thread;
   assert.equal(thread.messages.length, 22, '上限のあとの発言も記録される');
-  assert.equal(thread.rounds, 20);
+  assert.equal(thread.countedMessages, 20);
+  assert.equal(thread.limitReachedAtRounds, 10);
   assert.equal(thread.limitReached, true);
   assert.equal(thread.deliveries.filter(item => item.kind === 'message').length, 20, '届ける項目は 20 件まで');
 });
@@ -505,13 +517,14 @@ test('往復の上限: 人の発言と、有効な宛先のない常駐の発言
   for (let index = 0; index < 10; index += 1) post(f, f.human, '@和田 人の発言は数えない', first.thread);
   for (let index = 0; index < 10; index += 1) post(f, f.resident('wada', '和田'), '宛先のない独り言', first.thread);
   for (let index = 0; index < 10; index += 1) post(f, f.resident('wada', '和田'), '@和田 自分宛て @幽霊 いない', first.thread);
-  assert.equal(f.room.readFull(first.thread).thread.rounds, 1);
+  assert.equal(f.room.readFull(first.thread).thread.countedMessages, 1);
   const rest = pingPong(f, first.thread, 5).map(item => item.mentions[0].status);
   assert.deepEqual(rest, ['queued', 'queued', 'queued', 'queued', 'queued'], '1 件は数え済み。あと 5 件で 6 件に達する（上限は 6 件）。6 件目は上限に当たる発言なので届ける');
   assert.equal(f.room.readFull(first.thread).thread.limitReached, true);
   const human = post(f, f.human, '@和田 人が続けようとする', first.thread);
   assert.equal(human.mentions[0].status, 'limit-reached');
-  assert.ok(human.notice.includes('上限'));
+  assert.equal(human.limit.reached, true);
+  assert.ok(human.statusNotes['limit-reached']);
 });
 
 test('往復の上限: 参加している常駐（投稿した・有効にメンションされた）へ、止まるよう 1 回だけ伝える。メンションされた側へは、発言の配達のあと', async t => {
@@ -566,7 +579,8 @@ test('スレッドの停止: 未配達の分も以後の発言も届けない。
   const later = post(f, f.human, '@和田 止めたあとの発言', posted.thread);
   assert.equal(later.ok, true);
   assert.equal(later.mentions[0].status, 'thread-stopped');
-  assert.ok(later.notice.includes('人が止めました'));
+  assert.equal(later.stopped, true);
+  assert.ok(later.statusNotes['thread-stopped'].includes('人が止めました'));
   await f.room.pump();
   assert.deepEqual(f.state.delivered.map(item => item.id), ['ando'], '止めたスレッドの発言は、未配達の分も届かない');
   assert.equal(f.room.readFull(posted.thread).thread.messages.length, 2);
@@ -621,7 +635,7 @@ test('投稿の確定直前に、送信元がいまも有効かを確かめる�
   assert.equal(refused.reason, 'source-expired');
   f.state.hook = null;
   assert.equal(f.room.list().threads.length, 0);
-  assert.deepEqual(fs.readdirSync(path.join(f.directory, 'resident-agents')).filter(name => name.startsWith('room-')), []);
+  assert.deepEqual(fs.readdirSync(path.join(f.directory, 'resident-agents')).filter(name => /^room-[0-9a-f-]{36}\.json$/.test(name)), []);
   assert.equal(f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 お願い', isCurrent: () => true }).ok, true);
 });
 
@@ -647,4 +661,114 @@ test('読み返し: 常駐向けは after と件数で絞り、発言は情報�
   assert.equal(f.room.readForResident(first.thread, { after: 3 }).hasMore, false);
   assert.equal(f.room.readForResident(uuidOf(8)).reason, 'thread-not-found');
   assert.deepEqual(f.room.listForResident().threads.map(item => item.thread), [second.thread, first.thread]);
+});
+
+// ---- 往復の上限に達した時点の設定値・応答の形 --------------------------------------------------
+
+test('往復の上限: 到達した時点の設定値を保存する。あとで設定を変えても、表示・通知・投稿の応答は到達時の値のまま', async t => {
+  const f = roomFixture(t, { rounds: 3 });
+  const first = post(f, f.resident('ueki', 'Ueki'), '@和田 始めます');
+  pingPong(f, first.thread, 5);
+  assert.equal(f.room.readFull(first.thread).thread.limitReachedAtRounds, 3);
+  f.state.rounds = 10; // 未配達のまま、設定を 10 往復へ変える
+  const thread = f.room.readFull(first.thread).thread;
+  assert.deepEqual([thread.limitReached, thread.limitReachedAtRounds, thread.maxRounds, thread.countedMessages], [true, 3, 10, 6]);
+  const listed = f.room.list().threads[0];
+  assert.deepEqual([listed.limitReachedAtRounds, listed.maxRounds, listed.countedMessages], [3, 10, 6]);
+  const later = post(f, f.human, '@和田 続けます', first.thread);
+  assert.deepEqual([later.limit.reached, later.limit.reachedAtRounds], [true, 3]);
+  assert.equal(JSON.stringify(later).includes('10 往復'), false, '到達後の応答に、現在の設定値を出さない');
+  assert.equal(JSON.stringify(later).includes('報告して'), false, '到達後の応答に、報告して止まる指示を入れない');
+  for (let round = 0; round < 8; round += 1) await f.room.pump();
+  const notices = f.state.delivered.filter(item => item.text.startsWith('【相談ルームからの通知】'));
+  assert.ok(notices.length > 0);
+  assert.ok(notices.every(item => item.text.includes('（3 往復）') && !item.text.includes('10 往復')), '通知は、到達した時点の設定値を伝える');
+  // 読み返しも、到達時の値を返す。
+  assert.equal(f.room.readForResident(first.thread).limitReachedAtRounds, 3);
+  assert.equal(f.room.readForResident(first.thread).countedMessages, 6);
+});
+
+test('投稿の応答: 上限に当たる発言の応答は、到達したことと、その発言は届けることを示す。止まるよう求める指示は、参加者への通知にだけある', t => {
+  const f = roomFixture(t, { rounds: 3 });
+  const first = post(f, f.resident('ueki', 'Ueki'), '@和田 始めます');
+  const results = pingPong(f, first.thread, 5);
+  const last = results[4];
+  assert.equal(last.limit.reachedByThisMessage, true);
+  assert.ok(last.limit.note.includes('この発言は届けます'));
+  assert.ok(!JSON.stringify(last).includes('止まってください'));
+});
+
+// ---- 名前に @ を含む定義 --------------------------------------------------------------------
+
+test('メンション: 一致した名前の範囲は消費する。名前に @ を含む定義の内側から、別の常駐への指名を読まない（曖昧な一致も同じ）。独立した 2 つ目の指名は読む', () => {
+  const agents = [{ id: 'both', name: 'A @B' }, { id: 'b', name: 'B' }, { id: 'c', name: 'C' }];
+  assert.deepEqual(parseMentions('@A @B お願いします', agents).map(item => [item.id, item.status]), [['both', 'found']], '名前の内側の @B は、B への指名ではない');
+  assert.deepEqual(parseMentions('@A @B お願い。@B もお願い', agents).map(item => [item.id, item.status]), [['both', 'found'], ['b', 'found']], '独立した 2 つ目の @B は読む');
+  assert.deepEqual(parseMentions('@A @B @C', agents).map(item => item.id), ['both', 'c']);
+  const twins = [{ id: 'x', name: 'Q @R' }, { id: 'y', name: 'q @r' }, { id: 'r', name: 'R' }];
+  assert.deepEqual(parseMentions('@Q @R 来て', twins).map(item => [item.id, item.status]), [[null, 'ambiguous']], '曖昧な一致でも、名前の内側の @R は読まない');
+  assert.deepEqual(parseMentions('@Q @R 来て @R', twins).map(item => [item.id, item.status]), [[null, 'ambiguous'], ['r', 'found']]);
+});
+
+test('投稿: 名前に @ を含む常駐を 1 回指名しても、内側の名前の別の常駐には配達しない', async t => {
+  const f = roomFixture(t, { agents: [{ id: 'both', name: 'A @B' }, { id: 'b', name: 'B' }] });
+  const result = post(f, f.human, '@A @B 確認をお願いします');
+  assert.deepEqual(result.mentions.map(item => [item.name, item.status]), [['A @B', 'queued']]);
+  await f.room.pump();
+  assert.deepEqual(f.state.delivered.map(item => item.id), ['both']);
+});
+
+// ---- 失敗の文 ---------------------------------------------------------------------------------
+
+test('失敗の文: 理由の文は操作の名前を含まず、操作ごとの前置き（投稿／読み返し／停止）で始まる。常駐向けの案内は、常駐の経路にだけ付く', t => {
+  const f = roomFixture(t);
+  const missing = uuidOf(777);
+  const posted = f.room.post({ author: f.resident('ueki', 'Ueki'), threadId: missing, text: '返事' });
+  assert.equal(posted.message, '投稿できませんでした。指定したスレッドが見つかりません。スレッド ID を確かめてください。（list_room_threads で一覧を読めます）');
+  const humanPost = f.room.post({ author: f.human, threadId: missing, text: '返事' });
+  assert.equal(humanPost.message, '投稿できませんでした。指定したスレッドが見つかりません。スレッド ID を確かめてください。', '人の経路には、ツール名を出さない');
+  assert.equal(f.room.readFull(missing).message, '読み返せませんでした。指定したスレッドが見つかりません。スレッド ID を確かめてください。');
+  assert.equal(f.room.readForResident(missing).message, '読み返せませんでした。指定したスレッドが見つかりません。スレッド ID を確かめてください。（list_room_threads で一覧を読めます）');
+  assert.equal(f.room.stop(missing).message, 'スレッドを止められませんでした。指定したスレッドが見つかりません。スレッド ID を確かめてください。');
+  // 保存の失敗は、操作に合った前置きになる（停止の失敗が「投稿できませんでした」と出ない）。
+  const created = post(f, f.human, '最初');
+  const original = f.files.save;
+  f.files.save = () => { throw new Error('disk full'); };
+  assert.equal(f.room.stop(created.thread).message, 'スレッドを止められませんでした。記録を保存できませんでした。もう一度試してください。');
+  assert.equal(post(f, f.human, '追記', created.thread).message, '投稿できませんでした。記録を保存できませんでした。もう一度試してください。');
+  f.files.save = original;
+  // 壊れたスレッド。
+  const brokenId = uuidOf(901);
+  fs.writeFileSync(path.join(f.directory, 'resident-agents', `room-${brokenId}.json`), '{壊れた', { mode: 0o600 });
+  const restarted = f.make();
+  assert.equal(restarted.readFull(brokenId).message, '読み返せませんでした。このスレッドの記録が壊れていて、読めません。');
+  assert.equal(restarted.readForResident(brokenId).message, '読み返せませんでした。このスレッドの記録が壊れていて、読めません。人に伝えてください。');
+  assert.equal(restarted.stop(brokenId).message, 'スレッドを止められませんでした。このスレッドの記録が壊れていて、読めません。');
+  for (const reason of Object.keys(REFUSALS)) assert.ok(!/list_room_threads|人に伝えてください|(?:投稿|読み返|止め)(?:できませんでした|られませんでした)/.test(REFUSALS[reason]), `${reason}: 理由の文は操作・読み手に依らない`);
+});
+
+// ---- 受信者の停止と配達の競合 ------------------------------------------------------------------
+
+test('配達が書き込み前に断られたとき、受信者が停止されていれば、再開より前に「届けない」を保存する。再開しても停止をまたいだ発言を届けない', async t => {
+  const f = roomFixture(t);
+  const posted = post(f, f.resident('ueki', 'Ueki'), '@和田 お願い');
+  f.state.outcome = async () => { f.state.stopped.add('wada'); return { status: 'not-sent', reason: 'stopped' }; };
+  await f.room.pump();
+  const thread = f.room.readFull(posted.thread).thread;
+  assert.deepEqual([thread.deliveries[0].state, thread.deliveries[0].reason], ['dropped', 'recipient-stopped']);
+  const stored = JSON.parse(fs.readFileSync(path.join(f.directory, 'resident-agents', `room-${posted.thread}.json`), 'utf8'));
+  assert.equal(stored.deliveries[0].state, 'dropped', '再開の前に、保存されている');
+  f.state.stopped.delete('wada');
+  f.state.outcome = { status: 'delivered' };
+  const before = f.state.delivered.length;
+  await f.room.pump();
+  assert.equal(f.state.delivered.length, before, '再開しても、停止をまたいだ発言は届かない');
+  // 定義の変更・起動の切り替えで断られた分（definition-changed）は、届けない扱いにせず、あとで届ける。
+  const g = roomFixture(t);
+  post(g, g.resident('ueki', 'Ueki'), '@和田 お願い');
+  g.state.outcome = { status: 'not-sent', reason: 'definition-changed' };
+  await g.room.pump();
+  g.state.outcome = { status: 'delivered' };
+  await g.room.pump();
+  assert.equal(g.state.delivered.filter(item => item.text.includes('お願い')).length, 2, '起動し直しのあとに届ける');
 });

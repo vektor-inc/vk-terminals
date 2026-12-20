@@ -723,6 +723,36 @@ for (const kind of ['missing', 'corrupt']) {
   });
 }
 
+// ---- 1 回の本文の読み取りの結果は 1 回だけ反映し、相乗りした全員が同じ結果を受け取る ----
+
+for (const kind of ['missing', 'corrupt', 'temporary', 'ok']) {
+  test(`読み取り: 同じスレッドの読み取りを 4 件重ねると、結果が ${kind} でも読み取りは 1 回で、全件が同じ結果になる`, async t => {
+    const f = build(t);
+    const first = await f.room.post({ author: f.human, text: '最初' });
+    const restarted = f.restart();
+    f.control.readManual = true;
+    const calls = [restarted.readFull(first.thread), restarted.readForResident(first.thread), restarted.readFull(first.thread), restarted.readForResident(first.thread)];
+    await until(() => f.control.reads.length >= 1);
+    await flushTurns();
+    assert.equal(f.control.reads.length, 1);
+    const file = path.join(f.directory, 'resident-agents', `room-${first.thread}.json`);
+    if (kind === 'missing') { fs.rmSync(file); f.control.reads[0].pass(); }
+    else if (kind === 'corrupt') { fs.writeFileSync(file, '{broken'); f.control.reads[0].pass(); }
+    else if (kind === 'temporary') f.control.reads[0].fail(Object.assign(new Error('busy'), { kind: 'temporary' }));
+    else f.control.reads[0].pass();
+    const results = await Promise.all(calls);
+    assert.equal(f.control.reads.length, 1, '読み直さない');
+    const expectedReason = { missing: 'thread-not-found', corrupt: 'thread-corrupt', temporary: 'thread-unavailable' }[kind];
+    if (kind === 'ok') {
+      assert.deepEqual(results.map(item => item.ok), [true, true, true, true]);
+      assert.deepEqual(results.map(item => item.messageCount ?? item.thread.messages.length), [1, 1, 1, 1]);
+    } else {
+      assert.deepEqual(results.map(item => item.ok), [false, false, false, false]);
+      assert.deepEqual(results.map(item => item.reason), [expectedReason, expectedReason, expectedReason, expectedReason]);
+    }
+  });
+}
+
 // ---- 停止を理由にした取り下げは、項目自身の停止回数で判定する ----
 
 test('配達: 古い未読の取り下げを待っている間に停止と再開があり、別のスレッドへ返信が届いても、その周期は見送り、再開後の返信は次の周期で届く', async t => {

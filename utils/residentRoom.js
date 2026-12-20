@@ -165,29 +165,35 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
 
   // 1 つのスレッドの本文。覚えていなければ読む（同じスレッドの並行読み取りは 1 つにまとめる）。読めなければ例外（kind: 'missing'・'corrupt'・'temporary'）。
   // 壊れていたものは一覧から外して報告し、無いものは忘れる。一時的な失敗は、状態を変えずに、次の機会に読み直す。
-  // 読み取りの結果は、読み始めてから反映するまでの間に、そのスレッドの状態が変わっていないときだけ反映する（変わっていれば、最新を取り直す。繰り返しが上限を超えたら、一時的な失敗にする）。
+  // 読み取りの結果は、読み始めてから反映するまでの間に、そのスレッドの状態が変わっていないときだけ、読み取りを共有する中で 1 回だけ反映する（反映後の改訂と結果を、相乗りした全員へ同じように返す）。
+  // 変わっていれば反映せず、各呼び出しが最新を取り直す（繰り返しが上限を超えたら、一時的な失敗にする）。
   async function bodyOf(id) {
     for (let tries = 0; tries < MAX_READ_RETRIES; tries += 1) {
       const held = dirty.get(id) || cache.get(id);
       if (held) { remember(held); return held; }
       let entry = reading.get(id);
       if (!entry) {
-        entry = { revision: revisionOf(id) }; // 相乗りする呼び出しも、読み始めたときの改訂で比べる
-        entry.promise = files.read(id).finally(() => { if (reading.get(id) === entry) reading.delete(id); });
+        entry = { revision: revisionOf(id) }; // 読み始めたときの改訂
+        entry.promise = (async () => {
+          let thread = null;
+          let failure = null;
+          try { thread = await files.read(id); } catch (error) { failure = error; }
+          // 共有から外す処理と反映は、同じ同期区間で行う（外したあとの新しい読み取りと、古い結果が混ざらない）。
+          if (reading.get(id) === entry) reading.delete(id);
+          if (dirty.has(id) || cache.has(id) || revisionOf(id) !== entry.revision) return { stale: true };
+          if (failure) {
+            if (failure.kind === 'corrupt') { corrupt.add(id); summaries.delete(id); cache.delete(id); unavailable.delete(id); touch(id); } else if (failure.kind === 'missing' || failure.code === 'ENOENT') { summaries.delete(id); cache.delete(id); unavailable.delete(id); touch(id); }
+          } else remember(thread);
+          return { stale: false, revision: revisionOf(id), thread, failure };
+        })();
         reading.set(id, entry);
       }
-      let thread = null;
-      let failure = null;
-      try { thread = await entry.promise; } catch (error) { failure = error; }
+      const result = await entry.promise;
       const again = dirty.get(id) || cache.get(id); // 読んでいる間に、最新が保存されていたときは、そちらを使う
       if (again) { remember(again); return again; }
-      if (revisionOf(id) !== entry.revision) continue; // 読んでいる間に状態が変わった。結果は使わず、読み直す。
-      if (failure) {
-        if (failure.kind === 'corrupt') { corrupt.add(id); summaries.delete(id); cache.delete(id); unavailable.delete(id); touch(id); } else if (failure.kind === 'missing' || failure.code === 'ENOENT') { summaries.delete(id); cache.delete(id); unavailable.delete(id); touch(id); }
-        throw failure;
-      }
-      remember(thread);
-      return thread;
+      if (result.stale || revisionOf(id) !== result.revision) continue; // 反映できなかった、または反映のあとに状態が変わった。読み直す。
+      if (result.failure) throw result.failure;
+      return result.thread;
     }
     throw Object.assign(new Error('thread changed while reading'), { kind: 'temporary' });
   }

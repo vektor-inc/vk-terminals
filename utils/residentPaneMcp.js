@@ -8,6 +8,7 @@
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const { resolveTrustedPath, hasTrustedAncestors } = require('./trustedPath');
 
 // CLI の設定へ入れる MCP サーバーの名前。Claude Code の許可名（mcp__<名前>__<ツール>）・Codex の設定の鍵に使う。
 const SERVER_NAME = 'vk_terminals_panes';
@@ -38,14 +39,19 @@ const TOOLS = Object.freeze([
   },
 ]);
 
-// ソケットの置き場が、本人所有・0700 のディレクトリで、ソケット自体も本人所有か。違えば、資格情報も本文も渡さない。
+// ソケットの置き場が、置き場までの各フォルダを含めて信頼できるか（本人所有・0700・祖先の所有者と書き込み権限）、ソケット自体も本人所有か。違えば、資格情報も本文も渡さない。
+// 確かめた実体のパスを返し、接続にはそのパスを使う。
 function assertTrustedSocket(socket) {
   if (typeof socket !== 'string' || !path.isAbsolute(socket) || /[\x00-\x1f\x7f]/.test(socket) || Buffer.byteLength(socket) > 104) throw new Error('invalid socket path');
   const uid = process.getuid ? process.getuid() : null;
-  const directory = fs.lstatSync(path.dirname(socket));
-  if (!directory.isDirectory() || directory.isSymbolicLink() || (directory.mode & 0o077) || (uid !== null && directory.uid !== uid)) throw new Error('unsafe socket directory');
-  const stat = fs.lstatSync(socket);
-  if (!stat.isSocket() || (uid !== null && stat.uid !== uid)) throw new Error('unsafe socket');
+  const directory = resolveTrustedPath(path.dirname(socket));
+  if (!directory) throw new Error('unsafe socket directory');
+  const stat = fs.lstatSync(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) || (uid !== null && stat.uid !== uid) || !hasTrustedAncestors(directory)) throw new Error('unsafe socket directory');
+  const resolved = path.join(directory, path.basename(socket));
+  const socketStat = fs.lstatSync(resolved);
+  if (!socketStat.isSocket() || (uid !== null && socketStat.uid !== uid)) throw new Error('unsafe socket');
+  return resolved;
 }
 
 function readAccess(file) {
@@ -57,8 +63,7 @@ function readAccess(file) {
     fs.readSync(fd, buffer, 0, buffer.length, 0);
     const value = JSON.parse(buffer.toString('utf8'));
     if (typeof value.credential !== 'string' || !/^[0-9a-f]{64}$/.test(value.credential)) throw new Error('invalid access file');
-    assertTrustedSocket(value.socket);
-    return { socket: value.socket, credential: value.credential };
+    return { socket: assertTrustedSocket(value.socket), credential: value.credential };
   } finally { fs.closeSync(fd); }
 }
 

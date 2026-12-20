@@ -441,7 +441,7 @@ test('アクセスファイルが安全でない（権限・リンク・形）�
   t.after(() => listener.close());
   const good = path.join(directory, 'good');
   fs.writeFileSync(good, JSON.stringify({ socket, credential: 'a'.repeat(64) }), { mode: 0o600 });
-  assert.equal(mcp.readAccess(good).socket, socket);
+  assert.equal(mcp.readAccess(good).socket, path.join(fs.realpathSync(directory), 'a.sock'));
   const open = path.join(directory, 'open');
   fs.writeFileSync(open, fs.readFileSync(good), { mode: 0o644 });
   assert.throws(() => mcp.readAccess(open), /unsafe/);
@@ -463,25 +463,113 @@ test('アクセスファイルが安全でない（権限・リンク・形）�
   fs.chmodSync(directory, 0o700);
 });
 
-test('待受のソケットは本人専用ディレクトリに置かれ、終了時に消える。長すぎるパスは短い専用ディレクトリへ移り、終了済みのプロセスの残りだけが片付く', async t => {
+test('待受のソケットは本人専用ディレクトリに置かれ、終了時に消える。終了済みのプロセスのソケットだけが片付き、通常ファイルと動いているプロセスのソケットには触れない', async t => {
   const directory = socketDirectory(t);
-  const alive = path.join(directory, `${process.ppid}-aaaaaaaaaaaa.sock`); // 起動中の別プロセス（親プロセス）のソケットには触れない
-  const dead = path.join(directory, '2999999-bbbbbbbbbbbb.sock'); // 前回の異常終了で残った、終了済みのプロセスのもの
-  fs.writeFileSync(alive, ''); fs.writeFileSync(dead, '');
+  const net = require('node:net');
+  const alive = path.join(directory, `${process.ppid}-aaaaaaaaaaaa.sock`); // 起動中の別プロセス（親プロセス）のソケット
+  const dead = path.join(directory, '2999999-bbbbbbbbbbbb.sock'); // 前回の異常終了で残った、終了済みのプロセスのソケット
+  const plain = path.join(directory, '2999998-cccccccccccc.sock'); // 名前が似ているだけの通常ファイル
+  const holders = [alive, dead].map(file => { const server = net.createServer(); server.listen(file); server.unref(); return server; });
+  await Promise.all(holders.map(server => new Promise(resolve => server.once('listening', resolve))));
+  t.after(() => holders.forEach(server => server.close()));
+  fs.writeFileSync(plain, '');
   const access = createResidentPaneAccess({ resolveSource: () => null, getStates: () => [], isOpen: () => true, isResident: () => false, send: async () => ({}), socketDirectory: directory });
   await access.ready;
   assert.equal(access.available(), true);
-  assert.ok(access.socketPath().startsWith(directory));
+  assert.ok(access.socketPath().startsWith(fs.realpathSync(directory)));
   assert.equal(fs.existsSync(dead), false);
   assert.equal(fs.existsSync(alive), true);
+  assert.equal(fs.existsSync(plain), true);
   access.close();
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(fs.existsSync(access.socketPath()), false);
-  const long = path.join(directory, 'x'.repeat(120));
-  const moved = require('../utils/residentPaneAccess').prepareSocket(long);
-  assert.ok(Buffer.byteLength(moved) <= 100);
-  assert.ok(!moved.startsWith(long));
-  fs.rmSync(path.dirname(moved), { recursive: true, force: true });
+});
+
+// A11・A14・A13: ソケットの置き場の選び方。テストは、自分で作った領域だけを使い、その領域だけを消す。
+const { prepareSocket } = require('../utils/residentPaneAccess');
+function scratch(t, prefix = 'rs-') {
+  // ソケットのパスには長さの上限があるため、短い /tmp の下に自分の領域を作る（無ければ OS の一時フォルダ）。
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(fs.existsSync('/tmp') ? '/tmp' : os.tmpdir(), prefix)));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+test('A14 通常の置き場のパスが長いときは一時フォルダへ、その一時フォルダのパスも長いときは次の安全な候補へ進む。完成したパスの長さで比べる', t => {
+  const base = scratch(t);
+  const longHome = path.join(base, 'x'.repeat(120));
+  const longTmp = path.join(base, 'y'.repeat(120));
+  fs.mkdirSync(longTmp);
+  const shortTmp = path.join(base, 's');
+  fs.mkdirSync(shortTmp);
+  const place = prepareSocket(longHome, { temporaryParents: [longTmp, shortTmp] });
+  t.after(() => place.cleanup());
+  assert.ok(Buffer.byteLength(place.path) <= 100);
+  assert.ok(place.path.startsWith(path.join(shortTmp, 'vkt-')));
+  assert.equal(fs.readdirSync(longTmp).length, 0); // 使えなかった候補に、領域を残さない
+  assert.throws(() => prepareSocket(longHome, { temporaryParents: [longTmp] }), /no trusted socket location/);
+});
+
+test('A11 共有の一時領域: 固定名のフォルダが他のものと衝突していても、起動ごとの領域を作って使える。終了時に自分の領域だけを片付ける', t => {
+  const parent = scratch(t);
+  fs.chmodSync(parent, 0o1777); // 共有の一時領域（スティッキー）
+  fs.writeFileSync(path.join(parent, `vkt-${process.getuid()}`), 'ほかのものが置いた名前'); // 旧方式の固定名と衝突するもの
+  fs.mkdirSync(path.join(parent, 'vkt-other'), { mode: 0o700 }); // ほかの起動の領域
+  const place = prepareSocket(path.join(parent, 'x'.repeat(120)), { temporaryParents: [parent] });
+  const made = path.dirname(place.path);
+  assert.ok(path.basename(made).startsWith('vkt-') && made !== path.join(parent, 'vkt-other'));
+  assert.equal(fs.statSync(made).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(made).uid, process.getuid());
+  place.cleanup();
+  assert.equal(fs.existsSync(made), false);
+  assert.equal(fs.existsSync(path.join(parent, 'vkt-other')), true);
+  assert.equal(fs.existsSync(path.join(parent, `vkt-${process.getuid()}`)), true);
+});
+
+test('A11 置き場までのフォルダに、ほかの利用者が書き込める（スティッキーでない）ものや、リンクの経路にそれがあるものは使わない', t => {
+  const base = scratch(t);
+  const open = path.join(base, 'open');
+  fs.mkdirSync(open);
+  fs.chmodSync(open, 0o777); // 書き込めるが、スティッキーでない共有フォルダ
+  const inner = path.join(open, 'tmp');
+  fs.mkdirSync(inner, { mode: 0o700 });
+  const good = path.join(base, 'good');
+  fs.mkdirSync(good);
+  const link = path.join(base, 'link');
+  fs.symlinkSync(inner, link);
+  const place = prepareSocket(path.join(link, 'a'), { temporaryParents: [inner, good] });
+  t.after(() => place.cleanup());
+  assert.ok(place.path.startsWith(path.join(good, 'vkt-'))); // 祖先が信頼できない候補はとばし、次の候補へ
+  const mcpAccess = path.join(base, 'access');
+  const listener = require('node:net').createServer();
+  const socket = path.join(inner, 's.sock');
+  return new Promise(resolve => listener.listen(socket, resolve)).then(() => {
+    t.after(() => listener.close());
+    fs.writeFileSync(mcpAccess, JSON.stringify({ socket, credential: 'a'.repeat(64) }), { mode: 0o600 });
+    assert.throws(() => mcp.readAccess(mcpAccess), /unsafe socket directory/); // 接続する側も、同じ確認をする
+  });
+});
+
+test('A11 macOS の /tmp（シンボリックリンク・スティッキー）を一時領域の親にしても、実体のパスで領域を作れ、MCP が接続できる', async t => {
+  if (!fs.existsSync('/tmp')) return t.skip('/tmp が無い');
+  const place = prepareSocket(path.join(scratch(t), 'x'.repeat(120)), { temporaryParents: ['/tmp'] });
+  t.after(() => place.cleanup());
+  assert.ok(place.path.startsWith(path.join(fs.realpathSync('/tmp'), 'vkt-')));
+  const server = http.createServer((req, res) => { req.resume(); res.end('{"ok":true,"panes":[]}'); });
+  await new Promise(resolve => server.listen(place.path, resolve));
+  t.after(() => server.close());
+  const file = path.join(scratch(t), 'access');
+  fs.writeFileSync(file, JSON.stringify({ socket: place.path, credential: 'a'.repeat(64) }), { mode: 0o600 });
+  const answer = await mcp.callTool(file, mcp.TOOLS[0], {});
+  assert.equal(answer.isError, false);
+});
+
+test('A13 一時領域の親を渡せば、実アプリの置き場（データフォルダ・OS の一時フォルダ直下の固定名）には何も作らず、何も消さない', t => {
+  const base = scratch(t);
+  const before = fs.readdirSync(os.tmpdir()).filter(name => name.startsWith('vkt-')).sort();
+  const place = prepareSocket(path.join(base, 'x'.repeat(120)), { temporaryParents: [base] });
+  place.cleanup();
+  assert.deepEqual(fs.readdirSync(os.tmpdir()).filter(name => name.startsWith('vkt-')).sort(), before);
+  assert.deepEqual(fs.readdirSync(base).filter(name => name.startsWith('vkt-')), []);
 });
 
 // ---- 起動引数 ---------------------------------------------------------------------------
@@ -1028,4 +1116,153 @@ test('U1 常駐の入口の「文章が使えない」理由は、ファイル�
   const task = await f.taskSend({ termId: '1', generation: 1, cwd: '/w', name: '実装' }, '2', 'missing.txt');
   assert.equal(task.reason, 'message-invalid');
   assert.ok(task.message.includes('本文ファイルが使えません。'));
+});
+
+// ---- 再レビューへの対応（#732） -------------------------------------------------------------
+// A4（2回目）: 停止の反映と、古い確認による再発行
+
+const { createResidentRuntime } = require('../utils/residentAgentRuntime');
+const runtimeAgent = { id: 'one', engine: 'claude', model: '', name: 'one', role: '実装', persona: '', knowledge: [] };
+function runtimeFixture(overrides = {}) {
+  const stored = new Map();
+  const launches = [];
+  const runtime = createResidentRuntime({
+    files: { read: id => stored.has(id) ? { ...stored.get(id) } : null, save: record => stored.set(record.id, { ...record }), remove: id => stored.delete(id) },
+    launch: async request => { launches.push(request); return { termId: request.termId || '1', conversationId: request.conversationId || TOKEN }; },
+    stop: async () => {}, restore: async () => null, screen: async () => null, alive: async () => true, notify: () => {}, ...overrides });
+  return { runtime, launches, stored };
+}
+
+test('A4 入口の認可: 停止の要求（終了待ちの間・停止に失敗した後を含む）・定義の削除・別の持ち主・別のペイン・アプリの終了では許可しない', async () => {
+  let release; const gate = new Promise(resolve => { release = resolve; });
+  let failStop = false;
+  const f = runtimeFixture({ stop: async () => { await gate; if (failStop) throw new Error('stop failed'); } });
+  await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const who = { residentId: 'one', ownerToken: f.launches[0].token, termId: '1' };
+  assert.equal(f.runtime.isPaneAccessAllowed(who), true);
+  assert.equal(f.runtime.isPaneAccessAllowed({ ...who, ownerToken: OTHER }), false);
+  assert.equal(f.runtime.isPaneAccessAllowed({ ...who, termId: '2' }), false);
+  assert.equal(f.runtime.isPaneAccessAllowed({ ...who, residentId: 'two' }), false);
+  failStop = true;
+  const stopping = f.runtime.stop('one');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.runtime.isPaneAccessAllowed(who), false); // 停止を保存した後、終了の完了を待つ間
+  release();
+  await assert.rejects(stopping, /stop failed/);
+  assert.equal(f.runtime.isPaneAccessAllowed(who), false); // 停止に失敗した後も、停止の要求が残る
+  const g = runtimeFixture();
+  await g.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const gWho = { residentId: 'one', ownerToken: g.launches[0].token, termId: '1' };
+  assert.equal(g.runtime.isPaneAccessAllowed(gWho), true);
+  await g.runtime.reconcile({ agents: [], error: '' });
+  assert.equal(g.runtime.isPaneAccessAllowed(gWho), false); // 定義の削除
+  const h = runtimeFixture();
+  await h.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const hWho = { residentId: 'one', ownerToken: h.launches[0].token, termId: '1' };
+  await h.runtime.close();
+  assert.equal(h.runtime.isPaneAccessAllowed(hWho), false); // アプリの終了
+});
+
+test('A4 main.js: 受付時と処理の途中の送信元の照合が、ランタイムの認可（停止の要求を含む）を通る', () => {
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const block = main.slice(main.indexOf('resolveSource: ({ residentId, ownerToken }) => {'), main.indexOf('getStates: () => Object.values(cachedStates || {}),'));
+  assert.ok(block.includes('residentRuntime?.isPaneAccessAllowed({ residentId, ownerToken, termId }) !== true'));
+  assert.ok(block.indexOf('isPaneAccessAllowed') < block.indexOf('return {\n      termId, name: agent.name'));
+});
+
+// 復元のとき書けなかった接続情報の再発行で、生存確認の待ち（プロセス表の取得）の間に状況が変わった場合。
+async function pendingAccessFixture(t, { runtime } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-access-race-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const first = await adapterFixture(t, { directory: dir });
+  await first.adapter.launch({ agent: AGENT, agents: [AGENT], conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {} });
+  const file = first.accessFile(TOKEN);
+  const before = fs.readFileSync(file, 'utf8');
+  first.access.close();
+  const lstart = 'Sun Dec 20 10:00:00 2026';
+  fs.writeFileSync(file.replace(/\.access$/, '.result'), JSON.stringify({ token: TOKEN, pid: 4242, lstart, exited: false }), { mode: 0o600 });
+  const second = await adapterFixture(t, { directory: dir });
+  let failFirst = true; let issued = 0;
+  const realIssue = second.access.issue.bind(second.access);
+  second.access.issue = args => { issued += 1; if (failFirst) { failFirst = false; throw new Error('disk full'); } return realIssue(args); };
+  const hooks = { during: () => {} };
+  const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart }], [4243, { pid: 4243, ppid: 4242, lstart }]]);
+  const adapter = createResidentAdapter({ dataDirectory: dir, files: second.files, paneAccess: second.access, listPtys: () => [...second.panes], getPty: id => second.panes.get(id), getStartupDir: () => dir,
+    createPane: async () => ({ termId: '9' }), shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async () => {}, restart: async () => true,
+    listProcesses: async () => { await hooks.during(adapter); return processes; } });
+  if (runtime) adapter.setRuntime(runtime);
+  second.panes.set('9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN, cwd: dir });
+  await adapter.restore({ id: 'one', termId: '2', ownerToken: OTHER });
+  return { adapter, hooks, file, before, issued: () => issued, panes: second.panes };
+}
+
+test('A4 再発行: 生存確認の待ちの間に所有者が外れた・ペインが入れ替わった・停止された・改訂が進んだときは、古い確認では接続情報を作り直さない', async t => {
+  const record = { termId: '9', token: TOKEN, engine: 'claude' };
+  const owner = await pendingAccessFixture(t);
+  owner.hooks.during = adapter => adapter.handOff(['9']); // 待つ間に所有を手放す
+  await owner.adapter.alive(record);
+  assert.equal(owner.issued(), 1); // 復元の 1 回だけ（再発行していない）
+  assert.equal(fs.readFileSync(owner.file, 'utf8'), owner.before);
+
+  const swapped = await pendingAccessFixture(t);
+  swapped.hooks.during = () => swapped.panes.set('9', { ...swapped.panes.get('9') }); // 同じ番号のペインが作り直された
+  await swapped.adapter.alive(record);
+  assert.equal(swapped.issued(), 1);
+
+  let stopped = false; let revision = 1;
+  const runtime = { rememberConversation: () => true, revisionOf: () => revision, isPaneAccessAllowed: () => !stopped };
+  const stopping = await pendingAccessFixture(t, { runtime });
+  stopping.hooks.during = () => { stopped = true; }; // 待つ間に停止が保存された
+  await stopping.adapter.alive(record);
+  assert.equal(stopping.issued(), 1);
+  assert.equal(fs.readFileSync(stopping.file, 'utf8'), stopping.before);
+
+  stopped = false;
+  const revised = await pendingAccessFixture(t, { runtime });
+  revised.hooks.during = () => { revision += 1; }; // 待つ間に改訂（停止・編集）が進んだ
+  await revised.adapter.alive(record);
+  assert.equal(revised.issued(), 1);
+  revised.hooks.during = () => {};
+  assert.equal(await revised.adapter.alive(record), true); // 状況が安定したあとの確認では、発行し直す
+  assert.equal(revised.issued(), 2);
+  assert.notEqual(fs.readFileSync(revised.file, 'utf8'), revised.before);
+});
+
+test('A4 停止を求められている常駐は、復元のときに接続情報を発行せず、再開して生存を確かめたあとで発行する', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-access-stopped-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const first = await adapterFixture(t, { directory: dir });
+  await first.adapter.launch({ agent: AGENT, agents: [AGENT], conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {} });
+  const file = first.accessFile(TOKEN);
+  const before = fs.readFileSync(file, 'utf8');
+  first.access.close();
+  const second = await adapterFixture(t, { directory: dir });
+  second.panes.set('9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN, cwd: dir });
+  await second.adapter.restore({ id: 'one', termId: '2', ownerToken: OTHER, stopped: true });
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+});
+
+// A12: 変換中の記録の後片付け
+
+test('A12 変換の記録: ペインを外す経路は共通の後片付けで変換中の印と開始の回数を消し、画面が閉じる・読み込み直される・異常終了すると、変換中の印を空にして待っている送信の控えとも食い違わせる', () => {
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  assert.equal((main.match(/forgetPaneComposition\(id\);/g) || []).length, 3);
+  assert.ok(!/provisionalResidentPanes\.release\(id\); imeComposing\.delete\(id\);/.test(main));
+  for (const hook of ["win.webContents.on('did-start-loading', resetCompositionState);", "win.webContents.on('render-process-gone', resetCompositionState);"]) assert.ok(main.includes(hook), hook);
+  assert.ok(main.slice(main.indexOf("win.on('closed', () => {"), main.indexOf("// ⌘ + W")).includes('resetCompositionState();'));
+  // 取り出した関数を、実際に動かして確かめる。
+  const functions = ['function forgetPaneComposition', 'function resetCompositionState'].map(head => { const start = main.indexOf(head); return main.slice(start, main.indexOf('\n}', start) + 2); }).join('\n');
+  const api = new Function('imeStarts', 'imeComposing', `${functions}\nreturn { forgetPaneComposition, resetCompositionState };`);
+  const imeStarts = new Map([['1', 3], ['2', 1]]);
+  const imeComposing = new Set(['1']);
+  const { forgetPaneComposition, resetCompositionState } = api(imeStarts, imeComposing);
+  const mark = imeStarts.get('1');
+  resetCompositionState();
+  assert.equal(imeComposing.size, 0); // 開き直した画面で、そのペインへの送信が断られ続けない
+  assert.notEqual(imeStarts.get('1'), mark); // 待っている送信の控え（開始の回数）とは食い違う
+  assert.equal(imeStarts.get('2'), 1); // 変換中でなかったペインの回数は変えない
+  imeComposing.add('2');
+  forgetPaneComposition('2');
+  assert.equal(imeComposing.has('2'), false);
+  assert.equal(imeStarts.has('2'), false);
 });

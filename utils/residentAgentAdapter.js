@@ -125,8 +125,12 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try { privateDirectory(path.dirname(file)); paneAccess.issue({ residentId: agentId, ownerToken: token, file: accessFileOf(file) }); return true; } catch (error) { console.warn('Resident pane access:', error.message); return false; }
   };
   // 復元のとき書けなかった入口の資格情報を、同じ CLI・同じ持ち主と確かめられたあとで発行し直す。成功したら未発行の記録を消す。失敗は次の確認でやり直す。
-  const reissuePendingAccess = owner => {
+  // 長い待ち（プロセス表の取得）の前に控えた所有者・ペイン・ランタイムの改訂が、待ったあとも同じで、停止などの要求が無いときだけ発行する。
+  const reissuePendingAccess = (owner, termId, before) => {
     if (owner.accessPending !== true) return;
+    if (owners.get(termId) !== owner || !getPty(termId) || getPty(termId) !== before.pty) return;
+    if (runtime?.revisionOf?.(owner.id) !== before.revision) return;
+    if (runtime?.isPaneAccessAllowed?.({ residentId: owner.id, ownerToken: owner.token, termId }) === false) return;
     if (issueAccess(owner.id, owner.token, owner.file)) delete owner.accessPending;
   };
   // 起動票とその付属ファイル（結果・ログ・入口の資格情報）を消し、資格情報を失効させる。
@@ -160,7 +164,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     owners.set(record.termId, { token: record.ownerToken, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile) });
     // アプリを起動し直しても、動き続ける CLI の入口が使えるまま。ポートと資格情報は変わるため、CLI の引数にあるアクセスファイルを新しい値で書き直す（CLI 側は呼び出しのたびに読み直す）。
     // 書けなかったときは、未発行として記録する。生存監視（alive）が、同じ CLI・同じ持ち主を確かめたうえで、成功するまで発行をやり直す（CLI は起動し直さない）。
-    if (config.paneAccess && !issueAccess(record.id, record.ownerToken, file)) owners.get(record.termId).accessPending = true;
+    // 停止を求められている常駐へは発行しない（再開して生存を確かめられたときに発行する）。
+    if (config.paneAccess && (record.stopped === true || !issueAccess(record.id, record.ownerToken, file))) owners.get(record.termId).accessPending = true;
     try {
       const result = readPrivateJson(file + '.result');
       if (result.token === record.ownerToken && !result.exited) await restoreLifecycle(record.termId, result.pid);
@@ -338,6 +343,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const owner = owners.get(record.termId);
     if (!owner || owner.token !== record.token) return null;
     if (!getPty(record.termId)) return { exited: true, paneLost: true, reason: 'cli-exited' };
+    const before = { pty: getPty(record.termId), revision: runtime?.revisionOf?.(owner.id) };
     try {
       const result = readPrivateJson(owner.file + '.result');
       if (result.token !== owner.token) throw new Error('Resident launch ownership mismatch');
@@ -359,7 +365,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (!isSameProcessStart(process.lstart, result.lstart)) return false;
       // ランナーは CLI を起動する前から結果ファイルを書くため、ランナーが動いているだけでは CLI の生存とは言えない。
       // CLI（ランナーの子プロセス）が実在するときだけ true を返し、まだ見えないあいだは不明として扱う。
-      for (const candidate of processes.values()) if (candidate.ppid === result.pid) { reissuePendingAccess(owner); return true; }
+      for (const candidate of processes.values()) if (candidate.ppid === result.pid) { reissuePendingAccess(owner, record.termId, before); return true; }
       return null;
     } catch (error) {
       if (error.code === 'ENOENT') {

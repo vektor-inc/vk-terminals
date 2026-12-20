@@ -565,6 +565,17 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   return {
     reconcile,
+    /**
+     * ほかのペインの入口（#732）の資格情報を、いま有効にしてよいか。受付時と、処理の途中（本文の受信後・本文の直前・Enter の直前）で共用する。
+     * 現在の定義・所有トークン・ペイン・停止の要求（停止の保存から終了の完了・失敗まで）・アプリの終了を、本体の記録で確かめる。
+     */
+    isPaneAccessAllowed({ residentId, ownerToken, termId }) {
+      const entry = entries.get(residentId);
+      return !!entry && !closed && validDefinitions && entry.desired && !entry.record.stopped
+        && !!entry.token && entry.token === ownerToken && !!entry.record.termId && String(entry.record.termId) === String(termId);
+    },
+    /** 常駐の改訂番号（停止・編集などで増える）。長い待ちの前後で、同じ状態のままかを確かめるために使う。 */
+    revisionOf: id => entries.get(id)?.revision,
     stop: id => setStopped(id, true),
     resume: id => setStopped(id, false),
     states: () => [...entries.values()].filter(entry => entry.desired).map(view),

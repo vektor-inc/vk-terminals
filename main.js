@@ -862,6 +862,8 @@ const residentPaneAccess = require('./utils/residentPaneAccess').createResidentP
   resolveSource: ({ residentId, ownerToken }) => {
     const termId = residentAdapter?.paneOf({ residentId, ownerToken });
     if (!termId) return null;
+    // 停止の要求・アプリの終了・持ち主の切り替えも、ランタイムの記録で確かめる（受付時と処理の途中で同じ判定を使う）。
+    if (residentRuntime?.isPaneAccessAllowed({ residentId, ownerToken, termId }) !== true) return null;
     const definitions = residentAgents.read();
     const agent = definitions.error ? null : definitions.agents.find(item => item.id === residentId);
     if (!agent) return null;
@@ -2004,6 +2006,7 @@ function createWindow() {
     if (internalBrowser === createdBrowser) internalBrowser = null;
     if (win !== createdWindow) return;
     win = null;
+    resetCompositionState();
     reportedPaneSizes.clear();
     // 作業ペインは止めずに残す。次に作るウィンドウの画面は、起動時の復元の代わりに生きているペインへつなぎ直す。
     reattachLivePanes = true;
@@ -2036,6 +2039,9 @@ function createWindow() {
   win.webContents.on('will-navigate', (event) => { event.preventDefault(); });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
+  // 画面の読み込み直し・描画プロセスの異常終了でも、変換の終了の通知は届かない。
+  win.webContents.on('did-start-loading', resetCompositionState);
+  win.webContents.on('render-process-gone', resetCompositionState);
   win.webContents.on('did-finish-load', () => {
     pushMenuUpdate();
     pushWidgetUpdate();
@@ -2838,7 +2844,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
   ptyProcess.onExit(() => {
     stopPromptWatcher();
     outputReplay.delete(id);
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); imeComposing.delete(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id); reportedPaneSizes.delete(id);
@@ -3115,7 +3121,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     if (!pane.isTmuxPane || !pane.pendingReplay || (Array.isArray(ids) && !abandonedIds.has(id))) continue;
     pane.replay = null;
     pane.pendingReplay = null;
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); imeComposing.delete(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id);
@@ -3752,7 +3758,7 @@ function killPane(id) {
   if (p) {
     ptys.delete(id);
     provisionalResidentPanes.release(id);
-    imeComposing.delete(id);
+    forgetPaneComposition(id);
     agentGenerations.delete(id);
     conditionalTerminalInput.delete(id);
     silentWriteRefresher.delete(id);
@@ -3934,6 +3940,14 @@ function createResidentHandoffDeps() {
 // 常駐エージェントの引き継ぎ（#731）が見る、端末の変換（IME）の状態。画面から専用の通知で受け取る。
 const imeStarts = new Map();
 const imeComposing = new Set();
+// ペインを外すとき、そのペインの変換の記録（変換中の印と開始の回数）を消す。
+function forgetPaneComposition(id) { imeComposing.delete(id); imeStarts.delete(id); }
+// 画面（ウィンドウ・描画プロセス）が閉じる・読み込み直される・異常終了すると、変換の終了の通知は届かない。変換中の印を空にし、
+// 待っている送信が控えた開始の回数とも食い違うようにして、古い画面の変換の状態で送信が通ったり、断られ続けたりしないようにする。
+function resetCompositionState() {
+  for (const id of imeComposing) imeStarts.set(id, (imeStarts.get(id) || 0) + 1);
+  imeComposing.clear();
+}
 function startResidents() {
   if (process.platform === 'win32' || SETUP_SHELL || residentRuntime) return;
   if (globalPlainMode) { reconcileResidents({ cleanup: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。

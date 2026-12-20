@@ -10,8 +10,9 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { atomicWrite, privateDirectory } = require('./residentAgentFiles');
+const { atomicWrite } = require('./residentAgentFiles');
 const { paneActivity, REASONS } = require('./paneSend');
+const { resolveTrustedPath, isTrustedDirectory, isTrustedAncestor, hasTrustedAncestors } = require('./trustedPath');
 
 const ID = /^[1-9][0-9]{0,8}$/;
 const MAX_BODY_BYTES = 32 * 1024;
@@ -94,25 +95,60 @@ function processAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
 }
 
+// 本人所有・0700 で、リンクでない実体のディレクトリか。
+function isPrivateOwnedDirectory(directory) {
+  const stat = fs.lstatSync(directory);
+  return stat.isDirectory() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0 && (process.getuid === undefined || stat.uid === process.getuid());
+}
+
+/** 置き場の候補を、そのつど作って確かめる。確かめた実体のフォルダ（と、起動ごとに作ったか）を返す。使えなければ null。 */
+function preparePlace(candidate) {
+  try {
+    if (candidate.persistent) {
+      fs.mkdirSync(candidate.directory, { recursive: true, mode: 0o700 });
+      const resolved = resolveTrustedPath(candidate.directory);
+      if (!resolved || !isTrustedDirectory(resolved) || !hasTrustedAncestors(resolved)) return null;
+      fs.chmodSync(resolved, 0o700);
+      return isPrivateOwnedDirectory(resolved) ? { directory: resolved, owned: false } : null;
+    }
+    // 共有の一時領域: 確かめた親の下に、起動ごとの領域を作る（固定名のフォルダは使わない）。
+    const parent = resolveTrustedPath(candidate.directory);
+    if (!parent || !isTrustedAncestor(parent) || !hasTrustedAncestors(parent)) return null;
+    const made = fs.mkdtempSync(path.join(parent, 'vkt-'));
+    if (!isPrivateOwnedDirectory(made)) { fs.rmSync(made, { recursive: true, force: true }); return null; }
+    return { directory: made, owned: true };
+  } catch (_) { return null; }
+}
+
 /**
- * 待受のソケットのパスを決め、置き場のディレクトリを用意する（本人所有・0700）。
- * パスが長すぎるとき（macOS は約 104 バイトが上限）は、一時フォルダの下の短い専用ディレクトリを使う。
- * 前回の異常終了で残った、終了済みのプロセスのソケットは消す。ほかの起動中のアプリのソケットには触れない。
- * @param {string} directory 置き場の候補
- * @returns {string} ソケットのパス
+ * 待受のソケットのパスを決め、置き場のディレクトリを用意する。
+ * 置き場の候補は、通常の置き場・OS の一時フォルダ・短い一時領域の順。候補ごとに、置き場までの各フォルダの所有者と書き込み権限（trustedPath）を確かめ、
+ * 完成したソケットのパス（macOS は約 104 バイトが上限）が上限を超える候補は使わず、次の安全な候補へ進む。
+ * 一時領域は、確かめた親の下に起動ごとに作った本人専用の領域で、終了時に片付ける。
+ * 通常の置き場では、前回の異常終了で残った、終了済みのプロセスのソケット（通常ファイルは対象外）を消す。ほかの起動中のアプリのソケットには触れない。
+ * @param {string} directory 通常の置き場
+ * @param {{temporaryParents?: string[]}} [options] 一時領域の親の候補（既定は OS の一時フォルダと /tmp）
+ * @returns {{path: string, cleanup: () => void}} ソケットのパスと、終了時の後片付け
  */
-function prepareSocket(directory) {
+function prepareSocket(directory, { temporaryParents = [os.tmpdir(), '/tmp'] } = {}) {
   const name = `${process.pid}-${crypto.randomBytes(6).toString('hex')}.sock`;
-  let target = path.join(directory, name);
-  if (Buffer.byteLength(target) > SOCKET_PATH_LIMIT) target = path.join(os.tmpdir(), `vkt-${process.getuid()}`, name);
-  if (Buffer.byteLength(target) > SOCKET_PATH_LIMIT) throw new Error('socket path too long');
-  const folder = path.dirname(target);
-  privateDirectory(folder);
-  for (const entry of fs.readdirSync(folder)) {
-    const match = SOCKET_NAME.exec(entry);
-    if (match && Number(match[1]) !== process.pid && !processAlive(Number(match[1]))) fs.rmSync(path.join(folder, entry), { force: true });
+  const candidates = [{ directory, persistent: true }, ...temporaryParents.map(parent => ({ directory: parent, persistent: false }))];
+  for (const candidate of candidates) {
+    if (typeof candidate.directory !== 'string' || !path.isAbsolute(candidate.directory)) continue;
+    const place = preparePlace(candidate);
+    if (!place) continue;
+    const target = path.join(place.directory, name);
+    if (Buffer.byteLength(target) > SOCKET_PATH_LIMIT) { if (place.owned) fs.rmSync(place.directory, { recursive: true, force: true }); continue; }
+    if (!place.owned) {
+      for (const entry of fs.readdirSync(place.directory)) {
+        const match = SOCKET_NAME.exec(entry);
+        const file = path.join(place.directory, entry);
+        if (match && Number(match[1]) !== process.pid && !processAlive(Number(match[1])) && fs.lstatSync(file).isSocket()) fs.rmSync(file, { force: true });
+      }
+    }
+    return { path: target, cleanup() { fs.rmSync(target, { force: true }); if (place.owned) try { fs.rmdirSync(place.directory); } catch (_) { /* 空でなければ残す */ } } };
   }
-  return target;
+  throw new Error('no trusted socket location');
 }
 
 /**
@@ -125,7 +161,7 @@ function prepareSocket(directory) {
  * @param {Function} deps.send paneSend の send.fromResident（本文の検査・空欄の確認・到達確認はそこで行う）
  * @param {string} deps.socketDirectory 待受のソケットを置くディレクトリ（作成して 0700・本人所有を確かめる。パスが長すぎるときは一時フォルダの下の専用ディレクトリへ置く）
  */
-function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident, send, socketDirectory, writeFile = atomicWrite, platform = process.platform }) {
+function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident, send, socketDirectory, temporaryParents, writeFile = atomicWrite, platform = process.platform }) {
   const capabilities = new Map();
   const server = http.createServer((req, res) => {
     const finish = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
@@ -177,11 +213,12 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
   server.requestTimeout = 60000;
   server.on('error', () => {});
   let socketPath = null;
+  let socket = null;
   let settleReady;
   const ready = new Promise(resolve => { settleReady = resolve; server.once('listening', resolve); server.once('error', resolve); });
   // Windows では常駐エージェントを使えない。待受を作らず、発行も常に失敗させる（入口なしで動く）。
   if (platform !== 'win32') {
-    try { socketPath = prepareSocket(socketDirectory); server.listen(socketPath); } catch (error) { socketPath = null; settleReady(); console.warn('Resident pane access:', error.message); }
+    try { socket = prepareSocket(socketDirectory, temporaryParents ? { temporaryParents } : undefined); socketPath = socket.path; server.listen(socketPath); } catch (error) { socketPath = null; socket = null; settleReady(); console.warn('Resident pane access:', error.message); }
   } else settleReady();
   server.unref();
   return {
@@ -199,7 +236,7 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
       capabilities.set(credential, Object.freeze({ residentId, ownerToken }));
     },
     revoke(ownerToken) { for (const [key, previous] of capabilities) if (previous.ownerToken === ownerToken) capabilities.delete(key); },
-    close() { capabilities.clear(); server.close(); },
+    close() { capabilities.clear(); server.close(); try { socket?.cleanup(); } catch (_) { /* 後片付けに失敗しても終了は止めない */ } },
   };
 }
 

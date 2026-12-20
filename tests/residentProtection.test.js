@@ -404,9 +404,9 @@ test('端末の入力とペイン画面の応答: 送信元の確認を隣の処
   const handlers = new Map();
   const writes = [];
   const finished = [];
-  const requests = new Map([['req', { sender: 'main-sender', finish: state => finished.push(state) }]]);
+  const requests = new Map([['req', { sender: 'main-sender', generation: 0, finish: state => finished.push(state) }], ['old', { sender: 'main-sender', generation: -1, finish: state => finished.push(state) }]]);
   const context = { ipcMain: { on: (name, callback) => handlers.set(name, callback) }, isInternalBrowserSender: event => event.trusted === true,
-    ptys: new Map([['7', { write: data => writes.push(data) }]]), paneScreenRequests: requests, residentRuntime: null,
+    ptys: new Map([['7', { write: data => writes.push(data) }]]), paneScreenRequests: requests, renderGeneration: 0, residentRuntime: null,
     disarmTrustAutomationForUserInput() {}, userInputRevisions: { note() {} }, launchInputQuiet: { shouldDrop: () => false },
     silentWriteRefresher: { noteWrite() {} }, isTerminalQueryReplyOnly: () => false, isTerminalFocusNotificationOnly: () => false };
   const response = source.indexOf("ipcMain.on('terminal:pane-screen-response'");
@@ -417,6 +417,8 @@ test('端末の入力とペイン画面の応答: 送信元の確認を隣の処
   assert.doesNotThrow(() => screen({ trusted: false, sender: 'main-sender' }, 'req', { ok: 1 }));
   assert.equal(finished.length, 0);
   screen({ trusted: true, sender: 'other' }, 'req', { ok: 1 }); // 問い合わせた送信元でなければ、これまでどおり受け付けない
+  assert.equal(finished.length, 0);
+  screen({ trusted: true, sender: 'main-sender' }, 'old', { ok: 1 }); // 消えた文書への要求の応答は、受け付けない
   assert.equal(finished.length, 0);
   screen({ trusted: true, sender: 'main-sender' }, 'req', { ok: 1 });
   assert.deepEqual(finished, [{ ok: 1 }]);

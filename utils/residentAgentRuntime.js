@@ -9,14 +9,13 @@ const { createHandoffSteps, HANDOFF_KEYS, DELIVERY_REASONS } = require('./reside
 // 起動直後の一時的な成功だけでは失敗回数を戻さず、1 分の継続稼働を復旧の目安にする。
 const STABLE_RUNNING_MS = 60_000;
 const MAX_FAILURES = 3;
-const ACCESS_RESTART_INTERVAL_MS = 10 * 60 * 1000;
 const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent)).digest('hex');
 
 /**
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, accessRestartNeeded = () => false }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -75,13 +74,16 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   // 入口（#732）が受け付けた要求を、あとの照合で見分けるための認可の改訂番号（accessEpoch）。「いま許可されているか」ではなく、
   // 「受け付けた時から一度も無効になっていないか」を照合できるよう、許可が途切れうる操作のたびに進める。進める操作:
-  // 持ち主のトークンの変更（trackAccess の setter）・定義の変更や削除（setDesired）・停止と再開の保存（setStopped）・アプリの終了（close）。
+  // 持ち主のトークンの変更・起動し直しの要求が立つこと（trackAccess の setter）・定義の変更や削除（setDesired）・停止と再開の保存（setStopped）・定義の読み取り失敗（noteDefinitionsUnreadable）・アプリの終了（close）。
   // 状態が変わっていない保存・再確認では進めない（正当な送信が途中で unconfirmed にならない）。
   function trackAccess(entry) {
     let token = entry.token;
     entry.accessEpoch = 0;
     entry.accessHold = false; // 停止を求められてから、同じ CLI の生存を確かめて接続情報を更新するまで、新しい要求も受け付けない印。
     Object.defineProperty(entry, 'token', { enumerable: true, get: () => token, set: value => { if (value !== token) { token = value; entry.accessEpoch += 1; } } });
+    // CLI の終了が分かった（起動し直しの要求が立った）起動は、以後の要求を受け付けない。
+    let needsRestart = !!entry.needsRestart;
+    Object.defineProperty(entry, 'needsRestart', { enumerable: true, get: () => needsRestart, set: value => { if (value && !needsRestart) entry.accessEpoch += 1; needsRestart = !!value; } });
     return entry;
   }
   function current(entry, revision) {
@@ -385,18 +387,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       }
       showErrorPane(entry); return;
     }
-    // 定義の違い、または入口の設定が無いまま起動した CLI（その後に入口が使えるようになった）は、入力枠が空いているときに、会話を保ったまま起動し直す。
-    // 入口のための起動し直しは、一定の間隔を空ける（回復しない環境で、繰り返し起動し直さない）。
-    const definitionStale = !!entry.record.termId && entry.record.definitionHash !== definitionHash(entry.desired);
-    const accessRestart = !definitionStale && !!entry.record.termId && (entry.accessRestartAt === undefined || now() - entry.accessRestartAt >= ACCESS_RESTART_INTERVAL_MS)
-      && accessRestartNeeded({ ...entry.record, token: entry.token }) === true;
-    if (definitionStale || accessRestart) {
+    if (entry.record.termId && entry.record.definitionHash !== definitionHash(entry.desired)) {
       const revision = entry.revision;
       const snapshot = await screen(entry.record.termId);
       // 既存の入力枠・状態判定を再利用し、書きかけや不明時には触れない。
       if (!current(entry, revision) || targetReason(snapshot, now()) !== null
         || !isScreenCurrent(entry.record.termId, snapshot)) return;
-      if (accessRestart) entry.accessRestartAt = now();
       await start(entry, true, () => isScreenCurrent(entry.record.termId, snapshot));
       return;
     }
@@ -422,10 +418,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   function reconcile(state, { retryId } = {}) {
     // 壊れた定義は「0 件」と区別し、既存ペインや記録を削除しない。
     validDefinitions = !state.error;
-    if (!validDefinitions) {
-      for (const entry of entries.values()) entry.accessEpoch += 1; // 定義が読めなくなったことを検知したら、受け付け済みの要求は戻っても通さない。
-      return enqueue(() => {});
-    }
+    if (!validDefinitions) { noteDefinitionsUnreadable(); return enqueue(() => {}); }
     const normalized = state.agents.map(normalize);
     if (normalized.some(agent => !agent) || new Set(normalized.map(agent => agent.id)).size !== normalized.length) {
       validDefinitions = false;
@@ -535,17 +528,21 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     return toConfirm;
   }
+  // 定義を読む入口のどれかが、読み取りの失敗を検知したとき。受け付け済みの要求は、読めるように戻っても通さない。
+  function noteDefinitionsUnreadable() { for (const entry of entries.values()) entry.accessEpoch += 1; }
   // 入口の資格情報がいま有効か。許可なら認可の改訂番号を、そうでなければ null を返す。受付時に番号を控え、あとの照合で一致を条件にする。
   // 許可の条件: 最新の定義（latestDefinition。読めない・無いときは不許可）のハッシュが、起動した CLI の定義のハッシュと同じ・停止の要求が無い・
-  // 停止後の再開で同じ CLI の生存確認と接続情報の更新が済んでいる（ignoreHold で、その更新の判断だけ除く）・取りやめた引き継ぎの候補でない・所有トークンとペインが一致・アプリが終了していない。
+  // CLI の終了が分かっていない（起動し直しの要求が無い）・停止後の再開で同じ CLI の生存確認と接続情報の更新が済んでいる（ignoreHold で、その更新の判断だけ除く）・取りやめた引き継ぎの候補でない・所有トークンとペインが一致・アプリが終了していない。
   // この資格情報の持ち主の起動について、許可しない状態を見つけたときは、番号を進める（その後に状態が戻っても、受け付け済みの要求は通さない）。
-  function paneAccessEpoch({ residentId, ownerToken, termId }, { ignoreHold = false } = {}) {
+  // options.definition: 呼び出し側が 1 回の読み取りで得た最新の定義（読めないときは undefined、無いときは null）。キーごと渡さなければ latestDefinition で読む。
+  function paneAccessEpoch({ residentId, ownerToken, termId }, options = {}) {
+    const { ignoreHold = false } = options;
     const entry = entries.get(residentId);
     if (!entry) return null;
     const lineage = !!entry.token && entry.token === ownerToken && !!entry.record.termId && String(entry.record.termId) === String(termId);
-    let latest;
-    try { latest = latestDefinition ? latestDefinition(residentId) : entry.desired; } catch (_) { latest = undefined; }
-    const allowed = lineage && !closed && validDefinitions && !!entry.desired && !entry.record.stopped && (ignoreHold || !entry.accessHold)
+    let latest = options.definition;
+    if (!('definition' in options)) { try { latest = latestDefinition ? latestDefinition(residentId) : entry.desired; } catch (_) { latest = undefined; } }
+    const allowed = lineage && !closed && validDefinitions && !!entry.desired && !entry.record.stopped && !entry.needsRestart && (ignoreHold || !entry.accessHold)
       && !!latest && entry.record.definitionHash === definitionHash(latest) && steps?.isDiscarded(entry, entry.token) !== true;
     if (allowed) return entry.accessEpoch;
     if (lineage) entry.accessEpoch += 1;
@@ -617,6 +614,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
      * 停止後の再開で同じ CLI の生存を確かめ終えている・所有トークンとペインが一致・アプリが終了していない。
      */
     paneAccessEpoch,
+    /** 定義を読む入口のどれかが、読み取りの失敗を検知した。 */
+    noteDefinitionsUnreadable,
     /** 停止後に同じ CLI のまま再開して、生存確認と接続情報の更新が済むのを待っているか（アダプターが、更新するかの判断に使う）。 */
     isAccessHeld: (id, token) => { const entry = entries.get(id); return !!entry && entry.accessHold === true && entry.token === token; },
     /** 接続情報の更新が済んだ。以後の新しい要求だけを受け付ける。 */

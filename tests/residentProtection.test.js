@@ -407,7 +407,7 @@ test('端末の入力とペイン画面の応答: 送信元の確認を隣の処
   const frame = { processId: 1, routingId: 2 };
   const requests = new Map([['req', { sender: 'main-sender', frame, generation: 0, finish: state => finished.push(state) }], ['old', { sender: 'main-sender', frame, generation: -1, finish: state => finished.push(state) }]]);
   const context = { ipcMain: { on: (name, callback) => handlers.set(name, callback) }, isInternalBrowserSender: event => event.trusted === true,
-    ptys: new Map([['7', { write: data => writes.push(data) }]]), paneScreenRequests: requests, renderGeneration: 0, sameFrame: (a, b) => !!a && !!b && a.processId === b.processId && a.routingId === b.routingId, residentRuntime: null,
+    ptys: new Map([['7', { write: data => writes.push(data) }]]), paneScreenRequests: requests, getRenderGeneration: () => 0, sameFrame: (a, b) => !!a && !!b && a.processId === b.processId && a.routingId === b.routingId, residentRuntime: null,
     disarmTrustAutomationForUserInput() {}, userInputRevisions: { note() {} }, launchInputQuiet: { shouldDrop: () => false },
     silentWriteRefresher: { noteWrite() {} }, isTerminalQueryReplyOnly: () => false, isTerminalFocusNotificationOnly: () => false };
   const response = source.indexOf("ipcMain.on('terminal:pane-screen-response'");

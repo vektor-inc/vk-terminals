@@ -239,7 +239,7 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
       if (tooLarge) return;
       try {
         // 本文を受け取り終えた時点で、もう一度、資格情報・定義・持ち主を確かめる（受信の間に失効していれば、何も処理しない）。
-        if (!source.isCurrent()) { finish(403, { ok: false, result: 'not-sent', reason: 'source-expired', message: REASONS['source-expired'] }); return; }
+        if (!source.isCurrent()) { finish(403, { ok: false, result: 'not-sent', reason: 'source-expired', message: REASONS['source-expired'], accepted: true }); return; } // accepted: 受付のあとの失効（呼び出し側は自動で再試行しない）
         let value;
         try { value = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch (_) { finish(400, { ok: false, reason: 'message-invalid', message: '入力の形が正しくありません。' }); return; }
         const keys = value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).sort() : null;

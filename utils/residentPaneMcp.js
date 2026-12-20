@@ -119,7 +119,8 @@ async function callTool(accessFile, tool, args, { request = post, read = readAcc
       if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 300));
       continue;
     }
-    const refused = response.status === 403 && attempt === 0;
+    // 受付のあとに失効した 403（accepted）は、やり直さずそのまま返す。受付の前の 403 だけ、読み直して 1 回やり直す。
+    const refused = response.status === 403 && attempt === 0 && response.value?.accepted !== true;
     if (refused) { await new Promise(resolve => setTimeout(resolve, 300)); continue; }
     return { isError: response.status >= 500 || response.status === 403, text: formatResult(response.value) };
   }

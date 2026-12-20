@@ -641,7 +641,7 @@ test('起動時の指示文に、入口の使い方・画面は情報で指示�
 
 // ---- アダプター（資格情報の発行・復元・失効） ------------------------------------------------------
 
-async function adapterFixture(t, { directory, listProcesses, wrapAccess } = {}) {
+async function adapterFixture(t, { directory, listProcesses, listProcessesNow, wrapAccess } = {}) {
   const dir = directory || fs.mkdtempSync(path.join(os.tmpdir(), 'resident-access-adapter-'));
   if (!directory) t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const files = createResidentFiles(dir);
@@ -653,7 +653,7 @@ async function adapterFixture(t, { directory, listProcesses, wrapAccess } = {}) 
     getStates: () => [{ termId: '2', engine: 'claude', displayTitle: '作業', status: 'idle' }], isOpen: id => panes.has(id) || id === '2', isResident: () => false, send: async () => ({ result: 'delivered' }), socketDirectory: socketDirectory(t) });
   t.after(() => access.close());
   await access.ready;
-  adapter = createResidentAdapter({ dataDirectory: dir, files, paneAccess: wrapAccess ? wrapAccess(access) : access, listProcesses, listPtys: () => [...panes], getPty: id => panes.get(id), getStartupDir: () => dir,
+  adapter = createResidentAdapter({ dataDirectory: dir, files, paneAccess: wrapAccess ? wrapAccess(access) : access, listProcesses, listProcessesNow, listPtys: () => [...panes], getPty: id => panes.get(id), getStartupDir: () => dir,
     createPane: async () => { panes.set('9', { isTmuxPane: false, cwd: dir }); return { termId: '9' }; },
     shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {},
     stopPane: async id => { stopped.push(id); panes.delete(id); },
@@ -676,6 +676,67 @@ test('起動: 起動票に入口の設定が入り、アクセスファイルが
   assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), '9');
   assert.equal(f.adapter.paneOf({ residentId: 'two', ownerToken: TOKEN }), null);
   assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: OTHER }), null);
+});
+
+// 預かった入力を戻す直前の確認。結果ファイルが読めない・古い・終了済み・別の CLI のときは、ペインと持ち主が残っていても生きているとは見なさない。
+function cliFixture() {
+  const state = { processes: new Map() };
+  const setCli = (runner, lstart = 'Mon Dec 21 01:00:00 2026') => {
+    state.processes = new Map([[runner, { pid: runner, ppid: 1, lstart }], [runner + 1, { pid: runner + 1, ppid: runner, lstart }]]);
+  };
+  return { state, setCli, listProcessesNow: () => { if (state.fail) throw new Error('ps'); return state.processes; } };
+}
+async function launched(t, cli) {
+  const f = await adapterFixture(t, { listProcessesNow: cli.listProcessesNow });
+  await f.adapter.launch({ agent: AGENT, agents: [AGENT], conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {} });
+  const resultFile = path.join(f.dir, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch.result`);
+  const write = (patch = {}) => fs.writeFileSync(resultFile, JSON.stringify({ token: TOKEN, pid: 500, lstart: 'Mon Dec 21 01:00:00 2026', exited: false, ...patch }), { mode: 0o600 });
+  return { f, resultFile, write, who: { residentId: 'one', ownerToken: TOKEN } };
+}
+
+test('入力の戻し先の確認: 同じ CLI が生きていてペインを持っているときだけ、ペイン番号を返す', async t => {
+  const cli = cliFixture();
+  const { f, write, who } = await launched(t, cli);
+  cli.setCli(500);
+  write();
+  const identity = f.adapter.identifyCli(who);
+  assert.deepEqual(identity, { pid: 500, lstart: 'Mon Dec 21 01:00:00 2026' });
+  assert.equal(f.adapter.confirmCli({ ...who, identity }), '9');
+});
+
+for (const [label, arrange] of Object.entries({
+  '結果ファイルが読めない（壊れている）': ({ resultFile }) => fs.writeFileSync(resultFile, '{', { mode: 0o600 }),
+  '結果ファイルが無い': ({ resultFile }) => fs.rmSync(resultFile),
+  'CLI の終了が記録された': ({ write }) => write({ exited: true }),
+  '結果ファイルが別の CLI（PID が違う）のもの': ({ write, cli }) => { cli.setCli(700); write({ pid: 700 }); },
+  '結果ファイルが古い起動（持ち主のトークンが違う）のもの': ({ write }) => write({ token: OTHER }),
+  '結果ファイルが別の CLI（PID が違う）のものに替わり、元のプロセスも残っている': ({ write, cli }) => { cli.state.processes = new Map([...cli.state.processes, [700, { pid: 700, ppid: 1, lstart: 'Mon Dec 21 01:00:00 2026' }], [701, { pid: 701, ppid: 700, lstart: 'Mon Dec 21 01:00:00 2026' }]]); write({ pid: 700 }); },
+  'ランナーのプロセスが無い': ({ cli }) => { cli.state.processes = new Map(); },
+  'ランナーはいるが CLI（子プロセス）がいない': ({ cli }) => { cli.state.processes = new Map([[500, { pid: 500, ppid: 1, lstart: 'Mon Dec 21 01:00:00 2026' }]]); },
+  '同じ PID に別のプロセスが入った（起動時刻が違う）': ({ cli }) => cli.setCli(500, 'Mon Dec 21 09:00:00 2026'),
+  'プロセスの一覧を取れない': ({ cli }) => { cli.state.fail = true; },
+})) {
+  test(`入力の戻し先の確認: ${label}ときは、ペインと持ち主が残っていても生きているとは見なさない`, async t => {
+    const cli = cliFixture();
+    const { f, write, who, resultFile } = await launched(t, cli);
+    cli.setCli(500);
+    write();
+    const identity = f.adapter.identifyCli(who);
+    arrange({ cli, write, resultFile });
+    assert.equal(f.adapter.confirmCli({ ...who, identity }), null);
+  });
+}
+
+test('入力の戻し先の確認: 預かり始めるときに CLI を識別できなければ（結果ファイルが読めない・終了済み）、戻す確認は通らない', async t => {
+  const cli = cliFixture();
+  const { f, write, who, resultFile } = await launched(t, cli);
+  cli.setCli(500);
+  fs.rmSync(resultFile, { force: true });
+  assert.equal(f.adapter.identifyCli(who), null);
+  write({ exited: true });
+  assert.equal(f.adapter.identifyCli(who), null);
+  write();
+  assert.equal(f.adapter.confirmCli({ ...who, identity: null }), null);
 });
 
 test('停止: 資格情報とアクセスファイルが消え、入口は使えなくなる', async t => {

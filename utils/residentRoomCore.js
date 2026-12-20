@@ -254,11 +254,17 @@ function createRoomCore(dataDirectory) {
       } catch (error) { fs.rmSync(temporaryThread, { force: true }); throw error; }
       return { summary, file, sidecarFile, temporaryThread, temporarySidecar };
     },
-    /** 準備した内容を公開する（名前の付け替えだけ。待たない）。本文の公開に失敗したら例外（呼び出し側が discard する）。要約の公開に失敗しても、本文は有効（次の読み込みで作り直す）。 */
+    /**
+     * 準備した内容を公開する（名前の付け替えだけ。待たない）。確定点は、本文の名前の付け替えの成功ただ 1 か所。
+     * それより前の失敗は例外（保存できなかった。呼び出し側が discard する）。それより後の失敗（要約の名前の付け替え・一時ファイルの片付け）は、記録だけ残して、保存できたものとして要約を返す。
+     */
     publish(prepared) {
       fs.renameSync(prepared.temporaryThread, prepared.file);
       if (prepared.temporarySidecar) {
-        try { fs.renameSync(prepared.temporarySidecar, prepared.sidecarFile); } catch (error) { console.warn('Resident room index save:', error.message); fs.rmSync(prepared.temporarySidecar, { force: true }); }
+        try { fs.renameSync(prepared.temporarySidecar, prepared.sidecarFile); } catch (error) {
+          console.warn('Resident room index save:', error.message);
+          try { fs.rmSync(prepared.temporarySidecar, { force: true }); } catch (_) { /* 残っても、一覧の対象にならない */ }
+        }
       }
       return prepared.summary;
     },

@@ -1860,8 +1860,8 @@ test('deliverRoom: 預かった打鍵は、預かった時のペインと CLI �
 
 // 預かった打鍵の戻し先の照合（要点の依頼と相談ルームの配達が、同じ処理を使う）。本体と同じ控えと照合を、テストから動かせる世界に差し込む。
 function forwardWorld() {
-  const state = { owner: 'T', pty: { id: 'a' }, generation: 1, wrote: [] };
-  const targets = createForwardTargets({ paneOf: who => (who.residentId === 'one' && who.ownerToken === state.owner ? '1' : null), getPty: () => state.pty, getGeneration: () => state.generation });
+  const state = { owner: 'T', pty: { id: 'a' }, generation: 1, wrote: [], cliAlive: true, cliPid: 10 };
+  const targets = createForwardTargets({ identifyCli: () => ({ pid: state.cliPid, lstart: 'x' }), confirmCli: ({ residentId, ownerToken, identity }) => (residentId === 'one' && ownerToken === state.owner && state.cliAlive && identity.pid === state.cliPid ? '1' : null), getPty: () => state.pty, getGeneration: () => state.generation });
   const deps = {
     captureForwardTarget: ({ record }) => targets.capture({ residentId: record.id, token: 'T', termId: record.termId }),
     forwardInput: ({ chunks, target }) => { if (!targets.verify(target)) return false; state.wrote.push(chunks); return true; },
@@ -1872,6 +1872,8 @@ const changes = {
   'CLI が終了して持ち主の記録が無くなった': state => { state.owner = null; },
   '端末が作り直された': state => { state.pty = { id: 'b' }; },
   'CLI の世代が変わった': state => { state.generation = 2; },
+  'CLI が終了していて、持ち主とペインだけが残っている（結果ファイルが読めない・終了の記録が遅れている）': state => { state.cliAlive = false; },
+  '別の CLI（PID が違う）に替わった': state => { state.cliPid = 99; },
 };
 
 for (const [label, change] of Object.entries(changes)) {

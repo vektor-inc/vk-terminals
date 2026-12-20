@@ -5,9 +5,14 @@ const assert = require('node:assert/strict');
 const { createForwardTargets } = require('../utils/residentForwardTarget');
 
 function world() {
-  const state = { owner: { residentId: 'one', ownerToken: 'T1', termId: '4' }, pty: { id: 'pty-a' }, generation: 2, throwOwner: false };
+  const state = { owner: { residentId: 'one', ownerToken: 'T1', termId: '4' }, pty: { id: 'pty-a' }, generation: 2, throwOwner: false, cli: { pid: 10, lstart: 'x' }, cliAlive: true };
   const targets = createForwardTargets({
-    paneOf: who => { if (state.throwOwner) throw new Error('adapter'); return state.owner && who.residentId === state.owner.residentId && who.ownerToken === state.owner.ownerToken ? state.owner.termId : null; },
+    identifyCli: () => (state.cli ? { ...state.cli } : null),
+    confirmCli: ({ residentId, ownerToken, identity }) => {
+      if (state.throwOwner) throw new Error('adapter');
+      const owned = state.owner && residentId === state.owner.residentId && ownerToken === state.owner.ownerToken;
+      return owned && state.cliAlive && state.cli && identity.pid === state.cli.pid ? state.owner.termId : null;
+    },
     getPty: id => (id === '4' ? state.pty : undefined),
     getGeneration: id => (id === '4' ? state.generation : undefined),
   });
@@ -20,7 +25,7 @@ test('入力先の照合: 持ち主・端末・世代・CLI の生存が控え�
 });
 
 test('入力先の照合: CLI が終了した（持ち主の記録が無くなった）・別の持ち主に替わった・手放した場合は戻さない', () => {
-  for (const change of [s => { s.owner = null; }, s => { s.owner = { ...s.owner, ownerToken: 'T2' }; }, s => { s.owner = { ...s.owner, residentId: 'two' }; }, s => { s.owner = { ...s.owner, termId: '5' }; }, s => { s.throwOwner = true; }]) {
+  for (const change of [s => { s.owner = null; }, s => { s.owner = { ...s.owner, ownerToken: 'T2' }; }, s => { s.owner = { ...s.owner, residentId: 'two' }; }, s => { s.owner = { ...s.owner, termId: '5' }; }, s => { s.throwOwner = true; }, s => { s.cliAlive = false; }, s => { s.cli = { pid: 11, lstart: 'y' }; }]) {
     const w = world();
     const target = w.captured();
     change(w.state);
@@ -38,6 +43,12 @@ test('入力先の照合: 同じペイン番号でも、端末が別のもの（
   const w = world();
   w.state.pty = undefined;
   assert.equal(w.targets.verify(w.captured()), false, '控えるときに端末が無ければ、確かめられない');
+});
+
+test('入力先の照合: 預かり始めるときに CLI を識別できなければ（結果ファイルが読めない・終了済みなど）、戻さない', () => {
+  const w = world();
+  w.state.cli = null;
+  assert.equal(w.targets.verify(w.captured()), false);
 });
 
 test('入力先の照合: 控えが無い・形が違う場合は戻さない', () => {

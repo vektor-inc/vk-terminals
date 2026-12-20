@@ -32,6 +32,11 @@ const { THREAD_ID, MAX_MESSAGES, summarize } = require('./residentRoomFiles');
 // 投稿の組み立てを、宛先の定義が変わったときにやり直す回数の上限。
 const MAX_REBUILDS = 3;
 
+// 項目ごとの停止の判定（配達の計画・sending への変更・貼り付けと Enter の直前・取り下げのすべてが、この 2 つだけを使う）。
+// stop は、受け付けたときの宛先の停止回数（無ければ 0）。配達してよいのは、いまの回数以上の項目だけ。停止を理由に取り下げてよいのは、停止を観測した時点の回数より小さい項目だけ。
+const isDeliverable = (item, stops) => (item.stop ?? 0) >= stops;
+const isStaleForStop = (item, observed) => (item.stop ?? 0) < observed;
+
 const MAX_THREADS = 1000;
 const MAX_LIST = 30;
 const MAX_READ_MESSAGES = 50;
@@ -252,10 +257,14 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       if (!dirty.has(id)) announce(id);
     }
     for (const id of [...unavailable]) {
+      // 順番待ちの中で、まだ読めない扱いのままかを確かめてから読み直す（重なった周期や、先に回復して返信が確定したあとの古い結果で、要約を上書きしない）。
       try {
-        const { summary, kind } = await files.loadOne(id);
-        if (summary) { summaries.set(id, summary); unavailable.delete(id); if (summary.sending) restoring.add(id); }
-        else if (kind === 'corrupt') { corrupt.add(id); unavailable.delete(id); } else if (kind === 'missing') unavailable.delete(id);
+        await exclusive(id, async () => {
+          if (!unavailable.has(id)) return;
+          const { summary, kind } = await files.loadOne(id);
+          if (summary) { summaries.set(id, summary); unavailable.delete(id); if (summary.sending) restoring.add(id); }
+          else if (kind === 'corrupt') { corrupt.add(id); unavailable.delete(id); } else if (kind === 'missing') unavailable.delete(id);
+        });
       } catch (error) { warn('Resident room reload:', error.message); }
     }
     for (const id of [...restoring]) await restoreSending(id);
@@ -456,7 +465,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   }
 
   /**
-   * 項目の状態を変える。変える項目は、スレッドの本文で、selector（keys: 項目の鍵・to: 宛先・from: 変える前の状態、onlyIf: スレッドの条件）に合うものだけ。
+   * 項目の状態を変える。変える項目は、スレッドの本文で、selector（keys: 項目の鍵・to: 宛先・from: 変える前の状態、onlyIf: スレッドの条件、deliverableAt・staleBelow: 項目の停止回数の条件）に合うものだけ。
    * 合う項目が無いとき（索引の写しが本文と食い違っていたとき）は、何も書かず要約だけ本文から直す。
    * strict なら、保存に失敗した・合う項目の数が鍵の数と違うとき例外（何も変えない）。そうでなければ、保存に失敗しても実行中の状態は変え、保存を次の機会にやり直す。
    * @returns {Promise<number>} 変えた項目の数
@@ -469,8 +478,12 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       const next = clone(base);
       const at = now();
       let changed = 0;
+      const deliverableAt = typeof selector.deliverableAt === 'function' ? selector.deliverableAt() : selector.deliverableAt; // 順番が来た時点の停止回数
       for (const item of next.deliveries) {
         if (item.to !== selector.to || !selector.from.includes(item.state) || (selector.keys && !selector.keys.includes(item.key))) continue;
+        // 順番待ちの中で、項目自身の停止回数を確かめる。deliverableAt: その回数以上の項目だけ変える（sending への変更）。staleBelow: その回数より小さい項目だけ変える（停止を理由にした取り下げ）。
+        if (deliverableAt !== undefined && !isDeliverable(item, deliverableAt)) continue;
+        if (selector.staleBelow !== undefined && !isStaleForStop(item, selector.staleBelow)) continue;
         item.state = state;
         if (reason) item.reason = reason; else delete item.reason;
         if (state !== 'unread' && state !== 'sending') item.doneAt = at; else delete item.doneAt;
@@ -489,9 +502,10 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   }
 
   // 宛先の未読を、スレッドごとに、本文を確かめたうえで届けない記録にする。threads は、要約から選んだ対象のスレッド（周期ごとに 1 回の走査で作ったもの）。
-  async function dropThreads(id, threads, reason, onlyIf) {
+  // stale: 停止を理由に取り下げるときの、停止を観測した時点の回数（その回数より小さい項目だけ取り下げる。再開後に受け付けた項目は取り下げない）。
+  async function dropThreads(id, threads, reason, { onlyIf, stale } = {}) {
     for (const candidate of threads) {
-      try { await setStates(candidate.threadId, { to: id, from: ['unread'], onlyIf }, 'dropped', { reason }); } catch (error) { warn('Resident room drop:', error.message); }
+      try { await setStates(candidate.threadId, { to: id, from: ['unread'], onlyIf, ...(stale !== undefined ? { staleBelow: stale } : {}) }, 'dropped', { reason }); } catch (error) { warn('Resident room drop:', error.message); }
     }
   }
 
@@ -513,9 +527,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   function unpin(threadId) { const count = (pinned.get(threadId) || 1) - 1; if (count > 0) pinned.set(threadId, count); else pinned.delete(threadId); }
 
   // 本文で確かめた、宛先の未読。届ける項目（鍵の一覧）と本文の文を決める。なければ null（要約を本文から直す）。
-  function planOf(thread, id) {
+  function planOf(thread, id, stops) {
     if (thread.stopped) return null;
-    const unread = thread.deliveries.filter(entry => entry.to === id && entry.state === 'unread').sort((a, b) => a.at - b.at);
+    const unread = thread.deliveries.filter(entry => entry.to === id && entry.state === 'unread' && isDeliverable(entry, stops)).sort((a, b) => a.at - b.at);
     const head = unread[0];
     if (!head) return null;
     if (head.kind === 'limit') return { items: [head], text: composeLimitNotice({ thread, rounds: thread.limitReachedAtRounds ?? normalizeMaxRounds(maxRounds()) }) };
@@ -531,14 +545,14 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const mark = stopMark(id); // 配達を始める前に控える（待ち中に停止と再開が済んだ分を、再開後に届けない）
     if (!definitions) return;
     if (!definitions.agents.some(agent => agent.id === id)) { await dropThreads(id, list, 'recipient-removed'); return; }
-    if (isStopped(id)) { await dropThreads(id, list, 'recipient-stopped'); return; }
+    if (isStopped(id)) { await dropThreads(id, list, 'recipient-stopped', { stale: stopMark(id) }); return; }
     const stoppedThreads = list.filter(item => item.stopped);
-    if (stoppedThreads.length) await dropThreads(id, stoppedThreads, 'thread-stopped', thread => thread.stopped);
+    if (stoppedThreads.length) await dropThreads(id, stoppedThreads, 'thread-stopped', { onlyIf: thread => thread.stopped });
     const open = list.filter(item => !item.stopped);
     if (!open.length) return;
     const gate = await canDeliver(id);
     if (!gate.ok) {
-      if (gate.reason === 'stopped') await dropThreads(id, open, 'recipient-stopped');
+      if (gate.reason === 'stopped') await dropThreads(id, open, 'recipient-stopped', { stale: stopMark(id) });
       else if (gate.reason === 'not-found') await dropThreads(id, open, 'recipient-removed');
       return;
     }
@@ -546,33 +560,40 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     if (closed || isStopped(id) || stopMark(id) !== mark) return;
     for (const candidate of open) {
       const threadId = candidate.threadId;
+      // 本文を取れないスレッドは、配達も取り下げもせず見送る。項目ごとの停止回数は、本文を取れたときだけ判定する。
       let thread;
       try { thread = await bodyOf(threadId); } catch (error) { warn('Resident room delivery read:', error.message); continue; }
-      // 宛先が停止された回数が、受け付けたときより増えていれば、停止の前に受け付けた未配達。停止中に再開されていても、届けない記録にする。
+      // 停止回数が、受け付けたときより増えていれば、停止の前に受け付けた未配達。停止中に再開されていても、届けない記録にする。取り下げを保存できなくても、下の計画からは外れる。
       const stops = stopMark(id);
-      const stale = thread.deliveries.filter(entry => entry.to === id && entry.state === 'unread' && (entry.stop || 0) < stops).map(entry => entry.key);
-      if (stale.length) {
-        await setStates(threadId, { keys: stale, to: id, from: ['unread'] }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room drop:', error.message));
-        try { thread = await bodyOf(threadId); } catch (error) { warn('Resident room delivery read:', error.message); continue; }
-      }
-      const plan = planOf(thread, id);
-      if (!plan) { summaries.set(threadId, await summaryOf(thread)); continue; } // 索引の写しが本文と食い違っていた。本文を正として直し、次の候補へ。
-      await deliverPlan(id, threadId, plan, mark);
+      const stale = thread.deliveries.filter(entry => entry.to === id && entry.state === 'unread' && isStaleForStop(entry, stops)).map(entry => entry.key);
+      if (stale.length) await setStates(threadId, { keys: stale, to: id, from: ['unread'], staleBelow: stops }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room drop:', error.message));
+      const plan = planOf(thread, id, stops);
+      if (!plan) { await repairSummary(threadId); continue; } // 索引の写しが本文と食い違っていた。本文を正として直し、次の候補へ。
+      await deliverPlan(id, threadId, plan, mark, stops);
       return;
     }
   }
 
-  async function deliverPlan(id, threadId, plan, mark) {
+  // 要約を本文から直す。順番待ちの中で、最新の本文から作る（作っている間に確定した返信を、古い要約で上書きしない）。
+  function repairSummary(threadId) {
+    return exclusive(threadId, async () => {
+      let latest;
+      try { latest = await bodyOf(threadId); } catch (error) { warn('Resident room summary read:', error.message); return; }
+      summaries.set(threadId, await summaryOf(latest));
+    }).catch(error => warn('Resident room summary:', error.message));
+  }
+
+  async function deliverPlan(id, threadId, plan, mark, stops) {
     const keys = plan.items.map(entry => entry.key);
     // 書き込みの前に sending として保存する。保存できなければ届けない（届いたのに記録が残らず、再起動後に二重に届くのを防ぐ）。
     pin(threadId);
     try {
-      try { await setStates(threadId, { keys, to: id, from: ['unread'], onlyIf: thread => !thread.stopped }, 'sending', { strict: true }); } catch (error) { warn('Resident room delivery mark:', error.message); return; }
+      try { await setStates(threadId, { keys, to: id, from: ['unread'], deliverableAt: () => stopMark(id), onlyIf: thread => !thread.stopped }, 'sending', { strict: true }); } catch (error) { warn('Resident room delivery mark:', error.message); return; }
       // 配達中の確認は、メモリの本文で行う（配達中のスレッドは、覚えておく本文から外さない）。宛先・種類・状態を本文で確かめる。終了の手続きに入ったときも、続けない。
       const stillSending = () => {
         const latest = dirty.get(threadId) || cache.get(threadId);
         if (closed || !latest || latest.stopped || isStopped(id) || stopMark(id) !== mark) return false;
-        return keys.every(key => { const entry = latest.deliveries.find(item => item.key === key); return entry && entry.to === id && entry.state === 'sending'; });
+        return keys.every(key => { const entry = latest.deliveries.find(item => item.key === key); return entry && entry.to === id && entry.state === 'sending' && isDeliverable(entry, stopMark(id)); });
       };
       let outcome = { status: 'unconfirmed' };
       try { outcome = await deliver(id, plan.text, { shouldContinue: stillSending }) || outcome; } catch (error) { warn('Resident room delivery:', error.message); }

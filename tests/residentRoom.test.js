@@ -317,6 +317,7 @@ test('受け付けたあとに宛先が停止したら、停止中は届けな�
   const f = roomFixture(t);
   const posted = await post(f, f.resident('ueki', 'Ueki'), '@和田 お願い');
   f.state.stopped.add('wada');
+  f.state.stops.wada = 1; // 停止すると、停止回数が増える
   await f.room.pump();
   assert.equal(f.state.delivered.length, 0);
   assert.equal((await f.room.readFull(posted.thread)).thread.deliveries[0].state, 'dropped');
@@ -326,6 +327,7 @@ test('受け付けたあとに宛先が停止したら、停止中は届けな�
   // canDeliver が停止中と答える経路（記録の停止）も同じ。
   const second = await post(f, f.resident('ueki', 'Ueki'), '@安藤 お願い');
   f.state.gate.ando = { ok: false, reason: 'stopped', message: '停止中' };
+  f.state.stops.ando = 1;
   await f.room.pump();
   assert.equal((await f.room.readFull(second.thread)).thread.deliveries[0].state, 'dropped');
   // 定義が削除された宛先も、届けない。
@@ -891,6 +893,7 @@ test('配達の候補: 先頭の 50 件が処理中・滞留していても、�
   assert.equal((await f.room.readFull(waiting.thread)).thread.deliveries[0].state, 'delivered');
   // 滞留している宛先が停止・削除されたときも、60 件すべてが届けない記録になる。
   f.state.stopped.add('busy');
+  f.state.stops.busy = 1;
   await f.room.pump();
   const body = (await f.room.readFull(threadId)).thread;
   assert.equal(body.deliveries.filter(item => item.state === 'unread').length, 0);

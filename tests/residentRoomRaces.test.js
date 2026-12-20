@@ -21,7 +21,7 @@ function build(t, { agents = AGENTS } = {}) {
   const state = { agents, stopped: new Set(), stops: {}, delivered: [], uuid: 0, time: 1000, current: true, definitionHook: null };
   const f = { directory, state, files: createRoomFiles(directory) };
   // 保存・本文の読み取り・配達の「待ち」を、テストが解決する。manual が偽の間は、実際の入口へそのまま渡す。
-  const control = { manual: false, saves: [], reads: [], deliveries: [], readManual: false, deliverManual: false, failSave: null };
+  const control = { manual: false, saves: [], reads: [], deliveries: [], summaries: [], summarizeManual: false, readFail: false, readManual: false, deliverManual: false, failSave: null };
   const make = () => {
     const files = f.files;
     const realSave = files.save.bind(files);
@@ -34,7 +34,13 @@ function build(t, { agents = AGENTS } = {}) {
         control.saves.push(call);
       });
     };
+    const realSummarize = files.summarize.bind(files);
+    files.summarize = thread => {
+      if (!control.summarizeManual) return realSummarize(thread);
+      return new Promise((resolve, reject) => { control.summaries.push({ pass: () => realSummarize(thread).then(resolve, reject) }); });
+    };
     files.read = id => {
+      if (control.readFail) return Promise.reject(Object.assign(new Error('read failed'), { kind: 'temporary' }));
       if (!control.readManual) return realRead(id);
       return new Promise((resolve, reject) => { control.reads.push({ id, pass: () => realRead(id).then(resolve, reject) }); });
     };
@@ -471,6 +477,7 @@ test('取り下げの保存の失敗: 宛先の停止による取り下げをメ
   const f = build(t);
   const first = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 停止の前の発言' });
   f.state.stopped.add('wada');
+  f.state.stops.wada = 1; // 停止すると、停止回数が増える
   f.control.manual = true;
   const pumping = f.room.pump();
   await until(() => f.control.saves.length === 1);
@@ -503,4 +510,162 @@ test('配達: 宛先の定義が削除されたら、周期の定義の取得で
     deliver: async () => ({ status: 'delivered' }), maxRounds: () => 10, autoPump: false, warn: () => {} });
   await room.pump();
   assert.deepEqual([g.stored(second.thread).deliveries[0].state, g.stored(second.thread).deliveries[0].reason], ['dropped', 'recipient-removed']);
+});
+
+// ---- 項目ごとの停止回数・要約の反映・保存の確定点 ----
+
+test('配達: 取り下げの読み取りが一時的に失敗しても、停止の前に受け付けた分は届かない（本文を取れない周期は、届けも取り下げもしない）', async t => {
+  const f = build(t);
+  const first = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 停止の前の発言' });
+  f.state.stops.wada = 1; // 停止と再開が済んだ
+  const restarted = f.restart(); // 本文を覚えていない状態から始める
+  f.control.readFail = true;
+  await restarted.pump();
+  assert.equal(f.state.delivered.length, 0, '本文を取れない周期は、届けない');
+  assert.equal(f.stored(first.thread).deliveries[0].state, 'unread', '取り下げもしない（次の周期に回す）');
+  f.control.readFail = false;
+  await restarted.pump();
+  assert.equal(f.state.delivered.length, 0, '次の周期でも、停止の前の分は届かない');
+  assert.deepEqual([f.stored(first.thread).deliveries[0].state, f.stored(first.thread).deliveries[0].reason], ['dropped', 'recipient-stopped']);
+});
+
+test('配達: 取り下げを保存できなくても、停止の前に受け付けた項目は配達の計画に入らない。再開後に受け付けた項目だけが届く', async t => {
+  const f = build(t);
+  const first = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 停止の前の発言' });
+  f.state.stops.wada = 1;
+  const second = await f.room.post({ author: f.human, threadId: first.thread, text: '@和田 再開のあとの発言' });
+  assert.equal(second.ok, true);
+  f.control.manual = true;
+  const pumping = f.room.pump();
+  await until(() => f.control.saves.length === 1);
+  f.control.saves[0].fail(new Error('disk full')); // 取り下げの保存に失敗（メモリだけ）
+  await until(() => f.control.saves.length === 2);
+  f.control.saves[1].pass(); // sending
+  await until(() => f.control.saves.length === 3);
+  f.control.saves[2].pass(); // 結果
+  await pumping;
+  f.control.manual = false;
+  assert.equal(f.state.delivered.length, 1);
+  assert.ok(f.state.delivered[0].text.includes('再開のあとの発言'));
+  assert.ok(!f.state.delivered[0].text.includes('停止の前の発言'), '停止の前の項目を、同じ配達に混ぜない');
+});
+
+test('取り下げ: 宛先の停止による一括の取り下げの保存を待っている間に再開され、次のスレッドへ返信が届いても、再開後の項目は取り下げない', async t => {
+  const f = build(t);
+  const one = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 一つ目' });
+  const two = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 二つ目（停止の前）' });
+  f.state.stopped.add('wada');
+  f.state.stops.wada = 1;
+  f.control.manual = true;
+  const pumping = f.room.pump();
+  await until(() => f.control.saves.length === 1); // 一つ目のスレッドの取り下げ
+  f.state.stopped.delete('wada'); // 再開
+  const reply = f.room.post({ author: f.human, threadId: two.thread, text: '@和田 再開のあとの返信' });
+  await until(() => f.control.saves.length === 2);
+  f.control.saves[1].pass(); // 返信が確定（停止回数 1 の項目として）
+  assert.equal((await reply).ok, true);
+  f.control.saves[0].pass();
+  await until(() => f.control.saves.length === 3);
+  f.control.saves[2].pass(); // 二つ目のスレッドの取り下げ
+  await pumping;
+  f.control.manual = false;
+  const states = f.stored(two.thread).deliveries.map(item => item.state);
+  assert.deepEqual(states, ['dropped', 'unread'], '停止の前の分だけ取り下げ、再開のあとの返信は未読のまま');
+  assert.equal(f.stored(one.thread).deliveries[0].state, 'dropped');
+  await f.room.pump();
+  assert.equal(f.state.delivered.length, 1);
+  assert.ok(f.state.delivered[0].text.includes('再開のあとの返信'));
+});
+
+test('要約: 配達の周期が本文から要約を直している間に返信が確定しても、古い要約で上書きしない', async t => {
+  const f = build(t);
+  const first = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 停止の前の発言' });
+  f.state.stops.wada = 1; // 取り下げだけが残り、配達の計画が空になる（要約を本文から直す）
+  f.control.summarizeManual = true;
+  const pumping = f.room.pump();
+  await until(() => f.control.summaries.length >= 1);
+  const reply = f.room.post({ author: f.human, threadId: first.thread, text: '@和田 返信です' });
+  await flushTurns();
+  while (f.control.summaries.length) f.control.summaries.shift().pass();
+  f.control.summarizeManual = false;
+  await Promise.all([pumping, reply]);
+  const listed = (await f.room.list()).threads.find(item => item.id === first.thread);
+  assert.equal(listed.messageCount, 2, '一覧に、返信まで数える');
+  await f.room.pump();
+  assert.equal(f.state.delivered.length, 1, '返信の未読が、索引に残り、届く');
+  assert.ok(f.state.delivered[0].text.includes('返信です'));
+});
+
+test('要約: 周期をまたいで重なった読み直しの古い結果が、先に回復して確定した返信の要約を上書きしない（読み直しも順番待ちを通る）', async t => {
+  const f = build(t);
+  const first = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 お願い' });
+  f.state.stopped.add('wada'); // 配達はしない。要約の読み直しだけを見る
+  f.files.releaseOwnership(); await f.files.close();
+  f.files = createRoomFiles(f.directory);
+  const realLoadIndex = f.files.loadIndex.bind(f.files);
+  f.files.loadIndex = async () => { const result = await realLoadIndex(); return { ...result, threads: result.threads.filter(item => item.id !== first.thread), temporary: [first.thread] }; };
+  const realLoadOne = f.files.loadOne.bind(f.files);
+  const loads = [];
+  f.files.loadOne = id => { const result = realLoadOne(id); return new Promise((resolve, reject) => loads.push({ pass: () => result.then(resolve, reject) })); }; // 読んだ時点の結果を、あとで返す
+  const room = createResidentRoom({ files: f.files, retryOwnershipMs: 0, listDefinitions: () => ({ agents: AGENTS }), isStopped: id => f.state.stopped.has(id), canDeliver: async () => ({ ok: true, reason: null, message: '' }),
+    deliver: async () => ({ status: 'not-sent' }), maxRounds: () => 10, stopMark: id => f.state.stops[id] || 0, now: () => (f.state.time += 1), uuid: () => uuidOf(++f.state.uuid), autoPump: false, warn: () => {} });
+  const first_pump = room.pump();
+  await until(() => loads.length >= 1);
+  const second_pump = room.pump();
+  await flushTurns();
+  loads.shift().pass(); // 1 回目の読み直しが済み、読めるようになる
+  await first_pump;
+  const reply = await room.post({ author: f.human, threadId: first.thread, text: '返信です' });
+  assert.equal(reply.ok, true);
+  await flushTurns();
+  while (loads.length) { loads.shift().pass(); await flushTurns(); }
+  await second_pump;
+  assert.equal((await room.list()).threads.find(item => item.id === first.thread).messageCount, 2, '古い読み直しの結果で、一覧を戻さない');
+  await room.close();
+});
+
+for (const mode of ['要約の名前の付け替えが失敗する', '要約の一時ファイルの片付けも失敗する']) {
+  test(`保存の確定点: ${mode}場合でも、本文の保存が成功していれば、投稿・配達の予約と結果・取り下げ・停止の応答と、ディスクとメモリが一致する`, async t => {
+    const f = build(t);
+    const realRename = fs.renameSync;
+    const realRm = fs.rmSync;
+    t.mock.method(fs, 'renameSync', (from, to) => { if (String(to).endsWith('.index.json')) throw new Error('rename failed'); return realRename(from, to); });
+    if (mode.includes('片付け')) t.mock.method(fs, 'rmSync', (target, options) => { if (String(target).includes('index.json')) throw new Error('remove failed'); return realRm(target, options); });
+    const posted = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 お願い' });
+    assert.equal(posted.ok, true, '本文が保存できたので、受け付けた応答を返す');
+    assert.equal(f.stored(posted.thread).messages.length, 1);
+    await f.room.pump(); // 予約（sending）と結果（delivered）
+    assert.equal(f.state.delivered.length, 1, '予約が保存済みとして扱われ、配達に進む');
+    assert.equal(f.stored(posted.thread).deliveries[0].state, 'delivered');
+    assert.equal((await f.room.readFull(posted.thread)).thread.deliveries[0].state, 'delivered', 'メモリも同じ');
+    const other = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@安藤 取り下げる分' });
+    f.state.stopped.add('ando');
+    f.state.stops.ando = 1;
+    await f.room.pump(); // 取り下げ
+    assert.equal(f.stored(other.thread).deliveries[0].state, 'dropped');
+    const stopped = await f.room.stop(other.thread);
+    assert.equal(stopped.ok, true, '停止の応答も、ディスクと一致する');
+    assert.equal(f.stored(other.thread).stopped, true);
+  });
+}
+
+test('配達: sending への変更の順番を待っている間に宛先が停止されて再開されたら、停止の前に受け付けた項目は sending にしない（未読のまま、次の周期で取り下げる）', async t => {
+  const f = build(t);
+  const first = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 停止の前の発言' });
+  f.control.manual = true;
+  const other = f.room.post({ author: f.human, threadId: first.thread, text: '別の返信（宛先なし）' }); // 順番を先に取る保存
+  await until(() => f.control.saves.length === 1);
+  const pumping = f.room.pump();
+  await flushTurns();
+  f.state.stops.wada = 1; // 停止と再開が済んだ（周期の最初の控えには入らない）
+  f.control.saves[0].pass();
+  await other;
+  await pumping;
+  assert.equal(f.control.saves.length, 1, 'sending の保存を始めない');
+  f.control.manual = false;
+  assert.equal(f.state.delivered.length, 0);
+  assert.equal(f.stored(first.thread).deliveries[0].state, 'unread');
+  await f.room.pump();
+  assert.equal(f.stored(first.thread).deliveries[0].state, 'dropped');
+  assert.equal(f.state.delivered.length, 0);
 });

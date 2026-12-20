@@ -113,7 +113,13 @@ function withinLimit(operation, ms) {
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
+// 入力の戻し先の確認に使う、同期のプロセス一覧（本体を止める時間を抑えるため、待ちは 1 秒に制限する。取れなければ例外）。
+function listProcessesSync() {
+  const { execFileSync } = require('node:child_process');
+  const { PS_ARGS, parseProcessTable } = require('./agentLifecycle');
+  return parseProcessTable(execFileSync('/bin/ps', PS_ARGS, { encoding: 'utf8', timeout: 1000, maxBuffer: 4 * 1024 * 1024, killSignal: 'SIGKILL', env: { ...process.env, LC_ALL: 'C' } }));
+}
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, listProcessesNow = listProcessesSync, settleCreatedPane = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
@@ -450,6 +456,38 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         return termId;
       }
       return null;
+    },
+    /**
+     * 入力を預かり始めるときの、いまの CLI の識別（ランナーの PID と起動時刻）。結果ファイルが読めない・持ち主が違う・終了を記録済み・PID か起動時刻が無いときは null。
+     */
+    identifyCli({ residentId, ownerToken }) {
+      const termId = this.paneOf({ residentId, ownerToken });
+      if (termId === null) return null;
+      const owner = owners.get(termId);
+      try {
+        const result = readPrivateJson(owner.file + '.result');
+        if (result.token !== ownerToken || result.exited || !Number.isInteger(result.pid) || !result.lstart) return null;
+        return { pid: result.pid, lstart: result.lstart };
+      } catch (_) { return null; }
+    },
+    /**
+     * 預かった入力を戻す直前の確認。預かり始めたときと同じ CLI が、いま生きていて、このペインを持っているときだけ、ペイン番号を返す。
+     * 結果ファイルが読めない・古い・終了済み・別の CLI、プロセスを確かめられないときは、生きているとは見なさず null（呼び出し側が、書く欄へ回す）。
+     */
+    confirmCli({ residentId, ownerToken, identity }) {
+      if (!identity || !Number.isInteger(identity.pid) || !identity.lstart) return null;
+      const termId = this.paneOf({ residentId, ownerToken });
+      if (termId === null) return null;
+      const owner = owners.get(termId);
+      try {
+        const result = readPrivateJson(owner.file + '.result');
+        if (result.token !== ownerToken || result.exited || result.pid !== identity.pid || !isSameProcessStart(result.lstart, identity.lstart)) return null;
+        const processes = listProcessesNow();
+        const runner = processes.get(identity.pid);
+        if (!runner || !isSameProcessStart(runner.lstart, identity.lstart)) return null;
+        for (const candidate of processes.values()) if (candidate.ppid === identity.pid) return termId;
+        return null;
+      } catch (_) { return null; }
     },
     notify(state) { send('resident-agents:changed', state); },
   };

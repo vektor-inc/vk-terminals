@@ -3968,7 +3968,8 @@ function residentMarks(termId) {
 // 常駐エージェントの会話の引き継ぎ（#731）の、外との境界。判断と段階の進行は utils/residentHandoffSteps.js が持ち、ここでは読み書きと入力の実行だけを渡す。
 // 預かった打鍵を戻す先の控えと照合（要点の依頼と相談ルームの配達が共用する）。
 const forwardTargets = require('./utils/residentForwardTarget').createForwardTargets({
-  paneOf: who => residentAdapter?.paneOf(who) ?? null,
+  identifyCli: who => residentAdapter?.identifyCli(who) ?? null,
+  confirmCli: who => residentAdapter?.confirmCli(who) ?? null,
   getPty: id => ptys.get(id),
   getGeneration: id => agentGenerations.get(id),
 });

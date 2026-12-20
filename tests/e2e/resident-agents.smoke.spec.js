@@ -281,7 +281,7 @@ test('定義への入口は「常駐エージェント」の枠の中の最後�
       const group = entry.closest('.settings-group');
       const row = group && [...group.querySelectorAll('.settings-row')].find(el => el.textContent.includes('新しい会話へ自動で引き継ぐタイミング'));
       const lastChild = group && group.lastElementChild === entry;
-            return { inGroup: !!group, hasHandoff: !!row, lastChild, entryMargin: parseFloat(getComputedStyle(entry).marginTop) };
+      return { inGroup: !!group, hasHandoff: !!row, lastChild, entryMargin: parseFloat(getComputedStyle(entry).marginTop) };
     });
     expect(info.inGroup).toBe(true);
     expect(info.hasHandoff).toBe(true);

@@ -2209,6 +2209,8 @@ const restartApplication = createRestartApplication({
   cleanupPtys,
   cleanupBrowser: () => internalBrowser?.destroy(),
   abortDetection: () => shellPathAbort.abort(),
+  // 直接終了（app.exit）の前に、相談ルームの保存と配達の結果の保存を待つ（最長 5 秒）。
+  drainRoom: () => drainResidentRoom(),
   app,
   // 共通処理の失敗ログにも、検索に使うアプリの接頭辞を付ける。
   log: { error: (message, error) => console.error(`${LOG_PREFIX} ${message}`, error) },
@@ -3964,6 +3966,13 @@ function residentMarks(termId) {
   return isProtectedResidentPane(termId) ? { hasAgent: true, resident: true } : {};
 }
 // 常駐エージェントの会話の引き継ぎ（#731）の、外との境界。判断と段階の進行は utils/residentHandoffSteps.js が持ち、ここでは読み書きと入力の実行だけを渡す。
+// 預かった打鍵を戻す先の控えと照合（要点の依頼と相談ルームの配達が共用する）。
+const forwardTargets = require('./utils/residentForwardTarget').createForwardTargets({
+  paneOf: who => residentAdapter?.paneOf(who) ?? null,
+  getPty: id => ptys.get(id),
+  getGeneration: id => agentGenerations.get(id),
+});
+
 function createResidentHandoffDeps() {
   const { createHandoffFiles } = require('./utils/residentHandoffFiles');
   const { normalizeThresholdPercent } = require('./utils/residentHandoffPolicy');
@@ -3983,8 +3992,11 @@ function createResidentHandoffDeps() {
     sweepOrphans: ids => handoffFiles.sweepOrphans(ids),
     requestSummary: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
     // 依頼の貼り付け中に打たれた文字を、自動で入れた分を除いたあとで、順番どおり元の CLI へ渡す。
-    forwardInput: ({ record, chunks }) => {
-      const p = ptys.get(record.termId);
+    // 預かり始めたときの入力先（定義・持ち主トークン・端末・CLI の世代）を控え、戻す直前に、いまの持ち主・端末・世代・CLI の生存と照合する。確かめられなければ書かない。
+    captureForwardTarget: ({ record, token }) => forwardTargets.capture({ residentId: record.id, token, termId: record.termId }),
+    forwardInput: ({ chunks, target }) => {
+      if (!forwardTargets.verify(target)) return false;
+      const p = ptys.get(target.termId);
       if (!p) return false;
       p.write(chunks.join(''));
       return true;
@@ -4091,7 +4103,6 @@ function startResidents() {
       && conditionalTerminalInput.isCurrent(id, { agentGeneration: agentGenerations.get(id), screenIdentifier: state.screenIdentifier }),
     notify: notifyResidentState,
     handoff: createResidentHandoffDeps(),
-    beforeResume: id => residentRoom.settleStop(id),
   });
   residentAdapter.setRuntime(residentRuntime);
   reconcileResidents({ cleanup: true });
@@ -4191,21 +4202,30 @@ ipcMain.handle('resident-room:stop', (event, threadId) => {
   assertResidentDefinitionSender(event);
   return residentRoom.stop(threadId);
 });
-// 終了するときは、相談ルームの受け付け済みの保存（ワーカーで行う）がすべて終わるのを待つ（最長 5 秒）。終わったら、あらためて終了する。
+// 終了・再起動のときは、相談ルームの受け付け済みの保存（ワーカーで行う）と、始めた配達の結果の保存がすべて終わるのを待つ（最長 5 秒）。
+// 通常の終了（before-quit）・設定や更新後の再起動（restartApplication）・組み込みのホストの終了前の入口（embedded.js の prepareForExit）が、同じ待ち処理を使う。
+// 相談ルームの終了手続き（close）は 1 回だけ行い、同じ Promise を共有する。OS が終了の待ちを許さない経路（Windows の OS 終了など）は、保存済みの sending を次の起動で unconfirmed にして扱う。
+const RESIDENT_ROOM_DRAIN_LIMIT_MS = 5000;
+function drainResidentRoom() {
+  const limit = new Promise(resolve => setTimeout(resolve, RESIDENT_ROOM_DRAIN_LIMIT_MS).unref());
+  return Promise.race([residentRoom.close(), limit]).catch(error => console.error('Resident room close:', error.message));
+}
+require('./utils/runtimeOptions').setExitPreparer(drainResidentRoom);
 let residentRoomDrained = false;
 let residentRoomDraining = false;
+let residentShutdownStarted = false;
 app.on('before-quit', (event) => {
-  clearInterval(residentTimer);
-  residentRuntime?.close();
-  residentPaneAccess.close();
+  if (!residentShutdownStarted) {
+    residentShutdownStarted = true;
+    clearInterval(residentTimer);
+    residentRuntime?.close();
+    residentPaneAccess.close();
+  }
   if (residentRoomDrained) return;
   event.preventDefault();
   if (residentRoomDraining) return;
   residentRoomDraining = true;
-  const limit = new Promise(resolve => setTimeout(resolve, 5000).unref());
-  Promise.race([residentRoom.close(), limit])
-    .catch(error => console.error('Resident room close:', error.message))
-    .finally(() => { residentRoomDrained = true; app.quit(); });
+  drainResidentRoom().finally(() => { residentRoomDrained = true; app.quit(); });
 });
 
 // renderer 初期化完了 → config.additionalPanes に従って追加ペインを順次作成

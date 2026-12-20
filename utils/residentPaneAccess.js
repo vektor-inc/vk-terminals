@@ -259,8 +259,10 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
         if (name === 'read') { finish(200, readPane(getStates(), input.pane, input.lines, { isOpen, isResident })); return; }
         if (name === 'post' || name === 'thread' || name === 'threads') {
           if (!room) { finish(200, { ok: false, reason: 'room-unavailable', message: '相談ルームを使えません。人に伝えてください。' }); return; }
-          if (name === 'threads') { finish(200, await room.listForResident()); return; }
-          if (name === 'thread') { finish(200, await room.readForResident(input.thread, { after: input.after, limit: input.limit })); return; }
+          // 一覧と履歴は、取得を待ったあと、応答を返す直前に、送信元がいまも有効かを確かめ直す（待っている間に失効していれば、内容を返さない）。
+          const expired = () => { finish(403, { ok: false, result: 'not-sent', reason: 'source-expired', message: REASONS['source-expired'], accepted: true }); };
+          if (name === 'threads') { const listed = await room.listForResident(); if (!source.isCurrent()) { expired(); return; } finish(200, listed); return; }
+          if (name === 'thread') { const read = await room.readForResident(input.thread, { after: input.after, limit: input.limit }); if (!source.isCurrent()) { expired(); return; } finish(200, read); return; }
           // 発言者は、資格情報から本体が決めた常駐（呼び出し側の申告は受け付けない）。保存の直前にも、送信元がいまも有効かを確かめる。
           const posted = await room.post({ author: { kind: 'resident', id: source.residentId, name: source.name }, threadId: input.thread, text: input.text, isCurrent: source.isCurrent });
           if (posted.ok === false && posted.reason === 'source-expired') { finish(403, { ...posted, accepted: true }); return; }

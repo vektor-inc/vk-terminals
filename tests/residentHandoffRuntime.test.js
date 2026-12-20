@@ -4,6 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createResidentRuntime, definitionHash, MAX_FAILURES } = require('../utils/residentAgentRuntime');
 const { MAX_HANDOFF_FAILURES, VISIBLE_QUIET_MS, SUMMARY_TIMEOUT_MS, CONFIRM_TIMEOUT_MS } = require('../utils/residentHandoffPolicy');
+const { createForwardTargets } = require('../utils/residentForwardTarget');
 
 const ORIGINAL = '11111111-1111-4111-8111-111111111111';
 const NEW_CONVERSATION = '33333333-3333-4333-8333-333333333333';
@@ -1809,19 +1810,26 @@ test('deliverRoom: 貼り付けたあと（Enter の前）に、停止と再開�
   assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'stopped' });
 });
 
-test('停止中の常駐の再開は、停止の前に受け付けた未配達を保存してから行う。保存できなければ再開しない（停止のまま）', async () => {
-  const order = [];
-  let failing = true;
-  const f = await started({ overrides: { beforeResume: async id => { order.push(`settle:${id}`); if (failing) throw new Error('disk full'); } } });
+test('停止を受け付けた回数は運用記録に永続化する。再開では変えず、再起動のあとも引き継ぐ。再開は、相談ルームの保存を待たない', async () => {
+  const f = await started();
+  assert.equal(f.runtime.stopRevision('one'), 0);
   await f.runtime.stop('one');
-  await assert.rejects(f.runtime.resume('one'), /disk full/);
-  assert.equal(f.view().stopped, true, '保存できなければ停止のまま');
-  failing = false;
+  assert.equal(f.runtime.stopRevision('one'), 1);
   await f.runtime.resume('one');
-  assert.equal(f.view().stopped, false);
-  assert.deepEqual(order, ['settle:one', 'settle:one']);
-  await f.runtime.resume('one'); // すでに動いているものの再開では、呼ばない
-  assert.equal(order.length, 2);
+  assert.equal(f.runtime.stopRevision('one'), 1, '再開では変えない');
+  await f.runtime.stop('one');
+  assert.equal(f.runtime.stopRevision('one'), 2);
+  assert.equal(f.records.get('one').stopCount, 2, '運用記録に保存される');
+  const restarted = fixture({ stored: f.records.get('one') });
+  await restarted.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(restarted.runtime.stopRevision('one'), 2, '再起動のあとも引き継ぐ');
+});
+
+test('停止の保存に失敗したときは、停止を受け付けた回数を進めない', async () => {
+  const f = await started();
+  f.state.saveFailsStop = true;
+  await assert.rejects(f.runtime.stop('one'), /disk full/);
+  assert.equal(f.runtime.stopRevision('one'), 0);
 });
 
 test('deliverRoom: 預かった打鍵は、預かった時のペインと CLI が今も入力先のときだけ端末へ戻す。違うときは書く欄へ回し、貼り付けだったものだけ貼り付けの印で囲む', async () => {
@@ -1848,4 +1856,75 @@ test('deliverRoom: 預かった打鍵は、預かった時のペインと CLI �
   await g.runtime.deliverRoom('one', '新着');
   assert.deepEqual(g.calls.forwarded, [['一行目\n二行目']], '端末へ戻すときは、印を付けない');
   assert.deepEqual(g.runtime.handoff.takeHeld('one'), []);
+});
+
+// 預かった打鍵の戻し先の照合（要点の依頼と相談ルームの配達が、同じ処理を使う）。本体と同じ控えと照合を、テストから動かせる世界に差し込む。
+function forwardWorld() {
+  const state = { owner: 'T', pty: { id: 'a' }, generation: 1, wrote: [] };
+  const targets = createForwardTargets({ paneOf: who => (who.residentId === 'one' && who.ownerToken === state.owner ? '1' : null), getPty: () => state.pty, getGeneration: () => state.generation });
+  const deps = {
+    captureForwardTarget: ({ record }) => targets.capture({ residentId: record.id, token: 'T', termId: record.termId }),
+    forwardInput: ({ chunks, target }) => { if (!targets.verify(target)) return false; state.wrote.push(chunks); return true; },
+  };
+  return { state, deps };
+}
+const changes = {
+  'CLI が終了して持ち主の記録が無くなった': state => { state.owner = null; },
+  '端末が作り直された': state => { state.pty = { id: 'b' }; },
+  'CLI の世代が変わった': state => { state.generation = 2; },
+};
+
+for (const [label, change] of Object.entries(changes)) {
+  test(`預かった打鍵の戻し先（要点の依頼）: ${label}ときは、端末へ書かず、書く欄へ回す`, async () => {
+    const w = forwardWorld();
+    const f = await started({ deps: w.deps });
+    const gate = deferred();
+    f.state.requestGate = gate.promise;
+    f.state.requestSent = 'not-sent';
+    const running = tick(f.runtime);
+    await new Promise(resolve => setImmediate(resolve));
+    f.runtime.handoff.holdInput('1', 'abc');
+    f.runtime.handoff.holdInput('1', '一行目\n二行目', { paste: true });
+    change(w.state);
+    gate.release();
+    await running;
+    assert.deepEqual(w.state.wrote, [], '端末へ書かない');
+    assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc', '\x1b[200~一行目\n二行目\x1b[201~'], '書く欄へ回す（貼り付けは印で囲む）');
+  });
+
+  test(`預かった打鍵の戻し先（相談ルームの配達）: ${label}ときは、端末へ書かず、書く欄へ回す`, async () => {
+    const w = forwardWorld();
+    const f = await started({ deps: { ...w.deps, deliverText: async ({ shouldContinue }) => {
+      f.runtime.handoff.holdInput('1', 'abc');
+      change(w.state);
+      return shouldContinue() ? 'delivered' : 'not-sent';
+    } } });
+    f.state.percent = 10;
+    await tick(f.runtime);
+    await f.runtime.deliverRoom('one', '新着');
+    assert.deepEqual(w.state.wrote, []);
+    assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc']);
+  });
+}
+
+test('預かった打鍵の戻し先: 同じ CLI が生きている間は、要点の依頼・相談ルームの配達のどちらも、元の形のまま端末へ戻す', async () => {
+  const w = forwardWorld();
+  const f = await started({ deps: w.deps });
+  const gate = deferred();
+  f.state.requestGate = gate.promise;
+  f.state.requestSent = 'not-sent';
+  const running = tick(f.runtime);
+  await new Promise(resolve => setImmediate(resolve));
+  f.runtime.handoff.holdInput('1', 'a');
+  f.runtime.handoff.holdInput('1', 'b');
+  gate.release();
+  await running;
+  assert.deepEqual(w.state.wrote, [['a', 'b']]);
+  const g = forwardWorld();
+  const h = await started({ deps: { ...g.deps, deliverText: async ({ shouldContinue }) => { h.runtime.handoff.holdInput('1', 'xyz'); return shouldContinue() ? 'delivered' : 'not-sent'; } } });
+  h.state.percent = 10;
+  await tick(h.runtime);
+  await h.runtime.deliverRoom('one', '新着');
+  assert.deepEqual(g.state.wrote, [['xyz']]);
+  assert.deepEqual(h.runtime.handoff.takeHeld('one'), []);
 });

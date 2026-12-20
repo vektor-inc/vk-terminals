@@ -200,3 +200,20 @@ test('A4（6 回目）: 引き継ぎの記録の全ての項目（HANDOFF_KEYS �
   assert.deepEqual(roundTrip.handoff, handoff, 'switching の中の全てのキーが残る（terminatingToken・candidateDefinitionHash を含む）');
   assert.equal(validateRecord({ ...full, handoff: { ...handoff, candidateDefinitionHash: 'zz' } }, 'one').handoff.candidateDefinitionHash, undefined, '不正な指紋は捨てる');
 });
+
+test('運用記録: 停止を受け付けた回数（stopCount）は保存と読み直しで保たれる。不正な値は捨てる', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { createResidentFiles } = require('../utils/residentAgentFiles');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-resident-count-'));
+  try {
+    const files = createResidentFiles(directory);
+    const record = { version: 1, id: 'one', engine: 'claude', stopped: true, status: 'stopped', termId: null, conversationId: null, failures: 0, error: '', definitionHash: 'a'.repeat(64), stopCount: 3 };
+    files.save(record);
+    assert.equal(files.read('one').stopCount, 3);
+    for (const bad of [-1, 1.5, '2', null]) { files.save({ ...record, stopCount: bad }); assert.equal(files.read('one').stopCount, undefined, `不正な値 ${JSON.stringify(bad)} は捨てる`); }
+    files.save({ ...record, stopCount: undefined });
+    assert.equal(files.read('one').stopCount, undefined);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});

@@ -2,7 +2,8 @@
 // 相談ルーム（#734）の発言の保存の入口。スレッドごとに 1 ファイル（<データフォルダ>/resident-agents/room-<スレッド ID>.json、本人だけが読める 0600）と、
 // そのスレッドの要約と宛先別の未読の写し（room-<スレッド ID>.index.json）、相談ルームの所有権のロックファイル（room-owner.lock）を扱う。
 //   - 置き場は、定義の運用記録・起動票・引き継ぎの要点と同じフォルダ。名前が room- で始まるため、定義の記録（<64 桁の鍵>.json）・起動票・要点・預かった文の掃除の対象にならない。
-//   - 本文の解析・保存・要約の再構築（utils/residentRoomCore.js）は、同時に動かす数を制限したワーカースレッド（utils/residentRoomWorker.js）で行い、結果を非同期で返す。
+//   - 本文の解析・保存の準備（検査・直列化・一時ファイルの書き込み）・要約の再構築（utils/residentRoomCore.js）は、同時に動かす数を制限したワーカースレッド（utils/residentRoomWorker.js）で行い、結果を非同期で返す。
+//     公開（一時ファイルの名前の付け替え）は、準備が終わったあとに本体で、呼び出し側の確認（guard）を通した直後に、待たずに行う。確認が通らなければ、何も公開せず一時ファイルを片付ける。
 //     アプリの本体（端末の入出力）は、大きなスレッドの保存や要約の再構築の間も止まらない。ワーカーを作れないとき・無効にしたときは、同じ処理を本体で行う。
 //   - 発言と配達の状態の正は、スレッドのファイル。要約は、一覧と周期の配達が本文を読まずに済むようにする写しで、更新したスレッドの分だけを書く。
 //   - 所有権: 二重起動（#455）でも、相談ルームの記録を書くのは 1 つの起動だけにする。専用のロックファイルを SQLite の排他トランザクションで握り続ける
@@ -26,6 +27,7 @@ function createRoomFiles(dataDirectory, { worker = true, workers = MAX_WORKERS }
   const folder = () => trustedResidentFolder(dataDirectory);
   let ownership = null; // 所有権を握っている SQLite 接続
   const inline = worker ? null : core.createRoomCore(dataDirectory);
+  const publisher = inline || core.createRoomCore(dataDirectory); // 名前の付け替え（公開）と一時ファイルの片付けは、待たずに終わる処理のため、本体で行う
   const pool = []; // { worker, busy: job|null }
   const queue = [];
   const pending = new Set();
@@ -124,8 +126,20 @@ function createRoomFiles(dataDirectory, { worker = true, workers = MAX_WORKERS }
     loadOne(id) { return run('loadOne', [id]); },
     /** 1 つのスレッドの本文を読む。拒否されたとき、error.kind は missing・corrupt・temporary のどれか。 */
     read(id) { return run('read', [id]); },
-    /** スレッドを保存して、そのスレッドの要約を書く。上限を超えるときは code: 'too-large' で拒否（何も書かない）。保存後の要約を返す。 */
-    save(thread, options) { return run('save', [thread, { reserve: !!(options && options.reserve) }]); },
+    /**
+     * スレッドを保存して、そのスレッドの要約を書く。上限を超えるときは code: 'too-large' で拒否（何も書かない）。保存後の要約を返す。
+     * 検査・直列化・一時ファイルの書き込みはワーカーで行い、公開（名前の付け替え）は、準備が終わったあとの本体で、guard を確かめた直後に待たずに行う。
+     * guard が true を返さなければ、一時ファイルを片付けて、code: 'guard-rejected' で拒否する（何も公開しない）。
+     */
+    async save(thread, options) {
+      const prepared = await run('prepare', [thread, { reserve: !!(options && options.reserve) }]);
+      try {
+        if (options && typeof options.guard === 'function' && options.guard() !== true) throw Object.assign(new Error('room save guard rejected'), { code: 'guard-rejected' });
+        return publisher.publish(prepared);
+      } catch (error) { publisher.discard(prepared); throw error; }
+    },
+    /** スレッドの要約を作る（本文は変えない）。大きなスレッドでも本体を止めないよう、ワーカーで行う。 */
+    summarize(thread) { return run('summarize', [thread]); },
     /** 置き場を使えるか（作れて、信頼できるか）。 */
     canUse() { try { folder(); return true; } catch (_) { return false; } },
     /** 受け付けた保存と読み込みがすべて終わるのを待ち、ワーカーを止める（アプリの終了時）。 */

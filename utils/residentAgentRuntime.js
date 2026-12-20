@@ -15,7 +15,7 @@ const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, beforeResume = null }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -560,12 +560,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (lineage) entry.accessEpoch += 1;
     return null;
   }
-  // 停止中の常駐の再開は、停止の前に受け付けた未配達の相談ルームの発言を、届けない記録にして保存してから行う（保存できなければ再開しない）。
-  function setStopped(id, stopped) {
-    const entry = entries.get(id);
-    if (stopped || !beforeResume || !entry || !entry.record.stopped) return applyStopped(id, stopped);
-    return Promise.resolve().then(() => beforeResume(id)).then(() => applyStopped(id, stopped));
-  }
+  function setStopped(id, stopped) { return applyStopped(id, stopped); }
 
   function applyStopped(id, stopped) {
     const entry = entries.get(id);
@@ -584,6 +579,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const keepPane = !stopped && entry.record.stopped && !!entry.record.termId && !!entry.token && !entry.needsRestart && steps?.isDiscarded(entry, entry.token) !== true;
     if (!stopped) retry(candidate, { keepPane });
     candidate.record.stopped = stopped;
+    // 停止を受け付けた回数。運用記録に永続化する。相談ルームが、停止の前に受け付けた未配達を再開後に届けない判定と、配達の途中で停止と再開が済んだことの判定に使う。
+    if (stopped) candidate.record.stopCount = (entry.record.stopCount || 0) + 1;
     steps?.abortForStop(entry, candidate.record, { resume: !stopped }); // 引き継ぎの途中の停止は、引き継ぎをやめて元の会話を保つ（外す候補のトークンも同じ保存で残す）。
     if (!entry.corrupt) {
       try { files.save(candidate.record); } catch (error) {
@@ -592,7 +589,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       }
     }
     entry.revision++;
-    if (stopped) entry.stopRevision = (entry.stopRevision || 0) + 1; // 停止を受け付けた回数。配達の途中で停止と再開が済んだことを、配達の側が見分ける。
     entry.accessEpoch += 1; // 停止・再開のどちらも、それより前に受け付けた入口の要求を無効にする。
     if (stopped) entry.accessHold = true;
     steps?.commitAbort(entry); // 保存に成功してから、実行中の引き継ぎの値を戻す（保存に失敗したときは、確認と期限をそのまま続ける）。
@@ -706,8 +702,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     // 定義が残っている常駐は、ここでは止めない（保持役のペインは裏で動き続ける。保持役を使わない起動では、ペインはアプリの終了処理 cleanupPtys が通常のペインと同じく終了し、次の起動で記録の会話 ID から起動し直す）。定義の読み込みに失敗しているとき（validDefinitions が false）は、何も終了しない。
     // 引き継ぎ（#731）の入口。端末への入力の入口・画面からの操作から呼ぶ。引き継ぎを使わない構成では何もしない。
     // いま届けてよいか（#733 見回り・#734 相談ルーム向け）。定義 ID で引き、だめなら理由を返す。待ち行列は持たない。
-    /** 停止を受け付けた回数（相談ルームが、配達の間に停止と再開が済んだかを見分ける）。 */
-    stopRevision(id) { const entry = typeof id === 'string' ? entries.get(id) : null; return entry ? entry.stopRevision || 0 : 0; },
+    /** 停止を受け付けた回数（運用記録に永続化した値。相談ルームが、受け付けより前の停止と、配達の間の停止と再開を見分ける）。 */
+    stopRevision(id) { const entry = typeof id === 'string' ? entries.get(id) : null; return entry ? entry.record.stopCount || 0 : 0; },
     async canDeliver(id) {
       const entry = typeof id === 'string' ? entries.get(id) : null;
       if (!entry || !entry.desired || !steps) return { ok: false, reason: 'not-found', message: DELIVERY_REASONS['not-found'] };

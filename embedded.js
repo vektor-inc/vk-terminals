@@ -41,7 +41,7 @@
 // 渡す「起動時の PATH」は、この入口を require した時点のホストの PATH になる。
 //
 // main.js は require した時点で起動処理を登録する作りのため、オプションを先に保存してから require する。
-const { setEmbeddedOptions } = require('./utils/runtimeOptions');
+const { setEmbeddedOptions, prepareForExit } = require('./utils/runtimeOptions');
 
 let started = false;
 
@@ -52,4 +52,12 @@ function start(options) {
   require('./main');
 }
 
-module.exports = { start };
+/**
+ * 呼び出し側（ホスト）が、アプリを直接終了する（app.exit・process.exit など、before-quit を通らない経路）直前に、await して呼ぶ。
+ * 相談ルームの受け付け済みの保存と、始めた配達の結果の保存が終わるのを待つ（最長 5 秒）。呼んだあとは、相談ルームは新しい発言を受け付けない。
+ * 通常の終了（app.quit）と、VK Terminals の設定・自己更新からの再起動は、この呼び出しなしで同じ待ちを行う。
+ * @returns {Promise<void>}
+ */
+function prepareForExitOfHost() { return prepareForExit(); }
+
+module.exports = { start, prepareForExit: prepareForExitOfHost };

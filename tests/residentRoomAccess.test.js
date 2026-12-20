@@ -41,7 +41,8 @@ async function fixture(t) {
   const sockets = tempDirectory(t, 'rs-');
   const owners = new Map([[`one:${TOKEN}`, '1'], [`two:${OTHER}`, '3']]);
   const control = { epoch: 1, onDefinitions: null, delivered: [] };
-  const room = createResidentRoom({ files: createRoomFiles(data), listDefinitions: () => { control.onDefinitions?.(); return { agents: AGENTS }; }, isStopped: () => false,
+  const files = createRoomFiles(data);
+  const room = createResidentRoom({ files, listDefinitions: () => { control.onDefinitions?.(); return { agents: AGENTS }; }, isStopped: () => false,
     canDeliver: async () => ({ ok: true }), deliver: async (id, text) => { control.delivered.push({ id, text }); return { status: 'delivered' }; }, maxRounds: () => 10, autoPump: false, warn: () => {} });
   const access = createResidentPaneAccess({
     resolveSource: ({ residentId, ownerToken }) => {
@@ -57,7 +58,7 @@ async function fixture(t) {
     access.issue({ residentId, ownerToken, file });
     return { file, ...JSON.parse(fs.readFileSync(file, 'utf8')) };
   };
-  return { access, room, owners, control, issue, data };
+  return { access, room, owners, control, issue, data, files };
 }
 
 test('入口: 投稿の発言者は、資格情報から本体が決めた常駐（名前・ID）になる。新しいスレッドと返事の両方', async t => {
@@ -266,4 +267,44 @@ test('入力の形が正しくないときの案内（400）は、操作ごと�
   const read = await answer('/read', { pane: 'x' });
   assert.ok(read.includes('pane') && !read.includes('送る文章'), read);
   assert.ok(await answer('/post', { text: 'x', thread: 5 }) === post, '同じ操作の案内は同じ');
+});
+
+test('入口: 一覧と履歴は、取得を待っている間に送信元が失効したら、応答の直前の確認で内容を返さない（403・source-expired）', async t => {
+  const f = await fixture(t);
+  const one = f.issue('one', TOKEN);
+  const posted = await request(one.socket, one.credential, '/post', { text: '@別の常駐 相談です' });
+  for (const [operation, method, body] of [['/threads', 'listForResident', {}], ['/thread', 'readForResident', { thread: posted.value.thread }]]) {
+    const original = f.room[method].bind(f.room);
+    let release;
+    f.room[method] = (...args) => new Promise(resolve => { release = () => original(...args).then(resolve); });
+    const waiting = request(one.socket, one.credential, operation, body);
+    while (!release) await new Promise(resolve => setImmediate(resolve));
+    f.owners.delete(`one:${TOKEN}`); // 取得を待っている間に、送信元が失効した
+    release();
+    const answer = await waiting;
+    assert.equal(answer.status, 403, operation);
+    assert.equal(answer.value.reason, 'source-expired');
+    assert.equal(JSON.stringify(answer.value).includes('相談です'), false, '内容を返さない');
+    f.owners.set(`one:${TOKEN}`, '1');
+    f.room[method] = original;
+  }
+});
+
+test('入口: 投稿は、保存の準備を待っている間に送信元が失効したら、何も記録せず 403（source-expired）を返す', async t => {
+  const f = await fixture(t);
+  const one = f.issue('one', TOKEN);
+  const files = f.files;
+  const original = files.save.bind(files);
+  let release;
+  files.save = (thread, options) => new Promise((resolve, reject) => { release = () => original(thread, options).then(resolve, reject); });
+  const waiting = request(one.socket, one.credential, '/post', { text: '@別の常駐 相談です' });
+  while (!release) await new Promise(resolve => setImmediate(resolve));
+  f.owners.delete(`one:${TOKEN}`);
+  release();
+  const answer = await waiting;
+  assert.equal(answer.status, 403);
+  assert.equal(answer.value.reason, 'source-expired');
+  files.save = original;
+  f.owners.set(`one:${TOKEN}`, '1');
+  assert.equal((await f.room.list()).threads.length, 0, '何も記録しない');
 });

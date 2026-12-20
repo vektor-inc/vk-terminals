@@ -264,6 +264,13 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     return finishRollback(entry);
   }
 
+  // 入力を預かり始めるときの入力先。ペイン番号と CLI の持ち主トークンに加え、本体が、端末・CLI の世代などを控える（要点の依頼と相談ルームの配達が、同じ控えと照合を使う）。
+  function forwardTargetOf(entry) {
+    const target = { termId: entry.record.termId, token: entry.token };
+    try { if (typeof deps.captureForwardTarget === 'function') target.handle = deps.captureForwardTarget({ record: { ...entry.record }, token: entry.token }); } catch (error) { console.warn('Resident handoff forward target:', error.message); }
+    return target;
+  }
+
   // 依頼の貼り付け中に打たれた文字を、自動で入れた分を除いた（または届いた）あとで、順番どおり旧 CLI へ渡す。
   // 依頼を取り除けたか確かめられなかったとき（unconfirmed）・預かった時のペインと CLI がいまは入力先でないときは、旧 CLI へ渡さず、書く欄へ回して利用者に確かめてもらう。
   // 書く欄へ回すときは、貼り付けとして預かったものだけ、貼り付けの印で囲む（複数行の改行を保つ）。
@@ -277,7 +284,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     const sameTarget = !target || (entry.record.termId === target.termId && entry.token === target.token);
     if (status !== 'unconfirmed' && sameTarget) {
       let forwarded = false;
-      try { forwarded = deps.forwardInput({ record: { ...entry.record }, chunks }) === true; } catch (error) { console.warn('Resident handoff forward:', error.message); }
+      // 入力先の控え（target.handle）を、本体の照合へ渡す。確かめられなければ、書き込まず false（下の、書く欄へ回す処理に進む）。
+      try { forwarded = deps.forwardInput({ record: { ...entry.record }, chunks, target: target?.handle }) === true; } catch (error) { console.warn('Resident handoff forward:', error.message); }
       if (forwarded) return;
     }
     entry.heldInput = [...(entry.heldInput || []), ...chunks.map((chunk, index) => (pastes[index] === true && !chunk.startsWith('\x1b[200~') ? `\x1b[200~${chunk}\x1b[201~` : chunk))];
@@ -349,7 +357,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     let status = 'not-sent';
     let settleRequest = () => {};
     entry.requestSettled = new Promise(resolve => { settleRequest = resolve; }); // 貼り付けの後始末が済むのを待つ側（スマートフォンの送信）へ知らせる。
-    const forwardTarget = { termId: record.termId, token: entry.token };
+    const forwardTarget = forwardTargetOf(entry);
     entry.requestingSummary = true; // この間の打鍵は取りやめとして記録し、自動で入れた分を除いてから、順番どおり旧 CLI へ渡す。
     try {
       status = await deps.requestSummary({ record: { ...record }, requestId, text: policy.summaryRequestText(requestId), snapshot,
@@ -869,12 +877,12 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       if (deliveryEpoch && epoch === null) return { status: 'not-sent', reason: 'definition-changed' };
       const revision = entry.revision;
       const termId = entry.record.termId;
-      const forwardTarget = { termId, token: entry.token };
-      const stopMark = entry.stopRevision || 0; // 最初の画面確認より前に控える。配達の間に停止と再開が済んでも、停止があったことを理由として返す。
+      const forwardTarget = forwardTargetOf(entry);
+      const stopMark = entry.record.stopCount || 0; // 最初の画面確認より前に控える。配達の間に停止と再開が済んでも、停止があったことを理由として返す。
       const inputMark = readInputRevision(termId);
       const staleReason = () => {
         if (!entry.desired) return 'not-found';
-        if (entry.record.stopped || (entry.stopRevision || 0) !== stopMark) return 'stopped';
+        if (entry.record.stopped || (entry.record.stopCount || 0) !== stopMark) return 'stopped';
         if (!current(entry, revision) || (deliveryEpoch && deliveryEpoch(entry) !== epoch)) return 'definition-changed';
         return null;
       };

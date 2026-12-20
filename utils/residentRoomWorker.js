@@ -5,12 +5,12 @@ const { parentPort, workerData } = require('node:worker_threads');
 const { createRoomCore } = require('./residentRoomCore');
 
 const core = createRoomCore(workerData.dataDirectory);
-const OPERATIONS = new Set(['loadIndex', 'loadOne', 'read', 'save']);
+const OPERATIONS = new Set(['loadIndex', 'loadOne', 'read', 'prepare', 'summarize']);
 
 parentPort.on('message', ({ id, op, args }) => {
   try {
     if (!OPERATIONS.has(op)) throw new Error('unknown room operation');
-    parentPort.postMessage({ id, ok: true, value: core[op](...args) });
+    parentPort.postMessage({ id, ok: true, value: op === 'summarize' ? core.summarizeThread(...args) : core[op](...args) });
   } catch (error) {
     parentPort.postMessage({ id, ok: false, error: { message: error && error.message, code: error && error.code, kind: error && error.kind } });
   }

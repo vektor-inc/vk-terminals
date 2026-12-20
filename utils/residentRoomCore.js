@@ -10,6 +10,7 @@
 //     ファイルが無い（kind: missing）、一時的な入出力の失敗（kind: temporary。壊れたものとは扱わず、次の読み込みで直る）。
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { atomicWrite } = require('./residentAgentFiles');
 const { trustedResidentFolder, readSmallPrivateFile } = require('./residentHandoffFiles');
 const { normalizeDeliveryText } = require('./paneSend');
@@ -41,8 +42,9 @@ function fail() { throw new Error('invalid room thread'); }
 function normalizeDelivery(item, messageCount) {
   if (!item || typeof item.key !== 'string' || !item.key || item.key.length > 400 || typeof item.to !== 'string' || !item.to || item.to.length > MAX_NAME_CHARS || !['message', 'limit'].includes(item.kind)
     || !DELIVERY_STATES.includes(item.state) || !isTime(item.at) || (item.kind === 'message' && !(Number.isSafeInteger(item.seq) && item.seq >= 1 && item.seq <= messageCount))
-    || !(item.reason === undefined || typeof item.reason === 'string') || !(item.doneAt === undefined || isTime(item.doneAt))) fail();
-  return { key: item.key, to: item.to, kind: item.kind, ...(item.kind === 'message' ? { seq: item.seq } : {}), state: item.state, at: item.at,
+    || !(item.reason === undefined || typeof item.reason === 'string') || !(item.doneAt === undefined || isTime(item.doneAt)) || !(item.stop === undefined || isCount(item.stop))) fail();
+  // stop: 受け付けた時点の、宛先が停止された回数（常駐の運用記録の stopCount）。配達の直前に、いまの回数と比べる。無いものは 0 として扱う。
+  return { key: item.key, to: item.to, kind: item.kind, ...(item.kind === 'message' ? { seq: item.seq } : {}), state: item.state, at: item.at, ...(item.stop ? { stop: item.stop } : {}),
     ...(item.reason ? { reason: item.reason.slice(0, 100) } : {}), ...(item.doneAt ? { doneAt: item.doneAt } : {}) };
 }
 
@@ -125,6 +127,14 @@ function normalizeEntry(value) {
     unread: value.unread.map(item => ({ to: item.to, at: item.at })), sending: value.sending }, fingerprint: value.fingerprint };
 }
 
+function writeTemporary(file, text) {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  const descriptor = fs.openSync(temporary, 'wx', 0o600);
+  try { fs.writeFileSync(descriptor, text); } catch (error) { fs.closeSync(descriptor); fs.rmSync(temporary, { force: true }); throw error; }
+  fs.closeSync(descriptor);
+  return temporary;
+}
+
 function fingerprintOf(stat) { return `${stat.size}:${stat.mtimeMs}:${stat.ino}`; }
 
 /** 読めない理由を 3 つに分ける。ファイルが無い（missing）・一時的な入出力の失敗（temporary）・形式や検査の拒否（corrupt）。 */
@@ -174,14 +184,15 @@ function createRoomCore(dataDirectory) {
       const entry = normalizeEntry(JSON.parse(readSmallPrivateFile(sidecarOf(id), MAX_SIDECAR_BYTES)));
       if (entry.summary.id === id && entry.fingerprint === fingerprintOf(stat)) return { summary: entry.summary };
     } catch (_) { /* 要約が無い・壊れている・古い: 本文から作り直す */ }
-    try {
-      const summary = summarize(readThread(id));
-      writeSidecar(summary, fingerprintOf(fs.statSync(file)));
-      return { summary, rebuilt: true };
-    } catch (error) {
-      if (error.kind !== 'missing' && error.kind !== 'temporary') console.warn('Resident room thread skipped:', id, error.message);
-      return { kind: error.kind || 'corrupt', rebuilt: true };
+    // 本文の検証と、要約の保存を分ける。本文を読めて検証も済んだなら、そのあとの指紋の取得・要約の保存が失敗しても、メモリ用の要約は返す。
+    let summary;
+    try { summary = summarize(readThread(id)); } catch (error) {
+      const kind = error.kind || kindOf(error);
+      if (kind !== 'missing' && kind !== 'temporary') console.warn('Resident room thread skipped:', id, error.message);
+      return { kind, rebuilt: true };
     }
+    try { writeSidecar(summary, fingerprintOf(fs.statSync(file))); } catch (error) { console.warn('Resident room index save:', error.message); }
+    return { summary, rebuilt: true };
   }
 
   return {
@@ -219,11 +230,13 @@ function createRoomCore(dataDirectory) {
     /** 1 つのスレッドの本文を読む。例外には kind（missing・corrupt・temporary）が付く。 */
     read(id) { return readThread(id); },
     /**
-     * スレッドを保存して、そのスレッドの要約を書く。大きさが上限を超えるときは code: 'too-large' の例外（何も書かない）。
+     * 保存の準備。スレッドの検査・直列化・大きさの確認・一時ファイル（本文と要約）の書き込みまでを行い、公開（publish）はしない。
+     * 大きさが上限を超えるときは code: 'too-large' の例外（何も書かない）。
      * reserve が true（投稿の受け付け）のときは、このスレッドの未読・配達中の項目の最終状態と停止の分を、上限の内側に空けておく。
-     * @returns {object} 保存後の要約
+     * 要約には、公開後のファイルの指紋を入れる（名前の付け替えでは、大きさ・更新時刻・inode は変わらない）。
+     * @returns {{summary: object, file: string, sidecarFile: string, temporaryThread: string, temporarySidecar: string|null}} 準備した内容（publish か discard へ渡す）
      */
-    save(thread, { reserve = false } = {}) {
+    prepare(thread, { reserve = false } = {}) {
       const checked = validateThread(thread, thread.id);
       const text = JSON.stringify(checked) + '\n';
       const summary = summarize(checked);
@@ -231,12 +244,35 @@ function createRoomCore(dataDirectory) {
       const limit = reserve ? MAX_WRITE_BYTES - RESERVE_BASE_BYTES - RESERVE_PER_OPEN_BYTES * openCount : MAX_WRITE_BYTES;
       if (Buffer.byteLength(text, 'utf8') > limit) throw Object.assign(new Error('room thread too large'), { code: 'too-large' });
       const file = fileOf(thread.id);
-      atomicWrite(file, text);
-      let fingerprint = 'unknown';
-      try { fingerprint = fingerprintOf(fs.statSync(file)); } catch (_) { /* 次の読み直しで作り直す */ }
-      writeSidecar(summary, fingerprint);
-      return summary;
+      const sidecarFile = sidecarOf(thread.id);
+      const temporaryThread = writeTemporary(file, text);
+      let temporarySidecar = null;
+      try {
+        let fingerprint = 'unknown';
+        try { fingerprint = fingerprintOf(fs.statSync(temporaryThread)); } catch (_) { /* 次の読み直しで作り直す */ }
+        try { temporarySidecar = writeTemporary(sidecarFile, JSON.stringify({ version: 1, fingerprint, ...summary }) + '\n'); } catch (error) { console.warn('Resident room index save:', error.message); }
+      } catch (error) { fs.rmSync(temporaryThread, { force: true }); throw error; }
+      return { summary, file, sidecarFile, temporaryThread, temporarySidecar };
     },
+    /** 準備した内容を公開する（名前の付け替えだけ。待たない）。本文の公開に失敗したら例外（呼び出し側が discard する）。要約の公開に失敗しても、本文は有効（次の読み込みで作り直す）。 */
+    publish(prepared) {
+      fs.renameSync(prepared.temporaryThread, prepared.file);
+      if (prepared.temporarySidecar) {
+        try { fs.renameSync(prepared.temporarySidecar, prepared.sidecarFile); } catch (error) { console.warn('Resident room index save:', error.message); fs.rmSync(prepared.temporarySidecar, { force: true }); }
+      }
+      return prepared.summary;
+    },
+    /** 準備した内容を、公開せずに片付ける（一時ファイルを消す）。 */
+    discard(prepared) {
+      for (const name of [prepared.temporaryThread, prepared.temporarySidecar]) { if (name) { try { fs.rmSync(name, { force: true }); } catch (_) { /* 残っても、一覧の対象にならない */ } } }
+    },
+    /** 保存（準備と公開を続けて行う）。 @returns {object} 保存後の要約 */
+    save(thread, options = {}) {
+      const prepared = this.prepare(thread, options);
+      try { return this.publish(prepared); } catch (error) { this.discard(prepared); throw error; }
+    },
+    /** スレッドの要約を作る（本文は変えない）。 */
+    summarizeThread(thread) { return summarize(thread); },
     /** 置き場を使えるか（作れて、信頼できるか）。 */
     canUse() { try { folder(); return true; } catch (_) { return false; } },
   };

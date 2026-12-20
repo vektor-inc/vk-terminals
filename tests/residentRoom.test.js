@@ -802,21 +802,80 @@ test('宛先の停止と再開: 配達の待ち中（状態の確認中）に停
   assert.equal(f.state.delivered.length, 0);
 });
 
-test('宛先の停止と再開: 再開の前に、停止の前に受け付けた未配達を届けない記録にして保存する。保存できなければ拒否する（再開を保留できる）', async t => {
+test('宛先の停止と再開: 停止の前に受け付けた未配達は、再開後に届けない（届けない記録にして保存する）。停止のあとに受け付けた分は届く', async t => {
   const f = roomFixture(t);
-  const posted = await post(f, f.resident('ueki', 'Ueki'), '@和田 お願い');
-  const original = f.files.save;
-  f.files.save = async () => { throw new Error('disk full'); };
-  await assert.rejects(f.room.settleStop('wada'), /disk full/);
-  f.files.save = original;
-  assert.equal((await f.room.readFull(posted.thread)).thread.deliveries[0].state, 'unread', '保存できなかったときは変えない');
-  await f.room.settleStop('wada');
-  const item = (await f.room.readFull(posted.thread)).thread.deliveries[0];
+  const before = await post(f, f.resident('ueki', 'Ueki'), '@和田 停止の前の発言');
+  assert.equal((await f.room.readFull(before.thread)).thread.deliveries[0].stop, undefined, '停止の回数が 0 のときは印を付けない');
+  f.state.stops.wada = 1; // 停止を受け付けた（回数は運用記録に永続化される）。再開は済んでいる（isStopped は偽）
+  const after = await post(f, f.resident('ueki', 'Ueki'), '@和田 再開のあとの発言');
+  assert.equal((await f.room.readFull(after.thread)).thread.deliveries[0].stop, 1, '受け付けたときの停止の回数を持つ');
+  await f.room.pump();
+  assert.deepEqual(f.state.delivered.map(item => item.text.includes('再開のあとの発言')), [true], '再開のあとの発言だけ届く');
+  assert.equal(f.state.delivered.length, 1);
+  const item = (await f.room.readFull(before.thread)).thread.deliveries[0];
   assert.deepEqual([item.state, item.reason], ['dropped', 'recipient-stopped']);
-  const stored = JSON.parse(fs.readFileSync(path.join(f.directory, 'resident-agents', `room-${posted.thread}.json`), 'utf8'));
-  assert.equal(stored.deliveries[0].state, 'dropped', '再開の前に、保存されている');
+  const stored = JSON.parse(fs.readFileSync(path.join(f.directory, 'resident-agents', `room-${before.thread}.json`), 'utf8'));
+  assert.equal(stored.deliveries[0].state, 'dropped', '保存されている');
+});
+
+test('宛先の停止と再開: 起動し直したあとも、停止の前に受け付けた未配達は届かない。再開の前に保存を待つ必要はない', async t => {
+  const f = roomFixture(t);
+  const posted = await post(f, f.resident('ueki', 'Ueki'), '@和田 停止の前の発言');
+  f.state.stops.wada = 2;
+  const restarted = f.make();
+  await restarted.pump();
+  assert.equal(f.state.delivered.length, 0);
+  assert.equal((await restarted.readFull(posted.thread)).thread.deliveries[0].reason, 'recipient-stopped');
+});
+
+test('宛先の停止と再開: 相談ルームを使えない起動（所有権なし）のあいだに停止と再開が済んでも、使えるようになったとき、停止の前の未読は届かない', async t => {
+  const f = roomFixture(t);
+  const posted = await post(f, f.resident('ueki', 'Ueki'), '@和田 停止の前の発言');
+  const other = createRoomFiles(f.directory); // 別の起動が相談ルームを使っている
+  f.files.releaseOwnership();
+  const second = createResidentRoom({ files: other, retryOwnershipMs: 0, listDefinitions: () => ({ agents: AGENTS }), isStopped: () => false, canDeliver: async () => ({ ok: true }),
+    deliver: async (id, text) => { f.state.delivered.push({ id, text }); return { status: 'delivered' }; }, maxRounds: () => 10, stopMark: id => f.state.stops[id] || 0, autoPump: false, warn: () => {} });
+  other.releaseOwnership();
+  const holder = createRoomFiles(f.directory);
+  assert.equal(holder.acquireOwnership().ok, true);
+  assert.equal((await second.list()).reason, 'room-owned-elsewhere', '使えない間は、利用不可を返す');
+  f.state.stops.wada = 1; // この間に、停止と再開が済んだ（再開は止められない）
+  holder.releaseOwnership();
+  await second.pump();
+  assert.equal(f.state.delivered.length, 0, '使えるようになっても、停止の前の未読は届かない');
+  assert.equal((await second.readFull(posted.thread)).thread.deliveries[0].reason, 'recipient-stopped');
+  other.releaseOwnership(); await other.close();
+});
+
+test('宛先の停止と再開: 停止の回数で比べるため、時計が戻っても・同じ時刻でも、再開のあとの発言は届き、停止の前の発言は届かない', async t => {
+  const f = roomFixture(t);
+  const old = await post(f, f.resident('ueki', 'Ueki'), '@和田 停止の前の発言');
+  f.state.stops.wada = 1;
+  const clock = f.state.time;
+  f.room = f.make(); // 同じ保存先を読み直す
+  // 時計を、停止の前の発言より前へ戻す（同じ時刻でも同じ）。回数で比べるため、結果は変わらない。
+  let fixedTime = 5;
+  const rebuilt = createResidentRoom({ files: f.files, retryOwnershipMs: 0, listDefinitions: () => ({ agents: AGENTS }), isStopped: () => false, canDeliver: async () => ({ ok: true }),
+    deliver: async (id, text) => { f.state.delivered.push({ id, text }); return { status: 'delivered' }; }, maxRounds: () => 10, stopMark: id => f.state.stops[id] || 0, now: () => fixedTime, uuid: () => uuidOf(++f.state.uuid + 100), autoPump: false, warn: () => {} });
+  const after = await rebuilt.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 再開のあとの発言' });
+  assert.ok(fixedTime < clock, '時計は、停止の前の発言より前');
+  await rebuilt.pump(); // 1 回に 1 スレッド分だけ届ける。時計が戻っているため、再開のあとの発言が先に届く
+  await rebuilt.pump();
+  assert.deepEqual(f.state.delivered.map(item => item.text.includes('再開のあとの発言')), [true]);
+  assert.equal((await rebuilt.readFull(old.thread)).thread.deliveries[0].state, 'dropped');
+  assert.equal((await rebuilt.readFull(after.thread)).thread.deliveries[0].state, 'delivered');
+});
+
+test('宛先の停止と再開: 停止中の宛先への投稿は、記録だけにして、再開しても届け直さない（既存の仕様）', async t => {
+  const f = roomFixture(t);
+  f.state.stopped.add('wada');
+  const posted = await post(f, f.resident('ueki', 'Ueki'), '@和田 停止中の発言');
+  assert.equal(posted.mentions[0].status, 'stopped');
+  f.state.stopped.delete('wada');
+  f.state.stops.wada = 1;
   await f.room.pump();
   assert.equal(f.state.delivered.length, 0);
+  assert.equal((await f.room.readFull(posted.thread)).thread.deliveries.length, 0);
 });
 
 test('配達の候補: 先頭の 50 件が処理中・滞留していても、別の宛先の未読は届く（索引は宛先ごとの未読の全件を持つ）', async t => {

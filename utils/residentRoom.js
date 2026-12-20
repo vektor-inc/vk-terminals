@@ -7,22 +7,30 @@
 //     メモリには、スレッドの要約と宛先別の未読の索引だけを持つ。本文は、1 件の閲覧・投稿・配達に必要なスレッドだけを読み、少数だけ覚えておく。一覧と、未読の無い周期は、本文を読まない。
 //   - 二重起動（#455）でも、相談ルームの所有権を取れた起動だけが使える。取れなかった起動は、すべての入口が理由つきの利用不可を返し、配達も始めない。
 //   - 受け付けた発言の配達の結果と停止を保存できるよう、投稿の受け付けのときに、そのための領域を上限の内側に空けておく。
-//   - 投稿は、検査 → メンションの解釈 → 保存、の順。保存に成功したときだけ受け付ける。保存は非同期（ワーカーで行う）で、同じスレッドへの操作は 1 つずつ順に行う（途中で別の投稿・停止・配達の記録が割り込まない）。
-//     常駐からの投稿は、保存の直前にもう一度、送信元がいまも有効か（isCurrent）を確かめる。
+//   - 書き込みの経路は 1 つ。投稿・停止・配達の予約（sending）・配達の結果・取り下げ・再試行・終了時の保存は、すべてスレッドごとの順番待ち（exclusive）に通し、
+//     順番が来てから最新の本文を読み、その場で変更を組み立てて保存する。順番待ちの外で控えた本文を保存する経路は無い。
+//   - 投稿は、検査 → 本文の読み取り → 定義の読み取り・メンションの解釈・保存する内容の組み立て（待ちを挟まない 1 区間）→ 保存、の順。保存に成功したときだけ受け付ける。保存は非同期（ワーカーで行う）。
+//     保存の準備（検査・直列化・一時ファイル）のあと、公開（名前の付け替え）の直前に、待たずに、送信元がいまも有効か（isCurrent）と、宛先を解釈した定義が変わっていないかを確かめる。
+//     送信元が失効していれば何も記録せず、定義が変わっていれば保存する内容を作り直す。
 //   - 要約（一覧と宛先別の未読の写し）は、配達する宛先と候補のスレッドを選ぶためだけに使う。配達・状態の更新は、スレッドの本文で宛先・種類・状態を確かめてから行う。
-//   - アプリの終了時は、受け付けた保存がすべて終わるのを待つ（close）。
+//   - アプリの終了・再起動のときは、新しい受け付けを止め、受け付けた保存と、始めた配達の後始末・結果の保存がすべて終わるのを待つ（close。何度呼んでも 1 回だけ行う）。
 //   - 配達はメンションされた常駐だけ。受信者ごとに、未読の項目（deliveries）を持つ。配達は、待機中になった時点（canDeliver が ok）で、1 回に 1 スレッド分だけ行う。
 //     配達の直前に項目を sending として保存し、届いたか確認できなかったときは unconfirmed のまま自動では送り直さない（二重配達の防止）。
 //     書き込み前に断られたときだけ unread へ戻し、次の機会に届ける。アプリが途中で終了して sending が残ったときは、起動時に unconfirmed とする。
 //   - 往復の上限: 常駐のメンション付き発言（有効な宛先が 1 つ以上あるもの）2 件で 1 往復。上限に当たる発言までは届け、参加している常駐へ止まるよう 1 回だけ伝える（kind: 'limit'）。
 //     以後の発言は、人のものも含め、記録だけで届けない。
 //   - 人が止めたスレッドは、未配達の分も以後の発言も届けない。配達の直前（sending にする前・本文を書く前・Enter の前）にも確かめる。
+//   - 宛先の常駐が停止されたとき、その前に受け付けた未配達は、再開後も届けない。項目には、受け付けたときの宛先の停止回数（stop）を持たせ、配達の直前に、いまの停止回数（stopMark。常駐の運用記録に永続化している）と比べる。
+//     時刻ではなく回数で比べるため、時計の変更や同じ時刻の影響を受けず、相談ルームを使えなかった起動のあとでも同じ判定になる。
 const { randomUUID } = require('node:crypto');
 const { validateMessage } = require('./paneSend');
 const { parseMentions } = require('./residentRoomMentions');
 const { composeNewMessages, composeLimitNotice } = require('./residentRoomText');
 const { maxCountedMessages, normalizeMaxRounds } = require('./residentRoomPolicy');
 const { THREAD_ID, MAX_MESSAGES, summarize } = require('./residentRoomFiles');
+
+// 投稿の組み立てを、宛先の定義が変わったときにやり直す回数の上限。
+const MAX_REBUILDS = 3;
 
 const MAX_THREADS = 1000;
 const MAX_LIST = 30;
@@ -62,7 +70,7 @@ const RESIDENT_HINTS = Object.freeze({
 });
 
 const MENTION_MESSAGES = Object.freeze({
-  queued: '記録しました。相手が待機中になったときに届けます。',
+  queued: '記録しました。相手が待機中になったときに届けます。その前に相手が止められると、届きません。',
   self: '自分自身へのメンションは届けません。',
   'not-found': 'この名前の常駐エージェントはいません。発言は記録しましたが、誰にも届きません。名前を確かめて、投稿し直してください。',
   ambiguous: 'この名前に当たる常駐エージェントが複数あり、宛先を決められません。発言は記録しましたが、届きません。',
@@ -89,7 +97,7 @@ const clean = (value, chars) => Array.from(String(value).replace(INVISIBLE, ' ')
  * @param {() => number} deps.maxRounds 往復の上限（設定。呼ぶたびに最新を返す）
  * @param {(change: {threadId: string}) => void} [deps.notify] 変更の通知
  * @param {boolean} [deps.autoPump] 投稿のあとに配達を試みるか（既定 true。テストで切る）
- * @param {(id: string) => number} [deps.stopMark] 宛先が停止された回数（配達の間に停止と再開が済んだかを見分ける）
+ * @param {(id: string) => number} [deps.stopMark] 宛先が停止された回数（常駐の運用記録に永続化した値。受け付けより前の停止の分を届けない判定と、配達の間に停止と再開が済んだかの判定に使う）
    * @param {number} [deps.retryOwnershipMs] 所有権を取れなかったとき、取り直すまでの間隔
  */
 function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, deliver, maxRounds, notify = () => {}, now = Date.now, uuid = randomUUID, autoPump = true, warn = console.warn, retryOwnershipMs = 5000, stopMark = () => 0 }) {
@@ -108,9 +116,14 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   // スレッドごとの操作の順番待ち（同じスレッドへの投稿・停止・状態の更新を 1 つずつ行う）。
   const chains = new Map();
   const inflight = new Set();
+  // 進行中の配達（宛先ごとの 1 回の試み）。sending の保存から結果の保存まで、終了時に待つ対象にする。
+  const active = new Set();
+  // 進行中の本文の読み取り（同じスレッドの並行読み取りを 1 つにまとめる）。
+  const reading = new Map();
   let creating = 0;
   let loaded = false;
   let closed = false;
+  let closing = null;
   let readying = null;
   let blocked = null; // { reason, at }: 所有権を取れなかった・読み込めなかった直近の結果
   const delivering = new Set();
@@ -139,13 +152,18 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     }
   }
 
-  // 1 つのスレッドの本文。覚えていなければ読む。読めなければ例外（kind: 'missing'・'corrupt'・'temporary'）。
+  // 1 つのスレッドの本文。覚えていなければ読む（同じスレッドの並行読み取りは 1 つにまとめる）。読めなければ例外（kind: 'missing'・'corrupt'・'temporary'）。
   // 壊れていたものは一覧から外して報告し、無いものは忘れる。一時的な失敗は、状態を変えずに、次の機会に読み直す。
   async function bodyOf(id) {
     const held = dirty.get(id) || cache.get(id);
     if (held) { remember(held); return held; }
+    let reader = reading.get(id);
+    if (!reader) {
+      reader = files.read(id).finally(() => { if (reading.get(id) === reader) reading.delete(id); });
+      reading.set(id, reader);
+    }
     try {
-      const thread = await files.read(id);
+      const thread = await reader;
       const again = dirty.get(id) || cache.get(id); // 読んでいる間に、最新が保存されていたときは、そちらを使う
       if (again) { remember(again); return again; }
       remember(thread);
@@ -156,17 +174,23 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     }
   }
 
+  // スレッドの要約。大きなスレッドでも本体を止めないよう、ワーカーで作る（ワーカーを使えないときだけ、本体で作る）。
+  async function summaryOf(thread) {
+    try { return await files.summarize(thread); } catch (error) { warn('Resident room summary:', error.message); return summarize(thread); }
+  }
+
   // 保存して、要約を更新する。strict でなければ、保存に失敗してもメモリの状態は進め、保存を次の機会にやり直す。
-  async function commit(next, { reserve = false, strict = true } = {}) {
+  // guard は、公開の直前に待たずに確かめる条件（false なら公開せず、code: 'guard-rejected' で拒否する）。
+  async function commit(next, { reserve = false, strict = true, guard } = {}) {
     try {
-      const summary = await files.save(next, { reserve });
+      const summary = await files.save(next, { reserve, guard });
       summaries.set(next.id, summary);
       dirty.delete(next.id);
     } catch (error) {
-      if (strict) throw error;
+      if (strict || error.code === 'guard-rejected') throw error;
       warn('Resident room save:', error.message);
       dirty.set(next.id, next);
-      summaries.set(next.id, summarize(next));
+      summaries.set(next.id, await summaryOf(next));
     }
     remember(next);
   }
@@ -212,9 +236,19 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     return readying;
   }
 
+  // 保存に失敗して、メモリにだけ最新を持っているスレッドを、保存し直す。順番が来てから、そのときの最新の本文を取り直す（先に保存が成功して残っていなければ、何もしない）。
+  // 周期の再試行と、終了時の保存の両方が、この 1 つの経路を使う。
+  function flush(id) {
+    return exclusive(id, async () => {
+      const latest = dirty.get(id);
+      if (!latest) return;
+      await commit(latest, { strict: true });
+    });
+  }
+
   async function retryPending() {
-    for (const [id, thread] of [...dirty]) {
-      try { await exclusive(id, () => commit(thread, { strict: true })); } catch (error) { warn('Resident room save retry:', error.message); }
+    for (const id of [...dirty.keys()]) {
+      try { await flush(id); } catch (error) { warn('Resident room save retry:', error.message); }
       if (!dirty.has(id)) announce(id);
     }
     for (const id of [...unavailable]) {
@@ -252,6 +286,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
    * @param {{author: {kind: 'resident', id: string, name: string}|{kind: 'human'}, threadId?: string, text: string, isCurrent?: () => boolean}} request threadId を省くと新しいスレッドを始める
    */
   async function post({ author, threadId, text, isCurrent = () => true }) {
+    // 終了の手続きに入ったあとの新しい受け付けは、入口（ready）で断る。入口を通った投稿は、終了が保存まで待つ。
     const resident = author.kind === 'resident';
     const audience = resident ? 'resident' : 'human';
     const gate = await ready();
@@ -272,54 +307,82 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     if (created) creating += 1;
     try {
       return await exclusive(created ? fresh.id : threadId, async () => {
-        const definitions = listDefinitions();
-        if (!definitions) return refuse('definitions-unreadable', 'post', audience);
-        let base = fresh;
-        if (!created) { try { base = await bodyOf(threadId); } catch (error) { return refuse(reasonOf(error), 'post', audience); } }
-        if (base.messages.length >= MAX_MESSAGES) return refuse('thread-full', 'post', audience);
-        const next = clone(base);
-        const at = now();
-        const max = limitMax();
-        // 上限に達したあと、または設定を小さくして、すでに上限を超えていたあとの、常駐のメンション付き発言は、記録だけにする。
-        const over = !next.stopped && (next.limitReached || (resident && next.countedMessages >= max));
-        const mentions = parseMentions(validated.text, definitions.agents).map(mention => {
-          let status;
-          if (mention.status !== 'found') status = mention.status;
-          else if (resident && mention.id === author.id) status = 'self';
-          else if (next.stopped) status = 'thread-stopped';
-          else if (over) status = 'limit-reached';
-          else if (isStopped(mention.id)) status = 'stopped';
-          else status = 'queued';
-          return { name: clean(mention.name, 100) || '（不明）', ...(mention.id ? { id: mention.id } : {}), status };
-        });
-        const queued = mentions.filter(mention => mention.status === 'queued');
-        const counted = resident && queued.length > 0;
-        if (counted) next.countedMessages += 1;
-        const seq = next.messages.length + 1;
-        next.messages.push({ seq, at, author: resident ? { kind: 'resident', id: author.id, name: clean(author.name, 100) || '（名前なし）' } : { kind: 'human', name: HUMAN_NAME }, text: validated.text, mentions, counted });
-        if (!next.stopped && !over) {
-          if (resident && !next.participants.includes(author.id)) next.participants.push(author.id);
-          for (const mention of queued) if (!next.participants.includes(mention.id)) next.participants.push(mention.id);
+        // 組み立ての前提は、待ちのあとで読み直す。本文（待つ）→ 定義・メンションの解釈・保存する内容の組み立て（待たない 1 区間）→ 保存の準備（待つ）→ 公開の直前に確かめ直す、の順。
+        for (let attempt = 0; attempt < MAX_REBUILDS; attempt += 1) {
+          let base = fresh;
+          if (!created) { try { base = await bodyOf(threadId); } catch (error) { return refuse(reasonOf(error), 'post', audience); } }
+          if (base.messages.length >= MAX_MESSAGES) return refuse('thread-full', 'post', audience);
+          const definitions = listDefinitions();
+          if (!definitions) return refuse('definitions-unreadable', 'post', audience);
+          const built = buildPost({ base, definitions, author, resident, text: validated.text, created });
+          let rejected = null;
+          const guard = () => {
+            // 公開の直前（待たずに）送信元の有効性と、宛先を解釈した定義が変わっていないかを確かめる。
+            if (isCurrent() !== true) { rejected = 'source-expired'; return false; }
+            const latest = listDefinitions();
+            if (!latest || definitionKey(latest) !== built.definitionKey) { rejected = 'definitions-changed'; return false; }
+            return true;
+          };
+          try { await commit(built.next, { reserve: true, guard }); } catch (error) {
+            if (error.code === 'guard-rejected') {
+              if (rejected === 'definitions-changed') continue; // 定義が変わった。読み直して組み立て直す。
+              return refuse('source-expired', 'post', audience);
+            }
+            warn('Resident room save:', error.message);
+            return refuse(error.code === 'too-large' ? 'thread-full' : 'save-failed', 'post', audience);
+          }
+          announce(built.next.id);
+          kick();
+          return built.result;
         }
-        for (const mention of queued) next.deliveries.push({ key: `m${seq}:${mention.id}`, to: mention.id, kind: 'message', seq, state: 'unread', at });
-        // 上限に当たった（この発言が上限に当たる発言、または、すでに超えていた）。到達した時点の設定値を残し、参加している常駐へ、止まるよう 1 回だけ伝える。
-        const latchedNow = !next.stopped && !next.limitReached && resident && (over || (counted && next.countedMessages >= max));
-        if (latchedNow) {
-          next.limitReached = true;
-          next.limitReachedAtRounds = normalizeMaxRounds(maxRounds());
-          for (const id of next.participants) next.deliveries.push({ key: `limit:${id}`, to: id, kind: 'limit', state: 'unread', at });
-        }
-        next.updatedAt = at;
-        // 保存の直前に、送信元がいまも有効かを確かめる（受付のあとに、停止・再開・起動し直し・定義の変更があれば、何も記録しない）。
-        if (isCurrent() !== true) return refuse('source-expired', 'post', audience);
-        try { await commit(next, { reserve: true }); } catch (error) { warn('Resident room save:', error.message); return refuse(error.code === 'too-large' ? 'thread-full' : 'save-failed', 'post', audience); }
-        announce(next.id);
-        kick();
-        return { ok: true, thread: next.id, seq, created, ...mentionReport(mentions), stopped: next.stopped,
-          limit: { countedMessages: next.countedMessages, maxCountedMessages: next.limitReached ? maxCountedMessages(next.limitReachedAtRounds) : max, reached: next.limitReached, ...(next.limitReached ? { reachedAtRounds: next.limitReachedAtRounds } : {}),
-            ...(latchedNow && !over ? { reachedByThisMessage: true, note: LIMIT_REACHED_NOW } : {}) } };
+        return refuse('save-failed', 'post', audience);
       });
     } finally { if (created) creating -= 1; }
+  }
+
+  const definitionKey = definitions => JSON.stringify(definitions.agents.map(({ id, name }) => [id, name]));
+
+  // 投稿の組み立て（待たない）。いまの本文（base）と定義から、保存する内容と、投稿者へ返す結果を作る。
+  function buildPost({ base, definitions, author, resident, text, created }) {
+    const next = clone(base);
+    const at = now();
+    const max = limitMax();
+    // 上限に達したあと、または設定を小さくして、すでに上限を超えていたあとの、常駐のメンション付き発言は、記録だけにする。
+    const over = !next.stopped && (next.limitReached || (resident && next.countedMessages >= max));
+    const mentions = parseMentions(text, definitions.agents).map(mention => {
+      let status;
+      if (mention.status !== 'found') status = mention.status;
+      else if (resident && mention.id === author.id) status = 'self';
+      else if (next.stopped) status = 'thread-stopped';
+      else if (over) status = 'limit-reached';
+      else if (isStopped(mention.id)) status = 'stopped';
+      else status = 'queued';
+      return { name: clean(mention.name, 100) || '（不明）', ...(mention.id ? { id: mention.id } : {}), status };
+    });
+    const queued = mentions.filter(mention => mention.status === 'queued');
+    const counted = resident && queued.length > 0;
+    if (counted) next.countedMessages += 1;
+    const seq = next.messages.length + 1;
+    next.messages.push({ seq, at, author: resident ? { kind: 'resident', id: author.id, name: clean(author.name, 100) || '（名前なし）' } : { kind: 'human', name: HUMAN_NAME }, text, mentions, counted });
+    if (!next.stopped && !over) {
+      if (resident && !next.participants.includes(author.id)) next.participants.push(author.id);
+      for (const mention of queued) if (!next.participants.includes(mention.id)) next.participants.push(mention.id);
+    }
+    // 項目には、受け付けたときの宛先の停止回数を持たせる（停止の前に受け付けた未配達を、再開後に届けないため）。
+    const stamp = id => { const count = stopMark(id); return count > 0 ? { stop: count } : {}; };
+    for (const mention of queued) next.deliveries.push({ key: `m${seq}:${mention.id}`, to: mention.id, kind: 'message', seq, state: 'unread', at, ...stamp(mention.id) });
+    // 上限に当たった（この発言が上限に当たる発言、または、すでに超えていた）。到達した時点の設定値を残し、参加している常駐へ、止まるよう 1 回だけ伝える。
+    const latchedNow = !next.stopped && !next.limitReached && resident && (over || (counted && next.countedMessages >= max));
+    if (latchedNow) {
+      next.limitReached = true;
+      next.limitReachedAtRounds = normalizeMaxRounds(maxRounds());
+      for (const id of next.participants) next.deliveries.push({ key: `limit:${id}`, to: id, kind: 'limit', state: 'unread', at, ...stamp(id) });
+    }
+    next.updatedAt = at;
+    const result = { ok: true, thread: next.id, seq, created, ...mentionReport(mentions), stopped: next.stopped,
+      limit: { countedMessages: next.countedMessages, maxCountedMessages: next.limitReached ? maxCountedMessages(next.limitReachedAtRounds) : max, reached: next.limitReached, ...(next.limitReached ? { reachedAtRounds: next.limitReachedAtRounds } : {}),
+        ...(latchedNow && !over ? { reachedByThisMessage: true, note: LIMIT_REACHED_NOW } : {}) } };
+    return { next, result, definitionKey: definitionKey(definitions) };
   }
 
   async function listThreads(audience = 'human') {
@@ -402,7 +465,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     return exclusive(threadId, async () => {
       let base;
       try { base = await bodyOf(threadId); } catch (error) { if (strict) throw error; warn('Resident room read:', error.message); return 0; }
-      if (selector.onlyIf && !selector.onlyIf(base)) { summaries.set(threadId, summarize(base)); if (strict && selector.keys) throw new Error('delivery state changed'); return 0; }
+      if (selector.onlyIf && !selector.onlyIf(base)) { summaries.set(threadId, await summaryOf(base)); if (strict && selector.keys) throw new Error('delivery state changed'); return 0; }
       const next = clone(base);
       const at = now();
       let changed = 0;
@@ -414,7 +477,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
         changed += 1;
       }
       if (changed === 0 || (strict && selector.keys && changed !== selector.keys.length)) {
-        summaries.set(threadId, summarize(base));
+        summaries.set(threadId, await summaryOf(base));
         if (strict && selector.keys) throw new Error('delivery state changed');
         return 0;
       }
@@ -425,28 +488,25 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     });
   }
 
-  // 宛先の未読を、本文を確かめたうえで届けない記録にする。索引は、対象のスレッドを選ぶためだけに使う。
-  async function dropUnread(id, predicate, reason, onlyIf, { strict = false } = {}) {
-    for (const summary of [...summaries.values()]) {
-      if (!summary.unread.some(item => item.to === id) || !predicate(summary)) continue;
-      try { await setStates(summary.id, { to: id, from: ['unread'], onlyIf }, 'dropped', { reason, strict }); } catch (error) { if (strict) throw error; warn('Resident room drop:', error.message); }
+  // 宛先の未読を、スレッドごとに、本文を確かめたうえで届けない記録にする。threads は、要約から選んだ対象のスレッド（周期ごとに 1 回の走査で作ったもの）。
+  async function dropThreads(id, threads, reason, onlyIf) {
+    for (const candidate of threads) {
+      try { await setStates(candidate.threadId, { to: id, from: ['unread'], onlyIf }, 'dropped', { reason }); } catch (error) { warn('Resident room drop:', error.message); }
     }
   }
 
-  /** 停止中だった宛先の再開の前に呼ぶ。停止の前に受け付けた未配達を、届けない記録にして保存する。保存できなければ拒否（再開を保留する）。この起動で相談ルームを使えないときは、記録を持たないため何もしない。 */
-  async function settleStop(id) {
-    if (await ready()) return;
-    await dropUnread(id, () => true, 'recipient-stopped', undefined, { strict: true });
-  }
-
-  // 宛先の未読を持つスレッドを、古い順に。
-  function candidates(id) {
-    const list = [];
+  // 宛先ごとの、未読を持つスレッドを、古い順に。要約を 1 回だけ走査して、宛先別の一覧を作る（宛先ごとに全スレッドを走査し直さない）。
+  function unreadByRecipient() {
+    const byRecipient = new Map();
     for (const summary of summaries.values()) {
-      const found = summary.unread.find(item => item.to === id);
-      if (found) list.push({ threadId: summary.id, at: found.at });
+      for (const item of summary.unread) {
+        const list = byRecipient.get(item.to) || [];
+        list.push({ threadId: summary.id, at: item.at, stopped: summary.stopped });
+        byRecipient.set(item.to, list);
+      }
     }
-    return list.sort((a, b) => a.at - b.at);
+    for (const list of byRecipient.values()) list.sort((a, b) => a.at - b.at);
+    return byRecipient;
   }
 
   function pin(threadId) { pinned.set(threadId, (pinned.get(threadId) || 0) + 1); }
@@ -466,28 +526,37 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   }
 
   // 1 人の宛先への配達を、1 回だけ試みる。届けられない状態なら何もせず、次の機会に回す。
-  async function attempt(id) {
+  // list は、周期の最初に 1 回の走査で作った、宛先の未読を持つスレッド。definitions は、周期の最初に 1 回読んだ定義。
+  async function attempt(id, list, definitions) {
     const mark = stopMark(id); // 配達を始める前に控える（待ち中に停止と再開が済んだ分を、再開後に届けない）
-    const definitions = listDefinitions();
     if (!definitions) return;
-    if (!definitions.agents.some(agent => agent.id === id)) { await dropUnread(id, () => true, 'recipient-removed'); return; }
-    if (isStopped(id)) { await dropUnread(id, () => true, 'recipient-stopped'); return; }
-    await dropUnread(id, summary => summary.stopped, 'thread-stopped', thread => thread.stopped);
-    if (!candidates(id).length) return;
+    if (!definitions.agents.some(agent => agent.id === id)) { await dropThreads(id, list, 'recipient-removed'); return; }
+    if (isStopped(id)) { await dropThreads(id, list, 'recipient-stopped'); return; }
+    const stoppedThreads = list.filter(item => item.stopped);
+    if (stoppedThreads.length) await dropThreads(id, stoppedThreads, 'thread-stopped', thread => thread.stopped);
+    const open = list.filter(item => !item.stopped);
+    if (!open.length) return;
     const gate = await canDeliver(id);
     if (!gate.ok) {
-      if (gate.reason === 'stopped') await dropUnread(id, () => true, 'recipient-stopped');
-      else if (gate.reason === 'not-found') await dropUnread(id, () => true, 'recipient-removed');
+      if (gate.reason === 'stopped') await dropThreads(id, open, 'recipient-stopped');
+      else if (gate.reason === 'not-found') await dropThreads(id, open, 'recipient-removed');
       return;
     }
     // 待っている間に、止められた・停止された・配達済みになった項目は、届けない。本文は、ここで初めて読む。
     if (closed || isStopped(id) || stopMark(id) !== mark) return;
-    for (const candidate of candidates(id)) {
+    for (const candidate of open) {
       const threadId = candidate.threadId;
       let thread;
       try { thread = await bodyOf(threadId); } catch (error) { warn('Resident room delivery read:', error.message); continue; }
+      // 宛先が停止された回数が、受け付けたときより増えていれば、停止の前に受け付けた未配達。停止中に再開されていても、届けない記録にする。
+      const stops = stopMark(id);
+      const stale = thread.deliveries.filter(entry => entry.to === id && entry.state === 'unread' && (entry.stop || 0) < stops).map(entry => entry.key);
+      if (stale.length) {
+        await setStates(threadId, { keys: stale, to: id, from: ['unread'] }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room drop:', error.message));
+        try { thread = await bodyOf(threadId); } catch (error) { warn('Resident room delivery read:', error.message); continue; }
+      }
       const plan = planOf(thread, id);
-      if (!plan) { summaries.set(threadId, summarize(thread)); continue; } // 索引の写しが本文と食い違っていた。本文を正として直し、次の候補へ。
+      if (!plan) { summaries.set(threadId, await summaryOf(thread)); continue; } // 索引の写しが本文と食い違っていた。本文を正として直し、次の候補へ。
       await deliverPlan(id, threadId, plan, mark);
       return;
     }
@@ -499,10 +568,10 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     pin(threadId);
     try {
       try { await setStates(threadId, { keys, to: id, from: ['unread'], onlyIf: thread => !thread.stopped }, 'sending', { strict: true }); } catch (error) { warn('Resident room delivery mark:', error.message); return; }
-      // 配達中の確認は、メモリの本文で行う（配達中のスレッドは、覚えておく本文から外さない）。宛先・種類・状態を本文で確かめる。
+      // 配達中の確認は、メモリの本文で行う（配達中のスレッドは、覚えておく本文から外さない）。宛先・種類・状態を本文で確かめる。終了の手続きに入ったときも、続けない。
       const stillSending = () => {
         const latest = dirty.get(threadId) || cache.get(threadId);
-        if (!latest || latest.stopped || isStopped(id) || stopMark(id) !== mark) return false;
+        if (closed || !latest || latest.stopped || isStopped(id) || stopMark(id) !== mark) return false;
         return keys.every(key => { const entry = latest.deliveries.find(item => item.key === key); return entry && entry.to === id && entry.state === 'sending'; });
       };
       let outcome = { status: 'unconfirmed' };
@@ -521,15 +590,18 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     } finally { unpin(threadId); }
   }
 
-  /** 未読のある宛先へ、配達を試みる。周期の確認と、投稿のあとに呼ぶ。同じ宛先の配達は重ねない。未読が無ければ、本文は読まない。 */
+  /** 未読のある宛先へ、配達を試みる。周期の確認と、投稿のあとに呼ぶ。同じ宛先の配達は重ねない。未読が無ければ、本文は読まない。定義の取得と要約の走査は、1 回の周期で 1 回だけ行う。 */
   async function pump() {
     if (await ready()) return;
     await retryPending();
-    const recipients = new Set();
-    for (const summary of summaries.values()) for (const item of summary.unread) recipients.add(item.to);
-    await Promise.all([...recipients].filter(id => !delivering.has(id)).map(async id => {
+    const byRecipient = unreadByRecipient();
+    if (!byRecipient.size) return;
+    const definitions = listDefinitions();
+    await Promise.all([...byRecipient].filter(([id]) => !delivering.has(id)).map(([id, list]) => {
       delivering.add(id);
-      try { await attempt(id); } catch (error) { warn('Resident room delivery:', error.message); } finally { delivering.delete(id); }
+      const run = attempt(id, list, definitions).catch(error => warn('Resident room delivery:', error.message)).finally(() => { delivering.delete(id); active.delete(run); });
+      active.add(run); // 終了のとき、sending の保存から結果の保存まで、待つ対象にする
+      return run;
     }));
   }
 
@@ -537,12 +609,23 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     if (autoPump) setImmediate(() => { pump().catch(error => warn('Resident room pump:', error.message)); });
   }
 
-  /** 新しい受け付けを止め、受け付けた保存がすべて終わるのを待つ（アプリの終了時）。 */
-  async function close() {
-    closed = true;
-    while (inflight.size) await Promise.allSettled([...inflight]);
-    for (const [id, thread] of [...dirty]) { try { await commit(thread, { strict: true }); } catch (error) { warn('Resident room save on close:', error.message); } }
-    if (typeof files.close === 'function') { try { await files.close(); } catch (error) { warn('Resident room storage close:', error.message); } }
+  /**
+   * 終了・再起動の手続き。新しい受け付けを止め、受け付けた保存と、始めた配達の後始末・結果の保存がすべて終わるのを待ち、最後に保存先を閉じる。
+   * 何度呼んでも 1 回だけ行い、同じ Promise を返す（呼び出し側は、期限を付けて待てる）。
+   */
+  function close() {
+    if (!closing) closing = (async () => {
+      closed = true;
+      for (;;) {
+        const waiting = [...inflight, ...active];
+        if (!waiting.length) break;
+        await Promise.allSettled(waiting);
+      }
+      // 保存できずにメモリにだけ残っている分を、順番待ちを通して、そのときの最新の本文で保存し直す。
+      for (const id of [...dirty.keys()]) { try { await flush(id); } catch (error) { warn('Resident room save on close:', error.message); } }
+      if (typeof files.close === 'function') { try { await files.close(); } catch (error) { warn('Resident room storage close:', error.message); } }
+    })();
+    return closing;
   }
 
   // 受け付けた投稿・停止は、終了（close）が終わるのを待つ対象にする（受け付けたあとの保存の途中で、保存先を閉じない）。
@@ -555,7 +638,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   };
 
   return {
-    post: tracked(post), stop: tracked(stop), pump, settleStop,
+    post: tracked(post), stop: tracked(stop), pump,
     list: listThreads, listForResident, readFull, readForResident,
     close,
   };

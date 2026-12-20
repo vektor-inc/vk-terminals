@@ -329,3 +329,81 @@ test('所有権: 二つの起動からの保存が競合しない。握れなか
   assert.equal(stored.stopped, true);
   assert.equal(second.state.delivered.length, 0);
 });
+
+// ---- 要約の再構築・保存の準備と公開 ------------------------------------------------------------
+
+test('索引の作り直し: 本文を正常に読めたあとで、指紋の取得だけが一時的に失敗しても、壊れたものとは扱わず、一覧と配達の候補に戻す', async t => {
+  const L = launcher(t);
+  const room = L.start();
+  const posted = await room.post({ author: resident('ueki', 'Ueki'), text: '@和田 お願い' });
+  fs.rmSync(path.join(L.folder, `room-${posted.thread}.index.json`)); // 要約が無いので、本文から作り直す
+  L.state.files.releaseOwnership();
+  const files = createRoomFiles(L.directory, { worker: false }); // 本体で処理する（ファイルの操作を差し替えるため）
+  const realStat = fs.statSync;
+  let failing = true;
+  fs.statSync = (target, ...rest) => {
+    if (failing && String(target).endsWith(`room-${posted.thread}.json`)) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+    return realStat(target, ...rest);
+  };
+  try {
+    assert.equal(files.acquireOwnership().ok, true);
+    const result = await files.loadIndex();
+    assert.deepEqual(result.threads.map(item => item.id), [posted.thread], '本文は検証済みのため、メモリ用の要約を返す');
+    assert.deepEqual([result.corrupt, result.temporary], [[], []], '壊れたものにも、読めないものにも数えない');
+    assert.equal(fs.existsSync(path.join(L.folder, `room-${posted.thread}.index.json`)), false, '指紋を取れないため、要約の写しは書かない');
+    failing = false;
+    assert.equal((await files.loadIndex()).threads.length, 1);
+    assert.equal(fs.existsSync(path.join(L.folder, `room-${posted.thread}.index.json`)), true, '直ったあとの読み込みで、要約の写しを書く');
+  } finally { fs.statSync = realStat; files.releaseOwnership(); await files.close(); }
+});
+
+test('索引の作り直し: 本文の読み取りが一時的に失敗したときは temporary、検査を通らないときは corrupt に分ける（種類のない例外も分類する）', async t => {
+  const L = launcher(t);
+  const room = L.start();
+  const posted = await room.post({ author: resident('ueki', 'Ueki'), text: '@和田 お願い' });
+  const other = await room.post({ author: resident('ueki', 'Ueki'), text: '別の相談' });
+  fs.rmSync(path.join(L.folder, `room-${posted.thread}.index.json`));
+  fs.rmSync(path.join(L.folder, `room-${other.thread}.index.json`));
+  fs.chmodSync(path.join(L.folder, `room-${posted.thread}.json`), 0o000);
+  fs.writeFileSync(path.join(L.folder, `room-${other.thread}.json`), '{"version":1}', { mode: 0o600 });
+  L.state.files.releaseOwnership();
+  const files = createRoomFiles(L.directory);
+  try {
+    assert.equal(files.acquireOwnership().ok, true);
+    const result = await files.loadIndex();
+    assert.deepEqual([result.temporary, result.corrupt], [[posted.thread], [other.thread]]);
+  } finally { fs.chmodSync(path.join(L.folder, `room-${posted.thread}.json`), 0o600); files.releaseOwnership(); await files.close(); }
+});
+
+test('保存: 公開の直前の確認（guard）が通らなければ、何も公開せず、一時ファイルも残さない。通れば公開する', async t => {
+  const directory = tempDirectory(t);
+  const files = createRoomFiles(directory);
+  t.after(async () => { files.releaseOwnership(); await files.close(); });
+  assert.equal(files.acquireOwnership().ok, true);
+  const thread = { version: 1, id: uuidOf(1), title: 't', createdAt: 1, updatedAt: 1, stopped: false, limitReached: false, countedMessages: 0, participants: [],
+    messages: [{ seq: 1, at: 1, author: { kind: 'human', name: '利用者' }, text: '本文', mentions: [], counted: false }], deliveries: [] };
+  const folder = path.join(directory, 'resident-agents');
+  await assert.rejects(files.save(thread, { guard: () => false }), error => error.code === 'guard-rejected');
+  assert.deepEqual(fs.readdirSync(folder).filter(name => name.startsWith('room-') && !name.startsWith('room-owner')), [], '何も公開しない（一時ファイルも残さない）');
+  let calls = 0;
+  const summary = await files.save(thread, { guard: () => { calls += 1; return true; } });
+  assert.equal(calls, 1);
+  assert.equal(summary.messageCount, 1);
+  assert.deepEqual(fs.readdirSync(folder).filter(name => name.startsWith('room-') && !name.startsWith('room-owner')).sort(), [`room-${thread.id}.index.json`, `room-${thread.id}.json`]);
+  // 公開された要約は、本文の指紋と合う（読み直しで本文を読まない）。
+  const loaded = await files.loadIndex();
+  assert.equal(loaded.rebuilt, 0);
+});
+
+test('保存: 要約の作成は本体を使わず、ワーカーで行える（summarize）', async t => {
+  const directory = tempDirectory(t);
+  const files = createRoomFiles(directory);
+  t.after(async () => { files.releaseOwnership(); await files.close(); });
+  files.acquireOwnership();
+  const thread = { version: 1, id: uuidOf(2), title: 't', createdAt: 1, updatedAt: 1, stopped: false, limitReached: false, countedMessages: 0, participants: ['wada'],
+    messages: [{ seq: 1, at: 1, author: { kind: 'resident', id: 'ueki', name: 'Ueki' }, text: '@和田', mentions: [{ name: '和田', id: 'wada', status: 'queued' }], counted: true }],
+    deliveries: [{ key: 'm1:wada', to: 'wada', kind: 'message', seq: 1, state: 'unread', at: 5 }] };
+  const summary = await files.summarize(thread);
+  assert.deepEqual(summary.unread, [{ to: 'wada', at: 5 }]);
+  assert.equal(summary.messageCount, 1);
+});

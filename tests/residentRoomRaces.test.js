@@ -21,7 +21,7 @@ function build(t, { agents = AGENTS } = {}) {
   const state = { agents, stopped: new Set(), stops: {}, delivered: [], uuid: 0, time: 1000, current: true, definitionHook: null };
   const f = { directory, state, files: createRoomFiles(directory) };
   // 保存・本文の読み取り・配達の「待ち」を、テストが解決する。manual が偽の間は、実際の入口へそのまま渡す。
-  const control = { manual: false, saves: [], reads: [], deliveries: [], summaries: [], summarizeManual: false, readFail: false, readManual: false, deliverManual: false, failSave: null };
+  const control = { manual: false, saves: [], reads: [], deliveries: [], summaries: [], summarizeManual: false, readFail: false, readManual: false, readSnapshot: false, deliverManual: false, failSave: null };
   const make = () => {
     const files = f.files;
     const realSave = files.save.bind(files);
@@ -42,7 +42,10 @@ function build(t, { agents = AGENTS } = {}) {
     files.read = id => {
       if (control.readFail) return Promise.reject(Object.assign(new Error('read failed'), { kind: 'temporary' }));
       if (!control.readManual) return realRead(id);
-      return new Promise((resolve, reject) => { control.reads.push({ id, pass: () => realRead(id).then(resolve, reject) }); });
+      // snapshot: 読み始めた時点の中身を、あとで返す（読み取りの途中で確定した保存を、結果に含めない）。
+      const early = control.readSnapshot ? realRead(id) : null;
+      if (early) early.catch(() => {});
+      return new Promise((resolve, reject) => { control.reads.push({ id, pass: () => (early || realRead(id)).then(resolve, reject), fail: error => reject(error) }); });
     };
     return createResidentRoom({
       files, retryOwnershipMs: 0,
@@ -668,4 +671,118 @@ test('配達: sending への変更の順番を待っている間に宛先が停�
   await f.room.pump();
   assert.equal(f.stored(first.thread).deliveries[0].state, 'dropped');
   assert.equal(f.state.delivered.length, 0);
+});
+
+// ---- 読み取りの結果は、読み始めてから反映するまでの間にそのスレッドの状態が変わっていないときだけ反映する ----
+
+// 返信の保存を待っている間に対象がキャッシュから外れ、閲覧の読み取り（読み始めの中身）が、返信の確定後に、再びキャッシュから外れてから終わる状況を作る。
+async function evictedReadAcrossCommit(t, { second = false } = {}) {
+  const f = build(t);
+  const target = await f.room.post({ author: f.human, text: '最初' });
+  const evict = async () => { for (let i = 0; i < 8; i += 1) await f.room.post({ author: f.human, text: `別のスレッド ${i}` }); };
+  f.control.manual = true;
+  const reply = f.room.post({ author: f.human, threadId: target.thread, text: '返信一' });
+  await until(() => f.control.saves.length === 1);
+  const held = f.control.saves[0];
+  f.control.manual = false;
+  await evict(); // 保存の準備中に、対象がキャッシュから外れる
+  f.control.readManual = true;
+  f.control.readSnapshot = true;
+  const viewing = f.room.readFull(target.thread);
+  await until(() => f.control.reads.length === 1);
+  const joined = second ? f.room.readFull(target.thread) : null; // 並行読み取りへの相乗り
+  await flushTurns();
+  held.pass();
+  assert.equal((await reply).ok, true);
+  await evict(); // 返信が確定したあとで、再びキャッシュから外れる
+  f.control.readManual = false;
+  f.control.readSnapshot = false;
+  return { f, target, viewing, joined, stale: f.control.reads[0] };
+}
+
+test('読み取り: 閲覧の読み取り中に返信が確定し、キャッシュから外れたあとで古い読み取りが終わっても、次の返信のあとに全発言が残る。相乗りした読み取りも古い本文を受け取らない', async t => {
+  const { f, target, viewing, joined, stale } = await evictedReadAcrossCommit(t, { second: true });
+  stale.pass(); // 返信が確定する前の本文
+  const seen = await viewing;
+  assert.deepEqual(seen.thread.messages.map(item => item.text), ['最初', '返信一'], '閲覧も最新の本文を返す');
+  assert.deepEqual((await joined).thread.messages.map(item => item.text), ['最初', '返信一'], '相乗りした呼び出しも同じ');
+  assert.equal((await f.room.post({ author: f.human, threadId: target.thread, text: '返信二' })).ok, true);
+  assert.deepEqual(f.stored(target.thread).messages.map(item => item.text), ['最初', '返信一', '返信二']);
+});
+
+for (const kind of ['missing', 'corrupt']) {
+  test(`読み取り: 読み取りが ${kind} で遅れて終わっても、確定済みのスレッドを一覧から外さない（要約・壊れた扱いを変えない）`, async t => {
+    const { f, target, viewing, stale } = await evictedReadAcrossCommit(t);
+    stale.fail(Object.assign(new Error(kind), { kind }));
+    const seen = await viewing;
+    assert.equal(seen.ok, true, '状態が変わっていたので読み直し、確定済みの本文を返す');
+    const listed = await f.room.list();
+    assert.ok(listed.threads.some(item => item.id === target.thread), '一覧に残る');
+    assert.deepEqual(listed.corrupt, []);
+    assert.equal(listed.threads.find(item => item.id === target.thread).messageCount, 2);
+  });
+}
+
+// ---- 停止を理由にした取り下げは、項目自身の停止回数で判定する ----
+
+test('配達: 古い未読の取り下げを待っている間に停止と再開があり、別のスレッドへ返信が届いても、その周期は見送り、再開後の返信は次の周期で届く', async t => {
+  const f = build(t);
+  const one = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 一つ目（停止の前）' });
+  const two = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 二つ目（停止の前）' });
+  f.state.stops.wada = 1; // 停止と再開が済んだあとの周期
+  f.control.manual = true;
+  const pumping = f.room.pump();
+  await until(() => f.control.saves.length === 1); // 一つ目のスレッドの古い未読の取り下げ
+  f.state.stops.wada = 2; // さらに停止と再開
+  const reply = f.room.post({ author: f.human, threadId: two.thread, text: '@和田 再開のあとの返信' });
+  await until(() => f.control.saves.length === 2);
+  f.control.saves[1].pass();
+  assert.equal((await reply).ok, true);
+  f.control.saves[0].pass();
+  await flushTurns();
+  f.control.manual = false;
+  await pumping;
+  assert.equal(f.state.delivered.length, 0, '古い控えの周期では配達しない');
+  const replyItem = f.stored(two.thread).deliveries.find(item => item.seq === 2 || item.stop === 2);
+  assert.equal(replyItem.state, 'unread', '再開後に受け付けた項目を取り下げない');
+  await f.room.pump();
+  assert.equal(f.state.delivered.length, 1);
+  assert.ok(f.state.delivered[0].text.includes('再開のあとの返信'));
+  assert.equal(f.stored(one.thread).deliveries[0].state, 'dropped');
+});
+
+test('配達: 配達の結果の記録で、1 回の計画に停止前と再開後の項目が混ざるときは、項目ごとに分ける（停止前は取り下げ、再開後は未読に戻して次の周期で届ける）', async t => {
+  const f = build(t);
+  // 停止前の項目（停止回数 0）と、停止回数 1 で受け付けた項目を、同じ計画に入れる（回数が 0 のときに、1 の項目も計画に入る形を作る）。
+  const first = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 停止の前' });
+  f.state.stops.wada = 1;
+  await f.room.post({ author: f.human, threadId: first.thread, text: '@和田 停止回数 1 で受け付け' });
+  f.state.stops.wada = 0;
+  f.control.deliverManual = true;
+  const pumping = f.room.pump();
+  await until(() => f.control.deliveries.length === 1);
+  f.state.stops.wada = 1; // 配達中に停止と再開が済んだ
+  f.control.deliveries[0].finish({ status: 'not-sent', reason: 'stopped' });
+  await pumping;
+  f.control.deliverManual = false;
+  const items = f.stored(first.thread).deliveries;
+  assert.equal(items.length, 2);
+  assert.deepEqual(items.map(item => item.state), ['dropped', 'unread']);
+  assert.equal(items[0].reason, 'recipient-stopped');
+  await f.room.pump();
+  assert.equal(f.stored(first.thread).deliveries[1].state, 'delivered');
+});
+
+test('配達: 配達の結果の記録の時点で宛先がいまも停止中なら、計画の項目はすべて取り下げる（sending のまま残さない）', async t => {
+  const f = build(t);
+  const first = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 お願い' });
+  f.control.deliverManual = true;
+  const pumping = f.room.pump();
+  await until(() => f.control.deliveries.length === 1);
+  f.state.stops.wada = 1;
+  f.state.stopped.add('wada');
+  f.control.deliveries[0].finish({ status: 'not-sent', reason: 'stopped' });
+  await pumping;
+  f.control.deliverManual = false;
+  assert.equal(f.stored(first.thread).deliveries[0].state, 'dropped');
 });

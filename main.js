@@ -895,7 +895,7 @@ const residentRoom = require('./utils/residentRoom').createResidentRoom({
     const state = residentAgents.read();
     return state.error ? null : { agents: state.agents.map(({ id, name }) => ({ id, name })) };
   },
-  isStopped: id => residentRuntime?.states().find(state => state.id === id)?.stopped === true,
+  isStopped: id => residentRuntime?.isStopped(id) === true,
   canDeliver: id => (residentRuntime ? residentRuntime.canDeliver(id) : Promise.resolve({ ok: false, reason: 'starting' })),
   deliver: async (id, text, { shouldContinue }) => {
     const termId = residentRuntime?.states().find(state => state.id === id)?.termId;

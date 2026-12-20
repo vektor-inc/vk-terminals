@@ -497,14 +497,14 @@ test('取り下げの保存の失敗: 宛先の停止による取り下げをメ
   assert.equal((await restarted.readFull(first.thread)).thread.deliveries[0].state, 'dropped');
 });
 
-test('配達: 宛先の定義が削除されたら、周期の定義の取得で届けない記録にする。待機の確認の途中で削除されたとき（not-found）も同じ', async t => {
+test('配達: 宛先の削除は周期の定義で判定し、ランタイムの not-found だけでは取り下げない', async t => {
   const f = build(t);
   const first = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 お願い' });
   f.state.agents = AGENTS.filter(agent => agent.id !== 'wada');
   await f.room.pump();
   assert.equal(f.state.delivered.length, 0);
   assert.deepEqual([f.stored(first.thread).deliveries[0].state, f.stored(first.thread).deliveries[0].reason], ['dropped', 'recipient-removed']);
-  // 待機の確認（canDeliver）の途中で消えた場合。ランタイムは not-found を返す。
+  // ランタイムが未登録でも、周期の定義にいれば未読を保つ。
   const g = build(t);
   const second = await g.room.post({ author: g.resident('ueki', 'Ueki'), text: '@和田 お願い' });
   const real = createResidentRoom;
@@ -512,7 +512,7 @@ test('配達: 宛先の定義が削除されたら、周期の定義の取得で
   const room = real({ files, retryOwnershipMs: 0, listDefinitions: () => ({ agents: AGENTS }), isStopped: () => false, canDeliver: async () => ({ ok: false, reason: 'not-found' }),
     deliver: async () => ({ status: 'delivered' }), maxRounds: () => 10, autoPump: false, warn: () => {} });
   await room.pump();
-  assert.deepEqual([g.stored(second.thread).deliveries[0].state, g.stored(second.thread).deliveries[0].reason], ['dropped', 'recipient-removed']);
+  assert.equal(g.stored(second.thread).deliveries[0].state, 'unread');
 });
 
 // ---- 項目ごとの停止回数・要約の反映・保存の確定点 ----

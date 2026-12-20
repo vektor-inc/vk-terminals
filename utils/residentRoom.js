@@ -579,9 +579,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const open = list.filter(item => !item.stopped);
     if (!open.length) return;
     const gate = await canDeliver(id);
+    // ランタイムの未登録（not-found）は削除とは限らない。削除は周期の定義だけで判定する。
     if (!gate.ok) {
       if (gate.reason === 'stopped') await dropThreads(id, open, 'recipient-stopped', { stale: stopMark(id) });
-      else if (gate.reason === 'not-found') await dropThreads(id, open, 'recipient-removed');
       return;
     }
     // 待っている間に、止められた・停止された・配達済みになった項目は、届けない。本文は、ここで初めて読む。
@@ -634,11 +634,10 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
         const latest = dirty.get(threadId) || cache.get(threadId) || null;
         if (outcome.reason === 'invalid') await finish('dropped', 'invalid-text');
         else if (latest?.stopped) await finish('dropped', 'thread-stopped');
-        // 受信者が停止された・消された間に断られた分は、再開より前に、届けない記録にする（再開後に、停止をまたいだ発言を届けない）。
+        // 受信者が停止された間に断られた分は、再開より前に、届けない記録にする（再開後に、停止をまたいだ発言を届けない）。
         else if (isStopped(id)) await finish('dropped', 'recipient-stopped');
         // 停止と再開が済んでいたときは、順番待ちの中で項目ごとに判定する。停止の前に受け付けた項目だけ取り下げ、再開後に受け付けた項目は未読に戻して次の周期で届ける。
         else if (stopMark(id) !== mark || outcome.reason === 'stopped') await setStates(threadId, { keys, to: id, from: ['sending'], staleBelow: () => stopMark(id), otherwise: 'unread' }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room delivery record:', error.message));
-        else if (outcome.reason === 'not-found') await finish('dropped', 'recipient-removed');
         else await finish('unread');
       } else await finish('unconfirmed', 'unconfirmed');
     } finally { unpin(threadId); }

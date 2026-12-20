@@ -853,9 +853,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         return null;
       };
       const inputChanged = () => inputMark !== null && readInputRevision(termId) !== inputMark;
-      const lock = acquireSend(entry); // 検査から受理の確認まで、二重の送信・引き継ぎの開始・定義の反映による起動し直しを止める。
+      const lock = acquireSend(entry); // 検査から受理の確認まで、二重の送信・引き継ぎの開始・定義の反映による起動し直しを止め、打鍵は端末へ渡さず書く欄に預かる。
       if (!lock) return { status: 'not-sent', reason: 'busy' };
-      entry.roomDelivering = true; // この間の打鍵は、端末へは渡さず、書く欄に預かる。
       let status = 'unconfirmed';
       let result = { status };
       try {
@@ -880,7 +879,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         result = { status: 'unconfirmed' };
       } finally {
         lock.release();
-        entry.roomDelivering = false;
         publishSafe(entry);
       }
       return result;

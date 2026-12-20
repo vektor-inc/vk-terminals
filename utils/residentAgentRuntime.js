@@ -617,6 +617,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       }
     });
   }
+  // 登録待ちでも停止情報は永続化した記録を使い、登録前後で未読の停止回数が食い違うのを防ぐ。
+  // 読めない場合は呼び出し元へ失敗を返し、停止していない・回数 0 と決め付けない。
+  function stopRecord(id) {
+    if (typeof id !== 'string') return null;
+    return entries.get(id)?.record || files.read(id);
+  }
   return {
     reconcile,
     /**
@@ -703,7 +709,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     // 引き継ぎ（#731）の入口。端末への入力の入口・画面からの操作から呼ぶ。引き継ぎを使わない構成では何もしない。
     // いま届けてよいか（#733 見回り・#734 相談ルーム向け）。定義 ID で引き、だめなら理由を返す。待ち行列は持たない。
     /** 停止を受け付けた回数（運用記録に永続化した値。相談ルームが、受け付けより前の停止と、配達の間の停止と再開を見分ける）。 */
-    stopRevision(id) { const entry = typeof id === 'string' ? entries.get(id) : null; return entry ? entry.record.stopCount || 0 : 0; },
+    stopRevision(id) { return stopRecord(id)?.stopCount || 0; },
+    isStopped(id) { return stopRecord(id)?.stopped === true; },
     async canDeliver(id) {
       const entry = typeof id === 'string' ? entries.get(id) : null;
       if (!entry || !entry.desired || !steps) return { ok: false, reason: 'not-found', message: DELIVERY_REASONS['not-found'] };

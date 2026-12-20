@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createRoomFiles, validateThread, MAX_MESSAGES } = require('../utils/residentRoomFiles');
 const { createResidentRoom, REFUSALS } = require('../utils/residentRoom');
+const { createResidentRuntime } = require('../utils/residentAgentRuntime');
 const { parseMentions } = require('../utils/residentRoomMentions');
 const { composeNewMessages, composeLimitNotice, MAX_DELIVERY_CHARS } = require('../utils/residentRoomText');
 const { normalizeMaxRounds, maxCountedMessages } = require('../utils/residentRoomPolicy');
@@ -30,7 +31,7 @@ function tempDirectory(t) {
 const uuidOf = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 
 // 配達の外との境界（常駐の状態・届ける処理）を、テストから操作できる形にした相談ルーム。
-function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds = 10 } = {}) {
+function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds = 10, runtime = null } = {}) {
   const state = { agents, stops: {}, stopped: new Set(), gate: {}, outcome: { status: 'delivered' }, delivered: [], gates: [], rounds, time: 1_000, uuid: 0, notified: [], hook: null, definitionsUnreadable: false };
   const fixture = { files: createRoomFiles(directory) };
   // make() は、アプリを起動し直したのと同じ（前の起動の所有権を手放し、保存先から読み直す新しい起動を作る）。
@@ -43,14 +44,14 @@ function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds 
   const build = files => createResidentRoom({
     files, retryOwnershipMs: 0,
     listDefinitions: () => { state.hook?.(); return state.definitionsUnreadable ? null : { agents: state.agents }; },
-    isStopped: id => state.stopped.has(id),
+    isStopped: id => runtime ? runtime.isStopped(id) : state.stopped.has(id),
     canDeliver: async id => { state.gates.push(id); return state.gate[id] || { ok: true, reason: null, message: '' }; },
     deliver: async (id, text, options) => {
       state.delivered.push({ id, text, shouldContinue: options.shouldContinue });
       const outcome = typeof state.outcome === 'function' ? await state.outcome({ id, text, options }) : state.outcome;
       return outcome;
     },
-    maxRounds: () => state.rounds, stopMark: id => state.stops[id] || 0,
+    maxRounds: () => state.rounds, stopMark: id => runtime ? runtime.stopRevision(id) : state.stops[id] || 0,
     notify: change => state.notified.push(change.threadId),
     now: () => (state.time += 1), uuid: () => uuidOf(++state.uuid), autoPump: false, warn: () => {},
   });
@@ -1012,4 +1013,101 @@ test('終了: 受け付けた投稿の保存が終わるのを待ってから閉
   const stored = fs.readdirSync(path.join(f.directory, 'resident-agents')).filter(name => /^room-[0-9a-f-]{36}\.json$/.test(name));
   assert.equal(stored.length, 1);
   assert.equal((await post(f, f.human, '閉じたあと')).reason, 'room-unavailable');
+});
+
+// ---- 登録待ちの宛先は削除と区別する --------------------------------------------------
+
+test('配達: canDeliver が not-found の間は未読を保ち、登録後に一度だけ届く', async t => {
+  const f = roomFixture(t);
+  f.state.gate.wada = { ok: false, reason: 'not-found' };
+  const result = await post(f, f.human, '@和田 お願い');
+  for (let i = 0; i < 2; i += 1) await f.room.pump();
+  assert.equal((await f.room.readFull(result.thread)).thread.deliveries[0].state, 'unread');
+  assert.equal(f.state.delivered.length, 0);
+  delete f.state.gate.wada;
+  await f.room.pump();
+  await f.room.pump();
+  assert.equal((await f.room.readFull(result.thread)).thread.deliveries[0].state, 'delivered');
+  assert.equal(f.state.delivered.length, 1);
+});
+
+test('配達: not-sent / not-found は未読に戻し、次の周期で一度だけ届く', async t => {
+  const f = roomFixture(t);
+  const result = await post(f, f.human, '@和田 お願い');
+  f.state.outcome = { status: 'not-sent', reason: 'not-found' };
+  await f.room.pump();
+  assert.equal((await f.room.readFull(result.thread)).thread.deliveries[0].state, 'unread');
+  f.state.outcome = { status: 'delivered' };
+  await f.room.pump();
+  await f.room.pump();
+  assert.equal((await f.room.readFull(result.thread)).thread.deliveries[0].state, 'delivered');
+  assert.equal(f.state.delivered.length, 2, '送信前の拒否1回と成功1回だけ');
+});
+
+test('配達: not-found の次の周期で定義から消えた宛先は recipient-removed にする', async t => {
+  const f = roomFixture(t);
+  const result = await post(f, f.human, '@和田 お願い');
+  f.state.gate.wada = { ok: false, reason: 'not-found' };
+  await f.room.pump();
+  assert.equal((await f.room.readFull(result.thread)).thread.deliveries[0].state, 'unread');
+  f.state.agents = AGENTS.filter(agent => agent.id !== 'wada');
+  await f.room.pump();
+  const item = (await f.room.readFull(result.thread)).thread.deliveries[0];
+  assert.deepEqual([item.state, item.reason], ['dropped', 'recipient-removed']);
+  assert.equal(f.state.delivered.length, 0);
+});
+
+for (const stopped of [false, true]) test(`登録待ちの停止情報: 停止回数を引き継ぎ、停止中=${stopped} の投稿を正しく扱う`, async t => {
+  // 先行する起動で調停の列を塞ぎ、和田の登録を待たせる。
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let reached;
+  const started = new Promise(resolve => { reached = resolve; });
+  const records = new Map([['wada', { version: 1, id: 'wada', engine: 'claude', stopped, stopCount: 3, status: 'stopped', termId: null, failures: 0 }]]);
+  const runtime = createResidentRuntime({
+    files: { read: id => records.get(id) || null, save: record => records.set(record.id, { ...record }), remove: id => records.delete(id) },
+    launch: async () => { reached(); await gate; return { termId: '1' }; },
+    stop: async () => {}, restore: async () => null, screen: async () => null, alive: async () => true,
+  });
+  const definition = id => ({ id, engine: 'claude', model: '', name: id, role: '実装', persona: '', knowledge: [] });
+  const first = runtime.reconcile({ agents: [definition('ueki')] });
+  await started;
+  const registering = runtime.reconcile({ agents: [definition('ueki'), definition('wada')] });
+  t.after(() => release());
+  assert.equal(runtime.states().some(item => item.id === 'wada'), false);
+  assert.equal(runtime.stopRevision('wada'), 3);
+  assert.equal(runtime.isStopped('wada'), stopped);
+  const f = roomFixture(t, { runtime });
+  f.state.gate.wada = { ok: false, reason: 'not-found' };
+  // 前回の停止より前（停止回数 0）の未読を、同じランタイムにつないで復元する。
+  const previous = roomFixture(t);
+  const pending = await post(previous, previous.human, '@和田 停止前の未読');
+  const restored = createResidentRoom({
+    files: previous.files, listDefinitions: () => ({ agents: AGENTS }),
+    isStopped: id => runtime.isStopped(id), stopMark: id => runtime.stopRevision(id),
+    canDeliver: async id => f.state.gate[id] || { ok: true },
+    deliver: async () => { assert.fail('停止前の未読は届けない'); },
+    maxRounds: () => 10, autoPump: false, warn: () => {},
+  });
+  try {
+    await restored.pump();
+    const result = await post(f, f.human, '@和田 お願い');
+    assert.equal(result.mentions[0].status, stopped ? 'stopped' : 'queued');
+    if (!stopped) {
+      assert.equal((await f.room.readFull(result.thread)).thread.deliveries[0].stop, 3);
+      await f.room.pump();
+    }
+    release();
+    await first;
+    await registering;
+    assert.equal(runtime.stopRevision('wada'), 3);
+    assert.equal(runtime.isStopped('wada'), stopped);
+    delete f.state.gate.wada;
+    await f.room.pump();
+    await f.room.pump();
+    assert.equal(f.state.delivered.length, stopped ? 0 : 1);
+    await restored.pump();
+    const oldItem = (await restored.readFull(pending.thread)).thread.deliveries[0];
+    assert.deepEqual([oldItem.state, oldItem.reason], ['dropped', 'recipient-stopped']);
+  } finally { release(); await first; await registering; }
 });

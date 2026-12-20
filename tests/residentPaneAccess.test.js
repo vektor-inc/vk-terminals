@@ -1104,6 +1104,76 @@ test('A6 復元の直後は、確認できる CLI が無いあいだ（ランナ
   assert.equal(issued, 0);
 });
 
+// A25: 同じ CLI の再照合での接続情報の扱い
+
+async function restoredFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-access-rematch-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const first = await adapterFixture(t, { directory: dir });
+  await first.adapter.launch({ agent: AGENT, agents: [AGENT], conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {} });
+  const file = first.accessFile(TOKEN);
+  first.access.close();
+  const lstart = 'Sun Dec 20 10:00:00 2026';
+  const writeResult = token => fs.writeFileSync(path.join(dir, 'resident-agents', `${agentKey('one')}-${token}.launch.result`), JSON.stringify({ token, pid: 4242, lstart, exited: false }), { mode: 0o600 });
+  writeResult(TOKEN);
+  const second = await adapterFixture(t, { directory: dir });
+  const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart }], [4243, { pid: 4243, ppid: 4242, lstart }]]);
+  const adapter = createResidentAdapter({ dataDirectory: dir, files: second.files, paneAccess: second.access, listPtys: () => [...second.panes], getPty: id => second.panes.get(id), getStartupDir: () => dir,
+    createPane: async () => ({ termId: '9' }), shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async () => {}, restart: async () => true, listProcesses: async () => processes });
+  second.panes.set('9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN, cwd: dir });
+  const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  return { dir, file, read, second, adapter, writeResult, before: read() };
+}
+
+test('A25 初回の復元では、生存確認のあとに接続情報が発行される', async t => {
+  const f = await restoredFixture(t);
+  await f.adapter.restore({ id: 'one', termId: '2', ownerToken: OTHER });
+  assert.deepEqual(f.read(), f.before);
+  assert.equal(await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'claude' }), true);
+  assert.notEqual(f.read().credential, f.before.credential);
+});
+
+test('A25 同じ持ち主の再照合のあとは、発行済みの接続情報を保ち、次の生存確認でも再発行しない', async t => {
+  const f = await restoredFixture(t);
+  const record = { termId: '9', token: TOKEN, engine: 'claude' };
+  await f.adapter.restore({ id: 'one', termId: '2', ownerToken: OTHER });
+  assert.equal(await f.adapter.alive(record), true);
+  const issued = f.read();
+  const restored = await f.adapter.restore({ id: 'one', termId: '9', ownerToken: TOKEN });
+  assert.equal(restored.token, TOKEN);
+  assert.equal(await f.adapter.alive(record), true);
+  assert.deepEqual(f.read(), issued);
+});
+
+test('A25 未発行のままの再照合では未発行を保ち、その後の生存確認で発行される', async t => {
+  const f = await restoredFixture(t);
+  await f.adapter.restore({ id: 'one', termId: '2', ownerToken: OTHER });
+  await f.adapter.restore({ id: 'one', termId: '9', ownerToken: TOKEN });
+  assert.deepEqual(f.read(), f.before);
+  assert.equal(await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'claude' }), true);
+  assert.notEqual(f.read().credential, f.before.credential);
+});
+
+test('A25 既存の持ち主と一致しない再照合は、初回の復元と同じ扱いになる', async t => {
+  const f = await restoredFixture(t);
+  const record = { termId: '9', token: TOKEN, engine: 'claude' };
+  await f.adapter.restore({ id: 'one', termId: '2', ownerToken: OTHER });
+  assert.equal(await f.adapter.alive(record), true);
+  const issued = f.read();
+  // ペインの持ち主が別のトークン・別の起動票に変わった
+  const config = JSON.parse(fs.readFileSync(path.join(f.dir, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`), 'utf8'));
+  const otherFile = path.join(f.dir, 'resident-agents', `${agentKey('one')}-${OTHER}.launch`);
+  fs.writeFileSync(otherFile, JSON.stringify({ ...config, token: OTHER, paneAccess: { ...config.paneAccess, accessFile: otherFile + '.access' } }), { mode: 0o600 });
+  f.writeResult(OTHER);
+  f.second.panes.set('9', { isTmuxPane: true, windowId: '@9', residentToken: OTHER, cwd: f.dir });
+  const restored = await f.adapter.restore({ id: 'one', termId: '9', ownerToken: TOKEN });
+  assert.equal(restored.token, OTHER);
+  assert.deepEqual(f.read(), issued); // 復元では発行しない
+  assert.equal(fs.existsSync(otherFile + '.access'), false);
+  assert.equal(await f.adapter.alive({ termId: '9', token: OTHER, engine: 'claude' }), true);
+  assert.equal(JSON.parse(fs.readFileSync(otherFile + '.access', 'utf8')).socket, f.second.access.socketPath());
+});
+
 // A7: 受け手から送信元を区別できない場合
 
 test('A7 同じ表示名の別の常駐でも、前置きの 4 行目に本体が解決したペイン番号が入り、受け手が区別できる。先頭の 3 行は変わらない', () => {

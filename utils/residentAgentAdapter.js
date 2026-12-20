@@ -164,10 +164,17 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     record = { ...record, termId: candidate.id, ownerToken: candidate.token };
     const { file, config } = candidate;
     if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
-    owners.set(record.termId, { token: record.ownerToken, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile) });
-    // アプリを起動し直しても、動き続ける CLI の入口が使えるまま。ポートと資格情報は変わるため、CLI の引数にあるアクセスファイルを新しい値で書き直す（CLI 側は呼び出しのたびに読み直す）。
-    // 復元では発行しない。未発行として記録し、生存監視（alive）が、同じ CLI・同じ持ち主を確かめたうえで発行する（CLI は起動し直さない）。
-    if (config.paneAccess) owners.get(record.termId).accessPending = true;
+    // 同じペイン・同じ定義・同じトークン・同じ起動票で、すでに持ち主として記録している CLI の再照合は、持ち主の記録と接続情報の発行の状態をそのまま保ち、プロセスの追跡の復元だけを行う。
+    // 持ち主の記録は launch と restoreMatched が作るもの（contextFile の項目を持つ）だけを引き継ぎ、曖昧な候補の登録や異常表示用のペインの記録は引き継がない。
+    const previous = owners.get(record.termId);
+    const sameOwner = !!previous && Object.hasOwn(previous, 'contextFile') && previous.id === record.id && previous.token === record.ownerToken && previous.file === file;
+    if (sameOwner) previous.contextFile = safeContextFile(dataDirectory, config.contextFile);
+    else {
+      owners.set(record.termId, { token: record.ownerToken, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile) });
+      // アプリを起動し直しても、動き続ける CLI の入口が使えるまま。ポートと資格情報は変わるため、CLI の引数にあるアクセスファイルを新しい値で書き直す（CLI 側は呼び出しのたびに読み直す）。
+      // 復元では発行しない。未発行として記録し、生存監視（alive）が、同じ CLI・同じ持ち主を確かめたうえで発行する（CLI は起動し直さない）。
+      if (config.paneAccess) owners.get(record.termId).accessPending = true;
+    }
     try {
       const result = readPrivateJson(file + '.result');
       if (result.token === record.ownerToken && !result.exited) await restoreLifecycle(record.termId, result.pid);

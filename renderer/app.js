@@ -8448,7 +8448,7 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
   });
 
   const modal = overlay.querySelector('.settings-modal');
-  modal.querySelectorAll('.resident-open').forEach(button => button.addEventListener('click', () => openResidentAgents()));
+  modal.querySelectorAll('.resident-open').forEach(button => button.addEventListener('click', () => openResidentAgents(undefined, { returnFocus: button })));
   updateConfigReadErrorNotices();
   updatePartialConfigReflectionNotices();
   if (restartTabId && restartTabId !== VKHelpEntry.TAB_ID) {

@@ -4034,6 +4034,7 @@ ipcMain.handle('resident-agents:handoff-send-now', async (event, id, text) => {
 });
 // 端末の変換（IME）の開始・終了の通知。
 ipcMain.on('terminal:composition', (event, id, composing) => {
+  if (!isInternalBrowserSender(event)) return; // 送信元の確認を、隣の引き継ぎの処理と揃える。
   if (typeof id !== 'string' || !ptys.has(id)) return;
   if (composing === true) { imeStarts.set(id, (imeStarts.get(id) || 0) + 1); imeComposing.add(id); } else imeComposing.delete(id);
   residentRuntime?.handoff.noteComposition(id, composing === true);

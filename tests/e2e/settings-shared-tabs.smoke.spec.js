@@ -1140,6 +1140,10 @@ test.describe.serial('設定パネル: タブ・保存先表示系（issue #348 
         vkIpc.invoke = (channel) => {
           if (channel === 'settings:describe') return Promise.resolve(desc);
           if (channel === 'settings:save') return Promise.resolve({ ok: true, writtenKeys: [] });
+          // 定義の画面（residentAgents.js）とサイドバー（residentSidebar.js）が開閉で呼ぶ IPC。実際の形で返す。
+          if (channel === 'resident-agents:read') return Promise.resolve({ agents: [], error: '' });
+          if (channel === 'resident-agents:availability') return Promise.resolve({ supported: true, reason: null });
+          if (channel === 'resident-agents:states') return Promise.resolve([]);
           return Promise.resolve(null);
         };
       }, descriptor);
@@ -1193,22 +1197,24 @@ test.describe.serial('設定パネル: タブ・保存先表示系（issue #348 
       expect(await placement()).toMatchObject({ count: 1, inGroup: false, lastInForm: true });
     });
 
-    test('入口をキーボードで開いて閉じると、フォーカスが入口へ戻り、変更した値と未保存の表示が保たれる', async () => {
-      await install({
-        tabs: [{ id: 'general', label: '基本' }],
-        groups: [{ label: '基本', tab: 'general', fields: [TEXT] }, { label: '常駐エージェント', tab: 'general', fields: [HANDOFF] }],
+    for (const [how, close] of [['Escape', (w) => w.keyboard.press('Escape')], ['「閉じる」ボタン', (w) => w.locator('.resident-close').click()]]) {
+      test(`入口をキーボードで開き ${how} で閉じると、フォーカスが入口へ戻り、変更した値と未保存の表示が保たれる`, async () => {
+        await install({
+          tabs: [{ id: 'general', label: '基本' }],
+          groups: [{ label: '基本', tab: 'general', fields: [TEXT] }, { label: '常駐エージェント', tab: 'general', fields: [HANDOFF] }],
+        });
+        await win.locator('#set-field-0').fill('changed.example');
+        await expect(win.locator('#settings-tab-0')).toHaveClass(/is-dirty/);
+        const open = win.locator('.resident-open');
+        await open.focus();
+        await win.keyboard.press('Enter');
+        await expect(win.locator('.resident-modal')).toBeVisible();
+        await close(win);
+        await expect(win.locator('.resident-modal')).toHaveCount(0);
+        await expect(open).toBeFocused();
+        await expect(win.locator('#set-field-0')).toHaveValue('changed.example');
+        await expect(win.locator('#settings-tab-0')).toHaveClass(/is-dirty/);
       });
-      await win.locator('#set-field-0').fill('changed.example');
-      await expect(win.locator('#settings-tab-0')).toHaveClass(/is-dirty/);
-      const open = win.locator('.resident-open');
-      await open.focus();
-      await win.keyboard.press('Enter');
-      await expect(win.locator('.resident-modal')).toBeVisible();
-      await win.keyboard.press('Escape');
-      await expect(win.locator('.resident-modal')).toHaveCount(0);
-      await expect(open).toBeFocused();
-      await expect(win.locator('#set-field-0')).toHaveValue('changed.example');
-      await expect(win.locator('#settings-tab-0')).toHaveClass(/is-dirty/);
-    });
+    }
   });
 });

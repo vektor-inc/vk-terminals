@@ -377,3 +377,25 @@ test('常駐ペインの保護の判定を揃える: 通常ペイン用の再起
   const normal = await restartEndpoint({ protectedNow: { value: false } })();
   assert.notEqual(normal.status, 409);
 });
+
+test('端末の変換（IME）の通知: 送信元の確認を隣の引き継ぎの処理と揃え、正しい送信元だけが状態を更新する', () => {
+  const handlers = new Map();
+  const imeStarts = new Map();
+  const imeComposing = new Set();
+  const noted = [];
+  const context = { ipcMain: { on: (name, callback) => handlers.set(name, callback) }, ptys: new Map([['7', {}]]), imeStarts, imeComposing,
+    residentRuntime: { handoff: { noteComposition: (id, composing) => noted.push([id, composing]) } }, isInternalBrowserSender: event => event.trusted === true };
+  const start = source.indexOf("ipcMain.on('terminal:composition'");
+  vm.runInNewContext(source.slice(start, source.indexOf('// 「今すぐやり直す」', start)), context);
+  const composition = handlers.get('terminal:composition');
+  assert.doesNotThrow(() => composition({ trusted: false }, '7', true)); // 合わない送信元は、落とさず何もしない
+  assert.equal(imeComposing.size, 0);
+  assert.equal(imeStarts.size, 0);
+  assert.equal(noted.length, 0);
+  composition({ trusted: true }, '7', true);
+  assert.equal(imeComposing.has('7'), true);
+  assert.equal(imeStarts.get('7'), 1);
+  assert.deepEqual(noted, [['7', true]]);
+  composition({ trusted: true }, '7', false);
+  assert.equal(imeComposing.has('7'), false);
+});

@@ -166,6 +166,9 @@
     }
     return out;
   }
+  /** 端末の keydown が、利用者の打鍵か。修飾キーだけの押下は数えない（端末の自動応答は keydown に出ないので、onData ではなく要素のイベントで拾う）。 */
+  const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'NumLock', 'ScrollLock', 'Fn', 'FnLock', 'OS', 'Hyper', 'Super', 'Symbol', 'SymbolLock']);
+  const isUserKeystroke = event => !!event && typeof event.key === 'string' && !MODIFIER_KEYS.has(event.key);
   /** 文字数の数え方。送信側（utils/paneSend.js の normalizeDeliveryText）と同じく、コードポイント単位（Array.from(text).length）で数える。 */
   const countChars = text => Array.from(String(text)).length;
   /** 欄に入る長さか（送信側と同じ数え方）。欄の textarea には maxLength を付けない（ブラウザーは UTF-16 の単位で数え、途中で切るため）。 */
@@ -182,6 +185,8 @@
       text: '', revision: 0, sending: false,
       // 預からなかった入力の知らせを出すか。欄に入りきらない入力は、待たせずに、その 1 回の入力をまるごと預からず、知らせる。
       tooLong: false,
+      // 預からなかった入力の知らせを出した回数。送信を押した時点より後に出た知らせか（応答を待つ間に新しく出たか）を見分ける。
+      noticeSerial: 0,
       // 直前の段階が 2/2 だったか。知らせは、2/2 から実際に抜けた 1 回だけ下ろす（欄の作り直し・初回の描画では下ろさない）。
       inSwitching: false,
       // 変換中に送信が受理されたとき、その本文（欄が受理済みの文を戻さないため。変換の終わりの共通処理で、全文が同じままなら空にする）。
@@ -194,8 +199,19 @@
       unsubscribe(listener) { for (const ref of [...refs]) { const target = ref.deref(); if (!target || target === listener) refs.delete(ref); } },
       notify() { for (const ref of [...refs]) { const listener = ref.deref(); if (listener) listener(); else refs.delete(ref); } },
       setText(text) { store.text = String(text); store.revision += 1; store.notify(); },
-      /** 利用者が収まる編集をして本文が変わったとき、預からなかった入力の知らせを下ろす（次の編集か、段階が 2/2 から移るまでは見えている）。 */
-      clearNotice() { store.tooLong = false; },
+      /**
+       * 預からなかった入力の知らせを下ろす条件は、ここの 1 つだけ。段階 2/2 でないときの知らせは、利用者が次の入力をするまで出す。
+       * kind: 'edit'（欄での収まる編集。段階によらず下ろす）・'send'（「送る」の送信成功。段階 2/2 の最中は下ろさず、応答を待つ間に新しく出た知らせ＝since と番号が違うものも下ろさない）・'key'（そのペインの端末への打鍵・貼り付け。段階 2/2 の最中は下ろさない）。
+       * 2/2 の最中の知らせは、2/2 から抜けたとき（setNotice）に下ろす。下ろしたら通知する（欄を閉じられるように。欄での編集は、続く setText が通知する）。
+       */
+      acknowledgeInput(kind, since) {
+        if (!store.tooLong) return false;
+        if (kind !== 'edit' && store.inSwitching) return false;
+        if (kind === 'send' && since !== store.noticeSerial) return false;
+        store.tooLong = false;
+        if (kind !== 'edit') store.notify(); // 欄での編集は、続く setText が通知する（ここで通知すると、本文を書き換える前の値へ欄を戻してしまう）。
+        return true;
+      },
       /**
        * 入力の結果（欄に入ったあとの全文）を入れてよいか。収まれば真。収まらなければ、その 1 回の入力は預からず、知らせて偽を返す。
        * 端末からの入力・直接の貼り付け・打鍵・日本語の確定のすべてで、この 1 つの判定を使う（選択範囲を置き換えた結果で判定する）。
@@ -203,6 +219,7 @@
       admit(next) {
         if (fitsDraft(next)) return true;
         store.tooLong = true;
+        store.noticeSerial += 1;
         store.notify();
         return false;
       },
@@ -459,7 +476,7 @@
         return;
       }
       caret = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : textarea.value.length;
-      if (textarea.value !== draft.text) { draft.clearNotice(); draft.setText(textarea.value); } // 本文が変わらないとき（変換の取り消しなど）は、改訂番号を進めない（送信の成否の判定が、編集と見分けられるように）。
+      if (textarea.value !== draft.text) { draft.acknowledgeInput('edit'); draft.setText(textarea.value); } // 本文が変わらないとき（変換の取り消しなど）は、改訂番号を進めない（送信の成否の判定が、編集と見分けられるように）。
     }
     /** 選択範囲を inserted で置き換えたあとの全文。 */
     function replacedValue(inserted) {
@@ -503,6 +520,7 @@
       const value = draft.text;
       if (!value.trim()) { error.textContent = TEXT.errors.invalid; error.hidden = false; return; }
       const revision = draft.revision;
+      const noticeAtPress = draft.noticeSerial; // 押した時点の知らせの番号。応答を待つ間に新しく出た知らせは、成功でも消さない。
       draft.setSending(true);
       const switching = dock.dataset.switching === 'true';
       let result;
@@ -511,6 +529,7 @@
       if (result?.ok) {
         // 変更が無いときだけ空にする（共有の改訂番号が送信のときと同じなら）。返事を待つ間に足した文字・書き換えた文は、そのまま残す。欄が作り直されていても同じ。
         if (draft.isComposing()) draft.recordAccepted(value, revision); else draft.clearIfUnchanged(revision); // 変換中は未確定の文字を壊さないため、変換の終わりで消す。
+        draft.acknowledgeInput('send', noticeAtPress); // 段階 2/2 でなければ、次の入力として知らせを下ろす（書く欄が閉じても知らせだけ残らないように）。
         error.hidden = true;
         render();
         if (switching && typeof textarea.focus === 'function') textarea.focus();
@@ -532,5 +551,5 @@
     return { element: band, dock, update, destroy, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' || composingNow() };
   }
 
-  return { TEXT, MAX_DRAFT_CHARS, countChars, fitsDraft, createDraftStore, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, normalizeNewlines, createBand };
+  return { TEXT, MAX_DRAFT_CHARS, countChars, fitsDraft, createDraftStore, isUserKeystroke, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, normalizeNewlines, createBand };
 });

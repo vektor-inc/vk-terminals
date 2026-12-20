@@ -704,7 +704,7 @@ test('10 回目の根: 欄の状態 × 出来事 2 つの全順序で、5 つの
       { name: '完了・甲', phase: 'done', draft: '甲', focus }, { name: '完了・長い', phase: 'done', draft: LONG, focus });
   }
   const stateFor = phase => (phase === 'switching' ? switching() : phase === 'done' ? running({ handoffNotice: 'done' }) : running({ handoffNotice: 'failed' }));
-  const names = ['type', 'overflow', 'clearAll', 'compStart', 'commit', 'cancel', 'sendPress', 'sendOk', 'sendFail', 'termInput', 'enter', 'complete', 'fail', 'rebuild', 'blur'];
+  const names = ['type', 'overflow', 'clearAll', 'compStart', 'commit', 'cancel', 'sendPress', 'sendOk', 'sendFail', 'termInput', 'termKey', 'enter', 'complete', 'fail', 'rebuild', 'blur'];
   let executed = 0;
   let skipped = 0;
   for (const config of configs) for (const first of names) for (const second of names) for (const settleOrder of ['sendFirst', 'compFirst']) {
@@ -739,9 +739,10 @@ test('10 回目の根: 欄の状態 × 出来事 2 つの全順序で、5 つの
       commit: { can: () => composing(), focus: () => {}, act: () => { const marker = newMarker('日'); band.textarea.value = ctx.compBase + marker; ctx.commitMarker = marker; band.textarea.fire('compositionend'); } },
       cancel: { can: () => composing(), focus: () => {}, act: () => { band.textarea.value = ctx.compBase; band.textarea.fire('compositionend'); } },
       sendPress: { can: () => composeVisible() && !store.sending && store.text.trim() !== '' && !(store.accepted && store.accepted.text === store.text), focus: () => { doc.activeElement = band.send; },
-        act: () => { const before = sends.length; const text = store.text; const done = band.send.click(); ctx.pressed = done; if (sends.length > before) { sends[sends.length - 1].mode = ctx.phase; sends[sends.length - 1].revision = store.revision; sends[sends.length - 1].done = done; } } },
-      sendOk: { can: () => sends.some(item => !item.settled), focus: () => {}, act: async () => { const item = sends.find(entry => !entry.settled); item.settled = true; item.ok = true; item.exempt = store.revision !== item.revision; item.resolve({ ok: true }); await item.done; ctx.successes.push(item); } },
+        act: () => { const before = sends.length; const text = store.text; const done = band.send.click(); ctx.pressed = done; if (sends.length > before) { sends[sends.length - 1].mode = ctx.phase; sends[sends.length - 1].revision = store.revision; sends[sends.length - 1].serial = store.noticeSerial; sends[sends.length - 1].done = done; } } },
+      sendOk: { can: () => sends.some(item => !item.settled), focus: () => {}, act: async () => { const item = sends.find(entry => !entry.settled); item.settled = true; item.ok = true; item.exempt = store.revision !== item.revision; ctx.okSerial = item.serial; item.resolve({ ok: true }); await item.done; ctx.successes.push(item); } },
       sendFail: { can: () => sends.some(item => !item.settled), focus: () => {}, act: async () => { const item = sends.find(entry => !entry.settled); item.settled = true; item.resolve({ ok: false, reason: 'failed' }); await item.done; } },
+      termKey: { can: () => true, focus: () => {}, act: () => { store.acknowledgeInput('key'); } }, // 端末への打鍵（app.js の keydown・paste が呼ぶ 1 つの関数）。
       termInput: { can: () => true, focus: () => {}, act: () => { const marker = newMarker('#'); ctx.termMarkers = (ctx.termMarkers || []).concat(marker); store.holdInput(marker); } },
       enter: { can: () => ctx.phase !== 'switching', focus: () => {}, act: () => { ctx.phase = 'switching'; update(switching()); } },
       complete: { can: () => ctx.phase === 'switching', focus: () => {}, act: () => { ctx.phase = 'done'; update(stateFor('done')); ctx.exitedSwitching = true; } },
@@ -783,6 +784,11 @@ test('10 回目の根: 欄の状態 × 出来事 2 つの全順序で、5 つの
       const moved = wasSwitching && ctx.phase !== 'switching';
       if ((edited || moved) && expectPrev && !store.tooLong) ctx.expectNotice = false;
       if (moved && expectPrev) ctx.expectNotice = store.tooLong;
+      // 段階 2/2 でなければ、次の打鍵・（応答を待つ間に新しい知らせが出ていない）送信成功で、知らせは下りる。
+      if (expectPrev && !wasSwitching && !store.tooLong) ctx.expectNotice = false;
+      if (name === 'termKey' && ctx.phase !== 'switching') assert.equal(store.tooLong, false, `${label}: 段階 2/2 でないとき、端末への打鍵で知らせが下りる`);
+      if (name === 'sendOk' && ctx.phase !== 'switching' && ctx.okSerial === store.noticeSerial) assert.equal(store.tooLong, false, `${label}: 段階 2/2 でないとき、送信成功で（応答待ちの間に新しい知らせが無ければ）知らせが下りる`);
+      if (name === 'sendOk' && ctx.okSerial !== store.noticeSerial && expectPrev) assert.equal(store.tooLong, true, `${label}: 応答待ちの間に出た知らせは、送信成功で消えない`);
       return true;
     };
     for (const name of [first, second]) { if (!(await runTracked(name))) { ok = false; break; } }
@@ -795,6 +801,13 @@ test('10 回目の根: 欄の状態 × 出来事 2 つの全順序で、5 つの
     const settleComposition = () => { if (composing()) { band.textarea.value = ctx.compBase; band.textarea.fire('compositionend'); } else if (store.isComposing()) { doc.activeElement = elsewhere; } };
     if (settleOrder === 'sendFirst') { await settleSends(); settleComposition(); } else { settleComposition(); await settleSends(); }
     if (store.tooLong) ctx.tooLongSeen = true; // 後始末（変換の終わり）で預からなかった入力も数える。
+    // 性質: 段階 2/2 でなく書く欄が閉じているとき、知らせは次の打鍵で必ず消え、欄の枠も残らない。
+    if (ctx.phase !== 'switching' && !composeVisible() && store.tooLong) {
+      await events.termKey.act();
+      assert.equal(store.tooLong, false, `${label}: 書く欄が閉じているとき、次の打鍵で知らせが消える`);
+      assert.equal(band.overflowNote.hidden, true, `${label}: 知らせが画面から消える`);
+      assert.equal(band.dock.hidden, true, `${label}: 知らせだけの枠が残らない`);
+    }
     // (5) 印が残り続けない
     assert.equal(store.isComposing(), false, `${label}: 変換中の印が残らない`);
     assert.deepEqual(store.deferred, [], `${label}: 保留した入力が残らない`);
@@ -819,7 +832,7 @@ test('10 回目の根: 欄の状態 × 出来事 2 つの全順序で、5 つの
     // 欄の値は共有の本文と一致する（変換が終わっているため）
     assert.equal(band.textarea.value, store.text, `${label}: 欄の値が共有の本文と一致する`);
   }
-  assert.ok(executed > 1500, `実行した組み合わせ（${executed} 件・除いた ${skipped} 件）`);
+  assert.ok(executed > 1700, `実行した組み合わせ（${executed} 件・除いた ${skipped} 件）`);
 });
 
 test('A38: 完了後に変換の終わり・欄の破棄で預からなかった入力の知らせは、作り直した欄の初回の描画にも出る。2/2 から抜けた 1 回だけ下ろす', () => {
@@ -900,4 +913,95 @@ test('A40: 引き継ぎ後に書く欄が閉じたとき、欄（または中の
   ctx.doc.activeElement = ctx.band.textarea;
   ctx.band.textarea.input('');
   assert.deepEqual(ctx.log, [], '2/2 の最中は欄が閉じないため戻さない');
+});
+
+test('知らせは、段階 2/2 でなければ利用者が次の入力をするまで出し続ける: (a) 欄での編集 (b) 送信成功 (c) 端末への打鍵。2/2 の最中は残り、応答待ちの間に出た知らせは送信成功で消えない', async () => {
+  const sentence = /入力が長すぎるため/;
+  const setup = () => {
+    const doc = fakeDocument();
+    const store = View.createDraftStore();
+    const sends = [];
+    const band = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {},
+      onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) });
+    return { doc, store, sends, band };
+  };
+  const afterDone = () => {
+    const ctx = setup();
+    ctx.band.update(switching());
+    ctx.band.update(running({ handoffNotice: 'done' }));
+    ctx.band.textarea.input('甲'); // 完了後も書きかけで欄が残る
+    ctx.band.textarea.paste('x'.repeat(4001)); // 預からなかった入力の知らせ
+    assert.equal(ctx.band.overflowNote.hidden, false);
+    assert.match(ctx.band.overflowNote.textContent, sentence);
+    return ctx;
+  };
+  { // (b) 送信成功で本文が空になって欄が閉じても、知らせだけが残らない
+    const { band, sends } = afterDone();
+    const pressed = band.send.click();
+    sends[0].resolve({ ok: true });
+    await pressed;
+    assert.equal(band.dock.hidden, true, '知らせだけの枠が残らない');
+    assert.equal(band.overflowNote.hidden, true);
+  }
+  { // 送信の応答を待つ間に新しく出た知らせは、送信成功で消さない
+    const { band, sends } = afterDone();
+    const pressed = band.send.click();
+    band.textarea.paste('y'.repeat(4001)); // 応答待ちの間に、新しく預からなかった入力
+    sends[0].resolve({ ok: true });
+    await pressed;
+    assert.equal(band.overflowNote.hidden, false, '利用者がまだ見ていない可能性がある知らせは残す');
+    assert.equal(band.dock.hidden, false);
+  }
+  { // 押す前からあった知らせは、応答待ちの間に別の編集が無ければ、成功で消える（応答待ちで新しい知らせが無い）
+    const { band, sends, store } = afterDone();
+    const pressed = band.send.click();
+    sends[0].resolve({ ok: false, reason: 'failed' });
+    await pressed;
+    assert.equal(store.tooLong, true, '送信が失敗したときは消さない');
+  }
+  { // (c) 欄は空で、2/2 から抜けた直後に遅れて届いた端末の入力が預かれなかった。次の打鍵で消える
+    const { band, store } = setup();
+    band.update(switching());
+    band.update(running({ handoffNotice: 'done' }));
+    store.holdInput('z'.repeat(4001));
+    assert.equal(store.tooLong, true);
+    assert.equal(band.dock.hidden, false, '知らせだけで枠が出る');
+    assert.equal(View.isUserKeystroke({ key: 'a' }), true);
+    assert.equal(View.isUserKeystroke({ key: 'Enter' }), true);
+    assert.equal(View.isUserKeystroke({ key: 'Shift' }), false, '修飾キーだけの押下は数えない');
+    assert.equal(View.isUserKeystroke({ key: 'Meta' }), false);
+    assert.equal(View.isUserKeystroke(null), false);
+    store.acknowledgeInput('key'); // app.js の keydown・paste が呼ぶ
+    assert.equal(store.tooLong, false);
+    assert.equal(band.dock.hidden, true, '枠も消える');
+  }
+  { // (a) 欄での収まる編集は、今までどおり下ろす
+    const { band, store } = afterDone();
+    band.textarea.input('乙');
+    assert.equal(store.tooLong, false);
+  }
+  { // 段階 2/2 の最中は、送信成功・打鍵では下ろさない。2/2 から抜けたら消える
+    const { band, store, sends } = setup();
+    band.update(switching());
+    band.textarea.input('甲');
+    band.textarea.paste('x'.repeat(4001));
+    assert.equal(store.tooLong, true);
+    store.acknowledgeInput('key');
+    assert.equal(store.tooLong, true, '2/2 の最中は打鍵で下ろさない');
+    const pressed = band.send.click();
+    sends[0].resolve({ ok: true });
+    await pressed;
+    assert.equal(store.tooLong, true, '2/2 の最中は送信成功でも残す');
+    assert.equal(band.overflowNote.hidden, false);
+    band.update(running({ handoffNotice: 'done' }));
+    assert.equal(store.tooLong, false, '2/2 から抜けたら消える');
+    assert.equal(band.dock.hidden, true);
+  }
+  { // 欄が作り直されても知らせは残る（A38 の動きを保つ）
+    const { doc, store, band } = afterDone();
+    band.destroy();
+    const again = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }) });
+    again.update(running({ handoffNotice: 'done' }));
+    assert.equal(again.overflowNote.hidden, false);
+  }
 });

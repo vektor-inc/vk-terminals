@@ -2264,6 +2264,16 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     setTimeout(() => { pasteEventActive = false; }, 0);
   }, true);
 
+  // 利用者の打鍵・貼り付け（引き継ぎ #731）。onData には端末の自動応答も流れるため、要素のイベントで拾い、引き継ぎで預からなかった入力の知らせを下ろす。
+  const noteUserTerminalInput = () => {
+    const entry = terminals[paneId];
+    if (!entry?.resident || !entry.termId) return;
+    const agentId = residentSidebar?.agentIdForTermId(entry.termId);
+    if (agentId && residentHandoffDrafts.has(agentId)) residentHandoffDrafts.get(agentId).acknowledgeInput('key');
+  };
+  element.addEventListener('keydown', ev => { if (ResidentHandoffView.isUserKeystroke(ev)) noteUserTerminalInput(); }, true);
+  element.addEventListener('paste', noteUserTerminalInput, true);
+
   // Input: terminal -> pty
   term.onData((data) => {
     sendTerminalInput(data, pasteEventActive ? 'paste' : undefined);

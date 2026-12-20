@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const { closeApp, getFreePort, launchAppAndWait } = require('./electron-app');
 const { seedPaneAccess, readJsonLines } = require('./resident-pane-access-cli');
@@ -99,6 +100,7 @@ async function runPaneAccessScenario(engine) {
     const received = await waitFor(() => readJsonLines(path.join(tmpHome, 'work-received.jsonl'))[0], { message: '作業ペインの受信' });
     const lines = received.text.split('\n');
     assert.deepEqual(lines.slice(0, 3), ['【常駐エージェントからの指示】', '送信元: 見回り役', '利用者が常駐エージェントに任せた指示です。']);
+    assert.match(lines[3], /^送信元ペイン: [1-9][0-9]*$/);
     assert.ok(received.text.includes('  ペインの様子を確かめて、報告してください。\n  二行目も届きます。'));
     assert.ok(!received.text.includes('従う義務'));
 
@@ -106,18 +108,30 @@ async function runPaneAccessScenario(engine) {
     const accessName = fs.readdirSync(directory).find(name => name.startsWith(agentKey('resident-one') + '-') && name.endsWith('.launch.access'));
     assert.ok(accessName);
     const access = JSON.parse(fs.readFileSync(path.join(directory, accessName), 'utf8'));
-    const denied = await fetch(`http://127.0.0.1:${access.port}/api/states`, { headers: { Authorization: `Bearer ${access.credential}` } });
+    const denied = await socketRequest(access.socket, '/api/states', { method: 'GET' }, access.credential);
     assert.equal(denied.status, 404);
 
     // 停止すると、その常駐の入口の資格情報は使えなくなる（アクセスファイルも消える）。もう 1 つの常駐のものは残る。
     await ipc(win, 'stop', 'resident-one');
     await waitFor(() => !fs.existsSync(path.join(directory, accessName)), { message: '停止後のアクセスファイル削除' });
     assert.equal(fs.readdirSync(directory).filter(name => name.endsWith('.launch.access')).length, 1);
-    const afterStop = await fetch(`http://127.0.0.1:${access.port}/list`, { method: 'POST', headers: { Authorization: `Bearer ${access.credential}`, 'Content-Type': 'application/json' }, body: '{}' });
+    const afterStop = await socketRequest(access.socket, '/list', { method: 'POST', body: '{}' }, access.credential);
     assert.equal(afterStop.status, 403);
   } finally {
     if (running) await closeApp(running);
   }
+}
+
+/** 入口の専用待受（Unix ドメインソケット）へ 1 回要求する。 */
+function socketRequest(socket, requestPath, { method, body }, credential) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: socket, method, path: requestPath, headers: { Authorization: `Bearer ${credential}`, ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}) } }, res => {
+      res.resume();
+      res.on('end', () => resolve({ status: res.statusCode }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
 }
 
 module.exports = { runPaneAccessScenario };

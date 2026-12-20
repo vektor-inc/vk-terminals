@@ -124,6 +124,11 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (!paneAccess || paneAccess.available?.() !== true) return false;
     try { privateDirectory(path.dirname(file)); paneAccess.issue({ residentId: agentId, ownerToken: token, file: accessFileOf(file) }); return true; } catch (error) { console.warn('Resident pane access:', error.message); return false; }
   };
+  // 復元のとき書けなかった入口の資格情報を、同じ CLI・同じ持ち主と確かめられたあとで発行し直す。成功したら未発行の記録を消す。失敗は次の確認でやり直す。
+  const reissuePendingAccess = owner => {
+    if (owner.accessPending !== true) return;
+    if (issueAccess(owner.id, owner.token, owner.file)) delete owner.accessPending;
+  };
   // 起動票とその付属ファイル（結果・ログ・入口の資格情報）を消し、資格情報を失効させる。
   const removeLaunchFiles = (file, token) => {
     try { paneAccess?.revoke(token); } catch (error) { console.warn('Resident pane access revoke:', error.message); }
@@ -154,7 +159,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
     owners.set(record.termId, { token: record.ownerToken, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile) });
     // アプリを起動し直しても、動き続ける CLI の入口が使えるまま。ポートと資格情報は変わるため、CLI の引数にあるアクセスファイルを新しい値で書き直す（CLI 側は呼び出しのたびに読み直す）。
-    if (config.paneAccess) issueAccess(record.id, record.ownerToken, file);
+    // 書けなかったときは、未発行として記録する。生存監視（alive）が、同じ CLI・同じ持ち主を確かめたうえで、成功するまで発行をやり直す（CLI は起動し直さない）。
+    if (config.paneAccess && !issueAccess(record.id, record.ownerToken, file)) owners.get(record.termId).accessPending = true;
     try {
       const result = readPrivateJson(file + '.result');
       if (result.token === record.ownerToken && !result.exited) await restoreLifecycle(record.termId, result.pid);
@@ -353,7 +359,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (!isSameProcessStart(process.lstart, result.lstart)) return false;
       // ランナーは CLI を起動する前から結果ファイルを書くため、ランナーが動いているだけでは CLI の生存とは言えない。
       // CLI（ランナーの子プロセス）が実在するときだけ true を返し、まだ見えないあいだは不明として扱う。
-      for (const candidate of processes.values()) if (candidate.ppid === result.pid) return true;
+      for (const candidate of processes.values()) if (candidate.ppid === result.pid) { reissuePendingAccess(owner); return true; }
       return null;
     } catch (error) {
       if (error.code === 'ENOENT') {

@@ -32,6 +32,8 @@
 
 常駐エージェントの「ほかのペインの確認と指示の送信」の入口（`docs/specification-resident-agents.md`「ほかのペインの確認と指示の送信（#732）」）は、同じ `createPaneSender` を通る（`send.fromResident`）。送信元の確認は、起動世代とエンジン（Codex タスク）ではなく、本体が持つ持ち主の記録（常駐）で行い、前置きは常駐エージェント用の固定の 3 行で始める。Codex タスクの前置き・結果・理由の文言は変わらない。
 
+宛先ごとの予約は `POST /api/send` と共有する（`utils/externalSendTracker.js`）。`createPaneSender` は、本文の貼り付けから到達確認の終わりまで、宛先を予約する（`holdTarget`）。予約中の宛先への `/api/send` は、何も書き込まずに HTTP 409 `pane-send-in-progress` を返し、`/api/send` の送信中・終了後 1.5 秒の宛先へは、`paneSend` が `target-external-send` で断る。変換中（`humanInput`・最新画面の `composing`）は貼り付け前に断り、貼り付け後の開始は Enter の直前に見つけて `target-changed-after-body`（`unconfirmed`）にする。
+
 両方の経路に共通で増えた確認が 1 つある。`POST /api/send` など、本体の別の経路が文を送っている最中のペイン（`utils/externalSendTracker.js`。開始から Enter を書き終えるまでと、その後 1.5 秒）と、利用者が変換中（IME）のペインへは、入力欄が空に見えても送らない（`target-external-send`・`target-input-not-empty`）。画面を問い合わせる前と、本文を書く直前の 2 回、同期で確かめる。
 
 ## 入力欄が空かを判定する方法と限界

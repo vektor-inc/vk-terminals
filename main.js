@@ -831,6 +831,10 @@ const paneSender = createPaneSender({
   isResidentTarget: id => isProtectedResidentPane(id),
   // 利用者が変換中、または本体の別の経路が送信中のペインは、入力欄が空に見えても送らない。
   getTargetActivity: id => (externalSends.isActive(id) ? 'sending' : (imeComposing.has(String(id)) ? 'composing' : null)),
+  // 宛先の予約を、POST /api/send と共有する。paneSend の送信中は /api/send を断り、/api/send の送信中・余韻の間は paneSend が断る。
+  holdTarget: id => externalSends.holdForPaneSend(id),
+  // 本文を貼り付けたあとに変換が始まった（終わった）場合も、Enter の直前に見つけるため、変換の開始の回数を見る。
+  humanInput: { mark: id => imeStarts.get(String(id)) || 0, changedSince: (id, mark) => (imeStarts.get(String(id)) || 0) !== mark || imeComposing.has(String(id)) },
   requestScreen: requestPaneScreen,
   getSourceName: id => Object.values(cachedStates).find(state => String(state.termId) === id)?.apiTitle,
   audit: require('./utils/paneSendLog').createPaneSendLog(DATA_DIR),
@@ -871,6 +875,7 @@ const residentPaneAccess = require('./utils/residentPaneAccess').createResidentP
   isOpen: id => ptys.has(id),
   isResident: id => isProtectedResidentPane(id),
   send: paneSender.fromResident,
+  socketDirectory: path.join(DATA_DIR, 'resident-pane-access'),
 });
 let httpServer = null;
 let apiRequireAuthAlwaysRuntime = false;
@@ -2833,7 +2838,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
   ptyProcess.onExit(() => {
     stopPromptWatcher();
     outputReplay.delete(id);
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); imeComposing.delete(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id); reportedPaneSizes.delete(id);
@@ -3110,7 +3115,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     if (!pane.isTmuxPane || !pane.pendingReplay || (Array.isArray(ids) && !abandonedIds.has(id))) continue;
     pane.replay = null;
     pane.pendingReplay = null;
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); imeComposing.delete(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id);
@@ -3747,6 +3752,7 @@ function killPane(id) {
   if (p) {
     ptys.delete(id);
     provisionalResidentPanes.release(id);
+    imeComposing.delete(id);
     agentGenerations.delete(id);
     conditionalTerminalInput.delete(id);
     silentWriteRefresher.delete(id);
@@ -4971,8 +4977,15 @@ function startHttpApi() {
           const dispatch = (reservation) => {
             try {
               if (reservation && reservation.ok !== true) { refuseInProgress(IN_PROGRESS_MESSAGE); return; }
-              // 常駐エージェントの送信（paneSend）が重ならないよう、本文と Enter を書き終えるまでを送信中として覚える。
+              // 常駐エージェントの送信（paneSend）と重ならないよう、本文と Enter を書き終えるまでを送信中として覚える。
+              // paneSend が送信中の宛先へは、何も書き込まず、待たせずに 409 を返す（呼び出し側が送り直せるよう、予約と引き継ぎの預かりも外す）。
               const endExternalSend = externalSends.begin(String(termId));
+              if (!endExternalSend) {
+                try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); }
+                res.writeHead(409, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'pane-send-in-progress', message: 'このペインには、常駐エージェントなどからの送信が進行中です。数秒待ってから、もう一度送ってください。' }));
+                return;
+              }
               releaseReservation = () => { endExternalSend(); try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); } };
               residentRuntime?.handoff.noteUserInput(String(termId), input);
               const conditionalRequest = validateConditionalEnterRequest(parsed);

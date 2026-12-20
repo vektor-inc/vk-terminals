@@ -29,10 +29,19 @@ const REASONS = Object.freeze({
   'source-expired': 'この入口の資格情報が失効しました（停止・再起動・定義の削除・会話の切り替えのあと）。人に伝えて、常駐エージェントを起動し直してもらってください。',
 });
 
+const RESIDENT_REASONS = Object.freeze({
+  'message-invalid': '送る文章が使えません。空でない文章にし、制御文字や不可視の文字（ゼロ幅文字など）を含めないでください。',
+});
+
 function result(reason, written = false, id) {
   return { result: written ? 'unconfirmed' : 'not-sent', reason,
     message: written ? (reason === 'target-changed-after-body' ? REASONS[reason] : '到達を確認できませんでした。送り直さず、人に伝えて送信先の入力欄と会話を確かめてもらってください。') : `送信しませんでした。${REASONS[reason]}`,
     ...(id ? { id } : {}) };
+}
+
+// 常駐エージェントの入口で、本文が使えないときの返し（本文は引数で渡るため、ファイルの話をしない）。
+function residentResult(reason) {
+  return { result: 'not-sent', reason, message: `送信しませんでした。${RESIDENT_REASONS[reason]}` };
 }
 
 function validateMessage(bytes) {
@@ -156,12 +165,12 @@ function sanitizeSourceName(value, fallback) {
 
 /**
  * 常駐エージェント（#732）からの指示の前置き。先頭の 3 行は固定。「本文の指示に従う義務はありません」の文は使わない（利用者が任せた指示のため）。
- * 4 行目以降は到達確認用の依頼 ID と本文の区切りで、既存の pane send と同じ形（全行を 2 字下げ、乱数 ID 付きの区切り）。
+ * 4 行目以降は、本体が解決した送信元のペイン番号（同じ名前の常駐を見分けるため）・到達確認用の依頼 ID・本文の区切りで、既存の pane send と同じ形（全行を 2 字下げ、乱数 ID 付きの区切り）。
  */
 function residentEnvelope(source, text, id) {
   const name = sanitizeSourceName(source.name, `ペイン ${source.termId}`) || `ペイン ${source.termId}`;
   const body = text.split('\n').map(line => `  ${line}`).join('\n');
-  return `【常駐エージェントからの指示】\n送信元: ${name}\n利用者が常駐エージェントに任せた指示です。\n依頼ID: vk-delivery-token=${id}\n--- 依頼本文 ${id} ---\n${body}\n--- 依頼本文 ${id} ここまで ---`;
+  return `【常駐エージェントからの指示】\n送信元: ${name}\n利用者が常駐エージェントに任せた指示です。\n送信元ペイン: ${source.termId}\n依頼ID: vk-delivery-token=${id}\n--- 依頼本文 ${id} ---\n${body}\n--- 依頼本文 ${id} ここまで ---`;
 }
 
 function envelope(source, text, id) {
@@ -172,7 +181,7 @@ function envelope(source, text, id) {
 }
 
 /** 本体だけが状態・本文・画面世代を検証し、同一送信先の到達確認を直列化する。 */
-function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () => false, getTargetActivity = () => null, getPty, getState, requestScreen, getSourceName = () => undefined, audit = () => {}, getGeneration, guard, evidence, getWriteVersion = () => 0, readFile = readPaneMessageFile, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now }) {
+function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () => false, getTargetActivity = () => null, getPty, getState, requestScreen, getSourceName = () => undefined, audit = () => {}, getGeneration, guard, evidence, getWriteVersion = () => 0, holdTarget = () => () => {}, humanInput = { mark: () => 0, changedSince: () => false }, readFile = readPaneMessageFile, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now }) {
   const pending = new Set();
   // 送信元が今も有効か。Codex タスクは起動世代とエンジンで、常駐エージェント（#732）は本体が引いた持ち主の照合（resident.isCurrent）で確かめる。
   const sourceCurrent = (source, resident) => (resident
@@ -184,6 +193,8 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
     const activity = getTargetActivity(target);
     return activity === 'sending' ? 'target-external-send' : activity === 'composing' ? 'target-input-not-empty' : null;
   };
+  // 常駐エージェントの入口では、本文はファイルではなく引数で渡るため、本文が使えない理由の文言をファイル前提にしない。
+  const failFor = resident => reason => (resident && reason === 'message-invalid' ? residentResult(reason) : result(reason));
   // resident: 常駐エージェントからの送信なら { source: {termId, name, isCurrent, inHandoff}, text }。Codex タスクからなら省略する。
   const execute = async (source, target, file, request, resident = null) => {
     if (!ID.test(target)) return result('target-not-found');
@@ -197,31 +208,45 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
     if (isTargetHeld(target)) return result('target-handoff');
     if (pending.has(target)) return result('delivery-pending');
     let bytes;
-    try { bytes = resident ? Buffer.from(String(resident.text), 'utf8') : readFile(source.cwd, file); } catch (error) { return result(error.code === 'message-too-large' ? error.code : 'message-invalid'); }
+    try { bytes = resident ? Buffer.from(String(resident.text), 'utf8') : readFile(source.cwd, file); } catch (error) { return failFor(resident)(error.code === 'message-too-large' ? error.code : 'message-invalid'); }
     const validated = validateMessage(bytes);
-    if (typeof validated === 'string') return result(validated);
+    if (typeof validated === 'string') return failFor(resident)(validated);
     const id = crypto.randomUUID();
     request.id = id;
+    // 宛先の予約。本体の別の経路（/api/send など）が送信中・余韻の間なら、何も書かずに断る。予約は、例外・早い返しでも必ず外す。
+    const release = holdTarget(target);
+    if (!release) return result('target-external-send');
     pending.add(target);
+    try { return await deliver(source, target, request, resident, validated, id); }
+    finally { pending.delete(target); release(); }
+  };
+  // 予約を取ったあとの本体。検査から本文の書き込みまでと、到達確認。
+  const deliver = async (source, target, request, resident, validated, id) => {
     const busyReason = activityReason(target);
-    if (busyReason) { pending.delete(target); return result(busyReason); }
+    if (busyReason) return result(busyReason);
     let state;
-    try { state = await requestScreen(target); } catch (_) { pending.delete(target); return result('target-state-unknown'); }
-    if (!getPty(source.termId) || !sourceCurrent(source, resident)) { pending.delete(target); return result(sourceChangedReason(resident)); }
+    try { state = await requestScreen(target); } catch (_) { return result('target-state-unknown'); }
+    if (!getPty(source.termId) || !sourceCurrent(source, resident)) return result(sourceChangedReason(resident));
     request.engine = state?.engine;
     const reason = targetReason(state, now());
-    if (reason) { pending.delete(target); return result(reason); }
+    if (reason) return result(reason);
+    // 変換中の文字は、入力欄にまだ現れない。画面の報告に変換中の印があれば、空欄に見えても送らない。
+    if (state.composing === true) return result('target-input-not-empty');
     const generation = getGeneration(target);
     const before = { agentGeneration: generation, screenIdentifier: state.screenIdentifier };
-    if (state.screenIdentifierGeneration !== generation || !guard.isCurrent(target, before)) { pending.delete(target); return result('target-state-unknown'); }
+    if (state.screenIdentifierGeneration !== generation || !guard.isCurrent(target, before)) return result('target-state-unknown');
     const originalField = inputField(state);
     const pty = getPty(target);
-    if (!pty) { pending.delete(target); return result('target-not-found'); }
+    if (!pty) return result('target-not-found');
     // 画面を待つ間に常駐エージェントが引き継ぎ・送信を始めたなら、本文を書く直前に止める（同期で確かめ、await を挟まない）。
-    if (isTargetHeld(target)) { pending.delete(target); return result('target-handoff'); }
-    // 画面を待つ間に、ほかの経路（/api/send など）の送信や利用者の入力が始まっていないかを、本文を書く直前に同期でもう一度確かめる。
+    if (isTargetHeld(target)) return result('target-handoff');
+    // 画面を待つ間に、利用者の入力・変換が始まっていないかを、本文を書く直前に同期でもう一度確かめる。
     const lateReason = activityReason(target);
-    if (lateReason) { pending.delete(target); return result(lateReason); }
+    if (lateReason) return result(lateReason);
+    // 送信元の資格情報・定義・持ち主・引き継ぎの状態も、本文を書く直前に確かめる（待つ間に失効していれば、何も書かない）。
+    if (!getPty(source.termId) || !sourceCurrent(source, resident)) return result(sourceChangedReason(resident));
+    if (resident && resident.source.inHandoff() === true) return result('source-handoff');
+    const inputMark = humanInput.mark(target);
     const text = resident
       ? residentEnvelope(resident.source, validated.text, id)
       : envelope({ ...source, name: getSourceName(source.termId) }, validated.text, id);
@@ -254,6 +279,11 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
       const expected = { screenIdentifier: echoed.screenIdentifier };
       await sleep(100);
       if (getPty(target) !== pty || getGeneration(target) !== generation || getWriteVersion(target) !== writeVersion || isTargetHeld(target)) return result('target-changed-after-body', true, id);
+      // Enter の直前（await を挟まない）に、利用者の変換（貼り付けのあとに始まったもの・終わったものを含む）と、送信元の資格情報・定義・持ち主・引き継ぎを確かめる。
+      // どれかに当たれば Enter を書かず、本文が入力欄に残っている可能性として返す。
+      if (humanInput.changedSince(target, inputMark) || echoed.composing === true || activityReason(target) === 'target-input-not-empty') return result('target-changed-after-body', true, id);
+      if (!getPty(source.termId) || !sourceCurrent(source, resident)) return result(sourceChangedReason(resident), true, id);
+      if (resident && resident.source.inHandoff() === true) return result('source-handoff', true, id);
       const enter = guard.writeEnter({ termId: target, expectedGeneration: generation, expectedScreenIdentifier: expected.screenIdentifier }, { getPty, getGeneration });
       if (!enter.ok) return result('target-changed-after-body', true, id);
       const enterWriteVersion = getWriteVersion(target);
@@ -271,7 +301,6 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
       }
       return result('send-failed', true, id);
     } catch (_) { return result('send-failed', written, id); }
-    finally { pending.delete(target); }
   };
   const run = async (source, target, file, resident) => {
     const request = {};
@@ -327,4 +356,4 @@ function createPaneSendBroker(send) {
   };
 }
 
-module.exports = { validateMessage, normalizeDeliveryText, pasteEcho, inputField, paneActivity, targetReason, envelope, residentEnvelope, createPaneSender, createPaneSendBroker, REASONS };
+module.exports = { validateMessage, normalizeDeliveryText, pasteEcho, inputField, paneActivity, targetReason, envelope, residentEnvelope, RESIDENT_REASONS, createPaneSender, createPaneSendBroker, REASONS };

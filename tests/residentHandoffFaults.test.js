@@ -9,7 +9,7 @@
 // 判定に使う関数（targetReason・screenVerdict・会話の記録の読み取りなど）は本物を使い、差し替えた部品は、本物が返しうる値（null・読み途中・状態不明・例外）を返す。
 // 保存と読み戻しは、実物の保存時の検証（validateRecord。sanitizeHandoff を含む）と、送信待ちの実物の保存（createHandoffFiles）を通す。実物が捨てる項目は、再起動後に残らない。
 // 再起動は、CLI とペインが残る場合と、どちらも残らない場合（lose）の両方を回す。入力が消えることを許すのは、まだ「済んだら送る」を押していない文が、アプリの終了の時点で
-// 欄・本体が預かっている分・旧 CLI へ渡す列のどれかに実際に残っていたときだけ（lostAtExit。そこへ入る前に消えたものは、許さない）。
+// 欄・本体が預かっている分のどれかに実際に残っていたときだけ（lostAtExit。そこへ入る前に消えたものは、許さない）。
 // 不変条件:
 //   I1 確定前の候補・終了中の旧 CLI・戻している途中の CLI へ、人の文字・スマホの文・預かった文が届かない（入力を通す判定と、相手の状態が一致する）
 //   I2 打った文字・送った文・預けた文が消えない / I8 画面の欄へ反映された全文か、知らせのどちらかが必ずある
@@ -45,7 +45,7 @@ const VARIANTS = {
   // transcript: 例外・ファイルが開けない・記録の探索（フォルダの一覧・ファイル情報の取得）の失敗
   screen: ['null', 'throw', 'unknown', 'unknownRecent'], isCurrent: ['false', 'throw'], transcript: ['throw', 'unreadable', 'discoverList', 'discoverStat'], summary: ['unreadable', 'throw'],
   pendingList: ['throw'], pendingAdd: ['throw'], pendingSetState: ['throw'], pendingRemove: ['throw'],
-  saveSummary: ['throw'], request: ['unconfirmed', 'not-sent', 'throw'], measure: ['null', 'throw'], deliver: ['unconfirmed', 'not-sent', 'throw'], forward: ['false', 'throw'],
+  saveSummary: ['throw'], request: ['unconfirmed', 'not-sent', 'throw'], measure: ['null', 'throw'], deliver: ['unconfirmed', 'not-sent', 'throw'],
   alive: ['throw', 'null'],
 };
 
@@ -53,7 +53,7 @@ const VARIANTS = {
 function createUniverse(flow, caseDir) {
   const U = {
     flow, caseDir, configDir: path.join(caseDir, 'claude'), time: 200_000, records: new Map(), tickets: new Map(), clis: new Map(), pane: { owner: null }, seq: 0,
-    n: 0, log: [], plan: [], muted: 0, armed: false, dead: false, onDeath: null, violations: [], writes: [], typed: [], lostAtExit: new Set(), forwardTyped: new Set(), loseCli: false,
+    n: 0, log: [], plan: [], muted: 0, armed: false, dead: false, onDeath: null, violations: [], writes: [], typed: [], lostAtExit: new Set(), loseCli: false,
     humanRev: 0, requested: false, noticeUnits: new Set(), percent: 60, def: null, abortAccepted: false, gates: {}, lastScreenKind: 'ok', screenOverride: null, launchFails: false,
     candidateAcked: false, lastConfirm: null, requestResult: 'delivered', draft: freshDraft(), rt: null, rejectedLive: false, phone: [], deleted: false,
   };
@@ -243,7 +243,6 @@ function buildRuntime(U) {
       mode => { if (mode === 'throw') throw new Error('read failed'); return { ok: false, reason: 'unreadable' }; }),
     saveSummary: (id, requestId) => extSync(U, 'saveSummary', () => `/data/${id}-${requestId}.handoff`, () => { throw new Error('write failed'); }, null),
     removeSummaries: () => {},
-    forwardInput: ({ chunks }) => extSync(U, 'forward', () => { for (const chunk of chunks) write(U, chunk, '預かった打鍵の転送'); return true; }, mode => { if (mode === 'throw') throw new Error('forward failed'); return false; }, false),
     // いまの会話の記録を読めるか（引き継ぎを始める前の確認）。元の会話の記録は、CLI が書いた形で、最初に置く。
     canStart: async record => extAsync(U, 'transcriptState', async () => {
       const file = transcriptPath(U, record.conversationId);
@@ -403,7 +402,6 @@ function type(U, text) {
     if (destination === 'overflow') { U.draft.absorbRejections(memState(U)?.heldInputRejections); if (U.draft.tooLong) { U.noticeUnits.add(text); U.rejectedLive = true; } else U.violate('I8', `上限を超えた入力「${text.slice(0, 12)}…」を預かれなかったのに、知らせが出ていない`); }
     else if (!destination) U.violate('I2', `打った文字「${text.slice(0, 12)}」を預けられない`);
     else if (destination === 'dock') renderTake(U);
-    else if (destination === 'forward') U.forwardTyped.add(text);
   } else write(U, text, '人の入力');
 }
 function phoneSend(U) {
@@ -627,7 +625,7 @@ function finalChecks(U, label, side) {
   U.finalSide = saved?.conversationId;
 }
 // 打った文字・送った文・預けた文が消えていない。消えてよいのは、アプリの終了の時点で、まだ「済んだら送る」を押していない文が、
-// 欄・本体が預かっている分・旧 CLI へ渡す列・まとめている途中の貼り付けのどれかに実際に残っていたとき（lostAtExit）だけ。
+// 欄・本体が預かっている分・まとめている途中の貼り付けのどれかに実際に残っていたとき（lostAtExit）だけ。
 function accountInputs(U, label) {
   if (U.deleted) return;
   // 本体が渡した拒否の連番を、画面と同じく取り込む。拒否された入力の知らせは、利用者が次の入力をするまで出続ける（この試験の利用者は欄を編集しない）。
@@ -666,7 +664,7 @@ function crashAndRestart(U) {
   const pendingNow = new Set(pendingTexts(U));
   for (const text of U.typed) {
     if (written.has(text) || pendingNow.has(text) ) continue;
-    if (U.draft.text.includes(text) || U.forwardTyped.has(text)) U.lostAtExit.add(text);
+    if (U.draft.text.includes(text)) U.lostAtExit.add(text);
   }
   const cli = currentCli(U);
   if (cli?.kind === 'cand' && cliState(U, cli) === 'alive') U.candidateRetainedAtCrash = U.candidateAcked === true; // 完了印を書き終えた候補が動いたまま、アプリが終了した（まだ応答の無い候補は、仕様どおり元の会話へ戻してよい）。
@@ -676,11 +674,11 @@ function crashAndRestart(U) {
     U.candidateRetainedAtCrash = false;
   }
   U.dead = false; U.onDeath = null; U.plan = U.plan.filter(f => f.after === true); U.draft = freshDraft(); U.rejectedLive = false; // 再起動のあとに当てる失敗（after）だけは残す
-  U.gates = {}; U.openGate = null; U.screenOverride = null; U.forwardTyped = new Set();
+  U.gates = {}; U.openGate = null; U.screenOverride = null;
 }
 const timeBudget = 4000;
 // 保存先・OS・CLI の状態を変える呼び出し。終了の注入は、この呼び出しの直前・直後だけでよい（読み取りだけの呼び出しの前後は、保存された状態が同じため、同じ再起動の結果になる）。
-const MUTATING = new Set(['save', 'ticket', 'signal', 'start', 'stopPane', 'saveSummary', 'request', 'deliver', 'forward']);
+const MUTATING = new Set(['save', 'ticket', 'signal', 'start', 'stopPane', 'saveSummary', 'request', 'deliver']);
 const AFTER_RESTART_FLOWS = new Set(['confirm', 'codexDelayed', 'pendingDelivery']);
 const DOUBLE_FLOWS = new Set(['confirm', 'launchFails', 'edit', 'humanWhileTerminating', 'editWhileTerminating', 'editBeforeStop', 'codexDelayed', 'pendingDelivery']);
 async function runCase(flowName, plan, { restartAfter = false } = {}) {

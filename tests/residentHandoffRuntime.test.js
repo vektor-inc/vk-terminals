@@ -4,7 +4,6 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createResidentRuntime, definitionHash, MAX_FAILURES } = require('../utils/residentAgentRuntime');
 const { MAX_HANDOFF_FAILURES, VISIBLE_QUIET_MS, SUMMARY_TIMEOUT_MS, CONFIRM_TIMEOUT_MS } = require('../utils/residentHandoffPolicy');
-const { createForwardTargets } = require('../utils/residentForwardTarget');
 
 const ORIGINAL = '11111111-1111-4111-8111-111111111111';
 const NEW_CONVERSATION = '33333333-3333-4333-8333-333333333333';
@@ -15,7 +14,7 @@ const tick = runtime => runtime.tick();
 
 function fixture({ engine = 'claude', stored = null, overrides = {}, deps = {} } = {}) {
   const records = new Map(stored ? [[stored.id, { ...stored }]] : []);
-  const calls = { launches: [], stops: [], requests: [], saved: [], removed: [], delivered: [], notifications: [], completion: [], swept: [], states: [], forwarded: [] };
+  const calls = { launches: [], stops: [], requests: [], saved: [], removed: [], delivered: [], notifications: [], completion: [], swept: [], states: [] };
   const state = { time: 200_000, live: true, screen: idle(engine), percent: 60, summary: { ok: false, reason: 'missing' }, seen: false,
     threshold: 50, screenCurrent: true, launchFails: false, failAll: false, pending: [], deliver: 'delivered', requestSent: 'delivered', humanChanged: false,
     saveFails: false, missingOriginal: false, completion: [], requestGate: null, beforeStopGate: null, terminateGate: null, measureGate: null, stopFails: false, removeFails: false, saveFailsStop: false };
@@ -26,7 +25,6 @@ function fixture({ engine = 'claude', stored = null, overrides = {}, deps = {} }
     readSummary: async () => state.summary,
     saveSummary: (id, requestId, text) => { calls.saved.push(text); return `/data/${id}-${requestId}.handoff`; },
     removeSummaries: (id, keep) => calls.removed.push(keep),
-    forwardInput: ({ chunks }) => { calls.forwarded.push(chunks); return true; },
     completionSeen: async request => { calls.completion.push(request); return state.seen; },
     deliverText: async ({ text, shouldContinue }) => { if (!shouldContinue()) return 'not-sent'; calls.delivered.push(text); return state.deliver; },
     humanInput: { mark: () => 0, changedSince: () => state.humanChanged },
@@ -712,7 +710,7 @@ test('入力: 止めた入力は定義にひも付けて預かり、画面が無
   assert.deepEqual(f.runtime.handoff.takeHeld('one'), []);
 });
 
-test('A33: 端末への貼り付けとして届いた入力は、ブラケット付きモードの有無によらず同じ印で預かる。打鍵・旧 CLI へ渡す列・印のついた貼り付けは変えない', async () => {
+test('A33: 端末への貼り付けとして届いた入力は、ブラケット付きモードの有無によらず同じ印で預かる。打鍵・印のついた貼り付けは変えない', async () => {
   const f = await switching();
   f.runtime.handoff.holdInput('1', '一\r二\r三', { paste: true }); // モードが無効で、印が付かない貼り付け
   f.runtime.handoff.holdInput('1', '\x1b[200~一\r二\r三\x1b[201~', { paste: true }); // モードが有効（印つき）
@@ -726,10 +724,10 @@ test('A33: 端末への貼り付けとして届いた入力は、ブラケット
   const running = tick(g.runtime);
   await new Promise(resolve => setImmediate(resolve));
   g.runtime.handoff.noteUserInput('1', 'a');
-  assert.equal(g.runtime.handoff.holdInput('1', 'x\ry', { paste: true }), 'forward');
+  assert.equal(g.runtime.handoff.holdInput('1', 'x\ry', { paste: true }), 'dock');
   gate.release();
   await running;
-  assert.deepEqual(g.calls.forwarded, [['x\ry']], '旧 CLI へ渡す内容は変えない');
+  assert.deepEqual(g.runtime.handoff.takeHeld('one'), ['\x1b[200~x\ry\x1b[201~'], '依頼の間の貼り付けも、印で囲んで書く欄へ預ける');
 });
 
 test('配達: 受理を確認できた文だけを消し、送れていない文は残し、確認できない文は自動で再送しない', async () => {
@@ -939,7 +937,7 @@ test('A3: 画面が取れないときは、完了印があっても確定しな�
   assert.equal(unknown.records.get('one').handoff.rollback, undefined, '取りやめもしない（次の周期で調べ直す）');
 });
 
-test('A4: 依頼の貼り付け中の打鍵は、取りやめとして記録し、自動で入れた分を除いてから、順番どおり旧 CLI へ渡す（書く欄へ回さない）', async () => {
+test('依頼の貼り付け中の打鍵は、取りやめとして記録し、端末へは戻さず、順番どおり書く欄へ預ける', async () => {
   const f = await started();
   const gate = deferred();
   f.state.requestGate = gate.promise;
@@ -948,17 +946,17 @@ test('A4: 依頼の貼り付け中の打鍵は、取りやめとして記録し�
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.runtime.handoff.isHolding('1'), true);
   f.runtime.handoff.noteUserInput('1', 'a');
-  assert.equal(f.runtime.handoff.holdInput('1', 'a'), 'forward');
-  assert.equal(f.runtime.handoff.holdInput('1', 'b'), 'forward');
-  assert.equal(f.view().hasHeldInput, false, '書く欄へは回さない');
+  assert.equal(f.runtime.handoff.holdInput('1', 'a'), 'dock');
+  assert.equal(f.runtime.handoff.holdInput('1', 'b'), 'dock');
+  assert.equal(f.view().hasHeldInput, true, '書く欄へ預ける');
   gate.release();
   await running;
-  assert.deepEqual(f.calls.forwarded, [['a', 'b']], '順番どおり旧 CLI へ渡す');
   assert.equal(f.view().handoffNotice, 'cancelled');
   assert.equal(f.runtime.handoff.isHolding('1'), false);
+  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['a', 'b'], '順番どおり、二重にならずに残る');
 });
 
-test('A4: 依頼を取り除けたと確かめられなかったときは、打鍵を旧 CLI へ渡さず、書く欄へ回して確認を求める', async () => {
+test('依頼を取り除けたと確かめられなかったときも、打鍵は書く欄に預け、確認を求める', async () => {
   const f = await started();
   f.state.requestSent = 'unconfirmed';
   const gate = deferred();
@@ -968,7 +966,6 @@ test('A4: 依頼を取り除けたと確かめられなかったときは、打�
   f.runtime.handoff.holdInput('1', 'x');
   gate.release();
   await running;
-  assert.deepEqual(f.calls.forwarded, []);
   assert.equal(f.view().hasHeldInput, true);
   assert.equal(f.view().handoffNotice, 'request-unconfirmed');
   // A5: 確かめるまで、自動では始めない。「今すぐやり直す」で戻る。
@@ -1538,14 +1535,14 @@ test('入力の預かり: 上限（64 KiB）を超える 1 回の入力は途中
   assert.equal('heldInputOverflow' in f.view(), false, '真偽値の状態は廃止');
 });
 
-test('入力の預かり: 依頼の貼り付け中（旧 CLI へ渡す列）で上限を超えても、同じく知らせる', async () => {
+test('入力の預かり: 依頼の貼り付け中に上限を超えても、同じく知らせる', async () => {
   const f = await started();
   const gate = deferred();
   f.state.requestGate = gate.promise;
   f.state.time += 20_000;
   const running = tick(f.runtime);
   await settleLoop();
-  assert.equal(f.runtime.handoff.holdInput('1', 'x'.repeat(70_000)), 'overflow', '旧 CLI へ渡す列でも、黙って捨てない');
+  assert.equal(f.runtime.handoff.holdInput('1', 'x'.repeat(70_000)), 'overflow', '依頼の貼り付け中でも、黙って捨てない');
   assert.equal(f.view().heldInputRejections, 1);
   gate.release();
   await running;
@@ -1763,19 +1760,18 @@ test('deliverRoom: 配達の最中は、定義の編集による起動し直し�
   assert.equal(f.calls.launches.length, before + 1, '配達が終わったあとは、定義の反映で起動し直す');
 });
 
-test('deliverRoom: 画面を確かめている間に利用者が打鍵・貼り付けを始めたら、書かない。その打鍵は端末へ戻る（書く欄へは回さない）', async () => {
+test('deliverRoom: 画面を確かめている間に利用者が打鍵・貼り付けを始めたら、書かない。その打鍵は書く欄に預ける', async () => {
   const input = { revision: 0 };
   const f = await started({ deps: { userInputRevision: () => input.revision }, overrides: { screen: async () => { input.revision += 1; f.runtime.handoff.holdInput('1', 'abc'); return f.state.screen; } } });
   f.state.percent = 10;
   await tick(f.runtime);
   assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'input-not-empty' });
   assert.equal(f.calls.delivered.length, 0);
-  assert.deepEqual(f.calls.forwarded, [['abc']], '配達の間の打鍵は、端末へ順番どおり渡す');
   assert.equal(f.view().handoff, null);
-  assert.equal(f.runtime.handoff.takeHeld('one').length, 0, '書く欄へ預けない');
+  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc'], '配達の間の打鍵は、端末へは戻さず、書く欄に預ける');
 });
 
-test('deliverRoom: 貼り付けたあとに利用者が入力を始めたら、Enter の前に取りやめる。取り除けなければ（unconfirmed）端末へ渡さず、書く欄へ回す', async () => {
+test('deliverRoom: 貼り付けたあとに利用者が入力を始めたら、Enter の前に取りやめる。取り除けたか確かめられなくても、打鍵は書く欄に預ける', async () => {
   const input = { revision: 0 };
   let outcome = 'not-sent';
   const f = await started({ deps: { userInputRevision: () => input.revision,
@@ -1783,11 +1779,10 @@ test('deliverRoom: 貼り付けたあとに利用者が入力を始めたら、E
   f.state.percent = 10;
   await tick(f.runtime);
   assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'input-not-empty' }, '入力が来たら続けない');
-  assert.deepEqual(f.calls.forwarded, [['xyz']], '自動挿入分を除いたあとで、端末へ戻す');
+  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['xyz'], '取りやめたときも、書く欄に預ける');
   outcome = 'unconfirmed';
   assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'unconfirmed' });
-  assert.equal(f.calls.forwarded.length, 1, '取り除けたか分からないときは端末へ渡さない');
-  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['xyz'], '書く欄へ回して、利用者に確かめてもらう');
+  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['xyz'], '取り除けたか分からないときも、書く欄に預ける');
 });
 
 test('deliverRoom: 配達の最初の画面確認の間に、停止と再開が済んだときは、書かず、停止があったことを理由として返す', async () => {
@@ -1832,101 +1827,32 @@ test('停止の保存に失敗したときは、停止を受け付けた回数�
   assert.equal(f.runtime.stopRevision('one'), 0);
 });
 
-test('deliverRoom: 預かった打鍵は、預かった時のペインと CLI が今も入力先のときだけ端末へ戻す。違うときは書く欄へ回し、貼り付けだったものだけ貼り付けの印で囲む', async () => {
-  const entryOf = f => f.runtime.handoff.byTermId('1');
-  // 入力先が変わった（CLI の持ち主が切り替わった）。
-  const f = await started({ deps: { deliverText: async ({ shouldContinue }) => {
-    f.runtime.handoff.holdInput('1', 'abc');
-    f.runtime.handoff.holdInput('1', '一行目\n二行目', { paste: true });
-    entryOf(f).token = 'other-token';
-    return shouldContinue() ? 'delivered' : 'not-sent';
-  } } });
-  f.state.percent = 10;
-  await tick(f.runtime);
-  await f.runtime.deliverRoom('one', '新着');
-  assert.deepEqual(f.calls.forwarded, [], '入力先が変わったときは、端末へ渡さない');
-  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc', '\x1b[200~一行目\n二行目\x1b[201~'], '貼り付けは、改行を保つ印で囲んで書く欄へ回す');
-  // 同じペインと CLI のままなら、元の形のまま端末へ渡す。
-  const g = await started({ deps: { deliverText: async ({ shouldContinue }) => {
-    g.runtime.handoff.holdInput('1', '一行目\n二行目', { paste: true });
-    return shouldContinue() ? 'delivered' : 'not-sent';
-  } } });
-  g.state.percent = 10;
-  await tick(g.runtime);
-  await g.runtime.deliverRoom('one', '新着');
-  assert.deepEqual(g.calls.forwarded, [['一行目\n二行目']], '端末へ戻すときは、印を付けない');
-  assert.deepEqual(g.runtime.handoff.takeHeld('one'), []);
-});
-
-// 預かった打鍵の戻し先の照合（要点の依頼と相談ルームの配達が、同じ処理を使う）。本体と同じ控えと照合を、テストから動かせる世界に差し込む。
-function forwardWorld() {
-  const state = { owner: 'T', pty: { id: 'a' }, generation: 1, wrote: [], cliAlive: true, cliPid: 10 };
-  const targets = createForwardTargets({ identifyCli: () => ({ pid: state.cliPid, lstart: 'x' }), confirmCli: ({ residentId, ownerToken, identity }) => (residentId === 'one' && ownerToken === state.owner && state.cliAlive && identity.pid === state.cliPid ? '1' : null), getPty: () => state.pty, getGeneration: () => state.generation });
-  const deps = {
-    captureForwardTarget: ({ record }) => targets.capture({ residentId: record.id, token: 'T', termId: record.termId }),
-    forwardInput: ({ chunks, target }) => { if (!targets.verify(target)) return false; state.wrote.push(chunks); return true; },
-  };
-  return { state, deps };
-}
-const changes = {
-  'CLI が終了して持ち主の記録が無くなった': state => { state.owner = null; },
-  '端末が作り直された': state => { state.pty = { id: 'b' }; },
-  'CLI の世代が変わった': state => { state.generation = 2; },
-  'CLI が終了していて、持ち主とペインだけが残っている（結果ファイルが読めない・終了の記録が遅れている）': state => { state.cliAlive = false; },
-  '別の CLI（PID が違う）に替わった': state => { state.cliPid = 99; },
-};
-
-for (const [label, change] of Object.entries(changes)) {
-  test(`預かった打鍵の戻し先（要点の依頼）: ${label}ときは、端末へ書かず、書く欄へ回す`, async () => {
-    const w = forwardWorld();
-    const f = await started({ deps: w.deps });
-    const gate = deferred();
-    f.state.requestGate = gate.promise;
-    f.state.requestSent = 'not-sent';
-    const running = tick(f.runtime);
-    await new Promise(resolve => setImmediate(resolve));
-    f.runtime.handoff.holdInput('1', 'abc');
-    f.runtime.handoff.holdInput('1', '一行目\n二行目', { paste: true });
-    change(w.state);
-    gate.release();
-    await running;
-    assert.deepEqual(w.state.wrote, [], '端末へ書かない');
-    assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc', '\x1b[200~一行目\n二行目\x1b[201~'], '書く欄へ回す（貼り付けは印で囲む）');
-  });
-
-  test(`預かった打鍵の戻し先（相談ルームの配達）: ${label}ときは、端末へ書かず、書く欄へ回す`, async () => {
-    const w = forwardWorld();
-    const f = await started({ deps: { ...w.deps, deliverText: async ({ shouldContinue }) => {
+for (const outcome of ['delivered', 'not-sent', 'unconfirmed', 'throw']) {
+  test(`deliverRoom: 配達が ${outcome} で終わっても、配達の間に預かった打鍵は端末へ戻さず、順番どおり書く欄に預ける（貼り付けは改行を保つ印で囲む）`, async () => {
+    const f = await started({ deps: { deliverText: async ({ shouldContinue }) => {
       f.runtime.handoff.holdInput('1', 'abc');
-      change(w.state);
-      return shouldContinue() ? 'delivered' : 'not-sent';
+      f.runtime.handoff.holdInput('1', '一行目\n二行目', { paste: true });
+      f.runtime.handoff.holdInput('1', 'def');
+      if (outcome === 'throw') throw new Error('write failed');
+      return outcome === 'delivered' ? (shouldContinue() ? 'delivered' : 'not-sent') : outcome;
     } } });
     f.state.percent = 10;
     await tick(f.runtime);
     await f.runtime.deliverRoom('one', '新着');
-    assert.deepEqual(w.state.wrote, []);
-    assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc']);
+    assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc', '\x1b[200~一行目\n二行目\x1b[201~', 'def']);
+  });
+
+  test(`要点の依頼が ${outcome} で終わっても、依頼の間に預かった打鍵は端末へ戻さず、順番どおり書く欄に預ける（貼り付けは改行を保つ印で囲む）`, async () => {
+    const f = await started();
+    const gate = deferred();
+    f.state.requestGate = gate.promise;
+    f.state.requestSent = outcome === 'throw' ? 'unconfirmed' : outcome;
+    const running = tick(f.runtime);
+    await new Promise(resolve => setImmediate(resolve));
+    f.runtime.handoff.holdInput('1', 'abc');
+    f.runtime.handoff.holdInput('1', '一行目\n二行目', { paste: true });
+    gate.release();
+    await running;
+    assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc', '\x1b[200~一行目\n二行目\x1b[201~']);
   });
 }
-
-test('預かった打鍵の戻し先: 同じ CLI が生きている間は、要点の依頼・相談ルームの配達のどちらも、元の形のまま端末へ戻す', async () => {
-  const w = forwardWorld();
-  const f = await started({ deps: w.deps });
-  const gate = deferred();
-  f.state.requestGate = gate.promise;
-  f.state.requestSent = 'not-sent';
-  const running = tick(f.runtime);
-  await new Promise(resolve => setImmediate(resolve));
-  f.runtime.handoff.holdInput('1', 'a');
-  f.runtime.handoff.holdInput('1', 'b');
-  gate.release();
-  await running;
-  assert.deepEqual(w.state.wrote, [['a', 'b']]);
-  const g = forwardWorld();
-  const h = await started({ deps: { ...g.deps, deliverText: async ({ shouldContinue }) => { h.runtime.handoff.holdInput('1', 'xyz'); return shouldContinue() ? 'delivered' : 'not-sent'; } } });
-  h.state.percent = 10;
-  await tick(h.runtime);
-  await h.runtime.deliverRoom('one', '新着');
-  assert.deepEqual(g.state.wrote, [['xyz']]);
-  assert.deepEqual(h.runtime.handoff.takeHeld('one'), []);
-});

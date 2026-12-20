@@ -135,8 +135,7 @@ test('配線: /api/send は本文と Enter を 1 つの送信として予約し�
   assert.match(main, /handoff\.reserveSend\(String\(termId\)\)/);
   assert.match(main, /enter-not-sent/);
   assert.doesNotMatch(main, /!residentRuntime\?\.handoff\.isHolding\(String\(termId\)\)\) \{\s*p\.write\(trailingNewline/, '待機のあとに引き継ぎの状態で Enter を捨てない');
-  assert.match(main, /forwardInput: \(\{ chunks, target \}\) => \{\s*if \(!forwardTargets\.verify\(target\)\) return false;/, '預かった打鍵は、入力先の控えと照合してから端末へ戻す');
-  assert.match(main, /captureForwardTarget: /);
+  assert.doesNotMatch(main, /forwardInput|captureForwardTarget|forwardTargets/, '預かった入力を端末へ戻す処理は持たない');
 });
 
 test('配線: 送信後の下書きは改訂番号で判定し、前方一致で一部だけ消さない（デスクトップ・スマートフォンの通常カードと全画面）', () => {

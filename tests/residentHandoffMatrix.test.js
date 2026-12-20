@@ -78,7 +78,6 @@ function buildRuntime(w) {
     readSummary: async () => w.summary,
     saveSummary: (id, requestId) => `/data/${id}-${requestId}.handoff`,
     removeSummaries: () => {},
-    forwardInput: ({ chunks }) => { for (const chunk of chunks) write(w, chunk, '預かった打鍵の転送'); return true; },
     completionSeen: async ({ record }) => (record.conversationId === w.candidateId && w.candidateStarted ? w.ack : null),
     deliverText: async ({ text, shouldContinue }) => { if (!shouldContinue()) return 'not-sent'; write(w, text, '預けた文の配達'); return 'delivered'; }, // 配達は書くだけ。保存からの削除は、本体が行う。
     humanInput: { mark: () => 0, changedSince: () => false },

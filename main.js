@@ -3778,7 +3778,7 @@ ipcMain.on('terminal:input', (event, id, data, kind) => {
       residentRuntime.handoff.noteUserInput(id, data);
       if (residentRuntime.handoff.isHolding(id)) {
         // 捨てずに、定義にひも付けて預かり、ペインの下部の欄へ渡す（打った文字・貼り付け・ファイルのドロップが黙って消えないように）。画面が無くても残る。
-        // 依頼の貼り付け中の打鍵は、自動で入れた分を除いたあとに旧 CLI へ渡すため、書く欄へは回さない（'forward'）。
+        // 要点の依頼・相談ルームの配達の間の打鍵も、端末へは戻さず、書く欄へ回す。
         const destination = residentRuntime.handoff.holdInput(id, data, { paste: kind === 'paste' });
         if (destination === 'dock') {
           try { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:handoff-input-held', id); } catch (error) { console.warn('Resident held input:', error.message); }
@@ -3966,14 +3966,6 @@ function residentMarks(termId) {
   return isProtectedResidentPane(termId) ? { hasAgent: true, resident: true } : {};
 }
 // 常駐エージェントの会話の引き継ぎ（#731）の、外との境界。判断と段階の進行は utils/residentHandoffSteps.js が持ち、ここでは読み書きと入力の実行だけを渡す。
-// 預かった打鍵を戻す先の控えと照合（要点の依頼と相談ルームの配達が共用する）。
-const forwardTargets = require('./utils/residentForwardTarget').createForwardTargets({
-  identifyCli: who => residentAdapter?.identifyCli(who) ?? null,
-  confirmCli: who => residentAdapter?.confirmCli(who) ?? null,
-  getPty: id => ptys.get(id),
-  getGeneration: id => agentGenerations.get(id),
-});
-
 function createResidentHandoffDeps() {
   const { createHandoffFiles } = require('./utils/residentHandoffFiles');
   const { normalizeThresholdPercent } = require('./utils/residentHandoffPolicy');
@@ -3992,16 +3984,6 @@ function createResidentHandoffDeps() {
     removeSummaries: (id, keep) => handoffFiles.removeSummaries(id, keep),
     sweepOrphans: ids => handoffFiles.sweepOrphans(ids),
     requestSummary: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
-    // 依頼の貼り付け中に打たれた文字を、自動で入れた分を除いたあとで、順番どおり元の CLI へ渡す。
-    // 預かり始めたときの入力先（定義・持ち主トークン・端末・CLI の世代）を控え、戻す直前に、いまの持ち主・端末・世代・CLI の生存と照合する。確かめられなければ書かない。
-    captureForwardTarget: ({ record, token }) => forwardTargets.capture({ residentId: record.id, token, termId: record.termId }),
-    forwardInput: ({ chunks, target }) => {
-      if (!forwardTargets.verify(target)) return false;
-      const p = ptys.get(target.termId);
-      if (!p) return false;
-      p.write(chunks.join(''));
-      return true;
-    },
     deliverText: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
     // 変換（IME）の開始・終了。画面の取得より後に始まった変換も、旧 CLI を終了する直前に照合できるよう、開始の回数も数える。
     userInputRevision: id => userInputRevisions.get(String(id)),

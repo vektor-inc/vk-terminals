@@ -264,34 +264,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     return finishRollback(entry);
   }
 
-  // 入力を預かり始めるときの入力先。ペイン番号と CLI の持ち主トークンに加え、本体が、端末・CLI の世代などを控える（要点の依頼と相談ルームの配達が、同じ控えと照合を使う）。
-  function forwardTargetOf(entry) {
-    const target = { termId: entry.record.termId, token: entry.token };
-    try { if (typeof deps.captureForwardTarget === 'function') target.handle = deps.captureForwardTarget({ record: { ...entry.record }, token: entry.token }); } catch (error) { console.warn('Resident handoff forward target:', error.message); }
-    return target;
-  }
-
-  // 依頼の貼り付け中に打たれた文字を、自動で入れた分を除いた（または届いた）あとで、順番どおり旧 CLI へ渡す。
-  // 依頼を取り除けたか確かめられなかったとき（unconfirmed）・預かった時のペインと CLI がいまは入力先でないときは、旧 CLI へ渡さず、書く欄へ回して利用者に確かめてもらう。
-  // 書く欄へ回すときは、貼り付けとして預かったものだけ、貼り付けの印で囲む（複数行の改行を保つ）。
-  // target: 預かり始めたときのペイン番号と CLI の持ち主トークン。
-  function forwardTypedInput(entry, status, target = null) {
-    const chunks = entry.forwardInput || [];
-    const pastes = entry.forwardPaste || [];
-    entry.forwardInput = [];
-    entry.forwardPaste = [];
-    if (!chunks.length) return;
-    const sameTarget = !target || (entry.record.termId === target.termId && entry.token === target.token);
-    if (status !== 'unconfirmed' && sameTarget) {
-      let forwarded = false;
-      // 入力先の控え（target.handle）を、本体の照合へ渡す。確かめられなければ、書き込まず false（下の、書く欄へ回す処理に進む）。
-      try { forwarded = deps.forwardInput({ record: { ...entry.record }, chunks, target: target?.handle }) === true; } catch (error) { console.warn('Resident handoff forward:', error.message); }
-      if (forwarded) return;
-    }
-    entry.heldInput = [...(entry.heldInput || []), ...chunks.map((chunk, index) => (pastes[index] === true && !chunk.startsWith('\x1b[200~') ? `\x1b[200~${chunk}\x1b[201~` : chunk))];
-    publishSafe(entry);
-  }
-
   async function begin(entry) {
     const record = entry.record;
     if (entry.sendLock || pinned(entry)) return false; // 文を送っている最中（スマートフォンの送信を含む）・取りやめた候補が残っている間は始めない。
@@ -357,8 +329,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     let status = 'not-sent';
     let settleRequest = () => {};
     entry.requestSettled = new Promise(resolve => { settleRequest = resolve; }); // 貼り付けの後始末が済むのを待つ側（スマートフォンの送信）へ知らせる。
-    const forwardTarget = forwardTargetOf(entry);
-    entry.requestingSummary = true; // この間の打鍵は取りやめとして記録し、自動で入れた分を除いてから、順番どおり旧 CLI へ渡す。
+    entry.requestingSummary = true; // この間の打鍵は取りやめとして記録し、端末へは渡さず、書く欄に預かる。
     try {
       status = await deps.requestSummary({ record: { ...record }, requestId, text: policy.summaryRequestText(requestId), snapshot,
         isScreenCurrent: () => isScreenCurrent(record.termId, snapshot),
@@ -367,7 +338,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     try {
       // 受理された・取り除けたと確かめられたら、確認待ちを外す（保存できなければ、次の周期でやり直す）。確かめられなかったとき（unconfirmed）だけ残す。
       if (status === 'delivered' || status === 'not-sent') clearRequestPending(entry, requestId);
-      forwardTypedInput(entry, status, forwardTarget);
       if (record.handoff?.requestId !== requestId) { publishSafe(entry); return true; } // 依頼を入れている間に取りやめられた（編集・停止など）。
       // 取り除けたと確かめられなかった。確認待ちを残し（案内は、その値から出す）、確かめられるまで自動では始めない。
       if (status === 'unconfirmed') { end(entry, { notice: null }); return true; }
@@ -692,17 +662,17 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   }
 
   // 1 回の入力を預ける。上限は、預かっている全体のバイト数で数え、超える 1 回の入力は途中で切らず丸ごと預からない（画面の欄の近くで知らせる）。
-  function storeInput(entry, target, text) {
-    const held = entry[target] || [];
+  function storeInput(entry, text) {
+    const held = entry.heldInput || [];
     const total = held.reduce((sum, chunk) => sum + byteLength(chunk), 0);
     if (total + byteLength(text) > MAX_HELD_BYTES) {
       entry.heldRejections = (entry.heldRejections || 0) + 1; // 預からなかった出来事の連番。表示するか・いつ消すかは、画面の共有の入れ物だけが決める。
       publishSafe(entry);
       return 'overflow';
     }
-    entry[target] = [...held, text];
-    if (target === 'heldInput') { publishSafe(entry); return 'dock'; }
-    return 'forward';
+    entry.heldInput = [...held, text];
+    publishSafe(entry);
+    return 'dock';
   }
 
   return {
@@ -808,18 +778,15 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     },
     /**
      * 止めている間に届いた入力を、定義にひも付けて預かる（画面の有無によらず残る）。
-     * 依頼の貼り付け中の打鍵は、書く欄へは回さず、旧 CLI へ渡す順に控える（forwardTypedInput）。
-     * @returns {'dock'|'forward'|'overflow'|null} 書く欄へ預けたか・旧 CLI へ渡す列に控えたか・上限を超えて預かれなかったか（知らせを出す）
+     * 要点の依頼・相談ルームの配達の間の打鍵も、端末へは渡さず、同じように書く欄へ預ける。
+     * @returns {'dock'|'overflow'|null} 書く欄へ預けたか・上限を超えて預かれなかったか（知らせを出す）
      */
     holdInput(entry, data, options = {}) {
       if (typeof data !== 'string' || !data) return null;
-      const target = entry.requestingSummary === true || entry.roomDelivering === true ? 'forwardInput' : 'heldInput';
-      // 端末への貼り付け（画面が貼り付けイベントの出所で識別したもの）は、ブラケット付き貼り付けモードの有無によらず、書く欄へ回す預かりの形だけ、同じ印で囲む（旧 CLI へ渡す列と、ふだんの端末への送信内容は変えない）。
-      if (target === 'heldInput' && options.paste === true && !data.startsWith('\x1b[200~')) return storeInput(entry, target, `\x1b[200~${data}\x1b[201~`);
+      // 端末への貼り付け（画面が貼り付けイベントの出所で識別したもの）は、ブラケット付き貼り付けモードの有無によらず、同じ印で囲んで預ける（書く欄で改行を保つ）。
+      if (options.paste === true && !data.startsWith('\x1b[200~')) return storeInput(entry, `\x1b[200~${data}\x1b[201~`);
       // 画面から本体へは、1 回の貼り付け（xterm の onData 1 回）が 1 通の入力（terminal:input）で届く。その 1 通を 1 回の入力として扱う。
-      const result = storeInput(entry, target, data);
-      if (result === 'forward') entry.forwardPaste = [...(entry.forwardPaste || []), options.paste === true]; // 旧 CLI へ渡す列は元のまま。書く欄へ回すときのために、貼り付けだったかを並べて持つ。
-      return result;
+      return storeInput(entry, data);
     },
     /** 預かった入力を取り出す（取り出すと空になる）。 */
     takeHeld(entry) {
@@ -877,7 +844,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       if (deliveryEpoch && epoch === null) return { status: 'not-sent', reason: 'definition-changed' };
       const revision = entry.revision;
       const termId = entry.record.termId;
-      const forwardTarget = forwardTargetOf(entry);
       const stopMark = entry.record.stopCount || 0; // 最初の画面確認より前に控える。配達の間に停止と再開が済んでも、停止があったことを理由として返す。
       const inputMark = readInputRevision(termId);
       const staleReason = () => {
@@ -889,7 +855,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       const inputChanged = () => inputMark !== null && readInputRevision(termId) !== inputMark;
       const lock = acquireSend(entry); // 検査から受理の確認まで、二重の送信・引き継ぎの開始・定義の反映による起動し直しを止める。
       if (!lock) return { status: 'not-sent', reason: 'busy' };
-      entry.roomDelivering = true; // この間の打鍵は、自動で入れた分を除いてから、順番どおり端末へ渡す（書く欄へは回さない）。
+      entry.roomDelivering = true; // この間の打鍵は、端末へは渡さず、書く欄に預かる。
       let status = 'unconfirmed';
       let result = { status };
       try {
@@ -915,7 +881,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       } finally {
         lock.release();
         entry.roomDelivering = false;
-        forwardTypedInput(entry, result.status, forwardTarget);
         publishSafe(entry);
       }
       return result;

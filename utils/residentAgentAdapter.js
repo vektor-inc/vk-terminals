@@ -124,14 +124,16 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (!paneAccess || paneAccess.available?.() !== true) return false;
     try { privateDirectory(path.dirname(file)); paneAccess.issue({ residentId: agentId, ownerToken: token, file: accessFileOf(file) }); return true; } catch (error) { console.warn('Resident pane access:', error.message); return false; }
   };
-  // 復元のとき書けなかった入口の資格情報を、同じ CLI・同じ持ち主と確かめられたあとで発行し直す。成功したら未発行の記録を消す。失敗は次の確認でやり直す。
-  // 長い待ち（プロセス表の取得）の前に控えた所有者・ペイン・ランタイムの改訂が、待ったあとも同じで、停止などの要求が無いときだけ発行する。
+  // 入口の資格情報の再発行。復元のとき書けなかったとき（accessPending）と、停止のあと同じ CLI のまま再開したとき（ランタイムが保留中）に、
+  // 復元・周期の確認のどちらも、この 1 つの関数で行う。同じ CLI・同じ持ち主と確かめられたあとで発行し、成功するまでやり直す（CLI は起動し直さない）。
+  // 長い待ち（プロセス表の取得）の前に控えた所有者・ペイン・ランタイムの改訂が待ったあとも同じで、現行の定義で許可される状態のときだけ発行する。
   const reissuePendingAccess = (owner, termId, before) => {
-    if (owner.accessPending !== true) return;
+    const held = runtime?.isAccessHeld?.(owner.id, owner.token) === true;
+    if (owner.accessPending !== true && !held) return;
     if (owners.get(termId) !== owner || !getPty(termId) || getPty(termId) !== before.pty) return;
     if (runtime?.revisionOf?.(owner.id) !== before.revision) return;
-    if (runtime?.isPaneAccessAllowed?.({ residentId: owner.id, ownerToken: owner.token, termId }) === false) return;
-    if (issueAccess(owner.id, owner.token, owner.file)) delete owner.accessPending;
+    if (runtime?.isPaneAccessAllowed?.({ residentId: owner.id, ownerToken: owner.token, termId }, { ignoreHold: true }) === false) return;
+    if (issueAccess(owner.id, owner.token, owner.file)) { delete owner.accessPending; runtime?.finishAccessRenewal?.(owner.id, owner.token); }
   };
   // 起動票とその付属ファイル（結果・ログ・入口の資格情報）を消し、資格情報を失効させる。
   const removeLaunchFiles = (file, token) => {
@@ -161,7 +163,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     record = { ...record, termId: candidate.id, ownerToken: candidate.token };
     const { file, config } = candidate;
     if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
-    owners.set(record.termId, { token: record.ownerToken, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile) });
+    owners.set(record.termId, { token: record.ownerToken, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile), hasPaneAccess: !!config.paneAccess });
     // アプリを起動し直しても、動き続ける CLI の入口が使えるまま。ポートと資格情報は変わるため、CLI の引数にあるアクセスファイルを新しい値で書き直す（CLI 側は呼び出しのたびに読み直す）。
     // 書けなかったときは、未発行として記録する。生存監視（alive）が、同じ CLI・同じ持ち主を確かめたうえで、成功するまで発行をやり直す（CLI は起動し直さない）。
     // 停止を求められている常駐へは発行しない（再開して生存を確かめられたときに発行する）。
@@ -224,7 +226,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (pane?.error || !/^\d+$/.test(termId)) throw new Error(pane?.error || 'Resident pane creation failed');
         previousOwner = owners.get(termId);
         if (!previousOwner) {
-          owners.set(termId, { token, file, id: agent.id, contextFile: null });
+          owners.set(termId, { token, file, id: agent.id, contextFile: null, hasPaneAccess });
         }
       } finally { settleCreatedPane(termId); } // 作成の途中の保護の印は、所有者になったとき・作成に失敗したときに外す。
       let cliStopped = false; // 既存の AI を終了したか。終了のあとに起動へ至らなかった失敗には、residentCliStopped の印を付ける。
@@ -248,7 +250,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           cliStopped = true;
           switched = true;
           if (p?.isTmuxPane) p.setResidentToken(token);
-          owners.set(termId, { token, file, id: agent.id, contextFile });
+          owners.set(termId, { token, file, id: agent.id, contextFile, hasPaneAccess });
           onPane(termId);
         }, beforeTerminate);
         if (restarted === 'deferred') return { cancelled: true };
@@ -430,10 +432,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       runtime?.rememberConversation(owner.id, owner.token, conversationId);
     },
     setRuntime(value) { runtime = value; },
-    /** 停止のあとに同じ CLI のまま再開したとき、生存を確かめたあとで接続情報を新しい資格情報に更新する。更新できたら true。 */
-    renewAccess({ termId, token }) {
+    /**
+     * 入口の設定（MCP）が無いまま起動した CLI を、起動し直して入口を付けられる状態か。起動票に入口の設定が無く、待受が使えて、接続情報も書けるときだけ true。
+     * 待受が使えない・書けない間は false（起動し直さない）。書けると確かめたあとは、その結果を保つ。
+     */
+    accessRestartNeeded({ termId, token }) {
       const owner = owners.get(String(termId));
-      return !!owner && owner.token === token && issueAccess(owner.id, owner.token, owner.file);
+      if (!owner || owner.token !== token || owner.hasPaneAccess !== false) return false;
+      if (owner.accessWritable !== true && issueAccess(owner.id, owner.token, owner.file)) owner.accessWritable = true;
+      return owner.accessWritable === true;
     },
     owns: id => owners.has(String(id)),
     // 入口の資格情報から、いまの常駐ペインを引く。持ち主のトークンが今の起動のものと一致するときだけ（停止・起動し直し・定義の削除・会話の切り替えのあとは null）。

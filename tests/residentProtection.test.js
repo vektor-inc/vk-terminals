@@ -404,9 +404,10 @@ test('端末の入力とペイン画面の応答: 送信元の確認を隣の処
   const handlers = new Map();
   const writes = [];
   const finished = [];
-  const requests = new Map([['req', { sender: 'main-sender', generation: 0, finish: state => finished.push(state) }], ['old', { sender: 'main-sender', generation: -1, finish: state => finished.push(state) }]]);
+  const frame = { processId: 1, routingId: 2 };
+  const requests = new Map([['req', { sender: 'main-sender', frame, generation: 0, finish: state => finished.push(state) }], ['old', { sender: 'main-sender', frame, generation: -1, finish: state => finished.push(state) }]]);
   const context = { ipcMain: { on: (name, callback) => handlers.set(name, callback) }, isInternalBrowserSender: event => event.trusted === true,
-    ptys: new Map([['7', { write: data => writes.push(data) }]]), paneScreenRequests: requests, renderGeneration: 0, residentRuntime: null,
+    ptys: new Map([['7', { write: data => writes.push(data) }]]), paneScreenRequests: requests, renderGeneration: 0, sameFrame: (a, b) => !!a && !!b && a.processId === b.processId && a.routingId === b.routingId, residentRuntime: null,
     disarmTrustAutomationForUserInput() {}, userInputRevisions: { note() {} }, launchInputQuiet: { shouldDrop: () => false },
     silentWriteRefresher: { noteWrite() {} }, isTerminalQueryReplyOnly: () => false, isTerminalFocusNotificationOnly: () => false };
   const response = source.indexOf("ipcMain.on('terminal:pane-screen-response'");
@@ -414,13 +415,15 @@ test('端末の入力とペイン画面の応答: 送信元の確認を隣の処
   const input = source.indexOf("ipcMain.on('terminal:input'");
   vm.runInNewContext(source.slice(input, source.indexOf("ipcMain.handle('terminal:format-dropped-paths'", input)), context);
   const screen = handlers.get('terminal:pane-screen-response');
-  assert.doesNotThrow(() => screen({ trusted: false, sender: 'main-sender' }, 'req', { ok: 1 }));
+  assert.doesNotThrow(() => screen({ trusted: false, sender: 'main-sender', senderFrame: frame }, 'req', { ok: 1 }));
   assert.equal(finished.length, 0);
-  screen({ trusted: true, sender: 'other' }, 'req', { ok: 1 }); // 問い合わせた送信元でなければ、これまでどおり受け付けない
+  screen({ trusted: true, sender: 'other', senderFrame: frame }, 'req', { ok: 1 }); // 問い合わせた送信元でなければ、これまでどおり受け付けない
   assert.equal(finished.length, 0);
-  screen({ trusted: true, sender: 'main-sender' }, 'old', { ok: 1 }); // 消えた文書への要求の応答は、受け付けない
+  screen({ trusted: true, sender: 'main-sender', senderFrame: frame }, 'old', { ok: 1 });
+  screen({ trusted: true, sender: 'main-sender', senderFrame: { processId: 1, routingId: 3 } }, 'req', { ok: 1 }); // 別のフレームからの応答は受け付けない
+  assert.equal(finished.length, 0); // 消えた文書への要求の応答は、受け付けない
   assert.equal(finished.length, 0);
-  screen({ trusted: true, sender: 'main-sender' }, 'req', { ok: 1 });
+  screen({ trusted: true, sender: 'main-sender', senderFrame: frame }, 'req', { ok: 1 });
   assert.deepEqual(finished, [{ ok: 1 }]);
   const terminalInput = handlers.get('terminal:input');
   assert.doesNotThrow(() => terminalInput({ trusted: false }, '7', 'a'));

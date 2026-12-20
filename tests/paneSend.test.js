@@ -287,21 +287,23 @@ test('最新画面 IPC は対応する renderer の返答だけを採用し、�
   const vm = require('node:vm');
   const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
   const code = main.slice(main.indexOf('const paneScreenRequests ='), main.indexOf('const paneSender ='));
-  let listener; let requested; const sender = { send: (...args) => { requested = args; } };
+  let listener; let requested; const frame = { processId: 5, routingId: 7 }; const sender = { mainFrame: frame, send: (...args) => { requested = args; } };
   const context = { require, Promise, Map, setTimeout: fn => setTimeout(fn, 15), clearTimeout,
     ipcMain: { on: (_channel, fn) => { listener = fn; } }, isInternalBrowserSender: () => true, win: { isDestroyed: () => false, webContents: sender },
     conditionalTerminalInput: { capture: () => ({ screenIdentifier: 'paired', agentGeneration: 1 }) }, agentLifecycles: { get: () => 'running' }, agentGenerations: new Map([['2', 1]]) };
   vm.createContext(context); vm.runInContext(code, context);
+  context.markScreenDocumentReady({ senderFrame: frame }); // 現在の文書の準備完了
   const pending = context.requestPaneScreen('2');
   assert.equal(requested[0], 'terminal:pane-screen-request');
-  listener({ sender: {} }, requested[1], { wrong: true });
-  listener({ sender }, requested[1], { paired: true });
+  listener({ sender: {}, senderFrame: frame }, requested[1], { wrong: true });
+  listener({ sender, senderFrame: { processId: 5, routingId: 8 } }, requested[1], { otherFrame: true });
+  listener({ sender, senderFrame: frame }, requested[1], { paired: true });
   assert.deepEqual(await pending, { paired: true });
   assert.equal(await context.requestPaneScreen('2'), null);
-  listener({ sender }, requested[1], { late: true });
+  listener({ sender, senderFrame: frame }, requested[1], { late: true });
   const stopped = context.requestPaneScreen('2');
   context.agentLifecycles.get = () => 'stopped';
-  listener({ sender }, requested[1], { paired: true });
+  listener({ sender, senderFrame: frame }, requested[1], { paired: true });
   assert.equal(await stopped, null);
   assert.equal(await context.requestPaneScreen('2'), null);
 });

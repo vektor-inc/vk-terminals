@@ -1172,7 +1172,7 @@ test('A4 main.js: 受付時と処理の途中の送信元の照合が、ラン�
 });
 
 // 復元のとき書けなかった接続情報の再発行で、生存確認の待ち（プロセス表の取得）の間に状況が変わった場合。
-async function pendingAccessFixture(t, { runtime } = {}) {
+async function pendingAccessFixture(t, { runtime, failRestoreIssue = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-access-race-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const first = await adapterFixture(t, { directory: dir });
@@ -1183,7 +1183,7 @@ async function pendingAccessFixture(t, { runtime } = {}) {
   const lstart = 'Sun Dec 20 10:00:00 2026';
   fs.writeFileSync(file.replace(/\.access$/, '.result'), JSON.stringify({ token: TOKEN, pid: 4242, lstart, exited: false }), { mode: 0o600 });
   const second = await adapterFixture(t, { directory: dir });
-  let failFirst = true; let issued = 0;
+  let failFirst = failRestoreIssue; let issued = 0;
   const realIssue = second.access.issue.bind(second.access);
   second.access.issue = args => { issued += 1; if (failFirst) { failFirst = false; throw new Error('disk full'); } return realIssue(args); };
   const hooks = { during: () => {} };
@@ -1249,9 +1249,9 @@ test('A12 変換の記録: ペインを外す経路は共通の後片付けで�
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   assert.equal((main.match(/forgetPaneComposition\(id\);/g) || []).length, 3);
   assert.ok(!/provisionalResidentPanes\.release\(id\); imeComposing\.delete\(id\);/.test(main));
-  for (const hook of ["win.webContents.on('did-start-navigation', details => { if (details.isMainFrame && !details.isSameDocument) advanceRenderGeneration(); });", "win.webContents.on('render-process-gone', advanceRenderGeneration);"]) assert.ok(main.includes(hook), hook);
+  for (const hook of ["win.webContents.on('did-start-navigation', details => { if (details.isMainFrame && !details.isSameDocument) beginScreenNavigation(); });", "win.webContents.on('did-navigate', commitScreenNavigation);", "win.webContents.on('did-stop-loading', endScreenNavigation);", "win.webContents.on('render-process-gone', resetScreenDocument);"]) assert.ok(main.includes(hook), hook);
   assert.ok(!main.includes("'did-start-loading'"));
-  assert.ok(main.slice(main.indexOf("win.on('closed', () => {"), main.indexOf("// ⌘ + W")).includes('advanceRenderGeneration();'));
+  assert.ok(main.slice(main.indexOf("win.on('closed', () => {"), main.indexOf("// ⌘ + W")).includes('resetScreenDocument();'));
   assert.ok(main.slice(main.indexOf('function advanceRenderGeneration'), main.indexOf('function requestPaneScreen')).includes('resetCompositionState();'));
   // 取り出した関数を、実際に動かして確かめる。
   const functions = ['function forgetPaneComposition', 'function resetCompositionState'].map(head => { const start = main.indexOf(head); return main.slice(start, main.indexOf('\n}', start) + 2); }).join('\n');
@@ -1276,8 +1276,10 @@ test('A12 変換の記録: ペインを外す経路は共通の後片付けで�
 const runtimeWho = (f, termId = '1') => ({ residentId: 'one', ownerToken: f.launches[0].token, termId });
 
 test('A4 受付後に停止 → 停止の失敗 → 再開 → 生存確認を経ても、受け付けた要求は失効したまま。再開した直後は新しい要求も受け付けず、生存確認と接続情報の更新のあとで受け付ける', async () => {
-  let failStop = false; const renewed = [];
-  const f = runtimeFixture({ stop: async () => { if (failStop) throw new Error('stop failed'); }, renewAccess: record => { renewed.push(record.termId); return true; } });
+  let failStop = false; let f;
+  // 本物のアダプターと同じく、生存確認（alive）の中で接続情報を更新し、更新が済んだことをランタイムへ伝える。
+  f = runtimeFixture({ stop: async () => { if (failStop) throw new Error('stop failed'); },
+    alive: async record => { if (f.runtime.isAccessHeld?.('one', record.token)) f.runtime.finishAccessRenewal('one', record.token); return true; } });
   await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
   const who = runtimeWho(f);
   const accepted = f.runtime.paneAccessEpoch(who);
@@ -1286,12 +1288,11 @@ test('A4 受付後に停止 → 停止の失敗 → 再開 → 生存確認を�
   await assert.rejects(f.runtime.stop('one'), /stop failed/);
   await f.runtime.resume('one');
   assert.equal(f.launches.length, 1); // 同じ CLI のまま再開した
-  assert.equal(f.runtime.paneAccessEpoch(who), null); // 生存を確かめるまでは、新しい要求も受け付けない
+  assert.equal(f.runtime.paneAccessEpoch(who), null); // 生存を確かめて接続情報を更新するまでは、新しい要求も受け付けない
   await f.runtime.tick();
   const renewedEpoch = f.runtime.paneAccessEpoch(who);
   assert.ok(Number.isSafeInteger(renewedEpoch));
   assert.notEqual(renewedEpoch, accepted); // 停止の前に受け付けた要求は、再開後の照合で一致しない
-  assert.deepEqual(renewed, ['1']); // 接続情報を更新した
 });
 
 test('A4 認可の改訂番号: 停止・再開・定義の編集・所有者の切り替え・定義の削除で進み、状態が変わらない再確認・同じ内容の保存では進まない', async () => {
@@ -1438,37 +1439,6 @@ function loadScreenRequests() {
   return { api: registered, sent, resets: () => resets, setHandler: value => { handler = value; } };
 }
 
-test('A12 画面要求: 待機中の再読み込み・描画プロセスの異常終了・ウィンドウの終了は、待っている要求を null で完了させ、古い文書からの応答は使わない', async () => {
-  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  const start = main.indexOf('const paneScreenRequests = new Map();');
-  const code = main.slice(start, main.indexOf('const paneSender = createPaneSender({'));
-  const sent = []; let handler; let resets = 0;
-  const sender = { send: (...args) => sent.push(args) };
-  const win = { isDestroyed: () => false, webContents: sender };
-  const api = new Function('ipcMain', 'isInternalBrowserSender', 'win', 'agentGenerations', 'agentLifecycles', 'conditionalTerminalInput', 'resetCompositionState', 'require',
-    `${code}\nreturn { requestPaneScreen, advanceRenderGeneration, generation: () => renderGeneration };`)(
-    { on: (name, fn) => { handler = fn; } }, () => true, win, new Map([['2', 1]]), { get: () => 'running' }, { capture: () => ({ snapshot: true }) }, () => { resets += 1; }, require);
-  // 待機中の要求は、再読み込みで null になる
-  const pending = api.requestPaneScreen('2');
-  const [, requestId] = sent[0];
-  api.advanceRenderGeneration();
-  assert.equal(await pending, null);
-  assert.equal(resets, 1); // 変換の記録も空にする
-  handler({ sender }, requestId, { screenIdentifier: 'old' }); // 消えた文書からの遅れた応答は、何も起こさない
-  // 新しい文書への要求は、通常どおり応答を受け取れる
-  const next = api.requestPaneScreen('2');
-  const [, nextId] = sent[1];
-  handler({ sender }, nextId, { screenIdentifier: 'new' });
-  assert.deepEqual(await next, { screenIdentifier: 'new' });
-  // 応答の前に世代が進めば、同じ要求の応答は使わない
-  const third = api.requestPaneScreen('2');
-  const [, thirdId] = sent[2];
-  api.advanceRenderGeneration();
-  handler({ sender }, thirdId, { screenIdentifier: 'late' });
-  assert.equal(await third, null);
-  assert.equal(api.generation(), 2);
-});
-
 // A16: 候補の準備後の失敗でも、残りの候補を試す
 
 function failingListen(t, failures) {
@@ -1546,4 +1516,232 @@ test('A16 待受が始まる前に close されたら、待受も領域も残さ
   await access.ready;
   assert.deepEqual(fs.readdirSync(only), []);
   assert.equal(access.available(), false);
+});
+
+// ---- 再レビュー（4回目）への対応（#732） ---------------------------------------------------
+// A4（4回目）: 最新の定義・破棄対象の起動・再発行の照合
+
+test('A4 定義ファイルが外から更新されたとき、ランタイムが保持する定義ではなく最新の定義で照合する。受け付け済みの要求は、定義が元に戻っても通さない', async () => {
+  let latest = runtimeAgent;
+  const f = runtimeFixture({ latestDefinition: () => latest });
+  await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const who = runtimeWho(f);
+  const accepted = f.runtime.paneAccessEpoch(who);
+  assert.ok(Number.isSafeInteger(accepted));
+  latest = { ...runtimeAgent, persona: '外から更新' }; // ランタイムが読み直す前の、ファイルの更新
+  assert.equal(f.runtime.paneAccessEpoch(who), null);
+  assert.equal(f.runtime.isPaneAccessAllowed(who), false);
+  latest = runtimeAgent; // 元に戻っても
+  const after = f.runtime.paneAccessEpoch(who);
+  assert.ok(Number.isSafeInteger(after));
+  assert.notEqual(after, accepted); // 受け付け済みの要求の番号とは一致しない
+  latest = null; // 定義が無くなった
+  assert.equal(f.runtime.paneAccessEpoch(who), null);
+});
+
+test('A4 定義の読み取り失敗を検知したら認可番号を進める。同じ定義へ戻っても、失敗の前に受け付けた要求は通さない（照合の時点・調停の時点のどちらでも）', async () => {
+  let latest = runtimeAgent;
+  const f = runtimeFixture({ latestDefinition: () => latest });
+  await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const who = runtimeWho(f);
+  const accepted = f.runtime.paneAccessEpoch(who);
+  latest = undefined; // 読み取りの失敗
+  assert.equal(f.runtime.paneAccessEpoch(who), null);
+  latest = runtimeAgent;
+  assert.notEqual(f.runtime.paneAccessEpoch(who), accepted);
+  const reconciled = f.runtime.paneAccessEpoch(who);
+  await f.runtime.reconcile({ agents: [], error: '読めない' }); // 調停が読み取り失敗を検知した
+  await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  assert.notEqual(f.runtime.paneAccessEpoch(who), reconciled);
+});
+
+test('A4 状態が変わっていない照合・同じ内容の保存・生存確認・会話 ID の更新では、認可番号を進めない', async () => {
+  const f = runtimeFixture();
+  await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  const who = runtimeWho(f);
+  const accepted = f.runtime.paneAccessEpoch(who);
+  for (let i = 0; i < 3; i += 1) assert.equal(f.runtime.paneAccessEpoch(who), accepted);
+  await f.runtime.reconcile({ agents: [{ ...runtimeAgent }], error: '' });
+  await f.runtime.tick();
+  f.runtime.rememberConversation('one', who.ownerToken, OTHER);
+  assert.equal(f.runtime.paneAccessEpoch(who), accepted);
+  assert.equal(f.runtime.paneAccessEpoch({ ...who, ownerToken: OTHER }), null); // ほかの持ち主の照合は、この起動の番号を進めない
+  assert.equal(f.runtime.paneAccessEpoch(who), accepted);
+});
+
+test('A4 引き継ぎを取りやめた候補の起動は、取りやめの記録が残る間は許可しない', async () => {
+  const handoff = { threshold: () => 50, measure: async () => null, requestSummary: async () => 'not-sent', readSummary: async () => ({ ok: false, reason: 'missing' }), saveSummary: () => '/x',
+    removeSummaries() {}, forwardInput: () => true, completionSeen: async () => false, deliverText: async () => 'not-sent', humanInput: { mark: () => 0, changedSince: () => false },
+    sweepOrphans() {}, pending: { setState() {}, list: () => [], add: () => ({ ok: false }), remove() {} } };
+  const stored = new Map();
+  const record = { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '1', conversationId: TOKEN, failures: 0, error: '', ownerToken: OTHER, discardedTokens: [OTHER] };
+  const { definitionHash } = require('../utils/residentAgentRuntime');
+  record.definitionHash = definitionHash(runtimeAgent);
+  stored.set('one', record);
+  const runtime = createResidentRuntime({
+    files: { read: id => (stored.has(id) ? { ...stored.get(id) } : null), save: value => stored.set(value.id, { ...value }), remove: id => stored.delete(id) },
+    launch: () => new Promise(() => {}), stop: async () => {}, restore: async value => ({ token: value.ownerToken, termId: value.termId, engine: 'claude', definitionHash: value.definitionHash, conversationId: TOKEN, cwd: '/w' }),
+    screen: async () => null, alive: async () => true, notify: () => {}, handoff });
+  void runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const who = { residentId: 'one', ownerToken: OTHER, termId: '1' };
+  assert.equal(runtime.paneAccessEpoch(who), null);
+});
+
+test('A4 再発行は、復元時・周期の確認のどちらも同じ関数で行い、待つ前に控えた値（改訂番号・所有者・ペイン）の一致と現行の許可を確かめてから発行する', async t => {
+  // 周期の確認: ランタイムが保留中（停止後の再開で生存確認を待っている）のとき、確認の中で発行し、ランタイムへ伝える。
+  const record = { termId: '9', token: TOKEN, engine: 'claude' };
+  let held = true; let revision = 1; let allowed = true; const finished = [];
+  const runtime = { rememberConversation: () => true, revisionOf: () => revision, isAccessHeld: () => held, finishAccessRenewal: (id, token) => { finished.push([id, token]); held = false; },
+    isPaneAccessAllowed: (who, options) => { assert.equal(options?.ignoreHold, true); return allowed; } };
+  const ok = await pendingAccessFixture(t, { runtime, failRestoreIssue: false });
+  const before = fs.readFileSync(ok.file, 'utf8');
+  assert.equal(await ok.adapter.alive(record), true);
+  assert.equal(ok.issued(), 2); // 復元の 1 回と、保留の解消の 1 回
+  assert.deepEqual(finished, [['one', TOKEN]]);
+  assert.notEqual(fs.readFileSync(ok.file, 'utf8'), before);
+  // 待つ間に改訂が進んだ・現行の定義で許可されなくなったときは、発行しない。
+  for (const change of [() => { revision += 1; }, () => { allowed = false; }]) {
+    held = true; allowed = true;
+    const raced = await pendingAccessFixture(t, { runtime, failRestoreIssue: false });
+    raced.hooks.during = change;
+    finished.length = 0;
+    await raced.adapter.alive(record);
+    assert.equal(raced.issued(), 1);
+    assert.deepEqual(finished, []);
+  }
+});
+
+// A12（3回目）: 文書の切り替え中の画面要求
+
+// main.js の画面要求の部分を取り出して、実際に動かす。
+function loadScreenDocument() {
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const code = main.slice(main.indexOf('const paneScreenRequests = new Map();'), main.indexOf('const paneSender = createPaneSender({'));
+  const sent = []; let handler; let resets = 0;
+  const frame = { processId: 5, routingId: 7 };
+  const sender = { mainFrame: frame, send: (...args) => sent.push(args) };
+  const win = { isDestroyed: () => false, webContents: sender };
+  const api = new Function('ipcMain', 'isInternalBrowserSender', 'win', 'agentGenerations', 'agentLifecycles', 'conditionalTerminalInput', 'resetCompositionState', 'require',
+    `${code}\nreturn { requestPaneScreen, advanceRenderGeneration, beginScreenNavigation, commitScreenNavigation, endScreenNavigation, resetScreenDocument, markScreenDocumentReady, generation: () => renderGeneration };`)(
+    { on: (name, fn) => { handler = fn; } }, () => true, win, new Map([['2', 1]]), { get: () => 'running' }, { capture: () => ({ snapshot: true }) }, () => { resets += 1; }, require);
+  return { api, sent, sender, frame, respond: (requestId, state, senderFrame = frame) => handler({ sender, senderFrame }, requestId, state), resets: () => resets };
+}
+
+test('A12 画面要求: 待機中の再読み込み・描画プロセスの異常終了・ウィンドウの終了は、待っている要求を null で完了させ、古い文書からの応答は使わない', async () => {
+  const f = loadScreenDocument();
+  f.api.markScreenDocumentReady({ senderFrame: f.frame });
+  const pending = f.api.requestPaneScreen('2');
+  const [, requestId] = f.sent[0];
+  f.api.advanceRenderGeneration();
+  assert.equal(await pending, null);
+  assert.equal(f.resets(), 1); // 変換の記録も空にする
+  f.respond(requestId, { screenIdentifier: 'old' }); // 消えた文書からの遅れた応答は、何も起こさない
+  const next = f.api.requestPaneScreen('2');
+  f.respond(f.sent[1][1], { screenIdentifier: 'new' });
+  assert.deepEqual(await next, { screenIdentifier: 'new' });
+  const third = f.api.requestPaneScreen('2');
+  f.api.resetScreenDocument();
+  f.respond(f.sent[2][1], { screenIdentifier: 'late' });
+  assert.equal(await third, null);
+});
+
+test('A12 文書の切り替えの開始から現在の文書の準備完了までは、画面要求に答えない。新しい文書の準備完了のあとで、新しい世代の応答だけを受理する', async () => {
+  const f = loadScreenDocument();
+  f.api.markScreenDocumentReady({ senderFrame: f.frame });
+  const before = f.api.generation();
+  f.api.beginScreenNavigation(); // 再読み込みの開始。古い文書がまだ主フレームのまま
+  assert.equal(f.api.generation(), before + 1);
+  assert.equal(await f.api.requestPaneScreen('2'), null);
+  assert.equal(f.sent.length, 0); // 古い文書へは要求を送らない
+  f.api.markScreenDocumentReady({ senderFrame: f.frame }); // 文書が確定する前の通知（古い文書のもの）は受け付けない
+  assert.equal(await f.api.requestPaneScreen('2'), null);
+  f.api.commitScreenNavigation(); // 新しい文書が確定
+  assert.equal(await f.api.requestPaneScreen('2'), null); // まだ準備完了の前
+  f.api.endScreenNavigation(); // 読み込み完了
+  f.api.markScreenDocumentReady({ senderFrame: { processId: 9, routingId: 9 } }); // 主フレームでないフレームの通知は受け付けない
+  assert.equal(await f.api.requestPaneScreen('2'), null);
+  f.api.markScreenDocumentReady({ senderFrame: f.frame });
+  const pending = f.api.requestPaneScreen('2');
+  f.respond(f.sent[0][1], { other: true }, { processId: 9, routingId: 9 }); // 別のフレームの応答は使わない
+  f.respond(f.sent[0][1], { fresh: true });
+  assert.deepEqual(await pending, { fresh: true });
+});
+
+test('A12 文書の切り替えが途中で取りやめ・失敗になり、同じ文書のまま残るときは、画面要求が答えられる状態へ戻る（準備完了の通知が再び来なくても）', async () => {
+  const f = loadScreenDocument();
+  f.api.markScreenDocumentReady({ senderFrame: f.frame });
+  f.api.beginScreenNavigation();
+  f.api.endScreenNavigation(); // 文書が確定しないまま読み込みが止まった
+  const pending = f.api.requestPaneScreen('2');
+  f.respond(f.sent[0][1], { same: true });
+  assert.deepEqual(await pending, { same: true });
+  // 起動直後（まだ一度も準備完了になっていない）に取りやめになっても、準備完了の前のまま
+  const g = loadScreenDocument();
+  g.api.beginScreenNavigation(); g.api.endScreenNavigation();
+  assert.equal(await g.api.requestPaneScreen('2'), null);
+  g.api.beginScreenNavigation(); g.api.commitScreenNavigation(); g.api.endScreenNavigation(); g.api.markScreenDocumentReady({ senderFrame: g.frame });
+  const ready = g.api.requestPaneScreen('2');
+  g.respond(g.sent[0][1], { ok: true });
+  assert.deepEqual(await ready, { ok: true });
+});
+
+test('A12 paneSend: 本文の反映待ちの間に画面が消えたら、画面の照会を続けず、すぐ unconfirmed にして送信先の予約を外す', async () => {
+  let generation = 1; let queries = 0; let released = 0; let f;
+  f = fixture({ getRenderGeneration: () => generation, holdTarget: () => () => { released += 1; },
+    query: target => { if (f && f.writes.length) { queries += 1; generation += 1; return null; } return { ...target }; } });
+  const answer = await f.send(f.source, '2', '確認');
+  assert.equal(answer.result, 'unconfirmed');
+  assert.equal(answer.reason, 'target-changed-after-body');
+  assert.equal(queries, 1); // 世代が変わったあとは、照会を続けない
+  assert.equal(released, 1); // 予約を外す
+  assert.equal(f.writes.includes('\r'), false);
+});
+
+// A17: 入口なしで起動した常駐エージェントの復旧
+
+test('A17 入口の設定が無いまま起動した CLI は、待受が使えて接続情報も書けるときだけ、起動し直す対象になる。書けない間は対象にしない', async t => {
+  const f = await adapterFixture(t);
+  const realIssue = f.access.issue.bind(f.access);
+  let failing = true;
+  f.access.issue = args => { if (failing) throw new Error('disk full'); return realIssue(args); };
+  await f.adapter.launch({ agent: AGENT, agents: [AGENT], conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {} });
+  const launchFile = path.join(f.dir, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
+  assert.equal(readPrivateJson(launchFile).paneAccess, undefined); // 設定なしで起動した
+  assert.equal(f.adapter.accessRestartNeeded({ termId: '9', token: TOKEN }), false); // まだ書けない
+  assert.equal(f.adapter.accessRestartNeeded({ termId: '9', token: OTHER }), false); // 別の持ち主
+  failing = false;
+  assert.equal(f.adapter.accessRestartNeeded({ termId: '9', token: TOKEN }), true); // 回復した
+  // 設定つきで起動した CLI は対象にしない
+  const g = await adapterFixture(t);
+  await g.adapter.launch({ agent: AGENT, agents: [AGENT], conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {} });
+  assert.equal(g.adapter.accessRestartNeeded({ termId: '9', token: TOKEN }), false);
+  // 待受が使えない間は対象にしない
+  const h = await adapterFixture(t);
+  h.access.available = () => false;
+  await h.adapter.launch({ agent: AGENT, agents: [AGENT], conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {} });
+  assert.equal(h.adapter.accessRestartNeeded({ termId: '9', token: TOKEN }), false);
+});
+
+test('A17 入口なしで起動した CLI は、入力欄が空・待機中のときに会話を保って起動し直す。入力枠が空かないうちは起動し直さず、起動し直しは一定の間隔を空ける', async () => {
+  let needed = true; let snapshot = null; let time = 1_000_000;
+  const f = runtimeFixture({ screen: async () => snapshot, isScreenCurrent: () => true, accessRestartNeeded: () => needed, now: () => time });
+  await f.runtime.reconcile({ agents: [runtimeAgent], error: '' });
+  assert.equal(f.launches.length, 1);
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 1); // 入力枠が見えない間は起動し直さない
+  snapshot = idleForRuntime();
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.launches[1].termId, '1'); // 同じペインで
+  assert.equal(f.launches[1].conversationId, TOKEN); // 最初の起動で得た会話を保つ
+  await f.runtime.tick(); // 起動し直しても入口が付かない環境でも、繰り返さない
+  assert.equal(f.launches.length, 2);
+  time += 11 * 60 * 1000;
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 3);
+  needed = false;
+  time += 11 * 60 * 1000;
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 3);
 });

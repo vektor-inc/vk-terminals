@@ -268,8 +268,10 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
       // 周期キャッシュを読まず、期限内に最新画面を繰り返し問い合わせる。
       for (let attempt = 0; attempt < 15 && now() - since < 5000; attempt += 1) {
         await sleep(150);
-        if (getPty(target) !== pty || getGeneration(target) !== generation || getWriteVersion(target) !== writeVersion) return result('target-changed-after-body', true, id);
+        // 画面の文書が消えた（世代が変わった）ら、照会を続けず、すぐ unconfirmed にして宛先の予約を外す。
+        if (getPty(target) !== pty || getGeneration(target) !== generation || getWriteVersion(target) !== writeVersion || getRenderGeneration() !== renderGeneration) return result('target-changed-after-body', true, id);
         echoed = await requestScreen(target);
+        if (getRenderGeneration() !== renderGeneration) return result('target-changed-after-body', true, id);
         if (!echoed) continue;
         if (getPty(target) !== pty || getGeneration(target) !== generation || getWriteVersion(target) !== writeVersion) return result('target-changed-after-body', true, id);
         const field = inputField(echoed);
@@ -297,8 +299,9 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
       // Enter の write 成功だけでは確定と呼ばず、入力欄が消えるか会話記録で確かめる。
       for (let attempt = 0; attempt < 10 && now() - since < 9000; attempt += 1) {
         await sleep(200);
-        if (getPty(target) !== pty || getGeneration(target) !== generation || getWriteVersion(target) !== enterWriteVersion) break;
+        if (getPty(target) !== pty || getGeneration(target) !== generation || getWriteVersion(target) !== enterWriteVersion || getRenderGeneration() !== renderGeneration) break;
         const current = await requestScreen(target);
+        if (getRenderGeneration() !== renderGeneration) break;
         const currentField = inputField(current);
         const currentScreen = { agentGeneration: generation, screenIdentifier: current?.screenIdentifier };
         const accepted = currentField && currentField.text === '' && guard.isCurrent(target, currentScreen);

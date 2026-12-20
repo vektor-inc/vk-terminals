@@ -57,7 +57,7 @@ function addDiscardedToken(record, token) {
  * @param {number} context.maxFailures 起動の失敗の上限
  * @param {(agent: object) => string} [context.definitionHash] 定義の内容の識別値（復元した候補の起動票と、いまの定義を照合する）
  */
-function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null }) {
+function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryEpoch = null }) {
   const eligible = entry => !!entry.desired && !entry.record.stopped && !!entry.record.termId && entry.record.status === 'running'
     && entry.liveConfirmed === true && !entry.needsRestart && entry.record.failures < maxFailures && !entry.restorePending;
   const human = {
@@ -80,11 +80,38 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   const pinned = entry => pinnable(entry) && hasPinFacts(entry.record);
 
   // 送信の予約。取った処理だけが、自分の予約を解放できる（別の処理の予約を外さない）。取れなければ null。
+  // 利用者の入力の改訂番号（打鍵・貼り付けのたびに進む）。取れなければ null（照合しない）。
+  function readInputRevision(termId) {
+    if (typeof deps.userInputRevision !== 'function') return null;
+    try { const value = deps.userInputRevision(termId); return Number.isSafeInteger(value) ? value : null; } catch (_) { return null; }
+  }
+
   function acquireSend(entry) {
     if (entry.sendLock) return null;
     const lock = {};
     entry.sendLock = lock;
     return { release: () => { if (entry.sendLock !== lock) return false; entry.sendLock = null; return true; } };
+  }
+
+  // 「いま届けてよいか」の、画面を見る前の判定（canDeliver と相談ルームの配達が共用する）。だめな理由を返す。よければ null。
+  function earlyDeliveryReason(entry) {
+    const record = entry.record;
+    if (!entry.desired) return 'not-found';
+    if (record.stopped) return 'stopped';
+    if (record.status === 'error') return 'error';
+    if (!record.termId || record.status !== 'running' || entry.liveConfirmed !== true || entry.needsRestart || entry.restorePending) return 'starting';
+    if (record.handoff) return 'handoff';
+    if (entry.sendLock) return 'busy';
+    if (pinned(entry)) return 'handoff';
+    return null;
+  }
+  // 「いま届けてよいか」の、画面の状態による判定。画面を取れない・入力欄に文字がある・処理中・入力待ちなら、その理由。よければ null。
+  function snapshotReason(snapshot) {
+    if (!snapshot) return 'unknown';
+    if (snapshot.composing === true) return 'input-not-empty';
+    const reason = targetReason(snapshot, now());
+    const map = { 'target-waiting': 'waiting', 'target-busy': 'busy', 'target-input-not-empty': 'input-not-empty' };
+    return reason ? map[reason] || 'unknown' : null;
   }
 
   // 利用者の入力を止めている間か。文を送っている間（予約を含む）と、pinned の間。
@@ -237,21 +264,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     return finishRollback(entry);
   }
 
-  // 依頼の貼り付け中に打たれた文字を、自動で入れた分を除いた（または届いた）あとで、順番どおり旧 CLI へ渡す。
-  // 依頼を取り除けたか確かめられなかったとき（unconfirmed）は、旧 CLI へ渡さず、書く欄へ回して利用者に確かめてもらう。
-  function forwardTypedInput(entry, status) {
-    const chunks = entry.forwardInput || [];
-    entry.forwardInput = [];
-    if (!chunks.length) return;
-    if (status !== 'unconfirmed') {
-      let forwarded = false;
-      try { forwarded = deps.forwardInput({ record: { ...entry.record }, chunks }) === true; } catch (error) { console.warn('Resident handoff forward:', error.message); }
-      if (forwarded) return;
-    }
-    entry.heldInput = [...(entry.heldInput || []), ...chunks];
-    publishSafe(entry);
-  }
-
   async function begin(entry) {
     const record = entry.record;
     if (entry.sendLock || pinned(entry)) return false; // 文を送っている最中（スマートフォンの送信を含む）・取りやめた候補が残っている間は始めない。
@@ -317,7 +329,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     let status = 'not-sent';
     let settleRequest = () => {};
     entry.requestSettled = new Promise(resolve => { settleRequest = resolve; }); // 貼り付けの後始末が済むのを待つ側（スマートフォンの送信）へ知らせる。
-    entry.requestingSummary = true; // この間の打鍵は取りやめとして記録し、自動で入れた分を除いてから、順番どおり旧 CLI へ渡す。
+    entry.requestingSummary = true; // この間の打鍵は取りやめとして記録し、端末へは渡さず、書く欄に預かる。
     try {
       status = await deps.requestSummary({ record: { ...record }, requestId, text: policy.summaryRequestText(requestId), snapshot,
         isScreenCurrent: () => isScreenCurrent(record.termId, snapshot),
@@ -326,7 +338,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     try {
       // 受理された・取り除けたと確かめられたら、確認待ちを外す（保存できなければ、次の周期でやり直す）。確かめられなかったとき（unconfirmed）だけ残す。
       if (status === 'delivered' || status === 'not-sent') clearRequestPending(entry, requestId);
-      forwardTypedInput(entry, status);
       if (record.handoff?.requestId !== requestId) { publishSafe(entry); return true; } // 依頼を入れている間に取りやめられた（編集・停止など）。
       // 取り除けたと確かめられなかった。確認待ちを残し（案内は、その値から出す）、確かめられるまで自動では始めない。
       if (status === 'unconfirmed') { end(entry, { notice: null }); return true; }
@@ -651,17 +662,17 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   }
 
   // 1 回の入力を預ける。上限は、預かっている全体のバイト数で数え、超える 1 回の入力は途中で切らず丸ごと預からない（画面の欄の近くで知らせる）。
-  function storeInput(entry, target, text) {
-    const held = entry[target] || [];
+  function storeInput(entry, text) {
+    const held = entry.heldInput || [];
     const total = held.reduce((sum, chunk) => sum + byteLength(chunk), 0);
     if (total + byteLength(text) > MAX_HELD_BYTES) {
       entry.heldRejections = (entry.heldRejections || 0) + 1; // 預からなかった出来事の連番。表示するか・いつ消すかは、画面の共有の入れ物だけが決める。
       publishSafe(entry);
       return 'overflow';
     }
-    entry[target] = [...held, text];
-    if (target === 'heldInput') { publishSafe(entry); return 'dock'; }
-    return 'forward';
+    entry.heldInput = [...held, text];
+    publishSafe(entry);
+    return 'dock';
   }
 
   return {
@@ -767,16 +778,15 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     },
     /**
      * 止めている間に届いた入力を、定義にひも付けて預かる（画面の有無によらず残る）。
-     * 依頼の貼り付け中の打鍵は、書く欄へは回さず、旧 CLI へ渡す順に控える（forwardTypedInput）。
-     * @returns {'dock'|'forward'|'overflow'|null} 書く欄へ預けたか・旧 CLI へ渡す列に控えたか・上限を超えて預かれなかったか（知らせを出す）
+     * 要点の依頼・相談ルームの配達の間の打鍵も、端末へは渡さず、同じように書く欄へ預ける。
+     * @returns {'dock'|'overflow'|null} 書く欄へ預けたか・上限を超えて預かれなかったか（知らせを出す）
      */
     holdInput(entry, data, options = {}) {
       if (typeof data !== 'string' || !data) return null;
-      const target = entry.requestingSummary === true ? 'forwardInput' : 'heldInput';
-      // 端末への貼り付け（画面が貼り付けイベントの出所で識別したもの）は、ブラケット付き貼り付けモードの有無によらず、書く欄へ回す預かりの形だけ、同じ印で囲む（旧 CLI へ渡す列と、ふだんの端末への送信内容は変えない）。
-      if (target === 'heldInput' && options.paste === true && !data.startsWith('\x1b[200~')) return storeInput(entry, target, `\x1b[200~${data}\x1b[201~`);
+      // 端末への貼り付け（画面が貼り付けイベントの出所で識別したもの）は、ブラケット付き貼り付けモードの有無によらず、同じ印で囲んで預ける（書く欄で改行を保つ）。
+      if (options.paste === true && !data.startsWith('\x1b[200~')) return storeInput(entry, `\x1b[200~${data}\x1b[201~`);
       // 画面から本体へは、1 回の貼り付け（xterm の onData 1 回）が 1 通の入力（terminal:input）で届く。その 1 通を 1 回の入力として扱う。
-      return storeInput(entry, target, data);
+      return storeInput(entry, data);
     },
     /** 預かった入力を取り出す（取り出すと空になる）。 */
     takeHeld(entry) {
@@ -806,23 +816,72 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * @returns {Promise<{ok: boolean, reason: string|null, message: string}>}
      */
     async canDeliver(entry) {
+      const early = earlyDeliveryReason(entry);
+      if (early) return deliveryResult(early);
       const record = entry.record;
-      if (!entry.desired) return deliveryResult('not-found');
-      if (record.stopped) return deliveryResult('stopped');
-      if (record.status === 'error') return deliveryResult('error');
-      if (!record.termId || record.status !== 'running' || entry.liveConfirmed !== true || entry.needsRestart || entry.restorePending) return deliveryResult('starting');
-      if (record.handoff) return deliveryResult('handoff');
-      if (entry.sendLock) return deliveryResult('busy');
-      if (pinned(entry)) return deliveryResult('handoff');
       const revision = entry.revision;
       let snapshot = null;
       try { snapshot = await screen(record.termId); } catch (error) { console.warn('Resident delivery check:', error.message); }
       if (!current(entry, revision) || entry.record.handoff || entry.sendLock || pinned(entry)) return deliveryResult(entry.record.handoff || pinned(entry) ? 'handoff' : entry.sendLock ? 'busy' : 'unknown');
-      if (!snapshot) return deliveryResult('unknown');
-      if (snapshot.composing === true) return deliveryResult('input-not-empty');
-      const reason = targetReason(snapshot, now());
-      const map = { 'target-waiting': 'waiting', 'target-busy': 'busy', 'target-input-not-empty': 'input-not-empty' };
-      return deliveryResult(reason ? map[reason] || 'unknown' : null);
+      return deliveryResult(snapshotReason(snapshot));
+    },
+    /**
+     * 相談ルーム（#734）の新着を、待機中の常駐のペインへ届ける。canDeliver と同じ条件を、送信の予約を取ったうえで確かめ直し、満たすときだけ、引き継ぎの預かった文と同じ貼り付けの経路で送る。
+     * 処理中・入力待ち・書きかけ・変換中・引き継ぎ中・別の送信の最中には、何も書かない（sendNow と違い、処理中でも送らない）。
+     * 届いたか確認できないとき（unconfirmed）は、呼び出し側が自動で送り直さない。書き込む前に断ったとき（not-sent）は、理由を返す。
+     * @param {object} entry 常駐の entry
+     * @param {string} text 届ける文
+     * @param {() => boolean} shouldContinue 本文を書く直前と Enter の直前に確かめる、続けてよいか（スレッドの停止など、呼び出し側の事情）
+     * @returns {Promise<{status: 'delivered'|'not-sent'|'unconfirmed', reason?: string}>}
+     */
+    async deliverRoomText(entry, text, shouldContinue = () => true) {
+      const checked = normalizeDeliveryText(text);
+      if (!checked.ok) return { status: 'not-sent', reason: 'invalid' };
+      const early = earlyDeliveryReason(entry);
+      if (early) return { status: 'not-sent', reason: early };
+      // 配達の開始時に、宛先の定義・所有トークン・CLI の世代・停止の改訂を固定する（ペイン間の送信と同じ、入口の認可の改訂番号）。貼り付けと Enter の直前にも照合する。
+      const epoch = deliveryEpoch ? deliveryEpoch(entry) : null;
+      if (deliveryEpoch && epoch === null) return { status: 'not-sent', reason: 'definition-changed' };
+      const revision = entry.revision;
+      const termId = entry.record.termId;
+      const stopMark = entry.record.stopCount || 0; // 最初の画面確認より前に控える。配達の間に停止と再開が済んでも、停止があったことを理由として返す。
+      const inputMark = readInputRevision(termId);
+      const staleReason = () => {
+        if (!entry.desired) return 'not-found';
+        if (entry.record.stopped || (entry.record.stopCount || 0) !== stopMark) return 'stopped';
+        if (!current(entry, revision) || (deliveryEpoch && deliveryEpoch(entry) !== epoch)) return 'definition-changed';
+        return null;
+      };
+      const inputChanged = () => inputMark !== null && readInputRevision(termId) !== inputMark;
+      const lock = acquireSend(entry); // 検査から受理の確認まで、二重の送信・引き継ぎの開始・定義の反映による起動し直しを止め、打鍵は端末へ渡さず書く欄に預かる。
+      if (!lock) return { status: 'not-sent', reason: 'busy' };
+      let status = 'unconfirmed';
+      let result = { status };
+      try {
+        let snapshot = null;
+        try { snapshot = await screen(termId); } catch (error) { console.warn('Resident room delivery check:', error.message); }
+        const stale = staleReason();
+        if (stale) result = { status: 'not-sent', reason: stale };
+        else if (entry.record.handoff || pinned(entry)) result = { status: 'not-sent', reason: 'handoff' };
+        else if (inputChanged()) result = { status: 'not-sent', reason: 'input-not-empty' }; // 画面を確かめている間に、利用者が打鍵・貼り付けを始めた。
+        else {
+          const reason = snapshotReason(snapshot);
+          if (reason) result = { status: 'not-sent', reason };
+          else {
+            status = await deps.deliverText({ record: { ...entry.record }, text: checked.text, snapshot,
+              shouldContinue: () => !staleReason() && !entry.record.handoff && !pinned(entry) && !inputChanged() && shouldContinue() === true });
+            // 書き込み前に中止したときは、中止の理由も返す（呼び出し側が、停止などをまたいだ分を届けない記録にできる）。
+            result = status === 'not-sent' ? { status, ...(staleReason() ? { reason: staleReason() } : entry.record.handoff || pinned(entry) ? { reason: 'handoff' } : inputChanged() ? { reason: 'input-not-empty' } : {}) } : { status };
+          }
+        }
+      } catch (error) {
+        console.warn('Resident room delivery:', error.message);
+        result = { status: 'unconfirmed' };
+      } finally {
+        lock.release();
+        publishSafe(entry);
+      }
+      return result;
     },
     /** 利用者が引き継ぎ中に預ける文。段階 2/2 のときだけ預かる。 */
     addPending(entry, text) {

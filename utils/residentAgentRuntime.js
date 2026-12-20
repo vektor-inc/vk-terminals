@@ -258,7 +258,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     try { restored = await restore({ ...entry.record }); } catch (error) { console.warn('Resident re-verification:', error.message); return false; }
     return !!restored && restored.token === token && String(restored.termId) === String(termId) && !!entry.desired && entry.token === token && entry.revision === revision;
   }
-  const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash }) : null;
+  const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
+    deliveryEpoch: entry => paneAccessEpoch({ residentId: entry.record.id, ownerToken: entry.token, termId: entry.record.termId }) }) : null;
   function adopt(entry, restored) {
     entry.token = restored.token; entry.record.ownerToken = restored.token;
     entry.restored = true; // アプリの再起動で復元した CLI。画面の状態を取れない周期は、状態の復元をやり直す。
@@ -389,11 +390,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     if (entry.record.termId && entry.record.definitionHash !== definitionHash(entry.desired)) {
       const revision = entry.revision;
+      if (entry.sendLock) return; // 文を届けている最中（相談ルームの配達・送信）は、定義の反映による起動し直しを始めない（次の周期でやり直す）。
       const snapshot = await screen(entry.record.termId);
       // 既存の入力枠・状態判定を再利用し、書きかけや不明時には触れない。
-      if (!current(entry, revision) || targetReason(snapshot, now()) !== null
+      if (!current(entry, revision) || entry.sendLock || targetReason(snapshot, now()) !== null
         || !isScreenCurrent(entry.record.termId, snapshot)) return;
-      await start(entry, true, () => isScreenCurrent(entry.record.termId, snapshot));
+      await start(entry, true, () => !entry.sendLock && isScreenCurrent(entry.record.termId, snapshot));
       return;
     }
     await start(entry);
@@ -558,7 +560,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (lineage) entry.accessEpoch += 1;
     return null;
   }
-  function setStopped(id, stopped) {
+  function setStopped(id, stopped) { return applyStopped(id, stopped); }
+
+  function applyStopped(id, stopped) {
     const entry = entries.get(id);
     if (!entry || !entry.desired) return Promise.reject(new Error('resident agent not found'));
     // 復元が済んでいない常駐には、停止も再開も受け付けない（記録・revision を変えない）。画面は押せなくしている。
@@ -575,6 +579,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const keepPane = !stopped && entry.record.stopped && !!entry.record.termId && !!entry.token && !entry.needsRestart && steps?.isDiscarded(entry, entry.token) !== true;
     if (!stopped) retry(candidate, { keepPane });
     candidate.record.stopped = stopped;
+    // 停止を受け付けた回数。運用記録に永続化する。相談ルームが、停止の前に受け付けた未配達を再開後に届けない判定と、配達の途中で停止と再開が済んだことの判定に使う。
+    if (stopped) candidate.record.stopCount = (entry.record.stopCount || 0) + 1;
     steps?.abortForStop(entry, candidate.record, { resume: !stopped }); // 引き継ぎの途中の停止は、引き継ぎをやめて元の会話を保つ（外す候補のトークンも同じ保存で残す）。
     if (!entry.corrupt) {
       try { files.save(candidate.record); } catch (error) {
@@ -610,6 +616,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         throw error;
       }
     });
+  }
+  // 登録待ちでも停止情報は永続化した記録を使い、登録前後で未読の停止回数が食い違うのを防ぐ。
+  // 読めない場合は呼び出し元へ失敗を返し、停止していない・回数 0 と決め付けない。
+  function stopRecord(id) {
+    if (typeof id !== 'string') return null;
+    return entries.get(id)?.record || files.read(id);
   }
   return {
     reconcile,
@@ -696,10 +708,19 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     // 定義が残っている常駐は、ここでは止めない（保持役のペインは裏で動き続ける。保持役を使わない起動では、ペインはアプリの終了処理 cleanupPtys が通常のペインと同じく終了し、次の起動で記録の会話 ID から起動し直す）。定義の読み込みに失敗しているとき（validDefinitions が false）は、何も終了しない。
     // 引き継ぎ（#731）の入口。端末への入力の入口・画面からの操作から呼ぶ。引き継ぎを使わない構成では何もしない。
     // いま届けてよいか（#733 見回り・#734 相談ルーム向け）。定義 ID で引き、だめなら理由を返す。待ち行列は持たない。
+    /** 停止を受け付けた回数（運用記録に永続化した値。相談ルームが、受け付けより前の停止と、配達の間の停止と再開を見分ける）。 */
+    stopRevision(id) { return stopRecord(id)?.stopCount || 0; },
+    isStopped(id) { return stopRecord(id)?.stopped === true; },
     async canDeliver(id) {
       const entry = typeof id === 'string' ? entries.get(id) : null;
       if (!entry || !entry.desired || !steps) return { ok: false, reason: 'not-found', message: DELIVERY_REASONS['not-found'] };
       return steps.canDeliver(entry);
+    },
+    // 相談ルーム（#734）の新着を、常駐のペインへ届ける。待機中でなければ何も書かず理由を返す。届いたか確認できないとき（unconfirmed）は、呼ぶ側が自動で送り直さない。
+    async deliverRoom(id, text, options = {}) {
+      const entry = typeof id === 'string' ? entries.get(id) : null;
+      if (!entry || !entry.desired || !steps) return { status: 'not-sent', reason: 'not-found' };
+      return steps.deliverRoomText(entry, text, options.shouldContinue);
     },
     handoff: {
       // 定義が無くなったあとも、そのペインの CLI を終了するか所有権を手放すまで（entries から外れるまで）、入力先の判定の対象に残す。

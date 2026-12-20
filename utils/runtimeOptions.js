@@ -169,6 +169,18 @@ function getEmbeddedOptions() {
   return storedEmbeddedOptions;
 }
 
+// 終了の直前に待つ処理（相談ルームの保存と配達の結果の保存）。main.js が登録し、組み込みのホスト（embedded.js の prepareForExit）が呼ぶ。
+let exitPreparer = null;
+function setExitPreparer(preparer) {
+  if (typeof preparer !== 'function') throw new TypeError('exit preparer must be a function');
+  exitPreparer = preparer;
+}
+/** 終了の直前の待ち処理を行う。登録が無ければ（VK Terminals が起動していなければ）すぐに終わる。例外は返さない。 */
+async function prepareForExit() {
+  if (!exitPreparer) return;
+  try { await exitPreparer(); } catch (_) { /* 終了を止めない */ }
+}
+
 /** テスト用。保存済みのオプションを消す。 */
 function resetEmbeddedOptions() {
   storedEmbeddedOptions = null;
@@ -263,6 +275,8 @@ module.exports = {
   resolvePaneHolder,
   setEmbeddedOptions,
   getEmbeddedOptions,
+  setExitPreparer,
+  prepareForExit,
   resetEmbeddedOptions,
   resolveAppTitle,
   resolveResourceRoot,

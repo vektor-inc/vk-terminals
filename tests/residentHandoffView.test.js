@@ -1307,3 +1307,17 @@ test('A46: 「済んだら送る」が成功したあとの欄へのフォーカ
   assert.equal(doc.activeElement, second.textarea, '送った欄ではなく、いま画面にある欄へ戻す');
   assert.equal(store.text, '');
 });
+
+test('引き継ぎ中でない通常の待機中でも、預かった入力が書く欄に入ると、欄が開いて文字が見え、「送る」で確かめてから送れる。改行は保たれ、Enter・Ctrl+C・矢印は文に入らない', () => {
+  const { band, store } = makeBand();
+  const state = running({ hasHeldInput: true });
+  band.update(state);
+  assert.equal(band.dock.hidden, true, '預かった入力がまだ欄に入っていなければ、開かない');
+  store.batch(() => { store.holdInput('abc'); store.holdInput('\x1b[200~一行目\n二行目\x1b[201~'); store.holdInput('\r'); store.holdInput('\x03'); store.holdInput('\x1b[A'); store.holdInput('\x7f'); });
+  band.update(state);
+  assert.equal(store.text, 'abc一行目\n二行', '打鍵は文字だけ、Backspace は直前の 1 文字を消す');
+  assert.equal(band.dock.hidden, false, '欄が開く');
+  assert.equal(band.textarea.value, store.text, '文字が見える');
+  assert.equal(View.dockModel(state, true).switching, false);
+  assert.equal(View.dockModel(state, true).compose, true);
+});

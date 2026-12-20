@@ -135,7 +135,7 @@ test('配線: /api/send は本文と Enter を 1 つの送信として予約し�
   assert.match(main, /handoff\.reserveSend\(String\(termId\)\)/);
   assert.match(main, /enter-not-sent/);
   assert.doesNotMatch(main, /!residentRuntime\?\.handoff\.isHolding\(String\(termId\)\)\) \{\s*p\.write\(trailingNewline/, '待機のあとに引き継ぎの状態で Enter を捨てない');
-  assert.match(main, /forwardInput: \(\{ record, chunks \}\)/);
+  assert.doesNotMatch(main, /forwardInput|captureForwardTarget|forwardTargets/, '預かった入力を端末へ戻す処理は持たない');
 });
 
 test('配線: 送信後の下書きは改訂番号で判定し、前方一致で一部だけ消さない（デスクトップ・スマートフォンの通常カードと全画面）', () => {
@@ -200,4 +200,16 @@ test('配線: 引き継ぎを始める判定は、会話の記録の判定に加
   assert.match(app, /element\.addEventListener\('paste', noteUserTerminalInput, true\)/);
   const onData = app.slice(app.indexOf('term.onData((data) => {'), app.indexOf('term.onData((data) => {') + 200);
   assert.doesNotMatch(onData, /acknowledgeInput/, 'onData は端末の自動応答も流れるため、判定に使わない');
+});
+
+test('配線: 相談ルームの終了の待ちは、通常の終了・再起動・組み込みのホストの入口が、同じ処理（drainResidentRoom）を使う', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  assert.match(main, /function drainResidentRoom\(\)/);
+  assert.match(main, /drainRoom: \(\) => drainResidentRoom\(\)/, '設定・自己更新からの再起動');
+  assert.match(main, /setExitPreparer\(drainResidentRoom\)/, '組み込みのホストの入口');
+  assert.match(main, /drainResidentRoom\(\)\.finally\(\(\) => \{ residentRoomDrained = true; app\.quit\(\); \}\)/, '通常の終了');
+  assert.equal((main.match(/residentRoom\.close\(\)/g) || []).length, 1, '相談ルームの終了手続きの呼び出しは 1 か所');
+  assert.doesNotMatch(main, /settleStop|beforeResume/, '再開の前の保存待ちは持たない');
 });

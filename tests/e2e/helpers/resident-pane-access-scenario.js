@@ -43,10 +43,10 @@ async function runPaneAccessScenario(engine) {
     // 起動引数: 入口のツールだけを許可し、資格情報は載せない。
     const argText = resident.args.join(' ');
     if (engine === 'claude') {
-      assert.ok(resident.args.some(arg => arg === '--allowedTools=mcp__vk_terminals_panes__list_panes,mcp__vk_terminals_panes__read_pane,mcp__vk_terminals_panes__send_to_pane'));
+      assert.ok(resident.args.some(arg => arg === '--allowedTools=mcp__vk_terminals_panes__list_panes,mcp__vk_terminals_panes__read_pane,mcp__vk_terminals_panes__send_to_pane,mcp__vk_terminals_panes__post_to_room,mcp__vk_terminals_panes__read_room_thread,mcp__vk_terminals_panes__list_room_threads'));
       assert.ok(resident.args.some(arg => arg.startsWith('--mcp-config=')));
     } else {
-      for (const tool of ['list_panes', 'read_pane', 'send_to_pane']) assert.ok(resident.args.includes(`mcp_servers.vk_terminals_panes.tools.${tool}.approval_mode="approve"`));
+      for (const tool of ['list_panes', 'read_pane', 'send_to_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']) assert.ok(resident.args.includes(`mcp_servers.vk_terminals_panes.tools.${tool}.approval_mode="approve"`));
     }
     assert.ok(!/[0-9a-f]{64}/.test(argText.replace(/resident-agents\/[0-9a-f]{64}/g, '')));
     const directory = path.join(tmpHome, '.vk-terminals', 'resident-agents');
@@ -71,7 +71,7 @@ async function runPaneAccessScenario(engine) {
       await new Promise(resolve => setTimeout(resolve, 1000));
       first = await runSteps([{ tool: 'list_panes', args: {} }]);
     }
-    assert.deepEqual(first[0].tools, ['list_panes', 'read_pane', 'send_to_pane']);
+    assert.deepEqual(first[0].tools, ['list_panes', 'read_pane', 'send_to_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
     const list = first[1].body.panes;
     const works = list.filter(item => item.kind === 'work');
     assert.equal(works.length, 1, JSON.stringify(list));

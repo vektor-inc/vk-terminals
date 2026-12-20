@@ -14,7 +14,7 @@ const tick = runtime => runtime.tick();
 
 function fixture({ engine = 'claude', stored = null, overrides = {}, deps = {} } = {}) {
   const records = new Map(stored ? [[stored.id, { ...stored }]] : []);
-  const calls = { launches: [], stops: [], requests: [], saved: [], removed: [], delivered: [], notifications: [], completion: [], swept: [], states: [], forwarded: [] };
+  const calls = { launches: [], stops: [], requests: [], saved: [], removed: [], delivered: [], notifications: [], completion: [], swept: [], states: [] };
   const state = { time: 200_000, live: true, screen: idle(engine), percent: 60, summary: { ok: false, reason: 'missing' }, seen: false,
     threshold: 50, screenCurrent: true, launchFails: false, failAll: false, pending: [], deliver: 'delivered', requestSent: 'delivered', humanChanged: false,
     saveFails: false, missingOriginal: false, completion: [], requestGate: null, beforeStopGate: null, terminateGate: null, measureGate: null, stopFails: false, removeFails: false, saveFailsStop: false };
@@ -25,7 +25,6 @@ function fixture({ engine = 'claude', stored = null, overrides = {}, deps = {} }
     readSummary: async () => state.summary,
     saveSummary: (id, requestId, text) => { calls.saved.push(text); return `/data/${id}-${requestId}.handoff`; },
     removeSummaries: (id, keep) => calls.removed.push(keep),
-    forwardInput: ({ chunks }) => { calls.forwarded.push(chunks); return true; },
     completionSeen: async request => { calls.completion.push(request); return state.seen; },
     deliverText: async ({ text, shouldContinue }) => { if (!shouldContinue()) return 'not-sent'; calls.delivered.push(text); return state.deliver; },
     humanInput: { mark: () => 0, changedSince: () => state.humanChanged },
@@ -711,7 +710,7 @@ test('入力: 止めた入力は定義にひも付けて預かり、画面が無
   assert.deepEqual(f.runtime.handoff.takeHeld('one'), []);
 });
 
-test('A33: 端末への貼り付けとして届いた入力は、ブラケット付きモードの有無によらず同じ印で預かる。打鍵・旧 CLI へ渡す列・印のついた貼り付けは変えない', async () => {
+test('A33: 端末への貼り付けとして届いた入力は、ブラケット付きモードの有無によらず同じ印で預かる。打鍵・印のついた貼り付けは変えない', async () => {
   const f = await switching();
   f.runtime.handoff.holdInput('1', '一\r二\r三', { paste: true }); // モードが無効で、印が付かない貼り付け
   f.runtime.handoff.holdInput('1', '\x1b[200~一\r二\r三\x1b[201~', { paste: true }); // モードが有効（印つき）
@@ -725,10 +724,10 @@ test('A33: 端末への貼り付けとして届いた入力は、ブラケット
   const running = tick(g.runtime);
   await new Promise(resolve => setImmediate(resolve));
   g.runtime.handoff.noteUserInput('1', 'a');
-  assert.equal(g.runtime.handoff.holdInput('1', 'x\ry', { paste: true }), 'forward');
+  assert.equal(g.runtime.handoff.holdInput('1', 'x\ry', { paste: true }), 'dock');
   gate.release();
   await running;
-  assert.deepEqual(g.calls.forwarded, [['x\ry']], '旧 CLI へ渡す内容は変えない');
+  assert.deepEqual(g.runtime.handoff.takeHeld('one'), ['\x1b[200~x\ry\x1b[201~'], '依頼の間の貼り付けも、印で囲んで書く欄へ預ける');
 });
 
 test('配達: 受理を確認できた文だけを消し、送れていない文は残し、確認できない文は自動で再送しない', async () => {
@@ -938,7 +937,7 @@ test('A3: 画面が取れないときは、完了印があっても確定しな�
   assert.equal(unknown.records.get('one').handoff.rollback, undefined, '取りやめもしない（次の周期で調べ直す）');
 });
 
-test('A4: 依頼の貼り付け中の打鍵は、取りやめとして記録し、自動で入れた分を除いてから、順番どおり旧 CLI へ渡す（書く欄へ回さない）', async () => {
+test('依頼の貼り付け中の打鍵は、取りやめとして記録し、端末へは戻さず、順番どおり書く欄へ預ける', async () => {
   const f = await started();
   const gate = deferred();
   f.state.requestGate = gate.promise;
@@ -947,17 +946,17 @@ test('A4: 依頼の貼り付け中の打鍵は、取りやめとして記録し�
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.runtime.handoff.isHolding('1'), true);
   f.runtime.handoff.noteUserInput('1', 'a');
-  assert.equal(f.runtime.handoff.holdInput('1', 'a'), 'forward');
-  assert.equal(f.runtime.handoff.holdInput('1', 'b'), 'forward');
-  assert.equal(f.view().hasHeldInput, false, '書く欄へは回さない');
+  assert.equal(f.runtime.handoff.holdInput('1', 'a'), 'dock');
+  assert.equal(f.runtime.handoff.holdInput('1', 'b'), 'dock');
+  assert.equal(f.view().hasHeldInput, true, '書く欄へ預ける');
   gate.release();
   await running;
-  assert.deepEqual(f.calls.forwarded, [['a', 'b']], '順番どおり旧 CLI へ渡す');
   assert.equal(f.view().handoffNotice, 'cancelled');
   assert.equal(f.runtime.handoff.isHolding('1'), false);
+  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['a', 'b'], '順番どおり、二重にならずに残る');
 });
 
-test('A4: 依頼を取り除けたと確かめられなかったときは、打鍵を旧 CLI へ渡さず、書く欄へ回して確認を求める', async () => {
+test('依頼を取り除けたと確かめられなかったときも、打鍵は書く欄に預け、確認を求める', async () => {
   const f = await started();
   f.state.requestSent = 'unconfirmed';
   const gate = deferred();
@@ -967,7 +966,6 @@ test('A4: 依頼を取り除けたと確かめられなかったときは、打�
   f.runtime.handoff.holdInput('1', 'x');
   gate.release();
   await running;
-  assert.deepEqual(f.calls.forwarded, []);
   assert.equal(f.view().hasHeldInput, true);
   assert.equal(f.view().handoffNotice, 'request-unconfirmed');
   // A5: 確かめるまで、自動では始めない。「今すぐやり直す」で戻る。
@@ -1537,14 +1535,14 @@ test('入力の預かり: 上限（64 KiB）を超える 1 回の入力は途中
   assert.equal('heldInputOverflow' in f.view(), false, '真偽値の状態は廃止');
 });
 
-test('入力の預かり: 依頼の貼り付け中（旧 CLI へ渡す列）で上限を超えても、同じく知らせる', async () => {
+test('入力の預かり: 依頼の貼り付け中に上限を超えても、同じく知らせる', async () => {
   const f = await started();
   const gate = deferred();
   f.state.requestGate = gate.promise;
   f.state.time += 20_000;
   const running = tick(f.runtime);
   await settleLoop();
-  assert.equal(f.runtime.handoff.holdInput('1', 'x'.repeat(70_000)), 'overflow', '旧 CLI へ渡す列でも、黙って捨てない');
+  assert.equal(f.runtime.handoff.holdInput('1', 'x'.repeat(70_000)), 'overflow', '依頼の貼り付け中でも、黙って捨てない');
   assert.equal(f.view().heldInputRejections, 1);
   gate.release();
   await running;
@@ -1632,3 +1630,229 @@ test('A27: いまの会話の記録を信頼できる場所で読めない間は
     assert.equal(f.calls.requests.length, 1, `${located}: 始めてよくなったら始める`);
   }
 });
+
+// ---- 相談ルーム（#734）の新着の配達 ----------------------------------------------------------
+
+test('deliverRoom: 待機中で入力欄が空のときだけ、引き継ぎと同じ貼り付けの経路で届ける。結果は 3 つに分かれる', async () => {
+  const f = await started();
+  f.state.percent = 10;
+  await tick(f.runtime);
+  const delivered = await f.runtime.deliverRoom('one', '【相談ルームからの新着】\nこんにちは');
+  assert.deepEqual(delivered, { status: 'delivered' });
+  assert.deepEqual(f.calls.delivered, ['【相談ルームからの新着】\nこんにちは']);
+  f.state.deliver = 'unconfirmed';
+  assert.deepEqual(await f.runtime.deliverRoom('one', '二通目'), { status: 'unconfirmed' });
+  f.state.deliver = 'not-sent';
+  assert.deepEqual(await f.runtime.deliverRoom('one', '三通目'), { status: 'not-sent' });
+  assert.deepEqual(await f.runtime.deliverRoom('missing', 'x'), { status: 'not-sent', reason: 'not-found' });
+  assert.deepEqual(await f.runtime.deliverRoom(undefined, 'x'), { status: 'not-sent', reason: 'not-found' });
+});
+
+test('deliverRoom: 処理中・裏作業・入力待ち・書きかけ・変換中・入力欄不明では何も書かない（引き継ぎの預かった文と違い、処理中にも割り込まない）', async () => {
+  const f = await started();
+  f.state.percent = 10;
+  await tick(f.runtime);
+  const cases = [
+    [idle('claude', { status: 'running' }), 'busy'], [idle('claude', { backgroundWorkRunning: true }), 'busy'],
+    [idle('claude', { status: 'waiting' }), 'waiting'], [idle('claude', { composing: true }), 'input-not-empty'],
+    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
+    [null, 'unknown'], [idle('claude', { bracketedPaste: false }), 'unknown'],
+  ];
+  for (const [screen, reason] of cases) {
+    f.state.screen = screen;
+    const result = await f.runtime.deliverRoom('one', '新着');
+    assert.deepEqual(result, { status: 'not-sent', reason }, reason);
+  }
+  assert.equal(f.calls.delivered.length, 0, '何も書いていない');
+});
+
+test('deliverRoom: 使えない本文（空・制御文字・4,000 文字超）は書かない。呼び出し側の事情（スレッドの停止など）で続けられないときも、書かない', async () => {
+  const f = await started();
+  f.state.percent = 10;
+  await tick(f.runtime);
+  for (const text of ['  ', 'a\u001bb', 'a\u200bb', 'a'.repeat(4001), 5]) assert.deepEqual(await f.runtime.deliverRoom('one', text), { status: 'not-sent', reason: 'invalid' });
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着', { shouldContinue: () => false }), { status: 'not-sent' });
+  assert.equal(f.calls.delivered.length, 0);
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着', { shouldContinue: () => true }), { status: 'delivered' });
+});
+
+test('deliverRoom: 引き継ぎ中・停止中・異常は書かない', async () => {
+  const f = await started();
+  await tick(f.runtime); // 量が基準に達していて、引き継ぎの段階 1/2 に入る
+  assert.equal(f.view().handoff.phase, 'summarizing');
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'handoff' });
+  await f.runtime.stop('one');
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'stopped' });
+  assert.equal(f.calls.delivered.length, 0);
+});
+
+test('deliverRoom: 配達の間は送信の予約を取り、POST /api/send・引き継ぎ・別の配達と混ざらない。終わったら必ず外す（例外でも）', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = await started({ overrides: {}, deps: { deliverText: async () => { await gate; return 'delivered'; } } });
+  f.state.percent = 10;
+  await tick(f.runtime);
+  const first = f.runtime.deliverRoom('one', '新着');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.runtime.handoff.reserveSend('1').ok, false, '配達の最中は、/api/send の予約を取れない');
+  assert.equal(f.runtime.handoff.isHolding('1'), true);
+  assert.deepEqual(await f.runtime.deliverRoom('one', '別の配達'), { status: 'not-sent', reason: 'busy' });
+  assert.equal((await f.runtime.canDeliver('one')).reason, 'busy');
+  release();
+  assert.deepEqual(await first, { status: 'delivered' });
+  assert.equal(f.runtime.handoff.reserveSend('1').ok, true, '終わったら予約を外す');
+  const thrown = await started({ deps: { deliverText: async () => { throw new Error('boom'); } } });
+  thrown.state.percent = 10;
+  await tick(thrown.runtime);
+  assert.deepEqual(await thrown.runtime.deliverRoom('one', '新着'), { status: 'unconfirmed' });
+  assert.equal(thrown.runtime.handoff.isHolding('1'), false);
+});
+
+// ---- 相談ルームの配達と、定義の反映・停止・利用者の入力との直列化 -------------------------------
+
+test('deliverRoom: 定義が編集されたあとの旧 CLI へは、配達を始めない（定義の反映と配達が同じ予約で直列になる）', async () => {
+  const live = { definition: agent() };
+  const f = await started({ overrides: { latestDefinition: () => live.definition } });
+  f.state.percent = 10;
+  await tick(f.runtime);
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'delivered' }, '定義が一致していれば届ける');
+  live.definition = { ...agent(), role: '編集後の役割' };
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'definition-changed' });
+  assert.equal(f.calls.delivered.length, 1, '編集後は何も書かない');
+});
+
+test('deliverRoom: 画面を確かめている間・貼り付けたあとに、定義の編集・停止が起きたら、貼り付けと Enter の直前の照合で続けない', async () => {
+  const live = { definition: agent(), hook: null };
+  const f = await started({ overrides: { latestDefinition: () => live.definition, screen: async () => { live.hook?.(); return f.state.screen; } } });
+  f.state.percent = 10;
+  await tick(f.runtime);
+  live.hook = () => { live.definition = { ...agent(), role: '画面の確認中に編集' }; };
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'definition-changed' });
+  assert.equal(f.calls.delivered.length, 0, '画面の確認の待ちの間に変わったら、貼り付けない');
+  live.hook = null;
+  live.definition = agent();
+  // 貼り付けのあと（Enter の直前の確認）に編集が起きる。
+  const g = await started({ deps: { deliverText: async ({ shouldContinue }) => { live.definition = { ...agent(), role: '貼り付け後に編集' }; return shouldContinue() ? 'delivered' : 'not-sent'; } },
+    overrides: { latestDefinition: () => live.definition } });
+  g.state.percent = 10;
+  await tick(g.runtime);
+  assert.deepEqual(await g.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'definition-changed' }, '貼り付け後の照合で続けない（自動挿入分の取り除きは貼り付けの経路が行う）。中止の理由も返す');
+});
+
+test('deliverRoom: 配達の最中は、定義の編集による起動し直しを始めない。配達が終わった次の周期で起動し直す', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = await started({ deps: { deliverText: async () => { await gate; return 'delivered'; } } });
+  f.state.percent = 10;
+  await tick(f.runtime);
+  const before = f.calls.launches.length;
+  const running = f.runtime.deliverRoom('one', '新着');
+  await new Promise(resolve => setImmediate(resolve));
+  await f.runtime.reconcile({ agents: [{ ...agent(), role: '配達中に編集' }], error: '' });
+  f.state.time += 20_000;
+  await tick(f.runtime);
+  assert.equal(f.calls.launches.length, before, '配達中は旧 CLI を起動し直さない');
+  assert.equal(f.calls.stops.length, 0);
+  release();
+  assert.deepEqual(await running, { status: 'delivered' });
+  f.state.percent = 10;
+  await tick(f.runtime);
+  assert.equal(f.calls.launches.length, before + 1, '配達が終わったあとは、定義の反映で起動し直す');
+});
+
+test('deliverRoom: 画面を確かめている間に利用者が打鍵・貼り付けを始めたら、書かない。その打鍵は書く欄に預ける', async () => {
+  const input = { revision: 0 };
+  const f = await started({ deps: { userInputRevision: () => input.revision }, overrides: { screen: async () => { input.revision += 1; f.runtime.handoff.holdInput('1', 'abc'); return f.state.screen; } } });
+  f.state.percent = 10;
+  await tick(f.runtime);
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'input-not-empty' });
+  assert.equal(f.calls.delivered.length, 0);
+  assert.equal(f.view().handoff, null);
+  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc'], '配達の間の打鍵は、端末へは戻さず、書く欄に預ける');
+});
+
+test('deliverRoom: 貼り付けたあとに利用者が入力を始めたら、Enter の前に取りやめる。取り除けたか確かめられなくても、打鍵は書く欄に預ける', async () => {
+  const input = { revision: 0 };
+  let outcome = 'not-sent';
+  const f = await started({ deps: { userInputRevision: () => input.revision,
+    deliverText: async ({ shouldContinue }) => { input.revision += 1; f.runtime.handoff.holdInput('1', 'xyz'); return shouldContinue() ? 'delivered' : outcome; } } });
+  f.state.percent = 10;
+  await tick(f.runtime);
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'input-not-empty' }, '入力が来たら続けない');
+  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['xyz'], '取りやめたときも、書く欄に預ける');
+  outcome = 'unconfirmed';
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'unconfirmed' });
+  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['xyz'], '取り除けたか分からないときも、書く欄に預ける');
+});
+
+test('deliverRoom: 配達の最初の画面確認の間に、停止と再開が済んだときは、書かず、停止があったことを理由として返す', async () => {
+  const hook = { run: null };
+  const f = await started({ overrides: { screen: async () => { hook.run?.(); return f.state.screen; } } });
+  f.state.percent = 10;
+  await tick(f.runtime);
+  hook.run = () => { f.runtime.stop('one').catch(() => {}); f.runtime.resume('one').catch(() => {}); };
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'stopped' });
+  assert.equal(f.calls.delivered.length, 0);
+  assert.equal(f.runtime.stopRevision('one') > 0, true, '停止を受け付けた回数が進む');
+});
+
+test('deliverRoom: 貼り付けたあと（Enter の前）に、停止と再開が済んだときも、続けず、停止があったことを理由として返す', async () => {
+  const hook = { run: null };
+  const f = await started({ deps: { deliverText: async ({ shouldContinue }) => { hook.run?.(); return shouldContinue() ? 'delivered' : 'not-sent'; } } });
+  f.state.percent = 10;
+  await tick(f.runtime);
+  hook.run = () => { f.runtime.stop('one').catch(() => {}); f.runtime.resume('one').catch(() => {}); };
+  assert.deepEqual(await f.runtime.deliverRoom('one', '新着'), { status: 'not-sent', reason: 'stopped' });
+});
+
+test('停止を受け付けた回数は運用記録に永続化する。再開では変えず、再起動のあとも引き継ぐ。再開は、相談ルームの保存を待たない', async () => {
+  const f = await started();
+  assert.equal(f.runtime.stopRevision('one'), 0);
+  await f.runtime.stop('one');
+  assert.equal(f.runtime.stopRevision('one'), 1);
+  await f.runtime.resume('one');
+  assert.equal(f.runtime.stopRevision('one'), 1, '再開では変えない');
+  await f.runtime.stop('one');
+  assert.equal(f.runtime.stopRevision('one'), 2);
+  assert.equal(f.records.get('one').stopCount, 2, '運用記録に保存される');
+  const restarted = fixture({ stored: f.records.get('one') });
+  await restarted.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(restarted.runtime.stopRevision('one'), 2, '再起動のあとも引き継ぐ');
+});
+
+test('停止の保存に失敗したときは、停止を受け付けた回数を進めない', async () => {
+  const f = await started();
+  f.state.saveFailsStop = true;
+  await assert.rejects(f.runtime.stop('one'), /disk full/);
+  assert.equal(f.runtime.stopRevision('one'), 0);
+});
+
+for (const outcome of ['delivered', 'not-sent', 'unconfirmed', 'throw']) {
+  test(`deliverRoom: 配達が ${outcome} で終わっても、配達の間に預かった打鍵は端末へ戻さず、順番どおり書く欄に預ける（貼り付けは改行を保つ印で囲む）`, async () => {
+    const f = await started({ deps: { deliverText: async ({ shouldContinue }) => {
+      f.runtime.handoff.holdInput('1', 'abc');
+      f.runtime.handoff.holdInput('1', '一行目\n二行目', { paste: true });
+      f.runtime.handoff.holdInput('1', 'def');
+      if (outcome === 'throw') throw new Error('write failed');
+      return outcome === 'delivered' ? (shouldContinue() ? 'delivered' : 'not-sent') : outcome;
+    } } });
+    f.state.percent = 10;
+    await tick(f.runtime);
+    await f.runtime.deliverRoom('one', '新着');
+    assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc', '\x1b[200~一行目\n二行目\x1b[201~', 'def']);
+  });
+
+  test(`要点の依頼が ${outcome} で終わっても、依頼の間に預かった打鍵は端末へ戻さず、順番どおり書く欄に預ける（貼り付けは改行を保つ印で囲む）`, async () => {
+    const f = await started();
+    const gate = deferred();
+    f.state.requestGate = gate.promise;
+    f.state.requestSent = outcome === 'throw' ? 'unconfirmed' : outcome;
+    const running = tick(f.runtime);
+    await new Promise(resolve => setImmediate(resolve));
+    f.runtime.handoff.holdInput('1', 'abc');
+    f.runtime.handoff.holdInput('1', '一行目\n二行目', { paste: true });
+    gate.release();
+    await running;
+    assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc', '\x1b[200~一行目\n二行目\x1b[201~']);
+  });
+}

@@ -887,6 +887,33 @@ function latestResidentDefinition(id) {
   const agent = state.agents.find(item => item.id === id);
   return agent ? require('./utils/residentAgents').normalize(agent) : null;
 }
+// 常駐エージェント同士の相談ルーム（#734）。保存・投稿の受付・メンションの解釈・新着の配達・往復の上限・スレッドの停止は utils/residentRoom.js が持ち、ここでは外との境界だけを渡す。
+// 配達は、ランタイムの「いま届けてよいか」と、引き継ぎの預かった文と同じ貼り付けの経路（送信の予約つき）を使う。さらに、宛先のペインを paneSend と共有する予約で押さえ、POST /api/send と混ざらないようにする。
+const residentRoom = require('./utils/residentRoom').createResidentRoom({
+  files: require('./utils/residentRoomFiles').createRoomFiles(DATA_DIR),
+  listDefinitions: () => {
+    const state = residentAgents.read();
+    return state.error ? null : { agents: state.agents.map(({ id, name }) => ({ id, name })) };
+  },
+  isStopped: id => residentRuntime?.isStopped(id) === true,
+  canDeliver: id => (residentRuntime ? residentRuntime.canDeliver(id) : Promise.resolve({ ok: false, reason: 'starting' })),
+  deliver: async (id, text, { shouldContinue }) => {
+    const termId = residentRuntime?.states().find(state => state.id === id)?.termId;
+    if (!termId) return { status: 'not-sent', reason: 'starting' };
+    const pane = String(termId);
+    // 利用者が変換中のペイン・本体の別の経路（POST /api/send など）が送信中のペインへは書かない。貼り付けの最中に変換が始まったときも止める。
+    if (imeComposing.has(pane)) return { status: 'not-sent', reason: 'input-not-empty' };
+    const release = externalSends.holdForPaneSend(pane);
+    if (!release) return { status: 'not-sent', reason: 'external-send' };
+    const imeMark = imeStarts.get(pane) || 0;
+    try {
+      return await residentRuntime.deliverRoom(id, text, { shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
+    } finally { release(); }
+  },
+  maxRounds: () => (liveConfig ? liveConfig.residentRoomMaxRounds : undefined),
+  stopMark: id => (residentRuntime ? residentRuntime.stopRevision(id) : 0),
+  notify: ({ threadId }) => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:changed', { threadId }); },
+});
 const residentPaneAccess = require('./utils/residentPaneAccess').createResidentPaneAccess({
   // 資格情報に結び付いた常駐の「いまの起動」を、本体の持ち主の記録から引く。定義が無い・持ち主が変わっていれば null（失効）。
   resolveSource: ({ residentId, ownerToken }) => {
@@ -910,6 +937,7 @@ const residentPaneAccess = require('./utils/residentPaneAccess').createResidentP
   isOpen: id => ptys.has(id),
   isResident: id => isProtectedResidentPane(id),
   send: paneSender.fromResident,
+  room: residentRoom,
   socketDirectory: path.join(DATA_DIR, 'resident-pane-access'),
 });
 let httpServer = null;
@@ -2181,6 +2209,8 @@ const restartApplication = createRestartApplication({
   cleanupPtys,
   cleanupBrowser: () => internalBrowser?.destroy(),
   abortDetection: () => shellPathAbort.abort(),
+  // 直接終了（app.exit）の前に、相談ルームの保存と配達の結果の保存を待つ（最長 5 秒）。
+  drainRoom: () => drainResidentRoom(),
   app,
   // 共通処理の失敗ログにも、検索に使うアプリの接頭辞を付ける。
   log: { error: (message, error) => console.error(`${LOG_PREFIX} ${message}`, error) },
@@ -3748,7 +3778,7 @@ ipcMain.on('terminal:input', (event, id, data, kind) => {
       residentRuntime.handoff.noteUserInput(id, data);
       if (residentRuntime.handoff.isHolding(id)) {
         // 捨てずに、定義にひも付けて預かり、ペインの下部の欄へ渡す（打った文字・貼り付け・ファイルのドロップが黙って消えないように）。画面が無くても残る。
-        // 依頼の貼り付け中の打鍵は、自動で入れた分を除いたあとに旧 CLI へ渡すため、書く欄へは回さない（'forward'）。
+        // 要点の依頼・相談ルームの配達の間の打鍵も、端末へは戻さず、書く欄へ回す。
         const destination = residentRuntime.handoff.holdInput(id, data, { paste: kind === 'paste' });
         if (destination === 'dock') {
           try { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:handoff-input-held', id); } catch (error) { console.warn('Resident held input:', error.message); }
@@ -3954,15 +3984,9 @@ function createResidentHandoffDeps() {
     removeSummaries: (id, keep) => handoffFiles.removeSummaries(id, keep),
     sweepOrphans: ids => handoffFiles.sweepOrphans(ids),
     requestSummary: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
-    // 依頼の貼り付け中に打たれた文字を、自動で入れた分を除いたあとで、順番どおり元の CLI へ渡す。
-    forwardInput: ({ record, chunks }) => {
-      const p = ptys.get(record.termId);
-      if (!p) return false;
-      p.write(chunks.join(''));
-      return true;
-    },
     deliverText: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
     // 変換（IME）の開始・終了。画面の取得より後に始まった変換も、旧 CLI を終了する直前に照合できるよう、開始の回数も数える。
+    userInputRevision: id => userInputRevisions.get(String(id)),
     humanInput: {
       mark: id => imeStarts.get(String(id)) || 0,
       changedSince: (id, mark) => (imeStarts.get(String(id)) || 0) !== mark || imeComposing.has(String(id)),
@@ -4065,7 +4089,10 @@ function startResidents() {
   });
   residentAdapter.setRuntime(residentRuntime);
   reconcileResidents({ cleanup: true });
-  residentTimer = setInterval(() => residentRuntime.tick().catch(error => console.error('Resident tick:', error.message)), 2000);
+  residentTimer = setInterval(() => {
+    residentRuntime.tick().catch(error => console.error('Resident tick:', error.message));
+    residentRoom.pump().catch(error => console.error('Resident room:', error.message)); // 待機中になった常駐へ、相談ルームの未読を届ける。
+  }, 2000);
 }
 // 定義の調停。cleanup、または定義を読めない状態から読めるようになったときは、調停（定義の削除によるペインの終了・手放しを含む）のあとに、残ったペインの手放しを行う。
 let residentDefinitionsUnreadable = false;
@@ -4139,7 +4166,50 @@ ipcMain.handle('resident-agents:handoff-dismiss', (event, id) => {
   if (residentRuntime && typeof id === 'string') residentRuntime.handoff.dismiss(id);
   return true;
 });
-app.on('before-quit', () => { clearInterval(residentTimer); residentRuntime?.close(); residentPaneAccess.close(); });
+// 相談ルーム（#734）の画面（#735）が使う入口。送信元の確認は、常駐の定義の IPC と同じ関数を通す。人の発言は、発言者を「人」として記録する。
+ipcMain.handle('resident-room:list', event => {
+  assertResidentDefinitionSender(event);
+  return residentRoom.list();
+});
+ipcMain.handle('resident-room:read', (event, threadId) => {
+  assertResidentDefinitionSender(event);
+  return residentRoom.readFull(threadId);
+});
+ipcMain.handle('resident-room:post', (event, request) => {
+  assertResidentDefinitionSender(event);
+  const valid = request && typeof request === 'object' && typeof request.text === 'string' && (request.threadId === undefined || request.threadId === null || typeof request.threadId === 'string');
+  if (!valid) return { ok: false, reason: 'message-invalid', message: '入力の形が正しくありません。text に文章、threadId にスレッド ID（新しいスレッドなら省略）を指定してください。' };
+  return residentRoom.post({ author: { kind: 'human' }, threadId: request.threadId ?? undefined, text: request.text });
+});
+ipcMain.handle('resident-room:stop', (event, threadId) => {
+  assertResidentDefinitionSender(event);
+  return residentRoom.stop(threadId);
+});
+// 終了・再起動のときは、相談ルームの受け付け済みの保存（ワーカーで行う）と、始めた配達の結果の保存がすべて終わるのを待つ（最長 5 秒）。
+// 通常の終了（before-quit）・設定や更新後の再起動（restartApplication）・組み込みのホストの終了前の入口（embedded.js の prepareForExit）が、同じ待ち処理を使う。
+// 相談ルームの終了手続き（close）は 1 回だけ行い、同じ Promise を共有する。OS が終了の待ちを許さない経路（Windows の OS 終了など）は、保存済みの sending を次の起動で unconfirmed にして扱う。
+const RESIDENT_ROOM_DRAIN_LIMIT_MS = 5000;
+function drainResidentRoom() {
+  const limit = new Promise(resolve => setTimeout(resolve, RESIDENT_ROOM_DRAIN_LIMIT_MS).unref());
+  return Promise.race([residentRoom.close(), limit]).catch(error => console.error('Resident room close:', error.message));
+}
+require('./utils/runtimeOptions').setExitPreparer(drainResidentRoom);
+let residentRoomDrained = false;
+let residentRoomDraining = false;
+let residentShutdownStarted = false;
+app.on('before-quit', (event) => {
+  if (!residentShutdownStarted) {
+    residentShutdownStarted = true;
+    clearInterval(residentTimer);
+    residentRuntime?.close();
+    residentPaneAccess.close();
+  }
+  if (residentRoomDrained) return;
+  event.preventDefault();
+  if (residentRoomDraining) return;
+  residentRoomDraining = true;
+  drainResidentRoom().finally(() => { residentRoomDrained = true; app.quit(); });
+});
 
 // renderer 初期化完了 → config.additionalPanes に従って追加ペインを順次作成
 let additionalPanesCreated = false;

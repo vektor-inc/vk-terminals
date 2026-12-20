@@ -174,6 +174,25 @@ test('設定項目の説明を初期状態では隠し、ボタンで開閉し�
       'set-field-7-error set-field-7-help'
     );
     await expect(win.locator('#set-field-7-help')).toBeVisible();
+
+    // 広い画面と最小幅の両方で、説明文の行頭禁則と語句単位の改行を保つ。
+    for (const width of [1400, 600]) {
+      await win.setViewportSize({ width, height: 900 });
+      await expect(help).toBeVisible();
+      const wrapping = await help.evaluate(el => {
+        const style = getComputedStyle(el);
+        return {
+          lineBreak: style.lineBreak,
+          wordBreak: style.wordBreak,
+          overflowWrap: style.overflowWrap,
+        };
+      });
+      expect(wrapping).toEqual({
+        lineBreak: 'strict',
+        wordBreak: 'auto-phrase',
+        overflowWrap: 'break-word',
+      });
+    }
   } finally {
     if (launched) {
       await restoreInvoke(launched.win).catch(() => {});

@@ -40,19 +40,27 @@ function readSmallPrivateFile(file, maxBytes) {
 /**
  * @param {string} dataDirectory アプリのデータフォルダ（resident-agents はこの下）
  */
-function createHandoffFiles(dataDirectory) {
-  const SEGMENTS = ['resident-agents'];
-  // 保存先は、会話の記録と同じ条件（trustedDirectoryState）で確かめ、得られた実体のパスを、保存・読み取り・削除・回収・CLI への受け渡しのすべてで使う。確かめられなければ例外。
-  function trustedFolder() {
-    let checked = trusted.trustedDirectoryState(dataDirectory, SEGMENTS);
-    if (checked.state === 'missing') {
-      privateDirectory(path.join(dataDirectory, ...SEGMENTS)); // 無ければ作り、作ったあとで確かめ直す。
-      checked = trusted.trustedDirectoryState(dataDirectory, SEGMENTS);
-    }
-    if (checked.state !== 'trusted' || !checked.path) throw new Error('untrusted resident directory');
-    privateDirectory(checked.path);
-    return checked.path;
+const RESIDENT_SEGMENTS = ['resident-agents'];
+/**
+ * 常駐エージェントの記録の置き場（<データフォルダ>/resident-agents）を、会話の記録と同じ条件（trustedDirectoryState）で確かめ、得られた実体のパスを返す。
+ * 無ければ作り、作ったあとで確かめ直す。確かめられなければ例外。要点・預かった文・相談ルーム（#734）の保存が共用する。
+ * @param {string} dataDirectory アプリのデータフォルダ
+ * @returns {string}
+ */
+function trustedResidentFolder(dataDirectory) {
+  let checked = trusted.trustedDirectoryState(dataDirectory, RESIDENT_SEGMENTS);
+  if (checked.state === 'missing') {
+    privateDirectory(path.join(dataDirectory, ...RESIDENT_SEGMENTS));
+    checked = trusted.trustedDirectoryState(dataDirectory, RESIDENT_SEGMENTS);
   }
+  if (checked.state !== 'trusted' || !checked.path) throw new Error('untrusted resident directory');
+  privateDirectory(checked.path);
+  return checked.path;
+}
+
+function createHandoffFiles(dataDirectory) {
+  // 保存先は、保存・読み取り・削除・回収・CLI への受け渡しのすべてで、確かめた実体のパスを使う。確かめられなければ例外。
+  const trustedFolder = () => trustedResidentFolder(dataDirectory);
   const summaryFile = (id, requestId) => {
     if (!isValidConversationId(requestId)) throw new Error('invalid handoff request id');
     return path.join(trustedFolder(), `${agentKey(id)}-${requestId}.handoff`);
@@ -159,4 +167,4 @@ function createHandoffFiles(dataDirectory) {
   };
 }
 
-module.exports = { createHandoffFiles, MAX_PENDING_TEXT_CHARS, MAX_PENDING_ITEMS, MAX_PENDING_FILE_BYTES };
+module.exports = { createHandoffFiles, trustedResidentFolder, readSmallPrivateFile, MAX_PENDING_TEXT_CHARS, MAX_PENDING_ITEMS, MAX_PENDING_FILE_BYTES };

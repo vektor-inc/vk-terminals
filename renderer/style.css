@@ -1250,6 +1250,10 @@ h4.settings-content-heading {
   line-height: 1.6;
   /* help 文中の \n を改行として表示する（menuItems の説明文＋例の 2 行表記など） */
   white-space: pre-line;
+  /* 長音の行頭送りと語句の分断を防ぎ、長い URL はあふれる前に折り返す。 */
+  line-break: strict;
+  word-break: auto-phrase;
+  overflow-wrap: break-word;
 }
 .settings-help[hidden] {
   display: none;

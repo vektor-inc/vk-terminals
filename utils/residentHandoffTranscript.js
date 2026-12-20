@@ -65,14 +65,8 @@ const MISSING = Object.freeze({ state: 'missing', file: null });
 const UNREADABLE = Object.freeze({ state: 'unreadable', file: null });
 // 存在しない（ENOENT・ENOTDIR）は「無い」。それ以外の失敗（権限・I/O など）は「探せなかった」。
 const isAbsent = error => error?.code === 'ENOENT' || error?.code === 'ENOTDIR';
-/** 信頼できないと確かめられた起点（trustedDirectory が null）を、無いのか探せないのかに分ける。無ければ記録も無い。有る・確かめられないなら、探せなかったものとして扱う。 */
-function untrustedOrigin(directory) {
-  try { fs.lstatSync(directory); return UNREADABLE; } catch (error) { return isAbsent(error) ? MISSING : UNREADABLE; }
-}
-/** 調べられなかったか（存在しないのではなく、ファイル情報を取得できなかった）。信頼できないと確かめたフォルダ（確かめられた）は、調べられなかったことにしない。 */
-function statFailed(target) {
-  try { fs.lstatSync(target); return false; } catch (error) { return !isAbsent(error); }
-}
+/** 信頼性の検査の結果（trusted / missing / unreadable / untrusted）を、探索の結果へ直す。信頼できる以外のとき（起点）に使う。無ければ記録も無い。信頼できない・調べられなかったときは、探せなかったものとして扱う。 */
+const originResult = state => (state === 'missing' ? MISSING : UNREADABLE);
 /** フォルダの一覧。{ entries, failed }: 無いフォルダは entries が空で failed が偽、読めなかったフォルダは failed が真。 */
 function listDirectory(directory) {
   try { return { entries: fs.readdirSync(directory, { withFileTypes: true }), failed: false }; } catch (error) { return { entries: [], failed: !isAbsent(error) }; }
@@ -85,14 +79,17 @@ function listDirectory(directory) {
  */
 function locateClaudeTranscript(configDir, conversationId) {
   if (!isValidConversationId(conversationId)) return MISSING;
-  const projects = trusted.trustedDirectory(configDir, ['projects']);
-  if (!projects) return untrustedOrigin(path.join(configDir, 'projects')); // 信頼できないフォルダは探さない。フォルダが無ければ記録も無い。
+  const origin = trusted.trustedDirectoryState(configDir, ['projects']);
+  if (origin.state !== 'trusted') return originResult(origin.state); // 信頼できないフォルダは探さない。フォルダが無ければ記録も無い。
+  const projects = origin.path;
   const listing = listDirectory(projects);
   let failed = listing.failed;
   for (const entry of listing.entries) {
     if (!entry.isDirectory()) continue;
-    const file = trusted.trustedFilePath(configDir, ['projects', entry.name], `${conversationId}.jsonl`);
-    if (!file) { if (statFailed(path.join(projects, entry.name))) failed = true; continue; } // 信頼できない作業フォルダは、探す対象にしない（調べられなかったときは、探しきれなかったことにする）。
+    const folder = trusted.trustedDirectoryState(configDir, ['projects', entry.name]);
+    if (folder.state === 'unreadable') failed = true; // 調べられなかった作業フォルダは、探しきれなかったことにする。
+    if (folder.state !== 'trusted') continue; // 信頼できない・消えた作業フォルダは、探す対象にしない。
+    const file = path.join(folder.path, `${conversationId}.jsonl`);
     try { if (fs.lstatSync(file).isFile()) return FOUND(file); } catch (error) { if (!isAbsent(error)) failed = true; }
   }
   return failed ? UNREADABLE : MISSING;
@@ -105,8 +102,9 @@ function locateClaudeTranscript(configDir, conversationId) {
  */
 function locateCodexRollout(sessionsDir, conversationId) {
   if (!isValidConversationId(conversationId)) return MISSING;
-  const base = trusted.trustedDirectory(sessionsDir, []);
-  if (!base) return untrustedOrigin(sessionsDir);
+  const origin = trusted.trustedDirectoryState(sessionsDir, []);
+  if (origin.state !== 'trusted') return originResult(origin.state);
+  const base = origin.path;
   const suffix = `-${conversationId}.jsonl`;
   let failed = false;
   const names = (dir, test) => {
@@ -117,10 +115,11 @@ function locateCodexRollout(sessionsDir, conversationId) {
   for (const year of names(base, e => e.isDirectory() && /^\d{4}$/.test(e.name))) {
     for (const month of names(path.join(base, year), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
       for (const day of names(path.join(base, year, month), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
-        const dir = trusted.trustedDirectory(sessionsDir, [year, month, day]);
-        if (!dir) { if (statFailed(path.join(base, year, month, day))) failed = true; continue; }
-        const found = names(dir, e => e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith(suffix))[0];
-        if (found) return FOUND(path.join(dir, found));
+        const folder = trusted.trustedDirectoryState(sessionsDir, [year, month, day]);
+        if (folder.state === 'unreadable') failed = true;
+        if (folder.state !== 'trusted') continue;
+        const found = names(folder.path, e => e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith(suffix))[0];
+        if (found) return FOUND(path.join(folder.path, found));
       }
     }
   }

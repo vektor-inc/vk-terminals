@@ -1593,10 +1593,21 @@ test('A25（6 回目）: 送信待ちの一覧を読めなかった間は「読�
   assert.deepEqual(f.calls.delivered, ['預けた文'], '読めたら 1 度だけ配達する（再送しない）');
 });
 
-test('入力の預かり（6 回目）: 貼り付けの区切り（ESC[200~ … ESC[201~）の間は 1 回の入力として扱い、途中で切れても欄の一部だけを残さない', async () => {
-  const f = await switching();
-  assert.equal(f.runtime.handoff.holdInput('1', '\x1b[200~' + 'a'.repeat(100)), 'pending', '貼り付けの途中は、まだ決めない');
-  assert.equal(f.runtime.handoff.holdInput('1', 'b'.repeat(100) + '\x1b[201~'), 'dock', '終わりが来たら、まとめて預かる');
-  const held = f.runtime.handoff.takeHeld('one');
-  assert.equal(held.join('').includes('a'.repeat(100) + 'b'.repeat(100)), true, '貼り付けは、1 まとまりで残る');
+// ---- 7 回目の指摘（A27）----
+test('A27: いまの会話の記録を信頼できる場所で読めない間は、要点の依頼を始めない。元の会話はそのまま使え、失敗の案内も出さない。読めれば始める', async () => {
+  for (const located of ['missing', 'unreadable', 'throw']) {
+    let state = located;
+    const f = await started({ deps: { transcriptState: async () => { if (state === 'throw') throw new Error('boom'); return state; } } });
+    for (let i = 0; i < 3; i += 1) { f.state.time += 20_000; await tick(f.runtime); }
+    assert.equal(f.calls.requests.length, 0, `${located}: 要点の依頼を始めない`);
+    assert.equal(f.calls.stops.length, 0, `${located}: 元の CLI を止めない`);
+    assert.equal(f.view().handoff, null);
+    assert.equal(f.view().handoffNotice ?? null, null, `${located}: 失敗の案内を出さない`);
+    assert.equal(f.view().conversationId, ORIGINAL, '元の会話のまま');
+    assert.equal(f.runtime.handoff.isHolding('1'), false, '入力の固定が入らない');
+    state = 'found';
+    f.state.time += 20_000;
+    await tick(f.runtime);
+    assert.equal(f.calls.requests.length, 1, `${located}: 読めるようになったら始める`);
+  }
 });

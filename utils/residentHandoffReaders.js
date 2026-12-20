@@ -44,6 +44,8 @@ function createHandoffReaders({ firstTurnStepBytes = transcript.FIRST_TURN_STEP_
   const firstTurnScans = new Map();
   const tail = (record, bytes) => { const { file } = locate(record); return file ? transcript.readTail(file, bytes) : null; };
   return {
+    /** いまの会話の記録を、信頼できる場所で探した結果（'found'|'missing'|'unreadable'）。引き継ぎを始める前に、その記録を読めるかの確認に使う。 */
+    transcriptState(record) { return locate(record).state; },
     /** 会話の量（%）。Claude Code は statusline の使用率を優先し、無ければ会話の記録から。取れない回は null。 */
     measure(record, contextFile) {
       if (record.engine === 'claude') {

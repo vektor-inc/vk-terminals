@@ -18,7 +18,6 @@
 //   I10 落ち着いたあと、保存された会話の CLI が 1 つ生きている / I11 編集・停止を受けたあとに、編集前の定義で起動した候補を確定しない
 //   I12 保存された会話 ID は、元の会話か、確定した候補のどちらかだけ（確定していない・破棄した候補の ID を採用しない。起動の失敗が続いて止まったあとも同じ）
 //   I13 預けた文（「済んだら送る」を押した文）は、1 度しか届けない（再送しない）。引き継ぎが済めば、届くか、確認できない文として残る
-//   I14 1 回の貼り付けは、欄に全文が入るか、知らせが出て欄に一部も入らないかのどちらか（途中だけが欄に入らない）
 // 偽の時計と偽の CLI を使い、実際の待ちは入れない。環境変数 FAULT_FILTER（流れ・失敗の名前の一部）で絞り込める。
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -54,8 +53,8 @@ const VARIANTS = {
 function createUniverse(flow, caseDir) {
   const U = {
     flow, caseDir, configDir: path.join(caseDir, 'claude'), time: 200_000, records: new Map(), tickets: new Map(), clis: new Map(), pane: { owner: null }, seq: 0,
-    n: 0, log: [], plan: [], muted: 0, armed: false, dead: false, onDeath: null, violations: [], writes: [], typed: [], lostAtExit: new Set(), forwardTyped: new Set(), groups: [], loseCli: false,
-    humanRev: 0, requested: false, noticeUnits: new Set(), groupParts: new Set(), openTyped: new Set(), percent: 60, def: null, abortAccepted: false, gates: {}, lastScreenKind: 'ok', screenOverride: null, launchFails: false,
+    n: 0, log: [], plan: [], muted: 0, armed: false, dead: false, onDeath: null, violations: [], writes: [], typed: [], lostAtExit: new Set(), forwardTyped: new Set(), loseCli: false,
+    humanRev: 0, requested: false, noticeUnits: new Set(), percent: 60, def: null, abortAccepted: false, gates: {}, lastScreenKind: 'ok', screenOverride: null, launchFails: false,
     candidateAcked: false, lastConfirm: null, requestResult: 'delivered', draft: View.createDraftStore(), rt: null, phone: [], deleted: false,
   };
   U.violate = (kind, detail) => { if (!U.dead) U.violations.push({ kind, detail }); };
@@ -79,6 +78,7 @@ function createUniverse(flow, caseDir) {
   const pendingFiles = createHandoffFiles(U.dataDir); // 実物の送信待ちの保存（触れたら、件の終わりに片付ける）
   U.pendingFiles = new Proxy(pendingFiles, { get: (target, key) => { U.pendingTouched = true; return target[key]; } });
   U.def = agentDef('実装', flow.engine || 'claude');
+  trusted.overrideIdentityForTest(flow.groupWritable ? { platform: 'linux', accountFiles: accountFilesFor(flow.groupWritable, ROOT) } : null);
   U.written = []; // この件で CLI が書いた会話の記録（件の終わりに消す。置き場のフォルダは、流れごとに 1 回だけ作って使い回す）
   U.ensureTranscriptDir = () => {
     if (flowDirectories.has(caseDir)) return;
@@ -244,6 +244,18 @@ function buildRuntime(U) {
     saveSummary: (id, requestId) => extSync(U, 'saveSummary', () => `/data/${id}-${requestId}.handoff`, () => { throw new Error('write failed'); }, null),
     removeSummaries: () => {},
     forwardInput: ({ chunks }) => extSync(U, 'forward', () => { for (const chunk of chunks) write(U, chunk, '預かった打鍵の転送'); return true; }, mode => { if (mode === 'throw') throw new Error('forward failed'); return false; }, false),
+    // いまの会話の記録を読めるか（引き継ぎを始める前の確認）。元の会話の記録は、CLI が書いた形で、最初に置く。
+    transcriptState: async record => extAsync(U, 'transcriptState', async () => {
+      const file = transcriptPath(U, record.conversationId);
+      if (!fs.existsSync(file) && !U.writtenOriginal) {
+        U.writtenOriginal = true;
+        U.ensureTranscriptDir();
+        if (U.def.engine === 'codex') fs.mkdirSync(path.dirname(file), { recursive: true });
+        U.written.push(file);
+        fs.writeFileSync(file, '', { mode: 0o600 });
+      }
+      return readers.transcriptState(record);
+    }, async () => { throw new Error('transcript state failed'); }),
     completionSeen: async ({ record, requestId }) => extAsync(U, 'transcript', async () => {
       materializeTranscripts(U);
       return readers.completionSeen(record, requestId);
@@ -365,8 +377,6 @@ function buildRuntime(U) {
 const memState = U => U.rt.states()[0];
 
 // ---- 入力（本体の ipcMain.on('terminal:input') と同じ分岐）----
-const PASTE_START = '\x1b[200~';
-const PASTE_END = '\x1b[201~';
 // 本体が預かった入力を、画面の欄へ移す（takeResidentHeldInput と同じ）。入りきらない入力は、欄の知らせになる。
 function renderTake(U) {
   if (U.dead) return;
@@ -376,10 +386,9 @@ function renderTake(U) {
     if (result === 'too-long') U.noticeUnits.add(chunk);
   }
 }
-function type(U, text, group = null) {
+function type(U, text) {
   if (U.dead) return;
   U.typed.push(text);
-  if (group) U.groupParts.add(text);
   U.humanRev += 1;
   const rt = U.rt;
   rt.handoff.noteUserInput('1', text);
@@ -389,19 +398,7 @@ function type(U, text, group = null) {
     else if (!destination) U.violate('I2', `打った文字「${text.slice(0, 12)}」を預けられない`);
     else if (destination === 'dock') renderTake(U);
     else if (destination === 'forward') U.forwardTyped.add(text);
-    else if (destination === 'pending') U.openTyped.add(text);
-    if (group && destination === 'overflow') group.notice = true;
   } else write(U, text, '人の入力');
-}
-// 端末の貼り付けが、複数回のデータに分かれて届く（開始と終了の印の間）。parts の各要素の先頭に、見分けるための目印（G<番号>p<番号>）を付ける。
-function typeSplitPaste(U, partLengths) {
-  const id = U.groups.length;
-  const parts = partLengths.map((length, index) => `G${id}p${index}-${'x'.repeat(Math.max(0, length - 6))}`);
-  parts[0] = PASTE_START + parts[0];
-  parts[parts.length - 1] += PASTE_END;
-  const group = { id, parts, tokens: partLengths.map((_, index) => `G${id}p${index}-`), tooLong: partLengths.reduce((sum, length) => sum + length, 0) > View.MAX_DRAFT_CHARS, joined: parts.join(''), notice: false };
-  U.groups.push(group);
-  for (const part of parts) type(U, part, group);
 }
 function phoneSend(U) {
   const rt = U.rt;
@@ -475,12 +472,6 @@ const FLOWS = {
     if (holding && !U.dead && !U.draft.hasNotice()) U.violate('I8', '預からなかった貼り付けの知らせが出ていない');
     await tick(U); await tick(U);
   } },
-  // 端末の貼り付けが複数回のデータに分かれて届く。1 回の入力として、欄に全文が入るか、知らせが出て一部も入らないかのどちらか。
-  splitPaste: { steps: async U => {
-    await tick(U); await tick(U); await tick(U);
-    typeSplitPaste(U, [2500, 2500, 1000]); typeSplitPaste(U, [1200, 1300, 1000]); type(U, 'short');
-    await tick(U); await tick(U);
-  } },
   // 「済んだら送る」で預けた文: 引き継ぎが済んだら 1 度だけ届け（再送しない）、取り消した文は届けない。
   pendingDelivery: { expect: 'confirmed', trackPending: true, steps: async U => {
     await tick(U); await tick(U); await tick(U);
@@ -493,7 +484,10 @@ const FLOWS = {
   // Codex は候補の会話 ID が起動したあとで分かる（完了印が、会話 ID の反映より先に記録へ書かれる）。
   codexDelayed: { engine: 'codex', idDelay: 7000, ackDelay: 3000, expect: 'confirmed', steps: async U => { for (let i = 0; i < 9; i += 1) await tick(U); } },
   // グループ書き込みの権限のフォルダ（umask 002 の Linux の標準）は信頼しない。新しい会話の応答を読めないため、引き継ぎは元の会話へ戻り、失敗を知らせる。
-  groupWritable: { groupWritable: true, steps: async U => { for (let i = 0; i < 4; i += 1) await tick(U); U.time += policy.CONFIRM_TIMEOUT_MS; await tick(U); await tick(U); } },
+  // umask 002 の Linux で、グループが本人だけの主グループではない（共有グループなど）構成: 記録を信頼できる場所で読めないため、要点の依頼を始める前に、引き継ぎを始めない。元の会話は、そのまま使える。
+  groupWritable: { groupWritable: 'shared', expect: 'not-started', steps: async U => { for (let i = 0; i < 8; i += 1) await tick(U); } },
+  // 同じ権限でも、本人だけの主グループと確かめられる Linux の構成では、引き継ぎは普通に進む。
+  groupWritablePrivate: { groupWritable: 'private', expect: 'confirmed', steps: async U => { for (let i = 0; i < 8; i += 1) await tick(U); } },
   noResponse: { ack: 'never', steps: async U => { for (let i = 0; i < 4; i += 1) await tick(U); U.time += policy.CONFIRM_TIMEOUT_MS; await tick(U); await tick(U); } },
   noAck: { ack: 'noAck', steps: async U => { for (let i = 0; i < 4; i += 1) await tick(U); U.time += policy.CONFIRM_TIMEOUT_MS; await tick(U); await tick(U); } },
   launchFails: { steps: async U => { U.launchFails = true; for (let i = 0; i < 5; i += 1) await tick(U); } },
@@ -595,6 +589,12 @@ function finalChecks(U, label, side) {
   if (!state) { U.violate('I4', `${label}: 常駐の状態が消えた`); return; }
   // I12: 保存された会話 ID は、元の会話か、確定した候補のどちらかだけ（起動の失敗が続いて止まったあとも、確定していない候補の ID を採用しない）。
   if (saved0 && saved0.conversationId !== ORIGINAL && saved0.conversationId !== U.lastConfirm) U.violate('I12', `${label}: 確定していない会話の ID を採用した（${saved0.conversationId}）`);
+  // I15: 記録を信頼できる場所で読めない構成では、要点の依頼を始める前に、引き継ぎを始めない（元の CLI を止めない・要点を頼まない・失敗の案内を出さない）。
+  if (U.flow.expect === 'not-started') {
+    if (U.log.includes('request')) U.violate('I15', `${label}: 読めない構成なのに、要点の依頼を始めた`);
+    if (saved0 && saved0.conversationId !== ORIGINAL) U.violate('I15', `${label}: 元の会話から離れた`);
+    if (saved0?.handoffNotice) U.violate('I15', `${label}: 始めていないのに、失敗の案内を出した（${saved0.handoffNotice}）`);
+  }
   // 起動の失敗が上限（3 回）に達した常駐は、自動の起動を止めて利用者の操作を待つ（既存の仕様）。収束は、止めた原因の CLI が居なくなったことを確かめたあとで求める。
   const stopped3 = state.status === 'error' && saved0?.failures >= 3;
   const cli0 = currentCli(U);
@@ -630,22 +630,11 @@ function accountInputs(U, label) {
   const delivered = new Map();
   for (const item of U.writes) if (item.source === '預けた文の配達') delivered.set(item.text, (delivered.get(item.text) || 0) + 1);
   for (const text of U.typed) {
-    if (U.groupParts.has(text) || U.lostAtExit.has(text)) continue; // 貼り付けの小分けは、下の I14 で 1 回の入力として点検する
+    if (U.lostAtExit.has(text)) continue;
     if (written.has(text) || pendingSet.has(text) || leftover.includes(text) || draftText.includes(text) || U.noticeUnits.has(text)) continue;
     // I8: 画面の欄へ反映された全文か、知らせのどちらかが必ずある（欄を空ければ入る入力は、待たせて知らせる）。
     if (U.draft.overflow() && U.draft.holds(text)) continue;
     U.violate(text.length > 100 ? 'I8' : 'I2', `${label}: 「${text.slice(0, 12)}…」（${text.length} 文字）が消えた（欄にも知らせにも無い）`);
-  }
-  // I14: 1 回の貼り付けは、全文が欄に入るか、知らせが出て一部も入らないかのどちらか。
-  for (const group of U.groups) {
-    if (group.lost || written.has(group.parts[0])) continue;
-    const present = group.tokens.filter(token => draftText.includes(token)).length;
-    const noticed = U.noticeUnits.has(group.joined) || group.notice;
-    if (group.tooLong) {
-      if (present > 0) U.violate('I14', `${label}: 4,000 文字を超える 1 回の貼り付けの一部だけが欄に入った（${present}/${group.tokens.length}）`);
-      else if (!noticed && !leftover.includes(group.joined)) U.violate('I14', `${label}: 4,000 文字を超える 1 回の貼り付けが、知らせも出ずに消えた`);
-    } else if (present !== 0 && present !== group.tokens.length) U.violate('I14', `${label}: 1 回の貼り付けの途中だけが欄に入った（${present}/${group.tokens.length}）`);
-    else if (present === 0 && !noticed && !leftover.includes(group.joined) && !U.draft.holds(group.tokens[0])) U.violate('I14', `${label}: 欄に入る 1 回の貼り付けが消えた`);
   }
   // I13: 預けた文は、1 度しか届けない。
   for (const [text, count] of delivered) if (count > 1) U.violate('I13', `${label}: 預けた文「${text}」を ${count} 回届けた（再送）`);
@@ -660,10 +649,9 @@ function crashAndRestart(U) {
   const written = new Set(U.writes.map(item => item.text));
   const pendingNow = new Set(pendingTexts(U));
   for (const text of U.typed) {
-    if (written.has(text) || pendingNow.has(text) || U.groupParts.has(text)) continue;
-    if (U.draft.text.includes(text) || U.draft.holds(text) || U.forwardTyped.has(text) || U.openTyped.has(text)) U.lostAtExit.add(text);
+    if (written.has(text) || pendingNow.has(text) ) continue;
+    if (U.draft.text.includes(text) || U.draft.holds(text) || U.forwardTyped.has(text)  ) U.lostAtExit.add(text);
   }
-  for (const group of U.groups) if (!group.lost && !written.has(group.parts[0]) && (U.draft.holds(group.tokens[0]) || group.tokens.some(token => U.draft.text.includes(token)) || U.openTyped.has(group.parts[0]) || U.noticeUnits.has(group.joined))) group.lost = true;
   const cli = currentCli(U);
   if (cli?.kind === 'cand' && cliState(U, cli) === 'alive') U.candidateRetainedAtCrash = U.candidateAcked === true; // 完了印を書き終えた候補が動いたまま、アプリが終了した（まだ応答の無い候補は、仕様どおり元の会話へ戻してよい）。
   if (U.loseCli) { // CLI もペインも残らない（端末の保持役ごと終了した）。起動票・結果ファイルは残るが、対応するペインが無い。
@@ -672,7 +660,7 @@ function crashAndRestart(U) {
     U.candidateRetainedAtCrash = false;
   }
   U.dead = false; U.onDeath = null; U.plan = U.plan.filter(f => f.after === true); U.draft = View.createDraftStore(); // 再起動のあとに当てる失敗（after）だけは残す
-  U.gates = {}; U.openGate = null; U.screenOverride = null; U.forwardTyped = new Set(); U.openTyped = new Set();
+  U.gates = {}; U.openGate = null; U.screenOverride = null; U.forwardTyped = new Set();
 }
 const timeBudget = 4000;
 // 保存先・OS・CLI の状態を変える呼び出し。終了の注入は、この呼び出しの直前・直後だけでよい（読み取りだけの呼び出しの前後は、保存された状態が同じため、同じ再起動の結果になる）。
@@ -726,6 +714,7 @@ async function runCase(flowName, plan, { restartAfter = false } = {}) {
     if (outcome === 'hang') U.violate('CRASH', '終わらない（待ちが外れない）');
   } catch (error) { U.violate('CRASH', error.stack); } finally {
     clearTimeout(timer);
+    trusted.overrideIdentityForTest(null);
     for (const file of U.written) fs.rmSync(file, { force: true });
     if (U.pendingTouched) fs.rmSync(path.join(U.dataDir, 'resident-agents'), { recursive: true, force: true });
   }
@@ -735,6 +724,18 @@ async function runCase(flowName, plan, { restartAfter = false } = {}) {
 // ---- 全件の実行 ----
 let ROOT = null;
 const flowDirectories = new Set();
+const trusted = require('../utils/trustedPath');
+// 利用者・グループの設定ファイルの代わり（実際の /etc に頼らない）。private: 本人だけの主グループ / shared: 同じグループにほかの利用者もいる。
+function accountFilesFor(kind, directory) {
+  const stat = fs.statSync(directory);
+  const base = path.join(ROOT, 'accounts', kind);
+  fs.mkdirSync(base, { recursive: true });
+  const files = { nsswitch: path.join(base, 'nsswitch.conf'), passwd: path.join(base, 'passwd'), group: path.join(base, 'group') };
+  fs.writeFileSync(files.nsswitch, 'passwd: files systemd\ngroup: files systemd\n');
+  fs.writeFileSync(files.passwd, `me:x:${stat.uid}:${stat.gid}::/home/me:/bin/sh\n${kind === 'shared' ? `other:x:${stat.uid + 1}:${stat.gid}::/home/other:/bin/sh\n` : ''}`);
+  fs.writeFileSync(files.group, `me:x:${stat.gid}:\n`);
+  return files;
+}
 const results = { byKind: new Map(), cases: 0, flows: 0, ms: 0, doubles: 0, found: [] };
 function record(outcome) {
   results.cases += 1;
@@ -852,14 +853,20 @@ test('通し番号 I6・I7: 依頼の貼り付けより前に確認待ちを保�
 test('通し番号 I10: 落ち着いたあと、保存された会話の CLI が 1 つ生きている', () => expectNone('I10'));
 test('通し番号 I11: 編集・停止を受けたあとに、編集前の定義で起動した候補を確定しない', () => expectNone('I11'));
 test('通し番号 I12: 確定していない会話の ID を採用しない（起動の失敗が続いて止まったあとも）', () => expectNone('I12'));
-test('通し番号 I13・I14: 預けた文は 1 度しか届かず、1 回の貼り付けは全文が欄に入るか、知らせが出て一部も入らないかのどちらか', async () => { await expectNone('I13'); await expectNone('I14'); });
-test('umask 002 の Linux（会話の記録のフォルダがグループ書き込み）: 新しい会話の応答を読めないため、期限（120 秒）まで確かめ直したあと、元の会話へ戻り、失敗を知らせる', async () => {
+test('通し番号 I15: 記録を信頼できる場所で読めない構成では、引き継ぎを始めない', () => expectNone('I15'));
+test('通し番号 I13: 預けた文は 1 度しか届かず、取り消した文は届かない', () => expectNone('I13'));
+test('umask 002 の Linux（記録のフォルダがグループ書き込み）で、グループが本人だけの主グループと確かめられない構成: 引き継ぎを始めず、元の会話がそのまま使える。本人だけの主グループなら、普通に引き継ぐ', async () => {
   ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-faults-'));
   try {
-    const outcome = await runCase('groupWritable', []);
-    assert.deepEqual(outcome.violations.map(v => v.message || String(v)), []);
-    assert.equal(outcome.finalConversation, ORIGINAL, '元の会話へ戻る');
-    assert.equal(outcome.notice, 'failed', '失敗を知らせる');
-    assert.equal(outcome.holding, false, '入力の固定が外れる');
+    const refused = await runCase('groupWritable', []);
+    assert.deepEqual(refused.violations.map(v => v.message || String(v)), []);
+    assert.equal(refused.finalConversation, ORIGINAL, '元の会話のまま');
+    assert.equal(refused.notice, undefined, '失敗の案内を出さない');
+    assert.equal(refused.log.includes('request'), false, '要点の依頼を始めない');
+    assert.equal(refused.log.includes('signal'), false, '元の CLI を止めない');
+    assert.equal(refused.holding, false, '入力の固定が入らない');
+    const accepted = await runCase('groupWritablePrivate', []);
+    assert.deepEqual(accepted.violations.map(v => v.message || String(v)), []);
+    assert.notEqual(accepted.finalConversation, ORIGINAL, '本人だけの主グループなら、新しい会話へ切り替わる');
   } finally { fs.rmSync(ROOT, { recursive: true, force: true }); ROOT = null; }
 });

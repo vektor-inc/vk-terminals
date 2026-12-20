@@ -260,12 +260,70 @@ test('A3（6 回目）: 記録の探索は、見つかった（found）・記録
     fs.chmodSync(projects, 0o000); restore.push(() => fs.chmodSync(projects, 0o700));
     assert.equal(t.locateClaudeTranscript(dir, other).state, 'unreadable', 'Claude: 作業フォルダの中を調べられないときは、探しきれなかった');
     fs.chmodSync(projects, 0o700);
-    // グループ書き込みのフォルダ（umask 002 の Linux の標準）は、信頼せず読まない。
+    // グループ書き込みのフォルダは、本人だけの主グループと確かめられなければ、信頼せず読まない（実機の設定に頼らず、確かめられない構成にする）。
+    require('../utils/trustedPath').overrideIdentityForTest({ platform: 'linux', accountFiles: { nsswitch: '/nonexistent/a', passwd: '/nonexistent/b', group: '/nonexistent/c' } });
     fs.chmodSync(projects, 0o775);
     assert.notEqual(t.locateClaudeTranscript(dir, ID).state, 'found', 'グループ書き込みのフォルダの記録は読まない');
     assert.equal(t.claudeTranscriptFile(dir, ID), null);
   } finally {
+    require('../utils/trustedPath').overrideIdentityForTest(null);
     for (const undo of restore.reverse()) { try { undo(); } catch (_) { /* 既に戻した */ } }
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('A3（7 回目）: 起点・途中・末端のどのフォルダの lstat が 1 度失敗しても、「無い」と判定せず、読み直して候補が見つかる（Claude・Codex の両方）', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-lstat-')));
+  const original = fs.lstatSync;
+  try {
+    fs.chmodSync(dir, 0o700);
+    const project = path.join(dir, 'projects', '-tmp-x');
+    const day = path.join(dir, 'sessions', '2026', '12', '19');
+    fs.mkdirSync(project, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(day, { recursive: true, mode: 0o700 });
+    for (const sub of ['projects', 'projects/-tmp-x', 'sessions', 'sessions/2026', 'sessions/2026/12', 'sessions/2026/12/19']) fs.chmodSync(path.join(dir, sub), 0o700);
+    fs.writeFileSync(path.join(project, `${ID}.jsonl`), '', { mode: 0o600 });
+    fs.writeFileSync(path.join(day, `rollout-2026-12-19T10-00-00-${ID}.jsonl`), '', { mode: 0o600 });
+    const sessions = path.join(dir, 'sessions');
+    const cases = [
+      ['Claude 起点', dir, () => t.locateClaudeTranscript(dir, ID)],
+      ['Claude 途中（projects）', path.join(dir, 'projects'), () => t.locateClaudeTranscript(dir, ID)],
+      ['Claude 末端（作業フォルダ）', project, () => t.locateClaudeTranscript(dir, ID)],
+      ['Codex 起点', sessions, () => t.locateCodexRollout(sessions, ID)],
+      ['Codex 途中（年）', path.join(sessions, '2026'), () => t.locateCodexRollout(sessions, ID)],
+      ['Codex 途中（月）', path.join(sessions, '2026', '12'), () => t.locateCodexRollout(sessions, ID)],
+      ['Codex 末端（日）', day, () => t.locateCodexRollout(sessions, ID)],
+    ];
+    for (const [label, target, locate] of cases) {
+      let failed = 0;
+      fs.lstatSync = (file, ...rest) => { if (failed === 0 && String(file) === target) { failed += 1; throw Object.assign(new Error('EIO'), { code: 'EIO' }); } return original(file, ...rest); };
+      const first = locate();
+      assert.equal(failed, 1, `${label}: 失敗を注入できた`);
+      assert.equal(first.state, 'unreadable', `${label}: 1 度目は、「無い」ではなく、探しきれなかった（${first.state}）`);
+      const second = locate();
+      assert.equal(second.state, 'found', `${label}: 読み直せば見つかる`);
+      fs.lstatSync = original;
+    }
+  } finally { fs.lstatSync = original; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('A3（7 回目）: 信頼性の検査は、信頼できる・無い・調べられなかった・信頼できないを区別して返す。真偽値の関数は、その結果から変換する', () => {
+  const trusted = require('../utils/trustedPath');
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-state-')));
+  try {
+    fs.chmodSync(dir, 0o700);
+    fs.mkdirSync(path.join(dir, 'a'), { mode: 0o700 });
+    fs.chmodSync(path.join(dir, 'a'), 0o700);
+    assert.equal(trusted.trustedDirectoryState(dir, ['a']).state, 'trusted');
+    assert.equal(trusted.trustedDirectoryState(dir, ['none']).state, 'missing');
+    assert.equal(trusted.trustedDirectoryState(path.join(dir, 'none'), []).state, 'missing');
+    fs.chmodSync(path.join(dir, 'a'), 0o707); // ほかの利用者が書き込める
+    assert.equal(trusted.trustedDirectoryState(dir, ['a']).state, 'untrusted');
+    fs.chmodSync(path.join(dir, 'a'), 0o700);
+    const original = fs.lstatSync;
+    fs.lstatSync = (file, ...rest) => { if (String(file) === path.join(dir, 'a')) throw Object.assign(new Error('EIO'), { code: 'EIO' }); return original(file, ...rest); };
+    try { assert.equal(trusted.trustedDirectoryState(dir, ['a']).state, 'unreadable'); assert.equal(trusted.trustedDirectory(dir, ['a']), null, '真偽値の関数は、信頼できる以外を null にする'); } finally { fs.lstatSync = original; }
+    assert.equal(trusted.trustedDirectory(dir, ['a']), path.join(dir, 'a'));
+    assert.equal(trusted.isTrustedDirectory(path.join(dir, 'a')), true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

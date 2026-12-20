@@ -35,7 +35,7 @@ function validateMessage(bytes) {
   let text;
   try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch (_) { return 'message-invalid'; }
-  if ([...text].length > 4000) return 'message-too-large';
+  if (Array.from(text).length > 4000) return 'message-too-large';
   if (!text.trim() || FORBIDDEN.test(text)) return 'message-invalid';
   return { text: text.replace(/\r\n?/g, '\n') };
 }
@@ -116,7 +116,7 @@ function pasteEcho({ state, echoed, field, originalField, text, endMarker }) {
 function normalizeDeliveryText(value, maxChars = 4000) {
   if (typeof value !== 'string') return { ok: false };
   const text = value.replace(/\r\n?/g, '\n');
-  if (!text.trim() || [...text].length > maxChars || FORBIDDEN.test(text.replace(/\n/g, ''))) return { ok: false };
+  if (!text.trim() || Array.from(text).length > maxChars || FORBIDDEN.test(text.replace(/\n/g, ''))) return { ok: false };
   return { ok: true, text };
 }
 

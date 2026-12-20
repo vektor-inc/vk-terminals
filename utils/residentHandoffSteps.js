@@ -35,9 +35,6 @@ const MEASURE_INTERVAL_MS = 10_000;
 const MAX_HELD_BYTES = 64 * 1024;
 const byteLength = text => Buffer.byteLength(text, 'utf8');
 // 貼り付けは、開始と終了の印（ブラケット付き貼り付け）の間を 1 回の入力として扱う。印の終わりが届かないまま、これだけ経ったら、そこまでを 1 回の入力として閉じる。
-const PASTE_START = '\x1b[200~';
-const PASTE_END = '\x1b[201~';
-const OPEN_PASTE_MS = 5_000;
 
 const isDiscardedToken = (record, token) => !!token && Array.isArray(record.discardedTokens) && record.discardedTokens.includes(token);
 function addDiscardedToken(record, token) {
@@ -49,7 +46,7 @@ function addDiscardedToken(record, token) {
 /**
  * @param {object} context
  * @param {object} context.deps 本体（main）が注入する外部との境界
- *   measure・requestSummary・readSummary・saveSummary・removeSummaries・completionSeen・deliverText・pending・humanInput・threshold
+ *   measure・transcriptState（任意。いまの会話の記録を読めるか）・requestSummary・readSummary・saveSummary・removeSummaries・completionSeen・deliverText・pending・humanInput・threshold
  * @param {() => number} context.now
  * @param {(termId: string) => Promise<object|null>} context.screen
  * @param {(termId: string, snapshot: object) => boolean} context.isScreenCurrent
@@ -249,7 +246,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   // 依頼の貼り付け中に打たれた文字を、自動で入れた分を除いた（または届いた）あとで、順番どおり旧 CLI へ渡す。
   // 依頼を取り除けたか確かめられなかったとき（unconfirmed）は、旧 CLI へ渡さず、書く欄へ回して利用者に確かめてもらう。
   function forwardTypedInput(entry, status) {
-    if (entry.openPaste?.target === 'forwardInput') settleOpenPaste(entry, true); // 終わりの印がまだ届かない貼り付けも、ここまでを 1 回の入力として渡す。
     const chunks = entry.forwardInput || [];
     entry.forwardInput = [];
     if (!chunks.length) return;
@@ -301,6 +297,14 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       publishSafe(entry);
     }
     if (!reached) return false;
+    // いまの会話の記録を、信頼できる場所で読めることを確かめる。読めない構成（例: 記録の置き場の権限が信頼の条件に合わない）では、
+    // 新しい会話の応答も読めず、毎回失敗するため、要点の依頼を始める前（元の CLI を止めるよりずっと前）に、引き継ぎを始めない。元の会話は、そのまま使える。
+    if (deps.transcriptState) {
+      let located = 'unreadable';
+      try { located = await deps.transcriptState({ ...record }); } catch (error) { console.warn('Resident handoff transcript:', error.message); }
+      if (!current(entry, revision) || record.conversationId !== conversationId) return false;
+      if (located !== 'found') return false;
+    }
     const snapshot = await screen(record.termId);
     // 最後の await のあとで、予約・取りやめた候補・確認待ちを確かめ直す（待つ間に、スマートフォンの送信などが予約を取りうる）。確かめてから予約を取るまで、await しない。
     if (!current(entry, revision) || !policy.startGate(snapshot, now()).ok) return false;
@@ -666,22 +670,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     if (target === 'heldInput') { publishSafe(entry); return 'dock'; }
     return 'forward';
   }
-  function addToOpenPaste(entry, data) {
-    const open = entry.openPaste;
-    if (open.dropped) return;
-    const held = (entry[open.target] || []).reduce((sum, chunk) => sum + byteLength(chunk), 0);
-    open.bytes += byteLength(data);
-    if (held + open.bytes > MAX_HELD_BYTES) { open.parts = []; open.dropped = true; return; } // 預かれる量を超えた貼り付けは、続きも預からない。
-    open.parts.push(data);
-  }
-  // 開いている貼り付けを 1 回の入力として閉じ、預ける（force でなければ、時間が過ぎたときだけ）。
-  function settleOpenPaste(entry, force = false) {
-    const open = entry.openPaste;
-    if (!open || (!force && now() - open.at < OPEN_PASTE_MS)) return null;
-    entry.openPaste = null;
-    if (open.dropped) { entry.heldOverflow = true; publishSafe(entry); return 'overflow'; }
-    return storeInput(entry, open.target, open.parts.join(''));
-  }
 
   return {
     HANDOFF_KEYS,
@@ -712,7 +700,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     flushPending: entry => flushAbort(entry) && retryHeldOutcome(entry),
     /** 周期の確認から呼ぶ。true なら、この回は引き継ぎが進めたので、通常の調停へ進まない。 */
     async step(entry) {
-      if (entry.openPaste && (!isHolding(entry) || now() - entry.openPaste.at >= OPEN_PASTE_MS)) settleOpenPaste(entry, true); // 終わりの印が届かないまま、入力を止める間が終わった・時間が過ぎた貼り付け。
       if (entry.abortPending && !flushAbort(entry)) return true; // 編集・削除の取りやめを保存できるまで、確認も起動し直しも進めない。
       if (!retryHeldOutcome(entry)) return true; // 保存できなかった「終える・戻し始める」判断を、保存できるまでやり直す。通常の起動へは進めない。
       if (entry.pendingToClear) clearRequestPending(entry, entry.pendingToClear);
@@ -793,21 +780,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     holdInput(entry, data) {
       if (typeof data !== 'string' || !data) return null;
       const target = entry.requestingSummary === true ? 'forwardInput' : 'heldInput';
-      // 端末の貼り付けが複数回のデータに分かれて届いても、開始と終了の印の間は 1 回の入力として、まとめてから預かる（途中だけを預けない）。
-      const open = entry.openPaste;
-      if (open && open.target !== target) settleOpenPaste(entry, true); // 預け先が変わった。開いている貼り付けは、元の預け先で閉じる。
-      const lastStart = data.lastIndexOf(PASTE_START);
-      const lastEnd = data.lastIndexOf(PASTE_END);
-      if (entry.openPaste) {
-        addToOpenPaste(entry, data);
-        if (lastEnd > lastStart) return settleOpenPaste(entry, true);
-        return 'pending';
-      }
-      if (lastStart > lastEnd) { // 貼り付けが始まり、終わりの印はまだ届いていない。
-        entry.openPaste = { target, parts: [], bytes: 0, dropped: false, at: now() };
-        addToOpenPaste(entry, data);
-        return 'pending';
-      }
+      // 画面から本体へは、1 回の貼り付け（xterm の onData 1 回）が 1 通の入力（terminal:input）で届く。その 1 通を 1 回の入力として扱う。
       return storeInput(entry, target, data);
     },
     /** 預かった入力を取り出す（取り出すと空になる）。 */

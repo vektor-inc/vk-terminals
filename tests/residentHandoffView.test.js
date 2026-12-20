@@ -81,7 +81,16 @@ function fakeDocument() {
     setAttribute(name, value) { this.attrs[name] = value; }
     removeAttribute(name) { delete this.attrs[name]; }
     async click() { for (const fn of this.listeners.click || []) await fn(); }
-    input(value) { this.value = value; for (const fn of this.listeners.input || []) fn(); }
+    input(value, event) { this.value = value; this.selectionStart = this.selectionEnd = value.length; for (const fn of this.listeners.input || []) fn(event); }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+    /** 直接貼り付け。既定の処理（途中で切る）を止めたかを返す。 */
+    paste(text, start = this.value.length, end = start) {
+      this.selectionStart = start; this.selectionEnd = end;
+      const event = { clipboardData: { getData: () => text }, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      for (const fn of this.listeners.paste || []) fn(event);
+      return event.defaultPrevented;
+    }
+    fire(name, event) { for (const fn of this.listeners[name] || []) fn(event); }
   }
   return { createElement: tag => new El(tag) };
 }
@@ -412,8 +421,9 @@ test('A21: 欄に入りきらない入力は、下書きと合わせて判定し
   assert.equal(store.text.length, 3990, '一部だけ入れない');
   assert.equal(store.overflow(), true);
   assert.equal(store.holds('い'.repeat(20)), true, '全文はどこかに残る');
-  assert.equal(band.overflowNote.hidden, false, '知らせを出す');
-  assert.match(band.overflowNote.textContent, /4,000/);
+  assert.equal(band.waitingNote.hidden, false, '待たせている入力の知らせを出す');
+  assert.equal(band.overflowNote.hidden, true, '預かれなかった知らせは出さない');
+  assert.match(band.waitingNote.textContent, /4,000/);
   band.appendInput('う'); // 先に待っている入力の後ろに並べる（順序を変えない）
   assert.equal(store.text.length, 3990);
   store.setText('');
@@ -468,4 +478,91 @@ test('A22（6 回目）: 描き直し（update）で共有の入れ物を書き�
   old.destroy();
   store.setRetryNote('別の帯の理由', store.noticeKind); // 共有の入れ物が変わっても、破棄した帯は描き直されない
   assert.equal(old.retryNote.textContent, notesBefore, '破棄した帯は、購読を外れて描き直されない');
+});
+
+test('A26: 書く欄へ直接貼り付けた文は、端末から預かった入力と同じ扱い（全文を拒否・全文を待たせる・全文を入れる）で、ブラウザーに途中で切らせない', () => {
+  const { band, store } = makeBand();
+  band.update(switching());
+  assert.equal(band.textarea.maxLength, undefined, '欄に maxLength を付けない（UTF-16 の単位で数えて途中で切るため）');
+  assert.equal(band.textarea.paste('x'.repeat(4001)), true, '既定の処理を止める');
+  assert.equal(store.text, '', '貼り付けだけで上限を超えるなら、一部も入れない');
+  assert.equal(band.overflowNote.hidden, false, '預かれなかった知らせを出す');
+  assert.equal(band.waitingNote.hidden, true);
+  assert.equal(store.overflow(), false, '待たせもしない');
+  // 選択範囲を置き換えたあとに収まれば、その位置へ普通に貼り付ける。
+  band.textarea.input('あ'.repeat(3000));
+  assert.equal(store.text.length, 3000);
+  band.textarea.paste('い'.repeat(2000), 0, 3000); // 全部を置き換える
+  assert.equal(store.text, 'い'.repeat(2000), '選択範囲を置き換えて収まる');
+  assert.equal(band.waitingNote.hidden, true);
+  band.textarea.paste('う', 1, 2);
+  assert.equal(store.text, 'い' + 'う' + 'い'.repeat(1998), '選択範囲の位置へ入る');
+  // 欄を空ければ入る長さなら、全文を待たせて知らせる。
+  band.textarea.paste('え'.repeat(3000), 0, 0);
+  assert.equal(store.text.length, 2000, '欄は変えない');
+  assert.equal(store.overflow(), true, '全文を待たせる');
+  assert.equal(band.waitingNote.hidden, false, '止めていた入力が長い旨の知らせ');
+  assert.equal(band.overflowNote.hidden, false, '預かれなかった知らせ（先の貼り付け）も、別の行で残る');
+  store.setText('');
+  assert.equal(store.text, 'え'.repeat(3000), '欄が空けば、全文が入る');
+});
+
+test('A26: 文字数は送信側と同じ数え方（コードポイント）。絵文字 2,001 個は、画面でも長すぎる。2,000 個は入る', () => {
+  const { band, store } = makeBand();
+  band.update(switching());
+  const emoji = String.fromCodePoint(0x1F600);
+  assert.equal(View.countChars(emoji.repeat(2000)), 2000);
+  assert.equal(View.fitsDraft(emoji.repeat(4000)), true);
+  assert.equal(View.fitsDraft(emoji.repeat(4001)), false);
+  band.textarea.paste(emoji.repeat(4000));
+  assert.equal(View.countChars(store.text), 4000, '送信側で通る長さは、画面でも入る');
+  const { normalizeDeliveryText } = require('../utils/paneSend');
+  assert.equal(normalizeDeliveryText(store.text).ok, true);
+  assert.equal(normalizeDeliveryText(emoji.repeat(4001)).ok, false);
+});
+
+test('A26: 打鍵・日本語の確定で上限を超えたときは、欄を直前の文へ戻して知らせる（黙って消さない）。変換中は触らない', () => {
+  const { band, store } = makeBand();
+  band.update(switching());
+  band.textarea.input('あ'.repeat(4000));
+  assert.equal(store.text.length, 4000);
+  band.textarea.input('あ'.repeat(4000) + 'い'); // 打鍵で上限を超える
+  assert.equal(store.text, 'あ'.repeat(4000), '超えた入力は入れない');
+  assert.equal(band.textarea.value, 'あ'.repeat(4000), '欄の表示も戻す');
+  assert.equal(band.overflowNote.hidden, false, '知らせを出す');
+  band.update(switching());
+  band.textarea.fire('compositionstart');
+  band.textarea.input('あ'.repeat(4000) + 'に', { isComposing: true });
+  assert.equal(band.textarea.value, 'あ'.repeat(4000) + 'に', '変換中は触らない');
+  band.textarea.fire('compositionend');
+  assert.equal(band.textarea.value, 'あ'.repeat(4000), '確定のあとに上限を超えていたら戻す');
+  assert.equal(band.overflowNote.hidden, false);
+});
+
+test('U18: 預かれなかった知らせと、待たせている知らせは別の行。両方必要なら 2 行並べ、それぞれ自分の条件で出し入れする', () => {
+  const { band, store } = makeBand();
+  band.update(switching());
+  store.setText('あ'.repeat(1000));
+  band.appendInput('い'.repeat(3500)); // 待たせる
+  assert.equal(band.waitingNote.hidden, false);
+  assert.equal(band.overflowNote.hidden, true);
+  band.appendInput('x'.repeat(5000)); // 預からない
+  assert.equal(band.overflowNote.hidden, false, '預かれなかった知らせが出る');
+  assert.equal(band.waitingNote.hidden, false, '待たせている知らせは消えない');
+  assert.match(band.overflowNote.textContent, /預かれませんでした/);
+  assert.match(band.waitingNote.textContent, /続きを入れます/);
+  assert.deepEqual(band.dock.children.filter(child => child === band.overflowNote || child === band.waitingNote), [band.overflowNote, band.waitingNote], '上が預かれなかった知らせ');
+  store.setText(''); // 待たせていた入力が入る
+  assert.equal(band.waitingNote.hidden, true, '待たせている知らせだけが下りる');
+  assert.equal(band.overflowNote.hidden, false, '預かれなかった知らせは、引き継ぎが続く間残る');
+  band.update(running());
+  assert.equal(band.overflowNote.hidden, true);
+});
+
+test('U19: 「引き継ぎが済んでから、」を 1 つのかたまりにして、語の途中で改行されないようにする', () => {
+  const { band } = makeBand();
+  band.update(switching({ heldInputOverflow: true }));
+  const chunk = band.overflowNote.children.find(child => typeof child !== 'string');
+  assert.equal(chunk.textContent, '引き継ぎが済んでから、');
+  assert.equal(chunk.className, 'resident-handoff-stage');
 });

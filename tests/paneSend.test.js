@@ -286,7 +286,7 @@ test('新しい資格情報の準備・破棄は稼働中の資格情報を失�
 test('最新画面 IPC は対応する renderer の返答だけを採用し、無応答は期限で null にする', async () => {
   const vm = require('node:vm');
   const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
-  const code = main.slice(main.indexOf('const paneScreenRequests ='), main.indexOf('const paneSendBroker ='));
+  const code = main.slice(main.indexOf('const paneScreenRequests ='), main.indexOf('const paneSender ='));
   let listener; let requested; const sender = { send: (...args) => { requested = args; } };
   const context = { require, Promise, Map, setTimeout: fn => setTimeout(fn, 15), clearTimeout,
     ipcMain: { on: (_channel, fn) => { listener = fn; } }, isInternalBrowserSender: () => true, win: { isDestroyed: () => false, webContents: sender },

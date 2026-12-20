@@ -796,6 +796,8 @@ const SEND_ENTER_SPLIT_DELAY_MS = 150;
 let cachedStates = {};  // renderer から受け取った状態キャッシュ
 // 通常 API の認証とは分離し、ペイン送信だけに使える資格情報を起動ごとに束縛する。
 const { createPaneSender, createPaneSendBroker } = require('./utils/paneSend');
+// 本体の別の経路（POST /api/send など）が文を送っている間のペイン。paneSend は、その間のペインへは送らない（#732）。
+const externalSends = require('./utils/externalSendTracker').createExternalSendTracker();
 // 個々の問い合わせは期限内だけ有効。別ウィンドウからの応答は受け付けない。
 const paneScreenRequests = new Map();
 ipcMain.on('terminal:pane-screen-response', (event, requestId, state) => {
@@ -822,9 +824,13 @@ function requestPaneScreen(id) {
     catch (_) { finish(null); }
   });
 }
-const paneSendBroker = createPaneSendBroker(createPaneSender({
+const paneSender = createPaneSender({
   getPty: id => ptys.get(id),
   isTargetHeld: id => residentRuntime?.handoff.isHolding(id) === true,
+  // 常駐エージェントのペイン（起動途中・復元直後を含む）へは、この入口から送らない。
+  isResidentTarget: id => isProtectedResidentPane(id),
+  // 利用者が変換中、または本体の別の経路が送信中のペインは、入力欄が空に見えても送らない。
+  getTargetActivity: id => (externalSends.isActive(id) ? 'sending' : (imeComposing.has(String(id)) ? 'composing' : null)),
   requestScreen: requestPaneScreen,
   getSourceName: id => Object.values(cachedStates).find(state => String(state.termId) === id)?.apiTitle,
   audit: require('./utils/paneSendLog').createPaneSendLog(DATA_DIR),
@@ -844,7 +850,28 @@ const paneSendBroker = createPaneSendBroker(createPaneSender({
     });
     return response.body.result === 'delivered';
   },
-}));
+});
+const paneSendBroker = createPaneSendBroker(paneSender);
+// 常駐エージェントがほかのペインを見て、作業ペインへ指示を送る入口（#732）。専用の待受と資格情報で、通常の API とは分ける。
+const residentPaneAccess = require('./utils/residentPaneAccess').createResidentPaneAccess({
+  // 資格情報に結び付いた常駐の「いまの起動」を、本体の持ち主の記録から引く。定義が無い・持ち主が変わっていれば null（失効）。
+  resolveSource: ({ residentId, ownerToken }) => {
+    const termId = residentAdapter?.paneOf({ residentId, ownerToken });
+    if (!termId) return null;
+    const definitions = residentAgents.read();
+    const agent = definitions.error ? null : definitions.agents.find(item => item.id === residentId);
+    if (!agent) return null;
+    return {
+      termId, name: agent.name,
+      isCurrent: () => residentAdapter?.paneOf({ residentId, ownerToken }) === termId,
+      inHandoff: () => !!residentRuntime?.handoff.byTermId(termId)?.record.handoff,
+    };
+  },
+  getStates: () => Object.values(cachedStates || {}),
+  isOpen: id => ptys.has(id),
+  isResident: id => isProtectedResidentPane(id),
+  send: paneSender.fromResident,
+});
 let httpServer = null;
 let apiRequireAuthAlwaysRuntime = false;
 let apiServerRuntimeStatus = {
@@ -3908,6 +3935,7 @@ function startResidents() {
   const files = createResidentFiles(DATA_DIR);
   residentAdapter = require('./utils/residentAgentAdapter').createResidentAdapter({
     dataDirectory: DATA_DIR, files, getPty: id => ptys.get(id), listPtys: () => [...ptys],
+    paneAccess: residentPaneAccess,
     createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
@@ -4052,7 +4080,7 @@ ipcMain.handle('resident-agents:handoff-dismiss', (event, id) => {
   if (residentRuntime && typeof id === 'string') residentRuntime.handoff.dismiss(id);
   return true;
 });
-app.on('before-quit', () => { clearInterval(residentTimer); residentRuntime?.close(); });
+app.on('before-quit', () => { clearInterval(residentTimer); residentRuntime?.close(); residentPaneAccess.close(); });
 
 // renderer 初期化完了 → config.additionalPanes に従って追加ペインを順次作成
 let additionalPanesCreated = false;
@@ -4943,7 +4971,9 @@ function startHttpApi() {
           const dispatch = (reservation) => {
             try {
               if (reservation && reservation.ok !== true) { refuseInProgress(IN_PROGRESS_MESSAGE); return; }
-              releaseReservation = () => { try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); } };
+              // 常駐エージェントの送信（paneSend）が重ならないよう、本文と Enter を書き終えるまでを送信中として覚える。
+              const endExternalSend = externalSends.begin(String(termId));
+              releaseReservation = () => { endExternalSend(); try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); } };
               residentRuntime?.handoff.noteUserInput(String(termId), input);
               const conditionalRequest = validateConditionalEnterRequest(parsed);
               if (conditionalRequest.conditional) {

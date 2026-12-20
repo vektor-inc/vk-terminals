@@ -201,3 +201,11 @@ test('配線: 引き継ぎを始める判定は、会話の記録の判定に加
   const onData = app.slice(app.indexOf('term.onData((data) => {'), app.indexOf('term.onData((data) => {') + 200);
   assert.doesNotMatch(onData, /acknowledgeInput/, 'onData は端末の自動応答も流れるため、判定に使わない');
 });
+
+test('定義への入口は、引き継ぎ設定の枠（項目キーで判別）があるタブでは枠の中に、無いタブではタブの末尾に 1 つだけ出す', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+  assert.equal((app.match(/class="resident-entry"/g) || []).length, 1);
+  assert.match(app, /f\.key === 'residentHandoffThresholdPercent'/);
+  assert.match(app, /\$\{rows\}\$\{hasResidentHandoff \? residentEntryHtml : ''\}<\/fieldset>/);
+  assert.match(app, /\(tab\.id === 'app' \|\| tab\.id === 'general'\) && !residentEntryInGroupTabs\.has\(tabIndex\) \? residentEntryHtml : ''/);
+});

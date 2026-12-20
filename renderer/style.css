@@ -2326,8 +2326,8 @@ button.sidebar-section-header:hover {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px;
+  gap: 6px 8px;
+  padding: 12px;
   border-left: 3px solid #58a6ff;
   background-color: rgba(88, 166, 255, 0.1);
   color: #c9d1d9;
@@ -2381,7 +2381,7 @@ button.sidebar-section-header:hover {
   flex: 0 0 auto;
   flex-direction: column;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 16px;
   border-top: 1px solid rgba(88, 166, 255, 0.3);
   background-color: #0d1117;
   color: #c9d1d9;
@@ -2450,7 +2450,6 @@ button.sidebar-section-header:hover {
   outline-offset: var(--vktm--outline-offset--focus-ring);
 }
 .resident-handoff-error {
-  margin-top: 4px;
   color: #f85149;
 }
 .resident-handoff-button {
@@ -5208,6 +5207,9 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-warning { color: #d29922; font-size: 12px; }
 .resident-modal .resident-knowledge, .resident-modal .resident-reading-mode { border: 0; padding: 0; }
 .resident-entry { margin-top: 24px; }
+/* 引き継ぎ設定の枠の中では、同じ枠の項目どうしの間隔（.settings-row と同じ 14px）に揃える。 */
+.settings-group .resident-entry { margin-top: 14px; }
+.settings-group .resident-entry p { margin: 0 0 8px; }
 @media (width < 700px) {
   .resident-layout { grid-template-columns: minmax(0, 1fr); }
   .resident-modal .confirm-actions { display: grid; grid-template-columns: 1fr; }

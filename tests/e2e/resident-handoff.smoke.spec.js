@@ -131,6 +131,15 @@ test('段階 2/2: 端末の入力が欄に入り、預けた文が新しい会�
       return { band: box('.resident-handoff-band'), term: box('.pane .term-container'), dock: box('.resident-handoff-dock'), bandHasDraft: !!document.querySelector('.resident-handoff-band .resident-handoff-draft') };
     });
     expect(geometry.bandHasDraft).toBe(false);
+    // 箱の内側の余白は、中の最大の間隔以上（#731 U23・U24）。
+    const spacing = await win.evaluate(() => {
+      const num = value => parseFloat(value) || 0;
+      const dock = getComputedStyle(document.querySelector('.resident-handoff-dock'));
+      const band = getComputedStyle(document.querySelector('.resident-handoff-band'));
+      return { dockPad: Math.min(num(dock.paddingTop), num(dock.paddingBottom)), dockGap: num(dock.rowGap), bandPad: Math.min(num(band.paddingTop), num(band.paddingBottom)), bandGap: Math.max(num(band.rowGap), num(band.columnGap)) };
+    });
+    expect(spacing.dockPad).toBeGreaterThanOrEqual(spacing.dockGap);
+    expect(spacing.bandPad).toBeGreaterThanOrEqual(spacing.bandGap);
     expect(geometry.dock.top).toBeGreaterThanOrEqual(geometry.term.bottom - 1);
     expect(geometry.band.bottom).toBeLessThanOrEqual(geometry.term.top + 1);
     // 欄の分だけ端末の行数が減り（画面の照合は採り直される）、済んだあとに戻る。

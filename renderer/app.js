@@ -8258,10 +8258,10 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
   const settingsTitleId = 'settings-modal-title';
   // 区分の説明文 id を一意にするためのモーダル全体の連番（タブ・グループをまたぐ）。
   let settingsSectionCount = 0;
-  // 常駐エージェントの定義への入口（issue #731）。引き継ぎ設定の枠（項目キーで判別）があるタブでは
-  // その枠の最後に出し、枠が無いタブだけタブの末尾に出す（二重に出さない）。
+  // 常駐エージェントの定義への入口（issue #731）。置き場所はモーダル全体で 1 つだけ決める
+  // （VKSettingsSections.resolveResidentEntryPlacement。優先順はそちらの説明を参照）。
   const residentEntryHtml = '<div class="resident-entry"><p>常駐エージェントの名前・役割・ペルソナ・知識を登録します。</p><button type="button" class="resident-open settings-secondary-button">常駐エージェントの定義を開く</button></div>';
-  const residentEntryInGroupTabs = new Set();
+  let residentEntryPlacement = { kind: 'none' };
   const renderGroupHtml = (g, options = {}) => {
     const renderRow = (f) => {
       const id = 'set-field-' + entries.length;
@@ -8287,14 +8287,19 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
       ? `<div class="settings-group-target">保存先: ${groupTargets.map((targetPath) => `<code>${escText(targetPath)}</code>`).join(' / ')}</div>`
       : '';
     const legendHtml = options.omitLegend ? '' : `<legend>${escText(g.label || '')}</legend>`;
-    const hasResidentHandoff = options.tabIndex !== undefined
-      && (g.fields || []).some((f) => f.key === 'residentHandoffThresholdPercent');
-    if (hasResidentHandoff) residentEntryInGroupTabs.add(options.tabIndex);
+    const hasResidentHandoff = options.appendResidentEntry === true;
     return `<fieldset class="settings-group">
       ${legendHtml}${groupTargetHtml}${rows}${hasResidentHandoff ? residentEntryHtml : ''}</fieldset>`;
   };
 
   const groupedTabs = useTabbedSettings ? groupSettingsGroupsByTab(settingsGroups, settingsTabs) : [];
+  residentEntryPlacement = VKSettingsSections.resolveResidentEntryPlacement({
+    tabbed: useTabbedSettings,
+    groups: settingsGroups,
+    groupedTabs,
+    helpTabId: VKHelpEntry.TAB_ID,
+    handoffKey: 'residentHandoffThresholdPercent',
+  });
   // 保存対象のフィールドを 1 つも持たないタブ（= 説明だけのタブ）を判別する。
   // 保存後の反映に関する注記の継承抑止とフッターの出し分けに使う。
   const tabHasFields = groupedTabs.map(({ groups }) => groups.some(
@@ -8307,8 +8312,9 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
   // content より先に全タブのフィールドを組み立て、status ブロックの移動先も
   // スキーマ由来の entries から確実に参照できるようにする。
   const tabGroupsHtml = useTabbedSettings
-    ? groupedTabs.map(({ groups }, tabIndex) => groups.map((group) => renderGroupHtml(group, {
+    ? groupedTabs.map(({ groups }, tabIndex) => groups.map((group, groupIndex) => renderGroupHtml(group, {
       tabIndex,
+      appendResidentEntry: residentEntryPlacement.kind === 'group' && residentEntryPlacement.tabIndex === tabIndex && residentEntryPlacement.groupIndex === groupIndex,
       // グループが 1 つだけのタブでは legend がタブのラベルと重複して見えるため省くが、
       // 欄が 1 つも無いグループでは残す。legend も欄も無いと枠線と余白だけの空箱になり、
       // 案内文（emptyHtml）も出ない・移動ボタンも残るので、押した人が着地先で
@@ -8371,10 +8377,10 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
             : '';
           const restartNoticeHtml = `<div id="settings-restart-${escAttr(tab.id)}" class="settings-restart-notice"${restartRequiredState.tabs.includes(tab.id) ? '' : ' hidden'} data-tab-id="${escAttr(tab.id)}" role="status"><p>設定の反映にアプリの再起動が必要です。各ペインでの作業を終えてから再起動してください。</p><button type="button" class="settings-restart-button settings-secondary-button">アプリを再起動</button></div>`;
           return `<section class="settings-tab-panel" id="${escAttr(panelId)}" role="tabpanel" aria-labelledby="${escAttr(tabId)}" tabindex="0"${tabIndex === 0 ? '' : ' hidden'}>
-            ${restartNoticeHtml}${targetHtml}${noteHtml}${contentHtml}${tabGroupsHtml[tabIndex]}${contentAfterHtml}${(tab.id === 'app' || tab.id === 'general') && !residentEntryInGroupTabs.has(tabIndex) ? residentEntryHtml : ''}${emptyHtml}
+            ${restartNoticeHtml}${targetHtml}${noteHtml}${contentHtml}${tabGroupsHtml[tabIndex]}${contentAfterHtml}${residentEntryPlacement.kind === 'tab' && residentEntryPlacement.tabIndex === tabIndex ? residentEntryHtml : ''}${emptyHtml}
           </section>`;
         }).join('')
-        : settingsGroups.map(g => renderGroupHtml(g)).join(''))
+        : settingsGroups.map((g, groupIndex) => renderGroupHtml(g, { appendResidentEntry: residentEntryPlacement.kind === 'group' && groupIndex === residentEntryPlacement.groupIndex })).join('') + (residentEntryPlacement.kind === 'form' ? residentEntryHtml : ''))
     : '';
 
   const settingsVersionLabel = getSettingsVersionLabel(

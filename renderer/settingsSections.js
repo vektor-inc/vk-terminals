@@ -48,8 +48,37 @@ function splitFieldsIntoSections(fields) {
   return parts;
 }
 
+// 常駐エージェントの定義への入口（issue #731）を置く場所を、設定モーダル全体で 1 つだけ決める。DOM には触れない。
+// 優先順: (1) 引き継ぎ項目を含むグループの枠の最後（タブの有無を問わず、最初の 1 つ）、
+// (2) app タブの末尾、(3) general タブの末尾、(4) 設定の項目を持つ最初のタブ（ヘルプのタブを除く）の末尾、
+// (5) タブなしなら、項目があるときのフォームの末尾。どれにも当たらなければ none（出さない）。
+// tabbed が true のときは groupedTabs（[{ tab: { id }, groups }]）、false のときは groups を見る。
+// 戻り値: { kind: 'group', tabIndex, groupIndex }（タブなしの tabIndex は -1）| { kind: 'tab', tabIndex } | { kind: 'form' } | { kind: 'none' }
+function resolveResidentEntryPlacement({ tabbed, groups, groupedTabs, helpTabId, handoffKey } = {}) {
+  const hasKey = (group) => !!group && Array.isArray(group.fields) && group.fields.some((f) => f && f.key === handoffKey);
+  const hasFields = (group) => !!group && Array.isArray(group.fields) && group.fields.length > 0;
+  if (!tabbed) {
+    const list = Array.isArray(groups) ? groups : [];
+    const groupIndex = list.findIndex(hasKey);
+    if (groupIndex >= 0) return { kind: 'group', tabIndex: -1, groupIndex };
+    return list.some(hasFields) ? { kind: 'form' } : { kind: 'none' };
+  }
+  const tabs = Array.isArray(groupedTabs) ? groupedTabs : [];
+  for (let tabIndex = 0; tabIndex < tabs.length; tabIndex += 1) {
+    const groupIndex = (tabs[tabIndex].groups || []).findIndex(hasKey);
+    if (groupIndex >= 0) return { kind: 'group', tabIndex, groupIndex };
+  }
+  for (const id of ['app', 'general']) {
+    const tabIndex = tabs.findIndex(({ tab }) => tab && tab.id === id);
+    if (tabIndex >= 0) return { kind: 'tab', tabIndex };
+  }
+  const tabIndex = tabs.findIndex(({ tab, groups: tabGroups }) => tab && tab.id !== helpTabId && (tabGroups || []).some(hasFields));
+  return tabIndex >= 0 ? { kind: 'tab', tabIndex } : { kind: 'none' };
+}
+
 return {
   normalizeFieldSection,
   splitFieldsIntoSections,
+  resolveResidentEntryPlacement,
 };
 });

@@ -631,7 +631,15 @@ function finalChecks(U, label, side) {
 function accountInputs(U, label) {
   if (U.deleted) return;
   // 本体が渡した拒否の連番を、画面と同じく取り込む。拒否された入力の知らせは、利用者が次の入力をするまで出続ける（この試験の利用者は欄を編集しない）。
-  if (!U.dead && memState(U)) U.draft.absorbRejections(memState(U).heldInputRejections);
+  // 画面の状態の更新（band.update）と同じ順で、段階・帯の種類を共有の入れ物へ渡し、拒否の連番を取り込む。段階 2/2 から抜けたとき、知らせは setNotice が下ろす。
+  if (!U.dead && memState(U)) {
+    const shown = memState(U);
+    const wasSwitching = U.draft.inSwitching;
+    const nowSwitching = View.info(shown)?.phase === 'switching';
+    U.draft.setNotice(View.bandModel(shown)?.kind || null, { switching: nowSwitching });
+    U.draft.absorbRejections(shown.heldInputRejections);
+    if (wasSwitching && !nowSwitching) { U.rejectedLive = false; if (U.draft.tooLong) U.violate('I8', `${label}: 段階 2/2 から抜けたのに、預からなかった入力の知らせが残っている`); } // 2/2 から実際に抜けた 1 回で、知らせが下りる。
+  }
   if (U.rejectedLive && !U.dead && !U.draft.tooLong) U.violate('I8', `${label}: 預からなかった入力の知らせが、次の入力の前に消えた`);
   const leftover = memState(U) ? U.rt.handoff.takeHeld('one') : [];
   const pendingSet = new Set([...pendingTexts(U), ...(memState(U)?.pendingTexts || []).map(item => item.text)]);

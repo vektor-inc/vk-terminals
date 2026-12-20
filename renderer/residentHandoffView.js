@@ -193,6 +193,9 @@
       // 「今すぐやり直す」の途中かどうかと、断られた理由（理由の種類 = 帯の種類つき）。帯が作り直されても同じ通知なら復元する。
       // noticeKind は、いま出している帯の種類（通知の識別子）。理由の消去と、遅れて返った結果の採否は、これで決める（欄の部品の描き直しでは変えない）。
       retrying: false, retryNote: '', retryNoteKind: null, noticeKind: null,
+      // 送信（「送る」「済んだら送る」）が断られた理由（TEXT.errors のキー。無ければ null）。理由を消すのは、次に「送る」を押したとき・欄で編集したとき・欄を閉じるときだけ。
+      // lastSettle は直近の応答の記録（settleSerial の番号つき）。応答のあとの欄へのフォーカスの移し方を、いま画面にある欄が自分で決める。
+      sendError: null, settleSerial: 0, lastSettle: null,
       subscribe(listener) { refs.add(new WeakRef(listener)); },
       /** 通知先から外す（破棄する欄が、共有の入れ物から通知を受けないように）。 */
       unsubscribe(listener) { for (const ref of [...refs]) { const target = ref.deref(); if (!target || target === listener) refs.delete(ref); } },
@@ -328,6 +331,38 @@
         if (accepted && accepted.text !== '' && store.text === accepted.text) { store.text = ''; store.revision += 1; store.notify(); }
       },
       setSending(value) { store.sending = value === true; store.notify(); },
+      /** 欄での収まる編集。知らせと、前の送信が断られた理由を下ろし、本文を入れる（通知は setText の 1 回）。 */
+      edit(text) {
+        store.acknowledgeInput('edit');
+        store.sendError = null;
+        store.setText(text);
+      },
+      /** 空の文などで、送信を始める前に断る。 */
+      setSendError(reason) { store.sendError = reason ? String(reason) : null; store.notify(); },
+      /** 「送る」を押した。前の理由を消し、送信中にする（1 つの出来事）。 */
+      beginSend() { store.batch(() => { store.sendError = null; store.setSending(true); }); },
+      /**
+       * 送信の応答を反映する。送信中の解除・理由・本文の消去（または変換中の記録）・知らせの解除を 1 つの出来事にまとめ、本文が変わらない応答でも必ず 1 回通知する。
+       * 送信を始めた欄が作り直されて破棄されていても、いま画面にある欄が、ここから描き直される。
+       * press: 押した時点の { value, revision, noticeSerial, switching }。
+       */
+      settleSend(result, press) {
+        const ok = !!result && result.ok === true;
+        store.batch(() => {
+          store.sending = false;
+          store.settleSerial += 1;
+          store.lastSettle = { serial: store.settleSerial, ok, switching: press.switching === true };
+          if (ok) {
+            store.sendError = null;
+            // 変更が無いときだけ空にする（改訂番号が送信のときと同じなら）。返事を待つ間に足した文字・書き換えた文は残す。変換中は未確定の文字を壊さないため、変換の終わりで消す。
+            if (store.isComposing()) store.recordAccepted(press.value, press.revision); else store.clearIfUnchanged(press.revision);
+            store.acknowledgeInput('send', press.noticeSerial); // 段階 2/2 でなければ、次の入力として知らせを下ろす（書く欄が閉じても知らせだけ残らないように）。
+          } else {
+            store.sendError = String((result && result.reason) || 'failed');
+          }
+          store.notify(); // 本文も知らせも変わらない応答でも、画面の欄は必ず 1 回描き直す（送信中の表示と理由を合わせる）。
+        });
+      },
     };
     return store;
   }
@@ -413,12 +448,15 @@
     dock.append(queue, queueNote, overflowNote, compose);
 
     let lastState = null;
-    let lastKey = '';
     const owner = {}; // この欄の印。変換中かどうか・保留した入力は、共有の入れ物（draft）が持つ（欄は作り直されて破棄されるため）。
     const composingNow = () => draft.isComposing(owner);
     // 送信・預け中の状態・下書きの本文・改訂番号は、共有の入れ物（draft）に持つ。送信に成功したとき、送信の前から改訂番号が変わっていなければ空にする（文字列の前方一致で見分けない）。
-    let queueKey = '';
     let phase = null;
+    // 描画のたびに作り直さない DOM。帯の見出し・文は、同じ中身なら書き換えない（選択範囲を失わない）。送信待ちの行は、id ごとに使い回す（フォーカスを失わない）。
+    let renderedTitle = null;
+    let renderedText = null;
+    let queueRows = []; // 送信待ち一覧の行（画面の並びの順）。{ id, li, stateLabel, textEl, remove }
+    let seenSettle = draft.settleSerial; // この欄が見た送信の応答の番号（作る前の応答では、フォーカスを動かさない）。
     // 書く欄を「表示」から「非表示」にするとき、隠す直前に欄（または中のボタン）がフォーカスを持っていたら、端末へ戻す（1 か所の規則。段階 2/2 の最中は戻さない）。
     let composeShown = false;
     function trackCompose(visible, hadFocus) {
@@ -433,12 +471,18 @@
       if (model) {
         band.dataset.kind = model.kind;
         // 括弧の中（段階・時刻）は 1 つのかたまりとして折り返し、末尾の 1 文字だけが次の行に落ちないようにする。
-        const split = model.title.indexOf('（');
-        if (split > 0) { title.replaceChildren(model.title.slice(0, split), element(document, 'span', 'resident-handoff-stage', model.title.slice(split))); } else title.textContent = model.title;
-        // 「」で囲んだ操作名は 1 つのかたまりとして折り返し、名前の途中で行が変わらないようにする。
-        const quoted = model.text.split(/(「[^」]+」)/).filter(Boolean);
-        if (quoted.length > 1) text.replaceChildren(...quoted.map(part => (part.startsWith('「') ? element(document, 'span', 'resident-handoff-stage', part) : part)));
-        else text.textContent = model.text;
+        if (model.title !== renderedTitle) {
+          renderedTitle = model.title;
+          const split = model.title.indexOf('（');
+          if (split > 0) { title.replaceChildren(model.title.slice(0, split), element(document, 'span', 'resident-handoff-stage', model.title.slice(split))); } else title.textContent = model.title;
+        }
+        if (model.text !== renderedText) {
+          renderedText = model.text;
+          // 「」で囲んだ操作名は 1 つのかたまりとして折り返し、名前の途中で行が変わらないようにする。
+          const quoted = model.text.split(/(「[^」]+」)/).filter(Boolean);
+          if (quoted.length > 1) text.replaceChildren(...quoted.map(part => (part.startsWith('「') ? element(document, 'span', 'resident-handoff-stage', part) : part)));
+          else text.textContent = model.text;
+        }
         text.hidden = !model.text;
         retry.hidden = !model.retry;
         dismiss.hidden = !model.dismiss;
@@ -454,7 +498,7 @@
       if (draft.sending) send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
       const dockInfo = dockModel(lastState, draft.text.trim() !== '' || composingNow() || draft.sending, draft.hasNotice());
       dock.hidden = !dockInfo;
-      if (!dockInfo) { error.hidden = true; overflowNote.hidden = true; trackCompose(false, hadFocus); return; }
+      if (!dockInfo) { renderSendError(false); overflowNote.hidden = true; syncQueue([], false); trackCompose(false, hadFocus); return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
       const showTooLong = draft.tooLong;
       overflowNote.hidden = !showTooLong;
@@ -462,34 +506,99 @@
         // 「引き継ぎが済んでから、」は 1 つのかたまりとして折り返し、語句の途中で行が変わらないようにする。
         overflowNote.replaceChildren(...TEXT.heldOverflow.split(/(引き継ぎが済んでから、)/).filter(Boolean).map(part => (part === '引き継ぎが済んでから、' ? element(document, 'span', 'resident-handoff-stage', part) : part)));
       }
-      queue.hidden = !dockInfo.pending.length;
-      queueNote.hidden = !dockInfo.pending.some(item => item.state === 'unknown'); // 確認できない文の行の近くに、次にすることを出す。
-      const nextKey = JSON.stringify(dockInfo.pending);
-      if (nextKey !== queueKey) {
-        queueKey = nextKey;
-        queue.replaceChildren(...dockInfo.pending.map(item => {
-          const li = element(document, 'li', 'resident-handoff-queue-item');
-          const unknown = item.state === 'unknown';
-          const stateLabel = element(document, 'span', 'resident-handoff-queue-label', unknown ? TEXT.queueUnknownLabel : TEXT.queueLabel);
-          if (unknown) stateLabel.dataset.state = 'unknown';
-          li.append(stateLabel, element(document, 'span', 'resident-handoff-queue-text', item.text));
-          const remove = element(document, 'button', 'resident-handoff-button', TEXT.remove);
-          remove.type = 'button';
-          remove.setAttribute('aria-label', `${unknown ? '届いたか確認できない文' : '送信待ちの文'}を取り消す: ${item.text.slice(0, 30)}`);
-          remove.addEventListener('click', () => handlers.onRemove(item.id));
-          li.append(remove);
-          return li;
-        }));
-      }
+      syncQueue(dockInfo.pending, dockInfo.compose);
       compose.hidden = !dockInfo.compose;
       label.textContent = dockInfo.switching ? TEXT.composeLabelSwitching : TEXT.composeLabelAfter;
       send.textContent = dockInfo.switching ? TEXT.composeSendSwitching : TEXT.composeSendAfter;
-      if (!dockInfo.compose) error.hidden = true;
+      renderSendError(dockInfo.compose);
       trackCompose(dockInfo.compose, hadFocus);
-      lastKey = `${dockInfo.switching}`;
+    }
+    // 送信が断られた理由は、共有の入れ物から描く。書く欄が閉じているときは出さず、共有の理由も下ろす（欄を閉じるとき）。
+    function renderSendError(composeVisible) {
+      if (!composeVisible) draft.sendError = null;
+      const reason = draft.sendError;
+      error.textContent = reason ? (TEXT.errors[reason] || TEXT.errors.failed) : '';
+      error.hidden = !reason;
+    }
+    function createQueueRow(id) {
+      const li = element(document, 'li', 'resident-handoff-queue-item');
+      const stateLabel = element(document, 'span', 'resident-handoff-queue-label');
+      const textEl = element(document, 'span', 'resident-handoff-queue-text');
+      const remove = element(document, 'button', 'resident-handoff-button', TEXT.remove);
+      remove.type = 'button';
+      remove.addEventListener('click', () => handlers.onRemove(id)); // 結果は状態の更新で一覧に反映される（行は id で使い回すため、この id は変わらない）。
+      li.append(stateLabel, textEl, remove);
+      return { id, li, stateLabel, textEl, remove };
+    }
+    /** 行の文字と読み上げだけを、その場で書き換える（ボタンは付け直さない）。 */
+    function updateQueueRow(row, item) {
+      const unknown = item.state === 'unknown';
+      const label = unknown ? TEXT.queueUnknownLabel : TEXT.queueLabel;
+      if (row.stateLabel.textContent !== label) row.stateLabel.textContent = label;
+      if (unknown) row.stateLabel.dataset.state = 'unknown'; else delete row.stateLabel.dataset.state;
+      if (row.textEl.textContent !== item.text) row.textEl.textContent = item.text;
+      row.remove.setAttribute('aria-label', `${unknown ? '届いたか確認できない文' : '送信待ちの文'}を取り消す: ${item.text.slice(0, 30)}`);
+    }
+    /**
+     * 送信待ち一覧を、預かった文の一覧へ合わせる。行は id ごとに使い回し、変わった行の文字と読み上げだけを書き換える。追加・削除は対象の行だけ。
+     * フォーカスのある行は動かさない（並びを直すときも、ほかの行を動かして合わせる）。その行そのものが消えるときは、消す前に行き先へ移す
+     * （同じ一覧の次の行のボタン → 前の行のボタン → 書く欄が出ていれば書く欄 → 端末）。
+     */
+    function syncQueue(pending, composeVisible) {
+      const wanted = new Map();
+      for (const item of pending) if (!wanted.has(item.id)) wanted.set(item.id, item);
+      const active = document.activeElement;
+      const focusedIndex = active ? queueRows.findIndex(row => row.li.contains(active)) : -1;
+      const focused = focusedIndex >= 0 ? queueRows[focusedIndex] : null;
+      if (focused && !wanted.has(focused.id)) {
+        const next = queueRows.slice(focusedIndex + 1).find(row => wanted.has(row.id));
+        const previous = queueRows.slice(0, focusedIndex).reverse().find(row => wanted.has(row.id));
+        const target = next || previous;
+        if (target) target.remove.focus();
+        else if (composeVisible && typeof textarea.focus === 'function') textarea.focus();
+        else if (handlers.onReturnFocus) handlers.onReturnFocus();
+      }
+      for (const row of queueRows) if (!wanted.has(row.id)) queue.removeChild(row.li);
+      const byId = new Map(queueRows.map(row => [row.id, row]));
+      const rows = [...wanted.values()].map(item => {
+        const row = byId.get(item.id) || createQueueRow(item.id);
+        updateQueueRow(row, item);
+        return row;
+      });
+      queueRows = rows;
+      // 並びを合わせる。フォーカスのある行より前は、その行の直前へ順に置き、あとは直後へ順に置く（その行そのものは動かさない）。
+      const anchorRow = focused && wanted.has(focused.id) ? focused : null;
+      const split = anchorRow ? rows.indexOf(anchorRow) : rows.length;
+      let anchor = anchorRow ? anchorRow.li : null;
+      for (let index = split - 1; index >= 0; index -= 1) {
+        const li = rows[index].li;
+        if (li.parentNode !== queue || li.nextSibling !== anchor) queue.insertBefore(li, anchor);
+        anchor = li;
+      }
+      if (anchorRow) {
+        let previousLi = anchorRow.li;
+        for (let index = split + 1; index < rows.length; index += 1) {
+          const li = rows[index].li;
+          if (li.parentNode !== queue || previousLi.nextSibling !== li) queue.insertBefore(li, previousLi.nextSibling);
+          previousLi = li;
+        }
+      }
+      queue.hidden = !rows.length;
+      queueNote.hidden = !pending.some(item => item.state === 'unknown'); // 確認できない文の行の近くに、次にすることを出す。
     }
     /** 共有の下書きの変化に合わせる（弱い参照で通知されるため、欄の返り値に持たせて生かす）。 */
-    function sync() { render(); }
+    function sync() {
+      render();
+      settleFocus();
+    }
+    // 送信の応答のあと欄へフォーカスを戻すのは、「済んだら送る」が成功し、応答が届いた時点でもフォーカスがこの欄の送るボタンにあり、この欄が画面につながっていて、段階 2/2 の表示中のときだけ（別の操作へ移っていたら奪わない）。
+    // 応答を受けた欄ではなく、いま画面にある欄が、共有の入れ物の記録を見て決める。
+    function settleFocus() {
+      const settle = draft.lastSettle;
+      if (!settle || settle.serial === seenSettle) return;
+      seenSettle = settle.serial;
+      if (settle.ok && settle.switching && phase === 'switching' && document.activeElement === send && dock.isConnected !== false && typeof textarea.focus === 'function') textarea.focus();
+    }
     // 端末へ戻す判定は、閉じる書く欄（欄とその中のボタン）がフォーカスを持っていたかで決める（送信待ち一覧のボタンにいるときは動かさない）。
     const hasFocus = () => !!document.activeElement && typeof compose.contains === 'function' && compose.contains(document.activeElement);
     /** 状態を反映する。段階 2/2 に入った・出たときに、focusHooks へ知らせる（フォーカスの移し方は呼び出し側が決める）。 */
@@ -514,7 +623,7 @@
         return;
       }
       caret = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : textarea.value.length;
-      if (textarea.value !== draft.text) { draft.acknowledgeInput('edit'); draft.setText(textarea.value); } // 本文が変わらないとき（変換の取り消しなど）は、改訂番号を進めない（送信の成否の判定が、編集と見分けられるように）。
+      if (textarea.value !== draft.text) draft.edit(textarea.value); // 本文が変わらないとき（変換の取り消しなど）は、改訂番号を進めない（送信の成否の判定が、編集と見分けられるように）。
     }
     /** 選択範囲を inserted で置き換えたあとの全文。 */
     function replacedValue(inserted) {
@@ -554,31 +663,13 @@
       if (draft.sending) return; // 返事を待つ間の連打は、どの欄からも受け付けない。
       if (draft.accepted && draft.accepted.text === draft.text) return; // 受理済みで、変換の終わりまで残っている同じ文は、二重に送らない。
       const value = draft.text;
-      if (!value.trim()) { error.textContent = TEXT.errors.invalid; error.hidden = false; return; }
-      const revision = draft.revision;
-      const noticeAtPress = draft.noticeSerial; // 押した時点の知らせの番号。応答を待つ間に新しく出た知らせは、成功でも消さない。
-      draft.setSending(true);
-      const switching = dock.dataset.switching === 'true';
+      if (!value.trim()) { draft.setSendError('invalid'); return; }
+      // 押した時点の本文・改訂番号・知らせの番号（応答を待つ間に新しく出た知らせは、成功でも消さない）・段階。
+      const press = { value, revision: draft.revision, noticeSerial: draft.noticeSerial, switching: dock.dataset.switching === 'true' };
+      draft.beginSend();
       let result;
-      try { result = await (switching ? handlers.onAdd(value) : handlers.onSendNow(value)); } catch (_) { result = { ok: false, reason: 'failed' }; }
-      draft.sending = false;
-      if (result?.ok) {
-        // 変更が無いときだけ空にする（共有の改訂番号が送信のときと同じなら）。返事を待つ間に足した文字・書き換えた文は、そのまま残す。欄が作り直されていても同じ。
-        // 本文の消去・変換中の記録・知らせの解除は 1 つの出来事（通知は最後に 1 回）。
-        draft.batch(() => {
-          if (draft.isComposing()) draft.recordAccepted(value, revision); else draft.clearIfUnchanged(revision); // 変換中は未確定の文字を壊さないため、変換の終わりで消す。
-          draft.acknowledgeInput('send', noticeAtPress); // 段階 2/2 でなければ、次の入力として知らせを下ろす（書く欄が閉じても知らせだけ残らないように）。
-        });
-        error.hidden = true;
-        // 預け入れの成功のあと欄へ戻すのは、応答が届いた時点でもフォーカスが送信ボタンにあり、この欄が画面につながっていて、段階 2/2 の表示中のときだけ（別の操作へ移っていたら奪わない）。
-        if (switching && !destroyed && phase === 'switching' && document.activeElement === send && dock.isConnected !== false && typeof textarea.focus === 'function') textarea.focus();
-        render();
-        return;
-      }
-      draft.notify();
-      error.textContent = TEXT.errors[result?.reason] || TEXT.errors.failed;
-      error.hidden = false;
-      render();
+      try { result = await (press.switching ? handlers.onAdd(value) : handlers.onSendNow(value)); } catch (_) { result = { ok: false, reason: 'failed' }; }
+      draft.settleSend(result, press); // 応答の反映（送信中の解除・理由・本文の消去・知らせの解除）は共有の入れ物の 1 つの出来事。欄が作り直されていても、いま画面にある欄が描き直される。
     });
     /** 端末へ届いて止められた入力を、書く欄へ足す。 */
     function appendInput(data) { draft.holdInput(data); }

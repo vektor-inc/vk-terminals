@@ -162,6 +162,51 @@ test('段階 2/2: 端末の入力が欄に入り、預けた文が新しい会�
   } finally { if (running) await closeApp(running); }
 });
 
+// @title 常駐エージェントの会話の引き継ぎ（送信待ち一覧のキーボード操作）
+// @check 2 件預けて 2 件目の「取り消す」にフォーカスを置いたまま引き継ぎが終わり、1 件目が送信中・配達されて消えても、2 件目のボタンは付け直されずフォーカスが残り、Enter で押せる。
+test('段階 2/2: 2 件目の「取り消す」にフォーカスを置いたまま引き継ぎが終わっても、1 件目の配達でフォーカスが外れない', async () => {
+  let running;
+  try {
+    running = await start({ HANDOFF_FIRST_DELAY_MS: '15000' });
+    const { win, tmpHome } = running;
+    await enterSwitchingWithTerminalFocus(running);
+    await ipc(win, 'handoff-pending-add', 'resident-one', '一件目の文');
+    await ipc(win, 'handoff-pending-add', 'resident-one', '二件目の文');
+    const rows = win.locator('.resident-handoff-queue-item');
+    await expect(rows).toHaveCount(2);
+    const secondButton = rows.nth(1).getByRole('button', { name: /取り消す/ });
+    await secondButton.focus();
+    // 一覧が書き換わるたびに、2 件目の行が残っていれば、同じボタンがフォーカスを持っていることを記録する（外れたらその回数が増える）。
+    await win.evaluate(() => {
+      const button = [...document.querySelectorAll('.resident-handoff-queue-item')][1].querySelector('button');
+      const probe = { button, violations: 0, clicks: 0 };
+      button.addEventListener('click', () => { probe.clicks += 1; });
+      const dock = document.querySelector('.resident-handoff-dock');
+      new MutationObserver(() => {
+        const row = [...document.querySelectorAll('.resident-handoff-queue-item')].find(item => item.textContent.includes('二件目の文'));
+        if (row && (row.querySelector('button') !== probe.button || document.activeElement !== probe.button)) probe.violations += 1;
+      }).observe(dock, { subtree: true, childList: true, characterData: true, attributes: true });
+      document.addEventListener('keydown', event => { if (event.key === 'Enter') probe.key = { connected: button.isConnected, focused: document.activeElement === button }; }, true);
+      window.__queueProbe = probe;
+    });
+    // 引き継ぎが済み、1 件目の配達が始まって終わるまでの間、2 件目のボタンのフォーカスが外れない。
+    await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 60000 }).toBe('done');
+    await expect.poll(() => submitted(tmpHome).filter(item => item.text === '一件目の文').length, { timeout: 30000 }).toBe(1);
+    const connected = await win.evaluate(() => window.__queueProbe.button.isConnected);
+    if (connected) {
+      // 2 件目がまだ一覧にあるうちは、同じボタンにフォーカスが残り、Enter で押せる（配達と競って、押す前に消えたときは確かめない）。
+      await win.keyboard.press('Enter');
+      const probe = await win.evaluate(() => ({ key: window.__queueProbe.key, clicks: window.__queueProbe.clicks }));
+      if (probe.key?.connected) {
+        expect(probe.key.focused).toBe(true);
+        expect(probe.clicks).toBe(1);
+      }
+    }
+    expect(await win.evaluate(() => window.__queueProbe.violations)).toBe(0);
+    await expect(rows.filter({ hasText: '二件目の文' })).toHaveCount(0, { timeout: 30000 });
+  } finally { if (running) await closeApp(running); }
+});
+
 // 本物の画面の編集（貼り付け・取り消し・やり直し・日本語の変換・端末への貼り付け）で、段階 2/2 の書く欄が仕様どおり動く。
 // 貼り付け・取り消し・やり直しは、実際の編集コマンド（webContents.paste / undo / redo）で行う。変換は CDP の Input.imeSetComposition で作る。
 const clipboardWrite = (app, text) => app.evaluate(({ clipboard }, value) => clipboard.writeText(value), text);

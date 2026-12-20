@@ -131,6 +131,7 @@ function handOffWiring({ ptys, owned = new Set(), directory, definitions = [], p
   const saved = [];
   const { applyPaneStateToLayout } = require('../utils/windowLifecycle');
   Object.assign(context, { log, sent, saved, applyPaneStateToLayout, saveHolderLayout: layout => saved.push(layout), lastPaneLayout: null, residentRuntime: null,
+    residentPaneWatch: { stop() {}, panes: () => [], pump() {} },
     win: { isDestroyed: () => false, webContents: { send: (...args) => { log.push('send'); sent.push(args); } } }, console: { warn() {}, error() {} } });
   if (adapter) {
     context.residentAdapter.notify = state => { log.push('notify'); context.notified.push(state); };

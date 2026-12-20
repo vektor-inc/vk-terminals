@@ -4520,6 +4520,7 @@ function renderStashItem(id, idx, count) {
     </div>
   `;
 
+  updatePaneWatchBadge(head, t?.termId);
   const cwdEl = document.createElement('div');
   cwdEl.className = 'stash-item-cwd';
   cwdEl.title = cwd;
@@ -6138,9 +6139,43 @@ function restoreFocusAfterRender(saved, { userInitiated = true } = {}) {
   focusAfterResidentHidden(agentId, { userInitiated });
 }
 
-// 停止・削除で termId が消えたものはしまい、復旧で別の termId になったものは新しいペインへ引き継ぐ。
-// 終了後の引き継ぎは、利用者が次の表示を選んでいない（表示操作の世代が同じ）ときだけ行う。
-function handleResidentAgentState({ id, previous, next }) {
+const paneWatchOwners = new Map();
+// 名前は HTML に埋めず、見える文と読み上げ用の全文へ textContent で入れる。
+function updatePaneWatchBadge(container, termId) {
+  if (!container) return;
+  let badge = container.querySelector('.pane-watch-badge');
+  if (!badge) {
+    const status = container.querySelector('.pane-status');
+    if (!status) return;
+    badge = document.createElement('span');
+    badge.className = 'pane-badge pane-watch-badge';
+    for (const name of ['pane-watch-full', 'pane-watch-compact', 'task-item-sr-only']) {
+      const span = document.createElement('span');
+      span.className = name;
+      if (name !== 'task-item-sr-only') span.setAttribute('aria-hidden', 'true');
+      badge.appendChild(span);
+    }
+    status.after(badge);
+  }
+  const names = [...paneWatchOwners.values()].filter(owner => owner.panes.includes(String(termId))).map(owner => owner.name);
+  const label = VKPaneWatchLabels.watcherLabel(names);
+  badge.hidden = !names.length;
+  badge.title = label.full;
+  badge.children[0].textContent = label.text;
+  badge.children[1].textContent = label.compact;
+  badge.children[2].textContent = label.full;
+}
+function refreshPaneWatchBadges() {
+  for (const [paneId, terminal] of Object.entries(terminals)) {
+    updatePaneWatchBadge(document.querySelector(`.pane[data-id="${paneId}"]`), terminal.termId);
+    updatePaneWatchBadge(document.querySelector(`.stash-item[data-id="${paneId}"]`), terminal.termId);
+  }
+}
+// 停止・削除ではしまい、復旧では利用者の表示操作を尊重して新しいペインへ引き継ぐ。
+function handleResidentAgentState({ id, previous, next, name = id }) {
+  if (next) paneWatchOwners.set(id, { name, panes: next.watchingPanes || [] });
+  else paneWatchOwners.delete(id);
+  refreshPaneWatchBadges();
   const handoffPaneId = findResidentPaneIdByTermId(next?.termId ?? previous?.termId);
   if (handoffPaneId) refreshResidentHandoffView(handoffPaneId);
   const view = paneFocusMode;
@@ -6869,6 +6904,7 @@ function renderLeaf(node) {
       <button class="btn btn-close${closeLocked ? ' is-locked' : ''}" title="${escAttr(closeLabel)}" aria-label="${escAttr(closeLabel)}"${closeLocked ? ' aria-disabled="true"' : ''}>${paneIconSvg('x')}</button>`}
     </div>
   `;
+  updatePaneWatchBadge(header, t?.termId);
   // ドラッグ中に複数ファイルのヒントを表示
   header.setAttribute('title', 'ファイルをドラッグ&ドロップでパスを入力（複数ファイル可）');
 

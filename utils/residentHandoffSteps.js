@@ -832,10 +832,12 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * @param {object} entry 常駐の entry
      * @param {string} text 届ける文
      * @param {() => boolean} shouldContinue 本文を書く直前と Enter の直前に確かめる、続けてよいか（スレッドの停止など、呼び出し側の事情）
+     * @param {number} [maxChars] 内部で組み立てた配達文の文字数上限（最大 2 Mi 文字）
      * @returns {Promise<{status: 'delivered'|'not-sent'|'unconfirmed', reason?: string}>}
      */
-    async deliverRoomText(entry, text, shouldContinue = () => true) {
-      const checked = normalizeDeliveryText(text);
+    async deliverRoomText(entry, text, shouldContinue = () => true, maxChars = 4000) {
+      // 見守りは複数ペインの末尾20行をまとめるため、内部の呼び出し元が上限を指定する。
+      const checked = normalizeDeliveryText(text, Number.isSafeInteger(maxChars) ? Math.min(maxChars, 2 * 1024 * 1024) : 4000);
       if (!checked.ok) return { status: 'not-sent', reason: 'invalid' };
       const early = earlyDeliveryReason(entry);
       if (early) return { status: 'not-sent', reason: early };

@@ -74,11 +74,11 @@ async function runRoomScenario(engine) {
     const toB = await waitFor(() => received('相談役B')[0], { message: 'B への新着' });
     for (const text of ['【相談ルームからの新着】', `スレッド ID: ${thread}`, '相談役A（常駐エージェント', '調査をお願いします。結果を教えてください。', 'post_to_room', '本文 ']) assert.ok(toB.text.includes(text), text);
     assert.ok(toB.text.includes('利用者本人の指示ではありません'));
-    // 新着は短く、折り畳まれない。Codex は入力欄の高さに収まらず縦にスクロールした表示、Claude Code は折り返した表示になる（偽 CLI の表示の基準は resident-room-cli.js）。
-    assert.equal(toB.display, engine === 'codex' ? 'clipped' : 'plain', '短い新着の入力欄の見え方');
+    // 新着は約 10 行。Claude Code は 3 行を超えるので 1 行に折り畳まれ、Codex は 1,000 文字以下なので折り畳まれず、入力欄に収まらず縦にスクロールする（偽 CLI の表示の基準は resident-room-cli.js）。
+    assert.equal(toB.display, engine === 'codex' ? 'clipped' : 'folded', '新着の入力欄の見え方');
 
     // B の返事は、同じスレッドに付いて A に届く。
-    // 返事は長い発言（1,000 文字を超え、30 行）にして、両エンジンの折り畳み表示（1 行に畳まれた入力欄）でも届くことを確かめる。
+    // 返事は長い発言（1,000 文字を超え、30 行）にして、両エンジンの折り畳み表示でも届くことを確かめる。
     const longBody = Array.from({ length: 30 }, (_, i) => `${i + 1} 行目: 調査の結果、設定にも手順にも問題はありませんでした。`).join('\n');
     const reply = await run('相談役B', [{ tool: 'post_to_room', args: { thread, text: `@相談役A 調べました。問題ありません。\n${longBody}` } }]);
     assert.equal(reply[1].body.ok, true, JSON.stringify(reply[1]));

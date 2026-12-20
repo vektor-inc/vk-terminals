@@ -20,6 +20,7 @@ const id = args.includes('--resume') ? args[args.indexOf('--resume')+1] : args[0
 if (engine === 'claude') { const dir=path.join(home,'.claude/projects',process.cwd().replace(/[^a-zA-Z0-9]/g,'-'));fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,id+'.jsonl'),'{}'); }
 else { const dir=path.join(home,'.codex/sessions/2026/12/18');fs.mkdirSync(dir,{recursive:true});const fd=fs.openSync(path.join(dir,'rollout-2026-12-18T00-00-00-'+id+'.jsonl'),'a');fs.writeSync(fd,JSON.stringify({type:'session_meta',payload:{id,source:'cli'}})+'\\n'); }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+${createInputReader}
 // 自分の名前は、起動引数が指す指示ファイルから読む（常駐が複数いても、呼び出しの手順を受け取るのは名前の合うものだけ）。
 function myName() {
   let file;
@@ -28,13 +29,13 @@ function myName() {
   return (fs.readFileSync(file, 'utf8').match(/^名前: (.*)$/m) || [])[1];
 }
 const name = myName();
-let typed = ''; let pasting = null; let folded = null; let pasteCount = 0; let display = 'plain';
+let typed = ''; let folded = null; let pasteCount = 0; let display = 'plain';
 // 入力枠は画面の下に固定する。Claude Code は枠の下に罫線と案内、Codex は枠の下に空行と案内（最後の 2 行）。
 const widthOf = text => [...text].reduce((n, c) => n + (c.charCodeAt(0) > 0x2e80 ? 2 : 1), 0);
 // 貼り付けを 1 行に折り畳む基準。
-//   Claude Code: 改行が 20 を超えたら折り畳む。記録は、3 行の本文を折り畳まない（claude-paste.json）・+24 lines を折り畳む（claude-long-paste.json）まで。その間の境目は未確認で、20 は仮置き。
-//   Codex: 1,000 文字を超えたら折り畳む。記録は、2,225・2,915 文字を折り畳む（codex-envelope-long-paste.json・codex-long-paste.json）まで。1,000 は記録でなく依頼の指定で、この環境では未確認。
-const foldsPaste = text => engine === 'claude' ? text.split('\\n').length - 1 > 20 : [...text].length > 1000;
+//   Claude Code: 3 行を超える（4 行以上）か、800 文字を超えたら折り畳む（公式の端末設定 https://code.claude.com/docs/en/terminal-config#paste-large-content）。採取記録とも合う（3 行の claude-paste.json は展開、+24 lines の claude-long-paste.json は折り畳み）。行は、改行で分けた行の数。
+//   Codex: 1,000 文字を超えたら折り畳む（codex-rs/tui の chat_composer.rs の基準。記録は 2,225・2,915 文字の折り畳みと短い本文の展開まで）。
+const foldsPaste = text => engine === 'claude' ? text.split('\\n').length > 3 || [...text].length > 800 : [...text].length > 1000;
 const draw = () => {
   // 貼り付けの表示は、採取記録（tests/fixtures/pane-send。説明は docs/specification-pane-send.md）に合わせる。折り畳まない文は、画面の幅で折り返す。
   const cols = process.stdout.columns || 80;
@@ -68,25 +69,17 @@ const draw = () => {
   process.stdout.write(out + '\\x1b[' + cursorRow + ';' + cursorColumn + 'H');
 };
 draw(); process.stdout.on('resize', draw);
-// 端末からの入力は、チャンクの境界で多バイト文字が分かれても壊さずに読む（本物の CLI と同じ）。
-const decoder = new (require('string_decoder').StringDecoder)('utf8');
+// 端末からの入力は、チャンクの境界で多バイト文字や貼り付けの印が分かれても壊さずに読む（本物の CLI と同じ）。
+const readInput = createInputReader({
+  onPaste: added => { const empty = !typed; typed += added; if (empty && foldsPaste(added)) folded = engine === 'claude' ? '[Pasted text #' + (++pasteCount) + ' +' + (added.split('\\n').length - 1) + ' lines]' : '[Pasted Content ' + [...added].length + ' chars]'; },
+  onKey: ch => {
+    if (ch === '\\r') { if (typed) fs.appendFileSync(path.join(home,'room-received.jsonl'), JSON.stringify({ name, engine, text: typed, display }) + '\\n'); typed = ''; folded = null; }
+    else if (ch >= ' ') typed += ch;
+  },
+});
 process.stdin.on('data', data => {
-  let text = decoder.write(data);
   if (data.includes(3)) process.exit(0);
-  while (text) {
-    if (pasting !== null) {
-      const end = text.indexOf('\\x1b[201~');
-      if (end < 0) { pasting += text; text = ''; } else { const added = pasting + text.slice(0, end); const empty = !typed; typed += added; pasting = null; if (empty && foldsPaste(added)) folded = engine === 'claude' ? '[Pasted text #' + (++pasteCount) + ' +' + (added.split('\\n').length - 1) + ' lines]' : '[Pasted Content ' + [...added].length + ' chars]'; text = text.slice(end + 6); }
-      continue;
-    }
-    const start = text.indexOf('\\x1b[200~');
-    if (start >= 0) { typed += text.slice(0, start); pasting = ''; text = text.slice(start + 6); continue; }
-    for (const ch of text) {
-      if (ch === '\\r') { if (typed) fs.appendFileSync(path.join(home,'room-received.jsonl'), JSON.stringify({ name, engine, text: typed, display }) + '\\n'); typed = ''; folded = null; }
-      else if (ch >= ' ') typed += ch;
-    }
-    text = '';
-  }
+  readInput(data);
   draw();
 });
 // 本物の CLI と同じく、起動引数の MCP サーバー設定から、MCP サーバーを起動する。
@@ -131,6 +124,37 @@ setInterval(() => {}, 1000);
 `;
 
 /**
+ * 端末からの入力を読む。多バイト文字がチャンクの途中で分かれても、貼り付けの開始・終了の印（ESC [ 200 ~ / ESC [ 201 ~）が分かれても、元どおりに読む。
+ * 待っている印の先頭に一致する末尾は、次のチャンクまで持ち越す。印に見えて違う並び（Esc だけ・矢印キーなど）は、次のチャンクで印でないと分かった時点で、ふつうのキーとして流す。
+ * 偽 CLI のソースへ埋め込むため、この関数は外の変数を使わない。
+ * @param {{onPaste: (text: string) => void, onKey: (char: string) => void}} handlers 貼り付けは 1 回分をまとめて、そのほかは 1 文字ずつ渡す
+ * @returns {(data: Buffer|string) => void}
+ */
+function createInputReader({ onPaste, onKey }) {
+  const START = '\x1b[200~';
+  const END = '\x1b[201~';
+  const decoder = new (require('string_decoder').StringDecoder)('utf8');
+  let pasting = null;
+  let held = '';
+  const heldLength = (text, mark) => { for (let n = Math.min(mark.length - 1, text.length); n > 0; n -= 1) if (mark.startsWith(text.slice(-n))) return n; return 0; };
+  return data => {
+    let text = held + (typeof data === 'string' ? data : decoder.write(data));
+    held = '';
+    while (text) {
+      if (pasting !== null) {
+        const end = text.indexOf(END);
+        if (end < 0) { const keep = heldLength(text, END); pasting += text.slice(0, text.length - keep); held = text.slice(text.length - keep); text = ''; }
+        else { const body = pasting + text.slice(0, end); pasting = null; text = text.slice(end + END.length); onPaste(body); }
+      } else {
+        const start = text.indexOf(START);
+        if (start < 0) { const keep = heldLength(text, START); for (const ch of text.slice(0, text.length - keep)) onKey(ch); held = text.slice(text.length - keep); text = ''; }
+        else { for (const ch of text.slice(0, start)) onKey(ch); pasting = ''; text = text.slice(start + START.length); }
+      }
+    }
+  };
+}
+
+/**
  * 偽の CLI と常駐の定義を置く。claude と codex の両方の名前で同じ偽 CLI を置き、PATH の先頭へ通す。
  * @param {{tmpHome: string, configDir: string}} home 隔離した HOME と設定の置き場
  * @param {object[]} definitions 常駐エージェントの定義
@@ -143,4 +167,4 @@ function seedRoom({ tmpHome, configDir }, definitions) {
   fs.writeFileSync(path.join(configDir, 'resident-agents.json'), JSON.stringify({ version: 1, agents: definitions }));
 }
 
-module.exports = { seedRoom };
+module.exports = { seedRoom, createInputReader };

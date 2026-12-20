@@ -236,16 +236,33 @@ test('1,000 文字を超える新着（複数の発言）が Codex の折り畳�
   assert.equal(wrongCount.enters.length, 0);
 });
 
-test('往復の上限の通知（短い文）が、折り返した表示で届く。Claude Code・Codex とも', async () => {
+// Claude Code の画面（入力欄の上に罫線・下に案内）。展開表示は、文の各行を折り返して並べる。
+const claudeField = (rows, id = 'b', footer = '? for shortcuts') => screen('', id, { lines: [{ text: `❯ ${rows[0]}` }, ...rows.slice(1).map(row => ({ text: `  ${row}` })), { text: '────' }, { text: footer }],
+  cursorY: rows.length - 1, cursorX: 2 + widthOf(rows[rows.length - 1]) });
+
+test('往復の上限の通知（4 行）が、Claude Code では折り畳み表示、Codex では折り返しの表示で届く', async () => {
   const text = roomTexts().notice;
-  const codexShown = codexScreen(text, { rows: 24, cols: 80 });
-  assert.equal(codexShown.clipped, false, '短い通知は折り畳まれず、縦スクロールもしない');
-  const codex = codexHarness([codexShown]);
-  assert.equal(await codex.deliver('1', text, emptyCodex()), 'delivered');
-  const wrapped = wrapRows(text, 80);
-  assert.ok(wrapped.length > text.split('\n').length, '画面の幅で折り返している');
-  const claudeShown = screen('', 'b', { lines: [{ text: `❯ ${wrapped[0]}` }, ...wrapped.slice(1).map(row => ({ text: `  ${row}` })), { text: '────' }, { text: '? for shortcuts' }], cursorY: wrapped.length - 1, cursorX: 2 + widthOf(wrapped[wrapped.length - 1]) });
-  const claude = harness({ echoes: [claudeShown] });
+  assert.equal(text.split('\n').length, 4, '3 行を超えるので、Claude Code は折り畳む');
+  const folded = claudeField([`[Pasted text #1 +${text.split('\n').length - 1} lines]`], 'b', 'paste again to expand');
+  const claude = harness({ echoes: [folded] });
   assert.equal(await claude.deliver('1', text, screen('')), 'delivered');
   assert.equal(claude.enters.length, 1);
+  const codexShown = codexScreen(text, { rows: 24, cols: 80 });
+  assert.equal(codexShown.clipped, false, '短い通知は折り畳まれず、縦スクロールもしない');
+  assert.ok(wrapRows(text, 80).length > text.split('\n').length, '画面の幅で折り返している');
+  const codex = codexHarness([codexShown]);
+  assert.equal(await codex.deliver('1', text, emptyCodex()), 'delivered');
+});
+
+test('Claude Code が折り畳まない文（3 行以下・800 文字以下）は、画面の幅で折り返した表示で届く', async () => {
+  const text = ['一行目 ' + 'あ'.repeat(120), '二行目 ' + 'い'.repeat(120), '三行目 ' + 'う'.repeat(30)].join('\n');
+  assert.ok(text.split('\n').length <= 3 && [...text].length <= 800);
+  const rows = wrapRows(text, 80);
+  assert.ok(rows.length > 3, '折り返しで画面の行は増える');
+  const h = harness({ echoes: [claudeField(rows)] });
+  assert.equal(await h.deliver('1', text, screen('')), 'delivered');
+  assert.equal(h.enters.length, 1);
+  const mixed = harness({ echoes: [claudeField([...rows.slice(0, -1), `${rows[rows.length - 1]}混ざった`])] });
+  assert.notEqual(await mixed.deliver('1', text, screen('')), 'delivered');
+  assert.equal(mixed.enters.length, 0);
 });

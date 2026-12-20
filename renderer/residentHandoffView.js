@@ -210,6 +210,28 @@
       },
       /** 欄の近くに、預からなかった入力の知らせを出すか。 */
       hasNotice() { return store.tooLong; },
+      // 日本語の変換中の状態は、破棄されうる欄ではなく、ここ（定義 ID ごとの共有の入れ物）に持つ。composer は変換中の欄の印（無ければ null）。
+      // 変換中に端末から届いた入力（deferred）は、変換が終わる（または欄が破棄される）ときに、一度だけ下書きへ反映する（容量の待機列ではない）。
+      composer: null, deferred: [],
+      beginComposition(owner) { store.composer = owner; },
+      isComposing(owner) { return store.composer !== null && (owner === undefined || store.composer === owner); },
+      /** owner の変換を終える。owner の変換中でなければ何もせず偽。 */
+      endComposition(owner) {
+        if (store.composer !== owner) return false;
+        store.composer = null;
+        return true;
+      },
+      /** 端末から預かった入力を足す。変換中なら、終わるまで保留する。 */
+      holdInput(data) {
+        if (store.composer !== null) { store.deferred.push(data); return 'deferred'; }
+        return store.addInput(data);
+      },
+      /** 保留していた入力を、下書きへ一度だけ反映する。 */
+      releaseDeferred() {
+        const waiting = store.deferred;
+        store.deferred = [];
+        for (const data of waiting) store.addInput(data);
+      },
       /**
        * 帯の種類（通知の識別子）を知らせる。種類が変わったら、前の種類の理由を消す（同じ種類のままなら残す）。帯を出さないときは null。
        * 段階 2/2 でなくなったら（引き継ぎが終わった）、預からなかった入力の知らせも下ろす。状態の通知を受けた欄（update）だけが呼ぶ。
@@ -323,7 +345,8 @@
 
     let lastState = null;
     let lastKey = '';
-    let composing = false; // 日本語の変換中（compositionstart から compositionend まで）
+    const owner = {}; // この欄の印。変換中かどうか・保留した入力は、共有の入れ物（draft）が持つ（欄は作り直されて破棄されるため）。
+    const composingNow = () => draft.isComposing(owner);
     // 送信・預け中の状態・下書きの本文・改訂番号は、共有の入れ物（draft）に持つ。送信に成功したとき、送信の前から改訂番号が変わっていなければ空にする（文字列の前方一致で見分けない）。
     let queueKey = '';
     let phase = null;
@@ -350,9 +373,9 @@
       retryNote.textContent = note;
       retryNote.hidden = !note;
       if (draft.retrying) retry.setAttribute('aria-disabled', 'true'); else retry.removeAttribute('aria-disabled');
-      if (!composing && textarea.value !== draft.text) textarea.value = draft.text; // 日本語の変換中は、欄の値と選択範囲を書き換えない（未確定の文字を失わない）。
+      if (!composingNow() && textarea.value !== draft.text) textarea.value = draft.text; // 日本語の変換中は、欄の値と選択範囲を書き換えない（未確定の文字を失わない）。
       if (draft.sending) send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
-      const dockInfo = dockModel(lastState, draft.text.trim() !== '' || composing || draft.sending, draft.hasNotice());
+      const dockInfo = dockModel(lastState, draft.text.trim() !== '' || composingNow() || draft.sending, draft.hasNotice());
       dock.hidden = !dockInfo;
       if (!dockInfo) { error.hidden = true; overflowNote.hidden = true; return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
@@ -389,6 +412,11 @@
     }
     /** 共有の下書きの変化に合わせる（弱い参照で通知されるため、欄の返り値に持たせて生かす）。 */
     function sync() { render(); }
+    const hasFocus = () => !!document.activeElement && typeof dock.contains === 'function' && dock.contains(document.activeElement);
+    /** 端末へフォーカスを戻す判定（段階の切り替え時も、変換の終わりも、これだけ）。欄がフォーカスを持っていて、段階 2/2 が終わり、下書きが空のときだけ。 */
+    function returnFocusIfDone(hadFocus) {
+      if (hadFocus && phase !== 'switching' && !(draft.text.trim() !== '' || composingNow()) && handlers.onReturnFocus) handlers.onReturnFocus();
+    }
     /** 状態を反映する。段階 2/2 に入った・出たときに、focusHooks へ知らせる（フォーカスの移し方は呼び出し側が決める）。 */
     function update(state, hooks = {}) {
       lastState = state;
@@ -396,15 +424,15 @@
       draft.setNotice(bandModel(state)?.kind || null, { switching: nextPhase === 'switching' });
       const before = phase;
       phase = nextPhase;
+      const hadFocus = hasFocus(); // 描き直す前に、欄とその横のボタンがフォーカスを持っていたか（押した直後はボタンにある）。
       render();
       if (before !== 'switching' && nextPhase === 'switching' && hooks.onEnterSwitching) hooks.onEnterSwitching();
-      if (before === 'switching' && nextPhase !== 'switching' && hooks.onLeaveSwitching) hooks.onLeaveSwitching();
+      if (before === 'switching' && nextPhase !== 'switching') returnFocusIfDone(hadFocus);
     }
     // 本文と改訂番号を共有の入れ物へ。通知で、ほかの欄（作り直す前の欄を含む）も合わせる。
     // 入力の結果（欄に入ったあとの全文）が上限（送信側と同じ数え方で 4,000 文字）に収まるかは、store.admit の 1 つの判定で決める。
     // 収まらない 1 回の入力は、預からず、知らせる（欄の文はそのまま残す）。変換中は触らず、確定のあとに判定する。
     let caret = 0;
-    let deferred = []; // 変換中に端末から届いた入力（確定のあとに欄へ入れる。容量の待機列ではない）。
     function reconcileTyping() {
       if (!draft.admit(textarea.value)) {
         textarea.value = draft.text; // 取り消しの履歴を壊さないよう、通常は beforeinput で止める。ここは、止められなかった入力（確定・ドロップなど）の戻し。
@@ -422,23 +450,26 @@
       const to = Math.min(Math.max(Number.isFinite(textarea.selectionEnd) ? textarea.selectionEnd : from, from), length);
       return value.slice(0, from) + inserted + value.slice(to);
     }
-    textarea.addEventListener('input', event => { if (event?.isComposing || composing) return; reconcileTyping(); });
+    textarea.addEventListener('input', event => { if (event?.isComposing || composingNow()) return; reconcileTyping(); });
     // 打鍵が上限を超えるときは、入る前に止める（入ってから戻すと、ブラウザーの取り消しの履歴が壊れる）。
     textarea.addEventListener('beforeinput', event => {
-      if (!event || event.isComposing || composing) return;
+      if (!event || event.isComposing || composingNow()) return;
       const inserted = event.inputType === 'insertText' && typeof event.data === 'string' ? event.data : event.inputType === 'insertLineBreak' ? '\n' : null;
       if (inserted === null) return;
       if (!draft.admit(replacedValue(inserted))) event.preventDefault();
     });
-    textarea.addEventListener('compositionstart', () => { composing = true; });
-    textarea.addEventListener('compositionend', () => {
-      composing = false;
+    textarea.addEventListener('compositionstart', () => { draft.beginComposition(owner); });
+    // 変換の終わり（確定・取り消し・別の場所へのフォーカス移動）。確定分と保留した入力を反映したあと、端末へ戻すかを 1 つの関数で判定する。
+    function finishComposition() {
+      if (!draft.endComposition(owner)) return;
+      const hadFocus = hasFocus();
       reconcileTyping();
-      const waiting = deferred;
-      deferred = [];
-      for (const data of waiting) draft.addInput(data);
+      draft.releaseDeferred();
       render();
-    });
+      returnFocusIfDone(hadFocus);
+    }
+    textarea.addEventListener('compositionend', finishComposition);
+    textarea.addEventListener('blur', finishComposition);
     // 直接貼り付けた文は、全文（改行コードを LF にそろえたもの）を置き換えた結果が収まるときだけ、ブラウザーの既定の動作（取り消し・やり直しが効く）で入れ、input で反映する。
     // 収まらないときだけ既定の動作を止め、1 回の貼り付けをまるごと預からずに知らせる。
     textarea.addEventListener('paste', event => {
@@ -470,11 +501,14 @@
       render();
     });
     /** 端末へ届いて止められた入力を、書く欄へ足す。 */
-    function appendInput(data) { if (composing) deferred.push(data); else draft.addInput(data); }
+    function appendInput(data) { draft.holdInput(data); }
     draft.subscribe(sync);
     /** 欄を破棄するとき（ペインの描き直しで作り直すとき）に呼ぶ。共有の入れ物からの通知を受けなくする。 */
-    function destroy() { draft.unsubscribe(sync); }
-    return { element: band, dock, update, destroy, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' || composing };
+    function destroy() {
+      draft.unsubscribe(sync);
+      if (draft.endComposition(owner)) draft.releaseDeferred(); // 変換中に破棄されたら、変換の状態を残さず、保留した入力を下書きへ反映する。
+    }
+    return { element: band, dock, update, destroy, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' || composingNow() };
   }
 
   return { TEXT, MAX_DRAFT_CHARS, countChars, fitsDraft, createDraftStore, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, normalizeNewlines, createBand };

@@ -106,8 +106,9 @@ function fakeDocument() {
       return event.defaultPrevented;
     }
     fire(name, event) { for (const fn of this.listeners[name] || []) fn(event); }
+    contains(node) { return node === this || this.children.some(child => typeof child !== 'string' && child.contains(node)); }
   }
-  return { createElement: tag => new El(tag) };
+  return { createElement: tag => new El(tag), activeElement: null };
 }
 function makeBand(overrides = {}) {
   const calls = { add: [], now: [], removed: [] };
@@ -153,11 +154,14 @@ test('段階 2/2 が終わったとき、書きかけがあれば欄を残して
 });
 
 test('段階 2/2 に入った・出たときの知らせ（フォーカスの移し方は呼び出し側が決める）', () => {
-  const { band } = makeBand();
   const log = [];
-  const hooks = { onEnterSwitching: () => log.push('enter'), onLeaveSwitching: () => log.push('leave') };
+  const doc = fakeDocument();
+  const store = View.createDraftStore();
+  const band = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => log.push('leave') });
+  const hooks = { onEnterSwitching: () => log.push('enter') };
   band.update(running(), hooks);
   band.update(switching(), hooks);
+  doc.activeElement = band.textarea; // 欄がフォーカスを持っている
   band.update(switching(), hooks);
   band.update(running({ handoffNotice: 'done' }), hooks);
   band.update(running(), hooks);
@@ -617,4 +621,67 @@ test('U19: 「引き継ぎが済んでから、」を 1 つのかたまりにし
   const chunk = band.overflowNote.children.find(child => typeof child !== 'string');
   assert.equal(chunk.textContent, '引き継ぎが済んでから、');
   assert.equal(chunk.className, 'resident-handoff-stage');
+});
+
+// ---- 9 回目の指摘（A35・A36）と同じ根: 「変換中」の状態の持ち主は、共有の入れ物（定義 ID ごと）の 1 か所 ----
+test('A35・A36 と同じ根: 変換の終わり方 × 変換中に起きること × IPC の返事の時機 × 下書きの有無で、入力が一度だけ残り、下書きが消えず、変換中の印が残らず、欄が閉じたら端末へフォーカスが戻る', () => {
+  const endings = ['commit', 'cancel', 'destroyed', 'blur'];
+  const events = ['terminal', 'rebuild', 'complete', 'fail', 'stop', 'otherAgent'];
+  let combinations = 0;
+  for (const ending of endings) for (const event of events) for (const ipc of event === 'terminal' || event === 'rebuild' ? ['before', 'after'] : ['-']) for (const draftText of ['', '下書き']) {
+    combinations += 1;
+    const label = `${ending}/${event}/${ipc}/${draftText ? '下書きあり' : '下書き空'}`;
+    const doc = fakeDocument();
+    const store = View.createDraftStore();
+    const other = View.createDraftStore();
+    let returned = 0;
+    const make = () => View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { returned += 1; } });
+    let band = make();
+    const first = band;
+    band.update(switching());
+    if (draftText) first.textarea.input(draftText);
+    doc.activeElement = first.textarea;
+    first.textarea.fire('compositionstart');
+    first.textarea.value = draftText + 'にほ';
+    first.textarea.input(draftText + 'にほ', { isComposing: true });
+    assert.equal(store.isComposing(), true, label);
+    const arrive = () => store.holdInput('T'); // app.js の IPC の返事は、いまの欄ではなく共有の入れ物へ渡す
+    let destroyedByEvent = false;
+    if (event === 'terminal' && ipc === 'before') arrive();
+    if (event === 'terminal' && ipc === 'after') arrive();
+    if (event === 'rebuild') {
+      if (ipc === 'before') arrive();
+      first.destroy();
+      destroyedByEvent = true;
+      band = make();
+      band.update(switching());
+      if (ipc === 'after') arrive();
+    }
+    if (event === 'complete') band.update(running({ handoffNotice: 'done' }));
+    if (event === 'fail') band.update(running({ handoffNotice: 'failed' }));
+    if (event === 'stop') band.update(null);
+    if (event === 'otherAgent') other.holdInput('他');
+    assert.equal(first.textarea.value, destroyedByEvent ? draftText + 'にほ' : draftText + 'にほ', `${label}: 変換中の欄の値を書き換えない`);
+    // 変換の終わり
+    if (!destroyedByEvent) {
+      if (ending === 'commit') { first.textarea.value = draftText + '日本'; first.textarea.fire('compositionend'); }
+      if (ending === 'cancel') { first.textarea.value = draftText; first.textarea.fire('compositionend'); }
+      if (ending === 'destroyed') first.destroy();
+      if (ending === 'blur') { doc.activeElement = null; first.textarea.fire('blur'); }
+    } else {
+      first.textarea.fire('compositionend'); // 破棄された欄に、遅れて終わりの通知が来ても、何も起きない
+    }
+    // 検査
+    assert.equal(store.isComposing(), false, `${label}: 変換中の印が残らない`);
+    assert.deepEqual(store.deferred, [], `${label}: 保留した入力が残らない`);
+    const wantsInput = event === 'terminal' || (event === 'rebuild' && ipc !== '-');
+    assert.equal(store.text.split('T').length - 1, wantsInput ? 1 : 0, `${label}: 端末からの入力は一度だけ残る（${store.text}）`);
+    assert.equal(store.text.startsWith(draftText), true, `${label}: 下書きが消えない`);
+    if (!destroyedByEvent && ending === 'commit') assert.equal(store.text.includes('日本'), true, `${label}: 確定した文字が残る`);
+    assert.equal(other.text, event === 'otherAgent' ? '他' : '', `${label}: 別のエージェントの入れ物とは混ざらない`);
+    const closes = !destroyedByEvent && ending === 'cancel' && !draftText && ['complete', 'fail', 'stop'].includes(event);
+    assert.equal(returned, closes ? 1 : 0, `${label}: 欄が閉じたときだけ、端末へフォーカスを戻す`);
+    if (closes) assert.equal(first.dock.hidden, true, `${label}: 欄が閉じる`);
+  }
+  assert.equal(combinations, 4 * (2 * 2 * 2 + 4 * 2), '組み合わせの件数');
 });

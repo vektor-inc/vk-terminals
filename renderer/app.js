@@ -4928,6 +4928,7 @@ function ensureResidentHandoffBand(paneEl, t) {
     // 停止の案内の「設定を開く」。既にある設定画面を、引き継ぐタイミングの項目へ合わせて開く。
     onOpenSettings: () => openSettingsModal(null, 'residentHandoffThresholdPercent'),
     onRemove: itemId => VKIpc.invoke('resident-agents:handoff-pending-remove', agentId, itemId),
+    onReturnFocus: () => t.term?.focus(), // 引き継ぎが済み、欄が空になったとき、欄がフォーカスを持っていれば端末へ戻す（判定は欄が持つ）。
   });
   paneEl.insertBefore(band.element, container);
   paneEl.appendChild(band.dock); // 書く欄と送信待ちは、端末の入力欄の位置（ペイン下部）に置く。
@@ -4951,23 +4952,23 @@ function updateResidentHandoffBand(paneEl, t) {
   if (!band) return;
   // 本体が預かっている入力（引き継ぎ・送信の間に端末へ打たれた文字）を、画面の有無によらず、帯があれば欄へ移す。
   if (residentSidebar?.stateForTermId(t.termId)?.hasHeldInput === true) takeResidentHeldInput(paneEl, t.termId);
-  const hadFocus = band.dock.contains(document.activeElement); // 書く欄とその横のボタン（押した直後はボタンにフォーカスがある）
   const terminalFocused = !!paneEl.querySelector('.term-container')?.contains(document.activeElement);
   band.update(residentSidebar?.stateForTermId(t.termId) || null, {
     onEnterSwitching: () => { if (terminalFocused) band.textarea.focus(); },
-    onLeaveSwitching: () => { if (hadFocus && !band.hasDraft()) t.term?.focus(); },
   });
 }
 // 段階 2/2 で端末へ届いて止められた入力は、そのペインの書く欄へ入れる。
 async function takeResidentHeldInput(paneEl, termId) {
-  const band = paneEl?.residentHandoffBand;
   const agentId = residentSidebar?.agentIdForTermId(termId);
-  if (!band || !agentId) return;
+  if (!paneEl?.residentHandoffBand || !agentId) return;
   let chunks = [];
   try { chunks = await VKIpc.invoke('resident-agents:handoff-take-held', agentId); } catch (_) { return; }
-  for (const chunk of Array.isArray(chunks) ? chunks : []) band.appendInput(chunk);
-  // 端末にフォーカスがあるときは、文字が入った欄へ移す（打った文字がどこへ行ったか分かるように）。
-  if (chunks.length && paneEl.querySelector('.term-container')?.contains(document.activeElement)) band.textarea.focus();
+  // 返事が届くまでに欄が作り直されても、入力は定義 ID ごとの共有の入れ物へ渡す（古い欄には渡さない）。変換中なら、入れ物が保留する。
+  const store = residentHandoffDraft(agentId);
+  for (const chunk of Array.isArray(chunks) ? chunks : []) store.holdInput(chunk);
+  // 端末にフォーカスがあるときは、いまの欄へ移す（打った文字がどこへ行ったか分かるように）。
+  const current = residentHandoffBands.get(agentId);
+  if (chunks.length && current && current.element.isConnected && current.element.parentElement?.querySelector('.term-container')?.contains(document.activeElement)) current.textarea.focus();
 }
 VKIpc.on('resident-agents:handoff-input-held', termId => {
   const paneId = findResidentPaneIdByTermId(termId);

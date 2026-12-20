@@ -231,6 +231,50 @@ test('段階 2/2: 書く欄の貼り付け・取り消し・日本語の変換�
   } finally { if (running) await closeApp(running); }
 });
 
+// @title 常駐エージェントの会話の引き継ぎ（変換中に欄が作り直される）
+// @check 段階 2/2 で日本語を変換している間に端末から入力が届き、ペインの追加で欄が作り直されても、その入力が欄（共有の下書き）に一度だけ残る。
+test('段階 2/2: 変換中に欄が作り直されても、端末から預かった入力が残る', async () => {
+  let running;
+  try {
+    running = await start({ HANDOFF_FIRST_DELAY_MS: '40000' });
+    const { win } = running;
+    await enterSwitchingWithTerminalFocus(running);
+    await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);
+    const termId = (await states(win))[0].termId;
+    const cdp = await win.context().newCDPSession(win);
+    await cdp.send('Input.imeSetComposition', { text: 'にほん', selectionStart: 3, selectionEnd: 3 });
+    await expect(draftBox(win)).toHaveValue('にほん');
+    await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'T'), termId);
+    await win.evaluate(() => addPane()); // 描き直しで、欄が作り直される
+    await expect(win.locator('.pane')).toHaveCount(2);
+    await expect.poll(async () => (await draftBox(win).inputValue()).split('T').length - 1, { timeout: 10000 }).toBe(1);
+    await win.waitForTimeout(1000);
+    expect((await draftBox(win).inputValue()).split('T').length - 1).toBe(1);
+  } finally { if (running) await closeApp(running); }
+});
+
+// @title 常駐エージェントの会話の引き継ぎ（変換中に完了して取り消す）
+// @check 空の欄で日本語を変換している間に引き継ぎが完了し、変換を取り消したあと、欄が閉じて端末へフォーカスが戻り、打った文字が新しい会話へ届く。
+test('段階 2/2: 空の欄で変換中に完了し、取り消すと、端末へフォーカスが戻って打った文字が届く', async () => {
+  let running;
+  try {
+    running = await start({ HANDOFF_FIRST_DELAY_MS: '15000' });
+    const { win, tmpHome } = running;
+    await enterSwitchingWithTerminalFocus(running);
+    await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);
+    const cdp = await win.context().newCDPSession(win);
+    await cdp.send('Input.imeSetComposition', { text: 'にほん', selectionStart: 3, selectionEnd: 3 });
+    await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 60000 }).toBe('done');
+    await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 }); // 変換を取り消す
+    await expect(win.locator('.resident-handoff-dock')).toBeHidden();
+    await expect.poll(() => focusInTerminal(win), { timeout: 5000 }).toBe(true);
+    await win.keyboard.type('z');
+    await win.keyboard.press('Enter');
+    const newId = launches(tmpHome)[1].id;
+    await expect.poll(() => submitted(tmpHome).filter(item => item.text === 'z').map(item => item.id), { timeout: 30000 }).toEqual([newId]);
+  } finally { if (running) await closeApp(running); }
+});
+
 // @title 常駐エージェントの会話の引き継ぎ（書きかけが残る）
 // @check 段階 2/2 の間に欄へ書いて預けなかった文は、済んだあとも欄に残り、自動では送られず、ボタンが「送る」になる。
 test('段階 2/2 の書きかけは、済んだあとも欄に残り、自動では送られない', async () => {

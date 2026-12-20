@@ -5242,6 +5242,15 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   border: 0;
 }
 
+/* 完全表示は最大 160px。長い名前でも操作ボタンの領域を侵食させない。 */
+.pane-watch-badge {
+  max-width: 160px;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+}
+.pane-watch-full { overflow: hidden; text-overflow: ellipsis; }
+
 .pane-watch-card {
   margin: 0 8px;
   width: fit-content;
@@ -5258,11 +5267,17 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   container: pane-header / inline-size;
 }
 
-@container pane-header (max-width: 385px) {
+/* 番号80 + 状態59 + 操作173 + 余白40 + 見守り160 + 間隔8 ≒ 520px。
+ * 完全表示は余裕を含め540px超、短縮52pxでも約412px必要なので420px以下で番号を隠す。 */
+@container pane-header (max-width: 540px) {
   .pane-watch-full {
     display: none;
   }
   .pane-watch-compact {
     display: inline;
   }
+}
+
+@container pane-header (max-width: 420px) {
+  .pane-id-badge { display: none; }
 }

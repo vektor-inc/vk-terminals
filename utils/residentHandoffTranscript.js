@@ -104,22 +104,23 @@ function locateCodexRollout(sessionsDir, conversationId) {
   if (!isValidConversationId(conversationId)) return MISSING;
   const origin = trusted.trustedDirectoryState(sessionsDir, []);
   if (origin.state !== 'trusted') return originResult(origin.state);
-  const base = origin.path;
   const suffix = `-${conversationId}.jsonl`;
   let failed = false;
-  const names = (dir, test) => {
-    const listing = listDirectory(dir);
+  // 年・月・日・日の中のどのフォルダも、信頼できると確かめてから一覧を取る。調べられなかったもの（unreadable）は、探しきれなかったことにする（信頼できない・無いものは対象にしない）。
+  const list = (segments, test) => {
+    const folder = trusted.trustedDirectoryState(sessionsDir, segments);
+    if (folder.state === 'unreadable') failed = true;
+    if (folder.state !== 'trusted') return { directory: null, names: [] };
+    const listing = listDirectory(folder.path);
     if (listing.failed) failed = true;
-    return listing.entries.filter(entry => test(entry)).map(entry => entry.name).sort().reverse();
+    return { directory: folder.path, names: listing.entries.filter(entry => test(entry)).map(entry => entry.name).sort().reverse() };
   };
-  for (const year of names(base, e => e.isDirectory() && /^\d{4}$/.test(e.name))) {
-    for (const month of names(path.join(base, year), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
-      for (const day of names(path.join(base, year, month), e => e.isDirectory() && /^\d{2}$/.test(e.name))) {
-        const folder = trusted.trustedDirectoryState(sessionsDir, [year, month, day]);
-        if (folder.state === 'unreadable') failed = true;
-        if (folder.state !== 'trusted') continue;
-        const found = names(folder.path, e => e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith(suffix))[0];
-        if (found) return FOUND(path.join(folder.path, found));
+  const isFolder = pattern => entry => entry.isDirectory() && pattern.test(entry.name);
+  for (const year of list([], isFolder(/^\d{4}$/)).names) {
+    for (const month of list([year], isFolder(/^\d{2}$/)).names) {
+      for (const day of list([year, month], isFolder(/^\d{2}$/)).names) {
+        const files = list([year, month, day], entry => entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith(suffix));
+        if (files.names[0]) return FOUND(path.join(files.directory, files.names[0]));
       }
     }
   }
@@ -304,6 +305,6 @@ function finalAckSeen(engine, text, mark) {
 
 module.exports = {
   TAIL_BYTES, FIRST_TURN_MAX_BYTES, FIRST_TURN_STEP_BYTES, MAX_SUMMARY_BYTES, BEGIN, END,
-  readTail, readHead, claudeTranscriptFile, codexRolloutFile, locateClaudeTranscript, locateCodexRollout, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, firstTurnFinal, finalAckSeen,
+  openTranscript, readTail, readHead, claudeTranscriptFile, codexRolloutFile, locateClaudeTranscript, locateCodexRollout, assistantTexts, extractSummary, claudeLastTokens, codexLastUsage, firstTurnFinal, finalAckSeen,
   createFirstTurnScan, advanceFirstTurn, bodyEndsWithMark,
 };

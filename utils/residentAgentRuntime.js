@@ -640,7 +640,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       noteUserInput(termId, data) { const entry = this.byTermId(termId); if (entry && steps) steps.noteUserInput(entry, data); },
       isHolding(termId) { const entry = this.byTermId(termId); return !!(entry && steps && steps.isHolding(entry)); },
       noteComposition(termId, composing) { const entry = this.byTermId(termId); if (entry && steps) steps.noteComposition(entry, composing === true); },
-      holdInput(termId, data) { const entry = this.byTermId(termId); return entry && steps ? steps.holdInput(entry, data) : null; },
+      holdInput(termId, data, options) { const entry = this.byTermId(termId); return entry && steps ? steps.holdInput(entry, data, options) : null; },
       reserveSend(termId) { const entry = this.byTermId(termId); return entry && steps ? steps.reserveSend(entry) : null; },
       takeHeld(id) { const entry = entries.get(id); return entry && steps ? steps.takeHeld(entry) : []; }, // 定義が無くなったあとも、終了するまでに預かった文字は取り出せる。
       sendNow(id, text) { const entry = entries.get(id); return entry?.desired && steps ? steps.sendNow(entry, text) : Promise.resolve({ ok: false, reason: 'unavailable' }); },

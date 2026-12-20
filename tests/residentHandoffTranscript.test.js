@@ -260,13 +260,11 @@ test('A3（6 回目）: 記録の探索は、見つかった（found）・記録
     fs.chmodSync(projects, 0o000); restore.push(() => fs.chmodSync(projects, 0o700));
     assert.equal(t.locateClaudeTranscript(dir, other).state, 'unreadable', 'Claude: 作業フォルダの中を調べられないときは、探しきれなかった');
     fs.chmodSync(projects, 0o700);
-    // グループ書き込みのフォルダは、本人だけの主グループと確かめられなければ、信頼せず読まない（実機の設定に頼らず、確かめられない構成にする）。
-    require('../utils/trustedPath').overrideIdentityForTest({ platform: 'linux', accountFiles: { nsswitch: '/nonexistent/a', passwd: '/nonexistent/b', group: '/nonexistent/c' } });
+    // グループ書き込みのフォルダは、グループの所属によらず、信頼せず読まない。
     fs.chmodSync(projects, 0o775);
     assert.notEqual(t.locateClaudeTranscript(dir, ID).state, 'found', 'グループ書き込みのフォルダの記録は読まない');
     assert.equal(t.claudeTranscriptFile(dir, ID), null);
   } finally {
-    require('../utils/trustedPath').overrideIdentityForTest(null);
     for (const undo of restore.reverse()) { try { undo(); } catch (_) { /* 既に戻した */ } }
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -326,4 +324,86 @@ test('A3（7 回目）: 信頼性の検査は、信頼できる・無い・調�
     assert.equal(trusted.trustedDirectory(dir, ['a']), path.join(dir, 'a'));
     assert.equal(trusted.isTrustedDirectory(path.join(dir, 'a')), true);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('A34: Codex の記録の探索は、年・月・日のどのフォルダも、信頼できると確かめてから一覧を取る。信頼できないものは一覧を取らず、調べられなかったものは探しきれなかった（unreadable）として伝える', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-codex-trust-')));
+  const originalReaddir = fs.readdirSync;
+  const originalLstat = fs.lstatSync;
+  try {
+    fs.chmodSync(dir, 0o700);
+    const sessions = path.join(dir, 'sessions');
+    const day = path.join(sessions, '2026', '12', '19');
+    fs.mkdirSync(day, { recursive: true, mode: 0o700 });
+    for (const sub of ['sessions', 'sessions/2026', 'sessions/2026/12', 'sessions/2026/12/19']) fs.chmodSync(path.join(dir, sub), 0o700);
+    fs.writeFileSync(path.join(day, `rollout-2026-12-19T10-00-00-${ID}.jsonl`), '', { mode: 0o600 });
+    const listed = [];
+    fs.readdirSync = (target, ...rest) => { listed.push(String(target)); return originalReaddir(target, ...rest); };
+    assert.equal(t.locateCodexRollout(sessions, ID).state, 'found');
+    // 年・月・日のどれかが信頼できない（グループが書き込める）と、そのフォルダの一覧は取らない。
+    for (const [label, folder] of [['年', path.join(sessions, '2026')], ['月', path.join(sessions, '2026', '12')], ['日', day]]) {
+      fs.chmodSync(folder, 0o775);
+      listed.length = 0;
+      const result = t.locateCodexRollout(sessions, ID);
+      assert.equal(result.state, 'missing', `${label}: 信頼できないフォルダの下は探さない`);
+      assert.equal(listed.includes(folder), false, `${label}: 信頼できないフォルダの一覧を取らない`);
+      fs.chmodSync(folder, 0o700);
+    }
+    // 年・月・日のフォルダを調べられなかったときは、探しきれなかった（unreadable）。
+    for (const [label, folder] of [['年', path.join(sessions, '2026')], ['月', path.join(sessions, '2026', '12')], ['日', day]]) {
+      let failed = 0;
+      fs.lstatSync = (file, ...rest) => { if (failed === 0 && String(file) === folder) { failed += 1; throw Object.assign(new Error('EIO'), { code: 'EIO' }); } return originalLstat(file, ...rest); };
+      listed.length = 0;
+      assert.equal(t.locateCodexRollout(sessions, ID).state, 'unreadable', `${label}: 調べられなかったら unreadable`);
+      assert.equal(listed.includes(folder), false, `${label}: 調べられなかったフォルダの一覧を取らない`);
+      fs.lstatSync = originalLstat;
+      assert.equal(t.locateCodexRollout(sessions, ID).state, 'found', `${label}: 読み直せば見つかる`);
+    }
+  } finally { fs.readdirSync = originalReaddir; fs.lstatSync = originalLstat; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('A27: 引き継ぎを始めてよいかの判定（canStart）は、いまの記録を実際の読み取りと同じ条件で開けることと、アプリの umask が安全なことの両方を満たすときだけ真', () => {
+  const { createHandoffReaders } = require('../utils/residentHandoffReaders');
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-canstart-')));
+  const before = process.umask();
+  try {
+    fs.chmodSync(dir, 0o700);
+    const project = path.join(dir, 'projects', '-tmp-x');
+    const day = path.join(dir, 'sessions', '2026', '12', '19');
+    fs.mkdirSync(project, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(day, { recursive: true, mode: 0o700 });
+    for (const sub of ['projects', 'projects/-tmp-x', 'sessions', 'sessions/2026', 'sessions/2026/12', 'sessions/2026/12/19']) fs.chmodSync(path.join(dir, sub), 0o700);
+    const claudeFile = path.join(project, `${ID}.jsonl`);
+    const codexFile = path.join(day, `rollout-2026-12-19T10-00-00-${ID}.jsonl`);
+    fs.writeFileSync(claudeFile, '', { mode: 0o600 });
+    fs.writeFileSync(codexFile, '', { mode: 0o600 });
+    const readers = createHandoffReaders({ claudeConfigDir: () => dir, codexSessionsDir: () => path.join(dir, 'sessions') });
+    const claude = { engine: 'claude', conversationId: ID };
+    const codexRecord = { engine: 'codex', conversationId: ID };
+    process.umask(0o022);
+    assert.equal(readers.canStart(claude), true);
+    assert.equal(readers.canStart(codexRecord), true);
+    assert.equal(readers.canStart({ engine: 'claude', conversationId: '22222222-2222-4222-8222-222222222222' }), false, '記録が無い');
+    // 記録のフォルダは通っても、記録のファイルが実際の読み取りの条件を満たさなければ、始めない（探索の結果だけでは足りない）。
+    fs.chmodSync(claudeFile, 0o664);
+    assert.equal(readers.canStart(claude), false, '0664 の記録は開けない');
+    fs.chmodSync(claudeFile, 0o600);
+    fs.chmodSync(codexFile, 0o000);
+    assert.equal(readers.canStart(codexRecord), false, '開けない記録');
+    fs.chmodSync(codexFile, 0o600);
+    // 今の記録が開けても、umask がグループやほかの利用者の書き込みを許す値なら、次の日付のフォルダを読めなくなるため始めない。
+    for (const mask of [0o002, 0o000, 0o020]) {
+      process.umask(mask);
+      assert.equal(readers.canStart(claude), false, `umask ${mask.toString(8)}`);
+      assert.equal(readers.canStart(codexRecord), false, `umask ${mask.toString(8)}`);
+    }
+    process.umask(0o027);
+    assert.equal(readers.canStart(claude), true, 'umask 027 は安全');
+    // 一時的に探しきれないとき（unreadable）は偽。次の周期で読めれば真に戻る。
+    process.umask(0o022);
+    const originalLstat = fs.lstatSync;
+    let failed = 0;
+    fs.lstatSync = (file, ...rest) => { if (failed === 0 && String(file) === project) { failed += 1; throw Object.assign(new Error('EIO'), { code: 'EIO' }); } return originalLstat(file, ...rest); };
+    try { assert.equal(readers.canStart(claude), false, '一時的な失敗'); assert.equal(readers.canStart(claude), true, '次に見直せば始められる'); } finally { fs.lstatSync = originalLstat; }
+  } finally { process.umask(before); fs.rmSync(dir, { recursive: true, force: true }); }
 });

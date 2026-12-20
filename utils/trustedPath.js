@@ -3,92 +3,43 @@
 // 前提: 信頼する起点から対象までの各フォルダが、本人の所有で、ほかの利用者が書き込めない実体（リンクではない）であること。
 // 起点を指す別名（シンボリックリンク）の経路も、たどる各フォルダを同じ条件で確かめてから解決する。リンク自体は、本人か root の所有であること（OS 標準の別名は root 所有）。
 // 起点より上の祖先も、所有者が本人か root で、ほかの利用者が書き込めない（スティッキービット付きの共有フォルダは可）こと。
-// ほかの利用者の書き込み権限があるものは受け入れない。グループの書き込み権限は、Linux で、本人だけの主グループと確かめられたときだけ受け入れる（条件は isPrivateGroup の上）。
+// グループまたはほかの利用者の書き込み権限があるものは、OS を問わず受け入れない（グループの所属は環境によって本人だけとは言い切れないため、例外を設けない）。
 // 確かめたら、以後の読み書きは確かめた実体のパスを基準にする。同じ利用者の別プロセスによる差し替え・OS 固有の ACL までは防がない。
 const fs = require('node:fs');
 const path = require('node:path');
 
 const MAX_LINK_DEPTH = 40;
-const DEFAULT_ACCOUNT_FILES = Object.freeze({ nsswitch: '/etc/nsswitch.conf', passwd: '/etc/passwd', group: '/etc/group' });
-const ACCOUNT_CACHE_MS = 10_000;
-let accountCache = null;
 
 /**
- * 実行している利用者の識別。テストで差し替えられるよう、引数で受ける。accountFiles は、利用者・グループの設定ファイルの場所（テスト用に差し替える）。
- * @returns {{platform: string, uid: number|undefined, accountFiles?: object}}
+ * 実行している利用者の識別。テストで差し替えられるよう、引数で受ける。
+ * @returns {{platform: string, uid: number|undefined}}
  */
 let identityOverride = null;
 function currentIdentity() {
   return { platform: process.platform, uid: process.getuid ? process.getuid() : undefined, ...(identityOverride || {}) };
 }
-/** テスト用。識別（platform・uid・accountFiles）の一部を差し替える。null で戻す。判定の結果の保持（cache）も捨てる。 */
-function overrideIdentityForTest(value) { identityOverride = value || null; accountCache = null; }
+/** テスト用。識別（platform・uid）の一部を差し替える。null で戻す。 */
+function overrideIdentityForTest(value) { identityOverride = value || null; }
 
 // 存在しない（ENOENT・ENOTDIR）は「無い」。それ以外の失敗（権限・I/O など）は「確かめられなかった」。
 const isAbsent = error => error?.code === 'ENOENT' || error?.code === 'ENOTDIR';
 
-// ---- グループの書き込み権限を受け入れる条件（Linux のみ）----
-// 次のすべてを確かめられたときだけ受け入れる。1 つでも確かめられない・読めない・書式が想定外なら受け入れない。
-//   1. Linux である
-//   2. /etc/nsswitch.conf の passwd と group（initgroups の行があればそれも）の参照先が files と systemd だけ（動作指定の [ ] があれば受け入れない）
-//   3. そのグループが本人の主グループで、/etc/group に 1 行だけあり、メンバー欄が空か本人だけ
-//   4. /etc/passwd に、同じ主グループのほかの利用者がいない
-function readLines(file) {
-  const text = fs.readFileSync(file, 'utf8');
-  return text.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
-}
-function nssSourcesOk(lines, database, required) {
-  const matches = lines.filter(line => line.split(':')[0].trim() === database);
-  if (matches.length === 0) return !required;
-  if (matches.length > 1) return false;
-  const rest = matches[0].slice(matches[0].indexOf(':') + 1);
-  if (/[[\]]/.test(rest)) return false; // 動作指定（[NOTFOUND=return] など）は想定しない。
-  const sources = rest.split(/\s+/).filter(Boolean);
-  return sources.length > 0 && sources.every(source => source === 'files' || source === 'systemd');
-}
-function evaluatePrivateGroup(uid, gid, files) {
-  try {
-    const nss = readLines(files.nsswitch);
-    if (!nssSourcesOk(nss, 'passwd', true) || !nssSourcesOk(nss, 'group', true) || !nssSourcesOk(nss, 'initgroups', false)) return false;
-    const users = readLines(files.passwd).map(line => {
-      const fields = line.split(':');
-      if (fields.length !== 7 || !/^\d+$/.test(fields[2]) || !/^\d+$/.test(fields[3]) || !fields[0]) throw new Error('unexpected passwd line');
-      return { name: fields[0], uid: Number(fields[2]), gid: Number(fields[3]) };
-    });
-    const self = users.filter(user => user.uid === uid);
-    if (self.length !== 1 || self[0].gid !== gid) return false; // 本人の主グループであること
-    if (users.some(user => user.gid === gid && user.uid !== uid)) return false; // 同じ主グループのほかの利用者がいない
-    const groups = readLines(files.group).map(line => {
-      const fields = line.split(':');
-      if (fields.length !== 4 || !/^\d+$/.test(fields[2]) || !fields[0]) throw new Error('unexpected group line');
-      return { gid: Number(fields[2]), members: fields[3].split(',').map(name => name.trim()).filter(Boolean) };
-    });
-    const entries = groups.filter(group => group.gid === gid);
-    if (entries.length !== 1) return false;
-    return entries[0].members.every(member => member === self[0].name);
-  } catch (_) { return false; }
-}
-/** stat の持ち主・グループが、本人だけの主グループか（グループの書き込み権限を受け入れてよいか）。 */
-function isPrivateGroup(stat, identity) {
-  if (identity.platform !== 'linux' || identity.uid === undefined || stat.uid !== identity.uid || !Number.isInteger(stat.gid)) return false;
-  if (identity.accountFiles) return evaluatePrivateGroup(identity.uid, stat.gid, { ...DEFAULT_ACCOUNT_FILES, ...identity.accountFiles });
-  const now = Date.now();
-  const key = `${identity.uid}:${stat.gid}`;
-  if (accountCache && accountCache.key === key && now - accountCache.at < ACCOUNT_CACHE_MS) return accountCache.value;
-  const value = evaluatePrivateGroup(identity.uid, stat.gid, DEFAULT_ACCOUNT_FILES);
-  accountCache = { key, at: now, value };
-  return value;
+/**
+ * グループまたはほかの利用者が書き込める権限があるか（OS を問わず、どちらも書き込めるものとして扱う）。
+ * @param {fs.Stats} stat
+ */
+function writableByOthers(stat) {
+  return (stat.mode & 0o022) !== 0;
 }
 
 /**
- * ほかの利用者が書き込める権限があるか。ほかの利用者（others）の書き込み権限は常に書き込めるものとして扱う。
- * グループの書き込み権限は、上の条件（Linux・参照先が files と systemd だけ・本人だけの主グループ）をすべて確かめられたときだけ受け入れる。
- * @param {fs.Stats} stat
+ * このアプリが新しく作るフォルダが、グループやほかの利用者に書き込まれない権限になるか（umask が両方の書き込みを塞ぐか）。
+ * 新しい日付のフォルダを会話の CLI が作るとき、書き込める権限になる構成では、新しい会話の記録を読めなくなるため、引き継ぎを始めない判定に使う。
+ * Windows は権限のモデルが異なるため、常に真。
  */
-function writableByOthers(stat, identity = currentIdentity()) {
-  if ((stat.mode & 0o002) !== 0) return true;
-  if ((stat.mode & 0o020) !== 0) return !isPrivateGroup(stat, identity);
-  return false;
+function createsPrivateFolders(identity = currentIdentity()) {
+  if (identity.platform === 'win32' || typeof process.umask !== 'function') return true;
+  return (process.umask() & 0o022) === 0o022;
 }
 
 // ---- フォルダの確認。結果は 'trusted'（信頼できる）・'missing'（無い）・'unreadable'（調べられなかった）・'untrusted'（調べられたが、信頼できない）----
@@ -100,7 +51,7 @@ function lstatState(target) {
 function directoryState(directory, identity = currentIdentity()) {
   const { stat, state } = lstatState(directory);
   if (state) return state;
-  return stat.isDirectory() && !stat.isSymbolicLink() && !writableByOthers(stat, identity) && (identity.uid === undefined || stat.uid === identity.uid) ? 'trusted' : 'untrusted';
+  return stat.isDirectory() && !stat.isSymbolicLink() && !writableByOthers(stat) && (identity.uid === undefined || stat.uid === identity.uid) ? 'trusted' : 'untrusted';
 }
 
 /** 起点より上の祖先が、本人か root の所有で、ほかの利用者が書き込めない（スティッキービット付きは可）フォルダか（結果を 4 つに分ける）。 */
@@ -109,7 +60,7 @@ function ancestorState(directory, identity = currentIdentity()) {
   if (state) return state;
   if (!stat.isDirectory() || stat.isSymbolicLink()) return 'untrusted';
   if (identity.uid !== undefined && stat.uid !== 0 && stat.uid !== identity.uid) return 'untrusted';
-  return !writableByOthers(stat, identity) || (stat.mode & 0o1000) !== 0 ? 'trusted' : 'untrusted';
+  return !writableByOthers(stat) || (stat.mode & 0o1000) !== 0 ? 'trusted' : 'untrusted';
 }
 
 /** directory の親から最上位までの祖先をすべて確かめる（実体のパスを渡す）。信頼できる以外は、最初に見つけた結果を返す。 */
@@ -201,4 +152,4 @@ function trustedFilePath(origin, segments, fileName) {
   return path.join(directory, fileName);
 }
 
-module.exports = { isTrustedDirectory, isTrustedAncestor, hasTrustedAncestors, resolveTrustedPath, writableByOthers, trustedDirectory, trustedDirectoryState, trustedFilePath, isPrivateGroup, overrideIdentityForTest };
+module.exports = { isTrustedDirectory, isTrustedAncestor, hasTrustedAncestors, resolveTrustedPath, writableByOthers, trustedDirectory, trustedDirectoryState, trustedFilePath, createsPrivateFolders, overrideIdentityForTest };

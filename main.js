@@ -3659,7 +3659,7 @@ function disarmTrustAutomationForUserInput(id, data) {
   if (restartTrustResponder) restartTrustResponder.markInputSent();
 }
 
-ipcMain.on('terminal:input', (event, id, data) => {
+ipcMain.on('terminal:input', (event, id, data, kind) => {
   const p = ptys.get(id);
   if (p) {
     // 端末の自動応答・通知では監視を維持し、実際の入力後だけ過去の表示を根拠とする
@@ -3672,7 +3672,7 @@ ipcMain.on('terminal:input', (event, id, data) => {
       if (residentRuntime.handoff.isHolding(id)) {
         // 捨てずに、定義にひも付けて預かり、ペインの下部の欄へ渡す（打った文字・貼り付け・ファイルのドロップが黙って消えないように）。画面が無くても残る。
         // 依頼の貼り付け中の打鍵は、自動で入れた分を除いたあとに旧 CLI へ渡すため、書く欄へは回さない（'forward'）。
-        const destination = residentRuntime.handoff.holdInput(id, data);
+        const destination = residentRuntime.handoff.holdInput(id, data, { paste: kind === 'paste' });
         if (destination === 'dock') {
           try { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:handoff-input-held', id); } catch (error) { console.warn('Resident held input:', error.message); }
         }

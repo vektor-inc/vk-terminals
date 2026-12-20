@@ -83,11 +83,26 @@ function fakeDocument() {
     async click() { for (const fn of this.listeners.click || []) await fn(); }
     input(value, event) { this.value = value; this.selectionStart = this.selectionEnd = value.length; for (const fn of this.listeners.input || []) fn(event); }
     setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
-    /** 直接貼り付け。既定の処理（途中で切る）を止めたかを返す。 */
+    /** ブラウザーの既定の動作で、選択範囲を text で置き換え、input を出す。 */
+    insertByDefault(text, start, end) {
+      this.value = this.value.slice(0, start) + text + this.value.slice(end);
+      this.selectionStart = this.selectionEnd = start + text.length;
+      for (const fn of this.listeners.input || []) fn({ isComposing: false });
+    }
+    /** 直接貼り付け。既定の処理を止めたかを返す（止めなければ、ブラウザーと同じく改行コードを LF にして入れ、input を出す）。 */
     paste(text, start = this.value.length, end = start) {
       this.selectionStart = start; this.selectionEnd = end;
       const event = { clipboardData: { getData: () => text }, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
       for (const fn of this.listeners.paste || []) fn(event);
+      if (!event.defaultPrevented) this.insertByDefault(String(text).replace(/\r\n?/g, '\n'), start, end);
+      return event.defaultPrevented;
+    }
+    /** 打鍵（beforeinput で止められなければ、既定の動作で入れる）。止めたかを返す。 */
+    type(text, start = this.value.length, end = start) {
+      this.selectionStart = start; this.selectionEnd = end;
+      const event = { inputType: 'insertText', data: text, isComposing: false, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      for (const fn of this.listeners.beforeinput || []) fn(event);
+      if (!event.defaultPrevented) this.insertByDefault(text, start, end);
       return event.defaultPrevented;
     }
     fire(name, event) { for (const fn of this.listeners[name] || []) fn(event); }
@@ -413,52 +428,154 @@ test('A22: 実行中の印も共有する（作り直した帯でも二重に押
   assert.equal(store.retrying, false);
 });
 
-test('A21: 欄に入りきらない入力は、下書きと合わせて判定し、途中で切らず待たせて知らせる。欄が空けば順に入れる', async () => {
+const NOTICE = /入力が長すぎるため、一部を預かれませんでした。引き継ぎが済んでから、もう一度入力してください。/;
+
+test('A31・決定 2: 端末からの入力は、足したあとの全文が収まるときだけ入れる。収まらないときは、その 1 回をまるごと預からず知らせ、欄の文はそのまま残す（待たせない）', () => {
   const { band, store } = makeBand();
   band.update(switching());
   store.setText('あ'.repeat(3990));
   band.appendInput('い'.repeat(20)); // 合計 4010: 入りきらない
-  assert.equal(store.text.length, 3990, '一部だけ入れない');
-  assert.equal(store.overflow(), true);
-  assert.equal(store.holds('い'.repeat(20)), true, '全文はどこかに残る');
-  assert.equal(band.waitingNote.hidden, false, '待たせている入力の知らせを出す');
-  assert.equal(band.overflowNote.hidden, true, '預かれなかった知らせは出さない');
-  assert.match(band.waitingNote.textContent, /4,000/);
-  band.appendInput('う'); // 先に待っている入力の後ろに並べる（順序を変えない）
-  assert.equal(store.text.length, 3990);
-  store.setText('');
-  assert.equal(store.text, 'い'.repeat(20) + 'う', '空いたら、順序どおりにすべて入る');
-  assert.equal(store.overflow(), false);
-});
-
-test('A21（6 回目）: 空の欄にも入らない 1 回の入力は預からず、欄の近くで知らせる。そのあとに打った文字は、これまでどおり欄に入る', () => {
-  const { band, store } = makeBand();
-  band.update(switching());
-  assert.equal(store.addInput('x'.repeat(4001)), 'too-long');
-  assert.equal(store.text, '', '一部も欄に入れない');
-  assert.equal(store.overflow(), false, '待たせもしない（あとで欄へ入れる文を作らない）');
-  assert.equal(store.holds('x'), false, '預からない');
-  assert.equal(store.tooLong, true);
-  band.appendInput('x'.repeat(4001));
-  assert.equal(band.overflowNote.hidden, false, '知らせを出す');
-  assert.match(band.overflowNote.textContent, /入力が長すぎるため、一部を預かれませんでした。引き継ぎが済んでから、もう一度入力してください。/);
-  band.appendInput('short');
-  assert.equal(store.text, 'short', 'あとに打った短い文は、これまでどおり欄に入る');
+  assert.equal(store.text, 'あ'.repeat(3990), '欄の文は残り、一部も入れない');
+  assert.equal(band.overflowNote.hidden, false, '預からなかった知らせを出す');
+  assert.match(band.overflowNote.textContent, NOTICE);
+  store.setText(''); // 欄を空けても、預からなかった入力は戻って来ない（待たせていない）
+  assert.equal(store.text, '');
+  band.appendInput('う'); // そのあとの短い入力は、これまでどおり入る
+  assert.equal(store.text, 'う');
   assert.equal(band.overflowNote.hidden, false, '知らせは、引き継ぎが続く間残る');
+  for (const key of ['backlog', 'overflow', 'holds', 'flushBacklog']) assert.equal(key in store, false, `待たせる仕組み（${key}）は持たない`);
+  assert.equal('waitingNote' in band, false, '待たせている知らせは持たない');
   band.update(running());
   assert.equal(store.tooLong, false, '引き継ぎが済んだら下ろす');
   assert.equal(band.overflowNote.hidden, true);
 });
 
-test('A21（6 回目）: 欄を空にすれば入る入力は、これまでどおり待たせる（預かれなかった知らせではなく、欄が空き次第入れる旨）', () => {
+test('A31: 欄が空でも収まらない入力は預からない（知らせの文は 1 種類だけ）', () => {
   const { band, store } = makeBand();
   band.update(switching());
-  store.setText('あ'.repeat(3000));
-  assert.equal(store.addInput('い'.repeat(2000)), 'waiting');
-  assert.equal(store.tooLong, false);
-  assert.equal(store.holds('い'), true);
-  store.setText('');
-  assert.equal(store.text, 'い'.repeat(2000));
+  assert.equal(store.addInput('x'.repeat(4001)), 'too-long');
+  assert.equal(store.text, '');
+  assert.equal(store.tooLong, true);
+  band.appendInput('\x1b[200~' + 'y'.repeat(4001) + '\x1b[201~');
+  assert.match(band.overflowNote.textContent, NOTICE);
+  assert.deepEqual(Object.keys(View.TEXT).filter(key => /TooLong|heldOverflow/.test(key)), ['heldOverflow'], '知らせの文は 1 種類');
+});
+
+test('A26: 貼り付けの文字数は、改行コードを LF にそろえた全文で数える（連続する改行を縮めない）。4,000 文字は入り、4,001 文字は預からない（直接・端末の両方）', () => {
+  const body = n => 'a'.repeat(n - 3) + '\n\n\n'; // 連続する改行を含む n 文字
+  for (const crlf of [false, true]) {
+    const text = n => (crlf ? body(n).replace(/\n/g, '\r\n') : body(n));
+    const direct = makeBand();
+    direct.band.update(switching());
+    assert.equal(direct.band.textarea.paste(text(4000)), false);
+    assert.equal(View.countChars(direct.store.text), 4000, `直接 4,000 文字（改行 ${crlf ? 'CRLF' : 'LF'}）は入る`);
+    assert.equal(direct.store.text.endsWith('\n\n\n'), true, '連続する改行を縮めない');
+    const over = makeBand();
+    over.band.update(switching());
+    assert.equal(over.band.textarea.paste(text(4001)), true);
+    assert.equal(over.store.text, '', `直接 4,001 文字（改行 ${crlf ? 'CRLF' : 'LF'}）は預からない`);
+    assert.equal(over.band.overflowNote.hidden, false);
+    const terminal = makeBand();
+    terminal.band.update(switching());
+    terminal.band.appendInput(`\x1b[200~${text(4000)}\x1b[201~`);
+    assert.equal(View.countChars(terminal.store.text), 4000, `端末 4,000 文字（${crlf ? 'CRLF' : 'LF'}）は入る`);
+    assert.equal(terminal.store.text.endsWith('\n\n\n'), true);
+    const terminalOver = makeBand();
+    terminalOver.band.update(switching());
+    terminalOver.band.appendInput(`\x1b[200~${text(4001)}\x1b[201~`);
+    assert.equal(terminalOver.store.text, '', `端末 4,001 文字（${crlf ? 'CRLF' : 'LF'}）は預からない`);
+    assert.equal(terminalOver.band.overflowNote.hidden, false);
+  }
+  // 端末の貼り付けでは、タブと改行以外の制御文字を除いたあとの全文を数える。
+  assert.equal(View.applyTerminalInput('', '\x1b[200~a\x01\x1b[Ab\tc\r\nd\x1b[201~'), 'a[Ab\tc\nd', '制御列は解釈せず、危険な制御文字だけ除く');
+});
+
+test('A29: 収まる貼り付けはブラウザーの既定の動作に任せ（取り消し・やり直しが効く）、止めるのは預からないときだけ。打鍵の超過は入る前に止める', () => {
+  const { band, store } = makeBand();
+  band.update(switching());
+  band.textarea.input('あ'.repeat(3000));
+  assert.equal(band.textarea.paste('い'.repeat(500), 0, 10), false, '収まる貼り付けは止めない');
+  assert.equal(store.text, 'い'.repeat(500) + 'あ'.repeat(2990), '選択範囲を置き換える');
+  assert.equal(band.textarea.paste('う'.repeat(2000), 0, 0), true, '収まらない貼り付けだけ止める');
+  assert.equal(store.text.length, 3490, '欄の文はそのまま残る');
+  assert.equal(band.overflowNote.hidden, false);
+  // 打鍵: 超えるときは beforeinput で止める（入れてから戻さない）。
+  band.update(switching());
+  store.setText('え'.repeat(4000));
+  band.textarea.value = store.text;
+  assert.equal(band.textarea.type('お'), true, '超える打鍵は、入る前に止める');
+  assert.equal(band.textarea.value, 'え'.repeat(4000), '欄の値を書き換えていない');
+  assert.equal(band.textarea.type('お', 0, 1), false, '選択範囲を置き換えて収まる打鍵は通す');
+  assert.equal(store.text.startsWith('お'), true);
+});
+
+test('A29: 収まる貼り付け・打鍵では、こちらから欄の値を書き込み直さない（ブラウザーの取り消しの履歴を壊さない）', () => {
+  const { band } = makeBand();
+  band.update(switching());
+  let current = '';
+  let writes = 0;
+  Object.defineProperty(band.textarea, 'value', { get: () => current, set: next => { writes += 1; current = next; }, configurable: true });
+  const browserInserts = text => { current += text; band.textarea.selectionStart = band.textarea.selectionEnd = current.length; for (const fn of band.textarea.listeners.input) fn({ isComposing: false }); };
+  browserInserts('前'); // ブラウザーが入れた（取り消しの履歴に載る）
+  const event = { clipboardData: { getData: () => '貼る' }, preventDefault() { throw new Error('止めてはいけない'); } };
+  for (const fn of band.textarea.listeners.paste) fn(event);
+  browserInserts('貼る');
+  band.update(switching());
+  assert.equal(writes, 0, '値を書き込み直していない');
+});
+
+test('A30: 日本語の変換中は、状態の通知や共有の入れ物の更新で、欄の値と選択範囲を書き換えない。端末からの入力は、確定のあとに入る', () => {
+  const { band, store } = makeBand();
+  band.update(switching());
+  band.textarea.input('前');
+  band.textarea.fire('compositionstart');
+  band.textarea.value = '前にほん'; // 変換中の未確定の文字
+  band.textarea.selectionStart = band.textarea.selectionEnd = 4;
+  band.textarea.input('前にほん', { isComposing: true });
+  band.update(switching({ pendingTexts: [{ id: 'a', text: '待ち' }] }));
+  band.update(switching({ heldInputOverflow: true }));
+  store.setText('別の欄が変えた文');
+  assert.equal(band.textarea.value, '前にほん', '変換中の値を書き換えない');
+  assert.equal(band.textarea.selectionStart, 4, '選択範囲も書き換えない');
+  band.appendInput('端末の文字'); // 変換中に届いた
+  assert.equal(band.textarea.value, '前にほん');
+  assert.equal(store.text, '別の欄が変えた文', '変換中は、共有の入れ物にも入れない');
+  band.textarea.value = '前に本';
+  band.textarea.fire('compositionend');
+  assert.equal(band.textarea.value, '前に本端末の文字', '確定のあとに、確定した文のあとへ入れる');
+  assert.equal(store.text, '前に本端末の文字');
+});
+
+test('A30: 変換中に引き継ぎが終わって欄を出す条件が無くなっても、変換中の文字を失わない（確定のあとに欄を片付ける）', () => {
+  const { band, store } = makeBand();
+  band.update(switching());
+  band.textarea.fire('compositionstart');
+  band.textarea.value = 'にほ';
+  band.textarea.input('にほ', { isComposing: true });
+  band.update(running({ handoffNotice: 'done' })); // 完了。欄の書きかけは、まだ共有の入れ物に無い
+  assert.equal(band.dock.hidden, false, '変換中は、欄を畳まない');
+  assert.equal(band.textarea.value, 'にほ');
+  band.update(running({ handoffNotice: 'failed' }));
+  assert.equal(band.dock.hidden, false);
+  assert.equal(band.hasDraft(), true, '変換中は書きかけとして扱う');
+  band.textarea.value = '日本';
+  band.textarea.fire('compositionend');
+  assert.equal(store.text, '日本', '確定した文字は残る');
+  assert.equal(band.dock.hidden, false);
+});
+
+test('A33: 端末への貼り付け（種別つき）は、ブラケット付き貼り付けモードの有無によらず、複数行の文が改行つきで欄に届く。単独の Enter は入れない', () => {
+  const lines = '一行目\r二行目\r三行目'; // xterm が改行を CR にして渡す形
+  const enabled = makeBand();
+  enabled.band.update(switching());
+  enabled.band.appendInput(`\x1b[200~${lines}\x1b[201~`); // モードが有効: 開始印・終了印つき
+  const disabled = makeBand();
+  disabled.band.update(switching());
+  disabled.band.appendInput(`\x1b[200~${lines}\x1b[201~`); // モードが無効でも、本体が印を付けて渡す（steps の holdInput の paste 指定）
+  assert.equal(enabled.store.text, '一行目\n二行目\n三行目');
+  assert.equal(disabled.store.text, enabled.store.text);
+  enabled.band.appendInput('\r');
+  assert.equal(enabled.store.text, '一行目\n二行目\n三行目', '単独の Enter は今の規則のまま入れない');
 });
 
 test('A22（6 回目）: 描き直し（update）で共有の入れ物を書き換えない。作り直した帯の destroy() のあと、古い帯は通知の購読を外れ、遅れて届いた結果は、今の通知の種類と違えば捨てる', async () => {
@@ -480,33 +597,6 @@ test('A22（6 回目）: 描き直し（update）で共有の入れ物を書き�
   assert.equal(old.retryNote.textContent, notesBefore, '破棄した帯は、購読を外れて描き直されない');
 });
 
-test('A26: 書く欄へ直接貼り付けた文は、端末から預かった入力と同じ扱い（全文を拒否・全文を待たせる・全文を入れる）で、ブラウザーに途中で切らせない', () => {
-  const { band, store } = makeBand();
-  band.update(switching());
-  assert.equal(band.textarea.maxLength, undefined, '欄に maxLength を付けない（UTF-16 の単位で数えて途中で切るため）');
-  assert.equal(band.textarea.paste('x'.repeat(4001)), true, '既定の処理を止める');
-  assert.equal(store.text, '', '貼り付けだけで上限を超えるなら、一部も入れない');
-  assert.equal(band.overflowNote.hidden, false, '預かれなかった知らせを出す');
-  assert.equal(band.waitingNote.hidden, true);
-  assert.equal(store.overflow(), false, '待たせもしない');
-  // 選択範囲を置き換えたあとに収まれば、その位置へ普通に貼り付ける。
-  band.textarea.input('あ'.repeat(3000));
-  assert.equal(store.text.length, 3000);
-  band.textarea.paste('い'.repeat(2000), 0, 3000); // 全部を置き換える
-  assert.equal(store.text, 'い'.repeat(2000), '選択範囲を置き換えて収まる');
-  assert.equal(band.waitingNote.hidden, true);
-  band.textarea.paste('う', 1, 2);
-  assert.equal(store.text, 'い' + 'う' + 'い'.repeat(1998), '選択範囲の位置へ入る');
-  // 欄を空ければ入る長さなら、全文を待たせて知らせる。
-  band.textarea.paste('え'.repeat(3000), 0, 0);
-  assert.equal(store.text.length, 2000, '欄は変えない');
-  assert.equal(store.overflow(), true, '全文を待たせる');
-  assert.equal(band.waitingNote.hidden, false, '止めていた入力が長い旨の知らせ');
-  assert.equal(band.overflowNote.hidden, false, '預かれなかった知らせ（先の貼り付け）も、別の行で残る');
-  store.setText('');
-  assert.equal(store.text, 'え'.repeat(3000), '欄が空けば、全文が入る');
-});
-
 test('A26: 文字数は送信側と同じ数え方（コードポイント）。絵文字 2,001 個は、画面でも長すぎる。2,000 個は入る', () => {
   const { band, store } = makeBand();
   band.update(switching());
@@ -519,44 +609,6 @@ test('A26: 文字数は送信側と同じ数え方（コードポイント）。
   const { normalizeDeliveryText } = require('../utils/paneSend');
   assert.equal(normalizeDeliveryText(store.text).ok, true);
   assert.equal(normalizeDeliveryText(emoji.repeat(4001)).ok, false);
-});
-
-test('A26: 打鍵・日本語の確定で上限を超えたときは、欄を直前の文へ戻して知らせる（黙って消さない）。変換中は触らない', () => {
-  const { band, store } = makeBand();
-  band.update(switching());
-  band.textarea.input('あ'.repeat(4000));
-  assert.equal(store.text.length, 4000);
-  band.textarea.input('あ'.repeat(4000) + 'い'); // 打鍵で上限を超える
-  assert.equal(store.text, 'あ'.repeat(4000), '超えた入力は入れない');
-  assert.equal(band.textarea.value, 'あ'.repeat(4000), '欄の表示も戻す');
-  assert.equal(band.overflowNote.hidden, false, '知らせを出す');
-  band.update(switching());
-  band.textarea.fire('compositionstart');
-  band.textarea.input('あ'.repeat(4000) + 'に', { isComposing: true });
-  assert.equal(band.textarea.value, 'あ'.repeat(4000) + 'に', '変換中は触らない');
-  band.textarea.fire('compositionend');
-  assert.equal(band.textarea.value, 'あ'.repeat(4000), '確定のあとに上限を超えていたら戻す');
-  assert.equal(band.overflowNote.hidden, false);
-});
-
-test('U18: 預かれなかった知らせと、待たせている知らせは別の行。両方必要なら 2 行並べ、それぞれ自分の条件で出し入れする', () => {
-  const { band, store } = makeBand();
-  band.update(switching());
-  store.setText('あ'.repeat(1000));
-  band.appendInput('い'.repeat(3500)); // 待たせる
-  assert.equal(band.waitingNote.hidden, false);
-  assert.equal(band.overflowNote.hidden, true);
-  band.appendInput('x'.repeat(5000)); // 預からない
-  assert.equal(band.overflowNote.hidden, false, '預かれなかった知らせが出る');
-  assert.equal(band.waitingNote.hidden, false, '待たせている知らせは消えない');
-  assert.match(band.overflowNote.textContent, /預かれませんでした/);
-  assert.match(band.waitingNote.textContent, /続きを入れます/);
-  assert.deepEqual(band.dock.children.filter(child => child === band.overflowNote || child === band.waitingNote), [band.overflowNote, band.waitingNote], '上が預かれなかった知らせ');
-  store.setText(''); // 待たせていた入力が入る
-  assert.equal(band.waitingNote.hidden, true, '待たせている知らせだけが下りる');
-  assert.equal(band.overflowNote.hidden, false, '預かれなかった知らせは、引き継ぎが続く間残る');
-  band.update(running());
-  assert.equal(band.overflowNote.hidden, true);
 });
 
 test('U19: 「引き継ぎが済んでから、」を 1 つのかたまりにして、語の途中で改行されないようにする', () => {

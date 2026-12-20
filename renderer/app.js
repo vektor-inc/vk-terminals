@@ -2215,8 +2215,10 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
   });
 
   // 共通の入力送信ヘルパー（waiting バッジのクリアを含む）
-  function sendTerminalInput(data) {
-    VKIpc.send('terminal:input', termId, data);
+  // kind: 'paste' は、端末への貼り付けイベント（xterm が onData へ 1 回で渡す）から来た入力。引き継ぎ（#731）の入力の預かりだけが使い、PTY へ渡す内容は変えない。
+  function sendTerminalInput(data, kind) {
+    if (kind === 'paste') VKIpc.send('terminal:input', termId, data, 'paste');
+    else VKIpc.send('terminal:input', termId, data);
     markPaneInput(paneId);
   }
 
@@ -2255,9 +2257,16 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     if (terminals[paneId]?.resident && terminals[paneId].termId) VKIpc.send('terminal:composition', terminals[paneId].termId, false);
   }, true);
 
+  // 貼り付けイベントの出所の識別（#731）。xterm は貼り付けを同じイベントの処理の中で onData へ渡すため、その間だけ印を立てる。
+  let pasteEventActive = false;
+  element.addEventListener('paste', () => {
+    pasteEventActive = true;
+    setTimeout(() => { pasteEventActive = false; }, 0);
+  }, true);
+
   // Input: terminal -> pty
   term.onData((data) => {
-    sendTerminalInput(data);
+    sendTerminalInput(data, pasteEventActive ? 'paste' : undefined);
   });
 
   const shortCwd = formatCwd(initialCwd);

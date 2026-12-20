@@ -162,6 +162,75 @@ test('段階 2/2: 端末の入力が欄に入り、預けた文が新しい会�
   } finally { if (running) await closeApp(running); }
 });
 
+// 本物の画面の編集（貼り付け・取り消し・やり直し・日本語の変換・端末への貼り付け）で、段階 2/2 の書く欄が仕様どおり動く。
+// 貼り付け・取り消し・やり直しは、実際の編集コマンド（webContents.paste / undo / redo）で行う。変換は CDP の Input.imeSetComposition で作る。
+const clipboardWrite = (app, text) => app.evaluate(({ clipboard }, value) => clipboard.writeText(value), text);
+const editCommand = (app, name) => app.evaluate(({ BrowserWindow }, command) => { const target = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]; target.webContents[command](); }, name);
+const draftBox = win => win.locator('.resident-handoff-draft');
+const clearDraft = async win => { await draftBox(win).focus(); await win.keyboard.press('ControlOrMeta+a'); await win.keyboard.press('Delete'); await expect(draftBox(win)).toHaveValue(''); };
+const NOT_STORED = '入力が長すぎるため、一部を預かれませんでした。引き継ぎが済んでから、もう一度入力してください。';
+
+// @title 常駐エージェントの会話の引き継ぎ（書く欄の編集）
+// @check 段階 2/2 の欄で、収まる貼り付けは取り消し・やり直しができ、長い貼り付けは預からず欄の文が残り、端末への複数行の貼り付けは改行つきで欄に届き、日本語の変換中は状態が更新されても未確定の文字が残る。
+test('段階 2/2: 書く欄の貼り付け・取り消し・日本語の変換・端末への複数行の貼り付け', async () => {
+  let running;
+  try {
+    running = await start({ HANDOFF_FIRST_DELAY_MS: '40000' });
+    const { app, win } = running;
+    await enterSwitchingWithTerminalFocus(running);
+    await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);
+    const draft = draftBox(win);
+    // 収まる貼り付けは、ブラウザーの既定の動作で入り、取り消しとやり直しが効く（選択範囲を置き換えた貼り付けも、直前の文へ戻る）。
+    await win.keyboard.type('ab');
+    await clipboardWrite(app, 'PASTED');
+    await editCommand(app, 'paste');
+    await expect(draft).toHaveValue('abPASTED');
+    await editCommand(app, 'undo');
+    await expect(draft).toHaveValue('ab');
+    await editCommand(app, 'redo');
+    await expect(draft).toHaveValue('abPASTED');
+    await win.keyboard.press('ControlOrMeta+a');
+    await clipboardWrite(app, 'XY');
+    await editCommand(app, 'paste');
+    await expect(draft).toHaveValue('XY');
+    await editCommand(app, 'undo');
+    await expect(draft).toHaveValue('abPASTED');
+    // 4,000 文字を超える貼り付けは、1 回をまるごと預からず知らせ、欄の文はそのまま残る。
+    await clipboardWrite(app, 'x'.repeat(4001));
+    await editCommand(app, 'paste');
+    await expect(win.locator('.resident-handoff-overflow-note')).toHaveText(NOT_STORED);
+    await expect(draft).toHaveValue('abPASTED');
+    await expect(win.locator('.resident-handoff-waiting-note')).toHaveCount(0);
+    // 連続する改行を含む 4,000 文字（改行を縮めない）は入る。
+    await clearDraft(win);
+    await clipboardWrite(app, 'a'.repeat(3997) + '\n\n\n');
+    await editCommand(app, 'paste');
+    await expect.poll(async () => (await draft.inputValue()).length).toBe(4000);
+    await clearDraft(win);
+    // 端末への貼り付け: ブラケット付き貼り付けモードの有効・無効の両方で、複数行の文が改行つきで欄に届く。
+    for (const sequence of ['\x1b[?2004h', '\x1b[?2004l']) {
+      await win.evaluate(code => Object.values(terminals).find(t => t.resident).term.write(code), sequence);
+      await win.locator('.pane .xterm').click();
+      await clipboardWrite(app, '一行目\n二行目\n三行目');
+      await editCommand(app, 'paste');
+      await expect(draft).toHaveValue('一行目\n二行目\n三行目');
+      await clearDraft(win);
+    }
+    // 日本語の変換中に、端末からの入力と状態の更新が届いても、未確定の文字を書き換えない。確定のあとに端末からの入力が入る。
+    const termId = (await states(win))[0].termId;
+    const cdp = await win.context().newCDPSession(win);
+    await draft.focus();
+    await cdp.send('Input.imeSetComposition', { text: 'にほん', selectionStart: 3, selectionEnd: 3 });
+    await expect(draft).toHaveValue('にほん');
+    await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'T'), termId);
+    await ipc(win, 'states');
+    await win.waitForTimeout(500);
+    await expect(draft).toHaveValue('にほん');
+    await cdp.send('Input.insertText', { text: '日本' });
+    await expect(draft).toHaveValue('日本T');
+  } finally { if (running) await closeApp(running); }
+});
+
 // @title 常駐エージェントの会話の引き継ぎ（書きかけが残る）
 // @check 段階 2/2 の間に欄へ書いて預けなかった文は、済んだあとも欄に残り、自動では送られず、ボタンが「送る」になる。
 test('段階 2/2 の書きかけは、済んだあとも欄に残り、自動では送られない', async () => {

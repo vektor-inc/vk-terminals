@@ -711,6 +711,26 @@ test('入力: 止めた入力は定義にひも付けて預かり、画面が無
   assert.deepEqual(f.runtime.handoff.takeHeld('one'), []);
 });
 
+test('A33: 端末への貼り付けとして届いた入力は、ブラケット付きモードの有無によらず同じ印で預かる。打鍵・旧 CLI へ渡す列・印のついた貼り付けは変えない', async () => {
+  const f = await switching();
+  f.runtime.handoff.holdInput('1', '一\r二\r三', { paste: true }); // モードが無効で、印が付かない貼り付け
+  f.runtime.handoff.holdInput('1', '\x1b[200~一\r二\r三\x1b[201~', { paste: true }); // モードが有効（印つき）
+  f.runtime.handoff.holdInput('1', '\r'); // 単独の Enter（貼り付けではない）
+  f.runtime.handoff.holdInput('1', 'あ', {});
+  assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['\x1b[200~一\r二\r三\x1b[201~', '\x1b[200~一\r二\r三\x1b[201~', '\r', 'あ']);
+  const g = await started();
+  const gate = deferred();
+  g.state.requestGate = gate.promise;
+  g.state.requestSent = 'not-sent';
+  const running = tick(g.runtime);
+  await new Promise(resolve => setImmediate(resolve));
+  g.runtime.handoff.noteUserInput('1', 'a');
+  assert.equal(g.runtime.handoff.holdInput('1', 'x\ry', { paste: true }), 'forward');
+  gate.release();
+  await running;
+  assert.deepEqual(g.calls.forwarded, [['x\ry']], '旧 CLI へ渡す内容は変えない');
+});
+
 test('配達: 受理を確認できた文だけを消し、送れていない文は残し、確認できない文は自動で再送しない', async () => {
   const f = await started();
   f.state.percent = 10;
@@ -1595,9 +1615,9 @@ test('A25（6 回目）: 送信待ちの一覧を読めなかった間は「読�
 
 // ---- 7 回目の指摘（A27）----
 test('A27: いまの会話の記録を信頼できる場所で読めない間は、要点の依頼を始めない。元の会話はそのまま使え、失敗の案内も出さない。読めれば始める', async () => {
-  for (const located of ['missing', 'unreadable', 'throw']) {
+  for (const located of ['no', 'throw']) {
     let state = located;
-    const f = await started({ deps: { transcriptState: async () => { if (state === 'throw') throw new Error('boom'); return state; } } });
+    const f = await started({ deps: { canStart: async () => { if (state === 'throw') throw new Error('boom'); return state === 'ok'; } } });
     for (let i = 0; i < 3; i += 1) { f.state.time += 20_000; await tick(f.runtime); }
     assert.equal(f.calls.requests.length, 0, `${located}: 要点の依頼を始めない`);
     assert.equal(f.calls.stops.length, 0, `${located}: 元の CLI を止めない`);
@@ -1605,9 +1625,9 @@ test('A27: いまの会話の記録を信頼できる場所で読めない間は
     assert.equal(f.view().handoffNotice ?? null, null, `${located}: 失敗の案内を出さない`);
     assert.equal(f.view().conversationId, ORIGINAL, '元の会話のまま');
     assert.equal(f.runtime.handoff.isHolding('1'), false, '入力の固定が入らない');
-    state = 'found';
+    state = 'ok';
     f.state.time += 20_000;
     await tick(f.runtime);
-    assert.equal(f.calls.requests.length, 1, `${located}: 読めるようになったら始める`);
+    assert.equal(f.calls.requests.length, 1, `${located}: 始めてよくなったら始める`);
   }
 });

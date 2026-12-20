@@ -211,7 +211,7 @@ test('lifecycle: 起動直後の終了を待つと exited で true、時間内�
 test('main.js: Codex の起動だけが起動し直しと入力の抑制を使い、terminal:input が抑制を確認する', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   assert.match(source, /scheduleLaunchCommand\(\{[\s\S]*?waitForEarlyExit: resolvedEngine === 'codex'[\s\S]*?onLaunchWritten:[\s\S]*?\}\);/);
-  assert.match(source, /ipcMain\.on\('terminal:input', \(event, id, data\) => \{[\s\S]*?launchInputQuiet\.shouldDrop\(id, data\)[\s\S]*?p\.write\(data\);/);
+  assert.match(source, /ipcMain\.on\('terminal:input', \(event, id, data(?:, kind)?\) => \{[\s\S]*?launchInputQuiet\.shouldDrop\(id, data\)[\s\S]*?p\.write\(data\);/);
   // 再起動 API で Codex を起動するときも、書き込み直後から抑制する。
   assert.match(source, /ptyProcess\.write\(`\$\{prepared\.command\}\\r`\);\s*if \(request\.engine === 'codex'\) launchInputQuiet\.begin\(request\.termId\);/);
 });
@@ -294,7 +294,7 @@ test('利用者入力の番号は、利用者の入力だけで進み、端末�
 
 test('main.js: terminal:input と API の入力で利用者入力の番号を進め、起動し直しの照合に渡す', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  assert.match(source, /ipcMain\.on\('terminal:input', \(event, id, data\) => \{[\s\S]*?userInputRevisions\.note\(id, data\);[\s\S]*?p\.write\(data\);/);
+  assert.match(source, /ipcMain\.on\('terminal:input', \(event, id, data(?:, kind)?\) => \{[\s\S]*?userInputRevisions\.note\(id, data\);[\s\S]*?p\.write\(data\);/);
   assert.match(source, /const result = conditionalTerminalInput\.writeEnter\([\s\S]*?userInputRevisions\.note\(termId, '\\r'\);/);
   assert.match(source, /userInputRevisions\.note\(termId, input\);\s*const trailingNewline = input\.match/);
   assert.match(source, /scheduleLaunchCommand\(\{[\s\S]*?getUserInputRevision: \(\) => userInputRevisions\.get\(id\),[\s\S]*?\}\);/);

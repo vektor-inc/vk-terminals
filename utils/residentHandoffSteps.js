@@ -46,7 +46,7 @@ function addDiscardedToken(record, token) {
 /**
  * @param {object} context
  * @param {object} context.deps 本体（main）が注入する外部との境界
- *   measure・transcriptState（任意。いまの会話の記録を読めるか）・requestSummary・readSummary・saveSummary・removeSummaries・completionSeen・deliverText・pending・humanInput・threshold
+ *   measure・canStart（任意。引き継ぎを始めてよいか）・requestSummary・readSummary・saveSummary・removeSummaries・completionSeen・deliverText・pending・humanInput・threshold
  * @param {() => number} context.now
  * @param {(termId: string) => Promise<object|null>} context.screen
  * @param {(termId: string, snapshot: object) => boolean} context.isScreenCurrent
@@ -297,13 +297,12 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       publishSafe(entry);
     }
     if (!reached) return false;
-    // いまの会話の記録を、信頼できる場所で読めることを確かめる。読めない構成（例: 記録の置き場の権限が信頼の条件に合わない）では、
-    // 新しい会話の応答も読めず、毎回失敗するため、要点の依頼を始める前（元の CLI を止めるよりずっと前）に、引き継ぎを始めない。元の会話は、そのまま使える。
-    if (deps.transcriptState) {
-      let located = 'unreadable';
-      try { located = await deps.transcriptState({ ...record }); } catch (error) { console.warn('Resident handoff transcript:', error.message); }
+    // 始めてよいかの判定（元の CLI を止める前・要点を依頼する前に、1 か所で行う）。始められない構成・一時的に読めない間は、何も出さず、元の会話をそのまま続ける（次の周期で見直す）。
+    if (deps.canStart) {
+      let allowed = false;
+      try { allowed = (await deps.canStart({ ...record })) === true; } catch (error) { console.warn('Resident handoff start check:', error.message); }
       if (!current(entry, revision) || record.conversationId !== conversationId) return false;
-      if (located !== 'found') return false;
+      if (!allowed) return false;
     }
     const snapshot = await screen(record.termId);
     // 最後の await のあとで、予約・取りやめた候補・確認待ちを確かめ直す（待つ間に、スマートフォンの送信などが予約を取りうる）。確かめてから予約を取るまで、await しない。
@@ -777,9 +776,11 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * 依頼の貼り付け中の打鍵は、書く欄へは回さず、旧 CLI へ渡す順に控える（forwardTypedInput）。
      * @returns {'dock'|'forward'|'overflow'|null} 書く欄へ預けたか・旧 CLI へ渡す列に控えたか・上限を超えて預かれなかったか（知らせを出す）
      */
-    holdInput(entry, data) {
+    holdInput(entry, data, options = {}) {
       if (typeof data !== 'string' || !data) return null;
       const target = entry.requestingSummary === true ? 'forwardInput' : 'heldInput';
+      // 端末への貼り付け（画面が貼り付けイベントの出所で識別したもの）は、ブラケット付き貼り付けモードの有無によらず、書く欄へ回す預かりの形だけ、同じ印で囲む（旧 CLI へ渡す列と、ふだんの端末への送信内容は変えない）。
+      if (target === 'heldInput' && options.paste === true && !data.startsWith('\x1b[200~')) return storeInput(entry, target, `\x1b[200~${data}\x1b[201~`);
       // 画面から本体へは、1 回の貼り付け（xterm の onData 1 回）が 1 通の入力（terminal:input）で届く。その 1 通を 1 回の入力として扱う。
       return storeInput(entry, target, data);
     },

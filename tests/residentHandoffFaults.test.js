@@ -9,7 +9,7 @@
 // 判定に使う関数（targetReason・screenVerdict・会話の記録の読み取りなど）は本物を使い、差し替えた部品は、本物が返しうる値（null・読み途中・状態不明・例外）を返す。
 // 保存と読み戻しは、実物の保存時の検証（validateRecord。sanitizeHandoff を含む）と、送信待ちの実物の保存（createHandoffFiles）を通す。実物が捨てる項目は、再起動後に残らない。
 // 再起動は、CLI とペインが残る場合と、どちらも残らない場合（lose）の両方を回す。入力が消えることを許すのは、まだ「済んだら送る」を押していない文が、アプリの終了の時点で
-// 欄・待たせている分・本体が預かっている分・旧 CLI へ渡す列のどれかに実際に残っていたときだけ（lostAtExit。そこへ入る前に消えたものは、許さない）。
+// 欄・本体が預かっている分・旧 CLI へ渡す列のどれかに実際に残っていたときだけ（lostAtExit。そこへ入る前に消えたものは、許さない）。
 // 不変条件:
 //   I1 確定前の候補・終了中の旧 CLI・戻している途中の CLI へ、人の文字・スマホの文・預かった文が届かない（入力を通す判定と、相手の状態が一致する）
 //   I2 打った文字・送った文・預けた文が消えない / I8 画面の欄へ反映された全文か、知らせのどちらかが必ずある
@@ -78,7 +78,7 @@ function createUniverse(flow, caseDir) {
   const pendingFiles = createHandoffFiles(U.dataDir); // 実物の送信待ちの保存（触れたら、件の終わりに片付ける）
   U.pendingFiles = new Proxy(pendingFiles, { get: (target, key) => { U.pendingTouched = true; return target[key]; } });
   U.def = agentDef('実装', flow.engine || 'claude');
-  trusted.overrideIdentityForTest(flow.groupWritable ? { platform: 'linux', accountFiles: accountFilesFor(flow.groupWritable, ROOT) } : null);
+  if (flow.umask !== undefined) { U.previousUmask = process.umask(flow.umask); }
   U.written = []; // この件で CLI が書いた会話の記録（件の終わりに消す。置き場のフォルダは、流れごとに 1 回だけ作って使い回す）
   U.ensureTranscriptDir = () => {
     if (flowDirectories.has(caseDir)) return;
@@ -245,16 +245,20 @@ function buildRuntime(U) {
     removeSummaries: () => {},
     forwardInput: ({ chunks }) => extSync(U, 'forward', () => { for (const chunk of chunks) write(U, chunk, '預かった打鍵の転送'); return true; }, mode => { if (mode === 'throw') throw new Error('forward failed'); return false; }, false),
     // いまの会話の記録を読めるか（引き継ぎを始める前の確認）。元の会話の記録は、CLI が書いた形で、最初に置く。
-    transcriptState: async record => extAsync(U, 'transcriptState', async () => {
+    canStart: async record => extAsync(U, 'transcriptState', async () => {
       const file = transcriptPath(U, record.conversationId);
       if (!fs.existsSync(file) && !U.writtenOriginal) {
         U.writtenOriginal = true;
-        U.ensureTranscriptDir();
-        if (U.def.engine === 'codex') fs.mkdirSync(path.dirname(file), { recursive: true });
-        U.written.push(file);
-        fs.writeFileSync(file, '', { mode: 0o600 });
+        // 今の記録のフォルダは、umask の設定に関わらず 0755 で置く（記録そのものは開けるが、アプリの umask だけが理由で始めない、を確かめるため）。
+        if (U.flow.umask !== undefined) process.umask(0o022);
+        try {
+          U.ensureTranscriptDir();
+          if (U.def.engine === 'codex') fs.mkdirSync(path.dirname(file), { recursive: true });
+          U.written.push(file);
+          fs.writeFileSync(file, '', { mode: 0o600 });
+        } finally { if (U.flow.umask !== undefined) process.umask(U.flow.umask); }
       }
-      return readers.transcriptState(record);
+      return readers.canStart(record);
     }, async () => { throw new Error('transcript state failed'); }),
     completionSeen: async ({ record, requestId }) => extAsync(U, 'transcript', async () => {
       materializeTranscripts(U);
@@ -457,7 +461,7 @@ const FLOWS = {
   confirm: { steps: async U => { for (let i = 0; i < 5; i += 1) await tick(U); }, expect: 'confirmed' },
   confirmTyping: { typeAtBoundaries: true, steps: async U => { for (let i = 0; i < 5; i += 1) await tick(U); } },
   humanPhone: { steps: async U => { await tick(U); await tick(U); type(U, 'h1'); phoneSend(U); await tick(U); type(U, 'h2'); phoneSend(U); await tick(U); await tick(U); } },
-  // 入りきらない入力: 本体の上限（64 KiB）を超える入力・欄に入る入力・欄を空ければ入る入力（待たせる）・空の欄にも入らない入力（預からない）。
+  // 入りきらない入力: 本体の上限（64 KiB）を超える入力・欄に入る入力・足すと収まらない入力（預からない）。
   longInput: { steps: async U => {
     await tick(U); await tick(U); await tick(U);
     type(U, 'x'.repeat(4001)); type(U, 'あ'.repeat(22_000)); type(U, 'a'.repeat(3000)); type(U, 'b'.repeat(2000)); type(U, 'あ'.repeat(21_000)); type(U, 'short');
@@ -483,11 +487,12 @@ const FLOWS = {
   } },
   // Codex は候補の会話 ID が起動したあとで分かる（完了印が、会話 ID の反映より先に記録へ書かれる）。
   codexDelayed: { engine: 'codex', idDelay: 7000, ackDelay: 3000, expect: 'confirmed', steps: async U => { for (let i = 0; i < 9; i += 1) await tick(U); } },
-  // グループ書き込みの権限のフォルダ（umask 002 の Linux の標準）は信頼しない。新しい会話の応答を読めないため、引き継ぎは元の会話へ戻り、失敗を知らせる。
-  // umask 002 の Linux で、グループが本人だけの主グループではない（共有グループなど）構成: 記録を信頼できる場所で読めないため、要点の依頼を始める前に、引き継ぎを始めない。元の会話は、そのまま使える。
-  groupWritable: { groupWritable: 'shared', expect: 'not-started', steps: async U => { for (let i = 0; i < 8; i += 1) await tick(U); } },
-  // 同じ権限でも、本人だけの主グループと確かめられる Linux の構成では、引き継ぎは普通に進む。
-  groupWritablePrivate: { groupWritable: 'private', expect: 'confirmed', steps: async U => { for (let i = 0; i < 8; i += 1) await tick(U); } },
+  // グループ書き込みの権限のフォルダ（umask 002 の Linux の標準）は、グループの所属によらず信頼しない。記録を読めないため、要点の依頼を始める前に、引き継ぎを始めない。元の会話は、そのまま使える。
+  groupWritable: { groupWritable: true, expect: 'not-started', steps: async U => { for (let i = 0; i < 8; i += 1) await tick(U); } },
+  // 今の記録は開けても、アプリの umask が、グループの書き込みを許す値（002）なら、日付が変わって CLI が作る新しいフォルダを読めない。始めない。
+  unsafeUmask: { umask: 0o002, expect: 'not-started', steps: async U => { for (let i = 0; i < 8; i += 1) await tick(U); } },
+  // Codex で、元の日付のフォルダは 0755、umask 002 の環境では次の日付のフォルダが 0775 になる構成。同じく始めない。
+  unsafeUmaskCodex: { engine: 'codex', umask: 0o002, expect: 'not-started', steps: async U => { for (let i = 0; i < 8; i += 1) await tick(U); } },
   noResponse: { ack: 'never', steps: async U => { for (let i = 0; i < 4; i += 1) await tick(U); U.time += policy.CONFIRM_TIMEOUT_MS; await tick(U); await tick(U); } },
   noAck: { ack: 'noAck', steps: async U => { for (let i = 0; i < 4; i += 1) await tick(U); U.time += policy.CONFIRM_TIMEOUT_MS; await tick(U); await tick(U); } },
   launchFails: { steps: async U => { U.launchFails = true; for (let i = 0; i < 5; i += 1) await tick(U); } },
@@ -620,7 +625,7 @@ function finalChecks(U, label, side) {
   U.finalSide = saved?.conversationId;
 }
 // 打った文字・送った文・預けた文が消えていない。消えてよいのは、アプリの終了の時点で、まだ「済んだら送る」を押していない文が、
-// 欄・待たせている分・本体が預かっている分・旧 CLI へ渡す列・まとめている途中の貼り付けのどれかに実際に残っていたとき（lostAtExit）だけ。
+// 欄・本体が預かっている分・旧 CLI へ渡す列・まとめている途中の貼り付けのどれかに実際に残っていたとき（lostAtExit）だけ。
 function accountInputs(U, label) {
   if (U.deleted) return;
   const leftover = memState(U) ? U.rt.handoff.takeHeld('one') : [];
@@ -632,8 +637,6 @@ function accountInputs(U, label) {
   for (const text of U.typed) {
     if (U.lostAtExit.has(text)) continue;
     if (written.has(text) || pendingSet.has(text) || leftover.includes(text) || draftText.includes(text) || U.noticeUnits.has(text)) continue;
-    // I8: 画面の欄へ反映された全文か、知らせのどちらかが必ずある（欄を空ければ入る入力は、待たせて知らせる）。
-    if (U.draft.overflow() && U.draft.holds(text)) continue;
     U.violate(text.length > 100 ? 'I8' : 'I2', `${label}: 「${text.slice(0, 12)}…」（${text.length} 文字）が消えた（欄にも知らせにも無い）`);
   }
   // I13: 預けた文は、1 度しか届けない。
@@ -650,7 +653,7 @@ function crashAndRestart(U) {
   const pendingNow = new Set(pendingTexts(U));
   for (const text of U.typed) {
     if (written.has(text) || pendingNow.has(text) ) continue;
-    if (U.draft.text.includes(text) || U.draft.holds(text) || U.forwardTyped.has(text)  ) U.lostAtExit.add(text);
+    if (U.draft.text.includes(text) || U.forwardTyped.has(text)) U.lostAtExit.add(text);
   }
   const cli = currentCli(U);
   if (cli?.kind === 'cand' && cliState(U, cli) === 'alive') U.candidateRetainedAtCrash = U.candidateAcked === true; // 完了印を書き終えた候補が動いたまま、アプリが終了した（まだ応答の無い候補は、仕様どおり元の会話へ戻してよい）。
@@ -714,7 +717,7 @@ async function runCase(flowName, plan, { restartAfter = false } = {}) {
     if (outcome === 'hang') U.violate('CRASH', '終わらない（待ちが外れない）');
   } catch (error) { U.violate('CRASH', error.stack); } finally {
     clearTimeout(timer);
-    trusted.overrideIdentityForTest(null);
+    if (U.previousUmask !== undefined) process.umask(U.previousUmask);
     for (const file of U.written) fs.rmSync(file, { force: true });
     if (U.pendingTouched) fs.rmSync(path.join(U.dataDir, 'resident-agents'), { recursive: true, force: true });
   }
@@ -724,18 +727,6 @@ async function runCase(flowName, plan, { restartAfter = false } = {}) {
 // ---- 全件の実行 ----
 let ROOT = null;
 const flowDirectories = new Set();
-const trusted = require('../utils/trustedPath');
-// 利用者・グループの設定ファイルの代わり（実際の /etc に頼らない）。private: 本人だけの主グループ / shared: 同じグループにほかの利用者もいる。
-function accountFilesFor(kind, directory) {
-  const stat = fs.statSync(directory);
-  const base = path.join(ROOT, 'accounts', kind);
-  fs.mkdirSync(base, { recursive: true });
-  const files = { nsswitch: path.join(base, 'nsswitch.conf'), passwd: path.join(base, 'passwd'), group: path.join(base, 'group') };
-  fs.writeFileSync(files.nsswitch, 'passwd: files systemd\ngroup: files systemd\n');
-  fs.writeFileSync(files.passwd, `me:x:${stat.uid}:${stat.gid}::/home/me:/bin/sh\n${kind === 'shared' ? `other:x:${stat.uid + 1}:${stat.gid}::/home/other:/bin/sh\n` : ''}`);
-  fs.writeFileSync(files.group, `me:x:${stat.gid}:\n`);
-  return files;
-}
 const results = { byKind: new Map(), cases: 0, flows: 0, ms: 0, doubles: 0, found: [] };
 function record(outcome) {
   results.cases += 1;
@@ -855,18 +846,17 @@ test('通し番号 I11: 編集・停止を受けたあとに、編集前の定�
 test('通し番号 I12: 確定していない会話の ID を採用しない（起動の失敗が続いて止まったあとも）', () => expectNone('I12'));
 test('通し番号 I15: 記録を信頼できる場所で読めない構成では、引き継ぎを始めない', () => expectNone('I15'));
 test('通し番号 I13: 預けた文は 1 度しか届かず、取り消した文は届かない', () => expectNone('I13'));
-test('umask 002 の Linux（記録のフォルダがグループ書き込み）で、グループが本人だけの主グループと確かめられない構成: 引き継ぎを始めず、元の会話がそのまま使える。本人だけの主グループなら、普通に引き継ぐ', async () => {
+test('A27・A32: 記録のフォルダがグループ書き込み・アプリの umask が 002 の構成（Claude Code・Codex）では、引き継ぎを始めず、元の会話がそのまま使える', async () => {
   ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-faults-'));
   try {
-    const refused = await runCase('groupWritable', []);
-    assert.deepEqual(refused.violations.map(v => v.message || String(v)), []);
-    assert.equal(refused.finalConversation, ORIGINAL, '元の会話のまま');
-    assert.equal(refused.notice, undefined, '失敗の案内を出さない');
-    assert.equal(refused.log.includes('request'), false, '要点の依頼を始めない');
-    assert.equal(refused.log.includes('signal'), false, '元の CLI を止めない');
-    assert.equal(refused.holding, false, '入力の固定が入らない');
-    const accepted = await runCase('groupWritablePrivate', []);
-    assert.deepEqual(accepted.violations.map(v => v.message || String(v)), []);
-    assert.notEqual(accepted.finalConversation, ORIGINAL, '本人だけの主グループなら、新しい会話へ切り替わる');
+    for (const flow of ['groupWritable', 'unsafeUmask', 'unsafeUmaskCodex']) {
+      const refused = await runCase(flow, []);
+      assert.deepEqual(refused.violations.map(v => v.message || String(v)), [], flow);
+      assert.equal(refused.finalConversation, ORIGINAL, `${flow}: 元の会話のまま`);
+      assert.equal(refused.notice, undefined, `${flow}: 失敗の案内を出さない`);
+      assert.equal(refused.log.includes('request'), false, `${flow}: 要点の依頼を始めない`);
+      assert.equal(refused.log.includes('signal'), false, `${flow}: 元の CLI を止めない`);
+      assert.equal(refused.holding, false, `${flow}: 入力の固定が入らない`);
+    }
   } finally { fs.rmSync(ROOT, { recursive: true, force: true }); ROOT = null; }
 });

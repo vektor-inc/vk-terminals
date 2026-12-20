@@ -43,7 +43,6 @@
     // 理由が上の 2 つ以外のとき（保存できなかった・常駐エージェントが使えない・引き継ぎの最中・応答がない）も、押したのに何も起きないように見せない。
     retryRefusedGeneric: '今は始められません。少し待ってから、もう一度「今すぐやり直す」を押してください。',
     heldOverflow: '入力が長すぎるため、一部を預かれませんでした。引き継ぎが済んでから、もう一度入力してください。',
-    inputTooLong: `止めていた入力が長く、欄に入りきりません（${MAX_DRAFT_CHARS.toLocaleString('en-US')} 文字まで）。欄の文を送るか短くすると、続きを入れます。`,
     remove: '取り消す',
     subtitleHandoff: '要点を新しい会話へ引き継いでいます…',
     cardFailed: '会話を引き継げませんでした。元の会話はそのまま使えます。',
@@ -140,25 +139,32 @@
     return { compose: switching || hasDraft, switching, pending, overflow };
   }
 
+  const PASTE_START = '\x1b[200~';
+  const PASTE_END = '\x1b[201~';
+  /** 貼り付けた文の改行コード（CRLF・CR）を LF にそろえる（欄に入る形。文字数の判定にも、この形を使う）。 */
+  const normalizeNewlines = text => String(text).replace(/\r\n?/g, '\n');
   /**
-   * 端末へ届いて止められた入力を、書く欄へ入れる文に直す。文字・貼り付けた文・ファイルの場所だけを残し、
-   * 矢印などのエスケープ列と Enter は捨てる（Enter は自動の送信になるため入れない）。Backspace は直前の 1 文字を消す。
-   * 欄の上限（MAX_DRAFT_CHARS）では切らない。入りきるかは fitsDraft で確かめ、入りきらない入力は欄へ入れずに知らせる（createDraftStore の addInput）。
+   * 端末へ届いて止められた入力を、書く欄へ入れたあとの文に直す。
+   * 貼り付け（開始印と終了印で囲まれた 1 通）は、本文の改行を LF にそろえ、表示や送信に危険な制御文字（タブと改行以外）だけを除いて、そのまま足す（制御列の解釈・連続改行の圧縮はしない）。
+   * それ以外（打鍵）は、文字・ファイルの場所だけを残し、矢印などのエスケープ列と Enter は捨てる（Enter は自動の送信になるため入れない）。Backspace は直前の 1 文字を消す。
+   * 欄の上限（MAX_DRAFT_CHARS）では切らない。入りきるかは fitsDraft で確かめ、入りきらない入力は欄へ入れずに知らせる（createDraftStore の admit）。
    * @param {string} current 欄の今の文
    * @param {string} data 端末への入力
    * @returns {string} 新しい文（上限で切らない）
    */
   function applyTerminalInput(current, data) {
     if (typeof data !== 'string') return current;
-    const pasted = data.includes('\x1b[200~');
+    if (data.length >= PASTE_START.length + PASTE_END.length && data.startsWith(PASTE_START) && data.endsWith(PASTE_END)) {
+      const body = normalizeNewlines(data.slice(PASTE_START.length, data.length - PASTE_END.length));
+      return current + Array.from(body).filter(ch => ch === '\n' || ch === '\t' || (ch >= ' ' && ch !== '\x7f')).join('');
+    }
     const cleaned = data.replace(/\x1b\[20[01]~/g, '').replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '').replace(/\x1bO./g, '').replace(/\x1b./g, '');
     let out = current;
     for (const ch of Array.from(cleaned)) {
       if (ch === '\x7f' || ch === '\b') out = Array.from(out).slice(0, -1).join('');
-      else if (ch === '\r' || ch === '\n') { if (pasted) out += '\n'; } // 貼り付けた文の改行だけ残す。Enter は入れない（自動の送信にしない）。
-      else if (ch === '\t' || ch >= ' ') out += ch;
+      else if (ch !== '\r' && ch !== '\n' && (ch === '\t' || ch >= ' ')) out += ch; // Enter は入れない（自動の送信にしない）。
     }
-    return out.replace(/\n{3,}/g, '\n\n');
+    return out;
   }
   /** 文字数の数え方。送信側（utils/paneSend.js の normalizeDeliveryText）と同じく、コードポイント単位（Array.from(text).length）で数える。 */
   const countChars = text => Array.from(String(text)).length;
@@ -174,8 +180,8 @@
     const refs = new Set();
     const store = {
       text: '', revision: 0, sending: false,
-      // 欄に入りきらず、欄の外で待っている入力（先頭から順に、入るようになったら入れる）。空でない間は、知らせを出す。欄を空けても入らない入力は、待たせずに預からない（tooLong）。
-      backlog: [], tooLong: false,
+      // 預からなかった入力の知らせを出すか。欄に入りきらない入力は、待たせずに、その 1 回の入力をまるごと預からず、知らせる。
+      tooLong: false,
       // 「今すぐやり直す」の途中かどうかと、断られた理由（理由の種類 = 帯の種類つき）。帯が作り直されても同じ通知なら復元する。
       // noticeKind は、いま出している帯の種類（通知の識別子）。理由の消去と、遅れて返った結果の採否は、これで決める（欄の部品の描き直しでは変えない）。
       retrying: false, retryNote: '', retryNoteKind: null, noticeKind: null,
@@ -183,31 +189,27 @@
       /** 通知先から外す（破棄する欄が、共有の入れ物から通知を受けないように）。 */
       unsubscribe(listener) { for (const ref of [...refs]) { const target = ref.deref(); if (!target || target === listener) refs.delete(ref); } },
       notify() { for (const ref of [...refs]) { const listener = ref.deref(); if (listener) listener(); else refs.delete(ref); } },
-      setText(text) { store.text = String(text); store.revision += 1; store.flushBacklog(); store.notify(); },
+      setText(text) { store.text = String(text); store.revision += 1; store.notify(); },
       /**
-       * 止めていた入力（1 回の入力）を欄へ足す。途中で切らない。
-       * 空の欄にも入らない長さなら、待たせずに預からず、知らせる（tooLong）。既存の下書きを含めて入りきらないだけなら、待たせて、知らせる（欄を空ければ入る）。
-       * @returns {'added'|'waiting'|'too-long'}
+       * 入力の結果（欄に入ったあとの全文）を入れてよいか。収まれば真。収まらなければ、その 1 回の入力は預からず、知らせて偽を返す。
+       * 端末からの入力・直接の貼り付け・打鍵・日本語の確定のすべてで、この 1 つの判定を使う（選択範囲を置き換えた結果で判定する）。
        */
-      addInput(data) {
-        if (!fitsDraft(applyTerminalInput('', data))) { store.tooLong = true; store.notify(); return 'too-long'; }
-        store.backlog.push(data);
-        store.flushBacklog();
+      admit(next) {
+        if (fitsDraft(next)) return true;
+        store.tooLong = true;
         store.notify();
-        return store.backlog.length ? 'waiting' : 'added';
+        return false;
       },
-      /** 待っている入力を、入るものから順に欄へ入れる（順序は変えない）。 */
-      flushBacklog() {
-        while (store.backlog.length) {
-          const next = applyTerminalInput(store.text, store.backlog[0]);
-          if (!fitsDraft(next)) break;
-          store.backlog.shift();
-          if (next !== store.text) { store.text = next; store.revision += 1; }
-        }
+      /** 止めていた端末への入力（1 回の入力）を欄へ足す。途中で切らず、足したあとの全文が収まらなければ丸ごと預からない。 */
+      addInput(data) {
+        const next = applyTerminalInput(store.text, data);
+        if (!store.admit(next)) return 'too-long';
+        if (next !== store.text) { store.text = next; store.revision += 1; }
+        store.notify();
+        return 'added';
       },
-      overflow() { return store.backlog.length > 0; },
-      /** 欄の近くに、入りきらなかった入力の知らせを出すか（預からなかった入力か、待っている入力がある）。 */
-      hasNotice() { return store.tooLong || store.backlog.length > 0; },
+      /** 欄の近くに、預からなかった入力の知らせを出すか。 */
+      hasNotice() { return store.tooLong; },
       /**
        * 帯の種類（通知の識別子）を知らせる。種類が変わったら、前の種類の理由を消す（同じ種類のままなら残す）。帯を出さないときは null。
        * 段階 2/2 でなくなったら（引き継ぎが終わった）、預からなかった入力の知らせも下ろす。状態の通知を受けた欄（update）だけが呼ぶ。
@@ -217,30 +219,6 @@
         if (store.retryNoteKind !== null && store.retryNoteKind !== kind) { store.retryNote = ''; store.retryNoteKind = null; }
         if (!switching) store.tooLong = false;
       },
-      /**
-       * 書く欄へ直接貼り付けた文（1 回の貼り付け）を、端末から預かった入力と同じ扱いで入れる。途中で切らない。
-       * 貼り付けだけで上限を超えるなら全文を拒否して知らせる。選択範囲を置き換えたあとに収まるなら、その位置へ入れる。欄を空ければ入る長さなら、全文を待たせて知らせる。
-       * @param {string} pasted 貼り付けた文
-       * @param {number} start 置き換える範囲の始まり（欄の文の UTF-16 の位置）
-       * @param {number} end 置き換える範囲の終わり
-       * @returns {{result: 'inserted'|'waiting'|'too-long', caret?: number}}
-       */
-      pasteInto(pasted, start, end) {
-        const unit = applyTerminalInput('', `\x1b[200~${String(pasted)}\x1b[201~`);
-        if (!fitsDraft(unit)) { store.tooLong = true; store.notify(); return { result: 'too-long' }; }
-        const length = store.text.length;
-        const from = Math.min(Math.max(Number.isFinite(start) ? start : length, 0), length);
-        const to = Math.min(Math.max(Number.isFinite(end) ? end : from, from), length);
-        const next = store.text.slice(0, from) + unit + store.text.slice(to);
-        if (!store.backlog.length && fitsDraft(next)) { store.text = next; store.revision += 1; store.notify(); return { result: 'inserted', caret: from + unit.length }; }
-        store.backlog.push(`\x1b[200~${String(pasted)}\x1b[201~`); // 待っている入力があるときは、順序を保つため、あとに並べる。
-        store.flushBacklog();
-        store.notify();
-        return { result: store.backlog.length ? 'waiting' : 'inserted' };
-      },
-      /** 打鍵・日本語の確定で上限を超えたとき、その入力は受けず（欄は直前のまま）、知らせる。 */
-      rejectTyping() { store.tooLong = true; store.notify(); },
-      holds(text) { return store.backlog.some(chunk => chunk.includes(text)); },
       /** 断られた理由を出す。押した時点の帯の種類（kind）が、いまの帯の種類と同じときだけ採る（遅れて返った結果を、別の帯に出さない）。空にするのは、いつでもよい。 */
       setRetryNote(text, kind) {
         const note = String(text || '');
@@ -255,7 +233,6 @@
         if (store.revision !== revision) return false;
         store.text = '';
         store.revision += 1;
-        store.flushBacklog();
         store.notify();
         return true;
       },
@@ -334,21 +311,19 @@
     field.append(textarea, send);
     const queueNote = element(document, 'p', 'resident-handoff-queue-note', TEXT.queueUnknownNote);
     queueNote.hidden = true;
-    // 知らせは 2 種類を別の行にする。預かれなかった入力の知らせ（上）と、欄に入りきらず待たせている入力の知らせ（下）。それぞれ自分の条件で出し入れし、両方必要なら 2 行並べる。
+    // 預からなかった入力の知らせ（1 種類だけ）。
     const overflowNote = element(document, 'p', 'resident-handoff-error resident-handoff-overflow-note');
     overflowNote.setAttribute('role', 'alert');
     overflowNote.hidden = true;
-    const waitingNote = element(document, 'p', 'resident-handoff-error resident-handoff-waiting-note', TEXT.inputTooLong);
-    waitingNote.setAttribute('role', 'alert');
-    waitingNote.hidden = true;
     const error = element(document, 'p', 'resident-handoff-error');
     error.setAttribute('role', 'alert');
     error.hidden = true;
     compose.append(label, field, error);
-    dock.append(queue, queueNote, overflowNote, waitingNote, compose);
+    dock.append(queue, queueNote, overflowNote, compose);
 
     let lastState = null;
     let lastKey = '';
+    let composing = false; // 日本語の変換中（compositionstart から compositionend まで）
     // 送信・預け中の状態・下書きの本文・改訂番号は、共有の入れ物（draft）に持つ。送信に成功したとき、送信の前から改訂番号が変わっていなければ空にする（文字列の前方一致で見分けない）。
     let queueKey = '';
     let phase = null;
@@ -375,11 +350,11 @@
       retryNote.textContent = note;
       retryNote.hidden = !note;
       if (draft.retrying) retry.setAttribute('aria-disabled', 'true'); else retry.removeAttribute('aria-disabled');
-      if (textarea.value !== draft.text) textarea.value = draft.text;
+      if (!composing && textarea.value !== draft.text) textarea.value = draft.text; // 日本語の変換中は、欄の値と選択範囲を書き換えない（未確定の文字を失わない）。
       if (draft.sending) send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
-      const dockInfo = dockModel(lastState, draft.text.trim() !== '' || draft.sending || draft.overflow(), draft.hasNotice());
+      const dockInfo = dockModel(lastState, draft.text.trim() !== '' || composing || draft.sending, draft.hasNotice());
       dock.hidden = !dockInfo;
-      if (!dockInfo) { error.hidden = true; overflowNote.hidden = true; waitingNote.hidden = true; return; }
+      if (!dockInfo) { error.hidden = true; overflowNote.hidden = true; return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
       const showTooLong = lastState?.heldInputOverflow === true || draft.tooLong;
       overflowNote.hidden = !showTooLong;
@@ -387,7 +362,6 @@
         // 「引き継ぎが済んでから、」は 1 つのかたまりとして折り返し、語句の途中で行が変わらないようにする。
         overflowNote.replaceChildren(...TEXT.heldOverflow.split(/(引き継ぎが済んでから、)/).filter(Boolean).map(part => (part === '引き継ぎが済んでから、' ? element(document, 'span', 'resident-handoff-stage', part) : part)));
       }
-      waitingNote.hidden = !draft.overflow();
       queue.hidden = !dockInfo.pending.length;
       queueNote.hidden = !dockInfo.pending.some(item => item.state === 'unknown'); // 確認できない文の行の近くに、次にすることを出す。
       const nextKey = JSON.stringify(dockInfo.pending);
@@ -427,30 +401,50 @@
       if (before === 'switching' && nextPhase !== 'switching' && hooks.onLeaveSwitching) hooks.onLeaveSwitching();
     }
     // 本文と改訂番号を共有の入れ物へ。通知で、ほかの欄（作り直す前の欄を含む）も合わせる。
-    // 上限（送信側と同じ数え方で 4,000 文字）を超える打鍵・日本語の確定は、黙って切らず、欄を直前の文へ戻して知らせる。変換中は触らず、確定のあとに判定する。
-    let composing = false;
+    // 入力の結果（欄に入ったあとの全文）が上限（送信側と同じ数え方で 4,000 文字）に収まるかは、store.admit の 1 つの判定で決める。
+    // 収まらない 1 回の入力は、預からず、知らせる（欄の文はそのまま残す）。変換中は触らず、確定のあとに判定する。
     let caret = 0;
+    let deferred = []; // 変換中に端末から届いた入力（確定のあとに欄へ入れる。容量の待機列ではない）。
     function reconcileTyping() {
-      if (!fitsDraft(textarea.value)) {
-        textarea.value = draft.text;
+      if (!draft.admit(textarea.value)) {
+        textarea.value = draft.text; // 取り消しの履歴を壊さないよう、通常は beforeinput で止める。ここは、止められなかった入力（確定・ドロップなど）の戻し。
         if (typeof textarea.setSelectionRange === 'function') textarea.setSelectionRange(Math.min(caret, draft.text.length), Math.min(caret, draft.text.length));
-        draft.rejectTyping();
         return;
       }
       caret = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : textarea.value.length;
       draft.setText(textarea.value);
     }
+    /** 選択範囲を inserted で置き換えたあとの全文。 */
+    function replacedValue(inserted) {
+      const value = textarea.value;
+      const length = value.length;
+      const from = Math.min(Math.max(Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : length, 0), length);
+      const to = Math.min(Math.max(Number.isFinite(textarea.selectionEnd) ? textarea.selectionEnd : from, from), length);
+      return value.slice(0, from) + inserted + value.slice(to);
+    }
     textarea.addEventListener('input', event => { if (event?.isComposing || composing) return; reconcileTyping(); });
+    // 打鍵が上限を超えるときは、入る前に止める（入ってから戻すと、ブラウザーの取り消しの履歴が壊れる）。
+    textarea.addEventListener('beforeinput', event => {
+      if (!event || event.isComposing || composing) return;
+      const inserted = event.inputType === 'insertText' && typeof event.data === 'string' ? event.data : event.inputType === 'insertLineBreak' ? '\n' : null;
+      if (inserted === null) return;
+      if (!draft.admit(replacedValue(inserted))) event.preventDefault();
+    });
     textarea.addEventListener('compositionstart', () => { composing = true; });
-    textarea.addEventListener('compositionend', () => { composing = false; reconcileTyping(); });
-    // 直接貼り付けた文は、ブラウザーに途中で切らせず、端末から預かった入力と同じ規則（全文を入れる・全文を待たせる・全文を拒否する）で扱う。
+    textarea.addEventListener('compositionend', () => {
+      composing = false;
+      reconcileTyping();
+      const waiting = deferred;
+      deferred = [];
+      for (const data of waiting) draft.addInput(data);
+      render();
+    });
+    // 直接貼り付けた文は、全文（改行コードを LF にそろえたもの）を置き換えた結果が収まるときだけ、ブラウザーの既定の動作（取り消し・やり直しが効く）で入れ、input で反映する。
+    // 収まらないときだけ既定の動作を止め、1 回の貼り付けをまるごと預からずに知らせる。
     textarea.addEventListener('paste', event => {
       const pasted = event?.clipboardData?.getData ? event.clipboardData.getData('text') : null;
-      if (typeof pasted !== 'string') return; // 取れないときは、既定の処理に任せる（欄の上限は input で確かめる）。
-      event.preventDefault();
-      if (!pasted) return;
-      const outcome = draft.pasteInto(pasted, textarea.selectionStart, textarea.selectionEnd);
-      if (outcome.result === 'inserted' && Number.isFinite(outcome.caret) && typeof textarea.setSelectionRange === 'function') { textarea.value = draft.text; textarea.setSelectionRange(outcome.caret, outcome.caret); caret = outcome.caret; }
+      if (typeof pasted !== 'string' || !pasted) return; // 取れないときは、既定の処理に任せる（上限は input で確かめる）。
+      if (!draft.admit(replacedValue(normalizeNewlines(pasted)))) event.preventDefault();
     });
     send.addEventListener('click', async () => {
       if (draft.sending) return; // 返事を待つ間の連打は、どの欄からも受け付けない。
@@ -476,12 +470,12 @@
       render();
     });
     /** 端末へ届いて止められた入力を、書く欄へ足す。 */
-    function appendInput(data) { draft.addInput(data); }
+    function appendInput(data) { if (composing) deferred.push(data); else draft.addInput(data); }
     draft.subscribe(sync);
     /** 欄を破棄するとき（ペインの描き直しで作り直すとき）に呼ぶ。共有の入れ物からの通知を受けなくする。 */
     function destroy() { draft.unsubscribe(sync); }
-    return { element: band, dock, update, destroy, appendInput, textarea, send, queue, queueNote, overflowNote, waitingNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' };
+    return { element: band, dock, update, destroy, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' || composing };
   }
 
-  return { TEXT, MAX_DRAFT_CHARS, countChars, fitsDraft, createDraftStore, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, createBand };
+  return { TEXT, MAX_DRAFT_CHARS, countChars, fitsDraft, createDraftStore, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, normalizeNewlines, createBand };
 });

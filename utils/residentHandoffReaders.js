@@ -44,8 +44,21 @@ function createHandoffReaders({ firstTurnStepBytes = transcript.FIRST_TURN_STEP_
   const firstTurnScans = new Map();
   const tail = (record, bytes) => { const { file } = locate(record); return file ? transcript.readTail(file, bytes) : null; };
   return {
-    /** いまの会話の記録を、信頼できる場所で探した結果（'found'|'missing'|'unreadable'）。引き継ぎを始める前に、その記録を読めるかの確認に使う。 */
-    transcriptState(record) { return locate(record).state; },
+    /**
+     * 引き継ぎを始めてよいか（唯一の判定）。次の 2 つを満たすときだけ真。
+     * (1) いまの会話の記録が、実際の読み取りと同じ条件（openTranscript）で開ける。
+     * (2) このアプリの umask が、グループやほかの利用者の書き込みを許す値ではない（新しい日付のフォルダを CLI が作っても、読み取りの検査を通る）。
+     * 探しきれなかった（unreadable）ときも偽にするが、始めない構成と決めつけず、呼び出し側が次の周期で見直す。
+     */
+    canStart(record) {
+      if (!trusted.createsPrivateFolders()) return false;
+      const { state, file } = locate(record);
+      if (state !== 'found') return false;
+      const opened = transcript.openTranscript(file);
+      if (!opened) return false;
+      try { fs.closeSync(opened.fd); } catch (_) { /* 閉じられなければ捨てる */ }
+      return true;
+    },
     /** 会話の量（%）。Claude Code は statusline の使用率を優先し、無ければ会話の記録から。取れない回は null。 */
     measure(record, contextFile) {
       if (record.engine === 'claude') {

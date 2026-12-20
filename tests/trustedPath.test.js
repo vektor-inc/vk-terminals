@@ -11,9 +11,6 @@ const { readStatuslinePercent } = require('../utils/residentHandoffReaders');
 const { writeContext } = require('../utils/residentStatusline');
 
 const ID = '11111111-1111-4111-8111-111111111111';
-// 既定では、グループの書き込み権限を受け入れない（実機の /etc に頼らず、どの環境でも同じ結果にする）。受け入れる条件は、下の専用のテストで識別を渡して確かめる。
-test.before(() => trusted.overrideIdentityForTest({ platform: 'linux', accountFiles: { nsswitch: '/nonexistent/nsswitch.conf', passwd: '/nonexistent/passwd', group: '/nonexistent/group' } }));
-test.after(() => trusted.overrideIdentityForTest(null));
 const temp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-trusted-')));
 
 test('起点から対象までの各フォルダを確かめ、確かめた実体のパスを返す。リンク・ほかの利用者が書けるフォルダ・「..」は外す', () => {
@@ -148,115 +145,35 @@ test('A13（6 回目）: 実際のフォルダでは、0775（グループ書き
   } finally { fs.chmodSync(root, 0o755); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-// ---- 7 回目の指摘（A27）: グループ書き込みは、Linux で本人だけの主グループと確かめられたときだけ受け入れる ----
-function accountFixture(root, { nsswitch = 'passwd: files systemd\ngroup: files systemd\n', passwd, group, uid, gid, name = 'me' } = {}) {
-  const base = fs.mkdtempSync(path.join(root, 'acct-'));
-  const files = { nsswitch: path.join(base, 'nsswitch.conf'), passwd: path.join(base, 'passwd'), group: path.join(base, 'group') };
-  if (nsswitch !== null) fs.writeFileSync(files.nsswitch, nsswitch);
-  fs.writeFileSync(files.passwd, passwd ?? `root:x:0:0:root:/root:/bin/sh\n${name}:x:${uid}:${gid}::/home/${name}:/bin/sh\n`);
-  fs.writeFileSync(files.group, group ?? `root:x:0:\n${name}:x:${gid}:\n`);
-  return { platform: 'linux', uid, accountFiles: files };
-}
-function groupWritableFolder() {
+// ---- 8 回目の指摘（A32・A13・A27）: グループ・ほかの利用者の書き込みは OS を問わず一律に拒否し、グループの所属は確かめない ----
+test('A32: グループに書き込める記録・フォルダは、OS や利用者の識別によらず信頼しない（所属を確かめて例外にしない）', () => {
   const root = temp();
-  fs.chmodSync(root, 0o755);
-  fs.mkdirSync(path.join(root, 'a'));
-  fs.chmodSync(path.join(root, 'a'), 0o775);
-  const stat = fs.statSync(path.join(root, 'a'));
-  return { root, stat, dir: path.join(root, 'a'), uid: stat.uid, gid: stat.gid };
-}
-
-test('A27: グループ書き込みの受け入れ — ローカルだけ（files・files systemd）で、本人だけの主グループなら受け入れる', () => {
-  const f = groupWritableFolder();
   try {
-    for (const nsswitch of ['passwd: files\ngroup: files\n', 'passwd: files systemd\ngroup: files systemd\n', 'passwd:   files   systemd\ngroup: systemd files\ninitgroups: files\n']) {
-      const identity = accountFixture(f.root, { nsswitch, uid: f.uid, gid: f.gid });
-      assert.equal(trusted.isPrivateGroup(f.stat, identity), true, nsswitch);
-      assert.equal(trusted.writableByOthers(f.stat, identity), false);
-      assert.equal(trusted.trustedDirectory(f.root, ['a'], identity), path.join(f.root, 'a'), 'フォルダも信頼する');
-    }
-    const memberSelf = accountFixture(f.root, { uid: f.uid, gid: f.gid, group: `me:x:${f.gid}:me\n` });
-    assert.equal(trusted.isPrivateGroup(f.stat, memberSelf), true, 'メンバー欄が本人だけ');
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test('A27: グループ書き込みの受け入れ — 外部の参照先がある・動作指定がある・読めない・書式が想定外なら、受け入れない', () => {
-  const f = groupWritableFolder();
-  try {
-    const refuse = (label, options) => assert.equal(trusted.isPrivateGroup(f.stat, accountFixture(f.root, { uid: f.uid, gid: f.gid, ...options })), false, label);
-    refuse('外部の参照先（sss）', { nsswitch: 'passwd: files sss\ngroup: files systemd\n' });
-    refuse('外部の参照先（ldap・group）', { nsswitch: 'passwd: files systemd\ngroup: files ldap\n' });
-    refuse('外部の参照先（compat・nis）', { nsswitch: 'passwd: compat\ngroup: compat\n' });
-    refuse('initgroups が外部', { nsswitch: 'passwd: files\ngroup: files\ninitgroups: files sss\n' });
-    refuse('動作指定', { nsswitch: 'passwd: files [NOTFOUND=return] systemd\ngroup: files systemd\n' });
-    refuse('passwd の行が無い', { nsswitch: 'group: files systemd\n' });
-    refuse('group の行が無い', { nsswitch: 'passwd: files systemd\n' });
-    refuse('nsswitch.conf が読めない', { nsswitch: null });
-    refuse('passwd の書式が想定外', { passwd: `me:x:${f.uid}\n` });
-    refuse('group の書式が想定外', { group: 'broken line\n' });
-    refuse('passwd に NIS の行', { passwd: `+::::::\nme:x:${f.uid}:${f.gid}::/home/me:/bin/sh\n` });
-    // 設定ファイルそのものが無い・読めない。
-    assert.equal(trusted.isPrivateGroup(f.stat, { platform: 'linux', uid: f.uid, accountFiles: { nsswitch: '/nonexistent/a', passwd: '/nonexistent/b', group: '/nonexistent/c' } }), false);
-    // Linux 以外は、どんな設定でも受け入れない。
-    assert.equal(trusted.isPrivateGroup(f.stat, { ...accountFixture(f.root, { uid: f.uid, gid: f.gid }), platform: 'darwin' }), false);
-    assert.equal(trusted.writableByOthers(f.stat, { ...accountFixture(f.root, { uid: f.uid, gid: f.gid }), platform: 'darwin' }), true, 'macOS などは、一律に書き込み可能として扱う');
-    assert.equal(trusted.trustedDirectory(f.root, ['a'], { ...accountFixture(f.root, { uid: f.uid, gid: f.gid, nsswitch: 'passwd: files sss\ngroup: files\n' }) }), null, 'フォルダも信頼しない');
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test('A27: グループ書き込みの受け入れ — 共有グループ・主グループ以外は、受け入れない', () => {
-  const f = groupWritableFolder();
-  try {
-    const refuse = (label, options) => assert.equal(trusted.isPrivateGroup(f.stat, accountFixture(f.root, { uid: f.uid, gid: f.gid, ...options })), false, label);
-    refuse('同じ主グループのほかの利用者がいる', { passwd: `me:x:${f.uid}:${f.gid}::/home/me:/bin/sh\nother:x:${f.uid + 1}:${f.gid}::/home/other:/bin/sh\n` });
-    refuse('グループのメンバー欄にほかの利用者がいる', { group: `me:x:${f.gid}:me,other\n` });
-    refuse('グループのメンバー欄が、ほかの利用者だけ', { group: `me:x:${f.gid}:other\n` });
-    refuse('グループが /etc/group に 2 行ある', { group: `me:x:${f.gid}:\nshared:x:${f.gid}:\n` });
-    refuse('グループが /etc/group に無い', { group: 'root:x:0:\n' });
-    refuse('そのグループが本人の主グループではない（補助グループ）', { passwd: `me:x:${f.uid}:${f.gid + 1000}::/home/me:/bin/sh\n` });
-    refuse('本人の行が 2 つある', { passwd: `me:x:${f.uid}:${f.gid}::/home/me:/bin/sh\nme2:x:${f.uid}:${f.gid}::/home/me:/bin/sh\n` });
-    refuse('本人の行が無い', { passwd: 'root:x:0:0:root:/root:/bin/sh\n' });
-    // 本人の所有でないフォルダは、本人だけのグループでも受け入れない。
-    const identity = accountFixture(f.root, { uid: f.uid + 5, gid: f.gid });
-    assert.equal(trusted.isPrivateGroup(f.stat, identity), false, '所有者が本人ではない');
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test('A27: グループ書き込みなしのフォルダは、設定ファイルを読めなくても信頼する。ほかの利用者（others）の書き込みは、どの構成でも信頼しない', () => {
-  const f = groupWritableFolder();
-  try {
-    fs.chmodSync(f.dir, 0o755);
-    const unreadable = { platform: 'linux', uid: f.uid, accountFiles: { nsswitch: '/nonexistent/a', passwd: '/nonexistent/b', group: '/nonexistent/c' } };
-    assert.equal(trusted.trustedDirectory(f.root, ['a'], unreadable), path.join(f.root, 'a'));
-    const good = accountFixture(f.root, { uid: f.uid, gid: f.gid });
-    for (const mode of [0o707, 0o777, 0o772]) {
-      fs.chmodSync(f.dir, mode);
-      assert.equal(trusted.trustedDirectory(f.root, ['a'], good), null, `モード ${mode.toString(8)}`);
-    }
-    fs.chmodSync(f.dir, 0o775);
-    assert.equal(trusted.trustedDirectory(f.root, ['a'], good), path.join(f.root, 'a'), '本人だけの主グループなら、0775 は受け入れる');
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
-});
-
-test('A27: 会話の記録のファイル（0664）とフォルダ（0775）も、本人だけの主グループなら読める。そうでなければ読まない', () => {
-  const f = groupWritableFolder();
-  try {
-    const file = path.join(f.dir, `${ID}.jsonl`);
+    fs.mkdirSync(path.join(root, 'a'));
+    const file = path.join(root, 'a', `${ID}.jsonl`);
     fs.writeFileSync(file, '');
-    fs.chmodSync(file, 0o664);
-    const config = path.join(f.root, 'config');
-    fs.mkdirSync(path.join(config, 'projects', 'p'), { recursive: true });
-    for (const sub of [config, path.join(config, 'projects'), path.join(config, 'projects', 'p')]) fs.chmodSync(sub, 0o775);
-    fs.writeFileSync(path.join(config, 'projects', 'p', `${ID}.jsonl`), '');
-    fs.chmodSync(path.join(config, 'projects', 'p', `${ID}.jsonl`), 0o664);
-    trusted.overrideIdentityForTest(accountFixture(f.root, { uid: f.uid, gid: f.gid }));
-    assert.equal(transcript.locateClaudeTranscript(config, ID).state, 'found', '本人だけの主グループ');
-    assert.notEqual(transcript.readTail(path.join(config, 'projects', 'p', `${ID}.jsonl`)), null, '0664 の記録のファイルも読める');
-    trusted.overrideIdentityForTest(accountFixture(f.root, { uid: f.uid, gid: f.gid, group: `me:x:${f.gid}:me,other\n` }));
-    assert.notEqual(transcript.locateClaudeTranscript(config, ID).state, 'found', '共有グループ');
-    assert.equal(transcript.readTail(path.join(config, 'projects', 'p', `${ID}.jsonl`)), null, '共有グループの 0664 の記録は読まない');
-  } finally {
-    trusted.overrideIdentityForTest({ platform: 'linux', accountFiles: { nsswitch: '/nonexistent/nsswitch.conf', passwd: '/nonexistent/passwd', group: '/nonexistent/group' } });
-    fs.rmSync(f.root, { recursive: true, force: true });
-  }
+    for (const platform of ['linux', 'darwin']) {
+      trusted.overrideIdentityForTest({ platform });
+      fs.chmodSync(path.join(root, 'a'), 0o775);
+      assert.equal(trusted.trustedDirectory(root, ['a']), null, `${platform}: 0775 のフォルダ`);
+      fs.chmodSync(path.join(root, 'a'), 0o755);
+      assert.equal(trusted.trustedDirectory(root, ['a']), path.join(root, 'a'), `${platform}: 0755 のフォルダ`);
+      fs.chmodSync(file, 0o664);
+      assert.equal(transcript.readTail(file), null, `${platform}: 0664 の記録`);
+      fs.chmodSync(file, 0o644);
+      assert.notEqual(transcript.readTail(file), null, `${platform}: 0644 の記録`);
+    }
+    assert.equal('isPrivateGroup' in trusted, false, '所属を判定する関数は持たない');
+  } finally { trusted.overrideIdentityForTest(null); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('A27: 新しく作るフォルダがグループかほかの利用者に書き込まれる権限になる umask のときは、安全ではないと判定する', () => {
+  const before = process.umask();
+  try {
+    for (const [mask, expected] of [[0o022, true], [0o077, true], [0o027, true], [0o002, false], [0o000, false], [0o020, false], [0o007, false]]) {
+      process.umask(mask);
+      assert.equal(trusted.createsPrivateFolders(), expected, `umask ${mask.toString(8)}`);
+    }
+    assert.equal(trusted.createsPrivateFolders({ platform: 'win32' }), true, 'Windows は対象外');
+  } finally { process.umask(before); }
 });

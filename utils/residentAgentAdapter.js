@@ -351,7 +351,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   return { launch, stop, stopForShutdown, restore, alive, forget, handOff,
     handoffReaders: {
       measure: async record => readers.measure(record, ownedContextFile(record)),
-      transcriptState: async record => readers.transcriptState(record),
+      canStart: async record => readers.canStart(record),
       readSummary: async ({ record, requestId }) => readers.readSummary(record, requestId),
       completionSeen: async ({ record, requestId }) => readers.completionSeen(record, requestId),
     },

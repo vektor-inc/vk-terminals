@@ -844,6 +844,8 @@ const wideButton = win => win.locator('.internal-browser-toolbar [data-action="w
 const residentTermId = win => win.evaluate(() => Object.values(terminals).find(t => t.resident && t.termId)?.termId ?? null);
 // 常駐ペインの表示（showResidentPane）は、最後の requestAnimationFrame でフォーカスをペインのターミナルへ移す。
 // 表示のすぐあとに別の場所へフォーカスを動かすテストは、これが済んでから動かす（負荷で遅れると、あとから奪い返されて競合する）。
+// ペインを足したあとの描画（requestAnimationFrame）で、新しいペインの入力欄へフォーカスが移る。その移動が終わってから、別の場所へフォーカスを置く（負荷が高いと、あとから入力欄へ移ってフォーカスを奪う）。
+const waitAddedPaneFocused = (win, paneId) => expect.poll(() => win.evaluate(id => document.activeElement?.closest('.pane')?.dataset.id === id, paneId)).toBe(true);
 const waitShownPaneFocused = win => expect.poll(() => win.evaluate(() => !!paneFocusMode?.selectedId && document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode.selectedId)).toBe(true);
 const shownResidentCount = win => win.evaluate(() => (paneFocusMode?.resident ? 1 : 0));
 const isWide = win => win.locator('#root').evaluate(root => root.classList.contains('internal-browser-wide'));
@@ -3396,6 +3398,7 @@ test('格納中の常駐が通常ペインに戻っても、グリッドの通�
     await waitResidentsRunning(running, 1);
     const target = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
     const termId = await residentTermId(win);
+    await waitAddedPaneFocused(win, target);
     await win.locator(`.pane[data-id="${target}"] .btn-split`).focus();
     await sendDeletionNotices(running, 'a1', termId);
     await expect(win.locator('.pane')).toHaveCount(3);
@@ -3529,6 +3532,7 @@ test('通常ペインを閉じるボタンのキーボード操作で閉じて�
     await waitResidentsRunning(running, 1);
     const target = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
     await expect(win.locator(`.pane[data-id="${target}"]`)).toBeVisible();
+    await waitAddedPaneFocused(win, target);
     await win.locator(`.pane[data-id="${target}"] .btn-close`).focus();
     await win.keyboard.press('Enter');
     await expect.poll(() => win.evaluate(id => !terminals[id], target)).toBe(true);
@@ -4470,8 +4474,7 @@ test('グリッドのペインの「閉じる」を Enter で押し続けても�
     await waitResidentsRunning(running, 1);
     const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
     await expect(win.locator(`.pane[data-id="${added}"] .btn-close`)).toBeVisible();
-    // ペインを足したあとの描画（requestAnimationFrame）で、新しいペインの入力欄へフォーカスが移る。その移動が終わってから「閉じる」へフォーカスを置く（負荷が高いと、あとから入力欄へ移って Enter が「閉じる」に届かない）。
-    await expect.poll(() => win.evaluate(id => document.activeElement?.closest('.pane')?.dataset.id === id, added)).toBe(true);
+    await waitAddedPaneFocused(win, added);
     await recordTerminalInput(win);
     await win.locator(`.pane[data-id="${added}"] .btn-close`).focus();
     await holdKey(win, 'Enter');

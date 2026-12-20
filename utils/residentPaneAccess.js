@@ -259,10 +259,10 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
         if (name === 'read') { finish(200, readPane(getStates(), input.pane, input.lines, { isOpen, isResident })); return; }
         if (name === 'post' || name === 'thread' || name === 'threads') {
           if (!room) { finish(200, { ok: false, reason: 'room-unavailable', message: '相談ルームを使えません。人に伝えてください。' }); return; }
-          if (name === 'threads') { finish(200, room.listForResident()); return; }
-          if (name === 'thread') { finish(200, room.readForResident(input.thread, { after: input.after, limit: input.limit })); return; }
+          if (name === 'threads') { finish(200, await room.listForResident()); return; }
+          if (name === 'thread') { finish(200, await room.readForResident(input.thread, { after: input.after, limit: input.limit })); return; }
           // 発言者は、資格情報から本体が決めた常駐（呼び出し側の申告は受け付けない）。保存の直前にも、送信元がいまも有効かを確かめる。
-          const posted = room.post({ author: { kind: 'resident', id: source.residentId, name: source.name }, threadId: input.thread, text: input.text, isCurrent: source.isCurrent });
+          const posted = await room.post({ author: { kind: 'resident', id: source.residentId, name: source.name }, threadId: input.thread, text: input.text, isCurrent: source.isCurrent });
           if (posted.ok === false && posted.reason === 'source-expired') { finish(403, { ...posted, accepted: true }); return; }
           finish(200, posted); return;
         }

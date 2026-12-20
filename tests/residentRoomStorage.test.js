@@ -25,6 +25,7 @@ function launcher(t, directory = tempDirectory(t)) {
   const state = { stopped: new Set(), delivered: [], outcome: { status: 'delivered' }, time: 1_000, uuid: 0, reads: [], files: null };
   const start = (overrides = {}) => {
     state.files?.releaseOwnership();
+    state.files?.close();
     const files = createRoomFiles(directory);
     const read = files.read;
     files.read = id => { state.reads.push(id); return read(id); };
@@ -33,7 +34,7 @@ function launcher(t, directory = tempDirectory(t)) {
       deliver: async (id, text) => { state.delivered.push({ id, text }); return state.outcome; }, maxRounds: () => 10, now: () => (state.time += 1), uuid: () => uuidOf(++state.uuid),
       autoPump: false, warn: () => {}, retryOwnershipMs: 0, ...overrides });
   };
-  t.after(() => state.files?.releaseOwnership());
+  t.after(async () => { state.files?.releaseOwnership(); await state.files?.close(); });
   return { state, start, directory, folder: path.join(directory, 'resident-agents') };
 }
 const countedBytes = (folder, id) => fs.statSync(path.join(folder, `room-${id}.json`)).size;
@@ -41,11 +42,11 @@ const countedBytes = (folder, id) => fs.statSync(path.join(folder, `room-${id}.j
 // ---- 容量の予約 -------------------------------------------------------------------------------
 
 // スレッドを、受け付けられる限界まで埋める。大きい発言から小さい発言へ順に試し、最後は 1 文字の発言まで受け付ける（空きを最小にする）。
-function fillToLimit(room, threadId, { author, mention }) {
+async function fillToLimit(room, threadId, { author, mention }) {
   let accepted = 0;
   for (let size = 2650; size >= 1; size = Math.floor(size / 2)) {
     for (let guard = 0; guard < 700; guard += 1) {
-      const result = room.post({ author, threadId, text: `${mention} ${'あ'.repeat(size)}` });
+      const result = await room.post({ author, threadId, text: `${mention} ${'あ'.repeat(size)}` });
       if (!result.ok) { assert.equal(result.reason, 'thread-full'); break; }
       accepted += 1;
     }
@@ -56,34 +57,34 @@ function fillToLimit(room, threadId, { author, mention }) {
 test('容量: 上限の直前まで投稿を受け付けても、受け付けた発言の配達の遷移・結果の保存・再起動後の読み直しができる', async t => {
   const L = launcher(t);
   const room = L.start();
-  const first = room.post({ author: human, text: '@和田 @安藤 最初の発言' });
+  const first = await room.post({ author: human, text: '@和田 @安藤 最初の発言' });
   assert.equal(first.ok, true);
-  const accepted = fillToLimit(room, first.thread, { author: resident('ueki', 'Ueki'), mention: '@和田 @安藤' });
+  const accepted = await fillToLimit(room, first.thread, { author: resident('ueki', 'Ueki'), mention: '@和田 @安藤' });
   assert.ok(accepted > 100);
-  assert.equal(room.post({ author: human, threadId: first.thread, text: '@和田 ' + 'あ'.repeat(500) }).reason, 'thread-full', '上限で断る');
+  assert.equal((await room.post({ author: human, threadId: first.thread, text: '@和田 ' + 'あ'.repeat(500) })).reason, 'thread-full', '上限で断る');
   assert.ok(countedBytes(L.folder, first.thread) <= MAX_WRITE_BYTES);
   // 受け付けた発言は、未読のまま配達を塞がない。保存の失敗（メモリだけの状態・再試行）が出ない。
   const warnings = [];
   const again = L.start({ warn: message => warnings.push(message) });
   for (let round = 0; round < 40; round += 1) await again.pump();
-  const afterDelivery = again.readFull(first.thread).thread;
+  const afterDelivery = (await again.readFull(first.thread)).thread;
   assert.equal(warnings.length, 0, `配達の遷移・結果の保存が失敗しない: ${warnings.join(',')}`);
   assert.ok(afterDelivery.deliveries.every(item => item.state === 'delivered'), '受け付けた発言がすべて届いた');
   assert.equal(afterDelivery.messages.length, accepted + 1);
   const restarted = L.start();
-  assert.ok(restarted.readFull(first.thread).thread.deliveries.every(item => item.state === 'delivered'), '再起動後も読み直せる');
+  assert.ok((await restarted.readFull(first.thread)).thread.deliveries.every(item => item.state === 'delivered'), '再起動後も読み直せる');
 });
 
-test('容量: 上限の直前でも、人はスレッドを止められる。止めた結果も、再起動後に読み直せる', t => {
+test('容量: 上限の直前でも、人はスレッドを止められる。止めた結果も、再起動後に読み直せる', async t => {
   const L = launcher(t);
   const room = L.start();
-  const first = room.post({ author: human, text: '@和田 @Ueki @安藤 最初の発言' });
-  fillToLimit(room, first.thread, { author: resident('ueki', 'Ueki'), mention: '@和田 @安藤' });
-  const stopped = room.stop(first.thread);
+  const first = await room.post({ author: human, text: '@和田 @Ueki @安藤 最初の発言' });
+  await fillToLimit(room, first.thread, { author: resident('ueki', 'Ueki'), mention: '@和田 @安藤' });
+  const stopped = await room.stop(first.thread);
   assert.deepEqual([stopped.ok, stopped.stopped], [true, true], '上限の直前でも停止を保存できる');
   assert.ok(countedBytes(L.folder, first.thread) <= MAX_WRITE_BYTES);
   const restarted = L.start();
-  const thread = restarted.readFull(first.thread).thread;
+  const thread = (await restarted.readFull(first.thread)).thread;
   assert.equal(thread.stopped, true);
   assert.ok(thread.deliveries.every(item => item.state === 'dropped' && item.reason === 'thread-stopped'));
 });
@@ -91,35 +92,35 @@ test('容量: 上限の直前でも、人はスレッドを止められる。止
 test('容量: 配達の結果（unconfirmed・理由・時刻）も、上限の直前で保存できる', async t => {
   const L = launcher(t);
   const room = L.start();
-  const first = room.post({ author: human, text: '@和田 最初の発言' });
-  fillToLimit(room, first.thread, { author: human, mention: '@和田' });
+  const first = await room.post({ author: human, text: '@和田 最初の発言' });
+  await fillToLimit(room, first.thread, { author: human, mention: '@和田' });
   L.state.outcome = { status: 'unconfirmed' };
   await room.pump();
-  const thread = room.readFull(first.thread).thread;
+  const thread = (await room.readFull(first.thread)).thread;
   assert.ok(thread.deliveries.some(item => item.state === 'unconfirmed' && item.reason === 'unconfirmed'), '結果を保存できた');
   assert.ok(countedBytes(L.folder, first.thread) <= MAX_WRITE_BYTES);
 });
 
 // ---- 一覧と未読の索引 --------------------------------------------------------------------------
 
-function seedThreads(L, count, { unreadIn = [] } = {}) {
+async function seedThreads(L, count, { unreadIn = [] } = {}) {
   const room = L.start();
   const ids = [];
   for (let index = 0; index < count; index += 1) {
     const unread = unreadIn.includes(index);
-    const result = room.post({ author: unread ? resident('ueki', 'Ueki') : human, text: `${unread ? '@和田 ' : ''}スレッド ${index}` });
+    const result = await room.post({ author: unread ? resident('ueki', 'Ueki') : human, text: `${unread ? '@和田 ' : ''}スレッド ${index}` });
     ids.push(result.thread);
-    room.post({ author: human, threadId: result.thread, text: `追記 ${index}` });
+    await room.post({ author: human, threadId: result.thread, text: `追記 ${index}` });
   }
   return ids;
 }
 
 test('索引: 再起動後の一覧と、未読の無い周期の配達は、スレッドの本文を読まない', async t => {
   const L = launcher(t);
-  seedThreads(L, 6);
+  await seedThreads(L, 6);
   const room = L.start();
   L.state.reads.length = 0;
-  const listed = room.list();
+  const listed = await room.list();
   assert.equal(listed.threads.length, 6);
   assert.deepEqual(listed.threads.map(item => item.messageCount), [2, 2, 2, 2, 2, 2]);
   for (let round = 0; round < 3; round += 1) await room.pump();
@@ -129,7 +130,7 @@ test('索引: 再起動後の一覧と、未読の無い周期の配達は、ス
 
 test('索引: 未読の発言は、起動し直したあとも自動で届く。届けるスレッドの本文だけを読み、無関係なスレッドは展開しない', async t => {
   const L = launcher(t);
-  const ids = seedThreads(L, 5, { unreadIn: [3] });
+  const ids = await seedThreads(L, 5, { unreadIn: [3] });
   const room = L.start();
   L.state.reads.length = 0;
   await room.pump();
@@ -139,71 +140,98 @@ test('索引: 未読の発言は、起動し直したあとも自動で届く。
   // 1 件の閲覧・投稿でも、そのスレッドだけを読む。
   const other = L.start();
   L.state.reads.length = 0;
-  assert.equal(other.readFull(ids[1]).ok, true);
-  assert.equal(other.post({ author: human, threadId: ids[2], text: '追記' }).ok, true);
+  assert.equal((await other.readFull(ids[1])).ok, true);
+  assert.equal((await other.post({ author: human, threadId: ids[2], text: '追記' })).ok, true);
   assert.deepEqual([...new Set(L.state.reads)].sort(), [ids[1], ids[2]].sort());
 });
 
-test('索引: 索引が無い・壊れている・古い（保存のあとで索引の更新前に終了した）ときは、本文から作り直し、未読を失わない', async t => {
+const sidecarOf = (L, id) => path.join(L.folder, `room-${id}.index.json`);
+
+test('索引: スレッドごとの要約が無い・壊れている・古い（保存のあとで要約の更新前に終了した）ときは、本文から作り直し、未読を失わない', async t => {
   const L = launcher(t);
-  const ids = seedThreads(L, 4, { unreadIn: [1] });
-  const indexFile = path.join(L.folder, 'room-index.json');
-  assert.ok(fs.existsSync(indexFile));
-  assert.equal(fs.statSync(indexFile).mode & 0o777, 0o600);
-  // 1) 索引が無い。
-  fs.rmSync(indexFile);
+  const ids = await seedThreads(L, 4, { unreadIn: [1] });
+  assert.ok(fs.existsSync(sidecarOf(L, ids[1])));
+  assert.equal(fs.statSync(sidecarOf(L, ids[1])).mode & 0o777, 0o600);
+  // 1) 要約が無い。
+  for (const id of ids) fs.rmSync(sidecarOf(L, id));
   let room = L.start();
-  assert.equal(room.list().threads.length, 4);
+  assert.equal((await room.list()).threads.length, 4);
   await room.pump();
   assert.deepEqual(L.state.delivered.map(item => item.id), ['wada']);
-  assert.ok(fs.existsSync(indexFile), '作り直した索引を保存する');
-  // 2) 索引が壊れている（JSON でない・形が違う）。
-  for (const broken of ['{壊れた', JSON.stringify({ version: 1, threads: [{ id: 'x' }], corrupt: [] }), JSON.stringify({ version: 2 })]) {
-    fs.writeFileSync(indexFile, broken, { mode: 0o600 });
+  assert.ok(fs.existsSync(sidecarOf(L, ids[1])), '作り直した要約を保存する');
+  // 2) 要約が壊れている（JSON でない・形が違う）。
+  for (const broken of ['{壊れた', JSON.stringify({ version: 1, id: ids[1], unread: 5 }), JSON.stringify({ version: 2 })]) {
+    fs.writeFileSync(sidecarOf(L, ids[1]), broken, { mode: 0o600 });
     room = L.start();
-    assert.equal(room.list().threads.length, 4, broken.slice(0, 20));
+    assert.equal((await room.list()).threads.length, 4, broken.slice(0, 20));
   }
-  // 3) 古い: スレッドを別の方法で書き換えた（索引の指紋と合わない）。
+  // 3) 古い: スレッドを別の方法で書き換えた（要約の指紋と合わない）。
   const file = path.join(L.folder, `room-${ids[0]}.json`);
   const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
-  stored.messages.push({ seq: 3, at: 99_999, author: { kind: 'human', name: '利用者' }, text: '索引より新しい', mentions: [{ name: '安藤', id: 'ando', status: 'queued' }], counted: false });
+  stored.messages.push({ seq: 3, at: 99_999, author: { kind: 'human', name: '利用者' }, text: '要約より新しい', mentions: [{ name: '安藤', id: 'ando', status: 'queued' }], counted: false });
   stored.deliveries.push({ key: 'm3:ando', to: 'ando', kind: 'message', seq: 3, state: 'unread', at: 99_999 });
   stored.updatedAt = 99_999;
   fs.writeFileSync(file, JSON.stringify(stored), { mode: 0o600 });
   L.state.delivered.length = 0;
   room = L.start();
-  assert.equal(room.list().threads.find(item => item.id === ids[0]).messageCount, 3, '指紋の合わないスレッドは本文から作り直す');
+  assert.equal((await room.list()).threads.find(item => item.id === ids[0]).messageCount, 3, '指紋の合わないスレッドは本文から作り直す');
   await room.pump();
-  assert.deepEqual(L.state.delivered.map(item => item.id), ['ando'], '索引より新しい未読も届く');
-  // 4) 索引にあるのに本文が無いスレッドは外す。
+  assert.deepEqual(L.state.delivered.map(item => item.id), ['ando'], '要約より新しい未読も届く');
+  // 4) 本文が無くなったスレッドは外し、残った要約は片付ける。
   fs.rmSync(path.join(L.folder, `room-${ids[2]}.json`));
-  assert.equal(L.start().list().threads.some(item => item.id === ids[2]), false);
+  assert.equal((await L.start().list()).threads.some(item => item.id === ids[2]), false);
+  assert.equal(fs.existsSync(sidecarOf(L, ids[2])), false);
 });
 
-test('索引: 索引は本文の写しにすぎない。未読があると書かれていても、本文に未読が無ければ何も届けず、本文を正として直す', async t => {
+test('索引: 要約は本文の写しにすぎない。未読があると書かれていても、本文に未読が無ければ何も届けず、本文を正として直す', async t => {
   const L = launcher(t);
-  const ids = seedThreads(L, 2);
-  const indexFile = path.join(L.folder, 'room-index.json');
-  const index = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
-  index.threads[0].open = [{ key: 'm9:wada', to: 'wada', kind: 'message', seq: 1, state: 'unread', at: 5 }];
-  fs.writeFileSync(indexFile, JSON.stringify(index), { mode: 0o600 });
+  const ids = await seedThreads(L, 2);
+  const file = sidecarOf(L, ids[0]);
+  const summary = JSON.parse(fs.readFileSync(file, 'utf8'));
+  summary.unread = [{ to: 'wada', at: 5 }];
+  fs.writeFileSync(file, JSON.stringify(summary), { mode: 0o600 });
   const room = L.start();
   await room.pump();
   await room.pump();
   assert.equal(L.state.delivered.length, 0, '本文に無い未読は届けない');
-  assert.ok(ids.length === 2);
 });
 
-test('索引: スレッドの本文の検査は、索引を使っても変わらない（持ち主・アクセス権・形式）。他人が読める索引・リンクの索引は使わず、本文から作り直す', t => {
+test('索引: 本文に未読が無い古い要約が先頭にあっても、あとの宛先の未読は待たされない（宛先・状態は本文で確かめる）', async t => {
   const L = launcher(t);
-  seedThreads(L, 3);
-  const indexFile = path.join(L.folder, 'room-index.json');
-  fs.chmodSync(indexFile, 0o644);
-  assert.equal(L.start().list().threads.length, 3, '権限の広い索引は使わず、本文から読む');
-  fs.rmSync(indexFile);
-  fs.writeFileSync(path.join(L.directory, 'outside.json'), JSON.stringify({ version: 1, threads: [], corrupt: [] }));
-  fs.symlinkSync(path.join(L.directory, 'outside.json'), indexFile);
-  assert.equal(L.start().list().threads.length, 3, 'リンクの索引は使わない');
+  const ids = await seedThreads(L, 3, { unreadIn: [2] });
+  const file = sidecarOf(L, ids[0]);
+  const summary = JSON.parse(fs.readFileSync(file, 'utf8'));
+  summary.unread = [{ to: 'wada', at: 1 }]; // 本文には無い未読（宛先は同じ wada、時刻は一番古い）
+  fs.writeFileSync(file, JSON.stringify(summary), { mode: 0o600 });
+  const room = L.start();
+  await room.pump();
+  assert.deepEqual(L.state.delivered.map(item => item.id), ['wada'], '本文で確かめた未読が、同じ周期で届く');
+  assert.ok(L.state.delivered[0].text.includes('スレッド 2'));
+});
+
+test('索引: 要約を採用する前にも、スレッドのファイルの形式・持ち主・アクセス権を確かめる。保存のあとで権限が広がったスレッドは、再起動後の一覧にも配達にも出ない', async t => {
+  const L = launcher(t);
+  const ids = await seedThreads(L, 3, { unreadIn: [1] });
+  fs.chmodSync(path.join(L.folder, `room-${ids[1]}.json`), 0o644); // 未読のあるスレッドの権限を広げる
+  let room = L.start();
+  const listed = await room.list();
+  assert.deepEqual(listed.threads.map(item => item.id).sort(), [ids[0], ids[2]].sort());
+  assert.deepEqual(listed.corrupt, [ids[1]]);
+  await room.pump();
+  assert.equal(L.state.delivered.length, 0, '権限の広いスレッドの未読は届けない');
+  assert.equal((await room.readFull(ids[1])).reason, 'thread-corrupt');
+  // 通常のファイルでないもの（リンク）も同じ。
+  fs.chmodSync(path.join(L.folder, `room-${ids[1]}.json`), 0o600);
+  fs.rmSync(path.join(L.folder, `room-${ids[2]}.json`));
+  fs.symlinkSync(path.join(L.folder, `room-${ids[0]}.json`), path.join(L.folder, `room-${ids[2]}.json`));
+  room = L.start();
+  assert.deepEqual((await room.list()).threads.map(item => item.id).sort(), [ids[0], ids[1]].sort());
+  // 要約のファイルが他人に読める・リンクのときは、要約を使わず本文から作り直す。
+  fs.chmodSync(sidecarOf(L, ids[0]), 0o644);
+  fs.rmSync(sidecarOf(L, ids[1]));
+  fs.writeFileSync(path.join(L.directory, 'outside.json'), '{}');
+  fs.symlinkSync(path.join(L.directory, 'outside.json'), sidecarOf(L, ids[1]));
+  assert.deepEqual((await L.start().list()).threads.map(item => item.id).sort(), [ids[0], ids[1]].sort());
 });
 
 // ---- 所有権 ------------------------------------------------------------------------------------
@@ -213,27 +241,27 @@ test('所有権: 二つの起動が同じ保存先を使うとき、取れなか
   const firstLauncher = launcher(t, directory);
   const secondLauncher = launcher(t, directory);
   const owner = firstLauncher.start();
-  const posted = owner.post({ author: human, text: '@和田 最初の発言' });
+  const posted = await owner.post({ author: human, text: '@和田 最初の発言' });
   assert.equal(posted.ok, true);
   const other = secondLauncher.start();
   const unavailable = (result, operation) => { assert.equal(result.ok, false, operation); assert.equal(result.reason, 'room-owned-elsewhere', operation); assert.ok(result.message.includes('別に起動している'), operation); };
-  unavailable(other.post({ author: human, text: '二つ目の起動からの投稿' }), 'post');
-  unavailable(other.post({ author: resident('ueki', 'Ueki'), threadId: posted.thread, text: '返事' }), 'post (resident)');
-  unavailable(other.list(), 'list');
-  unavailable(other.listForResident(), 'listForResident');
-  unavailable(other.readFull(posted.thread), 'readFull');
-  unavailable(other.readForResident(posted.thread), 'readForResident');
-  unavailable(other.stop(posted.thread), 'stop');
+  unavailable((await other.post({ author: human, text: '二つ目の起動からの投稿' })), 'post');
+  unavailable((await other.post({ author: resident('ueki', 'Ueki'), threadId: posted.thread, text: '返事' })), 'post (resident)');
+  unavailable((await other.list()), 'list');
+  unavailable((await other.listForResident()), 'listForResident');
+  unavailable((await other.readFull(posted.thread)), 'readFull');
+  unavailable((await other.readForResident(posted.thread)), 'readForResident');
+  unavailable((await other.stop(posted.thread)), 'stop');
   await other.pump();
   assert.equal(secondLauncher.state.delivered.length, 0, '取れなかった起動は配達を始めない');
-  assert.equal(owner.readFull(posted.thread).thread.messages.length, 1);
+  assert.equal((await owner.readFull(posted.thread)).thread.messages.length, 1);
   await owner.pump();
   assert.deepEqual(firstLauncher.state.delivered.map(item => item.id), ['wada'], '取れた起動は配達する');
-  assert.equal(owner.readFull(posted.thread).thread.deliveries[0].state, 'delivered');
+  assert.equal((await owner.readFull(posted.thread)).thread.deliveries[0].state, 'delivered');
   // 取れた起動が手放せば（終了すれば）、もう一方が取り直して使える。
   firstLauncher.state.files.releaseOwnership();
-  assert.equal(other.readFull(posted.thread).ok, true);
-  assert.equal(other.post({ author: human, threadId: posted.thread, text: '引き継いだ起動の投稿' }).ok, true);
+  assert.equal((await other.readFull(posted.thread)).ok, true);
+  assert.equal((await other.post({ author: human, threadId: posted.thread, text: '引き継いだ起動の投稿' })).ok, true);
 });
 
 // 別プロセスが所有権を握る。標準入力が閉じる・終了させられるまで握り続け、子プロセス（ペインの CLI に当たる）を残して終われる。
@@ -270,8 +298,8 @@ test('所有権: 別プロセスが握っている間は取れない（待たな
   assert.ok(Date.now() - startedAt < 1000, '待たずに断る');
   // 相談ルームとしても、別プロセスが握っている間は使えない。
   const L = launcher(t, directory);
-  assert.equal(L.start().post({ author: human, text: '投稿' }).reason, 'room-owned-elsewhere');
-  assert.equal(fs.existsSync(path.join(directory, 'resident-agents', 'room-index.json')), false, '取れなかった起動は何も書かない');
+  assert.equal((await L.start().post({ author: human, text: '投稿' })).reason, 'room-owned-elsewhere');
+  assert.deepEqual(fs.existsSync(path.join(directory, 'resident-agents')) ? fs.readdirSync(path.join(directory, 'resident-agents')).filter(name => name.startsWith('room-') && name !== 'room-owner.lock') : [], [], '取れなかった起動は何も書かない');
   // 強制終了。握っていたプロセスの子（ペインの CLI に当たる）は生き残るが、ロックは受け継がれない。
   holder.child.kill('SIGKILL');
   await exited(holder.child);
@@ -287,14 +315,14 @@ test('所有権: 二つの起動からの保存が競合しない。握れなか
   const first = launcher(t, directory);
   const second = launcher(t, directory);
   const a = first.start();
-  const posted = a.post({ author: resident('ueki', 'Ueki'), text: '@和田 相談です' });
+  const posted = await a.post({ author: resident('ueki', 'Ueki'), text: '@和田 相談です' });
   const b = second.start();
   // 取れなかった側の周期処理（pump）と、人向けの入口からの保存は、何も書かない。
   await b.pump();
-  b.stop(posted.thread);
-  b.post({ author: human, threadId: posted.thread, text: '取れなかった側からの投稿' });
-  a.post({ author: resident('wada', '和田'), threadId: posted.thread, text: '@Ueki 了解です' });
-  assert.equal(a.stop(posted.thread).ok, true);
+  await b.stop(posted.thread);
+  await b.post({ author: human, threadId: posted.thread, text: '取れなかった側からの投稿' });
+  await a.post({ author: resident('wada', '和田'), threadId: posted.thread, text: '@Ueki 了解です' });
+  assert.equal((await a.stop(posted.thread)).ok, true);
   await b.pump();
   const stored = JSON.parse(fs.readFileSync(path.join(first.folder, `room-${posted.thread}.json`), 'utf8'));
   assert.deepEqual(stored.messages.map(item => item.text), ['@和田 相談です', '@Ueki 了解です']);

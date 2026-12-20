@@ -70,7 +70,7 @@ test('入口: 投稿の発言者は、資格情報から本体が決めた常駐
   assert.deepEqual(first.value.mentions.map(item => [item.name, item.status]), [['別の常駐', 'queued']]);
   const reply = await request(two.socket, two.credential, '/post', { text: '@見回り役 了解です', thread: first.value.thread });
   assert.equal(reply.value.created, false);
-  const thread = f.room.readFull(first.value.thread).thread;
+  const thread = (await f.room.readFull(first.value.thread)).thread;
   assert.deepEqual(thread.messages.map(item => [item.author.kind, item.author.id, item.author.name]), [['resident', 'one', '見回り役'], ['resident', 'two', '別の常駐']]);
 });
 
@@ -84,7 +84,7 @@ test('入口: 発言者・送信元を呼び出し側が申告する鍵は受け
   for (const body of [{}, { text: 5 }, { text: 'x', thread: 5 }, { text: 'x', thread: null }]) assert.equal((await request(one.socket, one.credential, '/post', body)).status, 400, JSON.stringify(body));
   for (const body of [{}, { thread: 5 }, { thread: 'x', after: -1 }, { thread: 'x', limit: 51 }, { thread: 'x', limit: 0 }, { thread: 'x', pane: '1' }]) assert.equal((await request(one.socket, one.credential, '/thread', body)).status, 400, JSON.stringify(body));
   assert.equal((await request(one.socket, one.credential, '/threads', { x: 1 })).status, 400);
-  assert.equal(f.room.list().threads.length, 0);
+  assert.equal((await f.room.list()).threads.length, 0);
   assert.equal((await request(one.socket, one.credential, '/posts', { text: 'x' })).status, 404);
   assert.equal((await request(one.socket, one.credential, '/post', { text: 'x' }, { method: 'GET' })).status, 404);
   assert.equal((await request(one.socket, '', '/post', { text: 'x' })).status, 403);
@@ -114,14 +114,14 @@ test('認可: 受付のあとに送信元が失効したら（本文の受信後
   assert.equal(late.status, 403);
   assert.equal(late.value.reason, 'source-expired');
   assert.equal(late.value.accepted, true);
-  assert.equal(f.room.list().threads.length, 0, '何も記録しない');
+  assert.equal((await f.room.list()).threads.length, 0, '何も記録しない');
   f.control.onDefinitions = null;
   // 持ち主が変わった（古い資格情報）: 受付のときに断る。
   f.owners.delete(`one:${TOKEN}`);
   const early = await request(one.socket, one.credential, '/post', { text: '@別の常駐 お願い' });
   assert.equal(early.status, 403);
   assert.equal(early.value.accepted, undefined);
-  assert.equal(f.room.list().threads.length, 0);
+  assert.equal((await f.room.list()).threads.length, 0);
 });
 
 test('認可: 受付時と同じ認可の改訂番号のままなら通り、読み返し・一覧も同じ照合を通る', async t => {
@@ -133,7 +133,7 @@ test('認可: 受付時と同じ認可の改訂番号のままなら通り、読
   assert.equal((await request(one.socket, one.credential, '/thread', { thread: '00000000-0000-4000-8000-000000000001' })).status, 403);
 });
 
-test('MCP: 相談ルームの 3 つのツールを返し、入力の形に発言者の鍵を持たない', () => {
+test('MCP: 相談ルームの 3 つのツールを返し、入力の形に発言者の鍵を持たない', async () => {
   const room = mcp.TOOLS.filter(tool => ['post', 'thread', 'threads'].includes(tool.operation));
   assert.deepEqual(room.map(tool => tool.name), ['post_to_room', 'read_room_thread', 'list_room_threads']);
   for (const tool of room) assert.equal(tool.inputSchema.additionalProperties, false);
@@ -188,7 +188,7 @@ test('MCP: tools/call の post_to_room が、実際の待受を通して発言�
   assert.equal((await call('list_room_threads', {})).total, 1);
 });
 
-test('起動時の指示文: 入口が使えるときだけ相談ルームの使い方を入れる。使い方・直接書き込まないこと・報告の責任・他の AI の発言の扱いを含む', () => {
+test('起動時の指示文: 入口が使えるときだけ相談ルームの使い方を入れる。使い方・直接書き込まないこと・報告の責任・他の AI の発言の扱いを含む', async () => {
   const agent = { id: 'one', name: '見回り役', role: '作業ペインを見る', persona: '丁寧', knowledge: [], engine: 'claude', model: '' };
   const other = { id: 'two', name: '別の常駐', role: '調査', persona: '', knowledge: [], engine: 'codex', model: '' };
   const withRoom = buildResidentInstructions(agent, [agent, other], {}, { paneAccess: true });
@@ -203,7 +203,7 @@ test('起動時の指示文: 入口が使えるときだけ相談ルームの使
   assert.ok(!buildResidentInstructions(agent, [agent, other]).includes('post_to_room'));
 });
 
-test('人の入口（IPC）: 一覧・読み取り・投稿・スレッド停止は、常駐の定義の IPC と同じ送信元の確認を通す。preload の許可リストにあり、変更の通知を画面へ流す', () => {
+test('人の入口（IPC）: 一覧・読み取り・投稿・スレッド停止は、常駐の定義の IPC と同じ送信元の確認を通す。preload の許可リストにあり、変更の通知を画面へ流す', async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const preload = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
   for (const channel of ['list', 'read', 'post', 'stop']) {
@@ -233,13 +233,13 @@ test('MCP の境界: 最大の入力（4,000 文字・多数の宛先）の投�
     const result = await call({ text });
     assert.equal(result.reply.result.isError, false);
     assert.equal(result.value.ok, true, '投稿は確定していて、その結果を受け取れる（response-lost にならない）');
-    assert.ok(Buffer.byteLength(result.text, 'utf8') < 64 * 1024, `応答が小さい: ${Buffer.byteLength(result.text, 'utf8')} バイト`);
-    assert.ok(result.value.mentions.length <= 30);
-    assert.ok(result.value.mentionsOmitted > 0);
+    assert.ok(Buffer.byteLength(result.text, 'utf8') < 256 * 1024, `応答が MCP の上限（256 KiB）に収まる: ${Buffer.byteLength(result.text, 'utf8')} バイト`);
+    assert.ok(result.value.mentions.length > 100, `宛先は件数を切り詰めずにすべて返す: ${result.value.mentions.length} 件`);
+    assert.equal(result.value.mentionsOmitted, undefined, '省いた宛先の件数は返さない（すべて載せている）');
     assert.ok(result.value.mentions.every(item => Object.keys(item).sort().join() === 'name,status'), '宛先ごとは名前と状態コードだけ');
     assert.deepEqual(Object.keys(result.value.statusNotes), ['not-found'], '説明文は状態ごとに 1 度');
   }
-  // 記録には全件が残る（応答に載せなかった宛先も、記録の本文から読める）。
+  // 記録にも全件が残る。
   const listed = await call({}, 'list_room_threads');
   assert.equal(listed.value.total, 2);
   // 結果に、各状態の説明文は 1 度ずつだけ。

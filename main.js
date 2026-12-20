@@ -911,6 +911,7 @@ const residentRoom = require('./utils/residentRoom').createResidentRoom({
     } finally { release(); }
   },
   maxRounds: () => (liveConfig ? liveConfig.residentRoomMaxRounds : undefined),
+  stopMark: id => (residentRuntime ? residentRuntime.stopRevision(id) : 0),
   notify: ({ threadId }) => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:changed', { threadId }); },
 });
 const residentPaneAccess = require('./utils/residentPaneAccess').createResidentPaneAccess({
@@ -4090,6 +4091,7 @@ function startResidents() {
       && conditionalTerminalInput.isCurrent(id, { agentGeneration: agentGenerations.get(id), screenIdentifier: state.screenIdentifier }),
     notify: notifyResidentState,
     handoff: createResidentHandoffDeps(),
+    beforeResume: id => residentRoom.settleStop(id),
   });
   residentAdapter.setRuntime(residentRuntime);
   reconcileResidents({ cleanup: true });
@@ -4189,7 +4191,22 @@ ipcMain.handle('resident-room:stop', (event, threadId) => {
   assertResidentDefinitionSender(event);
   return residentRoom.stop(threadId);
 });
-app.on('before-quit', () => { clearInterval(residentTimer); residentRoom.close(); residentRuntime?.close(); residentPaneAccess.close(); });
+// 終了するときは、相談ルームの受け付け済みの保存（ワーカーで行う）がすべて終わるのを待つ（最長 5 秒）。終わったら、あらためて終了する。
+let residentRoomDrained = false;
+let residentRoomDraining = false;
+app.on('before-quit', (event) => {
+  clearInterval(residentTimer);
+  residentRuntime?.close();
+  residentPaneAccess.close();
+  if (residentRoomDrained) return;
+  event.preventDefault();
+  if (residentRoomDraining) return;
+  residentRoomDraining = true;
+  const limit = new Promise(resolve => setTimeout(resolve, 5000).unref());
+  Promise.race([residentRoom.close(), limit])
+    .catch(error => console.error('Resident room close:', error.message))
+    .finally(() => { residentRoomDrained = true; app.quit(); });
+});
 
 // renderer 初期化完了 → config.additionalPanes に従って追加ペインを順次作成
 let additionalPanesCreated = false;

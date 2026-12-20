@@ -4,6 +4,7 @@ const path = require('node:path');
 // 常駐エージェント同士の相談ルーム（#734）の E2E で使う偽の CLI（claude / codex）を、隔離した HOME へ置く。
 // resident-pane-access-cli.js（#732）の常駐の動きに、入力欄を足したもの。
 //   - 起動引数の MCP サーバー設定から MCP サーバーを起動し、HOME の trigger.json（{as: 常駐の名前, steps: [{tool, args}]}）の手順で、ツールを呼ぶ。結果は HOME の room-results.json。
+//   - room-received.jsonl の display は、Enter の直前の入力欄の見え方（plain: そのまま・clipped: Codex の縦スクロール・folded: 1 行に折り畳み）。
 //   - 入力欄を描く（Claude Code は ❯ と罫線とフッター、Codex は › と下 2 行）。貼り付けを入力欄へ映し、Enter で受け取った文を room-received.jsonl（{name, text}）に残して欄を空にする。
 //     本物の CLI と同じく、アプリが貼り付けた文だけが入力欄に入る。偽 CLI 同士が互いのペインへ書き込むことはない。
 const SOURCE = `#!${process.execPath}
@@ -27,15 +28,27 @@ function myName() {
   return (fs.readFileSync(file, 'utf8').match(/^名前: (.*)$/m) || [])[1];
 }
 const name = myName();
-let typed = ''; let pasting = null; let folded = null; let pasteCount = 0;
+let typed = ''; let pasting = null; let folded = null; let pasteCount = 0; let display = 'plain';
 // 入力枠は画面の下に固定する。Claude Code は枠の下に罫線と案内、Codex は枠の下に空行と案内（最後の 2 行）。
 const widthOf = text => [...text].reduce((n, c) => n + (c.charCodeAt(0) > 0x2e80 ? 2 : 1), 0);
+// 貼り付けを 1 行に折り畳む基準。
+//   Claude Code: 改行が 20 を超えたら折り畳む。記録は、3 行の本文を折り畳まない（claude-paste.json）・+24 lines を折り畳む（claude-long-paste.json）まで。その間の境目は未確認で、20 は仮置き。
+//   Codex: 1,000 文字を超えたら折り畳む。記録は、2,225・2,915 文字を折り畳む（codex-envelope-long-paste.json・codex-long-paste.json）まで。1,000 は記録でなく依頼の指定で、この環境では未確認。
+const foldsPaste = text => engine === 'claude' ? text.split('\\n').length - 1 > 20 : [...text].length > 1000;
 const draw = () => {
-  // 長い貼り付けは、本物の CLI と同じく 1 行に折り畳んで表示する（Claude Code は [Pasted text #N +M lines]、Codex は [Pasted Content N chars]）。折り畳まない文は、本物と同じく画面の幅で折り返す。
+  // 貼り付けの表示は、採取記録（tests/fixtures/pane-send。説明は docs/specification-pane-send.md）に合わせる。折り畳まない文は、画面の幅で折り返す。
   const cols = process.stdout.columns || 80;
   const wrap = line => { const out = ['']; let width = 0; for (const c of line) { const w = widthOf(c); if (width + w > cols - 3) { out.push(''); width = 0; } out[out.length - 1] += c; width += w; } return out; };
-  const rows = folded ? [folded] : typed ? typed.split('\\n').flatMap(wrap) : [''];
+  let rows = folded ? [folded] : typed ? typed.split('\\n').flatMap(wrap) : [''];
   const total = process.stdout.rows || 24;
+  // Codex は、入力欄の高さに収まらない分を縦にスクロールし、見えている先頭行の右端に ↑ を出して末尾側だけを見せる（codex-envelope-paste.json）。
+  // 入力欄の高さは、記録の 35 行の端末で 19 行（13〜31 行目）。端末の行数との関係は記録が 1 点だけで未確認のため、端末が低くなった分だけ入力欄も低くなる（行数 - 16 行、最大 19 行、最小 3 行）と仮置きする。
+  const codexMax = Math.max(3, Math.min(19, total - 16));
+  const clipped = engine === 'codex' && rows.length > codexMax;
+  if (clipped) rows = rows.slice(-codexMax);
+  display = folded ? 'folded' : clipped ? 'clipped' : 'plain';
+  // Claude Code の入力欄は上へ伸びる。画面に収まらない分の見え方は記録が無く未確認のため、末尾側だけを描く。
+  if (engine === 'claude') rows = rows.slice(-(total - 3));
   let out = '\\x1b[?2004h\\x1b[2J\\x1b[HFAKE-ROOM ' + name;
   let cursorRow; let cursorColumn;
   if (engine === 'claude') {
@@ -47,6 +60,7 @@ const draw = () => {
   } else {
     const start = total - 2 - rows.length;
     out += '\\x1b[' + start + ';1H› ' + rows[0];
+    if (clipped) out += '\\x1b[' + start + ';' + cols + 'H↑';
     rows.slice(1).forEach((row, i) => { out += '\\x1b[' + (start + 1 + i) + ';3H' + row; });
     out += '\\x1b[' + total + ';1H  100% context left';
     cursorRow = start + rows.length - 1; cursorColumn = 3 + widthOf(rows[rows.length - 1]);
@@ -62,13 +76,13 @@ process.stdin.on('data', data => {
   while (text) {
     if (pasting !== null) {
       const end = text.indexOf('\\x1b[201~');
-      if (end < 0) { pasting += text; text = ''; } else { const added = pasting + text.slice(0, end); const empty = !typed; typed += added; pasting = null; if (empty && [...added].length > 400) folded = engine === 'claude' ? '[Pasted text #' + (++pasteCount) + ' +' + (added.split('\\n').length - 1) + ' lines]' : '[Pasted Content ' + [...added].length + ' chars]'; text = text.slice(end + 6); }
+      if (end < 0) { pasting += text; text = ''; } else { const added = pasting + text.slice(0, end); const empty = !typed; typed += added; pasting = null; if (empty && foldsPaste(added)) folded = engine === 'claude' ? '[Pasted text #' + (++pasteCount) + ' +' + (added.split('\\n').length - 1) + ' lines]' : '[Pasted Content ' + [...added].length + ' chars]'; text = text.slice(end + 6); }
       continue;
     }
     const start = text.indexOf('\\x1b[200~');
     if (start >= 0) { typed += text.slice(0, start); pasting = ''; text = text.slice(start + 6); continue; }
     for (const ch of text) {
-      if (ch === '\\r') { if (typed) fs.appendFileSync(path.join(home,'room-received.jsonl'), JSON.stringify({ name, engine, text: typed }) + '\\n'); typed = ''; folded = null; }
+      if (ch === '\\r') { if (typed) fs.appendFileSync(path.join(home,'room-received.jsonl'), JSON.stringify({ name, engine, text: typed, display }) + '\\n'); typed = ''; folded = null; }
       else if (ch >= ' ') typed += ch;
     }
     text = '';

@@ -167,10 +167,85 @@ test('長い複数行の本文が、Claude Code の折り畳み表示（[Pasted 
   assert.equal(h.enters.length, 1);
 });
 
-test('長い複数行の本文が、Codex の折り畳み表示（[Pasted Content N chars]）になっても、届いたとする', async () => {
-  const text = longRoomText();
-  const codex = (field, id) => screen(field, id, { engine: 'codex', lines: [{ text: `› ${field}` }, { text: '' }, { text: '  100% context left' }], cursorX: 2 + field.length });
-  const h = harness({ echoes: [codex(`[Pasted Content ${[...text].length} chars]`, 'b')] });
-  assert.equal(await h.deliver('1', text, codex('', 'a')), 'delivered');
+// 長い新着（1,000 文字を超える）。複数の発言が続く。
+const longMessages = () => Array.from({ length: 4 }, (_, i) => ({ seq: i + 1, at: 1000 + i, author: { kind: 'resident', name: '相談役A' },
+  text: `@相談役B ${i + 1} 件目の調査をお願いします。${'結果は設定と手順の両方について、できるだけ詳しく教えてください。'.repeat(3)}` }));
+const longNewMessages = () => require('../utils/residentRoomText').composeNewMessages({ thread: { id: '30036111-4767-4507-b0b1-87dfbd1bc69c' }, messages: longMessages(), randomHex: () => 'cda0fc216627' }).text;
+const roomTexts = () => ({ short: longRoomText(), notice: require('../utils/residentRoomText').composeLimitNotice({ thread: { id: '30036111-4767-4507-b0b1-87dfbd1bc69c' }, rounds: 6 }) });
+
+// Codex の画面。入力欄の見え方は、偽 CLI（tests/e2e/helpers/resident-room-cli.js）と採取記録（tests/fixtures/pane-send/codex-envelope-paste.json）に合わせる。
+//   折り畳まないときは、画面の幅で折り返す。入力欄の高さに収まらないときは、末尾側だけを見せ、先頭の見えている行の右端に ↑ を出し、カーソルは末尾に置く。下の 2 行は案内。
+const widthOf = text => [...text].reduce((n, c) => n + (c.charCodeAt(0) > 0x2e80 ? 2 : 1), 0);
+const wrapRows = (text, cols) => text.split('\n').flatMap(line => { const out = ['']; let width = 0; for (const c of line) { const w = widthOf(c); if (width + w > cols - 3) { out.push(''); width = 0; } out[out.length - 1] += c; width += w; } return out; });
+function codexScreen(text, { rows = 24, cols = 80, id = 'b', maxRows = Math.max(3, Math.min(19, rows - 16)) } = {}) {
+  let field = wrapRows(text, cols);
+  const clipped = field.length > maxRows;
+  if (clipped) field = field.slice(-maxRows);
+  const first = rows - 3 - field.length;
+  const lines = Array.from({ length: rows }, () => ({ text: '' }));
+  field.forEach((row, i) => { lines[first + i] = { text: i === 0 ? `› ${row}` : `  ${row}` }; });
+  if (clipped) lines[first] = { text: lines[first].text.padEnd(cols - widthOf('↑') - (widthOf(lines[first].text) - lines[first].text.length)) + '↑' };
+  lines[rows - 1] = { text: '  100% context left' };
+  return { engine: 'codex', status: 'idle', lastOutputTime: 0, bracketedPaste: true, screenIdentifier: id, screenIdentifierGeneration: 1,
+    cursorY: first + field.length - 1, cursorX: 2 + widthOf(field[field.length - 1]), lines, clipped };
+}
+const emptyCodex = () => codexScreen('', { id: 'a' });
+// 折り畳まれず縦にスクロールした表示の画面を使う、配達の流れ。
+const codexHarness = (screens, options = {}) => harness({ echoes: screens, ...options });
+
+test('実際の新着の文が Codex の縦スクロールの表示（先頭の行の右端に ↑・末尾側だけ）になっても、届いたとする。端末の大きさは複数', async () => {
+  const text = roomTexts().short;
+  for (const size of [{ rows: 24, cols: 80 }, { rows: 30, cols: 100 }, { rows: 35, cols: 100 }, { rows: 50, cols: 120 }]) {
+    const shown = codexScreen(text, size);
+    if (size.rows === 24) assert.ok(shown.clipped, '小さいペインでは入力欄に収まらず、縦にスクロールする');
+    if (shown.clipped) assert.ok(shown.lines.some(line => /↑$/.test(line.text)), '先頭の見えている行の右端に ↑');
+    const h = codexHarness([shown]);
+    assert.equal(await h.deliver('1', text, emptyCodex()), 'delivered', JSON.stringify(size));
+    assert.equal(h.enters.length, 1);
+  }
+});
+
+test('縦スクロールの表示のどこかに別の文字が混ざったとき（途中・末尾の後ろ・別の行）は、届いたとせず Enter を送らない', async () => {
+  const text = roomTexts().short;
+  const shown = codexScreen(text, { rows: 24, cols: 80 });
+  assert.ok(shown.clipped);
+  const withLine = (index, change) => ({ ...shown, lines: shown.lines.map((line, i) => i === index ? { text: change(line.text) } : line) });
+  const lastRow = shown.cursorY;
+  const cases = {
+    '途中の 1 文字が違う': withLine(lastRow - 3, value => value.replace(/[ぁ-ん一-龠]/u, 'X')),
+    '末尾の後ろに足された': withLine(lastRow, value => `${value} 人が打った文字`),
+    '別の行に足された': { ...withLine(lastRow + 1, () => '  人が打った行'), cursorY: lastRow },
+  };
+  for (const [label, screenValue] of Object.entries(cases)) {
+    assert.notDeepEqual(screenValue.lines, shown.lines, `${label}: 画面を実際に変えている`);
+    const h = codexHarness([screenValue]);
+    assert.notEqual(await h.deliver('1', text, emptyCodex()), 'delivered', label);
+    assert.equal(h.enters.length, 0, label);
+  }
+});
+
+test('1,000 文字を超える新着（複数の発言）が Codex の折り畳み表示（[Pasted Content N chars]）になっても、届いたとする', async () => {
+  const text = longNewMessages();
+  assert.ok([...text].length > 1000 && text.includes('\n'));
+  const folded = codexScreen(`[Pasted Content ${[...text].length} chars]`);
+  const h = codexHarness([folded]);
+  assert.equal(await h.deliver('1', text, emptyCodex()), 'delivered');
   assert.equal(h.enters.length, 1);
+  const wrongCount = codexHarness([codexScreen(`[Pasted Content ${[...text].length - 1} chars]`)]);
+  assert.notEqual(await wrongCount.deliver('1', text, emptyCodex()), 'delivered', '文字数が違う折り畳み表示は、今回の貼り付けとして認めない');
+  assert.equal(wrongCount.enters.length, 0);
+});
+
+test('往復の上限の通知（短い文）が、折り返した表示で届く。Claude Code・Codex とも', async () => {
+  const text = roomTexts().notice;
+  const codexShown = codexScreen(text, { rows: 24, cols: 80 });
+  assert.equal(codexShown.clipped, false, '短い通知は折り畳まれず、縦スクロールもしない');
+  const codex = codexHarness([codexShown]);
+  assert.equal(await codex.deliver('1', text, emptyCodex()), 'delivered');
+  const wrapped = wrapRows(text, 80);
+  assert.ok(wrapped.length > text.split('\n').length, '画面の幅で折り返している');
+  const claudeShown = screen('', 'b', { lines: [{ text: `❯ ${wrapped[0]}` }, ...wrapped.slice(1).map(row => ({ text: `  ${row}` })), { text: '────' }, { text: '? for shortcuts' }], cursorY: wrapped.length - 1, cursorX: 2 + widthOf(wrapped[wrapped.length - 1]) });
+  const claude = harness({ echoes: [claudeShown] });
+  assert.equal(await claude.deliver('1', text, screen('')), 'delivered');
+  assert.equal(claude.enters.length, 1);
 });

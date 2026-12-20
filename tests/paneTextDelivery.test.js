@@ -6,23 +6,28 @@ const { createPaneTextDelivery } = require('../utils/paneTextDelivery');
 const screen = (text, id = 'a', extra = {}) => ({ engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2 + text.length, cursorY: 0, screenIdentifier: id, screenIdentifierGeneration: 1,
   lines: [{ text: `❯ ${text}` }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
 // 画面の流れ: 貼り付け後の応答（echoes）を順に返し、Enter のあとは入力欄が空の画面を返す。
-function harness({ echoes = [screen('依頼', 'b')], change = null, afterEnter = null, clearWorks = true, enterRejected = false } = {}) {
+function harness({ echoes = [screen('依頼', 'b')], change = null, afterEnter = null, clearWorks = true, enterRejected = false, render = false, onSleep = null } = {}) {
   const writes = [];
   const enters = [];
   let version = 0;
   let generation = 1;
   let step = 0;
   let cleared = false;
+  let renderGeneration = 1; // 画面の文書の世代（render: true のときだけ照合する）。応答には、要求した時点の世代を本体が付ける。
+  let sleeps = 0;
   const pty = { write: data => { writes.push(data); if (data === '\x15' && clearWorks) cleared = true; } };
   const deliver = createPaneTextDelivery({
-    getPty: () => pty, getGeneration: () => generation, getWriteVersion: () => version, sleep: async () => {},
+    getPty: () => pty, getGeneration: () => generation, getWriteVersion: () => version, getRenderGeneration: render ? () => renderGeneration : undefined,
+    sleep: async () => { sleeps += 1; if (onSleep) onSleep(sleeps, { nextRender: () => { renderGeneration += 1; } }); },
     requestScreen: async () => {
-      if (change) change({ bump: () => { version += 1; }, nextGeneration: () => { generation += 1; } });
-      if (cleared) return screen('', 'c');
-      if (enters.length) return afterEnter ? afterEnter() : screen('', 'd');
+      const requested = renderGeneration;
+      if (change) change({ bump: () => { version += 1; }, nextGeneration: () => { generation += 1; }, nextRender: () => { renderGeneration += 1; } });
+      const stamp = value => (render && value ? { ...value, renderGeneration: requested } : value);
+      if (cleared) return stamp(screen('', 'c'));
+      if (enters.length) return stamp(afterEnter ? afterEnter() : screen('', 'd'));
       const value = echoes[Math.min(step, echoes.length - 1)];
       step += 1;
-      return value;
+      return stamp(value);
     },
     guard: { isCurrent: (id, expected) => expected.agentGeneration === generation, capture: () => ({ screenIdentifier: 'a2' }), writeEnter: request => { if (enterRejected) return { ok: false, reason: 'screen-changed' }; enters.push(request); return { ok: true }; } },
   });
@@ -95,4 +100,53 @@ test('検査の時点で画面が古い・空の文・制御文字・別の世�
   assert.equal(await h.deliver('1', '依頼', screen('', 'a', { bracketedPaste: false })), 'not-sent');
   assert.equal(await h.deliver('1', '依頼', screen(''), { shouldContinue: () => false }), 'not-sent');
   assert.deepEqual(h.writes, []);
+});
+
+// ---- 画面の文書の世代（A12） --------------------------------------------------------------------
+const stamped = (value, generation = 1) => ({ ...value, renderGeneration: generation });
+
+test('世代を照合する環境でも、世代が変わらなければ、これまでどおり届く', async () => {
+  const h = harness({ render: true });
+  assert.equal(await h.deliver('1', '依頼', stamped(screen(''))), 'delivered');
+  assert.equal(h.enters.length, 1);
+});
+
+test('貼り付けの前の画面が消えた文書のものなら、何も書かない', async () => {
+  const h = harness({ render: true });
+  assert.equal(await h.deliver('1', '依頼', stamped(screen(''), 0)), 'not-sent');
+  assert.deepEqual(h.writes, []);
+});
+
+test('本文を貼り付けたあと、反映待ちの途中で世代が変わったら、Enter も Ctrl+U も書かず確認できないとして返す', async () => {
+  const h = harness({ render: true, change: control => control.nextRender() });
+  assert.equal(await h.deliver('1', '依頼', stamped(screen(''))), 'unconfirmed');
+  assert.equal(h.enters.length, 0);
+  assert.deepEqual(h.writes, ['\x1b[200~依頼\x1b[201~']);
+});
+
+test('反映を確かめたあと、Enter の直前までに世代が変わったら、Enter も Ctrl+U も書かない', async () => {
+  // 反映の確認（2 回目の待ち）の直後、Enter を書く前の待ちで文書が切り替わる。
+  const h = harness({ render: true, onSleep: (count, control) => { if (count === 2) control.nextRender(); } });
+  assert.equal(await h.deliver('1', '依頼', stamped(screen(''))), 'unconfirmed');
+  assert.equal(h.enters.length, 0);
+  assert.equal(h.writes.includes('\x15'), false);
+});
+
+test('取りやめて取り除く途中で世代が変わったら、Ctrl+U を書かず確認できないとして返す。消えた文書の確認結果では取り除かない', async () => {
+  let go = true;
+  const h = harness({ render: true, change: control => control.nextRender() }); // 画面を取り直す間に文書が切り替わる
+  assert.equal(await h.deliver('1', '依頼', stamped(screen('')), { shouldContinue: () => { const value = go; go = false; return value; } }), 'unconfirmed');
+  assert.equal(h.writes.includes('\x15'), false);
+  assert.equal(h.enters.length, 0);
+});
+
+test('Enter のあと、受理の確認の途中で世代が変わったら、届いたとせず確認できないとして返す（再送しない）', async () => {
+  const h = harness({ render: true, afterEnter: () => screen('', 'd'), onSleep: (count, control) => { if (count >= 3) control.nextRender(); } });
+  assert.equal(await h.deliver('1', '依頼', stamped(screen(''))), 'unconfirmed');
+  assert.equal(h.enters.length, 1);
+});
+
+test('世代を渡さない環境（既存の呼び出し）は、世代を照合せずこれまでどおり動く', async () => {
+  const h = harness();
+  assert.equal(await h.deliver('1', '依頼', screen('')), 'delivered');
 });

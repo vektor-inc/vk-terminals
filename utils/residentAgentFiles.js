@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { isValidConversationId, isValidModelForEngine } = require('../renderer/claudeModel');
+const { SERVER_NAME, TOOLS } = require('./residentPaneMcp');
 
 function agentKey(id) {
   if (typeof id !== 'string' || !id) throw new Error('invalid resident id');
@@ -155,15 +156,31 @@ function createResidentFiles(dataDirectory) {
       for (const file of Object.values(paths)) fs.rmSync(file, { force: true });
       const prefix = agentKey(id) + '-';
       for (const name of fs.readdirSync(directory)) {
-        if (name.startsWith(prefix) && /^[a-f0-9-]+(?:\.launch(?:\.result|\.log)?|\.handoff)$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
+        if (name.startsWith(prefix) && /^[a-f0-9-]+(?:\.launch(?:\.result|\.log|\.access)?|\.handoff)$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
       }
     },
   };
 }
 
+// 常駐エージェントへ渡す、ほかのペインの入口（#732）の設定。起動引数だけで渡し、利用者の ~/.claude・~/.codex の設定ファイルは書き換えない。
+// 許可するのは入口のツールだけ（Claude Code は --allowedTools、Codex はそのツールの approval_mode）。ほかの操作の許可・サンドボックス・承認方針には触れない。
+// 可変長の引数（--allowedTools・--mcp-config）が後ろの位置引数（最初の発言）を飲み込まないよう、Claude Code では必ず `=` の形で 1 つの値として渡す。
+function isSafePath(value) { return typeof value === 'string' && path.isAbsolute(value) && !/[\x00-\x1f\x7f]/.test(value); }
+function paneAccessArguments(engine, paneAccess) {
+  if (!paneAccess || ![paneAccess.command, paneAccess.script, paneAccess.accessFile].every(isSafePath)) throw new Error('invalid resident pane access');
+  const server = { command: paneAccess.command, args: [paneAccess.script, paneAccess.accessFile], env: { ELECTRON_RUN_AS_NODE: '1' } };
+  if (engine === 'claude') {
+    return [`--mcp-config=${JSON.stringify({ mcpServers: { [SERVER_NAME]: server } })}`, `--allowedTools=${TOOLS.map(tool => `mcp__${SERVER_NAME}__${tool.name}`).join(',')}`];
+  }
+  const key = `mcp_servers.${SERVER_NAME}`;
+  const args = ['-c', `${key}.command=${JSON.stringify(server.command)}`, '-c', `${key}.args=${JSON.stringify(server.args)}`, '-c', `${key}.env={ELECTRON_RUN_AS_NODE=${JSON.stringify('1')}}`];
+  for (const tool of TOOLS) args.push('-c', `${key}.tools.${tool.name}.approval_mode="approve"`);
+  return args;
+}
+
 /** シェル文字列へ内容を埋め込まず、spawn に渡す引数配列を作る。 */
 function buildResidentArguments({ engine, model, instructionsFile, conversationId = null,
-  sessionId, defaultModel, definitionChanged = false, supportsSnapshot = false }) {
+  sessionId, defaultModel, definitionChanged = false, supportsSnapshot = false, paneAccess = null }) {
   if (!['claude', 'codex'].includes(engine) || typeof model !== 'string' || (model && !isValidModelForEngine(engine, model))) throw new Error('invalid resident engine/model');
   if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('invalid resident conversation');
   let selectedModel = model;
@@ -177,6 +194,7 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
     if (!supportsSnapshot) throw Object.assign(new Error('Claude Code を最新版に更新してから、アプリを起動し直してください。'), { reason: 'claude-outdated' });
     if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
     args.push('--system-prompt-snapshot', 'off', '--append-system-prompt-file', instructionsFile);
+    if (paneAccess) args.push(...paneAccessArguments(engine, paneAccess));
     if (conversationId) args.push('--resume', conversationId);
     else {
       if (!isValidConversationId(sessionId)) throw new Error('invalid resident session');
@@ -186,6 +204,7 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
     if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
     const directive = `Your role definition is in ${JSON.stringify(instructionsFile)}. Read it before the first response, after compaction, and when notified of an update. Follow its latest contents; they supersede any older role definition in conversation history.`;
     args.push('-c', `developer_instructions=${JSON.stringify(directive)}`);
+    if (paneAccess) args.push(...paneAccessArguments(engine, paneAccess));
     if (conversationId) {
       args.unshift('resume', conversationId);
       if (definitionChanged) args.push('The role definition file has been updated. Read it again now and follow its latest contents.');

@@ -32,9 +32,15 @@ function copyName(name, agents) {
   while (nameError({ id: '', name: candidate }, agents)) candidate = `${base} ${index++}`;
   return candidate;
 }
-function createStore(directory) {
+function createStore(directory, { onRead = () => {} } = {}) {
   const file = path.join(directory, 'resident-agents.json');
+  // 読み取りの結果は、必ず onRead にも渡す（読み取りの失敗を、どの入口で見つけても同じ処理へ渡すため）。
   function read() {
+    const state = readFile();
+    try { onRead(state); } catch (_) { /* 通知の失敗で、読み取りを失敗にしない */ }
+    return state;
+  }
+  function readFile() {
     try {
       const data = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (!data || data.version !== 1 || !Array.isArray(data.agents)) throw new Error('invalid resident agents');

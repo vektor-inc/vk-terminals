@@ -498,7 +498,8 @@ let nextClosePaneRequestId = 1;
 
 // ─── Terminal state & HTTP API ───────────────────────────────────────────────
 const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
-const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR);
+// 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの結果（失敗・内容の変更）は、どの入口で読んでも同じ失効の処理へ渡す。
+const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR, { onRead: state => residentRuntime?.observeDefinitions(state) });
 // 送信元の確認を満たさない呼び出しは、保存先に触れずに拒否する。
 function assertResidentDefinitionSender(event) {
   if (!isInternalBrowserSender(event)) throw new Error('Invalid resident IPC sender');
@@ -796,15 +797,35 @@ const SEND_ENTER_SPLIT_DELAY_MS = 150;
 let cachedStates = {};  // renderer から受け取った状態キャッシュ
 // 通常 API の認証とは分離し、ペイン送信だけに使える資格情報を起動ごとに束縛する。
 const { createPaneSender, createPaneSendBroker } = require('./utils/paneSend');
+// 本体の別の経路（POST /api/send など）が文を送っている間のペイン。paneSend は、その間のペインへは送らない（#732）。
+const externalSends = require('./utils/externalSendTracker').createExternalSendTracker();
 // 個々の問い合わせは期限内だけ有効。別ウィンドウからの応答は受け付けない。
 const paneScreenRequests = new Map();
+// 描画の文書の世代と、いま表示中の文書が画面の要求に答えられるか（utils/screenDocumentTracker.js）。
+// 世代は、主フレームの文書の切り替えの開始・描画プロセスの異常終了・ウィンドウの終了で進む。画面の応答は、要求時の世代・要求時の主フレームと一致するものだけを使い、
+// 本体が応答に世代（renderGeneration）を付ける。pane send と引き継ぎの貼り付けは、本文と Enter の直前に、控えた世代との一致を確かめる（消えた文書の確認結果で書き込まない）。
+const screenDocument = require('./utils/screenDocumentTracker').createScreenDocumentTracker({
+  onAdvance: () => {
+    // 待っている画面の要求は、消えた文書からは応答が来ないため、null で完了させる。
+    for (const pending of [...paneScreenRequests.values()]) pending.finish(null);
+    resetCompositionState();
+  },
+});
+const sameFrame = (a, b) => !!a && !!b && a.processId === b.processId && a.routingId === b.routingId;
+const getRenderGeneration = () => screenDocument.generation();
+// 現在の文書（主フレーム）からの準備完了の通知。
+function markScreenDocumentReady(event) {
+  if (!win || win.isDestroyed()) return;
+  if (!sameFrame(event.senderFrame, win.webContents.mainFrame)) return;
+  screenDocument.ready();
+}
 ipcMain.on('terminal:pane-screen-response', (event, requestId, state) => {
   if (!isInternalBrowserSender(event)) return; // 送信元の確認を、隣の処理と揃える。
   const pending = paneScreenRequests.get(requestId);
-  if (pending && event.sender === pending.sender) pending.finish(state);
+  if (pending && event.sender === pending.sender && sameFrame(event.senderFrame, pending.frame) && pending.generation === getRenderGeneration()) pending.finish(state);
 });
 function requestPaneScreen(id) {
-  if (!win || win.isDestroyed()) return Promise.resolve(null);
+  if (!win || win.isDestroyed() || !screenDocument.isReady()) return Promise.resolve(null);
   const generation = agentGenerations.get(id);
   if (agentLifecycles.get(id, generation) !== 'running') return Promise.resolve(null);
   const snapshot = conditionalTerminalInput.capture(id, generation);
@@ -812,23 +833,35 @@ function requestPaneScreen(id) {
   return new Promise(resolve => {
     const requestId = require('node:crypto').randomUUID();
     const sender = win.webContents;
+    const frame = sender.mainFrame;
+    const requestedGeneration = getRenderGeneration();
     const finish = state => {
       clearTimeout(timer); paneScreenRequests.delete(requestId);
-      resolve(agentLifecycles.get(id, generation) === 'running' ? state : null);
+      // 応答には、本体が世代を付ける（描画側からの値は使わない）。受け取った側は、いまの世代との一致で、消えた文書の応答かを見分ける。
+      resolve(agentLifecycles.get(id, generation) === 'running' && requestedGeneration === getRenderGeneration() && state && typeof state === 'object' ? { ...state, renderGeneration: requestedGeneration } : null);
     };
     const timer = setTimeout(() => finish(null), 700);
-    paneScreenRequests.set(requestId, { sender, finish });
+    paneScreenRequests.set(requestId, { sender, frame: { processId: frame.processId, routingId: frame.routingId }, generation: requestedGeneration, finish });
     try { sender.send('terminal:pane-screen-request', requestId, id, snapshot); }
     catch (_) { finish(null); }
   });
 }
-const paneSendBroker = createPaneSendBroker(createPaneSender({
+const paneSender = createPaneSender({
   getPty: id => ptys.get(id),
   isTargetHeld: id => residentRuntime?.handoff.isHolding(id) === true,
+  // 常駐エージェントのペイン（起動途中・復元直後を含む）へは、この入口から送らない。
+  isResidentTarget: id => isProtectedResidentPane(id),
+  // 利用者が変換中、または本体の別の経路が送信中のペインは、入力欄が空に見えても送らない。
+  getTargetActivity: id => (externalSends.isActive(id) ? 'sending' : (imeComposing.has(String(id)) ? 'composing' : null)),
+  // 宛先の予約を、POST /api/send と共有する。paneSend の送信中は /api/send を断り、/api/send の送信中・余韻の間は paneSend が断る。
+  holdTarget: id => externalSends.holdForPaneSend(id),
+  // 本文を貼り付けたあとに変換が始まった（終わった）場合も、Enter の直前に見つけるため、変換の開始の回数を見る。
+  humanInput: { mark: id => imeStarts.get(String(id)) || 0, changedSince: (id, mark) => (imeStarts.get(String(id)) || 0) !== mark || imeComposing.has(String(id)) },
   requestScreen: requestPaneScreen,
   getSourceName: id => Object.values(cachedStates).find(state => String(state.termId) === id)?.apiTitle,
   audit: require('./utils/paneSendLog').createPaneSendLog(DATA_DIR),
   getGeneration: id => agentGenerations.get(id),
+  getRenderGeneration,
   guard: conditionalTerminalInput,
   getWriteVersion: id => conditionalTerminalInput.getWriteVersion(id),
   getState: id => {
@@ -844,7 +877,41 @@ const paneSendBroker = createPaneSendBroker(createPaneSender({
     });
     return response.body.result === 'delivered';
   },
-}));
+});
+const paneSendBroker = createPaneSendBroker(paneSender);
+// 常駐エージェントがほかのペインを見て、作業ペインへ指示を送る入口（#732）。専用の待受と資格情報で、通常の API とは分ける。
+// 最新の定義（ファイルを読み直して正規化したもの）。読めないときは undefined、定義が無いときは null。
+function latestResidentDefinition(id) {
+  const state = residentAgents.read();
+  if (state.error) return undefined;
+  const agent = state.agents.find(item => item.id === id);
+  return agent ? require('./utils/residentAgents').normalize(agent) : null;
+}
+const residentPaneAccess = require('./utils/residentPaneAccess').createResidentPaneAccess({
+  // 資格情報に結び付いた常駐の「いまの起動」を、本体の持ち主の記録から引く。定義が無い・持ち主が変わっていれば null（失効）。
+  resolveSource: ({ residentId, ownerToken }) => {
+    const termId = residentAdapter?.paneOf({ residentId, ownerToken });
+    if (!termId) return null;
+    // 停止の要求・アプリの終了・持ち主の切り替えも、ランタイムの記録で確かめる（受付時と処理の途中で同じ判定を使う）。
+    // 照合は、最新の定義（latestDefinition。読めない・無いときは不許可）と、起動した CLI の定義の一致、取りやめた候補でないことを含む。
+    // 認可と名前は、1 回の読み取りの結果を両方に使う。
+    const agent = latestResidentDefinition(residentId);
+    const epoch = residentRuntime?.paneAccessEpoch({ residentId, ownerToken, termId }, { definition: agent });
+    if (!Number.isSafeInteger(epoch) || !agent) return null;
+    return {
+      termId, name: agent.name,
+      // 受け付けた時の認可の改訂番号。以後の照合は、この番号のまま一度も無効になっていないことを条件にする。
+      epoch,
+      isCurrent: () => residentAdapter?.paneOf({ residentId, ownerToken }) === termId,
+      inHandoff: () => !!residentRuntime?.handoff.byTermId(termId)?.record.handoff,
+    };
+  },
+  getStates: () => Object.values(cachedStates || {}),
+  isOpen: id => ptys.has(id),
+  isResident: id => isProtectedResidentPane(id),
+  send: paneSender.fromResident,
+  socketDirectory: path.join(DATA_DIR, 'resident-pane-access'),
+});
 let httpServer = null;
 let apiRequireAuthAlwaysRuntime = false;
 let apiServerRuntimeStatus = {
@@ -1972,6 +2039,7 @@ function createWindow() {
     if (internalBrowser === createdBrowser) internalBrowser = null;
     if (win !== createdWindow) return;
     win = null;
+    screenDocument.reset();
     reportedPaneSizes.clear();
     // 作業ペインは止めずに残す。次に作るウィンドウの画面は、起動時の復元の代わりに生きているペインへつなぎ直す。
     reattachLivePanes = true;
@@ -2004,6 +2072,13 @@ function createWindow() {
   win.webContents.on('will-navigate', (event) => { event.preventDefault(); });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
+  // 画面の読み込み直し・描画プロセスの異常終了でも、変換の終了の通知は届かない。
+  // 主フレームの再読み込み・別文書への移動（同じ文書内の移動は除く）でも、描画プロセスの異常終了でも、世代を進める。
+  // 切り替えの開始から現在の文書の準備完了までは、画面の要求に答えない（did-navigate で文書が確定、did-stop-loading で取りやめ・失敗を検知する）。
+  win.webContents.on('did-start-navigation', details => { if (details.isMainFrame && !details.isSameDocument) screenDocument.start(); });
+  win.webContents.on('did-navigate', () => screenDocument.commit());
+  win.webContents.on('did-stop-loading', () => screenDocument.stop());
+  win.webContents.on('render-process-gone', () => screenDocument.reset());
   win.webContents.on('did-finish-load', () => {
     pushMenuUpdate();
     pushWidgetUpdate();
@@ -2806,7 +2881,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
   ptyProcess.onExit(() => {
     stopPromptWatcher();
     outputReplay.delete(id);
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id); reportedPaneSizes.delete(id);
@@ -3083,7 +3158,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     if (!pane.isTmuxPane || !pane.pendingReplay || (Array.isArray(ids) && !abandonedIds.has(id))) continue;
     pane.replay = null;
     pane.pendingReplay = null;
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id);
+    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id);
@@ -3720,6 +3795,7 @@ function killPane(id) {
   if (p) {
     ptys.delete(id);
     provisionalResidentPanes.release(id);
+    forgetPaneComposition(id);
     agentGenerations.delete(id);
     conditionalTerminalInput.delete(id);
     silentWriteRefresher.delete(id);
@@ -3867,6 +3943,7 @@ function createResidentHandoffDeps() {
   const deliverPaneText = require('./utils/paneTextDelivery').createPaneTextDelivery({
     getPty: id => ptys.get(id), requestScreen: requestPaneScreen, getGeneration: id => agentGenerations.get(id),
     getWriteVersion: id => conditionalTerminalInput.getWriteVersion(id), guard: conditionalTerminalInput,
+    getRenderGeneration,
   });
   return {
     threshold: () => normalizeThresholdPercent(liveConfig ? liveConfig.residentHandoffThresholdPercent : undefined),
@@ -3901,6 +3978,14 @@ function createResidentHandoffDeps() {
 // 常駐エージェントの引き継ぎ（#731）が見る、端末の変換（IME）の状態。画面から専用の通知で受け取る。
 const imeStarts = new Map();
 const imeComposing = new Set();
+// ペインを外すとき、そのペインの変換の記録（変換中の印と開始の回数）を消す。
+function forgetPaneComposition(id) { imeComposing.delete(id); imeStarts.delete(id); }
+// 画面（ウィンドウ・描画プロセス）が閉じる・読み込み直される・異常終了すると、変換の終了の通知は届かない。変換中の印を空にし、
+// 待っている送信が控えた開始の回数とも食い違うようにして、古い画面の変換の状態で送信が通ったり、断られ続けたりしないようにする。
+function resetCompositionState() {
+  for (const id of imeComposing) imeStarts.set(id, (imeStarts.get(id) || 0) + 1);
+  imeComposing.clear();
+}
 function startResidents() {
   if (process.platform === 'win32' || SETUP_SHELL || residentRuntime) return;
   if (globalPlainMode) { reconcileResidents({ cleanup: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。
@@ -3908,6 +3993,7 @@ function startResidents() {
   const files = createResidentFiles(DATA_DIR);
   residentAdapter = require('./utils/residentAgentAdapter').createResidentAdapter({
     dataDirectory: DATA_DIR, files, getPty: id => ptys.get(id), listPtys: () => [...ptys],
+    paneAccess: residentPaneAccess,
     createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
@@ -3969,9 +4055,10 @@ function startResidents() {
   });
   residentRuntime = require('./utils/residentAgentRuntime').createResidentRuntime({
     files, ...residentAdapter,
+    latestDefinition: latestResidentDefinition,
     canLaunch: () => !!win && !win.isDestroyed(),
     screen: requestPaneScreen,
-    isScreenCurrent: (id, state) => state?.screenIdentifierGeneration === agentGenerations.get(id)
+    isScreenCurrent: (id, state) => state?.renderGeneration === getRenderGeneration() && state?.screenIdentifierGeneration === agentGenerations.get(id)
       && conditionalTerminalInput.isCurrent(id, { agentGeneration: agentGenerations.get(id), screenIdentifier: state.screenIdentifier }),
     notify: notifyResidentState,
     handoff: createResidentHandoffDeps(),
@@ -4052,11 +4139,12 @@ ipcMain.handle('resident-agents:handoff-dismiss', (event, id) => {
   if (residentRuntime && typeof id === 'string') residentRuntime.handoff.dismiss(id);
   return true;
 });
-app.on('before-quit', () => { clearInterval(residentTimer); residentRuntime?.close(); });
+app.on('before-quit', () => { clearInterval(residentTimer); residentRuntime?.close(); residentPaneAccess.close(); });
 
 // renderer 初期化完了 → config.additionalPanes に従って追加ペインを順次作成
 let additionalPanesCreated = false;
-ipcMain.on('terminal:renderer-ready', async () => {
+ipcMain.on('terminal:renderer-ready', async event => {
+  markScreenDocumentReady(event);
   pushMenuUpdate();
   pushWidgetUpdate();
   startResidents();
@@ -4943,7 +5031,16 @@ function startHttpApi() {
           const dispatch = (reservation) => {
             try {
               if (reservation && reservation.ok !== true) { refuseInProgress(IN_PROGRESS_MESSAGE); return; }
-              releaseReservation = () => { try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); } };
+              // 常駐エージェントの送信（paneSend）と重ならないよう、本文と Enter を書き終えるまでを送信中として覚える。
+              // paneSend が送信中の宛先へは、何も書き込まず、待たせずに 409 を返す（呼び出し側が送り直せるよう、予約と引き継ぎの預かりも外す）。
+              const endExternalSend = externalSends.begin(String(termId));
+              if (!endExternalSend) {
+                try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); }
+                res.writeHead(409, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'pane-send-in-progress', message: 'このペインには、常駐エージェントなどからの送信が進行中です。数秒待ってから、もう一度送ってください。' }));
+                return;
+              }
+              releaseReservation = () => { endExternalSend(); try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); } };
               residentRuntime?.handoff.noteUserInput(String(termId), input);
               const conditionalRequest = validateConditionalEnterRequest(parsed);
               if (conditionalRequest.conditional) {

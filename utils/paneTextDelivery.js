@@ -5,6 +5,8 @@
 //   'not-sent'   : 何も送っていない、または貼り付けた自動挿入分を、同じ入力欄で照合できたうえで取り除いて取りやめた。
 //   'unconfirmed': 貼り付け・Enter のどちらかを書いたが、受理を確認できなかった。自動挿入分を照合して取り除けたと確かめられなかった場合も含む。呼び出し側は自動で再送しない。
 // 貼り付けの直前と Enter の直前に shouldContinue() を同期で確かめ、取り消された・世代が変わったときは Enter を送らない。
+// 画面の文書の世代（getRenderGeneration）が渡されたときは、画面の応答に本体が付けた世代（renderGeneration）が、いまの世代と一致するものだけを使う。
+// 本文を貼り付けたあとに世代が変わったら（ウィンドウが閉じた・文書が切り替わった）、Enter も Ctrl+U も書かず 'unconfirmed' を返す。
 const { inputField, normalizeDeliveryText, pasteEcho } = require('./paneSend');
 
 const CLEAR_ATTEMPTS = 3;
@@ -15,16 +17,19 @@ const CLEAR_ATTEMPTS = 3;
  * @param {(id: string) => Promise<object|null>} deps.requestScreen
  * @param {(id: string) => number} deps.getGeneration
  * @param {(id: string) => number} deps.getWriteVersion
+ * @param {() => number} [deps.getRenderGeneration] 画面の文書の世代（省略時は世代を照合しない）
  * @param {{isCurrent: Function, capture: Function, writeEnter: Function}} deps.guard 画面の識別値の照合と、条件付きの Enter
  * @param {(ms: number) => Promise<void>} [deps.sleep]
  * @returns {(termId: string, text: string, snapshot: object|null, options?: {shouldContinue?: () => boolean}) => Promise<'delivered'|'not-sent'|'unconfirmed'>}
  */
-function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWriteVersion, guard, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWriteVersion, guard, getRenderGeneration = null, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   return async function deliver(termId, rawText, snapshot, { shouldContinue = () => true } = {}) {
     const validated = normalizeDeliveryText(rawText);
     const pty = getPty(termId);
     const generation = getGeneration(termId);
-    const current = state => !!state && state.screenIdentifierGeneration === generation
+    const documentGeneration = getRenderGeneration ? getRenderGeneration() : null;
+    const documentCurrent = () => !getRenderGeneration || getRenderGeneration() === documentGeneration;
+    const current = state => !!state && (!getRenderGeneration || (state.renderGeneration === documentGeneration && documentCurrent())) && state.screenIdentifierGeneration === generation
       && guard.isCurrent(termId, { agentGeneration: generation, screenIdentifier: state.screenIdentifier });
     const originalField = snapshot ? inputField(snapshot) : null;
     // 貼り付けモードと、空の入力欄を確かめられたときだけ送る（書きかけの文と混ぜない）。
@@ -34,15 +39,15 @@ function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWrite
     pty.write(`\x1b[200~${text}\x1b[201~`);
     const afterWrite = guard.capture(termId, generation);
     const writeVersion = getWriteVersion(termId);
-    const unchanged = () => getPty(termId) === pty && getGeneration(termId) === generation && getWriteVersion(termId) === writeVersion;
+    const unchanged = () => getPty(termId) === pty && getGeneration(termId) === generation && getWriteVersion(termId) === writeVersion && documentCurrent();
     // 自動で入れた文だけを取り除く。同じ世代の入力欄が、貼り付けた本文と照合できたときだけ Ctrl+U を書く。
     // 照合できない（利用者の文が混ざった・画面が取れない・世代が変わった）ときは何も消さず、確認できなかったものとして返す。
     // 空の入力欄は、貼り付けを書いたあとに画面が描き直されている（識別値が変わっている）ときだけ、取り除けたと認める（まだ表示されていないだけの空と区別する）。
     const abort = async () => {
       for (let attempt = 0; attempt <= CLEAR_ATTEMPTS; attempt += 1) {
-        if (getPty(termId) !== pty || getGeneration(termId) !== generation) return 'unconfirmed';
+        if (getPty(termId) !== pty || getGeneration(termId) !== generation || !documentCurrent()) return 'unconfirmed';
         const state = await requestScreen(termId);
-        if (getPty(termId) !== pty || getGeneration(termId) !== generation) return 'unconfirmed';
+        if (getPty(termId) !== pty || getGeneration(termId) !== generation || !documentCurrent()) return 'unconfirmed';
         const field = state ? inputField(state) : null;
         if (!field || state.bracketedPaste !== true || !current(state)) { await sleep(150); continue; }
         if (field.text === '') {
@@ -81,7 +86,7 @@ function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWrite
     // Enter の書き込みだけでは受理とは言わない。入力欄が空になったことを確かめる。
     for (let attempt = 0; attempt < 10; attempt += 1) {
       await sleep(200);
-      if (getPty(termId) !== pty || getGeneration(termId) !== generation || getWriteVersion(termId) !== enterVersion) return 'unconfirmed';
+      if (getPty(termId) !== pty || getGeneration(termId) !== generation || getWriteVersion(termId) !== enterVersion || !documentCurrent()) return 'unconfirmed';
       const state = await requestScreen(termId);
       const field = state ? inputField(state) : null;
       if (field && field.text === '' && current(state)) return 'delivered';

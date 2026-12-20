@@ -2250,11 +2250,11 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
   element.addEventListener('compositionstart', () => {
     try { term.scrollToBottom(); } catch (_e) {}
     if (terminals[paneId]) terminals[paneId].composing = true; // 引き継ぎ（#731）は変換中には始めず、段階 1/2 では取りやめる。
-    if (terminals[paneId]?.resident && terminals[paneId].termId) VKIpc.send('terminal:composition', terminals[paneId].termId, true); // 本体へも即座に知らせる（旧 CLI を終了する直前の照合に使う）。
+    if (terminals[paneId]?.termId) VKIpc.send('terminal:composition', terminals[paneId].termId, true); // 本体へも即座に知らせる（常駐の旧 CLI を終了する直前の照合と、ほかのペインからの送信が変換中に貼り付けないための照合に使う）。作業ペインにも送る。
   }, true);
   element.addEventListener('compositionend', () => {
     if (terminals[paneId]) terminals[paneId].composing = false;
-    if (terminals[paneId]?.resident && terminals[paneId].termId) VKIpc.send('terminal:composition', terminals[paneId].termId, false);
+    if (terminals[paneId]?.termId) VKIpc.send('terminal:composition', terminals[paneId].termId, false);
   }, true);
 
   // 貼り付けイベントの出所の識別（#731）。xterm は貼り付けを同じイベントの処理の中で onData へ渡すため、その間だけ印を立てる。

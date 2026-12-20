@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] 常駐エージェントが PC 操作を使わずに、ほかのペインの一覧・状態と画面を読み、作業ペインへ指示を送れる入口を追加し、人が入力中・Orchestrator などが送信中のペインへは送らず理由を返すように変更（[#732](https://github.com/vektor-inc/vk-terminals/issues/732)）
+
 - [ 機能追加 ] 常駐エージェントの会話が長くなったら、要点を渡した新しい会話へ自動で切り替える機能を追加し、切り替えるタイミングを設定で選べるように変更（[#731](https://github.com/vektor-inc/vk-terminals/issues/731)）
 
 - [ 機能追加 ] サイドバーに「常駐エージェント」グループを追加し、状態の確認・ペインのエリアいっぱいの表示・停止・再開・編集をカードから操作できるように変更（[#730](https://github.com/vektor-inc/vk-terminals/issues/730)）

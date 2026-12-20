@@ -28,6 +28,14 @@
 
 既存の `utils/apiAuth.js` の API トークンは使わず、Codex の読める場所に通常 API の新たな資格情報を置かない。既存 API の認証免除集合も変更しない。Codex のネットワーク・端末デバイス・AppleScript の制限を広げない。専用待受もサンドボックス内からは呼べず、許可済みのランチャーだけが外で通信する。`member start` の子は独立した VK Terminals ペインではないので、この資格情報を持たない。
 
+## 送信先の状態確認の共通化（#732）
+
+常駐エージェントの「ほかのペインの確認と指示の送信」の入口（`docs/specification-resident-agents.md`「ほかのペインの確認と指示の送信（#732）」）は、同じ `createPaneSender` を通る（`send.fromResident`）。送信元の確認は、起動世代とエンジン（Codex タスク）ではなく、本体が持つ持ち主の記録（常駐）で行い、前置きは常駐エージェント用の固定の 3 行で始める。Codex タスクの前置き・結果・理由の文言は変わらない。
+
+宛先ごとの予約は `POST /api/send` と共有する（`utils/externalSendTracker.js`）。`createPaneSender` は、本文の貼り付けから到達確認の終わりまで、宛先を予約する（`holdTarget`）。予約中の宛先への `/api/send` は、何も書き込まずに HTTP 409 `pane-send-in-progress` を返し、`/api/send` の送信中・終了後 1.5 秒の宛先へは、`paneSend` が `target-external-send` で断る。変換中（`humanInput`・最新画面の `composing`）は貼り付け前に断り、貼り付け後の開始は Enter の直前に見つけて `target-changed-after-body`（`unconfirmed`）にする。
+
+両方の経路に共通で増えた確認が 1 つある。`POST /api/send` など、本体の別の経路が文を送っている最中のペイン（`utils/externalSendTracker.js`。開始から Enter を書き終えるまでと、その後 1.5 秒）と、利用者が変換中（IME）のペインへは、入力欄が空に見えても送らない（`target-external-send`・`target-input-not-empty`）。画面を問い合わせる前と、本文を書く直前の 2 回、同期で確かめる。
+
 ## 入力欄が空かを判定する方法と限界
 
 本体は送信時に専用 IPC で renderer へ問い合わせ、xterm の `term.buffer.active` の現在画面・カーソル・セル属性・`term.modes.bracketedPasteMode` と、同時点の `screenIdentifier` / `screenIdentifierGeneration` を取得する。累積バッファ `lastLines` と 2 秒周期の状態報告は入力欄の判定に使わない。renderer は xterm の write キューを通過してから採取し、問い合わせ時の識別値と一致しなければ null を返す。応答は同じ webContents の依頼 ID にだけ対応させ、700ms 無応答なら null、遅れた応答は破棄する。世代が現在値と一致し、条件付き入力ガードの `isCurrent` が成功した最新画面だけを対象にする。AI の起動ライフサイクルも `running` と確認する。

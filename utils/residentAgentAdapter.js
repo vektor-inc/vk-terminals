@@ -4,7 +4,7 @@ const path = require('node:path');
 const { listProcessTable, isSameProcessStart } = require('./agentLifecycle');
 const { residentError } = require('./residentAgentErrors');
 const { randomUUID } = require('node:crypto');
-const { agentKey, atomicWrite, readPrivateJson } = require('./residentAgentFiles');
+const { agentKey, atomicWrite, privateDirectory, readPrivateJson } = require('./residentAgentFiles');
 const { buildResidentInstructions } = require('./residentAgentInstructions');
 const { classifyShell, quoteShellPath } = require('./shellQuoting');
 const { locateClaudeConversation, findCodexRollout } = require('./resumeConversation');
@@ -113,10 +113,34 @@ function withinLimit(operation, ms) {
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, listProcesses = listProcessTable, settleCreatedPane = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
+  // ほかのペインの入口（#732）の資格情報。起動票（<鍵>-<トークン>.launch）と同じ持ち主のトークンに結び付け、起動票と同じ名前の .access ファイルへ書く。
+  // 起動票が消える（停止・起動し直し・定義の削除）ときに一緒に消し、持ち主が変われば本体側でも失効する。
+  // 入口の仕組み（paneAccess）が渡されている環境では、接続情報を書けたかどうかに関係なく、起動票・CLI の引数・指示文に入口を付ける。書けなかったときは未発行（accessPending）と記録し、reissuePendingAccess が後から書く。
+  const accessFileOf = file => file + '.access';
+  const issueAccess = (agentId, token, file) => {
+    if (!paneAccess || paneAccess.available?.() !== true) return false;
+    try { privateDirectory(path.dirname(file)); paneAccess.issue({ residentId: agentId, ownerToken: token, file: accessFileOf(file) }); return true; } catch (error) { console.warn('Resident pane access:', error.message); return false; }
+  };
+  // 入口の資格情報の再発行。起動のとき書けなかったとき・復元のとき（accessPending）と、停止のあと同じ CLI のまま再開したとき（ランタイムが保留中）に、
+  // 復元・周期の確認のどちらも、この 1 つの関数で行う（復元は、生存を確かめる前に発行しない）。同じ CLI・同じ持ち主と確かめられたあとで発行し、成功するまでやり直す（CLI は起動し直さない）。
+  // 長い待ち（プロセス表の取得）の前に控えた所有者・ペイン・ランタイムの改訂が待ったあとも同じで、現行の定義で許可される状態のときだけ発行する。
+  const reissuePendingAccess = (owner, termId, before) => {
+    const held = runtime?.isAccessHeld?.(owner.id, owner.token) === true;
+    if (owner.accessPending !== true && !held) return;
+    if (owners.get(termId) !== owner || !getPty(termId) || getPty(termId) !== before.pty) return;
+    if (runtime?.revisionOf?.(owner.id) !== before.revision) return;
+    if (runtime?.isPaneAccessAllowed?.({ residentId: owner.id, ownerToken: owner.token, termId }, { ignoreHold: true }) === false) return;
+    if (issueAccess(owner.id, owner.token, owner.file)) { delete owner.accessPending; runtime?.finishAccessRenewal?.(owner.id, owner.token); }
+  };
+  // 起動票とその付属ファイル（結果・ログ・入口の資格情報）を消し、資格情報を失効させる。
+  const removeLaunchFiles = (file, token) => {
+    try { paneAccess?.revoke(token); } catch (error) { console.warn('Resident pane access revoke:', error.message); }
+    removeQuietly(file, file + '.result', file + '.log', accessFileOf(file));
+  };
   async function restore(record) {
     const candidates = [];
     for (const [id, pane] of listPtys()) {
@@ -140,7 +164,17 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     record = { ...record, termId: candidate.id, ownerToken: candidate.token };
     const { file, config } = candidate;
     if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
-    owners.set(record.termId, { token: record.ownerToken, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile) });
+    // 同じペイン・同じ定義・同じトークン・同じ起動票で、すでに持ち主として記録している CLI の再照合は、持ち主の記録と接続情報の発行の状態をそのまま保ち、プロセスの追跡の復元だけを行う。
+    // 持ち主の記録は launch と restoreMatched が作るもの（contextFile の項目を持つ）だけを引き継ぎ、曖昧な候補の登録や異常表示用のペインの記録は引き継がない。
+    const previous = owners.get(record.termId);
+    const sameOwner = !!previous && Object.hasOwn(previous, 'contextFile') && previous.id === record.id && previous.token === record.ownerToken && previous.file === file;
+    if (sameOwner) previous.contextFile = safeContextFile(dataDirectory, config.contextFile);
+    else {
+      owners.set(record.termId, { token: record.ownerToken, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile) });
+      // アプリを起動し直しても、動き続ける CLI の入口が使えるまま。ポートと資格情報は変わるため、CLI の引数にあるアクセスファイルを新しい値で書き直す（CLI 側は呼び出しのたびに読み直す）。
+      // 復元では発行しない。未発行として記録し、生存監視（alive）が、同じ CLI・同じ持ち主を確かめたうえで発行する（CLI は起動し直さない）。
+      if (config.paneAccess) owners.get(record.termId).accessPending = true;
+    }
     try {
       const result = readPrivateJson(file + '.result');
       if (result.token === record.ownerToken && !result.exited) await restoreLifecycle(record.termId, result.pid);
@@ -175,11 +209,17 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         }
       }
     }
-    const instructionsFile = files.writeInstructions(agent.id, buildResidentInstructions(agent, agents));
     const file = launchFile(dataDirectory, agent.id, token);
-    const sessionId = agent.engine === 'claude' && !conversationId ? (isValidConversationId(candidateSessionId) ? candidateSessionId : randomUUID()) : null;
-    const config = { cwd, id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, handoffFile: typeof handoffFile === 'string' && handoffFile ? handoffFile : undefined, definitionChanged, definitionHash: require('./residentAgentRuntime').definitionHash(agent) };
-    atomicWrite(file, JSON.stringify(config));
+    const hasPaneAccess = !!paneAccess; // 接続情報を書けたかどうかに関係なく、入口の設定を付ける。
+    const accessPending = hasPaneAccess && !issueAccess(agent.id, token, file);
+    let instructionsFile; let sessionId; let config;
+    try {
+      instructionsFile = files.writeInstructions(agent.id, buildResidentInstructions(agent, agents, {}, { paneAccess: hasPaneAccess }));
+      sessionId = agent.engine === 'claude' && !conversationId ? (isValidConversationId(candidateSessionId) ? candidateSessionId : randomUUID()) : null;
+      config = { cwd, id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, handoffFile: typeof handoffFile === 'string' && handoffFile ? handoffFile : undefined,
+        paneAccess: hasPaneAccess ? { command: executable, script: path.join(__dirname, 'residentPaneMcp.js'), accessFile: accessFileOf(file) } : undefined, definitionChanged, definitionHash: require('./residentAgentRuntime').definitionHash(agent) };
+      atomicWrite(file, JSON.stringify(config));
+    } catch (error) { removeLaunchFiles(file, token); throw error; } // 起動票を書けなかったときに、入口の資格情報だけを残さない。
     // 候補の起動票（上で書いた file）は、採用した場合と、後続の片付けが参照している場合（持ち主が候補のトークンのまま残った場合）を除いて消す。
     // 改訂の変更・候補を書いた直後の取り消し・ペインの作成の失敗・起動の失敗のどれでも、ここを通る。
     let adopted = false; let paneId = ''; let contextFile = null;
@@ -194,7 +234,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (pane?.error || !/^\d+$/.test(termId)) throw new Error(pane?.error || 'Resident pane creation failed');
         previousOwner = owners.get(termId);
         if (!previousOwner) {
-          owners.set(termId, { token, file, id: agent.id, contextFile: null });
+          owners.set(termId, { token, file, id: agent.id, contextFile: null, accessPending });
         }
       } finally { settleCreatedPane(termId); } // 作成の途中の保護の印は、所有者になったとき・作成に失敗したときに外す。
       let cliStopped = false; // 既存の AI を終了したか。終了のあとに起動へ至らなかった失敗には、residentCliStopped の印を付ける。
@@ -218,13 +258,13 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           cliStopped = true;
           switched = true;
           if (p?.isTmuxPane) p.setResidentToken(token);
-          owners.set(termId, { token, file, id: agent.id, contextFile });
+          owners.set(termId, { token, file, id: agent.id, contextFile, accessPending });
           onPane(termId);
         }, beforeTerminate);
         if (restarted === 'deferred') return { cancelled: true };
         if (!restarted) throw new Error('Resident launch cancelled');
         if (previousOwner) {
-          removeQuietly(previousOwner.file, previousOwner.file + '.result', previousOwner.file + '.log');
+          removeLaunchFiles(previousOwner.file, previousOwner.token);
         }
         adopted = true; // 起動に成功した。候補の起動票が正式な起動票になる。
         return { termId, conversationId: conversationId || sessionId, cwd };
@@ -247,7 +287,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       }
     };
     try { return await attempt(); } finally {
-      if (!adopted && !(paneId && owners.get(paneId)?.token === token)) removeQuietly(file, file + '.result', file + '.log');
+      if (!adopted && !(paneId && owners.get(paneId)?.token === token)) removeLaunchFiles(file, token);
     }
   }
   // Codex の会話 ID は、ランナーが10秒おきに、ランタイムへは2秒おきに反映される。/new・/resume で切り替えた直後に停止すると、前の会話の ID のまま起動票と結果ファイルを消し、
@@ -292,7 +332,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     await stopPane(record.termId);
     owners.delete(record.termId);
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。
-    removeQuietly(owner.file, owner.file + '.result', owner.file + '.log');
+    removeLaunchFiles(owner.file, owner.token);
   }
   // アダプターの中の片付けの終了。失敗したら、例外に residentStopFailed の印を付ける（ランタイムが、定義の削除のあとに終了をやり直さず手放すかの判断に使う）。
   async function stopOwnedPane(record) {
@@ -303,7 +343,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   }
   // ペインを手放す（所有を外し、トークンを消す）。ペインそのものは終了しない。動いているペインの番号を返す。
   function handOff(termIds) {
-    return handOffPanes(getPty, termIds, id => { owners.delete(id); displayedErrors.delete(id); });
+    return handOffPanes(getPty, termIds, id => { try { paneAccess?.revoke(owners.get(id)?.token); } catch { /* 失効の失敗でも手放しは続ける。持ち主が外れれば、本体側でも失効する。 */ } owners.delete(id); displayedErrors.delete(id); });
   }
   // 定義が無くなった常駐の、アダプターが所有しているペインを手放す。
   function forget(id) {
@@ -313,6 +353,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const owner = owners.get(record.termId);
     if (!owner || owner.token !== record.token) return null;
     if (!getPty(record.termId)) return { exited: true, paneLost: true, reason: 'cli-exited' };
+    const before = { pty: getPty(record.termId), revision: runtime?.revisionOf?.(owner.id) };
     try {
       const result = readPrivateJson(owner.file + '.result');
       if (result.token !== owner.token) throw new Error('Resident launch ownership mismatch');
@@ -334,7 +375,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (!isSameProcessStart(process.lstart, result.lstart)) return false;
       // ランナーは CLI を起動する前から結果ファイルを書くため、ランナーが動いているだけでは CLI の生存とは言えない。
       // CLI（ランナーの子プロセス）が実在するときだけ true を返し、まだ見えないあいだは不明として扱う。
-      for (const candidate of processes.values()) if (candidate.ppid === result.pid) return true;
+      for (const candidate of processes.values()) if (candidate.ppid === result.pid) { reissuePendingAccess(owner, record.termId, before); return true; }
       return null;
     } catch (error) {
       if (error.code === 'ENOENT') {
@@ -400,6 +441,16 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     },
     setRuntime(value) { runtime = value; },
     owns: id => owners.has(String(id)),
+    // 入口の資格情報から、いまの常駐ペインを引く。持ち主のトークンが今の起動のものと一致するときだけ（停止・起動し直し・定義の削除・会話の切り替えのあとは null）。
+    paneOf({ residentId, ownerToken }) {
+      for (const [termId, owner] of owners) {
+        if (owner.id !== residentId || owner.token !== ownerToken || !getPty(termId)) continue;
+        // ランナーが CLI の終了を記録した起動は、ペインと持ち主のトークンが残っていても使えない。
+        try { if (readPrivateJson(owner.file + '.result').exited) return null; } catch (_) { /* まだ書かれていない・読めない間は、生存確認が判断する */ }
+        return termId;
+      }
+      return null;
+    },
     notify(state) { send('resident-agents:changed', state); },
   };
 }

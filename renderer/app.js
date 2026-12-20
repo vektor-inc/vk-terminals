@@ -4975,7 +4975,7 @@ async function takeResidentHeldInput(paneEl, termId) {
   try { chunks = await VKIpc.invoke('resident-agents:handoff-take-held', agentId); } catch (_) { return; }
   // 返事が届くまでに欄が作り直されても、入力は定義 ID ごとの共有の入れ物へ渡す（古い欄には渡さない）。変換中なら、入れ物が保留する。
   const store = residentHandoffDraft(agentId);
-  for (const chunk of Array.isArray(chunks) ? chunks : []) store.holdInput(chunk);
+  store.batch(() => { for (const chunk of Array.isArray(chunks) ? chunks : []) store.holdInput(chunk); }); // 複数の入力は 1 つの出来事として、描画は最後に 1 回。
   // 端末にフォーカスがあるときは、いまの欄へ移す（打った文字がどこへ行ったか分かるように）。
   const current = residentHandoffBands.get(agentId);
   if (chunks.length && current && current.element.isConnected && current.element.parentElement?.querySelector('.term-container')?.contains(document.activeElement)) current.textarea.focus();

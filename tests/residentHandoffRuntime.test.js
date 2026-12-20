@@ -1520,20 +1520,21 @@ test('A20（4 回目）: 「今すぐやり直す」は、保存できなけれ�
   assert.equal((await f.runtime.handoff.retryNow('one')).ok, true);
 });
 
-test('入力の預かり: 上限（64 KiB）を超える 1 回の入力は途中で切らず預からず、知らせを出す。引き継ぎが済めば下ろす。上限内の入力は預かれる', async () => {
+test('入力の預かり: 上限（64 KiB）を超える 1 回の入力は途中で切らず預からず、拒否の出来事を連番で渡す（表示と解除は画面が決める）。上限内の入力は預かれる', async () => {
   const f = await switching();
   assert.equal(f.runtime.handoff.holdInput('1', 'a'.repeat(40_000)), 'dock');
-  assert.equal(f.view().heldInputOverflow, false);
+  assert.equal(f.view().heldInputRejections, 0);
   assert.equal(f.runtime.handoff.holdInput('1', 'b'.repeat(40_000)), 'overflow', '入りきらない 1 回は丸ごと預からない');
-  assert.equal(f.view().heldInputOverflow, true, '預かれなかったことを知らせる');
+  assert.equal(f.view().heldInputRejections, 1, '預かれなかった出来事を連番で渡す');
   const held = f.runtime.handoff.takeHeld('one');
   assert.deepEqual(held, ['a'.repeat(40_000)], '途中までは預からない');
   assert.equal(f.runtime.handoff.holdInput('1', 'c'), 'dock', '上限内ならそのあとも預かれる');
-  assert.equal(f.view().heldInputOverflow, true, '引き継ぎが続く間は知らせを残す');
+  assert.equal(f.view().heldInputRejections, 1, '連番は拒否のときだけ進む');
   f.state.seen = true;
   await tick(f.runtime);
   assert.equal(f.view().handoffNotice, 'done');
-  assert.equal(f.view().heldInputOverflow, false, '済んだら下ろす');
+  assert.equal(f.view().heldInputRejections, 1, '本体は連番を戻さない（消すのは画面の共有の入れ物）');
+  assert.equal('heldInputOverflow' in f.view(), false, '真偽値の状態は廃止');
 });
 
 test('入力の預かり: 依頼の貼り付け中（旧 CLI へ渡す列）で上限を超えても、同じく知らせる', async () => {
@@ -1544,7 +1545,7 @@ test('入力の預かり: 依頼の貼り付け中（旧 CLI へ渡す列）で�
   const running = tick(f.runtime);
   await settleLoop();
   assert.equal(f.runtime.handoff.holdInput('1', 'x'.repeat(70_000)), 'overflow', '旧 CLI へ渡す列でも、黙って捨てない');
-  assert.equal(f.view().heldInputOverflow, true);
+  assert.equal(f.view().heldInputRejections, 1);
   gate.release();
   await running;
 });

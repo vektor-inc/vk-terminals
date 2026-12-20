@@ -9,6 +9,7 @@ const { isValidConversationId } = require('../renderer/claudeModel');
 const { MAX_SUMMARY_BYTES } = require('./residentHandoffTranscript');
 const { summaryFooter } = require('./residentHandoffPolicy');
 const { normalizeDeliveryText } = require('./paneSend');
+const trusted = require('./trustedPath');
 
 const MAX_PENDING_TEXT_CHARS = 4000;
 const MAX_PENDING_ITEMS = 10;
@@ -40,13 +41,23 @@ function readSmallPrivateFile(file, maxBytes) {
  * @param {string} dataDirectory アプリのデータフォルダ（resident-agents はこの下）
  */
 function createHandoffFiles(dataDirectory) {
-  const directory = path.join(dataDirectory, 'resident-agents');
+  const SEGMENTS = ['resident-agents'];
+  // 保存先は、会話の記録と同じ条件（trustedDirectoryState）で確かめ、得られた実体のパスを、保存・読み取り・削除・回収・CLI への受け渡しのすべてで使う。確かめられなければ例外。
+  function trustedFolder() {
+    let checked = trusted.trustedDirectoryState(dataDirectory, SEGMENTS);
+    if (checked.state === 'missing') {
+      privateDirectory(path.join(dataDirectory, ...SEGMENTS)); // 無ければ作り、作ったあとで確かめ直す。
+      checked = trusted.trustedDirectoryState(dataDirectory, SEGMENTS);
+    }
+    if (checked.state !== 'trusted' || !checked.path) throw new Error('untrusted resident directory');
+    privateDirectory(checked.path);
+    return checked.path;
+  }
   const summaryFile = (id, requestId) => {
     if (!isValidConversationId(requestId)) throw new Error('invalid handoff request id');
-    privateDirectory(directory);
-    return path.join(directory, `${agentKey(id)}-${requestId}.handoff`);
+    return path.join(trustedFolder(), `${agentKey(id)}-${requestId}.handoff`);
   };
-  const pendingFile = id => { privateDirectory(directory); return path.join(directory, `${agentKey(id)}.pending`); };
+  const pendingFile = id => path.join(trustedFolder(), `${agentKey(id)}.pending`);
   function readPendingFile(id) {
     let value;
     try { value = JSON.parse(readSmallPrivateFile(pendingFile(id), MAX_PENDING_FILE_BYTES)); } catch (error) {
@@ -69,6 +80,8 @@ function createHandoffFiles(dataDirectory) {
   }
   return {
     summaryFile,
+    /** 引き継ぎの保存先を使えるか（引き継ぎを始める前の判定に使う。確かめられなければ偽）。 */
+    canUse() { try { trustedFolder(); return true; } catch (_) { return false; } },
     /** 要点を保存し、保存したファイルの絶対パスを返す。上限を超える要点・空の要点は保存しない。 */
     saveSummary(id, requestId, text) {
       if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text, 'utf8') > MAX_SUMMARY_BYTES) throw new Error('invalid handoff summary');
@@ -83,8 +96,9 @@ function createHandoffFiles(dataDirectory) {
     removeSummaries(id, keep = null) {
       const prefix = `${agentKey(id)}-`;
       const kept = new Set((Array.isArray(keep) ? keep : [keep]).filter(Boolean).map(value => `${prefix}${value}.handoff`));
+      let directory;
       let names = [];
-      try { names = fs.readdirSync(directory); } catch (_) { return; }
+      try { directory = trustedFolder(); names = fs.readdirSync(directory); } catch (_) { return; }
       for (const name of names) {
         if (!name.startsWith(prefix) || !name.endsWith('.handoff') || kept.has(name)) continue;
         try { fs.rmSync(path.join(directory, name), { force: true }); } catch (error) { console.warn('Resident handoff file could not be removed:', error.message); }
@@ -97,8 +111,9 @@ function createHandoffFiles(dataDirectory) {
      */
     sweepOrphans(definitionIds) {
       const keys = new Set(definitionIds.map(agentKey));
+      let directory;
       let names = [];
-      try { names = fs.readdirSync(directory); } catch (_) { return 0; }
+      try { directory = trustedFolder(); names = fs.readdirSync(directory); } catch (_) { return 0; }
       let removed = 0;
       for (const name of names) {
         const match = /^([a-f0-9]{64})(?:-[0-9a-f-]+\.handoff|\.pending)$/.exec(name);

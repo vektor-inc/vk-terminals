@@ -55,7 +55,7 @@ function createUniverse(flow, caseDir) {
     flow, caseDir, configDir: path.join(caseDir, 'claude'), time: 200_000, records: new Map(), tickets: new Map(), clis: new Map(), pane: { owner: null }, seq: 0,
     n: 0, log: [], plan: [], muted: 0, armed: false, dead: false, onDeath: null, violations: [], writes: [], typed: [], lostAtExit: new Set(), forwardTyped: new Set(), loseCli: false,
     humanRev: 0, requested: false, noticeUnits: new Set(), percent: 60, def: null, abortAccepted: false, gates: {}, lastScreenKind: 'ok', screenOverride: null, launchFails: false,
-    candidateAcked: false, lastConfirm: null, requestResult: 'delivered', draft: View.createDraftStore(), rt: null, phone: [], deleted: false,
+    candidateAcked: false, lastConfirm: null, requestResult: 'delivered', draft: freshDraft(), rt: null, rejectedLive: false, phone: [], deleted: false,
   };
   U.violate = (kind, detail) => { if (!U.dead) U.violations.push({ kind, detail }); };
   U.codexDir = path.join(caseDir, 'codex', 'sessions');
@@ -379,6 +379,8 @@ function buildRuntime(U) {
   return createResidentRuntime(options);
 }
 const memState = U => U.rt.states()[0];
+// 画面の共有の入れ物。最初に見た連番は基準にする（本体の連番 0 を見たところから始める）。
+function freshDraft() { const store = View.createDraftStore(); store.absorbRejections(0); return store; }
 
 // ---- 入力（本体の ipcMain.on('terminal:input') と同じ分岐）----
 // 本体が預かった入力を、画面の欄へ移す（takeResidentHeldInput と同じ）。入りきらない入力は、欄の知らせになる。
@@ -398,7 +400,7 @@ function type(U, text) {
   rt.handoff.noteUserInput('1', text);
   if (rt.handoff.isHolding('1')) {
     const destination = rt.handoff.holdInput('1', text);
-    if (destination === 'overflow') { if (memState(U)?.heldInputOverflow === true) U.noticeUnits.add(text); else U.violate('I8', `上限を超えた入力「${text.slice(0, 12)}…」を預かれなかったのに、知らせが出ていない`); }
+    if (destination === 'overflow') { U.draft.absorbRejections(memState(U)?.heldInputRejections); if (U.draft.tooLong) { U.noticeUnits.add(text); U.rejectedLive = true; } else U.violate('I8', `上限を超えた入力「${text.slice(0, 12)}…」を預かれなかったのに、知らせが出ていない`); }
     else if (!destination) U.violate('I2', `打った文字「${text.slice(0, 12)}」を預けられない`);
     else if (destination === 'dock') renderTake(U);
     else if (destination === 'forward') U.forwardTyped.add(text);
@@ -628,6 +630,9 @@ function finalChecks(U, label, side) {
 // 欄・本体が預かっている分・旧 CLI へ渡す列・まとめている途中の貼り付けのどれかに実際に残っていたとき（lostAtExit）だけ。
 function accountInputs(U, label) {
   if (U.deleted) return;
+  // 本体が渡した拒否の連番を、画面と同じく取り込む。拒否された入力の知らせは、利用者が次の入力をするまで出続ける（この試験の利用者は欄を編集しない）。
+  if (!U.dead && memState(U)) U.draft.absorbRejections(memState(U).heldInputRejections);
+  if (U.rejectedLive && !U.dead && !U.draft.tooLong) U.violate('I8', `${label}: 預からなかった入力の知らせが、次の入力の前に消えた`);
   const leftover = memState(U) ? U.rt.handoff.takeHeld('one') : [];
   const pendingSet = new Set([...pendingTexts(U), ...(memState(U)?.pendingTexts || []).map(item => item.text)]);
   const written = new Set(U.writes.map(item => item.text));
@@ -662,7 +667,7 @@ function crashAndRestart(U) {
     U.pane.owner = null;
     U.candidateRetainedAtCrash = false;
   }
-  U.dead = false; U.onDeath = null; U.plan = U.plan.filter(f => f.after === true); U.draft = View.createDraftStore(); // 再起動のあとに当てる失敗（after）だけは残す
+  U.dead = false; U.onDeath = null; U.plan = U.plan.filter(f => f.after === true); U.draft = freshDraft(); U.rejectedLive = false; // 再起動のあとに当てる失敗（after）だけは残す
   U.gates = {}; U.openGate = null; U.screenOverride = null; U.forwardTyped = new Set();
 }
 const timeBudget = 4000;

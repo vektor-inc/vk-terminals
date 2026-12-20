@@ -189,3 +189,15 @@ test('A5・U14: 「今すぐやり直す」の IPC は retryNow の結果をそ�
     assert.match(source.slice(start, start + 700), /return /, `${name} は結果を返す`);
   }
 });
+
+test('配線: 引き継ぎを始める判定は、会話の記録の判定に加えて保存先の確認を通り、端末への打鍵・貼り付けは要素のイベントから知らせを下ろす（onData からは下ろさない）', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  assert.match(main, /canStart: async record => \(await residentAdapter\.handoffReaders\.canStart\(record\)\) === true && handoffFiles\.canUse\(\)/);
+  const app = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  assert.match(app, /element\.addEventListener\('keydown', ev => \{ if \(ResidentHandoffView\.isUserKeystroke\(ev\)\) noteUserTerminalInput\(\); \}, true\)/);
+  assert.match(app, /element\.addEventListener\('paste', noteUserTerminalInput, true\)/);
+  const onData = app.slice(app.indexOf('term.onData((data) => {'), app.indexOf('term.onData((data) => {') + 200);
+  assert.doesNotMatch(onData, /acknowledgeInput/, 'onData は端末の自動応答も流れるため、判定に使わない');
+});

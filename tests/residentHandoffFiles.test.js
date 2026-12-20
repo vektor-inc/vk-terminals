@@ -123,3 +123,37 @@ test('定義の無い要点・預かった文のファイルは、状態ファ�
   assert.equal(fs.existsSync(path.join(directory, 'unrelated.txt')), true);
   assert.deepEqual(files.listPending('gone'), []);
 }));
+
+test('保存先のフォルダを、会話の記録と同じ条件で確かめ、確かめた実体のパスを保存・読み取り・削除・回収・CLI への受け渡しで使う（別名のフォルダでも止まらない）', () => withDir(dir => {
+  const real = fs.realpathSync(dir);
+  const alias = path.join(real, 'alias-data');
+  fs.mkdirSync(path.join(real, 'actual-data'));
+  fs.symlinkSync(path.join(real, 'actual-data'), alias);
+  for (const origin of [dir, alias]) { // os.tmpdir()（/var → /private/var の別名を含む）と、データフォルダ自体が別名のとき
+    const files = createHandoffFiles(origin);
+    assert.equal(files.canUse(), true);
+    const file = files.saveSummary('one', REQUEST, '要点');
+    const folder = path.dirname(file);
+    assert.equal(folder, fs.realpathSync(folder), '渡すパスは確かめた実体のパス');
+    assert.equal(path.basename(folder), 'resident-agents');
+    assert.equal(fs.readFileSync(file, 'utf8').startsWith('要点'), true);
+    assert.equal(files.readSummary('one', REQUEST).startsWith('要点'), true);
+    files.addPending('one', '文');
+    assert.equal(files.listPending('one').length, 1);
+    files.removeSummaries('one', null);
+    assert.equal(fs.existsSync(file), false, '削除も同じ実体のパスで行う');
+    assert.equal(files.sweepOrphans([]), 1, '回収も同じ実体のパスで行う（預けた文のファイル）');
+  }
+}));
+
+test('保存先のフォルダを確かめられない構成では、引き継ぎを始めず（canUse が偽）、保存は例外になる（既存の失敗の扱いに乗る）', () => withDir(dir => {
+  const files = createHandoffFiles(dir);
+  assert.equal(files.canUse(), true);
+  fs.chmodSync(dir, 0o777);
+  assert.equal(files.canUse(), false);
+  assert.throws(() => files.saveSummary('one', REQUEST, '要点'));
+  assert.throws(() => files.addPending('one', '文'));
+  assert.equal(files.sweepOrphans([]), 0);
+  fs.chmodSync(dir, 0o700);
+  assert.equal(files.canUse(), true);
+}));

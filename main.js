@@ -3869,6 +3869,8 @@ function createResidentHandoffDeps() {
   return {
     threshold: () => normalizeThresholdPercent(liveConfig ? liveConfig.residentHandoffThresholdPercent : undefined),
     ...residentAdapter.handoffReaders,
+    // 引き継ぎを始めてよいか。会話の記録の判定に加えて、保存先も、会話の記録と同じ条件で確かめられるときだけ。
+    canStart: async record => (await residentAdapter.handoffReaders.canStart(record)) === true && handoffFiles.canUse(),
     saveSummary: (id, requestId, text) => handoffFiles.saveSummary(id, requestId, text),
     removeSummaries: (id, keep) => handoffFiles.removeSummaries(id, keep),
     sweepOrphans: ids => handoffFiles.sweepOrphans(ids),

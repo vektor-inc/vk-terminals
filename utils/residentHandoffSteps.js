@@ -90,12 +90,6 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   // 利用者の入力を止めている間か。文を送っている間（予約を含む）と、pinned の間。
   // 段階 1/2・旧 CLI の終了の直前までは止めず、旧 CLI へそのまま届ける（取りやめのきっかけとして覚える）。
   const isHolding = entry => !!entry.sendLock || pinned(entry);
-  function heldOverflowShown(entry) {
-    if (entry.heldOverflow !== true) return false;
-    if (entry.record.handoff || entry.requestingSummary === true || isHolding(entry)) return true;
-    entry.heldOverflow = false;
-    return false;
-  }
 
   // 要点のファイルを掃除する。いまの引き継ぎの要点と、確定した要点だけ残す。候補の CLI が居なくなってから呼ぶ。
   function cleanup(entry) {
@@ -661,7 +655,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     const held = entry[target] || [];
     const total = held.reduce((sum, chunk) => sum + byteLength(chunk), 0);
     if (total + byteLength(text) > MAX_HELD_BYTES) {
-      entry.heldOverflow = true;
+      entry.heldRejections = (entry.heldRejections || 0) + 1; // 預からなかった出来事の連番。表示するか・いつ消すかは、画面の共有の入れ物だけが決める。
       publishSafe(entry);
       return 'overflow';
     }
@@ -935,8 +929,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         handoffAutoStopped: (record.handoffFailures || 0) >= policy.MAX_HANDOFF_FAILURES,
         pendingTexts: (entry.pendingItems || []).map(({ id, text, state }) => ({ id, text, state: state || 'queued' })),
         hasHeldInput: (entry.heldInput || []).length > 0,
-        // 上限を超えて預かれなかった入力があるか。引き継ぎが終わる（入力先を止める必要が無くなる）まで知らせ、終わったら下ろす。
-        heldInputOverflow: heldOverflowShown(entry),
+        // 上限を超えて預かれなかった入力の出来事の連番（真偽値ではなく、出来事の回数。画面が新しい連番を 1 回だけ取り込む）。
+        heldInputRejections: entry.heldRejections || 0,
       };
     },
   };

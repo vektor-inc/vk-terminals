@@ -181,7 +181,7 @@ function typeHuge(w) {
   if (!rt.handoff.isHolding('1')) { write(w, text, '人の入力'); return; }
   const destination = rt.handoff.holdInput('1', text);
   if (destination !== 'overflow') w.violate('I2', `上限を超える入力を預かった・黙って捨てた（${destination}）`);
-  else if (memState(w)?.heldInputOverflow !== true) w.violate('I2', '上限を超えて預かれなかった入力を、画面へ知らせていない');
+  else if (!((memState(w)?.heldInputRejections || 0) > 0)) w.violate('I2', '上限を超えて預かれなかった入力を、画面へ知らせていない');
   if (rt.handoff.takeHeld('one').some(chunk => chunk === text)) w.violate('I2', '上限を超える入力を途中まで預かった');
 }
 async function phoneSend(w) {

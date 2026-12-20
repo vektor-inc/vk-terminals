@@ -82,9 +82,8 @@
     const notice = ['done', 'cancelled', 'failed', 'halted', 'request-unconfirmed'].includes(state.handoffNotice) ? state.handoffNotice : null;
     const pending = Array.isArray(state.pendingTexts) ? state.pendingTexts.filter(item => item && typeof item.id === 'string' && typeof item.text === 'string') : [];
     const held = state.hasHeldInput === true;
-    const overflow = state.heldInputOverflow === true;
-    if (!phase && !notice && !pending.length && !held && !overflow) return null;
-    return { phase, notice, overflow, autoStopped: state.handoffAutoStopped === true, pending, held, noticeAt: Number.isFinite(state.handoffNoticeAt) ? state.handoffNoticeAt : null };
+    if (!phase && !notice && !pending.length && !held) return null;
+    return { phase, notice, autoStopped: state.handoffAutoStopped === true, pending, held, noticeAt: Number.isFinite(state.handoffNoticeAt) ? state.handoffNoticeAt : null };
   }
 
   /** 引き継ぎ中か（見出し・カードの青い「引き継ぎ中」を出すか）。 */
@@ -127,14 +126,14 @@
    * ペイン下部（端末の入力欄の位置）の欄の中身。段階 2/2 は書く欄を出し、終わったあとも書きかけ（draft）か送信待ちがあれば残す。
    * @param {object|null} state
    * @param {boolean} hasDraft 書く欄に書きかけがあるか
-   * @param {boolean} [screenOverflow] 止めていた入力が欄に入りきらず、欄の外で待っているか
+   * @param {boolean} [screenOverflow] 預からなかった入力の知らせを出すか（共有の入れ物が決める）
    * @returns {{compose: boolean, switching: boolean, pending: Array}|null}
    */
   function dockModel(state, hasDraft, screenOverflow = false) {
     const value = info(state);
     const switching = value?.phase === 'switching';
     const pending = value ? value.pending : [];
-    const overflow = value?.overflow === true || screenOverflow === true;
+    const overflow = screenOverflow === true;
     if (!switching && !hasDraft && !pending.length && !overflow) return null;
     return { compose: switching || hasDraft, switching, pending, overflow };
   }
@@ -197,7 +196,20 @@
       subscribe(listener) { refs.add(new WeakRef(listener)); },
       /** 通知先から外す（破棄する欄が、共有の入れ物から通知を受けないように）。 */
       unsubscribe(listener) { for (const ref of [...refs]) { const target = ref.deref(); if (!target || target === listener) refs.delete(ref); } },
-      notify() { for (const ref of [...refs]) { const listener = ref.deref(); if (listener) listener(); else refs.delete(ref); } },
+      // 通知（描画）。batch の中では保留し、まとめて最後に 1 回だけ出す（複数の変更の途中の状態を描画させない）。
+      batchDepth: 0, batchDirty: false,
+      notify() {
+        if (store.batchDepth > 0) { store.batchDirty = true; return; }
+        for (const ref of [...refs]) { const listener = ref.deref(); if (listener) listener(); else refs.delete(ref); }
+      },
+      /** 複数の変更を 1 つの出来事としてまとめる。通知は、いちばん外側が終わったときに（変更があれば）1 回だけ。 */
+      batch(fn) {
+        store.batchDepth += 1;
+        try { return fn(); } finally {
+          store.batchDepth -= 1;
+          if (store.batchDepth === 0 && store.batchDirty) { store.batchDirty = false; store.notify(); }
+        }
+      },
       setText(text) { store.text = String(text); store.revision += 1; store.notify(); },
       /**
        * 預からなかった入力の知らせを下ろす条件は、ここの 1 つだけ。段階 2/2 でないときの知らせは、利用者が次の入力をするまで出す。
@@ -231,6 +243,17 @@
         store.notify();
         return 'added';
       },
+      // 本体が入力を預からなかった出来事の連番を取り込む（取り込み済みの連番）。最初に見た連番は基準にするだけ（画面の読み直しで、古い拒否を新しい拒否と取り違えない）。
+      rejectionSeen: null,
+      /** 本体の連番が増えていれば、新しい拒否として 1 回だけ知らせを出す（欄が拒否した入力と同じ tooLong・noticeSerial。表示と解除は acknowledgeInput と 2/2 から抜けたときだけ）。 */
+      absorbRejections(seq) {
+        if (!Number.isFinite(seq)) return;
+        const seen = store.rejectionSeen;
+        store.rejectionSeen = seq;
+        if (seen === null || seq <= seen) return; // 初回の基準・変わらない・戻った（本体の作り直し）は、新しい拒否ではない。
+        store.tooLong = true;
+        store.noticeSerial += 1; // 通知はしない（呼び出し側の update が、状態を反映したあとで 1 回描く）。
+      },
       /** 欄の近くに、預からなかった入力の知らせを出すか。 */
       hasNotice() { return store.tooLong; },
       // 日本語の変換中の状態は、破棄されうる欄ではなく、ここ（定義 ID ごとの共有の入れ物）に持つ。composer は変換中の欄の印（無ければ null）。
@@ -248,6 +271,19 @@
       holdInput(data) {
         if (store.composer !== null) { store.deferred.push(data); return 'deferred'; }
         return store.addInput(data);
+      },
+      /**
+       * 変換の終わりの共通処理。変換結果の照合（reconcile）・受理済み本文の消去・保留した入力の反映を 1 つの出来事として行い、通知は最後に 1 回だけ出す（途中の空の下書きを描画させない）。
+       * owner の変換中でなければ何もせず偽。
+       */
+      finishComposition(owner, reconcile) {
+        if (!store.endComposition(owner)) return false;
+        store.batch(() => {
+          if (typeof reconcile === 'function') reconcile();
+          store.settleAccepted();
+          store.releaseDeferred();
+        });
+        return true;
       },
       /** 保留していた入力を、下書きへ一度だけ反映する。 */
       releaseDeferred() {
@@ -420,7 +456,7 @@
       dock.hidden = !dockInfo;
       if (!dockInfo) { error.hidden = true; overflowNote.hidden = true; trackCompose(false, hadFocus); return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
-      const showTooLong = lastState?.heldInputOverflow === true || draft.tooLong;
+      const showTooLong = draft.tooLong;
       overflowNote.hidden = !showTooLong;
       if (showTooLong) {
         // 「引き継ぎが済んでから、」は 1 つのかたまりとして折り返し、語句の途中で行が変わらないようにする。
@@ -454,12 +490,14 @@
     }
     /** 共有の下書きの変化に合わせる（弱い参照で通知されるため、欄の返り値に持たせて生かす）。 */
     function sync() { render(); }
-    const hasFocus = () => !!document.activeElement && typeof dock.contains === 'function' && dock.contains(document.activeElement);
+    // 端末へ戻す判定は、閉じる書く欄（欄とその中のボタン）がフォーカスを持っていたかで決める（送信待ち一覧のボタンにいるときは動かさない）。
+    const hasFocus = () => !!document.activeElement && typeof compose.contains === 'function' && compose.contains(document.activeElement);
     /** 状態を反映する。段階 2/2 に入った・出たときに、focusHooks へ知らせる（フォーカスの移し方は呼び出し側が決める）。 */
     function update(state, hooks = {}) {
       lastState = state;
       const nextPhase = info(state)?.phase || null;
       draft.setNotice(bandModel(state)?.kind || null, { switching: nextPhase === 'switching' });
+      draft.absorbRejections(state?.heldInputRejections);
       const before = phase;
       phase = nextPhase;
       render();
@@ -498,10 +536,8 @@
     // 変換の終わり（確定・取り消し・別の場所へのフォーカス移動）。確定分と保留した入力を反映したあと、端末へ戻すかを 1 つの関数で判定する。
     // 欄の破棄（destroyed）でも同じ順（欄に表示されていた全文 → 保留した入力）で反映する。破棄された欄は描き直さず、フォーカスも動かさない。
     function finishComposition(event, destroyed = false) {
-      if (!draft.endComposition(owner)) return;
-      reconcileTyping();
-      draft.settleAccepted(); // 変換中に受理された送信の本文が、取り消しなどで欄に戻っていたら消す。
-      draft.releaseDeferred();
+      // 変換結果の照合・受理済み本文の消去（変換中に受理された送信の本文が、取り消しなどで欄に戻っていたら消す）・保留した入力の反映は、共有の入れ物の 1 つの出来事（通知は最後に 1 回）。
+      if (!draft.finishComposition(owner, reconcileTyping)) return;
       if (destroyed) return;
       render();
     }
@@ -528,11 +564,15 @@
       draft.sending = false;
       if (result?.ok) {
         // 変更が無いときだけ空にする（共有の改訂番号が送信のときと同じなら）。返事を待つ間に足した文字・書き換えた文は、そのまま残す。欄が作り直されていても同じ。
-        if (draft.isComposing()) draft.recordAccepted(value, revision); else draft.clearIfUnchanged(revision); // 変換中は未確定の文字を壊さないため、変換の終わりで消す。
-        draft.acknowledgeInput('send', noticeAtPress); // 段階 2/2 でなければ、次の入力として知らせを下ろす（書く欄が閉じても知らせだけ残らないように）。
+        // 本文の消去・変換中の記録・知らせの解除は 1 つの出来事（通知は最後に 1 回）。
+        draft.batch(() => {
+          if (draft.isComposing()) draft.recordAccepted(value, revision); else draft.clearIfUnchanged(revision); // 変換中は未確定の文字を壊さないため、変換の終わりで消す。
+          draft.acknowledgeInput('send', noticeAtPress); // 段階 2/2 でなければ、次の入力として知らせを下ろす（書く欄が閉じても知らせだけ残らないように）。
+        });
         error.hidden = true;
+        // 預け入れの成功のあと欄へ戻すのは、応答が届いた時点でもフォーカスが送信ボタンにあり、この欄が画面につながっていて、段階 2/2 の表示中のときだけ（別の操作へ移っていたら奪わない）。
+        if (switching && !destroyed && phase === 'switching' && document.activeElement === send && dock.isConnected !== false && typeof textarea.focus === 'function') textarea.focus();
         render();
-        if (switching && typeof textarea.focus === 'function') textarea.focus();
         return;
       }
       draft.notify();
@@ -544,7 +584,9 @@
     function appendInput(data) { draft.holdInput(data); }
     draft.subscribe(sync);
     /** 欄を破棄するとき（ペインの描き直しで作り直すとき）に呼ぶ。共有の入れ物からの通知を受けなくする。 */
+    let destroyed = false;
     function destroy() {
+      destroyed = true;
       draft.unsubscribe(sync);
       finishComposition(null, true); // 変換中に破棄されたら、変換の終わりと同じ処理で、欄に表示されていた全文と保留した入力を下書きへ反映する（あとから来る compositionend / blur では二重に反映されない）。
     }

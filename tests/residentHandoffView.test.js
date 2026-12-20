@@ -108,7 +108,8 @@ function fakeDocument() {
     fire(name, event) { for (const fn of this.listeners[name] || []) fn(event); }
     contains(node) { return node === this || this.children.some(child => typeof child !== 'string' && child.contains(node)); }
   }
-  return { createElement: tag => new El(tag), activeElement: null };
+  const doc = { createElement: tag => { const el = new El(tag); el.focus = () => { doc.activeElement = el; }; return el; }, activeElement: null };
+  return doc;
 }
 function makeBand(overrides = {}) {
   const calls = { add: [], now: [], removed: [] };
@@ -376,21 +377,52 @@ test('U14（続き）: 理由の文は、同じ帯のまま状態の通知が届
   assert.equal(band.retryNote.hidden, true, '閉じたあとに同じ帯が出ても、前の理由は出さない');
 });
 
-test('上限を超えて預かれなかった入力は、欄の近くに知らせを出す。引き継ぎが終われば消える', () => {
+test('上限を超えて預かれなかった入力（本体の拒否の連番）は、欄の近くに知らせを出す。本体の拒否も欄の拒否も、同じ仕組み（共有の入れ物）で、次の入力か 2/2 から抜けるまで残る', async () => {
   const sentence = /入力が長すぎるため、一部を預かれませんでした。引き継ぎが済んでから、もう一度入力してください。/;
-  const { band } = makeBand();
-  band.update(switching());
+  const { band, store } = makeBand();
+  band.update(switching({ heldInputRejections: 0 })); // 最初に見た連番は基準
   assert.equal(band.overflowNote.hidden, true);
-  band.update(switching({ heldInputOverflow: true }));
+  band.update(switching({ heldInputRejections: 1 }));
   assert.equal(band.overflowNote.hidden, false);
   assert.match(band.overflowNote.textContent, sentence);
   assert.equal(band.dock.hidden, false);
-  band.update(running({ handoff: null, heldInputOverflow: true, handoffNotice: null, handoff: { phase: 'summarizing' } }));
-  assert.equal(band.dock.hidden, false, '依頼の貼り付け中（段階 1/2）でも知らせる');
+  band.update(switching({ heldInputRejections: 1 }));
+  assert.equal(band.overflowNote.hidden, false, '同じ連番を取り込み直さない・描き直しで消えない');
+  const serial = store.noticeSerial;
+  band.update(switching({ heldInputRejections: 1 }));
+  assert.equal(store.noticeSerial, serial, '同じ連番は 1 回だけ取り込む');
+  band.textarea.input('甲'); // 段階 2/2 でも、収まる編集で下ろす（欄の拒否と同じ）
+  assert.equal(band.overflowNote.hidden, true);
+  band.update(switching({ heldInputRejections: 2 }));
   assert.equal(band.overflowNote.hidden, false);
-  band.update(running());
+  band.update(running({ handoffNotice: 'done', heldInputRejections: 2 }));
+  assert.equal(band.overflowNote.hidden, true, '2/2 から抜けたら消える');
+  // 引き継ぎが済んだあとの拒否は、送信の予約の解除などでは消えず、次の入力まで出る
+  band.update(running({ handoffNotice: 'done', heldInputRejections: 3 }));
+  assert.equal(band.overflowNote.hidden, false);
+  assert.equal(band.dock.hidden, false);
+  band.update(running({ handoffNotice: 'done', heldInputRejections: 3 }));
+  assert.equal(band.overflowNote.hidden, false, '状態が変わらなくても消えない');
+  store.setText(''); // 書きかけは無い
+  assert.equal(band.dock.hidden, false, '知らせだけで枠が出ている');
+  store.acknowledgeInput('key');
   assert.equal(band.overflowNote.hidden, true);
   assert.equal(band.dock.hidden, true);
+});
+
+test('本体の拒否の連番: 画面の読み直し（新しい共有の入れ物）で、古い連番を新しい拒否と取り違えない。連番が戻ったら基準を取り直す', () => {
+  const doc = fakeDocument();
+  const fresh = () => { const store = View.createDraftStore(); return { store, band: View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} }) }; };
+  const first = fresh();
+  first.band.update(switching({ heldInputRejections: 7 })); // 読み直したあとの最初の状態は、古い拒否
+  assert.equal(first.store.tooLong, false);
+  first.band.update(switching({ heldInputRejections: 8 }));
+  assert.equal(first.store.tooLong, true);
+  first.store.acknowledgeInput('edit');
+  first.band.update(switching({ heldInputRejections: 0 })); // 本体が作り直され、連番が戻った
+  assert.equal(first.store.tooLong, false);
+  first.band.update(switching({ heldInputRejections: 1 }));
+  assert.equal(first.store.tooLong, true);
 });
 
 test('A22: 「今すぐやり直す」の理由と実行中は、共有の入れ物に持ち、帯が作り直されても同じ通知なら復元され、種類が変わる・押す・閉じると消える', async () => {
@@ -537,7 +569,7 @@ test('A30: 日本語の変換中は、状態の通知や共有の入れ物の更
   band.textarea.selectionStart = band.textarea.selectionEnd = 4;
   band.textarea.input('前にほん', { isComposing: true });
   band.update(switching({ pendingTexts: [{ id: 'a', text: '待ち' }] }));
-  band.update(switching({ heldInputOverflow: true }));
+  band.update(switching({ heldInputRejections: 1 }));
   store.setText('別の欄が変えた文');
   assert.equal(band.textarea.value, '前にほん', '変換中の値を書き換えない');
   assert.equal(band.textarea.selectionStart, 4, '選択範囲も書き換えない');
@@ -617,7 +649,8 @@ test('A26: 文字数は送信側と同じ数え方（コードポイント）。
 
 test('U19: 「引き継ぎが済んでから、」を 1 つのかたまりにして、語の途中で改行されないようにする', () => {
   const { band } = makeBand();
-  band.update(switching({ heldInputOverflow: true }));
+  band.update(switching({ heldInputRejections: 0 }));
+  band.update(switching({ heldInputRejections: 1 }));
   const chunk = band.overflowNote.children.find(child => typeof child !== 'string');
   assert.equal(chunk.textContent, '引き継ぎが済んでから、');
   assert.equal(chunk.className, 'resident-handoff-stage');
@@ -696,15 +729,28 @@ test('A35・A36 と同じ根: 変換の終わり方 × 変換中に起きるこ�
 //   (1) 受理されていない文は消えない  (2) 受理された文は欄に戻らず、二重に送れない  (3) 預からなかった入力があれば、次の編集か段階の移動まで知らせが見える
 //   (4) 書く欄が閉じたとき、フォーカスが欄にあったなら端末へ移り、ほかにあるなら動かさない（段階 2/2 の最中は戻さない）  (5) 変換中の印・保留・送信中が残り続けない
 // 除いた順番（起こりえない）: 前提を満たさない出来事（書く欄が出ていないときの打鍵・変換中でないときの確定/取り消し・送信の応答が無いときの成功/失敗・段階 2/2 に居ないときの完了/失敗・すでに段階 2/2 のときの開始）。
-test('10 回目の根: 欄の状態 × 出来事 2 つの全順序で、5 つの性質が成り立つ', async () => {
+test('10 回目の根: 開始の状態（送信の応答待ち・変換中・保留した入力・送信待ち一覧）× フォーカスの位置 × 出来事 2 つの全順序で、出来事のたびに性質が成り立つ', async () => {
   const LONG = 'a'.repeat(3999);
+  // 開始の状態。sending: 送信の応答待ち / composing: 変換中 / held: 変換中に端末から保留した入力 / queue: 送信待ち一覧あり。
+  const starts = [
+    { name: '素', sending: false, composing: false, held: false, queue: false },
+    { name: '応答待ち', sending: true, composing: false, held: false, queue: false },
+    { name: '変換中', sending: false, composing: true, held: false, queue: false },
+    { name: '変換中+保留', sending: false, composing: true, held: true, queue: false },
+    { name: '一覧', sending: false, composing: false, held: false, queue: true },
+    { name: '全部', sending: true, composing: true, held: true, queue: true },
+  ];
   const configs = [];
-  for (const focus of ['textarea', 'elsewhere']) {
-    configs.push({ name: '2/2・空', phase: 'switching', draft: '', focus }, { name: '2/2・甲', phase: 'switching', draft: '甲', focus }, { name: '2/2・長い', phase: 'switching', draft: LONG, focus },
-      { name: '完了・甲', phase: 'done', draft: '甲', focus }, { name: '完了・長い', phase: 'done', draft: LONG, focus });
+  for (const start of starts) for (const phase of ['switching', 'done']) for (const draft of ['', '甲', LONG]) for (const focus of ['textarea', 'send', 'queueButton', 'elsewhere']) {
+    if (focus === 'queueButton' && !start.queue) continue;
+    if ((start.sending || start.composing) && draft === '') continue; // 送る文・変換の前提となる書きかけが要る
+    configs.push({ name: `${start.name}/${phase === 'switching' ? '2/2' : '完了'}/${draft === '' ? '空' : draft === LONG ? '長い' : '甲'}`, start, phase, draft, focus });
   }
-  const stateFor = phase => (phase === 'switching' ? switching() : phase === 'done' ? running({ handoffNotice: 'done' }) : running({ handoffNotice: 'failed' }));
-  const names = ['type', 'overflow', 'clearAll', 'compStart', 'commit', 'cancel', 'sendPress', 'sendOk', 'sendFail', 'termInput', 'termKey', 'enter', 'complete', 'fail', 'rebuild', 'blur'];
+  // 期待する移動先の表（書く欄が閉じ、段階 2/2 でないとき）。キーは、利用者が操作して移した先。実装の判定式からは導かない。
+  const CLOSE_TABLE = { textarea: 'terminal', send: 'terminal', queueButton: 'queueButton', elsewhere: 'elsewhere' };
+  const stateFor = (phase, queue, seq) => ({ ...(phase === 'switching' ? switching() : phase === 'done' ? running({ handoffNotice: 'done' }) : running({ handoffNotice: 'failed' })),
+    ...(queue ? { pendingTexts: [{ id: 'q1', text: '待ち' }] } : {}), heldInputRejections: seq });
+  const names = ['type', 'overflow', 'clearAll', 'compStart', 'commit', 'cancel', 'sendPress', 'sendOk', 'sendFail', 'termInput', 'termKey', 'rejectBody', 'enter', 'complete', 'fail', 'rebuild', 'blur'];
   let executed = 0;
   let skipped = 0;
   for (const config of configs) for (const first of names) for (const second of names) for (const settleOrder of ['sendFirst', 'compFirst']) {
@@ -714,125 +760,155 @@ test('10 回目の根: 欄の状態 × 出来事 2 つの全順序で、5 つの
     const elsewhere = { name: 'elsewhere' };
     const store = View.createDraftStore();
     const sends = [];
-    const ctx = { returns: 0, phase: config.phase, markers: [], accepted: new Set(), successes: [], seq: 0, tooLongSeen: false, expectNotice: false, compBase: '', compBand: null, lastState: null };
+    const ghosts = []; // 作り直す前の欄（古い欄がフォーカスを奪っていないかの検査用）
+    const ctx = { returns: 0, phase: config.phase, markers: [], allMarkers: [], rejected: new Set(), erased: new Set(), accepted: new Set(), successes: [], seq: 0, rejCount: 0, rejSeq: 0, mustShow: false, compBase: '', compBand: null, lastState: null, focusLabel: 'elsewhere', lastOk: null };
+    const origAdmit = store.admit;
+    store.admit = next => { // 拒否された入力（そのもの）を控える: 拒否された全文のうち、いま本文に無い印が、その入力の印
+      const ok = origAdmit(next);
+      if (!ok) { ctx.rejCount += 1; for (const marker of ctx.allMarkers) if (String(next).includes(marker) && !store.text.includes(marker)) ctx.rejected.add(marker); }
+      return ok;
+    };
+    const trace = []; // 通知（描画）のたびの、書く欄が見えているか。途中の状態が描画されないことの検査用。
+    const origNotify = store.notify;
+    store.notify = () => { origNotify(); if (store.batchDepth === 0) trace.push(composeVisible()); };
     const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {},
       onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })),
-      onReturnFocus: () => { ctx.returns += 1; ctx.returnedWhileFocus = doc.activeElement; doc.activeElement = terminal; } };
+      onReturnFocus: () => { ctx.returns += 1; doc.activeElement = terminal; } };
     let band = View.createBand(doc, handlers);
     const composeOf = target => target.dock.children[3];
     const composeVisible = () => !band.dock.hidden && !composeOf(band).hidden;
-    const focusInDock = () => !!doc.activeElement && band.dock.contains(doc.activeElement);
-    const update = state => { ctx.lastState = state; band.update(state); };
-    if (config.phase === 'done') update(switching()); else update(stateFor(config.phase));
-    if (config.draft) { doc.activeElement = band.textarea; band.textarea.input(config.draft); ctx.markers.push(config.draft); }
-    if (config.phase === 'done') update(stateFor('done'));
-    doc.activeElement = config.focus === 'textarea' ? band.textarea : elsewhere;
-    ctx.returns = 0;
+    const queueButton = () => (band.queue.children[0] && band.queue.children[0].children[2]) || null;
+    const actualLabel = () => {
+      const active = doc.activeElement;
+      if (active === terminal) return 'terminal';
+      if (ghosts.some(old => old.dock.contains(active))) return 'ghost';
+      if (active === band.textarea) return 'textarea';
+      if (active === band.send) return 'send';
+      if (active && active === queueButton()) return 'queueButton';
+      return 'elsewhere';
+    };
+    const setFocus = labelName => { ctx.focusLabel = labelName; doc.activeElement = labelName === 'textarea' ? band.textarea : labelName === 'send' ? band.send : labelName === 'queueButton' ? queueButton() : elsewhere; };
+    const update = state => { ctx.lastState = state; band.update({ ...state, heldInputRejections: ctx.rejSeq }); };
+    const phaseState = () => stateFor(ctx.phase, config.start.queue, 0);
     const composing = () => store.isComposing() && ctx.compBand === band;
-    const newMarker = prefix => `${prefix}${(ctx.seq += 1)}`;
+    const newMarker = prefix => { const marker = `⟨${prefix}${(ctx.seq += 1)}⟩`; ctx.allMarkers.push(marker); return marker; };
     // 出来事。focus() は利用者の操作に伴う焦点の移動（状態を変える前）。can() は前提。act() は状態の変化。
     const events = {
-      type: { can: () => composeVisible() && !composing(), focus: () => { doc.activeElement = band.textarea; }, act: () => { const marker = newMarker('u'); const rejected = band.textarea.type(marker); if (!rejected) ctx.markers.push(marker); else ctx.rejected = true; ctx.edited = true; } },
-      overflow: { can: () => composeVisible() && !composing(), focus: () => { doc.activeElement = band.textarea; }, act: () => { band.textarea.paste('x'.repeat(4001)); } },
-      clearAll: { can: () => composeVisible() && !composing(), focus: () => { doc.activeElement = band.textarea; }, act: () => { band.textarea.input(''); ctx.edited = true; ctx.erased = new Set(ctx.markers.concat(ctx.termMarkers || [])); } },
-      compStart: { can: () => composeVisible() && !composing(), focus: () => { doc.activeElement = band.textarea; }, act: () => { ctx.compBase = store.text; ctx.compBand = band; store.isComposing(); band.textarea.fire('compositionstart'); band.textarea.value = `${store.text}にほ`; band.textarea.input(`${store.text}にほ`, { isComposing: true }); } },
-      commit: { can: () => composing(), focus: () => {}, act: () => { const marker = newMarker('日'); band.textarea.value = ctx.compBase + marker; ctx.commitMarker = marker; band.textarea.fire('compositionend'); } },
+      type: { can: () => composeVisible() && !composing(), focus: () => setFocus('textarea'), act: () => { band.textarea.type(newMarker('u')); } },
+      overflow: { can: () => composeVisible() && !composing(), focus: () => setFocus('textarea'), act: () => { band.textarea.paste('x'.repeat(4001)); } },
+      clearAll: { can: () => composeVisible() && !composing(), focus: () => setFocus('textarea'), act: () => { for (const marker of ctx.allMarkers) if (store.text.includes(marker)) ctx.erased.add(marker); band.textarea.input(''); } },
+      compStart: { can: () => composeVisible() && !composing(), focus: () => setFocus('textarea'), act: () => { ctx.compBase = store.text; ctx.compBand = band; band.textarea.fire('compositionstart'); band.textarea.value = `${store.text}にほ`; band.textarea.input(`${store.text}にほ`, { isComposing: true }); } },
+      commit: { can: () => composing(), focus: () => {}, act: () => { band.textarea.value = ctx.compBase + newMarker('日'); band.textarea.fire('compositionend'); } },
       cancel: { can: () => composing(), focus: () => {}, act: () => { band.textarea.value = ctx.compBase; band.textarea.fire('compositionend'); } },
-      sendPress: { can: () => composeVisible() && !store.sending && store.text.trim() !== '' && !(store.accepted && store.accepted.text === store.text), focus: () => { doc.activeElement = band.send; },
-        act: () => { const before = sends.length; const text = store.text; const done = band.send.click(); ctx.pressed = done; if (sends.length > before) { sends[sends.length - 1].mode = ctx.phase; sends[sends.length - 1].revision = store.revision; sends[sends.length - 1].serial = store.noticeSerial; sends[sends.length - 1].done = done; } } },
-      sendOk: { can: () => sends.some(item => !item.settled), focus: () => {}, act: async () => { const item = sends.find(entry => !entry.settled); item.settled = true; item.ok = true; item.exempt = store.revision !== item.revision; ctx.okSerial = item.serial; item.resolve({ ok: true }); await item.done; ctx.successes.push(item); } },
+      sendPress: { can: () => composeVisible() && !store.sending && store.text.trim() !== '' && !(store.accepted && store.accepted.text === store.text), focus: () => setFocus('send'),
+        act: () => { const before = sends.length; const done = band.send.click(); if (sends.length > before) Object.assign(sends[sends.length - 1], { mode: ctx.phase, revision: store.revision, rej: ctx.rejCount, band, done }); } },
+      sendOk: { can: () => sends.some(item => !item.settled), focus: () => {}, act: async () => { const item = sends.find(entry => !entry.settled); item.settled = true; item.exempt = store.revision !== item.revision; ctx.lastOk = item; item.resolve({ ok: true }); await item.done; ctx.successes.push(item); } },
       sendFail: { can: () => sends.some(item => !item.settled), focus: () => {}, act: async () => { const item = sends.find(entry => !entry.settled); item.settled = true; item.resolve({ ok: false, reason: 'failed' }); await item.done; } },
+      termInput: { can: () => true, focus: () => {}, act: () => { store.holdInput(newMarker('#')); } },
       termKey: { can: () => true, focus: () => {}, act: () => { store.acknowledgeInput('key'); } }, // 端末への打鍵（app.js の keydown・paste が呼ぶ 1 つの関数）。
-      termInput: { can: () => true, focus: () => {}, act: () => { const marker = newMarker('#'); ctx.termMarkers = (ctx.termMarkers || []).concat(marker); store.holdInput(marker); } },
-      enter: { can: () => ctx.phase !== 'switching', focus: () => {}, act: () => { ctx.phase = 'switching'; update(switching()); } },
-      complete: { can: () => ctx.phase === 'switching', focus: () => {}, act: () => { ctx.phase = 'done'; update(stateFor('done')); ctx.exitedSwitching = true; } },
-      fail: { can: () => ctx.phase === 'switching', focus: () => {}, act: () => { ctx.phase = 'failed'; update(stateFor('failed')); ctx.exitedSwitching = true; } },
-      rebuild: { can: () => true, focus: () => {}, act: () => { band.destroy(); band = View.createBand(doc, handlers); doc.activeElement = doc.activeElement && band.dock.contains(doc.activeElement) ? doc.activeElement : null; update(ctx.lastState); } },
-      blur: { can: () => true, focus: () => {}, act: () => { const had = doc.activeElement === band.textarea; doc.activeElement = elsewhere; if (had) band.textarea.fire('blur'); } },
+      rejectBody: { can: () => true, focus: () => {}, act: () => { ctx.rejSeq += 1; ctx.rejCount += 1; update(ctx.lastState); } }, // 本体が 64 KiB を超える入力を預からなかった（連番が進む）。
+      enter: { can: () => ctx.phase !== 'switching', focus: () => {}, act: () => { ctx.phase = 'switching'; update(phaseState()); } },
+      complete: { can: () => ctx.phase === 'switching', focus: () => {}, act: () => { ctx.phase = 'done'; update(phaseState()); } },
+      fail: { can: () => ctx.phase === 'switching', focus: () => {}, act: () => { ctx.phase = 'failed'; update(phaseState()); } },
+      rebuild: { can: () => true, focus: () => {}, act: () => { ghosts.push(band); band.destroy(); band = View.createBand(doc, handlers); doc.activeElement = null; ctx.focusLabel = 'elsewhere'; update(ctx.lastState); } },
+      blur: { can: () => true, focus: () => {}, act: () => { const had = doc.activeElement === band.textarea; doc.activeElement = elsewhere; ctx.focusLabel = 'elsewhere'; if (had) band.textarea.fire('blur'); } },
     };
-    // 終わりの状態を確かめるための共通の実行。出来事 1 回ごとに、書く欄の開閉とフォーカスの戻りを確かめる。
+    // 開始の状態を作る（性質の検査の対象にしない準備）。
+    update(config.phase === 'done' ? stateFor('switching', config.start.queue, 0) : phaseState());
+    if (config.phase === 'done') update(phaseState());
+    if (config.draft) { doc.activeElement = band.textarea; band.textarea.input(config.draft); ctx.allMarkers.push(config.draft); }
+    if (config.start.sending) { events.sendPress.act(); }
+    if (config.start.composing) events.compStart.act();
+    if (config.start.held) events.termInput.act();
+    setFocus(config.focus);
+    ctx.returns = 0;
+    ctx.rejCount = 0;
+    // 検査（出来事のたびに毎回）。
+    const holds = marker => store.text.includes(marker) || store.deferred.includes(marker) || (store.composer !== null && band.textarea.value.includes(marker));
+    const acceptedTexts = () => ctx.successes.map(item => item.text);
+    const checkEvery = stage => {
+      // (1) 受理されていない文（変換で確定した文字・端末の入力も含む）は、本文・保留・受理・削除・拒否された入力そのもののどれかで説明がつく。
+      for (const marker of ctx.allMarkers) {
+        if (holds(marker) || ctx.rejected.has(marker) || ctx.erased.has(marker) || acceptedTexts().some(text => text.includes(marker))) continue;
+        assert.fail(`${label} ${stage}: 受理されていない文（${marker}）が消えた（${store.text}）`);
+      }
+      // 知らせは、表示が必要な間は出続ける（画面にも出ている）。
+      if (ctx.mustShow) {
+        assert.equal(store.tooLong, true, `${label} ${stage}: 預からなかった入力の知らせが、次の入力まで残る`);
+        assert.equal(band.overflowNote.hidden, false, `${label} ${stage}: 知らせが画面に出ている`);
+        assert.equal(band.dock.hidden, false, `${label} ${stage}: 知らせのための枠が出ている`);
+      }
+      if (!composing() && !store.isComposing()) assert.equal(band.textarea.value, store.text, `${label} ${stage}: 欄の値が共有の本文と一致する`);
+      assert.equal(store.sending, sends.some(item => !item.settled && item.done !== undefined) || (store.sending && sends.some(item => !item.settled)), `${label} ${stage}: 送信中の印が応答待ちと合う`);
+    };
     const run = async name => {
       const event = events[name];
       if (!event.can()) return false;
-      const beforeVisible = composeVisible();
-      const beforeTooLong = store.tooLong;
+      const before = { visible: composeVisible(), rej: ctx.rejCount, text: store.text, phase: ctx.phase };
+      trace.length = 0;
       event.focus();
-      const focused = focusInDock();
+      const labelBefore = ctx.focusLabel;
       const returnsBefore = ctx.returns;
-      const phaseBefore = ctx.phase;
       await event.act();
       const afterVisible = composeVisible();
-      const shouldReturn = name !== 'rebuild' && beforeVisible && !afterVisible && ctx.phase !== 'switching' && focused;
-      assert.equal(ctx.returns - returnsBefore, shouldReturn ? 1 : 0, `${label}: ${name} のフォーカス復帰（欄が閉じたとき、欄にあったなら端末へ。ほかにあるなら動かさない。段階 2/2 の最中は戻さない）`);
-      if (shouldReturn) assert.equal(doc.activeElement, terminal, `${label}: 端末へ移る`);
-      // 知らせの予想: 立ち上がりを拾い、次の編集（本文の変化）か段階の移動で下ろす。
-      if (!beforeTooLong && store.tooLong) ctx.expectNotice = true;
-      if (store.tooLong) ctx.tooLongSeen = true;
-      return true;
-    };
-    const textBefore = () => store.text;
-    let ok = true;
-    const noticeBeforeEdits = { text: '' };
-    // 知らせの予想を、本文の変化と段階の移動で下ろす（出来事の前後の本文を比べる）。
-    const runTracked = async name => {
-      const textPrev = store.text;
-      const wasSwitching = ctx.phase === 'switching';
-      const expectPrev = ctx.expectNotice;
-      const ran = await run(name);
-      if (!ran) return false;
-      const edited = (name === 'type' || name === 'clearAll' || name === 'commit' || name === 'cancel') && store.text !== textPrev;
-      const moved = wasSwitching && ctx.phase !== 'switching';
-      if ((edited || moved) && expectPrev && !store.tooLong) ctx.expectNotice = false;
-      if (moved && expectPrev) ctx.expectNotice = store.tooLong;
-      // 段階 2/2 でなければ、次の打鍵・（応答を待つ間に新しい知らせが出ていない）送信成功で、知らせは下りる。
-      if (expectPrev && !wasSwitching && !store.tooLong) ctx.expectNotice = false;
+      // フォーカス: 期待する移動先を表で与える。書く欄が閉じて 2/2 でないときだけ表のとおり、預け入れの応答のとき（送信ボタンにいたままなら）だけ欄へ。ほかは動かさない。
+      const closes = before.visible && !afterVisible && ctx.phase !== 'switching';
+      let expected = labelBefore;
+      if (name === 'blur' || name === 'rebuild') expected = 'elsewhere';
+      else if (closes) expected = CLOSE_TABLE[labelBefore];
+      else if (name === 'sendOk' && ctx.lastOk.mode === 'switching' && ctx.phase === 'switching' && ctx.lastOk.band === band && labelBefore === 'send') expected = 'textarea';
+      assert.equal(ctx.returns - returnsBefore, expected === 'terminal' && labelBefore !== 'terminal' ? 1 : 0, `${label}: ${name} の端末へのフォーカス復帰`);
+      assert.equal(actualLabel(), expected, `${label}: ${name} のあとのフォーカス（${labelBefore} から）`);
+      ctx.focusLabel = expected;
+      // 描画の途中の状態: 書く欄が見えたまま変わらない出来事では、途中で欄が閉じて開き直されない。
+      if (before.visible && afterVisible) assert.equal(trace.includes(false), false, `${label}: ${name} の途中で書く欄が閉じない（描画 ${trace.join(',')}）`);
+      // 知らせ: 新しい拒否があれば出る。次の入力（収まる編集・段階 2/2 でないときの打鍵・送信成功）か 2/2 から抜けたとき下りる。
+      if (ctx.rejCount > before.rej) ctx.mustShow = true;
+      else {
+        const edited = ['type', 'clearAll', 'commit', 'cancel', 'rebuild', 'blur'].includes(name) && store.text !== before.text;
+        const moved = before.phase === 'switching' && ctx.phase !== 'switching';
+        const keyed = name === 'termKey' && ctx.phase !== 'switching';
+        const sentOk = name === 'sendOk' && ctx.phase !== 'switching' && ctx.lastOk.rej === ctx.rejCount;
+        if (edited || moved || keyed || sentOk) ctx.mustShow = false;
+      }
       if (name === 'termKey' && ctx.phase !== 'switching') assert.equal(store.tooLong, false, `${label}: 段階 2/2 でないとき、端末への打鍵で知らせが下りる`);
-      if (name === 'sendOk' && ctx.phase !== 'switching' && ctx.okSerial === store.noticeSerial) assert.equal(store.tooLong, false, `${label}: 段階 2/2 でないとき、送信成功で（応答待ちの間に新しい知らせが無ければ）知らせが下りる`);
-      if (name === 'sendOk' && ctx.okSerial !== store.noticeSerial && expectPrev) assert.equal(store.tooLong, true, `${label}: 応答待ちの間に出た知らせは、送信成功で消えない`);
+      // 変換の終わりで全文が受理された文と変わったとき（確定した・未確定の文字が入った）は、そのまま残す（A39）。同じ全文に戻ったときは消える。
+      if (['commit', 'rebuild', 'blur'].includes(name)) for (const item of ctx.successes) if (store.text !== item.text) item.exempt = true;
+      checkEvery(name);
       return true;
     };
-    for (const name of [first, second]) { if (!(await runTracked(name))) { ok = false; break; } }
+    let ok = true;
+    for (const name of [first, second]) { if (!(await run(name))) { ok = false; break; } }
     if (!ok) { skipped += 1; continue; }
     executed += 1;
-    // 途中の状態: 知らせは、予想どおり見える（欄が作り直されても、変換が終わっても、送信が終わっても消えない）。
-    if (ctx.expectNotice) assert.equal(store.tooLong, true, `${label}: 預からなかった入力の知らせが、次の編集か段階の移動まで残る`);
-    // 後始末（2 通りの順）: 送信の応答を返す／変換を取り消す。
-    const settleSends = async () => { for (const item of sends.filter(entry => !entry.settled)) { item.settled = true; item.ok = true; item.exempt = store.revision !== item.revision; item.resolve({ ok: true }); await item.done; ctx.successes.push(item); } };
-    const settleComposition = () => { if (composing()) { band.textarea.value = ctx.compBase; band.textarea.fire('compositionend'); } else if (store.isComposing()) { doc.activeElement = elsewhere; } };
+    // 後始末（2 通りの順）: 送信の応答を返す／変換を取り消す。ここでも毎回検査する。
+    const settleSends = async () => { for (const item of sends.filter(entry => !entry.settled)) { item.settled = true; item.exempt = store.revision !== item.revision; ctx.lastOk = item; item.resolve({ ok: true }); await item.done; ctx.successes.push(item); if (ctx.phase !== 'switching' && item.rej === ctx.rejCount) ctx.mustShow = false; checkEvery('応答'); } };
+    const settleComposition = () => { if (composing()) { band.textarea.value = ctx.compBase; band.textarea.fire('compositionend'); checkEvery('変換の終わり'); } else if (store.isComposing()) { doc.activeElement = elsewhere; } };
     if (settleOrder === 'sendFirst') { await settleSends(); settleComposition(); } else { settleComposition(); await settleSends(); }
-    if (store.tooLong) ctx.tooLongSeen = true; // 後始末（変換の終わり）で預からなかった入力も数える。
-    // 性質: 段階 2/2 でなく書く欄が閉じているとき、知らせは次の打鍵で必ず消え、欄の枠も残らない。
+    // 性質: 段階 2/2 でなく書く欄が閉じているとき、知らせは次の打鍵で必ず消え、欄の枠も（送信待ち一覧が無ければ）残らない。
     if (ctx.phase !== 'switching' && !composeVisible() && store.tooLong) {
       await events.termKey.act();
+      ctx.mustShow = false;
       assert.equal(store.tooLong, false, `${label}: 書く欄が閉じているとき、次の打鍵で知らせが消える`);
       assert.equal(band.overflowNote.hidden, true, `${label}: 知らせが画面から消える`);
-      assert.equal(band.dock.hidden, true, `${label}: 知らせだけの枠が残らない`);
+      if (!config.start.queue) assert.equal(band.dock.hidden, true, `${label}: 知らせだけの枠が残らない`);
     }
     // (5) 印が残り続けない
     assert.equal(store.isComposing(), false, `${label}: 変換中の印が残らない`);
     assert.deepEqual(store.deferred, [], `${label}: 保留した入力が残らない`);
     assert.equal(store.sending, false, `${label}: 送信中が残らない`);
     // (2) 受理された文は欄に戻らず、二重に送れない
-    const acceptedTexts = ctx.successes.map(item => item.text);
     for (const item of ctx.successes) {
-      const text = item.text;
-      for (const marker of ctx.markers.filter(entry => text.includes(entry))) {
+      for (const marker of ctx.allMarkers.filter(entry => item.text.includes(entry))) {
         // 返事を待つ間に利用者が書き換えた・端末の入力が足された下書きは、そのまま残す（A7 の決まり）。
         if (!item.exempt) assert.equal(store.text.includes(marker), false, `${label}: 受理された文（${marker}）が欄に戻らない（${store.text}）`);
-        assert.equal(acceptedTexts.filter(entry => entry.includes(marker)).length, 1, `${label}: 受理された文（${marker}）を二重に送らない`);
+        assert.equal(acceptedTexts().filter(entry => entry.includes(marker)).length, 1, `${label}: 受理された文（${marker}）を二重に送らない`);
       }
     }
-    // (1) 受理されていない文は消えない（欄に入った文字は、受理されたか、4,000 文字に収まらず預からなかったとき以外は残る）
-    const acceptedAll = acceptedTexts.join('\n');
-    for (const marker of ctx.markers.concat(ctx.termMarkers || [])) {
-      if (acceptedAll.includes(marker) || store.text.includes(marker)) continue;
-      const cleared = !!ctx.erased && ctx.erased.has(marker); // 利用者が全文を削除した（受理でない消去）
-      assert.equal(cleared || ctx.tooLongSeen, true, `${label}: 受理されていない文（${marker}）が消えていない（${store.text}）`);
-    }
-    // 欄の値は共有の本文と一致する（変換が終わっているため）
     assert.equal(band.textarea.value, store.text, `${label}: 欄の値が共有の本文と一致する`);
   }
-  assert.ok(executed > 1700, `実行した組み合わせ（${executed} 件・除いた ${skipped} 件）`);
+  console.log('COMBO', executed, skipped);
+  assert.ok(executed > 10000, `実行した組み合わせ（${executed} 件・除いた ${skipped} 件）`);
 });
 
 test('A38: 完了後に変換の終わり・欄の破棄で預からなかった入力の知らせは、作り直した欄の初回の描画にも出る。2/2 から抜けた 1 回だけ下ろす', () => {

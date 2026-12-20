@@ -677,6 +677,8 @@ test('A35・A36 と同じ根: 変換の終わり方 × 変換中に起きるこ�
     const wantsInput = event === 'terminal' || (event === 'rebuild' && ipc !== '-');
     assert.equal(store.text.split('T').length - 1, wantsInput ? 1 : 0, `${label}: 端末からの入力は一度だけ残る（${store.text}）`);
     assert.equal(store.text.startsWith(draftText), true, `${label}: 下書きが消えない`);
+    const destroyedWhileComposing = destroyedByEvent || ending === 'destroyed';
+    if (destroyedWhileComposing && (event === 'rebuild' || event === 'terminal' || ending === 'destroyed')) assert.equal(store.text.startsWith(draftText + 'にほ'), true, `${label}: 破棄されたとき、変換中の文字が下書きに残る（${store.text}）`);
     if (!destroyedByEvent && ending === 'commit') assert.equal(store.text.includes('日本'), true, `${label}: 確定した文字が残る`);
     assert.equal(other.text, event === 'otherAgent' ? '他' : '', `${label}: 別のエージェントの入れ物とは混ざらない`);
     const closes = !destroyedByEvent && ending === 'cancel' && !draftText && ['complete', 'fail', 'stop'].includes(event);

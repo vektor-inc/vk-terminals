@@ -460,16 +460,18 @@
     });
     textarea.addEventListener('compositionstart', () => { draft.beginComposition(owner); });
     // 変換の終わり（確定・取り消し・別の場所へのフォーカス移動）。確定分と保留した入力を反映したあと、端末へ戻すかを 1 つの関数で判定する。
-    function finishComposition() {
+    // 欄の破棄（destroyed）でも同じ順（欄に表示されていた全文 → 保留した入力）で反映する。破棄された欄は描き直さず、フォーカスも動かさない。
+    function finishComposition(event, destroyed = false) {
       if (!draft.endComposition(owner)) return;
       const hadFocus = hasFocus();
       reconcileTyping();
       draft.releaseDeferred();
+      if (destroyed) return;
       render();
       returnFocusIfDone(hadFocus);
     }
-    textarea.addEventListener('compositionend', finishComposition);
-    textarea.addEventListener('blur', finishComposition);
+    textarea.addEventListener('compositionend', event => finishComposition(event));
+    textarea.addEventListener('blur', event => finishComposition(event));
     // 直接貼り付けた文は、全文（改行コードを LF にそろえたもの）を置き換えた結果が収まるときだけ、ブラウザーの既定の動作（取り消し・やり直しが効く）で入れ、input で反映する。
     // 収まらないときだけ既定の動作を止め、1 回の貼り付けをまるごと預からずに知らせる。
     textarea.addEventListener('paste', event => {
@@ -506,7 +508,7 @@
     /** 欄を破棄するとき（ペインの描き直しで作り直すとき）に呼ぶ。共有の入れ物からの通知を受けなくする。 */
     function destroy() {
       draft.unsubscribe(sync);
-      if (draft.endComposition(owner)) draft.releaseDeferred(); // 変換中に破棄されたら、変換の状態を残さず、保留した入力を下書きへ反映する。
+      finishComposition(null, true); // 変換中に破棄されたら、変換の終わりと同じ処理で、欄に表示されていた全文と保留した入力を下書きへ反映する（あとから来る compositionend / blur では二重に反映されない）。
     }
     return { element: band, dock, update, destroy, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, sync, hasDraft: () => draft.text.trim() !== '' || composingNow() };
   }

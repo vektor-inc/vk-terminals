@@ -245,11 +245,17 @@ test('段階 2/2: 変換中に欄が作り直されても、端末から預か�
     await cdp.send('Input.imeSetComposition', { text: 'にほん', selectionStart: 3, selectionEnd: 3 });
     await expect(draftBox(win)).toHaveValue('にほん');
     await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'T'), termId);
+    // 作り直す前の欄の要素に印を付け、作り直しのあとに、その要素が画面から外れ、別の要素に替わったことを直接確かめる。
+    await win.evaluate(() => { window.__oldDraft = document.querySelector('.resident-handoff-draft'); });
     await win.evaluate(() => addPane()); // 描き直しで、欄が作り直される
-    await expect(win.locator('.pane')).toHaveCount(2);
-    await expect.poll(async () => (await draftBox(win).inputValue()).split('T').length - 1, { timeout: 10000 }).toBe(1);
+    await expect.poll(() => win.evaluate(() => {
+      const current = document.querySelector('.resident-handoff-draft');
+      return !!window.__oldDraft && !document.contains(window.__oldDraft) && !!current && current !== window.__oldDraft;
+    }), { timeout: 10000 }).toBe(true);
+    // 作り直し後の欄に、変換中だった文字と端末からの入力が 1 回ずつある。
+    await expect.poll(async () => (await draftBox(win).inputValue()), { timeout: 10000 }).toBe('にほんT');
     await win.waitForTimeout(1000);
-    expect((await draftBox(win).inputValue()).split('T').length - 1).toBe(1);
+    expect(await draftBox(win).inputValue()).toBe('にほんT');
   } finally { if (running) await closeApp(running); }
 });
 

@@ -105,7 +105,7 @@ test('バッジは人数・長い名前・対象番号を省略し、読み上�
   assert.equal(watcherLabel(['<A>', 'B']).full, '<A>、Bが見守っています');
   assert.equal(watcherLabel(['A', 'B']).text, '2 名が見守り中');
   assert.equal(watchedPanesLabel([]), '');
-  assert.equal(watchedPanesLabel(['12', '6']), 'ペイン 6・12を見守り中');
+  assert.equal(watchedPanesLabel(['12', '6']), 'ペイン 6・12 を見守り中');
   assert.equal(watchedPanesLabel(['6', '12', '15', '19', '20']), 'ペイン 6・12・15 ほか 2 件を見守り中');
 });
 
@@ -144,4 +144,16 @@ test('保存先のリンクと、配達中のまま残った記録を再配達�
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   fs.symlinkSync(path.join(directory, 'missing'), path.join(directory, 'resident-agents'));
   assert.throws(() => createWatchFiles(directory).load('one'));
+});
+
+
+test('知らせが無い間は、登録の有無によらず常駐の配達可否を問い合わせない', async t => {
+  const f = fixture(t); let calls = 0;
+  f.deps.canDeliver = async () => { calls++; return { ok: true }; };
+  const watch = createResidentPaneWatch(f.deps);
+  watch.panes('one'); await watch.pump();
+  watch.register('one', '6'); await watch.pump();
+  assert.equal(calls, 0);
+  f.states[0].status = 'idle'; watch.observe(); await watch.pump();
+  assert.equal(calls, 1);
 });

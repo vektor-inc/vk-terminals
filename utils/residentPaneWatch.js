@@ -90,7 +90,10 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     }
   }
   async function attempt(id) {
-    if (closed || isStopped(id) || !(await canDeliver(id)).ok) return;
+    if (closed || isStopped(id)) return;
+    // 知らせが無い常駐の画面は確認しない。状態報告は登録の遷移だけを見る。
+    if (!entries(id).some(item => item.notice && item.phase === 'pending' && item.stop === stopMark(id))) return;
+    if (!(await canDeliver(id)).ok) return;
     const batch = entries(id).filter(item => item.notice && item.phase === 'pending' && item.stop === stopMark(id));
     if (!batch.length) return;
     const mark = stopMark(id);

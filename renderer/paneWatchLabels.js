@@ -12,7 +12,7 @@
   }
   function watchedPanesLabel(panes) {
     const ids = [...new Set(panes)].sort((a, b) => Number(a) - Number(b));
-    return ids.length ? `ペイン ${ids.slice(0, 3).join('・')}${ids.length > 3 ? ` ほか ${ids.length - 3} 件` : ''}を見守り中` : '';
+    return ids.length ? `ペイン ${ids.slice(0, 3).join('・')}${ids.length > 3 ? ` ほか ${ids.length - 3} 件` : ' '}を見守り中` : '';
   }
   return { watcherLabel, watchedPanesLabel };
 });

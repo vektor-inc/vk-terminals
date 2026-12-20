@@ -158,3 +158,45 @@ test('A8: 直接指定した未対応形式も最初に読む場所に残す', (
     }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+test('引き継ぎの復旧に使う項目（rollbackToken・discardedTokens・要点の依頼が残っているか確認できない案内）を保存し、不正な値は捨てる', () => {
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { createResidentFiles } = require('../utils/residentAgentFiles');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-resident-files-'));
+  try {
+    const files = createResidentFiles(dir);
+    const token = '66666666-6666-4666-8666-666666666666';
+    const base = { version: 1, id: 'one', engine: 'claude', stopped: true, status: 'stopped', termId: '1', conversationId: null, failures: 0, error: '', definitionHash: '' };
+    files.save({ ...base, discardedTokens: [token, 'bad token', token], handoffNotice: 'failed', handoffRequestPending: { requestId: token, token, at: 5 },
+      handoff: { phase: 'switching', requestId: token, previousConversationId: null, startedAt: 1, candidateToken: token, rollback: true, rollbackToken: token } });
+    const read = files.read('one');
+    assert.deepEqual(read.discardedTokens, [token], '不正な値と重複は捨てる');
+    assert.equal(read.handoffNotice, 'failed');
+    assert.deepEqual(read.handoffRequestPending, { requestId: token, token, at: 5 }, '依頼が残っているか未確認の印は、案内とは別に保存する');
+    assert.equal(read.handoff.rollbackToken, token);
+    files.save({ ...base, discardedTokens: ['x'], handoffNotice: 'request-unconfirmed', handoffRequestPending: { requestId: 'bad' }, handoff: { phase: 'switching', requestId: token, previousConversationId: null, startedAt: 1, rollbackToken: '../x' } });
+    const bad = files.read('one');
+    assert.equal(bad.discardedTokens, undefined);
+    assert.equal(bad.handoffNotice, undefined, '案内に request-unconfirmed は使わない（別の値から出す）');
+    assert.equal(bad.handoffRequestPending, undefined);
+    assert.equal(bad.handoff.rollbackToken, undefined);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('A4（6 回目）: 引き継ぎの記録の全ての項目（HANDOFF_KEYS と、switching の中の全てのキー）が、保存・読み戻しで落ちない。terminatingToken と candidateDefinitionHash も残る', () => {
+  const { validateRecord } = require('../utils/residentAgentFiles');
+  const { HANDOFF_KEYS } = require('../utils/residentHandoffSteps');
+  const token = '66666666-6666-4666-8666-666666666666';
+  const other = '77777777-7777-4777-8777-777777777777';
+  const base = { version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '1', conversationId: token, failures: 0, error: '', definitionHash: 'a'.repeat(64) };
+  const handoff = { phase: 'switching', requestId: token, previousConversationId: token, startedAt: 5, candidateToken: token, candidateId: other, terminatingToken: other,
+    candidateDefinitionHash: 'b'.repeat(64), rollback: true, rollbackToken: other };
+  const full = { ...base, handoff, discardedTokens: [token], discardedGone: true, handoffRequestPending: { requestId: token, token, at: 5 }, handoffFailures: 2, handoffRetryAt: 9,
+    handoffNotice: 'failed', handoffHalted: true, handoffHaltedId: other, handoffGuardId: other, handoffSummaryId: token, handoffNoticeAt: 7 };
+  const roundTrip = validateRecord(JSON.parse(JSON.stringify(validateRecord(full, 'one'))), 'one');
+  for (const key of HANDOFF_KEYS) assert.ok(key in roundTrip, `${key} が保存・読み戻しで落ちない`);
+  assert.deepEqual(roundTrip.handoff, handoff, 'switching の中の全てのキーが残る（terminatingToken・candidateDefinitionHash を含む）');
+  assert.equal(validateRecord({ ...full, handoff: { ...handoff, candidateDefinitionHash: 'zz' } }, 'one').handoff.candidateDefinitionHash, undefined, '不正な指紋は捨てる');
+});

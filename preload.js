@@ -47,6 +47,7 @@ function isSafeHttpUrl(url) {
 const INVOKE_CHANNELS = new Set([
   'resident-agents:read', 'resident-agents:save', 'resident-agents:remove',
   'resident-agents:stop', 'resident-agents:resume', 'resident-agents:states', 'resident-agents:availability',
+  'resident-agents:handoff-pending-add', 'resident-agents:handoff-pending-remove', 'resident-agents:handoff-take-held', 'resident-agents:handoff-send-now', 'resident-agents:handoff-retry', 'resident-agents:handoff-dismiss',
   'app:get-config',
   'app:restart-required',
   'app:config-reflection',
@@ -91,7 +92,7 @@ const INVOKE_CHANNELS = new Set([
 
 // renderer → main（応答なし）
 const SEND_CHANNELS = new Set([
-  'terminal:input',
+  'terminal:input', 'terminal:composition',
   'terminal:resize',
   'terminal:kill',
   'terminal:new-pane-created',
@@ -121,7 +122,7 @@ const ON_CHANNELS = new Set([
   'terminal:title',
   'terminal:set-status',
   'terminal:set-lock',
-  'resident-agents:changed', 'resident-agents:definitions-changed', 'resident-agents:demoted',
+  'resident-agents:changed', 'resident-agents:definitions-changed', 'resident-agents:demoted', 'resident-agents:handoff-input-held',
   'terminal:auto-input',
   'terminal:agentroom',
   'terminal:request-new-pane',

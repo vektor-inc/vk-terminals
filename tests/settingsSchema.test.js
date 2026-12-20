@@ -60,7 +60,7 @@ test('settings-schema.json: valid JSON で必須構造を持つ', () => {
   assert.equal(schema.title, 'VK Terminals 設定');
   assert.equal(schema.note, '保存後、すぐに反映される設定と、次回の起動から反映される設定があります。反映の状況は、保存後に表示される案内で確認できます。');
   assert.ok(Array.isArray(schema.groups));
-  assert.deepEqual(schema.groups.map(group => group.label), ['基本', 'アプリ内ブラウザ']);
+  assert.deepEqual(schema.groups.map(group => group.label), ['基本', 'アプリ内ブラウザ', '常駐エージェント']);
 
   for (const group of schema.groups) {
     assert.ok(Array.isArray(group.fields));
@@ -96,7 +96,7 @@ test('buildBuiltinSettingsDescriptor: JSON から targetPath 付きの組み込�
   assert.equal(descriptor.title, 'VK Terminals 設定');
   assert.equal(descriptor.note, '保存後、すぐに反映される設定と、次回の起動から反映される設定があります。反映の状況は、保存後に表示される案内で確認できます。');
   assert.equal(descriptor.targetPath, targetPath);
-  assert.deepEqual(descriptor.groups.map((group) => group.label), ['基本', 'アプリ内ブラウザ']);
+  assert.deepEqual(descriptor.groups.map((group) => group.label), ['基本', 'アプリ内ブラウザ', '常駐エージェント']);
 
   const fields = descriptor.groups.flatMap((group) => group.fields);
   // 公開 URL は API ホストの直後に置く。
@@ -121,6 +121,7 @@ test('buildBuiltinSettingsDescriptor: JSON から targetPath 付きの組み込�
     'initialEngine',
     'initialCodexModel',
     'internalBrowserHomeUrl',
+    'residentHandoffThresholdPercent',
   ]);
   const [homeUrl] = descriptor.groups[1].fields;
   assert.equal(homeUrl.type, 'http-url');

@@ -266,3 +266,29 @@ for (const hasSavedAgent of [false, true]) {
     } finally { if (running) await closeApp(running); }
   });
 }
+
+// @title 常駐エージェントの定義への入口の位置（#731）
+// @check 設定の「常駐エージェント」の枠の中の最後（引き継ぐタイミングの項目と説明のあと）に入口が 1 つだけ出て、枠の外には出ず、押すと定義の画面が開く。
+test('定義への入口は「常駐エージェント」の枠の中の最後に 1 つだけ出る', async () => {
+  let running;
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-entry-place-' });
+    const win = running.win;
+    await win.locator('#settings-btn').click();
+    await expect(win.locator('.resident-entry')).toHaveCount(1);
+    const info = await win.evaluate(() => {
+      const entry = document.querySelector('.resident-entry');
+      const group = entry.closest('.settings-group');
+      const row = group && [...group.querySelectorAll('.settings-row')].find(el => el.textContent.includes('新しい会話へ自動で引き継ぐタイミング'));
+      const lastChild = group && group.lastElementChild === entry;
+      return { inGroup: !!group, hasHandoff: !!row, lastChild, entryMargin: parseFloat(getComputedStyle(entry).marginTop) };
+    });
+    expect(info.inGroup).toBe(true);
+    expect(info.hasHandoff).toBe(true);
+    expect(info.lastChild).toBe(true);
+    // 枠の中での上の間隔は、同じ枠の項目どうしの間隔（.settings-row の上の余白）に揃える。
+    expect(info.entryMargin).toBe(14);
+    await win.locator('.resident-open').click();
+    await expect(win.locator('.resident-modal')).toBeVisible();
+  } finally { if (running) await closeApp(running); }
+});

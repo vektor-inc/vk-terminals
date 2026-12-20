@@ -329,7 +329,7 @@ function stagePaneBackgroundWork(id, generation, engine, options, shellExecutabl
       prepared = prepareBackgroundWorkSettings(DATA_DIR, {
         termId: id, epoch, token: API_TOKEN,
         url: `http://${host}:${API_PORT}/api/background-work`,
-      }, options.claudeSettingsPath, { homeDir: os.homedir(), pathEnv: APP_ORIGINAL_PATH, ...resolveEmbeddedHookRuntimeOptions() });
+      }, options.claudeSettingsPath, { homeDir: os.homedir(), pathEnv: APP_ORIGINAL_PATH, ...resolveEmbeddedHookRuntimeOptions(), residentStatusline: options.residentStatusline === true });
     } catch (_) {
       console.warn(`${LOG_PREFIX} Background work hooks unavailable; monitoring commands only`);
     }
@@ -799,6 +799,7 @@ const { createPaneSender, createPaneSendBroker } = require('./utils/paneSend');
 // 個々の問い合わせは期限内だけ有効。別ウィンドウからの応答は受け付けない。
 const paneScreenRequests = new Map();
 ipcMain.on('terminal:pane-screen-response', (event, requestId, state) => {
+  if (!isInternalBrowserSender(event)) return; // 送信元の確認を、隣の処理と揃える。
   const pending = paneScreenRequests.get(requestId);
   if (pending && event.sender === pending.sender) pending.finish(state);
 });
@@ -823,6 +824,7 @@ function requestPaneScreen(id) {
 }
 const paneSendBroker = createPaneSendBroker(createPaneSender({
   getPty: id => ptys.get(id),
+  isTargetHeld: id => residentRuntime?.handoff.isHolding(id) === true,
   requestScreen: requestPaneScreen,
   getSourceName: id => Object.values(cachedStates).find(state => String(state.termId) === id)?.apiTitle,
   audit: require('./utils/paneSendLog').createPaneSendLog(DATA_DIR),
@@ -3658,13 +3660,27 @@ function disarmTrustAutomationForUserInput(id, data) {
   if (restartTrustResponder) restartTrustResponder.markInputSent();
 }
 
-ipcMain.on('terminal:input', (event, id, data) => {
+ipcMain.on('terminal:input', (event, id, data, kind) => {
+  if (!isInternalBrowserSender(event)) return; // 送信元の確認を、隣の処理と揃える。
   const p = ptys.get(id);
   if (p) {
     // 端末の自動応答・通知では監視を維持し、実際の入力後だけ過去の表示を根拠とする
     // 信頼関連の自動 Enter を止める。
     disarmTrustAutomationForUserInput(id, data);
     userInputRevisions.note(id, data);
+    // 常駐エージェントの引き継ぎ（#731）: 段階 1/2 は入力を取りやめのきっかけとして覚えるだけで止めず、段階 2/2 は利用者の入力を入口で止める（端末の自動応答は通す）。
+    if (residentRuntime && containsUserTerminalInput(data)) {
+      residentRuntime.handoff.noteUserInput(id, data);
+      if (residentRuntime.handoff.isHolding(id)) {
+        // 捨てずに、定義にひも付けて預かり、ペインの下部の欄へ渡す（打った文字・貼り付け・ファイルのドロップが黙って消えないように）。画面が無くても残る。
+        // 依頼の貼り付け中の打鍵は、自動で入れた分を除いたあとに旧 CLI へ渡すため、書く欄へは回さない（'forward'）。
+        const destination = residentRuntime.handoff.holdInput(id, data, { paste: kind === 'paste' });
+        if (destination === 'dock') {
+          try { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:handoff-input-held', id); } catch (error) { console.warn('Resident held input:', error.message); }
+        }
+        return;
+      }
+    }
     // Codex の起動直後は、端末が自発的に返すフォーカス・マウス通知を流さない（issue #621）。
     if (launchInputQuiet.shouldDrop(id, data)) return;
     p.write(data);
@@ -3843,6 +3859,48 @@ function releaseUnownedResidentPanes() {
 function residentMarks(termId) {
   return isProtectedResidentPane(termId) ? { hasAgent: true, resident: true } : {};
 }
+// 常駐エージェントの会話の引き継ぎ（#731）の、外との境界。判断と段階の進行は utils/residentHandoffSteps.js が持ち、ここでは読み書きと入力の実行だけを渡す。
+function createResidentHandoffDeps() {
+  const { createHandoffFiles } = require('./utils/residentHandoffFiles');
+  const { normalizeThresholdPercent } = require('./utils/residentHandoffPolicy');
+  const handoffFiles = createHandoffFiles(DATA_DIR);
+  const deliverPaneText = require('./utils/paneTextDelivery').createPaneTextDelivery({
+    getPty: id => ptys.get(id), requestScreen: requestPaneScreen, getGeneration: id => agentGenerations.get(id),
+    getWriteVersion: id => conditionalTerminalInput.getWriteVersion(id), guard: conditionalTerminalInput,
+  });
+  return {
+    threshold: () => normalizeThresholdPercent(liveConfig ? liveConfig.residentHandoffThresholdPercent : undefined),
+    ...residentAdapter.handoffReaders,
+    // 引き継ぎを始めてよいか。会話の記録の判定に加えて、保存先も、会話の記録と同じ条件で確かめられるときだけ。
+    canStart: async record => (await residentAdapter.handoffReaders.canStart(record)) === true && handoffFiles.canUse(),
+    saveSummary: (id, requestId, text) => handoffFiles.saveSummary(id, requestId, text),
+    removeSummaries: (id, keep) => handoffFiles.removeSummaries(id, keep),
+    sweepOrphans: ids => handoffFiles.sweepOrphans(ids),
+    requestSummary: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
+    // 依頼の貼り付け中に打たれた文字を、自動で入れた分を除いたあとで、順番どおり元の CLI へ渡す。
+    forwardInput: ({ record, chunks }) => {
+      const p = ptys.get(record.termId);
+      if (!p) return false;
+      p.write(chunks.join(''));
+      return true;
+    },
+    deliverText: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
+    // 変換（IME）の開始・終了。画面の取得より後に始まった変換も、旧 CLI を終了する直前に照合できるよう、開始の回数も数える。
+    humanInput: {
+      mark: id => imeStarts.get(String(id)) || 0,
+      changedSince: (id, mark) => (imeStarts.get(String(id)) || 0) !== mark || imeComposing.has(String(id)),
+    },
+    pending: {
+      list: id => handoffFiles.listPending(id),
+      add: (id, text) => handoffFiles.addPending(id, text),
+      remove: (id, itemId) => handoffFiles.removePending(id, itemId),
+      setState: (id, itemId, state) => handoffFiles.setPendingState(id, itemId, state),
+    },
+  };
+}
+// 常駐エージェントの引き継ぎ（#731）が見る、端末の変換（IME）の状態。画面から専用の通知で受け取る。
+const imeStarts = new Map();
+const imeComposing = new Set();
 function startResidents() {
   if (process.platform === 'win32' || SETUP_SHELL || residentRuntime) return;
   if (globalPlainMode) { reconcileResidents({ cleanup: true }); return; } // ランタイムが動かない起動も、同じ手放しの経路を通す。
@@ -3853,7 +3911,7 @@ function startResidents() {
     createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
-    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => {
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate) => {
       let previous;
       while ((previous = restartAgentOperations.get(termId))) await previous;
       if (!isCurrent()) return false;
@@ -3865,7 +3923,7 @@ function startResidents() {
       let launched = false;
       let guarded = false; // 終了の直前の確認で止めた理由: false=改訂が変わった（取り消し）、'deferred'=画面が変わっただけ（入力枠が空いたら起動し直す）
       try {
-        staged = stagePaneBackgroundWork(termId, agentGenerations.get(termId) + 1, engine, {}, ptyShellExecutables.get(termId));
+        staged = stagePaneBackgroundWork(termId, agentGenerations.get(termId) + 1, engine, { residentStatusline: true }, ptyShellExecutables.get(termId));
         configure(staged.options); // 起動票の候補を書くだけ。持ち主の切り替えは、旧 CLI の終了のあと（afterStop）。
         const result = await restartAgentInTerminal(p, { termId, engine }, { residentCommand: command },
           createPaneAgentLaunch(termId, p, {
@@ -3874,6 +3932,8 @@ function startResidents() {
             beforeStop: () => {
               if (!isCurrent()) { guarded = false; return false; }
               if (!canRestart()) { guarded = 'deferred'; return false; }
+              // 引き継ぎ: 候補の状態を保存できたときだけ終了する（保存に失敗したら、旧 CLI は終了しない）。
+              if (beforeTerminate && beforeTerminate() !== true) { guarded = 'deferred'; return false; }
               conditionalTerminalInput.markChanged(termId);
               return true;
             },
@@ -3914,6 +3974,7 @@ function startResidents() {
     isScreenCurrent: (id, state) => state?.screenIdentifierGeneration === agentGenerations.get(id)
       && conditionalTerminalInput.isCurrent(id, { agentGeneration: agentGenerations.get(id), screenIdentifier: state.screenIdentifier }),
     notify: notifyResidentState,
+    handoff: createResidentHandoffDeps(),
   });
   residentAdapter.setRuntime(residentRuntime);
   reconcileResidents({ cleanup: true });
@@ -3951,6 +4012,46 @@ async function handleResidentCommand(event, action, id) {
 ipcMain.handle('resident-agents:stop', (event, id) => handleResidentCommand(event, 'stop', id));
 ipcMain.handle('resident-agents:resume', (event, id) => handleResidentCommand(event, 'resume', id));
 ipcMain.handle('resident-agents:states', event => handleResidentCommand(event, 'states'));
+// 引き継ぎ（#731）の画面からの操作。送信元を確かめ、定義の ID と文だけを受け取る。
+ipcMain.handle('resident-agents:handoff-pending-add', (event, id, text) => {
+  assertResidentDefinitionSender(event);
+  if (!residentRuntime || typeof id !== 'string' || typeof text !== 'string') return { ok: false, reason: 'unavailable' };
+  try { return residentRuntime.handoff.addPending(id, text); } catch (error) { console.warn('Resident pending:', error.message); return { ok: false, reason: 'failed' }; }
+});
+ipcMain.handle('resident-agents:handoff-pending-remove', (event, id, itemId) => {
+  assertResidentDefinitionSender(event);
+  if (!residentRuntime || typeof id !== 'string' || typeof itemId !== 'string') return false;
+  try { residentRuntime.handoff.removePending(id, itemId); return true; } catch (error) { console.warn('Resident pending:', error.message); return false; }
+});
+ipcMain.handle('resident-agents:handoff-take-held', (event, id) => {
+  assertResidentDefinitionSender(event);
+  if (!residentRuntime || typeof id !== 'string') return [];
+  try { return residentRuntime.handoff.takeHeld(id); } catch (error) { console.warn('Resident held input:', error.message); return []; }
+});
+// 引き継ぎが済んだあとの「送る」。本体が入力欄の状態と本文を確かめ、貼り付けと Enter の受理を確認できたときだけ ok を返す。
+ipcMain.handle('resident-agents:handoff-send-now', async (event, id, text) => {
+  assertResidentDefinitionSender(event);
+  if (!residentRuntime || typeof id !== 'string' || typeof text !== 'string') return { ok: false, reason: 'unavailable' };
+  try { return await residentRuntime.handoff.sendNow(id, text); } catch (error) { console.warn('Resident send:', error.message); return { ok: false, reason: 'unconfirmed' }; }
+});
+// 端末の変換（IME）の開始・終了の通知。
+ipcMain.on('terminal:composition', (event, id, composing) => {
+  if (!isInternalBrowserSender(event)) return; // 送信元の確認を、隣の引き継ぎの処理と揃える。
+  if (typeof id !== 'string' || !ptys.has(id)) return;
+  if (composing === true) { imeStarts.set(id, (imeStarts.get(id) || 0) + 1); imeComposing.add(id); } else imeComposing.delete(id);
+  residentRuntime?.handoff.noteComposition(id, composing === true);
+});
+// 「今すぐやり直す」。始められたか（ok）と、始められなかった理由（reason）を、そのまま画面へ返す。画面が理由の文を出す。
+ipcMain.handle('resident-agents:handoff-retry', async (event, id) => {
+  assertResidentDefinitionSender(event);
+  if (!residentRuntime || typeof id !== 'string') return { ok: false, reason: 'unavailable' };
+  try { return await residentRuntime.handoff.retryNow(id); } catch (error) { console.warn('Resident retry:', error.message); return { ok: false, reason: 'failed' }; }
+});
+ipcMain.handle('resident-agents:handoff-dismiss', (event, id) => {
+  assertResidentDefinitionSender(event);
+  if (residentRuntime && typeof id === 'string') residentRuntime.handoff.dismiss(id);
+  return true;
+});
 app.on('before-quit', () => { clearInterval(residentTimer); residentRuntime?.close(); });
 
 // renderer 初期化完了 → config.additionalPanes に従って追加ペインを順次作成
@@ -4821,6 +4922,7 @@ function startHttpApi() {
       }
       const MAX_BODY = 10 * 1024; // 10KB
       readJsonBody(req, res, MAX_BODY, (body) => {
+        let releaseReservation = () => {}; // 想定外の例外でも、送信の予約を残さない。
         try {
           const parsed = JSON.parse(body);
           const { termId, input } = parsed;
@@ -4829,66 +4931,108 @@ function startHttpApi() {
             res.end(JSON.stringify({ error: 'termId and input required' }));
             return;
           }
-          const conditionalRequest = validateConditionalEnterRequest(parsed);
-          if (conditionalRequest.conditional) {
-            if (!conditionalRequest.ok) {
-              res.writeHead(400, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ error: conditionalRequest.error }));
-              return;
-            }
-            const result = conditionalTerminalInput.writeEnter(conditionalRequest.request, {
-              getPty: (id) => ptys.get(id),
-              getGeneration: (id) => agentGenerations.get(id),
-            });
-            if (!result.ok) {
-              const status = result.reason === 'pane-not-found' ? 404 : (result.reason === 'input-failed' ? 500 : 409);
-              res.writeHead(status, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({
-                error: result.reason,
-                ...(result.currentGeneration !== undefined ? { currentGeneration: result.currentGeneration } : {}),
-              }));
-              return;
-            }
-            userInputRevisions.note(termId, '\r');
-            if (win && !win.isDestroyed()) {
-              win.webContents.send('terminal:auto-input', termId);
-            }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true, termId: String(termId) }));
-            return;
-          }
-          const p = ptys.get(String(termId));
-          if (!p) {
-            res.writeHead(404, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: `terminal ${termId} not found` }));
-            return;
-          }
-          // 認証済みの自動化経路は確認画面より先に入力しうるため、信頼確認の監視を止めない。
-          // 「本文 + 末尾 Enter」を 1 リクエストで受け取った場合は、本文と Enter を
-          // 別々の write に分割して送る（まとめて送ると Claude Code が末尾 \r を
-          // ペーストの改行として吸収し Enter 確定にならないため。SEND_ENTER_SPLIT_DELAY_MS 参照）。
-          userInputRevisions.note(termId, input);
-          const trailingNewline = input.match(/[\r\n]+$/);
-          const hasBodyBeforeNewline = trailingNewline && input.length > trailingNewline[0].length;
-          if (hasBodyBeforeNewline) {
-            const bodyPart = input.slice(0, input.length - trailingNewline[0].length);
-            p.write(bodyPart);
-            setTimeout(() => {
-              // 待機中にターミナルが閉じられている可能性があるので存在を再確認する
-              if (ptys.get(String(termId)) === p) {
-                p.write(trailingNewline[0]);
+          const sendMessage = termId => (residentRuntime?.handoff.reserveSend(String(termId)) || null);
+          // 常駐エージェントの引き継ぎ（#731）: 段階 2/2 の間は溜めずに 409 を返す。段階 1/2 の入力は取りやめのきっかけとして覚える。
+          // 本文と Enter を 1 つの送信として予約し、終わるまで、引き継ぎの開始・デスクトップの送信が割り込まないようにする。
+          // 依頼の貼り付け中は、取りやめを記録したうえで、貼り付けの後始末が済むのを待ってから元の CLI へ渡す（依頼を除けたか確かめられなかったときは渡さない）。
+          const refuseInProgress = (message) => {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'resident-handoff-in-progress', message }));
+          };
+          const IN_PROGRESS_MESSAGE = '常駐エージェントが会話を引き継いでいる間は送れません。済んでからもう一度送ってください。';
+          const dispatch = (reservation) => {
+            try {
+              if (reservation && reservation.ok !== true) { refuseInProgress(IN_PROGRESS_MESSAGE); return; }
+              releaseReservation = () => { try { reservation?.release(); } catch (releaseError) { console.warn('Resident send release:', releaseError.message); } };
+              residentRuntime?.handoff.noteUserInput(String(termId), input);
+              const conditionalRequest = validateConditionalEnterRequest(parsed);
+              if (conditionalRequest.conditional) {
+                if (!conditionalRequest.ok) {
+                  releaseReservation();
+                  res.writeHead(400, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({ error: conditionalRequest.error }));
+                  return;
+                }
+                const result = conditionalTerminalInput.writeEnter(conditionalRequest.request, {
+                  getPty: (id) => ptys.get(id),
+                  getGeneration: (id) => agentGenerations.get(id),
+                });
+                releaseReservation();
+                if (!result.ok) {
+                  const status = result.reason === 'pane-not-found' ? 404 : (result.reason === 'input-failed' ? 500 : 409);
+                  res.writeHead(status, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({
+                    error: result.reason,
+                    ...(result.currentGeneration !== undefined ? { currentGeneration: result.currentGeneration } : {}),
+                  }));
+                  return;
+                }
+                userInputRevisions.note(termId, '\r');
+                if (win && !win.isDestroyed()) {
+                  win.webContents.send('terminal:auto-input', termId);
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: true, termId: String(termId) }));
+                return;
               }
-            }, SEND_ENTER_SPLIT_DELAY_MS);
-          } else {
-            p.write(input);
+              const p = ptys.get(String(termId));
+              if (!p) {
+                releaseReservation();
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: `terminal ${termId} not found` }));
+                return;
+              }
+              // 認証済みの自動化経路は確認画面より先に入力しうるため、信頼確認の監視を止めない。
+              // 「本文 + 末尾 Enter」を 1 リクエストで受け取った場合は、本文と Enter を
+              // 別々の write に分割して送る（まとめて送ると Claude Code が末尾 \r を
+              // ペーストの改行として吸収し Enter 確定にならないため。SEND_ENTER_SPLIT_DELAY_MS 参照）。
+              userInputRevisions.note(termId, input);
+              const trailingNewline = input.match(/[\r\n]+$/);
+              const hasBodyBeforeNewline = trailingNewline && input.length > trailingNewline[0].length;
+              if (hasBodyBeforeNewline) {
+                const bodyPart = input.slice(0, input.length - trailingNewline[0].length);
+                const sentGeneration = agentGenerations.get(String(termId)); // 本文を書いた時点の CLI の世代。
+                p.write(bodyPart);
+                // 本文と Enter は 1 つの送信。Enter まで書けたときだけ成功を返す（予約が引き継ぎの開始を止めているため、待つ間に Enter を取りやめない）。
+                setTimeout(() => {
+                  let enterSent = false;
+                  // 待機中にターミナルが閉じられている可能性があるので、同じ端末か再確認する。
+                  // 同じ PTY で、CLI の世代も同じときだけ送る（同じ PTY のまま CLI が起動し直された場合に、別の CLI へ Enter を送らない）。
+                  if (ptys.get(String(termId)) === p && agentGenerations.get(String(termId)) === sentGeneration) {
+                    try { p.write(trailingNewline[0]); enterSent = true; } catch (writeError) { console.warn('Send Enter failed:', writeError.message); }
+                  }
+                  releaseReservation();
+                  if (win && !win.isDestroyed()) win.webContents.send('terminal:auto-input', termId);
+                  res.writeHead(enterSent ? 200 : 409, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify(enterSent ? { ok: true, termId } : { error: 'enter-not-sent', message: '本文は送りましたが、Enter を送れませんでした。会話を確かめてください。' }));
+                }, SEND_ENTER_SPLIT_DELAY_MS);
+                return;
+              }
+              p.write(input);
+              releaseReservation();
+              // renderer に通知（バッジ表示用）
+              if (win && !win.isDestroyed()) {
+                win.webContents.send('terminal:auto-input', termId);
+              }
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: true, termId }));
+            } catch (e) {
+              releaseReservation();
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'invalid JSON' }));
+            }
+          };
+          const first = sendMessage(termId);
+          if (first && first.reason === 'requesting-summary') {
+            first.settled.then((status) => {
+              if (status === 'unconfirmed') { refuseInProgress('引き継ぎの依頼が入力欄に残っているか確認できないため、送れません。会話の入力欄を確かめてください。'); return; }
+              dispatch(sendMessage(termId));
+            }).catch(() => { if (!res.headersSent) refuseInProgress(IN_PROGRESS_MESSAGE); });
+            return;
           }
-          // renderer に通知（バッジ表示用）
-          if (win && !win.isDestroyed()) {
-            win.webContents.send('terminal:auto-input', termId);
-          }
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, termId }));
+          dispatch(first);
         } catch (e) {
+          releaseReservation();
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'invalid JSON' }));
         }

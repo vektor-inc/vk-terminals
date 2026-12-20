@@ -8,8 +8,12 @@
 })(typeof window !== 'undefined' ? window : globalThis, function () {
   'use strict';
 
+  // 引き継ぎ（#731）の画面部品。ブラウザでは先に読み込まれた ResidentHandoffView を使う。
+  const HandoffView = typeof module === 'object' && module.exports ? require('./residentHandoffView') : window.ResidentHandoffView;
+
   const STATUS = Object.freeze({
     starting: { label: '起動中', tone: 'starting' },
+    handoff: { label: '引き継ぎ中', tone: 'handoff' },
     idle: { label: '待機中', tone: 'idle' },
     busy: { label: '処理中', tone: 'busy' },
     waiting: { label: '入力待ち', tone: 'waiting' },
@@ -62,6 +66,8 @@
     if (!state || state.restoring === true) return 'starting';
     if (state.status === 'stopped') return 'stopped';
     if (state.status === 'error') return 'error';
+    // 表示の優先順位: 停止中 > 異常 > 復元待ちの起動中 > 引き継ぎ中 > 通常の起動中 > 入力待ち > 処理中 > 待機中。
+    if (HandoffView.isHandingOff(state)) return 'handoff';
     if (state.status !== 'running' || !pane || state.liveConfirmed !== true) return 'starting';
     return paneKey(pane);
   }
@@ -99,10 +105,11 @@
   function hasConversationId(state) {
     return typeof state?.conversationId === 'string' && state.conversationId !== '';
   }
-  function subtitle(key, role, error, hasConversation = true) {
+  function subtitle(key, role, error, hasConversation = true, state = null) {
     if (key === 'error') return { kind: 'error', text: typeof error === 'string' ? error : '' };
     if (key === 'stopped') return { kind: 'stopped', text: hasConversation ? TEXT.stopped : TEXT.stoppedNoConversation };
     if (key === 'starting') return { kind: 'starting', text: TEXT.starting };
+    if (key === 'handoff') return { kind: 'starting', text: HandoffView.subtitleFor(state) };
     const text = roleExcerpt(role);
     return { kind: text ? 'role' : 'none', text };
   }
@@ -197,7 +204,7 @@
       operationSeq: new Map(),
       // 状態の変化の読み上げの控え（カードごと）。pane は前回の { termId, label, visible }。
       // 入力待ちは、同じペイン（termId）の同じ入力待ちが続く間は見出し側・カード側のどちらが先でも1回だけ読むため、読んだペインの termId を控える。
-      panes: new Map(), waitingSaid: new Map(),
+      panes: new Map(), waitingSaid: new Map(), handoffSeen: new Map(),
     };
 
     const section = document.createElement('section');
@@ -295,7 +302,7 @@
         setAttr(entry.badge, 'data-tone', STATUS[key].tone);
         setAttr(entry.badge, 'title', key === 'busy' && pane?.backgroundWorkRunning ? backgroundReason : '');
       }
-      const sub = key === 'inactive' ? { kind: roleExcerpt(agent.role) ? 'role' : 'none', text: roleExcerpt(agent.role) } : subtitle(key, agent.role, state?.error, hasConversationId(state));
+      const sub = key === 'inactive' ? { kind: roleExcerpt(agent.role) ? 'role' : 'none', text: roleExcerpt(agent.role) } : subtitle(key, agent.role, state?.error, hasConversationId(state), state);
       setText(entry.sub, sub.text);
       setAttr(entry.sub, 'data-kind', sub.kind);
       setHidden(entry.sub, !sub.text);
@@ -316,8 +323,10 @@
         // 復元が済むまで（状態が届くまでを含む）は押せない。aria-disabled のためフォーカスは失わない。
         setAttr(entry.toggle, 'aria-disabled', operation || operationBlocked ? 'true' : 'false');
       }
-      setHidden(entry.failure, !failure);
-      setText(entry.failure, failure);
+      // 引き継ぎの失敗・止めた知らせは、操作の失敗の文がなければカードの失敗の行に出す（状態は待機中などのまま）。
+      const shownFailure = failure || HandoffView.cardFailureText(state);
+      setHidden(entry.failure, !shownFailure);
+      setText(entry.failure, shownFailure);
     }
 
     function updateSummary() {
@@ -343,6 +352,21 @@
     // - 入力待ちは、同じペイン（termId）の同じ入力待ちが続く間は1回だけ（どちらが先でも）。カードの key も表示文も入力待ちでなくなったとき、またはペインが替わったときに控えを外す。
     // 戻り値は読み上げる文（発生順）。読み上げ領域への入れ方（announce）は呼び出し側。
     // hasCard が false（定義の読み込みに失敗してカードが無い間）は、カード由来の文（入力待ち・異常）を読まない。見出しの表示文は見えていれば読む。
+    // 引き継ぎの読み上げ: 開始は表示中のペインだけ、完了は表示中か送信待ちの文があるとき、失敗は常に行う。
+    function handoffSentences(agent, state, visible) {
+      const value = HandoffView.info(state);
+      const next = { phase: value?.phase || null, notice: value?.notice || null };
+      const before = view.handoffSeen.get(agent.id);
+      view.handoffSeen.set(agent.id, next);
+      if (!view.loaded || !before) return [];
+      const sentences = [];
+      if (next.phase && !before.phase && visible) sentences.push(`${agent.name}が会話の引き継ぎを始めました`);
+      if (next.notice === 'done' && before.notice !== 'done' && (visible || (value.pending || []).length)) sentences.push(`${agent.name}が会話を引き継ぎました`);
+      if (next.notice === 'failed' && before.notice !== 'failed') sentences.push(`${agent.name}の会話を引き継げませんでした。元の会話はそのまま使えます`);
+      if (next.notice === 'halted' && before.notice !== 'halted') sentences.push(`${agent.name}は引き継いだ直後から会話の量が基準を超えているため、自動の引き継ぎを止めました`);
+      return sentences;
+    }
+
     function statusSentences(agent, model, previousKey, previousReason, hasCard = true) {
       const id = agent.id;
       const termId = model.state?.termId ?? null;
@@ -363,6 +387,7 @@
         else if (!view.waitingSaid.has(id)) { sentences.push(`${agent.name}が${label}になりました`); markWaiting(); }
       }
       if (model.key !== 'waiting' && label !== '入力待ち') view.waitingSaid.delete(id);
+      sentences.push(...handoffSentences(agent, model.state, visible));
       view.panes.set(id, { termId, label, visible });
       return sentences;
     }
@@ -764,6 +789,8 @@
         return null;
       },
       stateOf(id) { return view.states.get(id) || null; },
+      // ペインの見出し・案内の帯が、そのペインの常駐エージェントの状態（引き継ぎの段階など）を引く。
+      stateForTermId(termId) { const id = this.agentIdForTermId(termId); return id ? view.states.get(id) || null : null; },
       isOperating(id) { return view.operations.has(id); },
       // 利用者の停止の操作中（応答待ち）か。再開の応答待ちは含まない。
       isStopping(id) { return view.operations.get(id) === 'stop'; },

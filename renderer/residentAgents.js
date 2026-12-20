@@ -6,7 +6,7 @@
   'use strict';
   function create({ ipc, focusTraps, escapeLayers, createSingleOpenGuard, models, onClosed = () => {} }) {
     const guard = createSingleOpenGuard();
-    return function openResidentAgents(id, { startNew = false } = {}) {
+    return function openResidentAgents(id, { startNew = false, returnFocus = null } = {}) {
       return guard.protect(async ({ release, setFailureCleanup }) => {
         const state = await ipc.invoke('resident-agents:read');
         let agents = state.agents;
@@ -24,7 +24,10 @@
         const status = modal.querySelector('[role="status"]');
         let unescape = () => {};
         let untrap = () => {};
-        const cleanup = () => { unescape(); untrap(); overlay.remove(); release(); onClosed(); };
+        const cleanup = () => { unescape(); untrap(); overlay.remove(); release(); onClosed();
+          // 設定画面の入口から開いたときだけ、閉じたあとに押したボタンへ戻す（囲い込みの解除と画面の削除のあと。画面に残っているときだけ）。
+          if (returnFocus?.isConnected && returnFocus.getClientRects().length > 0) returnFocus.focus();
+        };
         setFailureCleanup(cleanup);
         const dirty = () => draft && JSON.stringify(draft) !== baseline;
         const message = (text, error = false) => { status.textContent = text; status.classList.toggle('ok', Boolean(text) && !error); status.classList.toggle('err', Boolean(text) && error); };

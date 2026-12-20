@@ -48,7 +48,7 @@ test('動作中でもペインが未登録なら起動中、裏作業があれ�
 });
 
 test('状態ごとに文字のラベルを持つ（待機中も表示する）', () => {
-  assert.deepEqual(Object.values(STATUS).map(item => item.label), ['起動中', '待機中', '処理中', '入力待ち', '停止中', '異常']);
+  assert.deepEqual(Object.values(STATUS).map(item => item.label), ['起動中', '引き継ぎ中', '待機中', '処理中', '入力待ち', '停止中', '異常']);
 });
 
 test('2行目は役割の1行抜粋・停止中と起動中の案内・異常の全文', () => {

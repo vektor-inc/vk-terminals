@@ -272,7 +272,7 @@ async function handleNotifyRequestClick() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ subscription: subscription.toJSON() })
     });
-    if (res.status === 401) { showAuthExpired(); return; }
+    if (res.status === 401) { showAuthExpired(); return false; }
     if (!res.ok) {
       setNotifyError(await describePushRequestFailure(res));
       await refreshNotifyCard();
@@ -351,6 +351,10 @@ var TASK_PENDING_TIMEOUT_MS = 30000;
 var TASK_START_TIMEOUT_MS = 60000;
 // コマンド送信失敗時のエラーメッセージ（send() などでも共用）。
 var TASK_COMMAND_SEND_ERROR_MESSAGE = "送信に失敗しました（再試行してください）";
+// 常駐エージェントが会話を新しい会話へ引き継いでいる間（#731）は、本体が 409 を返して入力を受け付けない。
+var RESIDENT_HANDOFF_SEND_ERROR_MESSAGE = "送信できませんでした。会話を新しい会話へ引き継いでいる最中です。しばらくしてからもう一度送ってください";
+// 本文は届いたが Enter を送れなかったとき（/api/send は本文と Enter を 1 つの送信として扱い、成功にしない）。入力欄の文は残る。
+var ENTER_NOT_SENT_ERROR_MESSAGE = "本文は送りましたが、Enter を送れませんでした。会話を確かめてください。入力した文は残しています";
 // dual-write 期間: 新 tasks-widget.json が無く旧 tasks-view.json だけがある場合の後方互換注記。
 var WIDGET_LEGACY_NOTICE_TEXT = "orchestrator の更新が必要な可能性があります";
 
@@ -611,6 +615,7 @@ function renderWidget(fromPoll) {
   }
 }
 
+// 送信の成否を返す（true: 受け付けられた）。断られた・通信に失敗したときは false を返し、呼び出し側は入力欄の文を残す。
 async function send(termId, input) {
   try {
     var res = await fetch("/api/send", {
@@ -620,14 +625,37 @@ async function send(termId, input) {
     });
     if (res.status === 401) { showAuthExpired(); return; }
     if (!res.ok) {
-      await res.json().catch(function(){ return {}; });
-      showErr(TASK_COMMAND_SEND_ERROR_MESSAGE);
-    } else {
-      showErr("");
+      var body = await res.json().catch(function(){ return {}; });
+      showErr(res.status === 409 && body && body.error === "resident-handoff-in-progress" ? RESIDENT_HANDOFF_SEND_ERROR_MESSAGE
+        : res.status === 409 && body && body.error === "enter-not-sent" ? ENTER_NOT_SENT_ERROR_MESSAGE : TASK_COMMAND_SEND_ERROR_MESSAGE);
+      return false;
     }
+    showErr("");
+    return true;
   } catch (e) {
     showErr(TASK_COMMAND_SEND_ERROR_MESSAGE);
+    return false;
   }
+}
+
+// 入力欄の下書きの本文・改訂番号は、欄の部品（カードの描き直しで作り直される）ではなく、ペイン・欄の種類ごとの共有の入れ物に持つ。
+// 利用者の入力のたびに改訂番号を 1 つ進める。送信の前に控え、成功したときに変わっていなければ、送った文のまま（変更なし）として空にする。
+// 文字列の前方一致で「送った文」を見分けない（選び直して書き換えた文の先頭だけが消えるため）。欄が作り直されても、今の欄へ本文を戻す。
+var drafts = {};
+function draftStore(key) { return drafts[key] || (drafts[key] = { text: "", revision: 0, field: null }); }
+function watchDraft(field, key) {
+  var store = draftStore(key);
+  store.field = field;
+  field.value = store.text;
+  field.addEventListener("input", function() { store.revision += 1; store.text = field.value; });
+}
+function draftRevision(key) { return draftStore(key).revision; }
+// 送信に成功したとき、送信のあとに変更が無い（共有の改訂番号が同じ）ときだけ、今の入力欄を空にする。待つ間に足した・書き換えた文は、そのまま残す。
+function clearSentDraft(key, revision) {
+  var store = draftStore(key);
+  if (store.revision !== revision) return;
+  store.text = ""; store.revision += 1;
+  if (store.field) store.field.value = "";
 }
 
 async function closeTerm(termId, label) {
@@ -999,12 +1027,17 @@ function ensureCard(termId) {
   var inp = document.createElement("input");
   inp.type = "text"; inp.placeholder = "コマンド/テキスト"; inp.autocapitalize = "off";
   inp.autocomplete = "off"; inp.spellcheck = false;
+  watchDraft(inp, "card:" + termId);
   var sbtn = document.createElement("button"); sbtn.textContent = "送信";
-  function doSend() {
+  var sending = false;
+  async function doSend() {
     var v = inp.value;
-    if (v === "") return;
-    send(termId, getChatMode(termId) === "chat" || nlToggle.checked ? v + "\r" : v);
-    inp.value = "";
+    if (v === "" || sending) return;
+    sending = true;
+    var revision = draftRevision("card:" + termId);
+    var ok = await send(termId, getChatMode(termId) === "chat" || nlToggle.checked ? v + "\r" : v);
+    sending = false;
+    if (ok) clearSentDraft("card:" + termId, revision);
   }
   sbtn.addEventListener("click", doSend);
   inp.addEventListener("keydown", function(e) { if (e.key === "Enter") doSend(); });
@@ -1766,8 +1799,18 @@ async function openChatFull(id) {
   var question = document.createElement("div"); question.className = "chat-question"; bottom.appendChild(question);
   var sendrow = document.createElement("div"); sendrow.className = "sendrow";
   var input = document.createElement("input"); input.placeholder = "返信を入力";
+  watchDraft(input, "full:" + id);
   var button = document.createElement("button"); button.textContent = "送信";
-  function submit() { if (input.value) { send(id, input.value + "\r"); input.value = ""; } }
+  var submitting = false;
+  async function submit() {
+    var v = input.value;
+    if (!v || submitting) return;
+    submitting = true;
+    var revision = draftRevision("full:" + id);
+    var ok = await send(id, v + "\r");
+    submitting = false;
+    if (ok) clearSentDraft("full:" + id, revision);
+  }
   button.addEventListener("click", submit);
   input.addEventListener("keydown", function(event) { if (event.key === "Enter") submit(); });
   sendrow.appendChild(input); sendrow.appendChild(button); bottom.appendChild(sendrow); overlay.appendChild(bottom);

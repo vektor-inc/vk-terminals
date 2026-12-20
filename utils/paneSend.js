@@ -11,6 +11,7 @@ const REASONS = Object.freeze({
   'target-not-found': '指定したペインは開いていません。画面でペイン番号を確かめて、もう一度指定してください。',
   'self-target': '送信元と送信先が同じペインです。別の送信先を指定してください。',
   'target-busy': '送信先は別の処理を実行中です。処理が止まってから、もう一度送ってください。',
+  'target-handoff': '送信先の常駐エージェントは、会話を新しい会話へ引き継いでいます。引き継ぎが済んでから、もう一度送ってください。',
   'target-waiting': '送信先は確認操作を待っています。相手側で確認を終えてから、もう一度送ってください。',
   'target-input-not-empty': '送信先の入力欄に未送信の文字があります。相手側で入力を送信または消去してから、もう一度送ってください。',
   'target-state-unknown': '送信先の状態を確認できません。少し待ってから、もう一度送ってください。それでも送れない場合は、送信先ペインの画面で入力欄が見える状態か確かめてください。',
@@ -34,7 +35,7 @@ function validateMessage(bytes) {
   let text;
   try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch (_) { return 'message-invalid'; }
-  if ([...text].length > 4000) return 'message-too-large';
+  if (Array.from(text).length > 4000) return 'message-too-large';
   if (!text.trim() || FORBIDDEN.test(text)) return 'message-invalid';
   return { text: text.replace(/\r\n?/g, '\n') };
 }
@@ -78,6 +79,47 @@ function inputField(state) {
 
 const normalizeInput = text => text.replace(/\s/gu, '');
 
+/**
+ * 貼り付けた本文が入力欄に現れたかを判定する（paneSend と、アプリ自身の文の送信（paneTextDelivery）で共用）。
+ * 折り畳み表示（Claude の [Pasted text #N]・Codex の [Pasted Content N chars]）と、Codex の縦スクロールで先頭が切れた表示も、同じ貼り付けとして扱う。
+ * @param {object} input
+ * @param {object} input.state 貼り付ける前の画面
+ * @param {object} input.echoed 貼り付けたあとの画面
+ * @param {{text: string, footer: string}} input.field echoed の入力欄
+ * @param {{text: string, footer: string}} input.originalField state の入力欄
+ * @param {string} input.text 貼り付けた本文
+ * @param {string} input.endMarker 本文の末尾を示す文字列（先頭が切れた表示の照合に使う）
+ * @returns {{footerChanged: boolean, matched: boolean}}
+ */
+function pasteEcho({ state, echoed, field, originalField, text, endMarker }) {
+  const claudeFolded = state.engine === 'claude' && /^\[Pasted text #\d+(?: \+\d+ lines)?\]$/.test(field.text.trim())
+    && Number(field.text.match(/#(\d+)/)[1]) > Math.max(0, ...state.lines.flatMap(line => [...line.text.matchAll(/\[Pasted text #(\d+)/g)].map(m => Number(m[1]))));
+  const codexFolded = state.engine === 'codex' && field.text.trim() === `[Pasted Content ${[...text].length} chars]`
+    && !originalField.text;
+  // Codex の入力域が縦にスクロールした場合は、上向き印と終端を含む末尾全体を照合する。
+  const visibleTail = field.text.replace(/↑[ \t]*(?=\n|$)/, '');
+  const clipped = state.engine === 'codex' && /^.*↑[ \t]*(?:\n|$)/.test(field.text)
+    && normalizeInput(visibleTail).endsWith(normalizeInput(endMarker))
+    && normalizeInput(text).endsWith(normalizeInput(visibleTail));
+  const footerChanged = echoed.engine !== state.engine || (field.footer !== originalField.footer
+    && !(claudeFolded && field.footer.split('\n').slice(1).filter(line => line.trim()).join('\n').trim() === 'paste again to expand'));
+  return { footerChanged, matched: claudeFolded || codexFolded || clipped || normalizeInput(field.text) === normalizeInput(text) };
+}
+
+/**
+ * アプリが PTY へ書く前の本文の共通の検査と改行の正規化。空・長すぎる・制御文字や不可視の方向制御文字を含む文は受け付けない。
+ * 登録・読み込み・手動の送信・貼り付けの直前で、同じ関数を通す。
+ * @param {*} value
+ * @param {number} [maxChars]
+ * @returns {{ok: true, text: string}|{ok: false}}
+ */
+function normalizeDeliveryText(value, maxChars = 4000) {
+  if (typeof value !== 'string') return { ok: false };
+  const text = value.replace(/\r\n?/g, '\n');
+  if (!text.trim() || Array.from(text).length > maxChars || FORBIDDEN.test(text.replace(/\n/g, ''))) return { ok: false };
+  return { ok: true, text };
+}
+
 function targetReason(state, now) {
   if (!state || !['claude', 'codex'].includes(state.engine)) return 'target-state-unknown';
   if (state.status === 'waiting' || state.displayStatus === 'waiting' || state.structuralWaiting || state.waiting || state.externalWaiting || matchesWaiting((state.lines || []).map(line => line.text).join('\n'))) return 'target-waiting';
@@ -99,13 +141,14 @@ function envelope(source, text, id) {
 }
 
 /** 本体だけが状態・本文・画面世代を検証し、同一送信先の到達確認を直列化する。 */
-function createPaneSender({ getPty, getState, requestScreen, getSourceName = () => undefined, audit = () => {}, getGeneration, guard, evidence, getWriteVersion = () => 0, readFile = readPaneMessageFile, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now }) {
+function createPaneSender({ isTargetHeld = () => false, getPty, getState, requestScreen, getSourceName = () => undefined, audit = () => {}, getGeneration, guard, evidence, getWriteVersion = () => 0, readFile = readPaneMessageFile, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now }) {
   const pending = new Set();
   const execute = async (source, target, file, request) => {
     if (!ID.test(target)) return result('target-not-found');
     if (target === source.termId) return result('self-target');
     if (!getPty(target)) return { ...result('target-not-found'), message: `送信しませんでした。ペイン『${target}』は開いていません。VK Terminals の画面でペイン番号を確かめて、もう一度指定してください。` };
     if (!getPty(source.termId) || getGeneration(source.termId) !== source.generation || getState(source.termId)?.engine !== 'codex') return result('source-state-unknown');
+    if (isTargetHeld(target)) return result('target-handoff');
     if (pending.has(target)) return result('delivery-pending');
     let bytes;
     try { bytes = readFile(source.cwd, file); } catch (error) { return result(error.code === 'message-too-large' ? error.code : 'message-invalid'); }
@@ -126,6 +169,8 @@ function createPaneSender({ getPty, getState, requestScreen, getSourceName = () 
     const originalField = inputField(state);
     const pty = getPty(target);
     if (!pty) { pending.delete(target); return result('target-not-found'); }
+    // 画面を待つ間に常駐エージェントが引き継ぎ・送信を始めたなら、本文を書く直前に止める（同期で確かめ、await を挟まない）。
+    if (isTargetHeld(target)) { pending.delete(target); return result('target-handoff'); }
     const text = envelope({ ...source, name: getSourceName(source.termId) }, validated.text, id);
     const since = now();
     let written = false;
@@ -147,23 +192,15 @@ function createPaneSender({ getPty, getState, requestScreen, getSourceName = () 
         const field = inputField(echoed);
         if (!field || echoed.bracketedPaste !== true || echoed.screenIdentifierGeneration !== generation
           || !guard.isCurrent(target, { agentGeneration: generation, screenIdentifier: echoed.screenIdentifier })) continue;
-        const claudeFolded = state.engine === 'claude' && /^\[Pasted text #\d+(?: \+\d+ lines)?\]$/.test(field.text.trim())
-          && Number(field.text.match(/#(\d+)/)[1]) > Math.max(0, ...state.lines.flatMap(line => [...line.text.matchAll(/\[Pasted text #(\d+)/g)].map(m => Number(m[1]))));
-        const codexFolded = state.engine === 'codex' && field.text.trim() === `[Pasted Content ${[...text].length} chars]`
-          && !originalField.text;
-        // Codex の入力域が縦にスクロールした場合は、上向き印と乱数付き終端を含む末尾全体を照合する。
-        const visibleTail = field.text.replace(/↑[ \t]*(?=\n|$)/, '');
-        const clipped = state.engine === 'codex' && /^.*↑[ \t]*(?:\n|$)/.test(field.text)
-          && normalizeInput(visibleTail).endsWith(normalizeInput(`--- 依頼本文 ${id} ここまで ---`))
-          && normalizeInput(text).endsWith(normalizeInput(visibleTail));
-        if (echoed.engine !== state.engine || (field.footer !== originalField.footer && !(claudeFolded && field.footer.split('\n').slice(1).filter(line => line.trim()).join('\n').trim() === 'paste again to expand'))) return result('target-changed-after-body', true, id);
-        if ((claudeFolded || codexFolded || clipped || normalizeInput(field.text) === normalizeInput(text)) && afterWrite && afterWrite.screenIdentifier !== echoed.screenIdentifier) { matched = true; break; }
+        const echo = pasteEcho({ state, echoed, field, originalField, text, endMarker: `--- 依頼本文 ${id} ここまで ---` });
+        if (echo.footerChanged) return result('target-changed-after-body', true, id);
+        if (echo.matched && afterWrite && afterWrite.screenIdentifier !== echoed.screenIdentifier) { matched = true; break; }
         echoed = null;
       }
       if (!matched) return result('target-changed-after-body', true, id);
       const expected = { screenIdentifier: echoed.screenIdentifier };
       await sleep(100);
-      if (getPty(target) !== pty || getGeneration(target) !== generation || getWriteVersion(target) !== writeVersion) return result('target-changed-after-body', true, id);
+      if (getPty(target) !== pty || getGeneration(target) !== generation || getWriteVersion(target) !== writeVersion || isTargetHeld(target)) return result('target-changed-after-body', true, id);
       const enter = guard.writeEnter({ termId: target, expectedGeneration: generation, expectedScreenIdentifier: expected.screenIdentifier }, { getPty, getGeneration });
       if (!enter.ok) return result('target-changed-after-body', true, id);
       const enterWriteVersion = getWriteVersion(target);
@@ -233,4 +270,4 @@ function createPaneSendBroker(send) {
   };
 }
 
-module.exports = { validateMessage, inputField, targetReason, envelope, createPaneSender, createPaneSendBroker, REASONS };
+module.exports = { validateMessage, normalizeDeliveryText, pasteEcho, inputField, targetReason, envelope, createPaneSender, createPaneSendBroker, REASONS };

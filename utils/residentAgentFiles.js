@@ -43,6 +43,45 @@ function readPrivateJson(file) {
   } finally { fs.closeSync(fd); }
 }
 
+// 引き継ぎ（#731）の任意項目。不正な値は異常にせず、その項目だけ捨てる。
+function sanitizeHandoff(value) {
+  const out = {};
+  const handoff = value.handoff;
+  if (handoff && typeof handoff === 'object' && ['summarizing', 'switching'].includes(handoff.phase) && isValidConversationId(handoff.requestId)
+    && (handoff.previousConversationId === null || isValidConversationId(handoff.previousConversationId)) && Number.isFinite(handoff.startedAt)) {
+    out.handoff = { phase: handoff.phase, requestId: handoff.requestId, previousConversationId: handoff.previousConversationId, startedAt: handoff.startedAt };
+    // 段階 2/2 の復旧に使う項目: 候補の起動票のトークン・候補の会話 ID・元の会話へ戻している途中の印。旧 CLI を終了する前に保存する。
+    if (handoff.phase === 'switching') {
+      if (isValidConversationId(handoff.candidateToken)) out.handoff.candidateToken = handoff.candidateToken;
+      if (isValidConversationId(handoff.candidateId)) out.handoff.candidateId = handoff.candidateId;
+      if (isValidConversationId(handoff.terminatingToken)) out.handoff.terminatingToken = handoff.terminatingToken; // 終了を始めた旧 CLI の起動票のトークン（終了したか分からない間、入力先を固定する根拠）。
+      if (typeof handoff.candidateDefinitionHash === 'string' && /^[a-f0-9]{64}$/.test(handoff.candidateDefinitionHash)) out.handoff.candidateDefinitionHash = handoff.candidateDefinitionHash; // 候補が使う定義の指紋（復元時に、いまの定義と照合する）。
+      if (handoff.rollback === true) out.handoff.rollback = true;
+      if (isValidConversationId(handoff.rollbackToken)) out.handoff.rollbackToken = handoff.rollbackToken; // 元の会話を開き直した起動票のトークン。その CLI の生存を確かめて復旧を終える。
+    }
+  }
+  if (Number.isSafeInteger(value.handoffFailures) && value.handoffFailures > 0 && value.handoffFailures <= 3) out.handoffFailures = value.handoffFailures;
+  if (Number.isFinite(value.handoffRetryAt) && value.handoffRetryAt > 0) out.handoffRetryAt = value.handoffRetryAt;
+  if (['done', 'cancelled', 'failed', 'halted'].includes(value.handoffNotice)) out.handoffNotice = value.handoffNotice;
+  // 要点の依頼が入力欄に残っているか未確認の印。案内の表示とは別に、貼り付けの直前から、受理か除去を確かめるまで保つ（CLI の世代はトークンで見分ける）。
+  const pending = value.handoffRequestPending;
+  if (pending && typeof pending === 'object' && isValidConversationId(pending.requestId)) {
+    out.handoffRequestPending = { requestId: pending.requestId, ...(isValidConversationId(pending.token) ? { token: pending.token } : {}), ...(Number.isFinite(pending.at) && pending.at > 0 ? { at: pending.at } : {}) };
+  }
+  if (Number.isFinite(value.handoffNoticeAt) && value.handoffNoticeAt > 0) out.handoffNoticeAt = value.handoffNoticeAt;
+  if (value.handoffHalted === true) out.handoffHalted = true;
+  // 引き継いだ直後の測定待ち・止めた理由は、対象の会話 ID にひも付ける（アプリの再起動をまたいでも、別の会話には効かせない）。
+  if (value.handoffGuardId !== undefined && isValidConversationId(value.handoffGuardId)) out.handoffGuardId = value.handoffGuardId;
+  if (value.handoffHaltedId !== undefined && isValidConversationId(value.handoffHaltedId)) out.handoffHaltedId = value.handoffHaltedId;
+  // 引き継ぎを取りやめたあとも、停止・編集で外す候補の会話の起動票のトークン。候補の CLI が終了するまで保つ（再起動をまたいでも、その会話の ID を元の会話の ID にしない）。
+  if (Array.isArray(value.discardedTokens)) {
+    const tokens = [...new Set(value.discardedTokens.filter(token => isValidConversationId(token)))].slice(-4);
+    if (tokens.length) { out.discardedTokens = tokens; if (value.discardedGone === true) out.discardedGone = true; }
+  }
+  if (value.handoffSummaryId !== undefined && isValidConversationId(value.handoffSummaryId)) out.handoffSummaryId = value.handoffSummaryId;
+  return out;
+}
+
 function validateRecord(value, id) {
   if (!value || value.version !== 1 || value.id !== id || !['claude', 'codex'].includes(value.engine)
     || typeof value.stopped !== 'boolean' || !['starting', 'running', 'stopped', 'error'].includes(value.status)
@@ -56,7 +95,7 @@ function validateRecord(value, id) {
   return { version: 1, id, engine: value.engine, stopped: value.stopped, status: value.status,
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
     ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
-    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}) };
+    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...sanitizeHandoff(value) };
 }
 
 /** 常駐状態と起動指示を、定義ファイルとは別に保存する。 */
@@ -65,7 +104,7 @@ function createResidentFiles(dataDirectory) {
   function files(id) {
     privateDirectory(directory);
     const key = agentKey(id);
-    return { state: path.join(directory, `${key}.json`), instructions: path.join(directory, `${key}.md`) };
+    return { state: path.join(directory, `${key}.json`), instructions: path.join(directory, `${key}.md`), pending: path.join(directory, `${key}.pending`) };
   }
   return {
     list() {
@@ -116,7 +155,7 @@ function createResidentFiles(dataDirectory) {
       for (const file of Object.values(paths)) fs.rmSync(file, { force: true });
       const prefix = agentKey(id) + '-';
       for (const name of fs.readdirSync(directory)) {
-        if (name.startsWith(prefix) && /^[a-f0-9-]+\.launch(?:\.result|\.log)?$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
+        if (name.startsWith(prefix) && /^[a-f0-9-]+(?:\.launch(?:\.result|\.log)?|\.handoff)$/.test(name)) fs.rmSync(path.join(directory, name), { force: true });
       }
     },
   };
@@ -155,4 +194,4 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
   return args;
 }
 
-module.exports = { agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson };
+module.exports = { agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord };

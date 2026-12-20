@@ -247,7 +247,9 @@ function terminalInputHarness() {
   vm.runInNewContext(handler, {
     ipcMain: { on: (name, callback) => handlers.set(name, callback) },
     ptys: new Map([['1', ptyProcess]]),
+    isInternalBrowserSender: event => event?.trusted === true,
     disarmTrustAutomationForUserInput: () => {},
+    residentRuntime: null, // 引き継ぎ（#731）の入力の入口。常駐エージェントが動いていない状態。
     // Codex の起動直後の抑制（issue #621）は始めていないため、入力は落とさない。
     launchInputQuiet: require('../utils/launchInputQuiet').createLaunchInputQuietWindow(),
     userInputRevisions: require('../utils/terminalUserInput').createUserInputRevisions(),
@@ -255,7 +257,7 @@ function terminalInputHarness() {
     isTerminalQueryReplyOnly,
     isTerminalFocusNotificationOnly,
   });
-  return { ...context, writes, startupInputs, ptyProcess, input: (data) => handlers.get('terminal:input')(null, '1', data) };
+  return { ...context, writes, startupInputs, ptyProcess, input: (data) => handlers.get('terminal:input')({ trusted: true }, '1', data) };
 }
 
 test('issue #540: 実際の terminal:input 経路でフォーカス通知後は静止時に採り直し、出力時は取り消す', () => {

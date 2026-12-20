@@ -981,7 +981,10 @@ test.describe.serial('設定パネル: タブ・保存先表示系（issue #348 
       )
         .map((el) => el.className.split(' ')[0]));
 
-      expect(order).toEqual(['settings-restart-notice', 'settings-content', 'settings-group', 'settings-content']);
+      // この構成には app / general タブも引き継ぎの項目も無いので、常駐エージェントの入口
+      // （issue #731 の優先順 (4)）は、項目を持つ最初のタブ（orchestrator）の末尾、つまり
+      // contentAfter のさらに後ろに 1 つだけ付く。入力欄グループ → contentAfter の順は変わらない。
+      expect(order).toEqual(['settings-restart-notice', 'settings-content', 'settings-group', 'settings-content', 'resident-entry']);
 
       // VK Agents 側も入力欄グループを挟んで、前後に説明を描く。
       const agentsOrder = await win.evaluate(() => Array.from(
@@ -1128,5 +1131,93 @@ test.describe.serial('設定パネル: タブ・保存先表示系（issue #348 
       await win.locator('.settings-overlay').click({ position: { x: 5, y: 5 } });
       await expect(win.locator('.settings-overlay')).toHaveCount(0);
     });
+  });
+  // ─── 常駐エージェントの定義への入口の置き場所（issue #731 / A49） ─────────────
+  test.describe('常駐エージェントの定義への入口は、どの構成でも 1 つだけ決まった場所に出る', () => {
+    const HANDOFF = { key: 'residentHandoffThresholdPercent', label: '新しい会話へ自動で引き継ぐタイミング', type: 'select', default: '50', options: [{ value: '50', label: '50%' }] };
+    const TEXT = { key: 'host', label: 'API ホスト', type: 'text' };
+    async function install(descriptor) {
+      await win.evaluate((partial) => {
+        const vkIpc = window.VKIpc;
+        const desc = { available: true, title: '設定', note: '', targetPath: '', appVersion: '0.0.0-test', hasMultipleTargets: false, targetPaths: [], values: { host: '', residentHandoffThresholdPercent: '50' }, ...partial };
+        vkIpc.invoke = (channel) => {
+          if (channel === 'settings:describe') return Promise.resolve(desc);
+          if (channel === 'settings:save') return Promise.resolve({ ok: true, writtenKeys: [] });
+          // 定義の画面（residentAgents.js）とサイドバー（residentSidebar.js）が開閉で呼ぶ IPC。実際の形で返す。
+          if (channel === 'resident-agents:read') return Promise.resolve({ agents: [], error: '' });
+          if (channel === 'resident-agents:availability') return Promise.resolve({ supported: true, reason: null });
+          if (channel === 'resident-agents:states') return Promise.resolve([]);
+          return Promise.resolve(null);
+        };
+      }, descriptor);
+      await win.evaluate(() => window.openSettingsModal());
+      await win.waitForSelector('.settings-modal', { state: 'visible' });
+    }
+    // 入口の件数と、入口が入っている箱（枠 / タブ / フォーム）・タブの番号・枠の中の最後かを返す。
+    const placement = () => win.evaluate(() => {
+      const entries = [...document.querySelectorAll('.resident-entry')];
+      const entry = entries[0];
+      if (!entry) return { count: 0 };
+      const group = entry.closest('.settings-group');
+      const panel = entry.closest('.settings-tab-panel');
+      return {
+        count: entries.length,
+        inGroup: !!group,
+        groupHasHandoff: !!group && group.textContent.includes('新しい会話へ自動で引き継ぐタイミング'),
+        lastInGroup: !!group && group.lastElementChild === entry,
+        panelIndex: panel ? [...document.querySelectorAll('.settings-tab-panel')].indexOf(panel) : -1,
+        lastInPanel: !!panel && !group && [...panel.children].filter(el => !el.hidden).pop() === entry,
+        lastInForm: !panel && !group && entry.parentElement.classList.contains('settings-form') && entry.parentElement.lastElementChild === entry,
+      };
+    });
+    test.afterEach(async () => {
+      await win.locator('.settings-close').click().catch(() => {});
+      await win.waitForSelector('.settings-modal', { state: 'detached' }).catch(() => {});
+    });
+
+    test('引き継ぎ項目が別のタブにあっても、その枠の最後の 1 つだけ（app タブの末尾には出ない）', async () => {
+      await install({
+        tabs: [{ id: 'app', label: 'アプリ' }, { id: 'custom', label: '独自' }],
+        groups: [{ label: 'アプリ', tab: 'app', fields: [TEXT] }, { label: '常駐エージェント', tab: 'custom', fields: [HANDOFF] }],
+      });
+      expect(await placement()).toMatchObject({ count: 1, inGroup: true, groupHasHandoff: true, lastInGroup: true, panelIndex: 1 });
+    });
+
+    test('app と general の両方があり引き継ぎ項目が無いときは、app タブの末尾の 1 つだけ', async () => {
+      await install({
+        tabs: [{ id: 'general', label: '基本' }, { id: 'app', label: 'アプリ' }],
+        groups: [{ label: '基本', tab: 'general', fields: [TEXT] }, { label: 'アプリ', tab: 'app', fields: [{ key: 'other', label: '別の項目', type: 'text' }] }],
+      });
+      expect(await placement()).toMatchObject({ count: 1, inGroup: false, panelIndex: 1, lastInPanel: true });
+    });
+
+    test('タブなしでは、引き継ぎ項目の枠の最後に出る。項目が無ければフォームの末尾の 1 つ', async () => {
+      await install({ groups: [{ label: 'API', fields: [TEXT] }, { label: '常駐エージェント', fields: [HANDOFF] }] });
+      expect(await placement()).toMatchObject({ count: 1, inGroup: true, groupHasHandoff: true, lastInGroup: true });
+      await win.locator('.settings-close').click();
+      await win.waitForSelector('.settings-modal', { state: 'detached' });
+      await install({ groups: [{ label: 'API', fields: [TEXT] }] });
+      expect(await placement()).toMatchObject({ count: 1, inGroup: false, lastInForm: true });
+    });
+
+    for (const [how, close] of [['Escape', (w) => w.keyboard.press('Escape')], ['「閉じる」ボタン', (w) => w.locator('.resident-close').click()]]) {
+      test(`入口をキーボードで開き ${how} で閉じると、フォーカスが入口へ戻り、変更した値と未保存の表示が保たれる`, async () => {
+        await install({
+          tabs: [{ id: 'general', label: '基本' }],
+          groups: [{ label: '基本', tab: 'general', fields: [TEXT] }, { label: '常駐エージェント', tab: 'general', fields: [HANDOFF] }],
+        });
+        await win.locator('#set-field-0').fill('changed.example');
+        await expect(win.locator('#settings-tab-0')).toHaveClass(/is-dirty/);
+        const open = win.locator('.resident-open');
+        await open.focus();
+        await win.keyboard.press('Enter');
+        await expect(win.locator('.resident-modal')).toBeVisible();
+        await close(win);
+        await expect(win.locator('.resident-modal')).toHaveCount(0);
+        await expect(open).toBeFocused();
+        await expect(win.locator('#set-field-0')).toHaveValue('changed.example');
+        await expect(win.locator('#settings-tab-0')).toHaveClass(/is-dirty/);
+      });
+    }
   });
 });

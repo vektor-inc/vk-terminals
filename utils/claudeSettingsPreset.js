@@ -147,6 +147,7 @@ function prepareClaudeSettingsForShell(options, shellExecutable, prepared) {
       shellExecutable,
       quoteClaudeSettingsPath: quote,
       ...(prepared ? { backgroundWorkSettingsPath: prepared.filename } : {}),
+      ...(prepared?.contextFile ? { residentContextFile: prepared.contextFile } : {}),
     },
     prepared,
   };
@@ -210,9 +211,15 @@ function prepareBackgroundWorkSettings(dataDir, config, settingsPath, options = 
     for (const event of ['SessionStart', 'SubagentStart', 'SubagentStop']) {
       settings.hooks[event] = [...(settings.hooks[event] || []), { hooks: [{ type: 'command', command, timeout: 3 }] }];
     }
+    // 常駐エージェントだけ、会話の量を受け取る statusline を差し込む（利用者が設定した statusline は、このペインでは使われない）。
+    let contextFile;
+    if (options.residentStatusline === true) {
+      contextFile = path.join(directory, 'context.json');
+      settings.statusLine = { type: 'command', command: `${runtimeLauncher} ${quoteShellArgument(path.join(__dirname, 'residentStatusline.js'))} ${quoteShellArgument(contextFile)}` };
+    }
     const filename = path.join(directory, 'settings.json');
     fs.writeFileSync(filename, JSON.stringify(settings), { mode: 0o600, flag: 'wx' });
-    return { filename, directory, discard: () => fs.rmSync(directory, { recursive: true, force: true }) };
+    return { filename, directory, contextFile, discard: () => fs.rmSync(directory, { recursive: true, force: true }) };
   } catch (error) {
     fs.rmSync(directory, { recursive: true, force: true });
     throw error;

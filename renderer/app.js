@@ -2215,8 +2215,10 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
   });
 
   // 共通の入力送信ヘルパー（waiting バッジのクリアを含む）
-  function sendTerminalInput(data) {
-    VKIpc.send('terminal:input', termId, data);
+  // kind: 'paste' は、端末への貼り付けイベント（xterm が onData へ 1 回で渡す）から来た入力。引き継ぎ（#731）の入力の預かりだけが使い、PTY へ渡す内容は変えない。
+  function sendTerminalInput(data, kind) {
+    if (kind === 'paste') VKIpc.send('terminal:input', termId, data, 'paste');
+    else VKIpc.send('terminal:input', termId, data);
     markPaneInput(paneId);
   }
 
@@ -2247,11 +2249,34 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
   //   「xterm.css の注入」コメント参照）であり、このリスナはその修正ではない。
   element.addEventListener('compositionstart', () => {
     try { term.scrollToBottom(); } catch (_e) {}
+    if (terminals[paneId]) terminals[paneId].composing = true; // 引き継ぎ（#731）は変換中には始めず、段階 1/2 では取りやめる。
+    if (terminals[paneId]?.resident && terminals[paneId].termId) VKIpc.send('terminal:composition', terminals[paneId].termId, true); // 本体へも即座に知らせる（旧 CLI を終了する直前の照合に使う）。
   }, true);
+  element.addEventListener('compositionend', () => {
+    if (terminals[paneId]) terminals[paneId].composing = false;
+    if (terminals[paneId]?.resident && terminals[paneId].termId) VKIpc.send('terminal:composition', terminals[paneId].termId, false);
+  }, true);
+
+  // 貼り付けイベントの出所の識別（#731）。xterm は貼り付けを同じイベントの処理の中で onData へ渡すため、その間だけ印を立てる。
+  let pasteEventActive = false;
+  element.addEventListener('paste', () => {
+    pasteEventActive = true;
+    setTimeout(() => { pasteEventActive = false; }, 0);
+  }, true);
+
+  // 利用者の打鍵・貼り付け（引き継ぎ #731）。onData には端末の自動応答も流れるため、要素のイベントで拾い、引き継ぎで預からなかった入力の知らせを下ろす。
+  const noteUserTerminalInput = () => {
+    const entry = terminals[paneId];
+    if (!entry?.resident || !entry.termId) return;
+    const agentId = residentSidebar?.agentIdForTermId(entry.termId);
+    if (agentId && residentHandoffDrafts.has(agentId)) residentHandoffDrafts.get(agentId).acknowledgeInput('key');
+  };
+  element.addEventListener('keydown', ev => { if (ResidentHandoffView.isUserKeystroke(ev)) noteUserTerminalInput(); }, true);
+  element.addEventListener('paste', noteUserTerminalInput, true);
 
   // Input: terminal -> pty
   term.onData((data) => {
-    sendTerminalInput(data);
+    sendTerminalInput(data, pasteEventActive ? 'paste' : undefined);
   });
 
   const shortCwd = formatCwd(initialCwd);
@@ -2468,6 +2493,8 @@ VKIpc.on('terminal:pane-screen-request', (requestId, id, expected) => {
       engine: t.engine, status: t.status || 'idle', displayStatus: t.displayStatus || 'idle',
       waiting: t.waiting, structuralWaiting: t.structuralWaiting, externalWaiting: t.externalWaiting,
       backgroundWorkRunning: t.backgroundWorkRunning, lastOutputTime: t.lastOutputTime,
+      // 常駐エージェントの引き継ぎ（#731）が、始めてよいかの判断に使う値。入力の最後の時刻・変換中か・利用者に見えているか（しまっているペインは待たずに始める）。
+      lastInputTime: t.lastInputTime, composing: t.composing === true, visible: isPaneVisibleForHandoff(t),
       screenIdentifier: expected.screenIdentifier, screenIdentifierGeneration: expected.agentGeneration,
     });
   });
@@ -4879,6 +4906,93 @@ function syncPaneStatusRole(badge, isResident, ariaLabel) {
   else if (badge.getAttribute('aria-live') !== 'polite') badge.setAttribute('aria-live', 'polite');
 }
 
+// 見出しの状態バッジの表示。常駐ペインが会話を引き継いでいる間は、青い「引き継ぎ中」を優先する（入力待ち・処理中より上）。
+function presentPaneStatus(t) {
+  if (t?.resident === true && ResidentHandoffView.isHandingOff(residentSidebar?.stateForTermId(t.termId))) {
+    return { label: ResidentHandoffView.TEXT.badge, ariaLabel: `ステータス: ${ResidentHandoffView.TEXT.badge}`, visualStatus: 'handoff' };
+  }
+  return getStatusPresentation(t?.displayStatus || 'idle', t?.apiPaneNote);
+}
+
+// 引き継ぎの案内の帯（常駐ペインの上部）。ペインの描き直しのたびに作り直されるため、下書きの本文・改訂番号・送信中の状態は、欄の部品ではなく常駐エージェントごとの共有の入れ物に持つ。
+const residentHandoffDrafts = new Map();
+function residentHandoffDraft(agentId) {
+  if (!residentHandoffDrafts.has(agentId)) residentHandoffDrafts.set(agentId, ResidentHandoffView.createDraftStore());
+  return residentHandoffDrafts.get(agentId);
+}
+const residentHandoffBands = new Map(); // 常駐エージェントごとの、いまの案内の帯（ペインの描き直しで作り直すとき、前の帯を破棄する）
+function ensureResidentHandoffBand(paneEl, t) {
+  if (paneEl.residentHandoffBand) return paneEl.residentHandoffBand;
+  const agentId = residentSidebar?.agentIdForTermId(t.termId);
+  const container = paneEl.querySelector('.term-container');
+  if (!agentId || !container) return null;
+  residentHandoffBands.get(agentId)?.destroy();
+  const band = ResidentHandoffView.createBand(document, {
+    agentId,
+    draft: residentHandoffDraft(agentId),
+    onRetry: () => VKIpc.invoke('resident-agents:handoff-retry', agentId),
+    onDismiss: () => VKIpc.invoke('resident-agents:handoff-dismiss', agentId),
+    onAdd: text => VKIpc.invoke('resident-agents:handoff-pending-add', agentId, text),
+    // 引き継ぎが済んだあとの「送る」。本体が本文・入力欄の状態を確かめて送り、受理を確認できたときだけ ok が返る（利用者が押したときだけ送る）。
+    onSendNow: text => VKIpc.invoke('resident-agents:handoff-send-now', agentId, text),
+    // 停止の案内の「設定を開く」。既にある設定画面を、引き継ぐタイミングの項目へ合わせて開く。
+    onOpenSettings: () => openSettingsModal(null, 'residentHandoffThresholdPercent'),
+    onRemove: itemId => VKIpc.invoke('resident-agents:handoff-pending-remove', agentId, itemId),
+    onReturnFocus: () => t.term?.focus(), // 引き継ぎが済み、欄が空になったとき、欄がフォーカスを持っていれば端末へ戻す（判定は欄が持つ）。
+  });
+  paneEl.insertBefore(band.element, container);
+  paneEl.appendChild(band.dock); // 書く欄と送信待ちは、端末の入力欄の位置（ペイン下部）に置く。
+  paneEl.residentHandoffBand = band;
+  residentHandoffBands.set(agentId, band);
+  return band;
+}
+// 常駐ペインの帯と見出しのバッジを、本体から届いた状態に合わせる。
+function refreshResidentHandoffView(paneId) {
+  const t = terminals[paneId];
+  if (!t?.resident) return;
+  const paneEl = document.querySelector(`.pane[data-id="${paneId}"]`);
+  if (!paneEl) return;
+  updateResidentHandoffBand(paneEl, t);
+  updatePaneStatus(paneId);
+}
+// 帯を状態へ合わせる。段階 2/2 に入ったとき、端末にフォーカスがあれば書く欄へ移す（別の場所のフォーカスは奪わない）。
+// 終わったとき、書く欄が空でフォーカスが欄にあるときだけ端末へ戻す（書きかけがあれば欄を残し、自動では送らない）。
+function updateResidentHandoffBand(paneEl, t) {
+  const band = ensureResidentHandoffBand(paneEl, t);
+  if (!band) return;
+  // 本体が預かっている入力（引き継ぎ・送信の間に端末へ打たれた文字）を、画面の有無によらず、帯があれば欄へ移す。
+  if (residentSidebar?.stateForTermId(t.termId)?.hasHeldInput === true) takeResidentHeldInput(paneEl, t.termId);
+  const terminalFocused = !!paneEl.querySelector('.term-container')?.contains(document.activeElement);
+  band.update(residentSidebar?.stateForTermId(t.termId) || null, {
+    onEnterSwitching: () => { if (terminalFocused) band.textarea.focus(); },
+  });
+}
+// 段階 2/2 で端末へ届いて止められた入力は、そのペインの書く欄へ入れる。
+async function takeResidentHeldInput(paneEl, termId) {
+  const agentId = residentSidebar?.agentIdForTermId(termId);
+  if (!paneEl?.residentHandoffBand || !agentId) return;
+  let chunks = [];
+  try { chunks = await VKIpc.invoke('resident-agents:handoff-take-held', agentId); } catch (_) { return; }
+  // 返事が届くまでに欄が作り直されても、入力は定義 ID ごとの共有の入れ物へ渡す（古い欄には渡さない）。変換中なら、入れ物が保留する。
+  const store = residentHandoffDraft(agentId);
+  store.batch(() => { for (const chunk of Array.isArray(chunks) ? chunks : []) store.holdInput(chunk); }); // 複数の入力は 1 つの出来事として、描画は最後に 1 回。
+  // 端末にフォーカスがあるときは、いまの欄へ移す（打った文字がどこへ行ったか分かるように）。
+  const current = residentHandoffBands.get(agentId);
+  if (chunks.length && current && current.element.isConnected && current.element.parentElement?.querySelector('.term-container')?.contains(document.activeElement)) current.textarea.focus();
+}
+VKIpc.on('resident-agents:handoff-input-held', termId => {
+  const paneId = findResidentPaneIdByTermId(termId);
+  const paneEl = paneId ? document.querySelector(`.pane[data-id="${paneId}"]`) : null;
+  if (paneEl) takeResidentHeldInput(paneEl, termId);
+});
+// 引き継ぎの判断に渡す「利用者に見えているか」。常駐ペインは表示中のとき、通常ペインは格納されていないとき。
+function isPaneVisibleForHandoff(t) {
+  const paneId = Object.keys(terminals).find(id => terminals[id] === t);
+  if (!paneId) return true;
+  if (t.resident === true) return isResidentShown(paneId) && !document.getElementById('root')?.classList.contains('internal-browser-overlay');
+  return !(tree?.stashOrder || []).includes(paneId);
+}
+
 // .pane-status バッジ（ペインIDバッジの右）と .pane.waiting 枠点滅の両方を更新する。
 // status は派生フィールドのため、waiting 系フラグ / t.status は呼び出し側で先にセット済みである前提。
 function updatePaneStatus(paneId) {
@@ -4896,7 +5010,7 @@ function updatePaneStatus(paneId) {
   const badge = paneEl.querySelector('.pane-status');
   if (!badge) return;
   // paneNote（issue #536）が効いているときは、文言と色だけを差し替える（displayStatus は変えない）。
-  const { label, ariaLabel, visualStatus } = getStatusPresentation(t.displayStatus || 'idle', t.apiPaneNote);
+  const { label, ariaLabel, visualStatus } = presentPaneStatus(t);
   badge.dataset.status = visualStatus;
   badge.title = t.backgroundWorkRunning ? BACKGROUND_WORK_REASON : '';
   // 視覚: ラベルテキスト（ドットは CSS の ::before で描画）。
@@ -6027,6 +6141,8 @@ function restoreFocusAfterRender(saved, { userInitiated = true } = {}) {
 // 停止・削除で termId が消えたものはしまい、復旧で別の termId になったものは新しいペインへ引き継ぐ。
 // 終了後の引き継ぎは、利用者が次の表示を選んでいない（表示操作の世代が同じ）ときだけ行う。
 function handleResidentAgentState({ id, previous, next }) {
+  const handoffPaneId = findResidentPaneIdByTermId(next?.termId ?? previous?.termId);
+  if (handoffPaneId) refreshResidentHandoffView(handoffPaneId);
   const view = paneFocusMode;
   const shownTermId = view?.resident ? terminals[view.selectedId]?.termId : null;
   // 移り変わりの時点で、フォーカスが表示中の常駐ペインのターミナルの中にあったか。
@@ -6661,7 +6777,7 @@ function renderLeaf(node) {
   // 表示用ステータス（issue #23, #27）。idle 時は CSS の visibility:hidden で不可視のまま幅は保持。
   // ドットは CSS の .pane-status::before（currentColor）で描画するため、ラベルはテキストのみ。
   // ラベル / aria-label の対応は getStatusPresentation に集約（updatePaneStatus と共用）。
-  const { label: statusLabel, ariaLabel: statusAriaLabel, visualStatus: status } = getStatusPresentation(t?.displayStatus || 'idle', t?.apiPaneNote);
+  const { label: statusLabel, ariaLabel: statusAriaLabel, visualStatus: status } = presentPaneStatus(t);
   const focused = node.id === focusedPaneId;
   // 画面側の node.id（pane-3 形式）ではなく、main.js の nextId で振られた termId（API・タスク管理と同じ番号）を表示する。
   const paneIdLabel = getPaneIdBadgeLabel(t?.termId);
@@ -6761,6 +6877,7 @@ function renderLeaf(node) {
 
   el.appendChild(header);
   el.appendChild(termContainer);
+  if (isResident && t) updateResidentHandoffBand(el, t);
 
   // ─── エージェントルーム（issue #58） ───────────────────────────────────────
   // config.json の `agentroom: true` のときだけ、ペイン下部に開閉式の
@@ -8117,7 +8234,8 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
     desc = null;
   }
   // 読み込みを待つ間にブラウザが閉じたり、別のモーダルが開いたりした場合は開かない。
-  if (focusFieldKey && (!internalBrowserOpen || internalBrowserSidebar.closest('[inert]'))) {
+  // アプリ内ブラウザのホーム設定用の分岐。ほかの項目（常駐エージェントの設定など）は、ブラウザを閉じていても開く。
+  if (focusFieldKey === INTERNAL_BROWSER_HOME_KEY && (!internalBrowserOpen || internalBrowserSidebar.closest('[inert]'))) {
     release();
     return;
   }
@@ -8140,6 +8258,10 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
   const settingsTitleId = 'settings-modal-title';
   // 区分の説明文 id を一意にするためのモーダル全体の連番（タブ・グループをまたぐ）。
   let settingsSectionCount = 0;
+  // 常駐エージェントの定義への入口（issue #731）。置き場所はモーダル全体で 1 つだけ決める
+  // （VKSettingsSections.resolveResidentEntryPlacement。優先順はそちらの説明を参照）。
+  const residentEntryHtml = '<div class="resident-entry"><p>常駐エージェントの名前・役割・ペルソナ・知識を登録します。</p><button type="button" class="resident-open settings-secondary-button">常駐エージェントの定義を開く</button></div>';
+  let residentEntryPlacement = { kind: 'none' };
   const renderGroupHtml = (g, options = {}) => {
     const renderRow = (f) => {
       const id = 'set-field-' + entries.length;
@@ -8165,11 +8287,19 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
       ? `<div class="settings-group-target">保存先: ${groupTargets.map((targetPath) => `<code>${escText(targetPath)}</code>`).join(' / ')}</div>`
       : '';
     const legendHtml = options.omitLegend ? '' : `<legend>${escText(g.label || '')}</legend>`;
+    const hasResidentHandoff = options.appendResidentEntry === true;
     return `<fieldset class="settings-group">
-      ${legendHtml}${groupTargetHtml}${rows}</fieldset>`;
+      ${legendHtml}${groupTargetHtml}${rows}${hasResidentHandoff ? residentEntryHtml : ''}</fieldset>`;
   };
 
   const groupedTabs = useTabbedSettings ? groupSettingsGroupsByTab(settingsGroups, settingsTabs) : [];
+  residentEntryPlacement = VKSettingsSections.resolveResidentEntryPlacement({
+    tabbed: useTabbedSettings,
+    groups: settingsGroups,
+    groupedTabs,
+    helpTabId: VKHelpEntry.TAB_ID,
+    handoffKey: 'residentHandoffThresholdPercent',
+  });
   // 保存対象のフィールドを 1 つも持たないタブ（= 説明だけのタブ）を判別する。
   // 保存後の反映に関する注記の継承抑止とフッターの出し分けに使う。
   const tabHasFields = groupedTabs.map(({ groups }) => groups.some(
@@ -8182,8 +8312,9 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
   // content より先に全タブのフィールドを組み立て、status ブロックの移動先も
   // スキーマ由来の entries から確実に参照できるようにする。
   const tabGroupsHtml = useTabbedSettings
-    ? groupedTabs.map(({ groups }, tabIndex) => groups.map((group) => renderGroupHtml(group, {
+    ? groupedTabs.map(({ groups }, tabIndex) => groups.map((group, groupIndex) => renderGroupHtml(group, {
       tabIndex,
+      appendResidentEntry: residentEntryPlacement.kind === 'group' && residentEntryPlacement.tabIndex === tabIndex && residentEntryPlacement.groupIndex === groupIndex,
       // グループが 1 つだけのタブでは legend がタブのラベルと重複して見えるため省くが、
       // 欄が 1 つも無いグループでは残す。legend も欄も無いと枠線と余白だけの空箱になり、
       // 案内文（emptyHtml）も出ない・移動ボタンも残るので、押した人が着地先で
@@ -8246,10 +8377,10 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
             : '';
           const restartNoticeHtml = `<div id="settings-restart-${escAttr(tab.id)}" class="settings-restart-notice"${restartRequiredState.tabs.includes(tab.id) ? '' : ' hidden'} data-tab-id="${escAttr(tab.id)}" role="status"><p>設定の反映にアプリの再起動が必要です。各ペインでの作業を終えてから再起動してください。</p><button type="button" class="settings-restart-button settings-secondary-button">アプリを再起動</button></div>`;
           return `<section class="settings-tab-panel" id="${escAttr(panelId)}" role="tabpanel" aria-labelledby="${escAttr(tabId)}" tabindex="0"${tabIndex === 0 ? '' : ' hidden'}>
-            ${restartNoticeHtml}${targetHtml}${noteHtml}${contentHtml}${tabGroupsHtml[tabIndex]}${contentAfterHtml}${tab.id === 'app' || tab.id === 'general' ? '<div class="resident-entry"><p>常駐エージェントの名前・役割・ペルソナ・知識を登録します。</p><button type="button" class="resident-open settings-secondary-button">常駐エージェントの定義を開く</button></div>' : ''}${emptyHtml}
+            ${restartNoticeHtml}${targetHtml}${noteHtml}${contentHtml}${tabGroupsHtml[tabIndex]}${contentAfterHtml}${residentEntryPlacement.kind === 'tab' && residentEntryPlacement.tabIndex === tabIndex ? residentEntryHtml : ''}${emptyHtml}
           </section>`;
         }).join('')
-        : settingsGroups.map(g => renderGroupHtml(g)).join(''))
+        : settingsGroups.map((g, groupIndex) => renderGroupHtml(g, { appendResidentEntry: residentEntryPlacement.kind === 'group' && groupIndex === residentEntryPlacement.groupIndex })).join('') + (residentEntryPlacement.kind === 'form' ? residentEntryHtml : ''))
     : '';
 
   const settingsVersionLabel = getSettingsVersionLabel(
@@ -8317,7 +8448,7 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
   });
 
   const modal = overlay.querySelector('.settings-modal');
-  modal.querySelectorAll('.resident-open').forEach(button => button.addEventListener('click', () => openResidentAgents()));
+  modal.querySelectorAll('.resident-open').forEach(button => button.addEventListener('click', () => openResidentAgents(undefined, { returnFocus: button })));
   updateConfigReadErrorNotices();
   updatePartialConfigReflectionNotices();
   if (restartTabId && restartTabId !== VKHelpEntry.TAB_ID) {

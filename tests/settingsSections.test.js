@@ -71,3 +71,39 @@ test('不正な項目（null など）があっても落ちず、直前の区分
   assert.equal(parts.length, 1);
   assert.equal(parts[0].fields.length, 3);
 });
+
+// 常駐エージェントの定義への入口の置き場所（#731 A49）。どの構成でも 1 つに決まる。
+const { resolveResidentEntryPlacement } = require('../renderer/settingsSections');
+const HANDOFF = { key: 'residentHandoffThresholdPercent' };
+const OTHER = { key: 'other' };
+const place = (tabs, extra = {}) => resolveResidentEntryPlacement({ tabbed: true, groupedTabs: tabs, helpTabId: '__help', handoffKey: HANDOFF.key, ...extra });
+const tab = (id, ...groups) => ({ tab: { id }, groups: groups.map((fields) => ({ fields })) });
+
+test('入口: 引き継ぎ項目が app にある・general にある・別の独自タブにある場合は、その枠の最後に 1 つだけ', () => {
+  assert.deepEqual(place([tab('app', [OTHER, HANDOFF]), tab('general', [OTHER])]), { kind: 'group', tabIndex: 0, groupIndex: 0 });
+  assert.deepEqual(place([tab('app', [OTHER]), tab('general', [OTHER], [HANDOFF])]), { kind: 'group', tabIndex: 1, groupIndex: 1 });
+  assert.deepEqual(place([tab('app', [OTHER]), tab('general', [OTHER]), tab('custom', [HANDOFF])]), { kind: 'group', tabIndex: 2, groupIndex: 0 });
+  // 複数あれば最初の 1 つ。
+  assert.deepEqual(place([tab('custom', [HANDOFF]), tab('general', [HANDOFF])]), { kind: 'group', tabIndex: 0, groupIndex: 0 });
+});
+
+test('入口: 引き継ぎ項目が無いときは app、無ければ general、無ければ項目を持つ最初のタブ（ヘルプを除く）の末尾', () => {
+  assert.deepEqual(place([tab('general', [OTHER]), tab('app', [OTHER])]), { kind: 'tab', tabIndex: 1 });
+  assert.deepEqual(place([tab('custom', [OTHER]), tab('general', [OTHER])]), { kind: 'tab', tabIndex: 1 });
+  assert.deepEqual(place([tab('empty'), tab('__help'), tab('custom', [OTHER])]), { kind: 'tab', tabIndex: 2 });
+  assert.deepEqual(place([tab('__help', [OTHER]), tab('custom', [OTHER])]), { kind: 'tab', tabIndex: 1 });
+});
+
+test('入口: 項目を持つタブが無い（ヘルプ・空のタブだけ）構成には出さない', () => {
+  assert.deepEqual(place([tab('__help'), tab('empty')]), { kind: 'none' });
+  assert.deepEqual(place([tab('__help', [OTHER])]), { kind: 'none' });
+  assert.deepEqual(place([]), { kind: 'none' });
+});
+
+test('入口: タブなしでは、引き継ぎ項目の枠の最後、無ければ項目があるときのフォームの末尾', () => {
+  const untabbed = (groups) => resolveResidentEntryPlacement({ tabbed: false, groups: groups.map((fields) => ({ fields })), handoffKey: HANDOFF.key });
+  assert.deepEqual(untabbed([[OTHER], [HANDOFF]]), { kind: 'group', tabIndex: -1, groupIndex: 1 });
+  assert.deepEqual(untabbed([[OTHER]]), { kind: 'form' });
+  assert.deepEqual(untabbed([]), { kind: 'none' });
+  assert.deepEqual(untabbed([[]]), { kind: 'none' });
+});

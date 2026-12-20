@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const USER_CONFIG_MAX_BYTES = 1024 * 1024;
-const KEYS = ['newPaneStartupDir', 'newPaneAutoLaunchClaude', 'confirmClose', 'terminalLinkClickMode', 'menuItems', 'waitingExcludeCwdPatterns'];
+const KEYS = ['newPaneStartupDir', 'newPaneAutoLaunchClaude', 'confirmClose', 'terminalLinkClickMode', 'menuItems', 'waitingExcludeCwdPatterns', 'residentHandoffThresholdPercent'];
 
 // 未指定値は起動時と同じ既定値へ寄せ、対象キーを一括検証する。
 function normalizeLiveConfig(raw) {
@@ -18,6 +18,7 @@ function normalizeLiveConfig(raw) {
     terminalLinkClickMode: normalizeTerminalLinkClickMode(raw.terminalLinkClickMode),
     menuItems: Array.isArray(raw.menuItems) ? raw.menuItems : [],
     waitingExcludeCwdPatterns: normalizeWaitingExcludeCwdPatterns(raw.waitingExcludeCwdPatterns),
+    residentHandoffThresholdPercent: require('./residentHandoffPolicy').normalizeThresholdPercent(raw.residentHandoffThresholdPercent),
   };
   return result;
 }

@@ -150,3 +150,27 @@ test('世代を渡さない環境（既存の呼び出し）は、世代を照�
   const h = harness();
   assert.equal(await h.deliver('1', '依頼', screen('')), 'delivered');
 });
+
+// 相談ルームの新着のように、長い複数行の本文は、本物の CLI が 1 行に折り畳んで表示する。折り畳まれた表示でも、同じ貼り付けとして届いたと判定する。
+const longRoomText = () => require('../utils/residentRoomText').composeNewMessages({
+  thread: { id: '30036111-4767-4507-b0b1-87dfbd1bc69c' },
+  messages: [{ seq: 1, at: 1000, author: { kind: 'resident', name: '相談役A' }, text: '@相談役B 調査をお願いします。結果を教えてください。' }],
+  randomHex: () => 'cda0fc216627',
+}).text;
+
+test('長い複数行の本文が、Claude Code の折り畳み表示（[Pasted text #N +M lines]）になっても、届いたとする', async () => {
+  const text = longRoomText();
+  assert.ok(text.length > 400 && text.includes('\n'));
+  const folded = screen('[Pasted text #1 +17 lines]', 'b', { lines: [{ text: '❯ [Pasted text #1 +17 lines]' }, { text: '────' }, { text: 'paste again to expand' }], cursorX: 28 });
+  const h = harness({ echoes: [folded] });
+  assert.equal(await h.deliver('1', text, screen('')), 'delivered');
+  assert.equal(h.enters.length, 1);
+});
+
+test('長い複数行の本文が、Codex の折り畳み表示（[Pasted Content N chars]）になっても、届いたとする', async () => {
+  const text = longRoomText();
+  const codex = (field, id) => screen(field, id, { engine: 'codex', lines: [{ text: `› ${field}` }, { text: '' }, { text: '  100% context left' }], cursorX: 2 + field.length });
+  const h = harness({ echoes: [codex(`[Pasted Content ${[...text].length} chars]`, 'b')] });
+  assert.equal(await h.deliver('1', text, codex('', 'a')), 'delivered');
+  assert.equal(h.enters.length, 1);
+});

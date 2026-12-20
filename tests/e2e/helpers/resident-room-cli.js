@@ -27,19 +27,22 @@ function myName() {
   return (fs.readFileSync(file, 'utf8').match(/^名前: (.*)$/m) || [])[1];
 }
 const name = myName();
-let typed = ''; let pasting = null;
+let typed = ''; let pasting = null; let folded = null; let pasteCount = 0;
 // 入力枠は画面の下に固定する。Claude Code は枠の下に罫線と案内、Codex は枠の下に空行と案内（最後の 2 行）。
+const widthOf = text => [...text].reduce((n, c) => n + (c.charCodeAt(0) > 0x2e80 ? 2 : 1), 0);
 const draw = () => {
-  const rows = typed ? typed.split('\\n') : [''];
+  // 長い貼り付けは、本物の CLI と同じく 1 行に折り畳んで表示する（Claude Code は [Pasted text #N +M lines]、Codex は [Pasted Content N chars]）。折り畳まない文は、本物と同じく画面の幅で折り返す。
+  const cols = process.stdout.columns || 80;
+  const wrap = line => { const out = ['']; let width = 0; for (const c of line) { const w = widthOf(c); if (width + w > cols - 3) { out.push(''); width = 0; } out[out.length - 1] += c; width += w; } return out; };
+  const rows = folded ? [folded] : typed ? typed.split('\\n').flatMap(wrap) : [''];
   const total = process.stdout.rows || 24;
   let out = '\\x1b[?2004h\\x1b[2J\\x1b[HFAKE-ROOM ' + name;
   let cursorRow; let cursorColumn;
-  const widthOf = text => [...text].reduce((n, c) => n + (c.charCodeAt(0) > 0x2e80 ? 2 : 1), 0);
   if (engine === 'claude') {
     const start = total - 1 - rows.length;
     out += '\\x1b[' + start + ';1H❯\\u00a0' + rows[0];
     rows.slice(1).forEach((row, i) => { out += '\\x1b[' + (start + 1 + i) + ';1H' + row; });
-    out += '\\x1b[' + (total - 1) + ';1H────────────────────────\\x1b[' + total + ';1H  ⏵⏵ bypass permissions on (shift+tab to cycle)';
+    out += '\\x1b[' + (total - 1) + ';1H────────────────────────\\x1b[' + total + ';1H' + (folded ? '  paste again to expand' : '  ⏵⏵ bypass permissions on (shift+tab to cycle)');
     cursorRow = start + rows.length - 1; cursorColumn = (rows.length === 1 ? 3 : 1) + widthOf(rows[rows.length - 1]);
   } else {
     const start = total - 2 - rows.length;
@@ -51,19 +54,21 @@ const draw = () => {
   process.stdout.write(out + '\\x1b[' + cursorRow + ';' + cursorColumn + 'H');
 };
 draw(); process.stdout.on('resize', draw);
+// 端末からの入力は、チャンクの境界で多バイト文字が分かれても壊さずに読む（本物の CLI と同じ）。
+const decoder = new (require('string_decoder').StringDecoder)('utf8');
 process.stdin.on('data', data => {
-  let text = data.toString();
+  let text = decoder.write(data);
   if (data.includes(3)) process.exit(0);
   while (text) {
     if (pasting !== null) {
       const end = text.indexOf('\\x1b[201~');
-      if (end < 0) { pasting += text; text = ''; } else { typed += pasting + text.slice(0, end); pasting = null; text = text.slice(end + 6); }
+      if (end < 0) { pasting += text; text = ''; } else { const added = pasting + text.slice(0, end); const empty = !typed; typed += added; pasting = null; if (empty && [...added].length > 400) folded = engine === 'claude' ? '[Pasted text #' + (++pasteCount) + ' +' + (added.split('\\n').length - 1) + ' lines]' : '[Pasted Content ' + [...added].length + ' chars]'; text = text.slice(end + 6); }
       continue;
     }
     const start = text.indexOf('\\x1b[200~');
     if (start >= 0) { typed += text.slice(0, start); pasting = ''; text = text.slice(start + 6); continue; }
     for (const ch of text) {
-      if (ch === '\\r') { if (typed) fs.appendFileSync(path.join(home,'room-received.jsonl'), JSON.stringify({ name, engine, text: typed }) + '\\n'); typed = ''; }
+      if (ch === '\\r') { if (typed) fs.appendFileSync(path.join(home,'room-received.jsonl'), JSON.stringify({ name, engine, text: typed }) + '\\n'); typed = ''; folded = null; }
       else if (ch >= ' ') typed += ch;
     }
     text = '';

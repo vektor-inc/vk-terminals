@@ -301,6 +301,31 @@ test('段階 2/2 の書きかけは、済んだあとも欄に残り、自動で
   } finally { if (running) await closeApp(running); }
 });
 
+// @title 常駐エージェントの会話の引き継ぎ（済んだあと Tab で「送る」へ移って送る）
+// @check 引き継ぎが済んだあと、書きかけの欄から Tab で「送る」へ移して送信すると欄が閉じて端末へフォーカスが戻り、続けて打った文字が新しい会話へ届く。
+test('済んだあとに Tab で「送る」へ移って送信すると、端末へフォーカスが戻り、続けて打った文字が届く', async () => {
+  let running;
+  try {
+    running = await start({ HANDOFF_FIRST_DELAY_MS: '12000' });
+    const { win, tmpHome } = running;
+    await enterSwitchingWithTerminalFocus(running);
+    await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);
+    await win.keyboard.type('書きかけ');
+    await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 60000 }).toBe('done');
+    await expect(win.locator('.resident-handoff-draft')).toHaveValue('書きかけ');
+    await win.keyboard.press('Tab'); // 欄から「送る」へ
+    await expect(win.getByRole('button', { name: '送る', exact: true })).toBeFocused();
+    await win.keyboard.press('Enter');
+    await expect.poll(() => submitted(tmpHome).filter(item => item.text === '書きかけ').length, { timeout: 15000 }).toBe(1);
+    await expect(win.locator('.resident-handoff-dock')).toBeHidden();
+    await expect.poll(() => focusInTerminal(win), { timeout: 5000 }).toBe(true);
+    await win.keyboard.type('z');
+    await win.keyboard.press('Enter');
+    const newId = launches(tmpHome)[1].id;
+    await expect.poll(() => submitted(tmpHome).filter(item => item.text === 'z').map(item => item.id), { timeout: 30000 }).toEqual([newId]);
+  } finally { if (running) await closeApp(running); }
+});
+
 // @title 常駐エージェントの会話の引き継ぎ（新しい会話が応答しない）
 // @check 新しい会話が応答せず終了したら元の会話へ戻り、預けた文も元の会話へ届き、起動の失敗の回数には数えない。
 test('新しい会話が応答しないときは元の会話へ戻り、預けた文も元の会話へ届く', async () => {

@@ -182,6 +182,10 @@
       text: '', revision: 0, sending: false,
       // 預からなかった入力の知らせを出すか。欄に入りきらない入力は、待たせずに、その 1 回の入力をまるごと預からず、知らせる。
       tooLong: false,
+      // 直前の段階が 2/2 だったか。知らせは、2/2 から実際に抜けた 1 回だけ下ろす（欄の作り直し・初回の描画では下ろさない）。
+      inSwitching: false,
+      // 変換中に送信が受理されたとき、その本文（欄が受理済みの文を戻さないため。変換の終わりの共通処理で、全文が同じままなら空にする）。
+      accepted: null,
       // 「今すぐやり直す」の途中かどうかと、断られた理由（理由の種類 = 帯の種類つき）。帯が作り直されても同じ通知なら復元する。
       // noticeKind は、いま出している帯の種類（通知の識別子）。理由の消去と、遅れて返った結果の採否は、これで決める（欄の部品の描き直しでは変えない）。
       retrying: false, retryNote: '', retryNoteKind: null, noticeKind: null,
@@ -190,6 +194,8 @@
       unsubscribe(listener) { for (const ref of [...refs]) { const target = ref.deref(); if (!target || target === listener) refs.delete(ref); } },
       notify() { for (const ref of [...refs]) { const listener = ref.deref(); if (listener) listener(); else refs.delete(ref); } },
       setText(text) { store.text = String(text); store.revision += 1; store.notify(); },
+      /** 利用者が収まる編集をして本文が変わったとき、預からなかった入力の知らせを下ろす（次の編集か、段階が 2/2 から移るまでは見えている）。 */
+      clearNotice() { store.tooLong = false; },
       /**
        * 入力の結果（欄に入ったあとの全文）を入れてよいか。収まれば真。収まらなければ、その 1 回の入力は預からず、知らせて偽を返す。
        * 端末からの入力・直接の貼り付け・打鍵・日本語の確定のすべてで、この 1 つの判定を使う（選択範囲を置き換えた結果で判定する）。
@@ -239,7 +245,9 @@
       setNotice(kind, { switching = true } = {}) {
         store.noticeKind = kind;
         if (store.retryNoteKind !== null && store.retryNoteKind !== kind) { store.retryNote = ''; store.retryNoteKind = null; }
-        if (!switching) store.tooLong = false;
+        const left = store.inSwitching && !switching;
+        store.inSwitching = switching;
+        if (left) store.tooLong = false;
       },
       /** 断られた理由を出す。押した時点の帯の種類（kind）が、いまの帯の種類と同じときだけ採る（遅れて返った結果を、別の帯に出さない）。空にするのは、いつでもよい。 */
       setRetryNote(text, kind) {
@@ -257,6 +265,14 @@
         store.revision += 1;
         store.notify();
         return true;
+      },
+      /** 変換中に送信が受理されたとき、本文を空にせず、受理された本文を記録する（送信の前から改訂番号が変わっていないときだけ）。 */
+      recordAccepted(text, revision) { if (store.revision === revision) store.accepted = { text }; },
+      /** 変換の終わりの共通処理で呼ぶ。欄の全文が受理された本文と同じままなら空にする（確定で変わった文・あとから届いた入力は残す）。 */
+      settleAccepted() {
+        const accepted = store.accepted;
+        store.accepted = null;
+        if (accepted && accepted.text !== '' && store.text === accepted.text) { store.text = ''; store.revision += 1; store.notify(); }
       },
       setSending(value) { store.sending = value === true; store.notify(); },
     };
@@ -350,7 +366,15 @@
     // 送信・預け中の状態・下書きの本文・改訂番号は、共有の入れ物（draft）に持つ。送信に成功したとき、送信の前から改訂番号が変わっていなければ空にする（文字列の前方一致で見分けない）。
     let queueKey = '';
     let phase = null;
+    // 書く欄を「表示」から「非表示」にするとき、隠す直前に欄（または中のボタン）がフォーカスを持っていたら、端末へ戻す（1 か所の規則。段階 2/2 の最中は戻さない）。
+    let composeShown = false;
+    function trackCompose(visible, hadFocus) {
+      const was = composeShown;
+      composeShown = visible;
+      if (was && !visible && hadFocus && phase !== 'switching' && handlers.onReturnFocus) handlers.onReturnFocus();
+    }
     function render() {
+      const hadFocus = hasFocus(); // 隠す前の、欄とその中のボタンのフォーカス。
       const model = bandModel(lastState);
       band.hidden = !model;
       if (model) {
@@ -377,7 +401,7 @@
       if (draft.sending) send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
       const dockInfo = dockModel(lastState, draft.text.trim() !== '' || composingNow() || draft.sending, draft.hasNotice());
       dock.hidden = !dockInfo;
-      if (!dockInfo) { error.hidden = true; overflowNote.hidden = true; return; }
+      if (!dockInfo) { error.hidden = true; overflowNote.hidden = true; trackCompose(false, hadFocus); return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
       const showTooLong = lastState?.heldInputOverflow === true || draft.tooLong;
       overflowNote.hidden = !showTooLong;
@@ -408,15 +432,12 @@
       label.textContent = dockInfo.switching ? TEXT.composeLabelSwitching : TEXT.composeLabelAfter;
       send.textContent = dockInfo.switching ? TEXT.composeSendSwitching : TEXT.composeSendAfter;
       if (!dockInfo.compose) error.hidden = true;
+      trackCompose(dockInfo.compose, hadFocus);
       lastKey = `${dockInfo.switching}`;
     }
     /** 共有の下書きの変化に合わせる（弱い参照で通知されるため、欄の返り値に持たせて生かす）。 */
     function sync() { render(); }
     const hasFocus = () => !!document.activeElement && typeof dock.contains === 'function' && dock.contains(document.activeElement);
-    /** 端末へフォーカスを戻す判定（段階の切り替え時も、変換の終わりも、これだけ）。欄がフォーカスを持っていて、段階 2/2 が終わり、下書きが空のときだけ。 */
-    function returnFocusIfDone(hadFocus) {
-      if (hadFocus && phase !== 'switching' && !(draft.text.trim() !== '' || composingNow()) && handlers.onReturnFocus) handlers.onReturnFocus();
-    }
     /** 状態を反映する。段階 2/2 に入った・出たときに、focusHooks へ知らせる（フォーカスの移し方は呼び出し側が決める）。 */
     function update(state, hooks = {}) {
       lastState = state;
@@ -424,10 +445,8 @@
       draft.setNotice(bandModel(state)?.kind || null, { switching: nextPhase === 'switching' });
       const before = phase;
       phase = nextPhase;
-      const hadFocus = hasFocus(); // 描き直す前に、欄とその横のボタンがフォーカスを持っていたか（押した直後はボタンにある）。
       render();
       if (before !== 'switching' && nextPhase === 'switching' && hooks.onEnterSwitching) hooks.onEnterSwitching();
-      if (before === 'switching' && nextPhase !== 'switching') returnFocusIfDone(hadFocus);
     }
     // 本文と改訂番号を共有の入れ物へ。通知で、ほかの欄（作り直す前の欄を含む）も合わせる。
     // 入力の結果（欄に入ったあとの全文）が上限（送信側と同じ数え方で 4,000 文字）に収まるかは、store.admit の 1 つの判定で決める。
@@ -440,7 +459,7 @@
         return;
       }
       caret = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : textarea.value.length;
-      draft.setText(textarea.value);
+      if (textarea.value !== draft.text) { draft.clearNotice(); draft.setText(textarea.value); } // 本文が変わらないとき（変換の取り消しなど）は、改訂番号を進めない（送信の成否の判定が、編集と見分けられるように）。
     }
     /** 選択範囲を inserted で置き換えたあとの全文。 */
     function replacedValue(inserted) {
@@ -463,12 +482,11 @@
     // 欄の破棄（destroyed）でも同じ順（欄に表示されていた全文 → 保留した入力）で反映する。破棄された欄は描き直さず、フォーカスも動かさない。
     function finishComposition(event, destroyed = false) {
       if (!draft.endComposition(owner)) return;
-      const hadFocus = hasFocus();
       reconcileTyping();
+      draft.settleAccepted(); // 変換中に受理された送信の本文が、取り消しなどで欄に戻っていたら消す。
       draft.releaseDeferred();
       if (destroyed) return;
       render();
-      returnFocusIfDone(hadFocus);
     }
     textarea.addEventListener('compositionend', event => finishComposition(event));
     textarea.addEventListener('blur', event => finishComposition(event));
@@ -481,6 +499,7 @@
     });
     send.addEventListener('click', async () => {
       if (draft.sending) return; // 返事を待つ間の連打は、どの欄からも受け付けない。
+      if (draft.accepted && draft.accepted.text === draft.text) return; // 受理済みで、変換の終わりまで残っている同じ文は、二重に送らない。
       const value = draft.text;
       if (!value.trim()) { error.textContent = TEXT.errors.invalid; error.hidden = false; return; }
       const revision = draft.revision;
@@ -491,7 +510,7 @@
       draft.sending = false;
       if (result?.ok) {
         // 変更が無いときだけ空にする（共有の改訂番号が送信のときと同じなら）。返事を待つ間に足した文字・書き換えた文は、そのまま残す。欄が作り直されていても同じ。
-        draft.clearIfUnchanged(revision);
+        if (draft.isComposing()) draft.recordAccepted(value, revision); else draft.clearIfUnchanged(revision); // 変換中は未確定の文字を壊さないため、変換の終わりで消す。
         error.hidden = true;
         render();
         if (switching && typeof textarea.focus === 'function') textarea.focus();

@@ -54,7 +54,7 @@
     const aside = el('nav', 'resident-room-threads'); aside.setAttribute('aria-label', 'スレッド一覧');
     const newButton = button(NEW, () => select(null));
     const list = el('div', 'resident-room-thread-list');
-    const listNote = el('div', 'resident-room-list-note');
+    const listNote = el('div', 'resident-room-list-note', '読み込んでいます…'); listNote.setAttribute('role', 'status');
     aside.append(newButton, list, listNote);
     const detail = el('div', 'resident-room-detail');
     const detailHeader = el('header', 'resident-room-header');
@@ -211,6 +211,7 @@
       if (aside.hidden) section.classList.add('show-detail');
       if (!next.ok) {
         compose.hidden = true; stop.hidden = true; band.hidden = true; showFailure('');
+        if (!aside.hidden) listNote.replaceChildren(el('p', 'resident-room-error', next.message || '読み込めませんでした。'), button('再読み込み', requestRefresh));
         messages.replaceChildren(el('p', '', next.reason === 'room-owned-elsewhere' ? OWNED : next.message || '読み込めませんでした。'), button('もう一度確認する', requestRefresh));
         messageNodes.clear(); currentId = null; return;
       }
@@ -240,7 +241,7 @@
     }
     const requestRefresh = createRefreshQueue(refresh);
     function select(id) {
-      generation++; focusPending = true; selected = id; current = null; closeOptions(); section.classList.add('show-detail');
+      generation++; focusPending = true; selected = id; current = null; showFailure(''); closeOptions(); section.classList.add('show-detail');
       messages.replaceChildren(el('p', '', '読み込んでいます…')); messageNodes.clear(); currentId = null;
       compose.hidden = true; stop.hidden = true; band.hidden = true;
       requestRefresh();

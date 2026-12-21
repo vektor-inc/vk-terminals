@@ -295,9 +295,11 @@
       if (composing || escaped || input.readOnly) return;
       query = M.mentionQuery(input.value, input.selectionStart);
       const wasOpen = !suggestionList.hidden;
+      const activeId = options[optionIndex]?.id;
       options = query ? M.candidates(agents, query.query) : [];
       if (!options.length) { closeOptions(); if (wasOpen) announce('候補はありません'); return; }
-      optionIndex = M.nextCandidate(options, -1, 1);
+      optionIndex = options.findIndex(agent => agent.id === activeId && !agent.stopped);
+      if (optionIndex < 0) optionIndex = M.nextCandidate(options, -1, 1);
       suggestionList.replaceChildren(...options.map((agent, index) => {
         const node = el('div', '', agent.name + (agent.stopped ? '（停止中）' : '')); node.id = `resident-room-option-${index}`;
         node.setAttribute('role', 'option'); node.setAttribute('aria-disabled', agent.stopped ? 'true' : 'false');

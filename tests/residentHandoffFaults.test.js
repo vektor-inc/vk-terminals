@@ -818,11 +818,13 @@ async function expectNone(kind) {
   assert.equal(found.length, 0, `${found.length} 件の違反（先頭 ${process.env.FAULT_ALL ? 'すべて' : 12}）:\n${found.slice(0, process.env.FAULT_ALL ? 100000 : 12).join('\n')}`);
 }
 
-test('外部呼び出しの通し番号 × 失敗・終了: 流れの数・件数・実行時間（偽の時計。単独で約 20 秒、全テストの並列実行でも 60 秒以内）', { timeout: 120_000 }, async () => {
+// 実行時間の上限は、待ちが止まったり件数が膨らんだりしたことに気づくためのもの。速さを測るものではないので、
+// 負荷の高い PC での並列実行（単独で約 40 秒、並列で約 85 秒）でも届かない値にする。
+test('外部呼び出しの通し番号 × 失敗・終了: 流れの数・件数・実行時間（偽の時計。全テストの並列実行でも 180 秒以内）', { timeout: 240_000 }, async () => {
   await runAll();
   console.log(`# 通し番号の組み合わせテスト: 流れ ${results.flows}、${results.cases} 件（二重の失敗 ${results.doubles} 件）、${Math.round(results.ms)} ms`);
   assert.ok(process.env.FAULT_FILTER || process.env.FAULT_FLOWS || results.cases >= 1000, `件数 ${results.cases}`);
-  assert.ok(results.ms < 60_000 || process.env.FAULT_FILTER || process.env.FAULT_FLOWS, `${results.ms} ms`);
+  assert.ok(results.ms < 180_000 || process.env.FAULT_FILTER || process.env.FAULT_FLOWS, `${results.ms} ms`);
 });
 test('再起動: 失敗を当てていない再起動で、新しい会話の返答が無ければ、数周期のうちに元の会話へ戻り、入力の固定が外れる（120 秒の期限を待たない。CLI とペインが残る場合も、残らない場合も）', async () => {
   ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-faults-'));

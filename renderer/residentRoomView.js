@@ -40,6 +40,7 @@
     const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
     const time = at => new Date(at).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
     let result = null, threads = [], agents = [], supported = false, visible = false, selected = undefined;
+    let focusPending = false;
     let generation = 0, timer = null, read = null, lastUnread = 0, sidebarBody = null, sidebarSummary = null;
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
     const drafts = new Map(), sending = new Set(), failures = new Map(), messageNodes = new Map();
@@ -222,10 +223,11 @@
         renderComposer();
       }
       renderList();
+      if (focusPending) { focusPending = false; (compose.hidden ? heading : input).focus(); }
     }
     const requestRefresh = createRefreshQueue(refresh);
     function select(id) {
-      generation++; selected = id; current = null; closeOptions(); section.classList.add('show-detail');
+      generation++; focusPending = true; selected = id; current = null; closeOptions(); section.classList.add('show-detail');
       messages.replaceChildren(el('p', '', '読み込んでいます…')); messageNodes.clear(); currentId = null;
       compose.hidden = true; stop.hidden = true; band.hidden = true;
       requestRefresh();
@@ -320,7 +322,7 @@
       },
       setVisible(value) {
         if (visible === value) return;
-        visible = value; generation++; syncSidebar(); closeOptions();
+        visible = value; focusPending = value; generation++; syncSidebar(); closeOptions();
         if (timer) cancel(timer); timer = null;
         if (value) { timer = every(requestRefresh, 5000); requestRefresh(); }
       },

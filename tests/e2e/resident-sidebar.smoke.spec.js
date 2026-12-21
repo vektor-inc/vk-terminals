@@ -615,6 +615,51 @@ async function waitRecovered(win, agentId, oldTermId) {
 
 test = stepsFor('E08');
 
+// @title 常駐の終了後にブラウザを広く表示したら、復旧しても広い表示のまま
+// @check 終了から復旧までの間にブラウザを広く表示すると、復旧しても元の常駐は表示されず、広い表示も解除されない。
+test('表示中の常駐が終了し、復旧までにブラウザを広く表示したら、復旧しても広い表示のまま', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await openBrowser(win);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const old = await killShownResident(win, { hold: true });
+    await wideButton(win).click();
+    await expect.poll(() => isWide(win)).toBe(true);
+    // 操作のあとで、保留していた復旧の通知を流す（復旧の速さに左右されない）。
+    await releaseRecoveredPaneNotice(win);
+    await waitRecovered(win, 'a1', old);
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
+    expect(await isWide(win)).toBe(true);
+    expect(await shownResidentCount(win)).toBe(0);
+    await expect(win.locator('.pane')).toHaveCount(0);
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐の終了後に別カードを表示してしまったら、復旧しても元の常駐を出さない
+// @check 終了 → 別カードを表示 → しまう → 復旧の順でも、元の常駐は勝手に表示されない。
+test('表示中の常駐が終了し、別カードを表示してしまってから復旧しても、元の常駐は表示されない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha'), residentDefinition('b2', 'Beta')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 2);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
+    const old = await killShownResident(win, { hold: true });
+    await card(win, 'b2').locator('.resident-card-main').click();
+    await expect(win.locator('.pane .resident-pane-name')).toHaveText('Beta');
+    await win.getByRole('button', { name: 'Betaをしまう' }).click();
+    await expect.poll(() => shownResidentCount(win)).toBe(0);
+    // 操作のあとで、保留していた復旧の通知を流す（復旧の速さに左右されない）。
+    await releaseRecoveredPaneNotice(win);
+    await waitRecovered(win, 'a1', old);
+    await expect(card(win, 'a1').locator('.resident-card-badge')).toHaveText('待機中', { timeout: 30000 });
+    expect(await shownResidentCount(win)).toBe(0);
+  } finally { await closeApp(running); }
+});
+
 // @title 常駐の終了後に何も選ばなければ、復旧した新しいペインへ表示を引き継ぐ
 // @check 復旧で termId が変わっても、表示は新しいペインへ引き継がれる。
 test('表示中の常駐が終了し、何も選ばないまま復旧したら、新しいペインへ表示が引き継がれる', async () => {
@@ -2106,6 +2151,35 @@ for (const answer of ['キャンセル', '停止する']) {
   });
 }
 
+test = stepsFor('E23');
+
+// @title 通常ペインが0枚から、表示中の常駐が通常のペインとして残ったとき、「しまう」にいたならそのペインの入力欄へは移らない
+// @check 通常ペインをすべて格納し、サイドバーを閉じて常駐を表示し、「しまう」ボタンにフォーカスがあるまま定義の削除の通知が届くと（利用者の操作によらない）、フォーカスは通常のペインとして残ったそのペインの入力欄ではなくメニューボタンにあり、続けて打った文字はどの端末へも届かない。
+test('通常ペインが0枚の状態から常駐が通常のペインとして残ったとき、「しまう」にいたなら通常ペインの入力欄へ移らず、メニューボタンへ移る', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await win.evaluate(() => { for (const id of tree.order.slice()) stashPane(id); });
+    expect(await win.evaluate(() => tree.order.length)).toBe(0);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    const termId = await residentTermId(win);
+    await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
+    await expect.poll(() => sidebarInert(win)).toBe(true);
+    await afterLayout(win);
+    await win.locator('.pane .btn-resident-hide').focus();
+    await sendDeletionNotices(running, 'a1', termId);
+    await expect.poll(() => win.evaluate(termId => Object.values(terminals).some(t => !t.resident && String(t.termId) === String(termId)), termId), { timeout: 5000 }).toBe(true);
+    await afterLayout(win);
+    expect(await win.evaluate(() => document.activeElement?.id)).toBe('menu-btn');
+    await recordTerminalInput(win);
+    await win.keyboard.type('zq');
+    await afterLayout(win);
+    expect(await win.evaluate(() => window.__inputs)).toEqual([]);
+  } finally { await closeApp(running); }
+});
+
 // フォーカスの移動（focusin）を、どの要素へ入ったか分かる文字列で記録する。
 const watchFocusins = win => win.evaluate(() => {
   window.__focusins = [];
@@ -2293,6 +2367,29 @@ for (const sidebarIsOpen of [true, false]) {
     } finally { await closeApp(running); }
   });
 }
+
+// @title フォーカスが元から無いとき、通常ペインの追加・終了ではフォーカスを動かさない
+// @check 常駐の表示中にフォーカスをどこにも置かない状態で通常ペインを追加・終了しても、フォーカスは body のままで、どこへも移らない。
+test('フォーカスが元から無いときは、通常ペインの追加・終了でもフォーカスを動かさない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-main').click();
+    await waitShownPaneFocused(win);
+    await win.evaluate(() => document.activeElement?.blur());
+    await watchFocusins(win);
+    const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
+    await afterLayout(win);
+    expect(await win.evaluate(() => document.activeElement === document.body)).toBe(true);
+    expect(await focusinLog(win)).toEqual([]);
+    await win.evaluate(id => closePane(id, { force: true, skipConfirm: true }), added);
+    await expect.poll(() => win.evaluate(id => !terminals[id], added)).toBe(true);
+    await afterLayout(win);
+    expect(await win.evaluate(() => document.activeElement === document.body)).toBe(true);
+    expect(await focusinLog(win)).toEqual([]);
+  } finally { await closeApp(running); }
+});
 
 test = stepsFor('E26');
 
@@ -2927,6 +3024,7 @@ withApp('E33', () => launch([residentDefinition('a1', 'Alpha')], { isolatedProfi
   // @check 常駐を表示してサイドバーのボタンにフォーカスがある状態で Escape を押し続けると、サイドバーは閉じ、常駐を含むどの端末へも ESC が1つも送られない。
   await playwright.step('サイドバーのボタンで Escape を押し続けてサイドバーを閉じても、ESC が端末へ届かない', async () => {
     await win.locator(`.stash-item[data-id="${added}"] .btn-stash-restore`).focus();
+    await win.evaluate(() => { window.__inputs = []; });
     await holdKey(win, 'Escape');
     expect(await win.evaluate(() => sidebarOpen)).toBe(false);
     expect(await allInputs(win)).toBe('');

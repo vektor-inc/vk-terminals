@@ -338,8 +338,7 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     await failStop(second);
     await apply(second, { status: 'error', stopped: true, termId: 't9', deleted: true }); // 定義の削除の通知
     await apply(second, { status: 'stopped', stopped: true, termId: null });
-    await win.fake.mount.announce('MARK-C');
-    await expect.poll(() => win.fake.sentences().includes('MARK-C')).toBe(true);
+    await flushAnnounce(second, 'MARK-C');
     expect(await stoppedCount(second)).toBe(0);
   });
 

@@ -103,7 +103,7 @@ test('19 停止失敗後もペイン番号が消えるまで表示と入力先�
 for (const [n, source, target] of [
   [20, '#card', '#card'], [21, null, 'body'], [106, 'textarea', 'textarea'],
   [108, '.btn-close', '.btn-close'], [114, '.btn-split', '.btn-split'],
-  [115, '.btn-resident-hide', '.btn-resident-hide'], [118, null, 'body'],
+  [115, '.btn-resident-hide', '.btn-resident-hide'],
 ]) {
   test(n + ' 再描画で入力先を奪わない ' + target, t => {
     const ui = screen(t);
@@ -121,6 +121,21 @@ for (const [n, source, target] of [
     assert.deepEqual(log, source && n !== 20 ? [ui.el(target)] : []);
   });
 }
+
+test('118 入力先がないままペインが増減しても再描画でフォーカスを補わない', t => {
+  const ui = screen(t);
+  const added = ui.el('[data-id="grid"]').cloneNode(true);
+  added.dataset.id = 'added';
+  const log = [];
+  ui.document.addEventListener('focusin', event => log.push(event.target));
+  for (const change of [() => ui.el('#root').append(added), () => added.remove()]) {
+    const saved = ui.captureRenderFocus();
+    change();
+    ui.restoreFocusAfterRender(saved);
+    assert.equal(ui.document.activeElement, ui.document.body);
+    assert.deepEqual(log, []);
+  }
+});
 
 for (const [id, shown, open, collapsed, user, destination] of [
   [104, false, false, false, true, 'textarea'],

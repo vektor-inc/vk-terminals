@@ -333,6 +333,7 @@
         sidebarBody = body; sidebarSummary = summary; supported = availability.supported === true;
         agents = definitions.map(a => ({ ...a, stopped: states.get(a.id)?.status === 'stopped' || states.get(a.id)?.stopped === true }));
         syncSidebar();
+        if (!suggestionList.hidden) updateOptions();
       },
       setVisible(value) {
         if (visible === value) return;

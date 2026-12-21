@@ -117,3 +117,18 @@ test('停止中候補はaria-disabledを持ち、上下キーとTabで選ばれ�
   assert.equal(input.value, '@稼働役 ');
   f.view.setVisible(false);
 });
+
+
+test('候補を開いたまま相手が停止しても候補の選択可否を更新する', async () => {
+  const f = fixture();
+  const snapshot = { body: f.doc.createElement('div'), summary: f.doc.createElement('span'), availability: { supported: true }, definitions: [{ id: 'a', name: '担当' }], states: new Map() };
+  f.view.syncSidebar(snapshot); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', { ok: true, threads: [] });
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '@'; input.selectionStart = 1; await input.fire('input');
+  assert.equal(input.attrs['aria-activedescendant'], 'resident-room-option-0');
+  f.view.syncSidebar({ ...snapshot, states: new Map([['a', { status: 'stopped' }]]) });
+  assert.equal(input.attrs['aria-activedescendant'], undefined);
+  const list = f.nodes.find(n => n.attrs.role === 'listbox');
+  assert.equal(list.children[0].attrs['aria-disabled'], 'true');
+  f.view.setVisible(false);
+});

@@ -801,8 +801,6 @@
       if (hasNotes) {
         select.id = `widget-select-${encodeURIComponent(item.id)}-${control.field}`;
         labelEl.setAttribute('for', select.id);
-        labelEl.id = `${select.id}-label`;
-        select.setAttribute('aria-labelledby', labelEl.id);
       }
       select.dataset.taskId = item.id;
       select.dataset.field = control.field;

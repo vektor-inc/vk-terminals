@@ -2316,6 +2316,31 @@ test('note: 選択・巻き戻し・再描画と親子説明、HTML の文字表
   assert.ok(select.getAttribute('aria-describedby').includes('task-relationship-'));
 });
 
+for (const ariaLabel of ['「タスク T」の run-ci を選択', undefined]) {
+  test(`note: ariaLabel ${ariaLabel ? 'あり' : 'なし'}で項目名とラベルの関連付けを保つ`, () => {
+    // 注意文のある項目を、読み上げ名の指定有無それぞれで開く。
+    const widget = editableWidgetWithControls();
+    const control = widget.groups[0].items[0].controls[0];
+    control.ariaLabel = ariaLabel;
+    control.options[0].note = '注意';
+    const { groupsEl, view } = makeView();
+    const find = (cls) => groupsEl.querySelectorAll((el) => el.classList.contains(cls))[0];
+    view.render(widget);
+    find('task-item-edit').dispatch('click');
+    view.render(widget);
+
+    // aria-labelledby が指定された読み上げ名を打ち消さないことを確かめる。
+    const select = find('widget-control-select');
+    const label = find('widget-control-label');
+    assert.equal(select.getAttribute('aria-label'), ariaLabel || null);
+    assert.equal(select.getAttribute('aria-labelledby'), null);
+    assert.equal(label.tagName, 'LABEL');
+    assert.ok(select.id);
+    assert.equal(label.getAttribute('for'), select.id);
+    assert.equal(label.textContent, control.label);
+  });
+}
+
 test('note なし: label と span/select の既存構造に説明を足さない', () => {
   const { groupsEl, view } = makeView();
   const widget = editableWidgetWithControls();

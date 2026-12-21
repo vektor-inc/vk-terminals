@@ -5252,7 +5252,8 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .pane-watch-full { overflow: hidden; text-overflow: ellipsis; }
 
 .pane-watch-card {
-  margin: 0 8px;
+  /* 見守り先の情報が操作ボタン側に寄って見えないようにする。 */
+  margin: 0 8px 8px;
   width: fit-content;
   max-width: calc(100% - 16px);
   overflow: hidden;
@@ -5268,7 +5269,7 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 }
 
 /* 番号80 + 状態59 + 操作173 + 余白40 + 見守り160 + 間隔8 ≒ 520px。
- * 完全表示は余裕を含め540px超、短縮52pxでも約412px必要なので420px以下で番号を隠す。 */
+ * 完全表示は余裕を含め540px超、短縮52pxでも約412px必要なので、見守り札があるときだけ420px以下で番号を隠す。 */
 @container pane-header (max-width: 540px) {
   .pane-watch-full {
     display: none;
@@ -5279,5 +5280,5 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 }
 
 @container pane-header (max-width: 420px) {
-  .pane-id-badge { display: none; }
+  .pane-header:has(.pane-watch-badge:where(:not([hidden]))) .pane-id-badge { display: none; }
 }

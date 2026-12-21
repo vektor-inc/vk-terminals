@@ -4863,3 +4863,70 @@ for (const width of [1400, 600]) {
     } finally { await closeApp(running); }
   });
 }
+
+// @title 見守り札の有無でペイン番号の表示幅を切り替える
+// @check 386〜420px は見守り中だけ番号を隠し、385px 以下は常に隠す。
+test('見守り札のあるヘッダーだけ420px以下でペイン番号を隠す', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    const header = win.locator('.pane-header').first();
+    const badge = header.locator('.pane-id-badge');
+    // ヘッダーのコンテナ幅を固定し、実際の生成処理で hidden を切り替える。
+    for (const width of [386, 400, 420, 421, 385]) {
+      await header.evaluate((el, width) => {
+        el.style.boxSizing = 'content-box';
+        el.style.width = `${width}px`;
+      }, width);
+      await expect(header).toHaveCSS('width', `${width}px`);
+      for (const watching of [false, true, false]) {
+        await win.evaluate(watching => {
+          const termId = terminals[tree.order[0]].termId;
+          handleResidentAgentState({ id: 'watch-layout', name: 'Watcher', next: { watchingPanes: watching ? [String(termId)] : [] } });
+        }, watching);
+        if (watching) await expect(header.locator('.pane-watch-badge')).toBeVisible();
+        else await expect(header.locator('.pane-watch-badge')).toBeHidden();
+        if (width <= 385 || (watching && width <= 420)) await expect(badge).toBeHidden();
+        else await expect(badge).toBeVisible();
+      }
+    }
+  } finally { await closeApp(running); }
+});
+
+// @title 常駐カードの見守り行と操作ボタンの余白
+// @check 見守り行とボタンの間を役割と行の間より広くし、見守り解除で元の高さへ戻す。
+test('見守り行の下側は上側より広く、hiddenでは余白が残らない', async () => {
+  const running = await launch([]);
+  const { win } = running;
+  try {
+    await mountFakeSidebar(win, {
+      state: { id: 'f1', status: 'running', termId: 't9', watchingPanes: [] },
+      pane: { displayStatus: 'idle' }, agents: [{ id: 'f1', name: 'Watcher', role: '実装担当' }],
+    });
+    const target = win.locator('#fake-sidebar-root .resident-card');
+    const measure = () => target.evaluate(el => {
+      const role = el.querySelector('.resident-card-sub');
+      const row = el.querySelector('.pane-watch-card').getBoundingClientRect();
+      const button = el.querySelector('.resident-card-edit').getBoundingClientRect();
+      const style = getComputedStyle(role);
+      const leading = (parseFloat(style.lineHeight) - parseFloat(style.fontSize)) / 2;
+      return { height: el.getBoundingClientRect().height, buttonTop: button.top,
+        above: row.top - role.getBoundingClientRect().bottom,
+        visibleAbove: row.top - role.getBoundingClientRect().bottom + leading,
+        below: button.top - row.bottom };
+    });
+    const before = await measure();
+    // サイドバーの状態通知から、行の表示・非表示を描画させる。
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', watchingPanes: ['1'] }));
+    await expect(target.locator('.pane-watch-card')).toBeVisible();
+    const watched = await measure();
+    console.log('watch card spacing (px)', watched);
+    expect.soft(watched.below).toBeGreaterThan(watched.above);
+    expect.soft(watched.below).toBeGreaterThan(watched.visibleAbove);
+    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', watchingPanes: [] }));
+    await expect(target.locator('.pane-watch-card')).toBeHidden();
+    const after = await measure();
+    expect(after.height).toBe(before.height);
+    expect(after.buttonTop).toBe(before.buttonTop);
+  } finally { await closeApp(running); }
+});

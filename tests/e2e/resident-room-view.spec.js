@@ -89,8 +89,24 @@ async function mountRoom(page, width = 1100) {
   await page.evaluate(() => {
     const threads = Array.from({ length: 30 }, (_, i) => ({ id: `t${i}`, title: `相談 ${i}`, messageCount: 20, updatedAt: 1 }));
     const body = id => ({ id, title: id, messages: Array.from({ length: 20 }, (_, i) => ({ seq: i + 1, at: 1, author: { kind: 'resident', name: '相談役' }, text: `発言 ${i}\n`.repeat(4), mentions: [] })), deliveries: [] });
-    const ipc = { on() {}, async invoke(name, id) { return name === 'resident-room:list' ? { ok: true, threads, corrupt: [], unavailable: [] } : { ok: true, thread: body(id) }; } };
+    const bodies = new Map(threads.map(t => [t.id, body(t.id)]));
+    // 投稿と新着を同じ履歴へ加え、実際の高さで送信後の表示位置を確かめる。
+    function appendMessage(id, text, author) {
+      const messages = bodies.get(id).messages, seq = messages.length + 1;
+      messages.push({ seq, at: 1, author, text, mentions: [] });
+      threads.find(t => t.id === id).messageCount = seq;
+      return seq;
+    }
+    const ipc = { on() {}, async invoke(name, value) {
+      if (name === 'resident-room:list') return { ok: true, threads, corrupt: [], unavailable: [] };
+      if (name === 'resident-room:post') return { ok: true, thread: value.threadId, seq: appendMessage(value.threadId, value.text, { kind: 'human' }) };
+      return { ok: true, thread: structuredClone(bodies.get(value)) };
+    } };
     window.roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => JSON.stringify({}), setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
+    window.addRoomMessage = async text => {
+      appendMessage('t0', text, { kind: 'resident', name: '相談役' });
+      await roomView.refresh();
+    };
     document.getElementById('room-host').append(roomView.element);
     const sidebar = document.createElement('div'); document.body.append(sidebar);
     roomView.syncSidebar({ body: sidebar, summary: document.createElement('span'), definitions: Array.from({ length: 12 }, (_, i) => ({ id: `a${i}`, name: `担当${i}` })), availability: { supported: true }, states: new Map() });
@@ -98,6 +114,47 @@ async function mountRoom(page, width = 1100) {
   });
   await expect(page.locator('.resident-room article')).toHaveCount(20);
 }
+
+// @title 途中を読んでいるときに送った返事を確認できる
+// @step 上へ戻って返事し、未読がある場合は新着ボタンまたはスクロールで末尾へ進む。その後の新着を受ける。
+// @check 未読なしなら返事が見え、未読ありなら位置・区切り・件数を保って送信を示す。読了後は通常の新着表示に戻る。
+for (const unread of [0, 1, 3]) test(`A11: 未読${unread}件で返事した後の表示と読了`, async ({ page }) => {
+  await mountRoom(page);
+  const messages = page.locator('.resident-room-messages');
+  const selected = page.locator('[data-thread-id="t0"]');
+  const row = page.locator('#resident-room-open');
+  const badgeBefore = await row.getAttribute('aria-label');
+  await messages.evaluate(node => { node.scrollTop = 120; node.dispatchEvent(new Event('scroll')); });
+  for (let i = 0; i < unread; i++) await page.evaluate(() => addRoomMessage('他者からの新着'));
+  const badgeWithUnread = await row.getAttribute('aria-label');
+  const dividerSeq = () => messages.locator('.resident-room-divider').filter({ hasText: 'ここから新着' }).evaluateAll(nodes => nodes.map(n => n.nextElementSibling.dataset.seq));
+  await page.locator('.resident-room textarea').fill('送った返事');
+  await page.getByRole('button', { name: '送信', exact: true }).click();
+  await expect(messages.locator('article')).toHaveCount(21 + unread);
+  if (!unread) {
+    await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
+    await expect(messages.locator('article').last()).toBeInViewport();
+    expect(await dividerSeq()).toEqual([]);
+    await expect(row).toHaveAttribute('aria-label', badgeBefore);
+  } else {
+    const jump = page.getByRole('button', { name: `送った返事と新しい発言 ${unread} 件 ↓`, exact: true });
+    await expect(jump).toBeVisible();
+    await expect.poll(() => messages.evaluate(node => node.scrollTop)).toBe(120);
+    expect(await dividerSeq()).toEqual(['21']);
+    await expect(row).toHaveAttribute('aria-label', badgeWithUnread);
+    await expect(selected.locator('.resident-room-unread')).toHaveText(`新着 ${unread}`);
+    if (unread === 1) await jump.click();
+    else await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
+    await expect(jump).toBeHidden();
+    await expect(row).toHaveAttribute('aria-label', badgeBefore);
+    await expect(selected.locator('.resident-room-unread')).toBeEmpty();
+    // 既読後の新着には過去の送信表示を残さず、区切りも移す。
+    await messages.evaluate(node => { node.scrollTop = 120; node.dispatchEvent(new Event('scroll')); });
+    await page.evaluate(() => addRoomMessage('読了後の新着'));
+    await expect(page.getByRole('button', { name: '新しい発言 1 件 ↓', exact: true })).toBeVisible();
+    expect(await dividerSeq()).toEqual([String(22 + unread)]);
+  }
+});
 
 // @title 相談ルームの一覧と本文のスクロールを復元する
 // @step 一覧と本文を途中へ動かし、しまってDOMを外してから開き直す。

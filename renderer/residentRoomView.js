@@ -125,6 +125,7 @@
     function bottom() { messages.scrollTop = messages.scrollHeight; jump.hidden = true; scrollPosition = messages.scrollTop; followBottom = true; }
     function markRead() {
       if (!visible || !current || !atBottom() || section.closest?.('[inert]') || (messages.getClientRects && !messages.getClientRects().length)) return;
+      jump.hidden = true;
       read[current.id] = current.messages.length; firstUnreadBeforePost.delete(current.id); persist(); syncSidebar(); renderList();
     }
     messages.addEventListener('scroll', () => { rememberPosition(); markRead(); });
@@ -242,7 +243,7 @@
       }
       current = thread;
       if (near) { bottom(); markRead(); } else {
-        const count = thread.messages.length - (read?.[thread.id] || 0); jump.hidden = !count; setText(jump, `新しい発言 ${count} 件 ↓`);
+        const count = thread.messages.length - (read?.[thread.id] || 0); jump.hidden = !count; setText(jump, `${firstUnreadBeforePost.has(thread.id) ? '送った返事と' : ''}新しい発言 ${count} 件 ↓`);
       }
       if (!opening && thread.messages.length > oldCount) {
         const fresh = thread.messages.slice(oldCount).filter(m => m.author.kind !== 'human');
@@ -324,7 +325,11 @@
         if (response.seq > firstUnread && !firstUnreadBeforePost.has(response.thread)) firstUnreadBeforePost.set(response.thread, firstUnread);
         read[response.thread] = Math.min(response.seq, (read[response.thread] || 0) + 1); persist(); announce('送信しました');
         // 同じ本文を初回表示扱いにすると、残っている未読まで末尾へ送って既読にしてしまう。
-        if (visible && generation === token && selected === id) selected = response.thread;
+        if (visible && generation === token && selected === id) {
+          selected = response.thread;
+          // 未読が残っていなければ、送った返事が見える末尾へ移す。
+          if (!firstUnreadBeforePost.has(response.thread)) followBottom = true;
+        }
       } else failures.set(id, response.message || '投稿できませんでした。');
       if (visible && generation === token) renderComposer();
       requestRefresh();

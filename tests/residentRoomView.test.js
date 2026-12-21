@@ -297,6 +297,100 @@ async function answerRoom(f) {
   await answer(f, 'resident-room:list', f.data);
   await answer(f, 'resident-room:read', { ok: true, thread: structuredClone(f.body) });
 }
+test('A11: 上へ戻っていても未読が無ければ送った返事を末尾で見せる', async () => {
+  const f = await unreadReplyFixture(30);
+  const messages = byClass(f, 'resident-room-messages');
+  await finishReply(f, startReply(f)); await answerRoom(f);
+  assert.equal(messages.scrollTop, messages.scrollHeight);
+  assert.equal(messages.children.at(-1).dataset.seq, 31);
+  assertUnreadBoundary(messages, null);
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム');
+  f.view.setVisible(false);
+});
+for (const count of [31, 33]) for (const action of ['ボタン', 'スクロール']) test(`A11: 未読${count - 30}件は返事後も位置と件数を保ち、${action}で読了すると送信表示を解除する`, async () => {
+  const f = await unreadReplyFixture(count);
+  const messages = byClass(f, 'resident-room-messages');
+  const jump = f.nodes.find(n => n.tag === 'button' && n.textContent === `新しい発言 ${count - 30} 件 ↓`);
+  await finishReply(f, startReply(f)); await answerRoom(f);
+  assert.equal(messages.scrollTop, 100);
+  assertUnreadBoundary(messages, 31);
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], `相談ルーム、新着 ${count - 30} 件`);
+  assert.equal(f.nodes.find(n => n.dataset.threadId === 'a').children[2].textContent, `新着 ${count - 30}`);
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.textContent, `送った返事と新しい発言 ${count - 30} 件 ↓`);
+  // ボタンと手動スクロールのどちらでも、その場で既読にする。
+  if (action === 'ボタン') await jump.fire('click');
+  else { messages.scrollTop = 900; await messages.fire('scroll'); }
+  assert.equal(jump.hidden, true);
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム');
+  assert.equal(f.nodes.find(n => n.dataset.threadId === 'a').children[2].textContent, '');
+  // 読了後の新着に、過去の送信表示と区切りを持ち越さない。
+  messages.scrollTop = 100; await messages.fire('scroll');
+  f.body.messages.push({ ...f.body.messages[0], seq: count + 2 }); f.data.threads[0].messageCount = count + 2;
+  await refreshThread(f, f.data, structuredClone(f.body));
+  assertUnreadBoundary(messages, count + 2);
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.textContent, '新しい発言 1 件 ↓');
+  f.view.setVisible(false);
+});
+test('A11: 末尾で送った返事は末尾に表示し、区切りや新着ボタンを増やさない', async () => {
+  const f = await unreadReplyFixture(30);
+  const messages = byClass(f, 'resident-room-messages');
+  messages.scrollTop = 900; await messages.fire('scroll');
+  await finishReply(f, startReply(f)); await answerRoom(f);
+  assert.equal(messages.scrollTop, messages.scrollHeight);
+  assertUnreadBoundary(messages, null);
+  assert.equal(f.nodes.some(n => n.tag === 'button' && !n.hidden && n.textContent.includes('件 ↓')), false);
+  f.view.setVisible(false);
+});
+test('A11: 新しいスレッドの投稿は案内文を外して自分の発言を表示する', async () => {
+  const f = fixture(JSON.stringify({}));
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
+  f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', { ok: true, threads: [] });
+  const posting = startReply(f);
+  assert.deepEqual(f.pending[0].value, { text: '返事' });
+  await answer(f, 'resident-room:post', { ok: true, thread: 'a', seq: 1 }); await posting;
+  const body = roomBody(1); body.messages[0].author = { kind: 'human' };
+  await answer(f, 'resident-room:list', roomListing(1));
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+  assert.equal(messages.children.filter(n => n.tag === 'article').length, 1);
+  assert.equal(messages.children.some(n => n.textContent.includes('まだ相談はありません')), false);
+  assert.equal(messages.scrollTop, messages.scrollHeight);
+  assertUnreadBoundary(messages, null);
+  f.view.setVisible(false);
+});
+for (const count of [30, 31]) test(`A11: 未読${count - 30}件で送信に失敗しても位置と入力と新着表示を変えない`, async () => {
+  const f = await unreadReplyFixture(count);
+  const messages = byClass(f, 'resident-room-messages');
+  const posting = startReply(f);
+  await answer(f, 'resident-room:post', { ok: false, message: '送信失敗' }); await posting; await answerRoom(f);
+  assert.equal(messages.scrollTop, 100);
+  assert.equal(f.nodes.find(n => n.tag === 'textarea').value, '返事');
+  assert.equal(byClass(f, 'resident-room-error').textContent, '送信失敗');
+  assertUnreadBoundary(messages, count === 31 ? 31 : null);
+  assert.equal(f.nodes.some(n => n.tag === 'button' && !n.hidden && n.textContent.startsWith('送った返事と')), false);
+  if (count === 31) assert.equal(f.nodes.find(n => n.tag === 'button' && n.textContent === '新しい発言 1 件 ↓').hidden, false);
+  f.view.setVisible(false);
+});
+for (const count of [30, 31]) test(`A11: 未読${count - 30}件の送信応答前に別スレッドへ移ったら移動先の表示位置を動かさない`, async () => {
+  const f = await unreadReplyFixture(count);
+  const messages = byClass(f, 'resident-room-messages');
+  const posting = startReply(f), post = f.pending.shift();
+  await f.nodes.find(n => n.dataset.threadId === 'b').fire('click'); await pause();
+  await answer(f, 'resident-room:list', f.data);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  messages.scrollTop = 120; await messages.fire('scroll');
+  post.resolve({ ok: true, thread: 'a', seq: count + 1 }); await posting; await pause();
+  await answer(f, 'resident-room:list', f.data);
+  assert.equal(f.pending[0].value, 'b');
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  assert.equal(messages.scrollTop, 120);
+  assertUnreadBoundary(messages, null);
+  assert.equal(f.nodes.some(n => n.tag === 'button' && !n.hidden && n.textContent.startsWith('送った返事と')), false);
+  f.view.setVisible(false);
+});
 for (const count of [31, 33]) test(`A10: 未読${count - 30}件を残して返事しても31番目の前に区切る`, async () => {
   const f = await unreadReplyFixture(count);
   await finishReply(f, startReply(f)); await answerRoom(f);

@@ -1,5 +1,7 @@
 # Changelog
 
+## 1.118.0
+
 - [ 機能追加 ] タスク編集で run-ci の設定と選択中の注意文の表示に対応（[#754](https://github.com/vektor-inc/vk-terminals/issues/754)）
 
 - [ 機能追加 ] サイドバーのカードを上下の矢印で並べ替え、次回起動時も順序を保持する機能を追加（[#750](https://github.com/vektor-inc/vk-terminals/issues/750)）

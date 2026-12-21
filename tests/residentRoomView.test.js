@@ -623,6 +623,51 @@ test('C1-3: 未読が無い場合は末尾を開く', async () => {
   assert.equal(messages.scrollTop, messages.scrollHeight - messages.clientHeight);
   f.view.setVisible(false);
 });
+test('C1-残: 短い未読を操作なしで既読にした後の新着にも末尾追従する', async () => {
+  for (const route of ['initial', 'select', 'reopen']) {
+    const f = openingFixture(29);
+    await openThread(f, f.data, f.body);
+    if (route === 'select') {
+      await f.nodes.find(n => n.dataset.threadId === 'a').fire('click'); await pause();
+      await answer(f, 'resident-room:list', roomListing(31)); await answer(f, 'resident-room:read', { ok: true, thread: roomBody(31) });
+    } else if (route === 'reopen') {
+      f.view.setVisible(false);
+      await openThread(f, roomListing(31), roomBody(31));
+    }
+    const messages = byClass(f, 'resident-room-messages');
+    assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム');
+    // scroll イベントを挟まず、枠に収まらない長さの新着を続けて届ける。
+    messages.scrollHeight = 4200;
+    await refreshThread(f, roomListing(40), roomBody(40));
+    assert.equal(messages.scrollTop, messages.scrollHeight - messages.clientHeight, route);
+    assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム');
+    f.view.setVisible(false);
+  }
+});
+test('C1-残: 長い未読を開いた後の新着では位置と未読を保つ', async () => {
+  const f = openingFixture(); await openThread(f, f.data, f.body);
+  const messages = byClass(f, 'resident-room-messages'), position = messages.scrollTop;
+  messages.scrollHeight = 4200;
+  await refreshThread(f, roomListing(40), roomBody(40));
+  assert.equal(messages.scrollTop, position);
+  assertOpeningUnread(f, 35);
+  f.view.setVisible(false);
+});
+test('C1-残: 本文が非表示で高さ0の位置合わせでは追従を有効にしない', async () => {
+  const f = openingFixture(29), messages = byClass(f, 'resident-room-messages');
+  messages.getClientRects = () => [];
+  Object.assign(messages, { scrollHeight: 0, clientHeight: 0 });
+  await openThread(f, f.data, f.body);
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム、新着 1 件');
+  // 幅を広げて本文を再表示しても、未読の途中から末尾へ飛ばさない。
+  messages.getClientRects = () => [{}];
+  Object.assign(messages, { scrollHeight: 4200, clientHeight: 300 });
+  f.view.restorePosition();
+  await refreshThread(f, roomListing(40), roomBody(40));
+  assert.equal(messages.scrollTop, 0);
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム、新着 11 件');
+  f.view.setVisible(false);
+});
 test('C1-4: 末尾から開き直した場合だけ閉じた間の未読へ合わせる', async () => {
   for (const mid of [false, true]) {
     const f = openingFixture(30); await openThread(f, f.data, f.body);

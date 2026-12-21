@@ -220,8 +220,8 @@ test('A8: キーで選んだ候補を候補枠の中へスクロールする', a
 });
 
 // @title 未読の区切りから読み始め、末尾を見て既読にする
-// @step 多い未読を開き、末尾ボタンで読む。閉じた間の短い新着を開き直す。
-// @check 区切りが本文枠上部にあり新着が残る。末尾で既読になり、短い新着は操作なしで既読になる。
+// @step 多い未読を開き、末尾ボタンで読む。閉じた間の短い新着を開き直し、続けて発言を追加する。
+// @check 区切りが本文枠上部にあり新着が残る。短い新着は操作なしで既読になり、続く発言にも末尾追従して既読になる。
 test('C1: 多い未読は区切りから開き、短い未読は表示だけで既読になる', async ({ page }) => {
   await mountRoom(page);
   const messages = page.locator('.resident-room-messages');
@@ -247,4 +247,10 @@ test('C1: 多い未読は区切りから開き、短い未読は表示だけで�
   await expect(messages.locator('article')).toHaveCount(21);
   await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
   await expect(messages.locator('article').last()).toBeInViewport();
+  await page.evaluate(() => addRoomMessage('短い未読を読んだ後の新着\n'.repeat(40)));
+  await expect(messages.locator('article')).toHaveCount(22);
+  await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeLessThanOrEqual(48);
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
+  await expect(page.locator('[data-thread-id="t0"] .resident-room-unread')).toBeEmpty();
+  await expect(jump).toBeHidden();
 });

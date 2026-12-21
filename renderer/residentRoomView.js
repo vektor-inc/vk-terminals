@@ -128,7 +128,7 @@
       jump.hidden = true;
       read[current.id] = current.messages.length; firstUnreadBeforePost.delete(current.id); persist(); syncSidebar(); renderList();
     }
-    // 位置合わせ自身の scroll では追従を再開せず、高さ変更による既読化も防ぐ。
+    // 位置合わせ自身の scroll は無視し、高さ変更による既読化も防ぐ。
     messages.addEventListener('scroll', () => { if (!reopenPending && messages.scrollTop !== scrollPosition) { rememberPosition(); markRead(); } });
     aside.addEventListener('scroll', rememberPosition);
     function renderList() {
@@ -287,7 +287,9 @@
           // 入力欄・帯・新着ボタンを反映した最終の高さで位置を決め、読む前の既読化を防ぐ。
           if (position === 'unread') {
             messages.scrollTop += unreadDivider.getBoundingClientRect().top - messages.getBoundingClientRect().top - messages.clientTop;
-            scrollPosition = messages.scrollTop; followBottom = false;
+            // 短い未読を読み終えた位置なら追従する。非表示の高さ0は末尾とみなさない。
+            scrollPosition = messages.scrollTop;
+            followBottom = messages.clientHeight > 0 && (!messages.getClientRects || messages.getClientRects().length > 0) && atBottom();
             markRead(); scrollPosition = messages.scrollTop;
           } else if (position === 'bottom') { bottom(); markRead(); }
           else { messages.scrollTop = scrollPosition; scrollPosition = messages.scrollTop; }

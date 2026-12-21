@@ -271,6 +271,90 @@ test('A9: 自分の投稿とスレッド切替で区切りを持ち越さない'
   assertUnreadBoundary(messages, 1);
   f.view.setVisible(false);
 });
+// 30件を読んで上へ戻り、他者の新着を残して返事する状況を作る。
+async function unreadReplyFixture(count = 31) {
+  const f = fixture(JSON.stringify({ a: 30, b: 1 }));
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
+  f.body = roomBody(count);
+  f.data = { ...listing, threads: [{ ...listing.threads[0], messageCount: count }, listing.threads[1]] };
+  await openThread(f, { ...f.data, threads: [{ ...f.data.threads[0], messageCount: 30 }, listing.threads[1]] }, roomBody(30));
+  messages.scrollTop = 100; await messages.fire('scroll');
+  await refreshThread(f, f.data, structuredClone(f.body));
+  return f;
+}
+function startReply(f) {
+  f.nodes.find(n => n.tag === 'textarea').value = '返事';
+  return f.nodes.find(n => n.tag === 'button' && n.textContent === '送信').fire('click');
+}
+async function finishReply(f, posting) {
+  const seq = f.body.messages.length + 1;
+  f.body.messages.push({ ...f.body.messages[0], seq, author: { kind: 'human' } });
+  f.data.threads[0].messageCount = seq;
+  await answer(f, 'resident-room:post', { ok: true, thread: 'a', seq }); await posting;
+}
+async function answerRoom(f) {
+  await answer(f, 'resident-room:list', f.data);
+  await answer(f, 'resident-room:read', { ok: true, thread: structuredClone(f.body) });
+}
+for (const count of [31, 33]) test(`A10: 未読${count - 30}件を残して返事しても31番目の前に区切る`, async () => {
+  const f = await unreadReplyFixture(count);
+  await finishReply(f, startReply(f)); await answerRoom(f);
+  assertUnreadBoundary(byClass(f, 'resident-room-messages'), 31);
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], `相談ルーム、新着 ${count - 30} 件`);
+  f.view.setVisible(false);
+});
+test('A10: 送信応答前に別スレッドへ移動しても戻ると31番目の前に区切る', async () => {
+  const f = await unreadReplyFixture();
+  const posting = startReply(f);
+  await f.nodes.find(n => n.dataset.threadId === 'b').fire('click');
+  await finishReply(f, posting);
+  await answer(f, 'resident-room:list', f.data);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  assertUnreadBoundary(byClass(f, 'resident-room-messages'), null);
+  await f.nodes.find(n => n.dataset.threadId === 'a').fire('click'); await pause(); await answerRoom(f);
+  assertUnreadBoundary(byClass(f, 'resident-room-messages'), 31);
+  f.view.setVisible(false);
+});
+test('A10: 連続投稿と開き直しで未読位置を保ち、読了後の新着は新しい位置に区切る', async () => {
+  const f = await unreadReplyFixture();
+  const messages = byClass(f, 'resident-room-messages');
+  for (let i = 0; i < 2; i++) {
+    await finishReply(f, startReply(f)); await answerRoom(f);
+    assertUnreadBoundary(messages, 31);
+    assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム、新着 1 件');
+  }
+  f.view.setVisible(false);
+  await openThread(f, f.data, structuredClone(f.body)); assertUnreadBoundary(messages, 31);
+  messages.scrollTop = 900; await messages.fire('scroll');
+  messages.scrollTop = 100; await messages.fire('scroll');
+  f.body.messages.push({ ...f.body.messages[0], seq: 34 }); f.data.threads[0].messageCount = 34;
+  await refreshThread(f, f.data, structuredClone(f.body)); assertUnreadBoundary(messages, 34);
+  f.view.setVisible(false);
+  await openThread(f, f.data, structuredClone(f.body)); assertUnreadBoundary(messages, 34);
+  f.view.setVisible(false);
+});
+test('A10: 投稿失敗で未読件数と位置を変えず、再送成功でも最初の未読を保つ', async () => {
+  const f = await unreadReplyFixture();
+  const posting = startReply(f);
+  await answer(f, 'resident-room:post', { ok: false, message: '送信失敗' }); await posting; await answerRoom(f);
+  assertUnreadBoundary(byClass(f, 'resident-room-messages'), 31);
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム、新着 1 件');
+  await finishReply(f, startReply(f)); await answerRoom(f);
+  assertUnreadBoundary(byClass(f, 'resident-room-messages'), 31);
+  f.view.setVisible(false);
+});
+test('A10: 消えたスレッドの控えは同じIDのスレッドにも残さない', async () => {
+  const f = await unreadReplyFixture();
+  await finishReply(f, startReply(f)); await answerRoom(f);
+  await refreshThread(f, { ...listing, threads: [listing.threads[1]] }, thread('b'));
+  f.handlers['resident-room:changed'](); await pause();
+  await answer(f, 'resident-room:list', f.data);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  await f.nodes.find(n => n.dataset.threadId === 'a').fire('click'); await pause(); await answerRoom(f);
+  assertUnreadBoundary(byClass(f, 'resident-room-messages'), 1);
+  f.view.setVisible(false);
+});
 test('A3: 本文が非表示なら末尾判定が真でも未読を減らさない', async () => {
   const f = fixture(JSON.stringify({ a: 0, b: 0 }));
   const messages = byClass(f, 'resident-room-messages');

@@ -46,6 +46,7 @@
     let generation = 0, timer = null, read = null, lastUnread = 0, sidebarBody = null, sidebarSummary = null;
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
     const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), messageNodes = new Map();
+    const firstUnreadBeforePost = new Map();
     try { const raw = storage?.getItem(READ_KEY); read = raw ? JSON.parse(raw) : null; } catch (_) { read = {}; } // 保存が禁止・破損でも画面を使えるようにする。
     function persist() { try { storage?.setItem(READ_KEY, JSON.stringify(read)); } catch (_) { /* 保存できない場合もメモリでは既読を保つ。 */ } }
     const section = el('section', 'resident-room'); section.setAttribute('aria-label', '相談ルーム');
@@ -124,7 +125,7 @@
     function bottom() { messages.scrollTop = messages.scrollHeight; jump.hidden = true; scrollPosition = messages.scrollTop; followBottom = true; }
     function markRead() {
       if (!visible || !current || !atBottom() || section.closest?.('[inert]') || (messages.getClientRects && !messages.getClientRects().length)) return;
-      read[current.id] = current.messages.length; persist(); syncSidebar(); renderList();
+      read[current.id] = current.messages.length; firstUnreadBeforePost.delete(current.id); persist(); syncSidebar(); renderList();
     }
     messages.addEventListener('scroll', () => { rememberPosition(); markRead(); });
     aside.addEventListener('scroll', rememberPosition);
@@ -211,9 +212,9 @@
       }
       if (currentId !== thread.id) { messages.replaceChildren(); contentKeys.delete(messages); messageNodes.clear(); currentId = thread.id; }
       if (opening || reopenPending) {
-        unreadBoundary = thread.messages.length > readCount ? readCount + 1 : null;
+        unreadBoundary = firstUnreadBeforePost.get(thread.id) ?? (thread.messages.length > readCount ? readCount + 1 : null);
       } else if (added && unreadBoundary === null && (!near || (messages.getClientRects && !messages.getClientRects().length))) {
-        unreadBoundary = readCount + 1;
+        unreadBoundary = firstUnreadBeforePost.get(thread.id) ?? (readCount + 1);
       }
       reopenPending = false;
       let record = false, previousDay = '';
@@ -254,7 +255,11 @@
       const next = await invoke('resident-room:list');
       if (token !== generation) { requestRefresh(); return; }
       result = next;
-      if (next.ok) { threads = next.threads; read = M.reconcileRead(threads, read); persist(); }
+      if (next.ok) {
+        threads = next.threads; read = M.reconcileRead(threads, read);
+        for (const id of firstUnreadBeforePost.keys()) if (!Object.hasOwn(read, id)) firstUnreadBeforePost.delete(id);
+        persist();
+      }
       syncSidebar();
       if (!visible) return;
       renderList();
@@ -314,8 +319,12 @@
         if (drafts.get(id) === text) drafts.delete(id);
         // 自分の発言だけ既読に足す。先行する他者の新着は残す。
         if (!read) read = {};
+        // 既読件数を増やしても、返事より前に残った最初の未読の位置は動かさない。
+        const firstUnread = (read[response.thread] || 0) + 1;
+        if (response.seq > firstUnread && !firstUnreadBeforePost.has(response.thread)) firstUnreadBeforePost.set(response.thread, firstUnread);
         read[response.thread] = Math.min(response.seq, (read[response.thread] || 0) + 1); persist(); announce('送信しました');
-        if (visible && generation === token && selected === id) { selected = response.thread; currentId = null; }
+        // 同じ本文を初回表示扱いにすると、残っている未読まで末尾へ送って既読にしてしまう。
+        if (visible && generation === token && selected === id) selected = response.thread;
       } else failures.set(id, response.message || '投稿できませんでした。');
       if (visible && generation === token) renderComposer();
       requestRefresh();

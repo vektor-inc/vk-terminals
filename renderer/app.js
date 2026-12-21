@@ -3288,7 +3288,7 @@ function createSidebarSectionHeader(section, options) {
   if (labelId) label.id = labelId;
   label.className = ['sidebar-section-label', labelClassName].filter(Boolean).join(' ');
   label.textContent = labelText;
-  if (labelTitle) label.title = labelTitle;
+  label.title = labelTitle || labelText;
   header.appendChild(label);
 
   const controlGroup = document.createElement('div');
@@ -3311,6 +3311,7 @@ function createSidebarSectionHeader(section, options) {
       sidebarSectionsCollapsed[sectionId] = nowCollapsed;
       writeSectionCollapsed(sectionId, nowCollapsed);
     });
+    VKSidebarReorder.addControls(section, controlGroup, toggleLabelText);
     controlGroup.appendChild(toggle);
   }
 
@@ -3327,17 +3328,10 @@ function updateSidebarSectionToggle(toggle, labelText, open) {
 function renderSidebarMenu() {
   const nav = document.getElementById('sidebar-menu');
   if (!nav) return;
-  // メニューは専用の内側コンテナ（.sidebar-menu-inner）だけを作り直す。
-  // 格納ペイン（#pane-stash）は nav の別の子として同居させ、ここでは touch しない。
-  // これにより格納ペインの xterm 要素がメニュー再描画のたびに detach されるのを防ぐ（issue #89）。
-  let inner = nav.querySelector('.sidebar-menu-inner');
-  if (!inner) {
-    inner = document.createElement('div');
-    inner.className = 'sidebar-menu-inner';
-    nav.insertBefore(inner, nav.firstChild);
-  }
-  inner.replaceChildren();
-
+  const restoreFocus = VKSidebarReorder.captureFocus();
+  nav.querySelectorAll('[data-sidebar-menu-item]').forEach(node => node.remove());
+  const inner = document.createDocumentFragment();
+  const plainIndexes = new Map();
   const sourceSectionIndexes = new Map();
   for (let sectionIndex = 0; sectionIndex < sidebarMenuSections.length; sectionIndex++) {
     const section = sidebarMenuSections[sectionIndex];
@@ -3348,6 +3342,11 @@ function renderSidebarMenu() {
 
     // title 省略は、前後のメニューへ馴染ませるプレーンリストという公開仕様。
     if (!section?.title) {
+      const source = typeof section?.source === 'string' ? section.source : `source-missing-${sectionIndex}`;
+      const index = plainIndexes.get(source) || 0;
+      plainIndexes.set(source, index + 1);
+      list.id = `sidebar-menu-plain-${encodeSidebarSectionIdPart(source)}-${index}`;
+      list.dataset.sidebarMenuItem = String(sectionIndex);
       inner.appendChild(list);
       continue;
     }
@@ -3364,6 +3363,7 @@ function renderSidebarMenu() {
     const sectionEl = document.createElement('div');
     const sectionId = `sidebar-menu-section-${encodeSidebarSectionIdPart(source)}-${sourceIndex}`;
     sectionEl.id = sectionId;
+    sectionEl.dataset.sidebarMenuItem = String(sectionIndex);
     sectionEl.className = 'sidebar-section sidebar-section-card';
     list.id = `${sectionId}-body`;
     list.classList.add('sidebar-section-body');
@@ -3380,6 +3380,9 @@ function renderSidebarMenu() {
     inner.appendChild(sectionEl);
   }
 
+  nav.appendChild(inner);
+  VKSidebarReorder.refresh();
+  restoreFocus();
   applyUsageBadge();
 }
 
@@ -3546,13 +3549,12 @@ function createSidebar() {
   nav.className = 'sidebar-menu';
   nav.setAttribute('aria-label', 'メインメニュー');
 
-  // メニュー内側（renderSidebarMenu が作り直す対象）
+  // 警告直後の境界として残す。追加メニューのカードは nav 直下で並べる。
   const inner = document.createElement('div');
   inner.className = 'sidebar-menu-inner';
   nav.appendChild(inner);
 
-  // 設定 / タスクセクション / 格納ペインセクション（renderSidebarMenu の再構築対象外・別管理）
-  // 設定は従来どおりユーザー追加メニューの後ろへ置き、その次にタスクを並べる。
+  // 警告は並べ替えから除外し、スクロール領域の先頭に置く。
   const restartNotice = document.createElement('div');
   restartNotice.id = 'sidebar-restart-required';
   restartNotice.className = 'sidebar-restart-required sidebar-section-card';
@@ -3582,6 +3584,7 @@ function createSidebar() {
 
   aside.appendChild(nav);
   aside.appendChild(createSidebarResizer());
+  VKSidebarReorder.observe(aside);
   return aside;
 }
 
@@ -3686,6 +3689,7 @@ function createSidebarSettingsCard({ id = 'sidebar-settings', labelText = '設�
   const label = document.createElement('span');
   label.className = 'sidebar-section-label';
   label.textContent = labelText;
+  label.title = labelText;
   header.appendChild(label);
   header.addEventListener('click', onClick);
 
@@ -4221,6 +4225,7 @@ function updateWidgetTitleLink(section, listUrl) {
     label.classList.remove('has-link');
     label.replaceChildren();
     label.textContent = 'タスク';
+    label.title = 'タスク';
     return;
   }
 
@@ -4630,7 +4635,7 @@ function focusFirstSidebarItem() {
   const nav = document.getElementById('sidebar-menu');
   // 非表示の再起動案内などを飛ばし、操作できる先頭項目へ移す。
   const first = Array.from(nav?.querySelectorAll('a, button, summary') || [])
-    .find(canRestoreModalFocus);
+    .find(node => !node.closest('.sidebar-reorder-controls') && canRestoreModalFocus(node));
   first?.focus();
 }
 
@@ -6181,11 +6186,12 @@ function updatePaneWatchBadge(container, termId) {
   }
   const names = [...paneWatchOwners.values()].filter(owner => owner.panes.includes(String(termId))).map(owner => owner.name);
   const label = VKPaneWatchLabels.watcherLabel(names);
-  badge.hidden = !names.length;
-  badge.title = label.full;
-  badge.children[0].textContent = label.text;
-  badge.children[1].textContent = label.compact;
-  badge.children[2].textContent = label.full;
+  // 格納ペインも監視対象なので、同じ値の再通知で並べ替えの監視を起こさない。
+  if (badge.hidden !== !names.length) badge.hidden = !names.length;
+  if (badge.title !== label.full) badge.title = label.full;
+  for (const [index, text] of [label.text, label.compact, label.full].entries()) {
+    if (badge.children[index].textContent !== text) badge.children[index].textContent = text;
+  }
 }
 function refreshPaneWatchBadges() {
   for (const [paneId, terminal] of Object.entries(terminals)) {
@@ -6597,6 +6603,8 @@ function render() {
   // レビュー指摘・LOW）。
   hideTermLinkTooltip();
   const root = document.getElementById('root');
+  // 描画途中のスタイル計算で閉状態が確定し、起動時にも開く遷移が走るのを防ぐ。
+  root.classList.toggle('sidebar-open', sidebarOpen);
   const sidebar = ensureSidebar(root);
   const newContent = renderGrid(tree);
   // セットアップ状況のパネルがあるときだけ、グリッドの右（または上端の帯の下）に並べる。
@@ -6610,7 +6618,6 @@ function render() {
     root.replaceChildren(sidebar, ...mainNodes, internalBrowserSidebar);
   }
   ensureAddonWidgetView();
-  root.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();
 
   // 格納ペインのコンパクト表示を作り直す（nav が root に付いた後に実行する）。

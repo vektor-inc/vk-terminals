@@ -52,7 +52,7 @@ test.describe.serial('デスクトップのサイドバー使用量カード（i
 
     const usage = win.locator('#sidebar-usage');
     await expect(usage).toBeVisible();
-    await expect(usage.locator('.sidebar-section-label')).not.toHaveAttribute('title', /.+/);
+    await expect(usage.locator('.sidebar-section-label')).toHaveAttribute('title', 'Claude使用量');
     await expect(usage.locator('.sidebar-usage-body')).toHaveAttribute('aria-live', 'polite');
     await expect(usage).toContainText('Claude使用量');
     await expect(usage.locator('.usage-section-title').nth(0)).toHaveText('セッション');

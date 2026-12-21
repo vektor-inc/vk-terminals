@@ -8,7 +8,14 @@ const labels = require('../renderer/paneWatchLabels');
 
 test('ペインと格納一覧のバッジを通知で更新し、名前をテキストとして入れる', () => {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  let writes = 0;
   class Element {
+    get textContent() { return this.text; }
+    set textContent(value) { this.text = value; writes++; }
+    get hidden() { return this.isHidden; }
+    set hidden(value) { this.isHidden = value; writes++; }
+    get title() { return this.titleText; }
+    set title(value) { this.titleText = value; writes++; }
     constructor() { this.children = []; this.attributes = {}; this.textContent = ''; }
     appendChild(child) { this.children.push(child); }
     setAttribute(name, value) { this.attributes[name] = value; }
@@ -36,6 +43,13 @@ test('ペインと格納一覧のバッジを通知で更新し、名前をテ�
     assert.equal(container.badge.attributes.role, undefined);
     assert.equal(container.badge.attributes['aria-live'], undefined);
   }
+  // 同じ状態の通知で属性・子テキストを書き直し、並べ替え監視を起こさない。
+  writes = 0;
+  vm.runInNewContext('refreshPaneWatchBadges();', context);
+  assert.equal(writes, 0);
   vm.runInNewContext('paneWatchOwners.clear(); refreshPaneWatchBadges();', context);
   assert.equal(pane.badge.hidden, true); assert.equal(stash.badge.hidden, true);
+  writes = 0;
+  vm.runInNewContext('refreshPaneWatchBadges();', context);
+  assert.equal(writes, 0);
 });

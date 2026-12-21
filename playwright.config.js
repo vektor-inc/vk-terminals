@@ -20,6 +20,8 @@ process.env.VK_TERMINALS_E2E ??= '1';
 const workers = Math.max(1, Math.min(8, Math.floor(os.availableParallelism() / 2)));
 
 module.exports = defineConfig({
+  // Playwright の既定出力を残し、末尾だけでも失敗箇所を確認できるようにする。
+  reporter: [[process.env.CI ? 'dot' : 'list'], ['./tests/e2e/failure-reporter.js']],
   testDir: 'tests/e2e',
   globalSetup: require.resolve('./tests/e2e/global-setup'),
   // 1 テスト（および beforeAll / afterAll の各フック）の上限。

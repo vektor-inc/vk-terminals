@@ -42,7 +42,8 @@ function fixture(t) {
     canDeliver: async () => ({ ok: true }), deliver: async () => { deliveries.push(1); return { status: 'delivered' }; } });
   const advance = ms => { now += ms; recompute(); };
   return { pane, watch, deliveries, advance, fit: () => context.fitTerminal('p'),
-    replay: () => handlers['terminal:replay-start']?.('6'),
+    restore: () => context.markRestoredPaneRedraw(pane, true),
+    replay: () => handlers['terminal:replay-start']('6'),
     input: data => context.sendTerminalInput(data), output: () => handlers['terminal:data']('6', 'work'),
     async report() { recompute(); watch.observe(); await watch.pump(); } };
 }
@@ -85,7 +86,7 @@ test('描き直し期間を超えて続く作業の停止を知らせる', async
 test('状態報告の公開用変換はnullと非オブジェクトをそのまま通す', () => {
   const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
   const transform = source.match(/  states = Object.fromEntries\([^]*?\n  cachedStates = states;/)[0];
-  for (const states of [null, undefined, { a: null, b: 1, c: 'x', d: { status: 'idle', resizeRedrawOnly: true } }]) {
+  for (const states of [null, undefined, { a: null, b: 1, c: 'x', d: { status: 'idle', resizeRedrawOnly: true, restoreReplayPending: true } }]) {
     const context = vm.createContext({ states }); vm.runInContext(transform, context);
     assert.deepEqual(JSON.parse(JSON.stringify(context.cachedStates)), states == null ? {} : { a: null, b: 1, c: 'x', d: { status: 'idle' } });
   }
@@ -144,7 +145,7 @@ test('復元準備完了前に格納・常駐を含む全ペインへ印を付�
     VKIpc: { send: name => {
       assert.equal(name, 'terminal:restore-ready'); ready = true;
       for (const terminal of Object.values(terminals)) {
-        assert.equal(terminal.resizeRedrawOnly, true); assert.ok(terminal.resizeRedrawAt > 0);
+        assert.equal(terminal.resizeRedrawOnly, true); assert.equal(terminal.restoreReplayPending, true); assert.ok(terminal.resizeRedrawAt > 0);
       }
     } } });
   assert.equal(ready, true);
@@ -156,7 +157,7 @@ test('描画の一部失敗後も、復元するペインは準備完了前に�
   const terminal = { termId: '6', term: { cols: 80, rows: 24 } };
   vm.runInNewContext(block, { terminals: { stash: terminal }, result: { ready: ['6'] },
     markRestoredPaneRedraw: vm.runInNewContext(`(${source.match(/function markRestoredPaneRedraw\([^]*?\n}/)[0]})`, { Date }),
-    VKIpc: { send: () => { assert.equal(terminal.resizeRedrawOnly, true); assert.ok(terminal.resizeRedrawAt > 0); } } });
+    VKIpc: { send: () => { assert.equal(terminal.resizeRedrawOnly, true); assert.equal(terminal.restoreReplayPending, true); assert.ok(terminal.resizeRedrawAt > 0); } } });
 });
 
 test('保持役なしの履歴も、流し直しの直前に印の起点を知らせる', () => {
@@ -195,4 +196,29 @@ for (const failed of [false, true]) test(`tmuxの順番待ち後、流し直し�
     ['terminal:replay-start', '6', 4000], ['output', '6', 4000],
     ['terminal:replay-start', '7', 8000], ['output', '7', 8000],
   ]);
+});
+
+for (const working of [false, true]) test(`復元出力が遅れても到着前は判定せず、静止後だけ知らせる（作業中=${working}）`, async t => {
+  const f = fixture(t);
+  if (working) f.output();
+  f.watch.register('one', '6'); f.restore();
+  // 復元出力の順番待ち中は、画面のidleを作業停止と取り違えない。
+  for (let n = 0; n < 4; n++) { f.advance(2000); await f.report(); }
+  assert.equal(f.deliveries.length, 0); assert.deepEqual(f.watch.panes('one'), ['6']);
+  f.replay(); f.output(); await f.report();
+  assert.equal(f.pane.restoreReplayPending, false); assert.equal(f.deliveries.length, 0);
+  f.advance(3000); await f.report();
+  assert.equal(f.deliveries.length, working ? 1 : 0);
+  assert.deepEqual(f.watch.panes('one'), working ? [] : ['6']);
+});
+
+test('空の履歴でも復元待ちを終え、判定不能のまま残さない', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const messages = [];
+  const replay = vm.runInNewContext(`(${source.match(/function finishOutputReplay\([^]*?\n}/)[0]})`, {
+    outputReplay: { read: () => '', release() {} },
+    win: { isDestroyed: () => false, webContents: { send: (...args) => messages.push(args) } },
+  });
+  replay('6', {}, {});
+  assert.deepEqual(messages, [['terminal:replay-start', '6']]);
 });

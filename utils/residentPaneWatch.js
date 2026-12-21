@@ -63,8 +63,9 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     const states = getStates();
     const source = states.find(item => item && String(item.termId) === pane);
     const current = readPane(states, pane, 20, { isOpen, isResident });
-    const undetermined = current.state === 'running' && source?.resizeRedrawOnly === true && !source.backgroundWorkRunning;
-    return { ...current, undetermined, lastOutputTime: source?.lastOutputTime };
+    const redrawOnlyRunning = current.state === 'running' && source?.resizeRedrawOnly === true && !source.backgroundWorkRunning;
+    const undetermined = redrawOnlyRunning || (source?.restoreReplayPending === true && !source.backgroundWorkRunning);
+    return { ...current, undetermined, redrawOnlyRunning, lastOutputTime: source?.lastOutputTime };
   };
   function entries(id) {
     if (!owners.has(id)) {
@@ -89,7 +90,7 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     if (!current.ok) return { ok: false, reason: current.reason,
       ...(current.message === undefined ? {} : { message: current.message }) };
     // 登録時だけは描き直しを作業開始として記録しない。
-    const state = current.undetermined ? 'idle' : current.state;
+    const state = current.redrawOnlyRunning ? 'idle' : current.state;
     const held = entries(id);
     // 再登録で、配達待ち・配達中の知らせを消さない。
     const existing = held.find(item => item.pane === pane);

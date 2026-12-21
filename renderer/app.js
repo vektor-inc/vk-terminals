@@ -2484,6 +2484,19 @@ VKIpc.on('terminal:screen-refresh', (id, screenSnapshot) => {
   }
 });
 
+/** 復元の流し直しを、見守りの作業開始と取り違えないための印を付ける。 */
+function markRestoredPaneRedraw(t, pending = false) {
+  if (!t) return;
+  t.resizeRedrawAt = Date.now();
+  t.resizeRedrawOnly = true;
+  t.restoreReplayPending = pending;
+}
+
+// tmux の履歴取得は順番待ちになるため、流し直す直前に印の起点を取り直す。
+VKIpc.on('terminal:replay-start', id => {
+  markRestoredPaneRedraw(Object.values(terminals).find(t => t.termId === id));
+});
+
 // xterm の非同期描画キューを通過してから、識別値と現在画面を一緒に返す。
 VKIpc.on('terminal:pane-screen-request', (requestId, id, expected) => {
   const t = Object.values(terminals).find(value => value?.termId === id);
@@ -2502,18 +2515,6 @@ VKIpc.on('terminal:pane-screen-request', (requestId, id, expected) => {
       screenIdentifier: expected.screenIdentifier, screenIdentifierGeneration: expected.agentGeneration,
     });
   });
-});
-
-/** 復元の流し直しを、見守りの作業開始と取り違えないための印を付ける。 */
-function markRestoredPaneRedraw(t) {
-  if (!t) return;
-  t.resizeRedrawAt = Date.now();
-  t.resizeRedrawOnly = true;
-}
-
-// tmux の履歴取得は順番待ちになるため、流し直す直前に印の起点を取り直す。
-VKIpc.on('terminal:replay-start', id => {
-  markRestoredPaneRedraw(Object.values(terminals).find(t => t.termId === id));
 });
 
 VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
@@ -10247,7 +10248,7 @@ async function initApp() {
       initialRenderDone = true;
       requestAnimationFrame(() => {
         for (const id of tree.order) fitTerminal(id);
-        for (const p of validPanes) markRestoredPaneRedraw(terminals[p.paneId]);
+        for (const p of validPanes) markRestoredPaneRedraw(terminals[p.paneId], true);
         VKIpc.send('terminal:restore-ready', validPanes.map(p => ({ id: p.id, cols: terminals[p.paneId].term.cols, rows: terminals[p.paneId].term.rows })));
       });
       readyScheduled = true;
@@ -10269,7 +10270,7 @@ async function initApp() {
           const result = classifyRenderedRestorePanes(validPanes, terminals);
           if (result.ready.length) VKIpc.send('terminal:restore-ready', result.ready.map(id => {
             const terminal = Object.values(terminals).find(t => t.termId === id);
-            markRestoredPaneRedraw(terminal);
+            markRestoredPaneRedraw(terminal, true);
             return { id, cols: terminal.term.cols, rows: terminal.term.rows };
           }));
           if (result.needsInitialPane) VKIpc.send('terminal:restore-abandon');
@@ -10445,6 +10446,7 @@ setInterval(() => {
       lastOutputTime: t.lastOutputTime,
       lastInputTime: t.lastInputTime,
       resizeRedrawOnly: t.resizeRedrawOnly === true,
+      restoreReplayPending: t.restoreReplayPending === true,
       // 入力待ちへの入力直後でアプリが画面を描き直していない間は、入力前の画面を返し、
       // 識別値は返さない（issue #623）。
       lastLines: reportedScreen.lastLines,

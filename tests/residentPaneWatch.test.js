@@ -475,10 +475,21 @@ for (const resume of [false, true]) for (const rearm of [false, true]) {
 
 test('判定不能の報告が続いても閉鎖は知らせる', async t => {
   const f = fixture(t); f.control.ready = true;
-  f.watch.register('one', '6'); f.states[0].resizeRedrawOnly = true;
+  f.watch.register('one', '6'); Object.assign(f.states[0], { resizeRedrawOnly: true, restoreReplayPending: true });
   for (let n = 0; n < 3; n++) { f.watch.observe(); await f.watch.pump(); }
   assert.equal(f.control.deliveries.length, 0);
   f.states.shift(); f.watch.observe(); await f.watch.pump();
   assert.equal(f.control.deliveries.length, 1);
   assert.match(f.control.deliveries[0].text, /閉じられました/);
+});
+
+for (const state of ['running', 'waiting']) test(`復元待ちでも裏の作業・入力待ちの登録状態${state}を変えない`, t => {
+  const f = fixture(t);
+  Object.assign(f.states[0], { status: state, resizeRedrawOnly: true, restoreReplayPending: true, backgroundWorkRunning: state === 'running' });
+  assert.equal(f.watch.register('one', '6').state, state);
+});
+
+test('復元待ちでも描き直しでないrunningの登録応答を変えない', t => {
+  const f = fixture(t); f.states[0].restoreReplayPending = true;
+  assert.equal(f.watch.register('one', '6').state, 'running');
 });

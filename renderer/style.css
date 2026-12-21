@@ -5257,3 +5257,55 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   white-space: nowrap;
 }
 .sidebar-section-header:has(.sidebar-reorder-controls) .sidebar-section-label { white-space: normal; }
+
+/* 見守りの表示
+   ========================================================================== */
+.pane-watch-badge,
+.pane-watch-card {
+  color: #8b949e;
+  background-color: rgba(110, 118, 129, 0.15);
+  padding: 0 6px;
+  line-height: 1.3;
+  border: 0;
+}
+
+/* 完全表示は最大 160px。長い名前でも操作ボタンの領域を侵食させない。 */
+.pane-watch-badge {
+  max-width: 160px;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+}
+.pane-watch-full { overflow: hidden; text-overflow: ellipsis; }
+
+.pane-watch-card {
+  /* 見守り先の情報が操作ボタン側に寄って見えないようにする。 */
+  margin: 0 8px 8px;
+  width: fit-content;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pane-watch-compact {
+  display: none;
+}
+
+.stash-item-head {
+  container: pane-header / inline-size;
+}
+
+/* 番号80 + 状態59 + 操作173 + 余白40 + 見守り160 + 間隔8 ≒ 520px。
+ * 完全表示は余裕を含め540px超、短縮52pxでも約412px必要なので、見守り札があるときだけ420px以下で番号を隠す。 */
+@container pane-header (max-width: 540px) {
+  .pane-watch-full {
+    display: none;
+  }
+  .pane-watch-compact {
+    display: inline;
+  }
+}
+
+@container pane-header (max-width: 420px) {
+  .pane-header:has(.pane-watch-badge:where(:not([hidden]))) .pane-id-badge { display: none; }
+}

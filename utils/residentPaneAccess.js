@@ -3,7 +3,7 @@
 // 常駐の CLI は MCP サーバー（utils/residentPaneMcp.js）経由で、この専用待受へ届く。待受は、本人だけが入れる専用ディレクトリ（0700）の Unix ドメインソケット。
 //   - 認証は常駐の起動（起動票のトークン）ごとに別の乱数の資格情報。通常の API の資格情報とは別で、通常の API の権限にはならない。
 //   - 「どの常駐か」は資格情報に結び付けた本体側の記録だけで決める。送信元の名前・ID は呼び出し側の申告を信用しない。
-//   - 許可する操作は list・read・send と、相談ルームの post・thread・threads だけ。それ以外のパスは拒否する。
+//   - 許可する操作は list・read・send・watch・unwatch と、相談ルームの post・thread・threads だけ。それ以外のパスは拒否する。
 //   - 資格情報は 0600 のアクセスファイルで渡す（引数・ログには載せない）。アプリの起動し直しでは、新しい資格情報とポートで書き直す。
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -90,6 +90,7 @@ const OPERATIONS = Object.freeze({
       ? { pane: value.pane, lines: value.lines } : null },
   send: { keys: ['pane', 'text'], required: ['pane', 'text'], invalid: '入力の形が正しくありません。ペイン番号は数字、送る文章は文字列で指定してください。',
     parse: value => typeof value.pane === 'string' && ID.test(value.pane) && typeof value.text === 'string' ? { pane: value.pane, text: value.text } : null },
+  ...Object.fromEntries(['watch', 'unwatch'].map(name => [name, { keys: ['pane'], required: ['pane'], invalid: 'pane にペイン番号（数字の文字列）を指定してください。', parse: value => typeof value.pane === 'string' && ID.test(value.pane) ? { pane: value.pane } : null }])),
   post: { keys: ['text', 'thread'], required: ['text'], invalid: '入力の形が正しくありません。text に文章（文字列）、thread にスレッド ID（文字列。新しいスレッドを始めるなら省略）を指定してください。',
     parse: value => typeof value.text === 'string' && (value.thread === undefined || typeof value.thread === 'string') ? { text: value.text, thread: value.thread } : null },
   thread: { keys: ['after', 'limit', 'thread'], required: ['thread'], invalid: '入力の形が正しくありません。thread にスレッド ID（文字列）を指定してください。after は 0 以上の整数、limit は 1〜50 の整数で指定してください。',
@@ -209,9 +210,10 @@ function prepareSocket(directory, options) {
  * @param {(id: string) => boolean} deps.isResident 常駐エージェントのペインか（起動途中・復元直後を含む）
  * @param {Function} deps.send paneSend の send.fromResident（本文の検査・空欄の確認・到達確認はそこで行う）
  * @param {{post: Function, readForResident: Function, listForResident: Function}} [deps.room] 相談ルーム（utils/residentRoom.js）。無ければ相談ルームの操作は使えない
+ * @param {{register: Function, unregister: Function}} [deps.watch] 作業ペインの見守り
  * @param {string} deps.socketDirectory 待受のソケットを置くディレクトリ（作成して 0700・本人所有を確かめる。パスが長すぎるときは一時フォルダの下の専用ディレクトリへ置く）
  */
-function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident, send, room = null, socketDirectory, temporaryParents, writeFile = atomicWrite, platform = process.platform }) {
+function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident, send, room = null, watch = null, socketDirectory, temporaryParents, writeFile = atomicWrite, platform = process.platform }) {
   const capabilities = new Map();
   const server = http.createServer((req, res) => {
     const finish = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
@@ -257,6 +259,9 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
         if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: operation.invalid }); return; }
         if (name === 'list') { finish(200, { ok: true, panes: listPanes(getStates(), { isOpen, isResident, selfTermId: source.termId }), note: UNTRUSTED_NOTE }); return; }
         if (name === 'read') { finish(200, readPane(getStates(), input.pane, input.lines, { isOpen, isResident })); return; }
+        if (name === 'watch' || name === 'unwatch') {
+          finish(200, watch ? watch[name === 'watch' ? 'register' : 'unregister'](source.residentId, input.pane) : { ok: false, reason: 'watch-unavailable' }); return;
+        }
         if (name === 'post' || name === 'thread' || name === 'threads') {
           if (!room) { finish(200, { ok: false, reason: 'room-unavailable', message: '相談ルームを使えません。人に伝えてください。' }); return; }
           // 一覧と履歴は、取得を待ったあと、応答を返す直前に、送信元がいまも有効かを確かめ直す（待っている間に失効していれば、内容を返さない）。

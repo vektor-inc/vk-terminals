@@ -383,7 +383,7 @@ test('MCP サーバーは 6 つのツール（ペイン 3 つと相談ルーム 
   const init = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }, one.file);
   assert.equal(init.result.protocolVersion, '2025-06-18');
   const tools = await mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, one.file);
-  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['list_panes', 'read_pane', 'send_to_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
   assert.ok(!JSON.stringify(tools).includes(one.credential));
   const list = await mcp.handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_panes', arguments: {} } }, one.file);
   assert.equal(list.result.isError, false);
@@ -575,7 +575,7 @@ test('A13 一時領域の親を渡せば、実アプリの置き場（データ�
 // ---- 起動引数 ---------------------------------------------------------------------------
 
 const ACCESS = { command: '/Applications/VK Terminals.app/Contents/MacOS/VK Terminals', script: '/Applications/VK Terminals.app/Contents/Resources/app.asar/utils/residentPaneMcp.js', accessFile: '/data/resident-agents/k-t.launch.access' };
-const TOOL_NAMES = ['list_panes', 'read_pane', 'send_to_pane', 'post_to_room', 'read_room_thread', 'list_room_threads'];
+const TOOL_NAMES = ['list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads'];
 
 test('Claude Code の起動引数は、入口のツール名だけを許可し、可変長の引数を = の形で渡す（後ろの位置引数を飲み込まない）', () => {
   const args = buildResidentArguments({ engine: 'claude', model: '', instructionsFile: '/i.md', sessionId: TOKEN, supportsSnapshot: true, paneAccess: ACCESS });
@@ -1267,7 +1267,8 @@ test('A4 入口の認可: 停止の要求（終了待ちの間・停止に失敗
 
 test('A4 main.js: 受付時と処理の途中の送信元の照合が、ランタイムの認可（停止の要求を含む）を通る', () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  const block = main.slice(main.indexOf('resolveSource: ({ residentId, ownerToken }) => {'), main.indexOf('getStates: () => Object.values(cachedStates || {}),'));
+  const start = main.indexOf('resolveSource: ({ residentId, ownerToken }) => {');
+  const block = main.slice(start, main.indexOf('getStates: () => Object.values(cachedStates || {}),', start));
   assert.ok(block.includes('residentRuntime?.paneAccessEpoch({ residentId, ownerToken, termId }, { definition: agent })'));
   assert.ok(block.includes('if (!Number.isSafeInteger(epoch) || !agent) return null;'));
   assert.equal(block.split('latestResidentDefinition(residentId)').length - 1, 1); // 定義ファイルは 1 回だけ読み、認可と名前の両方に使う
@@ -1835,7 +1836,7 @@ test('実際の MCP サーバー: 接続情報のファイルが無い状態で�
   const init = await server.call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   assert.equal(init.result.serverInfo.name, 'vk-terminals-panes');
   const list = await server.call('tools/list', {});
-  assert.deepEqual(list.result.tools.map(tool => tool.name), ['list_panes', 'read_pane', 'send_to_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
   const before = await server.call('tools/call', { name: 'list_panes', arguments: {} });
   assert.equal(before.result.isError, true);
   assert.equal(before.result.content[0].text, mcp.UNAVAILABLE);

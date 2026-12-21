@@ -358,8 +358,8 @@ test('履歴の取得待ちの途中でウィンドウを作り直しても、�
     endCapture() {},
     finishReplay(history) { finished.push(history); this.replay = null; },
   };
-  const firstWindow = { isDestroyed: () => false, webContents: { id: 'first' } };
-  const secondWindow = { isDestroyed: () => false, webContents: { id: 'second' } };
+  const firstWindow = { isDestroyed: () => false, webContents: { id: 'first', send() {} } };
+  const secondWindow = { isDestroyed: () => false, webContents: { id: 'second', send() {} } };
   let handler;
   const context = {
     ipcMain: { on: (_name, callback) => { handler = callback; } },
@@ -461,8 +461,8 @@ const settles = promise => Promise.race([promise.then(() => true), flush().then(
 for (const oldFirst of [true, false]) {
   test(`複数ペインの復元中に作り直すと、古い画面の処理は残りのペインに触れない（古い取得の完了が${oldFirst ? '先' : '後'}）`, async () => {
     const { handler, context, panes, captures, commands, finishedOutput, beginRestore } = loadRestoreReadyHandler();
-    const firstWindow = { webContents: { id: 'first' } };
-    const secondWindow = { webContents: { id: 'second' } };
+    const firstWindow = { webContents: { id: 'first', send() {} } };
+    const secondWindow = { webContents: { id: 'second', send() {} } };
     context.win = firstWindow;
     beginRestore();
     const firstReady = handler({ sender: firstWindow.webContents }, readyAt(80, 24));
@@ -505,7 +505,7 @@ for (const oldFirst of [true, false]) {
 
 test('復元は、前の画面から残っていた大きさではなく、準備完了の大きさを使う（issue #691）', async () => {
   const { handler, context, panes, captures, commands, beginRestore } = loadRestoreReadyHandler();
-  const firstWindow = { webContents: { id: 'first' } };
+  const firstWindow = { webContents: { id: 'first', send() {} } };
   context.win = firstWindow;
   beginRestore();
   // 閉じた前の画面で届いた大きさが残っている
@@ -522,7 +522,7 @@ test('復元は、前の画面から残っていた大きさではなく、準�
 
 test('復元は、準備完了のあとに今の画面から届いた大きさを優先する（issue #691）', async () => {
   const { handler, context, captures, commands, beginRestore } = loadRestoreReadyHandler();
-  const firstWindow = { webContents: { id: 'first' } };
+  const firstWindow = { webContents: { id: 'first', send() {} } };
   context.win = firstWindow;
   beginRestore();
   const ready = handler({ sender: firstWindow.webContents }, readyAt(80, 24));
@@ -563,13 +563,13 @@ test('terminal:resize は今のウィンドウから届いた大きさだけを�
 
 test('作り直した画面がまだ復元を始めていなくても、古い画面の取得の結果は流さない', async () => {
   const { handler, context, panes, captures, commands, finishedOutput, beginRestore } = loadRestoreReadyHandler();
-  const firstWindow = { webContents: { id: 'first' } };
+  const firstWindow = { webContents: { id: 'first', send() {} } };
   context.win = firstWindow;
   beginRestore();
   const oldReplay = panes['1'].pendingReplay;
   const firstReady = handler({ sender: firstWindow.webContents }, readyAt(80, 24));
   // ウィンドウを作り直したが、新しい画面はまだ terminal:restore を問い合わせていない
-  context.win = { webContents: { id: 'second' } };
+  context.win = { webContents: { id: 'second', send() {} } };
   captures[0].done('old 1');
   assert.ok(await settles(firstReady), '古い画面の処理が 2 枚目の取得を待っている');
   // 古い画面の履歴は新しい画面へ流さず、復元の続き（新しい画面の問い合わせ）に任せる
@@ -612,13 +612,13 @@ test('ウィンドウを閉じたら、復元待ちを終えて入力の保留�
 for (const reattach of [false, true]) {
   test(`画面の準備完了が届く前にウィンドウを閉じても、入力の保留が残らない（${reattach ? '作り直した画面の復元' : '起動時の復元'}）`, async () => {
     const { handler, context, panes, captures, beginRestore, closeWindow, isHeld } = loadRestoreReadyHandler();
-    const window = { webContents: { id: 'first' } };
+    const window = { webContents: { id: 'first', send() {} } };
     context.win = window;
     if (reattach) {
       // 1 枚目のウィンドウの復元を途中で打ち切って作り直し、新しい画面も準備完了の前に閉じる
       beginRestore();
       const oldReady = handler({ sender: window.webContents }, readyAt(80, 24));
-      context.win = { webContents: { id: 'second' } };
+      context.win = { webContents: { id: 'second', send() {} } };
       beginRestore();
       closeWindow();
       captures[0].done('old 1');
@@ -643,7 +643,7 @@ for (const reattach of [false, true]) {
 
 test('履歴の取得中にウィンドウを閉じたら、取得の結果は流さず、残りのペインにも触れない', async () => {
   const { handler, context, panes, captures, commands, finishedOutput, beginRestore, closeWindow, isHeld } = loadRestoreReadyHandler();
-  const window = { webContents: { id: 'first' } };
+  const window = { webContents: { id: 'first', send() {} } };
   context.win = window;
   beginRestore();
   const ready = handler({ sender: window.webContents }, readyAt(80, 24));
@@ -658,7 +658,7 @@ test('履歴の取得中にウィンドウを閉じたら、取得の結果は�
   assert.equal(isHeld('3'), false);
 
   // 次のウィンドウの復元はふつうに終わる
-  const next = { webContents: { id: 'second' } };
+  const next = { webContents: { id: 'second', send() {} } };
   context.win = next;
   beginRestore();
   const nextReady = handler({ sender: next.webContents }, readyAt(100, 30));

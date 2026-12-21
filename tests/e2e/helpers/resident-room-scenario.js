@@ -50,9 +50,9 @@ async function runRoomScenario(engine) {
     const argText = resident.args.join(' ');
     const roomTools = ['post_to_room', 'read_room_thread', 'list_room_threads'];
     if (engine === 'claude') {
-      assert.ok(resident.args.some(arg => arg === `--allowedTools=${['list_panes', 'read_pane', 'send_to_pane', ...roomTools].map(name => `mcp__vk_terminals_panes__${name}`).join(',')}`), argText);
+      assert.ok(resident.args.some(arg => arg === `--allowedTools=${['list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', ...roomTools].map(name => `mcp__vk_terminals_panes__${name}`).join(',')}`), argText);
     } else {
-      for (const tool of roomTools) assert.ok(resident.args.includes(`mcp_servers.vk_terminals_panes.tools.${tool}.approval_mode="approve"`), tool);
+      for (const tool of ['watch_pane', 'unwatch_pane', ...roomTools]) assert.ok(resident.args.includes(`mcp_servers.vk_terminals_panes.tools.${tool}.approval_mode="approve"`), tool);
     }
 
     // 起動時の指示文に、相談ルームの使い方と、ほかの常駐の名前・役割がある。
@@ -64,7 +64,7 @@ async function runRoomScenario(engine) {
 
     // A が B をメンションして新しいスレッドを始める。画面の状態の報告が届くまで、配達は待たされることがある。
     const first = await run('相談役A', [{ tool: 'post_to_room', args: { text: '@相談役B 調査をお願いします。結果を教えてください。' } }]);
-    assert.deepEqual(first[0].tools, ['list_panes', 'read_pane', 'send_to_pane', ...roomTools]);
+    assert.deepEqual(first[0].tools, ['list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', ...roomTools]);
     const posted = first[1].body;
     assert.equal(posted.ok, true, JSON.stringify(first[1]));
     assert.deepEqual(posted.mentions.map(item => [item.name, item.status]), [['相談役B', 'queued']]);

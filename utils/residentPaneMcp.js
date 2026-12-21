@@ -39,6 +39,13 @@ const TOOLS = Object.freeze([
     inputSchema: { type: 'object', properties: { pane: PANE, text: { type: 'string', maxLength: 4000, description: '送る文章（空でない・4000 文字以内・制御文字なし）' } }, required: ['pane', 'text'], additionalProperties: false },
     mutating: true,
   },
+  ...['watch_pane', 'unwatch_pane'].map((name, index) => ({
+    name, operation: index === 0 ? 'watch' : 'unwatch',
+    description: index === 0 ? '作業ペインを見守りに登録し、現在の状態をすぐ返す。次に処理中から待機中・入力待ちになるか閉じられたら、一度だけ知らせて登録を外す。既に止まっていても登録は残る。' : '指定した作業ペインの見守りを解除する。',
+    inputSchema: { type: 'object', properties: { pane: PANE }, required: ['pane'], additionalProperties: false },
+    mutating: true,
+    lost: { ok: false, reason: 'response-lost', message: '登録結果を確認できません。同じペインへの登録・解除は再実行できます。' },
+  })),
   {
     name: 'post_to_room',
     operation: 'post',

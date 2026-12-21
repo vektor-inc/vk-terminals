@@ -1,3 +1,9 @@
+// Node と renderer で、自動応答・通知を同じ基準で除外する。
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.VKTerminalUserInput = api;
+})(typeof self !== 'undefined' ? self : this, function () {
 'use strict';
 
 // xterm.js が端末からの問い合わせへ自動で返す応答と、フォーカス・マウス通知。
@@ -87,4 +93,5 @@ function createUserInputRevisions() {
   };
 }
 
-module.exports = { containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, createUserInputRevisions };
+return { containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, createUserInputRevisions };
+});

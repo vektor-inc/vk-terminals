@@ -74,7 +74,7 @@ const {
   waitingCheckDelayMs,
   SCREEN_ERASE_TAIL_CHARS,
 } = window.VKWaitingState;
-const { deriveDisplayWaiting, deriveStatus, deriveDisplayStatus, shouldBeepForPaneWaiting } = window.VKStatusState;
+const { isResizeRedrawOnly, deriveDisplayWaiting, deriveStatus, deriveDisplayStatus, shouldBeepForPaneWaiting } = window.VKStatusState;
 const { getStatusPresentation, resolvePaneNote, BACKGROUND_WORK_REASON, getCloseConfirmation } = window.VKStatusPresentation;
 const { getApiServerStatusPresentation } = window.VKApiServerStatus;
 const { getPrBadgePresentation } = window.VKPrBadge;
@@ -2012,10 +2012,14 @@ function readBackgroundAgents(t) {
 // 入力（ユーザー入力・ドロップ送信・API 送信）があったペインのローカル入力待ち状態を解除する。
 // waiting の即時解除経路（もう一方は checkWaiting() の「出力が流れている最中の非マッチ」）。
 // externalWaiting は外部の明示 false push だけで解除する。
-function markPaneInput(paneId) {
+function markPaneInput(paneId, { userInput = true } = {}) {
   const t = terminals[paneId];
   if (!t) return;
   t.lastInputTime = Date.now();
+  if (userInput) {
+    t.resizeRedrawAt = 0;
+    t.lastUserInputAt = t.lastInputTime;
+  }
   clearWaitingCheckTimer(t);
   t.waitingPendingSince = 0;
   // ユーザーが応答した後の入力待ちは「別の新しい確認」なので、クールダウンを持ち越さず
@@ -2219,7 +2223,7 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
   function sendTerminalInput(data, kind) {
     if (kind === 'paste') VKIpc.send('terminal:input', termId, data, 'paste');
     else VKIpc.send('terminal:input', termId, data);
-    markPaneInput(paneId);
+    markPaneInput(paneId, { userInput: window.VKTerminalUserInput.containsUserTerminalInput(data) });
   }
 
   // Shift+Enter を改行として送信（Claude Code の keybindings.json 対応）
@@ -2480,6 +2484,19 @@ VKIpc.on('terminal:screen-refresh', (id, screenSnapshot) => {
   }
 });
 
+/** 復元の流し直しを、見守りの作業開始と取り違えないための印を付ける。 */
+function markRestoredPaneRedraw(t, pending = false) {
+  if (!t) return;
+  t.resizeRedrawAt = Date.now();
+  t.resizeRedrawOnly = true;
+  t.restoreReplayPending = pending;
+}
+
+// tmux の履歴取得は順番待ちになるため、流し直す直前に印の起点を取り直す。
+VKIpc.on('terminal:replay-start', id => {
+  markRestoredPaneRedraw(Object.values(terminals).find(t => t.termId === id));
+});
+
 // xterm の非同期描画キューを通過してから、識別値と現在画面を一緒に返す。
 VKIpc.on('terminal:pane-screen-request', (requestId, id, expected) => {
   const t = Object.values(terminals).find(value => value?.termId === id);
@@ -2533,6 +2550,11 @@ VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
   // checkWaiting() が評価のたびにリセットする（issue vektor-inc/vk-orchestrator#212）。
   t.recentLines = appendScreenBuffer(t.recentScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);
   t.lastOutputTime = Date.now();
+  t.resizeRedrawOnly = isResizeRedrawOnly({ now: t.lastOutputTime, resizeRedrawAt: t.resizeRedrawAt });
+  // フォーカス通知による一時的な idle を、作業停止と取り違えない。
+  const inInputGuard = t.lastOutputTime - (t.lastInputTime || 0) <= RUNNING_INPUT_GUARD_MS;
+  const wasWorking = t.lastOutputTime - (t.lastWorkOutputAt || 0) <= RUNNING_IDLE_TIMEOUT_MS;
+  if (!t.resizeRedrawOnly && (!inInputGuard || wasWorking)) t.lastWorkOutputAt = t.lastOutputTime;
   // 判定は出力が静止してから行う（即時判定はしない）。
   scheduleWaitingCheck(paneId);
   // 出力があったので API 用・表示用の running を再計算する（入力直後はスキップ）。
@@ -4523,6 +4545,7 @@ function renderStashItem(id, idx, count) {
     </div>
   `;
 
+  updatePaneWatchBadge(head, t?.termId);
   const cwdEl = document.createElement('div');
   cwdEl.className = 'stash-item-cwd';
   cwdEl.title = cwd;
@@ -6141,9 +6164,44 @@ function restoreFocusAfterRender(saved, { userInitiated = true } = {}) {
   focusAfterResidentHidden(agentId, { userInitiated });
 }
 
-// 停止・削除で termId が消えたものはしまい、復旧で別の termId になったものは新しいペインへ引き継ぐ。
-// 終了後の引き継ぎは、利用者が次の表示を選んでいない（表示操作の世代が同じ）ときだけ行う。
-function handleResidentAgentState({ id, previous, next }) {
+const paneWatchOwners = new Map();
+// 名前は HTML に埋めず、見える文と読み上げ用の全文へ textContent で入れる。
+function updatePaneWatchBadge(container, termId) {
+  if (!container) return;
+  let badge = container.querySelector('.pane-watch-badge');
+  if (!badge) {
+    const status = container.querySelector('.pane-status');
+    if (!status) return;
+    badge = document.createElement('span');
+    badge.className = 'pane-badge pane-watch-badge';
+    for (const name of ['pane-watch-full', 'pane-watch-compact', 'task-item-sr-only']) {
+      const span = document.createElement('span');
+      span.className = name;
+      if (name !== 'task-item-sr-only') span.setAttribute('aria-hidden', 'true');
+      badge.appendChild(span);
+    }
+    status.after(badge);
+  }
+  const names = [...paneWatchOwners.values()].filter(owner => owner.panes.includes(String(termId))).map(owner => owner.name);
+  const label = VKPaneWatchLabels.watcherLabel(names);
+  // 格納ペインも監視対象なので、同じ値の再通知で並べ替えの監視を起こさない。
+  if (badge.hidden !== !names.length) badge.hidden = !names.length;
+  if (badge.title !== label.full) badge.title = label.full;
+  for (const [index, text] of [label.text, label.compact, label.full].entries()) {
+    if (badge.children[index].textContent !== text) badge.children[index].textContent = text;
+  }
+}
+function refreshPaneWatchBadges() {
+  for (const [paneId, terminal] of Object.entries(terminals)) {
+    updatePaneWatchBadge(document.querySelector(`.pane[data-id="${paneId}"]`), terminal.termId);
+    updatePaneWatchBadge(document.querySelector(`.stash-item[data-id="${paneId}"]`), terminal.termId);
+  }
+}
+// 停止・削除ではしまい、復旧では利用者の表示操作を尊重して新しいペインへ引き継ぐ。
+function handleResidentAgentState({ id, previous, next, name = id }) {
+  if (next) paneWatchOwners.set(id, { name, panes: next.watchingPanes || [] });
+  else paneWatchOwners.delete(id);
+  refreshPaneWatchBadges();
   const handoffPaneId = findResidentPaneIdByTermId(next?.termId ?? previous?.termId);
   if (handoffPaneId) refreshResidentHandoffView(handoffPaneId);
   const view = paneFocusMode;
@@ -6472,6 +6530,11 @@ function fitTerminal(paneId) {
     const cols = Math.max(FIT_MIN_COLS, dims.cols - FIT_SAFETY_MARGIN_COLS);
     const rows = dims.rows;
     if (cols !== t.term.cols || rows !== t.term.rows) {
+      // 作業中のリサイズは停止の見落としを防ぐため除外しない。
+      const working = Date.now() - (t.lastWorkOutputAt || 0) <= RUNNING_IDLE_TIMEOUT_MS;
+      // 入力直後に始まる短い作業も、描き直しの期間へ閉じ込めない。
+      const userInputPending = Date.now() - (t.lastUserInputAt || 0) <= RUNNING_INPUT_GUARD_MS;
+      if (!working && !userInputPending) t.resizeRedrawAt = Date.now();
       // 安藤レビュー指摘・PR #410 差し戻し・HIGH-1: @xterm/addon-fit 0.11.0 の
       // FitAddon.fit() は、サイズが変わる resize の直前に非公開 API
       // `_core._renderService.clear()`（描画キャッシュを破棄し全体を描き直させる処理）
@@ -6873,6 +6936,7 @@ function renderLeaf(node) {
       <button class="btn btn-close${closeLocked ? ' is-locked' : ''}" title="${escAttr(closeLabel)}" aria-label="${escAttr(closeLabel)}"${closeLocked ? ' aria-disabled="true"' : ''}>${paneIconSvg('x')}</button>`}
     </div>
   `;
+  updatePaneWatchBadge(header, t?.termId);
   // ドラッグ中に複数ファイルのヒントを表示
   header.setAttribute('title', 'ファイルをドラッグ&ドロップでパスを入力（複数ファイル可）');
 
@@ -10189,6 +10253,7 @@ async function initApp() {
       initialRenderDone = true;
       requestAnimationFrame(() => {
         for (const id of tree.order) fitTerminal(id);
+        for (const p of validPanes) markRestoredPaneRedraw(terminals[p.paneId], true);
         VKIpc.send('terminal:restore-ready', validPanes.map(p => ({ id: p.id, cols: terminals[p.paneId].term.cols, rows: terminals[p.paneId].term.rows })));
       });
       readyScheduled = true;
@@ -10208,7 +10273,11 @@ async function initApp() {
       } finally {
         if (!readyScheduled) {
           const result = classifyRenderedRestorePanes(validPanes, terminals);
-          if (result.ready.length) VKIpc.send('terminal:restore-ready', result.ready.map(id => { const terminal = Object.values(terminals).find(t => t.termId === id); return { id, cols: terminal.term.cols, rows: terminal.term.rows }; }));
+          if (result.ready.length) VKIpc.send('terminal:restore-ready', result.ready.map(id => {
+            const terminal = Object.values(terminals).find(t => t.termId === id);
+            markRestoredPaneRedraw(terminal, true);
+            return { id, cols: terminal.term.cols, rows: terminal.term.rows };
+          }));
           if (result.needsInitialPane) VKIpc.send('terminal:restore-abandon');
           else if (result.abandoned.length) VKIpc.send('terminal:restore-abandon', result.abandoned);
         }
@@ -10381,6 +10450,8 @@ setInterval(() => {
       status: t.status || 'idle',
       lastOutputTime: t.lastOutputTime,
       lastInputTime: t.lastInputTime,
+      resizeRedrawOnly: t.resizeRedrawOnly === true,
+      restoreReplayPending: t.restoreReplayPending === true,
       // 入力待ちへの入力直後でアプリが画面を描き直していない間は、入力前の画面を返し、
       // 識別値は返さない（issue #623）。
       lastLines: reportedScreen.lastLines,

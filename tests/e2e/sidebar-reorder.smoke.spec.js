@@ -259,7 +259,7 @@ test('長いカード見出しを1行で省略し全文をtitleに残す', async
         await expect(longLabel).toHaveAttribute('title', 'とても長いアドオンカードの見出しを省略表示して全文を確認する');
         expect(await longLabel.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
 
-        // 件数1つは同じ行、2つは操作群ごと次行へ送る。
+        // 件数は別段にまとめ、見出しと操作群は幅・件数によらず同じ行に保つ。
         for (const counts of [['入力待ち 1'], ['入力待ち 1', '異常 1']]) {
           const layout = await win.evaluate(counts => {
             const section = document.getElementById('resident-agents');
@@ -276,7 +276,7 @@ test('長いカード見出しを1行で省略し全文をtitleに残す', async
             const controls = section.querySelector('.sidebar-section-controls').getBoundingClientRect();
             return { sameRow: label.top < controls.bottom && controls.top < label.bottom };
           }, counts);
-          expect(layout.sameRow).toBe(width === 330 || counts.length === 1);
+          expect(layout.sameRow).toBe(true);
         }
       } finally { await restoreWidth(); }
     }

@@ -40,7 +40,7 @@
     const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
     const time = at => new Date(at).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
     let result = null, threads = [], agents = [], supported = false, visible = false, selected = undefined;
-    let focusPending = false, explicitNew = false, unreadBoundary = null;
+    let focusPending = false, explicitNew = false, unreadBoundary = null, unreadDivider = null, reopenPending = false;
     let scrollPosition = 0, followBottom = true, listPosition = 0;
     const threadNodes = new Map(), contentKeys = new WeakMap();
     let generation = 0, timer = null, read = null, lastUnread = 0, sidebarBody = null, sidebarSummary = null;
@@ -203,8 +203,19 @@
     function renderMessages(thread, opening) {
       const near = opening || followBottom;
       const oldCount = current?.id === thread.id ? current.messages.length : 0;
-      if (currentId !== thread.id) { messages.replaceChildren(); contentKeys.delete(messages); messageNodes.clear(); currentId = thread.id; unreadBoundary = thread.messages.length > (read?.[thread.id] || 0) ? (read?.[thread.id] || 0) + 1 : null; }
-      if (!opening && !near && unreadBoundary === null && thread.messages.length > oldCount) unreadBoundary = oldCount + 1;
+      const readCount = read?.[thread.id] || 0;
+      const added = thread.messages.length > oldCount;
+      // 開き直しでは既存の本文にも区切りを置き直し、既読の古い区切りは次の新着で外す。
+      if (opening || reopenPending || (added && readCount >= oldCount)) {
+        unreadDivider?.remove(); unreadDivider = null; unreadBoundary = null;
+      }
+      if (currentId !== thread.id) { messages.replaceChildren(); contentKeys.delete(messages); messageNodes.clear(); currentId = thread.id; }
+      if (opening || reopenPending) {
+        unreadBoundary = thread.messages.length > readCount ? readCount + 1 : null;
+      } else if (added && unreadBoundary === null && (!near || (messages.getClientRects && !messages.getClientRects().length))) {
+        unreadBoundary = readCount + 1;
+      }
+      reopenPending = false;
       let record = false, previousDay = '';
       for (const message of thread.messages) {
         const day = new Date(message.at).toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric' });
@@ -212,7 +223,6 @@
         if (!entry) {
           if (day !== previousDay) messages.append(el('div', 'resident-room-divider', day));
           if (M.recordOnly(message) && !record) messages.append(el('div', 'resident-room-divider', 'ここから先は記録だけで、誰にも届きません'));
-          if (message.seq === unreadBoundary) messages.append(el('div', 'resident-room-divider', 'ここから新着'));
           const article = el('article', `resident-room-message${message.author.kind === 'human' ? ' is-human' : ''}`); article.dataset.seq = message.seq;
           const meta = el('header'); const at = el('time', '', time(message.at)); at.dateTime = new Date(message.at).toISOString(); at.title = new Date(message.at).toLocaleString('ja-JP');
           meta.append(el('strong', '', message.author.kind === 'human' ? '利用者' : message.author.name), el('span', '', message.author.kind === 'human' ? '人' : '常駐'), at);
@@ -220,6 +230,10 @@
           for (const part of M.splitMentions(message.text, message.mentions)) body.append(el('span', part.mention ? 'resident-room-mention' : '', part.text));
           const notes = el('div', 'resident-room-warning'); article.append(meta, body, notes); messages.append(article);
           entry = { article, notes, noteKey: '' }; messageNodes.set(message.seq, entry);
+        }
+        if (message.seq === unreadBoundary && !unreadDivider) {
+          unreadDivider = el('div', 'resident-room-divider', 'ここから新着');
+          messages.insertBefore(unreadDivider, entry.article);
         }
         const notes = M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
         if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', '', n))); entry.noteKey = key; }
@@ -386,7 +400,7 @@
         if (!value) rememberPosition();
         visible = value; focusPending = value; generation++; syncSidebar(); closeOptions();
         if (timer) cancel(timer); timer = null;
-        if (value) { restorePosition(); timer = every(requestRefresh, 5000); requestRefresh(); }
+        if (value) { reopenPending = true; restorePosition(); timer = every(requestRefresh, 5000); requestRefresh(); }
       },
       focus() { (compose.hidden ? heading : input).focus(); },
       focusRow() { if (row.hidden) return false; rowButton.focus(); return true; },

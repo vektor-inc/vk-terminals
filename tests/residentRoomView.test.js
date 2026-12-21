@@ -168,6 +168,109 @@ test('A2: 末尾を追う連続新着には区切りを増やさず、離れた�
   assert.equal(messages.children.filter(n => n.textContent === 'ここから新着').length, 1);
   f.view.setVisible(false);
 });
+// 区切りの本数だけでなく、直後の発言番号まで検証する。
+function assertUnreadBoundary(messages, seq) {
+  const dividers = messages.children.filter(n => n.textContent === 'ここから新着');
+  assert.equal(dividers.length, seq === null ? 0 : 1);
+  if (seq !== null) assert.equal(messages.children[messages.children.indexOf(dividers[0]) + 1].dataset.seq, seq);
+}
+function roomBody(count) {
+  const body = thread('a');
+  body.messages = Array.from({ length: count }, (_, index) => ({ ...body.messages[0], seq: index + 1 }));
+  return body;
+}
+const roomListing = count => ({ ...listing, threads: [{ ...listing.threads[0], messageCount: count }] });
+for (const initialRead of [1, 0]) test(`A9: 開き直しで最初の未読へ区切りを移す（前の区切り${initialRead ? 'なし' : 'あり'}）`, async () => {
+  const f = fixture(JSON.stringify({ a: initialRead }));
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
+  await openThread(f, roomListing(1), roomBody(1));
+  assertUnreadBoundary(messages, initialRead ? null : 1);
+  f.view.setVisible(false);
+  // 非表示中の通知では本文を読まず、開き直してから区切りを決める。
+  f.handlers['resident-room:changed'](); await pause();
+  await answer(f, 'resident-room:list', roomListing(3));
+  await openThread(f, roomListing(3), roomBody(3));
+  assertUnreadBoundary(messages, 2);
+  await refreshThread(f, roomListing(3), roomBody(3));
+  assertUnreadBoundary(messages, 2);
+  f.view.setVisible(false);
+});
+test('A9: 読み終えて上へ戻った後の新着へ区切りを移す', async () => {
+  const f = fixture(JSON.stringify({ a: 0 }));
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
+  await openThread(f, roomListing(1), roomBody(1));
+  assertUnreadBoundary(messages, 1);
+  messages.scrollTop = 900; await messages.fire('scroll');
+  messages.scrollTop = 100; await messages.fire('scroll');
+  await refreshThread(f, roomListing(2), roomBody(2));
+  assertUnreadBoundary(messages, 2);
+  await refreshThread(f, roomListing(3), roomBody(3));
+  assertUnreadBoundary(messages, 2);
+  f.view.setVisible(false);
+});
+test('A9: 開いたときの区切りを読んで末尾を追い続けても増やさない', async () => {
+  const f = fixture(JSON.stringify({ a: 0 }));
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
+  await openThread(f, roomListing(1), roomBody(1));
+  assertUnreadBoundary(messages, 1);
+  for (let count = 2; count <= 4; count++) {
+    await refreshThread(f, roomListing(count), roomBody(count));
+    assertUnreadBoundary(messages, null);
+  }
+  f.view.setVisible(false);
+});
+test('A9: 本文非表示中の新着に区切りを置き、描画済みの未読も開き直しで保持する', async () => {
+  const f = fixture(JSON.stringify({ a: 1 }));
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
+  await openThread(f, roomListing(1), roomBody(1));
+  messages.getClientRects = () => [];
+  await refreshThread(f, roomListing(3), roomBody(3));
+  assertUnreadBoundary(messages, 2);
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム、新着 2 件');
+  f.view.setVisible(false);
+  messages.getClientRects = () => [{}];
+  await openThread(f, roomListing(3), roomBody(3));
+  assertUnreadBoundary(messages, 2);
+  f.view.setVisible(false);
+});
+test('A9: 途中の位置で開き直しても区切りと表示位置を保つ', async () => {
+  const f = fixture(JSON.stringify({ a: 0 }));
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
+  await openThread(f, roomListing(2), roomBody(2));
+  messages.scrollTop = 120; await messages.fire('scroll');
+  await refreshThread(f, roomListing(3), roomBody(3));
+  assertUnreadBoundary(messages, 3);
+  f.view.setVisible(false); messages.scrollTop = 0;
+  await openThread(f, roomListing(3), roomBody(3));
+  assert.equal(messages.scrollTop, 120);
+  assertUnreadBoundary(messages, 3);
+  f.view.setVisible(false);
+});
+test('A9: 自分の投稿とスレッド切替で区切りを持ち越さない', async () => {
+  const f = fixture(JSON.stringify({ a: 0, b: 0 }));
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
+  await openThread(f);
+  assertUnreadBoundary(messages, 1);
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '返事';
+  const posting = f.nodes.find(n => n.tag === 'button' && n.textContent === '送信').fire('click');
+  await answer(f, 'resident-room:post', { ok: true, thread: 'a', seq: 2 }); await posting;
+  const body = roomBody(2); body.messages[1].author = { kind: 'human' };
+  const data = { ...listing, threads: [{ ...listing.threads[0], messageCount: 2 }, listing.threads[1]] };
+  await answer(f, 'resident-room:list', data);
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+  assertUnreadBoundary(messages, null);
+  await f.nodes.find(n => n.dataset.threadId === 'b').fire('click'); await pause();
+  await answer(f, 'resident-room:list', data);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  assertUnreadBoundary(messages, 1);
+  f.view.setVisible(false);
+});
 test('A3: 本文が非表示なら末尾判定が真でも未読を減らさない', async () => {
   const f = fixture(JSON.stringify({ a: 0, b: 0 }));
   const messages = byClass(f, 'resident-room-messages');
@@ -183,6 +286,7 @@ test('A4: 空で開いた画面には最初の相談を自動選択する', asyn
   await answer(f, 'resident-room:list', { ...listing, threads: [] });
   await refreshThread(f);
   assert.equal(byClass(f, 'resident-room-messages').children.some(n => n.tag === 'article'), true);
+  assertUnreadBoundary(byClass(f, 'resident-room-messages'), 1);
   f.view.setVisible(false);
 });
 for (const mode of ['explicit', 'draft']) test(`A4: ${mode} の新規入力は相談到着後も保持する`, async () => {

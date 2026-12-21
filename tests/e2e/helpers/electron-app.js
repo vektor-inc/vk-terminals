@@ -28,7 +28,6 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { observeLaunch } = require('./launch-diagnostics');
 const { _electron } = require('@playwright/test');
 
 const repoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -246,14 +245,14 @@ async function launchApp({ port, prefix, env = {}, unsetEnv = [], config = {}, l
     launchEnv.USERPROFILE = tmpHome;
     launchEnv.VK_TERMINALS_API_PORT = String(port);
 
-    app = await runStage(budget, 'electron-launch', (fnTimeoutMs) => observeLaunch(() => _electron.launch({
+    app = await runStage(budget, 'electron-launch', (fnTimeoutMs) => _electron.launch({
       // --force-device-scale-factor を付けない理由は launchApp 冒頭のコメントを参照（issue #357）。
       // entry は起動する入口（既定は '.' ＝ main.js）。組み込み用の入口を試す spec だけが別のファイルを渡す。
       args: [...(launchAi ? [entry] : [entry, '--no-claude']), ...(isolatedProfile ? [`--user-data-dir=${path.join(tmpRoot, 'profile')}`] : [])],
       cwd: repoRoot,
       timeout: fnTimeoutMs,
       env: launchEnv,
-    })));
+    }));
     const win = await runStage(budget, 'first-window', (fnTimeoutMs) => app.firstWindow({ timeout: fnTimeoutMs }));
     // tmpHome は HOME 隔離先そのもの。ペインの cwd や設定ファイルの場所を
     // expect で参照する spec があるため、tmpRoot と併せて返す。

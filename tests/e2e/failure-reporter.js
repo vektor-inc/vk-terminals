@@ -1,6 +1,5 @@
 'use strict';
 
-const { readDiagnostic } = require('./helpers/launch-diagnostics');
 const path = require('node:path');
 
 // エラーには画面本文や環境情報も含まれるため、一致した文字列も出力しない。
@@ -69,11 +68,6 @@ function location({ file, line }) {
 module.exports = class FailureReporter {
   failures = new Map();
   globalError;
-  launchFailure;
-
-  onStdOut(chunk) {
-    if (!this.launchFailure) this.launchFailure = readDiagnostic(chunk);
-  }
 
   onError(error) {
     this.globalError ??= diagnosis(error);
@@ -107,6 +101,5 @@ module.exports = class FailureReporter {
     if (flaky) console.log('[e2e] flaky', flaky);
     if (this.globalError) console.log('[e2e] global', this.globalError);
     if (failed) console.log('[e2e] failed', failed);
-    if (this.launchFailure) console.log('[e2e] electron-launch', this.launchFailure);
   }
 };

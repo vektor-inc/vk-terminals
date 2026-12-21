@@ -10,6 +10,43 @@ async function waitForSidebarReady(win) {
   });
 }
 
+test('起動・全体再描画では滑り込まず、メニューボタンの開閉ではアニメーションする', async () => {
+  const context = await launchAppAndWait({ isolatedProfile: true, port: await getFreePort(), prefix: 'vkt-reorder-launch-' });
+  const { win } = context;
+  try {
+    // 再読み込み前に監視を仕込み、起動直後に始まる遷移も取り逃さない。
+    await win.addInitScript(() => {
+      window.sidebarTransitions = [];
+      document.addEventListener('transitionrun', event => {
+        if (event.target.id === 'sidebar') window.sidebarTransitions.push(event.propertyName);
+      }, true);
+    });
+    await win.reload();
+    await waitForSidebarReady(win);
+    expect(await win.evaluate(() => window.sidebarTransitions)).toEqual([]);
+
+    // サイドバーを組み直す経路も、開いた状態から描画を始める。
+    await win.evaluate(() => {
+      document.getElementById('sidebar').remove();
+      addonWidgetViewController = null;
+      render();
+    });
+    await waitForSidebarReady(win);
+    expect(await win.evaluate(() => window.sidebarTransitions)).toEqual([]);
+
+    // 利用者の閉じる・開く操作は両方とも transform の遷移を残す。
+    for (const expanded of ['false', 'true']) {
+      await win.evaluate(() => { window.sidebarTransitions = []; });
+      await win.locator('#menu-btn').click();
+      await expect(win.locator('#menu-btn')).toHaveAttribute('aria-expanded', expanded);
+      await expect.poll(() => win.evaluate(() => window.sidebarTransitions)).toContain('transform');
+      await win.evaluate(async () => {
+        await Promise.all(document.getElementById('sidebar').getAnimations().map(animation => animation.finished));
+      });
+    }
+  } finally { await closeApp(context); }
+});
+
 test('サイドバーの設定越え・非表示の飛び越し・端のフォーカスと再読み込み後の保持', async () => {
   const context = await launchAppAndWait({ isolatedProfile: true, port: await getFreePort(), prefix: 'vkt-reorder-' });
   const { win } = context;

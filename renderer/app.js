@@ -6538,6 +6538,8 @@ function render() {
   // レビュー指摘・LOW）。
   hideTermLinkTooltip();
   const root = document.getElementById('root');
+  // 描画途中のスタイル計算で閉状態が確定し、起動時にも開く遷移が走るのを防ぐ。
+  root.classList.toggle('sidebar-open', sidebarOpen);
   const sidebar = ensureSidebar(root);
   const newContent = renderGrid(tree);
   // セットアップ状況のパネルがあるときだけ、グリッドの右（または上端の帯の下）に並べる。
@@ -6551,7 +6553,6 @@ function render() {
     root.replaceChildren(sidebar, ...mainNodes, internalBrowserSidebar);
   }
   ensureAddonWidgetView();
-  root.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();
 
   // 格納ペインのコンパクト表示を作り直す（nav が root に付いた後に実行する）。

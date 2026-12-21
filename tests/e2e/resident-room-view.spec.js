@@ -324,3 +324,91 @@ test('A14: IME変換中の読み取り失敗後も下書きと入力操作を保
   await expect(input).toHaveValue('');
   await cdp.detach();
 });
+
+
+// 初回応答を任意に保留し、マシン速度に依存せず読み込み中の操作を検証する。
+async function mountLoadingRoom(page, count, channel = 'list') {
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await page.setContent('<button id="outside">別の操作</button><main id="room-host" style="display:flex;height:700px"></main>');
+  await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
+  for (const file of ['residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
+  await page.evaluate(({ count, channel }) => {
+    const threads = Array.from({ length: count }, (_, i) => ({ id: `t${i}`, title: `相談 ${i}`, messageCount: 1, updatedAt: 1 }));
+    window.roomCalls = [];
+    let release, held = true;
+    const gate = new Promise(resolve => { release = resolve; });
+    window.releaseRoom = (fail = false) => { held = false; release(fail); };
+    const ipc = { on() {}, async invoke(name, value) {
+      roomCalls.push({ name, value });
+      if (name === `resident-room:${channel}` && held) {
+        window.roomReadPending = true;
+        // 最低400msと明示解放の両方を待ち、初回読み取りの遅延を再現する。
+        const [fail] = await Promise.all([gate, new Promise(resolve => setTimeout(resolve, 400))]);
+        if (fail) return { ok: false, message: '初回の読み取り失敗' };
+      }
+      if (name === 'resident-room:list') return { ok: true, threads, corrupt: [], unavailable: [] };
+      return { ok: true, thread: { id: value, title: `相談 ${value.slice(1)}`, messages: [{ seq: 1, at: 1, author: { kind: 'human' }, text: value, mentions: [] }], deliveries: [] } };
+    } };
+    window.roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    document.getElementById('room-host').append(roomView.element);
+    roomView.setVisible(true);
+  }, { count, channel });
+  await expect.poll(() => page.evaluate(() => window.roomReadPending)).toBe(true);
+}
+
+// @title 初回読み込み中の入力消失を防ぐ
+// @step 一覧または本文の初回応答を保留し、読み終わってから入力して再取得・再表示する。
+// @check 読み込み中は入力できず、確定後の下書き・選択範囲・フォーカスを保持する。
+for (const [count, channel] of [[0, 'list'], [2, 'list'], [2, 'read']]) test(`E3: ${count}スレッド・${channel}の初回応答と下書き`, async ({ page }) => {
+  await mountLoadingRoom(page, count, channel);
+  const input = page.locator('.resident-room textarea');
+  // 応答を解放する前の DOM 状態を直接調べ、assertion の待ちで競合を隠さない。
+  expect(await input.isVisible()).toBe(false);
+  await expect(page.locator('.resident-room-messages')).toHaveText('読み込んでいます…');
+  await page.evaluate(() => releaseRoom());
+  await expect(input).toBeVisible(); await expect(input).toBeFocused();
+  await input.fill('読み込み直後の下書き');
+  await input.evaluate(node => node.setSelectionRange(2, 5));
+  await page.evaluate(() => roomView.refresh());
+  await expect.poll(() => page.evaluate(() => roomCalls.filter(c => c.name === 'resident-room:list').length)).toBeGreaterThanOrEqual(2);
+  await expect(input).toHaveValue('読み込み直後の下書き');
+  await page.evaluate(() => { roomView.setVisible(false); roomView.setVisible(true); });
+  await expect(input).toBeFocused(); await expect(input).toHaveValue('読み込み直後の下書き');
+  expect(await input.evaluate(node => [node.selectionStart, node.selectionEnd])).toEqual([2, 5]);
+});
+
+// @title 初回読み込みの失敗から回復する
+// @step 初回応答を失敗させて再取得する。
+// @check 失敗中は入力を隠し、回復後は入力できる。
+for (const channel of ['list', 'read']) test(`E3: ${channel}の初回失敗から回復`, async ({ page }) => {
+  await mountLoadingRoom(page, 2, channel);
+  await page.evaluate(() => releaseRoom(true));
+  await expect(page.locator('.resident-room-detail')).toContainText('初回の読み取り失敗');
+  await expect(page.locator('textarea')).toBeHidden();
+  await page.evaluate(() => roomView.refresh());
+  await expect(page.locator('textarea')).toBeVisible();
+  await page.locator('textarea').fill('回復後の相談');
+  await expect(page.locator('textarea')).toHaveValue('回復後の相談');
+});
+
+// @title 読み込み中の移動先を保つ
+// @step 応答待ちに閉じる・新規作成・別スレッド選択を行ってから応答を解放する。
+// @check 古い応答がフォーカスや宛先を上書きしない。
+for (const action of ['hide', 'new', 'select']) test(`E3: 初回読み込み中の${action}`, async ({ page }) => {
+  await mountLoadingRoom(page, 2, action === 'hide' ? 'list' : 'read');
+  if (action === 'hide') {
+    await page.evaluate(() => roomView.setVisible(false));
+    await page.locator('#outside').focus();
+  } else if (action === 'new') await page.getByRole('button', { name: '新しいスレッドを始める', exact: true }).click();
+  else await page.locator('[data-thread-id="t1"]').click();
+  await page.evaluate(() => releaseRoom());
+  await expect.poll(() => page.evaluate(() => roomCalls.filter(c => c.name === 'resident-room:list').length)).toBeGreaterThanOrEqual(2);
+  if (action === 'hide') await expect(page.locator('#outside')).toBeFocused();
+  else {
+    const input = page.locator('textarea');
+    await expect(input).toBeVisible(); await expect(input).toBeFocused();
+    await expect(page.locator('label')).toHaveText(action === 'new' ? '新しいスレッドを始める' : '「相談 1」への返事');
+    await input.fill('選んだ宛先の下書き'); await page.evaluate(() => roomView.refresh());
+    await expect(input).toHaveValue('選んだ宛先の下書き');
+  }
+});

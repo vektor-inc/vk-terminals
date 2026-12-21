@@ -66,13 +66,15 @@
     const detailHeader = el('header', 'resident-room-header');
     const back = button('スレッド一覧へ', () => { section.classList.remove('show-detail'); list.querySelector('[aria-current="true"]')?.focus(); }, 'settings-secondary-button resident-room-back');
     const title = el('h3');
-    const stop = button('スレッドを止める', stopThread);
+    const stop = button('スレッドを止める', stopThread); stop.hidden = true;
     detailHeader.append(back, title, stop);
     const alert = el('p', 'resident-room-error'); alert.setAttribute('role', 'alert'); alert.hidden = true;
     const band = el('div', 'resident-room-band'); band.hidden = true;
     const messages = el('div', 'resident-room-messages'); messages.tabIndex = 0;
+    messages.append(el('p', '', '読み込んでいます…'));
     const jump = button('', () => { bottom(); markRead(); }); jump.hidden = true;
-    const compose = el('form', 'resident-room-compose');
+    // 宛先の確定前に入力すると、未確定キーの下書きが初回描画で失われる。
+    const compose = el('form', 'resident-room-compose'); compose.hidden = true;
     const label = el('label'); label.htmlFor = 'resident-room-input';
     const input = el('textarea'); input.id = 'resident-room-input'; input.rows = 2;
     input.setAttribute('role', 'combobox'); input.setAttribute('aria-autocomplete', 'list'); input.setAttribute('aria-controls', 'resident-room-options'); input.setAttribute('aria-expanded', 'false');
@@ -189,7 +191,7 @@
       // 遅れて届いた操作の応答で、読み取り失敗を新規入力へ変えない。
       if (loadFailed) return;
       const closed = M.blocked(current);
-      compose.hidden = closed || result?.ok === false;
+      compose.hidden = selected === undefined || closed || result?.ok === false;
       stop.hidden = !current || closed || result?.ok === false;
       const focusedInput = document.activeElement === input;
       band.hidden = !closed;

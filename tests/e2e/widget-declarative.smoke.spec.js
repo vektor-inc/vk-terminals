@@ -1144,7 +1144,7 @@ test('サイドバー: 長いメニュー見出しは 200px 幅で省略し、�
   const sidebar = win.locator('#sidebar');
   let originalWidth = null;
   try {
-    const menuInner = win.locator('.sidebar-menu-inner');
+    const menuInner = win.locator('#sidebar-menu');
     const section = menuInner.locator('.sidebar-section-card').filter({ hasText: longTitle });
     await expect(section).toBeVisible({ timeout: 10_000 });
     await expect(section).toHaveAttribute('id', 'sidebar-menu-section-config-0');

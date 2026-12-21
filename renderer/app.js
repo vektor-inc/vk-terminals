@@ -3289,6 +3289,7 @@ function createSidebarSectionHeader(section, options) {
       sidebarSectionsCollapsed[sectionId] = nowCollapsed;
       writeSectionCollapsed(sectionId, nowCollapsed);
     });
+    VKSidebarReorder.addControls(section, controlGroup, toggleLabelText);
     controlGroup.appendChild(toggle);
   }
 
@@ -3305,17 +3306,10 @@ function updateSidebarSectionToggle(toggle, labelText, open) {
 function renderSidebarMenu() {
   const nav = document.getElementById('sidebar-menu');
   if (!nav) return;
-  // メニューは専用の内側コンテナ（.sidebar-menu-inner）だけを作り直す。
-  // 格納ペイン（#pane-stash）は nav の別の子として同居させ、ここでは touch しない。
-  // これにより格納ペインの xterm 要素がメニュー再描画のたびに detach されるのを防ぐ（issue #89）。
-  let inner = nav.querySelector('.sidebar-menu-inner');
-  if (!inner) {
-    inner = document.createElement('div');
-    inner.className = 'sidebar-menu-inner';
-    nav.insertBefore(inner, nav.firstChild);
-  }
-  inner.replaceChildren();
-
+  const restoreFocus = VKSidebarReorder.captureFocus();
+  nav.querySelectorAll('[data-sidebar-menu-item]').forEach(node => node.remove());
+  const inner = document.createDocumentFragment();
+  const plainIndexes = new Map();
   const sourceSectionIndexes = new Map();
   for (let sectionIndex = 0; sectionIndex < sidebarMenuSections.length; sectionIndex++) {
     const section = sidebarMenuSections[sectionIndex];
@@ -3326,6 +3320,11 @@ function renderSidebarMenu() {
 
     // title 省略は、前後のメニューへ馴染ませるプレーンリストという公開仕様。
     if (!section?.title) {
+      const source = typeof section?.source === 'string' ? section.source : `source-missing-${sectionIndex}`;
+      const index = plainIndexes.get(source) || 0;
+      plainIndexes.set(source, index + 1);
+      list.id = `sidebar-menu-plain-${encodeSidebarSectionIdPart(source)}-${index}`;
+      list.dataset.sidebarMenuItem = String(sectionIndex);
       inner.appendChild(list);
       continue;
     }
@@ -3342,6 +3341,7 @@ function renderSidebarMenu() {
     const sectionEl = document.createElement('div');
     const sectionId = `sidebar-menu-section-${encodeSidebarSectionIdPart(source)}-${sourceIndex}`;
     sectionEl.id = sectionId;
+    sectionEl.dataset.sidebarMenuItem = String(sectionIndex);
     sectionEl.className = 'sidebar-section sidebar-section-card';
     list.id = `${sectionId}-body`;
     list.classList.add('sidebar-section-body');
@@ -3358,6 +3358,9 @@ function renderSidebarMenu() {
     inner.appendChild(sectionEl);
   }
 
+  nav.appendChild(inner);
+  VKSidebarReorder.refresh();
+  restoreFocus();
   applyUsageBadge();
 }
 
@@ -3524,13 +3527,12 @@ function createSidebar() {
   nav.className = 'sidebar-menu';
   nav.setAttribute('aria-label', 'メインメニュー');
 
-  // メニュー内側（renderSidebarMenu が作り直す対象）
+  // 既存の境界を残し、追加メニューのカード自体は nav 直下で並べる。
   const inner = document.createElement('div');
   inner.className = 'sidebar-menu-inner';
   nav.appendChild(inner);
 
-  // 設定 / タスクセクション / 格納ペインセクション（renderSidebarMenu の再構築対象外・別管理）
-  // 設定は従来どおりユーザー追加メニューの後ろへ置き、その次にタスクを並べる。
+  // 警告は並べ替えから除外し、スクロール領域の先頭に置く。
   const restartNotice = document.createElement('div');
   restartNotice.id = 'sidebar-restart-required';
   restartNotice.className = 'sidebar-restart-required sidebar-section-card';
@@ -3560,6 +3562,7 @@ function createSidebar() {
 
   aside.appendChild(nav);
   aside.appendChild(createSidebarResizer());
+  VKSidebarReorder.observe(aside);
   return aside;
 }
 

@@ -5230,3 +5230,34 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 /* 共通の二次ボタンより優先し、削除の危険色を保つ。 */
 .resident-modal .settings-content-apitoken-btn-danger { background: #da3633; color: #fff; --vktm--color--border-override: #f85149; }
 .resident-modal .settings-content-apitoken-btn-danger:hover { background: #f85149; }
+
+/* Sidebar reorder controls
+   ========================================================================== */
+.sidebar-reorder-controls { display: inline-flex; gap: 0; margin-right: 4px; }
+.sidebar-reorder-controls[hidden] { display: none; }
+.sidebar-reorder-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--vktm--color--text-muted, #8b949e);
+  cursor: pointer;
+}
+.sidebar-reorder-button[aria-disabled="true"] { opacity: .35; cursor: default; }
+.sidebar-reorder-button:focus-visible {
+  outline: var(--vktm--outline--focus-ring);
+  outline-offset: var(--vktm--outline-offset--focus-ring);
+}
+.sidebar-reorder-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.sidebar-section-header:has(.sidebar-reorder-controls) .sidebar-section-label { white-space: normal; }

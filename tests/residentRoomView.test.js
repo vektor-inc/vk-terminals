@@ -51,3 +51,69 @@ test('変換中の送信キーを無視し、Enter単独は改行に任せる', 
   assert.equal(prevented, 0);
   await pause(); f.pending.shift().resolve({ ok: true, threads: [] });
 });
+
+const thread = (id, text = id) => ({ id, title: id, messages: [{ seq: 1, at: 1, author: { kind: 'resident', name: id }, text, mentions: [] }], deliveries: [] });
+const listing = { ok: true, threads: ['a', 'b'].map(id => ({ id, title: id, updatedAt: 1, messageCount: 1 })), corrupt: [], unavailable: [] };
+async function answer(f, name, response) {
+  const item = f.pending.shift(); assert.equal(item?.name, name); item.resolve(response); await pause();
+}
+test('選択変更を追い越した古い本文は描画せず、後から選んだ本文を表示する', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  assert.equal(f.pending[0].value, 'a');
+  const target = f.nodes.find(n => n.dataset.threadId === 'b'); await target.fire('click');
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a', '古い応答') });
+  assert.equal(f.nodes.some(n => n.textContent === '古い応答'), false);
+  await answer(f, 'resident-room:list', listing);
+  assert.equal(f.pending[0].value, 'b');
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b', '新しい応答') });
+  assert.equal(f.nodes.some(n => n.textContent === '新しい応答'), true);
+  f.view.setVisible(false);
+});
+test('投稿の応答待ちに別スレッドへ移っても、別の下書きを消さない', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = 'Aへの下書き'; await input.fire('input');
+  const posted = f.nodes.find(n => n.tag === 'button' && n.textContent === '送信').fire('click');
+  const post = f.pending.shift(); assert.equal(post.name, 'resident-room:post');
+  await f.nodes.find(n => n.dataset.threadId === 'b').fire('click'); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  input.value = 'Bへの下書き'; await input.fire('input');
+  post.resolve({ ok: true, thread: 'a', seq: 2 }); await posted;
+  assert.equal(input.value, 'Bへの下書き');
+  f.view.setVisible(false); await pause();
+  await answer(f, 'resident-room:list', listing);
+});
+
+test('外から止まったスレッドは入力と停止操作を隠し、未送信の下書きを読める形で残す', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '残したい文章'; await input.fire('input');
+  f.handlers['resident-room:changed'](); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), stopped: true } });
+  assert.equal(f.nodes.find(n => n.tag === 'form').hidden, true);
+  assert.equal(f.nodes.find(n => n.tag === 'button' && n.textContent === 'スレッドを止める').hidden, true);
+  assert.equal(f.nodes.some(n => n.textContent === '下書き（未送信）: 残したい文章'), true);
+  assert.equal(input.value, '残したい文章');
+  assert.equal(f.nodes.filter(n => n.tag === 'article').length, 1, '更新で発言ノードを作り直さない');
+  f.view.setVisible(false);
+});
+test('停止中候補はaria-disabledを持ち、上下キーとTabで選ばれない', async () => {
+  const f = fixture();
+  f.view.syncSidebar({ body: f.doc.createElement('div'), summary: f.doc.createElement('span'), availability: { supported: true },
+    definitions: [{ id: 'stop', name: '停止役' }, { id: 'run', name: '稼働役' }], states: new Map([['stop', { status: 'stopped' }]]) });
+  f.view.setVisible(true); await pause(); await answer(f, 'resident-room:list', { ok: true, threads: [] });
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '@'; input.selectionStart = 1; await input.fire('input');
+  const stopped = f.nodes.find(n => n.attrs.role === 'option' && n.attrs['aria-disabled'] === 'true');
+  assert.equal(stopped.textContent, '停止役（停止中）');
+  const event = key => ({ key, preventDefault() {}, stopPropagation() {} });
+  assert.equal(input.attrs['aria-activedescendant'], 'resident-room-option-1');
+  await input.fire('keydown', event('ArrowDown')); assert.equal(input.attrs['aria-activedescendant'], 'resident-room-option-1');
+  input.setSelectionRange = () => {}; await input.fire('keydown', event('Tab'));
+  assert.equal(input.value, '@稼働役 ');
+  f.view.setVisible(false);
+});

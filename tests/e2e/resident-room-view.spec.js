@@ -13,7 +13,7 @@ for (const engine of ['claude', 'codex']) {
     test.setTimeout(240000);
     let running;
     try {
-      running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-room-view-', launchAi: true, env: { SHELL: '/bin/zsh' },
+      running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-room-view-', isolatedProfile: true, launchAi: true, env: { SHELL: '/bin/zsh' },
         config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }),
         seedHome: home => seedRoom(home, [{ id: 'room-view-a', name: '相談役A', role: '調査', persona: '丁寧', engine, model: engine === 'claude' ? 'sonnet' : 'gpt-5.4', knowledge: [] }]),
       });
@@ -21,7 +21,7 @@ for (const engine of ['claude', 'codex']) {
       await expect.poll(() => readJsonLines(path.join(tmpHome, 'launches.jsonl')).length).toBeGreaterThanOrEqual(1);
       const run = async text => {
         const file = path.join(tmpHome, 'room-results.json'); fs.rmSync(file, { force: true });
-        const thread = await win.evaluate(() => selectedRoomThreadForTest());
+        const thread = await win.evaluate(async () => (await VKIpc.invoke('resident-room:list')).threads[0].id);
         fs.writeFileSync(path.join(tmpHome, 'trigger.json'), JSON.stringify({ as: '相談役A', steps: [{ tool: 'post_to_room', args: { thread, text } }] }));
         let response;
         await expect.poll(() => { try { response = JSON.parse(fs.readFileSync(file, 'utf8')); return response[1]?.body?.ok; } catch { return false; } }, { timeout: 90000 }).toBe(true);
@@ -30,8 +30,6 @@ for (const engine of ['claude', 'codex']) {
       const before = await win.evaluate(async () => {
         await addPane(null, { noClaude: true });
         const stashed = await addPane(null, { noClaude: true }); stashPane(stashed.paneId);
-        // アプリ内部の状態ではなく、公開IPCからテストの対象スレッドを取る。
-        window.selectedRoomThreadForTest = async () => (await VKIpc.invoke('resident-room:list')).threads[0].id;
         return { order: tree.order.slice(), stash: tree.stashOrder.slice() };
       });
       await win.evaluate(() => setSidebarOpen(true));

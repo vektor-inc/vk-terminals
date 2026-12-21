@@ -368,7 +368,7 @@ function syncInternalBrowserLayout() {
     else if (child.dataset?.wideHidden) { child.style.display = ''; delete child.dataset.wideHidden; }
   }
   syncInternalBrowserWideToggle(browserWide);
-  const grid = root.querySelector('.grid');
+  const grid = root.querySelector('.grid, .resident-room');
   const gridStyle = grid ? getComputedStyle(grid) : null;
   const gridMinimumWidth = gridStyle ? Math.max(
     parseFloat(gridStyle.minWidth) || 0,
@@ -3590,9 +3590,9 @@ function createSidebar() {
 // 一覧の組み立てと更新は renderer/residentSidebar.js が持ち、ここでは画面全体の部品（ペイン・確認・編集画面）を渡す。
 function createResidentAgentsGroup() {
   residentRoomView = VKResidentRoomView.create({
-    document, ipc: VKIpc, storage: localStorage,
+    document, ipc: VKIpc, storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
     onOpen: showResidentRoom,
-    onHide: () => { hideResidentPane({ focus: 'caller' }); if (sidebarOpen) residentRoomView.focusRow(); else document.getElementById('menu-btn')?.focus(); },
+    onHide: () => { hideResidentPane({ focus: 'caller' }); if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
     confirmStop: () => openResidentStopConfirmDialog('このスレッドを止めますか？まだ届いていない発言は届かなくなり、以後の発言は記録だけで、誰にも届きません。止めたスレッドは再開できません。', { label: 'スレッドを止める確認', action: '止める' }),
     announce: text => residentSidebar?.announce(text),
   });
@@ -5975,10 +5975,6 @@ function releaseNormalPaneFocusMode() {
   tree.order = orderBeforeFocusMode(originalOrder, tree.order);
 }
 
-// 常駐ペインをエリアいっぱいに表示する。別の表示中のもの（通常ペインの単独表示・ブラウザの広く表示・
-// 別の常駐）があれば切り替える。表示中のものをもう一度選んだらフォーカスだけ移す。
-// preserveSidebar: 左右のサイドバーの開閉を変えない（自動復旧用。利用者が開いた・閉じた状態と、そこにあるフォーカスを動かさない）。
-// keepXtermOpenFor: 再格納しても、格納一覧のターミナルを開いたままにするペインの ID（自動復旧で、入力中のペインの入力欄を残す）。
 // 相談ルームも常駐の表示記録を共有する。端末の ID は作らず、通常ペインの保存・復元を共通にする。
 function showResidentRoom() {
   flushPendingLayoutUpdate();
@@ -6003,6 +5999,10 @@ function showResidentRoom() {
   residentRoomView.focus();
 }
 
+// 常駐ペインをエリアいっぱいに表示する。別の表示中のもの（通常ペインの単独表示・ブラウザの広く表示・
+// 別の常駐）があれば切り替える。表示中のものをもう一度選んだらフォーカスだけ移す。
+// preserveSidebar: 左右のサイドバーの開閉を変えない（自動復旧用。利用者が開いた・閉じた状態と、そこにあるフォーカスを動かさない）。
+// keepXtermOpenFor: 再格納しても、格納一覧のターミナルを開いたままにするペインの ID（自動復旧で、入力中のペインの入力欄を残す）。
 function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepXtermOpenFor = null } = {}) {
   flushPendingLayoutUpdate();
   if (!tree || !terminals[paneId]?.resident) return;

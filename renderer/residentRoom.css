@@ -24,7 +24,7 @@
 .resident-room-divider { text-align: center; padding: 12px; margin-bottom: 24px; font-size: 12px; }
 .resident-room-message .resident-room-warning p { margin-top: 12px; }
 .resident-room-compose { position: relative; padding: 24px; border-top: 1px solid #21262d; display: flex; flex-direction: column; gap: 12px; }
-.resident-room-compose label { font-size: 13px; line-height: 1.3; }
+.resident-room-compose label { margin-bottom: -6px; font-size: 13px; line-height: 1.3; }
 .resident-room-compose textarea { display: block; width: 100%; box-sizing: border-box; min-height: 60px; max-height: 180px; resize: vertical; padding: 10px; background: #161b22; border: 1px solid #8b949e; border-radius: 6px; color: #c9d1d9; font: inherit; line-height: 1.4; }
 .resident-room-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
 .resident-room-compose .resident-room-hint { line-height: 1.4; }
@@ -49,3 +49,15 @@
   .show-detail .resident-room-detail { display: flex; }
   .resident-room-back { display: inline-block; }
 }
+/* サイドバーの行
+   ========================================================================== */
+.resident-room-row { border: 1px solid #21262d; border-radius: var(--vktm--border-radius--md); background: #0d1117; overflow: hidden; }
+.resident-room-row[hidden], .resident-room-row [hidden], .resident-room-unread[hidden] { display: none; }
+.resident-room-row.is-shown { box-shadow: inset 3px 0 0 #388bfd; }
+.resident-room-open { display: block; width: 100%; padding: 8px; border: 0; background: transparent; color: #c9d1d9; font: inherit; text-align: left; cursor: pointer; }
+.resident-room-open:hover { background: #161b22; }
+.resident-room-open:focus-visible { outline: var(--vktm--outline--focus-ring); outline-offset: -2px; }
+.resident-room-row-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.resident-room-row-name { flex: 1; font-size: 12px; font-weight: 700; }
+.resident-room-row-sub { display: block; margin-top: 8px; font-size: 11px; line-height: 1.4; color: #8b949e; }
+.resident-room-shown { font-size: 11px; color: #58a6ff; }

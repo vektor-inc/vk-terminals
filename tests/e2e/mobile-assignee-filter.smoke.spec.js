@@ -205,6 +205,38 @@ test.describe.serial('モバイル版タスク一覧の担当者フィルタ（i
     ({ app, tmpRoot } = await launchMobileFilterApp(port, { widgetFile }));
   });
 
+  test('モバイル: run-ci の注意文を安全に表示・消去し長文を折り返す', async () => {
+    const widget = buildGithubWidget();
+    const item = widget.groups[0].items[0];
+    item.editable = true;
+    item.controls = [{ type: 'select', field: 'reviewRunCi', label: 'run-ci',
+      section: { id: 'review', label: 'レビュー' }, current: 'inherit', options: [
+        { value: 'inherit', label: 'inherit' },
+        { value: 'skip', label: 'skip', note: '<b>注意</b>' + 'x'.repeat(450),
+          command: { action: 'set-review-run-ci', taskId: item.id, to: 'skip', expected: 'inherit' } },
+      ] }];
+    await setupWidget(port, widgetFile, widget);
+    const browser = await chromium.launch();
+    try {
+      const { page } = await openMobile(browser, port);
+      const card = page.locator(`.task-item[data-id="${item.id}"]`);
+      await card.locator('.task-item-edit').click();
+      const select = card.locator('select[data-field="reviewRunCi"]');
+      const note = card.locator('.widget-control-note');
+      await expect(note).toBeHidden();
+      await select.selectOption('skip');
+      await expect(note).toHaveText(item.controls[0].options[1].note);
+      await expect(note.locator('b')).toHaveCount(0);
+      await expect(select).toHaveAttribute('aria-describedby', await note.getAttribute('id'));
+      expect(await note.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await select.selectOption('inherit');
+      await expect(note).toBeHidden();
+      await expect(select).not.toHaveAttribute('aria-describedby', /.+/);
+    } finally {
+      await browser.close();
+    }
+  });
+
   test.afterAll(async () => {
     await closeAppForcefully({ app, tmpRoot });
     // main（統合前）では 4 テストすべてが finally で dataRoot を削除していた。

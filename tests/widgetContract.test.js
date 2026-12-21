@@ -909,3 +909,20 @@ test('キーワード: 不正な target URL とリンクなしはタイトルの
   }
   assert.equal(contract.matchesTaskKeyword({ title: '作業', links: [] }, 'meta/queue'), false);
 });
+
+test('run-ci: 単独・一括操作と項目、note の制限を受理する', () => {
+  const op = { action: 'set-review-run-ci', to: 'skip', expected: 'inherit' };
+  assert.deepEqual(contract.sanitizeCommand({ ...op, taskId: '10' }), { ...op, taskId: '10' });
+  assert.deepEqual(contract.sanitizeBatchCommand({ action: 'apply-batch', taskId: '10', ops: [op] }).ops, [op]);
+  for (const note of ['注意', 'x'.repeat(501), '', '  ', null, 12, {}, false]) {
+    const widget = contract.sanitizeWidget(baseRawWidget({ groups: [{ id: 'g', items: [{ id: '10', editable: true, controls: [{
+      type: 'select', field: 'reviewRunCi', label: 'run-ci', current: 'inherit',
+      options: [{ value: 'inherit', note }, { value: 'run', disabled: true, note }, { value: 'skip', note, command: { ...op, taskId: '10' } }],
+    }] }] }] }));
+    const control = widget.groups[0].items[0].controls[0];
+    assert.equal(control.field, 'reviewRunCi');
+    for (const option of control.options) {
+      assert.equal(option.note, typeof note === 'string' && note.trim() ? note.slice(0, 500) : undefined);
+    }
+  }
+});

@@ -2276,3 +2276,55 @@ test('キーワード: 担当者との AND、子だけ一致、0件の案内と 
   info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });
   assert.equal(info.visibleItems, 1);
 });
+
+test('note: 選択・巻き戻し・再描画と親子説明、HTML の文字表示を保つ', () => {
+  const widget = editableWidgetWithControls({ parentId: 'parent' });
+  widget.groups[0].items.unshift({ id: 'parent', title: '親', controls: [], links: [], badges: [] });
+  const control = widget.groups[0].items[1].controls[0];
+  control.options[0].note = '初期';
+  control.options[1].note = '<b>注意</b>';
+  control.options.push({ value: 'bad', disabled: true, note: '無効' }, { value: 'missing', note: '送れない' });
+  const { groupsEl, view } = makeView();
+  const find = (cls) => groupsEl.querySelectorAll((el) => el.classList.contains(cls))[0];
+  view.render(widget);
+  find('task-item-edit').dispatch('click');
+  view.render(widget);
+  let select = find('widget-control-select');
+  let note = find('widget-control-note');
+  const relationship = select.getAttribute('aria-describedby').split(' ')[1];
+  assert.ok(relationship.startsWith('task-relationship-'));
+  assert.equal(note.textContent, '初期');
+  assert.equal(note.parentNode.tagName, 'DIV');
+  assert.equal(select.parentNode.childNodes[1], select);
+  select.value = 'in-progress'; select.dispatch('change');
+  assert.equal(note.textContent, '<b>注意</b>');
+  assert.equal(note.children.some((el) => el.tagName === 'B'), false);
+  assert.ok(select.getAttribute('aria-describedby').includes(relationship));
+  view.render(widget);
+  select = find('widget-control-select'); note = find('widget-control-note');
+  assert.equal(select.value, 'in-progress');
+  assert.equal(note.textContent, '<b>注意</b>');
+  select.value = 'missing'; select.dispatch('change');
+  assert.equal(select.value, 'in-progress');
+  assert.equal(note.textContent, '<b>注意</b>');
+  select.value = 'bad'; select.dispatch('change');
+  assert.equal(note.textContent, '初期');
+  select.value = 'awaiting-approval'; select.dispatch('change');
+  assert.equal(note.hidden, true);
+  assert.equal(note.textContent, '');
+  assert.ok(!select.getAttribute('aria-describedby').includes(note.id));
+  assert.ok(select.getAttribute('aria-describedby').includes('task-relationship-'));
+});
+
+test('note なし: label と span/select の既存構造に説明を足さない', () => {
+  const { groupsEl, view } = makeView();
+  const widget = editableWidgetWithControls();
+  view.render(widget);
+  groupsEl.querySelectorAll((el) => el.classList.contains('task-item-edit'))[0].dispatch('click');
+  view.render(widget);
+  for (const field of groupsEl.querySelectorAll((el) => el.classList.contains('widget-control'))) {
+    assert.equal(field.tagName, 'LABEL');
+    assert.deepEqual(field.children.map((el) => el.tagName), ['SPAN', 'SELECT']);
+    assert.equal(field.children[1].getAttribute('aria-describedby'), null);
+  }
+});

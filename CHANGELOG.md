@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] タスク編集で run-ci の設定と選択中の注意文の表示に対応（[#754](https://github.com/vektor-inc/vk-terminals/issues/754)）
+
 - [ 機能追加 ] サイドバーのカードを上下の矢印で並べ替え、次回起動時も順序を保持する機能を追加（[#750](https://github.com/vektor-inc/vk-terminals/issues/750)）
 
 - [ 機能追加 ] 常駐エージェントによる作業ペインの見守りに対応し、作業が止まったときやペインを閉じたときに一度だけ知らせ、見守り先をペインと常駐カードに表示（[#733](https://github.com/vektor-inc/vk-terminals/issues/733)）

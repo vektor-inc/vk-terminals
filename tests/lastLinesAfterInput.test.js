@@ -12,7 +12,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const waitingState = require('../renderer/waitingState');
-const { shouldBeepForPaneWaiting } = require('../renderer/statusState');
+const { shouldBeepForPaneWaiting, isResizeRedrawOnly } = require('../renderer/statusState');
 const { createDisplayScreen, stripAnsiForDisplay } = require('../utils/stripAnsi');
 const { createCwdReportReader } = require('../renderer/terminalDisplay');
 const {
@@ -116,6 +116,7 @@ function createHarness() {
     WAITING_SCAN_MAX_CHARS: 8000,
     stripAnsiForDisplay,
     shouldBeepForPaneWaiting,
+    isResizeRedrawOnly,
     waitingExcludeCwdPatterns: [],
     VKShell: { beep: () => beeps.push(now) },
     VKIpc: { on: (name, fn) => { handlers[name] = fn; } },

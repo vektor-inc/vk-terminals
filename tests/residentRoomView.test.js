@@ -12,23 +12,27 @@ test('通知をまとめ、読み取り中は重ねず、最後に一度だけ�
 });
 
 // IPC の応答順序と入力の保持を、ブラウザに依存せず確認する。
-function fixture() {
+function fixture(saved = null) {
   const nodes = [];
   const doc = { activeElement: null, createElement(tag) {
     const node = { tag, className: '', textContent: '', children: [], attrs: {}, dataset: {}, style: {}, listeners: {}, value: '', hidden: false,
       classList: { add() {}, remove() {}, toggle() {} },
-      append(...items) { for (const item of items) { item.parentNode = this; this.children.push(item); } },
+      append(...items) { for (const item of items) { if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item); item.parentNode = this; this.children.push(item); } },
       prepend(item) { item.parentNode = this; this.children.unshift(item); },
       replaceChildren(...items) { this.children = []; this.append(...items); },
+      getAttribute(k) { return this.attrs[k]; },
+      insertBefore(item, before) { if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item); item.parentNode = this; const i = this.children.indexOf(before); this.children.splice(i < 0 ? this.children.length : i, 0, item); },
+      remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(n => n !== this); this.parentNode = null; },
       setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },
       addEventListener(k, fn) { (this.listeners[k] ||= []).push(fn); },
-      focus() { doc.activeElement = this; }, querySelector() { return null; },
+      scrollIntoView() { this.scrolled = true; },
+      focus() { this.focusCalls = (this.focusCalls || 0) + 1; doc.activeElement = this; }, querySelector(selector) { return this.children.find(n => selector === 'button' ? n.tag === 'button' : n.attrs['aria-current'] === 'true') || null; },
       async fire(k, event = {}) { for (const fn of this.listeners[k] || []) await fn(event); },
     }; nodes.push(node); return node;
   } };
   const pending = [], handlers = {}; let ticks = 0, cleared = 0;
   const view = create({ document: doc, ipc: { on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => new Promise(resolve => pending.push({ name, value, resolve })) },
-    storage: { getItem() { return null; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
+    storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
     setInterval() { ticks++; return ticks; }, clearInterval() { cleared++; },
   });
   return { view, nodes, pending, handlers, doc, counters: () => ({ ticks, cleared }) };
@@ -130,5 +134,150 @@ test('候補を開いたまま相手が停止しても候補の選択可否を�
   assert.equal(input.attrs['aria-activedescendant'], undefined);
   const list = f.nodes.find(n => n.attrs.role === 'listbox');
   assert.equal(list.children[0].attrs['aria-disabled'], 'true');
+  f.view.setVisible(false);
+});
+
+// 各更新では同じ IPC を往復させ、再描画による退行を検出する。
+async function openThread(f, data = listing, body = thread('a')) {
+  f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', data);
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+}
+async function refreshThread(f, data = listing, body = thread('a')) {
+  f.handlers['resident-room:changed'](); await pause();
+  await answer(f, 'resident-room:list', data);
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+}
+const byClass = (f, name) => f.nodes.find(n => n.className === name);
+test('A2: 末尾を追う連続新着には区切りを増やさず、離れた後の区切りは1本だけ', async () => {
+  const f = fixture(JSON.stringify({ a: 1, b: 1 }));
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 500, clientHeight: 500, scrollTop: 0 });
+  await openThread(f);
+  const body = thread('a');
+  for (let seq = 2; seq <= 4; seq++) {
+    body.messages.push({ ...thread('a').messages[0], seq });
+    await refreshThread(f, { ...listing, threads: [{ ...listing.threads[0], messageCount: seq }] }, structuredClone(body));
+  }
+  assert.equal(messages.children.filter(n => n.textContent === 'ここから新着').length, 0);
+  Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 100 }); await messages.fire('scroll');
+  for (let seq = 5; seq <= 6; seq++) {
+    body.messages.push({ ...thread('a').messages[0], seq });
+    await refreshThread(f, { ...listing, threads: [{ ...listing.threads[0], messageCount: seq }] }, structuredClone(body));
+  }
+  assert.equal(messages.children.filter(n => n.textContent === 'ここから新着').length, 1);
+  f.view.setVisible(false);
+});
+test('A3: 本文が非表示なら末尾判定が真でも未読を減らさない', async () => {
+  const f = fixture(JSON.stringify({ a: 0, b: 0 }));
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 0, scrollTop: 0, clientHeight: 0, getClientRects: () => [] });
+  await openThread(f);
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム、新着 2 件');
+  await messages.fire('scroll');
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム、新着 2 件');
+  f.view.setVisible(false);
+});
+test('A4: 空で開いた画面には最初の相談を自動選択する', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', { ...listing, threads: [] });
+  await refreshThread(f);
+  assert.equal(byClass(f, 'resident-room-messages').children.some(n => n.tag === 'article'), true);
+  f.view.setVisible(false);
+});
+for (const mode of ['explicit', 'draft']) test(`A4: ${mode} の新規入力は相談到着後も保持する`, async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', { ...listing, threads: [] });
+  if (mode === 'explicit') {
+    await f.nodes.find(n => n.tag === 'button' && n.textContent === '新しいスレッドを始める').fire('click'); await pause();
+    await answer(f, 'resident-room:list', { ...listing, threads: [] });
+  } else {
+    const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '下書き'; await input.fire('input');
+  }
+  f.view.refresh(); await pause(); await answer(f, 'resident-room:list', listing);
+  assert.equal(f.pending.length, 0);
+  assert.equal(byClass(f, 'resident-room-messages').children[0].textContent, '新しいスレッドを始めます。相談してほしい相手を @名前 で指定して書き込んでください');
+  f.view.setVisible(false);
+});
+test('A6: 停止失敗を更新・選択変更後も保持し、次の停止操作で消す', async () => {
+  const f = fixture(); await openThread(f);
+  const stop = f.nodes.find(n => n.textContent === 'スレッドを止める');
+  const stopping = stop.fire('click'); await pause(); await answer(f, 'resident-room:stop', { ok: false, message: '停止を保存できません' }); await stopping;
+  await answer(f, 'resident-room:list', listing); await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  assert.equal(byClass(f, 'resident-room-error').textContent, '停止を保存できません');
+  await f.nodes.find(n => n.dataset.threadId === 'b').fire('click'); await pause();
+  await answer(f, 'resident-room:list', listing); await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  assert.equal(byClass(f, 'resident-room-error').hidden, true);
+  await f.nodes.find(n => n.dataset.threadId === 'a').fire('click'); await pause();
+  await answer(f, 'resident-room:list', listing); await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  assert.equal(byClass(f, 'resident-room-error').textContent, '停止を保存できません');
+  const retry = stop.fire('click'); await pause(); assert.equal(byClass(f, 'resident-room-error').hidden, true);
+  await answer(f, 'resident-room:stop', { ok: true }); await retry;
+  f.view.setVisible(false); await pause(); await answer(f, 'resident-room:list', listing);
+});
+test('A7: 同じ一覧・注記・停止帯ではDOMを保ち、更新でフォーカスし直さない', async () => {
+  const f = fixture(), data = { ...listing, corrupt: ['broken'], unavailable: ['busy'] };
+  await openThread(f, data, { ...thread('a'), stopped: true });
+  const list = byClass(f, 'resident-room-thread-list'), note = byClass(f, 'resident-room-list-note'), band = byClass(f, 'resident-room-band');
+  const rows = [...list.children], disclosure = note.children[0], bandButton = band.children.at(-1);
+  disclosure.open = true; rows[0].focus(); const calls = rows[0].focusCalls;
+  await refreshThread(f, data, { ...thread('a'), stopped: true });
+  assert.deepEqual(list.children, rows); assert.equal(note.children[0], disclosure); assert.equal(disclosure.open, true);
+  assert.equal(band.children.at(-1), bandButton); assert.equal(rows[0].focusCalls, calls);
+  const changed = { ...data, threads: [{ ...listing.threads[1], messageCount: 2 }, listing.threads[0]] };
+  await refreshThread(f, changed, { ...thread('a'), stopped: true });
+  assert.equal(list.children[1], rows[0]); assert.equal(list.children[0], rows[1]);
+  assert.equal(f.doc.activeElement, rows[0]); assert.equal(rows[0].focusCalls, calls);
+  f.view.setVisible(false);
+});
+test('A7: 使用中の再確認に初回だけフォーカスし、エラーの更新で要素を替えない', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  const response = { ok: false, reason: 'room-owned-elsewhere' };
+  await answer(f, 'resident-room:list', response);
+  const messages = byClass(f, 'resident-room-messages'), retry = messages.children[1];
+  assert.equal(f.doc.activeElement, retry);
+  const calls = retry.focusCalls;
+  f.view.refresh(); await pause(); await answer(f, 'resident-room:list', response);
+  assert.equal(messages.children[1], retry); assert.equal(retry.focusCalls, calls);
+  f.view.setVisible(false);
+});
+
+test('A1: しまって戻すと一覧と本文の途中の位置を復元する', async () => {
+  const f = fixture(); await openThread(f);
+  const messages = byClass(f, 'resident-room-messages'), aside = byClass(f, 'resident-room-threads');
+  Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 150 }); aside.scrollTop = 80;
+  await messages.fire('scroll'); await aside.fire('scroll');
+  f.view.setVisible(false); messages.scrollTop = 0; aside.scrollTop = 0;
+  f.view.setVisible(true); f.view.restorePosition?.();
+  assert.equal(messages.scrollTop, 150); assert.equal(aside.scrollTop, 80);
+  await pause(); await answer(f, 'resident-room:list', listing); await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  assert.equal(messages.scrollTop, 150);
+  f.view.setVisible(false);
+});
+
+test('A1: 変換中の入力値とキャレットを再確認で上書きしない', async () => {
+  const f = fixture(); await openThread(f);
+  const input = f.nodes.find(n => n.tag === 'textarea');
+  input.value = '確定済み'; await input.fire('input'); input.focus();
+  await input.fire('compositionstart'); input.value = '確定済みとちゅう'; input.selectionStart = 5; input.selectionEnd = 7;
+  await refreshThread(f);
+  assert.equal(input.value, '確定済みとちゅう'); assert.equal(f.doc.activeElement, input);
+  assert.deepEqual([input.selectionStart, input.selectionEnd], [5, 7]);
+  f.view.setVisible(false);
+});
+
+test('A7: 一覧の読み取り失敗と本文の読み取り失敗も同じ表示を入れ替えない', async () => {
+  const f = fixture(); await openThread(f);
+  f.view.refresh(); await pause(); await answer(f, 'resident-room:list', { ok: false, message: '一時的な読み取り失敗' });
+  const note = byClass(f, 'resident-room-list-note'), messages = byClass(f, 'resident-room-messages');
+  const noteChildren = [...note.children], errorChildren = [...messages.children];
+  f.view.refresh(); await pause(); await answer(f, 'resident-room:list', { ok: false, message: '一時的な読み取り失敗' });
+  assert.deepEqual(note.children, noteChildren); assert.deepEqual(messages.children, errorChildren);
+  for (let i = 0; i < 2; i++) {
+    f.view.refresh(); await pause(); await answer(f, 'resident-room:list', listing);
+    await answer(f, 'resident-room:read', { ok: false, message: '本文を読めません' });
+    if (i === 0) { errorChildren.splice(0, errorChildren.length, ...messages.children); errorChildren[0].focus(); }
+    else { assert.deepEqual(messages.children, errorChildren); assert.equal(f.doc.activeElement, errorChildren[0]); }
+  }
   f.view.setVisible(false);
 });

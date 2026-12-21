@@ -53,10 +53,11 @@
   }
   function deliveryNotes(message, deliveries = []) {
     const reasons = { stopped: '停止中のため届いていません', 'not-found': '存在しない名前のため届いていません', ambiguous: '同じ名前の常駐が複数あり、宛先を決められないため届いていません', self: '自分自身のため届けません' };
+    const droppedReasons = { 'recipient-stopped': '停止されたため届いていません', 'recipient-removed': '削除されたため届いていません', 'thread-stopped': 'スレッドが止められたため届いていません', 'invalid-text': '本文を届けられない形式のため届いていません' };
     return (message.mentions || []).flatMap(m => {
       const delivery = deliveries.find(d => d.kind === 'message' && d.seq === message.seq && d.to === m.id);
       const reason = delivery?.state === 'unconfirmed' ? '届いたか確認できませんでした'
-        : delivery?.state === 'dropped' ? '届いていません' : reasons[m.status];
+        : delivery?.state === 'dropped' ? (Object.hasOwn(droppedReasons, delivery.reason) ? droppedReasons[delivery.reason] : '届いていません') : reasons[m.status];
       return reason ? [`@${m.name} は${reason}`] : [];
     });
   }

@@ -6635,15 +6635,21 @@ function render() {
   const sidebar = ensureSidebar(root);
   const newContent = paneFocusMode?.room ? residentRoomView.element : renderGrid(tree);
   // セットアップ状況のパネルがあるときだけ、グリッドの右（または上端の帯の下）に並べる。
-  const mainNodes = setupPanel ? setupPanel.layout(newContent) : [newContent];
+  const mainNodes = setupPanel ? setupPanel.layout(newContent, { preserveContent: !!paneFocusMode?.room }) : [newContent];
   // サイドバーがすでに先頭の子なら付けたままにし、後ろの子（グリッド・セットアップのパネル・アプリ内ブラウザ）だけを差し替える。
   // 付け直すと、フォーカス中のボタンが外れて同じボタンへ入り直し、読み上げが重なる（常駐の停止の完了など）。まだ付いていないとき（初回など）は丸ごと組む。
-  if (root.firstChild === sidebar) {
+  if (paneFocusMode?.room && root.firstChild === sidebar) {
+    // 相談ルームを外すと入力の変換とスクロールが失われるため、必要な兄弟だけ動かす。
+    const nodes = [sidebar, ...mainNodes, internalBrowserSidebar];
+    for (const child of Array.from(root.children)) if (!nodes.includes(child)) child.remove();
+    nodes.forEach((node, index) => { if (root.children[index] !== node) root.insertBefore(node, root.children[index] || null); });
+  } else if (root.firstChild === sidebar) {
     while (sidebar.nextSibling) sidebar.nextSibling.remove();
     sidebar.after(...mainNodes, internalBrowserSidebar);
   } else {
     root.replaceChildren(sidebar, ...mainNodes, internalBrowserSidebar);
   }
+  if (paneFocusMode?.room) residentRoomView.restorePosition();
   ensureAddonWidgetView();
   root.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();

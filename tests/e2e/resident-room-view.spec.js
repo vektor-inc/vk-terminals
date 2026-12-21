@@ -50,6 +50,28 @@ for (const engine of ['claude', 'codex']) {
       await run('画面を閉じた間の新しい発言');
       await expect(row).toContainText('新着 1');
       await row.click(); await expect(room.locator('article')).toHaveCount(3);
+      // A1: 長い本文の途中と末尾を、しまう操作とペイン追加の再描画をまたいで保つ。
+      await run('スクロール確認\n'.repeat(100));
+      await expect(room.locator('article')).toHaveCount(4);
+      const messages = room.locator('.resident-room-messages');
+      await messages.evaluate(node => { node.scrollTop = 120; node.dispatchEvent(new Event('scroll')); });
+      await room.getByRole('button', { name: '相談ルームをしまう' }).click(); await row.click();
+      await expect.poll(() => messages.evaluate(node => node.scrollTop)).toBe(120);
+      await input.fill('変換途中の下書き');
+      await input.evaluate(node => {
+        node.focus(); node.setSelectionRange(2, 5);
+        window.roomInputEvents = [];
+        for (const type of ['blur', 'compositionend']) node.addEventListener(type, () => window.roomInputEvents.push(type));
+        node.dispatchEvent(new CompositionEvent('compositionstart', { data: 'とちゅう' }));
+      });
+      await win.evaluate(async () => { await addPane(null, { noClaude: true, apiInitiated: true }); });
+      await expect(input).toBeFocused(); await expect(input).toHaveValue('変換途中の下書き');
+      expect(await input.evaluate(node => [node.selectionStart, node.selectionEnd, window.roomInputEvents])).toEqual([2, 5, []]);
+      await expect.poll(() => messages.evaluate(node => node.scrollTop)).toBe(120);
+      await input.dispatchEvent('compositionend');
+      await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
+      await room.getByRole('button', { name: '相談ルームをしまう' }).click(); await row.click();
+      await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
       await room.getByRole('button', { name: 'スレッドを止める', exact: true }).click();
       await win.getByRole('alertdialog', { name: 'スレッドを止める確認' }).getByRole('button', { name: '止める', exact: true }).click();
       await expect(room.locator('.resident-room-band')).toContainText('このスレッドは止めました');
@@ -57,3 +79,77 @@ for (const engine of ['claude', 'codex']) {
     } finally { await closeApp(running); }
   });
 }
+
+// 画面モジュールだけを隔離したブラウザで動かし、実寸の高さと非表示を検証する。
+async function mountRoom(page, width = 1100) {
+  await page.setViewportSize({ width, height: 800 });
+  await page.setContent('<main id="room-host" style="display:flex;height:760px"></main>');
+  await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
+  for (const file of ['residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
+  await page.evaluate(() => {
+    const threads = Array.from({ length: 30 }, (_, i) => ({ id: `t${i}`, title: `相談 ${i}`, messageCount: 20, updatedAt: 1 }));
+    const body = id => ({ id, title: id, messages: Array.from({ length: 20 }, (_, i) => ({ seq: i + 1, at: 1, author: { kind: 'resident', name: '相談役' }, text: `発言 ${i}\n`.repeat(4), mentions: [] })), deliveries: [] });
+    const ipc = { on() {}, async invoke(name, id) { return name === 'resident-room:list' ? { ok: true, threads, corrupt: [], unavailable: [] } : { ok: true, thread: body(id) }; } };
+    window.roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => JSON.stringify({}), setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
+    document.getElementById('room-host').append(roomView.element);
+    const sidebar = document.createElement('div'); document.body.append(sidebar);
+    roomView.syncSidebar({ body: sidebar, summary: document.createElement('span'), definitions: Array.from({ length: 12 }, (_, i) => ({ id: `a${i}`, name: `担当${i}` })), availability: { supported: true }, states: new Map() });
+    roomView.setVisible(true);
+  });
+  await expect(page.locator('.resident-room article')).toHaveCount(20);
+}
+
+// @title 相談ルームの一覧と本文のスクロールを復元する
+// @step 一覧と本文を途中へ動かし、しまってDOMを外してから開き直す。
+// @check 両方の位置が保たれ、末尾を見ていた場合には末尾へ戻る。
+test('A1: 一覧と本文のスクロール位置・末尾追従を復元する', async ({ page }) => {
+  await mountRoom(page);
+  const messages = page.locator('.resident-room-messages'), aside = page.locator('.resident-room-threads');
+  await messages.evaluate(node => { node.scrollTop = 150; node.dispatchEvent(new Event('scroll')); });
+  await aside.evaluate(node => { node.scrollTop = 100; node.dispatchEvent(new Event('scroll')); });
+  const reopen = () => page.evaluate(() => {
+    roomView.setVisible(false); roomView.element.remove();
+    document.getElementById('room-host').append(roomView.element); roomView.setVisible(true);
+  });
+  await reopen();
+  await expect.poll(() => messages.evaluate(node => node.scrollTop)).toBe(150);
+  await expect.poll(() => aside.evaluate(node => node.scrollTop)).toBe(100);
+  await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
+  await reopen();
+  await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
+});
+
+// @title 狭い相談ルームでは見た発言だけ既読にする
+// @step 一覧だけで開き、本文へ進んで末尾を見てから一覧に戻す。
+// @check 非表示の本文の新着は減らず、実際に本文を見たスレッドだけ既読になる。
+test('A3: 狭い幅の一覧表示中は非表示の本文を既読にしない', async ({ page }) => {
+  await mountRoom(page, 600);
+  const row = page.locator('#resident-room-open');
+  await expect(row).toContainText('新着 99+');
+  expect(await page.evaluate(() => roomView.row.querySelector('.resident-room-unread').textContent)).toBe('新着 99+');
+  // 件数の丸めに隠れないよう、aria-label の実数で前後を照合する。
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 600 件');
+  await page.locator('[data-thread-id="t0"]').click();
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
+  await page.getByRole('button', { name: 'スレッド一覧へ' }).click();
+  await page.evaluate(() => roomView.refresh());
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
+});
+
+// @title メンション候補のキー選択を枠内に保つ
+// @step 12件の候補を開き、下キーで末尾まで選んでから上キーで戻る。
+// @check 選択中の候補の上下端が候補枠に収まる。
+test('A8: キーで選んだ候補を候補枠の中へスクロールする', async ({ page }) => {
+  await mountRoom(page);
+  const input = page.locator('.resident-room textarea'); await input.fill('@');
+  for (let i = 0; i < 11; i++) await input.press('ArrowDown');
+  const inFrame = () => page.evaluate(() => {
+    const input = document.querySelector('.resident-room textarea');
+    const item = document.getElementById(input.getAttribute('aria-activedescendant')).getBoundingClientRect();
+    const frame = document.querySelector('.resident-room-options').getBoundingClientRect();
+    return item.top >= frame.top && item.bottom <= frame.bottom;
+  });
+  await expect.poll(inFrame).toBe(true);
+  for (let i = 0; i < 11; i++) await input.press('ArrowUp');
+  await expect.poll(inFrame).toBe(true);
+});

@@ -3306,7 +3306,7 @@ function updateSidebarSectionToggle(toggle, labelText, open) {
 function renderSidebarMenu() {
   const nav = document.getElementById('sidebar-menu');
   if (!nav) return;
-  const restoreViewState = VKSidebarReorder.captureViewState();
+  const restoreFocus = VKSidebarReorder.captureFocus();
   nav.querySelectorAll('[data-sidebar-menu-item]').forEach(node => node.remove());
   const inner = document.createDocumentFragment();
   const plainIndexes = new Map();
@@ -3360,7 +3360,7 @@ function renderSidebarMenu() {
 
   nav.appendChild(inner);
   VKSidebarReorder.refresh();
-  restoreViewState();
+  restoreFocus();
   applyUsageBadge();
 }
 

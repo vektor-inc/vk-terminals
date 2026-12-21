@@ -3,14 +3,10 @@
 window.VKSidebarReorder = (() => {
   let saved = VKSidebarOrder.read();
   let sidebar;
-  function captureViewState() {
-    const nav = document.getElementById('sidebar-menu');
-    const scrollTop = nav?.scrollTop;
+  function captureFocus() {
     const key = document.activeElement?.dataset.reorderKey;
     return () => {
       if (key) [...document.querySelectorAll('[data-reorder-key]')].find(node => node.dataset.reorderKey === key)?.focus({ preventScroll: true });
-      // カードを外した途中のブラウザ補正値ではなく、再描画前の位置へ戻す。
-      if (nav) nav.scrollTop = scrollTop;
     };
   }
   function addControls(section, controls, name) {
@@ -58,7 +54,6 @@ window.VKSidebarReorder = (() => {
     if (!sidebar?.isConnected) return;
     const active = document.activeElement;
     const nav = sidebar.querySelector('#sidebar-menu');
-    const scrollTop = nav.scrollTop;
     for (const parent of [sidebar, nav]) {
       const { nodes, visible } = state(parent);
       // 対象外の境界やアドオンの入れ物を飛ばし、対象同士の順序だけを比較する。
@@ -97,7 +92,6 @@ window.VKSidebarReorder = (() => {
       }
     }
     if (active?.isConnected && document.activeElement !== active) active.focus({ preventScroll: true });
-    nav.scrollTop = scrollTop;
   }
   function observe(element) {
     sidebar = element;
@@ -109,5 +103,5 @@ window.VKSidebarReorder = (() => {
     observer.observe(sidebar, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'style'] });
     queueMicrotask(refresh);
   }
-  return { addControls, captureViewState, refresh, observe };
+  return { addControls, captureFocus, refresh, observe };
 })();

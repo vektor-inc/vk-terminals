@@ -40,7 +40,7 @@
     }
 
     function render() {
-      const restoreViewState = window.VKSidebarReorder?.captureViewState();
+      const restoreFocus = window.VKSidebarReorder?.captureFocus();
       const active = document.activeElement?.dataset?.focusKey;
       const fragment = document.createDocumentFragment();
       for (const { id, widget } of entries) {
@@ -129,7 +129,7 @@
         } else deps.container.replaceChildren(fragment);
         if (active) focusTarget(active)?.focus({ preventScroll: true });
       } finally {
-        restoreViewState?.();
+        restoreFocus?.();
       }
     }
 

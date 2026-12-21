@@ -103,27 +103,52 @@ test('既定順の再適用は対象外の入れ物を越えてDOMを移動し�
 });
 
 for (const kind of ['追加メニュー', 'アドオン']) {
-  test(`${kind}の再描画後も下へスクロールした位置を保持する`, async () => {
-    const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-scroll-' });
-    const { win } = context;
-    try {
-      await win.evaluate(() => {
-        sidebarMenuSections = Array.from({ length: 20 }, (_, i) => ({ source: 'scroll-test', title: `メニュー${i}`, items: [] }));
-        renderSidebarMenu();
-        window.scrollAddonEntries = Array.from({ length: 20 }, (_, i) => ({ id: `scroll-${i}`, widget: { title: `アドオン${i}`, cards: [], updatedAt: new Date().toISOString(), emptyText: '空' } }));
-        window.scrollAddonView = createAddonWidgetView({ container: document.getElementById('addon-widget-lists'), header: createSidebarSectionHeader, isStale: () => false });
-        window.scrollAddonView.update(window.scrollAddonEntries);
-      });
-      // 途中のレイアウト計算で補正が起きる、十分に下の位置から再描画する。
-      const before = await win.evaluate(() => { const nav = document.getElementById('sidebar-menu'); nav.scrollTop = 900; return nav.scrollTop; });
-      expect(before).toBe(900);
-      await win.evaluate(kind => {
-        if (kind === '追加メニュー') renderSidebarMenu();
-        else window.scrollAddonView.update(window.scrollAddonEntries);
-      }, kind);
-      await expect.poll(() => win.locator('#sidebar-menu').evaluate(nav => nav.scrollTop)).toBe(before);
-    } finally { await closeApp(context); }
-  });
+  for (const [change, delta] of [['増加', 1], ['減少', -1], ['同数', 0]]) {
+    test(`${kind}の件数が${change}の再描画後も格納ペインの表示位置を保持する`, async () => {
+      const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-scroll-' });
+      const { win } = context;
+      // スクロール補正が描画に反映されるまで待つ。
+      const waitForPaint = () => win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      try {
+        await win.evaluate(() => {
+          sidebarMenuSections = Array.from({ length: 20 }, (_, i) => ({ source: 'scroll-test', title: `メニュー${i}`, items: [] }));
+          renderSidebarMenu();
+          window.scrollAddonEntries = Array.from({ length: 20 }, (_, i) => ({ id: `scroll-${i}`, widget: { title: `アドオン${i}`, cards: [], updatedAt: new Date().toISOString(), emptyText: '空' } }));
+          window.scrollAddonView = createAddonWidgetView({ container: document.getElementById('addon-widget-lists'), header: createSidebarSectionHeader, isStale: () => false });
+          window.scrollAddonView.update(window.scrollAddonEntries);
+          // 格納ペインの先頭を表示し、その下にもスクロールできる余地を作る。
+          document.getElementById('pane-stash').style.minHeight = '1200px';
+          document.activeElement?.blur();
+        });
+        await waitForPaint();
+        await win.evaluate(() => {
+          const nav = document.getElementById('sidebar-menu');
+          nav.scrollTop += document.getElementById('pane-stash').getBoundingClientRect().top - nav.getBoundingClientRect().top - 40;
+        });
+        await waitForPaint();
+        const stash = win.locator('#pane-stash');
+        const before = await stash.evaluate(node => node.getBoundingClientRect().top);
+        const viewport = await win.locator('#sidebar-menu').evaluate(node => {
+          const rect = node.getBoundingClientRect();
+          return { top: rect.top, bottom: rect.bottom, scrollTop: node.scrollTop };
+        });
+        expect(viewport.scrollTop).toBeGreaterThan(0);
+        expect(before).toBeGreaterThan(viewport.top);
+        expect(before).toBeLessThan(viewport.bottom);
+        await win.evaluate(({ kind, delta }) => {
+          if (kind === '追加メニュー') {
+            sidebarMenuSections = Array.from({ length: 20 + delta * 8 }, (_, i) => ({ source: 'scroll-test', title: `メニュー${i}`, items: [] }));
+            renderSidebarMenu();
+          } else {
+            const entries = Array.from({ length: 20 + delta * 3 }, (_, i) => ({ id: `scroll-${i}`, widget: { title: `アドオン${i}`, cards: [], updatedAt: new Date().toISOString(), emptyText: '空' } }));
+            window.scrollAddonView.update(entries);
+          }
+        }, { kind, delta });
+        await waitForPaint();
+        expect(await stash.evaluate(node => node.getBoundingClientRect().top)).toBeCloseTo(before, 0);
+      } finally { await closeApp(context); }
+    });
+  }
 }
 
 test('サイドバーを開くと先頭カードの矢印を飛ばして開閉ボタンへフォーカスする', async () => {

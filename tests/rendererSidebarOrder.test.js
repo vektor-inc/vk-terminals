@@ -11,7 +11,7 @@ function fixture(saved = []) {
   const moves = [];
   function element(id = '', classes = []) {
     const node = {
-      id, children: [], dataset: {}, hidden: false, isConnected: true, scrollTop: 25,
+      id, children: [], dataset: {}, hidden: false, isConnected: true,
       classList: { contains: name => classes.includes(name) },
       get nextElementSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) + 1] || null; },
       appendChild(child) { child.parentElement = this; this.children.push(child); },
@@ -57,7 +57,6 @@ test('既定順では境界・空のアドオン入れ物を挟んでもDOMを�
   f.controller.refresh();
   assert.deepEqual(f.moves, []);
   assert.deepEqual(f.nav.children, before);
-  assert.equal(f.nav.scrollTop, 25);
 });
 
 test('保存済みの既定順でもDOMを動かさない', () => {
@@ -101,16 +100,6 @@ test('使用量の保存順を復元し再適用ではDOMを動かさない', ()
   f.moves.length = 0;
   f.controller.refresh();
   assert.deepEqual(f.moves, []);
-});
-
-test('再描画前の位置は矢印にフォーカスがなくても復元する', () => {
-  const f = fixture();
-  f.nav.scrollTop = 900;
-  const restore = f.controller.captureViewState();
-  f.nav.scrollTop = 619;
-  f.controller.refresh();
-  restore();
-  assert.equal(f.nav.scrollTop, 900);
 });
 
 test('先頭項目の選択は有効・無効いずれの並べ替え矢印も飛ばす', () => {

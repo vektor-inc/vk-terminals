@@ -6051,6 +6051,7 @@ function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepX
 // 再描画の前後でフォーカスを戻すための控え。作り直す領域は次のとおり（render() の呼び出し順）。
 //   - #sidebar（常駐エージェントの一覧・他のグループ・アドオンのウィジェットを含む）: 同じ要素のまま残る（identity で戻す）。
 //   - グリッド（renderGrid）: 毎回作り直す。常駐の表示中は常駐ペインだけが入っており、しまうと消える（戻さない）。
+//   - 相談ルーム（residentRoomView.element）: 表示中は同じ要素のまま残る。
 //   - セットアップ状況のパネル: 同じ要素のまま残る。中身はペインの開閉で変わったときだけ作り直す（data-setup-key で戻す）。
 //   - アプリ内ブラウザのサイドバー: 同じ要素のまま残る（identity で戻す）。
 //   - 格納一覧（renderPaneStash）: 毎回作り直す（項目の data-id と、項目内で要素を一意にする印で戻す。無ければ「ターミナルを表示」）。

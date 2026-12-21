@@ -120,15 +120,16 @@
     }
     function restorePosition() {
       aside.scrollTop = listPosition;
-      if (followBottom) bottom(); else messages.scrollTop = scrollPosition;
+      if (followBottom) bottom(); else { messages.scrollTop = scrollPosition; scrollPosition = messages.scrollTop; }
     }
     function bottom() { messages.scrollTop = messages.scrollHeight; jump.hidden = true; scrollPosition = messages.scrollTop; followBottom = true; }
     function markRead() {
-      if (!visible || !current || !atBottom() || section.closest?.('[inert]') || (messages.getClientRects && !messages.getClientRects().length)) return;
+      if (!visible || reopenPending || !current || !atBottom() || section.closest?.('[inert]') || (messages.getClientRects && !messages.getClientRects().length)) return;
       jump.hidden = true;
       read[current.id] = current.messages.length; firstUnreadBeforePost.delete(current.id); persist(); syncSidebar(); renderList();
     }
-    messages.addEventListener('scroll', () => { rememberPosition(); markRead(); });
+    // 位置合わせ自身の scroll では追従を再開せず、高さ変更による既読化も防ぐ。
+    messages.addEventListener('scroll', () => { if (!reopenPending && messages.scrollTop !== scrollPosition) { rememberPosition(); markRead(); } });
     aside.addEventListener('scroll', rememberPosition);
     function renderList() {
       const activeId = document.activeElement?.dataset?.threadId;
@@ -203,7 +204,8 @@
       setText(hint, input.value && !hasMention ? 'この発言には @名前 がないため、誰にも届きません。' : '届けたい相手に @名前 を付けてください。付けない発言は記録されるだけで、誰にも届きません。');
     }
     function renderMessages(thread, opening) {
-      const near = opening || followBottom;
+      const near = followBottom;
+      const alignUnread = opening || (reopenPending && followBottom);
       const oldCount = current?.id === thread.id ? current.messages.length : 0;
       const readCount = read?.[thread.id] || 0;
       const added = thread.messages.length > oldCount;
@@ -242,13 +244,15 @@
         record ||= M.recordOnly(message); previousDay = day;
       }
       current = thread;
-      if (near) { bottom(); markRead(); } else {
-        const count = thread.messages.length - (read?.[thread.id] || 0); jump.hidden = !count; setText(jump, `${firstUnreadBeforePost.has(thread.id) ? '送った返事と' : ''}新しい発言 ${count} 件 ↓`);
-      }
+      const position = alignUnread && unreadDivider ? 'unread' : (opening || near ? 'bottom' : 'preserve');
+      const count = thread.messages.length - (read?.[thread.id] || 0);
+      jump.hidden = position === 'bottom' || !count;
+      setText(jump, `${firstUnreadBeforePost.has(thread.id) ? '送った返事と' : ''}新しい発言 ${count} 件 ↓`);
       if (!opening && thread.messages.length > oldCount) {
         const fresh = thread.messages.slice(oldCount).filter(m => m.author.kind !== 'human');
         if (fresh.length) announce(fresh.length === 1 ? `${fresh[0].author.name}の発言: ${fresh[0].text.slice(0, 60)}` : `新しい発言が ${fresh.length} 件あります`);
       }
+      return position;
     }
     // 選択・開閉の世代が変わった応答は画面に反映しない。
     async function refresh() {
@@ -279,10 +283,14 @@
         const response = await invoke('resident-room:read', id);
         if (token !== generation || !visible || selected !== id) return;
         if (response.ok) {
-          const follow = currentId !== id || followBottom;
-          renderMessages(response.thread, currentId !== id); renderComposer();
-          // 入力欄・状態の帯で本文の高さが変わったあとに末尾を合わせる。
-          if (follow) { bottom(); markRead(); }
+          const position = renderMessages(response.thread, currentId !== id); renderComposer();
+          // 入力欄・帯・新着ボタンを反映した最終の高さで位置を決め、読む前の既読化を防ぐ。
+          if (position === 'unread') {
+            messages.scrollTop += unreadDivider.getBoundingClientRect().top - messages.getBoundingClientRect().top - messages.clientTop;
+            scrollPosition = messages.scrollTop; followBottom = false;
+            markRead(); scrollPosition = messages.scrollTop;
+          } else if (position === 'bottom') { bottom(); markRead(); }
+          else { messages.scrollTop = scrollPosition; scrollPosition = messages.scrollTop; }
         }
         else { compose.hidden = true; stop.hidden = true; band.hidden = true; showFailure(response.message); updateContent(messages, 'read-error', () => [button('もう一度読み込む', requestRefresh)]); messageNodes.clear(); currentId = null; }
       } else {

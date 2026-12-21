@@ -26,16 +26,18 @@ function fixture(saved = null) {
       setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },
       addEventListener(k, fn) { (this.listeners[k] ||= []).push(fn); },
       scrollIntoView() { this.scrolled = true; },
+      clientTop: 0,
+      getBoundingClientRect() { return { top: this.parentNode?.className === 'resident-room-messages' ? this.parentNode.children.indexOf(this) * 100 - (this.parentNode.scrollTop || 0) : 0 }; },
       focus() { this.focusCalls = (this.focusCalls || 0) + 1; doc.activeElement = this; }, querySelector(selector) { return this.children.find(n => selector === 'button' ? n.tag === 'button' : n.attrs['aria-current'] === 'true') || null; },
       async fire(k, event = {}) { for (const fn of this.listeners[k] || []) await fn(event); },
     }; nodes.push(node); return node;
   } };
-  const pending = [], handlers = {}; let ticks = 0, cleared = 0;
+  const pending = [], handlers = {}; let ticks = 0, cleared = 0, intervalCallback;
   const view = create({ document: doc, ipc: { on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => new Promise(resolve => pending.push({ name, value, resolve })) },
     storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
-    setInterval() { ticks++; return ticks; }, clearInterval() { cleared++; },
+    setInterval(fn) { intervalCallback = fn; ticks++; return ticks; }, clearInterval() { cleared++; },
   });
-  return { view, nodes, pending, handlers, doc, counters: () => ({ ticks, cleared }) };
+  return { view, nodes, pending, handlers, doc, tick: () => intervalCallback(), counters: () => ({ ticks, cleared }) };
 }
 const pause = () => new Promise(resolve => setTimeout(resolve, 110));
 test('表示中だけ5秒の再確認を持ち、閉じた後の読み取りは画面へ反映しない', async () => {
@@ -186,6 +188,7 @@ for (const initialRead of [1, 0]) test(`A9: 開き直しで最初の未読へ区
   Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
   await openThread(f, roomListing(1), roomBody(1));
   assertUnreadBoundary(messages, initialRead ? null : 1);
+  messages.scrollTop = 900; await messages.fire('scroll');
   f.view.setVisible(false);
   // 非表示中の通知では本文を読まず、開き直してから区切りを決める。
   f.handlers['resident-room:changed'](); await pause();
@@ -216,6 +219,7 @@ test('A9: 開いたときの区切りを読んで末尾を追い続けても増�
   Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
   await openThread(f, roomListing(1), roomBody(1));
   assertUnreadBoundary(messages, 1);
+  messages.scrollTop = 900; await messages.fire('scroll');
   for (let count = 2; count <= 4; count++) {
     await refreshThread(f, roomListing(count), roomBody(count));
     assertUnreadBoundary(messages, null);
@@ -242,6 +246,7 @@ test('A9: 途中の位置で開き直しても区切りと表示位置を保つ'
   const messages = byClass(f, 'resident-room-messages');
   Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
   await openThread(f, roomListing(2), roomBody(2));
+  messages.scrollTop = 900; await messages.fire('scroll');
   messages.scrollTop = 120; await messages.fire('scroll');
   await refreshThread(f, roomListing(3), roomBody(3));
   assertUnreadBoundary(messages, 3);
@@ -257,6 +262,7 @@ test('A9: 自分の投稿とスレッド切替で区切りを持ち越さない'
   Object.assign(messages, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
   await openThread(f);
   assertUnreadBoundary(messages, 1);
+  messages.scrollTop = 900; await messages.fire('scroll');
   const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '返事';
   const posting = f.nodes.find(n => n.tag === 'button' && n.textContent === '送信').fire('click');
   await answer(f, 'resident-room:post', { ok: true, thread: 'a', seq: 2 }); await posting;
@@ -572,5 +578,79 @@ test('A7: 新規入力へ即時移動した後の更新ではフォーカスを�
   const input = f.nodes.find(n => n.tag === 'textarea'); assert.equal(f.doc.activeElement, input);
   newButton.focus(); await pause(); await answer(f, 'resident-room:list', listing);
   assert.equal(f.doc.activeElement, newButton);
+  f.view.setVisible(false);
+});
+
+// C1: ブラウザのスクロール範囲を再現し、イベントなしの位置合わせも検証する。
+function openingFixture(readCount = 5, count = 30) {
+  const f = fixture(JSON.stringify({ a: readCount }));
+  const messages = byClass(f, 'resident-room-messages');
+  let top = 0;
+  Object.assign(messages, { scrollHeight: count * 100 + 200, clientHeight: 300 });
+  Object.defineProperty(messages, 'scrollTop', { get: () => top, set: value => { top = Math.max(0, Math.min(value, messages.scrollHeight - messages.clientHeight)); } });
+  f.data = roomListing(count); f.body = roomBody(count);
+  return f;
+}
+function assertOpeningUnread(f, count) {
+  const messages = byClass(f, 'resident-room-messages');
+  const divider = messages.children.find(n => n.textContent === 'ここから新着');
+  assert.equal(divider.getBoundingClientRect().top, 0);
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], `相談ルーム、新着 ${count} 件`);
+  assert.equal(f.nodes.find(n => n.dataset.threadId === 'a').children[2].textContent, `新着 ${count}`);
+  assert.equal(f.nodes.find(n => n.textContent === `新しい発言 ${count} 件 ↓`).hidden, false);
+}
+test('C1-1: 初回・自動選択・一覧選択で未読の区切りから開く', async () => {
+  const f = openingFixture(); await openThread(f, f.data, f.body);
+  assertOpeningUnread(f, 25);
+  await f.nodes.find(n => n.dataset.threadId === 'a').fire('click'); await pause(); await answerRoom(f);
+  assertOpeningUnread(f, 25);
+  f.view.setVisible(false);
+});
+test('C1-2: 短い未読はscrollイベントなしで既読になり、長い未読はボタンまたは読了で既読になる', async () => {
+  for (const action of ['short', 'button', 'scroll']) {
+    const f = openingFixture(action === 'short' ? 29 : 5);
+    await openThread(f, f.data, f.body);
+    const messages = byClass(f, 'resident-room-messages');
+    if (action === 'button') await f.nodes.find(n => n.textContent === '新しい発言 25 件 ↓').fire('click');
+    if (action === 'scroll') { messages.scrollTop = messages.scrollHeight; await messages.fire('scroll'); }
+    assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム');
+    f.view.setVisible(false);
+  }
+});
+test('C1-3: 未読が無い場合は末尾を開く', async () => {
+  const f = openingFixture(30); await openThread(f, f.data, f.body);
+  const messages = byClass(f, 'resident-room-messages');
+  assert.equal(messages.scrollTop, messages.scrollHeight - messages.clientHeight);
+  f.view.setVisible(false);
+});
+test('C1-4: 末尾から開き直した場合だけ閉じた間の未読へ合わせる', async () => {
+  for (const mid of [false, true]) {
+    const f = openingFixture(30); await openThread(f, f.data, f.body);
+    const messages = byClass(f, 'resident-room-messages');
+    if (mid) { messages.scrollTop = 120; await messages.fire('scroll'); }
+    f.view.setVisible(false);
+    messages.scrollHeight = 6200; f.data = roomListing(60); f.body = roomBody(60);
+    await openThread(f, f.data, f.body);
+    if (mid) assert.equal(messages.scrollTop, 120); else assertOpeningUnread(f, 30);
+    f.view.setVisible(false);
+  }
+});
+test('C1-5: 最終の本文高で区切りへ合わせ、定期更新・帯の高さ変更と復元でも追従しない', async () => {
+  const f = openingFixture(5, 10);
+  const messages = byClass(f, 'resident-room-messages');
+  messages.scrollHeight = 1000;
+  const compose = f.nodes.find(n => n.tag === 'form');
+  let hidden = false;
+  Object.defineProperty(compose, 'hidden', { get: () => hidden, set: value => { hidden = value; messages.clientHeight = value ? 500 : 300; } });
+  await openThread(f, f.data, f.body); assertOpeningUnread(f, 5);
+  const position = messages.scrollTop;
+  await messages.fire('scroll');
+  f.tick(); await pause();
+  await answer(f, 'resident-room:list', f.data);
+  await answer(f, 'resident-room:read', { ok: true, thread: { ...f.body, stopped: true } });
+  f.view.restorePosition();
+  assert.equal(messages.scrollTop, Math.min(position, messages.scrollHeight - messages.clientHeight));
+  await messages.fire('scroll');
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム、新着 5 件');
   f.view.setVisible(false);
 });

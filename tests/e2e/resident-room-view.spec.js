@@ -123,6 +123,9 @@ for (const unread of [0, 1, 3]) test(`A11: 未読${unread}件で返事した後�
   const messages = page.locator('.resident-room-messages');
   const selected = page.locator('[data-thread-id="t0"]');
   const row = page.locator('#resident-room-open');
+  // 初期の20件を実際に読み終えてから、返事時の未読件数を作る。
+  await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
   const badgeBefore = await row.getAttribute('aria-label');
   await messages.evaluate(node => { node.scrollTop = 120; node.dispatchEvent(new Event('scroll')); });
   for (let i = 0; i < unread; i++) await page.evaluate(() => addRoomMessage('他者からの新着'));
@@ -162,6 +165,8 @@ for (const unread of [0, 1, 3]) test(`A11: 未読${unread}件で返事した後�
 test('A1: 一覧と本文のスクロール位置・末尾追従を復元する', async ({ page }) => {
   await mountRoom(page);
   const messages = page.locator('.resident-room-messages'), aside = page.locator('.resident-room-threads');
+  await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
+  await expect(page.locator('#resident-room-open')).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
   await messages.evaluate(node => { node.scrollTop = 150; node.dispatchEvent(new Event('scroll')); });
   await aside.evaluate(node => { node.scrollTop = 100; node.dispatchEvent(new Event('scroll')); });
   const reopen = () => page.evaluate(() => {
@@ -187,6 +192,9 @@ test('A3: 狭い幅の一覧表示中は非表示の本文を既読にしない'
   // 件数の丸めに隠れないよう、aria-label の実数で前後を照合する。
   await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 600 件');
   await page.locator('[data-thread-id="t0"]').click();
+  await expect(page.getByText('ここから新着', { exact: true })).toBeInViewport();
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 600 件');
+  await page.getByRole('button', { name: '新しい発言 20 件 ↓', exact: true }).click();
   await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
   await page.getByRole('button', { name: 'スレッド一覧へ' }).click();
   await page.evaluate(() => roomView.refresh());
@@ -209,4 +217,34 @@ test('A8: キーで選んだ候補を候補枠の中へスクロールする', a
   await expect.poll(inFrame).toBe(true);
   for (let i = 0; i < 11; i++) await input.press('ArrowUp');
   await expect.poll(inFrame).toBe(true);
+});
+
+// @title 未読の区切りから読み始め、末尾を見て既読にする
+// @step 多い未読を開き、末尾ボタンで読む。閉じた間の短い新着を開き直す。
+// @check 区切りが本文枠上部にあり新着が残る。末尾で既読になり、短い新着は操作なしで既読になる。
+test('C1: 多い未読は区切りから開き、短い未読は表示だけで既読になる', async ({ page }) => {
+  await mountRoom(page);
+  const messages = page.locator('.resident-room-messages');
+  const row = page.locator('#resident-room-open');
+  const divider = page.getByText('ここから新着', { exact: true });
+  await expect(divider).toBeInViewport();
+  const offset = await divider.evaluate(node => node.getBoundingClientRect().top - document.querySelector('.resident-room-messages').getBoundingClientRect().top);
+  expect(offset).toBeGreaterThanOrEqual(0);
+  expect(offset).toBeLessThanOrEqual(24);
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 600 件');
+  await expect(page.locator('[data-thread-id="t0"] .resident-room-unread')).toHaveText('新着 20');
+  const jump = page.getByRole('button', { name: '新しい発言 20 件 ↓', exact: true });
+  await expect(jump).toBeVisible();
+  await page.evaluate(() => roomView.refresh());
+  await expect(divider).toBeInViewport();
+  await jump.click();
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
+  await expect(jump).toBeHidden();
+  await page.evaluate(async () => { roomView.setVisible(false); await addRoomMessage('短い新着'); });
+  // 非表示中の一覧読み直しが完了したことを件数で待つ。
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 581 件');
+  await page.evaluate(() => roomView.setVisible(true));
+  await expect(messages.locator('article')).toHaveCount(21);
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
+  await expect(messages.locator('article').last()).toBeInViewport();
 });

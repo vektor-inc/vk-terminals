@@ -52,3 +52,44 @@ test('成功時は戻り値を維持し、未知の診断値は出力しない',
     assert.equal(readDiagnostic(valid.replace('fatal', value)), '');
   }
 });
+
+function spawnSyntheticElectron() {
+  const { EventEmitter } = require('node:events');
+  const child = new EventEmitter();
+  child.spawnfile = 'Electron';
+  child.spawnargs = ['--inspect=0', '--remote-debugging-port=0'];
+  child.stderr = new EventEmitter();
+  child.stderr.readableFlowing = true;
+  require('node:diagnostics_channel').channel('child_process').publish({ process: child });
+  child.emit('spawn');
+  return child;
+}
+
+for (const stderrFirst of [true, false]) {
+  test(stderrFirst ? 'stderr 終了で先に reject しても close で診断する' : 'exit 後の最終チャンクも close で診断する', async (t) => {
+    const log = t.mock.method(console, 'log', () => {});
+    const error = new Error('launch failed');
+    let child;
+    const result = observeLaunch(() => new Promise((resolve, reject) => {
+      child = spawnSyntheticElectron();
+      child.stderr.once('end', () => reject(error));
+    }));
+    if (!stderrFirst) child.emit('exit', 42, null);
+    child.stderr.emit('data', Buffer.from('FATAL: SingletonLock'));
+    child.stderr.emit('end');
+    await assert.rejects(result, reason => reason === error);
+    if (stderrFirst) child.emit('exit', 42, null);
+    assert.equal(log.mock.callCount(), 0);
+    child.emit('close', 42, null);
+    assert.deepEqual(log.mock.calls.map(call => call.arguments), [
+      ['VK_LAUNCH [electron exit=42 signal=none stderr=singleton,fatal]'],
+    ]);
+    assert.equal(child.stderr.listenerCount('data'), 0);
+  });
+}
+
+test('起動成功時は子プロセスの監視を解除する', async () => {
+  const child = await observeLaunch(spawnSyntheticElectron);
+  assert.equal(child.listenerCount('close'), 0);
+  assert.equal(child.stderr.listenerCount('data'), 0);
+});

@@ -54,8 +54,9 @@ async function observeLaunch(launch) {
     if (frame && !location) location = ' @' + frame[1] + ':' + frame[2];
   }
 
-  // 別の Promise の失敗が先に報告されても、終了時点の情報を残す。
+  // exit 後に届く stderr も含め、子プロセスの close で確定する。
   function reportExit(code, signal) {
+    electron.stderr?.off('data', inspect);
     const labels = Object.keys(categories).filter(key => found.has(key)).join(',') || 'unknown';
     console.log(`VK_LAUNCH [electron exit=${code ?? 'unknown'} signal=${signal ?? 'none'} stderr=${labels}${location}]`);
   }
@@ -67,7 +68,7 @@ async function observeLaunch(launch) {
       if (electron || !/^electron(?:\.exe)?$/i.test(basename(child.spawnfile))) return;
       if (!child.spawnargs.includes('--inspect=0') || !child.spawnargs.includes('--remote-debugging-port=0')) return;
       electron = child;
-      child.once('exit', reportExit);
+      child.once('close', reportExit);
       // Playwright が既に読み取っているストリームだけを購読する。
       if (child.stderr?.readableFlowing === true) child.stderr.on('data', inspect);
     }
@@ -77,12 +78,14 @@ async function observeLaunch(launch) {
 
   children.subscribe(watch);
   try {
-    return await launch();
+    // reject が close より早くても、例外を遅らせず監視だけを残す。
+    const result = await launch();
+    electron?.off('close', reportExit);
+    electron?.stderr?.off('data', inspect);
+    return result;
   } finally {
     children.unsubscribe(watch);
     for (const [child, spawned] of pending) child.off('spawn', spawned);
-    electron?.off('exit', reportExit);
-    electron?.stderr?.off('data', inspect);
   }
 }
 

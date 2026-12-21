@@ -815,3 +815,39 @@ test('サイドバーの同じ状態の再通知ではhiddenを書き換えず�
   f.view.syncSidebar({ ...snapshot, availability: { supported: false } });
   assert.deepEqual(writes, [0, 0, 0, 0]);
 });
+
+// 読み取りの各失敗経路で、選択した題と下書きの所属を保つ。
+for (const mode of ['read', 'same', 'list', 'owned']) test(`R3: ${mode}失敗で前のスレッドを表示しない`, async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = 'Aの下書き'; await input.fire('input');
+  if (mode !== 'same') await f.nodes.find(n => n.dataset.threadId === 'b').fire('click');
+  else f.handlers['resident-room:changed']();
+  await pause();
+  if (mode === 'list' || mode === 'owned') await answer(f, 'resident-room:list', { ok: false, reason: mode === 'owned' ? 'room-owned-elsewhere' : 'read-failed', message: '失敗' });
+  else {
+    await answer(f, 'resident-room:list', listing);
+    await answer(f, 'resident-room:read', { ok: false, message: '失敗' });
+  }
+  const expected = mode === 'same' ? 'a' : 'b';
+  assert.equal(f.nodes.find(n => n.tag === 'h3').textContent, expected);
+  const messages = f.nodes.find(n => n.className === 'resident-room-messages');
+  assert.equal(messages.attrs['aria-label'], `スレッド「${expected}」の発言`);
+  assert.equal(messages.children.some(n => n.tag === 'article'), false);
+  assert.equal(f.nodes.find(n => n.tag === 'form').hidden, true);
+  assert.equal(f.nodes.find(n => n.className === 'resident-room-band').hidden, true);
+  assert.equal(f.nodes.find(n => n.tag === 'button' && n.textContent === 'スレッドを止める').hidden, true);
+  // 回復後の選択と、元のスレッドへ戻った下書きを確かめる。
+  f.handlers['resident-room:changed'](); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread(expected) });
+  assert.equal(input.value, expected === 'a' ? 'Aの下書き' : '');
+  if (expected !== 'a') {
+    await f.nodes.find(n => n.dataset.threadId === 'a').fire('click'); await pause();
+    await answer(f, 'resident-room:list', listing);
+    await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+    assert.equal(input.value, 'Aの下書き');
+  }
+  f.view.setVisible(false);
+});

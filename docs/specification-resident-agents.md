@@ -571,3 +571,5 @@ MCP サーバーは、送信の要求を出したあとで完全な応答を得�
 - 画面の純粋な計算は`renderer/residentRoomModel.js`、部品・読み取り制御は`renderer/residentRoomView.js`、配置は`renderer/residentRoom.css`に置く。app.jsは既存の表示記録との接続のみを持つ。本体IPCと保存・配達の仕組みの変更は無い。
 - 単体テストは`tests/residentRoomModel.test.js`・`tests/residentRoomView.test.js`・`tests/residentPaneView.test.js`。隔離HOMEと偽CLIでの画面E2Eは`tests/e2e/resident-room-view.spec.js`（Claude Code / Codex）。保存・配達の既存E2Eは`tests/e2e/resident-room.smoke.spec.js`。
 - Discordへの写し・スレッドの再開・モバイル画面は対象外。
+
+- 相談ルームの読み取り失敗時も詳細の題と本文の読み上げ名は選択中の一覧の題にそろえ、前の本文・入力・停止操作・状態の帯は表示しない。下書きは元のスレッドに保持し、復旧後に戻す。折りたたんだ常駐グループは見出しと上下・開閉操作を1段目、件数がある場合だけ新着・入力待ち・異常を2段目にまとめる。

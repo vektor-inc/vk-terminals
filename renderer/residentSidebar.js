@@ -234,7 +234,9 @@
       live.setAttribute('data-vk-inert-exempt', '');
       document.body.appendChild(live);
     }
-    const { header } = createHeader(section, { sectionId: 'resident-agents', labelText: TEXT.label, body, controls: [summary] });
+    const { header } = createHeader(section, { sectionId: 'resident-agents', labelText: TEXT.label, body });
+    // 件数で見出しと操作の幅を奪わないよう、DOM 順でも操作の後へ置く。
+    header.append(summary);
     section.append(header, body);
 
     // 読み上げは、同じ領域（aria-atomic）への続けての上書きで一方が漏れないよう、文をためて1回で入れる。

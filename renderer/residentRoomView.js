@@ -162,7 +162,7 @@
         const active = thread.id === selected ? 'true' : 'false';
         if (node.getAttribute('aria-current') !== active) node.setAttribute('aria-current', active);
         const unread = Math.max(0, thread.messageCount - (read?.[thread.id] || 0));
-        [thread.title, `最終 ${time(thread.updatedAt)}・${thread.messageCount} 件`, unread ? `新着 ${unread}` : '', M.threadStatus(thread)].forEach((text, i) => setText(node.children[i], text));
+        [thread.title, `最終 ${time(thread.updatedAt)}・${thread.messageCount} 件`, unread ? `新着 ${unread}` : '', M.threadStatus(thread)].forEach((text, i) => { setText(node.children[i], text); setHidden(node.children[i], !text); });
         if (list.children[index] !== node) {
           // フォーカス中の行自身を移すと blur が起きるため、前にある兄弟を後ろへ回す。
           if (document.activeElement === node && node.parentNode === list) {
@@ -261,6 +261,16 @@
       }
       return position;
     }
+    // 失敗した選択に前の本文や操作を関連付けず、下書きは元のキーに残す。
+    function clearFailedThread() {
+      current = null; currentId = null; messageNodes.clear();
+      const selectedThread = threads.find(thread => thread.id === selected);
+      setText(title, selectedThread?.title || NEW);
+      messages.setAttribute('aria-label', selectedThread ? `スレッド「${selectedThread.title}」の発言` : '新しいスレッド');
+      setText(label, ''); input.value = '';
+      compose.hidden = true; stop.hidden = true; band.hidden = true; jump.hidden = true;
+      band.replaceChildren(); contentKeys.delete(band); closeOptions();
+    }
     // 選択・開閉の世代が変わった応答は画面に反映しない。
     async function refresh() {
       const token = generation;
@@ -279,10 +289,10 @@
       detailHeader.hidden = aside.hidden;
       if (aside.hidden) section.classList.add('show-detail');
       if (!next.ok) {
-        compose.hidden = true; stop.hidden = true; band.hidden = true; showFailure('');
+        clearFailedThread(); showFailure('');
         updateContent(messages, JSON.stringify(['error', next.reason, next.message]), () => [el('p', '', next.reason === 'room-owned-elsewhere' ? OWNED : next.message || '読み込めませんでした。'), button('もう一度確認する', requestRefresh)]);
         if (focusPending) { focusPending = false; messages.querySelector('button')?.focus(); }
-        messageNodes.clear(); currentId = null; return;
+        return;
       }
       if (selected === undefined || (selected === null && !explicitNew && !drafts.get(null)) || (selected && !threads.some(t => t.id === selected))) selected = threads[0]?.id || null;
       if (selected) {
@@ -302,7 +312,7 @@
           // 本文より上の増減はブラウザの補正に任せ、表示中の位置だけ控える。
           else if (!messages.getClientRects || messages.getClientRects().length) scrollPosition = messages.scrollTop;
         }
-        else { compose.hidden = true; stop.hidden = true; band.hidden = true; showFailure(response.message); updateContent(messages, 'read-error', () => [button('もう一度読み込む', requestRefresh)]); messageNodes.clear(); currentId = null; }
+        else { clearFailedThread(); showFailure(response.message); updateContent(messages, 'read-error', () => [button('もう一度読み込む', requestRefresh)]); }
       } else {
         current = null; currentId = null; messageNodes.clear();
         renderNew();

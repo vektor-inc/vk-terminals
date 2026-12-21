@@ -2281,11 +2281,13 @@ button.sidebar-section-header:hover {
 /* 件数の見出し表示は、グループを折りたたんでいる間だけ出す。 */
 .resident-agents-summary {
   display: none;
-  flex-wrap: wrap;
+  flex: 0 0 100%;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 4px;
 }
-.sidebar-section-card.collapsed .resident-agents-summary {
-  display: inline-flex;
+.sidebar-section-card.collapsed .resident-agents-summary:has(> :where(:not([hidden]))) {
+  display: flex;
 }
 .resident-agents-live {
   position: fixed;

@@ -171,7 +171,8 @@ test('A1: 一覧と本文のスクロール位置・末尾追従を復元する'
   await aside.evaluate(node => { node.scrollTop = 100; node.dispatchEvent(new Event('scroll')); });
   const reopen = () => page.evaluate(() => {
     roomView.setVisible(false); roomView.element.remove();
-    document.getElementById('room-host').append(roomView.element); roomView.setVisible(true);
+    roomView.setVisible(true);
+    document.getElementById('room-host').append(roomView.element); roomView.restorePosition();
   });
   await reopen();
   await expect.poll(() => messages.evaluate(node => node.scrollTop)).toBe(150);
@@ -253,4 +254,28 @@ test('C1: 多い未読は区切りから開き、短い未読は表示だけで�
   await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
   await expect(page.locator('[data-thread-id="t0"] .resident-room-unread')).toBeEmpty();
   await expect(jump).toBeHidden();
+});
+
+// @title 読了済みの新着区切りが外れても読んでいる行を保つ
+// @step 未読を読み終えて本文の途中へ戻り、新しい発言を受ける。
+// @check 画面より上の古い区切りが外れても、途中の発言の画面上の位置が変わらない。
+test('A12: 読了済みの区切りが外れても読んでいる行の位置を保つ', async ({ page }) => {
+  await mountRoom(page);
+  const messages = page.locator('.resident-room-messages');
+  await page.getByRole('button', { name: '新しい発言 20 件 ↓', exact: true }).click();
+  await expect(page.locator('#resident-room-open')).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
+  const anchor = messages.locator('article[data-seq="10"]');
+  await anchor.evaluate(node => {
+    const container = node.parentElement;
+    container.scrollTop += node.getBoundingClientRect().top - container.getBoundingClientRect().top - 80;
+    container.dispatchEvent(new Event('scroll'));
+  });
+  // レイアウトとアンカーが確定してから、区切りを削除する読み直しを起こす。
+  await expect(anchor).toBeInViewport();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const before = await anchor.evaluate(node => node.getBoundingClientRect().top);
+  await page.evaluate(() => addRoomMessage('次の新着'));
+  await expect(messages.locator('article')).toHaveCount(21);
+  expect(await page.getByText('ここから新着', { exact: true }).evaluate(node => node.nextElementSibling.dataset.seq)).toBe('21');
+  await expect.poll(async () => Math.abs(await anchor.evaluate(node => node.getBoundingClientRect().top) - before)).toBeLessThanOrEqual(1);
 });

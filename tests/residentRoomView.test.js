@@ -585,9 +585,19 @@ test('A7: 新規入力へ即時移動した後の更新ではフォーカスを�
 function openingFixture(readCount = 5, count = 30) {
   const f = fixture(JSON.stringify({ a: readCount }));
   const messages = byClass(f, 'resident-room-messages');
-  let top = 0;
+  let top = 0, displayed = true;
+  const writes = [];
   Object.assign(messages, { scrollHeight: count * 100 + 200, clientHeight: 300 });
-  Object.defineProperty(messages, 'scrollTop', { get: () => top, set: value => { top = Math.max(0, Math.min(value, messages.scrollHeight - messages.clientHeight)); } });
+  messages.getClientRects = () => displayed ? [{}] : [];
+  // DOM から外れた本文と display:none の本文は位置を読めず、代入も効かない。
+  Object.defineProperty(messages, 'scrollTop', { get: () => displayed ? top : 0, set: value => {
+    writes.push(value);
+    if (displayed) top = Math.max(0, Math.min(value, messages.scrollHeight - messages.clientHeight));
+  } });
+  f.setMessagesDisplayed = value => { displayed = value; };
+  // ブラウザのアンカー補正はアプリからの scrollTop 代入と区別する。
+  f.adjustMessagesPosition = delta => { top += delta; };
+  f.positionWrites = writes;
   f.data = roomListing(count); f.body = roomBody(count);
   return f;
 }
@@ -697,5 +707,70 @@ test('C1-5: 最終の本文高で区切りへ合わせ、定期更新・帯の�
   assert.equal(messages.scrollTop, Math.min(position, messages.scrollHeight - messages.clientHeight));
   await messages.fire('scroll');
   assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム、新着 5 件');
+  f.view.setVisible(false);
+});
+
+// A1: アプリは表示フラグを立てた後に DOM へ付けて位置を復元する。
+test('A1: DOMへ付ける前にsetVisibleしても途中の位置を失わない', async () => {
+  const f = openingFixture(30), messages = byClass(f, 'resident-room-messages');
+  const host = f.doc.createElement('main'); host.append(f.view.element);
+  await openThread(f, f.data, f.body);
+  messages.scrollTop = 500; await messages.fire('scroll');
+  f.view.setVisible(false); f.view.element.remove(); f.setMessagesDisplayed(false);
+  messages.scrollTop = 900;
+  assert.equal(messages.scrollTop, 0);
+  f.view.setVisible(true);
+  host.append(f.view.element); f.setMessagesDisplayed(true); f.view.restorePosition();
+  assert.equal(messages.scrollTop, 500);
+  await pause(); await answerRoom(f);
+  assert.equal(messages.scrollTop, 500);
+  f.view.setVisible(false);
+});
+test('A1: 狭い幅で本文を隠して読み直しても途中の控えを失わない', async () => {
+  const f = openingFixture(30), messages = byClass(f, 'resident-room-messages');
+  await openThread(f, f.data, f.body);
+  messages.scrollTop = 500; await messages.fire('scroll');
+  f.setMessagesDisplayed(false); messages.scrollTop = 900;
+  assert.equal(messages.scrollTop, 0);
+  await refreshThread(f, f.data, structuredClone(f.body));
+  f.setMessagesDisplayed(true); f.view.restorePosition();
+  assert.equal(messages.scrollTop, 500);
+  f.view.setVisible(false);
+});
+for (const route of ['古い区切りの削除', '配達注記の追加']) test(`A12: ${route}によるブラウザの位置補正を書き戻しで打ち消さない`, async () => {
+  const f = openingFixture(), messages = byClass(f, 'resident-room-messages');
+  await openThread(f, f.data, f.body);
+  messages.scrollTop = messages.scrollHeight; await messages.fire('scroll');
+  messages.scrollTop = 1000; await messages.fire('scroll');
+  const body = roomBody(31), delta = route === '古い区切りの削除' ? -66 : 72;
+  if (delta < 0) {
+    const divider = messages.children.find(n => n.textContent === 'ここから新着'), remove = divider.remove;
+    divider.remove = function () { remove.call(this); f.adjustMessagesPosition(delta); };
+  } else {
+    const notes = messages.children.find(n => n.dataset.seq === 1).children[2], replace = notes.replaceChildren;
+    notes.replaceChildren = function (...items) { replace.apply(this, items); f.adjustMessagesPosition(delta); };
+    body.messages[0].mentions = [{ id: 'advisor', name: '相談役', status: 'queued' }];
+    body.deliveries = [{ kind: 'message', seq: 1, to: 'advisor', state: 'unconfirmed' }];
+  }
+  f.positionWrites.length = 0;
+  await refreshThread(f, roomListing(31), body);
+  assert.deepEqual(f.positionWrites, []);
+  assert.equal(messages.scrollTop, 1000 + delta);
+  f.view.restorePosition();
+  assert.equal(messages.scrollTop, 1000 + delta);
+  f.view.setVisible(false);
+});
+for (const channel of ['resident-room:list', 'resident-room:read']) test(`L12: ${channel}の失敗表示を末尾まで見ても未読を既読にしない`, async () => {
+  const f = openingFixture(), messages = byClass(f, 'resident-room-messages');
+  await openThread(f, f.data, f.body);
+  f.view.refresh(); await pause();
+  if (channel.endsWith(':read')) await answer(f, 'resident-room:list', f.data);
+  await answer(f, channel, { ok: false, message: '読み取り失敗' });
+  // 短いエラー表示で発生する scroll を再現する。
+  messages.scrollHeight = 300; messages.scrollTop = 0; await messages.fire('scroll');
+  assert.equal(f.nodes.find(n => n.id === 'resident-room-open').attrs['aria-label'], '相談ルーム、新着 25 件');
+  messages.scrollHeight = 3200;
+  await refreshThread(f, f.data, structuredClone(f.body));
+  assertOpeningUnread(f, 25);
   f.view.setVisible(false);
 });

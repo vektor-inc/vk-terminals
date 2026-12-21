@@ -120,11 +120,16 @@
     }
     function restorePosition() {
       aside.scrollTop = listPosition;
-      if (followBottom) bottom(); else { messages.scrollTop = scrollPosition; scrollPosition = messages.scrollTop; }
+      if (followBottom) bottom(); else keepPosition();
+    }
+    // 非表示の本文は scrollTop が 0 になるため、控えた位置を上書きしない。
+    function keepPosition() {
+      if (messages.getClientRects && !messages.getClientRects().length) return;
+      messages.scrollTop = scrollPosition; scrollPosition = messages.scrollTop;
     }
     function bottom() { messages.scrollTop = messages.scrollHeight; jump.hidden = true; scrollPosition = messages.scrollTop; followBottom = true; }
     function markRead() {
-      if (!visible || reopenPending || !current || !atBottom() || section.closest?.('[inert]') || (messages.getClientRects && !messages.getClientRects().length)) return;
+      if (!visible || reopenPending || !current || currentId !== current.id || !atBottom() || section.closest?.('[inert]') || (messages.getClientRects && !messages.getClientRects().length)) return;
       jump.hidden = true;
       read[current.id] = current.messages.length; firstUnreadBeforePost.delete(current.id); persist(); syncSidebar(); renderList();
     }
@@ -292,7 +297,8 @@
             followBottom = messages.clientHeight > 0 && (!messages.getClientRects || messages.getClientRects().length > 0) && atBottom();
             markRead(); scrollPosition = messages.scrollTop;
           } else if (position === 'bottom') { bottom(); markRead(); }
-          else { messages.scrollTop = scrollPosition; scrollPosition = messages.scrollTop; }
+          // 本文より上の増減はブラウザの補正に任せ、表示中の位置だけ控える。
+          else if (!messages.getClientRects || messages.getClientRects().length) scrollPosition = messages.scrollTop;
         }
         else { compose.hidden = true; stop.hidden = true; band.hidden = true; showFailure(response.message); updateContent(messages, 'read-error', () => [button('もう一度読み込む', requestRefresh)]); messageNodes.clear(); currentId = null; }
       } else {

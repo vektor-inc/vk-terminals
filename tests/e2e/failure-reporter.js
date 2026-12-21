@@ -1,11 +1,17 @@
 'use strict';
 
+const { readDiagnostic } = require('./helpers/launch-diagnostics');
 const path = require('node:path');
 
 // エラーには画面本文や環境情報も含まれるため、一致した文字列も出力しない。
 function classify(error, status) {
   const message = error?.message ?? '';
-  if (/\blisten EPERM\b/.test(message)) return 'listen EPERM';
+  if (/\bEPERM\b/.test(message)) {
+    const operations = 'listen|bind|connect|spawn|kill|open|mkdir|mkdtemp|unlink|rename|rmdir|rm|chmod|symlink|scandir|stat|lstat|access|copyfile';
+    const before = message.match(new RegExp('\\b(' + operations + ') EPERM\\b'));
+    const after = message.match(new RegExp('\\bEPERM: operation not permitted, (' + operations + ')\\b'));
+    if (before || after) return (before ?? after)[1] + ' EPERM';
+  }
   const errno = message.match(/\b(?:EPERM|EACCES|ENOENT|EEXIST|ENOTDIR|EISDIR|ENOTEMPTY|EBUSY|EROFS|ENOSPC|EMFILE|ENFILE|ENAMETOOLONG|EINVAL|EIO|EPIPE|EADDRINUSE|EADDRNOTAVAIL|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN)\b/);
   if (errno) return errno[0];
   if (/worker process exited|worker (?:exited|crashed)/i.test(message)) return 'worker exit';
@@ -27,7 +33,10 @@ function classify(error, status) {
 function diagnosis(error, status) {
   // 経路には通過済みの段も含まれるため、失敗した段だけを拾う。
   const stage = error?.message?.match(/"(electron-launch|first-window|sidebar-ready)" (?:で失敗|に入る前に使い切った)/)?.[1];
-  const cause = classify(error, status);
+  const diagnostic = stage === 'electron-launch' ? readDiagnostic(error.message) : '';
+  const cause = diagnostic
+    ? classify({ message: error.message.slice(0, -diagnostic.length) }, status) + diagnostic
+    : classify(error, status);
   return stage ? stage + '/' + cause : cause;
 }
 

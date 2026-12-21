@@ -72,6 +72,9 @@ test('起動に関連する既知の原因だけを出力する', (t) => {
     ['Socket path too long', 'path length'],
     ['socket hang up', 'socket'],
     ['Failed to launch Electron', 'Electron launch'],
+    ['EPERM: operation not permitted, unlink /SECRET', 'unlink EPERM'],
+    ['kill EPERM', 'kill EPERM'],
+    ['SECRET EPERM', 'EPERM'],
     ['unlink EBUSY', 'EBUSY'],
   ]) {
     const reporter = new Reporter();

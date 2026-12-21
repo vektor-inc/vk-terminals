@@ -981,7 +981,7 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
       const filter = section.locator('.task-list-assignee-filter');
       const toggle = section.locator('.sidebar-section-toggle');
       await expect(label).toContainText('タスク');
-      await expect(label).not.toHaveAttribute('title', /.+/);
+      await expect(label).toHaveAttribute('title', 'タスク');
       await expect(filter).toBeVisible();
       await expect(toggle).toBeVisible();
 

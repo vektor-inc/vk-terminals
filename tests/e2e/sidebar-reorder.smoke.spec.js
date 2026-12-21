@@ -1,15 +1,25 @@
 const { test, expect } = require('@playwright/test');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
 
+// #sidebar の生成後も初期ペインの描画が続くため、状態を上書きする前に完了を待つ。
+async function waitForSidebarReady(win) {
+  await win.waitForFunction(() => typeof initialRenderDone !== 'undefined' && initialRenderDone);
+  await win.evaluate(async () => {
+    await initAppSettled;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+}
+
 test('サイドバーの設定越え・非表示の飛び越し・端のフォーカスと再読み込み後の保持', async () => {
-  const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-' });
+  const context = await launchAppAndWait({ isolatedProfile: true, port: await getFreePort(), prefix: 'vkt-reorder-' });
   const { win } = context;
   try {
+    await waitForSidebarReady(win);
     await win.evaluate(() => {
       localStorage.removeItem('vkt.sidebarOrder');
     });
     await win.reload();
-    await win.waitForSelector('#task-list', { state: 'attached' });
+    await waitForSidebarReady(win);
     await win.evaluate(() => {
       document.getElementById('task-list').hidden = false;
       document.getElementById('resident-agents').hidden = true;
@@ -17,26 +27,33 @@ test('サイドバーの設定越え・非表示の飛び越し・端のフォ�
     });
     const up = win.locator('#task-list [data-direction="-1"]');
     // 設定・ヘルプは矢印がなくても並びの一要素として越える。
-    while (await up.getAttribute('aria-disabled') !== 'true') await up.click();
+    const maxMoves = await win.locator('#sidebar-menu > *').count();
+    let moves = 0;
+    for (; moves < maxMoves && await up.getAttribute('aria-disabled') !== 'true'; moves++) await up.click();
+    expect(moves).toBeGreaterThan(0);
     await expect(up).toBeFocused();
     await expect(up).toHaveAttribute('aria-disabled', 'true');
     await expect(up).not.toHaveAttribute('disabled');
-    await up.click();
+    // Playwright の click は aria-disabled で待機するため、端でのハンドラーを直接確かめる。
+    await up.dispatchEvent('click');
     await expect(up).toBeFocused();
     const first = () => win.evaluate(() => [...document.querySelector('#sidebar-menu').children].filter(node => node.querySelector('.sidebar-section-header') && !node.hidden)[0].id);
     expect(await first()).toBe('task-list');
     await win.reload();
-    await win.waitForSelector('#task-list', { state: 'attached' });
+    await waitForSidebarReady(win);
     await win.evaluate(() => { document.getElementById('task-list').hidden = false; VKSidebarReorder.refresh(); });
     expect(await first()).toBe('task-list');
   } finally { await closeApp(context); }
 });
 
 test('使用量2枚を固定領域内で交換し同じ矢印へフォーカスを残す', async () => {
-  const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-usage-' });
+  const context = await launchAppAndWait({ isolatedProfile: true, port: await getFreePort(), prefix: 'vkt-reorder-usage-' });
   const { win } = context;
   try {
-    await win.evaluate(() => {
+    await waitForSidebarReady(win);
+    // 起動時の使用量取得がカードを隠し直す前に、取得と描画を済ませる。
+    await win.evaluate(async () => {
+      await refreshUsageAndBadge();
       for (const id of ['sidebar-usage', 'sidebar-codex-usage']) document.getElementById(id).hidden = false;
       VKSidebarReorder.refresh();
     });
@@ -49,9 +66,10 @@ test('使用量2枚を固定領域内で交換し同じ矢印へフォーカス�
 });
 
 test('追加メニューとアドオンの再描画後も順序と矢印のフォーカスを保持する', async () => {
-  const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-redraw-' });
+  const context = await launchAppAndWait({ isolatedProfile: true, port: await getFreePort(), prefix: 'vkt-reorder-redraw-' });
   const { win } = context;
   try {
+    await waitForSidebarReady(win);
     await win.evaluate(() => {
       sidebarMenuSections = [{ source: 'reorder-test', title: 'テストメニュー', items: [] }];
       renderSidebarMenu();
@@ -59,6 +77,7 @@ test('追加メニューとアドオンの再描画後も順序と矢印のフ�
     const menuDown = win.getByRole('button', { name: 'テストメニューを下へ移動', exact: true });
     await menuDown.click();
     const saved = await win.evaluate(() => localStorage.getItem('vkt.sidebarOrder'));
+    expect(saved).not.toBeNull();
     await win.evaluate(() => renderSidebarMenu());
     await expect(menuDown).toBeFocused();
     expect(await win.evaluate(() => localStorage.getItem('vkt.sidebarOrder'))).toBe(saved);
@@ -77,12 +96,13 @@ test('追加メニューとアドオンの再描画後も順序と矢印のフ�
 });
 
 test('既定順の再適用は対象外の入れ物を越えてDOMを移動しない', async () => {
-  const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-default-' });
+  const context = await launchAppAndWait({ isolatedProfile: true, port: await getFreePort(), prefix: 'vkt-reorder-default-' });
   const { win } = context;
   try {
+    await waitForSidebarReady(win);
     await win.evaluate(() => localStorage.removeItem('vkt.sidebarOrder'));
     await win.reload();
-    await win.waitForSelector('#task-list', { state: 'attached' });
+    await waitForSidebarReady(win);
     const result = await win.evaluate(() => {
       const nav = document.getElementById('sidebar-menu');
       const observer = new MutationObserver(() => {});
@@ -105,11 +125,12 @@ test('既定順の再適用は対象外の入れ物を越えてDOMを移動し�
 for (const kind of ['追加メニュー', 'アドオン']) {
   for (const [change, delta] of [['増加', 1], ['減少', -1], ['同数', 0]]) {
     test(`${kind}の件数が${change}の再描画後も格納ペインの表示位置を保持する`, async () => {
-      const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-scroll-' });
+      const context = await launchAppAndWait({ isolatedProfile: true, port: await getFreePort(), prefix: 'vkt-reorder-scroll-' });
       const { win } = context;
       // スクロール補正が描画に反映されるまで待つ。
       const waitForPaint = () => win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       try {
+        await waitForSidebarReady(win);
         await win.evaluate(() => {
           sidebarMenuSections = Array.from({ length: 20 }, (_, i) => ({ source: 'scroll-test', title: `メニュー${i}`, items: [] }));
           renderSidebarMenu();
@@ -117,6 +138,7 @@ for (const kind of ['追加メニュー', 'アドオン']) {
           window.scrollAddonView = createAddonWidgetView({ container: document.getElementById('addon-widget-lists'), header: createSidebarSectionHeader, isStale: () => false });
           window.scrollAddonView.update(window.scrollAddonEntries);
           // 格納ペインの先頭を表示し、その下にもスクロールできる余地を作る。
+          document.getElementById('pane-stash').hidden = false;
           document.getElementById('pane-stash').style.minHeight = '1200px';
           document.activeElement?.blur();
         });
@@ -127,6 +149,7 @@ for (const kind of ['追加メニュー', 'アドオン']) {
         });
         await waitForPaint();
         const stash = win.locator('#pane-stash');
+        await expect(stash).toBeVisible();
         const before = await stash.evaluate(node => node.getBoundingClientRect().top);
         const viewport = await win.locator('#sidebar-menu').evaluate(node => {
           const rect = node.getBoundingClientRect();
@@ -145,6 +168,7 @@ for (const kind of ['追加メニュー', 'アドオン']) {
           }
         }, { kind, delta });
         await waitForPaint();
+        await expect(stash).toBeVisible();
         expect(await stash.evaluate(node => node.getBoundingClientRect().top)).toBeCloseTo(before, 0);
       } finally { await closeApp(context); }
     });
@@ -152,9 +176,10 @@ for (const kind of ['追加メニュー', 'アドオン']) {
 }
 
 test('サイドバーを開くと先頭カードの矢印を飛ばして開閉ボタンへフォーカスする', async () => {
-  const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-focus-' });
+  const context = await launchAppAndWait({ isolatedProfile: true, port: await getFreePort(), prefix: 'vkt-reorder-focus-' });
   const { win } = context;
   try {
+    await waitForSidebarReady(win);
     await win.evaluate(() => {
       sidebarMenuSections = [{ source: 'focus-test', title: '先頭カード', items: [] }];
       renderSidebarMenu();

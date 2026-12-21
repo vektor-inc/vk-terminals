@@ -74,7 +74,7 @@ const {
   waitingCheckDelayMs,
   SCREEN_ERASE_TAIL_CHARS,
 } = window.VKWaitingState;
-const { deriveDisplayWaiting, deriveStatus, deriveDisplayStatus, shouldBeepForPaneWaiting } = window.VKStatusState;
+const { isResizeRedrawOnly, deriveDisplayWaiting, deriveStatus, deriveDisplayStatus, shouldBeepForPaneWaiting } = window.VKStatusState;
 const { getStatusPresentation, resolvePaneNote, BACKGROUND_WORK_REASON, getCloseConfirmation } = window.VKStatusPresentation;
 const { getApiServerStatusPresentation } = window.VKApiServerStatus;
 const { getPrBadgePresentation } = window.VKPrBadge;
@@ -2016,6 +2016,7 @@ function markPaneInput(paneId) {
   const t = terminals[paneId];
   if (!t) return;
   t.lastInputTime = Date.now();
+  t.resizeRedrawAt = 0;
   clearWaitingCheckTimer(t);
   t.waitingPendingSince = 0;
   // ユーザーが応答した後の入力待ちは「別の新しい確認」なので、クールダウンを持ち越さず
@@ -2533,6 +2534,7 @@ VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
   // checkWaiting() が評価のたびにリセットする（issue vektor-inc/vk-orchestrator#212）。
   t.recentLines = appendScreenBuffer(t.recentScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);
   t.lastOutputTime = Date.now();
+  t.resizeRedrawOnly = isResizeRedrawOnly({ now: t.lastOutputTime, resizeRedrawAt: t.resizeRedrawAt });
   // 判定は出力が静止してから行う（即時判定はしない）。
   scheduleWaitingCheck(paneId);
   // 出力があったので API 用・表示用の running を再計算する（入力直後はスキップ）。
@@ -6504,6 +6506,8 @@ function fitTerminal(paneId) {
     const cols = Math.max(FIT_MIN_COLS, dims.cols - FIT_SAFETY_MARGIN_COLS);
     const rows = dims.rows;
     if (cols !== t.term.cols || rows !== t.term.rows) {
+      // 作業中のリサイズは停止の見落としを防ぐため除外しない。
+      if (t.status !== 'running' || t.resizeRedrawOnly) t.resizeRedrawAt = Date.now();
       // 安藤レビュー指摘・PR #410 差し戻し・HIGH-1: @xterm/addon-fit 0.11.0 の
       // FitAddon.fit() は、サイズが変わる resize の直前に非公開 API
       // `_core._renderService.clear()`（描画キャッシュを破棄し全体を描き直させる処理）
@@ -10413,6 +10417,7 @@ setInterval(() => {
       status: t.status || 'idle',
       lastOutputTime: t.lastOutputTime,
       lastInputTime: t.lastInputTime,
+      resizeRedrawOnly: t.resizeRedrawOnly === true,
       // 入力待ちへの入力直後でアプリが画面を描き直していない間は、入力前の画面を返し、
       // 識別値は返さない（issue #623）。
       lastLines: reportedScreen.lastLines,

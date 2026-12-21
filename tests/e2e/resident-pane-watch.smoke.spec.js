@@ -1,0 +1,70 @@
+const { test, expect } = require('@playwright/test');
+const fs = require('node:fs');
+const path = require('node:path');
+const { launchAppAndWait, closeApp, getFreePort } = require('./helpers/electron-app');
+const { seedPaneAccess, readJsonLines } = require('./helpers/resident-pane-access-cli');
+const { seedRoom } = require('./helpers/resident-room-cli');
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// @title 幅の変更による描き直しでは見守りを消費しない
+// @step 待機中に登録し、2.5秒以上幅を変え続け、続けて作業ペインへ入力する
+// @check 描き直しでは札が残り知らせは0件。本当の作業が止まると1件届く。
+test('待機中の描き直しを除外し、次の作業停止を一度知らせる', async () => {
+  test.setTimeout(120000);
+  let running;
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-watch-', launchAi: true,
+      env: { SHELL: '/bin/zsh' }, config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }),
+      seedHome: home => {
+        // 既存の作業用・常駐用の偽CLIを、起動引数で振り分ける。本物のAIは呼ばない。
+        const bin = path.join(home.tmpHome, 'bin');
+        seedPaneAccess(home, []);
+        const workSource = fs.readFileSync(path.join(bin, 'claude'), 'utf8').replaceAll(
+          "draw(); process.stdout.on('resize', draw);",
+          "draw(); process.stdout.on('resize', draw); process.stdin.on('data', () => { const timer = setInterval(draw, 100); setTimeout(() => clearInterval(timer), 4000); });"
+        );
+        fs.writeFileSync(path.join(bin, 'work-fake'), workSource, { mode: 0o755 });
+        seedRoom(home, [{ id: 'watcher', name: '見守り役', engine: 'claude', model: 'sonnet', role: '見守る', persona: '丁寧', knowledge: [] }]);
+        fs.mkdirSync(path.join(bin, 'resident'));
+        fs.copyFileSync(path.join(bin, 'claude'), path.join(bin, 'resident', 'claude'));
+        fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\ncase "$*" in\n*--append-system-prompt-file*) exec "$(dirname "$0")/resident/claude" "$@" ;;\n*) exec "$(dirname "$0")/work-fake" "$@" ;;\nesac\n', { mode: 0o755 });
+      } });
+    const { win, app, tmpHome } = running;
+    const results = path.join(tmpHome, 'room-results.json');
+    const notices = () => readJsonLines(path.join(tmpHome, 'room-received.jsonl')).filter(item => item.text.includes('【見守りの知らせ】'));
+    const run = async steps => {
+      fs.rmSync(results, { force: true });
+      fs.writeFileSync(path.join(tmpHome, 'trigger.json'), JSON.stringify({ as: '見守り役', steps }));
+      await expect.poll(() => fs.existsSync(results), { timeout: 30000 }).toBe(true);
+      return JSON.parse(fs.readFileSync(results, 'utf8'));
+    };
+    let work;
+    await expect.poll(async () => {
+      const value = await run([{ tool: 'list_panes', args: {} }]);
+      work = value[1]?.body.panes?.find(item => item.kind === 'work' && ['idle', 'waiting'].includes(item.state));
+      return !!work;
+    }, { timeout: 30000 }).toBe(true);
+    const registered = await run([{ tool: 'watch_pane', args: { pane: work.pane } }]);
+    expect(registered[1].body.ok).toBe(true);
+    const badge = win.locator('.pane .pane-watch-badge:visible');
+    await expect(badge).toHaveCount(1);
+    // 実際のウィンドウ幅を変え、PTYのSIGWINCHによる描き直しを状態報告に当てる。
+    for (let n = 0; n < 12; n++) {
+      await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setSize(width, 800), 1100 + (n % 2) * 120);
+      await sleep(250);
+    }
+    await sleep(6000);
+    expect(notices()).toHaveLength(0);
+    await expect(badge).toHaveCount(1);
+    // 入力を伴う出力は本当の作業。複数回の報告をまたいでから静止させる。
+    const input = win.locator('.pane .xterm-helper-textarea').first();
+    await input.focus();
+    await win.keyboard.type('a');
+    await expect.poll(() => notices().length, { timeout: 30000 }).toBe(1);
+    await expect(badge).toHaveCount(0);
+    await sleep(3000);
+    expect(notices()).toHaveLength(1);
+  } finally {
+    if (running) await closeApp(running);
+  }
+});

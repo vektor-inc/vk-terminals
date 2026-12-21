@@ -794,6 +794,7 @@ const INSTANCE_ID = resolveInstanceId(process.env);
 // 吸収し Enter 確定にならない（URL のような長い入力で特に再現しやすい）。
 // 本文を先に流して TUI の再描画が落ち着いてから Enter を送ることで確実に確定させる。
 const SEND_ENTER_SPLIT_DELAY_MS = 150;
+let residentPaneWatchStates = {};
 let cachedStates = {};  // renderer から受け取った状態キャッシュ
 // 通常 API の認証とは分離し、ペイン送信だけに使える資格情報を起動ごとに束縛する。
 const { createPaneSender, createPaneSendBroker } = require('./utils/paneSend');
@@ -917,7 +918,7 @@ const residentRoom = require('./utils/residentRoom').createResidentRoom({
 });
 const residentPaneWatch = require('./utils/residentPaneWatch').createResidentPaneWatch({
   files: require('./utils/residentPaneWatch').createWatchFiles(DATA_DIR),
-  getStates: () => Object.values(cachedStates || {}),
+  getStates: () => Object.values(residentPaneWatchStates || {}),
   isOpen: id => ptys.has(id), isResident: id => isProtectedResidentPane(id),
   isStopped: id => !residentRuntime || residentRuntime.isStopped(id),
   stopMark: id => residentRuntime?.stopRevision(id) || 0,
@@ -4265,6 +4266,9 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 cleanupBackgroundWorkSettings(DATA_DIR).catch(error => console.warn(`${LOG_PREFIX} Background work cleanup failed`, error.message));
 
 ipcMain.on('terminal:report-states', (event, states) => {
+  residentPaneWatchStates = states;
+  // 見守り専用の印は外部 API・状態ファイルへ公開しない。
+  states = Object.fromEntries(Object.entries(states).map(([id, { resizeRedrawOnly, ...state }]) => [id, state]));
   cachedStates = states;
   residentPaneWatch.observe();
   residentPaneWatch.pump();

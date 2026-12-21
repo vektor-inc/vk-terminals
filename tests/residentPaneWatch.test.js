@@ -328,3 +328,110 @@ test('知らせのタイトルと画面を配達ごとの区切りに収め、�
   assert.ok(delivered.includes(`\n画面 ${nonce}>>>`));
   assert.notEqual(composeDelivery(items), composeDelivery(items));
 });
+
+test('待機中の描き直しでは登録を消費せず、その後の本当の作業停止を知らせる', async t => {
+  const f = fixture(t); f.control.ready = true;
+  const pane = f.states[0]; pane.status = 'idle';
+  f.watch.register('one', '6');
+  pane.status = 'running'; pane.resizeRedrawOnly = true;
+  f.watch.observe(); pane.status = 'idle'; f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 0);
+  assert.deepEqual(f.watch.panes('one'), ['6']);
+  // 描き直し中の登録も作業開始と取り違えない。
+  f.watch.unregister('one', '6'); pane.status = 'running';
+  assert.equal(f.watch.register('one', '6').state, 'idle');
+  pane.resizeRedrawOnly = false; f.watch.observe();
+  pane.status = 'idle'; f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1);
+});
+
+for (const redraw of [false, true]) test(`処理中の登録後、停止直前の描き直し=${redraw}でも停止を一度知らせる`, async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.register('one', '6');
+  f.states[0].resizeRedrawOnly = redraw;
+  // main が running を覚えた直後の描き直しも、停止として扱う。
+  f.watch.observe(); f.states[0].status = 'idle'; f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1);
+});
+
+test('入力直後のidleは処理中を保ち、静止後に知らせる', async t => {
+  t.mock.method(Date, 'now', () => 10000);
+  const f = fixture(t); f.control.ready = true;
+  f.watch.register('one', '6');
+  Object.assign(f.states[0], { status: 'idle', lastOutputTime: 8500 });
+  f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 0);
+  assert.equal(f.files.load('one')[0].previous, 'running');
+  f.states[0].lastOutputTime = 8499; f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1);
+});
+
+for (const state of ['waiting', 'closed']) test(`直近の出力があっても${state}は即座に知らせる`, async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.register('one', '6'); f.states[0].lastOutputTime = Date.now();
+  if (state === 'closed') f.states.shift(); else f.states[0].status = state;
+  f.watch.observe(); await f.watch.pump(); assert.equal(f.control.deliveries.length, 1);
+});
+
+test('裏の作業は描き直しの印があっても処理中として見守る', async t => {
+  const f = fixture(t); f.control.ready = true;
+  Object.assign(f.states[0], { resizeRedrawOnly: true, backgroundWorkRunning: true });
+  assert.equal(f.watch.register('one', '6').state, 'running');
+  Object.assign(f.states[0], { status: 'idle', backgroundWorkRunning: false });
+  f.watch.observe(); await f.watch.pump(); assert.equal(f.control.deliveries.length, 1);
+});
+
+for (const cause of ['resize', 'input']) test(`配達待ち中の再登録も${cause}の一瞬の待機では停止を控えない`, async t => {
+  t.mock.method(Date, 'now', () => 10000);
+  const f = fixture(t); const pane = f.states[0];
+  f.watch.register('one', '6'); pane.status = 'idle'; f.watch.observe();
+  // 最初の知らせを保留したまま、次の見守りを登録する。
+  pane.resizeRedrawOnly = cause === 'resize'; pane.status = cause === 'resize' ? 'running' : 'idle';
+  f.watch.register('one', '6'); f.watch.observe();
+  if (cause === 'resize') {
+    pane.status = 'idle'; f.watch.observe();
+    assert.equal(f.files.load('one')[0].rearm.previous, 'idle');
+    pane.resizeRedrawOnly = false; pane.status = 'running'; f.watch.observe();
+  } else {
+    pane.status = 'running'; f.watch.observe();
+    pane.status = 'idle'; pane.lastOutputTime = 10000; f.watch.observe();
+    assert.equal(f.files.load('one')[0].rearm.previous, 'running');
+  }
+  assert.equal(f.files.load('one')[0].rearm.halted, undefined);
+  f.control.ready = true; await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1); assert.deepEqual(f.watch.panes('one'), ['6']);
+  pane.status = 'idle'; pane.lastOutputTime = 8000; f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 2);
+});
+
+test('描き直し中に始まった作業が1500msを超えれば、停止を知らせる', async t => {
+  const { isResizeRedrawOnly } = require('../renderer/statusState');
+  const f = fixture(t); f.control.ready = true;
+  const pane = f.states[0]; pane.status = 'idle'; f.watch.register('one', '6');
+  pane.status = 'running';
+  for (const now of [10000, 11000, 11500, 11501]) {
+    pane.resizeRedrawOnly = isResizeRedrawOnly({ now, resizeRedrawAt: 10000 });
+    f.watch.observe();
+  }
+  assert.equal(f.files.load('one')[0].previous, 'running');
+  pane.status = 'idle'; f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1);
+});
+
+for (const lastOutputTime of [undefined, NaN, '10000']) test(`数値でない出力時刻(${lastOutputTime})では停止を保留しない`, async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.register('one', '6');
+  Object.assign(f.states[0], { status: 'idle', lastOutputTime });
+  f.watch.observe(); await f.watch.pump(); assert.equal(f.control.deliveries.length, 1);
+});
+
+test('描き直しの除外は見守りだけに適用し、読み取り・一覧・送信の状態を変えない', t => {
+  const { readPane, listPanes } = require('../utils/residentPaneAccess');
+  const { paneActivity } = require('../utils/paneSend');
+  const f = fixture(t); f.states[0].resizeRedrawOnly = true;
+  const options = { isOpen: f.deps.isOpen, isResident: f.deps.isResident };
+  assert.equal(f.watch.register('one', '6').state, 'idle');
+  assert.equal(readPane(f.states, '6', 20, options).state, 'running');
+  assert.equal(listPanes(f.states, options)[0].state, 'running');
+  assert.equal(paneActivity(f.states[0]), 'running');
+});

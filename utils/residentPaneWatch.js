@@ -3,6 +3,7 @@
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
 const { agentKey, privateDirectory, atomicWrite, readPrivateJson } = require('./residentAgentFiles');
+const { RESIZE_REDRAW_WINDOW_MS } = require('../renderer/statusState');
 const { readPane } = require('./residentPaneAccess');
 
 function createWatchFiles(dataDirectory, { warn = console.warn } = {}) {
@@ -58,7 +59,13 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
   const owners = new Map();
   const active = new Map();
   let closed = false;
-  const read = pane => readPane(getStates(), pane, 20, { isOpen, isResident });
+  const read = pane => {
+    const states = getStates();
+    const source = states.find(item => item && String(item.termId) === pane);
+    const current = readPane(states, pane, 20, { isOpen, isResident });
+    if (current.state === 'running' && source?.resizeRedrawOnly && !source.backgroundWorkRunning) current.state = 'idle';
+    return { ...current, resizeRedrawOnly: source?.resizeRedrawOnly === true, lastOutputTime: source?.lastOutputTime };
+  };
   function entries(id) {
     if (!owners.has(id)) {
       try { owners.set(id, files.load(id)); } catch (error) {
@@ -98,7 +105,7 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     commit(id, entries(id).filter(item => item.pane !== pane));
     return { ok: true, watching: false, pane };
   }
-  // 既存の状態判定の結果だけを使い、画面内容から状態を推測しない。
+  // 状態報告と見守り専用の印を使い、画面内容から状態を推測しない。
   function observe() {
     if (closed) return;
     for (const [id, held] of owners) {
@@ -113,6 +120,10 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
           if (current.ok && isResident(item.pane)) { changed = true; return null; }
           const gone = !isOpen(item.pane);
           if (!gone && !current.ok) return item;
+          // 入力直後の一瞬の idle は、次の報告まで処理中の記録を保つ。
+          if (!gone && tracking.previous === 'running' && current.state === 'idle'
+            && !current.resizeRedrawOnly && Number.isFinite(current.lastOutputTime)
+            && Date.now() - current.lastOutputTime <= RESIZE_REDRAW_WINDOW_MS) return item;
           const halted = tracking.previous === 'running' && ['idle', 'waiting'].includes(current.state);
           if (gone || halted) {
             changed = true;

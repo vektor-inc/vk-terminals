@@ -12,6 +12,13 @@
   }
 })(typeof self !== 'undefined' ? self : this, function () {
 
+// 見守り専用。描き直しの出力を作業開始と取り違えない期間。
+const RESIZE_REDRAW_WINDOW_MS = 1500;
+function isResizeRedrawOnly({ now, resizeRedrawAt }) {
+  return Number.isFinite(resizeRedrawAt) && resizeRedrawAt > 0
+    && now >= resizeRedrawAt && now - resizeRedrawAt <= RESIZE_REDRAW_WINDOW_MS;
+}
+
 // deriveStatus: waiting / running / idle を純粋に判定する。
 function deriveStatus({
   localWaiting,
@@ -54,6 +61,8 @@ function shouldBeepForPaneWaiting({ apiUrl, waitingBefore, waiting, displayWaiti
 }
 
 return {
+  RESIZE_REDRAW_WINDOW_MS,
+  isResizeRedrawOnly,
   deriveStatus,
   deriveDisplayStatus,
   isManagedPaneState,

@@ -98,6 +98,7 @@ async function mountRoom(page, width = 1100) {
       return seq;
     }
     const ipc = { on() {}, async invoke(name, value) {
+      if (name === 'resident-room:read' && window.failRoomRead) return { ok: false, message: '本文の失敗' };
       if (name === 'resident-room:list') return { ok: true, threads, corrupt: [], unavailable: [] };
       if (name === 'resident-room:post') return { ok: true, thread: value.threadId, seq: appendMessage(value.threadId, value.text, { kind: 'human' }) };
       return { ok: true, thread: structuredClone(bodies.get(value)) };
@@ -291,4 +292,35 @@ test('A12: 読了済みの区切りが外れても読んでいる行の位置を
   await expect(messages.locator('article')).toHaveCount(21);
   expect(await page.getByText('ここから新着', { exact: true }).evaluate(node => node.nextElementSibling.dataset.seq)).toBe('21');
   await expect.poll(async () => Math.abs(await anchor.evaluate(node => node.getBoundingClientRect().top) - before)).toBeLessThanOrEqual(1);
+});
+
+// @title 変換中の読み取り失敗から下書きを復元する
+// @step CDPで日本語を変換中に本文を失敗させ、回復後に追記・候補選択・送信する。
+// @check 元の文を保ち、別スレッドには混ざらず、候補と送信キーが使える。
+test('A14: IME変換中の読み取り失敗後も下書きと入力操作を保つ', async ({ page }) => {
+  await mountRoom(page);
+  const input = page.locator('.resident-room textarea');
+  await input.fill('前文'); await input.focus();
+  await input.evaluate(node => {
+    window.imeEvents = [];
+    for (const type of ['compositionstart', 'compositionend']) node.addEventListener(type, () => imeEvents.push(type));
+  });
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Input.imeSetComposition', { text: 'へんかん', selectionStart: 4, selectionEnd: 4 });
+  await expect(input).toHaveValue('前文へんかん');
+  await page.evaluate(() => { window.failRoomRead = true; roomView.refresh(); });
+  await expect(input).toBeHidden();
+  await page.evaluate(() => { window.failRoomRead = false; roomView.refresh(); });
+  await expect(input).toBeVisible(); await expect(input).toHaveValue('前文へんかん');
+  console.log('A14 composition events after hide/recovery:', await page.evaluate(() => imeEvents));
+  await page.locator('[data-thread-id="t1"]').click(); await expect(input).toHaveValue('');
+  await page.locator('[data-thread-id="t0"]').click(); await expect(input).toHaveValue('前文へんかん');
+  await input.press('End'); await input.pressSequentially(' @');
+  await expect(page.getByRole('option').first()).toBeVisible();
+  await page.getByRole('option', { name: '担当0', exact: true }).click();
+  await expect(input).toHaveValue('前文へんかん @担当0 ');
+  await input.press('Control+Enter');
+  await expect(page.locator('.resident-room-message-text').last()).toHaveText('前文へんかん @担当0 ');
+  await expect(input).toHaveValue('');
+  await cdp.detach();
 });

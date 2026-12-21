@@ -46,6 +46,7 @@
     let scrollPosition = 0, followBottom = true, listPosition = 0;
     const threadNodes = new Map(), contentKeys = new WeakMap();
     let generation = 0, timer = null, read = null, lastUnread = 0, sidebarBody = null, sidebarSummary = null;
+    let loadFailed = false;
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
     const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), messageNodes = new Map();
     const firstUnreadBeforePost = new Map();
@@ -185,6 +186,8 @@
     }
     function showFailure(text) { setText(alert, text || ''); alert.hidden = !text; }
     function renderComposer() {
+      // 遅れて届いた操作の応答で、読み取り失敗を新規入力へ変えない。
+      if (loadFailed) return;
       const closed = M.blocked(current);
       compose.hidden = closed || result?.ok === false;
       stop.hidden = !current || closed || result?.ok === false;
@@ -263,11 +266,12 @@
     }
     // 失敗した選択に前の本文や操作を関連付けず、下書きは元のキーに残す。
     function clearFailedThread() {
+      loadFailed = true;
       current = null; currentId = null; messageNodes.clear();
       const selectedThread = threads.find(thread => thread.id === selected);
       setText(title, selectedThread?.title || NEW);
       messages.setAttribute('aria-label', selectedThread ? `スレッド「${selectedThread.title}」の発言` : '新しいスレッド');
-      setText(label, ''); input.value = '';
+      setText(label, '');
       compose.hidden = true; stop.hidden = true; band.hidden = true; jump.hidden = true;
       band.replaceChildren(); contentKeys.delete(band); closeOptions();
     }
@@ -300,6 +304,7 @@
         const response = await invoke('resident-room:read', id);
         if (token !== generation || !visible || selected !== id) return;
         if (response.ok) {
+          loadFailed = false;
           const position = renderMessages(response.thread, currentId !== id); renderComposer();
           // 入力欄・帯・新着ボタンを反映した最終の高さで位置を決め、読む前の既読化を防ぐ。
           if (position === 'unread') {
@@ -315,7 +320,7 @@
         else { clearFailedThread(); showFailure(response.message); updateContent(messages, 'read-error', () => [button('もう一度読み込む', requestRefresh)]); }
       } else {
         current = null; currentId = null; messageNodes.clear();
-        renderNew();
+        loadFailed = false; renderNew();
         renderComposer();
       }
       renderList();
@@ -330,6 +335,7 @@
     }
     const requestRefresh = createRefreshQueue(refresh);
     function select(id) {
+      loadFailed = false;
       generation++; focusPending = true; explicitNew = id === null; selected = id; current = null; showFailure(''); closeOptions(); section.classList.add('show-detail');
       contentKeys.delete(messages);
       if (id === null) renderNew(); else messages.replaceChildren(el('p', '', '読み込んでいます…')); messageNodes.clear(); currentId = null;
@@ -372,7 +378,7 @@
       const response = await invoke('resident-room:stop', id); stop.disabled = false;
       if (response.ok) stopFailures.delete(id); else stopFailures.set(id, response.message);
       if (visible && token === generation) {
-        if (response.ok) { current.stopped = true; renderComposer(); band.querySelector('button')?.focus(); announce('スレッドを止めました'); }
+        if (response.ok) { if (current) current.stopped = true; renderComposer(); band.querySelector('button')?.focus(); announce('スレッドを止めました'); }
         else renderComposer();
       }
       requestRefresh();

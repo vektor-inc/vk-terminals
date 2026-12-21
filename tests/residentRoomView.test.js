@@ -12,7 +12,7 @@ test('通知をまとめ、読み取り中は重ねず、最後に一度だけ�
 });
 
 // IPC の応答順序と入力の保持を、ブラウザに依存せず確認する。
-function fixture(saved = null) {
+function fixture(saved = null, overrides = {}) {
   const nodes = [];
   const doc = { activeElement: null, createElement(tag) {
     const node = { tag, className: '', textContent: '', children: [], attrs: {}, dataset: {}, style: {}, listeners: {}, value: '', hidden: false,
@@ -35,7 +35,7 @@ function fixture(saved = null) {
   const pending = [], handlers = {}; let ticks = 0, cleared = 0, intervalCallback;
   const view = create({ document: doc, ipc: { on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => new Promise(resolve => pending.push({ name, value, resolve })) },
     storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
-    setInterval(fn) { intervalCallback = fn; ticks++; return ticks; }, clearInterval() { cleared++; },
+    setInterval(fn) { intervalCallback = fn; ticks++; return ticks; }, clearInterval() { cleared++; }, ...overrides,
   });
   return { view, nodes, pending, handlers, doc, tick: () => intervalCallback(), counters: () => ({ ticks, cleared }) };
 }
@@ -849,5 +849,48 @@ for (const mode of ['read', 'same', 'list', 'owned']) test(`R3: ${mode}失敗で
     await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
     assert.equal(input.value, 'Aの下書き');
   }
+  f.view.setVisible(false);
+});
+
+// A13: 確認・送信の待機中に本文が読めなくなっても、応答は失敗表示を壊さない。
+for (const action of ['stop', 'post']) for (const ok of [true, false]) test(`A13: ${action}の${ok ? '成功' : '失敗'}が読み取り失敗中に届く`, async () => {
+  let confirm; const announcements = [];
+  const f = fixture(null, { confirmStop: () => new Promise(resolve => { confirm = resolve; }), announce: text => announcements.push(text) });
+  f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '残す下書き'; await input.fire('input');
+  const operation = f.nodes.find(n => n.tag === 'button' && n.textContent === (action === 'stop' ? 'スレッドを止める' : '送信')).fire('click');
+  const pendingPost = action === 'post' ? f.pending.shift() : null;
+  f.view.refresh(); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: false, message: '本文の失敗' });
+  if (action === 'stop') { confirm(true); await Promise.resolve(); await Promise.resolve(); }
+  const response = pendingPost || f.pending.shift();
+  assert.equal(response.name, `resident-room:${action}`);
+  response.resolve(ok ? { ok: true, thread: 'a', seq: 2 } : { ok: false, message: '操作の失敗' });
+  await operation;
+  assert.equal(f.nodes.find(n => n.tag === 'h3').textContent, 'a');
+  assert.equal(f.nodes.find(n => n.tag === 'form').hidden, true);
+  assert.equal(byClass(f, 'resident-room-messages').attrs['aria-label'], 'スレッド「a」の発言');
+  if (ok) assert.ok(announcements.includes(action === 'stop' ? 'スレッドを止めました' : '送信しました'));
+  await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), stopped: action === 'stop' && ok } });
+  if (!ok) assert.equal(byClass(f, 'resident-room-error').textContent, '操作の失敗');
+  f.view.setVisible(false);
+});
+
+for (const target of ['b', null]) test(`A13: 失敗中から${target || '新規'}へ選び直すと通常表示へ戻る`, async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  f.view.refresh(); await pause(); await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: false, message: '失敗' });
+  await f.nodes.find(n => target ? n.dataset.threadId === target : n.tag === 'button' && n.textContent === '新しいスレッドを始める').fire('click');
+  await pause(); await answer(f, 'resident-room:list', listing);
+  if (target) await answer(f, 'resident-room:read', { ok: true, thread: thread(target) });
+  assert.equal(f.nodes.find(n => n.tag === 'h3').textContent, target || '新しいスレッドを始める');
+  assert.equal(f.nodes.find(n => n.tag === 'form').hidden, false);
   f.view.setVisible(false);
 });

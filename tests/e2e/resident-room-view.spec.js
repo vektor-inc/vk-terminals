@@ -128,7 +128,20 @@ for (const unread of [0, 1, 3]) test(`A11: 未読${unread}件で返事した後�
   await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
   const badgeBefore = await row.getAttribute('aria-label');
   await messages.evaluate(node => { node.scrollTop = 120; node.dispatchEvent(new Event('scroll')); });
+  // 画面内で読んでいる発言を控え、区切りの撤去による scrollTop の補正と区別する。
+  const reading = await messages.evaluate(node => {
+    const frame = node.getBoundingClientRect();
+    const article = [...node.querySelectorAll('article')].find(item => {
+      const rect = item.getBoundingClientRect();
+      return rect.top >= frame.top && rect.bottom <= frame.bottom;
+    });
+    return { seq: article.dataset.seq, top: article.getBoundingClientRect().top };
+  });
+  const readingTop = () => messages.locator(`article[data-seq="${reading.seq}"]`).evaluate(node => node.getBoundingClientRect().top);
   for (let i = 0; i < unread; i++) await page.evaluate(() => addRoomMessage('他者からの新着'));
+  // refresh は更新を予約するため、本文への反映後に未読件数を控える。
+  await expect(messages.locator('article')).toHaveCount(20 + unread);
+  await expect.poll(async () => Math.abs(await readingTop() - reading.top)).toBeLessThanOrEqual(1);
   const badgeWithUnread = await row.getAttribute('aria-label');
   const dividerSeq = () => messages.locator('.resident-room-divider').filter({ hasText: 'ここから新着' }).evaluateAll(nodes => nodes.map(n => n.nextElementSibling.dataset.seq));
   await page.locator('.resident-room textarea').fill('送った返事');
@@ -142,7 +155,7 @@ for (const unread of [0, 1, 3]) test(`A11: 未読${unread}件で返事した後�
   } else {
     const jump = page.getByRole('button', { name: `送った返事と新しい発言 ${unread} 件 ↓`, exact: true });
     await expect(jump).toBeVisible();
-    await expect.poll(() => messages.evaluate(node => node.scrollTop)).toBe(120);
+    await expect.poll(async () => Math.abs(await readingTop() - reading.top)).toBeLessThanOrEqual(1);
     expect(await dividerSeq()).toEqual(['21']);
     await expect(row).toHaveAttribute('aria-label', badgeWithUnread);
     await expect(selected.locator('.resident-room-unread')).toHaveText(`新着 ${unread}`);

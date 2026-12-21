@@ -446,7 +446,8 @@
       if (!target) return;
       const el = targetElement(target);
       const usable = el && !el.hidden && el.isConnected ? el : null;
-      (usable || body.querySelector('button:not([hidden])') || section.querySelector('.sidebar-section-toggle'))?.focus();
+      // 相談ルームの入口へ逸れず、編集していた常駐エージェントの操作へ戻す。
+      (usable || body.querySelector('button:not([hidden]):not(#resident-room-open)') || section.querySelector('.sidebar-section-toggle'))?.focus();
     }
 
     function button(className, text, onClick = null) {

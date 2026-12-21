@@ -205,6 +205,58 @@ test.describe.serial('モバイル版タスク一覧の担当者フィルタ（i
     ({ app, tmpRoot } = await launchMobileFilterApp(port, { widgetFile }));
   });
 
+  test('モバイル: run-ci の注意文を安全に表示・消去し長文を折り返す', async () => {
+    const widget = buildGithubWidget();
+    const item = widget.groups[0].items[0];
+    item.editable = true;
+    item.controls = [{ type: 'select', field: 'reviewRunCi', label: 'run-ci',
+      section: { id: 'review', label: 'レビュー' }, current: 'inherit', options: [
+        { value: 'inherit', label: 'inherit' },
+        { value: 'skip', label: 'skip', note: '<b>注意</b>' + 'x'.repeat(450),
+          command: { action: 'set-review-run-ci', taskId: item.id, to: 'skip', expected: 'inherit' } },
+      ] }];
+    await setupWidget(port, widgetFile, widget);
+    const browser = await chromium.launch();
+    try {
+      const { page } = await openMobile(browser, port);
+      const card = page.locator(`.task-item[data-id="${item.id}"]`);
+      await card.locator('.task-item-edit').click();
+      const select = card.locator('select[data-field="reviewRunCi"]');
+      const note = card.locator('.widget-control-note');
+      await expect(note).toBeHidden();
+      const hiddenHeight = await note.evaluate((el) => el.parentElement.getBoundingClientRect().height);
+      await select.selectOption('skip');
+      await expect(note).toHaveText(item.controls[0].options[1].note);
+      await expect(note.locator('b')).toHaveCount(0);
+      await expect(select).toHaveAttribute('aria-describedby', await note.getAttribute('id'));
+      expect(await note.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      // 注意文はラベルと選択欄の全幅を使い、選択欄の下へ配置する。
+      const geometry = await note.evaluate((el) => {
+        const row = el.parentElement;
+        const label = row.querySelector('.widget-control-label');
+        const select = row.querySelector('select');
+        return {
+          left: el.getBoundingClientRect().left - label.getBoundingClientRect().left,
+          right: el.getBoundingClientRect().right - select.getBoundingClientRect().right,
+          gap: el.getBoundingClientRect().top - select.getBoundingClientRect().bottom,
+          font: parseFloat(getComputedStyle(el).fontSize),
+          labelFont: parseFloat(getComputedStyle(label).fontSize),
+        };
+      });
+      expect(Math.abs(geometry.left)).toBeLessThanOrEqual(1);
+      expect(Math.abs(geometry.right)).toBeLessThanOrEqual(1);
+      expect(geometry.gap).toBeGreaterThanOrEqual(6);
+      expect(geometry.font).toBeGreaterThanOrEqual(geometry.labelFont);
+
+      await select.selectOption('inherit');
+      await expect(note).toBeHidden();
+      await expect(select).not.toHaveAttribute('aria-describedby', /.+/);
+      expect(await note.evaluate((el) => el.parentElement.getBoundingClientRect().height)).toBe(hiddenHeight);
+    } finally {
+      await browser.close();
+    }
+  });
+
   test.afterAll(async () => {
     await closeAppForcefully({ app, tmpRoot });
     // main（統合前）では 4 テストすべてが finally で dataRoot を削除していた。

@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] タスク編集で run-ci の設定と選択中の注意文の表示に対応（[#754](https://github.com/vektor-inc/vk-terminals/issues/754)）
+
 - [ 機能追加 ] サイドバーのカードを上下の矢印で並べ替え、次回起動時も順序を保持する機能を追加（[#750](https://github.com/vektor-inc/vk-terminals/issues/750)）
 
 - [ 機能追加 ] 相談ルームの画面を追加し、スレッドの閲覧・メンション付き投稿・停止・新着表示に対応（[#735](https://github.com/vektor-inc/vk-terminals/issues/735)）

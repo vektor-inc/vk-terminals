@@ -296,6 +296,49 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
     ({ app, win, tmpRoot } = await launchWidgetApp(port, { widgetFile, commandsPath }));
   });
 
+  test('サイドバー: run-ci の注意文を安全に表示・消去し長文を折り返す', async () => {
+    const widget = buildWidget();
+    const item = widget.groups[0].items[0];
+    item.editable = true;
+    item.controls = [{ type: 'select', field: 'reviewRunCi', label: 'run-ci',
+      section: { id: 'review', label: 'レビュー' }, current: 'inherit', options: [
+        { value: 'inherit', label: 'inherit' },
+        { value: 'skip', label: 'skip', note: '<b>注意</b>' + 'x'.repeat(450),
+          command: { action: 'set-review-run-ci', taskId: item.id, to: 'skip', expected: 'inherit' } },
+      ] }];
+    await setupWidget(win, port, widgetFile, widget, { commandsPath });
+      const card = win.locator(`.task-item[data-id="${item.id}"]`);
+      await card.locator('.task-item-edit').click();
+      const select = card.locator('select[data-field="reviewRunCi"]');
+      const note = card.locator('.widget-control-note');
+      await expect(note).toBeHidden();
+      const hiddenHeight = await note.evaluate((el) => el.parentElement.getBoundingClientRect().height);
+      await select.selectOption('skip');
+      await expect(note).toHaveText(item.controls[0].options[1].note);
+      await expect(note.locator('b')).toHaveCount(0);
+      await expect(select).toHaveAttribute('aria-describedby', await note.getAttribute('id'));
+      expect(await note.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      // 注意文はラベルと選択欄の全幅を使い、選択欄の下へ配置する。
+      const geometry = await note.evaluate((el) => {
+        const row = el.parentElement;
+        const label = row.querySelector('.widget-control-label');
+        const select = row.querySelector('select');
+        return {
+          left: el.getBoundingClientRect().left - label.getBoundingClientRect().left,
+          right: el.getBoundingClientRect().right - select.getBoundingClientRect().right,
+          gap: el.getBoundingClientRect().top - select.getBoundingClientRect().bottom,
+        };
+      });
+      expect(Math.abs(geometry.left)).toBeLessThanOrEqual(1);
+      expect(Math.abs(geometry.right)).toBeLessThanOrEqual(1);
+      expect(geometry.gap).toBeGreaterThanOrEqual(6);
+
+      await select.selectOption('inherit');
+      await expect(note).toBeHidden();
+      await expect(select).not.toHaveAttribute('aria-describedby', /.+/);
+      expect(await note.evaluate((el) => el.parentElement.getBoundingClientRect().height)).toBe(hiddenHeight);
+  });
+
   test.afterAll(async () => {
     await closeAppForcefully({ app, tmpRoot });
     fs.rmSync(dataRoot, { recursive: true, force: true });

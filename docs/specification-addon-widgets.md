@@ -13,3 +13,14 @@
 ## 確認と起動
 
 `openPane` ボタンで、作業フォルダと初期プロンプトを示す確認ダイアログを開く。キャンセルを初期フォーカスとし、Escape と背景クリックでも閉じる。確定時は renderer からリスト ID とカード ID だけを main へ渡す。main はファイルを再読込して検査し、作業フォルダが存在するディレクトリであることを確かめたうえで既存の新規ペイン作成経路を使う。初期プロンプトは所有者だけが読める一時ファイルに書き、`launchAttempts.buildPromptArgument` を通して起動引数に渡す。本文はシェルのコマンド文字列に挿入しない。連打による重複起動を防ぐ。
+
+## タスク編集画面の run-ci と選択肢の注意文（追加リストとは別の契約）
+
+以下は `kind: "task-list"` のタスクの `controls` に渡す仕様であり、追加リスト（`addon-list`）の仕様ではない。デスクトップ・モバイルともに適用する。
+
+- `type: "select"`, `field: "reviewRunCi"`, `label: "run-ci"` とし、`section: { "id": "review", "label": "レビュー" }` に置く。値は `inherit`・`run`・`skip`。
+- 選択肢の `command` は `{ "action": "set-review-run-ci", "taskId": "10", "to": "skip", "expected": "inherit" }` の形。単独の操作と `apply-batch` の `ops` の両方で受理する（ops 内では taskId は不要）。
+- 各選択肢に任意文字列 `note` を渡せる。500 文字を超える部分は切り捨て、文字列以外・空・空白のみは未指定として扱う。現在値や無効な選択肢でも保持する。
+- 実際に選ばれている選択肢の注意文だけを入力欄の下に表示する。保存前の選択・定期更新で再描画した未保存の選択にも追従する。注意文が無いときは表示と読み上げの参照を外す。
+- 注意文は項目名には含めず、select の `aria-describedby` で説明として関連付ける。親子関係の説明がある場合は両方を保持する。
+- `note` は `textContent` で描画し HTML として解釈しない。注意文の有無と文言は VK Orchestrator が決め、VK Terminals は固定文を持たない。

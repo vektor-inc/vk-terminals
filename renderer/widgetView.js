@@ -792,10 +792,16 @@
     }
 
     function buildControl(item, control, disabled) {
-      const field = el('label', 'widget-control');
-      const labelEl = el('span', 'widget-control-label');
+      const hasNotes = control.options.some((option) => option.note);
+      const field = el(hasNotes ? 'div' : 'label', 'widget-control');
+      if (hasNotes) field.classList.add('widget-control-with-note');
+      const labelEl = el(hasNotes ? 'label' : 'span', 'widget-control-label');
       labelEl.textContent = control.label;
       const select = el('select', 'widget-control-select');
+      if (hasNotes) {
+        select.id = `widget-select-${encodeURIComponent(item.id)}-${control.field}`;
+        labelEl.setAttribute('for', select.id);
+      }
       select.dataset.taskId = item.id;
       select.dataset.field = control.field;
       const selectFocusKey = focusKeyForField(item.id, control.field);
@@ -822,23 +828,40 @@
         if (option.value === getDraftValue(item, control)) optionEl.selected = true;
         select.appendChild(optionEl);
       }
+      const note = hasNotes ? el('span', 'widget-control-note') : null;
+      if (note) note.id = `${select.id}-note`;
+      // 親子関係など、後から足される説明の ID は保持する。
+      function updateNote() {
+        if (!note) return;
+        note.textContent = optionByValue.get(select.value)?.note || '';
+        note.hidden = !note.textContent;
+        const ids = (select.getAttribute('aria-describedby') || '').split(/\s+/).filter((id) => id && id !== note.id);
+        if (!note.hidden) ids.unshift(note.id);
+        if (ids.length) select.setAttribute('aria-describedby', ids.join(' '));
+        else select.removeAttribute('aria-describedby');
+      }
       select.value = getDraftValue(item, control);
+      updateNote();
       select.addEventListener('change', () => {
         const option = optionByValue.get(select.value);
         if (!option || option.disabled === true) {
           select.value = control.current;
+          updateNote();
           return;
         }
         // 現在値は command 無しでも正当。現在値以外で command が無い選択肢は送信不能なので戻す。
         if (option.value !== control.current && !option.command) {
           select.value = getDraftValue(item, control);
+          updateNote();
           return;
         }
+        updateNote();
         setDraftValue(item, control, option.value);
         updateEditPanelState(item);
       });
       field.appendChild(labelEl);
       field.appendChild(select);
+      if (note) field.appendChild(note);
       return field;
     }
 

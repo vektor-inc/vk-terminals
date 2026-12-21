@@ -2012,11 +2012,14 @@ function readBackgroundAgents(t) {
 // 入力（ユーザー入力・ドロップ送信・API 送信）があったペインのローカル入力待ち状態を解除する。
 // waiting の即時解除経路（もう一方は checkWaiting() の「出力が流れている最中の非マッチ」）。
 // externalWaiting は外部の明示 false push だけで解除する。
-function markPaneInput(paneId) {
+function markPaneInput(paneId, { userInput = true } = {}) {
   const t = terminals[paneId];
   if (!t) return;
   t.lastInputTime = Date.now();
-  t.resizeRedrawAt = 0;
+  if (userInput) {
+    t.resizeRedrawAt = 0;
+    t.lastUserInputAt = t.lastInputTime;
+  }
   clearWaitingCheckTimer(t);
   t.waitingPendingSince = 0;
   // ユーザーが応答した後の入力待ちは「別の新しい確認」なので、クールダウンを持ち越さず
@@ -2220,7 +2223,7 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
   function sendTerminalInput(data, kind) {
     if (kind === 'paste') VKIpc.send('terminal:input', termId, data, 'paste');
     else VKIpc.send('terminal:input', termId, data);
-    markPaneInput(paneId);
+    markPaneInput(paneId, { userInput: window.VKTerminalUserInput.containsUserTerminalInput(data) });
   }
 
   // Shift+Enter を改行として送信（Claude Code の keybindings.json 対応）
@@ -2535,6 +2538,10 @@ VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
   t.recentLines = appendScreenBuffer(t.recentScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);
   t.lastOutputTime = Date.now();
   t.resizeRedrawOnly = isResizeRedrawOnly({ now: t.lastOutputTime, resizeRedrawAt: t.resizeRedrawAt });
+  // フォーカス通知による一時的な idle を、作業停止と取り違えない。
+  const inInputGuard = t.lastOutputTime - (t.lastInputTime || 0) <= RUNNING_INPUT_GUARD_MS;
+  const wasWorking = t.lastOutputTime - (t.lastWorkOutputAt || 0) <= RUNNING_IDLE_TIMEOUT_MS;
+  if (!t.resizeRedrawOnly && (!inInputGuard || wasWorking)) t.lastWorkOutputAt = t.lastOutputTime;
   // 判定は出力が静止してから行う（即時判定はしない）。
   scheduleWaitingCheck(paneId);
   // 出力があったので API 用・表示用の running を再計算する（入力直後はスキップ）。
@@ -6507,7 +6514,10 @@ function fitTerminal(paneId) {
     const rows = dims.rows;
     if (cols !== t.term.cols || rows !== t.term.rows) {
       // 作業中のリサイズは停止の見落としを防ぐため除外しない。
-      if (t.status !== 'running' || t.resizeRedrawOnly) t.resizeRedrawAt = Date.now();
+      const working = Date.now() - (t.lastWorkOutputAt || 0) <= RUNNING_IDLE_TIMEOUT_MS;
+      // 入力直後に始まる短い作業も、描き直しの期間へ閉じ込めない。
+      const userInputPending = Date.now() - (t.lastUserInputAt || 0) <= RUNNING_INPUT_GUARD_MS;
+      if (!working && !userInputPending) t.resizeRedrawAt = Date.now();
       // 安藤レビュー指摘・PR #410 差し戻し・HIGH-1: @xterm/addon-fit 0.11.0 の
       // FitAddon.fit() は、サイズが変わる resize の直前に非公開 API
       // `_core._renderService.clear()`（描画キャッシュを破棄し全体を描き直させる処理）

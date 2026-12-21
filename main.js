@@ -4268,7 +4268,11 @@ cleanupBackgroundWorkSettings(DATA_DIR).catch(error => console.warn(`${LOG_PREFI
 ipcMain.on('terminal:report-states', (event, states) => {
   residentPaneWatchStates = states;
   // 見守り専用の印は外部 API・状態ファイルへ公開しない。
-  states = Object.fromEntries(Object.entries(states).map(([id, { resizeRedrawOnly, ...state }]) => [id, state]));
+  states = Object.fromEntries(Object.entries(states || {}).map(([id, value]) => {
+    if (!value || typeof value !== 'object') return [id, value];
+    const { resizeRedrawOnly, ...state } = value;
+    return [id, state];
+  }));
   cachedStates = states;
   residentPaneWatch.observe();
   residentPaneWatch.pump();

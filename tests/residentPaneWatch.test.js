@@ -435,3 +435,10 @@ test('描き直しの除外は見守りだけに適用し、読み取り・一�
   assert.equal(listPanes(f.states, options)[0].state, 'running');
   assert.equal(paneActivity(f.states[0]), 'running');
 });
+
+test('登録失敗は仕様にある項目だけを返す', t => {
+  const f = fixture(t);
+  const result = f.watch.register('one', '8');
+  assert.equal(result.ok, false);
+  assert.deepEqual(Object.keys(result).sort(), result.message === undefined ? ['ok', 'reason'] : ['message', 'ok', 'reason']);
+});

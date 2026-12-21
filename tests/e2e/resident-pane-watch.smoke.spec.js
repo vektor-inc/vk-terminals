@@ -68,3 +68,97 @@ test('待機中の描き直しを除外し、次の作業停止を一度知ら�
     if (running) await closeApp(running);
   }
 });
+
+for (const working of [false, true]) {
+  // @title フォーカス通知を伴う格納復帰で見守りを誤通知しない
+  // @step 偽CLIのフォーカス通知を有効にし、待機中の対象または作業中の対象の隣の格納ペインを戻す
+  // @check 作業中と描き直しでは知らせ0件で札が残り、本当の作業停止では1件届く
+  test(`フォーカス通知とグリッド復帰（作業中=${working}）`, async () => {
+    let running;
+    try {
+      running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-watch-focus-', launchAi: true,
+        env: { SHELL: '/bin/zsh' }, config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome, confirmClose: 'never' }),
+        seedHome: home => {
+          const bin = path.join(home.tmpHome, 'bin');
+          seedPaneAccess(home, []);
+          // 作業の開始・停止はファイルで制御する。一定時間で勝手に止めず、検証後に止める。
+          fs.writeFileSync(path.join(bin, 'work-fake'), `#!${process.execPath}\n` + String.raw`
+const fs = require('fs'), path = require('path');
+const home = process.env.HOME;
+if (process.argv.includes('--help')) { console.log('--system-prompt-snapshot'); process.exit(0); }
+process.stdin.setRawMode(true);
+process.stdout.write('\x1b[?1004h');
+const draw = () => process.stdout.write('\x1b[2J\x1b[HFOCUS-WORK ' + (fs.existsSync(path.join(home, 'working')) ? 'BUSY' : 'IDLE'));
+draw();
+process.stdin.on('data', data => fs.appendFileSync(path.join(home, 'focus-input.jsonl'), JSON.stringify({text:data.toString()})+'\n'));
+// fit直後のフォーカス通知が届いた後、200msの入力ガード外で描き直す。
+process.stdout.on('resize', () => setTimeout(draw, 350));
+setInterval(() => { if (fs.existsSync(path.join(home, 'working'))) draw(); }, 80);
+`, { mode: 0o755 });
+          seedRoom(home, [{ id: 'watcher', name: '見守り役', engine: 'claude', model: 'sonnet', role: '見守る', persona: '丁寧', knowledge: [] }]);
+          fs.mkdirSync(path.join(bin, 'resident'));
+          fs.copyFileSync(path.join(bin, 'claude'), path.join(bin, 'resident', 'claude'));
+          fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\ncase "$*" in\n*--append-system-prompt-file*) exec "$(dirname "$0")/resident/claude" "$@" ;;\n*) exec "$(dirname "$0")/work-fake" "$@" ;;\nesac\n', { mode: 0o755 });
+        } });
+      const { win, app, tmpHome } = running;
+      const results = path.join(tmpHome, 'room-results.json');
+      const notices = () => readJsonLines(path.join(tmpHome, 'room-received.jsonl')).filter(item => item.text.includes('【見守りの知らせ】'));
+      const run = async steps => {
+        fs.rmSync(results, { force: true });
+        fs.writeFileSync(path.join(tmpHome, 'trigger.json'), JSON.stringify({ as: '見守り役', steps }));
+        await expect.poll(() => fs.existsSync(results), { timeout: 30000 }).toBe(true);
+        return JSON.parse(fs.readFileSync(results, 'utf8'));
+      };
+      let work;
+      await expect.poll(async () => {
+        work = (await run([{ tool: 'list_panes', args: {} }]))[1]?.body.panes?.find(item => item.kind === 'work' && item.state === 'idle');
+        return !!work;
+      }, { timeout: 30000 }).toBe(true);
+      // DOMの文字列に依存しないよう、既存の最初の作業ペインを保持する。
+      const workPane = win.locator('.pane').first();
+      const workId = await workPane.getAttribute('data-id');
+      if (working) {
+        // 追加した空のシェルだけを格納し、その復帰ボタンで作業先のblurを発生させる。
+        await win.evaluate(async () => {
+          const created = await addPane(null, { noClaude: true });
+          stashPane(created.paneId);
+        });
+        fs.writeFileSync(path.join(tmpHome, 'working'), '1');
+        await expect.poll(async () => (await run([{ tool: 'list_panes', args: {} }]))[1].body.panes.find(item => item.pane === work.pane)?.state,
+          { timeout: 30000 }).toBe('running');
+      } else {
+        await workPane.locator('.btn-stash').click();
+        // 非表示の間に幅を変え、復帰時に必ず端末の列数が変わるようにする。
+        await app.evaluate(({ BrowserWindow }) => {
+          const window = BrowserWindow.getAllWindows()[0];
+          const [width, height] = window.getSize();
+          window.setSize(width + 240, height);
+        });
+      }
+      expect((await run([{ tool: 'watch_pane', args: { pane: work.pane } }]))[1].body.ok).toBe(true);
+      const badge = win.locator('.pane-watch-badge:visible');
+      await expect(badge).toHaveCount(1);
+      fs.writeFileSync(path.join(tmpHome, 'focus-input.jsonl'), '');
+      if (working) await win.locator(`.pane[data-id="${workId}"] .xterm-helper-textarea`).focus();
+      await win.locator('.stash-item .btn-stash-restore').first().click();
+      // フォーカス通知が実際にPTYまで到達したことを検証する。
+      await expect.poll(() => readJsonLines(path.join(tmpHome, 'focus-input.jsonl')).some(item => item.text.includes(working ? '\x1b[O' : '\x1b[I'))).toBe(true);
+      await sleep(6500);
+      expect(notices()).toHaveLength(0);
+      await expect(badge).toHaveCount(1);
+      if (!working) {
+        fs.writeFileSync(path.join(tmpHome, 'working'), '1');
+        await expect.poll(async () => (await run([{ tool: 'list_panes', args: {} }]))[1].body.panes.find(item => item.pane === work.pane)?.state,
+          { timeout: 30000 }).toBe('running');
+        await sleep(2500);
+      }
+      fs.rmSync(path.join(tmpHome, 'working'));
+      await expect.poll(() => notices().length, { timeout: 30000 }).toBe(1);
+      await expect(badge).toHaveCount(0);
+      await sleep(2500);
+      expect(notices()).toHaveLength(1);
+    } finally {
+      if (running) await closeApp(running);
+    }
+  });
+}

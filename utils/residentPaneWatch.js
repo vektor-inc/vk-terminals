@@ -86,7 +86,8 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     if (closed || isStopped(id)) return { ok: false, reason: 'source-expired' };
     if (isResident(pane)) return { ok: false, reason: 'resident-target', message: '常駐エージェントのペインは見守れません。' };
     const current = read(pane);
-    if (!current.ok) return current;
+    if (!current.ok) return { ok: false, reason: current.reason,
+      ...(current.message === undefined ? {} : { message: current.message }) };
     const held = entries(id);
     // 再登録で、配達待ち・配達中の知らせを消さない。
     const existing = held.find(item => item.pane === pane);

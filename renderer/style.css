@@ -3822,7 +3822,8 @@ button.sidebar-section-header:hover {
   flex-shrink: 0;
 }
 
-.btn:hover {
+.btn:hover,
+.sidebar-reorder-button:where(:not([aria-disabled="true"])):hover {
   color: #e6edf3;
   background: #30363d;
 }
@@ -5239,6 +5240,7 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   height: 24px;
   padding: 0;
   border: 0;
+  border-radius: var(--vktm--border-radius--sm);
   background: transparent;
   color: var(--vktm--color--text-muted, #8b949e);
   cursor: pointer;
@@ -5256,7 +5258,6 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   clip-path: inset(50%);
   white-space: nowrap;
 }
-.sidebar-section-header:has(.sidebar-reorder-controls) .sidebar-section-label { white-space: normal; }
 
 /* 見守りの表示
    ========================================================================== */

@@ -1,5 +1,6 @@
 const { test, expect } = require('@playwright/test');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
+const { setSidebarWidth } = require('./helpers/sidebar-width');
 
 // #sidebar の生成後も初期ペインの描画が続くため、状態を上書きする前に完了を待つ。
 async function waitForSidebarReady(win) {
@@ -224,5 +225,80 @@ test('サイドバーを開くと先頭カードの矢印を飛ばして開閉�
     });
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: true }));
     await expect(win.locator('[data-sidebar-menu-item="0"] .sidebar-section-toggle')).toBeFocused();
+  } finally { await closeApp(context); }
+});
+
+// @title 狭いサイドバーの見出し省略と全文ツールチップ
+// @check 240px・330px でも見出しは1行で、更新後の全文と操作ボタンの状態を保つ。
+test('長いカード見出しを1行で省略し全文をtitleに残す', async () => {
+  const context = await launchAppAndWait({ isolatedProfile: true, port: await getFreePort(), prefix: 'vkt-reorder-label-' });
+  const { win } = context;
+  try {
+    await waitForSidebarReady(win);
+    await win.evaluate(() => {
+      sidebarMenuSections = ['見出し付きの追加メニュー', 'ドキュメントと資料集', 'プロジェクト管理ツール'].map(title => ({ source: 'label-test', title, items: [] }));
+      renderSidebarMenu();
+      window.labelAddonView = createAddonWidgetView({ container: document.getElementById('addon-widget-lists'), header: createSidebarSectionHeader, isStale: () => false });
+      window.labelAddonView.update([{ id: 'label-test', widget: { title: 'とても長いアドオンカードの見出しを省略表示して全文を確認する', cards: [], updatedAt: new Date().toISOString() } }]);
+      VKSidebarReorder.refresh();
+    });
+    for (const width of [240, 330]) {
+      const restoreWidth = await setSidebarWidth(win.locator('#sidebar'), width);
+      try {
+        // 各生成経路のラベルを調べ、文字列を折り返す上書きがないことも確かめる。
+        const labels = win.locator('#sidebar .sidebar-section-label');
+        for (const label of await labels.all()) {
+          if (!(await label.isVisible())) continue;
+          await expect(label).toHaveAttribute('title', /.+/);
+          if (await label.evaluate(node => node.closest('.sidebar-help-entry') !== null)) continue;
+          await expect(label).toHaveCSS('white-space', 'nowrap');
+          await expect(label).toHaveCSS('text-overflow', 'ellipsis');
+          expect(await label.evaluate(node => node.getBoundingClientRect().height)).toBeLessThanOrEqual(24);
+        }
+        const longLabel = win.locator('#addon-widget-label-test .sidebar-section-label');
+        await expect(longLabel).toHaveAttribute('title', 'とても長いアドオンカードの見出しを省略表示して全文を確認する');
+        expect(await longLabel.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
+
+        // 件数1つは同じ行、2つは操作群ごと次行へ送る。
+        for (const counts of [['入力待ち 1'], ['入力待ち 1', '異常 1']]) {
+          const layout = await win.evaluate(counts => {
+            const section = document.getElementById('resident-agents');
+            section.hidden = false;
+            section.classList.add('collapsed');
+            const summary = section.querySelector('.resident-agents-summary');
+            summary.replaceChildren(...counts.map(text => {
+              const item = document.createElement('span');
+              item.className = 'resident-agents-summary-item';
+              item.textContent = text;
+              return item;
+            }));
+            const label = section.querySelector('.sidebar-section-label').getBoundingClientRect();
+            const controls = section.querySelector('.sidebar-section-controls').getBoundingClientRect();
+            return { sameRow: label.top < controls.bottom && controls.top < label.bottom };
+          }, counts);
+          expect(layout.sameRow).toBe(width === 330 || counts.length === 1);
+        }
+      } finally { await restoreWidth(); }
+    }
+    // 再描画でアドオンの見出しが変わったら title も更新する。
+    await win.evaluate(() => window.labelAddonView.update([{ id: 'label-test', widget: { title: '更新したアドオンの見出し', cards: [], updatedAt: new Date().toISOString() } }]));
+    await expect(win.locator('#addon-widget-label-test .sidebar-section-label')).toHaveAttribute('title', '更新したアドオンの見出し');
+
+    // 有効な矢印だけ、開閉ボタンと同じ hover 表示にする。
+    const header = win.locator('[data-sidebar-menu-item="0"]');
+    const toggle = header.locator('.sidebar-section-toggle');
+    const appearance = node => { const style = getComputedStyle(node); return [style.color, style.backgroundColor, style.borderRadius]; };
+    await toggle.hover();
+    await expect(toggle).toHaveCSS('color', 'rgb(230, 237, 243)');
+    await expect(toggle).toHaveCSS('background-color', 'rgb(48, 54, 61)');
+    const expected = await toggle.evaluate(appearance);
+    const arrow = header.locator('[data-direction="1"]');
+    await arrow.hover();
+    expect(await arrow.evaluate(appearance)).toEqual(expected);
+    const disabled = header.locator('[data-direction="-1"]');
+    await expect(disabled).toHaveAttribute('aria-disabled', 'true');
+    const before = await disabled.evaluate(appearance);
+    await disabled.hover();
+    expect(await disabled.evaluate(appearance)).toEqual(before);
   } finally { await closeApp(context); }
 });

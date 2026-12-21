@@ -3288,7 +3288,7 @@ function createSidebarSectionHeader(section, options) {
   if (labelId) label.id = labelId;
   label.className = ['sidebar-section-label', labelClassName].filter(Boolean).join(' ');
   label.textContent = labelText;
-  if (labelTitle) label.title = labelTitle;
+  label.title = labelTitle || labelText;
   header.appendChild(label);
 
   const controlGroup = document.createElement('div');
@@ -3689,6 +3689,7 @@ function createSidebarSettingsCard({ id = 'sidebar-settings', labelText = '設�
   const label = document.createElement('span');
   label.className = 'sidebar-section-label';
   label.textContent = labelText;
+  label.title = labelText;
   header.appendChild(label);
   header.addEventListener('click', onClick);
 
@@ -4224,6 +4225,7 @@ function updateWidgetTitleLink(section, listUrl) {
     label.classList.remove('has-link');
     label.replaceChildren();
     label.textContent = 'タスク';
+    label.title = 'タスク';
     return;
   }
 

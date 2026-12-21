@@ -161,7 +161,11 @@ setInterval(() => { if (fs.existsSync(path.join(home, 'working'))) draw(); }, 80
         ]);
         running.win = win;
         await win.waitForSelector('#sidebar', { state: 'attached' });
-        await win.waitForFunction(id => !!terminals[id]?.lastOutputTime, workId);
+        await win.waitForFunction(id => {
+          const work = terminals[id];
+          const resident = Object.values(terminals).find(t => t.resident === true);
+          return work?.lastLines?.includes('FOCUS-WORK') && resident?.lastLines?.includes('FAKE-ROOM');
+        }, workId);
         fs.writeFileSync(path.join(tmpHome, 'redraw-resident'), '1');
         badge = win.locator('.pane-watch-badge:visible');
         if (!working) expect(await win.evaluate(id => tree.stashOrder.includes(id), workId)).toBe(true);

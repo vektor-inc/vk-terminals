@@ -288,7 +288,7 @@
       compose.hidden = true; stop.hidden = true; band.hidden = true;
       requestRefresh();
       // 新規は読み取りを待つ必要がない。
-      if (id === null && result?.ok) { renderComposer(); input.focus(); }
+      if (id === null && result?.ok) { renderComposer(); focusPending = false; input.focus(); }
     }
     async function post() {
       const id = selected ?? null, text = input.value, token = generation;

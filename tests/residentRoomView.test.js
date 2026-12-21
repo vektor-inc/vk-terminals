@@ -281,3 +281,14 @@ test('A7: 一覧の読み取り失敗と本文の読み取り失敗も同じ表�
   }
   f.view.setVisible(false);
 });
+
+
+test('A7: 新規入力へ即時移動した後の更新ではフォーカスを取り戻さない', async () => {
+  const f = fixture(); await openThread(f);
+  const newButton = f.nodes.find(n => n.tag === 'button' && n.textContent === '新しいスレッドを始める');
+  await newButton.fire('click');
+  const input = f.nodes.find(n => n.tag === 'textarea'); assert.equal(f.doc.activeElement, input);
+  newButton.focus(); await pause(); await answer(f, 'resident-room:list', listing);
+  assert.equal(f.doc.activeElement, newButton);
+  f.view.setVisible(false);
+});

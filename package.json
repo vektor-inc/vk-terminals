@@ -24,6 +24,7 @@
   },
   "devDependencies": {
     "@electron/rebuild": "^4.2.0",
-    "@playwright/test": "^1.61.1"
+    "@playwright/test": "^1.61.1",
+    "jsdom": "^26.1.0"
   }
 }

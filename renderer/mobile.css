@@ -859,14 +859,16 @@ button.k.kill.is-locked:active { background: #6b3f3f; border-color: #7c4a4a; }
   overflow-wrap: anywhere;
 }
 .widget-control-with-note {
-  row-gap: 4px;
+  row-gap: 6px;
 }
 .widget-control-note {
-  grid-column: 2;
+  grid-column: 1 / -1;
   min-width: 0;
   color: #c9d1d9;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.5;
+  line-break: strict;
+  word-break: auto-phrase;
   overflow-wrap: anywhere;
 }
 .widget-control-note[hidden] {

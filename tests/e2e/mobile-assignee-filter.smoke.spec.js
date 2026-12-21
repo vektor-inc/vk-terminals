@@ -224,14 +224,34 @@ test.describe.serial('モバイル版タスク一覧の担当者フィルタ（i
       const select = card.locator('select[data-field="reviewRunCi"]');
       const note = card.locator('.widget-control-note');
       await expect(note).toBeHidden();
+      const hiddenHeight = await note.evaluate((el) => el.parentElement.getBoundingClientRect().height);
       await select.selectOption('skip');
       await expect(note).toHaveText(item.controls[0].options[1].note);
       await expect(note.locator('b')).toHaveCount(0);
       await expect(select).toHaveAttribute('aria-describedby', await note.getAttribute('id'));
       expect(await note.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      // 注意文はラベルと選択欄の全幅を使い、選択欄の下へ配置する。
+      const geometry = await note.evaluate((el) => {
+        const row = el.parentElement;
+        const label = row.querySelector('.widget-control-label');
+        const select = row.querySelector('select');
+        return {
+          left: el.getBoundingClientRect().left - label.getBoundingClientRect().left,
+          right: el.getBoundingClientRect().right - select.getBoundingClientRect().right,
+          gap: el.getBoundingClientRect().top - select.getBoundingClientRect().bottom,
+          font: parseFloat(getComputedStyle(el).fontSize),
+          labelFont: parseFloat(getComputedStyle(label).fontSize),
+        };
+      });
+      expect(Math.abs(geometry.left)).toBeLessThanOrEqual(1);
+      expect(Math.abs(geometry.right)).toBeLessThanOrEqual(1);
+      expect(geometry.gap).toBeGreaterThanOrEqual(6);
+      expect(geometry.font).toBeGreaterThanOrEqual(geometry.labelFont);
+
       await select.selectOption('inherit');
       await expect(note).toBeHidden();
       await expect(select).not.toHaveAttribute('aria-describedby', /.+/);
+      expect(await note.evaluate((el) => el.parentElement.getBoundingClientRect().height)).toBe(hiddenHeight);
     } finally {
       await browser.close();
     }

@@ -33,10 +33,7 @@ function classify(error, status) {
 function diagnosis(error, status) {
   // 経路には通過済みの段も含まれるため、失敗した段だけを拾う。
   const stage = error?.message?.match(/"(electron-launch|first-window|sidebar-ready)" (?:で失敗|に入る前に使い切った)/)?.[1];
-  const diagnostic = stage === 'electron-launch' ? readDiagnostic(error.message) : '';
-  const cause = diagnostic
-    ? classify({ message: error.message.slice(0, -diagnostic.length) }, status) + diagnostic
-    : classify(error, status);
+  const cause = classify(error, status);
   return stage ? stage + '/' + cause : cause;
 }
 
@@ -72,6 +69,11 @@ function location({ file, line }) {
 module.exports = class FailureReporter {
   failures = new Map();
   globalError;
+  launchFailure;
+
+  onStdOut(chunk) {
+    if (!this.launchFailure) this.launchFailure = readDiagnostic(chunk);
+  }
 
   onError(error) {
     this.globalError ??= diagnosis(error);
@@ -105,5 +107,6 @@ module.exports = class FailureReporter {
     if (flaky) console.log('[e2e] flaky', flaky);
     if (this.globalError) console.log('[e2e] global', this.globalError);
     if (failed) console.log('[e2e] failed', failed);
+    if (this.launchFailure) console.log('[e2e] electron-launch', this.launchFailure);
   }
 };

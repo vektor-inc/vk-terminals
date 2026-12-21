@@ -27,13 +27,13 @@ const categories = {
 const source = /\b(process_singleton_posix\.cc|mach_port_rendezvous_mac\.cc|bootstrap\.cc|crashpad_client_mac\.cc|sandbox_mac\.mm|electron_main_delegate\.cc)[:(]([1-9]\d{0,5})\b/;
 
 function readDiagnostic(message) {
-  const match = message.match(/\[electron exit=(-?\d{1,10}|unknown) signal=(SIG[A-Z0-9]+|none) stderr=([a-zA-Z,]{1,256})(?: @([a-z_.]+:\d{1,6}))?\]$/);
+  const match = message.toString().match(/^VK_LAUNCH \[electron exit=(-?\d{1,10}|unknown) signal=(SIG[A-Z0-9]+|none) stderr=([a-zA-Z,]{1,256})(?: @([a-z_.]+:\d{1,6}))?\]\n$/);
   if (!match) return '';
   const [, code, signal, labels, location] = match;
   if (signal !== 'none' && !Object.hasOwn(signals, signal)) return '';
   if (labels !== 'unknown' && !labels.split(',').every(key => Object.hasOwn(categories, key))) return '';
   if (location && source.exec(location)?.[0] !== location) return '';
-  return ' [electron exit=' + code + ' signal=' + signal + ' stderr=' + labels + (location ? ' @' + location : '') + ']';
+  return '[electron exit=' + code + ' signal=' + signal + ' stderr=' + labels + (location ? ' @' + location : '') + ']';
 }
 
 async function observeLaunch(launch) {
@@ -54,6 +54,12 @@ async function observeLaunch(launch) {
     if (frame && !location) location = ' @' + frame[1] + ':' + frame[2];
   }
 
+  // 別の Promise の失敗が先に報告されても、終了時点の情報を残す。
+  function reportExit(code, signal) {
+    const labels = Object.keys(categories).filter(key => found.has(key)).join(',') || 'unknown';
+    console.log(`VK_LAUNCH [electron exit=${code ?? 'unknown'} signal=${signal ?? 'none'} stderr=${labels}${location}]`);
+  }
+
   function watch({ process: child }) {
     // 通知時には spawnfile と stderr がまだ設定されていない。
     function spawned() {
@@ -61,6 +67,7 @@ async function observeLaunch(launch) {
       if (electron || !/^electron(?:\.exe)?$/i.test(basename(child.spawnfile))) return;
       if (!child.spawnargs.includes('--inspect=0') || !child.spawnargs.includes('--remote-debugging-port=0')) return;
       electron = child;
+      child.once('exit', reportExit);
       // Playwright が既に読み取っているストリームだけを購読する。
       if (child.stderr?.readableFlowing === true) child.stderr.on('data', inspect);
     }
@@ -71,15 +78,10 @@ async function observeLaunch(launch) {
   children.subscribe(watch);
   try {
     return await launch();
-  } catch (error) {
-    if (error instanceof Error) {
-      const labels = Object.keys(categories).filter(key => found.has(key)).join(',') || 'unknown';
-      error.message += ` [electron exit=${electron?.exitCode ?? 'unknown'} signal=${electron?.signalCode ?? 'none'} stderr=${labels}${location}]`;
-    }
-    throw error;
   } finally {
     children.unsubscribe(watch);
     for (const [child, spawned] of pending) child.off('spawn', spawned);
+    electron?.off('exit', reportExit);
     electron?.stderr?.off('data', inspect);
   }
 }

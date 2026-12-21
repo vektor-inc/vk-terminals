@@ -176,3 +176,65 @@ test('A38: 所有権の復元に失敗している常駐は、状態と理由を
   assert.equal(isOperationBlocked({ status: 'error', reason: 'launch-failed' }), false);
   assert.equal(isOperationBlocked({ status: 'running', restoring: false }), false);
 });
+
+// 追加・削除後の復帰を、接続状態と実際の子の順序を持つ小さな DOM で確かめる。
+function focusFixture(withRoom) {
+  const matches = (node, selector) => {
+    if (selector.startsWith('.')) return node.className.split(' ').includes(selector.slice(1));
+    if (selector.startsWith('#')) return node.id === selector.slice(1);
+    return selector.startsWith('button') && node.tag === 'button'
+      && (!selector.includes('[hidden]') || !node.hidden)
+      && (!selector.includes(':not(#resident-room-open)') || node.id !== 'resident-room-open');
+  };
+  const doc = { addEventListener() {}, removeEventListener() {}, getElementById(id) { return this.body.querySelector(`#${id}`); }, createElement(tag) {
+    const node = { tag, className: '', dataset: {}, attrs: {}, children: [], hidden: false, textContent: '', listeners: {},
+      get isConnected() { return this === doc.body || !!this.parentNode?.isConnected; },
+      contains(target) { return this === target || this.children.some(child => child.contains(target)); },
+      closest(selector) { return matches(this, selector) ? this : this.parentNode?.closest(selector); },
+      append(...items) { for (const item of items) { item.remove(); item.parentNode = this; this.children.push(item); } },
+      appendChild(item) { this.append(item); },
+      prepend(item) { item.remove(); item.parentNode = this; this.children.unshift(item); },
+      remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; },
+      replaceChildren(...items) { for (const child of [...this.children]) child.remove(); this.append(...items); },
+      querySelector(selector) { for (const child of this.children) { if (matches(child, selector)) return child; const found = child.querySelector(selector); if (found) return found; } return null; },
+      setAttribute(key, value) { this.attrs[key] = value; }, getAttribute(key) { return this.attrs[key]; },
+      hasAttribute(key) { return key in this.attrs; }, removeAttribute(key) { delete this.attrs[key]; },
+      addEventListener(key, fn) { this.listeners[key] = fn; },
+      focus() { doc.activeElement = this; },
+    };
+    node.classList = { contains: value => node.className.split(' ').includes(value), toggle() {} };
+    return node;
+  } };
+  doc.body = doc.createElement('body'); doc.activeElement = doc.body;
+  let agents = [];
+  const room = doc.createElement('button'); room.id = 'resident-room-open';
+  const sidebar = require('../renderer/residentSidebar').createResidentSidebar({
+    document: doc,
+    ipc: { async invoke(channel) {
+      if (channel === 'resident-agents:read') return { agents };
+      if (channel === 'resident-agents:availability') return { supported: true };
+      return [];
+    } },
+    getPane: () => null, getShownPaneId: () => null, openEditor() {},
+    createHeader: () => ({ header: doc.createElement('header') }),
+    onRoomSync: ({ body }) => { if (withRoom) body.prepend(room); },
+  });
+  doc.body.append(sidebar.section);
+  return { doc, sidebar, setAgents: value => { agents = value; } };
+}
+
+for (const withRoom of [true, false]) {
+  test(`相談ルーム行${withRoom ? 'あり' : 'なし'}: 0件から追加して編集を閉じると先頭カードへ戻る`, async () => {
+    const f = focusFixture(withRoom); await f.sidebar.load();
+    f.sidebar.section.querySelector('.resident-agents-add').listeners.click();
+    f.setAgents([{ id: 'a', name: '担当', role: '' }]);
+    await f.sidebar.afterEditorClosed();
+    assert.equal(f.doc.activeElement, f.sidebar.section.querySelector('.resident-card-main'));
+  });
+  test(`相談ルーム行${withRoom ? 'あり' : 'なし'}: 最後の定義を削除して編集を閉じると追加入口へ戻る`, async () => {
+    const f = focusFixture(withRoom); f.setAgents([{ id: 'a', name: '担当', role: '' }]); await f.sidebar.load();
+    f.sidebar.section.querySelector('.resident-card-edit').listeners.click();
+    f.setAgents([]); await f.sidebar.afterEditorClosed();
+    assert.equal(f.doc.activeElement, f.sidebar.section.querySelector('.resident-agents-add'));
+  });
+}

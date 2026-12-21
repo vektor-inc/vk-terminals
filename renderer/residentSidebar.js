@@ -188,7 +188,7 @@
    * @returns {object} section と、読み込み・更新・状態反映の操作
    */
   function createResidentSidebar(deps) {
-    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {}, focusFallback = () => {} } = deps;
+    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {}, focusFallback = () => {}, onRoomSync = () => {} } = deps;
     const view = {
       loaded: false, definitions: [], readError: '', availability: { supported: true, reason: null },
       states: new Map(), operations: new Map(), failures: new Map(), keys: new Map(), reasons: new Map(),
@@ -234,7 +234,9 @@
       live.setAttribute('data-vk-inert-exempt', '');
       document.body.appendChild(live);
     }
-    const { header } = createHeader(section, { sectionId: 'resident-agents', labelText: TEXT.label, body, controls: [summary] });
+    const { header } = createHeader(section, { sectionId: 'resident-agents', labelText: TEXT.label, body });
+    // 件数で見出しと操作の幅を奪わないよう、DOM 順でも操作の後へ置く。
+    header.append(summary);
     section.append(header, body);
 
     // 読み上げは、同じ領域（aria-atomic）への続けての上書きで一方が漏れないよう、文をためて1回で入れる。
@@ -446,7 +448,8 @@
       if (!target) return;
       const el = targetElement(target);
       const usable = el && !el.hidden && el.isConnected ? el : null;
-      (usable || body.querySelector('button:not([hidden])') || section.querySelector('.sidebar-section-toggle'))?.focus();
+      // 相談ルームの入口へ逸れず、編集していた常駐エージェントの操作へ戻す。
+      (usable || body.querySelector('button:not([hidden]):not(#resident-room-open)') || section.querySelector('.sidebar-section-toggle'))?.focus();
     }
 
     function button(className, text, onClick = null) {
@@ -541,11 +544,16 @@
       return true;
     }
 
+    function syncRoom() {
+      onRoomSync({ body, summary, definitions: view.readError ? [] : view.definitions, availability: view.availability, states: view.states });
+    }
+
     function render() {
       if (!view.loaded) { section.hidden = true; return; }
       section.hidden = false;
       rebuild();
       syncCards();
+      syncRoom();
     }
 
     // ---- 操作 ----
@@ -792,7 +800,7 @@
       render,
       applyChanged(state) { setState(state); if (view.loaded) render(); },
       // ペイン側の状態・表示中の切り替えを、作り直さずに反映する。
-      sync() { if (view.loaded) { syncCards(); settleResumeAnnouncements(); } },
+      sync() { if (view.loaded) { syncCards(); settleResumeAnnouncements(); syncRoom(); } },
       agentIdForTermId(termId) {
         for (const [id, state] of view.states) if (state.termId && String(state.termId) === String(termId)) return id;
         return null;

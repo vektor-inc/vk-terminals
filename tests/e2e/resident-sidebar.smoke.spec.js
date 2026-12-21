@@ -4930,3 +4930,48 @@ test('見守り行の下側は上側より広く、hiddenでは余白が残ら�
     expect(after.buttonTop).toBe(before.buttonTop);
   } finally { await closeApp(running); }
 });
+
+// @title 折りたたんだ常駐見出しと件数を狭い幅でも読める
+// @step 240px・330pxで件数なし、3種類の件数、99+を順に表示する。
+// @check 題は省略されず、件数は2段目の1行、操作は同じ高さでDOM順に並ぶ。
+test('R1: 折りたたんだ見出しの件数は独立した2段目に収まる', async () => {
+  const running = await launch([]);
+  try {
+    const { win } = running;
+    const group = win.locator('#resident-agents');
+    await expect(group).toBeVisible();
+    for (const width of [240, 330]) {
+      await win.evaluate(width => {
+        const sidebar = document.querySelector('#sidebar');
+        sidebar.style.width = `${width}px`; sidebar.style.minWidth = `${width}px`; sidebar.style.maxWidth = `${width}px`;
+        const group = document.querySelector('#resident-agents'); group.classList.add('collapsed');
+      }, width);
+      const measure = () => group.evaluate(group => {
+        const header = group.querySelector('.sidebar-section-header');
+        const label = header.querySelector('.sidebar-section-label');
+        const controls = header.querySelector('.sidebar-section-controls');
+        const summary = group.querySelector('.resident-agents-summary');
+        const rect = n => { const r = n.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right }; };
+        return { fits: label.scrollWidth <= label.clientWidth, buttons: [...controls.querySelectorAll('button')].map(rect), label: rect(label), items: [...summary.children].filter(n => !n.hidden).map(rect), summary: rect(summary), order: !!(controls.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING) };
+      });
+      await group.locator('.resident-agents-summary').evaluate(n => n.replaceChildren());
+      const empty = await measure();
+      expect(empty.fits).toBe(true);
+      await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント');
+      for (const unread of ['13', '99+']) {
+        await group.locator('.resident-agents-summary').evaluate((n, unread) => {
+          n.replaceChildren();
+          for (const [text, kind] of [[`新着 ${unread}`, 'unread'], ['入力待ち 2', 'waiting'], ['異常 1', 'error']]) {
+            const item = document.createElement('span'); item.className = kind === 'unread' ? 'resident-room-unread' : 'resident-agents-summary-item'; item.dataset.kind = kind; item.textContent = text; n.append(item);
+          }
+        }, unread);
+        const actual = await measure();
+        expect(actual.fits).toBe(true); expect(actual.order).toBe(true);
+        expect(actual.buttons.map(b => b.top)).toEqual(empty.buttons.map(b => b.top));
+        expect(actual.items.every(r => r.top >= Math.max(...actual.buttons.map(b => b.bottom)))).toBe(true);
+        expect(new Set(actual.items.map(r => r.top)).size).toBe(1);
+        expect(actual.items.at(-1).right).toBeLessThanOrEqual(actual.summary.right + 1);
+      }
+    }
+  } finally { await closeApp(running); }
+});

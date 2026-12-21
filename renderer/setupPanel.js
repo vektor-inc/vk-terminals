@@ -478,7 +478,13 @@
     }
 
     // app.js の render() から呼ばれ、#root に並べる要素の組を返す。
-    function layout(gridContent) {
+    function layout(gridContent, { preserveContent = false } = {}) {
+      // 相談ルームの入力を外さず、変換中の文字とフォーカスを保つ。
+      const attachContent = (...nodes) => {
+        if (!preserveContent) { mainArea.replaceChildren(...nodes); return; }
+        for (const child of Array.from(mainArea.children)) if (!nodes.includes(child)) child.remove();
+        nodes.forEach((node, index) => { if (mainArea.children[index] !== node) mainArea.insertBefore(node, mainArea.children[index] || null); });
+      };
       const current = mode();
       if (current === 'hidden') return [gridContent];
       // ペインの開閉でボタンの文言・案内が変わるため、変化があれば中身を作り直す。
@@ -486,13 +492,13 @@
       panel.dataset.mode = current;
       if (current === 'folded') {
         mainArea.classList.remove('is-overlay');
-        mainArea.replaceChildren(band, gridContent);
+        attachContent(band, gridContent);
         return [mainArea];
       }
       const overlay = isOverlay();
       mainArea.classList.toggle('is-overlay', overlay);
       if (overlay) {
-        mainArea.replaceChildren(gridContent, panel);
+        attachContent(gridContent, panel);
         return [mainArea];
       }
       return [gridContent, panel];

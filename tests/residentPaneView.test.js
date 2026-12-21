@@ -67,3 +67,11 @@ test('並びを元へ戻せたときだけ列幅・行の比率を戻す', () =>
   assert.equal(sizingToRestore(view, ['a', 'b', 'new']), null);
   assert.equal(sizingToRestore({ originalOrder: ['a'], colFr: null, rowFr: null }, ['a']), null);
 });
+
+test('相談ルーム表示中の保存は通常ペインの元の並びと追加ペインを復元し、既存の格納を保つ', () => {
+  const terminals = { a: {}, b: { lock: { close: false } }, old: {}, added: {}, r: { resident: true } };
+  const view = { resident: true, room: true, selectedId: null, originalOrder: ['b', 'a'], stashedIds: ['b', 'a', 'added'], focusedPaneId: 'a' };
+  const saved = layoutForSave({ order: [], stashOrder: ['old', 'b', 'a', 'added'], focusedPaneId: null, view, terminals });
+  assert.deepEqual(saved, { order: ['b', 'a', 'added'], stashOrder: ['old'], focusedPaneId: 'a' });
+  assert.deepEqual(panesToRestore(view.stashedIds, ['old', 'a', 'added'], terminals), ['a', 'added']);
+});

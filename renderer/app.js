@@ -175,6 +175,7 @@ let previousInternalBrowserLayout = null;
 let internalBrowserOverlayFocusOrigin = null;
 // 常駐エージェントのグループ（createResidentAgentsGroup で作る）。レイアウトの同期など、作る前から呼ばれうる関数が参照するため、先頭で宣言する。
 let residentSidebar = null;
+let residentRoomView = null;
 let internalBrowserHasPage = false;
 let internalBrowserChoice = null;
 let unregisterInternalBrowserEscape = null;
@@ -367,7 +368,7 @@ function syncInternalBrowserLayout() {
     else if (child.dataset?.wideHidden) { child.style.display = ''; delete child.dataset.wideHidden; }
   }
   syncInternalBrowserWideToggle(browserWide);
-  const grid = root.querySelector('.grid');
+  const grid = root.querySelector('.grid, .resident-room');
   const gridStyle = grid ? getComputedStyle(grid) : null;
   const gridMinimumWidth = gridStyle ? Math.max(
     parseFloat(gridStyle.minWidth) || 0,
@@ -3591,10 +3592,18 @@ function createSidebar() {
 // 常駐エージェントのグループ（issue #730）。「使い方・ヘルプ」とタスク一覧の間に置く。
 // 一覧の組み立てと更新は renderer/residentSidebar.js が持ち、ここでは画面全体の部品（ペイン・確認・編集画面）を渡す。
 function createResidentAgentsGroup() {
+  residentRoomView = VKResidentRoomView.create({
+    document, ipc: VKIpc, storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
+    onOpen: showResidentRoom,
+    onHide: () => { hideResidentPane({ focus: 'caller' }); if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
+    confirmStop: () => openResidentStopConfirmDialog('このスレッドを止めますか？まだ届いていない発言は届かなくなり、以後の発言は記録だけで、誰にも届きません。止めたスレッドは再開できません。', { label: 'スレッドを止める確認', action: '止める' }),
+    announce: text => residentSidebar?.announce(text),
+  });
   residentSidebar = createResidentSidebar({
     document,
     ipc: VKIpc,
     getPane: residentPaneSnapshot,
+    onRoomSync: snapshot => residentRoomView.syncSidebar(snapshot),
     getShownPaneId: () => (paneFocusMode?.resident ? paneFocusMode.selectedId : null),
     showPane: paneId => showResidentPane(paneId),
     focusPane,
@@ -3619,7 +3628,7 @@ function createResidentAgentsGroup() {
 
 // 常駐エージェントの停止の確認。既存の確認ダイアログと同じ作りで、初期フォーカスはキャンセル。
 // 「停止する」なら true、キャンセル・Esc・背景クリックなら false で解決する。
-function openResidentStopConfirmDialog(message) {
+function openResidentStopConfirmDialog(message, { label = '常駐エージェントを停止する確認', action = '停止する' } = {}) {
   return new Promise(resolve => {
     hideTermLinkTooltip();
     const overlay = document.createElement('div');
@@ -3628,7 +3637,7 @@ function openResidentStopConfirmDialog(message) {
     modal.className = 'confirm-modal';
     modal.setAttribute('role', 'alertdialog');
     modal.setAttribute('aria-modal', 'true');
-    modal.setAttribute('aria-label', '常駐エージェントを停止する確認');
+    modal.setAttribute('aria-label', label);
     const msgEl = document.createElement('p');
     msgEl.className = 'confirm-message';
     msgEl.id = 'resident-stop-confirm-body';
@@ -3643,7 +3652,7 @@ function openResidentStopConfirmDialog(message) {
     const stopBtn = document.createElement('button');
     stopBtn.type = 'button';
     stopBtn.className = 'confirm-close-pane resident-stop-confirm';
-    stopBtn.textContent = '停止する';
+    stopBtn.textContent = action;
     actions.append(cancelBtn, stopBtn);
     modal.append(msgEl, actions);
     overlay.appendChild(modal);
@@ -5971,6 +5980,30 @@ function releaseNormalPaneFocusMode() {
   tree.order = orderBeforeFocusMode(originalOrder, tree.order);
 }
 
+// 相談ルームも常駐の表示記録を共有する。端末の ID は作らず、通常ペインの保存・復元を共通にする。
+function showResidentRoom() {
+  flushPendingLayoutUpdate();
+  if (!tree || !residentRoomView) return;
+  if (paneFocusMode?.room) { residentRoomView.focus(); return; }
+  residentHandoff.noteDisplayChoice();
+  if (internalBrowserWide) exitInternalBrowserWide();
+  releaseNormalPaneFocusMode();
+  if (paneFocusMode?.resident) {
+    tree.order = tree.order.filter(id => id !== paneFocusMode.selectedId);
+    paneFocusMode.selectedId = null;
+    paneFocusMode.room = true;
+  } else {
+    const stashedIds = ResidentPaneView.panesToStash(tree.order, terminals);
+    paneFocusMode = { resident: true, room: true, selectedId: null, stashedIds, originalOrder: tree.order.slice(),
+      colFr: tree.colFr?.slice() || null, rowFr: tree.rowFr?.slice() || null, focusedPaneId };
+    for (const id of stashedIds) stashPane(id, { renderNow: false });
+  }
+  focusedPaneId = null;
+  residentRoomView.setVisible(true);
+  render();
+  residentRoomView.focus();
+}
+
 // 常駐ペインをエリアいっぱいに表示する。別の表示中のもの（通常ペインの単独表示・ブラウザの広く表示・
 // 別の常駐）があれば切り替える。表示中のものをもう一度選んだらフォーカスだけ移す。
 // preserveSidebar: 左右のサイドバーの開閉を変えない（自動復旧用。利用者が開いた・閉じた状態と、そこにあるフォーカスを動かさない）。
@@ -5990,6 +6023,7 @@ function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepX
     tree.order = tree.order.filter(id => id !== paneFocusMode.selectedId);
     tree.order.push(paneId);
     paneFocusMode.selectedId = paneId;
+    if (paneFocusMode.room) { residentRoomView.setVisible(false); delete paneFocusMode.room; }
     resetGridSizing();
   } else {
     const stashedIds = ResidentPaneView.panesToStash(tree.order, terminals);
@@ -6022,6 +6056,7 @@ function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepX
 // 再描画の前後でフォーカスを戻すための控え。作り直す領域は次のとおり（render() の呼び出し順）。
 //   - #sidebar（常駐エージェントの一覧・他のグループ・アドオンのウィジェットを含む）: 同じ要素のまま残る（identity で戻す）。
 //   - グリッド（renderGrid）: 毎回作り直す。常駐の表示中は常駐ペインだけが入っており、しまうと消える（戻さない）。
+//   - 相談ルーム（residentRoomView.element）: 表示中は同じ要素のまま残る。
 //   - セットアップ状況のパネル: 同じ要素のまま残る。中身はペインの開閉で変わったときだけ作り直す（data-setup-key で戻す）。
 //   - アプリ内ブラウザのサイドバー: 同じ要素のまま残る（identity で戻す）。
 //   - 格納一覧（renderPaneStash）: 毎回作り直す（項目の data-id と、項目内で要素を一意にする印で戻す。無ければ「ターミナルを表示」）。
@@ -6100,6 +6135,7 @@ function hideResidentPane({ focus = 'auto', focusPaneId = null, userInitiated = 
   const view = paneFocusMode;
   if (!view?.resident || !tree) return;
   residentHandoff.noteDisplayChoice();
+  if (view.room) residentRoomView?.setVisible(false);
   const shownTermId = terminals[view.selectedId]?.termId;
   const agentId = residentSidebar?.agentIdForTermId(shownTermId) || null;
   const restoreIds = ResidentPaneView.panesToRestore(view.stashedIds, tree.stashOrder || [], terminals);
@@ -6606,17 +6642,23 @@ function render() {
   // 描画途中のスタイル計算で閉状態が確定し、起動時にも開く遷移が走るのを防ぐ。
   root.classList.toggle('sidebar-open', sidebarOpen);
   const sidebar = ensureSidebar(root);
-  const newContent = renderGrid(tree);
+  const newContent = paneFocusMode?.room ? residentRoomView.element : renderGrid(tree);
   // セットアップ状況のパネルがあるときだけ、グリッドの右（または上端の帯の下）に並べる。
-  const mainNodes = setupPanel ? setupPanel.layout(newContent) : [newContent];
+  const mainNodes = setupPanel ? setupPanel.layout(newContent, { preserveContent: !!paneFocusMode?.room }) : [newContent];
   // サイドバーがすでに先頭の子なら付けたままにし、後ろの子（グリッド・セットアップのパネル・アプリ内ブラウザ）だけを差し替える。
   // 付け直すと、フォーカス中のボタンが外れて同じボタンへ入り直し、読み上げが重なる（常駐の停止の完了など）。まだ付いていないとき（初回など）は丸ごと組む。
-  if (root.firstChild === sidebar) {
+  if (paneFocusMode?.room && root.firstChild === sidebar) {
+    // 相談ルームを外すと入力の変換とスクロールが失われるため、必要な兄弟だけ動かす。
+    const nodes = [sidebar, ...mainNodes, internalBrowserSidebar];
+    for (const child of Array.from(root.children)) if (!nodes.includes(child)) child.remove();
+    nodes.forEach((node, index) => { if (root.children[index] !== node) root.insertBefore(node, root.children[index] || null); });
+  } else if (root.firstChild === sidebar) {
     while (sidebar.nextSibling) sidebar.nextSibling.remove();
     sidebar.after(...mainNodes, internalBrowserSidebar);
   } else {
     root.replaceChildren(sidebar, ...mainNodes, internalBrowserSidebar);
   }
+  if (paneFocusMode?.room) residentRoomView.restorePosition();
   ensureAddonWidgetView();
   syncInternalBrowserLayout();
 

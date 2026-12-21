@@ -774,3 +774,44 @@ for (const channel of ['resident-room:list', 'resident-room:read']) test(`L12: $
   assertOpeningUnread(f, 25);
   f.view.setVisible(false);
 });
+
+// hidden の setter を数え、値が同じでも発生する属性通知を検出する。
+test('サイドバーの同じ状態の再通知ではhiddenを書き換えず、変化した値だけ反映する', async () => {
+  const f = fixture('{}');
+  const body = f.doc.createElement('div'), summary = f.doc.createElement('span');
+  const snapshot = { body, summary, availability: { supported: true }, definitions: [{ id: 'a', name: '担当' }], states: new Map() };
+  f.view.syncSidebar(snapshot);
+  const row = f.view.row;
+  const badge = row.children[0].children[0].children[1];
+  const shown = row.children[0].children[0].children[2];
+  const summaryBadge = summary.children[0];
+  const writes = [0, 0, 0, 0];
+  [row, badge, shown, summaryBadge].forEach((node, index) => {
+    let hidden = node.hidden;
+    Object.defineProperty(node, 'hidden', { get: () => hidden, set(value) { writes[index]++; hidden = value; } });
+  });
+  const unchanged = () => {
+    writes.fill(0);
+    f.view.syncSidebar(snapshot); f.view.syncSidebar(snapshot);
+    assert.deepEqual(writes, [0, 0, 0, 0]);
+    assert.equal(body.children[0], row);
+    assert.equal(summary.children[0], summaryBadge);
+  };
+  unchanged();
+  // 非表示中の新着と、ルームを開いた際の表示中ラベルをそれぞれ反映する。
+  await pause(); await answer(f, 'resident-room:list', listing);
+  assert.deepEqual(writes, [0, 1, 0, 1]);
+  assert.equal(badge.hidden, false); assert.equal(summaryBadge.hidden, false);
+  unchanged();
+  f.view.setVisible(true);
+  assert.deepEqual(writes, [0, 0, 1, 0]); assert.equal(shown.hidden, false);
+  unchanged();
+  f.view.setVisible(false);
+  assert.deepEqual(writes, [0, 0, 1, 0]); assert.equal(shown.hidden, true);
+  unchanged();
+  f.view.syncSidebar({ ...snapshot, availability: { supported: false } });
+  assert.deepEqual(writes, [1, 0, 0, 0]); assert.equal(row.hidden, true);
+  writes.fill(0);
+  f.view.syncSidebar({ ...snapshot, availability: { supported: false } });
+  assert.deepEqual(writes, [0, 0, 0, 0]);
+});

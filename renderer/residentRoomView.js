@@ -38,6 +38,8 @@
       const node = el('button', className, text); node.type = 'button'; node.addEventListener('click', action); return node;
     };
     const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+    // 同じ hidden の再代入でサイドバーの並べ替え監視を起こさない。
+    const setHidden = (node, hidden) => { if (node.hidden !== hidden) node.hidden = hidden; };
     const time = at => new Date(at).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
     let result = null, threads = [], agents = [], supported = false, visible = false, selected = undefined;
     let focusPending = false, explicitNew = false, unreadBoundary = null, unreadDivider = null, reopenPending = false;
@@ -94,12 +96,12 @@
     }
     function syncSidebar() {
       const count = M.unreadCount(threads, read || {});
-      row.hidden = !M.roomVisible(supported, agents, result);
-      row.classList.toggle('is-shown', visible); shown.hidden = !visible;
+      setHidden(row, !M.roomVisible(supported, agents, result));
+      row.classList.toggle('is-shown', visible); setHidden(shown, !visible);
       rowButton.setAttribute('aria-current', visible ? 'true' : 'false');
       rowButton.setAttribute('aria-label', `相談ルーム${count ? `、新着 ${count} 件` : ''}`);
-      setText(badge, count ? `新着 ${count > 99 ? '99+' : count}` : ''); badge.hidden = !count;
-      setText(summaryBadge, badge.textContent); summaryBadge.hidden = !count;
+      setText(badge, count ? `新着 ${count > 99 ? '99+' : count}` : ''); setHidden(badge, !count);
+      setText(summaryBadge, badge.textContent); setHidden(summaryBadge, !count);
       setText(subtitle, result?.reason === 'room-owned-elsewhere' ? '別の起動が使用中' : threads.length ? `スレッド ${threads.length} 件・最終 ${time(threads[0].updatedAt)}` : 'まだ相談はありません');
       if (sidebarBody && row.parentNode !== sidebarBody) sidebarBody.prepend(row);
       if (sidebarSummary && summaryBadge.parentNode !== sidebarSummary) sidebarSummary.append(summaryBadge);

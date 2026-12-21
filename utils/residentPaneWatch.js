@@ -19,7 +19,9 @@ function createWatchFiles(dataDirectory, { warn = console.warn } = {}) {
         if (!value || value.version !== 1 || !Array.isArray(value.entries) || value.entries.length > 100) throw new Error('invalid pane watches');
         const entries = value.entries.filter(item => item && /^[1-9][0-9]{0,8}$/.test(item.pane) && ['idle', 'running', 'waiting', 'unknown'].includes(item.previous)
           && Number.isSafeInteger(item.stop) && item.stop >= 0 && (!item.notice || (typeof item.notice === 'string' && item.notice.length <= 20000))
-          && (!item.rearm || (['idle', 'running', 'waiting', 'unknown'].includes(item.rearm.previous) && Number.isSafeInteger(item.rearm.stop) && item.rearm.stop >= 0)));
+          && (!item.rearm || (['idle', 'running', 'waiting', 'unknown'].includes(item.rearm.previous) && Number.isSafeInteger(item.rearm.stop) && item.rearm.stop >= 0
+            && (!item.rearm.halted || (['idle', 'waiting', 'closed'].includes(item.rearm.halted.state)
+              && typeof item.rearm.halted.notice === 'string' && item.rearm.halted.notice.length <= 20000)))));
         if (entries.length !== value.entries.length) throw new Error('invalid pane watch entry');
         return entries
           // 配達の結果が不明な記録を自動再送しない。
@@ -100,26 +102,41 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
   function observe() {
     if (closed) return;
     for (const [id, held] of owners) {
+      const rearms = [];
       try {
         if (isStopped(id)) { stop(id); continue; }
         let changed = false;
         const next = held.filter(item => item.stop === stopMark(id)).map(item => {
-          if (item.notice) return item;
+          const tracking = item.notice ? item.rearm : item;
+          if (!tracking || tracking.halted) return item;
           const current = read(item.pane);
           if (current.ok && isResident(item.pane)) { changed = true; return null; }
           const gone = !isOpen(item.pane);
           if (!gone && !current.ok) return item;
-          const halted = item.previous === 'running' && ['idle', 'waiting'].includes(current.state);
+          const halted = tracking.previous === 'running' && ['idle', 'waiting'].includes(current.state);
           if (gone || halted) {
             changed = true;
-            return { ...item, notice: composeNotice(gone ? { pane: item.pane, state: 'closed' } : current), noticeState: gone ? 'closed' : current.state, phase: 'pending' };
+            const noticeState = gone ? 'closed' : current.state;
+            const notice = composeNotice(gone ? { pane: item.pane, state: 'closed' } : current);
+            if (!item.notice) return { ...item, notice, noticeState, phase: 'pending' };
+            // 配達中の同一性を保ち、次の停止を画面ごと控える。
+            rearms.push([item, item.rearm]);
+            item.rearm = { ...tracking, halted: { state: noticeState, notice } };
+            return item;
           }
-          if (item.previous === current.state) return item;
+          if (tracking.previous === current.state) return item;
           changed = true;
-          return { ...item, previous: current.state };
+          if (!item.notice) return { ...item, previous: current.state };
+          rearms.push([item, item.rearm]);
+          item.rearm = { ...tracking, previous: current.state };
+          return item;
         }).filter(Boolean);
         if (changed || next.length !== held.length) commit(id, next);
-      } catch (error) { warn('Resident pane watch:', error.message); }
+      } catch (error) {
+        // 保存できなかった観測を、配達中の記録にも残さない。
+        for (const [item, rearm] of rearms) item.rearm = rearm;
+        warn('Resident pane watch:', error.message);
+      }
     }
   }
   async function attempt(id) {
@@ -142,7 +159,11 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
       commit(id, entries(id).flatMap(item => {
         if (!sending.includes(item)) return [item];
         if (retry) return [{ ...item, phase: 'pending' }];
-        return item.rearm ? [{ pane: item.pane, previous: item.rearm.previous, stop: item.rearm.stop }] : [];
+        if (!item.rearm) return [];
+        const next = { pane: item.pane, previous: item.rearm.previous, stop: item.rearm.stop };
+        // 前の配達を待つ間に止まっていれば、次の配達待ちへ進める。
+        if (item.rearm.halted) Object.assign(next, { notice: item.rearm.halted.notice, noticeState: item.rearm.halted.state, phase: 'pending' });
+        return [next];
       }));
     }
   }

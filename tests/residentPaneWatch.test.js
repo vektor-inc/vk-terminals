@@ -202,6 +202,82 @@ for (const phase of ['pending', 'sending', 'retry']) test(`再登録を${phase}�
   assert.deepEqual(f.watch.panes('one'), []);
 });
 
+// 再登録を先に済ませ、前の知らせの配達前に次の作業が終わる順序を再現する。
+for (const state of ['idle', 'waiting', 'closed']) test(`再登録後の${state}を前の知らせの配達前に記録し、次の配達で知らせる`, async t => {
+  const f = fixture(t);
+  f.watch.register('one', '6');
+  f.states[0].status = 'idle'; f.watch.observe();
+  f.watch.register('one', '6');
+  f.states[0].status = 'running'; f.watch.observe();
+  if (state === 'closed') f.states.shift();
+  else { f.states[0].status = state; f.states[0].lastLines = '次の作業の結果'; }
+  f.watch.observe();
+  // 保存した次の停止と画面は、引き継ぎと後続の観測でも失わない。
+  f.watch = createResidentPaneWatch(f.deps); f.watch.panes('one');
+  if (state !== 'closed') f.states[0].lastLines = '後から変わった画面';
+  f.watch.observe();
+  f.control.ready = true; await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1);
+  assert.match(f.control.deliveries[0].text, /行29/);
+  assert.equal(f.files.load('one')[0].phase, 'pending');
+  await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 2);
+  assert.match(f.control.deliveries[1].text, state === 'closed' ? /閉じられました/ : /次の作業の結果/);
+  assert.match(f.control.deliveries[1].text, state === 'waiting' ? /入力待ち/ : state === 'idle' ? /待機中/ : /閉じられました/);
+  assert.deepEqual(f.watch.panes('one'), []);
+  await f.watch.pump(); assert.equal(f.control.deliveries.length, 2);
+});
+
+test('配達中に再登録した作業の停止も、拒否後の再試行を経て次に知らせる', async t => {
+  const f = fixture(t); let release;
+  f.watch.register('one', '6'); f.states[0].status = 'idle'; f.watch.observe();
+  f.deps.deliver = async (_id, text, options) => {
+    assert.equal(options.shouldContinue(), true);
+    f.control.deliveries.push({ text });
+    return new Promise(resolve => { release = resolve; });
+  };
+  const watch = createResidentPaneWatch(f.deps); watch.panes('one'); f.control.ready = true;
+  const pending = watch.pump(); await new Promise(resolve => setImmediate(resolve));
+  watch.register('one', '6');
+  f.states[0].status = 'running'; watch.observe();
+  f.states[0].status = 'waiting'; f.states[0].lastLines = '配達中に完了'; watch.observe();
+  release({ status: 'not-sent' }); await pending;
+  assert.equal(f.files.load('one')[0].phase, 'pending');
+  assert.equal(f.files.load('one')[0].rearm.halted.state, 'waiting');
+  // 拒否された前の知らせを届けたあと、控えた停止を配達する。
+  f.deps.deliver = async (_id, text, options) => {
+    assert.equal(options.shouldContinue(), true);
+    f.control.deliveries.push({ text }); return { status: 'delivered' };
+  };
+  const restored = createResidentPaneWatch(f.deps); restored.panes('one');
+  await restored.pump(); await restored.pump();
+  assert.equal(f.control.deliveries.length, 3);
+  assert.match(f.control.deliveries[1].text, /行29/);
+  assert.match(f.control.deliveries[2].text, /配達中に完了/);
+  assert.deepEqual(restored.panes('one'), []);
+});
+
+test('再登録後の観測の保存失敗では状態と停止の控えを戻し、再観測で保存できる', async t => {
+  const f = fixture(t); const warnings = []; let fail = false;
+  const watch = createResidentPaneWatch({ ...f.deps,
+    files: { load: f.files.load, save(id, entries) { if (fail) throw new Error('save failed'); f.files.save(id, entries); } },
+    warn: (...args) => warnings.push(args),
+  });
+  watch.register('one', '6'); f.states[0].status = 'idle'; watch.observe(); watch.register('one', '6');
+  f.states[0].status = 'running'; fail = true; watch.observe();
+  assert.equal(f.files.load('one')[0].rearm.previous, 'idle');
+  fail = false; watch.observe();
+  assert.equal(f.files.load('one')[0].rearm.previous, 'running');
+  f.states[0].status = 'waiting'; fail = true; watch.observe();
+  assert.equal(f.files.load('one')[0].rearm.halted, undefined);
+  fail = false; watch.observe();
+  assert.equal(f.files.load('one')[0].rearm.halted.state, 'waiting');
+  assert.equal(warnings.length, 2);
+  f.control.ready = true; await watch.pump(); await watch.pump();
+  assert.equal(f.control.deliveries.length, 2);
+  assert.match(f.control.deliveries[1].text, /入力待ち/);
+});
+
 for (const kind of ['破損ファイル', '権限0644', '形違い']) test(`${kind}は登録なしとして読み、その後は0600で登録・保存できる`, t => {
   const f = fixture(t);
   const warnings = [];

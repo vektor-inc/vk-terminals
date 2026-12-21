@@ -58,19 +58,26 @@ window.VKSidebarReorder = (() => {
     const scrollTop = nav.scrollTop;
     for (const parent of [sidebar, nav]) {
       const { nodes, visible } = state(parent);
+      // 対象外の境界やアドオンの入れ物を飛ばし、対象同士の順序だけを比較する。
+      const targets = new Set(nodes);
+      const nextTarget = node => {
+        let next = node.nextElementSibling;
+        while (next && !targets.has(next)) next = next.nextElementSibling;
+        return next;
+      };
       // 格納ペイン自体は detach せず、前後の要素だけを必要時に動かす。
       const anchor = nodes.find(node => node.id === 'pane-stash');
       const split = anchor ? nodes.indexOf(anchor) : nodes.length;
       let next = anchor || (parent === sidebar ? parent.querySelector('#sidebar-menu') : null);
       for (let index = split - 1; index >= 0; index--) {
         const node = nodes[index];
-        if (node.nextElementSibling !== next) parent.insertBefore(node, next);
+        if (nextTarget(node) !== (targets.has(next) ? next : null)) parent.insertBefore(node, next);
         next = node;
       }
       let previous = anchor;
       for (let index = split + 1; index < nodes.length; index++) {
         const node = nodes[index];
-        if (previous.nextElementSibling !== node) parent.insertBefore(node, previous.nextElementSibling);
+        if (nextTarget(previous) !== node) parent.insertBefore(node, previous.nextElementSibling);
         previous = node;
       }
       for (const node of nodes) {

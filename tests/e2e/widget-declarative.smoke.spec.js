@@ -1153,6 +1153,15 @@ test('サイドバー: 長いメニュー見出しは 200px 幅で省略し、�
     // title を持たない設定メニューは、カードや見出しを足さず直下のプレーン ul に保つ。
     const plainList = menuInner.locator(':scope > .sidebar-menu-list').filter({ hasText: '無題メニュー項目' });
     await expect(plainList).toHaveCount(1);
+    // 無題のリストだけに外側の余白を付け、カード内の一覧へ波及させない。
+    expect(await plainList.evaluate(element => {
+      const style = getComputedStyle(element);
+      return { marginTop: style.marginTop, paddingLeft: style.paddingLeft };
+    })).toMatchObject({ marginTop: '10px', paddingLeft: '8px' });
+    expect(await section.locator('.sidebar-section-body').evaluate(element => {
+      const style = getComputedStyle(element);
+      return { marginTop: style.marginTop, paddingLeft: style.paddingLeft };
+    })).toEqual({ marginTop: '0px', paddingLeft: '0px' });
     await expect(menuInner.getByText('メニュー', { exact: true })).toHaveCount(0);
 
     originalWidth = await sidebar.evaluate((element) => ({

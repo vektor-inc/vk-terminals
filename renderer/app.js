@@ -3527,7 +3527,7 @@ function createSidebar() {
   nav.className = 'sidebar-menu';
   nav.setAttribute('aria-label', 'メインメニュー');
 
-  // 既存の境界を残し、追加メニューのカード自体は nav 直下で並べる。
+  // 警告直後の境界として残す。追加メニューのカードは nav 直下で並べる。
   const inner = document.createElement('div');
   inner.className = 'sidebar-menu-inner';
   nav.appendChild(inner);

@@ -75,3 +75,29 @@ test('追加メニューとアドオンの再描画後も順序と矢印のフ�
     expect(await win.locator('#sidebar-menu > [id]').evaluateAll(nodes => nodes.map(node => node.id))).toEqual(before);
   } finally { await closeApp(context); }
 });
+
+test('既定順の再適用は対象外の入れ物を越えてDOMを移動しない', async () => {
+  const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-default-' });
+  const { win } = context;
+  try {
+    await win.evaluate(() => localStorage.removeItem('vkt.sidebarOrder'));
+    await win.reload();
+    await win.waitForSelector('#task-list', { state: 'attached' });
+    const result = await win.evaluate(() => {
+      const nav = document.getElementById('sidebar-menu');
+      const observer = new MutationObserver(() => {});
+      observer.observe(nav, { childList: true });
+      VKSidebarReorder.refresh();
+      VKSidebarReorder.refresh();
+      const moves = observer.takeRecords().length;
+      observer.disconnect();
+      return {
+        moves,
+        previous: document.getElementById('sidebar-settings').previousElementSibling.className,
+        first: [...nav.children].slice(0, 3).map(node => node.id || node.className),
+        holder: document.getElementById('addon-widget-lists').parentElement === nav,
+      };
+    });
+    expect(result).toEqual({ moves: 0, previous: 'sidebar-menu-inner', first: ['sidebar-config-read-error', 'sidebar-restart-required', 'sidebar-menu-inner'], holder: true });
+  } finally { await closeApp(context); }
+});

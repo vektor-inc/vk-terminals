@@ -1723,11 +1723,7 @@ body.resizing-sidebar .sidebar {
   border-top: 1px solid #21262d;
   overflow: hidden auto;
 }
-.sidebar-menu-inner {
-  width: 100%;
-  padding: 0;
-}
-.sidebar-menu-inner > .sidebar-menu-list {
+.sidebar-menu > .sidebar-menu-list {
   margin: 10px var(--vktm--sidebar-section-inset);
   padding: 0 var(--vktm--sidebar-section-inset);
 }

@@ -216,7 +216,7 @@ function buildLocalWidget(overrides = {}) {
 }
 
 async function launchWidgetApp(port, config = {}) {
-  return await launchApp({ port, prefix: 'vk-terminals-e2e-widget-decl-', config });
+  return await launchApp({ port, prefix: 'vk-terminals-e2e-widget-decl-', config, isolatedProfile: true });
 }
 
 // このスペックは共通ヘルパーの closeApp を使わず、独自の強制終了付き後始末を使う。
@@ -1094,9 +1094,19 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
       expectPxClose(toggleStyle.borderLeftWidth, 1, dpr, 'toggle の border-left-width');
       expectPxClose(toggleStyle.outlineOffset, 2, dpr, 'toggle の outline-offset');
 
-      await toggle.click();
-      await expect(section.locator('.sidebar-section-body')).toBeHidden();
-      await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      const body = section.locator('.sidebar-section-body');
+      await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      try {
+        await toggle.click();
+        await expect(body).toBeHidden();
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      } finally {
+        if (await toggle.getAttribute('aria-expanded') === 'false') {
+          await toggle.click();
+        }
+        await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+        await expect(body).toBeVisible();
+      }
     } finally {
       if (originalWidth) {
         await sidebar.evaluate((element, previous) => {

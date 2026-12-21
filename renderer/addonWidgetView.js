@@ -40,7 +40,7 @@
     }
 
     function render() {
-      const restoreOrderFocus = window.VKSidebarReorder?.captureFocus();
+      const restoreViewState = window.VKSidebarReorder?.captureViewState();
       const active = document.activeElement?.dataset?.focusKey;
       const fragment = document.createDocumentFragment();
       for (const { id, widget } of entries) {
@@ -120,14 +120,17 @@
         section.appendChild(body);
         fragment.appendChild(section);
       }
-      if (window.VKSidebarReorder) {
-        const nav = deps.container.parentElement;
-        nav.querySelectorAll(':scope > .addon-list').forEach(node => node.remove());
-        nav.appendChild(fragment);
-        window.VKSidebarReorder.refresh();
-        restoreOrderFocus();
-      } else deps.container.replaceChildren(fragment);
-      if (active) focusTarget(active)?.focus({ preventScroll: true });
+      try {
+        if (window.VKSidebarReorder) {
+          const nav = deps.container.parentElement;
+          nav.querySelectorAll(':scope > .addon-list').forEach(node => node.remove());
+          nav.appendChild(fragment);
+          window.VKSidebarReorder.refresh();
+        } else deps.container.replaceChildren(fragment);
+        if (active) focusTarget(active)?.focus({ preventScroll: true });
+      } finally {
+        restoreViewState?.();
+      }
     }
 
     return {

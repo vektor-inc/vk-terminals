@@ -102,3 +102,24 @@ test('使用量の保存順を復元し再適用ではDOMを動かさない', ()
   f.controller.refresh();
   assert.deepEqual(f.moves, []);
 });
+
+test('再描画前の位置は矢印にフォーカスがなくても復元する', () => {
+  const f = fixture();
+  f.nav.scrollTop = 900;
+  const restore = f.controller.captureViewState();
+  f.nav.scrollTop = 619;
+  f.controller.refresh();
+  restore();
+  assert.equal(f.nav.scrollTop, 900);
+});
+
+test('先頭項目の選択は有効・無効いずれの並べ替え矢印も飛ばす', () => {
+  const source = fs.readFileSync(require.resolve('../renderer/app'), 'utf8');
+  const fn = source.slice(source.indexOf('function focusFirstSidebarItem()'), source.indexOf('function setSidebarOpen('));
+  let focused;
+  const nodes = [true, true, false].map((arrow, index) => ({ closest: () => arrow, focus: () => { focused = index; } }));
+  vm.runInNewContext(`${fn}\nfocusFirstSidebarItem();`, {
+    document: { getElementById: () => ({ querySelectorAll: () => nodes }) }, canRestoreModalFocus: () => true,
+  });
+  assert.equal(focused, 2);
+});

@@ -101,3 +101,41 @@ test('既定順の再適用は対象外の入れ物を越えてDOMを移動し�
     expect(result).toEqual({ moves: 0, previous: 'sidebar-menu-inner', first: ['sidebar-config-read-error', 'sidebar-restart-required', 'sidebar-menu-inner'], holder: true });
   } finally { await closeApp(context); }
 });
+
+for (const kind of ['追加メニュー', 'アドオン']) {
+  test(`${kind}の再描画後も下へスクロールした位置を保持する`, async () => {
+    const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-scroll-' });
+    const { win } = context;
+    try {
+      await win.evaluate(() => {
+        sidebarMenuSections = Array.from({ length: 20 }, (_, i) => ({ source: 'scroll-test', title: `メニュー${i}`, items: [] }));
+        renderSidebarMenu();
+        window.scrollAddonEntries = Array.from({ length: 20 }, (_, i) => ({ id: `scroll-${i}`, widget: { title: `アドオン${i}`, cards: [], updatedAt: new Date().toISOString(), emptyText: '空' } }));
+        window.scrollAddonView = createAddonWidgetView({ container: document.getElementById('addon-widget-lists'), header: createSidebarSectionHeader, isStale: () => false });
+        window.scrollAddonView.update(window.scrollAddonEntries);
+      });
+      // 途中のレイアウト計算で補正が起きる、十分に下の位置から再描画する。
+      const before = await win.evaluate(() => { const nav = document.getElementById('sidebar-menu'); nav.scrollTop = 900; return nav.scrollTop; });
+      expect(before).toBe(900);
+      await win.evaluate(kind => {
+        if (kind === '追加メニュー') renderSidebarMenu();
+        else window.scrollAddonView.update(window.scrollAddonEntries);
+      }, kind);
+      await expect.poll(() => win.locator('#sidebar-menu').evaluate(nav => nav.scrollTop)).toBe(before);
+    } finally { await closeApp(context); }
+  });
+}
+
+test('サイドバーを開くと先頭カードの矢印を飛ばして開閉ボタンへフォーカスする', async () => {
+  const context = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-reorder-focus-' });
+  const { win } = context;
+  try {
+    await win.evaluate(() => {
+      sidebarMenuSections = [{ source: 'focus-test', title: '先頭カード', items: [] }];
+      renderSidebarMenu();
+      setSidebarOpen(false, { focusFirst: false });
+    });
+    await win.evaluate(() => setSidebarOpen(true, { focusFirst: true }));
+    await expect(win.locator('[data-sidebar-menu-item="0"] .sidebar-section-toggle')).toBeFocused();
+  } finally { await closeApp(context); }
+});

@@ -3306,7 +3306,7 @@ function updateSidebarSectionToggle(toggle, labelText, open) {
 function renderSidebarMenu() {
   const nav = document.getElementById('sidebar-menu');
   if (!nav) return;
-  const restoreFocus = VKSidebarReorder.captureFocus();
+  const restoreViewState = VKSidebarReorder.captureViewState();
   nav.querySelectorAll('[data-sidebar-menu-item]').forEach(node => node.remove());
   const inner = document.createDocumentFragment();
   const plainIndexes = new Map();
@@ -3360,7 +3360,7 @@ function renderSidebarMenu() {
 
   nav.appendChild(inner);
   VKSidebarReorder.refresh();
-  restoreFocus();
+  restoreViewState();
   applyUsageBadge();
 }
 
@@ -4610,7 +4610,7 @@ function focusFirstSidebarItem() {
   const nav = document.getElementById('sidebar-menu');
   // 非表示の再起動案内などを飛ばし、操作できる先頭項目へ移す。
   const first = Array.from(nav?.querySelectorAll('a, button, summary') || [])
-    .find(canRestoreModalFocus);
+    .find(node => !node.closest('.sidebar-reorder-controls') && canRestoreModalFocus(node));
   first?.focus();
 }
 

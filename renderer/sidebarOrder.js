@@ -3,11 +3,14 @@
 window.VKSidebarReorder = (() => {
   let saved = VKSidebarOrder.read();
   let sidebar;
-  function captureFocus() {
+  function captureViewState() {
+    const nav = document.getElementById('sidebar-menu');
+    const scrollTop = nav?.scrollTop;
     const key = document.activeElement?.dataset.reorderKey;
     return () => {
-      if (!key) return;
-      [...document.querySelectorAll('[data-reorder-key]')].find(node => node.dataset.reorderKey === key)?.focus({ preventScroll: true });
+      if (key) [...document.querySelectorAll('[data-reorder-key]')].find(node => node.dataset.reorderKey === key)?.focus({ preventScroll: true });
+      // カードを外した途中のブラウザ補正値ではなく、再描画前の位置へ戻す。
+      if (nav) nav.scrollTop = scrollTop;
     };
   }
   function addControls(section, controls, name) {
@@ -106,5 +109,5 @@ window.VKSidebarReorder = (() => {
     observer.observe(sidebar, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'style'] });
     queueMicrotask(refresh);
   }
-  return { addControls, captureFocus, refresh, observe };
+  return { addControls, captureViewState, refresh, observe };
 })();

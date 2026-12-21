@@ -117,6 +117,7 @@ const ON_CHANNELS = new Set([
   'widgets:update',
   'addon-widgets:update',
   'terminal:data',
+  'terminal:replay-start',
   'terminal:screen-refresh',
   'terminal:pane-screen-request',
   'terminal:exit',

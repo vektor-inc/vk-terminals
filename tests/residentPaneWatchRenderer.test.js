@@ -28,18 +28,21 @@ function fixture(t) {
     clearWaitingCheckTimer() {}, recomputeStatus: recompute, appendScreenBuffer: () => '',
     updateLinesBeforeInput() {}, scheduleWaitingCheck() {}, bumpRunning: recompute });
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
-  for (const name of ['markPaneInput', 'fitTerminal']) {
+  for (const name of ['markPaneInput', 'fitTerminal', 'markRestoredPaneRedraw']) {
     vm.runInContext(source.match(new RegExp(`function ${name}\\([^]*?\\n}`))[0], context);
   }
   vm.runInContext(source.match(/  function sendTerminalInput\([^]*?\n  }/)[0], context);
   vm.runInContext('const paneId = "p", termId = "6";', context);
   vm.runInContext(source.match(/VKIpc.on\('terminal:data', [^]*?\n}\);/)[0], context);
+  const replayHandler = source.match(/VKIpc.on\('terminal:replay-start', [^]*?\n}\);/);
+  if (replayHandler) vm.runInContext(replayHandler[0], context);
   const deliveries = [];
   const watch = createResidentPaneWatch({ files: createWatchFiles(directory), getStates: () => [pane],
     isOpen: () => true, isResident: () => false, isStopped: () => false, stopMark: () => 0,
     canDeliver: async () => ({ ok: true }), deliver: async () => { deliveries.push(1); return { status: 'delivered' }; } });
   const advance = ms => { now += ms; recompute(); };
   return { pane, watch, deliveries, advance, fit: () => context.fitTerminal('p'),
+    replay: () => handlers['terminal:replay-start']?.('6'),
     input: data => context.sendTerminalInput(data), output: () => handlers['terminal:data']('6', 'work'),
     async report() { recompute(); watch.observe(); await watch.pump(); } };
 }
@@ -100,4 +103,96 @@ test('利用者入力直後のfitでも1500ms未満の本当の作業を見落�
   const f = fixture(t); f.watch.register('one', '6'); f.input('a'); f.advance(100); f.fit();
   for (let n = 0; n < 6; n++) { f.advance(100); f.output(); await f.report(); }
   f.advance(3000); await f.report(); assert.equal(f.deliveries.length, 1);
+});
+
+for (const stoppedWhileClosed of [false, true]) test(`作業中の画面を作り直しても停止を一度知らせる（閉鎖中に静止=${stoppedWhileClosed}）`, async t => {
+  const f = fixture(t); f.output(); f.watch.register('one', '6');
+  // main の running を残し、作り直した画面だけ作業出力の記憶を失う。
+  delete f.pane.lastWorkOutputAt;
+  f.fit(); f.replay(); f.output(); await f.report();
+  assert.equal(f.deliveries.length, 0); assert.deepEqual(f.watch.panes('one'), ['6']);
+  if (!stoppedWhileClosed) {
+    for (let n = 0; n < 30; n++) {
+      f.advance(100); f.output(); await f.report(); assert.equal(f.deliveries.length, 0);
+    }
+  }
+  f.advance(3000); await f.report(); await f.report();
+  assert.equal(f.deliveries.length, 1); assert.deepEqual(f.watch.panes('one'), []);
+});
+
+test('格納中の遅れた流し直しは到着時から除外し、その後の作業停止は知らせる', async t => {
+  const f = fixture(t); f.watch.register('one', '6');
+  // 他のペインの tmux 履歴取得を待ち、最初の印から1500ms以上経って届く。
+  f.replay(); f.advance(4000); f.replay();
+  assert.equal(f.pane.lastOutputTime, 0); assert.equal(f.pane.lastInputTime, 0);
+  f.output(); await f.report();
+  f.advance(3000); await f.report();
+  assert.equal(f.deliveries.length, 0); assert.deepEqual(f.watch.panes('one'), ['6']);
+  for (let n = 0; n < 20; n++) { f.advance(100); f.output(); await f.report(); }
+  f.advance(3000); await f.report(); assert.equal(f.deliveries.length, 1);
+});
+
+test('復元準備完了前に格納・常駐を含む全ペインへ印を付ける', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const block = source.slice(source.indexOf('async function initApp()')).match(/requestAnimationFrame\(\(\) => \{[^]*?\n      }\);/)[0];
+  const terminals = Object.fromEntries(['grid', 'stash', 'resident'].map(paneId => [paneId, { term: { cols: 80, rows: 24 } }]));
+  let ready = false;
+  vm.runInNewContext(block, { terminals, Date, tree: { order: ['grid'], stashOrder: ['stash'] },
+    validPanes: Object.keys(terminals).map((paneId, i) => ({ paneId, id: String(i + 1) })),
+    markRestoredPaneRedraw: vm.runInNewContext(`(${source.match(/function markRestoredPaneRedraw\([^]*?\n}/)[0]})`, { Date }),
+    requestAnimationFrame: fn => fn(), fitTerminal: id => { assert.equal(id, 'grid'); },
+    VKIpc: { send: name => {
+      assert.equal(name, 'terminal:restore-ready'); ready = true;
+      for (const terminal of Object.values(terminals)) {
+        assert.equal(terminal.resizeRedrawOnly, true); assert.ok(terminal.resizeRedrawAt > 0);
+      }
+    } } });
+  assert.equal(ready, true);
+});
+
+test('描画の一部失敗後も、復元するペインは準備完了前に印を付ける', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const block = source.match(/if \(result.ready.length\) VKIpc.send\('terminal:restore-ready', result.ready.map\([^]*?\n          }\)\);/)[0];
+  const terminal = { termId: '6', term: { cols: 80, rows: 24 } };
+  vm.runInNewContext(block, { terminals: { stash: terminal }, result: { ready: ['6'] },
+    markRestoredPaneRedraw: vm.runInNewContext(`(${source.match(/function markRestoredPaneRedraw\([^]*?\n}/)[0]})`, { Date }),
+    VKIpc: { send: () => { assert.equal(terminal.resizeRedrawOnly, true); assert.ok(terminal.resizeRedrawAt > 0); } } });
+});
+
+test('保持役なしの履歴も、流し直しの直前に印の起点を知らせる', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const messages = [];
+  const replay = vm.runInNewContext(`(${source.match(/function finishOutputReplay\([^]*?\n}/)[0]})`, {
+    outputReplay: { read: () => 'history', release() {} },
+    win: { isDestroyed: () => false, webContents: { send: (...args) => messages.push(args) } },
+  });
+  replay('6', {}, {});
+  assert.deepEqual(messages.map(args => args[0]), ['terminal:replay-start', 'terminal:data']);
+  assert.deepEqual(messages[0], ['terminal:replay-start', '6']);
+});
+
+for (const failed of [false, true]) test(`tmuxの順番待ち後、流し直し直前に各ペインの印を取り直す（取得失敗=${failed}）`, async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  let handler, tick = 0;
+  const steps = [];
+  const sender = { send: (name, id) => steps.push([name, id, tick]) };
+  const panes = new Map(['6', '7'].map(id => [id, { pendingReplay: {},
+    finishReplay: () => steps.push(['output', id, tick]) }]));
+  vm.runInNewContext(source.match(/ipcMain.on\('terminal:restore-ready', [^]*?\n}\);/)[0], {
+    ipcMain: { on: (_name, fn) => { handler = fn; } }, win: { webContents: sender },
+    reportedPaneSizes: new Map(), ptys: panes, resolveReplaySize: () => null,
+    outputReplay: { isHeld: () => false },
+    MODE_FORMAT: '', LOG_PREFIX: '', lastPaneLayout: null,
+    console: { warn() {} }, buildInputModeSequence: () => '',
+    tmuxHolder: { capturePaneWithMode: async () => {
+      tick += 4000;
+      if (failed) throw new Error('capture failed');
+      return { history: 'history', screen: '', modeOutput: '' };
+    } },
+  });
+  await handler({ sender }, [{ id: '6' }, { id: '7' }]);
+  assert.deepEqual(steps, [
+    ['terminal:replay-start', '6', 4000], ['output', '6', 4000],
+    ['terminal:replay-start', '7', 8000], ['output', '7', 8000],
+  ]);
 });

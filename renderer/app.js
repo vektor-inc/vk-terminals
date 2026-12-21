@@ -2504,6 +2504,18 @@ VKIpc.on('terminal:pane-screen-request', (requestId, id, expected) => {
   });
 });
 
+/** 復元の流し直しを、見守りの作業開始と取り違えないための印を付ける。 */
+function markRestoredPaneRedraw(t) {
+  if (!t) return;
+  t.resizeRedrawAt = Date.now();
+  t.resizeRedrawOnly = true;
+}
+
+// tmux の履歴取得は順番待ちになるため、流し直す直前に印の起点を取り直す。
+VKIpc.on('terminal:replay-start', id => {
+  markRestoredPaneRedraw(Object.values(terminals).find(t => t.termId === id));
+});
+
 VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
   const paneId = Object.keys(terminals).find(k => terminals[k]?.termId === id);
   if (!paneId || !terminals[paneId]) return;
@@ -10235,6 +10247,7 @@ async function initApp() {
       initialRenderDone = true;
       requestAnimationFrame(() => {
         for (const id of tree.order) fitTerminal(id);
+        for (const p of validPanes) markRestoredPaneRedraw(terminals[p.paneId]);
         VKIpc.send('terminal:restore-ready', validPanes.map(p => ({ id: p.id, cols: terminals[p.paneId].term.cols, rows: terminals[p.paneId].term.rows })));
       });
       readyScheduled = true;
@@ -10254,7 +10267,11 @@ async function initApp() {
       } finally {
         if (!readyScheduled) {
           const result = classifyRenderedRestorePanes(validPanes, terminals);
-          if (result.ready.length) VKIpc.send('terminal:restore-ready', result.ready.map(id => { const terminal = Object.values(terminals).find(t => t.termId === id); return { id, cols: terminal.term.cols, rows: terminal.term.rows }; }));
+          if (result.ready.length) VKIpc.send('terminal:restore-ready', result.ready.map(id => {
+            const terminal = Object.values(terminals).find(t => t.termId === id);
+            markRestoredPaneRedraw(terminal);
+            return { id, cols: terminal.term.cols, rows: terminal.term.rows };
+          }));
           if (result.needsInitialPane) VKIpc.send('terminal:restore-abandon');
           else if (result.abandoned.length) VKIpc.send('terminal:restore-abandon', result.abandoned);
         }

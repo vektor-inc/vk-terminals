@@ -63,8 +63,8 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     const states = getStates();
     const source = states.find(item => item && String(item.termId) === pane);
     const current = readPane(states, pane, 20, { isOpen, isResident });
-    if (current.state === 'running' && source?.resizeRedrawOnly && !source.backgroundWorkRunning) current.state = 'idle';
-    return { ...current, resizeRedrawOnly: source?.resizeRedrawOnly === true, lastOutputTime: source?.lastOutputTime };
+    const undetermined = current.state === 'running' && source?.resizeRedrawOnly === true && !source.backgroundWorkRunning;
+    return { ...current, undetermined, lastOutputTime: source?.lastOutputTime };
   };
   function entries(id) {
     if (!owners.has(id)) {
@@ -88,19 +88,21 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     const current = read(pane);
     if (!current.ok) return { ok: false, reason: current.reason,
       ...(current.message === undefined ? {} : { message: current.message }) };
+    // 登録時だけは描き直しを作業開始として記録しない。
+    const state = current.undetermined ? 'idle' : current.state;
     const held = entries(id);
     // 再登録で、配達待ち・配達中の知らせを消さない。
     const existing = held.find(item => item.pane === pane);
     if (existing?.notice) {
       // 配達中の同一性を保ち、完了時に次の登録へ引き継ぐ。
       const rearm = existing.rearm;
-      existing.rearm = { previous: current.state, stop: stopMark(id) };
+      existing.rearm = { previous: state, stop: stopMark(id) };
       try { commit(id, held); } catch (error) { existing.rearm = rearm; throw error; }
     } else if (!existing) {
       if (held.length >= 100) return { ok: false, reason: 'watch-limit' };
-      commit(id, [...held, { pane, previous: current.state, stop: stopMark(id) }]);
+      commit(id, [...held, { pane, previous: state, stop: stopMark(id) }]);
     }
-    return { ok: true, watching: true, pane, state: current.state };
+    return { ok: true, watching: true, pane, state };
   }
   function unregister(id, pane) {
     commit(id, entries(id).filter(item => item.pane !== pane));
@@ -120,10 +122,11 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
           const current = read(item.pane);
           if (current.ok && isResident(item.pane)) { changed = true; return null; }
           const gone = !isOpen(item.pane);
-          if (!gone && !current.ok) return item;
+          // 描き直しだけでは作業停止を確定できないため、前の記録を保つ。
+          if (!gone && (!current.ok || current.undetermined)) return item;
           // 入力直後の一瞬の idle は、次の報告まで処理中の記録を保つ。
           if (!gone && tracking.previous === 'running' && current.state === 'idle'
-            && !current.resizeRedrawOnly && Number.isFinite(current.lastOutputTime)
+            && Number.isFinite(current.lastOutputTime)
             && Date.now() - current.lastOutputTime <= RESIZE_REDRAW_WINDOW_MS) return item;
           const halted = tracking.previous === 'running' && ['idle', 'waiting'].includes(current.state);
           if (gone || halted) {

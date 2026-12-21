@@ -349,7 +349,7 @@ for (const redraw of [false, true]) test(`処理中の登録後、停止直前�
   const f = fixture(t); f.control.ready = true;
   f.watch.register('one', '6');
   f.states[0].resizeRedrawOnly = redraw;
-  // main が running を覚えた直後の描き直しも、停止として扱う。
+  // 描き直し中の running は保ち、その後の静止で停止を確定する。
   f.watch.observe(); f.states[0].status = 'idle'; f.watch.observe(); await f.watch.pump();
   assert.equal(f.control.deliveries.length, 1);
 });
@@ -441,4 +441,44 @@ test('登録失敗は仕様にある項目だけを返す', t => {
   const result = f.watch.register('one', '8');
   assert.equal(result.ok, false);
   assert.deepEqual(Object.keys(result).sort(), result.message === undefined ? ['ok', 'reason'] : ['message', 'ok', 'reason']);
+});
+
+for (const resume of [false, true]) for (const rearm of [false, true]) {
+  test(`印つきrunningでは前の作業記録を保ち、静止で一度知らせる（継続=${resume}・再登録=${rearm}）`, async t => {
+    t.mock.method(Date, 'now', () => 10000);
+    const f = fixture(t); const pane = f.states[0];
+    f.watch.register('one', '6');
+    if (rearm) {
+      pane.status = 'idle'; f.watch.observe();
+      pane.status = 'running'; f.watch.register('one', '6');
+    }
+    pane.resizeRedrawOnly = true;
+    f.watch.observe();
+    f.control.ready = true; await f.watch.pump();
+    assert.equal(f.control.deliveries.length, rearm ? 1 : 0);
+    assert.deepEqual(f.watch.panes('one'), ['6']);
+    assert.equal(f.files.load('one')[0].previous, 'running');
+    if (resume) {
+      pane.resizeRedrawOnly = false; f.watch.observe(); await f.watch.pump();
+      assert.equal(f.control.deliveries.length, rearm ? 1 : 0);
+    }
+    // 印が残った idle も、出力が静まるまでは判定を待つ。
+    pane.status = 'idle'; pane.lastOutputTime = 10000;
+    f.watch.observe(); await f.watch.pump();
+    assert.equal(f.control.deliveries.length, rearm ? 1 : 0);
+    pane.lastOutputTime = 8499;
+    f.watch.observe(); await f.watch.pump(); await f.watch.pump();
+    assert.equal(f.control.deliveries.length, rearm ? 2 : 1);
+    assert.deepEqual(f.watch.panes('one'), []);
+  });
+}
+
+test('判定不能の報告が続いても閉鎖は知らせる', async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.register('one', '6'); f.states[0].resizeRedrawOnly = true;
+  for (let n = 0; n < 3; n++) { f.watch.observe(); await f.watch.pump(); }
+  assert.equal(f.control.deliveries.length, 0);
+  f.states.shift(); f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1);
+  assert.match(f.control.deliveries[0].text, /閉じられました/);
 });

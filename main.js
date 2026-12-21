@@ -3026,7 +3026,10 @@ function reattachLiveTerminalPanes() {
 function finishOutputReplay(id, ptyProcess, ready) {
   const history = outputReplay.read(id);
   outputReplay.release(id);
-  if (history && win && !win.isDestroyed()) win.webContents.send('terminal:data', id, history, null);
+  if (history && win && !win.isDestroyed()) {
+    win.webContents.send('terminal:replay-start', id);
+    win.webContents.send('terminal:data', id, history, null);
+  }
   if (Number.isInteger(ready?.cols) && Number.isInteger(ready?.rows) && ready.cols >= 2 && ready.rows >= 2) {
     try { ptyProcess.resize(ready.cols, ready.rows); }
     catch (error) { console.warn(`${LOG_PREFIX} pane resize after reattach failed:`, error.message); }
@@ -3069,11 +3072,13 @@ ipcMain.on('terminal:restore-ready', async (event, readyPanes) => {
       let modes = '';
       try { modes = buildInputModeSequence(modeOutput); }
       catch (error) { console.warn(`${LOG_PREFIX} holder mode restore failed:`, error); }
+      win.webContents.send('terminal:replay-start', String(id));
       pane.finishReplay(history, modes, screen);
     } catch (error) {
       console.warn(`${LOG_PREFIX} holder pane replay failed:`, error);
       if (isCurrentReplay()) {
         // 履歴も画面も取れなかったときも、取得中に届いた出力は捨てずに流し直す。
+        win.webContents.send('terminal:replay-start', String(id));
         pane.finishReplay('', '');
       }
     } finally { if (isCurrentReplay()) pane.pendingReplay = null; }

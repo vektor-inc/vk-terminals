@@ -1,6 +1,6 @@
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
 // パスを持つローカル変数 shell と名前がぶつかるため、紛らわしさを避けて別名にしている。
-const { app, BrowserWindow, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification } = require('electron');
 const { getPsPath } = require('./utils/psPath');
 const { normalizeMobilePublicUrl, createTailscaleServeDetector } = require('./utils/tailscaleServe');
 const { isLoopbackDisplayValue } = require('./utils/loopbackHost');
@@ -794,6 +794,7 @@ const INSTANCE_ID = resolveInstanceId(process.env);
 // 吸収し Enter 確定にならない（URL のような長い入力で特に再現しやすい）。
 // 本文を先に流して TUI の再描画が落ち着いてから Enter を送ることで確実に確定させる。
 const SEND_ENTER_SPLIT_DELAY_MS = 150;
+let residentPaneWatchStates = {};
 let cachedStates = {};  // renderer から受け取った状態キャッシュ
 // 通常 API の認証とは分離し、ペイン送信だけに使える資格情報を起動ごとに束縛する。
 const { createPaneSender, createPaneSendBroker } = require('./utils/paneSend');
@@ -889,6 +890,19 @@ function latestResidentDefinition(id) {
 }
 // 常駐エージェント同士の相談ルーム（#734）。保存・投稿の受付・メンションの解釈・新着の配達・往復の上限・スレッドの停止は utils/residentRoom.js が持ち、ここでは外との境界だけを渡す。
 // 配達は、ランタイムの「いま届けてよいか」と、引き継ぎの預かった文と同じ貼り付けの経路（送信の予約つき）を使う。さらに、宛先のペインを paneSend と共有する予約で押さえ、POST /api/send と混ざらないようにする。
+async function deliverResidentNotice(id, text, { shouldContinue, maxChars }) {
+  const termId = residentRuntime?.states().find(state => state.id === id)?.termId;
+  if (!termId) return { status: 'not-sent', reason: 'starting' };
+  const pane = String(termId);
+  // 利用者が変換中のペイン・本体の別の経路（POST /api/send など）が送信中のペインへは書かない。貼り付けの最中に変換が始まったときも止める。
+  if (imeComposing.has(pane)) return { status: 'not-sent', reason: 'input-not-empty' };
+  const release = externalSends.holdForPaneSend(pane);
+  if (!release) return { status: 'not-sent', reason: 'external-send' };
+  const imeMark = imeStarts.get(pane) || 0;
+  try {
+    return await residentRuntime.deliverRoom(id, text, { maxChars, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
+  } finally { release(); }
+}
 const residentRoom = require('./utils/residentRoom').createResidentRoom({
   files: require('./utils/residentRoomFiles').createRoomFiles(DATA_DIR),
   listDefinitions: () => {
@@ -897,22 +911,23 @@ const residentRoom = require('./utils/residentRoom').createResidentRoom({
   },
   isStopped: id => residentRuntime?.isStopped(id) === true,
   canDeliver: id => (residentRuntime ? residentRuntime.canDeliver(id) : Promise.resolve({ ok: false, reason: 'starting' })),
-  deliver: async (id, text, { shouldContinue }) => {
-    const termId = residentRuntime?.states().find(state => state.id === id)?.termId;
-    if (!termId) return { status: 'not-sent', reason: 'starting' };
-    const pane = String(termId);
-    // 利用者が変換中のペイン・本体の別の経路（POST /api/send など）が送信中のペインへは書かない。貼り付けの最中に変換が始まったときも止める。
-    if (imeComposing.has(pane)) return { status: 'not-sent', reason: 'input-not-empty' };
-    const release = externalSends.holdForPaneSend(pane);
-    if (!release) return { status: 'not-sent', reason: 'external-send' };
-    const imeMark = imeStarts.get(pane) || 0;
-    try {
-      return await residentRuntime.deliverRoom(id, text, { shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
-    } finally { release(); }
-  },
+  deliver: deliverResidentNotice,
   maxRounds: () => (liveConfig ? liveConfig.residentRoomMaxRounds : undefined),
   stopMark: id => (residentRuntime ? residentRuntime.stopRevision(id) : 0),
   notify: ({ threadId }) => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:changed', { threadId }); },
+});
+const residentPaneWatch = require('./utils/residentPaneWatch').createResidentPaneWatch({
+  files: require('./utils/residentPaneWatch').createWatchFiles(DATA_DIR),
+  getStates: () => Object.values(residentPaneWatchStates || {}),
+  isOpen: id => ptys.has(id), isResident: id => isProtectedResidentPane(id),
+  isStopped: id => !residentRuntime || residentRuntime.isStopped(id),
+  stopMark: id => residentRuntime?.stopRevision(id) || 0,
+  canDeliver: id => residentRuntime ? residentRuntime.canDeliver(id) : Promise.resolve({ ok: false }),
+  deliver: deliverResidentNotice,
+  notify: id => {
+    const state = residentRuntime?.states().find(item => item.id === id);
+    if (state) residentAdapter.notify({ ...state, watchingPanes: residentPaneWatch.panes(id) });
+  },
 });
 const residentPaneAccess = require('./utils/residentPaneAccess').createResidentPaneAccess({
   // 資格情報に結び付いた常駐の「いまの起動」を、本体の持ち主の記録から引く。定義が無い・持ち主が変わっていれば null（失効）。
@@ -938,6 +953,7 @@ const residentPaneAccess = require('./utils/residentPaneAccess').createResidentP
   isResident: id => isProtectedResidentPane(id),
   send: paneSender.fromResident,
   room: residentRoom,
+  watch: residentPaneWatch,
   socketDirectory: path.join(DATA_DIR, 'resident-pane-access'),
 });
 let httpServer = null;
@@ -1692,6 +1708,7 @@ function handleNotificationTriggers(states) {
   events.forEach((event) => {
     if (event.kind === 'waiting' && !notifyWaiting) return;
     if (event.kind === 'merge' && !notifyMerge) return;
+    require('./utils/residentWaitingNotification').notifyResidentWaiting(event, { isResident: isProtectedResidentPane, Notification });
     sendPushNotificationToAllSubscriptions(buildNotificationPayload(event)).catch((e) => {
       console.error(`${LOG_PREFIX} Unexpected error while sending push notification`, e);
     });
@@ -2911,7 +2928,9 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
   ptyProcess.onExit(() => {
     stopPromptWatcher();
     outputReplay.delete(id);
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
+    ptys.delete(id);
+    residentPaneWatch.observe();
+    ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id); reportedPaneSizes.delete(id);
@@ -3007,7 +3026,10 @@ function reattachLiveTerminalPanes() {
 function finishOutputReplay(id, ptyProcess, ready) {
   const history = outputReplay.read(id);
   outputReplay.release(id);
-  if (history && win && !win.isDestroyed()) win.webContents.send('terminal:data', id, history, null);
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('terminal:replay-start', id);
+    if (history) win.webContents.send('terminal:data', id, history, null);
+  }
   if (Number.isInteger(ready?.cols) && Number.isInteger(ready?.rows) && ready.cols >= 2 && ready.rows >= 2) {
     try { ptyProcess.resize(ready.cols, ready.rows); }
     catch (error) { console.warn(`${LOG_PREFIX} pane resize after reattach failed:`, error.message); }
@@ -3050,11 +3072,13 @@ ipcMain.on('terminal:restore-ready', async (event, readyPanes) => {
       let modes = '';
       try { modes = buildInputModeSequence(modeOutput); }
       catch (error) { console.warn(`${LOG_PREFIX} holder mode restore failed:`, error); }
+      win.webContents.send('terminal:replay-start', String(id));
       pane.finishReplay(history, modes, screen);
     } catch (error) {
       console.warn(`${LOG_PREFIX} holder pane replay failed:`, error);
       if (isCurrentReplay()) {
         // 履歴も画面も取れなかったときも、取得中に届いた出力は捨てずに流し直す。
+        win.webContents.send('terminal:replay-start', String(id));
         pane.finishReplay('', '');
       }
     } finally { if (isCurrentReplay()) pane.pendingReplay = null; }
@@ -3188,7 +3212,9 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     if (!pane.isTmuxPane || !pane.pendingReplay || (Array.isArray(ids) && !abandonedIds.has(id))) continue;
     pane.replay = null;
     pane.pendingReplay = null;
-    ptys.delete(id); ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
+    ptys.delete(id);
+    residentPaneWatch.observe();
+    ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id);
@@ -3824,6 +3850,7 @@ function killPane(id) {
   const p = ptys.get(id);
   if (p) {
     ptys.delete(id);
+    residentPaneWatch.observe();
     provisionalResidentPanes.release(id);
     forgetPaneComposition(id);
     agentGenerations.delete(id);
@@ -3941,7 +3968,9 @@ function currentResidentDefinitionIds() {
 // ランタイムの通知を画面へ流す。定義の削除が済んだ（ペインの終了・手放しを含む）通知のあとで、手放して残ったペインを知らせる。
 function notifyResidentState(state) {
   const { demoted, ...shown } = state;
-  residentAdapter.notify(shown);
+  if (state.stopped || state.deleted) residentPaneWatch.stop(state.id);
+  residentAdapter.notify({ ...shown, watchingPanes: residentPaneWatch.panes(state.id) });
+  residentPaneWatch.pump();
   if (state.deleted) announceDemotedResidentPanes(demoted);
 }
 // 手放したペイン（常駐のトークンを消したもの）を通常のペインとして画面へ知らせる。画面は常駐の印を外して並べる。
@@ -4091,6 +4120,7 @@ function startResidents() {
   reconcileResidents({ cleanup: true });
   residentTimer = setInterval(() => {
     residentRuntime.tick().catch(error => console.error('Resident tick:', error.message));
+    residentPaneWatch.pump();
     residentRoom.pump().catch(error => console.error('Resident room:', error.message)); // 待機中になった常駐へ、相談ルームの未読を届ける。
   }, 2000);
 }
@@ -4118,10 +4148,10 @@ async function handleResidentCommand(event, action, id) {
   assertResidentDefinitionSender(event);
   if (action === 'states') return process.platform === 'win32'
     ? residentAgents.read().agents.map(agent => ({ id: agent.id, status: 'error', termId: null, reason: 'platform-unsupported', error: 'Windows では常駐エージェントを利用できません。' }))
-    : residentRuntime?.states() || [];
+    : (residentRuntime?.states() || []).map(state => ({ ...state, watchingPanes: residentPaneWatch.panes(state.id) }));
   if (!residentRuntime || typeof id !== 'string') throw new Error('Resident runtime unavailable');
   await residentRuntime[action](id);
-  return residentRuntime.states();
+  return residentRuntime.states().map(state => ({ ...state, watchingPanes: residentPaneWatch.panes(state.id) }));
 }
 ipcMain.handle('resident-agents:stop', (event, id) => handleResidentCommand(event, 'stop', id));
 ipcMain.handle('resident-agents:resume', (event, id) => handleResidentCommand(event, 'resume', id));
@@ -4191,7 +4221,7 @@ ipcMain.handle('resident-room:stop', (event, threadId) => {
 const RESIDENT_ROOM_DRAIN_LIMIT_MS = 5000;
 function drainResidentRoom() {
   const limit = new Promise(resolve => setTimeout(resolve, RESIDENT_ROOM_DRAIN_LIMIT_MS).unref());
-  return Promise.race([residentRoom.close(), limit]).catch(error => console.error('Resident room close:', error.message));
+  return Promise.race([Promise.all([residentRoom.close(), residentPaneWatch.close()]), limit]).catch(error => console.error('Resident room close:', error.message));
 }
 require('./utils/runtimeOptions').setExitPreparer(drainResidentRoom);
 let residentRoomDrained = false;
@@ -4241,7 +4271,16 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 cleanupBackgroundWorkSettings(DATA_DIR).catch(error => console.warn(`${LOG_PREFIX} Background work cleanup failed`, error.message));
 
 ipcMain.on('terminal:report-states', (event, states) => {
+  residentPaneWatchStates = states;
+  // 見守り専用の印は外部 API・状態ファイルへ公開しない。
+  states = Object.fromEntries(Object.entries(states || {}).map(([id, value]) => {
+    if (!value || typeof value !== 'object') return [id, value];
+    const { resizeRedrawOnly, restoreReplayPending, ...state } = value;
+    return [id, state];
+  }));
   cachedStates = states;
+  residentPaneWatch.observe();
+  residentPaneWatch.pump();
   // terminal:data と一緒に renderer へ渡し、lastLines へ反映された識別値だけを保持する。
   // 以後 PTY に入出力があればガード側の revision が進み、古い識別値は照合で拒否される。
   const nextScreenSnapshots = new Map();

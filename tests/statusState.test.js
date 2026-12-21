@@ -97,3 +97,13 @@ test('shouldBeepForPaneWaiting: 非管理ペインは従来どおり waiting の
     displayWaitingBefore: false, displayWaiting: true,
   }), false);
 });
+
+test('見守りの描き直しの印は1500msまで有効で、未記録・入力後・期限後は作業扱い', () => {
+  const { isResizeRedrawOnly, RESIZE_REDRAW_WINDOW_MS } = require('../renderer/statusState');
+  for (const elapsed of [0, 1499, RESIZE_REDRAW_WINDOW_MS]) {
+    assert.equal(isResizeRedrawOnly({ now: 10000 + elapsed, resizeRedrawAt: 10000 }), true);
+  }
+  for (const resizeRedrawAt of [undefined, 0, NaN, '10000', 12000, 8499]) {
+    assert.equal(isResizeRedrawOnly({ now: 10000, resizeRedrawAt }), false);
+  }
+});

@@ -1856,3 +1856,13 @@ for (const outcome of ['delivered', 'not-sent', 'unconfirmed', 'throw']) {
     assert.deepEqual(f.runtime.handoff.takeHeld('one'), ['abc', '\x1b[200~一行目\n二行目\x1b[201~']);
   });
 }
+
+test('見守り: 複数画面のまとめ文は内部指定の上限で、相談ルームと同じ配達経路を通る', async () => {
+  const f = await started();
+  f.state.percent = 10;
+  await tick(f.runtime);
+  const text = '【見守りの知らせ】\n' + '画面の末尾\n'.repeat(1000);
+  assert.deepEqual(await f.runtime.deliverRoom('one', text), { status: 'not-sent', reason: 'invalid' });
+  assert.deepEqual(await f.runtime.deliverRoom('one', text, { maxChars: 2 * 1024 * 1024 }), { status: 'delivered' });
+  assert.deepEqual(f.calls.delivered, [text]);
+});

@@ -11,6 +11,8 @@
   // 引き継ぎ（#731）の画面部品。ブラウザでは先に読み込まれた ResidentHandoffView を使う。
   const HandoffView = typeof module === 'object' && module.exports ? require('./residentHandoffView') : window.ResidentHandoffView;
 
+  const WatchLabels = typeof module === 'object' && module.exports ? require('./paneWatchLabels') : window.VKPaneWatchLabels;
+
   const STATUS = Object.freeze({
     starting: { label: '起動中', tone: 'starting' },
     handoff: { label: '引き継ぎ中', tone: 'handoff' },
@@ -304,6 +306,9 @@
       }
       const sub = key === 'inactive' ? { kind: roleExcerpt(agent.role) ? 'role' : 'none', text: roleExcerpt(agent.role) } : subtitle(key, agent.role, state?.error, hasConversationId(state), state);
       setText(entry.sub, sub.text);
+      const watchingText = WatchLabels.watchedPanesLabel(state?.watchingPanes || []);
+      setText(entry.watching, watchingText);
+      setHidden(entry.watching, !watchingText);
       setAttr(entry.sub, 'data-kind', sub.kind);
       setHidden(entry.sub, !sub.text);
       const openable = !!pane;
@@ -476,6 +481,9 @@
       title.append(name, badge);
       const sub = document.createElement('span');
       sub.className = 'resident-card-sub';
+      const watching = document.createElement('span');
+      watching.className = 'pane-badge pane-watch-card';
+      watching.hidden = true;
       main.append(title, sub);
       const actions = document.createElement('div');
       actions.className = 'resident-card-actions';
@@ -488,11 +496,11 @@
       const failure = document.createElement('p');
       failure.className = 'resident-card-failure';
       failure.hidden = true;
-      li.append(main, actions, failure);
+      li.append(main, watching, actions, failure);
       main.addEventListener('click', () => onMain(agent.id));
       edit.addEventListener('click', () => onEdit(agent.id));
       toggle.addEventListener('click', () => onToggle(agent.id));
-      return { li, main, name, badge, sub, shown, edit, toggle, failure };
+      return { li, main, name, badge, sub, watching, shown, edit, toggle, failure };
     }
 
     function rebuild() {
@@ -703,7 +711,7 @@
         if (state.deleted === true || state.stopped === false || !agent) view.pendingStop.delete(state.id);
         else if (isStopCompleted(state)) { view.pendingStop.delete(state.id); announceCompletion(state.id, '停止しました'); }
       }
-      onAgentState({ id: state.id, previous, next: state.deleted === true ? null : state });
+      onAgentState({ id: state.id, name: latestAgent(state.id)?.name || state.id, previous, next: state.deleted === true ? null : state });
       settleResumeAnnouncements();
     }
 
@@ -775,6 +783,7 @@
       }
       // 最新の読み込みが定義を反映した直後に、画面側の名前の表示（ペインの見出しなど）を合わせる。
       onDefinitionsLoaded();
+      for (const state of view.states.values()) onAgentState({ id: state.id, name: latestAgent(state.id)?.name || state.id, previous: state, next: state });
     }
 
     return {

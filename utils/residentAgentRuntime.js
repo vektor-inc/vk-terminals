@@ -720,7 +720,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     async deliverRoom(id, text, options = {}) {
       const entry = typeof id === 'string' ? entries.get(id) : null;
       if (!entry || !entry.desired || !steps) return { status: 'not-sent', reason: 'not-found' };
-      return steps.deliverRoomText(entry, text, options.shouldContinue);
+      return steps.deliverRoomText(entry, text, options.shouldContinue, options.maxChars);
     },
     handoff: {
       // 定義が無くなったあとも、そのペインの CLI を終了するか所有権を手放すまで（entries から外れるまで）、入力先の判定の対象に残す。

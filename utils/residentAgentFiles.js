@@ -32,14 +32,14 @@ function atomicWrite(file, text) {
   }
 }
 
-function readPrivateJson(file) {
+function readPrivateJson(file, maxBytes = 65536) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > 65536 || (st.mode & 0o077) || (process.getuid && st.uid !== process.getuid())) throw new Error('unsafe resident launch file');
-    const buffer = Buffer.alloc(65537);
+    if (!st.isFile() || st.size > maxBytes || (st.mode & 0o077) || (process.getuid && st.uid !== process.getuid())) throw new Error('unsafe resident launch file');
+    const buffer = Buffer.alloc(maxBytes + 1);
     const count = fs.readSync(fd, buffer, 0, buffer.length, 0);
-    if (count > 65536) throw new Error('Resident launch file too large');
+    if (count > maxBytes) throw new Error('Resident launch file too large');
     return JSON.parse(buffer.subarray(0, count).toString('utf8'));
   } finally { fs.closeSync(fd); }
 }

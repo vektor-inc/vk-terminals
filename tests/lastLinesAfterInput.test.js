@@ -12,7 +12,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const waitingState = require('../renderer/waitingState');
-const { shouldBeepForPaneWaiting } = require('../renderer/statusState');
+const { shouldBeepForPaneWaiting, isResizeRedrawOnly } = require('../renderer/statusState');
 const { createDisplayScreen, stripAnsiForDisplay } = require('../utils/stripAnsi');
 const { createCwdReportReader } = require('../renderer/terminalDisplay');
 const {
@@ -116,6 +116,9 @@ function createHarness() {
     WAITING_SCAN_MAX_CHARS: 8000,
     stripAnsiForDisplay,
     shouldBeepForPaneWaiting,
+    isResizeRedrawOnly,
+    RUNNING_IDLE_TIMEOUT_MS: 1500,
+    RUNNING_INPUT_GUARD_MS: 200,
     waitingExcludeCwdPatterns: [],
     VKShell: { beep: () => beeps.push(now) },
     VKIpc: { on: (name, fn) => { handlers[name] = fn; } },
@@ -129,7 +132,7 @@ function createHarness() {
     bumpRunning: () => {},
   };
   vm.createContext(context);
-  const markPaneInputSource = sliceSource(appSource, 'function markPaneInput(paneId)', 'function clearRunningIdleTimer(t)');
+  const markPaneInputSource = sliceSource(appSource, 'function markPaneInput(paneId,', 'function clearRunningIdleTimer(t)');
   vm.runInContext([
     sliceSource(appSource, 'function checkWaiting(paneId)', 'function scheduleWaitingCheck(paneId)'),
     sliceSource(appSource, 'function appendScreenBuffer(screen, data, maxLines', '// バックグラウンドサブエージェント数（issue #340）を'),

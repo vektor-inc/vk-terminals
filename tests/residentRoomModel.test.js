@@ -1,0 +1,41 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const M = require('../renderer/residentRoomModel');
+test('起動可否と定義・読めない記録を含む履歴で行を決める', () => {
+  assert.equal(M.roomVisible(true, [], { corrupt: ['bad'] }), true);
+  assert.equal(M.roomVisible(true, [], { unavailable: ['busy'] }), true);
+  assert.equal(M.roomVisible(false, [{}], { threads: [{}] }), false);
+  assert.equal(M.roomVisible(true, [], { threads: [] }), false);
+  assert.equal(M.blocked({ limitReached: true }), true);
+  assert.equal(M.threadStatus({ stopped: true }), '停止済み');
+});
+test('初回既読・後から追加・壊れた値・削除の掃除と件数の縮小', () => {
+  const threads = [{ id: 'a', messageCount: 3 }, { id: 'b', messageCount: 2 }];
+  assert.deepEqual(M.reconcileRead(threads, null), { a: 3, b: 2 });
+  const read = M.reconcileRead(threads, { a: 1, missing: 9, b: '2' });
+  assert.deepEqual(read, { a: 1, b: 0 });
+  assert.equal(M.unreadCount(threads, read), 4);
+  assert.deepEqual(M.reconcileRead(threads, { a: 99, b: -1 }), { a: 3, b: 0 });
+});
+test('名前の空白・大文字小文字・メール境界・停止候補の循環', () => {
+  assert.equal(M.mentionQuery('a@b', 3), null);
+  assert.equal(M.mentionQuery('@a\nb', 4), null);
+  assert.deepEqual(M.mentionQuery('（@Foo B', 7), { start: 1, end: 7, query: 'Foo B' });
+  const items = M.candidates([{ name: 'Foo Bar' }, { name: 'foo baz', stopped: true }], 'FOO B');
+  assert.equal(items.length, 2);
+  assert.equal(M.nextCandidate(items, 0, 1), 0);
+  assert.equal(M.nextCandidate([{ stopped: true }], -1, 1), -1);
+});
+test('メンションは最長一致し HTML は文字列として残す', () => {
+  const parts = M.splitMentions('<img> @Foo Bar a@Foo @Foo2', [{ name: 'Foo' }, { name: 'Foo Bar' }]);
+  assert.deepEqual(parts.filter(p => p.mention).map(p => p.text), ['@Foo Bar']);
+  assert.equal(parts.map(p => p.text).join(''), '<img> @Foo Bar a@Foo @Foo2');
+});
+test('投稿時の状態と宛先ごとの取り下げ・不明を区別し、到達発言は配達対象', () => {
+  const message = { seq: 20, mentions: [{ id: 'a', name: 'A', status: 'queued' }] };
+  assert.equal(M.recordOnly(message), false);
+  assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 20, to: 'a', state: 'unread' }]), []);
+  assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 20, to: 'a', state: 'dropped' }]), ['@A は届いていません']);
+  assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 20, to: 'a', state: 'unconfirmed' }]), ['@A は届いたか確認できませんでした']);
+  assert.equal(M.recordOnly({ mentions: [{ status: 'limit-reached' }] }), true);
+});

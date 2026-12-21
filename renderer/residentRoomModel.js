@@ -1,0 +1,67 @@
+// 相談ルームの表示計算。保存・配達は本体の IPC に任せる。
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.VKResidentRoomModel = api;
+})(typeof window !== 'undefined' ? window : globalThis, function () {
+  'use strict';
+  const blocked = thread => !!(thread?.stopped || thread?.limitReached);
+  function roomVisible(supported, definitions, result) {
+    return supported && (definitions.length > 0 || ['threads', 'corrupt', 'unavailable'].some(key => result?.[key]?.length > 0));
+  }
+  // 保存値の無い初回だけ現在件数を基準にし、以後に生まれたスレッドは全件を新着にする。
+  function reconcileRead(threads, saved) {
+    const first = saved === null;
+    const values = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+    return Object.fromEntries(threads.map(thread => {
+      const count = Number.isSafeInteger(values[thread.id]) && values[thread.id] >= 0 ? values[thread.id] : 0;
+      return [thread.id, first ? thread.messageCount : Math.min(count, thread.messageCount)];
+    }));
+  }
+  const unreadCount = (threads, read) => threads.reduce((sum, t) => sum + Math.max(0, t.messageCount - (read[t.id] || 0)), 0);
+  function mentionQuery(text, caret) {
+    const before = text.slice(0, caret);
+    const start = before.lastIndexOf('@');
+    if (start < 0 || (start && /[A-Za-z0-9_.+%-]/.test(before[start - 1])) || before.slice(start).includes('\n')) return null;
+    return { start, end: caret, query: before.slice(start + 1) };
+  }
+  const candidates = (agents, query) => agents.filter(a => a.name.toLowerCase().startsWith(query.toLowerCase()));
+  function nextCandidate(items, index, direction) {
+    for (let step = 1; step <= items.length; step++) {
+      const next = (index + direction * step + items.length) % items.length;
+      if (!items[next].stopped) return next;
+    }
+    return -1;
+  }
+  function splitMentions(text, mentions = []) {
+    const names = [...new Set(mentions.map(m => '@' + m.name))].sort((a, b) => b.length - a.length);
+    const parts = [];
+    let plain = '';
+    for (let i = 0; i < text.length;) {
+      const name = names.find(n => text.slice(i, i + n.length).toLowerCase() === n.toLowerCase()
+        && (!i || !/[A-Za-z0-9_.+%-]/.test(text[i - 1]))
+        && !(/[A-Za-z0-9_]$/.test(n) && /[A-Za-z0-9_]/.test(text[i + n.length] || '')));
+      if (name) {
+        if (plain) parts.push({ text: plain, mention: false });
+        plain = '';
+        parts.push({ text: text.slice(i, i + name.length), mention: true });
+        i += name.length;
+      } else plain += text[i++];
+    }
+    if (plain) parts.push({ text: plain, mention: false });
+    return parts;
+  }
+  function deliveryNotes(message, deliveries = []) {
+    const reasons = { stopped: '停止中のため届いていません', 'not-found': '存在しない名前のため届いていません', ambiguous: '同じ名前の常駐が複数あり、宛先を決められないため届いていません', self: '自分自身のため届けません' };
+    return (message.mentions || []).flatMap(m => {
+      const delivery = deliveries.find(d => d.kind === 'message' && d.seq === message.seq && d.to === m.id);
+      const reason = delivery?.state === 'unconfirmed' ? '届いたか確認できませんでした'
+        : delivery?.state === 'dropped' ? '届いていません' : reasons[m.status];
+      return reason ? [`@${m.name} は${reason}`] : [];
+    });
+  }
+  // 到達した発言自体には queued が付く。記録だけになる最初の発言で区切る。
+  const recordOnly = message => (message.mentions || []).some(m => ['thread-stopped', 'limit-reached'].includes(m.status));
+  const threadStatus = thread => thread?.stopped ? '停止済み' : thread?.limitReached ? '上限到達' : '';
+  return { blocked, roomVisible, reconcileRead, unreadCount, mentionQuery, candidates, nextCandidate, splitMentions, deliveryNotes, recordOnly, threadStatus };
+});

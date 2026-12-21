@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] サイドバーのカードを上下の矢印で並べ替え、次回起動時も順序を保持する機能を追加（[#750](https://github.com/vektor-inc/vk-terminals/issues/750)）
+
 - [ 機能追加 ] 相談ルームの画面を追加し、スレッドの閲覧・メンション付き投稿・停止・新着表示に対応（[#735](https://github.com/vektor-inc/vk-terminals/issues/735)）
 
 - [ 機能追加 ] 常駐エージェントによる作業ペインの見守りに対応し、作業が止まったときやペインを閉じたときに一度だけ知らせ、見守り先をペインと常駐カードに表示（[#733](https://github.com/vektor-inc/vk-terminals/issues/733)）

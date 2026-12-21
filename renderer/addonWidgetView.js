@@ -13,7 +13,7 @@
       if (text !== undefined) node.textContent = text;
       return node;
     };
-    const focusTarget = (key) => [...deps.container.querySelectorAll('[data-focus-key]')].find((node) => node.dataset.focusKey === key);
+    const focusTarget = (key) => [...(window.VKSidebarReorder ? deps.container.parentElement : deps.container).querySelectorAll('[data-focus-key]')].find((node) => node.dataset.focusKey === key);
 
     async function openPane(listId, cardId, key) {
       if (busy) return;
@@ -40,6 +40,7 @@
     }
 
     function render() {
+      const restoreFocus = window.VKSidebarReorder?.captureFocus();
       const active = document.activeElement?.dataset?.focusKey;
       const fragment = document.createDocumentFragment();
       for (const { id, widget } of entries) {
@@ -48,6 +49,7 @@
         if (!seenFresh.has(id)) continue;
         const section = element('section', 'sidebar-section-card addon-list');
         section.id = `addon-widget-${id}`;
+        section.dataset.sidebarAddonIndex = entries.findIndex(entry => entry.id === id);
         section.classList.toggle('is-stale', stale);
         const body = element('div', 'sidebar-section-body addon-list-body');
         body.id = `${section.id}-body`;
@@ -118,8 +120,17 @@
         section.appendChild(body);
         fragment.appendChild(section);
       }
-      deps.container.replaceChildren(fragment);
-      if (active) focusTarget(active)?.focus({ preventScroll: true });
+      try {
+        if (window.VKSidebarReorder) {
+          const nav = deps.container.parentElement;
+          nav.querySelectorAll(':scope > .addon-list').forEach(node => node.remove());
+          nav.appendChild(fragment);
+          window.VKSidebarReorder.refresh();
+        } else deps.container.replaceChildren(fragment);
+        if (active) focusTarget(active)?.focus({ preventScroll: true });
+      } finally {
+        restoreFocus?.();
+      }
     }
 
     return {

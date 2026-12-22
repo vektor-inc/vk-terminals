@@ -77,11 +77,16 @@ function validateResidentAgentPresets(value) {
 function describePresets(presets) {
   return presets ? { id: presets.id, buttonLabel: presets.buttonLabel, groupLabel: presets.groupLabel, agents: presets.agents.map(({ name }) => ({ name })) } : null;
 }
-function registerPresets({ presets, id, store, reconcile, notify }) {
+function registerPresets({ presets, id, store, files, reconcile, notify }) {
   try {
     if (!presets || id !== presets.id) throw new Error('Invalid preset ID');
     const missing = revalidate(presets);
-    const result = store.addMany(presets.agents);
+    const result = store.addMany(presets.agents, { beforeWrite(added) {
+      // 全員の停止記録が揃うまで定義を公開しない。失敗時も UUID を再利用せず、残った記録を別の登録へ適用しない。
+      for (const agent of added) files.save({ version: 1, id: agent.id, engine: agent.engine,
+        stopped: true, status: 'stopped', termId: null, conversationId: null, failures: 0,
+        error: '', definitionHash: '' });
+    } });
     if (result.ok && result.added.length) { reconcile(); notify(); }
     return { ...result, missing };
   } catch { return { ok: false, error: '定義または知識の場所を確認してください。' }; }

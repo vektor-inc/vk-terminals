@@ -88,7 +88,7 @@ function createStore(directory, { onRead = () => {} } = {}) {
     } catch { return { ok: false, error: '保存できませんでした。保存先を確認してください。' }; }
   }
   // 最新の一覧で重複を除き、全件を一度の原子的置換で追加する。
-  function addMany(values) {
+  function addMany(values, { beforeWrite = () => {} } = {}) {
     const state = read();
     if (state.error) return { ok: false, error: state.error };
     try {
@@ -100,7 +100,10 @@ function createStore(directory, { onRead = () => {} } = {}) {
         if (agents.some(a => a.name.trim().toLowerCase() === agent.name.toLowerCase())) continue;
         agents.push(agent); added.push(agent);
       }
-      if (added.length) write(agents);
+      if (added.length) {
+        beforeWrite(added);
+        write(agents);
+      }
       return { ok: true, agents, added };
     } catch { return { ok: false, error: '保存できませんでした。保存先を確認してください。' }; }
   }

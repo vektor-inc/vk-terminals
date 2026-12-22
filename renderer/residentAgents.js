@@ -256,13 +256,13 @@
               const added = presets.agents.filter(a => !existing.has(a.name.trim().toLowerCase()));
               const skipped = presets.agents.filter(a => existing.has(a.name.trim().toLowerCase()));
               if (!added.length) { message(`${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`); return; }
-              const body = `次の${added.length}人を、役割・ペルソナ・知識を入れた状態で追加します。追加すると${added.length}人が起動します。\n\n${added.map(a => a.name).join('、')}` + (skipped.length ? `\n\n${skipped.map(a => `『${a.name}』`).join('、')}は同じ名前の常駐エージェントがすでにあるため、追加しません。今の内容はそのまま残ります。` : '');
+              const body = `次の${added.length}人を、役割・ペルソナ・知識を入れた状態で追加します。追加しただけでは起動しません。使うメンバーをあとから常駐カードの「再開」で起動してください。\n\n${added.map(a => a.name).join('、')}` + (skipped.length ? `\n\n${skipped.map(a => `『${a.name}』`).join('、')}は同じ名前の常駐エージェントがすでにあるため、追加しません。今の内容はそのまま残ります。` : '');
               if (await confirm(`${presets.groupLabel}を追加しますか？`, body, [['cancel', 'キャンセル'], ['add', '追加する']], true) !== 'add') return;
               const result = await ipc.invoke('resident-agents:register-presets', presets.id);
               if (!result.ok) throw new Error(result.error);
               agents = result.agents;
               select(result.added[0] || agents.find(a => a.id === draft?.id) || agents[0]);
-              message((result.added.length ? `${presets.groupLabel}を${result.added.length}人追加しました。` : `${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`) + (result.missing ? '知識の場所が見つからないメンバーがいます。各メンバーの「知識」を確認してください。' : ''));
+              message((result.added.length ? `${presets.groupLabel}を${result.added.length}人追加しました。停止した状態で登録しています。使うメンバーを常駐カードの「再開」で起動してください。` : `${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`) + (result.missing ? '知識の場所が見つからないメンバーがいます。各メンバーの「知識」を確認してください。' : ''));
               focusBeforeBusy = list.querySelector('[aria-current="true"]') || presetButton;
             } catch { message(`${presets.groupLabel}を追加できませんでした。定義と知識の場所を確認して、もう一度お試しください。`, true); }
             finally { setBusy(false); }

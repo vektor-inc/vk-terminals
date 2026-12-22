@@ -513,7 +513,7 @@ ipcMain.handle('resident-agents:read', event => {
 });
 ipcMain.handle('resident-agents:register-presets', (event, id) => {
   assertResidentDefinitionSender(event);
-  return residentPresetApi.registerPresets({ presets: residentPresets, id, store: residentAgents, reconcile: () => reconcileResidents(), notify: notifyResidentDefinitionsChanged });
+  return residentPresetApi.registerPresets({ presets: residentPresets, id, store: residentAgents, files: require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR), reconcile: () => reconcileResidents(), notify: notifyResidentDefinitionsChanged });
 });
 ipcMain.handle('resident-agents:save', (event, value) => {
   assertResidentDefinitionSender(event);

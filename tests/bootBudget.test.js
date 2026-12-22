@@ -386,3 +386,14 @@ test('electron-app.js の起動シーケンス総予算は、playwright.config.j
       + `(${projectTimeoutMs}) の半分を超えている`,
   );
 });
+
+// 起動失敗時は再準備を積まず、ポート取得から強制回収まで外側より先に終える。
+test('起動失敗の回収を含む予算は120秒未満で、準備を再試行しない', () => {
+  const { BOOT_TOTAL_BUDGET_MS, FAILED_BOOT_CLOSE_OPTIONS } = require('./e2e/helpers/electron-app');
+  const config = require('../playwright.config');
+  assert.equal(FAILED_BOOT_CLOSE_OPTIONS.retryPreparation, false);
+  assert.ok(10_000 + BOOT_TOTAL_BUDGET_MS + 10_000 + FAILED_BOOT_CLOSE_OPTIONS.processTimeoutMs + 5_000 < config.timeout);
+  const source = fs.readFileSync(path.join(__dirname, 'e2e/helpers/electron-app.js'), 'utf8');
+  assert.equal((source.match(/closeApp\([^\n]+FAILED_BOOT_CLOSE_OPTIONS\)/g) || []).length, 2);
+  assert.match(source, /runStage\(budget, 'close-diagnostics'/);
+});

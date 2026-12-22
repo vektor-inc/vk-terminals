@@ -1,10 +1,14 @@
 # Changelog
 
+- [ 機能追加 ] 起動元から渡された常駐エージェントを確認して停止した状態で一括追加するボタンを追加。一括追加が使えるときは「追加」も一覧列の幅いっぱいに表示（[#763](https://github.com/vektor-inc/vk-terminals/issues/763)）
+
 - [ 不具合修正 ] 相談ルームの文字サイズを通常のペインに合わせて 13px に統一（[#765](https://github.com/vektor-inc/vk-terminals/issues/765)）
 
 - [ 不具合修正 ] Claude Code の入力欄の下に出る案内の違いで入力欄が空だと確認できず、常駐エージェントの「今すぐやり直す」を押しても赤い帯が消えない問題を修正（[#764](https://github.com/vektor-inc/vk-terminals/issues/764)）
 
 - [ 不具合修正 ] 引き継ぎの取りやめ時にペインのサイズが変わると、依頼文を消せず自動の引き継ぎが止まる問題を修正（[#769](https://github.com/vektor-inc/vk-terminals/issues/769)）
+
+- [ 開発環境 ] E2E の終了処理とプロセス回収の判定を分け、高負荷時の終了待ちによる誤検出を修正（[#770](https://github.com/vektor-inc/vk-terminals/issues/770)）
 
 ## 1.118.0
 

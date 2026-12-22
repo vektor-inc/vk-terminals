@@ -87,6 +87,26 @@ function createStore(directory, { onRead = () => {} } = {}) {
       return { ok: true, agent, missing };
     } catch { return { ok: false, error: '保存できませんでした。保存先を確認してください。' }; }
   }
-  return { read, save: value => mutate(value), remove: id => mutate(id, true) };
+  // 最新の一覧で重複を除き、全件を一度の原子的置換で追加する。
+  function addMany(values, { beforeWrite = () => {} } = {}) {
+    const state = read();
+    if (state.error) return { ok: false, error: state.error, errorCode: 'read_failed' };
+    try {
+      const agents = state.agents.slice();
+      const added = [];
+      for (const value of values) {
+        const agent = normalize({ ...value, id: randomUUID() });
+        if (!agent || !agent.name) throw new Error('Invalid member');
+        if (agents.some(a => a.name.trim().toLowerCase() === agent.name.toLowerCase())) continue;
+        agents.push(agent); added.push(agent);
+      }
+      if (added.length) {
+        beforeWrite(added);
+        write(agents);
+      }
+      return { ok: true, agents, added };
+    } catch { return { ok: false, error: '保存できませんでした。保存先を確認してください。', errorCode: 'save_failed' }; }
+  }
+  return { read, save: value => mutate(value), remove: id => mutate(id, true), addMany };
 }
 module.exports = { normalize, nameError, copyName, createStore };

@@ -65,6 +65,7 @@ function buildRuntime(w) {
     remove: id => w.records.delete(id), list: () => [],
   };
   const handoff = {
+    retryWait: async ms => { w.time += ms; },
     threshold: () => 50,
     measure: async () => (w.percent === null ? null : { percent: w.percent, source: 'test' }),
     requestSummary: async () => {

@@ -43,6 +43,26 @@ function addDiscardedToken(record, token) {
   record.discardedTokens = [...(record.discardedTokens || []).filter(value => value !== token), token].slice(-4);
 }
 
+// 手動再確認専用。仕様書の表2〜11を順に評価し、待ち／拒否理由／解除（null）を返す。
+function retryScreenDecision(snapshot, currentScreen, checkedAt) {
+  if (!snapshot || !currentScreen) return { wait: 'unconfirmed' };
+  if (snapshot.composing === true) return { reason: 'input-not-empty' };
+  const target = targetReason(snapshot, checkedAt);
+  const field = inputField(snapshot);
+  const proseWaiting = target === 'target-waiting' && snapshot.engine === 'claude'
+    && snapshot.structuralWaiting === false && snapshot.externalWaiting !== true && field;
+  if (snapshot.externalWaiting === true || (target === 'target-waiting' && !proseWaiting)) return { reason: 'waiting' };
+  if (snapshot.backgroundWorkRunning) return { reason: 'busy' };
+  if (proseWaiting && field.text !== '') return { reason: 'input-not-empty' };
+  if (snapshot.status === 'running' || snapshot.displayStatus === 'running') return { wait: 'busy' };
+  if (Number.isFinite(snapshot.lastOutputTime) && checkedAt - snapshot.lastOutputTime < 1000) return { wait: 'unsettled' };
+  if (field && field.text !== '') return { reason: 'input-not-empty' };
+  if (!field || snapshot.bracketedPaste !== true || !Number.isFinite(checkedAt)
+    || !Number.isFinite(snapshot.lastOutputTime) || !['idle', 'waiting'].includes(snapshot.status)
+    || !['claude', 'codex'].includes(snapshot.engine)) return { reason: 'unconfirmed' };
+  return { reason: null };
+}
+
 /**
  * @param {object} context
  * @param {object} context.deps 本体（main）が注入する外部との境界
@@ -936,6 +956,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * @returns {Promise<{ok: boolean, reason?: string}>}
      */
     async retryNow(entry) {
+      const pressedAt = now();
       const record = entry.record;
       if (record.handoff) return { ok: false, reason: 'handoff' };
       const pending = record.handoffRequestPending;
@@ -945,39 +966,28 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         const otherGeneration = !!record.termId && !!pending.token && pending.token !== entry.token;
         if (!otherGeneration && record.termId) {
           const revision = entry.revision;
-          let waited = 0;
-          while (true) {
+          const token = entry.token;
+          const termId = record.termId;
+          for (let attempt = 1; ; attempt++) {
             let snapshot = null;
-            try { snapshot = await screen(record.termId); } catch (error) { console.warn('Resident handoff retry screen:', error.message); }
-            const unchanged = current(entry, revision) && !record.handoff && record.handoffRequestPending === pending && entry.token === (pending.token || entry.token);
-            if (!unchanged || !snapshot) return { ok: false, reason: 'unconfirmed' };
+            try { snapshot = await screen(termId); } catch (error) { console.warn('Resident handoff retry screen:', error.message); }
+            // 表1: 取得や待機の間に、所有権・世代・保留が変われば終了する。
+            const unchanged = current(entry, revision) && !record.handoff && record.handoffRequestPending === pending
+              && entry.token === token && record.termId === termId && !entry.restorePending && !entry.restoreError;
+            if (!unchanged) return { ok: false, reason: 'unconfirmed' };
             let currentScreen = false;
-            try { currentScreen = isScreenCurrent(record.termId, snapshot) === true; } catch (_) { currentScreen = false; }
-            if (!currentScreen) return { ok: false, reason: 'unconfirmed' };
-            if (snapshot.composing === true) return { ok: false, reason: 'input-not-empty' };
-            let reason = targetReason(snapshot, now());
-            const field = inputField(snapshot);
-            const proseWaiting = reason === 'target-waiting' && snapshot.engine === 'claude'
-              && snapshot.structuralWaiting === false && snapshot.externalWaiting !== true && field;
-            const running = snapshot.backgroundWorkRunning || snapshot.status === 'running' || snapshot.displayStatus === 'running';
-            const recent = Number.isFinite(snapshot.lastOutputTime) && now() - snapshot.lastOutputTime < 1000;
-            if (proseWaiting) {
-              if (field.text !== '') reason = 'target-input-not-empty';
-              else if (running) reason = 'target-busy';
-              else if (recent) reason = 'target-busy';
-              else if (snapshot.bracketedPaste === true && Number.isFinite(snapshot.lastOutputTime)
-                && ['idle', 'waiting'].includes(snapshot.status)) reason = null;
-              else reason = 'target-state-unknown';
-            }
-            // 描き直しだけなら、古い画面を使わず所有権ごと取り直す。
-            if (reason === 'target-busy' && !running && recent) {
-              if (waited >= 3000) return { ok: false, reason: 'unsettled' };
+            try { currentScreen = !!snapshot && isScreenCurrent(termId, snapshot) === true; }
+            catch (error) { console.warn('Resident handoff retry identity:', error.message); }
+            const checkedAt = now();
+            const decision = retryScreenDecision(snapshot, currentScreen, checkedAt);
+            if (decision.wait) {
+              // 取得の時間も数え、時計が進まなくても30回で必ず終える。
+              if (checkedAt - pressedAt >= 3000 || attempt >= 30) return { ok: false, reason: decision.wait };
               await (deps.retryWait || (ms => new Promise(resolve => setTimeout(resolve, ms))))(100);
-              waited += 100;
               continue;
             }
-            if (reason !== null) return { ok: false, reason: ({ 'target-busy': 'busy', 'target-waiting': 'waiting', 'target-input-not-empty': 'input-not-empty' })[reason] || 'unconfirmed' };
-            break;
+            if (decision.reason) return { ok: false, reason: decision.reason };
+            break; // 最新の画面で空と確かめた直後だけ解除へ進む。
           }
         }
         clearPending = true; // 別の世代の CLI なら、入力欄は新しくなっている。

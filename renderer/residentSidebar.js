@@ -93,22 +93,15 @@
     return statusKey(state, pane);
   }
 
-  // 役割の最初の空でない1行。空なら ''。
-  function roleExcerpt(role) {
-    if (typeof role !== 'string') return '';
-    return role.split(/\r?\n/).map(line => line.trim()).find(Boolean) || '';
-  }
-
   // 2行目に出す文言と種類。異常は理由の全文を省略せずに出す。
   function hasConversationId(state) {
     return typeof state?.conversationId === 'string' && state.conversationId !== '';
   }
-  function subtitle(key, role, error, hasConversation = true, state = null) {
+  function subtitle(key, error, state = null) {
     if (key === 'error') return { kind: 'error', text: typeof error === 'string' ? error : '' };
     if (key === 'starting') return { kind: 'starting', text: TEXT.starting };
     if (key === 'handoff') return { kind: 'starting', text: HandoffView.subtitleFor(state) };
-    const text = roleExcerpt(role);
-    return { kind: text ? 'role' : 'none', text };
+    return { kind: 'none', text: '' };
   }
 
   // 停止を押したときの確認文。停止はいつも確認する（待機中・起動中などは短い確認、処理中・入力待ちは影響も添える）。
@@ -308,7 +301,7 @@
         setAttr(entry.status, 'data-tone', STATUS[key].tone);
         setAttr(entry.status, 'title', key === 'busy' && pane?.backgroundWorkRunning ? backgroundReason : '');
       }
-      const sub = key === 'inactive' ? { kind: roleExcerpt(agent.role) ? 'role' : 'none', text: roleExcerpt(agent.role) } : subtitle(key, agent.role, state?.error, hasConversationId(state), state);
+      const sub = subtitle(key, state?.error, state);
       setText(entry.sub, sub.text);
       const watchingText = WatchLabels.watchedPanesLabel(state?.watchingPanes || []);
       setText(entry.watching, watchingText);
@@ -328,7 +321,7 @@
         const text = operation ? (operation === 'stop' ? TEXT.stopping : TEXT.resuming) : label;
         setAttr(entry.toggle, 'data-action', action);
         setText(entry.toggleLabel, text);
-        entry.toggleIcon.querySelector('use').setAttribute('href', `icons/ui.svg#${action === 'stop' ? 'pause' : 'play'}`);
+        entry.toggleIcon.querySelector('use').setAttribute('href', `icons/ui.svg#${action === 'stop' ? 'resident-pause' : 'resident-play'}`);
         setHidden(entry.toggleIcon, !!operation);
         setAttr(entry.toggle, 'aria-label', operation ? text : `${agent.name}を${label}`);
         // 復元が済むまで（状態が届くまでを含む）は押せない。aria-disabled のためフォーカスは失わない。
@@ -510,7 +503,7 @@
       const toggleIcon = document.createElement('span');
       toggleIcon.className = 'resident-card-toggle-icon';
       toggleIcon.setAttribute('aria-hidden', 'true');
-      toggleIcon.append(icon('pause'));
+      toggleIcon.append(icon('resident-pause'));
       const toggleLabel = document.createElement('span');
       toggle.append(toggleIcon, toggleLabel);
       const failure = document.createElement('p');
@@ -843,5 +836,5 @@
     };
   }
 
-  return { STATUS, TEXT, isStopCompleted, statusKey, confirmKey, isRestoring, isOperationBlocked, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
+  return { STATUS, TEXT, isStopCompleted, statusKey, confirmKey, isRestoring, isOperationBlocked, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
 });

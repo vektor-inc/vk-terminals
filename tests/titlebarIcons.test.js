@@ -18,8 +18,8 @@ test('タイトルバーの操作ボタンは Lucide スプライトを読み上
 
 test('Lucide スプライトはタイトルバー・アプリ内ブラウザ・タスクカードのアイコンを currentColor で収録する', () => {
   const symbolIds = [...iconSprite.matchAll(/<symbol id="([^"]+)"/g)].map((match) => match[1]);
-  assert.deepEqual(symbolIds, ['menu', 'settings', 'panel-right', 'arrow-left', 'arrow-right', 'rotate-cw', 'house', 'maximize', 'minimize', 'external-link', 'x', 'panel-left-close', 'chevron-left', 'chevron-right', 'plus', 'globe', 'play', 'chevron-up', 'chevron-down', 'search', 'pause']);
-  assert.equal((iconSprite.match(/stroke="currentColor"/g) || []).length, symbolIds.length);
+  assert.deepEqual(symbolIds, ['menu', 'settings', 'panel-right', 'arrow-left', 'arrow-right', 'rotate-cw', 'house', 'maximize', 'minimize', 'external-link', 'x', 'panel-left-close', 'chevron-left', 'chevron-right', 'plus', 'globe', 'play', 'chevron-up', 'chevron-down', 'search', 'resident-play', 'resident-pause']);
+  assert.equal((iconSprite.match(/stroke="currentColor"/g) || []).length, symbolIds.length - 2);
 });
 
 test('メニューの使用率警告ドットはアイコン化後もボタン上に表示する', () => {
@@ -45,4 +45,11 @@ test('ペインヘッダーの操作ボタンは文字記号ではなく Lucide 
   }
   assert.match(app, /function paneIconSvg\(name\) \{\n  return `<svg class="btn-icon" aria-hidden="true"><use href="icons\/ui\.svg#\$\{name\}">/);
   assert.match(style, /\.task-list-refresh-icon,\n\.btn-icon \{\n  display: block;\n  width: 14px;/);
+});
+
+// 常駐専用の塗りつぶし形状を、タスク用の play と分けて検証する。
+test('常駐の再開・停止は12px枠の専用アイコンを使う', () => {
+  assert.match(iconSprite, /id="resident-play" viewBox="0 0 12 12" fill="currentColor"><path d="M2.5 1v10L11 6z"/);
+  assert.match(iconSprite, /id="resident-pause" viewBox="0 0 12 12" fill="currentColor"><rect x="2" y="1" width="2.6" height="10" \/><rect x="7.4" y="1" width="2.6" height="10"/);
+  assert.match(iconSprite, /id="play" viewBox="0 0 24 24"/);
 });

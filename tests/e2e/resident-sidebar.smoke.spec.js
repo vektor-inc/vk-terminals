@@ -101,7 +101,7 @@ test('0件のときは説明と追加の入口を出し、追加するとカー�
 
     await expect(card(win, await win.evaluate(() => document.querySelector('.resident-card').dataset.id))).toBeVisible();
     await expect(win.locator('.resident-card-name')).toHaveText('Alpha');
-    await expect(win.locator('.resident-card-sub')).toHaveText('一行目の役割');
+    await expect(win.locator('.resident-card-sub')).toBeHidden();
     await expect(group.locator('.resident-agents-empty')).toHaveCount(0);
     // 編集を閉じたら、押した入口があった場所の先頭のボタンへ戻る。
     await expect(win.locator('.resident-card-main')).toBeFocused();
@@ -483,8 +483,19 @@ test('最小幅 240px でカードが横にはみ出さない', async () => {
     expect(overflow.bad).toEqual([]);
     expect(overflow.scroll).toBeLessThanOrEqual(0);
     for (const selector of ['.resident-card-toggle']) {
-      const height = await win.locator(selector).first().evaluate(el => el.getBoundingClientRect().height);
-      expect(height).toBeGreaterThanOrEqual(24);
+      const sizes = await win.locator(selector).first().evaluate(el => {
+        const r = el.getBoundingClientRect();
+        const hit = getComputedStyle(el, '::after');
+        return { height: r.height, hit: parseFloat(hit.height), card: el.closest('.resident-card').getBoundingClientRect().height, icon: el.querySelector('svg').getBoundingClientRect().width };
+      });
+      expect(sizes).toEqual({ height: 20, hit: 24, card: 38, icon: 8 });
+      // 拡張した上下の領域が本体に奪われず、自分のカード内に収まる。
+      const hit = await win.locator(selector).first().evaluate(el => {
+        const r = el.getBoundingClientRect(), card = el.closest('.resident-card').getBoundingClientRect();
+        return { top: document.elementFromPoint(r.x + r.width / 2, r.top - 1) === el, bottom: document.elementFromPoint(r.x + r.width / 2, r.bottom + 1) === el, inside: r.top - 2 > card.top && r.bottom + 2 < card.bottom };
+      });
+      expect(hit).toEqual({ top: true, bottom: true, inside: true });
+      await expect(win.locator(selector).first().locator('use')).toHaveAttribute('href', 'icons/ui.svg#resident-pause');
     }
     await expect(win.locator('.resident-card-name').first()).toHaveAttribute('title', longName);
   } finally { await closeApp(running); }

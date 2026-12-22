@@ -20,7 +20,7 @@ test('表示の優先順位: 停止中 > 異常 > 復元待ちの起動中 > 引
 });
 
 test('カードの 2 行目は両段階とも同じ文で、失敗の知らせは待機中のままカードの失敗の行に出る', () => {
-  for (const phase of ['summarizing', 'switching']) assert.equal(subtitle('handoff', '', '', true, running({ handoff: { phase } })).text, '要点を新しい会話へ引き継いでいます…');
+  for (const phase of ['summarizing', 'switching']) assert.equal(subtitle('handoff', '', running({ handoff: { phase } })).text, '要点を新しい会話へ引き継いでいます…');
   const failed = running({ handoffNotice: 'failed' });
   assert.equal(statusKey(failed, pane), 'idle');
   assert.equal(View.cardFailureText(failed), '会話を引き継げませんでした。元の会話はそのまま使えます。');

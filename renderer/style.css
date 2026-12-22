@@ -2205,11 +2205,6 @@ button.sidebar-section-header:hover {
 .resident-card-sub[hidden] {
   display: none;
 }
-.resident-card-sub[data-kind="role"] {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .resident-card-sub[data-kind="error"] {
   color: #f85149;
 }
@@ -2218,10 +2213,10 @@ button.sidebar-section-header:hover {
   z-index: 1;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   min-width: 24px;
-  min-height: 24px;
-  padding: 0 8px;
+  height: 20px;
+  padding: 0 5px;
   border: 1px solid var(--vktm--color--border-interactive);
   border-radius: var(--vktm--border-radius--sm);
   background: #21262d;
@@ -2230,7 +2225,13 @@ button.sidebar-section-header:hover {
   white-space: nowrap;
   cursor: pointer;
 }
-.resident-card-toggle-icon svg { display: block; width: 10px; height: 10px; }
+.resident-card-toggle-icon svg { display: block; width: 8px; height: 8px; }
+.resident-card-button::after {
+  content: "";
+  position: absolute;
+  /* 擬似要素の基準は枠線の内側なので、枠線1pxも補う。 */
+  inset: -3px -1px;
+}
 .resident-card-toggle-icon[hidden] { display: none; }
 .resident-card-button[hidden] {
   display: none;
@@ -5242,8 +5243,8 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-list { display: grid; gap: 8px; margin-top: 16px; }
 /* 案内と確認本文の語句が途中で分断されるのを防ぐ。 */
 .resident-empty, .resident-confirm .confirm-message { word-break: auto-phrase; }
-.resident-list button { text-align: left; white-space: normal; overflow-wrap: anywhere; border-left: 4px solid transparent; }
-.resident-list [aria-current="true"] { border-left-color: currentColor; font-weight: bold; }
+.resident-list button { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.resident-list [aria-current="true"] { border-left: 4px solid currentColor; font-weight: bold; }
 .resident-list small { display: block; font-weight: normal; }
 .resident-editor { display: grid; gap: 24px; min-width: 0; }
 .resident-modal fieldset { margin: 0; padding: 16px; border: 1px solid #21262d; border-radius: 6px; min-width: 0; display: grid; gap: 16px; }
@@ -5263,6 +5264,9 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   .resident-modal .confirm-actions { display: grid; grid-template-columns: 1fr; }
 }
 .resident-modal button { font: inherit; padding: 8px 12px; cursor: pointer; }
+/* 左枠線の太さを変えても文字位置を固定する。共通ボタン余白より後に置く。 */
+.resident-list button { padding-left: 15px; }
+.resident-list [aria-current="true"] { padding-left: 12px; }
 .resident-modal :where(label, legend, button) { line-height: 1.4; }
 .resident-modal .settings-help { padding-block: 4px; }
 

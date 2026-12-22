@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { statusKey, confirmKey, isRestoring, isOperationBlocked, roleExcerpt, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, STATUS } = require('../renderer/residentSidebar');
+const { statusKey, confirmKey, isRestoring, isOperationBlocked, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, STATUS } = require('../renderer/residentSidebar');
 const { residentAvailability } = require('../utils/residentAvailability');
 
 test('本体の状態を優先して、動作中だけペイン側の状態で細分する', () => {
@@ -51,14 +51,13 @@ test('状態ごとに文字のラベルを持つ（待機中も表示する）',
   assert.deepEqual(Object.values(STATUS).map(item => item.label), ['起動中', '引き継ぎ中', '待機中', '処理中', '入力待ち', '停止中', '異常']);
 });
 
-test('2行目は役割の1行抜粋・停止中と起動中の案内・異常の全文', () => {
-  assert.equal(roleExcerpt('  \n実装を担当する\n二行目'), '実装を担当する');
-  assert.deepEqual(subtitle('idle', '', ''), { kind: 'none', text: '' });
-  assert.deepEqual(subtitle('busy', '実装', ''), { kind: 'role', text: '実装' });
-  assert.deepEqual(subtitle('stopped', '実装', ''), { kind: 'role', text: '実装' });
-  assert.deepEqual(subtitle('starting', '実装', ''), { kind: 'starting', text: '起動しています…' });
+test('2行目は役割を表示せず起動中の案内・異常の全文', () => {
+  assert.deepEqual(subtitle('idle', ''), { kind: 'none', text: '' });
+  assert.deepEqual(subtitle('busy', ''), { kind: 'none', text: '' });
+  assert.deepEqual(subtitle('stopped', ''), { kind: 'none', text: '' });
+  assert.deepEqual(subtitle('starting', ''), { kind: 'starting', text: '起動しています…' });
   const long = 'あ'.repeat(200);
-  assert.deepEqual(subtitle('error', '実装', long), { kind: 'error', text: long });
+  assert.deepEqual(subtitle('error', long), { kind: 'error', text: long });
 });
 
 test('A157: 「再開」の直後（起動中のままペインが動いている間）は、ペインの実際の状態で確認の文を選ぶ。ふつうの起動中・復元待ちは選ばない', () => {
@@ -75,8 +74,6 @@ test('A157: 「再開」の直後（起動中のままペインが動いてい�
 });
 
 test('A158: 会話 ID が記録に無いときは、「続きから」と案内しない', () => {
-  assert.deepEqual(subtitle('stopped', '実装', '', false), { kind: 'role', text: '実装' });
-  assert.deepEqual(subtitle('stopped', '実装', '', true), { kind: 'role', text: '実装' });
   const none = '「和田」を停止しますか？「再開」でもう一度起動できます。';
   assert.equal(stopConfirmation('和田', 'idle', false, false), none);
   assert.equal(stopConfirmation('和田', 'busy', false, false), '「和田」は処理中です。停止すると、実行中の応答が中断されます。「再開」でもう一度起動できます。停止しますか？');

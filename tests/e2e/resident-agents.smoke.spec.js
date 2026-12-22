@@ -193,6 +193,16 @@ test('長い名前とモデル名を持つ複製を一覧の列内で折り返�
     expect(bounds.scrollWidth).toBeLessThanOrEqual(bounds.clientWidth);
     expect(bounds.lines).toBeGreaterThan(1);
     await expect(selected).toHaveCSS('border-left-width', '4px');
+    // 未保存行も選択を外しても文字の左端を動かさない。
+    const textLeft = () => selected.evaluate(el => { const range = document.createRange(); range.selectNodeContents(el.firstChild); return range.getBoundingClientRect().left; });
+    const left = await textLeft();
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await modal.locator('.resident-list button').first().click();
+    const unselected = modal.locator('.resident-list button').last();
+    await expect(unselected).toHaveCSS('border-left-width', '1px');
+    const otherLeft = await unselected.evaluate(el => { const range = document.createRange(); range.selectNodeContents(el.firstChild); return range.getBoundingClientRect().left; });
+    expect(otherLeft).toBe(left);
+    await unselected.click();
     await expect(selected).toHaveCSS('background-color', 'rgb(33, 38, 45)');
   } finally { if (running) await closeApp(running); }
 });

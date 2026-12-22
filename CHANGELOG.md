@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] 相談ルームの文字サイズを通常のペインに合わせて 13px に統一（[#765](https://github.com/vektor-inc/vk-terminals/issues/765)）
+
 ## 1.118.0
 
 - [ 機能追加 ] タスク編集で run-ci の設定と選択中の注意文の表示に対応（[#754](https://github.com/vektor-inc/vk-terminals/issues/754)）

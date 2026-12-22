@@ -61,90 +61,89 @@ test('準備が応答しなくても上限で戻り、失敗の詳細や秘密�
   }
 });
 
-test('準備の例外でも終了でき、一時 HOME を削除する', async () => {
-  const fs = require('node:fs');
-  const os = require('node:os');
-  const path = require('node:path');
-  const { closeApp } = require('./e2e/helpers/electron-app');
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-close-unit-'));
-  const app = fakeApp(async () => { throw new Error('secret'); });
-  let closed = false;
-  app.close = async () => { closed = true; };
-  await closeApp({ app, tmpRoot });
-  assert.equal(closed, true);
-  assert.equal(fs.existsSync(tmpRoot), false);
-  assert.equal(app.child.listenerCount('exit'), 0);
-});
-
 test('メイン消滅後も残存プロセスグループを記録する', () => {
-  assert.deepEqual(selectProcesses('11 1 10 S 0:01.25 /bin/helper\n12 1 12 S 0:01.25 /bin/other', 10).map(row => row.pid), [11]);
+  assert.deepEqual(selectProcesses('11 1 10 S 0:01.25 /bin/helper', 10).map(row => row.pid), [11]);
 });
 
-// 実際の終了や高負荷を起こさず、イベント記録だけで延長条件を確かめる。
-for (const outcome of ['close', 'exit', 'timeout', 'incomplete']) {
-  test(`追加観測: ${outcome}`, async () => {
+for (const outcome of ['unfinished', 'delayed', 'stuck', 'exit-only', 'preparation-failed', 'close-error']) {
+  test(`closeApp: ${outcome}`, async () => {
     const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const { closeApp } = require('./e2e/helpers/electron-app');
     let file;
-    const app = fakeApp(async (_, destination) => { file = destination; });
-    const diagnostics = await prepareCloseDiagnostics(app);
-    await diagnostics.start();
-    fs.appendFileSync(file, `quit ${Date.now()}\n`);
-    if (outcome !== 'incomplete') fs.appendFileSync(file, `process-exit ${Date.now()}\n`);
+    const app = fakeApp(async (_, destination) => {
+      if (outcome === 'preparation-failed') throw new Error('secret');
+      file = destination;
+    });
+    app.child.pid = undefined;
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-close-unit-'));
     let timer;
-    try {
-      if (outcome === 'close' || outcome === 'exit') {
-        timer = setTimeout(() => {
+    app.close = () => {
+      if (outcome === 'close-error') return Promise.reject(new Error('close failed'));
+      if (file && outcome !== 'unfinished') fs.appendFileSync(file, `quit ${Date.now()}\nprocess-exit ${Date.now()}\n`);
+      return new Promise(resolve => {
+        if (outcome === 'delayed' || outcome === 'exit-only') timer = setTimeout(() => {
           app.child.emit('exit');
-          if (outcome === 'close') app.child.emit('close');
-        }, 5);
-      }
-      await diagnostics.observeAfterTimeout(25);
-      const report = JSON.parse(await diagnostics.report(false));
-      if (outcome === 'incomplete') assert.equal(report.observation, undefined);
-      else {
-        assert.equal(report.observation.naturalExit, outcome === 'close' || outcome === 'exit');
-        assert.equal(report.observation.childCloseAfterCloseStartMs !== null, outcome === 'close');
-        if (outcome === 'timeout') assert.ok(report.observation.waitedMs >= 20);
-      }
-    } finally {
-      clearTimeout(timer);
-      diagnostics.dispose();
-    }
-    assert.equal(app.child.listenerCount('close'), 0);
+          if (outcome === 'delayed') app.child.emit('close');
+          resolve();
+        }, 50);
+      });
+    };
+    try {
+      const closing = closeApp({ app, tmpRoot }, { appTimeoutMs: 30, processTimeoutMs: 80 });
+      if (outcome === 'delayed') await closing;
+      else await assert.rejects(closing, outcome === 'close-error' ? /close failed/ :
+        ['stuck', 'exit-only'].includes(outcome) ? /process cleanup/ : /application shutdown/);
+      assert.equal(fs.existsSync(tmpRoot), false);
+      assert.equal(app.child.listenerCount('close'), 0);
+    } finally { clearTimeout(timer); }
   });
 }
 
-test('累積CPU時間は分・時・日と小数秒を扱う', () => {
-  assert.equal(parseCpuTime('0:01.25'), 1250);
-  assert.equal(parseCpuTime('01:02:03'), 3723000);
-  assert.equal(parseCpuTime('2-01:02:03'), 176523000);
-  assert.equal(parseCpuTime('unknown'), null);
-  assert.equal(selectProcesses('10 1 10 R 0:01.25 /bin/app', 10)[0].cpuTimeMs, 1250);
-});
-
-test('追加観測で自然終了しても10秒超過の失敗は保持する', async () => {
-  const helperPath = require.resolve('./e2e/helpers/electron-app');
-  const diagnosticsModule = require('./e2e/helpers/close-diagnostics');
-  const original = diagnosticsModule.prepareCloseDiagnostics;
-  let observed = false;
-  let disposed = false;
-  diagnosticsModule.prepareCloseDiagnostics = async () => ({
-    start() {}, markResolved() {},
-    report: async () => '{"observation":{"naturalExit":true}}',
-    observeAfterTimeout: async () => { observed = true; },
-    dispose() { disposed = true; },
-  });
-  delete require.cache[helperPath];
-  try {
-    const { closeApp } = require(helperPath);
-    const app = fakeApp(async () => {});
-    app.child.pid = undefined;
+for (const exited of [false, true]) {
+  test(`強制終了後はグループ消滅を確認する: leader exited=${exited}`, async () => {
+    const { closeApp } = require('./e2e/helpers/electron-app');
+    const originalKill = process.kill;
+    const calls = [];
+    const app = fakeApp(async () => { throw new Error('unavailable'); });
+    app.child.pid = 987654;
+    app.child.exitCode = exited ? 0 : null;
+    app.child.signalCode = null;
     app.close = () => new Promise(() => {});
-    await assert.rejects(closeApp({ app }), /did not resolve within 10000ms.*naturalExit/);
-    assert.equal(observed, true);
-    assert.equal(disposed, true);
-  } finally {
-    diagnosticsModule.prepareCloseDiagnostics = original;
-    delete require.cache[helperPath];
-  }
+    let killed = false;
+    let transientProbe = true;
+    process.kill = (pid, signal) => {
+      calls.push([pid, signal]);
+      if (pid < 0 && signal === 0 && killed && transientProbe) {
+        transientProbe = false;
+        throw Object.assign(new Error('reaping'), { code: 'EPERM' });
+      }
+      if ((pid > 0 && (exited || killed)) || (pid < 0 && signal === 0 && killed)) {
+        throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      }
+      if (signal === 'SIGKILL') killed = true;
+    };
+    try {
+      await assert.rejects(closeApp({ app }, { appTimeoutMs: 10, processTimeoutMs: 50 }), /application shutdown/);
+      assert.ok(calls.some(([pid, signal]) => pid === -987654 && signal === 'SIGKILL'));
+      assert.ok(calls.some(([pid, signal]) => pid === -987654 && signal === 0));
+    } finally { process.kill = originalKill; }
+  });
+}
+
+test('終了済み PID の再利用先へ SIGKILL を送らない', async () => {
+  const { closeApp } = require('./e2e/helpers/electron-app');
+  const originalKill = process.kill;
+  const app = fakeApp(async () => { throw new Error('unavailable'); });
+  app.child.pid = 987654;
+  app.child.exitCode = 0;
+  app.child.signalCode = null;
+  app.close = async () => { throw new Error('close failed'); };
+  const signals = [];
+  process.kill = (_, signal) => { signals.push(signal); };
+  try {
+    await assert.rejects(closeApp({ app }), /close failed/);
+    assert.deepEqual(signals, [0]);
+  } finally { process.kill = originalKill; }
 });

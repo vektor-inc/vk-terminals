@@ -39,14 +39,12 @@ function processSnapshot(pid) {
 }
 
 // 固まったメインプロセスを待たずに終了操作へ進む。
-async function prepareCloseDiagnostics(app, preparationTimeoutMs = 500) {
+async function prepareCloseDiagnostics(app, preparationTimeoutMs = 10_000) {
+  const child = app.process();
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-close-'));
   const file = path.join(directory, 'events');
   fs.writeFileSync(file, '');
-  const child = app.process();
   let startedAt;
-  let baseline;
-  let observation;
   const events = {};
   const record = name => { events[name] = Date.now(); };
   const onExit = () => record('child-exit');
@@ -77,34 +75,18 @@ async function prepareCloseDiagnostics(app, preparationTimeoutMs = 500) {
   }
   return {
     async start() {
-      baseline = { capturedAt: Date.now(), ...await processSnapshot(child.pid) };
       startedAt = Date.now();
     },
     markResolved() { record('app.close-resolved'); },
-    // 10秒の判定後だけ延長し、終了済みならイベントを待ち損ねない。
-    async observeAfterTimeout(timeoutMs = 30_000) {
-      const report = JSON.parse(await this.report(false));
-      if (report.stages['quit'] === 'not observed' || report.stages['process-exit'] === 'not observed'
-          || events['child-close'] !== undefined) return;
-      const began = Date.now();
-      await new Promise(resolve => {
-        let timer;
-        const done = () => {
-          clearTimeout(timer);
-          child.removeListener('close', done);
-          resolve();
-        };
-        child.once('close', done);
-        timer = setTimeout(done, timeoutMs);
+    completedWithin(timeoutMs) {
+      if (preparation !== 'ready') return false;
+      const lines = fs.readFileSync(file, 'utf8');
+      return ['quit', 'process-exit'].every(name => {
+        const match = lines.match(new RegExp(`(?:^|\\n)${name} (\\d+)`));
+        return match && Number(match[1]) - startedAt <= timeoutMs;
       });
-      observation = {
-        waitedMs: Date.now() - began,
-        naturalExit: events['child-exit'] !== undefined,
-        childExitAfterCloseStartMs: events['child-exit'] === undefined ? null : events['child-exit'] - startedAt,
-        childCloseAfterCloseStartMs: events['child-close'] === undefined ? null : events['child-close'] - startedAt,
-        ...await processSnapshot(child.pid),
-      };
     },
+    processesClosed() { return events['child-exit'] !== undefined && events['child-close'] !== undefined; },
     async report(includeSystem) {
       for (const line of fs.readFileSync(file, 'utf8').trim().split('\n')) {
         const [name, time] = line.split(' ');
@@ -119,14 +101,7 @@ async function prepareCloseDiagnostics(app, preparationTimeoutMs = 500) {
         loadavg: os.loadavg(), freeMemoryBytes: os.freemem(),
         ...await processSnapshot(child.pid),
       } : undefined;
-      if (snapshot?.processes) {
-        for (const row of snapshot.processes) {
-          const previous = baseline?.processes?.find(item => item.pid === row.pid);
-          row.cpuDeltaMs = previous?.cpuTimeMs != null && row.cpuTimeMs != null
-            ? row.cpuTimeMs - previous.cpuTimeMs : null;
-        }
-      }
-      return JSON.stringify({ preparation, stages, baseline: includeSystem ? baseline : undefined, snapshot, observation });
+      return JSON.stringify({ preparation, stages, snapshot });
     },
     dispose() {
       child.removeListener('exit', onExit);

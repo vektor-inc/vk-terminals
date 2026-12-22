@@ -24,6 +24,7 @@
 // tests/bootBudget.test.js の縮小再現を参照（ここでは重複させない）。
 const { createBootBudget, runStage } = require('./boot-budget');
 const { prepareCloseDiagnostics } = require('./close-diagnostics');
+const closeDiagnostics = new WeakMap();
 
 const fs = require('fs');
 const net = require('net');
@@ -254,6 +255,8 @@ async function launchApp({ port, prefix, env = {}, unsetEnv = [], config = {}, l
       timeout: fnTimeoutMs,
       env: launchEnv,
     }));
+    try { closeDiagnostics.set(app, await prepareCloseDiagnostics(app)); }
+    catch (_) { process.stderr.write('[boot] closeApp: 記録を準備できなかった\n'); }
     const win = await runStage(budget, 'first-window', (fnTimeoutMs) => app.firstWindow({ timeout: fnTimeoutMs }));
     // tmpHome は HOME 隔離先そのもの。ペインの cwd や設定ファイルの場所を
     // expect で参照する spec があるため、tmpRoot と併せて返す。
@@ -314,98 +317,86 @@ async function launchAppAndWait(options) {
   return launched;
 }
 
-// app.close() 自体には明示のタイムアウトが無い。getFreePort() と同じ種類の欠陥
-// （issue #347 の負荷試験で実際に "Worker teardown timeout of 120000ms exceeded."
-// が複数回発生し、一時ディレクトリが取り残された）で、close() が返ってこないまま
-// 外側（120 秒）に打ち切られると、finally に到達できず fs.rmSync(tmpRoot) が
-// 走らない。ここにも明示の上限を設け、上限に達しても finally には必ず到達させる
-// （＝一時ディレクトリの削除を先に済ませてからエラーを投げる）。
+// 終了処理と OS のプロセス回収を別々の上限で判定する。
 const APP_CLOSE_TIMEOUT_MS = 10_000;
-// この閾値を超えたら（正常に完了した場合でも）標準エラー出力（stderr）へ 1 行書く。
-// getFreePort() の GET_FREE_PORT_LOG_THRESHOLD_MS と同じ考え方（issue #347）。
-const APP_CLOSE_LOG_THRESHOLD_MS = 3_000;
+const PROCESS_CLOSE_TIMEOUT_MS = 30_000;
 
-// アプリを閉じて一時 HOME を消す。afterAll から呼ぶ。
-// 閉じるのに失敗（またはタイムアウト）してもエラーは握り潰さずそのまま投げる
-// （プロセスが残ったことを隠さない）が、一時 HOME の削除は必ずそれより先に行う。
-// 削除を try の外に置いたり、タイムアウトのエラーをそのまま関数の外へ投げてしまうと、
-// 閉じ切れなかったときだけ os.tmpdir() にゴミが溜まり続ける。
-async function closeApp({ app, tmpRoot }) {
-  let startedAt = Date.now();
-  let timer;
-  let closeError = null;
+async function closeApp({ app, tmpRoot }, {
+  appTimeoutMs = APP_CLOSE_TIMEOUT_MS,
+  processTimeoutMs = PROCESS_CLOSE_TIMEOUT_MS,
+  killTimeoutMs = 5_000,
+} = {}) {
   let diagnostics;
-  let timedOut = false;
+  let closeError;
+  let resolved = false;
+  let rejected;
+  const pause = () => new Promise(resolve => setTimeout(resolve, 10));
   try {
-    if (app) {
-      try {
-        diagnostics = await prepareCloseDiagnostics(app);
-      } catch (_) {
-        process.stderr.write('[boot] closeApp: 記録を準備できなかった\n');
-        diagnostics = { start() {}, markResolved() {}, report: async () => '記録を準備できなかった', dispose() {} };
-      }
-      startedAt = Date.now();
-      await diagnostics.start();
-      await Promise.race([
-        app.close().then(() => diagnostics.markResolved()),
-        new Promise((_resolve, reject) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            reject(new Error(`closeApp: app.close() did not resolve within ${APP_CLOSE_TIMEOUT_MS}ms`));
-          }, APP_CLOSE_TIMEOUT_MS);
-        }),
-      ]);
+    if (!app) return;
+    try {
+      diagnostics = closeDiagnostics.get(app) || await prepareCloseDiagnostics(app);
+    } catch (_) { /* 記録が無ければ第一段階で失敗させる。 */ }
+    diagnostics?.start();
+    const began = Date.now();
+    Promise.resolve().then(() => app.close()).then(() => {
+      resolved = true;
+      diagnostics?.markResolved();
+    }, error => { rejected = error; });
+    // メインの記録が期限内に揃った場合だけ、回収待ちへ進む。
+    while (!diagnostics?.completedWithin(appTimeoutMs)) {
+      if (rejected) throw rejected;
+      if (Date.now() - began >= appTimeoutMs) throw new Error(`closeApp: application shutdown did not complete within ${appTimeoutMs}ms`);
+      await pause();
     }
-  } catch (e) {
-    // ここで投げ直さず保持する。一時ディレクトリの削除（下の finally）を必ず
-    // 先に済ませたいため。
-    closeError = e;
-  } finally {
-    clearTimeout(timer);
-    let breakdown = '';
+    const shutdownMs = Date.now() - began;
+    const cleanupBegan = Date.now();
+    while (!resolved || !diagnostics.processesClosed()) {
+      if (rejected) throw rejected;
+      if (Date.now() - cleanupBegan >= processTimeoutMs) throw new Error(`closeApp: process cleanup did not complete within ${processTimeoutMs}ms`);
+      await pause();
+    }
+    if (rejected) throw rejected;
+    if (Date.now() - began > appTimeoutMs) {
+      process.stderr.write(`[boot] closeApp: delayed process cleanup; shutdown=${shutdownMs}ms cleanup=${Date.now() - cleanupBegan}ms; ${await diagnostics.report(false)}\n`);
+    }
+  } catch (error) {
+    closeError = error;
     if (diagnostics) {
-      try {
-        breakdown = await diagnostics.report(timedOut);
-        if (timedOut) {
-          await diagnostics.observeAfterTimeout?.();
-          const observed = await diagnostics.report(false);
-          breakdown += `; afterTimeout=${observed}`;
-          closeError.message += `; ${breakdown}`;
+      try { closeError.message += `; ${await diagnostics.report(true)}`; }
+      catch (_) { closeError.message += '; 記録を収集できなかった'; }
+    }
+    // 生存中のリーダー、またはリーダー不在の専用グループだけを対象にする。
+    const child = app?.process();
+    if (Number.isInteger(child?.pid) && child.pid > 0) {
+      let leaderAbsent = false;
+      try { process.kill(child.pid, 0); } catch (e) { leaderAbsent = e.code === 'ESRCH'; }
+      if ((child.exitCode === null && child.signalCode === null) || leaderAbsent) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch (e) {
+          if (e.code !== 'ESRCH') closeError.message += `; kill failed: ${e.code}`;
         }
-      } catch (_) {
-        breakdown = '記録を収集できなかった';
-        if (timedOut) closeError.message += `; ${breakdown}`;
-      } finally {
-        try { diagnostics.dispose(); } catch (_) { /* HOME の削除を妨げない。 */ }
+        const deadline = Date.now() + killTimeoutMs;
+        let remains = true;
+        while (remains && Date.now() < deadline) {
+          try { process.kill(-child.pid, 0); await pause(); } catch (e) {
+            if (e.code === 'ESRCH') {
+              try { process.kill(child.pid, 0); await pause(); }
+              catch (leaderError) { if (leaderError.code === 'ESRCH') remains = false; }
+            }
+            // macOS の回収途中には一時的な EPERM が返る。
+            else if (e.code === 'EPERM') await pause();
+            else { closeError.message += `; probe failed: ${e.code}`; break; }
+          }
+        }
+        if (remains) closeError.message += '; process group still present after forced cleanup';
       }
     }
-    if (tmpRoot) fs.rmSync(tmpRoot, { recursive: true, force: true });
-    const elapsed = Date.now() - startedAt;
-    if (elapsed >= APP_CLOSE_LOG_THRESHOLD_MS) {
-      process.stderr.write(`[boot] closeApp の app.close() に ${elapsed}ms かかった; ${breakdown}\n`);
+  } finally {
+    try { diagnostics?.dispose(); } finally {
+      if (app) closeDiagnostics.delete(app);
+      if (tmpRoot) fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   }
-  if (closeError) {
-    // 上限で放棄した場合、プロセスの掃除は Playwright の exit ハンドラ
-    // （process.kill(-pid, 'SIGKILL')。ワーカー終了時にプロセスグループごと
-    // 落とすため、放棄したプロセスも最終的には必ず死ぬ）任せになり、
-    // そのワーカーが後続の spec を処理し終えるまで居座る。掴んでいる子プロセスの
-    // グループをここで落として、後続 spec への負荷を断つ（負値や undefined を
-    // -pid に渡すと意図しないグループを撃つため、正の整数であることを確認する）。
-    const child = app && typeof app.process === 'function' ? app.process() : null;
-    // 既に終了しているプロセスへ撃たない（Playwright 自身も killProcess() で
-    // !processClosed を条件にしている）。終了後も child.pid は保持されるため、
-    // pid の形だけを見ると死んだ PID に kill -pid を撃ってしまう（closeError は
-    // タイムアウト以外にも立つ。app.close() が Target closed 等の本物の失敗を
-    // 返す経路では子はほぼ確実に既に死んでおり、負荷時のクラッシュで日常的に
-    // 通る）。死んだ PID が OS に再利用されていた場合、無関係なプロセスグループを
-    // 撃つ事故を避けるため、未終了であることも確認する。
-    if (child && Number.isInteger(child.pid) && child.pid > 0
-        && child.exitCode === null && child.signalCode === null) {
-      try { process.kill(-child.pid, 'SIGKILL'); } catch (_e) { /* 既に死んでいる */ }
-    }
-    throw closeError;
-  }
+  if (closeError) throw closeError;
 }
 
 module.exports = {

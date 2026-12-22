@@ -347,6 +347,11 @@ test('設定・ヘルプの移動と保持、カード全面クリック、見�
       await expect(win.locator('.settings-modal')).toBeVisible();
       await win.locator('.settings-close').click();
     }
+    // 再読み込みで非表示に戻った比較用カードを、幅ごとの検証前に表示する。
+    await win.evaluate(() => {
+      document.getElementById('task-list').hidden = false;
+      VKSidebarReorder.refresh();
+    });
     for (const width of [240, 330]) {
       const restoreWidth = await setSidebarWidth(win.locator('#sidebar'), width);
       try {

@@ -62,7 +62,8 @@ process.stdin.on('data', data => {
   if (data.includes(3)) process.exit(0);
   const text = decoder.write(data).replace(/\\x1b\\[20[01]~/g, '');
   for (const ch of text) {
-    if (ch === '\\r') {
+    if (ch === '\\x15') typed = '';
+    else if (ch === '\\r') {
       const sent = typed; typed = '';
       fs.appendFileSync(path.join(home,'submitted.jsonl'), JSON.stringify({id, text: sent})+'\\n');
       const request = /<<<VK_HANDOFF_BEGIN ([0-9a-f-]+)>>>/.exec(sent);

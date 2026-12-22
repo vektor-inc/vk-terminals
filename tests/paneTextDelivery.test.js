@@ -15,13 +15,17 @@ function harness({ echoes = [screen('依頼', 'b')], change = null, afterEnter =
   let cleared = false;
   let renderGeneration = 1; // 画面の文書の世代（render: true のときだけ照合する）。応答には、要求した時点の世代を本体が付ける。
   let sleeps = 0;
+  let elapsed = 0;
+  let activePty;
   const pty = { write: data => { writes.push(data); if (data === '\x15' && clearWorks) cleared = true; } };
+  activePty = pty;
   const deliver = createPaneTextDelivery({
-    getPty: () => pty, getGeneration: () => generation, getWriteVersion: () => version, getRenderGeneration: render ? () => renderGeneration : undefined,
-    sleep: async () => { sleeps += 1; if (onSleep) onSleep(sleeps, { nextRender: () => { renderGeneration += 1; } }); },
+    getPty: () => activePty, getGeneration: () => generation, getWriteVersion: () => version, getRenderGeneration: render ? () => renderGeneration : undefined,
+    now: () => elapsed,
+    sleep: async ms => { elapsed += ms; sleeps += 1; if (onSleep) onSleep(sleeps, { nextRender: () => { renderGeneration += 1; } }); },
     requestScreen: async () => {
       const requested = renderGeneration;
-      if (change) change({ bump: () => { version += 1; }, nextGeneration: () => { generation += 1; }, nextRender: () => { renderGeneration += 1; } });
+      if (change) change({ bump: () => { version += 1; }, nextPane: () => { activePty = {}; }, nextGeneration: () => { generation += 1; }, nextRender: () => { renderGeneration += 1; } });
       const stamp = value => (render && value ? { ...value, renderGeneration: requested } : value);
       if (cleared) return stamp(screen('', 'c'));
       if (enters.length) return stamp(afterEnter ? afterEnter() : screen('', 'd'));
@@ -31,7 +35,7 @@ function harness({ echoes = [screen('依頼', 'b')], change = null, afterEnter =
     },
     guard: { isCurrent: (id, expected) => expected.agentGeneration === generation, capture: () => ({ screenIdentifier: 'a2' }), writeEnter: request => { if (enterRejected) return { ok: false, reason: 'screen-changed' }; enters.push(request); return { ok: true }; } },
   });
-  return { deliver, writes, enters };
+  return { deliver, writes, enters, elapsed: () => elapsed };
 }
 
 test('入力欄に貼り付けた本文が現れ、Enter のあと入力欄が空になったら、届いたとする', async () => {
@@ -265,4 +269,58 @@ test('Claude Code が折り畳まない文（3 行以下・800 文字以下）�
   const mixed = harness({ echoes: [claudeField([...rows.slice(0, -1), `${rows[rows.length - 1]}混ざった`])] });
   assert.notEqual(await mixed.deliver('1', text, screen('')), 'delivered');
   assert.equal(mixed.enters.length, 0);
+});
+
+// 取りやめ中の画面待ちは、消去の試行回数を消費しない。
+test('画面が900ms読めなくても、本文を照合して取り除く', async () => {
+  let go = true;
+  const h = harness({ echoes: [...Array(6).fill(null), screen('依頼', 'b')] });
+  assert.equal(await h.deliver('1', '依頼', screen(''), { shouldContinue: () => { const value = go; go = false; return value; } }), 'not-sent');
+  assert.deepEqual(h.writes, ['\x1b[200~依頼\x1b[201~', '\x15']);
+});
+
+const cancelDelivery = h => {
+  let go = true;
+  return h.deliver('1', '依頼', stamped(screen('')), { shouldContinue: () => { const value = go; go = false; return value; } });
+};
+
+test('画面が読めないままなら3秒で終わり、Ctrl+Uを書かない', async () => {
+  for (const value of [null, screen('依頼', 'old', { screenIdentifierGeneration: 0 })]) {
+    const h = harness({ echoes: [value] });
+    assert.equal(await cancelDelivery(h), 'unconfirmed');
+    assert.equal(h.elapsed(), 3150, '最初の反映待ち150msと取りやめの上限3000ms');
+    assert.equal(h.writes.includes('\x15'), false);
+  }
+});
+
+test('待ったあと本文に利用者の文が混ざっていれば何も消さない', async () => {
+  const h = harness({ echoes: [...Array(6).fill(null), screen('依頼と利用者の文', 'b')] });
+  assert.equal(await cancelDelivery(h), 'unconfirmed');
+  assert.equal(h.writes.includes('\x15'), false);
+});
+
+test('画面待ちの途中にCLI・ペイン・文書が変わったら何も書かない', async () => {
+  for (const action of ['nextGeneration', 'nextPane', 'nextRender']) {
+    let reads = 0;
+    const h = harness({ render: true, echoes: [null], change: control => { if (++reads === 6) control[action](); } });
+    assert.equal(await cancelDelivery(h), 'unconfirmed');
+    assert.deepEqual(h.writes, ['\x1b[200~依頼\x1b[201~']);
+    assert.equal(h.enters.length, 0);
+  }
+});
+
+test('画面取得が返らなくても取りやめは約3秒で終わり、遅い応答でも書かない', async () => {
+  const writes = [];
+  const pty = { write: data => writes.push(data) };
+  let finish;
+  let go = true;
+  const deliver = createPaneTextDelivery({ getPty: () => pty, getGeneration: () => 1, getWriteVersion: () => 0,
+    requestScreen: () => new Promise(resolve => { finish = resolve; }), sleep: async () => {},
+    guard: { isCurrent: () => true, capture: () => ({ screenIdentifier: 'a2' }) } });
+  const started = Date.now();
+  assert.equal(await deliver('1', '依頼', screen(''), { shouldContinue: () => { const value = go; go = false; return value; } }), 'unconfirmed');
+  assert.ok(Date.now() - started >= 2900 && Date.now() - started < 4000);
+  finish(screen('依頼', 'b'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(writes, ['\x1b[200~依頼\x1b[201~']);
 });

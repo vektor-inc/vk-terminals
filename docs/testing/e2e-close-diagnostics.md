@@ -24,3 +24,5 @@
 `application shutdown did not complete within 10000ms` は第一段階の失敗。`process cleanup did not complete within 60000ms` は第二段階の失敗。後ろの JSON の stages で未観測のイベントを確認する。`app.close()` の例外も失敗として伝播する。
 
 成功しても全体が 10 秒を超えた場合は stderr に `delayed process cleanup; shutdown=...ms cleanup=...ms` と内訳を 1 行出す。通常の成功は出力しない。
+
+呼び出し時点で既に終了していたアプリは準備を再試行せず、第一段階の記録を求めない。stderr に終了済みであることと取得可能な exitCode・signalCode を1行出す。app.close() の解決とプロセス回収は最大60秒で確認し、拒否・時間切れは失敗とする。診断も子プロセスも取得できない閉じ済みアプリも同じ上限で解決を待つ。閉じ始めた後に記録なしで終了した場合は第一段階の失敗とする。一時ディレクトリ削除と PID 再利用時の強制終了回避は同様に行う。

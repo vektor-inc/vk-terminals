@@ -136,7 +136,7 @@ for (const exited of [false, true]) {
       if (signal === 'SIGKILL') killed = true;
     };
     try {
-      await assert.rejects(closeApp({ app }, { appTimeoutMs: 10, processTimeoutMs: 50 }), /application shutdown/);
+      await assert.rejects(closeApp({ app }, { appTimeoutMs: 10, processTimeoutMs: 50 }), exited ? /process cleanup/ : /application shutdown/);
       assert.ok(calls.some(([pid, signal]) => pid === -987654 && signal === 'SIGKILL'));
       assert.ok(calls.some(([pid, signal]) => pid === -987654 && signal === 0));
     } finally { process.kill = originalKill; }
@@ -234,4 +234,67 @@ test('同じ tmpRoot の再起動では記録先を分離し、親の削除で�
     for (const item of diagnostics) item.dispose();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// 起動済み診断の登録だけを差し替え、実際の診断と closeApp を組み合わせる。
+function closeAppWithDiagnostics(app, diagnostics) {
+  const fs = require('node:fs');
+  const filename = require.resolve('./e2e/helpers/electron-app');
+  const loaded = { exports: {} };
+  require('node:vm').runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    require: require('node:module').createRequire(filename), module: loaded,
+    __dirname: require('node:path').dirname(filename), process, setTimeout,
+    WeakMap: class extends WeakMap {
+      constructor() { super(); this.set(app, diagnostics); }
+    },
+  });
+  return loaded.exports.closeApp;
+}
+
+for (const state of ['exit', 'signal', 'undefined', 'throws']) {
+  for (const pending of [false, true]) {
+    test(`終了済みアプリ: ${state}, close pending=${pending}`, async () => {
+      const fs = require('node:fs');
+      const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'vkt-exited-'));
+      const app = fakeApp(async () => {});
+      app.child.pid = undefined;
+      let diagnostics;
+      if (['exit', 'signal'].includes(state)) {
+        diagnostics = await prepareCloseDiagnostics(app, 20, root);
+        app.child.exitCode = state === 'exit' ? 1 : null;
+        app.child.signalCode = state === 'signal' ? 'SIGTERM' : null;
+        app.child.emit('exit');
+        app.child.emit('close');
+        // 控えた子を使い、準備の再試行はしない。
+        app.process = () => { throw new Error('removed'); };
+      } else app.process = () => {
+        if (state === 'throws') throw new Error('removed');
+        return undefined;
+      };
+      app.evaluate = async () => { assert.fail('再準備しない'); };
+      app.close = () => pending ? new Promise(() => {}) : Promise.resolve();
+      const closeApp = closeAppWithDiagnostics(app, diagnostics);
+      try {
+        const closing = closeApp({ app, tmpRoot: root }, { appTimeoutMs: 40, processTimeoutMs: 30 });
+        if (pending) await assert.rejects(closing, /process cleanup/);
+        else await closing;
+        assert.equal(fs.existsSync(root), false);
+      } finally { diagnostics?.dispose(); fs.rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+}
+
+test('閉じ始めた後の記録なしの終了は成功にしない', async () => {
+  const app = fakeApp(async () => {});
+  app.child.pid = undefined;
+  app.child.exitCode = null;
+  app.child.signalCode = null;
+  app.close = async () => {
+    app.child.exitCode = 1;
+    app.child.emit('exit');
+    app.child.emit('close');
+  };
+  await assert.rejects(require('./e2e/helpers/electron-app').closeApp({ app }, {
+    appTimeoutMs: 20, processTimeoutMs: 30,
+  }), /application shutdown/);
 });

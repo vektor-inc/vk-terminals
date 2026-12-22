@@ -338,10 +338,19 @@ async function closeApp({ app, tmpRoot }, {
   const pause = () => new Promise(resolve => setTimeout(resolve, 10));
   try {
     if (!app) return;
+    diagnostics = closeDiagnostics.get(app);
+    // 準備や close の前の状態だけで、既に終了していたかを決める。
+    let child = diagnostics?.child;
+    if (!child) {
+      try { child = app.process(); } catch (_) { /* 閉じ済みの登録は取得できない。 */ }
+    }
+    const alreadyExited = !child || child.exitCode != null || child.signalCode != null;
+    if (alreadyExited) {
+      process.stderr.write(`[boot] closeApp: application exited before close; exitCode=${child?.exitCode ?? 'unknown'} signalCode=${child?.signalCode ?? 'unknown'}\n`);
+    }
     try {
-      diagnostics = closeDiagnostics.get(app);
-      if (!diagnostics && retryPreparation) diagnostics = await prepareCloseDiagnostics(app, 10_000, tmpRoot);
-      else if (diagnostics && !diagnostics.ready && retryPreparation) await diagnostics.prepare(10_000);
+      if (!alreadyExited && !diagnostics && retryPreparation) diagnostics = await prepareCloseDiagnostics(app, 10_000, tmpRoot);
+      else if (!alreadyExited && diagnostics && !diagnostics.ready && retryPreparation) await diagnostics.prepare(10_000);
     } catch (_) { /* 記録が無ければ第一段階で失敗させる。 */ }
     diagnostics?.start();
     const began = Date.now();
@@ -349,21 +358,23 @@ async function closeApp({ app, tmpRoot }, {
       resolved = true;
       diagnostics?.markResolved();
     }, error => { rejected = error; });
-    // メインの記録が期限内に揃った場合だけ、回収待ちへ進む。
-    while (!diagnostics?.completedWithin(appTimeoutMs)) {
+    // 終了済み以外は、メインの記録が期限内に揃ってから回収待ちへ進む。
+    while (!alreadyExited && !diagnostics?.completedWithin(appTimeoutMs)) {
       if (rejected) throw rejected;
       if (Date.now() - began >= appTimeoutMs) throw new Error(`closeApp: application shutdown did not complete within ${appTimeoutMs}ms`);
       await pause();
     }
     const shutdownMs = Date.now() - began;
     const cleanupBegan = Date.now();
-    while (!resolved || !diagnostics.processesClosed()) {
+    while (!resolved || (diagnostics ? !diagnostics.processesClosed() :
+      (child && child.exitCode == null && child.signalCode == null) ||
+      child?.stdio?.some(stream => stream && !stream.destroyed))) {
       if (rejected) throw rejected;
       if (Date.now() - cleanupBegan >= processTimeoutMs) throw new Error(`closeApp: process cleanup did not complete within ${processTimeoutMs}ms`);
       await pause();
     }
     if (rejected) throw rejected;
-    if (Date.now() - began > appTimeoutMs) {
+    if (diagnostics && Date.now() - began > appTimeoutMs) {
       process.stderr.write(`[boot] closeApp: delayed process cleanup; shutdown=${shutdownMs}ms cleanup=${Date.now() - cleanupBegan}ms; ${await diagnostics.report(false)}\n`);
     }
   } catch (error) {

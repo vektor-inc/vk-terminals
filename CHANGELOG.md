@@ -4,6 +4,8 @@
 
 - [ 不具合修正 ] Claude Code の入力欄の下に出る案内の違いで入力欄が空だと確認できず、常駐エージェントの「今すぐやり直す」を押しても赤い帯が消えない問題を修正（[#764](https://github.com/vektor-inc/vk-terminals/issues/764)）
 
+- [ 不具合修正 ] 引き継ぎの取りやめ時にペインのサイズが変わると、依頼文を消せず自動の引き継ぎが止まる問題を修正（[#769](https://github.com/vektor-inc/vk-terminals/issues/769)）
+
 ## 1.118.0
 
 - [ 機能追加 ] タスク編集で run-ci の設定と選択中の注意文の表示に対応（[#754](https://github.com/vektor-inc/vk-terminals/issues/754)）

@@ -15,13 +15,17 @@ function harness({ echoes = [screen('依頼', 'b')], change = null, afterEnter =
   let cleared = false;
   let renderGeneration = 1; // 画面の文書の世代（render: true のときだけ照合する）。応答には、要求した時点の世代を本体が付ける。
   let sleeps = 0;
+  let elapsed = 0;
+  let activePty;
   const pty = { write: data => { writes.push(data); if (data === '\x15' && clearWorks) cleared = true; } };
+  activePty = pty;
   const deliver = createPaneTextDelivery({
-    getPty: () => pty, getGeneration: () => generation, getWriteVersion: () => version, getRenderGeneration: render ? () => renderGeneration : undefined,
-    sleep: async () => { sleeps += 1; if (onSleep) onSleep(sleeps, { nextRender: () => { renderGeneration += 1; } }); },
+    getPty: () => activePty, getGeneration: () => generation, getWriteVersion: () => version, getRenderGeneration: render ? () => renderGeneration : undefined,
+    now: () => elapsed,
+    sleep: async ms => { elapsed += ms; sleeps += 1; if (onSleep) onSleep(sleeps, { nextRender: () => { renderGeneration += 1; } }); },
     requestScreen: async () => {
       const requested = renderGeneration;
-      if (change) change({ bump: () => { version += 1; }, nextGeneration: () => { generation += 1; }, nextRender: () => { renderGeneration += 1; } });
+      if (change) change({ bump: () => { version += 1; }, nextPane: () => { activePty = {}; }, nextGeneration: () => { generation += 1; }, nextRender: () => { renderGeneration += 1; } });
       const stamp = value => (render && value ? { ...value, renderGeneration: requested } : value);
       if (cleared) return stamp(screen('', 'c'));
       if (enters.length) return stamp(afterEnter ? afterEnter() : screen('', 'd'));
@@ -31,7 +35,7 @@ function harness({ echoes = [screen('依頼', 'b')], change = null, afterEnter =
     },
     guard: { isCurrent: (id, expected) => expected.agentGeneration === generation, capture: () => ({ screenIdentifier: 'a2' }), writeEnter: request => { if (enterRejected) return { ok: false, reason: 'screen-changed' }; enters.push(request); return { ok: true }; } },
   });
-  return { deliver, writes, enters };
+  return { deliver, writes, enters, elapsed: () => elapsed };
 }
 
 test('入力欄に貼り付けた本文が現れ、Enter のあと入力欄が空になったら、届いたとする', async () => {
@@ -275,4 +279,178 @@ test('#764 候補からの配達はヒントが消えても候補を本文へ混
   assert.equal(h.writes.length, 1);
   assert.ok(h.writes[0].includes('TEST_MESSAGE'));
   assert.ok(!h.writes[0].includes('手順1から始めて'));
+});
+
+// 取りやめ中の画面待ちは、消去の試行回数を消費しない。
+test('画面が900ms読めなくても、本文を照合して取り除く', async () => {
+  let go = true;
+  const h = harness({ echoes: [...Array(6).fill(null), screen('依頼', 'b')] });
+  assert.equal(await h.deliver('1', '依頼', screen(''), { shouldContinue: () => { const value = go; go = false; return value; } }), 'not-sent');
+  assert.deepEqual(h.writes, ['\x1b[200~依頼\x1b[201~', '\x15']);
+});
+
+const cancelDelivery = h => {
+  let go = true;
+  return h.deliver('1', '依頼', stamped(screen('')), { shouldContinue: () => { const value = go; go = false; return value; } });
+};
+
+test('画面が読めないままなら3秒で終わり、Ctrl+Uを書かない', async () => {
+  for (const value of [null, screen('依頼', 'old', { screenIdentifierGeneration: 0 })]) {
+    const h = harness({ echoes: [value] });
+    assert.equal(await cancelDelivery(h), 'unconfirmed');
+    assert.equal(h.elapsed(), 3150, '最初の反映待ち150msと取りやめの上限3000ms');
+    assert.equal(h.writes.includes('\x15'), false);
+  }
+});
+
+test('待ったあと本文に利用者の文が混ざっていれば何も消さない', async () => {
+  const h = harness({ echoes: [...Array(6).fill(null), screen('依頼と利用者の文', 'b')] });
+  assert.equal(await cancelDelivery(h), 'unconfirmed');
+  assert.equal(h.writes.includes('\x15'), false);
+});
+
+test('画面待ちの途中にCLI・ペイン・文書が変わったら何も書かない', async () => {
+  for (const action of ['nextGeneration', 'nextPane', 'nextRender']) {
+    let reads = 0;
+    const h = harness({ render: true, echoes: [null], change: control => { if (++reads === 6) control[action](); } });
+    assert.equal(await cancelDelivery(h), 'unconfirmed');
+    assert.deepEqual(h.writes, ['\x1b[200~依頼\x1b[201~']);
+    assert.equal(h.enters.length, 0);
+  }
+});
+
+test('画面取得が返らなくても取りやめは約3秒で終わり、遅い応答でも書かない', async () => {
+  const writes = [];
+  const pty = { write: data => writes.push(data) };
+  let finish;
+  let go = true;
+  const deliver = createPaneTextDelivery({ getPty: () => pty, getGeneration: () => 1, getWriteVersion: () => 0,
+    requestScreen: () => new Promise(resolve => { finish = resolve; }), sleep: async () => {},
+    guard: { isCurrent: () => true, capture: () => ({ screenIdentifier: 'a2' }) } });
+  const started = Date.now();
+  assert.equal(await deliver('1', '依頼', screen(''), { shouldContinue: () => { const value = go; go = false; return value; } }), 'unconfirmed');
+  assert.ok(Date.now() - started >= 2900 && Date.now() - started < 4000);
+  finish(screen('依頼', 'b'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(writes, ['\x1b[200~依頼\x1b[201~']);
+});
+
+// 幅の変更だけで、同じ入力欄の照合を打ち切らない。
+const resizedScreen = (text, id, footer = '? for shortcuts') => screen(text, id, {
+  lines: [{ text: '────' }, { text: `❯ ${text}` }, { text: '─'.repeat(60) }, { text: footer }],
+});
+
+test('取りやめの待機中に罫線の長さだけが変わっても依頼文を消す', async () => {
+  const h = harness({ echoes: [...Array(6).fill(null), resizedScreen('依頼', 'b')] });
+  let checks = 0;
+  assert.equal(await h.deliver('1', '依頼', screen('', 'a', {
+    lines: [{ text: '─'.repeat(80) }, { text: '❯ ' }, { text: '─'.repeat(80) }, { text: '? for shortcuts' }],
+  }), { shouldContinue: () => ++checks === 1 }), 'not-sent');
+  assert.equal(h.writes.filter(data => data === '\x15').length, 1);
+  assert.equal(h.enters.length, 0);
+  assert.ok(h.elapsed() >= 900);
+});
+
+test('反映待ちに罫線の長さだけが変わっても本文を届ける', async () => {
+  const h = harness({ echoes: [null, resizedScreen('依頼', 'b')] });
+  assert.equal(await h.deliver('1', '依頼', screen('')), 'delivered');
+  assert.equal(h.enters.length, 1);
+  assert.equal(h.writes.includes('\x15'), false);
+});
+
+for (const abort of [false, true]) {
+  test(`確認画面が現れれば消去も送信もしない（取りやめ: ${abort}）`, async () => {
+    const h = harness({ echoes: [resizedScreen('依頼', 'b', 'Enter to confirm · Esc to cancel')] });
+    let checks = 0;
+    assert.equal(await h.deliver('1', '依頼', screen(''), {
+      shouldContinue: () => !abort || ++checks === 1,
+    }), 'unconfirmed');
+    assert.equal(h.writes.includes('\x15'), false);
+    assert.equal(h.enters.length, 0);
+  });
+}
+
+// #764 の決定で途中の空行は許す。罫線の種類が変わった場合は止める。
+for (const tail of [['━━━━', '? for shortcuts']]) {
+  test(`フッターの構成・罫線の種類が変われば届けない（${JSON.stringify(tail)}）`, async () => {
+    const h = harness({ echoes: [screen('依頼', 'b', {
+      lines: [{ text: '────' }, { text: '❯ 依頼' }, ...tail.map(text => ({ text }))],
+    })] });
+    assert.equal(await h.deliver('1', '依頼', screen('')), 'unconfirmed');
+    assert.equal(h.writes.includes('\x15'), false);
+    assert.equal(h.enters.length, 0);
+  });
+}
+
+// #764 の決定: 案内の文言・途中の空行・空白行・折り返しは入力欄の判定に使わない。
+const footerCases = [
+  ['幅増加', ['────', '? for shortcuts'], ['────────', '? for shortcuts'], true],
+  ['幅減少', ['────────', '? for shortcuts'], ['────', '? for shortcuts'], true],
+  ['高さ増加', ['────', '? for shortcuts'], ['────', '? for shortcuts', '', '', ''], true],
+  ['高さ減少', ['────', '? for shortcuts', '', ''], ['────', '? for shortcuts'], true],
+  ['空白タブの末尾行', ['────', '? for shortcuts'], ['────', '? for shortcuts', ' ', '\t', ' \t'], true],
+  ['幅高さ増加', ['────', '? for shortcuts'], ['────────', '? for shortcuts', '', ' '], true],
+  ['幅高さ減少', ['────────', '? for shortcuts', '', ' '], ['────', '? for shortcuts'], true],
+  ['文言変更', ['────', '? for shortcuts'], ['────', 'ctrl+c to cancel'], true],
+  ['途中の空行', ['────', '? for shortcuts'], ['────', '', '? for shortcuts'], true],
+  ['途中の空白行', ['────', '? for shortcuts'], ['────', ' \t', '? for shortcuts'], true],
+  ['権限モード変更', ['────', '⏵⏵ bypass permissions on'], ['────', '⏸ plan mode on'], false],
+  ['確認画面', ['────', '? for shortcuts'], ['────', 'Enter to confirm · Esc to cancel'], false],
+  ['選択画面', ['────', '? for shortcuts'], ['────', '❯ 1. Continue', 'Enter to select'], false],
+  ['お知らせ出現', ['────', '? for shortcuts'], ['────', '• Update available'], true],
+  ['tmux案内消失', ['────', 'tmux focus-events on'], ['────', '? for shortcuts'], true],
+  ['お知らせと罫線追加', ['────', '? for shortcuts'], ['────', '────', '• Update available'], false],
+  ['お知らせとモード変更', ['────', '⏵⏵ bypass permissions on'], ['────', '⏸ plan mode on', '• Update available'], false],
+  ['罫線種類', ['────', '? for shortcuts'], ['━━━━', '? for shortcuts'], false],
+  ['罫線追加', ['────', '? for shortcuts'], ['────', '────', '? for shortcuts'], false],
+  ['罫線削除', ['────', '? for shortcuts'], ['? for shortcuts'], false],
+  ['文言折り返し', ['────', '? for shortcuts'], ['────', '? for', 'shortcuts'], true],
+];
+const footerScreen = (text, id, tail) => screen(text, id, {
+  lines: [{ text: '────' }, { text: `❯ ${text}` }, ...tail.map(text => ({ text }))],
+});
+for (const [name, before, after, accepted] of footerCases) {
+  for (const abort of [false, true]) test(`照合表: ${name}（取りやめ: ${abort}）`, async () => {
+    const h = harness({ echoes: [footerScreen('依頼', 'b', after)] });
+    let checks = 0;
+    assert.equal(await h.deliver('1', '依頼', footerScreen('', 'a', before), {
+      shouldContinue: () => !abort || ++checks === 1,
+    }), accepted ? (abort ? 'not-sent' : 'delivered') : 'unconfirmed');
+    assert.equal(h.writes.filter(data => data === '\x15').length, accepted && abort ? 1 : 0);
+    assert.equal(h.enters.length, accepted && !abort ? 1 : 0);
+  });
+}
+
+for (const abort of [false, true]) {
+  for (const mixed of [false, true]) test(`上下移動・本文折り返し（混入: ${mixed}、取りやめ: ${abort}）`, async () => {
+    const moved = screen('依頼', 'b', { cursorY: 2, cursorX: 3,
+      lines: ['────', '❯ 依', mixed ? '頼と利用者の文' : '頼', '────', '? for shortcuts', ''].map(text => ({ text })),
+    });
+    const h = harness({ echoes: [moved] });
+    let checks = 0;
+    assert.equal(await h.deliver('1', '依頼', screen(''), { shouldContinue: () => !abort || ++checks === 1 }),
+      mixed ? 'unconfirmed' : abort ? 'not-sent' : 'delivered');
+    assert.equal(h.writes.filter(data => data === '\x15').length, !mixed && abort ? 1 : 0);
+    assert.equal(h.enters.length, !mixed && !abort ? 1 : 0);
+  });
+}
+
+for (const abort of [false, true]) test(`上の罫線が消えれば消去も送信もしない（取りやめ: ${abort}）`, async () => {
+  const missing = screen('依頼', 'b');
+  missing.lines[0].text = '';
+  const h = harness({ echoes: [missing] });
+  let checks = 0;
+  assert.equal(await h.deliver('1', '依頼', screen(''), { shouldContinue: () => !abort || ++checks === 1 }), 'unconfirmed');
+  assert.equal(h.writes.includes('\x15'), false);
+  assert.equal(h.enters.length, 0);
+});
+
+// 安藤案を独立した基準として、照合表の全フッターを比較する。
+test('照合表の正規化が安藤案と一致する', () => {
+  const { normalizeInputFooter } = require('../utils/paneSend');
+  const reference = footer => footer.split('\n').map(line => /^\s*[─━╌-]{4,}\s*$/.test(line)
+    ? line.replace(/([─━╌-])\1+/g, '$1') : line).join('\n').replace(/(?:\n[ \t]*)+$/, '');
+  for (const [name, before, after] of footerCases) {
+    for (const lines of [before, after]) assert.equal(normalizeInputFooter(lines.join('\n')), reference(lines.join('\n')), name);
+  }
 });

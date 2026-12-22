@@ -5,6 +5,8 @@ const http = require('node:http');
 const { matchesWaiting, findStructuralWaitingMatch } = require('../renderer/waitingState');
 const { readPaneMessageFile } = require('./codexTaskOps');
 
+const INPUT_SEPARATOR = /^\s*[─━╌-]{4,}\s*$/;
+
 const ID = /^[1-9][0-9]{0,8}$/;
 const FORBIDDEN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u206f\ufeff]/;
 const REASONS = Object.freeze({
@@ -63,7 +65,7 @@ function inputField(state) {
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const prompt = lines[i].match(new RegExp(`^${marker}[ \u00a0]?`));
     if (!prompt) continue;
-    const footer = lines.findIndex((line, at) => at > i && /^\s*[─━╌-]{4,}\s*$/.test(line));
+    const footer = lines.findIndex((line, at) => at > i && INPUT_SEPARATOR.test(line));
     let bodyEnd = footer;
     if (state.engine === 'claude') {
       // 文言が入れ替わる下部ヒントではなく、罫線とカーソルで入力域を確定する。
@@ -98,8 +100,9 @@ function inputField(state) {
       }
     }
     if (!text && (state.cursorY > i || state.cursorX > prompt[0].length)) text = ' ';
-    const footerSignature = state.engine === 'codex' ? '' : lines.slice(footer).map((line, at) => {
-      if (at === 0) return '────────';
+    const footerSignature = state.engine === 'codex' ? '' : lines.slice(footer).map(line => {
+      // 長さはそろえ、罫線の種類と本数は照合に残す。
+      if (INPUT_SEPARATOR.test(line)) return line.trim().replace(/([─━╌-])\1+/g, '$1');
       // 権限モードだけを比較し、入力に伴って増減する操作ヒントは除く。
       const mode = line.match(/^\s*[⏵▶▸⏸]+\s*(bypass|accept|auto|manual|plan)\b/i);
       if (mode) return '<mode:' + mode[1].toLowerCase() + '>';
@@ -109,6 +112,12 @@ function inputField(state) {
     return { text, prefix: lines.slice(0, i).join('\n'), footer: footerSignature };
   }
   return null;
+}
+
+// 寸法変更による罫線の長さと末尾の空行だけを除く。途中の空行・文言・罫線の種類は照合に残す。
+function normalizeInputFooter(footer) {
+  return footer.split('\n').map(line => INPUT_SEPARATOR.test(line)
+    ? line.replace(/([─━╌-])\1+/g, '$1') : line).join('\n').replace(/(?:\n[ \t]*)+$/, '');
 }
 
 const normalizeInput = text => text.replace(/\s/gu, '');
@@ -138,7 +147,8 @@ function pasteEcho({ state, echoed, field, originalField, text, endMarker }) {
   const noticeOnly = (field.footer.includes('<notice>') || originalField.footer.includes('<notice>'))
     && (!field.footer.match(/<mode:[a-z]+>/)?.[0] || !originalField.footer.match(/<mode:[a-z]+>/)?.[0]
       || field.footer.match(/<mode:[a-z]+>/)[0] === originalField.footer.match(/<mode:[a-z]+>/)[0]);
-  const footerChanged = echoed.engine !== state.engine || (!noticeOnly && field.footer !== originalField.footer
+  const separators = footer => footer.split('\n').filter(line => /^[─━╌-]+$/.test(line)).join('\n');
+  const footerChanged = echoed.engine !== state.engine || separators(field.footer) !== separators(originalField.footer) || (!noticeOnly && field.footer !== originalField.footer
     && !(claudeFolded && field.footer.split('\n').slice(1).filter(line => line.trim()).join('\n').trim() === 'paste again to expand'));
   return { footerChanged, matched: claudeFolded || codexFolded || clipped || normalizeInput(field.text) === normalizeInput(text) };
 }
@@ -389,4 +399,4 @@ function createPaneSendBroker(send) {
   };
 }
 
-module.exports = { validateMessage, normalizeDeliveryText, pasteEcho, inputField, paneActivity, targetReason, envelope, residentEnvelope, RESIDENT_REASONS, createPaneSender, createPaneSendBroker, REASONS };
+module.exports = { normalizeInputFooter, validateMessage, normalizeDeliveryText, pasteEcho, inputField, paneActivity, targetReason, envelope, residentEnvelope, RESIDENT_REASONS, createPaneSender, createPaneSendBroker, REASONS };

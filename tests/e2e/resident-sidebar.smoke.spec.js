@@ -3332,35 +3332,60 @@ withApp('E05', () => launch([]), async ({ win }) => {
   // @title 常駐カードの見守り行と操作ボタンの余白
   // @check ボタンは名前の行に固定し、見守り解除で元の高さへ戻す。
   await playwright.step('見守り行があってもボタンは名前の行に残り、hiddenでは余白が残らない', async () => {
-    await mountFakeSidebar(win, {
-      state: { id: 'f1', status: 'running', termId: 't9', watchingPanes: [] },
-      pane: { displayStatus: 'idle' }, agents: [{ id: 'f1', name: 'Watcher', role: '実装担当' }],
-    });
-    const target = win.locator('#fake-sidebar-root .resident-card');
-    const measure = () => target.evaluate(el => {
-      const role = el.querySelector('.resident-card-sub');
-      const row = el.querySelector('.pane-watch-card').getBoundingClientRect();
-      const button = el.querySelector('.resident-card-toggle').getBoundingClientRect();
-      const style = getComputedStyle(role);
-      const leading = (parseFloat(style.lineHeight) - parseFloat(style.fontSize)) / 2;
-      return { height: el.getBoundingClientRect().height, buttonTop: button.top,
-        above: row.top - role.getBoundingClientRect().bottom,
-        visibleAbove: row.top - role.getBoundingClientRect().bottom + leading,
-        below: button.top - row.bottom };
-    });
-    const before = await measure();
-    // サイドバーの状態通知から、行の表示・非表示を描画させる。
-    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', watchingPanes: ['1'] }));
-    await expect(target.locator('.pane-watch-card')).toBeVisible();
-    const watched = await measure();
-    console.log('watch card spacing (px)', watched);
-    expect(watched.buttonTop).toBe(before.buttonTop);
-    expect(watched.below).toBeLessThan(0);
-    await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', watchingPanes: [] }));
-    await expect(target.locator('.pane-watch-card')).toBeHidden();
-    const after = await measure();
-    expect(after.height).toBe(before.height);
-    expect(after.buttonTop).toBe(before.buttonTop);
+    // 所属はすべて同じ常駐エージェント。名前・補足・見守り札を同じ箱で検証する。
+    for (const kind of ['watch-only', 'role', 'error']) {
+      const state = { id: 'f1', status: kind === 'error' ? 'error' : 'running',
+        error: kind === 'error' ? '接続を確認してください' : '', termId: 't9', liveConfirmed: true, watchingPanes: [] };
+      await mountFakeSidebar(win, {
+        state,
+        pane: { displayStatus: 'idle' }, agents: [{ id: 'f1', name: 'Watcher', role: kind === 'role' ? '実装担当' : '' }],
+      });
+      await win.evaluate(state => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(state); }, state);
+      const target = win.locator('#fake-sidebar-root .resident-card');
+      const measure = () => target.evaluate(el => {
+        const row = el.querySelector('.pane-watch-card').getBoundingClientRect();
+        const button = el.querySelector('.resident-card-toggle').getBoundingClientRect();
+        // Canvas の実際の字面と Range のフォント領域から、行箱の余分を除く。
+        const ink = node => {
+          const style = getComputedStyle(node);
+          const context = document.createElement('canvas').getContext('2d');
+          context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+          const metrics = context.measureText(node.textContent);
+          const range = document.createRange(); range.selectNodeContents(node);
+          const rect = range.getBoundingClientRect();
+          const baseline = rect.top + (rect.height - metrics.fontBoundingBoxAscent - metrics.fontBoundingBoxDescent) / 2 + metrics.fontBoundingBoxAscent;
+          return { top: baseline - metrics.actualBoundingBoxAscent, bottom: baseline + metrics.actualBoundingBoxDescent };
+        };
+        const name = ink(el.querySelector('.resident-card-name'));
+        const sub = el.querySelector('.resident-card-sub');
+        const gaps = sub.hidden ? [row.top - name.bottom] : [ink(sub).top - name.bottom, row.top - ink(sub).bottom];
+        return { height: el.getBoundingClientRect().height, buttonTop: button.top,
+          maxGap: Math.max(...gaps), gaps,
+          bottom: el.getBoundingClientRect().bottom - parseFloat(getComputedStyle(el).borderBottomWidth) - row.bottom,
+          below: button.top - row.bottom };
+      });
+      for (const shown of [false, true]) {
+        await target.evaluate((el, shown) => el.classList.toggle('is-shown', shown), shown);
+        const before = await measure();
+        await win.evaluate(state => window.__fake.mount.applyChanged({ ...state, watchingPanes: ['1'] }), state);
+        await expect(target.locator('.pane-watch-card')).toBeVisible();
+        const watched = await measure();
+        // 旧指定も同じ描画環境で測り、修正前後の比較値を残す。
+        await target.locator('.pane-watch-card').evaluate(el => { el.style.margin = '4px 0 0'; });
+        const old = await measure();
+        await target.locator('.pane-watch-card').evaluate(el => el.style.removeProperty('margin'));
+        console.log('watch card spacing (px)', { kind, shown, old, watched });
+        expect(watched.bottom).toBeGreaterThanOrEqual(watched.maxGap);
+        expect(watched.buttonTop).toBe(before.buttonTop);
+        expect(watched.below).toBeLessThan(0);
+        await win.evaluate(state => window.__fake.mount.applyChanged(state), state);
+        await expect(target.locator('.pane-watch-card')).toBeHidden();
+        const after = await measure();
+        expect(after.height).toBe(before.height);
+        expect(after.buttonTop).toBe(before.buttonTop);
+      }
+      await resetSidebarFixture(win);
+    }
   });
   await resetSidebarFixture(win);
 

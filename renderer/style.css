@@ -2191,7 +2191,7 @@ button.sidebar-section-header:hover {
 .btn.resident-agents-settings[hidden] { display: none; }
 .resident-agents-settings svg { width: 16px; height: 16px; }
 .resident-agents-settings { min-width: 24px; min-height: 24px; }
-.resident-card .pane-watch-card { grid-column: 1 / -1; margin: 4px 0 0; max-width: 100%; }
+.resident-card .pane-watch-card { grid-column: 1 / -1; margin: 2px 0 6px; max-width: 100%; }
 .resident-card .pane-watch-card { position: relative; z-index: 1; user-select: text; }
 .resident-card-sub {
   grid-column: 1 / -1;

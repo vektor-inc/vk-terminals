@@ -13,6 +13,7 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     const open = async () => { await win.locator('#settings-btn').click(); await win.locator('.resident-open').click(); };
     await open();
     const modal = win.locator('.resident-modal');
+    await expect(modal.locator('.resident-presets-add')).toHaveCount(0);
     // PC の一覧列と最小幅の両方で、ボタン名「追加」が同じ行に収まる。
     for (const width of [1280, 600]) {
       await win.setViewportSize({ width, height: 900 });

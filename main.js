@@ -509,7 +509,11 @@ ipcMain.handle('resident-agents:read', event => {
   const state = residentAgents.read();
   // 読めなくなったことを記録し、読めない状態から読めるようになったときだけ、同じ state で調停と掃除を行う（普通の読み取りでは何もしない）。
   if (recordResidentDefinitionsRead(state)) reconcileResidents({ state, recovered: true });
-  return state;
+  return { ...state, presets: residentPresetApi.describePresets(residentPresets) };
+});
+ipcMain.handle('resident-agents:register-presets', (event, id) => {
+  assertResidentDefinitionSender(event);
+  return residentPresetApi.registerPresets({ presets: residentPresets, id, store: residentAgents, reconcile: () => reconcileResidents(), notify: notifyResidentDefinitionsChanged });
 });
 ipcMain.handle('resident-agents:save', (event, value) => {
   assertResidentDefinitionSender(event);
@@ -544,6 +548,17 @@ const { USER_CONFIG_MAX_BYTES, normalizeLiveConfig, changedLiveKeys, normalizeRe
 const { createRestartApplication } = require('./utils/restartApplication');
 // 組み込み用の入口（embedded.js）から起動されたときだけ値が入る。electron . では null。
 const EMBEDDED_OPTIONS = getEmbeddedOptions();
+// 起動時の定義だけを保持し、設定のライブ反映では差し替えない。
+const residentPresetApi = require('./utils/residentAgentPresets');
+const residentPresets = (() => {
+  try {
+    const file = settingsDescriptorPath();
+    if (!file) return null;
+    const descriptor = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return isValidSettingsDescriptor(descriptor) ? residentPresetApi.validateResidentAgentPresets(descriptor.residentAgentPresets) : null;
+  } catch { return null; }
+})();
+
 const SETUP_SHELL = EMBEDDED_OPTIONS?.setupShell || null;
 const PANE_HOLDER = SETUP_SHELL ? null : resolvePaneHolder({ argv: process.argv, embedded: EMBEDDED_OPTIONS, warn: message => console.warn(`[vk-terminals] ${message}`) });
 const HOLDER_TMUX = EMBEDDED_OPTIONS?.tmuxPath || 'tmux';

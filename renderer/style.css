@@ -5210,6 +5210,12 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-modal header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .resident-modal h2 { margin: 0; font-size: 20px; }
 .resident-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 32px; overflow: auto; }
+/* 一括追加がある場合だけ、二つの追加操作を縦に揃える。
+   ========================================================================== */
+.resident-add-actions { display: grid; gap: 8px; }
+.resident-add-actions button { width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.resident-presets-confirm .confirm-modal { box-sizing: border-box; overflow-wrap: anywhere; }
+.resident-presets-confirm .confirm-message { white-space: pre-wrap; }
 .resident-list { display: grid; gap: 8px; margin-top: 16px; }
 /* 案内と確認本文の語句が途中で分断されるのを防ぐ。 */
 .resident-empty, .resident-confirm .confirm-message { word-break: auto-phrase; }

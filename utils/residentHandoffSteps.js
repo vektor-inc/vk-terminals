@@ -12,7 +12,7 @@
 // 保存の順は、全ての遷移で「次の記録を組み立てる → 保存に成功する → 実行中の値と画面を変える」（commit）。保存に失敗した遷移は進まず、保留を続けて次の周期でやり直す。
 const { randomUUID } = require('node:crypto');
 const policy = require('./residentHandoffPolicy');
-const { targetReason, normalizeDeliveryText } = require('./paneSend');
+const { targetReason, inputField, normalizeDeliveryText } = require('./paneSend');
 
 // 「いま届けてよいか」で返す、だめな理由。見回り（#733）・相談ルーム（#734）が、待ち行列を持たずに届ける・見送るを決めるための値。
 const DELIVERY_REASONS = Object.freeze({
@@ -953,8 +953,18 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
           try { currentScreen = isScreenCurrent(record.termId, snapshot) === true; } catch (_) { currentScreen = false; }
           if (!currentScreen) return { ok: false, reason: 'unconfirmed' };
           if (snapshot.composing === true) return { ok: false, reason: 'input-not-empty' };
-          const reason = targetReason(snapshot, now());
-          if (reason !== null) return { ok: false, reason: reason === 'target-input-not-empty' ? 'input-not-empty' : 'unconfirmed' };
+          let reason = targetReason(snapshot, now());
+          // 本文だけの問いかけは、この手動解除に限り入力枠の空を優先する。
+          const field = inputField(snapshot);
+          if (reason === 'target-waiting' && snapshot.engine === 'claude'
+            && snapshot.structuralWaiting === false && snapshot.externalWaiting !== true
+            && field?.text === '') {
+            // 入力枠の判定は済んでいる。時刻・処理中・貼り付けモードの検査は省かない。
+            if (!snapshot.backgroundWorkRunning && snapshot.status !== 'running' && snapshot.displayStatus !== 'running'
+              && snapshot.bracketedPaste === true && Number.isFinite(snapshot.lastOutputTime)
+              && now() - snapshot.lastOutputTime >= 1000 && ['idle', 'waiting'].includes(snapshot.status)) reason = null;
+          }
+          if (reason !== null) return { ok: false, reason: ({ 'target-busy': 'busy', 'target-waiting': 'waiting', 'target-input-not-empty': 'input-not-empty' })[reason] || 'unconfirmed' };
         }
         clearPending = true; // 別の世代の CLI なら、入力欄は新しくなっている。
       }

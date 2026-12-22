@@ -423,7 +423,7 @@ test('「今すぐやり直す」が始められないときは、帯に理由�
     await retry.click();
     const note = win.locator('.resident-handoff-retry-note');
     await expect(note).toBeVisible();
-    await expect(note).toContainText('今は始められません。少し待ってから、もう一度「今すぐやり直す」を押してください。');
+    await expect(note).toContainText('状態を保存できなかったため、やり直しを始められませんでした。');
     await expect(retry).toBeVisible();
     // しばらく待っても（周期の更新が届いても）、理由の文は残る。同じ帯のまま通知が届く場合は、単体テスト（residentHandoffView.test.js）で確かめる。
     await win.waitForTimeout(1500);

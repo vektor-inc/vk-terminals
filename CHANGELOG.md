@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] 常駐エージェントの入力欄判定と「今すぐやり直す」の確認結果表示を修正 ([#764](https://github.com/vektor-inc/vk-terminals/issues/764))
+
 ## 1.118.0
 
 - [ 機能追加 ] タスク編集で run-ci の設定と選択中の注意文の表示に対応（[#754](https://github.com/vektor-inc/vk-terminals/issues/754)）

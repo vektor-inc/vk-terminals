@@ -5328,3 +5328,7 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 @container pane-header (max-width: 420px) {
   .pane-header:has(.pane-watch-badge:where(:not([hidden]))) .pane-id-badge { display: none; }
 }
+
+/* 理由の更新で端末の幅や操作名の折り返しを揺らさない。 */
+.resident-handoff-retry-note { margin-top: 8px; white-space: pre-line; }
+.resident-handoff-actions .resident-handoff-button:first-child { min-width: 10em; }

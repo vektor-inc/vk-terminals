@@ -1422,7 +1422,7 @@ test('A4 認可の改訂番号: 停止・再開・定義の編集・所有者の
 });
 
 function idleForRuntime() {
-  return { engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 0, lines: [{ text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }] };
+  return { engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 1, lines: [{ text: '────' }, { text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }] };
 }
 
 test('A4 定義の編集で CLI の再起動が保留されている間は許可せず、再起動が済めば許可に戻る。理由は再起動待ちが分かる文言', async () => {

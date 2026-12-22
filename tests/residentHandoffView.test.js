@@ -122,7 +122,7 @@ function makeBand(overrides = {}) {
   const calls = { add: [], now: [], removed: [] };
   const store = View.createDraftStore();
   const draft = () => store.text;
-  const band = View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry() {}, onDismiss() {},
+  const band = View.createBand(fakeDocument(), { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {},
     onAdd: async text => { calls.add.push(text); return { ok: true }; }, onSendNow: async text => { calls.now.push(text); return { ok: true }; },
     onRemove: id => calls.removed.push(id), ...overrides });
   return { band, calls, draft, store };
@@ -165,7 +165,7 @@ test('段階 2/2 に入った・出たときの知らせ（フォーカスの移
   const log = [];
   const doc = fakeDocument();
   const store = View.createDraftStore();
-  const band = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => log.push('leave') });
+  const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => log.push('leave') });
   const hooks = { onEnterSwitching: () => log.push('enter') };
   band.update(running(), hooks);
   band.update(switching(), hooks);
@@ -283,7 +283,7 @@ function sharedBands() {
   const store = typeof View.createDraftStore === 'function' ? View.createDraftStore() : null;
   const calls = { add: [] };
   const gate = {};
-  const handlers = { agentId: 'one', getDraft: () => legacy, setDraft: text => { legacy = text; }, ...(store ? { draft: store } : {}), onRetry() {}, onDismiss() {},
+  const handlers = { agentId: 'one', retryMinimumMs: 0, getDraft: () => legacy, setDraft: text => { legacy = text; }, ...(store ? { draft: store } : {}), onRetry() {}, onDismiss() {},
     onAdd: text => { calls.add.push(text); return new Promise(resolve => { gate.release = () => resolve({ ok: true }); }); }, onSendNow: async () => ({ ok: true }), onRemove() {} };
   const document = fakeDocument();
   return { make: () => View.createBand(document, handlers), shared: () => (store ? store.text : legacy), calls, gate };
@@ -346,7 +346,7 @@ test('U14: 「今すぐやり直す」を断られた理由が上の 2 つ以外
   for (let i = 0; i < 5; i += 1) {
     await band.retry.click();
     assert.equal(band.retryNote.hidden, false, `${i} 回目`);
-    assert.match(band.retryNote.textContent, generic);
+    assert.match(band.retryNote.textContent, i === 0 ? /状態を保存できなかった/ : generic);
   }
   await band.retry.click();
   assert.match(band.retryNote.textContent, generic, 'ok が true 以外の形でも理由を示す');
@@ -358,7 +358,7 @@ test('U14: 「今すぐやり直す」を断られた理由が上の 2 つ以外
   assert.match(thrown.band.retryNote.textContent, generic, '呼び出しが例外でも示す');
 });
 
-test('U14（続き）: 理由の文は、同じ帯のまま状態の通知が届いても消えず、帯の種類が変わったとき・やり直しを押したとき・帯を閉じたときに消える（「引き継げませんでした」の帯でも）', async () => {
+test('U14（続き）: 理由の文は、同じ帯のまま状態の通知が届いても消えず、帯の種類が変わったとき・やり直しに成功したとき・帯を閉じたときに消える（「引き継げませんでした」の帯でも）', async () => {
   const results = [{ ok: false, reason: 'save-failed' }, { ok: true }, { ok: false, reason: 'unconfirmed' }];
   const { band } = makeBand({ onRetry: async () => results.shift() });
   const failed = () => running({ handoffNotice: 'failed' });
@@ -419,7 +419,7 @@ test('上限を超えて預かれなかった入力（本体の拒否の連番�
 
 test('本体の拒否の連番: 画面の読み直し（新しい共有の入れ物）で、古い連番を新しい拒否と取り違えない。連番が戻ったら基準を取り直す', () => {
   const doc = fakeDocument();
-  const fresh = () => { const store = View.createDraftStore(); return { store, band: View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} }) }; };
+  const fresh = () => { const store = View.createDraftStore(); return { store, band: View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} }) }; };
   const first = fresh();
   first.band.update(switching({ heldInputRejections: 7 })); // 読み直したあとの最初の状態は、古い拒否
   assert.equal(first.store.tooLong, false);
@@ -432,10 +432,10 @@ test('本体の拒否の連番: 画面の読み直し（新しい共有の入れ
   assert.equal(first.store.tooLong, true);
 });
 
-test('A22: 「今すぐやり直す」の理由と実行中は、共有の入れ物に持ち、帯が作り直されても同じ通知なら復元され、種類が変わる・押す・閉じると消える', async () => {
+test('A22: 「今すぐやり直す」の理由と実行中は、共有の入れ物に持ち、帯が作り直されても同じ通知なら復元され、種類が変わる・成功する・閉じると消える', async () => {
   const store = View.createDraftStore();
   const results = [{ ok: false, reason: 'save-failed' }, { ok: true }];
-  const make = () => View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry: async () => results.shift(), onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const make = () => View.createBand(fakeDocument(), { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry: async () => results.shift(), onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   const first = make();
   first.update(running({ handoffNotice: 'failed' }));
   await first.retry.click();
@@ -457,7 +457,7 @@ test('A22: 実行中の印も共有する（作り直した帯でも二重に押
   let release;
   const gate = new Promise(resolve => { release = resolve; });
   let calls = 0;
-  const make = () => View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry: async () => { calls += 1; await gate; return { ok: true }; }, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const make = () => View.createBand(fakeDocument(), { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry: async () => { calls += 1; await gate; return { ok: true }; }, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   const first = make();
   first.update(running({ handoffNotice: 'failed' }));
   const pressing = first.retry.click();
@@ -625,7 +625,7 @@ test('A22（6 回目）: 描き直し（update）で共有の入れ物を書き�
   const store = View.createDraftStore();
   let finish;
   const late = new Promise(resolve => { finish = resolve; });
-  const old = View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry: () => late, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const old = View.createBand(fakeDocument(), { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry: () => late, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   old.update(running({ handoffNotice: 'failed' }));
   const pressing = old.retry.click();
   old.update(running({ handoffNotice: 'request-unconfirmed' })); // 通知の種類が変わった
@@ -675,7 +675,7 @@ test('A35・A36 と同じ根: 変換の終わり方 × 変換中に起きるこ�
     const store = View.createDraftStore();
     const other = View.createDraftStore();
     let returned = 0;
-    const make = () => View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { returned += 1; } });
+    const make = () => View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { returned += 1; } });
     let band = make();
     const first = band;
     band.update(switching());
@@ -784,7 +784,7 @@ test('10 回目の根: 開始の状態（送信の応答待ち・変換中・保
     const origNotify = store.notify;
     store.notify = () => { origNotify(); if (store.batchDepth === 0) trace.push(composeVisible()); };
     const removals = [];
-    const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove: id => removals.push({ id, settled: false }),
+    const handlers = { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove: id => removals.push({ id, settled: false }),
       onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })),
       onReturnFocus: () => { ctx.returns += 1; doc.activeElement = terminal; } };
     let band = View.createBand(doc, handlers);
@@ -974,7 +974,7 @@ test('10 回目の根: 開始の状態（送信の応答待ち・変換中・保
 test('A38: 完了後に変換の終わり・欄の破棄で預からなかった入力の知らせは、作り直した欄の初回の描画にも出る。2/2 から抜けた 1 回だけ下ろす', () => {
   const doc = fakeDocument();
   const store = View.createDraftStore();
-  const make = () => View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const make = () => View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   let band = make();
   band.update(switching());
   band.textarea.input('a'.repeat(3999));
@@ -1002,7 +1002,7 @@ test('A39: 送信の応答を待つ間に変換を始め、成功のあとに取
     const store = View.createDraftStore();
     const sent = [];
     let release;
-    const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onRemove() {}, onSendNow: text => { sent.push(text); return new Promise(resolve => { release = () => resolve({ ok: true }); }); } };
+    const handlers = { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onRemove() {}, onSendNow: text => { sent.push(text); return new Promise(resolve => { release = () => resolve({ ok: true }); }); } };
     const band = View.createBand(doc, handlers);
     band.update(running({ handoffNotice: 'done' }));
     doc.activeElement = band.textarea;
@@ -1027,7 +1027,7 @@ test('A40: 引き継ぎ後に書く欄が閉じたとき、欄（または中の
     const doc = fakeDocument();
     const store = View.createDraftStore();
     const log = [];
-    const band = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => log.push('return') });
+    const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => log.push('return') });
     band.update(running({ handoffNotice: 'done' }));
     band.textarea.input('文');
     return { doc, band, log, store };
@@ -1057,7 +1057,7 @@ test('知らせは、段階 2/2 でなければ利用者が次の入力をする
     const doc = fakeDocument();
     const store = View.createDraftStore();
     const sends = [];
-    const band = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {},
+    const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove() {},
       onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) });
     return { doc, store, sends, band };
   };
@@ -1136,7 +1136,7 @@ test('知らせは、段階 2/2 でなければ利用者が次の入力をする
   { // 欄が作り直されても知らせは残る（A38 の動きを保つ）
     const { doc, store, band } = afterDone();
     band.destroy();
-    const again = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }) });
+    const again = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }) });
     again.update(running({ handoffNotice: 'done' }));
     assert.equal(again.overflowNote.hidden, false);
   }
@@ -1148,7 +1148,7 @@ const queueState = (items, extra = {}) => switching({ pendingTexts: items.map(it
 test('A45: 送信待ち一覧の更新（1 件目が送信中になる・配達されて消える・追加される）で、残っている行のボタンは付け直されず、フォーカスが残る', () => {
   const doc = fakeDocument();
   const store = View.createDraftStore();
-  const band = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   band.update(queueState([{ id: 'a', text: '一つ目' }, { id: 'b', text: '二つ目' }]));
   const [firstLi, secondLi] = band.queue.children;
   const secondButton = secondLi.children[2];
@@ -1172,7 +1172,7 @@ test('A45: 送信待ち一覧の更新（1 件目が送信中になる・配達�
 
 test('A45: 並び順が変わるときも、フォーカスのある行を付け直さない', () => {
   const doc = fakeDocument();
-  const band = View.createBand(doc, { agentId: 'one', draft: View.createDraftStore(), onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: View.createDraftStore(), onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   band.update(queueState([{ id: 'a', text: 'A' }, { id: 'b', text: 'B' }, { id: 'c', text: 'C' }]));
   const buttonOf = id => band.queue.children.find(li => li.children[1].textContent === id).children[2];
   const focus = buttonOf('B');
@@ -1189,7 +1189,7 @@ test('A45: フォーカスのある行そのものが消えるときは、次の
   const make = () => {
     const doc = fakeDocument();
     const log = [];
-    const band = View.createBand(doc, { agentId: 'one', draft: View.createDraftStore(), onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { log.push('terminal'); doc.activeElement = { name: 'terminal' }; } });
+    const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: View.createDraftStore(), onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { log.push('terminal'); doc.activeElement = { name: 'terminal' }; } });
     return { doc, band, log };
   };
   const items = [{ id: 'a', text: 'A' }, { id: 'b', text: 'B' }, { id: 'c', text: 'C' }];
@@ -1221,7 +1221,7 @@ test('A46: 送信が断られた理由は共有の入れ物に置き、応答を
   const doc = fakeDocument();
   const store = View.createDraftStore();
   const sends = [];
-  const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) };
+  const handlers = { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) };
   const first = View.createBand(doc, handlers);
   first.update(running({ handoffNotice: 'done' }));
   first.textarea.input('送る文');
@@ -1246,7 +1246,7 @@ test('A46: 応答を待つ間に欄が作り直され、本文が変わってか
   const doc = fakeDocument();
   const store = View.createDraftStore();
   const sends = [];
-  const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) };
+  const handlers = { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) };
   const first = View.createBand(doc, handlers);
   first.update(running({ handoffNotice: 'done' }));
   first.textarea.input('最初の文');
@@ -1292,7 +1292,7 @@ test('A46: 「済んだら送る」が成功したあとの欄へのフォーカ
   const doc = fakeDocument();
   const store = View.createDraftStore();
   const sends = [];
-  const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: async () => ({ ok: true }) };
+  const handlers = { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: async () => ({ ok: true }) };
   const first = View.createBand(doc, handlers);
   first.update(switching());
   first.textarea.input('文');
@@ -1320,4 +1320,46 @@ test('引き継ぎ中でない通常の待機中でも、預かった入力が�
   assert.equal(band.textarea.value, store.text, '文字が見える');
   assert.equal(View.dockModel(state, true).switching, false);
   assert.equal(View.dockModel(state, true).compose, true);
+});
+
+test('#764 結果の時刻・連続回数・読み上げと確認中の保持', async () => {
+  const draft = View.createDraftStore();
+  let release;
+  let next = async () => ({ ok: false, reason: 'busy' });
+  const band = View.createBand(fakeDocument(), { agentId: 'one', draft, retryMinimumMs: 0, onRetry: () => next(), onDismiss() {} });
+  band.update(running({ handoffNotice: 'request-unconfirmed' }));
+  await band.retry.click();
+  assert.match(band.retryNote.textContent, /\d{2}:\d{2}:\d{2} の結果/);
+  assert.equal(draft.retryCount, 1);
+  const previous = band.retryNote.textContent;
+  assert.equal(band.retryNote.attrs.role, undefined);
+  assert.equal(band.retryStatus.attrs['aria-atomic'], 'true');
+  let rewrites = 0;
+  const replace = band.retryNote.replaceChildren.bind(band.retryNote);
+  band.retryNote.replaceChildren = (...args) => { rewrites += 1; replace(...args); };
+  band.update(running({ handoffNotice: 'request-unconfirmed' }));
+  assert.equal(rewrites, 0, '同じ内容の描画では DOM を書き換えない');
+  next = () => new Promise(resolve => { release = resolve; });
+  const pressed = band.retry.click();
+  assert.equal(band.retry.textContent, '確認中…');
+  assert.equal(band.retry.attrs['aria-disabled'], 'true');
+  assert.equal(band.retryNote.textContent, previous);
+  assert.equal(band.retryStatus.textContent, '');
+  release({ ok: false, reason: 'waiting' });
+  await pressed;
+  assert.equal(draft.retryCount, 2);
+  assert.match(band.retryNote.textContent, /（2回目）/);
+  assert.match(band.retryNote.textContent, /答える確認が見当たらない/);
+  assert.equal(band.retryStatus.textContent, band.retryNote.textContent);
+  assert.equal(band.retryStatus.attrs.role, 'status');
+  band.update(running({ handoffNotice: 'failed' }));
+  assert.equal(draft.retryCount, 0);
+});
+test('#764 確認中表示は既定で最低400ms保つ', async () => {
+  const band = View.createBand(fakeDocument(), { agentId: 'one', onRetry: async () => ({ ok: true }), onDismiss() {} });
+  band.update(running({ handoffNotice: 'failed' }));
+  const start = Date.now();
+  await band.retry.click();
+  assert.ok(Date.now() - start >= 390);
+  assert.equal(band.retry.textContent, '今すぐやり直す');
 });

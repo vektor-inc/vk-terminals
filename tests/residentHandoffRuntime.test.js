@@ -8,8 +8,8 @@ const { MAX_HANDOFF_FAILURES, VISIBLE_QUIET_MS, SUMMARY_TIMEOUT_MS, CONFIRM_TIME
 const ORIGINAL = '11111111-1111-4111-8111-111111111111';
 const NEW_CONVERSATION = '33333333-3333-4333-8333-333333333333';
 const agent = (engine = 'claude') => ({ id: 'one', engine, model: '', name: 'one', role: '実装', persona: '', knowledge: [] });
-const idle = (engine = 'claude', extra = {}) => ({ engine, status: 'idle', lastOutputTime: 0, lastInputTime: 0, visible: false, bracketedPaste: true, cursorX: 2, cursorY: 0,
-  lines: [{ text: `${engine === 'claude' ? '❯' : '›'} ` }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
+const idle = (engine = 'claude', extra = {}) => ({ engine, status: 'idle', lastOutputTime: 0, lastInputTime: 0, visible: false, bracketedPaste: true, cursorX: 2, cursorY: engine === 'claude' ? 1 : 0,
+  lines: [...(engine === 'claude' ? [{ text: '────' }] : []), { text: `${engine === 'claude' ? '❯' : '›'} ` }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
 const tick = runtime => runtime.tick();
 
 function fixture({ engine = 'claude', stored = null, overrides = {}, deps = {} } = {}) {
@@ -107,7 +107,7 @@ test('処理中・入力待ち・裏作業・書きかけ・変換中・入力�
   const blocked = [
     idle('claude', { status: 'running' }), idle('claude', { status: 'waiting' }), idle('claude', { backgroundWorkRunning: true }),
     idle('claude', { composing: true }), idle('claude', { bracketedPaste: false }), null,
-    { ...idle('claude'), cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] },
+    { ...idle('claude'), cursorX: 6, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] },
   ];
   for (const screen of blocked) {
     const f = await started();
@@ -241,7 +241,7 @@ test('段階 2/2 の間は入力の入口が止められ、預かった文は確
   f.state.seen = true;
   await tick(f.runtime);
   assert.equal(f.runtime.handoff.isHolding('1'), false);
-  f.state.screen = idle('claude', { cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
+  f.state.screen = idle('claude', { cursorX: 6, cursorY: 1, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
   f.state.time += 20_000;
   await tick(f.runtime);
   assert.equal(f.calls.delivered.length, 0, '入力欄に書きかけがあれば送らない');
@@ -611,7 +611,7 @@ test('canDeliver: 定義 ID で「いま届けてよいか」を返し、だめ�
   const cases = [
     [idle('claude', { status: 'running' }), 'busy'], [idle('claude', { backgroundWorkRunning: true }), 'busy'],
     [idle('claude', { status: 'waiting' }), 'waiting'], [idle('claude', { composing: true }), 'input-not-empty'],
-    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
+    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
     [null, 'unknown'], [idle('claude', { bracketedPaste: false }), 'unknown'],
   ];
   for (const [screen, reason] of cases) {
@@ -1215,7 +1215,7 @@ test('A5・U12: 「今すぐやり直す」は、同じ世代の入力欄が空�
   f.state.requestSent = 'unconfirmed';
   await tick(f.runtime);
   assert.equal(f.view().handoffNotice, 'request-unconfirmed');
-  const withText = idle('claude', { cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
+  const withText = idle('claude', { cursorX: 6, cursorY: 1, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
   f.state.screen = withText;
   const filled = await f.runtime.handoff.retryNow('one');
   assert.equal(filled?.ok, false, '入力欄に文字が残っている');
@@ -1655,7 +1655,7 @@ test('deliverRoom: 処理中・裏作業・入力待ち・書きかけ・変換�
   const cases = [
     [idle('claude', { status: 'running' }), 'busy'], [idle('claude', { backgroundWorkRunning: true }), 'busy'],
     [idle('claude', { status: 'waiting' }), 'waiting'], [idle('claude', { composing: true }), 'input-not-empty'],
-    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
+    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
     [null, 'unknown'], [idle('claude', { bracketedPaste: false }), 'unknown'],
   ];
   for (const [screen, reason] of cases) {
@@ -1865,4 +1865,19 @@ test('見守り: 複数画面のまとめ文は内部指定の上限で、相談
   assert.deepEqual(await f.runtime.deliverRoom('one', text), { status: 'not-sent', reason: 'invalid' });
   assert.deepEqual(await f.runtime.deliverRoom('one', text, { maxChars: 2 * 1024 * 1024 }), { status: 'delivered' });
   assert.deepEqual(f.calls.delivered, [text]);
+});
+
+for (const [patch, expected] of [
+  [{ status: 'running' }, 'busy'],
+  [{ structuralWaiting: true, waiting: true }, 'waiting'],
+  [{ waiting: true }, 'waiting'],
+  [{ structuralWaiting: false, externalWaiting: true, waiting: true }, 'waiting'],
+  [{ structuralWaiting: false, waiting: true, status: 'waiting', displayStatus: 'waiting' }, null],
+]) test('#764 retryNow の確認待ちと本文由来の待機を区別する: ' + JSON.stringify(patch), async () => {
+  const f = await started();
+  f.state.requestSent = 'unconfirmed';
+  await tick(f.runtime);
+  f.state.screen = idle('claude', patch);
+  const result = await f.runtime.handoff.retryNow('one');
+  assert.deepEqual(result, expected ? { ok: false, reason: expected } : { ok: true });
 });

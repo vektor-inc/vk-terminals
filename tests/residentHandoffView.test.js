@@ -1378,12 +1378,10 @@ for (const reason of ['busy', 'waiting', 'unconfirmed', 'unsettled']) test('#764
 });
 
 
-test('本文の上限: 通常・下部の欄・両立できない高さ・非表示・高さ0', () => {
+test('本文の上限: 通常・下部の欄・両立できない高さ', () => {
   assert.equal(View.bodyHeightLimit(350, 30, 56), 124);
   assert.equal(View.bodyHeightLimit(350, 130, 56), 50);
   assert.equal(View.bodyHeightLimit(170, 100, 56), 50);
-  assert.equal(View.bodyHeightLimit(350, 30, 56, true), null);
-  assert.equal(View.bodyHeightLimit(0, 30, 56), null);
 });
 
 test('本文の領域属性: あふれた時だけ付け、フォーカスが離れてから外す', () => {
@@ -1445,7 +1443,7 @@ test('帯の描画で下部の欄と見出しを引き、Observerを破棄し、
   band.element.parentElement = pane;
   band.update(running({ handoffNotice: 'failed' }));
   assert.equal(maxHeight, '50px');
-  assert.deepEqual(observer.targets, [pane, band.dock]);
+  assert.deepEqual(observer.targets, [pane, band.dock, pane.children[2], pane.children[6]]);
   observer.callback();
   assert.equal(writes, 1);
   band.dock.offsetHeight = 0;
@@ -1456,4 +1454,166 @@ test('帯の描画で下部の欄と見出しを引き、Observerを破棄し、
   assert.equal(writes, 2, '隠れている帯は測らない');
   band.destroy();
   assert.equal(observer.targets.length, 0);
+});
+
+// 高さとスクロールのブラウザーの制約だけを再現し、実際の帯の描画を通す。
+function scrollBandFixture(draft = View.createDraftStore(), height = 350) {
+  const doc = fakeDocument();
+  let observer;
+  doc.defaultView = {
+    getComputedStyle: child => ({ position: child.position || 'static' }),
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; this.targets = new Set(); this.disconnects = 0; observer = this; }
+      observe(target) { this.targets.add(target); }
+      disconnect() { this.disconnects++; this.targets.clear(); }
+    },
+  };
+  const band = View.createBand(doc, { agentId: 'one', draft });
+  const body = band.element.children[0];
+  body.style = {}; body.offsetHeight = 100; body.clientHeight = 100; body.scrollHeight = 400;
+  let top = 0;
+  Object.defineProperty(body, 'scrollTop', { get: () => top, set: value => { top = Math.max(0, Math.min(value, body.scrollHeight - body.clientHeight)); } });
+  body.getBoundingClientRect = () => ({ top: 0 });
+  band.retryNote.getBoundingClientRect = () => ({ top: 125 - body.scrollTop });
+  band.element.offsetHeight = 156;
+  band.dock.offsetHeight = 0;
+  const room = { offsetHeight: 30 };
+  const pane = { clientHeight: height, children: [band.element, band.dock, room] };
+  for (const child of pane.children) child.classList = { contains: () => false };
+  band.element.parentElement = pane;
+  const state = running({ handoffNotice: 'request-unconfirmed' });
+  band.update(state);
+  const result = () => draft.setRetryNote('結果', 'unconfirmed', 'unconfirmed');
+  return { doc, draft, band, body, pane, room, observer, state, result };
+}
+
+test('描画: 見えている新結果は先頭へ、短い結果は末尾まで送る', () => {
+  const f = scrollBandFixture();
+  f.result();
+  assert.equal(f.body.scrollTop, 125);
+  f.body.scrollHeight = 170;
+  f.result();
+  assert.equal(f.body.scrollTop, 70);
+});
+
+test('描画: 高さ0で届いた新結果は最初の表示で先頭へ合わせる', () => {
+  const f = scrollBandFixture();
+  f.pane.clientHeight = 0;
+  f.result();
+  assert.equal(f.body.scrollTop, 0);
+  f.pane.clientHeight = 350;
+  f.observer.callback();
+  assert.equal(f.body.scrollTop, 125);
+});
+
+test('描画: 初回の帯も高さ0で結果が届けば最初の表示で結果へ合わせる', () => {
+  const f = scrollBandFixture(View.createDraftStore(), 0);
+  f.result();
+  f.pane.clientHeight = 350; f.band.sync();
+  assert.equal(f.body.scrollTop, 125);
+});
+
+test('描画: 同じ結果の再描画・サイズ変更・確認中は読む位置を保つ', () => {
+  const f = scrollBandFixture(); f.result();
+  f.body.scrollTop = 42; f.body.fire('scroll');
+  f.band.update(f.state);
+  f.pane.clientHeight = 360; f.observer.callback();
+  f.draft.setRetrying(true);
+  assert.equal(f.body.scrollTop, 42);
+});
+
+test('描画: 同じ帯と結果の部品を高さ0で作り直しても読む位置を復元する', () => {
+  const f = scrollBandFixture(); f.result();
+  f.body.scrollTop = 63; f.body.fire('scroll'); f.band.destroy();
+  const next = scrollBandFixture(f.draft, 0);
+  next.pane.clientHeight = 0;
+  next.band.update(next.state);
+  next.pane.clientHeight = 350; next.band.sync();
+  assert.equal(next.body.scrollTop, 63);
+});
+
+test('描画: 帯の種類や別の通知へ替わったら先頭へ戻す', () => {
+  const f = scrollBandFixture(); f.result();
+  f.band.update(running({ handoffNotice: 'failed' }));
+  assert.equal(f.body.scrollTop, 0);
+  f.body.scrollTop = 40; f.body.fire('scroll');
+  f.pane.clientHeight = 0;
+  f.band.update(running());
+  f.band.update(running({ handoffNotice: 'failed' }));
+  f.pane.clientHeight = 350; f.band.sync();
+  assert.equal(f.body.scrollTop, 0);
+});
+
+test('描画: 下部の欄がある経路でも上限・読む位置・領域属性を同期し、blurで属性を外す', () => {
+  const f = scrollBandFixture();
+  f.draft.setText('下書き');
+  f.result();
+  assert.equal(f.band.dock.hidden, false);
+  assert.equal(f.body.style.maxHeight, '124px');
+  assert.equal(f.body.scrollTop, 125);
+  assert.equal(f.body.attrs.role, 'region');
+  assert.equal(f.body.attrs.tabindex, '0');
+  assert.equal(f.body.attrs['aria-label'], '引き継ぎの案内の本文');
+  f.body.focus(); f.body.scrollHeight = 100; f.band.sync();
+  assert.equal(f.body.attrs.role, 'region');
+  f.doc.activeElement = null; f.body.fire('blur');
+  assert.deepEqual(f.body.attrs, {});
+});
+
+test('描画: 未配置・非表示・高さ0では測らず、親の交換と破棄で監視を解除する', () => {
+  const f = scrollBandFixture();
+  assert.ok(f.observer.targets.has(f.room));
+  const disconnects = f.observer.disconnects;
+  for (let i = 0; i < 3; i++) f.observer.callback();
+  assert.equal(f.observer.disconnects, disconnects, '同じ対象で監視を張り直して通知を繰り返さない');
+  f.room.offsetHeight = 60; f.observer.callback();
+  assert.equal(f.body.style.maxHeight, '94px');
+  f.band.element.parentElement = null; f.band.sync();
+  f.band.element.parentElement = f.pane;
+  f.pane.clientHeight = 0; f.band.sync();
+  assert.equal(f.body.style.maxHeight, '94px');
+  f.pane.clientHeight = 500; f.band.update(running());
+  assert.equal(f.body.style.maxHeight, '94px');
+  const nextPane = { ...f.pane, children: [f.band.element, f.band.dock] };
+  f.band.element.parentElement = nextPane; f.band.update(f.state);
+  assert.ok(!f.observer.targets.has(f.pane));
+  assert.ok(!f.observer.targets.has(f.room));
+  assert.ok(f.observer.targets.has(nextPane));
+  f.band.destroy();
+  assert.equal(f.observer.targets.size, 0);
+});
+
+test('renderは画面へ取り付けた帯を端末のfit予約より前に同期する', () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../renderer/app.js'), 'utf8');
+  const start = source.indexOf('function render()');
+  const end = source.indexOf('\n}\n', start) + 2;
+  const f = scrollBandFixture(View.createDraftStore(), 0);
+  f.result();
+  assert.equal(f.body.style.maxHeight, undefined, '取り付け前は測れない');
+  const events = [];
+  const root = {
+    classList: { toggle() {} },
+    replaceChildren() { events.push('mount'); f.pane.clientHeight = 350; },
+  };
+  f.band.element.isConnected = true;
+  const detached = { element: { isConnected: false }, sync: () => assert.fail('未配置は同期しない') };
+  const noop = () => {};
+  // アプリのrender全体を実行し、端末監視を始める前に帯の上限と結果が確定することを確かめる。
+  vm.runInNewContext(source.slice(start, end) + '; render();', {
+    schedulePaneLayoutSave: noop, hideTermLinkTooltip: noop,
+    document: { getElementById: () => root }, sidebarOpen: false, ensureSidebar: () => ({}),
+    paneFocusMode: null, renderGrid: () => ({}), tree: {}, setupPanel: null, internalBrowserSidebar: {},
+    ensureAddonWidgetView: noop, syncInternalBrowserLayout: noop, renderPaneStash: noop,
+    setSidebarWidth: noop, getSidebarWidth: noop, getAllLeafIds: () => [], terminals: {},
+    attachHiddenResidents: () => events.push('attach'),
+    residentHandoffBands: new Map([['a', f.band], ['b', detached]]), residentSidebar: null,
+    observePanes() {
+      events.push('observe');
+      assert.equal(f.body.style.maxHeight, '124px');
+      assert.equal(f.body.scrollTop, 125);
+    },
+  });
+  assert.deepEqual(events, ['mount', 'attach', 'observe']);
 });

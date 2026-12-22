@@ -13,9 +13,9 @@
   // 入力欄の罫線が画面の外へ押し出されないよう、端末の領域を残す。
   const TERMINAL_RESERVE_PX = 140;
 
-  /** 本文の上限。非表示・未配置なら計算せず、狭いときは本文50pxを優先する。 */
-  function bodyHeightLimit(paneHeight, others, chrome, hidden = false) {
-    return hidden || paneHeight <= 0 ? null : Math.max(50, paneHeight - others - TERMINAL_RESERVE_PX - chrome);
+  /** 表示中の本文の上限。狭いときは本文50pxを優先する。 */
+  function bodyHeightLimit(paneHeight, others, chrome) {
+    return Math.max(50, paneHeight - others - TERMINAL_RESERVE_PX - chrome);
   }
 
   /** あふれた本文だけをキーボードで読める領域にする。読んでいる間は属性を保つ。 */
@@ -30,10 +30,12 @@
   }
 
   /** 新しい結果か帯の変更のときだけ、読む位置を合わせる。 */
-  function syncBodyScroll(body, retryNote, kind, note, previous) {
-    if (kind !== previous.kind) body.scrollTop = 0;
+  function syncBodyScroll(body, retryNote, kind, note, previous, restore = false) {
+    if (kind !== previous.kind && !(previous.kind === null && note)) body.scrollTop = 0;
     // 短い結果は末尾までしか送れない。空白を足して本文の見た目を変えない。
     else if (note && note !== previous.note) body.scrollTop += retryNote.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    else if (restore) body.scrollTop = previous.scrollTop || 0;
+    previous.scrollTop = body.scrollTop;
     previous.kind = kind;
     previous.note = note;
   }
@@ -223,6 +225,8 @@
     const refs = new Set();
     const store = {
       text: '', revision: 0, sending: false,
+      // 読んだ結果と位置は、帯の部品を作り直しても残す。
+      bodyScroll: { kind: null, note: '', scrollTop: 0 },
       // 預からなかった入力の知らせを出すか。欄に入りきらない入力は、待たせずに、その 1 回の入力をまるごと預からず、知らせる。
       tooLong: false,
       // 預からなかった入力の知らせを出した回数。送信を押した時点より後に出た知らせか（応答を待つ間に新しく出たか）を見分ける。
@@ -340,6 +344,7 @@
        * 段階 2/2 でなくなったら（引き継ぎが終わった）、預からなかった入力の知らせも下ろす。状態の通知を受けた欄（update）だけが呼ぶ。
        */
       setNotice(kind, { switching = true } = {}) {
+        if (store.noticeKind !== kind) { store.bodyScroll.kind = null; store.bodyScroll.note = ''; store.bodyScroll.scrollTop = 0; }
         store.noticeKind = kind;
         if (store.retryNoteKind !== null && store.retryNoteKind !== kind) { store.retryNote = ''; store.retryNoteKind = null; store.retryCount = 0; store.retryAt = null; store.retryAnnouncement = ''; }
         const left = store.inSwitching && !switching;
@@ -518,35 +523,43 @@
       composeShown = visible;
       if (was && !visible && hadFocus && phase !== 'switching' && handlers.onReturnFocus) handlers.onReturnFocus();
     }
-    const previousBody = { kind: null, note: '' };
+    const previousBody = draft.bodyScroll;
+    let bodyInitialized = false;
+    body.addEventListener('scroll', () => {
+      if (bodyInitialized && !band.hidden && band.parentElement?.clientHeight) previousBody.scrollTop = body.scrollTop;
+    });
     const ResizeObserverClass = document.defaultView?.ResizeObserver;
-    let observedPane = null;
-    const resizeObserver = ResizeObserverClass ? new ResizeObserverClass(() => fitBandHeight()) : null;
+    let observedTargets = [];
+    const resizeObserver = ResizeObserverClass ? new ResizeObserverClass(() => sync()) : null;
     body.addEventListener('blur', () => syncBodyRegion(body, document));
     /** 帯以外の固定の高さを引き、本文だけに上限を入れる。 */
     function fitBandHeight() {
       const pane = band.parentElement;
-      if (!pane) return;
-      if (resizeObserver && observedPane !== pane) {
-        resizeObserver.disconnect();
-        resizeObserver.observe(pane);
-        resizeObserver.observe(dock);
-        observedPane = pane;
-      }
-      if (band.hidden || !pane.clientHeight) return;
-      const others = [...pane.children].reduce((sum, child) => {
+      if (!pane) return false;
+      const siblings = [...pane.children].filter(child => {
         const position = document.defaultView.getComputedStyle(child).position;
-        return child === band || child.classList.contains('term-container') || position === 'absolute' || position === 'fixed' ? sum : sum + child.offsetHeight;
-      }, 0);
+        return child !== band && !child.classList.contains('term-container') && position !== 'absolute' && position !== 'fixed';
+      });
+      // 高さを使う兄弟も監視する。対象が同じ間は監視を張り直さない。
+      const targets = [pane, ...siblings];
+      if (resizeObserver && (targets.length !== observedTargets.length || targets.some((target, i) => target !== observedTargets[i]))) {
+        resizeObserver.disconnect();
+        for (const target of targets) resizeObserver.observe(target);
+        observedTargets = targets;
+      }
+      if (band.hidden || !pane.clientHeight) return false;
+      const others = siblings.reduce((sum, child) => sum + child.offsetHeight, 0);
       const limit = bodyHeightLimit(pane.clientHeight, others, band.offsetHeight - body.offsetHeight);
       const value = `${limit}px`;
       // 同じ値を書き戻して ResizeObserver を呼び続けない。
       if (body.style.maxHeight !== value) body.style.maxHeight = value;
       syncBodyRegion(body, document);
+      return true;
     }
     function finishBandRender(model, note) {
-      fitBandHeight();
-      syncBodyScroll(body, retryNote, model?.kind || null, note, previousBody);
+      if (!fitBandHeight()) return; // 高さ0の結果は、見える最初の描画まで未読として残す。
+      syncBodyScroll(body, retryNote, model?.kind || null, note, previousBody, !bodyInitialized);
+      bodyInitialized = true;
     }
     function render() {
       const hadFocus = hasFocus(); // 隠す前の、欄とその中のボタンのフォーカス。
@@ -768,6 +781,7 @@
     /** 欄を破棄するとき（ペインの描き直しで作り直すとき）に呼ぶ。共有の入れ物からの通知を受けなくする。 */
     let destroyed = false;
     function destroy() {
+      if (bodyInitialized && !band.hidden && band.parentElement?.clientHeight) previousBody.scrollTop = body.scrollTop;
       destroyed = true;
       resizeObserver?.disconnect();
       draft.unsubscribe(sync);

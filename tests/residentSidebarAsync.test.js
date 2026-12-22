@@ -24,7 +24,7 @@ function fixture(t) {
   return { document, MutationObserver: window.MutationObserver, locator };
 }
 
-async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 'Fake', role: '' }] }) {
+async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 'Fake', role: '' }], supported = true }) {
   const calls = { announced: [], confirmations: [], resolve: {}, reject: {}, status: state, agents };
   const root = win.document.createElement('div');
   root.id = 'fake-sidebar-root';
@@ -43,7 +43,7 @@ async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 
           const gate = calls.readGates?.shift();
           return gate ? gate.then(produce) : produce();
         }
-        if (channel === 'resident-agents:availability') return Promise.resolve({ supported: true, reason: null });
+        if (channel === 'resident-agents:availability') return Promise.resolve({ supported, reason: supported ? null : 'no-claude' });
         if (channel === 'resident-agents:states') return calls.statesFail ? Promise.reject(new Error('states failed')) : Promise.resolve(calls.states || [calls.status]);
         (calls.invoked ||= []).push(channel);
         return new Promise((resolve, reject) => {
@@ -1095,3 +1095,13 @@ test('138 terminal:title は状態を再計算してから一度だけ通知す�
   expect(labels).toEqual(['入力待ち']);
   expect(win.fake.sentences()).toEqual(['Fakeが入力待ちになりました', 'MARK']);
 });
+
+// 役割は通常起動でも操作できない起動でもカードに出さない。
+for (const supported of [true, false]) {
+  test(`役割を非表示にする（起動・停止可能: ${supported}）`, async t => {
+    const win = fixture(t);
+    await mountFakeSidebar(win, { supported, agents: [{ id: 'f1', name: 'Fake', role: '担当役割' }], state: { id: 'f1', status: 'stopped' }, pane: {} });
+    expect(win.locator('.resident-card-sub').hidden()).toBe(true);
+    expect(win.locator('.resident-card').text()).not.toContain('担当役割');
+  });
+}

@@ -269,11 +269,12 @@ test('定義の無い常駐ペインを手放す処理を揃える: 「再読み
   const c = handOffWiring({ ptys: new Map(), directory: protectionDirectory(t), definitions: [] });
   const calls = [];
   Object.assign(c, { ipcMain: { handle: (name, callback) => handlers.set(name, callback) }, assertResidentDefinitionSender() {},
+    residentPresetApi: require('../utils/residentAgentPresets'), residentPresets: null,
     residentAgents: { read: () => { reads++; return state; } }, reconcileResidents: options => calls.push(options), notifyResidentDefinitionsChanged() {} });
   const start = source.indexOf("ipcMain.handle('resident-agents:read'");
   vm.runInNewContext(source.slice(start, source.indexOf("ipcMain.handle('resident-agents:save'", start)), c);
   const read = handlers.get('resident-agents:read');
-  read({}); read({}); // 普通の読み取り: 調停も掃除もしない
+  assert.equal(read({}).presets, null); read({}); // 普通の読み取り: 調停も掃除もしない
   assert.equal(calls.length, 0);
   state = { agents: [], error: '壊れている' }; // 起動のあとに初めて起きた読み取りエラー
   assert.equal(read({}).error, '壊れている');

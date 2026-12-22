@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] 相談ルームの文字サイズを通常のペインに合わせて 13px に統一（[#765](https://github.com/vektor-inc/vk-terminals/issues/765)）
+
 - [ 不具合修正 ] Claude Code の入力欄の下に出る案内の違いで入力欄が空だと確認できず、常駐エージェントの「今すぐやり直す」を押しても赤い帯が消えない問題を修正（[#764](https://github.com/vektor-inc/vk-terminals/issues/764)）
 
 ## 1.118.0

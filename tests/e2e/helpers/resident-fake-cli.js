@@ -21,7 +21,7 @@ const dir=path.join(process.env.HOME,'.claude/projects',process.cwd().replace(/[
 fs.appendFileSync(path.join(process.env.HOME,'launches.jsonl'),JSON.stringify({engine,args,id,pid:process.pid,cwd:process.cwd(),name:process.env.RESIDENT_NAME||''})+'\\n');
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 let typed = '';
-function draw(text='') { process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[H' + 'FAKE-RESIDENT id=' + id + ' cols=' + process.stdout.columns + '\\x1b[3;1H❯ ' + (text || '\\x1b[2mAsk anything\\x1b[22m') + '\\r\\n────────────────────\\r\\n? for shortcuts\\x1b[3;' + (3+text.length) + 'H'); }
+function draw(text='') { process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[H' + 'FAKE-RESIDENT id=' + id + ' cols=' + process.stdout.columns + (engine === 'claude' ? '\\x1b[2;1H────────────────────' : '') + '\\x1b[3;1H❯ ' + (text || '\\x1b[2mAsk anything\\x1b[22m') + '\\r\\n────────────────────\\r\\n? for shortcuts\\x1b[3;' + (3+text.length) + 'H'); }
 process.stdout.on('resize',()=>draw(typed));
 draw();
 process.stdin.on('data',data=>{

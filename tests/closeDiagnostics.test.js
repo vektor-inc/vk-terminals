@@ -158,3 +158,80 @@ test('終了済み PID の再利用先へ SIGKILL を送らない', async () => 
     assert.deepEqual(signals, [0]);
   } finally { process.kill = originalKill; }
 });
+
+// 終了後に Playwright の process 登録が消えても元の診断を失わない。
+test('closeApp: 終了後の process() の例外で close の失敗を上書きしない', async () => {
+  const { closeApp } = require('./e2e/helpers/electron-app');
+  const app = fakeApp(async () => {});
+  app.child.pid = undefined;
+  app.close = async () => {
+    app.process = () => { throw new TypeError('registration removed'); };
+    throw new Error('original close error');
+  };
+  await assert.rejects(closeApp({ app }), /original close error.*stages/);
+  await assert.rejects(closeApp({ app }), /original close error/);
+});
+
+test('準備タイムアウト後の遅延登録と再試行は重複せず、終了記録で判定する', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-retry-unit-'));
+  const previous = process.listeners('exit');
+  const main = new EventEmitter();
+  let late;
+  let destination;
+  let calls = 0;
+  const app = fakeApp((fn, file) => {
+    destination = file;
+    if (++calls === 1) return new Promise(resolve => { late = () => { fn({ app: main }, file); resolve(); }; });
+    return Promise.resolve(fn({ app: main }, file));
+  });
+  const diagnostics = await prepareCloseDiagnostics(app, 1, root);
+  try {
+    assert.equal(diagnostics.ready, false);
+    late();
+    await diagnostics.start();
+    main.emit('quit');
+    fs.appendFileSync(destination, `process-exit ${Date.now()}\n`);
+    assert.equal(diagnostics.completedWithin(1000), true);
+    // 再試行前に終了済みなら once は消えるため、新しい偽メインで登録重複も検査する。
+    await diagnostics.prepare(20);
+    assert.equal(main.listenerCount('before-quit'), 1);
+    assert.equal(main.listenerCount('quit'), 0);
+    assert.equal(diagnostics.ready, true);
+    assert.ok(destination.startsWith(root + path.sep));
+    assert.equal(fs.readFileSync(destination, 'utf8').match(/quit /g).length, 1);
+  } finally {
+    diagnostics.dispose();
+    assert.deepEqual(fs.readdirSync(root), []);
+    fs.rmSync(root, { recursive: true, force: true });
+    for (const listener of process.listeners('exit')) if (!previous.includes(listener)) process.removeListener('exit', listener);
+  }
+});
+
+// 同じ HOME で起動し直しても、前の終了記録を次のアプリへ流用しない。
+test('同じ tmpRoot の再起動では記録先を分離し、親の削除で全て回収する', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-restart-unit-'));
+  const files = [];
+  const diagnostics = [];
+  try {
+    for (let i = 0; i < 2; i++) {
+      const app = fakeApp(async (_, file) => { files.push(file); });
+      diagnostics.push(await prepareCloseDiagnostics(app, 20, root));
+      await diagnostics[i].start();
+    }
+    assert.notEqual(files[0], files[1]);
+    fs.appendFileSync(files[0], `quit ${Date.now()}\nprocess-exit ${Date.now()}\n`);
+    assert.equal(diagnostics[0].completedWithin(1000), true);
+    assert.equal(diagnostics[1].completedWithin(1000), false);
+    fs.rmSync(root, { recursive: true, force: true });
+    assert.ok(files.every(file => !fs.existsSync(file)));
+  } finally {
+    for (const item of diagnostics) item.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

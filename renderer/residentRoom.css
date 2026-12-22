@@ -9,7 +9,7 @@
 .resident-room-layout { display: flex; flex: 1; min-height: 0; }
 .resident-room-threads { width: 240px; flex-shrink: 0; overflow: auto; padding: 16px; border-right: 1px solid #21262d; box-sizing: border-box; }
 .resident-room-thread-list { margin-top: 24px; display: flex; flex-direction: column; gap: 12px; }
-.resident-room-thread { display: flex; flex-direction: column; gap: 4px; width: 100%; padding: 12px; border: 1px solid #6e7681; border-radius: 6px; background: #161b22; color: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.resident-room-thread { display: flex; flex-direction: column; gap: 4px; width: 100%; padding: 12px; border: 1px solid #6e7681; border-radius: 6px; background: #161b22; color: inherit; font-size: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
 .resident-room-thread[aria-current="true"] { border-color: #58a6ff; }
 .resident-room-thread strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .resident-room-detail { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }

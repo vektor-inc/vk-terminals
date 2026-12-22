@@ -165,7 +165,7 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     // ペインの作成に失敗して自動で再試行している応答。例外ではなく起動中として返る。
     await win.fake.calls.resolve['resident-agents:resume']([{ id: 'f1', status: 'starting', termId: null, reason: 'launch-failed' }]);
     await expect.poll(() => win.fake.mount.isOperating('f1')).toBe(false);
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-badge').text()).toBe('起動中');
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-status').text()).toBe('- 起動中 -');
     // 同じ読み上げ領域へ入る順序で、ここまでに読み上げが無かったことを確かめる。
     await win.fake.mount.announce('MARK-1');
     await expect.poll(() => win.fake.sentences().includes('MARK-1')).toBe(true);
@@ -347,7 +347,7 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     const text = '停止できませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
     await failStop(win);
     await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: text });
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-badge').text()).toBe('異常');
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-status').text()).toBe('- 異常 -');
     await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-sub').text()).toBe(text);
     await expect.poll(() => fakeToggle(win).text()).toBe('再開');
     for (let i = 0; i < 3; i++) await apply(win, { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: text }); // 周期のやり直しの失敗
@@ -369,13 +369,13 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     // 応答: CLI を終了せず、停止の印と理由を外して起動中へ戻す（ペインは残る・生存は未確認）。
     await win.fake.calls.resolve['resident-agents:resume']([{ id: 'f1', status: 'starting', stopped: false, termId: 't9', reason: '', liveConfirmed: false }]);
     await expect.poll(() => win.fake.mount.isOperating('f1')).toBe(false);
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-badge').text()).toBe('起動中');
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-status').text()).toBe('- 起動中 -');
     await win.fake.mount.announce('MARK-A');
     await expect.poll(() => win.fake.sentences().includes('MARK-A')).toBe(true);
     expect(win.fake.sentences().filter(sentence => sentence.includes('再開しました'))).toEqual([]);
     // 次の生存確認で CLI が生きていた（実行中・確認済み）。
     await apply(win, { status: 'running', stopped: false, termId: 't9', reason: '', liveConfirmed: true });
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-badge').text()).toBe('待機中');
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-status').text()).toBe('- 待機中 -');
     await expect.poll(() => win.fake.sentences().filter(sentence => sentence === 'Fakeを再開しました').length).toBe(1);
     await apply(win, { status: 'running', stopped: false, termId: 't9', reason: '', liveConfirmed: true });
     await win.fake.mount.announce('MARK-B');
@@ -436,12 +436,12 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     await mountFakeSidebar(win, { state: { id: 'f1', status: 'running', termId: 't9', liveConfirmed: false }, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
     win.fake.calls.paneReady = true;
     win.fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: false });
-    const badge = win.locator('#fake-sidebar-root .resident-card-badge');
-    await expect.poll(() => badge.text()).toBe('起動中');
+    const badge = win.locator('#fake-sidebar-root .resident-card-status');
+    await expect.poll(() => badge.text()).toBe('- 起動中 -');
     // ペインが処理中に見える状態でも、確認前は起動中。ただし停止の確認は実際の状態で出る。
     win.fake.pane.displayStatus = 'running';
     win.fake.mount.sync();
-    await expect.poll(() => badge.text()).toBe('起動中');
+    await expect.poll(() => badge.text()).toBe('- 起動中 -');
     await win.locator('#fake-sidebar-root .resident-card-toggle').click();
     await expect.poll(() => win.fake.calls.confirmations.length).toBe(1);
     expect(await win.fake.calls.confirmations[0]).toContain('処理中です');
@@ -450,9 +450,9 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     // 入力待ちのペインが、生存の確認で一度だけ入力待ちになる。
     win.fake.pane.displayStatus = 'waiting';
     win.fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: false });
-    await expect.poll(() => badge.text()).toBe('起動中');
+    await expect.poll(() => badge.text()).toBe('- 起動中 -');
     await win.fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true });
-    await expect.poll(() => badge.text()).toBe('入力待ち');
+    await expect.poll(() => badge.text()).toBe('- 入力待ち -');
     win.fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true });
     win.fake.mount.sync();
     await win.fake.mount.announce('MARK-W');
@@ -492,7 +492,7 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     const win = fixture(t);
     await mountFakeSidebar(win, { state: { id: 'f1', status: 'starting', termId: null, restoring: true, liveConfirmed: false }, pane: { displayStatus: 'running', backgroundWorkRunning: false } });
     const toggle = fakeToggle(win);
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-badge').text()).toBe('起動中');
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-status').text()).toBe('- 起動中 -');
     await expect.poll(() => toggle.text()).toBe('停止');
     await expect.poll(() => toggle.attr('aria-disabled')).toBe('true');
     await toggle.focus();
@@ -501,8 +501,6 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     // 押しても何も起きない（確認も、停止の要求も出ない）。フォーカスはボタンに残る。
     expect(({ confirmations: win.fake.calls.confirmations.length, stop: 'resident-agents:stop' in win.fake.calls.resolve })).toEqual({ confirmations: 0, stop: false });
     await expect.poll(() => toggle.focused()).toBe(true);
-    // 本体のクリック・編集は今までどおり押せる状態（無効にしない）。
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-edit').attr('aria-disabled')).not.toBe('true');
     // 復元が済む。ペインは処理中で、生存の印はまだ無い。
     win.fake.calls.paneReady = true;
     win.fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: false });
@@ -517,13 +515,12 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     const win = fixture(t);
     await mountFakeSidebar(win, { state: { id: 'f1', status: 'error', reason: 'restore-failed', error: '前回のペインを引き継げませんでした。', termId: null, restoring: false, ownershipPending: true, liveConfirmed: false }, pane: null });
     const toggle = fakeToggle(win);
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-badge').text()).toBe('異常');
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-status').text()).toBe('- 異常 -');
     await expect.poll(() => toggle.text()).toBe('再開');
     await expect.poll(() => toggle.attr('aria-disabled')).toBe('true');
     await toggle.click({ force: true });
     await settleTurn();
     expect(({ resume: 'resident-agents:resume' in win.fake.calls.resolve, confirmations: win.fake.calls.confirmations.length })).toEqual({ resume: false, confirmations: 0 });
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-edit').attr('aria-disabled')).not.toBe('true');
     await win.fake.mount.applyChanged({ id: 'f1', status: 'error', reason: 'restore-failed', error: '', termId: null, restoring: false, ownershipPending: false, liveConfirmed: false });
     await expect.poll(() => toggle.attr('aria-disabled')).toBe('false');
   });
@@ -532,7 +529,7 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     const win = fixture(t);
     await mountFakeSidebar(win, { state: null, pane: { displayStatus: 'idle', backgroundWorkRunning: false } });
     const toggle = fakeToggle(win);
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-badge').text()).toBe('起動中');
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-status').text()).toBe('- 起動中 -');
     await expect.poll(() => toggle.attr('aria-disabled')).toBe('true');
     await toggle.click({ force: true });
     await settleTurn();
@@ -544,7 +541,7 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     await toggle.click();
     await expect.poll(() => 'resident-agents:stop' in win.fake.calls.resolve).toBe(true);
     await win.fake.calls.resolve['resident-agents:stop']([{ id: 'f1', status: 'stopped', termId: null, restoring: false }]);
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-badge').text()).toBe('停止中');
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-status').text()).toBe('- 停止中 -');
     await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-failure').hidden()).toBe(true);
   });
 
@@ -958,7 +955,7 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     await expect.poll(() => waitingCount(win)).toBe(1);
     await flushAnnounce(win, 'MARK-A119-1'); // 文が読み上げ領域へ反映されたあとで、生存確認が届く
     win.fake.mount.applyChanged(FAKE_LIVE);
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-badge').text()).toBe('入力待ち');
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-status').text()).toBe('- 入力待ち -');
     await flushAnnounce(win, 'MARK-A119-2');
     expect(await waitingCount(win)).toBe(1);
   });
@@ -1034,7 +1031,7 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     await setFakePane(win, { displayStatus: 'waiting', label: '入力待ち' });
     await expect.poll(() => waitingCount(win)).toBe(1);
     await loadRecovers(win);
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-badge').text()).toBe('入力待ち');
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-status').text()).toBe('- 入力待ち -');
     await setFakePane(win, {});
     await flushAnnounce(win, 'MARK-A125-2');
     expect(await waitingCount(win)).toBe(1);

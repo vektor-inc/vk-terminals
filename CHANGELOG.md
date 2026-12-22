@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 仕様変更 ] 常駐エージェントのカードを1行に集約し、編集を見出しの歯車ボタンへ移動。タスク・格納ペインを含むカードの枠線を明瞭化（[#761](https://github.com/vektor-inc/vk-terminals/issues/761)）
+
 - [ 不具合修正 ] Claude Code の入力欄の下に出る案内の違いで入力欄が空だと確認できず、常駐エージェントの「今すぐやり直す」を押しても赤い帯が消えない問題を修正（[#764](https://github.com/vektor-inc/vk-terminals/issues/764)）
 
 ## 1.119.0

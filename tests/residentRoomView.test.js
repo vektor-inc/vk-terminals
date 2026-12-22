@@ -783,37 +783,36 @@ test('サイドバーの同じ状態の再通知ではhiddenを書き換えず�
   f.view.syncSidebar(snapshot);
   const row = f.view.row;
   const badge = row.children[0].children[0].children[1];
-  const shown = row.children[0].children[0].children[2];
   const summaryBadge = summary.children[0];
-  const writes = [0, 0, 0, 0];
-  [row, badge, shown, summaryBadge].forEach((node, index) => {
+  const writes = [0, 0, 0];
+  [row, badge, summaryBadge].forEach((node, index) => {
     let hidden = node.hidden;
     Object.defineProperty(node, 'hidden', { get: () => hidden, set(value) { writes[index]++; hidden = value; } });
   });
   const unchanged = () => {
     writes.fill(0);
     f.view.syncSidebar(snapshot); f.view.syncSidebar(snapshot);
-    assert.deepEqual(writes, [0, 0, 0, 0]);
+    assert.deepEqual(writes, [0, 0, 0]);
     assert.equal(body.children[0], row);
     assert.equal(summary.children[0], summaryBadge);
   };
   unchanged();
   // 非表示中の新着と、ルームを開いた際の表示中ラベルをそれぞれ反映する。
   await pause(); await answer(f, 'resident-room:list', listing);
-  assert.deepEqual(writes, [0, 1, 0, 1]);
+  assert.deepEqual(writes, [0, 1, 1]);
   assert.equal(badge.hidden, false); assert.equal(summaryBadge.hidden, false);
   unchanged();
   f.view.setVisible(true);
-  assert.deepEqual(writes, [0, 0, 1, 0]); assert.equal(shown.hidden, false);
+  assert.deepEqual(writes, [0, 0, 0]); assert.equal(row.children[0].getAttribute('aria-current'), 'true');
   unchanged();
   f.view.setVisible(false);
-  assert.deepEqual(writes, [0, 0, 1, 0]); assert.equal(shown.hidden, true);
+  assert.deepEqual(writes, [0, 0, 0]); assert.equal(row.children[0].getAttribute('aria-current'), 'false');
   unchanged();
   f.view.syncSidebar({ ...snapshot, availability: { supported: false } });
-  assert.deepEqual(writes, [1, 0, 0, 0]); assert.equal(row.hidden, true);
+  assert.deepEqual(writes, [1, 0, 0]); assert.equal(row.hidden, true);
   writes.fill(0);
   f.view.syncSidebar({ ...snapshot, availability: { supported: false } });
-  assert.deepEqual(writes, [0, 0, 0, 0]);
+  assert.deepEqual(writes, [0, 0, 0]);
 });
 
 // 読み取りの各失敗経路で、選択した題と下書きの所属を保つ。

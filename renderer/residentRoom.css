@@ -57,16 +57,15 @@
 }
 /* サイドバーの行
    ========================================================================== */
-.resident-room-row { border: 1px solid #21262d; border-radius: var(--vktm--border-radius--md); background: #0d1117; overflow: hidden; }
+.resident-room-row { border: 1px solid #3a4756; border-radius: var(--vktm--border-radius--md); background: #0d1117; overflow: hidden; }
 .resident-room-row[hidden], .resident-room-row [hidden], .resident-room-unread[hidden] { display: none; }
-.resident-room-row.is-shown { box-shadow: inset 3px 0 0 #388bfd; }
+.resident-room-row.is-shown { background: #26303c; border-color: #5a6d84; }
 .resident-room-open { display: block; width: 100%; padding: 8px; border: 0; background: transparent; color: #c9d1d9; font: inherit; text-align: left; cursor: pointer; }
-.resident-room-open:hover { background: #161b22; }
+.resident-room-open:where(:not([aria-current="true"])):hover { background: #161b22; }
 .resident-room-open:focus-visible { outline: var(--vktm--outline--focus-ring); outline-offset: -2px; }
 .resident-room-row-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .resident-room-row-name { flex: 1; font-size: 12px; font-weight: 700; }
 .resident-room-row-sub { display: block; margin-top: 2px; font-size: 11px; line-height: 1.4; color: #8b949e; }
-.resident-room-shown { font-size: 11px; color: #58a6ff; }
 
 /* 固定文は文節で折り返し、題・名前・本文・下書きは長い URL も枠内に収める。 */
 .resident-room button,
@@ -97,3 +96,5 @@
   overflow-wrap: anywhere;
   word-break: normal;
 }
+
+.resident-room-row.is-shown .resident-room-row-sub { color: #a3acb6; }

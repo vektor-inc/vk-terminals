@@ -55,7 +55,7 @@ test('2行目は役割の1行抜粋・停止中と起動中の案内・異常の
   assert.equal(roleExcerpt('  \n実装を担当する\n二行目'), '実装を担当する');
   assert.deepEqual(subtitle('idle', '', ''), { kind: 'none', text: '' });
   assert.deepEqual(subtitle('busy', '実装', ''), { kind: 'role', text: '実装' });
-  assert.deepEqual(subtitle('stopped', '実装', ''), { kind: 'stopped', text: '「再開」で会話の続きから始めます' });
+  assert.deepEqual(subtitle('stopped', '実装', ''), { kind: 'role', text: '実装' });
   assert.deepEqual(subtitle('starting', '実装', ''), { kind: 'starting', text: '起動しています…' });
   const long = 'あ'.repeat(200);
   assert.deepEqual(subtitle('error', '実装', long), { kind: 'error', text: long });
@@ -75,8 +75,8 @@ test('A157: 「再開」の直後（起動中のままペインが動いてい�
 });
 
 test('A158: 会話 ID が記録に無いときは、「続きから」と案内しない', () => {
-  assert.deepEqual(subtitle('stopped', '実装', '', false), { kind: 'stopped', text: '「再開」で起動します' });
-  assert.deepEqual(subtitle('stopped', '実装', '', true), { kind: 'stopped', text: '「再開」で会話の続きから始めます' });
+  assert.deepEqual(subtitle('stopped', '実装', '', false), { kind: 'role', text: '実装' });
+  assert.deepEqual(subtitle('stopped', '実装', '', true), { kind: 'role', text: '実装' });
   const none = '「和田」を停止しますか？「再開」でもう一度起動できます。';
   assert.equal(stopConfirmation('和田', 'idle', false, false), none);
   assert.equal(stopConfirmation('和田', 'busy', false, false), '「和田」は処理中です。停止すると、実行中の応答が中断されます。「再開」でもう一度起動できます。停止しますか？');
@@ -182,6 +182,7 @@ function focusFixture(withRoom) {
   const matches = (node, selector) => {
     if (selector.startsWith('.')) return node.className.split(' ').includes(selector.slice(1));
     if (selector.startsWith('#')) return node.id === selector.slice(1);
+    if (selector === 'use') return node.tag === 'use';
     return selector.startsWith('button') && node.tag === 'button'
       && (!selector.includes('[hidden]') || !node.hidden)
       && (!selector.includes(':not(#resident-room-open)') || node.id !== 'resident-room-open');
@@ -205,6 +206,7 @@ function focusFixture(withRoom) {
     node.classList = { contains: value => node.className.split(' ').includes(value), toggle() {} };
     return node;
   } };
+  doc.createElementNS = (_namespace, tag) => doc.createElement(tag);
   doc.body = doc.createElement('body'); doc.activeElement = doc.body;
   let agents = [];
   const room = doc.createElement('button'); room.id = 'resident-room-open';
@@ -216,7 +218,7 @@ function focusFixture(withRoom) {
       return [];
     } },
     getPane: () => null, getShownPaneId: () => null, openEditor() {},
-    createHeader: () => ({ header: doc.createElement('header') }),
+    createHeader: (section, { controls }) => { const header = doc.createElement('header'); header.append(...controls); return { header }; },
     onRoomSync: ({ body }) => { if (withRoom) body.prepend(room); },
   });
   doc.body.append(sidebar.section);
@@ -233,8 +235,8 @@ for (const withRoom of [true, false]) {
   });
   test(`相談ルーム行${withRoom ? 'あり' : 'なし'}: 最後の定義を削除して編集を閉じると追加入口へ戻る`, async () => {
     const f = focusFixture(withRoom); f.setAgents([{ id: 'a', name: '担当', role: '' }]); await f.sidebar.load();
-    f.sidebar.section.querySelector('.resident-card-edit').listeners.click();
+    f.sidebar.section.querySelector('.resident-agents-settings').listeners.click();
     f.setAgents([]); await f.sidebar.afterEditorClosed();
-    assert.equal(f.doc.activeElement, f.sidebar.section.querySelector('.resident-agents-add'));
+    assert.equal(f.doc.activeElement, f.sidebar.section.querySelector('.resident-agents-settings'));
   });
 }

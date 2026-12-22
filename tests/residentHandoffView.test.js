@@ -225,7 +225,7 @@ test('送る・預ける: 返事を待つ間の連打は受け付けず、受理
 test('引き継ぎが止まった帯は、操作する場所を文に入れ、設定を開くボタンを付ける。失敗・完了の文は文節で折り返せる', () => {
   const halted = View.bandModel(running({ handoffNotice: 'halted' }));
   assert.match(halted.text, /「設定」タブの「常駐エージェント」/);
-  assert.match(halted.text, /カードの「編集」/);
+  assert.match(halted.text, /常駐エージェント見出しの歯車/);
   assert.equal(halted.settings, true);
   let opened = 0;
   const { band } = makeBand({ onOpenSettings: () => { opened += 1; } });

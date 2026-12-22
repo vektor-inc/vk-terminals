@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] Claude Code の入力欄の下に出る案内の違いで入力欄が空だと確認できず、常駐エージェントの「今すぐやり直す」を押しても赤い帯が消えない問題を修正（[#764](https://github.com/vektor-inc/vk-terminals/issues/764)）
+
 ## 1.119.0
 
 - [ 機能追加 ] 起動元から渡された常駐エージェントを確認して停止した状態で一括追加するボタンを追加。一括追加が使えるときは「追加」も一覧列の幅いっぱいに表示（[#763](https://github.com/vektor-inc/vk-terminals/issues/763)）

@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const http = require('node:http');
-const { matchesWaiting } = require('../renderer/waitingState');
+const { matchesWaiting, findStructuralWaitingMatch } = require('../renderer/waitingState');
 const { readPaneMessageFile } = require('./codexTaskOps');
 
 const INPUT_SEPARATOR = /^\s*[─━╌-]{4,}\s*$/;
@@ -68,9 +68,14 @@ function inputField(state) {
     const footer = lines.findIndex((line, at) => at > i && INPUT_SEPARATOR.test(line));
     let bodyEnd = footer;
     if (state.engine === 'claude') {
-      const footerLines = lines.slice(footer + 1).filter(line => line.trim());
-      const knownFooter = /^\s*(?:[⏵▶▸]+.*permissions|[⏵▶▸]+ (?:accept edits|auto mode) on(?: \(shift\+tab to cycle\))?(?: · ←.*)?$|⏸ (?:plan|manual) mode on(?: \(shift\+tab to cycle\))?(?: · ←.*)?$|\? for shortcuts|(?:ctrl|shift|esc|tab)[+ ].*|paste again to expand)/i;
-      if (footer < 0 || !footerLines.length || footerLines.some(line => !knownFooter.test(line))
+      // 文言が入れ替わる下部ヒントではなく、罫線とカーソルで入力域を確定する。
+      const top = lines[i - 1] || '';
+      const below = lines.slice(footer + 1).join('\n');
+      const namedTop = /^(?:[─━╌]+ | +)\S.* [─━╌]$/.test(top)
+        && state.lines[footer]?.cells?.length > 0 && state.lines[i - 1]?.cells?.length === state.lines[footer].cells.length
+        && state.lines[i - 1].cells.at(-1)?.chars.match(/^[─━╌]$/);
+      if (footer < 0 || !(/^\s*[─━╌-]{4,}\s*$/.test(top) || namedTop)
+        || findStructuralWaitingMatch(below) || /(?:^|\n)\s*❯|enter to confirm|esc to cancel/i.test(below)
         || !Number.isInteger(state.cursorY) || state.cursorY < i || state.cursorY >= footer) return null;
     } else {
       // Codex は入力開始時に shortcuts を隠す。カーソルが入力域にある場合だけ枠を特定する。
@@ -82,13 +87,29 @@ function inputField(state) {
     // Codex のプレースホルダは dim、カーソルはその先頭。属性不明なら空とみなさない。
     if (state.engine === 'codex' && text && !text.includes('\n') && state.cursorY === i
       && state.cursorX === prompt[0].length && cells?.length && cells.every(cell => cell.dim === true)) text = '';
-    if (text && !text.includes('\n') && state.cursorY === i && state.cursorX === prompt[0].length) {
-      const placeholder = cells?.length && cells.every(cell => cell.dim === true);
-      if (placeholder) text = '';
-      else return null;
+    if (text && (state.engine === 'claude' || !text.includes('\n')) && state.cursorY === i && state.cursorX === prompt[0].length) {
+      const rows = state.lines.slice(i, bodyEnd);
+      const inputCells = rows.flatMap((line, at) => (line.cells || []).slice(at === 0 ? prompt[0].length : 0)).filter(cell => cell.chars.trim());
+      const readable = rows.every(line => Array.isArray(line.cells)) && inputCells.length && inputCells.every(cell => typeof cell.dim === 'boolean');
+      if (state.engine === 'claude' && readable) {
+        if (inputCells.every(cell => cell.dim)) text = '';
+      } else {
+        const placeholder = !text.includes('\n') && cells?.length && cells.every(cell => cell.dim === true);
+        if (placeholder) text = '';
+        else return null;
+      }
     }
     if (!text && (state.cursorY > i || state.cursorX > prompt[0].length)) text = ' ';
-    return { text, prefix: lines.slice(0, i).join('\n'), footer: state.engine === 'codex' ? '' : lines.slice(footer).join('\n').replace(/ · ←.*$/gm, '') };
+    const footerSignature = state.engine === 'codex' ? '' : lines.slice(footer).map(line => {
+      // 長さはそろえ、罫線の種類と本数は照合に残す。
+      if (INPUT_SEPARATOR.test(line)) return line.trim().replace(/([─━╌-])\1+/g, '$1');
+      // 権限モードだけを比較し、入力に伴って増減する操作ヒントは除く。
+      const mode = line.match(/^\s*[⏵▶▸⏸]+\s*(bypass|accept|auto|manual|plan)\b/i);
+      if (mode) return '<mode:' + mode[1].toLowerCase() + '>';
+      if (/^\s*(?:•|tmux focus-events)/.test(line)) return '<notice>';
+      return line.trim() === 'paste again to expand' ? 'paste again to expand' : '';
+    }).filter(Boolean).join('\n');
+    return { text, prefix: lines.slice(0, i).join('\n'), footer: footerSignature };
   }
   return null;
 }
@@ -123,7 +144,11 @@ function pasteEcho({ state, echoed, field, originalField, text, endMarker }) {
   const clipped = state.engine === 'codex' && /^.*↑[ \t]*(?:\n|$)/.test(field.text)
     && normalizeInput(visibleTail).endsWith(normalizeInput(endMarker))
     && normalizeInput(text).endsWith(normalizeInput(visibleTail));
-  const footerChanged = echoed.engine !== state.engine || (field.footer !== originalField.footer
+  const noticeOnly = (field.footer.includes('<notice>') || originalField.footer.includes('<notice>'))
+    && (!field.footer.match(/<mode:[a-z]+>/)?.[0] || !originalField.footer.match(/<mode:[a-z]+>/)?.[0]
+      || field.footer.match(/<mode:[a-z]+>/)[0] === originalField.footer.match(/<mode:[a-z]+>/)[0]);
+  const separators = footer => footer.split('\n').filter(line => /^[─━╌-]+$/.test(line)).join('\n');
+  const footerChanged = echoed.engine !== state.engine || separators(field.footer) !== separators(originalField.footer) || (!noticeOnly && field.footer !== originalField.footer
     && !(claudeFolded && field.footer.split('\n').slice(1).filter(line => line.trim()).join('\n').trim() === 'paste again to expand'));
   return { footerChanged, matched: claudeFolded || codexFolded || clipped || normalizeInput(field.text) === normalizeInput(text) };
 }

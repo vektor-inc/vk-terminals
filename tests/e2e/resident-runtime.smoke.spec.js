@@ -28,7 +28,7 @@ const dir=path.join(process.env.HOME,'.claude/projects',process.cwd().replace(/[
 }
 fs.appendFileSync(path.join(process.env.HOME,'launches.jsonl'),JSON.stringify({engine,args,id,pid:process.pid,cwd:process.cwd()})+'\\n');
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
-function draw(text='') { const row=engine==='codex'?Math.max(2,(process.stdout.rows||24)-2):2; process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[H'+(engine==='claude'?'Claude Code':'OpenAI Codex')+'\\x1b['+row+';1H'+(engine==='claude'?'❯':'›')+' '+(text || '\\x1b[2mAsk anything\\x1b[22m')+'\\r\\n────────────────────\\r\\n? for shortcuts\\x1b['+row+';'+(3+text.length)+'H'); }
+function draw(text='') { const row=engine==='codex'?Math.max(2,(process.stdout.rows||24)-2):3; process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[H'+(engine==='claude'?'Claude Code':'OpenAI Codex')+(engine==='claude'?'\\x1b[2;1H────────────────────':'')+'\\x1b['+row+';1H'+(engine==='claude'?'❯':'›')+' '+(text || '\\x1b[2mAsk anything\\x1b[22m')+'\\r\\n────────────────────\\r\\n? for shortcuts\\x1b['+row+';'+(3+text.length)+'H'); }
 process.stdout.on('resize',()=>draw());
 draw();process.stdin.on('data',data=>{ if(data.includes(3))process.exit(0); if(data.toString().includes('kill-shell')) { const parent=Number(require('child_process').execFileSync('ps',['-p',String(process.ppid),'-o','ppid='],{encoding:'utf8'}).trim()); process.kill(parent,'SIGKILL'); } if(data.toString().includes('draft'))draw('draft'); if(data.toString().includes('clear'))draw(); });
 setInterval(()=>{},1000);

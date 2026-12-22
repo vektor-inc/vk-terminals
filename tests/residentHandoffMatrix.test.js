@@ -17,9 +17,9 @@ const { SUMMARY_TIMEOUT_MS, CONFIRM_TIMEOUT_MS } = require('../utils/residentHan
 
 const ORIGINAL = '11111111-1111-4111-8111-111111111111';
 const agentDef = (role = '実装') => ({ id: 'one', engine: 'claude', model: '', name: 'one', role, persona: '', knowledge: [] });
-const idle = (extra = {}) => ({ engine: 'claude', status: 'idle', lastOutputTime: 0, lastInputTime: 0, visible: false, bracketedPaste: true, cursorX: 2, cursorY: 0,
-  lines: [{ text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
-const nonEmptyInput = () => idle({ cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
+const idle = (extra = {}) => ({ engine: 'claude', status: 'idle', lastOutputTime: 0, lastInputTime: 0, visible: false, bracketedPaste: true, cursorX: 2, cursorY: 1,
+  lines: [{ text: '────' }, { text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
+const nonEmptyInput = () => idle({ cursorX: 6, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const flush = async () => { for (let i = 0; i < 40; i += 1) await Promise.resolve(); };
 
@@ -65,6 +65,7 @@ function buildRuntime(w) {
     remove: id => w.records.delete(id), list: () => [],
   };
   const handoff = {
+    retryWait: async ms => { w.time += ms; },
     threshold: () => 50,
     measure: async () => (w.percent === null ? null : { percent: w.percent, source: 'test' }),
     requestSummary: async () => {

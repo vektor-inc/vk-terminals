@@ -34,8 +34,8 @@ const View = require('../renderer/residentHandoffView');
 const ORIGINAL = '11111111-1111-4111-8111-111111111111';
 const CODEX_CANDIDATE = '33333333-3333-4333-8333-333333333333'; // Codex の候補の会話 ID（起動したあとで分かる）
 const agentDef = (role = '実装', engine = 'claude') => ({ id: 'one', engine, model: '', name: 'one', role, persona: '', knowledge: [] });
-const idle = (extra = {}, engine = 'claude') => ({ engine, status: 'idle', lastOutputTime: 0, lastInputTime: 0, visible: false, bracketedPaste: true, cursorX: 2, cursorY: 0,
-  lines: [{ text: `${engine === 'claude' ? '❯' : '›'} ` }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
+const idle = (extra = {}, engine = 'claude') => ({ engine, status: 'idle', lastOutputTime: 0, lastInputTime: 0, visible: false, bracketedPaste: true, cursorX: 2, cursorY: engine === 'claude' ? 1 : 0,
+  lines: [...(engine === 'claude' ? [{ text: '────' }] : []), { text: `${engine === 'claude' ? '❯' : '›'} ` }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
 const flush = async () => { for (let i = 0; i < 40; i += 1) await Promise.resolve(); };
 const neverResolves = () => new Promise(() => {});
 
@@ -280,6 +280,8 @@ function buildRuntime(U) {
       write(U, text, '預けた文の配達');
       return 'delivered';
     }, mode => { if (mode === 'throw') throw new Error('deliver failed'); return mode; }),
+    // 静穏待ちも、この世界の偽の時計で進める。
+    retryWait: async ms => { U.time += ms; },
     humanInput: { mark: () => U.humanRev, changedSince: (id, mark) => U.humanRev !== mark },
     sweepOrphans: () => {},
     // 実物の保存（createHandoffFiles）。呼び出しごとに通し番号を振り、失敗・終了を当てる。

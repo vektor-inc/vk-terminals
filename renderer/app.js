@@ -6687,6 +6687,8 @@ function render() {
 
   // しまってある常駐ペインの xterm は、置き場へ保持する。
   attachHiddenResidents();
+  // 画面へ付いた高さで上限と読む位置を確定し、端末のfitより先に反映する。
+  for (const band of residentHandoffBands.values()) if (band.element.isConnected) band.sync();
   residentSidebar?.sync();
 
   // Observe pane resizes

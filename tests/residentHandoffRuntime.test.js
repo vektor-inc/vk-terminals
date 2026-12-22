@@ -8,8 +8,8 @@ const { MAX_HANDOFF_FAILURES, VISIBLE_QUIET_MS, SUMMARY_TIMEOUT_MS, CONFIRM_TIME
 const ORIGINAL = '11111111-1111-4111-8111-111111111111';
 const NEW_CONVERSATION = '33333333-3333-4333-8333-333333333333';
 const agent = (engine = 'claude') => ({ id: 'one', engine, model: '', name: 'one', role: '実装', persona: '', knowledge: [] });
-const idle = (engine = 'claude', extra = {}) => ({ engine, status: 'idle', lastOutputTime: 0, lastInputTime: 0, visible: false, bracketedPaste: true, cursorX: 2, cursorY: 0,
-  lines: [{ text: `${engine === 'claude' ? '❯' : '›'} ` }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
+const idle = (engine = 'claude', extra = {}) => ({ engine, status: 'idle', lastOutputTime: 0, lastInputTime: 0, visible: false, bracketedPaste: true, cursorX: 2, cursorY: engine === 'claude' ? 1 : 0,
+  lines: [...(engine === 'claude' ? [{ text: '────' }] : []), { text: `${engine === 'claude' ? '❯' : '›'} ` }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
 const tick = runtime => runtime.tick();
 
 function fixture({ engine = 'claude', stored = null, overrides = {}, deps = {} } = {}) {
@@ -35,6 +35,7 @@ function fixture({ engine = 'claude', stored = null, overrides = {}, deps = {} }
       add: (id, text) => { const item = { id: `item-${state.pending.length + 1}`, text, at: 1 }; state.pending.push(item); return { ok: true, item }; },
       remove: (id, itemId) => { if (state.removeFails) throw new Error('disk error'); state.pending = state.pending.filter(item => item.id !== itemId); },
     },
+    retryWait: async ms => { state.time += ms; },
     ...deps,
   };
   const options = {
@@ -107,7 +108,7 @@ test('処理中・入力待ち・裏作業・書きかけ・変換中・入力�
   const blocked = [
     idle('claude', { status: 'running' }), idle('claude', { status: 'waiting' }), idle('claude', { backgroundWorkRunning: true }),
     idle('claude', { composing: true }), idle('claude', { bracketedPaste: false }), null,
-    { ...idle('claude'), cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] },
+    { ...idle('claude'), cursorX: 6, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] },
   ];
   for (const screen of blocked) {
     const f = await started();
@@ -241,7 +242,7 @@ test('段階 2/2 の間は入力の入口が止められ、預かった文は確
   f.state.seen = true;
   await tick(f.runtime);
   assert.equal(f.runtime.handoff.isHolding('1'), false);
-  f.state.screen = idle('claude', { cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
+  f.state.screen = idle('claude', { cursorX: 6, cursorY: 1, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
   f.state.time += 20_000;
   await tick(f.runtime);
   assert.equal(f.calls.delivered.length, 0, '入力欄に書きかけがあれば送らない');
@@ -611,7 +612,7 @@ test('canDeliver: 定義 ID で「いま届けてよいか」を返し、だめ�
   const cases = [
     [idle('claude', { status: 'running' }), 'busy'], [idle('claude', { backgroundWorkRunning: true }), 'busy'],
     [idle('claude', { status: 'waiting' }), 'waiting'], [idle('claude', { composing: true }), 'input-not-empty'],
-    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
+    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
     [null, 'unknown'], [idle('claude', { bracketedPaste: false }), 'unknown'],
   ];
   for (const [screen, reason] of cases) {
@@ -1215,7 +1216,7 @@ test('A5・U12: 「今すぐやり直す」は、同じ世代の入力欄が空�
   f.state.requestSent = 'unconfirmed';
   await tick(f.runtime);
   assert.equal(f.view().handoffNotice, 'request-unconfirmed');
-  const withText = idle('claude', { cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
+  const withText = idle('claude', { cursorX: 6, cursorY: 1, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] });
   f.state.screen = withText;
   const filled = await f.runtime.handoff.retryNow('one');
   assert.equal(filled?.ok, false, '入力欄に文字が残っている');
@@ -1655,7 +1656,7 @@ test('deliverRoom: 処理中・裏作業・入力待ち・書きかけ・変換�
   const cases = [
     [idle('claude', { status: 'running' }), 'busy'], [idle('claude', { backgroundWorkRunning: true }), 'busy'],
     [idle('claude', { status: 'waiting' }), 'waiting'], [idle('claude', { composing: true }), 'input-not-empty'],
-    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
+    [{ ...idle('claude'), cursorX: 6, lines: [{ text: '────' }, { text: '❯ 書きかけ' }, { text: '────' }, { text: '? for shortcuts' }] }, 'input-not-empty'],
     [null, 'unknown'], [idle('claude', { bracketedPaste: false }), 'unknown'],
   ];
   for (const [screen, reason] of cases) {
@@ -1865,4 +1866,127 @@ test('見守り: 複数画面のまとめ文は内部指定の上限で、相談
   assert.deepEqual(await f.runtime.deliverRoom('one', text), { status: 'not-sent', reason: 'invalid' });
   assert.deepEqual(await f.runtime.deliverRoom('one', text, { maxChars: 2 * 1024 * 1024 }), { status: 'delivered' });
   assert.deepEqual(f.calls.delivered, [text]);
+});
+
+for (const [patch, expected] of [
+  [{ status: 'running' }, 'busy'],
+  [{ structuralWaiting: true, waiting: true }, 'waiting'],
+  [{ waiting: true }, 'waiting'],
+  [{ structuralWaiting: false, externalWaiting: true, waiting: true }, 'waiting'],
+  [{ structuralWaiting: false, waiting: true, status: 'waiting', displayStatus: 'waiting' }, null],
+]) test('#764 retryNow の確認待ちと本文由来の待機を区別する: ' + JSON.stringify(patch), async () => {
+  const f = await started();
+  f.state.requestSent = 'unconfirmed';
+  await tick(f.runtime);
+  f.state.screen = idle('claude', patch);
+  const result = await f.runtime.handoff.retryNow('one');
+  assert.deepEqual(result, expected ? { ok: false, reason: expected } : { ok: true });
+});
+
+for (const kind of ['text', 'background', 'quiet', 'unsettled', 'generation', 'running']) test('#764 review 手動解除: ' + kind, async () => {
+  let waits = 0;
+  const f = await started({ deps: { retryWait: async () => {
+    waits++;
+    f.state.time += 100;
+    if (kind === 'unsettled') f.state.screen.lastOutputTime = f.state.time;
+    if (kind === 'generation') await f.runtime.stop('one');
+  } } });
+  f.state.requestSent = 'unconfirmed';
+  await tick(f.runtime);
+  f.state.screen = idle('claude', { waiting: true, structuralWaiting: false, status: 'waiting', lastOutputTime: f.state.time });
+  if (kind === 'text') { f.state.screen.lines[1].text = '❯ draft'; f.state.screen.cursorX = 7; }
+  if (kind === 'background') f.state.screen.backgroundWorkRunning = true;
+  if (kind === 'running') f.state.screen.displayStatus = 'running';
+  const result = await f.runtime.handoff.retryNow('one');
+  const expected = { text: 'input-not-empty', background: 'busy', running: 'busy', unsettled: 'unsettled', generation: 'unconfirmed' }[kind];
+  assert.deepEqual(result, expected ? { ok: false, reason: expected } : { ok: true });
+  assert.equal(waits > 0, ['quiet', 'unsettled', 'generation', 'running'].includes(kind));
+});
+
+// 表1〜11と、取得の空振り・描き直しの後の変化を偽時計で確認する。
+const { deriveStatus } = require('../renderer/statusState');
+for (const kind of [
+  'status-redraw', 'display-redraw', 'both-redraw', 'running-between-1000-1500', 'running-forever',
+  'missing-first', 'missing-middle', 'stale-once', 'missing-forever', 'slow-screens', 'slow-running-screens', 'frozen-clock',
+  'generation-change', 'owner-change', 'pending-change', 'handoff-change',
+  'text-arrives', 'composition-starts', 'background-starts', 'background-immediate',
+  'structural', 'unknown-structural', 'external', 'prose-text', 'plain-text', 'composition',
+  'invalid-time', 'no-field', 'no-paste', 'empty', 'recent-forever',
+  'running-then-missing-at-deadline', 'recent-then-running-at-deadline',
+]) test('#764 判定表: ' + kind, async () => {
+  let reads = 0;
+  let waits = 0;
+  let enabled = false;
+  const f = await started({
+    overrides: { screen: async () => {
+      if (!enabled) return f.state.screen;
+      reads++;
+      if (kind === 'slow-screens' || kind === 'slow-running-screens') f.state.time += 700;
+      if (kind === 'missing-forever' || kind === 'slow-screens' || (kind === 'missing-first' && reads === 1)
+        || (kind === 'missing-middle' && reads === 2)
+        || (kind === 'running-then-missing-at-deadline' && f.state.time - began >= 2900)) return null;
+      const elapsed = f.state.time - began;
+      const patch = { structuralWaiting: false };
+      if (['status-redraw', 'display-redraw', 'both-redraw', 'running-between-1000-1500'].includes(kind)) {
+        // 実際の renderer と同じ1500msの判定から通常の running を作る。
+        const status = deriveStatus({ now: f.state.time, lastOutputTime: outputAt, lastInputTime: 0,
+          runningIdleTimeoutMs: 1500, runningInputGuardMs: 0 });
+        patch.lastOutputTime = outputAt;
+        if (kind !== 'display-redraw') patch.status = status;
+        if (kind !== 'status-redraw') patch.displayStatus = status;
+      }
+      if (kind === 'running-forever' || kind === 'slow-running-screens' || kind === 'frozen-clock' || kind === 'running-then-missing-at-deadline'
+        || (kind === 'recent-then-running-at-deadline' && elapsed >= 2900)) patch.status = 'running';
+      if (['missing-middle', 'generation-change', 'owner-change', 'pending-change', 'handoff-change',
+        'text-arrives', 'composition-starts', 'background-starts'].includes(kind) && reads === 1) patch.status = 'running';
+      if (kind === 'recent-forever' || kind === 'recent-then-running-at-deadline') patch.lastOutputTime = f.state.time;
+      if ((kind === 'composition-starts' && waits) || kind === 'composition') patch.composing = true;
+      if ((kind === 'background-starts' && waits) || kind === 'background-immediate') {
+        patch.backgroundWorkRunning = true; patch.status = 'running';
+      }
+      if (kind === 'structural') { patch.structuralWaiting = true; patch.waiting = true; }
+      if (kind === 'unknown-structural') { delete patch.structuralWaiting; patch.waiting = true; }
+      if (kind === 'external') patch.externalWaiting = true;
+      if (kind === 'invalid-time') patch.lastOutputTime = NaN;
+      if (kind === 'no-field') patch.lines = [];
+      if (kind === 'no-paste') patch.bracketedPaste = false;
+      if (kind === 'prose-text') { patch.waiting = true; patch.status = 'running'; }
+      if (['prose-text', 'plain-text'].includes(kind) || (kind === 'text-arrives' && waits)) {
+        patch.lines = [{ text: '────' }, { text: '❯ draft' }, { text: '────' }]; patch.cursorX = 7;
+      }
+      return idle('claude', patch);
+    }, isScreenCurrent: () => kind === 'owner-change' ? waits === 0 : !(kind === 'stale-once' && reads === 1) },
+    deps: { retryWait: async ms => {
+      waits++;
+      if (kind !== 'frozen-clock') f.state.time += ms;
+      if (kind === 'generation-change') await f.runtime.stop('one');
+      const entry = f.runtime.handoff.byTermId('1');
+      if (kind === 'owner-change') entry.token = 'new-owner';
+      if (kind === 'pending-change') entry.record.handoffRequestPending = { ...entry.record.handoffRequestPending };
+      if (kind === 'handoff-change') entry.record.handoff = { phase: 'summarizing' };
+    } },
+  });
+  f.state.requestSent = 'unconfirmed';
+  await tick(f.runtime);
+  const began = f.state.time;
+  const outputAt = began - (kind === 'running-between-1000-1500' ? 1200 : 0);
+  enabled = true;
+  const result = await f.runtime.handoff.retryNow('one');
+  const reason = {
+    'running-forever': 'busy', 'frozen-clock': 'busy', 'missing-forever': 'unconfirmed', 'slow-screens': 'unconfirmed', 'slow-running-screens': 'busy',
+    'generation-change': 'unconfirmed', 'owner-change': 'unconfirmed', 'pending-change': 'unconfirmed', 'handoff-change': 'unconfirmed',
+    'text-arrives': 'input-not-empty', 'composition-starts': 'input-not-empty', 'background-starts': 'busy',
+    'background-immediate': 'busy', structural: 'waiting', 'unknown-structural': 'waiting', external: 'waiting',
+    'prose-text': 'input-not-empty', 'plain-text': 'input-not-empty', composition: 'input-not-empty',
+    'invalid-time': 'unconfirmed', 'no-field': 'unconfirmed', 'no-paste': 'unconfirmed', 'recent-forever': 'unsettled',
+    'running-then-missing-at-deadline': 'unconfirmed', 'recent-then-running-at-deadline': 'busy',
+  }[kind];
+  assert.deepEqual(result, reason ? { ok: false, reason } : { ok: true });
+  if (kind === 'slow-screens' || kind === 'slow-running-screens') { assert.equal(reads, 4); assert.equal(waits, 3); }
+  if (['frozen-clock', 'running-forever', 'missing-forever'].includes(kind)) assert.equal(reads, 30);
+  if (['status-redraw', 'display-redraw', 'both-redraw'].includes(kind)) assert.ok(f.state.time - began > 1500);
+  if (kind === 'running-between-1000-1500') assert.ok(waits > 0);
+  if (kind === 'background-immediate') assert.equal(waits, 0);
+  if (['generation-change', 'owner-change', 'pending-change', 'handoff-change', 'text-arrives', 'composition-starts', 'background-starts'].includes(kind)) assert.equal(waits, 1);
+  if (reason && kind !== 'generation-change' && kind !== 'owner-change') assert.equal(f.view().handoffNotice, 'request-unconfirmed');
 });

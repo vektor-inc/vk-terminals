@@ -80,8 +80,8 @@ test('引き継ぎ中の常駐ペインへは、ペイン間送信が target-han
 test('ペイン間送信は、画面を待つ間に引き継ぎが始まったら、本文を書かずに断る', async () => {
   const writes = [];
   let held = false;
-  const state = { engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 0, screenIdentifier: 'a', screenIdentifierGeneration: 1,
-    lines: [{ text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }] };
+  const state = { engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 1, screenIdentifier: 'a', screenIdentifierGeneration: 1,
+    lines: [{ text: '────' }, { text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }] };
   const send = createPaneSender({ getPty: () => ({ write: text => writes.push(text) }), getGeneration: () => 1, guard: { isCurrent: () => true, capture: () => null }, getState: () => ({ engine: 'codex' }),
     requestScreen: async () => { held = true; return state; }, isTargetHeld: () => held, audit() {}, getSourceName: () => '実装', getWriteVersion: () => 0, readFile: () => Buffer.from('msg'), now: () => 1_000_000, sleep: async () => {} });
   const result = await send({ termId: '1', generation: 1, cwd: '/w', name: '実装' }, '2', 'msg');

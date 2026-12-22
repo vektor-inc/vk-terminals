@@ -27,7 +27,7 @@ const OTHER = '22222222-2222-4222-8222-222222222222';
 const AGENT = { id: 'one', name: '見回り役', role: '作業ペインを見る', persona: '丁寧', knowledge: [], engine: 'claude', model: '' };
 
 function screen(engine = 'claude', text = '') {
-  const content = `old conversation\n${engine === 'claude' ? '❯\u00a0' : '› '}${text}\n${engine === 'claude' ? '────────' : ''}\n${engine === 'claude' ? '  ⏵⏵ bypass permissions on (shift+tab to cycle)' : '  100% context left'}`;
+  const content = `${engine === 'claude' ? '────────' : 'old conversation'}\n${engine === 'claude' ? '❯\u00a0' : '› '}${text}\n${engine === 'claude' ? '────────' : ''}\n${engine === 'claude' ? '  ⏵⏵ bypass permissions on (shift+tab to cycle)' : '  100% context left'}`;
   return { engine, status: 'idle', waiting: false, structuralWaiting: false, lastOutputTime: 1000,
     bracketedPaste: true, cursorX: 2 + (text.split('\n').at(-1)?.length || 0), cursorY: 1 + text.split('\n').length - 1,
     lines: content.split('\n').map(line => ({ text: line })) };
@@ -1422,7 +1422,7 @@ test('A4 認可の改訂番号: 停止・再開・定義の編集・所有者の
 });
 
 function idleForRuntime() {
-  return { engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 0, lines: [{ text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }] };
+  return { engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 1, lines: [{ text: '────' }, { text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }] };
 }
 
 test('A4 定義の編集で CLI の再起動が保留されている間は許可せず、再起動が済めば許可に戻る。理由は再起動待ちが分かる文言', async () => {

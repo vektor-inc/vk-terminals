@@ -54,9 +54,11 @@ const draw = () => {
   let cursorRow; let cursorColumn;
   if (engine === 'claude') {
     const start = total - 1 - rows.length;
+    // 上枠は、複数行入力でもプロンプトの直上へ追従させる。
+    out += '\\x1b[' + (start - 1) + ';1H\\x1b[2K' + '─'.repeat(Math.min(24, cols));
     out += '\\x1b[' + start + ';1H❯\\u00a0' + rows[0];
     rows.slice(1).forEach((row, i) => { out += '\\x1b[' + (start + 1 + i) + ';1H' + row; });
-    out += '\\x1b[' + (total - 1) + ';1H────────────────────────\\x1b[' + total + ';1H' + (folded ? '  paste again to expand' : '  ⏵⏵ bypass permissions on (shift+tab to cycle)');
+    out += '\\x1b[' + (total - 1) + ';1H' + '─'.repeat(Math.min(24, cols)) + '\\x1b[' + total + ';1H' + (folded ? '  paste again to expand' : '  ⏵⏵ bypass permissions on (shift+tab to cycle)');
     cursorRow = start + rows.length - 1; cursorColumn = (rows.length === 1 ? 3 : 1) + widthOf(rows[rows.length - 1]);
   } else {
     const start = total - 2 - rows.length;

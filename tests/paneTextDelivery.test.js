@@ -3,8 +3,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createPaneTextDelivery } = require('../utils/paneTextDelivery');
 
-const screen = (text, id = 'a', extra = {}) => ({ engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2 + text.length, cursorY: 0, screenIdentifier: id, screenIdentifierGeneration: 1,
-  lines: [{ text: `❯ ${text}` }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
+const screen = (text, id = 'a', extra = {}) => ({ engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2 + text.length, cursorY: 1, screenIdentifier: id, screenIdentifierGeneration: 1,
+  lines: [{ text: '────' }, { text: `❯ ${text}` }, { text: '────' }, { text: '? for shortcuts' }], ...extra });
 // 画面の流れ: 貼り付け後の応答（echoes）を順に返し、Enter のあとは入力欄が空の画面を返す。
 function harness({ echoes = [screen('依頼', 'b')], change = null, afterEnter = null, clearWorks = true, enterRejected = false, render = false, onSleep = null } = {}) {
   const writes = [];
@@ -165,7 +165,7 @@ const longRoomText = () => require('../utils/residentRoomText').composeNewMessag
 test('長い複数行の本文が、Claude Code の折り畳み表示（[Pasted text #N +M lines]）になっても、届いたとする', async () => {
   const text = longRoomText();
   assert.ok(text.length > 400 && text.includes('\n'));
-  const folded = screen('[Pasted text #1 +17 lines]', 'b', { lines: [{ text: '❯ [Pasted text #1 +17 lines]' }, { text: '────' }, { text: 'paste again to expand' }], cursorX: 28 });
+  const folded = screen('[Pasted text #1 +17 lines]', 'b', { lines: [{ text: '────' }, { text: '❯ [Pasted text #1 +17 lines]' }, { text: '────' }, { text: 'paste again to expand' }], cursorX: 28 });
   const h = harness({ echoes: [folded] });
   assert.equal(await h.deliver('1', text, screen('')), 'delivered');
   assert.equal(h.enters.length, 1);
@@ -241,8 +241,8 @@ test('1,000 文字を超える新着（複数の発言）が Codex の折り畳�
 });
 
 // Claude Code の画面（入力欄の上に罫線・下に案内）。展開表示は、文の各行を折り返して並べる。
-const claudeField = (rows, id = 'b', footer = '? for shortcuts') => screen('', id, { lines: [{ text: `❯ ${rows[0]}` }, ...rows.slice(1).map(row => ({ text: `  ${row}` })), { text: '────' }, { text: footer }],
-  cursorY: rows.length - 1, cursorX: 2 + widthOf(rows[rows.length - 1]) });
+const claudeField = (rows, id = 'b', footer = '? for shortcuts') => screen('', id, { lines: [{ text: '────' }, { text: `❯ ${rows[0]}` }, ...rows.slice(1).map(row => ({ text: `  ${row}` })), { text: '────' }, { text: footer }],
+  cursorY: rows.length, cursorX: 2 + widthOf(rows[rows.length - 1]) });
 
 test('往復の上限の通知（4 行）が、Claude Code では折り畳み表示、Codex では折り返しの表示で届く', async () => {
   const text = roomTexts().notice;
@@ -269,6 +269,16 @@ test('Claude Code が折り畳まない文（3 行以下・800 文字以下）�
   const mixed = harness({ echoes: [claudeField([...rows.slice(0, -1), `${rows[rows.length - 1]}混ざった`])] });
   assert.notEqual(await mixed.deliver('1', text, screen('')), 'delivered');
   assert.equal(mixed.enters.length, 0);
+});
+
+test('#764 候補からの配達はヒントが消えても候補を本文へ混ぜない', async () => {
+  const initial = { ...require('./fixtures/pane-send/claude-764-manual-suggestion.json'), engine: 'claude', status: 'idle', lastOutputTime: 0, screenIdentifier: 'a', screenIdentifierGeneration: 1 };
+  const pasted = { ...require('./fixtures/pane-send/claude-764-manual-pasted-over-suggestion.json'), engine: 'claude', status: 'idle', lastOutputTime: 0, screenIdentifier: 'b', screenIdentifierGeneration: 1 };
+  const h = harness({ echoes: [pasted] });
+  assert.equal(await h.deliver('1', 'TEST_MESSAGE', initial), 'delivered');
+  assert.equal(h.writes.length, 1);
+  assert.ok(h.writes[0].includes('TEST_MESSAGE'));
+  assert.ok(!h.writes[0].includes('手順1から始めて'));
 });
 
 // 取りやめ中の画面待ちは、消去の試行回数を消費しない。
@@ -327,14 +337,14 @@ test('画面取得が返らなくても取りやめは約3秒で終わり、遅�
 
 // 幅の変更だけで、同じ入力欄の照合を打ち切らない。
 const resizedScreen = (text, id, footer = '? for shortcuts') => screen(text, id, {
-  lines: [{ text: `❯ ${text}` }, { text: '─'.repeat(60) }, { text: footer }],
+  lines: [{ text: '────' }, { text: `❯ ${text}` }, { text: '─'.repeat(60) }, { text: footer }],
 });
 
 test('取りやめの待機中に罫線の長さだけが変わっても依頼文を消す', async () => {
   const h = harness({ echoes: [...Array(6).fill(null), resizedScreen('依頼', 'b')] });
   let checks = 0;
   assert.equal(await h.deliver('1', '依頼', screen('', 'a', {
-    lines: [{ text: '❯ ' }, { text: '─'.repeat(80) }, { text: '? for shortcuts' }],
+    lines: [{ text: '─'.repeat(80) }, { text: '❯ ' }, { text: '─'.repeat(80) }, { text: '? for shortcuts' }],
   }), { shouldContinue: () => ++checks === 1 }), 'not-sent');
   assert.equal(h.writes.filter(data => data === '\x15').length, 1);
   assert.equal(h.enters.length, 0);
@@ -349,8 +359,8 @@ test('反映待ちに罫線の長さだけが変わっても本文を届ける',
 });
 
 for (const abort of [false, true]) {
-  test(`フッター文言が変われば消去も送信もしない（取りやめ: ${abort}）`, async () => {
-    const h = harness({ echoes: [resizedScreen('依頼', 'b', 'ctrl+c to cancel')] });
+  test(`確認画面が現れれば消去も送信もしない（取りやめ: ${abort}）`, async () => {
+    const h = harness({ echoes: [resizedScreen('依頼', 'b', 'Enter to confirm · Esc to cancel')] });
     let checks = 0;
     assert.equal(await h.deliver('1', '依頼', screen(''), {
       shouldContinue: () => !abort || ++checks === 1,
@@ -360,11 +370,11 @@ for (const abort of [false, true]) {
   });
 }
 
-// 文言が同じでも、空行の追加や別の罫線に変わった場合は構成変更として止める。
-for (const tail of [['────', '', '? for shortcuts'], ['━━━━', '? for shortcuts']]) {
+// #764 の決定で途中の空行は許す。罫線の種類が変わった場合は止める。
+for (const tail of [['━━━━', '? for shortcuts']]) {
   test(`フッターの構成・罫線の種類が変われば届けない（${JSON.stringify(tail)}）`, async () => {
     const h = harness({ echoes: [screen('依頼', 'b', {
-      lines: [{ text: '❯ 依頼' }, ...tail.map(text => ({ text }))],
+      lines: [{ text: '────' }, { text: '❯ 依頼' }, ...tail.map(text => ({ text }))],
     })] });
     assert.equal(await h.deliver('1', '依頼', screen('')), 'unconfirmed');
     assert.equal(h.writes.includes('\x15'), false);
@@ -372,7 +382,7 @@ for (const tail of [['────', '', '? for shortcuts'], ['━━━━', '?
   });
 }
 
-// 照合の表: 寸法由来の差だけを受理し、内容・途中の構成は残す。
+// #764 の決定: 案内の文言・途中の空行・空白行・折り返しは入力欄の判定に使わない。
 const footerCases = [
   ['幅増加', ['────', '? for shortcuts'], ['────────', '? for shortcuts'], true],
   ['幅減少', ['────────', '? for shortcuts'], ['────', '? for shortcuts'], true],
@@ -381,16 +391,23 @@ const footerCases = [
   ['空白タブの末尾行', ['────', '? for shortcuts'], ['────', '? for shortcuts', ' ', '\t', ' \t'], true],
   ['幅高さ増加', ['────', '? for shortcuts'], ['────────', '? for shortcuts', '', ' '], true],
   ['幅高さ減少', ['────────', '? for shortcuts', '', ' '], ['────', '? for shortcuts'], true],
-  ['文言変更', ['────', '? for shortcuts'], ['────', 'ctrl+c to cancel'], false],
-  ['途中の空行', ['────', '? for shortcuts'], ['────', '', '? for shortcuts'], false],
-  ['途中の空白行', ['────', '? for shortcuts'], ['────', ' \t', '? for shortcuts'], false],
+  ['文言変更', ['────', '? for shortcuts'], ['────', 'ctrl+c to cancel'], true],
+  ['途中の空行', ['────', '? for shortcuts'], ['────', '', '? for shortcuts'], true],
+  ['途中の空白行', ['────', '? for shortcuts'], ['────', ' \t', '? for shortcuts'], true],
+  ['権限モード変更', ['────', '⏵⏵ bypass permissions on'], ['────', '⏸ plan mode on'], false],
+  ['確認画面', ['────', '? for shortcuts'], ['────', 'Enter to confirm · Esc to cancel'], false],
+  ['選択画面', ['────', '? for shortcuts'], ['────', '❯ 1. Continue', 'Enter to select'], false],
+  ['お知らせ出現', ['────', '? for shortcuts'], ['────', '• Update available'], true],
+  ['tmux案内消失', ['────', 'tmux focus-events on'], ['────', '? for shortcuts'], true],
+  ['お知らせと罫線追加', ['────', '? for shortcuts'], ['────', '────', '• Update available'], false],
+  ['お知らせとモード変更', ['────', '⏵⏵ bypass permissions on'], ['────', '⏸ plan mode on', '• Update available'], false],
   ['罫線種類', ['────', '? for shortcuts'], ['━━━━', '? for shortcuts'], false],
   ['罫線追加', ['────', '? for shortcuts'], ['────', '────', '? for shortcuts'], false],
   ['罫線削除', ['────', '? for shortcuts'], ['? for shortcuts'], false],
-  ['文言折り返し', ['────', '? for shortcuts'], ['────', '? for', 'shortcuts'], false],
+  ['文言折り返し', ['────', '? for shortcuts'], ['────', '? for', 'shortcuts'], true],
 ];
 const footerScreen = (text, id, tail) => screen(text, id, {
-  lines: [{ text: `❯ ${text}` }, ...tail.map(text => ({ text }))],
+  lines: [{ text: '────' }, { text: `❯ ${text}` }, ...tail.map(text => ({ text }))],
 });
 for (const [name, before, after, accepted] of footerCases) {
   for (const abort of [false, true]) test(`照合表: ${name}（取りやめ: ${abort}）`, async () => {
@@ -407,7 +424,7 @@ for (const [name, before, after, accepted] of footerCases) {
 for (const abort of [false, true]) {
   for (const mixed of [false, true]) test(`上下移動・本文折り返し（混入: ${mixed}、取りやめ: ${abort}）`, async () => {
     const moved = screen('依頼', 'b', { cursorY: 2, cursorX: 3,
-      lines: ['', '❯ 依', mixed ? '頼と利用者の文' : '頼', '────', '? for shortcuts', ''].map(text => ({ text })),
+      lines: ['────', '❯ 依', mixed ? '頼と利用者の文' : '頼', '────', '? for shortcuts', ''].map(text => ({ text })),
     });
     const h = harness({ echoes: [moved] });
     let checks = 0;
@@ -417,6 +434,16 @@ for (const abort of [false, true]) {
     assert.equal(h.enters.length, !mixed && !abort ? 1 : 0);
   });
 }
+
+for (const abort of [false, true]) test(`上の罫線が消えれば消去も送信もしない（取りやめ: ${abort}）`, async () => {
+  const missing = screen('依頼', 'b');
+  missing.lines[0].text = '';
+  const h = harness({ echoes: [missing] });
+  let checks = 0;
+  assert.equal(await h.deliver('1', '依頼', screen(''), { shouldContinue: () => !abort || ++checks === 1 }), 'unconfirmed');
+  assert.equal(h.writes.includes('\x15'), false);
+  assert.equal(h.enters.length, 0);
+});
 
 // 安藤案を独立した基準として、照合表の全フッターを比較する。
 test('照合表の正規化が安藤案と一致する', () => {

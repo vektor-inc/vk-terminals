@@ -182,6 +182,7 @@ test('128 render はサイドバーを外さず後続だけを交換し、未接
     renderGrid: () => ui.document.createElement('main'), internalBrowserSidebar: ui.document.createElement('aside'),
     ensureAddonWidgetView: noop, syncInternalBrowserLayout: noop, renderPaneStash: noop,
     setSidebarWidth: noop, getSidebarWidth: noop, getAllLeafIds: () => [], attachHiddenResidents: noop, observePanes: noop,
+    residentHandoffBands: new Map(),
   });
   ui.render();
   const main = ui.el('main');

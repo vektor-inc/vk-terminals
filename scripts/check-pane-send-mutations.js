@@ -12,6 +12,8 @@ for (const name of ['utils', 'tests', 'renderer']) fs.cpSync(path.join(root, nam
 fs.copyFileSync(path.join(root, 'main.js'), path.join(temporary, 'main.js'));
 // 一度に一つだけ安全条件を壊し、一時コピーだけを書き換える。
 const mutations = [
+  ['normalized permission mode', 'utils/paneSend.js', "mode[1].toLowerCase()", "line.trim()"],
+  ['named top border', 'utils/paneSend.js', ' || namedTop)', ')'],
   ["log regular file", "utils/paneSendLog.js", "!stat.isFile()", "false"],
   ["log single link", "utils/paneSendLog.js", "stat.nlink !== 1", "false"],
   ["log permissions", "utils/paneSendLog.js", "fsImpl.fchmodSync(fd, 0o600);", ""],
@@ -26,14 +28,14 @@ const mutations = [
   ['dim capture', 'renderer/paneSnapshot.js', 'dim: !!cell.isDim()', 'dim: false'],
   ['post-body current', 'utils/paneSend.js', '!guard.isCurrent(target, { agentGeneration: generation, screenIdentifier: echoed.screenIdentifier })', 'false'],
   ['fold number', 'utils/paneSend.js', 'Number(field.text.match(/#(\\d+)/)[1]) > Math.max(0, ...state.lines.flatMap(line => [...line.text.matchAll(/\\[Pasted text #(\\d+)/g)].map(m => Number(m[1]))))', 'true'],
-  ['footer change', 'utils/paneSend.js', "(field.footer !== originalField.footer && !(claudeFolded && field.footer.split('\\n').slice(1).filter(line => line.trim()).join('\\n').trim() === 'paste again to expand'))", 'false'],
+  ['footer change', 'utils/paneSend.js', "(!noticeOnly && field.footer !== originalField.footer\n    && !(claudeFolded && field.footer.split('\\n').slice(1).filter(line => line.trim()).join('\\n').trim() === 'paste again to expand'))", 'false'],
   ['whitespace draft', 'utils/paneSend.js', "if (!text && (state.cursorY > i || state.cursorX > prompt[0].length)) text = ' ';", ''],
   ['start delimiter random ID', 'utils/paneSend.js', '--- 依頼本文 ${id} ---', '--- 依頼本文 ---'],
   ['Codex below cursor', 'utils/paneSend.js', 'bodyEnd = lines.length - 2;', 'bodyEnd = state.cursorY + 1;'],
   ["footer folded guard", "utils/paneSend.js", "claudeFolded && field.footer.split", "true && field.footer.split"],
   ["footer wording", "utils/paneSend.js", "field.footer.split('\\n').slice(1).filter(line => line.trim()).join('\\n').trim() === 'paste again to expand'", "true"],
   ["clipped arrow", "utils/paneSend.js", "/^.*↑[ \\t]*(?:\\n|$)/.test(field.text)", "true"],
-  ["clipped end", "utils/paneSend.js", "normalizeInput(visibleTail).endsWith(normalizeInput(`--- 依頼本文 ${id} ここまで ---`))", "true"],
+  ["clipped end", "utils/paneSend.js", "normalizeInput(visibleTail).endsWith(normalizeInput(endMarker))", "true"],
   ["clipped tail", "utils/paneSend.js", "normalizeInput(text).endsWith(normalizeInput(visibleTail))", "true"],
   ["accepted empty", "utils/paneSend.js", "currentField.text === ''", "true"],
   ["accepted current", "utils/paneSend.js", "guard.isCurrent(target, currentScreen)", "true"],

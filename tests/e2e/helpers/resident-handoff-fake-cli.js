@@ -40,17 +40,21 @@ if (first) {
 }
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 let typed = '';
+let frozen = false;
 // 実際の Claude Code と同じ並び（入力枠・罫線・フッター）で描き、入力の判定が使えるようにする。長い入力は、全角を 2 桁として折り返した行ごとに置く。
 function draw() {
   const terminalCols = process.stdout.columns || 80;
-  const cols = Math.max(1, terminalCols - 2);
-  const rows = [''];
+  const cols = Math.max(1, terminalCols - 3);
+  let rows = [''];
   let width = 0;
-  for (const ch of typed) { const w = ch.charCodeAt(0) > 0x2e7f ? 2 : 1; if (width + w > cols) { rows.push(''); width = 0; } rows[rows.length - 1] += ch; width += w; }
+  for (const ch of typed) { if (ch === '\\n') { rows.push(''); width = 0; continue; } const w = ch.charCodeAt(0) > 0x2e7f ? 2 : 1; if (width + w > cols) { rows.push(''); width = 0; } rows[rows.length - 1] += ch; width += w; }
   // 実際の CLI と同じく、罫線とフッターは画面の下に固定し、入力が増えると上へ伸ばす（本文の照合が、フッターの位置の違いで外れないように）。
   const total = process.stdout.rows || 24;
+  rows = rows.slice(-Math.max(1, total - 3));
   const first = total - 1 - rows.length;
   let out = '\x1b[?2004h\x1b[2J\x1b[H' + 'FAKE-HANDOFF id=' + id;
+  // 入力域の直上にも罫線を置き、会話本文と区別する。
+  out += '\x1b[' + (first - 1) + ';1H\x1b[2K' + '─'.repeat(terminalCols);
   rows.forEach((row, index) => { out += '\x1b[' + (first + index) + ';1H' + (index === 0 ? '❯ ' : '  ') + (typed ? row : '\x1b[2mAsk anything\x1b[22m'); });
   out += '\x1b[' + (total - 1) + ';1H' + '─'.repeat(terminalCols) + '\x1b[' + total + ';1H  ? for shortcuts';
   out += '\x1b[' + (total - 2) + ';' + (3 + width) + 'H';
@@ -61,6 +65,10 @@ process.stdout.on('resize', draw);
 const decoder = new (require('string_decoder').StringDecoder)('utf8');
 process.stdin.on('data', data => {
   if (data.includes(3)) process.exit(0);
+  // 依頼の貼り付け途中に入力が止まった状態を再現する。
+  if (!fs.existsSync(path.join(home, 'freeze-handoff'))) frozen = false;
+  if (frozen) return;
+  if (fs.existsSync(path.join(home, 'freeze-handoff')) && data.includes(Buffer.from('\\x1b[200~'))) frozen = true;
   const text = decoder.write(data).replace(/\\x1b\\[20[01]~/g, '');
   for (const ch of text) {
     if (ch === '\\x15') typed = '';

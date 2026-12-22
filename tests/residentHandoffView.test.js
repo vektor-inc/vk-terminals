@@ -73,6 +73,7 @@ test('止められた端末への入力は、文字・貼り付けだけを書�
 function fakeDocument() {
   class El {
     constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.dataset = {}; this.attrs = {}; this.hidden = false; this._text = ''; this.value = ''; }
+    getBoundingClientRect() { return { top: 0 }; }
     set textContent(value) { this._text = String(value); this._detachAll(); this.children = []; }
     get textContent() { return this._text + this.children.map(child => (typeof child === 'string' ? child : child.textContent)).join(''); }
     // ブラウザーと同じく、フォーカスのある要素を含む部品を取り外す・動かすと、フォーカスは失われる（activeElement が空になる）。
@@ -122,7 +123,7 @@ function makeBand(overrides = {}) {
   const calls = { add: [], now: [], removed: [] };
   const store = View.createDraftStore();
   const draft = () => store.text;
-  const band = View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry() {}, onDismiss() {},
+  const band = View.createBand(fakeDocument(), { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {},
     onAdd: async text => { calls.add.push(text); return { ok: true }; }, onSendNow: async text => { calls.now.push(text); return { ok: true }; },
     onRemove: id => calls.removed.push(id), ...overrides });
   return { band, calls, draft, store };
@@ -165,7 +166,7 @@ test('段階 2/2 に入った・出たときの知らせ（フォーカスの移
   const log = [];
   const doc = fakeDocument();
   const store = View.createDraftStore();
-  const band = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => log.push('leave') });
+  const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => log.push('leave') });
   const hooks = { onEnterSwitching: () => log.push('enter') };
   band.update(running(), hooks);
   band.update(switching(), hooks);
@@ -283,7 +284,7 @@ function sharedBands() {
   const store = typeof View.createDraftStore === 'function' ? View.createDraftStore() : null;
   const calls = { add: [] };
   const gate = {};
-  const handlers = { agentId: 'one', getDraft: () => legacy, setDraft: text => { legacy = text; }, ...(store ? { draft: store } : {}), onRetry() {}, onDismiss() {},
+  const handlers = { agentId: 'one', retryMinimumMs: 0, getDraft: () => legacy, setDraft: text => { legacy = text; }, ...(store ? { draft: store } : {}), onRetry() {}, onDismiss() {},
     onAdd: text => { calls.add.push(text); return new Promise(resolve => { gate.release = () => resolve({ ok: true }); }); }, onSendNow: async () => ({ ok: true }), onRemove() {} };
   const document = fakeDocument();
   return { make: () => View.createBand(document, handlers), shared: () => (store ? store.text : legacy), calls, gate };
@@ -346,7 +347,7 @@ test('U14: 「今すぐやり直す」を断られた理由が上の 2 つ以外
   for (let i = 0; i < 5; i += 1) {
     await band.retry.click();
     assert.equal(band.retryNote.hidden, false, `${i} 回目`);
-    assert.match(band.retryNote.textContent, generic);
+    assert.match(band.retryNote.textContent, i === 0 ? /状態を保存できなかった/ : generic);
   }
   await band.retry.click();
   assert.match(band.retryNote.textContent, generic, 'ok が true 以外の形でも理由を示す');
@@ -358,7 +359,7 @@ test('U14: 「今すぐやり直す」を断られた理由が上の 2 つ以外
   assert.match(thrown.band.retryNote.textContent, generic, '呼び出しが例外でも示す');
 });
 
-test('U14（続き）: 理由の文は、同じ帯のまま状態の通知が届いても消えず、帯の種類が変わったとき・やり直しを押したとき・帯を閉じたときに消える（「引き継げませんでした」の帯でも）', async () => {
+test('U14（続き）: 理由の文は、同じ帯のまま状態の通知が届いても消えず、帯の種類が変わったとき・やり直しに成功したとき・帯を閉じたときに消える（「引き継げませんでした」の帯でも）', async () => {
   const results = [{ ok: false, reason: 'save-failed' }, { ok: true }, { ok: false, reason: 'unconfirmed' }];
   const { band } = makeBand({ onRetry: async () => results.shift() });
   const failed = () => running({ handoffNotice: 'failed' });
@@ -419,7 +420,7 @@ test('上限を超えて預かれなかった入力（本体の拒否の連番�
 
 test('本体の拒否の連番: 画面の読み直し（新しい共有の入れ物）で、古い連番を新しい拒否と取り違えない。連番が戻ったら基準を取り直す', () => {
   const doc = fakeDocument();
-  const fresh = () => { const store = View.createDraftStore(); return { store, band: View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} }) }; };
+  const fresh = () => { const store = View.createDraftStore(); return { store, band: View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} }) }; };
   const first = fresh();
   first.band.update(switching({ heldInputRejections: 7 })); // 読み直したあとの最初の状態は、古い拒否
   assert.equal(first.store.tooLong, false);
@@ -432,10 +433,10 @@ test('本体の拒否の連番: 画面の読み直し（新しい共有の入れ
   assert.equal(first.store.tooLong, true);
 });
 
-test('A22: 「今すぐやり直す」の理由と実行中は、共有の入れ物に持ち、帯が作り直されても同じ通知なら復元され、種類が変わる・押す・閉じると消える', async () => {
+test('A22: 「今すぐやり直す」の理由と実行中は、共有の入れ物に持ち、帯が作り直されても同じ通知なら復元され、種類が変わる・成功する・閉じると消える', async () => {
   const store = View.createDraftStore();
   const results = [{ ok: false, reason: 'save-failed' }, { ok: true }];
-  const make = () => View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry: async () => results.shift(), onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const make = () => View.createBand(fakeDocument(), { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry: async () => results.shift(), onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   const first = make();
   first.update(running({ handoffNotice: 'failed' }));
   await first.retry.click();
@@ -457,7 +458,7 @@ test('A22: 実行中の印も共有する（作り直した帯でも二重に押
   let release;
   const gate = new Promise(resolve => { release = resolve; });
   let calls = 0;
-  const make = () => View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry: async () => { calls += 1; await gate; return { ok: true }; }, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const make = () => View.createBand(fakeDocument(), { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry: async () => { calls += 1; await gate; return { ok: true }; }, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   const first = make();
   first.update(running({ handoffNotice: 'failed' }));
   const pressing = first.retry.click();
@@ -625,7 +626,7 @@ test('A22（6 回目）: 描き直し（update）で共有の入れ物を書き�
   const store = View.createDraftStore();
   let finish;
   const late = new Promise(resolve => { finish = resolve; });
-  const old = View.createBand(fakeDocument(), { agentId: 'one', draft: store, onRetry: () => late, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const old = View.createBand(fakeDocument(), { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry: () => late, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   old.update(running({ handoffNotice: 'failed' }));
   const pressing = old.retry.click();
   old.update(running({ handoffNotice: 'request-unconfirmed' })); // 通知の種類が変わった
@@ -675,7 +676,7 @@ test('A35・A36 と同じ根: 変換の終わり方 × 変換中に起きるこ�
     const store = View.createDraftStore();
     const other = View.createDraftStore();
     let returned = 0;
-    const make = () => View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { returned += 1; } });
+    const make = () => View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { returned += 1; } });
     let band = make();
     const first = band;
     band.update(switching());
@@ -784,7 +785,7 @@ test('10 回目の根: 開始の状態（送信の応答待ち・変換中・保
     const origNotify = store.notify;
     store.notify = () => { origNotify(); if (store.batchDepth === 0) trace.push(composeVisible()); };
     const removals = [];
-    const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove: id => removals.push({ id, settled: false }),
+    const handlers = { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove: id => removals.push({ id, settled: false }),
       onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })),
       onReturnFocus: () => { ctx.returns += 1; doc.activeElement = terminal; } };
     let band = View.createBand(doc, handlers);
@@ -974,7 +975,7 @@ test('10 回目の根: 開始の状態（送信の応答待ち・変換中・保
 test('A38: 完了後に変換の終わり・欄の破棄で預からなかった入力の知らせは、作り直した欄の初回の描画にも出る。2/2 から抜けた 1 回だけ下ろす', () => {
   const doc = fakeDocument();
   const store = View.createDraftStore();
-  const make = () => View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const make = () => View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   let band = make();
   band.update(switching());
   band.textarea.input('a'.repeat(3999));
@@ -1002,7 +1003,7 @@ test('A39: 送信の応答を待つ間に変換を始め、成功のあとに取
     const store = View.createDraftStore();
     const sent = [];
     let release;
-    const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onRemove() {}, onSendNow: text => { sent.push(text); return new Promise(resolve => { release = () => resolve({ ok: true }); }); } };
+    const handlers = { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onRemove() {}, onSendNow: text => { sent.push(text); return new Promise(resolve => { release = () => resolve({ ok: true }); }); } };
     const band = View.createBand(doc, handlers);
     band.update(running({ handoffNotice: 'done' }));
     doc.activeElement = band.textarea;
@@ -1027,7 +1028,7 @@ test('A40: 引き継ぎ後に書く欄が閉じたとき、欄（または中の
     const doc = fakeDocument();
     const store = View.createDraftStore();
     const log = [];
-    const band = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => log.push('return') });
+    const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => log.push('return') });
     band.update(running({ handoffNotice: 'done' }));
     band.textarea.input('文');
     return { doc, band, log, store };
@@ -1057,7 +1058,7 @@ test('知らせは、段階 2/2 でなければ利用者が次の入力をする
     const doc = fakeDocument();
     const store = View.createDraftStore();
     const sends = [];
-    const band = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {},
+    const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove() {},
       onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) });
     return { doc, store, sends, band };
   };
@@ -1136,7 +1137,7 @@ test('知らせは、段階 2/2 でなければ利用者が次の入力をする
   { // 欄が作り直されても知らせは残る（A38 の動きを保つ）
     const { doc, store, band } = afterDone();
     band.destroy();
-    const again = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }) });
+    const again = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }) });
     again.update(running({ handoffNotice: 'done' }));
     assert.equal(again.overflowNote.hidden, false);
   }
@@ -1148,7 +1149,7 @@ const queueState = (items, extra = {}) => switching({ pendingTexts: items.map(it
 test('A45: 送信待ち一覧の更新（1 件目が送信中になる・配達されて消える・追加される）で、残っている行のボタンは付け直されず、フォーカスが残る', () => {
   const doc = fakeDocument();
   const store = View.createDraftStore();
-  const band = View.createBand(doc, { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   band.update(queueState([{ id: 'a', text: '一つ目' }, { id: 'b', text: '二つ目' }]));
   const [firstLi, secondLi] = band.queue.children;
   const secondButton = secondLi.children[2];
@@ -1172,7 +1173,7 @@ test('A45: 送信待ち一覧の更新（1 件目が送信中になる・配達�
 
 test('A45: 並び順が変わるときも、フォーカスのある行を付け直さない', () => {
   const doc = fakeDocument();
-  const band = View.createBand(doc, { agentId: 'one', draft: View.createDraftStore(), onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
+  const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: View.createDraftStore(), onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {} });
   band.update(queueState([{ id: 'a', text: 'A' }, { id: 'b', text: 'B' }, { id: 'c', text: 'C' }]));
   const buttonOf = id => band.queue.children.find(li => li.children[1].textContent === id).children[2];
   const focus = buttonOf('B');
@@ -1189,7 +1190,7 @@ test('A45: フォーカスのある行そのものが消えるときは、次の
   const make = () => {
     const doc = fakeDocument();
     const log = [];
-    const band = View.createBand(doc, { agentId: 'one', draft: View.createDraftStore(), onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { log.push('terminal'); doc.activeElement = { name: 'terminal' }; } });
+    const band = View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: View.createDraftStore(), onRetry() {}, onDismiss() {}, onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { log.push('terminal'); doc.activeElement = { name: 'terminal' }; } });
     return { doc, band, log };
   };
   const items = [{ id: 'a', text: 'A' }, { id: 'b', text: 'B' }, { id: 'c', text: 'C' }];
@@ -1221,7 +1222,7 @@ test('A46: 送信が断られた理由は共有の入れ物に置き、応答を
   const doc = fakeDocument();
   const store = View.createDraftStore();
   const sends = [];
-  const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) };
+  const handlers = { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) };
   const first = View.createBand(doc, handlers);
   first.update(running({ handoffNotice: 'done' }));
   first.textarea.input('送る文');
@@ -1246,7 +1247,7 @@ test('A46: 応答を待つ間に欄が作り直され、本文が変わってか
   const doc = fakeDocument();
   const store = View.createDraftStore();
   const sends = [];
-  const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) };
+  const handlers = { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: text => new Promise(resolve => sends.push({ text, resolve })) };
   const first = View.createBand(doc, handlers);
   first.update(running({ handoffNotice: 'done' }));
   first.textarea.input('最初の文');
@@ -1292,7 +1293,7 @@ test('A46: 「済んだら送る」が成功したあとの欄へのフォーカ
   const doc = fakeDocument();
   const store = View.createDraftStore();
   const sends = [];
-  const handlers = { agentId: 'one', draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: async () => ({ ok: true }) };
+  const handlers = { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onRemove() {}, onAdd: text => new Promise(resolve => sends.push({ text, resolve })), onSendNow: async () => ({ ok: true }) };
   const first = View.createBand(doc, handlers);
   first.update(switching());
   first.textarea.input('文');
@@ -1320,4 +1321,299 @@ test('引き継ぎ中でない通常の待機中でも、預かった入力が�
   assert.equal(band.textarea.value, store.text, '文字が見える');
   assert.equal(View.dockModel(state, true).switching, false);
   assert.equal(View.dockModel(state, true).compose, true);
+});
+
+test('#764 結果の時刻・連続回数・読み上げと確認中の保持', async () => {
+  const draft = View.createDraftStore();
+  let release;
+  let next = async () => ({ ok: false, reason: 'busy' });
+  const band = View.createBand(fakeDocument(), { agentId: 'one', draft, retryMinimumMs: 0, onRetry: () => next(), onDismiss() {} });
+  band.update(running({ handoffNotice: 'request-unconfirmed' }));
+  await band.retry.click();
+  assert.match(band.retryNote.textContent, /\d{2}:\d{2}:\d{2} の結果/);
+  assert.equal(draft.retryCount, 1);
+  const previous = band.retryNote.textContent;
+  assert.equal(band.retryNote.attrs.role, undefined);
+  assert.equal(band.retryStatus.attrs['aria-atomic'], 'true');
+  let rewrites = 0;
+  const replace = band.retryNote.replaceChildren.bind(band.retryNote);
+  band.retryNote.replaceChildren = (...args) => { rewrites += 1; replace(...args); };
+  band.update(running({ handoffNotice: 'request-unconfirmed' }));
+  assert.equal(rewrites, 0, '同じ内容の描画では DOM を書き換えない');
+  next = () => new Promise(resolve => { release = resolve; });
+  const pressed = band.retry.click();
+  assert.equal(band.retry.textContent, '確認中…');
+  assert.equal(band.retry.attrs['aria-disabled'], 'true');
+  assert.equal(band.retryNote.textContent, previous);
+  assert.equal(band.retryStatus.textContent, '');
+  release({ ok: false, reason: 'waiting' });
+  await pressed;
+  assert.equal(draft.retryCount, 2);
+  assert.match(band.retryNote.textContent, /（2回目）/);
+  assert.match(band.retryNote.textContent, /答える確認が見当たらない/);
+  assert.equal(band.retryStatus.textContent, band.retryNote.textContent);
+  assert.equal(band.retryStatus.attrs.role, 'status');
+  band.update(running({ handoffNotice: 'failed' }));
+  assert.equal(draft.retryCount, 0);
+});
+test('#764 確認中表示は既定で最低400ms保つ', async () => {
+  const band = View.createBand(fakeDocument(), { agentId: 'one', onRetry: async () => ({ ok: true }), onDismiss() {} });
+  band.update(running({ handoffNotice: 'failed' }));
+  const start = Date.now();
+  await band.retry.click();
+  assert.ok(Date.now() - start >= 390);
+  assert.equal(band.retry.textContent, '今すぐやり直す');
+});
+
+for (const reason of ['busy', 'waiting', 'unconfirmed', 'unsettled']) test('#764 review 再開の影響を案内: ' + reason, async () => {
+  const band = View.createBand(fakeDocument(), { agentId: 'one', draft: View.createDraftStore(), retryMinimumMs: 0, onRetry: async () => ({ ok: false, reason }) });
+  band.update(running({ handoffNotice: 'request-unconfirmed' }));
+  await band.retry.click();
+  await band.retry.click();
+  assert.match(band.retryNote.textContent, /入力欄の送っていない文字/);
+  if (reason === 'unsettled') {
+    assert.match(band.retryNote.textContent, /表示が変わり続けている/);
+    assert.doesNotMatch(band.retryNote.textContent, /処理を中断してよければ/);
+  }
+});
+
+
+test('本文の上限: 通常・下部の欄・両立できない高さ', () => {
+  assert.equal(View.bodyHeightLimit(350, 30, 56), 124);
+  assert.equal(View.bodyHeightLimit(350, 130, 56), 50);
+  assert.equal(View.bodyHeightLimit(170, 100, 56), 50);
+});
+
+test('本文の領域属性: あふれた時だけ付け、フォーカスが離れてから外す', () => {
+  const doc = fakeDocument();
+  const body = doc.createElement('div');
+  body.scrollHeight = 151; body.clientHeight = 100;
+  View.syncBodyRegion(body, doc);
+  assert.deepEqual(body.attrs, { tabindex: '0', role: 'region', 'aria-label': '引き継ぎの案内の本文' });
+  body.focus(); body.scrollHeight = 101;
+  View.syncBodyRegion(body, doc);
+  assert.equal(body.attrs.tabindex, '0');
+  doc.activeElement = null;
+  View.syncBodyRegion(body, doc);
+  assert.deepEqual(body.attrs, {});
+});
+
+test('読む位置: 新結果と種類変更だけ動かし、確認中・状態通知・サイズ変更では保つ', () => {
+  const body = { scrollTop: 24, getBoundingClientRect: () => ({ top: 10 }) };
+  const noteElement = { getBoundingClientRect: () => ({ top: 80 }) };
+  const previous = { kind: 'unconfirmed', note: '' };
+  View.syncBodyScroll(body, noteElement, 'unconfirmed', '結果1', previous);
+  assert.equal(body.scrollTop, 94);
+  body.scrollTop = 17;
+  for (let i = 0; i < 3; i++) View.syncBodyScroll(body, noteElement, 'unconfirmed', '結果1', previous);
+  assert.equal(body.scrollTop, 17);
+  View.syncBodyScroll(body, noteElement, 'unconfirmed', '結果2', previous);
+  assert.equal(body.scrollTop, 87);
+  View.syncBodyScroll(body, noteElement, 'failed', '', previous);
+  assert.equal(body.scrollTop, 0);
+  body.scrollTop = 9;
+  View.syncBodyScroll(body, noteElement, 'failed', '', previous);
+  assert.equal(body.scrollTop, 9);
+});
+
+
+test('帯の描画で下部の欄と見出しを引き、Observerを破棄し、同じ上限を書き戻さない', () => {
+  const doc = fakeDocument();
+  let observer;
+  doc.defaultView = {
+    getComputedStyle: child => ({ position: child.position || 'static' }),
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; this.targets = []; this.disconnects = 0; observer = this; }
+      observe(target) { this.targets.push(target); }
+      disconnect() { this.disconnects++; this.targets = []; }
+    },
+  };
+  const draft = View.createDraftStore();
+  const band = View.createBand(doc, { agentId: 'one', draft });
+  const body = band.element.children[0];
+  let writes = 0; let maxHeight;
+  body.style = { get maxHeight() { return maxHeight; }, set maxHeight(value) { writes++; maxHeight = value; } };
+  body.offsetHeight = 100; body.clientHeight = 100; body.scrollHeight = 180;
+  band.element.offsetHeight = 156;
+  band.dock.offsetHeight = 100;
+  const pane = { clientHeight: 350, children: [band.element, band.dock,
+    { offsetHeight: 30 }, { offsetHeight: 500, position: 'absolute' },
+    { offsetHeight: 500, position: 'fixed' }, { offsetHeight: 140, terminal: true }, { offsetHeight: 0 }] };
+  for (const child of pane.children) child.classList = { contains: name => name === 'term-container' && child.terminal };
+  band.element.parentElement = pane;
+  band.update(running({ handoffNotice: 'failed' }));
+  assert.equal(maxHeight, '50px');
+  assert.deepEqual(observer.targets, [pane, band.dock, pane.children[2], pane.children[6]]);
+  observer.callback();
+  assert.equal(writes, 1);
+  band.dock.offsetHeight = 0;
+  observer.callback();
+  assert.equal(maxHeight, '124px');
+  assert.equal(writes, 2);
+  band.update(running());
+  assert.equal(writes, 2, '隠れている帯は測らない');
+  band.destroy();
+  assert.equal(observer.targets.length, 0);
+});
+
+// 高さとスクロールのブラウザーの制約だけを再現し、実際の帯の描画を通す。
+function scrollBandFixture(draft = View.createDraftStore(), height = 350) {
+  const doc = fakeDocument();
+  let observer;
+  doc.defaultView = {
+    getComputedStyle: child => ({ position: child.position || 'static' }),
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; this.targets = new Set(); this.disconnects = 0; observer = this; }
+      observe(target) { this.targets.add(target); }
+      disconnect() { this.disconnects++; this.targets.clear(); }
+    },
+  };
+  const band = View.createBand(doc, { agentId: 'one', draft });
+  const body = band.element.children[0];
+  body.style = {}; body.offsetHeight = 100; body.clientHeight = 100; body.scrollHeight = 400;
+  let top = 0;
+  Object.defineProperty(body, 'scrollTop', { get: () => top, set: value => { top = Math.max(0, Math.min(value, body.scrollHeight - body.clientHeight)); } });
+  body.getBoundingClientRect = () => ({ top: 0 });
+  band.retryNote.getBoundingClientRect = () => ({ top: 125 - body.scrollTop });
+  band.element.offsetHeight = 156;
+  band.dock.offsetHeight = 0;
+  const room = { offsetHeight: 30 };
+  const pane = { clientHeight: height, children: [band.element, band.dock, room] };
+  for (const child of pane.children) child.classList = { contains: () => false };
+  band.element.parentElement = pane;
+  const state = running({ handoffNotice: 'request-unconfirmed' });
+  band.update(state);
+  const result = () => draft.setRetryNote('結果', 'unconfirmed', 'unconfirmed');
+  return { doc, draft, band, body, pane, room, observer, state, result };
+}
+
+test('描画: 見えている新結果は先頭へ、短い結果は末尾まで送る', () => {
+  const f = scrollBandFixture();
+  f.result();
+  assert.equal(f.body.scrollTop, 125);
+  f.body.scrollHeight = 170;
+  f.result();
+  assert.equal(f.body.scrollTop, 70);
+});
+
+test('描画: 高さ0で届いた新結果は最初の表示で先頭へ合わせる', () => {
+  const f = scrollBandFixture();
+  f.pane.clientHeight = 0;
+  f.result();
+  assert.equal(f.body.scrollTop, 0);
+  f.pane.clientHeight = 350;
+  f.observer.callback();
+  assert.equal(f.body.scrollTop, 125);
+});
+
+test('描画: 初回の帯も高さ0で結果が届けば最初の表示で結果へ合わせる', () => {
+  const f = scrollBandFixture(View.createDraftStore(), 0);
+  f.result();
+  f.pane.clientHeight = 350; f.band.sync();
+  assert.equal(f.body.scrollTop, 125);
+});
+
+test('描画: 同じ結果の再描画・サイズ変更・確認中は読む位置を保つ', () => {
+  const f = scrollBandFixture(); f.result();
+  f.body.scrollTop = 42; f.body.fire('scroll');
+  f.band.update(f.state);
+  f.pane.clientHeight = 360; f.observer.callback();
+  f.draft.setRetrying(true);
+  assert.equal(f.body.scrollTop, 42);
+});
+
+test('描画: 同じ帯と結果の部品を高さ0で作り直しても読む位置を復元する', () => {
+  const f = scrollBandFixture(); f.result();
+  f.body.scrollTop = 63; f.body.fire('scroll'); f.band.destroy();
+  const next = scrollBandFixture(f.draft, 0);
+  next.pane.clientHeight = 0;
+  next.band.update(next.state);
+  next.pane.clientHeight = 350; next.band.sync();
+  assert.equal(next.body.scrollTop, 63);
+});
+
+test('描画: 帯の種類や別の通知へ替わったら先頭へ戻す', () => {
+  const f = scrollBandFixture(); f.result();
+  f.band.update(running({ handoffNotice: 'failed' }));
+  assert.equal(f.body.scrollTop, 0);
+  f.body.scrollTop = 40; f.body.fire('scroll');
+  f.pane.clientHeight = 0;
+  f.band.update(running());
+  f.band.update(running({ handoffNotice: 'failed' }));
+  f.pane.clientHeight = 350; f.band.sync();
+  assert.equal(f.body.scrollTop, 0);
+});
+
+test('描画: 下部の欄がある経路でも上限・読む位置・領域属性を同期し、blurで属性を外す', () => {
+  const f = scrollBandFixture();
+  f.draft.setText('下書き');
+  f.result();
+  assert.equal(f.band.dock.hidden, false);
+  assert.equal(f.body.style.maxHeight, '124px');
+  assert.equal(f.body.scrollTop, 125);
+  assert.equal(f.body.attrs.role, 'region');
+  assert.equal(f.body.attrs.tabindex, '0');
+  assert.equal(f.body.attrs['aria-label'], '引き継ぎの案内の本文');
+  f.body.focus(); f.body.scrollHeight = 100; f.band.sync();
+  assert.equal(f.body.attrs.role, 'region');
+  f.doc.activeElement = null; f.body.fire('blur');
+  assert.deepEqual(f.body.attrs, {});
+});
+
+test('描画: 未配置・非表示・高さ0では測らず、親の交換と破棄で監視を解除する', () => {
+  const f = scrollBandFixture();
+  assert.ok(f.observer.targets.has(f.room));
+  const disconnects = f.observer.disconnects;
+  for (let i = 0; i < 3; i++) f.observer.callback();
+  assert.equal(f.observer.disconnects, disconnects, '同じ対象で監視を張り直して通知を繰り返さない');
+  f.room.offsetHeight = 60; f.observer.callback();
+  assert.equal(f.body.style.maxHeight, '94px');
+  f.band.element.parentElement = null; f.band.sync();
+  f.band.element.parentElement = f.pane;
+  f.pane.clientHeight = 0; f.band.sync();
+  assert.equal(f.body.style.maxHeight, '94px');
+  f.pane.clientHeight = 500; f.band.update(running());
+  assert.equal(f.body.style.maxHeight, '94px');
+  const nextPane = { ...f.pane, children: [f.band.element, f.band.dock] };
+  f.band.element.parentElement = nextPane; f.band.update(f.state);
+  assert.ok(!f.observer.targets.has(f.pane));
+  assert.ok(!f.observer.targets.has(f.room));
+  assert.ok(f.observer.targets.has(nextPane));
+  f.band.destroy();
+  assert.equal(f.observer.targets.size, 0);
+});
+
+test('renderは画面へ取り付けた帯を端末のfit予約より前に同期する', () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../renderer/app.js'), 'utf8');
+  const start = source.indexOf('function render()');
+  const end = source.indexOf('\n}\n', start) + 2;
+  const f = scrollBandFixture(View.createDraftStore(), 0);
+  f.result();
+  assert.equal(f.body.style.maxHeight, undefined, '取り付け前は測れない');
+  const events = [];
+  const root = {
+    classList: { toggle() {} },
+    replaceChildren() { events.push('mount'); f.pane.clientHeight = 350; },
+  };
+  f.band.element.isConnected = true;
+  const detached = { element: { isConnected: false }, sync: () => assert.fail('未配置は同期しない') };
+  const noop = () => {};
+  // アプリのrender全体を実行し、端末監視を始める前に帯の上限と結果が確定することを確かめる。
+  vm.runInNewContext(source.slice(start, end) + '; render();', {
+    schedulePaneLayoutSave: noop, hideTermLinkTooltip: noop,
+    document: { getElementById: () => root }, sidebarOpen: false, ensureSidebar: () => ({}),
+    paneFocusMode: null, renderGrid: () => ({}), tree: {}, setupPanel: null, internalBrowserSidebar: {},
+    ensureAddonWidgetView: noop, syncInternalBrowserLayout: noop, renderPaneStash: noop,
+    setSidebarWidth: noop, getSidebarWidth: noop, getAllLeafIds: () => [], terminals: {},
+    attachHiddenResidents: () => events.push('attach'),
+    residentHandoffBands: new Map([['a', f.band], ['b', detached]]), residentSidebar: null,
+    observePanes() {
+      events.push('observe');
+      assert.equal(f.body.style.maxHeight, '124px');
+      assert.equal(f.body.scrollTop, 125);
+    },
+  });
+  assert.deepEqual(events, ['mount', 'attach', 'observe']);
 });

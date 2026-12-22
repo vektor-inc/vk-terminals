@@ -38,8 +38,8 @@ function fixture(overrides = {}) {
     setTime: value => { time = value; }, setLive: value => { live = value; }, setScreen: value => { idle = value; } };
 }
 function idleScreen(text = '', engine = 'claude') {
-  return { engine, status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2 + text.length, cursorY: 0,
-    lines: [{ text: `${engine === 'claude' ? '❯' : '›'} ${text}` }, { text: '────' }, { text: '? for shortcuts' }] };
+  return { engine, status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2 + text.length, cursorY: engine === 'claude' ? 1 : 0,
+    lines: [...(engine === 'claude' ? [{ text: '────' }] : []), { text: `${engine === 'claude' ? '❯' : '›'} ${text}` }, { text: '────' }, { text: '? for shortcuts' }] };
 }
 
 test('定義ごとに一度だけ起動し、停止と会話はランタイムを作り直しても残る', async () => {

@@ -22,7 +22,7 @@ if (resident) {
   const id = args.includes('--resume') ? args[args.indexOf('--resume')+1] : args[0]==='resume' ? args[1] : args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : crypto.randomUUID();
   if (engine === 'claude') { const dir=path.join(home,'.claude/projects',process.cwd().replace(/[^a-zA-Z0-9]/g,'-'));fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,id+'.jsonl'),'{}'); }
   else { const dir=path.join(home,'.codex/sessions/2026/12/18');fs.mkdirSync(dir,{recursive:true});const fd=fs.openSync(path.join(dir,'rollout-2026-12-18T00-00-00-'+id+'.jsonl'),'a');fs.writeSync(fd,JSON.stringify({type:'session_meta',payload:{id,source:'cli'}})+'\\n'); }
-  const draw = () => process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[HFAKE-RESIDENT '+id+'\\x1b[3;1H❯ ');
+  const draw = () => process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[HFAKE-RESIDENT '+id+(engine === 'claude' ? '\\x1b[2;1H────────────────────' : '')+'\\x1b[3;1H❯ '+(engine === 'claude' ? '\\x1b[4;1H────────────────────\\x1b[5;1H? for shortcuts\\x1b[3;3H' : ''));
   draw(); process.stdout.on('resize', draw);
   process.stdin.on('data', data => { if (data.includes(3)) process.exit(0); });
   // 本物の CLI と同じく、起動引数の MCP サーバー設定から、MCP サーバーを起動する。
@@ -80,12 +80,18 @@ if (resident) {
   let typed = ''; let pasting = null;
   // 入力枠は画面の下に固定する（本物の CLI と同じく、枠の下の区切り線と案内は動かず、入力が増えると枠が上へ伸びる）。
   const draw = () => {
-    const rows = typed ? typed.split('\\n') : [''];
+    const cols = Math.max(1, (process.stdout.columns || 80) - 2);
+    const wrap = line => { const rows = ['']; let width = 0; for (const ch of line) { const w = ch.charCodeAt(0) > 0x2e80 ? 2 : 1; if (width + w > cols) { rows.push(''); width = 0; } rows[rows.length - 1] += ch; width += w; } return rows; };
+    let rows = typed ? typed.split('\\n').flatMap(wrap) : [''];
     const total = process.stdout.rows || 24;
+    rows = rows.slice(-Math.max(1, total - 3));
     const start = total - 1 - rows.length;
-    let out = '\\x1b[?2004h\\x1b[2J\\x1b[HFAKE-WORK ' + process.pid + '\\x1b[' + start + ';1H❯\\u00a0' + rows[0];
+    let out = '\\x1b[?2004h\\x1b[2J\\x1b[HFAKE-WORK ' + process.pid;
+    // 作業ペインは Claude Code の上下の罫線を持つ入力欄を描く。
+    out += '\\x1b[' + (start - 1) + ';1H\\x1b[2K' + '─'.repeat(Math.min(24, process.stdout.columns || 80));
+    out += '\\x1b[' + start + ';1H❯\\u00a0' + rows[0];
     rows.slice(1).forEach((row, i) => { out += '\\x1b[' + (start + 1 + i) + ';1H' + row; });
-    out += '\\x1b[' + (total - 1) + ';1H────────────────────────\\x1b[' + total + ';1H  ⏵⏵ bypass permissions on (shift+tab to cycle)';
+    out += '\\x1b[' + (total - 1) + ';1H' + '─'.repeat(Math.min(24, process.stdout.columns || 80)) + '\\x1b[' + total + ';1H  ⏵⏵ bypass permissions on (shift+tab to cycle)';
     const last = rows[rows.length - 1];
     out += '\\x1b[' + (start + rows.length - 1) + ';' + ((rows.length === 1 ? 3 : 1) + [...last].reduce((n, c) => n + (c.charCodeAt(0) > 0x2e80 ? 2 : 1), 0)) + 'H';
     process.stdout.write(out);

@@ -2328,7 +2328,7 @@ button.sidebar-section-header:hover {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px 8px;
+  gap: 8px;
   padding: 12px;
   border-left: 3px solid #58a6ff;
   background-color: rgba(88, 166, 255, 0.1);
@@ -2354,8 +2354,19 @@ button.sidebar-section-header:hover {
   color: #f85149;
 }
 .resident-handoff-body {
+  /* 本文だけを送り、操作ボタンと端末の入力欄を画面内に残す。 */
+  position: relative;
+  min-height: 0;
+  overflow-y: auto;
   flex: 1 1 240px;
   min-width: 0;
+}
+.resident-handoff-body::-webkit-scrollbar {
+  width: 8px;
+}
+.resident-handoff-body::-webkit-scrollbar-thumb {
+  background: #8b949e;
+  border-radius: 4px;
 }
 .resident-handoff-title,
 .resident-handoff-text,
@@ -2446,6 +2457,7 @@ button.sidebar-section-header:hover {
   font: inherit;
   resize: vertical;
 }
+.resident-handoff-body:focus-visible,
 .resident-handoff-draft:focus-visible,
 .resident-handoff-button:focus-visible {
   outline: var(--vktm--outline--focus-ring);
@@ -5357,3 +5369,7 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 @container pane-header (max-width: 420px) {
   .pane-header:has(.pane-watch-badge:where(:not([hidden]))) .pane-id-badge { display: none; }
 }
+
+/* 理由の更新で端末の幅や操作名の折り返しを揺らさない。 */
+.resident-handoff-retry-note { margin-top: 6px; white-space: pre-line; }
+.resident-handoff-actions .resident-handoff-button:first-child { min-width: 10em; }

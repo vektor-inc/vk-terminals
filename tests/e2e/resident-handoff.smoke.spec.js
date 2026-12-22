@@ -423,7 +423,7 @@ test('「今すぐやり直す」が始められないときは、帯に理由�
     await retry.click();
     const note = win.locator('.resident-handoff-retry-note');
     await expect(note).toBeVisible();
-    await expect(note).toContainText('今は始められません。少し待ってから、もう一度「今すぐやり直す」を押してください。');
+    await expect(note).toContainText('状態を保存できなかったため、やり直しを始められませんでした。');
     await expect(retry).toBeVisible();
     // しばらく待っても（周期の更新が届いても）、理由の文は残る。同じ帯のまま通知が届く場合は、単体テスト（residentHandoffView.test.js）で確かめる。
     await win.waitForTimeout(1500);
@@ -543,5 +543,40 @@ test('停止の帯の「設定を開く」は、アプリ内ブラウザが閉�
     await expect(field).toBeVisible();
     await expect(field).toBeInViewport();
     await expect(field).toBeFocused();
+  } finally { if (running) await closeApp(running); }
+});
+
+// @title 最小ウィンドウで手動やり直しを繰り返す
+// @check 2回断られても端末の行数とボタンのクリック領域を保ち、入力を消して押し直すと帯が消える。
+test('600×400: 2回断られても端末とボタンを保ち、入力を消すとやり直せる', async () => {
+  let running;
+  try {
+    running = await start();
+    const { win, tmpHome } = running;
+    const freeze = path.join(tmpHome, 'freeze-handoff');
+    fs.writeFileSync(freeze, '');
+    await makeLong(running);
+    await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 90000 }).toBe('request-unconfirmed');
+    await expect.poll(async () => (await states(win))[0].handoff, { timeout: 60000 }).toBeNull();
+    fs.rmSync(freeze);
+    await win.locator('.resident-card-main').click();
+    await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(600, 400));
+    const termId = (await states(win))[0].termId;
+    await win.evaluate(id => window.VKIpc.send('terminal:input', id, '\x15abc'), termId);
+    const retry = win.getByRole('button', { name: '今すぐやり直す', exact: true });
+    const rows = () => win.evaluate(() => Object.values(terminals).find(t => t.resident).term.rows);
+    await win.waitForTimeout(1500);
+    const before = await rows();
+    for (let count = 1; count <= 2; count++) {
+      await retry.click();
+      await expect(win.locator('.resident-handoff-retry-note')).toContainText('まだ文字があります');
+      await expect(retry).not.toHaveAttribute('aria-disabled', 'true');
+      await expect.poll(rows).toBe(before);
+      expect(await retry.evaluate(b => { const r = b.getBoundingClientRect(); return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === b; })).toBe(true);
+    }
+    await win.evaluate(id => window.VKIpc.send('terminal:input', id, '\x15'), termId);
+    await win.waitForTimeout(500);
+    await retry.click();
+    await expect(win.locator('.resident-handoff-band')).toBeHidden({ timeout: 15000 });
   } finally { if (running) await closeApp(running); }
 });

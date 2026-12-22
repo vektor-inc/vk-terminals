@@ -12,7 +12,7 @@ const { parseTaskCommand, readPaneMessageFile, runTaskCommand } = require('../ut
 const { ORCHESTRATED_TASK_OPERATIONS, CODEX_TASK_POLICY_PRESETS } = require('../utils/codexTaskPolicy');
 
 function state(engine = 'claude', text = '') {
-  const content = `old conversation\n${engine === 'claude' ? '❯\u00a0' : '› '}${text}\n${engine === 'claude' ? '────────' : ''}\n${engine === 'claude' ? '  ⏵⏵ bypass permissions on (shift+tab to cycle)' : '  100% context left'}`;
+  const content = `${engine === 'claude' ? '────────' : 'old conversation'}\n${engine === 'claude' ? '❯\u00a0' : '› '}${text}\n${engine === 'claude' ? '────────' : ''}\n${engine === 'claude' ? '  ⏵⏵ bypass permissions on (shift+tab to cycle)' : '  100% context left'}`;
   return { engine, status: 'idle', waiting: false, structuralWaiting: false, lastOutputTime: 1000,
     bracketedPaste: true, cursorX: 2 + (text.split('\n').at(-1)?.length || 0), cursorY: 1 + text.split('\n').length - 1,
     lines: content.split('\n').map(text => ({ text })) };
@@ -216,7 +216,7 @@ for (const engine of ['claude', 'codex']) test(`${engine} 実機画面: 空欄�
   assert.equal(pasted.text.replace(/\s/g, ''), ('VK_CAPTURE_FIRST' + 'wrapped body '.repeat(15) + 'VK_CAPTURE_LAST').replace(/\s/g, ''));
   const unknown = structuredClone(live('empty'));
   unknown.lines.forEach(line => line.cells?.forEach(cell => { cell.dim = false; }));
-  assert.equal(targetReason(unknown, 5000), 'target-state-unknown');
+  assert.equal(targetReason(unknown, 5000), engine === 'claude' ? 'target-input-not-empty' : 'target-state-unknown');
   assert.equal(targetReason({ ...live('empty'), bracketedPaste: false }, 5000), 'target-state-unknown');
 });
 
@@ -417,7 +417,7 @@ test('既存の Claude Code 折り畳み番号とフッター変更を拒否す�
       if (kind === 'footer') target.lines.at(-1).text = '  ? for shortcuts';
       refresh();
     } });
-    if (kind === 'number') f.target.lines[0].text = '[Pasted text #1 +7 lines]';
+    if (kind === 'number') { f.target.lines.unshift({ text: '[Pasted text #1 +7 lines]' }); f.target.cursorY += 1; }
     assert.equal((await f.send(f.source, '2', 'msg')).result, 'unconfirmed');
     assert.equal(f.writes.includes('\r'), false);
   }
@@ -511,7 +511,7 @@ for (const kind of ['plain-footer', 'fold-footer', 'fold-format', 'extra-footer'
       if (kind === 'tail-only') text += 'extra';
     }
     Object.assign(target, state(codex ? 'codex' : 'claude', text));
-    if (!codex) target.lines.at(-1).text = kind === 'fold-footer' ? '? for shortcuts' : kind === 'extra-footer' ? 'paste again to expand\n? for shortcuts' : 'paste again to expand';
+    if (!codex) target.lines.at(-1).text = kind === 'fold-footer' ? '? for shortcuts' : kind === 'extra-footer' ? 'paste again to expand\n  ❯ Confirm' : 'paste again to expand';
     // フッターを実際の別行へ分割する。
     target.lines = target.lines.flatMap(line => line.text.split('\n').map(text => ({ text })));
     refresh();
@@ -640,4 +640,91 @@ for (const currentEngine of ['codex', undefined]) test(`監査は採取したエ
     getState: id => ({ engine: id === '1' ? 'codex' : currentEngine }) });
   assert.equal((await f.send(f.source, '2', 'msg')).result, 'delivered');
   assert.equal(rows[0].engine, 'claude');
+});
+
+// #764: 文言が入れ替わる実機フッターでも入力枠の形を確かめる。
+for (const name of ['manual-empty', 'manual-suggestion', 'manual-suggestion-ctrl-y-hint', 'bypass-suggestion', 'auto-suggestion', 'bypass-tmux-focus-notice', 'bypass-notice-replaces-mode', 'bypass-narrow20']) test(`#764 空の入力域: ${name}`, () => {
+  const screen = { ...require(`./fixtures/pane-send/claude-764-${name}.json`), engine: 'claude' };
+  assert.equal(inputField(screen)?.text, '');
+});
+for (const name of ['manual-typed-a-home', 'bypass-typed-a-home', 'bypass-typed-ja-home']) test(`#764 先頭へ戻した入力: ${name}`, () => {
+  const screen = { ...require(`./fixtures/pane-send/claude-764-${name}.json`), engine: 'claude', status: 'idle', lastOutputTime: 1000 };
+  assert.equal(targetReason(screen, 5000), 'target-input-not-empty');
+});
+for (const name of ['dialog-bypass-accept', 'dialog-below-empty-input', 'manual-slash-menu']) test(`#764 選択画面を入力域としない: ${name}`, () => {
+  assert.equal(inputField({ ...require(`./fixtures/pane-send/claude-764-${name}.json`), engine: 'claude' }), null);
+});
+
+test('#764 折り返し候補・属性不明・先頭だけ通常文字を区別する', () => {
+  const base = structuredClone(require('./fixtures/pane-send/claude-764-manual-suggestion.json'));
+  base.engine = 'claude';
+  base.lines.splice(base.cursorY + 1, 0, { text: '  wrapped hint', cells: [...'  wrapped hint'].map(chars => ({ chars, dim: true })) });
+  assert.equal(inputField(base).text, '');
+  base.lines[base.cursorY].cells[2].dim = false;
+  assert.ok(inputField(base).text);
+  delete base.lines[base.cursorY].cells;
+  assert.equal(inputField(base), null);
+});
+test('#764 貼り付け前後のヒント・お知らせは無視しモード変更は拒否する', () => {
+  const { pasteEcho } = require('../utils/paneSend');
+  const original = { ...require('./fixtures/pane-send/claude-764-manual-suggestion.json'), engine: 'claude' };
+  const pasted = { ...require('./fixtures/pane-send/claude-764-manual-pasted-over-suggestion.json'), engine: 'claude' };
+  const compare = echoed => pasteEcho({ state: original, echoed, field: inputField(echoed), originalField: inputField(original), text: 'TEST_MESSAGE' });
+  assert.deepEqual(compare(pasted), { footerChanged: false, matched: true });
+  const notice = structuredClone(pasted);
+  notice.lines.at(-1).text = '• News · ↓ to see all';
+  assert.equal(compare(notice).footerChanged, false);
+  const changed = structuredClone(pasted);
+  changed.lines.at(-1).text = '⏵⏵ bypass permissions on';
+  assert.equal(compare(changed).footerChanged, true);
+});
+
+test('#764 候補のある入力欄から paneSend で本文だけを届ける', async () => {
+  const f = fixture({ change({ target, refresh }) { target.lines.at(-1).text = '⏸ manual mode on'; refresh(); } });
+  Object.assign(f.target, require('./fixtures/pane-send/claude-764-manual-suggestion.json'));
+  f.refresh();
+  const answer = await f.send(f.source, '2', 'msg');
+  assert.equal(answer.result, 'delivered');
+  assert.ok(!f.writes[0].includes('手順1から始めて'));
+});
+
+test('#764 常駐エージェントの開始区切りも依頼IDを含む', () => {
+  const { residentEnvelope } = require('../utils/paneSend');
+  assert.ok(residentEnvelope({ termId: '1', name: 'test' }, 'body', 'fixed-id').includes('\n--- 依頼本文 fixed-id ---\n'));
+});
+test('#764 スクロール本文の終端と本文の一致は独立に必要', () => {
+  const { pasteEcho } = require('../utils/paneSend');
+  const state = { engine: 'codex', lines: [] };
+  const check = (text, shown, endMarker) => pasteEcho({ state, echoed: state, field: { text: shown, footer: '' }, originalField: { text: '', footer: '' }, text, endMarker }).matched;
+  assert.equal(check('first\ntail', '↑\ntail', 'missing'), false);
+  assert.equal(check('first\ntail', '↑\nwrong tail', 'tail'), false);
+});
+
+// 上枠の受理表: 全罫線・名前入り・左罫線なしは可。本文・空・引用・Markdownは不可。
+for (const name of ['name-short-w100', 'name-ja-w100', 'name-dash-w100', 'name-long-w45', 'name-short-w30', 'name-long-w30', 'name-long-w20', 'bypass-w20', 'bypass-w30', 'manual-w24', 'manual-w45']) test('#764 review 採取画面: ' + name, () => {
+  const { pasteEcho } = require('../utils/paneSend');
+  const state = { ...require(`./fixtures/pane-send/claude-764-${name}-empty.json`), engine: 'claude' };
+  const echoed = { ...require(`./fixtures/pane-send/claude-764-${name}-pasted.json`), engine: 'claude' };
+  assert.equal(inputField(state)?.text, '');
+  const field = inputField(echoed);
+  assert.ok(field);
+  assert.equal(pasteEcho({ state, echoed, field, originalField: inputField(state), text: field.text }).footerChanged, false);
+});
+for (const top of ['ordinary text', '', 'quote ❯ example', '---', ' name ─']) test('#764 review 上枠拒否: ' + top, () => {
+  const state = structuredClone(require('./fixtures/pane-send/claude-764-name-long-w30-empty.json'));
+  state.engine = 'claude'; state.lines[0].text = top;
+  state.lines[0].cells.at(-1).chars = ' ';
+  assert.equal(inputField(state), null);
+});
+test('#764 review 加工画面のモード省略とお知らせ同時変更', () => {
+  const { pasteEcho } = require('../utils/paneSend');
+  const state = { ...structuredClone(require('./fixtures/pane-send/claude-764-manual-suggestion.json')), engine: 'claude' };
+  const echoed = structuredClone(state);
+  state.lines[state.cursorY + 2].text = '⏵⏵ bypass      · ← 2 agents';
+  echoed.lines[echoed.cursorY + 2].text = '⏵⏵ bypass permissions on';
+  const compare = () => pasteEcho({ state, echoed, field: inputField(echoed), originalField: inputField(state), text: '' });
+  assert.equal(compare().footerChanged, false);
+  echoed.lines[echoed.cursorY + 2].text = '⏵⏵ plan mode';
+  echoed.lines.push({ text: '• News' });
+  assert.equal(compare().footerChanged, true);
 });

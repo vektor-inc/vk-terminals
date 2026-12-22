@@ -482,6 +482,8 @@ test('最小幅 240px でカードが横にはみ出さない', async () => {
     });
     expect(overflow.bad).toEqual([]);
     expect(overflow.scroll).toBeLessThanOrEqual(0);
+    // API の稼働状態だけでは起動案内が残るため、補足のない表示を待って測る。
+    await expect(card(win, 'a1').locator('.resident-card-sub')).toBeHidden();
     for (const selector of ['.resident-card-toggle']) {
       const sizes = await win.locator(selector).first().evaluate(el => {
         const r = el.getBoundingClientRect();

@@ -61,7 +61,7 @@ test('再起動が必要な設定への案内とキャンセル', async () => {
     // 開いた起点の案内が消えても、閉じた後は常設の設定ボタンへ戻す。
     await win.keyboard.press('Escape');
     await expect(win.locator('.settings-modal')).toHaveCount(0);
-    await expect(win.locator('#sidebar-settings button')).toBeFocused();
+    await expect(win.locator('#sidebar-settings > .sidebar-section-header')).toBeFocused();
   } finally {
     await closeApp(launched);
   }
@@ -89,7 +89,7 @@ for (const restartRequired of [false, true]) {
       await win.locator('#menu-btn').focus();
       await win.keyboard.press('Enter');
       await expect(win.locator('#menu-btn')).toHaveAttribute('aria-expanded', 'true');
-      const expected = restartRequired ? '#sidebar-restart-required button' : '#sidebar-settings button';
+      const expected = restartRequired ? '#sidebar-restart-required button' : '#sidebar-settings > .sidebar-section-header';
       await expect(win.locator(expected)).toBeFocused();
       if (!restartRequired) await expect(notice.locator('button')).not.toBeFocused();
     } finally {

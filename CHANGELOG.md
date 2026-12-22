@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] サイドバーの「設定」「使い方・ヘルプ」に上下の並べ替え矢印を追加（[#759](https://github.com/vektor-inc/vk-terminals/issues/759)）
+
 ## 1.118.0
 
 - [ 機能追加 ] タスク編集で run-ci の設定と選択中の注意文の表示に対応（[#754](https://github.com/vektor-inc/vk-terminals/issues/754)）

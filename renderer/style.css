@@ -4882,10 +4882,28 @@ body.pane-dragging * {
 /* 設定・ヘルプカードのクリック領域
    ========================================================================== */
 .sidebar-settings-entry {
+  /* 24px の矢印を収めてもカードの高さを維持する。 */
+  padding-block: 7px;
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sidebar-settings-entry > .sidebar-section-header {
+  flex: 1;
+  min-width: 0;
+  margin-bottom: 0;
+  flex-wrap: nowrap;
+}
+.sidebar-settings-entry > .sidebar-reorder-controls {
+  /* 全面クリック用の擬似要素より前に置き、開閉ボタンの列を空ける。 */
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  margin-right: 28px;
 }
 .sidebar-settings-entry > button::after {
-  /* ボタン1つだけのカードに限定し、他セクションの操作要素を覆わない。 */
+  /* 余白からも見出しボタンを押せるようにする。 */
   content: '';
   position: absolute;
   inset: -1px;
@@ -4893,9 +4911,7 @@ body.pane-dragging * {
 }
 
 .sidebar-help-entry .sidebar-section-label {
-  white-space: normal;
-  overflow: visible;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
 
 /* ==========================================================================

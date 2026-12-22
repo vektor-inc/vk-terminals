@@ -19,8 +19,8 @@ async function checkCardEdges(win, selector, panelSelector) {
     await expect(win.locator('.settings-modal')).toHaveCount(0);
   }
   // 透明な領域を足してもボタンのリングとカードの寸法を維持する。
-  await focusByKeyboard(win, `${selector} button`);
-  const ring = await readOutline(win, `${selector} button`);
+  await focusByKeyboard(win, `${selector} > .sidebar-section-header`);
+  const ring = await readOutline(win, `${selector} > .sidebar-section-header`);
   expect(ring.style).toBe('solid');
   expect(parseFloat(ring.width)).toBeGreaterThan(0);
   expect(ring.color).not.toBe('rgba(0, 0, 0, 0)');
@@ -73,7 +73,7 @@ test('前ページの画像読み込み中でも案内を開いて設定を閉�
     await imageRequested;
     await expect(win.locator('.internal-browser-url')).toHaveValue(/\/previous/);
     await expect(win.locator('.internal-browser-progress')).toBeVisible();
-    await win.locator('#sidebar-help button').click();
+    await win.locator('#sidebar-help > .sidebar-section-header').click();
     await win.getByRole('button', { name: 'ドキュメント', exact: true }).click();
     await expect(win.locator('.settings-modal')).toHaveCount(0);
     await expect(win.locator('.internal-browser-url')).toHaveValue('vk-terminals-help://guide/');
@@ -336,7 +336,7 @@ test('使い方・ヘルプ: 確認失敗の再確認、未保存キャンセル
     expect(helpCard.height).toBe(settingsCard.height);
     await checkCardEdges(win, '#sidebar-settings', '#settings-panel-0');
     await checkCardEdges(win, '#sidebar-help', '.settings-help-entry');
-    await win.locator('#sidebar-help button').click();
+    await win.locator('#sidebar-help > .sidebar-section-header').click();
     await expect(win.getByRole('tab', { name: '使い方・ヘルプ' })).toBeVisible();
     expect(await win.locator('.settings-help-entry [role=status]').evaluate((element) => getComputedStyle(element).wordBreak)).toBe('auto-phrase');
     await expect(win.locator('.settings-help-entry')).toContainText('確認できませんでした');
@@ -647,7 +647,7 @@ test('ガイドの実起動: 状態変化、専用経路、Codex の引数と cw
     const response = await fetch(`http://127.0.0.1:${port}/api/new-pane`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ guidePane: true, noClaude: true, cwd: root }) });
     expect(response.status).toBe(200);
     expect(fs.existsSync(path.join(root, 'arguments'))).toBe(false);
-    await win.locator('#sidebar-help button').click();
+    await win.locator('#sidebar-help > .sidebar-section-header').click();
     const ai = win.getByRole('button', { name: 'AI に相談', exact: true });
     await expect(ai).toBeEnabled();
     // 起動直前の状態変化でも、キーボードの操作位置を次のボタンへ引き継ぐ。
@@ -680,7 +680,7 @@ test('ガイドの実起動: 状態変化、専用経路、Codex の引数と cw
     expect(fs.realpathSync(args[0])).toBe(fs.realpathSync(guide));
     expect(args.slice(1)).toEqual(['--no-daemon', '$helper']);
     await expect(win.locator('.settings-modal')).toHaveCount(0);
-    await win.locator('#sidebar-help button').click();
+    await win.locator('#sidebar-help > .sidebar-section-header').click();
     await ai.click();
     await expect(win.locator('.settings-modal')).toHaveCount(0);
   } finally {

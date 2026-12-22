@@ -64,7 +64,7 @@ test('サイドバーの設定越え・非表示の飛び越し・端のフォ�
       VKSidebarReorder.refresh();
     });
     const up = win.locator('#task-list [data-direction="-1"]');
-    // 設定・ヘルプは矢印がなくても並びの一要素として越える。
+    // 設定・ヘルプも並びの一要素として越える。
     const maxMoves = await win.locator('#sidebar-menu > *').count();
     let moves = 0;
     for (; moves < maxMoves && await up.getAttribute('aria-disabled') !== 'true'; moves++) await up.click();
@@ -301,4 +301,64 @@ test('長いカード見出しを1行で省略し全文をtitleに残す', async
     await disabled.hover();
     expect(await disabled.evaluate(appearance)).toEqual(before);
   } finally { await closeApp(context); }
+});
+
+// @title 設定・ヘルプ自身の並べ替えと画面を開く領域
+// @check 矢印は画面を開かず順序を保存し、カードの余白は画面を開く。
+test('設定・ヘルプの移動と保持、カード全面クリック、見出しへのフォーカス', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-reorder-entry-'));
+  fs.mkdirSync(path.join(root, 'guide'));
+  fs.writeFileSync(path.join(root, 'help.html'), '<html><body>Help</body></html>');
+  fs.writeFileSync(path.join(root, 'status.json'), '{}');
+  const context = await launchAppAndWait({ isolatedProfile: true, port: await getFreePort(), prefix: 'vkt-reorder-entry-', entry: path.resolve(__dirname, '../fixtures/embeddedHelpLauncher.js'), env: { VK_TEST_HELP_ROOT: root } });
+  const { win } = context;
+  try {
+    await waitForSidebarReady(win);
+    for (const id of ['sidebar-settings', 'sidebar-help']) {
+      const card = win.locator('#' + id);
+      const header = card.locator(':scope > .sidebar-section-header');
+      const down = card.locator('[data-direction="1"]');
+      const before = await win.locator('#sidebar-menu > [id]').evaluateAll(nodes => nodes.map(node => node.id));
+      await down.click();
+      await expect(down).toBeFocused();
+      await expect(win.locator('.settings-modal')).toHaveCount(0);
+      const after = await win.locator('#sidebar-menu > [id]').evaluateAll(nodes => nodes.map(node => node.id));
+      expect(after.indexOf(id)).toBeGreaterThan(before.indexOf(id));
+      const saved = await win.evaluate(() => localStorage.getItem('vkt.sidebarOrder'));
+      await win.reload();
+      await waitForSidebarReady(win);
+      expect(await win.evaluate(() => localStorage.getItem('vkt.sidebarOrder'))).toBe(saved);
+      expect(await win.locator('#sidebar-menu > [id]').evaluateAll(nodes => nodes.map(node => node.id))).toEqual(after);
+
+      // 実際のクリック判定とキーボード順は DOM 単体テストでは確認できない。
+      await header.focus();
+      await win.keyboard.press('Tab');
+      await expect(card.locator('[data-direction="-1"]')).toBeFocused();
+      await win.keyboard.press('Tab');
+      await expect(down).toBeFocused();
+      await card.click({ position: { x: 3, y: 3 } });
+      await expect(win.locator('.settings-modal')).toBeVisible();
+      await win.locator('.settings-close').click();
+      await expect(header).toBeFocused();
+      await header.click();
+      await expect(win.locator('.settings-modal')).toBeVisible();
+      await win.locator('.settings-close').click();
+    }
+    for (const width of [240, 330]) {
+      const restoreWidth = await setSidebarWidth(win.locator('#sidebar'), width);
+      try {
+        for (const id of ['sidebar-settings', 'sidebar-help']) {
+          const layout = await win.locator('#' + id).evaluate(card => {
+            const label = card.querySelector('.sidebar-section-label').getBoundingClientRect();
+            const arrows = card.querySelector('.sidebar-reorder-controls').getBoundingClientRect();
+            return { separated: label.right <= arrows.left, sameRow: label.top < arrows.bottom && arrows.top < label.bottom };
+          });
+          expect(layout).toEqual({ separated: true, sameRow: true });
+        }
+      } finally { await restoreWidth(); }
+    }
+  } finally { await closeApp(context); fs.rmSync(root, { recursive: true, force: true }); }
 });

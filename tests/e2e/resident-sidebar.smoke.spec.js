@@ -423,11 +423,11 @@ test('表示中の常駐の停止を待つ間に別のサイドバーボタン�
       window.VKIpc.invoke = async (channel, ...args) => { if (channel === 'resident-agents:stop') await window.__gate; return original(channel, ...args); };
     });
     await confirmStopOnCard(win, alpha);
-    await win.locator('#sidebar-settings button').first().focus();
+    await win.locator('#sidebar-settings > .sidebar-section-header').first().focus();
     await win.evaluate(() => window.__openGate());
     await expect(alpha.locator('.resident-card-badge')).toHaveText('停止中');
     await expect(win.locator('.pane')).toHaveCount(1);
-    await expect(win.locator('#sidebar-settings button').first()).toBeFocused();
+    await expect(win.locator('#sidebar-settings > .sidebar-section-header').first()).toBeFocused();
   } finally { await closeApp(running); }
 });
 
@@ -870,7 +870,7 @@ test('再描画で、格納項目のフォーカスできる要素は同じ要�
       const button = document.createElement('button'); button.id = 'probe-addon'; button.textContent = 'probe'; holder.append(button);
       setInternalBrowserOpen(true, { focus: 'preserve' });
     });
-    const others = ['#sidebar-settings button', '.resident-card-main', '#probe-addon', '.internal-browser-url'];
+    const others = ['#sidebar-settings > .sidebar-section-header', '.resident-card-main', '#probe-addon', '.internal-browser-url'];
     for (const selector of others) {
       const outcome = await win.evaluate(selector => {
         const el = document.querySelector(selector);
@@ -986,7 +986,7 @@ test('表示中の常駐が終了したとき別の場所にフォーカスが�
     await card(win, 'a1').locator('.resident-card-main').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
-    const settings = win.locator('#sidebar-settings button').first();
+    const settings = win.locator('#sidebar-settings > .sidebar-section-header').first();
     await settings.focus();
     const old = await killShownResident(win);
     // 終了の直後（しまう処理のあと）も、フォーカスは奪われない。
@@ -1165,7 +1165,7 @@ test('表示中の常駐が終了して復旧しても、手動で開いた左�
     // この幅では、表示で左サイドバーが自動で閉じる。手動で開き直して、設定ボタンへ移る。
     expect(await win.evaluate(() => shouldOpenSidebarForPane(window.innerWidth, getSidebarWidth()))).toBe(false);
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
-    const settings = win.locator('#sidebar-settings button').first();
+    const settings = win.locator('#sidebar-settings > .sidebar-section-header').first();
     await settings.focus();
     const old = await killShownResident(win);
     await expect(settings).toBeFocused();
@@ -1884,10 +1884,10 @@ test('「しまう」の描画を待つ間に別の場所へ移ったら、描�
     await waitShownPaneFocused(win);
     await win.evaluate(() => {
       hideResidentPane({ focus: 'auto' });
-      document.querySelector('#sidebar-settings button').focus(); // 描画（requestAnimationFrame）の前に、利用者が移った
+      document.querySelector('#sidebar-settings > .sidebar-section-header').focus(); // 描画（requestAnimationFrame）の前に、利用者が移った
     });
     await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await expect(win.locator('#sidebar-settings button').first()).toBeFocused();
+    await expect(win.locator('#sidebar-settings > .sidebar-section-header').first()).toBeFocused();
   } finally { await closeApp(running); }
 });
 
@@ -1924,12 +1924,12 @@ test('編集画面を閉じたあと、読み込みを待つ間に別の場所�
     await holdRead();
     await win.locator('.resident-close').click();
     await expect(win.locator('.resident-modal')).toHaveCount(0);
-    await win.locator('#sidebar-settings button').first().focus();
+    await win.locator('#sidebar-settings > .sidebar-section-header').first().focus();
     await win.evaluate(() => { window.__readRename = 'Alpha-2'; });
     await releaseRead();
     // 読み込みの反映が終わるのを、カードに新しい名前が出ることで待つ（反映のあとも、移った先のまま）。
     await expect(card(win, 'a1').locator('.resident-card-name')).toHaveText('Alpha-2');
-    await expect(win.locator('#sidebar-settings button').first()).toBeFocused();
+    await expect(win.locator('#sidebar-settings > .sidebar-section-header').first()).toBeFocused();
   } finally { await closeApp(running); }
 });
 
@@ -2007,9 +2007,9 @@ test('しまう常駐ペインの「しまう」ボタンにいて、フォー�
     await expect.poll(() => sidebarInert(win)).toBe(false);
     await card(win, 'a1').locator('.resident-card-main').click();
     await waitShownPaneFocused(win);
-    await win.locator('#sidebar-settings button').first().focus();
+    await win.locator('#sidebar-settings > .sidebar-section-header').first().focus();
     await hideQuietly();
-    await expect(win.locator('#sidebar-settings button').first()).toBeFocused();
+    await expect(win.locator('#sidebar-settings > .sidebar-section-header').first()).toBeFocused();
   } finally { await closeApp(running); }
 });
 

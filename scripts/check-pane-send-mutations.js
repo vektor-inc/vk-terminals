@@ -12,6 +12,8 @@ for (const name of ['utils', 'tests', 'renderer']) fs.cpSync(path.join(root, nam
 fs.copyFileSync(path.join(root, 'main.js'), path.join(temporary, 'main.js'));
 // 一度に一つだけ安全条件を壊し、一時コピーだけを書き換える。
 const mutations = [
+  ['normalized permission mode', 'utils/paneSend.js', "mode[1].toLowerCase()", "line.trim()"],
+  ['named top border', 'utils/paneSend.js', ' || namedTop)', ')'],
   ["log regular file", "utils/paneSendLog.js", "!stat.isFile()", "false"],
   ["log single link", "utils/paneSendLog.js", "stat.nlink !== 1", "false"],
   ["log permissions", "utils/paneSendLog.js", "fsImpl.fchmodSync(fd, 0o600);", ""],

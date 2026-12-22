@@ -945,26 +945,40 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         const otherGeneration = !!record.termId && !!pending.token && pending.token !== entry.token;
         if (!otherGeneration && record.termId) {
           const revision = entry.revision;
-          let snapshot = null;
-          try { snapshot = await screen(record.termId); } catch (error) { console.warn('Resident handoff retry screen:', error.message); }
-          const unchanged = current(entry, revision) && !record.handoff && record.handoffRequestPending === pending && entry.token === (pending.token || entry.token);
-          if (!unchanged || !snapshot) return { ok: false, reason: 'unconfirmed' };
-          let currentScreen = false;
-          try { currentScreen = isScreenCurrent(record.termId, snapshot) === true; } catch (_) { currentScreen = false; }
-          if (!currentScreen) return { ok: false, reason: 'unconfirmed' };
-          if (snapshot.composing === true) return { ok: false, reason: 'input-not-empty' };
-          let reason = targetReason(snapshot, now());
-          // 本文だけの問いかけは、この手動解除に限り入力枠の空を優先する。
-          const field = inputField(snapshot);
-          if (reason === 'target-waiting' && snapshot.engine === 'claude'
-            && snapshot.structuralWaiting === false && snapshot.externalWaiting !== true
-            && field?.text === '') {
-            // 入力枠の判定は済んでいる。時刻・処理中・貼り付けモードの検査は省かない。
-            if (!snapshot.backgroundWorkRunning && snapshot.status !== 'running' && snapshot.displayStatus !== 'running'
-              && snapshot.bracketedPaste === true && Number.isFinite(snapshot.lastOutputTime)
-              && now() - snapshot.lastOutputTime >= 1000 && ['idle', 'waiting'].includes(snapshot.status)) reason = null;
+          let waited = 0;
+          while (true) {
+            let snapshot = null;
+            try { snapshot = await screen(record.termId); } catch (error) { console.warn('Resident handoff retry screen:', error.message); }
+            const unchanged = current(entry, revision) && !record.handoff && record.handoffRequestPending === pending && entry.token === (pending.token || entry.token);
+            if (!unchanged || !snapshot) return { ok: false, reason: 'unconfirmed' };
+            let currentScreen = false;
+            try { currentScreen = isScreenCurrent(record.termId, snapshot) === true; } catch (_) { currentScreen = false; }
+            if (!currentScreen) return { ok: false, reason: 'unconfirmed' };
+            if (snapshot.composing === true) return { ok: false, reason: 'input-not-empty' };
+            let reason = targetReason(snapshot, now());
+            const field = inputField(snapshot);
+            const proseWaiting = reason === 'target-waiting' && snapshot.engine === 'claude'
+              && snapshot.structuralWaiting === false && snapshot.externalWaiting !== true && field;
+            const running = snapshot.backgroundWorkRunning || snapshot.status === 'running' || snapshot.displayStatus === 'running';
+            const recent = Number.isFinite(snapshot.lastOutputTime) && now() - snapshot.lastOutputTime < 1000;
+            if (proseWaiting) {
+              if (field.text !== '') reason = 'target-input-not-empty';
+              else if (running) reason = 'target-busy';
+              else if (recent) reason = 'target-busy';
+              else if (snapshot.bracketedPaste === true && Number.isFinite(snapshot.lastOutputTime)
+                && ['idle', 'waiting'].includes(snapshot.status)) reason = null;
+              else reason = 'target-state-unknown';
+            }
+            // 描き直しだけなら、古い画面を使わず所有権ごと取り直す。
+            if (reason === 'target-busy' && !running && recent) {
+              if (waited >= 3000) return { ok: false, reason: 'unsettled' };
+              await (deps.retryWait || (ms => new Promise(resolve => setTimeout(resolve, ms))))(100);
+              waited += 100;
+              continue;
+            }
+            if (reason !== null) return { ok: false, reason: ({ 'target-busy': 'busy', 'target-waiting': 'waiting', 'target-input-not-empty': 'input-not-empty' })[reason] || 'unconfirmed' };
+            break;
           }
-          if (reason !== null) return { ok: false, reason: ({ 'target-busy': 'busy', 'target-waiting': 'waiting', 'target-input-not-empty': 'input-not-empty' })[reason] || 'unconfirmed' };
         }
         clearPending = true; // 別の世代の CLI なら、入力欄は新しくなっている。
       }

@@ -2328,7 +2328,7 @@ button.sidebar-section-header:hover {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px 8px;
+  gap: 12px 8px;
   padding: 12px;
   border-left: 3px solid #58a6ff;
   background-color: rgba(88, 166, 255, 0.1);

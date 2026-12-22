@@ -1363,3 +1363,15 @@ test('#764 確認中表示は既定で最低400ms保つ', async () => {
   assert.ok(Date.now() - start >= 390);
   assert.equal(band.retry.textContent, '今すぐやり直す');
 });
+
+for (const reason of ['busy', 'waiting', 'unconfirmed', 'unsettled']) test('#764 review 再開の影響を案内: ' + reason, async () => {
+  const band = View.createBand(fakeDocument(), { agentId: 'one', draft: View.createDraftStore(), retryMinimumMs: 0, onRetry: async () => ({ ok: false, reason }) });
+  band.update(running({ handoffNotice: 'request-unconfirmed' }));
+  await band.retry.click();
+  await band.retry.click();
+  assert.match(band.retryNote.textContent, /入力欄の送っていない文字/);
+  if (reason === 'unsettled') {
+    assert.match(band.retryNote.textContent, /表示が変わり続けている/);
+    assert.doesNotMatch(band.retryNote.textContent, /処理を中断してよければ/);
+  }
+});

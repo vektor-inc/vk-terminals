@@ -1881,3 +1881,23 @@ for (const [patch, expected] of [
   const result = await f.runtime.handoff.retryNow('one');
   assert.deepEqual(result, expected ? { ok: false, reason: expected } : { ok: true });
 });
+
+for (const kind of ['text', 'background', 'quiet', 'unsettled', 'generation', 'running']) test('#764 review 手動解除: ' + kind, async () => {
+  let waits = 0;
+  const f = await started({ deps: { retryWait: async () => {
+    waits++;
+    f.state.time += 100;
+    if (kind === 'unsettled') f.state.screen.lastOutputTime = f.state.time;
+    if (kind === 'generation') await f.runtime.stop('one');
+  } } });
+  f.state.requestSent = 'unconfirmed';
+  await tick(f.runtime);
+  f.state.screen = idle('claude', { waiting: true, structuralWaiting: false, status: 'waiting', lastOutputTime: f.state.time });
+  if (kind === 'text') { f.state.screen.lines[1].text = '❯ draft'; f.state.screen.cursorX = 7; }
+  if (kind === 'background') f.state.screen.backgroundWorkRunning = true;
+  if (kind === 'running') f.state.screen.displayStatus = 'running';
+  const result = await f.runtime.handoff.retryNow('one');
+  const expected = { text: 'input-not-empty', background: 'busy', running: 'busy', unsettled: 'unsettled', generation: 'unconfirmed' }[kind];
+  assert.deepEqual(result, expected ? { ok: false, reason: expected } : { ok: true });
+  assert.equal(waits > 0, ['quiet', 'unsettled', 'generation'].includes(kind));
+});

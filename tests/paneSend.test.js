@@ -699,3 +699,32 @@ test('#764 スクロール本文の終端と本文の一致は独立に必要', 
   assert.equal(check('first\ntail', '↑\ntail', 'missing'), false);
   assert.equal(check('first\ntail', '↑\nwrong tail', 'tail'), false);
 });
+
+// 上枠の受理表: 全罫線・名前入り・左罫線なしは可。本文・空・引用・Markdownは不可。
+for (const name of ['name-short-w100', 'name-ja-w100', 'name-dash-w100', 'name-long-w45', 'name-short-w30', 'name-long-w30', 'name-long-w20', 'bypass-w20', 'bypass-w30', 'manual-w24', 'manual-w45']) test('#764 review 採取画面: ' + name, () => {
+  const { pasteEcho } = require('../utils/paneSend');
+  const state = { ...require(`./fixtures/pane-send/claude-764-${name}-empty.json`), engine: 'claude' };
+  const echoed = { ...require(`./fixtures/pane-send/claude-764-${name}-pasted.json`), engine: 'claude' };
+  assert.equal(inputField(state)?.text, '');
+  const field = inputField(echoed);
+  assert.ok(field);
+  assert.equal(pasteEcho({ state, echoed, field, originalField: inputField(state), text: field.text }).footerChanged, false);
+});
+for (const top of ['ordinary text', '', 'quote ❯ example', '---', ' name ─']) test('#764 review 上枠拒否: ' + top, () => {
+  const state = structuredClone(require('./fixtures/pane-send/claude-764-name-long-w30-empty.json'));
+  state.engine = 'claude'; state.lines[0].text = top;
+  state.lines[0].cells.at(-1).chars = ' ';
+  assert.equal(inputField(state), null);
+});
+test('#764 review 加工画面のモード省略とお知らせ同時変更', () => {
+  const { pasteEcho } = require('../utils/paneSend');
+  const state = { ...structuredClone(require('./fixtures/pane-send/claude-764-manual-suggestion.json')), engine: 'claude' };
+  const echoed = structuredClone(state);
+  state.lines[state.cursorY + 2].text = '⏵⏵ bypass      · ← 2 agents';
+  echoed.lines[echoed.cursorY + 2].text = '⏵⏵ bypass permissions on';
+  const compare = () => pasteEcho({ state, echoed, field: inputField(echoed), originalField: inputField(state), text: '' });
+  assert.equal(compare().footerChanged, false);
+  echoed.lines[echoed.cursorY + 2].text = '⏵⏵ plan mode';
+  echoed.lines.push({ text: '• News' });
+  assert.equal(compare().footerChanged, true);
+});

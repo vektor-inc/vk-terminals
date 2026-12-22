@@ -344,8 +344,8 @@ async function resetSidebarFixture(win) {
   });
 }
 
-async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 'Fake', role: '' }] }) {
-  await win.evaluate(({ state, pane, agents }) => {
+async function mountFakeSidebar(win, { state, pane, backgroundReason = '', agents = [{ id: 'f1', name: 'Fake', role: '' }] }) {
+  await win.evaluate(({ state, pane, agents, backgroundReason }) => {
     const calls = { invoked: [], confirmations: [], resolve: {} };
     const root = document.createElement('div');
     root.id = 'fake-sidebar-root';
@@ -373,11 +373,11 @@ async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 
       },
       openEditor: () => {},
       createHeader: (section, { controls = [] }) => { const header = document.createElement('div'); header.append(...controls); return { header }; },
-      backgroundReason: '',
+      backgroundReason,
     });
     root.append(mount.section);
     window.__fake = { mount, calls, pane };
-  }, { state, pane, agents });
+  }, { state, pane, agents, backgroundReason });
   await win.evaluate(() => window.__fake.mount.load());
 }
 
@@ -3457,6 +3457,7 @@ withApp('E05', () => launch([]), async ({ win }) => {
   await playwright.step('2行目からペインを開き、停止ボタンでは開かない', async () => {
     await mountFakeSidebar(win, {
       state: { id: 'f1', status: 'running', termId: 't9' },
+      backgroundReason: '裏で作業が動いています',
       pane: { displayStatus: 'idle' }, agents: [{ id: 'f1', name: '範囲確認', role: '実装担当' }],
     });
     await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(window.__fake.state || { id: 'f1', status: 'running', termId: 't9' }); });
@@ -3470,10 +3471,26 @@ withApp('E05', () => launch([]), async ({ win }) => {
     await win.mouse.click(box.x + 8, box.y + box.height / 2);
     expect(await win.evaluate(() => window.__cardClicks)).toBe(1);
     expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(1);
+    // 疑似要素より状態文字が手前にあり、理由を表示でき、その座標からも開ける。
+    await win.evaluate(() => {
+      window.__fake.pane.backgroundWorkRunning = true;
+      window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' });
+    });
+    const status = target.locator('.resident-card-status');
+    await expect(status).toHaveText('- 処理中 -');
+    await expect(status).toHaveAttribute('title', /裏で作業/);
+    expect(await status.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === el;
+    })).toBe(true);
+    const statusBox = await status.boundingBox();
+    await win.mouse.click(statusBox.x + statusBox.width / 2, statusBox.y + statusBox.height / 2);
+    expect(await win.evaluate(() => window.__cardClicks)).toBe(2);
+    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(2);
     await target.locator('.resident-card-toggle').click();
     await expect.poll(async () => (await confirmations(win)).length).toBe(1);
-    expect(await win.evaluate(() => window.__cardClicks)).toBe(1);
-    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(1);
+    expect(await win.evaluate(() => window.__cardClicks)).toBe(2);
+    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(2);
     const settings = win.locator('#fake-sidebar-root .resident-agents-settings');
     await settings.evaluate(el => { el.hidden = true; });
     await expect(settings).toHaveCSS('display', 'none');

@@ -1,5 +1,7 @@
 # Changelog
 
+## 1.119.0
+
 - [ 機能追加 ] 起動元から渡された常駐エージェントを確認して停止した状態で一括追加するボタンを追加。一括追加が使えるときは「追加」も一覧列の幅いっぱいに表示（[#763](https://github.com/vektor-inc/vk-terminals/issues/763)）
 
 - [ 機能追加 ] サイドバーの「設定」「使い方・ヘルプ」に上下の並べ替え矢印を追加（[#759](https://github.com/vektor-inc/vk-terminals/issues/759)）

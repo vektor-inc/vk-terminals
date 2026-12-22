@@ -2184,7 +2184,7 @@ button.sidebar-section-header:hover {
 .resident-agents-settings svg { width: 16px; height: 16px; }
 .resident-agents-settings { min-width: 24px; min-height: 24px; }
 .resident-card .pane-watch-card { grid-column: 1 / -1; margin: 4px 0 0; max-width: 100%; }
-.resident-card .pane-watch-card, .resident-card-failure { position: relative; z-index: 1; user-select: text; }
+.resident-card .pane-watch-card { position: relative; z-index: 1; user-select: text; }
 .resident-card-sub {
   grid-column: 1 / -1;
   display: block;
@@ -2239,6 +2239,9 @@ button.sidebar-section-header:hover {
   opacity: 0.7;
 }
 .resident-card-failure {
+  position: relative;
+  z-index: 1;
+  user-select: text;
   grid-column: 1 / -1;
   margin: 4px 0 0;
   padding: 0;
@@ -5312,7 +5315,6 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .pane-watch-full { overflow: hidden; text-overflow: ellipsis; }
 
 .pane-watch-card {
-  /* 見守り先の情報が操作ボタン側に寄って見えないようにする。 */
   margin: 0 8px 8px;
   width: fit-content;
   max-width: calc(100% - 16px);

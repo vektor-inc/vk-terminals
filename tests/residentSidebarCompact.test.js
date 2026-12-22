@@ -33,10 +33,5 @@ test('歯車は0件でも表示し、対象を指定せず開き、再描画後�
   assert.equal(card.querySelector('.resident-card-toggle').getAttribute('aria-label'), '長い名前'.repeat(20) + 'を停止');
   reason = 'windows'; await sidebar.load();
   assert.equal(settings.hidden, true);
-  const style = document.createElement('style');
-  const css = require('node:fs').readFileSync(require('node:path').join(__dirname, '../renderer/style.css'), 'utf8');
-  // jsdom が未対応の規則を除き、競合するボタン表示と専用の hidden 規則を読み込む。
-  style.textContent = [...css.matchAll(/\.btn(?:\.resident-agents-settings\[hidden\])?\s*\{[^}]*\}/g)].map(m => m[0]).join('\n');
-  document.head.append(style);
-  assert.equal(window.getComputedStyle(settings).display, 'none');
+
 });

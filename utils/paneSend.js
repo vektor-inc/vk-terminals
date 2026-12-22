@@ -5,6 +5,8 @@ const http = require('node:http');
 const { matchesWaiting } = require('../renderer/waitingState');
 const { readPaneMessageFile } = require('./codexTaskOps');
 
+const INPUT_SEPARATOR = /^\s*[─━╌-]{4,}\s*$/;
+
 const ID = /^[1-9][0-9]{0,8}$/;
 const FORBIDDEN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u206f\ufeff]/;
 const REASONS = Object.freeze({
@@ -63,7 +65,7 @@ function inputField(state) {
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const prompt = lines[i].match(new RegExp(`^${marker}[ \u00a0]?`));
     if (!prompt) continue;
-    const footer = lines.findIndex((line, at) => at > i && /^\s*[─━╌-]{4,}\s*$/.test(line));
+    const footer = lines.findIndex((line, at) => at > i && INPUT_SEPARATOR.test(line));
     let bodyEnd = footer;
     if (state.engine === 'claude') {
       const footerLines = lines.slice(footer + 1).filter(line => line.trim());
@@ -89,6 +91,12 @@ function inputField(state) {
     return { text, prefix: lines.slice(0, i).join('\n'), footer: state.engine === 'codex' ? '' : lines.slice(footer).join('\n').replace(/ · ←.*$/gm, '') };
   }
   return null;
+}
+
+// 寸法変更による罫線の長さと末尾の空行だけを除く。途中の空行・文言・罫線の種類は照合に残す。
+function normalizeInputFooter(footer) {
+  return footer.split('\n').map(line => INPUT_SEPARATOR.test(line)
+    ? line.replace(/([─━╌-])\1+/g, '$1') : line).join('\n').replace(/(?:\n[ \t]*)+$/, '');
 }
 
 const normalizeInput = text => text.replace(/\s/gu, '');
@@ -366,4 +374,4 @@ function createPaneSendBroker(send) {
   };
 }
 
-module.exports = { validateMessage, normalizeDeliveryText, pasteEcho, inputField, paneActivity, targetReason, envelope, residentEnvelope, RESIDENT_REASONS, createPaneSender, createPaneSendBroker, REASONS };
+module.exports = { normalizeInputFooter, validateMessage, normalizeDeliveryText, pasteEcho, inputField, paneActivity, targetReason, envelope, residentEnvelope, RESIDENT_REASONS, createPaneSender, createPaneSendBroker, REASONS };

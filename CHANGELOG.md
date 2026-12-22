@@ -2,6 +2,12 @@
 
 - [ 機能追加 ] サイドバーの「設定」「使い方・ヘルプ」に上下の並べ替え矢印を追加（[#759](https://github.com/vektor-inc/vk-terminals/issues/759)）
 
+- [ 不具合修正 ] 相談ルームの文字サイズを通常のペインに合わせて 13px に統一（[#765](https://github.com/vektor-inc/vk-terminals/issues/765)）
+
+- [ 不具合修正 ] 引き継ぎの取りやめ時にペインのサイズが変わると、依頼文を消せず自動の引き継ぎが止まる問題を修正（[#769](https://github.com/vektor-inc/vk-terminals/issues/769)）
+
+- [ 開発環境 ] E2E の終了処理とプロセス回収の判定を分け、高負荷時の終了待ちによる誤検出を修正（[#770](https://github.com/vektor-inc/vk-terminals/issues/770)）
+
 ## 1.118.0
 
 - [ 機能追加 ] タスク編集で run-ci の設定と選択中の注意文の表示に対応（[#754](https://github.com/vektor-inc/vk-terminals/issues/754)）

@@ -89,8 +89,8 @@
     const row = el('div', 'resident-room-row'); row.hidden = true;
     const rowButton = button('相談ルーム', onOpen, 'resident-room-open'); rowButton.id = 'resident-room-open';
     const rowTitle = el('span', 'resident-room-row-title'); const rowName = el('span', 'resident-room-row-name', '相談ルーム');
-    const badge = el('span', 'resident-room-unread'); const shown = el('span', 'resident-room-shown', '表示中');
-    rowTitle.append(rowName, badge, shown);
+    const badge = el('span', 'resident-room-unread');
+    rowTitle.append(rowName, badge);
     const subtitle = el('span', 'resident-room-row-sub'); rowButton.replaceChildren(rowTitle, subtitle); row.append(rowButton);
     const summaryBadge = el('span', 'resident-room-unread');
 
@@ -100,7 +100,7 @@
     function syncSidebar() {
       const count = M.unreadCount(threads, read || {});
       setHidden(row, !M.roomVisible(supported, agents, result));
-      row.classList.toggle('is-shown', visible); setHidden(shown, !visible);
+      row.classList.toggle('is-shown', visible);
       rowButton.setAttribute('aria-current', visible ? 'true' : 'false');
       rowButton.setAttribute('aria-label', `相談ルーム${count ? `、新着 ${count} 件` : ''}`);
       setText(badge, count ? `新着 ${count > 99 ? '99+' : count}` : ''); setHidden(badge, !count);

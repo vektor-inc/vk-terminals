@@ -1950,7 +1950,6 @@ button.sidebar-section-header:hover {
   /* 無限ループのパルス（待機・注意喚起）は reduced-motion で停止する（前庭系への配慮 / WCAG 2.3.3）。 */
   .stash-item.waiting,
   .resident-card.is-waiting,
-  .resident-card-badge[data-tone="waiting"],
   .pane.waiting,
   .pane-status[data-status="waiting"],
   .task-item[data-emphasis="attention"]::before {
@@ -1967,7 +1966,7 @@ button.sidebar-section-header:hover {
 }
 .stash-item {
   margin-bottom: 8px;
-  border: 1px solid #21262d;
+  border: 1px solid #3a4756;
   border-radius: var(--vktm--border-radius--md);
   background: #0d1117;
   overflow: hidden;
@@ -2087,8 +2086,13 @@ button.sidebar-section-header:hover {
   padding: 0;
 }
 .resident-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  padding: 6px 8px;
+  column-gap: 6px;
   margin-bottom: 8px;
-  border: 1px solid #21262d;
+  border: 1px solid #3a4756;
   border-radius: var(--vktm--border-radius--md);
   background: #0d1117;
   overflow: hidden;
@@ -2097,8 +2101,8 @@ button.sidebar-section-header:hover {
   margin-bottom: 0;
 }
 .resident-card.is-shown {
-  /* 表示中は、格納ペインの選択（.stash-item.focused）と同じ青の線で示す。 */
-  box-shadow: inset 3px 0 0 #388bfd;
+  background: #26303c;
+  border-color: #5a6d84;
 }
 .resident-card.is-waiting {
   border-color: #d29922;
@@ -2111,7 +2115,8 @@ button.sidebar-section-header:hover {
   display: block;
   width: 100%;
   min-height: 24px;
-  padding: 6px 8px 2px;
+  padding: 0;
+  min-width: 0;
   border: 0;
   background: transparent;
   color: #c9d1d9;
@@ -2119,7 +2124,7 @@ button.sidebar-section-header:hover {
   text-align: left;
   cursor: pointer;
 }
-.resident-card-main:hover {
+.resident-card-main:where(:not([aria-current="true"])):hover {
   background: #161b22;
 }
 .resident-card-main[aria-disabled="true"] {
@@ -2139,15 +2144,15 @@ button.sidebar-section-header:hover {
   min-width: 0;
 }
 .resident-card-name {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
+  line-height: 16px;
   font-size: 12px;
   font-weight: 700;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.resident-card-badge,
 .resident-agents-summary-item {
   display: inline-flex;
   flex: 0 0 auto;
@@ -2161,49 +2166,19 @@ button.sidebar-section-header:hover {
   font-weight: 600;
   white-space: nowrap;
 }
-.resident-card-badge[hidden] {
-  display: none;
-}
-.resident-card-badge::before {
-  content: "";
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentcolor;
-}
-.resident-card-badge[data-tone="starting"],
-.resident-card-badge[data-tone="handoff"] {
-  color: #58a6ff;
-  background-color: rgba(88, 166, 255, 0.15);
-  border-color: rgba(88, 166, 255, 0.3);
-}
-.resident-card-badge[data-tone="idle"],
-.resident-card-badge[data-tone="stopped"] {
-  color: #8b949e;
-  background-color: rgba(139, 148, 158, 0.15);
-  border-color: rgba(139, 148, 158, 0.3);
-}
-.resident-card-badge[data-tone="busy"] {
-  color: #3fb950;
-  background-color: rgba(63, 185, 80, 0.15);
-  border-color: rgba(63, 185, 80, 0.3);
-}
-.resident-card-badge[data-tone="waiting"],
-.resident-agents-summary-item[data-kind="waiting"] {
-  color: #d29922;
-  background-color: rgba(210, 153, 34, 0.15);
-  border-color: rgba(210, 153, 34, 0.3);
-}
-.resident-card-badge[data-tone="waiting"] {
-  animation: badge-pulse 1.5s ease-in-out infinite;
-}
-.resident-card-badge[data-tone="error"],
-.resident-agents-summary-item[data-kind="error"] {
-  color: #f85149;
-  background-color: rgba(248, 81, 73, 0.15);
-  border-color: rgba(248, 81, 73, 0.3);
-}
+.resident-card-status { flex: 0 0 auto; font-size: 10px; font-weight: 400; line-height: 16px; transform: translateY(-1px); white-space: nowrap; color: #8b949e; }
+.resident-card-status[hidden] { display: none; }
+.resident-card-status[data-tone="starting"], .resident-card-status[data-tone="handoff"] { color: #58a6ff; }
+.resident-card-status[data-tone="busy"] { color: #3fb950; }
+.resident-card-status[data-tone="waiting"] { color: #d29922; }
+.resident-card-status[data-tone="error"] { color: #f85149; }
+.resident-agents-summary-item[data-kind="waiting"] { color: #d29922; background: rgba(210,153,34,.15); border-color: rgba(210,153,34,.3); }
+.resident-agents-summary-item[data-kind="error"] { color: #f85149; background: rgba(248,81,73,.15); border-color: rgba(248,81,73,.3); }
+.resident-card-dot { flex: 0 0 auto; width: 6px; height: 6px; border: 1px solid #3fb950; border-radius: 50%; background: #3fb950; }
+.resident-card[data-status="stopped"] .resident-card-dot, .resident-card[data-status="inactive"] .resident-card-dot { border-color: #8b949e; background: transparent; }
+.resident-card.is-error .resident-card-dot { background: #f85149; border-color: #f85149; }
+.resident-agents-settings { min-width: 24px; min-height: 24px; }
+.resident-card-sub, .resident-card .pane-watch-card, .resident-card-failure { grid-column: 1 / -1; }
 .resident-card-sub {
   display: block;
   margin-top: 2px;
@@ -2223,35 +2198,24 @@ button.sidebar-section-header:hover {
 .resident-card-sub[data-kind="error"] {
   color: #f85149;
 }
-.resident-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-  padding: 4px 8px 6px;
-}
-.resident-card-shown {
-  margin-right: auto;
-  color: #58a6ff;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.resident-card-shown[hidden] {
-  display: none;
-}
 .resident-card-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 24px;
   min-height: 24px;
   padding: 0 8px;
   border: 1px solid var(--vktm--color--border-interactive);
   border-radius: var(--vktm--border-radius--sm);
   background: #21262d;
   color: #c9d1d9;
-  font-size: 11px;
+  font-size: 10px;
   white-space: nowrap;
   cursor: pointer;
 }
+.resident-card-toggle-icon::before { content: "⏸"; }
+.resident-card-toggle[data-action="resume"] .resident-card-toggle-icon::before { content: "▶"; }
+.resident-card-toggle-icon[hidden] { display: none; }
 .resident-card-button[hidden] {
   display: none;
 }
@@ -2268,7 +2232,7 @@ button.sidebar-section-header:hover {
 }
 .resident-card-failure {
   margin: 0;
-  padding: 0 8px 6px;
+  padding: 0;
   color: #f85149;
   font-size: 11px;
   line-height: 1.4;
@@ -2772,14 +2736,14 @@ button.sidebar-section-header:hover {
 }
 .task-item {
   margin-bottom: 8px;
-  border: 1px solid #21262d;
+  border: 1px solid #3a4756;
   border-radius: var(--vktm--border-radius--md);
   background: #0d1117;
   overflow: hidden;
 }
 /* 親子カード
    ========================================================================== */
-.task-item:has(+ .task-item[data-depth]) { margin-bottom: 3px; }
+.task-item:has(+ .task-item[data-depth]) { margin-bottom: 5px; }
 .task-item[data-depth="1"],
 .task-item[data-depth="2"] {
   position: relative;

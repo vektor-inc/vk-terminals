@@ -2178,8 +2178,9 @@ button.sidebar-section-header:hover {
 .resident-card[data-status="stopped"] .resident-card-dot, .resident-card[data-status="inactive"] .resident-card-dot { border-color: #8b949e; background: transparent; }
 .resident-card.is-error .resident-card-dot { background: #f85149; border-color: #f85149; }
 .resident-agents-settings { min-width: 24px; min-height: 24px; }
-.resident-card-sub, .resident-card .pane-watch-card, .resident-card-failure { grid-column: 1 / -1; }
+.resident-card .pane-watch-card { grid-column: 1 / -1; }
 .resident-card-sub {
+  grid-column: 1 / -1;
   display: block;
   margin-top: 2px;
   color: #8b949e;
@@ -2231,6 +2232,7 @@ button.sidebar-section-header:hover {
   opacity: 0.7;
 }
 .resident-card-failure {
+  grid-column: 1 / -1;
   margin: 0;
   padding: 0;
   color: #f85149;

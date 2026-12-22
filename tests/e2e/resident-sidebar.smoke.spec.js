@@ -274,8 +274,8 @@ test('状態の変化・停止の確認・再開・異常の表示', async () =>
 });
 
 // @title 表示中の常駐エージェントを停止
-// @check しまう流れで元の並びへ戻り、フォーカスはカードの「再開」に残る。編集は編集画面を閉じたあと編集ボタンへ戻る。
-test('表示中のペインを停止すると元の並びへ戻り、編集後は編集ボタンへ戻る', async () => {
+// @check しまう流れで元の並びへ戻り、フォーカスはカードの「再開」に残る。編集は編集画面を閉じたあと歯車ボタンへ戻る。
+test('表示中のペインを停止すると元の並びへ戻り、編集後は歯車ボタンへ戻る', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha', '役割')]);
   const { win } = running;
   try {
@@ -1892,7 +1892,7 @@ test('「しまう」の描画を待つ間に別の場所へ移ったら、描�
 });
 
 // @title 編集画面を閉じたあと、読み込みを待つ間に別の場所へ移ったら、フォーカスを奪わない
-// @check 編集画面を閉じて、定義の読み込みの応答を止めている間に別のボタンへ移ると、応答が届いても移った先のまま。移らなければ編集ボタンへ戻る。
+// @check 編集画面を閉じて、定義の読み込みの応答を止めている間に別のボタンへ移ると、応答が届いても移った先のまま。移らなければ歯車ボタンへ戻る。
 test('編集画面を閉じたあと、読み込みを待つ間に別の場所へ移っても、読み込みのあとにフォーカスを奪われない', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha')]);
   const { win } = running;
@@ -1910,7 +1910,7 @@ test('編集画面を閉じたあと、読み込みを待つ間に別の場所�
       };
     });
     const releaseRead = () => win.evaluate(() => { window.VKIpc.invoke = window.__originalInvoke; window.__openRead(); });
-    // 移らない: 編集ボタンへ戻る。
+    // 移らない: 歯車ボタンへ戻る。
     await win.locator('.resident-agents-settings').click();
     await expect(win.locator('.resident-modal')).toBeVisible();
     await holdRead();

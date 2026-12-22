@@ -23,6 +23,7 @@
 // 失っていた経緯・仕組みの詳細は boot-budget.js の冒頭コメントと
 // tests/bootBudget.test.js の縮小再現を参照（ここでは重複させない）。
 const { createBootBudget, runStage } = require('./boot-budget');
+const { prepareCloseDiagnostics } = require('./close-diagnostics');
 
 const fs = require('fs');
 const net = require('net');
@@ -330,15 +331,26 @@ const APP_CLOSE_LOG_THRESHOLD_MS = 3_000;
 // 削除を try の外に置いたり、タイムアウトのエラーをそのまま関数の外へ投げてしまうと、
 // 閉じ切れなかったときだけ os.tmpdir() にゴミが溜まり続ける。
 async function closeApp({ app, tmpRoot }) {
-  const startedAt = Date.now();
+  let startedAt = Date.now();
   let timer;
   let closeError = null;
+  let diagnostics;
+  let timedOut = false;
   try {
     if (app) {
+      try {
+        diagnostics = await prepareCloseDiagnostics(app);
+      } catch (_) {
+        process.stderr.write('[boot] closeApp: 記録を準備できなかった\n');
+        diagnostics = { start() {}, markResolved() {}, report: async () => '記録を準備できなかった', dispose() {} };
+      }
+      startedAt = Date.now();
+      diagnostics.start();
       await Promise.race([
-        app.close(),
+        app.close().then(() => diagnostics.markResolved()),
         new Promise((_resolve, reject) => {
           timer = setTimeout(() => {
+            timedOut = true;
             reject(new Error(`closeApp: app.close() did not resolve within ${APP_CLOSE_TIMEOUT_MS}ms`));
           }, APP_CLOSE_TIMEOUT_MS);
         }),
@@ -350,10 +362,22 @@ async function closeApp({ app, tmpRoot }) {
     closeError = e;
   } finally {
     clearTimeout(timer);
+    let breakdown = '';
+    if (diagnostics) {
+      try {
+        breakdown = await diagnostics.report(timedOut);
+        if (timedOut) closeError.message += `; ${breakdown}`;
+      } catch (_) {
+        breakdown = '記録を収集できなかった';
+        if (timedOut) closeError.message += `; ${breakdown}`;
+      } finally {
+        try { diagnostics.dispose(); } catch (_) { /* HOME の削除を妨げない。 */ }
+      }
+    }
     if (tmpRoot) fs.rmSync(tmpRoot, { recursive: true, force: true });
     const elapsed = Date.now() - startedAt;
     if (elapsed >= APP_CLOSE_LOG_THRESHOLD_MS) {
-      process.stderr.write(`[boot] closeApp の app.close() に ${elapsed}ms かかった\n`);
+      process.stderr.write(`[boot] closeApp の app.close() に ${elapsed}ms かかった; ${breakdown}\n`);
     }
   }
   if (closeError) {

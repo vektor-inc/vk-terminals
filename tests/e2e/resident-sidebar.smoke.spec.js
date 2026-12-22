@@ -383,9 +383,9 @@ async function mountFakeSidebar(win, { state, pane, backgroundReason = '', agent
 
 test = stepsFor('E04');
 
-// @title 実行記録が壊れた常駐のカードは、再開を押せず、編集は押せる
-// @check 理由が record-corrupt のカードは、異常と理由を出したまま「再開」が aria-disabled で、押しても再開の要求も確認も出ない。編集は押せる。
-test('実行記録が壊れた常駐のカードは、異常と理由を出したまま再開を押せず、要求も出ない。編集は押せる', async () => {
+// @title 実行記録が壊れた常駐のカードは、再開を押せず、見出しの歯車は押せる
+// @check 理由が record-corrupt のカードは、異常と理由を出したまま「再開」が aria-disabled で、押しても再開の要求も確認も出ない。見出しの歯車は押せる。
+test('実行記録が壊れた常駐のカードは、異常と理由を出したまま再開を押せず、要求も出ない。見出しの歯車は押せる', async () => {
   const running = await launch([]);
   const { win } = running;
   try {

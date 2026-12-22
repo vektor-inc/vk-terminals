@@ -93,10 +93,10 @@ function inputField(state) {
   return null;
 }
 
-// 幅変更による罫線の長さだけをそろえる。文言・行数・罫線の種類は照合に残す。
+// 寸法変更による罫線の長さと末尾の空行だけを除く。途中の空行・文言・罫線の種類は照合に残す。
 function normalizeInputFooter(footer) {
   return footer.split('\n').map(line => INPUT_SEPARATOR.test(line)
-    ? line.replace(/([─━╌-])\1+/g, '$1') : line).join('\n');
+    ? line.replace(/([─━╌-])\1+/g, '$1') : line).join('\n').replace(/(?:\n[ \t]*)+$/, '');
 }
 
 const normalizeInput = text => text.replace(/\s/gu, '');

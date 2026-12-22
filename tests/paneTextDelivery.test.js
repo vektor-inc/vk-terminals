@@ -371,3 +371,59 @@ for (const tail of [['────', '', '? for shortcuts'], ['━━━━', '?
     assert.equal(h.enters.length, 0);
   });
 }
+
+// 照合の表: 寸法由来の差だけを受理し、内容・途中の構成は残す。
+const footerCases = [
+  ['幅増加', ['────', '? for shortcuts'], ['────────', '? for shortcuts'], true],
+  ['幅減少', ['────────', '? for shortcuts'], ['────', '? for shortcuts'], true],
+  ['高さ増加', ['────', '? for shortcuts'], ['────', '? for shortcuts', '', '', ''], true],
+  ['高さ減少', ['────', '? for shortcuts', '', ''], ['────', '? for shortcuts'], true],
+  ['空白タブの末尾行', ['────', '? for shortcuts'], ['────', '? for shortcuts', ' ', '\t', ' \t'], true],
+  ['幅高さ増加', ['────', '? for shortcuts'], ['────────', '? for shortcuts', '', ' '], true],
+  ['幅高さ減少', ['────────', '? for shortcuts', '', ' '], ['────', '? for shortcuts'], true],
+  ['文言変更', ['────', '? for shortcuts'], ['────', 'ctrl+c to cancel'], false],
+  ['途中の空行', ['────', '? for shortcuts'], ['────', '', '? for shortcuts'], false],
+  ['途中の空白行', ['────', '? for shortcuts'], ['────', ' \t', '? for shortcuts'], false],
+  ['罫線種類', ['────', '? for shortcuts'], ['━━━━', '? for shortcuts'], false],
+  ['罫線追加', ['────', '? for shortcuts'], ['────', '────', '? for shortcuts'], false],
+  ['罫線削除', ['────', '? for shortcuts'], ['? for shortcuts'], false],
+  ['文言折り返し', ['────', '? for shortcuts'], ['────', '? for', 'shortcuts'], false],
+];
+const footerScreen = (text, id, tail) => screen(text, id, {
+  lines: [{ text: `❯ ${text}` }, ...tail.map(text => ({ text }))],
+});
+for (const [name, before, after, accepted] of footerCases) {
+  for (const abort of [false, true]) test(`照合表: ${name}（取りやめ: ${abort}）`, async () => {
+    const h = harness({ echoes: [footerScreen('依頼', 'b', after)] });
+    let checks = 0;
+    assert.equal(await h.deliver('1', '依頼', footerScreen('', 'a', before), {
+      shouldContinue: () => !abort || ++checks === 1,
+    }), accepted ? (abort ? 'not-sent' : 'delivered') : 'unconfirmed');
+    assert.equal(h.writes.filter(data => data === '\x15').length, accepted && abort ? 1 : 0);
+    assert.equal(h.enters.length, accepted && !abort ? 1 : 0);
+  });
+}
+
+for (const abort of [false, true]) {
+  for (const mixed of [false, true]) test(`上下移動・本文折り返し（混入: ${mixed}、取りやめ: ${abort}）`, async () => {
+    const moved = screen('依頼', 'b', { cursorY: 2, cursorX: 3,
+      lines: ['', '❯ 依', mixed ? '頼と利用者の文' : '頼', '────', '? for shortcuts', ''].map(text => ({ text })),
+    });
+    const h = harness({ echoes: [moved] });
+    let checks = 0;
+    assert.equal(await h.deliver('1', '依頼', screen(''), { shouldContinue: () => !abort || ++checks === 1 }),
+      mixed ? 'unconfirmed' : abort ? 'not-sent' : 'delivered');
+    assert.equal(h.writes.filter(data => data === '\x15').length, !mixed && abort ? 1 : 0);
+    assert.equal(h.enters.length, !mixed && !abort ? 1 : 0);
+  });
+}
+
+// 安藤案を独立した基準として、照合表の全フッターを比較する。
+test('照合表の正規化が安藤案と一致する', () => {
+  const { normalizeInputFooter } = require('../utils/paneSend');
+  const reference = footer => footer.split('\n').map(line => /^\s*[─━╌-]{4,}\s*$/.test(line)
+    ? line.replace(/([─━╌-])\1+/g, '$1') : line).join('\n').replace(/(?:\n[ \t]*)+$/, '');
+  for (const [name, before, after] of footerCases) {
+    for (const lines of [before, after]) assert.equal(normalizeInputFooter(lines.join('\n')), reference(lines.join('\n')), name);
+  }
+});

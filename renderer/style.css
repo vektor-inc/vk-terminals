@@ -2180,6 +2180,14 @@ button.sidebar-section-header:hover {
 .resident-card[data-status="stopped"] .resident-card-dot { border-color: #8b949e; background: transparent; }
 .resident-card.is-error .resident-card-dot { background: #f85149; border-color: #f85149; }
 .resident-card[data-status="inactive"] .resident-card-dot { display: none; }
+/* 歯車を追加した見出しでも、最小幅で題を省略しない。 */
+.sidebar-section-controls:has(> .resident-agents-settings) {
+  gap: 0;
+}
+/* 密接するボタンどうしでフォーカス枠が隠れないよう、内側に描く。 */
+.sidebar-section-controls:has(> .resident-agents-settings) > .btn:focus-visible {
+  outline-offset: -2px;
+}
 .btn.resident-agents-settings[hidden] { display: none; }
 .resident-agents-settings svg { width: 16px; height: 16px; }
 .resident-agents-settings { min-width: 24px; min-height: 24px; }

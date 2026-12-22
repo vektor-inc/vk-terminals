@@ -3387,6 +3387,21 @@ withApp('E05', () => launch([]), async ({ win }) => {
       await group.locator('.resident-agents-summary').evaluate(n => n.replaceChildren());
       const empty = await measure();
       expect(empty.fits).toBe(true);
+      // 間隔を詰めても操作領域を保ち、フォーカス枠を各ボタン内に収める。
+      for (const button of await group.locator('.sidebar-section-controls > button').all()) {
+        await button.focus();
+        const focus = await button.evaluate(b => {
+          const style = getComputedStyle(b);
+          const rect = b.getBoundingClientRect();
+          return { width: rect.width, height: rect.height, visible: b.matches(':focus-visible'),
+            extent: parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset) };
+        });
+        expect(focus.width).toBeGreaterThanOrEqual(24);
+        expect(focus.height).toBeGreaterThanOrEqual(24);
+        expect(focus.visible).toBe(true);
+        expect(focus.extent).toBeLessThanOrEqual(0);
+      }
+
       await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント');
       for (const unread of ['13', '99+']) {
         await group.locator('.resident-agents-summary').evaluate((n, unread) => {

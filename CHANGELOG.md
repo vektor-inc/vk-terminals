@@ -1,6 +1,6 @@
 # Changelog
 
-- [ 不具合修正 ] 常駐エージェントの入力欄判定と「今すぐやり直す」の確認結果表示を修正 ([#764](https://github.com/vektor-inc/vk-terminals/issues/764))
+- [ 不具合修正 ] Claude Code の入力欄の下に出る案内の違いで入力欄が空だと確認できず、常駐エージェントの「今すぐやり直す」を押しても赤い帯が消えない問題を修正（[#764](https://github.com/vektor-inc/vk-terminals/issues/764)）
 
 ## 1.118.0
 

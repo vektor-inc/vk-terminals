@@ -76,7 +76,17 @@ for (const outcome of ['unfinished', 'delayed', 'stuck', 'exit-only', 'preparati
       if (outcome === 'preparation-failed') throw new Error('secret');
       file = destination;
     });
-    app.child.pid = undefined;
+    const originalKill = process.kill;
+    const forceCleanup = ['stuck', 'exit-only'].includes(outcome);
+    let killed = false;
+    app.child.pid = forceCleanup ? 987654 : undefined;
+    app.child.exitCode = null;
+    app.child.signalCode = null;
+    // 回収期限後の強制終了と消滅確認も、実プロセスへ送信せず検証する。
+    if (forceCleanup) process.kill = (_, signal) => {
+      if (killed) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      if (signal === 'SIGKILL') killed = true;
+    };
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-close-unit-'));
     let timer;
     app.close = () => {
@@ -95,9 +105,10 @@ for (const outcome of ['unfinished', 'delayed', 'stuck', 'exit-only', 'preparati
       if (outcome === 'delayed') await closing;
       else await assert.rejects(closing, outcome === 'close-error' ? /close failed/ :
         ['stuck', 'exit-only'].includes(outcome) ? /process cleanup/ : /application shutdown/);
+      if (forceCleanup) assert.equal(killed, true);
       assert.equal(fs.existsSync(tmpRoot), false);
       assert.equal(app.child.listenerCount('close'), 0);
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); process.kill = originalKill; }
   });
 }
 

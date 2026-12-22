@@ -319,7 +319,7 @@ async function launchAppAndWait(options) {
 
 // 終了処理と OS のプロセス回収を別々の上限で判定する。
 const APP_CLOSE_TIMEOUT_MS = 10_000;
-const PROCESS_CLOSE_TIMEOUT_MS = 30_000;
+const PROCESS_CLOSE_TIMEOUT_MS = 60_000;
 
 async function closeApp({ app, tmpRoot }, {
   appTimeoutMs = APP_CLOSE_TIMEOUT_MS,

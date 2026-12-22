@@ -11,3 +11,14 @@ test('終了処理を止めると失敗し、プロセスと一時 HOME を残�
   expect(fs.existsSync(running.tmpRoot)).toBe(false);
   expect(() => process.kill(child.pid, 0)).toThrow();
 });
+
+// 起動・本体・finally の終了処理が、同じ 120 秒の制限内で完了することを確認する。
+test('テスト本体の finally で通常終了できる', async () => {
+  const running = await launchApp({ port: await getFreePort(), prefix: 'vkt-close-normal-e2e-' });
+  try {
+    expect(running.app.process().pid).toBeGreaterThan(0);
+  } finally {
+    await closeApp(running);
+  }
+  expect(fs.existsSync(running.tmpRoot)).toBe(false);
+});

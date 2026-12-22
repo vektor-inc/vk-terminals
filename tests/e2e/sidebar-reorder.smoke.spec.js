@@ -350,7 +350,17 @@ test('設定・ヘルプの移動と保持、カード全面クリック、見�
     for (const width of [240, 330]) {
       const restoreWidth = await setSidebarWidth(win.locator('#sidebar'), width);
       try {
+        // 実画面の列位置は単体テストでは検証できないため、表示中の開閉ボタン付きカードと比べる。
+        const referenceArrows = win.locator('#task-list .sidebar-reorder-controls');
+        await expect(win.locator('#task-list')).toBeVisible();
+        await expect(win.locator('#task-list .sidebar-section-toggle')).toBeVisible();
+        await expect(referenceArrows).toBeVisible();
+        const referenceLeft = await referenceArrows.evaluate(node => node.getBoundingClientRect().left);
         for (const id of ['sidebar-settings', 'sidebar-help']) {
+          const arrows = win.locator('#' + id + ' > .sidebar-reorder-controls');
+          await expect(arrows).toBeVisible();
+          const arrowLeft = await arrows.evaluate(node => node.getBoundingClientRect().left);
+          expect(Math.abs(arrowLeft - referenceLeft)).toBeLessThan(0.5);
           const layout = await win.locator('#' + id).evaluate(card => {
             const label = card.querySelector('.sidebar-section-label').getBoundingClientRect();
             const arrows = card.querySelector('.sidebar-reorder-controls').getBoundingClientRect();

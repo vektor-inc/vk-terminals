@@ -4900,7 +4900,8 @@ body.pane-dragging * {
   position: relative;
   z-index: 1;
   flex-shrink: 0;
-  margin-right: 28px;
+  /* 開閉ボタン 24px + gap 4px + 共通の右余白 4px を確保して矢印の列をそろえる。 */
+  margin-right: 32px;
 }
 .sidebar-settings-entry > button::after {
   /* 余白からも見出しボタンを押せるようにする。 */

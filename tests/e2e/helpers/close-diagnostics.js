@@ -3,11 +3,17 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
+// ps の macOS/Linux の累積時間をミリ秒へそろえる。
+function parseCpuTime(value) {
+  const match = value.match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/);
+  return match ? ((+(match[1] || 0) * 86400 + +(match[2] || 0) * 3600 + +match[3] * 60 + +match[4]) * 1000) : null;
+}
+
 // 引数や環境を取得せず、対象のグループと子孫だけを残す。
 function selectProcesses(output, pid) {
   const rows = output.trim().split('\n').map(line => {
-    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/);
-    return match && { pid: +match[1], ppid: +match[2], pgid: +match[3], state: match[4], command: path.basename(match[5]) };
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/);
+    return match && { pid: +match[1], ppid: +match[2], pgid: +match[3], state: match[4], cpuTime: match[5], cpuTimeMs: parseCpuTime(match[5]), command: path.basename(match[6]) };
   }).filter(Boolean);
   const group = rows.find(row => row.pid === pid)?.pgid ?? pid;
   const selected = new Set([pid]);
@@ -26,7 +32,7 @@ function selectProcesses(output, pid) {
 
 function processSnapshot(pid) {
   return new Promise(resolve => {
-    execFile('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,comm='], { timeout: 500, maxBuffer: 2 * 1024 * 1024 }, (error, stdout) => {
+    execFile('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,time=,comm='], { timeout: 500, maxBuffer: 2 * 1024 * 1024 }, (error, stdout) => {
       resolve(error ? { unavailable: 'ps failed or timed out' } : { processes: selectProcesses(stdout, pid) });
     });
   });
@@ -39,6 +45,8 @@ async function prepareCloseDiagnostics(app, preparationTimeoutMs = 500) {
   fs.writeFileSync(file, '');
   const child = app.process();
   let startedAt;
+  let baseline;
+  let observation;
   const events = {};
   const record = name => { events[name] = Date.now(); };
   const onExit = () => record('child-exit');
@@ -68,8 +76,35 @@ async function prepareCloseDiagnostics(app, preparationTimeoutMs = 500) {
     clearTimeout(timer);
   }
   return {
-    start() { startedAt = Date.now(); },
+    async start() {
+      baseline = { capturedAt: Date.now(), ...await processSnapshot(child.pid) };
+      startedAt = Date.now();
+    },
     markResolved() { record('app.close-resolved'); },
+    // 10秒の判定後だけ延長し、終了済みならイベントを待ち損ねない。
+    async observeAfterTimeout(timeoutMs = 30_000) {
+      const report = JSON.parse(await this.report(false));
+      if (report.stages['quit'] === 'not observed' || report.stages['process-exit'] === 'not observed'
+          || events['child-close'] !== undefined) return;
+      const began = Date.now();
+      await new Promise(resolve => {
+        let timer;
+        const done = () => {
+          clearTimeout(timer);
+          child.removeListener('close', done);
+          resolve();
+        };
+        child.once('close', done);
+        timer = setTimeout(done, timeoutMs);
+      });
+      observation = {
+        waitedMs: Date.now() - began,
+        naturalExit: events['child-exit'] !== undefined,
+        childExitAfterCloseStartMs: events['child-exit'] === undefined ? null : events['child-exit'] - startedAt,
+        childCloseAfterCloseStartMs: events['child-close'] === undefined ? null : events['child-close'] - startedAt,
+        ...await processSnapshot(child.pid),
+      };
+    },
     async report(includeSystem) {
       for (const line of fs.readFileSync(file, 'utf8').trim().split('\n')) {
         const [name, time] = line.split(' ');
@@ -84,7 +119,14 @@ async function prepareCloseDiagnostics(app, preparationTimeoutMs = 500) {
         loadavg: os.loadavg(), freeMemoryBytes: os.freemem(),
         ...await processSnapshot(child.pid),
       } : undefined;
-      return JSON.stringify({ preparation, stages, snapshot });
+      if (snapshot?.processes) {
+        for (const row of snapshot.processes) {
+          const previous = baseline?.processes?.find(item => item.pid === row.pid);
+          row.cpuDeltaMs = previous?.cpuTimeMs != null && row.cpuTimeMs != null
+            ? row.cpuTimeMs - previous.cpuTimeMs : null;
+        }
+      }
+      return JSON.stringify({ preparation, stages, baseline: includeSystem ? baseline : undefined, snapshot, observation });
     },
     dispose() {
       child.removeListener('exit', onExit);
@@ -94,4 +136,4 @@ async function prepareCloseDiagnostics(app, preparationTimeoutMs = 500) {
   };
 }
 
-module.exports = { prepareCloseDiagnostics, selectProcesses };
+module.exports = { prepareCloseDiagnostics, selectProcesses, parseCpuTime };

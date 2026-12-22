@@ -345,7 +345,7 @@ async function closeApp({ app, tmpRoot }) {
         diagnostics = { start() {}, markResolved() {}, report: async () => '記録を準備できなかった', dispose() {} };
       }
       startedAt = Date.now();
-      diagnostics.start();
+      await diagnostics.start();
       await Promise.race([
         app.close().then(() => diagnostics.markResolved()),
         new Promise((_resolve, reject) => {
@@ -366,7 +366,12 @@ async function closeApp({ app, tmpRoot }) {
     if (diagnostics) {
       try {
         breakdown = await diagnostics.report(timedOut);
-        if (timedOut) closeError.message += `; ${breakdown}`;
+        if (timedOut) {
+          await diagnostics.observeAfterTimeout?.();
+          const observed = await diagnostics.report(false);
+          breakdown += `; afterTimeout=${observed}`;
+          closeError.message += `; ${breakdown}`;
+        }
       } catch (_) {
         breakdown = '記録を収集できなかった';
         if (timedOut) closeError.message += `; ${breakdown}`;

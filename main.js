@@ -550,13 +550,18 @@ const { createRestartApplication } = require('./utils/restartApplication');
 const EMBEDDED_OPTIONS = getEmbeddedOptions();
 // 起動時の定義だけを保持し、設定のライブ反映では差し替えない。
 const residentPresetApi = require('./utils/residentAgentPresets');
+let residentPresetDescriptorError = null;
 const residentPresets = (() => {
   try {
     const file = settingsDescriptorPath();
     if (!file) return null;
     const descriptor = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return isValidSettingsDescriptor(descriptor) ? residentPresetApi.validateResidentAgentPresets(descriptor.residentAgentPresets) : null;
-  } catch { return null; }
+    return isValidSettingsDescriptor(descriptor) ? residentPresetApi.validateResidentAgentPresets(descriptor.residentAgentPresets, message => console.warn(`[vk-terminals] ${message}`)) : null;
+  } catch (error) {
+    residentPresetDescriptorError = error.message;
+    console.warn(`[vk-terminals] residentAgentPresets unavailable: settings descriptor ${error instanceof SyntaxError ? 'JSON parse' : 'read'} failed`);
+    return null;
+  }
 })();
 
 const SETUP_SHELL = EMBEDDED_OPTIONS?.setupShell || null;
@@ -2574,7 +2579,8 @@ function resolveSettingsDescriptor({ includeBrowserHome = true } = {}) {
       }
       console.error(`${LOG_PREFIX} Invalid settings descriptor (unresolved targetPath / duplicate or unsafe key): ${p}`);
     } catch (e) {
-      console.error(`${LOG_PREFIX} Failed to parse settings descriptor: ${p}`, e);
+      // 起動時に報告済みの同じ読み取り・解析失敗は二重に出さない。
+      if (e.message !== residentPresetDescriptorError) console.error(`${LOG_PREFIX} Failed to parse settings descriptor: ${p}`, e);
     }
     // env 指定が不正でも、単体編集用の組み込みディスクリプタにフォールバックする。
   }

@@ -90,7 +90,7 @@ function createStore(directory, { onRead = () => {} } = {}) {
   // 最新の一覧で重複を除き、全件を一度の原子的置換で追加する。
   function addMany(values, { beforeWrite = () => {} } = {}) {
     const state = read();
-    if (state.error) return { ok: false, error: state.error };
+    if (state.error) return { ok: false, error: state.error, errorCode: 'read_failed' };
     try {
       const agents = state.agents.slice();
       const added = [];
@@ -105,7 +105,7 @@ function createStore(directory, { onRead = () => {} } = {}) {
         write(agents);
       }
       return { ok: true, agents, added };
-    } catch { return { ok: false, error: '保存できませんでした。保存先を確認してください。' }; }
+    } catch { return { ok: false, error: '保存できませんでした。保存先を確認してください。', errorCode: 'save_failed' }; }
   }
   return { read, save: value => mutate(value), remove: id => mutate(id, true), addMany };
 }

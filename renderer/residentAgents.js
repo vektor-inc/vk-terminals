@@ -251,20 +251,20 @@
             setBusy(true);
             try {
               const latest = await ipc.invoke('resident-agents:read');
-              if (latest.error) throw new Error(latest.error);
+              if (latest.error) { message(`${presets.groupLabel}を追加できませんでした。${latest.error}`, true); return; }
               const existing = new Set(latest.agents.map(a => a.name.trim().toLowerCase()));
               const added = presets.agents.filter(a => !existing.has(a.name.trim().toLowerCase()));
               const skipped = presets.agents.filter(a => existing.has(a.name.trim().toLowerCase()));
               if (!added.length) { message(`${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`); return; }
-              const body = `次の${added.length}人を、役割・ペルソナ・知識を入れた状態で追加します。追加しただけでは起動しません。使うメンバーをあとから常駐カードの「再開」で起動してください。\n\n${added.map(a => a.name).join('、')}` + (skipped.length ? `\n\n${skipped.map(a => `『${a.name}』`).join('、')}は同じ名前の常駐エージェントがすでにあるため、追加しません。今の内容はそのまま残ります。` : '');
+              const body = `次の${added.length}人を、役割・ペルソナ・知識を入れた状態で追加します。\n\n${added.map(a => a.name).join('、')}` + (skipped.length ? `\n\n${skipped.map(a => `『${a.name}』`).join('、')}は同じ名前の常駐エージェントがすでにあるため、追加しません。今の内容はそのまま残ります。` : '') + '\n\n追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。';
               if (await confirm(`${presets.groupLabel}を追加しますか？`, body, [['cancel', 'キャンセル'], ['add', '追加する']], true) !== 'add') return;
               const result = await ipc.invoke('resident-agents:register-presets', presets.id);
-              if (!result.ok) throw new Error(result.error);
+              if (!result.ok) { message(`${presets.groupLabel}を追加できませんでした。${result.error || 'もう一度お試しください。'}`, true); return; }
               agents = result.agents;
               select(result.added[0] || agents.find(a => a.id === draft?.id) || agents[0]);
-              message((result.added.length ? `${presets.groupLabel}を${result.added.length}人追加しました。停止した状態で登録しています。使うメンバーを常駐カードの「再開」で起動してください。` : `${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`) + (result.missing ? '知識の場所が見つからないメンバーがいます。各メンバーの「知識」を確認してください。' : ''));
+              message((result.added.length ? `${presets.groupLabel}を${result.added.length}人追加しました。停止した状態で登録しています。この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。` : `${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`) + (result.missing ? '知識の場所が見つからないメンバーがいます。各メンバーの「知識」を確認してください。' : ''));
               focusBeforeBusy = list.querySelector('[aria-current="true"]') || presetButton;
-            } catch { message(`${presets.groupLabel}を追加できませんでした。定義と知識の場所を確認して、もう一度お試しください。`, true); }
+            } catch { message(`${presets.groupLabel}を追加できませんでした。もう一度お試しください。`, true); }
             finally { setBusy(false); }
           }
         }

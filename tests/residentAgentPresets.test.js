@@ -45,7 +45,11 @@ test('型・文字数・件数・制御文字・一部不正を一覧全体と�
     cases.push({ ...value, agents: [value.agents[0], { ...value.agents[1], ...patch }] });
   }
   cases.push({ ...value, agents: [value.agents[0], { ...value.agents[0], name: ' MEMBER 0 ' }] });
-  for (const candidate of cases) assert.equal(validate(candidate), null, JSON.stringify(candidate).slice(0, 80));
+  for (const candidate of cases) {
+    const warnings = [];
+    assert.equal(validate(candidate, warning => warnings.push(warning)), null, JSON.stringify(candidate).slice(0, 80));
+    assert.equal(warnings.length, 1);
+  }
 });
 test('リンク・途中のリンク・領域外・特殊ファイル・サイズ超過を拒否する', t => {
   const { value, directory, root, file } = fixture(t);
@@ -58,7 +62,10 @@ test('リンク・途中のリンク・領域外・特殊ファイル・サイ�
   const invalid = [linked, path.join(linkedDir, 'role.md'), outside, path.join(root, '..', 'outside.md'), folder, fifo, huge, file + '\0', path.join(root, 'role.txt')];
   for (const candidate of invalid) {
     const next = structuredClone(value); next.agents[1].knowledge[0].path = candidate;
-    assert.equal(validate(next), null, candidate);
+    const warnings = [];
+    assert.equal(validate(next, warning => warnings.push(warning)), null, candidate);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /at agents\[1\]\.knowledge\[0\]:/);
   }
   assert.equal(validate({ ...value, knowledgeRoot: linkedDir }), null);
 });
@@ -201,6 +208,7 @@ for (const failure of ['first-state', 'middle-state', 'definitions']) test(`${fa
   const failed = registerPresets({ presets, id: 'team', store, files,
     reconcile() { assert.fail('調停しない'); }, notify() { assert.fail('通知しない'); } });
   assert.equal(failed.ok, false);
+  assert.match(failed.error, /空き容量と書き込み権限/);
   assert.equal(fs.readFileSync(definitionFile, 'utf8'), before);
   assert.deepEqual(files.read(existing.id), record);
   const abandonedIds = files.list().map(record => record.id);
@@ -219,4 +227,51 @@ for (const failure of ['first-state', 'middle-state', 'definitions']) test(`${fa
   assert.ok(next.added.every(agent => !abandonedIds.includes(agent.id)));
   assert.deepEqual(files.read(existing.id), record);
   await runtime.close();
+});
+
+test('検証の全拒否経路は位置と理由を一度だけ警告し、本文と制御文字を出さない', t => {
+  const { value, root } = fixture(t);
+  const huge = path.join(root, 'huge.md'); fs.writeFileSync(huge, Buffer.alloc(MAX_KNOWLEDGE_BYTES + 1));
+  const cases = [[null, 'residentAgentPresets'], [{ ...value, id: 'bad\nSECRET' }, 'id'],
+    [{ ...value, agents: [] }, 'agents'], [{ ...value, knowledgeRoot: path.join(root, 'absent') }, 'knowledgeRoot']];
+  const next = structuredClone(value); next.agents[1].knowledge[0].path = huge;
+  cases.push([next, 'agents[1].knowledge[0]']);
+  for (const [candidate, location] of cases) {
+    const warnings = [];
+    assert.equal(validate(candidate, warning => warnings.push(warning)), null);
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0].includes(`at ${location}: `));
+    assert.doesNotMatch(warnings[0], /[\x00-\x1f\x7f-\x9f]|SECRET|丁寧|huge\.md/);
+    if (candidate === next) assert.match(warnings[0], /Knowledge too large/);
+  }
+  const warnings = [];
+  assert.equal(validate(undefined, w => warnings.push(w)), null);
+  assert.ok(validate(value, w => warnings.push(w)));
+  assert.deepEqual(warnings, []);
+});
+
+for (const missingAdded of [false, true]) test(`知識の不在は実際に追加した人だけで判定（追加対象の不在=${missingAdded}）`, t => {
+  const { value, root, store, files } = fixture(t);
+  value.agents[0].knowledge[0].path = path.join(root, 'missing-skipped.md');
+  if (missingAdded) value.agents[1].knowledge[0].path = path.join(root, 'missing-added.md');
+  const presets = validate(value);
+  store.save({ ...presets.agents[0], id: 'manual', name: ' MEMBER 0 ' });
+  const run = () => registerPresets({ presets, id: 'team', store, files, reconcile() {}, notify() {} });
+  const result = run();
+  assert.equal(result.added.length, 4); assert.equal(result.missing, missingAdded);
+  assert.equal(run().missing, false);
+});
+
+test('再検証失敗・定義読み取り失敗・保存失敗を区別して案内する', t => {
+  const { value, root, directory, store, files } = fixture(t);
+  const presets = validate(value);
+  const run = () => registerPresets({ presets, id: 'team', store, files, reconcile() {}, notify() {} });
+  fs.mkdirSync(path.join(directory, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(directory, 'data/resident-agents.json'), 'broken', { flag: 'w' });
+  assert.equal(run().error, store.read().error);
+  fs.rmSync(path.join(directory, 'data/resident-agents.json'));
+  const save = t.mock.method(files, 'save', () => { throw new Error('disk full'); });
+  assert.match(run().error, /空き容量と書き込み権限/); save.mock.restore();
+  fs.renameSync(root, root + '-old'); fs.mkdirSync(root);
+  assert.match(run().error, /アプリを再起動.*「追加」から1人ずつ登録/);
 });

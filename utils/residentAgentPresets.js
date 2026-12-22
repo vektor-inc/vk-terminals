@@ -46,41 +46,67 @@ function revalidate(presets) {
     // some の短絡評価で後続の検証を省かない。
     const missing = agent.knowledge.map(k => checkKnowledge(presets.knowledgeRoot, k.path));
     return missing.some(Boolean);
-  }).some(Boolean);
+  });
 }
-function validateResidentAgentPresets(value) {
+function validateResidentAgentPresets(value, warn = () => {}) {
+  // 任意項目の省略時は警告せず、不正な一覧だけ位置と固定の理由を一度伝える。
+  if (value === undefined) return null;
+  let location = 'residentAgentPresets';
+  let reason = 'Expected an object';
+  function requireValid(valid, field, description) {
+    location = field; reason = description;
+    if (!valid) throw new Error('Invalid preset');
+  }
   try {
-    if (!value || !text(value.id, 80, false, true) || !/^[a-zA-Z0-9_-]+$/.test(value.id) ||
-        !text(value.buttonLabel, 120, false, true) || !text(value.groupLabel, 120, false, true) || !safePath(value.knowledgeRoot) ||
-        !Array.isArray(value.agents) || !value.agents.length || value.agents.length > 32) return null;
+    requireValid(value && typeof value === 'object' && !Array.isArray(value), location, reason);
+    for (const [key, max] of [['id', 80], ['buttonLabel', 120], ['groupLabel', 120]]) {
+      requireValid(text(value[key], max, false, true) && (key !== 'id' || /^[a-zA-Z0-9_-]+$/.test(value[key])), key, 'Invalid text, length or control character');
+    }
+    requireValid(safePath(value.knowledgeRoot), 'knowledgeRoot', 'Expected a safe absolute directory path');
+    requireValid(Array.isArray(value.agents) && value.agents.length > 0 && value.agents.length <= 32, 'agents', 'Expected 1 to 32 members');
+    location = 'knowledgeRoot'; reason = 'Knowledge root is missing, linked, special or unreadable';
     const rootStat = inspect(value.knowledgeRoot, true);
-    if (!rootStat) return null;
+    if (!rootStat) throw new Error('Missing root');
     const knowledgeRoot = fs.realpathSync(value.knowledgeRoot);
     const names = new Set();
     const agents = value.agents.map((agent, index) => {
-      if (!agent || !text(agent.name, 120, false, true) || !text(agent.role, 4000, true) || !text(agent.persona, 16000, true) ||
-          !Array.isArray(agent.knowledge) || agent.knowledge.length > 32) throw new Error('Invalid member');
-      const name = agent.name.trim().toLowerCase();
-      if (names.has(name)) throw new Error('Duplicate member');
-      names.add(name);
-      for (const item of agent.knowledge) {
-        if (!item || !text(item.name, 120) || !text(item.when, 4000, true) || typeof item.alwaysRead !== 'boolean') throw new Error('Invalid knowledge');
-        checkKnowledge(knowledgeRoot, item.path);
+      const base = `agents[${index}]`;
+      requireValid(agent && typeof agent === 'object' && !Array.isArray(agent), base, 'Expected a member object');
+      for (const [key, max, multiline, required] of [['name', 120, false, true], ['role', 4000, true, false], ['persona', 16000, true, false]]) {
+        requireValid(text(agent[key], max, multiline, required), `${base}.${key}`, 'Invalid text, length or control character');
       }
+      requireValid(Array.isArray(agent.knowledge) && agent.knowledge.length <= 32, `${base}.knowledge`, 'Expected at most 32 knowledge entries');
+      const name = agent.name.trim().toLowerCase();
+      requireValid(!names.has(name), `${base}.name`, 'Duplicate member name');
+      names.add(name);
+      agent.knowledge.forEach((item, knowledgeIndex) => {
+        const field = `${base}.knowledge[${knowledgeIndex}]`;
+        requireValid(item && text(item.name, 120) && text(item.when, 4000, true) && typeof item.alwaysRead === 'boolean', field, 'Invalid knowledge fields');
+        location = field; reason = 'Knowledge path is linked, outside root, special, unreadable, oversized or not Markdown';
+        checkKnowledge(knowledgeRoot, item.path);
+      });
       const normalized = normalize({ ...agent, id: `preset-${index}`, engine: 'claude', model: '' });
-      if (!normalized) throw new Error('Invalid member');
+      requireValid(normalized, base, 'Invalid member');
       return normalized;
     });
     return { id: value.id, buttonLabel: value.buttonLabel, groupLabel: value.groupLabel, knowledgeRoot, rootDevice: rootStat.dev, rootInode: rootStat.ino, agents };
-  } catch { return null; }
+  } catch (error) {
+    const knowledgeReasons = ['Unsafe knowledge path', 'Invalid knowledge root', 'Invalid Markdown path', 'Knowledge outside root', 'Knowledge too large', 'Unreadable knowledge', 'Knowledge changed'];
+    if (knowledgeReasons.includes(error.message)) reason = error.message;
+    // 入力本文・パス・例外のメッセージはログへ渡さない。
+    warn(`residentAgentPresets disabled at ${location}: ${reason}`);
+    return null;
+  }
 }
 function describePresets(presets) {
   return presets ? { id: presets.id, buttonLabel: presets.buttonLabel, groupLabel: presets.groupLabel, agents: presets.agents.map(({ name }) => ({ name })) } : null;
 }
 function registerPresets({ presets, id, store, files, reconcile, notify }) {
+  if (!presets || id !== presets.id) return { ok: false };
+  let missingByAgent;
+  try { missingByAgent = revalidate(presets); }
+  catch { return { ok: false, error: 'アプリを再起動してから、もう一度お試しください。ボタンが表示されない場合は、「追加」から1人ずつ登録してください。' }; }
   try {
-    if (!presets || id !== presets.id) throw new Error('Invalid preset ID');
-    const missing = revalidate(presets);
     const result = store.addMany(presets.agents, { beforeWrite(added) {
       // 全員の停止記録が揃うまで定義を公開しない。失敗時も UUID を再利用せず、残った記録を別の登録へ適用しない。
       for (const agent of added) files.save({ version: 1, id: agent.id, engine: agent.engine,
@@ -88,7 +114,9 @@ function registerPresets({ presets, id, store, files, reconcile, notify }) {
         error: '', definitionHash: '' });
     } });
     if (result.ok && result.added.length) { reconcile(); notify(); }
-    return { ...result, missing };
-  } catch { return { ok: false, error: '定義または知識の場所を確認してください。' }; }
+    if (!result.ok && result.errorCode === 'save_failed') return { ...result, error: '保存先の空き容量と書き込み権限を確認して、もう一度お試しください。' };
+    const missingNames = new Set(presets.agents.filter((_, index) => missingByAgent[index]).map(agent => agent.name.trim().toLowerCase()));
+    return { ...result, missing: Boolean(result.ok && result.added.some(agent => missingNames.has(agent.name.trim().toLowerCase()))) };
+  } catch { return { ok: false }; }
 }
 module.exports = { validateResidentAgentPresets, describePresets, registerPresets };

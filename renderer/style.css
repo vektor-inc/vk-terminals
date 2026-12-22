@@ -2328,7 +2328,7 @@ button.sidebar-section-header:hover {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px 8px;
+  gap: 8px;
   padding: 12px;
   border-left: 3px solid #58a6ff;
   background-color: rgba(88, 166, 255, 0.1);
@@ -5330,5 +5330,5 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 }
 
 /* 理由の更新で端末の幅や操作名の折り返しを揺らさない。 */
-.resident-handoff-retry-note { margin-top: 8px; white-space: pre-line; }
+.resident-handoff-retry-note { margin-top: 6px; white-space: pre-line; }
 .resident-handoff-actions .resident-handoff-button:first-child { min-width: 10em; }

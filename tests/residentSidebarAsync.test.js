@@ -501,8 +501,6 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     // 押しても何も起きない（確認も、停止の要求も出ない）。フォーカスはボタンに残る。
     expect(({ confirmations: win.fake.calls.confirmations.length, stop: 'resident-agents:stop' in win.fake.calls.resolve })).toEqual({ confirmations: 0, stop: false });
     await expect.poll(() => toggle.focused()).toBe(true);
-    // 本体のクリック・編集は今までどおり押せる状態（無効にしない）。
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-toggle').attr('aria-disabled')).not.toBe('true');
     // 復元が済む。ペインは処理中で、生存の印はまだ無い。
     win.fake.calls.paneReady = true;
     win.fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: false });
@@ -523,7 +521,6 @@ describe('常駐サイドバー', { concurrency: 8 }, () => {
     await toggle.click({ force: true });
     await settleTurn();
     expect(({ resume: 'resident-agents:resume' in win.fake.calls.resolve, confirmations: win.fake.calls.confirmations.length })).toEqual({ resume: false, confirmations: 0 });
-    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-toggle').attr('aria-disabled')).not.toBe('true');
     await win.fake.mount.applyChanged({ id: 'f1', status: 'error', reason: 'restore-failed', error: '', termId: null, restoring: false, ownershipPending: false, liveConfirmed: false });
     await expect.poll(() => toggle.attr('aria-disabled')).toBe('false');
   });

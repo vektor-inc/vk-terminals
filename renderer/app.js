@@ -3519,7 +3519,7 @@ async function updateRestartRequired() {
   const notice = document.getElementById('sidebar-restart-required');
   if (notice) {
     if (!restartRequiredState.restartRequired && notice.contains(document.activeElement)) {
-      [document.querySelector('#sidebar-settings button'), document.getElementById('settings-btn')]
+      [document.querySelector('#sidebar-settings > .sidebar-section-header'), document.getElementById('settings-btn')]
         .find(canRestoreModalFocus)?.focus();
     }
     if (notice.hidden !== !restartRequiredState.restartRequired) notice.hidden = !restartRequiredState.restartRequired;
@@ -3684,8 +3684,7 @@ function openResidentStopConfirmDialog(message, { label = '常駐エージェン
 }
 
 function createSidebarSettingsCard({ id = 'sidebar-settings', labelText = '設定', onClick = () => openSettingsModal() } = {}) {
-  // 中身がボタン1つだけでランドマークとして移動する先がなく、section に aria-label を
-  // 付けると「設定」が領域名とボタン名で二重に読み上げられるため、意図的に div とする。
+  // 領域名と見出しボタン名の二重読み上げを避けるため div とする。
   const card = document.createElement('div');
   card.id = id;
   card.className = 'sidebar-section-card sidebar-settings-entry';
@@ -3703,6 +3702,8 @@ function createSidebarSettingsCard({ id = 'sidebar-settings', labelText = '設�
   header.addEventListener('click', onClick);
 
   card.appendChild(header);
+  // 見出しボタンの兄弟に置き、Tab 順を見出し・上・下にする。
+  VKSidebarReorder.addControls(card, card, labelText);
   return card;
 }
 
@@ -8638,7 +8639,7 @@ async function buildSettingsModal({ release, setFailureCleanup, restoreFocusElem
       // ホーム設定の保存で案内が消えた場合は、ツールバーのホームへ戻す。
       const homeButton = focusFieldKey === INTERNAL_BROWSER_HOME_KEY
         ? internalBrowserSidebar.querySelector('[data-action="home"]') : null;
-      const sidebarSettingsButton = sidebarOpen ? document.querySelector('#sidebar-settings button') : null;
+      const sidebarSettingsButton = sidebarOpen ? document.querySelector('#sidebar-settings > .sidebar-section-header') : null;
       const homeSettingsButton = homeButton && internalBrowserSidebar.querySelector('[data-action="home-settings"]');
       const target = [homeSettingsButton ?? restoreFocusElement, homeButton, sidebarSettingsButton, document.getElementById('settings-btn')]
         .find(canRestoreModalFocus);

@@ -628,7 +628,7 @@ test.describe.serial('設定パネルの説明タブ「モバイルから確認�
     await win.keyboard.press('Escape');
     await expect(win.locator('.settings-modal')).toHaveCount(0);
     await expect(win.locator('#root')).toHaveClass(/\bsidebar-open\b/);
-    await expect(win.locator('#sidebar-settings button')).toBeFocused();
+    await expect(win.locator('#sidebar-settings > .sidebar-section-header')).toBeFocused();
   });
 
   test('保存後に別のタブへ移ると自動クローズを取り消す', async () => {

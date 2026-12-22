@@ -3474,7 +3474,7 @@ withApp('E05', () => launch([]), async ({ win }) => {
     // 疑似要素より状態文字が手前にあり、理由を表示でき、その座標からも開ける。
     await win.evaluate(() => {
       window.__fake.pane.backgroundWorkRunning = true;
-      window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9' });
+      window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', liveConfirmed: true });
     });
     const status = target.locator('.resident-card-status');
     await expect(status).toHaveText('- 処理中 -');

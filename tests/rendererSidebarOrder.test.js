@@ -9,6 +9,7 @@ const order = require('../utils/sidebarOrder');
 function fixture(saved = []) {
   const elements = new Map();
   const moves = [];
+  let written;
   function element(id = '', classes = []) {
     const node = {
       id, children: [], dataset: {}, hidden: false, isConnected: true,
@@ -22,8 +23,18 @@ function fixture(saved = []) {
         child.parentElement = this;
         this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, child);
       },
-      setAttribute() {},
-      querySelector(selector) { return selector === '#sidebar-menu' ? elements.get('sidebar-menu') : null; },
+      attributes: {}, listeners: {},
+      setAttribute(key, value) { this.attributes[key] = value; },
+      getAttribute(key) { return this.attributes[key]; },
+      addEventListener(type, listener) { this.listeners[type] = listener; },
+      focus() { context.document.activeElement = this; },
+      scrollIntoView() {},
+      querySelector(selector) {
+        if (selector === '#sidebar-menu') return elements.get('sidebar-menu');
+        if (selector === '.sidebar-section-header') return this;
+        const name = selector.slice(1);
+        return this.children.find(child => child.className === name) || null;
+      },
       querySelectorAll(selector) {
         if (selector === ':scope > [data-sidebar-menu-item]') return this.children.filter(child => child.dataset.sidebarMenuItem !== undefined);
         if (selector === ':scope > .addon-list') return this.children.filter(child => child.classList.contains('addon-list'));
@@ -40,14 +51,14 @@ function fixture(saved = []) {
   for (const id of ['sidebar-config-read-error', 'sidebar-restart-required', 'sidebar-menu-inner', 'sidebar-settings', 'sidebar-help', 'resident-agents', 'task-list', 'addon-widget-lists', 'pane-stash']) nav.appendChild(element(id));
   const context = {
     window: {}, document: { activeElement: null, createElement: () => element(), getElementById: id => elements.get(id) },
-    VKSidebarOrder: { ...order, read: () => saved },
+    VKSidebarOrder: { ...order, read: () => saved, write: value => { written = value; } },
     getComputedStyle: () => ({ display: 'block' }),
     MutationObserver: class { observe() {} }, queueMicrotask() {},
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../renderer/sidebarOrder'), 'utf8'), context);
   const controller = context.window.VKSidebarReorder;
   controller.observe(sidebar);
-  return { controller, sidebar, nav, element, elements, moves };
+  return { controller, sidebar, nav, element, elements, moves, context, written: () => written };
 }
 
 test('既定順では境界・空のアドオン入れ物を挟んでもDOMを動かさない', () => {
@@ -112,3 +123,33 @@ test('先頭項目の選択は有効・無効いずれの並べ替え矢印も�
   });
   assert.equal(focused, 2);
 });
+
+
+// 設定・ヘルプも共通部品のクリックから保存・通知・フォーカスまで確かめる。
+for (const [id, name] of [['sidebar-settings', '設定'], ['sidebar-help', '使い方・ヘルプ']]) {
+  test(name + 'の矢印で隣へ移動し順序を保存する', () => {
+    const f = fixture();
+    const card = f.elements.get(id);
+    f.controller.addControls(card, card, name);
+    f.controller.refresh();
+    const [up, down] = card.children[0].children;
+    assert.equal(up.title, name + 'を上へ移動');
+    assert.equal(down.getAttribute('aria-label'), name + 'を下へ移動');
+    assert.equal(up.getAttribute('aria-disabled'), String(id === 'sidebar-settings'));
+    const before = f.nav.children.filter(node => ['sidebar-settings', 'sidebar-help', 'resident-agents', 'task-list', 'pane-stash'].includes(node.id)).map(node => node.id);
+    down.listeners.click();
+    const expected = before.slice();
+    const index = expected.indexOf(id);
+    [expected[index], expected[index + 1]] = [expected[index + 1], expected[index]];
+    assert.deepEqual(Array.from(f.written()), expected);
+    assert.equal(f.context.document.activeElement, down);
+    assert.match(f.sidebar.querySelector('.sidebar-reorder-status').textContent, /下へ移動しました/);
+    up.listeners.click();
+    assert.deepEqual(Array.from(f.written()), before);
+    assert.equal(f.context.document.activeElement, up);
+    if (id === 'sidebar-settings') {
+      up.listeners.click();
+      assert.deepEqual(Array.from(f.written()), before);
+    }
+  });
+}

@@ -3330,8 +3330,8 @@ withApp('E05', () => launch([]), async ({ win }) => {
   await resetSidebarFixture(win);
 
   // @title 常駐カードの見守り行と操作ボタンの余白
-  // @check 見守り行とボタンの間を役割と行の間より広くし、見守り解除で元の高さへ戻す。
-  await playwright.step('見守り行の下側は上側より広く、hiddenでは余白が残らない', async () => {
+  // @check ボタンは名前の行に固定し、見守り解除で元の高さへ戻す。
+  await playwright.step('見守り行があってもボタンは名前の行に残り、hiddenでは余白が残らない', async () => {
     await mountFakeSidebar(win, {
       state: { id: 'f1', status: 'running', termId: 't9', watchingPanes: [] },
       pane: { displayStatus: 'idle' }, agents: [{ id: 'f1', name: 'Watcher', role: '実装担当' }],
@@ -3354,8 +3354,8 @@ withApp('E05', () => launch([]), async ({ win }) => {
     await expect(target.locator('.pane-watch-card')).toBeVisible();
     const watched = await measure();
     console.log('watch card spacing (px)', watched);
-    expect.soft(watched.below).toBeGreaterThan(watched.above);
-    expect.soft(watched.below).toBeGreaterThan(watched.visibleAbove);
+    expect(watched.buttonTop).toBe(before.buttonTop);
+    expect(watched.below).toBeLessThan(0);
     await win.evaluate(() => window.__fake.mount.applyChanged({ id: 'f1', status: 'running', termId: 't9', watchingPanes: [] }));
     await expect(target.locator('.pane-watch-card')).toBeHidden();
     const after = await measure();

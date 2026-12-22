@@ -3333,17 +3333,18 @@ withApp('E05', () => launch([]), async ({ win }) => {
   // @check ボタンは名前の行に固定し、見守り解除で元の高さへ戻す。
   await playwright.step('見守り行があってもボタンは名前の行に残り、hiddenでは余白が残らない', async () => {
     // 所属はすべて同じ常駐エージェント。名前・補足・見守り札を同じ箱で検証する。
-    for (const kind of ['watch-only', 'role', 'error']) {
-      const state = { id: 'f1', status: kind === 'error' ? 'error' : 'running',
-        error: kind === 'error' ? '接続を確認してください' : '', termId: 't9', liveConfirmed: true, watchingPanes: [] };
+    for (const kind of ['watch-only', 'role', 'error', 'failure-only', 'role-failure', 'error-failure', 'watch-failure', 'role-watch-failure', 'error-watch-failure']) {
+      const hasFailure = kind.includes('failure');
+      const hasWatch = !hasFailure || kind.includes('watch');
+      const state = { id: 'f1', status: kind.startsWith('error') ? 'error' : 'running',
+        error: kind.startsWith('error') ? '接続を確認してください' : '', termId: 't9', liveConfirmed: true, watchingPanes: [] };
       await mountFakeSidebar(win, {
         state,
-        pane: { displayStatus: 'idle' }, agents: [{ id: 'f1', name: 'Watcher', role: kind === 'role' ? '実装担当' : '' }],
+        pane: { displayStatus: 'idle' }, agents: [{ id: 'f1', name: 'Watcher', role: kind.startsWith('role') ? '実装担当' : '' }],
       });
       await win.evaluate(state => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(state); }, state);
       const target = win.locator('#fake-sidebar-root .resident-card');
       const measure = () => target.evaluate(el => {
-        const row = el.querySelector('.pane-watch-card').getBoundingClientRect();
         const button = el.querySelector('.resident-card-toggle').getBoundingClientRect();
         // Canvas の実際の字面と Range のフォント領域から、行箱の余分を除く。
         const ink = node => {
@@ -3354,33 +3355,54 @@ withApp('E05', () => launch([]), async ({ win }) => {
           const range = document.createRange(); range.selectNodeContents(node);
           const rect = range.getBoundingClientRect();
           const baseline = rect.top + (rect.height - metrics.fontBoundingBoxAscent - metrics.fontBoundingBoxDescent) / 2 + metrics.fontBoundingBoxAscent;
-          return { top: baseline - metrics.actualBoundingBoxAscent, bottom: baseline + metrics.actualBoundingBoxDescent };
+          return { top: baseline - metrics.actualBoundingBoxAscent, bottom: baseline + metrics.actualBoundingBoxDescent,
+            lineGap: parseFloat(style.lineHeight) - metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent };
         };
-        const name = ink(el.querySelector('.resident-card-name'));
+        const nodes = [el.querySelector('.resident-card-name'), ...['.resident-card-sub', '.pane-watch-card', '.resident-card-failure'].map(selector => el.querySelector(selector)).filter(node => !node.hidden)];
+        const edges = nodes.map(node => node.matches('.pane-watch-card') ? node.getBoundingClientRect() : ink(node));
+        const gaps = edges.slice(1).map((edge, i) => edge.top - edges[i].bottom);
+        const failure = el.querySelector('.resident-card-failure');
         const sub = el.querySelector('.resident-card-sub');
-        const gaps = sub.hidden ? [row.top - name.bottom] : [ink(sub).top - name.bottom, row.top - ink(sub).bottom];
         return { height: el.getBoundingClientRect().height, buttonTop: button.top,
-          maxGap: Math.max(...gaps), gaps,
-          bottom: el.getBoundingClientRect().bottom - parseFloat(getComputedStyle(el).borderBottomWidth) - row.bottom,
-          below: button.top - row.bottom };
+          shown: el.classList.contains('is-shown'), maxGap: Math.max(...gaps), gaps,
+          subLineGap: sub.hidden ? null : ink(sub).lineGap,
+          failureLineGap: failure.hidden ? null : ink(failure).lineGap,
+          bottom: el.getBoundingClientRect().bottom - parseFloat(getComputedStyle(el).borderBottomWidth) - edges.at(-1).bottom,
+          below: button.top - edges.at(-1).bottom };
+
       });
       for (const shown of [false, true]) {
-        await target.evaluate((el, shown) => el.classList.toggle('is-shown', shown), shown);
+        const prepare = async () => {
+          await target.evaluate((el, { shown, hasFailure }) => {
+            el.classList.toggle('is-shown', shown);
+            const failure = el.querySelector('.resident-card-failure');
+            failure.hidden = !hasFailure; failure.textContent = hasFailure ? '操作を完了できませんでした' : '';
+          }, { shown, hasFailure });
+        };
+        await prepare();
         const before = await measure();
-        await win.evaluate(state => window.__fake.mount.applyChanged({ ...state, watchingPanes: ['1'] }), state);
-        await expect(target.locator('.pane-watch-card')).toBeVisible();
+        await win.evaluate(({ state, hasWatch }) => window.__fake.mount.applyChanged({ ...state, watchingPanes: hasWatch ? ['1'] : [] }), { state, hasWatch });
+        await prepare();
+        if (hasWatch) await expect(target.locator('.pane-watch-card')).toBeVisible();
+        else await expect(target.locator('.pane-watch-card')).toBeHidden();
         const watched = await measure();
         // 旧指定も同じ描画環境で測り、修正前後の比較値を残す。
-        await target.locator('.pane-watch-card').evaluate(el => { el.style.margin = '4px 0 0'; });
+        await target.locator('.resident-card-failure').evaluate(el => { el.style.margin = '4px 0 0'; });
         const old = await measure();
-        await target.locator('.pane-watch-card').evaluate(el => el.style.removeProperty('margin'));
+        await target.locator('.resident-card-failure').evaluate(el => el.style.removeProperty('margin'));
         console.log('watch card spacing (px)', { kind, shown, old, watched });
+        expect(watched.shown).toBe(shown);
         expect(watched.bottom).toBeGreaterThanOrEqual(watched.maxGap);
+        if (hasFailure && !hasWatch && kind !== 'failure-only') {
+          expect(watched.gaps.at(-1)).toBeGreaterThan(Math.max(watched.subLineGap, watched.failureLineGap));
+        }
         expect(watched.buttonTop).toBe(before.buttonTop);
         expect(watched.below).toBeLessThan(0);
         await win.evaluate(state => window.__fake.mount.applyChanged(state), state);
         await expect(target.locator('.pane-watch-card')).toBeHidden();
+        await prepare();
         const after = await measure();
+        expect(after.shown).toBe(shown);
         expect(after.height).toBe(before.height);
         expect(after.buttonTop).toBe(before.buttonTop);
       }

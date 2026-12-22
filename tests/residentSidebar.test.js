@@ -182,6 +182,7 @@ function focusFixture(withRoom) {
   const matches = (node, selector) => {
     if (selector.startsWith('.')) return node.className.split(' ').includes(selector.slice(1));
     if (selector.startsWith('#')) return node.id === selector.slice(1);
+    if (selector === 'use') return node.tag === 'use';
     return selector.startsWith('button') && node.tag === 'button'
       && (!selector.includes('[hidden]') || !node.hidden)
       && (!selector.includes(':not(#resident-room-open)') || node.id !== 'resident-room-open');
@@ -205,6 +206,7 @@ function focusFixture(withRoom) {
     node.classList = { contains: value => node.className.split(' ').includes(value), toggle() {} };
     return node;
   } };
+  doc.createElementNS = (_namespace, tag) => doc.createElement(tag);
   doc.body = doc.createElement('body'); doc.activeElement = doc.body;
   let agents = [];
   const room = doc.createElement('button'); room.id = 'resident-room-open';

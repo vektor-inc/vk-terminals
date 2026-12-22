@@ -7,7 +7,7 @@
 // 貼り付けの直前と Enter の直前に shouldContinue() を同期で確かめ、取り消された・世代が変わったときは Enter を送らない。
 // 画面の文書の世代（getRenderGeneration）が渡されたときは、画面の応答に本体が付けた世代（renderGeneration）が、いまの世代と一致するものだけを使う。
 // 本文を貼り付けたあとに世代が変わったら（ウィンドウが閉じた・文書が切り替わった）、Enter も Ctrl+U も書かず 'unconfirmed' を返す。
-const { inputField, normalizeDeliveryText, pasteEcho } = require('./paneSend');
+const { inputField, normalizeDeliveryText, normalizeInputFooter, pasteEcho } = require('./paneSend');
 
 const CLEAR_ATTEMPTS = 3;
 const ABORT_TIMEOUT_MS = 3000;
@@ -33,7 +33,12 @@ function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWrite
     const documentCurrent = () => !getRenderGeneration || getRenderGeneration() === documentGeneration;
     const current = state => !!state && (!getRenderGeneration || (state.renderGeneration === documentGeneration && documentCurrent())) && state.screenIdentifierGeneration === generation
       && guard.isCurrent(termId, { agentGeneration: generation, screenIdentifier: state.screenIdentifier });
-    const originalField = snapshot ? inputField(snapshot) : null;
+    // 常駐への配達だけで罫線長をそろえ、ペイン幅の変化を入力欄の変更と誤認しない。
+    const deliveryField = state => {
+      const field = inputField(state);
+      return field ? { ...field, footer: normalizeInputFooter(field.footer) } : null;
+    };
+    const originalField = snapshot ? deliveryField(snapshot) : null;
     // 貼り付けモードと、空の入力欄を確かめられたときだけ送る（書きかけの文と混ぜない）。
     if (!validated.ok || !pty || !current(snapshot) || !originalField || originalField.text !== '' || snapshot.bracketedPaste !== true || !shouldContinue()) return 'not-sent';
     const text = validated.text;
@@ -61,7 +66,7 @@ function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWrite
         } finally { clearTimeout(timer); }
         if (now() >= deadline) return 'unconfirmed';
         if (getPty(termId) !== pty || getGeneration(termId) !== generation || !documentCurrent()) return 'unconfirmed';
-        const field = state ? inputField(state) : null;
+        const field = state ? deliveryField(state) : null;
         if (!field || state.bracketedPaste !== true || !current(state)) { await sleep(Math.min(150, Math.max(0, deadline - now()))); continue; }
         if (field.text === '') {
           if (afterWrite && afterWrite.screenIdentifier !== state.screenIdentifier) return 'not-sent';
@@ -84,7 +89,7 @@ function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWrite
       if (!shouldContinue()) return abort();
       const state = await requestScreen(termId);
       if (!unchanged()) return 'unconfirmed';
-      const field = state ? inputField(state) : null;
+      const field = state ? deliveryField(state) : null;
       if (!field || state.bracketedPaste !== true || !current(state)) continue;
       const echo = pasteEcho({ state: snapshot, echoed: state, field, originalField, text, endMarker });
       if (echo.footerChanged) return 'unconfirmed';

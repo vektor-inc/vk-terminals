@@ -324,3 +324,50 @@ test('画面取得が返らなくても取りやめは約3秒で終わり、遅�
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(writes, ['\x1b[200~依頼\x1b[201~']);
 });
+
+// 幅の変更だけで、同じ入力欄の照合を打ち切らない。
+const resizedScreen = (text, id, footer = '? for shortcuts') => screen(text, id, {
+  lines: [{ text: `❯ ${text}` }, { text: '─'.repeat(60) }, { text: footer }],
+});
+
+test('取りやめの待機中に罫線の長さだけが変わっても依頼文を消す', async () => {
+  const h = harness({ echoes: [...Array(6).fill(null), resizedScreen('依頼', 'b')] });
+  let checks = 0;
+  assert.equal(await h.deliver('1', '依頼', screen('', 'a', {
+    lines: [{ text: '❯ ' }, { text: '─'.repeat(80) }, { text: '? for shortcuts' }],
+  }), { shouldContinue: () => ++checks === 1 }), 'not-sent');
+  assert.equal(h.writes.filter(data => data === '\x15').length, 1);
+  assert.equal(h.enters.length, 0);
+  assert.ok(h.elapsed() >= 900);
+});
+
+test('反映待ちに罫線の長さだけが変わっても本文を届ける', async () => {
+  const h = harness({ echoes: [null, resizedScreen('依頼', 'b')] });
+  assert.equal(await h.deliver('1', '依頼', screen('')), 'delivered');
+  assert.equal(h.enters.length, 1);
+  assert.equal(h.writes.includes('\x15'), false);
+});
+
+for (const abort of [false, true]) {
+  test(`フッター文言が変われば消去も送信もしない（取りやめ: ${abort}）`, async () => {
+    const h = harness({ echoes: [resizedScreen('依頼', 'b', 'ctrl+c to cancel')] });
+    let checks = 0;
+    assert.equal(await h.deliver('1', '依頼', screen(''), {
+      shouldContinue: () => !abort || ++checks === 1,
+    }), 'unconfirmed');
+    assert.equal(h.writes.includes('\x15'), false);
+    assert.equal(h.enters.length, 0);
+  });
+}
+
+// 文言が同じでも、空行の追加や別の罫線に変わった場合は構成変更として止める。
+for (const tail of [['────', '', '? for shortcuts'], ['━━━━', '? for shortcuts']]) {
+  test(`フッターの構成・罫線の種類が変われば届けない（${JSON.stringify(tail)}）`, async () => {
+    const h = harness({ echoes: [screen('依頼', 'b', {
+      lines: [{ text: '❯ 依頼' }, ...tail.map(text => ({ text }))],
+    })] });
+    assert.equal(await h.deliver('1', '依頼', screen('')), 'unconfirmed');
+    assert.equal(h.writes.includes('\x15'), false);
+    assert.equal(h.enters.length, 0);
+  });
+}

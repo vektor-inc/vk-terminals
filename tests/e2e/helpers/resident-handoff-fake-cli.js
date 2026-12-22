@@ -42,7 +42,8 @@ if (process.stdin.isTTY) process.stdin.setRawMode(true);
 let typed = '';
 // 実際の Claude Code と同じ並び（入力枠・罫線・フッター）で描き、入力の判定が使えるようにする。長い入力は、全角を 2 桁として折り返した行ごとに置く。
 function draw() {
-  const cols = Math.max(20, (process.stdout.columns || 80) - 2);
+  const terminalCols = process.stdout.columns || 80;
+  const cols = Math.max(1, terminalCols - 2);
   const rows = [''];
   let width = 0;
   for (const ch of typed) { const w = ch.charCodeAt(0) > 0x2e7f ? 2 : 1; if (width + w > cols) { rows.push(''); width = 0; } rows[rows.length - 1] += ch; width += w; }
@@ -51,7 +52,7 @@ function draw() {
   const first = total - 1 - rows.length;
   let out = '\x1b[?2004h\x1b[2J\x1b[H' + 'FAKE-HANDOFF id=' + id;
   rows.forEach((row, index) => { out += '\x1b[' + (first + index) + ';1H' + (index === 0 ? '❯ ' : '  ') + (typed ? row : '\x1b[2mAsk anything\x1b[22m'); });
-  out += '\x1b[' + (total - 1) + ';1H' + '─'.repeat(40) + '\x1b[' + total + ';1H  ? for shortcuts';
+  out += '\x1b[' + (total - 1) + ';1H' + '─'.repeat(terminalCols) + '\x1b[' + total + ';1H  ? for shortcuts';
   out += '\x1b[' + (total - 2) + ';' + (3 + width) + 'H';
   process.stdout.write(out);
 }

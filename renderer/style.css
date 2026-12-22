@@ -5216,6 +5216,12 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-add-actions button { width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .resident-presets-confirm .confirm-modal { box-sizing: border-box; overflow-wrap: anywhere; }
 .resident-presets-confirm .confirm-message { white-space: pre-wrap; }
+/* 人数と名前を近づけ、説明どうしの間隔より箱の内側を広く保つ。 */
+.resident-presets-confirm .confirm-modal { padding: 22px; }
+.resident-presets-confirm .confirm-title { margin-bottom: 12px; }
+.resident-presets-confirm .confirm-message > span { display: block; }
+.resident-presets-confirm .confirm-message > span + span { margin-top: 11px; }
+.resident-presets-confirm .confirm-message > .resident-confirm-names { margin-top: 2px; }
 .resident-list { display: grid; gap: 8px; margin-top: 16px; }
 /* 案内と確認本文の語句が途中で分断されるのを防ぐ。 */
 .resident-empty, .resident-confirm .confirm-message { word-break: auto-phrase; }

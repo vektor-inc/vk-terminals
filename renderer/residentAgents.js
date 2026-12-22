@@ -42,7 +42,16 @@
             cover.className = `confirm-overlay resident-confirm${preset ? ' resident-presets-confirm' : ''}`;
             cover.innerHTML = '<div class="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="resident-confirm-title" aria-describedby="resident-confirm-body"><h2 class="confirm-title" id="resident-confirm-title"></h2><p class="confirm-message" id="resident-confirm-body"></p><div class="confirm-actions"></div></div>';
             cover.querySelector('h2').textContent = title;
-            cover.querySelector('p').textContent = body;
+            // 段落の余白を個別に指定し、名前も HTML として解釈せず表示する。
+            const messageBody = cover.querySelector('p');
+            if (Array.isArray(body)) {
+              for (const paragraph of body) {
+                const span = document.createElement('span');
+                span.textContent = paragraph.text;
+                if (paragraph.className) span.className = paragraph.className;
+                messageBody.append(span);
+              }
+            } else messageBody.textContent = body;
             const buttons = choices.map(([key, label]) => {
               const button = document.createElement('button');
               button.type = 'button'; button.textContent = label;
@@ -256,7 +265,12 @@
               const added = presets.agents.filter(a => !existing.has(a.name.trim().toLowerCase()));
               const skipped = presets.agents.filter(a => existing.has(a.name.trim().toLowerCase()));
               if (!added.length) { message(`${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`); return; }
-              const body = `次の${added.length}人を、役割・ペルソナ・知識を入れた状態で追加します。\n\n${added.map(a => a.name).join('、')}` + (skipped.length ? `\n\n${skipped.map(a => `『${a.name}』`).join('、')}は同じ名前の常駐エージェントがすでにあるため、追加しません。今の内容はそのまま残ります。` : '') + '\n\n追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。';
+              const body = [
+                { text: `次の${added.length}人を、役割・ペルソナ・知識を入れた状態で追加します。` },
+                { text: added.map(a => a.name).join('、'), className: 'resident-confirm-names' },
+              ];
+              if (skipped.length) body.push({ text: `${skipped.map(a => `『${a.name}』`).join('、')}は同じ名前の常駐エージェントがすでにあるため、追加しません。今の内容はそのまま残ります。` });
+              body.push({ text: '追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。' });
               if (await confirm(`${presets.groupLabel}を追加しますか？`, body, [['cancel', 'キャンセル'], ['add', '追加する']], true) !== 'add') return;
               const result = await ipc.invoke('resident-agents:register-presets', presets.id);
               if (!result.ok) { message(`${presets.groupLabel}を追加できませんでした。${result.error || 'もう一度お試しください。'}`, true); return; }

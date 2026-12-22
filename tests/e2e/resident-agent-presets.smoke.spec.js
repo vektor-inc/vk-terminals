@@ -64,7 +64,8 @@ for (const duplicate of [false, true]) test(`一括追加・再実行・キャ�
     await modal.getByRole('button', { name: '閉じる', exact: true }).click();
     await win.keyboard.press('Escape');
     const card = win.locator('.resident-card').filter({ has: win.locator('.resident-card-name', { hasText: 'Member 1' }) });
-    await expect(card.locator('.resident-card-sub')).toContainText('「再開」で起動します');
+    await expect(card.locator('.resident-card-status')).toContainText('停止中');
+    await expect(card.locator('.resident-card-toggle')).toHaveText('再開');
     await card.locator('.resident-card-toggle').click();
     await expect.poll(() => readLaunches(tmpHome).length, { timeout: 60000 }).toBe(duplicate ? 2 : 1);
     await expect(card.locator('.resident-card-toggle')).toHaveText('停止');

@@ -96,3 +96,5 @@
   overflow-wrap: anywhere;
   word-break: normal;
 }
+
+.resident-room-row.is-shown .resident-room-row-sub { color: #a3acb6; }

@@ -366,13 +366,13 @@ async function mountFakeSidebar(win, { state, pane, agents = [{ id: 'f1', name: 
         },
       },
       getPane: termId => (calls.paneReady && (termId === 't9' || termId === 't8') ? pane : null),
-      getShownPaneId: () => null, showPane: () => {}, focusPane: () => {}, hideShownPane: () => {},
+      getShownPaneId: () => null, showPane: () => { calls.shown = (calls.shown || 0) + 1; }, focusPane: () => {}, hideShownPane: () => {},
       confirmStop: message => {
         calls.confirmations.push(message);
         return Promise.resolve(calls.confirmResult !== false);
       },
       openEditor: () => {},
-      createHeader: (section, { body }) => ({ header: document.createElement('div') }),
+      createHeader: (section, { controls = [] }) => { const header = document.createElement('div'); header.append(...controls); return { header }; },
       backgroundReason: '',
     });
     root.append(mount.section);
@@ -1219,7 +1219,7 @@ withApp('E12', () => launch([]), async ({ win }) => {
   await resetSidebarFixture(win);
 
   // @title 保存済みの会話が無いときは「続きから」と案内しない
-  // @check 会話 ID が記録に無い常駐は、停止中のカードの2行目が「「再開」で起動します」、停止の確認が「「再開」でもう一度起動できます。」になる。会話 ID が届くと、「続きから」の文に変わる。
+  // @check 会話 ID にかかわらず停止中の2行目は非表示。停止確認は会話 ID が無い場合、起動の案内を出す。
   await playwright.step('A158: 会話 ID が無い常駐は、停止中の2行目・停止の確認で「続きから」と案内せず、会話 ID が届くと案内が変わる', async () => {
     const noConversation = { id: 'f1', status: 'running', termId: 't9', restoring: false, liveConfirmed: true, conversationId: null };
     await mountFakeSidebar(win, { state: noConversation, pane: { displayStatus: 'running', backgroundWorkRunning: false } });
@@ -3450,3 +3450,33 @@ runGroup('E34', '押し始めのない反復', 360_000);
 runGroup('E35', '自動終了と手動操作の入力先', 360_000);
 runGroup('E36', '狭幅でのフォーカス', 240_000);
 runGroup('E37', 'API追加時の入力先', 240_000);
+
+withApp('E05', () => launch([]), async ({ win }) => {
+  // @title カード全体のクリック範囲と停止操作の分離
+  // @check CSS の疑似要素による実際のヒット領域と hidden の表示を確認する。
+  await playwright.step('2行目からペインを開き、停止ボタンでは開かない', async () => {
+    await mountFakeSidebar(win, {
+      state: { id: 'f1', status: 'running', termId: 't9' },
+      pane: { displayStatus: 'idle' }, agents: [{ id: 'f1', name: '範囲確認', role: '実装担当' }],
+    });
+    await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(window.__fake.state || { id: 'f1', status: 'running', termId: 't9' }); });
+    const target = win.locator('#fake-sidebar-root .resident-card');
+    await expect(target.locator('.resident-card-main')).toHaveAttribute('aria-disabled', 'false');
+    await win.evaluate(() => {
+      window.__cardClicks = 0;
+      document.querySelector('#fake-sidebar-root .resident-card-main').addEventListener('click', () => window.__cardClicks++);
+    });
+    const box = await target.locator('.resident-card-sub').boundingBox();
+    await win.mouse.click(box.x + 8, box.y + box.height / 2);
+    expect(await win.evaluate(() => window.__cardClicks)).toBe(1);
+    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(1);
+    await target.locator('.resident-card-toggle').click();
+    await expect.poll(async () => (await confirmations(win)).length).toBe(1);
+    expect(await win.evaluate(() => window.__cardClicks)).toBe(1);
+    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(1);
+    const settings = win.locator('#fake-sidebar-root .resident-agents-settings');
+    await settings.evaluate(el => { el.hidden = true; });
+    await expect(settings).toHaveCSS('display', 'none');
+    await resetSidebarFixture(win);
+  });
+});

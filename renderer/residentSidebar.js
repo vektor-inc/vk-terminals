@@ -229,10 +229,11 @@
       live.setAttribute('data-vk-inert-exempt', '');
       document.body.appendChild(live);
     }
-    const settings = button('btn resident-agents-settings', '⚙', () => {
+    const settings = button('btn resident-agents-settings', '', () => {
       view.editorOpener = { part: 'settings' };
       openEditor(null, {});
     });
+    settings.append(icon('settings'));
     settings.setAttribute('aria-label', '常駐エージェントの設定を編集');
     settings.title = '常駐エージェントの設定を編集';
     const { header } = createHeader(section, { sectionId: 'resident-agents', labelText: TEXT.label, body, controls: [settings] });
@@ -327,6 +328,7 @@
         const text = operation ? (operation === 'stop' ? TEXT.stopping : TEXT.resuming) : label;
         setAttr(entry.toggle, 'data-action', action);
         setText(entry.toggleLabel, text);
+        entry.toggleIcon.querySelector('use').setAttribute('href', `icons/ui.svg#${action === 'stop' ? 'pause' : 'play'}`);
         setHidden(entry.toggleIcon, !!operation);
         setAttr(entry.toggle, 'aria-label', operation ? text : `${agent.name}を${label}`);
         // 復元が済むまで（状態が届くまでを含む）は押せない。aria-disabled のためフォーカスは失わない。
@@ -455,6 +457,15 @@
       (usable || body.querySelector('button:not([hidden]):not(#resident-room-open)') || section.querySelector('.sidebar-section-toggle'))?.focus();
     }
 
+    function icon(name) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('aria-hidden', 'true');
+      const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+      use.setAttribute('href', `icons/ui.svg#${name}`);
+      svg.append(use);
+      return svg;
+    }
+
     function button(className, text, onClick = null) {
       const el = document.createElement('button');
       el.type = 'button';
@@ -499,6 +510,7 @@
       const toggleIcon = document.createElement('span');
       toggleIcon.className = 'resident-card-toggle-icon';
       toggleIcon.setAttribute('aria-hidden', 'true');
+      toggleIcon.append(icon('pause'));
       const toggleLabel = document.createElement('span');
       toggle.append(toggleIcon, toggleLabel);
       const failure = document.createElement('p');

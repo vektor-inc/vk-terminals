@@ -2086,6 +2086,7 @@ button.sidebar-section-header:hover {
   padding: 0;
 }
 .resident-card {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
@@ -2095,7 +2096,6 @@ button.sidebar-section-header:hover {
   border: 1px solid #3a4756;
   border-radius: var(--vktm--border-radius--md);
   background: #0d1117;
-  overflow: hidden;
 }
 .resident-card:last-child {
   margin-bottom: 0;
@@ -2124,18 +2124,20 @@ button.sidebar-section-header:hover {
   text-align: left;
   cursor: pointer;
 }
-.resident-card-main:where(:not([aria-current="true"])):hover {
+.resident-card-main::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--vktm--border-radius--md);
+}
+.resident-card:where(:not(.is-shown)):has(.resident-card-main:where(:not([aria-disabled="true"])):hover) {
   background: #161b22;
 }
-.resident-card-main[aria-disabled="true"] {
-  cursor: default;
-}
-.resident-card-main[aria-disabled="true"]:hover {
-  background: transparent;
-}
-.resident-card-main:focus-visible {
+.resident-card-main[aria-disabled="true"] { cursor: default; }
+.resident-card-main:focus-visible { outline: none; }
+.resident-card-main:focus-visible::after {
   outline: var(--vktm--outline--focus-ring);
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
 .resident-card-title {
   display: flex;
@@ -2175,14 +2177,18 @@ button.sidebar-section-header:hover {
 .resident-agents-summary-item[data-kind="waiting"] { color: #d29922; background: rgba(210,153,34,.15); border-color: rgba(210,153,34,.3); }
 .resident-agents-summary-item[data-kind="error"] { color: #f85149; background: rgba(248,81,73,.15); border-color: rgba(248,81,73,.3); }
 .resident-card-dot { flex: 0 0 auto; width: 6px; height: 6px; border: 1px solid #3fb950; border-radius: 50%; background: #3fb950; }
-.resident-card[data-status="stopped"] .resident-card-dot, .resident-card[data-status="inactive"] .resident-card-dot { border-color: #8b949e; background: transparent; }
+.resident-card[data-status="stopped"] .resident-card-dot { border-color: #8b949e; background: transparent; }
 .resident-card.is-error .resident-card-dot { background: #f85149; border-color: #f85149; }
+.resident-card[data-status="inactive"] .resident-card-dot { display: none; }
+.btn.resident-agents-settings[hidden] { display: none; }
+.resident-agents-settings svg { width: 16px; height: 16px; }
 .resident-agents-settings { min-width: 24px; min-height: 24px; }
-.resident-card .pane-watch-card { grid-column: 1 / -1; }
+.resident-card .pane-watch-card { grid-column: 1 / -1; margin: 4px 0 0; max-width: 100%; }
+.resident-card .pane-watch-card, .resident-card-failure { position: relative; z-index: 1; user-select: text; }
 .resident-card-sub {
   grid-column: 1 / -1;
   display: block;
-  margin-top: 2px;
+  margin-top: 0;
   color: #8b949e;
   font-size: 11px;
   line-height: 1.4;
@@ -2200,6 +2206,8 @@ button.sidebar-section-header:hover {
   color: #f85149;
 }
 .resident-card-button {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -2214,8 +2222,7 @@ button.sidebar-section-header:hover {
   white-space: nowrap;
   cursor: pointer;
 }
-.resident-card-toggle-icon::before { content: "⏸"; }
-.resident-card-toggle[data-action="resume"] .resident-card-toggle-icon::before { content: "▶"; }
+.resident-card-toggle-icon svg { display: block; width: 10px; height: 10px; }
 .resident-card-toggle-icon[hidden] { display: none; }
 .resident-card-button[hidden] {
   display: none;
@@ -2233,7 +2240,7 @@ button.sidebar-section-header:hover {
 }
 .resident-card-failure {
   grid-column: 1 / -1;
-  margin: 0;
+  margin: 4px 0 0;
   padding: 0;
   color: #f85149;
   font-size: 11px;
@@ -5339,3 +5346,13 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 /* 理由の更新で端末の幅や操作名の折り返しを揺らさない。 */
 .resident-handoff-retry-note { margin-top: 6px; white-space: pre-line; }
 .resident-handoff-actions .resident-handoff-button:first-child { min-width: 10em; }
+
+.resident-card.is-shown .resident-card-status,
+.resident-card.is-shown .resident-card-sub { color: #a3acb6; }
+.resident-card.is-shown .resident-card-status[data-tone="starting"],
+.resident-card.is-shown .resident-card-status[data-tone="handoff"] { color: #58a6ff; }
+.resident-card.is-shown .resident-card-status[data-tone="busy"] { color: #3fb950; }
+.resident-card.is-shown .resident-card-status[data-tone="waiting"] { color: #d29922; }
+.resident-card.is-shown .resident-card-status[data-tone="error"],
+.resident-card.is-shown .resident-card-sub[data-kind="error"],
+.resident-card.is-shown .resident-card-failure { color: #ff7b72; }

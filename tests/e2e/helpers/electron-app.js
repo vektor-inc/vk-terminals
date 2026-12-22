@@ -256,7 +256,8 @@ async function launchApp({ port, prefix, env = {}, unsetEnv = [], config = {}, l
       env: launchEnv,
     }));
     await runStage(budget, 'close-diagnostics', async (timeoutMs) => {
-      closeDiagnostics.set(app, await prepareCloseDiagnostics(app, Math.min(10_000, timeoutMs), tmpRoot));
+      try { closeDiagnostics.set(app, await prepareCloseDiagnostics(app, Math.min(10_000, timeoutMs), tmpRoot)); }
+      catch (_) { process.stderr.write('[boot] closeApp: 記録を準備できなかった\n'); }
     });
     const win = await runStage(budget, 'first-window', (fnTimeoutMs) => app.firstWindow({ timeout: fnTimeoutMs }));
     // tmpHome は HOME 隔離先そのもの。ペインの cwd や設定ファイルの場所を

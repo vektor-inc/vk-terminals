@@ -280,6 +280,8 @@ function buildRuntime(U) {
       write(U, text, '預けた文の配達');
       return 'delivered';
     }, mode => { if (mode === 'throw') throw new Error('deliver failed'); return mode; }),
+    // 静穏待ちも、この世界の偽の時計で進める。
+    retryWait: async ms => { U.time += ms; },
     humanInput: { mark: () => U.humanRev, changedSince: (id, mark) => U.humanRev !== mark },
     sweepOrphans: () => {},
     // 実物の保存（createHandoffFiles）。呼び出しごとに通し番号を振り、失敗・終了を当てる。

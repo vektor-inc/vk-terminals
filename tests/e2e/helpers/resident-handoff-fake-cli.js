@@ -40,6 +40,7 @@ if (first) {
 }
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 let typed = '';
+let frozen = false;
 // 実際の Claude Code と同じ並び（入力枠・罫線・フッター）で描き、入力の判定が使えるようにする。長い入力は、全角を 2 桁として折り返した行ごとに置く。
 function draw() {
   const terminalCols = process.stdout.columns || 80;
@@ -64,6 +65,10 @@ process.stdout.on('resize', draw);
 const decoder = new (require('string_decoder').StringDecoder)('utf8');
 process.stdin.on('data', data => {
   if (data.includes(3)) process.exit(0);
+  // 依頼の貼り付け途中に入力が止まった状態を再現する。
+  if (!fs.existsSync(path.join(home, 'freeze-handoff'))) frozen = false;
+  if (frozen) return;
+  if (fs.existsSync(path.join(home, 'freeze-handoff')) && data.includes(Buffer.from('\\x1b[200~'))) frozen = true;
   const text = decoder.write(data).replace(/\\x1b\\[20[01]~/g, '');
   for (const ch of text) {
     if (ch === '\\x15') typed = '';

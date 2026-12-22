@@ -10,6 +10,34 @@
   // 書く欄に入れられる文字数（欄の maxLength と、止めた入力を欄へ移す判定で同じ値を使う）。
   const MAX_DRAFT_CHARS = 4000;
 
+  // 入力欄の罫線が画面の外へ押し出されないよう、端末の領域を残す。
+  const TERMINAL_RESERVE_PX = 140;
+
+  /** 本文の上限。非表示・未配置なら計算せず、狭いときは本文50pxを優先する。 */
+  function bodyHeightLimit(paneHeight, others, chrome, hidden = false) {
+    return hidden || paneHeight <= 0 ? null : Math.max(50, paneHeight - others - TERMINAL_RESERVE_PX - chrome);
+  }
+
+  /** あふれた本文だけをキーボードで読める領域にする。読んでいる間は属性を保つ。 */
+  function syncBodyRegion(body, document) {
+    if (body.scrollHeight > body.clientHeight + 1) {
+      body.setAttribute('tabindex', '0');
+      body.setAttribute('role', 'region');
+      body.setAttribute('aria-label', '引き継ぎの案内の本文');
+    } else if (document.activeElement !== body) {
+      for (const name of ['tabindex', 'role', 'aria-label']) body.removeAttribute(name);
+    }
+  }
+
+  /** 新しい結果か帯の変更のときだけ、読む位置を合わせる。 */
+  function syncBodyScroll(body, retryNote, kind, note, previous) {
+    if (kind !== previous.kind) body.scrollTop = 0;
+    // 短い結果は末尾までしか送れない。空白を足して本文の見た目を変えない。
+    else if (note && note !== previous.note) body.scrollTop += retryNote.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    previous.kind = kind;
+    previous.note = note;
+  }
+
   const TEXT = Object.freeze({
     badge: '引き継ぎ中',
     summarizingTitle: '新しい会話へ引き継いでいます（1/2 要点をまとめています）',
@@ -490,6 +518,36 @@
       composeShown = visible;
       if (was && !visible && hadFocus && phase !== 'switching' && handlers.onReturnFocus) handlers.onReturnFocus();
     }
+    const previousBody = { kind: null, note: '' };
+    const ResizeObserverClass = document.defaultView?.ResizeObserver;
+    let observedPane = null;
+    const resizeObserver = ResizeObserverClass ? new ResizeObserverClass(() => fitBandHeight()) : null;
+    body.addEventListener('blur', () => syncBodyRegion(body, document));
+    /** 帯以外の固定の高さを引き、本文だけに上限を入れる。 */
+    function fitBandHeight() {
+      const pane = band.parentElement;
+      if (!pane) return;
+      if (resizeObserver && observedPane !== pane) {
+        resizeObserver.disconnect();
+        resizeObserver.observe(pane);
+        resizeObserver.observe(dock);
+        observedPane = pane;
+      }
+      if (band.hidden || !pane.clientHeight) return;
+      const others = [...pane.children].reduce((sum, child) => {
+        const position = document.defaultView.getComputedStyle(child).position;
+        return child === band || child.classList.contains('term-container') || position === 'absolute' || position === 'fixed' ? sum : sum + child.offsetHeight;
+      }, 0);
+      const limit = bodyHeightLimit(pane.clientHeight, others, band.offsetHeight - body.offsetHeight);
+      const value = `${limit}px`;
+      // 同じ値を書き戻して ResizeObserver を呼び続けない。
+      if (body.style.maxHeight !== value) body.style.maxHeight = value;
+      syncBodyRegion(body, document);
+    }
+    function finishBandRender(model, note) {
+      fitBandHeight();
+      syncBodyScroll(body, retryNote, model?.kind || null, note, previousBody);
+    }
     function render() {
       const hadFocus = hasFocus(); // 隠す前の、欄とその中のボタンのフォーカス。
       const model = bandModel(lastState);
@@ -530,7 +588,7 @@
       if (draft.sending) send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
       const dockInfo = dockModel(lastState, draft.text.trim() !== '' || composingNow() || draft.sending, draft.hasNotice());
       dock.hidden = !dockInfo;
-      if (!dockInfo) { renderSendError(false); overflowNote.hidden = true; syncQueue([], false); trackCompose(false, hadFocus); return; }
+      if (!dockInfo) { renderSendError(false); overflowNote.hidden = true; syncQueue([], false); trackCompose(false, hadFocus); finishBandRender(model, note); return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
       const showTooLong = draft.tooLong;
       overflowNote.hidden = !showTooLong;
@@ -544,6 +602,7 @@
       send.textContent = dockInfo.switching ? TEXT.composeSendSwitching : TEXT.composeSendAfter;
       renderSendError(dockInfo.compose);
       trackCompose(dockInfo.compose, hadFocus);
+      finishBandRender(model, note);
     }
     // 送信が断られた理由は、共有の入れ物から描く。書く欄が閉じているときは出さず、共有の理由も下ろす（欄を閉じるとき）。
     function renderSendError(composeVisible) {
@@ -710,11 +769,12 @@
     let destroyed = false;
     function destroy() {
       destroyed = true;
+      resizeObserver?.disconnect();
       draft.unsubscribe(sync);
       finishComposition(null, true); // 変換中に破棄されたら、変換の終わりと同じ処理で、欄に表示されていた全文と保留した入力を下書きへ反映する（あとから来る compositionend / blur では二重に反映されない）。
     }
     return { element: band, dock, update, destroy, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, retryStatus, sync, hasDraft: () => draft.text.trim() !== '' || composingNow() };
   }
 
-  return { TEXT, MAX_DRAFT_CHARS, countChars, fitsDraft, createDraftStore, isUserKeystroke, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, normalizeNewlines, createBand };
+  return { TEXT, TERMINAL_RESERVE_PX, bodyHeightLimit, syncBodyRegion, syncBodyScroll, MAX_DRAFT_CHARS, countChars, fitsDraft, createDraftStore, isUserKeystroke, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, normalizeNewlines, createBand };
 });

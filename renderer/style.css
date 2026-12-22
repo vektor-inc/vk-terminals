@@ -2354,8 +2354,19 @@ button.sidebar-section-header:hover {
   color: #f85149;
 }
 .resident-handoff-body {
+  /* 本文だけを送り、操作ボタンと端末の入力欄を画面内に残す。 */
+  position: relative;
+  min-height: 0;
+  overflow-y: auto;
   flex: 1 1 240px;
   min-width: 0;
+}
+.resident-handoff-body::-webkit-scrollbar {
+  width: 8px;
+}
+.resident-handoff-body::-webkit-scrollbar-thumb {
+  background: #8b949e;
+  border-radius: 4px;
 }
 .resident-handoff-title,
 .resident-handoff-text,
@@ -2446,6 +2457,7 @@ button.sidebar-section-header:hover {
   font: inherit;
   resize: vertical;
 }
+.resident-handoff-body:focus-visible,
 .resident-handoff-draft:focus-visible,
 .resident-handoff-button:focus-visible {
   outline: var(--vktm--outline--focus-ring);

@@ -73,6 +73,7 @@ test('止められた端末への入力は、文字・貼り付けだけを書�
 function fakeDocument() {
   class El {
     constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.dataset = {}; this.attrs = {}; this.hidden = false; this._text = ''; this.value = ''; }
+    getBoundingClientRect() { return { top: 0 }; }
     set textContent(value) { this._text = String(value); this._detachAll(); this.children = []; }
     get textContent() { return this._text + this.children.map(child => (typeof child === 'string' ? child : child.textContent)).join(''); }
     // ブラウザーと同じく、フォーカスのある要素を含む部品を取り外す・動かすと、フォーカスは失われる（activeElement が空になる）。
@@ -1374,4 +1375,85 @@ for (const reason of ['busy', 'waiting', 'unconfirmed', 'unsettled']) test('#764
     assert.match(band.retryNote.textContent, /表示が変わり続けている/);
     assert.doesNotMatch(band.retryNote.textContent, /処理を中断してよければ/);
   }
+});
+
+
+test('本文の上限: 通常・下部の欄・両立できない高さ・非表示・高さ0', () => {
+  assert.equal(View.bodyHeightLimit(350, 30, 56), 124);
+  assert.equal(View.bodyHeightLimit(350, 130, 56), 50);
+  assert.equal(View.bodyHeightLimit(170, 100, 56), 50);
+  assert.equal(View.bodyHeightLimit(350, 30, 56, true), null);
+  assert.equal(View.bodyHeightLimit(0, 30, 56), null);
+});
+
+test('本文の領域属性: あふれた時だけ付け、フォーカスが離れてから外す', () => {
+  const doc = fakeDocument();
+  const body = doc.createElement('div');
+  body.scrollHeight = 151; body.clientHeight = 100;
+  View.syncBodyRegion(body, doc);
+  assert.deepEqual(body.attrs, { tabindex: '0', role: 'region', 'aria-label': '引き継ぎの案内の本文' });
+  body.focus(); body.scrollHeight = 101;
+  View.syncBodyRegion(body, doc);
+  assert.equal(body.attrs.tabindex, '0');
+  doc.activeElement = null;
+  View.syncBodyRegion(body, doc);
+  assert.deepEqual(body.attrs, {});
+});
+
+test('読む位置: 新結果と種類変更だけ動かし、確認中・状態通知・サイズ変更では保つ', () => {
+  const body = { scrollTop: 24, getBoundingClientRect: () => ({ top: 10 }) };
+  const noteElement = { getBoundingClientRect: () => ({ top: 80 }) };
+  const previous = { kind: 'unconfirmed', note: '' };
+  View.syncBodyScroll(body, noteElement, 'unconfirmed', '結果1', previous);
+  assert.equal(body.scrollTop, 94);
+  body.scrollTop = 17;
+  for (let i = 0; i < 3; i++) View.syncBodyScroll(body, noteElement, 'unconfirmed', '結果1', previous);
+  assert.equal(body.scrollTop, 17);
+  View.syncBodyScroll(body, noteElement, 'unconfirmed', '結果2', previous);
+  assert.equal(body.scrollTop, 87);
+  View.syncBodyScroll(body, noteElement, 'failed', '', previous);
+  assert.equal(body.scrollTop, 0);
+  body.scrollTop = 9;
+  View.syncBodyScroll(body, noteElement, 'failed', '', previous);
+  assert.equal(body.scrollTop, 9);
+});
+
+
+test('帯の描画で下部の欄と見出しを引き、Observerを破棄し、同じ上限を書き戻さない', () => {
+  const doc = fakeDocument();
+  let observer;
+  doc.defaultView = {
+    getComputedStyle: child => ({ position: child.position || 'static' }),
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; this.targets = []; this.disconnects = 0; observer = this; }
+      observe(target) { this.targets.push(target); }
+      disconnect() { this.disconnects++; this.targets = []; }
+    },
+  };
+  const draft = View.createDraftStore();
+  const band = View.createBand(doc, { agentId: 'one', draft });
+  const body = band.element.children[0];
+  let writes = 0; let maxHeight;
+  body.style = { get maxHeight() { return maxHeight; }, set maxHeight(value) { writes++; maxHeight = value; } };
+  body.offsetHeight = 100; body.clientHeight = 100; body.scrollHeight = 180;
+  band.element.offsetHeight = 156;
+  band.dock.offsetHeight = 100;
+  const pane = { clientHeight: 350, children: [band.element, band.dock,
+    { offsetHeight: 30 }, { offsetHeight: 500, position: 'absolute' },
+    { offsetHeight: 500, position: 'fixed' }, { offsetHeight: 140, terminal: true }, { offsetHeight: 0 }] };
+  for (const child of pane.children) child.classList = { contains: name => name === 'term-container' && child.terminal };
+  band.element.parentElement = pane;
+  band.update(running({ handoffNotice: 'failed' }));
+  assert.equal(maxHeight, '50px');
+  assert.deepEqual(observer.targets, [pane, band.dock]);
+  observer.callback();
+  assert.equal(writes, 1);
+  band.dock.offsetHeight = 0;
+  observer.callback();
+  assert.equal(maxHeight, '124px');
+  assert.equal(writes, 2);
+  band.update(running());
+  assert.equal(writes, 2, '隠れている帯は測らない');
+  band.destroy();
+  assert.equal(observer.targets.length, 0);
 });

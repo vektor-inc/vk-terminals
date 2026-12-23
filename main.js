@@ -509,7 +509,7 @@ ipcMain.handle('resident-agents:read', event => {
   const state = residentAgents.read();
   // 読めなくなったことを記録し、読めない状態から読めるようになったときだけ、同じ state で調停と掃除を行う（普通の読み取りでは何もしない）。
   if (recordResidentDefinitionsRead(state)) reconcileResidents({ state, recovered: true });
-  return { ...state, presets: residentPresetApi.describePresets(residentPresets) };
+  return { ...state, codexModels: require('./utils/residentModelOptions').readCodexModelOptions(), presets: residentPresetApi.describePresets(residentPresets) };
 });
 ipcMain.handle('resident-agents:register-presets', (event, id) => {
   assertResidentDefinitionSender(event);

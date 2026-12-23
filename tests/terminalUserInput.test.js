@@ -134,6 +134,7 @@ for (const mod of [1, 2, 3, 4, 5, 6, 7, 8]) {
     ...[...'ABCDHF'].map(key => `\x1b[1${suffix}${key}`),
     ...[1, 2, 3, 4, 5, 6, 7, 8].map(key => `\x1b[${key}${suffix}~`),
     `\x1b[1;${mod}Z`, `\x1b[9;${mod}u`, `\x1b[127;${mod}u`,
+    ...Array.from({ length: 12 }, (_, i) => `\x1b[${57346 + i};${mod}u`),
     ...Array.from({ length: 11 }, (_, i) => `\x1b[${57417 + i};${mod}u`),
   ];
   for (const data of keys) test(`分類表 移動・編集 ${JSON.stringify(data)}`, () => {
@@ -145,6 +146,8 @@ for (const [data, expected, kind] of [
   ...['\x1bOA', '\x1bOB', '\x1bOC', '\x1bOD', '\x1bOH', '\x1bOF', '\x1b[Z', '\x1b\x1b[Z'].map(x => [x, false]),
   ...['\x1b\r', '\x1b\n', '\x1b[13;3u', '\x1b[13;4u', '\x1b[13;6u', '\x1b[27;3;13~', '\x1b[27;4;13~'].map(x => [x, false]),
   ...['\x1b[13;5u', '\x1b[13;65u', '\x1b[13::13;1:2u', '\x1b[57414u', '\x1b[27;5;13~'].map(x => [x, true]),
+  ['\x1b[57344u', true], ['\x1b[57344;3u', false], ['\x1b[57345u', true], ['\x1b[57345;2u', false],
+  ['\x1b[57345;3u', false], ['\x1b[57345;5u', true],
   ['\x1b[13;1:3u', false], ['\x1b[99;5:3u', false], ['\x1b[13;3:2u', false],
   ['\x1b[119:87:119;5:2u', false], ['\x1b[97;1;97u', false],
   ['\x1b[49u', true], ['\x1b[121;2;89u', true], ['\x1b[110u', true],

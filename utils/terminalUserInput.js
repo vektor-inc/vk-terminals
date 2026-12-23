@@ -58,9 +58,13 @@ function isSubmitKey(code, modifiers = 1, { choice = false, event = 1 } = {}) {
   if (event === 3) return false; // キーを離すだけでは回答しない。
   const bits = modifiers - 1;
   const alt = !!(bits & 2);
-  // テンキーのEnter・移動・編集も、通常の同じキーへ合わせる。
+  // kittyの機能キー番号とテンキーを、通常の同じキーへ合わせる。
+  if (code >= 57348 && code <= 57357) return false;
   if (code >= 57417 && code <= 57427) return false;
-  if (code === 57414) code = 13;
+  if (code === 57344) code = 27;
+  if (code === 57345 || code === 57414) code = 13;
+  if (code === 57346) code = 9;
+  if (code === 57347) code = 127;
   if (code >= 57399 && code <= 57408) code = 48 + (code - 57399);
   if (code === 13) return !(bits & 3); // Shift/Alt+Enterは入力欄の改行。
   if (bits & 0x38) return true; // Super/Hyper/Metaとの未知の組み合わせ。

@@ -773,7 +773,7 @@ main がペインを作る呼び出しと同じ同期処理の中で、確認済
 | Alt+文字 | 編集: `b/c/d/f/l/n/p/r/t/u/y`（大文字も）、数字、Space、`-`・`.`・`&`・`*`・`<`・`=`・`>`・`?`・`~`・`\`・`_`。Readlineの移動・編集・履歴・補完・回数指定。Alt+`#` は行を確定するので回答。それ以外は不明 |
 | Tab・Shift+Tab | 編集: `09`・`ESC[Z`。修飾付きも編集 |
 | 矢印・Home・End・Insert・Delete・PageUp/Down | 編集: CSIの `A/B/C/D/H/F`、`1/2/3/4/5/6/7/8~`、SS3の `A/B/C/D/H/F`。Ctrl・Shift・Altとの組み合わせも同じ。xtermでローカルスクロールになるShift+PageUp/Downは入力自体を送らない |
-| CSI u / kitty・modifyOtherKeys | [kitty仕様](https://sw.kovidgoyal.net/kitty/keyboard-protocol/)・[modifyOtherKeys仕様](https://invisible-island.net/xterm/modified-keys.html) のキー番号・修飾を復号し、上の同じキーへ対応させる。例: Ctrl+W=`ESC[119;5u` / `ESC[27;5;119~`、Shift+Enter=`ESC[13;2u`、Alt+Enter=`ESC[13;3u`。kittyの代替キー・付随テキスト・リピートも分類し、キーを離す通知は回答にしない。テンキーのEnter・移動・編集も対応するキーと同じ |
+| CSI u / kitty・modifyOtherKeys | [kitty仕様](https://sw.kovidgoyal.net/kitty/keyboard-protocol/)・[modifyOtherKeys仕様](https://invisible-island.net/xterm/modified-keys.html) のキー番号・修飾を復号し、上の同じキーへ対応させる。例: Ctrl+W=`ESC[119;5u` / `ESC[27;5;119~`、Shift+Enter=`ESC[13;2u`、Alt+Enter=`ESC[13;3u`。kittyの代替キー・付随テキスト・リピートも分類し、キーを離す通知は回答にしない。[kittyのデコーダ](https://raw.githubusercontent.com/kovidgoyal/kitty/master/kitty/key_encoding.py) が受理する機能キー番号（57344〜57357）のEsc・Enter・Tab・Backspace・移動・編集、およびテンキーのEnter・数字・移動・編集も対応するキーと同じ |
 | 通常の文字・IME | 編集。ただし1回の入力が数字・y/n（大文字も）1文字だけなら回答 |
 | 括弧付き貼り付け | 編集: `ESC[200~` から `ESC[201~` までの中身は改行・制御文字を含めて除外。閉じ括弧が無い場合はそのデータの末尾まで除外。前後の入力は別に分類し、括弧外にEnter/LFがあれば回答 |
 | 括弧なし貼り付け（`kind: paste`） | CR/LFを含むと回答、含まなければ編集。xtermはLFをCRへ変換して送る |

@@ -259,7 +259,7 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
         const keys = value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).sort() : null;
         const allowed = new Set(operation.keys);
         const input = keys && keys.every(key => allowed.has(key)) && (operation.required || []).every(key => keys.includes(key)) ? operation.parse(value) : null;
-        if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: operation.invalid }); return; }
+        if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: require('./residentHistory').invalidGuidance(name, value) || operation.invalid }); return; }
         if (Object.hasOwn(require('./residentHistory').HISTORY_OPERATIONS, name)) {
           const controller = new AbortController();
           const disconnect = () => { if (!res.writableEnded) controller.abort(); };

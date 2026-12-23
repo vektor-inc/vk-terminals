@@ -549,3 +549,22 @@ test('補助平面文字の分割と可視表記の拡張を cursor で欠損・
   }
   assert.equal(JSON.parse(document).title,expected);
 });
+
+test('issue #783: 表記を含む path の拒否は理由と次の行動を案内する', async t => {
+  const { history } = fakeGh(t, 'process.exit(99)');
+  for (const operation of ['history', 'diff', 'blame']) {
+    const result = await history.read(operation, { cwd: '/tmp', path: 'au<U+200B>th.js' }, source);
+    assert.equal(result.reason, 'message-invalid');
+    assert.match(result.message, /path に <U\+XXXX> の表記が含まれています/);
+    assert.match(result.message, /git_diff や git_history は path を外して/);
+    assert.match(result.message, /blame.*open_work_pane/);
+  }
+});
+
+test('issue #783: 常駐向け指示は不可視文字の表記と絵文字の扱いを説明する', () => {
+  const { buildResidentInstructions } = require('../utils/residentAgentInstructions');
+  const text = buildResidentInstructions({ id: 'one', name: '役', role: '', persona: '', knowledge: [] }, [], {}, { paneAccess: true });
+  assert.match(text, /<U\+XXXX> は見えない文字の位置を示す表示/);
+  assert.match(text, /<U\+FE0F>.*<U\+200D>.*異常ではない/);
+  assert.match(text, /名前の区別が必要な場合を除いて省いて構いません。path には指定できません/);
+});

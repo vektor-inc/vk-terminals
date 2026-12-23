@@ -2031,3 +2031,17 @@ test('履歴の本体受付は未知の鍵を拒否し、MCP の結果を返す�
   assert.deepEqual(JSON.parse(result.result.content[0].text), { ok: false, reason: 'source-expired', message: REASONS['source-expired'], accepted: true });
   assert.doesNotMatch(JSON.stringify(result), /history-data/);
 });
+
+test('issue #783: 受付でも表記を含む path に本体と同じ案内を返す', async t => {
+  const { createResidentHistory } = require('../utils/residentHistory');
+  const history = createResidentHistory(); t.after(() => history.close());
+  const f = await brokerFixture(t, { history });
+  const one = f.issue('one', TOKEN);
+  for (const operation of ['history', 'diff', 'blame']) {
+    const input = { cwd: '/tmp', path: 'au<U+200B>th.js' };
+    const response = await request(one.socket, one.credential, '/' + operation, input);
+    assert.equal(response.status, 400);
+    assert.match(response.value.message, /path に <U\+XXXX> の表記が含まれています/);
+    assert.equal(response.value.message, (await history.read(operation, input)).message);
+  }
+});

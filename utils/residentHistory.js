@@ -65,6 +65,13 @@ function validate(operation, v) {
   return { ...v };
 }
 const HISTORY_OPERATIONS = Object.fromEntries(DEFINITIONS.map(d => [d[1], { keys: [...Object.keys(d[3]), 'cursor'], invalid: d[1] === 'github' ? 'repo は owner/repo、一覧以外は number が必須、query は issues / pulls だけです。続きは cursor だけを指定します。' : 'cwd は絶対パス、path はリポジトリ直下からの相対パス、revision と base はコミット・ブランチ・タグ（.. と @{} は不可）で指定してください。続きは cursor だけを指定します。', parse: v => validate(d[1], v) }]));
+/** 表記を含む path には、指定し直す方法を案内する。 */
+function invalidGuidance(operation, input) {
+  if (['history', 'diff', 'blame'].includes(operation) && typeof input?.path === 'string' && /<U\+[0-9A-Fa-f]{4,6}>/.test(input.path)) {
+    return 'path に <U+XXXX> の表記が含まれています。これは見えない文字を示す表示で、このままでは指定できません。git_diff や git_history は path を外して読み、行の変更元（blame）が必要なら open_work_pane で作業ペインへ依頼してください。';
+  }
+  return HISTORY_OPERATIONS[operation]?.invalid;
+}
 function failure(reason, message) { return Object.assign(new Error(reason), { reason, guidance: message }); }
 
 /** stderr 本文は返さず、HTTP 番号を優先して分類する。 */
@@ -137,22 +144,23 @@ function outputFilter() {
         } else tokenTail = false;
       }
       if (ignored && !clean) { result += visibleOutput(c); continue; }
-      if (!masked && buffered + c.length > rawLimit) {
-        result += '[redacted]'; masked = true;
+      if (!tokenTail && buffered + c.length > rawLimit) {
+        if (!masked) result += '[redacted]';
+        masked = true;
         for (const entry of pending) entry.raw = '';
         buffered = 0;
       }
       if (ignored) {
-        if (!masked) { pending.at(-1).raw += c; buffered += c.length; }
+        if (!tokenTail) { pending.at(-1).raw += c; buffered += c.length; }
         continue;
       }
-      pending.push({ clean: c, raw: masked ? '' : c });
-      if (!masked) buffered += c.length;
+      pending.push({ clean: c, raw: tokenTail ? '' : c });
+      if (!tokenTail) buffered += c.length;
       clean += c;
       // 不一致の先頭だけを流し、残る接頭辞を次の文字へ引き継ぐ。
       while (clean && !patterns.some(pattern => pattern.startsWith(clean))) {
         const entry = pending.shift(); clean = clean.slice(entry.clean.length);
-        result += visibleOutput(entry.raw); buffered -= entry.raw.length;
+        if (entry.raw) { result += visibleOutput(entry.raw); buffered -= entry.raw.length; masked = false; }
       }
       if (!clean) masked = false;
       if (clean && patterns.includes(clean)) {
@@ -180,8 +188,8 @@ function outputFilter() {
 function outputCut(text) {
   let cut = Math.min(12000, text.length);
   if (/[\uD800-\uDBFF]/.test(text[cut - 1])) cut--;
-  const marker = /<U\+[0-9A-F]{0,6}$/.exec(text.slice(0, cut));
-  if (marker && /^[0-9A-F]*>/.test(text.slice(cut))) cut = marker.index;
+  const start = text.lastIndexOf('<', cut - 1);
+  if (start >= 0 && start < cut && /^<U\+[0-9A-F]{4,6}>/.test(text.slice(start)) && text.indexOf('>', start) >= cut) cut = start;
   return cut;
 }
 
@@ -414,7 +422,7 @@ function createResidentHistory({ registration = () => ({}), executable, timeoutM
   }
   async function read(operation, input, { owner, isCurrent, signal } = {}) {
     let v = validate(operation, input);
-    if (!v) return { ok: false, reason: 'message-invalid', message: HISTORY_OPERATIONS[operation]?.invalid };
+    if (!v) return { ok: false, reason: 'message-invalid', message: invalidGuidance(operation, input) };
     for (const [key, value] of pages) if (value.expires < Date.now()) pages.delete(key);
     if (!isCurrent()) return { ok: false, reason: 'source-expired' };
     if (signal?.aborted) return { ok: false, reason: 'cancelled' };
@@ -513,4 +521,4 @@ function createResidentHistory({ registration = () => ({}), executable, timeoutM
   }
   return { read, close() { for (const controller of active) controller.abort(); pages.clear(); } };
 }
-module.exports = { createResidentHistory, HISTORY_TOOLS, HISTORY_OPERATIONS, validate, environment };
+module.exports = { createResidentHistory, HISTORY_TOOLS, HISTORY_OPERATIONS, validate, environment, invalidGuidance };

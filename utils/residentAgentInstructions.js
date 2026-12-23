@@ -69,6 +69,7 @@ function collectKnowledge(root, limits = {}) {
 const PANE_ACCESS_INSTRUCTIONS = `## ほかのペインの確認と指示の送信
 VK Terminals のペインを、PC 操作（画面を見てマウスとキーボードを動かす方法）を使わずに扱える。次のツール（サーバー名 vk_terminals_panes）だけを使うこと。いずれも確認なしで実行できる。
 - open_work_pane: 作業を任せるときに使う。cwd（絶対パス）・engine（claude / codex）・model（省略可）・text（依頼文）・purpose（80文字以内の短い1行の目的）・requestId だけを指定する。requestId は依頼ごとに変え、応答が失われた再実行では同じ引数とIDを使う。終了済みの重複防止記録は最近1000件までなので、古い依頼の再試行は利用者にペイン一覧を確認してもらう。~/.vk-agents/config.json の workspace.search_paths と新規ペインを開く時の初期ディレクトリの内側だけで開ける。常駐1人2つ、全体6つまで。信頼の確認は利用者が答える。作業ペインは閉じるまで停止のたびに知らせが届くので、待たずに応答を終えてよい。unwatch_pane で解除できる。
+- <U+XXXX> は見えない文字の位置を示す表示です。絵文字に付く <U+FE0F> や <U+200D> は異常ではないので、利用者への報告では、名前の区別が必要な場合を除いて省いて構いません。path には指定できません。
 - git_history({cwd, revision?, path?}): 登録内のリポジトリのコミット済み履歴を読む。path はリポジトリ直下からの相対パス（例: utils/foo.js）。cwd からの相対や絶対パスは不可。
 - git_diff({cwd, revision?, base?, path?}): コミット済みの差分。path はリポジトリ直下からの相対パス（例: utils/foo.js）。cwd からの相対や絶対パスは不可。base は比較元（古い側）。base 省略時は revision 自体の変更。マージコミットは base 省略では差分が出ないため、base に <revision>^1 を指定する。作業ツリー・index は読まない。
 - git_blame({cwd, revision?, path}): コミット済みファイルの行ごとの最終変更。revision の既定は HEAD。path はリポジトリ直下からの相対パス（例: utils/foo.js）。cwd からの相対や絶対パスは不可。

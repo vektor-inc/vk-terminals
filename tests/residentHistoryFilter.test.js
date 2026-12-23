@@ -14,7 +14,7 @@ function loadFilter() {
     let visits = 0;
     const originalTest = CONTROL.test.bind(CONTROL);
     CONTROL.test = value => { visits += value.length; return originalTest(value); };
-    module.exports = { outputFilter, visits: () => visits };
+    module.exports = { outputFilter, outputCut, visits: () => visits };
   `, filename);
   return mod.exports;
 }
@@ -80,5 +80,101 @@ test('issue #783: 既知の値の重なりと一般表記との重なりも伏�
   ]) {
     process.env.GH_TOKEN = first; process.env.GITHUB_TOKEN = second;
     for (const size of [1, 3, content.length]) assert.equal(render(outputFilter, content, size), '[redacted]!');
+  }
+});
+
+
+// 入力の並び → 残す文字・伏せる文字・除く文字の表。
+// 一致途中の不可視文字と一般トークン直後の不可視文字を伏せ、それ以外は表示する。
+// 4096 を超える候補は保留部分を伏せる。残りが不一致なら不可視文字も表記して残す。
+const preservationCases = [
+  ['ghp_dummy', 'unused', '+prefix = ghp_\n-removed line\n', '+prefix = [redacted]\n-removed line\n'],
+  ...['\n', '\t', '日本語', '😀', '!', 'g!', 'gho_next!'].map(after =>
+    ['ghp_dummy', 'unused', 'ghp_dummy' + after, '[redacted]' + (['g!', 'gho_next!'].includes(after) ? '!' : after)]),
+  ['dummy', 'unused', 'dummy\u200b!', '[redacted]<U+200B>!'],
+  ['ghp_', 'unused', 'ghp_\u200b!', '[redacted]!'],
+  ['abg', 'unused', 'abg\n日本語', '[redacted]\n日本語'],
+  ['abg', 'unused', 'abghX', '[redacted]hX'],
+  ['x', 'unused', 'x\nx!x', '[redacted]\n[redacted]![redacted]'],
+  ['dummyABC', 'ABCsecret', 'dummyABCsecret\n', '[redacted]\n'],
+  ['dummy', 'dummyLong', 'dummyLong\n', '[redacted]\n'],
+  ['ghp_dummy!secret', 'unused', 'ghp_dummy!secret\n', '[redacted]\n'],
+  ['dummy', 'unused', 'g\nhp_\tgithub_pat', 'g\nhp_\tgithub_pat'],
+  ['dummy', 'unused', 'g\u200bX\x1b\x7f\n\t', 'g<U+200B>X\n\t'],
+  ['dummy', 'unused', 'g' + '\u200b'.repeat(5000) + 'X\n', '[redacted]' + '<U+200B>'.repeat(905) + 'X\n'],
+];
+function withSecrets(t, first, second) {
+  const originals = [process.env.GH_TOKEN, process.env.GITHUB_TOKEN];
+  process.env.GH_TOKEN = first; process.env.GITHUB_TOKEN = second;
+  t.after(() => ['GH_TOKEN', 'GITHUB_TOKEN'].forEach((key, i) => {
+    if (originals[i] === undefined) delete process.env[key]; else process.env[key] = originals[i];
+  }));
+}
+for (const [index, [first, second, input, expected]] of preservationCases.entries()) {
+  test(`issue #783: 文字保持表 ${index + 1}`, t => {
+    withSecrets(t, first, second);
+    const { outputFilter } = loadFilter();
+    for (const size of [1, 2, 7, 4096, input.length]) assert.equal(render(outputFilter, input, size), expected);
+  });
+}
+
+// 一括処理の基準実装。照合位置を集め、重なる範囲をまとめて置き換える。
+function referenceOutput(input, secrets) {
+  const ignored = /[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Default_Ignorable_Code_Point}\u2028\u2029]/u;
+  const visible = text => text.replace(new RegExp(ignored.source, 'gu'), c =>
+    c <= '\x1f' || c === '\x7f' ? '' : `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}>`);
+  let clean = ''; const positions = [];
+  for (let i = 0; i < input.length; i++) if (!ignored.test(input[i])) { positions.push(i); clean += input[i]; }
+  positions.push(input.length);
+  const ranges = [];
+  for (const match of clean.matchAll(/(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]*/g)) ranges.push([match.index, match.index + match[0].length]);
+  for (const secret of secrets.flatMap(s => [s.replace(new RegExp(ignored.source, 'gu'), ''), visible(s)]).filter(Boolean)) {
+    for (let i = clean.indexOf(secret); i !== -1; i = clean.indexOf(secret, i + 1)) ranges.push([i, i + secret.length]);
+  }
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const merged = [];
+  for (const range of ranges) {
+    const last = merged.at(-1);
+    if (last && range[0] < last[1]) last[1] = Math.max(last[1], range[1]);
+    else merged.push([...range]);
+  }
+  let output = ''; let offset = 0;
+  for (const [start, end] of merged) {
+    // 既知の値の直後は保持し、一般トークンの末尾では不可視文字も伏せる。
+    const token = /^(?:gh[pousr]_|github_pat_)/.test(clean.slice(start, end));
+    const rawEnd = token ? positions[end] : positions[end - 1] + 1;
+    output += visible(input.slice(offset, positions[start])) + '[redacted]'; offset = rawEnd;
+  }
+  return output + visible(input.slice(offset));
+}
+
+test('issue #783: 固定種の入力で一括の基準実装と分割処理が一致し改行を保持する', t => {
+  // 上限超過の候補は基準比較から除外し、文字保持表で伏せる範囲を固定する。
+  withSecrets(t, 'abg', 'bgh');
+  const { outputFilter } = loadFilter();
+  let seed = 783;
+  const random = n => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return (seed >>> 8) % n; };
+  const pieces = ['g', 'gh', 'ghp_', 'ghp_dummy', 'github_pat_dummy', 'abg', 'bgh', 'abgh', '日本語', '😀', 'g\u200bX', 'a\u200bbg', 'gh\x1bp_dummy', '\u200b', '\x1b', '\x7f'];
+  const separators = ['\n', '\t', '!', '日本語', '😀', ' '];
+  for (let i = 0; i < 3000; i++) {
+    let input = '';
+    for (let n = random(20) + 1; n > 0; n--) input += pieces[random(pieces.length)] + separators[random(separators.length)];
+    const expected = referenceOutput(input, ['abg', 'bgh']);
+    const actual = render(outputFilter, input, random(13) + 1);
+    assert.equal(actual, expected, `case ${i}: ${JSON.stringify(input)}`);
+    assert.equal(actual.split('\n').length, input.split('\n').length);
+  }
+});
+
+test('issue #783: コードポイント表記の全境界でページを割らない', () => {
+  const { outputCut } = loadFilter();
+  for (const marker of ['<U+200B>', '<U+FE0F>', '<U+E0000>']) {
+    for (let position = 1; position < marker.length; position++) {
+      const prefix = 'a'.repeat(12000 - position);
+      const input = prefix + marker + '日本語😀';
+      const cut = outputCut(input);
+      assert.equal(cut, prefix.length);
+      assert.equal(input.slice(0, cut) + input.slice(cut), input);
+    }
   }
 });

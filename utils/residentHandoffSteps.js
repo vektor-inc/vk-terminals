@@ -130,7 +130,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     if (pinned(entry)) return 'handoff';
     return null;
   }
-  // 「いま届けてよいか」の、画面の状態による判定。画面を取れない・入力欄に文字がある・処理中・入力待ちなら、その理由。よければ null。
+  // 「いま届けてよいか」の、画面の状態による判定。画面を取れない・入力欄に文字がある・処理中・構造的な確認待ち・外部指定の入力待ちなら、その理由。よければ null。
+  // 文章だけの入力待ちは、入力欄が空などの安全条件を満たせば届ける。
   function snapshotReason(snapshot) {
     if (!snapshot) return 'unknown';
     if (snapshot.composing === true) return 'input-not-empty';
@@ -862,7 +863,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     },
     /**
      * 相談ルーム（#734）の新着を、待機中の常駐のペインへ届ける。canDeliver と同じ条件を、送信の予約を取ったうえで確かめ直し、満たすときだけ、引き継ぎの預かった文と同じ貼り付けの経路で送る。
-     * 処理中・入力待ち・書きかけ・変換中・引き継ぎ中・別の送信の最中には、何も書かない（sendNow と違い、処理中でも送らない）。
+     * 処理中・構造的な確認待ち・外部指定の入力待ち・書きかけ・変換中・引き継ぎ中・別の送信の最中には、何も書かない（sendNow と違い、処理中でも送らない）。
+     * 文章だけの入力待ちは、入力欄が空などの安全条件を満たせば届ける。
      * 届いたか確認できないとき（unconfirmed）は、呼び出し側が自動で送り直さない。書き込む前に断ったとき（not-sent）は、理由を返す。
      * @param {object} entry 常駐の entry
      * @param {string} text 届ける文

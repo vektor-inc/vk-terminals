@@ -682,3 +682,98 @@ test('入力待ちの配達中に起動失敗・閉鎖しても、順に一度�
   assert.match(f.control.deliveries[2].text, /閉じられました/);
   assert.deepEqual(watch.panes('one'), []);
 });
+
+// 時刻を含む仕様表72ケース。画面の判定で作ったidleを、次の報告まで通す。
+const responseIdleTimes = [
+  { name: '直近の入力のみ', inputAge: 100, outputAge: 5000, transient: true },
+  { name: '直近の出力（入力ガード中）', inputAge: 100, outputAge: 50, transient: true },
+  { name: '入力・出力とも古い', inputAge: 5000, outputAge: 5000, transient: false },
+  { name: '時刻無し', transient: false },
+];
+const responseIdleExpectations = {
+  transient: { running: ['入力待ち', '待機中'], waiting: ['入力待ち', '待機中'], idle: ['入力待ち', '待機中'] },
+  unconfirmed: { running: ['入力待ち', '待機中'], waiting: ['入力待ち', '入力待ち', '待機中'], idle: ['入力待ち', '待機中'] },
+  confirmed: { running: ['入力待ち', '待機中', '待機中'], waiting: ['入力待ち', '待機中', '待機中'], idle: ['入力待ち', '待機中'] },
+};
+for (const times of responseIdleTimes) for (const following of ['running', 'waiting', 'idle']) {
+  for (const confirmation of ['before', 'after', 'same']) for (const delivered of [false, true]) {
+    test(`応答直後の遷移表: ${times.name} / 次=${following} / 起動確認=${confirmation} / 配達済み=${delivered}`, async t => {
+      const { deriveStatus } = require('../renderer/statusState');
+      const f = fixture(t); let clock = 100000;
+      t.mock.method(Date, 'now', () => clock);
+      const watch = createResidentPaneWatch({ ...f.deps, now: () => clock });
+      const pane = f.states[0]; pane.engine = 'codex'; pane.lastLines = '起動中';
+      watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+      const flush = async () => { for (let n = 0; n < 5; n++) await watch.pump(); };
+      const notices = () => f.control.deliveries.map(({ text }) => text.match(/ペイン 6 \/ 状態: ([^\n]+)/)[1]);
+      // afterは確認済み、beforeは未確認、sameはidleと同じ報告で起動表示が出る。
+      if (confirmation === 'after') { pane.lastLines = 'OpenAI Codex'; watch.observe(); }
+      pane.status = 'waiting'; watch.observe(); f.control.ready = delivered; await flush();
+      clock += 40000;
+      Object.assign(pane, {
+        lastInputTime: times.inputAge === undefined ? undefined : clock - times.inputAge,
+        lastOutputTime: times.outputAge === undefined ? undefined : clock - times.outputAge,
+      });
+      pane.status = deriveStatus({ ...pane, now: clock, runningIdleTimeoutMs: 1500, runningInputGuardMs: 200 });
+      assert.equal(pane.status, 'idle');
+      if (confirmation === 'same') pane.lastLines = 'OpenAI Codex';
+      watch.observe(); await flush();
+      if (times.transient) {
+        const saved = f.files.load('one')[0];
+        assert.equal((saved.rearm || saved).previous, 'waiting', '一瞬のidleで入力待ちを抜けない');
+        assert.deepEqual(notices(), delivered ? ['入力待ち'] : []);
+      }
+      // 2秒後の報告では入力ガードが消える。確認への返答と矢印キーを区別する。
+      clock += 2000;
+      pane.status = following; watch.observe(); await flush();
+      if (times.transient && following === 'waiting') assert.deepEqual(notices(), delivered ? ['入力待ち'] : []);
+      if (following !== 'idle') {
+        if (following === 'waiting') { pane.status = 'running'; clock += 2000; watch.observe(); }
+        pane.status = 'idle'; clock += 2000; watch.observe();
+      }
+      // 起動確認が無い場合も猶予の境界で必ず終了が届く。
+      if (confirmation === 'before') {
+        clock = f.files.load('one')[0].startupAt + 29999; watch.observe(); await flush();
+        assert.deepEqual(notices(), delivered ? (following === 'waiting' && !times.transient ? ['入力待ち', '入力待ち'] : ['入力待ち']) : []);
+        clock += 1; watch.observe();
+      }
+      f.control.ready = true; await flush();
+      const expectation = times.transient ? 'transient' : confirmation === 'before' ? 'unconfirmed' : 'confirmed';
+      assert.deepEqual(notices(), responseIdleExpectations[expectation][following]);
+      watch.observe(); await flush();
+      assert.deepEqual(notices(), responseIdleExpectations[expectation][following], '同じ停止を再送しない');
+      f.states.shift(); watch.observe(); await flush();
+      assert.deepEqual(notices(), [...responseIdleExpectations[expectation][following], '閉じられました']);
+    });
+  }
+}
+
+for (const field of ['lastInputTime', 'lastOutputTime']) for (const age of [1500, 1501]) {
+  test(`入力待ち後の静止は${field}の境界${age}msで判定する`, async t => {
+    const f = fixture(t); let clock = 100000;
+    t.mock.method(Date, 'now', () => clock);
+    const watch = createResidentPaneWatch({ ...f.deps, now: () => clock });
+    watch.registerWork('one', '6', 'key'); f.control.ready = true;
+    f.states[0].status = 'waiting'; watch.observe(); await watch.pump();
+    Object.assign(f.states[0], { status: 'idle', [field]: clock - age });
+    watch.observe(); await watch.pump();
+    assert.equal(f.control.deliveries.length, age === 1500 ? 1 : 2);
+    clock += 2000; watch.observe(); await watch.pump();
+    assert.equal(f.control.deliveries.length, 2, '除外期間後は本当の終了を一度届ける');
+    watch.observe(); await watch.pump(); assert.equal(f.control.deliveries.length, 2);
+  });
+}
+for (const replaced of [false, true]) test(`応答直後でも閉鎖は遅らせない（番号再利用=${replaced}）`, async t => {
+  const f = fixture(t); t.mock.method(Date, 'now', () => 100000);
+  let matches = true;
+  const watch = createResidentPaneWatch({ ...f.deps, matchesWork: () => matches });
+  watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+  f.states[0].status = 'waiting'; watch.observe();
+  Object.assign(f.states[0], { status: 'idle', lastInputTime: 100000, lastOutputTime: 100000 });
+  if (replaced) matches = false; else f.states.shift();
+  watch.observe(); f.control.ready = true; await watch.pump(); await watch.pump();
+  assert.equal(f.control.deliveries.length, 2);
+  assert.match(f.control.deliveries[0].text, /入力待ち/);
+  assert.match(f.control.deliveries[1].text, /閉じられました/);
+  assert.deepEqual(watch.panes('one'), []);
+});

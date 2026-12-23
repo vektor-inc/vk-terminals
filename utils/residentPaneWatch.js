@@ -88,7 +88,7 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     const current = readPane(states, pane, 20, { isOpen, isResident });
     const redrawOnlyRunning = current.state === 'running' && source?.resizeRedrawOnly === true && !source.backgroundWorkRunning;
     const undetermined = redrawOnlyRunning || (source?.restoreReplayPending === true && !source.backgroundWorkRunning);
-    return { ...current, undetermined, redrawOnlyRunning, lastOutputTime: source?.lastOutputTime, engine: source?.engine };
+    return { ...current, undetermined, redrawOnlyRunning, lastOutputTime: source?.lastOutputTime, lastInputTime: source?.lastInputTime, engine: source?.engine };
   };
   function entries(id) {
     if (!owners.has(id)) {
@@ -176,6 +176,10 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
           const gone = !isOpen(item.pane) || (item.workKey && !matchesWork(item.pane, item.workKey));
           // 描き直しだけでは作業停止を確定できないため、前の記録を保つ。
           if (!gone && (!current.ok || current.undetermined)) return item;
+          // 応答直後の一瞬の静止では、起動猶予も入力待ちの記録も進めない。
+          if (!gone && item.continuous && tracking.previous === 'waiting' && current.state === 'idle'
+            && [current.lastOutputTime, current.lastInputTime].some(at => Number.isFinite(at)
+              && Date.now() - at <= RESIZE_REDRAW_WINDOW_MS)) return item;
           // 起動中の静止を完了にしない。確認を逃した短い作業も期限後には知らせる。
           if (!gone && item.startupAt !== undefined) {
             startupChanges.push([item, item.startupAt, tracking, tracking.previous]);

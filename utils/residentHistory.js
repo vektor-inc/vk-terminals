@@ -133,51 +133,41 @@ function outputFilter() {
       highSurrogate = text.at(-1); text = text.slice(0, -1);
     }
     let result = '';
-    // 届いた文字だけを分類し、候補の表示用バッファを一定量に収める。
+    // 文字ごとの伏せ字処理を更新する。
+    const flush = entry => {
+      if (entry.hidden && !masked) { result += '[redacted]'; masked = true; }
+      if (entry.raw) { result += visibleOutput(entry.raw); buffered -= entry.raw.length; masked = false; }
+    };
+    const hide = entry => { buffered -= entry.raw.length; entry.raw = ''; entry.hidden = true; };
     for (const c of text) {
       if ((c <= '\x1f' && c !== '\n' && c !== '\t') || c === '\x7f') continue;
       CONTROL.lastIndex = 0;
       const ignored = CONTROL.test(c);
       if (tokenTail) {
-        if (ignored || /^[A-Za-z0-9_]$/.test(c)) {
-          if (!clean && (ignored || !patterns.some(pattern => pattern.startsWith(c)))) continue;
-        } else tokenTail = false;
+        if (!ignored && !/^[A-Za-z0-9_]$/.test(c)) tokenTail = false;
+        else if (ignored || (!clean && !patterns.some(pattern => pattern.startsWith(c)))) continue;
       }
-      if (ignored && !clean) { result += visibleOutput(c); continue; }
+      if (ignored && !clean) { result += visibleOutput(c); masked = false; continue; }
       if (!tokenTail && buffered + c.length > rawLimit) {
-        if (!masked) result += '[redacted]';
-        masked = true;
-        for (const entry of pending) entry.raw = '';
-        buffered = 0;
+        pending.forEach(hide);
+        if (!masked) { result += '[redacted]'; masked = true; }
       }
-      if (ignored) {
-        if (!tokenTail) { pending.at(-1).raw += c; buffered += c.length; }
-        continue;
-      }
-      pending.push({ clean: c, raw: tokenTail ? '' : c });
+      if (ignored) { pending.at(-1).raw += c; buffered += c.length; continue; }
+      pending.push({ clean: c, raw: tokenTail ? '' : c, hidden: tokenTail });
       if (!tokenTail) buffered += c.length;
       clean += c;
-      // 不一致の先頭だけを流し、残る接頭辞を次の文字へ引き継ぐ。
-      while (clean && !patterns.some(pattern => pattern.startsWith(clean))) {
-        const entry = pending.shift(); clean = clean.slice(entry.clean.length);
-        if (entry.raw) { result += visibleOutput(entry.raw); buffered -= entry.raw.length; masked = false; }
+      // 一致範囲の処理を更新する。
+      for (const pattern of patterns) {
+        if (!clean.endsWith(pattern)) continue;
+        for (let i = pending.length - 1, left = pattern.length; left > 0; i--) { left -= pending[i].clean.length; hide(pending[i]); }
+        tokenTail ||= prefixes.includes(pattern);
       }
-      if (!clean && !tokenTail) masked = false;
-      if (clean && patterns.includes(clean)) {
-        if (!masked) result += '[redacted]';
-        masked = true; buffered = 0;
-        for (const entry of pending) entry.raw = '';
-        tokenTail ||= prefixes.includes(clean);
-        // 重なる既知の値に必要な接頭辞も保持する。
-        if (!patterns.some(pattern => pattern.length > clean.length && pattern.startsWith(clean))) {
-          clean = clean.slice(pending.shift().clean.length);
-          while (clean && !patterns.some(pattern => pattern.startsWith(clean))) clean = clean.slice(pending.shift().clean.length);
-          if (!clean && !tokenTail) masked = false;
-        }
+      while (clean && !patterns.some(pattern => pattern.length > clean.length && pattern.startsWith(clean))) {
+        const entry = pending.shift(); clean = clean.slice(entry.clean.length); flush(entry);
       }
     }
     if (end) {
-      for (const entry of pending) result += visibleOutput(entry.raw);
+      pending.forEach(flush);
       pending = []; clean = ''; buffered = 0; masked = false; tokenTail = false;
     }
     return result;

@@ -88,6 +88,12 @@ test('issue #783: 既知の値の重なりと一般表記との重なりも伏�
 // 一致途中の不可視文字と一般トークン直後の不可視文字を伏せ、それ以外は表示する。
 // 4096 を超える候補は保留部分を伏せる。残りが不一致なら不可視文字も表記して残す。
 const preservationCases = [
+  ['"ghp_dummyA"', 'unused', '"ghp_dummyB"', '"[redacted]"'],
+  ['"ghp_dummyA"', 'unused', '"ghp_dummyA\n', '"[redacted]\n'],
+  [' ghp_dummyA', 'unused', ' ghp_dummyB', ' [redacted]'],
+  ['"plainDummy1"', 'plainDummy1', '"plainDummy1!', '"[redacted]!'],
+  ['plainDummy1', '"plainDummy1"', '"plainDummy1!', '"[redacted]!'],
+  ['ghp_dummyA.ghp_q', 'unused', 'ghp_dummyA.ghp_z!', '[redacted].[redacted]!'],
   ['ghp_dummy', 'unused', '+prefix = ghp_\n-removed line\n', '+prefix = [redacted]\n-removed line\n'],
   ...['\n', '\t', '日本語', '😀', '!', 'g!', 'gho_next!'].map(after =>
     ['ghp_dummy', 'unused', 'ghp_dummy' + after, '[redacted]' + (['g!', 'gho_next!'].includes(after) ? '!' : after)]),
@@ -173,9 +179,14 @@ test('issue #783: 固定種の入力で一括の基準実装と分割処理が�
   const { outputFilter } = loadFilter();
   let seed = 783;
   const random = n => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return (seed >>> 8) % n; };
-  for (const secrets of [['abg', 'bgh'], ['S3cr3t-Dummy.ghValue_xyz', 'Other-Dummy.Value_123']]) {
+  for (const secrets of [
+    ['abg', 'bgh'], ['S3cr3t-Dummy.ghValue_xyz', 'Other-Dummy.Value_123'],
+    ['"ghp_dummyA"', 'unused'], [' ghp_dummyA', 'unused'],
+    ['"plainDummy1"', 'plainDummy1'], ['plainDummy1', '"plainDummy1"'],
+    ['ghp_dummyA.ghp_q', 'unused'],
+  ]) {
     [process.env.GH_TOKEN, process.env.GITHUB_TOKEN] = secrets;
-    const pieces = ['g', 'gh', 'ghp_', 'ghp_dummy', 'github_pat_dummy', 'abg', 'bgh', 'abgh', '日本語', '😀', 'g\u200bX', 'a\u200bbg', 'gh\x1bp_dummy', '\u200b', '\x1b', '\x7f',
+    const pieces = ['"', ' ', 'plainDummy1', 'ghp_dummyB', 'ghp_dummyA.ghp_z', 'g', 'gh', 'ghp_', 'ghp_dummy', 'github_pat_dummy', 'abg', 'bgh', 'abgh', '日本語', '😀', 'g\u200bX', 'a\u200bbg', 'gh\x1bp_dummy', '\u200b', '\x1b', '\x7f',
       ...secrets, ...['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_'].flatMap(prefix => secrets.map(secret => prefix + secret))];
     const separators = ['', '\n', '\t', '!', '日本語', '😀', ' '];
     for (let i = 0; i < 3000; i++) {

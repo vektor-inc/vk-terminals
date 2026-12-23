@@ -4,6 +4,7 @@ const path = require('node:path');
 const { randomBytes } = require('node:crypto');
 const { agentKey, privateDirectory, atomicWrite, readPrivateJson } = require('./residentAgentFiles');
 const { RESIZE_REDRAW_WINDOW_MS } = require('../renderer/statusState');
+const { matchesWaiting } = require('../renderer/waitingState');
 const { getReadyPatternForEngine } = require('./trustPromptWatcher');
 const WORK_STARTUP_GRACE_MS = 30000;
 const { readPane } = require('./residentPaneAccess');
@@ -159,7 +160,7 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     commit(id, entries(id).filter(item => item.pane !== pane));
     return { ok: true, watching: false, pane };
   }
-  // 状態報告と見守り専用の印を使い、画面内容から状態を推測しない。
+  // 停止は状態報告で判定し、画面の確認文は既存の入力待ちの記録を保つためだけに使う。
   function observe() {
     if (closed) return;
     for (const [id, held] of owners) {
@@ -176,10 +177,15 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
           const gone = !isOpen(item.pane) || (item.workKey && !matchesWork(item.pane, item.workKey));
           // 描き直しだけでは作業停止を確定できないため、前の記録を保つ。
           if (!gone && (!current.ok || current.undetermined)) return item;
-          // 応答直後の一瞬の静止では、起動猶予も入力待ちの記録も進めない。
-          if (!gone && item.continuous && tracking.previous === 'waiting' && current.state === 'idle'
-            && [current.lastOutputTime, current.lastInputTime].some(at => Number.isFinite(at)
-              && Date.now() - at <= RESIZE_REDRAW_WINDOW_MS)) return item;
+          // 入力や確認の描き直しだけで、同じ入力待ちを終了扱いにしない。
+          if (!gone && item.continuous && tracking.previous === 'waiting') {
+            const confirmationVisible = matchesWaiting(current.screen || '');
+            // 確認が消えた直後も、入力ガード中の一瞬の静止は次の報告まで保留する。
+            const transientIdle = current.state === 'idle'
+              && [current.lastOutputTime, current.lastInputTime].some(at => Number.isFinite(at)
+                && Date.now() - at <= RESIZE_REDRAW_WINDOW_MS);
+            if (confirmationVisible || transientIdle) return item;
+          }
           // 起動中の静止を完了にしない。確認を逃した短い作業も期限後には知らせる。
           if (!gone && item.startupAt !== undefined) {
             startupChanges.push([item, item.startupAt, tracking, tracking.previous]);

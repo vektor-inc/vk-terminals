@@ -777,3 +777,91 @@ for (const replaced of [false, true]) test(`応答直後でも閉鎖は遅らせ
   assert.match(f.control.deliveries[1].text, /閉じられました/);
   assert.deepEqual(watch.panes('one'), []);
 });
+
+// 仕様の12経路。画面と状態は renderer の純粋関数で作り、報告を observe へ渡す。
+const waitingExitRoutes = [
+  { name: 'フォーカス通知', hold: true, frames: [{ input: true }, { elapsed: 40000 }] },
+  { name: '矢印キー', hold: true, frames: [{ input: true }, { output: '› 1. Yes, continue', waiting: true, elapsed: 2000 }] },
+  { name: '返答直後・未描画', hold: true, frames: [{ input: true }, { elapsed: 40000 }] },
+  { name: 'カーソル点滅', hold: true, frames: [{ input: true }, { output: '\x1b[?25l', elapsed: 2000 }, { elapsed: 40000 }] },
+  { name: '確認の部分描画', hold: true, frames: [{ input: true }, { output: '› 1. Yes, continue', elapsed: 2000 }, { elapsed: 40000 }] },
+  { name: '応答後の作業出力', frames: [{ input: true }, { output: '作業中', elapsed: 2000 }, { elapsed: 40000 }] },
+  { name: '確認消去直後の入力ガード', frames: [{ input: true, output: '\x1b[2J' }, { elapsed: 2000 }] },
+  { name: '消去だけの出力', frames: [{ input: true }, { output: '\x1b[2J', elapsed: 2000 }, { elapsed: 40000 }] },
+  { name: '世代変更', frames: [{ input: true }, { generationChanged: true, elapsed: 40000 }] },
+  { name: '非マッチ出力による解除', frames: [{ output: '作業中', waiting: false, elapsed: 2000 }, { elapsed: 40000 }] },
+  { name: '作業後に確認文が残り waiting', hold: true, frames: [{ output: '履歴: › 1. Yes, continue\n完了', waiting: true }, { elapsed: 40000 }] },
+  { name: '作業後に確認文が残り idle', hold: true, frames: [{ input: true }, { output: '履歴: › 1. Yes, continue\n完了', elapsed: 2000 }, { elapsed: 40000 }] },
+];
+for (const route of waitingExitRoutes) for (const confirmed of [false, true]) for (const delivered of [false, true]) {
+  test(`入力待ち終了経路: ${route.name} / 起動確認済み=${confirmed} / 配達済み=${delivered}`, async t => {
+    const { deriveStatus } = require('../renderer/statusState');
+    const { selectReportedScreen, nextLinesBeforeInput, matchesWaiting, nextWaitingState } = require('../renderer/waitingState');
+    const f = fixture(t); let clock = 100000;
+    t.mock.method(Date, 'now', () => clock);
+    const watch = createResidentPaneWatch({ ...f.deps, now: () => clock });
+    const pane = f.states[0]; pane.engine = 'codex'; pane.lastLines = '起動中';
+    watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+    if (confirmed) { pane.lastLines = 'OpenAI Codex'; watch.observe(); }
+    let lastLines = '› 1. Yes, continue'; let linesBeforeInput = ''; let waiting = true;
+    pane.lastInputTime = pane.lastOutputTime = clock - 5000;
+    const flush = async () => { for (let i = 0; i < 5; i++) await watch.pump(); };
+    const report = async () => {
+      pane.lastLines = selectReportedScreen({ lastLines, linesBeforeInput }).lastLines;
+      pane.status = deriveStatus({ localWaiting: waiting, now: clock, lastInputTime: pane.lastInputTime,
+        lastOutputTime: pane.lastOutputTime, runningIdleTimeoutMs: 1500, runningInputGuardMs: 200 });
+      watch.observe(); await flush();
+    };
+    await report(); f.control.ready = delivered; await flush();
+    for (const frame of route.frames) {
+      clock += frame.elapsed || 0;
+      if (frame.input) {
+        pane.lastInputTime = clock;
+        linesBeforeInput = selectReportedScreen({ lastLines, linesBeforeInput }).lastLines;
+        lastLines = ''; waiting = false;
+      }
+      if (frame.output !== undefined || frame.generationChanged) {
+        if (frame.output !== undefined) {
+          pane.lastOutputTime = clock;
+          lastLines = frame.output.startsWith('\x1b') ? '' : frame.output;
+        }
+        linesBeforeInput = nextLinesBeforeInput({ linesBeforeInput, lastLines,
+          output: frame.output || '', generationChanged: frame.generationChanged });
+      }
+      if (frame.waiting !== undefined) waiting = nextWaitingState({ prev: waiting,
+        matches: matchesWaiting(lastLines), quiescent: false });
+      await report();
+    }
+    // 30秒を超えても確認が残る間は同じ入力待ちを保持する。
+    clock += 40000; await report();
+    if (route.hold) {
+      assert.equal(f.control.deliveries.length, delivered ? 1 : 0);
+      const saved = f.files.load('one')[0];
+      assert.equal((saved.rearm || saved).previous, 'waiting');
+    }
+    // 確認の無い画面で終了し、終了後のフォーカス通知も受ける。
+    lastLines = '作業完了'; waiting = false;
+    linesBeforeInput = nextLinesBeforeInput({ linesBeforeInput, lastLines, output: lastLines });
+    pane.lastOutputTime = clock - 5000; pane.lastInputTime = clock;
+    await report(); clock += 2000; await report(); clock += 30000; await report();
+    f.control.ready = true; await flush(); await report();
+    assert.equal(f.control.deliveries.length, 2);
+    assert.match(f.control.deliveries[0].text, /状態: 入力待ち/);
+    assert.match(f.control.deliveries[1].text, /状態: 待機中/);
+    await report(); assert.equal(f.control.deliveries.length, 2, '終了は一度だけ届ける');
+  });
+}
+
+for (const manual of [false, true]) test(`確認文だけで新しい停止を作らず、手動見守りを変更しない（手動=${manual}）`, async t => {
+  const { deriveStatus } = require('../renderer/statusState');
+  const { selectReportedScreen } = require('../renderer/waitingState');
+  const f = fixture(t); f.control.ready = true;
+  const pane = f.states[0];
+  if (manual) f.watch.register('one', '6'); else f.watch.registerWork('one', '6', 'key');
+  pane.lastLines = selectReportedScreen({ lastLines: '› 1. Yes, continue' }).lastLines;
+  pane.status = deriveStatus({ now: 100000, runningIdleTimeoutMs: 1500, runningInputGuardMs: 200 });
+  f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1);
+  assert.match(f.control.deliveries[0].text, /状態: 待機中/);
+  assert.deepEqual(f.watch.panes('one'), manual ? [] : ['6']);
+});

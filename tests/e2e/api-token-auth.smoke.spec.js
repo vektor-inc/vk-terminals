@@ -182,11 +182,14 @@ test.describe.serial('HTTP API のアクセストークン認証（issue #313）
   // 「401 を返しつつ内部では書き込んでしまう」実装崩れは HTTP ステータスだけでは
   // 検出できない。実画面のペイン内容に送信文字列が現れないことまで見る。
   test('10. トークン無しの POST /api/send は 401 を返し、ターミナルへ書き込まれない', async () => {
+    // 再読込で PTY の番号が進むため、確認するペインの現在の端末へ送る。
+    await win.waitForFunction(() => !!terminals['pane-1']?.termId);
+    const termId = await win.evaluate(() => terminals['pane-1'].termId);
     const marker = `UNAUTHORIZED_SEND_MARKER_${Date.now()}`;
     const res = await fetch(`http://127.0.0.1:${apiPort}/api/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ termId: '1', input: marker }),
+      body: JSON.stringify({ termId, input: marker }),
     });
     expect(res.status).toBe(401);
     const json = await res.json();
@@ -195,7 +198,7 @@ test.describe.serial('HTTP API のアクセストークン認証（issue #313）
     // 401 直後に一定時間待ち、PTY への書き込みがあれば表示に現れるはずのマーカーが
     // 実際に現れないことを確認する（「返り値は 401 だが内部では書き込んでいた」を防ぐ）。
     await win.waitForTimeout(500);
-    const paneText = await win.locator('.pane .xterm-rows').first().innerText();
+    const paneText = await win.locator('.pane[data-id="pane-1"] .xterm-rows').innerText();
     expect(paneText).not.toContain(marker);
   });
 

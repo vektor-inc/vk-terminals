@@ -215,6 +215,29 @@
       hint.classList.toggle('resident-room-warning', !!input.value && !hasMention);
       setText(hint, input.value && !hasMention ? 'この発言には @名前 がないため、誰にも届きません。' : '届けたい相手に @名前 を付けてください。付けない発言は記録されるだけで、誰にも届きません。');
     }
+    const workStates = new Map();
+    function renderWorkPane(entry, work) {
+      entry.notes.className = 'resident-room-work-pane';
+      const label = { busy: '処理中', idle: '待機中', waiting: '入力待ち', closed: '閉じました', failed: '起動に失敗しました' }[work.state] || '処理中';
+      if (!entry.workSummary) {
+        // 固定ラベルを分断せず、長い目的だけを枠内で折り返す。
+        entry.workSummary = el('p', 'resident-room-work-summary');
+        entry.workStatus = el('span', 'resident-room-work-nowrap');
+        entry.workSummary.append(el('span', 'resident-room-work-nowrap', `ペイン ${work.pane}`), el('span', '', `「${work.purpose}」・`), entry.workStatus);
+        entry.notes.append(entry.workSummary);
+      }
+      setText(entry.workStatus, label);
+      if (work.state === 'closed' && entry.workButton) {
+        if (document.activeElement === entry.workButton) { entry.article.setAttribute('tabindex', '-1'); entry.article.focus(); }
+        entry.workButton.remove(); entry.workButton = null;
+      } else if (work.state !== 'closed' && !entry.workButton) {
+        entry.workButton = button(`ペイン ${work.pane} を表示`, async () => {
+          const result = await invoke('resident-room:show-work-pane', work.key);
+          if (!result.ok) { work.state = 'closed'; workStates.set(work.key, 'closed'); renderWorkPane(entry, work); }
+        });
+        entry.notes.append(entry.workButton);
+      }
+    }
     function renderMessages(thread, opening) {
       const near = followBottom;
       const alignUnread = opening || (reopenPending && followBottom);
@@ -241,15 +264,22 @@
           if (M.recordOnly(message) && !record) messages.append(el('div', 'resident-room-divider', 'ここから先は記録だけで、誰にも届きません'));
           const article = el('article', `resident-room-message${message.author.kind === 'human' ? ' is-human' : ''}`); article.dataset.seq = message.seq;
           const meta = el('header'); const at = el('time', '', time(message.at)); at.dateTime = new Date(message.at).toISOString(); at.title = new Date(message.at).toLocaleString('ja-JP');
-          meta.append(el('strong', '', message.author.kind === 'human' ? '利用者' : message.author.name), el('span', '', message.author.kind === 'human' ? '人' : '常駐'), at);
-          const body = el('p', 'resident-room-message-text');
-          for (const part of M.splitMentions(message.text, message.mentions)) body.append(el('span', part.mention ? 'resident-room-mention' : '', part.text));
+          if (message.workPane) meta.append(el('span', '', message.text.split('\n')[0]), at);
+          else meta.append(el('strong', '', message.author.kind === 'human' ? '利用者' : message.author.name), el('span', '', message.author.kind === 'human' ? '人' : message.author.kind === 'system' ? 'アプリの記録' : '常駐'), at);
+          const body = el('p', 'resident-room-message-text'); body.hidden = !!message.workPane;
+          for (const part of M.splitMentions(message.workPane ? '' : message.text, message.mentions)) body.append(el('span', part.mention ? 'resident-room-mention' : '', part.text));
           const notes = el('div', 'resident-room-warning'); article.append(meta, body, notes); messages.append(article);
           entry = { article, notes, noteKey: '' }; messageNodes.set(message.seq, entry);
         }
         if (message.seq === unreadBoundary && !unreadDivider) {
           unreadDivider = el('div', 'resident-room-divider', 'ここから新着');
           messages.insertBefore(unreadDivider, entry.article);
+        }
+        if (message.workPane) {
+          if (workStates.has(message.workPane.key)) message.workPane.state = workStates.get(message.workPane.key);
+          renderWorkPane(entry, message.workPane);
+          previousDay = day;
+          continue;
         }
         const notes = M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
         if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', '', n))); entry.noteKey = key; }
@@ -261,7 +291,7 @@
       jump.hidden = position === 'bottom' || !count;
       setText(jump, `${firstUnreadBeforePost.has(thread.id) ? '送った返事と' : ''}新しい発言 ${count} 件 ↓`);
       if (!opening && thread.messages.length > oldCount) {
-        const fresh = thread.messages.slice(oldCount).filter(m => m.author.kind !== 'human');
+        const fresh = thread.messages.slice(oldCount).filter(m => m.author.kind === 'resident');
         if (fresh.length) announce(fresh.length === 1 ? `${fresh[0].author.name}の発言: ${fresh[0].text.slice(0, 60)}` : `新しい発言が ${fresh.length} 件あります`);
       }
       return position;
@@ -279,6 +309,7 @@
     }
     // 選択・開閉の世代が変わった応答は画面に反映しない。
     async function refresh() {
+      workStates.clear();
       const token = generation;
       const next = await invoke('resident-room:list');
       if (token !== generation) { requestRefresh(); return; }
@@ -436,6 +467,16 @@
       }
     });
     ipc.on('resident-room:changed', requestRefresh);
+    // 状態通知では本文を取り直さず、表示中の作業記録だけを更新する。
+    ipc.on('resident-room:work-panes-changed', changes => {
+      for (const change of changes || []) workStates.set(change.key, change.state);
+      for (const message of current?.messages || []) {
+        if (!message.workPane || !workStates.has(message.workPane.key)) continue;
+        message.workPane.state = workStates.get(message.workPane.key);
+        const entry = messageNodes.get(message.seq);
+        if (entry) renderWorkPane(entry, message.workPane);
+      }
+    });
     requestRefresh();
     return {
       element: section, row, refresh: requestRefresh, restorePosition,

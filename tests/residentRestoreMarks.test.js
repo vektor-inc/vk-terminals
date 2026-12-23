@@ -28,7 +28,9 @@ async function restore(t, { saved, live, tickets = [], owned = new Set(), folder
   let handler;
   const ptys = new Map();
   const commands = [];
+  let workPaneRestoreKeys;
   const context = {
+    residentWorkPanes: { finishRestoration: () => { workPaneRestoreKeys = [...ptys.keys()]; } },
     residentAdapter: { owns: id => owned.has(String(id)) },
     residentAgents: { read: () => definitions ? { agents: definitions.map(id => ({ id })), error: '' } : { agents: [], error: '読めません' } },
     provisionalResidentPanes: { has: () => false },
@@ -57,6 +59,7 @@ async function restore(t, { saved, live, tickets = [], owned = new Set(), folder
   vm.runInNewContext(wiring, context);
   vm.runInNewContext(source.slice(start, end), context);
   const result = await handler({ sender: null });
+  assert.deepEqual(workPaneRestoreKeys.sort(), Array.from(result.panes, pane => pane.id).sort(), '全生存ペインの登録後に作業枠を照合する');
   return { result, commands, isProtected: id => context.isProtectedResidentPane(id), dataDir };
 }
 

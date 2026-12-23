@@ -208,9 +208,10 @@ test('lifecycle: 起動直後の終了を待つと exited で true、時間内�
   await store.close();
 });
 
-test('main.js: Codex の起動だけが起動し直しと入力の抑制を使い、terminal:input が抑制を確認する', () => {
+test('main.js: 通常の Codex 起動は再試行し、作業依頼は直後の終了を通知する', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-  assert.match(source, /scheduleLaunchCommand\(\{[\s\S]*?waitForEarlyExit: resolvedEngine === 'codex'[\s\S]*?onLaunchWritten:[\s\S]*?\}\);/);
+  assert.match(source, /scheduleLaunchCommand\(\{[\s\S]*?waitForEarlyExit: work \|\| resolvedEngine === 'codex'[\s\S]*?onLaunchWritten:[\s\S]*?\}\);/);
+  assert.match(source, /onEarlyExit: work \? \(\) => \{ residentPaneWatch\.failWork/);
   assert.match(source, /ipcMain\.on\('terminal:input', \(event, id, data(?:, kind)?\) => \{[\s\S]*?launchInputQuiet\.shouldDrop\(id, data\)[\s\S]*?p\.write\(data\);/);
   // 再起動 API で Codex を起動するときも、書き込み直後から抑制する。
   assert.match(source, /ptyProcess\.write\(`\$\{prepared\.command\}\\r`\);\s*if \(request\.engine === 'codex'\) launchInputQuiet\.begin\(request\.termId\);/);

@@ -47,6 +47,7 @@ function mainFlow() {
   const killed = [];
   let handler;
   const context = {
+    workPaneRequests: new Map(),
     win: { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } },
     nextNewPaneRequestId: 1, pendingNewPaneCallbacks: callbacks, provisionalResidentPanes,
     setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout: () => {}, Promise,
@@ -141,4 +142,24 @@ test('常駐ペインの保護を作成の時点から付ける: アダプター
   assert.equal(settled.length, 2);
   assert.equal(marks.has('10'), false);
   assert.equal(adapter.owns('10'), false);
+});
+
+test('作業依頼の作成は main の登録だけを使い、呼び出しの直前にフォルダ差し替えを拒否する', t => {
+  const f = mainFlow();
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'work-create-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const validation = require('../utils/residentWorkPaneRequest');
+  f.context.workPaneValidation = validation;
+  const permitted = validation.resolveWorkPaneDirectory(directory, { searchPaths: [directory] });
+  const work = { source: { isCurrent: () => true }, request: { engine: 'codex', model: 'gpt-5.4' }, directory: permitted.directory };
+  f.context.workPaneRequests.set('work', work);
+  let created;
+  f.context.createTerminalPane = (...args) => { created = args; return { id: '7' }; };
+  f.create('/different', { workRequestId: 'work', engine: 'claude' });
+  assert.equal(created[0], permitted.directory.path); assert.equal(created[1].engine, 'codex');
+  assert.throws(() => f.create(directory, { workRequestId: 'work' }), /expired/);
+  f.context.workPaneRequests.set('changed', work);
+  fs.renameSync(directory, directory + '-old'); fs.mkdirSync(directory);
+  t.after(() => fs.rmSync(directory + '-old', { recursive: true, force: true }));
+  assert.throws(() => f.create(directory, { workRequestId: 'changed' }), /changed/);
 });

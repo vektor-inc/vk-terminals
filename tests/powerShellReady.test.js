@@ -118,6 +118,7 @@ test('main の監視生成と WeakMap 登録、遅延起動への引き渡し', 
   const source = require('node:fs').readFileSync(require.resolve('../main.js'), 'utf8');
   const vm = require('node:vm');
   const context = {
+    work: null,
     ptyProcess: {}, shell: '/tmp/pwsh', shellStartupReadiness: new WeakMap(),
     observePowerShellReady: (pty, shell) => {
       assert.equal(pty, context.ptyProcess);
@@ -176,6 +177,7 @@ function createInitialCommandWatcher({ shellReady = null, engine = 'claude' } = 
   const warnings = [];
   let nextTimer = 0;
   const context = {
+    work: null,
     shellReady, ptys: new Map(), id: '1', ptyProcess: { write: (data) => writes.push(data) },
     isFirstTerminal: true, loadUserConfig: () => ({ initialCommand: 'hello' }), resolvedEngine: engine,
     promptWatcher: null, promptWatcherTimeoutId: null, spawnTime: 0, taskPolicyLaunch: false,

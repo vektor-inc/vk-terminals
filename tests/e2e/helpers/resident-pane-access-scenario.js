@@ -25,7 +25,7 @@ async function waitFor(read, { timeout = 30000, interval = 250, message = 'condi
  * 常駐の偽 CLI が、起動引数の設定どおりに MCP サーバーを起動し、ペイン一覧・読み取り・送信を呼ぶ。
  * 作業ペインの偽 CLI は、Claude Code と同じ形の入力枠を描き、受け取った文を記録する。
  */
-async function runPaneAccessScenario(engine) {
+async function runPaneAccessScenario(engine, { openWork = false } = {}) {
   let running;
   try {
     const port = await getFreePort();
@@ -43,10 +43,10 @@ async function runPaneAccessScenario(engine) {
     // 起動引数: 入口のツールだけを許可し、資格情報は載せない。
     const argText = resident.args.join(' ');
     if (engine === 'claude') {
-      assert.ok(resident.args.some(arg => arg === '--allowedTools=mcp__vk_terminals_panes__list_panes,mcp__vk_terminals_panes__read_pane,mcp__vk_terminals_panes__send_to_pane,mcp__vk_terminals_panes__watch_pane,mcp__vk_terminals_panes__unwatch_pane,mcp__vk_terminals_panes__post_to_room,mcp__vk_terminals_panes__read_room_thread,mcp__vk_terminals_panes__list_room_threads'));
+      assert.ok(resident.args.some(arg => arg === '--allowedTools=mcp__vk_terminals_panes__open_work_pane,mcp__vk_terminals_panes__list_panes,mcp__vk_terminals_panes__read_pane,mcp__vk_terminals_panes__send_to_pane,mcp__vk_terminals_panes__watch_pane,mcp__vk_terminals_panes__unwatch_pane,mcp__vk_terminals_panes__post_to_room,mcp__vk_terminals_panes__read_room_thread,mcp__vk_terminals_panes__list_room_threads'));
       assert.ok(resident.args.some(arg => arg.startsWith('--mcp-config=')));
     } else {
-      for (const tool of ['list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']) assert.ok(resident.args.includes(`mcp_servers.vk_terminals_panes.tools.${tool}.approval_mode="approve"`));
+      for (const tool of ['open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']) assert.ok(resident.args.includes(`mcp_servers.vk_terminals_panes.tools.${tool}.approval_mode="approve"`));
     }
     assert.ok(!/[0-9a-f]{64}/.test(argText.replace(/resident-agents\/[0-9a-f]{64}/g, '')));
     const directory = path.join(tmpHome, '.vk-terminals', 'resident-agents');
@@ -71,7 +71,7 @@ async function runPaneAccessScenario(engine) {
       await new Promise(resolve => setTimeout(resolve, 1000));
       first = await runSteps([{ tool: 'list_panes', args: {} }]);
     }
-    assert.deepEqual(first[0].tools, ['list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
+    assert.deepEqual(first[0].tools, ['open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
     const list = first[1].body.panes;
     const works = list.filter(item => item.kind === 'work');
     assert.equal(works.length, 1, JSON.stringify(list));
@@ -110,6 +110,33 @@ async function runPaneAccessScenario(engine) {
     const access = JSON.parse(fs.readFileSync(path.join(directory, accessName), 'utf8'));
     const denied = await socketRequest(access.socket, '/api/states', { method: 'GET' }, access.credential);
     assert.equal(denied.status, 404);
+
+    if (openWork) {
+      // @step 文字入力の最中に作業を依頼し、選択と入力先が保たれることを確認する。
+      await win.evaluate(() => {
+        const input = document.createElement('textarea'); input.id = 'work-pane-focus-probe'; document.body.append(input); input.focus(); input.value = '変換中の下書き';
+      });
+      const before = launches().filter(item => item.role === 'work').length;
+      const args = { cwd: tmpHome, engine, model: engine === 'claude' ? 'sonnet' : 'gpt-5.4', purpose: '<b>安全な目的</b>', text: '-依頼\n$(echo injection) /command !command', requestId: 'e2e-open-work' };
+      const opened = await runSteps([{ tool: 'open_work_pane', args }, { tool: 'open_work_pane', args }]);
+      assert.equal(opened[1].body.ok, true, JSON.stringify(opened));
+      assert.equal(opened[2].body.pane, opened[1].body.pane);
+      const child = await waitFor(() => launches().filter(item => item.role === 'work')[before], { message: '依頼した作業 CLI の起動' });
+      assert.equal(child.engine, engine); assert.ok(child.args.includes(args.model));
+      assert.equal(child.args[child.args.indexOf('--') + 1], args.text);
+      assert.ok(!child.args.some(a => a.includes('vk_terminals_panes')));
+      assert.equal(await win.evaluate(() => document.activeElement?.id), 'work-pane-focus-probe');
+      assert.equal(await win.evaluate(() => document.getElementById('work-pane-focus-probe').value), '変換中の下書き');
+      assert.equal(launches().filter(item => item.role === 'work').length, before + 1);
+      // @check アプリ記録の表示操作だけで対象ペインへ移動する。HTML は文字として表示する。
+      const room = await win.evaluate(thread => window.VKIpc.invoke('resident-room:read', thread), opened[1].body.thread);
+      const record = room.thread.messages.find(m => m.workPane);
+      assert.equal(record.author.kind, 'system'); assert.equal(record.counted, false);
+      const shown = await win.evaluate(key => window.VKIpc.invoke('resident-room:show-work-pane', key), record.workPane.key);
+      assert.equal(shown.ok, true);
+      await waitFor(() => win.evaluate(() => document.activeElement?.closest('.pane')?.textContent.includes('安全な目的')), { message: '表示操作によるペインへのフォーカス' });
+      assert.equal(await win.locator('.pane-task-title b').count(), 0);
+    }
 
     // 停止すると、その常駐の入口の資格情報は使えなくなる（アクセスファイルも消える）。もう 1 つの常駐のものは残る。
     await ipc(win, 'stop', 'resident-one');

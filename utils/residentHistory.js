@@ -177,26 +177,40 @@ async function isolatedRepository(cwd, authorize, signal) {
   };
   let root = await check(cwd); let gitdir;
   for (;;) {
+    const dot = path.join(root, '.git');
+    let stat;
+    // 親へ進むのは .git 自体が無いときだけ。壊れた参照先を親の履歴に置き換えない。
+    try { stat = await fsp.lstat(dot); } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      const parent = path.dirname(root);
+      if (parent === root) throw failure('git-read-failed');
+      root = parent;
+      continue;
+    }
     try {
-      const dot = path.join(root, '.git');
-      const s = await fsp.lstat(dot);
-      if (s.isDirectory() || s.isSymbolicLink()) gitdir = await check(dot);
+      if (stat.isDirectory() || stat.isSymbolicLink()) gitdir = await check(dot);
       else {
         await check(dot);
-        if (!s.isFile() || s.size > 8192) throw failure('git-read-failed');
+        if (!stat.isFile() || stat.size > 8192) throw failure('git-read-failed');
         const match = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(await fsp.readFile(dot, 'utf8'));
         if (!match) throw failure('git-read-failed');
         gitdir = await check(path.resolve(root, match[1]));
       }
-      break;
-    } catch (e) { if (e.code !== 'ENOENT') throw e; }
-    const parent = path.dirname(root);
-    if (parent === root) throw failure('git-read-failed');
-    root = parent;
+    } catch (e) { if (e.code === 'ENOENT') throw failure('git-read-failed'); throw e; }
+    break;
   }
   await check(root);
   let common = gitdir;
-  try { const file = await check(path.join(gitdir, 'commondir')); const stat = await fsp.stat(file); if (!stat.isFile() || stat.size > 8192) throw failure('git-read-failed'); common = await check(path.resolve(gitdir, (await fsp.readFile(file, 'utf8')).trim())); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  const commonFile = path.join(gitdir, 'commondir');
+  let commonStat;
+  try { commonStat = await fsp.lstat(commonFile); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  // commondir が存在するなら、参照先の欠落を通常リポジトリ扱いで無視しない。
+  if (commonStat) {
+    const file = await check(commonFile);
+    const stat = await fsp.stat(file);
+    if (!stat.isFile() || stat.size > 8192) throw failure('git-read-failed');
+    common = await check(path.resolve(gitdir, (await fsp.readFile(file, 'utf8')).trim()));
+  }
   // objects 内のリンクと alternates の連鎖もすべて検査する。循環と巨大な走査は上限で止める。
   const visited = new Set();
   const alternates = new Map();
@@ -422,7 +436,9 @@ function createResidentHistory({ registration = () => ({}), executable, timeoutM
       trimPages();
       return response;
     } catch (e) {
-      const reason = !isCurrent() ? 'source-expired' : controller.signal.reason === 'timeout' ? 'timeout' : e.reason || 'read-failed';
+      // 管理情報の欠落は、別の履歴で補わず Git の読み取り失敗として返す。
+      const readReason = e.reason || (operation !== 'github' && e.code === 'ENOENT' ? 'git-read-failed' : 'read-failed');
+      const reason = !isCurrent() ? 'source-expired' : controller.signal.reason === 'timeout' ? 'timeout' : readReason;
       response = { ok: false, reason, message: e.guidance || guidance(reason, operation, v.action) };
       return response;
     } finally {

@@ -100,7 +100,7 @@ test('上限超過・循環リンク・FIFO・不正 UTF-8 の場所を未読と
 
 test('起動引数は既存検証を通し、モデル省略 resume を曖昧にしない', () => {
   const claude = { engine: 'claude', model: '', instructionsFile: '/private/resident.md', supportsSnapshot: true, sessionId: UUID };
-  assert.deepEqual(buildResidentArguments(claude), ['--system-prompt-snapshot', 'off', '--append-system-prompt-file', '/private/resident.md', '--session-id', UUID]);
+  assert.deepEqual(buildResidentArguments(claude), ['--tools=Read,Glob,Grep,WebFetch,WebSearch,AskUserQuestion,ToolSearch', '--system-prompt-snapshot', 'off', '--append-system-prompt-file', '/private/resident.md', '--session-id', UUID, '--settings', '{"disableAllHooks":true}']);
   assert.throws(() => buildResidentArguments({ ...claude, supportsSnapshot: false }));
   assert.throws(() => buildResidentArguments({ ...claude, conversationId: UUID }));
   const resumed = buildResidentArguments({ ...claude, conversationId: UUID, defaultModel: 'default' });
@@ -216,4 +216,53 @@ test('運用記録: 停止を受け付けた回数（stopCount）は保存と読
     files.save({ ...record, stopCount: undefined });
     assert.equal(files.read('one').stopCount, undefined);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+// 全経路の入力を渡し、MCP と最初の発言が制限を落とさないことを確かめる。
+for (const engine of ['claude', 'codex']) {
+  for (const route of ['new', 'resume', 'definition', 'summary', 'handoff']) {
+    test(`${engine}: ${route} の起動制限と専用ツール`, () => {
+      const resumed = ['resume', 'definition', 'summary'].includes(route);
+      const args = buildResidentArguments({ engine, model: '', instructionsFile: '/tmp/role.md',
+        supportsSnapshot: true, sessionId: UUID, conversationId: resumed ? UUID : null,
+        defaultModel: engine === 'claude' ? 'default' : 'gpt-5.4', definitionChanged: route === 'definition',
+        handoffFile: route === 'handoff' ? '/tmp/summary.handoff' : null,
+        paneAccess: { command: '/usr/bin/node', script: '/tmp/mcp.js', accessFile: '/tmp/launch.access' } });
+      if (engine === 'claude') {
+        const tools = args.find(arg => arg.startsWith('--tools='));
+        assert.deepEqual(tools.slice(8).split(','), ['Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'AskUserQuestion', 'ToolSearch']);
+        assert.ok(args.some(arg => arg.startsWith('--mcp-config=')));
+        assert.ok(args.some(arg => arg.includes('mcp__vk_terminals_panes__open_work_pane')));
+        assert.ok(!args.includes('--strict-mcp-config'));
+      } else {
+        assert.equal(args[args.indexOf('--sandbox') + 1], 'read-only');
+        assert.equal(args[args.indexOf('--ask-for-approval') + 1], 'never');
+        assert.ok(args.includes('agents.enabled=false'));
+        for (const feature of ['multi_agent', 'multi_agent_v2', 'hooks']) assert.ok(args.some((arg, i) => arg === '--disable' && args[i + 1] === feature));
+        assert.ok(args.some(arg => arg.startsWith('mcp_servers.vk_terminals_panes.command=')));
+        if (resumed) assert.deepEqual(args.slice(0, 2), ['resume', UUID]);
+      }
+      if (route === 'handoff') assert.match(args.at(-1), /summary.handoff/);
+    });
+  }
+}
+
+test('Claude Code はフックを無効化し、アプリの statusline を残す', t => {
+  const directory = fixture(t);
+  const settings = path.join(directory, 'settings.json');
+  fs.writeFileSync(settings, JSON.stringify({ disableAllHooks: false, statusLine: { type: 'command', command: 'app-statusline' }, hooks: { SessionStart: [] } }), { mode: 0o600 });
+  const args = buildResidentArguments({ engine: 'claude', model: '', instructionsFile: '/role.md', sessionId: UUID, supportsSnapshot: true, backgroundWorkSettingsPath: settings });
+  const resolved = JSON.parse(args[args.indexOf('--settings') + 1]);
+  assert.equal(resolved.disableAllHooks, true);
+  assert.equal(resolved.statusLine.command, 'app-statusline');
+  assert.throws(() => buildResidentArguments({ engine: 'claude', model: '', instructionsFile: '/role.md', sessionId: UUID, supportsSnapshot: true, backgroundWorkSettingsPath: path.join(directory, 'missing') }));
+});
+
+test('常駐の作業委譲・開始報告・結論の宛先に矛盾がない', () => {
+  const text = buildResidentInstructions({ id: 'one', name: '窓口', role: '', persona: '', knowledge: [] }, [], {}, { paneAccess: true });
+  assert.match(text, /自分のペインでは編集・コマンド実行・サブエージェントの起動をせず/);
+  assert.match(text, /「作業を始めました」と post_to_room/);
+  assert.match(text, /結論が出たら[\s\S]*post_to_room で依頼元の相談ルームのスレッドへ投稿/);
+  assert.match(text, /人への確認はペインで尋ねて入力待ち/);
+  assert.ok(!text.includes('相談ルームへの投稿で報告を済ませたことにしない'));
 });

@@ -16,6 +16,10 @@ if (args[0] === 'app-server') {
   require('readline').createInterface({input:process.stdin}).on('line', line => { const v=JSON.parse(line); if(v.id) console.log(JSON.stringify({id:v.id,result:v.id===2?{model:'gpt-5.4'}:{}})); });
 } else {
 const resident = args.includes('--append-system-prompt-file') || args.some(a=>a.startsWith('developer_instructions='));
+// 実ペインへ渡された引数に制限がなければ、偽 CLI も起動を拒否する。
+if (resident && engine === 'claude' && !args.some(a=>a.startsWith('--tools=Read,Glob,Grep,WebFetch,WebSearch,AskUserQuestion,ToolSearch'))) process.exit(87);
+if (resident && engine === 'codex' && (!args.includes('read-only') || !args.includes('never') || !args.includes('agents.enabled=false') || !args.includes('multi_agent') || !args.includes('multi_agent_v2'))) process.exit(87);
+
 if (!resident) { setInterval(()=>{},1000); } else {
 let id = args.includes('--resume') ? args[args.indexOf('--resume')+1] : args[0]==='resume' ? args[1] : args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : crypto.randomUUID();
 let fd;
@@ -57,6 +61,9 @@ for (const engine of ['claude', 'codex']) {
       // A15: 稼働中の再開を連打しても会話とプロセスを維持する。
       await Promise.all([ipc(win, 'resume', 'resident-one'), ipc(win, 'resume', 'resident-one')]);
       expect(launches(tmpHome)).toHaveLength(1);
+      const launchArgs = launches(tmpHome)[0].args;
+      if (engine === 'claude') expect(launchArgs).toContain('--tools=Read,Glob,Grep,WebFetch,WebSearch,AskUserQuestion,ToolSearch');
+      else expect(launchArgs).toEqual(expect.arrayContaining(['--sandbox', 'read-only', '--ask-for-approval', 'never', 'agents.enabled=false', 'multi_agent', 'multi_agent_v2']));
       const first = (await states(win))[0];
       expect(first.status).toBe('running');
       const instructionName = fs.readdirSync(path.join(tmpHome, '.vk-terminals/resident-agents')).find(name => name.endsWith('.md'));

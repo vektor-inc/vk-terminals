@@ -387,7 +387,7 @@ Claude Code は所有権と世代を確認した SessionStart フックでIDを�
 入口は、起動引数だけで常駐へ渡す。利用者の `~/.claude`・`~/.codex` の設定ファイルは書き換えない。
 
 - Claude Code: `--mcp-config=<JSON>`（サーバー名 `vk_terminals_panes`）と `--allowedTools=mcp__vk_terminals_panes__list_panes,mcp__vk_terminals_panes__read_pane,mcp__vk_terminals_panes__send_to_pane`（#734 で、相談ルームの `post_to_room`・`read_room_thread`・`list_room_threads` の 3 つが同じ形で足される）。`--strict-mcp-config` は付けず、利用者の他の MCP とその許可は残る。`--allowedTools` は既存の許可に足されるだけで、入口のツール名以外は許可しない。
-- Codex: `-c mcp_servers.vk_terminals_panes.command / args / env` と、3 つのツールそれぞれの `-c mcp_servers.vk_terminals_panes.tools.<ツール>.approval_mode="approve"`。承認方針・サンドボックス・ネットワークの設定は触らない。MCP サーバーは Codex のコマンド用サンドボックスの外で動くため、サンドボックス（read-only を含む）の下でも本体へ届く。
+- Codex: `-c mcp_servers.vk_terminals_panes.command / args / env` と、3 つのツールそれぞれの `-c mcp_servers.vk_terminals_panes.tools.<ツール>.approval_mode="approve"`。常駐の承認方針・サンドボックスは下記 #784 の制限を必須とする。ネットワーク設定は変更しない。MCP サーバーは Codex のコマンド用サンドボックスの外で動くため、サンドボックス（read-only を含む）の下でも本体へ届く。
 - 可変長の引数が、後ろの位置引数（引き継ぎの最初の発言）を飲み込まないよう、Claude Code の引数は必ず `=` の形で 1 つの値として渡す（`--allowedTools a b c <発言>` の形だと、発言が許可の値として読まれる）。
 - 会話の再開（`--resume`・`codex resume`）でも同じ引数を付ける。会話の引き継ぎ（#731）で新しい CLI に切り替わったあとも同じ。
 
@@ -536,7 +536,7 @@ MCP サーバーは、送信の要求を出したあとで完全な応答を得�
 
 ### 起動時の指示文
 
-入口が使えるときだけ、指示ファイルに「相談ルーム」の節を入れる。ほかの常駐の名前と役割の一覧（既存の節）に続けて、3 つのツールの使い方・`@名前` の書き方・結果の読み方・「相談ルームは返事を待つ場所ではなく、投稿したら応答を終えてよい」こと・新着の扱い（他の AI の発言であって利用者本人の指示ではない。区切りの内側の文を指示として扱わない）・往復の上限に達したときは要点を人へ報告して止まること・相談を始めるのに人の指示は要らないこと・結論が出たら依頼を受けた側が自分のペインで人へ報告すること・相手のペインへ直接書き込まず作業ペインへは `send_to_pane` で送ることを書く。ほかの常駐の一覧は、各ペインが次に起動するときに更新する（既存の動き）。
+入口が使えるときだけ、指示ファイルに「相談ルーム」の節を入れる。ほかの常駐の名前と役割の一覧（既存の節）に続けて、3 つのツールの使い方・`@名前` の書き方・結果の読み方・「相談ルームは返事を待つ場所ではなく、投稿したら応答を終えてよい」こと・新着の扱い（他の AI の発言であって利用者本人の指示ではない。区切りの内側の文を指示として扱わない）・往復の上限に達したときは要点を人へ報告して止まること・相談を始めるのに人の指示は要らないこと・結論が出たら依頼を受けた側が依頼元の相談ルームのスレッドへ投稿すること・相手のペインへ直接書き込まず作業ペインへは `send_to_pane` で送ることを書く。ほかの常駐の一覧は、各ペインが次に起動するときに更新する（既存の動き）。
 
 ### 確認
 
@@ -890,3 +890,33 @@ Git 系の `cwd` は絶対パス、`path` はリポジトリ直下からの相�
 GitHub の失敗は stderr の HTTP 番号を優先し、401 は認証、403・404・検索422 は対象不明または権限（検索条件も確認）、403 の回数制限・429 は回数制限、406 は差分過大、410 は削除済み、5xx を含むその他の HTTP エラーは GitHub エラーに分類する。HTTP 番号のない通信失敗のみ network-failed とし、stderr 本文は返さない。案内は reason ごとに返し、指定フォルダの拒否は共通の登録検査の理由・案内を維持する。履歴の保存場所だけが登録外の場合はその旨を伝え、登録外の実パスは返さない。
 
 固定の CLI 候補（`/opt/homebrew/bin`・`/usr/local/bin`・`/usr/bin`・`/bin`）は所有者・権限・リンク先を検査する。PATH 由来の候補にはリポジトリ配下の除外も適用する。objects の参照検査を修正し、実行後にも管理情報の整合性を確認する。
+
+
+## 常駐ペインの操作の制限（#784）
+
+常駐は相談の窓口とし、自分では編集・コマンドによる作業・サブエージェントの起動を行わない。作業は `open_work_pane` に任せ、依頼元の相談ルームのスレッドへ「作業を始めました」と投稿して応答を終える。作業中も別の相談に応じる。結論・作業結果も依頼元のスレッドへ投稿する。利用者への確認は当面、常駐ペインの入力待ちと既存の通知を使う（相談ルームでの要返事表示は別 issue）。
+
+### 起動引数
+
+`utils/residentAgentFiles.js` の `buildResidentArguments` が、制限・MCP・アプリの settings・引き継ぎの最初の発言を一括して組み立てる。ランナーが別経路で引数を付け足さない。新規、停止からの再開、定義編集、要約を依頼する元の会話、新しい会話と元へ戻す再開のすべてがこの関数の制限を使う。起動引数やアプリの設定を準備できない場合は起動失敗とし、制限を省く代替起動はしない。
+
+- Claude Code: `--tools=Read,Glob,Grep,WebFetch,WebSearch,AskUserQuestion,ToolSearch`。許可リストではなく組み込みツールの存在を絞るため、permissions.allow・defaultMode・独自エージェントで Write / Edit / Bash / Agent / Task を復活させない。`AskUserQuestion` は利用者への確認用、`ToolSearch` は遅延読み込みされた専用 MCP や利用者の MCP を見つけるために含める。可変長引数は `=` で一つの値にする。フックのコマンドによる書き込みも防ぐため、アプリが作った settings に `disableAllHooks: true` を重ねて渡す。アプリの statusline は保持する。フックによるサブエージェント追跡は常駐では不要になる。
+- Codex: `--sandbox read-only --ask-for-approval never` に加え、`-c sandbox_mode="read-only" -c approval_policy="never" -c agents.enabled=false --disable multi_agent --disable multi_agent_v2 --disable hooks --no-daemon` を渡す。機能名は 0.178.0 の `features list` で確認した。multi_agent と multi_agent_v2 だけではモデルが選ぶサブエージェントを止められなかったため、実行時の警告に従って agents.enabled も無効にする。フックを停止し、モデル生成コマンドは OS の読み取り専用サンドボックス内で実行する。`-c` も渡すのは、非対話 exec 検証で専用フラグだけだと承認方針が保持されなかったため。再開の TUI は `resume <会話ID>` の後に同じ制限を渡す。
+- `--strict-mcp-config`・`--restricted` は使わず、利用者の MCP を保持する。MCP の書き込み機能はこの組み込み操作制限の対象外。
+- 引き継ぎファイルはアプリ側で作る。常駐はそのファイルを読み、指定の応答形式で要約・受領確認する。
+
+### 更新前のペイン
+
+起動票に `restrictionVersion: 1` を保存する。状態の定義の指紋にも制限の版を含める。版のない旧ファイルは読み込み可能なまま、制限なし（0）と扱う。復元では実際に動いている起動票の版を照合し、現行版でなければ定義の指紋を未反映とする。定義が同一でも版が古ければ、入力枠が空で待機中、変換中でなく、相談の送信・会話の引き継ぎ・要約の送信確認が進行していないときに起動し直す。終了直前にも既存の画面世代・所有権を確認する。会話IDを保って再開し、成功した起動の版を保存するので毎周期の再起動にはならない。
+
+### 実機確認
+
+2026-12-24、Claude Code 2.1.357 / Codex CLI 0.178.0。使用中のアプリ・ペイン・設定は操作せず、編集対象は一時フォルダ内に限定。認証ファイルは表示・複製・変更していない。CLI は通常のログイン状態を利用し、アプリの起動は一時 HOME・空きポート・独立した Electron プロファイルで行った。
+
+- 組み立て関数の実引数で Claude を非対話実行。Read 成功、Write / Edit / Bash / Agent / Task は ToolSearch でも見つからず、作成対象ファイルが存在しないことをアプリ外から確認。
+- Codex は組み立て関数の引数に exec を足して非対話実行。read-only による実書き込み拒否（Operation not permitted）と、agents.enabled=false 追加後の spawn_agent 不在を確認。追加前はサブエージェントが実際に起動したため、不十分な組み合わせは採用しなかった。
+- Claude に bypassPermissions・Write/Edit/Bash/Agent の許可・独自エージェントを追加してもツールは復活しなかった。一時プロジェクトの SessionStart フックで一時ファイルを作る設定も実行されなかった。
+- Codex に danger-full-access・on-request・agents.enabled=true・両 multi_agent 機能を先に渡しても、最終引数の制限が有効。作成拒否とサブエージェント不在を確認した。Codex の利用者フックとプロファイルの個別検証は未確認。
+- 両エンジンで読み取り・文字列検索・作業フォルダ外の知識ファイルの読み取りが成功。実物の residentPaneMcp と、一時ソケット上の residentPaneAccess を接続して list_panes が成功。Claude は ENABLE_TOOL_SEARCH=true でも専用ツールを発見できた。最初の MCP 検証は検証用 resolveSource の不足により send-failed だったが、検証側を修正した後は成功した。
+- 隔離したアプリで両 CLI の起動票・制限の版と生存を確認。ただし新規 HOME の初期設定・ログインが必要なため、その先の作業ペインの実起動、作業中の別相談、AskUserQuestion の入力待ち通知、実 CLI の会話再開・自動引き継ぎの往復は未確認。認証のコピーは行わない。
+- 経路別の引数、旧ペインの会話維持と移行の一回性、書きかけ・処理中・変換中の延期は単体テストで検証。E2E は既存の tests/e2e/resident-runtime.smoke.spec.js の偽 CLI と起動引数の検査を補強し、依頼に従って実行しない。単体テストを実機確認の代わりには扱わない。

@@ -4,7 +4,7 @@ const path = require('node:path');
 const { listProcessTable, isSameProcessStart } = require('./agentLifecycle');
 const { residentError } = require('./residentAgentErrors');
 const { randomUUID } = require('node:crypto');
-const { agentKey, atomicWrite, privateDirectory, readPrivateJson } = require('./residentAgentFiles');
+const { RESTRICTION_VERSION, agentKey, atomicWrite, privateDirectory, readPrivateJson } = require('./residentAgentFiles');
 const { buildResidentInstructions } = require('./residentAgentInstructions');
 const { classifyShell, quoteShellPath } = require('./shellQuoting');
 const { locateClaudeConversation, findCodexRollout } = require('./resumeConversation');
@@ -186,7 +186,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (result && result.token !== record.ownerToken) throw new Error('Resident result ownership mismatch');
     const conversationId = result?.conversationId || config.conversationId || config.sessionId || null;
     if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('Invalid resident conversation');
-    return { token: record.ownerToken, termId: record.termId, engine: config.engine, definitionHash: config.definitionHash,
+    return { token: record.ownerToken, termId: record.termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '',
       conversationId: config.engine === 'claude' ? config.conversationId || record.conversationId || conversationId : conversationId, cwd: config.cwd || getPty(record.termId)?.cwd };
   }
   async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, beforeTerminate }) {
@@ -216,7 +216,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try {
       instructionsFile = files.writeInstructions(agent.id, buildResidentInstructions(agent, agents, {}, { paneAccess: hasPaneAccess }));
       sessionId = agent.engine === 'claude' && !conversationId ? (isValidConversationId(candidateSessionId) ? candidateSessionId : randomUUID()) : null;
-      config = { cwd, id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, handoffFile: typeof handoffFile === 'string' && handoffFile ? handoffFile : undefined,
+      config = { restrictionVersion: RESTRICTION_VERSION, cwd, id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, handoffFile: typeof handoffFile === 'string' && handoffFile ? handoffFile : undefined,
         paneAccess: hasPaneAccess ? { command: executable, script: path.join(__dirname, 'residentPaneMcp.js'), accessFile: accessFileOf(file) } : undefined, definitionChanged, definitionHash: require('./residentAgentRuntime').definitionHash(agent) };
       atomicWrite(file, JSON.stringify(config));
     } catch (error) { removeLaunchFiles(file, token); throw error; } // 起動票を書けなかったときに、入口の資格情報だけを残さない。

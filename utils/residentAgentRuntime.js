@@ -1,5 +1,6 @@
 'use strict';
 const { createHash, randomUUID } = require('node:crypto');
+const { RESTRICTION_VERSION } = require('./residentAgentFiles');
 const { normalize } = require('./residentAgents');
 const { isValidConversationId } = require('../renderer/claudeModel');
 const { residentMessage } = require('./residentAgentErrors');
@@ -9,7 +10,7 @@ const { createHandoffSteps, HANDOFF_KEYS, DELIVERY_REASONS } = require('./reside
 // 起動直後の一時的な成功だけでは失敗回数を戻さず、1 分の継続稼働を復旧の目安にする。
 const STABLE_RUNNING_MS = 60_000;
 const MAX_FAILURES = 3;
-const definitionHash = agent => createHash('sha256').update(JSON.stringify(agent)).digest('hex');
+const definitionHash = agent => createHash('sha256').update(JSON.stringify({ restrictionVersion: RESTRICTION_VERSION, agent })).digest('hex');
 
 /**
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
@@ -212,6 +213,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       }
       // 起動したペインは、改訂が変わっていても使う（成功と同じ記録）。
       launched = true;
+      entry.restrictionChanged = false;
       entry.record.termId = result.termId;
       // 引き継ぎの新しい会話の ID は候補として handoff に持つ。確定するまで、元の会話の ID は書き換えない。
       if (!handoffRun && entry.record.conversationId === previousConversation) entry.record.conversationId = result.conversationId;
@@ -261,6 +263,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
     deliveryEpoch: entry => paneAccessEpoch({ residentId: entry.record.id, ownerToken: entry.token, termId: entry.record.termId }) }) : null;
   function adopt(entry, restored) {
+    entry.restrictionChanged = restored.restrictionChanged === true;
     entry.token = restored.token; entry.record.ownerToken = restored.token;
     entry.restored = true; // アプリの再起動で復元した CLI。画面の状態を取れない周期は、状態の復元をやり直す。
     entry.liveConfirmed = false; // 復元しただけでは未確認。次の生存確認で印を付ける。
@@ -390,10 +393,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
     if (entry.record.termId && entry.record.definitionHash !== definitionHash(entry.desired)) {
       const revision = entry.revision;
-      if (entry.sendLock) return; // 文を届けている最中（相談ルームの配達・送信）は、定義の反映による起動し直しを始めない（次の周期でやり直す）。
+      // 旧 CLI の移行だけを延期し、定義編集後の復旧を妨げない。
+      if (entry.sendLock || (entry.restrictionChanged && (entry.record.handoff || entry.record.handoffRequestPending))) return;
       const snapshot = await screen(entry.record.termId);
       // 既存の入力枠・状態判定を再利用し、書きかけや不明時には触れない。
-      if (!current(entry, revision) || entry.sendLock || targetReason(snapshot, now()) !== null
+      if (!current(entry, revision) || entry.sendLock || (entry.restrictionChanged && snapshot?.composing === true) || targetReason(snapshot, now()) !== null
         || !isScreenCurrent(entry.record.termId, snapshot)) return;
       await start(entry, true, () => !entry.sendLock && isScreenCurrent(entry.record.termId, snapshot));
       return;

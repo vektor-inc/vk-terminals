@@ -70,7 +70,7 @@ function world(t, shared = null) {
     getStartupDir: () => directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => new Map() });
   const runtime = createResidentRuntime({ files, ...adapter, notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
-    screen: async () => { state.screens++; await state.screenGate?.promise; return idle(state.gen); },
+    screen: async () => { state.screens++; await state.screenGate?.promise; return state.snapshot || idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
   adapter.setRuntime(runtime);
   const launchFiles = () => fs.readdirSync(path.join(directory, 'resident-agents')).filter(name => name.endsWith('.launch'));
@@ -510,3 +510,46 @@ test('A89: 停止済みの記録にほかの理由（起動の失敗・復元の
     assert.deepEqual([second.view().status, second.view().termId, second.view().reason, second.view().error], ['stopped', null, '', ''], reason);
   }
 });
+
+test('旧起動票は会話を保ち一度だけ制限付きに移行する', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  // 更新前から残る起動票には制限の版がない。
+  const ticket = path.join(w.directory, 'resident-agents', w.launchFiles()[0]);
+  const config = JSON.parse(fs.readFileSync(ticket, 'utf8'));
+  delete config.restrictionVersion;
+  fs.writeFileSync(ticket, JSON.stringify(config), { mode: 0o600 });
+  const restored = world(t, w);
+  await restored.runtime.reconcile({ agents: [agent()], error: '' });
+  await restored.runtime.tick();
+  assert.equal(restored.state.restarts, 1);
+  assert.equal(restored.view().conversationId, original.conversationId);
+  const next = JSON.parse(fs.readFileSync(path.join(w.directory, 'resident-agents', restored.launchFiles()[0]), 'utf8'));
+  assert.equal(next.restrictionVersion, 1);
+  await restored.runtime.tick();
+  assert.equal(restored.state.restarts, 1);
+});
+
+// 書きかけ・処理中・変換中には、更新前の CLI も終了させない。
+for (const mode of ['draft', 'running', 'composing']) {
+  test(`旧常駐の制限移行は ${mode} が終わるまで待つ`, async t => {
+    const w = world(t);
+    await boot(w);
+    const ticket = path.join(w.directory, 'resident-agents', w.launchFiles()[0]);
+    const config = JSON.parse(fs.readFileSync(ticket, 'utf8'));
+    delete config.restrictionVersion;
+    fs.writeFileSync(ticket, JSON.stringify(config), { mode: 0o600 });
+    const restored = world(t, w);
+    const snapshot = idle(1);
+    if (mode === 'draft') { snapshot.lines[1].text = '❯ draft'; snapshot.cursorX = 7; }
+    if (mode === 'running') snapshot.status = 'running';
+    if (mode === 'composing') snapshot.composing = true;
+    restored.state.snapshot = snapshot;
+    await restored.runtime.reconcile({ agents: [agent()], error: '' });
+    await restored.runtime.tick();
+    assert.equal(restored.state.restarts, 0);
+    restored.state.snapshot = null;
+    await restored.runtime.tick();
+    assert.equal(restored.state.restarts, 1);
+  });
+}

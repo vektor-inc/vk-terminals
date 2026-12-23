@@ -905,7 +905,8 @@ test('アプリの作業記録は発言者と区別し、実体キーで表示�
   const call = f.pending.shift();
   assert.equal(call.name, 'resident-room:show-work-pane'); assert.equal(call.value, 'unique-key');
   call.resolve({ ok: false }); await click;
-  assert.ok(f.nodes.some(n => n.textContent === 'ペイン 7「確認」・閉じました'));
+  const summary = f.nodes.find(n => n.className === 'resident-room-work-summary');
+  assert.equal(summary.children.map(n => n.textContent).join(''), 'ペイン 7「確認」・閉じました');
   f.view.setVisible(false);
 });
 
@@ -916,11 +917,13 @@ test('作業ペインの状態通知は開いた記録を直接更新し、閉�
   await answer(f, 'resident-room:read', { ok: true, thread: body });
   const article = f.nodes.find(n => n.dataset.seq === 1);
   const notes = article.children.at(-1);
-  assert.equal(notes.children[0].textContent, 'ペイン 7「<目的>」・処理中');
+  // 簡易 DOM は子要素の textContent を集約しないため、表示用の3要素を連結する。
+  const summaryText = () => notes.children[0].children.map(n => n.textContent).join('');
+  assert.equal(summaryText(), 'ペイン 7「<目的>」・処理中');
   const show = notes.children[1]; show.focus();
   for (const [state, label] of [['idle', '待機中'], ['waiting', '入力待ち'], ['failed', '起動に失敗しました'], ['closed', '閉じました']]) {
     f.handlers['resident-room:work-panes-changed']([{  key: 'work', state }]);
-    assert.equal(notes.children[0].textContent, `ペイン 7「<目的>」・${label}`);
+    assert.equal(summaryText(), `ペイン 7「<目的>」・${label}`);
     assert.equal(notes.children.filter(n => n.tag === 'button').length, state === 'closed' ? 0 : 1);
     assert.equal(f.pending.length, 0);
     assert.equal(f.doc.activeElement, state === 'closed' ? article : show);

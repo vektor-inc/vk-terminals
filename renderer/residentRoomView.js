@@ -220,9 +220,13 @@
       entry.notes.className = 'resident-room-work-pane';
       const label = { busy: '処理中', idle: '待機中', waiting: '入力待ち', closed: '閉じました', failed: '起動に失敗しました' }[work.state] || '処理中';
       if (!entry.workSummary) {
-        entry.workSummary = el('p'); entry.notes.append(entry.workSummary);
+        // 固定ラベルを分断せず、長い目的だけを枠内で折り返す。
+        entry.workSummary = el('p', 'resident-room-work-summary');
+        entry.workStatus = el('span', 'resident-room-work-nowrap');
+        entry.workSummary.append(el('span', 'resident-room-work-nowrap', `ペイン ${work.pane}`), el('span', '', `「${work.purpose}」・`), entry.workStatus);
+        entry.notes.append(entry.workSummary);
       }
-      setText(entry.workSummary, `ペイン ${work.pane}「${work.purpose}」・${label}`);
+      setText(entry.workStatus, label);
       if (work.state === 'closed' && entry.workButton) {
         if (document.activeElement === entry.workButton) { entry.article.setAttribute('tabindex', '-1'); entry.article.focus(); }
         entry.workButton.remove(); entry.workButton = null;

@@ -102,4 +102,7 @@
 /* 作業ペインの記録
    ========================================================================== */
 .resident-room-work-pane { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 8px; overflow-wrap: anywhere; }
+/* ペイン番号と状態は語句単位で折り返す。 */
+.resident-room-work-summary { line-break: strict; word-break: auto-phrase; }
+.resident-room-work-nowrap { white-space: nowrap; }
 .resident-room-message:focus-visible { outline: var(--vktm--outline--focus-ring); outline-offset: 2px; }

@@ -59,12 +59,12 @@ function resolveWorkPaneDirectory(cwd, { searchPaths = [], newPaneStartupDir } =
   const roots = [...(Array.isArray(searchPaths) ? searchPaths : []), newPaneStartupDir].map(realDirectory).filter(Boolean);
   if (!roots.length) return { ok: false, reason: 'no-registered-directory', message: 'workspace.search_paths または新しいペインの開始フォルダを登録してください。' };
   const directory = realDirectory(cwd);
-  if (!directory) return { ok: false, reason: 'directory-unavailable' };
+  if (!directory) return { ok: false, reason: 'directory-unavailable', message: '作業フォルダが存在することと読み取り権限を確認し、ディレクトリの絶対パスで依頼してください。' };
   const allowed = roots.some(root => {
     const relative = path.relative(root.path, directory.path);
     return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
   });
-  return allowed ? { ok: true, directory } : { ok: false, reason: 'directory-not-registered' };
+  return allowed ? { ok: true, directory } : { ok: false, reason: 'directory-not-registered', message: '登録済みフォルダ内の実体パスを指定してください。必要なら利用者に workspace.search_paths または新しいペインの開始フォルダへの登録を依頼してください。' };
 }
 
 /** 本文を保存せず、同じ ID に異なる依頼が使われたかを判定する。 */

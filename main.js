@@ -923,7 +923,7 @@ async function deliverResidentNotice(id, text, { shouldContinue, maxChars }) {
 }
 const residentRoom = require('./utils/residentRoom').createResidentRoom({
   files: require('./utils/residentRoomFiles').createRoomFiles(DATA_DIR),
-  workPaneState: key => { const entry = residentWorkPanes.find(key); return entry && workPaneMark(entry.pane)?.key === key && ptys.has(entry.pane) ? 'open' : 'closed'; },
+  workPaneState: key => residentWorkPanes.state(key),
   listDefinitions: () => {
     const state = residentAgents.read();
     return state.error ? null : { agents: state.agents.map(({ id, name }) => ({ id, name })) };
@@ -957,10 +957,13 @@ const residentWorkPanes = require('./utils/residentWorkPanes').createResidentWor
   files: require('./utils/residentWorkPanes').createWorkPaneFiles(DATA_DIR),
   authorize: cwd => workPaneValidation.resolveWorkPaneDirectory(cwd, { searchPaths: workPaneValidation.readWorkspaceSearchPaths(), newPaneStartupDir: loadUserConfig().newPaneStartupDir }),
   alive: entry => !!ptys.get(entry.pane) && workPaneMark(entry.pane)?.key === entry.key,
+  restorationComplete: false,
+  paneState: entry => Object.values(residentPaneWatchStates || {}).find(state => String(state?.termId) === entry.pane),
+  notify: changes => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:work-panes-changed', changes); },
   create: async (source, request, directory, entry, bind) => {
     const result = await createAdditionalPane(directory.path, { work: { source, request, directory, entry, bind } });
     if (!result.error && entry.pane) residentPaneWatch.acceptWork(source.residentId, entry.pane);
-    return result.error ? { ok: false, reason: result.error === 'Work directory changed.' ? 'directory-changed' : 'launch-failed', message: result.error === 'Work directory changed.' ? '確認したフォルダが変わったため開きませんでした。' : '作業ペインを開けませんでした。' } : { ok: true };
+    return result.error ? { ok: false, reason: result.error === 'Work directory changed.' ? 'directory-changed' : 'launch-failed', message: result.error === 'Work directory changed.' ? '確認したフォルダが変わったため開きませんでした。利用者にフォルダの確認を依頼し、確認後に新しい ID で依頼してください。' : '作業ペインを開けませんでした。' } : { ok: true };
   },
   record: (source, entry) => residentRoom.recordWorkPane(source, entry),
 });
@@ -2978,6 +2981,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
     outputReplay.delete(id);
     ptys.delete(id);
     residentPaneWatch.observe();
+    residentWorkPanes.reconcile();
     ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
@@ -3157,6 +3161,7 @@ ipcMain.handle('terminal:restore', async (event) => {
   if (restoreAttempted) return { panes: [], order: [], stashOrder: [], missing: 0 };
   restoreAttempted = true;
   if (PANE_HOLDER !== 'tmux' || tmuxUnavailable) {
+    residentWorkPanes.finishRestoration();
     return { panes: [], order: [], stashOrder: [], missing: 0 };
   }
   let metadata;
@@ -3179,6 +3184,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     if (!tmuxHolder.reattached) {
       // サーバーが無い場合は件数を伏せ、古い記録だけなら通知しない。
       const recent = hasRecentHolderMetadata(tmuxHolder.socket);
+      residentWorkPanes.finishRestoration();
       return { panes: [], order: [], stashOrder: [], missing: recent && metadata.panes.length ? -1 : 0 };
     }
   } catch (error) {
@@ -3244,6 +3250,7 @@ ipcMain.handle('terminal:restore', async (event) => {
   })));
   // 画面側の行列数が決まるまで採取を待つ。採取前のライブ出力は履歴に含める。
   for (const saved of panes) { const pane = ptys.get(saved.id); pane.pendingReplay = pane.replay; }
+  if (!holderWarning) residentWorkPanes.finishRestoration();
   restoredPaneCount = panes.length;
   if (panes.length) firstTerminalCreated = true;
   const ids = new Set(panes.map(pane => pane.paneId));
@@ -3263,6 +3270,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     pane.pendingReplay = null;
     ptys.delete(id);
     residentPaneWatch.observe();
+    residentWorkPanes.reconcile();
     ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
@@ -3922,6 +3930,7 @@ function killPane(id) {
   if (p) {
     ptys.delete(id);
     residentPaneWatch.observe();
+    residentWorkPanes.reconcile();
     provisionalResidentPanes.release(id);
     forgetPaneComposition(id);
     agentGenerations.delete(id);
@@ -4362,6 +4371,7 @@ ipcMain.on('terminal:report-states', (event, states) => {
     return [id, state];
   }));
   cachedStates = states;
+  residentWorkPanes.reconcile();
   residentPaneWatch.observe();
   residentPaneWatch.pump();
   // terminal:data と一緒に renderer へ渡し、lastLines へ反映された識別値だけを保持する。

@@ -215,6 +215,18 @@
       hint.classList.toggle('resident-room-warning', !!input.value && !hasMention);
       setText(hint, input.value && !hasMention ? 'この発言には @名前 がないため、誰にも届きません。' : '届けたい相手に @名前 を付けてください。付けない発言は記録されるだけで、誰にも届きません。');
     }
+    const workStates = new Map();
+    function renderWorkPane(entry, work) {
+      entry.notes.className = '';
+      const label = { busy: '処理中', idle: '待機中', waiting: '入力待ち', closed: '閉じました' }[work.state] || '処理中';
+      updateContent(entry.notes, `${work.key}:${work.state}`, () => {
+        const summary = el('p', '', `ペイン ${work.pane}「${work.purpose}」・${label}`);
+        return work.state === 'closed' ? [summary] : [summary, button(`ペイン ${work.pane} を表示`, async () => {
+          const result = await invoke('resident-room:show-work-pane', work.key);
+          if (!result.ok) { work.state = 'closed'; workStates.set(work.key, 'closed'); renderWorkPane(entry, work); }
+        })];
+      });
+    }
     function renderMessages(thread, opening) {
       const near = followBottom;
       const alignUnread = opening || (reopenPending && followBottom);
@@ -252,14 +264,8 @@
           messages.insertBefore(unreadDivider, entry.article);
         }
         if (message.workPane) {
-          const work = message.workPane;
-          entry.notes.className = '';
-          updateContent(entry.notes, `${work.key}:${work.state}`, () => work.state === 'closed'
-            ? [el('p', '', '閉じました')]
-            : [el('p', '', '作業ペインを開いています'), button(`ペイン ${work.pane} を表示`, async () => {
-              const result = await invoke('resident-room:show-work-pane', work.key);
-              if (!result.ok) { entry.notes.replaceChildren(el('p', '', '閉じました')); }
-            })]);
+          if (workStates.has(message.workPane.key)) message.workPane.state = workStates.get(message.workPane.key);
+          renderWorkPane(entry, message.workPane);
           previousDay = day;
           continue;
         }
@@ -291,6 +297,7 @@
     }
     // 選択・開閉の世代が変わった応答は画面に反映しない。
     async function refresh() {
+      workStates.clear();
       const token = generation;
       const next = await invoke('resident-room:list');
       if (token !== generation) { requestRefresh(); return; }
@@ -448,6 +455,16 @@
       }
     });
     ipc.on('resident-room:changed', requestRefresh);
+    // 状態通知では本文を取り直さず、表示中の作業記録だけを更新する。
+    ipc.on('resident-room:work-panes-changed', changes => {
+      for (const change of changes || []) workStates.set(change.key, change.state);
+      for (const message of current?.messages || []) {
+        if (!message.workPane || !workStates.has(message.workPane.key)) continue;
+        message.workPane.state = workStates.get(message.workPane.key);
+        const entry = messageNodes.get(message.seq);
+        if (entry) renderWorkPane(entry, message.workPane);
+      }
+    });
     requestRefresh();
     return {
       element: section, row, refresh: requestRefresh, restorePosition,

@@ -77,3 +77,13 @@ test('日本語変換中には作業ペイン追加で描画せず、変換後�
   handlers.compositionstart(); context.renderWorkPaneAddition(); context.renderWorkPaneAddition(); assert.deepEqual(calls, []);
   handlers.compositionend(); assert.deepEqual(calls, ['render', 'restored']);
 });
+
+test('本体の作業ペイン状態は画面のペイン番号とtermIdが違っても照合する', () => {
+  const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const context = vm.createContext({ residentPaneWatchStates: { 'pane-99': { termId: '7', displayStatus: 'waiting' } } });
+  const callback = vm.runInContext(`(${source.match(/paneState: (entry => [^\n]+),/)[1]})`, context);
+  assert.equal(callback({ pane: '7' }).displayStatus, 'waiting');
+  const preload = fs.readFileSync(path.join(__dirname, '../preload.js'), 'utf8');
+  assert.match(preload, /'resident-room:work-panes-changed'/);
+});

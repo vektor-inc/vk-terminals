@@ -120,3 +120,12 @@ test('既存の送信と同じく CRLF を改行へ正規化してから起動�
   const { request } = fixture(t);
   assert.equal(validateWorkPaneRequest({ ...request, text: '一行目\r\n二行目' }).text, '一行目\n二行目');
 });
+
+test('フォルダを断る応答には次に行う確認や登録を案内する', t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'work-response-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const result of [resolveWorkPaneDirectory('/missing', { searchPaths: [root] }), resolveWorkPaneDirectory(os.tmpdir(), { searchPaths: [root] }), resolveWorkPaneDirectory(root)]) {
+    assert.equal(result.ok, false); assert.ok(result.message.length > 10);
+  }
+});

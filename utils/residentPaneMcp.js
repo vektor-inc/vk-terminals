@@ -24,7 +24,7 @@ const TOOLS = Object.freeze([
     name: 'open_work_pane', operation: 'open', mutating: true,
     description: '登録済みフォルダ内に作業ペインを開いて依頼する。常駐ごとに2つ、全体6つまで。目的は短い1行。requestId は依頼ごとに変え、再実行では同じ値を使う。閉じるまで停止の知らせが届くので待たずに終えてよい。信頼の確認は利用者が答える。',
     inputSchema: { type: 'object', properties: { cwd: { type: 'string' }, engine: { type: 'string', enum: ['claude', 'codex'] }, model: { type: 'string' }, text: { type: 'string', maxLength: 4000 }, purpose: { type: 'string', maxLength: 80 }, requestId: { type: 'string', maxLength: 128 } }, required: ['cwd', 'engine', 'text', 'purpose', 'requestId'], additionalProperties: false },
-    lost: { ok: false, reason: 'response-lost', message: '開いた可能性があります。同じ requestId と同じ引数で安全に再実行できます。' },
+    lost: { ok: false, reason: 'response-lost', message: '開いた可能性があります。同じ requestId と同じ引数ですぐに再実行してください。終了済みの記録は最近1000件までなので、古い依頼は利用者にペイン一覧を確認してもらってください。' },
   },
   {
     name: 'list_panes',

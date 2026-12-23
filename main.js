@@ -963,7 +963,7 @@ const residentWorkPanes = require('./utils/residentWorkPanes').createResidentWor
   },
   create: async (source, request, directory, entry, bind) => {
     const result = await createAdditionalPane(directory.path, { work: { source, request, directory, entry, bind } });
-    return result.error ? { ok: false, reason: 'launch-failed' } : { ok: true };
+    return result.error ? { ok: false, reason: result.error === 'Work directory changed.' ? 'directory-changed' : 'launch-failed', message: result.error === 'Work directory changed.' ? '確認したフォルダが変わったため開きませんでした。' : '作業ペインを開けませんでした。' } : { ok: true };
   },
   record: (source, entry) => residentRoom.recordWorkPane(source, entry),
 });

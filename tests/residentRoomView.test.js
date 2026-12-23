@@ -893,3 +893,18 @@ for (const target of ['b', null]) test(`A13: 失敗中から${target || '新規'
   assert.equal(f.nodes.find(n => n.tag === 'form').hidden, false);
   f.view.setVisible(false);
 });
+
+test('アプリの作業記録は発言者と区別し、実体キーで表示を要求し、閉鎖後はボタンを除く', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', { ok: true, threads: [{ id: 'a', title: '作業', messageCount: 1, updatedAt: Date.now() }] });
+  const msg = { seq: 1, at: Date.now(), author: { kind: 'system', name: 'アプリ' }, text: '<img src=x onerror=alert(1)>', mentions: [], counted: false, workPane: { key: 'unique-key', pane: '7', state: 'open' } };
+  await answer(f, 'resident-room:read', { ok: true, thread: { id: 'a', title: '作業', messages: [msg], deliveries: [], participants: [], stopped: false } });
+  const show = f.nodes.find(n => n.tag === 'button' && n.textContent === 'ペイン 7 を表示');
+  assert.ok(show); assert.ok(f.nodes.some(n => n.textContent === 'アプリの記録'));
+  const click = show.fire('click');
+  const call = f.pending.shift();
+  assert.equal(call.name, 'resident-room:show-work-pane'); assert.equal(call.value, 'unique-key');
+  call.resolve({ ok: false }); await click;
+  assert.ok(f.nodes.some(n => n.textContent === '閉じました'));
+  f.view.setVisible(false);
+});

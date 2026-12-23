@@ -106,7 +106,7 @@ const clean = (value, chars) => Array.from(String(value).replace(INVISIBLE, ' ')
  * @param {(id: string) => number} [deps.stopMark] 宛先が停止された回数（常駐の運用記録に永続化した値。受け付けより前の停止の分を届けない判定と、配達の間に停止と再開が済んだかの判定に使う）
    * @param {number} [deps.retryOwnershipMs] 所有権を取れなかったとき、取り直すまでの間隔
  */
-function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, deliver, maxRounds, notify = () => {}, now = Date.now, uuid = randomUUID, autoPump = true, warn = console.warn, retryOwnershipMs = 5000, stopMark = () => 0 }) {
+function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, deliver, maxRounds, notify = () => {}, now = Date.now, uuid = randomUUID, autoPump = true, warn = console.warn, retryOwnershipMs = 5000, stopMark = () => 0, workPaneState = () => 'closed' }) {
   // 要約（本文を含まない）。id → summarize() の結果。
   let summaries = new Map();
   let corrupt = new Set();
@@ -295,6 +295,37 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     return { version: 1, id: uuid(), title, createdAt: at, updatedAt: at, stopped: false, limitReached: false, countedMessages: 0, participants: [], messages: [], deliveries: [] };
   }
 
+  /** 発言とは別のアプリ記録。宛先と往復数を持たず、配達を起動しない。 */
+  async function recordWorkPane(source, entry) {
+    const gate = await ready();
+    if (gate) return { ok: false, reason: gate };
+    let chosen = null;
+    let latest = 0;
+    // 実際に配達した記録を正とする。単なる最終投稿では紐付けない。
+    for (const summary of summaries.values()) {
+      if (summary.stopped) continue;
+      const thread = await bodyOf(summary.id);
+      for (const delivery of thread.deliveries) if (delivery.to === source.residentId && delivery.kind === 'message' && delivery.state === 'delivered' && delivery.doneAt > latest) {
+        latest = delivery.doneAt; chosen = summary.id;
+      }
+    }
+    const fresh = freshThread(entry.purpose);
+    if (!chosen && summaries.size >= MAX_THREADS) return { ok: false, reason: 'room-full' };
+    return exclusive(chosen || fresh.id, async () => {
+      let base = chosen ? await bodyOf(chosen) : fresh;
+      // 待っている間に人が止めたら、新しいスレッドへ記録する。
+      if (base.stopped || base.messages.length >= MAX_MESSAGES) base = fresh;
+      const next = clone(base); const at = now();
+      next.updatedAt = at;
+      next.messages.push({ seq: next.messages.length + 1, at, author: { kind: 'system', name: 'アプリ' }, text: `${source.name}が作業ペインを開きました\nペイン ${entry.pane}「${entry.purpose}」`, mentions: [], counted: false,
+        workPane: { key: entry.key, pane: entry.pane, purpose: entry.purpose } });
+      try { await commit(next, { reserve: true }); } catch { return { ok: false, reason: 'save-failed' }; }
+      announce(next.id);
+      return { ok: true, thread: next.id };
+    });
+  }
+  const workMessage = message => message.workPane ? { ...message, workPane: { ...message.workPane, state: workPaneState(message.workPane.key) } } : message;
+
   // 往復の上限の表示は、到達したスレッドでは到達したときの値で固定する（設定を変えても数が変わらない）。
   const roundsOf = item => (item.limitReached && item.limitReachedAtRounds ? item.limitReachedAtRounds : normalizeMaxRounds(maxRounds()));
 
@@ -441,7 +472,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   /** 人向けの読み取り。発言と、宛先ごとの配達の状態をすべて返す。 */
   async function readFull(threadId) {
     const found = await lookup(threadId, 'read', 'human');
-    return found.ok ? { ok: true, thread: { ...clone(found.thread), maxRounds: roundsOf(found.thread) } } : found;
+    return found.ok ? { ok: true, thread: { ...clone(found.thread), messages: found.thread.messages.map(workMessage), maxRounds: roundsOf(found.thread) } } : found;
   }
 
   /** 常駐向けの読み取り。after より後の発言を、件数と大きさの上限まで返す。 */
@@ -453,7 +484,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     let bytes = 0;
     for (const message of thread.messages) {
       if (message.seq <= after) continue;
-      const entry = { seq: message.seq, at: message.at, author: message.author.kind === 'human' ? { kind: 'human', name: message.author.name } : { kind: 'resident', name: message.author.name },
+      const entry = { seq: message.seq, at: message.at, author: { kind: message.author.kind, name: message.author.name }, ...(message.workPane ? { workPane: workMessage(message).workPane } : {}),
         text: message.text, mentions: message.mentions.map(item => ({ name: item.name, status: item.status })) };
       bytes += Buffer.byteLength(JSON.stringify(entry), 'utf8');
       if (messages.length && (messages.length >= Math.min(limit, MAX_READ_MESSAGES) || bytes > MAX_READ_BYTES)) break;
@@ -691,7 +722,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   };
 
   return {
-    post: tracked(post), stop: tracked(stop), pump,
+    recordWorkPane: tracked(recordWorkPane), post: tracked(post), stop: tracked(stop), pump,
     list: listThreads, listForResident, readFull, readForResident,
     close,
   };

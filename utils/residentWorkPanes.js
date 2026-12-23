@@ -38,7 +38,7 @@ function createResidentWorkPanes({ files, authorize, create, record = async () =
     if (unavailable) return;
     let changed = false;
     for (const entry of entries) if (entry.phase === 'open' && !alive(entry)) { entry.phase = 'closed'; changed = true; }
-    if (changed) save();
+    if (changed) { try { save(); } catch { unavailable = true; } }
   }
   function open(source, input) {
     const request = validateWorkPaneRequest(input);
@@ -51,7 +51,7 @@ function createResidentWorkPanes({ files, authorize, create, record = async () =
       return pending.get(previous.key) || Promise.resolve(previous.result || { ok: false, reason: 'launch-unconfirmed' });
     }
     reconcile();
-    const held = entries.filter(e => ['reserved', 'open'].includes(e.phase));
+    const held = entries.filter(e => ['reserved', 'open', 'uncertain'].includes(e.phase));
     if (held.length >= 6 || held.filter(e => e.owner === source.residentId).length >= 2) return Promise.resolve({ ok: false, reason: 'work-pane-limit', message: '作業ペインは常駐ごとに2つ、全体で6つまでです。閉じてから依頼してください。' });
     if (entries.length >= 2000) return Promise.resolve({ ok: false, reason: 'request-history-full', message: '依頼の保存件数が上限に達しました。利用者に伝えてください。' });
     const permitted = authorize(request.cwd);

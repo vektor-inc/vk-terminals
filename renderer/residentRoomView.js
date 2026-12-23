@@ -241,7 +241,7 @@
           if (M.recordOnly(message) && !record) messages.append(el('div', 'resident-room-divider', 'ここから先は記録だけで、誰にも届きません'));
           const article = el('article', `resident-room-message${message.author.kind === 'human' ? ' is-human' : ''}`); article.dataset.seq = message.seq;
           const meta = el('header'); const at = el('time', '', time(message.at)); at.dateTime = new Date(message.at).toISOString(); at.title = new Date(message.at).toLocaleString('ja-JP');
-          meta.append(el('strong', '', message.author.kind === 'human' ? '利用者' : message.author.name), el('span', '', message.author.kind === 'human' ? '人' : '常駐'), at);
+          meta.append(el('strong', '', message.author.kind === 'human' ? '利用者' : message.author.name), el('span', '', message.author.kind === 'human' ? '人' : message.author.kind === 'system' ? 'アプリの記録' : '常駐'), at);
           const body = el('p', 'resident-room-message-text');
           for (const part of M.splitMentions(message.text, message.mentions)) body.append(el('span', part.mention ? 'resident-room-mention' : '', part.text));
           const notes = el('div', 'resident-room-warning'); article.append(meta, body, notes); messages.append(article);
@@ -250,6 +250,18 @@
         if (message.seq === unreadBoundary && !unreadDivider) {
           unreadDivider = el('div', 'resident-room-divider', 'ここから新着');
           messages.insertBefore(unreadDivider, entry.article);
+        }
+        if (message.workPane) {
+          const work = message.workPane;
+          entry.notes.className = '';
+          updateContent(entry.notes, `${work.key}:${work.state}`, () => work.state === 'closed'
+            ? [el('p', '', '閉じました')]
+            : [el('p', '', '作業ペインを開いています'), button(`ペイン ${work.pane} を表示`, async () => {
+              const result = await invoke('resident-room:show-work-pane', work.key);
+              if (!result.ok) { entry.notes.replaceChildren(el('p', '', '閉じました')); }
+            })]);
+          previousDay = day;
+          continue;
         }
         const notes = M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
         if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', '', n))); entry.noteKey = key; }

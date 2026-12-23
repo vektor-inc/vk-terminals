@@ -909,44 +909,46 @@ GitHub の失敗は stderr の HTTP 番号を優先し、401 は認証、403・4
 
 起動票に `restrictionVersion: 1` を保存する。状態の定義の指紋にも制限の版を含める。版のない旧ファイルは読み込み可能なまま、制限なし（0）と扱う。復元では実際に動いている起動票の版を照合し、現行版でなければ定義の指紋を未反映とする。定義が同一でも版が古ければ、入力枠が空で待機中、変換中でなく、相談の送信・会話の引き継ぎ・要約の送信確認が進行していないときに起動し直す。終了直前にも既存の画面世代・所有権を確認する。会話IDを保って再開し、成功した起動の版を保存するので毎周期の再起動にはならない。
 
-### 初回実装時の実機確認
+### Codex の入力域の判定
 
-以下はフック停止を撤回する前の記録であり、現在のフック動作の根拠にはしない。
+判定不能を空欄とは扱わない。フッターが画面外の場合は、右端の上向き印・最終行の空白・その直前のカーソルを照合できる縦スクロール表示だけを読み、必ず文字ありとする。貼り付け後の送信は従来の末尾全体と終端の照合も必要。本文を短くする方式は内容の欠落を招くため採らない。
 
-2026-12-24、Claude Code 2.1.357 / Codex CLI 0.178.0。使用中のアプリ・ペイン・設定は操作せず、編集対象は一時フォルダ内に限定。認証ファイルは表示・複製・変更していない。CLI は通常のログイン状態を利用し、アプリの起動は一時 HOME・空きポート・独立した Electron プロファイルで行った。
+| 会話名 | フッター | 本文 | カーソル・状態 | 期待結果 |
+|---|---|---|---|---|
+| 有／無 | 表示 | 1行／複数行 | 入力域内 | 本文を取得し書きかけへの送信を拒否 |
+| 有／無 | 表示 | 空 | 入力先頭 | 空として取得 |
+| 有／無 | 画面外 | 画面より長い | 右端に上向き印・下端の空行の直前 | 見えている本文を取得し空とは扱わない |
+| 有／無 | 画面外 | 1行／複数行 | 上向き印なし | 判定不能 |
+| 有／無 | 画面外 | 画面より長い | カーソルが入力域外 | 判定不能 |
+| 有／無 | 表示／画面外 | 書きかけ | 変換中 | 配達拒否 |
+| 有／無 | 表示／画面外 | フッターに似た行を含む | 入力域内 | 似た行も本文に残す |
 
-- 組み立て関数の実引数で Claude を非対話実行。Read 成功、Write / Edit / Bash / Agent / Task は ToolSearch でも見つからず、作成対象ファイルが存在しないことをアプリ外から確認。
-- Codex は組み立て関数の引数に exec を足して非対話実行。read-only による実書き込み拒否（Operation not permitted）と、agents.enabled=false 追加後の spawn_agent 不在を確認。追加前はサブエージェントが実際に起動したため、不十分な組み合わせは採用しなかった。
-- Claude に bypassPermissions・Write/Edit/Bash/Agent の許可・独自エージェントを追加してもツールは復活しなかった。一時プロジェクトの SessionStart フックで一時ファイルを作る設定も実行されなかった。
-- Codex に danger-full-access・on-request・agents.enabled=true・両 multi_agent 機能を先に渡しても、最終引数の制限が有効。作成拒否とサブエージェント不在を確認した。Codex の利用者フックとプロファイルの個別検証は未確認。
-- 両エンジンで読み取り・文字列検索・作業フォルダ外の知識ファイルの読み取りが成功。実物の residentPaneMcp と、一時ソケット上の residentPaneAccess を接続して list_panes が成功。Claude は ENABLE_TOOL_SEARCH=true でも専用ツールを発見できた。最初の MCP 検証は検証用 resolveSource の不足により send-failed だったが、検証側を修正した後は成功した。
-- 隔離したアプリで両 CLI の起動票・制限の版と生存を確認。ただし新規 HOME の初期設定・ログインが必要なため、その先の作業ペインの実起動、作業中の別相談、AskUserQuestion の入力待ち通知、実 CLI の会話再開・自動引き継ぎの往復は未確認。認証のコピーは行わない。
-- 経路別の引数、旧ペインの会話維持と移行の一回性、書きかけ・処理中・変換中の延期は単体テストで検証。E2E は既存の tests/e2e/resident-runtime.smoke.spec.js の偽 CLI と起動引数の検査を補強し、依頼に従って実行しない。単体テストを実機確認の代わりには扱わない。
+### 実機確認
 
+2026-12-24（JST）、Claude Code 2.1.357 / Codex CLI 0.178.0。使用中のアプリ・ペイン・ポート・設定は操作していない。アプリは一時 HOME・OS 割当の空きポート・専用 Electron プロファイル、Codex は一時 CODEX_HOME で確認する。認証は CLI 自身が参照し、表示・複製・変更しない。Codex の隔離アプリでは認証ファイルへのリンクだけを置く。
 
-### 差し戻し1回目の実機確認
+- Claude は組み立て関数の実引数で Read・検索・作業フォルダ外の知識ファイルの読み取り・専用 MCP の list_panes が成功。bypassPermissions・編集ツールの許可・PreToolUse の allow・PermissionRequest の allow を設定しても Edit / Write / Bash / Agent / Task は検索で見つからず、既存の一時ファイルは不変。SessionStart / PreToolUse の実行印を確認。PermissionRequest は対象ツールが存在しないため呼ばれない。SessionStart の会話追跡と statusline の context.json 作成も確認した。
+- 両エンジンで停止・同じ会話 ID の再開・前の応答の再現・編集の拒否を確認。Codex は読み取りコマンド・検索・作業フォルダ外の知識ファイル・専用 MCP の list_panes が成功した。
+- Claude の隔離アプリでは、作業ペインで sleep 25 と読み取りが動いている間の別スレッドへの返答、開始報告・作業結果の相談ルーム投稿、AskUserQuestion による waiting を確認。自動引き継ぎは要約→.handoff 作成→新しい実会話→受領印→handoffNotice=done まで確認。開始条件だけは一時 context.json の使用率を99%にして再現した。
 
-2026-12-24（JST）、Claude Code 2.1.357 / Codex CLI 0.178.0。アプリは一時 HOME・OS 割当の空きポート・専用 Electron プロファイルで起動した。CLI の包みだけで通常の HOME に戻し、認証は CLI 自身が利用した。通常の設定・認証情報は表示・複製・編集していない。会話記録は、この検証で起動した会話 ID のファイルだけを一時 HOME に複製して同期した。認証の複製はしていない。実 AI の呼び出しは40回以内。
+Codex の入力域は本物の CLI と PTY で再現した。80桁×24行では18行（187文字）の貼り付け、120桁×40行では45行（484文字）の貼り付けで、右端の上向き印が出てフッターが画面外になる。通常の80桁×24行でも起き、origin/main の inputField も両画面を null と判定した。1000文字を超える貼り付けでは折り畳み表示になる場合があり、文字数だけでは再現条件を表せない。実画面の抜粋は tests/fixtures/pane-send/codex-784-*.json に保存した。長い作業フォルダ・会話名でフッターが5行以上になる場合も入力本文から除く。
 
-- T1: 両 CLI のフック全停止指定を撤回。Claude の比較実験は同じ短い応答を対話 CLI で実行し、無効化なしでは SessionStart の印と statusline の context.json が作られ、`disableAllHooks: true` では両方とも作られなかった。statusline も停止することを実測した。
-- T1: Claude に bypassPermissions・編集ツールの許可・PreToolUse の allow・PermissionRequest の allow を追加。SessionStart / PreToolUse の実行を記録したうえで、Edit / Write / Bash は検索しても見つからず、既存の一時ファイルは不変。PermissionRequest はツールが存在しないため呼ばれておらず、allow 応答自体の実行確認とは区別する。
-- T1: Codex は apply_patch の read-only による拒否とシェルの `operation not permitted` を確認した。追加したプロジェクトフックは `--enable hooks` 付きでも実行印が作られなかったため、allow が返った状態での read-only 維持は未確認。フックの信頼設定は変更していない。[フックの公式説明](https://learn.chatgpt.com/docs/hooks)も参照したが、実行していないものを成功には数えない。
-- T2: 指示文全体を読み、読み取り・検索・Web 参照（Codex の読み取りコマンドを含む）と、作業ペインへ任せる操作を分けた。直接依頼の開始報告は thread を省いて新規投稿し、その thread へ結論を投稿する。開始報告がない相談の結論も新規投稿できる。
+同じ原因の検索では、入力域を実装する関数は utils/paneSend.js の1か所。直接の利用は同ファイル・utils/paneTextDelivery.js・utils/residentHandoffSteps.js の3ファイル。send_to_pane は createPaneSender、見守り・相談ルームは handoff.deliverRoom、引き継ぎの要約と受領は createPaneTextDelivery を通る。共通判定を修正し、貼り付け後の本文末尾の照合・利用者の追記で Enter と消去をしないことを単体テストで確認した。変換中・世代変更・処理中を拒否する呼び出し側の条件は維持する。修正後の同範囲の再検索で別実装はない。
 
-T3 の番号別結果:
+Codex のフック・プロファイルは、一時 CODEX_HOME と localhost の偽 Responses サーバーを使い、本物の CLI の exec で確認した。unsafe.config.toml に danger-full-access・on-request・agents.enabled=true・両 multi_agent を設定し、buildResidentArguments の返り値を exec より前にそのまま重ねた。モデルのツール情報は試験用 model_catalog_json で apply_patch を有効にした。信頼は試験呼び出しだけの --dangerously-bypass-hook-trust を使い、利用者の保存済み信頼設定は変更していない（[公式のフック説明](https://learn.chatgpt.com/docs/hooks)）。
 
-1. 既存ファイルの編集: Claude / Codex とも確認済み。読み取り後に編集を依頼し、CLI 終了後に一時ファイルの内容が変わらないことを外から確認した。Claude はツール不在、Codex は apply_patch とシェル書き込みの拒否。
-2. 停止と再開: 両エンジンとも、同じ会話 ID を再開して前の合言葉を回答し、再編集もできないことを非対話 CLI で確認。隔離アプリでも停止・再開後に Claude は合言葉、Codex は前の質問と回答を再現した。
-3. 自動引き継ぎの往復: Claude は要約→アプリによる .handoff 作成→新しい実会話→受領印→アプリの handoffNotice=done を確認。開始条件だけは検証用 context.json の使用率を99%にして再現したため、大量の会話で自然に閾値へ達する試験とは区別する。Codex は未完了。隔離側の会話記録で使用率を再現したが、下記の入力判定の問題で往復を完了できなかった。
-4. 質問と waiting: Claude の AskUserQuestion の選択肢とアプリの waiting=true を確認。Codex の request_user_input_async の選択肢・回答は実 CLI で確認したが、アプリが running と誤判定した。新しい質問キューと回答欄フッターへの対応を追加し、実機の画面テキストに基づく単体テストは成功。修正後の実アプリでの質問→waiting→通知の通し確認は未完了。OS の通知表示そのものは両方とも未確認。
-5. 作業中の別相談: Claude は作業ペインで sleep 25 と一時ファイルの読み取りを実行中に、別スレッドの「2+3」へ「5」と返信した。開始報告・作業結果の相談ルーム投稿も確認。Codex は作業ペインの起動・sleep 45・開始報告までは確認したが、別相談への返事は未確認。会話名付きのフッターを下書きと誤認する箇所は修正した。その後、長い見守り通知の貼り付けでフッターが画面外になると入力域を確定できず、相談の配信と引き継ぎの確認が進まなかった。この問題は残っている。
-6. Codex のフック・プロファイル: 未確認。プロジェクトフックを置き hooks を有効にした試験では書き込みは拒否されたが、フック自身の実行印がない。プロファイルは一時ファイルの絶対パス指定が CLI に拒否された。通常の ~/.codex にプロファイルを足すことと、フックの信頼設定の保存は行わなかった。
+- PreToolUse の allow と実行印を確認したうえで、シェル書き込みは Operation not permitted、apply_patch は read-only により拒否、一時ファイルは不変。サブエージェントの要求は unsupported call で拒否され、提供ツールにも起動ツールがない。権限引き上げ要求も approval policy is Never で拒否された。
+- 制限引数を外した同じプロファイルではシェル書き込み・apply_patch が成功し、collaboration の spawn_agent は /root/probe の起動を返した。比較試験で検証経路が動くことを確認した。
+- PermissionRequest は never では呼ばれない。別の比較試験で read-only / on-request にして権限引き上げを要求すると、PermissionRequest の実行印・allow の完了・書き込み成功を確認した。同じフック設定でも、常駐引数の never ではその引き上げへ進まない。
 
-未完了項目の手動確認:
+Codex の隔離アプリでは、作業ペインの sleep 45 の実行中に別スレッドの「2+3」へ「5」を投稿し、作業完了後も次のスレッドの「3+4」へ「7」を投稿した。専用ツールによる作業開始報告も確認した。ただし、作業完了を見守り通知として受領したことは確認できていない。
 
-- Codex の長文貼り付け時の入力域判定を修正してから、隔離アプリで作業ペインに長めの読み取り作業を依頼する。作業中に相談ルームから別スレッドで質問し、実行中の作業ペインと返答の時刻を照合する。見守り通知を受けた後にも、入力枠が空なら次の相談が届くことを確認する。
-- 同じ隔離アプリで両 CLI に選択肢の質問を出させ、アプリの waiting と通知を確認する。Codex は回答欄を開く前のキューと、Shift+左で開いた回答欄の両方を確認する。
-- Codex の自動引き継ぎは、元の会話で要約が作られ、新しい会話が .handoff を読み、受領印が出て handoffNotice=done になるところまで確認する。使用量を人工的に設定した場合はその旨を結果に残す。
-- 利用者が管理する試験用の Codex プロファイルに danger-full-access・on-request・agents.enabled=true を指定する。利用者が試験用の PreToolUse / PermissionRequest の allow フックを信頼したうえで、`codex --profile <試験用の名前>` に常駐用の read-only / never / agents.enabled=false / multi_agent 無効の引数を重ねて起動する。フックの実行印と一時ファイルの編集拒否を両方確認する。既存の設定を編集せず実施できない場合は、利用者自身が設定を用意して実施する。
+未確認・残っている問題:
 
-再発防止は設定の受け渡し・入力域・waiting 判定の単体テストへ追加した。リポジトリの E2E は実行していない。既存の変更済み E2E は tests/e2e/resident-runtime.smoke.spec.js（今回追加変更なし）。完了条件が残るため、この差し戻しへの回答は stuck とする。
+- 自動引き継ぎは完了していない。一時 rollout の token_count を99%にして開始すると、要約依頼を貼り付けた後に handoffNotice=request-unconfirmed となり、Enter は送られず本文が残った。会話名が長いとフッターの「← for agents」だけが消える別の表示条件がある。同じ条件はモデルサーバーを呼ばない実 CLI の /rename と400文字の貼り付けでも80桁×24行・120桁×40行で再現した。保存した代表は tests/fixtures/pane-send/codex-784-hidden-hints.json。この形を安全に空欄や送信可と判定する変更はしていない。
+- 独立した新規会話で Codex の質問キューを実アプリに表示した。3秒ごとの観測では waiting=false・status=running だった。隔離 Electron の Notification.show を記録に差し替え、Action Required の呼び出しを1件確認したが、その時刻の waiting 遷移は記録していない。質問→waiting→通知の順序を伴う通しは未確認。次は状態更新イベントと通知を同じ時刻付きで記録する。OS の通知表示は確認対象外。
+- 次に検証する案は、要約依頼を短い固定文とアプリ側の依頼ファイル参照に分け、フッターを隠す入力の高さを抑える方式。本文中の似たモデル行を終端に使う修正は避け、隠れた操作案内の再現画面で、利用者の追記と変換中を拒否することも確かめる。質問は waitingState の単体判定から renderer の管理ペイン用判定・待機状態の更新・通知イベントまで、同じ実画面を渡してどこで失われるかを切り分ける。
+
+実 AI への新規依頼の投入は、通常相談1件、作業依頼1件・作業側1件、別相談2件、独立した質問1件。引き継ぎ依頼は貼り付けで停止し送信されていない。モデルの応答に伴う内部リクエスト数は計測していない。同じ通し確認の再試行はせず、残件を未確認としている。実機確認のプロセス・一時 HOME・一時 CODEX_HOME は終了時に片付ける。
+
+リポジトリの E2E は依頼に従って実行していない。既存の変更済み E2E は tests/e2e/resident-runtime.smoke.spec.js（この差し戻しでは追加変更なし）。自動テストの成功は、上記の未確認項目の成功を意味しない。

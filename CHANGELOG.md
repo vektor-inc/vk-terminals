@@ -8,7 +8,7 @@
 
 - [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）
 
-- [ 不具合修正 ] Codex の質問の入力待ち判定と、会話名を表示したときに空の入力欄を下書きとして扱う不具合を修正（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
+- [ 不具合修正 ] Codex の質問の入力待ち判定と、長い会話名・長文の貼り付けで入力欄を判定できず配達が止まる不具合を修正（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
 
 - [ 不具合修正 ] 手の空いた常駐エージェントへの相談ルーム・見守りの知らせが、報告文や Claude Code の管理用プロセスによって届かなくなる問題を修正（[#788](https://github.com/vektor-inc/vk-terminals/issues/788)）
 

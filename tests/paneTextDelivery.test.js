@@ -454,3 +454,18 @@ test('照合表の正規化が安藤案と一致する', () => {
     for (const lines of [before, after]) assert.equal(normalizeInputFooter(lines.join('\n')), reference(lines.join('\n')), name);
   }
 });
+
+// #784: フッターが消える長文でも、本文末尾を照合してから一度だけ Enter を送る。
+for (const size of ['80-24-multi', '120-40-long']) for (const mixed of [false, true]) {
+  test(`Codex の縦スクロールした貼り付けを配達する ${size} 利用者の追記=${mixed}`, async () => {
+    const snapshot = screen('', 'a', { engine: 'codex', cursorY: 0, lines: [{ text: '› ' }, { text: '' }, { text: '  gpt-5 default · ~' }, { text: '' }] });
+    const capture = structuredClone(require(`./fixtures/pane-send/codex-784-${size}.json`));
+    const fullText = Array.from({ length: size.startsWith('80') ? 18 : 45 }, (_,i) => 'line ' + i + ' 短文').join('\n');
+    if (mixed) capture.lines[capture.cursorY].text += '利用者の追記';
+    const echoed = { ...snapshot, ...capture, screenIdentifier: 'b', screenIdentifierGeneration: 1 };
+    const h = harness({ echoes: [echoed], afterEnter: () => ({ ...snapshot, screenIdentifier: 'c' }) });
+    assert.equal(await h.deliver('1', fullText, snapshot), mixed ? 'unconfirmed' : 'delivered');
+    assert.equal(h.enters.length, mixed ? 0 : 1);
+    assert.equal(h.writes.includes('\x15'), false);
+  });
+}

@@ -25,6 +25,7 @@ const ready = setInterval(() => {
   const pids = fs.readFileSync(dir + '/pids','utf8').trim().split(/\\s+/);
   if (shape !== 'direct' && pids.length < 2) return;
   clearInterval(ready); fs.writeFileSync(dir+'/ready','');
+  if (process.env.OUTCOME === 'exit') process.exit();
 }, 5);
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const m = JSON.parse(line);
@@ -55,7 +56,7 @@ async function assertGone(pids) {
   for (const pid of pids) assert.ok(!table.has(pid) || table.get(pid).stat.startsWith('Z'), `remaining pid ${pid}`);
 }
 for (const shape of ['direct','wrapper','stubborn','holder','early']) {
-  for (const outcome of ['ok', 'timeout', ...(shape === 'early' ? ['mismatch','error','large'] : [])]) {
+  for (const outcome of ['ok', 'timeout', ...(shape === 'early' ? ['mismatch','error','large','exit'] : [])]) {
     test(`確認プロセスの回収: ${shape} / ${outcome}`, {timeout:8000}, async t => {
       const f = setup(t,shape,outcome);
       const listeners = ['SIGHUP','SIGTERM','SIGINT'].map(signal => process.listenerCount(signal));

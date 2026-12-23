@@ -53,6 +53,12 @@ function checkCodexLaunch({ cwd, permissionArguments, permissionProfile, env = p
           // 起動時刻は許容差なしで照合し、PID の再利用時は送信しない。
           return current && current.lstart === row.lstart && current.pgid === row.pgid;
         }));
+        // 終了の直前に生まれて親から切り離された子孫も、確認専用のグループで拾う。
+        const identity = known.get(child.pid);
+        const ownsGroup = !root || (identity?.lstart === root.lstart && identity?.pgid === root.pgid);
+        if (ownsGroup) for (const row of table.values()) {
+          if (row.pgid === child.pid && !known.has(row.pid)) { alive.set(row.pid, row); known.set(row.pid, row); }
+        }
         let size;
         do {
           size = alive.size;

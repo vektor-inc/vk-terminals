@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 // 起動〜初期描画待ちは共通ヘルパーへ集約している（issue #263 / #269）。
+const { rememberAppState, resetAppState } = require('./helpers/shared-app-state');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
 const { CLAUDE_CURRENT_TRUST_PROMPT } = require('../fixtures/trustPrompts');
 
@@ -245,30 +246,37 @@ setTimeout(() => {
   }
 });
 
-// ─── issue #373: 時間窓の内側でも、信頼確認の文脈が無ければ応答しない ─────────
-// issue #371 の時間ゲートだけでは、起動直後に出た一般的な選択メニューの
-// "Enter to confirm" にも自動 Enter が送られる。信頼確認とは無関係なモデル選択相当の
-// 画面を即座に出し、時間条件を満たしていても入力されないことを main.js の配線込みで固定する。
-test('時間窓の内側でも、信頼確認ではない Enter to confirm だけの画面には自動応答しない（issue #373）', async () => {
-  const port = await getFreePort();
-  const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-e2e-non-trust-confirm-'));
-  const fakeClaude = createFakeClaude(fixtureRoot, `${STDIN_ECHO_PREAMBLE}
-process.stdout.write('Choose a model\\r\\n');
-process.stdout.write('1. Default\\r\\n');
-process.stdout.write('2. Advanced\\r\\n');
-process.stdout.write('Enter to confirm\\r\\n');
-process.stdout.write('NON_TRUST_CONFIRM_MARKER\\r\\n');
-`);
-  let launched = null;
-
-  try {
-    launched = await launchAppAndWait({
-      port,
-      prefix: 'vk-terminals-e2e-non-trust-confirm-',
-      env: {
-        PATH: `${fakeClaude.binDir}${path.delimiter}${process.env.PATH || ''}`,
-      },
-    });
+test.describe.serial('既定の信頼確認時間窓で起動を共有', () => {
+  let shared;
+  let sharedFixture;
+  // ケースごとに偽 Claude を書き換え、新しい PTY の入力記録・出力だけを観測する。
+  test.beforeAll(async () => {
+    sharedFixture = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-trust-shared-'));
+    const fake = createFakeClaude(sharedFixture, '');
+    const port = await getFreePort();
+    shared = { ...await launchAppAndWait({ port, prefix: 'vk-trust-shared-', env: { PATH: `${fake.binDir}${path.delimiter}${process.env.PATH || ''}` } }), port };
+    await rememberAppState(shared);
+  });
+  test.afterEach(async () => { if (shared) await resetAppState(shared); });
+  test.afterAll(async () => {
+    try { if (shared) await closeApp(shared); }
+    finally { if (sharedFixture) fs.rmSync(sharedFixture, { recursive: true, force: true }); }
+  });
+  // ─── issue #373: 時間窓の内側でも、信頼確認の文脈が無ければ応答しない ─────────
+  // issue #371 の時間ゲートだけでは、起動直後に出た一般的な選択メニューの
+  // "Enter to confirm" にも自動 Enter が送られる。信頼確認とは無関係なモデル選択相当の
+  // 画面を即座に出し、時間条件を満たしていても入力されないことを main.js の配線込みで固定する。
+  test('時間窓の内側でも、信頼確認ではない Enter to confirm だけの画面には自動応答しない（issue #373）', async () => {
+    const port = shared.port;
+    const fixtureRoot = sharedFixture;
+    createFakeClaude(fixtureRoot, `${STDIN_ECHO_PREAMBLE}
+  process.stdout.write('Choose a model\\r\\n');
+  process.stdout.write('1. Default\\r\\n');
+  process.stdout.write('2. Advanced\\r\\n');
+  process.stdout.write('Enter to confirm\\r\\n');
+  process.stdout.write('NON_TRUST_CONFIRM_MARKER\\r\\n');
+  `);
+    const launched = shared;
     const { win } = launched;
 
     const created = await postNewPane(port, { noClaude: false });
@@ -280,62 +288,44 @@ process.stdout.write('NON_TRUST_CONFIRM_MARKER\\r\\n');
     await waitForBufferText(win, 'NON_TRUST_CONFIRM_MARKER', paneId);
     await new Promise((resolve) => setTimeout(resolve, 1000));
     expect(await bufferContains(win, 'AUTO_ENTER_RECEIVED:', paneId)).toBe(false);
-  } finally {
-    if (launched) await closeApp(launched);
-    fs.rmSync(fixtureRoot, { recursive: true, force: true });
-  }
-});
+  });
 
-// ─── 正常系: バナーとダイアログが別チャンクで届いても自動応答が維持される ──────────
-// 上の3本はどれも「自動応答が送られないこと」しか見ていないため、ゲートが常に false を
-// 返す実装に壊れていてもすべて PASS してしまう（安藤の指摘・MEDIUM・必須2）。また、
-// main.js の配線側（ready のチャンクを受けた時点で stopWatchingIfDone が promptWatcher を
-// 落としてしまわないこと。HIGH-1 の本体）は、この e2e が無いと検証されない。
-// ここでは READY_GRACE_MS を既定値（3000ms）のまま、起動完了バナーと実機採取した
-// Claude Code 現行 UI の信頼確認ダイアログを
-// 別々の process.stdout.write（＝別の PTY チャンク）で、猶予の内側（200ms 後）に出す
-// ことで、実 PTY 上で「バナーとダイアログが別チャンクで届いても自動応答が維持される」
-// ことを固定する。
-test('起動完了バナーと信頼確認ダイアログが別チャンクで届いても、猶予内であれば自動応答する（issue #371・正常系）', async () => {
-  const port = await getFreePort();
-  const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-terminals-e2e-trust-chunk-split-'));
-  const fakeClaude = createFakeClaude(fixtureRoot, `${STDIN_ECHO_PREAMBLE}
-// 1) 起動完了相当の文言（CLAUDE_READY_PATTERN の "Welcome to Claude" に一致）を出す。
-process.stdout.write('Welcome to Claude Code!\\r\\n');
+  // ─── 正常系: バナーとダイアログが別チャンクで届いても自動応答が維持される ──────────
+  // 上の3本はどれも「自動応答が送られないこと」しか見ていないため、ゲートが常に false を
+  // 返す実装に壊れていてもすべて PASS してしまう（安藤の指摘・MEDIUM・必須2）。また、
+  // main.js の配線側（ready のチャンクを受けた時点で stopWatchingIfDone が promptWatcher を
+  // 落としてしまわないこと。HIGH-1 の本体）は、この e2e が無いと検証されない。
+  // ここでは READY_GRACE_MS を既定値（3000ms）のまま、起動完了バナーと実機採取した
+  // Claude Code 現行 UI の信頼確認ダイアログを
+  // 別々の process.stdout.write（＝別の PTY チャンク）で、猶予の内側（200ms 後）に出す
+  // ことで、実 PTY 上で「バナーとダイアログが別チャンクで届いても自動応答が維持される」
+  // ことを固定する。
+  test('起動完了バナーと信頼確認ダイアログが別チャンクで届いても、猶予内であれば自動応答する（issue #371・正常系）', async () => {
+    const port = shared.port;
+    const fixtureRoot = sharedFixture;
+    createFakeClaude(fixtureRoot, `${STDIN_ECHO_PREAMBLE}
+  // 1) 起動完了相当の文言（CLAUDE_READY_PATTERN の "Welcome to Claude" に一致）を出す。
+  process.stdout.write('Welcome to Claude Code!\\r\\n');
 
-// 2) 200ms 後、別の write（＝別の PTY チャンク）で信頼確認ダイアログを出す。
-//    READY_GRACE_MS は既定の 3000ms のまま（この spec では env を設定しない）なので、
-//    猶予の内側（200ms < 3000ms）であり、自動応答されるはず。
-setTimeout(() => {
-  process.stdout.write(${JSON.stringify(CLAUDE_CURRENT_TRUST_PROMPT)});
-}, 200);
+  // 2) 200ms 後、別の write（＝別の PTY チャンク）で信頼確認ダイアログを出す。
+  //    READY_GRACE_MS は既定の 3000ms のまま（この spec では env を設定しない）なので、
+  //    猶予の内側（200ms < 3000ms）であり、自動応答されるはず。
+  setTimeout(() => {
+    process.stdout.write(${JSON.stringify(CLAUDE_CURRENT_TRUST_PROMPT)});
+  }, 200);
 `);
-  let launched = null;
+  const launched = shared;
+  const { win } = launched;
 
-  try {
-    launched = await launchAppAndWait({
-      port,
-      prefix: 'vk-terminals-e2e-trust-chunk-split-',
-      env: {
-        // フェイク claude を PATH の先頭に置く。VK_TERMINALS_READY_GRACE_MS は
-        // 意図的に設定しない（既定の 3000ms を使う）。
-        PATH: `${fakeClaude.binDir}${path.delimiter}${process.env.PATH || ''}`,
-      },
-    });
-    const { win } = launched;
+  const created = await postNewPane(port, { noClaude: false });
+  expect(created.status).toBe(200);
+  expect(created.body && created.body.ok).toBe(true);
+  const termId = created.body.termId;
 
-    const created = await postNewPane(port, { noClaude: false });
-    expect(created.status).toBe(200);
-    expect(created.body && created.body.ok).toBe(true);
-    const termId = created.body.termId;
+  const paneId = await waitForPaneIdForTermId(win, termId);
+  expect(paneId).not.toBeNull();
 
-    const paneId = await waitForPaneIdForTermId(win, termId);
-    expect(paneId).not.toBeNull();
-
-    // 起動完了バナーの直後（別チャンク）で届いた信頼確認ダイアログにも自動応答すること。
-    await waitForBufferText(win, 'AUTO_ENTER_RECEIVED:1', paneId);
-  } finally {
-    if (launched) await closeApp(launched);
-    fs.rmSync(fixtureRoot, { recursive: true, force: true });
-  }
+  // 起動完了バナーの直後（別チャンク）で届いた信頼確認ダイアログにも自動応答すること。
+  await waitForBufferText(win, 'AUTO_ENTER_RECEIVED:1', paneId);
+});
 });

@@ -153,26 +153,3 @@ test('除外パターンに一致しない cwd のペインは、従来どおり
     await closeApp({ app, tmpRoot });
   }
 });
-
-test('設定 GUI に「入力待ち判定から除外する cwd パターン」の入力欄が表示されない', async () => {
-  const port = await getFreePort();
-  // VK_TERMINALS_SETTINGS は指定しない（ヘルパーが空文字へ中和する）ので、main は
-  // 組み込みディスクリプタ（自身の config.json 編集）を使う。
-  // 事前に値を書いておき、config.json に既存値があっても GUI 項目としては表示されないことを確認する。
-  const { app, win, tmpRoot } = await launchWaitingApp(port, {
-    waitingExcludeCwdPatterns: ['/Users/foo/excluded-project', 'sandbox'],
-  });
-  try {
-    await waitForPtyRegistration(port); // 起動完了を待つ
-
-    // 歯車ボタンから設定モーダルを開く。
-    await win.locator('#settings-btn').click();
-    await expect(win.locator('.settings-overlay')).toBeVisible();
-
-    // waitingExcludeCwdPatterns は config.json 直編集専用なので、該当ラベルの設定行は描画されない。
-    const row = win.locator('.settings-row', { hasText: '入力待ち判定から除外する cwd パターン' });
-    await expect(row).toHaveCount(0);
-  } finally {
-    await closeApp({ app, tmpRoot });
-  }
-});

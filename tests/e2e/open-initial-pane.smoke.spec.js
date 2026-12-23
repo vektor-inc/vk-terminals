@@ -2,6 +2,7 @@ const { test, expect } = require('@playwright/test');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rememberAppState, resetAppState } = require('./helpers/shared-app-state');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
 
 async function start(config = {}, options = {}) {
@@ -82,9 +83,25 @@ async function expectEmptyButtonsFit(win) {
   }
 }
 
-test('狭いペイン領域でも空画面のボタンは折り返さず収まる', async () => {
-  const launched = await start();
-  try {
+test.describe.serial('標準の空グリッドを共有', () => {
+  let shared;
+  // 初期フォーカスの確認を先に行い、以降は可視・格納 PTY と寸法を戻す。
+  test.beforeAll(async () => { shared = await start(); await rememberAppState(shared); });
+  test.afterEach(async () => { if (shared) await resetAppState(shared); });
+  test.afterAll(async () => { if (shared) await closeApp(shared); });
+  test('既定では空画面からボタンで最初のペインを追加できる', async () => {
+    const launched = shared;
+    expect(await launched.win.evaluate(() => window.VKIpc.invoke('app:get-config').then(c => c.openInitialPane))).toBe(false);
+    await expect(launched.win.locator('.grid-empty-title')).toHaveText('開いているペインはありません');
+    await expect(launched.win.locator('.grid-empty-desc')).toHaveCount(0);
+    await expect(launched.win.locator('.grid-empty-btn-secondary')).toHaveCount(0);
+    await expect(launched.win.locator('.grid-empty-btn')).not.toBeFocused();
+    await launched.win.locator('.grid-empty-btn').click();
+    await expect(launched.win.locator('.pane')).toHaveCount(1);
+  });
+
+  test('狭いペイン領域でも空画面のボタンは折り返さず収まる', async () => {
+    const launched = shared;
     // アプリの最小幅をテスト中だけ解除し、実際に狭いペイン領域を作る。
     await launched.app.evaluate(({ BrowserWindow }) => {
       const window = BrowserWindow.getAllWindows()[0];
@@ -120,12 +137,10 @@ test('狭いペイン領域でも空画面のボタンは折り返さず収ま�
       const style = getComputedStyle(button);
       return { fontSize: style.fontSize, paddingLeft: style.paddingLeft, paddingRight: style.paddingRight };
     })).toEqual({ fontSize: '13px', paddingLeft: '16px', paddingRight: '16px' });
-  } finally { await closeApp(launched); }
-});
+  });
 
-test('広いウィンドウでもサイドパネルでグリッドが狭まればボタンを縦に揃える', async () => {
-  const launched = await start();
-  try {
+  test('広いウィンドウでもサイドパネルでグリッドが狭まればボタンを縦に揃える', async () => {
+    const launched = shared;
     // サイドバーとアプリ内ブラウザを開き、ウィンドウ幅を保ったままグリッドだけを狭める。
     // 1010pxでは既定330pxの左サイドバーと360pxのブラウザを併存でき、中央320pxを残せる。
     await launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1010, 640));
@@ -144,25 +159,10 @@ test('広いウィンドウでもサイドパネルでグリッドが狭まれ�
         && Math.abs(first.right - second.right) <= 1;
     })).toBe(true);
     await expectEmptyButtonsFit(launched.win);
-  } finally { await closeApp(launched); }
-});
+  });
 
-test('既定では空画面からボタンで最初のペインを追加できる', async () => {
-  const launched = await start();
-  try {
-    expect(await launched.win.evaluate(() => window.VKIpc.invoke('app:get-config').then(c => c.openInitialPane))).toBe(false);
-    await expect(launched.win.locator('.grid-empty-title')).toHaveText('開いているペインはありません');
-    await expect(launched.win.locator('.grid-empty-desc')).toHaveCount(0);
-    await expect(launched.win.locator('.grid-empty-btn-secondary')).toHaveCount(0);
-    await expect(launched.win.locator('.grid-empty-btn')).not.toBeFocused();
-    await launched.win.locator('.grid-empty-btn').click();
-    await expect(launched.win.locator('.pane')).toHaveCount(1);
-  } finally { await closeApp(launched); }
-});
-
-test('0 枚から API で追加し、最後のペインを閉じると空画面に戻る', async () => {
-  const launched = await start();
-  try {
+  test('0 枚から API で追加し、最後のペインを閉じると空画面に戻る', async () => {
+    const launched = shared;
     const created = await post(launched.port, '/api/new-pane', { noClaude: true });
     expect(created.status).toBe(200);
     expect(created.body.termId).toBeTruthy();
@@ -171,7 +171,8 @@ test('0 枚から API で追加し、最後のペインを閉じると空画面�
     expect(closed.status).toBe(200);
     await expect(launched.win.locator('.grid-empty-title')).toHaveText('開いているペインはありません');
     await expect(launched.win.locator('.grid-empty-btn')).toBeFocused();
-  } finally { await closeApp(launched); }
+  });
+
 });
 
 test('追加ペインは最初のペインが無くても開く', async () => {

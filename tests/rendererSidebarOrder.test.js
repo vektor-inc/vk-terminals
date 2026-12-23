@@ -153,3 +153,40 @@ for (const [id, name] of [['sidebar-settings', '設定'], ['sidebar-help', '使�
     }
   });
 }
+
+// 本番の境界要素と親子関係を使い、再適用による付け直しを監視する。
+test('既定順の再適用は対象外の入れ物を越えてDOMを移動しない', (t) => {
+  const { JSDOM } = require('jsdom');
+  const { window } = new JSDOM('<body></body>');
+  t.after(() => window.close());
+  const { document } = window;
+  const node = (id, className = '') => Object.assign(document.createElement('div'), { id, className });
+  const context = vm.createContext({
+    window, document, MutationObserver: window.MutationObserver, queueMicrotask() {},
+    getComputedStyle: window.getComputedStyle,
+    VKSidebarOrder: { ...order, read: () => [], write() {} },
+    createSidebarUsageCard: () => node('sidebar-usage', 'sidebar-usage'),
+    createSidebarCodexUsageCard: () => node('sidebar-codex-usage', 'sidebar-usage'),
+    createSidebarSettingsCard: () => node('sidebar-settings'),
+    createResidentAgentsGroup: () => node('resident-agents'),
+    createTaskListContainer: () => node('task-list'),
+    createPaneStashContainer: () => node('pane-stash'), createSidebarResizer: () => node('sidebar-resizer'),
+    helpEntryEnabled: false,
+  });
+  vm.runInContext(fs.readFileSync(require.resolve('../renderer/sidebarOrder'), 'utf8'), context);
+  context.VKSidebarReorder = window.VKSidebarReorder;
+  const source = fs.readFileSync(require.resolve('../renderer/app'), 'utf8');
+  vm.runInContext(source.match(/^function createSidebar\([\s\S]*?^}/m)[0], context);
+  document.body.appendChild(context.createSidebar());
+  const nav = document.getElementById('sidebar-menu');
+  const observer = new window.MutationObserver(() => {});
+  observer.observe(nav, { childList: true });
+  t.after(() => observer.disconnect());
+  window.VKSidebarReorder.refresh();
+  window.VKSidebarReorder.refresh();
+  assert.equal(observer.takeRecords().length, 0);
+  assert.equal(document.getElementById('sidebar-settings').previousElementSibling.className, 'sidebar-menu-inner');
+  assert.deepEqual([...nav.children].slice(0, 3).map(node => node.id || node.className),
+    ['sidebar-config-read-error', 'sidebar-restart-required', 'sidebar-menu-inner']);
+  assert.equal(document.getElementById('addon-widget-lists').parentElement, nav);
+});

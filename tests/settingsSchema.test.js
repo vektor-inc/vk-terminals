@@ -393,3 +393,35 @@ test('applyGpuAutoLabel: 自分の項目以外のキー（constructor など）�
     assert.equal(applyGpuAutoLabel(descriptor, state), descriptor);
   }
 });
+
+// 値が存在しても直編集専用のキーを設定行として描かない。
+test('設定 GUI に「入力待ち判定から除外する cwd パターン」の入力欄が表示されない', (t) => {
+  const vm = require('node:vm');
+  const { JSDOM } = require('jsdom');
+  const { window } = new JSDOM('<body></body>');
+  t.after(() => window.close());
+  const source = fs.readFileSync(require.resolve('../renderer/app'), 'utf8');
+  const names = ['escText', 'escAttr', 'renderSettingsField'];
+  const context = vm.createContext({
+    document: window.document,
+    ...require('../renderer/settingsComboField'), ...require('../renderer/apiServerStatus'), ...require('../renderer/settingsLinesField'),
+  });
+  const contentRenderer = source.slice(source.indexOf('const SETTINGS_COPY_LABEL_MAX'), source.indexOf('// 設定モーダルの二重オープン'));
+  const fieldRenderer = names.map(name => {
+    const match = source.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^}', 'm'));
+    assert.ok(match, name + ' が見つかりません');
+    return match[0];
+  }).join('\n');
+  vm.runInContext(contentRenderer + '\n' + fieldRenderer, context);
+  const descriptor = buildBuiltinSettingsDescriptor({ targetPath: '/app/config.json' });
+  const values = { waitingExcludeCwdPatterns: ['/Users/foo/excluded-project', 'sandbox'] };
+  const fields = descriptor.groups.flatMap(group => group.fields);
+  assert.equal(fields.some(field => field.key === 'waitingExcludeCwdPatterns'), false);
+  const entries = fields.map((field, index) => ({ field, id: 'field-' + index }));
+  window.document.body.innerHTML = fields.map((field, index) => context.renderSettingsField(field, values[field.key], entries[index].id)).join('')
+    + descriptor.tabs.map(tab => ['content', 'contentAfter'].map(key => context.renderSettingsTabContent(tab[key], new Map(), { fieldValues: values }, entries)).join('')).join('');
+  assert.ok(window.document.querySelectorAll('.settings-row').length > 0);
+  assert.equal([...window.document.querySelectorAll('.settings-row')].filter(row => row.textContent.includes('入力待ち判定から除外する cwd パターン')).length, 0);
+  assert.equal(window.document.body.textContent.includes('入力待ち判定から除外する cwd パターン'), false);
+  assert.equal(entries.some(entry => entry.field.key === 'waitingExcludeCwdPatterns'), false);
+});

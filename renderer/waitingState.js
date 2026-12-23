@@ -487,6 +487,27 @@ function isOutputQuiescent({ now, lastOutputTime, quiescenceMs = WAITING_QUIESCE
   return now - (lastOutputTime || 0) >= quiescenceMs;
 }
 
+// 本文の許可文言を質問 UI と誤認すると、処理再開後も入力待ちが残る（#784）。
+function hasCodexQuestionUi(screen) {
+  // 本文中のコード引用は、操作できる質問として扱わない。
+  let fence = null;
+  const lines = screen.split('\n').map(line => {
+    const marker = line.match(/^[ \t]*(`{3,}|~{3,})/);
+    if (marker) { fence = fence === marker[1][0] ? null : fence || marker[1][0]; return '[code quote]'; }
+    return fence === null ? line : '[code quote]';
+  });
+  const tail = lines.slice(-STRUCTURAL_WAITING_TAIL_LINES).join('\n');
+  if (CODEX_QUEUED_QUESTION.test(tail)) return true;
+  while (lines.length && !lines.at(-1).trim()) lines.pop();
+  const footer = lines.pop()?.trim() || '';
+  if (!/^(?:enter[ \t]+submit[ \t]+⌃\][ \t]+skip[ \t]+⇧→[ \t]+main[ \t]+prompt|tab[ \t]+to[ \t]+add[ \t]+notes[ \t]*\|[ \t]*enter[ \t]+to[ \t]+submit[ \t]+answer[ \t]*\|[ \t]*esc[ \t]+to[ \t]+interrupt)$/i.test(footer)) return false;
+  // フッター直前の選択肢の塊だけを認める。
+  while (lines.length && !lines.at(-1).trim()) lines.pop();
+  let options = 0;
+  while (lines.length && /^[ \t]*(?:›[ \t]*)?\d+\.[ \t]+\S/.test(lines.at(-1))) { lines.pop(); options++; }
+  return options >= 2;
+}
+
 // 判定に使うバッファを、判定の種類で使い分ける（issue vektor-inc/vk-orchestrator#212）。
 //   - 静止評価（quiescent = true / 出力が止まっている）
 //       画面に残っているダイアログを拾う必要があるため、直近ウィンドウ全体
@@ -504,7 +525,7 @@ function isOutputQuiescent({ now, lastOutputTime, quiescenceMs = WAITING_QUIESCE
 //   見直して再点灯するため、状態は自己修復する（ビープはクールダウンで抑止される）。
 function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer, liveScreen = null }) {
   // Codex の質問 UI は、文字のない継続出力でも画面に残る。履歴ではなく現在画面を根拠にする。
-  if (liveScreen && findManagedStructuralWaitingMatch(liveScreen) !== null) return liveScreen;
+  if (liveScreen && hasCodexQuestionUi(liveScreen)) return liveScreen;
   return (quiescent ? fullBuffer : recentBuffer) || '';
 }
 

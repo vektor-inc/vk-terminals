@@ -1626,3 +1626,14 @@ test('Codex の実画面: 非静止の評価をまたいで質問待ちを保ち
   const buffer = selectWaitingBuffer({ quiescent: false, fullBuffer: screen, recentBuffer: answered, liveScreen: answered });
   assert.equal(nextWaitingState({ prev: true, matches: matchesWaiting(buffer), excluded: false, quiescent: false }), false);
 });
+
+// #784 A2・U1: 現在画面を使えるのは専用の質問 UI だけ。
+for (const { name, screen, accept } of require('./fixtures/codexQuestionScreens')) {
+  test(`Codex 現在画面の受理表: ${name}`, () => {
+    for (const recentBuffer of ['', 'working heartbeat']) {
+      const buffer = selectWaitingBuffer({ quiescent: false, fullBuffer: screen, recentBuffer, liveScreen: screen });
+      assert.equal(buffer, accept ? screen : recentBuffer);
+      assert.equal(nextWaitingState({ prev: true, matches: matchesWaiting(buffer), excluded: false, quiescent: false }), accept);
+    }
+  });
+}

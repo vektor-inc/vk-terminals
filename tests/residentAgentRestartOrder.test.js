@@ -20,7 +20,7 @@ const gate = () => { let open; const promise = new Promise(resolve => { open = r
 const SHELL = 100;
 
 // 1つのアプリの起動に当たるもの。shared を渡すと、同じフォルダ・ペインのまま、ランタイムとアダプターだけを作り直す（アプリの終了のあとの起動）。
-function world(t, shared = null) {
+function world(t, shared = null, handoffDeps = null) {
   const directory = shared?.directory || fs.mkdtempSync(path.join(os.tmpdir(), 'resident-order-'));
   if (!shared) t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
@@ -69,7 +69,7 @@ function world(t, shared = null) {
     },
     getStartupDir: () => directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => new Map() });
-  const runtime = createResidentRuntime({ files, ...adapter, notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
+  const runtime = createResidentRuntime({ files, ...adapter, ...(handoffDeps ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
     screen: async () => { state.screens++; await state.screenGate?.promise; return state.snapshot || idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
   adapter.setRuntime(runtime);
@@ -550,6 +550,57 @@ for (const mode of ['draft', 'running', 'composing']) {
     assert.equal(restored.state.restarts, 0);
     restored.state.snapshot = null;
     await restored.runtime.tick();
+    assert.equal(restored.state.restarts, 1);
+  });
+}
+
+// #784 A1: 保存済みの確認待ちは、書きかけの保護と分けて移行する。
+for (const draft of [false, true]) {
+  test(`確認待ちあり・${draft ? '書きかけありなら延期' : '入力欄が空なら1回だけ移行'}し、移行後に引き継ぎを再開する`, async t => {
+    const w = world(t);
+    const original = await boot(w);
+    const ticket = path.join(w.directory, 'resident-agents', w.launchFiles()[0]);
+    const config = JSON.parse(fs.readFileSync(ticket, 'utf8'));
+    delete config.restrictionVersion;
+    fs.writeFileSync(ticket, JSON.stringify(config), { mode: 0o600 });
+    w.files.save({ ...w.files.read('one'), handoffRequestPending: {
+      requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', token: original.token, at: 1,
+    } });
+    const requests = [];
+    let percent = 10;
+    const restored = world(t, w, {
+      measure: async () => ({ percent }), threshold: () => 50, removeSummaries() {},
+      requestSummary: async request => { requests.push(request); return 'delivered'; },
+      readSummary: async () => ({ ok: false, reason: 'missing' }), humanInput: { mark: () => 0, changedSince: () => false },
+    });
+    restored.state.time = 200_000;
+    if (draft) {
+      restored.state.snapshot = idle(1);
+      restored.state.snapshot.lines[1].text = '❯ draft';
+      restored.state.snapshot.cursorX = 7;
+    }
+    await restored.runtime.reconcile({ agents: [agent()], error: '' });
+    for (let i = 0; i < 20; i++) await restored.runtime.tick();
+    assert.equal(restored.state.restarts, draft ? 0 : 1);
+    assert.equal(requests.length, 0, '確認待ちの間も移行直後も、要約を勝手に再送しない');
+    if (draft) {
+      assert.ok(restored.files.read('one').handoffRequestPending);
+      await restored.runtime.reconcile({ agents: [agent('変更')], error: '' });
+      assert.equal(restored.state.restarts, 0, '定義編集でも書きかけを保護する');
+      restored.state.snapshot = null;
+      await restored.runtime.tick();
+      await restored.runtime.tick();
+    }
+    assert.equal(restored.state.restarts, 1);
+    assert.equal(restored.view().conversationId, original.conversationId);
+    assert.equal(restored.files.read('one').handoffRequestPending, undefined, '新しい CLI の世代を照合し確認待ちを外す');
+    // 次に基準へ達したときは、新しい依頼を1回だけ送れる。
+    percent = 60;
+    restored.state.time += 31_000;
+    await restored.runtime.tick();
+    assert.equal(requests.length, 1);
+    await restored.runtime.tick();
+    assert.equal(requests.length, 1);
     assert.equal(restored.state.restarts, 1);
   });
 }

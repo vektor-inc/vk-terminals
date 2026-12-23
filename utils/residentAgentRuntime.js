@@ -394,7 +394,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (entry.record.termId && entry.record.definitionHash !== definitionHash(entry.desired)) {
       const revision = entry.revision;
       // 旧 CLI の移行だけを延期し、定義編集後の復旧を妨げない。
-      if (entry.sendLock || (entry.restrictionChanged && (entry.record.handoff || entry.record.handoffRequestPending))) return;
+      if (entry.sendLock || (entry.restrictionChanged && entry.record.handoff)) return;
       const snapshot = await screen(entry.record.termId);
       // 既存の入力枠・状態判定を再利用し、書きかけや不明時には触れない。
       if (!current(entry, revision) || entry.sendLock || (entry.restrictionChanged && snapshot?.composing === true) || targetReason(snapshot, now()) !== null

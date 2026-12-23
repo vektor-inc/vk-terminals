@@ -2,6 +2,8 @@
 
 - [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）
 
+- [ 開発環境 ] 作業ペインを開くツールの引数・フォルダ検証部品と単体テストを追加（ツール本体は未接続、[#782](https://github.com/vektor-inc/vk-terminals/issues/782)）
+
 ## 1.119.2
 
 - [ 仕様変更 ] 常駐エージェントのカードから役割を省き、停止・再開ボタンを小型化。定義一覧の枠線と選択時の文字位置を調整（[#776](https://github.com/vektor-inc/vk-terminals/issues/776)）

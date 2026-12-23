@@ -310,3 +310,26 @@ test('モーダル中の最新更新を保持し、取り除かれたら残っ�
   layer.children[0].querySelector('.vk-toast-close').click(1);
   assert.equal(vm.runInNewContext('latestInternalBrowserDownloadKey', context), 'download-2');
 });
+
+// 集約と Finder 失敗の共存を実装の通知描画で確かめ、寸法・操作は E2E に残す。
+test('集約された削除失敗と Finder の失敗を同じ通知で読み上げる', async () => {
+  const { context, layer } = setup(async () => false);
+  context.notify({ status: 'failed', filename: 'first.txt', cleanupFailed: true });
+  context.notify({ status: 'failed', filename: 'second.txt', cleanupFailed: true });
+  context.notify({ status: 'completed', filename: 'saved.txt', id: 1 });
+  assert.equal(layer.children.length, 2);
+  const [cleanup, completed] = layer.children;
+  assert.match(cleanup.querySelector('.vk-toast-message').textContent, /2件/);
+  assert.match(cleanup.querySelector('.vk-toast-message').textContent, /すべて確認してください/);
+  context.notify({ status: 'session-closed' });
+  const finder = completed.querySelector('.vk-toast-show-download');
+  finder.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(completed.querySelector('.vk-toast-message').textContent, /Finder で表示できませんでした/);
+  assert.match(completed.querySelector('.vk-toast-message').textContent, /もう一度お試しください/);
+  assert.equal(completed['aria-live'], 'polite');
+  assert.equal(finder.hidden, false);
+  assert.equal(completed.querySelector('.vk-download-notice-actions').hidden, false);
+  assert.equal(layer.children.length, 2);
+  assert.equal(layer.children[0], cleanup);
+});

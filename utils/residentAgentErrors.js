@@ -5,6 +5,7 @@ function residentMessage(reason, engine) {
   const name = engine === 'codex' ? 'Codex' : 'Claude Code';
   switch (reason) {
     case 'cli-missing': return `${name} が見つかりません。インストールと PATH を確認してから、サイドバーの「再開」を押してください。`;
+    case 'restriction-unconfirmed': return 'Codex の操作の制限を確認できないため、起動しませんでした。Codex の設定（組織の管理設定を含む）と CLI の版を確かめてから、サイドバーの「再開」を押してください。';
     case 'claude-outdated': return 'Claude Code が古いため起動できません。最新版に更新してから、サイドバーの「再開」を押してください。';
     case 'duplicate-panes': return '同じ定義のペインが複数見つかりました。この定義を削除して保存し、アプリを起動し直してから定義を作り直してください。';
     case 'record-corrupt': return '常駐エージェントの実行記録が壊れています。この定義を削除して、作り直してください。';

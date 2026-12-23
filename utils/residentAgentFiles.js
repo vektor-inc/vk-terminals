@@ -179,10 +179,20 @@ function paneAccessArguments(engine, paneAccess) {
   return args;
 }
 
+/** Codex の起動前確認と本体に渡す権限設定を作る。 */
+function codexPermissionArguments({ instructionsFile, permissionProfile }) {
+  if (typeof permissionProfile !== 'string' || permissionProfile.length !== 45 || !/^vkt_resident_[a-f0-9]{32}$/.test(permissionProfile)) throw new Error('invalid resident permission profile');
+  if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
+  const deniedPath = path.join(path.dirname(instructionsFile), '.codex-resident-denied');
+  return ['-c', `default_permissions=${JSON.stringify(permissionProfile)}`, '-c',
+    `permissions={${permissionProfile}={filesystem={":root"="read",${JSON.stringify(deniedPath)}="deny"},network={enabled=false}}}`,
+    '-c', 'approval_policy="never"'];
+}
+
 /** シェル文字列へ内容を埋め込まず、spawn に渡す引数配列を作る。 */
 function buildResidentArguments({ engine, model, instructionsFile, conversationId = null,
   sessionId, defaultModel, definitionChanged = false, supportsSnapshot = false, paneAccess = null,
-  backgroundWorkSettingsPath = null, handoffFile = null }) {
+  backgroundWorkSettingsPath = null, handoffFile = null, permissionProfile }) {
   if (!['claude', 'codex'].includes(engine) || typeof model !== 'string' || (model && !isValidModelForEngine(engine, model))) throw new Error('invalid resident engine/model');
   if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('invalid resident conversation');
   let selectedModel = model;
@@ -215,13 +225,9 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
   }
   // resume の位置引数より後でも効く CLI オプションを最後に固定する。
   if (engine === 'codex') {
-    // 利用者の許可設定があっても読み取り専用を保つ。
-    const deniedPath = path.join(path.dirname(instructionsFile), '.codex-resident-denied');
-    args.push('-c', 'default_permissions="vkt_resident"', '-c',
-      `permissions={vkt_resident={filesystem={":root"="read",${JSON.stringify(deniedPath)}="deny"},network={enabled=false}}}`);
+    args.push(...codexPermissionArguments({ instructionsFile, permissionProfile }));
   }
   if (engine === 'codex') args.push('--ask-for-approval', 'never',
-    '-c', 'approval_policy="never"',
     '-c', 'agents.enabled=false', '--disable', 'multi_agent', '--disable', 'multi_agent_v2');
   if (engine === 'codex') args.push('--no-daemon');
   if (engine === 'claude') {
@@ -237,4 +243,4 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
   return args;
 }
 
-module.exports = { RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord };
+module.exports = { codexPermissionArguments, RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord };

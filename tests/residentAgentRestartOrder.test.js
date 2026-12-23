@@ -511,24 +511,26 @@ test('A89: 停止済みの記録にほかの理由（起動の失敗・復元の
   }
 });
 
-test('旧起動票は会話を保ち一度だけ制限付きに移行する', async t => {
-  const w = world(t);
-  const original = await boot(w);
-  // 更新前から残る起動票には制限の版がない。
-  const ticket = path.join(w.directory, 'resident-agents', w.launchFiles()[0]);
-  const config = JSON.parse(fs.readFileSync(ticket, 'utf8'));
-  delete config.restrictionVersion;
-  fs.writeFileSync(ticket, JSON.stringify(config), { mode: 0o600 });
-  const restored = world(t, w);
-  await restored.runtime.reconcile({ agents: [agent()], error: '' });
-  await restored.runtime.tick();
-  assert.equal(restored.state.restarts, 1);
-  assert.equal(restored.view().conversationId, original.conversationId);
-  const next = JSON.parse(fs.readFileSync(path.join(w.directory, 'resident-agents', restored.launchFiles()[0]), 'utf8'));
-  assert.equal(next.restrictionVersion, RESTRICTION_VERSION);
-  await restored.runtime.tick();
-  assert.equal(restored.state.restarts, 1);
-});
+for (const restrictionVersion of [undefined, 1]) {
+  test(`制限版 ${restrictionVersion} の旧起動票は会話を保ち一度だけ制限付きに移行する`, async t => {
+    const w = world(t);
+    const original = await boot(w);
+    // 版がない起動票と版1の起動票を復元する。
+    const ticket = path.join(w.directory, 'resident-agents', w.launchFiles()[0]);
+    const config = JSON.parse(fs.readFileSync(ticket, 'utf8'));
+    config.restrictionVersion = restrictionVersion;
+    fs.writeFileSync(ticket, JSON.stringify(config), { mode: 0o600 });
+    const restored = world(t, w);
+    await restored.runtime.reconcile({ agents: [agent()], error: '' });
+    await restored.runtime.tick();
+    assert.equal(restored.state.restarts, 1);
+    assert.equal(restored.view().conversationId, original.conversationId);
+    const next = JSON.parse(fs.readFileSync(path.join(w.directory, 'resident-agents', restored.launchFiles()[0]), 'utf8'));
+    assert.equal(next.restrictionVersion, RESTRICTION_VERSION);
+    await restored.runtime.tick();
+    assert.equal(restored.state.restarts, 1);
+  });
+}
 
 // 書きかけ・処理中・変換中には、更新前の CLI も終了させない。
 for (const mode of ['draft', 'running', 'composing']) {

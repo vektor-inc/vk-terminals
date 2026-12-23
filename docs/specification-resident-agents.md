@@ -387,7 +387,7 @@ Claude Code は所有権と世代を確認した SessionStart フックでIDを�
 入口は、起動引数だけで常駐へ渡す。利用者の `~/.claude`・`~/.codex` の設定ファイルは書き換えない。
 
 - Claude Code: `--mcp-config=<JSON>`（サーバー名 `vk_terminals_panes`）と `--allowedTools=mcp__vk_terminals_panes__list_panes,mcp__vk_terminals_panes__read_pane,mcp__vk_terminals_panes__send_to_pane`（#734 で、相談ルームの `post_to_room`・`read_room_thread`・`list_room_threads` の 3 つが同じ形で足される）。`--strict-mcp-config` は付けず、利用者の他の MCP とその許可は残る。`--allowedTools` は既存の許可に足されるだけで、入口のツール名以外は許可しない。
-- Codex: `-c mcp_servers.vk_terminals_panes.command / args / env` と、3 つのツールそれぞれの `-c mcp_servers.vk_terminals_panes.tools.<ツール>.approval_mode="approve"`。常駐の承認方針・サンドボックスは下記 #784 の制限を必須とする。ネットワーク設定は変更しない。MCP サーバーは Codex のコマンド用サンドボックスの外で動くため、サンドボックス（read-only を含む）の下でも本体へ届く。
+- Codex: `-c mcp_servers.vk_terminals_panes.command / args / env` と、3 つのツールそれぞれの `-c mcp_servers.vk_terminals_panes.tools.<ツール>.approval_mode="approve"`。常駐の承認方針・サンドボックスは下記 #784 の制限を必須とする。コマンドのネットワークは #784 の制限で無効にする。MCP サーバーは Codex のコマンド用サンドボックスの外で動くため、サンドボックス（read-only を含む）の下でも本体へ届く。
 - 可変長の引数が、後ろの位置引数（引き継ぎの最初の発言）を飲み込まないよう、Claude Code の引数は必ず `=` の形で 1 つの値として渡す（`--allowedTools a b c <発言>` の形だと、発言が許可の値として読まれる）。
 - 会話の再開（`--resume`・`codex resume`）でも同じ引数を付ける。会話の引き継ぎ（#731）で新しい CLI に切り替わったあとも同じ。
 
@@ -901,15 +901,17 @@ GitHub の失敗は stderr の HTTP 番号を優先し、401 は認証、403・4
 `utils/residentAgentFiles.js` の `buildResidentArguments` が、制限・MCP・アプリの settings・引き継ぎの最初の発言を一括して組み立てる。ランナーが別経路で引数を付け足さない。新規、停止からの再開、定義編集、要約を依頼する元の会話、新しい会話と元へ戻す再開のすべてがこの関数の制限を使う。起動引数やアプリの設定を準備できない場合は起動失敗とし、制限を省く代替起動はしない。
 
 - Claude Code: `--tools=Read,Glob,Grep,WebFetch,WebSearch,AskUserQuestion,ToolSearch`。許可リストではなく組み込みツールの存在を絞るため、permissions.allow・defaultMode・独自エージェントで Write / Edit / Bash / Agent / Task を復活させない。`AskUserQuestion` は利用者への確認用、`ToolSearch` は遅延読み込みされた専用 MCP や利用者の MCP を見つけるために含める。可変長引数は `=` で一つの値にする。アプリが準備した settings ファイルをそのまま渡し、SessionStart による会話 ID の追跡と statusline による使用量の測定を有効にする。
-- Codex: `--ask-for-approval never -c approval_policy="never" -c default_permissions="vkt_resident"` と `-c permissions={vkt_resident={filesystem={":root"="read","<アプリ管理領域>/.codex-resident-denied"="deny"},network={enabled=false}}}` を渡す。利用者の許可設定があっても読み取り専用を保つ。専用の拒否パスは役割ファイルと同じアプリ管理領域に予約し、知識ファイルには使わない。`--sandbox` / `sandbox_mode` は併用しない。`-c agents.enabled=false --disable multi_agent --disable multi_agent_v2 --no-daemon` も渡す。モデル生成コマンドは OS の読み取り専用サンドボックス内で実行する。再開の TUI は `resume <会話ID>` の後に同じ制限を渡す。制限の版は2とし、既存の起動にも更新を反映する。
+- Codex: `--ask-for-approval never -c approval_policy="never" -c default_permissions="<起動ごとの権限名>"` と `-c permissions={<起動ごとの権限名>={filesystem={":root"="read","<アプリ管理領域>/.codex-resident-denied"="deny"},network={enabled=false}}}` を渡す。権限名は起動ごとに `vkt_resident_` と32桁の乱数から作り、起動票には保存しない。専用の拒否パスは役割ファイルと同じアプリ管理領域に予約し、知識ファイルには使わない。`--sandbox` / `sandbox_mode` は併用しない。`-c agents.enabled=false --disable multi_agent --disable multi_agent_v2 --no-daemon` も渡す。モデル生成コマンドは OS の読み取り専用サンドボックス内で実行する。再開の TUI は `resume <会話ID>` の後に同じ制限を渡す。制限の版は2とし、既存の起動にも更新を反映する。
 - `--strict-mcp-config`・`--restricted` は使わず、利用者の MCP を保持する。利用者が追加した MCP とフックは今までどおり動作する。利用者自身が用意したコマンドであるフックは、利用者の MCP と同じ扱いとし、書き込みを含めてこの組み込み操作制限の対象外。ただし、許可設定やフックの allow 応答で、除いた組み込みツールや Codex の read-only を解除できてはならない。
 - 引き継ぎファイルはアプリ側で作る。常駐はそのファイルを読み、指定の応答形式で要約・受領確認する。
+
+Codex は新規・再開・定義編集・会話の引き継ぎのすべてで、本体の起動前に同じ権限引数・作業フォルダ・環境の `app-server` に一時会話を問い合わせる。専用 MCP の引数は確認には渡さない。応答の権限名が今回の名前と一致し、継承先がなく、サンドボックスが読み取り専用、承認方針が `never` の場合だけ起動する。不一致・エラー・時間切れ・途中終了・応答形式の違いは起動失敗とし、本体を起動しない。確認用プロセスは終了させ、確認の会話記録は残さない。利用者設定の MCP は確認時にも起動する場合がある。既定モデルの検証はモデル未指定の再開時に行う。
 
 ### 権限プロファイルの実機確認（2026-12-24）
 
 Codex CLI 0.178.0 を一時 HOME / CODEX_HOME と localhost の偽 Responses サーバーで確認した。実 AI と利用者の認証情報は使用しない。利用者の許可設定があっても読み取り専用を保つことを確認した。新規起動と再開の exec・TUI で書き込みを拒否した。複合コマンド、通常の書き込み、apply_patch のコマンド経路、権限の引き上げも拒否した。apply_patch とサブエージェントのツール呼び出しは利用不可だった。
 
-利用者側の別の権限プロファイル、同名の権限設定、danger-full-access、ネットワーク許可、およびプロジェクト設定を置いた確認でも読み取り専用を保った。読み取り・検索、作業フォルダ外の知識ファイルの読み取り、専用 MCP と同じ名前のテストサーバーへの呼び出しは成功した。モデル生成コマンドからの localhost 接続は拒否され、ネットワークを制限する方針は維持した。専用 MCP のアプリ本体までの実接続は今回の確認には含めない。
+起動ごとに名前を変える実装で、利用者側・プロジェクト側に権限設定を置いた場合と許可ルールがある場合を再確認し、新規・再開とも書き込みを拒否した。読み取り・検索、作業フォルダ外の知識ファイルの読み取り、専用 MCP と同じ名前のテストサーバーへの呼び出しは成功した。モデル生成コマンドからの localhost 接続は拒否され、ネットワークを制限する方針は維持した。隔離した実アプリの専用 MCP へ接続し、`list_panes` の成功を確認した。
 
 公式ソース rust-v0.178.0 の config/mod.rs・config/permissions.rs・exec_policy.rs・tools/sandboxing.rs・tools/runtimes/{unified_exec,apply_patch}.rs・tools/handlers/apply_patch.rs を確認し、設定の優先順位、再開時の権限、シェル・環境設定、追加権限、パッチ経路を点検した。プロファイル設定の指定自体は受け付けられない仕様もソースで確認した。利用者の MCP とフックは合意どおり制限対象外とする。
 

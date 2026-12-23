@@ -13,12 +13,12 @@ const fs = require('fs'), path = require('path'), crypto = require('crypto');
 const args = process.argv.slice(2), engine = path.basename(process.argv[1]);
 if (args.includes('--help')) { console.log('--system-prompt-snapshot'); process.exit(0); }
 if (args[0] === 'app-server') {
-  require('readline').createInterface({input:process.stdin}).on('line', line => { const v=JSON.parse(line); if(v.id) console.log(JSON.stringify({id:v.id,result:v.id===2?{model:'gpt-5.4'}:{}})); });
+  require('readline').createInterface({input:process.stdin}).on('line', line => { const v=JSON.parse(line); if(v.id) console.log(JSON.stringify({id:v.id,result:v.id===2?{model:'gpt-5.4',activePermissionProfile:{id:JSON.parse(args.find(a=>a.startsWith('default_permissions=')).split('=').slice(1).join('=')),extends:null},sandbox:{type:'readOnly'},approvalPolicy:'never'}:{}})); });
 } else {
 const resident = args.includes('--append-system-prompt-file') || args.some(a=>a.startsWith('developer_instructions='));
 // 実ペインへ渡された引数に制限がなければ、偽 CLI も起動を拒否する。
 if (resident && engine === 'claude' && !args.some(a=>a.startsWith('--tools=Read,Glob,Grep,WebFetch,WebSearch,AskUserQuestion,ToolSearch'))) process.exit(87);
-if (resident && engine === 'codex' && (!args.includes('default_permissions="vkt_resident"') || !args.includes('never') || !args.includes('agents.enabled=false') || !args.includes('multi_agent') || !args.includes('multi_agent_v2'))) process.exit(87);
+if (resident && engine === 'codex' && (!args.some(a=>/^default_permissions="vkt_resident_[a-f0-9]{32}"$/.test(a)) || !args.includes('never') || !args.includes('agents.enabled=false') || !args.includes('multi_agent') || !args.includes('multi_agent_v2'))) process.exit(87);
 
 if (!resident) { setInterval(()=>{},1000); } else {
 let id = args.includes('--resume') ? args[args.indexOf('--resume')+1] : args[0]==='resume' ? args[1] : args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : crypto.randomUUID();
@@ -63,7 +63,7 @@ for (const engine of ['claude', 'codex']) {
       expect(launches(tmpHome)).toHaveLength(1);
       const launchArgs = launches(tmpHome)[0].args;
       if (engine === 'claude') expect(launchArgs).toContain('--tools=Read,Glob,Grep,WebFetch,WebSearch,AskUserQuestion,ToolSearch');
-      else expect(launchArgs).toEqual(expect.arrayContaining(['default_permissions="vkt_resident"', '--ask-for-approval', 'never', 'agents.enabled=false', 'multi_agent', 'multi_agent_v2']));
+      else expect(launchArgs).toEqual(expect.arrayContaining([expect.stringMatching(/^default_permissions="vkt_resident_[a-f0-9]{32}"$/), '--ask-for-approval', 'never', 'agents.enabled=false', 'multi_agent', 'multi_agent_v2']));
       const first = (await states(win))[0];
       expect(first.status).toBe('running');
       const instructionName = fs.readdirSync(path.join(tmpHome, '.vk-terminals/resident-agents')).find(name => name.endsWith('.md'));

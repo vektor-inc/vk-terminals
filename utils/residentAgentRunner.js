@@ -1,40 +1,53 @@
 'use strict';
 // ペインにはこのランナーと 0600 の起動票のパスだけを渡す。
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const { listProcessTable } = require('./agentLifecycle');
 const { residentMessage } = require('./residentAgentErrors');
 const { spawn, execFileSync } = require('node:child_process');
-const { atomicWrite, buildResidentArguments, readPrivateJson } = require('./residentAgentFiles');
-const { isValidConversationId, isValidModelForEngine } = require('../renderer/claudeModel');
+const { atomicWrite, buildResidentArguments, codexPermissionArguments, readPrivateJson } = require('./residentAgentFiles');
+const { isValidConversationId } = require('../renderer/claudeModel');
 
-/** 設定を読む代わりに、CLI が解決した既定モデルを空の一時会話から問い合わせる。 */
-function resolveCodexDefault(cwd) {
+/** 空の一時会話で、実際の権限と CLI が選ぶモデルを起動前に確かめる。 */
+function checkCodexLaunch({ cwd, permissionArguments, permissionProfile, env = process.env }) {
   return new Promise((resolve, reject) => {
-    const child = spawn('codex', ['app-server'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('codex', ['app-server', ...permissionArguments], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     let buffer = '';
     let settled = false;
-    const finish = (error, model) => {
+    const finish = (error, result) => {
       if (settled) return;
-      settled = true; clearTimeout(timer); child.stdin.destroy(); child.kill();
-      error ? reject(error) : resolve(model);
+      settled = true; clearTimeout(timer); child.stdin.destroy();
+      // 終了を確かめてから本体へ進み、応答後も残る確認プロセスを作らない。
+      const complete = () => error ? reject(error.code === 'ENOENT' ? error : Object.assign(error, { reason: 'restriction-unconfirmed' })) : resolve(result);
+      if (child.exitCode !== null || child.signalCode !== null || !child.pid) return complete();
+      const force = setTimeout(() => child.kill('SIGKILL'), 1000);
+      child.once('close', () => { clearTimeout(force); complete(); });
+      child.kill();
     };
-    const timer = setTimeout(() => finish(new Error('Codex default model query timed out')), 15000);
+    const timer = setTimeout(() => finish(new Error('Codex launch check timed out')), 15000);
     child.on('error', error => finish(error));
-    child.on('exit', () => { if (!settled) finish(new Error('Codex default model query exited')); });
+    child.on('exit', () => { if (!settled) finish(new Error('Codex launch check exited')); });
     child.stdin.on('error', error => finish(error));
+    child.stderr.resume();
     child.stdout.on('data', data => {
       buffer += data;
+      if (buffer.length > 1024 * 1024) return finish(new Error('Codex launch check response too large'));
       let end;
-      while ((end = buffer.indexOf('\n')) >= 0) {
+      while (!settled && (end = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-        let message; try { message = JSON.parse(line); } catch { continue; }
+        let message;
+        try { message = JSON.parse(line); } catch { return finish(new Error('Invalid Codex launch check response')); }
+        if (!message || typeof message !== 'object' || message.error) return finish(new Error('Codex launch check failed'));
         if (message.id === 1) {
+          if (!message.result || typeof message.result !== 'object' || Array.isArray(message.result)) return finish(new Error('Invalid Codex initialization'));
           child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
           child.stdin.write(JSON.stringify({ id: 2, method: 'thread/start', params: { cwd, ephemeral: true } }) + '\n');
         }
         if (message.id === 2) {
-          const model = message.result?.model;
-          finish(isValidModelForEngine('codex', model) ? null : new Error('Codex default model unresolved'), model);
+          const result = message.result;
+          const valid = result?.activePermissionProfile?.id === permissionProfile && result.activePermissionProfile.extends === null &&
+            result?.sandbox?.type === 'readOnly' && result?.approvalPolicy === 'never';
+          finish(valid ? null : new Error('Codex restrictions unconfirmed'), result);
         }
       }
     });
@@ -172,10 +185,13 @@ async function run(file) {
   try {
     let supportsSnapshot = false;
     if (config.engine === 'claude') supportsSnapshot = execFileSync('claude', ['--help'], { encoding: 'utf8', timeout: 10000 }).includes('--system-prompt-snapshot');
-    const defaultModel = config.engine === 'claude' ? 'default' : config.conversationId && !config.model ? await resolveCodexDefault(process.cwd()) : undefined;
-    const args = buildResidentArguments({ ...config, supportsSnapshot, defaultModel });
-    save();
     const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE; delete env.TMUX; delete env.TMUX_PANE;
+    const permissionProfile = config.engine === 'codex' ? 'vkt_resident_' + randomUUID().replace(/-/g, '') : undefined;
+    const checked = config.engine === 'codex' ? await checkCodexLaunch({ cwd: process.cwd(), env,
+      permissionArguments: codexPermissionArguments({ instructionsFile: config.instructionsFile, permissionProfile }), permissionProfile }) : null;
+    const defaultModel = config.engine === 'claude' ? 'default' : config.conversationId && !config.model ? checked.model : undefined;
+    const args = buildResidentArguments({ ...config, supportsSnapshot, defaultModel, permissionProfile });
+    save();
     const child = spawn(config.engine, args, { stdio: 'inherit', env });
     startTime.start();
     let timer;
@@ -196,4 +212,4 @@ async function run(file) {
   } catch (error) { startTime.stop(); state.exited = true; state.reason = error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed'); state.error = residentMessage(state.reason, config.engine); persist.settleExit(); persist(); try { atomicWrite(file + '.log', error.message + '\n'); } catch { /* ログが書けなくても結果は書く。 */ } console.error(state.error); }
 }
 if (require.main === module) run(process.argv[2]).catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { resolveCodexDefault, ownedCodexConversation, keepStartTime, createPersist };
+module.exports = { checkCodexLaunch, ownedCodexConversation, keepStartTime, createPersist };

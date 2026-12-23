@@ -599,7 +599,7 @@ test('Claude Code の再開（resume）でも、同じ入口の引数が付く',
 });
 
 test('Codex の起動引数は、入口の自動承認と常駐の制限を付ける（初期の発言は最後のまま）', () => {
-  const args = buildResidentArguments({ engine: 'codex', model: '', instructionsFile: '/i.md', conversationId: OTHER, defaultModel: 'gpt-5.4', definitionChanged: true, paneAccess: ACCESS });
+  const args = buildResidentArguments({ engine: 'codex', permissionProfile: 'vkt_resident_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', model: '', instructionsFile: '/i.md', conversationId: OTHER, defaultModel: 'gpt-5.4', definitionChanged: true, paneAccess: ACCESS });
   const overrides = args.filter((arg, index) => args[index - 1] === '-c' && arg.startsWith('mcp_servers.'));
   assert.deepEqual(overrides, [
     `mcp_servers.vk_terminals_panes.command=${JSON.stringify(ACCESS.command)}`,
@@ -610,16 +610,16 @@ test('Codex の起動引数は、入口の自動承認と常駐の制限を付�
   assert.equal(args[0], 'resume');
   assert.ok(args.at(-1).startsWith('The role definition file has been updated'));
   // 組み込み操作は読み取り専用とし、専用ツールの承認設定を保つ。
-  assert.ok(args.includes('default_permissions="vkt_resident"') && args.includes('never') && args.includes('agents.enabled=false'));
+  assert.ok(args.includes('default_permissions="vkt_resident_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"') && args.includes('never') && args.includes('agents.enabled=false'));
   assert.ok(!args.some(arg => /dangerously|--full-auto|default_tools_approval_mode/.test(arg)));
   assert.ok(args.some(arg => arg.startsWith('permissions=') && arg.endsWith('network={enabled=false}}}')));
-  const fresh = buildResidentArguments({ engine: 'codex', model: '', instructionsFile: '/i.md', paneAccess: ACCESS });
+  const fresh = buildResidentArguments({ engine: 'codex', permissionProfile: 'vkt_resident_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', model: '', instructionsFile: '/i.md', paneAccess: ACCESS });
   assert.ok(fresh.some(arg => arg.startsWith('mcp_servers.vk_terminals_panes.command=')));
 });
 
 test('入口の設定が無ければ、これまでと同じ引数になる。パスが不正なら作らない', () => {
   for (const engine of ['claude', 'codex']) {
-    const base = { engine, model: '', instructionsFile: '/i.md', sessionId: TOKEN, supportsSnapshot: true };
+    const base = { engine, permissionProfile: 'vkt_resident_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', model: '', instructionsFile: '/i.md', sessionId: TOKEN, supportsSnapshot: true };
     assert.deepEqual(buildResidentArguments(base), buildResidentArguments({ ...base, paneAccess: null }));
     assert.ok(!buildResidentArguments(base).some(arg => /mcp/i.test(arg)));
     assert.throws(() => buildResidentArguments({ ...base, paneAccess: { ...ACCESS, accessFile: 'relative' } }), /invalid resident pane access/);

@@ -2239,3 +2239,23 @@ test('A168: 終了は、終了専用の停止があればそれを使い、な�
   assert.deepEqual(shutdown, ['2']);
   assert.equal(f.stops.length, stopsBefore); // ふだんの停止は呼ばない
 });
+
+// #784: 起動前確認の失敗も既存の上限と案内に乗せる。
+test('権限を確認できない起動は3回で止まり、再開で確認をやり直す', async () => {
+  const f = fixture();
+  await f.runtime.reconcile({ agents: [{ ...agent(), engine: 'codex' }], error: '' });
+  f.setLive({ exited: true, reason: 'restriction-unconfirmed' });
+  for (let i = 0; i < 4; i++) await f.runtime.tick();
+  assert.equal(f.launches.length, 3);
+  const state = f.runtime.states()[0];
+  assert.equal(state.status, 'error');
+  assert.equal(state.failures, 3);
+  assert.equal(state.reason, 'restriction-unconfirmed');
+  assert.match(state.error, /Codex の操作の制限を確認できない/);
+  assert.match(state.error, /サイドバーの「再開」/);
+  f.setLive(true);
+  await f.runtime.resume('one');
+  assert.equal(f.launches.length, 4);
+  assert.equal(f.runtime.states()[0].failures, 0);
+  await f.runtime.close();
+});

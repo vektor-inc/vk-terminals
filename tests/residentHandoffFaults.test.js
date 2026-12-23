@@ -325,7 +325,7 @@ function buildRuntime(U) {
       switched = true;
       U.pane.owner = request.token;
       request.onPane?.('1');
-      if (U.launchFails && isCandidate) throw new Error('launch failed');
+      if (U.launchFails && isCandidate) throw Object.assign(new Error('launch failed'), { reason: 'restriction-unconfirmed' });
       await extAsync(U, 'start', async () => { addCli(U, isCandidate ? 'cand' : 'orig', request.token, conv); }, throwing('start failed'));
       if (!request.isCurrent()) return { termId: '1', conversationId: isCandidate && U.def.engine === 'codex' ? null : conv };
       return { termId: '1', conversationId: isCandidate && U.def.engine === 'codex' ? null : conv, cwd: '/work' };

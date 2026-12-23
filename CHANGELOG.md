@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] 常駐エージェントが登録フォルダ内に作業ペインを開いて依頼し、完了・入力待ち・起動失敗・閉鎖を受け取り、相談ルームから状態を確認できるツールを追加（[#782](https://github.com/vektor-inc/vk-terminals/issues/782)）
+
 - [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）
 - [ 開発環境 ] E2E のアプリ起動を使い回し、画面を起動せず確かめられる確認を単体テストへ移して、全件実行の起動回数を削減（[#791](https://github.com/vektor-inc/vk-terminals/issues/791)）
 

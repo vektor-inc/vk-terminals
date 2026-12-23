@@ -1111,3 +1111,26 @@ for (const stopped of [false, true]) test(`登録待ちの停止情報: 停止�
     assert.deepEqual([oldItem.state, oldItem.reason], ['dropped', 'recipient-stopped']);
   } finally { release(); await first; await registering; }
 });
+
+test('作業ペインのアプリ記録は配達と往復数に入らず保存・読み返しできる', async t => {
+  const f = roomFixture(t); const entry = { key: uuidOf(900), pane: '7', purpose: '<目的>' };
+  const posted = await f.room.recordWorkPane({ residentId: 'wada', name: '和田' }, entry);
+  assert.equal(posted.ok, true);
+  const read = await f.room.readFull(posted.thread);
+  assert.equal(read.thread.messages[0].author.kind, 'system');
+  assert.equal(read.thread.messages[0].workPane.key, entry.key);
+  assert.equal(read.thread.countedMessages, 0); assert.deepEqual(read.thread.deliveries, []);
+  await f.room.pump(); assert.equal(f.state.delivered.length, 0);
+  const restored = f.make(); const history = await restored.readForResident(posted.thread);
+  assert.equal(history.messages[0].author.kind, 'system'); assert.equal(history.messages[0].workPane.state, 'closed');
+});
+test('最後に配達されたスレッドへ記録し、人が止めた後は新しいスレッドへ記録する', async t => {
+  const f = roomFixture(t);
+  const older = await post(f, f.human, '@和田 古い依頼'); await f.room.pump();
+  const thread = await post(f, f.human, '@和田 依頼'); await f.room.pump();
+  const source = { residentId: 'wada', name: '和田' };
+  assert.equal((await f.room.recordWorkPane(source, { key: uuidOf(900), pane: '7', purpose: '目的' })).thread, thread.thread);
+  await f.room.stop(thread.thread);
+  const fresh = (await f.room.recordWorkPane(source, { key: uuidOf(901), pane: '8', purpose: '次' })).thread;
+  assert.notEqual(fresh, thread.thread); assert.notEqual(fresh, older.thread);
+});

@@ -412,3 +412,65 @@ for (const action of ['hide', 'new', 'select']) test(`E3: 初回読み込み中�
     await expect(input).toHaveValue('選んだ宛先の下書き');
   }
 });
+
+// @title 狭い本文でも作業ペイン番号と状態をひとまとまりで読む
+// @step 本文幅を320・390・639pxに変え、長い目的を含む記録の状態を通知で更新する。
+// @check 番号と状態は途中改行せず、目的は横にはみ出さない。閉鎖時は表示ボタンを外して記録へフォーカスを戻す。
+test('F1: 作業記録の番号と状態を分断せず長い目的を枠内に収める', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 900, height: 1000 });
+  await page.setContent('<main id="room-host" style="display:flex;height:960px;width:320px"></main>');
+  await page.addStyleTag({ content: 'body { margin: 0; }' });
+  await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
+  for (const file of ['residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
+  const purposes = ['確認', '長い目的の表示と折り返しを確認するための作業'.repeat(4), 'https://example.test/' + 'a1B2'.repeat(60) + '<img src=x>'];
+  await page.evaluate(purposes => {
+    const messages = purposes.map((purpose, index) => ({ seq: index + 1, at: 1, author: { kind: 'system' }, text: '相談役の作業記録', mentions: [],
+      workPane: { key: `work${index}`, pane: 7 + index, purpose, state: 'busy' } }));
+    const handlers = {};
+    const ipc = { on(name, handler) { handlers[name] = handler; }, async invoke(name) {
+      if (name === 'resident-room:list') return { ok: true, threads: [{ id: 'work', title: '作業の相談', messageCount: messages.length, updatedAt: 1 }], corrupt: [], unavailable: [] };
+      return { ok: true, thread: { id: 'work', title: '作業の相談', messages: structuredClone(messages), deliveries: [] } };
+    } };
+    window.updateWorkState = state => handlers['resident-room:work-panes-changed'](messages.map(message => ({ key: message.workPane.key, state })));
+    const view = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    document.getElementById('room-host').append(view.element); view.setVisible(true);
+  }, purposes);
+  const summaries = page.locator('.resident-room-work-summary');
+  await expect(summaries).toHaveCount(purposes.length);
+  await page.locator('[data-thread-id="work"]').click();
+  await expect(summaries).toHaveCount(purposes.length);
+  // 状態通知で既存の番号・目的・ボタンを作り直していないことも確かめる。
+  await page.evaluate(() => { window.firstWorkLabel = document.querySelector('.resident-room-work-summary').firstChild; });
+  for (const width of [320, 390, 639]) {
+    await page.locator('#room-host').evaluate((node, width) => { node.style.width = `${width}px`; }, width);
+    await expect(page.locator('.resident-room-detail')).toHaveJSProperty('clientWidth', width);
+    for (const [state, label] of [['busy', '処理中'], ['idle', '待機中'], ['waiting', '入力待ち'], ['failed', '起動に失敗しました'], ['closed', '閉じました']]) {
+      await page.evaluate(() => updateWorkState('busy'));
+      const show = page.getByRole('button', { name: 'ペイン 7 を表示', exact: true });
+      await show.focus();
+      await page.evaluate(state => updateWorkState(state), state);
+      await expect(summaries).toHaveText(purposes.map((purpose, index) => `ペイン ${7 + index}「${purpose}」・${label}`));
+      const geometry = await summaries.evaluateAll(nodes => nodes.map(node => {
+        const frame = node.closest('article').getBoundingClientRect();
+        const range = document.createRange(); range.selectNodeContents(node);
+        const fits = [...range.getClientRects()].every(rect => rect.left >= frame.left && rect.right <= frame.right);
+        // テキストの行断片を測り、nowrapというCSS指定そのものを検証するだけにしない。
+        const lines = [node.firstChild, node.lastChild].map(span => {
+          range.selectNodeContents(span);
+          return new Set([...range.getClientRects()].map(rect => rect.top)).size;
+        });
+        return { fits, lines };
+      }));
+      expect(geometry, `${width}px / ${label}`).toEqual(purposes.map(() => ({ fits: true, lines: [1, 1] })));
+      expect(await page.evaluate(() => document.querySelector('.resident-room-work-summary').firstChild === firstWorkLabel)).toBe(true);
+      await expect(page.locator('.resident-room-work-summary img')).toHaveCount(0);
+      if (state === 'closed') {
+        await expect(show).toHaveCount(0);
+        await expect(page.locator('article').first()).toBeFocused();
+      } else await expect(show).toBeFocused();
+      const screenshot = testInfo.outputPath(`work-summary-${width}px-${state}.png`);
+      await page.screenshot({ path: screenshot });
+      await testInfo.attach(`work-summary-${width}px-${state}`, { path: screenshot, contentType: 'image/png' });
+    }
+  }
+});

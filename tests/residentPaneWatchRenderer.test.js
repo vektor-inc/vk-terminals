@@ -44,7 +44,7 @@ function fixture(t) {
   return { pane, watch, deliveries, advance, fit: () => context.fitTerminal('p'),
     restore: () => context.markRestoredPaneRedraw(pane, true),
     replay: () => handlers['terminal:replay-start']('6'),
-    input: data => context.sendTerminalInput(data), output: () => handlers['terminal:data']('6', 'work'),
+    input: (data, kind) => context.sendTerminalInput(data, kind), output: () => handlers['terminal:data']('6', 'work'),
     async report() { recompute(); watch.observe(); await watch.pump(); } };
 }
 
@@ -221,4 +221,95 @@ test('空の履歴でも復元待ちを終え、判定不能のまま残さな�
   });
   replay('6', {}, {});
   assert.deepEqual(messages, [['terminal:replay-start', '6']]);
+});
+
+// 実際の2秒報告と main の受け渡しを通し、短い出力の時刻で次の停止を拾う。
+test('見守り専用の時刻が見守りに届き、公開状態と状態ファイルに出ない', async t => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const report = source.slice(source.indexOf('// ─── State reporting')).match(/setInterval\([^]*?\n}, 2000\);/)[0];
+  let tick, payload;
+  const pane = { termId: '6', status: 'waiting', lastInputTime: 0, lastWorkOutputAt: 0, lastSubmitInputAt: 0 };
+  vm.runInNewContext(report, { setInterval: fn => { tick = fn; }, terminals: { p: pane }, agentRoomEnabled: false,
+    buildReportedScreen: () => ({ lastLines: 'Do you want to proceed?' }), isPaneDisplayWaiting: () => true,
+    readBackgroundAgents: () => null, getDisplayTitle: () => '作業', tree: null, VKIpc: { send: (name, states) => {
+      assert.equal(name, 'terminal:report-states'); payload = states;
+    } } });
+  let clock = 10000;
+  const got = [];
+  let incoming, published, stateFile;
+  const watch = createResidentPaneWatch({ files: { load: () => [], save() {} }, getStates: () => Object.values(incoming || {}),
+    now: () => clock, isOpen: () => true, isResident: () => false, isStopped: () => false, stopMark: () => 0,
+    canDeliver: async () => ({ ok: true }), deliver: async () => { got.push(1); return { status: 'delivered' }; } });
+  const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const receive = main.match(/  residentPaneWatchStates = states;[^]*?\n  cachedStates = states;/)[0];
+  const forward = () => {
+    tick();
+    const context = { states: payload };
+    vm.runInNewContext(receive, context);
+    incoming = context.residentPaneWatchStates; published = context.cachedStates;
+    // 実際の状態ファイル作成部分も通し、書き込み先だけを差し替える。
+    Object.assign(context, { mergeConditionalScreenIdentifiers: value => value, mergeAgentLifecycleStates: value => value,
+      reportedScreenSnapshots: new Map(), conditionalTerminalInput: {}, STATE_FILE: 'test-state',
+      fs: { writeFile: (_file, body) => { stateFile = JSON.parse(body); } } });
+    vm.runInNewContext(main.match(/  const statesWithScreenIdentifiers = mergeConditionalScreenIdentifiers\([^]*?fs.writeFile\(STATE_FILE, payload, 'utf8', \(\) => \{\}\);/)[0], context);
+    watch.observe();
+  };
+  watch.registerWork('one', '6'); forward(); await watch.pump();
+  clock = 14000; pane.lastInputTime = 12000; pane.lastWorkOutputAt = 12300; pane.lastSubmitInputAt = 12000;
+  forward(); await watch.pump(); forward(); await watch.pump();
+  assert.equal(incoming.p.lastWorkOutputAt, 12300);
+  assert.equal(incoming.p.lastSubmitInputAt, 12000);
+  assert.equal('lastWorkOutputAt' in published.p, false);
+  assert.equal('lastSubmitInputAt' in published.p, false);
+  assert.equal('lastWorkOutputAt' in stateFile.terminals.p, false);
+  assert.equal('lastSubmitInputAt' in stateFile.terminals.p, false);
+  assert.equal(got.length, 2);
+});
+
+for (const redraw of ['fit', 'restore']) test(`作業ペインの${redraw}再生で次の停止を作らない`, async t => {
+  const f = fixture(t);
+  f.watch.registerWork('one', '6');
+  f.pane.status = 'waiting'; f.pane.lastLines = 'Do you want to proceed?';
+  f.watch.observe(); await f.watch.pump();
+  if (redraw === 'fit') f.fit(); else { f.restore(); f.replay(); }
+  const worked = f.pane.lastWorkOutputAt;
+  f.output(); f.pane.lastLines = 'Do you want to proceed?';
+  await f.report(); f.advance(4000); await f.report();
+  assert.equal(f.pane.lastWorkOutputAt, worked);
+  assert.equal(f.deliveries.length, 1);
+});
+
+for (const data of ['\x1b[I', 'a']) test(`終了後の入力だけで作業ペインの次の停止を作らない ${JSON.stringify(data)}`, async t => {
+  const f = fixture(t); f.watch.registerWork('one', '6');
+  f.output(); f.advance(4000); await f.report();
+  assert.equal(f.deliveries.length, 1);
+  f.input(data); f.advance(4000); await f.report();
+  assert.equal(f.deliveries.length, 1);
+});
+
+test('実際の端末入力ヘルパーは回答の時刻だけを進める', t => {
+  const f = fixture(t);
+  for (const data of ['a', '\x1b[B', '\x1b[13;2u', '\x1b[I']) {
+    f.input(data); assert.equal(f.pane.lastSubmitInputAt, undefined);
+  }
+  f.input('1', 'paste'); assert.equal(f.pane.lastSubmitInputAt, undefined);
+  f.input('\r'); const submitted = f.pane.lastSubmitInputAt;
+  assert.ok(submitted > 0);
+  f.advance(500); f.input('b'); assert.equal(f.pane.lastSubmitInputAt, submitted);
+});
+
+test('ドロップは回答時刻を保ち、API通知は回答時刻を進める', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const pane = { termId: '6', lastSubmitInputAt: 5 };
+  const handlers = {};
+  const context = vm.createContext({ terminals: { p: pane }, Date, window: { VKTerminalUserInput: input },
+    clearWaitingCheckTimer() {}, recomputeStatus() {}, document: { querySelector: () => null },
+    VKIpc: { invoke: async () => ({ text: 'file', rejectedCount: 0 }), send() {}, on: (name, fn) => { handlers[name] = fn; } } });
+  vm.runInContext(source.match(/function markPaneInput\([^]*?\n}/)[0], context);
+  vm.runInContext(source.match(/async function insertDroppedPaths\([^]*?\n}/)[0], context);
+  await context.insertDroppedPaths('p', '6', ['/tmp/example']);
+  assert.equal(pane.lastSubmitInputAt, 5);
+  vm.runInContext(source.match(/VKIpc.on\('terminal:auto-input', [^]*?\n}\);/)[0], context);
+  handlers['terminal:auto-input']('6');
+  assert.ok(pane.lastSubmitInputAt > 5);
 });

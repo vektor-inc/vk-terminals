@@ -148,7 +148,6 @@ test('保存先のリンクと、配達中のまま残った記録を再配達�
   assert.equal(warnings.length, 1);
 });
 
-
 test('知らせが無い間は、登録の有無によらず常駐の配達可否を問い合わせない', async t => {
   const f = fixture(t); let calls = 0;
   f.deps.canDeliver = async () => { calls++; return { ok: true }; };
@@ -492,4 +491,450 @@ for (const state of ['running', 'waiting']) test(`復元待ちでも裏の作業
 test('復元待ちでも描き直しでないrunningの登録応答を変えない', t => {
   const f = fixture(t); f.states[0].restoreReplayPending = true;
   assert.equal(f.watch.register('one', '6').state, 'running');
+});
+
+test('作業依頼の見守りは入力待ち・作業終了・閉鎖まで各停止を一度ずつ知らせ、手動解除もできる', async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.registerWork('one', '6', 'key');
+  for (const state of ['waiting', 'idle']) {
+    f.states[0].status = 'running'; f.watch.observe();
+    f.states[0].status = state; f.watch.observe(); await f.watch.pump();
+    const count = f.control.deliveries.length;
+    f.watch.observe(); await f.watch.pump(); assert.equal(f.control.deliveries.length, count);
+    assert.deepEqual(f.watch.panes('one'), ['6']);
+  }
+  f.states.shift(); f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 3); assert.deepEqual(f.watch.panes('one'), []);
+  f.watch.registerWork('one', '12'); f.watch.unregister('one', '12');
+  f.watch.observe(); await f.watch.pump(); assert.equal(f.control.deliveries.length, 3);
+});
+test('登録より前の状態報告が無くても、直後の閉鎖と起動失敗を知らせる', async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.registerWork('one', '123'); f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1);
+  f.watch.registerWork('one', '6'); f.watch.failWork('one', '6'); f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 2); assert.match(f.control.deliveries[1].text, /起動に失敗/);
+});
+test('再起動後も作業依頼の見守りを残し、番号が別のペインに使われても閉鎖として知らせる', async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.registerWork('one', '6', 'old-key');
+  const restored = createResidentPaneWatch({ ...f.deps, matchesWork: () => false });
+  restored.panes('one'); restored.observe(); await restored.pump();
+  assert.match(f.control.deliveries[0].text, /閉じられました/);
+});
+
+test('作成応答の確定までは知らせを保留し、同期失敗を重ねて通知しない', async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.registerWork('one', '6', 'key', true); f.watch.failWork('one', '6');
+  await f.watch.pump(); assert.equal(f.control.deliveries.length, 0);
+  f.watch.unregister('one', '6'); await f.watch.pump(); assert.equal(f.control.deliveries.length, 0);
+  f.watch.registerWork('one', '12', 'key2', true); f.watch.failWork('one', '12');
+  f.watch.acceptWork('one', '12'); await f.watch.pump(); assert.equal(f.control.deliveries.length, 1);
+});
+
+test('配達待ち中の次の停止を届けても、その後の終了・閉鎖まで見守る', async t => {
+  const f = fixture(t); f.watch.registerWork('one', '6', 'key');
+  f.states[0].status = 'waiting'; f.watch.observe();
+  f.states[0].status = 'running'; f.watch.observe();
+  f.states[0].status = 'idle'; f.watch.observe();
+  f.control.ready = true; await f.watch.pump(); await f.watch.pump();
+  assert.deepEqual(f.watch.panes('one'), ['6']);
+  f.states[0].status = 'running'; f.watch.observe(); f.states[0].status = 'idle'; f.watch.observe(); await f.watch.pump();
+  f.states.shift(); f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 4); assert.deepEqual(f.watch.panes('one'), []);
+});
+test('作業起動中の静止は抑え、起動確認前の早い終了も期限後に知らせる', async t => {
+  const f = fixture(t); let clock = Date.now();
+  f.deps.now = () => clock; const watch = createResidentPaneWatch(f.deps);
+  f.control.ready = true; watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+  f.states[0].status = 'idle'; watch.observe(); await watch.pump(); assert.equal(f.control.deliveries.length, 0);
+  clock += 30001; watch.observe(); await watch.pump(); assert.equal(f.control.deliveries.length, 1);
+});
+
+for (const [engine, banner] of [['claude', 'Welcome to Claude'], ['codex', 'OpenAI Codex']]) test(`${engine}: 起動確認を保持し、確認直後の終了を一度知らせる`, async t => {
+  const f = fixture(t); f.control.ready = true; f.states[0].engine = engine;
+  f.watch.registerWork('one', '6', 'key', true); f.watch.acceptWork('one', '6');
+  f.states[0].lastLines = banner; f.watch.observe();
+  f.states[0].lastLines = '完了'; f.states[0].status = 'idle'; f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1); await f.watch.pump(); assert.equal(f.control.deliveries.length, 1);
+});
+test('手動の一度きりの見守りは配達待ちに次の停止が来ても継続登録しない', async t => {
+  const f = fixture(t); f.watch.register('one', '6');
+  f.states[0].status = 'waiting'; f.watch.observe();
+  f.states[0].status = 'running'; f.watch.observe(); f.states[0].status = 'idle'; f.watch.observe();
+  f.control.ready = true; await f.watch.pump(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1); assert.deepEqual(f.watch.panes('one'), []);
+});
+
+// 仕様書の遷移表7行に、起動確認・配達・入力待ち時間・再読み込みを掛け合わせる。
+const startupSequences = [
+  { name: '処理中→静止', stops: ['idle'], expected: ['待機中'] },
+  { name: '入力待ち→処理中→静止', stops: ['waiting', 'running', 'idle'], expected: ['入力待ち', '待機中'] },
+  { name: '入力待ち→静止', stops: ['waiting', 'idle'], expected: ['入力待ち', '待機中'] },
+  { name: '入力待ちを2回経由', stops: ['waiting', 'running', 'waiting', 'running', 'idle'], expected: ['入力待ち', '入力待ち', '待機中'] },
+  { name: '入力待ち→閉鎖', stops: ['waiting', 'closed'], expected: ['入力待ち', '閉じられました'] },
+  { name: '入力待ち→起動失敗→閉鎖', stops: ['waiting', 'failed', 'closed'], expected: ['入力待ち', '起動に失敗しました', '閉じられました'] },
+  { name: '起動失敗→閉鎖', stops: ['failed', 'closed'], expected: ['起動に失敗しました', '閉じられました'] },
+];
+for (const scenario of startupSequences) for (const confirmation of ['before', 'after', 'never']) {
+  for (const delivered of [false, true]) for (const waitMs of [1000, 40000]) for (const reload of [false, true]) {
+    test(`起動遷移表: ${scenario.name} 確認=${confirmation} 配達済み=${delivered} 待ち=${waitMs} 再読込=${reload}`, async t => {
+      const f = fixture(t); let clock = 100000; let confirmed = false;
+      const deps = { ...f.deps, now: () => clock };
+      let watch = createResidentPaneWatch(deps);
+      const pane = f.states[0]; pane.engine = 'codex'; pane.lastLines = '起動中';
+      watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+      f.control.ready = delivered;
+      const flush = async () => { for (let n = 0; n < 4; n++) { watch.observe(); await watch.pump(); } };
+      const confirm = () => { pane.lastLines = 'OpenAI Codex'; watch.observe(); pane.lastLines = '作業'; confirmed = true; };
+      if (confirmation === 'before') confirm();
+      const expected = [];
+      let previous = 'running';
+      for (const state of scenario.stops) {
+        // 入力待ちの長さは猶予を使い切らない。応答後に改めて30秒待つ。
+        if (previous === 'waiting') clock += waitMs;
+        if (confirmation === 'after' && previous === 'waiting' && state !== 'closed') confirm();
+        if (state === 'closed') f.states.shift();
+        else if (state === 'failed') watch.failWork('one', '6');
+        else pane.status = state;
+        if (state === 'idle' && !confirmed) {
+          const count = f.control.deliveries.length;
+          await flush();
+          // 未配達の入力待ちは届いても、静止の知らせはまだ作らない。
+          assert.equal(f.control.deliveries.length, count);
+          clock += 29999; await flush();
+          assert.equal(f.control.deliveries.length, count);
+          clock += 1;
+        }
+        await flush();
+        if (state === 'waiting') expected.push('入力待ち');
+        if (state === 'idle') expected.push('待機中');
+        if (state === 'failed') expected.push('起動に失敗しました');
+        if (state === 'closed') expected.push('閉じられました');
+        if (delivered) assert.equal(f.control.deliveries.length, expected.length);
+        if (reload) { watch = createResidentPaneWatch(deps); watch.panes('one'); }
+        previous = state;
+      }
+      f.control.ready = true; await flush();
+      assert.deepEqual(expected, scenario.expected);
+      assert.equal(f.control.deliveries.length, expected.length);
+      for (const [i, label] of expected.entries()) assert.ok(f.control.deliveries[i].text.includes(label));
+      await flush(); assert.equal(f.control.deliveries.length, expected.length);
+    });
+  }
+}
+
+for (const queued of [false, true]) test(`送信中の再起動でも起動猶予と次の停止を引き継ぐ（停止の控え=${queued}）`, async t => {
+  const f = fixture(t); let clock = 100000;
+  const deps = { ...f.deps, now: () => clock };
+  let watch = createResidentPaneWatch(deps);
+  watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+  f.states[0].status = 'waiting'; watch.observe();
+  clock += 40000; f.states[0].status = 'running'; watch.observe();
+  if (queued) {
+    f.states[0].status = 'idle'; clock += 30000; watch.observe();
+  }
+  // 配達結果が不明なまま中断された保存記録を読み直す。
+  f.files.save('one', f.files.load('one').map(item => ({ ...item, phase: 'sending' })));
+  watch = createResidentPaneWatch(deps); watch.panes('one');
+  assert.equal(f.files.load('one')[0].startupAt, 140000);
+  f.control.ready = true;
+  f.states[0].status = 'idle'; watch.observe(); await watch.pump();
+  assert.equal(f.control.deliveries.length, queued ? 1 : 0);
+  if (!queued) { clock += 30000; watch.observe(); await watch.pump(); }
+  assert.equal(f.control.deliveries.length, 1);
+  assert.match(f.control.deliveries[0].text, /状態: 待機中/);
+  f.states.shift(); watch.observe(); await watch.pump();
+  assert.equal(f.control.deliveries.length, 2);
+});
+
+test('起動猶予の再設定を保存できなければ元の状態へ戻し、再観測でやり直す', async t => {
+  const f = fixture(t); let clock = 100000; let reject = false;
+  const watch = createResidentPaneWatch({ ...f.deps, now: () => clock, warn: () => {},
+    files: { load: f.files.load, save(id, entries) { if (reject) throw new Error('save failed'); f.files.save(id, entries); } } });
+  watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+  f.states[0].status = 'waiting'; watch.observe();
+  clock += 40000; f.states[0].status = 'running'; reject = true; watch.observe();
+  reject = false; clock += 10000; watch.observe();
+  assert.equal(f.files.load('one')[0].startupAt, 150000);
+  f.states[0].status = 'idle'; f.control.ready = true; await watch.pump();
+  watch.observe(); await watch.pump(); assert.equal(f.control.deliveries.length, 1);
+  clock += 30000; watch.observe(); await watch.pump(); assert.equal(f.control.deliveries.length, 2);
+});
+
+test('入力待ちの配達中に起動失敗・閉鎖しても、順に一度ずつ知らせる', async t => {
+  const f = fixture(t); let release;
+  const watch = createResidentPaneWatch({ ...f.deps, deliver: async (_id, text) => {
+    f.control.deliveries.push({ text });
+    if (f.control.deliveries.length === 1) return new Promise(resolve => { release = resolve; });
+    return { status: 'delivered' };
+  } });
+  watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+  f.states[0].status = 'waiting'; watch.observe(); f.control.ready = true;
+  const pending = watch.pump(); await new Promise(resolve => setImmediate(resolve));
+  watch.failWork('one', '6'); f.states.shift(); watch.observe();
+  release({ status: 'delivered' }); await pending;
+  await watch.pump(); await watch.pump();
+  assert.equal(f.control.deliveries.length, 3);
+  assert.match(f.control.deliveries[0].text, /入力待ち/);
+  assert.match(f.control.deliveries[1].text, /起動に失敗しました/);
+  assert.match(f.control.deliveries[2].text, /閉じられました/);
+  assert.deepEqual(watch.panes('one'), []);
+});
+
+// 時刻を含む仕様表72ケース。画面の判定で作ったidleを、次の報告まで通す。
+const responseIdleTimes = [
+  { name: '直近の入力のみ', inputAge: 100, outputAge: 5000, transient: true },
+  { name: '直近の出力（入力ガード中）', inputAge: 100, outputAge: 50, transient: true },
+  { name: '入力・出力とも古い', inputAge: 5000, outputAge: 5000, transient: false },
+  { name: '時刻無し', transient: false },
+];
+const responseIdleExpectations = {
+  transient: { running: ['入力待ち', '待機中'], waiting: ['入力待ち', '待機中'], idle: ['入力待ち', '待機中'] },
+  unconfirmed: { running: ['入力待ち', '待機中'], waiting: ['入力待ち', '入力待ち', '待機中'], idle: ['入力待ち', '待機中'] },
+  confirmed: { running: ['入力待ち', '待機中', '待機中'], waiting: ['入力待ち', '待機中', '待機中'], idle: ['入力待ち', '待機中'] },
+};
+for (const times of responseIdleTimes) for (const following of ['running', 'waiting', 'idle']) {
+  for (const confirmation of ['before', 'after', 'same']) for (const delivered of [false, true]) {
+    test(`応答直後の遷移表: ${times.name} / 次=${following} / 起動確認=${confirmation} / 配達済み=${delivered}`, async t => {
+      const { deriveStatus } = require('../renderer/statusState');
+      const f = fixture(t); let clock = 100000;
+      t.mock.method(Date, 'now', () => clock);
+      const watch = createResidentPaneWatch({ ...f.deps, now: () => clock });
+      const pane = f.states[0]; pane.engine = 'codex'; pane.lastLines = '起動中';
+      watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+      const flush = async () => { for (let n = 0; n < 5; n++) await watch.pump(); };
+      const notices = () => f.control.deliveries.map(({ text }) => text.match(/ペイン 6 \/ 状態: ([^\n]+)/)[1]);
+      // afterは確認済み、beforeは未確認、sameはidleと同じ報告で起動表示が出る。
+      if (confirmation === 'after') { pane.lastLines = 'OpenAI Codex'; watch.observe(); }
+      pane.status = 'waiting'; watch.observe(); f.control.ready = delivered; await flush();
+      clock += 40000;
+      Object.assign(pane, {
+        lastInputTime: times.inputAge === undefined ? undefined : clock - times.inputAge,
+        lastOutputTime: times.outputAge === undefined ? undefined : clock - times.outputAge,
+      });
+      pane.status = deriveStatus({ ...pane, now: clock, runningIdleTimeoutMs: 1500, runningInputGuardMs: 200 });
+      assert.equal(pane.status, 'idle');
+      if (confirmation === 'same') pane.lastLines = 'OpenAI Codex';
+      watch.observe(); await flush();
+      if (times.transient) {
+        const saved = f.files.load('one')[0];
+        assert.equal((saved.rearm || saved).previous, 'waiting', '一瞬のidleで入力待ちを抜けない');
+        assert.deepEqual(notices(), delivered ? ['入力待ち'] : []);
+      }
+      // 2秒後の報告では入力ガードが消える。確認への返答と矢印キーを区別する。
+      clock += 2000;
+      pane.status = following; watch.observe(); await flush();
+      if (times.transient && following === 'waiting') assert.deepEqual(notices(), delivered ? ['入力待ち'] : []);
+      if (following !== 'idle') {
+        if (following === 'waiting') { pane.status = 'running'; clock += 2000; watch.observe(); }
+        pane.status = 'idle'; clock += 2000; watch.observe();
+      }
+      // 起動確認が無い場合も猶予の境界で必ず終了が届く。
+      if (confirmation === 'before') {
+        clock = f.files.load('one')[0].startupAt + 29999; watch.observe(); await flush();
+        assert.deepEqual(notices(), delivered ? (following === 'waiting' && !times.transient ? ['入力待ち', '入力待ち'] : ['入力待ち']) : []);
+        clock += 1; watch.observe();
+      }
+      f.control.ready = true; await flush();
+      const expectation = times.transient ? 'transient' : confirmation === 'before' ? 'unconfirmed' : 'confirmed';
+      assert.deepEqual(notices(), responseIdleExpectations[expectation][following]);
+      watch.observe(); await flush();
+      assert.deepEqual(notices(), responseIdleExpectations[expectation][following], '同じ停止を再送しない');
+      f.states.shift(); watch.observe(); await flush();
+      assert.deepEqual(notices(), [...responseIdleExpectations[expectation][following], '閉じられました']);
+    });
+  }
+}
+
+for (const field of ['lastInputTime', 'lastOutputTime']) for (const age of [1500, 1501]) {
+  test(`入力待ち後の静止は${field}の境界${age}msで判定する`, async t => {
+    const f = fixture(t); let clock = 100000;
+    t.mock.method(Date, 'now', () => clock);
+    const watch = createResidentPaneWatch({ ...f.deps, now: () => clock });
+    watch.registerWork('one', '6', 'key'); f.control.ready = true;
+    f.states[0].status = 'waiting'; watch.observe(); await watch.pump();
+    Object.assign(f.states[0], { status: 'idle', [field]: clock - age });
+    watch.observe(); await watch.pump();
+    assert.equal(f.control.deliveries.length, age === 1500 ? 1 : 2);
+    clock += 2000; watch.observe(); await watch.pump();
+    assert.equal(f.control.deliveries.length, 2, '除外期間後は本当の終了を一度届ける');
+    watch.observe(); await watch.pump(); assert.equal(f.control.deliveries.length, 2);
+  });
+}
+for (const replaced of [false, true]) test(`応答直後でも閉鎖は遅らせない（番号再利用=${replaced}）`, async t => {
+  const f = fixture(t); t.mock.method(Date, 'now', () => 100000);
+  let matches = true;
+  const watch = createResidentPaneWatch({ ...f.deps, matchesWork: () => matches });
+  watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+  f.states[0].status = 'waiting'; watch.observe();
+  Object.assign(f.states[0], { status: 'idle', lastInputTime: 100000, lastOutputTime: 100000 });
+  if (replaced) matches = false; else f.states.shift();
+  watch.observe(); f.control.ready = true; await watch.pump(); await watch.pump();
+  assert.equal(f.control.deliveries.length, 2);
+  assert.match(f.control.deliveries[0].text, /入力待ち/);
+  assert.match(f.control.deliveries[1].text, /閉じられました/);
+  assert.deepEqual(watch.panes('one'), []);
+});
+
+// 仕様の12経路。画面と状態は renderer の純粋関数で作り、報告を observe へ渡す。
+const waitingExitRoutes = [
+  { name: 'フォーカス通知', hold: true, frames: [{ input: true }, { elapsed: 40000 }] },
+  { name: '矢印キー', hold: true, frames: [{ input: true }, { output: '› 1. Yes, continue', waiting: true, elapsed: 2000 }] },
+  { name: '返答直後・未描画', hold: true, frames: [{ input: true }, { elapsed: 40000 }] },
+  { name: 'カーソル点滅', hold: true, frames: [{ input: true }, { output: '\x1b[?25l', elapsed: 2000 }, { elapsed: 40000 }] },
+  { name: '確認の部分描画', hold: true, frames: [{ input: true }, { output: '› 1. Yes, continue', elapsed: 2000 }, { elapsed: 40000 }] },
+  { name: '応答後の作業出力', frames: [{ input: true }, { output: '作業中', elapsed: 2000 }, { elapsed: 40000 }] },
+  { name: '確認消去直後の入力ガード', frames: [{ input: true, output: '\x1b[2J' }, { elapsed: 2000 }] },
+  { name: '消去だけの出力', frames: [{ input: true }, { output: '\x1b[2J', elapsed: 2000 }, { elapsed: 40000 }] },
+  { name: '世代変更', frames: [{ input: true }, { generationChanged: true, elapsed: 40000 }] },
+  { name: '非マッチ出力による解除', frames: [{ output: '作業中', waiting: false, elapsed: 2000 }, { elapsed: 40000 }] },
+  { name: '作業後に確認文が残り waiting', hold: true, frames: [{ output: '履歴: › 1. Yes, continue\n完了', waiting: true }, { elapsed: 40000 }] },
+  { name: '作業後に確認文が残り idle', hold: true, frames: [{ input: true }, { output: '履歴: › 1. Yes, continue\n完了', elapsed: 2000 }, { elapsed: 40000 }] },
+];
+for (const route of waitingExitRoutes) for (const confirmed of [false, true]) for (const delivered of [false, true]) {
+  test(`入力待ち終了経路: ${route.name} / 起動確認済み=${confirmed} / 配達済み=${delivered}`, async t => {
+    const { deriveStatus } = require('../renderer/statusState');
+    const { selectReportedScreen, nextLinesBeforeInput, matchesWaiting, nextWaitingState } = require('../renderer/waitingState');
+    const f = fixture(t); let clock = 100000;
+    t.mock.method(Date, 'now', () => clock);
+    const watch = createResidentPaneWatch({ ...f.deps, now: () => clock });
+    const pane = f.states[0]; pane.engine = 'codex'; pane.lastLines = '起動中';
+    watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+    if (confirmed) { pane.lastLines = 'OpenAI Codex'; watch.observe(); }
+    let lastLines = '› 1. Yes, continue'; let linesBeforeInput = ''; let waiting = true;
+    pane.lastInputTime = pane.lastOutputTime = clock - 5000;
+    const flush = async () => { for (let i = 0; i < 5; i++) await watch.pump(); };
+    const report = async () => {
+      pane.lastLines = selectReportedScreen({ lastLines, linesBeforeInput }).lastLines;
+      pane.status = deriveStatus({ localWaiting: waiting, now: clock, lastInputTime: pane.lastInputTime,
+        lastOutputTime: pane.lastOutputTime, runningIdleTimeoutMs: 1500, runningInputGuardMs: 200 });
+      watch.observe(); await flush();
+    };
+    await report(); f.control.ready = delivered; await flush();
+    for (const frame of route.frames) {
+      clock += frame.elapsed || 0;
+      if (frame.input) {
+        pane.lastInputTime = clock;
+        linesBeforeInput = selectReportedScreen({ lastLines, linesBeforeInput }).lastLines;
+        lastLines = ''; waiting = false;
+      }
+      if (frame.output !== undefined || frame.generationChanged) {
+        if (frame.output !== undefined) {
+          pane.lastOutputTime = clock;
+          lastLines = frame.output.startsWith('\x1b') ? '' : frame.output;
+        }
+        linesBeforeInput = nextLinesBeforeInput({ linesBeforeInput, lastLines,
+          output: frame.output || '', generationChanged: frame.generationChanged });
+      }
+      if (frame.waiting !== undefined) waiting = nextWaitingState({ prev: waiting,
+        matches: matchesWaiting(lastLines), quiescent: false });
+      await report();
+    }
+    // 30秒を超えても確認が残る間は同じ入力待ちを保持する。
+    clock += 40000; await report();
+    if (route.hold) {
+      assert.equal(f.control.deliveries.length, delivered ? 1 : 0);
+      const saved = f.files.load('one')[0];
+      assert.equal((saved.rearm || saved).previous, 'waiting');
+    }
+    // 確認の無い画面で終了し、終了後のフォーカス通知も受ける。
+    lastLines = '作業完了'; waiting = false;
+    linesBeforeInput = nextLinesBeforeInput({ linesBeforeInput, lastLines, output: lastLines });
+    pane.lastOutputTime = clock - 5000; pane.lastInputTime = clock;
+    await report(); clock += 2000; await report(); clock += 30000; await report();
+    f.control.ready = true; await flush(); await report();
+    assert.equal(f.control.deliveries.length, 2);
+    assert.match(f.control.deliveries[0].text, /状態: 入力待ち/);
+    assert.match(f.control.deliveries[1].text, /状態: 待機中/);
+    await report(); assert.equal(f.control.deliveries.length, 2, '終了は一度だけ届ける');
+  });
+}
+
+for (const manual of [false, true]) test(`確認文だけで新しい停止を作らず、手動見守りを変更しない（手動=${manual}）`, async t => {
+  const { deriveStatus } = require('../renderer/statusState');
+  const { selectReportedScreen } = require('../renderer/waitingState');
+  const f = fixture(t); f.control.ready = true;
+  const pane = f.states[0];
+  if (manual) f.watch.register('one', '6'); else f.watch.registerWork('one', '6', 'key');
+  pane.lastLines = selectReportedScreen({ lastLines: '› 1. Yes, continue' }).lastLines;
+  pane.status = deriveStatus({ now: 100000, runningIdleTimeoutMs: 1500, runningInputGuardMs: 200 });
+  f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1);
+  assert.match(f.control.deliveries[0].text, /状態: 待機中/);
+  assert.deepEqual(f.watch.panes('one'), manual ? [] : ['6']);
+});
+
+for (const phase of ['pending', 'delivered', 'sending']) test(`再開の印と停止時刻を配達・再読み込みで保つ (${phase})`, async t => {
+  const f = fixture(t); let clock = 10000;
+  const watch = createResidentPaneWatch({ ...f.deps, now: () => clock });
+  watch.registerWork('one', '6');
+  Object.assign(f.states[0], { status: 'waiting', lastLines: 'Do you want to proceed?' });
+  watch.observe();
+  f.control.ready = phase === 'delivered'; await watch.pump();
+  clock = 12000; f.states[0].status = 'running'; watch.observe();
+  let saved = f.files.load('one')[0];
+  assert.equal((saved.rearm || saved).resumed, true);
+  assert.equal((saved.rearm || saved).recordedAt, 10000);
+  if (phase === 'sending') f.files.save('one', [{ ...saved, phase: 'sending' }]);
+  const restored = createResidentPaneWatch({ ...f.deps, now: () => clock }); restored.panes('one');
+  clock = 14000; f.states[0].status = 'waiting'; restored.observe();
+  saved = f.files.load('one')[0];
+  assert.equal((saved.rearm || saved).recordedAt, 14000);
+  assert.equal((saved.rearm || saved).resumed, false);
+  f.control.ready = true;
+  for (let i = 0; i < 4; i++) await restored.pump();
+  assert.equal(f.control.deliveries.length, phase === 'sending' ? 1 : 2);
+});
+
+for (const delivered of [false, true]) test(`再開の保存失敗を巻き戻し、再観測で一度知らせる (配達=${delivered})`, async t => {
+  const f = fixture(t); let clock = 10000, reject = false;
+  const watch = createResidentPaneWatch({ ...f.deps, now: () => clock, warn() {},
+    files: { load: f.files.load, save(id, entries) { if (reject) throw new Error('save failed'); f.files.save(id, entries); } } });
+  watch.registerWork('one', '6');
+  Object.assign(f.states[0], { status: 'waiting', lastLines: 'Do you want to proceed?' }); watch.observe();
+  f.control.ready = delivered; await watch.pump();
+  const before = f.files.load('one');
+  reject = true; clock = 12000; f.states[0].status = 'running'; watch.observe();
+  assert.deepEqual(f.files.load('one'), before);
+  reject = false; watch.observe();
+  clock = 14000; f.states[0].status = 'waiting'; watch.observe();
+  const recorded = f.files.load('one');
+  reject = true; clock = 16000; f.states[0].lastInputTime = 15000; f.states[0].lastWorkOutputAt = 15300; watch.observe();
+  assert.deepEqual(f.files.load('one'), recorded);
+  reject = false; watch.observe(); f.control.ready = true;
+  for (let i = 0; i < 4; i++) await watch.pump();
+  assert.equal(f.control.deliveries.length, 3);
+});
+
+for (const location of ['root', 'rearm']) for (const value of [{ resumed: 'true' }, { recordedAt: '10' }, { recordedAt: -1 }, { recordedAt: null }, { resumed: null }]) {
+  test(`追跡の追加項目の型を検査する ${location} ${JSON.stringify(value)}`, t => {
+    const f = fixture(t);
+    const entry = { pane: '6', previous: 'waiting', stop: 0 };
+    if (location === 'root') Object.assign(entry, value);
+    else entry.rearm = { previous: 'waiting', stop: 0, ...value };
+    f.files.save('one', [entry]);
+    assert.deepEqual(createWatchFiles(f.directory, { warn() {} }).load('one'), []);
+  });
+}
+
+// 過去の報告・項目の無い版・報告間で隠れた作業を含め、回答判定の境界を確かめる。
+for (const [name, report, expected] of [
+  ['入力が停止より前', { status: 'idle', lastInputTime: 9000, lastSubmitInputAt: 0 }, 1],
+  ['回答時刻が無い旧版', { status: 'idle', lastInputTime: 20000 }, 1],
+  ['回答時刻が文字列', { status: 'idle', lastInputTime: 20000, lastSubmitInputAt: '0' }, 1],
+  ['作業出力後に矢印', { status: 'waiting', lastLines: 'Do you want to proceed?', lastInputTime: 21000, lastWorkOutputAt: 20000, lastSubmitInputAt: 0 }, 0],
+  ['打ちかけ後も処理中なら再開', { status: 'running', lastInputTime: 20000, lastSubmitInputAt: 0 }, 1],
+]) test(`回答時刻の境界: ${name}`, async t => {
+  const f = fixture(t); let clock = 10000; f.control.ready = true;
+  const watch = createResidentPaneWatch({ ...f.deps, now: () => clock });
+  watch.registerWork('one', '6');
+  Object.assign(f.states[0], { status: 'waiting', lastLines: 'Do you want to proceed?' });
+  watch.observe(); await watch.pump();
+  clock = 40000;
+  Object.assign(f.states[0], { lastLines: '終了', ...report });
+  watch.observe();
+  if (report.status === 'running') { f.states[0].status = 'idle'; watch.observe(); }
+  await watch.pump();
+  assert.equal(f.control.deliveries.length, 1 + expected);
 });

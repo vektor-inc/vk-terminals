@@ -2013,10 +2013,11 @@ function readBackgroundAgents(t) {
 // 入力（ユーザー入力・ドロップ送信・API 送信）があったペインのローカル入力待ち状態を解除する。
 // waiting の即時解除経路（もう一方は checkWaiting() の「出力が流れている最中の非マッチ」）。
 // externalWaiting は外部の明示 false push だけで解除する。
-function markPaneInput(paneId, { userInput = true } = {}) {
+function markPaneInput(paneId, { userInput = true, submitInput = false } = {}) {
   const t = terminals[paneId];
   if (!t) return;
   t.lastInputTime = Date.now();
+  if (submitInput) t.lastSubmitInputAt = t.lastInputTime;
   if (userInput) {
     t.resizeRedrawAt = 0;
     t.lastUserInputAt = t.lastInputTime;
@@ -2224,7 +2225,8 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
   function sendTerminalInput(data, kind) {
     if (kind === 'paste') VKIpc.send('terminal:input', termId, data, 'paste');
     else VKIpc.send('terminal:input', termId, data);
-    markPaneInput(paneId, { userInput: window.VKTerminalUserInput.containsUserTerminalInput(data) });
+    markPaneInput(paneId, { userInput: window.VKTerminalUserInput.containsUserTerminalInput(data),
+      submitInput: window.VKTerminalUserInput.isSubmitTerminalInput(data, { kind }) });
   }
 
   // Shift+Enter を改行として送信（Claude Code の keybindings.json 対応）
@@ -2389,6 +2391,7 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     recentLines: '',
     lastOutputTime: Date.now(),
     lastInputTime: 0,
+    lastSubmitInputAt: 0,
     // taskTitle: xterm の OSC 0/2 由来のタイトル（claude TUI 等が継続的に発行する）
     // apiTitle:  HTTP API（POST /api/set-title）で明示的にセットされたタイトル
     // apiUrl:    HTTP API（POST /api/set-title）で渡された URL（issue #29）。
@@ -2402,6 +2405,7 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     // 上書きされなくなる（issue #22）。
     taskTitle: '',
     apiTitle: '',
+    workTitle: result.workTitle || '', workKey: result.workKey || '',
     apiUrl: '',
     apiPrUrl: '',
     // apiPrMerged: HTTP API（POST /api/set-title）で渡された PR のマージ済み状態。
@@ -2585,7 +2589,7 @@ function updatePaneCwd(paneId, cwd) {
 // タイトルがそのまま見えるようになる（後方互換）。
 function getDisplayTitle(t) {
   if (!t) return '';
-  return t.apiTitle || t.taskTitle || '';
+  return t.workTitle || t.apiTitle || t.taskTitle || '';
 }
 
 // 表示中のタイトルにリンクを付けるべきか判定する。
@@ -2594,7 +2598,7 @@ function getDisplayTitle(t) {
 // 時のみ true。OSC 由来の taskTitle 表示時はリンク化しない。
 function getDisplayUrl(t) {
   if (!t) return '';
-  if (!t.apiTitle) return '';
+  if (t.workTitle || !t.apiTitle) return '';
   return t.apiUrl || '';
 }
 
@@ -5232,6 +5236,22 @@ function holderPaneCreationMessage(reason) {
     : 'ターミナルを保持する仕組みを起動できませんでした。';
 }
 
+// 外から増えるペインの描画で、変換中の入力欄を DOM から外さない。
+let workPaneCompositionActive = false;
+let workPaneRenderPending = false;
+document.addEventListener('compositionstart', () => { workPaneCompositionActive = true; }, true);
+document.addEventListener('compositionend', () => {
+  workPaneCompositionActive = false;
+  if (workPaneRenderPending) setTimeout(renderWorkPaneAddition, 0);
+}, true);
+function renderWorkPaneAddition() {
+  if (workPaneCompositionActive) { workPaneRenderPending = true; return; }
+  workPaneRenderPending = false;
+  const saved = captureRenderFocus();
+  render();
+  restoreFocusAfterRender(saved, { userInitiated: false });
+}
+
 async function addPane(overrideCwd = null, { apiInitiated = false, ...options } = {}) {
   flushPendingLayoutUpdate();
   // 初期化中の端末生成は後続のレイアウト初期化で失われるため、生成前に止める。
@@ -5246,13 +5266,20 @@ async function addPane(overrideCwd = null, { apiInitiated = false, ...options } 
     return null;
   }
 
-  const placedInGrid = placeNewPane(newPaneId);
+  let placedInGrid;
+  if (options.preserveFocus && paneFocusMode && !paneFocusMode.resident) {
+    tree.stashOrder = [...(tree.stashOrder || []), newPaneId];
+    paneFocusMode.stashedIds.push(newPaneId);
+    placedInGrid = false;
+  } else placedInGrid = placeNewPane(newPaneId);
   // グリッドに置かれず格納されたときは、新しいペインへ移さないため、再描画で外れる今のフォーカスを戻す。
-  const focusedBefore = placedInGrid ? null : captureRenderFocus();
-  render();
-  // HTTP API による追加は利用者の操作ではない。
-  restoreFocusAfterRender(focusedBefore, { userInitiated: !apiInitiated });
-  if (placedInGrid) {
+  if (options.preserveFocus) renderWorkPaneAddition();
+  else {
+    const focusedBefore = placedInGrid ? null : captureRenderFocus();
+    render();
+    restoreFocusAfterRender(focusedBefore, { userInitiated: !apiInitiated });
+  }
+  if (placedInGrid && !options.preserveFocus) {
     requestAnimationFrame(() => {
       fitAll();
       focusPane(newPaneId);
@@ -10281,7 +10308,7 @@ async function initApp() {
         if (saved.resident !== true && !tree.order.includes(saved.paneId) && !tree.stashOrder.includes(saved.paneId)) tree.order.push(saved.paneId);
         await createTerminal(saved.paneId, saved.cwd, { createdByAutomation: saved.createdByAutomation === true, resident: saved.resident === true }, { id: saved.id, cwd: saved.cwd, engine: saved.engine });
         const t = terminals[saved.paneId];
-        for (const key of ['taskTitle', 'apiTitle', 'apiUrl', 'apiPrUrl', 'apiPrMerged', 'apiWaitingMerge', 'apiPaneNote', 'externalWaiting', 'backgroundWorkRunning']) {
+        for (const key of ['workTitle', 'workKey', 'taskTitle', 'apiTitle', 'apiUrl', 'apiPrUrl', 'apiPrMerged', 'apiWaitingMerge', 'apiPaneNote', 'externalWaiting', 'backgroundWorkRunning']) {
           if (Object.hasOwn(saved, key)) t[key] = saved[key];
         }
         if (Object.hasOwn(saved, 'lock')) t.lock = (saved.lock && typeof saved.lock.close === 'boolean') ? { close: saved.lock.close } : null;
@@ -10497,6 +10524,8 @@ setInterval(() => {
       status: t.status || 'idle',
       lastOutputTime: t.lastOutputTime,
       lastInputTime: t.lastInputTime,
+      lastWorkOutputAt: t.lastWorkOutputAt,
+      lastSubmitInputAt: t.lastSubmitInputAt,
       resizeRedrawOnly: t.resizeRedrawOnly === true,
       restoreReplayPending: t.restoreReplayPending === true,
       // 入力待ちへの入力直後でアプリが画面を描き直していない間は、入力前の画面を返し、
@@ -10565,7 +10594,7 @@ VKIpc.on('terminal:agentroom', (termId, agents, replace) => {
 
 // ─── New pane request from HTTP API ──────────────────────────────────────────
 VKIpc.on('terminal:request-new-pane', async (payload = {}) => {
-  const { requestId, cwd, noClaude, engine, stashed, resident, useDefaults, createdByAutomation, model, approvalPolicy, sandboxMode, codexPolicy, launchAttemptId, claudeSettingsPreset } = payload;
+  const { requestId, cwd, noClaude, engine, stashed, resident, useDefaults, createdByAutomation, model, approvalPolicy, sandboxMode, codexPolicy, launchAttemptId, claudeSettingsPreset, workRequestId } = payload;
   const reply = (result) => VKIpc.send('terminal:new-pane-created', { requestId, ...result });
   const receivedAt = Date.now();
   try {
@@ -10609,6 +10638,7 @@ VKIpc.on('terminal:request-new-pane', async (payload = {}) => {
       if (typeof cwd !== 'string' || !cwd) effectiveCwd = newPaneStartupDir || null;
       if (typeof noClaude !== 'boolean') splitOptions = { noClaude: !newPaneAutoLaunchClaude };
     }
+    if (typeof workRequestId === 'string') splitOptions = { ...splitOptions, workRequestId, preserveFocus: true };
     // engine / model は noClaude と同じく main へ素通しする（issue #367 / #310）。値の
     // 妥当性は HTTP 受け口と main 側の terminal:create の両方で検証されるため、ここでは
     // 判定しない。未指定なら splitOptions に載らない＝main 側は従来どおり素の claude を
@@ -10779,7 +10809,7 @@ VKIpc.on('terminal:set-lock', (termId, lock) => {
 VKIpc.on('terminal:auto-input', (termId) => {
   const paneId = Object.keys(terminals).find(k => terminals[k]?.termId === termId);
   if (!paneId) return;
-  markPaneInput(paneId);
+  markPaneInput(paneId, { submitInput: window.VKTerminalUserInput.isSubmitTerminalInput(null, { kind: 'api' }) });
   const paneEl = document.querySelector(`.pane[data-id="${paneId}"]`);
   if (!paneEl) return;
   const badge = paneEl.querySelector('.auto-input-badge');
@@ -10827,3 +10857,12 @@ function refreshResidentPaneNames() {
     if (hide) { hide.title = label; hide.setAttribute('aria-label', label); }
   }
 }
+
+VKIpc.on('terminal:show-work-pane', ({ termId, key }) => {
+  const id = Object.keys(terminals).find(id => String(terminals[id].termId) === termId && terminals[id].workKey === key);
+  if (!id) return;
+  if (paneFocusMode?.resident) hideResidentPane({ focus: 'none' });
+  if ((tree.stashOrder || []).includes(id)) unstashPane(id);
+  if (paneFocusMode && !paneFocusMode.resident) releaseNormalPaneFocusMode();
+  render(); focusPane(id);
+});

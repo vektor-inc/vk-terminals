@@ -64,7 +64,7 @@ function validateThread(value, id) {
   const messages = value.messages.map((message, index) => {
     if (!message || message.seq !== index + 1 || !isTime(message.at) || typeof message.counted !== 'boolean') fail();
     const author = message.author;
-    if (!author || !['resident', 'human'].includes(author.kind) || !isName(author.name) || (author.kind === 'resident' && !(typeof author.id === 'string' && author.id && author.id.length <= MAX_NAME_CHARS))) fail();
+    if (!author || !['resident', 'human', 'system'].includes(author.kind) || !isName(author.name) || (author.kind === 'resident' && !(typeof author.id === 'string' && author.id && author.id.length <= MAX_NAME_CHARS))) fail();
     // 保存された本文も、投稿のときと同じ検査（制御文字・不可視文字・大きさ）を通す。ファイルを書き換えられても、使えない文字を含む文は届けない。
     const checked = normalizeDeliveryText(message.text, 4000);
     if (!checked.ok || !Array.isArray(message.mentions)) fail();
@@ -72,7 +72,10 @@ function validateThread(value, id) {
       if (!mention || !isName(mention.name) || !MENTION_STATUSES.includes(mention.status) || !(mention.id === undefined || mention.id === null || (typeof mention.id === 'string' && mention.id))) fail();
       return { name: mention.name, ...(mention.id ? { id: mention.id } : {}), status: mention.status };
     });
-    return { seq: message.seq, at: message.at, author: author.kind === 'human' ? { kind: 'human', name: author.name } : { kind: 'resident', id: author.id, name: author.name }, text: checked.text, mentions, counted: message.counted };
+    return { seq: message.seq, at: message.at, author: author.kind !== 'resident' ? { kind: author.kind, name: author.name } : { kind: 'resident', id: author.id, name: author.name }, text: checked.text, mentions, counted: message.counted,
+      ...(author.kind === 'system' && message.workPane && THREAD_ID.test(message.workPane.key) && /^[1-9][0-9]{0,8}$/.test(message.workPane.pane)
+        && typeof message.workPane.purpose === 'string' && message.workPane.purpose.length <= 160
+        ? { workPane: { key: message.workPane.key, pane: message.workPane.pane, purpose: message.workPane.purpose } } : {}) };
   });
   const keys = new Set();
   const deliveries = value.deliveries.map(item => {

@@ -923,6 +923,7 @@ async function deliverResidentNotice(id, text, { shouldContinue, maxChars }) {
 }
 const residentRoom = require('./utils/residentRoom').createResidentRoom({
   files: require('./utils/residentRoomFiles').createRoomFiles(DATA_DIR),
+  workPaneState: key => residentWorkPanes.state(key),
   listDefinitions: () => {
     const state = residentAgents.read();
     return state.error ? null : { agents: state.agents.map(({ id, name }) => ({ id, name })) };
@@ -936,6 +937,7 @@ const residentRoom = require('./utils/residentRoom').createResidentRoom({
 });
 const residentPaneWatch = require('./utils/residentPaneWatch').createResidentPaneWatch({
   files: require('./utils/residentPaneWatch').createWatchFiles(DATA_DIR),
+  matchesWork: (id, key) => workPaneMark(id)?.key === key,
   getStates: () => Object.values(residentPaneWatchStates || {}),
   isOpen: id => ptys.has(id), isResident: id => isProtectedResidentPane(id),
   isStopped: id => !residentRuntime || residentRuntime.isStopped(id),
@@ -947,6 +949,36 @@ const residentPaneWatch = require('./utils/residentPaneWatch').createResidentPan
     if (state) residentAdapter.notify({ ...state, watchingPanes: residentPaneWatch.panes(id) });
   },
 });
+// 作業の依頼は main の台帳だけで所有者を決め、画面へ本文を渡さない。
+const workPaneRequests = new Map();
+const workPaneMarks = new Map();
+const workPaneValidation = require('./utils/residentWorkPaneRequest');
+const residentWorkPanes = require('./utils/residentWorkPanes').createResidentWorkPanes({
+  files: require('./utils/residentWorkPanes').createWorkPaneFiles(DATA_DIR),
+  authorize: cwd => workPaneValidation.resolveWorkPaneDirectory(cwd, { searchPaths: workPaneValidation.readWorkspaceSearchPaths(), newPaneStartupDir: loadUserConfig().newPaneStartupDir }),
+  alive: entry => !!ptys.get(entry.pane) && workPaneMark(entry.pane)?.key === entry.key,
+  restorationComplete: false,
+  paneState: entry => Object.values(residentPaneWatchStates || {}).find(state => String(state?.termId) === entry.pane),
+  notify: changes => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:work-panes-changed', changes); },
+  create: async (source, request, directory, entry, bind) => {
+    const result = await createAdditionalPane(directory.path, { work: { source, request, directory, entry, bind } });
+    if (!result.error && entry.pane) residentPaneWatch.acceptWork(source.residentId, entry.pane);
+    return result.error ? { ok: false, reason: result.error.includes('unsupported-shell') ? 'unsupported-shell' : result.error === 'Work directory changed.' ? 'directory-changed' : 'launch-failed', message: result.error === 'Work directory changed.' ? '確認したフォルダが変わったため開きませんでした。利用者にフォルダの確認を依頼し、確認後に新しい ID で依頼してください。' : result.error.includes('unsupported-shell') ? '対応していないシェルです。利用者に sh・bash・zsh のいずれかへの設定変更を依頼してください。' : '作業ペインを開けませんでした。' } : { ok: true };
+  },
+  record: (source, entry) => residentRoom.recordWorkPane(source, entry),
+});
+function workPaneMark(id) {
+  const pane = ptys.get(id);
+  const cached = workPaneMarks.get(id);
+  if (cached?.pty === pane && pane) return cached.entry;
+  workPaneMarks.delete(id);
+  if (!pane) return undefined;
+  const entry = residentWorkPanes.entries().find(e => e.pane === id && e.holder && e.holder === pane.paneId && e.holderPid === pane.pid
+    && e.holderStart && e.holderStart === processStartTime(pane.pid));
+  if (entry) workPaneMarks.set(id, { entry, pty: pane });
+  return entry;
+}
+
 const residentPaneAccess = require('./utils/residentPaneAccess').createResidentPaneAccess({
   // 資格情報に結び付いた常駐の「いまの起動」を、本体の持ち主の記録から引く。定義が無い・持ち主が変わっていれば null（失効）。
   resolveSource: ({ residentId, ownerToken }) => {
@@ -972,6 +1004,7 @@ const residentPaneAccess = require('./utils/residentPaneAccess').createResidentP
   send: paneSender.fromResident,
   room: residentRoom,
   watch: residentPaneWatch,
+  openWorkPane: (source, input) => residentWorkPanes.open(source, input),
   socketDirectory: path.join(DATA_DIR, 'resident-pane-access'),
 });
 let httpServer = null;
@@ -2948,6 +2981,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
     outputReplay.delete(id);
     ptys.delete(id);
     residentPaneWatch.observe();
+    residentWorkPanes.reconcile();
     ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
@@ -2974,6 +3008,7 @@ function normalizeHolderPane(pane, tmuxPaneId) {
     createdByAutomation: pane.createdByAutomation === true,
     hasAgent: isProtectedResidentPane(termId) || pane.hasAgent === true || (pane.hasAgent === undefined && agentGenerations.get(termId) > 0),
     generation: Number.isSafeInteger(pane.generation) && pane.generation >= 0 ? pane.generation : agentGenerations.get(termId),
+    ...(workPaneMark(termId) ? { workTitle: workPaneMark(termId).title, workKey: workPaneMark(termId).key } : {}),
     taskTitle: safeText(pane.taskTitle), apiTitle: safeText(pane.apiTitle),
     apiUrl: safeText(pane.apiUrl), apiPrUrl: safeText(pane.apiPrUrl),
     apiPrMerged: pane.apiPrMerged === true, apiWaitingMerge: pane.apiWaitingMerge === true,
@@ -3019,7 +3054,7 @@ function reattachLiveTerminalPanes() {
     const ptyProcess = ptys.get(pane.id);
     // 裏の作業の実行中かは main が持つ値を正として画面へ渡す。
     pane.backgroundWorkRunning = backgroundWork.isRunning(pane.id);
-    Object.assign(pane, residentMarks(pane.id));
+    Object.assign(pane, residentMarks(pane.id), workPaneMark(pane.id) ? { workTitle: workPaneMark(pane.id).title, workKey: workPaneMark(pane.id).key } : {});
     if (ptyProcess.isTmuxPane) {
       ptyProcess.beginReplay();
       // 履歴の取得待ちの途中でウィンドウを作り直しても、古い取得の完了で新しい復元を終わらせないよう、
@@ -3126,6 +3161,7 @@ ipcMain.handle('terminal:restore', async (event) => {
   if (restoreAttempted) return { panes: [], order: [], stashOrder: [], missing: 0 };
   restoreAttempted = true;
   if (PANE_HOLDER !== 'tmux' || tmuxUnavailable) {
+    if (PANE_HOLDER !== 'tmux') residentWorkPanes.finishRestoration();
     return { panes: [], order: [], stashOrder: [], missing: 0 };
   }
   let metadata;
@@ -3148,6 +3184,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     if (!tmuxHolder.reattached) {
       // サーバーが無い場合は件数を伏せ、古い記録だけなら通知しない。
       const recent = hasRecentHolderMetadata(tmuxHolder.socket);
+      residentWorkPanes.finishRestoration();
       return { panes: [], order: [], stashOrder: [], missing: recent && metadata.panes.length ? -1 : 0 };
     }
   } catch (error) {
@@ -3213,6 +3250,7 @@ ipcMain.handle('terminal:restore', async (event) => {
   })));
   // 画面側の行列数が決まるまで採取を待つ。採取前のライブ出力は履歴に含める。
   for (const saved of panes) { const pane = ptys.get(saved.id); pane.pendingReplay = pane.replay; }
+  if (!holderWarning) residentWorkPanes.finishRestoration();
   restoredPaneCount = panes.length;
   if (panes.length) firstTerminalCreated = true;
   const ids = new Set(panes.map(pane => pane.paneId));
@@ -3232,6 +3270,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     pane.pendingReplay = null;
     ptys.delete(id);
     residentPaneWatch.observe();
+    residentWorkPanes.reconcile();
     ptyShellExecutables.delete(id); agentGenerations.delete(id); provisionalResidentPanes.release(id); forgetPaneComposition(id);
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
@@ -3257,6 +3296,13 @@ ipcMain.handle('terminal:create', (_event, cwd, options = {}) => {
   // 常駐の作成要求の番号を持つ作成は、main が出した要求で、まだ PTY を対応づけていないものだけ受け付ける（時間切れの後の遅れた呼び出しは作らずに拒否）。
   if (options && options.residentRequestId !== undefined && !provisionalResidentPanes.isPending(options.residentRequestId)) {
     throw new Error('Resident pane request is not pending.');
+  }
+  if (options?.workRequestId !== undefined) {
+    const work = workPaneRequests.get(options.workRequestId);
+    if (!work) throw new Error('Work pane request expired.');
+    workPaneRequests.delete(options.workRequestId);
+    if (!work.source.isCurrent() || !workPaneValidation.revalidateWorkPaneDirectory(work.directory)) throw new Error('Work directory changed.');
+    return createTerminalPane(work.directory.path, { engine: work.request.engine, model: work.request.model, noClaude: false }, null, null, null, work);
   }
   if (!options || options.launchAttemptId === undefined) {
     const created = createTerminalPane(cwd, options);
@@ -3303,7 +3349,7 @@ function resolvePaneShell() {
 }
 
 // launchAttempt は terminal:create が claimPane を通したときだけ渡す（{ ledger, claim }。issue #657）。
-function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = null, addonOpenPane = null) {
+function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = null, addonOpenPane = null, work = null) {
   if (options.guidePane !== undefined) throw new Error('Guide launch requires dedicated IPC.');
   const guideLaunch = guide && guide.token === GUIDE_LAUNCH;
   // アプリ終了処理（before-quit）が pty の終了を待っている最中・待ち終えたあとは、
@@ -3333,6 +3379,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     }
     if (!launchAttempts.isSupportedLaunchShell(shell)) throw new Error('Launch attempt requires sh, bash or zsh.');
   }
+  if (work && !launchAttempts.isSupportedLaunchShell(shell)) throw new Error('unsupported-shell');
   const id = String(nextId++);
   let resolvedCwd = setupShellLaunch ? (SETUP_SHELL.cwd || process.env.HOME || process.env.USERPROFILE || os.tmpdir()) : guideLaunch ? HELP_FEATURE.cwd : setupLaunch
     ? SETUP_FEATURE.setupPane.cwd
@@ -3347,7 +3394,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     // セットアップ・ガイド用ペインは、作業フォルダが消えていてもホームへ切り替えず失敗として返す
     // （別のフォルダで AI を起動して、意図しない場所で作業が始まらないようにするため）。
     if (addonOpenPane) throw new Error(`ADDON_CWD_MISSING:${resolvedCwd}`);
-    if (setupLaunch || setupShellLaunch || guideLaunch || launchAttempt) throw new Error('Pane directory does not exist.');
+    if (setupLaunch || setupShellLaunch || guideLaunch || launchAttempt || work) throw new Error('Pane directory does not exist.');
     resolvedCwd = process.env.HOME || process.env.USERPROFILE || os.tmpdir();
   }
 
@@ -3405,6 +3452,11 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         if (typeof launchAttemptCodexHome !== 'string') throw new Error('Launch attempt requires a prepared policy home.');
         launchCommand = `${launchCommand} ${launchAttempts.buildPromptArgument(launchAttempt.claim.promptPath)}`;
       }
+      if (work) {
+        const promptArgument = addonWidgets.writePromptArgument(work.request.text);
+        addonPromptFile = promptArgument.file;
+        launchCommand = `${launchCommand} ${promptArgument.argument}`;
+      }
       if (addonOpenPane) {
         // 本文は専用ファイルへ書き、既存の安全な引数生成を通す。シェルはファイルのパスだけを解析する。
         const promptArgument = addonWidgets.writePromptArgument(addonOpenPane.initialPrompt);
@@ -3437,7 +3489,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       }
     }
     if (tmuxHolder) {
-      try { ptyProcess = tmuxHolder.createPane({ shell, cwd: resolvedCwd, env: buildPtyEnv(process.env), termId: id }); }
+      try { ptyProcess = tmuxHolder.createPane({ shell, cwd: resolvedCwd, env: buildPtyEnv(work ? require('./utils/residentWorkPaneLaunch').withoutResidentCredentials(process.env) : process.env), termId: id }); }
       catch (error) {
         holderFailure(error, tmuxHolder.socket);
         console.warn(`${LOG_PREFIX} tmux pane failed (${error.message}; socket: ${tmuxHolder.socket}); using node-pty`);
@@ -3449,7 +3501,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       cols: 80,
       rows: 24,
       cwd: resolvedCwd,
-      env: buildPtyEnv(process.env),
+      env: buildPtyEnv(work ? require('./utils/residentWorkPaneLaunch').withoutResidentCredentials(process.env) : process.env),
     });
     if (!ptyProcess) throw new Error('PTY creation failed.');
   } catch (error) {
@@ -3616,7 +3668,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       // （ペイン作成から TRUST_WINDOW_MS 以内 かつ ready 検知から READY_GRACE_MS 以内）の
       // 内側で、信頼確認の文脈があり、まだ発火していない場合のみ。文脈判定は
       // isTrustPrompt（issue #373）、時間・回数の判定は trustGate（issue #371）へ委譲する。
-      if (trustGate.canAutoRespondToPrompt(buffer, now, recentOutput)) {
+      if (!work && trustGate.canAutoRespondToPrompt(buffer, now, recentOutput)) {
         trustGate.markTrustHandled();
         buffer = '';
         console.log(`${LOG_PREFIX} trust prompt detected, sending Enter (terminal ${id})`);
@@ -3702,6 +3754,12 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     const outputSubscription = ptyProcess.onData((data) => setupInput.onData(data));
     ptyProcess.onExit(() => { setupInput.dispose(); outputSubscription.dispose(); });
   }
+  if (work) {
+    work.bind({ pane: id, holder: ptyProcess.paneId || null, holderPid: ptyProcess.pid, holderStart: processStartTime(ptyProcess.pid) });
+    workPaneMarks.set(id, { entry: work.entry, pty: ptyProcess });
+    // 状態の最初の報告より前に登録して、直後の終了も拾う。
+    residentPaneWatch.registerWork(work.source.residentId, id, work.entry.key, true);
+  }
   if (!noClaude && resolvedEngine === 'claude' && !backgroundWork.has(id)) backgroundWork.begin(id, 1);
   bindHolderBackgroundWork(id, ptyProcess, agentGenerations.get(id));
 
@@ -3757,12 +3815,16 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       prepareCommand: (command) => agentLifecycles.prepare(id, 1, initialLaunchToken, ptyProcess.pid, command, shell),
       activateCommand: () => agentLifecycles.activate(id, 1, initialLaunchToken),
       isLaunchCurrent: () => agentLifecycles.isCurrent(id, 1, initialLaunchToken),
-      discard: discardFailedLaunch,
+      discard: () => {
+        discardFailedLaunch();
+        if (work) { residentPaneWatch.failWork(work.source.residentId, id); work.entry.phase = 'failed'; residentWorkPanes.persist(); residentWorkPanes.reconcile(); }
+      },
       delayMs: 200,
       shellReady,
       onWriteSuccess: guideLaunchSucceeded,
       // Codex だけ、起動直後に終了したら 1 回だけ起動し直し、起動直後の通知入力を抑える（issue #621）。
-      waitForEarlyExit: resolvedEngine === 'codex'
+      onEarlyExit: work ? () => { residentPaneWatch.failWork(work.source.residentId, id); work.entry.phase = 'failed'; residentWorkPanes.persist(); residentWorkPanes.reconcile(); } : null,
+      waitForEarlyExit: work || resolvedEngine === 'codex'
         ? () => agentLifecycles.waitForEarlyExit(id, 1, initialLaunchToken, CODEX_EARLY_EXIT_WINDOW_MS)
         : null,
       onLaunchWritten: () => { if (resolvedEngine === 'codex') launchInputQuiet.begin(id); },
@@ -3778,7 +3840,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
   // 新ペインへ引き継ぐための唯一の情報源にする。noClaude が true でも値は返す
   // （AI を起動しなかったペインでも「この engine 指定で作られた」という事実は残るため。
   // 素のシェルのまま分割された場合に inherit すべき値が無くなるのを避ける）。
-  const result = { id, cwd: resolvedCwd, engine: resolvedEngine };
+  const result = { id, cwd: resolvedCwd, engine: resolvedEngine, ...(work ? { workTitle: work.entry.title, workKey: work.entry.key } : {}) };
   return guideLaunchReady ? guideLaunchReady.then(() => result) : result;
 }
 
@@ -3869,6 +3931,7 @@ function killPane(id) {
   if (p) {
     ptys.delete(id);
     residentPaneWatch.observe();
+    residentWorkPanes.reconcile();
     provisionalResidentPanes.release(id);
     forgetPaneComposition(id);
     agentGenerations.delete(id);
@@ -3929,9 +3992,21 @@ function createAdditionalPane(cwd, options = {}) {
     const requestId = String(nextNewPaneRequestId++);
     // 常駐ペインは、main が PTY を登録する時点から保護の対象にする（この要求の番号に対応づける）。終わったとき、結果に応じて印の扱いを決める。
     const resident = options.resident === true;
+    if (options.work) workPaneRequests.set(requestId, options.work);
     if (resident) provisionalResidentPanes.issue(requestId);
     // 作成の結果を確かめる。失敗・時間切れ・対応づけた番号との不一致では、対応づけた PTY を終了して印を外し、失敗として返す（画面は終了通知で片付ける）。
     const finish = (result) => {
+      workPaneRequests.delete(requestId);
+      if (options.work && (result?.error || typeof result?.termId !== 'string' || result.termId !== options.work.entry.pane)) {
+        const pane = options.work.entry.pane;
+        if (pane) {
+          try { residentPaneWatch.unregister(options.work.source.residentId, pane); }
+          catch (error) { console.warn('Work pane watch cleanup:', error.message); }
+          try { killPane(pane); }
+          catch (error) { console.warn('Work pane cleanup:', error.message); }
+        }
+        return { error: result?.error || 'work pane creation failed' };
+      }
       if (!resident) return result;
       const mapped = provisionalResidentPanes.termIdFor(requestId);
       if (result?.error || !mapped || typeof result?.termId !== 'string' || result.termId !== mapped) {
@@ -3952,7 +4027,7 @@ function createAdditionalPane(cwd, options = {}) {
       clearTimeout(timeoutId);
       resolve(finish(result));
     });
-    const payload = { requestId, cwd };
+    const payload = { requestId, cwd, ...(options.work ? { workRequestId: requestId } : {}) };
     if (typeof options.noClaude === 'boolean') payload.noClaude = options.noClaude;
     // 常駐ペインは作成の瞬間からグリッドへ出さないよう、画面へ最初から伝える。
     if (options.resident === true) payload.resident = true;
@@ -4293,10 +4368,11 @@ ipcMain.on('terminal:report-states', (event, states) => {
   // 見守り専用の印は外部 API・状態ファイルへ公開しない。
   states = Object.fromEntries(Object.entries(states || {}).map(([id, value]) => {
     if (!value || typeof value !== 'object') return [id, value];
-    const { resizeRedrawOnly, restoreReplayPending, ...state } = value;
+    const { resizeRedrawOnly, restoreReplayPending, lastWorkOutputAt, lastSubmitInputAt, ...state } = value;
     return [id, state];
   }));
   cachedStates = states;
+  residentWorkPanes.reconcile();
   residentPaneWatch.observe();
   residentPaneWatch.pump();
   // terminal:data と一緒に renderer へ渡し、lastLines へ反映された識別値だけを保持する。
@@ -4467,7 +4543,7 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
   }
 
   const restartSpawnTime = performance.now();
-  const trustResponder = attachTrustAutoResponder(ptyProcess, {
+  const trustResponder = workPaneMark(request.termId) ? { dispose() {} } : attachTrustAutoResponder(ptyProcess, {
     spawnTime: restartSpawnTime,
     engine: request.engine,
     trustWindowMs: RESOLVED_TRUST_WINDOW_MS,
@@ -6338,4 +6414,13 @@ function startHttpApi() {
 ipcMain.handle('internal-browser:find', (event, tabId, operation) => {
   if (!isInternalBrowserSender(event)) return false;
   return internalBrowser?.find(tabId, operation) ?? false;
+});
+
+// 番号だけで開かず、記録の不変キーを本体の生存ペインと照合する。
+ipcMain.handle('resident-room:show-work-pane', (event, key) => {
+  assertResidentDefinitionSender(event);
+  const entry = typeof key === 'string' && residentWorkPanes.find(key);
+  if (!entry || workPaneMark(entry.pane)?.key !== key || !ptys.has(entry.pane)) return { ok: false, reason: 'pane-closed' };
+  win?.webContents.send('terminal:show-work-pane', { termId: entry.pane, key });
+  return { ok: true };
 });

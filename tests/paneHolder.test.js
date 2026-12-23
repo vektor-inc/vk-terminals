@@ -684,7 +684,7 @@ test('接続停止後の再生成で確認失敗したら node-pty に進まな�
 test('作成停止の目印だけを案内へ分類し、通常の失敗は例外のまま扱う', () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const renderer = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
-  const classify = renderer.slice(renderer.indexOf('function holderPaneCreationBlockedReason('), renderer.indexOf('async function addPane('));
+  const classify = ['holderPaneCreationBlockedReason', 'holderPaneCreationMessage'].map(name => renderer.match(new RegExp(`function ${name}\\([^]*?\\n}`))[0]).join('\n');
   const context = { configuredPaneHolderWarning: '確認警告。' };
   vm.runInNewContext(classify, context);
   assert.equal(vm.runInNewContext("holderPaneCreationBlockedReason(new Error('Error invoking remote method: VK_HOLDER_PANE_CREATION_BLOCKED:verification: failed'))", context), 'verification');

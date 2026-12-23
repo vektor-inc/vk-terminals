@@ -15,6 +15,23 @@ const official = {
   "auto_resolution_countdown": "  Question 1/3 (3 unanswered) · auto-resolves in 1m 00s\n  Choose an option.\n\n  › 1. Option 1  First choice.\n    2. Option 2  Second choice.\n    3. Option 3  Third choice.\n\n  tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt",
   "freeform": "  Question 1/1 (1 unanswered)\n  Share details.\n\n  › Type your answer (optional)\n\n\n\n  enter to submit answer | esc to interrupt"
 };
+// 出典: openai/codex rust-v0.178.0、tui/src/bottom_pane/async_questions/snapshots。
+// 回帰に必要な画面だけ転記。全記録の照合結果は docs/codex-question-ui-audit.md。
+const asyncOfficial = {
+  "question_inline_history_search": "\n  2 of 2\n  Second\n\n    11. Option 11\n    12. Option 12\n  › 13. earlier answer\n        reverse-i-search: e  enter accept · esc\n\n  enter submit   ⌃] skip   option 13/13\n  ⇧→ prev question",
+  "question_multiline": "\n  1 of 2\n\n  Run this command:\n\n  printf '診 断 '\n\n  Then review the diagnostics\n  (https://example.com/diagnostics?view=full)?\n\n  Type your answer\n\n  enter submit   ⌃] skip   ⇧→ main prompt\n  ⇧← next question",
+  "question_named_other": "\n  2 of 2\n  Second\n\n  › 1. Other\n    2. Other (write an answer)\n\n  enter submit   ⌃] skip   ⇧→ prev question",
+  "question_wrapped_named_option": "\n  Second\n\n  › 1. A suggested answer that is\n       long enough to wrap across\n       multiple rows\n    2. Other\n\n  enter submit   ⌃] skip\n  ⇧→ main prompt",
+  "question_wrapped_other": "\n  Second\n\n    1. A suggested answer that is\n       long enough to wrap across\n       multiple rows\n  › 2. An alternative answer that\n       wraps across several option\n       rows\n\n  enter submit   ⌃] skip\n  ⇧→ main prompt",
+  "question_wrapped_selected_option": "\n  Second\n\n  › 2. A suggested answer that is\n       long enough to wrap across\n       multiple rows\n\n  enter submit   ⌃] skip\n  option 2/3   ⇧→ main prompt",
+  "question_wrapped_url": "\n  2 of 2\n  Review this change\n  (https://github.com/openai/codex/\n  pull/12345?diff=split)?\n\n  › 1. Named\n    2. Other\n\n  enter submit   ⌃] skip\n  ⇧→ prev question",
+  "question_capped_other": "\n  Second\n\n    1. A suggested answer that is long enough to\n       wrap across multiple rows\n  › 2. long draft\n       long draft\n       long draft\n       long draft\n       long draft\n       long draft\n       long draft\n\n\n  enter submit   ⌃] skip   ⇧→ main prompt"
+};
+// 保存済み画面の履歴を除き、最後のメイン入力欄とその下だけを組み合わせる。
+function mainInputScreen(file) {
+  const lines = require('./pane-send/' + file + '.json').lines.map(line => line.text);
+  return lines.slice(lines.findLastIndex(line => /^[ \t]*›/.test(line))).join('\n');
+}
 const footer = 'tab to add notes | enter to submit answer | esc to interrupt';
 const heading = '  Question 1/2 (2 unanswered)';
 const wrapped = '  › 1. First choice\n       wrapped description\n\n    2. Second choice\n       wrapped again\n\n';
@@ -62,4 +79,29 @@ module.exports = [
   { name: '見出しなしの送信省略', screen: wrapped + 'enter to submit… | esc to interrupt', accept: false },
   { name: '省略で部品を識別不能', screen: heading + '\ne…', accept: false },
   { name: '選択肢より浅い本文行', screen: wrapped.replace('       wrapped again', '  narrative') + footer, accept: false },
+  ...Object.entries(asyncOfficial).map(([name, screen]) => ({ name: '公式 async: ' + name, screen, accept: true })),
+  ...['⇧← next question', '⇧← queued messages'].map(tip => ({
+    name: '非同期の追加移動: ' + tip, screen: focused + '   ' + tip, accept: true,
+  })),
+  { name: '非同期の3行フッター', screen: '  1 of 2\n  Type your answer\n  enter submit\n  ⌃] skip\n  ⇧→ main prompt   ⇧← next question', accept: true },
+  ...['enter submit', '⌃] skip', 'enter submit   ⌃] skip   unknown',
+    'enter submit ⌃] skip ⇧→ main prompt'].map(tips => ({
+    name: '非同期の不完全な文法: ' + tips, screen: '  1 of 2\n  Type your answer\n  ' + tips, accept: false,
+  })),
+  ...['codex-short-request-80', 'codex-784-hidden-hints', 'codex-short-request-plan'].map(file => ({
+    name: '折りたたみと保存済み入力欄: ' + file,
+    screen: queued + '\n' + mainInputScreen(file),
+    accept: true,
+  })),
+  ...['› draft\n  continued draft\n  another line\n  custom-model medium\n  conversation name\n    wrapped name',
+    '› draft\n  continued draft\n  tab to queue message',
+    '› Ask Codex\n  100% context left', '› Ask Codex\n  ⚠ 5 warnings',
+    '› Ask Codex\n  Plan mode (⇧tab to cycle)'].map(input => ({
+    name: '折りたたみと入力欄の字下げ: ' + input, screen: queued + '\n' + input, accept: true,
+  })),
+  ...['• Continuing', '◦ Working (1s • esc to interrupt)', '▸ resumed', '```', '~~~',
+    '  └ running details', '  • Continuing', '  ◦ Working (1s • esc to interrupt)', '  ▸ resumed', '  ```', '  ~~~',
+    ' unindented continuation'].map(after => ({
+    name: '入力欄後の本文・引用終端: ' + after, screen: queued + '\n› draft\n' + after, accept: false,
+  })),
 ];

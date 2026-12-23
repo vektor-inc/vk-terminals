@@ -931,13 +931,14 @@ Codex は質問を表示したまま、文字のない出力を継続するこ�
 
 質問の文法（末尾の空行は無視）:
 
-- 展開中: 画面末尾の連続するフッター行を `|` で部品に分け、全部品が `option N/M`、`tab to add notes`、`tab or esc to clear notes`、`enter to submit answer/all`、`←/→ to navigate questions`、`⌃p / ⌃n change question`、`esc to interrupt` のいずれか。`enter submit ⌃] skip ⇧→ main prompt` も単独フッターとして認める。
-- 本体: フッターより上に `Question N/M (K unanswered)`（任意の `· auto-resolves in …` 付き）、またはフッター直前に2個以上の番号付き選択肢が必要。選択肢間の空行と、番号位置より深い字下げの続き行を許す。
-- フッターの折り返し行数は制限しない。`…` は既知の部品の前方一致だけ許し、完全な送信部品、または質問見出しと `enter to…` 以上が残る送信部品を要求する。見出しも送信部品も識別できない極小画面は受理しない。
-- 折りたたみ: `? N question(s)` と直後の `⇧← to answer`。後続は空行またはメイン入力欄とそのモデル・ショートカット案内だけ。案内の後ろに引用の終了行や処理再開の本文があれば拒否する。
+- 展開中: 画面末尾の連続するフッター行を `|` で部品に分け、全部品が `option N/M`、`tab to add notes`、`tab or esc to clear notes`、`enter to submit answer/all`、`←/→ to navigate questions`、`⌃p / ⌃n change question`、`esc to interrupt` のいずれか。`async_questions` は別系統で、末尾の連続行を空白3個以上で部品に分け、`enter submit`・`⌃] skip`・`option N/M`・`⇧→ main prompt`・`⇧→ prev question`・`⇧← next question`・`⇧← queued messages` のみを許す。`enter submit` と `⌃] skip` の両方が必要。
+- `request_user_input` の本体: フッターより上に `Question N/M (K unanswered)`（任意の `· auto-resolves in …` 付き）、またはフッター直前に2個以上の番号付き選択肢が必要。選択肢間の空行と、番号位置より深い字下げの続き行を許す。
+- `async_questions` の本体: `N of M` の見出し、番号付き選択肢2個以上、`option N/M` と選択肢1個以上、`Type your answer` のいずれか。
+- フッターの折り返し行数は制限しない。`async_questions` の省略部品は識別の根拠が足りないため拒否する。`request_user_input` の `…` は既知の部品の前方一致だけ許し、完全な送信部品、または質問見出しと `enter to…` 以上が残る送信部品を要求する。見出しも送信部品も識別できない極小画面は受理しない。
+- 折りたたみ: `? N question(s)` と直後の `⇧← to answer`。後続は空行、または `›` のメイン入力欄と空行・2文字以上字下げした行だけ。モデル名・会話名・下書き・状態行・警告の文言は限定せず、長い下書きにも15行制限を設けない。字下げの有無にかかわらず `•`・`◦`・`▸`・`└` とコード引用の終端が後続すれば拒否する。
 - 引用の開始・終了を画面先頭から数えない。最下段が引用記号や本文なら展開中のフッター条件に合致しない。画面上端に引用の終了行だけが残っていても、本物の質問を受理する。
 
-次の表（受理22件・拒否30件）を `tests/fixtures/codexQuestionScreens.js` として単体テストの判定・renderer 更新経路で検査する。受理は文字のない出力でも質問待ちを保持し、拒否は直近出力に待機根拠がなければ解除する。
+次の表の既存52件を維持し、合計で受理41件・拒否46件を `tests/fixtures/codexQuestionScreens.js` として単体テストの判定・renderer 更新経路で検査する。受理は文字のない出力でも質問待ちを保持し、拒否は直近出力に待機根拠がなければ解除する。
 
 | 画面 | 現在画面の採用 | 期待結果 |
 |---|---|---|
@@ -956,6 +957,8 @@ Codex は質問を表示したまま、文字のない出力を継続するこ�
 | 未知の部品、省略前方不一致、送信部品なし、識別できない極小画面 | 拒否 | 解除 |
 
 基準: [Codex rust-v0.178.0 の質問描画](https://github.com/openai/codex/tree/rust-v0.178.0/codex-rs/tui/src/bottom_pane/request_user_input) の `mod.rs`（footer_tips）、`render.rs`、`layout.rs` と必要な画面記録。`footer_hint.rs` の wrap_hint_rows は3行以上を許し、render.rs は幅を超えた部品を省略するため、2行・完全一致に限定しない。自由入力の最終質問の `⌃p / ⌃n change question` も許す。任意のキーバインド変更と質問本体も識別不能な極小画面は、確実な根拠がないため対象外。
+
+点灯根拠は折りたたみ案内そのもの、展開中は質問フッター全体とする。質問終了後の常設案内を根拠にせず、終了して静止した評価と1分後の評価で解除を確認する。全87ケースの表・描画系統の棚卸し・公式33記録（34単位）の全件照合と対象外の理由は [質問UIの棚卸し](codex-question-ui-audit.md) を参照。U8 の未回答送信確認は「記録のみの指摘」のため今回の変更に含めない。
 
 ### 実機確認
 

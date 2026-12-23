@@ -18,13 +18,14 @@ function pipeline(screen) {
     term: { rows: live.length, buffer: { active: { get length() { return live.length; }, baseY: 0,
       getLine: i => ({ translateToString: () => live[i] }) } } } };
   const updates = [];
-  const context = { ...waitingState, stripAnsiForDisplay, terminals: { pane }, Date: { now: () => 10000 },
+  let now = 10000;
+  const context = { ...waitingState, stripAnsiForDisplay, terminals: { pane }, Date: { now: () => now },
     waitingExcludeCwdPatterns: [], isPaneDisplayWaiting: t => t.waiting && t.structuralWaiting,
     recomputeStatus: () => updates.push(pane.waiting), shouldBeepForPaneWaiting: () => false,
     scheduleWaitingCheck() {} };
   vm.createContext(context);
   vm.runInContext(source.slice(start, end), context);
-  return { pane, context, updates, setLive: screen => { live = screen.split('\n'); } };
+  return { pane, context, updates, setNow: value => { now = value; }, setLive: screen => { live = screen.split('\n'); } };
 }
 
 test('質問の実画面を判定・管理ペイン判定・状態更新へ渡し、回答後に待ちを解く', () => {
@@ -62,5 +63,29 @@ for (const { name, screen, accept } of require('./fixtures/codexQuestionScreens'
       assert.equal(pane.waiting, accept);
       assert.equal(pane.structuralWaiting, accept);
     }
+  });
+}
+
+// A9: 質問固有の根拠を記録し、常設案内だけが残っても静止評価で消灯する。
+for (const { name, screen } of require('./fixtures/codexQuestionScreens').filter(row => row.accept)) {
+  test(`質問が消えて静止したら解除する: ${name}`, () => {
+    const { pane, context, setLive, setNow } = pipeline(screen);
+    pane.lastOutputTime = 0;
+    context.checkWaiting('pane');
+    assert.equal(pane.waiting, true);
+    // 処理終了と同時に通常入力欄へ戻り、以後は文字出力も利用者入力もない。
+    const inputStart = screen.includes('⇧← to answer') ? screen.split('\n').findLastIndex(line => /^[ \t]*›/.test(line)) : -1;
+    const finished = inputStart >= 0 ? screen.split('\n').slice(inputStart).join('\n') : '› Ask Codex to do anything\n  GPT-6.3-Astra medium · ~/work\n  ← for agents · ? for shortcuts';
+    pane.waitingLines = finished;
+    pane.lastOutputTime = 10000;
+    setLive(finished);
+    setNow(12000);
+    context.checkWaiting('pane');
+    assert.equal(pane.waiting, false);
+    assert.equal(pane.structuralWaiting, false);
+    setNow(72000);
+    context.checkWaiting('pane');
+    assert.equal(pane.waiting, false);
+    assert.equal(pane.waitingOnsetMatch, null);
   });
 }

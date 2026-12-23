@@ -1990,3 +1990,48 @@ for (const kind of [
   if (['generation-change', 'owner-change', 'pending-change', 'handoff-change', 'text-arrives', 'composition-starts', 'background-starts'].includes(kind)) assert.equal(waits, 1);
   if (reason && kind !== 'generation-change' && kind !== 'owner-change') assert.equal(f.view().handoffNotice, 'request-unconfirmed');
 });
+
+// 報告文が残る画面でも、安全条件を個別に確かめて配達する。
+for (const engine of ['claude', 'codex']) {
+  for (const prose of ['引き続きお返事をお待ちしています。', 'お返事待ちは、次の 2 点です', '植草の返信を待っています。']) {
+    test(engine + ': 報告文だけの入力待ちには配達する: ' + prose, async () => {
+      const f = await started({ engine });
+      f.state.percent = 10;
+      await tick(f.runtime);
+      const screen = idle(engine, { structuralWaiting: false, status: 'waiting' });
+      screen.lines.unshift({ text: prose }); screen.cursorY++;
+      f.state.screen = screen;
+      const { paneActivity, targetReason } = require('../utils/paneSend');
+      assert.equal(paneActivity(screen), 'waiting');
+      assert.equal(targetReason(screen, f.state.time), 'target-waiting');
+      assert.equal((await f.runtime.canDeliver('one')).ok, true);
+      assert.equal((await f.runtime.deliverRoom('one', '新着')).status, 'delivered');
+      for (const patch of [
+        { structuralWaiting: true }, { structuralWaiting: undefined }, { externalWaiting: true },
+        { composing: true }, { backgroundWorkRunning: true }, { status: 'running' },
+        { displayStatus: 'running' }, { lastOutputTime: f.state.time - 999 },
+        { bracketedPaste: false }, { lastOutputTime: NaN }, { lines: [] },
+        { lines: screen.lines.map(line => line.text.startsWith(engine === 'claude' ? '❯' : '›') ? { text: line.text + '書きかけ' } : line), cursorX: 7 },
+      ]) {
+        f.state.screen = { ...screen, ...patch };
+        assert.equal((await f.runtime.canDeliver('one')).ok, false, JSON.stringify(patch));
+        assert.equal((await f.runtime.deliverRoom('one', '新着')).status, 'not-sent');
+      }
+      assert.equal(f.calls.delivered.length, 1);
+      // 見守りも実際のランタイムの判定と配達を経由させる。
+      f.state.screen = screen;
+      const { createResidentPaneWatch } = require('../utils/residentPaneWatch');
+      const work = { termId: '6', status: 'running' };
+      const watch = createResidentPaneWatch({
+        files: { load: () => [], save: () => {} }, getStates: () => [work],
+        isOpen: () => true, isResident: () => false, isStopped: () => false, stopMark: () => 0,
+        canDeliver: id => f.runtime.canDeliver(id),
+        deliver: (id, text, options) => f.runtime.deliverRoom(id, text, options),
+      });
+      watch.register('one', '6');
+      work.status = 'idle'; watch.observe(); await watch.pump();
+      assert.equal(f.calls.delivered.length, 2);
+      assert.match(f.calls.delivered[1], /ペイン 6/);
+    });
+  }
+}

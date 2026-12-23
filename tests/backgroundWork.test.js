@@ -540,3 +540,32 @@ test('アプリ版の background work は node 無しで引用済みの起動元
   prepared.discard();
   assert.throws(() => prepareBackgroundWorkSettings(dir, {}, null, { nodeSearchDirs: [] }), /Background work hook runtime unavailable/);
 });
+
+test('Claude の管理プロセス本人だけを除き、会話の子孫は作業として数える', () => {
+  const processes = table(false);
+  const commands = new Map();
+  const forms = [
+    '/Users/test/.local/bin/claude daemon run --origin transient --spawned-by {"label":"claude","pid":10}',
+    'claude bg-pty-host --bg-pty-host /tmp/cc-daemon-501/a/spare/b.pty.sock 200 50 -- /opt/claude --bg-spare /tmp/cc-daemon-501/a/spare/b.claim.sock',
+    'claude bg-spare --bg-spare /tmp/cc-daemon-501/a/spare/b.claim.sock',
+    'claude bg-pty-host --bg-pty-host /tmp/cc-daemon-501/a/spare/c.pty.sock 200 50 -- /opt/claude --bg-spare /tmp/cc-daemon-501/a/spare/c.claim.sock',
+    'claude bg-spare --bg-spare /tmp/cc-daemon-501/a/spare/c.claim.sock',
+  ];
+  for (let i = 0; i < forms.length; i++) {
+    const pid = 20 + i;
+    processes.set(pid, { pid, ppid: i === 0 ? 10 : i === 3 ? 20 : pid - 1, pgid: pid, tpgid: i === 2 ? pid : 0, stat: 'S', lstart: start });
+    commands.set(pid, { lstart: start, command: forms[i] });
+  }
+  assert.equal(inspectBackgroundProcesses(snapshot, processes, new Set(), commands).candidates.size, 0);
+  processes.set(30, { pid: 30, ppid: 22, pgid: 30, tpgid: 0, stat: 'S', lstart: start });
+  const first = inspectBackgroundProcesses(snapshot, processes, new Set(), commands);
+  assert.equal(first.candidates.size, 1);
+  assert.equal(inspectBackgroundProcesses(snapshot, processes, first.candidates, commands).running, true);
+  for (const command of ['echo claude daemon run', 'claude -p daemon run', 'other bg-spare --bg-spare /tmp/a', 'claude daemon runner']) {
+    const details = new Map([[20, { lstart: start, command }]]);
+    assert.equal(inspectBackgroundProcesses(snapshot, table(), new Set(), details).candidates.size, 2);
+  }
+  for (const details of [new Map(), new Map([[20, { lstart: 'invalid', command: forms[0] }]])]) {
+    assert.equal(inspectBackgroundProcesses(snapshot, table(), new Set(), details).candidates.size, 2);
+  }
+});

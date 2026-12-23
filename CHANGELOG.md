@@ -5,6 +5,8 @@
 - [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）
 - [ 開発環境 ] E2E のアプリ起動を使い回し、画面を起動せず確かめられる確認を単体テストへ移して、全件実行の起動回数を削減（[#791](https://github.com/vektor-inc/vk-terminals/issues/791)）
 
+- [ 不具合修正 ] 手の空いた常駐エージェントへの相談ルーム・見守りの知らせが、報告文や Claude Code の管理用プロセスによって届かなくなる問題を修正（[#788](https://github.com/vektor-inc/vk-terminals/issues/788)）
+
 ## 1.119.2
 
 - [ 仕様変更 ] 常駐エージェントのカードから役割を省き、停止・再開ボタンを小型化。定義一覧の枠線と選択時の文字位置を調整（[#776](https://github.com/vektor-inc/vk-terminals/issues/776)）

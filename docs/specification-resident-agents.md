@@ -901,9 +901,17 @@ GitHub の失敗は stderr の HTTP 番号を優先し、401 は認証、403・4
 `utils/residentAgentFiles.js` の `buildResidentArguments` が、制限・MCP・アプリの settings・引き継ぎの最初の発言を一括して組み立てる。ランナーが別経路で引数を付け足さない。新規、停止からの再開、定義編集、要約を依頼する元の会話、新しい会話と元へ戻す再開のすべてがこの関数の制限を使う。起動引数やアプリの設定を準備できない場合は起動失敗とし、制限を省く代替起動はしない。
 
 - Claude Code: `--tools=Read,Glob,Grep,WebFetch,WebSearch,AskUserQuestion,ToolSearch`。許可リストではなく組み込みツールの存在を絞るため、permissions.allow・defaultMode・独自エージェントで Write / Edit / Bash / Agent / Task を復活させない。`AskUserQuestion` は利用者への確認用、`ToolSearch` は遅延読み込みされた専用 MCP や利用者の MCP を見つけるために含める。可変長引数は `=` で一つの値にする。アプリが準備した settings ファイルをそのまま渡し、SessionStart による会話 ID の追跡と statusline による使用量の測定を有効にする。
-- Codex: `--sandbox read-only --ask-for-approval never` に加え、`-c sandbox_mode="read-only" -c approval_policy="never" -c agents.enabled=false --disable multi_agent --disable multi_agent_v2 --no-daemon` を渡す。機能名は 0.178.0 の `features list` で確認した。multi_agent と multi_agent_v2 だけではモデルが選ぶサブエージェントを止められなかったため、実行時の警告に従って agents.enabled も無効にする。モデル生成コマンドは OS の読み取り専用サンドボックス内で実行する。`-c` も渡すのは、非対話 exec 検証で専用フラグだけだと承認方針が保持されなかったため。再開の TUI は `resume <会話ID>` の後に同じ制限を渡す。
+- Codex: `--ask-for-approval never -c approval_policy="never" -c default_permissions="vkt_resident"` と `-c permissions={vkt_resident={filesystem={":root"="read","<アプリ管理領域>/.codex-resident-denied"="deny"},network={enabled=false}}}` を渡す。利用者の許可設定があっても読み取り専用を保つ。専用の拒否パスは役割ファイルと同じアプリ管理領域に予約し、知識ファイルには使わない。`--sandbox` / `sandbox_mode` は併用しない。`-c agents.enabled=false --disable multi_agent --disable multi_agent_v2 --no-daemon` も渡す。モデル生成コマンドは OS の読み取り専用サンドボックス内で実行する。再開の TUI は `resume <会話ID>` の後に同じ制限を渡す。制限の版は2とし、既存の起動にも更新を反映する。
 - `--strict-mcp-config`・`--restricted` は使わず、利用者の MCP を保持する。利用者が追加した MCP とフックは今までどおり動作する。利用者自身が用意したコマンドであるフックは、利用者の MCP と同じ扱いとし、書き込みを含めてこの組み込み操作制限の対象外。ただし、許可設定やフックの allow 応答で、除いた組み込みツールや Codex の read-only を解除できてはならない。
 - 引き継ぎファイルはアプリ側で作る。常駐はそのファイルを読み、指定の応答形式で要約・受領確認する。
+
+### 権限プロファイルの実機確認（2026-12-24）
+
+Codex CLI 0.178.0 を一時 HOME / CODEX_HOME と localhost の偽 Responses サーバーで確認した。実 AI と利用者の認証情報は使用しない。利用者の許可設定があっても読み取り専用を保つことを確認した。新規起動と再開の exec・TUI で書き込みを拒否した。複合コマンド、通常の書き込み、apply_patch のコマンド経路、権限の引き上げも拒否した。apply_patch とサブエージェントのツール呼び出しは利用不可だった。
+
+利用者側の別の権限プロファイル、同名の権限設定、danger-full-access、ネットワーク許可、およびプロジェクト設定を置いた確認でも読み取り専用を保った。読み取り・検索、作業フォルダ外の知識ファイルの読み取り、専用 MCP と同じ名前のテストサーバーへの呼び出しは成功した。モデル生成コマンドからの localhost 接続は拒否され、ネットワークを制限する方針は維持した。専用 MCP のアプリ本体までの実接続は今回の確認には含めない。
+
+公式ソース rust-v0.178.0 の config/mod.rs・config/permissions.rs・exec_policy.rs・tools/sandboxing.rs・tools/runtimes/{unified_exec,apply_patch}.rs・tools/handlers/apply_patch.rs を確認し、設定の優先順位、再開時の権限、シェル・環境設定、追加権限、パッチ経路を点検した。プロファイル設定の指定自体は受け付けられない仕様もソースで確認した。利用者の MCP とフックは合意どおり制限対象外とする。
 
 ### 更新前のペイン
 

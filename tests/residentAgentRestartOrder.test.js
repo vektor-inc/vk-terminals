@@ -9,7 +9,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { createResidentAdapter } = require('../utils/residentAgentAdapter');
 const { createResidentRuntime, definitionHash } = require('../utils/residentAgentRuntime');
-const { createResidentFiles } = require('../utils/residentAgentFiles');
+const { createResidentFiles, RESTRICTION_VERSION } = require('../utils/residentAgentFiles');
 const { stopAgentChildren, STOP_GUARDED } = require('../utils/restartAgent');
 const { encodeClaudeProjectDirName } = require('../utils/resumeConversation');
 
@@ -525,7 +525,7 @@ test('旧起動票は会話を保ち一度だけ制限付きに移行する', as
   assert.equal(restored.state.restarts, 1);
   assert.equal(restored.view().conversationId, original.conversationId);
   const next = JSON.parse(fs.readFileSync(path.join(w.directory, 'resident-agents', restored.launchFiles()[0]), 'utf8'));
-  assert.equal(next.restrictionVersion, 1);
+  assert.equal(next.restrictionVersion, RESTRICTION_VERSION);
   await restored.runtime.tick();
   assert.equal(restored.state.restarts, 1);
 });

@@ -235,7 +235,9 @@ for (const engine of ['claude', 'codex']) {
         assert.ok(args.some(arg => arg.includes('mcp__vk_terminals_panes__open_work_pane')));
         assert.ok(!args.includes('--strict-mcp-config'));
       } else {
-        assert.equal(args[args.indexOf('--sandbox') + 1], 'read-only');
+        assert.ok(!args.includes('--sandbox'));
+        assert.ok(args.includes('default_permissions="vkt_resident"'));
+        assert.ok(args.includes('permissions={vkt_resident={filesystem={":root"="read","/tmp/.codex-resident-denied"="deny"},network={enabled=false}}}'));
         assert.equal(args[args.indexOf('--ask-for-approval') + 1], 'never');
         assert.ok(args.includes('agents.enabled=false'));
         assert.ok(!args.some((arg, i) => arg === '--disable' && args[i + 1] === 'hooks'));

@@ -610,8 +610,9 @@ test('Codex の起動引数は、入口の自動承認と常駐の制限を付�
   assert.equal(args[0], 'resume');
   assert.ok(args.at(-1).startsWith('The role definition file has been updated'));
   // 組み込み操作は読み取り専用とし、専用ツールの承認設定を保つ。
-  assert.ok(args.includes('read-only') && args.includes('never') && args.includes('agents.enabled=false'));
-  assert.ok(!args.some(arg => /network|dangerously|--full-auto|default_tools_approval_mode/.test(arg)));
+  assert.ok(args.includes('default_permissions="vkt_resident"') && args.includes('never') && args.includes('agents.enabled=false'));
+  assert.ok(!args.some(arg => /dangerously|--full-auto|default_tools_approval_mode/.test(arg)));
+  assert.ok(args.some(arg => arg.startsWith('permissions=') && arg.endsWith('network={enabled=false}}}')));
   const fresh = buildResidentArguments({ engine: 'codex', model: '', instructionsFile: '/i.md', paneAccess: ACCESS });
   assert.ok(fresh.some(arg => arg.startsWith('mcp_servers.vk_terminals_panes.command=')));
 });

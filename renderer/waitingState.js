@@ -95,7 +95,6 @@ const WAITING_TARGET_NOUNS_PATTERN = new RegExp(
 const CODEX_QUEUED_QUESTION = /(?:^|\n)[ \t]*\?[ \t]+\d+[ \t]+questions?[^\n]*\n[ \t]*⇧←[ \t]+to[ \t]+answer[ \t]*(?=\n|$)/i;
 
 const WAITING_PATTERNS = [
-  CODEX_QUEUED_QUESTION,
   /\[y\/N\]/i, /\[Y\/n\]/i, /\(y\/n\)/i,
   /Press Enter/i,
   /Continue\?/i,
@@ -245,9 +244,7 @@ function findStructuralWaitingMatch(cleanBuffer, { strict = false } = {}) {
   const question = findCodexQuestionEvidence(cleanBuffer);
   if (question) return question;
   const tailBuffer = cleanBuffer.split('\n').slice(-STRUCTURAL_WAITING_TAIL_LINES).join('\n');
-  // Codex 0.178 の質問は、回答欄を開く前にも専用の操作案内を出す（#784）。
-  const queuedQuestion = tailBuffer.match(CODEX_QUEUED_QUESTION);
-  let best = queuedQuestion ? { raw: queuedQuestion[0], index: queuedQuestion.index } : null;
+  let best = null;
   // 作業継続中の本文では文言・記号単独を根拠にせず、確認入力か選択UIの構造を要求する。
   const patterns = strict ? STRICT_STRUCTURAL_WAITING_PATTERNS : STRUCTURAL_WAITING_PATTERNS;
   for (const pattern of patterns) {
@@ -598,8 +595,9 @@ function findCodexQuestionEvidence(screen) {
 //   いったん解除され得る。その場合も出力が止まった時点の静止評価で waitingLines 全体を
 //   見直して再点灯するため、状態は自己修復する（ビープはクールダウンで抑止される）。
 function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer, liveScreen = null }) {
-  // Codex の質問 UI は、文字のない継続出力でも画面に残る。履歴ではなく現在画面を根拠にする。
-  if (liveScreen && hasCodexQuestionUi(liveScreen)) return liveScreen;
+  // 質問の保持と、履歴に案内が残る静止時の解除は、現在画面で判定する。
+  if (liveScreen && (hasCodexQuestionUi(liveScreen)
+    || (quiescent && CODEX_QUEUED_QUESTION.test(fullBuffer || '')))) return liveScreen;
   return (quiescent ? fullBuffer : recentBuffer) || '';
 }
 

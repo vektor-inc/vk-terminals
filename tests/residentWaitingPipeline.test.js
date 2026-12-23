@@ -89,3 +89,33 @@ for (const { name, screen } of require('./fixtures/codexQuestionScreens').filter
     assert.equal(pane.waitingOnsetMatch, null);
   });
 }
+
+// #784: 4入口 × 3位置。古い案内を80行の履歴に残して評価する。
+const queued = '? 1 question\n⇧← to answer';
+const normalInput = '› Ask Codex to do anything\n  GPT-6.3 medium · ~/work';
+const positions = [
+  { name: '現在の末尾', screen: queued + '\n' + normalInput, accept: true },
+  { name: '返答前の履歴', screen: queued + '\n• Finished processing.\n' + normalInput, accept: false },
+  { name: '本文のコード引用', screen: 'Example:\n```text\n' + queued + '\n```\n' + normalInput, accept: false },
+];
+for (const { name, screen, accept } of positions) {
+  test(`折りたたみ案内の入口と位置: ${name}`, () => {
+    // 基準の画面判定と公開の2入口の結果を照合する。
+    assert.equal((waitingState.selectWaitingBuffer({ liveScreen: screen }) === screen), accept);
+    assert.equal(waitingState.findWaitingMatch(screen) !== null, accept);
+    assert.equal(waitingState.findManagedStructuralWaitingMatch(screen) !== null, accept);
+    for (const quiescent of [true, false]) {
+      const { pane, context, setNow, setLive } = pipeline(positions[0].screen);
+      context.checkWaiting('pane');
+      assert.equal(pane.waiting, true);
+      pane.waitingLines += '\n' + screen;
+      pane.recentLines = screen;
+      pane.lastOutputTime = quiescent ? 0 : 9999;
+      setLive(screen);
+      setNow(10000);
+      context.checkWaiting('pane');
+      assert.equal(pane.waiting, accept, `静止=${quiescent}`);
+      assert.equal(pane.structuralWaiting, accept);
+    }
+  });
+}

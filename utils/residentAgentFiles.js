@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { isValidConversationId, isValidModelForEngine } = require('../renderer/claudeModel');
-const RESTRICTION_VERSION = 1;
+const RESTRICTION_VERSION = 2;
 const { SERVER_NAME, TOOLS } = require('./residentPaneMcp');
 
 function agentKey(id) {
@@ -214,8 +214,14 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
     }
   }
   // resume の位置引数より後でも効く CLI オプションを最後に固定する。
-  if (engine === 'codex') args.push('--sandbox', 'read-only', '--ask-for-approval', 'never',
-    '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"',
+  if (engine === 'codex') {
+    // 利用者の許可設定があっても読み取り専用を保つ。
+    const deniedPath = path.join(path.dirname(instructionsFile), '.codex-resident-denied');
+    args.push('-c', 'default_permissions="vkt_resident"', '-c',
+      `permissions={vkt_resident={filesystem={":root"="read",${JSON.stringify(deniedPath)}="deny"},network={enabled=false}}}`);
+  }
+  if (engine === 'codex') args.push('--ask-for-approval', 'never',
+    '-c', 'approval_policy="never"',
     '-c', 'agents.enabled=false', '--disable', 'multi_agent', '--disable', 'multi_agent_v2');
   if (engine === 'codex') args.push('--no-daemon');
   if (engine === 'claude') {

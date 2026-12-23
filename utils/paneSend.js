@@ -92,6 +92,16 @@ function inputField(state) {
           if (/^  (?:GPT-|gpt-|o[134]\b)[^\n]* · (?:~|\/|[A-Z]:\\)/.test(lines[at])) { bodyEnd = at; break; }
         }
       }
+      if (!clipped && !/^\s*← for agents\b/.test(lines.at(-1))) {
+        // 操作案内だけが隠れる表示では、カーソル・空行・一意なモデル行を組で照合する。
+        // 本文の似た行まで候補に数え、複数ある画面を推測で送信可能にしない。
+        const models = lines.map((line, at) => at > i && /^  (?:GPT-|gpt-|o[134]\b)[^\n]* · (?:~|\/|[A-Z]:\\)/.test(line) ? at : -1).filter(at => at >= 0);
+        if (models.length) {
+          if (models.length !== 1 || models[0] !== state.cursorY + 2 || lines[state.cursorY + 1].trim()
+            || !lines.slice(models[0]).every(line => !line.trim() || /^ {2,}\S/.test(line))) return null;
+          bodyEnd = models[0] - 1;
+        }
+      }
       if (state.cursorY >= bodyEnd) return null;
     }
     let text = [lines[i].slice(prompt[0].length), ...lines.slice(i + 1, bodyEnd)].join('\n').replace(/(?:\n[ \t]*)+$/, '');

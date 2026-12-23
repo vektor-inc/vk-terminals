@@ -73,7 +73,11 @@ process.stdin.on('data', data => {
   for (const ch of text) {
     if (ch === '\\x15') typed = '';
     else if (ch === '\\r') {
-      const sent = typed; typed = '';
+      let sent = typed; typed = '';
+      // アプリが書いた依頼を読み、実 CLI と同じ内容を処理する。
+      if (sent.startsWith('次のファイルの依頼に従ってください: ')) {
+        sent = fs.readFileSync(JSON.parse(sent.slice('次のファイルの依頼に従ってください: '.length)), 'utf8');
+      }
       fs.appendFileSync(path.join(home,'submitted.jsonl'), JSON.stringify({id, text: sent})+'\\n');
       const request = /<<<VK_HANDOFF_BEGIN ([0-9a-f-]+)>>>/.exec(sent);
       if (request && process.env.HANDOFF_MODE !== 'silent') reply('<<<VK_HANDOFF_BEGIN ' + request[1] + '>>>\\n進行中: テスト用の要点です。\\n<<<VK_HANDOFF_END ' + request[1] + '>>>', 150000);

@@ -1613,3 +1613,16 @@ test('Codex の質問は処理中の表示があっても入力待ちになり�
     assert.equal(findStructuralWaitingMatch(queued + '\n' + '作業中\n'.repeat(16), { strict }), null);
   }
 });
+
+// #784: 文字のない出力が続いても、現在画面の質問を解除しない。
+test('Codex の実画面: 非静止の評価をまたいで質問待ちを保ち、回答後に解除する', () => {
+  const { screen } = require('./fixtures/pane-send/codex-question-live.json');
+  for (const recentBuffer of ['', ' ', 'working heartbeat']) {
+    const buffer = selectWaitingBuffer({ quiescent: false, fullBuffer: screen, recentBuffer, liveScreen: screen });
+    assert.notEqual(findManagedStructuralWaitingMatch(buffer), null);
+    assert.equal(nextWaitingState({ prev: true, matches: matchesWaiting(buffer), excluded: false, quiescent: false }), true);
+  }
+  const answered = '• Tea selected.\n› Ask Codex to do anything';
+  const buffer = selectWaitingBuffer({ quiescent: false, fullBuffer: screen, recentBuffer: answered, liveScreen: answered });
+  assert.equal(nextWaitingState({ prev: true, matches: matchesWaiting(buffer), excluded: false, quiescent: false }), false);
+});

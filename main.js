@@ -4106,7 +4106,13 @@ function createResidentHandoffDeps() {
     saveSummary: (id, requestId, text) => handoffFiles.saveSummary(id, requestId, text),
     removeSummaries: (id, keep) => handoffFiles.removeSummaries(id, keep),
     sweepOrphans: ids => handoffFiles.sweepOrphans(ids),
-    requestSummary: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
+    requestSummary: ({ record, requestId, snapshot, shouldContinue }) => {
+      let file;
+      try { file = handoffFiles.saveRequest(record.id, requestId); }
+      catch (error) { console.warn('Resident summary request:', error.message); return 'not-sent'; }
+      return deliverPaneText(record.termId, `次のファイルの依頼に従ってください: ${JSON.stringify(file)}`, snapshot, { shouldContinue });
+    },
+    removeRequest: (id, requestId) => handoffFiles.removeRequest(id, requestId),
     deliverText: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
     // 変換（IME）の開始・終了。画面の取得より後に始まった変換も、旧 CLI を終了する直前に照合できるよう、開始の回数も数える。
     userInputRevision: id => userInputRevisions.get(String(id)),

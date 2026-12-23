@@ -402,7 +402,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     if (!stillThis()) return true;
     if (found.ok && !entry.sendLock && policy.canStopOriginal(snapshot, now())) {
       let file;
-      try { file = deps.saveSummary(record.id, handoff.requestId, found.text); } catch (error) {
+      try { file = deps.saveSummary(record.id, handoff.requestId, found.text); deps.removeRequest?.(record.id, handoff.requestId); } catch (error) {
         console.warn('Resident handoff summary:', error.message);
         return end(entry, { notice: 'failed', failed: true });
       }

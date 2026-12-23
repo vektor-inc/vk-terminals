@@ -502,7 +502,9 @@ function isOutputQuiescent({ now, lastOutputTime, quiescenceMs = WAITING_QUIESCE
 //   本物のダイアログが出ている最中に別プロセスが出力を流し続けると、上限評価で
 //   いったん解除され得る。その場合も出力が止まった時点の静止評価で waitingLines 全体を
 //   見直して再点灯するため、状態は自己修復する（ビープはクールダウンで抑止される）。
-function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer }) {
+function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer, liveScreen = null }) {
+  // Codex の質問 UI は、文字のない継続出力でも画面に残る。履歴ではなく現在画面を根拠にする。
+  if (liveScreen && findManagedStructuralWaitingMatch(liveScreen) !== null) return liveScreen;
   return (quiescent ? fullBuffer : recentBuffer) || '';
 }
 

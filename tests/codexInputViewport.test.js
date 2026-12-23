@@ -33,9 +33,10 @@ for (const title of ['', '  · 会話名\n', '  作業フォルダの続き\n  �
   });
 }
 
-test('Codex の操作案内だけが隠れる未知の枠は、空欄や照合成功として扱わない', () => {
+test('Codex の操作案内だけが隠れても区切りを照合できる枠は、非空の本文として読む', () => {
   const state = require('./fixtures/pane-send/codex-784-hidden-hints.json');
   const field = inputField(state);
   assert.notEqual(field?.text, '');
-  if (field) assert.equal(pasteEcho({ state, echoed: state, field, originalField: { text: '', footer: '' }, text: '引き継ぎ依頼の確認用の文章です。'.repeat(25), endMarker: '文章です。' }).matched, false);
+  assert.ok(field);
+  if (field) assert.equal(pasteEcho({ state, echoed: state, field, originalField: { text: '', footer: '' }, text: '引き継ぎ依頼の確認用の文章です。'.repeat(25), endMarker: '文章です。' }).matched, true);
 });

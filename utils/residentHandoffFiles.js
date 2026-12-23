@@ -7,7 +7,7 @@ const { randomUUID } = require('node:crypto');
 const { agentKey, atomicWrite, privateDirectory } = require('./residentAgentFiles');
 const { isValidConversationId } = require('../renderer/claudeModel');
 const { MAX_SUMMARY_BYTES } = require('./residentHandoffTranscript');
-const { summaryFooter } = require('./residentHandoffPolicy');
+const { summaryFooter, summaryRequestText } = require('./residentHandoffPolicy');
 const { normalizeDeliveryText } = require('./paneSend');
 const trusted = require('./trustedPath');
 
@@ -88,6 +88,12 @@ function createHandoffFiles(dataDirectory) {
   }
   return {
     summaryFile,
+    // 要約の依頼も要点と同じ保存方式を使い、常駐には読み取りだけを頼む。
+    saveRequest(id, requestId) {
+      const file = summaryFile(id, requestId) + '.request';
+      atomicWrite(file, summaryRequestText(requestId));
+      return file;
+    },
     /** 引き継ぎの保存先を使えるか（引き継ぎを始める前の判定に使う。確かめられなければ偽）。 */
     canUse() { try { trustedFolder(); return true; } catch (_) { return false; } },
     /** 要点を保存し、保存したファイルの絶対パスを返す。上限を超える要点・空の要点は保存しない。 */
@@ -98,17 +104,18 @@ function createHandoffFiles(dataDirectory) {
       atomicWrite(file, `${text.trim()}\n${summaryFooter(requestId)}\n`);
       return file;
     },
+    removeRequest(id, requestId) { fs.rmSync(summaryFile(id, requestId) + '.request', { force: true }); },
     /** 要点を読む。読めない・安全でない・上限超過は例外。 */
     readSummary(id, requestId) { return readSmallPrivateFile(summaryFile(id, requestId), MAX_SUMMARY_BYTES + SUMMARY_FILE_EXTRA_BYTES); },
     /** 指定した依頼 ID（keep。1 つか配列）のほかの要点を消す。keep が無ければこの定義の要点をすべて消す。 */
     removeSummaries(id, keep = null) {
       const prefix = `${agentKey(id)}-`;
-      const kept = new Set((Array.isArray(keep) ? keep : [keep]).filter(Boolean).map(value => `${prefix}${value}.handoff`));
+      const kept = new Set((Array.isArray(keep) ? keep : [keep]).filter(Boolean).flatMap(value => [`${prefix}${value}.handoff`, `${prefix}${value}.handoff.request`]));
       let directory;
       let names = [];
       try { directory = trustedFolder(); names = fs.readdirSync(directory); } catch (_) { return; }
       for (const name of names) {
-        if (!name.startsWith(prefix) || !name.endsWith('.handoff') || kept.has(name)) continue;
+        if (!name.startsWith(prefix) || !(/\.handoff(?:\.request)?$/.test(name)) || kept.has(name)) continue;
         try { fs.rmSync(path.join(directory, name), { force: true }); } catch (error) { console.warn('Resident handoff file could not be removed:', error.message); }
       }
     },
@@ -124,7 +131,7 @@ function createHandoffFiles(dataDirectory) {
       try { directory = trustedFolder(); names = fs.readdirSync(directory); } catch (_) { return 0; }
       let removed = 0;
       for (const name of names) {
-        const match = /^([a-f0-9]{64})(?:-[0-9a-f-]+\.handoff|\.pending)$/.exec(name);
+        const match = /^([a-f0-9]{64})(?:-[0-9a-f-]+\.handoff(?:\.request)?|\.pending)$/.exec(name);
         if (!match || keys.has(match[1])) continue;
         const file = path.join(directory, name);
         try {

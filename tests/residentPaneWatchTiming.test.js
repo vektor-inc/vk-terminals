@@ -136,7 +136,7 @@ for (const [name, data, echo, kind] of edits) {
 }
 // 起動確認前の猶予中に回答し、途中の誤報が隠れることを避ける。
 for (const [name, data, echo, kind] of [edits[0], edits[4]]) {
-  cases.push({ name: `A23 編集後Enter ${name}`, expected: ['入力待ち', '待機中'],
+  cases.push({ name: `A23 編集後Enter ${name}`, expected: ['入力待ち', '待機中'], completedAt: 68.5,
     events: [...editEvents(name, data, echo, kind), { at: 65000, input: '\r' },
       ...Array.from({ length: 6 }, (_, i) => ({ at: 65500 + i * 500, out: 'Working…\r\n' })),
       { at: 68500, out: '終わりました。\r\n' }] });
@@ -152,7 +152,8 @@ for (const scenario of cases) for (const confirmed of [false, true]) for (const 
         ? got.filter(s => s === '入力待ち').length === 2 && got.at(-1) === '入力待ち' && got.filter(s => s === '待機中').length <= 1
         : scenario.expected ? JSON.stringify(got) === JSON.stringify(scenario.expected)
         : got.length >= 1 && got.length <= 2 && got.every(state => state === '入力待ち');
-      const ok = sequenceOk && (!scenario.name.startsWith('A20') || notices.at(-1)?.at >= 31);
+      const ok = sequenceOk && (!scenario.name.startsWith('A20') || notices.at(-1)?.at >= 31)
+        && (scenario.completedAt === undefined || notices.at(-1)?.at >= scenario.completedAt);
       results.push({ phase, got, ok });
     }
     const passed = results.filter(item => item.ok).length;

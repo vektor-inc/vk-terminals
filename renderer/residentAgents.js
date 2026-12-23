@@ -106,9 +106,9 @@
           }
           if (focusedId) Array.from(list.querySelectorAll('button')).find(button => button.dataset.id === focusedId)?.focus();
         }
-        function clearErrors() {
-          editor.querySelectorAll('.settings-error, .resident-warning').forEach(el => el.remove());
-          editor.querySelectorAll('[aria-invalid]').forEach(el => {
+        function clearErrors(root = editor) {
+          root.querySelectorAll('.settings-error, .resident-warning').forEach(el => el.remove());
+          root.querySelectorAll('[aria-invalid]').forEach(el => {
             el.removeAttribute('aria-invalid');
             if (el.dataset.help) el.setAttribute('aria-describedby', el.dataset.help);
             else el.removeAttribute('aria-describedby');
@@ -192,7 +192,8 @@
           const basic = group(editor, '基本');
           field(basic, 'resident-name', '名前（必須）', draft.name, v => draft.name = v, '他の常駐エージェントと同じ名前は使えません。相談ルームでこの名前を使って呼び出します。').required = true;
           field(basic, 'resident-engine', 'エンジン', draft.engine, v => {
-            draft.engine = v; draft.model = ''; customModel = false; clearErrors(); refreshModel();
+            draft.engine = v; draft.model = ''; customModel = false;
+            clearErrors(modelSelect.parentElement); clearErrors(customInput.parentElement); refreshModel();
           }, '', 'select');
           const modelSelect = field(basic, 'resident-model', 'モデル', '', () => {}, '候補から選びます。モデル名を直接指定する場合は「その他」を選んでください。', 'select');
           const customInput = field(basic, 'resident-model-custom', 'モデル名', draft.model, v => draft.model = v);
@@ -211,7 +212,9 @@
             customInput.parentElement.style.display = customModel ? '' : 'none';
           }
           modelSelect.oninput = () => {
-            clearErrors(); customModel = modelSelect.value === '__custom__';
+            // 未修正の名前や知識の検証結果は残す。
+            clearErrors(modelSelect.parentElement); clearErrors(customInput.parentElement);
+            customModel = modelSelect.value === '__custom__';
             draft.model = customModel ? '' : modelSelect.value;
             customInput.value = ''; customInput.parentElement.hidden = !customModel;
             customInput.parentElement.style.display = customModel ? '' : 'none'; renderList();

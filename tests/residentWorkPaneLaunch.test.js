@@ -87,3 +87,17 @@ test('本体の作業ペイン状態は画面のペイン番号とtermIdが違�
   const preload = fs.readFileSync(path.join(__dirname, '../preload.js'), 'utf8');
   assert.match(preload, /'resident-room:work-panes-changed'/);
 });
+
+test('保持役が利用不能なら復元完了として枠を解放しない', async () => {
+  const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const start = source.indexOf("ipcMain.handle('terminal:restore', async (event) => {");
+  const end = source.indexOf("ipcMain.on('terminal:restore-abandon'", start);
+  for (const [holder, unavailable, expected] of [['tmux', true, 0], ['none', false, 1]]) {
+    let completed = 0, restore;
+    const context = vm.createContext({ ipcMain: { handle: (_name, fn) => { restore = fn; } }, reattachLivePanes: false, SETUP_SHELL: false, restoreAttempted: false,
+      PANE_HOLDER: holder, tmuxUnavailable: unavailable, residentWorkPanes: { finishRestoration: () => completed++ } });
+    vm.runInContext(source.slice(start, end), context);
+    await restore({}); assert.equal(completed, expected);
+  }
+});

@@ -3161,7 +3161,7 @@ ipcMain.handle('terminal:restore', async (event) => {
   if (restoreAttempted) return { panes: [], order: [], stashOrder: [], missing: 0 };
   restoreAttempted = true;
   if (PANE_HOLDER !== 'tmux' || tmuxUnavailable) {
-    residentWorkPanes.finishRestoration();
+    if (PANE_HOLDER !== 'tmux') residentWorkPanes.finishRestoration();
     return { panes: [], order: [], stashOrder: [], missing: 0 };
   }
   let metadata;

@@ -194,9 +194,13 @@ test('署名検証・textconv の有効な攻撃設定でも外部プログラ�
   assert.equal(fs.existsSync(marker), false);
 });
 
-test('出力上限では途中の結果を返さず、未導入 gh と資格情報の除去も扱う', async t => {
+test('巨大な GitHub 差分は続きが返り、JSON出力上限・未導入 gh と資格情報も扱う', async t => {
   const large = fakeGh(t, `process.stdout.write('x'.repeat(3*1024*1024));`);
-  assert.equal((await large.history.read('github', { repo: 'owner/repo', action: 'diff', number: 1 }, source)).reason, 'output-limit');
+  const first = await large.history.read('github', { repo: 'owner/repo', action: 'diff', number: 1 }, source);
+  assert.equal(first.ok, true); assert.ok(first.cursor);
+  const next = await large.history.read('github', { cursor: first.cursor }, source);
+  assert.equal(next.ok, true); assert.equal(next.text, first.text);
+  assert.equal((await large.history.read('github', { repo: 'owner/repo', action: 'issues' }, source)).reason, 'output-limit');
   const missing = createResidentHistory({ executable: () => null }); t.after(() => missing.close());
   assert.equal((await missing.read('github', { repo: 'owner/repo', action: 'issues' }, source)).reason, 'gh-unavailable');
   const safe = fakeGh(t, `console.log(JSON.stringify({text:'ghp_secret123\\u202eevil'}))`);
@@ -217,4 +221,85 @@ test('Git/gh の環境差し替えと常駐の資格情報を引き継がない'
     console.log('{}');
   `);
   assert.equal((await gh.history.read('github', { repo: 'owner/repo', action: 'issues' }, source)).ok, true);
+});
+
+// レビュー再現: 件数より出力サイズが大きい履歴でも先頭と続きを読める。
+test('2MiB超の履歴は必要な分だけ取得し cursor の再試行でも同じ結果を返す', async t => {
+  const { repo, run, history } = fixture(t);
+  const message = path.join(repo, 'message');
+  fs.writeFileSync(message, 'large-history\n' + '日本語😀'.repeat(190000));
+  run('commit', '--allow-empty', '-q', '-F', message);
+  const first = await history.read('history', { cwd: repo }, source);
+  assert.equal(first.ok, true, JSON.stringify(first)); assert.ok(first.cursor);
+  const next = await history.read('history', { cursor: first.cursor }, source);
+  assert.equal(next.ok, true); assert.ok(next.cursor);
+  assert.deepEqual(await history.read('history', { cursor: first.cursor }, source), next);
+  assert.doesNotMatch(next.text, /�/);
+});
+
+test('登録の読込は objects のファイル数によらず1要求1回', async t => {
+  const { repo } = fixture(t); let reads = 0;
+  const history = createResidentHistory({ registration: () => { reads++; return { searchPaths: [repo] }; }, executable: () => git });
+  t.after(() => history.close());
+  assert.equal((await history.read('history', { cwd: repo }, source)).ok, true);
+  assert.equal(reads, 1);
+});
+
+test('検索は空白区切りの全語を引用し修飾子を注入できない', async t => {
+  const { history } = fakeGh(t, `
+    const q = new URL('https://github.com/' + process.argv.at(-1)).searchParams.get('q');
+    console.log(JSON.stringify({items:[{title:q}]}));
+  `);
+  for (const [query, expected] of [['alpha beta', '"alpha" "beta"'], [' alpha  beta ', '"alpha" "beta"'], ['repo:evil/other is:pr', '"repo:evil/other" "is:pr"']]) {
+    const r = await history.read('github', { repo:'owner/repo', action:'issues', query }, source);
+    assert.equal(JSON.parse(r.text).items[0].title, 'repo:owner/repo is:issue ' + expected);
+  }
+});
+
+test('GitHub の本文は必要な項目に限定する', async t => {
+  const { history } = fakeGh(t, `console.log(JSON.stringify({number:1,title:'Title',body:'Body',state:'open',user:{login:'author',avatar_url:'UNNEEDED'},html_url:'https://github.com/o/r/issues/1',repository_url:'UNNEEDED',labels:[{name:'bug',url:'UNNEEDED'}]}))`);
+  const r = await history.read('github', {repo:'owner/repo',action:'issue',number:1}, source);
+  assert.equal(r.ok,true); assert.match(r.text,/author/); assert.doesNotMatch(r.text,/UNNEEDED/);
+});
+
+
+test('小さい差分でも cursor は逐次・同時の再試行で同じ応答を返す', async t => {
+  const { repo, run, history } = fixture(t);
+  fs.writeFileSync(path.join(repo, 'file.txt'), '日本語😀'.repeat(9000)); run('add', '.'); run('commit', '-qm', 'long');
+  const first = await history.read('diff', {cwd:repo}, source);
+  const results = await Promise.all([history.read('diff',{cursor:first.cursor},source), history.read('diff',{cursor:first.cursor},source)]);
+  assert.equal(results[0].ok,true); assert.deepEqual(results[1],results[0]);
+  assert.deepEqual(await history.read('diff',{cursor:first.cursor},source),results[0]);
+});
+
+test('巨大なコミット差分と blame でも先頭と続きを取得できる', async t => {
+  const { repo, run, history } = fixture(t);
+  fs.writeFileSync(path.join(repo,'file.txt'), '日本語😀'.repeat(190000)); run('add','.'); run('commit','-qm','large');
+  for (const operation of ['diff','blame']) {
+    const first = await history.read(operation,{cwd:repo,path:'file.txt'},source);
+    assert.equal(first.ok,true,JSON.stringify(first)); assert.ok(first.cursor);
+    const next = await history.read(operation,{cursor:first.cursor},source);
+    assert.equal(next.ok,true,JSON.stringify(next)); assert.doesNotMatch(next.text,/�/);
+  }
+});
+
+test('通常の objects ファイルは個別 stat せず、ディレクトリとリンクは検査する', async t => {
+  const { repo, history } = fixture(t);
+  const directory = path.join(repo,'.git','objects','ab'); fs.mkdirSync(directory,{recursive:true});
+  for (let n=0;n<300;n++) fs.writeFileSync(path.join(directory,String(n).padStart(38,'0')),'unused');
+  const realDirectory = fs.realpathSync(directory);
+  const original = fs.promises.lstat; let calls=0;
+  fs.promises.lstat = async (...args) => { if (String(args[0]).startsWith(realDirectory)) calls++; return original(...args); };
+  t.after(()=>{fs.promises.lstat=original;});
+  assert.equal((await history.read('history',{cwd:repo},source)).ok,true);
+  assert.ok(calls < 10, String(calls));
+});
+
+test('ストリームの境界をまたぐ資格情報を続きを含めて除く', async t => {
+  const { history } = fakeGh(t, `
+    process.stdout.write('a'.repeat(11995)+' ghp_'+'SECRET'.repeat(15000)+' end 日本語😀');
+  `);
+  let result = await history.read('github',{repo:'owner/repo',action:'diff',number:1},source); let text='';
+  while (true) { assert.equal(result.ok,true); text+=result.text; if(!result.cursor)break; result=await history.read('github',{cursor:result.cursor},source); }
+  assert.doesNotMatch(text,/SECRET|�/); assert.match(text,/end 日本語😀/);
 });

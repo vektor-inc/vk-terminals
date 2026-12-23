@@ -34,7 +34,6 @@ Git のファイル監視常駐 `git [任意の Git 引数 ...] fsmonitor--daemo
 
 Claude Code の管理用・待機用プロセスは、実行ファイル名が `claude` で、`daemon run --origin transient --spawned-by {...}`、`bg-pty-host --bg-pty-host /tmp/cc-daemon-…/spare/….pty.sock 行数 列数 -- <claudeのパス> --bg-spare /tmp/cc-daemon-…/spare/….claim.sock`、または `bg-spare --bg-spare /tmp/cc-daemon-…/spare/….claim.sock` の既知の形に一致した本人だけを除外する。追加取得の開始時刻が厳密に一致する場合に限る。子孫は除外せず、会話を引き取った bg-spare の子孫でコマンドが動けば作業として数える。コマンド取得失敗・欠落・開始時刻不一致では数える。
 
-
 常駐 MCP サーバー・caffeinate は実測上 Claude Code と同じプロセスグループに属するため対象外。`ps` 失敗はコマンドの実行中の根拠にしないが、フックで記録済みのサブエージェントは維持する。親の同定失敗時は解除する。コマンドは生存を直接確認するため10分の上限を適用しない。消滅は次の定期確認で解除する。
 
 ## サブエージェントの検知

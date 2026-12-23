@@ -155,7 +155,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   if (mode === 'exit') return process.exit(0);
   if (mode === 'timeout') return;
   if (mode === 'error' || (mode === 'thread-error' && request.id === 2)) return console.log(JSON.stringify({ id: request.id, error: { code: -1, message: 'unavailable' } }));
-  if (mode === 'invalid-json') return console.log('{');
+  if (mode === 'non-json-only') return console.log('{');
+  if (mode === 'non-json-then-ok') console.log('startup notice');
   if (mode === 'malformed') return console.log('null');
   if (request.id === 1) return console.log(JSON.stringify({ id: 1, result: {} }));
   if (request.id !== 2) return;
@@ -176,7 +177,7 @@ async function checkedLaunch(t, route, mode) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, 'codex'), CHECK_CODEX, { mode: 0o755 });
   // タイムアウトの境界だけを短縮し、本体と同じエラー経路を通す。
-  fs.writeFileSync(path.join(dir, 'timer.js'), "const original = global.setTimeout; global.setTimeout = (fn, ms, ...args) => original(fn, ms === 15000 && process.env.CHECK_MODE === 'timeout' ? 1500 : ms, ...args);");
+  fs.writeFileSync(path.join(dir, 'timer.js'), "const original = global.setTimeout; global.setTimeout = (fn, ms, ...args) => original(fn, ms === 15000 && ['timeout', 'non-json-only'].includes(process.env.CHECK_MODE) ? 1500 : ms, ...args);");
   const file = path.join(dir, 'launch.json');
   const config = { engine: 'codex', model: route === 'new' ? 'gpt-5.4' : '', instructionsFile: path.join(dir, 'role.md'), token: UUID,
     conversationId: ['resume', 'definition', 'summary', 'rollback'].includes(route) ? UUID : null,
@@ -197,10 +198,10 @@ async function checkedLaunch(t, route, mode) {
   return { dir, file, checked, state: readJson(file + '.result'), main: readJson(path.join(dir, 'main.json')) };
 }
 for (const route of ['new', 'resume', 'definition', 'summary', 'handoff', 'rollback']) {
-  for (const mode of ['ok', 'id', 'extends', 'sandbox', 'approval', 'error', 'thread-error', 'exit', 'timeout', 'malformed', 'invalid-json', 'missing']) {
+  for (const mode of ['ok', 'id', 'extends', 'sandbox', 'approval', 'error', 'thread-error', 'exit', 'timeout', 'malformed', 'non-json-only', 'non-json-then-ok', 'missing']) {
     test(`Codex 起動前確認: ${route} / ${mode}`, async t => {
       const result = await checkedLaunch(t, route, mode);
-      if (mode !== 'ok') {
+      if (!['ok', 'non-json-then-ok'].includes(mode)) {
         assert.equal(result.main, null);
         assert.equal(result.state.reason, 'restriction-unconfirmed');
         return;

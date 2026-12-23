@@ -9,22 +9,90 @@ const { atomicWrite, buildResidentArguments, codexPermissionArguments, readPriva
 const { isValidConversationId } = require('../renderer/claudeModel');
 
 /** 空の一時会話で、実際の権限と CLI が選ぶモデルを起動前に確かめる。 */
-function checkCodexLaunch({ cwd, permissionArguments, permissionProfile, env = process.env }) {
+function checkCodexLaunch({ cwd, permissionArguments, permissionProfile, env = process.env, timeout = 15000, grace = 3000, cleanupTimeout = 9000,
+  list = listProcessTable, kill = process.kill.bind(process) }) {
   return new Promise((resolve, reject) => {
-    const child = spawn('codex', ['app-server', ...permissionArguments], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('codex', ['app-server', ...permissionArguments], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let buffer = '';
     let settled = false;
-    const finish = (error, result) => {
+    let interrupted;
+    const handlers = new Map();
+    const finish = async (error, result) => {
       if (settled) return;
-      settled = true; clearTimeout(timer); child.stdin.destroy();
-      // 終了を確かめてから本体へ進み、応答後も残る確認プロセスを作らない。
-      const complete = () => error ? reject(error.code === 'ENOENT' ? error : Object.assign(error, { reason: 'restriction-unconfirmed' })) : resolve(result);
-      if (child.exitCode !== null || child.signalCode !== null || !child.pid) return complete();
-      const force = setTimeout(() => child.kill('SIGKILL'), 1000);
-      child.once('close', () => { clearTimeout(force); complete(); });
-      child.kill();
+      settled = true; clearTimeout(timer);
+      child.stdout.removeAllListeners('data'); child.stdout.resume(); buffer = '';
+      let completed = false;
+      let deadline;
+      const complete = () => {
+        if (completed) return;
+        completed = true; clearTimeout(deadline);
+        child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+        child.unref();
+        for (const [signal, handler] of handlers) process.removeListener(signal, handler);
+        // 確認中の中断は、後始末を済ませてから元のシグナルで終了する。
+        if (interrupted) { process.kill(process.pid, interrupted); return; }
+        if (error) reject(error.code === 'ENOENT' ? error : Object.assign(error, { reason: 'restriction-unconfirmed' }));
+        else resolve(result);
+      };
+      deadline = setTimeout(() => {
+        // プロセス表の取得障害でも出力の close を無期限には待たない。
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        error ||= new Error('Codex launch check cleanup timed out');
+        complete();
+      }, cleanupTimeout);
+      if (!child.pid) return complete();
+      const known = new Map();
+      const terminated = new Set();
+      const collect = async () => {
+        const table = await list();
+        if (completed) return [];
+        const root = table.get(child.pid);
+        if (!known.size && root) known.set(root.pid, root);
+        const alive = new Map([...known].filter(([pid, row]) => {
+          const current = table.get(pid);
+          // 起動時刻は許容差なしで照合し、PID の再利用時は送信しない。
+          return current && current.lstart === row.lstart && current.pgid === row.pgid;
+        }));
+        let size;
+        do {
+          size = alive.size;
+          for (const row of table.values()) if (alive.has(row.ppid) && !alive.has(row.pid) && !known.has(row.pid)) {
+            alive.set(row.pid, row); known.set(row.pid, row);
+          }
+        } while (size !== alive.size);
+        return [...alive.values()].filter(row => !row.stat.startsWith('Z'));
+      };
+      try {
+        // 包みが先に終了して親子関係が切れる前に、子孫を控える。
+        await collect();
+        if (completed) return;
+        child.stdin.destroy();
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+        const until = Date.now() + grace;
+        while (!completed) {
+          const alive = await collect();
+          if (completed) return;
+          if (!alive.length && (child.exitCode !== null || child.signalCode !== null)) return complete();
+          if (child.exitCode !== null || child.signalCode !== null) {
+            // 親が終了した後は自身では回収できないため、残った子孫にも通常終了を依頼する。
+            for (const row of [...alive].reverse()) if (row.pid !== child.pid && !terminated.has(row.pid)) {
+              terminated.add(row.pid);
+              try { kill(row.pid, 'SIGTERM'); } catch { /* 終了済み */ }
+            }
+          }
+          if (Date.now() >= until) {
+            // 直前の表で同一性を確かめた子孫から終わらせる。
+            for (const row of alive.reverse()) { try { kill(row.pid, 'SIGKILL'); } catch { /* 終了済み */ } }
+          }
+          await new Promise(done => setTimeout(done, 20));
+        }
+      } catch { /* 取得できないときも最終期限で決着させる。 */ }
     };
-    const timer = setTimeout(() => finish(new Error('Codex launch check timed out')), 15000);
+    for (const signal of ['SIGHUP', 'SIGTERM', 'SIGINT']) {
+      const handler = () => { interrupted ||= signal; finish(new Error('Codex launch check interrupted')); };
+      handlers.set(signal, handler); process.on(signal, handler);
+    }
+    const timer = setTimeout(() => finish(new Error('Codex launch check timed out')), timeout);
     child.on('error', error => finish(error));
     child.on('exit', () => { if (!settled) finish(new Error('Codex launch check exited')); });
     child.stdin.on('error', error => finish(error));
@@ -36,7 +104,7 @@ function checkCodexLaunch({ cwd, permissionArguments, permissionProfile, env = p
       while (!settled && (end = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
         let message;
-        try { message = JSON.parse(line); } catch { return finish(new Error('Invalid Codex launch check response')); }
+        try { message = JSON.parse(line); } catch { continue; }
         if (!message || typeof message !== 'object' || message.error) return finish(new Error('Codex launch check failed'));
         if (message.id === 1) {
           if (!message.result || typeof message.result !== 'object' || Array.isArray(message.result)) return finish(new Error('Invalid Codex initialization'));

@@ -32,3 +32,14 @@ test('中断した予約は開き直さず、起動失敗と閉鎖では枠を�
   const restored = f.make(); assert.equal((await restored.open(source, { ...request, requestId: 'two' })).reason, 'launch-failed');
   assert.equal(f.saved()[0].phase, 'closed');
 });
+
+test('台帳は0600で保存し、本文を残さず、リンクに差し替えた台帳は拒否する', t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'work-ledger-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const files = require('../utils/residentWorkPanes').createWorkPaneFiles(directory);
+  assert.deepEqual(files.load(), []); files.save([]);
+  const file = path.join(directory, 'resident-agents/work-panes.json');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600); assert.deepEqual(files.load(), []);
+  fs.renameSync(file, file + '.old'); fs.symlinkSync(file + '.old', file); assert.throws(() => files.load());
+});

@@ -243,7 +243,7 @@ test('コマンド組み立て側でもプリセット名と生成パスを再�
 
 test('HTTP のプリセットは renderer から terminal:create へ転送される', () => {
   const handler = rendererSource.slice(rendererSource.indexOf("VKIpc.on('terminal:request-new-pane'"));
-  assert.match(handler, /claudeSettingsPreset\s*}\s*=\s*payload/);
+  assert.match(handler, /claudeSettingsPreset(?:, workRequestId)?\s*}\s*=\s*payload/);
   assert.match(handler, /typeof claudeSettingsPreset === 'string'[\s\S]*?splitOptions[\s\S]*?claudeSettingsPreset/);
 });
 

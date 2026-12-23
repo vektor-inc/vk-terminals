@@ -24,7 +24,7 @@ function createWatchFiles(dataDirectory, { warn = console.warn } = {}) {
             && (!item.rearm.halted || (['idle', 'waiting', 'closed'].includes(item.rearm.halted.state)
               && typeof item.rearm.halted.notice === 'string' && item.rearm.halted.notice.length <= 20000)))));
         if (entries.length !== value.entries.length) throw new Error('invalid pane watch entry');
-        return entries
+        return entries.map(item => item.pendingCreation ? { ...item, pendingCreation: false } : item)
           // 配達の結果が不明な記録を自動再送しない。
           .flatMap(item => item.phase !== 'sending' ? [item] : item.continuous && item.rearm ? [{ pane: item.pane, previous: item.rearm.previous, stop: item.rearm.stop, continuous: true, workKey: item.workKey }] : []);
       } catch (error) {
@@ -83,16 +83,19 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
   }
   function panes(id) { return entries(id).map(item => item.pane); }
   function stop(id) { if (entries(id).length) commit(id, []); }
-  function registerWork(id, pane, workKey) {
+  function registerWork(id, pane, workKey, pendingCreation = false) {
     if (closed || isStopped(id)) throw new Error('work watch unavailable');
-    commit(id, [...entries(id).filter(e => e.pane !== pane), { pane, previous: 'running', stop: stopMark(id), continuous: true, ...(workKey ? { workKey } : {}) }]);
+    commit(id, [...entries(id).filter(e => e.pane !== pane), { pane, previous: 'running', stop: stopMark(id), continuous: true, pendingCreation, ...(workKey ? { workKey } : {}) }]);
     return { ok: true };
+  }
+  function acceptWork(id, pane) {
+    commit(id, entries(id).map(item => item.pane === pane ? { ...item, pendingCreation: false } : item));
   }
   function failWork(id, pane) {
     if (!entries(id).some(e => e.pane === pane)) return;
     const next = entries(id).filter(e => e.pane !== pane);
     // 起動処理が受理されたあとに失敗した場合だけ、非同期の知らせを残す。
-    next.push({ pane, previous: 'running', stop: stopMark(id), notice: `ペイン ${pane} の起動に失敗しました。`, noticeState: 'closed', phase: 'pending' });
+    next.push({ pane, previous: 'running', stop: stopMark(id), notice: `ペイン ${pane} の起動に失敗しました。`, noticeState: 'closed', phase: 'pending', pendingCreation: entries(id).find(e => e.pane === pane)?.pendingCreation === true });
     commit(id, next);
   }
   function register(id, pane) {
@@ -170,9 +173,9 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
   async function attempt(id) {
     if (closed || isStopped(id)) return;
     // 知らせが無い常駐の画面は確認しない。状態報告は登録の遷移だけを見る。
-    if (!entries(id).some(item => item.notice && item.phase === 'pending' && item.stop === stopMark(id))) return;
+    if (!entries(id).some(item => !item.pendingCreation && item.notice && item.phase === 'pending' && item.stop === stopMark(id))) return;
     if (!(await canDeliver(id)).ok) return;
-    const batch = entries(id).filter(item => item.notice && item.phase === 'pending' && item.stop === stopMark(id));
+    const batch = entries(id).filter(item => !item.pendingCreation && item.notice && item.phase === 'pending' && item.stop === stopMark(id));
     if (!batch.length) return;
     const mark = stopMark(id);
     const sending = batch.map(item => ({ ...item, phase: 'sending' }));
@@ -204,6 +207,6 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
       return task;
     }));
   }
-  return { registerWork, failWork, register, unregister, panes, stop, observe, pump, async close() { closed = true; await Promise.all([...active.values()]); } };
+  return { acceptWork, registerWork, failWork, register, unregister, panes, stop, observe, pump, async close() { closed = true; await Promise.all([...active.values()]); } };
 }
 module.exports = { createWatchFiles, createResidentPaneWatch, composeNotice, composeDelivery };

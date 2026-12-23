@@ -5233,6 +5233,22 @@ function holderPaneCreationMessage(reason) {
     : 'ターミナルを保持する仕組みを起動できませんでした。';
 }
 
+// 外から増えるペインの描画で、変換中の入力欄を DOM から外さない。
+let workPaneCompositionActive = false;
+let workPaneRenderPending = false;
+document.addEventListener('compositionstart', () => { workPaneCompositionActive = true; }, true);
+document.addEventListener('compositionend', () => {
+  workPaneCompositionActive = false;
+  if (workPaneRenderPending) setTimeout(renderWorkPaneAddition, 0);
+}, true);
+function renderWorkPaneAddition() {
+  if (workPaneCompositionActive) { workPaneRenderPending = true; return; }
+  workPaneRenderPending = false;
+  const saved = captureRenderFocus();
+  render();
+  restoreFocusAfterRender(saved, { userInitiated: false });
+}
+
 async function addPane(overrideCwd = null, { apiInitiated = false, ...options } = {}) {
   flushPendingLayoutUpdate();
   // 初期化中の端末生成は後続のレイアウト初期化で失われるため、生成前に止める。
@@ -5254,10 +5270,12 @@ async function addPane(overrideCwd = null, { apiInitiated = false, ...options } 
     placedInGrid = false;
   } else placedInGrid = placeNewPane(newPaneId);
   // グリッドに置かれず格納されたときは、新しいペインへ移さないため、再描画で外れる今のフォーカスを戻す。
-  const focusedBefore = options.preserveFocus || !placedInGrid ? captureRenderFocus() : null;
-  render();
-  // HTTP API による追加は利用者の操作ではない。
-  restoreFocusAfterRender(focusedBefore, { userInitiated: !apiInitiated && !options.preserveFocus });
+  if (options.preserveFocus) renderWorkPaneAddition();
+  else {
+    const focusedBefore = placedInGrid ? null : captureRenderFocus();
+    render();
+    restoreFocusAfterRender(focusedBefore, { userInitiated: !apiInitiated });
+  }
   if (placedInGrid && !options.preserveFocus) {
     requestAnimationFrame(() => {
       fitAll();

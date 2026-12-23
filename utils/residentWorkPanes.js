@@ -1,5 +1,4 @@
 'use strict';
-const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { privateDirectory, atomicWrite, readPrivateJson } = require('./residentAgentFiles');

@@ -952,28 +952,30 @@ const residentPaneWatch = require('./utils/residentPaneWatch').createResidentPan
 // 作業の依頼は main の台帳だけで所有者を決め、画面へ本文を渡さない。
 const workPaneRequests = new Map();
 const workPaneMarks = new Map();
-const workPaneSession = require('node:crypto').randomUUID();
 const workPaneValidation = require('./utils/residentWorkPaneRequest');
 const residentWorkPanes = require('./utils/residentWorkPanes').createResidentWorkPanes({
   files: require('./utils/residentWorkPanes').createWorkPaneFiles(DATA_DIR),
   authorize: cwd => workPaneValidation.resolveWorkPaneDirectory(cwd, { searchPaths: workPaneValidation.readWorkspaceSearchPaths(), newPaneStartupDir: loadUserConfig().newPaneStartupDir }),
-  alive: entry => {
-    const pane = ptys.get(entry.pane);
-    return !!pane && (entry.session === workPaneSession || (entry.holder && pane.paneId === entry.holder && pane.pid === entry.holderPid && processStartTime(pane.pid) === entry.holderStart));
-  },
+  alive: entry => !!ptys.get(entry.pane) && workPaneMark(entry.pane)?.key === entry.key,
   create: async (source, request, directory, entry, bind) => {
     const result = await createAdditionalPane(directory.path, { work: { source, request, directory, entry, bind } });
+    if (!result.error && entry.pane) residentPaneWatch.acceptWork(source.residentId, entry.pane);
     return result.error ? { ok: false, reason: result.error === 'Work directory changed.' ? 'directory-changed' : 'launch-failed', message: result.error === 'Work directory changed.' ? '確認したフォルダが変わったため開きませんでした。' : '作業ペインを開けませんでした。' } : { ok: true };
   },
   record: (source, entry) => residentRoom.recordWorkPane(source, entry),
 });
 function workPaneMark(id) {
-  if (workPaneMarks.has(id)) return workPaneMarks.get(id);
   const pane = ptys.get(id);
-  const entry = residentWorkPanes.entries().find(e => e.pane === id && e.holder && e.holder === pane?.paneId && e.holderPid === pane?.pid && e.holderStart === processStartTime(pane.pid));
-  if (entry) workPaneMarks.set(id, entry);
+  const cached = workPaneMarks.get(id);
+  if (cached?.pty === pane && pane) return cached.entry;
+  workPaneMarks.delete(id);
+  if (!pane) return undefined;
+  const entry = residentWorkPanes.entries().find(e => e.pane === id && e.holder && e.holder === pane.paneId && e.holderPid === pane.pid
+    && e.holderStart && e.holderStart === processStartTime(pane.pid));
+  if (entry) workPaneMarks.set(id, { entry, pty: pane });
   return entry;
 }
+
 const residentPaneAccess = require('./utils/residentPaneAccess').createResidentPaneAccess({
   // 資格情報に結び付いた常駐の「いまの起動」を、本体の持ち主の記録から引く。定義が無い・持ち主が変わっていれば null（失効）。
   resolveSource: ({ residentId, ownerToken }) => {
@@ -3744,10 +3746,10 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     ptyProcess.onExit(() => { setupInput.dispose(); outputSubscription.dispose(); });
   }
   if (work) {
-    work.bind({ pane: id, session: workPaneSession, holder: ptyProcess.paneId || null, holderPid: ptyProcess.pid, holderStart: processStartTime(ptyProcess.pid) });
-    workPaneMarks.set(id, work.entry);
+    work.bind({ pane: id, holder: ptyProcess.paneId || null, holderPid: ptyProcess.pid, holderStart: processStartTime(ptyProcess.pid) });
+    workPaneMarks.set(id, { entry: work.entry, pty: ptyProcess });
     // 状態の最初の報告より前に登録して、直後の終了も拾う。
-    residentPaneWatch.registerWork(work.source.residentId, id, work.entry.key);
+    residentPaneWatch.registerWork(work.source.residentId, id, work.entry.key, true);
   }
   if (!noClaude && resolvedEngine === 'claude' && !backgroundWork.has(id)) backgroundWork.begin(id, 1);
   bindHolderBackgroundWork(id, ptyProcess, agentGenerations.get(id));
@@ -3806,7 +3808,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       isLaunchCurrent: () => agentLifecycles.isCurrent(id, 1, initialLaunchToken),
       discard: () => {
         discardFailedLaunch();
-        if (work) { residentPaneWatch.failWork(work.source.residentId, id); work.entry.phase = 'failed'; }
+        if (work) { residentPaneWatch.failWork(work.source.residentId, id); work.entry.phase = 'failed'; residentWorkPanes.persist(); }
       },
       delayMs: 200,
       shellReady,
@@ -3985,9 +3987,15 @@ function createAdditionalPane(cwd, options = {}) {
     // 作成の結果を確かめる。失敗・時間切れ・対応づけた番号との不一致では、対応づけた PTY を終了して印を外し、失敗として返す（画面は終了通知で片付ける）。
     const finish = (result) => {
       workPaneRequests.delete(requestId);
-      if (options.work && result?.error && options.work.entry.pane) {
-        residentPaneWatch.unregister(options.work.source.residentId, options.work.entry.pane);
-        killPane(options.work.entry.pane);
+      if (options.work && (result?.error || typeof result?.termId !== 'string' || result.termId !== options.work.entry.pane)) {
+        const pane = options.work.entry.pane;
+        if (pane) {
+          try { residentPaneWatch.unregister(options.work.source.residentId, pane); }
+          catch (error) { console.warn('Work pane watch cleanup:', error.message); }
+          try { killPane(pane); }
+          catch (error) { console.warn('Work pane cleanup:', error.message); }
+        }
+        return { error: result?.error || 'work pane creation failed' };
       }
       if (!resident) return result;
       const mapped = provisionalResidentPanes.termIdFor(requestId);

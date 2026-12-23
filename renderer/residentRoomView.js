@@ -273,7 +273,7 @@
       jump.hidden = position === 'bottom' || !count;
       setText(jump, `${firstUnreadBeforePost.has(thread.id) ? '送った返事と' : ''}新しい発言 ${count} 件 ↓`);
       if (!opening && thread.messages.length > oldCount) {
-        const fresh = thread.messages.slice(oldCount).filter(m => m.author.kind !== 'human');
+        const fresh = thread.messages.slice(oldCount).filter(m => m.author.kind === 'resident');
         if (fresh.length) announce(fresh.length === 1 ? `${fresh[0].author.name}の発言: ${fresh[0].text.slice(0, 60)}` : `新しい発言が ${fresh.length} 件あります`);
       }
       return position;

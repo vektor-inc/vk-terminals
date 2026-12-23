@@ -523,3 +523,12 @@ test('再起動後も作業依頼の見守りを残し、番号が別のペイ�
   restored.panes('one'); restored.observe(); await restored.pump();
   assert.match(f.control.deliveries[0].text, /閉じられました/);
 });
+
+test('作成応答の確定までは知らせを保留し、同期失敗を重ねて通知しない', async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.registerWork('one', '6', 'key', true); f.watch.failWork('one', '6');
+  await f.watch.pump(); assert.equal(f.control.deliveries.length, 0);
+  f.watch.unregister('one', '6'); await f.watch.pump(); assert.equal(f.control.deliveries.length, 0);
+  f.watch.registerWork('one', '12', 'key2', true); f.watch.failWork('one', '12');
+  f.watch.acceptWork('one', '12'); await f.watch.pump(); assert.equal(f.control.deliveries.length, 1);
+});

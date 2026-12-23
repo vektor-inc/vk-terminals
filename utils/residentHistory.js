@@ -115,47 +115,63 @@ function environment(github = false) {
 function outputFilter() {
   const secrets = [...new Set([process.env.GH_TOKEN, process.env.GITHUB_TOKEN].filter(Boolean)
     .flatMap(s => [credentialText(s).clean, visibleOutput(s)]).filter(Boolean))];
-  const hold = Math.max(32, ...secrets.map(s => s.length));
-  let pending = ''; let tokenTail = false;
+  const prefixes = ['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_'];
+  const patterns = [...prefixes, ...secrets];
+  const rawLimit = 4096;
+  let clean = ''; let pending = []; let buffered = 0; let masked = false;
+  let tokenTail = false; let highSurrogate = '';
   return (text, end = false) => {
-    if (tokenTail) {
-      const incoming = credentialText(text);
-      const tail = /^[A-Za-z0-9_]*/.exec(incoming.clean)[0];
-      text = text.slice(incoming.positions[tail.length]);
-      tokenTail = tail.length === incoming.clean.length && !end;
+    text = highSurrogate + text; highSurrogate = '';
+    if (!end && /[\uD800-\uDBFF]$/.test(text)) {
+      highSurrogate = text.at(-1); text = text.slice(0, -1);
     }
-    pending += text;
-    let view = credentialText(pending);
-    // 元の文字位置で伏せ字にしてから、表示用の表記へ変換する。
-    const ranges = [];
-    for (const secret of secrets) {
-      let start = 0; let index;
-      while ((index = view.clean.indexOf(secret, start)) !== -1) {
-        ranges.push([view.positions[index], view.positions[index + secret.length]]);
-        start = index + secret.length;
+    let result = '';
+    // 届いた文字だけを分類し、候補の表示用バッファを一定量に収める。
+    for (const c of text) {
+      if ((c <= '\x1f' && c !== '\n' && c !== '\t') || c === '\x7f') continue;
+      CONTROL.lastIndex = 0;
+      const ignored = CONTROL.test(c);
+      if (tokenTail) {
+        if (ignored || /^[A-Za-z0-9_]$/.test(c)) {
+          if (!clean) continue;
+        } else tokenTail = false;
+      }
+      if (ignored && !clean) { result += visibleOutput(c); continue; }
+      if (!masked && buffered + c.length > rawLimit) {
+        result += '[redacted]'; masked = true;
+        for (const entry of pending) entry.raw = '';
+        buffered = 0;
+      }
+      if (ignored) {
+        if (!masked) { pending.at(-1).raw += c; buffered += c.length; }
+        continue;
+      }
+      pending.push({ clean: c, raw: masked ? '' : c });
+      if (!masked) buffered += c.length;
+      clean += c;
+      // 不一致の先頭だけを流し、残る接頭辞を次の文字へ引き継ぐ。
+      while (clean && !patterns.some(pattern => pattern.startsWith(clean))) {
+        const entry = pending.shift(); clean = clean.slice(entry.clean.length);
+        result += visibleOutput(entry.raw); buffered -= entry.raw.length;
+      }
+      if (!clean) masked = false;
+      if (clean && patterns.includes(clean)) {
+        if (!masked) result += '[redacted]';
+        masked = true; buffered = 0;
+        for (const entry of pending) entry.raw = '';
+        tokenTail ||= prefixes.includes(clean);
+        // 重なる既知の値に必要な接頭辞も保持する。
+        if (!patterns.some(pattern => pattern.length > clean.length && pattern.startsWith(clean))) {
+          clean = clean.slice(pending.shift().clean.length);
+          while (clean && !patterns.some(pattern => pattern.startsWith(clean))) clean = clean.slice(pending.shift().clean.length);
+          if (!clean) masked = false;
+        }
       }
     }
-    for (const match of view.clean.matchAll(/(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]*/g)) {
-      ranges.push([view.positions[match.index], view.positions[match.index + match[0].length]]);
-      if (match.index + match[0].length === view.clean.length && !end) tokenTail = true;
+    if (end) {
+      for (const entry of pending) result += visibleOutput(entry.raw);
+      pending = []; clean = ''; buffered = 0; masked = false; tokenTail = false;
     }
-    const merged = [];
-    for (const range of ranges.sort((a, b) => a[0] - b[0])) {
-      const last = merged.at(-1);
-      if (last && range[0] <= last[1]) last[1] = Math.max(last[1], range[1]);
-      else merged.push([...range]);
-    }
-    for (const [start, stop] of merged.reverse()) pending = pending.slice(0, start) + '[redacted]' + pending.slice(stop);
-    view = credentialText(pending);
-    let cut = end ? pending.length : view.positions[Math.max(0, view.clean.length - hold)];
-    if (!end) for (const secret of secrets) {
-      for (let n = 1; n < secret.length && n <= view.clean.length; n++) {
-        if (view.clean.endsWith(secret.slice(0, n))) cut = Math.min(cut, view.positions[view.clean.length - n]);
-      }
-    }
-    // 補助平面の文字は、一文字そろってから表記を変える。
-    if (!end && /[\uD800-\uDBFF]/.test(pending[cut - 1])) cut--;
-    const result = visibleOutput(pending.slice(0, cut)); pending = pending.slice(cut);
     return result;
   };
 }

@@ -7,9 +7,23 @@ const http = require('node:http');
 
 // 実アプリの設定やPTYを使わず、専用BrowserWindowと実WebContentsViewで遷移を検証する。
 const test = base.extend({
-  browserHarness: async ({}, use, testInfo) => {
+  navigationProcess: [async ({}, use) => {
+    const entryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-navigation-process-'));
+    const entry = path.join(entryRoot, 'main.cjs');
+    fs.writeFileSync(entry, `const { app } = require('electron'); app.setPath('userData', ${JSON.stringify(path.join(entryRoot, 'profile'))}); app.on('window-all-closed', () => {}); app.whenReady().then(() => { globalThis.navigationReady = true; });`);
+    const electronApp = await _electron.launch({ args: [entry], env: { ...process.env, VK_TERMINALS_E2E: '1', VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1' } });
+    try {
+      await expect.poll(() => electronApp.evaluate(() => !!globalThis.navigationReady)).toBe(true);
+      await use(electronApp);
+    } finally {
+      await electronApp.close();
+      fs.rmSync(entryRoot, { recursive: true, force: true });
+    }
+  }, { scope: 'worker' }],
+  // プロセスのみ共有し、ウィンドウ・状態列・画像ゲートはケースごとに作り直す。
+  browserHarness: async ({ navigationProcess }, use, testInfo) => {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-browser-navigation-'));
-    let electronApp;
+    const electronApp = navigationProcess;
     let releaseImage;
     let imageReleased = false;
     const server = http.createServer((request, response) => {
@@ -36,7 +50,7 @@ const test = base.extend({
       const pageNavigation = path.resolve(__dirname, '../helpers/pageNavigation.js');
       fs.writeFileSync(entry, `
         const { app, BrowserWindow, WebContentsView } = require('electron');
-        app.setPath('userData', ${JSON.stringify(path.join(temporary, 'profile'))});
+
         app.whenReady().then(() => {
           const window = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
           const states = [];
@@ -89,6 +103,7 @@ const test = base.extend({
           const browser = require(${JSON.stringify(implementation)}).createInternalBrowser(window, { ...require('electron'), WebContentsView: TracedView });
           globalThis.browserTest = {
             browser, states, trace, contents: () => contents,
+            dispose: () => { heldResponse?.release(); browser.destroy(); },
             preparePageNavigation: trigger => require(${JSON.stringify(pageNavigation)}).prepareLoadingPageNavigation(contents, trigger),
             navigateFromPage: () => require(${JSON.stringify(pageNavigation)}).navigateFromLoadingPage(contents),
             holdNavigationResponse: url => {
@@ -108,7 +123,7 @@ const test = base.extend({
           };
         });
       `);
-      electronApp = await _electron.launch({ args: [entry], env: { ...process.env, VK_TERMINALS_E2E: '1', VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1' } });
+      await electronApp.evaluate((_electron, source) => { new Function('require', source)(require); }, `(function () {${fs.readFileSync(entry, 'utf8')}})()`);
       await expect.poll(() => electronApp.evaluate(() => !!globalThis.browserTest)).toBe(true);
       await use({ electronApp, origin, releaseImage: () => { imageReleased = true; releaseImage?.(); } });
     } finally {
@@ -123,13 +138,19 @@ const test = base.extend({
           await testInfo.attach('navigation-trace', { body: JSON.stringify(diagnostics, null, 2), contentType: 'application/json' });
         } catch { /* Electron 自体が終了した場合も後片付けを続ける。 */ }
       }
-      if (electronApp) await electronApp.close();
+      await electronApp.evaluate(({ BrowserWindow }) => {
+        globalThis.browserTest?.dispose();
+        BrowserWindow.getAllWindows().forEach(window => window.destroy());
+        delete globalThis.browserTest;
+      });
       server.closeAllConnections();
       if (server.listening) await new Promise(resolve => server.close(resolve));
       fs.rmSync(temporary, { recursive: true, force: true });
     }
   },
 });
+
+test.describe.configure({ mode: 'serial' });
 
 for (const trigger of ['link', 'location.replace']) {
   test(`${trigger}: Enterの保留を置換した実遷移が完了する`, async ({ browserHarness: { electronApp, origin } }) => {

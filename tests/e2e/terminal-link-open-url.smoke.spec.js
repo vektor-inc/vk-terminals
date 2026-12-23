@@ -1,3 +1,4 @@
+const { resetSharedBrowser } = require('./helpers/reset-shared-browser');
 const { test, expect } = require('@playwright/test');
 // 起動〜初期描画待ちは共通ヘルパーへ集約している（issue #263）。
 const { closeApp, getFreePort, launchApp } = require('./helpers/electron-app');
@@ -649,6 +650,144 @@ test.describe.serial('ペイン内 URL の Cmd/Ctrl+クリック（issue #349 / 
     tooltip = await getTooltip(win);
     expect(tooltip.hidden).toBe(true);
   });
+test.describe.serial('ペイン内 URL クリック: 未フォーカスのグリッド・格納ペインでも最初に開き先を選べる', () => {
+
+  // ペインと保存値を初期化し、同じ起動条件のアプリを使い回す。
+  test.beforeAll(async () => {
+    await resetSharedBrowser({ win });
+    await waitForPtyRegistration(port);
+  });
+
+
+  test.beforeEach(async () => {
+    await clearOpenExternalCalls(app);
+    await moveMouseAway(win);
+  });
+
+  // 2つ目のテストは、1つ目で作成した pane-2 をフォーカス移動先として使う。
+  test('グリッド: 未フォーカスのペインでも最初のクリックで選択メニューを表示する', async () => {
+    await win.locator('.pane-header .btn-split').first().click();
+    await expect(win.locator('.pane')).toHaveCount(2);
+    await expect(win.locator('.pane[data-id="pane-1"]')).not.toHaveClass(/\bfocused\b/);
+
+    const url = 'https://example.com/vk-terminals-e2e-grid-unfocused';
+    await postSend(port, `echo "${url}"\r`);
+    await waitForBufferText(win, url, 'pane-1');
+
+    const pos = await findTextPosition(win, url, 'pane-1');
+    expect(pos).not.toBeNull();
+    await plainClickAtOffset(win, pos, 3);
+
+    await expect(win.locator('.internal-browser-choice')).toBeVisible();
+    expect(await getOpenExternalCalls(app)).toEqual([]);
+    await chooseExternalBrowser(win, app);
+    expect(await getOpenExternalCalls(app)).toEqual([url]);
+  });
+
+  test('格納: 未フォーカスのペインでも最初のクリックで選択メニューを表示する', async () => {
+    await win.locator('.pane[data-id="pane-1"] .btn-stash').click();
+    const stashItem = win.locator('.stash-item[data-id="pane-1"]');
+    await expect(stashItem).toBeVisible({ timeout: 10_000 });
+    await stashItem.locator('.btn-stash-toggle').click();
+    await expect(stashItem.locator('.term-container')).toBeVisible();
+
+    await win.locator('.pane[data-id="pane-2"] .pane-header').click();
+    await expect(stashItem).not.toHaveClass(/\bfocused\b/);
+
+    const url = 'https://example.com/600s';
+    await postSend(port, `echo "${url}"\r`);
+    await waitForBufferText(win, url, 'pane-1');
+
+    const pos = await findTextPosition(win, url, 'pane-1', '.stash-item[data-id="pane-1"]');
+    expect(pos).not.toBeNull();
+    await plainClickAtOffset(win, pos, 3);
+
+    await expect(win.locator('.internal-browser-choice')).toBeVisible();
+    expect(await getOpenExternalCalls(app)).toEqual([]);
+    await chooseExternalBrowser(win, app);
+    expect(await getOpenExternalCalls(app)).toEqual([url]);
+  });
+});
+// ─── メニューを表示しないマウス操作の実 UI 回帰 ───────────────────────────────
+test.describe.serial('ペイン内 URL クリック: 右・中・ダブルクリックとドラッグではメニューを出さない', () => {
+
+  // ペインと保存値を初期化し、同じ起動条件のアプリを使い回す。
+  test.beforeAll(async () => {
+    await resetSharedBrowser({ win });
+    await waitForPtyRegistration(port);
+  });
+
+
+  test.beforeEach(async () => {
+    await clearOpenExternalCalls(app);
+    await moveMouseAway(win);
+  });
+
+  test('右クリックでは openExternal が呼ばれない（HIGH-1 の計測側回帰）', async () => {
+    const url = 'https://example.com/vk-terminals-e2e-measurement-right-click';
+    await postSend(port, `echo "${url}"\r`);
+    await waitForBufferText(win, url);
+
+    const pos = await findTextPosition(win, url);
+    expect(pos).not.toBeNull();
+    await rightClickAtOffset(win, pos, 3);
+
+    await expect(win.locator('.internal-browser-choice')).toHaveCount(0);
+    expect(await getOpenExternalCalls(app)).toEqual([]);
+  });
+
+  test('中クリックでは選択メニューを表示せず openExternal も呼ばない', async () => {
+    const url = 'https://example.com/vk-terminals-e2e-measurement-middle-click';
+    await postSend(port, `echo "${url}"\r`);
+    await waitForBufferText(win, url);
+
+    const pos = await findTextPosition(win, url);
+    expect(pos).not.toBeNull();
+    await blockedClickAtOffset(win, pos, 3, { button: 'middle' });
+
+    await expect(win.locator('.internal-browser-choice')).toHaveCount(0);
+    expect(await getOpenExternalCalls(app)).toEqual([]);
+  });
+
+  test('ダブルクリックの2回目では選択メニューを表示せず openExternal も呼ばない', async () => {
+    const url = 'https://example.com/vk-terminals-e2e-measurement-double-click';
+    await postSend(port, `echo "${url}"\r`);
+    await waitForBufferText(win, url);
+
+    const pos = await findTextPosition(win, url);
+    expect(pos).not.toBeNull();
+    await blockedClickAtOffset(win, pos, 3, { clickCount: 2 });
+
+    await expect(win.locator('.internal-browser-choice')).toHaveCount(0);
+    expect(await getOpenExternalCalls(app)).toEqual([]);
+  });
+
+  test('URL 内をドラッグ（20〜30px 相当・同一リンク内で完結）しても openExternal が呼ばれない（HIGH-2 の計測側回帰）', async () => {
+    const url = 'https://example.com/vk-terminals-e2e-measurement-drag';
+    await postSend(port, `echo "${url}"\r`);
+    await waitForBufferText(win, url);
+
+    const pos = await findTextPosition(win, url);
+    expect(pos).not.toBeNull();
+    // colOffset 2 → 6（4 セル分）。既定フォント（13px monospace）でおおむね 20〜30px の
+    // 移動になり、かつ url の文字範囲（先頭から4文字以上）に収まるため同一リンク内で
+    // 完結する。TERM_LINK_DRAG_THRESHOLD_PX（4px）を確実に超える。
+    await dragWithinLinkAtOffset(win, pos, 2, 6);
+
+    // 選択が実際に成立したことも確認する（安藤の案・LOW-H）。既存の「URL を含む行を
+    // ドラッグして範囲選択できる」テストと同じ形にすることで、「ガードが効いて開かな
+    // かった」のか「そもそも activate が呼ばれる状況になっていなかった」のかを
+    // 区別できるようにする。
+    const selection = await win.evaluate(() => terminals['pane-1'].term.getSelection());
+    expect(selection.length).toBeGreaterThan(0);
+    expect(url).toContain(selection);
+
+    await expect(win.locator('.internal-browser-choice')).toHaveCount(0);
+    expect(await getOpenExternalCalls(app)).toEqual([]);
+  });
+
+});
+
 });
 
 // ─── terminalLinkClickMode: 'modifier'（従来挙動へ戻す設定・issue #385） ────────────
@@ -728,164 +867,3 @@ test.describe.serial('ペイン内 URL クリック: terminalLinkClickMode が m
 });
 
 // ─── 未フォーカスのペインでも最初のクリックで選択メニューを出す ──────────────────
-test.describe.serial('ペイン内 URL クリック: 未フォーカスのグリッド・格納ペインでも最初に開き先を選べる', () => {
-  let app;
-  let win;
-  let tmpRoot;
-  let port;
-
-  test.beforeAll(async () => {
-    port = await getFreePort();
-    ({ app, win, tmpRoot } = await launchApp({
-      port,
-      prefix: 'vk-terminals-e2e-terminal-link-unfocused-',
-    }));
-    await waitForPtyRegistration(port);
-    await stubShellOpenExternal(app);
-  });
-
-  test.afterAll(async () => {
-    await restoreShellOpenExternal(app);
-    await closeApp({ app, tmpRoot });
-  });
-
-  test.beforeEach(async () => {
-    await clearOpenExternalCalls(app);
-    await moveMouseAway(win);
-  });
-
-  // 2つ目のテストは、1つ目で作成した pane-2 をフォーカス移動先として使う。
-  test('グリッド: 未フォーカスのペインでも最初のクリックで選択メニューを表示する', async () => {
-    await win.locator('.pane-header .btn-split').first().click();
-    await expect(win.locator('.pane')).toHaveCount(2);
-    await expect(win.locator('.pane[data-id="pane-1"]')).not.toHaveClass(/\bfocused\b/);
-
-    const url = 'https://example.com/vk-terminals-e2e-grid-unfocused';
-    await postSend(port, `echo "${url}"\r`);
-    await waitForBufferText(win, url, 'pane-1');
-
-    const pos = await findTextPosition(win, url, 'pane-1');
-    expect(pos).not.toBeNull();
-    await plainClickAtOffset(win, pos, 3);
-
-    await expect(win.locator('.internal-browser-choice')).toBeVisible();
-    expect(await getOpenExternalCalls(app)).toEqual([]);
-    await chooseExternalBrowser(win, app);
-    expect(await getOpenExternalCalls(app)).toEqual([url]);
-  });
-
-  test('格納: 未フォーカスのペインでも最初のクリックで選択メニューを表示する', async () => {
-    await win.locator('.pane[data-id="pane-1"] .btn-stash').click();
-    const stashItem = win.locator('.stash-item[data-id="pane-1"]');
-    await expect(stashItem).toBeVisible({ timeout: 10_000 });
-    await stashItem.locator('.btn-stash-toggle').click();
-    await expect(stashItem.locator('.term-container')).toBeVisible();
-
-    await win.locator('.pane[data-id="pane-2"] .pane-header').click();
-    await expect(stashItem).not.toHaveClass(/\bfocused\b/);
-
-    const url = 'https://example.com/600s';
-    await postSend(port, `echo "${url}"\r`);
-    await waitForBufferText(win, url, 'pane-1');
-
-    const pos = await findTextPosition(win, url, 'pane-1', '.stash-item[data-id="pane-1"]');
-    expect(pos).not.toBeNull();
-    await plainClickAtOffset(win, pos, 3);
-
-    await expect(win.locator('.internal-browser-choice')).toBeVisible();
-    expect(await getOpenExternalCalls(app)).toEqual([]);
-    await chooseExternalBrowser(win, app);
-    expect(await getOpenExternalCalls(app)).toEqual([url]);
-  });
-});
-// ─── メニューを表示しないマウス操作の実 UI 回帰 ───────────────────────────────
-test.describe.serial('ペイン内 URL クリック: 右・中・ダブルクリックとドラッグではメニューを出さない', () => {
-  let app;
-  let win;
-  let tmpRoot;
-  let port;
-
-  test.beforeAll(async () => {
-    port = await getFreePort();
-    ({ app, win, tmpRoot } = await launchApp({
-      port,
-      prefix: 'vk-terminals-e2e-terminal-link-measurement-',
-    }));
-    await waitForPtyRegistration(port);
-    await stubShellOpenExternal(app);
-  });
-
-  test.afterAll(async () => {
-    await restoreShellOpenExternal(app);
-    await closeApp({ app, tmpRoot });
-  });
-
-  test.beforeEach(async () => {
-    await clearOpenExternalCalls(app);
-    await moveMouseAway(win);
-  });
-
-  test('右クリックでは openExternal が呼ばれない（HIGH-1 の計測側回帰）', async () => {
-    const url = 'https://example.com/vk-terminals-e2e-measurement-right-click';
-    await postSend(port, `echo "${url}"\r`);
-    await waitForBufferText(win, url);
-
-    const pos = await findTextPosition(win, url);
-    expect(pos).not.toBeNull();
-    await rightClickAtOffset(win, pos, 3);
-
-    await expect(win.locator('.internal-browser-choice')).toHaveCount(0);
-    expect(await getOpenExternalCalls(app)).toEqual([]);
-  });
-
-  test('中クリックでは選択メニューを表示せず openExternal も呼ばない', async () => {
-    const url = 'https://example.com/vk-terminals-e2e-measurement-middle-click';
-    await postSend(port, `echo "${url}"\r`);
-    await waitForBufferText(win, url);
-
-    const pos = await findTextPosition(win, url);
-    expect(pos).not.toBeNull();
-    await blockedClickAtOffset(win, pos, 3, { button: 'middle' });
-
-    await expect(win.locator('.internal-browser-choice')).toHaveCount(0);
-    expect(await getOpenExternalCalls(app)).toEqual([]);
-  });
-
-  test('ダブルクリックの2回目では選択メニューを表示せず openExternal も呼ばない', async () => {
-    const url = 'https://example.com/vk-terminals-e2e-measurement-double-click';
-    await postSend(port, `echo "${url}"\r`);
-    await waitForBufferText(win, url);
-
-    const pos = await findTextPosition(win, url);
-    expect(pos).not.toBeNull();
-    await blockedClickAtOffset(win, pos, 3, { clickCount: 2 });
-
-    await expect(win.locator('.internal-browser-choice')).toHaveCount(0);
-    expect(await getOpenExternalCalls(app)).toEqual([]);
-  });
-
-  test('URL 内をドラッグ（20〜30px 相当・同一リンク内で完結）しても openExternal が呼ばれない（HIGH-2 の計測側回帰）', async () => {
-    const url = 'https://example.com/vk-terminals-e2e-measurement-drag';
-    await postSend(port, `echo "${url}"\r`);
-    await waitForBufferText(win, url);
-
-    const pos = await findTextPosition(win, url);
-    expect(pos).not.toBeNull();
-    // colOffset 2 → 6（4 セル分）。既定フォント（13px monospace）でおおむね 20〜30px の
-    // 移動になり、かつ url の文字範囲（先頭から4文字以上）に収まるため同一リンク内で
-    // 完結する。TERM_LINK_DRAG_THRESHOLD_PX（4px）を確実に超える。
-    await dragWithinLinkAtOffset(win, pos, 2, 6);
-
-    // 選択が実際に成立したことも確認する（安藤の案・LOW-H）。既存の「URL を含む行を
-    // ドラッグして範囲選択できる」テストと同じ形にすることで、「ガードが効いて開かな
-    // かった」のか「そもそも activate が呼ばれる状況になっていなかった」のかを
-    // 区別できるようにする。
-    const selection = await win.evaluate(() => terminals['pane-1'].term.getSelection());
-    expect(selection.length).toBeGreaterThan(0);
-    expect(url).toContain(selection);
-
-    await expect(win.locator('.internal-browser-choice')).toHaveCount(0);
-    expect(await getOpenExternalCalls(app)).toEqual([]);
-  });
-
-});

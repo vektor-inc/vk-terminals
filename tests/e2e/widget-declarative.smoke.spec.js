@@ -744,19 +744,7 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
   });
 
   // ─── 6: ローカルモード: 担当者フィルタ非表示・見出しはプレーンテキスト（旧 sidebar-task-list-title-link 相当） ───
-  test('サイドバー: ローカルモード（queue リンク無し／viewer 不明）では担当者フィルタを出さず見出しもリンク化しない', async () => {
-    await setupWidget(win, port, widgetFile, buildLocalWidget());
-    const section = win.locator('#task-list');
-    await expect(section).toBeVisible({ timeout: 10_000 });
-    // アイテムは描画される。
-    await expect(section.locator('.task-item[data-id="401"] .task-item-title')).toHaveText('ローカルモードのタスク');
-    await expect(section.locator('.task-item[data-id="401"] a.task-item-title')).toHaveCount(0);
-    // GitHub モードでないので担当者フィルタは非表示。
-    await expect(section.locator('.task-list-assignee-filter')).toBeHidden();
-    // 見出しはリンク化されずプレーンテキスト「タスク」。
-    await expect(section.locator('.task-list-title-text a.task-list-title-link')).toHaveCount(0);
-    await expect(section.locator('.task-list-title-text')).toHaveText('タスク');
-  });
+
 
   // ─── 7: self フィルタで自分の担当が無いとき self 用の空文言を出す（旧 tasks-sidebar 相当） ───
   test('サイドバー: キーワード入力・変換・解除・更新時のフォーカスを保つ', async () => {
@@ -903,20 +891,7 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
   });
 
   // ─── 7: self フィルタで自分の担当が無いとき self 用の空文言を出す（旧 tasks-sidebar 相当） ───
-  test('サイドバー: GitHub モードで自分に割り当てが無い場合は self 用の空文言を表示する', async () => {
-    // viewer=kurudrive だが唯一のアイテムは他人（wada）担当にする。既定フィルタ（自分のみ）で 0 件。
-    const widget = buildWidget();
-    widget.groups[0].items[0].assignee = 'wada';
-    await setupWidget(win, port, widgetFile, widget);
-    const section = win.locator('#task-list');
-    await expect(section).toBeVisible({ timeout: 10_000 });
-    const filter = section.locator('.task-list-assignee-filter');
-    await expect(filter).toBeVisible();
-    await expect(filter).toHaveValue('self');
-    // 自分担当が無いので self 用の空文言、アイテムは非表示。
-    await expect(section.locator('.task-list-empty')).toHaveText('自分に割り当てられたタスクはありません');
-    await expect(section.locator('.task-item[data-id="301"]')).toHaveCount(0);
-  });
+
 
   // ─── 8: コールド起動で updatedAt が古い（stale）ときはセクションを表示しない（旧 tasks-sidebar 相当） ───
   test('サイドバー: コールド起動で widget の updatedAt が古い場合はセクションを表示しない', async () => {
@@ -1152,22 +1127,10 @@ test('サイドバー: 旧 tasksFile のみ設定時はタスク語彙を復活�
 // ─── widgetFile 未設定（かつ legacy も無し）ならセクションを表示しない（旧 tasks-sidebar 相当） ───
 // config が空（widgetFile も tasksFile も未設定であること自体）が検証対象のため、
 // 上の共有グループには含めず個別起動を維持する。
-test('サイドバー: widgetFile 未設定かつ legacy 無しならセクションを表示しない', async () => {
-  const port = await getFreePort();
-  const { app, win, tmpRoot } = await launchWidgetApp(port, {});
-  try {
-    await win.waitForSelector('#task-list', { state: 'attached' });
-    const section = win.locator('#task-list');
-    await expect(section).toBeHidden();
-  } finally {
-    await closeAppForcefully({ app, tmpRoot });
-  }
-});
-
 // ─── 長いメニュー見出しでも下限幅でトグルを可視・操作可能に保つ ───
 // config が menuItems（widgetFile を使わない別のトップレベルキー）のため、
 // 上の共有グループには含めず個別起動を維持する。
-test('サイドバー: 長いメニュー見出しは 200px 幅で省略し、トグルを可視領域内に保つ', async () => {
+test('サイドバー: widgetFile 未設定かつ legacy 無しならセクションを表示しない / サイドバー: 長いメニュー見出しは 200px 幅で省略し、トグルを可視領域内に保つ', async () => {
   const port = await getFreePort();
   const longTitle = 'これは二十文字を超えるとても長い外部連携メニューの見出しです';
   const menuItems = [
@@ -1194,6 +1157,9 @@ test('サイドバー: 長いメニュー見出しは 200px 幅で省略し、�
     },
   ];
   const { app, win, tmpRoot } = await launchWidgetApp(port, { menuItems });
+  // 両タスク設定なしの起動で、非表示と長いメニューの実寸をまとめて確かめる。
+  await win.waitForSelector('#task-list', { state: 'attached' });
+  await expect(win.locator('#task-list')).toBeHidden();
   const sidebar = win.locator('#sidebar');
   let originalWidth = null;
   try {

@@ -2353,3 +2353,43 @@ test('note なし: label と span/select の既存構造に説明を足さない
     assert.equal(field.children[1].getAttribute('aria-describedby'), null);
   }
 });
+
+// app.js の関数も本体を変更せず読み込み、フィルタと見出しの描画を一緒に検証する。
+function sidebarWidget(t, local) {
+  const { JSDOM } = require('jsdom');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dom = new JSDOM(`<section><div class="task-list-title-text"></div><div class="task-list-filter-row"><div class="task-list-keyword-box"></div><button class="task-list-keyword-clear"></button><select class="task-list-assignee-filter"></select></div><div class="task-list-live"></div><div id="groups"></div></section>`, { runScripts: 'outside-only' });
+  t.after(() => dom.window.close());
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const start = source.indexOf('function updateWidgetTitleLink(');
+  const end = source.indexOf('\n}', source.indexOf('function updateWidgetFilter(', start)) + 2;
+  dom.window.eval(`let taskKeyword = ''; let taskCountTimer = null; const ASSIGNEE_OPTION_FIELD_SEP = '|'; const ASSIGNEE_OPTION_ITEM_SEP = ';'; ${source.slice(start, end)}`);
+  const document = dom.window.document;
+  const section = document.querySelector('section');
+  const groupsEl = document.querySelector('#groups');
+  const widget = sanitized([{ id: 'g', label: '待機', items: [{ id: local ? '401' : '301', title: local ? 'ローカルモードのタスク' : '他人のタスク', assignee: 'wada', links: local ? [] : [{ rel: 'queue', url: 'https://example.com/issues/301', label: '開く' }] }] }], { viewer: local ? null : 'me' });
+  const view = createTaskWidgetView({ doc: document, groupsEl, contract, getFilterMode: () => 'self', isSafeExternalUrl: () => true });
+  const info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });
+  dom.window.updateWidgetTitleLink(section, local ? null : 'https://example.com/issues');
+  dom.window.updateWidgetFilter(section, info);
+  return section;
+}
+
+test('サイドバー: ローカルモード（queue リンク無し／viewer 不明）では担当者フィルタを出さず見出しもリンク化しない', t => {
+  const section = sidebarWidget(t, true);
+  assert.equal(section.querySelector('.task-item[data-id="401"] .task-item-title').textContent, 'ローカルモードのタスク');
+  assert.equal(section.querySelectorAll('.task-item[data-id="401"] a.task-item-title').length, 0);
+  assert.equal(section.querySelector('.task-list-assignee-filter').hidden, true);
+  assert.equal(section.querySelectorAll('.task-list-title-text a').length, 0);
+  assert.equal(section.querySelector('.task-list-title-text').textContent, 'タスク');
+});
+
+test('サイドバー: GitHub モードで自分に割り当てが無い場合は self 用の空文言を表示する', t => {
+  const section = sidebarWidget(t, false);
+  const filter = section.querySelector('.task-list-assignee-filter');
+  assert.equal(filter.hidden, false);
+  assert.equal(filter.value, 'self');
+  assert.equal(section.querySelector('.task-list-empty').textContent, '自分に割り当てられたタスクはありません');
+  assert.equal(section.querySelectorAll('.task-item[data-id="301"]').length, 0);
+});

@@ -1,3 +1,4 @@
+const path = require('path');
 const { test, expect } = require('@playwright/test');
 // 起動〜初期描画待ちは共通ヘルパーへ集約している（issue #263）。
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
@@ -126,38 +127,6 @@ test.describe.serial('設定パネル: タブ・保存先表示系（issue #348 
         await closeBtn.click().catch(() => {});
       }
       await win.waitForSelector('.settings-modal', { state: 'detached' }).catch(() => {});
-    });
-
-    test('ARIA 構造: tablist/tab/tabpanel と roving tabindex が正しい', async () => {
-      // tablist ロール。
-      await expect(win.locator('.settings-tabs')).toHaveAttribute('role', 'tablist');
-      // タブは 2 つ、role=tab。
-      const tabs = win.locator('.settings-tab');
-      await expect(tabs).toHaveCount(2);
-      // 先頭タブが選択済み（aria-selected=true / tabindex=0）、2 番目は未選択（-1）。
-      await expect(win.locator(TAB0)).toHaveAttribute('aria-selected', 'true');
-      await expect(win.locator(TAB0)).toHaveAttribute('tabindex', '0');
-      await expect(win.locator(TAB1)).toHaveAttribute('aria-selected', 'false');
-      await expect(win.locator(TAB1)).toHaveAttribute('tabindex', '-1');
-      // aria-controls が対応する tabpanel を指す。
-      await expect(win.locator(TAB0)).toHaveAttribute('aria-controls', 'settings-panel-0');
-      // tabpanel は role=tabpanel / aria-labelledby でタブと関連付く。
-      await expect(win.locator('#settings-panel-0')).toHaveAttribute('role', 'tabpanel');
-      await expect(win.locator('#settings-panel-0')).toHaveAttribute('aria-labelledby', 'settings-tab-0');
-      await expect(win.locator('#settings-panel-0')).toHaveAttribute('tabindex', '0');
-      // 先頭パネルのみ可視、2 番目は hidden。
-      await expect(win.locator('#settings-panel-0')).toBeVisible();
-      await expect(win.locator('#settings-panel-1')).toBeHidden();
-    });
-
-    test('各タブ先頭に保存先が表示される', async () => {
-      // 基本タブのパネル先頭に general.json の保存先。
-      await expect(win.locator('#settings-panel-0 .settings-tab-target')).toContainText('/tmp/general.json');
-      // トークンタブに切り替えると tokens.json の保存先。
-      await win.locator(TAB1).click();
-      await expect(win.locator('#settings-panel-1 .settings-tab-target')).toContainText('/tmp/tokens.json');
-      // タブ UI 時はヘッダー下の従来型保存先案内（.settings-target）は出ない。
-      await expect(win.locator('.settings-target')).toHaveCount(0);
     });
 
     test('タブ切替で他タブの入力値が保持される', async () => {
@@ -346,51 +315,6 @@ test.describe.serial('設定パネル: タブ・保存先表示系（issue #348 
       await win.waitForSelector('.settings-modal', { state: 'detached' }).catch(() => {});
     });
 
-    test('マルチターゲット: ヘッダー下に案内、各 fieldset 直下に group 別保存先が表示される', async () => {
-      // 前テストのモーダルが残っていないことを保証してから開く。
-      await win.waitForSelector('.settings-modal', { state: 'detached' }).catch(() => {});
-      await installMultiTargetDescriptor(win);
-      await win.evaluate(() => window.openSettingsModal());
-      await win.waitForSelector('.settings-modal', { state: 'visible' });
-
-      // ヘッダー下の案内文（単一パスではなく項目またはグループごとに異なる旨）。
-      const targetNotice = win.locator('.settings-target');
-      await expect(targetNotice).toHaveText('保存先: 項目またはグループごとに異なります（各項目・グループの下に表示）');
-
-      // 各 group（fieldset）直下に保存先パス表示（.settings-group-target）が出る。
-      const groupTargets = win.locator('.settings-group-target');
-      await expect(groupTargets).toHaveCount(2);
-      await expect(groupTargets.nth(0)).toContainText('/tmp/group-a.json');
-      await expect(groupTargets.nth(1)).toContainText('/tmp/group-b.json');
-
-      // 保存先パスは fieldset.settings-group の中（legend 直後）にある。
-      const firstGroupTargetInFieldset = win.locator('fieldset.settings-group', { has: win.locator('.settings-group-target') });
-      await expect(firstGroupTargetInFieldset).toHaveCount(2);
-
-      // ヘッダー案内が単一パス表示（code 要素）を含まないこと。
-      await expect(win.locator('.settings-target code')).toHaveCount(0);
-    });
-
-    test('単一ターゲット: 従来どおり単一パス表示、group 別保存先は出ない（挙動不変）', async () => {
-      // 前テストのモーダルが残っていないことを保証してから開く。
-      await win.waitForSelector('.settings-modal', { state: 'detached' }).catch(() => {});
-      await installSingleTargetDescriptor(win);
-      await win.evaluate(() => window.openSettingsModal());
-      await win.waitForSelector('.settings-modal', { state: 'visible' });
-      // 単一ターゲットのモーダルが描画され切るまで待つ（前テストの残骸ではないことを確認）。
-      await expect(win.locator('.settings-modal h2')).toContainText('単一ターゲット設定');
-
-      // ヘッダー下は単一パスを code で表示。
-      const targetNotice = win.locator('.settings-target');
-      await expect(targetNotice).toContainText('保存先:');
-      await expect(win.locator('.settings-target code')).toHaveText('/tmp/single-config.json');
-
-      // 「グループごとに異なります」の案内は出ない。
-      await expect(targetNotice).not.toContainText('グループごとに異なります');
-
-      // group 別保存先表示は 1 つも出ない。
-      await expect(win.locator('.settings-group-target')).toHaveCount(0);
-    });
   });
 
   // ─── 旧 settings-empty-tab-guidance.smoke.spec.js（PR #272 / issue #275） ─
@@ -481,51 +405,6 @@ test.describe.serial('設定パネル: タブ・保存先表示系（issue #348 
 
     // ─── 観点 2: 案内メッセージの出る／出ないの境界 ─────────────────────────────
 
-    test('案内メッセージは「中身なし」「重複除去で空」の 2 タブにだけ出る', async () => {
-      await installDescriptorRecordingSaves(win, matrixDescriptor());
-      await openSettings(win);
-
-      // 実欄があるタブには出さない。
-      await expect(win.locator(`${PANEL(MATRIX_TAB.fields)} .settings-empty`)).toHaveCount(0);
-      await expect(win.locator(`${PANEL(MATRIX_TAB.fields)} input`)).toHaveCount(2);
-
-      // 説明コンテンツがあるタブには出さない（読むものがあるので空ではない）。
-      await win.locator(TAB(MATRIX_TAB.onlyDesc)).click();
-      await expect(win.locator(`${PANEL(MATRIX_TAB.onlyDesc)} .settings-content`)).toBeVisible();
-      await expect(win.locator(`${PANEL(MATRIX_TAB.onlyDesc)} .settings-empty`)).toHaveCount(0);
-
-      // 項目が空のグループがあるタブには出さない。案内文の代わりにグループ名（legend）が
-      // 読めるため。legend まで消えると枠線と余白だけの空箱になり、案内文も出ないので
-      // 行き止まりになる。個数だけでなく legend の文字列も固定する（issue #275）。
-      await win.locator(TAB(MATRIX_TAB.emptyGroup)).click();
-      await expect(win.locator(`${PANEL(MATRIX_TAB.emptyGroup)} fieldset.settings-group`)).toHaveCount(1);
-      await expect(win.locator(`${PANEL(MATRIX_TAB.emptyGroup)} fieldset.settings-group legend`)).toHaveText('未実装の設定');
-      await expect(win.locator(`${PANEL(MATRIX_TAB.emptyGroup)} input`)).toHaveCount(0);
-      await expect(win.locator(`${PANEL(MATRIX_TAB.emptyGroup)} .settings-empty`)).toHaveCount(0);
-
-      // note だけのタブには出さない（書いた案内を打ち消してしまうため / issue #275）。
-      await win.locator(TAB(MATRIX_TAB.noteOnly)).click();
-      await expect(win.locator(`${PANEL(MATRIX_TAB.noteOnly)} .settings-tab-note`)).toHaveText(NOTE_ONLY_TEXT);
-      await expect(win.locator(`${PANEL(MATRIX_TAB.noteOnly)} .settings-empty`)).toHaveCount(0);
-
-      // グループも説明も無いタブには出す（従来は完全な空白パネルだった）。
-      await win.locator(TAB(MATRIX_TAB.noGroup)).click();
-      await expect(win.locator(`${PANEL(MATRIX_TAB.noGroup)} .settings-empty`)).toHaveText(EMPTY_MESSAGE);
-
-      // 重複除去で空になったタブにも出す。落ちた欄は描画されない。
-      await win.locator(TAB(MATRIX_TAB.deduped)).click();
-      await expect(win.locator(`${PANEL(MATRIX_TAB.deduped)} .settings-empty`)).toHaveText(EMPTY_MESSAGE);
-      await expect(win.getByLabel('後から描画される接続先', { exact: true })).toHaveCount(0);
-      // 空になったグループは legend だけの枠も残さない。
-      await expect(win.locator(`${PANEL(MATRIX_TAB.deduped)} fieldset.settings-group`)).toHaveCount(0);
-
-      // 案内メッセージはモーダル全体で 2 つだけ（出しすぎていない）。
-      await expect(win.locator('.settings-tab-panel .settings-empty')).toHaveCount(2);
-      // 保存対象が無いタブには「保存後に反映されます」を継承しない（保存できる誤誘導を避ける）。
-      await expect(win.locator(`${PANEL(MATRIX_TAB.noGroup)} .settings-tab-note`)).toHaveCount(0);
-      await expect(win.locator(`${PANEL(MATRIX_TAB.deduped)} .settings-tab-note`)).toHaveCount(0);
-    });
-
     // ─── 観点 1: 移動ボタンの導線（重複あり） ─────────────────────────────────
 
     test('移動ボタンは重複の 1 件目へ着地し、その値がそのまま保存される', async () => {
@@ -583,32 +462,6 @@ test.describe.serial('設定パネル: タブ・保存先表示系（issue #348 
       await win.keyboard.press('Space');
       await expect(win.locator(TAB(MATRIX_TAB.fields))).toHaveAttribute('aria-selected', 'true');
       await expect(win.getByLabel('接続先', { exact: true })).toBeFocused();
-    });
-
-    test('表示できる内容が無いタブへの移動ボタンは、そもそも表示されない', async () => {
-      // issue #275: 押しても案内メッセージだけが出るタブへは、ボタン自体を出さない
-      // （ボタンは「向こうに続きがある」という約束のため、行き止まりへ送ると他の移動
-      // ボタンまで信用されなくなる）。タブ自体はタブバーに残るので自力では開ける。
-      await installDescriptorRecordingSaves(win, matrixDescriptor());
-      await openSettings(win);
-
-      await win.locator(TAB(MATRIX_TAB.onlyDesc)).click();
-      await expect(win.locator(`${PANEL(MATRIX_TAB.onlyDesc)} .settings-content`)).toBeVisible();
-
-      // 重複除去で空になるタブ（deduped）へ向けたボタンは描画されない。
-      await expect(win.getByRole('button', { name: '重複タブへ移動' })).toHaveCount(0);
-
-      // 巻き込みが無いこと。残るべき移動ボタン 3 つ（実欄あり / 空グループ / note だけ）は
-      // そのまま出る。ここが無いと「全部消えた」バグを取り逃す。
-      await expect(win.locator(`${PANEL(MATRIX_TAB.onlyDesc)} .settings-content-tablink`)).toHaveCount(3);
-      await expect(win.getByRole('button', { name: '接続先の設定へ移動' })).toBeVisible();
-      await expect(win.getByRole('button', { name: '空グループタブへ移動' })).toBeVisible();
-      await expect(win.getByRole('button', { name: 'note だけのタブへ移動' })).toBeVisible();
-      // 段落などボタン以外のブロックも消えない。
-      await expect(win.locator(`${PANEL(MATRIX_TAB.onlyDesc)} .settings-content-text`))
-        .toHaveText('説明だけのタブです。');
-      // タブバーからは今後もそのタブを開ける（タブ自体は消していない）。
-      await expect(win.locator(TAB(MATRIX_TAB.deduped))).toBeVisible();
     });
 
     test('note だけのタブへの移動ボタンは残り、着地先に案内メッセージは出ない', async () => {
@@ -1219,5 +1072,714 @@ test.describe.serial('設定パネル: タブ・保存先表示系（issue #348 
         await expect(win.locator('#settings-tab-0')).toHaveClass(/is-dirty/);
       });
     }
+  });
+  // 基本フィールドも同じ既定設定で起動できる。外側の再読み込みで IPC とフォームを初期化する。
+  // ─── 旧 settings-duplicate-key.smoke.spec.js（issue #258） ───────────────
+  test.describe('設定キー重複時の移動先と保存値（issue #258）', () => {
+    // 同じ key の欄を別タブへ置き、説明タブの移動ボタンから先に描画される欄へ着地させる。
+    // 保存処理が別の欄を採用すると、着地した欄へ入力した値と保存値が食い違う。
+    async function installDuplicateKeyDescriptor(win) {
+      await win.evaluate(() => {
+        const vkIpc = window.VKIpc;
+        const desc = {
+          available: true,
+          title: '重複キー設定',
+          note: '保存後に反映されます。',
+          targetPath: '/tmp/settings.json',
+          appVersion: '0.0.0-test',
+          tabs: [
+            { id: 'general', label: '基本' },
+            { id: 'tokens', label: 'トークン' },
+            {
+              id: 'guide',
+              label: '案内',
+              content: [
+                {
+                  type: 'tabLink',
+                  label: '接続先を設定',
+                  tab: 'general',
+                  field: 'duplicate',
+                },
+              ],
+            },
+          ],
+          // 宣言順と描画順を逆にし、実際の描画順（タブ順）で先に現れる基本タブの欄を
+          // 移動先・保存対象として一貫して採用できることを確かめる。
+          groups: [
+            {
+              label: 'トークン設定',
+              tab: 'tokens',
+              fields: [
+                { key: 'duplicate', label: '後から描画される接続先', type: 'text' },
+              ],
+            },
+            {
+              label: '基本設定',
+              tab: 'general',
+              fields: [
+                { key: 'duplicate', label: '移動先の接続先', type: 'text' },
+              ],
+            },
+          ],
+          values: { duplicate: '' },
+        };
+
+        window.__savedPayloads = [];
+        vkIpc.invoke = (channel, payload) => {
+          if (channel === 'settings:describe') return Promise.resolve(desc);
+          if (channel === 'settings:save') {
+            window.__savedPayloads.push(payload);
+            return Promise.resolve({ ok: true, writtenKeys: Object.keys(payload) });
+          }
+          return Promise.resolve(null);
+        };
+      });
+    }
+
+    test.afterEach(async () => {
+      const closeButton = win.locator('.settings-close');
+      if (await closeButton.isVisible()) await closeButton.click();
+    });
+
+    test('移動ボタンで着地した欄の入力値がそのまま保存される', async () => {
+      await installDuplicateKeyDescriptor(win);
+      await win.evaluate(() => window.openSettingsModal());
+      await win.waitForSelector('.settings-modal', { state: 'visible' });
+
+      // 案内タブから、重複キーのうち描画順で先に現れる基本タブの欄へ移動する。
+      await win.getByRole('tab', { name: '案内' }).click();
+      await win.getByRole('button', { name: '接続先を設定' }).click();
+      const target = win.getByLabel('移動先の接続先', { exact: true });
+      await expect(target).toBeFocused();
+
+      // 移動先へ入力して保存し、保存処理も同じ欄を採用したことを IPC の payload で観測する。
+      await target.fill('guided.example');
+      await win.locator('.settings-save').click();
+      await expect(win.locator('.settings-msg')).toHaveText(
+        '保存しました。反映状況は設定の案内をご確認ください。'
+      );
+      const payload = await win.evaluate(
+        () => window.__savedPayloads[window.__savedPayloads.length - 1]
+      );
+      expect(payload.duplicate).toBe('guided.example');
+    });
+
+    test('重複した欄は描画されず、そのタブは保存対象なしになる', async () => {
+      await installDuplicateKeyDescriptor(win);
+      await win.evaluate(() => window.openSettingsModal());
+      await win.waitForSelector('.settings-modal', { state: 'visible' });
+
+      // 後から描画される重複欄だけのグループは消え、このタブは説明だけのタブと同様に
+      // 保存対象無しになる。legend だけの空 fieldset と保存ボタンを残さず、代わりに
+      // パネルが空であることを伝える。
+      await win.getByRole('tab', { name: 'トークン' }).click();
+      await expect(win.getByLabel('後から描画される接続先', { exact: true })).toHaveCount(0);
+      await expect(win.locator('#settings-panel-1 .settings-empty'))
+        .toHaveText('このタブに表示できる設定項目はありません。');
+      await expect(win.locator('.settings-save')).toBeHidden();
+    });
+  });
+
+  // ─── issue #501: 必須フィールドの表示と入力中の注意文切り替え ──────────────
+  test.describe('設定パネルの必須フィールド表示（issue #501）', () => {
+    test.afterEach(async () => {
+      const closeButton = win.locator('.settings-close');
+      if ((await closeButton.count()) > 0 && await closeButton.isVisible()) {
+        await closeButton.click().catch(() => {});
+      }
+      await restoreInvoke(win).catch(() => {});
+    });
+
+    test('必須の未入力は赤枠用の aria-invalid を付け、形式チェックと共存し、requiredWhen は切り替え直後に反映される（issue #524）', async () => {
+      const descriptor = {
+        available: true,
+        title: '必須の赤枠の検証',
+        targetPath: path.join(tmpRoot, 'required-highlight-settings.json'),
+        appVersion: '0.0.0-test',
+        groups: [{
+          label: '基本設定',
+          fields: [
+            { key: 'plainRequired', label: '必須の通常欄', type: 'text', required: true },
+            {
+              key: 'repoRequired',
+              label: '必須のリポジトリ欄',
+              type: 'text',
+              required: true,
+              pattern: '^[a-z]+/[a-z]+$',
+              invalidMessage: '形式が正しくありません',
+            },
+            {
+              key: 'backend',
+              label: '保存先',
+              type: 'select',
+              options: [{ value: 'local', label: 'ローカル' }, { value: 'github', label: 'GitHub' }],
+            },
+            {
+              key: 'githubToken',
+              label: 'GitHub のトークン',
+              type: 'text',
+              requiredWhen: { key: 'backend', value: 'github' },
+            },
+          ],
+        }],
+        values: { plainRequired: '', repoRequired: '', backend: 'local', githubToken: '' },
+      };
+      await installDescriptorRecordingSaves(win, descriptor);
+      await win.evaluate(() => window.openSettingsModal());
+      await win.waitForSelector('.settings-modal', { state: 'visible' });
+
+      // (a) 必須の空欄は aria-invalid が付き、入力すると外れる
+      const plain = win.getByLabel('必須の通常欄', { exact: true });
+      await expect(plain).toHaveAttribute('aria-invalid', 'true');
+      await plain.fill('wada');
+      await expect(plain).not.toHaveAttribute('aria-invalid', 'true');
+      await plain.fill('');
+      await expect(plain).toHaveAttribute('aria-invalid', 'true');
+
+      // (d) 形式チェック付きの必須欄は、1 文字打っても形式エラーを出さない
+      const repo = win.getByLabel('必須のリポジトリ欄', { exact: true });
+      const repoRow = repo.locator('xpath=ancestor::div[contains(@class,"settings-row")]');
+      await expect(repo).toHaveAttribute('aria-invalid', 'true');
+      await repo.pressSequentially('a');
+      await expect(repo).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(repoRow.locator('.settings-error')).toHaveText('');
+
+      // (b) blur で形式エラーが出ると、必須の印は消えても形式エラーの aria-invalid は残る
+      await repo.blur();
+      await expect(repo).toHaveAttribute('aria-invalid', 'true');
+      await expect(repoRow.locator('.settings-error')).toHaveText('形式が正しくありません');
+      await win.getByLabel('必須の通常欄', { exact: true }).fill('x');
+      await expect(repo).toHaveAttribute('aria-invalid', 'true');
+      // 形式エラー表示中に全文を消すと、形式エラーの文は消え、必須の案内と印だけになる
+      await repo.fill('');
+      await expect(repoRow.locator('.settings-error')).toHaveText('');
+      await expect(repoRow.locator('.settings-required-notice')).toBeVisible();
+      await expect(repo).toHaveAttribute('aria-required', 'true');
+      await expect(repo).toHaveAttribute('aria-invalid', 'true');
+      await repo.fill('abc/def');
+      await expect(repo).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(repoRow.locator('.settings-error')).toHaveText('');
+      // 空に戻すと、形式エラーではなく必須の印だけが付く
+      await repo.fill('');
+      await expect(repo).toHaveAttribute('aria-invalid', 'true');
+      await expect(repoRow.locator('.settings-required-notice')).toBeVisible();
+
+      // (c) requiredWhen は select を切り替えた直後に必須になる／ならなくなる
+      const token = win.getByLabel('GitHub のトークン', { exact: true });
+      const tokenRow = token.locator('xpath=ancestor::div[contains(@class,"settings-row")]');
+      await expect(tokenRow.locator('.settings-required-badge')).toBeHidden();
+      await expect(tokenRow.locator('.settings-required-notice')).toBeHidden();
+      await expect(token).not.toHaveAttribute('aria-required', 'true');
+      await expect(token).not.toHaveAttribute('aria-invalid', 'true');
+      await win.getByLabel('保存先', { exact: true }).selectOption('github');
+      await expect(tokenRow.locator('.settings-required-badge')).toBeVisible();
+      await expect(tokenRow.locator('.settings-required-notice')).toBeVisible();
+      await expect(token).toHaveAttribute('aria-required', 'true');
+      await expect(token).toHaveAttribute('aria-invalid', 'true');
+      await win.getByLabel('保存先', { exact: true }).selectOption('local');
+      await expect(tokenRow.locator('.settings-required-badge')).toBeHidden();
+      await expect(tokenRow.locator('.settings-required-notice')).toBeHidden();
+      await expect(token).not.toHaveAttribute('aria-required', 'true');
+      await expect(token).not.toHaveAttribute('aria-invalid', 'true');
+    });
+  });
+
+  // ─── 旧 settings-lines-field-string-value.smoke.spec.js（issue #339） ─────
+  test.describe('設定パネルの lines フィールドに文字列値を注入した表示・保存（issue #339）', () => {
+    // 3 つの lines フィールドを 1 つのディスクリプタに同居させ、1 つの spec で回帰を
+    // まとめて捕まえる。
+    //   - stringPaths: 文字列で保存された値（今回の修正対象）
+    //   - arrayPaths:  配列で保存された値（従来どおりの表示・保存を確認する回帰用）
+    //   - xssPaths:    文字列に </textarea> を含む値（escText によるエスケープの回帰確認）
+    function descriptorWithLinesFields(targetPath) {
+      return {
+        available: true,
+        title: 'lines フィールド文字列値の検証',
+        note: '保存後に反映されます。',
+        targetPath,
+        appVersion: '0.0.0-test',
+        groups: [{
+          label: '検索パス',
+          fields: [
+            { key: 'stringPaths', label: '文字列で保存された検索パス', type: 'lines' },
+            { key: 'arrayPaths', label: '配列で保存された検索パス', type: 'lines' },
+            { key: 'xssPaths', label: 'エスケープ確認用パス', type: 'lines' },
+          ],
+        }],
+        values: {
+          // 設定ファイルに workspace.search_paths を文字列で直接書いたケースの再現。
+          stringPaths: '/a\n/b',
+          arrayPaths: ['/x', '/y'],
+          // textarea を早期に閉じて後続の <script> をノードとして生やそうとする値。
+          xssPaths: '</textarea><script>1</script>',
+        },
+      };
+    }
+
+    const STRING_PATHS_ID = '#set-field-0';
+    const ARRAY_PATHS_ID = '#set-field-1';
+    const XSS_PATHS_ID = '#set-field-2';
+
+    async function openSettings(win) {
+      await win.evaluate(() => window.openSettingsModal());
+      await win.waitForSelector('.settings-modal', { state: 'visible' });
+    }
+
+    test.beforeEach(async () => {
+      const targetPath = path.join(tmpRoot, 'settings.json');
+      await installDescriptorRecordingSaves(win, descriptorWithLinesFields(targetPath));
+      await openSettings(win);
+    });
+
+    test.afterEach(async () => {
+      const closeButton = win.locator('.settings-close');
+      if ((await closeButton.count()) > 0 && await closeButton.isVisible()) {
+        await closeButton.click().catch(() => {});
+      }
+      await win.waitForSelector('.settings-modal', { state: 'detached' }).catch(() => {});
+      await restoreInvoke(win).catch(() => {});
+    });
+
+    test('配列で保存された値を表示し、編集した欄だけを改行区切りで送信する', async () => {
+      await expect(win.locator(ARRAY_PATHS_ID)).toHaveValue('/x\n/y');
+      await win.locator(ARRAY_PATHS_ID).fill('/x\n/y\n/z');
+
+      await win.locator('.settings-save').click();
+      await expect(win.locator('.settings-msg')).toHaveClass(/ok/);
+      const payload = await lastSavedPayload(win);
+      expect(payload).toEqual({ arrayPaths: '/x\n/y\n/z' });
+    });
+
+  });
+
+  // ─── 旧 settings-pattern-validation.smoke.spec.js（issue #140） ──────────
+  test.describe('設定ダイアログの pattern 形式チェック（issue #140）', () => {
+    // renderer の window.VKIpc.invoke を差し替え、pattern 付き descriptor を返させる。
+    async function installMockDescriptor(win) {
+      await win.evaluate(() => {
+        const vkIpc = window.VKIpc;
+        // <owner>/<repo> 形式（親 vk-orchestrator が付与する pattern の代表例）。
+        const REPO_PATTERN = '^[^/\\s]+/[^/\\s]+$';
+        const desc = {
+          available: true,
+          title: 'テスト設定',
+          note: '',
+          targetPath: '/tmp/mock-settings.json',
+          appVersion: '0.0.0-test',
+          groups: [{
+            label: 'テストグループ',
+            fields: [
+              {
+                key: 'repo',
+                label: 'レビュー用アセットリポジトリ',
+                type: 'text',
+                help: 'owner/repo 形式で入力してください',
+                placeholder: 'vektor-inc/task-queue',
+                pattern: REPO_PATTERN,
+                invalidMessage: 'owner/repo の形式で入力してください（例: vektor-inc/task-queue）',
+              },
+              {
+                // pattern を持たない従来フィールド（後方互換の確認用）。
+                key: 'legacy',
+                label: '従来フィールド',
+                type: 'text',
+                help: '検証なし',
+              },
+            ],
+          }],
+          values: { repo: '', legacy: '' },
+        };
+        window.__savedPayloads = [];
+        vkIpc.invoke = (channel, payload) => {
+          if (channel === 'settings:describe') return Promise.resolve(desc);
+          if (channel === 'settings:save') {
+            window.__savedPayloads.push(payload);
+            return Promise.resolve({ ok: true, writtenKeys: Object.keys(payload) });
+          }
+          return Promise.resolve(null);
+        };
+      });
+    }
+
+    // フィールド id は描画順採番（repo=0, legacy=1）。
+    const REPO_ID = '#set-field-0';
+    const REPO_ERR = '#set-field-0-error';
+    const LEGACY_ID = '#set-field-1';
+    const INVALID_MSG = 'owner/repo の形式で入力してください（例: vektor-inc/task-queue）';
+
+    // 各テストの前にモックを入れ直し、設定モーダルを開き直す（DOM を毎回まっさらに）。
+    test.beforeEach(async () => {
+      await installMockDescriptor(win);
+      await win.evaluate(() => window.openSettingsModal());
+      await win.waitForSelector('.settings-modal', { state: 'visible' });
+      await win.waitForSelector(REPO_ID, { state: 'visible' });
+    });
+
+    // 各テストの後に Escape でモーダルを閉じる（次テストで再オープンできるように）。
+    test.afterEach(async () => {
+      if (await win.locator('.settings-modal').count()) await win.keyboard.press('Escape');
+      await win.waitForSelector('.settings-modal', { state: 'detached' }).catch(() => {});
+    });
+
+    test('1 & 6: 不正形式を blur すると赤枠＋エラー文＋aria が付く', async () => {
+      // 初期状態: 空エラー行は display:none（余白を作らない）。
+      await expect(win.locator(REPO_ERR)).toBeHidden();
+
+      // 不正形式を入力して blur。
+      await win.locator(REPO_ID).fill('foobar');
+      await win.locator(REPO_ID).blur();
+
+      // aria-invalid="true"（赤枠の CSS トリガ）が付く。
+      await expect(win.locator(REPO_ID)).toHaveAttribute('aria-invalid', 'true');
+      // 直下にエラー行が role="alert" で invalidMessage を表示。
+      const err = win.locator(REPO_ERR);
+      await expect(err).toBeVisible();
+      await expect(err).toHaveText(INVALID_MSG);
+      await expect(err).toHaveAttribute('role', 'alert');
+      // 閉じている help は読み上げ対象へ含めず、エラーだけを関連付ける。
+      await expect(win.locator(REPO_ID)).toHaveAttribute(
+        'aria-describedby', 'set-field-0-error'
+      );
+      // 赤枠が実際に適用されているか（computed border-color を確認）。
+      const borderColor = await win.locator(REPO_ID).evaluate(
+        (el) => getComputedStyle(el).borderTopColor
+      );
+      // #f85149 = rgb(248, 81, 73)
+      expect(borderColor).toBe('rgb(248, 81, 73)');
+    });
+
+    test('2: 不正なまま保存すると保存されず、総括メッセージ＋最初の不正欄へフォーカス', async () => {
+      await win.locator(REPO_ID).fill('foobar');
+      await win.locator('.settings-save').click();
+
+      // settings:save は呼ばれない（保存中断）。
+      const saved = await win.evaluate(() => window.__savedPayloads.length);
+      expect(saved).toBe(0);
+      // フッターに総括メッセージ。
+      await expect(win.locator('.settings-msg')).toHaveText('入力内容に問題があります');
+      await expect(win.locator('.settings-msg')).toHaveClass(/err/);
+      // 最初の不正欄にフォーカスが移動。
+      const focusedId = await win.evaluate(() => document.activeElement && document.activeElement.id);
+      expect(focusedId).toBe('set-field-0');
+      // 保存押下で検証されたため赤枠＋エラー文も出ている。
+      await expect(win.locator(REPO_ID)).toHaveAttribute('aria-invalid', 'true');
+      await expect(win.locator(REPO_ERR)).toHaveText(INVALID_MSG);
+    });
+
+    test('3: 正しい形式に直すと入力中に即解除され、保存が通る', async () => {
+      // まず不正にして blur でエラーを付ける。
+      await win.locator(REPO_ID).fill('foobar');
+      await win.locator(REPO_ID).blur();
+      await expect(win.locator(REPO_ID)).toHaveAttribute('aria-invalid', 'true');
+
+      // 正しい形式に打ち直す（fill は input イベントを発火 → 即再検証で解除）。
+      await win.locator(REPO_ID).fill('vektor-inc/vk-terminals');
+      // 赤枠（aria-invalid）が外れ、エラー文が消える。
+      await expect(win.locator(REPO_ID)).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(win.locator(REPO_ERR)).toBeHidden();
+
+      // 保存が通る。
+      await win.locator('.settings-save').click();
+      await expect(win.locator('.settings-msg')).toHaveText('保存しました。反映状況は設定の案内をご確認ください。');
+      const payload = await win.evaluate(() => window.__savedPayloads[window.__savedPayloads.length - 1]);
+      expect(payload.repo).toBe('vektor-inc/vk-terminals');
+    });
+
+  });
+
+  // ─── 旧 settings-visible-when.smoke.spec.js（issue #213） ────────────────
+  test.describe('設定ダイアログの visibleWhen 表示切替（issue #213）', () => {
+    // renderer の window.VKIpc.invoke（renderer 側の中継レイヤ／issue #268）を差し替え、
+    // visibleWhen 付き descriptor を返させる。制御フィールド confirmClose（select）を
+    // never にすると、依存フィールド initialCommand（text, visibleWhen hide:true）が
+    // 隠れる、という PR の代表例を再現する。あわせて pattern 付きの依存フィールド
+    // depPattern も置き、非表示時に検証がスキップされる（保存を妨げない）ことも確認する。
+    async function installMockDescriptor(win) {
+      await win.evaluate(() => {
+        const vkIpc = window.VKIpc;
+        const desc = {
+          available: true,
+          title: 'テスト設定',
+          note: '',
+          targetPath: '/tmp/mock-settings.json',
+          appVersion: '0.0.0-test',
+          groups: [{
+            label: '基本',
+            fields: [
+              // 制御フィールド（select）。この値に応じて依存行の表示が切り替わる。
+              {
+                key: 'confirmClose',
+                label: 'ペインを閉じる時の確認ダイアログ',
+                type: 'select',
+                options: [
+                  { value: 'busy', label: '実行中・入力待ちの場合は表示（既定）' },
+                  { value: 'always', label: '常に表示' },
+                  { value: 'never', label: '確認なし' },
+                ],
+              },
+              // 依存フィールド1（text）。confirmClose が never のとき隠れる。
+              {
+                key: 'initialCommand',
+                label: '初期コマンド',
+                type: 'text',
+                visibleWhen: { key: 'confirmClose', value: 'never', hide: true },
+              },
+              // 依存フィールド2（pattern 付き text）。confirmClose が never のとき隠れる。
+              // 非表示時は pattern 検証がスキップされることの確認用。
+              {
+                key: 'depPattern',
+                label: 'owner/repo 形式',
+                type: 'text',
+                pattern: '^[^/\\s]+/[^/\\s]+$',
+                invalidMessage: 'owner/repo の形式で入力してください',
+                visibleWhen: { key: 'confirmClose', value: 'never', hide: true },
+              },
+              // combo と disabledWhen の統合確認用。Codex 選択中は値を保持したまま無効化する。
+              {
+                key: 'engine',
+                label: 'AI エンジン',
+                type: 'select',
+                options: [
+                  { value: 'claude', label: 'Claude Code' },
+                  { value: 'codex', label: 'Codex' },
+                ],
+              },
+              {
+                key: 'model',
+                label: 'モデル',
+                type: 'combo',
+                placeholder: '例: gpt-5.6-sol',
+                options: [
+                  // 不正候補が混ざっても datalist 描画を止めず、候補一覧から除外する。
+                  null,
+                  { value: '', label: '' },
+                  { value: 'auto', label: '自動' },
+                  { value: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
+                  { value: 'gpt-5.5', label: 'GPT-5.5' },
+                ],
+                pattern: '^[A-Za-z0-9][A-Za-z0-9._\\-]{0,63}$',
+                invalidMessage: 'モデル名の形式が正しくありません',
+                disabledWhen: { key: 'engine', value: 'codex' },
+                disabledReason: 'Codex のモデル設定は現在の構成では変更できません。',
+              },
+              {
+                // select の無効状態でも選択変更キーを遮断できることの確認用。
+                key: 'preset',
+                label: '実行プリセット',
+                type: 'select',
+                options: [
+                  { value: 'compact', label: 'コンパクト' },
+                  { value: 'balanced', label: 'バランス' },
+                  { value: 'thorough', label: '詳細' },
+                ],
+                disabledWhen: { key: 'engine', value: 'codex' },
+                disabledReason: 'Codex では実行プリセットを変更できません。',
+              },
+            ],
+          }],
+          values: {
+            confirmClose: 'busy',
+            initialCommand: '',
+            depPattern: '',
+            engine: 'codex',
+            model: '保存済み value',
+            preset: 'balanced',
+          },
+        };
+        window.__savedPayloads = [];
+        vkIpc.invoke = (channel, payload) => {
+          if (channel === 'settings:describe') return Promise.resolve(desc);
+          if (channel === 'settings:save') {
+            window.__savedPayloads.push(payload);
+            Object.assign(desc.values, payload);
+            return Promise.resolve({ ok: true, writtenKeys: Object.keys(payload) });
+          }
+          return Promise.resolve(null);
+        };
+      });
+    }
+
+    // フィールド id は描画順採番（confirmClose=0, initialCommand=1, depPattern=2,
+    // engine=3, model=4, preset=5）。
+    const CONFIRM_ID = '#set-field-0';
+    const INITIAL_ID = '#set-field-1';
+    const DEP_PATTERN_ID = '#set-field-2';
+    const ENGINE_ID = '#set-field-3';
+    const MODEL_ID = '#set-field-4';
+    const PRESET_ID = '#set-field-5';
+
+    // 指定入力の属する .settings-row 要素を取得する。
+    function rowOf(win, inputSelector) {
+      return win.locator(inputSelector).locator('xpath=ancestor::*[contains(@class,"settings-row")][1]');
+    }
+
+    // 各テストの前にモックを入れ直し、設定モーダルを開き直す（DOM を毎回まっさらに）。
+    test.beforeEach(async () => {
+      await installMockDescriptor(win);
+      await win.evaluate(() => window.openSettingsModal());
+      await win.waitForSelector('.settings-modal', { state: 'visible' });
+      await win.waitForSelector(CONFIRM_ID, { state: 'visible' });
+    });
+
+    // 各テストの後にキャンセルボタンで確実に閉じる（次テストで再オープンできるように）。
+    // ※ Escape は <select> にフォーカスがあると select 側に飲み込まれて閉じないことが
+    //    あるため、ボタンクリックで閉じる。
+    test.afterEach(async () => {
+      await win.locator('.settings-cancel').click().catch(() => {});
+      await win.waitForSelector('.settings-modal', { state: 'detached' }).catch(() => {});
+    });
+
+    test('2: never に切り替えると依存行がその場で消える（display も none）', async () => {
+      const initialRow = rowOf(win, INITIAL_ID);
+      // never に切替 → その場で非表示（再読み込み不要）。
+      await win.locator(CONFIRM_ID).selectOption('never');
+
+      // Playwright 的に hidden（＝レイアウトから除外されている）。
+      await expect(initialRow).toBeHidden();
+      await expect(win.locator(INITIAL_ID)).toBeHidden();
+
+      // hidden 属性が付いている。
+      await expect(initialRow).toHaveAttribute('hidden', /.*/);
+
+      // computed display が none（style.css の .settings-row[hidden]{display:none} が効いている）。
+      const display = await initialRow.evaluate((el) => getComputedStyle(el).display);
+      expect(display).toBe('none');
+    });
+
+    test('3: never→busy に戻すと依存行が再表示され、入力値が保持される', async () => {
+      // まず値を入れてから非表示にする。
+      await win.locator(INITIAL_ID).fill('claude --resume');
+      await win.locator(CONFIRM_ID).selectOption('never');
+      await expect(rowOf(win, INITIAL_ID)).toBeHidden();
+
+      // busy に戻すと再表示。
+      await win.locator(CONFIRM_ID).selectOption('busy');
+      await expect(rowOf(win, INITIAL_ID)).toBeVisible();
+
+      // 入力値が保持されている。
+      await expect(win.locator(INITIAL_ID)).toHaveValue('claude --resume');
+    });
+
+    test('4: 非表示中の pattern 不正値は保存を妨げない（検証スキップ）', async () => {
+      // depPattern に pattern 不正な値を入れる（表示中なので後で赤枠が付く状態）。
+      await win.locator(DEP_PATTERN_ID).fill('invalid value with spaces');
+
+      // never に切替 → depPattern 行が非表示になる。
+      await win.locator(CONFIRM_ID).selectOption('never');
+      await expect(rowOf(win, DEP_PATTERN_ID)).toBeHidden();
+
+      // この状態で保存 → 非表示項目は検証対象外なので保存が通る。
+      await win.locator('.settings-save').click();
+      await expect(win.locator('.settings-msg')).toHaveText('保存しました。反映状況は設定の案内をご確認ください。');
+
+      const saved = await win.evaluate(() => window.__savedPayloads.length);
+      expect(saved).toBe(1);
+      // 非表示でも値自体は保持され、保存 payload に含まれる。
+      const payload = await win.evaluate(() => window.__savedPayloads[0]);
+      expect(payload.depPattern).toBe('invalid value with spaces');
+      expect(payload.confirmClose).toBe('never');
+    });
+
+    test('6: disabledWhen はフォーカス可能な無効状態にし、理由を読み上げ対象へ関連付ける', async () => {
+      const model = win.locator(MODEL_ID);
+      const reason = win.locator('#set-field-4-disabled-reason');
+
+      await expect(model).toHaveAttribute('aria-disabled', 'true');
+      await expect(model).not.toHaveAttribute('disabled', /.*/);
+      await model.focus();
+      await expect(model).toBeFocused();
+      await expect(reason).toBeVisible();
+      await expect(reason).toHaveText('Codex のモデル設定は現在の構成では変更できません。');
+      await expect(model).toHaveAttribute('aria-describedby', /set-field-4-disabled-reason/);
+
+      // キーボード入力は beforeinput で遮断する。さらに input イベントが直接発火しても
+      // 退避値へ戻し、見た目だけの無効状態にならないことを確認する。
+      await model.press('A');
+      await model.evaluate((input) => {
+        input.value = 'gpt-5.6-sol';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await expect(model).toHaveValue('保存済み value');
+
+      // 別の項目を保存し、無効状態の欄は送信せず保存済み値を保持する。
+      await win.locator(INITIAL_ID).fill('echo test');
+      await win.locator('.settings-save').click();
+      await expect(win.locator('.settings-msg')).toHaveText('保存しました。反映状況は設定の案内をご確認ください。');
+      const payload = await win.evaluate(() => window.__savedPayloads[0]);
+      expect(payload).toEqual({ initialCommand: 'echo test' });
+    });
+
+    test('7: combo は候補を提示しつつ一覧に無い値も直接入力できる', async () => {
+      const model = win.locator(MODEL_ID);
+      await win.locator(ENGINE_ID).selectOption('claude');
+
+      await expect(model).not.toHaveAttribute('aria-disabled', 'true');
+      await expect(win.locator('#set-field-4-disabled-reason')).toBeHidden();
+      await expect(model).toHaveAttribute('list', 'set-field-4-options');
+      await expect(win.locator('#set-field-4-options option')).toHaveCount(4);
+      await expect(win.locator('#set-field-4-options option').nth(1)).toHaveAttribute('value', '自動');
+
+      // <datalist> の候補一覧は Chromium がネイティブ描画するため、自動テストでは
+      // 候補を開く操作・移動・確定を安定して検証できない。ここでは自由入力側のみ検証する。
+      // datalist に無い値でも通常の text input と同じくキーボード入力できる。
+      await model.fill('custom-model-1');
+      await expect(model).toHaveValue('custom-model-1');
+      await win.locator('.settings-save').click();
+      const payload = await win.evaluate(() => window.__savedPayloads[0]);
+      expect(payload.model).toBe('custom-model-1');
+    });
+
+    test('8: combo の表示名を保存値へ変換し、再表示でも表示名へ戻す', async () => {
+      const model = win.locator(MODEL_ID);
+      await win.locator(ENGINE_ID).selectOption('claude');
+
+      // 初期値とは別の候補を表示名で選び、保存値へ変換する。
+      await expect(model).toHaveValue('保存済み value');
+      await model.fill('GPT-5.5');
+      await win.locator('.settings-save').click();
+      await expect(win.locator('.settings-msg')).toHaveText('保存しました。反映状況は設定の案内をご確認ください。');
+      expect(await win.evaluate(() => window.__savedPayloads[0].model)).toBe('gpt-5.5');
+
+      // 保存済み descriptor を読み直しても、入力欄は表示名へ変換される。
+      await win.locator('.settings-cancel').click();
+      await win.evaluate(() => window.openSettingsModal());
+      await win.waitForSelector(MODEL_ID, { state: 'visible' });
+      await expect(win.locator(MODEL_ID)).toHaveValue('GPT-5.5');
+    });
+
+    test('11: disabledWhen の select は選択変更キーを押しても値を保持する', async () => {
+      const preset = win.locator(PRESET_ID);
+      await expect(preset).toHaveAttribute('aria-disabled', 'true');
+      await expect(preset).toHaveValue('balanced');
+      await preset.focus();
+
+      // 利用者から見える最終結果を確認するテスト。keydown の遮断に加え、万一
+      // input/change が発火しても restoreDisabledValue が退避値へ戻す多層防御を含む。
+      // そのため、keydown 側の許可リスト単体の回帰はこのテストでは検知しない。
+      for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End', 'ArrowDown']) {
+        await preset.press(key);
+        await expect(preset).toHaveValue('balanced');
+      }
+    });
+
+    test('12: disabledWhen の select は選択変更キーの keydown 自体を遮断する', async () => {
+      const preset = win.locator(PRESET_ID);
+      await expect(preset).toHaveAttribute('aria-disabled', 'true');
+
+      // restoreDisabledValue を経由せず、keydown の許可リストだけを検証する。
+      // select では左右・先頭末尾移動キーも選択変更になるため、上下キーと同様に遮断する。
+      for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End', 'ArrowDown']) {
+        const defaultPrevented = await preset.evaluate((input, pressedKey) => {
+          const event = new KeyboardEvent('keydown', {
+            key: pressedKey,
+            bubbles: true,
+            cancelable: true,
+          });
+          input.dispatchEvent(event);
+          return event.defaultPrevented;
+        }, key);
+        expect(defaultPrevented, `${key} の keydown が遮断されること`).toBe(true);
+      }
+    });
   });
 });

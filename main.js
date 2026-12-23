@@ -1005,6 +1005,7 @@ const residentPaneAccess = require('./utils/residentPaneAccess').createResidentP
   room: residentRoom,
   watch: residentPaneWatch,
   openWorkPane: (source, input) => residentWorkPanes.open(source, input),
+  history: require('./utils/residentHistory').createResidentHistory({ registration: () => ({ searchPaths: workPaneValidation.readWorkspaceSearchPaths(), newPaneStartupDir: loadUserConfig().newPaneStartupDir }) }),
   socketDirectory: path.join(DATA_DIR, 'resident-pane-access'),
 });
 let httpServer = null;

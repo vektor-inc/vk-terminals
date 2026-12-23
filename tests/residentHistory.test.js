@@ -1,0 +1,220 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { createResidentHistory, validate, environment } = require('../utils/residentHistory');
+const git = '/usr/bin/git';
+const source = { owner: 'one', isCurrent: () => true };
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-hist-test-'));
+  const repo = path.join(root, 'registered'); fs.mkdirSync(repo);
+  const run = (...args) => execFileSync(git, ['-C', repo, ...args], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
+  run('init', '-q'); run('config', 'user.name', 'Test'); run('config', 'user.email', 'test@example.invalid');
+  fs.writeFileSync(path.join(repo, 'file.txt'), '最初の内容\n'); run('add', '.'); run('commit', '-qm', 'first');
+  const first = run('rev-parse', 'HEAD').trim();
+  fs.writeFileSync(path.join(repo, 'file.txt'), '次の内容\n'); run('add', '.'); run('commit', '-qm', 'second');
+  const history = createResidentHistory({ registration: () => ({ searchPaths: [repo] }), executable: () => git });
+  t.after(() => { history.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  return { root, repo, run, first, history };
+}
+
+test('本物の Git: 履歴・コミット差分・blame は作業ツリーと index を読まず変更しない', async t => {
+  const { repo, history, run, first } = fixture(t);
+  fs.writeFileSync(path.join(repo, 'file.txt'), 'INDEX_SECRET\n'); run('add', '.');
+  fs.writeFileSync(path.join(repo, 'file.txt'), 'WORKTREE_SECRET\n');
+  const before = fs.readFileSync(path.join(repo, '.git', 'index'));
+  for (const operation of ['history', 'diff', 'blame']) {
+    const result = await history.read(operation, { cwd: repo, ...(operation === 'blame' ? { path: 'file.txt' } : {}) }, source);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.match(result.text, operation === 'history' ? /second/ : /次の内容/);
+    assert.doesNotMatch(result.text, /INDEX_SECRET|WORKTREE_SECRET/);
+    assert.match(result.revision, /^[a-f0-9]{40}$/);
+  }
+  const diff = await history.read('diff', { cwd: repo, base: first }, source);
+  assert.match(diff.text, /-最初の内容/);
+  assert.deepEqual(fs.readFileSync(path.join(repo, '.git', 'index')), before);
+  assert.equal(run('rev-parse', 'HEAD').trim(), (await history.read('history', { cwd: repo }, source)).revision);
+});
+
+test('攻撃用 config: diff・textconv・署名検証・pager・fsmonitor・hooks と外部ファイル設定を隔離する', async t => {
+  const { root, repo, history, run } = fixture(t);
+  const marker = path.join(root, 'EXECUTED');
+  const attack = path.join(root, 'attack');
+  fs.writeFileSync(attack, `#!/bin/sh\ntouch '${marker}'\nprintf ATTACK_SECRET\n`, { mode: 0o755 });
+  // 通常の Git に実際に実行させ、攻撃設定が有効なことも確認する。
+  run('config', 'diff.external', attack);
+  run('diff', 'HEAD~', 'HEAD'); assert.ok(fs.existsSync(marker)); fs.unlinkSync(marker);
+  for (const [key, value] of [['diff.evil.command', attack], ['diff.evil.textconv', attack], ['gpg.program', attack], ['log.showSignature', 'true'], ['core.pager', attack], ['pager.log', attack], ['core.fsmonitor', attack], ['core.hooksPath', root], ['mailmap.file', attack], ['blame.ignoreRevsFile', attack], ['diff.orderFile', attack], ['remote.origin.promisor', 'true'], ['include.path', attack]]) run('config', key, value);
+  fs.writeFileSync(path.join(repo, '.gitattributes'), '* diff=evil\n');
+  fs.writeFileSync(path.join(repo, '.git', 'info', 'attributes'), '* diff=evil\n');
+  for (const operation of ['history', 'diff', 'blame']) {
+    const result = await history.read(operation, { cwd: repo, path: 'file.txt' }, source);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.doesNotMatch(result.text, /ATTACK_SECRET/);
+  }
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('値の検査と literal pathspec: オプション・リビジョン式・特殊パスを拒否する', async t => {
+  const { repo, history, run } = fixture(t);
+  for (const input of [{ revision: '--output=x' }, { revision: 'HEAD:file.txt' }, { revision: 'HEAD@{1}' }, { path: ':(top)*' }, { path: '-x' }, { path: '../x' }, { extra: true }]) assert.equal(validate('history', { cwd: repo, ...input }), null);
+  fs.writeFileSync(path.join(repo, '[abc]'), 'literal\n'); run('add', '.'); run('commit', '-qm', 'literal');
+  const result = await history.read('diff', { cwd: repo, path: '[abc]' }, source);
+  assert.equal(result.ok, true); assert.match(result.text, /literal/);
+  assert.equal(validate('github', { repo: 'owner/repo', action: 'issue', number: 1, endpoint: 'x' }), null);
+  for (const repo of ['-a/b', 'a/../b', 'https://github.com/a/b', 'a/b?x', 'a/.']) assert.equal(validate('github', { repo, action: 'issues' }), null);
+});
+
+test('登録外・symlink・親リポジトリ・gitdir ファイルの外向きを拒否する', async t => {
+  const { root, repo, history } = fixture(t);
+  const outside = path.join(root, 'outside'); fs.mkdirSync(outside);
+  assert.equal((await history.read('history', { cwd: outside }, source)).ok, false);
+  const link = path.join(repo, 'link'); fs.symlinkSync(outside, link);
+  assert.equal((await history.read('history', { cwd: link }, source)).ok, false);
+  const nested = path.join(repo, 'nested'); fs.mkdirSync(nested);
+  const onlyNested = createResidentHistory({ registration: () => ({ searchPaths: [nested] }), executable: () => git }); t.after(() => onlyNested.close());
+  assert.equal((await onlyNested.read('history', { cwd: nested }, source)).ok, false);
+  fs.renameSync(path.join(repo, '.git'), path.join(outside, 'metadata'));
+  fs.writeFileSync(path.join(repo, '.git'), `gitdir: ${outside}/metadata\n`);
+  assert.equal((await history.read('history', { cwd: repo }, source)).ok, false);
+});
+
+test('alternates の連鎖・objects 内の symlink・commondir の外向きを拒否する', async t => {
+  const { root, repo, history } = fixture(t);
+  const outside = path.join(root, 'outside'); fs.mkdirSync(outside);
+  const objects = path.join(repo, '.git', 'objects');
+  const alternate = path.join(repo, 'alternate'); fs.mkdirSync(path.join(alternate, 'info'), { recursive: true });
+  fs.writeFileSync(path.join(objects, 'info', 'alternates'), alternate + '\n');
+  fs.writeFileSync(path.join(alternate, 'info', 'alternates'), outside + '\n');
+  assert.equal((await history.read('history', { cwd: repo }, source)).ok, false);
+  fs.unlinkSync(path.join(objects, 'info', 'alternates'));
+  fs.symlinkSync(outside, path.join(objects, 'outside'));
+  assert.equal((await history.read('history', { cwd: repo }, source)).ok, false);
+  fs.unlinkSync(path.join(objects, 'outside'));
+  fs.writeFileSync(path.join(repo, '.git', 'commondir'), outside + '\n');
+  assert.equal((await history.read('history', { cwd: repo }, source)).ok, false);
+});
+
+test('長い日本語の単一行は cursor で欠損なく続き、コミット更新後も同じ内容を返す', async t => {
+  const { repo, history, run } = fixture(t);
+  fs.writeFileSync(path.join(repo, 'file.txt'), '日本語😀'.repeat(9000)); run('add', '.'); run('commit', '-qm', 'long');
+  let result = await history.read('diff', { cwd: repo }, source); assert.equal(result.ok, true); assert.ok(result.cursor);
+  const revision = result.revision; let text = result.text;
+  fs.writeFileSync(path.join(repo, 'file.txt'), 'changed'); run('add', '.'); run('commit', '-qm', 'changed');
+  assert.equal((await history.read('diff', { cursor: result.cursor }, { ...source, owner: 'other' })).ok, false);
+  while (result.cursor) { result = await history.read('diff', { cursor: result.cursor }, source); assert.equal(result.revision, revision); text += result.text; }
+  assert.match(text, /日本語😀/); assert.doesNotMatch(text, /�|changed/);
+  assert.equal((text.match(/日本語😀/g) || []).length, 9000);
+});
+
+function fakeGh(t, body, options = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-gh-test-'));
+  const file = path.join(dir, 'gh');
+  fs.writeFileSync(file, `#!${process.execPath}\n${body}`, { mode: 0o755 });
+  const history = createResidentHistory({ executable: () => file, ...options });
+  t.after(() => { history.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  return { history, dir };
+}
+
+test('偽 gh: 全操作は github.com の固定 GET。CI は必要な項目だけ返す', async t => {
+  const { history } = fakeGh(t, `
+    const a = process.argv.slice(2);
+    if (a[0] !== 'api' || a[2] !== 'github.com' || a[4] !== 'GET') process.exit(3);
+    if (Object.keys(process.env).some(k => /^(VK_|GIT_DIR|GH_HOST|GH_REPO|GH_PAGER)/.test(k) && k !== 'GH_PAGER')) process.exit(4);
+    const endpoint = a.at(-1);
+    if (endpoint.endsWith('/pulls/1')) console.log(JSON.stringify({head:{sha:'a'.repeat(40)}}));
+    else if(endpoint.includes('check-runs')) console.log(JSON.stringify({check_runs:[{name:'test',status:'completed',conclusion:'success',html_url:'https://github.com/check',output:{text:'SECRET_LOG'}}]}));
+    else if(endpoint.includes('statuses')) console.log('[]');
+    else console.log(JSON.stringify({endpoint}));
+  `);
+  for (const action of ['issues','pulls','issue','pull','comments','review_comments','diff','checks']) {
+    const result = await history.read('github', { repo: 'owner/repo', action, ...(['issues','pulls'].includes(action) ? { query: '日本語' } : { number: 1 }) }, source);
+    assert.equal(result.ok, true, JSON.stringify(result)); assert.doesNotMatch(result.text, /SECRET_LOG/);
+    if (action === 'checks') assert.match(result.text, /success/);
+  }
+});
+
+test('gh の標準エラーは固定の分類へ置換し、秘密を返さない', async t => {
+  for (const [error, reason] of [['401 auth login', 'not-logged-in'], ['404 Not Found','not-found-or-forbidden'], ['429 rate limit', 'rate-limited'], ['connection failed', 'network-failed']]) {
+    const { history } = fakeGh(t, `process.stderr.write(${JSON.stringify(error + ' SECRET_TOKEN')});process.exit(1)`);
+    const result = await history.read('github', { repo: 'owner/repo', action: 'issues' }, source);
+    assert.equal(result.reason, reason); assert.doesNotMatch(JSON.stringify(result), /SECRET_TOKEN/);
+  }
+});
+
+test('時間切れ・切断・送信元失効・同時実行上限で子プロセスを終了する', async t => {
+  const { history, dir } = fakeGh(t, `require('fs').writeFileSync(__filename+'.pid',String(process.pid));setInterval(()=>{},1000)`, { timeoutMs: 3000 });
+  const args = { repo: 'owner/repo', action: 'issues' };
+  const pending = [history.read('github', args, source), history.read('github', args, source), history.read('github', args, source)];
+  assert.equal((await history.read('github', args, source)).reason, 'busy');
+  const results = await Promise.all(pending); assert.ok(results.every(r => r.reason === 'timeout'));
+  const pid = Number(fs.readFileSync(path.join(dir, 'gh.pid'), 'utf8')); assert.throws(() => process.kill(pid, 0));
+  const controller = new AbortController(); const disconnected = history.read('github', args, { ...source, signal: controller.signal }); controller.abort();
+  assert.equal((await disconnected).reason, 'cancelled');
+  let current = true; const expired = history.read('github', args, { ...source, isCurrent: () => current }); current = false;
+  assert.equal((await expired).reason, 'source-expired');
+});
+
+test('許可する環境変数だけを生成する', () => {
+  assert.equal(environment().HOME, undefined); assert.equal(environment().GIT_DIR, undefined);
+  assert.equal(environment().GIT_OPTIONAL_LOCKS, '0'); assert.equal(environment().GIT_NO_LAZY_FETCH, '1');
+  assert.equal(environment(true).GH_HOST, undefined); assert.equal(environment(true).VK_TOKEN, undefined);
+});
+
+test('登録内 worktree と alternates は読める', async t => {
+  const { repo, history, run } = fixture(t);
+  const work = path.join(repo, 'work'); run('worktree', 'add', '-qb', 'work', work);
+  const result = await history.read('history', { cwd: work }, source);
+  assert.equal(result.ok, true, JSON.stringify(result)); assert.match(result.text, /second/);
+  const alternate = path.join(repo, 'alternate'); fs.mkdirSync(alternate);
+  fs.writeFileSync(path.join(repo, '.git', 'objects', 'info', 'alternates'), alternate + '\n');
+  assert.equal((await history.read('history', { cwd: repo }, source)).ok, true);
+});
+
+test('署名検証・textconv の有効な攻撃設定でも外部プログラムを起動しない', async t => {
+  const { root, repo, history, run } = fixture(t);
+  const marker = path.join(root, 'executed'); const script = path.join(root, 'attack');
+  fs.writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\ncat\n`, { mode: 0o755 });
+  // 署名ヘッダー入りのコミットを作り、標準 Git では検証用プログラムが動くことを確かめる。
+  const tree = run('rev-parse', 'HEAD^{tree}').trim();
+  const signed = `tree ${tree}\nauthor Test <test@example.invalid> 1700000000 +0000\ncommitter Test <test@example.invalid> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n fake\n -----END PGP SIGNATURE-----\n\nsigned\n`;
+  const oid = execFileSync(git, ['-C', repo, 'hash-object', '-t', 'commit', '-w', '--stdin'], { input: signed, encoding: 'utf8' }).trim();
+  run('config', 'gpg.program', script); run('config', 'log.showSignature', 'true');
+  run('log', '-1', oid); assert.ok(fs.existsSync(marker)); fs.unlinkSync(marker);
+  assert.equal((await history.read('history', { cwd: repo, revision: oid }, source)).ok, true);
+  assert.equal(fs.existsSync(marker), false);
+  run('config', 'diff.evil.textconv', script);
+  fs.writeFileSync(path.join(repo, '.git', 'info', 'attributes'), '* diff=evil\n');
+  run('show', '--textconv', 'HEAD:file.txt'); assert.ok(fs.existsSync(marker)); fs.unlinkSync(marker);
+  assert.equal((await history.read('diff', { cwd: repo }, source)).ok, true);
+  assert.equal((await history.read('blame', { cwd: repo, path: 'file.txt' }, source)).ok, true);
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('出力上限では途中の結果を返さず、未導入 gh と資格情報の除去も扱う', async t => {
+  const large = fakeGh(t, `process.stdout.write('x'.repeat(3*1024*1024));`);
+  assert.equal((await large.history.read('github', { repo: 'owner/repo', action: 'diff', number: 1 }, source)).reason, 'output-limit');
+  const missing = createResidentHistory({ executable: () => null }); t.after(() => missing.close());
+  assert.equal((await missing.read('github', { repo: 'owner/repo', action: 'issues' }, source)).reason, 'gh-unavailable');
+  const safe = fakeGh(t, `console.log(JSON.stringify({text:'ghp_secret123\\u202eevil'}))`);
+  const result = await safe.history.read('github', { repo: 'owner/repo', action: 'issues' }, source);
+  assert.equal(result.ok, true); assert.doesNotMatch(result.text, /secret123|\u202e/);
+});
+
+test('Git/gh の環境差し替えと常駐の資格情報を引き継がない', async t => {
+  const { root, repo, history } = fixture(t);
+  const keys = ['GIT_DIR', 'GIT_EXTERNAL_DIFF', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GH_HOST', 'GH_REPO', 'GH_PAGER', 'VK_RESIDENT_SECRET'];
+  const previous = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+  t.after(() => { for (const key of keys) { if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key]; } });
+  Object.assign(process.env, { GIT_DIR: root, GIT_EXTERNAL_DIFF: '/invalid/attack', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'include.path', GIT_CONFIG_VALUE_0: '/invalid/config', GH_HOST: 'evil.invalid', GH_REPO: 'evil/repo', GH_PAGER: '/invalid/pager', VK_RESIDENT_SECRET: 'private' });
+  const result = await history.read('diff', { cwd: repo }, source);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const gh = fakeGh(t, `
+    if (process.env.GH_HOST || process.env.GH_REPO || process.env.GIT_DIR || process.env.GIT_EXTERNAL_DIFF || process.env.VK_RESIDENT_SECRET || process.env.GIT_CONFIG_COUNT || process.env.GH_PAGER !== 'cat') process.exit(2);
+    console.log('{}');
+  `);
+  assert.equal((await gh.history.read('github', { repo: 'owner/repo', action: 'issues' }, source)).ok, true);
+});

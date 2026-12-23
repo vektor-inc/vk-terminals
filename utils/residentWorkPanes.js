@@ -56,7 +56,7 @@ function createResidentWorkPanes({ files, authorize, create, record = async () =
     if (entries.length >= 2000) return Promise.resolve({ ok: false, reason: 'request-history-full', message: '依頼の保存件数が上限に達しました。利用者に伝えてください。' });
     const permitted = authorize(request.cwd);
     if (!permitted.ok) return Promise.resolve(permitted);
-    const entry = { owner: source.residentId, requestId: request.requestId, fingerprint, key: randomUUID(), phase: 'reserved', title: `${source.name}の依頼：${request.purpose}`, purpose: request.purpose };
+    const entry = { owner: source.residentId, requestId: request.requestId, fingerprint, key: randomUUID(), phase: 'reserved', title: `${require('./residentPaneAccess').sanitizeTitle(source.name)}の依頼：${request.purpose}`, purpose: request.purpose };
     entries.push(entry);
     try { save(); } catch { entries.pop(); return Promise.resolve({ ok: false, reason: 'ledger-unavailable' }); }
     const task = (async () => {
@@ -65,7 +65,8 @@ function createResidentWorkPanes({ files, authorize, create, record = async () =
         const created = await create(source, request, permitted.directory, entry, pane => { Object.assign(entry, pane); save(); });
         if (!created?.ok) { entry.phase = 'failed'; entry.result = created || { ok: false, reason: 'launch-failed' }; }
         else {
-          entry.phase = 'open'; entry.result = { ok: true, pane: entry.pane, workKey: entry.key };
+          if (entry.phase !== 'failed') entry.phase = 'open';
+          entry.result = { ok: true, pane: entry.pane, workKey: entry.key };
           try { const logged = await record(source, entry); if (logged.ok) entry.result.thread = logged.thread; else entry.result.recordWarning = '相談ルームに記録できませんでした。'; }
           catch { entry.result.recordWarning = '相談ルームに記録できませんでした。'; }
         }
@@ -82,6 +83,6 @@ function createResidentWorkPanes({ files, authorize, create, record = async () =
     pending.set(entry.key, task);
     return task;
   }
-  return { open, reconcile, find: key => entries.find(e => e.key === key), entries: () => entries };
+  return { open, reconcile, persist: save, find: key => entries.find(e => e.key === key), entries: () => entries };
 }
 module.exports = { createWorkPaneFiles, createResidentWorkPanes };

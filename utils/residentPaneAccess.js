@@ -84,6 +84,7 @@ function readPane(states, pane, requestedLines, { isOpen, isResident }) {
 // 相談ルーム（#734）の post・thread・threads は、発言者を呼び出し側が申告する鍵を持たない（発言者は資格情報から本体が決める）。
 // invalid は、入力の形が正しくないとき（400）に返す案内。操作ごとに、直すべき引数を示す。
 const OPERATIONS = Object.freeze({
+  open: { keys: ['cwd', 'engine', 'model', 'text', 'purpose', 'requestId'], required: ['cwd', 'engine', 'text', 'purpose', 'requestId'], invalid: 'cwd・engine・text・purpose・requestId を指定してください。', parse: value => require('./residentWorkPaneRequest').validateWorkPaneRequest(value) },
   list: { keys: [], invalid: '入力の形が正しくありません。この操作は引数を取りません。引数なしで呼んでください。', parse: () => ({}) },
   read: { keys: ['lines', 'pane'], required: ['pane'], invalid: '入力の形が正しくありません。pane にペイン番号（数字の文字列）を指定してください。lines は 1〜120 の整数で指定してください。',
     parse: value => typeof value.pane === 'string' && ID.test(value.pane) && (value.lines === undefined || (Number.isInteger(value.lines) && value.lines >= 1 && value.lines <= MAX_LINES))
@@ -213,7 +214,7 @@ function prepareSocket(directory, options) {
  * @param {{register: Function, unregister: Function}} [deps.watch] 作業ペインの見守り
  * @param {string} deps.socketDirectory 待受のソケットを置くディレクトリ（作成して 0700・本人所有を確かめる。パスが長すぎるときは一時フォルダの下の専用ディレクトリへ置く）
  */
-function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident, send, room = null, watch = null, socketDirectory, temporaryParents, writeFile = atomicWrite, platform = process.platform }) {
+function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident, send, room = null, watch = null, openWorkPane = null, socketDirectory, temporaryParents, writeFile = atomicWrite, platform = process.platform }) {
   const capabilities = new Map();
   const server = http.createServer((req, res) => {
     const finish = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
@@ -257,6 +258,7 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
         const allowed = new Set(operation.keys);
         const input = keys && keys.every(key => allowed.has(key)) && (operation.required || []).every(key => keys.includes(key)) ? operation.parse(value) : null;
         if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: operation.invalid }); return; }
+        if (name === 'open') { finish(200, openWorkPane ? await openWorkPane(source, input) : { ok: false, reason: 'work-pane-unavailable' }); return; }
         if (name === 'list') { finish(200, { ok: true, panes: listPanes(getStates(), { isOpen, isResident, selfTermId: source.termId }), note: UNTRUSTED_NOTE }); return; }
         if (name === 'read') { finish(200, readPane(getStates(), input.pane, input.lines, { isOpen, isResident })); return; }
         if (name === 'watch' || name === 'unwatch') {
@@ -335,4 +337,4 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
   };
 }
 
-module.exports = { createResidentPaneAccess, prepareSocket, socketCandidates, UNTRUSTED_NOTE, formatScreen, listPanes, readPane, OPERATIONS, MAX_BODY_BYTES, MAX_LINES, MAX_SCREEN_BYTES };
+module.exports = { sanitizeTitle, createResidentPaneAccess, prepareSocket, socketCandidates, UNTRUSTED_NOTE, formatScreen, listPanes, readPane, OPERATIONS, MAX_BODY_BYTES, MAX_LINES, MAX_SCREEN_BYTES };

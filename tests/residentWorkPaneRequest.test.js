@@ -112,6 +112,6 @@ test('検査後のリンク差し替えでパス文字列だけの起動を安�
   fs.renameSync(target, path.join(root, 'original'));
   fs.symlinkSync(outside, target);
   assert.equal(first.ok, true);
-  assert.notEqual(fs.statSync(first.directory.path).ino, first.directory.ino);
+  assert.equal(require('../utils/residentWorkPaneRequest').revalidateWorkPaneDirectory(first.directory), false);
   assert.equal(resolveWorkPaneDirectory(target, { searchPaths: [root] }).ok, false);
 });

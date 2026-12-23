@@ -493,3 +493,33 @@ test('復元待ちでも描き直しでないrunningの登録応答を変えな�
   const f = fixture(t); f.states[0].restoreReplayPending = true;
   assert.equal(f.watch.register('one', '6').state, 'running');
 });
+
+test('作業依頼の見守りは入力待ち・作業終了・閉鎖まで各停止を一度ずつ知らせ、手動解除もできる', async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.registerWork('one', '6', 'key');
+  for (const state of ['waiting', 'idle']) {
+    f.states[0].status = 'running'; f.watch.observe();
+    f.states[0].status = state; f.watch.observe(); await f.watch.pump();
+    const count = f.control.deliveries.length;
+    f.watch.observe(); await f.watch.pump(); assert.equal(f.control.deliveries.length, count);
+    assert.deepEqual(f.watch.panes('one'), ['6']);
+  }
+  f.states.shift(); f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 3); assert.deepEqual(f.watch.panes('one'), []);
+  f.watch.registerWork('one', '12'); f.watch.unregister('one', '12');
+  f.watch.observe(); await f.watch.pump(); assert.equal(f.control.deliveries.length, 3);
+});
+test('登録より前の状態報告が無くても、直後の閉鎖と起動失敗を知らせる', async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.registerWork('one', '123'); f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1);
+  f.watch.registerWork('one', '6'); f.watch.failWork('one', '6'); f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 2); assert.match(f.control.deliveries[1].text, /起動に失敗/);
+});
+test('再起動後も作業依頼の見守りを残し、番号が別のペインに使われても閉鎖として知らせる', async t => {
+  const f = fixture(t); f.control.ready = true;
+  f.watch.registerWork('one', '6', 'old-key');
+  const restored = createResidentPaneWatch({ ...f.deps, matchesWork: () => false });
+  restored.panes('one'); restored.observe(); await restored.pump();
+  assert.match(f.control.deliveries[0].text, /閉じられました/);
+});

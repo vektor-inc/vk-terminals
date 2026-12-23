@@ -1,8 +1,8 @@
 # Changelog
 
-- [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）
-
 - [ 機能追加 ] 常駐エージェントが登録フォルダ内に作業ペインを開いて依頼し、完了・入力待ち・起動失敗・閉鎖を受け取り、相談ルームから状態を確認できるツールを追加（[#782](https://github.com/vektor-inc/vk-terminals/issues/782)）
+
+- [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）
 
 ## 1.119.2
 

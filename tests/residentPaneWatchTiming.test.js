@@ -114,6 +114,33 @@ cases.push({ name: 'A25 無出力3秒後の確認', expected: 'nextWaiting',
 cases.push({ name: 'A25 作業出力後の矢印', expected: ['入力待ち'],
   events: [{ at: 5000, out: dlg('first') }, { at: 20000, out: dlg('second') },
     { at: 21700, input: '\x1b[B' }, { at: 21750, out: dlg('second') }] });
+// A23/U14: 返事の編集・補完・括弧付き貼り付けでは、終了をまだ知らせない。
+const edits = [
+  ['Backspace', '\x7f', 'は'], ['空に戻すBackspace', '\x7f', '\x1b[2K\r'],
+  ['Ctrl+W', '\x17', '\x1b[2K\r'], ['Tab', '\t', '❯'],
+  ['括弧付き複数行貼り付け', '\x1b[200~一行目\r二行目\x1b[201~', '[Pasted text]', 'paste'],
+  ['Option+Backspace', '\x1b\x7f', ''], ['Ctrl+U', '\x15', ''], ['Ctrl+K', '\x0b', 'は'],
+  ['Ctrl+A', '\x01', 'は'], ['Option+B', '\x1bb', 'は'], ['Shift+Tab', '\x1b[Z', '❯'],
+  ['Ctrl+P', '\x10', '履歴'], ['Ctrl+N', '\x0e', '履歴'], ['Ctrl+L', '\x0c', 'は'],
+  ['Ctrl+R', '\x12', '検索'], ['Ctrl+_', '\x1f', 'は'], ['Ctrl+V', '\x16', '[Image]'],
+  ['Alt+Enter', '\x1b\r', 'は\r\n'], ['kitty Ctrl+W', '\x1b[119;5u', ''],
+  ['modify Ctrl+W', '\x1b[27;5;119~', ''],
+];
+const editEvents = (name, data, echo, kind) => [
+  { at: 5000, out: dlg('first') }, { at: 20000, input: name === '空に戻すBackspace' ? 'a' : 'はい' },
+  { at: 20050, out: name === '空に戻すBackspace' ? 'a' : 'はい' },
+  { at: 21000, input: data, kind }, { at: 21050, out: echo || '\x1b[2K\r' },
+];
+for (const [name, data, echo, kind] of edits) {
+  cases.push({ name: `A23 編集 ${name}`, expected: ['入力待ち'], events: editEvents(name, data, echo, kind) });
+}
+// 起動確認前の猶予中に回答し、途中の誤報が隠れることを避ける。
+for (const [name, data, echo, kind] of [edits[0], edits[4]]) {
+  cases.push({ name: `A23 編集後Enter ${name}`, expected: ['入力待ち', '待機中'],
+    events: [...editEvents(name, data, echo, kind), { at: 65000, input: '\r' },
+      ...Array.from({ length: 6 }, (_, i) => ({ at: 65500 + i * 500, out: 'Working…\r\n' })),
+      { at: 68500, out: '終わりました。\r\n' }] });
+}
 for (const scenario of cases) for (const confirmed of [false, true]) for (const delivered of [false, true]) {
   test(`報告時機: ${scenario.name} / 起動=${confirmed} / 配達=${delivered}`, async t => {
     const results = [];

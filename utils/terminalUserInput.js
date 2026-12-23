@@ -33,23 +33,97 @@ function containsUserTerminalInput(input) {
   return input.replace(TERMINAL_AUTOMATIC_INPUT_PATTERN, '').length > 0;
 }
 
+// 仕様書の1バイト分類表。ここに無い制御文字は、回答の可能性を残す。
+const EDITING_CONTROL_KEYS = new Set([
+  0x00, // マーク
+  0x01, 0x02, 0x05, 0x06, // 行頭・左右・行末
+  0x07, 0x08, 0x09, // 検索取消・Backspace・補完
+  0x0b, 0x0c, 0x0e, // 行末削除・再描画・次の履歴
+  0x10, 0x11, 0x12, 0x13, // 前の履歴・文字挿入・履歴検索
+  0x14, 0x15, 0x16, 0x17, // 入替・行頭削除・画像/文字挿入・単語削除
+  0x18, 0x19, 0x1d, 0x1f, 0x7f, // 編集接頭辞・復元・文字検索・undo・Backspace
+]);
+const ALT_EDITING_CONTROL_KEYS = new Set([
+  0x07, 0x08, 0x09, 0x0a, 0x0c, 0x0d, // 取消・単語削除・Tab挿入・改行・再描画
+  0x12, 0x19, 0x1b, 0x1d, 0x7f, // 行復元・引数挿入・補完・逆検索・単語削除
+]);
+const ALT_EDITING_TEXT_KEYS = new Set(' bcdflnprtuy0123456789-.&*<=>?~\\_');
+const CTRL_PUNCTUATION_KEYS = new Map([
+  [32, 0], [64, 0], [91, 27], [92, 28], [93, 29], [94, 30], [95, 31], [63, 127],
+  [51, 27], [52, 28], [53, 29], [54, 30], [55, 31], [56, 127],
+]);
+
+/** 復号したキーを、制御文字・Alt編集・通常文字の分類表に当てる。 */
+function isSubmitKey(code, modifiers = 1, { choice = false, event = 1 } = {}) {
+  if (event === 3) return false; // キーを離すだけでは回答しない。
+  const bits = modifiers - 1;
+  const alt = !!(bits & 2);
+  // テンキーのEnter・移動・編集も、通常の同じキーへ合わせる。
+  if (code >= 57417 && code <= 57427) return false;
+  if (code === 57414) code = 13;
+  if (code >= 57399 && code <= 57408) code = 48 + (code - 57399);
+  if (code === 13) return !(bits & 3); // Shift/Alt+Enterは入力欄の改行。
+  if (bits & 0x38) return true; // Super/Hyper/Metaとの未知の組み合わせ。
+  if (bits & 4) {
+    if (code >= 65 && code <= 90) code -= 64;
+    else if (code >= 97 && code <= 122) code -= 96;
+    else if (CTRL_PUNCTUATION_KEYS.has(code)) code = CTRL_PUNCTUATION_KEYS.get(code);
+    else if (code >= 32 && code !== 127) return true;
+  }
+  if (code < 32 || code === 127) {
+    return !(alt ? ALT_EDITING_CONTROL_KEYS : EDITING_CONTROL_KEYS).has(code);
+  }
+  if (alt) return !ALT_EDITING_TEXT_KEYS.has(String.fromCodePoint(code).toLowerCase());
+  if (code >= 57344 && code <= 63743) return true; // 未分類の機能キー。
+  return choice && /^[0-9yn]$/i.test(String.fromCodePoint(code));
+}
+
 /** 確認への回答になりうる入力か判定する。曖昧な制御入力は回答として扱う。 */
 function isSubmitTerminalInput(input, { kind } = {}) {
   if (kind === 'drop') return false;
   if (kind === 'api') return true;
   if (typeof input !== 'string') return input != null;
-  const data = input.replace(TERMINAL_AUTOMATIC_INPUT_PATTERN, '');
+  // 括弧内の改行を送信と取り違えない。括弧の前後のキーだけを調べる。
+  const data = input.replace(/\x1b\[200~[\s\S]*?(?:\x1b\[201~|$)/g, '')
+    .replace(TERMINAL_AUTOMATIC_INPUT_PATTERN, '');
   if (!data) return false;
-  // 貼り付けでは単独の数字も文章の一部。改行を含む場合だけ回答とする。
-  if (kind === 'paste' || data.startsWith('\x1b[200~')) return /[\r\n]/.test(data);
-  if (/[\r\n\x03\x04]/.test(data) || /^(?:\x1b|[0-9yn])$/i.test(data)) return true;
-  // kitty/CSI u と modifyOtherKeys の Enter。Shift のビットを含むものは改行。
-  const enter = data.match(/^\x1b\[13(?::[0-9:]*)?(?:;([0-9]+)(?::[123])?)?u$/)
-    || data.match(/^\x1b\[27;([0-9]+);13~$/);
-  if (enter) return !((Number(enter[1] || 1) - 1) & 1);
-  if (/^\x1b(?:\[[0-9;]*[ABCDHF~]|O[ABCDHF])$/.test(data)) return false;
-  // 通常の文字列は打ちかけ。未知の制御列は終了通知を欠かさない側へ倒す。
-  return /[\x00-\x1f\x7f]/.test(data);
+  if (kind === 'paste') return /[\r\n]/.test(data);
+  if (/^[0-9yn]$/i.test(data)) return true;
+
+  // 連打や、文字・編集・Enterが1回のonDataにまとまった場合もキー単位で読む。
+  for (let at = 0; at < data.length;) {
+    const rest = data.slice(at);
+    if (rest[0] !== '\x1b') {
+      const code = data.codePointAt(at);
+      if ((code < 32 || code === 127) && isSubmitKey(code)) return true;
+      at += code > 0xffff ? 2 : 1;
+      continue;
+    }
+    const csi = rest.match(/^\x1b\[[0-?]*[ -/]*[@-~]/);
+    if (csi) {
+      const key = csi[0];
+      at += key.length;
+      // 移動・編集キー（修飾付きも含む）とShift+Tab。
+      if (/^\x1b\[(?:1(?:;\d+(?::[123])?)?)?[ABCDHF]$/.test(key)
+        || /^\x1b\[[1-8](?:;\d+(?::[123])?)?~$/.test(key)
+        || /^\x1b\[(?:1;\d+)?Z$/.test(key)) continue;
+      const kitty = key.match(/^\x1b\[(\d+)(?::[\d:]*)?(?:;(\d*)(?::([123]))?)?(?:;[\d:]*)?u$/);
+      const modify = key.match(/^\x1b\[27;(\d+);(\d+)~$/);
+      if (!kitty && !modify) return true;
+      const code = Number(kitty ? kitty[1] : modify[2]);
+      const modifiers = Number((kitty ? kitty[2] : modify[1]) || 1);
+      if (!Number.isSafeInteger(code) || code > 0x10ffff) return true;
+      if (isSubmitKey(code, modifiers, { choice: key.length === data.length, event: Number(kitty?.[3] || 1) })) return true;
+      continue;
+    }
+    const ss3 = rest.match(/^\x1bO[ABCDHF]/);
+    if (ss3) { at += ss3[0].length; continue; }
+    if (rest.length === 1) return true; // 単独Esc。
+    const code = rest.codePointAt(1);
+    if (isSubmitKey(code, 3)) return true; // ESC前置はAlt。未知の組み合わせもここで扱う。
+    at += 1 + (code > 0xffff ? 2 : 1);
+  }
+  return false;
 }
 
 // 端末の問い合わせ（DSR・DA・DECRQM・kitty キーボード・OSC 色）への応答だけ。

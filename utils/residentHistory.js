@@ -258,6 +258,8 @@ async function isolatedRepository(cwd, authorize, signal) {
       if (alternates.has(real) && alternates.get(real) !== content) throw failure('git-read-failed');
       alternates.set(real, content);
       for (const line of Buffer.from(content, 'base64').toString('utf8').split('\n').filter(Boolean)) {
+        // Git が無視するのは行頭の # だけ。空白を除くと有効な参照先を見落とす。
+        if (line.startsWith('#')) continue;
         if (line.startsWith('"') || BAD.test(line)) throw failure('git-read-failed');
         await inspectStore(path.resolve(path.dirname(path.dirname(real)), line));
       }
@@ -268,7 +270,7 @@ async function isolatedRepository(cwd, authorize, signal) {
   const temp = await fsp.mkdtemp(path.join(os.tmpdir(), 'vk-history-'));
   try {
     await fsp.chmod(temp, 0o700);
-    await fsp.writeFile(path.join(temp, 'config'), '[core]\n bare = true\n repositoryformatversion = 0\n');
+    await fsp.writeFile(path.join(temp, 'config'), '[core]\n bare = true\n repositoryformatversion = 0\n quotepath = false\n');
     await fsp.symlink(objects, path.join(temp, 'objects'));
     let refBytes = 0;
     async function copyRef(from, to) {

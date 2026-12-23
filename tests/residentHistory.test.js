@@ -439,3 +439,25 @@ test('ツールの説明と invalid は修正すべき引数を示す', async t 
   assert.match((await history.read('github', { repo: 'owner/repo', action: 'issue' }, source)).message, /number が必須/);
   assert.match((await history.read('history', { cwd: 'relative' }, source)).message, /cwd は絶対パス/);
 });
+
+test('日本語ファイル名は差分と blame に読みやすく出て path に再利用でき、安全化も通る', async t => {
+  const { repo, history, run } = fixture(t);
+  const filename = '日本語.txt';
+  const unsafe = '制御\x1b不可視\u200b方向\u202e終わり';
+  fs.writeFileSync(path.join(repo, filename), unsafe + '\n');
+  run('add', '.'); run('commit', '-qm', unsafe);
+  // 差分ヘッダーから取り出した名前を、履歴と blame の path として使う。
+  const diff = await history.read('diff', { cwd: repo }, source);
+  assert.equal(diff.ok, true, JSON.stringify(diff));
+  assert.match(diff.text, /^diff --git a\/日本語\.txt b\/日本語\.txt$/m);
+  const diffPath = /^\+\+\+ b\/(.+)$/m.exec(diff.text)?.[1];
+  assert.equal(diffPath, filename);
+  const log = await history.read('history', { cwd: repo, path: diffPath }, source);
+  const blame = await history.read('blame', { cwd: repo, path: diffPath }, source);
+  assert.equal(log.ok, true); assert.equal(blame.ok, true);
+  assert.match(blame.text, /^filename 日本語\.txt$/m);
+  for (const result of [diff, log, blame]) {
+    assert.match(result.text, /制御不可視方向終わり/);
+    assert.doesNotMatch(result.text, /[\x1b\u200b\u202e]/);
+  }
+});

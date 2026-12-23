@@ -119,3 +119,100 @@ for (const [name, kind, inside, expected, native] of cases) {
     }
   });
 }
+
+// alternates の受理表: 名前 / 入力の形 / 判定 / 結果 / native log が読む履歴。
+// 空行と行頭 # だけを飛ばす。空白はパスの一部。二重引用符・CR・タブは安全側で拒否する。
+const alternateCases = [
+  ['絶対パス', 'absolute', '受理', 'ok', 'borrowed'],
+  ['相対パス', 'relative', '受理', 'ok', 'borrowed'],
+  ['空行と有効なパス', 'blank', '空行を飛ばす', 'ok', 'borrowed'],
+  ['空ファイル', 'empty', '飛ばす', 'ok', 'own'],
+  ['空行だけ', 'blank-only', '飛ばす', 'ok', 'own'],
+  ['末尾改行なし', 'no-newline', '受理', 'ok', 'borrowed'],
+  ['行頭 # だけ', 'comment-only', '飛ばす', 'ok', 'own'],
+  ['末尾改行のない行頭 #', 'comment-no-newline', '飛ばす', 'ok', 'own'],
+  ['コメントと有効なパス', 'comment', 'コメントを飛ばす', 'ok', 'borrowed'],
+  ['CRLF のコメントと LF のパス', 'comment-crlf', 'コメントを飛ばす', 'ok', 'borrowed'],
+  ['空白の後の # は存在するパス', 'space-hash', '受理', 'ok', 'borrowed'],
+  ['空白の後の # は存在しないパス', 'missing-space-hash', '拒否', 'git-read-failed', 'error'],
+  ['タブの後の # は存在するパス', 'tab-hash', '拒否', 'history-directory-not-registered', 'borrowed'],
+  ['パス途中の #', 'middle-hash', '受理', 'ok', 'borrowed'],
+  ['二重引用符で始まるパス', 'quoted', '拒否', 'git-read-failed', 'borrowed'],
+  ['閉じない二重引用符', 'unclosed-quote', '拒否', 'git-read-failed', 'error'],
+  ['一重引用符で始まるパス', 'single-quote', '受理', 'ok', 'borrowed'],
+  ['CRLF のパス', 'crlf', '拒否', 'git-read-failed', 'error'],
+  ['先頭の空白', 'leading-space', '受理', 'ok', 'borrowed'],
+  ['末尾の空白', 'trailing-space', '受理', 'ok', 'borrowed'],
+  ['前後の空白', 'surrounding-space', '受理', 'ok', 'borrowed'],
+  ['空白だけの存在するパス', 'space-only', '受理', 'ok', 'borrowed'],
+  ['存在しない参照先', 'missing', '拒否', 'git-read-failed', 'error'],
+  ['登録外の参照先', 'outside', '拒否', 'history-directory-not-registered', 'borrowed'],
+  ['コメントと登録外の参照先', 'comment-outside', '拒否', 'history-directory-not-registered', 'borrowed'],
+  ['連鎖先のコメントと有効なパス', 'chain-comment', 'コメントを飛ばす', 'ok', 'borrowed'],
+  ['連鎖先のコメントと登録外の参照先', 'chain-outside', '拒否', 'history-directory-not-registered', 'borrowed'],
+];
+
+for (const [name, kind, decision, expected, native] of alternateCases) {
+  test(`alternates 受理表: ${name} (${decision})`, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-history-alternates-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const registered = path.join(root, 'registered');
+    const repo = path.join(registered, 'repo');
+    const donor = path.join(registered, 'donor');
+    const env = { PATH: '/usr/bin:/bin', HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+    const git = (cwd, ...args) => spawnSync('/usr/bin/git', ['-C', cwd, ...args], { encoding: 'utf8', env });
+    const run = (cwd, ...args) => {
+      const result = git(cwd, ...args);
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    const init = (cwd, subject) => {
+      fs.mkdirSync(cwd, { recursive: true });
+      run(cwd, 'init', '-q', '-b', 'main');
+      fs.writeFileSync(path.join(cwd, 'file.txt'), subject + '\n');
+      run(cwd, 'add', '.');
+      run(cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', subject);
+      return run(cwd, 'rev-parse', 'HEAD');
+    };
+    const own = init(repo, 'own-history');
+    const borrowed = init(donor, 'borrowed-history');
+    const objects = path.join(repo, '.git', 'objects');
+    const names = { 'space-hash': ' #store', 'missing-space-hash': ' #missing', 'tab-hash': '\t#store', 'middle-hash': 'store#name', 'single-quote': "'store", 'leading-space': ' store', 'trailing-space': 'store ', 'surrounding-space': ' store ', 'space-only': ' ' };
+    const outside = ['outside', 'comment-outside', 'chain-outside'].includes(kind);
+    const store = outside ? path.join(root, 'outside') : path.join(objects, names[kind] || 'store');
+    if (!['missing', 'missing-space-hash'].includes(kind)) fs.cpSync(path.join(donor, '.git', 'objects'), store, { recursive: true });
+    const relative = path.relative(objects, store);
+    let content = store + '\n';
+    if (kind === 'relative' || Object.hasOwn(names, kind)) content = relative + '\n';
+    if (kind === 'blank') content = '\n' + content + '\n';
+    if (kind === 'empty') content = '';
+    if (kind === 'blank-only') content = '\n\n';
+    if (kind === 'no-newline') content = store;
+    if (kind === 'comment-only') content = '# ignored\n';
+    if (kind === 'comment-no-newline') content = '# ignored';
+    if (kind === 'comment' || kind === 'comment-outside') content = '# ignored\n' + content;
+    if (kind === 'comment-crlf') content = '# ignored\r\n' + content;
+    if (kind === 'quoted') content = JSON.stringify(store) + '\n';
+    if (kind === 'unclosed-quote') content = '"' + store + '\n';
+    if (kind === 'crlf') content = store + '\r\n';
+    if (kind.startsWith('chain-')) {
+      const chain = path.join(objects, 'chain'); fs.mkdirSync(path.join(chain, 'info'), { recursive: true });
+      fs.writeFileSync(path.join(chain, 'info', 'alternates'), '# ignored in chain\n' + store + '\n');
+      content = chain + '\n';
+    }
+    fs.writeFileSync(path.join(objects, 'info', 'alternates'), content);
+    // 借用ケースはローカルに無いコミットを指す。Git が行を読まなければ log は必ず失敗する。
+    const head = native === 'own' ? own : borrowed;
+    fs.writeFileSync(path.join(repo, '.git', 'refs', 'heads', 'main'), head + '\n');
+    const log = git(repo, 'log', '--format=%H');
+    if (native === 'error') assert.notEqual(log.status, 0, log.stdout);
+    else { assert.equal(log.status, 0, log.stderr); assert.equal(log.stdout.trim(), head); }
+
+    const history = createResidentHistory({ registration: () => ({ searchPaths: [registered] }), executable: () => '/usr/bin/git' });
+    t.after(() => history.close());
+    const result = await history.read('history', { cwd: repo }, { owner: 'alternates', isCurrent: () => true });
+    assert.equal(result.ok, expected === 'ok', JSON.stringify(result));
+    if (expected === 'ok') assert.match(result.text, new RegExp(`^commit ${head}$`, 'm'));
+    else { assert.equal(result.reason, expected); assert.equal(result.text, undefined); }
+  });
+}

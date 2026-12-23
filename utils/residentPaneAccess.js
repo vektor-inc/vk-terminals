@@ -267,7 +267,7 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
           const result = history ? await history.read(name, input, { owner: credential, isCurrent: source.isCurrent, signal: controller.signal }) : { ok: false, reason: 'history-unavailable' };
           res.removeListener('close', disconnect);
           if (res.destroyed) return;
-          if (!source.isCurrent()) { finish(403, { ok: false, reason: 'source-expired' }); return; }
+          if (!source.isCurrent()) { finish(403, { ok: false, reason: 'source-expired', message: REASONS['source-expired'], accepted: true }); return; }
           finish(200, result); return;
         }
         if (name === 'open') { finish(200, openWorkPane ? await openWorkPane(source, input) : { ok: false, reason: 'work-pane-unavailable' }); return; }

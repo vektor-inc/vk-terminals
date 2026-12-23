@@ -2018,8 +2018,16 @@ test('履歴の本体受付は未知の鍵を拒否し、MCP の結果を返す�
   const one = fixture.issue('one', TOKEN);
   const invalid = await request(one.socket, one.credential, '/history', { cwd: '/tmp', command: 'write' });
   assert.equal(invalid.status, 400); assert.equal(called, 0);
-  const call = () => mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'git_history', arguments: { cwd: '/tmp' } } }, one.file);
+  let posts = 0;
+  const call = () => mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'git_history', arguments: { cwd: '/tmp' } } }, one.file, {
+    request: (...args) => { posts += 1; return mcp.post(...args); },
+  });
   assert.match(JSON.stringify(await call()), /history-data/);
-  expire = true;
-  const result = await call(); assert.doesNotMatch(JSON.stringify(result), /history-data/); assert.match(JSON.stringify(result), /source-expired/);
+  expire = true; posts = 0;
+  const result = await call();
+  // 読み取り後の失効を、そのまま MCP へ返す。認証の再試行で案内を失わない。
+  assert.equal(posts, 1);
+  assert.equal(result.result.isError, true);
+  assert.deepEqual(JSON.parse(result.result.content[0].text), { ok: false, reason: 'source-expired', message: REASONS['source-expired'], accepted: true });
+  assert.doesNotMatch(JSON.stringify(result), /history-data/);
 });

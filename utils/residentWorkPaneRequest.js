@@ -73,4 +73,10 @@ function workPaneRequestFingerprint(request) {
   return createHash('sha256').update(JSON.stringify(checked)).digest('hex');
 }
 
-module.exports = { validateWorkPaneRequest, readWorkspaceSearchPaths, resolveWorkPaneDirectory, workPaneRequestFingerprint };
+/** 作成の直前にも実体と device/inode を照合する。 */
+function revalidateWorkPaneDirectory(directory) {
+  const current = realDirectory(directory.path);
+  return !!current && current.path === directory.path && current.dev === directory.dev && current.ino === directory.ino;
+}
+
+module.exports = { revalidateWorkPaneDirectory, validateWorkPaneRequest, readWorkspaceSearchPaths, resolveWorkPaneDirectory, workPaneRequestFingerprint };

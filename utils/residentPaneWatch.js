@@ -21,14 +21,39 @@ function appendHalt(tracking, halt, previous) {
 /** 配達済み・結果不明の知らせから、次の観測と保留した停止を引き継ぐ。 */
 function resumeWatch(item) {
   if (!item.rearm) return [];
-  const next = { pane: item.pane, previous: item.rearm.previous, stop: item.rearm.stop,
+  const { halted, queued, ...tracking } = item.rearm;
+  const next = { pane: item.pane, ...tracking,
     ...(item.startupAt !== undefined ? { startupAt: item.startupAt } : {}),
     ...(item.continuous ? { continuous: true, ...(item.workKey ? { workKey: item.workKey } : {}) } : {}) };
   if (item.rearm.halted) Object.assign(next, { notice: item.rearm.halted.notice, noticeState: item.rearm.halted.state, phase: 'pending',
-    ...(item.continuous && (item.rearm.halted.state !== 'closed' || item.rearm.halted.failure) ? { rearm: { previous: item.rearm.previous, stop: item.rearm.stop,
+    ...(item.continuous && (item.rearm.halted.state !== 'closed' || item.rearm.halted.failure) ? { rearm: { ...tracking,
       ...(item.rearm.queued?.length ? { halted: item.rearm.queued[0], queued: item.rearm.queued.slice(1) } : {}) } } : {}) });
   return [next];
 }
+
+/** 入力待ちの記録を、再開の証拠・確認の存続・入力ガードの順に進める。 */
+function advanceWaiting(tracking, current, at) {
+  const afterRecord = Number.isFinite(tracking.recordedAt) && current.lastWorkOutputAt > tracking.recordedAt;
+  if (current.state === 'waiting' && (tracking.resumed
+    || (afterRecord && (tracking.previous === 'idle'
+      || (tracking.previous === 'waiting' && current.lastInputTime > tracking.recordedAt
+        && current.lastWorkOutputAt > current.lastInputTime))))) {
+    return { tracking: { ...tracking, previous: 'running', resumed: false }, hold: false };
+  }
+  if (tracking.previous !== 'waiting') return { tracking, hold: false };
+  if (matchesWaiting(current.screen || '')) {
+    if (current.state === 'running' && !tracking.resumed) return { tracking: { ...tracking, resumed: true }, hold: true };
+    return { tracking, hold: true };
+  }
+  const transientIdle = current.state === 'idle'
+    && [current.lastOutputTime, current.lastInputTime].some(time => Number.isFinite(time)
+      && at - time <= RESIZE_REDRAW_WINDOW_MS);
+  return { tracking, hold: transientIdle };
+}
+
+// 旧版の記録では両項目が無い。新しい項目は本体・配達待ちの追跡の両方で検査する。
+const validTracking = item => (item.resumed === undefined || typeof item.resumed === 'boolean')
+  && (item.recordedAt === undefined || (Number.isFinite(item.recordedAt) && item.recordedAt >= 0));
 
 function createWatchFiles(dataDirectory, { warn = console.warn } = {}) {
   const directory = path.join(dataDirectory, 'resident-agents', 'pane-watches');
@@ -43,8 +68,8 @@ function createWatchFiles(dataDirectory, { warn = console.warn } = {}) {
         const value = readPrivateJson(file(id), 4 * 1024 * 1024);
         if (!value || value.version !== 1 || !Array.isArray(value.entries) || value.entries.length > 100) throw new Error('invalid pane watches');
         const entries = value.entries.filter(item => item && /^[1-9][0-9]{0,8}$/.test(item.pane) && ['idle', 'running', 'waiting', 'unknown'].includes(item.previous)
-          && Number.isSafeInteger(item.stop) && item.stop >= 0 && (!item.notice || (typeof item.notice === 'string' && item.notice.length <= 20000))
-          && (!item.rearm || (['idle', 'running', 'waiting', 'unknown'].includes(item.rearm.previous) && Number.isSafeInteger(item.rearm.stop) && item.rearm.stop >= 0
+          && validTracking(item) && Number.isSafeInteger(item.stop) && item.stop >= 0 && (!item.notice || (typeof item.notice === 'string' && item.notice.length <= 20000))
+          && (!item.rearm || (validTracking(item.rearm) && ['idle', 'running', 'waiting', 'unknown'].includes(item.rearm.previous) && Number.isSafeInteger(item.rearm.stop) && item.rearm.stop >= 0
             && (!item.rearm.halted || validHalt(item.rearm.halted))
             && (!item.rearm.queued || (Array.isArray(item.rearm.queued) && item.rearm.queued.every(validHalt))))));
         if (entries.length !== value.entries.length) throw new Error('invalid pane watch entry');
@@ -89,7 +114,7 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     const current = readPane(states, pane, 20, { isOpen, isResident });
     const redrawOnlyRunning = current.state === 'running' && source?.resizeRedrawOnly === true && !source.backgroundWorkRunning;
     const undetermined = redrawOnlyRunning || (source?.restoreReplayPending === true && !source.backgroundWorkRunning);
-    return { ...current, undetermined, redrawOnlyRunning, lastOutputTime: source?.lastOutputTime, lastInputTime: source?.lastInputTime, engine: source?.engine };
+    return { ...current, undetermined, redrawOnlyRunning, lastOutputTime: source?.lastOutputTime, lastInputTime: source?.lastInputTime, lastWorkOutputAt: source?.lastWorkOutputAt, engine: source?.engine };
   };
   function entries(id) {
     if (!owners.has(id)) {
@@ -170,21 +195,25 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
         if (isStopped(id)) { stop(id); continue; }
         let changed = false;
         const next = held.filter(item => item.stop === stopMark(id)).map(item => {
-          const tracking = item.notice ? item.rearm : item;
+          let tracking = item.notice ? item.rearm : item;
           if (!tracking || (tracking.halted && (!item.continuous || [tracking.halted, ...(tracking.queued || [])].some(halt => halt.state === 'closed' && !halt.failure)))) return item;
           const current = read(item.pane);
           if (current.ok && isResident(item.pane)) { changed = true; return null; }
           const gone = !isOpen(item.pane) || (item.workKey && !matchesWork(item.pane, item.workKey));
           // 描き直しだけでは作業停止を確定できないため、前の記録を保つ。
           if (!gone && (!current.ok || current.undetermined)) return item;
-          // 入力や確認の描き直しだけで、同じ入力待ちを終了扱いにしない。
-          if (!gone && item.continuous && tracking.previous === 'waiting') {
-            const confirmationVisible = matchesWaiting(current.screen || '');
-            // 確認が消えた直後も、入力ガード中の一瞬の静止は次の報告まで保留する。
-            const transientIdle = current.state === 'idle'
-              && [current.lastOutputTime, current.lastInputTime].some(at => Number.isFinite(at)
-                && Date.now() - at <= RESIZE_REDRAW_WINDOW_MS);
-            if (confirmationVisible || transientIdle) return item;
+          // 判定だけを分け、配達中の同一性と保存失敗時の巻き戻しはここで扱う。
+          if (!gone && item.continuous) {
+            const advanced = advanceWaiting(tracking, current, now());
+            if (advanced.tracking !== tracking) {
+              changed = true;
+              if (item.notice) {
+                rearms.push([item, item.rearm]);
+                item.rearm = advanced.tracking;
+              } else item = { ...item, ...advanced.tracking };
+              tracking = item.notice ? item.rearm : item;
+            }
+            if (advanced.hold) return item;
           }
           // 起動中の静止を完了にしない。確認を逃した短い作業も期限後には知らせる。
           if (!gone && item.startupAt !== undefined) {
@@ -202,19 +231,19 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
           // 入力直後の一瞬の idle は、次の報告まで処理中の記録を保つ。
           if (!gone && tracking.previous === 'running' && current.state === 'idle'
             && Number.isFinite(current.lastOutputTime)
-            && Date.now() - current.lastOutputTime <= RESIZE_REDRAW_WINDOW_MS) return item;
+            && now() - current.lastOutputTime <= RESIZE_REDRAW_WINDOW_MS) return item;
           const halted = (tracking.previous === 'running' || (item.continuous && tracking.previous === 'waiting' && current.state === 'idle'))
             && ['idle', 'waiting'].includes(current.state);
           if (gone || halted) {
             changed = true;
             const noticeState = gone ? 'closed' : current.state;
             const notice = composeNotice(gone ? { pane: item.pane, state: 'closed' } : current);
-            if (!item.notice) return { ...item, notice, noticeState, phase: 'pending', ...(item.continuous && !gone ? { rearm: { previous: current.state, stop: tracking.stop } } : {}) };
+            if (!item.notice) return { ...item, notice, noticeState, phase: 'pending', ...(item.continuous && !gone ? { rearm: { previous: current.state, stop: tracking.stop, recordedAt: now(), resumed: false } } : {}) };
             // 配達中の同一性を保ち、次の停止を画面ごと控える。
             rearms.push([item, item.rearm]);
             const halt = { state: noticeState, notice };
             item.rearm = item.continuous
-              ? appendHalt(tracking, halt, gone ? tracking.previous : current.state)
+              ? appendHalt({ ...tracking, recordedAt: now(), resumed: false }, halt, gone ? tracking.previous : current.state)
               : { ...tracking, halted: halt };
             return item;
           }
@@ -228,7 +257,7 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
         if (changed || next.length !== held.length) commit(id, next);
       } catch (error) {
         // 保存できなかった観測を、配達中の記録にも残さない。
-        for (const [item, rearm] of rearms) item.rearm = rearm;
+        for (const [item, rearm] of rearms.reverse()) item.rearm = rearm;
         for (const [item, startupAt, tracking, previous] of startupChanges) { item.startupAt = startupAt; tracking.previous = previous; }
         warn('Resident pane watch:', error.message);
       }

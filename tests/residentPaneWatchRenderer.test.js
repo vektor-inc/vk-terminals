@@ -222,3 +222,57 @@ test('空の履歴でも復元待ちを終え、判定不能のまま残さな�
   replay('6', {}, {});
   assert.deepEqual(messages, [['terminal:replay-start', '6']]);
 });
+
+// 実際の2秒報告と main の受け渡しを通し、短い出力の時刻で次の停止を拾う。
+test('状態報告の lastWorkOutputAt が main を経て見守りまで届く', async t => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const report = source.slice(source.indexOf('// ─── State reporting')).match(/setInterval\([^]*?\n}, 2000\);/)[0];
+  let tick, payload;
+  const pane = { termId: '6', status: 'waiting', lastInputTime: 0, lastWorkOutputAt: 0 };
+  vm.runInNewContext(report, { setInterval: fn => { tick = fn; }, terminals: { p: pane }, agentRoomEnabled: false,
+    buildReportedScreen: () => ({ lastLines: 'Do you want to proceed?' }), isPaneDisplayWaiting: () => true,
+    readBackgroundAgents: () => null, getDisplayTitle: () => '作業', tree: null, VKIpc: { send: (name, states) => {
+      assert.equal(name, 'terminal:report-states'); payload = states;
+    } } });
+  let clock = 10000;
+  const got = [];
+  let incoming;
+  const watch = createResidentPaneWatch({ files: { load: () => [], save() {} }, getStates: () => Object.values(incoming || {}),
+    now: () => clock, isOpen: () => true, isResident: () => false, isStopped: () => false, stopMark: () => 0,
+    canDeliver: async () => ({ ok: true }), deliver: async () => { got.push(1); return { status: 'delivered' }; } });
+  const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const receive = main.match(/  residentPaneWatchStates = states;[^]*?\n  cachedStates = states;/)[0];
+  const forward = () => {
+    tick();
+    const context = { states: payload };
+    vm.runInNewContext(receive, context);
+    incoming = context.residentPaneWatchStates;
+    watch.observe();
+  };
+  watch.registerWork('one', '6'); forward(); await watch.pump();
+  clock = 14000; pane.lastInputTime = 12000; pane.lastWorkOutputAt = 12300;
+  forward(); await watch.pump(); forward(); await watch.pump();
+  assert.equal(incoming.p.lastWorkOutputAt, 12300);
+  assert.equal(got.length, 2);
+});
+
+for (const redraw of ['fit', 'restore']) test(`作業ペインの${redraw}再生で次の停止を作らない`, async t => {
+  const f = fixture(t);
+  f.watch.registerWork('one', '6');
+  f.pane.status = 'waiting'; f.pane.lastLines = 'Do you want to proceed?';
+  f.watch.observe(); await f.watch.pump();
+  if (redraw === 'fit') f.fit(); else { f.restore(); f.replay(); }
+  const worked = f.pane.lastWorkOutputAt;
+  f.output(); f.pane.lastLines = 'Do you want to proceed?';
+  await f.report(); f.advance(4000); await f.report();
+  assert.equal(f.pane.lastWorkOutputAt, worked);
+  assert.equal(f.deliveries.length, 1);
+});
+
+for (const data of ['\x1b[I', 'a']) test(`終了後の入力だけで作業ペインの次の停止を作らない ${JSON.stringify(data)}`, async t => {
+  const f = fixture(t); f.watch.registerWork('one', '6');
+  f.output(); f.advance(4000); await f.report();
+  assert.equal(f.deliveries.length, 1);
+  f.input(data); f.advance(4000); await f.report();
+  assert.equal(f.deliveries.length, 1);
+});

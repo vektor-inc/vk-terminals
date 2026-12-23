@@ -1,0 +1,112 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createResidentPaneWatch } = require('../utils/residentPaneWatch');
+const { deriveStatus } = require('../renderer/statusState');
+const W = require('../renderer/waitingState');
+const { createDisplayScreen: mk } = require('../renderer/terminalDisplay');
+
+// app.js の画面バッファ・待ち判定・入力前画面の保持を実関数で接続する。
+// 時計だけを進め、出力・入力・待ち評価・2秒報告の順で出来事を再現する。
+async function run(events, phase, { confirmed, delivered }, mock) {
+  const end = 100000;
+  let clock = 1000000; const t0 = clock; mock.method(Date, 'now', () => clock);
+  const t = { last: mk(), wait: mk(), recent: mk(), lastLines: '', waitingLines: '', recentLines: '', kept: '', tail: '',
+    waiting: false, onset: null, out: clock, inp: 0, pend: 0, due: null };
+  const st = { termId: '6', engine: 'claude', status: 'running', lastLines: '' };
+  const got = [];
+  const w = createResidentPaneWatch({ files: { load: () => [], save() {} }, getStates: () => [st], isOpen: () => true, isResident: () => false,
+    isStopped: () => false, stopMark: () => 0, canDeliver: async () => ({ ok: delivered || clock - t0 > end - 6000 }), now: () => clock,
+    deliver: async (_i, x) => { got.push({ s: x.match(/状態: (\S+)/)[1], at: (clock - t0) / 1000 }); return { status: 'delivered' }; } });
+  w.registerWork('a', '6', null, true); w.acceptWork('a', '6');
+  // app.js の recomputeStatus と同じく、出来事が起きたときだけ計算し直す。
+  let idleAt = null;
+  const recompute = () => {
+    st.status = deriveStatus({ localWaiting: t.waiting, now: clock, lastOutputTime: t.out, lastInputTime: t.inp, runningIdleTimeoutMs: 1500, runningInputGuardMs: 200 });
+    idleAt = st.status === 'running' ? t.out + 1501 : null;
+  };
+  const add = (scr, d, n) => { scr.write(d); scr.trim(n, 24000); return scr.text(); };
+  const sched = () => { if (!t.pend) t.pend = clock; t.due = clock + W.waitingCheckDelayMs({ now: clock, lastOutputTime: t.out, pendingSince: t.pend }); };
+  const output = d => {
+    t.lastLines = add(t.last, d, 200); t.waitingLines = add(t.wait, d, 80);
+    if (t.kept) { const seen = t.tail + d; t.kept = W.nextLinesBeforeInput({ linesBeforeInput: t.kept, lastLines: t.lastLines, output: seen }); t.tail = t.kept ? seen.slice(-16) : ''; }
+    t.recentLines = add(t.recent, d, 80); t.out = clock; sched();
+    if (clock - t.inp > 200 || clock - (t.work || 0) <= 1500) t.work = clock;
+    if (clock - t.inp > 200) recompute();
+  };
+  const input = () => {
+    t.inp = clock; t.due = null; t.pend = 0;
+    if (t.waiting) {
+      t.waiting = false; t.kept = W.selectReportedScreen({ lastLines: t.lastLines, linesBeforeInput: t.kept }).lastLines; t.tail = '';
+      t.last.reset(); t.wait.reset(); t.recent.reset(); t.lastLines = t.waitingLines = t.recentLines = ''; t.onset = null;
+    }
+    recompute();
+  };
+  const check = () => {
+    t.due = null; t.pend = 0;
+    const q = W.isOutputQuiescent({ now: clock, lastOutputTime: t.out });
+    const buf = W.selectWaitingBuffer({ quiescent: q, fullBuffer: t.waitingLines, recentBuffer: t.recentLines });
+    const before = t.waiting; const m = W.findWaitingMatch(buf); t.recentLines = ''; t.recent.reset();
+    const vis = q && !m && t.waiting && t.onset ? W.containsIgnoringWhitespace(buf, t.onset) : undefined;
+    t.waiting = W.nextWaitingState({ prev: t.waiting, matches: m !== null, quiescent: q, onsetStillVisible: vis });
+    if (m && q) t.onset = m; if (!t.waiting) t.onset = null;
+    if (before !== t.waiting) recompute();
+    if (!q) sched();
+  };
+  const q = [...Array.from({ length: 10 }, (_, i) => ({ at: i * 500, out: '調べます\r\n' })), ...events.map(e => ({ ...e }))];
+  if (confirmed) q.unshift({ at: 0, out: 'Claude Code\r\n? for shortcuts\r\n' });
+  for (; clock - t0 <= end; clock += 20) {
+    while (q.length && q[0].at <= clock - t0) { const e = q.shift(); if (e.input) input(); if (e.out) output(e.out); }
+    if (t.due !== null && clock >= t.due) check();
+    if (idleAt !== null && clock >= idleAt) recompute();
+    if ((clock - t0) % 2000 === phase) {
+      st.waiting = t.waiting; st.lastOutputTime = t.out; st.lastInputTime = t.inp; st.lastWorkOutputAt = t.work;
+      st.lastLines = W.selectReportedScreen({ lastLines: t.lastLines, linesBeforeInput: t.kept }).lastLines;
+      w.observe(); for (let i = 0; i < 4; i++) await w.pump();
+    }
+  }
+  mock.restoreAll();
+  return got;
+}
+
+const dlg = name => `\r\nBash command\r\n ${name}\r\nDo you want to proceed?\r\n❯ 1. Yes\r\n 2. No\r\nEsc to cancel\r\n`;
+const initial = [{ at: 5000, out: dlg('first') }, { at: 20000, input: true }];
+const cases = [];
+for (const delay of [300, 500, 1000, 1500, 2000, 3000]) cases.push({
+  name: `A19 次の確認 ${delay}ms`, expected: ['入力待ち', '入力待ち'],
+  events: [...initial, { at: 20050, out: '⏺ Working…\r\n' },
+    ...Array.from({ length: Math.floor((delay - 100) / 500) }, (_, i) => ({ at: 20500 + i * 500, out: 'Working…\r\n' })), { at: 20000 + delay, out: dlg('second') }],
+});
+for (const answer of ['マージしてください', '承認待ちを外して', 'はい']) {
+  const events = [{ at: 5000, out: 'マージしてもよろしいですか？\r\n' }, { at: 20000, input: true },
+    { at: 20050, out: `❯ ${answer}\r\n✻ Working…\r\n` }];
+  for (let i = 1; i <= 20; i++) events.push({ at: 20050 + i * 500, out: `\x1b[1A\x1b[2K✻ Working… ${i}\r\n` });
+  events.push({ at: 31000, out: '\x1b[1A\x1b[2K⏺ 終わりました。\r\n' });
+  cases.push({ name: `A20 返事 ${answer}`, expected: answer === 'はい' ? ['入力待ち', '待機中'] : ['入力待ち', '入力待ち', '入力待ち'], events });
+}
+cases.push({ name: 'A21 一瞬の出力から確認', expected: ['入力待ち', '入力待ち'],
+  events: [...initial, { at: 20300, out: dlg('instant') }] });
+cases.push({ name: '終了後に新しい作業と確認', expected: ['入力待ち', '待機中', '入力待ち'],
+  events: [...initial, { at: 20300, out: '作業完了\r\n' }, { at: 60000, input: true }, { at: 60300, out: dlg('new work') }] });
+for (const [name, outputs, expected] of [
+  ['クリックだけ', [], ['入力待ち']],
+  ['カーソル点滅', [{ at: 20600, out: '\x1b[?25l' }, { at: 21200, out: '\x1b[?25h' }], ['入力待ち']],
+  ['選択肢だけ描き直し', [{ at: 20600, out: '❯ 1. Yes\r\n' }], null],
+]) cases.push({ name: `A18 ${name}`, events: [...initial, ...outputs], expected });
+for (const scenario of cases) for (const confirmed of [false, true]) for (const delivered of [false, true]) {
+  test(`報告時機: ${scenario.name} / 起動=${confirmed} / 配達=${delivered}`, async t => {
+    const results = [];
+    for (let phase = 0; phase < 2000; phase += 100) {
+      const notices = await run(scenario.events, phase, { confirmed, delivered }, t.mock);
+      const got = notices.map(item => item.s);
+      // 部分描画は正しい入力待ちの再通知を許すが、待機中は許さない。
+      const sequenceOk = scenario.expected ? JSON.stringify(got) === JSON.stringify(scenario.expected)
+        : got.length >= 1 && got.length <= 2 && got.every(state => state === '入力待ち');
+      const ok = sequenceOk && (!scenario.name.startsWith('A20') || notices.at(-1)?.at >= 31);
+      results.push({ phase, got, ok });
+    }
+    const passed = results.filter(item => item.ok).length;
+    t.diagnostic(`${passed}/20`);
+    assert.equal(passed, 20, JSON.stringify(results));
+  });
+}

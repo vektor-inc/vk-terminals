@@ -865,3 +865,56 @@ for (const manual of [false, true]) test(`確認文だけで新しい停止を�
   assert.match(f.control.deliveries[0].text, /状態: 待機中/);
   assert.deepEqual(f.watch.panes('one'), manual ? [] : ['6']);
 });
+
+for (const phase of ['pending', 'delivered', 'sending']) test(`再開の印と停止時刻を配達・再読み込みで保つ (${phase})`, async t => {
+  const f = fixture(t); let clock = 10000;
+  const watch = createResidentPaneWatch({ ...f.deps, now: () => clock });
+  watch.registerWork('one', '6');
+  Object.assign(f.states[0], { status: 'waiting', lastLines: 'Do you want to proceed?' });
+  watch.observe();
+  f.control.ready = phase === 'delivered'; await watch.pump();
+  clock = 12000; f.states[0].status = 'running'; watch.observe();
+  let saved = f.files.load('one')[0];
+  assert.equal((saved.rearm || saved).resumed, true);
+  assert.equal((saved.rearm || saved).recordedAt, 10000);
+  if (phase === 'sending') f.files.save('one', [{ ...saved, phase: 'sending' }]);
+  const restored = createResidentPaneWatch({ ...f.deps, now: () => clock }); restored.panes('one');
+  clock = 14000; f.states[0].status = 'waiting'; restored.observe();
+  saved = f.files.load('one')[0];
+  assert.equal((saved.rearm || saved).recordedAt, 14000);
+  assert.equal((saved.rearm || saved).resumed, false);
+  f.control.ready = true;
+  for (let i = 0; i < 4; i++) await restored.pump();
+  assert.equal(f.control.deliveries.length, phase === 'sending' ? 1 : 2);
+});
+
+for (const delivered of [false, true]) test(`再開の保存失敗を巻き戻し、再観測で一度知らせる (配達=${delivered})`, async t => {
+  const f = fixture(t); let clock = 10000, reject = false;
+  const watch = createResidentPaneWatch({ ...f.deps, now: () => clock, warn() {},
+    files: { load: f.files.load, save(id, entries) { if (reject) throw new Error('save failed'); f.files.save(id, entries); } } });
+  watch.registerWork('one', '6');
+  Object.assign(f.states[0], { status: 'waiting', lastLines: 'Do you want to proceed?' }); watch.observe();
+  f.control.ready = delivered; await watch.pump();
+  const before = f.files.load('one');
+  reject = true; clock = 12000; f.states[0].status = 'running'; watch.observe();
+  assert.deepEqual(f.files.load('one'), before);
+  reject = false; watch.observe();
+  clock = 14000; f.states[0].status = 'waiting'; watch.observe();
+  const recorded = f.files.load('one');
+  reject = true; clock = 16000; f.states[0].lastInputTime = 15000; f.states[0].lastWorkOutputAt = 15300; watch.observe();
+  assert.deepEqual(f.files.load('one'), recorded);
+  reject = false; watch.observe(); f.control.ready = true;
+  for (let i = 0; i < 4; i++) await watch.pump();
+  assert.equal(f.control.deliveries.length, 3);
+});
+
+for (const location of ['root', 'rearm']) for (const value of [{ resumed: 'true' }, { recordedAt: '10' }, { recordedAt: -1 }, { recordedAt: null }, { resumed: null }]) {
+  test(`追跡の追加項目の型を検査する ${location} ${JSON.stringify(value)}`, t => {
+    const f = fixture(t);
+    const entry = { pane: '6', previous: 'waiting', stop: 0 };
+    if (location === 'root') Object.assign(entry, value);
+    else entry.rearm = { previous: 'waiting', stop: 0, ...value };
+    f.files.save('one', [entry]);
+    assert.deepEqual(createWatchFiles(f.directory, { warn() {} }).load('one'), []);
+  });
+}

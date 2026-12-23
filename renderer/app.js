@@ -10521,6 +10521,7 @@ setInterval(() => {
       status: t.status || 'idle',
       lastOutputTime: t.lastOutputTime,
       lastInputTime: t.lastInputTime,
+      lastWorkOutputAt: t.lastWorkOutputAt,
       resizeRedrawOnly: t.resizeRedrawOnly === true,
       restoreReplayPending: t.restoreReplayPending === true,
       // 入力待ちへの入力直後でアプリが画面を描き直していない間は、入力前の画面を返し、

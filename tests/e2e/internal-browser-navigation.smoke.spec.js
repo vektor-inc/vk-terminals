@@ -10,7 +10,7 @@ const test = base.extend({
   navigationProcess: [async ({}, use) => {
     const entryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-navigation-process-'));
     const entry = path.join(entryRoot, 'main.cjs');
-    fs.writeFileSync(entry, `const { app } = require('electron'); app.setPath('userData', ${JSON.stringify(path.join(entryRoot, 'profile'))}); app.on('window-all-closed', () => {}); app.whenReady().then(() => { globalThis.navigationReady = true; });`);
+    fs.writeFileSync(entry, `globalThis.navigationRequire = require; const { app } = require('electron'); app.setPath('userData', ${JSON.stringify(path.join(entryRoot, 'profile'))}); app.on('window-all-closed', () => {}); app.whenReady().then(() => { globalThis.navigationReady = true; });`);
     const electronApp = await _electron.launch({ args: [entry], env: { ...process.env, VK_TERMINALS_E2E: '1', VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1' } });
     try {
       await expect.poll(() => electronApp.evaluate(() => !!globalThis.navigationReady)).toBe(true);
@@ -123,7 +123,8 @@ const test = base.extend({
           };
         });
       `);
-      await electronApp.evaluate((_electron, source) => { new Function('require', source)(require); }, `(function () {${fs.readFileSync(entry, 'utf8')}})()`);
+      // evaluate には CommonJS の require が無いため、入口で保持した関数を渡す。
+      await electronApp.evaluate((_electron, source) => { new Function('require', source)(globalThis.navigationRequire); }, `(function () {${fs.readFileSync(entry, 'utf8')}})()`);
       await expect.poll(() => electronApp.evaluate(() => !!globalThis.browserTest)).toBe(true);
       await use({ electronApp, origin, releaseImage: () => { imageReleased = true; releaseImage?.(); } });
     } finally {

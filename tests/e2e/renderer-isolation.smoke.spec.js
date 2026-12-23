@@ -235,6 +235,10 @@ test.describe.serial('renderer の隔離（issue #268）', () => {
     expect(await win.evaluate(() => location.href)).toBe(before);
     // 外部リンクを開く導線は shell.openExternal 側に残っている（塞いだのは遷移だけ）。
     expect(await win.evaluate(() => typeof window.VKShell.openExternal)).toBe('function');
+
+    // 拒否された遷移を Playwright が待ち続けないよう、検証後に文書を再読込する。
+    await win.reload();
+    await expect(win.locator('#sidebar')).toBeAttached();
   });
 
   // ─── CSP（issue #324） ──────────────────────────────────────────────────────

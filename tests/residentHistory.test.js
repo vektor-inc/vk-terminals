@@ -127,21 +127,23 @@ test('偽 gh: 全操作は github.com の固定 GET。CI は必要な項目だ�
     const endpoint = a.at(-1);
     if (endpoint.endsWith('/pulls/1')) console.log(JSON.stringify({head:{sha:'a'.repeat(40)}}));
     else if(endpoint.includes('check-runs')) console.log(JSON.stringify({check_runs:[{name:'test',status:'completed',conclusion:'success',html_url:'https://github.com/check',output:{text:'SECRET_LOG'}}]}));
-    else if(endpoint.includes('statuses')) console.log('[]');
+    else if(endpoint.includes('/status?')) console.log(JSON.stringify({statuses:[{context:'legacy',state:'success',target_url:'https://github.com/status'}]}));
     else console.log(JSON.stringify({endpoint}));
   `);
   for (const action of ['issues','pulls','issue','pull','comments','review_comments','diff','checks']) {
     const result = await history.read('github', { repo: 'owner/repo', action, ...(['issues','pulls'].includes(action) ? { query: '日本語' } : { number: 1 }) }, source);
     assert.equal(result.ok, true, JSON.stringify(result)); assert.doesNotMatch(result.text, /SECRET_LOG/);
-    if (action === 'checks') assert.match(result.text, /success/);
+    if (action === 'checks') { assert.match(result.text, /success/); assert.deepEqual(JSON.parse(result.text).statuses.map(c => c.status), ['success']); }
   }
 });
 
 test('gh の標準エラーは固定の分類へ置換し、秘密を返さない', async t => {
-  for (const [error, reason] of [['401 auth login', 'not-logged-in'], ['404 Not Found','not-found-or-forbidden'], ['429 rate limit', 'rate-limited'], ['connection failed', 'network-failed']]) {
+  for (const [error, reason] of [['auth login (HTTP 401)', 'not-logged-in'], ['Not Found (HTTP 404)','not-found-or-forbidden'], ['rate limit (HTTP 429)', 'rate-limited'], ['connection failed', 'network-failed'], ['forbidden (HTTP 403)', 'not-found-or-forbidden'], ['rate limit (HTTP 403)', 'rate-limited'], ['invalid search (HTTP 422)', 'not-found-or-forbidden'], ['large (HTTP 406)', 'diff-too-large'], ['gone (HTTP 410)', 'deleted'], ['server 401 (HTTP 500)', 'github-read-failed'], ['server (HTTP 503)', 'github-read-failed']]) {
     const { history } = fakeGh(t, `process.stderr.write(${JSON.stringify(error + ' SECRET_TOKEN')});process.exit(1)`);
     const result = await history.read('github', { repo: 'owner/repo', action: 'issues' }, source);
     assert.equal(result.reason, reason); assert.doesNotMatch(JSON.stringify(result), /SECRET_TOKEN/);
+    assert.ok(result.message); assert.doesNotMatch(result.message, /読み取りできませんでした/);
+    if (reason === 'not-found-or-forbidden') assert.match(result.message, /検索条件/);
   }
 });
 
@@ -302,4 +304,138 @@ test('ストリームの境界をまたぐ資格情報を続きを含めて除�
   let result = await history.read('github',{repo:'owner/repo',action:'diff',number:1},source); let text='';
   while (true) { assert.equal(result.ok,true); text+=result.text; if(!result.cursor)break; result=await history.read('github',{cursor:result.cursor},source); }
   assert.doesNotMatch(text,/SECRET|�/); assert.match(text,/end 日本語😀/);
+});
+
+// 入力の受理・拒否を表で固定し、Git が受け取る前に確認する。
+test('revision と repo の入力表: 日本語・記号・ドット名と危険な式を区別する', () => {
+  for (const revision of ['HEAD', 'HEAD^1', 'feature/日本語', 'fix/#12', 'release/v1+2', 'タグ１２', '#12', '+release']) {
+    assert.ok(validate('history', { cwd: '/', revision }), revision);
+  }
+  for (const revision of ['-HEAD', ':HEAD', 'a:b', 'a..b', 'HEAD@{1}', 'a\nb', 'a\u200bb', 'a\u2066b', 'a b', 'a\u034fb', 'a\u3164b', 'a\u115fb']) {
+    assert.equal(validate('history', { cwd: '/', revision }), null, revision);
+  }
+  for (const repo of ['owner/.github', 'owner/_repo', 'owner/-repo', 'owner/repo.name']) assert.ok(validate('github', { repo, action: 'issues' }), repo);
+  for (const repo of ['owner/.', 'owner/..', 'owner/', 'owner/' + 'a'.repeat(101)]) assert.equal(validate('github', { repo, action: 'issues' }), null, repo);
+});
+
+test('浅いクローン: depth 1 と 2 で履歴・差分が読める', async t => {
+  const { root, repo } = fixture(t);
+  for (const depth of [1, 2]) {
+    const clone = path.join(root, 'clone' + depth);
+    execFileSync(git, ['clone', '-q', '--depth', String(depth), 'file://' + repo, clone]);
+    const history = createResidentHistory({ registration: () => ({ searchPaths: [clone] }), executable: () => git }); t.after(() => history.close());
+    for (const operation of ['history', 'diff']) {
+      const result = await history.read(operation, { cwd: clone }, source);
+      assert.equal(result.ok, true, JSON.stringify(result)); assert.match(result.text, /second/);
+    }
+  }
+});
+
+test('path はリポジトリ直下基準。空の履歴・差分には確認案内が付く', async t => {
+  const { repo, history, first } = fixture(t);
+  const sub = path.join(repo, 'sub'); fs.mkdirSync(sub);
+  for (const operation of ['history', 'diff']) {
+    assert.match((await history.read(operation, { cwd: sub, path: 'file.txt', ...(operation === 'diff' ? { base: first } : {}) }, source)).text, operation === 'history' ? /second/ : /次の内容/);
+    const result = await history.read(operation, { cwd: sub, path: 'missing.txt', ...(operation === 'diff' ? { base: first } : {}) }, source);
+    assert.equal(result.text, ''); assert.match(result.message, /リポジトリ直下/);
+  }
+});
+
+test('検索は10ページで終了し11ページ目を送信しない', async t => {
+  const { history } = fakeGh(t, `if (!process.argv.at(-1).endsWith('page=10')) process.exit(1);console.log('{"items":[]}');`);
+  for (const action of ['issues', 'pulls']) {
+    const last = await history.read('github', { repo: 'owner/repo', action, page: 10 }, source);
+    assert.equal(last.ok, true); assert.equal(last.nextPage, null);
+    const beyond = await history.read('github', { repo: 'owner/repo', action, page: 11 }, source);
+    assert.equal(beyond.reason, 'search-page-limit'); assert.match(beyond.message, /query/);
+  }
+});
+
+test('指定フォルダの拒否理由・案内を維持し、管理情報の登録外を区別する', async t => {
+  const { root, repo } = fixture(t);
+  const { resolveWorkPaneDirectory } = require('../utils/residentWorkPaneRequest');
+  for (const settings of [{}, { searchPaths: [repo] }]) {
+    const history = createResidentHistory({ registration: () => settings, executable: () => git }); t.after(() => history.close());
+    for (const cwd of [root, path.join(repo, 'missing')]) {
+      const decision = resolveWorkPaneDirectory(cwd, settings);
+      const result = await history.read('history', { cwd }, source);
+      assert.equal(result.reason, decision.reason); assert.equal(result.message, decision.message);
+    }
+  }
+  const outside = path.join(root, 'metadata'); fs.renameSync(path.join(repo, '.git'), outside);
+  fs.writeFileSync(path.join(repo, '.git'), 'gitdir: ' + outside + '\n');
+  const history = createResidentHistory({ registration: () => ({ searchPaths: [repo] }), executable: () => git }); t.after(() => history.close());
+  const result = await history.read('history', { cwd: repo }, source);
+  assert.equal(result.reason, 'history-directory-not-registered'); assert.match(result.message, /履歴の保存場所/); assert.doesNotMatch(JSON.stringify(result), new RegExp(outside));
+});
+
+test('objects の参照名は大小文字をそろえて検査する', async t => {
+  const { root, repo, history } = fixture(t);
+  const outside = path.join(root, 'outside'); fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(repo, '.git', 'objects', 'info', 'AlTeRnAtEs'), outside + '\n');
+  const result = await history.read('history', { cwd: repo }, source);
+  assert.equal(result.ok, false); assert.equal(result.reason, 'history-directory-not-registered');
+});
+
+test('Git 実行前後で objects 参照の有無と内容を照合する', async t => {
+  for (const change of ['add', 'remove', 'change', 'chain']) {
+    const { repo } = fixture(t);
+    const file = path.join(repo, '.git', 'objects', 'info', 'alternates');
+    const store = path.join(repo, 'store'); fs.mkdirSync(path.join(store, 'info'), { recursive: true });
+    const chain = path.join(store, 'info', 'alternates');
+    if (change !== 'add') fs.writeFileSync(file, store + '\n');
+    let changed = false;
+    const history = createResidentHistory({ registration: () => ({ searchPaths: [repo] }), executable: () => {
+      if (!changed) {
+        changed = true;
+        if (change === 'remove') fs.unlinkSync(file);
+        else fs.writeFileSync(change === 'chain' ? chain : file, change === 'add' ? store + '\n' : '\n');
+      }
+      return git;
+    } }); t.after(() => history.close());
+    const result = await history.read('history', { cwd: repo }, source);
+    assert.equal(result.ok, false, change); assert.equal(result.reason, 'git-read-failed'); assert.equal(result.text, undefined);
+  }
+});
+
+test('既定の CLI 探索: Homebrew のリポジトリ・Cellar と cwd / を許可する', async t => {
+  const { history: unused, dir } = fakeGh(t, `console.log('{"items":[]}');`);
+  unused.close();
+  const originalLstat = fs.lstatSync; const originalStat = fs.statSync; const originalRealpath = fs.realpathSync; const originalExists = fs.existsSync;
+  const stat = fs.statSync(dir); const fileStat = fs.statSync(path.join(dir, 'gh'));
+  // 固定候補の配置だけを模擬し、既定探索と既存の信頼検査を通す。
+  t.mock.method(fs, 'lstatSync', value => {
+    if (value === '/opt' || value === '/opt/homebrew' || String(value).startsWith('/opt/homebrew/')) {
+      if (value === '/opt/homebrew/bin/gh') return { ...fileStat, isSymbolicLink: () => true };
+      return String(value).endsWith('/1/bin/gh') ? fileStat : stat;
+    }
+    return originalLstat(value);
+  });
+  t.mock.method(fs, 'readlinkSync', () => '/opt/homebrew/Cellar/gh/1/bin/gh');
+  t.mock.method(fs, 'statSync', value => String(value).startsWith('/opt/homebrew/') ? fileStat : originalStat(value));
+  t.mock.method(fs, 'realpathSync', value => String(value).startsWith('/opt/homebrew/') ? path.join(dir, 'gh') : originalRealpath(value));
+  t.mock.method(fs, 'existsSync', value => value === '/opt/homebrew/.git' || originalExists(value));
+  t.mock.method(process, 'cwd', () => '/');
+  const history = createResidentHistory(); t.after(() => history.close());
+  const result = await history.read('github', { repo: 'owner/repo', action: 'issues' }, source);
+  assert.equal(result.ok, true, JSON.stringify(result));
+});
+
+test('既定の Git 探索: cwd / でもシステム Git を利用できる', async t => {
+  const { repo } = fixture(t);
+  t.mock.method(process, 'cwd', () => '/');
+  const history = createResidentHistory({ registration: () => ({ searchPaths: [repo] }) }); t.after(() => history.close());
+  assert.equal((await history.read('history', { cwd: repo }, source)).ok, true);
+});
+
+
+test('ツールの説明と invalid は修正すべき引数を示す', async t => {
+  const { HISTORY_TOOLS, HISTORY_OPERATIONS } = require('../utils/residentHistory');
+  for (const tool of HISTORY_TOOLS.filter(tool => tool.name.startsWith('git_'))) assert.match(tool.description, /リポジトリ直下.*utils\/foo.js/);
+  assert.match(HISTORY_TOOLS.find(tool => tool.name === 'git_diff').description, /base に <revision>\^1/);
+  assert.match(HISTORY_TOOLS.find(tool => tool.name === 'read_github').description, /number が必須/);
+  assert.match(HISTORY_OPERATIONS.github.invalid, /query は issues \/ pulls だけ/);
+  const { history } = fakeGh(t, "process.exit(99)");
+  assert.match((await history.read('github', { repo: 'owner/repo', action: 'issue' }, source)).message, /number が必須/);
+  assert.match((await history.read('history', { cwd: 'relative' }, source)).message, /cwd は絶対パス/);
 });

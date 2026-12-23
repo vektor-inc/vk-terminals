@@ -851,17 +851,17 @@ main がペインを作る呼び出しと同じ同期処理の中で、確認済
 `vk_terminals_panes` の読み取りツールは Claude Code / Codex 共通。`TOOLS` から既存の自動許可一覧を生成する。コマンド文字列・任意オプション・API パスは受け付けず、本体の受付で未知の鍵も拒否する。
 
 - `git_history({cwd, revision?, path?})`: コミット履歴。revision の既定は HEAD。
-- `git_diff({cwd, revision?, base?, path?})`: base と revision の差分。base 省略時は revision 自体の変更。
+- `git_diff({cwd, revision?, base?, path?})`: base と revision の差分。base は比較元（古い側）。base 省略時は revision 自体の変更。マージコミットは base 省略では差分が出ないため、base に `<revision>^1` を指定する。
 - `git_blame({cwd, revision?, path})`: 指定コミットのファイルの各行の最終変更。
 - `read_github({repo, action, number?, query?, page?})`: repo は厳密な `owner/repo`。action は `issues` / `pulls`（一覧・query の空白区切りの全語を AND 検索。各語を引用し、repo: 等の修飾子は追加させない）、`issue` / `pull`（本文）、`comments`（issue / PR の通常コメント）、`review_comments`（PR のレビューコメント）、`diff`（PR 差分）、`checks`（PR の head コミットのチェック・ステータス）。一覧以外では number が必須。page は1〜10000、1ページ100件。CI は名前・状態・結論・URL だけで、ログ本文は返さない。
 
-長い結果は返された cursor を同じツールへ `{cursor}` だけで渡して読む。カーソルは呼び出した常駐の起動資格情報と操作に結び付き、同じ cursor の再試行は同じ応答を返す（同時要求も共有）。有効期間は発行から5分、全体128件・文字列8 MiBまでで、超過時は古い cursor から失効する。Git は最初にコミット ID へ解決する。履歴・差分・blame は出力を逐次読み、必要な部分と先の有無だけを取得して子プロセスを終了する。続きでは固定 ID の同じコマンドを再実行し、安全化した文字列の位置まで読み飛ばすため、HEAD が動いても続きを混ぜない。後方のページほど読み飛ばしの時間は増える。GitHub 差分も逐次読み取りだが、再取得の間に変更されうることを `mutable: true` で明示する。GitHub 側のページは nextPage を指定して読み、空の結果で終わる。検索は GitHub Search API の制限（最大1000件など）にも従う。コミットの生成と同時の参照コピーは原子的なスナップショットではないが、解決後の履歴・差分・blame は返したコミット ID に固定する。
+長い結果は返された cursor を同じツールへ `{cursor}` だけで渡して読む。カーソルは呼び出した常駐の起動資格情報と操作に結び付き、同じ cursor の再試行は同じ応答を返す（同時要求も共有）。有効期間は発行から5分、全体128件・文字列8 MiBまでで、超過時は古い cursor から失効する。Git は最初にコミット ID へ解決する。履歴・差分・blame は出力を逐次読み、必要な部分と先の有無だけを取得して子プロセスを終了する。続きでは固定 ID の同じコマンドを再実行し、安全化した文字列の位置まで読み飛ばすため、HEAD が動いても続きを混ぜない。後方のページほど読み飛ばしの時間は増える。GitHub 差分も逐次読み取りだが、再取得の間に変更されうることを `mutable: true` で明示する。GitHub 側のページは nextPage を page に指定して読み、空の結果または nextPage が null になったら終わる。検索は最大1000件・10ページに制限する。コミットの生成と同時の参照コピーは原子的なスナップショットではないが、解決後の履歴・差分・blame は返したコミット ID に固定する。
 
 ### Git の許可範囲と設定の隔離
 
 `open_work_pane` と同じ `resolveWorkPaneDirectory` を使用し、`workspace.search_paths` と `newPaneStartupDir` の登録範囲に限る。指定フォルダ、発見したリポジトリ最上位、`.git` の実体、worktree の gitdir / commondir、objects と alternates の連鎖先を実体で検査する。相対 alternates の解決基準を曖昧にしないため、objects 配下の symlink は範囲内向けでも拒否する。登録フォルダが大きな未登録リポジトリの途中にある場合も拒否する。Git 管理情報だけを範囲外に置いた構成は、管理情報側も登録する必要がある。
 
-元の config・index・作業ツリーは Git に渡さない。0700 の一時 bare 管理領域へ HEAD・refs・packed-refs だけをコピーし、検査した objects を参照させる。設定を固定したこの領域に対してだけ Git を起動する。元の system / global / local / worktree config、attributes、hooks、mailmap.file、ignoreRevsFile、orderFile、fsmonitor、外部 diff、textconv、署名検証、pager、サブモジュール差分、replace refs による設定や外部処理を使用しない。`GIT_NO_LAZY_FETCH=1` で不足オブジェクトを自動取得せず、`GIT_OPTIONAL_LOCKS=0` を指定する。元リポジトリに書き込む Git 操作は持たない。作業ツリーと index の差分・blame は対象外。
+元の config・index・作業ツリーは Git に渡さない。0700 の一時 bare 管理領域へ HEAD・refs・packed-refs・shallow をコピーし、検査した objects を参照させる。設定を固定したこの領域に対してだけ Git を起動する。元の system / global / local / worktree config、attributes、hooks、mailmap.file、ignoreRevsFile、orderFile、fsmonitor、外部 diff、textconv、署名検証、pager、サブモジュール差分、replace refs による設定や外部処理を使用しない。`GIT_NO_LAZY_FETCH=1` で不足オブジェクトを自動取得せず、`GIT_OPTIONAL_LOCKS=0` を指定する。元リポジトリに書き込む Git 操作は持たない。作業ツリーと index の差分・blame は対象外。
 
 Git の起動は `shell: false` の固定引数配列。リビジョンは先頭の `-`・範囲・reflog・パス形式等を拒否し、`rev-parse --verify --end-of-options` でコミット ID に固定する。パスは相対パスに限り、先頭の `-` / `:`・親への移動を拒否し、`--literal-pathspecs` と `--` で区切る。現在は SHA-1 の通常リポジトリと worktree が対象で、bare リポジトリ・SHA-256 リポジトリ・reftable 形式は対象外。オブジェクトの不足・走査上限・読み取り中の削除等では失敗を返す。
 
@@ -871,7 +871,7 @@ GitHub の対象は github.com 固定。所有者の許可一覧は設けず、g
 
 子プロセスの環境は許可リストから作り、任意の `GIT_*`、`GH_HOST` / `GH_REPO`、`VK_*`、NODE_OPTIONS 等を継承しない。Git の HOME は渡さない。gh だけはログイン済み資格情報（標準の hosts.yml / OS キーチェーン）を使うため HOME を渡し、標準のトークン認証に必要な GH_TOKEN / GITHUB_TOKEN のみ継承する。GH_CONFIG_DIR・XDG_CONFIG_HOME 等の独自の認証保存先指定は継承しない。gh の pager と対話要求は固定で無効にする。
 
-実行ファイルは既存の `listToolSearchDirs` と `resolveTrustedExecutable` で GUI 向けの固定候補（Homebrew 等）と絶対 PATH を探索し、所有者・祖先の書き込み権限を検証する。作業フォルダと Git リポジトリ内の候補は除く。子の PATH は `/usr/bin:/bin` 固定。gh の未導入・未ログイン・見つからない/権限なし・通信失敗・回数制限は判別できる範囲で reason を分ける。stderr・例外の本文は返さず、固定の案内だけを返す。継承したトークンと一般的な GitHub トークン表記は出力から除く。
+実行ファイルは既存の `listToolSearchDirs` と `resolveTrustedExecutable` で GUI 向けの固定候補（Homebrew 等）と絶対 PATH を探索し、所有者・祖先の書き込み権限を検証する。PATH 由来の候補は作業フォルダと Git リポジトリ内を除く。固定候補にはこの除外を適用しない。子の PATH は `/usr/bin:/bin` 固定。gh の未導入・未ログイン・見つからない/権限なし・通信失敗・回数制限は判別できる範囲で reason を分ける。stderr・例外の本文は返さず、固定の案内だけを返す。継承したトークンと一般的な GitHub トークン表記は出力から除く。
 
 ### 上限・中断・結果の扱い
 
@@ -881,3 +881,11 @@ GitHub の対象は github.com 固定。所有者の許可一覧は設けず、g
 
 
 GitHub JSON は経緯の説明に必要な番号・題・状態・作成者・作成/更新/終了日時・ラベル名・本文・公開URLに限定する。PR 詳細はマージ状態・日時・マージ可能性・base/head ブランチ・head ID、レビューコメントは対象ファイル・行・side・コミット・差分断片も含む。検索一覧では API が返さないブランチ・マージ状態は省略されるため、必要なら pull 詳細を取得する。アバター・API URL・利用者オブジェクト全体は返さない。
+
+Git 系の `cwd` は絶対パス、`path` はリポジトリ直下からの相対パス（例: `utils/foo.js`）。cwd からの相対や絶対パスは不可。path を指定した履歴・差分が空の場合は、path の基準を確認する案内を付ける。revision / base はコミット・ブランチ・タグを指定でき、日本語・数字・`#`・`+` も使える。先頭の `-`、`:`、`..`、`@{`、制御文字・不可視文字は拒否する。浅いクローンの履歴と差分にも対応する。
+
+`read_github` の issues / pulls は一覧で query を指定できる（number は指定しない）。issue / pull / comments / review_comments / diff / checks は number が必須。comments は issue・PR の通常コメント、review_comments は PR の行へのコメント。検索は1000件・10ページが上限で、10ページ目の nextPage は null。11ページ目以降は送信せず、query での絞り込みを案内する。checks のコミット状態は combined status の statuses（項目ごとの最新）を返す。
+
+GitHub の失敗は stderr の HTTP 番号を優先し、401 は認証、403・404・検索422 は対象不明または権限（検索条件も確認）、403 の回数制限・429 は回数制限、406 は差分過大、410 は削除済み、5xx を含むその他の HTTP エラーは GitHub エラーに分類する。HTTP 番号のない通信失敗のみ network-failed とし、stderr 本文は返さない。案内は reason ごとに返し、指定フォルダの拒否は共通の登録検査の理由・案内を維持する。履歴の保存場所だけが登録外の場合はその旨を伝え、登録外の実パスは返さない。
+
+固定の CLI 候補（`/opt/homebrew/bin`・`/usr/local/bin`・`/usr/bin`・`/bin`）は所有者・権限・リンク先を検査する。PATH 由来の候補にはリポジトリ配下の除外も適用する。objects の参照検査を修正し、実行後にも管理情報の整合性を確認する。

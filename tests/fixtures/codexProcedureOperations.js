@@ -87,6 +87,14 @@ const requiredOperations = [
 // requiredOperations への移動を促す。固定入口の許可範囲は、この一覧のために勝手に広げない（広げるかどうかは別 issue で判断する）。
 const knownGaps = [
   {
+    procedureOperation: 'gh-read.sh sub-issue-e2e',
+    source: 'codex/vk-kore/step-9-markers.md:162',
+    argv: ['gh', 'vektor-inc/vk-terminals', 'sub-issue-e2e', '783'],
+    expectedError: /gh "sub-issue-e2e" "783" is not allowed/,
+    reason: 'マーカー直前にサブ issue の E2E 区分を再判定する操作。固定入口には対応する操作が無い。',
+    alternative: null,
+  },
+  {
     procedureOperation: 'git branch',
     source: 'codex/vk-kore/guide-resume-pr.md:22',
     argv: ['git', 'branch', '--show-current'],

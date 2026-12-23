@@ -3,7 +3,7 @@
 // 常駐の CLI は MCP サーバー（utils/residentPaneMcp.js）経由で、この専用待受へ届く。待受は、本人だけが入れる専用ディレクトリ（0700）の Unix ドメインソケット。
 //   - 認証は常駐の起動（起動票のトークン）ごとに別の乱数の資格情報。通常の API の資格情報とは別で、通常の API の権限にはならない。
 //   - 「どの常駐か」は資格情報に結び付けた本体側の記録だけで決める。送信元の名前・ID は呼び出し側の申告を信用しない。
-//   - 許可する操作は list・read・send・watch・unwatch と、相談ルームの post・thread・threads だけ。それ以外のパスは拒否する。
+//   - 許可する操作は list・read・send・watch・unwatch と、相談ルーム・コミット済み履歴・GitHub の固定読み取り操作だけ。それ以外のパスは拒否する。
 //   - 資格情報は 0600 のアクセスファイルで渡す（引数・ログには載せない）。アプリの起動し直しでは、新しい資格情報とポートで書き直す。
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -84,6 +84,7 @@ function readPane(states, pane, requestedLines, { isOpen, isResident }) {
 // 相談ルーム（#734）の post・thread・threads は、発言者を呼び出し側が申告する鍵を持たない（発言者は資格情報から本体が決める）。
 // invalid は、入力の形が正しくないとき（400）に返す案内。操作ごとに、直すべき引数を示す。
 const OPERATIONS = Object.freeze({
+  ...require('./residentHistory').HISTORY_OPERATIONS,
   open: { keys: ['cwd', 'engine', 'model', 'text', 'purpose', 'requestId'], required: ['cwd', 'engine', 'text', 'purpose', 'requestId'], invalid: 'cwd・engine・text・purpose・requestId を指定してください。', parse: value => require('./residentWorkPaneRequest').validateWorkPaneRequest(value) },
   list: { keys: [], invalid: '入力の形が正しくありません。この操作は引数を取りません。引数なしで呼んでください。', parse: () => ({}) },
   read: { keys: ['lines', 'pane'], required: ['pane'], invalid: '入力の形が正しくありません。pane にペイン番号（数字の文字列）を指定してください。lines は 1〜120 の整数で指定してください。',
@@ -212,9 +213,10 @@ function prepareSocket(directory, options) {
  * @param {Function} deps.send paneSend の send.fromResident（本文の検査・空欄の確認・到達確認はそこで行う）
  * @param {{post: Function, readForResident: Function, listForResident: Function}} [deps.room] 相談ルーム（utils/residentRoom.js）。無ければ相談ルームの操作は使えない
  * @param {{register: Function, unregister: Function}} [deps.watch] 作業ペインの見守り
+ * @param {{read: Function, close: Function}} [deps.history] コミット済み履歴と GitHub の読み取り
  * @param {string} deps.socketDirectory 待受のソケットを置くディレクトリ（作成して 0700・本人所有を確かめる。パスが長すぎるときは一時フォルダの下の専用ディレクトリへ置く）
  */
-function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident, send, room = null, watch = null, openWorkPane = null, socketDirectory, temporaryParents, writeFile = atomicWrite, platform = process.platform }) {
+function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident, send, room = null, watch = null, openWorkPane = null, history = null, socketDirectory, temporaryParents, writeFile = atomicWrite, platform = process.platform }) {
   const capabilities = new Map();
   const server = http.createServer((req, res) => {
     const finish = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
@@ -257,7 +259,17 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
         const keys = value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).sort() : null;
         const allowed = new Set(operation.keys);
         const input = keys && keys.every(key => allowed.has(key)) && (operation.required || []).every(key => keys.includes(key)) ? operation.parse(value) : null;
-        if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: operation.invalid }); return; }
+        if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: require('./residentHistory').invalidGuidance(name, value) || operation.invalid }); return; }
+        if (Object.hasOwn(require('./residentHistory').HISTORY_OPERATIONS, name)) {
+          const controller = new AbortController();
+          const disconnect = () => { if (!res.writableEnded) controller.abort(); };
+          res.once('close', disconnect);
+          const result = history ? await history.read(name, input, { owner: credential, isCurrent: source.isCurrent, signal: controller.signal }) : { ok: false, reason: 'history-unavailable' };
+          res.removeListener('close', disconnect);
+          if (res.destroyed) return;
+          if (!source.isCurrent()) { finish(403, { ok: false, reason: 'source-expired', message: REASONS['source-expired'], accepted: true }); return; }
+          finish(200, result); return;
+        }
         if (name === 'open') { finish(200, openWorkPane ? await openWorkPane(source, input) : { ok: false, reason: 'work-pane-unavailable' }); return; }
         if (name === 'list') { finish(200, { ok: true, panes: listPanes(getStates(), { isOpen, isResident, selfTermId: source.termId }), note: UNTRUSTED_NOTE }); return; }
         if (name === 'read') { finish(200, readPane(getStates(), input.pane, input.lines, { isOpen, isResident })); return; }
@@ -330,7 +342,7 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
     },
     revoke(ownerToken) { for (const [key, previous] of capabilities) if (previous.ownerToken === ownerToken) capabilities.delete(key); },
     close() {
-      closed = true; capabilities.clear(); server.close(); settleReady();
+      closed = true; history?.close(); capabilities.clear(); server.close(); settleReady();
       // 待受が始まる前に閉じられたときは、始まりかけの試行が作った領域も片付ける（始まったあとの片付けは onListening が行う）。
       try { (socket || attempting)?.cleanup(); } catch (_) { /* 後片付けに失敗しても終了は止めない */ }
     },

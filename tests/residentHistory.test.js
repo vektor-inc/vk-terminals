@@ -457,7 +457,95 @@ test('日本語ファイル名は差分と blame に読みやすく出て path �
   assert.equal(log.ok, true); assert.equal(blame.ok, true);
   assert.match(blame.text, /^filename 日本語\.txt$/m);
   for (const result of [diff, log, blame]) {
-    assert.match(result.text, /制御不可視方向終わり/);
+    assert.match(result.text, /制御不可視<U\+200B>方向<U\+202E>終わり/);
     assert.doesNotMatch(result.text, /[\x1b\u200b\u202e]/);
   }
+});
+
+
+// 文字種ごとの期待値を、逐次出力と JSON の共通処理で確かめる。
+const outputCases = [
+  ['日本語', '日本語', '日本語'], ['絵文字', '😀', '😀'], ['結合文字', 'e\u0301', 'e\u0301'],
+  ['改行・タブ', '\n\t', '\n\t'], ['CR・ESC・C0・DEL', String.fromCharCode(...Array.from({length:32},(_,i)=>i).filter(i=>i!==9 && i!==10),127), ''],
+  ...[[0x80,0x9f], [0xad,0xad], [0x61c,0x61c], [0x180e,0x180e], [0x200b,0x200f],
+    [0x2028,0x202e], [0x2060,0x206f], [0xfe00,0xfe0f], [0xfeff,0xfeff],
+    [0xe0000,0xe007f], [0xe0100,0xe01ef], [0x115f,0x1160], [0x34f,0x34f]]
+    .map(([first,last]) => {
+      const codes = Array.from({length:last-first+1}, (_,i) => first+i);
+      return [`U+${first.toString(16)}..${last.toString(16)}`, String.fromCodePoint(...codes),
+        codes.map(c => `<U+${c.toString(16).toUpperCase().padStart(4,'0')}>`).join('')];
+    }),
+];
+for (const [name, input, expected] of outputCases) test(`A19 文字種表: ${name}`, async t => {
+  const { history } = fakeGh(t, `process.stdout.write(process.argv.at(-1).includes('/issues/') ? JSON.stringify({title:${JSON.stringify(input)}}) : ${JSON.stringify(input)})`);
+  const result = await history.read('github', {repo:'owner/repo',action:'diff',number:1}, source);
+  assert.equal(result.ok,true); assert.equal(result.text, expected);
+  const json = await history.read('github', {repo:'owner/repo',action:'issue',number:1}, source);
+  assert.equal(json.ok,true); assert.equal(JSON.parse(json.text).title, expected);
+});
+
+test('A18 不可視文字のある名前は diff・blame で区別し表示名で別内容を返さない', async t => {
+  const { repo, history, run } = fixture(t);
+  for (const [name, content] of [['auth.js','NORMAL'], ['au\u200bth.js','VISIBLE'], ['au\u00adth.js','SOFT'], ['au<U+200B>th.js','MARKER']]) {
+    fs.writeFileSync(path.join(repo,name), content+'\n');
+  }
+  run('add','.'); run('commit','-qm','names');
+  const diff = await history.read('diff',{cwd:repo},source);
+  assert.match(diff.text, /\+\+\+ b\/au<U\+200B>th.js/);
+  const blame = await history.read('blame',{cwd:repo,path:'auth.js'},source);
+  assert.match(blame.text,/filename auth.js/); assert.doesNotMatch(blame.text,/VISIBLE/);
+  const shown = /\+\+\+ b\/(au<U\+200B>th.js)/.exec(diff.text)[1];
+  assert.equal((await history.read('blame',{cwd:repo,path:shown},source)).ok,false);
+  const soft = await history.read('blame',{cwd:repo,path:'au\u00adth.js'},source);
+  assert.equal(soft.ok,true); assert.match(soft.text,/filename au<U\+00AD>th.js/);
+  assert.doesNotMatch(soft.text,/NORMAL|MARKER/);
+});
+
+
+test('GitHub のファイル名・ブランチ名にも同じ可視表記を使う', async t => {
+  const { history } = fakeGh(t, `console.log(JSON.stringify(process.argv.at(-1).includes('comments') ? [{path:'au\u200bth.js',body:'日本語',diff_hunk:'x\u00ady'}] : {head:{ref:'作業\u200d枝'},base:{ref:'基点\u{e0000}'}}))`);
+  const review = await history.read('github',{repo:'o/r',action:'review_comments',number:1},source);
+  assert.equal(JSON.parse(review.text)[0].path,'au<U+200B>th.js');
+  const pull = await history.read('github',{repo:'o/r',action:'pull',number:1},source);
+  assert.match(pull.text,/作業<U\+200D>枝/); assert.match(pull.text,/基点<U\+E0000>/);
+});
+
+test('不可視文字と C0 を含むダミー資格情報は全表記と分割出力で伏せる', async t => {
+  const previous = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'dummy\u200bSec\x1bret';
+  t.after(() => { if(previous === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN=previous; });
+  const forms = ['dummy\u200bSec\x1bret','dummySecret','dummy<U+200B>Secret','gh\u00adp_ab\x1bcd\u{e0000}ef'];
+  const content = forms.join(' / ');
+  const { history } = fakeGh(t, `const b=Buffer.from(${JSON.stringify(content)}); let i=0; function next(){if(i<b.length){process.stdout.write(b.subarray(i,i+1));i++;setTimeout(next,1);}} next();`);
+  const result = await history.read('github',{repo:'o/r',action:'diff',number:1},source);
+  assert.equal(result.ok,true); assert.equal(result.text,'[redacted] / [redacted] / [redacted] / [redacted]');
+  const json = fakeGh(t, `console.log(JSON.stringify({title:${JSON.stringify(content)}}))`);
+  const response = await json.history.read('github',{repo:'o/r',action:'issue',number:1},source);
+  assert.equal(JSON.parse(response.text).title,result.text);
+});
+
+test('補助平面文字の分割と可視表記の拡張を cursor で欠損・重複なく読む', async t => {
+  const content = 'a'.repeat(11997)+'\u{e0000}'+'😀\u{e0100}日本語\u200d'.repeat(2000);
+  const expected = 'a'.repeat(11997)+'<U+E0000>'+'😀<U+E0100>日本語<U+200D>'.repeat(2000);
+  const { history } = fakeGh(t, `const b=Buffer.from(${JSON.stringify(content)});let i=0;function next(){if(i<b.length){const n=i===11997?1:101;process.stdout.write(b.subarray(i,i+n));i+=n;setImmediate(next);}}next();`);
+  let result = await history.read('github',{repo:'o/r',action:'diff',number:1},source); let joined='';
+  while (true) {
+    assert.equal(result.ok,true); assert.ok(result.text.length<=12000);
+    assert.ok(Buffer.byteLength(JSON.stringify(result))<256*1024);
+    assert.doesNotMatch(result.text,/[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]|<U\+[0-9A-F]*$/);
+    joined+=result.text; if(!result.cursor) break;
+    const next = await history.read('github',{cursor:result.cursor},source);
+    assert.deepEqual(await history.read('github',{cursor:result.cursor},source),next);
+    result=next;
+  }
+  assert.equal(joined,expected);
+  const json = fakeGh(t, `console.log(JSON.stringify({title:${JSON.stringify(content)}}))`);
+  let part = await json.history.read('github',{repo:'o/r',action:'issue',number:1},source); let document='';
+  while (true) {
+    assert.equal(part.ok,true); assert.ok(part.text.length<=12000);
+    assert.ok(Buffer.byteLength(JSON.stringify(part))<256*1024);
+    document+=part.text; if(!part.cursor) break;
+    part=await json.history.read('github',{cursor:part.cursor},source);
+  }
+  assert.equal(JSON.parse(document).title,expected);
 });

@@ -50,8 +50,8 @@ module.exports = [
   { name: '引用されたフッター', screen: '> › 1. はい\n> 2. いいえ\n> enter submit   ⌃] skip   ⇧→ main prompt', accept: false },
   { name: 'コード内の質問画面', screen: '```text\n' + focused + '\n```', accept: false },
   { name: 'フッター後に処理中の出力', screen: focused + '\n• Continuing work', accept: false },
-  { name: '選択肢のないフッター', screen: '説明です\n  enter submit   ⌃] skip   ⇧→ main prompt', accept: false },
-  { name: '選択肢とフッターの間に本文', screen: focused.replace('  enter submit', '説明です\n  enter submit'), accept: false },
+  { name: '選択肢のないフッター', screen: '説明です\n  enter submit   ⌃] skip   ⇧→ main prompt', accept: true },
+  { name: '選択肢とフッターの間に本文', screen: focused.replace('  enter submit', '説明です\n  enter submit'), accept: true },
   { name: '案内のない質問数だけ', screen: '? 1 question · 10s', accept: false },
   { name: '質問数のない操作案内だけ', screen: '⇧← to answer', accept: false },
   ...Object.entries(official).map(([name, screen]) => ({ name: '公式: ' + name, screen, accept: true })),
@@ -100,8 +100,12 @@ module.exports = [
     name: '折りたたみと入力欄の字下げ: ' + input, screen: queued + '\n' + input, accept: true,
   })),
   ...['• Continuing', '◦ Working (1s • esc to interrupt)', '▸ resumed', '```', '~~~',
-    '  └ running details', '  • Continuing', '  ◦ Working (1s • esc to interrupt)', '  ▸ resumed', '  ```', '  ~~~',
     ' unindented continuation'].map(after => ({
     name: '入力欄後の本文・引用終端: ' + after, screen: queued + '\n› draft\n' + after, accept: false,
   })),
+  ...['  └ running details', '  • Continuing', '  ◦ Working (1s • esc to interrupt)',
+    '  ▸ resumed', '  ```', '  ~~~'].map(after => ({
+    name: '入力欄後の本文・引用終端: ' + after, screen: queued + '\n› draft\n' + after, accept: true,
+  })),
+  ...require('./codexQuestionStates').filter(row => row.screen),
 ];

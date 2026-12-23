@@ -74,7 +74,7 @@ for (const { name, screen } of require('./fixtures/codexQuestionScreens').filter
     context.checkWaiting('pane');
     assert.equal(pane.waiting, true);
     // 処理終了と同時に通常入力欄へ戻り、以後は文字出力も利用者入力もない。
-    const inputStart = screen.includes('⇧← to answer') ? screen.split('\n').findLastIndex(line => /^[ \t]*›/.test(line)) : -1;
+    const inputStart = screen.includes('⇧← to answer') ? screen.split('\n').findLastIndex(line => /^[ \t]*[›!»]/.test(line)) : -1;
     const finished = inputStart >= 0 ? screen.split('\n').slice(inputStart).join('\n') : '› Ask Codex to do anything\n  GPT-6.3-Astra medium · ~/work\n  ← for agents · ? for shortcuts';
     pane.waitingLines = finished;
     pane.lastOutputTime = 10000;

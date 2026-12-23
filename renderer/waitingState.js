@@ -502,14 +502,15 @@ function findCodexQuestionEvidence(screen) {
   const lines = screen.trimEnd().split('\n');
   // 長い下書き・会話名で案内が15行より上へ移動しても、後続の構造で判定する。
   const tail = lines.join('\n');
-  const queued = CODEX_QUEUED_QUESTION.exec(tail);
+  const queued = [...tail.matchAll(new RegExp(CODEX_QUEUED_QUESTION.source, 'gi'))].at(-1);
   if (queued) {
-    // 折りたたみ後に残せるのはメイン入力欄だけ。引用終端や処理再開の本文を除く。
+    // 最後の案内から入力欄を読む。補完候補と下書きは字下げで判定する。
     const after = tail.slice(queued.index + queued[0].length).replace(/^\n/, '').split('\n');
     while (after.length && !after[0].trim()) after.shift();
-    const input = after.shift();
-    if (input === undefined || (/^[ \t]*›/.test(input) && after.every(line =>
-      !line.trim() || (/^[ \t]{2,}\S/.test(line) && !/^[ \t]*(?:[•◦▸└]|`{3,}|~{3,})/.test(line))))) {
+    const hasInput = after.some(line => /^[ \t]*[›!»]/.test(line));
+    if (!after.length || (hasInput && after.every(line =>
+      !line.trim() || /^[ \t]{2,}\S/.test(line)
+      || /^[ \t]*[›!»]/.test(line)))) {
       return queued[0].trim();
     }
   }
@@ -554,6 +555,8 @@ function findCodexQuestionEvidence(screen) {
   const truncatedSubmit = heading && parts.some(part => part.endsWith('…') && part.startsWith('enter to'));
   if (!submitted && !truncatedSubmit) return null;
   if (asyncQuestion) {
+    // 単問の自由入力は、書き始めると見出しもプレースホルダーも無い。
+    if (parts.includes('⇧→ main prompt') || parts.includes('⇧→ prev question')) return evidence;
     if (body.some(line => /^[ \t]*\d+ of \d+[ \t]*$/.test(line)
       || /^[ \t]*(?:›[ \t]*)?Type your answer[ \t]*$/.test(line))) return evidence;
   } else if (heading) return evidence;

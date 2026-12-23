@@ -13,6 +13,8 @@
         const presets = state.presets;
         let draft = null;
         let baseline = '';
+        let customModel = false;
+        let baselineCustomModel = false;
         let busy = false;
         let confirming = false;
         const overlay = document.createElement('div');
@@ -30,7 +32,7 @@
           if (returnFocus?.isConnected && returnFocus.getClientRects().length > 0) returnFocus.focus();
         };
         setFailureCleanup(cleanup);
-        const dirty = () => draft && JSON.stringify(draft) !== baseline;
+        const dirty = () => draft && (JSON.stringify(draft) !== baseline || customModel !== baselineCustomModel);
         const message = (text, error = false) => { status.textContent = text; status.classList.toggle('ok', Boolean(text) && !error); status.classList.toggle('err', Boolean(text) && error); };
         // 確認も共通の重なり順・フォーカス管理を使い、Esc は最前面だけを閉じる。
         function confirm(title, body, choices, preset = false) {
@@ -141,7 +143,8 @@
           const fail = (key, text) => { const input = editor.querySelector(`#${key}`); fieldError(input, text); invalid ||= input; };
           if (!name) fail('resident-name', '名前を入力してください。');
           else if (agents.some(a => a.id !== draft.id && a.name.trim().toLowerCase() === name.toLowerCase())) fail('resident-name', `『${name}』はすでに使われています。別の名前にしてください。`);
-          if (draft.model && !models.isValidModelForEngine(draft.engine, draft.model)) fail('resident-model', 'モデル名の形式を確認してください。');
+          if (customModel && !draft.model.trim()) fail('resident-model-custom', 'モデル名を入力するか、「エンジンの既定」を選んでください。');
+          else if (draft.model && !models.isValidModelForEngine(draft.engine, draft.model)) fail(customModel ? 'resident-model-custom' : 'resident-model', 'モデル名の形式を確認してください。');
           draft.knowledge.forEach((k, index) => { if (!/^(\/|[A-Za-z]:[\\/])/.test(k.path)) fail(`knowledge-${index}-path`, 'ファイルまたはフォルダの絶対パスを入力してください。'); });
           if (invalid) { message('入力に不備があります。メッセージが出ている項目を直してください。', true); invalid.focus(); return false; }
           setBusy(true);
@@ -152,6 +155,7 @@
             const index = agents.findIndex(a => a.id === draft.id);
             if (index < 0) agents.push(structuredClone(draft)); else agents[index] = structuredClone(draft);
             baseline = JSON.stringify(draft);
+            baselineCustomModel = customModel;
             renderList();
             result.missing.forEach((missing, i) => { if (missing) fieldError(editor.querySelector(`#knowledge-${i}-path`), 'この場所は現在見つかりません。保存はしましたが、起動時に読めない場合があります。', true); });
             message('保存しました。'); return true;
@@ -187,8 +191,32 @@
           if (!draft) return;
           const basic = group(editor, '基本');
           field(basic, 'resident-name', '名前（必須）', draft.name, v => draft.name = v, '他の常駐エージェントと同じ名前は使えません。相談ルームでこの名前を使って呼び出します。').required = true;
-          field(basic, 'resident-engine', 'エンジン', draft.engine, v => draft.engine = v, '', 'select');
-          field(basic, 'resident-model', 'モデル', draft.model, v => draft.model = v, '空欄はエンジンの既定です。');
+          field(basic, 'resident-engine', 'エンジン', draft.engine, v => {
+            draft.engine = v; draft.model = ''; customModel = false; clearErrors(); refreshModel();
+          }, '', 'select');
+          const modelSelect = field(basic, 'resident-model', 'モデル', '', () => {}, '候補から選びます。モデル名を直接指定する場合は「その他」を選んでください。', 'select');
+          const customInput = field(basic, 'resident-model-custom', 'モデル名', draft.model, v => draft.model = v);
+          function refreshModel() {
+            const options = draft.engine === 'codex'
+              ? (state.codexModels || ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-sol']).map(value => [value, value])
+              : [['haiku', 'Haiku（軽量・高速）'], ['sonnet', 'Sonnet（バランス）'], ['opus', 'Opus（高性能・消費大）'], ['fable', 'Fable（最高性能・消費最大）']];
+            modelSelect.replaceChildren();
+            for (const [value, label] of [['', 'エンジンの既定'], ...options, ['__custom__', 'その他（モデル名を入力）']]) {
+              const option = document.createElement('option'); option.value = value; option.textContent = label; modelSelect.append(option);
+            }
+            customModel = customModel || Boolean(draft.model && !options.some(([value]) => value === draft.model));
+            modelSelect.value = customModel ? '__custom__' : draft.model;
+            customInput.value = draft.model;
+            customInput.parentElement.hidden = !customModel;
+            customInput.parentElement.style.display = customModel ? '' : 'none';
+          }
+          modelSelect.oninput = () => {
+            clearErrors(); customModel = modelSelect.value === '__custom__';
+            draft.model = customModel ? '' : modelSelect.value;
+            customInput.value = ''; customInput.parentElement.hidden = !customModel;
+            customInput.parentElement.style.display = customModel ? '' : 'none'; renderList();
+          };
+          refreshModel();
           field(basic, 'resident-role', '役割', draft.role, v => draft.role = v, '何を担当する常駐エージェントかを書きます。', 'textarea');
           field(basic, 'resident-persona', 'ペルソナ', draft.persona, v => draft.persona = v, '口調や性格を書きます。', 'textarea');
           const knowledge = group(editor, '知識'); knowledge.className = 'resident-knowledge';
@@ -242,7 +270,7 @@
             } catch { message('削除できませんでした。', true); } finally { setBusy(false); }
           }).classList.add('settings-content-apitoken-btn-danger');
         }
-        function select(agent, fresh = false) { message(''); draft = agent ? structuredClone(agent) : null; baseline = fresh ? '' : JSON.stringify(draft); renderList(); renderForm(); }
+        function select(agent, fresh = false) { message(''); customModel = false; draft = agent ? structuredClone(agent) : null; baseline = fresh ? '' : JSON.stringify(draft); renderForm(); baselineCustomModel = customModel; renderList(); }
         modal.querySelector('.resident-add').onclick = () => transition(() => { select({ id: crypto.randomUUID(), engine: 'claude', model: '', name: '', role: '', persona: '', knowledge: [] }, true); editor.querySelector('#resident-name').focus(); });
         if (presets) {
           // 増やす操作をひとまとまりにし、一覧とは間隔を分ける。
@@ -250,7 +278,7 @@
           const add = modal.querySelector('.resident-add'); add.before(actions); actions.append(add);
           const presetButton = button(actions, presets.buttonLabel, () => {
             // 白紙の下書きの例外は、この一括追加の入口だけに限定する。
-            const blank = draft && !agents.some(a => a.id === draft.id) && !draft.name && !draft.role && !draft.persona && !draft.model && draft.engine === 'claude' && !draft.knowledge.length;
+            const blank = draft && !agents.some(a => a.id === draft.id) && !draft.name && !draft.role && !draft.persona && !draft.model && !customModel && draft.engine === 'claude' && !draft.knowledge.length;
             return transition(addPresets, false, blank);
           });
           presetButton.classList.add('resident-presets-add');

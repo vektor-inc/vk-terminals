@@ -39,20 +39,31 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await modal.getByLabel('名前（必須）', { exact: true }).fill('Wada');
     await expect(modal.locator('.resident-list button')).toHaveCSS('background-color', 'rgb(33, 38, 45)');
     await modal.getByLabel('役割', { exact: true }).fill('実装担当');
+    // 候補選択を保存し、エンジン切り替えでも他の欄とフォーカスを保つ。
+    await modal.getByLabel('モデル', { exact: true }).selectOption('sonnet');
+    await modal.getByLabel('エンジン', { exact: true }).focus();
+    await modal.getByLabel('エンジン', { exact: true }).selectOption('codex');
+    await expect(modal.getByLabel('エンジン', { exact: true })).toBeFocused();
+    await expect(modal.getByLabel('モデル', { exact: true })).toHaveValue('');
+    await expect(modal.getByLabel('役割', { exact: true })).toHaveValue('実装担当');
+    await modal.getByLabel('エンジン', { exact: true }).selectOption('claude');
+    await modal.getByLabel('モデル', { exact: true }).selectOption('__custom__');
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(modal.getByLabel('モデル名', { exact: true })).toHaveAttribute('aria-invalid', 'true');
     // 不正なモデルは名前と同じ項目エラーになり、追加されない。
-    await modal.getByLabel('モデル', { exact: true }).fill('invalid model');
+    await modal.getByLabel('モデル名', { exact: true }).fill('invalid model');
     await modal.getByRole('button', { name: '保存', exact: true }).click();
     await expect(modal.getByText('モデル名の形式を確認してください。', { exact: true })).toBeVisible();
-    await expect(modal.getByLabel('モデル', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+    await expect(modal.getByLabel('モデル名', { exact: true })).toHaveAttribute('aria-invalid', 'true');
     expect(await win.evaluate(async () => (await window.VKIpc.invoke('resident-agents:read')).agents)).toHaveLength(0);
-    await modal.getByLabel('モデル', { exact: true }).fill('claude-sonnet-4-6');
+    await modal.getByLabel('モデル名', { exact: true }).fill('claude-sonnet-4-6');
     await modal.getByRole('button', { name: '保存', exact: true }).click();
     await expect(modal.locator('.settings-msg')).toHaveText('保存しました。');
     await win.keyboard.press('Escape');
     await expect(modal).toHaveCount(0);
     await win.locator('.resident-open').click();
     await modal.locator('.resident-list button').filter({ hasText: 'Wada' }).click();
-    await expect(modal.getByLabel('モデル', { exact: true })).toHaveValue('claude-sonnet-4-6');
+    await expect(modal.getByLabel('モデル名', { exact: true })).toHaveValue('claude-sonnet-4-6');
     // 知識なしでも保存でき、Tab は定義モーダルから抜けない。
     for (let i = 0; i < 18; i++) {
       await win.keyboard.press('Tab');
@@ -133,7 +144,7 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     await expect(win.locator('.resident-modal .settings-msg')).toHaveText('');
     await expect(win.locator('#knowledge-0-path')).toHaveValue(correctedPath);
     await expect(win.getByLabel('ペルソナ', { exact: true })).toHaveValue('丁寧');
-    await expect(win.getByLabel('モデル', { exact: true })).toHaveValue('claude-sonnet-4-6');
+    await expect(win.getByLabel('モデル名', { exact: true })).toHaveValue('claude-sonnet-4-6');
     await win.locator('.resident-modal').getByRole('button', { name: '削除', exact: true }).click();
     await expect(win.getByRole('button', { name: 'キャンセル', exact: true }).last()).toBeFocused();
     await expect(win.locator('#resident-confirm-title')).toHaveClass('confirm-title');
@@ -171,7 +182,8 @@ test('長い名前とモデル名を持つ複製を一覧の列内で折り返�
     const modal = win.locator('.resident-modal');
     await modal.getByRole('button', { name: '追加', exact: true }).click();
     await modal.getByLabel('名前（必須）', { exact: true }).fill('Wada Reviewer');
-    await modal.getByLabel('モデル', { exact: true }).fill('claude-sonnet-4-6-20260101');
+    await modal.getByLabel('モデル', { exact: true }).selectOption('__custom__');
+    await modal.getByLabel('モデル名', { exact: true }).fill('claude-sonnet-4-6-20260101');
     await modal.getByRole('button', { name: '保存', exact: true }).click();
     // コピーを保存してから元を再度複製し、「のコピー 2」と未保存表示を生成する。
     await modal.getByRole('button', { name: '複製', exact: true }).click();
@@ -302,4 +314,28 @@ test('定義への入口は「常駐エージェント」の枠の中の最後�
     await win.locator('.resident-open').click();
     await expect(win.locator('.resident-modal')).toBeVisible();
   } finally { if (running) await closeApp(running); }
+});
+
+// @title モデル候補の選択と保存
+// @check 実際のプルダウンで選んだモデルが再表示後も選択される。
+test('プルダウンのモデルを保存して開き直す', async () => {
+  let running;
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-model-e2e-' });
+    const win = running.win;
+    await win.locator('#settings-btn').click();
+    await win.locator('.resident-open').click();
+    const modal = win.locator('.resident-modal');
+    await modal.getByRole('button', { name: '追加', exact: true }).click();
+    await modal.getByLabel('名前（必須）', { exact: true }).fill('モデル選択');
+    await modal.getByLabel('モデル', { exact: true }).selectOption('opus');
+    await modal.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(modal.locator('.settings-msg')).toHaveText('保存しました。');
+    await win.keyboard.press('Escape');
+    await win.locator('.resident-open').click();
+    await expect(modal.getByLabel('モデル', { exact: true })).toHaveValue('opus');
+    await expect(modal.getByLabel('モデル名', { exact: true })).toBeHidden();
+  } finally {
+    if (running) await closeApp(running);
+  }
 });

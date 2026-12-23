@@ -33,6 +33,25 @@ function containsUserTerminalInput(input) {
   return input.replace(TERMINAL_AUTOMATIC_INPUT_PATTERN, '').length > 0;
 }
 
+/** 確認への回答になりうる入力か判定する。曖昧な制御入力は回答として扱う。 */
+function isSubmitTerminalInput(input, { kind } = {}) {
+  if (kind === 'drop') return false;
+  if (kind === 'api') return true;
+  if (typeof input !== 'string') return input != null;
+  const data = input.replace(TERMINAL_AUTOMATIC_INPUT_PATTERN, '');
+  if (!data) return false;
+  // 貼り付けでは単独の数字も文章の一部。改行を含む場合だけ回答とする。
+  if (kind === 'paste' || data.startsWith('\x1b[200~')) return /[\r\n]/.test(data);
+  if (/[\r\n\x03\x04]/.test(data) || /^(?:\x1b|[0-9yn])$/i.test(data)) return true;
+  // kitty/CSI u と modifyOtherKeys の Enter。Shift のビットを含むものは改行。
+  const enter = data.match(/^\x1b\[13(?::[0-9:]*)?(?:;([0-9]+)(?::[123])?)?u$/)
+    || data.match(/^\x1b\[27;([0-9]+);13~$/);
+  if (enter) return !((Number(enter[1] || 1) - 1) & 1);
+  if (/^\x1b(?:\[[0-9;]*[ABCDHF~]|O[ABCDHF])$/.test(data)) return false;
+  // 通常の文字列は打ちかけ。未知の制御列は終了通知を欠かさない側へ倒す。
+  return /[\x00-\x1f\x7f]/.test(data);
+}
+
 // 端末の問い合わせ（DSR・DA・DECRQM・kitty キーボード・OSC 色）への応答だけ。
 // フォーカス通知は別判定で採り直し対象にする。マウス通知は対象外。
 const TERMINAL_QUERY_REPLY_PATTERN = new RegExp([
@@ -93,5 +112,5 @@ function createUserInputRevisions() {
   };
 }
 
-return { containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, createUserInputRevisions };
+return { isSubmitTerminalInput, containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, createUserInputRevisions };
 });

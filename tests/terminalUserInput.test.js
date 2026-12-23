@@ -69,3 +69,18 @@ test('issue #540: フォーカス通知だけを静止後の採り直し対象�
     assert.equal(isTerminalFocusNotificationOnly(other), false, JSON.stringify(other));
   }
 });
+
+// 入力の形と経路を掛け合わせ、既存の利用者入力判定とは独立に確かめる。
+for (const [data, kind, expected] of [
+  ['\r', undefined, true], ['\n', undefined, true], ['\x1b', undefined, true],
+  ['\x03', undefined, true], ['\x04', undefined, true],
+  ...['0', '9', 'y', 'Y', 'n', 'N'].map(x => [x, undefined, true]),
+  ...['a', 'yes', '12', '日本語', '\x1b[B', '\x1bOA', '\x1b[13;2u', '\x1b[13;2:1u', '\x1b[27;2;13~', '\x1b[I', '\x1b[<0;1;1M', '\x1b[0n'].map(x => [x, undefined, false]),
+  ...['\x1b[13u', '\x1b[13;1u', '\x1b[13;1:1u', '\x1b[13:13;1u', '\x1b[27;1;13~', '\x1b[99z'].map(x => [x, undefined, true]),
+  ['1', 'paste', false], ['y', 'paste', false], ['文', 'paste', false],
+  ['文\n次', 'paste', true], ['\x1b[200~1\x1b[201~', undefined, false],
+  ['\x1b[200~文\n次\x1b[201~', undefined, true],
+  ['1', 'drop', false], [null, 'api', true], ['', 'api', true],
+]) test(`回答入力 ${JSON.stringify(data)} / ${kind}: ${expected}`, () => {
+  assert.equal(require('../utils/terminalUserInput').isSubmitTerminalInput(data, { kind }), expected);
+});

@@ -48,7 +48,11 @@ function advanceWaiting(tracking, current, at) {
   const transientIdle = current.state === 'idle'
     && [current.lastOutputTime, current.lastInputTime].some(time => Number.isFinite(time)
       && at - time <= RESIZE_REDRAW_WINDOW_MS);
-  return { tracking, hold: transientIdle };
+  // 打ちかけのエコーで確認文が消えても、回答前なら記録を保つ。
+  const draftOnly = current.state === 'idle' && Number.isFinite(current.lastSubmitInputAt)
+    && current.lastInputTime > tracking.recordedAt && current.lastSubmitInputAt <= tracking.recordedAt
+    && !(current.lastWorkOutputAt > current.lastInputTime);
+  return { tracking, hold: transientIdle || draftOnly };
 }
 
 // 旧版の記録では両項目が無い。新しい項目は本体・配達待ちの追跡の両方で検査する。
@@ -114,7 +118,7 @@ function createResidentPaneWatch({ files, getStates, isOpen, isResident, isStopp
     const current = readPane(states, pane, 20, { isOpen, isResident });
     const redrawOnlyRunning = current.state === 'running' && source?.resizeRedrawOnly === true && !source.backgroundWorkRunning;
     const undetermined = redrawOnlyRunning || (source?.restoreReplayPending === true && !source.backgroundWorkRunning);
-    return { ...current, undetermined, redrawOnlyRunning, lastOutputTime: source?.lastOutputTime, lastInputTime: source?.lastInputTime, lastWorkOutputAt: source?.lastWorkOutputAt, engine: source?.engine };
+    return { ...current, undetermined, redrawOnlyRunning, lastOutputTime: source?.lastOutputTime, lastInputTime: source?.lastInputTime, lastWorkOutputAt: source?.lastWorkOutputAt, lastSubmitInputAt: source?.lastSubmitInputAt, engine: source?.engine };
   };
   function entries(id) {
     if (!owners.has(id)) {

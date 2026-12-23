@@ -4368,7 +4368,7 @@ ipcMain.on('terminal:report-states', (event, states) => {
   // 見守り専用の印は外部 API・状態ファイルへ公開しない。
   states = Object.fromEntries(Object.entries(states || {}).map(([id, value]) => {
     if (!value || typeof value !== 'object') return [id, value];
-    const { resizeRedrawOnly, restoreReplayPending, ...state } = value;
+    const { resizeRedrawOnly, restoreReplayPending, lastWorkOutputAt, lastSubmitInputAt, ...state } = value;
     return [id, state];
   }));
   cachedStates = states;

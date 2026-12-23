@@ -2013,10 +2013,11 @@ function readBackgroundAgents(t) {
 // 入力（ユーザー入力・ドロップ送信・API 送信）があったペインのローカル入力待ち状態を解除する。
 // waiting の即時解除経路（もう一方は checkWaiting() の「出力が流れている最中の非マッチ」）。
 // externalWaiting は外部の明示 false push だけで解除する。
-function markPaneInput(paneId, { userInput = true } = {}) {
+function markPaneInput(paneId, { userInput = true, submitInput = false } = {}) {
   const t = terminals[paneId];
   if (!t) return;
   t.lastInputTime = Date.now();
+  if (submitInput) t.lastSubmitInputAt = t.lastInputTime;
   if (userInput) {
     t.resizeRedrawAt = 0;
     t.lastUserInputAt = t.lastInputTime;
@@ -2224,7 +2225,8 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
   function sendTerminalInput(data, kind) {
     if (kind === 'paste') VKIpc.send('terminal:input', termId, data, 'paste');
     else VKIpc.send('terminal:input', termId, data);
-    markPaneInput(paneId, { userInput: window.VKTerminalUserInput.containsUserTerminalInput(data) });
+    markPaneInput(paneId, { userInput: window.VKTerminalUserInput.containsUserTerminalInput(data),
+      submitInput: window.VKTerminalUserInput.isSubmitTerminalInput(data, { kind }) });
   }
 
   // Shift+Enter を改行として送信（Claude Code の keybindings.json 対応）
@@ -2389,6 +2391,7 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     recentLines: '',
     lastOutputTime: Date.now(),
     lastInputTime: 0,
+    lastSubmitInputAt: 0,
     // taskTitle: xterm の OSC 0/2 由来のタイトル（claude TUI 等が継続的に発行する）
     // apiTitle:  HTTP API（POST /api/set-title）で明示的にセットされたタイトル
     // apiUrl:    HTTP API（POST /api/set-title）で渡された URL（issue #29）。
@@ -10522,6 +10525,7 @@ setInterval(() => {
       lastOutputTime: t.lastOutputTime,
       lastInputTime: t.lastInputTime,
       lastWorkOutputAt: t.lastWorkOutputAt,
+      lastSubmitInputAt: t.lastSubmitInputAt,
       resizeRedrawOnly: t.resizeRedrawOnly === true,
       restoreReplayPending: t.restoreReplayPending === true,
       // 入力待ちへの入力直後でアプリが画面を描き直していない間は、入力前の画面を返し、
@@ -10805,7 +10809,7 @@ VKIpc.on('terminal:set-lock', (termId, lock) => {
 VKIpc.on('terminal:auto-input', (termId) => {
   const paneId = Object.keys(terminals).find(k => terminals[k]?.termId === termId);
   if (!paneId) return;
-  markPaneInput(paneId);
+  markPaneInput(paneId, { submitInput: window.VKTerminalUserInput.isSubmitTerminalInput(null, { kind: 'api' }) });
   const paneEl = document.querySelector(`.pane[data-id="${paneId}"]`);
   if (!paneEl) return;
   const badge = paneEl.querySelector('.auto-input-badge');

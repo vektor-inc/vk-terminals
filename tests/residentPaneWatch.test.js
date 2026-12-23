@@ -148,7 +148,6 @@ test('保存先のリンクと、配達中のまま残った記録を再配達�
   assert.equal(warnings.length, 1);
 });
 
-
 test('知らせが無い間は、登録の有無によらず常駐の配達可否を問い合わせない', async t => {
   const f = fixture(t); let calls = 0;
   f.deps.canDeliver = async () => { calls++; return { ok: true }; };
@@ -918,3 +917,24 @@ for (const location of ['root', 'rearm']) for (const value of [{ resumed: 'true'
     assert.deepEqual(createWatchFiles(f.directory, { warn() {} }).load('one'), []);
   });
 }
+
+// 過去の報告・項目の無い版・報告間で隠れた作業を含め、回答判定の境界を確かめる。
+for (const [name, report, expected] of [
+  ['入力が停止より前', { status: 'idle', lastInputTime: 9000, lastSubmitInputAt: 0 }, 1],
+  ['回答時刻が無い旧版', { status: 'idle', lastInputTime: 20000 }, 1],
+  ['回答時刻が文字列', { status: 'idle', lastInputTime: 20000, lastSubmitInputAt: '0' }, 1],
+  ['作業出力後に矢印', { status: 'waiting', lastLines: 'Do you want to proceed?', lastInputTime: 21000, lastWorkOutputAt: 20000, lastSubmitInputAt: 0 }, 0],
+  ['打ちかけ後も処理中なら再開', { status: 'running', lastInputTime: 20000, lastSubmitInputAt: 0 }, 1],
+]) test(`回答時刻の境界: ${name}`, async t => {
+  const f = fixture(t); let clock = 10000; f.control.ready = true;
+  const watch = createResidentPaneWatch({ ...f.deps, now: () => clock });
+  watch.registerWork('one', '6');
+  Object.assign(f.states[0], { status: 'waiting', lastLines: 'Do you want to proceed?' });
+  watch.observe(); await watch.pump();
+  clock = 40000;
+  Object.assign(f.states[0], { lastLines: '終了', ...report });
+  watch.observe();
+  if (report.status === 'running') { f.states[0].status = 'idle'; watch.observe(); }
+  await watch.pump();
+  assert.equal(f.control.deliveries.length, 1 + expected);
+});

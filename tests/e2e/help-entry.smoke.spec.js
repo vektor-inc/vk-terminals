@@ -55,8 +55,8 @@ test.describe.serial('組み込みヘルプの共有起動', () => {
     await sharedHelp.app.evaluate(({ shell }) => { global.originalHelpOpenExternal = shell.openExternal; });
   });
   test.afterAll(async () => {
-    if (sharedHelp) await closeApp(sharedHelp);
-    if (sharedHelpRoot) fs.rmSync(sharedHelpRoot, { recursive: true, force: true });
+    try { if (sharedHelp) await closeApp(sharedHelp); }
+    finally { if (sharedHelpRoot) fs.rmSync(sharedHelpRoot, { recursive: true, force: true }); }
   });
 test('前ページの画像読み込み中でも案内を開いて設定を閉じる', async () => {
   const root = sharedHelpRoot;
@@ -101,14 +101,17 @@ test('前ページの画像読み込み中でも案内を開いて設定を閉�
     if (imageResponse && !imageResponse.destroyed) imageResponse.end();
     if (pageResponse && !pageResponse.destroyed) pageResponse.end('</body></html>');
     fs.writeFileSync(path.join(sharedHelpRoot, 'status.json'), '{}');
-    if (launched) {
-      await launched.app.evaluate(({ shell }) => { shell.openExternal = global.originalHelpOpenExternal; });
-      // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
-      await launched.win.reload();
-      await launched.win.waitForSelector('#sidebar');
-      await resetSharedBrowser(launched);
+    try {
+      if (launched) {
+        await launched.app.evaluate(({ shell }) => { shell.openExternal = global.originalHelpOpenExternal; });
+        // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+      }
+    } finally {
+      await new Promise((resolve) => previousPage.close(resolve));
     }
-    await new Promise((resolve) => previousPage.close(resolve));
 
   }
 });
@@ -658,15 +661,17 @@ test('使い方・ヘルプ: 確認失敗の再確認、未保存キャンセル
     expect(await win.evaluate(() => tree.stashOrder.length)).toBe(0);
   } finally {
     fs.writeFileSync(path.join(sharedHelpRoot, 'status.json'), '{}');
-    if (launched) {
-      await launched.app.evaluate(({ shell }) => { shell.openExternal = global.originalHelpOpenExternal; });
-      // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
-      await launched.win.reload();
-      await launched.win.waitForSelector('#sidebar');
-      await resetSharedBrowser(launched);
+    try {
+      if (launched) {
+        await launched.app.evaluate(({ shell }) => { shell.openExternal = global.originalHelpOpenExternal; });
+        // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+      }
+    } finally {
+      await new Promise((resolve) => linkedPage.close(resolve));
     }
-
-    await new Promise((resolve) => linkedPage.close(resolve));
   }
 });
 

@@ -112,7 +112,8 @@ test.describe.serial('設定パネルの説明タブ「モバイルから確認�
       port: apiPort,
       prefix: 'vk-terminals-e2e-mobile-guide-',
     }));
-    initialViewport = win.viewportSize();
+    // Electron は既定 viewport を持たないため、実際の描画寸法を控える。
+    initialViewport = await win.evaluate(() => ({ width: innerWidth, height: innerHeight }));
     initialStorage = await win.evaluate(() => ({ ...localStorage }));
   });
 
@@ -138,7 +139,7 @@ test.describe.serial('設定パネルの説明タブ「モバイルから確認�
       localStorage.clear();
       for (const [key, value] of Object.entries(storage)) localStorage.setItem(key, value);
     }, initialStorage);
-    if (initialViewport) await win.setViewportSize(initialViewport);
+    await win.setViewportSize(initialViewport);
     await win.reload();
     await win.waitForSelector('#sidebar', { state: 'attached' });
     const restored = await win.evaluate(() => window.VKIpc.invoke('settings:save', {
@@ -917,7 +918,7 @@ test.describe.serial('設定パネルの説明タブ「モバイルから確認�
       }
     } finally {
       await restoreInvoke(win);
-      if (initialViewport) await win.setViewportSize(initialViewport);
+      await win.setViewportSize(initialViewport);
     }
   });
 

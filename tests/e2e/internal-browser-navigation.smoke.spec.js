@@ -16,8 +16,8 @@ const test = base.extend({
       await expect.poll(() => electronApp.evaluate(() => !!globalThis.navigationReady)).toBe(true);
       await use(electronApp);
     } finally {
-      await electronApp.close();
-      fs.rmSync(entryRoot, { recursive: true, force: true });
+      try { await electronApp.close(); }
+      finally { fs.rmSync(entryRoot, { recursive: true, force: true }); }
     }
   }, { scope: 'worker' }],
   // プロセスのみ共有し、ウィンドウ・状態列・画像ゲートはケースごとに作り直す。
@@ -136,16 +136,27 @@ const test = base.extend({
             url: globalThis.browserTest?.contents()?.getURL(),
           }));
           await testInfo.attach('navigation-trace', { body: JSON.stringify(diagnostics, null, 2), contentType: 'application/json' });
-        } catch { /* Electron 自体が終了した場合も後片付けを続ける。 */ }
+        } catch (error) { console.error('navigation diagnostics failed:', error); }
       }
-      await electronApp.evaluate(({ BrowserWindow }) => {
-        globalThis.browserTest?.dispose();
-        BrowserWindow.getAllWindows().forEach(window => window.destroy());
-        delete globalThis.browserTest;
-      });
-      server.closeAllConnections();
-      if (server.listening) await new Promise(resolve => server.close(resolve));
-      fs.rmSync(temporary, { recursive: true, force: true });
+      // Electron が終了していても、サーバーと一時フォルダは必ず回収する。
+      try {
+        await electronApp.evaluate(({ BrowserWindow }) => {
+          globalThis.browserTest?.dispose();
+          BrowserWindow.getAllWindows().forEach(window => window.destroy());
+          delete globalThis.browserTest;
+        });
+      } catch (error) {
+        console.error('navigation cleanup failed:', error);
+        // テスト本体の失敗を保持し、成功時の後始末失敗はテストを失敗させる。
+        if (testInfo.status === 'passed') throw error;
+      } finally {
+        try {
+          server.closeAllConnections();
+          if (server.listening) await new Promise(resolve => server.close(resolve));
+        } finally {
+          fs.rmSync(temporary, { recursive: true, force: true });
+        }
+      }
     }
   },
 });

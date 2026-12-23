@@ -28,8 +28,8 @@ test.describe.serial('追加リストの共有起動', () => {
     shared = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-addon-shared-', config: { addonWidgetsPath: path.join(sharedRoot, 'addons'), addonWidgetIds: ['project'] }, env: { PATH: `${path.join(sharedRoot, 'bin')}${path.delimiter}${process.env.PATH}`, VK_ADDON_E2E_CAPTURE: path.join(sharedRoot, 'calls.jsonl') } });
   });
   test.afterAll(async () => {
-    if (shared) await closeApp(shared);
-    if (sharedRoot) fs.rmSync(sharedRoot, { recursive: true, force: true });
+    try { if (shared) await closeApp(shared); }
+    finally { if (sharedRoot) fs.rmSync(sharedRoot, { recursive: true, force: true }); }
   });
 test('追加リストのカードを確認して新しい作業ペインを開く', async () => {
   const fixtures = sharedRoot;
@@ -84,14 +84,17 @@ test('追加リストのカードを確認して新しい作業ペインを開�
     expect(call.args).not.toContain('EVIL_PROMPT');
   } finally {
     fs.writeFileSync(path.join(sharedRoot, 'addons/project.json'), JSON.stringify(declaration(path.join(sharedRoot, 'work'))));
-    if (launched) {
-      // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
-      await launched.win.reload();
-      await launched.win.waitForSelector('#sidebar');
-      await resetSharedBrowser(launched);
-      await expect(launched.win.locator('#addon-widget-project .sidebar-section-label')).toHaveText('プロジェクト一覧');
+    try {
+      if (launched) {
+        // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+        await expect(launched.win.locator('#addon-widget-project .sidebar-section-label')).toHaveText('プロジェクト一覧');
+      }
+    } finally {
+      fs.rmSync(path.join(fixtures, 'calls.jsonl'), { force: true });
     }
-    fs.rmSync(path.join(fixtures, 'calls.jsonl'), { force: true });
   }
 });
 
@@ -140,14 +143,17 @@ test('宣言更新後もリンクと開閉ボタンのフォーカスと開閉�
     await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   } finally {
     fs.writeFileSync(path.join(sharedRoot, 'addons/project.json'), JSON.stringify(declaration(path.join(sharedRoot, 'work'))));
-    if (launched) {
-      // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
-      await launched.win.reload();
-      await launched.win.waitForSelector('#sidebar');
-      await resetSharedBrowser(launched);
-      await expect(launched.win.locator('#addon-widget-project .sidebar-section-label')).toHaveText('プロジェクト一覧');
+    try {
+      if (launched) {
+        // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+        await expect(launched.win.locator('#addon-widget-project .sidebar-section-label')).toHaveText('プロジェクト一覧');
+      }
+    } finally {
+      fs.rmSync(path.join(fixtures, 'calls.jsonl'), { force: true });
     }
-    fs.rmSync(path.join(fixtures, 'calls.jsonl'), { force: true });
   }
 });
 
@@ -180,14 +186,17 @@ test('確認後に宣言の内容が変わると作業ペインを起動しな�
     await expect.poll(() => fs.existsSync(capture)).toBe(false);
   } finally {
     fs.writeFileSync(path.join(sharedRoot, 'addons/project.json'), JSON.stringify(declaration(path.join(sharedRoot, 'work'))));
-    if (launched) {
-      // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
-      await launched.win.reload();
-      await launched.win.waitForSelector('#sidebar');
-      await resetSharedBrowser(launched);
-      await expect(launched.win.locator('#addon-widget-project .sidebar-section-label')).toHaveText('プロジェクト一覧');
+    try {
+      if (launched) {
+        // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+        await expect(launched.win.locator('#addon-widget-project .sidebar-section-label')).toHaveText('プロジェクト一覧');
+      }
+    } finally {
+      fs.rmSync(path.join(fixtures, 'calls.jsonl'), { force: true });
     }
-    fs.rmSync(path.join(fixtures, 'calls.jsonl'), { force: true });
   }
 });
 

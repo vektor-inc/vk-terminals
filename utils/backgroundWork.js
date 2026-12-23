@@ -43,6 +43,16 @@ function isFsmonitorCommand(command) {
   return /^(?:\/[^\s]+\/)?git\s(?:.*\s)?fsmonitor--daemon\s+run$/.test(command);
 }
 
+// Claude Code の既知の管理用・待機用の起動形だけを認める。
+function isClaudeManagementCommand(command) {
+  if (typeof command !== 'string') return false;
+  const match = /^(?:\/[^\s]+\/)?claude\s+(.+)$/.exec(command);
+  if (!match) return false;
+  return /^daemon run --origin transient --spawned-by \{.+\}$/.test(match[1])
+    || /^bg-spare --bg-spare \/tmp\/cc-daemon-[^\s]+\/spare\/[^\s]+\.claim\.sock$/.test(match[1])
+    || /^bg-pty-host --bg-pty-host \/tmp\/cc-daemon-[^\s]+\/spare\/[^\s]+\.pty\.sock \d+ \d+ -- (?:\/[^\s]+\/)?claude --bg-spare \/tmp\/cc-daemon-[^\s]+\/spare\/[^\s]+\.claim\.sock$/.test(match[1]);
+}
+
 // 同じ PID でも開始時刻が変われば、次の確認から数え直す。
 function inspectBackgroundProcesses(snapshot, processes, previous = new Set(), commands = new Map()) {
   if (!snapshot || !processes || snapshot.state !== 'running') return { alive: false, candidates: new Set(), running: false };
@@ -55,9 +65,15 @@ function inspectBackgroundProcesses(snapshot, processes, previous = new Set(), c
     const started = Date.parse(p.lstart);
     return details && Number.isFinite(started) && started === Date.parse(details.lstart) && isFsmonitorCommand(details.command);
   });
+  // 管理用プロセスの子孫には本物の作業が付くため、本人だけを除外する。
+  const management = new Set([...processes.values()].filter(p => {
+    const details = commands.get(p.pid);
+    return details && Number.isFinite(Date.parse(p.lstart))
+      && Date.parse(p.lstart) === Date.parse(details.lstart) && isClaudeManagementCommand(details.command);
+  }).map(p => p.pid));
   const candidates = new Set();
   for (const p of processes.values()) {
-    if (/^[ZX]/.test(p.stat)) continue;
+    if (/^[ZX]/.test(p.stat) || management.has(p.pid)) continue;
     if (roots.some(root => p.pgid !== root.pgid && p.tpgid <= 0 && isDescendant(processes, p.pid, root.pid, root.lstart))) {
       if (ignored.some(parent => isDescendant(processes, p.pid, parent.pid, parent.lstart))) continue;
       candidates.add(`${p.pid}:${p.lstart}`);

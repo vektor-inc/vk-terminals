@@ -32,6 +32,8 @@ Claude Code の裏でコマンド（Codex の起動を含む）またはサブ�
 
 Git のファイル監視常駐 `git [任意の Git 引数 ...] fsmonitor--daemon run`、Claude Code がそれを起動する既知の watcher/stopper シェル、およびそれらの子孫は裏の作業として数えない。既知のシェル接頭辞を外した後、先頭が git 実行ファイル、末尾が `fsmonitor--daemon run` であるかを判定する。`ps` の引数は argv の空白連結なので、空白・引用符を含む設定値や `--literal-pathspecs` などの引数は個別に解釈しない。別のコマンドや名前付きサブエージェントは対象から外さない。共通のプロセス表は変更せず、候補 PID がある場合だけ `ps` で候補の開始時刻とコマンドラインを追加取得する（128 PID ごと、タイムアウト2秒、出力上限4 MiB）。追加取得の開始時刻は秒単位で厳密に一致した場合だけ除外に使う。取得失敗・欠落・開始時刻不一致では、実際の作業を見落とさないよう候補を数える。取得結果は次の poll に持ち越さない。
 
+Claude Code の管理用・待機用プロセスは、実行ファイル名が `claude` で、`daemon run --origin transient --spawned-by {...}`、`bg-pty-host --bg-pty-host /tmp/cc-daemon-…/spare/….pty.sock 行数 列数 -- <claudeのパス> --bg-spare /tmp/cc-daemon-…/spare/….claim.sock`、または `bg-spare --bg-spare /tmp/cc-daemon-…/spare/….claim.sock` の既知の形に一致した本人だけを除外する。追加取得の開始時刻が厳密に一致する場合に限る。子孫は除外せず、会話を引き取った bg-spare の子孫でコマンドが動けば作業として数える。コマンド取得失敗・欠落・開始時刻不一致では数える。
+
 常駐 MCP サーバー・caffeinate は実測上 Claude Code と同じプロセスグループに属するため対象外。`ps` 失敗はコマンドの実行中の根拠にしないが、フックで記録済みのサブエージェントは維持する。親の同定失敗時は解除する。コマンドは生存を直接確認するため10分の上限を適用しない。消滅は次の定期確認で解除する。
 
 ## サブエージェントの検知

@@ -2362,16 +2362,18 @@ function sidebarWidget(t, local) {
   const dom = new JSDOM(`<section><div class="task-list-title-text"></div><div class="task-list-filter-row"><div class="task-list-keyword-box"></div><button class="task-list-keyword-clear"></button><select class="task-list-assignee-filter"></select></div><div class="task-list-live"></div><div id="groups"></div></section>`, { runScripts: 'outside-only' });
   t.after(() => dom.window.close());
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
-  const start = source.indexOf('function updateWidgetTitleLink(');
+  const start = source.indexOf('function deriveWidgetIssuesListUrl(');
   const end = source.indexOf('\n}', source.indexOf('function updateWidgetFilter(', start)) + 2;
   dom.window.eval(`let taskKeyword = ''; let taskCountTimer = null; const ASSIGNEE_OPTION_FIELD_SEP = '|'; const ASSIGNEE_OPTION_ITEM_SEP = ';'; ${source.slice(start, end)}`);
+  dom.window.widgetContract = contract;
+  dom.window.resolveQueueIssuesListUrl = require('../renderer/taskQueueLink').resolveQueueIssuesListUrl;
   const document = dom.window.document;
   const section = document.querySelector('section');
   const groupsEl = document.querySelector('#groups');
   const widget = sanitized([{ id: 'g', label: '待機', items: [{ id: local ? '401' : '301', title: local ? 'ローカルモードのタスク' : '他人のタスク', assignee: 'wada', links: local ? [] : [{ rel: 'queue', url: 'https://example.com/issues/301', label: '開く' }] }] }], { viewer: local ? null : 'me' });
   const view = createTaskWidgetView({ doc: document, groupsEl, contract, getFilterMode: () => 'self', isSafeExternalUrl: () => true });
   const info = view.render(widget, { now: Date.parse('2026-07-21T00:00:10Z') });
-  dom.window.updateWidgetTitleLink(section, local ? null : 'https://example.com/issues');
+  dom.window.updateWidgetTitleLink(section, dom.window.deriveWidgetIssuesListUrl(widget));
   dom.window.updateWidgetFilter(section, info);
   return section;
 }

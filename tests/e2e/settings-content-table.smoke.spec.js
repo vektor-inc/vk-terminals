@@ -74,7 +74,7 @@ test.describe.serial('外部定義の共有起動（issue #791）', () => {
     fs.copyFileSync(descriptorPath, sharedDescriptorPath);
     // 最初の表定義を配置してから起動し、以降は同じパスの内容だけを入れ替える。
     if (!shared) {
-      shared = await launchAppAndWait({ port: await getFreePort(), env: { VK_TERMINALS_SETTINGS: sharedDescriptorPath } });
+      shared = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-terminals-e2e-shared-settings-', env: { VK_TERMINALS_SETTINGS: sharedDescriptorPath } });
     }
     return shared;
   }

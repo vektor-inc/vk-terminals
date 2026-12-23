@@ -78,7 +78,7 @@ test.describe.serial('外部定義の共有起動（issue #791）', () => {
     fs.copyFileSync(descriptorPath, sharedDescriptorPath);
     // 最初の定義を配置してから起動し、危険な外部定義での起動時 fallback も通す。
     if (!shared) {
-      shared = await launchAppAndWait({ port: await getFreePort(), env: { VK_TERMINALS_SETTINGS: sharedDescriptorPath } });
+      shared = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-terminals-e2e-shared-settings-', env: { VK_TERMINALS_SETTINGS: sharedDescriptorPath } });
       initialConfig = fs.readFileSync(path.join(shared.tmpHome, '.vk-terminals', 'config.json'));
     }
     return shared;

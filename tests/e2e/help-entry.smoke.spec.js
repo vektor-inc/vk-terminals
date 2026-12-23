@@ -362,7 +362,9 @@ test('使い方・ヘルプ: 確認失敗の再確認、未保存キャンセル
   fs.writeFileSync(statusFile, '{}');
   let launched;
   try {
-    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-help-', entry: path.resolve(__dirname, '../fixtures/embeddedHelpLauncher.js'), env: { VK_TEST_HELP_ROOT: root } });
+    launched = sharedHelp;
+    await launched.win.reload();
+    await launched.win.waitForSelector('#sidebar');
     const { win, app } = launched;
     await app.evaluate(({ shell }) => { global.helpDocumentUrls = []; shell.openExternal = async (url) => { global.helpDocumentUrls.push(url); }; });
     // 組み込みの入口だけに表示され、タブの無い設定画面にも着地できる。

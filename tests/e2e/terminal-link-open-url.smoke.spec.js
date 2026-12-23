@@ -22,33 +22,33 @@ const { closeApp, getFreePort, launchApp } = require('./helpers/electron-app');
 // `echo "<文字列>"` を打鍵させて xterm に描画させるため、@xterm/addon-web-links を
 // 使わない自前実装が「本物の描画結果」に対しても正しく動くことを見られる。
 
-async function postSend(port, input) {
+async function postSend(port, input, termId = '1') {
   const res = await fetch(`http://127.0.0.1:${port}/api/send`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ termId: '1', input }),
+    body: JSON.stringify({ termId, input }),
   });
   let body = null;
   try { body = await res.json(); } catch (_e) { /* 診断用 */ }
   return { res, body };
 }
 
-// termId "1" は起動時に renderer が作る最初のペインの PTY。登録前は 404 を返すため、
+// 指定した PTY は登録前に 404 を返すため、
 // 200 になるまで短くリトライする（他 spec の waitForPtyRegistration と同じ考え方）。
-async function waitForPtyRegistration(port) {
+async function waitForPtyRegistration(port, termId = '1') {
   const deadline = Date.now() + 20_000;
   let lastError = null;
   while (Date.now() < deadline) {
     try {
-      const { res, body } = await postSend(port, '');
+      const { res, body } = await postSend(port, '', termId);
       if (res.status === 200) return;
-      lastError = new Error(`terminal 1 not ready: ${JSON.stringify(body)}`);
+      lastError = new Error(`terminal ${termId} not ready: ${JSON.stringify(body)}`);
     } catch (e) {
       lastError = e;
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  throw lastError || new Error('terminal 1 was not registered in time');
+  throw lastError || new Error(`terminal ${termId} was not registered in time`);
 }
 
 // pane-1 の可視バッファの各行を走査し、needle を含む行が現れるまで待つ。
@@ -267,6 +267,7 @@ test.describe.serial('ペイン内 URL の Cmd/Ctrl+クリック（issue #349 / 
   let tmpRoot;
   let port;
   let mac;
+  let termId;
 
   test.beforeAll(async () => {
     port = await getFreePort();
@@ -655,7 +656,10 @@ test.describe.serial('ペイン内 URL クリック: 未フォーカスのグリ
   // ペインと保存値を初期化し、同じ起動条件のアプリを使い回す。
   test.beforeAll(async () => {
     await resetSharedBrowser({ win });
-    await waitForPtyRegistration(port);
+    await win.waitForFunction(() => !!terminals['pane-1']?.termId);
+    // 再読込で main の端末番号は進むため、作り直したペインの送信先を使う。
+    termId = await win.evaluate(() => terminals['pane-1'].termId);
+    await waitForPtyRegistration(port, termId);
   });
 
 
@@ -671,7 +675,7 @@ test.describe.serial('ペイン内 URL クリック: 未フォーカスのグリ
     await expect(win.locator('.pane[data-id="pane-1"]')).not.toHaveClass(/\bfocused\b/);
 
     const url = 'https://example.com/vk-terminals-e2e-grid-unfocused';
-    await postSend(port, `echo "${url}"\r`);
+    await postSend(port, `echo "${url}"\r`, termId);
     await waitForBufferText(win, url, 'pane-1');
 
     const pos = await findTextPosition(win, url, 'pane-1');
@@ -695,7 +699,7 @@ test.describe.serial('ペイン内 URL クリック: 未フォーカスのグリ
     await expect(stashItem).not.toHaveClass(/\bfocused\b/);
 
     const url = 'https://example.com/600s';
-    await postSend(port, `echo "${url}"\r`);
+    await postSend(port, `echo "${url}"\r`, termId);
     await waitForBufferText(win, url, 'pane-1');
 
     const pos = await findTextPosition(win, url, 'pane-1', '.stash-item[data-id="pane-1"]');
@@ -714,7 +718,10 @@ test.describe.serial('ペイン内 URL クリック: 右・中・ダブルクリ
   // ペインと保存値を初期化し、同じ起動条件のアプリを使い回す。
   test.beforeAll(async () => {
     await resetSharedBrowser({ win });
-    await waitForPtyRegistration(port);
+    await win.waitForFunction(() => !!terminals['pane-1']?.termId);
+    // 再読込で main の端末番号は進むため、作り直したペインの送信先を使う。
+    termId = await win.evaluate(() => terminals['pane-1'].termId);
+    await waitForPtyRegistration(port, termId);
   });
 
 
@@ -725,7 +732,7 @@ test.describe.serial('ペイン内 URL クリック: 右・中・ダブルクリ
 
   test('右クリックでは openExternal が呼ばれない（HIGH-1 の計測側回帰）', async () => {
     const url = 'https://example.com/vk-terminals-e2e-measurement-right-click';
-    await postSend(port, `echo "${url}"\r`);
+    await postSend(port, `echo "${url}"\r`, termId);
     await waitForBufferText(win, url);
 
     const pos = await findTextPosition(win, url);
@@ -738,7 +745,7 @@ test.describe.serial('ペイン内 URL クリック: 右・中・ダブルクリ
 
   test('中クリックでは選択メニューを表示せず openExternal も呼ばない', async () => {
     const url = 'https://example.com/vk-terminals-e2e-measurement-middle-click';
-    await postSend(port, `echo "${url}"\r`);
+    await postSend(port, `echo "${url}"\r`, termId);
     await waitForBufferText(win, url);
 
     const pos = await findTextPosition(win, url);
@@ -751,7 +758,7 @@ test.describe.serial('ペイン内 URL クリック: 右・中・ダブルクリ
 
   test('ダブルクリックの2回目では選択メニューを表示せず openExternal も呼ばない', async () => {
     const url = 'https://example.com/vk-terminals-e2e-measurement-double-click';
-    await postSend(port, `echo "${url}"\r`);
+    await postSend(port, `echo "${url}"\r`, termId);
     await waitForBufferText(win, url);
 
     const pos = await findTextPosition(win, url);
@@ -764,7 +771,7 @@ test.describe.serial('ペイン内 URL クリック: 右・中・ダブルクリ
 
   test('URL 内をドラッグ（20〜30px 相当・同一リンク内で完結）しても openExternal が呼ばれない（HIGH-2 の計測側回帰）', async () => {
     const url = 'https://example.com/vk-terminals-e2e-measurement-drag';
-    await postSend(port, `echo "${url}"\r`);
+    await postSend(port, `echo "${url}"\r`, termId);
     await waitForBufferText(win, url);
 
     const pos = await findTextPosition(win, url);

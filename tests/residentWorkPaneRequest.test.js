@@ -115,3 +115,8 @@ test('検査後のリンク差し替えでパス文字列だけの起動を安�
   assert.equal(require('../utils/residentWorkPaneRequest').revalidateWorkPaneDirectory(first.directory), false);
   assert.equal(resolveWorkPaneDirectory(target, { searchPaths: [root] }).ok, false);
 });
+
+test('既存の送信と同じく CRLF を改行へ正規化してから起動へ渡す', t => {
+  const { request } = fixture(t);
+  assert.equal(validateWorkPaneRequest({ ...request, text: '一行目\r\n二行目' }).text, '一行目\n二行目');
+});

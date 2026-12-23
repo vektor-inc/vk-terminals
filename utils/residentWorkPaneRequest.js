@@ -17,15 +17,16 @@ function validateWorkPaneRequest(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || Object.keys(value).some(key => !KEYS.has(key))
     || REQUIRED.some(key => !Object.hasOwn(value, key))) return null;
+  const message = typeof value.text === 'string' ? validateMessage(Buffer.from(value.text, 'utf8')) : 'message-invalid';
   if (typeof value.cwd !== 'string' || !path.isAbsolute(value.cwd) || SINGLE_LINE.test(value.cwd)
     || !isValidEngine(value.engine)
     || (value.model !== undefined && !isValidModelForEngine(value.engine, value.model))
-    || typeof value.text !== 'string' || typeof validateMessage(Buffer.from(value.text, 'utf8')) === 'string'
+    || typeof message === 'string'
     || typeof value.purpose !== 'string' || !value.purpose.trim() || Array.from(value.purpose).length > 80 || SINGLE_LINE.test(value.purpose)
     || typeof value.requestId !== 'string' || !ID.test(value.requestId)) return null;
   // 引数の順序や省略したモデルの表現が指紋を変えないよう、形を一つにそろえる。
   return { cwd: value.cwd, engine: value.engine, ...(value.model === undefined ? {} : { model: value.model }),
-    text: value.text, purpose: value.purpose, requestId: value.requestId };
+    text: message.text, purpose: value.purpose, requestId: value.requestId };
 }
 
 /** 設定全体を返さず、登録された検索先だけを上限付きで読む。読めない登録は使わない。 */

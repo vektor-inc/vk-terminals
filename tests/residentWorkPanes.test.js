@@ -33,7 +33,7 @@ test('中断した予約は開き直さず、起動失敗と閉鎖では枠を�
   assert.equal(f.saved()[0].phase, 'closed');
 });
 
-test('台帳は0600で保存し、本文を残さず、リンクに差し替えた台帳は拒否する', t => {
+test('台帳は0600で保存し、本文を残さず、リンクに差し替えた台帳は拒否する', async t => {
   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'work-ledger-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -41,5 +41,11 @@ test('台帳は0600で保存し、本文を残さず、リンクに差し替え�
   assert.deepEqual(files.load(), []); files.save([]);
   const file = path.join(directory, 'resident-agents/work-panes.json');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600); assert.deepEqual(files.load(), []);
+  const service = createResidentWorkPanes({ files, authorize: () => ({ ok: true, directory: { path: '/tmp' } }), alive: () => true,
+    create: async (source, input, directory, entry, bind) => { bind({ pane: '7' }); return { ok: true }; } });
+  const result = await service.open({ residentId: 'owner', name: '名前' }, { ...request, text: '保存してはいけない依頼本文' });
+  assert.equal(result.ok, true);
+  assert.equal(fs.readFileSync(file, 'utf8').includes('保存してはいけない依頼本文'), false);
+  assert.equal(files.load()[0].pane, '7');
   fs.renameSync(file, file + '.old'); fs.symlinkSync(file + '.old', file); assert.throws(() => files.load());
 });

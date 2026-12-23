@@ -377,13 +377,13 @@ test('停止・再起動・定義の削除・会話の切り替えで持ち主�
 
 // ---- MCP サーバー（常駐の CLI から見える入口） ----------------------------------------------------
 
-test('MCP サーバーは 6 つのツール（ペイン 3 つと相談ルーム 3 つ）だけを返し、本体の応答をそのまま渡す。資格情報は応答にもツール定義にも出ない', async t => {
+test('MCP サーバーは許可したツールだけを返し、本体の応答をそのまま渡す。資格情報は応答にもツール定義にも出ない', async t => {
   const f = await brokerFixture(t);
   const one = f.issue('one', TOKEN);
   const init = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }, one.file);
   assert.equal(init.result.protocolVersion, '2025-06-18');
   const tools = await mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, one.file);
-  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['git_history', 'git_diff', 'git_blame', 'read_github', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
   assert.ok(!JSON.stringify(tools).includes(one.credential));
   const list = await mcp.handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_panes', arguments: {} } }, one.file);
   assert.equal(list.result.isError, false);
@@ -575,7 +575,7 @@ test('A13 一時領域の親を渡せば、実アプリの置き場（データ�
 // ---- 起動引数 ---------------------------------------------------------------------------
 
 const ACCESS = { command: '/Applications/VK Terminals.app/Contents/MacOS/VK Terminals', script: '/Applications/VK Terminals.app/Contents/Resources/app.asar/utils/residentPaneMcp.js', accessFile: '/data/resident-agents/k-t.launch.access' };
-const TOOL_NAMES = ['open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads'];
+const TOOL_NAMES = ['git_history', 'git_diff', 'git_blame', 'read_github', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads'];
 
 test('Claude Code の起動引数は、入口のツール名だけを許可し、可変長の引数を = の形で渡す（後ろの位置引数を飲み込まない）', () => {
   const args = buildResidentArguments({ engine: 'claude', model: '', instructionsFile: '/i.md', sessionId: TOKEN, supportsSnapshot: true, paneAccess: ACCESS });
@@ -1836,7 +1836,7 @@ test('実際の MCP サーバー: 接続情報のファイルが無い状態で�
   const init = await server.call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   assert.equal(init.result.serverInfo.name, 'vk-terminals-panes');
   const list = await server.call('tools/list', {});
-  assert.deepEqual(list.result.tools.map(tool => tool.name), ['open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['git_history', 'git_diff', 'git_blame', 'read_github', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
   const before = await server.call('tools/call', { name: 'list_panes', arguments: {} });
   assert.equal(before.result.isError, true);
   assert.equal(before.result.content[0].text, mcp.UNAVAILABLE);
@@ -2003,4 +2003,45 @@ test('定義の保存先の読み取りは、画面の読み取りでも別の�
     store.read();
     assert.deepEqual(seen, [['a']]);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+
+test('履歴の本体受付は未知の鍵を拒否し、MCP の結果を返す直前にも送信元を検査する', async t => {
+  let called = 0; let expire = false;
+  let fixture;
+  fixture = await brokerFixture(t, { history: { close() {}, async read(operation, input) {
+    called += 1;
+    assert.equal(operation, 'history'); assert.equal(input.cwd, '/tmp');
+    if (expire) fixture.owners.clear();
+    return { ok: true, text: 'history-data' };
+  } } });
+  const one = fixture.issue('one', TOKEN);
+  const invalid = await request(one.socket, one.credential, '/history', { cwd: '/tmp', command: 'write' });
+  assert.equal(invalid.status, 400); assert.equal(called, 0);
+  let posts = 0;
+  const call = () => mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'git_history', arguments: { cwd: '/tmp' } } }, one.file, {
+    request: (...args) => { posts += 1; return mcp.post(...args); },
+  });
+  assert.match(JSON.stringify(await call()), /history-data/);
+  expire = true; posts = 0;
+  const result = await call();
+  // 読み取り後の失効を、そのまま MCP へ返す。認証の再試行で案内を失わない。
+  assert.equal(posts, 1);
+  assert.equal(result.result.isError, true);
+  assert.deepEqual(JSON.parse(result.result.content[0].text), { ok: false, reason: 'source-expired', message: REASONS['source-expired'], accepted: true });
+  assert.doesNotMatch(JSON.stringify(result), /history-data/);
+});
+
+test('issue #783: 受付でも表記を含む path に本体と同じ案内を返す', async t => {
+  const { createResidentHistory } = require('../utils/residentHistory');
+  const history = createResidentHistory(); t.after(() => history.close());
+  const f = await brokerFixture(t, { history });
+  const one = f.issue('one', TOKEN);
+  for (const operation of ['history', 'diff', 'blame']) {
+    const input = { cwd: '/tmp', path: 'au<U+200B>th.js' };
+    const response = await request(one.socket, one.credential, '/' + operation, input);
+    assert.equal(response.status, 400);
+    assert.match(response.value.message, /path に <U\+XXXX> の表記が含まれています/);
+    assert.equal(response.value.message, (await history.read(operation, input)).message);
+  }
 });

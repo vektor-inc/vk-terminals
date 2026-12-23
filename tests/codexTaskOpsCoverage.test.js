@@ -141,25 +141,33 @@ const skipReason = procedureAvailable ? false : `vk-agents の codex/vk-kore が
 function collectProcedureOperations(text) {
   const found = new Set();
   // 入口スクリプトの呼び出し（`GH_BIN/gh-read.sh pr-view ...` / `gh-read.sh --unset-token pr-view` の形）。
-  for (const match of text.matchAll(/(gh-read|gh-write|repo-prepare)\.sh\s+(?:--unset-token\s+)?([a-z][a-z-]*)/g)) found.add(`${match[1]}.sh ${match[2]}`);
+  for (const match of text.matchAll(/(gh-read|gh-write|repo-prepare)\.sh\s+(?:--unset-token\s+)?([a-z][a-z0-9-]*)/g)) found.add(`${match[1]}.sh ${match[2]}`);
   // 「読み取り:」「書き込み:」の箇条書き（入口の操作名の一覧。ここが操作名の正）。
   for (const line of text.split('\n')) {
     const listed = line.match(/^\s*- (読み取り|書き込み):(.*)$/);
     if (!listed) continue;
     const script = listed[1] === '読み取り' ? 'gh-read' : 'gh-write';
-    for (const token of listed[2].matchAll(/`([a-z]+(?:-[a-z]+)*)`/g)) found.add(`${script}.sh ${token[1]}`);
+    for (const token of listed[2].matchAll(/`([a-z][a-z0-9]*(?:-[a-z0-9]+)*)`/g)) found.add(`${script}.sh ${token[1]}`);
   }
   // 行内コードに書かれた素の gh コマンド（`gh pr merge <PR番号>` など）。「使わない」と禁止する文脈で書かれたものも拾うため、
   // 一覧では notApplicable に理由つきで入れる。
   for (const code of text.matchAll(/`([^`\n]+)`/g)) {
-    for (const match of code[1].matchAll(/\bgh (pr|issue|label|api|auth|repo) ([a-z][a-z-]*)/g)) found.add(`gh ${match[1]} ${match[2]}`);
+    for (const match of code[1].matchAll(/\bgh (pr|issue|label|api|auth|repo) ([a-z][a-z0-9-]*)/g)) found.add(`gh ${match[1]} ${match[2]}`);
   }
   // メンバー起動ランチャーのエンジン指定。
   for (const match of text.matchAll(/(?:run-member-agent\.sh|LAUNCH_BIN)\s+(--engine\s+(?:codex|claude)|--readonly|out-dir)/g)) found.add(`run-member-agent.sh ${match[1].replace(/\s+/g, ' ')}`);
   // 素の git（`git -C "<dir>" -c key=value <サブコマンド>` を含む）。
-  for (const match of text.matchAll(/\bgit\s+(?:-C\s+"[^"]*"\s+)?(?:-c\s+\S+\s+)*([a-z][a-z-]*)/g)) found.add(`git ${match[1]}`);
+  for (const match of text.matchAll(/\bgit\s+(?:-C\s+"[^"]*"\s+)?(?:-c\s+\S+\s+)*([a-z][a-z0-9-]*)/g)) found.add(`git ${match[1]}`);
   return found;
 }
+
+test('操作名の抽出: 途中の数字を呼び出しと箇条書きの両方で保持する', () => {
+  for (const text of [
+    'GH_BIN/gh-read.sh sub-issue-e2e owner/repo 783',
+    'gh-read.sh --unset-token sub-issue-e2e owner/repo 783',
+    '- 読み取り: `sub-issue-e2e`',
+  ]) assert.deepEqual([...collectProcedureOperations(text)], ['gh-read.sh sub-issue-e2e']);
+});
 
 // 一覧が持っている操作名。`gh-read.sh issue-view` のような完全一致と、`git diff` のようなサブコマンドの先頭一致の両方で数える。
 function listedOperationNames() {
@@ -201,7 +209,7 @@ function specificNeedles(entry) {
 // `git <サブコマンド>` は、collectProcedureOperations と同じく `git -C "<dir>" -c key=value <サブコマンド>` の形も一致にする。
 function lineHasNeedle(text, needle) {
   const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const git = needle.match(/^git ([a-z][a-z-]*)$/);
+  const git = needle.match(/^git ([a-z][a-z0-9-]*)$/);
   const body = git ? `\\bgit\\s+(?:-C\\s+"[^"]*"\\s+)?(?:-c\\s+\\S+\\s+)*${escape(git[1])}` : escape(needle);
   return new RegExp(`(?<![\\w-])${body}(?![\\w-])`).test(text);
 }

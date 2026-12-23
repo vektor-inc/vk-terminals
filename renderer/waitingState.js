@@ -228,6 +228,11 @@ const WAITING_ONSET_CONTEXT_CHARS = 24;
 //   /approve.*\(y\/n\)/i がどちらの実装でも走るため）。
 function findWaitingMatchDetail(cleanBuffer) {
   if (typeof cleanBuffer !== 'string' || cleanBuffer === '') return null;
+  if (hasCodexQuestionUi(cleanBuffer)) {
+    const buffer = cleanBuffer.trimEnd();
+    const index = buffer.lastIndexOf('\n') + 1;
+    return { raw: buffer.slice(index), index, buffer: cleanBuffer };
+  }
   let best = null;
   for (const pattern of WAITING_PATTERNS) {
     const m = pattern.exec(cleanBuffer);
@@ -240,6 +245,7 @@ function findWaitingMatchDetail(cleanBuffer) {
 
 function findStructuralWaitingMatch(cleanBuffer, { strict = false } = {}) {
   if (typeof cleanBuffer !== 'string' || cleanBuffer === '') return null;
+  if (hasCodexQuestionUi(cleanBuffer)) return cleanBuffer.trimEnd().split('\n').at(-1);
   const tailBuffer = cleanBuffer.split('\n').slice(-STRUCTURAL_WAITING_TAIL_LINES).join('\n');
   // Codex 0.178 の質問は、回答欄を開く前にも専用の操作案内を出す（#784）。
   const queuedQuestion = tailBuffer.match(CODEX_QUEUED_QUESTION);
@@ -487,25 +493,65 @@ function isOutputQuiescent({ now, lastOutputTime, quiescenceMs = WAITING_QUIESCE
   return now - (lastOutputTime || 0) >= quiescenceMs;
 }
 
-// 本文の許可文言を質問 UI と誤認すると、処理再開後も入力待ちが残る（#784）。
+// 現在画面の最下段を起点に、質問本体と専用フッターの組を認識する（#784）。
 function hasCodexQuestionUi(screen) {
-  // 本文中のコード引用は、操作できる質問として扱わない。
-  let fence = null;
-  const lines = screen.split('\n').map(line => {
-    const marker = line.match(/^[ \t]*(`{3,}|~{3,})/);
-    if (marker) { fence = fence === marker[1][0] ? null : fence || marker[1][0]; return '[code quote]'; }
-    return fence === null ? line : '[code quote]';
-  });
+  if (typeof screen !== 'string' || !screen.trim()) return false;
+  const lines = screen.trimEnd().split('\n');
   const tail = lines.slice(-STRUCTURAL_WAITING_TAIL_LINES).join('\n');
-  if (CODEX_QUEUED_QUESTION.test(tail)) return true;
-  while (lines.length && !lines.at(-1).trim()) lines.pop();
-  const footer = lines.pop()?.trim() || '';
-  if (!/^(?:enter[ \t]+submit[ \t]+⌃\][ \t]+skip[ \t]+⇧→[ \t]+main[ \t]+prompt|tab[ \t]+to[ \t]+add[ \t]+notes[ \t]*\|[ \t]*enter[ \t]+to[ \t]+submit[ \t]+answer[ \t]*\|[ \t]*esc[ \t]+to[ \t]+interrupt)$/i.test(footer)) return false;
-  // フッター直前の選択肢の塊だけを認める。
-  while (lines.length && !lines.at(-1).trim()) lines.pop();
-  let options = 0;
-  while (lines.length && /^[ \t]*(?:›[ \t]*)?\d+\.[ \t]+\S/.test(lines.at(-1))) { lines.pop(); options++; }
-  return options >= 2;
+  const queued = CODEX_QUEUED_QUESTION.exec(tail);
+  if (queued) {
+    // 折りたたみ後に残せるのはメイン入力欄だけ。引用終端や処理再開の本文を除く。
+    const after = tail.slice(queued.index + queued[0].length).trim();
+    if (!after || /^›[^\n]*(?:\n[ \t]*(?:GPT-[^\n]*|[·←?][^\n]*|))*$/i.test(after)) return true;
+  }
+
+  const tips = [
+    'tab to add notes', 'tab or esc to clear notes',
+    'enter to submit answer', 'enter to submit all',
+    '←/→ to navigate questions', '⌃p / ⌃n change question', 'esc to interrupt',
+  ];
+  const legacy = /^enter submit ⌃\] skip ⇧→ main prompt$/i;
+  const normalize = line => line.trim().replace(/[ \t]+/g, ' ').toLowerCase();
+  const isPart = part => /^option \d+\/\d+$/.test(part) || tips.includes(part)
+    || (part.endsWith('…') && part.length > 1 && tips.some(tip => tip.startsWith(part.slice(0, -1))));
+
+  // 公式は案内部品の間で改行する。幅による3行以上の折り返しも同じ文法で読む。
+  let start = lines.length;
+  const parts = [];
+  while (start > 0) {
+    const line = normalize(lines[start - 1]);
+    const row = line.split('|').map(part => part.trim());
+    if (legacy.test(line)) { parts.unshift(line); start--; break; }
+    if (!row.every(isPart)) break;
+    parts.unshift(...row);
+    start--;
+  }
+  if (start === lines.length) return false;
+  const body = lines.slice(0, start);
+  const heading = body.some(line => /^[ \t]*Question \d+\/\d+ \(\d+ unanswered\)(?: · auto-resolves in .+)?[ \t]*$/.test(line));
+  const submitted = parts.some(part => /^enter to submit (?:answer|all)$/.test(part) || legacy.test(part));
+  const truncatedSubmit = heading && parts.some(part => part.endsWith('…') && part.startsWith('enter to'));
+  if (!submitted && !truncatedSubmit) return false;
+  if (heading) return true;
+
+  // 見出しがない場合は、空行・深い字下げの続き行を含む選択肢の塊を要求する。
+  let count = 0;
+  let continuationIndent = Infinity;
+  for (let index = body.length - 1; index >= 0; index--) {
+    const line = body[index];
+    if (!line.trim()) continue;
+    const option = line.match(/^([ \t]*(?:›[ \t]*)?)\d+\.[ \t]+\S/);
+    if (option) {
+      if (continuationIndent <= option[1].length) return false;
+      count++;
+      continuationIndent = Infinity;
+    } else {
+      const indent = line.match(/^[ \t]*/)[0].length;
+      if (count >= 2 && indent === 0) break;
+      continuationIndent = Math.min(continuationIndent, indent);
+    }
+  }
+  return count >= 2;
 }
 
 // 判定に使うバッファを、判定の種類で使い分ける（issue vektor-inc/vk-orchestrator#212）。

@@ -48,8 +48,15 @@ test('質問の実画面を判定・管理ペイン判定・状態更新へ渡�
 for (const { name, screen, accept } of require('./fixtures/codexQuestionScreens')) {
   test(`renderer の非静止評価: ${name}`, () => {
     const { pane, context } = pipeline(screen);
-    pane.waiting = true;
-    pane.structuralWaiting = true;
+    // 新しい質問の検出と、既存の待機状態の保持・解除を両方確認する。
+    if (accept) {
+      context.checkWaiting('pane');
+      assert.equal(pane.waiting, true);
+      assert.equal(pane.structuralWaiting, true);
+    } else {
+      pane.waiting = true;
+      pane.structuralWaiting = true;
+    }
     for (let i = 0; i < 3; i++) {
       context.checkWaiting('pane');
       assert.equal(pane.waiting, accept);

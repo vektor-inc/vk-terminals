@@ -98,3 +98,8 @@
 }
 
 .resident-room-row.is-shown .resident-room-row-sub { color: #a3acb6; }
+
+/* 作業ペインの記録
+   ========================================================================== */
+.resident-room-work-pane { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 8px; overflow-wrap: anywhere; }
+.resident-room-message:focus-visible { outline: var(--vktm--outline--focus-ring); outline-offset: 2px; }

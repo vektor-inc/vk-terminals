@@ -532,3 +532,37 @@ test('作成応答の確定までは知らせを保留し、同期失敗を重�
   f.watch.registerWork('one', '12', 'key2', true); f.watch.failWork('one', '12');
   f.watch.acceptWork('one', '12'); await f.watch.pump(); assert.equal(f.control.deliveries.length, 1);
 });
+
+test('配達待ち中の次の停止を届けても、その後の終了・閉鎖まで見守る', async t => {
+  const f = fixture(t); f.watch.registerWork('one', '6', 'key');
+  f.states[0].status = 'waiting'; f.watch.observe();
+  f.states[0].status = 'running'; f.watch.observe();
+  f.states[0].status = 'idle'; f.watch.observe();
+  f.control.ready = true; await f.watch.pump(); await f.watch.pump();
+  assert.deepEqual(f.watch.panes('one'), ['6']);
+  f.states[0].status = 'running'; f.watch.observe(); f.states[0].status = 'idle'; f.watch.observe(); await f.watch.pump();
+  f.states.shift(); f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 4); assert.deepEqual(f.watch.panes('one'), []);
+});
+test('作業起動中の静止は抑え、起動確認前の早い終了も期限後に知らせる', async t => {
+  const f = fixture(t); let clock = Date.now();
+  f.deps.now = () => clock; const watch = createResidentPaneWatch(f.deps);
+  f.control.ready = true; watch.registerWork('one', '6', 'key', true); watch.acceptWork('one', '6');
+  f.states[0].status = 'idle'; watch.observe(); await watch.pump(); assert.equal(f.control.deliveries.length, 0);
+  clock += 30001; watch.observe(); await watch.pump(); assert.equal(f.control.deliveries.length, 1);
+});
+
+for (const [engine, banner] of [['claude', 'Welcome to Claude'], ['codex', 'OpenAI Codex']]) test(`${engine}: 起動確認を保持し、確認直後の終了を一度知らせる`, async t => {
+  const f = fixture(t); f.control.ready = true; f.states[0].engine = engine;
+  f.watch.registerWork('one', '6', 'key', true); f.watch.acceptWork('one', '6');
+  f.states[0].lastLines = banner; f.watch.observe();
+  f.states[0].lastLines = '完了'; f.states[0].status = 'idle'; f.watch.observe(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1); await f.watch.pump(); assert.equal(f.control.deliveries.length, 1);
+});
+test('手動の一度きりの見守りは配達待ちに次の停止が来ても継続登録しない', async t => {
+  const f = fixture(t); f.watch.register('one', '6');
+  f.states[0].status = 'waiting'; f.watch.observe();
+  f.states[0].status = 'running'; f.watch.observe(); f.states[0].status = 'idle'; f.watch.observe();
+  f.control.ready = true; await f.watch.pump(); await f.watch.pump();
+  assert.equal(f.control.deliveries.length, 1); assert.deepEqual(f.watch.panes('one'), []);
+});

@@ -132,8 +132,13 @@ async function runPaneAccessScenario(engine, { openWork = false } = {}) {
       const room = await win.evaluate(thread => window.VKIpc.invoke('resident-room:read', thread), opened[1].body.thread);
       const record = room.thread.messages.find(m => m.workPane);
       assert.equal(record.author.kind, 'system'); assert.equal(record.counted, false);
-      const shown = await win.evaluate(key => window.VKIpc.invoke('resident-room:show-work-pane', key), record.workPane.key);
-      assert.equal(shown.ok, true);
+      // @check 実際の記録で番号・目的を重複表示せず、表示ボタンから作業へ移動する。
+      await win.evaluate(() => showResidentRoom());
+      const workRecord = win.locator('.resident-room-message').filter({ has: win.locator('.resident-room-work-pane') }).last();
+      await workRecord.waitFor({ state: 'visible' });
+      assert.equal(await workRecord.locator('header').innerText().then(text => text.includes('ペイン ')), false);
+      assert.ok((await workRecord.locator('.resident-room-work-pane p').innerText()).includes(args.purpose));
+      await workRecord.getByRole('button', { name: `ペイン ${record.workPane.pane} を表示`, exact: true }).click();
       await waitFor(() => win.evaluate(() => document.activeElement?.closest('.pane')?.textContent.includes('安全な目的')), { message: '表示操作によるペインへのフォーカス' });
       assert.equal(await win.locator('.pane-task-title b').count(), 0);
     }

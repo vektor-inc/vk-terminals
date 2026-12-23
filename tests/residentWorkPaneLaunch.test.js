@@ -101,3 +101,29 @@ test('保持役が利用不能なら復元完了として枠を解放しない',
     await restore({}); assert.equal(completed, expected);
   }
 });
+
+test('作業ペインは非対応シェルをペイン作成前に拒否する', () => {
+  const fs = require('node:fs'), vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
+  const start = source.indexOf('  if (work && !launchAttempts.isSupportedLaunchShell(shell))');
+  assert.ok(start > 0);
+  const code = source.slice(start, source.indexOf("  const id = String(nextId++);", start));
+  assert.throws(() => vm.runInNewContext(code, { work: {}, shell: '/bin/tcsh', launchAttempts: require('../utils/launchAttempts') }), /unsupported-shell/);
+});
+
+test('作業ペインの表示は送信元を確認してから照合する', () => {
+  const fs = require('node:fs'), vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../main.js'), 'utf8'); let handle;
+  vm.runInNewContext(source.slice(source.indexOf("ipcMain.handle('resident-room:show-work-pane'")), {
+    ipcMain: { handle: (_name, fn) => { handle = fn; } },
+    assertResidentDefinitionSender: () => { throw Error('sender rejected'); },
+  });
+  assert.throws(() => handle({}, 'key'), /sender rejected/);
+});
+test('作業フォルダを利用できなければ作成を中止する', () => {
+  const fs = require('node:fs'), vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../main.js'), 'utf8');
+  const start = source.indexOf('  if (!cwdUsable) {', source.indexOf('function createTerminalPane'));
+  const end = source.indexOf('\n  // 使い方ガイドは', start);
+  assert.throws(() => vm.runInNewContext(source.slice(start, end), { cwdUsable: false, addonOpenPane: null, setupLaunch: false, setupShellLaunch: false, guideLaunch: false, launchAttempt: null, work: {} }), /Pane directory does not exist/);
+});

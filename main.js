@@ -963,7 +963,7 @@ const residentWorkPanes = require('./utils/residentWorkPanes').createResidentWor
   create: async (source, request, directory, entry, bind) => {
     const result = await createAdditionalPane(directory.path, { work: { source, request, directory, entry, bind } });
     if (!result.error && entry.pane) residentPaneWatch.acceptWork(source.residentId, entry.pane);
-    return result.error ? { ok: false, reason: result.error === 'Work directory changed.' ? 'directory-changed' : 'launch-failed', message: result.error === 'Work directory changed.' ? '確認したフォルダが変わったため開きませんでした。利用者にフォルダの確認を依頼し、確認後に新しい ID で依頼してください。' : '作業ペインを開けませんでした。' } : { ok: true };
+    return result.error ? { ok: false, reason: result.error.includes('unsupported-shell') ? 'unsupported-shell' : result.error === 'Work directory changed.' ? 'directory-changed' : 'launch-failed', message: result.error === 'Work directory changed.' ? '確認したフォルダが変わったため開きませんでした。利用者にフォルダの確認を依頼し、確認後に新しい ID で依頼してください。' : result.error.includes('unsupported-shell') ? '対応していないシェルです。利用者に sh・bash・zsh のいずれかへの設定変更を依頼してください。' : '作業ペインを開けませんでした。' } : { ok: true };
   },
   record: (source, entry) => residentRoom.recordWorkPane(source, entry),
 });
@@ -3379,6 +3379,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     }
     if (!launchAttempts.isSupportedLaunchShell(shell)) throw new Error('Launch attempt requires sh, bash or zsh.');
   }
+  if (work && !launchAttempts.isSupportedLaunchShell(shell)) throw new Error('unsupported-shell');
   const id = String(nextId++);
   let resolvedCwd = setupShellLaunch ? (SETUP_SHELL.cwd || process.env.HOME || process.env.USERPROFILE || os.tmpdir()) : guideLaunch ? HELP_FEATURE.cwd : setupLaunch
     ? SETUP_FEATURE.setupPane.cwd
@@ -3393,7 +3394,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
     // セットアップ・ガイド用ペインは、作業フォルダが消えていてもホームへ切り替えず失敗として返す
     // （別のフォルダで AI を起動して、意図しない場所で作業が始まらないようにするため）。
     if (addonOpenPane) throw new Error(`ADDON_CWD_MISSING:${resolvedCwd}`);
-    if (setupLaunch || setupShellLaunch || guideLaunch || launchAttempt) throw new Error('Pane directory does not exist.');
+    if (setupLaunch || setupShellLaunch || guideLaunch || launchAttempt || work) throw new Error('Pane directory does not exist.');
     resolvedCwd = process.env.HOME || process.env.USERPROFILE || os.tmpdir();
   }
 
@@ -3816,13 +3817,13 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
       isLaunchCurrent: () => agentLifecycles.isCurrent(id, 1, initialLaunchToken),
       discard: () => {
         discardFailedLaunch();
-        if (work) { residentPaneWatch.failWork(work.source.residentId, id); work.entry.phase = 'failed'; residentWorkPanes.persist(); }
+        if (work) { residentPaneWatch.failWork(work.source.residentId, id); work.entry.phase = 'failed'; residentWorkPanes.persist(); residentWorkPanes.reconcile(); }
       },
       delayMs: 200,
       shellReady,
       onWriteSuccess: guideLaunchSucceeded,
       // Codex だけ、起動直後に終了したら 1 回だけ起動し直し、起動直後の通知入力を抑える（issue #621）。
-      onEarlyExit: work ? () => { residentPaneWatch.failWork(work.source.residentId, id); work.entry.phase = 'failed'; residentWorkPanes.persist(); } : null,
+      onEarlyExit: work ? () => { residentPaneWatch.failWork(work.source.residentId, id); work.entry.phase = 'failed'; residentWorkPanes.persist(); residentWorkPanes.reconcile(); } : null,
       waitForEarlyExit: work || resolvedEngine === 'codex'
         ? () => agentLifecycles.waitForEarlyExit(id, 1, initialLaunchToken, CODEX_EARLY_EXIT_WINDOW_MS)
         : null,
@@ -6416,7 +6417,8 @@ ipcMain.handle('internal-browser:find', (event, tabId, operation) => {
 });
 
 // 番号だけで開かず、記録の不変キーを本体の生存ペインと照合する。
-ipcMain.handle('resident-room:show-work-pane', (_event, key) => {
+ipcMain.handle('resident-room:show-work-pane', (event, key) => {
+  assertResidentDefinitionSender(event);
   const entry = typeof key === 'string' && residentWorkPanes.find(key);
   if (!entry || workPaneMark(entry.pane)?.key !== key || !ptys.has(entry.pane)) return { ok: false, reason: 'pane-closed' };
   win?.webContents.send('terminal:show-work-pane', { termId: entry.pane, key });

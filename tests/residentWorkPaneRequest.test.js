@@ -129,3 +129,12 @@ test('フォルダを断る応答には次に行う確認や登録を案内す�
     assert.equal(result.ok, false); assert.ok(result.message.length > 10);
   }
 });
+
+test('登録の ~ と ~/ は両方の設定でホームへ展開し、~user は拒否する', t => {
+  const { home } = fixture(t);
+  const file = path.join(home, 'config.json');
+  fs.writeFileSync(file, JSON.stringify({ workspace: { search_paths: ['~', '~/Documents', '~user'] } }));
+  assert.deepEqual(readWorkspaceSearchPaths(file), [os.homedir(), path.join(os.homedir(), 'Documents'), null]);
+  for (const value of ['~', os.homedir()]) assert.equal(resolveWorkPaneDirectory(os.homedir(), { newPaneStartupDir: value }).ok, true);
+  assert.equal(resolveWorkPaneDirectory(os.homedir(), { newPaneStartupDir: '~user' }).ok, false);
+});

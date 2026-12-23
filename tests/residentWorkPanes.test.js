@@ -138,3 +138,25 @@ test('開いたペインも復元前には閉鎖せず、生きた状態で戻�
   live = true; restored.finishRestoration();
   assert.equal(restored.entries()[0].phase, 'open');
 });
+
+test('復元未完でも今回開いたペインだけ閉鎖を照合する', async () => {
+  const f = fixture(); f.deps.restorationComplete = false;
+  let live = true; const notices = []; f.deps.alive = () => live; f.deps.notify = delta => notices.push(...delta);
+  f.deps.create = async (_s, _r, _d, _e, bind) => { bind({ pane: '7' }); return { ok: true }; };
+  const previous = f.make(); await previous.open({ residentId: 'old' }, request);
+  const old = f.saved()[0]; const work = f.make();
+  const result = await work.open({ residentId: 'new' }, request);
+  live = false; work.reconcile();
+  assert.equal(work.find(old.key).phase, 'open'); assert.equal(work.find(result.workKey).phase, 'closed');
+  assert.ok(notices.some(n => n.key === result.workKey && n.state === 'closed'));
+});
+test('失敗しても残ったペインは枠を保持し失敗表示を通知、閉鎖時に戻す', async () => {
+  const f = fixture(); let live = true; const notices = []; f.deps.alive = () => live; f.deps.notify = delta => notices.push(...delta);
+  f.deps.create = async (_s, _r, _d, entry, bind) => { bind({ pane: '7' }); entry.phase = 'failed'; return { ok: true }; };
+  const work = f.make(), source = { residentId: 'a' };
+  const first = await work.open(source, request); await work.open(source, { ...request, requestId: 'two' });
+  assert.equal(work.state(first.workKey), 'failed'); assert.ok(notices.some(n => n.state === 'failed'));
+  assert.equal((await work.open(source, { ...request, requestId: 'three' })).reason, 'work-pane-limit');
+  live = false; work.reconcile(); assert.equal(work.state(first.workKey), 'closed');
+  assert.equal((await work.open(source, { ...request, requestId: 'three' })).ok, true);
+});

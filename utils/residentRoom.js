@@ -303,7 +303,6 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     let latest = 0;
     // 実際に配達した記録を正とする。単なる最終投稿では紐付けない。
     for (const summary of summaries.values()) {
-      if (summary.stopped) continue;
       const thread = await bodyOf(summary.id);
       for (const delivery of thread.deliveries) if (delivery.to === source.residentId && delivery.kind === 'message' && delivery.state === 'delivered' && delivery.doneAt > latest) {
         latest = delivery.doneAt; chosen = summary.id;

@@ -1126,9 +1126,11 @@ test('作業ペインのアプリ記録は配達と往復数に入らず保存�
 });
 test('最後に配達されたスレッドへ記録し、人が止めた後は新しいスレッドへ記録する', async t => {
   const f = roomFixture(t);
+  const older = await post(f, f.human, '@和田 古い依頼'); await f.room.pump();
   const thread = await post(f, f.human, '@和田 依頼'); await f.room.pump();
   const source = { residentId: 'wada', name: '和田' };
   assert.equal((await f.room.recordWorkPane(source, { key: uuidOf(900), pane: '7', purpose: '目的' })).thread, thread.thread);
   await f.room.stop(thread.thread);
-  assert.notEqual((await f.room.recordWorkPane(source, { key: uuidOf(901), pane: '8', purpose: '次' })).thread, thread.thread);
+  const fresh = (await f.room.recordWorkPane(source, { key: uuidOf(901), pane: '8', purpose: '次' })).thread;
+  assert.notEqual(fresh, thread.thread); assert.notEqual(fresh, older.thread);
 });

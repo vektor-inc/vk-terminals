@@ -44,7 +44,12 @@ function checkCodexLaunch({ cwd, permissionArguments, permissionProfile, env = p
       const known = new Map();
       const terminated = new Set();
       const collect = async () => {
-        const table = await list();
+        let table;
+        // 一時的な取得障害だけを取り直す。猶予と最終期限は再試行で延長しない。
+        while (!completed) {
+          try { table = await list(); break; }
+          catch { await new Promise(done => setTimeout(done, 20)); }
+        }
         if (completed) return [];
         const root = table.get(child.pid);
         if (!known.size && root) known.set(root.pid, root);
@@ -92,7 +97,10 @@ function checkCodexLaunch({ cwd, permissionArguments, permissionProfile, env = p
           }
           await new Promise(done => setTimeout(done, 20));
         }
-      } catch { /* 取得できないときも最終期限で決着させる。 */ }
+      } catch (cleanupError) {
+        // 取得後の処理の例外は取り直さず、最終期限で元のエラーを返す。
+        error ||= cleanupError;
+      }
     };
     for (const signal of ['SIGHUP', 'SIGTERM', 'SIGINT']) {
       const handler = () => { interrupted ||= signal; finish(new Error('Codex launch check interrupted')); };

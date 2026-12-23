@@ -118,6 +118,27 @@ for (const [index, [first, second, input, expected]] of preservationCases.entrie
   });
 }
 
+test('issue #783: 既知の値の文字保持表を全境界で確認する', t => {
+  const secrets = ['S3cr3t-Dummy.ghValue_xyz', 'Other-Dummy.Value_123'];
+  withSecrets(t, ...secrets);
+  const { outputFilter } = loadFilter();
+  for (const prefix of ['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_']) {
+    for (const secret of secrets) {
+      for (const gap of ['', '\u200b', '\x1b']) {
+        for (const after of ['', '日本語', '😀', '\n', '\t', '!']) {
+          const input = '本文 ' + prefix + gap + secret + after;
+          const expected = '本文 [redacted]' + after;
+          for (const size of [1, 2, 7, 4096, input.length]) assert.equal(render(outputFilter, input, size), expected);
+          for (let boundary = 0; boundary <= input.length; boundary++) {
+            const filter = outputFilter();
+            assert.equal(filter(input.slice(0, boundary)) + filter(input.slice(boundary), true), expected);
+          }
+        }
+      }
+    }
+  }
+});
+
 // 一括処理の基準実装。照合位置を集め、重なる範囲をまとめて置き換える。
 function referenceOutput(input, secrets) {
   const ignored = /[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Default_Ignorable_Code_Point}\u2028\u2029]/u;
@@ -127,9 +148,10 @@ function referenceOutput(input, secrets) {
   for (let i = 0; i < input.length; i++) if (!ignored.test(input[i])) { positions.push(i); clean += input[i]; }
   positions.push(input.length);
   const ranges = [];
-  for (const match of clean.matchAll(/(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]*/g)) ranges.push([match.index, match.index + match[0].length]);
+  const cover = (start, end, tail = false) => ranges.push([positions[start], tail ? positions[end] : positions[end - 1] + 1]);
+  for (const match of clean.matchAll(/(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]*/g)) cover(match.index, match.index + match[0].length, true);
   for (const secret of secrets.flatMap(s => [s.replace(new RegExp(ignored.source, 'gu'), ''), visible(s)]).filter(Boolean)) {
-    for (let i = clean.indexOf(secret); i !== -1; i = clean.indexOf(secret, i + 1)) ranges.push([i, i + secret.length]);
+    for (let i = clean.indexOf(secret); i !== -1; i = clean.indexOf(secret, i + 1)) cover(i, i + secret.length);
   }
   ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
   const merged = [];
@@ -140,10 +162,7 @@ function referenceOutput(input, secrets) {
   }
   let output = ''; let offset = 0;
   for (const [start, end] of merged) {
-    // 既知の値の直後は保持し、一般トークンの末尾では不可視文字も伏せる。
-    const token = /^(?:gh[pousr]_|github_pat_)/.test(clean.slice(start, end));
-    const rawEnd = token ? positions[end] : positions[end - 1] + 1;
-    output += visible(input.slice(offset, positions[start])) + '[redacted]'; offset = rawEnd;
+    output += visible(input.slice(offset, start)) + '[redacted]'; offset = end;
   }
   return output + visible(input.slice(offset));
 }
@@ -154,15 +173,20 @@ test('issue #783: 固定種の入力で一括の基準実装と分割処理が�
   const { outputFilter } = loadFilter();
   let seed = 783;
   const random = n => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return (seed >>> 8) % n; };
-  const pieces = ['g', 'gh', 'ghp_', 'ghp_dummy', 'github_pat_dummy', 'abg', 'bgh', 'abgh', '日本語', '😀', 'g\u200bX', 'a\u200bbg', 'gh\x1bp_dummy', '\u200b', '\x1b', '\x7f'];
-  const separators = ['\n', '\t', '!', '日本語', '😀', ' '];
-  for (let i = 0; i < 3000; i++) {
-    let input = '';
-    for (let n = random(20) + 1; n > 0; n--) input += pieces[random(pieces.length)] + separators[random(separators.length)];
-    const expected = referenceOutput(input, ['abg', 'bgh']);
-    const actual = render(outputFilter, input, random(13) + 1);
-    assert.equal(actual, expected, `case ${i}: ${JSON.stringify(input)}`);
-    assert.equal(actual.split('\n').length, input.split('\n').length);
+  for (const secrets of [['abg', 'bgh'], ['S3cr3t-Dummy.ghValue_xyz', 'Other-Dummy.Value_123']]) {
+    [process.env.GH_TOKEN, process.env.GITHUB_TOKEN] = secrets;
+    const pieces = ['g', 'gh', 'ghp_', 'ghp_dummy', 'github_pat_dummy', 'abg', 'bgh', 'abgh', '日本語', '😀', 'g\u200bX', 'a\u200bbg', 'gh\x1bp_dummy', '\u200b', '\x1b', '\x7f',
+      ...secrets, ...['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_'].flatMap(prefix => secrets.map(secret => prefix + secret))];
+    const separators = ['', '\n', '\t', '!', '日本語', '😀', ' '];
+    for (let i = 0; i < 3000; i++) {
+      let input = '';
+      for (let n = random(20) + 1; n > 0; n--) input += pieces[random(pieces.length)] + separators[random(separators.length)];
+      const expected = referenceOutput(input, secrets);
+      const actual = render(outputFilter, input, random(13) + 1);
+      assert.equal(actual.replace(/(?:\[redacted\])+/g, '[redacted]'), expected.replace(/(?:\[redacted\])+/g, '[redacted]'), `case ${i}: ${JSON.stringify(input)}`);
+      assert.equal(actual, render(outputFilter, input, input.length));
+      assert.equal(actual.split('\n').length, input.split('\n').length);
+    }
   }
 });
 

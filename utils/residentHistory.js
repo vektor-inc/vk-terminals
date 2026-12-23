@@ -140,7 +140,7 @@ function outputFilter() {
       const ignored = CONTROL.test(c);
       if (tokenTail) {
         if (ignored || /^[A-Za-z0-9_]$/.test(c)) {
-          if (!clean) continue;
+          if (!clean && (ignored || !patterns.some(pattern => pattern.startsWith(c)))) continue;
         } else tokenTail = false;
       }
       if (ignored && !clean) { result += visibleOutput(c); continue; }
@@ -162,7 +162,7 @@ function outputFilter() {
         const entry = pending.shift(); clean = clean.slice(entry.clean.length);
         if (entry.raw) { result += visibleOutput(entry.raw); buffered -= entry.raw.length; masked = false; }
       }
-      if (!clean) masked = false;
+      if (!clean && !tokenTail) masked = false;
       if (clean && patterns.includes(clean)) {
         if (!masked) result += '[redacted]';
         masked = true; buffered = 0;
@@ -172,7 +172,7 @@ function outputFilter() {
         if (!patterns.some(pattern => pattern.length > clean.length && pattern.startsWith(clean))) {
           clean = clean.slice(pending.shift().clean.length);
           while (clean && !patterns.some(pattern => pattern.startsWith(clean))) clean = clean.slice(pending.shift().clean.length);
-          if (!clean) masked = false;
+          if (!clean && !tokenTail) masked = false;
         }
       }
     }

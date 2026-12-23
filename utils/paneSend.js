@@ -81,6 +81,14 @@ function inputField(state) {
       // Codex は入力開始時に shortcuts を隠す。カーソルが入力域にある場合だけ枠を特定する。
       if (!Number.isInteger(state.cursorY) || state.cursorY < i || state.cursorY >= lines.length - 2) return null;
       bodyEnd = lines.length - 2;
+      // Codex 0.178 はモデル行と操作案内の間に会話名を出すことがある（#784）。
+      // 下端の操作案内と組み合わせ、本文中のモデル名を入力の終端にしない。
+      if (/^\s*← for agents\b/.test(lines.at(-1))) {
+        for (let at = lines.length - 2; at >= Math.max(i + 1, lines.length - 4); at -= 1) {
+          if (/^  (?:GPT-|gpt-|o[134]\b)[^\n]* · (?:~|\/|[A-Z]:\\)/.test(lines[at])) { bodyEnd = at; break; }
+        }
+      }
+      if (state.cursorY >= bodyEnd) return null;
     }
     let text = [lines[i].slice(prompt[0].length), ...lines.slice(i + 1, bodyEnd)].join('\n').replace(/(?:\n[ \t]*)+$/, '');
     const cells = state.lines[i].cells?.slice(prompt[0].length).filter(cell => cell.chars.trim());

@@ -728,3 +728,21 @@ test('#764 review 加工画面のモード省略とお知らせ同時変更', ()
   echoed.lines.push({ text: '• News' });
   assert.equal(compare().footerChanged, true);
 });
+
+// #784: 実 CLI の会話名付きフッターを入力本文に含めない。
+for (const title of ['', '  · CHECK784\n']) {
+  test(`Codex のモデル行と操作案内を入力域から除く（会話名 ${!!title}）`, () => {
+    const make = text => {
+      const lines = (`› ${text}\n \n  GPT-6.3-Astra medium · ~/work\n${title}  ← for agents · ? for shortcuts`).split('\n');
+      return { engine: 'codex', cursorX: 2, cursorY: 0, lines: lines.map(line => ({text: line, cells: [...line].map((chars, i) => ({ chars, dim: line.startsWith('› ') && i >= 2 }))})) };
+    };
+    assert.equal(inputField(make('Ask Codex to do anything')).text, '');
+    const draft = make('actual draft');
+    draft.lines[0].cells.forEach(c => { c.dim = false; }); draft.cursorX = 14;
+    assert.equal(inputField(draft).text, 'actual draft');
+    const multiline = make('first\nsecond'); multiline.cursorY = 1; multiline.cursorX = 6;
+    assert.equal(inputField(multiline).text, 'first\nsecond');
+    const fake = make('first\n  GPT-6.3-Astra medium · ~/fake\nsecond'); fake.cursorY = 2; fake.cursorX = 6;
+    assert.equal(inputField(fake).text, 'first\n  GPT-6.3-Astra medium · ~/fake\nsecond');
+  });
+}

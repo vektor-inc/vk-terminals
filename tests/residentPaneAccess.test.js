@@ -584,7 +584,7 @@ test('Claude Code の起動引数は、入口のツール名だけを許可し�
   assert.ok(!args.includes('--strict-mcp-config'));
   assert.ok(!args.includes('--allowedTools') && !args.includes('--mcp-config')); // 値を別の引数にする形は使わない
   assert.ok(!args.some(arg => /--(dangerously|permission-mode)|bypass/.test(arg)));
-  assert.equal(JSON.parse(args[args.indexOf('--settings') + 1]).disableAllHooks, true); // 入口以外の許可・承認方針は触らない
+  assert.ok(!args.includes('--settings')); // 設定が渡されない場合は利用者のフックも変更しない
   const config = JSON.parse(args.find(arg => arg.startsWith('--mcp-config=')).slice('--mcp-config='.length));
   assert.deepEqual(config, { mcpServers: { vk_terminals_panes: { command: ACCESS.command, args: [ACCESS.script, ACCESS.accessFile], env: { ELECTRON_RUN_AS_NODE: '1' } } } });
   // 後ろに足す引数（--settings と最初の発言）は、入口の引数のあとに来る。

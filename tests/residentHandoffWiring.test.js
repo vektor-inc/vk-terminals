@@ -47,6 +47,25 @@ test('statusline は常駐エージェントの設定にだけ差し込まれ、
   assert.equal(resident.contextFile, path.join(resident.directory, 'context.json'));
 });
 
+// #784: 生成した設定が常駐の各起動経路まで届き、会話追跡を止めないことを確認する。
+for (const route of ['new', 'resume', 'definition', 'summary', 'handoff']) {
+  test(`常駐 ${route}: SessionStart と statusline の設定を CLI に渡す`, t => {
+    const f = presetFixture(t);
+    const prepared = prepareBackgroundWorkSettings(f.dataDir, {}, null, { ...f.options, residentStatusline: true });
+    const { buildResidentArguments } = require('../utils/residentAgentFiles');
+    const id = '11111111-1111-4111-8111-111111111111';
+    const args = buildResidentArguments({ engine: 'claude', model: '', instructionsFile: '/role.md', supportsSnapshot: true,
+      sessionId: id, conversationId: ['resume', 'definition', 'summary'].includes(route) ? id : null,
+      defaultModel: 'default', definitionChanged: route === 'definition',
+      handoffFile: route === 'handoff' ? '/summary.handoff' : null, backgroundWorkSettingsPath: prepared.filename });
+    const settings = JSON.parse(fs.readFileSync(args[args.indexOf('--settings') + 1], 'utf8'));
+    assert.notEqual(settings.disableAllHooks, true);
+    assert.match(settings.hooks.SessionStart[0].hooks[0].command, /backgroundWorkHook\.js/);
+    assert.match(settings.statusLine.command, /residentStatusline\.js/);
+    assert.ok(!args.some(arg => arg.includes('disableAllHooks')));
+  });
+}
+
 test('statusline は使用率だけを 0600 のファイルへ書き、画面には何も出さない。読み取りは本人所有・0600 だけ', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-handoff-line-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -4,9 +4,11 @@
 
 - [ 機能追加 ] 常駐エージェントがコミット済みの変更履歴・差分・行の変更元と GitHub の issue・PR・CI 結果を読み取れる専用ツールを追加（[#783](https://github.com/vektor-inc/vk-terminals/issues/783)）
 
-- [ 仕様変更 ] 常駐ペインの編集・サブエージェント起動を制限し、作業の委譲と結論を相談ルームへ投稿する方式に変更（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
+- [ 仕様変更 ] 常駐ペインでは編集やサブエージェントの起動をせず、作業は作業ペインで行い、開始報告と結論を相談ルームへ投稿する方式に変更（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
 
 - [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）
+
+- [ 不具合修正 ] Codex の質問の入力待ち判定と、会話名を表示したときに空の入力欄を下書きとして扱う不具合を修正（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
 
 - [ 不具合修正 ] 手の空いた常駐エージェントへの相談ルーム・見守りの知らせが、報告文や Claude Code の管理用プロセスによって届かなくなる問題を修正（[#788](https://github.com/vektor-inc/vk-terminals/issues/788)）
 

@@ -92,7 +92,10 @@ const WAITING_TARGET_NOUNS_PATTERN = new RegExp(
   + `(?!」|[・、]${WAITING_STATE_NAME}|から|へ|に変え|に切り替え|のタスク)`,
 );
 
+const CODEX_QUEUED_QUESTION = /(?:^|\n)[ \t]*\?[ \t]+\d+[ \t]+questions?[^\n]*\n[ \t]*⇧←[ \t]+to[ \t]+answer[ \t]*(?=\n|$)/i;
+
 const WAITING_PATTERNS = [
+  CODEX_QUEUED_QUESTION,
   /\[y\/N\]/i, /\[Y\/n\]/i, /\(y\/n\)/i,
   /Press Enter/i,
   /Continue\?/i,
@@ -238,7 +241,9 @@ function findWaitingMatchDetail(cleanBuffer) {
 function findStructuralWaitingMatch(cleanBuffer, { strict = false } = {}) {
   if (typeof cleanBuffer !== 'string' || cleanBuffer === '') return null;
   const tailBuffer = cleanBuffer.split('\n').slice(-STRUCTURAL_WAITING_TAIL_LINES).join('\n');
-  let best = null;
+  // Codex 0.178 の質問は、回答欄を開く前にも専用の操作案内を出す（#784）。
+  const queuedQuestion = tailBuffer.match(CODEX_QUEUED_QUESTION);
+  let best = queuedQuestion ? { raw: queuedQuestion[0], index: queuedQuestion.index } : null;
   // 作業継続中の本文では文言・記号単独を根拠にせず、確認入力か選択UIの構造を要求する。
   const patterns = strict ? STRICT_STRUCTURAL_WAITING_PATTERNS : STRUCTURAL_WAITING_PATTERNS;
   for (const pattern of patterns) {
@@ -255,6 +260,7 @@ function findStructuralWaitingMatch(cleanBuffer, { strict = false } = {}) {
   const footerPartPattern = /^(?:enter\s+to\s+(?:select|confirm|submit\s+answer)|press\s+enter\s+to\s+confirm(?:\s+or\s+esc\s+to\s+cancel)?|esc\s+to\s+(?:cancel|exit|interrupt)|tab\s+to\s+(?:queue|amend)\b|[↑↓](?:\/[↑↓])?\s+to\s+navigate)$/i;
   const isOptionFooter = (line) => {
     const content = line.trim().replace(/^│\s*/, '').replace(/\s*│$/, '').trim();
+    if (/^enter[ \t]+submit[ \t]+⌃\][ \t]+skip[ \t]+⇧→[ \t]+main[ \t]+prompt$/i.test(content)) return tailBuffer.trimEnd().endsWith(content);
     return content !== '' && content.split('·').every((part) => footerPartPattern.test(part.trim()));
   };
   if (strict) {

@@ -216,13 +216,12 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
   // resume の位置引数より後でも効く CLI オプションを最後に固定する。
   if (engine === 'codex') args.push('--sandbox', 'read-only', '--ask-for-approval', 'never',
     '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"',
-    '-c', 'agents.enabled=false', '--disable', 'multi_agent', '--disable', 'multi_agent_v2', '--disable', 'hooks');
+    '-c', 'agents.enabled=false', '--disable', 'multi_agent', '--disable', 'multi_agent_v2');
   if (engine === 'codex') args.push('--no-daemon');
   if (engine === 'claude') {
     if (backgroundWorkSettingsPath && !isSafePath(backgroundWorkSettingsPath)) throw new Error('invalid resident settings path');
-    // 利用者のフックがコマンドで書き込む経路も閉じる。アプリの statusline は残す。
-    const settings = backgroundWorkSettingsPath ? readPrivateJson(backgroundWorkSettingsPath) : {};
-    args.push('--settings', JSON.stringify({ ...settings, disableAllHooks: true }));
+    // SessionStart による会話追跡と statusline を含む、アプリが準備した設定を渡す。
+    if (backgroundWorkSettingsPath) args.push('--settings', backgroundWorkSettingsPath);
   }
   if (engine === 'codex' && conversationId && definitionChanged) args.push('The role definition file has been updated. Read it again now and follow its latest contents.');
   if (handoffFile !== null) {

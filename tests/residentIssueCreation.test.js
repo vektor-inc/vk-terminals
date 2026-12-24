@@ -15,7 +15,7 @@ async function fixture(t, mode = '') {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-issue-'));
   const stateFile = path.join(directory, 'fake-state.json');
   const gh = path.join(directory, 'gh');
-  const state = { current: true, failSave: false, mode, posted: [] };
+  const state = { maxRounds: 10, current: true, failSave: false, mode, posted: [] };
   fs.writeFileSync(stateFile, JSON.stringify({ mode, calls: [] }));
   // 実際の GitHub への通信は一切行わず、実行引数と標準入力を記録する。
   fs.writeFileSync(gh, `#!${process.execPath}
@@ -44,7 +44,7 @@ else { const send = () => console.log(JSON.stringify({ number: 42, html_url: 'ht
     files = createRoomFiles(directory, { worker: false });
     const save = files.save.bind(files);
     files.save = (...args) => state.failSave ? Promise.reject(new Error('disk full')) : save(...args);
-    room = createResidentRoom({ files, listDefinitions: () => ({ agents: [{id: 'one', name: '常駐'}] }), isStopped: () => false, canDeliver: async () => ({ok: true}), deliver: async () => ({status: 'delivered'}), maxRounds: () => 10, autoPump: false, warn: () => {} });
+    room = createResidentRoom({ files, listDefinitions: () => ({ agents: [{id: 'one', name: '常駐'}, {id: 'two', name: '別の常駐'}] }), isStopped: () => false, canDeliver: async () => ({ok: true}), deliver: async () => ({status: 'delivered'}), maxRounds: () => state.maxRounds, autoPump: false, warn: () => {} });
   };
   make();
   const first = await room.post({ author: {kind: 'human'}, text: '@常駐 起票の相談' });
@@ -237,5 +237,15 @@ test('スレッドの一時的な読み取り失敗では起票しない', async
   await f.restart();
   f.files.read = async () => { throw Object.assign(new Error('unreadable'), {kind: 'temporary'}); };
   assert.equal((await f.create()).reason, 'thread-unavailable');
+  assert.equal(f.calls().length, 0);
+});
+
+
+test('往復上限の引き下げで投稿が記録だけになるスレッドでは起票しない', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 6; i++) await f.room.post({author: {kind: 'resident', id: 'one', name: '常駐'}, threadId: f.input.thread, text: '@別の常駐 相談です'});
+  assert.equal(f.stored().limitReached, false);
+  f.state.maxRounds = 3;
+  assert.equal((await f.create()).reason, 'limit-reached');
   assert.equal(f.calls().length, 0);
 });

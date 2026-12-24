@@ -410,7 +410,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       if (!isCurrent()) return refuse('source-expired', 'post', 'resident');
       if (!base.participants.includes(author.id)) return denied('thread-not-participant', '参加しているスレッドを指定してください。');
       if (base.stopped) return denied('thread-stopped', 'このスレッドは人が止めました。新しいスレッドで相談してください。');
-      if (base.limitReached) return denied('limit-reached', 'このスレッドは往復の上限に達しています。新しいスレッドで相談してください。');
+      if (base.limitReached || base.countedMessages >= limitMax()) return denied('limit-reached', 'このスレッドは往復の上限に達しています。新しいスレッドで相談してください。');
       if ((base.createdIssueCount ?? 0) >= 10) return denied('issue-limit-reached', 'このスレッドで作成できる issue の上限10件に達しました。新しいスレッドで続けてください。');
       if (base.messages.length >= MAX_MESSAGES) return refuse('thread-full', 'post', 'resident');
       const definitions = listDefinitions();

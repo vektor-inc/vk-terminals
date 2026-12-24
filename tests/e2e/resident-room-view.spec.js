@@ -570,6 +570,10 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
       body.messages.push({ seq: body.messages.length + 1, at: 2, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: '続く新着\n'.repeat(50), mentions: [] });
       await roomView.refresh();
     };
+    window.answerFocusedReply = async () => {
+      body.messages[7].userReplyState = 'answered'; body.replyCount = 0;
+      await roomView.refresh();
+    };
     window.limitReplyThread = async () => {
       body.limitReached = true; body.maxRounds = 3; body.replyCount = 1;
       body.messages[20].userReplyState = 'answered';
@@ -638,6 +642,13 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
   await expect.poll(() => page.evaluate(() => replyScrollReads)).toBeGreaterThan(readsBeforeScrollRefresh);
   expect(await messages.evaluate(node => node.scrollTop)).toBe(readingPosition);
   await expect(message.getByRole('button', { name: '返事をしない', exact: true })).toBeFocused();
+  // #785 U7: 画面外の選択中ボタンが消えても、同じ発言へ選択だけ移し位置は保つ。
+  const beforeRemoval = await messages.evaluate(node => node.scrollTop);
+  await page.evaluate(() => answerFocusedReply());
+  await expect(message).toBeFocused();
+  await expect(message).toHaveAttribute('tabindex', '-1');
+  expect(await messages.evaluate(node => node.scrollTop)).toBe(beforeRemoval);
+  expect(await outerPosition()).toEqual(outer);
   // 末尾を読む操作を経た新着でも、古いボタンより末尾追従を優先する。
   await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
   await page.evaluate(() => appendReplyScrollMessage());

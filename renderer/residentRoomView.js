@@ -49,7 +49,7 @@
     let loadFailed = false, targetSeq = null, hintRevision = 0;
     let hintTimer = null, lastHintAnnouncement = '';
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
-    const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), messageNodes = new Map();
+    const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), replyFailures = new Map(), messageNodes = new Map();
     const firstUnreadBeforePost = new Map();
     try { const raw = storage?.getItem(READ_KEY); read = raw ? JSON.parse(raw) : null; } catch (_) { read = {}; } // 保存が禁止・破損でも画面を使えるようにする。
     function persist() { try { storage?.setItem(READ_KEY, JSON.stringify(read)); } catch (_) { /* 保存できない場合もメモリでは既読を保つ。 */ } }
@@ -237,7 +237,10 @@
       const value = drafts.get(selected) || ''; if (!composing && input.value !== value) input.value = value;
       input.readOnly = sending.has(selected); compose.setAttribute('aria-busy', input.readOnly ? 'true' : 'false');
       submit.setAttribute('aria-disabled', input.readOnly ? 'true' : 'false'); setText(submit, input.readOnly ? '送信中…' : '送信');
-      updateHint(); showFailure([failures.get(selected), stopFailures.get(selected)].filter(Boolean).join('\n'));
+      // 状態が変わった発言に、以前の保存失敗を残さない。
+      const replyFailure = replyFailures.get(selected);
+      if (replyFailure && current?.messages.find(item => item.seq === replyFailure.seq)?.userReplyState !== replyFailure.state) replyFailures.delete(selected);
+      updateHint(); showFailure([failures.get(selected), stopFailures.get(selected), replyFailures.get(selected)?.message].filter(Boolean).join('\n'));
     }
     // 確認中は読まず、最後に確定した案内だけを入力の静穏後に知らせる。
     function cancelHintAnnouncement() {
@@ -306,10 +309,11 @@
       const replyName = agents.find(a => a.id === message.author.id)?.name || message.author.name;
       entry.article.classList.toggle('needs-reply', state === 'waiting');
       if (!entry.reply) { entry.reply = el('div', 'resident-room-reply'); entry.article.append(entry.reply); }
-      const hadFocus = !!entry.replyToggle && document.activeElement === entry.replyToggle;
+      const focusedControl = entry.replyToggle && document.activeElement === entry.replyToggle ? 'toggle'
+        : entry.replyWrite && document.activeElement === entry.replyWrite ? 'write' : null;
       updateContent(entry.reply, JSON.stringify([state, replyName, M.blocked(thread)]), () => {
         if (!['waiting', 'dismissed'].includes(state)) {
-          entry.replyToggle = null;
+          entry.replyToggle = null; entry.replyWrite = null;
           return [el('p', '', state === 'paused' ? '常駐の再開後に返事を受け付けます' : state === 'answered' ? '返事済み' : '返事の受け付けは終了しました')];
         }
         const status = el('p', '', state === 'waiting' ? 'あなたの返事を待っています' : '返事をしない発言');
@@ -325,11 +329,15 @@
           // disabled は選択を外すため、再描画後にも引き継ぐ操作ガードで二重送信を防ぐ。
           toggle.setAttribute('aria-disabled', 'true');
           const id = selected, revision = generation;
+          replyFailures.delete(id); renderComposer();
           const response = await invoke('resident-room:dismiss', { threadId: id, seq: message.seq, dismissed: state === 'waiting' });
           entry.replyPending = false;
           entry.replyToggle?.removeAttribute('aria-disabled');
+          // 別スレッドへ移った応答も元のスレッドにだけ控える。
+          if (response.ok) replyFailures.delete(id);
+          else if (threads.some(thread => thread.id === id)) replyFailures.set(id, { seq: message.seq, state, message: response.message || '保存できませんでした。もう一度操作してください。' });
           if (selected !== id || generation !== revision || !visible) return;
-          if (!response.ok) { showFailure(response.message); return; }
+          if (!response.ok) { renderComposer(); return; }
           const ownsFocus = document.activeElement === entry.replyToggle;
           const activeThread = current;
           const activeMessage = activeThread?.messages.find(item => item.seq === message.seq);
@@ -348,11 +356,16 @@
         });
         if (entry.replyPending) toggle.setAttribute('aria-disabled', 'true');
         entry.replyToggle = toggle;
-        if (!M.blocked(thread)) controls.append(reply);
+        entry.replyWrite = M.blocked(thread) ? null : reply;
+        if (entry.replyWrite) controls.append(reply);
         controls.append(toggle); return [status, controls];
       });
       // 更新でボタンを作り直しても、利用者が選択中の操作だけフォーカスを引き継ぐ。
-      if (hadFocus && document.activeElement !== entry.replyToggle) entry.replyToggle?.focus({ preventScroll: true });
+      if (focusedControl) {
+        const target = (focusedControl === 'toggle' ? entry.replyToggle : entry.replyWrite) || entry.article;
+        if (target === entry.article) target.setAttribute('tabindex', '-1');
+        if (document.activeElement !== target) target.focus({ preventScroll: true });
+      }
     }
     function renderMessages(thread, opening) {
       const near = followBottom;
@@ -436,6 +449,7 @@
       result = next;
       if (next.ok) {
         threads = next.threads; read = M.reconcileRead(threads, read);
+        for (const id of replyFailures.keys()) if (!threads.some(thread => thread.id === id)) replyFailures.delete(id);
         for (const id of firstUnreadBeforePost.keys()) if (!Object.hasOwn(read, id)) firstUnreadBeforePost.delete(id);
         persist();
       }

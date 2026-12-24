@@ -1328,3 +1328,68 @@ for (const scenario of ['offscreen', 'bottom', 'bottom-visible', 'visible']) tes
   assert.equal(messages.scrollTop, position);
   f.view.setVisible(false);
 });
+
+// #785 U7: 消える操作の種類と遷移先は単体テストで網羅する。
+for (const initial of ['waiting', 'dismissed']) for (const state of ['paused', 'answered', 'ended']) {
+  for (const control of ['toggle', 'write', 'elsewhere']) test(`#785 U7: ${initial}→${state} の ${control} のフォーカス`, async () => {
+    const f = fixture('{}'); setReplyAgents(f);
+    const body = replyBody(); body.messages[0].userReplyState = initial;
+    await openThread(f, replyListing, body);
+    const article = f.nodes.find(n => n.tag === 'article');
+    const target = f.nodes.find(n => attached(n) && n.textContent === (control === 'write' ? 'ハルに返事を書く' : initial === 'waiting' ? '返事をしない' : '要返事に戻す'));
+    const input = f.nodes.find(n => n.tag === 'textarea');
+    (control === 'elsewhere' ? input : target).focus();
+    const next = replyBody(); next.messages[0].userReplyState = state;
+    f.view.refresh(); await pause(); await answer(f, 'resident-room:list', replyListing);
+    await answer(f, 'resident-room:read', { ok: true, thread: next });
+    assert.equal(f.doc.activeElement, control === 'elsewhere' ? input : article);
+    if (control !== 'elsewhere') {
+      assert.equal(article.attrs.tabindex, '-1'); assert.deepEqual(article.focusOptions, { preventScroll: true });
+    }
+    f.view.setVisible(false);
+  });
+}
+for (const initial of ['waiting', 'dismissed']) test(`#785 A22: ${initial}の保存失敗を更新で保持し、再操作と状態変更で消す`, async () => {
+  const f = fixture('{}'); setReplyAgents(f);
+  const makeBody = () => { const body = replyBody(); body.messages[0].userReplyState = initial; return body; };
+  await openThread(f, listing, makeBody());
+  const toggle = () => f.nodes.find(n => attached(n) && n.textContent === (initial === 'waiting' ? '返事をしない' : '要返事に戻す'));
+  const alert = byClass(f, 'resident-room-error');
+  const fail = async () => {
+    const operation = toggle().fire('click');
+    await answer(f, 'resident-room:dismiss', { ok: false, message: '保存できません。もう一度操作してください。' }); await operation;
+  };
+  const refresh = async (body = makeBody(), data = listing) => {
+    f.view.refresh(); await pause(); await answer(f, 'resident-room:list', data);
+    if (data.threads.length) await answer(f, 'resident-room:read', { ok: true, thread: body });
+  };
+  await fail(); const errorText = alert.textContent;
+  // 同文の再代入は aria-live の読み上げを繰り返すため検知する。
+  let writes = 0, text = alert.textContent;
+  Object.defineProperty(alert, 'textContent', { get: () => text, set: value => { writes++; text = value; } });
+  await refresh(); assert.equal(alert.textContent, errorText); assert.equal(alert.hidden, false); assert.equal(writes, 0);
+  await f.nodes.find(n => n.dataset.threadId === 'b').fire('click'); await pause();
+  await answer(f, 'resident-room:list', listing); await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  assert.equal(alert.hidden, true);
+  await f.nodes.find(n => n.dataset.threadId === 'a').fire('click'); await pause();
+  await answer(f, 'resident-room:list', listing); await answer(f, 'resident-room:read', { ok: true, thread: makeBody() });
+  assert.equal(alert.textContent, errorText);
+  const retry = toggle().fire('click'); assert.equal(alert.hidden, true);
+  await answer(f, 'resident-room:dismiss', { ok: false, message: errorText }); await retry;
+  const changed = makeBody(); changed.messages[0].userReplyState = 'answered';
+  await refresh(changed); assert.equal(alert.hidden, true);
+  await refresh(); assert.equal(alert.hidden, true, '古い状態に戻っても失敗を復活させない');
+  await fail(); await refresh(null, { ok: true, threads: [] }); assert.equal(alert.hidden, true);
+  await refresh(); assert.equal(alert.hidden, true, 'スレッド消失で失敗を破棄する');
+  f.view.setVisible(false);
+});
+
+test('#785 U7: 返事を書くボタンを作り直しても同じ操作へフォーカスを保つ', async () => {
+  const f = fixture('{}'); setReplyAgents(f); await openThread(f, replyListing, replyBody());
+  f.nodes.find(n => attached(n) && n.textContent === 'ハルに返事を書く').focus();
+  const next = replyBody(); next.messages[0].userReplyState = 'dismissed';
+  await refreshThread(f, replyListing, next);
+  assert.equal(f.doc.activeElement.textContent, 'ハルに返事を書く'); assert.ok(attached(f.doc.activeElement));
+  assert.deepEqual(f.doc.activeElement.focusOptions, { preventScroll: true });
+  f.view.setVisible(false);
+});

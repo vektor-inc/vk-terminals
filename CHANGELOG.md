@@ -23,6 +23,8 @@
 
 - [ 不具合修正 ] AI の作業中に過去の会話や利用者の発言へ反応して入力待ち表示と通知音が繰り返される問題を修正（[#789](https://github.com/vektor-inc/vk-terminals/issues/789)）
 
+- [ 不具合修正 ] ペインの幅を縮めたときに右側へ古い文字や全角文字の断片が残る問題を修正（[#798](https://github.com/vektor-inc/vk-terminals/issues/798)）
+
 - [ 開発環境 ] Linux の protected-sync テストで能力 API の確認が失敗する問題を修正（[#775](https://github.com/vektor-inc/vk-terminals/issues/775)）
 
 ## 1.119.2

@@ -6616,6 +6616,29 @@ function focusPane(paneId) {
 const FIT_SAFETY_MARGIN_COLS = 3;
 const FIT_MIN_COLS = 2;
 
+/**
+ * 代替画面の旧幅セルと、右端で分断される全角文字を取り除く。
+ * @param {Terminal} term 対象のターミナル
+ */
+function trimAlternateBuffer(term) {
+  try {
+    // xterm は代替画面の縮小時に行を切り詰めないため、描画前に旧セルを破棄する。
+    const buffer = term._core?._bufferService?.buffers?.alt;
+    if (!buffer) return;
+    const blank = buffer.getNullCell();
+    for (let y = 0; y < buffer.lines.length; y++) {
+      const line = buffer.lines.get(y);
+      if (!line || line.length <= term.cols) continue;
+      // 全角文字の前半だけが残る場合は、そのセルも空白にする。
+      line.replaceCells(term.cols, line.length, blank);
+      line.resize(term.cols, blank);
+    }
+  } catch (error) {
+    // 非公開 API の変更が PTY へのサイズ通知を止めないよう補正だけを打ち切る。
+    console.warn('代替画面のサイズ補正に失敗しました', error);
+  }
+}
+
 function fitTerminal(paneId) {
   const t = terminals[paneId];
   if (!t) return;
@@ -6635,17 +6658,15 @@ function fitTerminal(paneId) {
       // 入力直後に始まる短い作業も、描き直しの期間へ閉じ込めない。
       const userInputPending = Date.now() - (t.lastUserInputAt || 0) <= RUNNING_INPUT_GUARD_MS;
       if (!working && !userInputPending) t.resizeRedrawAt = Date.now();
-      // 安藤レビュー指摘・PR #410 差し戻し・HIGH-1: @xterm/addon-fit 0.11.0 の
-      // FitAddon.fit() は、サイズが変わる resize の直前に非公開 API
-      // `_core._renderService.clear()`（描画キャッシュを破棄し全体を描き直させる処理）
-      // を呼んでいる。ここでは fit() を使わず resize() を直接呼んでいるため、この
-      // クリアが欠けたままだと列・行数が変わる操作（ウィンドウのリサイズ・ペイン分割・
-      // サイドバー開閉など）でリサイズ前の描画が一部残ったまま表示されるおそれがある。
-      // addon-fit と同じ非公開 API に依存するため、存在しない場合に備えてオプショナル
-      // チェイニングで安全に呼ぶ（将来のバージョンで内部実装が変わっても例外で
-      // fitTerminal() 全体が落ちないよう、この呼び出しは try で囲まれた本関数内に置く）。
-      t.term._core?._renderService?.clear?.();
+      const shrinking = cols < t.term.cols;
+      // addon-fit と同じ描画キャッシュ破棄。内部 API の失敗は resize から分離する。
+      try {
+        t.term._core?._renderService?.clear?.();
+      } catch (error) {
+        console.warn('ターミナルの描画キャッシュ破棄に失敗しました', error);
+      }
       t.term.resize(cols, rows);
+      if (shrinking) trimAlternateBuffer(t.term);
     }
     VKIpc.send('terminal:resize', t.termId, t.term.cols, t.term.rows);
   } catch (e) {}

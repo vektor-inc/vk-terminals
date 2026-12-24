@@ -162,3 +162,76 @@ for (const leave of ['hide', 'switch']) for (const action of ['retry', 'pane', '
   release(); await new Promise(r => setTimeout(r, 250));
   assert.deepEqual(f.announcements, []);
 });
+
+// #786 A27: 同文の再失敗も、要求の開始と終了をエラー欄で区別する。
+for (const actionIndex of [0, 1, 2]) test(`A27: 操作${actionIndex}の同じ失敗を繰り返してもエラー欄を更新する`, async t => {
+  const f = await fixture(t), d = f.document;
+  const details = d.querySelector('details'); details.open = true;
+  await until(() => details.querySelector('pre').textContent.includes('最後の応答'));
+  const input = d.querySelector('textarea'); input.value = '下書き'; input.dispatchEvent(new d.defaultView.Event('input'));
+  const control = d.querySelectorAll('.resident-room-no-reply button')[actionIndex];
+  const alert = d.querySelector('.resident-room-error');
+  f.body.actionFailure = '保存できませんでした'; control.focus(); control.click();
+  await until(() => alert.textContent === f.body.actionFailure);
+
+  // 応答を待たせ、実際の DOM 変化と要求前の空欄を確認する。
+  const changes = [];
+  const observer = new d.defaultView.MutationObserver(() => changes.push(alert.textContent));
+  observer.observe(alert, { childList: true, characterData: true, subtree: true }); t.after(() => observer.disconnect());
+  let release; f.body.actionGate = new Promise(resolve => { release = resolve; });
+  control.click();
+  assert.equal(alert.textContent, ''); assert.equal(alert.hidden, true);
+  await until(() => changes.length === 1);
+  release(); await until(() => changes.length === 2);
+  assert.deepEqual(changes, ['', f.body.actionFailure]); assert.equal(alert.hidden, false);
+  assert.equal(f.calls.filter(c => c.name === 'resident-room:response' && c.args.action !== 'read').length, 2);
+  assert.equal(d.querySelector('details'), details); assert.equal(details.open, true);
+  assert.match(details.querySelector('pre').textContent, /最後の応答/);
+  assert.equal(d.activeElement, control); assert.equal(input.value, '下書き');
+  assert.equal(control.hasAttribute('aria-disabled'), false);
+  assert.equal(f.announcements.includes(f.body.actionFailure), false);
+});
+
+test('A27: 操作開始では対象の失敗だけを消し、処理中の押下は他の失敗も変えない', async t => {
+  const f = await fixture(t), d = f.document;
+  f.body.messages.push({ ...structuredClone(f.body.messages[0]), seq: 2 });
+  f.body.deliveries.push({ ...structuredClone(f.body.deliveries[0]), to: 'aki', residentName: 'アキ' },
+    { ...structuredClone(f.body.deliveries[0]), seq: 2 });
+  f.view.refresh(); await until(() => d.querySelectorAll('[data-response-retry]').length === 3);
+  const controls = [...d.querySelectorAll('[data-response-retry]')];
+  const alert = d.querySelector('.resident-room-error');
+  const failures = ['元の発言のハルの失敗', '元の発言のアキの失敗', '別の発言のハルの失敗'];
+  for (const [index, control] of controls.entries()) {
+    f.body.actionFailure = failures[index]; control.click();
+    await until(() => alert.textContent.includes(failures[index]));
+  }
+  let release; f.body.actionGate = new Promise(resolve => { release = resolve; });
+  controls[0].click();
+  assert.equal(alert.textContent, failures.slice(1).join('\n')); assert.equal(alert.hidden, false);
+
+  // 同じ発言の別常駐を含め、処理中の全操作で要求も DOM 変化も起こさない。
+  const observer = new d.defaultView.MutationObserver(() => {});
+  observer.observe(alert, { attributes: true, childList: true, characterData: true, subtree: true });
+  const responseCount = () => f.calls.filter(c => c.name === 'resident-room:response').length;
+  const count = responseCount();
+  for (const control of controls[0].closest('article').querySelectorAll('.resident-room-no-reply button')) control.click();
+  assert.equal(responseCount(), count); assert.equal(observer.takeRecords().length, 0); observer.disconnect();
+  f.body.actionFailure = failures[0]; release();
+  await until(() => !controls[0].hasAttribute('aria-disabled'));
+  assert.deepEqual(alert.textContent.split('\n').sort(), [...failures].sort());
+});
+
+test('A27: 頼み直せない押下では以前のエラー欄を変えず要求を送らない', async t => {
+  const f = await fixture(t), d = f.document;
+  f.body.actionFailure = '保存できませんでした';
+  const retry = d.querySelector('[data-response-retry]'); retry.click();
+  const alert = d.querySelector('.resident-room-error'); await until(() => alert.textContent === f.body.actionFailure);
+  f.body.deliveries[0].retryAllowed = false; f.view.refresh();
+  await until(() => retry.getAttribute('aria-disabled') === 'true');
+  const observer = new d.defaultView.MutationObserver(() => {});
+  observer.observe(alert, { attributes: true, childList: true, characterData: true, subtree: true });
+  const count = f.calls.length; retry.focus(); retry.click();
+  assert.equal(f.calls.length, count); assert.equal(observer.takeRecords().length, 0); observer.disconnect();
+  assert.equal(alert.textContent, f.body.actionFailure); assert.equal(alert.hidden, false);
+  assert.equal(d.activeElement, retry);
+});

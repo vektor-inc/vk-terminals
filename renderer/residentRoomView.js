@@ -435,10 +435,12 @@
             entry.responsePending = true;
             syncResponseControls(entry);
             const failureState = responseFailureKey(d);
+            const key = `${message.seq}:${d.to}`;
+            // 同じ失敗が続いても通知されるよう、要求前に対象のエラーだけを消す。
+            responseFailures.get(thread.id)?.delete(key); renderComposer();
             const result = await invoke('resident-room:response', { ...request, action });
             entry.responsePending = false;
             syncResponseControls(entry);
-            const key = `${message.seq}:${d.to}`;
             if (result.ok) responseFailures.get(thread.id)?.delete(key);
             else {
               if (!responseFailures.has(thread.id)) responseFailures.set(thread.id, new Map());

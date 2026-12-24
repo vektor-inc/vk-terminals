@@ -405,7 +405,12 @@
       for (const [id, node] of entry.waits) if (!waits.some(d => d.to === id)) {
         if (node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
         node.remove(); entry.waits.delete(id);
-        if (!initial) announce(`@${node.waitName} の配達待ちが解消しました。`);
+        // 行が消えただけでは配達成功とみなさず、同じ発言・宛先の確定状態を伝える。
+        const delivery = thread.deliveries.find(d => d.kind === 'message' && d.seq === message.seq && d.to === id);
+        const notice = delivery?.state === 'delivered' ? 'の配達待ちが解消しました。'
+          : delivery?.state === 'dropped' ? 'には届きませんでした。'
+            : delivery?.state === 'unconfirmed' ? 'に届いたか確認できません。' : null;
+        if (!initial && notice) announce(`@${delivery.residentName || node.waitName} ${notice}`);
       }
       for (const d of waits) {
         let node = entry.waits.get(d.to);
@@ -416,6 +421,10 @@
           entry.waits.set(d.to, node);
           if (!initial) announce(`${d.label} ${d.text}`);
         } else if (!initial && !node.needsAction && d.action) announce(d.text);
+        if (node.waitReason !== d.waitReason) {
+          node.failure?.remove(); node.failure = null; node.waitRequest = null;
+        }
+        node.waitReason = d.waitReason;
         node.waitName = d.residentName || d.to; node.needsAction = d.action;
         const parent = entry.responses?.get(d.to) || entry.article;
         if (node.parentNode !== parent) parent.append(node);
@@ -423,14 +432,25 @@
         setText(node.reason, d.text);
         if (d.action && !node.openPane) {
           node.openPane = button(`${node.waitName}の常駐ペインを開く`, async () => {
+            node.failure?.remove(); node.failure = null;
+            const request = {}; node.waitRequest = request;
+            const control = node.openPane, revision = generation;
             const result = await invoke('resident-room:delivery-wait-pane', { threadId: thread.id, seq: message.seq, residentId: d.to });
-            if (!result.ok) { if (!node.failure) { node.failure = el('p'); node.append(node.failure); } setText(node.failure, result.message || '常駐ペインはまだ開けません'); }
+            // 理由の変更・再操作・画面の切り替えを追い越した失敗は表示しない。
+            if (node.waitRequest !== request || entry.waits.get(d.to) !== node || node.openPane !== control
+              || !node.isConnected || !control?.isConnected || !visible || selected !== thread.id || generation !== revision) return;
+            if (!result.ok) {
+              // 空の live region を先に置き、同じ失敗も一度だけ読み上げる。
+              node.failure = el('p'); node.failure.setAttribute('role', 'alert'); node.append(node.failure);
+              setText(node.failure, result.message || '常駐ペインはまだ開けません');
+            }
           }); node.append(node.openPane);
         } else if (!d.action && node.openPane) {
           if (document.activeElement === node.openPane) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
           node.openPane.remove(); node.openPane = null;
-          node.failure?.remove(); node.failure = null;
+          node.failure?.remove(); node.failure = null; node.waitRequest = null;
         }
+        if (node.openPane) setText(node.openPane, `${node.waitName}の常駐ペインを開く`);
       }
       if (!entry.waitAuto) { entry.waitAuto = el('p', 'resident-room-delivery-auto resident-room-hint'); entry.article.append(entry.waitAuto); }
       if (entry.article.lastChild !== entry.waitAuto) entry.article.append(entry.waitAuto);

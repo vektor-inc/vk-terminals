@@ -28,7 +28,7 @@ function fixture(saved = null, overrides = {}) {
       scrollIntoView() { this.scrolled = true; },
       clientTop: 0,
       getBoundingClientRect() { return { top: this.parentNode?.className === 'resident-room-messages' ? this.parentNode.children.indexOf(this) * 100 - (this.parentNode.scrollTop || 0) : 0 }; },
-      focus() { this.focusCalls = (this.focusCalls || 0) + 1; doc.activeElement = this; }, querySelector(selector) { return this.children.find(n => selector === 'button' ? n.tag === 'button' : n.attrs['aria-current'] === 'true') || null; },
+      focus(options) { this.focusOptions = options; this.focusCalls = (this.focusCalls || 0) + 1; doc.activeElement = this; }, querySelector(selector) { return this.children.find(n => selector === 'button' ? n.tag === 'button' : n.attrs['aria-current'] === 'true') || null; },
       async fire(k, event = {}) { for (const fn of this.listeners[k] || []) await fn(event); },
     }; nodes.push(node); return node;
   } };
@@ -1006,8 +1006,7 @@ for (const route of ['手動選択', '一覧からの消失', '新規スレッ�
     assert.equal(f.pending[0].value, 'b');
     messages.scrollTop = 0;
     await answer(f, 'resident-room:read', { ok: true, thread: body });
-    const scrolled = messages.children.filter(n => n.tag === 'article' && n.scrolled).map(n => n.dataset.seq);
-    assert.deepEqual(scrolled, waiting ? [1] : []);
+    if (waiting) assert.equal(messages.scrollTop, messages.children.findIndex(n => n.tag === 'article') * 100);
     if (!waiting) assert.equal(messages.scrollTop, 900);
     f.view.setVisible(false);
   });
@@ -1016,6 +1015,7 @@ for (const retry of [false, true]) test(`#785 A13: openMessageは最古の要返
   const f = fixture(JSON.stringify({ a: 3 }));
   const body = roomBody(3);
   Object.assign(body.messages[0], { awaitUserReply: true, userReplyState: 'waiting' });
+  Object.assign(byClass(f, 'resident-room-messages'), { scrollHeight: 900, clientHeight: 100, scrollTop: 0 });
   await openThread(f, roomListing(3), body);
   f.view.openMessage({ threadId: 'a', seq: 3 }); await pause();
   await answer(f, 'resident-room:list', roomListing(3));
@@ -1026,7 +1026,8 @@ for (const retry of [false, true]) test(`#785 A13: openMessageは最古の要返
   }
   await answer(f, 'resident-room:read', { ok: true, thread: body });
   const messages = byClass(f, 'resident-room-messages');
-  assert.deepEqual(messages.children.filter(n => n.tag === 'article' && n.scrolled).map(n => n.dataset.seq), [3]);
+  assert.equal(messages.scrollTop, messages.children.findIndex(n => n.tag === 'article' && n.dataset.seq === 3) * 100);
+  assert.deepEqual(f.doc.activeElement.focusOptions, { preventScroll: true });
   f.view.setVisible(false);
 });
 test('#785 A1: 短い要返事を開くと既読になり、続く新着にも追従する。非表示では既読にしない', async () => {

@@ -19,10 +19,10 @@ for (const engine of ['claude', 'codex']) {
       });
       const { win, tmpHome } = running;
       await expect.poll(() => readJsonLines(path.join(tmpHome, 'launches.jsonl')).length).toBeGreaterThanOrEqual(1);
-      const run = async text => {
+      const run = async (text, awaitUserReply = false) => {
         const file = path.join(tmpHome, 'room-results.json'); fs.rmSync(file, { force: true });
         const thread = await win.evaluate(async () => (await VKIpc.invoke('resident-room:list')).threads[0].id);
-        fs.writeFileSync(path.join(tmpHome, 'trigger.json'), JSON.stringify({ as: '相談役A', steps: [{ tool: 'post_to_room', args: { thread, text } }] }));
+        fs.writeFileSync(path.join(tmpHome, 'trigger.json'), JSON.stringify({ as: '相談役A', steps: [{ tool: 'post_to_room', args: { thread, text, awaitUserReply } }] }));
         let response;
         await expect.poll(() => { try { response = JSON.parse(fs.readFileSync(file, 'utf8')); return response[1]?.body?.ok; } catch { return false; } }, { timeout: 90000 }).toBe(true);
       };
@@ -42,11 +42,19 @@ for (const engine of ['claude', 'codex']) {
       await input.fill('@相談役A 人からの相談です'); await room.getByRole('button', { name: '送信', exact: true }).click();
       await expect(room.locator('article')).toHaveCount(1);
       await expect.poll(() => readJsonLines(path.join(tmpHome, 'room-received.jsonl')).some(item => item.name === '相談役A' && item.text.includes('人からの相談です')), { timeout: 60000 }).toBe(true);
-      await run('調査の返事です');
+      await run('調査の返事です', true);
       await expect(room.locator('article')).toHaveCount(2, { timeout: 30000 });
       await expect(room.locator('article .resident-room-message-text')).toHaveText(['@相談役A 人からの相談です', '調査の返事です']);
+      // #785 R1: ブラウザなしの低いウィンドウでも、通知先と入力欄を見せて外枠を保つ。
+      await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1280, 480));
+      const lowWindowRequest = await win.evaluate(async () => ({ threadId: (await VKIpc.invoke('resident-room:list')).threads[0].id, seq: 2 }));
+      await running.app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.send('resident-room:open-message', value), lowWindowRequest);
+      await expect(input).toBeFocused();
+      await expect(room.locator('article[data-seq="2"]')).toBeInViewport();
+      expect(await win.locator('#root').evaluate(node => node.scrollTop)).toBe(0);
+      await expect(input).toBeInViewport();
       // @step #785 A15: ブラウザを全面表示し、通知の受け口から発言を開く（相談ルームの非表示時・表示済みの両方）。
-      // @check inert が外れて対象発言が見え、相談ルームにフォーカスが残る。タブとページは再表示できる。
+      // @check inert が外れ、外枠がずれず対象発言・見出し・しまう・再表示後のタブが見える。
       await running.app.evaluate(({ session }, partition) => {
         session.fromPartition(partition).protocol.handle('https', () => new Response('<title>A15 保持するページ</title><p>保持する本文</p>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
       }, require('../../utils/internalBrowserPolicy').PARTITION);
@@ -62,10 +70,11 @@ for (const engine of ['claude', 'codex']) {
         ipcMain.on('resident-room:visible', (_event, value) => { globalThis.a15RoomVisible = value; });
       });
       await win.evaluate(() => setInternalBrowserOpen(false));
+      await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1080, 900));
       for (const alreadyOpen of [false, true]) {
         if (!alreadyOpen) await room.getByRole('button', { name: '相談ルームをしまう' }).click();
         // ウィンドウの最小幅を変えず、表示の拡大で正規の全面表示に入る。
-        await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(3));
+        await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(2));
         await win.evaluate(() => setInternalBrowserOpen(true));
         await expect(win.locator('#root')).toHaveClass(/internal-browser-overlay/);
         await expect.poll(() => win.evaluate(() => !!document.querySelector('.resident-room')?.inert)).toBe(alreadyOpen);
@@ -80,12 +89,25 @@ for (const engine of ['claude', 'codex']) {
         // 閉じる処理が予約したフレームも通った後で、フォーカスの奪い返しがないことを確認する。
         await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         await expect(input).toBeFocused();
+        // #785 R1: overflow:hidden の外枠もプログラムからはスクロールできるため、座標も検証する。
+        expect(await win.locator('#root').evaluate(node => node.scrollTop)).toBe(0);
+        const titlebarBottom = await win.locator('.titlebar').evaluate(node => node.getBoundingClientRect().bottom);
+        for (const control of [room.locator('h2').first(), room.getByRole('button', { name: '相談ルームをしまう' }), input]) {
+          await expect(control).toBeInViewport();
+          expect(await control.evaluate(node => node.getBoundingClientRect().top)).toBeGreaterThanOrEqual(titlebarBottom);
+        }
+        expect(await room.locator('article[data-seq="2"]').evaluate(node => {
+          const frame = node.closest('.resident-room-messages').getBoundingClientRect(), rect = node.getBoundingClientRect();
+          return rect.bottom > frame.top && rect.top < frame.bottom;
+        })).toBe(true);
         await expect(row).not.toContainText('新着');
         expect(await win.evaluate(() => VKIpc.invoke('internal-browser:get-tabs'))).toEqual(browserTabs);
         expect(await running.app.evaluate(({ webContents }) => webContents.getAllWebContents().filter(wc => wc.getURL() === 'https://a15.test/retained').map(wc => wc.id))).toEqual(retainedPages);
         await win.locator('#internal-browser-toggle').click();
         await expect(win.locator('#root')).toHaveClass(/internal-browser-overlay/);
         await expect(win.locator('.internal-browser-tab').filter({ hasText: 'A15 保持するページ' })).toHaveCount(1);
+        expect(await win.locator('#root').evaluate(node => node.scrollTop)).toBe(0);
+        expect(await win.locator('.internal-browser-tab').first().evaluate(node => node.getBoundingClientRect().top)).toBeGreaterThanOrEqual(titlebarBottom);
         await win.evaluate(() => setInternalBrowserOpen(false));
         await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(1));
       }
@@ -530,7 +552,7 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
     roomView.setVisible(false);
     const original = roomView.element;
     original.remove();
-    const body = { id: 'waiting', title: '利用者への確認', replyCount: 2, deliveries: [], messages: Array.from({ length: 30 }, (_, i) => ({ seq: i + 1, at: 1, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: `発言 ${i}\n`.repeat(8), mentions: [], ...(i === 7 || i === 20 ? { awaitUserReply: true, userReplyState: 'waiting' } : {}) })) };
+    const body = { id: 'waiting', title: '利用者への確認', replyCount: 2, deliveries: [], messages: Array.from({ length: 30 }, (_, i) => ({ seq: i + 1, at: 1, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: `発言 ${i}\n`.repeat(8), mentions: [], ...(i === 7 || i === 20 ? { awaitUserReply: true, userReplyState: 'waiting' } : i === 8 ? { awaitUserReply: true, userReplyState: 'answered' } : {}) })) };
     const ipc = { on() {}, async invoke(name) {
       if (name === 'resident-room:list') return { ok: true, threads: [{ id: body.id, title: body.title, messageCount: 30, replyCount: 2, updatedAt: 1 }] };
       if (name === 'resident-room:preview') return { ok: true, recipients: [{ id: 'haru', name: 'ハル' }], count: 2 };
@@ -543,6 +565,12 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
     roomView.setVisible(true);
   });
   const message = page.locator('article[data-seq="8"]'); await expect(message).toBeInViewport();
+  // #785 R2: 状態文は待っている時だけ注意色を使う。
+  const waitingColor = await message.locator('.resident-room-reply > p').evaluate(node => getComputedStyle(node).color);
+  await expect(page.locator('article[data-seq="9"] .resident-room-reply > p')).toHaveText('返事済み');
+  const repliedColor = await page.locator('article[data-seq="9"] .resident-room-reply > p').evaluate(node => getComputedStyle(node).color);
+  expect(waitingColor).not.toBe(repliedColor);
+  expect(repliedColor).toBe(await page.locator('#resident-room-hint').evaluate(node => getComputedStyle(node).color));
   const input = page.locator('.resident-room textarea'); await input.fill('書きかけ');
   await message.getByRole('button', { name: 'ハルに返事を書く' }).click();
   await expect(input).toHaveValue('@ハル 書きかけ'); await expect(input).toBeFocused();

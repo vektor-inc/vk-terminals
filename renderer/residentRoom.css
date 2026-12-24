@@ -18,7 +18,8 @@
 .resident-room-message { padding: 16px; margin-bottom: 24px; border: 1px solid #21262d; border-radius: 6px; background: #161b22; }
 .resident-room-message.is-human { border-left: 3px solid #58a6ff; }
 .resident-room-message header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 4px; }
-.resident-room-message header span, .resident-room-message time, .resident-room-hint { color: #8b949e; font-size: 12px; line-height: 1.4; }
+.resident-room-message header span, .resident-room-message time, .resident-room-hint { font-size: 12px; line-height: 1.4; }
+.resident-room-message header span, .resident-room-message time, .resident-room-hint, .resident-room-reply > p { color: #8b949e; }
 .resident-room-message-text, .resident-room-draft { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
 .resident-room-mention { color: #79c0ff; background: #163354; border-radius: 3px; }
 .resident-room-warning, .resident-room-divider { color: #d29922; }
@@ -114,7 +115,7 @@
 .resident-room-row.needs-reply { border-color: #d29922; }
 .resident-room-message.has-reply { padding: 24px; }
 .resident-room-reply { margin-top: 16px; }
-.resident-room-reply > p, .resident-room-reply-count { color: #d29922; }
+.resident-room-message.needs-reply .resident-room-reply > p, .resident-room-reply-count { color: #d29922; }
 .resident-room-reply .resident-room-actions { margin-top: 12px; gap: 8px; }
 .resident-room-reply-count { font-size: 12px; white-space: nowrap; }
 .resident-room-reply-count[hidden] { display: none; }

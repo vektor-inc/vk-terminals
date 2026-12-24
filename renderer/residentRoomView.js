@@ -304,7 +304,7 @@
         const reply = button(`${replyName}に返事を書く`, () => {
           const mention = '@' + replyName;
           if (!M.splitMentions(input.value, agents).some(p => p.mention && p.text.toLowerCase() === mention.toLowerCase())) input.value = `${mention} ${input.value}`;
-          drafts.set(selected, input.value); updateHint(); input.focus();
+          drafts.set(selected, input.value); updateHint(); input.focus({ preventScroll: true });
         });
         const toggle = button(state === 'waiting' ? '返事をしない' : '要返事に戻す', async () => {
           toggle.disabled = true;
@@ -323,7 +323,7 @@
             activeThread.replyCount = Math.max(0, (activeThread.replyCount || 0) + (state === 'waiting' ? -1 : 1));
           }
           for (const item of activeThread.messages) renderReply(messageNodes.get(item.seq), item, activeThread);
-          renderComposer(); entry.replyToggle?.focus(); requestRefresh();
+          renderComposer(); entry.replyToggle?.focus({ preventScroll: true }); requestRefresh();
         });
         entry.replyToggle = toggle;
         if (!M.blocked(thread)) controls.append(reply);
@@ -424,7 +424,7 @@
       if (!next.ok) {
         clearFailedThread(); showFailure('');
         updateContent(messages, JSON.stringify(['error', next.reason, next.message]), () => [el('p', '', next.reason === 'room-owned-elsewhere' ? OWNED : next.message || '読み込めませんでした。'), button('もう一度確認する', requestRefresh)]);
-        if (focusPending) { focusPending = false; messages.querySelector('button')?.focus(); }
+        if (focusPending) { focusPending = false; messages.querySelector('button')?.focus({ preventScroll: true }); }
         return;
       }
       if (selected === undefined || (selected === null && !explicitNew && !drafts.get(null)) || (selected && !threads.some(t => t.id === selected))) {
@@ -442,9 +442,10 @@
           reportVisibility();
           // 入力欄・帯・新着ボタンを反映した最終の高さで位置を決め、読む前の既読化を防ぐ。
           if (position === 'reply' || position === 'unread') {
-            if (position === 'reply') {
-              messageNodes.get(targetSeq)?.article.scrollIntoView({ block: 'start' }); targetSeq = null;
-            } else messages.scrollTop += unreadDivider.getBoundingClientRect().top - messages.getBoundingClientRect().top - messages.clientTop;
+            // 外側の overflow:hidden な祖先を動かさず、発言一覧の中だけで位置を合わせる。
+            const anchor = position === 'reply' ? messageNodes.get(targetSeq)?.article : unreadDivider;
+            if (anchor) messages.scrollTop += anchor.getBoundingClientRect().top - messages.getBoundingClientRect().top - messages.clientTop;
+            if (position === 'reply') targetSeq = null;
             // 短い本文を読み終えた位置なら追従する。非表示の高さ0は末尾とみなさない。
             scrollPosition = messages.scrollTop;
             followBottom = messages.clientHeight > 0 && (!messages.getClientRects || messages.getClientRects().length > 0) && atBottom();
@@ -463,7 +464,7 @@
       if (focusPending) {
         focusPending = false;
         if (section.clientWidth && section.clientWidth < 640 && !section.classList.contains('show-detail')) (list.querySelector('[aria-current="true"]') || newButton).focus();
-        else (compose.hidden ? heading : input).focus();
+        else (compose.hidden ? heading : input).focus({ preventScroll: true });
       }
     }
     function renderNew() {
@@ -481,7 +482,7 @@
       compose.hidden = true; stop.hidden = true; band.hidden = true;
       requestRefresh();
       // 新規は読み取りを待つ必要がない。
-      if (id === null && result?.ok) { renderComposer(); focusPending = false; input.focus(); }
+      if (id === null && result?.ok) { renderComposer(); focusPending = false; input.focus({ preventScroll: true }); }
     }
     async function post() {
       const id = selected ?? null, text = input.value, token = generation;
@@ -534,7 +535,7 @@
       const value = '@' + options[index].name + ' ';
       input.value = input.value.slice(0, query.start) + value + input.value.slice(query.end);
       input.setSelectionRange(query.start + value.length, query.start + value.length);
-      drafts.set(selected, input.value); closeOptions(); updateHint(); input.focus();
+      drafts.set(selected, input.value); closeOptions(); updateHint(); input.focus({ preventScroll: true });
     }
     function updateOptions() {
       if (composing || escaped || input.readOnly) return;
@@ -605,7 +606,7 @@
         if (timer) cancel(timer); timer = null;
         if (value) { reopenPending = true; restorePosition(); timer = every(requestRefresh, 5000); requestRefresh(); }
       },
-      focus() { (compose.hidden ? heading : input).focus(); },
+      focus() { (compose.hidden ? heading : input).focus({ preventScroll: true }); },
       focusRow() { if (row.hidden) return false; rowButton.focus(); return true; },
     };
   }

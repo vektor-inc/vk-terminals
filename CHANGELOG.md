@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 不具合修正 ] ペインの幅を縮めたときに右側へ古い文字や全角文字の断片が残る問題を修正（[#798](https://github.com/vektor-inc/vk-terminals/issues/798)）
+
 - [ 機能追加 ] 常駐エージェントが相談ルームから担当者・既存ラベル付きの GitHub issue を作成し、同じスレッドの新しい発言へ URL を記録できる専用ツールを追加。作成中の投稿・停止と、日本語・絵文字の入力に対応（1スレッド10件まで）（[#797](https://github.com/vektor-inc/vk-terminals/issues/797)）
 
 - [ 機能追加 ] 常駐エージェントが登録フォルダ内に作業ペインを開いて依頼し、完了・入力待ち・起動失敗・閉鎖を受け取り、相談ルームから状態を確認できるツールを追加（[#782](https://github.com/vektor-inc/vk-terminals/issues/782)）

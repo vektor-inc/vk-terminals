@@ -153,6 +153,6 @@
 
 /* 配達待ちの注記と宛先別の操作
    ========================================================================== */
-.resident-room-delivery-wait { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 12px; overflow-wrap: anywhere; line-break: strict; }
+.resident-room-delivery-wait { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 8px; overflow-wrap: anywhere; line-break: strict; }
 .resident-room-delivery-wait button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .resident-room .resident-room-delivery-auto { margin-top: 8px; }

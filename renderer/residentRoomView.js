@@ -433,6 +433,7 @@
         }
       }
       if (!entry.waitAuto) { entry.waitAuto = el('p', 'resident-room-delivery-auto resident-room-hint'); entry.article.append(entry.waitAuto); }
+      if (entry.article.lastChild !== entry.waitAuto) entry.article.append(entry.waitAuto);
       setText(entry.waitAuto, waits.some(d => d.automatic) ? '相手が受け取れる状態になると、自動で届きます。' : '');
       entry.waitAuto.hidden = !waits.some(d => d.automatic);
     }

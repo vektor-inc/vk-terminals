@@ -850,13 +850,13 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     for (const d of thread.deliveries) {
       if (d.to !== residentId || !d.noReply || (deliveryGenerations.get(d.noReply.nonce) || 0) > generation) continue;
       if (d.state === 'unread' && d.noReply.attempt === 1) continue;
-      responseIdleSince.delete(d.noReply.nonce);
+      responseSettledSince.delete(d.noReply.nonce);
       NoReply.transition(d, 'resolved', { at: now() });
     }
   }
 
   // 観測中の索引だけを読み、結果はスレッドの排他内で最新の票と照合する。
-  const responseIdleSince = new Map();
+  const responseSettledSince = new Map();
   async function observeResponses() {
     if (!responseReader) return;
     for (const summary of summaries.values()) {
@@ -875,20 +875,20 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
           else {
             let idle = false;
             try { idle = (await canDeliver(d.to))?.ok === true; } catch (error) { warn('Resident response readiness:', error.message); }
-            if (!idle) responseIdleSince.delete(o.nonce);
-            else if (!responseIdleSince.has(o.nonce)) responseIdleSince.set(o.nonce, now());
+            const settled = idle || record?.status === 'error';
+            if (!settled) responseSettledSince.delete(o.nonce);
+            else if (!responseSettledSince.has(o.nonce)) responseSettledSince.set(o.nonce, now());
             let result = { state: 'watching' };
             if (definitions && record) {
               try { result = responseReader.read(o, next.id, { conversationId: o.conversationId || record.conversationId }); } catch (error) { warn('Resident response read:', error.message); }
             }
             if (result.binding && (!o.conversationId || !o.fileIdentity)) { Object.assign(o, result.binding); changed = true; }
-            // 異常停止後は入力待ちにならない。先に読んだ正常終了の証拠を優先する。
+            // errorは復帰や読み残しがあるため5分待ち、正常終了の証拠を優先する。
             if (result.state === 'unknown') state = 'unknown';
-            else if (result.state === 'missing' && (idle || record?.status === 'error')) { state = 'missing'; o.hasText = !!result.text; }
-            else if (record?.status === 'error') state = 'unknown';
-            else if (idle && now() - responseIdleSince.get(o.nonce) >= 5 * 60 * 1000) state = 'unknown';
+            else if (result.state === 'missing' && settled) { state = 'missing'; o.hasText = !!result.text; }
+            else if (settled && now() - responseSettledSince.get(o.nonce) >= 5 * 60 * 1000) state = 'unknown';
           }
-          if (state !== o.state) { responseIdleSince.delete(o.nonce); NoReply.transition(d, state); changed = true; }
+          if (state !== o.state) { responseSettledSince.delete(o.nonce); NoReply.transition(d, state); changed = true; }
         }
         if (changed) { await commit(next, { strict: false }); announce(next.id); }
       }).catch(error => warn('Resident response observation:', error.message));
@@ -910,9 +910,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       if (action === 'pane') return { ok: true, residentId };
       if (action === 'retry') {
         if (!canRetry(next, d)) return { ok: false, message: '常駐やスレッドが停止中、または上限のため頼み直せません。' };
-        responseIdleSince.delete(d.noReply.nonce);
+        responseSettledSince.delete(d.noReply.nonce);
         NoReply.transition(d, 'retry', { at: now() });
-      } else { responseIdleSince.delete(d.noReply.nonce); NoReply.transition(d, 'dismissed'); }
+      } else { responseSettledSince.delete(d.noReply.nonce); NoReply.transition(d, 'dismissed'); }
       try { await commit(next, { reserve: true }); } catch { return refuse('save-failed'); }
       announce(threadId); kick(); return { ok: true };
     });

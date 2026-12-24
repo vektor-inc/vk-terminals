@@ -173,9 +173,9 @@ for (const engine of ['claude', 'codex']) test(`${engine}: 実読取で初回配
   const rows = fs.readFileSync(path.join(__dirname, 'fixtures/room-response', `${engine}.jsonl`), 'utf8')
     .replaceAll('123456abcdef', d.noReply.nonce).replaceAll(uuid(786), id);
   fs.writeFileSync(path.join(dir, engine === 'claude' ? `${cid}.jsonl` : `rollout-test-${cid}.jsonl`), JSON.stringify({ type: 'padding', text: 'x'.repeat(400000) }) + '\n' + rows, { mode: 0o600 });
-  await f.restart(); await f.room.pump(); assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
-  // 正常終了を記録した後の異常でも、その証拠と本文を失わない。
+  // A19: 復元後の最初の256 KiBに証拠がなくても確定しない。
   f.state.record.status = 'error'; f.state.canDeliver = false; f.state.deliveryReason = 'error';
+  await f.restart(); await f.room.pump(); assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
   await f.room.pump(); const final = tickets(await f.read(id))[0].noReply;
   assert.equal(final.state, 'missing'); assert.equal(final.conversationId, cid); assert.ok(final.fileIdentity);
   assert.ok((await f.action(id, 1, 'read')).text);
@@ -300,10 +300,17 @@ for (const retry of [false, true]) for (const reason of ['launch-failed', 'resto
     assert.equal((await f.action(id, 1, 'retry')).ok, true);
     f.state.result = 'watching'; await f.room.pump();
   }
+  f.state.clock = Date.now();
   f.state.record.status = 'error'; f.state.record.reason = reason;
   f.state.record.ownershipPending = reason !== 'launch-failed';
   f.state.canDeliver = false; f.state.deliveryReason = 'error'; f.state.result = evidence;
   await f.room.pump();
+  if (evidence === 'watching') {
+    assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+    f.state.clock += 299999; await f.room.pump();
+    assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+    f.state.clock += 1; await f.room.pump();
+  }
   const expected = evidence === 'missing' ? 'missing' : 'unknown';
   let d = tickets(await f.read(id))[0];
   assert.equal(d.state, 'delivered'); assert.equal(d.noReply.state, expected);
@@ -365,4 +372,61 @@ test('A15: 停止スレッドでも配達済み応答の終了証拠が無けれ
   assert.equal(tickets(await f.read(id))[0].noReply.state, 'unknown');
   assert.equal((await f.action(id, 1, 'retry')).ok, false);
   assert.equal((await f.action(id, 1, 'dismiss')).ok, true);
+});
+
+// #786 A19: 仕様書の周期表。各周期の時刻・常駐状態・終了証拠から結果を確かめる。
+const cycle = (ms, status, idle, expected, evidence = 'watching') => ({ ms, status, idle, expected, evidence });
+const responseCycles = [
+  ['errorから処理中へ復帰して正常終了', [cycle(0, 'error', false, 'watching'), cycle(60000, 'running', false, 'watching'), cycle(60001, 'running', true, 'missing', 'missing')]],
+  ['error継続5分', [cycle(0, 'error', false, 'watching'), cycle(299999, 'error', false, 'watching'), cycle(300000, 'error', false, 'unknown')]],
+  ['入力待ちからerrorを経て入力待ち', [cycle(0, 'running', true, 'watching'), cycle(240000, 'error', false, 'watching'), cycle(300000, 'running', true, 'unknown')]],
+  ['errorから入力待ちを経てerror', [cycle(0, 'error', false, 'watching'), cycle(240000, 'running', true, 'watching'), cycle(300000, 'error', false, 'unknown')]],
+  ['処理中をはさんでerrorの期限を数え直す', [cycle(0, 'error', false, 'watching'), cycle(240000, 'error', false, 'watching'), cycle(240001, 'running', false, 'watching'), cycle(86640001, 'running', false, 'watching'), cycle(86640002, 'error', false, 'watching'), cycle(86940001, 'error', false, 'watching'), cycle(86940002, 'error', false, 'unknown')]],
+  ['errorの期限ちょうどに正常終了', [cycle(0, 'error', false, 'watching'), cycle(300000, 'error', false, 'missing', 'missing')]],
+];
+for (const [name, cycles] of responseCycles) test(`A19周期表: ${name}`, async t => {
+  const f = fixture(t); f.state.clock = Date.now();
+  const id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  // 配達周期の入力待ち時間を持ち越さず、表の最初を起点にする。
+  f.state.canDeliver = false; await f.room.pump();
+  const start = f.state.clock;
+  for (const c of cycles) {
+    f.state.clock = start + c.ms; f.state.record.status = c.status;
+    f.state.canDeliver = c.idle; f.state.result = c.evidence;
+    await f.room.pump();
+    assert.equal(tickets(await f.read(id))[0].noReply.state, c.expected, `${c.ms}ms / ${c.status}`);
+  }
+  if (cycles.at(-1).expected === 'missing') assert.equal((await f.action(id, 1, 'read')).text, '内緒の最後の応答');
+});
+
+for (const engine of ['claude', 'codex']) for (const mode of ['read-failure', 'partial-completed', 'partial-timeout']) test(`A19実読取: ${engine} / errorと${mode}`, async t => {
+  const f = fixture(t, engine); const cid = uuid(99);
+  f.state.clock = Date.now(); f.state.record = { engine, conversationId: cid, definitionHash: 'same' };
+  const id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  const d = tickets(await f.read(id))[0];
+  const dir = engine === 'claude' ? path.join(f.directory, 'projects', 'dummy') : path.join(f.directory, '2026', '12', '24');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const rows = fs.readFileSync(path.join(__dirname, 'fixtures/room-response', `${engine}.jsonl`), 'utf8')
+    .replaceAll('123456abcdef', d.noReply.nonce).replaceAll(uuid(786), id);
+  const file = path.join(dir, engine === 'claude' ? `${cid}.jsonl` : `rollout-test-${cid}.jsonl`);
+  // 正常終了を示す行の途中で止め、後続の添付行だけが未完になるのを避ける。
+  const boundary = rows.indexOf(engine === 'claude' ? '"stop_reason": "end_turn"' : '"type": "task_complete"');
+  assert.ok(boundary > 0);
+  fs.writeFileSync(file, mode === 'read-failure' ? rows : rows.slice(0, boundary), { mode: 0o600 });
+  f.state.record.status = 'error'; f.state.canDeliver = false;
+  const failingRead = mode === 'read-failure' ? t.mock.method(fs, 'readSync', () => { throw new Error('一時的な読取失敗'); }) : null;
+  await f.room.pump();
+  if (failingRead) { assert.equal(failingRead.mock.callCount(), 1); failingRead.mock.restore(); }
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  if (mode === 'partial-timeout') {
+    f.state.clock += 299999; await f.room.pump();
+    assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+    f.state.clock++; await f.room.pump();
+    assert.equal(tickets(await f.read(id))[0].noReply.state, 'unknown');
+  } else {
+    if (mode === 'partial-completed') fs.appendFileSync(file, rows.slice(boundary));
+    await f.room.pump();
+    assert.equal(tickets(await f.read(id))[0].noReply.state, 'missing');
+    assert.ok((await f.action(id, 1, 'read')).text);
+  }
 });

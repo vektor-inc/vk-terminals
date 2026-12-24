@@ -258,7 +258,7 @@ test('常駐の作業委譲・開始報告・結論の宛先に矛盾がない',
   assert.match(text, /thread を省いて新しいスレッドへ開始報告/);
   assert.match(text, /thread を省いて新しいスレッドへ結論/);
   assert.match(text, /結論が出たら[\s\S]*post_to_room で依頼元の相談ルームのスレッドへ投稿/);
-  assert.match(text, /人への確認はペインで尋ねて入力待ち/);
+  assert.match(text, /利用者への確認は post_to_room に awaitUserReply: true を付けて投稿し、応答を終える/);
   assert.ok(!text.includes('相談ルームへの投稿で報告を済ませたことにしない'));
 });
 

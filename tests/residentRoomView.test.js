@@ -953,3 +953,15 @@ test('要返事: 件数の読み上げ・返事を書く下書き保持・辞退
   f.view.setVisible(false); await pause();
   f.pending.splice(0).forEach(p => p.resolve(listed));
 });
+
+test('要返事: 相談ルームをしまったまま常駐を停止しても件数を取り直す', async () => {
+  const f = fixture('{}');
+  const snapshot = { body: f.doc.createElement('div'), summary: f.doc.createElement('span'), availability: { supported: true }, definitions: [{ id: 'haru', name: 'ハル' }], states: new Map() };
+  f.view.syncSidebar(snapshot); await pause();
+  const listed = { ok: true, threads: [{ id: 'a', title: '確認', updatedAt: 1, messageCount: 1, replyCount: 1 }] };
+  await answer(f, 'resident-room:list', listed);
+  const row = f.view.row.children[0]; assert.ok(row.attrs['aria-label'].includes('要返事 1 件'));
+  snapshot.states.set('haru', { stopped: true }); f.view.syncSidebar(snapshot); await pause();
+  await answer(f, 'resident-room:list', { ...listed, threads: [{ ...listed.threads[0], replyCount: 0 }] });
+  assert.ok(!row.attrs['aria-label'].includes('要返事'));
+});

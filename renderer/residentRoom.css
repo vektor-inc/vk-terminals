@@ -112,6 +112,7 @@
 .resident-room-message.needs-reply,
 .resident-room-thread.needs-reply,
 .resident-room-row.needs-reply { border-color: #d29922; }
+.resident-room-message.has-reply { padding: 24px; }
 .resident-room-reply { margin-top: 16px; }
 .resident-room-reply > p, .resident-room-reply-count { color: #d29922; }
 .resident-room-reply .resident-room-actions { margin-top: 12px; gap: 8px; }

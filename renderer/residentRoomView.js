@@ -265,24 +265,26 @@
     }
     function renderReply(entry, message) {
       if (!message.awaitUserReply) return;
+      entry.article.classList.add('has-reply');
       const state = message.userReplyState;
+      const replyName = agents.find(a => a.id === message.author.id)?.name || message.author.name;
       entry.article.classList.toggle('needs-reply', state === 'waiting');
       if (!entry.reply) { entry.reply = el('div', 'resident-room-reply'); entry.article.append(entry.reply); }
-      updateContent(entry.reply, state, () => {
+      updateContent(entry.reply, JSON.stringify([state, replyName]), () => {
         if (!['waiting', 'dismissed'].includes(state)) return [el('p', '', state === 'paused' ? '常駐の再開後に返事を受け付けます' : state === 'answered' ? '返事済み' : '返事の受け付けは終了しました')];
         const status = el('p', '', state === 'waiting' ? 'あなたの返事を待っています' : '返事をしない発言');
         const controls = el('div', 'resident-room-actions');
-        const reply = button(`${message.author.name}に返事を書く`, () => {
-          const mention = '@' + message.author.name;
-          if (!M.splitMentions(input.value, [{ name: message.author.name }]).some(p => p.mention)) input.value = `${mention} ${input.value}`;
+        const reply = button(`${replyName}に返事を書く`, () => {
+          const mention = '@' + replyName;
+          if (!M.splitMentions(input.value, [{ name: replyName }]).some(p => p.mention)) input.value = `${mention} ${input.value}`;
           drafts.set(selected, input.value); updateHint(); input.focus();
         });
         const toggle = button(state === 'waiting' ? '返事をしない' : '要返事に戻す', async () => {
           toggle.disabled = true;
-          const id = selected;
+          const id = selected, revision = generation;
           const response = await invoke('resident-room:dismiss', { threadId: id, seq: message.seq, dismissed: state === 'waiting' });
           toggle.disabled = false;
-          if (selected !== id) return;
+          if (selected !== id || generation !== revision || !visible) return;
           if (!response.ok) { showFailure(response.message); return; }
           message.userReplyState = state === 'waiting' ? 'dismissed' : 'waiting';
           renderReply(entry, message); entry.replyToggle?.focus(); requestRefresh();
@@ -430,7 +432,7 @@
     function select(id) {
       ipc.send?.('resident-room:visible', null);
       loadFailed = false;
-      generation++; focusPending = true; explicitNew = id === null; selected = id; current = null; showFailure(''); closeOptions(); section.classList.add('show-detail');
+      generation++; hintRevision++; focusPending = true; explicitNew = id === null; selected = id; current = null; showFailure(''); closeOptions(); section.classList.add('show-detail');
       contentKeys.delete(messages);
       if (id === null) renderNew(); else messages.replaceChildren(el('p', '', '読み込んでいます…')); messageNodes.clear(); currentId = null;
       compose.hidden = true; stop.hidden = true; band.hidden = true;
@@ -527,6 +529,7 @@
         else { optionIndex = M.nextCandidate(options, optionIndex, event.key === 'ArrowDown' ? 1 : -1); highlightOption(true); }
       }
     });
+    ipc.send?.('resident-room:visible', null);
     ipc.on('resident-room:changed', requestRefresh);
     ipc.on('resident-room:reply-announcement', text => announce(text));
     // 状態通知では本文を取り直さず、表示中の作業記録だけを更新する。
@@ -544,8 +547,10 @@
       element: section, row, refresh: requestRefresh, restorePosition,
       syncSidebar({ body, summary, definitions, availability, states }) {
         sidebarBody = body; sidebarSummary = summary; supported = availability.supported === true;
+        const previousAgents = JSON.stringify(agents.map(({ id, name, stopped }) => [id, name, stopped]));
         agents = definitions.map(a => ({ ...a, stopped: states.get(a.id)?.status === 'stopped' || states.get(a.id)?.stopped === true }));
         syncSidebar();
+        if (previousAgents !== JSON.stringify(agents.map(({ id, name, stopped }) => [id, name, stopped]))) requestRefresh();
         if (!suggestionList.hidden) updateOptions();
       },
       openMessage({ threadId, seq }) { targetSeq = seq; select(threadId); },

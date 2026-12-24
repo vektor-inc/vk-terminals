@@ -529,7 +529,9 @@ ipcMain.handle('resident-agents:remove', async (event, id) => {
     if (!residentRuntime) {
       try { require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR).remove(id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
     }
-    reconcileResidents({ cleanup: true }); await processRoomReplyNotifications(); notifyResidentDefinitionsChanged();
+    reconcileResidents({ cleanup: true });
+    try { await processRoomReplyNotifications(); } catch (error) { console.warn('Room reply cleanup:', error.message); }
+    notifyResidentDefinitionsChanged();
   }
   return result;
 });

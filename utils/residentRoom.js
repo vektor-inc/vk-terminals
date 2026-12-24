@@ -329,12 +329,11 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   // 往復の上限の表示は、到達したスレッドでは到達したときの値で固定する（設定を変えても数が変わらない）。
   const roundsOf = item => (item.limitReached && item.limitReachedAtRounds ? item.limitReachedAtRounds : normalizeMaxRounds(maxRounds()));
 
-  function replyCount(item) {
-    const agents = listDefinitions()?.agents || [];
+  function replyCount(item, agents = listDefinitions()?.agents || []) {
     return (item.replyWaits || []).filter(m => agents.some(a => a.id === m.id) && !isStopped(m.id)).length;
   }
-  function listItem(item) {
-    return { replyCount: replyCount(item), id: item.id, title: item.title, createdAt: item.createdAt, updatedAt: item.updatedAt, messageCount: item.messageCount, countedMessages: item.countedMessages, maxRounds: roundsOf(item),
+  function listItem(item, agents) {
+    return { replyCount: replyCount(item, agents), id: item.id, title: item.title, createdAt: item.createdAt, updatedAt: item.updatedAt, messageCount: item.messageCount, countedMessages: item.countedMessages, maxRounds: roundsOf(item),
       limitReached: item.limitReached, limitReachedAtRounds: item.limitReachedAtRounds, stopped: item.stopped, participants: item.participants.map(({ id, name }) => ({ id, name })) };
   }
 
@@ -404,7 +403,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     } finally { if (created) creating -= 1; }
   }
 
-  const definitionKey = definitions => JSON.stringify(definitions.agents.map(({ id, name }) => [id, name, isStopped(id), stopMark(id)]));
+  const definitionKey = definitions => JSON.stringify(definitions.agents.map(({ id, name }) => [id, name]));
 
   // 投稿の組み立て（待たない）。いまの本文（base）と定義から、保存する内容と、投稿者へ返す結果を作る。
   function buildPost({ base, definitions, author, resident, text, created, awaitUserReply }) {
@@ -456,7 +455,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   async function listThreads(audience = 'human') {
     const gate = await ready();
     if (gate) return refuse(gate, 'list', audience);
-    const all = [...summaries.values()].sort((a, b) => Number(replyCount(b) > 0) - Number(replyCount(a) > 0) || b.updatedAt - a.updatedAt).map(listItem);
+    const agents = listDefinitions()?.agents || [];
+    const all = [...summaries.values()].map(item => listItem(item, agents)).sort((a, b) => Number(b.replyCount > 0) - Number(a.replyCount > 0) || b.updatedAt - a.updatedAt);
     return { ok: true, threads: all, corrupt: [...corrupt], unavailable: [...unavailable] };
   }
 

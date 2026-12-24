@@ -9,6 +9,21 @@ const UNKNOWN = Object.freeze({ ok: false, reason: 'issue-creation-unconfirmed',
 const ISSUE_DEADLINE_MS = 25000;
 const ISSUE_MAX_BODY_BYTES = 128 * 1024;
 const THREAD_UNKNOWN = 'issue が作成されたか確認できません。重複を避けるため、まず常駐エージェントに「作成済みか確認して」と伝えてください。';
+// 常駐向けの操作案内を、利用者が読むスレッドへ残さない。
+const THREAD_FAILURES = Object.freeze({
+  'source-expired': '常駐エージェントの停止・再起動または設定変更により、作成を取りやめました。利用する常駐エージェントが起動していることを確認し、もう一度起票を依頼してください。',
+  'issue-not-sent': '常駐エージェントとの接続が切れたか、受付の期限を超えたため、作成を取りやめました。常駐エージェントとの接続を確認し、もう一度起票を依頼してください。',
+  'thread-not-found': '指定したスレッドが見つからないため、作成を取りやめました。相談ルームの一覧でスレッドを確認し、もう一度起票を依頼してください。',
+  'thread-corrupt': 'このスレッドの記録が壊れていて読めないため、作成を取りやめました。新しいスレッドで相談内容を伝え、もう一度起票を依頼してください。',
+  'thread-unavailable': 'このスレッドの記録をいま読めないため、作成を取りやめました。少し待って、もう一度起票を依頼してください。',
+});
+
+/** 起票の結果から、スレッドを読む利用者向けの発言を組み立てる。 */
+function issueThreadMessage(result) {
+  if (result.ok) return `issue を作成しました。${result.url}${result.message ? ' ' + result.message : ''}`;
+  if (result.unconfirmed) return THREAD_UNKNOWN;
+  return Object.hasOwn(THREAD_FAILURES, result.reason) ? 'issue は作成していません。' + THREAD_FAILURES[result.reason] : result.message;
+}
 const FORBIDDEN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u206f\ufeff]/;
 function invalidInput(v) {
   const shape = '入力の形が正しくありません。repo・thread・空でない title と body、配列の labels・assignees を指定してください。issue の新規作成以外は受け付けません。';
@@ -124,4 +139,4 @@ function createResidentIssueCreation({ room, executable, timeoutMs = 20000 } = {
   }
   return { create };
 }
-module.exports = { createResidentIssueCreation, ISSUE_TOOL, ISSUE_OPERATION, validate, invalidInput, UNKNOWN, THREAD_UNKNOWN, ISSUE_DEADLINE_MS, ISSUE_MAX_BODY_BYTES };
+module.exports = { createResidentIssueCreation, ISSUE_TOOL, ISSUE_OPERATION, validate, invalidInput, UNKNOWN, THREAD_UNKNOWN, issueThreadMessage, ISSUE_DEADLINE_MS, ISSUE_MAX_BODY_BYTES };

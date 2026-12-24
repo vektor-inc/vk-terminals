@@ -470,8 +470,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     return locked(async base => {
       const next = clone(base);
       if (!result.ok && !result.unconfirmed) next.createdIssueCount = Math.max(0, next.createdIssueCount - 1);
-      const text = result.ok ? `issue を作成しました。${result.url}${result.message ? ' ' + result.message : ''}`
-        : result.unconfirmed ? require('./residentIssueCreation').THREAD_UNKNOWN : result.message;
+      const text = require('./residentIssueCreation').issueThreadMessage(result);
       const full = next.messages.length >= MAX_MESSAGES;
       if (!full) next.messages.push(message(next, text));
       next.updatedAt = now();

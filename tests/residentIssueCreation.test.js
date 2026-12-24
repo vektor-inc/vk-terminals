@@ -33,7 +33,7 @@ if (endpoint.includes('/labels/')) { if (state.mode === 'label') fail(404); cons
 else if (endpoint.includes('/assignees/')) { if (state.mode === 'assignee') fail(404); }
 else if (!post) console.log(JSON.stringify({full_name: state.mode === 'renamed' ? 'other/repo' : 'owner/repo'}));
 else if (state.mode === '4xx') fail(422);
-else if (['403', '410', '422'].includes(state.mode)) fail(Number(state.mode));
+else if (['403', '410', '422', '404'].includes(state.mode)) fail(Number(state.mode));
 else if (state.mode === '5xx') fail(503);
 else if (state.mode === 'disconnect') process.exit(1);
 else if (state.mode === 'timeout') setTimeout(() => {}, 10000);
@@ -462,12 +462,13 @@ test('C1 開始保存後の送信元失効は未作成を記録し、枠を戻�
   const stored = f.stored();
   assert.equal(stored.messages.length, 3);
   assert.match(stored.messages[1].text, /作成を開始/);
-  assert.equal(stored.messages.at(-1).text, result.message);
+  assert.equal(stored.messages.at(-1).text, 'issue は作成していません。常駐エージェントの停止・再起動または設定変更により、作成を取りやめました。利用する常駐エージェントが起動していることを確認し、もう一度起票を依頼してください。');
+  assert.doesNotMatch(stored.messages.at(-1).text, /人に伝えて|投稿の入口/);
   assert.equal(stored.createdIssueCount, 0);
   assert.equal(f.calls().filter(c => c.input).length, 0);
 });
 
-test('C1 開始保存後の本文読み取り失敗は未作成を記録し、枠を戻す', async t => {
+async function failReadAfterStart(t, kind) {
   const f = await fixture(t);
   const others = [];
   for (let i = 0; i < 8; i++) others.push((await f.room.post({author: {kind: 'human'}, text: `別の相談 ${i}`})).thread);
@@ -482,7 +483,7 @@ test('C1 開始保存後の本文読み取り失敗は未作成を記録し、�
     }
     if (id === f.input.thread && f.stored().createdIssueCount === 1 && !failed) {
       failed = true;
-      return Promise.reject(Object.assign(new Error('temporary read failure'), {kind: 'temporary'}));
+      return Promise.reject(Object.assign(new Error('read failure'), {kind}));
     }
     return read(id);
   };
@@ -496,13 +497,23 @@ test('C1 開始保存後の本文読み取り失敗は未作成を記録し、�
   const result = await f.create();
   await evicting;
   assert.equal(failed, true);
-  assert.equal(result.reason, 'thread-unavailable');
+  return { f, result };
+}
+
+for (const [kind, reason, guidance, hint] of [
+  ['temporary', 'thread-unavailable', /少し待って、もう一度起票を依頼/, /人に伝えて/],
+  ['corrupt', 'thread-corrupt', /新しいスレッドで相談内容を伝え/, /人に伝えて/],
+  ['missing', 'thread-not-found', /相談ルームの一覧でスレッドを確認/, /list_room_threads/],
+]) test(`UX-004 開始保存後の本文読み取り失敗 ${kind} は利用者と常駐に別の案内を返す`, async t => {
+  const { f, result } = await failReadAfterStart(t, kind);
+  assert.equal(result.reason, reason);
   assert.match(result.message, /^issue は作成していません。/);
-  assert.match(result.message, /いま読めません.*もう一度試してください/);
+  assert.match(result.message, hint);
   const stored = f.stored();
   assert.equal(stored.messages.length, 3);
   assert.match(stored.messages[1].text, /作成を開始/);
-  assert.equal(stored.messages.at(-1).text, result.message);
+  assert.match(stored.messages.at(-1).text, guidance);
+  assertUserIssueMessages(stored.messages.slice(1));
   assert.equal(stored.createdIssueCount, 0);
   assert.equal(f.calls().filter(c => c.input).length, 0);
 });
@@ -528,4 +539,65 @@ test('C1 開始前の拒否も未作成から始まり、発言と件数を残�
   await f.room.stop(f.input.thread);
   assert.match((await f.create()).message, /^issue は作成していません。/);
   assert.equal(f.calls().filter(c => c.input).length, 0);
+});
+
+
+function assertUserIssueMessages(messages) {
+  for (const { text } of messages) {
+    assert.equal(typeof text, 'string');
+    assert.doesNotMatch(text, /人に伝えて|人へ報告|投稿の入口|呼び出し元|(?:read|list|post|stop|create)_[a-z_]+/);
+  }
+}
+
+// #797 UX-004: 開始保存後に残りうる全種類を、実際の保存結果でまとめて点検する。
+test('UX-004 開始・成功・拒否・結果不明の全案内にツール名や常駐向けの指示を残さない', async t => {
+  for (const mode of ['', 'omitted', '403', '410', '422', '404', '5xx', 'disconnect', 'invalid']) {
+    await t.test(`GitHub ${mode || '成功'}`, async t => {
+      const f = await fixture(t, mode);
+      const result = await f.create(mode === 'omitted' ? {labels: ['task-queue'], assignees: ['someone']} : {});
+      const messages = f.stored().messages;
+      assert.equal(messages.length, 3);
+      assertUserIssueMessages(messages.slice(1));
+      if (['403', '410', '422', '404'].includes(mode)) assert.equal(messages.at(-1).text, result.message);
+      if (result.unconfirmed) { assert.match(result.message, /read_github/); assert.match(messages.at(-1).text, /常駐エージェントに「作成済みか確認して」/); }
+    });
+  }
+  for (const mode of ['expired', 'disconnected', 'deadline', 'stopped', 'limit']) {
+    await t.test(`送信直前 ${mode}`, async t => {
+      const f = await fixture(t);
+      let connected = true;
+      const options = {isConnected: () => connected, deadline: Date.now() + 25000};
+      if (mode === 'limit') {
+        for (let i = 0; i < 6; i++) await f.room.post({author: {kind: 'resident', id: 'one', name: '常駐'}, threadId: f.input.thread, text: '@別の常駐 相談'});
+      }
+      // 開始が保存された通知で状態を変え、送信直前の検査を通す。
+      f.state.notify = () => {
+        f.state.notify = null;
+        if (mode === 'expired') f.state.current = false;
+        if (mode === 'disconnected') connected = false;
+        if (mode === 'deadline') t.mock.method(Date, 'now', () => options.deadline + 1);
+        if (mode === 'stopped') void f.room.stop(f.input.thread);
+        if (mode === 'limit') f.state.maxRounds = 3;
+      };
+      const result = await f.create({}, f.source, options);
+      const messages = f.stored().messages;
+      assertUserIssueMessages(messages.filter(m => m.author.kind === 'resident' && !m.counted));
+      assert.equal(result.reason, {expired: 'source-expired', disconnected: 'issue-not-sent', deadline: 'issue-not-sent', stopped: 'thread-stopped', limit: 'limit-reached'}[mode]);
+      assert.match(messages.at(-1).text, /^issue は作成していません。/);
+      assert.equal(f.stored().createdIssueCount, 0);
+      assert.equal(f.calls().filter(c => c.input).length, 0);
+      if (mode === 'expired') assert.match(result.message, /人に伝えて/);
+      if (['disconnected', 'deadline'].includes(mode)) {
+        assert.match(result.message, /呼び出し元/);
+        assert.match(messages.at(-1).text, /常駐エージェントとの接続.*もう一度起票を依頼/);
+      }
+    });
+  }
+  for (const kind of ['temporary', 'corrupt', 'missing']) {
+    await t.test(`本文読み取り ${kind}`, async t => {
+      const { f } = await failReadAfterStart(t, kind);
+      assert.equal(f.stored().messages.length, 3);
+      assertUserIssueMessages(f.stored().messages.slice(1));
+    });
+  }
 });

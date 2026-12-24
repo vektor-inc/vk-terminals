@@ -454,7 +454,7 @@
           const retry = button('もう一度返事を頼む', () => act('retry')); retry.dataset.responseRetry = 'true';
           const pane = button('ペインを表示', () => act('pane'));
           controls.append(...(o.attempt > 1 ? [pane, retry] : [retry, pane]), button('この表示を消す', () => act('dismiss')));
-          const reason = el('p', 'resident-room-no-reply-reason', '常駐やスレッドが停止中、または上限のため頼み直せません。');
+          const reason = el('p', 'resident-room-no-reply-reason');
           reason.id = `resident-room-retry-reason-${++responseReasonId}`;
           content.append(controls, reason);
           return Array.from(content.childNodes);
@@ -462,6 +462,7 @@
         const retry = node.querySelector('[data-response-retry]');
         if (retry) {
           const reason = node.querySelector('.resident-room-no-reply-reason');
+          reason.textContent = d.retryReason || '';
           reason.hidden = !!d.retryAllowed;
           if (d.retryAllowed) retry.removeAttribute('aria-describedby');
           else retry.setAttribute('aria-describedby', reason.id);

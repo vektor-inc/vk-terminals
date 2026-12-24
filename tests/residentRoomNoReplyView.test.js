@@ -8,7 +8,7 @@ const until = async check => { const end = Date.now() + 3000; while (!check()) {
 async function fixture(t) {
   const dom = new JSDOM('<!doctype html><body></body>'); t.after(() => dom.window.close());
   const document = dom.window.document, calls = [], announcements = [];
-  const body = { id: 'a', title: '相談', messages: [{ seq: 1, at: 1, author: { kind: 'human' }, text: '@ハル 相談', mentions: [{ id: 'haru', name: 'ハル', status: 'queued' }] }], deliveries: [{ to: 'haru', kind: 'message', seq: 1, state: 'delivered', residentName: 'ハル', canReadResponse: true, retryAllowed: true, noReply: { nonce: '123456abcdef', state: 'missing', attempt: 1, requestedAt: 1 } }] };
+  const body = { id: 'a', title: '相談', messages: [{ seq: 1, at: 1, author: { kind: 'human' }, text: '@ハル 相談', mentions: [{ id: 'haru', name: 'ハル', status: 'queued' }] }], deliveries: [{ to: 'haru', kind: 'message', seq: 1, state: 'delivered', residentName: 'ハル', canReadResponse: true, retryAllowed: true, retryReason: '常駐やスレッドが停止中、または上限のため頼み直せません。', noReply: { nonce: '123456abcdef', state: 'missing', attempt: 1, requestedAt: 1 } }] };
   const listing = { ok: true, threads: [{ id: 'a', title: '相談', updatedAt: 1, messageCount: 1, noReplyCount: 1 }], corrupt: [], unavailable: [] };
   const view = create({ document, storage: { getItem: () => JSON.stringify({ a: 1 }), setItem() {} }, announce: text => announcements.push(text), setInterval: () => 1, clearInterval() {}, onOpen() {}, onHide() {},
     ipc: { on() {}, send() {}, async invoke(name, args) {
@@ -234,4 +234,35 @@ test('A27: 頼み直せない押下では以前のエラー欄を変えず要求
   assert.equal(f.calls.length, count); assert.equal(observer.takeRecords().length, 0); observer.disconnect();
   assert.equal(alert.textContent, f.body.actionFailure); assert.equal(alert.hidden, false);
   assert.equal(d.activeElement, retry);
+});
+
+// #786 U5: 理由だけの変更は応答の DOM や利用者の操作状態を作り直さない。
+test('U5: 停止中から再開すると理由文だけを更新し、再依頼可能なら説明を隠す', async t => {
+  const f = await fixture(t), d = f.document, delivery = f.body.deliveries[0];
+  const details = d.querySelector('details'); details.open = true;
+  await until(() => details.querySelector('pre').textContent.includes('最後の応答'));
+  const input = d.querySelector('textarea'); input.value = '下書き'; input.dispatchEvent(new d.defaultView.Event('input'));
+  delivery.retryAllowed = false; f.view.refresh();
+  const retry = d.querySelector('[data-response-retry]');
+  await until(() => retry.getAttribute('aria-disabled') === 'true');
+  const reasonId = retry.getAttribute('aria-describedby'), reason = d.getElementById(reasonId), body = details.querySelector('pre');
+  retry.focus();
+  delivery.retryReason = 'ハルの停止前の発言には、返事を頼み直せません。ペインで様子を確かめるか、@ハル を付けて新しく発言してください。';
+  f.view.refresh(); await until(() => reason.textContent === delivery.retryReason);
+  assert.equal(d.querySelector('details'), details); assert.equal(details.open, true); assert.equal(details.querySelector('pre'), body);
+  assert.equal(d.querySelector('[data-response-retry]'), retry); assert.equal(d.activeElement, retry);
+  assert.equal(retry.getAttribute('aria-describedby'), reasonId); assert.equal(d.getElementById(reasonId), reason);
+  assert.equal(input.value, '下書き'); assert.equal(reason.hidden, false);
+  delivery.retryAllowed = true; delivery.retryReason = ''; f.view.refresh();
+  await until(() => reason.hidden);
+  assert.equal(reason.textContent, ''); assert.equal(retry.hasAttribute('aria-describedby'), false);
+  assert.equal(d.activeElement, retry); assert.equal(details.open, true); assert.equal(input.value, '下書き');
+});
+test('U5: 常駐名を含む理由文はHTMLとして解釈しない', async t => {
+  const f = await fixture(t), delivery = f.body.deliveries[0];
+  delivery.residentName = '<img src=x onerror=alert(1)>&"'; delivery.retryAllowed = false;
+  delivery.retryReason = `${delivery.residentName}は登録から削除されているため、頼み直せません。`;
+  f.view.refresh();
+  await until(() => f.document.querySelector('.resident-room-no-reply-reason').textContent === delivery.retryReason);
+  assert.equal(f.document.querySelector('.resident-room-no-reply img'), null);
 });

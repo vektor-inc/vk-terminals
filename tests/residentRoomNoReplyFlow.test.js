@@ -701,3 +701,59 @@ test('A22 API失敗: 終了候補を取り消し、5分後は全票unknown', asy
   f.state.clock += 299999; await f.room.pump(); assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'watching'));
   f.state.clock++; await f.room.pump(); assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'unknown' && !d.canReadResponse));
 });
+
+// #786 U5: 仕様の理由表を組み合わせ、優先順位と以前の可否を同時に検証する。
+const retryMessages = {
+  blocked: '常駐やスレッドが停止中、または上限のため頼み直せません。',
+  deleted: name => `${name}は登録から削除されているため、頼み直せません。`,
+  restarted: name => `${name}の停止前の発言には、返事を頼み直せません。ペインで様子を確かめるか、@${name} を付けて新しく発言してください。`,
+};
+for (let mask = 0; mask < 128; mask++) test(`U5: 理由表と重複優先順 ${mask}`, async t => {
+  const [threadStopped, limited, stopped, atLimit, unreadable, deleted, mismatched] = Array.from({ length: 7 }, (_, i) => !!(mask & (1 << i)));
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  await f.restart(async files => {
+    const thread = await files.read(id);
+    thread.stopped = threadStopped; thread.limitReached = limited;
+    if (threadStopped) thread.stoppedAt = Date.now();
+    if (limited) thread.limitReachedAtRounds = 10;
+    if (atLimit) thread.deliveries[0].noReply.attempt = 99;
+    await files.save(thread);
+  });
+  f.state.stopped = stopped; f.state.definitionsUnavailable = unreadable;
+  if (deleted) f.state.agents = [];
+  if (mismatched) f.state.stop++;
+  const expected = threadStopped || limited || atLimit || unreadable || (!deleted && stopped) ? retryMessages.blocked
+    : deleted ? retryMessages.deleted('ハル') : mismatched ? retryMessages.restarted('ハル') : '';
+  // 人向けデータを読む前の画面からの操作でも、最新の理由を返す。
+  const action = await f.action(id, 1, 'retry');
+  const previouslyAllowed = !threadStopped && !limited && !stopped && !atLimit && !unreadable && !deleted && !mismatched;
+  assert.equal(action.ok, previouslyAllowed);
+  if (action.ok) return;
+  assert.equal(action.message, expected);
+  const d = tickets(await f.read(id))[0];
+  assert.equal(d.retryAllowed, previouslyAllowed); assert.equal(d.retryReason, expected);
+  // 人向けの付加情報が保存・常駐向けの読み取りや一覧へ漏れない。
+  for (const result of [await f.files.read(id), await f.room.readForResident(id), await f.room.listForResident()]) {
+    assert.doesNotMatch(JSON.stringify(result), /retryReason|retryAllowed|頼み直せません/);
+  }
+});
+test('U5: 頼める発言には理由が無く、現在の表示名を拒否文でも使う', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  let d = tickets(await f.read(id))[0]; assert.equal(d.retryAllowed, true); assert.equal(d.retryReason, '');
+  f.state.agents[0].name = '<ハル>&"'; f.state.stop++;
+  d = tickets(await f.read(id))[0];
+  assert.equal(d.residentName, '<ハル>&"'); assert.equal(d.retryReason, retryMessages.restarted(d.residentName));
+  assert.equal((await f.action(id, 1, 'retry')).message, d.retryReason);
+});
+test('U5: 受付済みの読み取り・頼み直しも終了処理中なら理由1を優先する', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  f.state.stop++; f.state.agents = [];
+  const reading = f.read(id), action = f.action(id, 1, 'retry'), closing = f.room.close();
+  const d = tickets(await reading)[0];
+  assert.equal(d.retryAllowed, false); assert.equal(d.retryReason, retryMessages.blocked);
+  assert.deepEqual(await action, { ok: false, message: retryMessages.blocked }); await closing;
+  assert.deepEqual(await f.action(id, 1, 'retry'), { ok: false, message: retryMessages.blocked });
+});

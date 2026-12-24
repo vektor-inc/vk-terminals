@@ -586,8 +586,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const full = clone(found.thread);
     const responses = new Map();
     for (const d of full.deliveries) if (d.noReply) {
-      d.retryAllowed = canRetry(found.thread, d);
-      d.residentName = agents?.find(a => a.id === d.to)?.name || found.thread.messages[d.seq - 1]?.mentions.find(m => m.id === d.to)?.name || d.to;
+      d.residentName = residentName(found.thread, d, agents);
+      d.retryReason = retryDenial(found.thread, d, agents);
+      d.retryAllowed = !d.retryReason;
       // 末尾確定後に本文が増えた票も、人が開く時点の応答で展開可否を判断する。
       if (d.noReply.state === 'missing' && responseReader) {
         if (!responses.has(d.noReply.nonce)) responses.set(d.noReply.nonce, responseReader.read(d.noReply, threadId, { fresh: true }));
@@ -922,6 +923,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   }
   async function responseAction({ threadId, seq, residentId, action }) {
     if (!Number.isSafeInteger(seq) || typeof residentId !== 'string' || !['retry', 'dismiss', 'read', 'pane'].includes(action)) return refuse('response-invalid', 'response');
+    // 終了で読み取りを受け付けなくなった後も、頼み直しの理由表を使う。
+    if (action === 'retry' && closed) return { ok: false, message: retryDenial() };
     const found = await lookup(threadId, 'read', 'human');
     if (!found.ok) return found;
     return exclusive(threadId, async () => {
@@ -935,7 +938,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       }
       if (action === 'pane') return { ok: true, residentId };
       if (action === 'retry') {
-        if (!canRetry(next, d)) return { ok: false, message: '常駐やスレッドが停止中、または上限のため頼み直せません。' };
+        const message = retryDenial(next, d);
+        if (message) return { ok: false, message };
         responseSettledSince.delete(d.noReply.nonce);
         NoReply.transition(d, 'retry', { at: now() });
       } else { responseSettledSince.delete(d.noReply.nonce); NoReply.transition(d, 'dismissed'); }
@@ -943,9 +947,21 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       announce(threadId); kick(); return { ok: true };
     });
   }
-  function canRetry(thread, d) {
-    return !closed && !thread.stopped && !thread.limitReached && !isStopped(d.to) && (d.stop || 0) === stopMark(d.to)
-      && d.noReply.attempt < 99 && !!listDefinitions()?.agents.some(a => a.id === d.to);
+  /** 画面と拒否文で使う常駐名を解決する。 */
+  function residentName(thread, d, agents) {
+    return agents?.find(a => a.id === d.to)?.name || thread.messages[d.seq - 1]?.mentions.find(m => m.id === d.to)?.name || d.to;
+  }
+
+  /** 頼み直せない理由を優先順に返す。空文字なら頼み直せる。終了中は引数不要。 */
+  function retryDenial(thread, d, agents = listDefinitions()?.agents) {
+    // 削除で停止扱いになる常駐は、停止ではなく登録削除として案内する。
+    if (closed || thread.stopped || thread.limitReached || !(d.noReply.attempt < 99) || !agents || (agents.some(a => a.id === d.to) && isStopped(d.to))) {
+      return '常駐やスレッドが停止中、または上限のため頼み直せません。';
+    }
+    const name = residentName(thread, d, agents);
+    if (!agents.some(a => a.id === d.to)) return `${name}は登録から削除されているため、頼み直せません。`;
+    if ((d.stop || 0) !== stopMark(d.to)) return `${name}の停止前の発言には、返事を頼み直せません。ペインで様子を確かめるか、@${name} を付けて新しく発言してください。`;
+    return '';
   }
 
   /** 未読のある宛先へ、配達を試みる。周期の確認と、投稿のあとに呼ぶ。同じ宛先の配達は重ねない。未読が無ければ、本文は読まない。定義の取得と要約の走査は、1 回の周期で 1 回だけ行う。 */

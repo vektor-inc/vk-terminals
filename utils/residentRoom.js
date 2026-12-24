@@ -354,6 +354,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   async function post({ author, threadId, text, awaitUserReply = false, isCurrent = () => true }) {
     // 終了の手続きに入ったあとの新しい受け付けは、入口（ready）で断る。入口を通った投稿は、終了が保存まで待つ。
     const resident = author.kind === 'resident';
+    // 保存の順番待ちより前に、投稿受付と Enter 送信の前後関係を固定する。
     const acceptedGeneration = deliveryGeneration;
     const audience = resident ? 'resident' : 'human';
     const gate = await ready();

@@ -61,3 +61,9 @@ test('最後の応答の制御文字と長さを制限する', () => {
   assert.equal(safeText('a\x1bb\u202ec'), 'abc');
   assert.equal(safeText('a'.repeat(24001)).length, 24000);
 });
+
+for (const engine of ['claude', 'codex']) test(`${engine}: 同じ区切りを含む別入力との一対一対応を断定しない`, () => {
+  const rows = entries(engine); const prompt = rows.find(e => e.type === 'user' || e.payload?.content?.some(b => b.text?.includes(nonce)));
+  const last = rows.findIndex(e => e.type === 'assistant' || e.payload?.type === 'task_complete');
+  assert.equal(run(engine, [...rows.slice(0, last), structuredClone(prompt), ...rows.slice(last)]).state, 'unknown');
+});

@@ -30,8 +30,8 @@ function feed(scan, entry, observation, threadId) {
   if (input) {
     const text = texts(scan.engine === 'claude' ? entry.message?.content : p.content);
     const matches = text.includes(`本文 ${observation.nonce}`) && text.includes(threadId);
-    if (scan.started && !matches) { scan.state = 'unknown'; scan.final = null; }
-    if (matches) { if (scan.started) return; scan.started = true; scan.parent = entry.uuid; }
+    if (scan.started) { scan.state = 'unknown'; scan.final = null; return; }
+    if (matches) { scan.started = true; scan.parent = entry.uuid; }
     return;
   }
   if (!scan.started) return;

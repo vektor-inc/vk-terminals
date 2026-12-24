@@ -103,7 +103,9 @@ test('停止中の常駐・停止スレッドでは頼み直せない。IDと発
 
 test('Enter より前に受付した投稿は配達後まで保存が遅れても解決に使わない', async t => {
   const f = fixture(t); const id = (await f.post('@ハル 相談')).thread;
-  f.state.beforeSubmit = () => f.post('前の作業への返事', id, haru);
+  let posting, saved = false;
+  f.state.beforeSubmit = () => { posting = f.post('前の作業への返事', id, haru).then(() => { saved = true; }); };
+  f.state.hook = async () => { assert.equal(saved, false, 'Enter の後まで保存が待たされている'); await posting; };
   await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
   assert.equal(tickets(await f.read(id))[0].noReply.state, 'missing');
 });

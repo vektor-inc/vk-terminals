@@ -138,7 +138,7 @@ test('MCP: 相談ルームの 3 つのツールを返し、入力の形に発言
   const room = mcp.TOOLS.filter(tool => ['post', 'thread', 'threads'].includes(tool.operation));
   assert.deepEqual(room.map(tool => tool.name), ['post_to_room', 'read_room_thread', 'list_room_threads']);
   for (const tool of room) assert.equal(tool.inputSchema.additionalProperties, false);
-  assert.deepEqual(Object.keys(room[0].inputSchema.properties).sort(), ['text', 'thread']);
+  assert.deepEqual(Object.keys(room[0].inputSchema.properties).sort(), ['awaitUserReply', 'text', 'thread']);
   assert.deepEqual(room[0].inputSchema.required, ['text']);
   assert.ok(room[0].description.includes('@名前') && room[0].description.includes('相手のペインへ書き込まず'));
 });
@@ -207,12 +207,14 @@ test('起動時の指示文: 入口が使えるときだけ相談ルームの使
 test('人の入口（IPC）: 一覧・読み取り・投稿・スレッド停止は、常駐の定義の IPC と同じ送信元の確認を通す。preload の許可リストにあり、変更の通知を画面へ流す', async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const preload = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
-  for (const channel of ['list', 'read', 'post', 'stop']) {
+  for (const channel of ['list', 'read', 'post', 'stop', 'preview', 'dismiss']) {
     const start = main.indexOf(`ipcMain.handle('resident-room:${channel}'`);
     assert.ok(start > 0, `${channel} のハンドラ`);
     assert.ok(main.slice(start, start + 200).includes('assertResidentDefinitionSender(event);'), `${channel} は送信元を確かめる`);
     assert.ok(preload.includes(`'resident-room:${channel}'`), `${channel} は preload の許可リストにある`);
   }
+  const visibleStart = main.indexOf("ipcMain.on('resident-room:visible'");
+  assert.ok(main.slice(visibleStart, visibleStart + 200).includes('assertResidentDefinitionSender(event);'));
   // 人の投稿の発言者は、呼び出し側の申告ではなく、人と決まっている。
   assert.match(main, /residentRoom\.post\(\{ author: \{ kind: 'human' \}, threadId: request\.threadId \?\? undefined, text: request\.text \}\)/);
   assert.ok(preload.includes("'resident-room:changed'") && main.includes("win.webContents.send('resident-room:changed'"));
@@ -307,4 +309,15 @@ test('入口: 投稿は、保存の準備を待っている間に送信元が失
   files.save = original;
   f.owners.set(`one:${TOKEN}`, '1');
   assert.equal((await f.room.list()).threads.length, 0, '何も記録しない');
+});
+
+test('要返事の入口: 印は真偽値だけ、発言者は資格情報で決まり、失効した送信元では保存しない', async t => {
+  const f = await fixture(t); const one = f.issue('one', TOKEN);
+  for (const awaitUserReply of [null, 1, 'true', {}]) assert.equal((await request(one.socket, one.credential, '/post', { text: '質問', awaitUserReply })).status, 400);
+  const posted = await request(one.socket, one.credential, '/post', { text: '質問', awaitUserReply: true });
+  assert.equal(posted.value.awaitUserReply, true);
+  const saved = (await f.room.readFull(posted.value.thread)).thread.messages[0];
+  assert.equal(saved.author.id, 'one'); assert.equal(saved.awaitUserReply, true);
+  f.owners.clear();
+  assert.equal((await request(one.socket, one.credential, '/post', { text: '質問', awaitUserReply: true })).status, 403);
 });

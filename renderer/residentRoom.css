@@ -106,3 +106,17 @@
 .resident-room-work-summary { line-break: strict; word-break: auto-phrase; }
 .resident-room-work-nowrap { white-space: nowrap; }
 .resident-room-message:focus-visible { outline: var(--vktm--outline--focus-ring); outline-offset: 2px; }
+
+/* 要返事の発言と件数
+   ========================================================================== */
+.resident-room-message.needs-reply,
+.resident-room-thread.needs-reply,
+.resident-room-row.needs-reply { border-color: #d29922; }
+.resident-room-reply { margin-top: 16px; }
+.resident-room-reply > p, .resident-room-reply-count { color: #d29922; }
+.resident-room-reply .resident-room-actions { margin-top: 12px; gap: 8px; }
+.resident-room-reply-count { font-size: 12px; white-space: nowrap; }
+.resident-room-reply-count[hidden] { display: none; }
+.resident-room-row-title { min-width: 0; }
+.resident-room-row-name { flex-basis: 100%; }
+.resident-room-compose .resident-room-hint { line-height: 1.6; }

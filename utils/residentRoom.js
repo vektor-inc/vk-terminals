@@ -1,4 +1,5 @@
 'use strict';
+const Reply = require('./residentRoomReply');
 // 常駐エージェント同士の相談ルーム（#734）。保存・投稿の受付・読み取り・メンションの解釈・新着の配達・往復の上限・スレッドの停止を受け持つ。
 // 外との境界（保存・定義の一覧・配達・設定）はすべて引数で受け取る。
 //
@@ -328,8 +329,12 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   // 往復の上限の表示は、到達したスレッドでは到達したときの値で固定する（設定を変えても数が変わらない）。
   const roundsOf = item => (item.limitReached && item.limitReachedAtRounds ? item.limitReachedAtRounds : normalizeMaxRounds(maxRounds()));
 
+  function replyCount(item) {
+    const agents = listDefinitions()?.agents || [];
+    return (item.replyWaits || []).filter(m => agents.some(a => a.id === m.id) && !isStopped(m.id)).length;
+  }
   function listItem(item) {
-    return { id: item.id, title: item.title, createdAt: item.createdAt, updatedAt: item.updatedAt, messageCount: item.messageCount, countedMessages: item.countedMessages, maxRounds: roundsOf(item),
+    return { replyCount: replyCount(item), id: item.id, title: item.title, createdAt: item.createdAt, updatedAt: item.updatedAt, messageCount: item.messageCount, countedMessages: item.countedMessages, maxRounds: roundsOf(item),
       limitReached: item.limitReached, limitReachedAtRounds: item.limitReachedAtRounds, stopped: item.stopped, participants: item.participants.map(({ id, name }) => ({ id, name })) };
   }
 
@@ -342,15 +347,15 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
 
   /**
    * 発言を投稿する。保存に成功したときだけ受け付ける。受け付けたあとの宛先ごとの結果（届ける予定・届けない理由）を返す。
-   * @param {{author: {kind: 'resident', id: string, name: string}|{kind: 'human'}, threadId?: string, text: string, isCurrent?: () => boolean}} request threadId を省くと新しいスレッドを始める
+   * @param {{author: {kind: 'resident', id: string, name: string}|{kind: 'human'}, threadId?: string, text: string, awaitUserReply?: boolean, isCurrent?: () => boolean}} request threadId を省くと新しいスレッドを始める
    */
-  async function post({ author, threadId, text, isCurrent = () => true }) {
+  async function post({ author, threadId, text, awaitUserReply = false, isCurrent = () => true }) {
     // 終了の手続きに入ったあとの新しい受け付けは、入口（ready）で断る。入口を通った投稿は、終了が保存まで待つ。
     const resident = author.kind === 'resident';
     const audience = resident ? 'resident' : 'human';
     const gate = await ready();
     if (gate) return refuse(gate, 'post', audience);
-    if (typeof text !== 'string') return refuse('message-invalid', 'post', audience);
+    if (typeof awaitUserReply !== 'boolean' || (awaitUserReply && !resident) || typeof text !== 'string') return refuse('message-invalid', 'post', audience);
     const validated = validateMessage(Buffer.from(text, 'utf8'));
     if (typeof validated === 'string') return refuse(validated, 'post', audience);
     const created = threadId === undefined || threadId === null;
@@ -373,7 +378,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
           if (base.messages.length >= MAX_MESSAGES) return refuse('thread-full', 'post', audience);
           const definitions = listDefinitions();
           if (!definitions) return refuse('definitions-unreadable', 'post', audience);
-          const built = buildPost({ base, definitions, author, resident, text: validated.text, created });
+          const built = buildPost({ base, definitions, author, resident, text: validated.text, created, awaitUserReply });
           let rejected = null;
           const guard = () => {
             // 公開の直前（待たずに）送信元の有効性と、宛先を解釈した定義が変わっていないかを確かめる。
@@ -399,10 +404,10 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     } finally { if (created) creating -= 1; }
   }
 
-  const definitionKey = definitions => JSON.stringify(definitions.agents.map(({ id, name }) => [id, name]));
+  const definitionKey = definitions => JSON.stringify(definitions.agents.map(({ id, name }) => [id, name, isStopped(id), stopMark(id)]));
 
   // 投稿の組み立て（待たない）。いまの本文（base）と定義から、保存する内容と、投稿者へ返す結果を作る。
-  function buildPost({ base, definitions, author, resident, text, created }) {
+  function buildPost({ base, definitions, author, resident, text, created, awaitUserReply }) {
     const next = clone(base);
     const at = now();
     const max = limitMax();
@@ -418,11 +423,15 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       else status = 'queued';
       return { name: clean(mention.name, 100) || '（不明）', ...(mention.id ? { id: mention.id } : {}), status };
     });
+    if (!resident) mentions.splice(0, mentions.length, ...Reply.recipients(next, text, definitions.agents, isStopped).mentions);
     const queued = mentions.filter(mention => mention.status === 'queued');
     const counted = resident && queued.length > 0;
     if (counted) next.countedMessages += 1;
     const seq = next.messages.length + 1;
-    next.messages.push({ seq, at, author: resident ? { kind: 'resident', id: author.id, name: clean(author.name, 100) || '（名前なし）' } : { kind: 'human', name: HUMAN_NAME }, text, mentions, counted });
+    next.messages.push({ seq, at, author: resident ? { kind: 'resident', id: author.id, name: clean(author.name, 100) || '（名前なし）' } : { kind: 'human', name: HUMAN_NAME }, text, mentions, counted, ...(awaitUserReply ? { awaitUserReply: true, replyState: next.stopped ? 'ended' : 'waiting', replyNotified: false } : {}) });
+    if (!resident) for (const message of next.messages) {
+      if (['waiting', 'dismissed'].includes(Reply.replyState(next, message)) && queued.some(m => m.id === message.author.id)) { message.replySeq = seq; message.replyState = 'waiting'; }
+    }
     if (!next.stopped && !over) {
       if (resident && !next.participants.includes(author.id)) next.participants.push(author.id);
       for (const mention of queued) if (!next.participants.includes(mention.id)) next.participants.push(mention.id);
@@ -438,7 +447,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       for (const id of next.participants) next.deliveries.push({ key: `limit:${id}`, to: id, kind: 'limit', state: 'unread', at, ...stamp(id) });
     }
     next.updatedAt = at;
-    const result = { ok: true, thread: next.id, seq, created, ...mentionReport(mentions), stopped: next.stopped,
+    const result = { ok: true, thread: next.id, seq, created, awaitUserReply, ...mentionReport(mentions), stopped: next.stopped,
       limit: { countedMessages: next.countedMessages, maxCountedMessages: next.limitReached ? maxCountedMessages(next.limitReachedAtRounds) : max, reached: next.limitReached, ...(next.limitReached ? { reachedAtRounds: next.limitReachedAtRounds } : {}),
         ...(latchedNow && !over ? { reachedByThisMessage: true, note: LIMIT_REACHED_NOW } : {}) } };
     return { next, result, definitionKey: definitionKey(definitions) };
@@ -447,7 +456,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   async function listThreads(audience = 'human') {
     const gate = await ready();
     if (gate) return refuse(gate, 'list', audience);
-    const all = [...summaries.values()].sort((a, b) => b.updatedAt - a.updatedAt).map(listItem);
+    const all = [...summaries.values()].sort((a, b) => Number(replyCount(b) > 0) - Number(replyCount(a) > 0) || b.updatedAt - a.updatedAt).map(listItem);
     return { ok: true, threads: all, corrupt: [...corrupt], unavailable: [...unavailable] };
   }
 
@@ -471,7 +480,65 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   /** 人向けの読み取り。発言と、宛先ごとの配達の状態をすべて返す。 */
   async function readFull(threadId) {
     const found = await lookup(threadId, 'read', 'human');
-    return found.ok ? { ok: true, thread: { ...clone(found.thread), messages: found.thread.messages.map(workMessage), maxRounds: roundsOf(found.thread) } } : found;
+    if (!found.ok) return found;
+    const agents = listDefinitions()?.agents;
+    const messages = found.thread.messages.map(m => {
+      if (!m.awaitUserReply) return workMessage(m);
+      let state = Reply.replyState(found.thread, m);
+      if (agents && !agents.some(a => a.id === m.author.id)) state = 'ended';
+      else if (state === 'waiting' && isStopped(m.author.id)) state = 'paused';
+      return { ...workMessage(m), userReplyState: state };
+    });
+    return { ok: true, thread: { ...clone(found.thread), replyCount: replyCount(summaries.get(threadId)), messages, maxRounds: roundsOf(found.thread) } };
+  }
+
+  async function preview(threadId, text) {
+    const gate = await ready();
+    if (gate) return refuse(gate, 'read', 'human');
+    const found = threadId == null ? { ok: true, thread: { messages: [], deliveries: [], stopped: false, limitReached: false } } : await lookup(threadId, 'read', 'human');
+    if (!found.ok || typeof text !== 'string') return found.ok ? refuse('message-invalid') : found;
+    const definitions = listDefinitions();
+    if (!definitions) return refuse('definitions-unreadable');
+    return { ok: true, ...Reply.recipients(found.thread, text, definitions.agents, isStopped) };
+  }
+  async function dismiss({ threadId, seq, dismissed }) {
+    if (!Number.isSafeInteger(seq) || typeof dismissed !== 'boolean') return refuse('message-invalid');
+    const found = await lookup(threadId, 'read', 'human');
+    if (!found.ok) return found;
+    return exclusive(threadId, async () => {
+      const next = clone(await bodyOf(threadId));
+      const message = next.messages.find(m => m.seq === seq);
+      if (!message || !['waiting', 'dismissed'].includes(Reply.replyState(next, message))) return refuse('message-invalid');
+      message.replyState = dismissed ? 'dismissed' : 'waiting';
+      message.replyNotified = true;
+      try { await commit(next); } catch { return refuse('save-failed'); }
+      announce(threadId);
+      return { ok: true };
+    });
+  }
+  async function claimNotifications() {
+    if (await ready()) return [];
+    const notices = [];
+    const definitions = listDefinitions();
+    if (!definitions) return notices;
+    for (const summary of summaries.values()) {
+      if (!summary.replyPending || (!summary.replyUnnotified && !summary.stopped && summary.replyOwners.every(id => definitions.agents.some(a => a.id === id)))) continue;
+      await exclusive(summary.id, async () => {
+        const next = clone(await bodyOf(summary.id));
+        let changed = false;
+        const claimed = [];
+        for (const m of next.messages) {
+          if (!m.awaitUserReply || m.replyState === 'ended') continue;
+          if (next.stopped || !definitions.agents.some(a => a.id === m.author.id)) { m.replyState = 'ended'; changed = true; }
+          if (!m.replyNotified) {
+            m.replyNotified = true; changed = true;
+            if (Reply.replyState(next, m) === 'waiting' && !isStopped(m.author.id)) claimed.push({ threadId: next.id, seq: m.seq, name: definitions.agents.find(a => a.id === m.author.id)?.name || m.author.name, title: next.title, text: m.text });
+          }
+        }
+        if (changed) { await commit(next); notices.push(...claimed); }
+      });
+    }
+    return notices;
   }
 
   /** 常駐向けの読み取り。after より後の発言を、件数と大きさの上限まで返す。 */
@@ -721,6 +788,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   };
 
   return {
+    preview, dismiss: tracked(dismiss), claimNotifications: tracked(claimNotifications),
     recordWorkPane: tracked(recordWorkPane), post: tracked(post), stop: tracked(stop), pump,
     list: listThreads, listForResident, readFull, readForResident,
     close,

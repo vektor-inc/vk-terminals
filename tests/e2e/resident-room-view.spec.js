@@ -474,3 +474,34 @@ test('F1: 作業記録の番号と状態を分断せず長い目的を枠内に�
     }
   }
 });
+
+// @title 要返事の発言に位置を合わせて返事する
+// @step 長いスレッドの要返事を開き、返事を書く。240pxのサイドバーを表示する。
+// @check 最古の要返事が見え、下書きが残り、件数の札が枠内に収まる。
+test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
+  await mountRoom(page);
+  await page.evaluate(() => {
+    roomView.setVisible(false);
+    const original = roomView.element;
+    original.remove();
+    const body = { id: 'waiting', title: '利用者への確認', replyCount: 2, deliveries: [], messages: Array.from({ length: 30 }, (_, i) => ({ seq: i + 1, at: 1, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: `発言 ${i}\n`.repeat(8), mentions: [], ...(i === 7 || i === 20 ? { awaitUserReply: true, userReplyState: 'waiting' } : {}) })) };
+    const ipc = { on() {}, async invoke(name) {
+      if (name === 'resident-room:list') return { ok: true, threads: [{ id: body.id, title: body.title, messageCount: 30, replyCount: 2, updatedAt: 1 }] };
+      if (name === 'resident-room:preview') return { ok: true, recipients: [{ id: 'haru', name: 'ハル' }], count: 2 };
+      return { ok: true, thread: structuredClone(body) };
+    } };
+    roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
+    document.getElementById('room-host').append(roomView.element);
+    const sidebar = document.createElement('div'); sidebar.style.width = '240px'; document.body.append(sidebar);
+    roomView.syncSidebar({ body: sidebar, summary: document.createElement('span'), definitions: [{ id: 'haru', name: 'ハル' }], states: new Map(), availability: { supported: true } });
+    roomView.setVisible(true);
+  });
+  const message = page.locator('article[data-seq="8"]'); await expect(message).toBeInViewport();
+  const input = page.locator('.resident-room textarea'); await input.fill('書きかけ');
+  await message.getByRole('button', { name: 'ハルに返事を書く' }).click();
+  await expect(input).toHaveValue('@ハル 書きかけ'); await expect(input).toBeFocused();
+  await expect(page.locator('#resident-room-hint')).toContainText('2 件が返事済み');
+  const row = page.locator('.resident-room-row').last();
+  await expect(row).toContainText('要返事 2');
+  expect(await row.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+});

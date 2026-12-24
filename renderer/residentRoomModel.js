@@ -5,7 +5,7 @@
   else root.VKResidentRoomModel = api;
 })(typeof window !== 'undefined' ? window : globalThis, function () {
   'use strict';
-  const blocked = thread => !!(thread?.stopped || thread?.limitReached);
+  const blocked = thread => !!(thread?.stopped || (thread?.limitReached && !thread?.replyCount));
   function roomVisible(supported, definitions, result) {
     return supported && (definitions.length > 0 || ['threads', 'corrupt', 'unavailable'].some(key => result?.[key]?.length > 0));
   }

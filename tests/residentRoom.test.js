@@ -1134,3 +1134,79 @@ test('最後に配達されたスレッドへ記録し、人が止めた後は�
   const fresh = (await f.room.recordWorkPane(source, { key: uuidOf(901), pane: '8', purpose: '次' })).thread;
   assert.notEqual(fresh, thread.thread); assert.notEqual(fresh, older.thread);
 });
+
+// 要返事は発言を単位に保存し、配達先に対応する質問だけを解く。
+const askUser = (f, id, text, threadId) => f.room.post({ author: f.resident(id, f.state.agents.find(a => a.id === id).name), text, threadId, awaitUserReply: true });
+const waits = async (f, id) => (await f.room.list()).threads.find(t => t.id === id).replyCount;
+test('要返事: 発言単位の保存・復元と、明示宛先・指名なし・未知名・改名', async t => {
+  const f = roomFixture(t);
+  const first = await askUser(f, 'wada', '質問1'); const id = first.thread;
+  await askUser(f, 'wada', '質問2', id); await askUser(f, 'ando', '質問3', id);
+  assert.equal(first.awaitUserReply, true); assert.equal(await waits(f, id), 3);
+  await f.room.close(); f.room = f.make();
+  assert.equal(await waits(f, id), 3);
+  let preview = await f.room.preview(id, '@知らない人 返事');
+  assert.deepEqual(preview.recipients, []);
+  await post(f, f.human, '@知らない人 返事', id); assert.equal(await waits(f, id), 3);
+  preview = await f.room.preview(id, '@和田 はい'); assert.equal(preview.count, 2);
+  await post(f, f.human, '@和田 はい', id); assert.equal(await waits(f, id), 1);
+  f.state.agents = f.state.agents.map(a => a.id === 'ando' ? { ...a, name: '新しい名前' } : a);
+  preview = await f.room.preview(id, 'はい'); assert.deepEqual(preview.recipients, [{ id: 'ando', name: '新しい名前' }]);
+  const reply = await post(f, f.human, 'はい', id); assert.equal(reply.mentions[0].status, 'queued'); assert.equal(await waits(f, id), 0);
+});
+test('要返事: 取り下げた配達は待ちに戻り、unconfirmed は返事済みを保つ', async t => {
+  const f = roomFixture(t); const { thread: id } = await askUser(f, 'wada', '質問');
+  await post(f, f.human, '回答', id); assert.equal(await waits(f, id), 0);
+  f.state.outcome = { status: 'not-sent', reason: 'invalid' }; await f.room.pump();
+  assert.equal(await waits(f, id), 1);
+  await post(f, f.human, '再回答', id); f.state.outcome = { status: 'unconfirmed' }; await f.room.pump();
+  assert.equal(await waits(f, id), 0);
+  assert.equal((await f.room.readFull(id)).thread.messages[0].userReplyState, 'answered');
+});
+test('要返事: 返事をしない操作は保存され、後からの明示返信でも返事済みになる', async t => {
+  const f = roomFixture(t); const { thread: id } = await askUser(f, 'wada', '質問');
+  assert.equal((await f.room.dismiss({ threadId: id, seq: 1, dismissed: true })).ok, true);
+  assert.equal(await waits(f, id), 0); assert.equal(f.state.delivered.length, 0);
+  await f.room.close(); f.room = f.make(); assert.equal((await f.room.readFull(id)).thread.messages[0].userReplyState, 'dismissed');
+  await f.room.dismiss({ threadId: id, seq: 1, dismissed: false }); assert.equal(await waits(f, id), 1);
+  await f.room.dismiss({ threadId: id, seq: 1, dismissed: true }); await post(f, f.human, '@和田 はい', id);
+  assert.equal((await f.room.readFull(id)).thread.messages[0].userReplyState, 'answered');
+});
+test('要返事: 停止再開は件数だけ変え、削除・スレッド停止は終了を保存する', async t => {
+  const f = roomFixture(t); const { thread: id } = await askUser(f, 'wada', '質問');
+  f.state.stopped.add('wada'); assert.equal(await waits(f, id), 0);
+  f.state.stopped.delete('wada'); assert.equal(await waits(f, id), 1);
+  f.state.agents = f.state.agents.filter(a => a.id !== 'wada'); await f.room.claimNotifications();
+  f.state.agents = AGENTS; assert.equal(await waits(f, id), 0);
+  await askUser(f, 'wada', '質問2', id); await f.room.stop(id); assert.equal(await waits(f, id), 0);
+  await f.room.close(); f.room = f.make(); assert.equal(await waits(f, id), 0);
+});
+test('要返事: 上限後にも質問でき、待つ相手への返事だけ届き、往復件数は増えない', async t => {
+  const f = roomFixture(t, { rounds: 3 });
+  const { thread: id } = await post(f, f.resident('wada', '和田'), '@安藤 一往復目');
+  await post(f, f.resident('ando', '安藤'), '@和田 二発言目', id);
+  for (let i = 0; i < 4; i++) await post(f, f.resident('ando', '安藤'), '@和田 往復', id);
+  await askUser(f, 'wada', '@安藤 利用者に確認', id);
+  assert.equal(await waits(f, id), 1);
+  const preview = await f.room.preview(id, '@和田 @安藤 回答');
+  assert.deepEqual(preview.mentions.map(m => m.status), ['queued', 'limit-reached']);
+  const reply = await post(f, f.human, '回答', id); assert.equal(reply.limit.countedMessages, 6); assert.equal(await waits(f, id), 0);
+  await f.room.pump(); assert.ok(f.state.delivered.some(d => d.id === 'wada' && d.text.includes('回答')));
+});
+test('要返事: 通知の獲得は発言ごとに一度。再起動・並行獲得・停止再開・戻す操作で繰り返さない', async t => {
+  const f = roomFixture(t); const { thread: id } = await askUser(f, 'wada', '質問');
+  const claims = await Promise.all([f.room.claimNotifications(), f.room.claimNotifications()]);
+  assert.equal(claims.flat().length, 1);
+  await f.room.close(); f.room = f.make(); assert.deepEqual(await f.room.claimNotifications(), []);
+  await f.room.dismiss({ threadId: id, seq: 1, dismissed: true }); await f.room.dismiss({ threadId: id, seq: 1, dismissed: false });
+  f.state.stopped.add('wada'); await f.room.claimNotifications(); f.state.stopped.clear();
+  assert.deepEqual(await f.room.claimNotifications(), []);
+});
+test('要返事: 古い本文と要約は読み込め、要返事のない発言は待ちなし。不正な印は保存しない', async t => {
+  const f = roomFixture(t); const { thread: id } = await post(f, f.resident('wada', '和田'), '昔の報告');
+  await f.room.close();
+  const index = path.join(f.directory, 'resident-agents', `room-${id}.index.json`);
+  const value = JSON.parse(fs.readFileSync(index, 'utf8')); delete value.replyWaits; delete value.replyPending; fs.writeFileSync(index, JSON.stringify(value));
+  f.room = f.make(); assert.equal(await waits(f, id), 0); assert.equal((await f.room.list()).corrupt.length, 0);
+  for (const awaitUserReply of [1, 'true', null, {}]) assert.equal((await f.room.post({ author: f.resident('wada', '和田'), text: '不正', awaitUserReply })).reason, 'message-invalid');
+});

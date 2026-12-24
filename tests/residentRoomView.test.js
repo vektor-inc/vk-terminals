@@ -33,7 +33,7 @@ function fixture(saved = null, overrides = {}) {
     }; nodes.push(node); return node;
   } };
   const pending = [], handlers = {}; let ticks = 0, cleared = 0, intervalCallback;
-  const view = create({ document: doc, ipc: { on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => new Promise(resolve => pending.push({ name, value, resolve })) },
+  const view = create({ document: doc, ipc: { on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => name === 'resident-room:preview' ? Promise.resolve({ ok: true, recipients: [], count: 0 }) : new Promise(resolve => pending.push({ name, value, resolve })) },
     storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
     setInterval(fn) { intervalCallback = fn; ticks++; return ticks; }, clearInterval() { cleared++; }, ...overrides,
   });
@@ -782,8 +782,8 @@ test('サイドバーの同じ状態の再通知ではhiddenを書き換えず�
   const snapshot = { body, summary, availability: { supported: true }, definitions: [{ id: 'a', name: '担当' }], states: new Map() };
   f.view.syncSidebar(snapshot);
   const row = f.view.row;
-  const badge = row.children[0].children[0].children[1];
-  const summaryBadge = summary.children[0];
+  const badge = row.children[0].children[0].children[2];
+  const summaryBadge = summary.children[1];
   const writes = [0, 0, 0];
   [row, badge, summaryBadge].forEach((node, index) => {
     let hidden = node.hidden;
@@ -794,7 +794,7 @@ test('サイドバーの同じ状態の再通知ではhiddenを書き換えず�
     f.view.syncSidebar(snapshot); f.view.syncSidebar(snapshot);
     assert.deepEqual(writes, [0, 0, 0]);
     assert.equal(body.children[0], row);
-    assert.equal(summary.children[0], summaryBadge);
+    assert.equal(summary.children[1], summaryBadge);
   };
   unchanged();
   // 非表示中の新着と、ルームを開いた際の表示中ラベルをそれぞれ反映する。
@@ -930,4 +930,26 @@ test('作業ペインの状態通知は開いた記録を直接更新し、閉�
     if (state !== 'closed') assert.equal(notes.children[1], show);
   }
   f.view.setVisible(false);
+});
+
+test('要返事: 件数の読み上げ・返事を書く下書き保持・辞退と戻す操作のフォーカス', async () => {
+  const f = fixture('{}'); f.view.setVisible(true); await pause();
+  const listed = { ok: true, threads: [{ id: 'a', title: '確認', updatedAt: 1, messageCount: 1, replyCount: 1 }] };
+  await answer(f, 'resident-room:list', listed);
+  const body = { ...thread('a'), replyCount: 1 };
+  Object.assign(body.messages[0], { awaitUserReply: true, userReplyState: 'waiting', author: { kind: 'resident', id: 'haru', name: 'ハル' } });
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+  const row = f.nodes.find(n => n.attrs['aria-label']?.startsWith('相談ルーム、要返事'));
+  assert.ok(row.attrs['aria-label'].includes('要返事 1 件'));
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '書きかけ'; await input.fire('input');
+  const reply = f.nodes.find(n => n.textContent === 'ハルに返事を書く'); await reply.fire('click');
+  assert.equal(input.value, '@ハル 書きかけ'); await reply.fire('click'); assert.equal(input.value, '@ハル 書きかけ'); assert.equal(f.doc.activeElement, input);
+  const dismiss = f.nodes.find(n => n.textContent === '返事をしない');
+  const operation = dismiss.fire('click'); const call = f.pending.shift(); assert.equal(call.name, 'resident-room:dismiss');
+  assert.deepEqual(call.value, { threadId: 'a', seq: 1, dismissed: true }); call.resolve({ ok: true }); await operation;
+  assert.equal(f.doc.activeElement.textContent, '要返事に戻す');
+  const restore = f.doc.activeElement.fire('click'); const undo = f.pending.shift(); assert.equal(undo.value.dismissed, false); undo.resolve({ ok: true }); await restore;
+  assert.equal(f.doc.activeElement.textContent, '返事をしない');
+  f.view.setVisible(false); await pause();
+  f.pending.splice(0).forEach(p => p.resolve(listed));
 });

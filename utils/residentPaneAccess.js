@@ -93,8 +93,8 @@ const OPERATIONS = Object.freeze({
   send: { keys: ['pane', 'text'], required: ['pane', 'text'], invalid: '入力の形が正しくありません。ペイン番号は数字、送る文章は文字列で指定してください。',
     parse: value => typeof value.pane === 'string' && ID.test(value.pane) && typeof value.text === 'string' ? { pane: value.pane, text: value.text } : null },
   ...Object.fromEntries(['watch', 'unwatch'].map(name => [name, { keys: ['pane'], required: ['pane'], invalid: 'pane にペイン番号（数字の文字列）を指定してください。', parse: value => typeof value.pane === 'string' && ID.test(value.pane) ? { pane: value.pane } : null }])),
-  post: { keys: ['text', 'thread'], required: ['text'], invalid: '入力の形が正しくありません。text に文章（文字列）、thread にスレッド ID（文字列。新しいスレッドを始めるなら省略）を指定してください。',
-    parse: value => typeof value.text === 'string' && (value.thread === undefined || typeof value.thread === 'string') ? { text: value.text, thread: value.thread } : null },
+  post: { keys: ['text', 'thread', 'awaitUserReply'], required: ['text'], invalid: '入力の形が正しくありません。text に文章（文字列）、thread にスレッド ID（文字列。新しいスレッドを始めるなら省略）を指定してください。',
+    parse: value => (value.awaitUserReply === undefined || typeof value.awaitUserReply === 'boolean') && typeof value.text === 'string' && (value.thread === undefined || typeof value.thread === 'string') ? { text: value.text, thread: value.thread, awaitUserReply: value.awaitUserReply } : null },
   thread: { keys: ['after', 'limit', 'thread'], required: ['thread'], invalid: '入力の形が正しくありません。thread にスレッド ID（文字列）を指定してください。after は 0 以上の整数、limit は 1〜50 の整数で指定してください。',
     parse: value => typeof value.thread === 'string' && (value.after === undefined || (Number.isSafeInteger(value.after) && value.after >= 0))
       && (value.limit === undefined || (Number.isInteger(value.limit) && value.limit >= 1 && value.limit <= 50)) ? { thread: value.thread, after: value.after, limit: value.limit } : null },
@@ -283,7 +283,7 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
           if (name === 'threads') { const listed = await room.listForResident(); if (!source.isCurrent()) { expired(); return; } finish(200, listed); return; }
           if (name === 'thread') { const read = await room.readForResident(input.thread, { after: input.after, limit: input.limit }); if (!source.isCurrent()) { expired(); return; } finish(200, read); return; }
           // 発言者は、資格情報から本体が決めた常駐（呼び出し側の申告は受け付けない）。保存の直前にも、送信元がいまも有効かを確かめる。
-          const posted = await room.post({ author: { kind: 'resident', id: source.residentId, name: source.name }, threadId: input.thread, text: input.text, isCurrent: source.isCurrent });
+          const posted = await room.post({ author: { kind: 'resident', id: source.residentId, name: source.name }, threadId: input.thread, text: input.text, awaitUserReply: input.awaitUserReply, isCurrent: source.isCurrent });
           if (posted.ok === false && posted.reason === 'source-expired') { finish(403, { ...posted, accepted: true }); return; }
           finish(200, posted); return;
         }

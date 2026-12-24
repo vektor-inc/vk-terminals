@@ -85,7 +85,7 @@ const MENTION_MESSAGES = Object.freeze({
   'thread-stopped': 'このスレッドは人が止めました。発言は記録しましたが、届けません。',
   'limit-reached': 'このスレッドは往復の上限に達しています。発言は記録しましたが、届けません。',
 });
-const LIMIT_REACHED_NOW = 'この発言で往復の上限に達しました。この発言は届けます。以後の発言は記録だけで届きません。';
+const LIMIT_REACHED_NOW = 'この発言で往復の上限に達しました。この発言は届けます。常駐同士の会話は終了しました。要返事への利用者の返事は届きます。';
 
 /** 失敗の応答。operation は文の頭に付ける前置きの種類（post・read・stop・list）、audience が resident のときだけ、常駐向けの案内を足す。 */
 function refuse(reason, operation = 'post', audience = 'human') {

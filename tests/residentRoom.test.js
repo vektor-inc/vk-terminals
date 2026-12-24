@@ -1243,3 +1243,13 @@ test('#785 A6: 人向けだけ要返事を先頭にし、常駐の最大30件は
   assert.equal(resident.threads[0].thread, uuidOf(32));
   assert.ok(resident.threads.every((item, i, all) => !i || all[i - 1].updatedAt >= item.updatedAt));
 });
+
+test('#785 U2: 常駐向けの上限案内も利用者の返事を記録専用と説明しない', async t => {
+  const f = roomFixture(t, { rounds: 3 });
+  const results = await pingPong(f, undefined, 6);
+  for (const text of [results[5].limit.note, composeLimitNotice({ thread: { id: results[0].thread }, rounds: 3 })]) {
+    assert.ok(text.includes('常駐同士の会話は終了しました'));
+    assert.ok(text.includes('要返事への利用者の返事は届きます'));
+    assert.equal(/以後の(?:発言|投稿)は記録だけ/.test(text), false);
+  }
+});

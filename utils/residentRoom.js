@@ -118,8 +118,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   // 表示・操作は配達を確認した宛先だけにする。起動途中の通知は別の猶予で抑える。
   function waitEligible(d) { return waitReasons.has(d.to) && !isStopped(d.to) && waitReasons.get(d.to) !== 'stopped'; }
   let loadedAt = null;
-  // 起動・復元中の一時状態で、一度きりの通知を使い切らない。
-  const startupReasons = new Set(['starting', 'not-found', 'handoff', 'unknown', 'busy']);
+  // 起動・復元中の一時状態や順番待ちで、一度きりの通知を使い切らない。
+  const startupReasons = new Set(['starting', 'not-found', 'handoff', 'unknown', 'busy', null]);
   const notificationEligible = d => waitEligible(d) && (now() - loadedAt > Delay.LONG || !startupReasons.has(waitReasons.get(d.to)));
   function delayedCount(summary) {
     return summary.stopped || !checkedThreads.has(summary.id) ? 0 : (summary.deliveryWaits || []).filter(d => Delay.long(d, now())).length;

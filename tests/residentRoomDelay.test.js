@@ -21,7 +21,11 @@ async function fixture(t) {
       files[method] = (...args) => { state[counter]++; if (method === 'save' && state.failSave) throw new Error('test save failure'); return original(...args); };
     }
     room = createResidentRoom({ files, listDefinitions: () => ({ agents: [{ id: 'a', name: 'ハル' }, { id: 'b', name: 'ナツ' }] }), isStopped: () => false,
-      canDeliver: async id => { const reason = state.reasons?.[id] ?? state.reason; return { ok: reason === false, reason }; }, deliver: async () => ({ status: 'delivered' }), maxRounds: () => 10,
+      canDeliver: async id => {
+        if (state.gateError) throw new Error('test readiness failure');
+        const reason = state.reasons?.[id] ?? state.reason;
+        return { ok: reason === false, reason };
+      }, deliver: async () => ({ status: 'delivered' }), maxRounds: () => 10,
       now: () => state.time, autoPump: false, notify: event => state.changes.push(event.threadId) });
     return room;
   };
@@ -153,7 +157,7 @@ async function restartWithOldMessage(t, text = '@ハル 相談') {
   await f.room.list();
   return { ...f, get room() { return f.room; }, id: post.thread };
 }
-for (const reason of ['starting', 'not-found', 'handoff', 'unknown', 'busy']) {
+for (const reason of ['starting', 'not-found', 'handoff', 'unknown', 'busy', null]) {
   test(`#796 R1 ${reason} → 次周期で配達なら通知も保存もない`, async t => {
     const f = await restartWithOldMessage(t);
     f.state.reason = reason;
@@ -192,7 +196,7 @@ test('#796 R1 読み込みから5分ちょうどは待ち、超過した周期�
   assert.equal((await f.room.claimDelayNotifications()).length, 1);
   assert.deepEqual(await f.room.claimDelayNotifications(), []);
 });
-for (const reason of ['waiting', 'error', 'input-not-empty', null]) {
+for (const reason of ['waiting', 'error', 'input-not-empty']) {
   test(`#796 R1 読み込み直後の ${reason} はすぐ一度通知する`, async t => {
     const f = await restartWithOldMessage(t);
     f.state.reason = reason; await f.room.pump();
@@ -239,3 +243,71 @@ test('#796 R1 キャッシュ上限を超える起動待ちでも周期で本文
   assert.equal(f.state.saves, saves); assert.equal(f.state.reads, reads); assert.equal(clones, 0);
   assert.equal((await f.room.list()).threads.every(thread => thread.deliveryWaitCount === 1), true);
 });
+
+// R1: 読み込みから5分未満・ちょうど・超過時の通知件数を先に固定する。
+const startupNotificationExpectations = [
+  ['starting', 0, 0, 1],
+  ['not-found', 0, 0, 1],
+  ['handoff', 0, 0, 1],
+  ['unknown', 0, 0, 1],
+  ['busy', 0, 0, 1],
+  [null, 0, 0, 1],
+  ['waiting', 1, 1, 1],
+  ['error', 1, 1, 1],
+  ['input-not-empty', 1, 1, 1],
+  ['stopped', 0, 0, 0],
+];
+for (const [reason, ...counts] of startupNotificationExpectations) {
+  for (const [index, elapsed] of [Delay.LONG - 1, Delay.LONG, Delay.LONG + 1].entries()) {
+    test(`#796 R1 通知期待表: ${reason} / 読み込みから${elapsed}ms`, async t => {
+      const f = await restartWithOldMessage(t);
+      f.state.reason = reason; f.state.time += elapsed;
+      await f.room.pump();
+      const { saves } = f.state;
+      assert.equal((await f.room.claimDelayNotifications()).length, counts[index]);
+      assert.deepEqual(await f.room.claimDelayNotifications(), []);
+      assert.equal(f.state.saves - saves, counts[index]);
+      assert.equal((await f.room.readFull(f.id)).thread.messages[0].deliveryDelayNotified, counts[index] ? true : undefined);
+    });
+  }
+}
+for (const count of [2, 3]) {
+  test(`#796 R1 再起動後に同じ宛先の古い${count}スレッドを1周期1件ずつ配達しても通知済みにしない`, async t => {
+    const f = await fixture(t);
+    const ids = [];
+    for (let i = 0; i < count; i++) {
+      const post = await f.room.post({ author: { kind: 'human' }, text: `@ハル 相談${i}` });
+      ids.push(post.thread);
+    }
+    f.state.time = 900000; await f.restart(); await f.room.list();
+    f.state.reason = false;
+    // 各周期で配達済みが1件だけ増え、残りの順番待ちも通知対象にしない。
+    for (let cycle = 1; cycle <= count; cycle++) {
+      f.state.time += 2000; await f.room.pump();
+      const { saves } = f.state;
+      assert.deepEqual(await f.room.claimDelayNotifications(), []);
+      assert.equal(f.state.saves, saves);
+      const threads = await Promise.all(ids.map(async id => (await f.room.readFull(id)).thread));
+      assert.equal(threads.filter(thread => thread.deliveries[0].state === 'delivered').length, cycle);
+      assert.ok(threads.every(thread => thread.messages[0].deliveryDelayNotified === undefined));
+    }
+  });
+}
+
+for (const source of ['exception', 'definition-changed', undefined]) {
+  test(`#796 R1 ${source} による理由なしも猶予し、5分超過後に一度だけ通知する`, async t => {
+    const f = await restartWithOldMessage(t);
+    f.state.reason = source; f.state.gateError = source === 'exception';
+    await f.room.pump();
+    const { saves } = f.state;
+    assert.equal((await f.room.readFull(f.id)).thread.deliveries[0].waitReason, null);
+    assert.deepEqual(await f.room.claimDelayNotifications(), []);
+    assert.equal(f.state.saves, saves);
+    assert.equal((await f.room.readFull(f.id)).thread.messages[0].deliveryDelayNotified, undefined);
+    // 同じ理由なしが続けば、通知を失わず5分超過後に確定する。
+    f.state.time += Delay.LONG + 1; await f.room.pump();
+    assert.equal((await f.room.claimDelayNotifications()).length, 1);
+    assert.deepEqual(await f.room.claimDelayNotifications(), []);
+    assert.equal((await f.room.readFull(f.id)).thread.messages[0].deliveryDelayNotified, true);
+  });
+}

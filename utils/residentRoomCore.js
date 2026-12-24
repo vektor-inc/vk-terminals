@@ -56,6 +56,7 @@ function normalizeDelivery(item, messageCount) {
 function validateThread(value, id) {
   if (!value || typeof value !== 'object' || value.version !== 1 || value.id !== id) fail();
   if (typeof value.title !== 'string' || Array.from(value.title).length > MAX_TITLE_CHARS || !isTime(value.createdAt) || !isTime(value.updatedAt)) fail();
+  if (value.createdIssueCount !== undefined && (!isCount(value.createdIssueCount) || value.createdIssueCount > 10)) fail();
   if (typeof value.stopped !== 'boolean' || typeof value.limitReached !== 'boolean' || !isCount(value.countedMessages)) fail();
   if (value.limitReached ? !isCount(value.limitReachedAtRounds) : value.limitReachedAtRounds !== undefined) fail();
   if (value.stopped && !isTime(value.stoppedAt)) fail();
@@ -86,7 +87,7 @@ function validateThread(value, id) {
   });
   return { version: 1, id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, stopped: value.stopped, ...(value.stopped ? { stoppedAt: value.stoppedAt } : {}),
     limitReached: value.limitReached, ...(value.limitReached ? { limitReachedAtRounds: value.limitReachedAtRounds } : {}), countedMessages: value.countedMessages,
-    participants: [...new Set(value.participants)], messages, deliveries };
+    createdIssueCount: value.createdIssueCount ?? 0, participants: [...new Set(value.participants)], messages, deliveries };
 }
 
 

@@ -931,3 +931,18 @@ test('作業ペインの状態通知は開いた記録を直接更新し、閉�
   }
   f.view.setVisible(false);
 });
+
+test('A1 開いているスレッドで開始の次に追加された作成結果の URL を描画する', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  const started = thread('a', 'issue の作成を開始しました。');
+  await answer(f, 'resident-room:read', {ok: true, thread: started});
+  assert.ok(f.nodes.some(n => n.textContent === started.messages[0].text));
+  const url = 'https://github.com/owner/repo/issues/42';
+  const result = { ...started, messages: [...started.messages, {...started.messages[0], seq: 2, text: `issue を作成しました。${url}`}] };
+  f.handlers['resident-room:changed'](); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', {ok: true, thread: result});
+  assert.ok(f.nodes.some(n => n.textContent.includes(url)));
+  f.view.setVisible(false);
+});

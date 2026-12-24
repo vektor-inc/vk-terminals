@@ -2,19 +2,48 @@
 // 起票専用の境界。呼び出し側の値は JSON の標準入力だけに載せ、API の形は本体が決める。
 const { spawn } = require('node:child_process');
 const os = require('node:os');
-const { validate: validateHistory, environment, resolveHistoryExecutable, githubFailure, guidance } = require('./residentHistory');
+const { validate: validateHistory, environment, resolveHistoryExecutable, githubFailure } = require('./residentHistory');
 const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const KEYS = ['repo', 'thread', 'title', 'body', 'labels', 'assignees'];
 const UNKNOWN = Object.freeze({ ok: false, reason: 'issue-creation-unconfirmed', unconfirmed: true, message: 'issue が作成されたか確認できません。再実行の前に read_github で作成済みかを確かめてください。' });
-const text = (v, max) => typeof v === 'string' && v.trim() && v.length <= max && !/[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Default_Ignorable_Code_Point}\u2028\u2029]/u.test(v);
-function validate(v) {
-  if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => !KEYS.includes(k))) return null;
-  if (!validateHistory('github', { repo: v.repo, action: 'issues' }) || typeof v.thread !== 'string' || !THREAD_ID.test(v.thread) || !text(v.title, 256) || /[\r\n\t]/.test(v.title) || !text(v.body, 12000)) return null;
-  for (const key of ['labels', 'assignees']) if (v[key] !== undefined && (!Array.isArray(v[key]) || v[key].length > 20 || !v[key].every(x => text(x, 100) && !/[\r\n\t]/.test(x)))) return null;
-  if (v.assignees?.some(x => !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/.test(x))) return null;
-  return { ...v, labels: [...new Set(v.labels || [])], assignees: [...new Set(v.assignees || [])] };
+const ISSUE_DEADLINE_MS = 25000;
+const ISSUE_MAX_BODY_BYTES = 128 * 1024;
+const THREAD_UNKNOWN = 'issue が作成されたか確認できません。重複を避けるため、まず常駐エージェントに「作成済みか確認して」と伝えてください。';
+const FORBIDDEN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u206f\ufeff]/;
+function invalidInput(v) {
+  const shape = '入力の形が正しくありません。repo・thread・空でない title と body、配列の labels・assignees を指定してください。issue の新規作成以外は受け付けません。';
+  if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => !KEYS.includes(k))) return shape;
+  if (!validateHistory('github', { repo: v.repo, action: 'issues' }) || typeof v.thread !== 'string' || !THREAD_ID.test(v.thread)) return shape;
+  for (const [key, max] of [['title', 256], ['body', 12000], ['labels', 100], ['assignees', 100]]) {
+    const values = ['labels', 'assignees'].includes(key) ? (v[key] === undefined ? [] : v[key]) : [v[key]];
+    if (!Array.isArray(values) || (['labels', 'assignees'].includes(key) && values.length > 20)) return shape;
+    for (const value of values) {
+      if (typeof value !== 'string' || !value.trim()) return shape;
+      if (value.length > max) return `${key} の文字数が上限（${max}文字）を超えています。短くしてください。`;
+      if (FORBIDDEN.test(value) || (key !== 'body' && /[\r\n\t]/.test(value))) return `${key} に使えない文字が含まれています。制御文字や改行を確認してください。`;
+    }
+  }
+  if (v.assignees?.some(x => !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/.test(x))) return shape;
+  return null;
 }
-const ISSUE_OPERATION = { keys: KEYS, parse: validate, invalid: 'repo・thread・空でない title と body を指定してください。labels と assignees は省略できます。issue の新規作成以外は受け付けません。' };
+function validate(v) {
+  return invalidInput(v) ? null : { ...v, labels: [...new Set(v.labels || [])], assignees: [...new Set(v.assignees || [])] };
+}
+const ISSUE_OPERATION = { keys: KEYS, parse: validate, invalid: '入力の形が正しくありません。repo・thread・title・body を指定してください。', invalidInput };
+function creationFailure(e) {
+  const reasons = { 403: 'issue を作成する権限がありません。リポジトリへの作成権限を確認してください。', 410: 'このリポジトリでは issue 機能が無効です。設定を確認してください。', 422: '指定した内容に不備があります。タイトル・本文・ラベル・担当者を選び直してください。' };
+  return { ok: false, reason: e.reason || 'github-create-failed', message: 'issue は作成していません。' + (reasons[e.status] || '作成の事前確認または通信に失敗しました。リポジトリ・認証・通信状態を確認してください。') };
+}
+// 同時実行は4件まで。すべての確認が終わるまで待ち、失敗後の処理を残さない。
+async function checkTogether(items, check) {
+  let index = 0; let failure;
+  await Promise.all(Array.from({ length: Math.min(4, items.length) }, async () => {
+    while (index < items.length && !failure) {
+      try { await check(items[index++]); } catch (error) { failure = error; }
+    }
+  }));
+  if (failure) throw failure;
+}
 const ISSUE_TOOL = { name: 'create_issue', operation: 'createissue', mutating: true, lost: UNKNOWN,
   description: '参加中の相談ルームの thread から GitHub issue を1件新規作成し、URL を同じスレッドへ記録する。1スレッド10件まで。既存ラベルと割り当て可能な担当者だけ指定できる。作成前に read_github で重複を検索する。不明な結果は再送せず read_github で確かめる。編集・クローズ・コメント・PR 操作はできない。',
   inputSchema: { type: 'object', properties: { repo: { type: 'string' }, thread: { type: 'string', pattern: THREAD_ID.source }, title: { type: 'string', maxLength: 256 }, body: { type: 'string', maxLength: 12000 }, labels: { type: 'array', items: { type: 'string' }, maxItems: 20 }, assignees: { type: 'array', items: { type: 'string' }, maxItems: 20 } }, required: ['repo', 'thread', 'title', 'body'], additionalProperties: false } };
@@ -36,7 +65,7 @@ function request(gh, endpoint, payload, timeoutMs) {
       clearTimeout(timer);
       if (unavailable) { reject(fail('gh-unavailable', true)); return; }
       if (timedOut) { reject(fail('timeout')); return; }
-      if (code !== 0) { reject(fail(githubFailure(stderr), /\(HTTP 4\d\d\)/i.test(stderr) || !writing)); return; }
+      if (code !== 0) { reject(Object.assign(fail(githubFailure(stderr), /\(HTTP 4\d\d\)/i.test(stderr) || !writing), { status: Number(stderr.match(/\(HTTP (\d{3})\)/i)?.[1]) })); return; }
       try { const output = Buffer.concat(chunks).toString('utf8'); resolve(output.trim() ? JSON.parse(output) : null); } catch { reject(fail('github-response-invalid')); }
     });
     child.stdin.end(writing ? JSON.stringify(payload) : undefined);
@@ -44,44 +73,55 @@ function request(gh, endpoint, payload, timeoutMs) {
 }
 
 function createResidentIssueCreation({ room, executable, timeoutMs = 20000 } = {}) {
-  async function create(source, input) {
+  async function create(source, input, { deadline = Date.now() + ISSUE_DEADLINE_MS, isConnected = () => true } = {}) {
+    const remaining = () => deadline - Date.now();
+    const canSend = () => isConnected() && remaining() >= Math.min(timeoutMs, 1000);
+    const notSent = () => ({ ok: false, reason: 'issue-not-sent', message: 'issue は作成していません。呼び出し元との接続が切れたか、受付の期限を超えました。' });
     const v = validate(input);
-    if (!v) return { ok: false, reason: 'message-invalid', message: ISSUE_OPERATION.invalid };
-    return room.createIssue({ threadId: v.thread, author: { kind: 'resident', id: source.residentId, name: source.name }, isCurrent: source.isCurrent, run: async () => {
+    if (!v) return { ok: false, reason: 'message-invalid', message: invalidInput(input) };
+    return room.createIssue({ threadId: v.thread, author: { kind: 'resident', id: source.residentId, name: source.name }, isCurrent: source.isCurrent, canSend, notSent, prepare: async () => {
       let sent = false;
       try {
         const gh = resolveHistoryExecutable('gh', executable);
         if (!gh) throw Object.assign(new Error(), { reason: 'gh-unavailable' });
         const prefix = `repos/${v.repo}`;
-        const api = endpoint => request(gh, endpoint, undefined, timeoutMs);
+        const api = endpoint => {
+          if (!canSend()) throw Object.assign(new Error(), { reason: 'issue-not-sent' });
+          return request(gh, endpoint, undefined, Math.max(1, Math.min(timeoutMs, remaining())));
+        };
         // 読み取りと同じ repo 検査・認証範囲。転送された名前へ黙って書かない。
         const repository = await api(prefix);
-        if (typeof repository.full_name !== 'string' || repository.full_name.toLowerCase() !== v.repo.toLowerCase()) return { ok: false, reason: 'repository-renamed', message: 'リポジトリ名が変わっています。repo を確かめてください。' };
+        if (typeof repository.full_name !== 'string' || repository.full_name.toLowerCase() !== v.repo.toLowerCase()) return { ok: false, reason: 'repository-renamed', message: 'issue は作成していません。リポジトリ名が変わっています。名前を確かめてください。' };
         const missing = [];
-        for (const label of v.labels) {
+        await checkTogether(v.labels, async label => {
           try { const found = await api(`${prefix}/labels/${encodeURIComponent(label)}`); if (found.name !== label) missing.push(label); }
           catch (e) { if (e.reason === 'not-found-or-forbidden') missing.push(label); else throw e; }
-        }
-        if (missing.length) return { ok: false, reason: 'labels-not-found', message: '指定したラベルがありません。', labels: missing };
+        });
+        if (missing.length) return { ok: false, reason: 'labels-not-found', message: `issue は作成していません。ラベル「${missing.join('」「')}」が見つかりません。既存のラベルを選び直すよう常駐エージェントに依頼してください。`, labels: missing };
         const unassignable = [];
-        for (const login of v.assignees) {
+        await checkTogether(v.assignees, async login => {
           try { await api(`${prefix}/assignees/${encodeURIComponent(login)}`); }
           catch (e) { if (e.reason === 'not-found-or-forbidden') unassignable.push(login); else throw e; }
-        }
-        if (unassignable.length) return { ok: false, reason: 'assignees-not-assignable', message: '指定した担当者は割り当てられません。', assignees: unassignable };
+        });
+        if (unassignable.length) return { ok: false, reason: 'assignees-not-assignable', message: `issue は作成していません。担当者「${unassignable.join('」「')}」は割り当てられません。担当者を選び直すよう常駐エージェントに依頼してください。`, assignees: unassignable };
         if (!source.isCurrent()) return { ok: false, reason: 'source-expired', message: 'この常駐エージェントの入口が失効しました。' };
-        sent = true;
-        const issue = await request(gh, `${prefix}/issues`, { title: v.title, body: v.body, labels: v.labels, assignees: v.assignees }, timeoutMs);
-        if (!Number.isSafeInteger(issue.number) || issue.number < 1 || issue.html_url?.toLowerCase() !== `https://github.com/${v.repo}/issues/${issue.number}`.toLowerCase()) return { ...UNKNOWN };
-        const missingLabels = v.labels.filter(label => !issue.labels?.some(item => item.name === label));
-        const missingAssignees = v.assignees.filter(login => !issue.assignees?.some(item => item.login?.toLowerCase() === login.toLowerCase()));
-        return { ok: true, url: issue.html_url, missingLabels, missingAssignees, ...(missingLabels.length || missingAssignees.length ? { message: 'issue は作成しましたが、指定したラベル・担当者の一部が付いていません。URL で確認してください。' } : {}) };
-      } catch (e) {
-        if (sent && !e.definite) return { ...UNKNOWN };
-        return { ok: false, reason: e.reason || 'github-create-failed', message: guidance(e.reason, 'github', 'issues') };
-      }
+        return { ok: true, run: async () => {
+          if (!canSend()) return notSent();
+          try {
+            sent = true;
+            const issue = await request(gh, `${prefix}/issues`, { title: v.title, body: v.body, labels: v.labels, assignees: v.assignees }, Math.max(1, Math.min(timeoutMs, remaining())));
+            if (!Number.isSafeInteger(issue.number) || issue.number < 1 || issue.html_url?.toLowerCase() !== `https://github.com/${v.repo}/issues/${issue.number}`.toLowerCase()) return { ...UNKNOWN };
+            const missingLabels = v.labels.filter(label => !issue.labels?.some(item => item.name === label));
+            const missingAssignees = v.assignees.filter(login => !issue.assignees?.some(item => item.login?.toLowerCase() === login.toLowerCase()));
+            return { ok: true, url: issue.html_url, missingLabels, missingAssignees, ...(missingLabels.length || missingAssignees.length ? { message: 'issue は作成しましたが、指定したラベル・担当者の一部が付いていません。URL で確認してください。' } : {}) };
+          } catch (e) {
+            if (sent && !e.definite) return { ...UNKNOWN };
+            return creationFailure(e);
+          }
+        } };
+      } catch (e) { return e.reason === 'issue-not-sent' ? notSent() : creationFailure(e); }
     } });
   }
   return { create };
 }
-module.exports = { createResidentIssueCreation, ISSUE_TOOL, ISSUE_OPERATION, validate, UNKNOWN };
+module.exports = { createResidentIssueCreation, ISSUE_TOOL, ISSUE_OPERATION, validate, invalidInput, UNKNOWN, THREAD_UNKNOWN, ISSUE_DEADLINE_MS, ISSUE_MAX_BODY_BYTES };

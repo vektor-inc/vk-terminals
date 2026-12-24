@@ -399,40 +399,87 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     } finally { if (created) creating -= 1; }
   }
 
-  /** 起票枠と結果の投稿先を先に保存し、同じスレッドの変更と直列に処理する。 */
-  async function createIssue({ threadId, author, isCurrent, run }) {
+  const issueChains = new Map();
+  /** GitHub の待ち合わせだけを別の列にし、投稿・停止の排他を空ける。 */
+  function createIssue(options) {
+    const id = options.threadId;
+    const task = (issueChains.get(id) || Promise.resolve()).then(() => performIssue(options));
+    const tail = task.catch(() => {});
+    issueChains.set(id, tail);
+    tail.then(() => { if (issueChains.get(id) === tail) issueChains.delete(id); });
+    return task;
+  }
+
+  async function performIssue({ threadId, author, isCurrent, canSend, notSent, prepare }) {
     const gate = await ready();
     if (gate) return refuse(gate, 'post', 'resident');
-    return exclusive(threadId, async () => {
-      let base;
-      try { base = await bodyOf(threadId); } catch (error) { return refuse(reasonOf(error), 'post', 'resident'); }
-      const denied = (reason, message) => ({ ok: false, reason, message });
+    const denied = (reason, message) => ({ ok: false, reason, message });
+    const check = base => {
       if (!isCurrent()) return refuse('source-expired', 'post', 'resident');
+      if (!canSend()) return notSent();
       if (!base.participants.includes(author.id)) return denied('thread-not-participant', '参加しているスレッドを指定してください。');
       if (base.stopped) return denied('thread-stopped', 'このスレッドは人が止めました。新しいスレッドで相談してください。');
       if (base.limitReached || base.countedMessages >= limitMax()) return denied('limit-reached', 'このスレッドは往復の上限に達しています。新しいスレッドで相談してください。');
       if ((base.createdIssueCount ?? 0) >= 10) return denied('issue-limit-reached', 'このスレッドで作成できる issue の上限10件に達しました。新しいスレッドで続けてください。');
-      if (base.messages.length >= MAX_MESSAGES) return refuse('thread-full', 'post', 'resident');
-      const definitions = listDefinitions();
-      if (!definitions) return refuse('definitions-unreadable', 'post', 'resident');
-      // 応答を失っても、起票を試みた場所と再確認の方法がスレッドに残る。
-      const built = buildPost({ base, definitions, author, resident: true, text: 'issue の作成を開始しました。結果が残らない場合は、再実行の前に read_github で作成済みかを確かめてください。', created: false });
-      built.next.createdIssueCount = (base.createdIssueCount ?? 0) + 1;
-      try { await commit(built.next, { reserve: true, guard: () => isCurrent() && !!listDefinitions() }); }
-      catch (error) { return refuse(!isCurrent() ? 'source-expired' : error.code === 'too-large' ? 'thread-full' : 'save-failed', 'post', 'resident'); }
+      if (base.messages.length + 2 > MAX_MESSAGES) return refuse('thread-full', 'post', 'resident');
+      if (!listDefinitions()) return refuse('definitions-unreadable', 'post', 'resident');
+      return null;
+    };
+    const locked = (task, fallback) => exclusive(threadId, async () => {
+      try { return await task(await bodyOf(threadId)); }
+      catch (error) { return fallback || refuse(reasonOf(error), 'post', 'resident'); }
+    });
+    const initial = await locked(base => check(base));
+    if (initial) return initial;
+    // 事前確認で断る分は、件数にも発言にも残さない。
+    const prepared = await prepare();
+    if (!prepared.ok) return prepared;
+    const startText = 'issue の作成を開始しました。結果が残らない場合は、重複を避けるため、まず常駐エージェントに「作成済みか確認して」と伝えてください。';
+    const message = (base, text) => ({ seq: base.messages.length + 1, at: now(), author: { kind: 'resident', id: author.id, name: clean(author.name, 100) || '（名前なし）' }, text, mentions: [], counted: false });
+    const reserved = await locked(async base => {
+      const refusal = check(base);
+      if (refusal) return refusal;
+      const next = clone(base);
+      next.messages.push(message(next, startText));
+      next.createdIssueCount = (base.createdIssueCount ?? 0) + 1;
+      next.updatedAt = now();
+      // 結果1件の領域も含めて、保存前に大きさを確認する。
+      const probe = clone(next);
+      probe.messages.push(message(probe, '結'.repeat(2048)));
+      const { MAX_WRITE_BYTES, RESERVE_BASE_BYTES, RESERVE_PER_OPEN_BYTES } = require('./residentRoomCore');
+      const open = probe.deliveries.filter(item => ['unread', 'sending'].includes(item.state)).length;
+      if (Buffer.byteLength(JSON.stringify(probe)) + 1 + RESERVE_BASE_BYTES + open * RESERVE_PER_OPEN_BYTES > MAX_WRITE_BYTES) return refuse('thread-full', 'post', 'resident');
+      try { await commit(next, { reserve: true, guard: () => isCurrent() && canSend() && !!listDefinitions() }); }
+      catch (error) { return !canSend() ? notSent() : refuse(!isCurrent() ? 'source-expired' : error.code === 'too-large' ? 'thread-full' : 'save-failed', 'post', 'resident'); }
       announce(threadId);
-      let result;
-      try { result = await run(); } catch { result = { ...require('./residentIssueCreation').UNKNOWN }; }
-      const next = clone(built.next);
-      if (!result.ok && !result.unconfirmed) next.createdIssueCount -= 1;
-      // URL と警告は短い固定文にし、受付時に空けた保存領域へ収める。
-      next.messages.at(-1).text = result.ok ? `issue を作成しました。${result.url}${result.message ? ' ' + result.message : ''}` : result.message;
+      return { ok: true };
+    });
+    if (!reserved.ok) return reserved;
+    // 送信開始の瞬間まで停止・往復上限・失効を確認する。通信は排他から返して待つ。
+    const started = await locked(base => {
+      const refusal = !isCurrent() ? refuse('source-expired', 'post', 'resident')
+        : !canSend() ? notSent()
+          : base.stopped ? denied('thread-stopped', 'issue は作成していません。このスレッドは停止されました。')
+            : base.limitReached || base.countedMessages >= limitMax() ? denied('limit-reached', 'issue は作成していません。往復の上限に達しました。') : null;
+      return { pending: refusal ? Promise.resolve(refusal) : prepared.run() };
+    });
+    let result;
+    try { result = started.pending ? await started.pending : started; }
+    catch { result = { ...require('./residentIssueCreation').UNKNOWN }; }
+    const warning = '結果の記録を保存できませんでした。URL を同じスレッドへ投稿してください。不明な場合は read_github で確かめてください。';
+    return locked(async base => {
+      const next = clone(base);
+      if (!result.ok && !result.unconfirmed) next.createdIssueCount = Math.max(0, next.createdIssueCount - 1);
+      const text = result.ok ? `issue を作成しました。${result.url}${result.message ? ' ' + result.message : ''}`
+        : result.unconfirmed ? require('./residentIssueCreation').THREAD_UNKNOWN : result.message;
+      const full = next.messages.length >= MAX_MESSAGES;
+      if (!full) next.messages.push(message(next, text));
       next.updatedAt = now();
       try { await commit(next, { strict: false }); }
-      catch { return { ...result, recordWarning: '結果の記録を保存できませんでした。再実行せず read_github で確かめてください。' }; }
+      catch { return { ...result, recordWarning: warning }; }
       announce(threadId);
-      return dirty.has(threadId) ? { ...result, recordWarning: '結果の記録を保存できませんでした。URL を同じスレッドへ投稿してください。不明な場合は read_github で確かめてください。' } : result;
-    });
+      return full || dirty.has(threadId) ? { ...result, recordWarning: warning } : result;
+    }, { ...result, recordWarning: warning });
   }
 
   const definitionKey = definitions => JSON.stringify(definitions.agents.map(({ id, name }) => [id, name]));

@@ -26,18 +26,19 @@ const args = process.argv.slice(2);
 const post = args.includes('POST');
 const endpoint = args[args.indexOf('Accept: application/vnd.github+json') + 1];
 const input = post ? JSON.parse(fs.readFileSync(0, 'utf8')) : null;
-state.calls.push({ args, endpoint, input }); fs.writeFileSync(file, JSON.stringify(state));
+fs.appendFileSync(file + '.calls', JSON.stringify({ args, endpoint, input }) + '\\n');
 const fail = code => { console.error('gh: refused SECRET (HTTP ' + code + ')'); process.exit(1); };
 if (state.mode === 'unreadable') fail(404);
 if (endpoint.includes('/labels/')) { if (state.mode === 'label') fail(404); console.log(JSON.stringify({name: decodeURIComponent(endpoint.split('/').at(-1))})); }
 else if (endpoint.includes('/assignees/')) { if (state.mode === 'assignee') fail(404); }
 else if (!post) console.log(JSON.stringify({full_name: state.mode === 'renamed' ? 'other/repo' : 'owner/repo'}));
 else if (state.mode === '4xx') fail(422);
+else if (['403', '410', '422'].includes(state.mode)) fail(Number(state.mode));
 else if (state.mode === '5xx') fail(503);
 else if (state.mode === 'disconnect') process.exit(1);
 else if (state.mode === 'timeout') setTimeout(() => {}, 10000);
 else if (state.mode === 'invalid') console.log('{');
-else { const send = () => console.log(JSON.stringify({ number: 42, html_url: 'https://github.com/owner/repo/issues/42', labels: state.mode === 'omitted' ? [] : input.labels.map(name => ({name})), assignees: state.mode === 'omitted' ? [] : input.assignees.map(login => ({login})) })); if (state.mode === 'slow') setTimeout(send, 120); else send(); }
+else { const send = () => console.log(JSON.stringify({ number: 42, html_url: 'https://github.com/owner/repo/issues/42', labels: state.mode === 'omitted' ? [] : input.labels.map(name => ({name})), assignees: state.mode === 'omitted' ? [] : input.assignees.map(login => ({login})) })); if (state.mode === 'slow') setTimeout(send, 400); else send(); }
 `, { mode: 0o700 });
   let files; let room;
   const make = () => {
@@ -53,8 +54,8 @@ else { const send = () => console.log(JSON.stringify({ number: 42, html_url: 'ht
   const creator = () => createResidentIssueCreation({ room, executable: () => gh, timeoutMs: mode === 'timeout' ? 3000 : 20000 });
   const stored = () => JSON.parse(fs.readFileSync(path.join(directory, 'resident-agents', `room-${first.thread}.json`)));
   t.after(async () => { state.failSave = false; await room.close(); files.releaseOwnership(); fs.rmSync(directory, {recursive: true, force: true}); });
-  return { state, source, input, stored, calls: () => JSON.parse(fs.readFileSync(stateFile)).calls,
-    create: (extra = {}, who = source) => creator().create(who, {...input, ...extra}),
+  return { state, source, input, stored, calls: () => fs.existsSync(stateFile + '.calls') ? fs.readFileSync(stateFile + '.calls', 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [],
+    create: (extra = {}, who = source, options) => creator().create(who, {...input, ...extra}, options),
     get room() { return room; }, get files() { return files; }, directory,
     restart: async () => { await room.close(); files.releaseOwnership(); make(); },
   };
@@ -136,7 +137,7 @@ test('参加はメンション先も含み、未参加・停止・無いスレ�
   f.state.failSave = false;
   await f.room.stop(f.input.thread);
   assert.equal((await f.create()).reason, 'thread-stopped');
-  assert.equal(f.calls().length, 0);
+  assert.equal(f.calls().filter(c => c.input).length, 0);
 });
 
 test('送信元の失効は送信前に拒否し、送信開始後は終了まで処理して URL を保存する', async t => {
@@ -214,7 +215,7 @@ test('専用待受と MCP を通じて起票し、不正な操作・未知の鍵
   const access = createResidentPaneAccess({
     resolveSource: () => f.state.current ? {termId: '1', name: '常駐', epoch: 1, isCurrent: () => f.state.current} : null,
     getStates: () => [], isOpen: () => true, isResident: () => true, send: async () => ({}), room: f.room,
-    issueCreation: {create: (source, input) => f.create(input, source)}, socketDirectory,
+    issueCreation: {create: (source, input, options) => f.create(input, source, options)}, socketDirectory,
   });
   t.after(async () => { await access.close(); fs.rmSync(socketDirectory, {recursive: true, force: true}); });
   await access.ready;
@@ -237,7 +238,7 @@ test('スレッドの一時的な読み取り失敗では起票しない', async
   await f.restart();
   f.files.read = async () => { throw Object.assign(new Error('unreadable'), {kind: 'temporary'}); };
   assert.equal((await f.create()).reason, 'thread-unavailable');
-  assert.equal(f.calls().length, 0);
+  assert.equal(f.calls().filter(c => c.input).length, 0);
 });
 
 
@@ -247,5 +248,204 @@ test('往復上限の引き下げで投稿が記録だけになるスレッド�
   assert.equal(f.stored().limitReached, false);
   f.state.maxRounds = 3;
   assert.equal((await f.create()).reason, 'limit-reached');
-  assert.equal(f.calls().length, 0);
+  assert.equal(f.calls().filter(c => c.input).length, 0);
+});
+
+// docs の入力表と対応する、受理・拒否と原因別の案内。
+for (const [name, extra, expected] of [
+  ['絵文字・結合文字', {title: '⚠️ 1️⃣ 👨‍💻 e\u0301', body: '⚠️\r\n1️⃣\t👨‍💻', labels: ['⚠️ bug']}, null],
+  ['日本語12000文字', {body: '日'.repeat(12000)}, null],
+  ['本文12001文字', {body: '日'.repeat(12001)}, /文字数/],
+  ['タイトル257文字', {title: 'a'.repeat(257)}, /文字数/],
+  ['ラベル101文字', {labels: ['a'.repeat(101)]}, /文字数/],
+  ...['\0', '\x1b', '\x85', '\u061c', '\u200b', '\u2028', '\u2029', '\u202e', '\u2066', '\ufeff'].map(c => ['禁止文字' + c.codePointAt(0), {body: 'a' + c}, /使えない文字/]),
+  ['タイトル改行', {title: 'a\nb'}, /使えない文字/],
+  ['ラベルタブ', {labels: ['a\tb']}, /使えない文字/],
+  ['空白のみ', {body: ' \n'}, /形/],
+  ['配列以外', {labels: 'bug'}, /形/],
+  ['未知の鍵', {state: 'closed'}, /形/],
+]) test(`A4 入力表: ${name}`, () => {
+  const { invalidInput } = require('../utils/residentIssueCreation');
+  const v = {repo: 'owner/repo', thread: '00000000-0000-4000-8000-000000000000', title: '題', body: '本文', ...extra};
+  if (expected) { assert.equal(validate(v), null); assert.match(invalidInput(v), expected); }
+  else { assert.ok(validate(v)); assert.equal(invalidInput(v), null); }
+});
+
+for (const code of ['403', '410', '422']) test(`A5 ${code} は作成専用の案内を新しい発言へ残す`, async t => {
+  const f = await fixture(t, code);
+  const result = await f.create();
+  assert.match(result.message, /^issue は作成していません。/);
+  assert.match(result.message, {403: /作成する権限/, 410: /機能が無効/, 422: /内容に不備/}[code]);
+  assert.doesNotMatch(result.message, /number|検索条件|読む権限/);
+  assert.equal(f.stored().messages.length, 3);
+  assert.equal(f.stored().createdIssueCount, 0);
+});
+
+for (const [mode, extra, name] of [['label', {labels: ['missing']}, 'missing'], ['assignee', {assignees: ['someone']}, 'someone']]) test(`A5/A6 ${mode} は名前と選び直しを案内し、発言を残さない`, async t => {
+  const f = await fixture(t, mode);
+  const result = await f.create(extra);
+  assert.match(result.message, /^issue は作成していません。/);
+  assert.ok(result.message.includes(name)); assert.match(result.message, /選び直/);
+  assert.equal(f.stored().messages.length, 1);
+});
+
+for (const mode of ['', '5xx']) test(`A1/UX-002 ${mode || '成功'} の結果は開始と異なる発言番号で、ツール名を表示しない`, async t => {
+  const f = await fixture(t, mode);
+  const before = f.stored();
+  const result = await f.create();
+  const after = f.stored();
+  assert.deepEqual(after.messages.map(m => m.seq), [1, 2, 3]);
+  assert.match(after.messages[1].text, /作成を開始/);
+  assert.doesNotMatch(after.messages.slice(1).map(m => m.text).join('\n'), /read_github/);
+  assert.equal(after.countedMessages, before.countedMessages);
+  assert.deepEqual(after.deliveries, before.deliveries);
+  assert.deepEqual(after.participants, before.participants);
+  if (mode) { assert.match(result.message, /read_github/); assert.match(after.messages[2].text, /常駐エージェントに「作成済みか確認して」/); }
+  else assert.ok(after.messages[2].text.includes(result.url));
+});
+
+const waitForPost = async f => {
+  for (let i = 0; i < 1000; i++) {
+    if (f.calls().some(c => c.input)) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail('偽 gh の POST が始まらなかった');
+};
+test('A3 通信中の投稿と停止が先に完了し、待機中の起票を送信しない。URL と投稿を保つ', async t => {
+  const f = await fixture(t, 'slow');
+  const first = f.create(); const second = f.create();
+  await waitForPost(f);
+  let finished = false; first.then(() => { finished = true; });
+  assert.equal((await f.room.post({author: {kind: 'human'}, threadId: f.input.thread, text: '待つ間の投稿'})).ok, true);
+  await f.room.stop(f.input.thread);
+  assert.equal(finished, false);
+  assert.equal((await first).ok, true);
+  assert.equal((await second).reason, 'thread-stopped');
+  const stored = f.stored();
+  assert.equal(stored.stopped, true); assert.equal(stored.createdIssueCount, 1);
+  assert.ok(stored.messages.some(m => m.text === '待つ間の投稿'));
+  assert.match(stored.messages.at(-1).text, /issues\/42/);
+  assert.equal(f.calls().filter(c => c.input).length, 1);
+});
+
+test('A2 受付の全体期限は中継より短く、切断・時間不足なら送信しない', async t => {
+  const { ISSUE_DEADLINE_MS } = require('../utils/residentIssueCreation');
+  assert.equal(ISSUE_DEADLINE_MS, 25000);
+  const relay = fs.readFileSync(require.resolve('../utils/residentPaneMcp'), 'utf8');
+  assert.match(relay, /30000/);
+  const f = await fixture(t);
+  for (const options of [{deadline: Date.now() - 1}, {deadline: Date.now() + 100}, {isConnected: () => false}]) {
+    const result = await f.create({}, f.source, options);
+    assert.equal(result.reason, 'issue-not-sent'); assert.match(result.message, /作成していません/);
+  }
+  assert.equal(f.calls().length, 0); assert.equal(f.stored().createdIssueCount, 0);
+});
+
+test('A2 順番待ちで期限切れした起票を送信しない', async t => {
+  const f = await fixture(t, 'slow');
+  const first = f.create();
+  await waitForPost(f);
+  const second = f.create({}, f.source, {deadline: Date.now() + 1100});
+  assert.equal((await first).ok, true);
+  assert.equal((await second).reason, 'issue-not-sent');
+  assert.equal(f.calls().filter(c => c.input).length, 1);
+});
+
+test('A2 事前確認中の切断と送信前保存中の切断では POST せず、枠を戻す', async t => {
+  const f = await fixture(t);
+  let connected = true;
+  const options = {isConnected: () => connected};
+  const save = f.files.save.bind(f.files);
+  f.files.save = async (value, opts) => {
+    const result = await save(value, opts);
+    if (value.createdIssueCount === 1) connected = false;
+    return result;
+  };
+  assert.equal((await f.create({}, f.source, options)).reason, 'issue-not-sent');
+  assert.equal(f.stored().createdIssueCount, 0);
+  assert.equal(f.calls().filter(c => c.input).length, 0);
+  connected = true;
+  const calls = f.calls().length;
+  assert.equal((await f.create({}, f.source, {isConnected: () => f.calls().length <= calls})).reason, 'issue-not-sent');
+  assert.equal(f.stored().createdIssueCount, 0);
+  assert.equal(f.calls().filter(c => c.input).length, 0);
+});
+
+test('A2/A4 専用待受の期限・切断検査と、日本語 Unicode エスケープ・大きさ・形の案内', async t => {
+  const http = require('node:http');
+  const { createResidentPaneAccess } = require('../utils/residentPaneAccess');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vi-'));
+  const file = path.join(directory, 'access');
+  const received = [];
+  const access = createResidentPaneAccess({resolveSource: () => ({termId: '1', name: '常駐', epoch: 1, isCurrent: () => true}), getStates: () => [], isOpen: () => true, isResident: () => true, send: async () => ({}), socketDirectory: directory,
+    issueCreation: {create: async (source, input, options) => { received.push({input, options, connected: options.isConnected()}); return {ok: true}; }},
+  });
+  t.after(async () => { await access.close(); fs.rmSync(directory, {recursive: true, force: true}); });
+  await access.ready;
+  access.issue({residentId: 'one', ownerToken: '11111111-1111-4111-8111-111111111111', file});
+  const credentials = JSON.parse(fs.readFileSync(file));
+  const raw = (body, operation = 'createissue') => new Promise((resolve, reject) => {
+    const req = http.request({socketPath: credentials.socket, method: 'POST', path: '/' + operation, headers: {Authorization: 'Bearer ' + credentials.credential, 'Content-Length': Buffer.byteLength(body)}}, res => {
+      let text = ''; res.on('data', c => { text += c; }); res.on('end', () => resolve({status: res.statusCode, ...JSON.parse(text)}));
+    }); req.on('error', reject); req.end(body);
+  });
+  const v = {repo: 'owner/repo', thread: '00000000-0000-4000-8000-000000000000', title: '⚠️', body: '日'.repeat(12000)};
+  for (const body of [JSON.stringify(v), JSON.stringify(v).replace(/[^\x00-\x7f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))]) assert.equal((await raw(body)).ok, true);
+  assert.equal(received.length, 2);
+  assert.equal(received[0].input.body.length, 12000);
+  assert.equal(received[0].connected, true);
+  assert.ok(received[0].options.deadline <= Date.now() + 25000);
+  assert.match((await raw(JSON.stringify({...v, body: '日'.repeat(12001)}))).message, /文字数/);
+  assert.match((await raw('{')).message, /形/);
+  const huge = JSON.stringify({...v, body: 'a'.repeat(129 * 1024)});
+  assert.match((await raw(huge)).message, /大きさ/);
+  assert.equal((await raw(JSON.stringify(v), 'send')).status, 413);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(received[0].options.isConnected(), false);
+});
+
+test('A3 確実な拒否では最新の本文の件数だけ戻し、待つ間の投稿・停止を保つ', async t => {
+  const f = await fixture(t);
+  let release; let started;
+  const sending = new Promise(resolve => { started = resolve; });
+  const result = f.room.createIssue({threadId: f.input.thread, author: {kind: 'resident', id: 'one', name: '常駐'}, isCurrent: () => true, canSend: () => true, notSent: () => ({ok: false}),
+    prepare: async () => ({ok: true, run: () => { started(); return new Promise(resolve => { release = resolve; }); }}),
+  });
+  await sending;
+  await f.room.post({author: {kind: 'human'}, threadId: f.input.thread, text: '失敗を待つ間の投稿'});
+  await f.room.stop(f.input.thread);
+  release({ok: false, message: 'issue は作成していません。作成する権限がありません。'});
+  await result;
+  const stored = f.stored();
+  assert.equal(stored.createdIssueCount, 0); assert.equal(stored.stopped, true);
+  assert.ok(stored.messages.some(m => m.text === '失敗を待つ間の投稿'));
+});
+
+test('tracked はアプリ終了時に送信済みの起票結果が保存されるまで待つ', async t => {
+  const f = await fixture(t, 'slow');
+  const result = f.create(); await waitForPost(f);
+  await f.room.close();
+  assert.equal((await result).ok, true);
+  assert.match(f.stored().messages.at(-1).text, /issues\/42/);
+});
+
+test('A1 発言の上限近くでは2件分の空きを確かめ、結果を追加できなければ URL と警告を返す', async t => {
+  const f = await fixture(t);
+  const file = path.join(f.directory, 'resident-agents', `room-${f.input.thread}.json`);
+  const base = f.stored();
+  const fill = count => ({...base, messages: Array.from({length: count}, (_, i) => ({...base.messages[0], seq: i + 1, text: '相談', mentions: []})), deliveries: []});
+  await f.room.close(); f.files.releaseOwnership();
+  fs.writeFileSync(file, JSON.stringify(fill(999)), {mode: 0o600}); await f.restart();
+  assert.equal((await f.create()).reason, 'thread-full'); assert.equal(f.calls().length, 0);
+  await f.room.close(); f.files.releaseOwnership();
+  fs.writeFileSync(file, JSON.stringify(fill(998)), {mode: 0o600}); await f.restart();
+  const pending = f.room.createIssue({threadId: f.input.thread, author: {kind: 'resident', id: 'one', name: '常駐'}, isCurrent: () => true, canSend: () => true, notSent: () => ({ok: false}),
+    prepare: async () => ({ok: true, run: async () => {
+      await f.room.post({author: {kind: 'human'}, threadId: f.input.thread, text: '最後の空きへの投稿'});
+      return {ok: true, url: 'https://github.com/owner/repo/issues/42'};
+    }}),
+  });
+  const result = await pending;
+  assert.equal(result.ok, true); assert.match(result.url, /issues\/42/); assert.ok(result.recordWarning);
+  assert.equal(f.stored().messages.length, 1000); assert.equal(f.stored().createdIssueCount, 1);
 });

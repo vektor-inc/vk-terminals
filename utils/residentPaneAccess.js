@@ -245,11 +245,13 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
       return fresh && fresh.termId === resolved.termId && fresh.epoch === resolved.epoch ? fresh : null;
     };
     const source = { residentId: granted.residentId, termId: resolved.termId, name: resolved.name, isCurrent: () => current() !== null && resolved.isCurrent() === true, inHandoff: () => { const fresh = current(); return !fresh || fresh.inHandoff() === true; } };
+    const issueOptions = name === 'createissue' ? { deadline: Date.now() + require('./residentIssueCreation').ISSUE_DEADLINE_MS, isConnected: () => !res.destroyed } : null;
+    const bodyLimit = issueOptions ? require('./residentIssueCreation').ISSUE_MAX_BODY_BYTES : MAX_BODY_BYTES;
     const chunks = []; let size = 0; let tooLarge = false;
     req.on('data', chunk => {
       size += chunk.length;
-      if (size <= MAX_BODY_BYTES) { chunks.push(chunk); return; }
-      if (!tooLarge) { tooLarge = true; finish(413, { ok: false, reason: 'message-too-large', message: REASONS['message-too-large'] }); res.once('finish', () => req.destroy()); }
+      if (size <= bodyLimit) { chunks.push(chunk); return; }
+      if (!tooLarge) { tooLarge = true; finish(413, { ok: false, reason: 'message-too-large', message: issueOptions ? '入力全体の大きさが上限（128 KiB）を超えています。本文やラベルを減らしてください。' : REASONS['message-too-large'] }); res.once('finish', () => req.destroy()); }
     });
     req.on('end', async () => {
       if (tooLarge) return;
@@ -261,7 +263,7 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
         const keys = value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).sort() : null;
         const allowed = new Set(operation.keys);
         const input = keys && keys.every(key => allowed.has(key)) && (operation.required || []).every(key => keys.includes(key)) ? operation.parse(value) : null;
-        if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: require('./residentHistory').invalidGuidance(name, value) || operation.invalid }); return; }
+        if (!input) { finish(400, { ok: false, reason: 'message-invalid', message: operation.invalidInput?.(value) || require('./residentHistory').invalidGuidance(name, value) || operation.invalid }); return; }
         if (Object.hasOwn(require('./residentHistory').HISTORY_OPERATIONS, name)) {
           const controller = new AbortController();
           const disconnect = () => { if (!res.writableEnded) controller.abort(); };
@@ -273,7 +275,7 @@ function createResidentPaneAccess({ resolveSource, getStates, isOpen, isResident
           finish(200, result); return;
         }
         if (name === 'createissue') {
-          const result = issueCreation ? await issueCreation.create(source, input) : { ok: false, reason: 'issue-creation-unavailable' };
+          const result = issueCreation ? await issueCreation.create(source, input, issueOptions) : { ok: false, reason: 'issue-creation-unavailable' };
           if (!res.destroyed) finish(200, result);
           return;
         }

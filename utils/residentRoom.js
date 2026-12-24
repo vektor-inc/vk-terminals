@@ -63,7 +63,7 @@ const REFUSALS = Object.freeze({
   'save-failed': '記録を保存できませんでした。もう一度試してください。',
   'source-expired': 'この常駐エージェントの起動が切り替わったか、停止・定義の編集・削除があったため、投稿の入口が失効しました。',
 });
-const PREFIXES = Object.freeze({ post: '投稿できませんでした。', read: '読み返せませんでした。', stop: 'スレッドを止められませんでした。', list: '一覧を読めませんでした。' });
+const PREFIXES = Object.freeze({ post: '投稿できませんでした。', issue: 'issue は作成していません。', read: '読み返せませんでした。', stop: 'スレッドを止められませんでした。', list: '一覧を読めませんでした。' });
 const RESIDENT_HINTS = Object.freeze({
   'thread-not-found': '（list_room_threads で一覧を読めます）',
   'thread-corrupt': '人に伝えてください。',
@@ -86,7 +86,7 @@ const MENTION_MESSAGES = Object.freeze({
 });
 const LIMIT_REACHED_NOW = 'この発言で往復の上限に達しました。この発言は届けます。以後の発言は記録だけで届きません。';
 
-/** 失敗の応答。operation は文の頭に付ける前置きの種類（post・read・stop・list）、audience が resident のときだけ、常駐向けの案内を足す。 */
+/** 失敗の応答。operation は文の頭に付ける前置きの種類（post・issue・read・stop・list）、audience が resident のときだけ、常駐向けの案内を足す。 */
 function refuse(reason, operation = 'post', audience = 'human') {
   const hint = audience === 'resident' ? RESIDENT_HINTS[reason] : undefined;
   return { ok: false, reason, message: `${PREFIXES[operation] || ''}${REFUSALS[reason]}${hint ? hint : ''}` };
@@ -412,22 +412,22 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
 
   async function performIssue({ threadId, author, isCurrent, canSend, notSent, prepare }) {
     const gate = await ready();
-    if (gate) return refuse(gate, 'post', 'resident');
-    const denied = (reason, message) => ({ ok: false, reason, message });
+    if (gate) return refuse(gate, 'issue', 'resident');
+    const denied = (reason, message) => ({ ok: false, reason, message: 'issue は作成していません。' + message });
     const check = base => {
-      if (!isCurrent()) return refuse('source-expired', 'post', 'resident');
+      if (!isCurrent()) return refuse('source-expired', 'issue', 'resident');
       if (!canSend()) return notSent();
       if (!base.participants.includes(author.id)) return denied('thread-not-participant', '参加しているスレッドを指定してください。');
       if (base.stopped) return denied('thread-stopped', 'このスレッドは人が止めました。新しいスレッドで相談してください。');
       if (base.limitReached || base.countedMessages >= limitMax()) return denied('limit-reached', 'このスレッドは往復の上限に達しています。新しいスレッドで相談してください。');
       if ((base.createdIssueCount ?? 0) >= 10) return denied('issue-limit-reached', 'このスレッドで作成できる issue の上限10件に達しました。新しいスレッドで続けてください。');
-      if (base.messages.length + 2 > MAX_MESSAGES) return refuse('thread-full', 'post', 'resident');
-      if (!listDefinitions()) return refuse('definitions-unreadable', 'post', 'resident');
+      if (base.messages.length + 2 > MAX_MESSAGES) return refuse('thread-full', 'issue', 'resident');
+      if (!listDefinitions()) return refuse('definitions-unreadable', 'issue', 'resident');
       return null;
     };
     const locked = (task, fallback) => exclusive(threadId, async () => {
       try { return await task(await bodyOf(threadId)); }
-      catch (error) { return fallback || refuse(reasonOf(error), 'post', 'resident'); }
+      catch (error) { return fallback || refuse(reasonOf(error), 'issue', 'resident'); }
     });
     const initial = await locked(base => check(base));
     if (initial) return initial;
@@ -448,19 +448,19 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       probe.messages.push(message(probe, '結'.repeat(2048)));
       const { MAX_WRITE_BYTES, RESERVE_BASE_BYTES, RESERVE_PER_OPEN_BYTES } = require('./residentRoomCore');
       const open = probe.deliveries.filter(item => ['unread', 'sending'].includes(item.state)).length;
-      if (Buffer.byteLength(JSON.stringify(probe)) + 1 + RESERVE_BASE_BYTES + open * RESERVE_PER_OPEN_BYTES > MAX_WRITE_BYTES) return refuse('thread-full', 'post', 'resident');
+      if (Buffer.byteLength(JSON.stringify(probe)) + 1 + RESERVE_BASE_BYTES + open * RESERVE_PER_OPEN_BYTES > MAX_WRITE_BYTES) return refuse('thread-full', 'issue', 'resident');
       try { await commit(next, { reserve: true, guard: () => isCurrent() && canSend() && !!listDefinitions() }); }
-      catch (error) { return !canSend() ? notSent() : refuse(!isCurrent() ? 'source-expired' : error.code === 'too-large' ? 'thread-full' : 'save-failed', 'post', 'resident'); }
+      catch (error) { return !canSend() ? notSent() : refuse(!isCurrent() ? 'source-expired' : error.code === 'too-large' ? 'thread-full' : 'save-failed', 'issue', 'resident'); }
       announce(threadId);
       return { ok: true };
     });
     if (!reserved.ok) return reserved;
     // 送信開始の瞬間まで停止・往復上限・失効を確認する。通信は排他から返して待つ。
     const started = await locked(base => {
-      const refusal = !isCurrent() ? refuse('source-expired', 'post', 'resident')
+      const refusal = !isCurrent() ? refuse('source-expired', 'issue', 'resident')
         : !canSend() ? notSent()
-          : base.stopped ? denied('thread-stopped', 'issue は作成していません。このスレッドは停止されました。')
-            : base.limitReached || base.countedMessages >= limitMax() ? denied('limit-reached', 'issue は作成していません。往復の上限に達しました。') : null;
+          : base.stopped ? denied('thread-stopped', 'このスレッドは停止されました。新しいスレッドで相談してください。')
+            : base.limitReached || base.countedMessages >= limitMax() ? denied('limit-reached', '往復の上限に達しました。新しいスレッドで相談してください。') : null;
       return { pending: refusal ? Promise.resolve(refusal) : prepared.run() };
     });
     let result;

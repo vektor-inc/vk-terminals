@@ -45,7 +45,7 @@ else { const send = () => console.log(JSON.stringify({ number: 42, html_url: 'ht
     files = createRoomFiles(directory, { worker: false });
     const save = files.save.bind(files);
     files.save = (...args) => state.failSave ? Promise.reject(new Error('disk full')) : save(...args);
-    room = createResidentRoom({ files, listDefinitions: () => ({ agents: [{id: 'one', name: '常駐'}, {id: 'two', name: '別の常駐'}] }), isStopped: () => false, canDeliver: async () => ({ok: true}), deliver: async () => ({status: 'delivered'}), maxRounds: () => state.maxRounds, autoPump: false, warn: () => {} });
+    room = createResidentRoom({ files, listDefinitions: () => ({ agents: [{id: 'one', name: '常駐'}, {id: 'two', name: '別の常駐'}] }), isStopped: () => false, canDeliver: async () => ({ok: true}), deliver: async () => ({status: 'delivered'}), maxRounds: () => state.maxRounds, autoPump: false, notify: change => state.notify?.(change), warn: () => {} });
   };
   make();
   const first = await room.post({ author: {kind: 'human'}, text: '@常駐 起票の相談' });
@@ -448,4 +448,84 @@ test('A1 発言の上限近くでは2件分の空きを確かめ、結果を追�
   const result = await pending;
   assert.equal(result.ok, true); assert.match(result.url, /issues\/42/); assert.ok(result.recordWarning);
   assert.equal(f.stored().messages.length, 1000); assert.equal(f.stored().createdIssueCount, 1);
+});
+
+
+// #797 C1: 開始の記録が残った後でも、未送信を結果から判別できるようにする。
+test('C1 開始保存後の送信元失効は未作成を記録し、枠を戻す', async t => {
+  const f = await fixture(t);
+  f.state.notify = () => { f.state.current = false; };
+  const result = await f.create();
+  assert.equal(result.reason, 'source-expired');
+  assert.match(result.message, /^issue は作成していません。/);
+  assert.match(result.message, /失効.*人に伝えてください/);
+  const stored = f.stored();
+  assert.equal(stored.messages.length, 3);
+  assert.match(stored.messages[1].text, /作成を開始/);
+  assert.equal(stored.messages.at(-1).text, result.message);
+  assert.equal(stored.createdIssueCount, 0);
+  assert.equal(f.calls().filter(c => c.input).length, 0);
+});
+
+test('C1 開始保存後の本文読み取り失敗は未作成を記録し、枠を戻す', async t => {
+  const f = await fixture(t);
+  const others = [];
+  for (let i = 0; i < 8; i++) others.push((await f.room.post({author: {kind: 'human'}, text: `別の相談 ${i}`})).thread);
+  await f.restart();
+  const read = f.files.read.bind(f.files);
+  const waiting = [];
+  let failed = false;
+  f.files.read = id => {
+    if (others.includes(id)) {
+      const snapshot = JSON.parse(fs.readFileSync(path.join(f.directory, 'resident-agents', `room-${id}.json`)));
+      return new Promise(resolve => waiting.push(() => resolve(snapshot)));
+    }
+    if (id === f.input.thread && f.stored().createdIssueCount === 1 && !failed) {
+      failed = true;
+      return Promise.reject(Object.assign(new Error('temporary read failure'), {kind: 'temporary'}));
+    }
+    return read(id);
+  };
+  // 別スレッドの読み取りを準備し、開始の通知直後にキャッシュから対象を外す。
+  const evicting = Promise.all(others.map(id => f.room.readFull(id)));
+  while (waiting.length < others.length) await new Promise(resolve => setImmediate(resolve));
+  f.state.notify = () => {
+    f.state.notify = null;
+    waiting.forEach(release => release());
+  };
+  const result = await f.create();
+  await evicting;
+  assert.equal(failed, true);
+  assert.equal(result.reason, 'thread-unavailable');
+  assert.match(result.message, /^issue は作成していません。/);
+  assert.match(result.message, /いま読めません.*もう一度試してください/);
+  const stored = f.stored();
+  assert.equal(stored.messages.length, 3);
+  assert.match(stored.messages[1].text, /作成を開始/);
+  assert.equal(stored.messages.at(-1).text, result.message);
+  assert.equal(stored.createdIssueCount, 0);
+  assert.equal(f.calls().filter(c => c.input).length, 0);
+});
+
+
+test('C1 開始前の拒否も未作成から始まり、発言と件数を残さない', async t => {
+  const f = await fixture(t);
+  const requests = [
+    [{title: ''}, f.source, 'message-invalid'],
+    [{}, {...f.source, isCurrent: () => false}, 'source-expired'],
+    [{}, {...f.source, residentId: 'other'}, 'thread-not-participant'],
+    [{thread: '00000000-0000-4000-8000-000000000000'}, f.source, 'thread-not-found'],
+    // 事前確認の gh 呼び出し後に失効する場合も、開始は保存しない。
+    [{}, {...f.source, isCurrent: () => !f.calls().length}, 'source-expired'],
+  ];
+  for (const [extra, source, reason] of requests) {
+    const result = await f.create(extra, source);
+    assert.equal(result.reason, reason);
+    assert.match(result.message, /^issue は作成していません。/);
+    assert.equal(f.stored().messages.length, 1);
+    assert.equal(f.stored().createdIssueCount, 0);
+  }
+  await f.room.stop(f.input.thread);
+  assert.match((await f.create()).message, /^issue は作成していません。/);
+  assert.equal(f.calls().filter(c => c.input).length, 0);
 });

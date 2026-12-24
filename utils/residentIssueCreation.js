@@ -76,9 +76,9 @@ function createResidentIssueCreation({ room, executable, timeoutMs = 20000 } = {
   async function create(source, input, { deadline = Date.now() + ISSUE_DEADLINE_MS, isConnected = () => true } = {}) {
     const remaining = () => deadline - Date.now();
     const canSend = () => isConnected() && remaining() >= Math.min(timeoutMs, 1000);
-    const notSent = () => ({ ok: false, reason: 'issue-not-sent', message: 'issue は作成していません。呼び出し元との接続が切れたか、受付の期限を超えました。' });
+    const notSent = () => ({ ok: false, reason: 'issue-not-sent', message: 'issue は作成していません。呼び出し元との接続が切れたか、受付の期限を超えました。接続を確認して、もう一度依頼してください。' });
     const v = validate(input);
-    if (!v) return { ok: false, reason: 'message-invalid', message: invalidInput(input) };
+    if (!v) return { ok: false, reason: 'message-invalid', message: 'issue は作成していません。' + invalidInput(input) };
     return room.createIssue({ threadId: v.thread, author: { kind: 'resident', id: source.residentId, name: source.name }, isCurrent: source.isCurrent, canSend, notSent, prepare: async () => {
       let sent = false;
       try {
@@ -104,7 +104,7 @@ function createResidentIssueCreation({ room, executable, timeoutMs = 20000 } = {
           catch (e) { if (e.reason === 'not-found-or-forbidden') unassignable.push(login); else throw e; }
         });
         if (unassignable.length) return { ok: false, reason: 'assignees-not-assignable', message: `issue は作成していません。担当者「${unassignable.join('」「')}」は割り当てられません。担当者を選び直すよう常駐エージェントに依頼してください。`, assignees: unassignable };
-        if (!source.isCurrent()) return { ok: false, reason: 'source-expired', message: 'この常駐エージェントの入口が失効しました。' };
+        if (!source.isCurrent()) return { ok: false, reason: 'source-expired', message: 'issue は作成していません。この常駐エージェントの入口が失効しました。人に伝えてください。' };
         return { ok: true, run: async () => {
           if (!canSend()) return notSent();
           try {

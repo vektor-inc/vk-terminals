@@ -786,3 +786,61 @@ for (const engine of ['claude', 'codex']) {
     }
   }
 }
+
+// #789 R1: 構造判定の受理表を renderer の状態更新まで通す。
+const structuralRangeDialogs = [
+  { name: '選択肢', screen: '❯ 1. Yes\n  2. No\nEsc to cancel' },
+  { name: '許可確認', screen: 'Allow this edit' },
+  { name: 'Codex 質問', screen: require('./fixtures/pane-send/codex-question-live.json').screen },
+];
+for (const engine of ['claude', 'codex']) {
+  const ai = engine === 'claude' ? '⏺' : '•';
+  const prompt = engine === 'claude' ? '❯' : '›';
+  const work = engine === 'claude' ? '✻ Thinking… (5s · esc to interrupt)' : '◦ Working (5s • esc to interrupt)';
+  for (const dialog of structuralRangeDialogs) {
+    for (const working of [false, true]) {
+      for (const count of [0, 12, 16, 30]) {
+        for (const blank of ['', ' \t ']) {
+          for (const quiescent of [false, true]) {
+            test(`構造範囲 R1 現在: ${engine} ${dialog.name} 作業=${working} 空行=${count}/${JSON.stringify(blank)} 静止=${quiescent}`, () => {
+              const content = `${prompt} 調査をお願いします。\n${ai} 調べます。\n${working ? work + '\n' : ''}${dialog.screen}`;
+              const screen = content + ('\n' + blank).repeat(count);
+              const { pane, context, setNow } = pipeline(screen);
+              pane.engine = engine;
+              pane.recentLines = screen;
+              pane.lastOutputTime = quiescent ? 0 : 9999;
+              context.checkWaiting('pane');
+              assert.equal(pane.waiting, true);
+              // 同じ画面を再評価しても、確認待ちを保持する。
+              setNow(20000);
+              context.checkWaiting('pane');
+              assert.equal(pane.waiting, true);
+            });
+          }
+        }
+      }
+    }
+    for (const bodyCount of [16, 30]) {
+      for (const count of [0, 30]) {
+        for (const blank of ['', ' \t ']) {
+          for (const quiescent of [false, true]) {
+            test(`構造範囲 R1 履歴: ${engine} ${dialog.name} 本文=${bodyCount} 空行=${count}/${JSON.stringify(blank)} 静止=${quiescent}`, () => {
+              const recent = `${ai} 調査を進めます。\n` + '調査結果を整理中です。\n'.repeat(bodyCount) + work;
+              const screen = dialog.screen + '\n' + recent + ('\n' + blank).repeat(count);
+              const { pane, context, setNow } = pipeline(screen);
+              pane.engine = engine;
+              for (let step = 0; step < 4; step++) {
+                const now = 10000 + step * 10000;
+                setNow(now);
+                pane.lastOutputTime = (step % 2 === 0 ? quiescent : !quiescent) ? 0 : now - 1;
+                pane.recentLines = recent;
+                context.checkWaiting('pane');
+                assert.equal(pane.waiting, false);
+              }
+            });
+          }
+        }
+      }
+    }
+  }
+}

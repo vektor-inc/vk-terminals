@@ -608,7 +608,8 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
 
   // 質問 UI にも中断案内があるため、構造的な待ちを先に通す。
   if (hasCodexQuestionUi(liveScreen)) return liveScreen;
-  let live = liveScreen.trimEnd();
+  const trimmedLiveScreen = liveScreen.trimEnd();
+  let live = trimmedLiveScreen;
   // 画面内でも、新しい返答より前のスピナーは過去の作業表示。
   const assistant = engine === 'claude' ? /^[●⏺][ \t]+/gm
     : /^•[ \t]+(?![ \t])(?!(?:Messages\s+to\s+be\s+submitted\s+(?:after\s+next\s+tool\s+call|at\s+end\s+of\s+turn)|Queued\s+follow-up\s+inputs)(?=\s|$))/gm;
@@ -632,12 +633,12 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
   const spinner = /^(?:[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)|[·*][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)[ \t]*(?:\((?:\d+[hms]\b|esc\b|running\b)|$))/m;
   const codexWorking = /^[◦•][ \t]+[^\n(]*\([^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
   if (interrupt.test(tail) || spinner.test(live) || (engine === 'codex' && codexWorking.test(live))) {
-    return findStructuralWaitingMatch(buffers.quiescent ? liveScreen : selected) || '';
+    return findStructuralWaitingMatch(buffers.quiescent ? trimmedLiveScreen : selected.trimEnd()) || '';
   }
 
   // 発言者による補正は、生存を確認できた世代だけに適用する。
   if (agentLifecycleState !== 'running') return selected;
-  if (findStructuralWaitingMatch(selected) !== null) return selected;
+  if (findStructuralWaitingMatch(selected.trimEnd()) !== null) return selected;
 
   // 下端の入力欄とフッターを除いてから、会話の範囲を読む。
   const full = buffers.fullBuffer || '';

@@ -45,6 +45,52 @@ for (const engine of ['claude', 'codex']) {
       await run('調査の返事です');
       await expect(room.locator('article')).toHaveCount(2, { timeout: 30000 });
       await expect(room.locator('article .resident-room-message-text')).toHaveText(['@相談役A 人からの相談です', '調査の返事です']);
+      // @step #785 A15: ブラウザを全面表示し、通知の受け口から発言を開く（相談ルームの非表示時・表示済みの両方）。
+      // @check inert が外れて対象発言が見え、相談ルームにフォーカスが残る。タブとページは再表示できる。
+      await running.app.evaluate(({ session }, partition) => {
+        session.fromPartition(partition).protocol.handle('https', () => new Response('<title>A15 保持するページ</title><p>保持する本文</p>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
+      }, require('../../utils/internalBrowserPolicy').PARTITION);
+      await win.evaluate(() => VKIpc.invoke('internal-browser:open-tab', 'https://a15.test/retained'));
+      await expect(win.locator('.internal-browser-tab').filter({ hasText: 'A15 保持するページ' })).toHaveCount(1);
+      await expect.poll(() => win.evaluate(async () => (await VKIpc.invoke('internal-browser:get-tabs')).tabs.every(tab => !tab.loading))).toBe(true);
+      const browserTabs = await win.evaluate(() => VKIpc.invoke('internal-browser:get-tabs'));
+      const retainedPages = await running.app.evaluate(({ webContents }) => webContents.getAllWebContents().filter(wc => wc.getURL() === 'https://a15.test/retained').map(wc => wc.id));
+      expect(retainedPages).toHaveLength(1);
+      // 実際の IPC で本体へ届く表示中の報告を観測する（アプリはこのテスト専用）。
+      await running.app.evaluate(({ ipcMain }) => {
+        globalThis.a15RoomVisible = null;
+        ipcMain.on('resident-room:visible', (_event, value) => { globalThis.a15RoomVisible = value; });
+      });
+      await win.evaluate(() => setInternalBrowserOpen(false));
+      for (const alreadyOpen of [false, true]) {
+        if (!alreadyOpen) await room.getByRole('button', { name: '相談ルームをしまう' }).click();
+        // ウィンドウの最小幅を変えず、表示の拡大で正規の全面表示に入る。
+        await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(3));
+        await win.evaluate(() => setInternalBrowserOpen(true));
+        await expect(win.locator('#root')).toHaveClass(/internal-browser-overlay/);
+        await expect.poll(() => win.evaluate(() => !!document.querySelector('.resident-room')?.inert)).toBe(alreadyOpen);
+        await expect.poll(() => running.app.evaluate(() => globalThis.a15RoomVisible)).toBeNull();
+        const request = await win.evaluate(async () => ({ threadId: (await VKIpc.invoke('resident-room:list')).threads[0].id, seq: 2 }));
+        await running.app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.send('resident-room:open-message', value), request);
+        await expect(win.locator('#root')).not.toHaveClass(/internal-browser-overlay/);
+        await expect.poll(() => room.evaluate(node => node.inert)).toBe(false);
+        await expect(room.locator('article[data-seq="2"]')).toBeInViewport();
+        await expect(input).toBeFocused();
+        await expect.poll(() => running.app.evaluate(() => globalThis.a15RoomVisible)).toBe(request.threadId);
+        // 閉じる処理が予約したフレームも通った後で、フォーカスの奪い返しがないことを確認する。
+        await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await expect(input).toBeFocused();
+        await expect(row).not.toContainText('新着');
+        expect(await win.evaluate(() => VKIpc.invoke('internal-browser:get-tabs'))).toEqual(browserTabs);
+        expect(await running.app.evaluate(({ webContents }) => webContents.getAllWebContents().filter(wc => wc.getURL() === 'https://a15.test/retained').map(wc => wc.id))).toEqual(retainedPages);
+        await win.locator('#internal-browser-toggle').click();
+        await expect(win.locator('#root')).toHaveClass(/internal-browser-overlay/);
+        await expect(win.locator('.internal-browser-tab').filter({ hasText: 'A15 保持するページ' })).toHaveCount(1);
+        await win.evaluate(() => setInternalBrowserOpen(false));
+        await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(1));
+      }
+      // 全面表示が閉じたサイドバーを戻し、後続の行クリックへ引き継ぐ。
+      await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
       await room.getByRole('button', { name: '相談ルームをしまう' }).click();
       expect(await win.evaluate(() => ({ order: tree.order.slice(), stash: tree.stashOrder.slice() }))).toEqual(before);
       await run('画面を閉じた間の新しい発言');

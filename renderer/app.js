@@ -6014,6 +6014,11 @@ function releaseNormalPaneFocusMode() {
 function showResidentRoom() {
   flushPendingLayoutUpdate();
   if (!tree || !residentRoomView) return;
+  if (document.getElementById('root')?.classList.contains('internal-browser-overlay')) {
+    // 相談ルームを覆う表示を閉じ、遅延したフォーカス復帰で移動先を奪わない。
+    internalBrowserOverlayFocusOrigin = null;
+    setInternalBrowserOpen(false);
+  }
   if (paneFocusMode?.room) { residentRoomView.focus(); return; }
   residentHandoff.noteDisplayChoice();
   if (internalBrowserWide) exitInternalBrowserWide();

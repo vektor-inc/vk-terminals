@@ -116,7 +116,9 @@
 .resident-room-message.has-reply { padding: 24px; }
 .resident-room-reply { margin-top: 16px; }
 .resident-room-message.needs-reply .resident-room-reply > p, .resident-room-reply-count { color: #d29922; }
-.resident-room-reply .resident-room-actions { margin-top: 12px; gap: 8px; }
+/* 自然幅で収まる組は広げず、折り返した行だけ同じ幅に伸ばす。 */
+.resident-room-reply .resident-room-actions { width: max-content; max-width: 100%; margin-top: 12px; gap: 8px; }
+.resident-room-reply .resident-room-actions > button { flex: 1 1 auto; min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .resident-room-reply-count { font-size: 12px; white-space: nowrap; }
 .resident-room-reply-count[hidden] { display: none; }
 .resident-room-row-title { min-width: 0; }

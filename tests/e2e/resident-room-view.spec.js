@@ -589,6 +589,54 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
     roomView.setVisible(true);
   });
   const message = page.locator('article[data-seq="8"]'); await expect(message).toBeInViewport();
+  // @step #785 UX-785-12: 名前と箱の幅を変え、辞退・復帰のボタン組も折り返す。
+  // @check 狭い箱では両端が揃って枠内に収まり、広い箱では元の幅で横に並ぶ。単独ボタンは広がらない。
+  await page.locator('.resident-room').evaluate(node => node.classList.add('show-detail'));
+  const controls = message.locator('.resident-room-actions');
+  const write = controls.locator('button').first();
+  const originalLabel = await write.textContent();
+  const geometry = () => controls.evaluate(node => ({
+    frame: node.closest('article').getBoundingClientRect().toJSON(),
+    buttons: [...node.querySelectorAll('button')].map(button => button.getBoundingClientRect().toJSON()),
+  }));
+  const natural = (await geometry()).buttons;
+  await message.evaluate((node, width) => { node.style.width = `${width}px`; }, Math.max(...natural.map(button => button.width)));
+  for (const label of [originalLabel, `${'長い名前の相談役'.repeat(12)}に返事を書く`, `${'LongResidentName'.repeat(12)}に返事を書く`]) {
+    for (const width of [600, 540]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const state of ['返事をしない', '要返事に戻す']) {
+        await write.evaluate((node, text) => { node.textContent = text; }, label);
+        await expect(write).toBeVisible();
+        const { frame, buttons: [first, second] } = await geometry();
+        expect(second.top).toBeGreaterThanOrEqual(first.bottom);
+        expect(first.left).toBeCloseTo(second.left, 1);
+        expect(first.right).toBeCloseTo(second.right, 1);
+        expect(first.left).toBeGreaterThan(frame.left);
+        expect(first.right).toBeLessThan(frame.right);
+        expect(await write.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+        await message.getByRole('button', { name: state, exact: true }).click();
+        await expect(message.getByRole('button', { name: state === '返事をしない' ? '要返事に戻す' : '返事をしない', exact: true })).toBeFocused();
+      }
+    }
+  }
+  await write.evaluate((node, text) => { node.textContent = text; }, originalLabel);
+  await message.evaluate(node => { node.style.width = ''; });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const wide = (await geometry()).buttons;
+  for (const [index, button] of wide.entries()) expect(button.width).toBeCloseTo(natural[index].width, 1);
+  expect(wide[0].top).toBeCloseTo(wide[1].top, 1);
+  expect(wide[1].left).toBeGreaterThan(wide[0].right);
+  // 箱だけを狭めても同じ判定になり、単独の操作は自然幅を保つ。
+  await message.evaluate(node => { node.style.width = `${node.querySelector('button').getBoundingClientRect().width}px`; });
+  const narrow = (await geometry()).buttons;
+  expect(narrow[0].left).toBeCloseTo(narrow[1].left, 1);
+  expect(narrow[0].right).toBeCloseTo(narrow[1].right, 1);
+  await message.evaluate(node => { node.style.width = ''; });
+  const toggle = controls.locator('button').last();
+  await toggle.evaluate(node => { node.hidden = true; });
+  expect((await geometry()).buttons[0].width).toBeCloseTo(wide[0].width, 1);
+  await toggle.evaluate(node => { node.hidden = false; });
+  await page.setViewportSize({ width: 1100, height: 800 });
   // #785 R2: 状態文は待っている時だけ注意色を使う。
   const waitingColor = await message.locator('.resident-room-reply > p').evaluate(node => getComputedStyle(node).color);
   await expect(page.locator('article[data-seq="9"] .resident-room-reply > p')).toHaveText('返事済み');

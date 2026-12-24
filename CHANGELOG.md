@@ -15,6 +15,8 @@
 
 - [ 不具合修正 ] 手の空いた常駐エージェントへの相談ルーム・見守りの知らせが、報告文や Claude Code の管理用プロセスによって届かなくなる問題を修正（[#788](https://github.com/vektor-inc/vk-terminals/issues/788)）
 
+- [ 開発環境 ] Linux の protected-sync テストで能力 API の確認が失敗する問題を修正（[#775](https://github.com/vektor-inc/vk-terminals/issues/775)）
+
 ## 1.119.2
 
 - [ 仕様変更 ] 常駐エージェントのカードから役割を省き、停止・再開ボタンを小型化。定義一覧の枠線と選択時の文字位置を調整（[#776](https://github.com/vektor-inc/vk-terminals/issues/776)）

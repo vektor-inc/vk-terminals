@@ -119,8 +119,8 @@
 /* 自然幅で収まる組は広げず、折り返した行だけ同じ幅に伸ばす。 */
 .resident-room-reply .resident-room-actions { width: max-content; max-width: 100%; margin-top: 12px; gap: 8px; }
 .resident-room-reply .resident-room-actions > button { flex: 1 1 auto; min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-.resident-room-reply-count { font-size: 12px; white-space: nowrap; }
-.resident-room-reply-count[hidden] { display: none; }
+.resident-room-reply-count, .resident-room-delivery-count { font-size: 12px; white-space: nowrap; }
+.resident-room-reply-count[hidden], .resident-room-delivery-count[hidden] { display: none; }
 .resident-room-row-title { min-width: 0; }
 .resident-room-row-name { flex-basis: 100%; }
 .resident-room-compose .resident-room-hint { line-height: 1.6; }
@@ -153,6 +153,7 @@
 
 /* 配達待ちの注記と宛先別の操作
    ========================================================================== */
-.resident-room-delivery-wait { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 8px; overflow-wrap: anywhere; line-break: strict; }
+/* 宛先内の操作より、本文・別の宛先・共通案内との境界を広くする。 */
+.resident-room-delivery-wait { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 16px; overflow-wrap: anywhere; line-break: strict; }
 .resident-room-delivery-wait button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-.resident-room .resident-room-delivery-auto { margin-top: 8px; }
+.resident-room .resident-room-delivery-auto { margin-top: 16px; }

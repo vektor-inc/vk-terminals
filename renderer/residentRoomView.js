@@ -96,7 +96,7 @@
     rowTitle.append(rowName, replyBadge, badge);
     const subtitle = el('span', 'resident-room-row-sub'); rowButton.replaceChildren(rowTitle, subtitle); row.append(rowButton);
     const summaryBadge = el('span', 'resident-room-unread');
-    const delayBadge = el('span', 'resident-room-warning'), delaySummary = el('span', 'resident-room-warning');
+    const delayBadge = el('span', 'resident-room-warning resident-room-delivery-count'), delaySummary = el('span', 'resident-room-warning resident-room-delivery-count');
     rowTitle.append(delayBadge);
 
     async function invoke(channel, value) {
@@ -170,7 +170,7 @@
         if (!node) {
           node = button('', () => select(thread.id), 'resident-room-thread');
           node.dataset.threadId = thread.id;
-          node.append(el('strong'), el('span', 'resident-room-hint'), el('span', 'resident-room-unread'), el('span'), el('span', 'resident-room-reply-count'), el('span', 'resident-room-warning'), el('span', 'resident-room-warning'));
+          node.append(el('strong'), el('span', 'resident-room-hint'), el('span', 'resident-room-unread'), el('span'), el('span', 'resident-room-reply-count'), el('span', 'resident-room-warning'), el('span', 'resident-room-warning resident-room-delivery-count'));
           node.addEventListener('keydown', event => {
             if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault(); const children = Array.from(list.children), position = children.indexOf(node);

@@ -795,3 +795,60 @@ test('claude: #796 配達待ちをサイドバーで見つけ、常駐ペイン�
     await expect(input).toHaveValue('相談の下書き');
   } finally { if (running) await closeApp(running); }
 });
+
+// @title #796 件数の文字サイズと宛先別の余白をそろえる
+// @step 通常幅と600pxで複数宛先・操作失敗・単独宛先・頼み直し後を表示する。
+// @check 件数は12pxで改行せず、宛先内より本文境界・宛先間・共通案内前が広い。
+test('#796 配達待ちの件数と宛先のまとまりを実寸で確認する', async ({ page }) => {
+  await page.setContent('<div id="sidebar"></div><span id="summary"></span><main style="display:flex;height:1600px"></main>');
+  await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
+  for (const file of ['../utils/residentRoomDelay.js', 'residentRoomModel.js', 'residentRoomView.js']) {
+    await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
+  }
+  await page.evaluate(() => {
+    const at = Date.now() - 420000;
+    const messages = [1, 2, 3].map(seq => ({ seq, at, author: { kind: 'human' }, text: '相談の本文', mentions: [] }));
+    const delivery = (seq, to, waitReason) => ({ seq, to, residentName: to, kind: 'message', state: 'unread', at, waitChecked: true, waitReason });
+    const deliveries = [delivery(1, 'ハル', 'waiting'), delivery(1, 'ナツ', 'waiting'), delivery(1, 'アキ', 'busy'), delivery(2, 'ハル', 'waiting'),
+      { ...delivery(3, 'ハル', 'waiting'), noReply: { state: 'queued', attempt: 2, requestedAt: at } }];
+    window.layoutListing = { id: 'layout', title: '相談', messageCount: 3, updatedAt: at, deliveryWaitCount: 3, replyCount: 1 };
+    const ipc = { on() {}, async invoke(name) {
+      if (name === 'resident-room:list') return { ok: true, threads: [layoutListing] };
+      if (name === 'resident-room:delivery-wait-pane') return { ok: false, message: '常駐ペインはまだ開けません' };
+      return { ok: true, thread: { ...layoutListing, messages, deliveries } };
+    } };
+    window.layoutView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    document.querySelector('main').append(layoutView.element);
+    layoutView.syncSidebar({ body: document.querySelector('#sidebar'), summary: document.querySelector('#summary'), definitions: [{ id: 'ハル', name: 'ハル' }], availability: { supported: true }, states: new Map() });
+    layoutView.setVisible(true);
+  });
+  await expect(page.locator('article')).toHaveCount(3);
+  await page.locator('article').first().locator('.resident-room-delivery-wait button').first().click();
+  await expect(page.locator('.resident-room-delivery-wait [role="alert"]')).toHaveText('常駐ペインはまだ開けません');
+  for (const width of [1280, 600]) {
+    await page.setViewportSize({ width, height: 1800 });
+    if (!(await page.locator('article').first().isVisible())) await page.locator('.resident-room-thread').click();
+    await expect(page.locator('.resident-room-delivery-count')).toHaveCount(3);
+    for (const count of await page.locator('.resident-room-delivery-count').all()) {
+      await expect(count).toHaveCSS('font-size', '12px');
+      await expect(count).toHaveCSS('white-space', 'nowrap');
+    }
+    // CSSの文字列ではなく、実際の行とボタンの境界を比べる。
+    const gaps = await page.locator('article').evaluateAll(articles => articles.map(article => {
+      const rect = node => node.getBoundingClientRect();
+      const waits = [...article.querySelectorAll('.resident-room-delivery-wait')];
+      const within = waits.filter(w => w.querySelector('button')).map(w => rect(w.querySelector('button')).top - rect(w.firstChild).bottom);
+      const between = waits.slice(1).map((w, i) => rect(w).top - rect(waits[i]).bottom);
+      const first = waits[0], auto = article.querySelector('.resident-room-delivery-auto');
+      const before = rect(first).top - rect(first.previousElementSibling).bottom;
+      return { within, outside: [before, ...between, ...(auto.hidden ? [] : [rect(auto).top - rect(waits.at(-1)).bottom])] };
+    }));
+    for (const gap of gaps) {
+      expect(Math.max(...gap.within)).toBe(8);
+      for (const outside of gap.outside) expect(outside).toBeGreaterThan(Math.max(...gap.within));
+    }
+  }
+  // 全ての件数表示で、0件の非表示も維持する。
+  await page.evaluate(async () => { layoutListing.deliveryWaitCount = 0; await layoutView.refresh(); });
+  for (const count of await page.locator('.resident-room-delivery-count').all()) await expect(count).toBeHidden();
+});

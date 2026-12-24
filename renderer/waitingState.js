@@ -602,23 +602,22 @@ function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer, liveScreen =
 }
 
 // 表示判定だけを現在の AI 画面で補正する。公開の文章パターンは変更しない（#789）。
-function selectPaneWaitingBuffer({ engine, agentGeneration, liveScreen, ...buffers }) {
+function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState, liveScreen, ...buffers }) {
   const selected = selectWaitingBuffer({ ...buffers, liveScreen });
-  if (agentGeneration === 0 || agentGeneration === null || !['claude', 'codex'].includes(engine) || !liveScreen) return selected;
+  if (agentLifecycleState !== 'running' || agentGeneration === 0 || agentGeneration === null || !['claude', 'codex'].includes(engine) || !liveScreen) return selected;
 
   // 質問 UI にも中断案内があるため、構造的な待ちを先に通す。
   if (hasCodexQuestionUi(liveScreen)) return liveScreen;
   let tail = liveScreen.trimEnd().split('\n').slice(-12).join('\n');
   // 画面内でも、新しい返答より前のスピナーは過去の作業表示。
   const assistant = engine === 'claude' ? /^[●⏺][ \t]+/gm
-    : /^•[ \t]+(?!(?:Messages to be submitted after next tool call|Queued follow-up inputs)(?:\n|$))/gm;
+    : /^•[ \t]+(?![ \t])(?!(?:Messages\s+to\s+be\s+submitted\s+(?:after\s+next\s+tool\s+call|at\s+end\s+of\s+turn)|Queued\s+follow-up\s+inputs)(?=\s|$))/gm;
   const lastResponse = [...tail.matchAll(assistant)].at(-1);
   if (lastResponse) tail = tail.slice(lastResponse.index);
   const interrupt = /^[ \t]*(?:(?:⏵⏵|⏸|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*(?:interrupt|[a-z]*…)/im;
-  const spinner = /^[ \t]*[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*(?:…|\.\.\.)/m;
-  const codexWorking = /^[ \t]*[◦•][ \t]+[^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
-  const narrowSpinner = /^[·*][ \t]+(?:Thinking|Working|Reasoning|Processing)(?:…|\.\.\.)[ \t]*$/m;
-  if (interrupt.test(tail) || spinner.test(tail) || narrowSpinner.test(tail) || codexWorking.test(tail)) {
+  const spinner = /^[✢✳✶✻✽✺·*][ \t]+[A-Z][A-Za-z-]*(?:…|\.\.\.)[ \t]*(?:\(|$)/m;
+  const codexWorking = /^[ \t]*[◦•][ \t]+[^\n(]*\([^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
+  if (interrupt.test(tail) || spinner.test(tail) || codexWorking.test(tail)) {
     return findStructuralWaitingMatch(buffers.quiescent ? liveScreen : selected) || '';
   }
 

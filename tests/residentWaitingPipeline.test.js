@@ -13,7 +13,7 @@ function pipeline(screen) {
   const start = source.indexOf('function checkWaiting(');
   const end = source.indexOf('// 静止ゲート（issue vektor-inc/vk-orchestrator#212）', start);
   let live = screen.split('\n');
-  const pane = { engine: 'codex', screenIdentifierGeneration: 1, waiting: false, structuralWaiting: false, waitingLines: screen,
+  const pane = { engine: 'codex', screenIdentifierGeneration: 1, agentLifecycleState: 'running', agentLifecycleGeneration: 1, waiting: false, structuralWaiting: false, waitingLines: screen,
     recentLines: '', recentScreen: { reset() {} }, lastOutputTime: 9999,
     term: { rows: live.length, buffer: { active: { get length() { return live.length; }, baseY: 0,
       getLine: i => ({ translateToString: () => live[i] }) } } } };
@@ -283,7 +283,7 @@ test('字下げ行が続く入力欄も短時間で判定する', () => {
   const count = process.env.WAITING_REVIEW_SMALL ? 9 : 70;
   const screen = '• 説明\n› draft\n' + '      continuation\n'.repeat(count) + '完了';
   const start = performance.now();
-  waitingState.selectPaneWaitingBuffer({engine: 'codex', agentGeneration: 1,
+  waitingState.selectPaneWaitingBuffer({engine: 'codex', agentGeneration: 1, agentLifecycleState: 'running',
     liveScreen: '完了', fullBuffer: screen, quiescent: true});
   assert.ok(performance.now() - start < (process.env.WAITING_REVIEW_SMALL ? 100 : 200));
 });
@@ -322,7 +322,7 @@ for (const generation of [0, null]) {
 for (const mark of ['·', '*']) {
   test('本文の箇条書きで確認を抑制しない: ' + mark, () => {
     const screen = '⏺ マージしてもよろしいでしょうか？\n  ' + mark + ' 補足…';
-    const result = waitingState.selectPaneWaitingBuffer({ engine: 'claude', agentGeneration: 1,
+    const result = waitingState.selectPaneWaitingBuffer({ engine: 'claude', agentGeneration: 1, agentLifecycleState: 'running',
       liveScreen: screen, fullBuffer: screen, quiescent: true });
     assert.notEqual(waitingState.findWaitingMatch(result), null);
   });
@@ -345,7 +345,7 @@ for (const engine of ['claude', 'codex']) {
                 const lower = ['both', 'lower', 'text'].includes(border) ? '\n' + rule : '';
                 const answer = (marker ? sign : '') + (question ? '直しました。マージしてもよろしいでしょうか？' : '完了しました。');
                 const screen = answer + '\n' + upper + prompt + space + draft + lower + '\n' + mode;
-                const result = waitingState.selectPaneWaitingBuffer({ engine, agentGeneration: 1,
+                const result = waitingState.selectPaneWaitingBuffer({ engine, agentGeneration: 1, agentLifecycleState: 'running',
                   liveScreen: screen, fullBuffer: screen, quiescent: true });
                 // 空白のない本文付き記号と文字入り区切りは、入力欄として受理しない。
                 const accepted = border !== 'text' && (space !== '' || draft === '');
@@ -370,7 +370,7 @@ test('返答本文の区切りと発言行の表', () => {
         const answer = sign + ' マージしてもよろしいでしょうか？\n' + body;
         for (const sent of [false, true]) {
           const screen = answer + (sent ? '\n' + prompt + space + 'はい\n処理結果' : '') + '\n' + prompt;
-          const result = waitingState.selectPaneWaitingBuffer({ engine, agentGeneration: 1,
+          const result = waitingState.selectPaneWaitingBuffer({ engine, agentGeneration: 1, agentLifecycleState: 'running',
             liveScreen: screen, fullBuffer: screen, quiescent: true });
           assert.equal(waitingState.findWaitingMatch(result) !== null, !sent);
         }
@@ -385,9 +385,133 @@ for (const name of ['claude-empty', 'claude-draft', 'claude-764-manual-w24-paste
     const input = fixture.lines.map(line => line.text).join('\n').trim();
     for (const question of [false, true]) {
       const screen = '⏺ ' + (question ? 'マージしてもよろしいでしょうか？' : '完了しました。') + '\n' + input;
-      const result = waitingState.selectPaneWaitingBuffer({ engine: 'claude', agentGeneration: 1,
+      const result = waitingState.selectPaneWaitingBuffer({ engine: 'claude', agentGeneration: 1, agentLifecycleState: 'running',
         liveScreen: screen, fullBuffer: screen, quiescent: true });
       assert.equal(waitingState.findWaitingMatch(result) !== null, question);
     }
   });
+}
+
+// #789: スピナーの記号・動詞・表示末尾を受理表として照合する。
+for (const symbol of '✢✳✶✻✽✺·*') {
+  for (const verb of ['Thinking', 'Cogitating', 'Zorbing', 'Re-evaluating']) {
+    for (const suffix of ['', ' (2s)', ' (2s · ↓ 3 tokens)', ' (2s · ↓ 3 tok…)']) {
+      for (const ellipsis of ['…', '...']) {
+        test(`スピナー受理表 ${symbol} ${verb}${ellipsis}${suffix}`, () => {
+          const screen = `⏺ マージ判断待ちです。\n${symbol} ${verb}${ellipsis}${suffix}\n⏸ manual mode on`;
+          const { pane, context } = pipeline(screen);
+          pane.engine = 'claude'; pane.lastOutputTime = 0;
+          context.checkWaiting('pane');
+          assert.equal(pane.waiting, false);
+        });
+      }
+    }
+  }
+}
+
+function wrapHeading(text, width) {
+  const lines = []; let line = '•';
+  for (const word of text.split(' ')) {
+    if (line.length + word.length + 1 > width) { lines.push(line); line = '  ' + word; }
+    else line += ' ' + word;
+  }
+  return [...lines, line].join('\n');
+}
+for (const heading of ['Messages to be submitted after next tool call', 'Messages to be submitted at end of turn', 'Queued follow-up inputs']) {
+  for (const suffix of ['', ' (press esc to edit)']) {
+    test(`送信待ち見出し受理表 ${heading}${suffix}`, () => {
+      for (let width = 24; width <= 120; width++) {
+        const screen = '◦ Working (2s • esc to interrupt)\n' + wrapHeading(heading + suffix, width) + '\n  マージ判断待ちです。';
+        const { pane, context } = pipeline(screen); pane.lastOutputTime = 0;
+        context.checkWaiting('pane');
+        assert.equal(pane.waiting, false, `width=${width}`);
+      }
+    });
+  }
+}
+for (const body of ['  * Thinking…', '* Thinking… about the answer', '* 普通の箇条書き', '  · Thinking… (2s)', '· 本文の説明', '• 返答', '• 「Messages to be submitted at end of turn」の引用']) {
+  test(`本文受理表 ${body}`, () => {
+    const engine = body.startsWith('•') ? 'codex' : 'claude';
+    const screen = `${engine === 'claude' ? '⏺' : '•'} 完了\n${body}\nマージしてもよろしいでしょうか？`;
+    const { pane, context } = pipeline(screen); pane.engine = engine; pane.lastOutputTime = 0;
+    context.checkWaiting('pane'); assert.equal(pane.waiting, true);
+  });
+}
+
+// #789: main の送信から renderer の受信、判定までを通す。
+for (const engine of ['claude', 'codex']) {
+  test(`生存状態の受け渡し ${engine}`, () => {
+    const screen = (engine === 'claude' ? '✻ Thinking…' : '◦ Working (2s • esc to interrupt)') + '\n❯ command\nDo you want to continue?';
+    const { pane, context } = pipeline(screen);
+    pane.engine = engine; pane.termId = 'term'; pane.lastOutputTime = 0;
+    pane.term.write = () => {};
+    pane.screenIdentifier = 'screen';
+    const handlers = {};
+    Object.assign(context, {
+      VKIpc: { on: (name, handler) => { handlers[name] = handler; } },
+      createCwdReportReader: () => ({ feed: () => null }),
+      appendScreenBuffer: () => screen, updateLinesBeforeInput() {},
+      WAITING_SCAN_MAX_LINES: 80, WAITING_SCAN_MAX_CHARS: 20000,
+      isResizeRedrawOnly: () => false, RUNNING_INPUT_GUARD_MS: 1000,
+      RUNNING_IDLE_TIMEOUT_MS: 1000, bumpRunning() {},
+    });
+    const appSource = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+    vm.runInContext(appSource.slice(appSource.indexOf("VKIpc.on('terminal:agent-lifecycles'"), appSource.indexOf("VKIpc.on('terminal:exit'")), context);
+    const mainSource = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+    const mainContext = {
+      agentLifecycles: { filterOutput: (_id, value) => value, get: () => lifecycle },
+      agentGenerations: { get: () => generation },
+      conditionalTerminalInput: { markChanged() {}, capture: () => ({ screenIdentifier: 'screen', agentGeneration: generation }) },
+      silentWriteRefresher: { noteOutput() {} }, getPromptWatcher: () => null,
+      ptyProcess: { isTmuxPane: true }, outputReplay: { isHeld: () => false },
+      win: { isDestroyed: () => false, webContents: { send: (name, ...args) => handlers[name](...args) } },
+      id: 'term', ptys: new Map([['term', {}]]),
+      event: { sender: { send: (name, ...args) => handlers[name](...args) } },
+    };
+    vm.createContext(mainContext);
+    let lifecycle = 'running'; let generation = 1;
+    const dataStart = mainSource.indexOf('  ptyProcess.onData((data) => {', mainSource.indexOf('function registerTerminalProcess'));
+    const dataEnd = mainSource.indexOf('  ptyProcess.onExit', dataStart);
+    mainContext.ptyProcess.onData = handler => { mainContext.deliver = handler; };
+    vm.runInContext(mainSource.slice(dataStart, dataEnd), mainContext);
+    const reportStart = mainSource.indexOf("  // 定期報告への応答で");
+    const reportEnd = mainSource.indexOf('  residentPaneWatchStates = states;', reportStart);
+    const refresh = () => vm.runInContext(mainSource.slice(reportStart, reportEnd), mainContext);
+    const evaluate = expected => {
+      pane.lastOutputTime = 0;
+      context.checkWaiting('pane'); assert.equal(pane.waiting, expected);
+    };
+    mainContext.deliver(screen); evaluate(false);
+    // 最後の出力の後で生存状態が更新される。
+    lifecycle = 'exited'; refresh(); evaluate(true);
+    assert.equal(pane.screenIdentifierGeneration, 1);
+    assert.equal(pane.screenIdentifier, 'screen');
+    for (const state of [null, 'exited']) {
+      lifecycle = state; mainContext.deliver(screen); evaluate(true);
+    }
+    lifecycle = 'running'; generation = 2;
+    mainContext.deliver(screen); evaluate(false);
+    assert.equal(pane.screenIdentifierGeneration, 2);
+    handlers['terminal:data']('term', screen, null); evaluate(true);
+    lifecycle = null; refresh(); evaluate(true);
+    handlers['terminal:agent-lifecycles']([]); evaluate(true);
+    assert.equal(pane.agentLifecycleState, null);
+    lifecycle = 'running'; refresh();
+    pane.screenIdentifierGeneration = 1; evaluate(true);
+    pane.apiUrl = 'http://managed.invalid';
+    let scheduled = 0; context.scheduleWaitingCheck = () => scheduled++;
+    lifecycle = 'exited'; refresh();
+    assert.equal(scheduled, 0);
+  });
+}
+
+for (const question of ['Continue?', 'Do you want to continue?']) {
+  for (const state of ['exited', null, undefined]) {
+    test(`シェル確認の状態表 ${question} ${state}`, () => {
+      const screen = `❯ command\n${question}`;
+      const { pane, context } = pipeline(screen);
+      pane.engine = 'claude'; pane.agentLifecycleState = state; pane.lastOutputTime = 0;
+      context.checkWaiting('pane'); assert.equal(pane.waiting, true);
+    });
+  }
 }

@@ -1817,6 +1817,7 @@ function checkWaiting(paneId) {
   const buffer = stripAnsiForDisplay((t.apiUrl ? selectWaitingBuffer : selectPaneWaitingBuffer)({
     engine: t.engine,
     agentGeneration: t.screenIdentifierGeneration ?? null,
+    agentLifecycleState: t.agentLifecycleGeneration === t.screenIdentifierGeneration ? t.agentLifecycleState : null,
     quiescent,
     fullBuffer: t.waitingLines,
     recentBuffer: t.recentLines,
@@ -2390,6 +2391,8 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     // main が terminal:data と同時に渡す、現在の lastLines に対応した条件付き入力用の識別値。
     screenIdentifier: null,
     screenIdentifierGeneration: null,
+    agentLifecycleState: null,
+    agentLifecycleGeneration: null,
     // 表示用・判定用・上限評価用の画面状態（カーソル位置・未完のエスケープ列を保持）。
     //   対応する文字列を空にするときは必ず一緒に reset() する。
     lastScreen: createDisplayScreen(),
@@ -2531,6 +2534,20 @@ VKIpc.on('terminal:pane-screen-request', (requestId, id, expected) => {
   });
 });
 
+// 生存状態を専用の世代と一緒に受け取る。
+VKIpc.on('terminal:agent-lifecycles', states => {
+  const byId = new Map(states.map(state => [String(state.id), state]));
+  for (const [paneId, t] of Object.entries(terminals)) {
+    const current = byId.get(String(t.termId));
+    const state = current?.state ?? null;
+    const generation = current?.generation ?? null;
+    if (t.agentLifecycleState === state && t.agentLifecycleGeneration === generation) continue;
+    t.agentLifecycleState = state;
+    t.agentLifecycleGeneration = generation;
+    if (!t.apiUrl) scheduleWaitingCheck(paneId);
+  }
+});
+
 VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
   const paneId = Object.keys(terminals).find(k => terminals[k]?.termId === id);
   if (!paneId || !terminals[paneId]) return;
@@ -2560,6 +2577,8 @@ VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
     t.screenIdentifier = screenSnapshot.screenIdentifier;
     t.screenIdentifierGeneration = screenSnapshot.agentGeneration;
   }
+  t.agentLifecycleState = screenSnapshot?.agentLifecycleState ?? null;
+  t.agentLifecycleGeneration = screenSnapshot?.agentGeneration ?? null;
   // 上限評価（出力が流れている最中の判定）用に、前回の評価以降の出力も別に貯める。
   // checkWaiting() が評価のたびにリセットする（issue vektor-inc/vk-orchestrator#212）。
   t.recentLines = appendScreenBuffer(t.recentScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);

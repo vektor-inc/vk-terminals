@@ -120,6 +120,7 @@ const ON_CHANNELS = new Set([
   'terminal:data',
   'terminal:replay-start',
   'terminal:screen-refresh',
+  'terminal:agent-lifecycles',
   'terminal:pane-screen-request',
   'terminal:exit',
   'terminal:title',

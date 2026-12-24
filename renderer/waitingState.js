@@ -602,20 +602,23 @@ function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer, liveScreen =
 }
 
 // 表示判定だけを現在の AI 画面で補正する。公開の文章パターンは変更しない（#789）。
-function selectPaneWaitingBuffer({ engine, liveScreen, ...buffers }) {
+function selectPaneWaitingBuffer({ engine, agentGeneration, liveScreen, ...buffers }) {
   const selected = selectWaitingBuffer({ ...buffers, liveScreen });
-  if (!['claude', 'codex'].includes(engine) || !liveScreen) return selected;
+  if (agentGeneration === 0 || agentGeneration === null || !['claude', 'codex'].includes(engine) || !liveScreen) return selected;
 
   // 質問 UI にも中断案内があるため、構造的な待ちを先に通す。
   if (hasCodexQuestionUi(liveScreen)) return liveScreen;
   let tail = liveScreen.trimEnd().split('\n').slice(-12).join('\n');
   // 画面内でも、新しい返答より前のスピナーは過去の作業表示。
-  const lastResponse = [...tail.matchAll(/^[ \t]*[●⏺•][ \t]+/gm)].at(-1);
+  const assistant = engine === 'claude' ? /^[●⏺][ \t]+/gm
+    : /^•[ \t]+(?!(?:Messages to be submitted after next tool call|Queued follow-up inputs)(?:\n|$))/gm;
+  const lastResponse = [...tail.matchAll(assistant)].at(-1);
   if (lastResponse) tail = tail.slice(lastResponse.index);
-  const interrupt = /^[ \t]*(?:(?:⏵⏵|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*int(?:errupt|[a-z]*…)/im;
+  const interrupt = /^[ \t]*(?:(?:⏵⏵|⏸|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*(?:interrupt|[a-z]*…)/im;
   const spinner = /^[ \t]*[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*(?:…|\.\.\.)/m;
-  const codexWorking = /^[ \t]*◦[ \t]+[^\n]*\([^\n]*esc\s*to\s*int(?:errupt|[a-z]*…)/im;
-  if (interrupt.test(tail) || spinner.test(tail) || codexWorking.test(tail)) {
+  const codexWorking = /^[ \t]*[◦•][ \t]+[^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
+  const narrowSpinner = /^[·*][ \t]+(?:Thinking|Working|Reasoning|Processing)(?:…|\.\.\.)[ \t]*$/m;
+  if (interrupt.test(tail) || spinner.test(tail) || narrowSpinner.test(tail) || codexWorking.test(tail)) {
     return findStructuralWaitingMatch(buffers.quiescent ? liveScreen : selected) || '';
   }
 
@@ -624,18 +627,19 @@ function selectPaneWaitingBuffer({ engine, liveScreen, ...buffers }) {
   // 返答全体は履歴から読む。下端だけでは、長い最終返答の確認文を失う。
   // 発言者の区切りが不明な画面には手を加えず、見逃しを増やさない。
   const full = buffers.fullBuffer || '';
-  const assistant = engine === 'claude' ? /^[ \t]*[●⏺][ \t]+/gm : /^[ \t]*•[ \t]+/gm;
   const responses = [...full.matchAll(assistant)];
-  const user = engine === 'claude' ? /^[ \t]*❯[ \t]+\S/gm : /^[ \t]*›[ \t]+\S/gm;
-  if (!responses.length) return user.test(full) ? '' : selected;
-  const start = responses.at(-1).index;
+  const user = engine === 'claude' ? /^❯[ \t]+\S/gm : /^›[ \t]+\S/gm;
+  const start = responses.at(-1)?.index || 0;
   let response = full.slice(start);
-  // 入力欄とフッターは返答ではない。Claude Code は罫線、Codex は下端の入力欄で区切る。
-  const input = engine === 'claude'
-    ? /\n[ \t]*[─━]{3,}[^\n]*\n[ \t]*❯/
-    : /\n[ \t]*›[^\n]*(?:\n[ \t]+[^\n]*|\n)*$/;
-  const prompt = input.exec(response);
-  if (prompt) response = response.slice(0, prompt.index);
+  // 下端の入力欄とフッターを返答から除く。
+  const lines = response.split('\n');
+  // 入力欄の範囲を行単位で判定する。
+  let end = lines.length;
+  while (end > 0 && (!lines[end - 1].trim() || /^[ \t]/.test(lines[end - 1])
+    || /^\? for shortcuts(?:$| ·)/.test(lines[end - 1]))) end--;
+  if (end > 0 && (engine === 'claude' ? /^❯(?:[ \t]|$)/ : /^›(?:[ \t]|$)/).test(lines[end - 1])) {
+    response = lines.slice(0, end - 1).join('\n');
+  }
   // 次の利用者の発言があれば、直前の AI の確認文は過去の会話。
   user.lastIndex = 0;
   if (user.test(response)) return '';

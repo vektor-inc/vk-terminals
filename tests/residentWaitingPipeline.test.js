@@ -13,7 +13,7 @@ function pipeline(screen) {
   const start = source.indexOf('function checkWaiting(');
   const end = source.indexOf('// 静止ゲート（issue vektor-inc/vk-orchestrator#212）', start);
   let live = screen.split('\n');
-  const pane = { engine: 'codex', waiting: false, structuralWaiting: false, waitingLines: screen,
+  const pane = { engine: 'codex', screenIdentifierGeneration: 1, waiting: false, structuralWaiting: false, waitingLines: screen,
     recentLines: '', recentScreen: { reset() {} }, lastOutputTime: 9999,
     term: { rows: live.length, buffer: { active: { get length() { return live.length; }, baseY: 0,
       getLine: i => ({ translateToString: () => live[i] }) } } } };
@@ -255,3 +255,75 @@ test('作業中表示がない選択肢も利用者の発言として除外し�
   context.checkWaiting('pane');
   assert.equal(pane.waiting, true);
 });
+
+// #789 画面表: エンジン × 作業表示 × 境界 × 本文 × 入力欄 × フッター。
+const reviewScreens = [
+  ['A1', 'codex', '説明\n'.repeat(80) + 'マージしてもよろしいでしょうか？\n› Ask Codex to do anything', true],
+  ...['❯ npm test', '› メニュー', '• 補足'].map(mark =>
+    ['A2', mark.startsWith('❯') ? 'claude' : 'codex', 'マージしてもよろしいでしょうか？\n  ' + mark + '\n説明', true]),
+  ...['⏸ manual mode on · esc to interrupt', '⏸ plan mode on · esc to in…',
+    '✻ Thinking…\n  • お知らせ', '· Thinking…', '* Thinking…'].map(work =>
+    ['B1', 'claude', '⏺ マージ判断待ちです。\n' + work, false]),
+  ...['Messages to be submitted after next tool call', 'Queued follow-up inputs'].map(heading =>
+    ['B2', 'codex', '• Working (1s • esc to interrupt)\n• ' + heading + '\n  マージ判断をどうするか教えて', false]),
+  ['C1', 'claude', '❯ command\nDo you want to continue?', true, 0],
+];
+for (const [id, engine, screen, expected, generation = 1] of reviewScreens) {
+  test(id + ' 画面表: ' + screen.slice(-65), () => {
+    const { pane, context } = pipeline(screen);
+    pane.engine = engine;
+    pane.screenIdentifierGeneration = generation;
+    pane.lastOutputTime = 0;
+    context.checkWaiting('pane');
+    assert.equal(pane.waiting, expected);
+  });
+}
+test('字下げ行が続く入力欄も短時間で判定する', () => {
+  const { performance } = require('node:perf_hooks');
+  const count = process.env.WAITING_REVIEW_SMALL ? 9 : 70;
+  const screen = '• 説明\n› draft\n' + '      continuation\n'.repeat(count) + '完了';
+  const start = performance.now();
+  waitingState.selectPaneWaitingBuffer({engine: 'codex', agentGeneration: 1,
+    liveScreen: '完了', fullBuffer: screen, quiescent: true});
+  assert.ok(performance.now() - start < (process.env.WAITING_REVIEW_SMALL ? 100 : 200));
+});
+
+for (const engine of ['claude', 'codex']) {
+  for (const marker of [true, false]) {
+    for (const body of ['', '  ❯ npm test\n', '  › メニュー\n', '  • 補足\n']) {
+      for (const draft of ['', '下書き', '   ']) {
+        for (const indent of ['', '  ']) {
+          const sign = engine === 'claude' ? '⏺' : '•';
+          const prompt = engine === 'claude' ? '❯' : '›';
+          test('最終返答の画面表 ' + JSON.stringify({ engine, marker, body, draft, indent }), () => {
+            const screen = (marker ? sign + ' 完了\n' : '') + 'マージしてもよろしいでしょうか？\n'
+              + body + prompt + ' ' + draft + '\n' + indent + '? for shortcuts';
+            const { pane, context } = pipeline(screen);
+            pane.engine = engine;
+            pane.lastOutputTime = 0;
+            context.checkWaiting('pane');
+            assert.equal(pane.waiting, true);
+          });
+        }
+      }
+    }
+  }
+}
+for (const generation of [0, null]) {
+  test('AI世代が未確定または未起動なら端末の確認を維持する: ' + generation, () => {
+    const { pane, context } = pipeline('❯ command\nDo you want to continue?');
+    pane.engine = 'claude';
+    pane.screenIdentifierGeneration = generation;
+    pane.lastOutputTime = 0;
+    context.checkWaiting('pane');
+    assert.equal(pane.waiting, true);
+  });
+}
+for (const mark of ['·', '*']) {
+  test('本文の箇条書きで確認を抑制しない: ' + mark, () => {
+    const screen = '⏺ マージしてもよろしいでしょうか？\n  ' + mark + ' 補足…';
+    const result = waitingState.selectPaneWaitingBuffer({ engine: 'claude', agentGeneration: 1,
+      liveScreen: screen, fullBuffer: screen, quiescent: true });
+    assert.notEqual(waitingState.findWaitingMatch(result), null);
+  });
+}

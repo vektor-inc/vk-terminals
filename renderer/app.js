@@ -1816,6 +1816,7 @@ function checkWaiting(paneId) {
   // 出力（recentLines）だけを見る。非管理ペインでは現在画面で作業中・発言者を補正する。
   const buffer = stripAnsiForDisplay((t.apiUrl ? selectWaitingBuffer : selectPaneWaitingBuffer)({
     engine: t.engine,
+    agentGeneration: t.screenIdentifierGeneration ?? null,
     quiescent,
     fullBuffer: t.waitingLines,
     recentBuffer: t.recentLines,

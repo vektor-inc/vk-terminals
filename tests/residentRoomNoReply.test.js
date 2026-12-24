@@ -43,7 +43,7 @@ for (const engine of ['claude', 'codex']) {
     fs.renameSync(file, file + '.old'); fs.writeFileSync(file, text, { mode: 0o600 });
     assert.equal(reader.read(ticket, threadId).state, 'unknown');
     fs.unlinkSync(file); fs.symlinkSync(file + '.old', file);
-    assert.equal(reader.read(ticket, threadId).state, 'unknown');
+    assert.equal(reader.read(ticket, threadId).state, 'watching');
   });
 }
 test('Claude Code: ツール呼び出し・思考は最終応答に含めず、圧縮は確認不能とする', () => {
@@ -66,4 +66,77 @@ for (const engine of ['claude', 'codex']) test(`${engine}: 同じ区切りを含
   const rows = entries(engine); const prompt = rows.find(e => e.type === 'user' || e.payload?.content?.some(b => b.text?.includes(nonce)));
   const last = rows.findIndex(e => e.type === 'assistant' || e.payload?.type === 'task_complete');
   assert.equal(run(engine, [...rows.slice(0, last), structuredClone(prompt), ...rows.slice(last)]).state, 'unknown');
+});
+
+// 配達前に記録が存在しない場合も、実際の探索・読み取りを通す。
+for (const engine of ['claude', 'codex']) test(`${engine}: 遅れて作られる記録を目印一致後に固定し、大きい記録を末尾まで読む`, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'room-late-response-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const options = { claudeDir: () => root, codexDir: () => root };
+  const reader = createResponseReader(options);
+  const ticket = reader.prepare({ engine, conversationId: null }, nonce, 1);
+  assert.equal(ticket.state, 'watching');
+  assert.equal(reader.read(ticket, threadId).caughtUp, false);
+  const folder = engine === 'claude' ? path.join(root, 'projects', 'dummy') : path.join(root, '2026', '12', '24');
+  fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const file = path.join(folder, engine === 'claude' ? `${conversationId}.jsonl` : `rollout-test-${conversationId}.jsonl`);
+  const padding = JSON.stringify({ type: 'padding', text: 'x'.repeat(400000) }) + '\n';
+  fs.writeFileSync(file, padding, { mode: 0o600 });
+  const read = () => reader.read(ticket, threadId, { conversationId });
+  assert.equal(read().caughtUp, false);
+  assert.equal(read().binding, undefined, '別入力だけでは固定しない');
+  fs.appendFileSync(file, entries(engine).map(JSON.stringify).join('\n') + '\n');
+  const result = read();
+  assert.equal(result.state, 'missing'); assert.equal(result.binding.conversationId, conversationId);
+  Object.assign(ticket, result.binding);
+  assert.equal(createResponseReader(options).read(ticket, threadId, { fresh: true }).text, 'ダミーの応答です。');
+});
+for (const commandMode of ['prompt', undefined, 'task-notification']) test(`Claude Code: queued_command ${commandMode} の合流判定`, () => {
+  const rows = entries('claude').filter(e => e.uuid !== 'id-9');
+  const queued = { type: 'attachment', isMeta: true, attachment: { type: 'queued_command', commandMode, prompt: '手入力の相談' } };
+  assert.equal(run('claude', [...rows.slice(0, -1), queued, rows.at(-1)]).state, commandMode === 'task-notification' ? 'missing' : 'unknown');
+});
+test('Claude Code: API 再試行と並列ツール結果、同じ応答の複数行を扱う', () => {
+  const prompt = entries('claude')[0];
+  const assistant = (uuid, parentUuid, id, content, stop_reason = null) => ({ type: 'assistant', uuid, parentUuid, message: { id, content, stop_reason } });
+  const tool = id => ({ type: 'tool_use', id });
+  const result = (uuid, parentUuid) => ({ type: 'user', uuid, parentUuid, message: { content: [{ type: 'tool_result', content: '結果' }] } });
+  const rows = [prompt, { type: 'system', subtype: 'api_error', uuid: 'error', parentUuid: prompt.uuid },
+    assistant('a', 'error', 'tools', [tool('one')]), assistant('b', 'error', 'tools', [tool('two')], 'tool_use'),
+    result('c', 'a'), result('d', 'b'), assistant('e', 'd', 'final', [{ type: 'text', text: '前半' }]),
+    assistant('f', 'd', 'final', [{ type: 'text', text: '後半' }], 'end_turn')];
+  assert.equal(run('claude', rows).state, 'missing'); assert.equal(run('claude', rows).final, '前半\n後半');
+});
+
+for (const engine of ['claude', 'codex']) test(`${engine}: 既知の会話でファイル未作成・探索不能でも復旧後に読める`, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'room-unreadable-response-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const reader = createResponseReader({ claudeDir: () => root, codexDir: () => root });
+  const ticket = reader.prepare({ engine, conversationId }, nonce, 1);
+  assert.equal(ticket.state, 'watching'); assert.equal(ticket.offset, 0);
+  const folder = engine === 'claude' ? path.join(root, 'projects', 'dummy') : path.join(root, '2026', '12', '24');
+  fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const file = path.join(folder, engine === 'claude' ? `${conversationId}.jsonl` : `rollout-test-${conversationId}.jsonl`);
+  fs.writeFileSync(file + '.data', entries(engine).map(JSON.stringify).join('\n') + '\n', { mode: 0o600 });
+  fs.symlinkSync(file + '.data', file);
+  assert.equal(reader.read(ticket, threadId).caughtUp, false);
+  fs.unlinkSync(file); fs.renameSync(file + '.data', file);
+  assert.equal(reader.read(ticket, threadId).state, 'missing');
+});
+
+test('Claude Code: 同一message.idの前の行にツール呼び出しがあれば終了扱いにしない', () => {
+  const prompt = entries('claude')[0];
+  const rows = [prompt, { type: 'assistant', uuid: 'a', parentUuid: prompt.uuid, message: { id: 'same', content: [{ type: 'tool_use', id: 'tool' }] } },
+    { type: 'assistant', uuid: 'b', parentUuid: prompt.uuid, message: { id: 'same', stop_reason: 'end_turn', content: [{ type: 'text', text: '処理中' }] } }];
+  assert.equal(run('claude', rows).state, 'watching');
+});
+
+test('Claude Code: API再試行を読んだ末尾では30秒の確認不能判定を許さない', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'room-api-retry-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'projects', 'dummy'); fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${conversationId}.jsonl`); fs.writeFileSync(file, '', { mode: 0o600 });
+  const reader = createResponseReader({ claudeDir: () => root }), ticket = reader.prepare({ engine: 'claude', conversationId }, nonce, 1);
+  fs.appendFileSync(file, [entries('claude')[0], { type: 'system', subtype: 'api_error' }].map(JSON.stringify).join('\n') + '\n');
+  const result = reader.read(ticket, threadId); assert.equal(result.state, 'watching'); assert.equal(result.caughtUp, true); assert.equal(result.retrying, true);
 });

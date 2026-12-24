@@ -135,3 +135,11 @@
 .resident-room-no-reply summary { color: #79c0ff; cursor: pointer; }
 .resident-room-no-reply pre { margin-top: 12px; padding: 12px; background: #0d1117; color: #c9d1d9; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.4; }
 .resident-room-no-reply button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+
+/* 狭いデスクトップ領域でも操作の端を揃える
+   ========================================================================== */
+.resident-room-no-reply { container-type: inline-size; }
+.resident-room-no-reply-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@container (max-width: 520px) {
+  .resident-room-no-reply-actions { grid-template-columns: minmax(0, 1fr); }
+}

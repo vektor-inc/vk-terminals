@@ -457,6 +457,8 @@ async function buildTranscriptEvidenceResponse({
 }
 
 module.exports = {
+  transcriptPromptTexts,
+  isRealUserPromptLine,
   buildTranscriptEvidenceResponse,
   RESULT,
   REASON,

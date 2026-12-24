@@ -7,23 +7,24 @@ const path = require('node:path');
 const { createRoomFiles } = require('../utils/residentRoomFiles');
 const { createResidentRoom } = require('../utils/residentRoom');
 const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-function fixture(t) {
+function fixture(t, realEngine) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'room-no-reply-'));
   const state = { result: 'watching', stopped: false, stop: 0, agents: [{ id: 'haru', name: 'ハル' }, { id: 'aki', name: 'アキ' }], record: { engine: 'claude', conversationId: uuid(99), definitionHash: 'same' }, deliveries: [], serial: 0, hook: null, canDeliver: true };
   let room, files;
   const make = () => createResidentRoom({
+    now: () => state.clock || Date.now(),
     files: (files = createRoomFiles(directory, { worker: false })), autoPump: false,
-    listDefinitions: () => ({ agents: state.agents }), isStopped: () => state.stopped, stopMark: () => state.stop,
+    listDefinitions: () => state.definitionsUnavailable ? null : ({ agents: state.agents }), isStopped: () => state.stopped, stopMark: () => state.stop,
     canDeliver: async () => ({ ok: state.canDeliver }), maxRounds: () => 10,
     conversation: () => state.record,
-    deliver: async (id, text, options) => { state.deliveries.push({ id, text }); await state.beforeSubmit?.(); options.onSubmitted(); await state.hook?.(); return { status: 'delivered' }; },
-    responseReader: {
+    deliver: async (id, text, options) => { state.deliveries.push({ id, text }); await state.beforeSubmit?.(); options.onSubmitted(); await state.hook?.(); return state.outcome || { status: 'delivered' }; },
+    responseReader: realEngine ? require('../utils/residentRoomNoReply').createResponseReader({ claudeDir: () => directory, codexDir: () => directory }) : {
       prepare: (record, nonce, at, attempt) => ({ ...record, nonce, fileIdentity: '1:1', offset: 0, state: 'watching', requestedAt: at, attempt }),
       read: () => ({ state: state.result, text: state.result === 'missing' ? '内緒の最後の応答' : null }),
     }, uuid: () => uuid(++state.serial),
   });
   room = make();
-  const f = { state, get files() { return files; }, get room() { return room; }, post: (text, threadId, author = { kind: 'human' }) => room.post({ author, text, threadId }),
+  const f = { directory, state, get files() { return files; }, get room() { return room; }, post: (text, threadId, author = { kind: 'human' }) => room.post({ author, text, threadId }),
     read: async id => (await room.readFull(id)).thread,
     restart: async () => { await room.close(); files.releaseOwnership(); room = make(); },
     action: (id, seq, action, residentId = 'haru') => room.responseAction({ threadId: id, seq, action, residentId }),
@@ -137,3 +138,64 @@ test('観測票がない旧データは起動し直しても遡及せず、本�
   assert.equal(tickets(await f.read(id)).length, 0);
   assert.equal((await f.room.list()).threads[0].noReplyCount, 0);
 });
+
+test('定義を一時的に読めなくても観測を継続する', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  f.state.definitionsUnavailable = true; f.state.result = 'missing'; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  f.state.definitionsUnavailable = false; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'missing');
+});
+for (const stop of ['thread', 'resident']) test(`頼み直しの取り下げ ${stop} は以前の表示に戻す`, async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  await f.action(id, 1, 'retry');
+  if (stop === 'thread') await f.room.stop(id); else { f.state.stopped = true; f.state.stop++; await f.room.pump(); }
+  const d = tickets(await f.read(id))[0]; assert.equal(d.state, 'dropped'); assert.equal(d.noReply.state, 'missing');
+  assert.equal((await f.action(id, 1, 'dismiss')).ok, true);
+});
+test('送信できず未読に戻った頼み直しは、遅れた投稿で取り消す', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  await f.action(id, 1, 'retry'); f.state.outcome = { status: 'not-sent' }; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'queued');
+  await f.post('遅れた返事', id, haru); await f.room.pump();
+  const d = tickets(await f.read(id))[0]; assert.equal(d.state, 'delivered'); assert.equal(d.noReply.state, 'resolved');
+  assert.equal(f.state.deliveries.length, 2);
+});
+for (const engine of ['claude', 'codex']) test(`${engine}: 実読取で初回配達後の記録作成・再起動後の400KB・30秒経過を確認`, async t => {
+  const f = fixture(t, engine); f.state.record = { engine, conversationId: null, definitionHash: 'same' };
+  const id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  const d = tickets(await f.read(id))[0]; assert.equal(d.noReply.state, 'watching');
+  f.state.clock = Date.now() + 60000; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  const cid = uuid(99); f.state.record.conversationId = cid;
+  const dir = engine === 'claude' ? path.join(f.directory, 'projects', 'dummy') : path.join(f.directory, '2026', '12', '24');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const rows = fs.readFileSync(path.join(__dirname, 'fixtures/room-response', `${engine}.jsonl`), 'utf8')
+    .replaceAll('123456abcdef', d.noReply.nonce).replaceAll(uuid(786), id);
+  fs.writeFileSync(path.join(dir, engine === 'claude' ? `${cid}.jsonl` : `rollout-test-${cid}.jsonl`), JSON.stringify({ type: 'padding', text: 'x'.repeat(400000) }) + '\n' + rows, { mode: 0o600 });
+  await f.restart(); await f.room.pump(); assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  await f.room.pump(); const final = tickets(await f.read(id))[0].noReply;
+  assert.equal(final.state, 'missing'); assert.equal(final.conversationId, cid); assert.ok(final.fileIdentity);
+});
+
+test('create_issue は開始では解決せず、結果の発言を保存するときに解決する', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  let finish, started;
+  const running = new Promise(r => { started = r; });
+  const task = f.room.createIssue({ threadId: id, author: haru, isCurrent: () => true, canSend: () => true, notSent: () => ({ ok: false }), prepare: async () => ({ ok: true, run: () => { started(); return new Promise(r => { finish = r; }); } }) });
+  await running; assert.equal(tickets(await f.read(id))[0].noReply.state, 'missing');
+  finish({ ok: true, url: 'https://github.com/dummy/repo/issues/1', number: 1 }); await task;
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'resolved');
+});
+// 配達状態 × 観測状態 × 試行回数を同じ表から検証する（90通り）。
+for (const attempt of [1, 2, 3]) for (const target of ['unread', 'sending', 'delivered', 'dropped', 'unconfirmed']) for (const state of ['queued', 'watching', 'missing', 'unknown', 'resolved', 'dismissed']) {
+  test(`配達状態表: 試行${attempt} ${state} → ${target}`, () => {
+    const { transition, visible } = require('../utils/residentRoomNoReply');
+    const previous = { state: 'missing', attempt: attempt - 1 };
+    const d = { state: 'sending', noReply: { state, attempt, ...(attempt > 1 ? { previous } : {}) } };
+    const activeRetry = attempt > 1 && !['resolved', 'dismissed'].includes(state);
+    const expected = activeRetry && target === 'unread' ? 'queued' : activeRetry && target === 'dropped' ? 'missing' : activeRetry && target === 'unconfirmed' ? 'unknown' : state;
+    transition(d, target); assert.equal(d.state, target); assert.equal(d.noReply.state, expected);
+    assert.equal(!!visible(d), ['delivered', 'dropped', 'unconfirmed'].includes(target) && ['missing', 'unknown'].includes(expected));
+  });
+}

@@ -31,7 +31,8 @@ const MAX_NAME_CHARS = 200;
 // 受け付けた発言の配達と停止が、あとで必ず保存できるよう、投稿の受け付けのときに空けておく領域。
 // 項目ごとの最終状態（state の長さの差・reason（最大 100 文字）・doneAt）と、スレッド全体の停止の印の分。
 const RESERVE_BASE_BYTES = 1024;
-const RESERVE_PER_OPEN_BYTES = 900;
+// 頼み直し中は取り下げ用の直前の観測票も保持する。
+const RESERVE_PER_OPEN_BYTES = 1800;
 const DELIVERY_STATES = Object.freeze(['unread', 'sending', 'delivered', 'unconfirmed', 'dropped']);
 const MENTION_STATUSES = Object.freeze(['queued', 'self', 'not-found', 'ambiguous', 'stopped', 'thread-stopped', 'limit-reached']);
 

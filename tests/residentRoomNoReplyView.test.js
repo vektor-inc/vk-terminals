@@ -16,6 +16,7 @@ async function fixture(t) {
       if (name === 'resident-room:list') return listing;
       if (name === 'resident-room:read') return { ok: true, thread: structuredClone(body) };
       if (name === 'resident-room:preview') return { ok: true, recipients: [], count: 0 };
+      if (body.actionFailure) return { ok: false, message: body.actionFailure };
       if (args.action === 'read') return { ok: true, text: '<script>dummy</script>\n最後の応答' };
       if (args.action === 'retry') { body.deliveries[0].noReply.state = 'queued'; body.deliveries[0].noReply.attempt++; listing.threads[0].noReplyCount = 0; }
       if (args.action === 'dismiss') { body.deliveries[0].noReply.state = 'dismissed'; listing.threads[0].noReplyCount = 0; }
@@ -52,4 +53,35 @@ test('再依頼中は操作を消し、消えるボタンのフォーカスを�
   const dismiss = [...section.querySelectorAll('button')].at(-1); dismiss.focus(); dismiss.click();
   await until(() => !d.querySelector('.resident-room-no-reply'));
   assert.equal(d.activeElement.tagName, 'ARTICLE');
+});
+
+test('頼み直しは queued → sending → delivered/watching の間も同じ案内を保つ', async t => {
+  const f = await fixture(t), d = f.document;
+  d.querySelector('button[data-response-retry]').click();
+  await until(() => d.querySelector('.is-pending'));
+  const node = d.querySelector('.resident-room-no-reply'), text = node.querySelector('p');
+  for (const state of ['sending', 'delivered']) {
+    f.body.deliveries[0].state = state; f.body.deliveries[0].noReply.state = 'watching'; f.view.refresh();
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(d.querySelector('.resident-room-no-reply'), node); assert.equal(node.querySelector('p'), text);
+    assert.match(node.textContent, /もう一度頼みました/); assert.equal(node.querySelector('button'), null);
+  }
+});
+test('retryAllowed だけの変更では開閉・本文・フォーカス・ボタンを保持する', async t => {
+  const f = await fixture(t), d = f.document, details = d.querySelector('details'), summary = details.querySelector('summary');
+  details.open = true; await until(() => details.querySelector('pre').textContent.includes('最後の応答'));
+  summary.focus(); const retry = d.querySelector('[data-response-retry]');
+  f.body.deliveries[0].retryAllowed = false; f.view.refresh(); await until(() => retry.disabled);
+  assert.equal(d.querySelector('details'), details); assert.equal(details.open, true); assert.equal(d.activeElement, summary);
+  assert.match(details.querySelector('pre').textContent, /最後の応答/); assert.ok(retry.title);
+  f.body.deliveries[0].retryAllowed = true; f.view.refresh(); await until(() => !retry.disabled);
+  assert.equal(d.activeElement, summary); assert.equal(retry.title, '');
+});
+for (const failure of ['ペインが見つかりません', '保存できませんでした']) test(`操作失敗 ${failure} を画面にも表示し、再操作できる`, async t => {
+  const f = await fixture(t); f.body.actionFailure = failure;
+  [...f.document.querySelectorAll('.resident-room-no-reply button')][1].click();
+  await until(() => f.announcements.includes(failure));
+  const alert = f.document.querySelector('.resident-room-error');
+  assert.equal(alert.hidden, false); assert.equal(alert.textContent, failure);
+  assert.equal(f.document.querySelector('[data-response-retry]').getAttribute('aria-disabled'), null);
 });

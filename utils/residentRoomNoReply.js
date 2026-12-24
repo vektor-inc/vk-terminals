@@ -4,20 +4,22 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const transcript = require('./residentHandoffTranscript');
+const { transcriptPromptTexts, isRealUserPromptLine } = require('./transcriptEvidence');
 const STATES = ['queued', 'watching', 'missing', 'unknown', 'dismissed', 'resolved'];
 function normalize(value) {
   if (value === undefined) return undefined;
+  if (value?.previous?.previous) throw new Error('invalid nested response observation');
   if (!value || !/^[a-f0-9]{12}$/.test(value.nonce) || !['claude', 'codex'].includes(value.engine)
     || !(value.conversationId === '' || /^[a-f0-9-]{36}$/.test(value.conversationId)) || typeof value.fileIdentity !== 'string' || value.fileIdentity.length > 100 || typeof value.definitionHash !== 'string' || value.definitionHash.length > 200
     || !STATES.includes(value.state) || !Number.isSafeInteger(value.offset) || value.offset < 0
     || !Number.isSafeInteger(value.attempt) || value.attempt < 1 || value.attempt > 99
     || !Number.isFinite(value.requestedAt) || value.requestedAt <= 0) throw new Error('invalid room response observation');
-  return { ...(value.hasText === true ? { hasText: true } : {}), ...Object.fromEntries(['fileIdentity', 'nonce', 'engine', 'conversationId', 'definitionHash', 'state', 'offset', 'attempt', 'requestedAt'].map(key => [key, value[key]])) };
+  return { ...(value.previous ? { previous: normalize(value.previous) } : {}), ...(value.hasText === true ? { hasText: true } : {}), ...Object.fromEntries(['fileIdentity', 'nonce', 'engine', 'conversationId', 'definitionHash', 'state', 'offset', 'attempt', 'requestedAt'].map(key => [key, value[key]])) };
 }
-const visible = item => item.state === 'delivered' && item.noReply && ['missing', 'unknown'].includes(item.noReply.state);
+const visible = item => ['delivered', 'dropped', 'unconfirmed'].includes(item.state) && item.noReply && ['missing', 'unknown'].includes(item.noReply.state);
 const safeText = text => String(text || '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u206f]/g, '').slice(0, 24000);
 const texts = content => typeof content === 'string' ? content : Array.isArray(content) ? content.filter(b => ['text', 'input_text'].includes(b.type)).map(b => b.text || '').join('\n') : '';
-function createScan(engine) { return { engine, started: false, final: null, state: 'watching', turnId: null, parent: null }; }
+function createScan(engine) { return { engine, started: false, final: null, state: 'watching', turnId: null, parent: null, ancestors: new Set(), messageId: null, blocks: [], retrying: false, hasToolUse: false }; }
 function feed(scan, entry, observation, threadId) {
   if (scan.state !== 'watching' || entry.isSidechain) return;
   const p = entry.payload;
@@ -25,28 +27,38 @@ function feed(scan, entry, observation, threadId) {
     if (scan.started) { scan.state = 'unknown'; return; }
     scan.turnId = p.turn_id;
   }
-  const input = scan.engine === 'claude' ? entry.type === 'user' && entry.isMeta !== true && !entry.message?.content?.some?.(b => b.type === 'tool_result')
+  const prompts = scan.engine === 'claude' ? transcriptPromptTexts(entry) : [];
+  const input = scan.engine === 'claude' ? (entry.isMeta !== true && isRealUserPromptLine(entry)) || (entry.type === 'attachment' && prompts.length > 0)
     : entry.type === 'response_item' && p?.type === 'message' && p.role === 'user';
   if (input) {
-    const text = texts(scan.engine === 'claude' ? entry.message?.content : p.content);
+    const text = scan.engine === 'claude' ? prompts.join('\n') : texts(p.content);
     const matches = text.includes(`本文 ${observation.nonce}`) && text.includes(threadId);
     if (scan.started) { scan.state = 'unknown'; scan.final = null; return; }
-    if (matches) { scan.started = true; scan.parent = entry.uuid; }
+    if (matches) { scan.started = true; scan.parent = entry.uuid; scan.ancestors.add(entry.uuid); }
     return;
   }
   if (!scan.started) return;
-  if (scan.engine === 'claude' && entry.type === 'user' && entry.message?.content?.some?.(b => b.type === 'tool_result')) { scan.parent = entry.uuid; return; }
+  if (scan.engine === 'claude' && entry.type === 'user' && entry.message?.content?.some?.(b => b.type === 'tool_result')) {
+    if (entry.parentUuid && !scan.ancestors.has(entry.parentUuid)) { scan.state = 'unknown'; return; }
+    scan.parent = entry.uuid; scan.ancestors.add(entry.uuid); return;
+  }
   if (scan.engine === 'claude') {
-    if (entry.type === 'system' && ['compact_boundary', 'api_error'].includes(entry.subtype)) { scan.state = 'unknown'; return; }
+    if (entry.type === 'system' && entry.subtype === 'api_error') scan.retrying = true;
+    if (entry.type === 'system' && entry.subtype === 'compact_boundary') { scan.state = 'unknown'; return; }
     if (entry.type !== 'assistant') {
-      if (entry.uuid && entry.parentUuid === scan.parent) scan.parent = entry.uuid;
+      if (entry.uuid && scan.ancestors.has(entry.parentUuid)) { scan.parent = entry.uuid; scan.ancestors.add(entry.uuid); }
       return;
     }
-    if (scan.parent && entry.parentUuid !== scan.parent) { scan.state = 'unknown'; return; }
-    scan.parent = entry.uuid;
+    if (scan.parent && !scan.ancestors.has(entry.parentUuid) && !(entry.message?.id && entry.message.id === scan.messageId)) { scan.state = 'unknown'; return; }
+    scan.parent = entry.uuid; scan.ancestors.add(entry.uuid);
     const message = entry.message;
-    if (message?.stop_reason === 'end_turn' && !message.content?.some(b => b.type === 'tool_use')) {
-      scan.final = safeText(message.content?.filter(b => b.type === 'text').map(b => b.text).join('\n')) || null;
+    if (!message?.id || message.id !== scan.messageId) { scan.blocks = []; scan.hasToolUse = false; }
+    scan.retrying = false;
+    scan.hasToolUse ||= !!message?.content?.some(b => b.type === 'tool_use');
+    scan.messageId = message?.id;
+    scan.blocks = [safeText([...scan.blocks, ...(message?.content || []).filter(b => b.type === 'text').map(b => b.text)].join('\n'))];
+    if (message?.stop_reason === 'end_turn' && !scan.hasToolUse) {
+      scan.final = safeText(scan.blocks.join('\n')) || null;
       scan.state = 'missing';
     }
   } else if (entry.type === 'event_msg') {
@@ -70,21 +82,24 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
     },
     prepare(record, nonce, at, attempt = 1) {
       if (!record) return null;
-      if (!record.conversationId) return normalize({ nonce, engine: record.engine || 'claude', conversationId: '', definitionHash: record.definitionHash || '', fileIdentity: '', offset: 0, state: 'unknown', attempt, requestedAt: at });
+      if (!record.conversationId) return normalize({ nonce, engine: record.engine || 'claude', conversationId: '', definitionHash: record.definitionHash || '', fileIdentity: '', offset: 0, state: 'watching', attempt, requestedAt: at });
       const opened = open(record);
-      if (!opened) return normalize({ nonce, engine: record.engine, conversationId: record.conversationId, definitionHash: record.definitionHash || '', fileIdentity: '', offset: 0, state: 'unknown', attempt, requestedAt: at });
+      if (!opened) return normalize({ nonce, engine: record.engine, conversationId: record.conversationId, definitionHash: record.definitionHash || '', fileIdentity: '', offset: 0, state: 'watching', attempt, requestedAt: at });
       try { return normalize({ nonce, engine: record.engine, conversationId: record.conversationId, definitionHash: record.definitionHash || '', fileIdentity: `${opened.stat.dev}:${opened.stat.ino}`, offset: opened.stat.size, state: 'watching', attempt, requestedAt: at }); }
       finally { fs.closeSync(opened.fd); }
     },
-    read(o, threadId, { fresh = false } = {}) {
-      const opened = open(o);
-      if (!opened) return { state: 'unknown', text: null };
+    read(o, threadId, { fresh = false, conversationId = o.conversationId } = {}) {
+      const candidate = { ...o, conversationId };
+      const found = locate(candidate);
+      if (!found.file) return { state: 'watching', text: null, caughtUp: false };
+      const opened = transcript.openTranscript(found.file);
+      if (!opened) return { state: 'watching', text: null, caughtUp: false };
       try {
-        const key = `${o.conversationId}:${o.nonce}`;
+        const key = `${conversationId}:${o.nonce}`;
         let scan = !fresh && scans.get(key);
         if (!scan) { scan = { ...createScan(o.engine), offset: o.offset, carry: Buffer.alloc(0), inode: opened.stat.ino }; if (!fresh) { if (scans.size >= 128) scans.delete(scans.keys().next().value); scans.set(key, scan); } }
-        if (o.fileIdentity !== `${opened.stat.dev}:${opened.stat.ino}` || scan.inode !== opened.stat.ino || opened.stat.size < scan.offset) return { state: 'unknown', text: null };
-        if (scan.state !== 'watching') return { state: scan.state, text: scan.state === 'missing' ? scan.final : null };
+        if ((o.fileIdentity && o.fileIdentity !== `${opened.stat.dev}:${opened.stat.ino}`) || scan.inode !== opened.stat.ino || opened.stat.size < scan.offset) return { state: 'unknown', text: null };
+        if (scan.state !== 'watching') return { state: scan.state, text: scan.state === 'missing' ? scan.final : null, caughtUp: true, ...(scan.started ? { binding: { conversationId, fileIdentity: `${opened.stat.dev}:${opened.stat.ino}` } } : {}) };
         // 周期ごとは追記分だけを最大 256 KiB 読む。全文の再読は、展開時と起動後の復元だけ。
         const limit = fresh ? 64 * 1024 * 1024 : 256 * 1024;
         const size = Math.min(opened.stat.size - scan.offset, limit);
@@ -97,9 +112,22 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
         }
         scan.carry = Buffer.from(data.subarray(start));
         if (scan.carry.length > 4 * 1024 * 1024 || scan.offset - o.offset >= 64 * 1024 * 1024) return { state: 'unknown', text: null };
-        return { state: scan.state, text: scan.state === 'missing' && scan.final ? safeText(scan.final) : null };
-      } catch { return { state: 'unknown', text: null }; } finally { fs.closeSync(opened.fd); }
+        return { state: scan.state, text: scan.state === 'missing' && scan.final ? safeText(scan.final) : null, caughtUp: scan.offset >= opened.stat.size && scan.carry.length === 0, retrying: scan.retrying, ...(scan.started ? { binding: { conversationId, fileIdentity: `${opened.stat.dev}:${opened.stat.ino}` } } : {}) };
+      // I/O失敗は一時的とし、次回は保存済みの位置から読み直す。本文はログに出さない。
+      } catch { scans.delete(`${conversationId}:${o.nonce}`); return { state: 'watching', text: null, caughtUp: false }; } finally { fs.closeSync(opened.fd); }
     },
   };
 }
-module.exports = { normalize, visible, createScan, feed, createResponseReader, safeText };
+function transition(item, target) {
+  const o = item.noReply;
+  if (o && o.attempt > 1 && !['resolved', 'dismissed'].includes(o.state)) {
+    if (target === 'unread') o.state = 'queued';
+    if (target === 'unconfirmed') o.state = 'unknown';
+    if (target === 'dropped') {
+      if (o.previous) item.noReply = o.previous;
+      else o.state = 'unknown';
+    }
+  }
+  item.state = target;
+}
+module.exports = { transition, normalize, visible, createScan, feed, createResponseReader, safeText };

@@ -49,7 +49,7 @@
     let loadFailed = false, targetSeq = null, hintRevision = 0;
     let hintTimer = null, lastHintAnnouncement = '';
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
-    const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), replyFailures = new Map(), messageNodes = new Map();
+    const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), replyFailures = new Map(), responseFailures = new Map(), messageNodes = new Map();
     const firstUnreadBeforePost = new Map();
     try { const raw = storage?.getItem(READ_KEY); read = raw ? JSON.parse(raw) : null; } catch (_) { read = {}; } // 保存が禁止・破損でも画面を使えるようにする。
     function persist() { try { storage?.setItem(READ_KEY, JSON.stringify(read)); } catch (_) { /* 保存できない場合もメモリでは既読を保つ。 */ } }
@@ -241,7 +241,7 @@
       // 状態が変わった発言に、以前の保存失敗を残さない。
       const replyFailure = replyFailures.get(selected);
       if (replyFailure && current?.messages.find(item => item.seq === replyFailure.seq)?.userReplyState !== replyFailure.state) replyFailures.delete(selected);
-      updateHint(); showFailure([failures.get(selected), stopFailures.get(selected), replyFailures.get(selected)?.message].filter(Boolean).join('\n'));
+      updateHint(); showFailure([failures.get(selected), stopFailures.get(selected), replyFailures.get(selected)?.message, responseFailures.get(selected)].filter(Boolean).join('\n'));
     }
     // 確認中は読まず、最後に確定した案内だけを入力の静穏後に知らせる。
     function cancelHintAnnouncement() {
@@ -371,7 +371,7 @@
     function renderNoReply(entry, message, thread) {
       if (message.author.kind !== 'human') return;
       if (!entry.responses) entry.responses = new Map();
-      const deliveries = thread.deliveries.filter(d => d.seq === message.seq && d.noReply && (d.state === 'delivered' || d.noReply.state === 'queued') && (['missing', 'unknown', 'queued'].includes(d.noReply.state) || (d.noReply.state === 'watching' && d.noReply.attempt > 1)));
+      const deliveries = thread.deliveries.filter(d => d.seq === message.seq && d.noReply && (['delivered', 'dropped', 'unconfirmed'].includes(d.state) || (d.noReply.attempt > 1 && ['unread', 'sending'].includes(d.state))) && (['missing', 'unknown', 'queued'].includes(d.noReply.state) || (d.noReply.state === 'watching' && d.noReply.attempt > 1)));
       for (const [id, node] of entry.responses) if (!deliveries.some(d => d.to === id)) {
         if (node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
         node.remove(); entry.responses.delete(id);
@@ -380,7 +380,7 @@
         let node = entry.responses.get(d.to);
         if (!node) { node = el('section', 'resident-room-no-reply'); entry.responses.set(d.to, node); entry.article.append(node); }
         const o = d.noReply, pending = ['queued', 'watching'].includes(o.state);
-        const key = JSON.stringify([o, d.retryAllowed, d.canReadResponse, d.residentName]);
+        const key = JSON.stringify([pending ? 'pending' : o, d.canReadResponse && !pending, d.residentName]);
         const focused = node.contains(document.activeElement);
         const wasOpen = node.querySelector('details')?.open === true;
         const priorKey = contentKeys.get(node);
@@ -405,7 +405,7 @@
               body.textContent = result.text || '最後の応答を取り出せませんでした。';
             });
           }
-          const controls = el('div', 'resident-room-actions');
+          const controls = el('div', 'resident-room-actions resident-room-no-reply-actions');
           const act = async action => {
             if (entry.responsePending) return;
             entry.responsePending = true;
@@ -413,16 +413,21 @@
             const result = await invoke('resident-room:response', { ...request, action });
             entry.responsePending = false;
             controls.querySelectorAll('button').forEach(b => b.removeAttribute('aria-disabled'));
+            if (result.ok) responseFailures.delete(thread.id);
+            else responseFailures.set(thread.id, result.message || '操作できませんでした');
+            renderComposer();
             announce(result.ok ? action === 'retry' ? '返事の投稿をもう一度頼みました' : action === 'dismiss' ? '表示を消しました' : 'ペインを表示しました' : result.message || '操作できませんでした');
             if (result.ok && action !== 'pane' && selected === thread.id && visible) requestRefresh();
           };
-          const retry = button('もう一度返事を頼む', () => act('retry')); retry.disabled = !d.retryAllowed;
+          const retry = button('もう一度返事を頼む', () => act('retry')); retry.dataset.responseRetry = 'true'; retry.disabled = !d.retryAllowed;
           if (!d.retryAllowed) retry.title = '常駐やスレッドが停止中、または上限のため頼み直せません。';
           const pane = button('ペインを表示', () => act('pane'));
           if (entry.responsePending) [retry, pane].forEach(b => b.setAttribute('aria-disabled', 'true'));
           controls.append(...(o.attempt > 1 ? [pane, retry] : [retry, pane]), button('この表示を消す', () => act('dismiss'))); content.append(controls);
           return Array.from(content.childNodes);
         });
+        const retry = node.querySelector('[data-response-retry]');
+        if (retry) { retry.disabled = !d.retryAllowed; retry.title = d.retryAllowed ? '' : '常駐やスレッドが停止中、または上限のため頼み直せません。'; }
         if (priorKey !== key && wasOpen && node.querySelector('details')) node.querySelector('details').open = true;
         if (priorKey !== key && selected === thread.id && visible) announce(pending ? `${d.residentName}に返事の投稿をもう一度頼みました` : o.state === 'unknown' ? `${d.residentName}の応答を確認できませんでした` : `${d.residentName}の返事の投稿がありません`);
         if (focused && !node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
@@ -511,6 +516,7 @@
       result = next;
       if (next.ok) {
         threads = next.threads; read = M.reconcileRead(threads, read);
+        for (const id of responseFailures.keys()) if (!threads.some(thread => thread.id === id)) responseFailures.delete(id);
         for (const id of replyFailures.keys()) if (!threads.some(thread => thread.id === id)) replyFailures.delete(id);
         for (const id of firstUnreadBeforePost.keys()) if (!Object.hasOwn(read, id)) firstUnreadBeforePost.delete(id);
         persist();

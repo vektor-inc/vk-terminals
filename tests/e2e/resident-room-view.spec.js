@@ -757,7 +757,7 @@ test('claude: #796 配達待ちをサイドバーで見つけ、常駐ペイン�
   let running;
   const id = '00000000-0000-4000-8000-000000000796';
   try {
-    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'room-delivery-wait-', isolatedProfile: true,
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'room-delivery-wait-', isolatedProfile: true, launchAi: true, env: { SHELL: '/bin/zsh' },
       config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome, notifyOnWaiting: false }),
       seedHome: home => {
         seedRoom(home, [{ id: 'delay-haru', name: 'ハル', role: '相談', persona: '丁寧', engine: 'claude', model: 'sonnet', knowledge: [] }]);
@@ -784,9 +784,11 @@ test('claude: #796 配達待ちをサイドバーで見つけ、常駐ペイン�
     await expect.poll(() => open.evaluate(node => document.activeElement === node)).toBe(true);
     await open.click();
     await expect(room).not.toBeVisible();
+    const state = await win.evaluate(async () => (await VKIpc.invoke('resident-agents:states')).find(s => s.id === 'delay-haru'));
+    const paneId = await win.evaluate(termId => Object.keys(terminals).find(id => String(terminals[id].termId) === String(termId)), state.termId);
+    await expect(win.locator(`.pane[data-id="${paneId}"]`)).toBeVisible();
     await sidebar.click();
     await expect(input).toHaveValue('相談の下書き');
-    const state = await win.evaluate(async () => (await VKIpc.invoke('resident-agents:states')).find(s => s.id === 'delay-haru'));
     await win.evaluate(termId => VKIpc.send('terminal:input', termId, '\r'), state.termId);
     await expect(wait).toHaveCount(0, { timeout: 60000 });
     await expect(sidebar).not.toContainText('配達待ち');

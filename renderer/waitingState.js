@@ -615,7 +615,7 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
   const lastResponse = [...tail.matchAll(assistant)].at(-1);
   if (lastResponse) tail = tail.slice(lastResponse.index);
   const interrupt = /^[ \t]*(?:(?:⏵⏵|⏸|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*(?:interrupt|[a-z]*…)/im;
-  const spinner = /^(?:[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)|[·*][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)[ \t]*(?:\((?:\d+[hms]\b|esc\b)|$))/m;
+  const spinner = /^(?:[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)|[·*][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)[ \t]*(?:\((?:\d+[hms]\b|esc\b|running\b)|$))/m;
   const codexWorking = /^[ \t]*[◦•][ \t]+[^\n(]*\([^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
   if (interrupt.test(tail) || spinner.test(tail) || codexWorking.test(tail)) {
     return findStructuralWaitingMatch(buffers.quiescent ? liveScreen : selected) || '';

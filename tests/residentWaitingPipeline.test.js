@@ -396,7 +396,7 @@ for (const name of ['claude-empty', 'claude-draft', 'claude-764-manual-w24-paste
 for (const symbol of '✢✳✶✻✽✺·*') {
   for (const verb of ['Thinking', 'Working', 'Reasoning', 'Processing', 'Cogitating', 'Zorbing', 'Re-evaluating',
     'Sautéing', 'Flambéing', "Beboppin'", 'Fixing authentication bug', '修正を実装中']) {
-    for (const suffix of ['', ' (2s)', ' (2s · ↓ 3 tokens)', ' (2s · ↓ 3 tok…)', ' (2m 3s · ↓ 3.1k tokens)', ' (esc to interrupt)']) {
+    for (const suffix of ['', ' (2s)', ' (2s · ↓ 3 tokens)', ' (2s · ↓ 3 tok…)', ' (2m 3s · ↓ 3.1k tokens)', ' (esc to interrupt)', ' (running PostToolUse hook · 2s · ↓ 3 tokens)']) {
       for (const ellipsis of ['…', '...']) {
         test(`スピナー受理表 ${symbol} ${verb}${ellipsis}${suffix}`, () => {
           const screen = `⏺ マージ判断待ちです。\n${symbol} ${verb}${ellipsis}${suffix}\n⏸ manual mode on`;

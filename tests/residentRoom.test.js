@@ -32,7 +32,7 @@ const uuidOf = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 
 // 配達の外との境界（常駐の状態・届ける処理）を、テストから操作できる形にした相談ルーム。
 function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds = 10, runtime = null } = {}) {
-  const state = { agents, stops: {}, stopped: new Set(), gate: {}, outcome: { status: 'delivered' }, delivered: [], gates: [], rounds, time: 1_000, uuid: 0, notified: [], hook: null, definitionsUnreadable: false };
+  const state = { agents, stops: {}, stopped: new Set(), gate: {}, outcome: { status: 'delivered' }, delivered: [], gates: [], rounds, time: 1_000, uuid: 0, notified: [], warnings: [], hook: null, definitionsUnreadable: false };
   const fixture = { files: createRoomFiles(directory) };
   // make() は、アプリを起動し直したのと同じ（前の起動の所有権を手放し、保存先から読み直す新しい起動を作る）。
   const make = () => {
@@ -53,7 +53,7 @@ function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds 
     },
     maxRounds: () => state.rounds, stopMark: id => runtime ? runtime.stopRevision(id) : state.stops[id] || 0,
     notify: change => state.notified.push(change.threadId),
-    now: () => (state.time += 1), uuid: () => uuidOf(++state.uuid), autoPump: false, warn: () => {},
+    now: () => (state.time += 1), uuid: () => uuidOf(++state.uuid), autoPump: false, warn: (...args) => state.warnings.push(args),
   });
   fixture.room = build(fixture.files);
   t.after(async () => { fixture.files.releaseOwnership(); await fixture.files.close(); });
@@ -1087,7 +1087,7 @@ for (const stopped of [false, true]) test(`登録待ちの停止情報: 停止�
     isStopped: id => runtime.isStopped(id), stopMark: id => runtime.stopRevision(id),
     canDeliver: async id => f.state.gate[id] || { ok: true },
     deliver: async () => { assert.fail('停止前の未読は届けない'); },
-    maxRounds: () => 10, autoPump: false, warn: () => {},
+    maxRounds: () => 10, autoPump: false, warn: (...args) => state.warnings.push(args),
   });
   try {
     await restored.pump();
@@ -1209,4 +1209,37 @@ test('要返事: 古い本文と要約は読み込め、要返事のない発言
   const value = JSON.parse(fs.readFileSync(index, 'utf8')); delete value.replyWaits; delete value.replyPending; fs.writeFileSync(index, JSON.stringify(value));
   f.room = f.make(); assert.equal(await waits(f, id), 0); assert.equal((await f.room.list()).corrupt.length, 0);
   for (const awaitUserReply of [1, 'true', null, {}]) assert.equal((await f.room.post({ author: f.resident('wada', '和田'), text: '不正', awaitUserReply })).reason, 'message-invalid');
+});
+
+test('#785 A4: 通知保存の部分失敗でも前後の通知を返し、失敗した分だけ次回獲得する', async t => {
+  const f = roomFixture(t); const ids = [];
+  for (let i = 0; i < 3; i++) ids.push((await askUser(f, 'wada', `質問${i}`)).thread);
+  const save = f.files.save.bind(f.files);
+  f.files.save = (next, options) => { if (next.id === ids[1]) throw new Error('disk full'); return save(next, options); };
+  assert.deepEqual((await f.room.claimNotifications()).map(n => n.threadId), [ids[0], ids[2]]);
+  assert.equal(f.state.warnings.length, 1);
+  assert.deepEqual(await f.room.claimNotifications(), []);
+  f.files.save = save;
+  assert.deepEqual((await f.room.claimNotifications()).map(n => n.threadId), [ids[1]]);
+  assert.deepEqual(await f.room.claimNotifications(), []);
+});
+test('#785 A4: 先行操作を待つ間に削除された定義へ通知しない', async t => {
+  const f = roomFixture(t); const { thread: id } = await askUser(f, 'wada', '質問');
+  const save = f.files.save.bind(f.files); let release;
+  f.files.save = async (next, options) => { await new Promise(resolve => { release = resolve; }); return save(next, options); };
+  const posting = post(f, f.human, '記録', id); await until(() => !!release);
+  // 通知は同一スレッドの投稿の後に進む。その待機中に定義を削除する。
+  const claiming = f.room.claimNotifications(); await new Promise(resolve => setImmediate(resolve));
+  f.state.agents = []; f.files.save = save; release(); await posting;
+  assert.deepEqual(await claiming, []);
+});
+test('#785 A6: 人向けだけ要返事を先頭にし、常駐の最大30件は更新順で選ぶ', async t => {
+  const f = roomFixture(t); const oldest = await askUser(f, 'wada', '古い質問');
+  for (let i = 0; i < 31; i++) await post(f, f.human, `新しい記録${i}`);
+  assert.equal((await f.room.list()).threads[0].id, oldest.thread);
+  const resident = await f.room.listForResident();
+  assert.equal(resident.threads.length, 30); assert.equal(resident.total, 32);
+  assert.equal(resident.threads.some(t => t.thread === oldest.thread), false);
+  assert.equal(resident.threads[0].thread, uuidOf(32));
+  assert.ok(resident.threads.every((item, i, all) => !i || all[i - 1].updatedAt >= item.updatedAt));
 });

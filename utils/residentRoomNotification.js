@@ -1,4 +1,7 @@
 'use strict';
+// クリックされるまでの自動回収を防ぎ、古い通知で参照が増え続けないようにする。
+const activeNotifications = new Set();
+const MAX_NOTIFICATIONS = 100;
 // 通知済みの保存を先に終え、再起動・並行イベントでの二重送信を防ぐ。
 async function notifyRoomReplies({ room, Notification, enabled, isVisible, announce, open, push, warn = console.warn }) {
   const notices = await room.claimNotifications();
@@ -10,9 +13,17 @@ async function notifyRoomReplies({ room, Notification, enabled, isVisible, annou
     try {
       if (Notification.isSupported()) {
         const notice = new Notification({ title, body });
-        notice.on('click', () => open(item));
-        notice.on('failed', (_event, error) => warn('Room notification:', error));
-        notice.show();
+        const release = () => activeNotifications.delete(notice);
+        notice.on('click', () => { release(); open(item); });
+        notice.on('close', release);
+        notice.on('failed', (_event, error) => { release(); warn('Room notification:', error); });
+        activeNotifications.add(notice);
+        while (activeNotifications.size > MAX_NOTIFICATIONS) {
+          const oldest = activeNotifications.values().next().value;
+          activeNotifications.delete(oldest);
+          try { oldest.close(); } catch (error) { warn('Room notification close:', error.message); }
+        }
+        try { notice.show(); } catch (error) { release(); throw error; }
       }
     } catch (error) { warn('Room notification:', error.message); }
     try { await push({ title, body: `${body}\nパソコンの相談ルームで返事をしてください`, tag: `room-${item.threadId}-${item.seq}` }); }

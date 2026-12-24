@@ -52,7 +52,7 @@
     return parts;
   }
   function deliveryNotes(message, deliveries = []) {
-    const reasons = { stopped: '停止中のため届いていません', 'not-found': '存在しない名前のため届いていません', ambiguous: '同じ名前の常駐が複数あり、宛先を決められないため届いていません', self: '自分自身のため届けません' };
+    const reasons = { stopped: '停止中のため届いていません', 'not-found': '存在しない名前のため届いていません', ambiguous: '同じ名前の常駐が複数あり、宛先を決められないため届いていません', self: '自分自身のため届けません', 'limit-reached': message.author?.kind === 'human' ? '常駐同士の会話が終了し、要返事もないため届いていません' : '常駐同士の会話が終了したため届いていません' };
     const droppedReasons = { 'recipient-stopped': '停止されたため届いていません', 'recipient-removed': '削除されたため届いていません', 'thread-stopped': 'スレッドが止められたため届いていません', 'invalid-text': '本文を届けられない形式のため届いていません' };
     return (message.mentions || []).flatMap(m => {
       const delivery = deliveries.find(d => d.kind === 'message' && d.seq === message.seq && d.to === m.id);
@@ -61,8 +61,8 @@
       return reason ? [`@${m.name} は${reason}`] : [];
     });
   }
-  // 到達した発言自体には queued が付く。記録だけになる最初の発言で区切る。
-  const recordOnly = message => (message.mentions || []).some(m => ['thread-stopped', 'limit-reached'].includes(m.status));
+  // 停止済みのスレッドだけを記録専用にする。上限後も要返事には返信できる。
+  const recordOnly = message => (message.mentions || []).some(m => m.status === 'thread-stopped');
   const threadStatus = thread => thread?.stopped ? '停止済み' : thread?.limitReached ? '上限到達' : '';
   return { blocked, roomVisible, reconcileRead, unreadCount, mentionQuery, candidates, nextCandidate, splitMentions, deliveryNotes, recordOnly, threadStatus };
 });

@@ -505,3 +505,37 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
   await expect(row).toContainText('要返事 2');
   expect(await row.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
 });
+
+// @title 短い要返事を開いて続く新着を読む
+// @step 1発言の要返事を開き、スクロール操作なしで長い新着を受ける。
+// @check 最初の発言と続く新着が既読になり、本文が末尾へ追従する。
+test('#785: 短い要返事の既読と新着への末尾追従', async ({ page }) => {
+  await mountRoom(page);
+  await page.evaluate(() => {
+    roomView.setVisible(false); roomView.element.remove(); roomView.row.remove();
+    const body = { id: 'waiting', title: '短い確認', replyCount: 1, deliveries: [], messages: [
+      { seq: 1, at: 1, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: '確認です', mentions: [], awaitUserReply: true, userReplyState: 'waiting' },
+    ] };
+    const ipc = { on() {}, async invoke(name) {
+      if (name === 'resident-room:list') return { ok: true, threads: [{ id: body.id, title: body.title, messageCount: body.messages.length, replyCount: 1, updatedAt: 1 }] };
+      if (name === 'resident-room:preview') return { ok: true, recipients: [{ id: 'haru', name: 'ハル' }], count: 1 };
+      return { ok: true, thread: structuredClone(body) };
+    } };
+    roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
+    window.appendWaitingMessage = () => {
+      body.messages.push({ seq: 2, at: 2, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: '新着の長い報告\n'.repeat(100), mentions: [] });
+      roomView.refresh();
+    };
+    document.getElementById('room-host').append(roomView.element);
+    const sidebar = document.createElement('div'); document.body.append(sidebar);
+    roomView.syncSidebar({ body: sidebar, summary: document.createElement('span'), definitions: [{ id: 'haru', name: 'ハル' }], states: new Map(), availability: { supported: true } });
+    roomView.setVisible(true);
+  });
+  const row = page.locator('#resident-room-open'), messages = page.locator('.resident-room-messages');
+  await expect(page.locator('.resident-room article')).toHaveCount(1);
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、要返事 1 件');
+  await page.evaluate(() => appendWaitingMessage());
+  await expect(page.locator('.resident-room article')).toHaveCount(2);
+  await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
+  await expect(row).toHaveAttribute('aria-label', '相談ルーム、要返事 1 件');
+});

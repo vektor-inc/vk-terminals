@@ -456,7 +456,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const gate = await ready();
     if (gate) return refuse(gate, 'list', audience);
     const agents = listDefinitions()?.agents || [];
-    const all = [...summaries.values()].map(item => listItem(item, agents)).sort((a, b) => Number(b.replyCount > 0) - Number(a.replyCount > 0) || b.updatedAt - a.updatedAt);
+    const all = [...summaries.values()].map(item => listItem(item, agents)).sort((a, b) => (audience === 'human' ? Number(b.replyCount > 0) - Number(a.replyCount > 0) : 0) || b.updatedAt - a.updatedAt);
     return { ok: true, threads: all, corrupt: [...corrupt], unavailable: [...unavailable] };
   }
 
@@ -523,20 +523,25 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     if (!definitions) return notices;
     for (const summary of summaries.values()) {
       if (!summary.replyPending || (!summary.replyUnnotified && !summary.stopped && summary.replyOwners.every(id => definitions.agents.some(a => a.id === id)))) continue;
-      await exclusive(summary.id, async () => {
-        const next = clone(await bodyOf(summary.id));
-        let changed = false;
-        const claimed = [];
-        for (const m of next.messages) {
-          if (!m.awaitUserReply || m.replyState === 'ended') continue;
-          if (next.stopped || !definitions.agents.some(a => a.id === m.author.id)) { m.replyState = 'ended'; changed = true; }
-          if (!m.replyNotified) {
-            m.replyNotified = true; changed = true;
-            if (Reply.replyState(next, m) === 'waiting' && !isStopped(m.author.id)) claimed.push({ threadId: next.id, seq: m.seq, name: definitions.agents.find(a => a.id === m.author.id)?.name || m.author.name, title: next.title, text: m.text });
+      // 1件の保存失敗で、ほかのスレッドの通知を失わない。
+      try {
+        await exclusive(summary.id, async () => {
+          const next = clone(await bodyOf(summary.id));
+          const definitions = listDefinitions();
+          if (!definitions) return;
+          let changed = false;
+          const claimed = [];
+          for (const m of next.messages) {
+            if (!m.awaitUserReply || m.replyState === 'ended') continue;
+            if (next.stopped || !definitions.agents.some(a => a.id === m.author.id)) { m.replyState = 'ended'; changed = true; }
+            if (!m.replyNotified) {
+              m.replyNotified = true; changed = true;
+              if (Reply.replyState(next, m) === 'waiting' && !isStopped(m.author.id)) claimed.push({ threadId: next.id, seq: m.seq, name: definitions.agents.find(a => a.id === m.author.id)?.name || m.author.name, title: next.title, text: m.text });
+            }
           }
-        }
-        if (changed) { await commit(next); notices.push(...claimed); }
-      });
+          if (changed) { await commit(next); notices.push(...claimed); }
+        });
+      } catch (error) { warn('Resident room notification claim:', summary.id, error.message); }
     }
     return notices;
   }

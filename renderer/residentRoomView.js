@@ -27,7 +27,7 @@
     }
     return request;
   }
-  function create({ document, ipc, storage, onOpen, onHide, confirmStop, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval }) {
+  function create({ document, ipc, storage, onOpen, onHide, confirmStop, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout }) {
     const el = (tag, className = '', text = '') => {
       const node = document.createElement(tag);
       node.className = className;
@@ -47,6 +47,7 @@
     const threadNodes = new Map(), contentKeys = new WeakMap();
     let generation = 0, timer = null, read = null, lastUnread = 0, sidebarBody = null, sidebarSummary = null;
     let loadFailed = false, targetSeq = null, hintRevision = 0;
+    let hintTimer = null, lastHintAnnouncement = '';
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
     const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), messageNodes = new Map();
     const firstUnreadBeforePost = new Map();
@@ -112,7 +113,7 @@
       rowButton.setAttribute('aria-label', `相談ルーム${replyCount ? `、要返事 ${replyCount} 件` : ''}${count ? `、新着 ${count} 件` : ''}`);
       setText(badge, count ? `新着 ${count > 99 ? '99+' : count}` : ''); setHidden(badge, !count);
       setText(summaryBadge, badge.textContent); setHidden(summaryBadge, !count);
-      setText(subtitle, result?.reason === 'room-owned-elsewhere' ? '別の起動が使用中' : threads.length ? `スレッド ${threads.length} 件・最終 ${time(threads[0].updatedAt)}` : 'まだ相談はありません');
+      setText(subtitle, result?.reason === 'room-owned-elsewhere' ? '別の起動が使用中' : threads.length ? `スレッド ${threads.length} 件・最終 ${time(Math.max(...threads.map(thread => thread.updatedAt)))}` : 'まだ相談はありません');
       if (sidebarBody && row.parentNode !== sidebarBody) sidebarBody.prepend(row);
       if (sidebarSummary && summaryBadge.parentNode !== sidebarSummary) sidebarSummary.append(summaryBadge);
       if (!visible && !lastUnread && count) announce('相談ルームに新しい発言があります');
@@ -196,7 +197,7 @@
       });
     }
     function reportVisibility() {
-      const shown = visible && current && !loadFailed && (!detail.getClientRects || detail.getClientRects().length > 0);
+      const shown = visible && current && !loadFailed && (!messages.getClientRects || messages.getClientRects().length > 0);
       ipc.send?.('resident-room:visible', shown ? selected : null);
     }
     const sizeObserver = document.defaultView?.ResizeObserver;
@@ -213,8 +214,8 @@
       band.hidden = !showBand;
       updateContent(band, JSON.stringify([current?.id, closed, showBand, current?.stopped, current?.limitReachedAtRounds, current?.maxRounds, drafts.get(selected)]), () => {
         if (!showBand) return [];
-        if (!closed) return [el('p', '', '往復の上限に達しています。要返事のある常駐への返事だけ届きます。常駐同士の会話は再開しません。')];
-        const nodes = [el('p', '', current.stopped ? 'このスレッドは止めました。以後の発言は記録だけで、誰にも届きません。続ける場合は、新しいスレッドを始めてください。' : `往復の上限（${current.limitReachedAtRounds || current.maxRounds} 往復）に達しました。以後の発言は記録だけで、誰にも届きません。続ける場合は、新しいスレッドを始めてください。`)];
+        if (!closed) return [el('p', '', '常駐同士の会話は終了しました。要返事のある常駐への返事は届きます。')];
+        const nodes = [el('p', '', current.stopped ? 'このスレッドは止めました。以後の発言は記録だけで、誰にも届きません。続ける場合は、新しいスレッドを始めてください。' : `常駐同士の会話は終了しました（上限 ${current.limitReachedAtRounds || current.maxRounds} 往復）。続ける場合は、新しいスレッドを始めてください。`)];
         if (drafts.get(selected)) nodes.push(el('p', 'resident-room-draft', `下書き（未送信）: ${drafts.get(selected)}`));
         nodes.push(button(NEW, () => select(null))); return nodes;
       });
@@ -227,17 +228,32 @@
       submit.setAttribute('aria-disabled', input.readOnly ? 'true' : 'false'); setText(submit, input.readOnly ? '送信中…' : '送信');
       updateHint(); showFailure([failures.get(selected), stopFailures.get(selected)].filter(Boolean).join('\n'));
     }
+    // 確認中は読まず、最後に確定した案内だけを入力の静穏後に知らせる。
+    function cancelHintAnnouncement() {
+      if (hintTimer !== null) cancelLater(hintTimer);
+      hintTimer = null;
+    }
+    function setHint(text, revision) {
+      setText(hint, text);
+      if (!visible || loadFailed || composing || compose.hidden || !input.value.trim() || text === lastHintAnnouncement) return;
+      hintTimer = later(() => {
+        hintTimer = null;
+        if (revision !== hintRevision || !visible || loadFailed || composing || compose.hidden || text === lastHintAnnouncement) return;
+        lastHintAnnouncement = text; announce(text);
+      }, 500);
+    }
     function updateHint() {
+      cancelHintAnnouncement();
       const revision = ++hintRevision;
       if (!current?.replyCount && !input.value.includes('@')) {
-        setText(hint, input.value ? 'この発言には @名前 がないため、誰にも届きません。' : '届けたい相手に @名前 を付けてください。');
+        setHint(input.value ? 'この発言には @名前 がないため、誰にも届きません。' : '届けたい相手に @名前 を付けてください。', revision);
         return;
       }
       setText(hint, '宛先を確認しています…');
       invoke('resident-room:preview', { threadId: selected, text: input.value }).then(result => {
         if (revision !== hintRevision) return;
         const names = (result.recipients || []).map(a => a.name).join(' と ');
-        setText(hint, !result.ok ? '宛先を確認できません。' : !names ? 'この発言は誰にも届きません。名前や停止状態を確認してください。' : `${names} に届きます。${result.count ? `${result.count} 件が返事済みになります。` : ''}`);
+        setHint(!result.ok ? '宛先を確認できません。' : !names ? 'この発言は誰にも届きません。名前や停止状態を確認してください。' : `${names} に届きます。${result.count ? `${result.count} 件が返事済みになります。` : ''}`, revision);
       });
     }
     const workStates = new Map();
@@ -263,20 +279,20 @@
         entry.notes.append(entry.workButton);
       }
     }
-    function renderReply(entry, message) {
+    function renderReply(entry, message, thread) {
       if (!message.awaitUserReply) return;
       entry.article.classList.add('has-reply');
       const state = message.userReplyState;
       const replyName = agents.find(a => a.id === message.author.id)?.name || message.author.name;
       entry.article.classList.toggle('needs-reply', state === 'waiting');
       if (!entry.reply) { entry.reply = el('div', 'resident-room-reply'); entry.article.append(entry.reply); }
-      updateContent(entry.reply, JSON.stringify([state, replyName]), () => {
+      updateContent(entry.reply, JSON.stringify([state, replyName, M.blocked(thread)]), () => {
         if (!['waiting', 'dismissed'].includes(state)) return [el('p', '', state === 'paused' ? '常駐の再開後に返事を受け付けます' : state === 'answered' ? '返事済み' : '返事の受け付けは終了しました')];
         const status = el('p', '', state === 'waiting' ? 'あなたの返事を待っています' : '返事をしない発言');
         const controls = el('div', 'resident-room-actions');
         const reply = button(`${replyName}に返事を書く`, () => {
           const mention = '@' + replyName;
-          if (!M.splitMentions(input.value, [{ name: replyName }]).some(p => p.mention)) input.value = `${mention} ${input.value}`;
+          if (!M.splitMentions(input.value, agents).some(p => p.mention && p.text.toLowerCase() === mention.toLowerCase())) input.value = `${mention} ${input.value}`;
           drafts.set(selected, input.value); updateHint(); input.focus();
         });
         const toggle = button(state === 'waiting' ? '返事をしない' : '要返事に戻す', async () => {
@@ -286,11 +302,21 @@
           toggle.disabled = false;
           if (selected !== id || generation !== revision || !visible) return;
           if (!response.ok) { showFailure(response.message); return; }
-          message.userReplyState = state === 'waiting' ? 'dismissed' : 'waiting';
-          renderReply(entry, message); entry.replyToggle?.focus(); requestRefresh();
+          const activeThread = current;
+          const activeMessage = activeThread?.messages.find(item => item.seq === message.seq);
+          if (!activeMessage) return;
+          const nextState = state === 'waiting' ? 'dismissed' : 'waiting';
+          // 応答待ちの再描画ですでに反映された件数は二重に増減しない。
+          if (['waiting', 'dismissed'].includes(activeMessage.userReplyState) && activeMessage.userReplyState !== nextState) {
+            activeMessage.userReplyState = nextState;
+            activeThread.replyCount = Math.max(0, (activeThread.replyCount || 0) + (state === 'waiting' ? -1 : 1));
+          }
+          for (const item of activeThread.messages) renderReply(messageNodes.get(item.seq), item, activeThread);
+          renderComposer(); entry.replyToggle?.focus(); requestRefresh();
         });
         entry.replyToggle = toggle;
-        controls.append(reply, toggle); return [status, controls];
+        if (!M.blocked(thread)) controls.append(reply);
+        controls.append(toggle); return [status, controls];
       });
     }
     function renderMessages(thread, opening) {
@@ -310,12 +336,13 @@
         unreadBoundary = firstUnreadBeforePost.get(thread.id) ?? (readCount + 1);
       }
       reopenPending = false;
-      let record = false, previousDay = '';
+      let record = false, limited = false, previousDay = '';
       for (const message of thread.messages) {
         const day = new Date(message.at).toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric' });
         let entry = messageNodes.get(message.seq);
         if (!entry) {
           if (day !== previousDay) messages.append(el('div', 'resident-room-divider', day));
+          if (!limited && (message.mentions || []).some(m => m.status === 'limit-reached')) messages.append(el('div', 'resident-room-divider', '常駐同士の会話は終了しました'));
           if (M.recordOnly(message) && !record) messages.append(el('div', 'resident-room-divider', 'ここから先は記録だけで、誰にも届きません'));
           const article = el('article', `resident-room-message${message.author.kind === 'human' ? ' is-human' : ''}`); article.dataset.seq = message.seq;
           const meta = el('header'); const at = el('time', '', time(message.at)); at.dateTime = new Date(message.at).toISOString(); at.title = new Date(message.at).toLocaleString('ja-JP');
@@ -336,10 +363,10 @@
           previousDay = day;
           continue;
         }
-        renderReply(entry, message);
+        renderReply(entry, message, thread);
         const notes = M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
         if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', '', n))); entry.noteKey = key; }
-        record ||= M.recordOnly(message); previousDay = day;
+        record ||= M.recordOnly(message); limited ||= (message.mentions || []).some(m => m.status === 'limit-reached'); previousDay = day;
       }
       current = thread;
       if (opening && targetSeq === null) targetSeq = thread.messages.find(m => m.userReplyState === 'waiting')?.seq || null;
@@ -355,7 +382,8 @@
     }
     // 失敗した選択に前の本文や操作を関連付けず、下書きは元のキーに残す。
     function clearFailedThread() {
-      loadFailed = true;
+      loadFailed = true; hintRevision++; cancelHintAnnouncement();
+      ipc.send?.('resident-room:visible', null);
       current = null; currentId = null; messageNodes.clear();
       const selectedThread = threads.find(thread => thread.id === selected);
       setText(title, selectedThread?.title || NEW);
@@ -399,12 +427,11 @@
           const position = renderMessages(response.thread, currentId !== id); renderComposer();
           reportVisibility();
           // 入力欄・帯・新着ボタンを反映した最終の高さで位置を決め、読む前の既読化を防ぐ。
-          if (position === 'reply') {
-            messageNodes.get(targetSeq)?.article.scrollIntoView({ block: 'start' });
-            targetSeq = null; scrollPosition = messages.scrollTop; followBottom = false;
-          } else if (position === 'unread') {
-            messages.scrollTop += unreadDivider.getBoundingClientRect().top - messages.getBoundingClientRect().top - messages.clientTop;
-            // 短い未読を読み終えた位置なら追従する。非表示の高さ0は末尾とみなさない。
+          if (position === 'reply' || position === 'unread') {
+            if (position === 'reply') {
+              messageNodes.get(targetSeq)?.article.scrollIntoView({ block: 'start' }); targetSeq = null;
+            } else messages.scrollTop += unreadDivider.getBoundingClientRect().top - messages.getBoundingClientRect().top - messages.clientTop;
+            // 短い本文を読み終えた位置なら追従する。非表示の高さ0は末尾とみなさない。
             scrollPosition = messages.scrollTop;
             followBottom = messages.clientHeight > 0 && (!messages.getClientRects || messages.getClientRects().length > 0) && atBottom();
             markRead(); scrollPosition = messages.scrollTop;
@@ -431,7 +458,7 @@
     const requestRefresh = createRefreshQueue(refresh);
     function select(id) {
       ipc.send?.('resident-room:visible', null);
-      loadFailed = false;
+      loadFailed = false; cancelHintAnnouncement(); lastHintAnnouncement = '';
       generation++; hintRevision++; focusPending = true; explicitNew = id === null; selected = id; current = null; showFailure(''); closeOptions(); section.classList.add('show-detail');
       contentKeys.delete(messages);
       if (id === null) renderNew(); else messages.replaceChildren(el('p', '', '読み込んでいます…')); messageNodes.clear(); currentId = null;
@@ -516,8 +543,8 @@
       input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px';
     });
     input.addEventListener('click', () => { escaped = false; updateOptions(); });
-    input.addEventListener('compositionstart', () => { composing = true; });
-    input.addEventListener('compositionend', () => { composing = false; updateOptions(); });
+    input.addEventListener('compositionstart', () => { composing = true; hintRevision++; cancelHintAnnouncement(); });
+    input.addEventListener('compositionend', () => { composing = false; updateHint(); updateOptions(); });
     input.addEventListener('keydown', event => {
       if (composing || event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); post(); return; }
@@ -557,6 +584,7 @@
       setVisible(value) {
         if (visible === value) return;
         if (!value) { rememberPosition(); ipc.send?.('resident-room:visible', null); }
+        hintRevision++; cancelHintAnnouncement();
         visible = value; focusPending = value; generation++; syncSidebar(); closeOptions();
         if (timer) cancel(timer); timer = null;
         if (value) { reopenPending = true; restorePosition(); timer = every(requestRefresh, 5000); requestRefresh(); }

@@ -23,3 +23,28 @@ for (const mode of ['visible', 'disabled', 'notify']) test(`要返事の通知: 
     shown[0].handlers.click(); assert.deepEqual(opened, [item]);
   }
 });
+
+test('#785 A5: 通知の参照を上限まで保ち、click・close・failedで解放する', async () => {
+  const fs = require('node:fs'), vm = require('node:vm'); const sets = [];
+  class TrackedSet extends Set { constructor() { super(); sets.push(this); } }
+  const context = { module: { exports: {} }, Set: TrackedSet, console };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../utils/residentRoomNotification'), 'utf8'), context);
+  const shown = [], opened = [], warnings = [];
+  class Notice {
+    static isSupported() { return true; }
+    constructor() { this.handlers = {}; }
+    on(event, fn) { this.handlers[event] = fn; }
+    show() { shown.push(this); }
+    close() { this.handlers.close?.(); }
+  }
+  let notices = Array.from({ length: 105 }, (_, seq) => ({ threadId: 'a', seq, name: 'ハル', title: '相談', text: '質問' }));
+  await context.module.exports.notifyRoomReplies({ room: { async claimNotifications() { return notices; } }, Notification: Notice,
+    enabled: () => true, isVisible: () => false, announce() {}, open: item => opened.push(item), push: async () => {}, warn: (...args) => warnings.push(args) });
+  const retained = sets[0]; assert.ok(retained, 'モジュール内で参照を保つ'); assert.equal(retained.size, 100);
+  assert.equal(retained.has(shown[0]), false); assert.equal(retained.has(shown[104]), true);
+  shown[104].handlers.click(); assert.equal(retained.has(shown[104]), false); assert.equal(opened[0].seq, 104);
+  shown[103].handlers.close(); assert.equal(retained.has(shown[103]), false);
+  shown[102].handlers.failed(null, 'failure'); assert.equal(retained.has(shown[102]), false); assert.equal(warnings.length, 1);
+  // 他のテストへ通知を持ち越さない。
+  for (const notice of [...retained]) notice.close(); assert.equal(retained.size, 0);
+});

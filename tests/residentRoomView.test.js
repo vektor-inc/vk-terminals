@@ -19,7 +19,7 @@ function fixture(saved = null, overrides = {}) {
       classList: { add() {}, remove() {}, toggle() {} },
       append(...items) { for (const item of items) { if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item); item.parentNode = this; this.children.push(item); } },
       prepend(item) { item.parentNode = this; this.children.unshift(item); },
-      replaceChildren(...items) { this.children = []; this.append(...items); },
+      replaceChildren(...items) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...items); },
       getAttribute(k) { return this.attrs[k]; },
       insertBefore(item, before) { if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item); item.parentNode = this; const i = this.children.indexOf(before); this.children.splice(i < 0 ? this.children.length : i, 0, item); },
       remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(n => n !== this); this.parentNode = null; },
@@ -32,12 +32,12 @@ function fixture(saved = null, overrides = {}) {
       async fire(k, event = {}) { for (const fn of this.listeners[k] || []) await fn(event); },
     }; nodes.push(node); return node;
   } };
-  const pending = [], handlers = {}; let ticks = 0, cleared = 0, intervalCallback;
-  const view = create({ document: doc, ipc: { on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => name === 'resident-room:preview' ? Promise.resolve({ ok: true, recipients: [], count: 0 }) : new Promise(resolve => pending.push({ name, value, resolve })) },
+  const pending = [], handlers = {}, sent = []; let ticks = 0, cleared = 0, intervalCallback;
+  const view = create({ document: doc, ipc: { send: (name, value) => sent.push({ name, value }), on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => name === 'resident-room:preview' ? Promise.resolve(overrides.preview ? overrides.preview(value) : { ok: true, recipients: [], count: 0 }) : new Promise(resolve => pending.push({ name, value, resolve })) },
     storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
     setInterval(fn) { intervalCallback = fn; ticks++; return ticks; }, clearInterval() { cleared++; }, ...overrides,
   });
-  return { view, nodes, pending, handlers, doc, tick: () => intervalCallback(), counters: () => ({ ticks, cleared }) };
+  return { view, nodes, pending, handlers, sent, doc, tick: () => intervalCallback(), counters: () => ({ ticks, cleared }) };
 }
 const pause = () => new Promise(resolve => setTimeout(resolve, 110));
 test('表示中だけ5秒の再確認を持ち、閉じた後の読み取りは画面へ反映しない', async () => {
@@ -933,7 +933,7 @@ test('作業ペインの状態通知は開いた記録を直接更新し、閉�
 });
 
 test('要返事: 件数の読み上げ・返事を書く下書き保持・辞退と戻す操作のフォーカス', async () => {
-  const f = fixture('{}'); f.view.setVisible(true); await pause();
+  const f = fixture('{}'); setReplyAgents(f); f.view.setVisible(true); await pause();
   const listed = { ok: true, threads: [{ id: 'a', title: '確認', updatedAt: 1, messageCount: 1, replyCount: 1 }] };
   await answer(f, 'resident-room:list', listed);
   const body = { ...thread('a'), replyCount: 1 };
@@ -964,4 +964,128 @@ test('要返事: 相談ルームをしまったまま常駐を停止しても件
   snapshot.states.set('haru', { stopped: true }); f.view.syncSidebar(snapshot); await pause();
   await answer(f, 'resident-room:list', { ...listed, threads: [{ ...listed.threads[0], replyCount: 0 }] });
   assert.ok(!row.attrs['aria-label'].includes('要返事'));
+});
+
+// #785 のレビュー再現は、既読・宛先・上限・通知を画面の IPC 境界で確かめる。
+function setReplyAgents(f, names = ['ハル', 'ハルカ', 'ハル カ']) {
+  f.view.syncSidebar({ body: f.doc.createElement('div'), summary: f.doc.createElement('span'), availability: { supported: true },
+    definitions: names.map((name, i) => ({ id: i ? `other-${i}` : 'haru', name })), states: new Map() });
+}
+function replyBody(extra = {}) {
+  const body = { ...thread('a'), replyCount: 1, ...extra };
+  Object.assign(body.messages[0], { awaitUserReply: true, userReplyState: 'waiting', author: { kind: 'resident', id: 'haru', name: 'ハル' } });
+  return body;
+}
+const replyListing = { ...listing, threads: [{ ...listing.threads[0], replyCount: 1 }] };
+const attached = node => { while (node.parentNode) node = node.parentNode; return node.tag === 'section'; };
+test('#785 A1: 短い要返事を開くと既読になり、続く新着にも追従する。非表示では既読にしない', async () => {
+  for (const shown of [true, false]) {
+    const f = fixture('{}'); setReplyAgents(f);
+    const messages = byClass(f, 'resident-room-messages');
+    Object.assign(messages, { scrollHeight: 100, clientHeight: shown ? 300 : 0, scrollTop: 0, getClientRects: () => shown ? [{}] : [] });
+    await openThread(f, replyListing, replyBody());
+    assert.equal(f.view.row.children[0].attrs['aria-label'].includes('新着'), !shown);
+    const body = replyBody(); body.messages.push({ ...thread('a').messages[0], seq: 2 });
+    messages.scrollHeight = 600;
+    await refreshThread(f, { ...replyListing, threads: [{ ...replyListing.threads[0], messageCount: 2 }] }, body);
+    assert.equal(f.view.row.children[0].attrs['aria-label'].includes('新着'), !shown);
+    if (shown) assert.equal(messages.scrollTop, 600);
+    f.view.setVisible(false);
+  }
+});
+for (const [draft, expected] of [
+  ['@ハルカ 下書き', '@ハル @ハルカ 下書き'], ['@ハル カ 下書き', '@ハル @ハル カ 下書き'],
+  ['@ハル 下書き', '@ハル 下書き'], ['（@ハル）下書き', '（@ハル）下書き'],
+  ['a@ハル 下書き', '@ハル a@ハル 下書き'], ['@ハル\n下書き', '@ハル\n下書き'],
+]) test(`#785 A2/U1: 最長一致の宛先を保って返事を書く ${JSON.stringify(draft)}`, async () => {
+  const f = fixture(); setReplyAgents(f); await openThread(f, replyListing, replyBody());
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = draft; await input.fire('input');
+  await f.nodes.find(n => n.textContent === 'ハルに返事を書く').fire('click');
+  assert.equal(input.value, expected); assert.equal(f.doc.activeElement, input);
+  f.view.setVisible(false);
+});
+test('#785 A3: 上限後の最後の辞退で返事を書くを消し、戻すと入力と操作が復帰する', async () => {
+  const f = fixture(); setReplyAgents(f);
+  const limitedBody = () => {
+    const body = replyBody({ limitReached: true, maxRounds: 3 });
+    body.messages.push({ ...body.messages[0], seq: 2, userReplyState: 'dismissed', author: { kind: 'resident', id: 'other-1', name: 'ハルカ' } });
+    return body;
+  };
+  await openThread(f, replyListing, limitedBody());
+  await refreshThread(f, replyListing, limitedBody());
+  const change = async (text, dismissed) => {
+    const button = f.nodes.find(n => attached(n) && n.textContent === text);
+    const operation = button.fire('click'); const call = f.pending.shift(); call.resolve({ ok: true }); await operation;
+    const body = limitedBody(); body.replyCount = dismissed ? 0 : 1;
+    body.messages[0].userReplyState = dismissed ? 'dismissed' : 'waiting';
+    await pause(); await answer(f, 'resident-room:list', { ...replyListing, threads: [{ ...replyListing.threads[0], replyCount: body.replyCount }] });
+    await answer(f, 'resident-room:read', { ok: true, thread: body });
+  };
+  await change('返事をしない', true);
+  assert.equal(f.nodes.find(n => n.tag === 'form').hidden, true);
+  assert.equal(f.nodes.some(n => attached(n) && n.textContent.endsWith('に返事を書く')), false);
+  assert.equal(f.doc.activeElement.textContent, '要返事に戻す');
+  await change('要返事に戻す', false);
+  assert.equal(f.nodes.find(n => n.tag === 'form').hidden, false);
+  assert.ok(f.nodes.some(n => attached(n) && n.textContent === 'ハルに返事を書く'));
+  f.view.setVisible(false);
+});
+test('#785 U2: 上限後の返事を記録だけと表示せず、届かない宛先へ理由を出す', async () => {
+  const f = fixture(); setReplyAgents(f); const body = replyBody({ limitReached: true, maxRounds: 3 });
+  body.messages.push({ seq: 2, at: 2, author: { kind: 'human' }, text: '@ハル @ハルカ 回答',
+    mentions: [{ id: 'haru', name: 'ハル', status: 'queued' }, { id: 'other-1', name: 'ハルカ', status: 'limit-reached' }] });
+  await openThread(f, replyListing, body);
+  assert.ok(f.nodes.some(n => attached(n) && n.textContent.includes('常駐同士の会話は終了しました')));
+  assert.equal(f.nodes.some(n => attached(n) && n.className === 'resident-room-divider' && n.textContent.includes('誰にも届きません')), false);
+  assert.equal(byClass(f, 'resident-room-band').children.some(n => n.textContent.includes('誰にも届きません')), false);
+  assert.ok(f.nodes.some(n => attached(n) && n.textContent === '@ハルカ は常駐同士の会話が終了し、要返事もないため届いていません'));
+  f.view.setVisible(false);
+});
+test('#785 A6: 要返事を先頭に表示しても最終時刻は全スレッドの最大値', async () => {
+  const f = fixture();
+  const threads = [{ ...listing.threads[0], replyCount: 1, updatedAt: 1 }, { ...listing.threads[1], updatedAt: 3600000 }];
+  await openThread(f, { ...listing, threads }, thread('a'));
+  assert.ok(byClass(f, 'resident-room-row-sub').textContent.endsWith(new Date(3600000).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })));
+  f.view.setVisible(false);
+});
+test('#785 U3: 入力が落ち着いた宛先と件数だけ読み上げ、再確認と古い応答は繰り返さない', async () => {
+  const spoken = [], scheduled = new Map(); let nextTimer = 0, preview = { ok: true, recipients: [{ name: 'ハル' }], count: 1 };
+  const f = fixture('{}', { announce: text => spoken.push(text), preview: () => preview,
+    setTimeout(fn) { scheduled.set(++nextTimer, fn); return nextTimer; }, clearTimeout(id) { scheduled.delete(id); } });
+  const settle = () => { const jobs = [...scheduled.values()]; scheduled.clear(); jobs.forEach(fn => fn()); };
+  setReplyAgents(f); await openThread(f, replyListing, replyBody()); spoken.length = 0;
+  const input = f.nodes.find(n => n.tag === 'textarea');
+  input.value = '返'; await input.fire('input'); input.value = '返事'; await input.fire('input');
+  assert.deepEqual(spoken, []); settle();
+  assert.deepEqual(spoken, ['ハル に届きます。1 件が返事済みになります。']);
+  await refreshThread(f, replyListing, replyBody()); settle(); assert.equal(spoken.length, 1);
+  preview = { ok: true, recipients: [{ name: 'ハル' }], count: 2 }; input.value = '返事追加'; await input.fire('input'); settle();
+  assert.equal(spoken.at(-1), 'ハル に届きます。2 件が返事済みになります。');
+  preview = { ok: true, recipients: [{ name: 'ハルカ' }], count: 0 }; input.value = '@ハルカ 返事'; await input.fire('input'); settle();
+  assert.equal(spoken.at(-1), 'ハルカ に届きます。');
+  preview = { ok: true, recipients: [], count: 0 }; input.value = '@不明'; await input.fire('input'); settle();
+  assert.ok(spoken.at(-1).includes('誰にも届きません'));
+  const count = spoken.length; let resolveOld;
+  preview = new Promise(resolve => { resolveOld = resolve; }); input.value = '古い返事'; await input.fire('input');
+  preview = { ok: true, recipients: [{ name: 'ハルカ' }], count: 3 }; input.value = '新しい返事'; await input.fire('input');
+  resolveOld({ ok: true, recipients: [{ name: '古い宛先' }], count: 9 }); await Promise.resolve(); await Promise.resolve(); settle();
+  assert.equal(spoken.length, count + 1); assert.equal(spoken.at(-1), 'ハルカ に届きます。3 件が返事済みになります。');
+  await input.fire('compositionstart'); input.value = '変換中'; await input.fire('input'); settle(); assert.equal(spoken.length, count + 1);
+  await input.fire('compositionend'); f.view.setVisible(false); await Promise.resolve(); settle(); assert.equal(spoken.length, count + 1);
+});
+test('#785 U4: 読み取り失敗中は通知し、復旧しても同じ発言を再通知しない', async () => {
+  const { notifyRoomReplies } = require('../utils/residentRoomNotification');
+  const f = fixture(); setReplyAgents(f); await openThread(f, replyListing, replyBody());
+  const visible = () => f.sent.filter(s => s.name === 'resident-room:visible').at(-1)?.value;
+  assert.equal(visible(), 'a');
+  f.view.refresh(); await pause(); await answer(f, 'resident-room:list', replyListing);
+  await answer(f, 'resident-room:read', { ok: false, message: '一時的な失敗' });
+  assert.equal(visible(), null);
+  let claimed = false; const shown = [];
+  const deps = { room: { async claimNotifications() { if (claimed) return []; claimed = true; return [{ threadId: 'a', seq: 2, name: 'ハル', title: '相談', text: '質問' }]; } },
+    Notification: class { static isSupported() { return true; } on() {} show() { shown.push(1); } }, enabled: () => true, isVisible: id => visible() === id, announce() {}, open() {}, push: async () => {} };
+  await notifyRoomReplies(deps); assert.equal(shown.length, 1);
+  await refreshThread(f, replyListing, replyBody()); assert.equal(visible(), 'a');
+  await notifyRoomReplies(deps); assert.equal(shown.length, 1);
+  f.view.setVisible(false);
 });

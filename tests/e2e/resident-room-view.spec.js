@@ -570,6 +570,10 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
       body.messages.push({ seq: body.messages.length + 1, at: 2, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: '続く新着\n'.repeat(50), mentions: [] });
       await roomView.refresh();
     };
+    window.prepareReplyRemoval = async () => {
+      body.limitReached = false;
+      await roomView.refresh();
+    };
     window.answerFocusedReply = async () => {
       body.messages[7].userReplyState = 'answered'; body.replyCount = 0;
       await roomView.refresh();
@@ -642,7 +646,13 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
   await expect.poll(() => page.evaluate(() => replyScrollReads)).toBeGreaterThan(readsBeforeScrollRefresh);
   expect(await messages.evaluate(node => node.scrollTop)).toBe(readingPosition);
   await expect(message.getByRole('button', { name: '返事をしない', exact: true })).toBeFocused();
-  // #785 U7: 画面外の選択中ボタンが消えても、同じ発言へ選択だけ移し位置は保つ。
+  // #785 U7: 選択中ボタンが消えても同じ発言へ選択を移し、外枠と一覧の位置を保つ。
+  await page.evaluate(() => prepareReplyRemoval());
+  await message.getByRole('button', { name: '返事をしない', exact: true }).evaluate(node => {
+    const article = node.closest('article'), container = article.closest('.resident-room-messages');
+    container.scrollTop += article.getBoundingClientRect().top - container.getBoundingClientRect().top - container.clientTop;
+    node.focus({ preventScroll: true }); container.dispatchEvent(new Event('scroll'));
+  });
   const beforeRemoval = await messages.evaluate(node => node.scrollTop);
   await page.evaluate(() => answerFocusedReply());
   await expect(message).toBeFocused();

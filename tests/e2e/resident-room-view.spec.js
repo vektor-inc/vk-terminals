@@ -748,3 +748,48 @@ test('#785: 短い要返事の既読と新着への末尾追従', async ({ page 
   await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
   await expect(row).toHaveAttribute('aria-label', '相談ルーム、要返事 1 件');
 });
+
+// @title #796 配達待ちの注記から常駐ペインを確認する
+// @step 隔離HOMEに5分超の相談と入力中の偽CLIを用意し、しまった状態の件数からペインを開く。
+// @check 実IPC・描画・ペイン切替を通し、下書き・フォーカスを保持して配達後に注記と件数を消す。
+test('claude: #796 配達待ちをサイドバーで見つけ、常駐ペインを開いて相談へ戻る', async () => {
+  test.setTimeout(180000);
+  let running;
+  const id = '00000000-0000-4000-8000-000000000796';
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'room-delivery-wait-', isolatedProfile: true,
+      config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome, notifyOnWaiting: false }),
+      seedHome: home => {
+        seedRoom(home, [{ id: 'delay-haru', name: 'ハル', role: '相談', persona: '丁寧', engine: 'claude', model: 'sonnet', knowledge: [] }]);
+        // 偽CLIの入力欄だけを保留状態で開始する。実データと実CLIには触れない。
+        const cli = path.join(home.tmpHome, 'bin', 'claude');
+        fs.writeFileSync(cli, fs.readFileSync(cli, 'utf8').replace("let typed = '';", "let typed = '保留中の入力';"), { mode: 0o755 });
+        const at = Date.now() - 360000, folder = path.join(home.configDir, 'resident-agents');
+        fs.mkdirSync(folder, { recursive: true });
+        fs.writeFileSync(path.join(folder, `room-${id}.json`), JSON.stringify({ version: 1, id, title: '配達待ちの相談', createdAt: at, updatedAt: at, stopped: false, limitReached: false, countedMessages: 0,
+          participants: ['delay-haru'], messages: [{ seq: 1, at, counted: false, author: { kind: 'human', name: '利用者' }, text: '@ハル 相談', mentions: [{ id: 'delay-haru', name: 'ハル', status: 'queued' }] }],
+          deliveries: [{ key: 'm1:delay-haru', seq: 1, to: 'delay-haru', kind: 'message', state: 'unread', at }] }), { mode: 0o600 });
+      },
+    });
+    const { win } = running;
+    await win.evaluate(() => setSidebarOpen(true));
+    const sidebar = win.locator('#resident-room-open');
+    await expect(sidebar).toContainText('配達待ち 1', { timeout: 60000 });
+    await sidebar.click();
+    const room = win.locator('.resident-room'), wait = room.locator('.resident-room-delivery-wait');
+    await expect(wait).toContainText('書きかけの文字', { timeout: 60000 });
+    const input = room.locator('textarea'); await input.fill('相談の下書き');
+    const open = wait.getByRole('button', { name: 'ハルの常駐ペインを開く' });
+    await open.focus();
+    await expect.poll(() => open.evaluate(node => document.activeElement === node)).toBe(true);
+    await open.click();
+    await expect(room).not.toBeVisible();
+    await sidebar.click();
+    await expect(input).toHaveValue('相談の下書き');
+    const state = await win.evaluate(async () => (await VKIpc.invoke('resident-agents:states')).find(s => s.id === 'delay-haru'));
+    await win.evaluate(termId => VKIpc.send('terminal:input', termId, '\r'), state.termId);
+    await expect(wait).toHaveCount(0, { timeout: 60000 });
+    await expect(sidebar).not.toContainText('配達待ち');
+    await expect(input).toHaveValue('相談の下書き');
+  } finally { if (running) await closeApp(running); }
+});

@@ -530,7 +530,7 @@ ipcMain.handle('resident-agents:remove', async (event, id) => {
       try { require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR).remove(id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
     }
     reconcileResidents({ cleanup: true });
-    try { await processRoomReplyNotifications(); } catch (error) { console.warn('Room reply cleanup:', error.message); }
+    try { await processRoomNotifications(); } catch (error) { console.warn('Room reply cleanup:', error.message); }
     notifyResidentDefinitionsChanged();
   }
   return result;
@@ -938,7 +938,7 @@ const residentRoom = require('./utils/residentRoom').createResidentRoom({
   deliver: deliverResidentNotice,
   maxRounds: () => (liveConfig ? liveConfig.residentRoomMaxRounds : undefined),
   stopMark: id => (residentRuntime ? residentRuntime.stopRevision(id) : 0),
-  notify: ({ threadId }) => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:changed', { threadId }); processRoomReplyNotifications().catch(error => console.warn('Room notification:', error.message)); },
+  notify: ({ threadId }) => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:changed', { threadId }); processRoomNotifications().catch(error => console.warn('Room notification:', error.message)); },
 });
 const residentPaneWatch = require('./utils/residentPaneWatch').createResidentPaneWatch({
   files: require('./utils/residentPaneWatch').createWatchFiles(DATA_DIR),
@@ -1737,8 +1737,9 @@ async function sendPushNotificationToAllSubscriptions(payload) {
   }
 }
 
-async function processRoomReplyNotifications() {
-  await require('./utils/residentRoomNotification').notifyRoomReplies({
+async function processRoomNotifications(delay = false) {
+  const { notifyRoomReplies, notifyRoomDelays } = require('./utils/residentRoomNotification');
+  await (delay ? notifyRoomDelays : notifyRoomReplies)({
     room: residentRoom, Notification,
     enabled: () => usageConfig().notifyOnWaiting !== false,
     isVisible: id => win && !win.isDestroyed() && win.isFocused() && win.isVisible() && visibleResidentRoom === id,
@@ -4242,8 +4243,8 @@ function startResidents() {
   residentTimer = setInterval(() => {
     residentRuntime.tick().catch(error => console.error('Resident tick:', error.message));
     residentPaneWatch.pump();
-    processRoomReplyNotifications().catch(error => console.warn('Room notification:', error.message));
-    residentRoom.pump().catch(error => console.error('Resident room:', error.message)); // 待機中になった常駐へ、相談ルームの未読を届ける。
+    processRoomNotifications().catch(error => console.warn('Room notification:', error.message));
+    residentRoom.pump().then(() => processRoomNotifications(true)).catch(error => console.error('Resident room:', error.message)); // 待機中になった常駐へ、相談ルームの未読を届ける。
   }, 2000);
 }
 // 定義の調停。cleanup、または定義を読めない状態から読めるようになったときは、調停（定義の削除によるペインの終了・手放しを含む）のあとに、残ったペインの手放しを行う。
@@ -4327,14 +4328,21 @@ ipcMain.handle('resident-room:preview', (event, request) => {
   assertResidentDefinitionSender(event);
   return residentRoom.preview(request?.threadId, request?.text);
 });
+function showRoomResidentPane(residentId) {
+  const state = residentRuntime?.states().find(s => s.id === residentId);
+  if (!state?.termId || !ptys.has(String(state.termId))) return { ok: false, message: '常駐ペインはまだ開けません' };
+  win?.webContents.send('terminal:show-resident-response', { termId: String(state.termId) });
+  return { ok: true, residentId };
+}
+ipcMain.handle('resident-room:delivery-wait-pane', async (event, request) => {
+  assertResidentDefinitionSender(event);
+  const result = await residentRoom.deliveryWaitAction(request || {});
+  return result.ok ? showRoomResidentPane(result.residentId) : result;
+});
 ipcMain.handle('resident-room:response', async (event, request) => {
   assertResidentDefinitionSender(event);
   const result = await residentRoom.responseAction(request || {});
-  if (result.ok && request?.action === 'pane') {
-    const state = residentRuntime?.states().find(s => s.id === result.residentId);
-    if (!state?.termId || !ptys.has(String(state.termId))) return { ok: false, message: '常駐のペインを表示できませんでした。' };
-    win?.webContents.send('terminal:show-resident-response', { termId: String(state.termId) });
-  }
+  if (result.ok && request?.action === 'pane') return showRoomResidentPane(result.residentId);
   return result;
 });
 ipcMain.handle('resident-room:dismiss', (event, request) => {

@@ -8,6 +8,7 @@
 //   - 読み直すときに確かめるのは、定義の記録などと同じ、ファイルの形式・持ち主・アクセス権。本文を読む経路と、要約を採用する経路の、どちらでも同じ検査を通す。
 //   - 読めない理由は 3 つに分ける: 形式・検査の拒否（kind: corrupt。一覧から外して報告するだけで、上書き・削除しない）、
 //     ファイルが無い（kind: missing）、一時的な入出力の失敗（kind: temporary。壊れたものとは扱わず、次の読み込みで直る）。
+const Delay = require('./residentRoomDelay');
 const NoReply = require('./residentRoomNoReply');
 const { replyState } = require('./residentRoomReply');
 const fs = require('node:fs');
@@ -47,8 +48,9 @@ function normalizeDelivery(item, messageCount) {
     || !DELIVERY_STATES.includes(item.state) || !isTime(item.at) || (item.kind === 'message' && !(Number.isSafeInteger(item.seq) && item.seq >= 1 && item.seq <= messageCount))
     || !(item.reason === undefined || typeof item.reason === 'string') || !(item.doneAt === undefined || isTime(item.doneAt)) || !(item.stop === undefined || isCount(item.stop))) fail();
   // stop: 受け付けた時点の、宛先が停止された回数（常駐の運用記録の stopCount）。配達の直前に、いまの回数と比べる。無いものは 0 として扱う。
+  if (item.deliveryWaitAt !== undefined && !isTime(item.deliveryWaitAt)) fail();
   const noReply = NoReply.normalize(item.noReply);
-  return { ...(noReply ? { noReply } : {}), key: item.key, to: item.to, kind: item.kind, ...(item.kind === 'message' ? { seq: item.seq } : {}), state: item.state, at: item.at, ...(item.stop ? { stop: item.stop } : {}),
+  return { ...(item.deliveryWaitAt ? { deliveryWaitAt: item.deliveryWaitAt } : {}), ...(noReply ? { noReply } : {}), key: item.key, to: item.to, kind: item.kind, ...(item.kind === 'message' ? { seq: item.seq } : {}), state: item.state, at: item.at, ...(item.stop ? { stop: item.stop } : {}),
     ...(item.reason ? { reason: item.reason.slice(0, 100) } : {}), ...(item.doneAt ? { doneAt: item.doneAt } : {}) };
 }
 
@@ -71,6 +73,7 @@ function validateThread(value, id) {
     if (message.awaitUserReply !== undefined && typeof message.awaitUserReply !== 'boolean') fail();
     if (message.replyState !== undefined && !['waiting', 'dismissed', 'ended'].includes(message.replyState)) fail();
     if (message.replySeq !== undefined && (!Number.isSafeInteger(message.replySeq) || message.replySeq < 1 || message.replySeq > value.messages.length)) fail();
+    if (message.deliveryDelayNotified !== undefined && typeof message.deliveryDelayNotified !== 'boolean') fail();
     if (message.replyNotified !== undefined && typeof message.replyNotified !== 'boolean') fail();
     const author = message.author;
     if (!author || !['resident', 'human', 'system'].includes(author.kind) || !isName(author.name) || (author.kind === 'resident' && !(typeof author.id === 'string' && author.id && author.id.length <= MAX_NAME_CHARS))) fail();
@@ -81,7 +84,7 @@ function validateThread(value, id) {
       if (!mention || !isName(mention.name) || !MENTION_STATUSES.includes(mention.status) || !(mention.id === undefined || mention.id === null || (typeof mention.id === 'string' && mention.id))) fail();
       return { name: mention.name, ...(mention.id ? { id: mention.id } : {}), status: mention.status };
     });
-    return { seq: message.seq, at: message.at, author: author.kind !== 'resident' ? { kind: author.kind, name: author.name } : { kind: 'resident', id: author.id, name: author.name }, text: checked.text, mentions, counted: message.counted,
+    return { ...(message.deliveryDelayNotified === true ? { deliveryDelayNotified: true } : {}), seq: message.seq, at: message.at, author: author.kind !== 'resident' ? { kind: author.kind, name: author.name } : { kind: 'resident', id: author.id, name: author.name }, text: checked.text, mentions, counted: message.counted,
       ...(message.awaitUserReply && author.kind === 'resident' ? { awaitUserReply: true, replyState: message.replyState || 'waiting', ...(message.replySeq ? { replySeq: message.replySeq } : {}), replyNotified: message.replyNotified === true } : {}),
       ...(author.kind === 'system' && message.workPane && THREAD_ID.test(message.workPane.key) && /^[1-9][0-9]{0,8}$/.test(message.workPane.pane)
         && typeof message.workPane.purpose === 'string' && message.workPane.purpose.length <= 160
@@ -121,7 +124,18 @@ function summarize(thread) {
     const known = unread.get(item.to);
     if (known === undefined || item.at < known) unread.set(item.to, item.at);
   }
-  return { responsePending: thread.deliveries.some(d => d.noReply?.state === 'watching'), noReplyCount: thread.deliveries.filter(NoReply.visible).length, id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt, messageCount: thread.messages.length, countedMessages: thread.countedMessages,
+  // 一発言の最古の宛先だけを集計し、宛先が多くても索引を膨らませない。
+  const waits = new Map();
+  for (const d of thread.deliveries) {
+    if (d.kind !== 'message' || !['unread', 'sending'].includes(d.state)) continue;
+    const known = waits.get(d.seq);
+    if (!known || Delay.start(d) < known.at) waits.set(d.seq, { seq: d.seq, at: Delay.start(d), human: thread.messages[d.seq - 1]?.author.kind === 'human', notified: thread.messages[d.seq - 1]?.deliveryDelayNotified === true });
+  }
+  const deliveryWaits = [...waits.values()];
+  const oldestDeliveryWaitAt = deliveryWaits.length ? Math.min(...deliveryWaits.map(d => d.at)) : null;
+  const unnotified = deliveryWaits.filter(d => d.human && !d.notified);
+  const oldestDeliveryUnnotifiedAt = unnotified.length ? Math.min(...unnotified.map(d => d.at)) : null;
+  return { oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt, deliveryWaits, responsePending: thread.deliveries.some(d => d.noReply?.state === 'watching'), noReplyCount: thread.deliveries.filter(NoReply.visible).length, id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt, messageCount: thread.messages.length, countedMessages: thread.countedMessages,
     limitReached: thread.limitReached, limitReachedAtRounds: thread.limitReached ? thread.limitReachedAtRounds : null, stopped: thread.stopped,
     participants: thread.participants.map(id => ({ id, name: nameOf(thread, id) })),
     replyWaits: thread.messages.filter(m => replyState(thread, m) === 'waiting').map(m => ({ seq: m.seq, id: m.author.id })),
@@ -133,6 +147,8 @@ function summarize(thread) {
 
 function normalizeEntry(value) {
   const bad = () => { throw new Error('invalid room index'); };
+  if (!value || ![value.oldestDeliveryWaitAt, value.oldestDeliveryUnnotifiedAt].every(at => at === null || isTime(at))) bad();
+  if (!value || !Array.isArray(value.deliveryWaits) || value.deliveryWaits.length > MAX_MESSAGES || !value.deliveryWaits.every(d => d && Number.isSafeInteger(d.seq) && d.seq > 0 && d.seq <= value.messageCount && isTime(d.at) && typeof d.human === 'boolean' && typeof d.notified === 'boolean')) bad();
   if (!value || typeof value.responsePending !== 'boolean' || !isCount(value.noReplyCount)) bad();
   if (!value || typeof value !== 'object' || value.version !== 1 || !THREAD_ID.test(value.id) || typeof value.fingerprint !== 'string' || value.fingerprint.length > 100) bad();
   if (typeof value.title !== 'string' || Array.from(value.title).length > MAX_TITLE_CHARS || !isTime(value.createdAt) || !isTime(value.updatedAt)) bad();
@@ -142,7 +158,7 @@ function normalizeEntry(value) {
   if (!Array.isArray(value.replyOwners) || !value.replyOwners.every(id => typeof id === 'string' && id.length > 0 && id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.replyWaits) || typeof value.replyPending !== 'boolean' || typeof value.replyUnnotified !== 'boolean' || !value.replyWaits.every(m => m && Number.isSafeInteger(m.seq) && m.seq >= 1 && m.seq <= value.messageCount && typeof m.id === 'string' && m.id.length > 0 && m.id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.unread) || value.unread.length > 1000 || !value.unread.every(item => item && typeof item.to === 'string' && item.to && item.to.length <= MAX_NAME_CHARS && isTime(item.at))) bad();
-  return { summary: { responsePending: value.responsePending, noReplyCount: value.noReplyCount, id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, countedMessages: value.countedMessages,
+  return { summary: { oldestDeliveryWaitAt: value.oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt: value.oldestDeliveryUnnotifiedAt, deliveryWaits: value.deliveryWaits.map(({ seq, at, human, notified }) => ({ seq, at, human, notified })), responsePending: value.responsePending, noReplyCount: value.noReplyCount, id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, countedMessages: value.countedMessages,
     limitReached: value.limitReached, limitReachedAtRounds: value.limitReachedAtRounds, stopped: value.stopped, participants: value.participants.map(item => ({ id: item.id, name: item.name })),
     replyOwners: value.replyOwners, replyWaits: value.replyWaits, replyPending: value.replyPending, replyUnnotified: value.replyUnnotified, unread: value.unread.map(item => ({ to: item.to, at: item.at })), sending: value.sending }, fingerprint: value.fingerprint };
 }

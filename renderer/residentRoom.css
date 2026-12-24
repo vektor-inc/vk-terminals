@@ -150,3 +150,9 @@
 .resident-room-no-reply .resident-room-no-reply-reason { margin-top: 8px; color: #8b949e; line-height: 1.4; }
 .resident-room-no-reply button[aria-disabled="true"],
 .resident-room-no-reply button[aria-disabled="true"]:hover { color: #8b949e; border-color: #6e7681; background: #161b22; cursor: default; }
+
+/* 配達待ちの注記と宛先別の操作
+   ========================================================================== */
+.resident-room-delivery-wait { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 12px; overflow-wrap: anywhere; line-break: strict; }
+.resident-room-delivery-wait button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.resident-room .resident-room-delivery-auto { margin-top: 8px; }

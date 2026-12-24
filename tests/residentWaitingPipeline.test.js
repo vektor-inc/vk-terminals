@@ -844,3 +844,86 @@ for (const engine of ['claude', 'codex']) {
     }
   }
 }
+
+// #789 G1: 引用の位置と現在の確認画面を、静止・出力中の受理表で照合する。
+for (const engine of ['claude', 'codex']) {
+  const prompt = engine === 'claude' ? '❯' : '›';
+  const ai = engine === 'claude' ? '⏺' : '•';
+  const input = engine === 'claude' ? claudeInput : '\n› Ask Codex to do anything\n  ? for shortcuts';
+  const work = engine === 'claude' ? '✻ Thinking… (5s · esc to interrupt)' : '◦ Working (5s • esc to interrupt)';
+  const quotes = ['Esc to cancel', '[y/N]', '❯ 1. Yes\n  2. No\nEsc to cancel'];
+  for (const working of [true, false]) {
+    for (const blanks of [0, 30]) {
+      const suffix = input + '\n'.repeat(blanks);
+      const activity = working ? '\n' + work : '';
+      for (const [quoteIndex, quote] of quotes.entries()) {
+        const rows = [
+          { name: '依頼文', body: `${prompt} 「${quote}」の表示を直して\n${ai} 調べます。` },
+          { name: '複数行の依頼文', body: `${prompt} 表示を直して\n  「${quote}」を確認\n  続きです。\n${ai} 調べます。` },
+          { name: '道具の出力', body: `${prompt} 調査してください\n${ai} Ran search\n  ${quote}\n${ai} 記録しました。`, accept: !working },
+          { name: '回答済み', body: `${quote}\n${prompt} 回答しました\n${ai} 記録しました。` },
+        ];
+        for (const row of rows) {
+          test(`構造範囲 G1 引用: ${engine} ${row.name} 形=${quoteIndex} 作業=${working} 空行=${blanks}`, () => {
+            const screen = row.body + activity + suffix;
+            const { pane, context, setNow } = pipeline(screen);
+            pane.engine = engine;
+            let beeps = 0;
+            context.isPaneDisplayWaiting = t => t.waiting;
+            context.shouldBeepForPaneWaiting = require('../renderer/statusState').shouldBeepForPaneWaiting;
+            context.VKShell = { beep: () => beeps++ };
+            // 再描画では画面全体、出力中の作業更新では新着の進捗だけを渡す。
+            for (let step = 0; step < 6; step++) {
+              const now = 10000 + step * 10000;
+              setNow(now);
+              pane.lastOutputTime = step % 2 === 0 ? 0 : now - 1;
+              pane.recentLines = working ? `${ai} 進捗を更新中です。` : screen;
+              context.checkWaiting('pane');
+              assert.equal(pane.waiting, row.accept ?? false, `step=${step}`);
+            }
+            if (working || !row.accept) assert.equal(beeps, 0);
+          });
+        }
+      }
+      for (const dialog of structuralRangeDialogs) {
+        test(`構造範囲 G1 現在: ${engine} ${dialog.name} 作業=${working} 空行=${blanks}`, () => {
+          const screen = `${prompt} 「Esc to cancel」の表示を直して\n  続きの依頼です。\n${ai} 調べます。${activity}\n${dialog.screen}` + '\n'.repeat(blanks);
+          const { pane, context, setNow } = pipeline(screen);
+          pane.engine = engine;
+          for (let step = 0; step < 6; step++) {
+            const now = 10000 + step * 10000;
+            setNow(now);
+            pane.lastOutputTime = step % 2 === 0 ? 0 : now - 1;
+            pane.recentLines = screen;
+            context.checkWaiting('pane');
+            assert.equal(pane.waiting, true, `step=${step}`);
+          }
+        });
+      }
+    }
+  }
+}
+
+// #789 G1: 保存済みの選択肢・許可確認・質問画面を上下の境界と照合する。
+for (const [engine, file] of [
+  ['claude', 'claude-764-dialog-below-empty-input'],
+  ['claude', 'claude-764-dialog-bypass-accept'],
+  ['codex', 'codex-question-live'],
+]) {
+  const fixture = require(`./fixtures/pane-send/${file}.json`);
+  const saved = fixture.screen ?? fixture.lines.map(line => line.text).join('\n');
+  for (const working of [false, true]) {
+    for (const quiescent of [false, true]) {
+      test(`構造範囲 G1 保存画面: ${file} 作業=${working} 静止=${quiescent}`, () => {
+        const work = engine === 'claude' ? '✻ Thinking…' : '◦ Working (5s • esc to interrupt)';
+        const screen = (working ? work + '\n' : '') + saved;
+        const { pane, context } = pipeline(screen);
+        pane.engine = engine;
+        pane.lastOutputTime = quiescent ? 0 : 9999;
+        pane.recentLines = screen;
+        context.checkWaiting('pane');
+        assert.equal(pane.waiting, true);
+      });
+    }
+  }
+}

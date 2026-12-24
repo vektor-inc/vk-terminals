@@ -618,6 +618,13 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
   if (lastResponse) live = live.slice(lastResponse.index);
   // 作業行は最新の返答以降、中断案内は入力欄の下のフッターから読む。
   const prompt = engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/;
+  // 現在の入力欄より後だけで確認画面を探す。選択行は入力欄に数えない。
+  const option = /^[›❯][ \t]*(?:\d+\.[ \t]|(?:Yes|No|Allow|Deny)\b)/;
+  const findDialog = (text) => {
+    const lines = text.trimEnd().split('\n');
+    const inputIndex = lines.findLastIndex(line => prompt.test(line) && !option.test(line));
+    return findStructuralWaitingMatch(lines.slice(inputIndex + 1).join('\n'));
+  };
   const liveLines = live.split('\n');
   const promptIndex = liveLines.findLastIndex(line => prompt.test(line));
   let footerStart = promptIndex + 1;
@@ -633,12 +640,12 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
   const spinner = /^(?:[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)|[·*][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)[ \t]*(?:\((?:\d+[hms]\b|esc\b|running\b)|$))/m;
   const codexWorking = /^[◦•][ \t]+[^\n(]*\([^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
   if (interrupt.test(tail) || spinner.test(live) || (engine === 'codex' && codexWorking.test(live))) {
-    return findStructuralWaitingMatch(buffers.quiescent ? trimmedLiveScreen : selected.trimEnd()) || '';
+    return findDialog(buffers.quiescent ? trimmedLiveScreen : selected) || '';
   }
 
   // 発言者による補正は、生存を確認できた世代だけに適用する。
   if (agentLifecycleState !== 'running') return selected;
-  if (findStructuralWaitingMatch(selected.trimEnd()) !== null) return selected;
+  if (findDialog(selected) !== null) return selected;
 
   // 下端の入力欄とフッターを除いてから、会話の範囲を読む。
   const full = buffers.fullBuffer || '';

@@ -394,8 +394,9 @@ for (const name of ['claude-empty', 'claude-draft', 'claude-764-manual-w24-paste
 
 // #789: スピナーの記号・動詞・表示末尾を受理表として照合する。
 for (const symbol of '✢✳✶✻✽✺·*') {
-  for (const verb of ['Thinking', 'Cogitating', 'Zorbing', 'Re-evaluating']) {
-    for (const suffix of ['', ' (2s)', ' (2s · ↓ 3 tokens)', ' (2s · ↓ 3 tok…)']) {
+  for (const verb of ['Thinking', 'Working', 'Reasoning', 'Processing', 'Cogitating', 'Zorbing', 'Re-evaluating',
+    'Sautéing', 'Flambéing', "Beboppin'", 'Fixing authentication bug', '修正を実装中']) {
+    for (const suffix of ['', ' (2s)', ' (2s · ↓ 3 tokens)', ' (2s · ↓ 3 tok…)', ' (2m 3s · ↓ 3.1k tokens)', ' (esc to interrupt)']) {
       for (const ellipsis of ['…', '...']) {
         test(`スピナー受理表 ${symbol} ${verb}${ellipsis}${suffix}`, () => {
           const screen = `⏺ マージ判断待ちです。\n${symbol} ${verb}${ellipsis}${suffix}\n⏸ manual mode on`;
@@ -429,7 +430,7 @@ for (const heading of ['Messages to be submitted after next tool call', 'Message
     });
   }
 }
-for (const body of ['  * Thinking…', '* Thinking… about the answer', '* 普通の箇条書き', '  · Thinking… (2s)', '· 本文の説明', '• 返答', '• 「Messages to be submitted at end of turn」の引用']) {
+for (const body of ['* Fixed the bug… (see below)', '* 日本語の箇条書き', '  * Thinking…', '* Thinking… about the answer', '* 普通の箇条書き', '  · Thinking… (2s)', '· 本文の説明', '• 返答', '• 「Messages to be submitted at end of turn」の引用']) {
   test(`本文受理表 ${body}`, () => {
     const engine = body.startsWith('•') ? 'codex' : 'claude';
     const screen = `${engine === 'claude' ? '⏺' : '•'} 完了\n${body}\nマージしてもよろしいでしょうか？`;
@@ -487,17 +488,17 @@ for (const engine of ['claude', 'codex']) {
     assert.equal(pane.screenIdentifierGeneration, 1);
     assert.equal(pane.screenIdentifier, 'screen');
     for (const state of [null, 'exited']) {
-      lifecycle = state; mainContext.deliver(screen); evaluate(true);
+      lifecycle = state; mainContext.deliver(screen); evaluate(state === 'exited');
     }
     lifecycle = 'running'; generation = 2;
     mainContext.deliver(screen); evaluate(false);
     assert.equal(pane.screenIdentifierGeneration, 2);
-    handlers['terminal:data']('term', screen, null); evaluate(true);
-    lifecycle = null; refresh(); evaluate(true);
-    handlers['terminal:agent-lifecycles']([]); evaluate(true);
+    handlers['terminal:data']('term', screen, null); evaluate(false);
+    lifecycle = null; refresh(); evaluate(false);
+    handlers['terminal:agent-lifecycles']([]); evaluate(false);
     assert.equal(pane.agentLifecycleState, null);
     lifecycle = 'running'; refresh();
-    pane.screenIdentifierGeneration = 1; evaluate(true);
+    pane.screenIdentifierGeneration = 1; evaluate(false);
     pane.apiUrl = 'http://managed.invalid';
     let scheduled = 0; context.scheduleWaitingCheck = () => scheduled++;
     lifecycle = 'exited'; refresh();
@@ -512,6 +513,61 @@ for (const question of ['Continue?', 'Do you want to continue?']) {
       const { pane, context } = pipeline(screen);
       pane.engine = 'claude'; pane.agentLifecycleState = state; pane.lastOutputTime = 0;
       context.checkWaiting('pane'); assert.equal(pane.waiting, true);
+    });
+  }
+}
+
+// #789: 不明な生存状態と世代不一致では、現在画面の作業表示だけを適用する。
+for (const engine of ['claude', 'codex']) {
+  for (const state of [null, undefined, 'generation-mismatch']) {
+    test(`作業表示と停止・再開の状態表 ${engine} ${state}`, () => {
+      const working = engine === 'claude' ? '✻ 修正を実装中… (2s)' : '◦ Working (2s • esc to interrupt)';
+      const screen = 'マージ判断待ちです。\n' + working;
+      const { pane, context, setNow } = pipeline(screen);
+      pane.engine = engine;
+      pane.agentLifecycleState = state === 'generation-mismatch' ? 'running' : state;
+      if (state === 'generation-mismatch') pane.agentLifecycleGeneration = 2;
+      let beeps = 0;
+      context.isPaneDisplayWaiting = t => t.waiting;
+      context.shouldBeepForPaneWaiting = require('../renderer/statusState').shouldBeepForPaneWaiting;
+      context.VKShell = { beep: () => beeps++ };
+      for (let cycle = 1; cycle <= 4; cycle++) {
+        for (const stopped of [true, false]) {
+          setNow(cycle * 10000 + (stopped ? 2000 : 3000));
+          pane.lastOutputTime = cycle * 10000 + (stopped ? 0 : 3000);
+          pane.recentLines = '進捗を更新中';
+          context.checkWaiting('pane');
+          assert.equal(pane.waiting, false);
+        }
+      }
+      assert.equal(beeps, 0);
+    });
+    for (const question of ['Continue?', 'Do you want to continue?', 'Allow this edit',
+      '❯ 1. Yes\n  2. No\nEsc to cancel', 'マージしてもよろしいでしょうか？']) {
+      test(`不明状態の確認画面 ${engine} ${state} ${question}`, () => {
+        const screen = (engine === 'claude' ? '❯' : '›') + ' command\n' + question;
+        const { pane, context } = pipeline(screen);
+        pane.engine = engine;
+        pane.agentLifecycleState = state === 'generation-mismatch' ? 'running' : state;
+        if (state === 'generation-mismatch') pane.agentLifecycleGeneration = 2;
+        pane.lastOutputTime = 0;
+        context.checkWaiting('pane');
+        assert.equal(pane.waiting, true);
+      });
+    }
+  }
+}
+
+for (const engine of ['claude', 'codex']) {
+  for (const dialog of ['Continue? [y/N]', 'Allow this edit', '❯ 1. Yes\n  2. No\nEsc to cancel',
+    ...(engine === 'codex' ? [require('./fixtures/pane-send/codex-question-live.json').screen] : [])]) {
+    test(`不明状態で作業表示と確認が共存する ${engine} ${dialog.slice(0, 35)}`, () => {
+      const work = engine === 'claude' ? '✻ Sautéing…' : '◦ Working (2s • esc to interrupt)';
+      const screen = work + '\n' + dialog;
+      const { pane, context } = pipeline(screen);
+      pane.engine = engine; pane.agentLifecycleState = null; pane.lastOutputTime = 0;
+      context.checkWaiting('pane');
+      assert.equal(pane.waiting, true);
     });
   }
 }

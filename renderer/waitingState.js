@@ -604,7 +604,7 @@ function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer, liveScreen =
 // 表示判定だけを現在の AI 画面で補正する。公開の文章パターンは変更しない（#789）。
 function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState, liveScreen, ...buffers }) {
   const selected = selectWaitingBuffer({ ...buffers, liveScreen });
-  if (agentLifecycleState !== 'running' || agentGeneration === 0 || agentGeneration === null || !['claude', 'codex'].includes(engine) || !liveScreen) return selected;
+  if (agentLifecycleState === 'exited' || agentGeneration === 0 || agentGeneration === null || !['claude', 'codex'].includes(engine) || !liveScreen) return selected;
 
   // 質問 UI にも中断案内があるため、構造的な待ちを先に通す。
   if (hasCodexQuestionUi(liveScreen)) return liveScreen;
@@ -615,12 +615,14 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
   const lastResponse = [...tail.matchAll(assistant)].at(-1);
   if (lastResponse) tail = tail.slice(lastResponse.index);
   const interrupt = /^[ \t]*(?:(?:⏵⏵|⏸|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*(?:interrupt|[a-z]*…)/im;
-  const spinner = /^[✢✳✶✻✽✺·*][ \t]+[A-Z][A-Za-z-]*(?:…|\.\.\.)[ \t]*(?:\(|$)/m;
+  const spinner = /^(?:[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)|[·*][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)[ \t]*(?:\((?:\d+[hms]\b|esc\b)|$))/m;
   const codexWorking = /^[ \t]*[◦•][ \t]+[^\n(]*\([^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
   if (interrupt.test(tail) || spinner.test(tail) || codexWorking.test(tail)) {
     return findStructuralWaitingMatch(buffers.quiescent ? liveScreen : selected) || '';
   }
 
+  // 発言者による補正は、生存を確認できた世代だけに適用する。
+  if (agentLifecycleState !== 'running') return selected;
   if (findStructuralWaitingMatch(selected) !== null) return selected;
 
   // 返答全体は履歴から読む。下端だけでは、長い最終返答の確認文を失う。

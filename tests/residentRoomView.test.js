@@ -1283,3 +1283,48 @@ for (const limited of [false, true]) for (const dismissed of [false, true]) {
     });
   }
 }
+
+// #785 E2: 実寸法の代わりに、スクロールと再描画で変わるボタン座標を与える。
+for (const scenario of ['offscreen', 'bottom', 'bottom-visible', 'visible']) test(`#785 E2: 更新時のフォーカス補正は読む位置と末尾追従を優先する ${scenario}`, async () => {
+  const f = fixture('{}'); setReplyAgents(f);
+  const messages = byClass(f, 'resident-room-messages');
+  Object.assign(messages, { scrollHeight: 2000, clientHeight: 200, scrollTop: 0,
+    getBoundingClientRect: () => ({ top: 0, bottom: 200 }) });
+  const body = replyBody();
+  await openThread(f, replyListing, body);
+  const toggle = f.nodes.find(n => attached(n) && n.textContent === '返事をしない');
+  toggle.focus();
+  const operation = toggle.fire('click'); f.pending.shift().resolve({ ok: true }); await operation;
+  const dismissed = structuredClone(body); dismissed.messages[0].userReplyState = 'dismissed'; dismissed.replyCount = 0;
+  await refreshThread(f, replyListing, dismissed);
+  const following = scenario.startsWith('bottom');
+  const buttonTop = scenario === 'bottom-visible' ? 1850 : 100;
+  const target = f.doc.activeElement;
+  target.getBoundingClientRect = () => ({ top: buttonTop - messages.scrollTop, bottom: buttonTop + 30 - messages.scrollTop });
+  messages.scrollTop = following ? 1800 : scenario === 'offscreen' ? 800 : 50;
+  await messages.fire('scroll');
+  const before = messages.scrollTop;
+  // 読み取りの応答を待っている間に、次の描画だけボタンの位置を変える。
+  f.view.refresh(); await pause(); await answer(f, 'resident-room:list', replyListing);
+  const response = f.pending.find(p => p.name === 'resident-room:read');
+  const next = structuredClone(dismissed);
+  if (following) { messages.scrollHeight = 2400; next.messages.push({ ...next.messages[0], seq: 2, awaitUserReply: false }); }
+  if (scenario === 'visible') {
+    next.messages[0].userReplyState = 'waiting'; next.replyCount = 1;
+    const createElement = f.doc.createElement.bind(f.doc);
+    f.doc.createElement = tag => {
+      const node = createElement(tag);
+      if (tag === 'button') node.getBoundingClientRect = () => ({ top: 300 - messages.scrollTop, bottom: 330 - messages.scrollTop });
+      return node;
+    };
+  }
+  response.resolve({ ok: true, thread: next }); f.pending.splice(f.pending.indexOf(response), 1); await pause();
+  if (scenario === 'offscreen') assert.equal(messages.scrollTop, before);
+  if (following) assert.equal(messages.scrollTop, 2400);
+  if (scenario === 'visible') assert.equal(messages.scrollTop, 130);
+  // 後続更新でも保存位置や末尾追従を変更しない。
+  const position = messages.scrollTop;
+  await refreshThread(f, replyListing, structuredClone(next));
+  assert.equal(messages.scrollTop, position);
+  f.view.setVisible(false);
+});

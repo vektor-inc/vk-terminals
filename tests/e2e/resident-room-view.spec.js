@@ -545,7 +545,7 @@ test('F1: 作業記録の番号と状態を分断せず長い目的を枠内に�
 
 // @title 要返事の発言に位置を合わせて返事する
 // @step 長いスレッドの要返事を開き、返事を書く。240pxのサイドバーを表示する。
-// @check 最古の要返事が見え、下書きが残り、件数の札が枠内に収まる。上限後の辞退と復帰でもフォーカス枠が一覧内に見え、外枠がずれない。
+// @check 最古の要返事が見え、下書きが残り、件数の札が枠内に収まる。上限後の辞退と復帰でもフォーカス枠が一覧内に見え、外枠がずれない。別の発言へスクロール後は更新で引き戻されず、末尾では新着へ追従する。
 test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
   await mountRoom(page);
   await page.evaluate(() => {
@@ -553,17 +553,23 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
     const original = roomView.element;
     original.remove();
     const body = { id: 'waiting', title: '利用者への確認', replyCount: 2, deliveries: [], messages: Array.from({ length: 30 }, (_, i) => ({ seq: i + 1, at: 1, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: `発言 ${i}\n`.repeat(8), mentions: [], ...(i === 7 || i === 20 ? { awaitUserReply: true, userReplyState: 'waiting' } : i === 8 ? { awaitUserReply: true, userReplyState: 'answered' } : {}) })) };
+    window.replyScrollReads = 0;
     const ipc = { on() {}, async invoke(name, value) {
-      if (name === 'resident-room:list') return { ok: true, threads: [{ id: body.id, title: body.title, messageCount: 30, replyCount: body.replyCount, updatedAt: 1 }] };
+      if (name === 'resident-room:list') return { ok: true, threads: [{ id: body.id, title: body.title, messageCount: body.messages.length, replyCount: body.replyCount, updatedAt: 1 }] };
       if (name === 'resident-room:dismiss') {
         body.messages.find(message => message.seq === value.seq).userReplyState = value.dismissed ? 'dismissed' : 'waiting';
         body.replyCount = body.messages.filter(message => message.userReplyState === 'waiting').length;
         return { ok: true };
       }
       if (name === 'resident-room:preview') return { ok: true, recipients: [{ id: 'haru', name: 'ハル' }], count: 2 };
+      window.replyScrollReads++;
       return { ok: true, thread: structuredClone(body) };
     } };
     roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
+    window.appendReplyScrollMessage = async () => {
+      body.messages.push({ seq: body.messages.length + 1, at: 2, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: '続く新着\n'.repeat(50), mentions: [] });
+      await roomView.refresh();
+    };
     window.limitReplyThread = async () => {
       body.limitReached = true; body.maxRounds = 3; body.replyCount = 1;
       body.messages[20].userReplyState = 'answered';
@@ -618,8 +624,25 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
   await expect(message.getByRole('button', { name: '返事をしない', exact: true })).toBeFocused();
   await expect.poll(focusedWithinList).toBe(true);
   // 操作直後の位置を、後続の読み直しでも保つ。
+  const readsBeforeFocusRefresh = await page.evaluate(() => replyScrollReads);
   await page.evaluate(() => roomView.refresh());
+  await expect.poll(() => page.evaluate(() => replyScrollReads)).toBeGreaterThan(readsBeforeFocusRefresh);
   await expect.poll(focusedWithinList).toBe(true);
+  expect(await outerPosition()).toEqual(outer);
+  // #785 E2: フォーカスを残して別の発言へ移動した後は、更新で引き戻さない。
+  await messages.evaluate(node => { node.scrollTop += node.clientHeight * 2; node.dispatchEvent(new Event('scroll')); });
+  await expect(message.getByRole('button', { name: '返事をしない', exact: true })).not.toBeInViewport();
+  const readingPosition = await messages.evaluate(node => node.scrollTop);
+  const readsBeforeScrollRefresh = await page.evaluate(() => replyScrollReads);
+  await page.evaluate(() => roomView.refresh());
+  await expect.poll(() => page.evaluate(() => replyScrollReads)).toBeGreaterThan(readsBeforeScrollRefresh);
+  expect(await messages.evaluate(node => node.scrollTop)).toBe(readingPosition);
+  await expect(message.getByRole('button', { name: '返事をしない', exact: true })).toBeFocused();
+  // 末尾を読む操作を経た新着でも、古いボタンより末尾追従を優先する。
+  await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
+  await page.evaluate(() => appendReplyScrollMessage());
+  await expect(page.locator('.resident-room article')).toHaveCount(31);
+  expect(await messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
   expect(await outerPosition()).toEqual(outer);
 });
 

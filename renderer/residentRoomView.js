@@ -298,7 +298,6 @@
       const outline = Math.max(0, (parseFloat(style?.outlineWidth) || 0) + (parseFloat(style?.outlineOffset) || 0));
       if (rect.bottom + outline > frame.bottom) messages.scrollTop += rect.bottom + outline - frame.bottom;
       else if (rect.top - outline < frame.top) messages.scrollTop += rect.top - outline - frame.top;
-      rememberPosition();
     }
     function renderReply(entry, message, thread) {
       if (!message.awaitUserReply) return;
@@ -344,7 +343,7 @@
           for (const item of activeThread.messages) renderReply(messageNodes.get(item.seq), item, activeThread);
           renderComposer();
           const target = entry.replyToggle;
-          keepReplyFocusVisible(ownsFocus ? target : null);
+          if (ownsFocus) { keepReplyFocusVisible(target); rememberPosition(); }
           requestRefresh();
         });
         if (entry.replyPending) toggle.setAttribute('aria-disabled', 'true');
@@ -463,6 +462,11 @@
         if (token !== generation || !visible || selected !== id) return;
         if (response.ok) {
           loadFailed = false;
+          // 画面外へスクロールした利用者を、選択中のボタンへ引き戻さない。
+          const focusedReply = [...messageNodes.values()].find(entry => entry.replyToggle === document.activeElement);
+          const frame = messages.getBoundingClientRect(), rect = focusedReply?.replyToggle.getBoundingClientRect();
+          const replyWasVisible = messages.clientHeight > 0 && (!messages.getClientRects || messages.getClientRects().length > 0)
+            && rect && rect.bottom > frame.top && rect.top < frame.bottom;
           const position = renderMessages(response.thread, currentId !== id); renderComposer();
           reportVisibility();
           // 入力欄・帯・新着ボタンを反映した最終の高さで位置を決め、読む前の既読化を防ぐ。
@@ -477,9 +481,10 @@
             markRead(); scrollPosition = messages.scrollTop;
           } else if (position === 'bottom') { bottom(); markRead(); }
           // 本文より上の増減はブラウザの補正に任せ、表示中の位置だけ控える。
-          else if (!messages.getClientRects || messages.getClientRects().length) scrollPosition = messages.scrollTop;
-          const focusedReply = [...messageNodes.values()].find(entry => entry.replyToggle === document.activeElement);
-          keepReplyFocusVisible(focusedReply?.replyToggle);
+          else if (!messages.getClientRects || messages.getClientRects().length) {
+            if (replyWasVisible) keepReplyFocusVisible(focusedReply.replyToggle);
+            scrollPosition = messages.scrollTop;
+          }
         }
         else { clearFailedThread(); showFailure(response.message); updateContent(messages, 'read-error', () => [button('もう一度読み込む', requestRefresh)]); }
       } else {

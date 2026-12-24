@@ -48,7 +48,7 @@ const INVOKE_CHANNELS = new Set([
   'resident-agents:read', 'resident-agents:register-presets', 'resident-agents:save', 'resident-agents:remove',
   'resident-agents:stop', 'resident-agents:resume', 'resident-agents:states', 'resident-agents:availability',
   'resident-agents:handoff-pending-add', 'resident-agents:handoff-pending-remove', 'resident-agents:handoff-take-held', 'resident-agents:handoff-send-now', 'resident-agents:handoff-retry', 'resident-agents:handoff-dismiss',
-  'resident-room:preview', 'resident-room:dismiss', 'resident-room:show-work-pane', 'resident-room:list', 'resident-room:read', 'resident-room:post', 'resident-room:stop',
+  'resident-room:response', 'resident-room:preview', 'resident-room:dismiss', 'resident-room:show-work-pane', 'resident-room:list', 'resident-room:read', 'resident-room:post', 'resident-room:stop',
   'app:get-config',
   'app:restart-required',
   'app:config-reflection',
@@ -128,7 +128,7 @@ const ON_CHANNELS = new Set([
   'resident-agents:changed', 'resident-agents:definitions-changed', 'resident-agents:demoted', 'resident-agents:handoff-input-held', 'resident-room:open-message', 'resident-room:reply-announcement', 'resident-room:changed', 'resident-room:work-panes-changed',
   'terminal:auto-input',
   'terminal:agentroom',
-  'terminal:show-work-pane', 'terminal:request-new-pane',
+  'terminal:show-resident-response', 'terminal:show-work-pane', 'terminal:request-new-pane',
   'terminal:request-close-pane',
   // issue #394（安藤レビュー指摘・MEDIUM）: POST /api/restart-agent で engine が
   // 入れ替わったことを renderer の terminals[paneId].engine へ反映するための通知。

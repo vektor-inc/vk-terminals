@@ -8,6 +8,8 @@
 
 - [ 機能追加 ] 常駐エージェントからの確認を相談ルームの要返事として表示し、件数と通知から返事できる機能を追加（[#785](https://github.com/vektor-inc/vk-terminals/issues/785)）
 
+- [ 機能追加 ] 相談ルームへ返事を投稿せず応答を終えた常駐の表示と、再依頼・最後の応答の確認機能を追加（[#786](https://github.com/vektor-inc/vk-terminals/issues/786)）
+
 - [ 仕様変更 ] 常駐ペインでは編集やサブエージェントの起動をせず、作業は作業ペインで行い、開始報告と結論を相談ルームへ投稿する方式に変更（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
 
 - [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）

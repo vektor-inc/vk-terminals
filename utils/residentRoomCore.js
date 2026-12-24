@@ -8,6 +8,7 @@
 //   - 読み直すときに確かめるのは、定義の記録などと同じ、ファイルの形式・持ち主・アクセス権。本文を読む経路と、要約を採用する経路の、どちらでも同じ検査を通す。
 //   - 読めない理由は 3 つに分ける: 形式・検査の拒否（kind: corrupt。一覧から外して報告するだけで、上書き・削除しない）、
 //     ファイルが無い（kind: missing）、一時的な入出力の失敗（kind: temporary。壊れたものとは扱わず、次の読み込みで直る）。
+const NoReply = require('./residentRoomNoReply');
 const { replyState } = require('./residentRoomReply');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -30,7 +31,7 @@ const MAX_NAME_CHARS = 200;
 // 受け付けた発言の配達と停止が、あとで必ず保存できるよう、投稿の受け付けのときに空けておく領域。
 // 項目ごとの最終状態（state の長さの差・reason（最大 100 文字）・doneAt）と、スレッド全体の停止の印の分。
 const RESERVE_BASE_BYTES = 1024;
-const RESERVE_PER_OPEN_BYTES = 160;
+const RESERVE_PER_OPEN_BYTES = 900;
 const DELIVERY_STATES = Object.freeze(['unread', 'sending', 'delivered', 'unconfirmed', 'dropped']);
 const MENTION_STATUSES = Object.freeze(['queued', 'self', 'not-found', 'ambiguous', 'stopped', 'thread-stopped', 'limit-reached']);
 
@@ -45,7 +46,8 @@ function normalizeDelivery(item, messageCount) {
     || !DELIVERY_STATES.includes(item.state) || !isTime(item.at) || (item.kind === 'message' && !(Number.isSafeInteger(item.seq) && item.seq >= 1 && item.seq <= messageCount))
     || !(item.reason === undefined || typeof item.reason === 'string') || !(item.doneAt === undefined || isTime(item.doneAt)) || !(item.stop === undefined || isCount(item.stop))) fail();
   // stop: 受け付けた時点の、宛先が停止された回数（常駐の運用記録の stopCount）。配達の直前に、いまの回数と比べる。無いものは 0 として扱う。
-  return { key: item.key, to: item.to, kind: item.kind, ...(item.kind === 'message' ? { seq: item.seq } : {}), state: item.state, at: item.at, ...(item.stop ? { stop: item.stop } : {}),
+  const noReply = NoReply.normalize(item.noReply);
+  return { ...(noReply ? { noReply } : {}), key: item.key, to: item.to, kind: item.kind, ...(item.kind === 'message' ? { seq: item.seq } : {}), state: item.state, at: item.at, ...(item.stop ? { stop: item.stop } : {}),
     ...(item.reason ? { reason: item.reason.slice(0, 100) } : {}), ...(item.doneAt ? { doneAt: item.doneAt } : {}) };
 }
 
@@ -87,7 +89,7 @@ function validateThread(value, id) {
   const keys = new Set();
   const deliveries = value.deliveries.map(item => {
     const delivery = normalizeDelivery(item, messages.length);
-    if (keys.has(delivery.key)) fail();
+    if (keys.has(delivery.key) || (delivery.noReply && (delivery.kind !== 'message' || messages[delivery.seq - 1].author.kind !== 'human'))) fail();
     keys.add(delivery.key);
     return delivery;
   });
@@ -118,7 +120,7 @@ function summarize(thread) {
     const known = unread.get(item.to);
     if (known === undefined || item.at < known) unread.set(item.to, item.at);
   }
-  return { id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt, messageCount: thread.messages.length, countedMessages: thread.countedMessages,
+  return { responsePending: thread.deliveries.some(d => d.noReply?.state === 'watching'), noReplyCount: thread.deliveries.filter(NoReply.visible).length, id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt, messageCount: thread.messages.length, countedMessages: thread.countedMessages,
     limitReached: thread.limitReached, limitReachedAtRounds: thread.limitReached ? thread.limitReachedAtRounds : null, stopped: thread.stopped,
     participants: thread.participants.map(id => ({ id, name: nameOf(thread, id) })),
     replyWaits: thread.messages.filter(m => replyState(thread, m) === 'waiting').map(m => ({ seq: m.seq, id: m.author.id })),
@@ -130,6 +132,7 @@ function summarize(thread) {
 
 function normalizeEntry(value) {
   const bad = () => { throw new Error('invalid room index'); };
+  if (!value || typeof value.responsePending !== 'boolean' || !isCount(value.noReplyCount)) bad();
   if (!value || typeof value !== 'object' || value.version !== 1 || !THREAD_ID.test(value.id) || typeof value.fingerprint !== 'string' || value.fingerprint.length > 100) bad();
   if (typeof value.title !== 'string' || Array.from(value.title).length > MAX_TITLE_CHARS || !isTime(value.createdAt) || !isTime(value.updatedAt)) bad();
   if (!isCount(value.messageCount) || value.messageCount > MAX_MESSAGES || !isCount(value.countedMessages) || typeof value.limitReached !== 'boolean' || typeof value.stopped !== 'boolean' || typeof value.sending !== 'boolean') bad();
@@ -138,7 +141,7 @@ function normalizeEntry(value) {
   if (!Array.isArray(value.replyOwners) || !value.replyOwners.every(id => typeof id === 'string' && id.length > 0 && id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.replyWaits) || typeof value.replyPending !== 'boolean' || typeof value.replyUnnotified !== 'boolean' || !value.replyWaits.every(m => m && Number.isSafeInteger(m.seq) && m.seq >= 1 && m.seq <= value.messageCount && typeof m.id === 'string' && m.id.length > 0 && m.id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.unread) || value.unread.length > 1000 || !value.unread.every(item => item && typeof item.to === 'string' && item.to && item.to.length <= MAX_NAME_CHARS && isTime(item.at))) bad();
-  return { summary: { id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, countedMessages: value.countedMessages,
+  return { summary: { responsePending: value.responsePending, noReplyCount: value.noReplyCount, id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, countedMessages: value.countedMessages,
     limitReached: value.limitReached, limitReachedAtRounds: value.limitReachedAtRounds, stopped: value.stopped, participants: value.participants.map(item => ({ id: item.id, name: item.name })),
     replyOwners: value.replyOwners, replyWaits: value.replyWaits, replyPending: value.replyPending, replyUnnotified: value.replyUnnotified, unread: value.unread.map(item => ({ to: item.to, at: item.at })), sending: value.sending }, fingerprint: value.fingerprint };
 }

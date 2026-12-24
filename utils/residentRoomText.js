@@ -51,7 +51,7 @@ function composeNewMessages({ thread, messages, randomHex = () => crypto.randomB
   }
   const rest = messages.length - included;
   const notes = rest > 0 ? `\nこのほかに、あなた宛ての未読の発言が ${rest} 件あります。この処理が済んで待機中になったあとに届けます。` : '';
-  return { text: [head, ...blocks].join('\n\n') + notes + '\n\n' + tail, included };
+  return { text: [head, ...blocks].join('\n\n') + notes + '\n\n' + tail, included, nonce };
 }
 
 /**

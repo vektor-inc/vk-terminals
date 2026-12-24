@@ -164,7 +164,7 @@
         if (!node) {
           node = button('', () => select(thread.id), 'resident-room-thread');
           node.dataset.threadId = thread.id;
-          node.append(el('strong'), el('span', 'resident-room-hint'), el('span', 'resident-room-unread'), el('span'), el('span', 'resident-room-reply-count'));
+          node.append(el('strong'), el('span', 'resident-room-hint'), el('span', 'resident-room-unread'), el('span'), el('span', 'resident-room-reply-count'), el('span', 'resident-room-warning'));
           node.addEventListener('keydown', event => {
             if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault(); const children = Array.from(list.children), position = children.indexOf(node);
@@ -179,6 +179,7 @@
         if (node.getAttribute('aria-current') !== active) node.setAttribute('aria-current', active);
         const unread = Math.max(0, thread.messageCount - (read?.[thread.id] || 0));
         [thread.title, `最終 ${time(thread.updatedAt)}・${thread.messageCount} 件`, unread ? `新着 ${unread}` : '', M.threadStatus(thread)].forEach((text, i) => { setText(node.children[i], text); setHidden(node.children[i], !text); });
+        setText(node.children[5], thread.noReplyCount ? '返事の投稿なし' : ''); setHidden(node.children[5], !thread.noReplyCount);
         node.classList.toggle('needs-reply', thread.replyCount > 0);
         setText(node.children[4], thread.replyCount ? `要返事 ${thread.replyCount}` : ''); setHidden(node.children[4], !thread.replyCount);
         if (list.children[index] !== node) {
@@ -367,6 +368,66 @@
         if (document.activeElement !== target) target.focus({ preventScroll: true });
       }
     }
+    function renderNoReply(entry, message, thread) {
+      if (message.author.kind !== 'human') return;
+      if (!entry.responses) entry.responses = new Map();
+      const deliveries = thread.deliveries.filter(d => d.seq === message.seq && d.noReply && (d.state === 'delivered' || d.noReply.state === 'queued') && (['missing', 'unknown', 'queued'].includes(d.noReply.state) || (d.noReply.state === 'watching' && d.noReply.attempt > 1)));
+      for (const [id, node] of entry.responses) if (!deliveries.some(d => d.to === id)) {
+        if (node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
+        node.remove(); entry.responses.delete(id);
+      }
+      for (const d of deliveries) {
+        let node = entry.responses.get(d.to);
+        if (!node) { node = el('section', 'resident-room-no-reply'); entry.responses.set(d.to, node); entry.article.append(node); }
+        const o = d.noReply, pending = ['queued', 'watching'].includes(o.state);
+        const key = JSON.stringify([o, d.retryAllowed, d.canReadResponse, d.residentName]);
+        const focused = node.contains(document.activeElement);
+        const wasOpen = node.querySelector('details')?.open === true;
+        const priorKey = contentKeys.get(node);
+        updateContent(node, key, () => {
+          node.classList.toggle('is-pending', pending);
+          const content = el('div');
+          const text = pending ? `${d.residentName}に、返事の投稿をもう一度頼みました（${time(o.requestedAt)}）。`
+            : o.state === 'unknown' ? `${d.residentName}の応答を確認できませんでした`
+            : o.attempt > 1 ? `もう一度頼みましたが、返事が投稿されていません（${o.attempt} 回目）。ペインで様子を確かめてください。`
+            : `${d.residentName}の応答は終わりましたが、返事が投稿されていません。`;
+          content.append(el('p', '', text));
+          if (pending) return Array.from(content.childNodes);
+          const request = { threadId: thread.id, seq: message.seq, residentId: d.to };
+          if (d.canReadResponse) {
+            const details = el('details'), summary = el('summary', '', 'ペインでの最後の応答を読む');
+            const body = el('pre'); details.append(summary, body); content.append(details);
+            let loaded = false;
+            details.addEventListener('toggle', async () => {
+              if (!details.open || loaded) return;
+              loaded = true;
+              const result = await invoke('resident-room:response', { ...request, action: 'read' });
+              body.textContent = result.text || '最後の応答を取り出せませんでした。';
+            });
+          }
+          const controls = el('div', 'resident-room-actions');
+          const act = async action => {
+            if (entry.responsePending) return;
+            entry.responsePending = true;
+            controls.querySelectorAll('button').forEach(b => b.setAttribute('aria-disabled', 'true'));
+            const result = await invoke('resident-room:response', { ...request, action });
+            entry.responsePending = false;
+            controls.querySelectorAll('button').forEach(b => b.removeAttribute('aria-disabled'));
+            announce(result.ok ? action === 'retry' ? '返事の投稿をもう一度頼みました' : action === 'dismiss' ? '表示を消しました' : 'ペインを表示しました' : result.message || '操作できませんでした');
+            if (result.ok && action !== 'pane' && selected === thread.id && visible) requestRefresh();
+          };
+          const retry = button('もう一度返事を頼む', () => act('retry')); retry.disabled = !d.retryAllowed;
+          if (!d.retryAllowed) retry.title = '常駐やスレッドが停止中、または上限のため頼み直せません。';
+          const pane = button('ペインを表示', () => act('pane'));
+          if (entry.responsePending) [retry, pane].forEach(b => b.setAttribute('aria-disabled', 'true'));
+          controls.append(...(o.attempt > 1 ? [pane, retry] : [retry, pane]), button('この表示を消す', () => act('dismiss'))); content.append(controls);
+          return Array.from(content.childNodes);
+        });
+        if (priorKey !== key && wasOpen && node.querySelector('details')) node.querySelector('details').open = true;
+        if (priorKey !== key && selected === thread.id && visible) announce(pending ? `${d.residentName}に返事の投稿をもう一度頼みました` : o.state === 'unknown' ? `${d.residentName}の応答を確認できませんでした` : `${d.residentName}の返事の投稿がありません`);
+        if (focused && !node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
+      }
+    }
     function renderMessages(thread, opening) {
       const near = followBottom;
       const alignUnread = opening || (reopenPending && followBottom);
@@ -412,6 +473,7 @@
           continue;
         }
         renderReply(entry, message, thread);
+        renderNoReply(entry, message, thread);
         const notes = M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
         if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', '', n))); entry.noteKey = key; }
         record ||= M.recordOnly(message); limited ||= (message.mentions || []).some(m => m.status === 'limit-reached'); previousDay = day;

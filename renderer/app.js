@@ -10870,6 +10870,11 @@ function refreshResidentPaneNames() {
   }
 }
 
+VKIpc.on('terminal:show-resident-response', ({ termId }) => {
+  const id = Object.keys(terminals).find(id => String(terminals[id].termId) === termId && terminals[id].resident);
+  if (id) showResidentPane(id);
+});
+
 VKIpc.on('terminal:show-work-pane', ({ termId, key }) => {
   const id = Object.keys(terminals).find(id => String(terminals[id].termId) === termId && terminals[id].workKey === key);
   if (!id) return;

@@ -1,0 +1,4 @@
+{"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-1"}}
+{"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "ダミーの環境情報"}]}}
+{"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "スレッド ID: 00000000-0000-4000-8000-000000000786\n<<<本文 123456abcdef\nダミーの相談\n本文 123456abcdef>>>"}]}}
+{"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-1", "last_agent_message": "ダミーの応答です。"}}

@@ -124,3 +124,14 @@
 .resident-room-row-title { min-width: 0; }
 .resident-room-row-name { flex-basis: 100%; }
 .resident-room-compose .resident-room-hint { line-height: 1.6; }
+
+/* ==========================================================================
+   利用者の発言に対する投稿のない応答
+   ========================================================================== */
+.resident-room-no-reply { border-top: 1px solid #30363d; margin-top: 16px; padding-top: 16px; color: #d29922; overflow-wrap: anywhere; }
+.resident-room-no-reply.is-pending { color: #8b949e; }
+.resident-room-no-reply > p { line-height: 1.4; }
+.resident-room-no-reply details { margin-top: 12px; }
+.resident-room-no-reply summary { color: #79c0ff; cursor: pointer; }
+.resident-room-no-reply pre { margin-top: 12px; padding: 12px; background: #0d1117; color: #c9d1d9; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.4; }
+.resident-room-no-reply button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }

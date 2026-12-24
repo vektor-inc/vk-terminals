@@ -625,30 +625,34 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
   if (agentLifecycleState !== 'running') return selected;
   if (findStructuralWaitingMatch(selected) !== null) return selected;
 
-  // 返答全体は履歴から読む。下端だけでは、長い最終返答の確認文を失う。
-  // 発言者の区切りが不明な画面には手を加えず、見逃しを増やさない。
+  // 下端の入力欄とフッターを除いてから、会話の範囲を読む。
   const full = buffers.fullBuffer || '';
-  const responses = [...full.matchAll(assistant)];
-  const user = engine === 'claude' ? /^❯[ \t\u00a0]+\S/gm : /^›[ \t\u00a0]+\S/gm;
-  const start = responses.at(-1)?.index || 0;
-  let response = full.slice(start);
-  // 下端の入力欄とフッターを返答から除く。
-  const lines = response.split('\n');
-  // 入力欄の範囲を行単位で判定する。
+  const lines = full.split('\n');
   let end = lines.length;
   while (end > 0 && (!lines[end - 1].trim() || /^[ \t]/.test(lines[end - 1])
     || /^[─━]{3,}$/.test(lines[end - 1].trim())
     || /^(?:⏵⏵|⏸)(?:[ \t]|$)/.test(lines[end - 1])
     || /^\? for shortcuts(?:$| ·)/.test(lines[end - 1]))) end--;
-  if (end > 0 && (engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/).test(lines[end - 1])) {
-    response = lines.slice(0, end - 1).join('\n');
+  const input = engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/;
+  const conversation = end > 0 && input.test(lines[end - 1])
+    ? lines.slice(0, end - 1).join('\n') : full;
+
+  // 最新の返答は、最後の利用者発言の後にある AI の出力全体。
+  const user = engine === 'claude' ? /^❯[ \t\u00a0]+\S/gm : /^›[ \t\u00a0]+\S/gm;
+  let lastUser = null;
+  for (const match of conversation.matchAll(user)) lastUser = match;
+  let response = conversation;
+  if (lastUser) {
+    // 利用者発言の続き行は、最初の AI 出力まで除く。
+    assistant.lastIndex = lastUser.index + lastUser[0].length;
+    const firstResponse = assistant.exec(conversation);
+    response = firstResponse ? conversation.slice(firstResponse.index) : '';
   }
-  // 次の利用者の発言があれば、直前の AI の確認文は過去の会話。
-  user.lastIndex = 0;
-  if (user.test(response)) return '';
   if (buffers.quiescent) return response;
-  // 非静止時に履歴を復活させると #352 の解除を妨げるため、新着分だけを使う。
-  return selected && containsIgnoringWhitespace(response, selected) ? selected : '';
+  // 出力中は返答範囲に属する新着分を使う。
+  if (!selected || !response) return '';
+  if (containsIgnoringWhitespace(selected, response)) return response;
+  return containsIgnoringWhitespace(response, selected) ? selected : '';
 }
 
 // 入力待ちへの入力で表示用 lastLines を空にしたあと、/api/states に返す画面を決める（issue #623）。

@@ -571,3 +571,64 @@ for (const engine of ['claude', 'codex']) {
     });
   }
 }
+
+// #789: 最後の利用者発言を基準にした返答範囲の受理表。
+for (const engine of ['claude', 'codex']) {
+  const user = engine === 'claude' ? '❯' : '›';
+  const ai = engine === 'claude' ? '⏺' : '•';
+  const question = 'ご確認をお願いします。';
+  const input = engine === 'claude' ? claudeInput : '\n› Ask Codex to do anything\n  ? for shortcuts';
+  const answer = `${ai} ${question}`;
+  const rows = [
+    { name: 'ツールと報告', body: `${answer}\n${ai} Ran echo ok\n  ok\n${ai} 記録しました。`, accept: true },
+    { name: '通知', body: `${answer}\n${engine === 'claude' ? '●' : ai} Ran 1 stop hook (ctrl+o to expand)`, accept: true },
+    { name: 'アンケート', body: `${answer}\n${engine === 'claude' ? '●' : ai} How is Claude doing this session? (optional)`, accept: true },
+    { name: '利用者の本文', body: `${user} ${question}\n${ai} 記録しました。`, accept: false },
+    { name: '利用者の折り返し', body: `${user} 調査してください\n  ${question}\n    続きです\n${ai} 記録しました。`, accept: false },
+    { name: '利用者の複数行', body: `${user} 調査してください\n${question}\n続きです\n${ai} 記録しました。`, accept: false },
+    { name: '過去の返答', body: `${answer}\n${user} 次を調査してください\n${ai} 記録しました。`, accept: false },
+    { name: '返答前', body: `${answer}\n${user} 次を調査してください\n  ${question}`, accept: false },
+    { name: '履歴の末尾', body: '結果です。\n'.repeat(70) + question + `\n${ai} 記録しました。`, accept: true },
+    { name: '字下げされた記号', body: `${answer}\n  ❯ サンプル\n  › サンプル\n  • 補足`, accept: true },
+    { name: '確認のない本文', body: `${ai} 記録しました。`, accept: false },
+  ];
+  // 入力欄とフッターの種類を組み合わせる。
+  for (const suffix of [input, `\n${user}\n  ? for shortcuts`, `\n${user} 入力待ちの件、${question}\n  続き\n  ? for shortcuts`]) {
+    rows.push({ name: '下端の入力欄 ' + JSON.stringify(suffix), body: answer, suffix, accept: true });
+    rows.push({ name: '下端の下書き ' + JSON.stringify(suffix), body: `${ai} 記録しました。`, suffix, accept: false });
+  }
+  if (engine === 'codex') {
+    for (const heading of ['Messages to be submitted after next tool call', 'Messages to be submitted at end of turn', 'Queued follow-up inputs']) {
+      for (const width of [24, 120]) {
+        const words = heading.split(' ');
+        const lines = ['•'];
+        for (const word of words) {
+          if ((lines.at(-1) + ' ' + word).length > width) lines.push(' ');
+          lines[lines.length - 1] += ' ' + word;
+        }
+        rows.push({ name: `送信待ち見出し ${heading} ${width}`, body: `${answer}\n${lines.join('\n')} (press esc to edit)`, accept: true });
+        rows.push({ name: `利用者の送信待ち見出し ${heading} ${width}`, body: `${user} ${question}\n${lines.join('\n')} (press esc to edit)`, accept: false });
+      }
+    }
+  }
+  // 履歴に利用者発言が見える場合も同じ期待結果にする。
+  for (const row of rows.filter(row => row.name !== '履歴の末尾')) {
+    rows.push({ ...row, name: '利用者発言あり ' + row.name, body: `${user} 作業してください\n` + row.body });
+  }
+  for (const row of rows) {
+    for (const quiescent of [true, false]) {
+      test(`返答範囲の受理表 ${engine} ${row.name} 静止=${quiescent}`, () => {
+        const screen = row.body + (row.suffix ?? input);
+        const result = waitingState.selectPaneWaitingBuffer({ engine, agentGeneration: 1, agentLifecycleState: 'running',
+          liveScreen: screen, fullBuffer: screen, recentBuffer: screen, quiescent });
+        assert.equal(waitingState.findWaitingMatch(result) !== null, row.accept);
+        const { pane, context } = pipeline(screen);
+        pane.engine = engine;
+        pane.lastOutputTime = quiescent ? 0 : 9999;
+        pane.recentLines = screen;
+        context.checkWaiting('pane');
+        assert.equal(pane.waiting, row.accept);
+      });
+    }
+  }
+}

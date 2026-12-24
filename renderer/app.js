@@ -1861,8 +1861,8 @@ function checkWaiting(paneId) {
   // 直後に出力が止まり、次の静止評価が recentLines と waitingLines の CR 上書きの
   // 食い違いで非マッチになるケース（安藤の指摘 MEDIUM と同根）で根拠が null に
   // 固定され続けるのを防ぐ（司の指摘・#352 の再レビュー）。
-  // quiescent な非マッチでここに来た場合は buffer が既に t.waitingLines と同一なので、
-  // この再探索は matches と同じ null を返す空振りになるだけで実害は無い。
+  // 管理外の AI ペインでは buffer は返答範囲に絞られるため、
+  // この再探索の対象である t.waitingLines 全体とは異なる場合がある。
   let backfillText = null;
   let backfillKey = null;
   if (waiting && !(matches && quiescent)) {

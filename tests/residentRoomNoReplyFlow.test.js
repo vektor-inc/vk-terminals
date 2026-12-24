@@ -176,7 +176,9 @@ for (const engine of ['claude', 'codex']) test(`${engine}: 実読取で初回配
   // A19: 復元後の最初の256 KiBに証拠がなくても確定しない。
   f.state.record.status = 'error'; f.state.canDeliver = false; f.state.deliveryReason = 'error';
   await f.restart(); await f.room.pump(); assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
-  await f.room.pump(); const final = tickets(await f.read(id))[0].noReply;
+  await f.room.pump();
+  if (engine === 'claude') await f.room.pump();
+  const final = tickets(await f.read(id))[0].noReply;
   assert.equal(final.state, 'missing'); assert.equal(final.conversationId, cid); assert.ok(final.fileIdentity);
   assert.ok((await f.action(id, 1, 'read')).text);
 });
@@ -426,6 +428,10 @@ for (const engine of ['claude', 'codex']) for (const mode of ['read-failure', 'p
   } else {
     if (mode === 'partial-completed') fs.appendFileSync(file, rows.slice(boundary));
     await f.room.pump();
+    if (engine === 'claude') {
+      assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+      await f.room.pump();
+    }
     assert.equal(tickets(await f.read(id))[0].noReply.state, 'missing');
     assert.ok((await f.action(id, 1, 'read')).text);
   }
@@ -466,6 +472,10 @@ for (const engine of ['claude', 'codex']) for (const outcome of ['missing', 'unk
   await f.room.pump();
   assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['watching', 'watching']);
   await f.room.pump();
+  if (engine === 'claude' && outcome === 'missing') {
+    assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['watching', 'watching']);
+    await f.room.pump();
+  }
   const finished = tickets(await f.read(id));
   assert.deepEqual(finished.map(d => d.noReply.state), [outcome, outcome]);
   if (outcome === 'missing') {
@@ -511,4 +521,64 @@ test('A20まとめ配達: Enter前の投稿では全票を解決せず、送信�
   assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['watching', 'watching']);
   await f.post('今回の相談への返事', id, haru);
   assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['resolved', 'resolved']);
+});
+
+// #786 C2: 画面の古い操作と保存失敗を、投稿の失敗として案内しない。
+for (const action of ['read', 'retry', 'dismiss', 'pane']) test(`C2: 解決済みの${action}は状態変更を伝える`, async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  await f.post('返事', id, haru);
+  const result = await f.action(id, 1, action);
+  assert.equal(result.ok, false);
+  assert.equal(result.message, '操作できませんでした。表示の内容が変わりました。');
+});
+for (const action of ['retry', 'dismiss']) test(`C2: ${action}の保存失敗は操作の失敗を伝える`, async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  const mock = t.mock.method(f.files, 'save', async () => { throw new Error('保存失敗'); });
+  const result = await f.action(id, 1, action); mock.mock.restore();
+  assert.equal(result.ok, false);
+  assert.equal(result.message, '操作できませんでした。記録を保存できませんでした。もう一度試してください。');
+});
+
+for (const ending of ['text', 'thinking-only', 'thinking-null']) test(`C1観測票: ${ending}を全票へ反映しhasTextを早まって保存しない`, async t => {
+  const f = fixture(t, 'claude'), cid = uuid(99);
+  f.state.clock = Date.now();
+  const id = (await f.post('@ハル 一件目')).thread; await f.post('@ハル 二件目', id); await f.room.pump();
+  const ticket = tickets(await f.read(id))[0].noReply;
+  const dir = path.join(f.directory, 'projects', 'dummy'); fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${cid}.jsonl`);
+  const rows = fs.readFileSync(path.join(__dirname, 'fixtures/room-response/claude.jsonl'), 'utf8')
+    .replaceAll('123456abcdef', ticket.nonce).replaceAll(uuid(786), id).trim().split('\n').map(JSON.parse);
+  const index = rows.findIndex(e => e.uuid === 'id-thinking');
+  if (ending === 'thinking-null') rows[index].message.stop_reason = null;
+  fs.writeFileSync(file, rows.slice(0, index + 1).map(JSON.stringify).join('\n') + '\n', { mode: 0o600 });
+  f.state.canDeliver = false; await f.room.pump(); await f.room.pump();
+  assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'watching' && !d.noReply.hasText));
+  if (ending === 'text') {
+    const suffix = rows.slice(index + 1).map(JSON.stringify).join('\n') + '\n';
+    fs.appendFileSync(file, suffix.slice(0, -10));
+    f.state.canDeliver = true; await f.room.pump(); await f.room.pump();
+    assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'watching' && !d.noReply.hasText));
+    fs.appendFileSync(file, suffix.slice(-10)); await f.room.pump();
+    assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'watching'));
+  }
+  f.state.canDeliver = true; await f.room.pump();
+  const expected = ending === 'thinking-null' ? 'watching' : 'missing';
+  assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === expected && !!d.noReply.hasText === (ending === 'text')));
+  assert.equal((await f.action(id, 1, 'read')).text || null, ending === 'text' ? 'ダミーの応答です。' : null);
+});
+
+test('C1/A19: 5分の期限ちょうどに読めた終了候補は次周期の確定を一度待つ', async t => {
+  const f = fixture(t, 'claude'), cid = uuid(99);
+  f.state.clock = Date.now(); const id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  await f.room.pump(); const ticket = tickets(await f.read(id))[0].noReply;
+  f.state.clock += 300000;
+  const dir = path.join(f.directory, 'projects', 'dummy'); fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const rows = fs.readFileSync(path.join(__dirname, 'fixtures/room-response/claude.jsonl'), 'utf8')
+    .replaceAll('123456abcdef', ticket.nonce).replaceAll(uuid(786), id);
+  fs.writeFileSync(path.join(dir, `${cid}.jsonl`), rows, { mode: 0o600 });
+  await f.room.pump(); assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  await f.room.pump(); assert.equal(tickets(await f.read(id))[0].noReply.state, 'missing');
+  assert.equal(tickets(await f.read(id))[0].noReply.hasText, true);
 });

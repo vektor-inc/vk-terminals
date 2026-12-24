@@ -52,6 +52,8 @@ const INVISIBLE = /[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2
 
 // 失敗の理由の文。操作の名前や読み手を含めない。操作ごとの前置き（PREFIXES）と、常駐向けの案内（RESIDENT_HINTS）を、呼び出しの経路で足す。
 const REFUSALS = Object.freeze({
+  'response-changed': '表示の内容が変わりました。',
+  'response-invalid': '操作の指定を確かめて、もう一度試してください。',
   'message-invalid': '空でない文章にし、制御文字や不可視の文字（ゼロ幅文字など）を含めないでください。',
   'message-too-large': '文章は 4,000 文字・8 KiB 以内にしてください。',
   'thread-not-found': '指定したスレッドが見つかりません。スレッド ID を確かめてください。',
@@ -65,7 +67,7 @@ const REFUSALS = Object.freeze({
   'save-failed': '記録を保存できませんでした。もう一度試してください。',
   'source-expired': 'この常駐エージェントの起動が切り替わったか、停止・定義の編集・削除があったため、投稿の入口が失効しました。',
 });
-const PREFIXES = Object.freeze({ post: '投稿できませんでした。', issue: 'issue は作成していません。', read: '読み返せませんでした。', stop: 'スレッドを止められませんでした。', list: '一覧を読めませんでした。' });
+const PREFIXES = Object.freeze({ response: '操作できませんでした。', post: '投稿できませんでした。', issue: 'issue は作成していません。', read: '読み返せませんでした。', stop: 'スレッドを止められませんでした。', list: '一覧を読めませんでした。' });
 const RESIDENT_HINTS = Object.freeze({
   'thread-not-found': '（list_room_threads で一覧を読めます）',
   'thread-corrupt': '人に伝えてください。',
@@ -88,7 +90,7 @@ const MENTION_MESSAGES = Object.freeze({
 });
 const LIMIT_REACHED_NOW = 'この発言で往復の上限に達しました。この発言は届けます。常駐同士の会話は終了しました。要返事への利用者の返事は届きます。';
 
-/** 失敗の応答。operation は文の頭に付ける前置きの種類（post・issue・read・stop・list）、audience が resident のときだけ、常駐向けの案内を足す。 */
+/** 失敗の応答。operation は文の頭に付ける前置きの種類（post・issue・read・stop・list・response）、audience が resident のときだけ、常駐向けの案内を足す。 */
 function refuse(reason, operation = 'post', audience = 'human') {
   const hint = audience === 'resident' ? RESIDENT_HINTS[reason] : undefined;
   return { ok: false, reason, message: `${PREFIXES[operation] || ''}${REFUSALS[reason]}${hint ? hint : ''}` };
@@ -888,13 +890,13 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
             else if (!responseSettledSince.has(o.nonce)) responseSettledSince.set(o.nonce, now());
             let result = { state: 'watching' };
             if (definitions && record) {
-              try { result = responseReader.read(o, next.id, { conversationId: o.conversationId || record.conversationId }); } catch (error) { warn('Resident response read:', error.message); }
+              try { result = responseReader.read(o, next.id, { conversationId: o.conversationId || record.conversationId, settled }); } catch (error) { warn('Resident response read:', error.message); }
             }
             binding = result.binding;
             // errorは復帰や読み残しがあるため5分待ち、正常終了の証拠を優先する。
             if (result.state === 'unknown') state = 'unknown';
             else if (result.state === 'missing' && settled) { state = 'missing'; hasText = !!result.text; }
-            else if (settled && now() - responseSettledSince.get(o.nonce) >= 5 * 60 * 1000) state = 'unknown';
+            else if (settled && !result.completionPending && now() - responseSettledSince.get(o.nonce) >= 5 * 60 * 1000) state = 'unknown';
           }
           for (const item of batch) {
             if (binding && (!item.noReply.conversationId || !item.noReply.fileIdentity)) { Object.assign(item.noReply, binding); changed = true; }
@@ -909,13 +911,13 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     }
   }
   async function responseAction({ threadId, seq, residentId, action }) {
-    if (!Number.isSafeInteger(seq) || typeof residentId !== 'string' || !['retry', 'dismiss', 'read', 'pane'].includes(action)) return refuse('message-invalid');
+    if (!Number.isSafeInteger(seq) || typeof residentId !== 'string' || !['retry', 'dismiss', 'read', 'pane'].includes(action)) return refuse('response-invalid', 'response');
     const found = await lookup(threadId, 'read', 'human');
     if (!found.ok) return found;
     return exclusive(threadId, async () => {
       const next = clone(await bodyOf(threadId));
       const d = next.deliveries.find(d => d.seq === seq && d.to === residentId && d.kind === 'message');
-      if (next.messages[seq - 1]?.author.kind !== 'human' || !d || !NoReply.visible(d)) return refuse('message-invalid');
+      if (next.messages[seq - 1]?.author.kind !== 'human' || !d || !NoReply.visible(d)) return refuse('response-changed', 'response');
       if (action === 'read') {
         if (d.noReply.state !== 'missing' || !d.noReply.hasText) return { ok: true, text: null };
         const result = responseReader?.read(d.noReply, threadId, { fresh: true });
@@ -927,7 +929,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
         responseSettledSince.delete(d.noReply.nonce);
         NoReply.transition(d, 'retry', { at: now() });
       } else { responseSettledSince.delete(d.noReply.nonce); NoReply.transition(d, 'dismissed'); }
-      try { await commit(next, { reserve: true }); } catch { return refuse('save-failed'); }
+      try { await commit(next, { reserve: true }); } catch { return refuse('save-failed', 'response'); }
       announce(threadId); kick(); return { ok: true };
     });
   }

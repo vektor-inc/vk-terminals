@@ -19,7 +19,7 @@ function normalize(value) {
 const visible = item => ['delivered', 'dropped', 'unconfirmed'].includes(item.state) && item.noReply && ['missing', 'unknown'].includes(item.noReply.state);
 const safeText = text => String(text || '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u206f]/g, '').slice(0, 24000);
 const texts = content => typeof content === 'string' ? content : Array.isArray(content) ? content.filter(b => ['text', 'input_text'].includes(b.type)).map(b => b.text || '').join('\n') : '';
-function createScan(engine) { return { engine, started: false, final: null, state: 'watching', turnId: null, parent: null, ancestors: new Set(), messageId: null, blocks: [], retrying: false, hasToolUse: false }; }
+function createScan(engine) { return { engine, started: false, final: null, state: 'watching', turnId: null, parent: null, ancestors: new Set(), messageId: null, blocks: [], retrying: false, hasToolUse: false, endTurn: false }; }
 function feed(scan, entry, observation, threadId) {
   if (scan.state !== 'watching' || entry.isSidechain) return;
   const p = entry.payload;
@@ -43,30 +43,41 @@ function feed(scan, entry, observation, threadId) {
     scan.parent = entry.uuid; scan.ancestors.add(entry.uuid); return;
   }
   if (scan.engine === 'claude') {
-    if (entry.type === 'system' && entry.subtype === 'api_error') scan.retrying = true;
+    if (entry.type === 'system' && entry.subtype === 'api_error') {
+      if (scan.endTurn) { scan.state = 'unknown'; return; }
+      scan.retrying = true;
+    }
     if (entry.type === 'system' && entry.subtype === 'compact_boundary') { scan.state = 'unknown'; return; }
     if (entry.type !== 'assistant') {
       if (entry.uuid && scan.ancestors.has(entry.parentUuid)) { scan.parent = entry.uuid; scan.ancestors.add(entry.uuid); }
       return;
     }
     if (scan.parent && !scan.ancestors.has(entry.parentUuid) && !(entry.message?.id && entry.message.id === scan.messageId)) { scan.state = 'unknown'; return; }
-    scan.parent = entry.uuid; scan.ancestors.add(entry.uuid);
     const message = entry.message;
-    if (!message?.id || message.id !== scan.messageId) { scan.blocks = []; scan.hasToolUse = false; }
+    // 終了候補の後の別応答を、配達への返事として混ぜない。
+    if (scan.endTurn && (!message?.id || message.id !== scan.messageId)) { scan.state = 'unknown'; return; }
+    scan.parent = entry.uuid; scan.ancestors.add(entry.uuid);
+    if (!message?.id || message.id !== scan.messageId) { scan.blocks = []; scan.hasToolUse = false; scan.endTurn = false; }
     scan.retrying = false;
     scan.hasToolUse ||= !!message?.content?.some(b => b.type === 'tool_use');
     scan.messageId = message?.id;
-    scan.blocks = [safeText([...scan.blocks, ...(message?.content || []).filter(b => b.type === 'text').map(b => b.text)].join('\n'))];
-    if (message?.stop_reason === 'end_turn' && !scan.hasToolUse) {
-      scan.final = safeText(scan.blocks.join('\n')) || null;
-      scan.state = 'missing';
-    }
+    scan.blocks = [safeText([...scan.blocks.filter(Boolean), ...(message?.content || []).filter(b => b.type === 'text').map(b => b.text)].join('\n'))];
+    scan.endTurn ||= message?.stop_reason === 'end_turn';
+    if (scan.hasToolUse) scan.endTurn = false;
   } else if (entry.type === 'event_msg') {
     if (p?.type === 'turn_aborted') { scan.state = 'unknown'; scan.final = null; }
     if (p?.type === 'task_complete' && p.turn_id === scan.turnId) {
       scan.state = p.error ? 'unknown' : 'missing';
       scan.final = !p.error && typeof p.last_agent_message === 'string' ? safeText(p.last_agent_message) : null;
     }
+  }
+}
+// 完全な末尾と待機を呼び出し側で確認してから、同一応答の全行を確定する。
+function finishScan(scan) {
+  if (scan.engine === 'claude' && scan.state === 'watching' && scan.endTurn && !scan.hasToolUse) {
+    const text = safeText(scan.blocks.join('\n'));
+    scan.final = text.trim() ? text : null;
+    scan.state = 'missing';
   }
 }
 function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), codexDir = () => path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions') } = {}) {
@@ -88,7 +99,7 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
       try { return normalize({ nonce, engine: record.engine, conversationId: record.conversationId, definitionHash: record.definitionHash || '', fileIdentity: `${opened.stat.dev}:${opened.stat.ino}`, offset: opened.stat.size, state: 'watching', attempt, requestedAt: at }); }
       finally { fs.closeSync(opened.fd); }
     },
-    read(o, threadId, { fresh = false, conversationId = o.conversationId } = {}) {
+    read(o, threadId, { fresh = false, conversationId = o.conversationId, settled = true } = {}) {
       const candidate = { ...o, conversationId };
       const found = locate(candidate);
       if (!found.file) return { state: 'watching', text: null, caughtUp: false };
@@ -112,7 +123,14 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
         }
         scan.carry = Buffer.from(data.subarray(start));
         if (scan.carry.length > 4 * 1024 * 1024 || scan.offset - o.offset >= 64 * 1024 * 1024) return { state: 'unknown', text: null };
-        return { state: scan.state, text: scan.state === 'missing' && scan.final ? safeText(scan.final) : null, caughtUp: scan.offset >= opened.stat.size && scan.carry.length === 0, retrying: scan.retrying, ...(scan.started ? { binding: { conversationId, fileIdentity: `${opened.stat.dev}:${opened.stat.ino}` } } : {}) };
+        // 末尾を読んだ周期には確定せず、次周期の追記と未完行を確認する。
+        const caughtUp = scan.offset >= opened.stat.size && scan.carry.length === 0;
+        if (caughtUp && settled && (fresh || (scan.caughtUp && count === 0))) finishScan(scan);
+        // 期限ちょうどに届いた終了候補にも、一度だけ次周期の確認を許す。
+        const completionPending = scan.engine === 'claude' && scan.state === 'watching' && caughtUp && scan.endTurn && !scan.completionObserved;
+        if (completionPending) scan.completionObserved = true;
+        scan.caughtUp = caughtUp;
+        return { completionPending, state: scan.state, text: scan.state === 'missing' && scan.final ? safeText(scan.final) : null, caughtUp: scan.offset >= opened.stat.size && scan.carry.length === 0, retrying: scan.retrying, ...(scan.started ? { binding: { conversationId, fileIdentity: `${opened.stat.dev}:${opened.stat.ino}` } } : {}) };
       // I/O失敗は一時的とし、次回は保存済みの位置から読み直す。本文はログに出さない。
       } catch { scans.delete(`${conversationId}:${o.nonce}`); return { state: 'watching', text: null, caughtUp: false }; } finally { fs.closeSync(opened.fd); }
     },
@@ -149,4 +167,4 @@ function transition(item, target, { observation, at } = {}) {
   item.state = target;
   return item;
 }
-module.exports = { transition, normalize, visible, createScan, feed, createResponseReader, safeText };
+module.exports = { transition, normalize, visible, createScan, feed, finishScan, createResponseReader, safeText };

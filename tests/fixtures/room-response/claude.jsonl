@@ -5,5 +5,6 @@
 {"type": "attachment", "isSidechain": false, "uuid": "id-5", "parentUuid": "id-4"}
 {"type": "attachment", "isSidechain": false, "uuid": "id-6", "parentUuid": "id-5"}
 {"type": "attachment", "isSidechain": false, "uuid": "id-7", "parentUuid": "id-6"}
+{"type": "assistant", "isSidechain": false, "uuid": "id-thinking", "parentUuid": "id-7", "message": {"id": "message-1", "role": "assistant", "stop_reason": "end_turn", "content": [{"type": "thinking", "thinking": "ダミーの思考"}]}}
 {"type": "assistant", "isSidechain": false, "uuid": "id-8", "parentUuid": "id-7", "message": {"id": "message-1", "role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "ダミーの応答です。"}]}}
 {"type": "attachment", "isSidechain": false, "uuid": "id-9", "parentUuid": "id-8"}

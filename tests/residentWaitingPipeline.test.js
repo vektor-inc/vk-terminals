@@ -327,3 +327,67 @@ for (const mark of ['·', '*']) {
     assert.notEqual(waitingState.findWaitingMatch(result), null);
   });
 }
+
+// #789: 下端の入力欄、本文の区切り、発言者を組み合わせた受理表。
+for (const engine of ['claude', 'codex']) {
+  for (const border of ['both', 'upper', 'lower', 'none', 'text']) {
+    for (const space of ['', ' ', '\u00a0']) {
+      for (const draft of ['', 'はい、お願い', '下書き\n  続き', '入力待ちの件、ご確認をお願いします']) {
+        for (const mode of ['', '  ⏵⏵ bypass permissions on', '⏵⏵ bypass permissions on', '⏸ manual mode on\n? for shortcuts']) {
+          for (const marker of [false, true]) {
+            for (const question of [false, true]) {
+              const row = { engine, border, space, draft, mode, marker, question };
+              test('入力欄の受理表 ' + JSON.stringify(row), () => {
+                const sign = engine === 'claude' ? '⏺ ' : '• ';
+                const prompt = engine === 'claude' ? '❯' : '›';
+                const rule = border === 'text' ? '──── 本文 ────' : '────────';
+                const upper = ['both', 'upper', 'text'].includes(border) ? rule + '\n' : '';
+                const lower = ['both', 'lower', 'text'].includes(border) ? '\n' + rule : '';
+                const answer = (marker ? sign : '') + (question ? '直しました。マージしてもよろしいでしょうか？' : '完了しました。');
+                const screen = answer + '\n' + upper + prompt + space + draft + lower + '\n' + mode;
+                const result = waitingState.selectPaneWaitingBuffer({ engine, agentGeneration: 1,
+                  liveScreen: screen, fullBuffer: screen, quiescent: true });
+                // 空白のない本文付き記号と文字入り区切りは、入力欄として受理しない。
+                const accepted = border !== 'text' && (space !== '' || draft === '');
+                const userLine = space !== '' && draft !== '';
+                const expected = accepted ? question : (userLine ? false : question || draft.includes('入力待ち'));
+                assert.equal(waitingState.findWaitingMatch(result) !== null, expected);
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+test('返答本文の区切りと発言行の表', () => {
+  for (const engine of ['claude', 'codex']) {
+    const sign = engine === 'claude' ? '⏺' : '•';
+    const prompt = engine === 'claude' ? '❯' : '›';
+    for (const space of [' ', '\u00a0']) {
+      for (const body of ['────────\n  表の内容\n────────', '──── 本文 ────\n  ❯ サンプル']) {
+        const answer = sign + ' マージしてもよろしいでしょうか？\n' + body;
+        for (const sent of [false, true]) {
+          const screen = answer + (sent ? '\n' + prompt + space + 'はい\n処理結果' : '') + '\n' + prompt;
+          const result = waitingState.selectPaneWaitingBuffer({ engine, agentGeneration: 1,
+            liveScreen: screen, fullBuffer: screen, quiescent: true });
+          assert.equal(waitingState.findWaitingMatch(result) !== null, !sent);
+        }
+      }
+    }
+  }
+});
+
+for (const name of ['claude-empty', 'claude-draft', 'claude-764-manual-w24-pasted']) {
+  test('保存画面の入力欄 ' + name, () => {
+    const fixture = require('./fixtures/pane-send/' + name + '.json');
+    const input = fixture.lines.map(line => line.text).join('\n').trim();
+    for (const question of [false, true]) {
+      const screen = '⏺ ' + (question ? 'マージしてもよろしいでしょうか？' : '完了しました。') + '\n' + input;
+      const result = waitingState.selectPaneWaitingBuffer({ engine: 'claude', agentGeneration: 1,
+        liveScreen: screen, fullBuffer: screen, quiescent: true });
+      assert.equal(waitingState.findWaitingMatch(result) !== null, question);
+    }
+  });
+}

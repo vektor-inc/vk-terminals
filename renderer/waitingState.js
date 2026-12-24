@@ -628,7 +628,7 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, liveScreen, ...buffe
   // 発言者の区切りが不明な画面には手を加えず、見逃しを増やさない。
   const full = buffers.fullBuffer || '';
   const responses = [...full.matchAll(assistant)];
-  const user = engine === 'claude' ? /^❯[ \t]+\S/gm : /^›[ \t]+\S/gm;
+  const user = engine === 'claude' ? /^❯[ \t\u00a0]+\S/gm : /^›[ \t\u00a0]+\S/gm;
   const start = responses.at(-1)?.index || 0;
   let response = full.slice(start);
   // 下端の入力欄とフッターを返答から除く。
@@ -636,8 +636,10 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, liveScreen, ...buffe
   // 入力欄の範囲を行単位で判定する。
   let end = lines.length;
   while (end > 0 && (!lines[end - 1].trim() || /^[ \t]/.test(lines[end - 1])
+    || /^[─━]{3,}$/.test(lines[end - 1].trim())
+    || /^(?:⏵⏵|⏸)(?:[ \t]|$)/.test(lines[end - 1])
     || /^\? for shortcuts(?:$| ·)/.test(lines[end - 1]))) end--;
-  if (end > 0 && (engine === 'claude' ? /^❯(?:[ \t]|$)/ : /^›(?:[ \t]|$)/).test(lines[end - 1])) {
+  if (end > 0 && (engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/).test(lines[end - 1])) {
     response = lines.slice(0, end - 1).join('\n');
   }
   // 次の利用者の発言があれば、直前の AI の確認文は過去の会話。

@@ -863,10 +863,18 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       if (!summary.responsePending) continue;
       await exclusive(summary.id, async () => {
         const next = clone(await bodyOf(summary.id)); let changed = false;
+        // まとめ配達の票で走査位置や期限の判定を進め直さないよう、nonceごとに一度だけ観測する。
+        const batches = new Map();
+        const settledNonces = new Set();
         for (const d of next.deliveries) {
-          const o = d.noReply;
-          if (!o || o.state !== 'watching' || d.state !== 'delivered') continue;
+          if (d.noReply?.state !== 'watching' || d.state !== 'delivered') continue;
+          const batch = batches.get(d.noReply.nonce) || [];
+          batch.push(d); batches.set(d.noReply.nonce, batch);
+        }
+        for (const batch of batches.values()) {
+          const d = batch[0], o = d.noReply;
           const record = conversation(d.to);
+          let binding, hasText;
           let state = 'watching';
           const definitions = listDefinitions();
           // 削除後は運用記録も消えるため、定義の削除を先に判定する。
@@ -882,14 +890,20 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
             if (definitions && record) {
               try { result = responseReader.read(o, next.id, { conversationId: o.conversationId || record.conversationId }); } catch (error) { warn('Resident response read:', error.message); }
             }
-            if (result.binding && (!o.conversationId || !o.fileIdentity)) { Object.assign(o, result.binding); changed = true; }
+            binding = result.binding;
             // errorは復帰や読み残しがあるため5分待ち、正常終了の証拠を優先する。
             if (result.state === 'unknown') state = 'unknown';
-            else if (result.state === 'missing' && settled) { state = 'missing'; o.hasText = !!result.text; }
+            else if (result.state === 'missing' && settled) { state = 'missing'; hasText = !!result.text; }
             else if (settled && now() - responseSettledSince.get(o.nonce) >= 5 * 60 * 1000) state = 'unknown';
           }
-          if (state !== o.state) { responseSettledSince.delete(o.nonce); NoReply.transition(d, state); changed = true; }
+          for (const item of batch) {
+            if (binding && (!item.noReply.conversationId || !item.noReply.fileIdentity)) { Object.assign(item.noReply, binding); changed = true; }
+            if (state === 'missing') item.noReply.hasText = hasText;
+            if (state !== item.noReply.state) { settledNonces.add(o.nonce); NoReply.transition(item, state); changed = true; }
+          }
         }
+        // 全票に同じ判定を反映してから、確定した配達の期限を片付ける。
+        for (const nonce of settledNonces) responseSettledSince.delete(nonce);
         if (changed) { await commit(next, { strict: false }); announce(next.id); }
       }).catch(error => warn('Resident response observation:', error.message));
     }

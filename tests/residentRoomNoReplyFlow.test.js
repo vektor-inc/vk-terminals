@@ -430,3 +430,85 @@ for (const engine of ['claude', 'codex']) for (const mode of ['read-failure', 'p
     assert.ok((await f.action(id, 1, 'read')).text);
   }
 });
+
+// #786 / A20: 共有する期限は、まとめ配達の全票で同じ周期に満了する。
+for (const status of ['idle', 'error']) test(`A20まとめ配達: ${status}は299.999秒で全票watching、300秒で全票unknown`, async t => {
+  const f = fixture(t); f.state.clock = Date.now();
+  const id = (await f.post('@ハル 一つ目の相談')).thread;
+  await f.post('@ハル 二つ目の相談', id); await f.room.pump();
+  const initial = tickets(await f.read(id));
+  assert.equal(initial.length, 2); assert.equal(initial[0].noReply.nonce, initial[1].noReply.nonce);
+  assert.equal(f.state.deliveries.length, 1);
+  // 終了証拠の無い再起動を挟み、運用時と同じpump入口から確認する。
+  await f.restart(); f.state.canDeliver = status === 'idle'; f.state.record.status = status;
+  await f.room.pump();
+  f.state.clock += 299999; await f.room.pump();
+  assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['watching', 'watching']);
+  f.state.clock++; await f.room.pump();
+  assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['unknown', 'unknown']);
+});
+
+for (const engine of ['claude', 'codex']) for (const outcome of ['missing', 'unknown']) test(`A20まとめ実読取: ${engine} / 400KBの後の${outcome}を全票へ同周期に反映`, async t => {
+  const f = fixture(t, engine), cid = uuid(99);
+  f.state.record = { engine, conversationId: cid, definitionHash: 'same' };
+  const id = (await f.post('@ハル 一つ目の相談')).thread;
+  await f.post('@ハル 二つ目の相談', id); await f.room.pump();
+  const original = tickets(await f.read(id));
+  assert.equal(original.length, 2); assert.equal(original[0].noReply.nonce, original[1].noReply.nonce);
+  const dir = engine === 'claude' ? path.join(f.directory, 'projects', 'dummy') : path.join(f.directory, '2026', '12', '24');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const rows = fs.readFileSync(path.join(__dirname, 'fixtures/room-response', `${engine}.jsonl`), 'utf8')
+    .replaceAll('123456abcdef', original[0].noReply.nonce).replaceAll(uuid(786), id);
+  const file = path.join(dir, engine === 'claude' ? `${cid}.jsonl` : `rollout-test-${cid}.jsonl`);
+  fs.writeFileSync(file, JSON.stringify({ type: 'padding', text: 'x'.repeat(400000) }) + '\n' + (outcome === 'missing' ? rows : '{broken\n'), { mode: 0o600 });
+  await f.restart();
+  // 一周期256 KiBを票数倍にせず、次周期で両票を一緒に確定する。
+  await f.room.pump();
+  assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['watching', 'watching']);
+  await f.room.pump();
+  const finished = tickets(await f.read(id));
+  assert.deepEqual(finished.map(d => d.noReply.state), [outcome, outcome]);
+  if (outcome === 'missing') {
+    assert.ok(finished.every(d => d.noReply.conversationId === cid && d.noReply.fileIdentity));
+    assert.equal(finished[0].noReply.fileIdentity, finished[1].noReply.fileIdentity);
+    assert.ok((await f.action(id, 1, 'read')).text); assert.ok((await f.action(id, 2, 'read')).text);
+  }
+});
+
+for (const seqs of [[1], [1, 2]]) test(`A20まとめ配達: ${seqs.join(',')}だけ頼み直しても他票と新しい相談を混同しない`, async t => {
+  const f = fixture(t), id = (await f.post('@ハル 一つ目の相談')).thread;
+  await f.post('@ハル 二つ目の相談', id); await f.room.pump();
+  f.state.result = 'missing'; await f.room.pump();
+  const oldNonce = tickets(await f.read(id))[0].noReply.nonce;
+  for (const seq of seqs) assert.equal((await f.action(id, seq, 'retry')).ok, true);
+  assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), [ 'queued', seqs.length === 2 ? 'queued' : 'missing' ]);
+  f.state.result = 'watching';
+  for (const seq of seqs) {
+    await f.room.pump();
+    const ds = tickets(await f.read(id));
+    assert.equal(ds[seq - 1].noReply.state, 'watching');
+    assert.notEqual(ds[seq - 1].noReply.nonce, oldNonce);
+    assert.equal(ds[seq - 1].noReply.attempt, 2);
+    if (seqs.length === 1) { assert.equal(ds[1].noReply.state, 'missing'); assert.equal(ds[1].noReply.nonce, oldNonce); assert.equal(ds[1].noReply.attempt, 1); }
+  }
+  if (seqs.length === 2) assert.notEqual(tickets(await f.read(id))[0].noReply.nonce, tickets(await f.read(id))[1].noReply.nonce);
+  // 前の投稿を保存しても、まだ配達していない別世代の相談は解決しない。
+  await f.post('@ハル 三つ目の相談', id);
+  await f.post('まとめて相談への返事', id, haru);
+  assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['resolved', 'resolved']);
+  await f.room.pump();
+  assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['resolved', 'resolved', 'watching']);
+  assert.equal(f.state.deliveries.length, 2 + seqs.length);
+});
+
+test('A20まとめ配達: Enter前の投稿では全票を解決せず、送信後の投稿で全票を解決する', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 一つ目の相談')).thread;
+  await f.post('@ハル 二つ目の相談', id);
+  let posting;
+  f.state.beforeSubmit = () => { posting = f.post('前の作業への返事', id, haru); };
+  f.state.hook = () => posting;
+  await f.room.pump();
+  assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['watching', 'watching']);
+  await f.post('今回の相談への返事', id, haru);
+  assert.deepEqual(tickets(await f.read(id)).map(d => d.noReply.state), ['resolved', 'resolved']);
+});

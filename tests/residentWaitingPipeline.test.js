@@ -132,9 +132,9 @@ for (const engine of ['claude', 'codex']) {
   const works = engine === 'claude' ? ['✻ Working…']
     : ['◦ Working (2s • esc to interrupt)', '• Working (2s • esc to interrupt)'];
   const question = `${ai} マージ判断をお願いします。`;
-  const draft = (count, footer = mode) => '\n────────────────────\n'
+  const draft = (count, footer = mode) => (engine === 'claude' ? '\n────────────────────\n' : '\n\n')
     + Array.from({ length: count }, (_, i) => `${i === 0 ? prompt : ' '} 下書き ${i + 1}`).join('\n')
-    + '\n────────────────────\n' + footer;
+    + (engine === 'claude' ? '\n────────────────────\n' : '\n\n') + footer;
   const rows = [];
   for (const work of works) {
     for (const count of [8, 9, 10, 12]) {
@@ -145,7 +145,7 @@ for (const engine of ['claude', 'codex']) {
     for (const count of [6, 7, 10]) {
       const tasks = Array.from({ length: count }, (_, i) => `  □ タスク ${i + 1}`).join('\n');
       rows.push({ name: `タスク一覧 ${work} ${count}`, screen: `${question}\n${work}\nTasks\n${tasks}`
-        + (engine === 'claude' ? claudeInput : `\n────────────────────\n${prompt} \n────────────────────\n${mode}`), waiting: false });
+        + (engine === 'claude' ? claudeInput : `\n\n${prompt} \n\n${mode}`), waiting: false });
     }
     for (const suffix of ['', draft(12)]) {
       rows.push({ name: `過去の作業行 ${work} ${suffix ? '下書きあり' : '下書きなし'}`,
@@ -184,13 +184,16 @@ for (const engine of ['claude', 'codex']) {
   }
 }
 
-// #789: 行の種類と位置を、両エンジンの同じ画面配置で照合する。
+// #789: 行の種類と位置を、各エンジンの入力欄の配置で照合する。
 for (const engine of ['claude', 'codex']) {
   const ai = engine === 'claude' ? '⏺' : '•';
   const prompt = engine === 'claude' ? '❯' : '›';
   const question = `${ai} ご確認をお願いします。`;
   const border = '────────────────────';
-  const input = `\n${border}\n${prompt} \n${border}\n  ? for shortcuts`;
+  const inputWithDraft = draft => engine === 'claude'
+    ? `\n${border}\n${draft}\n${border}\n  ? for shortcuts`
+    : `\n\n${draft}\n\n  ? for shortcuts`;
+  const input = inputWithDraft(`${prompt} `);
   const work = engine === 'claude' ? '✻ Working…' : '◦ Working (3s • esc to interrupt)';
   const rows = [];
   for (const kind of ['作業行', '作業行の引用', '中断案内', '中断案内の引用']) {
@@ -205,7 +208,7 @@ for (const engine of ['claude', 'codex']) {
       if (position === '返答前') screen = `${line}\n${question}${input}`;
       if (position === '本文') screen = `${question}\n${line}\n補足です。\n補足です。${input}`;
       if (position === '入力欄前') screen = `${question}\n${line}${input}`;
-      if (position === '下書き') screen = `${question}\n${border}\n${prompt} 下書き\n${line}\n${border}\n  ? for shortcuts`;
+      if (position === '下書き') screen = question + inputWithDraft(`${prompt} 下書き\n${line}`);
       if (position === 'フッター') screen = `${question}${input}\n${line}`;
       if (position === '入力欄なし') screen = `${question}\n${line}`;
       rows.push({ name: `${kind} ${position}`, screen,
@@ -221,7 +224,21 @@ for (const engine of ['claude', 'codex']) {
   for (const count of [8, 9, 12]) {
     for (const line of ['  • Working (3s • esc to interrupt)', '  esc to interrupt']) {
       const draft = Array.from({ length: count }, (_, i) => i === 0 ? `${prompt} 下書き` : i === count - 2 ? line : '  下書き').join('\n');
-      rows.push({ name: `下書き引用 ${count} ${line}`, screen: `${question}\n${border}\n${draft}\n${border}\n  ? for shortcuts`, waiting: true });
+      rows.push({ name: `下書き引用 ${count} ${line}`, screen: question + inputWithDraft(draft), waiting: true });
+    }
+  }
+  for (const blank of ['', '\n']) {
+    for (const quote of ['  esc to interrupt', '  esc to inte…']) {
+      const draft = `${prompt} 引用を確認\n${blank}${engine === 'claude' ? '  ────\n' : ''}${quote}\n  続き`;
+      rows.push({ name: `入力境界の引用 ${JSON.stringify([blank, quote])}`,
+        screen: question + inputWithDraft(draft), waiting: true });
+    }
+  }
+  for (let count = 1; count <= 13; count++) {
+    for (const footer of ['  esc to interrupt', '  esc to inte…', '  esc to\ninterrupt', '  mode\n\n  esc to interrupt']) {
+      const draft = Array.from({ length: count }, (_, i) => `${i === 0 ? prompt : ' '} 下書き ${i + 1}`).join('\n');
+      rows.push({ name: `入力境界のフッター ${count} ${JSON.stringify(footer)}`,
+        screen: question + inputWithDraft(draft) + '\n' + footer, waiting: false });
     }
   }
   for (const line of ['esc to interrupt', '  esc to inte…', '⏵⏵ bypass permissions on · esc to interrupt', '  esc to\ninterrupt']) {
@@ -232,7 +249,7 @@ for (const engine of ['claude', 'codex']) {
     const fixture = require('./fixtures/pane-send/' + file);
     const savedInput = fixture.lines.map(line => line.text).join('\n');
     rows.push({ name: `保存済み入力欄の本文 ${file}`, screen: `${question}\n  • Working (3s • esc to interrupt)\nesc to interrupt\n補足です。\n補足です。\n${savedInput}`, waiting: true });
-    rows.push({ name: `保存済み入力欄のフッター ${file}`, screen: `${question}\n${savedInput}\n  esc to inte…`, waiting: false });
+    rows.push({ name: `保存済み入力欄のフッター ${file}`, screen: `${question}\n${savedInput}\n\n  esc to inte…`, waiting: false });
   }
   if (engine === 'claude') {
     for (const marker of ['•', '◦']) rows.push({ name: `本文の記号 ${marker}`,

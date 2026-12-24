@@ -620,10 +620,12 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
   const liveLines = live.split('\n');
   const promptIndex = liveLines.findLastIndex(line => prompt.test(line));
   let footerStart = promptIndex + 1;
-  // 複数行の下書きは、入力欄を閉じる罫線までを含む。
+  // 行頭の罫線で入力欄を閉じる。字下げした罫線は下書きに含む。
   if (promptIndex >= 0) {
-    const borderIndex = liveLines.findIndex((line, index) => index > promptIndex && /^[─━]{3,}$/.test(line.trim()));
-    if (borderIndex >= 0) footerStart = borderIndex + 1;
+    const borderIndex = liveLines.findIndex((line, index) => index > promptIndex && /^[─━]{3,}[ \t]*$/.test(line));
+    // 罫線のない入力欄は、最後の空行より下をフッターとする。
+    const blankIndex = liveLines.findLastIndex((line, index) => index > promptIndex && !line.trim());
+    footerStart = borderIndex >= 0 ? borderIndex + 1 : blankIndex >= 0 ? blankIndex + 1 : liveLines.length;
   }
   const tail = liveLines.slice(Math.max(liveLines.length - 12, footerStart)).join('\n');
   const interrupt = /^[ \t]*(?:(?:⏵⏵|⏸|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*(?:interrupt|[a-z]*…)/im;

@@ -55,7 +55,7 @@ for (const engine of ['claude', 'codex']) {
 }
 test('Claude Code: ツール呼び出し・思考は最終応答に含めず、圧縮は確認不能とする', () => {
   const rows = entries('claude'); const end = rows.find(e => e.type === 'assistant' && e.message?.content?.some(b => b.type === 'text'));
-  const tool = { ...end, message: { content: [{ type: 'tool_use', id: 'tool' }], stop_reason: 'tool_use' } };
+  const tool = { ...end, parentUuid: 'id-7', message: { content: [{ type: 'tool_use', id: 'tool' }], stop_reason: 'tool_use' } };
   assert.equal(run('claude', [...rows.filter(e => e.type !== 'assistant'), tool]).state, 'watching');
   assert.equal(run('claude', [...rows.slice(0, 1), { type: 'system', subtype: 'compact_boundary' }, end]).state, 'unknown');
 });
@@ -169,11 +169,11 @@ const shapes = [
     { type: 'user', uuid: 'result', parentUuid: 'a', message: { content: [{ type: 'tool_result', tool_use_id: 'tool', content: '結果' }] } },
     row([thought], 'end_turn', 'next', 'c', 'result'), row([block('B')], 'end_turn', 'next', 'd', 'c')], 'missing', 'B'],
   ['思考→system→attachment→本文', [thinking, { type: 'system', subtype: 'notice' }, { type: 'attachment', uuid: 'attach', parentUuid: 'a' }, textA], 'missing', 'A'],
-  ['思考→別ID', [thinking, row([block('別の応答')], 'end_turn', 'other', 'b', 'a')], 'missing', null],
+  ['思考→別ID', [thinking, row([block('別の応答')], 'end_turn', 'other', 'b', 'a')], 'missing', '別の応答'],
   ['思考→利用者', [thinking, { type: 'user', message: { content: '別の相談' } }, textA], 'missing', null],
   ['思考→queued_command', [thinking, { type: 'attachment', attachment: { type: 'queued_command', prompt: '別の相談' } }, textA], 'missing', null],
   ['思考→通知', [thinking, { type: 'attachment', attachment: { type: 'queued_command', commandMode: 'task-notification', prompt: '通知' } }, textA], 'missing', 'A'],
-  ...['compact_boundary', 'api_error'].map(subtype => [`思考→${subtype}`, [thinking, { type: 'system', subtype }, textA], 'missing', null]),
+  ...['compact_boundary'].map(subtype => [`思考→${subtype}`, [thinking, { type: 'system', subtype }, textA], 'missing', null]),
   ['サブ系列混在', [thinking, { type: 'user', isSidechain: true, message: { content: '別件' } }, { ...textB, isSidechain: true }, textA], 'missing', 'A'],
   ['思考nullのみ', [row([thought], null)], 'watching', null],
   ['思考null→本文', [row([thought], null), textA], 'missing', 'A'],
@@ -181,6 +181,31 @@ const shapes = [
   ['思考→空本文', [thinking, row([block('')])], 'missing', null],
   ['空白本文', [row([block(' \n')])], 'missing', null],
 ];
+// A22: 実測された中間行の組み合わせを、同じ受理表の全入口へ渡す。
+const bridges = [
+  ['間の行なし', []],
+  ['hookとsummary', [{ type: 'attachment', uuid: 'hook', parentUuid: 'a', attachment: { type: 'hook_success' } }, { type: 'system', subtype: 'stop_hook_summary', uuid: 'summary', parentUuid: 'hook' }]],
+  ['isMeta', [{ type: 'user', uuid: 'meta', parentUuid: 'a', isMeta: true, message: { content: '差し戻し' } }]],
+  ['通知', [{ type: 'attachment', uuid: 'notify', parentUuid: 'a', attachment: { type: 'queued_command', commandMode: 'task-notification', prompt: '完了' } }]],
+  ['turn_duration', [{ type: 'system', subtype: 'turn_duration', uuid: 'duration', parentUuid: 'a' }]],
+];
+// 実測の複合行（hookとmeta、metaと期間行、通知と期間行）も連結を保つ。
+for (const [name, left, right] of [['hookとmeta', bridges[1][1], bridges[2][1]], ['metaと期間', bridges[2][1], bridges[4][1]], ['通知と期間', bridges[3][1], bridges[4][1]]]) {
+  const tail = structuredClone(right); tail[0].parentUuid = left.at(-1).uuid;
+  bridges.push([name, [...left, ...tail]]);
+}
+for (const [name, bridge] of bridges) for (const before of [thinking, textA]) {
+  const parent = bridge.at(-1)?.uuid || 'a';
+  for (const [ending, content, stop, state, text] of [
+    ['本文', [block('最後')], 'end_turn', 'missing', '最後'],
+    ['思考', [thought], 'end_turn', 'missing', null],
+    ['ツール', [toolBlock], 'tool_use', 'watching', null],
+  ]) shapes.push([`A22 ${before === thinking ? '思考' : '本文'}→${name}→別ID${ending}`, [before, ...bridge, row(content, stop, 'next', 'last', parent)], state, text]);
+}
+for (const before of [thinking, textA]) {
+  shapes.push(['A22 候補→APIエラー', [before, { type: 'system', subtype: 'api_error' }], 'watching', null]);
+  shapes.push(['A22 候補→APIエラー→別ID本文', [before, { type: 'system', subtype: 'api_error' }, row([block('復帰')], 'end_turn', 'retry', 'r', 'a')], 'missing', '復帰']);
+}
 function readerFile(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'room-c1-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -195,8 +220,9 @@ const boundaries = [
   ['利用者', { type: 'user', uuid: 'next-input', message: { content: '手入力' } }],
   ['queued_command', { type: 'attachment', attachment: { type: 'queued_command', prompt: '手入力' } }],
   ['別ID', row([block('別応答')], 'end_turn', 'other', 'other', 'unrelated')],
+  ['主系列外ツール結果', { type: 'user', uuid: 'outside-result', parentUuid: 'outside', message: { content: [{ type: 'tool_result', tool_use_id: 'outside', content: '別件' }] } }],
   ['IDなし', row([block('IDなし')], 'end_turn', undefined)],
-  ...['compact_boundary', 'api_error'].map(subtype => [subtype, { type: 'system', subtype }]),
+  ...['compact_boundary'].map(subtype => [subtype, { type: 'system', subtype }]),
 ];
 // IDなしは既定引数で補わず、記録自体から取り除く。
 delete boundaries.find(([name]) => name === 'IDなし')[1].message.id;
@@ -258,4 +284,39 @@ for (const [name, before, after, expected] of [
   assert.equal(f.read().state, 'watching', '本文を読んだ周期も続きを待つ');
   const result = f.read(); assert.equal(result.state, 'missing'); assert.equal(result.text, expected);
   assert.equal(f.read({ fresh: true }).text, expected);
+});
+
+// A22: 仮の末尾確定後も、境界の前に届いた続きだけを再開する。
+for (const before of [thinking, textA]) for (const following of [false, true]) for (const [ending, continuation, state, text] of [
+  ['本文', row([block('遅い本文')], 'end_turn', 'late', 'late', 'a'), 'missing', '遅い本文'],
+  ['思考', row([thought], 'end_turn', 'late', 'late', 'a'), 'missing', null],
+  ['ツール', row([toolBlock], 'tool_use', 'late', 'late', 'a'), 'watching', null],
+  ['APIエラー', { type: 'system', subtype: 'api_error' }, 'watching', null],
+]) test(`A22末尾確定後: 本文あり=${before === textA} / 続き=${ending} / 次相談=${following}`, t => {
+  const f = readerFile(t);
+  const prefix = [claudePrompt, before];
+  fs.appendFileSync(f.file, jsonLines(prefix)); f.read();
+  assert.equal(f.read().state, 'missing');
+  const suffix = [continuation, ...(following ? nextConsultation : [])];
+  const expected = following && state === 'watching' ? 'unknown' : state;
+  fs.appendFileSync(f.file, jsonLines(suffix)); f.read();
+  const result = f.read(); assert.equal(result.state, expected); assert.equal(result.text, text);
+  const fresh = f.read({ fresh: true }); assert.equal(fresh.state, expected); assert.equal(fresh.text, text);
+  const scan = createScan('claude'); [...prefix, ...suffix].forEach(e => feed(scan, e, { nonce }, threadId)); finishScan(scan);
+  assert.equal(scan.state, expected); assert.equal(scan.final, text);
+});
+for (const [name, bridge] of bridges) for (const mode of ['cycle', 'partial', '256KiB']) test(`A22途中の読み取り: ${name}/${mode}`, t => {
+  const f = readerFile(t), prefix = jsonLines([claudePrompt, thinking, ...bridge]);
+  const suffix = jsonLines([row([block('最後')], 'end_turn', 'next', 'last', bridge.at(-1)?.uuid || 'a')]);
+  if (mode === '256KiB') {
+    const padding = 256 * 1024 - Buffer.byteLength(prefix) - Buffer.byteLength(jsonLines([{ type: 'padding', text: '' }]));
+    fs.appendFileSync(f.file, prefix + jsonLines([{ type: 'padding', text: 'x'.repeat(padding) }]) + suffix);
+    assert.equal(f.read({ settled: false }).state, 'watching');
+  } else {
+    fs.appendFileSync(f.file, prefix + (mode === 'partial' ? suffix.slice(0, -4) : ''));
+    assert.equal(f.read({ settled: false }).state, 'watching');
+    assert.equal(f.read({ settled: false }).state, 'watching');
+    fs.appendFileSync(f.file, mode === 'partial' ? suffix.slice(-4) : suffix);
+  }
+  f.read(); assert.equal(f.read().text, '最後'); assert.equal(f.read({ fresh: true }).text, '最後');
 });

@@ -564,6 +564,7 @@ for (const ending of ['text', 'thinking-only', 'thinking-null']) test(`C1観測�
     assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'watching'));
   }
   f.state.canDeliver = true; await f.room.pump();
+  if (ending === 'thinking-only') { f.state.clock += 5000; await f.room.pump(); }
   const expected = ending === 'thinking-null' ? 'watching' : 'missing';
   assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === expected && !!d.noReply.hasText === (ending === 'text')));
   assert.equal((await f.action(id, 1, 'read')).text || null, ending === 'text' ? 'ダミーの応答です。' : null);
@@ -637,7 +638,66 @@ for (const candidate of [false, true]) for (const boundary of ['user', 'queued_c
   assert.equal(tickets(await f.read(id))[0].noReply.state, waiting ? 'watching' : 'unknown');
   f.state.canDeliver = true;
   await f.room.pump(); await f.room.pump();
-  const expected = candidate || boundary === 'assistant' ? 'missing' : boundary === 'api_error' ? 'watching' : 'unknown';
+  const expected = boundary === 'api_error' ? 'watching' : candidate || boundary === 'assistant' ? 'missing' : 'unknown';
   assert.equal(tickets(await f.read(id))[0].noReply.state, expected);
-  if (candidate) assert.equal((await f.action(id, 1, 'read')).text, '対象の本文');
+  if (candidate && expected === 'missing') assert.equal((await f.action(id, 1, 'read')).text, boundary === 'assistant' ? '別IDの本文' : '対象の本文');
+});
+
+// A22: 実際の配達入口から、CLIの継続・Stopフック・裏の完了通知を再現する。
+for (const route of ['thinking', 'stop-hook', 'notification']) for (const late of [false, true]) test(`A22実入口: ${route} / 確定後の追記=${late}`, async t => {
+  const f = fixture(t, 'claude'), log = responseLog(f);
+  f.state.clock = Date.now();
+  const id = (await f.post('@ハル 一件目')).thread; await f.post('@ハル 二件目', id);
+  f.state.hook = () => {
+    log.prompt(f.state.deliveries.at(-1).text);
+    if (route === 'thinking') log.append({ type: 'assistant', message: { id: 'thought', stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: 'ダミー' }] } });
+    else log.answer('途中の本文');
+  };
+  await f.room.pump(); await f.room.pump();
+  if (late) {
+    f.state.clock += 5000; await f.room.pump();
+    assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'missing'));
+    if (route === 'thinking') assert.ok(tickets(await f.read(id)).every(d => !d.canReadResponse));
+  }
+  f.state.canDeliver = false;
+  if (route === 'thinking') {
+    log.append({ type: 'attachment', attachment: { type: 'hook_success' } });
+    log.append({ type: 'system', subtype: 'stop_hook_summary' });
+  } else if (route === 'stop-hook') log.append({ type: 'user', isMeta: true, message: { content: '差し戻し' } });
+  else log.append({ type: 'attachment', attachment: { type: 'queued_command', commandMode: 'task-notification', prompt: '完了' } });
+  await f.room.pump(); await f.room.pump();
+  if (!late) assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'watching'));
+  // Stopフック中に入力欄が一瞬待機と判定されても、5秒の猶予を取る。
+  if (!late && route !== 'notification') {
+    f.state.canDeliver = true; await f.room.pump(); await f.room.pump();
+    assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'watching'));
+    f.state.canDeliver = false;
+  }
+  log.answer('最後の本文'); await f.room.pump();
+  f.state.canDeliver = true; await f.room.pump(); await f.room.pump();
+  assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'missing' && d.noReply.hasText && d.canReadResponse));
+  assert.equal((await f.action(id, 1, 'read')).text, '最後の本文');
+  // 次の相談・手入力を足しても対象の本文は変わらない。
+  f.state.clock++; await f.post('@ハル 別スレッド'); await f.room.pump();
+  log.prompt('手入力'); log.answer('手入力への返事'); await f.room.pump();
+  assert.equal((await f.action(id, 1, 'read')).text, '最後の本文');
+  await f.restart(); assert.ok(tickets(await f.read(id)).every(d => d.canReadResponse));
+  assert.equal((await f.action(id, 2, 'read')).text, '最後の本文');
+});
+
+test('A22思考のみ: 4999msは待ち、5000msで全票を確定する', async t => {
+  const f = fixture(t, 'claude'), log = responseLog(f); f.state.clock = Date.now();
+  const id = (await f.post('@ハル 一件目')).thread; await f.post('@ハル 二件目', id);
+  f.state.hook = () => { log.prompt(f.state.deliveries.at(-1).text); log.append({ type: 'assistant', message: { id: 'only', stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: 'ダミー' }] } }); };
+  await f.room.pump(); await f.room.pump();
+  f.state.clock += 4999; await f.room.pump(); assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'watching'));
+  f.state.clock++; await f.room.pump(); assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'missing' && !d.noReply.hasText));
+});
+test('A22 API失敗: 終了候補を取り消し、5分後は全票unknown', async t => {
+  const f = fixture(t, 'claude'), log = responseLog(f); f.state.clock = Date.now();
+  const id = (await f.post('@ハル 一件目')).thread; await f.post('@ハル 二件目', id);
+  f.state.hook = () => { log.prompt(f.state.deliveries.at(-1).text); log.answer('途中'); log.append({ type: 'system', subtype: 'api_error' }); };
+  await f.room.pump(); await f.room.pump();
+  f.state.clock += 299999; await f.room.pump(); assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'watching'));
+  f.state.clock++; await f.room.pump(); assert.ok(tickets(await f.read(id)).every(d => d.noReply.state === 'unknown' && !d.canReadResponse));
 });

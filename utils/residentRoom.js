@@ -584,7 +584,17 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       return { ...workMessage(m), userReplyState: state };
     });
     const full = clone(found.thread);
-    for (const d of full.deliveries) if (d.noReply) { d.retryAllowed = canRetry(found.thread, d); d.residentName = agents?.find(a => a.id === d.to)?.name || found.thread.messages[d.seq - 1]?.mentions.find(m => m.id === d.to)?.name || d.to; d.canReadResponse = d.noReply.state === 'missing' && d.noReply.hasText === true && responseReader?.available?.(d.noReply) !== false; }
+    const responses = new Map();
+    for (const d of full.deliveries) if (d.noReply) {
+      d.retryAllowed = canRetry(found.thread, d);
+      d.residentName = agents?.find(a => a.id === d.to)?.name || found.thread.messages[d.seq - 1]?.mentions.find(m => m.id === d.to)?.name || d.to;
+      // 末尾確定後に本文が増えた票も、人が開く時点の応答で展開可否を判断する。
+      if (d.noReply.state === 'missing' && responseReader) {
+        if (!responses.has(d.noReply.nonce)) responses.set(d.noReply.nonce, responseReader.read(d.noReply, threadId, { fresh: true }));
+        d.noReply.hasText = !!responses.get(d.noReply.nonce)?.text;
+      }
+      d.canReadResponse = d.noReply.state === 'missing' && d.noReply.hasText === true && responseReader?.available?.(d.noReply) !== false;
+    }
     return { ok: true, thread: { ...full, replyCount: replyCount(summaries.get(threadId)), messages, maxRounds: roundsOf(found.thread) } };
   }
 
@@ -890,7 +900,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
             else if (!responseSettledSince.has(o.nonce)) responseSettledSince.set(o.nonce, now());
             let result = { state: 'watching' };
             if (definitions && record) {
-              try { result = responseReader.read(o, next.id, { conversationId: o.conversationId || record.conversationId, settled }); } catch (error) { warn('Resident response read:', error.message); }
+              try { result = responseReader.read(o, next.id, { conversationId: o.conversationId || record.conversationId, settled, at: now(), provisionalWaitMs: 5000, allowProvisional: now() - responseSettledSince.get(o.nonce) >= 5000 }); } catch (error) { warn('Resident response read:', error.message); }
             }
             binding = result.binding;
             // errorは復帰や読み残しがあるため5分待ち、正常終了の証拠を優先する。
@@ -919,7 +929,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       const d = next.deliveries.find(d => d.seq === seq && d.to === residentId && d.kind === 'message');
       if (next.messages[seq - 1]?.author.kind !== 'human' || !d || !NoReply.visible(d)) return refuse('response-changed', 'response');
       if (action === 'read') {
-        if (d.noReply.state !== 'missing' || !d.noReply.hasText) return { ok: true, text: null };
+        if (d.noReply.state !== 'missing') return { ok: true, text: null };
         const result = responseReader?.read(d.noReply, threadId, { fresh: true });
         return { ok: true, text: result?.text || null };
       }

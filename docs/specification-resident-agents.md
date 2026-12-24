@@ -600,7 +600,7 @@ MCP サーバーは、送信の要求を出したあとで完全な応答を得�
 利用者の発言を届けた常駐ごとに、配達文の既存の乱数区切り（12桁の nonce）とスレッド ID を、当該会話の利用者入力へ突き合わせる。画面が待機へ変わっただけでは終了としない。常駐同士・見守り・上限通知は対象外。この機能以前の配達には観測票を作らず、過去の発言へ遡って表示しない。
 
 - 保存先は既存の `deliveries[].noReply`。nonce、エンジン、会話 ID、定義ハッシュ、元の記録の dev/inode、配達直前のバイト位置、状態、試行回数、依頼時刻と、頼み直しを取り下げた場合に戻す直前の観測票（1段だけ）を保存する。本文・パスは保存しない。旧スレッドはそのまま読める。旧索引は本文から再構築し、本文の指紋・スレッドの排他・所有権の既存経路を使う。未読1件あたりの予約領域を1800バイトへ増やし、観測票と配達結果の保存余地を確保する。書き込み3 MiB・読み込み4 MiBの上限は変えない。
-- Claude Code は主系列の user 入力から parentUuid の鎖をたどり、assistant の `stop_reason: end_turn` を終了候補とし、同じ message.id の続きとツール呼び出しの有無を確認してから確定する（下の受理表）。本文の無い正常終了も missing とする。attachment の連結・並列ツールの結果・同じ message.id の複数行は許す。API の再試行は正常終了とはせず、処理中は待つ。利用者入力の判定は transcriptEvidence と共用し、queued_command（task-notification 以外）も合流とする。ツール結果・思考を本文へ混ぜない。Codex は該当入力を含む `task_started` と同じ `turn_id` の、エラーの無い `task_complete` を根拠にする。短い応答も処理中の画面を観測できたかに依存しない。
+- Claude Code は主系列の user 入力から parentUuid の鎖をたどり、assistant の `stop_reason: end_turn` を終了候補とし、主系列につながる別 message.id の続きとツール呼び出しの有無を確認してから確定する（下の受理表）。本文の無い正常終了も missing とする。attachment の連結・並列ツールの結果・同じ message.id の複数行は許す。API の再試行は正常終了とはせず、処理中は待つ。利用者入力の判定は transcriptEvidence と共用し、queued_command（task-notification 以外）も合流とする。ツール結果・思考を本文へ混ぜない。Codex は該当入力を含む `task_started` と同じ `turn_id` の、エラーの無い `task_complete` を根拠にする。短い応答も処理中の画面を観測できたかに依存しない。
 - 中断、圧縮、別入力の合流、壊れた行、記録の置き換え・縮小、会話・定義・エンジン・停止回数の変化は正常終了と断定しない。「応答を確認できませんでした」に分け、最後の応答を開く項目を出さない。入力待ち・質問・許可待ちや裏の作業が残る間は、既存の `canDeliver` の判定に従って確定を待つ。終了の証拠が無く、入力待ちまたは常駐errorが連続5分続いた場合も「確認できませんでした」とする。この期限は終了の推定には使わない。
 - 記録は信頼できる会話 ID から本体で探索し、既存のパス・所有者・通常ファイル・書込権限検査を通す。周期ごとは追記分を256 KiBまで読み、未完の行を持ち越す。一観測の上限は64 MiB、未完行は4 MiB。再起動後は保存した配達直前の位置から再開する。会話 ID が無い場合は位置0から見守り、運用記録で初めて判明した会話 ID のファイルだけを候補にする。nonce とスレッド ID が利用者入力で一致してから、その会話 ID と dev/inode を一度だけ保存する。候補に一致する入力が無ければ固定しない。固定後は別の会話を代わりに探さない。停止回数・定義・エンジン・固定済み会話が切り替わったら確認不能とし、再開・引き継ぎ先の応答へ付け替えない。
 - まとめ配達で同じ nonce を持つ観測票は、周期ごとの記録読み取りと期限判定を共有し、同じ周期に全件を確定する。
@@ -613,8 +613,9 @@ MCP サーバーは、送信の要求を出したあとで完全な応答を得�
 
 #### Claude Code の行の受理表（#786 C1）
 
-同じ message.id の text を記録順に改行で結合する。ツール呼び出しのない end_turn を終了候補とし、その後に主系列の利用者入力・queued_command（通知以外）・別 message.id（IDなしを含む）の assistant・圧縮境界・APIエラーが来たら、境界の直前で missing を確定し、以後の行は読まない。境界がない末尾では、完全な行で末尾まで読み、次周期でも追記がなく常駐が入力待ちまたは error のときに確定する。展開時の fresh は末尾到達時に確定する。処理中でも読み取り器は境界で確定できるが、観測票への missing の反映は入力待ちまたは error まで待つ。
+「1つの相談への応答」は対象入力から、次の利用者入力・queued_command（通知以外）・圧縮・主系列に接続しない assistant／ツール結果まで。同じ message.id の text は改行結合し、主系列に接続する別IDでは本文を置き換える。最後の応答がツール呼び出しなら終了候補を取り消す。APIエラーは候補後でも再試行待ちへ戻す。続きが失敗したときに途中の成功文を最後の応答と誤表示しないためで、復帰しなければ既存の連続5分期限で unknown にする。
 
+境界では直前の終了候補を確定して読み取りを止める。境界のない末尾では、追記のない次周期かつ常駐が待機または error のときに確定する。ただし思考のみ・Stopフック関連の行の後は、一瞬の待機判定で確定しないよう連続待機5秒と最終追記から5秒も必要とする（本当に本文なしで終わっても有限時間で確定）。fresh は末尾の候補を返す。末尾だけで確定した走査は追記時に再開し、周期と fresh は同じ相談の最新の終了本文を返す。保存済み missing 票は巻き戻さず、人向け読み取り時に fresh で hasText と展開可否を更新する。保存時 hasText が false でも後から本文を読める。続きが処理中・失敗中なら本文を返さない。次の相談の境界で止めるため手入力・別 nonce・別スレッドは混ざらない。
 下表の周期・fresh は「state / 本文」。周期は末尾の追記確認まで済ませた結果を示す（境界があればその周期で確定）。各行の後ろに別 nonce・別スレッドの相談と応答を続けた結果も示す。同じ記録を周期と fresh で読んだ最終結果は一致する。
 
 | 行の並び（指定のない assistant は同じ message.id） | 周期 | fresh | 次の相談・応答あり：周期 | 次の相談・応答あり：fresh |
@@ -626,11 +627,11 @@ MCP サーバーは、送信の要求を出したあとで完全な応答を得�
 | 思考（end_turn）→ツール呼び出し | watching / なし | watching / なし | unknown / なし | unknown / なし |
 | 本文A→ツール呼び出し→結果→別IDの思考（end_turn）→本文B | missing / B | missing / B | missing / B | missing / B |
 | 思考（end_turn）→system・attachment→本文A | missing / A | missing / A | missing / A | missing / A |
-| 本文A（end_turn）→別ID・IDなしのassistant・利用者入力・queued_command・圧縮境界・APIエラー | missing / A | missing / A | missing / A | missing / A |
+| 本文A（end_turn）→主系列外の別ID・IDなしのassistant・利用者入力・queued_command・圧縮境界 | missing / A | missing / A | missing / A | missing / A |
 | 思考（end_turn）→queued_command（task-notification）→本文A | missing / A | missing / A | missing / A | missing / A |
-| 思考（end_turn）→別IDのassistant | missing / なし | missing / なし | missing / なし | missing / なし |
+| 思考（end_turn）→主系列の別ID本文B | missing / B | missing / B | missing / B | missing / B |
 | 思考（end_turn）→利用者入力・queued_command（通知以外） | missing / なし | missing / なし | missing / なし | missing / なし |
-| 思考（end_turn）→圧縮境界・APIエラー | missing / なし | missing / なし | missing / なし | missing / なし |
+| 思考（end_turn）→圧縮境界 | missing / なし | missing / なし | missing / なし | missing / なし |
 | 思考（end_turn）→サブ系列の別入力・本文→主系列の本文A | missing / A | missing / A | missing / A | missing / A |
 | 思考（stop_reason: null）のみ | watching / なし | watching / なし | unknown / なし | unknown / なし |
 | 思考（stop_reason: null）→本文A（end_turn） | missing / A | missing / A | missing / A | missing / A |
@@ -640,7 +641,18 @@ MCP サーバーは、送信の要求を出したあとで完全な応答を得�
 | 終了候補より前の利用者入力・queued_command・圧縮境界 | unknown / なし | unknown / なし | unknown / なし | unknown / なし |
 | 終了候補より前のAPIエラー→同じ応答の本文A（end_turn） | missing / A | missing / A | missing / A | missing / A |
 
-終了候補より前の合流・圧縮は unknown。APIエラーが終了候補より前にある場合は再試行を待つ。同一IDの後続行が周期・256 KiB・未完行の境界をまたいでも、応答の境界がなく読み残しがある間や追記のあった周期には missing を返さず、hasText を早まって保存しない。確定後の追記は観測しない。5分の期限では正常終了を推定せず、期限ちょうどに完全な末尾で終了候補を初めて読めた場合だけ次周期の確認を一度許す。終了証拠のない場合の5分期限は延ばさない。
+| 思考→attachment:hook_success→system:stop_hook_summary→別ID本文B | missing / B | missing / B | missing / B | missing / B |
+| 本文A→isMeta利用者（hook・turn_durationとの組合せを含む）→別ID本文B | missing / B | missing / B | missing / B | missing / B |
+| 本文A→queued_command:task-notification（turn_durationとの組合せを含む）→別ID本文B | missing / B | missing / B | missing / B | missing / B |
+| 本文A→system:turn_duration→別ID本文B | missing / B | missing / B | missing / B | missing / B |
+| 本文A→間の行なし→別ID本文B | missing / B | missing / B | missing / B | missing / B |
+| 本文A→別ID思考（end_turn） | missing / なし | missing / なし | missing / なし | missing / なし |
+| 本文A→別IDツール呼び出し | watching / なし | watching / なし | unknown / なし | unknown / なし |
+| 本文Aまたは思考→APIエラー | watching / なし | watching / なし | unknown / なし | unknown / なし |
+| 本文A→APIエラー→別ID本文B | missing / B | missing / B | missing / B | missing / B |
+| 末尾missing確定後（本文あり／なし）→同じ相談の別ID本文B | missing / B | missing / B | missing / B | missing / B |
+
+終了候補より前の合流・圧縮は unknown。APIエラーが終了候補より前にある場合は再試行を待つ。同一ID・主系列の別IDの後続行が周期・256 KiB・未完行の境界をまたいでも、応答の境界がなく読み残しがある間や追記のあった周期には missing を返さず、hasText を早まって保存しない。境界で確定後の追記は観測しない。末尾での確定後は同じ相談の追記を読み直せる。5分の期限では正常終了を推定せず、期限ちょうどに完全な末尾で終了候補を初めて読めた場合だけ次周期の確認を一度許す。終了証拠のない場合の5分期限は延ばさない。
 
 比較した residentHandoffTranscript は最初のターンの assistant を蓄積し、最後の message.id に属する本文を集める。ここも同一IDで集約するが、対象入力との対応を保つため、終了候補より前の合流・圧縮等を unknown にする。transcriptEvidence の実入力・queued_command 判定を共用する。Codex の task_complete とまとめ配達の周期内一括確定・5分の期限は変更しない。
 
@@ -654,13 +666,13 @@ MCP サーバーは、送信の要求を出したあとで完全な応答を得�
 | 探索 unreadable・open/read の失敗 | 一時的 | 当該周期を見送り、read失敗時は次回保存位置から再走査 |
 | 定義一覧 null・運用記録なし | 一時的 | 当該周期を見送る（定義の空一覧は削除として扱う） |
 | 256 KiB超の読み残し・未完行 | 一時的 | 続きを読む。正常終了の証拠または連続5分の期限まで待つ |
-| Claude Code の終了候補より前の API 再試行 | 一時的 | 主系列の連結を保ち、正常終了の証拠または連続5分の期限まで待つ |
+| Claude Code の API 再試行（終了候補後も含む） | 一時的 | 主系列の連結を保ち、正常終了の証拠または連続5分の期限まで待つ |
 | 処理中・裏の作業・入力待ち | 一時的 | 正常終了の記録があっても待機可能になるまで確定しない。ただし常駐がerrorなら下記の証拠優先規則で確定 |
-| Claude Code の終了候補と追記 | 一時的／境界で確定 | 同じ応答の続きは追記のない次周期の完全な末尾まで watching。候補後の別ID・入力・圧縮・APIエラーで missing として読み取りを止める |
+| Claude Code の終了候補と追記 | 一時的／境界で確定 | 同じ応答の続きは追記のない次周期の完全な末尾まで watching。主系列の別IDは置換して継続、APIエラーは再試行待ち。入力・圧縮・主系列外で直前候補を missing として止める |
 | 開始後の別 task_started | 確定 | unknown、本文なし |
 | 開始後の利用者入力・queued_command 合流 | 確定 | Claude Code の終了候補後なら missing。それ以外は unknown、本文なし |
 | 圧縮境界 | 確定 | 終了候補後なら missing。それより前は unknown |
-| 主系列に接続しない assistant／ツール結果 | 確定 | 終了候補後の別ID assistant は直前の応答を missing として確定。それ以外は unknown |
+| 主系列に接続しない assistant／ツール結果 | 確定 | 終了候補後の主系列外の別ID assistant／ツール結果は直前の応答を missing として確定。それ以外は unknown |
 | Codex の中断 | 確定 | unknown、本文なし |
 | Codex の終了エラー | 確定 | unknown、本文なし |
 | dev/inode の変更・ファイル縮小 | 確定 | unknown |

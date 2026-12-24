@@ -42,10 +42,13 @@ function feed(scan, entry, observation, threadId) {
     return;
   }
   if (!scan.started) return;
-  // 次の応答との境界で確定し、後続の相談を本文へ混ぜない。
+  // IDの変更だけでは区切らず、主系列から外れた応答と圧縮だけを境界にする。
   if (scan.engine === 'claude' && scan.endTurn && (
-    (entry.type === 'assistant' && (!entry.message?.id || entry.message.id !== scan.messageId))
-    || (entry.type === 'system' && ['compact_boundary', 'api_error'].includes(entry.subtype))
+    (entry.type === 'assistant' && (!entry.message?.id ||
+      (entry.message.id !== scan.messageId && !scan.ancestors.has(entry.parentUuid))))
+    || (entry.type === 'system' && entry.subtype === 'compact_boundary')
+    || (entry.type === 'user' && entry.message?.content?.some?.(b => b.type === 'tool_result')
+      && entry.parentUuid && !scan.ancestors.has(entry.parentUuid))
   )) { finishScan(scan); return; }
   if (scan.engine === 'claude' && entry.type === 'user' && entry.message?.content?.some?.(b => b.type === 'tool_result')) {
     if (entry.parentUuid && !scan.ancestors.has(entry.parentUuid)) { scan.state = 'unknown'; return; }
@@ -53,10 +56,11 @@ function feed(scan, entry, observation, threadId) {
   }
   if (scan.engine === 'claude') {
     if (entry.type === 'system' && entry.subtype === 'api_error') {
-      scan.retrying = true;
+      scan.retrying = true; scan.endTurn = false;
     }
     if (entry.type === 'system' && entry.subtype === 'compact_boundary') { scan.state = 'unknown'; return; }
     if (entry.type !== 'assistant') {
+      if (entry.isMeta === true || entry.attachment?.type === 'hook_success' || entry.subtype === 'stop_hook_summary') scan.continuationHint = true;
       if (entry.uuid && scan.ancestors.has(entry.parentUuid)) { scan.parent = entry.uuid; scan.ancestors.add(entry.uuid); }
       return;
     }
@@ -64,7 +68,7 @@ function feed(scan, entry, observation, threadId) {
     const message = entry.message;
     scan.parent = entry.uuid; scan.ancestors.add(entry.uuid);
     if (!message?.id || message.id !== scan.messageId) { scan.blocks = []; scan.hasToolUse = false; scan.endTurn = false; }
-    scan.retrying = false;
+    scan.retrying = false; scan.continuationHint = false;
     scan.hasToolUse ||= !!message?.content?.some(b => b.type === 'tool_use');
     scan.messageId = message?.id;
     scan.blocks = [safeText([...scan.blocks.filter(Boolean), ...(message?.content || []).filter(b => b.type === 'text').map(b => b.text)].join('\n'))];
@@ -105,7 +109,7 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
       try { return normalize({ nonce, engine: record.engine, conversationId: record.conversationId, definitionHash: record.definitionHash || '', fileIdentity: `${opened.stat.dev}:${opened.stat.ino}`, offset: opened.stat.size, state: 'watching', attempt, requestedAt: at }); }
       finally { fs.closeSync(opened.fd); }
     },
-    read(o, threadId, { fresh = false, conversationId = o.conversationId, settled = true } = {}) {
+    read(o, threadId, { fresh = false, conversationId = o.conversationId, settled = true, allowProvisional = true, provisionalWaitMs = 0, at = Date.now() } = {}) {
       const candidate = { ...o, conversationId };
       const found = locate(candidate);
       if (!found.file) return { state: 'watching', text: null, caughtUp: false };
@@ -116,11 +120,14 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
         let scan = !fresh && scans.get(key);
         if (!scan) { scan = { ...createScan(o.engine), offset: o.offset, carry: Buffer.alloc(0), inode: opened.stat.ino }; if (!fresh) { if (scans.size >= 128) scans.delete(scans.keys().next().value); scans.set(key, scan); } }
         if ((o.fileIdentity && o.fileIdentity !== `${opened.stat.dev}:${opened.stat.ino}`) || scan.inode !== opened.stat.ino || opened.stat.size < scan.offset) return { state: 'unknown', text: null };
+        // 末尾での確定だけは仮の区切り。遅い続きも同じ相談の範囲で読み進める。
+        if (scan.tailFinished && opened.stat.size > scan.offset) { scan.state = 'watching'; scan.final = null; scan.tailFinished = false; }
         if (scan.state !== 'watching') return { state: scan.state, text: scan.state === 'missing' ? scan.final : null, caughtUp: true, ...(scan.started ? { binding: { conversationId, fileIdentity: `${opened.stat.dev}:${opened.stat.ino}` } } : {}) };
         // 周期ごとは追記分だけを最大 256 KiB 読む。全文の再読は、展開時と起動後の復元だけ。
         const limit = fresh ? 64 * 1024 * 1024 : 256 * 1024;
         const size = Math.min(opened.stat.size - scan.offset, limit);
         const bytes = Buffer.alloc(size); const count = fs.readSync(opened.fd, bytes, 0, size, scan.offset); scan.offset += count;
+        if (count > 0 || !settled) scan.lastAppendAt = at;
         const data = Buffer.concat([scan.carry, bytes.subarray(0, count)]);
         let start = 0;
         for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
@@ -133,7 +140,11 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
         if (!claudeScanFinished && (scan.carry.length > 4 * 1024 * 1024 || scan.offset - o.offset >= 64 * 1024 * 1024)) return { state: 'unknown', text: null };
         // 末尾を読んだ周期には確定せず、次周期の追記と未完行を確認する。
         const caughtUp = claudeScanFinished || (scan.offset >= opened.stat.size && scan.carry.length === 0);
-        if (caughtUp && settled && (fresh || (scan.caughtUp && count === 0))) finishScan(scan);
+        if (caughtUp && settled && (fresh || (scan.caughtUp && count === 0))
+          && ((allowProvisional && at - scan.lastAppendAt >= provisionalWaitMs) || (!scan.continuationHint && scan.blocks.some(text => text.trim())))) {
+          finishScan(scan);
+          if (!claudeScanFinished && scan.state === 'missing') scan.tailFinished = true;
+        }
         // 期限ちょうどに届いた終了候補にも、一度だけ次周期の確認を許す。
         const completionPending = scan.engine === 'claude' && scan.state === 'watching' && caughtUp && scan.endTurn && !scan.completionObserved;
         if (completionPending) scan.completionObserved = true;

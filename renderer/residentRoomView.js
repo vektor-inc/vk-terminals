@@ -416,7 +416,10 @@
         if (focusPending) { focusPending = false; messages.querySelector('button')?.focus(); }
         return;
       }
-      if (selected === undefined || (selected === null && !explicitNew && !drafts.get(null)) || (selected && !threads.some(t => t.id === selected))) selected = threads[0]?.id || null;
+      if (selected === undefined || (selected === null && !explicitNew && !drafts.get(null)) || (selected && !threads.some(t => t.id === selected))) {
+        // 消えた通知先の発言番号を、切り替え先へ持ち越さない。
+        selected = threads[0]?.id || null; targetSeq = null;
+      }
       if (!selected) ipc.send?.('resident-room:visible', null);
       if (selected) {
         const id = selected;
@@ -458,6 +461,8 @@
     const requestRefresh = createRefreshQueue(refresh);
     function select(id) {
       ipc.send?.('resident-room:visible', null);
+      // 読み取りに失敗して残った通知の位置は、次の選択へ引き継がない。
+      targetSeq = null;
       loadFailed = false; cancelHintAnnouncement(); lastHintAnnouncement = '';
       generation++; hintRevision++; focusPending = true; explicitNew = id === null; selected = id; current = null; showFailure(''); closeOptions(); section.classList.add('show-detail');
       contentKeys.delete(messages);
@@ -580,7 +585,7 @@
         if (previousAgents !== JSON.stringify(agents.map(({ id, name, stopped }) => [id, name, stopped]))) requestRefresh();
         if (!suggestionList.hidden) updateOptions();
       },
-      openMessage({ threadId, seq }) { targetSeq = seq; select(threadId); },
+      openMessage({ threadId, seq }) { select(threadId); targetSeq = seq; },
       setVisible(value) {
         if (visible === value) return;
         if (!value) { rememberPosition(); ipc.send?.('resident-room:visible', null); }

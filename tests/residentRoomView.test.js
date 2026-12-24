@@ -978,6 +978,55 @@ function replyBody(extra = {}) {
 }
 const replyListing = { ...listing, threads: [{ ...listing.threads[0], replyCount: 1 }] };
 const attached = node => { while (node.parentNode) node = node.parentNode; return node.tag === 'section'; };
+// 通知先の読み取りが失敗した状態から、利用者の選択と一覧更新を別々に再現する。
+for (const route of ['手動選択', '一覧からの消失', '新規スレッド経由']) {
+  for (const waiting of [false, true]) test(`#785 A13: 通知先の読み取り失敗後に${route}で移った別スレッドへ発言番号を持ち越さない（要返事${waiting ? 'あり' : 'なし'}）`, async () => {
+    const f = fixture(JSON.stringify({ a: 3, b: 3 }));
+    const data = { ...listing, threads: listing.threads.map(t => ({ ...t, messageCount: 3 })) };
+    const messages = byClass(f, 'resident-room-messages');
+    Object.assign(messages, { scrollHeight: 900, clientHeight: 100, scrollTop: 0 });
+    await openThread(f, data, roomBody(3));
+    f.view.openMessage({ threadId: 'a', seq: 3 }); await pause();
+    await answer(f, 'resident-room:list', data);
+    await answer(f, 'resident-room:read', { ok: false, message: '読み取り失敗' });
+
+    // 通知先と同じ発言番号を持つ別スレッドを開く。
+    const body = { ...roomBody(3), id: 'b', title: 'b' };
+    if (waiting) Object.assign(body.messages[0], { awaitUserReply: true, userReplyState: 'waiting' });
+    if (route === '新規スレッド経由') {
+      await f.nodes.find(n => n.tag === 'button' && n.textContent === '新しいスレッドを始める').fire('click');
+      await pause(); await answer(f, 'resident-room:list', data);
+    }
+    if (route === '一覧からの消失') f.view.refresh();
+    else await f.nodes.find(n => n.dataset.threadId === 'b').fire('click');
+    await pause();
+    await answer(f, 'resident-room:list', { ...data, threads: [data.threads[1]] });
+    assert.equal(f.pending[0].value, 'b');
+    messages.scrollTop = 0;
+    await answer(f, 'resident-room:read', { ok: true, thread: body });
+    const scrolled = messages.children.filter(n => n.tag === 'article' && n.scrolled).map(n => n.dataset.seq);
+    assert.deepEqual(scrolled, waiting ? [1] : []);
+    if (!waiting) assert.equal(messages.scrollTop, 900);
+    f.view.setVisible(false);
+  });
+}
+for (const retry of [false, true]) test(`#785 A13: openMessageは最古の要返事より通知の発言を優先する（読み取り${retry ? '再試行' : '成功'}）`, async () => {
+  const f = fixture(JSON.stringify({ a: 3 }));
+  const body = roomBody(3);
+  Object.assign(body.messages[0], { awaitUserReply: true, userReplyState: 'waiting' });
+  await openThread(f, roomListing(3), body);
+  f.view.openMessage({ threadId: 'a', seq: 3 }); await pause();
+  await answer(f, 'resident-room:list', roomListing(3));
+  if (retry) {
+    await answer(f, 'resident-room:read', { ok: false, message: '読み取り失敗' });
+    await f.nodes.find(n => n.tag === 'button' && n.textContent === 'もう一度読み込む').fire('click');
+    await pause(); await answer(f, 'resident-room:list', roomListing(3));
+  }
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+  const messages = byClass(f, 'resident-room-messages');
+  assert.deepEqual(messages.children.filter(n => n.tag === 'article' && n.scrolled).map(n => n.dataset.seq), [3]);
+  f.view.setVisible(false);
+});
 test('#785 A1: 短い要返事を開くと既読になり、続く新着にも追従する。非表示では既読にしない', async () => {
   for (const shown of [true, false]) {
     const f = fixture('{}'); setReplyAgents(f);

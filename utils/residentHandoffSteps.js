@@ -872,7 +872,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * @param {number} [maxChars] 内部で組み立てた配達文の文字数上限（最大 2 Mi 文字）
      * @returns {Promise<{status: 'delivered'|'not-sent'|'unconfirmed', reason?: string}>}
      */
-    async deliverRoomText(entry, text, shouldContinue = () => true, maxChars = 4000) {
+    async deliverRoomText(entry, text, shouldContinue = () => true, maxChars = 4000, onSubmitted = () => {}) {
       // 見守りは複数ペインの末尾20行をまとめるため、内部の呼び出し元が上限を指定する。
       const checked = normalizeDeliveryText(text, Number.isSafeInteger(maxChars) ? Math.min(maxChars, 2 * 1024 * 1024) : 4000);
       if (!checked.ok) return { status: 'not-sent', reason: 'invalid' };
@@ -907,7 +907,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
           const reason = snapshotReason(snapshot);
           if (reason) result = { status: 'not-sent', reason };
           else {
-            status = await deps.deliverText({ record: { ...entry.record }, text: checked.text, snapshot,
+            status = await deps.deliverText({ record: { ...entry.record }, text: checked.text, snapshot, onSubmitted,
               shouldContinue: () => !staleReason() && !entry.record.handoff && !pinned(entry) && !inputChanged() && shouldContinue() === true });
             // 書き込み前に中止したときは、中止の理由も返す（呼び出し側が、停止などをまたいだ分を届けない記録にできる）。
             result = status === 'not-sent' ? { status, ...(staleReason() ? { reason: staleReason() } : entry.record.handoff || pinned(entry) ? { reason: 'handoff' } : inputChanged() ? { reason: 'input-not-empty' } : {}) } : { status };

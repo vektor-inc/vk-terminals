@@ -49,7 +49,7 @@
     let loadFailed = false, targetSeq = null, hintRevision = 0;
     let hintTimer = null, lastHintAnnouncement = '';
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
-    const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), replyFailures = new Map(), messageNodes = new Map();
+    const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), replyFailures = new Map(), responseFailures = new Map(), messageNodes = new Map();
     const firstUnreadBeforePost = new Map();
     try { const raw = storage?.getItem(READ_KEY); read = raw ? JSON.parse(raw) : null; } catch (_) { read = {}; } // 保存が禁止・破損でも画面を使えるようにする。
     function persist() { try { storage?.setItem(READ_KEY, JSON.stringify(read)); } catch (_) { /* 保存できない場合もメモリでは既読を保つ。 */ } }
@@ -164,7 +164,7 @@
         if (!node) {
           node = button('', () => select(thread.id), 'resident-room-thread');
           node.dataset.threadId = thread.id;
-          node.append(el('strong'), el('span', 'resident-room-hint'), el('span', 'resident-room-unread'), el('span'), el('span', 'resident-room-reply-count'));
+          node.append(el('strong'), el('span', 'resident-room-hint'), el('span', 'resident-room-unread'), el('span'), el('span', 'resident-room-reply-count'), el('span', 'resident-room-warning'));
           node.addEventListener('keydown', event => {
             if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault(); const children = Array.from(list.children), position = children.indexOf(node);
@@ -179,6 +179,7 @@
         if (node.getAttribute('aria-current') !== active) node.setAttribute('aria-current', active);
         const unread = Math.max(0, thread.messageCount - (read?.[thread.id] || 0));
         [thread.title, `最終 ${time(thread.updatedAt)}・${thread.messageCount} 件`, unread ? `新着 ${unread}` : '', M.threadStatus(thread)].forEach((text, i) => { setText(node.children[i], text); setHidden(node.children[i], !text); });
+        setText(node.children[5], thread.noReplyCount ? '返事の投稿なし' : ''); setHidden(node.children[5], !thread.noReplyCount);
         node.classList.toggle('needs-reply', thread.replyCount > 0);
         setText(node.children[4], thread.replyCount ? `要返事 ${thread.replyCount}` : ''); setHidden(node.children[4], !thread.replyCount);
         if (list.children[index] !== node) {
@@ -240,7 +241,15 @@
       // 状態が変わった発言に、以前の保存失敗を残さない。
       const replyFailure = replyFailures.get(selected);
       if (replyFailure && current?.messages.find(item => item.seq === replyFailure.seq)?.userReplyState !== replyFailure.state) replyFailures.delete(selected);
-      updateHint(); showFailure([failures.get(selected), stopFailures.get(selected), replyFailures.get(selected)?.message].filter(Boolean).join('\n'));
+      const responseErrors = responseFailures.get(selected);
+      if (responseErrors) {
+        for (const [key, failure] of responseErrors) {
+          const delivery = current?.deliveries.find(d => d.seq === failure.seq && d.to === failure.residentId);
+          if (!current?.messages.some(m => m.seq === failure.seq && m.author.kind === 'human') || !delivery || responseFailureKey(delivery) !== failure.state) responseErrors.delete(key);
+        }
+        if (!responseErrors.size) responseFailures.delete(selected);
+      }
+      updateHint(); showFailure([failures.get(selected), stopFailures.get(selected), replyFailures.get(selected)?.message, ...[...(responseFailures.get(selected)?.values() || [])].map(f => f.message)].filter(Boolean).join('\n'));
     }
     // 確認中は読まず、最後に確定した案内だけを入力の静穏後に知らせる。
     function cancelHintAnnouncement() {
@@ -367,6 +376,103 @@
         if (document.activeElement !== target) target.focus({ preventScroll: true });
       }
     }
+    let responseReasonId = 0;
+    // 保存失敗は、操作した発言・常駐・観測票の状態が続く間だけ残す。
+    function responseFailureKey(d) {
+      return JSON.stringify([d.state, d.noReply?.nonce, d.noReply?.state, d.noReply?.attempt, d.noReply?.requestedAt]);
+    }
+    // 処理中と最新の可否を合成し、処理終了で停止中の制約を消さない。
+    function syncResponseControls(entry) {
+      for (const node of entry.responses.values()) {
+        for (const control of node.querySelectorAll('button')) {
+          const blocked = entry.responsePending || (control.dataset.responseRetry && !node.responseRetryAllowed);
+          if (blocked) control.setAttribute('aria-disabled', 'true');
+          else control.removeAttribute('aria-disabled');
+        }
+      }
+    }
+    function renderNoReply(entry, message, thread) {
+      if (message.author.kind !== 'human') return;
+      if (!entry.responses) entry.responses = new Map();
+      const deliveries = thread.deliveries.filter(d => d.seq === message.seq && d.noReply && (['delivered', 'dropped', 'unconfirmed'].includes(d.state) || (d.noReply.attempt > 1 && ['unread', 'sending'].includes(d.state))) && (['missing', 'unknown', 'queued'].includes(d.noReply.state) || (d.noReply.state === 'watching' && d.noReply.attempt > 1)));
+      for (const [id, node] of entry.responses) if (!deliveries.some(d => d.to === id)) {
+        if (node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
+        node.remove(); entry.responses.delete(id);
+      }
+      for (const d of deliveries) {
+        let node = entry.responses.get(d.to);
+        if (!node) { node = el('section', 'resident-room-no-reply'); entry.responses.set(d.to, node); entry.article.append(node); }
+        node.responseRetryAllowed = d.retryAllowed;
+        const o = d.noReply, pending = ['queued', 'watching'].includes(o.state);
+        const key = JSON.stringify([pending ? 'pending' : o, d.canReadResponse && !pending, d.residentName]);
+        const focused = node.contains(document.activeElement);
+        const wasOpen = node.querySelector('details')?.open === true;
+        const priorKey = contentKeys.get(node);
+        updateContent(node, key, () => {
+          node.classList.toggle('is-pending', pending);
+          const content = el('div');
+          const text = pending ? `${d.residentName}に、返事の投稿をもう一度頼みました（${time(o.requestedAt)}）。`
+            : o.state === 'unknown' ? `${d.residentName}の応答を確認できませんでした`
+            : o.attempt > 1 ? `もう一度頼みましたが、返事が投稿されていません（${o.attempt} 回目）。ペインで様子を確かめてください。`
+            : `${d.residentName}の応答は終わりましたが、返事が投稿されていません。`;
+          content.append(el('p', '', text));
+          if (pending) return Array.from(content.childNodes);
+          const request = { threadId: thread.id, seq: message.seq, residentId: d.to };
+          if (d.canReadResponse) {
+            const details = el('details'), summary = el('summary', '', 'ペインでの最後の応答を読む');
+            const body = el('pre'); details.append(summary, body); content.append(details);
+            let loaded = false;
+            details.addEventListener('toggle', async () => {
+              if (!details.open || loaded) return;
+              loaded = true;
+              const result = await invoke('resident-room:response', { ...request, action: 'read' });
+              body.textContent = result.text || '最後の応答を取り出せませんでした。';
+            });
+          }
+          const controls = el('div', 'resident-room-actions resident-room-no-reply-actions');
+          const act = async action => {
+            if (entry.responsePending || (action === 'retry' && !node.responseRetryAllowed)) return;
+            entry.responsePending = true;
+            syncResponseControls(entry);
+            const failureState = responseFailureKey(d);
+            const key = `${message.seq}:${d.to}`;
+            // 同じ失敗が続いても通知されるよう、要求前に対象のエラーだけを消す。
+            responseFailures.get(thread.id)?.delete(key); renderComposer();
+            const result = await invoke('resident-room:response', { ...request, action });
+            entry.responsePending = false;
+            syncResponseControls(entry);
+            if (result.ok) responseFailures.get(thread.id)?.delete(key);
+            else {
+              if (!responseFailures.has(thread.id)) responseFailures.set(thread.id, new Map());
+              responseFailures.get(thread.id).set(key, { seq: message.seq, residentId: d.to, state: failureState, message: result.message || '操作できませんでした' });
+            }
+            renderComposer();
+            // 再依頼は状態表示、失敗は role=alert に通知を任せて重複を避ける。
+            if (result.ok && action !== 'retry' && selected === thread.id && visible) announce(action === 'dismiss' ? '表示を消しました' : 'ペインを表示しました');
+            if (result.ok && action !== 'pane' && selected === thread.id && visible) requestRefresh();
+          };
+          const retry = button('もう一度返事を頼む', () => act('retry')); retry.dataset.responseRetry = 'true';
+          const pane = button('ペインを表示', () => act('pane'));
+          controls.append(...(o.attempt > 1 ? [pane, retry] : [retry, pane]), button('この表示を消す', () => act('dismiss')));
+          const reason = el('p', 'resident-room-no-reply-reason');
+          reason.id = `resident-room-retry-reason-${++responseReasonId}`;
+          content.append(controls, reason);
+          return Array.from(content.childNodes);
+        });
+        const retry = node.querySelector('[data-response-retry]');
+        if (retry) {
+          const reason = node.querySelector('.resident-room-no-reply-reason');
+          reason.textContent = d.retryReason || '';
+          reason.hidden = !!d.retryAllowed;
+          if (d.retryAllowed) retry.removeAttribute('aria-describedby');
+          else retry.setAttribute('aria-describedby', reason.id);
+        }
+        syncResponseControls(entry);
+        if (priorKey !== key && wasOpen && node.querySelector('details')) node.querySelector('details').open = true;
+        if (priorKey !== key && selected === thread.id && visible) announce(pending ? `${d.residentName}に返事の投稿をもう一度頼みました` : o.state === 'unknown' ? `${d.residentName}の応答を確認できませんでした` : `${d.residentName}の返事の投稿がありません`);
+        if (focused && !node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
+      }
+    }
     function renderMessages(thread, opening) {
       const near = followBottom;
       const alignUnread = opening || (reopenPending && followBottom);
@@ -412,6 +518,7 @@
           continue;
         }
         renderReply(entry, message, thread);
+        renderNoReply(entry, message, thread);
         const notes = M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
         if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', '', n))); entry.noteKey = key; }
         record ||= M.recordOnly(message); limited ||= (message.mentions || []).some(m => m.status === 'limit-reached'); previousDay = day;
@@ -449,6 +556,7 @@
       result = next;
       if (next.ok) {
         threads = next.threads; read = M.reconcileRead(threads, read);
+        for (const id of responseFailures.keys()) if (!threads.some(thread => thread.id === id)) responseFailures.delete(id);
         for (const id of replyFailures.keys()) if (!threads.some(thread => thread.id === id)) replyFailures.delete(id);
         for (const id of firstUnreadBeforePost.keys()) if (!Object.hasOwn(read, id)) firstUnreadBeforePost.delete(id);
         persist();

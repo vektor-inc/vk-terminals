@@ -469,3 +469,12 @@ for (const size of ['80-24-multi', '120-40-long']) for (const mixed of [false, t
     assert.equal(h.writes.includes('\x15'), false);
   });
 }
+
+test('送信境界の通知は Enter 成功直後に一度だけ行い、貼り付け中止では行わない', async () => {
+  const h = harness(); let submitted = 0;
+  assert.equal(await h.deliver('1', '依頼', screen(''), { onSubmitted: () => { assert.equal(h.enters.length, 1); submitted++; } }), 'delivered');
+  assert.equal(submitted, 1);
+  const rejected = harness({ enterRejected: true });
+  await rejected.deliver('1', '依頼', screen(''), { onSubmitted: () => submitted++ });
+  assert.equal(submitted, 1);
+});

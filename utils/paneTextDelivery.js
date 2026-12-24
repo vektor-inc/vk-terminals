@@ -25,7 +25,7 @@ const ABORT_TIMEOUT_MS = 3000;
  * @returns {(termId: string, text: string, snapshot: object|null, options?: {shouldContinue?: () => boolean}) => Promise<'delivered'|'not-sent'|'unconfirmed'>}
  */
 function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWriteVersion, guard, getRenderGeneration = null, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
-  return async function deliver(termId, rawText, snapshot, { shouldContinue = () => true } = {}) {
+  return async function deliver(termId, rawText, snapshot, { shouldContinue = () => true, onSubmitted = () => {} } = {}) {
     const validated = normalizeDeliveryText(rawText);
     const pty = getPty(termId);
     const generation = getGeneration(termId);
@@ -101,6 +101,7 @@ function createPaneTextDelivery({ getPty, requestScreen, getGeneration, getWrite
     if (!shouldContinue()) return abort();
     // Enter を書けなかった（画面の取り直しなど）。貼り付けた本文は入力欄に残っているため、照合できたときだけ取り除く。
     if (guard.writeEnter({ termId, expectedGeneration: generation, expectedScreenIdentifier: echoed.screenIdentifier }, { getPty, getGeneration }).ok !== true) return abort();
+    onSubmitted();
     const enterVersion = getWriteVersion(termId);
     // Enter の書き込みだけでは受理とは言わない。入力欄が空になったことを確かめる。
     for (let attempt = 0; attempt < 10; attempt += 1) {

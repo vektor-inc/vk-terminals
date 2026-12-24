@@ -910,7 +910,7 @@ function latestResidentDefinition(id) {
 }
 // 常駐エージェント同士の相談ルーム（#734）。保存・投稿の受付・メンションの解釈・新着の配達・往復の上限・スレッドの停止は utils/residentRoom.js が持ち、ここでは外との境界だけを渡す。
 // 配達は、ランタイムの「いま届けてよいか」と、引き継ぎの預かった文と同じ貼り付けの経路（送信の予約つき）を使う。さらに、宛先のペインを paneSend と共有する予約で押さえ、POST /api/send と混ざらないようにする。
-async function deliverResidentNotice(id, text, { shouldContinue, maxChars }) {
+async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSubmitted }) {
   const termId = residentRuntime?.states().find(state => state.id === id)?.termId;
   if (!termId) return { status: 'not-sent', reason: 'starting' };
   const pane = String(termId);
@@ -920,13 +920,15 @@ async function deliverResidentNotice(id, text, { shouldContinue, maxChars }) {
   if (!release) return { status: 'not-sent', reason: 'external-send' };
   const imeMark = imeStarts.get(pane) || 0;
   try {
-    return await residentRuntime.deliverRoom(id, text, { maxChars, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
+    return await residentRuntime.deliverRoom(id, text, { maxChars, onSubmitted, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
   } finally { release(); }
 }
 let visibleResidentRoom = null;
 const residentRoom = require('./utils/residentRoom').createResidentRoom({
   files: require('./utils/residentRoomFiles').createRoomFiles(DATA_DIR),
   workPaneState: key => residentWorkPanes.state(key),
+  responseReader: require('./utils/residentRoomNoReply').createResponseReader(),
+  conversation: id => residentRuntime?.states().find(state => state.id === id) || null,
   listDefinitions: () => {
     const state = residentAgents.read();
     return state.error ? null : { agents: state.agents.map(({ id, name }) => ({ id, name })) };
@@ -4132,7 +4134,7 @@ function createResidentHandoffDeps() {
       return deliverPaneText(record.termId, `次のファイルの依頼に従ってください: ${JSON.stringify(file)}`, snapshot, { shouldContinue });
     },
     removeRequest: (id, requestId) => handoffFiles.removeRequest(id, requestId),
-    deliverText: ({ record, text, snapshot, shouldContinue }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue }),
+    deliverText: ({ record, text, snapshot, shouldContinue, onSubmitted }) => deliverPaneText(record.termId, text, snapshot, { shouldContinue, onSubmitted }),
     // 変換（IME）の開始・終了。画面の取得より後に始まった変換も、旧 CLI を終了する直前に照合できるよう、開始の回数も数える。
     userInputRevision: id => userInputRevisions.get(String(id)),
     humanInput: {
@@ -4324,6 +4326,16 @@ ipcMain.on('resident-room:visible', (event, id) => {
 ipcMain.handle('resident-room:preview', (event, request) => {
   assertResidentDefinitionSender(event);
   return residentRoom.preview(request?.threadId, request?.text);
+});
+ipcMain.handle('resident-room:response', async (event, request) => {
+  assertResidentDefinitionSender(event);
+  const result = await residentRoom.responseAction(request || {});
+  if (result.ok && request?.action === 'pane') {
+    const state = residentRuntime?.states().find(s => s.id === result.residentId);
+    if (!state?.termId || !ptys.has(String(state.termId))) return { ok: false, message: '常駐のペインを表示できませんでした。' };
+    win?.webContents.send('terminal:show-resident-response', { termId: String(state.termId) });
+  }
+  return result;
 });
 ipcMain.handle('resident-room:dismiss', (event, request) => {
   assertResidentDefinitionSender(event);

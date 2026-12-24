@@ -124,3 +124,29 @@
 .resident-room-row-title { min-width: 0; }
 .resident-room-row-name { flex-basis: 100%; }
 .resident-room-compose .resident-room-hint { line-height: 1.6; }
+
+/* ==========================================================================
+   利用者の発言に対する投稿のない応答
+   ========================================================================== */
+.resident-room-no-reply { border-top: 1px solid #30363d; margin-top: 16px; padding-top: 16px; color: #d29922; overflow-wrap: anywhere; }
+.resident-room-no-reply.is-pending { color: #8b949e; }
+.resident-room-no-reply > p { line-height: 1.4; }
+.resident-room-no-reply details { margin-top: 12px; }
+.resident-room-no-reply summary { color: #79c0ff; cursor: pointer; }
+.resident-room-no-reply pre { margin: 12px 0 0; padding: 12px; background: #0d1117; color: #c9d1d9; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.4; }
+.resident-room-no-reply button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+
+/* 狭いデスクトップ領域でも操作の端を揃える
+   ========================================================================== */
+.resident-room-no-reply { container-type: inline-size; }
+.resident-room-no-reply-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@container (max-width: 520px) {
+  .resident-room-no-reply-actions { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 開いた応答と操作の間隔を、発言の箱の内側でも確保する。 */
+.resident-room-message:has(.resident-room-no-reply) { padding: 24px; }
+.resident-room-no-reply details[open] + .resident-room-no-reply-actions { margin-top: 24px; }
+.resident-room-no-reply .resident-room-no-reply-reason { margin-top: 8px; color: #8b949e; line-height: 1.4; }
+.resident-room-no-reply button[aria-disabled="true"],
+.resident-room-no-reply button[aria-disabled="true"]:hover { color: #8b949e; border-color: #6e7681; background: #161b22; cursor: default; }

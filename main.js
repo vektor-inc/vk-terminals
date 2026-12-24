@@ -2989,7 +2989,8 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
     if (visibleData) {
       conditionalTerminalInput.markChanged(id);
       silentWriteRefresher.noteOutput(id);
-      screenSnapshot = conditionalTerminalInput.capture(id, agentGenerations.get(id));
+      const generation = agentGenerations.get(id);
+      screenSnapshot = { ...conditionalTerminalInput.capture(id, generation), agentLifecycleState: agentLifecycles.get(id, generation) };
     }
     getPromptWatcher()?.(data);
     if (visibleData && !ptyProcess.isTmuxPane) outputReplay.append(id, visibleData);
@@ -4415,6 +4416,11 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 cleanupBackgroundWorkSettings(DATA_DIR).catch(error => console.warn(`${LOG_PREFIX} Background work cleanup failed`, error.message));
 
 ipcMain.on('terminal:report-states', (event, states) => {
+  // 定期報告への応答で、出力と独立した AI の生存状態を届ける（#789）。
+  event.sender.send('terminal:agent-lifecycles', [...ptys.keys()].map(id => {
+    const generation = agentGenerations.get(id);
+    return { id, generation, state: agentLifecycles.get(id, generation) };
+  }));
   residentPaneWatchStates = states;
   // 見守り専用の印は外部 API・状態ファイルへ公開しない。
   states = Object.fromEntries(Object.entries(states || {}).map(([id, value]) => {

@@ -601,6 +601,124 @@ function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer, liveScreen =
   return (quiescent ? fullBuffer : recentBuffer) || '';
 }
 
+// 入力欄の開始・続き行・閉じ罫線を、構造判定とフッター判定で共有する。
+function findPaneInputBounds(lines, engine) {
+  const prompt = engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/;
+  const option = engine === 'claude' ? /^❯[ \t]*(?:\d+\.[ \t]|(?:Yes|No|Allow|Deny)\b)/ : /^›[ \t]*\d+\.[ \t]/;
+  const border = /^[─━]{3,}[ \t]*$/;
+  // Codex の番号付きの行は、下に案内行があり、確定・取消の案内が無ければ下書き。
+  let paragraph = lines.length;
+  while (paragraph > 0 && lines[paragraph - 1].trim()) paragraph--;
+  const hasStatusLine = engine === 'codex' && paragraph > 0 && paragraph < lines.length
+    && !/(?:^|[|·])[ \t]*(?:(?:press[ \t]+)?enter|esc)[ \t]/im.test(lines.slice(-15).join('\n'));
+  let closing = -1;
+  let inputIndex = -1;
+  let framed = false;
+  let promptIndex = -1;
+  let promptClosing = -1;
+  // 後ろから一度だけ調べ、選択行と罫線内の下書きを分ける。
+  for (let index = lines.length - 1; index >= 0; index--) {
+    if (border.test(lines[index])) closing = index;
+    if (!prompt.test(lines[index])) continue;
+    if (promptIndex < 0) { promptIndex = index; promptClosing = closing; }
+    // 上罫線の右端には会話の名前が入ることがある。
+    const boxed = engine === 'claude' && closing > index && /[─━][ \t]*$/.test(lines[index - 1] || '');
+    if (boxed || (hasStatusLine && index < paragraph) || !option.test(lines[index])) {
+      inputIndex = index;
+      framed = boxed;
+      break;
+    }
+  }
+  // フッターは、選択行も含む最後の入力記号の行より下から求める。
+  const promptBlank = lines.findLastIndex((line, index) => index > promptIndex && !line.trim());
+  const footerStart = promptIndex < 0 ? 0 : promptClosing > promptIndex ? promptClosing + 1
+    : promptBlank >= 0 ? promptBlank + 1 : lines.length;
+  if (inputIndex < 0) return { inputIndex, dialogStart: 0, footerStart };
+  if (framed) return { inputIndex, dialogStart: closing + 1, footerStart };
+
+  // 罫線がない入力欄の字下げと空行をまとめて読む。
+  let dialogStart = inputIndex + 1;
+  while (dialogStart < lines.length && /^[ \t]+\S/.test(lines[dialogStart])
+    && !/^[ \t]*[›❯]/.test(lines[dialogStart])) dialogStart++;
+  let lastBlank = inputIndex;
+  let onlyContinuation = true;
+  for (let index = inputIndex + 1; index < lines.length; index++) {
+    if (!lines[index].trim()) lastBlank = index;
+    else if (!/^[ \t]+[^\s›]/.test(lines[index])) onlyContinuation = false;
+  }
+  if (engine === 'codex' && onlyContinuation) dialogStart = Math.max(dialogStart, lastBlank + 1);
+  return { inputIndex, dialogStart, footerStart };
+}
+
+// 表示判定だけを現在の AI 画面で補正する。公開の文章パターンは変更しない（#789）。
+function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState, liveScreen, ...buffers }) {
+  const selected = selectWaitingBuffer({ ...buffers, liveScreen });
+  if (agentLifecycleState === 'exited' || agentGeneration === 0 || agentGeneration === null || !['claude', 'codex'].includes(engine) || !liveScreen) return selected;
+
+  // 質問 UI にも中断案内があるため、構造的な待ちを先に通す。
+  if (hasCodexQuestionUi(liveScreen)) return liveScreen;
+  const trimmedLiveScreen = liveScreen.trimEnd();
+  let live = trimmedLiveScreen;
+  // 画面内でも、新しい返答より前のスピナーは過去の作業表示。
+  const assistant = engine === 'claude' ? /^[●⏺][ \t]+/gm
+    : /^•[ \t]+(?![ \t])(?!(?:Messages\s+to\s+be\s+submitted\s+(?:after\s+next\s+tool\s+call|at\s+end\s+of\s+turn)|Queued\s+follow-up\s+inputs)(?=\s|$))/gm;
+  let lastResponse = null;
+  for (const match of live.matchAll(assistant)) lastResponse = match;
+  if (lastResponse) live = live.slice(lastResponse.index);
+  // 作業行は最新の返答以降、中断案内は入力欄の下のフッターから読む。
+  const prompt = engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/;
+  // 現在の入力欄全体を除いて確認画面を探す。
+  const findDialog = (text) => {
+    const lines = text.trimEnd().split('\n');
+    const { dialogStart } = findPaneInputBounds(lines, engine);
+    return findStructuralWaitingMatch(lines.slice(dialogStart).join('\n'));
+  };
+  // 新着分は入力記号の無い断片になりうるため、現在画面でも確認画面が見えることを条件にする。
+  const liveDialog = findDialog(trimmedLiveScreen);
+  const dialog = buffers.quiescent || liveDialog === null ? liveDialog : findDialog(selected);
+  const liveLines = live.split('\n');
+  const { footerStart } = findPaneInputBounds(liveLines, engine);
+  const tail = liveLines.slice(Math.max(liveLines.length - 12, footerStart)).join('\n');
+  const interrupt = /^[ \t]*(?:(?:⏵⏵|⏸|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*(?:interrupt|[a-z]*…)/im;
+  const spinner = /^(?:[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)|[·*][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)[ \t]*(?:\((?:\d+[hms]\b|esc\b|running\b)|$))/m;
+  const codexWorking = /^[◦•][ \t]+[^\n(]*\([^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
+  if (interrupt.test(tail) || spinner.test(live) || (engine === 'codex' && codexWorking.test(live))) {
+    return dialog || '';
+  }
+
+  // 発言者による補正は、生存を確認できた世代だけに適用する。
+  if (agentLifecycleState !== 'running') return selected;
+  if (dialog !== null) return dialog;
+
+  // 下端の入力欄とフッターを除いてから、会話の範囲を読む。
+  const full = buffers.fullBuffer || '';
+  const lines = full.split('\n');
+  let end = lines.length;
+  while (end > 0 && (!lines[end - 1].trim() || /^[ \t]/.test(lines[end - 1])
+    || /^[─━]{3,}$/.test(lines[end - 1].trim())
+    || /^(?:⏵⏵|⏸)(?:[ \t]|$)/.test(lines[end - 1])
+    || /^\? for shortcuts(?:$| ·)/.test(lines[end - 1]))) end--;
+  const conversation = end > 0 && prompt.test(lines[end - 1])
+    ? lines.slice(0, end - 1).join('\n') : full;
+
+  // 最新の返答は、最後の利用者発言の後にある AI の出力全体。
+  const user = engine === 'claude' ? /^❯[ \t\u00a0]+\S/gm : /^›[ \t\u00a0]+\S/gm;
+  let lastUser = null;
+  for (const match of conversation.matchAll(user)) lastUser = match;
+  let response = conversation;
+  if (lastUser) {
+    // 利用者発言の続き行は、最初の AI 出力まで除く。
+    assistant.lastIndex = lastUser.index + lastUser[0].length;
+    const firstResponse = assistant.exec(conversation);
+    response = firstResponse ? conversation.slice(firstResponse.index) : '';
+  }
+  if (buffers.quiescent) return response;
+  // 出力中は返答範囲に属する新着分を使う。
+  if (!selected || !response) return '';
+  if (containsIgnoringWhitespace(selected, response)) return response;
+  return containsIgnoringWhitespace(response, selected) ? selected : '';
+}
+
 // 入力待ちへの入力で表示用 lastLines を空にしたあと、/api/states に返す画面を決める（issue #623）。
 //   表示用 lastLines と判定用 waitingLines は入力時に空にする（古い確認画面で入力待ちが再点灯しないように）。
 //   一方、入力を受けたアプリが画面を描き直さないと、画面には確認画面が残ったまま lastLines は
@@ -1139,6 +1257,7 @@ return {
   sameIgnoringWhitespace,
   selectReportedScreen,
   selectWaitingBuffer,
+  selectPaneWaitingBuffer,
   shouldBeepForWaiting,
   stripVolatileForKey,
   waitingCheckDelayMs,

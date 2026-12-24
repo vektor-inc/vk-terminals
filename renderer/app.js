@@ -69,6 +69,7 @@ const {
   normalizeWaitingExcludeCwdPatterns,
   selectReportedScreen,
   selectWaitingBuffer,
+  selectPaneWaitingBuffer,
   shouldBeepForWaiting,
   stripVolatileForKey,
   waitingCheckDelayMs,
@@ -1812,12 +1813,16 @@ function checkWaiting(paneId) {
   const excluded = isWaitingCwdExcluded(t.cwdFull, waitingExcludeCwdPatterns);
   const quiescent = isOutputQuiescent({ now, lastOutputTime: t.lastOutputTime });
   // 静止評価は waitingLines（80 行ウィンドウ）全体、上限評価は前回の評価以降に届いた
-  // 出力（recentLines）だけを見る。理由は selectWaitingBuffer のコメント参照。
-  const buffer = stripAnsiForDisplay(selectWaitingBuffer({
+  // 出力（recentLines）だけを見る。非管理ペインでは現在画面で作業中・発言者を補正する。
+  const buffer = stripAnsiForDisplay((t.apiUrl ? selectWaitingBuffer : selectPaneWaitingBuffer)({
+    engine: t.engine,
+    agentGeneration: t.screenIdentifierGeneration ?? null,
+    agentLifecycleState: t.agentLifecycleGeneration === t.screenIdentifierGeneration ? t.agentLifecycleState : null,
     quiescent,
     fullBuffer: t.waitingLines,
     recentBuffer: t.recentLines,
-    liveScreen: t.engine === 'codex' ? extractScreenLines(t.term?.buffer?.active, t.term?.rows)?.join('\n') : null,
+    liveScreen: (t.engine === 'codex' || !t.apiUrl)
+      ? extractScreenLines(t.term?.buffer?.active, t.term?.rows)?.join('\n') : null,
   }));
   // findWaitingMatch は真偽値ではなく、一致箇所（前後の文脈込み）の文字列そのものを
   // 返す（issue #352）。バッファ内で最も後ろの一致（画面下端に最も近い、ライブな
@@ -1840,8 +1845,7 @@ function checkWaiting(paneId) {
   // 静止評価・非マッチ・かつ現在入力待ち中のときだけ、点灯根拠がまだ画面
   // （waitingLines）に見えるかを調べる。上の条件に当たらない呼び出しでは
   // nextWaitingState 側で使われないため計算を省く。
-  //   quiescent が真のとき buffer は selectWaitingBuffer により t.waitingLines
-  //   （ANSI を落としたもの）そのものになる。
+  //   照合先も補正済みの buffer にそろえ、除外した過去の発言で保持しない。
   const onsetStillVisible = (quiescent && !matches && t.waiting && t.waitingOnsetMatch)
     ? containsIgnoringWhitespace(buffer, t.waitingOnsetMatch)
     : undefined;
@@ -1857,8 +1861,8 @@ function checkWaiting(paneId) {
   // 直後に出力が止まり、次の静止評価が recentLines と waitingLines の CR 上書きの
   // 食い違いで非マッチになるケース（安藤の指摘 MEDIUM と同根）で根拠が null に
   // 固定され続けるのを防ぐ（司の指摘・#352 の再レビュー）。
-  // quiescent な非マッチでここに来た場合は buffer が既に t.waitingLines と同一なので、
-  // この再探索は matches と同じ null を返す空振りになるだけで実害は無い。
+  // 管理外の AI ペインでは buffer は返答範囲に絞られるため、
+  // この再探索の対象である t.waitingLines 全体とは異なる場合がある。
   let backfillText = null;
   let backfillKey = null;
   if (waiting && !(matches && quiescent)) {
@@ -2387,6 +2391,8 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     // main が terminal:data と同時に渡す、現在の lastLines に対応した条件付き入力用の識別値。
     screenIdentifier: null,
     screenIdentifierGeneration: null,
+    agentLifecycleState: null,
+    agentLifecycleGeneration: null,
     // 表示用・判定用・上限評価用の画面状態（カーソル位置・未完のエスケープ列を保持）。
     //   対応する文字列を空にするときは必ず一緒に reset() する。
     lastScreen: createDisplayScreen(),
@@ -2528,6 +2534,20 @@ VKIpc.on('terminal:pane-screen-request', (requestId, id, expected) => {
   });
 });
 
+// 生存状態を専用の世代と一緒に受け取る。
+VKIpc.on('terminal:agent-lifecycles', states => {
+  const byId = new Map(states.map(state => [String(state.id), state]));
+  for (const [paneId, t] of Object.entries(terminals)) {
+    const current = byId.get(String(t.termId));
+    const state = current?.state ?? null;
+    const generation = current?.generation ?? null;
+    if (t.agentLifecycleState === state && t.agentLifecycleGeneration === generation) continue;
+    t.agentLifecycleState = state;
+    t.agentLifecycleGeneration = generation;
+    if (!t.apiUrl) scheduleWaitingCheck(paneId);
+  }
+});
+
 VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
   const paneId = Object.keys(terminals).find(k => terminals[k]?.termId === id);
   if (!paneId || !terminals[paneId]) return;
@@ -2557,6 +2577,8 @@ VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
     t.screenIdentifier = screenSnapshot.screenIdentifier;
     t.screenIdentifierGeneration = screenSnapshot.agentGeneration;
   }
+  t.agentLifecycleState = screenSnapshot?.agentLifecycleState ?? null;
+  t.agentLifecycleGeneration = screenSnapshot?.agentGeneration ?? null;
   // 上限評価（出力が流れている最中の判定）用に、前回の評価以降の出力も別に貯める。
   // checkWaiting() が評価のたびにリセットする（issue vektor-inc/vk-orchestrator#212）。
   t.recentLines = appendScreenBuffer(t.recentScreen, data, WAITING_SCAN_MAX_LINES, WAITING_SCAN_MAX_CHARS);

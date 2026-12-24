@@ -399,6 +399,42 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     } finally { if (created) creating -= 1; }
   }
 
+  /** 起票枠と結果の投稿先を先に保存し、同じスレッドの変更と直列に処理する。 */
+  async function createIssue({ threadId, author, isCurrent, run }) {
+    const gate = await ready();
+    if (gate) return refuse(gate, 'post', 'resident');
+    return exclusive(threadId, async () => {
+      let base;
+      try { base = await bodyOf(threadId); } catch (error) { return refuse(reasonOf(error), 'post', 'resident'); }
+      const denied = (reason, message) => ({ ok: false, reason, message });
+      if (!isCurrent()) return refuse('source-expired', 'post', 'resident');
+      if (!base.participants.includes(author.id)) return denied('thread-not-participant', '参加しているスレッドを指定してください。');
+      if (base.stopped) return denied('thread-stopped', 'このスレッドは人が止めました。新しいスレッドで相談してください。');
+      if (base.limitReached) return denied('limit-reached', 'このスレッドは往復の上限に達しています。新しいスレッドで相談してください。');
+      if ((base.createdIssueCount ?? 0) >= 10) return denied('issue-limit-reached', 'このスレッドで作成できる issue の上限10件に達しました。新しいスレッドで続けてください。');
+      if (base.messages.length >= MAX_MESSAGES) return refuse('thread-full', 'post', 'resident');
+      const definitions = listDefinitions();
+      if (!definitions) return refuse('definitions-unreadable', 'post', 'resident');
+      // 応答を失っても、起票を試みた場所と再確認の方法がスレッドに残る。
+      const built = buildPost({ base, definitions, author, resident: true, text: 'issue の作成を開始しました。結果が残らない場合は、再実行の前に read_github で作成済みかを確かめてください。', created: false });
+      built.next.createdIssueCount = (base.createdIssueCount ?? 0) + 1;
+      try { await commit(built.next, { reserve: true, guard: () => isCurrent() && !!listDefinitions() }); }
+      catch (error) { return refuse(!isCurrent() ? 'source-expired' : error.code === 'too-large' ? 'thread-full' : 'save-failed', 'post', 'resident'); }
+      announce(threadId);
+      let result;
+      try { result = await run(); } catch { result = { ...require('./residentIssueCreation').UNKNOWN }; }
+      const next = clone(built.next);
+      if (!result.ok && !result.unconfirmed) next.createdIssueCount -= 1;
+      // URL と警告は短い固定文にし、受付時に空けた保存領域へ収める。
+      next.messages.at(-1).text = result.ok ? `issue を作成しました。${result.url}${result.message ? ' ' + result.message : ''}` : result.message;
+      next.updatedAt = now();
+      try { await commit(next, { strict: false }); }
+      catch { return { ...result, recordWarning: '結果の記録を保存できませんでした。再実行せず read_github で確かめてください。' }; }
+      announce(threadId);
+      return dirty.has(threadId) ? { ...result, recordWarning: '結果の記録を保存できませんでした。URL を同じスレッドへ投稿してください。不明な場合は read_github で確かめてください。' } : result;
+    });
+  }
+
   const definitionKey = definitions => JSON.stringify(definitions.agents.map(({ id, name }) => [id, name]));
 
   // 投稿の組み立て（待たない）。いまの本文（base）と定義から、保存する内容と、投稿者へ返す結果を作る。
@@ -721,7 +757,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   };
 
   return {
-    recordWorkPane: tracked(recordWorkPane), post: tracked(post), stop: tracked(stop), pump,
+    createIssue: tracked(createIssue), recordWorkPane: tracked(recordWorkPane), post: tracked(post), stop: tracked(stop), pump,
     list: listThreads, listForResident, readFull, readForResident,
     close,
   };

@@ -1003,6 +1003,7 @@ const residentPaneAccess = require('./utils/residentPaneAccess').createResidentP
   isResident: id => isProtectedResidentPane(id),
   send: paneSender.fromResident,
   room: residentRoom,
+  issueCreation: require('./utils/residentIssueCreation').createResidentIssueCreation({ room: residentRoom }),
   watch: residentPaneWatch,
   openWorkPane: (source, input) => residentWorkPanes.open(source, input),
   history: require('./utils/residentHistory').createResidentHistory({ registration: () => ({ searchPaths: workPaneValidation.readWorkspaceSearchPaths(), newPaneStartupDir: loadUserConfig().newPaneStartupDir }) }),

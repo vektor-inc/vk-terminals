@@ -376,9 +376,20 @@
         if (document.activeElement !== target) target.focus({ preventScroll: true });
       }
     }
+    let responseReasonId = 0;
     // 保存失敗は、操作した発言・常駐・観測票の状態が続く間だけ残す。
     function responseFailureKey(d) {
       return JSON.stringify([d.state, d.noReply?.nonce, d.noReply?.state, d.noReply?.attempt, d.noReply?.requestedAt]);
+    }
+    // 処理中と最新の可否を合成し、処理終了で停止中の制約を消さない。
+    function syncResponseControls(entry) {
+      for (const node of entry.responses.values()) {
+        for (const control of node.querySelectorAll('button')) {
+          const blocked = entry.responsePending || (control.dataset.responseRetry && !node.responseRetryAllowed);
+          if (blocked) control.setAttribute('aria-disabled', 'true');
+          else control.removeAttribute('aria-disabled');
+        }
+      }
     }
     function renderNoReply(entry, message, thread) {
       if (message.author.kind !== 'human') return;
@@ -391,6 +402,7 @@
       for (const d of deliveries) {
         let node = entry.responses.get(d.to);
         if (!node) { node = el('section', 'resident-room-no-reply'); entry.responses.set(d.to, node); entry.article.append(node); }
+        node.responseRetryAllowed = d.retryAllowed;
         const o = d.noReply, pending = ['queued', 'watching'].includes(o.state);
         const key = JSON.stringify([pending ? 'pending' : o, d.canReadResponse && !pending, d.residentName]);
         const focused = node.contains(document.activeElement);
@@ -419,13 +431,13 @@
           }
           const controls = el('div', 'resident-room-actions resident-room-no-reply-actions');
           const act = async action => {
-            if (entry.responsePending) return;
+            if (entry.responsePending || (action === 'retry' && !node.responseRetryAllowed)) return;
             entry.responsePending = true;
-            controls.querySelectorAll('button').forEach(b => b.setAttribute('aria-disabled', 'true'));
+            syncResponseControls(entry);
             const failureState = responseFailureKey(d);
             const result = await invoke('resident-room:response', { ...request, action });
             entry.responsePending = false;
-            controls.querySelectorAll('button').forEach(b => b.removeAttribute('aria-disabled'));
+            syncResponseControls(entry);
             const key = `${message.seq}:${d.to}`;
             if (result.ok) responseFailures.get(thread.id)?.delete(key);
             else {
@@ -433,18 +445,26 @@
               responseFailures.get(thread.id).set(key, { seq: message.seq, residentId: d.to, state: failureState, message: result.message || '操作できませんでした' });
             }
             renderComposer();
-            announce(result.ok ? action === 'retry' ? '返事の投稿をもう一度頼みました' : action === 'dismiss' ? '表示を消しました' : 'ペインを表示しました' : result.message || '操作できませんでした');
+            // 再依頼は状態表示、失敗は role=alert に通知を任せて重複を避ける。
+            if (result.ok && action !== 'retry' && selected === thread.id && visible) announce(action === 'dismiss' ? '表示を消しました' : 'ペインを表示しました');
             if (result.ok && action !== 'pane' && selected === thread.id && visible) requestRefresh();
           };
-          const retry = button('もう一度返事を頼む', () => act('retry')); retry.dataset.responseRetry = 'true'; retry.disabled = !d.retryAllowed;
-          if (!d.retryAllowed) retry.title = '常駐やスレッドが停止中、または上限のため頼み直せません。';
+          const retry = button('もう一度返事を頼む', () => act('retry')); retry.dataset.responseRetry = 'true';
           const pane = button('ペインを表示', () => act('pane'));
-          if (entry.responsePending) [retry, pane].forEach(b => b.setAttribute('aria-disabled', 'true'));
-          controls.append(...(o.attempt > 1 ? [pane, retry] : [retry, pane]), button('この表示を消す', () => act('dismiss'))); content.append(controls);
+          controls.append(...(o.attempt > 1 ? [pane, retry] : [retry, pane]), button('この表示を消す', () => act('dismiss')));
+          const reason = el('p', 'resident-room-no-reply-reason', '常駐やスレッドが停止中、または上限のため頼み直せません。');
+          reason.id = `resident-room-retry-reason-${++responseReasonId}`;
+          content.append(controls, reason);
           return Array.from(content.childNodes);
         });
         const retry = node.querySelector('[data-response-retry]');
-        if (retry) { retry.disabled = !d.retryAllowed; retry.title = d.retryAllowed ? '' : '常駐やスレッドが停止中、または上限のため頼み直せません。'; }
+        if (retry) {
+          const reason = node.querySelector('.resident-room-no-reply-reason');
+          reason.hidden = !!d.retryAllowed;
+          if (d.retryAllowed) retry.removeAttribute('aria-describedby');
+          else retry.setAttribute('aria-describedby', reason.id);
+        }
+        syncResponseControls(entry);
         if (priorKey !== key && wasOpen && node.querySelector('details')) node.querySelector('details').open = true;
         if (priorKey !== key && selected === thread.id && visible) announce(pending ? `${d.residentName}に返事の投稿をもう一度頼みました` : o.state === 'unknown' ? `${d.residentName}の応答を確認できませんでした` : `${d.residentName}の返事の投稿がありません`);
         if (focused && !node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }

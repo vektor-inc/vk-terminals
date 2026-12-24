@@ -14,8 +14,10 @@ async function fixture(t) {
     ipc: { on() {}, send() {}, async invoke(name, args) {
       calls.push({ name, args });
       if (name === 'resident-room:list') return listing;
-      if (name === 'resident-room:read') return { ok: true, thread: structuredClone(body) };
+      if (name === 'resident-room:read' && args === 'b') return { ok: true, thread: { id: 'b', title: '別の相談', messages: [], deliveries: [] } };
+      if (name === 'resident-room:read') return { ok: true, thread: structuredClone({ ...body, actionGate: undefined }) };
       if (name === 'resident-room:preview') return { ok: true, recipients: [], count: 0 };
+      if (body.actionGate && args.action !== 'read') await body.actionGate;
       if (body.actionFailure) return { ok: false, message: body.actionFailure };
       if (args.action === 'read') return { ok: true, text: '<script>dummy</script>\n最後の応答' };
       if (args.action === 'retry') { body.deliveries[0].noReply.state = 'queued'; body.deliveries[0].noReply.attempt++; listing.threads[0].noReplyCount = 0; }
@@ -71,16 +73,22 @@ test('retryAllowed だけの変更では開閉・本文・フォーカス・ボ�
   const f = await fixture(t), d = f.document, details = d.querySelector('details'), summary = details.querySelector('summary');
   details.open = true; await until(() => details.querySelector('pre').textContent.includes('最後の応答'));
   summary.focus(); const retry = d.querySelector('[data-response-retry]');
-  f.body.deliveries[0].retryAllowed = false; f.view.refresh(); await until(() => retry.disabled);
+  f.body.deliveries[0].retryAllowed = false; f.view.refresh(); await until(() => retry.getAttribute('aria-disabled') === 'true');
   assert.equal(d.querySelector('details'), details); assert.equal(details.open, true); assert.equal(d.activeElement, summary);
-  assert.match(details.querySelector('pre').textContent, /最後の応答/); assert.ok(retry.title);
-  f.body.deliveries[0].retryAllowed = true; f.view.refresh(); await until(() => !retry.disabled);
+  assert.match(details.querySelector('pre').textContent, /最後の応答/); assert.equal(retry.disabled, false); assert.equal(retry.tabIndex, 0);
+  const reason = d.getElementById(retry.getAttribute('aria-describedby'));
+  assert.equal(reason.hidden, false); assert.match(reason.textContent, /停止中/); assert.equal(retry.title, '');
+  retry.focus(); assert.equal(d.activeElement, retry); retry.click();
+  assert.equal(f.calls.some(c => c.args?.action === 'retry'), false); summary.focus();
+  f.body.deliveries[0].retryAllowed = true; f.view.refresh(); await until(() => !retry.hasAttribute('aria-disabled'));
   assert.equal(d.activeElement, summary); assert.equal(retry.title, '');
+  assert.equal(reason.hidden, true); assert.equal(retry.hasAttribute('aria-describedby'), false);
 });
-for (const failure of ['ペインが見つかりません', '保存できませんでした']) test(`操作失敗 ${failure} を画面にも表示し、再操作できる`, async t => {
+for (const actionIndex of [0, 1, 2]) for (const failure of ['ペインが見つかりません', '保存できませんでした']) test(`操作${actionIndex}の失敗 ${failure} はエラー欄だけで通知し、再操作できる`, async t => {
   const f = await fixture(t); f.body.actionFailure = failure;
-  [...f.document.querySelectorAll('.resident-room-no-reply button')][1].click();
-  await until(() => f.announcements.includes(failure));
+  [...f.document.querySelectorAll('.resident-room-no-reply button')][actionIndex].click();
+  await until(() => f.document.querySelector('.resident-room-error').textContent === failure);
+  assert.equal(f.announcements.includes(failure), false);
   const alert = f.document.querySelector('.resident-room-error');
   assert.equal(alert.hidden, false); assert.equal(alert.textContent, failure);
   assert.equal(f.document.querySelector('[data-response-retry]').getAttribute('aria-disabled'), null);
@@ -104,4 +112,53 @@ test('A13/U4: 一つの発言の解決で、別の常駐の未解消エラーを
   f.body.deliveries[0].noReply.state = 'resolved'; f.view.refresh();
   await until(() => !f.document.querySelector('.resident-room-error').textContent.includes('ハルの失敗'));
   assert.match(f.document.querySelector('.resident-room-error').textContent, /アキの失敗/);
+});
+
+// #786 R1: 処理中の状態更新と処理終了の順序を両方向で確かめる。
+for (const initiallyAllowed of [true, false]) test(`R1: 処理中に可否が${!initiallyAllowed}へ変わっても最新値を保つ`, async t => {
+  const f = await fixture(t), d = f.document;
+  f.body.deliveries[0].retryAllowed = initiallyAllowed; f.view.refresh();
+  await new Promise(r => setTimeout(r, 150));
+  let release; f.body.actionGate = new Promise(resolve => { release = resolve; });
+  const retry = d.querySelector('[data-response-retry]');
+  const pane = [...d.querySelectorAll('.resident-room-no-reply button')][1];
+  pane.click();
+  assert.ok([...d.querySelectorAll('.resident-room-no-reply button')].every(b => b.getAttribute('aria-disabled') === 'true'));
+  f.body.deliveries[0].retryAllowed = !initiallyAllowed; f.view.refresh();
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(retry.getAttribute('aria-disabled'), 'true'); retry.click();
+  assert.equal(f.calls.some(c => c.args?.action === 'retry'), false);
+  release(); await until(() => !pane.hasAttribute('aria-disabled'));
+  assert.equal(retry.getAttribute('aria-disabled'), initiallyAllowed ? 'true' : null);
+  assert.equal(d.querySelector('.resident-room-no-reply-reason').hidden, !initiallyAllowed);
+});
+test('R1: 別の常駐の操作中も全操作を止め、停止中の制約を残す', async t => {
+  const f = await fixture(t), d = f.document;
+  f.body.deliveries.push({ ...structuredClone(f.body.deliveries[0]), to: 'aki', residentName: 'アキ', retryAllowed: false }); f.view.refresh();
+  await until(() => d.querySelectorAll('[data-response-retry]').length === 2);
+  let release; f.body.actionGate = new Promise(resolve => { release = resolve; });
+  const pane = [...d.querySelectorAll('.resident-room-no-reply button')][1]; pane.click();
+  const retries = [...d.querySelectorAll('[data-response-retry]')];
+  assert.ok(retries.every(b => b.getAttribute('aria-disabled') === 'true'));
+  release(); await until(() => !pane.hasAttribute('aria-disabled'));
+  assert.equal(retries[0].hasAttribute('aria-disabled'), false); assert.equal(retries[1].getAttribute('aria-disabled'), 'true');
+  const ids = retries.map(b => b.closest('section').querySelector('.resident-room-no-reply-reason').id);
+  assert.equal(new Set(ids).size, 2);
+});
+// #786 R3: 成功の各経路と失敗を、通知先も含めて点検する。
+for (const action of ['retry', 'pane', 'dismiss']) test(`R3: ${action}の成功通知は1操作1回`, async t => {
+  const f = await fixture(t); f.announcements.length = 0;
+  const index = { retry: 0, pane: 1, dismiss: 2 }[action];
+  f.document.querySelectorAll('.resident-room-no-reply button')[index].click();
+  await until(() => f.announcements.length > 0);
+  await new Promise(r => setTimeout(r, 250));
+  assert.deepEqual(f.announcements, [{ retry: 'ハルに返事の投稿をもう一度頼みました', pane: 'ペインを表示しました', dismiss: '表示を消しました' }[action]]);
+});
+for (const leave of ['hide', 'switch']) for (const action of ['retry', 'pane', 'dismiss']) test(`R3: ${action}の応答前に${leave}したら読み上げない`, async t => {
+  const f = await fixture(t); f.announcements.length = 0;
+  let release; f.body.actionGate = new Promise(resolve => { release = resolve; });
+  f.document.querySelectorAll('.resident-room-no-reply button')[{ retry: 0, pane: 1, dismiss: 2 }[action]].click();
+  if (leave === 'hide') f.view.setVisible(false); else { f.listing.threads.push({ id: 'b', title: '別の相談', messageCount: 0 }); f.view.openMessage({ threadId: 'b', seq: 1 }); }
+  release(); await new Promise(r => setTimeout(r, 250));
+  assert.deepEqual(f.announcements, []);
 });

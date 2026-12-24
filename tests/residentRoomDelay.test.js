@@ -9,7 +9,7 @@ const Delay = require('../utils/residentRoomDelay');
 const Model = require('../renderer/residentRoomModel');
 const { createResidentRoom } = require('../utils/residentRoom');
 const { createRoomFiles } = require('../utils/residentRoomFiles');
-const { notifyRoomDelays } = require('../utils/residentRoomNotification');
+const { delayBody, notifyRoomDelays } = require('../utils/residentRoomNotification');
 async function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'room-delay-'));
   const state = { time: 1000, reason: 'busy', saves: 0, reads: 0, changes: [] };
@@ -21,7 +21,7 @@ async function fixture(t) {
       files[method] = (...args) => { state[counter]++; if (method === 'save' && state.failSave) throw new Error('test save failure'); return original(...args); };
     }
     room = createResidentRoom({ files, listDefinitions: () => ({ agents: [{ id: 'a', name: 'ハル' }, { id: 'b', name: 'ナツ' }] }), isStopped: () => false,
-      canDeliver: async () => ({ ok: state.reason === false, reason: state.reason }), deliver: async () => ({ status: 'delivered' }), maxRounds: () => 10,
+      canDeliver: async id => { const reason = state.reasons?.[id] ?? state.reason; return { ok: reason === false, reason }; }, deliver: async () => ({ status: 'delivered' }), maxRounds: () => 10,
       now: () => state.time, autoPump: false, notify: event => state.changes.push(event.threadId) });
     return room;
   };
@@ -142,4 +142,100 @@ test('通知済みの保存失敗は次周期に再試行し、並行確認で�
   f.state.failSave = false;
   const claims = await Promise.all([f.room.claimDelayNotifications(), f.room.claimDelayNotifications()]);
   assert.equal(claims.flat().length, 1);
+});
+
+// R1: 終了中に古くなった発言を、読み込み直後の起動状態だけで通知済みにしない。
+async function restartWithOldMessage(t, text = '@ハル 相談') {
+  const f = await fixture(t);
+  const post = await f.room.post({ author: { kind: 'human' }, text });
+  f.state.time = 900000;
+  await f.restart();
+  await f.room.list();
+  return { ...f, get room() { return f.room; }, id: post.thread };
+}
+for (const reason of ['starting', 'not-found', 'handoff', 'unknown', 'busy']) {
+  test(`#796 R1 ${reason} → 次周期で配達なら通知も保存もない`, async t => {
+    const f = await restartWithOldMessage(t);
+    f.state.reason = reason;
+    const { saves, reads } = f.state;
+    f.state.time += 2000;
+    await f.room.pump();
+    assert.deepEqual(await f.room.claimDelayNotifications(), []);
+    assert.equal(f.state.saves, saves);
+    assert.equal(f.state.reads, reads);
+    // キャッシュの有無によらず、猶予中は本文を複製しない。
+    const originalClone = global.structuredClone;
+    let clones = 0;
+    global.structuredClone = value => { clones++; return originalClone(value); };
+    try { await f.room.claimDelayNotifications(); } finally { global.structuredClone = originalClone; }
+    assert.equal(clones, 0);
+    assert.equal((await f.room.readFull(f.id)).thread.messages[0].deliveryDelayNotified, undefined);
+    f.state.time += 2000; f.state.reason = false; await f.room.pump();
+    assert.deepEqual(await f.room.claimDelayNotifications(), []);
+    assert.equal((await f.room.readFull(f.id)).thread.messages[0].deliveryDelayNotified, undefined);
+  });
+}
+test('#796 R1 起動中 → 入力待ちになった周期で一度だけ通知する', async t => {
+  const f = await restartWithOldMessage(t);
+  f.state.reason = 'starting'; await f.room.pump();
+  assert.deepEqual(await f.room.claimDelayNotifications(), []);
+  f.state.time += 2000; f.state.reason = 'waiting'; await f.room.pump();
+  assert.equal((await f.room.claimDelayNotifications()).length, 1);
+  assert.deepEqual(await f.room.claimDelayNotifications(), []);
+});
+test('#796 R1 読み込みから5分ちょうどは待ち、超過した周期で一度だけ通知する', async t => {
+  const f = await restartWithOldMessage(t);
+  f.state.reason = 'starting';
+  f.state.time += Delay.LONG; await f.room.pump();
+  assert.deepEqual(await f.room.claimDelayNotifications(), []);
+  f.state.time++; await f.room.pump();
+  assert.equal((await f.room.claimDelayNotifications()).length, 1);
+  assert.deepEqual(await f.room.claimDelayNotifications(), []);
+});
+for (const reason of ['waiting', 'error', 'input-not-empty', null]) {
+  test(`#796 R1 読み込み直後の ${reason} はすぐ一度通知する`, async t => {
+    const f = await restartWithOldMessage(t);
+    f.state.reason = reason; await f.room.pump();
+    assert.equal((await f.room.claimDelayNotifications()).length, 1);
+    assert.deepEqual(await f.room.claimDelayNotifications(), []);
+  });
+}
+test('#796 R1 起動中と入力待ちが混在すれば未配達の全員を本文に含め一度通知する', async t => {
+  const f = await restartWithOldMessage(t, '@ハル @ナツ 相談');
+  f.state.reasons = { a: 'starting', b: 'waiting' }; await f.room.pump();
+  const notices = await f.room.claimDelayNotifications();
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].targets.length, 2);
+  assert.match(delayBody(notices[0]), /@ナツ ほか1人にまだ届いていません/);
+  assert.deepEqual(await f.room.claimDelayNotifications(), []);
+});
+test('#796 R1 読み込みから5分超過後の常駐だけの再起動には猶予を設けない', async t => {
+  const f = await fixture(t);
+  await f.room.list();
+  f.state.time += Delay.LONG + 1;
+  const post = await f.room.post({ author: { kind: 'human' }, text: '@ハル 相談' });
+  f.state.reason = 'starting'; f.state.time += Delay.LONG + 1;
+  await f.room.pump();
+  assert.equal((await f.room.claimDelayNotifications()).length, 1);
+  assert.equal((await f.room.readFull(post.thread)).thread.messages[0].deliveryDelayNotified, true);
+  assert.deepEqual(await f.room.claimDelayNotifications(), []);
+});
+
+test('#796 R1 キャッシュ上限を超える起動待ちでも周期で本文の読み書き・複製が増えない', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 10; i++) await f.room.post({ author: { kind: 'human' }, text: `@ハル 相談${i}` });
+  f.state.time = 900000; await f.restart(); await f.room.list();
+  f.state.reason = 'starting';
+  const { saves, reads } = f.state;
+  const originalClone = global.structuredClone;
+  let clones = 0;
+  global.structuredClone = value => { clones++; return originalClone(value); };
+  try {
+    for (let i = 0; i < 5; i++) {
+      f.state.time += 2000; await f.room.pump();
+      assert.deepEqual(await f.room.claimDelayNotifications(), []);
+    }
+  } finally { global.structuredClone = originalClone; }
+  assert.equal(f.state.saves, saves); assert.equal(f.state.reads, reads); assert.equal(clones, 0);
+  assert.equal((await f.room.list()).threads.every(thread => thread.deliveryWaitCount === 1), true);
 });

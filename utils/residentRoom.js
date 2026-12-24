@@ -115,8 +115,12 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   // 要約（本文を含まない）。id → summarize() の結果。
   let summaries = new Map();
   const waitReasons = new Map(), delayCounts = new Map(), checkedThreads = new Set();
-  // 確認が済んだ宛先だけを公開し、再起動直後の古い未配達を即座に通知しない。
+  // 表示・操作は配達を確認した宛先だけにする。起動途中の通知は別の猶予で抑える。
   function waitEligible(d) { return waitReasons.has(d.to) && !isStopped(d.to) && waitReasons.get(d.to) !== 'stopped'; }
+  let loadedAt = null;
+  // 起動・復元中の一時状態で、一度きりの通知を使い切らない。
+  const startupReasons = new Set(['starting', 'not-found', 'handoff', 'unknown', 'busy']);
+  const notificationEligible = d => waitEligible(d) && (now() - loadedAt > Delay.LONG || !startupReasons.has(waitReasons.get(d.to)));
   function delayedCount(summary) {
     return summary.stopped || !checkedThreads.has(summary.id) ? 0 : (summary.deliveryWaits || []).filter(d => Delay.long(d, now())).length;
   }
@@ -272,6 +276,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       corrupt = new Set(result.corrupt);
       for (const id of result.temporary || []) unavailable.add(id);
       await Promise.all(result.threads.filter(item => item.sending).map(item => restoreSending(item.id)));
+      loadedAt = now();
       loaded = true;
       blocked = null;
       return null;
@@ -684,6 +689,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const notices = [];
     for (const summary of summaries.values()) {
       if (summary.stopped || !checkedThreads.has(summary.id) || summary.oldestDeliveryUnnotifiedAt === null || now() - summary.oldestDeliveryUnnotifiedAt <= Delay.LONG) continue;
+      // 猶予中の宛先しか無ければ、本文を読み込む・複製する前に見送る。
+      if (!summary.unread.some(notificationEligible)) continue;
       try {
         await exclusive(summary.id, async () => {
           const next = clone(await bodyOf(summary.id));
@@ -693,7 +700,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
           for (const m of next.messages) {
             if (m.author.kind !== 'human' || m.deliveryDelayNotified) continue;
             const targets = next.deliveries.filter(d => d.kind === 'message' && d.seq === m.seq && d.state === 'unread' && waitEligible(d) && Delay.long(d, now()) && agents.some(a => a.id === d.to) && isDeliverable(d, stopMark(d.to)));
-            if (!targets.length) continue;
+            if (!targets.some(notificationEligible)) continue;
             m.deliveryDelayNotified = true;
             claimed.push({ threadId: next.id, seq: m.seq, title: next.title, targets: targets.map(d => ({ name: residentName(next, d, agents), reason: waitReasons.get(d.to) })) });
           }

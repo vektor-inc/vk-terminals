@@ -15,7 +15,7 @@ function fixture(t, realEngine) {
     now: () => state.clock || Date.now(),
     files: (files = createRoomFiles(directory, { worker: false })), autoPump: false,
     listDefinitions: () => state.definitionsUnavailable ? null : ({ agents: state.agents }), isStopped: () => state.stopped, stopMark: () => state.stop,
-    canDeliver: async () => ({ ok: state.canDeliver }), maxRounds: () => 10,
+    canDeliver: async () => ({ ok: state.canDeliver, reason: state.deliveryReason || null }), maxRounds: () => 10,
     conversation: id => state.agents.some(a => a.id === id) ? state.record : null,
     deliver: async (id, text, options) => { state.deliveries.push({ id, text }); await state.beforeSubmit?.(); if (state.outcome?.status !== 'not-sent') options.onSubmitted(); await state.hook?.(); return state.outcome || { status: 'delivered' }; },
     responseReader: realEngine ? require('../utils/residentRoomNoReply').createResponseReader({ claudeDir: () => directory, codexDir: () => directory }) : {
@@ -161,7 +161,7 @@ test('送信できず未読に戻った頼み直しは、遅れた投稿で取�
   const d = tickets(await f.read(id))[0]; assert.equal(d.state, 'delivered'); assert.equal(d.noReply.state, 'resolved');
   assert.equal(f.state.deliveries.length, 2);
 });
-for (const engine of ['claude', 'codex']) test(`${engine}: 実読取で初回配達後の記録作成・再起動後の400KB・30秒経過を確認`, async t => {
+for (const engine of ['claude', 'codex']) test(`${engine}: 実読取で初回配達後の記録作成・再起動後の400KB・正常終了後のerrorを確認（A11）`, async t => {
   const f = fixture(t, engine); f.state.record = { engine, conversationId: null, definitionHash: 'same' };
   const id = (await f.post('@ハル 相談')).thread; await f.room.pump();
   const d = tickets(await f.read(id))[0]; assert.equal(d.noReply.state, 'watching');
@@ -174,8 +174,11 @@ for (const engine of ['claude', 'codex']) test(`${engine}: 実読取で初回配
     .replaceAll('123456abcdef', d.noReply.nonce).replaceAll(uuid(786), id);
   fs.writeFileSync(path.join(dir, engine === 'claude' ? `${cid}.jsonl` : `rollout-test-${cid}.jsonl`), JSON.stringify({ type: 'padding', text: 'x'.repeat(400000) }) + '\n' + rows, { mode: 0o600 });
   await f.restart(); await f.room.pump(); assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  // 正常終了を記録した後の異常でも、その証拠と本文を失わない。
+  f.state.record.status = 'error'; f.state.canDeliver = false; f.state.deliveryReason = 'error';
   await f.room.pump(); const final = tickets(await f.read(id))[0].noReply;
   assert.equal(final.state, 'missing'); assert.equal(final.conversationId, cid); assert.ok(final.fileIdentity);
+  assert.ok((await f.action(id, 1, 'read')).text);
 });
 
 test('create_issue は開始では解決せず、結果の発言を保存するときに解決する', async t => {
@@ -285,5 +288,81 @@ test('初回送信中の復元も確認不能になり、観測票が残り続�
     const thread = await files.read(id); thread.deliveries[0].state = 'sending'; await files.save(thread);
   });
   const d = tickets(await f.read(id))[0]; assert.equal(d.state, 'unconfirmed'); assert.equal(d.noReply.state, 'unknown');
+  assert.equal((await f.action(id, 1, 'dismiss')).ok, true);
+});
+
+// #786 A11: 復元失敗を含む異常のままでも、配達済みの観測票を終える。
+for (const retry of [false, true]) for (const reason of ['launch-failed', 'restore-failed', 'duplicate-panes']) for (const evidence of ['watching', 'missing', 'unknown']) test(`A11: ${retry ? '頼み直し' : '初回'} / ${reason} / 終了証拠 ${evidence}`, async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump();
+  if (retry) {
+    f.state.result = 'missing'; await f.room.pump();
+    assert.equal((await f.action(id, 1, 'retry')).ok, true);
+    f.state.result = 'watching'; await f.room.pump();
+  }
+  f.state.record.status = 'error'; f.state.record.reason = reason;
+  f.state.record.ownershipPending = reason !== 'launch-failed';
+  f.state.canDeliver = false; f.state.deliveryReason = 'error'; f.state.result = evidence;
+  await f.room.pump();
+  const expected = evidence === 'missing' ? 'missing' : 'unknown';
+  let d = tickets(await f.read(id))[0];
+  assert.equal(d.state, 'delivered'); assert.equal(d.noReply.state, expected);
+  assert.equal(d.noReply.attempt, retry ? 2 : 1);
+  assert.equal(f.state.record.status, 'error');
+  if (evidence === 'missing') assert.equal((await f.action(id, 1, 'read')).text, '内緒の最後の応答');
+  await f.room.pump(); d = tickets(await f.read(id))[0];
+  assert.equal(d.noReply.state, expected);
+  assert.equal((await f.action(id, 1, 'dismiss')).ok, true);
+});
+
+// #786 A15: スレッド停止は応答処理の中断ではない。stop・配達・観測を順に通す。
+for (const retry of [false, true]) for (const timing of ['responding', 'after-submit']) test(`A15: ${retry ? '頼み直し' : '初回'} / ${timing} で停止しても正常終了を読める`, async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  if (retry) {
+    await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+    assert.equal((await f.action(id, 1, 'retry')).ok, true); f.state.result = 'watching';
+  }
+  if (timing === 'after-submit') f.state.hook = () => f.room.stop(id);
+  await f.room.pump();
+  if (timing === 'responding') assert.equal((await f.room.stop(id)).ok, true);
+  f.state.canDeliver = false; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  f.state.result = 'missing'; f.state.canDeliver = true; await f.room.pump();
+  const d = tickets(await f.read(id))[0];
+  assert.equal(d.state, 'delivered'); assert.equal(d.noReply.state, 'missing');
+  assert.equal((await f.action(id, 1, 'read')).text, '内緒の最後の応答');
+  assert.equal((await f.action(id, 1, 'retry')).ok, false);
+  assert.equal(f.state.deliveries.length, retry ? 2 : 1);
+});
+test('A15: 頼み直し送信前の停止は配達を取り下げ、以前の案内へ戻す', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  assert.equal((await f.action(id, 1, 'retry')).ok, true);
+  assert.equal((await f.room.stop(id)).ok, true); await f.room.pump();
+  const d = tickets(await f.read(id))[0];
+  assert.equal(d.state, 'dropped'); assert.equal(d.noReply.state, 'missing');
+  assert.equal(f.state.deliveries.length, 1);
+  assert.equal((await f.action(id, 1, 'retry')).ok, false);
+  assert.equal((await f.action(id, 1, 'dismiss')).ok, true);
+});
+
+for (const reason of ['not-found', 'starting', 'handoff', 'busy', 'waiting', 'input-not-empty', 'unknown']) test(`A11: ${reason}は長時間でも待ち、解消後に終了証拠で確定する`, async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump(); f.state.clock = Date.now();
+  f.state.canDeliver = false; f.state.deliveryReason = reason; f.state.result = 'missing';
+  await f.room.pump(); f.state.clock += 86400000; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  f.state.canDeliver = true; f.state.deliveryReason = null; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'missing');
+});
+test('A15: 停止スレッドでも配達済み応答の終了証拠が無ければ入力待ち5分で確認不能', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump(); await f.room.stop(id);
+  f.state.clock = Date.now(); await f.room.pump();
+  f.state.clock += 299999; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  f.state.clock++; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'unknown');
+  assert.equal((await f.action(id, 1, 'retry')).ok, false);
   assert.equal((await f.action(id, 1, 'dismiss')).ok, true);
 });

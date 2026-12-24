@@ -870,7 +870,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
           let state = 'watching';
           const definitions = listDefinitions();
           // 削除後は運用記録も消えるため、定義の削除を先に判定する。
-          if ((definitions && !definitions.agents.some(a => a.id === d.to)) || next.stopped || isStopped(d.to) || (d.stop || 0) !== stopMark(d.to)
+          if ((definitions && !definitions.agents.some(a => a.id === d.to)) || isStopped(d.to) || (d.stop || 0) !== stopMark(d.to)
             || (record && (record.engine !== o.engine || (o.conversationId && record.conversationId !== o.conversationId) || (record.definitionHash || '') !== o.definitionHash))) state = 'unknown';
           else {
             let idle = false;
@@ -882,8 +882,10 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
               try { result = responseReader.read(o, next.id, { conversationId: o.conversationId || record.conversationId }); } catch (error) { warn('Resident response read:', error.message); }
             }
             if (result.binding && (!o.conversationId || !o.fileIdentity)) { Object.assign(o, result.binding); changed = true; }
+            // 異常停止後は入力待ちにならない。先に読んだ正常終了の証拠を優先する。
             if (result.state === 'unknown') state = 'unknown';
-            else if (result.state === 'missing' && idle) { state = 'missing'; o.hasText = !!result.text; }
+            else if (result.state === 'missing' && (idle || record?.status === 'error')) { state = 'missing'; o.hasText = !!result.text; }
+            else if (record?.status === 'error') state = 'unknown';
             else if (idle && now() - responseIdleSince.get(o.nonce) >= 5 * 60 * 1000) state = 'unknown';
           }
           if (state !== o.state) { responseIdleSince.delete(o.nonce); NoReply.transition(d, state); changed = true; }

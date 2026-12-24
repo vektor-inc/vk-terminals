@@ -606,19 +606,35 @@ function findPaneInputBounds(lines, engine) {
   const prompt = engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/;
   const option = engine === 'claude' ? /^❯[ \t]*(?:\d+\.[ \t]|(?:Yes|No|Allow|Deny)\b)/ : /^›[ \t]*\d+\.[ \t]/;
   const border = /^[─━]{3,}[ \t]*$/;
+  // Codex の番号付きの行は、下に案内行があり、確定・取消の案内が無ければ下書き。
+  let paragraph = lines.length;
+  while (paragraph > 0 && lines[paragraph - 1].trim()) paragraph--;
+  const hasStatusLine = engine === 'codex' && paragraph > 0 && paragraph < lines.length
+    && !/(?:^|[|·])[ \t]*(?:(?:press[ \t]+)?enter|esc)[ \t]/im.test(lines.slice(-15).join('\n'));
   let closing = -1;
   let inputIndex = -1;
+  let framed = false;
+  let promptIndex = -1;
+  let promptClosing = -1;
   // 後ろから一度だけ調べ、選択行と罫線内の下書きを分ける。
   for (let index = lines.length - 1; index >= 0; index--) {
     if (border.test(lines[index])) closing = index;
-    const boxed = engine === 'claude' && closing > index && border.test(lines[index - 1] || '');
-    if (prompt.test(lines[index]) && (boxed || !option.test(lines[index]))) {
+    if (!prompt.test(lines[index])) continue;
+    if (promptIndex < 0) { promptIndex = index; promptClosing = closing; }
+    // 上罫線の右端には会話の名前が入ることがある。
+    const boxed = engine === 'claude' && closing > index && /[─━][ \t]*$/.test(lines[index - 1] || '');
+    if (boxed || (hasStatusLine && index < paragraph) || !option.test(lines[index])) {
       inputIndex = index;
+      framed = boxed;
       break;
     }
   }
-  if (inputIndex < 0) return { inputIndex, dialogStart: 0, footerStart: 0 };
-  if (closing > inputIndex) return { inputIndex, dialogStart: closing + 1, footerStart: closing + 1 };
+  // フッターは、選択行も含む最後の入力記号の行より下から求める。
+  const promptBlank = lines.findLastIndex((line, index) => index > promptIndex && !line.trim());
+  const footerStart = promptIndex < 0 ? 0 : promptClosing > promptIndex ? promptClosing + 1
+    : promptBlank >= 0 ? promptBlank + 1 : lines.length;
+  if (inputIndex < 0) return { inputIndex, dialogStart: 0, footerStart };
+  if (framed) return { inputIndex, dialogStart: closing + 1, footerStart };
 
   // 罫線がない入力欄の字下げと空行をまとめて読む。
   let dialogStart = inputIndex + 1;
@@ -631,7 +647,6 @@ function findPaneInputBounds(lines, engine) {
     else if (!/^[ \t]+[^\s›]/.test(lines[index])) onlyContinuation = false;
   }
   if (engine === 'codex' && onlyContinuation) dialogStart = Math.max(dialogStart, lastBlank + 1);
-  const footerStart = lastBlank > inputIndex ? lastBlank + 1 : lines.length;
   return { inputIndex, dialogStart, footerStart };
 }
 
@@ -658,6 +673,9 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
     const { dialogStart } = findPaneInputBounds(lines, engine);
     return findStructuralWaitingMatch(lines.slice(dialogStart).join('\n'));
   };
+  // 新着分は入力記号の無い断片になりうるため、現在画面でも確認画面が見えることを条件にする。
+  const liveDialog = findDialog(trimmedLiveScreen);
+  const dialog = buffers.quiescent || liveDialog === null ? liveDialog : findDialog(selected);
   const liveLines = live.split('\n');
   const { footerStart } = findPaneInputBounds(liveLines, engine);
   const tail = liveLines.slice(Math.max(liveLines.length - 12, footerStart)).join('\n');
@@ -665,12 +683,11 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
   const spinner = /^(?:[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)|[·*][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)[ \t]*(?:\((?:\d+[hms]\b|esc\b|running\b)|$))/m;
   const codexWorking = /^[◦•][ \t]+[^\n(]*\([^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
   if (interrupt.test(tail) || spinner.test(live) || (engine === 'codex' && codexWorking.test(live))) {
-    return findDialog(buffers.quiescent ? trimmedLiveScreen : selected) || '';
+    return dialog || '';
   }
 
   // 発言者による補正は、生存を確認できた世代だけに適用する。
   if (agentLifecycleState !== 'running') return selected;
-  const dialog = findDialog(buffers.quiescent ? trimmedLiveScreen : selected);
   if (dialog !== null) return dialog;
 
   // 下端の入力欄とフッターを除いてから、会話の範囲を読む。

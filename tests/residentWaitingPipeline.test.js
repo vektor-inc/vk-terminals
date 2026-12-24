@@ -939,8 +939,8 @@ const draftShapes = [
   ['空行記号', '確認用\n\n  [y/N]'],
   ['空欄', ''],
 ];
-function draftInput(engine, body) {
-  return engine === 'claude' ? `────────\n❯ ${body}\n────────\n  ? for shortcuts`
+function draftInput(engine, body, space = ' ', top = '────────') {
+  return engine === 'claude' ? `${top}\n❯${space}${body}\n────────\n  ? for shortcuts`
     : `› ${body}\n\n  ? for shortcuts`;
 }
 for (const engine of ['claude', 'codex']) {
@@ -998,6 +998,153 @@ for (const engine of ['claude', 'codex']) {
           });
         }
       }
+    }
+  }
+}
+
+// #789: 番号付きの下書きと、返答後の案内を交互に照合する。
+for (const [shape, body] of [
+  ['番号と記号', '1. 表示を直す\n  2. [y/N] の表示を直す'],
+  ['番号と案内', '1. 表示を直す\n  2. Esc to cancel の表示を直す'],
+  ['番号と中断文', '1. 表示を直す\n  esc to interrupt の表示を直す'],
+  ['番号と省略文', '1. 表示を直す\n  esc to inte… の表示を直す'],
+]) {
+  for (const blanks of [0, 30]) for (const working of [false, true]) {
+    for (const answer of [false, true]) {
+      test(`境界受理表 G1 I1: ${shape} 空行=${blanks} 作業=${working} 返答=${answer}`, () => {
+        const screen = `• ${answer ? 'ご確認をお願いします。' : '結果をまとめました。'}\n`
+          + (working ? '◦ Working (5s • esc to interrupt)\n' : '')
+          + draftInput('codex', body) + '\n'.repeat(blanks);
+        const { pane, context, setNow } = pipeline(screen);
+        let beeps = 0;
+        context.isPaneDisplayWaiting = t => t.waiting;
+        context.shouldBeepForPaneWaiting = require('../renderer/statusState').shouldBeepForPaneWaiting;
+        context.VKShell = { beep: () => beeps++ };
+        for (let step = 0; step < 6; step++) {
+          const now = 10000 + step * 10000;
+          setNow(now);
+          pane.lastOutputTime = step % 2 ? now - 1 : 0;
+          pane.recentLines = screen;
+          context.checkWaiting('pane');
+          assert.equal(pane.waiting, answer && !working);
+          assert.equal(pane.structuralWaiting, false);
+        }
+        if (working || !answer) assert.equal(beeps, 0);
+      });
+    }
+  }
+}
+
+// #789: 発言の後にある確認画面の区切りを照合する。
+for (const engine of ['claude', 'codex']) for (const blanks of [0, 30]) {
+  for (const working of [false, true]) {
+    test(`境界受理表 J1: ${engine} 空行=${blanks} 作業=${working}`, () => {
+      const prompt = engine === 'claude' ? '❯' : '›';
+      const ai = engine === 'claude' ? '⏺' : '•';
+      const work = engine === 'claude' ? '✻ Thinking…' : '◦ Working (5s • esc to interrupt)';
+      const screen = `${prompt} 調査してください\n${ai} 調べます。\n`
+        + (working ? work + '\n' : '')
+        + `${prompt} 1. Yes\n  2. No\nEsc to cancel\n────────` + '\n'.repeat(blanks);
+      const { pane, context, setNow } = pipeline(screen);
+      pane.engine = engine;
+      for (let step = 0; step < 6; step++) {
+        const now = 10000 + step * 10000;
+        setNow(now);
+        pane.lastOutputTime = step % 2 ? now - 1 : 0;
+        pane.recentLines = screen;
+        context.checkWaiting('pane');
+        assert.equal(pane.waiting, true);
+        assert.equal(pane.structuralWaiting, true);
+      }
+    });
+  }
+}
+
+// #789: 現在画面と描き直しの断片を組み合わせる。
+for (const engine of ['claude', 'codex']) for (const quote of ['[y/N]', 'Esc to cancel', 'Allow this edit']) {
+  for (const blanks of [0, 30]) {
+    test(`境界受理表 J2: ${engine} ${quote} 空行=${blanks}`, () => {
+      const ai = engine === 'claude' ? '⏺' : '•';
+      const work = engine === 'claude' ? '✻ Thinking…' : '◦ Working (5s • esc to interrupt)';
+      const screen = `${ai} 調べます。\n${work}\n${draftInput(engine, '確認用\n  ' + quote)}`;
+      const { pane, context, setLive, setNow } = pipeline(screen);
+      pane.engine = engine;
+      let beeps = 0;
+      context.isPaneDisplayWaiting = t => t.waiting;
+      context.shouldBeepForPaneWaiting = require('../renderer/statusState').shouldBeepForPaneWaiting;
+      context.VKShell = { beep: () => beeps++ };
+      for (let step = 0; step < 6; step++) {
+        const now = 10000 + step * 10000;
+        setNow(now);
+        pane.lastOutputTime = step % 2 ? now - 1 : 0;
+        pane.recentLines = '  ' + quote;
+        context.checkWaiting('pane');
+        assert.equal(pane.waiting, false);
+        assert.equal(pane.structuralWaiting, false);
+      }
+      assert.equal(beeps, 0);
+      const dialog = `${work}\nOverwrite? [y/N]` + '\n'.repeat(blanks);
+      setLive(dialog);
+      pane.waitingLines = dialog;
+      pane.recentLines = 'Overwrite? [y/N]';
+      setNow(80000);
+      pane.lastOutputTime = 79999;
+      context.checkWaiting('pane');
+      assert.equal(pane.waiting, true);
+      assert.equal(pane.structuralWaiting, true);
+    });
+  }
+}
+
+// #789: 保存済み画面の空白と上罫線をそのまま使う。
+for (const file of fs.readdirSync(path.join(__dirname, 'fixtures/pane-send')).filter(file => /^claude.*\.json$/.test(file))) {
+  const fixture = require('./fixtures/pane-send/' + file);
+  const lines = (fixture.screen ?? fixture.lines.map(line => line.text).join('\n')).trimEnd().split('\n');
+  const index = lines.findLastIndex(line => /^❯/.test(line));
+  if (index < 0) continue;
+  for (const space of ['\u00a0', ' ']) for (const working of [false, true]) {
+    test(`境界受理表 J3: ${file} 空白=${space.charCodeAt(0)} 作業=${working}`, () => {
+      assert.equal(lines[index][1], '\u00a0');
+      const screen = '⏺ 結果をまとめました。\n' + (working ? '✻ Thinking…\n' : '')
+        + draftInput('claude', '1. 表示を直す\n  2. [y/N] の表示を直す', space, lines[index - 1]);
+      const { pane, context, setNow } = pipeline(screen);
+      pane.engine = 'claude';
+      for (let step = 0; step < 6; step++) {
+        const now = 10000 + step * 10000;
+        setNow(now);
+        pane.lastOutputTime = step % 2 ? now - 1 : 0;
+        pane.recentLines = screen;
+        context.checkWaiting('pane');
+        assert.equal(pane.waiting, false);
+        assert.equal(pane.structuralWaiting, false);
+      }
+    });
+  }
+}
+
+// #789: Codex の保存済み通常画面に案内付き下書きを組み合わせる。
+for (const file of fs.readdirSync(path.join(__dirname, 'fixtures/pane-send')).filter(file => /^codex.*\.json$/.test(file) && file !== 'codex-question-live.json')) {
+  const fixture = require('./fixtures/pane-send/' + file);
+  const lines = (fixture.screen ?? fixture.lines.map(line => line.text).join('\n')).trimEnd().split('\n');
+  const index = lines.findLastIndex(line => /^›/.test(line));
+  for (const quote of ['[y/N]', 'Esc to cancel']) for (const blanks of [0, 30]) {
+    for (const working of [false, true]) {
+      test(`保存下書き受理表: ${file} ${quote} 空行=${blanks} 作業=${working}`, () => {
+        assert.ok(index >= 0);
+        const screen = lines.slice(0, index).join('\n') + '\n• 結果をまとめました。\n'
+          + (working ? '◦ Working (5s • esc to interrupt)\n' : '')
+          + draftInput('codex', `1. 表示を直す\n  2. ${quote} の表示を直す`) + '\n'.repeat(blanks);
+        const { pane, context, setNow } = pipeline(screen);
+        for (let step = 0; step < 6; step++) {
+          const now = 10000 + step * 10000;
+          setNow(now);
+          pane.lastOutputTime = step % 2 ? now - 1 : 0;
+          pane.recentLines = screen;
+          context.checkWaiting('pane');
+          assert.equal(pane.waiting, false);
+          assert.equal(pane.structuralWaiting, false);
+        }
+      });
     }
   }
 }

@@ -927,3 +927,77 @@ for (const [engine, file] of [
     }
   }
 }
+
+// #789: 入力欄の受理表を静止・出力中で交互に照合する。
+const draftShapes = [
+  ['1行', '確認用の下書き'],
+  ['続き行案内', '確認用\n  Esc to cancel'],
+  ['続き行記号', '確認用\n  [y/N]'],
+  ['番号', '1. 表示を直す\n  2. テストを足す'],
+  ...['Yes', 'No', 'Allow', 'Deny'].map(word => [word, `${word}, go ahead`]),
+  ['空行案内', '確認用\n\n  Esc to cancel'],
+  ['空行記号', '確認用\n\n  [y/N]'],
+  ['空欄', ''],
+];
+function draftInput(engine, body) {
+  return engine === 'claude' ? `────────\n❯ ${body}\n────────\n  ? for shortcuts`
+    : `› ${body}\n\n  ? for shortcuts`;
+}
+for (const engine of ['claude', 'codex']) {
+  const ai = engine === 'claude' ? '⏺' : '•';
+  const work = engine === 'claude' ? '✻ Thinking…' : '◦ Working (5s • esc to interrupt)';
+  for (const [shape, body] of draftShapes) {
+    for (const blanks of [0, 30]) {
+      for (const working of [false, true]) {
+        test(`入力欄受理表: ${engine} ${shape} 空行=${blanks} 作業=${working}`, () => {
+          const screen = `${ai} 結果をまとめました。\n${working ? work + '\n' : ''}${draftInput(engine, body)}` + '\n'.repeat(blanks);
+          const { pane, context, setNow } = pipeline(screen);
+          pane.engine = engine;
+          for (let step = 0; step < 6; step++) {
+            const now = 10000 + step * 10000;
+            setNow(now);
+            pane.lastOutputTime = step % 2 ? now - 1 : 0;
+            pane.recentLines = screen;
+            context.checkWaiting('pane');
+            assert.equal(pane.waiting, false);
+            assert.equal(pane.structuralWaiting, false);
+          }
+        });
+      }
+    }
+  }
+  const dialogs = [
+    ...structuralRangeDialogs,
+    { name: '罫線直後の番号', screen: `────────\n${engine === 'claude' ? '❯' : '›'} 1. Yes\n  2. No\nEsc to cancel` },
+    ...(engine === 'codex' ? require('./fixtures/codexQuestionScreens').filter(row => row.accept) : []),
+  ];
+  const predecessors = [...draftShapes, ['別の確認', ''], ['通常画面', '']];
+  for (const dialog of dialogs) {
+    for (const [shape, body] of predecessors) {
+      for (const blanks of [0, 30]) {
+        for (const working of [false, true]) {
+          test(`確認受理表: ${engine} ${dialog.name} 前=${shape} 空行=${blanks} 作業=${working}`, () => {
+            const previous = shape === '別の確認' ? 'Allow this edit' : `${ai} 結果をまとめました。\n${draftInput(engine, body)}`;
+            const { pane, context, setLive, setNow } = pipeline(previous);
+            pane.engine = engine;
+            pane.recentLines = previous;
+            context.checkWaiting('pane');
+            const screen = (working ? work + '\n' : '') + dialog.screen + '\n'.repeat(blanks);
+            setLive(screen);
+            // 現在画面と独立に、履歴末尾には直前の入力欄を保持する。
+            pane.waitingLines = screen + '\n' + draftInput(engine, body);
+            for (let step = 0; step < 6; step++) {
+              const now = 20000 + step * 10000;
+              setNow(now);
+              pane.lastOutputTime = step % 2 ? now - 1 : 0;
+              pane.recentLines = screen;
+              context.checkWaiting('pane');
+              assert.equal(pane.waiting, true);
+              assert.equal(pane.structuralWaiting, true);
+            }
+          });
+        }
+      }
+    }
+  }
+}

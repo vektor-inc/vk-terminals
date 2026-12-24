@@ -601,6 +601,40 @@ function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer, liveScreen =
   return (quiescent ? fullBuffer : recentBuffer) || '';
 }
 
+// 入力欄の開始・続き行・閉じ罫線を、構造判定とフッター判定で共有する。
+function findPaneInputBounds(lines, engine) {
+  const prompt = engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/;
+  const option = engine === 'claude' ? /^❯[ \t]*(?:\d+\.[ \t]|(?:Yes|No|Allow|Deny)\b)/ : /^›[ \t]*\d+\.[ \t]/;
+  const border = /^[─━]{3,}[ \t]*$/;
+  let closing = -1;
+  let inputIndex = -1;
+  // 後ろから一度だけ調べ、選択行と罫線内の下書きを分ける。
+  for (let index = lines.length - 1; index >= 0; index--) {
+    if (border.test(lines[index])) closing = index;
+    const boxed = engine === 'claude' && closing > index && border.test(lines[index - 1] || '');
+    if (prompt.test(lines[index]) && (boxed || !option.test(lines[index]))) {
+      inputIndex = index;
+      break;
+    }
+  }
+  if (inputIndex < 0) return { inputIndex, dialogStart: 0, footerStart: 0 };
+  if (closing > inputIndex) return { inputIndex, dialogStart: closing + 1, footerStart: closing + 1 };
+
+  // 罫線がない入力欄の字下げと空行をまとめて読む。
+  let dialogStart = inputIndex + 1;
+  while (dialogStart < lines.length && /^[ \t]+\S/.test(lines[dialogStart])
+    && !/^[ \t]*[›❯]/.test(lines[dialogStart])) dialogStart++;
+  let lastBlank = inputIndex;
+  let onlyContinuation = true;
+  for (let index = inputIndex + 1; index < lines.length; index++) {
+    if (!lines[index].trim()) lastBlank = index;
+    else if (!/^[ \t]+[^\s›]/.test(lines[index])) onlyContinuation = false;
+  }
+  if (engine === 'codex' && onlyContinuation) dialogStart = Math.max(dialogStart, lastBlank + 1);
+  const footerStart = lastBlank > inputIndex ? lastBlank + 1 : lines.length;
+  return { inputIndex, dialogStart, footerStart };
+}
+
 // 表示判定だけを現在の AI 画面で補正する。公開の文章パターンは変更しない（#789）。
 function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState, liveScreen, ...buffers }) {
   const selected = selectWaitingBuffer({ ...buffers, liveScreen });
@@ -618,23 +652,14 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
   if (lastResponse) live = live.slice(lastResponse.index);
   // 作業行は最新の返答以降、中断案内は入力欄の下のフッターから読む。
   const prompt = engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/;
-  // 現在の入力欄より後だけで確認画面を探す。選択行は入力欄に数えない。
-  const option = /^[›❯][ \t]*(?:\d+\.[ \t]|(?:Yes|No|Allow|Deny)\b)/;
+  // 現在の入力欄全体を除いて確認画面を探す。
   const findDialog = (text) => {
     const lines = text.trimEnd().split('\n');
-    const inputIndex = lines.findLastIndex(line => prompt.test(line) && !option.test(line));
-    return findStructuralWaitingMatch(lines.slice(inputIndex + 1).join('\n'));
+    const { dialogStart } = findPaneInputBounds(lines, engine);
+    return findStructuralWaitingMatch(lines.slice(dialogStart).join('\n'));
   };
   const liveLines = live.split('\n');
-  const promptIndex = liveLines.findLastIndex(line => prompt.test(line));
-  let footerStart = promptIndex + 1;
-  // 行頭の罫線で入力欄を閉じる。字下げした罫線は下書きに含む。
-  if (promptIndex >= 0) {
-    const borderIndex = liveLines.findIndex((line, index) => index > promptIndex && /^[─━]{3,}[ \t]*$/.test(line));
-    // 罫線のない入力欄は、最後の空行より下をフッターとする。
-    const blankIndex = liveLines.findLastIndex((line, index) => index > promptIndex && !line.trim());
-    footerStart = borderIndex >= 0 ? borderIndex + 1 : blankIndex >= 0 ? blankIndex + 1 : liveLines.length;
-  }
+  const { footerStart } = findPaneInputBounds(liveLines, engine);
   const tail = liveLines.slice(Math.max(liveLines.length - 12, footerStart)).join('\n');
   const interrupt = /^[ \t]*(?:(?:⏵⏵|⏸|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*(?:interrupt|[a-z]*…)/im;
   const spinner = /^(?:[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)|[·*][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)[ \t]*(?:\((?:\d+[hms]\b|esc\b|running\b)|$))/m;
@@ -645,7 +670,8 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
 
   // 発言者による補正は、生存を確認できた世代だけに適用する。
   if (agentLifecycleState !== 'running') return selected;
-  if (findDialog(selected) !== null) return selected;
+  const dialog = findDialog(buffers.quiescent ? trimmedLiveScreen : selected);
+  if (dialog !== null) return dialog;
 
   // 下端の入力欄とフッターを除いてから、会話の範囲を読む。
   const full = buffers.fullBuffer || '';

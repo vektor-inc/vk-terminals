@@ -21,6 +21,8 @@
 
 - [ 不具合修正 ] 手の空いた常駐エージェントへの相談ルーム・見守りの知らせが、報告文や Claude Code の管理用プロセスによって届かなくなる問題を修正（[#788](https://github.com/vektor-inc/vk-terminals/issues/788)）
 
+- [ 不具合修正 ] AI の作業中に過去の会話や利用者の発言へ反応して入力待ち表示と通知音が繰り返される問題を修正（[#789](https://github.com/vektor-inc/vk-terminals/issues/789)）
+
 - [ 開発環境 ] Linux の protected-sync テストで能力 API の確認が失敗する問題を修正（[#775](https://github.com/vektor-inc/vk-terminals/issues/775)）
 
 ## 1.119.2

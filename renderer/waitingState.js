@@ -601,6 +601,49 @@ function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer, liveScreen =
   return (quiescent ? fullBuffer : recentBuffer) || '';
 }
 
+// 表示判定だけを現在の AI 画面で補正する。公開の文章パターンは変更しない（#789）。
+function selectPaneWaitingBuffer({ engine, liveScreen, ...buffers }) {
+  const selected = selectWaitingBuffer({ ...buffers, liveScreen });
+  if (!['claude', 'codex'].includes(engine) || !liveScreen) return selected;
+
+  // 質問 UI にも中断案内があるため、構造的な待ちを先に通す。
+  if (hasCodexQuestionUi(liveScreen)) return liveScreen;
+  let tail = liveScreen.trimEnd().split('\n').slice(-12).join('\n');
+  // 画面内でも、新しい返答より前のスピナーは過去の作業表示。
+  const lastResponse = [...tail.matchAll(/^[ \t]*[●⏺•][ \t]+/gm)].at(-1);
+  if (lastResponse) tail = tail.slice(lastResponse.index);
+  const interrupt = /^[ \t]*(?:(?:⏵⏵|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*int(?:errupt|[a-z]*…)/im;
+  const spinner = /^[ \t]*[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*(?:…|\.\.\.)/m;
+  const codexWorking = /^[ \t]*◦[ \t]+[^\n]*\([^\n]*esc\s*to\s*int(?:errupt|[a-z]*…)/im;
+  if (interrupt.test(tail) || spinner.test(tail) || codexWorking.test(tail)) {
+    return findStructuralWaitingMatch(buffers.quiescent ? liveScreen : selected) || '';
+  }
+
+  if (findStructuralWaitingMatch(selected) !== null) return selected;
+
+  // 返答全体は履歴から読む。下端だけでは、長い最終返答の確認文を失う。
+  // 発言者の区切りが不明な画面には手を加えず、見逃しを増やさない。
+  const full = buffers.fullBuffer || '';
+  const assistant = engine === 'claude' ? /^[ \t]*[●⏺][ \t]+/gm : /^[ \t]*•[ \t]+/gm;
+  const responses = [...full.matchAll(assistant)];
+  const user = engine === 'claude' ? /^[ \t]*❯[ \t]+\S/gm : /^[ \t]*›[ \t]+\S/gm;
+  if (!responses.length) return user.test(full) ? '' : selected;
+  const start = responses.at(-1).index;
+  let response = full.slice(start);
+  // 入力欄とフッターは返答ではない。Claude Code は罫線、Codex は下端の入力欄で区切る。
+  const input = engine === 'claude'
+    ? /\n[ \t]*[─━]{3,}[^\n]*\n[ \t]*❯/
+    : /\n[ \t]*›[^\n]*(?:\n[ \t]+[^\n]*|\n)*$/;
+  const prompt = input.exec(response);
+  if (prompt) response = response.slice(0, prompt.index);
+  // 次の利用者の発言があれば、直前の AI の確認文は過去の会話。
+  user.lastIndex = 0;
+  if (user.test(response)) return '';
+  if (buffers.quiescent) return response;
+  // 非静止時に履歴を復活させると #352 の解除を妨げるため、新着分だけを使う。
+  return selected && containsIgnoringWhitespace(response, selected) ? selected : '';
+}
+
 // 入力待ちへの入力で表示用 lastLines を空にしたあと、/api/states に返す画面を決める（issue #623）。
 //   表示用 lastLines と判定用 waitingLines は入力時に空にする（古い確認画面で入力待ちが再点灯しないように）。
 //   一方、入力を受けたアプリが画面を描き直さないと、画面には確認画面が残ったまま lastLines は
@@ -1139,6 +1182,7 @@ return {
   sameIgnoringWhitespace,
   selectReportedScreen,
   selectWaitingBuffer,
+  selectPaneWaitingBuffer,
   shouldBeepForWaiting,
   stripVolatileForKey,
   waitingCheckDelayMs,

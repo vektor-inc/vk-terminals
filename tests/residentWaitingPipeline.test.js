@@ -25,7 +25,7 @@ function pipeline(screen) {
     scheduleWaitingCheck() {} };
   vm.createContext(context);
   vm.runInContext(source.slice(start, end), context);
-  return { pane, context, updates, setNow: value => { now = value; }, setLive: screen => { live = screen.split('\n'); } };
+  return { pane, context, updates, setNow: value => { now = value; }, setLive: screen => { live = screen.split('\n'); pane.term.rows = live.length; } };
 }
 
 test('質問の実画面を判定・管理ペイン判定・状態更新へ渡し、回答後に待ちを解く', () => {
@@ -119,3 +119,139 @@ for (const { name, screen, accept } of positions) {
     }
   });
 }
+
+
+// #789: renderer の静止・再開を繰り返し、表示と通知の入口を通す。
+const claudeInput = '\n────────────────────\n❯ \n────────────────────\n⏵⏵ bypass permissions on';
+for (const footer of [
+  'esc to interrupt',
+  '⏵⏵ bypass permissions on · esc to inte…',
+  '✻ Thinking…',
+  '✽ Working… (2s · ↓ 42 tokens)',
+]) {
+  test(`作業中は停止と再開を繰り返しても待ちと通知が発生しない: ${footer}`, () => {
+    const screen = '❯ 入力待ちになるのはなぜ？\n⏺ 過去のマージ判断待ちを調査します。\n' + footer;
+    const { pane, context, setNow } = pipeline(screen);
+    pane.engine = 'claude';
+    let beeps = 0;
+    context.isPaneDisplayWaiting = t => t.waiting;
+    context.shouldBeepForPaneWaiting = require('../renderer/statusState').shouldBeepForPaneWaiting;
+    context.VKShell = { beep: () => beeps++ };
+    for (let cycle = 1; cycle <= 4; cycle++) {
+      for (const stopped of [true, false]) {
+        setNow(cycle * 10000 + (stopped ? 2000 : 3000));
+        pane.lastOutputTime = cycle * 10000 + (stopped ? 0 : 3000);
+        pane.recentLines = '進捗を更新中';
+        context.checkWaiting('pane');
+        assert.equal(pane.waiting, false, `cycle=${cycle}, stopped=${stopped}`);
+      }
+    }
+    assert.equal(beeps, 0);
+  });
+}
+
+for (const engine of ['claude', 'codex']) {
+  const user = engine === 'claude' ? '❯' : '›';
+  const assistant = engine === 'claude' ? '⏺' : '•';
+  const input = engine === 'claude' ? claudeInput : '\n› Ask Codex to do anything\n  ? for shortcuts';
+  test(`利用者と過去の発言を除き、長い最終返答とリサイズを検出する: ${engine}`, () => {
+    const history = `${assistant} マージ判断待ちです。\n${user} 入力待ちになるのはなぜ？ ご確認をお願いします、という発言も調べてください。\n`;
+    const answer = `${assistant} 原因を修正しました。\n` + '検証結果です。\n'.repeat(35);
+    const { pane, context, setLive } = pipeline(history + answer + input);
+    pane.engine = engine;
+    pane.lastOutputTime = 0;
+    context.checkWaiting('pane');
+    assert.equal(pane.waiting, false);
+    // 確認文が下端から離れていても、最新の返答全体から拾う。
+    const final = `${assistant} ご確認をお願いします。\n` + '検証結果です。\n'.repeat(35);
+    pane.waitingLines = history + final + input;
+    setLive('検証結果です。\n'.repeat(5) + input);
+    context.checkWaiting('pane');
+    assert.equal(pane.waiting, true);
+    // 折り返しを伴う再描画でも確認待ちを失わない。
+    pane.waitingLines = history + final.replace('ご確認をお願いします。', 'ご確認を\nお願いします。') + input;
+    setLive(input);
+    context.checkWaiting('pane');
+    assert.equal(pane.waiting, true);
+  });
+}
+
+for (const dialog of ['Continue? [y/N]', '❯ 1. Yes\n  2. No\nEsc to cancel', '❯ Yes, allow once', 'Allow this edit', 'Press Enter to continue']) {
+  test(`作業中表示が共存しても構造的な待ちを検出する: ${dialog}`, () => {
+    const { pane, context } = pipeline('✻ Working…\n' + dialog + '\nesc to interrupt');
+    pane.engine = 'claude';
+    pane.lastOutputTime = 0;
+    context.checkWaiting('pane');
+    assert.equal(pane.waiting, true);
+  });
+}
+
+test('履歴と現在画面に古い作業表示が残っても最終確認を消さない', () => {
+  const screen = '✻ Working…\nesc to interrupt\n⏺ ご確認をお願いします。' + claudeInput;
+  const { pane, context } = pipeline(screen);
+  pane.engine = 'claude';
+  pane.lastOutputTime = 0;
+  context.checkWaiting('pane');
+  assert.equal(pane.waiting, true);
+});
+
+test('狭い画面で中断案内が折り返されても作業中と判定する', () => {
+  const screen = '⏺ マージ判断待ちの原因を調べます。\nesc to inter\nrupt';
+  const { pane, context } = pipeline(screen);
+  pane.engine = 'claude';
+  pane.lastOutputTime = 0;
+  const physical = screen.split('\n');
+  pane.term.buffer.active.getLine = i => ({
+    translateToString: () => physical[i], isWrapped: i === 2,
+  });
+  context.checkWaiting('pane');
+  assert.equal(pane.waiting, false);
+});
+
+test('不明な作業表示は従来判定へ進み、cwd 除外は適用する', () => {
+  const screen = '⏺ ご確認をお願いします。\n✻ …' + claudeInput;
+  const { pane, context } = pipeline(screen);
+  pane.engine = 'claude';
+  pane.lastOutputTime = 0;
+  context.checkWaiting('pane');
+  assert.equal(pane.waiting, true);
+  pane.cwdFull = '/work/excluded';
+  context.waitingExcludeCwdPatterns = ['excluded'];
+  context.checkWaiting('pane');
+  assert.equal(pane.waiting, false);
+});
+
+test('普通の端末の y/n 確認と管理ペインの文章判定は変更しない', () => {
+  for (const [screen, apiUrl] of [['Continue? [y/N]', undefined], ['マージ判断をお願いします。', 'https://example.invalid']]) {
+    const { pane, context } = pipeline(screen);
+    pane.engine = 'claude';
+    pane.apiUrl = apiUrl;
+    pane.lastOutputTime = 0;
+    context.checkWaiting('pane');
+    assert.equal(pane.waiting, true);
+    if (apiUrl) assert.equal(pane.structuralWaiting, false);
+  }
+});
+
+test('本物の確認待ちから作業へ戻ったら、静止評価でも待ちを解除する', () => {
+  const { pane, context, setLive } = pipeline('⏺ ご確認をお願いします。' + claudeInput);
+  pane.engine = 'claude';
+  pane.lastOutputTime = 0;
+  context.checkWaiting('pane');
+  assert.equal(pane.waiting, true);
+  const working = '⏺ ご確認をお願いします。\n✻ Working…';
+  pane.waitingLines = working;
+  setLive(working);
+  context.checkWaiting('pane');
+  assert.equal(pane.waiting, false);
+  assert.equal(pane.waitingOnsetMatch, null);
+});
+
+
+test('作業中表示がない選択肢も利用者の発言として除外しない', () => {
+  const { pane, context } = pipeline('❯ 1. Yes\n  2. No');
+  pane.engine = 'claude';
+  pane.lastOutputTime = 0;
+  context.checkWaiting('pane');
+  assert.equal(pane.waiting, true);
+});

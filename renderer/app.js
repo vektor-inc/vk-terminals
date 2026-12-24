@@ -69,6 +69,7 @@ const {
   normalizeWaitingExcludeCwdPatterns,
   selectReportedScreen,
   selectWaitingBuffer,
+  selectPaneWaitingBuffer,
   shouldBeepForWaiting,
   stripVolatileForKey,
   waitingCheckDelayMs,
@@ -1812,12 +1813,14 @@ function checkWaiting(paneId) {
   const excluded = isWaitingCwdExcluded(t.cwdFull, waitingExcludeCwdPatterns);
   const quiescent = isOutputQuiescent({ now, lastOutputTime: t.lastOutputTime });
   // 静止評価は waitingLines（80 行ウィンドウ）全体、上限評価は前回の評価以降に届いた
-  // 出力（recentLines）だけを見る。理由は selectWaitingBuffer のコメント参照。
-  const buffer = stripAnsiForDisplay(selectWaitingBuffer({
+  // 出力（recentLines）だけを見る。非管理ペインでは現在画面で作業中・発言者を補正する。
+  const buffer = stripAnsiForDisplay((t.apiUrl ? selectWaitingBuffer : selectPaneWaitingBuffer)({
+    engine: t.engine,
     quiescent,
     fullBuffer: t.waitingLines,
     recentBuffer: t.recentLines,
-    liveScreen: t.engine === 'codex' ? extractScreenLines(t.term?.buffer?.active, t.term?.rows)?.join('\n') : null,
+    liveScreen: (t.engine === 'codex' || !t.apiUrl)
+      ? extractScreenLines(t.term?.buffer?.active, t.term?.rows)?.join('\n') : null,
   }));
   // findWaitingMatch は真偽値ではなく、一致箇所（前後の文脈込み）の文字列そのものを
   // 返す（issue #352）。バッファ内で最も後ろの一致（画面下端に最も近い、ライブな
@@ -1840,8 +1843,7 @@ function checkWaiting(paneId) {
   // 静止評価・非マッチ・かつ現在入力待ち中のときだけ、点灯根拠がまだ画面
   // （waitingLines）に見えるかを調べる。上の条件に当たらない呼び出しでは
   // nextWaitingState 側で使われないため計算を省く。
-  //   quiescent が真のとき buffer は selectWaitingBuffer により t.waitingLines
-  //   （ANSI を落としたもの）そのものになる。
+  //   照合先も補正済みの buffer にそろえ、除外した過去の発言で保持しない。
   const onsetStillVisible = (quiescent && !matches && t.waiting && t.waitingOnsetMatch)
     ? containsIgnoringWhitespace(buffer, t.waitingOnsetMatch)
     : undefined;

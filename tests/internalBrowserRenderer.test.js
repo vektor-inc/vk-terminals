@@ -2219,3 +2219,51 @@ test('利用セッションの IPC は実際の開閉遷移だけで送る', () 
     ['internal-browser:session-open', false],
   ]);
 });
+
+test('U5: ホーム要求中の一時非表示でも遅延した結果を保持する', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const setOpen = source.match(/function setInternalBrowserOpen\([^]*?\n\}/)?.[0];
+  const clickHandler = source.match(/internalBrowserSidebar\.addEventListener\('click', event => \{[^]*?\n\}\);/)?.[0];
+  assert.ok(setOpen && clickHandler);
+
+  for (const replyKind of ['false', 'reject', 'home-unset']) {
+    const pending = Promise.withResolvers();
+    const homeError = { textContent: '' };
+    const toasts = [];
+    const notices = [];
+    let click;
+    const sidebar = {
+      contains: () => false,
+      addEventListener(_type, handler) { click = handler; },
+      querySelector(selector) {
+        assert.equal(selector, '.internal-browser-home-error');
+        return homeError;
+      },
+    };
+    const context = vm.createContext({
+      internalBrowserOpen: true, internalBrowserHasPage: true,
+      internalBrowserHomeRequestGeneration: 0, internalBrowserWide: null,
+      internalBrowserDisplayedTabId: 1,
+      internalBrowserSidebar: sidebar,
+      syncInternalBrowserEmptyView() {},
+      externalUrlToastEl: { dataset: { persistent: 'true' }, hidden: false },
+      document: { activeElement: null, getElementById: () => ({ focus() {} }) },
+      VKIpc: { invoke: () => pending.promise, send() {} },
+      setInternalBrowserHomeNotice: value => notices.push(value),
+      syncInternalBrowserLayout() {},
+      showGenericToast: message => { toasts.push(message); return false; },
+    });
+    const { setInternalBrowserOpen } = vm.runInContext(`${setOpen}\n${clickHandler}\n({ setInternalBrowserOpen })`, context);
+    click({ target: { closest: () => ({ dataset: { action: 'home' } }) } });
+    setInternalBrowserOpen(false, { temporarilyHide: true });
+    assert.equal(homeError.textContent, '');
+    if (replyKind === 'false') pending.resolve(false);
+    else if (replyKind === 'reject') pending.reject(new Error('IPC failed'));
+    else pending.resolve('home-unset');
+    await new Promise(setImmediate);
+    if (replyKind === 'home-unset') assert.deepEqual(notices, [true]);
+    else { assert.match(homeError.textContent, /ホームページを開けませんでした/); assert.equal(toasts.length, 1); }
+    setInternalBrowserOpen(true);
+    if (replyKind !== 'home-unset') assert.match(homeError.textContent, /ホームページを開けませんでした/);
+  }
+});

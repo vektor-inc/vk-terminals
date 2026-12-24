@@ -53,7 +53,7 @@ for (const alreadyOpen of [false, true]) {
     assert.equal(f.context.internalBrowserOpen, false);
     assert.equal(f.classes.has('internal-browser-overlay'), false);
     assert.equal(f.element.inert, false);
-    assert.deepEqual(f.sent.filter(([name]) => name === 'internal-browser:session-open'), [['internal-browser:session-open', false]]);
+    assert.deepEqual(f.sent.filter(([name]) => name === 'internal-browser:session-open'), [['internal-browser:session-open', 'hidden']]);
     for (const frame of f.frames) frame();
     assert.equal(f.document.activeElement, f.roomInput);
     assert.equal(f.calls.includes('old-focus'), false);
@@ -67,3 +67,46 @@ for (const alreadyOpen of [false, true]) {
     assert.equal(f.document.activeElement, f.roomInput);
   });
 }
+
+test('U5: 自動非表示では検索・ホームの作業を保ち、明示終了で片付ける', () => {
+  const f = mount({ overlay: true, alreadyOpen: false });
+  const state = { open: true, query: '保持する検索' };
+  f.context.browserFindStates = new Map([[1, state]]);
+  f.context.closeBrowserFind = () => { state.open = false; };
+  f.context.internalBrowserHomeRequestGeneration = 9;
+  const error = f.context.internalBrowserSidebar.querySelector('.internal-browser-home-error');
+  error.textContent = '保持するエラー';
+  const notices = [];
+  f.context.setInternalBrowserHomeNotice = value => notices.push(value);
+  f.context.showResidentRoom();
+  assert.equal(state.open, true);
+  assert.equal(state.query, '保持する検索');
+  assert.equal(f.context.internalBrowserHomeRequestGeneration, 9);
+  assert.equal(error.textContent, '保持するエラー');
+  assert.deepEqual(notices, []);
+  // 非表示中の明示終了も本体へ通知し、保存の中止とリセットを行える。
+  f.context.setInternalBrowserOpen(false);
+  assert.equal(state.open, false);
+  assert.equal(f.context.internalBrowserHomeRequestGeneration, 10);
+  assert.equal(error.textContent, '');
+  assert.deepEqual(notices, [false]);
+  assert.deepEqual(f.sent.filter(([name]) => name === 'internal-browser:session-open'), [
+    ['internal-browser:session-open', 'hidden'], ['internal-browser:session-open', false],
+  ]);
+});
+
+test('U5: セッション IPC は送信元と真偽値・hidden だけを受け付ける', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const handler = source.split('\n').find(line => line.startsWith("ipcMain.on('internal-browser:session-open'"));
+  let receive;
+  const calls = [];
+  vm.runInNewContext(handler, {
+    ipcMain: { on(_name, callback) { receive = callback; } },
+    isInternalBrowserSender: event => event.allowed === true,
+    internalBrowser: { setSessionOpen(value) { calls.push(value); } },
+  });
+  for (const allowed of [false, true]) {
+    for (const value of [true, false, 'hidden', 'false', '', null, undefined, 0, 1, {}, { open: false }]) receive({ allowed }, value);
+  }
+  assert.deepEqual(calls, [true, false, 'hidden']);
+});

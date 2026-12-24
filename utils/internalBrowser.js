@@ -817,6 +817,7 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
   let bounds = null;
   let visible = false;
   let sessionOpen = false;
+  let sessionHidden = false;
   let sessionGeneration = 0;
   let modalCount = 0;
   let lastTabsPayload = '';
@@ -1212,10 +1213,15 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     setBounds(rect) { bounds = validateBrowserBounds(rect, win.getContentBounds()); syncBounds(); return !!bounds; },
     setVisible(value) { visible = value === true; syncBounds(); },
     setSessionOpen(value) {
-      if (typeof value !== 'boolean' || sessionOpen === value) return;
-      sessionOpen = value;
+      if (typeof value !== 'boolean' && value !== 'hidden') return;
+      const open = value === true;
+      const hidden = value === 'hidden';
+      if (sessionOpen === open && sessionHidden === hidden) return;
+      sessionOpen = open;
+      sessionHidden = hidden;
       sessionGeneration++;
-      if (!value) {
+      // 確認中の要求は世代で無効化し、既に始まった保存は明示的な終了まで保つ。
+      if (value === false) {
         for (const tab of tabs.values()) tab.pageFind.stop();
         cancelActiveDownloads();
         automaticDownloadUsed = false;

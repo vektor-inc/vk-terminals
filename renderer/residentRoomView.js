@@ -290,6 +290,16 @@
         entry.notes.append(entry.workButton);
       }
     }
+    function keepReplyFocusVisible(target) {
+      if (!target) return;
+      // 入力欄の再表示で一覧が縮んでも、外枠を動かさずフォーカス枠まで見せる。
+      const frame = messages.getBoundingClientRect(), rect = target.getBoundingClientRect();
+      const style = document.defaultView?.getComputedStyle?.(target);
+      const outline = Math.max(0, (parseFloat(style?.outlineWidth) || 0) + (parseFloat(style?.outlineOffset) || 0));
+      if (rect.bottom + outline > frame.bottom) messages.scrollTop += rect.bottom + outline - frame.bottom;
+      else if (rect.top - outline < frame.top) messages.scrollTop += rect.top - outline - frame.top;
+      rememberPosition();
+    }
     function renderReply(entry, message, thread) {
       if (!message.awaitUserReply) return;
       entry.article.classList.add('has-reply');
@@ -297,8 +307,12 @@
       const replyName = agents.find(a => a.id === message.author.id)?.name || message.author.name;
       entry.article.classList.toggle('needs-reply', state === 'waiting');
       if (!entry.reply) { entry.reply = el('div', 'resident-room-reply'); entry.article.append(entry.reply); }
+      const hadFocus = !!entry.replyToggle && document.activeElement === entry.replyToggle;
       updateContent(entry.reply, JSON.stringify([state, replyName, M.blocked(thread)]), () => {
-        if (!['waiting', 'dismissed'].includes(state)) return [el('p', '', state === 'paused' ? '常駐の再開後に返事を受け付けます' : state === 'answered' ? '返事済み' : '返事の受け付けは終了しました')];
+        if (!['waiting', 'dismissed'].includes(state)) {
+          entry.replyToggle = null;
+          return [el('p', '', state === 'paused' ? '常駐の再開後に返事を受け付けます' : state === 'answered' ? '返事済み' : '返事の受け付けは終了しました')];
+        }
         const status = el('p', '', state === 'waiting' ? 'あなたの返事を待っています' : '返事をしない発言');
         const controls = el('div', 'resident-room-actions');
         const reply = button(`${replyName}に返事を書く`, () => {
@@ -307,12 +321,17 @@
           drafts.set(selected, input.value); updateHint(); input.focus({ preventScroll: true });
         });
         const toggle = button(state === 'waiting' ? '返事をしない' : '要返事に戻す', async () => {
-          toggle.disabled = true;
+          if (entry.replyPending) return;
+          entry.replyPending = true;
+          // disabled は選択を外すため、再描画後にも引き継ぐ操作ガードで二重送信を防ぐ。
+          toggle.setAttribute('aria-disabled', 'true');
           const id = selected, revision = generation;
           const response = await invoke('resident-room:dismiss', { threadId: id, seq: message.seq, dismissed: state === 'waiting' });
-          toggle.disabled = false;
+          entry.replyPending = false;
+          entry.replyToggle?.removeAttribute('aria-disabled');
           if (selected !== id || generation !== revision || !visible) return;
           if (!response.ok) { showFailure(response.message); return; }
+          const ownsFocus = document.activeElement === entry.replyToggle;
           const activeThread = current;
           const activeMessage = activeThread?.messages.find(item => item.seq === message.seq);
           if (!activeMessage) return;
@@ -325,22 +344,16 @@
           for (const item of activeThread.messages) renderReply(messageNodes.get(item.seq), item, activeThread);
           renderComposer();
           const target = entry.replyToggle;
-          target?.focus({ preventScroll: true });
-          if (target) {
-            // 入力欄の再表示で一覧が縮んでも、外枠を動かさずフォーカス枠まで見せる。
-            const frame = messages.getBoundingClientRect(), rect = target.getBoundingClientRect();
-            const style = document.defaultView?.getComputedStyle?.(target);
-            const outline = Math.max(0, (parseFloat(style?.outlineWidth) || 0) + (parseFloat(style?.outlineOffset) || 0));
-            if (rect.bottom + outline > frame.bottom) messages.scrollTop += rect.bottom + outline - frame.bottom;
-            else if (rect.top - outline < frame.top) messages.scrollTop += rect.top - outline - frame.top;
-            rememberPosition();
-          }
+          keepReplyFocusVisible(ownsFocus ? target : null);
           requestRefresh();
         });
+        if (entry.replyPending) toggle.setAttribute('aria-disabled', 'true');
         entry.replyToggle = toggle;
         if (!M.blocked(thread)) controls.append(reply);
         controls.append(toggle); return [status, controls];
       });
+      // 更新でボタンを作り直しても、利用者が選択中の操作だけフォーカスを引き継ぐ。
+      if (hadFocus && document.activeElement !== entry.replyToggle) entry.replyToggle?.focus({ preventScroll: true });
     }
     function renderMessages(thread, opening) {
       const near = followBottom;
@@ -465,6 +478,8 @@
           } else if (position === 'bottom') { bottom(); markRead(); }
           // 本文より上の増減はブラウザの補正に任せ、表示中の位置だけ控える。
           else if (!messages.getClientRects || messages.getClientRects().length) scrollPosition = messages.scrollTop;
+          const focusedReply = [...messageNodes.values()].find(entry => entry.replyToggle === document.activeElement);
+          keepReplyFocusVisible(focusedReply?.replyToggle);
         }
         else { clearFailedThread(); showFailure(response.message); updateContent(messages, 'read-error', () => [button('もう一度読み込む', requestRefresh)]); }
       } else {

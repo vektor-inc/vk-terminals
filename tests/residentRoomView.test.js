@@ -947,6 +947,7 @@ test('要返事: 件数の読み上げ・返事を書く下書き保持・辞退
   const reply = f.nodes.find(n => n.textContent === 'ハルに返事を書く'); await reply.fire('click');
   assert.equal(input.value, '@ハル 書きかけ'); await reply.fire('click'); assert.equal(input.value, '@ハル 書きかけ'); assert.equal(f.doc.activeElement, input);
   const dismiss = f.nodes.find(n => n.textContent === '返事をしない');
+  dismiss.focus();
   const operation = dismiss.fire('click'); const call = f.pending.shift(); assert.equal(call.name, 'resident-room:dismiss');
   assert.deepEqual(call.value, { threadId: 'a', seq: 1, dismissed: true }); call.resolve({ ok: true }); await operation;
   assert.equal(f.doc.activeElement.textContent, '要返事に戻す');
@@ -1079,6 +1080,7 @@ test('#785 A3: 上限後の最後の辞退で返事を書くを消し、戻す�
   await messages.fire('scroll');
   const change = async (text, dismissed) => {
     const button = f.nodes.find(n => attached(n) && n.textContent === text);
+    button.focus();
     const operation = button.fire('click'); const call = f.pending.shift(); call.resolve({ ok: true }); await operation;
     const body = limitedBody(); body.replyCount = dismissed ? 0 : 1;
     body.messages[0].userReplyState = dismissed ? 'dismissed' : 'waiting';
@@ -1225,3 +1227,59 @@ test('A1 開いているスレッドで開始の次に追加された作成結�
   assert.ok(f.nodes.some(n => n.textContent.includes(url)));
   f.view.setVisible(false);
 });
+
+// #785 E1: IPC の応答と再読み込みの順序を制御し、両方向・上限前後を網羅する。
+for (const limited of [false, true]) for (const dismissed of [false, true]) {
+  for (const order of ['read-before-response', 'response-before-read', 'read-after-response']) for (const moveAway of [false, true]) {
+    test(`#785 E1: ${limited ? '上限後' : '上限前'}・${dismissed ? '戻す' : '辞退'}・${order}・別へ移動${moveAway}`, async () => {
+      const f = fixture(); setReplyAgents(f);
+      // 実 DOM と同じく、選択中の子孫が取り除かれたら BODY へフォーカスを落とす。
+      const createElement = f.doc.createElement.bind(f.doc);
+      f.doc.createElement = tag => {
+        const node = createElement(tag), replace = node.replaceChildren;
+        node.replaceChildren = function (...items) {
+          let active = f.doc.activeElement;
+          while (active && active !== this) active = active.parentNode;
+          if (active === this && f.doc.activeElement !== this) f.doc.activeElement = f.doc.body;
+          replace.call(this, ...items);
+        };
+        return node;
+      };
+      const body = (next = false) => {
+        const value = replyBody({ limitReached: limited, maxRounds: 3 });
+        value.messages[0].userReplyState = (next ? !dismissed : dismissed) ? 'dismissed' : 'waiting';
+        value.replyCount = value.messages[0].userReplyState === 'waiting' ? 1 : 0;
+        return value;
+      };
+      const initial = body();
+      if (limited && order === 'read-after-response') initial.limitReached = false;
+      await openThread(f, replyListing, initial);
+      const toggle = () => f.nodes.find(n => attached(n) && n.textContent === (dismissed ? '返事をしない' : '要返事に戻す'));
+      const original = f.nodes.find(n => attached(n) && n.textContent === (dismissed ? '要返事に戻す' : '返事をしない'));
+      original.focus();
+      const operation = original.fire('click');
+      const call = f.pending.shift(); assert.equal(call.name, 'resident-room:dismiss');
+      const other = f.nodes.find(n => n.textContent === '新しいスレッドを始める');
+      if (moveAway) other.focus();
+      if (order !== 'read-after-response') {
+        f.tick(); await pause(); await answer(f, 'resident-room:list', replyListing);
+      }
+      if (order === 'read-before-response') {
+        await answer(f, 'resident-room:read', { ok: true, thread: body(true) });
+        const pendingToggle = toggle();
+        assert.ok(f.doc.activeElement === (moveAway ? other : pendingToggle), '応答待ちの再描画でも選択先を保つ');
+        const duplicate = pendingToggle.fire('click');
+        assert.equal(f.pending.filter(p => p.name === 'resident-room:dismiss').length, 0, '再描画中の二重操作を防ぐ');
+        await duplicate;
+      }
+      call.resolve({ ok: true }); await operation;
+      if (order === 'response-before-read') await answer(f, 'resident-room:read', { ok: true, thread: body(true) });
+      else await refreshThread(f, replyListing, body(true));
+      assert.ok(f.doc.activeElement === (moveAway ? other : toggle()), '操作中の選択先を保持する');
+      assert.ok(moveAway || attached(f.doc.activeElement), 'フォーカスは表示中のボタンに残る');
+      assert.notEqual(toggle().getAttribute('aria-disabled'), 'true');
+      f.view.setVisible(false); await pause();
+      f.pending.splice(0).forEach(p => p.resolve(replyListing));
+    });
+  }
+}

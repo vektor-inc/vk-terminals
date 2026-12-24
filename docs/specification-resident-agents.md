@@ -613,30 +613,36 @@ MCP サーバーは、送信の要求を出したあとで完全な応答を得�
 
 #### Claude Code の行の受理表（#786 C1）
 
-同じ message.id の text を記録順に改行で結合する。下表の「確定」は、end_turn があり、ツール呼び出しがなく、完全な行で末尾まで読み、次の周期でも追記がなく、常駐が入力待ちまたは error の場合。そこまでは watching・本文なしを返す。展開時の fresh は、保存済みの missing を読み直すため、その読み取りで末尾まで到達すれば確定する。5分の期限では正常終了を推定しない。期限ちょうどに完全な末尾で終了候補を初めて読めた場合だけ、本文の有無を確定する次周期の確認を一度許す。終了証拠のない場合の5分期限は延ばさない。
+同じ message.id の text を記録順に改行で結合する。ツール呼び出しのない end_turn を終了候補とし、その後に主系列の利用者入力・queued_command（通知以外）・別 message.id（IDなしを含む）の assistant・圧縮境界・APIエラーが来たら、境界の直前で missing を確定し、以後の行は読まない。境界がない末尾では、完全な行で末尾まで読み、次周期でも追記がなく常駐が入力待ちまたは error のときに確定する。展開時の fresh は末尾到達時に確定する。処理中でも読み取り器は境界で確定できるが、観測票への missing の反映は入力待ちまたは error まで待つ。
 
-| 行の並び（指定のない assistant は同じ message.id） | 受理 | 確定時の state | 本文の有無・中身 |
-| --- | --- | --- | --- |
-| 本文A（end_turn） | 可 | missing | あり、A |
-| 思考（end_turn）→本文A | 可 | missing | あり、A |
-| 思考（end_turn）のみ | 可 | missing | なし |
-| 本文A（end_turn）→本文B（end_turn） | 可 | missing | あり、A\nB |
-| 思考（end_turn）→ツール呼び出し | 終了は不可 | watching | なし |
-| 本文A→ツール呼び出し→結果→別IDの思考（end_turn）→本文B | 可 | missing | あり、B（途中のAを含めない） |
-| 思考（end_turn）→system・attachment→本文A | 可 | missing | あり、A |
-| 思考（end_turn）→別IDのassistant | 不可 | unknown | なし |
-| 思考（end_turn）→利用者入力・queued_command（通知以外） | 不可 | unknown | なし |
-| 思考（end_turn）→圧縮境界・APIエラー | 不可 | unknown | なし |
-| 思考（end_turn）→サブ系列の別入力・本文→主系列の本文A | 可（サブ系列を無視） | missing | あり、A |
-| 思考（stop_reason: null）のみ | 終了は不可 | watching | なし |
-| 思考（stop_reason: null）→本文A（end_turn） | 可 | missing | あり、A |
-| 空白のみの本文（end_turn） | 可 | missing | なし |
-| 空本文（end_turn） | 可 | missing | なし |
-| 思考（end_turn）→空本文 | 可 | missing | なし |
+下表の周期・fresh は「state / 本文」。周期は末尾の追記確認まで済ませた結果を示す（境界があればその周期で確定）。各行の後ろに別 nonce・別スレッドの相談と応答を続けた結果も示す。同じ記録を周期と fresh で読んだ最終結果は一致する。
 
-別ID・合流・圧縮・APIエラーは、確定前なら直前の end_turn を終了扱いにしない。別の相談や手入力の内容を最後の応答として提示しないため。APIエラーが終了候補より前にある場合は再試行を待つ。同一IDの後続行が周期・256 KiB・未完行の境界をまたいでも、読み残しがある間や追記のあった周期には missing を返さず、hasText を早まって保存しない。確定後の追記は観測しない。
+| 行の並び（指定のない assistant は同じ message.id） | 周期 | fresh | 次の相談・応答あり：周期 | 次の相談・応答あり：fresh |
+| --- | --- | --- | --- | --- |
+| 本文A（end_turn） | missing / A | missing / A | missing / A | missing / A |
+| 思考（end_turn）→本文A | missing / A | missing / A | missing / A | missing / A |
+| 思考（end_turn）のみ | missing / なし | missing / なし | missing / なし | missing / なし |
+| 本文A（end_turn）→本文B（end_turn） | missing / A\nB | missing / A\nB | missing / A\nB | missing / A\nB |
+| 思考（end_turn）→ツール呼び出し | watching / なし | watching / なし | unknown / なし | unknown / なし |
+| 本文A→ツール呼び出し→結果→別IDの思考（end_turn）→本文B | missing / B | missing / B | missing / B | missing / B |
+| 思考（end_turn）→system・attachment→本文A | missing / A | missing / A | missing / A | missing / A |
+| 本文A（end_turn）→別ID・IDなしのassistant・利用者入力・queued_command・圧縮境界・APIエラー | missing / A | missing / A | missing / A | missing / A |
+| 思考（end_turn）→queued_command（task-notification）→本文A | missing / A | missing / A | missing / A | missing / A |
+| 思考（end_turn）→別IDのassistant | missing / なし | missing / なし | missing / なし | missing / なし |
+| 思考（end_turn）→利用者入力・queued_command（通知以外） | missing / なし | missing / なし | missing / なし | missing / なし |
+| 思考（end_turn）→圧縮境界・APIエラー | missing / なし | missing / なし | missing / なし | missing / なし |
+| 思考（end_turn）→サブ系列の別入力・本文→主系列の本文A | missing / A | missing / A | missing / A | missing / A |
+| 思考（stop_reason: null）のみ | watching / なし | watching / なし | unknown / なし | unknown / なし |
+| 思考（stop_reason: null）→本文A（end_turn） | missing / A | missing / A | missing / A | missing / A |
+| 空白のみの本文（end_turn） | missing / なし | missing / なし | missing / なし | missing / なし |
+| 空本文（end_turn） | missing / なし | missing / なし | missing / なし | missing / なし |
+| 思考（end_turn）→空本文 | missing / なし | missing / なし | missing / なし | missing / なし |
+| 終了候補より前の利用者入力・queued_command・圧縮境界 | unknown / なし | unknown / なし | unknown / なし | unknown / なし |
+| 終了候補より前のAPIエラー→同じ応答の本文A（end_turn） | missing / A | missing / A | missing / A | missing / A |
 
-比較した residentHandoffTranscript は最初のターンの assistant を蓄積し、最後の message.id に属する本文を集める。ここも同一IDで集約するが、対象入力との対応を保つため、確定前の合流・圧縮等を unknown にする。transcriptEvidence の実入力・queued_command 判定を共用する。Codex の task_complete とまとめ配達の周期内一括確定・5分の期限は変更しない。
+終了候補より前の合流・圧縮は unknown。APIエラーが終了候補より前にある場合は再試行を待つ。同一IDの後続行が周期・256 KiB・未完行の境界をまたいでも、応答の境界がなく読み残しがある間や追記のあった周期には missing を返さず、hasText を早まって保存しない。確定後の追記は観測しない。5分の期限では正常終了を推定せず、期限ちょうどに完全な末尾で終了候補を初めて読めた場合だけ次周期の確認を一度許す。終了証拠のない場合の5分期限は延ばさない。
+
+比較した residentHandoffTranscript は最初のターンの assistant を蓄積し、最後の message.id に属する本文を集める。ここも同一IDで集約するが、対象入力との対応を保つため、終了候補より前の合流・圧縮等を unknown にする。transcriptEvidence の実入力・queued_command 判定を共用する。Codex の task_complete とまとめ配達の周期内一括確定・5分の期限は変更しない。
 
 #### 読み取り不能の分類と状態表（#786 レビュー修正）
 
@@ -648,18 +654,18 @@ MCP サーバーは、送信の要求を出したあとで完全な応答を得�
 | 探索 unreadable・open/read の失敗 | 一時的 | 当該周期を見送り、read失敗時は次回保存位置から再走査 |
 | 定義一覧 null・運用記録なし | 一時的 | 当該周期を見送る（定義の空一覧は削除として扱う） |
 | 256 KiB超の読み残し・未完行 | 一時的 | 続きを読む。正常終了の証拠または連続5分の期限まで待つ |
-| Claude Code の API 再試行 | 一時的 | 主系列の連結を保ち、正常終了の証拠または連続5分の期限まで待つ |
+| Claude Code の終了候補より前の API 再試行 | 一時的 | 主系列の連結を保ち、正常終了の証拠または連続5分の期限まで待つ |
 | 処理中・裏の作業・入力待ち | 一時的 | 正常終了の記録があっても待機可能になるまで確定しない。ただし常駐がerrorなら下記の証拠優先規則で確定 |
-| Claude Code の終了候補と追記 | 一時的 | 追記のない次周期の完全な末尾まで watching。終了候補後の別ID・APIエラーは unknown |
+| Claude Code の終了候補と追記 | 一時的／境界で確定 | 同じ応答の続きは追記のない次周期の完全な末尾まで watching。候補後の別ID・入力・圧縮・APIエラーで missing として読み取りを止める |
 | 開始後の別 task_started | 確定 | unknown、本文なし |
-| 開始後の利用者入力・queued_command 合流 | 確定 | unknown、本文なし |
-| 圧縮境界 | 確定 | unknown |
-| 主系列に接続しない assistant／ツール結果 | 確定 | unknown |
+| 開始後の利用者入力・queued_command 合流 | 確定 | Claude Code の終了候補後なら missing。それ以外は unknown、本文なし |
+| 圧縮境界 | 確定 | 終了候補後なら missing。それより前は unknown |
+| 主系列に接続しない assistant／ツール結果 | 確定 | 終了候補後の別ID assistant は直前の応答を missing として確定。それ以外は unknown |
 | Codex の中断 | 確定 | unknown、本文なし |
 | Codex の終了エラー | 確定 | unknown、本文なし |
 | dev/inode の変更・ファイル縮小 | 確定 | unknown |
-| 完結した行の不正 JSON | 確定 | unknown |
-| 64 MiB／未完行4 MiBの上限 | 確定 | unknown |
+| 完結した行の不正 JSON | 確定 | 読み取り中なら unknown。応答の境界で確定した後の行は解析しない |
+| 64 MiB／未完行4 MiBの上限 | 確定 | 読み取り中なら unknown。境界で確定した応答に後続行の大きさは影響しない |
 | 定義削除／変更・エンジン／固定済み会話変更・停止回数変更 | 確定 | unknown。未送信の頼み直し取り下げは前の票に戻す |
 | 記録未作成・読取不能・記録なし・定義読取不能・API再試行・終了証拠なし | 入力待ちまたは常駐errorが連続5分 | unknown。処理中は期限をリセットし、起動し直した後は数え直す |
 

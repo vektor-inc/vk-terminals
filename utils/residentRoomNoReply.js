@@ -33,18 +33,26 @@ function feed(scan, entry, observation, threadId) {
   if (input) {
     const text = scan.engine === 'claude' ? prompts.join('\n') : texts(p.content);
     const matches = text.includes(`本文 ${observation.nonce}`) && text.includes(threadId);
-    if (scan.started) { scan.state = 'unknown'; scan.final = null; return; }
+    if (scan.started) {
+      finishScan(scan);
+      if (scan.state === 'watching') { scan.state = 'unknown'; scan.final = null; }
+      return;
+    }
     if (matches) { scan.started = true; scan.parent = entry.uuid; scan.ancestors.add(entry.uuid); }
     return;
   }
   if (!scan.started) return;
+  // 次の応答との境界で確定し、後続の相談を本文へ混ぜない。
+  if (scan.engine === 'claude' && scan.endTurn && (
+    (entry.type === 'assistant' && (!entry.message?.id || entry.message.id !== scan.messageId))
+    || (entry.type === 'system' && ['compact_boundary', 'api_error'].includes(entry.subtype))
+  )) { finishScan(scan); return; }
   if (scan.engine === 'claude' && entry.type === 'user' && entry.message?.content?.some?.(b => b.type === 'tool_result')) {
     if (entry.parentUuid && !scan.ancestors.has(entry.parentUuid)) { scan.state = 'unknown'; return; }
     scan.parent = entry.uuid; scan.ancestors.add(entry.uuid); return;
   }
   if (scan.engine === 'claude') {
     if (entry.type === 'system' && entry.subtype === 'api_error') {
-      if (scan.endTurn) { scan.state = 'unknown'; return; }
       scan.retrying = true;
     }
     if (entry.type === 'system' && entry.subtype === 'compact_boundary') { scan.state = 'unknown'; return; }
@@ -54,8 +62,6 @@ function feed(scan, entry, observation, threadId) {
     }
     if (scan.parent && !scan.ancestors.has(entry.parentUuid) && !(entry.message?.id && entry.message.id === scan.messageId)) { scan.state = 'unknown'; return; }
     const message = entry.message;
-    // 終了候補の後の別応答を、配達への返事として混ぜない。
-    if (scan.endTurn && (!message?.id || message.id !== scan.messageId)) { scan.state = 'unknown'; return; }
     scan.parent = entry.uuid; scan.ancestors.add(entry.uuid);
     if (!message?.id || message.id !== scan.messageId) { scan.blocks = []; scan.hasToolUse = false; scan.endTurn = false; }
     scan.retrying = false;
@@ -72,7 +78,7 @@ function feed(scan, entry, observation, threadId) {
     }
   }
 }
-// 完全な末尾と待機を呼び出し側で確認してから、同一応答の全行を確定する。
+// 応答の境界、または追記のない末尾で同一応答の全行を確定する。
 function finishScan(scan) {
   if (scan.engine === 'claude' && scan.state === 'watching' && scan.endTurn && !scan.hasToolUse) {
     const text = safeText(scan.blocks.join('\n'));
@@ -120,17 +126,19 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
         for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
           try { feed(scan, JSON.parse(data.subarray(start, end).toString('utf8')), o, threadId); } catch { scan.state = 'unknown'; }
           start = end + 1;
+          if (scan.engine === 'claude' && scan.state !== 'watching') break;
         }
-        scan.carry = Buffer.from(data.subarray(start));
-        if (scan.carry.length > 4 * 1024 * 1024 || scan.offset - o.offset >= 64 * 1024 * 1024) return { state: 'unknown', text: null };
+        const claudeScanFinished = scan.engine === 'claude' && scan.state !== 'watching';
+        scan.carry = claudeScanFinished ? Buffer.alloc(0) : Buffer.from(data.subarray(start));
+        if (!claudeScanFinished && (scan.carry.length > 4 * 1024 * 1024 || scan.offset - o.offset >= 64 * 1024 * 1024)) return { state: 'unknown', text: null };
         // 末尾を読んだ周期には確定せず、次周期の追記と未完行を確認する。
-        const caughtUp = scan.offset >= opened.stat.size && scan.carry.length === 0;
+        const caughtUp = claudeScanFinished || (scan.offset >= opened.stat.size && scan.carry.length === 0);
         if (caughtUp && settled && (fresh || (scan.caughtUp && count === 0))) finishScan(scan);
         // 期限ちょうどに届いた終了候補にも、一度だけ次周期の確認を許す。
         const completionPending = scan.engine === 'claude' && scan.state === 'watching' && caughtUp && scan.endTurn && !scan.completionObserved;
         if (completionPending) scan.completionObserved = true;
         scan.caughtUp = caughtUp;
-        return { completionPending, state: scan.state, text: scan.state === 'missing' && scan.final ? safeText(scan.final) : null, caughtUp: scan.offset >= opened.stat.size && scan.carry.length === 0, retrying: scan.retrying, ...(scan.started ? { binding: { conversationId, fileIdentity: `${opened.stat.dev}:${opened.stat.ino}` } } : {}) };
+        return { completionPending, state: scan.state, text: scan.state === 'missing' && scan.final ? safeText(scan.final) : null, caughtUp, retrying: scan.retrying, ...(scan.started ? { binding: { conversationId, fileIdentity: `${opened.stat.dev}:${opened.stat.ino}` } } : {}) };
       // I/O失敗は一時的とし、次回は保存済みの位置から読み直す。本文はログに出さない。
       } catch { scans.delete(`${conversationId}:${o.nonce}`); return { state: 'watching', text: null, caughtUp: false }; } finally { fs.closeSync(opened.fd); }
     },

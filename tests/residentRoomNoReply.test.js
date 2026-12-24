@@ -101,7 +101,9 @@ for (const engine of ['claude', 'codex']) test(`${engine}: 遅れて作られる
 for (const commandMode of ['prompt', undefined, 'task-notification']) test(`Claude Code: queued_command ${commandMode} の合流判定`, () => {
   const rows = entries('claude').filter(e => e.uuid !== 'id-9');
   const queued = { type: 'attachment', isMeta: true, attachment: { type: 'queued_command', commandMode, prompt: '手入力の相談' } };
-  assert.equal(run('claude', [...rows.slice(0, -1), queued, rows.at(-1)]).state, commandMode === 'task-notification' ? 'missing' : 'unknown');
+  const result = run('claude', [...rows.slice(0, -1), queued, rows.at(-1)]);
+  assert.equal(result.state, 'missing');
+  assert.equal(result.final, commandMode === 'task-notification' ? 'ダミーの応答です。' : null);
 });
 test('Claude Code: API 再試行と並列ツール結果、同じ応答の複数行を扱う', () => {
   const prompt = entries('claude')[0];
@@ -167,11 +169,11 @@ const shapes = [
     { type: 'user', uuid: 'result', parentUuid: 'a', message: { content: [{ type: 'tool_result', tool_use_id: 'tool', content: '結果' }] } },
     row([thought], 'end_turn', 'next', 'c', 'result'), row([block('B')], 'end_turn', 'next', 'd', 'c')], 'missing', 'B'],
   ['思考→system→attachment→本文', [thinking, { type: 'system', subtype: 'notice' }, { type: 'attachment', uuid: 'attach', parentUuid: 'a' }, textA], 'missing', 'A'],
-  ['思考→別ID', [thinking, row([block('別の応答')], 'end_turn', 'other', 'b', 'a')], 'unknown', null],
-  ['思考→利用者', [thinking, { type: 'user', message: { content: '別の相談' } }, textA], 'unknown', null],
-  ['思考→queued_command', [thinking, { type: 'attachment', attachment: { type: 'queued_command', prompt: '別の相談' } }, textA], 'unknown', null],
+  ['思考→別ID', [thinking, row([block('別の応答')], 'end_turn', 'other', 'b', 'a')], 'missing', null],
+  ['思考→利用者', [thinking, { type: 'user', message: { content: '別の相談' } }, textA], 'missing', null],
+  ['思考→queued_command', [thinking, { type: 'attachment', attachment: { type: 'queued_command', prompt: '別の相談' } }, textA], 'missing', null],
   ['思考→通知', [thinking, { type: 'attachment', attachment: { type: 'queued_command', commandMode: 'task-notification', prompt: '通知' } }, textA], 'missing', 'A'],
-  ...['compact_boundary', 'api_error'].map(subtype => [`思考→${subtype}`, [thinking, { type: 'system', subtype }, textA], 'unknown', null]),
+  ...['compact_boundary', 'api_error'].map(subtype => [`思考→${subtype}`, [thinking, { type: 'system', subtype }, textA], 'missing', null]),
   ['サブ系列混在', [thinking, { type: 'user', isSidechain: true, message: { content: '別件' } }, { ...textB, isSidechain: true }, textA], 'missing', 'A'],
   ['思考nullのみ', [row([thought], null)], 'watching', null],
   ['思考null→本文', [row([thought], null), textA], 'missing', 'A'],
@@ -189,16 +191,53 @@ function readerFile(t) {
   return { file, reader, ticket, read: options => reader.read(ticket, threadId, options) };
 }
 const jsonLines = rows => rows.map(JSON.stringify).join('\n') + '\n';
-for (const [name, rows, state, text] of shapes) test(`C1受理表: ${name} / feed・read・fresh`, t => {
+const boundaries = [
+  ['利用者', { type: 'user', uuid: 'next-input', message: { content: '手入力' } }],
+  ['queued_command', { type: 'attachment', attachment: { type: 'queued_command', prompt: '手入力' } }],
+  ['別ID', row([block('別応答')], 'end_turn', 'other', 'other', 'unrelated')],
+  ['IDなし', row([block('IDなし')], 'end_turn', undefined)],
+  ...['compact_boundary', 'api_error'].map(subtype => [subtype, { type: 'system', subtype }]),
+];
+// IDなしは既定引数で補わず、記録自体から取り除く。
+delete boundaries.find(([name]) => name === 'IDなし')[1].message.id;
+for (const [name, boundary] of boundaries) {
+  shapes.push([`本文→${name}`, [textA, boundary, textB], 'missing', 'A']);
+  if (name === '利用者' || name === 'queued_command' || name === 'compact_boundary') {
+    shapes.push([`終了候補前→${name}`, [row([thought], null), boundary, textA], 'unknown', null]);
+  }
+}
+shapes.push(['終了候補前→API再試行', [row([thought], null), { type: 'system', subtype: 'api_error' }, textA], 'missing', 'A']);
+const nextConsultation = [
+  { type: 'user', uuid: 'next-prompt', message: { content: '本文 abcdef123456 00000000-0000-4000-8000-000000000787 別スレッドの相談' } },
+  row([block('次の相談への返事')], 'end_turn', 'next-answer', 'next-answer', 'next-prompt'),
+];
+for (const [name, rows, state, text] of shapes) for (const following of [false, true]) test(`C1/C3受理表: ${name} / 次の相談=${following} / feed・read・fresh`, t => {
+  const expected = following && state === 'watching' ? 'unknown' : state;
+  const all = [claudePrompt, ...rows, ...(following ? nextConsultation : [])];
   const scan = createScan('claude');
-  [claudePrompt, ...rows].forEach(e => feed(scan, e, { nonce }, threadId));
-  finishScan(scan); assert.equal(scan.state, state); assert.equal(scan.final, text);
-  const f = readerFile(t); fs.appendFileSync(f.file, jsonLines([claudePrompt, ...rows]));
+  all.forEach(e => feed(scan, e, { nonce }, threadId));
+  const endedAtBoundary = scan.state === 'missing';
+  finishScan(scan); assert.equal(scan.state, expected); assert.equal(scan.final, text);
+  const f = readerFile(t); fs.appendFileSync(f.file, jsonLines(all));
   const first = f.read();
-  if (state === 'missing') { assert.equal(first.state, 'watching'); assert.equal(first.text, null); }
-  const result = f.read(); assert.equal(result.state, state); assert.equal(result.text, text);
-  const fresh = f.read({ fresh: true }); assert.equal(fresh.state, state); assert.equal(fresh.text, text);
+  if (expected === 'missing' && !endedAtBoundary) { assert.equal(first.state, 'watching'); assert.equal(first.text, null); }
+  const result = f.read(); assert.equal(result.state, expected); assert.equal(result.text, text);
+  const fresh = f.read({ fresh: true }); assert.equal(fresh.state, expected); assert.equal(fresh.text, text);
+  // 周期間に次の相談が追記された場合も、確定済みの本文を失わない。
+  if (!following && state === 'missing') {
+    fs.appendFileSync(f.file, jsonLines(nextConsultation));
+    assert.equal(f.read().text, text); assert.equal(f.read({ fresh: true }).text, text);
+  }
 });
+
+for (const [name, boundary] of boundaries) test(`C3: ${name}で確定した後の不正行・巨大な未完行を読まない`, t => {
+  const f = readerFile(t);
+  fs.appendFileSync(f.file, jsonLines([claudePrompt, textA, boundary]) + 'invalid json\n' + 'x'.repeat(5 * 1024 * 1024));
+  for (const options of [{ settled: false }, { fresh: true }]) {
+    const result = f.read(options); assert.equal(result.state, 'missing'); assert.equal(result.text, 'A');
+  }
+});
+
 for (const [name, before, after, expected] of [
   ['思考→本文', thinking, textA, 'A'], ['本文→本文', textA, textB, 'A\nB'],
   ['思考→空本文', thinking, row([block('')]), null],

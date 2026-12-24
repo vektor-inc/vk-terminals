@@ -582,3 +582,62 @@ test('C1/A19: 5分の期限ちょうどに読めた終了候補は次周期の�
   await f.room.pump(); assert.equal(tickets(await f.read(id))[0].noReply.state, 'missing');
   assert.equal(tickets(await f.read(id))[0].noReply.hasText, true);
 });
+
+// #786 C3: 実際の配達・観測・展開の入口を、同じ会話ファイルにつなぐ。
+function responseLog(f) {
+  const dir = path.join(f.directory, 'projects', 'dummy'); fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${uuid(99)}.jsonl`); fs.writeFileSync(file, '', { mode: 0o600 });
+  let serial = 0, parentUuid = null;
+  const append = entry => {
+    const next = { uuid: `c3-${++serial}`, parentUuid, ...entry }; parentUuid = next.uuid;
+    fs.appendFileSync(file, JSON.stringify(next) + '\n');
+  };
+  return {
+    append,
+    prompt: text => append({ type: 'user', message: { content: text } }),
+    answer: (text, stop_reason = 'end_turn') => append({ type: 'assistant', message: { id: `answer-${serial}`, stop_reason, content: [{ type: 'text', text }] } }),
+  };
+}
+test('C3実入口: 別スレッドの連続配達で最初の本文を確定し、次の相談・手入力後も展開できる', async t => {
+  const f = fixture(t, 'claude'), log = responseLog(f);
+  f.state.clock = Date.now();
+  const first = (await f.post('@ハル 最初の相談')).thread;
+  f.state.clock++;
+  const second = (await f.post('@ハル 別スレッドの相談')).thread;
+  let delivery = 0;
+  f.state.hook = () => { log.prompt(f.state.deliveries.at(-1).text); log.answer(++delivery === 1 ? '最初だけの本文' : '次の相談の本文'); };
+  await f.room.pump(); assert.equal(f.state.deliveries.length, 1);
+  await f.room.pump(); assert.equal(f.state.deliveries.length, 2);
+  assert.notEqual(tickets(await f.read(first))[0].noReply.nonce, tickets(await f.read(second))[0].noReply.nonce);
+  await f.room.pump();
+  const initial = tickets(await f.read(first))[0];
+  assert.equal(initial.noReply.state, 'missing'); assert.equal(initial.noReply.hasText, true);
+  assert.equal((await f.action(first, 1, 'read')).text, '最初だけの本文');
+  // missing の確定後にも、別相談と手入力を追記する。
+  f.state.clock++; await f.post('@ハル さらに別の相談'); await f.room.pump();
+  log.prompt('手入力の相談'); log.answer('手入力への返事'); await f.room.pump();
+  assert.equal((await f.action(first, 1, 'read')).text, '最初だけの本文');
+  await f.restart();
+  assert.equal((await f.action(first, 1, 'read')).text, '最初だけの本文');
+});
+
+for (const candidate of [false, true]) for (const boundary of ['user', 'queued_command', 'assistant', 'compact_boundary', 'api_error']) test(`C3実入口: 処理中の${boundary} / 終了候補=${candidate}`, async t => {
+  const f = fixture(t, 'claude'), log = responseLog(f);
+  const id = (await f.post('@ハル 相談')).thread;
+  f.state.hook = () => { log.prompt(f.state.deliveries.at(-1).text); log.answer('対象の本文', candidate ? 'end_turn' : null); };
+  await f.room.pump();
+  f.state.canDeliver = false;
+  if (boundary === 'user') log.prompt('別の相談');
+  else if (boundary === 'queued_command') log.append({ type: 'attachment', attachment: { type: 'queued_command', prompt: '別の相談' } });
+  else if (boundary === 'assistant') log.answer('別IDの本文');
+  else log.append({ type: 'system', subtype: boundary });
+  await f.room.pump(); await f.room.pump();
+  // 終了候補があっても処理中には観測票を missing にしない。
+  const waiting = candidate || ['api_error', 'assistant'].includes(boundary);
+  assert.equal(tickets(await f.read(id))[0].noReply.state, waiting ? 'watching' : 'unknown');
+  f.state.canDeliver = true;
+  await f.room.pump(); await f.room.pump();
+  const expected = candidate || boundary === 'assistant' ? 'missing' : boundary === 'api_error' ? 'watching' : 'unknown';
+  assert.equal(tickets(await f.read(id))[0].noReply.state, expected);
+  if (candidate) assert.equal((await f.action(id, 1, 'read')).text, '対象の本文');
+});

@@ -51,10 +51,10 @@ async function runPaneAccessScenario(engine, { openWork = false } = {}) {
     // 起動引数: 入口のツールだけを許可し、資格情報は載せない。
     const argText = resident.args.join(' ');
     if (engine === 'claude') {
-      assert.ok(resident.args.some(arg => arg === '--allowedTools=mcp__vk_terminals_panes__git_history,mcp__vk_terminals_panes__git_diff,mcp__vk_terminals_panes__git_blame,mcp__vk_terminals_panes__read_github,mcp__vk_terminals_panes__open_work_pane,mcp__vk_terminals_panes__list_panes,mcp__vk_terminals_panes__read_pane,mcp__vk_terminals_panes__send_to_pane,mcp__vk_terminals_panes__watch_pane,mcp__vk_terminals_panes__unwatch_pane,mcp__vk_terminals_panes__post_to_room,mcp__vk_terminals_panes__read_room_thread,mcp__vk_terminals_panes__list_room_threads'));
+      assert.ok(resident.args.some(arg => arg === '--allowedTools=mcp__vk_terminals_panes__git_history,mcp__vk_terminals_panes__git_diff,mcp__vk_terminals_panes__git_blame,mcp__vk_terminals_panes__read_github,mcp__vk_terminals_panes__create_issue,mcp__vk_terminals_panes__open_work_pane,mcp__vk_terminals_panes__list_panes,mcp__vk_terminals_panes__read_pane,mcp__vk_terminals_panes__send_to_pane,mcp__vk_terminals_panes__watch_pane,mcp__vk_terminals_panes__unwatch_pane,mcp__vk_terminals_panes__post_to_room,mcp__vk_terminals_panes__read_room_thread,mcp__vk_terminals_panes__list_room_threads'));
       assert.ok(resident.args.some(arg => arg.startsWith('--mcp-config=')));
     } else {
-      for (const tool of ['git_history', 'git_diff', 'git_blame', 'read_github', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']) assert.ok(resident.args.includes(`mcp_servers.vk_terminals_panes.tools.${tool}.approval_mode="approve"`));
+      for (const tool of ['git_history', 'git_diff', 'git_blame', 'read_github', 'create_issue', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']) assert.ok(resident.args.includes(`mcp_servers.vk_terminals_panes.tools.${tool}.approval_mode="approve"`));
     }
     assert.ok(!/[0-9a-f]{64}/.test(argText.replace(/resident-agents\/[0-9a-f]{64}/g, '')));
     const directory = path.join(tmpHome, '.vk-terminals', 'resident-agents');
@@ -79,7 +79,7 @@ async function runPaneAccessScenario(engine, { openWork = false } = {}) {
       await new Promise(resolve => setTimeout(resolve, 1000));
       first = await runSteps([{ tool: 'list_panes', args: {} }]);
     }
-    assert.deepEqual(first[0].tools, ['git_history', 'git_diff', 'git_blame', 'read_github', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
+    assert.deepEqual(first[0].tools, ['git_history', 'git_diff', 'git_blame', 'read_github', 'create_issue', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
     const history = await runSteps([{ tool: 'git_history', args: { cwd: path.join(tmpHome, 'history-fixture') } }]);
     assert.equal(history[1].body.ok, true);
     assert.match(history[1].body.text, /resident-history-fixture/);

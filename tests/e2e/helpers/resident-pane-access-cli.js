@@ -12,7 +12,7 @@ const fs = require('fs'), path = require('path'), crypto = require('crypto'), cp
 const args = process.argv.slice(2), engine = path.basename(process.argv[1]), home = process.env.HOME;
 if (args.includes('--help')) { console.log('--system-prompt-snapshot'); process.exit(0); }
 if (args[0] === 'app-server') {
-  require('readline').createInterface({input:process.stdin}).on('line', line => { const v=JSON.parse(line); if(v.id) console.log(JSON.stringify({id:v.id,result:v.id===2?{model:'gpt-5.4'}:{}})); });
+  require('readline').createInterface({input:process.stdin}).on('line', line => { const v=JSON.parse(line); if(v.id) console.log(JSON.stringify({id:v.id,result:v.id===2?{model:'gpt-5.4',activePermissionProfile:{id:JSON.parse(args.find(a=>a.startsWith('default_permissions=')).split('=').slice(1).join('=')),extends:null},sandbox:{type:'readOnly'},approvalPolicy:'never'}:{}})); });
 } else {
 const resident = args.includes('--append-system-prompt-file') || args.some(a=>a.startsWith('developer_instructions='));
 fs.appendFileSync(path.join(home,'launches.jsonl'),JSON.stringify({role:resident?'resident':'work',engine,args,pid:process.pid,cwd:process.cwd()})+'\\n');

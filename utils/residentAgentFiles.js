@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { isValidConversationId, isValidModelForEngine } = require('../renderer/claudeModel');
+const RESTRICTION_VERSION = 2;
 const { SERVER_NAME, TOOLS } = require('./residentPaneMcp');
 
 function agentKey(id) {
@@ -163,7 +164,7 @@ function createResidentFiles(dataDirectory) {
 }
 
 // 常駐エージェントへ渡す、ほかのペインの入口（#732）の設定。起動引数だけで渡し、利用者の ~/.claude・~/.codex の設定ファイルは書き換えない。
-// 許可するのは入口のツールだけ（Claude Code は --allowedTools、Codex はそのツールの approval_mode）。ほかの操作の許可・サンドボックス・承認方針には触れない。
+// 許可するのは入口のツールだけ（Claude Code は --allowedTools、Codex はそのツールの approval_mode）。組み込みツールの制限は buildResidentArguments が必ず付ける。
 // 可変長の引数（--allowedTools・--mcp-config）が後ろの位置引数（最初の発言）を飲み込まないよう、Claude Code では必ず `=` の形で 1 つの値として渡す。
 function isSafePath(value) { return typeof value === 'string' && path.isAbsolute(value) && !/[\x00-\x1f\x7f]/.test(value); }
 function paneAccessArguments(engine, paneAccess) {
@@ -178,9 +179,20 @@ function paneAccessArguments(engine, paneAccess) {
   return args;
 }
 
+/** Codex の起動前確認と本体に渡す権限設定を作る。 */
+function codexPermissionArguments({ instructionsFile, permissionProfile }) {
+  if (typeof permissionProfile !== 'string' || permissionProfile.length !== 45 || !/^vkt_resident_[a-f0-9]{32}$/.test(permissionProfile)) throw new Error('invalid resident permission profile');
+  if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
+  const deniedPath = path.join(path.dirname(instructionsFile), '.codex-resident-denied');
+  return ['-c', `default_permissions=${JSON.stringify(permissionProfile)}`, '-c',
+    `permissions={${permissionProfile}={filesystem={":root"="read",${JSON.stringify(deniedPath)}="deny"},network={enabled=false}}}`,
+    '-c', 'approval_policy="never"'];
+}
+
 /** シェル文字列へ内容を埋め込まず、spawn に渡す引数配列を作る。 */
 function buildResidentArguments({ engine, model, instructionsFile, conversationId = null,
-  sessionId, defaultModel, definitionChanged = false, supportsSnapshot = false, paneAccess = null }) {
+  sessionId, defaultModel, definitionChanged = false, supportsSnapshot = false, paneAccess = null,
+  backgroundWorkSettingsPath = null, handoffFile = null, permissionProfile }) {
   if (!['claude', 'codex'].includes(engine) || typeof model !== 'string' || (model && !isValidModelForEngine(engine, model))) throw new Error('invalid resident engine/model');
   if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('invalid resident conversation');
   let selectedModel = model;
@@ -193,6 +205,8 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
   if (engine === 'claude') {
     if (!supportsSnapshot) throw Object.assign(new Error('Claude Code を最新版に更新してから、アプリを起動し直してください。'), { reason: 'claude-outdated' });
     if (typeof instructionsFile !== 'string' || !path.isAbsolute(instructionsFile) || /[\x00-\x1f\x7f]/.test(instructionsFile)) throw new Error('invalid instructions path');
+    // 許可設定では復活できないよう、組み込みツール自体を除く。MCP の遅延検索と質問は残す。
+    args.push('--tools=Read,Glob,Grep,WebFetch,WebSearch,AskUserQuestion,ToolSearch');
     args.push('--system-prompt-snapshot', 'off', '--append-system-prompt-file', instructionsFile);
     if (paneAccess) args.push(...paneAccessArguments(engine, paneAccess));
     if (conversationId) args.push('--resume', conversationId);
@@ -207,10 +221,26 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
     if (paneAccess) args.push(...paneAccessArguments(engine, paneAccess));
     if (conversationId) {
       args.unshift('resume', conversationId);
-      if (definitionChanged) args.push('The role definition file has been updated. Read it again now and follow its latest contents.');
     }
+  }
+  // resume の位置引数より後でも効く CLI オプションを最後に固定する。
+  if (engine === 'codex') {
+    args.push(...codexPermissionArguments({ instructionsFile, permissionProfile }));
+  }
+  if (engine === 'codex') args.push('--ask-for-approval', 'never',
+    '-c', 'agents.enabled=false', '--disable', 'multi_agent', '--disable', 'multi_agent_v2');
+  if (engine === 'codex') args.push('--no-daemon');
+  if (engine === 'claude') {
+    if (backgroundWorkSettingsPath && !isSafePath(backgroundWorkSettingsPath)) throw new Error('invalid resident settings path');
+    // SessionStart による会話追跡と statusline を含む、アプリが準備した設定を渡す。
+    if (backgroundWorkSettingsPath) args.push('--settings', backgroundWorkSettingsPath);
+  }
+  if (engine === 'codex' && conversationId && definitionChanged) args.push('The role definition file has been updated. Read it again now and follow its latest contents.');
+  if (handoffFile !== null) {
+    if (!isSafePath(handoffFile) || !handoffFile.endsWith('.handoff')) throw new Error('invalid handoff file');
+    args.push(require('./residentHandoffPolicy').firstMessageText(handoffFile));
   }
   return args;
 }
 
-module.exports = { agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord };
+module.exports = { codexPermissionArguments, RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord };

@@ -1,41 +1,135 @@
 'use strict';
 // ペインにはこのランナーと 0600 の起動票のパスだけを渡す。
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const { listProcessTable } = require('./agentLifecycle');
 const { residentMessage } = require('./residentAgentErrors');
 const { spawn, execFileSync } = require('node:child_process');
-const { atomicWrite, buildResidentArguments, readPrivateJson } = require('./residentAgentFiles');
-const { isValidConversationId, isValidModelForEngine } = require('../renderer/claudeModel');
-const { firstMessageText } = require('./residentHandoffPolicy');
+const { atomicWrite, buildResidentArguments, codexPermissionArguments, readPrivateJson } = require('./residentAgentFiles');
+const { isValidConversationId } = require('../renderer/claudeModel');
 
-/** 設定を読む代わりに、CLI が解決した既定モデルを空の一時会話から問い合わせる。 */
-function resolveCodexDefault(cwd) {
+/** 空の一時会話で、実際の権限と CLI が選ぶモデルを起動前に確かめる。 */
+function checkCodexLaunch({ cwd, permissionArguments, permissionProfile, env = process.env, timeout = 15000, grace = 3000, cleanupTimeout = 9000,
+  list = listProcessTable, kill = process.kill.bind(process) }) {
   return new Promise((resolve, reject) => {
-    const child = spawn('codex', ['app-server'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('codex', ['app-server', ...permissionArguments], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let buffer = '';
     let settled = false;
-    const finish = (error, model) => {
+    let interrupted;
+    const handlers = new Map();
+    const finish = async (error, result) => {
       if (settled) return;
-      settled = true; clearTimeout(timer); child.stdin.destroy(); child.kill();
-      error ? reject(error) : resolve(model);
+      settled = true; clearTimeout(timer);
+      child.stdout.removeAllListeners('data'); child.stdout.resume(); buffer = '';
+      let completed = false;
+      let deadline;
+      const complete = () => {
+        if (completed) return;
+        completed = true; clearTimeout(deadline);
+        child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+        child.unref();
+        for (const [signal, handler] of handlers) process.removeListener(signal, handler);
+        // 確認中の中断は、後始末を済ませてから元のシグナルで終了する。
+        if (interrupted) { process.kill(process.pid, interrupted); return; }
+        if (error) reject(error.code === 'ENOENT' ? error : Object.assign(error, { reason: 'restriction-unconfirmed' }));
+        else resolve(result);
+      };
+      deadline = setTimeout(() => {
+        // プロセス表の取得障害でも出力の close を無期限には待たない。
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        error ||= new Error('Codex launch check cleanup timed out');
+        complete();
+      }, cleanupTimeout);
+      if (!child.pid) return complete();
+      const known = new Map();
+      const terminated = new Set();
+      const collect = async () => {
+        let table;
+        // 一時的な取得障害だけを取り直す。猶予と最終期限は再試行で延長しない。
+        while (!completed) {
+          try { table = await list(); break; }
+          catch { await new Promise(done => setTimeout(done, 20)); }
+        }
+        if (completed) return [];
+        const root = table.get(child.pid);
+        if (!known.size && root) known.set(root.pid, root);
+        const alive = new Map([...known].filter(([pid, row]) => {
+          const current = table.get(pid);
+          // 起動時刻は許容差なしで照合し、PID の再利用時は送信しない。
+          return current && current.lstart === row.lstart && current.pgid === row.pgid;
+        }));
+        // 終了の直前に生まれて親から切り離された子孫も、確認専用のグループで拾う。
+        const identity = known.get(child.pid);
+        const ownsGroup = !root || (identity?.lstart === root.lstart && identity?.pgid === root.pgid);
+        if (ownsGroup) for (const row of table.values()) {
+          if (row.pgid === child.pid && !known.has(row.pid)) { alive.set(row.pid, row); known.set(row.pid, row); }
+        }
+        let size;
+        do {
+          size = alive.size;
+          for (const row of table.values()) if (alive.has(row.ppid) && !alive.has(row.pid) && !known.has(row.pid)) {
+            alive.set(row.pid, row); known.set(row.pid, row);
+          }
+        } while (size !== alive.size);
+        return [...alive.values()].filter(row => !row.stat.startsWith('Z'));
+      };
+      try {
+        // 包みが先に終了して親子関係が切れる前に、子孫を控える。
+        await collect();
+        if (completed) return;
+        child.stdin.destroy();
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+        const until = Date.now() + grace;
+        while (!completed) {
+          const alive = await collect();
+          if (completed) return;
+          if (!alive.length && (child.exitCode !== null || child.signalCode !== null)) return complete();
+          if (child.exitCode !== null || child.signalCode !== null) {
+            // 親が終了した後は自身では回収できないため、残った子孫にも通常終了を依頼する。
+            for (const row of [...alive].reverse()) if (row.pid !== child.pid && !terminated.has(row.pid)) {
+              terminated.add(row.pid);
+              try { kill(row.pid, 'SIGTERM'); } catch { /* 終了済み */ }
+            }
+          }
+          if (Date.now() >= until) {
+            // 直前の表で同一性を確かめた子孫から終わらせる。
+            for (const row of alive.reverse()) { try { kill(row.pid, 'SIGKILL'); } catch { /* 終了済み */ } }
+          }
+          await new Promise(done => setTimeout(done, 20));
+        }
+      } catch (cleanupError) {
+        // 取得後の処理の例外は取り直さず、最終期限で元のエラーを返す。
+        error ||= cleanupError;
+      }
     };
-    const timer = setTimeout(() => finish(new Error('Codex default model query timed out')), 15000);
+    for (const signal of ['SIGHUP', 'SIGTERM', 'SIGINT']) {
+      const handler = () => { interrupted ||= signal; finish(new Error('Codex launch check interrupted')); };
+      handlers.set(signal, handler); process.on(signal, handler);
+    }
+    const timer = setTimeout(() => finish(new Error('Codex launch check timed out')), timeout);
     child.on('error', error => finish(error));
-    child.on('exit', () => { if (!settled) finish(new Error('Codex default model query exited')); });
+    child.on('exit', () => { if (!settled) finish(new Error('Codex launch check exited')); });
     child.stdin.on('error', error => finish(error));
+    child.stderr.resume();
     child.stdout.on('data', data => {
       buffer += data;
+      if (buffer.length > 1024 * 1024) return finish(new Error('Codex launch check response too large'));
       let end;
-      while ((end = buffer.indexOf('\n')) >= 0) {
+      while (!settled && (end = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-        let message; try { message = JSON.parse(line); } catch { continue; }
+        let message;
+        try { message = JSON.parse(line); } catch { continue; }
+        if (!message || typeof message !== 'object' || message.error) return finish(new Error('Codex launch check failed'));
         if (message.id === 1) {
+          if (!message.result || typeof message.result !== 'object' || Array.isArray(message.result)) return finish(new Error('Invalid Codex initialization'));
           child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
           child.stdin.write(JSON.stringify({ id: 2, method: 'thread/start', params: { cwd, ephemeral: true } }) + '\n');
         }
         if (message.id === 2) {
-          const model = message.result?.model;
-          finish(isValidModelForEngine('codex', model) ? null : new Error('Codex default model unresolved'), model);
+          const result = message.result;
+          const valid = result?.activePermissionProfile?.id === permissionProfile && result.activePermissionProfile.extends === null &&
+            result?.sandbox?.type === 'readOnly' && result?.approvalPolicy === 'never';
+          finish(valid ? null : new Error('Codex restrictions unconfirmed'), result);
         }
       }
     });
@@ -173,17 +267,13 @@ async function run(file) {
   try {
     let supportsSnapshot = false;
     if (config.engine === 'claude') supportsSnapshot = execFileSync('claude', ['--help'], { encoding: 'utf8', timeout: 10000 }).includes('--system-prompt-snapshot');
-    const defaultModel = config.engine === 'claude' ? 'default' : config.conversationId && !config.model ? await resolveCodexDefault(process.cwd()) : undefined;
-    const args = buildResidentArguments({ ...config, supportsSnapshot, defaultModel });
-    if (config.engine === 'codex') args.push('--no-daemon');
-    if (config.engine === 'claude' && config.backgroundWorkSettingsPath) args.push('--settings', config.backgroundWorkSettingsPath);
-    // 引き継いだ新しい会話の最初の発言は固定文。要点の中身は渡さず、アプリが作ったファイルのパスだけを渡す（CLI の引数配列で渡し、シェルを通さない）。
-    if (config.handoffFile !== undefined && config.handoffFile !== null) {
-      if (typeof config.handoffFile !== 'string' || !require('node:path').isAbsolute(config.handoffFile) || /[\x00-\x1f\x7f]/.test(config.handoffFile) || !config.handoffFile.endsWith('.handoff')) throw new Error('invalid handoff file');
-      args.push(firstMessageText(config.handoffFile));
-    }
-    save();
     const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE; delete env.TMUX; delete env.TMUX_PANE;
+    const permissionProfile = config.engine === 'codex' ? 'vkt_resident_' + randomUUID().replace(/-/g, '') : undefined;
+    const checked = config.engine === 'codex' ? await checkCodexLaunch({ cwd: process.cwd(), env,
+      permissionArguments: codexPermissionArguments({ instructionsFile: config.instructionsFile, permissionProfile }), permissionProfile }) : null;
+    const defaultModel = config.engine === 'claude' ? 'default' : config.conversationId && !config.model ? checked.model : undefined;
+    const args = buildResidentArguments({ ...config, supportsSnapshot, defaultModel, permissionProfile });
+    save();
     const child = spawn(config.engine, args, { stdio: 'inherit', env });
     startTime.start();
     let timer;
@@ -204,4 +294,4 @@ async function run(file) {
   } catch (error) { startTime.stop(); state.exited = true; state.reason = error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed'); state.error = residentMessage(state.reason, config.engine); persist.settleExit(); persist(); try { atomicWrite(file + '.log', error.message + '\n'); } catch { /* ログが書けなくても結果は書く。 */ } console.error(state.error); }
 }
 if (require.main === module) run(process.argv[2]).catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { resolveCodexDefault, ownedCodexConversation, keepStartTime, createPersist };
+module.exports = { checkCodexLaunch, ownedCodexConversation, keepStartTime, createPersist };

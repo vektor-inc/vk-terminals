@@ -1596,3 +1596,44 @@ test('管理ペイン: strict 判定でも本物の許可・質問・Codex承認
     'Continue? [y/N]', 'Continue? [Y/n]', 'Continue? (y/n)',
   ]) assert.equal(managedWaiting('⏺ 状態: 作業継続中\n' + dialog), true, dialog);
 });
+
+// #784: 実 CLI の質問キューと、回答欄へ移動した画面の両方を検出する。
+test('Codex の質問は処理中の表示があっても入力待ちになり、回答後は解除できる', () => {
+  const queued = '◦ Working (35s • esc to interrupt)\n• Queued follow-up inputs\n  ? 1 question · 10s\n    ⇧← to answer';
+  const queuedWithPrompt = queued + '\n \n› Ask Codex to do anything\n  GPT-6.3-Astra medium · ~/work\n  · CHECK784\n  ← for agents · ? for shortcuts';
+  const focused = '◦ Working (57s • esc to interrupt)\n続けますか\n  › 1. はい\n    2. いいえ\n    3. Other\n\n  enter submit   ⌃] skip   ⇧→ main prompt';
+  assert.equal(matchesWaiting(queued), true);
+  assert.equal(matchesWaiting(queuedWithPrompt), true);
+  assert.equal(matchesWaiting(focused), true);
+  for (const strict of [false, true]) {
+    for (const screen of [queued, queuedWithPrompt, focused]) assert.notEqual(findStructuralWaitingMatch(screen, { strict }), null);
+    for (const screen of ['? 1 question · 10s', '⇧← to answer', '質問例: ? 1 question · 10s\n⇧← to answer', '• Queued follow-up inputs\n› Ask Codex to do anything', focused + '\n• Continuing work']) {
+      assert.equal(findStructuralWaitingMatch(screen, { strict }), null, screen);
+    }
+    assert.equal(findStructuralWaitingMatch(queued + '\n' + '作業中\n'.repeat(16), { strict }), null);
+  }
+});
+
+// #784: 文字のない出力が続いても、現在画面の質問を解除しない。
+test('Codex の実画面: 非静止の評価をまたいで質問待ちを保ち、回答後に解除する', () => {
+  const { screen } = require('./fixtures/pane-send/codex-question-live.json');
+  for (const recentBuffer of ['', ' ', 'working heartbeat']) {
+    const buffer = selectWaitingBuffer({ quiescent: false, fullBuffer: screen, recentBuffer, liveScreen: screen });
+    assert.notEqual(findManagedStructuralWaitingMatch(buffer), null);
+    assert.equal(nextWaitingState({ prev: true, matches: matchesWaiting(buffer), excluded: false, quiescent: false }), true);
+  }
+  const answered = '• Tea selected.\n› Ask Codex to do anything';
+  const buffer = selectWaitingBuffer({ quiescent: false, fullBuffer: screen, recentBuffer: answered, liveScreen: answered });
+  assert.equal(nextWaitingState({ prev: true, matches: matchesWaiting(buffer), excluded: false, quiescent: false }), false);
+});
+
+// #784 A2・U1: 現在画面を使えるのは専用の質問 UI だけ。
+for (const { name, screen, accept } of require('./fixtures/codexQuestionScreens')) {
+  test(`Codex 現在画面の受理表: ${name}`, () => {
+    for (const recentBuffer of ['', 'working heartbeat']) {
+      const buffer = selectWaitingBuffer({ quiescent: false, fullBuffer: screen, recentBuffer, liveScreen: screen });
+      assert.equal(buffer, accept ? screen : recentBuffer);
+      assert.equal(nextWaitingState({ prev: true, matches: matchesWaiting(buffer), excluded: false, quiescent: false }), accept);
+    }
+  });
+}

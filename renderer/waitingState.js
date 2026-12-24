@@ -92,6 +92,8 @@ const WAITING_TARGET_NOUNS_PATTERN = new RegExp(
   + `(?!」|[・、]${WAITING_STATE_NAME}|から|へ|に変え|に切り替え|のタスク)`,
 );
 
+const CODEX_QUEUED_QUESTION = /(?:^|\n)[ \t]*\?[ \t]+\d+[ \t]+questions?[^\n]*\n[ \t]*⇧←[ \t]+to[ \t]+answer[ \t]*(?=\n|$)/i;
+
 const WAITING_PATTERNS = [
   /\[y\/N\]/i, /\[Y\/n\]/i, /\(y\/n\)/i,
   /Press Enter/i,
@@ -225,6 +227,8 @@ const WAITING_ONSET_CONTEXT_CHARS = 24;
 //   /approve.*\(y\/n\)/i がどちらの実装でも走るため）。
 function findWaitingMatchDetail(cleanBuffer) {
   if (typeof cleanBuffer !== 'string' || cleanBuffer === '') return null;
+  const question = findCodexQuestionEvidence(cleanBuffer);
+  if (question) return { raw: question, index: cleanBuffer.lastIndexOf(question), buffer: cleanBuffer };
   let best = null;
   for (const pattern of WAITING_PATTERNS) {
     const m = pattern.exec(cleanBuffer);
@@ -237,6 +241,8 @@ function findWaitingMatchDetail(cleanBuffer) {
 
 function findStructuralWaitingMatch(cleanBuffer, { strict = false } = {}) {
   if (typeof cleanBuffer !== 'string' || cleanBuffer === '') return null;
+  const question = findCodexQuestionEvidence(cleanBuffer);
+  if (question) return question;
   const tailBuffer = cleanBuffer.split('\n').slice(-STRUCTURAL_WAITING_TAIL_LINES).join('\n');
   let best = null;
   // 作業継続中の本文では文言・記号単独を根拠にせず、確認入力か選択UIの構造を要求する。
@@ -255,6 +261,7 @@ function findStructuralWaitingMatch(cleanBuffer, { strict = false } = {}) {
   const footerPartPattern = /^(?:enter\s+to\s+(?:select|confirm|submit\s+answer)|press\s+enter\s+to\s+confirm(?:\s+or\s+esc\s+to\s+cancel)?|esc\s+to\s+(?:cancel|exit|interrupt)|tab\s+to\s+(?:queue|amend)\b|[↑↓](?:\/[↑↓])?\s+to\s+navigate)$/i;
   const isOptionFooter = (line) => {
     const content = line.trim().replace(/^│\s*/, '').replace(/\s*│$/, '').trim();
+    if (/^enter[ \t]+submit[ \t]+⌃\][ \t]+skip[ \t]+⇧→[ \t]+main[ \t]+prompt$/i.test(content)) return tailBuffer.trimEnd().endsWith(content);
     return content !== '' && content.split('·').every((part) => footerPartPattern.test(part.trim()));
   };
   if (strict) {
@@ -481,6 +488,97 @@ function isOutputQuiescent({ now, lastOutputTime, quiescenceMs = WAITING_QUIESCE
   return now - (lastOutputTime || 0) >= quiescenceMs;
 }
 
+// 現在画面の最下段を起点に、質問本体と専用フッターの組を認識する（#784）。
+function hasCodexQuestionUi(screen) {
+  return findCodexQuestionEvidence(screen) !== null;
+}
+
+// 常設の入力案内を点灯根拠に含めず、質問が消えた静止画面で解除できるようにする。
+function findCodexQuestionEvidence(screen) {
+  if (typeof screen !== 'string' || !screen.trim()) return null;
+  const lines = screen.trimEnd().split('\n');
+  // 長い下書き・会話名で案内が15行より上へ移動しても、後続の構造で判定する。
+  const tail = lines.join('\n');
+  const queued = [...tail.matchAll(new RegExp(CODEX_QUEUED_QUESTION.source, 'gi'))].at(-1);
+  if (queued) {
+    // 最後の案内から入力欄を読む。補完候補と下書きは字下げで判定する。
+    const after = tail.slice(queued.index + queued[0].length).replace(/^\n/, '').split('\n');
+    while (after.length && !after[0].trim()) after.shift();
+    const hasInput = after.some(line => /^[ \t]*[›!»]/.test(line));
+    if (!after.length || (hasInput && after.every(line =>
+      !line.trim() || /^[ \t]{2,}\S/.test(line)
+      || /^[ \t]*[›!»]/.test(line)))) {
+      return queued[0].trim();
+    }
+  }
+
+  const tips = [
+    'tab to add notes', 'tab or esc to clear notes',
+    'enter to submit answer', 'enter to submit all',
+    '←/→ to navigate questions', '⌃p / ⌃n change question', 'esc to interrupt',
+  ];
+  const asyncTips = ['enter submit', '⌃] skip', '⇧→ main prompt', '⇧→ prev question',
+    '⇧← next question', '⇧← queued messages'];
+  const normalize = line => line.trim().replace(/[ \t]+/g, ' ').toLowerCase();
+  const isPart = part => /^option \d+\/\d+$/.test(part) || tips.includes(part)
+    || (part.endsWith('…') && part.length > 1 && tips.some(tip => tip.startsWith(part.slice(0, -1))));
+
+  // 公式は案内部品の間で改行する。幅による3行以上の折り返しも同じ文法で読む。
+  let start = lines.length;
+  const asyncParts = [];
+  while (start > 0) {
+    const row = lines[start - 1].trim().toLowerCase().split(/[ \t]{3,}/);
+    if (!row.every(part => asyncTips.includes(part) || /^option \d+\/\d+$/.test(part))) break;
+    asyncParts.unshift(...row);
+    start--;
+  }
+  const asyncQuestion = asyncParts.length > 0;
+  if (!asyncQuestion) start = lines.length;
+  const parts = [...asyncParts];
+  while (!asyncQuestion && start > 0) {
+    const line = normalize(lines[start - 1]);
+    const row = line.split('|').map(part => part.trim());
+    if (!row.every(isPart)) break;
+    parts.unshift(...row);
+    start--;
+  }
+  if (start === lines.length) return null;
+  const body = lines.slice(0, start);
+  const heading = body.some(line => /^[ \t]*Question \d+\/\d+ \(\d+ unanswered\)(?: · auto-resolves in .+)?[ \t]*$/.test(line));
+  const evidence = lines.slice(start).join('\n');
+  const submitted = asyncQuestion
+    ? parts.includes('enter submit') && parts.includes('⌃] skip')
+    : parts.some(part => /^enter to submit (?:answer|all)$/.test(part));
+  const truncatedSubmit = heading && parts.some(part => part.endsWith('…') && part.startsWith('enter to'));
+  if (!submitted && !truncatedSubmit) return null;
+  if (asyncQuestion) {
+    // 単問の自由入力は、書き始めると見出しもプレースホルダーも無い。
+    if (parts.includes('⇧→ main prompt') || parts.includes('⇧→ prev question')) return evidence;
+    if (body.some(line => /^[ \t]*\d+ of \d+[ \t]*$/.test(line)
+      || /^[ \t]*(?:›[ \t]*)?Type your answer[ \t]*$/.test(line))) return evidence;
+  } else if (heading) return evidence;
+
+  // 見出しがない場合は、空行・深い字下げの続き行を含む選択肢の塊を要求する。
+  let count = 0;
+  let continuationIndent = Infinity;
+  for (let index = body.length - 1; index >= 0; index--) {
+    const line = body[index];
+    if (!line.trim()) continue;
+    const option = line.match(/^([ \t]*(?:›[ \t]*)?)\d+\.[ \t]+\S/);
+    if (option) {
+      if (continuationIndent <= option[1].length) return null;
+      count++;
+      continuationIndent = Infinity;
+    } else {
+      const indent = line.match(/^[ \t]*/)[0].length;
+      if (count >= 2 && indent === 0) break;
+      continuationIndent = Math.min(continuationIndent, indent);
+    }
+  }
+  const minimum = asyncQuestion && parts.some(part => /^option \d+\/\d+$/.test(part)) ? 1 : 2;
+  return count >= minimum ? evidence : null;
+}
+
 // 判定に使うバッファを、判定の種類で使い分ける（issue vektor-inc/vk-orchestrator#212）。
 //   - 静止評価（quiescent = true / 出力が止まっている）
 //       画面に残っているダイアログを拾う必要があるため、直近ウィンドウ全体
@@ -496,7 +594,10 @@ function isOutputQuiescent({ now, lastOutputTime, quiescenceMs = WAITING_QUIESCE
 //   本物のダイアログが出ている最中に別プロセスが出力を流し続けると、上限評価で
 //   いったん解除され得る。その場合も出力が止まった時点の静止評価で waitingLines 全体を
 //   見直して再点灯するため、状態は自己修復する（ビープはクールダウンで抑止される）。
-function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer }) {
+function selectWaitingBuffer({ quiescent, fullBuffer, recentBuffer, liveScreen = null }) {
+  // 質問の保持と、履歴に案内が残る静止時の解除は、現在画面で判定する。
+  if (liveScreen && (hasCodexQuestionUi(liveScreen)
+    || (quiescent && CODEX_QUEUED_QUESTION.test(fullBuffer || '')))) return liveScreen;
   return (quiescent ? fullBuffer : recentBuffer) || '';
 }
 

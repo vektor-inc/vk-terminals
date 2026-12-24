@@ -1812,6 +1812,7 @@ function checkWaiting(paneId) {
     quiescent,
     fullBuffer: t.waitingLines,
     recentBuffer: t.recentLines,
+    liveScreen: t.engine === 'codex' ? extractScreenLines(t.term?.buffer?.active, t.term?.rows)?.join('\n') : null,
   }));
   // findWaitingMatch は真偽値ではなく、一致箇所（前後の文脈込み）の文字列そのものを
   // 返す（issue #352）。バッファ内で最も後ろの一致（画面下端に最も近い、ライブな

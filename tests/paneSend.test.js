@@ -728,3 +728,47 @@ test('#764 review 加工画面のモード省略とお知らせ同時変更', ()
   echoed.lines.push({ text: '• News' });
   assert.equal(compare().footerChanged, true);
 });
+
+// #784: 実 CLI の会話名付きフッターを入力本文に含めない。
+for (const title of ['', '  · CHECK784\n']) {
+  test(`Codex のモデル行と操作案内を入力域から除く（会話名 ${!!title}）`, () => {
+    const make = text => {
+      const lines = (`› ${text}\n \n  GPT-6.3-Astra medium · ~/work\n${title}  ← for agents · ? for shortcuts`).split('\n');
+      return { engine: 'codex', cursorX: 2, cursorY: 0, lines: lines.map(line => ({text: line, cells: [...line].map((chars, i) => ({ chars, dim: line.startsWith('› ') && i >= 2 }))})) };
+    };
+    assert.equal(inputField(make('Ask Codex to do anything')).text, '');
+    const draft = make('actual draft');
+    draft.lines[0].cells.forEach(c => { c.dim = false; }); draft.cursorX = 14;
+    assert.equal(inputField(draft).text, 'actual draft');
+    const multiline = make('first\nsecond'); multiline.cursorY = 1; multiline.cursorX = 6;
+    assert.equal(inputField(multiline).text, 'first\nsecond');
+    const fake = make('first\n  GPT-6.3-Astra medium · ~/fake\nsecond'); fake.cursorY = 2; fake.cursorX = 6;
+    assert.equal(inputField(fake).text, 'first\n  GPT-6.3-Astra medium · ~/fake\nsecond');
+  });
+}
+
+// #784: 操作案内が隠れた実 CLI 画面。本文内の似た行を終端にしない。
+for (const cols of [80, 120, '80-long', '120-long']) {
+  test(`Codex ${cols} 桁: 短い依頼でも操作案内が隠れる場合の終端を照合する`, () => {
+    const screen = JSON.parse(fs.readFileSync(path.join(__dirname, `fixtures/pane-send/codex-short-request-${cols}.json`)));
+    const field = inputField(screen);
+    assert.ok(field);
+    assert.ok(field.text.trimEnd().endsWith('.handoff.request"'));
+    assert.equal(field.text.includes('GPT-6.3-Astra'), false);
+    // 同型のモデル行が本文にあれば、どちらが終端か推測しない。
+    const spoof = structuredClone(screen);
+    spoof.lines.splice(spoof.cursorY, 0, { text: '  GPT-6.3-Astra low · /tmp/spoof' });
+    spoof.cursorY++;
+    assert.equal(inputField(spoof), null);
+    const noGap = structuredClone(screen);
+    noGap.lines[screen.cursorY + 1].text = '  user suffix';
+    assert.equal(inputField(noGap), null);
+  });
+}
+
+test('Codex の Plan mode と長い会話名でも、右寄せの案内を本文に含めない', () => {
+  const screen = require('./fixtures/pane-send/codex-short-request-plan.json');
+  const field = inputField(screen);
+  assert.ok(field.text.endsWith('.handoff.request"'));
+  assert.equal(field.text.includes('Plan mode'), false);
+});

@@ -583,7 +583,8 @@ test('Claude Code の起動引数は、入口のツール名だけを許可し�
   assert.deepEqual(allowed, [`--allowedTools=${TOOL_NAMES.map(name => `mcp__vk_terminals_panes__${name}`).join(',')}`]);
   assert.ok(!args.includes('--strict-mcp-config'));
   assert.ok(!args.includes('--allowedTools') && !args.includes('--mcp-config')); // 値を別の引数にする形は使わない
-  assert.ok(!args.some(arg => /--(dangerously|permission-mode|settings)|bypass/.test(arg))); // 入口以外の許可・承認方針は触らない
+  assert.ok(!args.some(arg => /--(dangerously|permission-mode)|bypass/.test(arg)));
+  assert.ok(!args.includes('--settings')); // 設定が渡されない場合は利用者のフックも変更しない
   const config = JSON.parse(args.find(arg => arg.startsWith('--mcp-config=')).slice('--mcp-config='.length));
   assert.deepEqual(config, { mcpServers: { vk_terminals_panes: { command: ACCESS.command, args: [ACCESS.script, ACCESS.accessFile], env: { ELECTRON_RUN_AS_NODE: '1' } } } });
   // 後ろに足す引数（--settings と最初の発言）は、入口の引数のあとに来る。
@@ -597,8 +598,8 @@ test('Claude Code の再開（resume）でも、同じ入口の引数が付く',
   assert.ok(args.includes('--resume') && args.some(arg => arg.startsWith('--allowedTools=')) && args.some(arg => arg.startsWith('--mcp-config=')));
 });
 
-test('Codex の起動引数は、入口のサーバーとそのツールの自動承認だけを -c で足す（初期の発言は最後のまま）', () => {
-  const args = buildResidentArguments({ engine: 'codex', model: '', instructionsFile: '/i.md', conversationId: OTHER, defaultModel: 'gpt-5.4', definitionChanged: true, paneAccess: ACCESS });
+test('Codex の起動引数は、入口の自動承認と常駐の制限を付ける（初期の発言は最後のまま）', () => {
+  const args = buildResidentArguments({ engine: 'codex', permissionProfile: 'vkt_resident_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', model: '', instructionsFile: '/i.md', conversationId: OTHER, defaultModel: 'gpt-5.4', definitionChanged: true, paneAccess: ACCESS });
   const overrides = args.filter((arg, index) => args[index - 1] === '-c' && arg.startsWith('mcp_servers.'));
   assert.deepEqual(overrides, [
     `mcp_servers.vk_terminals_panes.command=${JSON.stringify(ACCESS.command)}`,
@@ -608,15 +609,17 @@ test('Codex の起動引数は、入口のサーバーとそのツールの自�
   ]);
   assert.equal(args[0], 'resume');
   assert.ok(args.at(-1).startsWith('The role definition file has been updated'));
-  // 承認方針・サンドボックス・ネットワークは触らない。
-  assert.ok(!args.some(arg => /approval_policy|sandbox|network|dangerously|--ask-for-approval|--full-auto|default_tools_approval_mode/.test(arg)));
-  const fresh = buildResidentArguments({ engine: 'codex', model: '', instructionsFile: '/i.md', paneAccess: ACCESS });
+  // 組み込み操作は読み取り専用とし、専用ツールの承認設定を保つ。
+  assert.ok(args.includes('default_permissions="vkt_resident_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"') && args.includes('never') && args.includes('agents.enabled=false'));
+  assert.ok(!args.some(arg => /dangerously|--full-auto|default_tools_approval_mode/.test(arg)));
+  assert.ok(args.some(arg => arg.startsWith('permissions=') && arg.endsWith('network={enabled=false}}}')));
+  const fresh = buildResidentArguments({ engine: 'codex', permissionProfile: 'vkt_resident_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', model: '', instructionsFile: '/i.md', paneAccess: ACCESS });
   assert.ok(fresh.some(arg => arg.startsWith('mcp_servers.vk_terminals_panes.command=')));
 });
 
 test('入口の設定が無ければ、これまでと同じ引数になる。パスが不正なら作らない', () => {
   for (const engine of ['claude', 'codex']) {
-    const base = { engine, model: '', instructionsFile: '/i.md', sessionId: TOKEN, supportsSnapshot: true };
+    const base = { engine, permissionProfile: 'vkt_resident_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', model: '', instructionsFile: '/i.md', sessionId: TOKEN, supportsSnapshot: true };
     assert.deepEqual(buildResidentArguments(base), buildResidentArguments({ ...base, paneAccess: null }));
     assert.ok(!buildResidentArguments(base).some(arg => /mcp/i.test(arg)));
     assert.throws(() => buildResidentArguments({ ...base, paneAccess: { ...ACCESS, accessFile: 'relative' } }), /invalid resident pane access/);

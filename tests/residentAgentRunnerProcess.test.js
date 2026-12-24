@@ -47,7 +47,7 @@ if (process.argv[2] === 'app-server') {
           }
         }, 10);
       }
-      if (message.id === 2) process.stdout.write(JSON.stringify({ id: 2, result: { model: 'gpt-5' } }) + '\\n');
+      if (message.id === 2) process.stdout.write(JSON.stringify({ id: 2, result: { model: 'gpt-5', activePermissionProfile: { id: JSON.parse(process.argv.find(a => a.startsWith('default_permissions=')).slice('default_permissions='.length)), extends: null }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never' } }) + '\\n');
     }
   });
 } else {
@@ -141,4 +141,89 @@ test('結果ファイルの保存が一時的に失敗しても、起動時刻�
     try { process.kill(Number(fs.readFileSync(path.join(dir, 'main-started'), 'utf8')), 'SIGKILL'); } catch { /* 終了済み */ }
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// #784: 全経路で、確認できた権限だけを本体の起動へ渡す。
+const CHECK_CODEX = `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2), dir = process.env.FAKE_DIR, mode = process.env.CHECK_MODE;
+const record = { args, cwd: process.cwd(), pid: process.pid, tmux: process.env.TMUX, electron: process.env.ELECTRON_RUN_AS_NODE };
+if (args[0] !== 'app-server') { fs.writeFileSync(dir + '/main.json', JSON.stringify(record)); process.exit(0); }
+fs.writeFileSync(dir + '/check.json', JSON.stringify(record));
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line);
+  if (mode === 'exit') return process.exit(0);
+  if (mode === 'timeout') return;
+  if (mode === 'error' || (mode === 'thread-error' && request.id === 2)) return console.log(JSON.stringify({ id: request.id, error: { code: -1, message: 'unavailable' } }));
+  if (mode === 'non-json-only') return console.log('{');
+  if (mode === 'non-json-then-ok') console.log('startup notice');
+  if (mode === 'malformed') return console.log('null');
+  if (request.id === 1) return console.log(JSON.stringify({ id: 1, result: {} }));
+  if (request.id !== 2) return;
+  fs.writeFileSync(dir + '/request.json', JSON.stringify(request));
+  const profile = JSON.parse(args.find(a => a.startsWith('default_permissions=')).slice('default_permissions='.length));
+  const result = { activePermissionProfile: { id: profile, extends: null }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never', model: 'gpt-5.4' };
+  if (mode === 'id') result.activePermissionProfile.id = 'other';
+  if (mode === 'extends') result.activePermissionProfile.extends = ':read-only';
+  if (mode === 'sandbox') result.sandbox.type = 'workspaceWrite';
+  if (mode === 'approval') result.approvalPolicy = 'on-request';
+  if (mode === 'missing') delete result.activePermissionProfile;
+  if (mode === 'model') delete result.model;
+  console.log(JSON.stringify({ id: 2, result }));
+});
+`;
+async function checkedLaunch(t, route, mode) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-launch-check-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'codex'), CHECK_CODEX, { mode: 0o755 });
+  // タイムアウトの境界だけを短縮し、本体と同じエラー経路を通す。
+  fs.writeFileSync(path.join(dir, 'timer.js'), "const original = global.setTimeout; global.setTimeout = (fn, ms, ...args) => original(fn, ms === 15000 && ['timeout', 'non-json-only'].includes(process.env.CHECK_MODE) ? 1500 : ms, ...args);");
+  const file = path.join(dir, 'launch.json');
+  const config = { engine: 'codex', model: route === 'new' ? 'gpt-5.4' : '', instructionsFile: path.join(dir, 'role.md'), token: UUID,
+    conversationId: ['resume', 'definition', 'summary', 'rollback'].includes(route) ? UUID : null,
+    definitionChanged: route === 'definition', handoffFile: route === 'handoff' ? path.join(dir, 'text.handoff') : null };
+  fs.writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+  const child = spawn(process.execPath, ['-r', path.join(dir, 'timer.js'), RUNNER, file], {
+    cwd: dir, env: { ...process.env, PATH: dir + path.delimiter + process.env.PATH, FAKE_DIR: dir, CHECK_MODE: mode, TMUX: 'unused', TMUX_PANE: 'unused' }, stdio: 'ignore',
+  });
+  t.after(() => child.kill('SIGKILL'));
+  await new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve); });
+  const checked = readJson(path.join(dir, 'check.json'));
+  assert.ok(checked);
+  assert.throws(() => process.kill(checked.pid, 0), { code: 'ESRCH' });
+  assert.equal(checked.cwd, dir);
+  assert.equal(checked.tmux, undefined);
+  assert.equal(checked.electron, undefined);
+  assert.ok(!checked.args.some(a => a.includes('mcp_servers')));
+  return { dir, file, checked, state: readJson(file + '.result'), main: readJson(path.join(dir, 'main.json')) };
+}
+for (const route of ['new', 'resume', 'definition', 'summary', 'handoff', 'rollback']) {
+  for (const mode of ['ok', 'id', 'extends', 'sandbox', 'approval', 'error', 'thread-error', 'exit', 'timeout', 'malformed', 'non-json-only', 'non-json-then-ok', 'missing']) {
+    test(`Codex 起動前確認: ${route} / ${mode}`, async t => {
+      const result = await checkedLaunch(t, route, mode);
+      if (!['ok', 'non-json-then-ok'].includes(mode)) {
+        assert.equal(result.main, null);
+        assert.equal(result.state.reason, 'restriction-unconfirmed');
+        return;
+      }
+      assert.ok(result.main);
+      const permissionArguments = result.checked.args.slice(1);
+      for (let i = 0; i < permissionArguments.length; i += 2) assert.ok(result.main.args.some((arg, n, args) => arg === permissionArguments[i] && args[n + 1] === permissionArguments[i + 1]));
+      assert.equal(readJson(path.join(result.dir, 'request.json')).params.ephemeral, true);
+      assert.equal(readJson(result.file).permissionProfile, undefined);
+      const next = await checkedLaunch(t, route, mode);
+      assert.notEqual(next.checked.args[2], result.checked.args[2]);
+    });
+  }
+}
+for (const route of ['new', 'resume', 'handoff']) {
+  test(`既定モデルの確認: ${route}`, async t => {
+    const result = await checkedLaunch(t, route, 'model');
+    assert.equal(Boolean(result.main), route !== 'resume');
+  });
+}
+
+test('Codex が見つからない場合は CLI の案内を保つ', async () => {
+  const { checkCodexLaunch } = require('../utils/residentAgentRunner');
+  await assert.rejects(checkCodexLaunch({ cwd: os.tmpdir(), env: { PATH: '/nonexistent' }, permissionArguments: [], permissionProfile: 'vkt_resident_' + 'a'.repeat(32) }), { code: 'ENOENT' });
 });

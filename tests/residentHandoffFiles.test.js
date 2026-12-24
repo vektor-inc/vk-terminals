@@ -157,3 +157,22 @@ test('保存先のフォルダを確かめられない構成では、引き継�
   fs.chmodSync(dir, 0o700);
   assert.equal(files.canUse(), true);
 }));
+
+// #784: 依頼ファイルも同じ保護と回収を通し、リンク先に書き込まない。
+test('要約依頼は 0600 の新規ファイルに保存し、完了・定義削除で回収する', () => withDir(dir => {
+  const files = createHandoffFiles(dir);
+  const file = files.saveRequest('one', REQUEST);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.match(fs.readFileSync(file, 'utf8'), /<<<VK_HANDOFF_BEGIN /);
+  files.removeRequest('one', REQUEST);
+  assert.equal(fs.existsSync(file), false);
+  const outside = path.join(dir, 'outside');
+  fs.writeFileSync(outside, 'unchanged');
+  fs.symlinkSync(outside, file);
+  files.saveRequest('one', REQUEST);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'unchanged');
+  files.removeSummaries('one');
+  assert.equal(fs.existsSync(file), false);
+  files.saveRequest('gone', REQUEST);
+  assert.equal(files.sweepOrphans(['one']), 1);
+}));

@@ -79,8 +79,30 @@ function inputField(state) {
         || !Number.isInteger(state.cursorY) || state.cursorY < i || state.cursorY >= footer) return null;
     } else {
       // Codex は入力開始時に shortcuts を隠す。カーソルが入力域にある場合だけ枠を特定する。
-      if (!Number.isInteger(state.cursorY) || state.cursorY < i || state.cursorY >= lines.length - 2) return null;
-      bodyEnd = lines.length - 2;
+      const clipped = /↑[ \t]*$/.test(lines[i])
+        && state.lines[i].cells?.at(-1)?.chars === '↑'
+        && state.cursorY === lines.length - 2 && !lines.at(-1).trim();
+      if (!Number.isInteger(state.cursorY) || state.cursorY < i || state.cursorY >= lines.length - (clipped ? 1 : 2)) return null;
+      // 縦スクロール時はフッターが画面外へ出る。印と下端を照合できる非空の本文だけ読む。
+      bodyEnd = lines.length - (clipped ? 1 : 2);
+      // Codex 0.178 はモデル行と操作案内の間に会話名を出すことがある（#784）。
+      // 下端の操作案内と組み合わせ、本文中のモデル名を入力の終端にしない。
+      if (/^\s*← for agents\b/.test(lines.at(-1))) {
+        for (let at = lines.length - 2; at >= i + 1; at -= 1) {
+          if (/^  (?:GPT-|gpt-|o[134]\b)[^\n]* · (?:~|\/|[A-Z]:\\)/.test(lines[at])) { bodyEnd = at; break; }
+        }
+      }
+      if (!clipped && !/^\s*← for agents\b/.test(lines.at(-1))) {
+        // 操作案内だけが隠れる表示では、カーソル・空行・一意なモデル行を組で照合する。
+        // 本文の似た行まで候補に数え、複数ある画面を推測で送信可能にしない。
+        const models = lines.map((line, at) => at > i && /^  (?:GPT-|gpt-|o[134]\b)[^\n]* · (?:~|\/|[A-Z]:\\)/.test(line) ? at : -1).filter(at => at >= 0);
+        if (models.length) {
+          if (models.length !== 1 || models[0] !== state.cursorY + 2 || lines[state.cursorY + 1].trim()
+            || !lines.slice(models[0]).every(line => !line.trim() || /^ {2,}\S/.test(line))) return null;
+          bodyEnd = models[0] - 1;
+        }
+      }
+      if (state.cursorY >= bodyEnd) return null;
     }
     let text = [lines[i].slice(prompt[0].length), ...lines.slice(i + 1, bodyEnd)].join('\n').replace(/(?:\n[ \t]*)+$/, '');
     const cells = state.lines[i].cells?.slice(prompt[0].length).filter(cell => cell.chars.trim());

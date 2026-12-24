@@ -85,3 +85,23 @@ for (const failure of ['ペインが見つかりません', '保存できませ�
   assert.equal(alert.hidden, false); assert.equal(alert.textContent, failure);
   assert.equal(f.document.querySelector('[data-response-retry]').getAttribute('aria-disabled'), null);
 });
+
+for (const state of ['resolved', 'dismissed', 'unknown']) test(`A13/U4: 操作失敗の後に${state}へ変わったら古いエラーを消す`, async t => {
+  const f = await fixture(t); f.body.actionFailure = '保存できませんでした';
+  f.document.querySelector('[data-response-retry]').click();
+  await until(() => f.document.querySelector('.resident-room-error').textContent.includes('保存できませんでした'));
+  f.body.deliveries[0].noReply.state = state; f.view.refresh();
+  await until(() => f.document.querySelector('.resident-room-error').hidden);
+});
+test('A13/U4: 一つの発言の解決で、別の常駐の未解消エラーを消さない', async t => {
+  const f = await fixture(t);
+  f.body.deliveries.push({ ...structuredClone(f.body.deliveries[0]), to: 'aki', residentName: 'アキ' }); f.view.refresh();
+  await until(() => f.document.querySelectorAll('[data-response-retry]').length === 2);
+  f.body.actionFailure = 'ハルの失敗'; f.document.querySelectorAll('[data-response-retry]')[0].click();
+  await until(() => f.document.querySelector('.resident-room-error').textContent.includes('ハルの失敗'));
+  f.body.actionFailure = 'アキの失敗'; f.document.querySelectorAll('[data-response-retry]')[1].click();
+  await until(() => f.document.querySelector('.resident-room-error').textContent.includes('アキの失敗'));
+  f.body.deliveries[0].noReply.state = 'resolved'; f.view.refresh();
+  await until(() => !f.document.querySelector('.resident-room-error').textContent.includes('ハルの失敗'));
+  assert.match(f.document.querySelector('.resident-room-error').textContent, /アキの失敗/);
+});

@@ -118,16 +118,35 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
     },
   };
 }
-function transition(item, target) {
+function transition(item, target, { observation, at } = {}) {
+  if (observation) item.noReply = { ...observation, attempt: item.noReply?.attempt || 1, ...(item.noReply?.previous ? { previous: item.noReply.previous } : {}) };
   const o = item.noReply;
+  if (target === 'retry') {
+    const previous = { ...o }; delete previous.previous;
+    item.noReply = { ...o, previous, state: 'queued', attempt: o.attempt + 1, requestedAt: at };
+    item.state = 'unread'; delete item.doneAt;
+    return item;
+  }
+  if (['watching', 'missing', 'unknown', 'dismissed', 'resolved'].includes(target)) {
+    o.state = target;
+    if (target === 'resolved') {
+      delete o.previous;
+      if (item.state === 'unread') { item.state = 'delivered'; item.doneAt = at; }
+    }
+    return item;
+  }
+  // 送信結果より先に届いた返事を、未読へ巻き戻して再配達しない。
+  if (o?.state === 'resolved' && target === 'unread') target = 'delivered';
+  if (o?.attempt === 1 && o.state === 'watching' && target === 'dropped') o.state = 'unknown';
+  if (o && !['resolved', 'dismissed'].includes(o.state) && target === 'unconfirmed') o.state = 'unknown';
   if (o && o.attempt > 1 && !['resolved', 'dismissed'].includes(o.state)) {
     if (target === 'unread') o.state = 'queued';
-    if (target === 'unconfirmed') o.state = 'unknown';
     if (target === 'dropped') {
       if (o.previous) item.noReply = o.previous;
       else o.state = 'unknown';
     }
   }
   item.state = target;
+  return item;
 }
 module.exports = { transition, normalize, visible, createScan, feed, createResponseReader, safeText };

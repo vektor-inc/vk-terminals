@@ -230,7 +230,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       try {
         const thread = clone(await bodyOf(id));
         let changed = false;
-        for (const entry of thread.deliveries) if (entry.state === 'sending') { entry.state = 'unconfirmed'; entry.reason = 'restarted'; entry.doneAt = now(); changed = true; }
+        for (const entry of thread.deliveries) if (entry.state === 'sending') { NoReply.transition(entry, 'unconfirmed'); entry.reason = 'restarted'; entry.doneAt = now(); changed = true; }
         restoring.delete(id);
         if (changed) await commit(thread, { strict: false });
       } catch (error) {
@@ -529,13 +529,13 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     }
     // 項目には、受け付けたときの宛先の停止回数を持たせる（停止の前に受け付けた未配達を、再開後に届けないため）。
     const stamp = id => { const count = stopMark(id); return count > 0 ? { stop: count } : {}; };
-    for (const mention of queued) next.deliveries.push({ key: `m${seq}:${mention.id}`, to: mention.id, kind: 'message', seq, state: 'unread', at, ...stamp(mention.id) });
+    for (const mention of queued) next.deliveries.push(NoReply.transition({ key: `m${seq}:${mention.id}`, to: mention.id, kind: 'message', seq, at, ...stamp(mention.id) }, 'unread'));
     // 上限に当たった（この発言が上限に当たる発言、または、すでに超えていた）。到達した時点の設定値を残し、参加している常駐へ、止まるよう 1 回だけ伝える。
     const latchedNow = !next.stopped && !next.limitReached && resident && (over || (counted && next.countedMessages >= max));
     if (latchedNow) {
       next.limitReached = true;
       next.limitReachedAtRounds = normalizeMaxRounds(maxRounds());
-      for (const id of next.participants) next.deliveries.push({ key: `limit:${id}`, to: id, kind: 'limit', state: 'unread', at, ...stamp(id) });
+      for (const id of next.participants) next.deliveries.push(NoReply.transition({ key: `limit:${id}`, to: id, kind: 'limit', at, ...stamp(id) }, 'unread'));
     }
     next.updatedAt = at;
     const result = { ok: true, thread: next.id, seq, created, awaitUserReply, ...mentionReport(mentions), stopped: next.stopped,
@@ -707,10 +707,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
           target = selector.otherwise; // 停止より後に受け付けた項目は、取り下げずに別の状態にする
           targetReason = undefined;
         }
-        if (observation && next.messages[item.seq - 1]?.author.kind === 'human') item.noReply = { ...observation, attempt: item.noReply?.attempt || 1, ...(item.noReply?.previous ? { previous: item.noReply.previous } : {}) };
-        NoReply.transition(item, target);
+        NoReply.transition(item, target, { observation: next.messages[item.seq - 1]?.author.kind === 'human' ? observation : undefined });
         if (targetReason) item.reason = targetReason; else delete item.reason;
-        if (target !== 'unread' && target !== 'sending') item.doneAt = at; else delete item.doneAt;
+        if (item.state !== 'unread' && item.state !== 'sending') item.doneAt = at; else delete item.doneAt;
         changed += 1;
       }
       if (changed === 0 || (strict && selector.keys && changed !== selector.keys.length)) {
@@ -850,12 +849,14 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   function resolveResponses(thread, residentId, generation) {
     for (const d of thread.deliveries) {
       if (d.to !== residentId || !d.noReply || (deliveryGenerations.get(d.noReply.nonce) || 0) > generation) continue;
-      if (d.state === 'unread') { d.state = 'delivered'; d.doneAt = now(); }
-      d.noReply.state = 'resolved'; delete d.noReply.previous;
+      if (d.state === 'unread' && d.noReply.attempt === 1) continue;
+      responseIdleSince.delete(d.noReply.nonce);
+      NoReply.transition(d, 'resolved', { at: now() });
     }
   }
 
   // 観測中の索引だけを読み、結果はスレッドの排他内で最新の票と照合する。
+  const responseIdleSince = new Map();
   async function observeResponses() {
     if (!responseReader) return;
     for (const summary of summaries.values()) {
@@ -868,16 +869,24 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
           const record = conversation(d.to);
           let state = 'watching';
           const definitions = listDefinitions();
-          if (!definitions || !record) continue;
-          if (!definitions.agents.some(a => a.id === d.to) || record.engine !== o.engine || (o.conversationId && record.conversationId !== o.conversationId) || (record.definitionHash || '') !== o.definitionHash || isStopped(d.to) || (d.stop || 0) !== stopMark(d.to)) state = 'unknown';
+          // 削除後は運用記録も消えるため、定義の削除を先に判定する。
+          if ((definitions && !definitions.agents.some(a => a.id === d.to)) || next.stopped || isStopped(d.to) || (d.stop || 0) !== stopMark(d.to)
+            || (record && (record.engine !== o.engine || (o.conversationId && record.conversationId !== o.conversationId) || (record.definitionHash || '') !== o.definitionHash))) state = 'unknown';
           else {
-            const result = responseReader.read(o, next.id, { conversationId: o.conversationId || record.conversationId });
+            let idle = false;
+            try { idle = (await canDeliver(d.to))?.ok === true; } catch (error) { warn('Resident response readiness:', error.message); }
+            if (!idle) responseIdleSince.delete(o.nonce);
+            else if (!responseIdleSince.has(o.nonce)) responseIdleSince.set(o.nonce, now());
+            let result = { state: 'watching' };
+            if (definitions && record) {
+              try { result = responseReader.read(o, next.id, { conversationId: o.conversationId || record.conversationId }); } catch (error) { warn('Resident response read:', error.message); }
+            }
             if (result.binding && (!o.conversationId || !o.fileIdentity)) { Object.assign(o, result.binding); changed = true; }
             if (result.state === 'unknown') state = 'unknown';
-            else if (result.state === 'missing' && (await canDeliver(d.to))?.ok) { state = 'missing'; o.hasText = !!result.text; }
-            else if (result.state === 'watching' && result.caughtUp === true && result.retrying !== true && now() - o.requestedAt > 30000 && (await canDeliver(d.to))?.ok) state = 'unknown';
+            else if (result.state === 'missing' && idle) { state = 'missing'; o.hasText = !!result.text; }
+            else if (idle && now() - responseIdleSince.get(o.nonce) >= 5 * 60 * 1000) state = 'unknown';
           }
-          if (state !== o.state) { o.state = state; changed = true; }
+          if (state !== o.state) { responseIdleSince.delete(o.nonce); NoReply.transition(d, state); changed = true; }
         }
         if (changed) { await commit(next, { strict: false }); announce(next.id); }
       }).catch(error => warn('Resident response observation:', error.message));
@@ -899,9 +908,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       if (action === 'pane') return { ok: true, residentId };
       if (action === 'retry') {
         if (!canRetry(next, d)) return { ok: false, message: '常駐やスレッドが停止中、または上限のため頼み直せません。' };
-        const previous = { ...d.noReply }; delete previous.previous;
-        d.noReply.previous = previous; d.noReply.state = 'queued'; d.noReply.attempt++; d.noReply.requestedAt = now(); d.state = 'unread'; delete d.doneAt;
-      } else d.noReply.state = 'dismissed';
+        responseIdleSince.delete(d.noReply.nonce);
+        NoReply.transition(d, 'retry', { at: now() });
+      } else { responseIdleSince.delete(d.noReply.nonce); NoReply.transition(d, 'dismissed'); }
       try { await commit(next, { reserve: true }); } catch { return refuse('save-failed'); }
       announce(threadId); kick(); return { ok: true };
     });

@@ -241,7 +241,15 @@
       // 状態が変わった発言に、以前の保存失敗を残さない。
       const replyFailure = replyFailures.get(selected);
       if (replyFailure && current?.messages.find(item => item.seq === replyFailure.seq)?.userReplyState !== replyFailure.state) replyFailures.delete(selected);
-      updateHint(); showFailure([failures.get(selected), stopFailures.get(selected), replyFailures.get(selected)?.message, responseFailures.get(selected)].filter(Boolean).join('\n'));
+      const responseErrors = responseFailures.get(selected);
+      if (responseErrors) {
+        for (const [key, failure] of responseErrors) {
+          const delivery = current?.deliveries.find(d => d.seq === failure.seq && d.to === failure.residentId);
+          if (!current?.messages.some(m => m.seq === failure.seq && m.author.kind === 'human') || !delivery || responseFailureKey(delivery) !== failure.state) responseErrors.delete(key);
+        }
+        if (!responseErrors.size) responseFailures.delete(selected);
+      }
+      updateHint(); showFailure([failures.get(selected), stopFailures.get(selected), replyFailures.get(selected)?.message, ...[...(responseFailures.get(selected)?.values() || [])].map(f => f.message)].filter(Boolean).join('\n'));
     }
     // 確認中は読まず、最後に確定した案内だけを入力の静穏後に知らせる。
     function cancelHintAnnouncement() {
@@ -368,6 +376,10 @@
         if (document.activeElement !== target) target.focus({ preventScroll: true });
       }
     }
+    // 保存失敗は、操作した発言・常駐・観測票の状態が続く間だけ残す。
+    function responseFailureKey(d) {
+      return JSON.stringify([d.state, d.noReply?.nonce, d.noReply?.state, d.noReply?.attempt, d.noReply?.requestedAt]);
+    }
     function renderNoReply(entry, message, thread) {
       if (message.author.kind !== 'human') return;
       if (!entry.responses) entry.responses = new Map();
@@ -410,11 +422,16 @@
             if (entry.responsePending) return;
             entry.responsePending = true;
             controls.querySelectorAll('button').forEach(b => b.setAttribute('aria-disabled', 'true'));
+            const failureState = responseFailureKey(d);
             const result = await invoke('resident-room:response', { ...request, action });
             entry.responsePending = false;
             controls.querySelectorAll('button').forEach(b => b.removeAttribute('aria-disabled'));
-            if (result.ok) responseFailures.delete(thread.id);
-            else responseFailures.set(thread.id, result.message || '操作できませんでした');
+            const key = `${message.seq}:${d.to}`;
+            if (result.ok) responseFailures.get(thread.id)?.delete(key);
+            else {
+              if (!responseFailures.has(thread.id)) responseFailures.set(thread.id, new Map());
+              responseFailures.get(thread.id).set(key, { seq: message.seq, residentId: d.to, state: failureState, message: result.message || '操作できませんでした' });
+            }
             renderComposer();
             announce(result.ok ? action === 'retry' ? '返事の投稿をもう一度頼みました' : action === 'dismiss' ? '表示を消しました' : 'ペインを表示しました' : result.message || '操作できませんでした');
             if (result.ok && action !== 'pane' && selected === thread.id && visible) requestRefresh();

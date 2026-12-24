@@ -16,17 +16,17 @@ function fixture(t, realEngine) {
     files: (files = createRoomFiles(directory, { worker: false })), autoPump: false,
     listDefinitions: () => state.definitionsUnavailable ? null : ({ agents: state.agents }), isStopped: () => state.stopped, stopMark: () => state.stop,
     canDeliver: async () => ({ ok: state.canDeliver }), maxRounds: () => 10,
-    conversation: () => state.record,
-    deliver: async (id, text, options) => { state.deliveries.push({ id, text }); await state.beforeSubmit?.(); options.onSubmitted(); await state.hook?.(); return state.outcome || { status: 'delivered' }; },
+    conversation: id => state.agents.some(a => a.id === id) ? state.record : null,
+    deliver: async (id, text, options) => { state.deliveries.push({ id, text }); await state.beforeSubmit?.(); if (state.outcome?.status !== 'not-sent') options.onSubmitted(); await state.hook?.(); return state.outcome || { status: 'delivered' }; },
     responseReader: realEngine ? require('../utils/residentRoomNoReply').createResponseReader({ claudeDir: () => directory, codexDir: () => directory }) : {
       prepare: (record, nonce, at, attempt) => ({ ...record, nonce, fileIdentity: '1:1', offset: 0, state: 'watching', requestedAt: at, attempt }),
-      read: () => ({ state: state.result, text: state.result === 'missing' ? '内緒の最後の応答' : null }),
+      read: () => ({ caughtUp: state.caughtUp, retrying: state.retrying, state: state.result, text: state.result === 'missing' ? '内緒の最後の応答' : null }),
     }, uuid: () => uuid(++state.serial),
   });
   room = make();
   const f = { directory, state, get files() { return files; }, get room() { return room; }, post: (text, threadId, author = { kind: 'human' }) => room.post({ author, text, threadId }),
     read: async id => (await room.readFull(id)).thread,
-    restart: async () => { await room.close(); files.releaseOwnership(); room = make(); },
+    restart: async edit => { await room.close(); if (edit) await edit(files); files.releaseOwnership(); room = make(); },
     action: (id, seq, action, residentId = 'haru') => room.responseAction({ threadId: id, seq, action, residentId }),
   };
   t.after(async () => { await room.close(); files.releaseOwnership(); fs.rmSync(directory, { recursive: true, force: true }); });
@@ -194,8 +194,96 @@ for (const attempt of [1, 2, 3]) for (const target of ['unread', 'sending', 'del
     const previous = { state: 'missing', attempt: attempt - 1 };
     const d = { state: 'sending', noReply: { state, attempt, ...(attempt > 1 ? { previous } : {}) } };
     const activeRetry = attempt > 1 && !['resolved', 'dismissed'].includes(state);
-    const expected = activeRetry && target === 'unread' ? 'queued' : activeRetry && target === 'dropped' ? 'missing' : activeRetry && target === 'unconfirmed' ? 'unknown' : state;
-    transition(d, target); assert.equal(d.state, target); assert.equal(d.noReply.state, expected);
-    assert.equal(!!visible(d), ['delivered', 'dropped', 'unconfirmed'].includes(target) && ['missing', 'unknown'].includes(expected));
+    const expected = attempt === 1 && state === 'watching' && target === 'dropped' ? 'unknown' : activeRetry && target === 'unread' ? 'queued' : activeRetry && target === 'dropped' ? 'missing' : !['resolved', 'dismissed'].includes(state) && target === 'unconfirmed' ? 'unknown' : state;
+    const delivery = state === 'resolved' && target === 'unread' ? 'delivered' : target;
+    transition(d, target); assert.equal(d.state, delivery); assert.equal(d.noReply.state, expected);
+    assert.equal(!!visible(d), ['delivered', 'dropped', 'unconfirmed'].includes(delivery) && ['missing', 'unknown'].includes(expected));
   });
 }
+
+// #786 再差し戻し Q1〜Q6。時刻だけを進め、実際の配達・投稿・復元の入口を通す。
+for (const mode of ['missing-file', 'unreadable', 'retrying', 'missing-record', 'missing-definitions']) test(`Q1/Q2: ${mode} は入力待ちが5分続いたら確認不能`, async t => {
+  const f = fixture(t, mode === 'missing-file' ? 'claude' : undefined);
+  f.state.clock = Date.now();
+  const id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  if (mode === 'retrying') f.state.retrying = true;
+  if (mode === 'missing-record') f.state.record = null;
+  if (mode === 'missing-definitions') f.state.definitionsUnavailable = true;
+  if (mode === 'unreadable') f.state.caughtUp = false;
+  await f.room.pump(); f.state.clock += 299999; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  f.state.clock++; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'unknown');
+});
+test('Q3: 定義削除で運用記録も消えた場合は即時に確認不能', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  f.state.agents = []; f.state.record = null; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'unknown');
+});
+test('Q4: 頼み直し送信中の強制終了を復元し、表示を消せる', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  f.state.result = 'missing'; await f.room.pump(); await f.action(id, 1, 'retry'); await f.room.pump();
+  await f.restart(async files => {
+    const thread = await files.read(id); thread.deliveries[0].state = 'sending'; thread.deliveries[0].noReply.state = 'watching'; await files.save(thread);
+  });
+  const d = tickets(await f.read(id))[0]; assert.equal(d.state, 'unconfirmed'); assert.equal(d.noReply.state, 'unknown');
+  assert.equal((await f.action(id, 1, 'dismiss')).ok, true);
+});
+test('Q5: 初回未送信の復元後、別の報告で相談の配達を取り消さない', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  f.state.outcome = { status: 'not-sent' }; await f.room.pump(); await f.restart();
+  await f.post('別の報告', id, haru);
+  assert.equal(tickets(await f.read(id))[0].state, 'unread');
+  f.state.outcome = null; await f.room.pump();
+  assert.equal(f.state.deliveries.length, 2); assert.equal(tickets(await f.read(id))[0].state, 'delivered');
+});
+test('Q6: 頼み直し送信中の返事を未送信結果で巻き戻さない', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  f.state.result = 'missing'; await f.room.pump(); await f.action(id, 1, 'retry');
+  f.state.outcome = { status: 'not-sent' }; f.state.beforeSubmit = () => f.post('遅れた返事', id, haru);
+  await f.room.pump();
+  const d = tickets(await f.read(id))[0]; assert.equal(d.state, 'delivered'); assert.equal(d.noReply.state, 'resolved');
+  f.state.outcome = null; f.state.beforeSubmit = null; await f.room.pump(); assert.equal(f.state.deliveries.length, 2);
+});
+test('処理中の24時間を期限に含めず、入力待ちが途切れたら5分を数え直す', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  f.state.clock = Date.now(); await f.room.pump(); f.state.clock += 240000; await f.room.pump();
+  f.state.canDeliver = false; await f.room.pump(); f.state.clock += 86400000; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  f.state.canDeliver = true; await f.room.pump(); f.state.clock += 299999; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  f.state.clock++; await f.room.pump(); assert.equal(tickets(await f.read(id))[0].noReply.state, 'unknown');
+});
+for (const retry of [false, true]) for (const status of ['delivered', 'not-sent', 'unconfirmed']) test(`配達入口の状態表: ${retry ? '頼み直し' : '初回'} / ${status}`, async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  if (retry) { await f.room.pump(); f.state.result = 'missing'; await f.room.pump(); await f.action(id, 1, 'retry'); }
+  f.state.outcome = { status }; await f.room.pump();
+  const d = tickets(await f.read(id))[0];
+  assert.equal(d.state, status === 'not-sent' ? 'unread' : status);
+  assert.equal(d.noReply.state, retry && status === 'not-sent' ? 'queued' : status === 'unconfirmed' ? 'unknown' : 'watching');
+});
+test('入力待ちの期限は復元後に数え直し、休止時間を含めない', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  f.state.clock = Date.now(); await f.room.pump(); f.state.clock += 240000; await f.room.pump();
+  await f.restart(); f.state.clock += 86400000; await f.room.pump();
+  assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
+  f.state.clock += 300000; await f.room.pump(); assert.equal(tickets(await f.read(id))[0].noReply.state, 'unknown');
+});
+for (const retry of [false, true]) for (const cause of ['thread', 'resident', 'deleted']) test(`停止の入口表: ${retry ? '頼み直し' : '初回'} / ${cause}`, async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
+  if (retry) { await f.room.pump(); f.state.result = 'missing'; await f.room.pump(); await f.action(id, 1, 'retry'); }
+  if (cause === 'thread') await f.room.stop(id);
+  else if (cause === 'resident') { f.state.stopped = true; f.state.stop++; }
+  else f.state.agents = [];
+  await f.room.pump(); const d = (await f.read(id)).deliveries[0];
+  assert.equal(d.state, 'dropped'); assert.equal(f.state.deliveries.length, retry ? 1 : 0);
+  if (retry) assert.equal(d.noReply.state, 'missing');
+});
+test('初回送信中の復元も確認不能になり、観測票が残り続けない', async t => {
+  const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump();
+  await f.restart(async files => {
+    const thread = await files.read(id); thread.deliveries[0].state = 'sending'; await files.save(thread);
+  });
+  const d = tickets(await f.read(id))[0]; assert.equal(d.state, 'unconfirmed'); assert.equal(d.noReply.state, 'unknown');
+  assert.equal((await f.action(id, 1, 'dismiss')).ok, true);
+});

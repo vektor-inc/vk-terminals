@@ -430,7 +430,7 @@ test('renderer は描画キュー通過後に識別値を再照合する', () =>
   let handler; let flush; const replies = [];
   const terminal = { termId: '2', screenIdentifier: 'screen', screenIdentifierGeneration: 1,
     term: { write(text, callback) { assert.equal(text, ''); flush = callback; } } };
-  vm.runInNewContext(code, { isPaneVisibleForHandoff: () => true, terminals: { pane: terminal }, VKIpc: { on: (_, fn) => { handler = fn; }, send: (...args) => replies.push(args) },
+  vm.runInNewContext(code, { isPaneVisibleForHandoff: () => true, terminals: { pane: terminal }, VKIpc: { on: (name, fn) => { if (name === 'terminal:pane-screen-request') handler = fn; }, send: (...args) => replies.push(args) },
     window: { VKPaneSnapshot: { capturePaneScreen: () => ({ rendered: true }) } } });
   const expected = { screenIdentifier: 'screen', agentGeneration: 1 };
   for (const change of [null, 'screenIdentifier', 'screenIdentifierGeneration']) {

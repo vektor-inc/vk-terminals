@@ -310,11 +310,11 @@ test('定義の無い常駐ペインを手放す処理を揃える: 定義の削
     const calls = [];
     const context = { ipcMain: { handle: (name, callback) => handlers.set(name, callback) }, assertResidentDefinitionSender() {}, DATA_DIR: directory, residentRuntime: runtime, console,
       require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request),
-      residentAgents: { remove: () => ({ ok: true }) }, reconcileResidents: options => calls.push(options), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
+      residentAgents: { remove: () => ({ ok: true }) }, reconcileResidents: options => calls.push(options), processRoomReplyNotifications: async () => calls.push('replies'), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
     const start = source.indexOf("ipcMain.handle('resident-agents:remove'");
     vm.runInNewContext(source.slice(start, source.indexOf('// サイドバーの一覧が、再起動しなくても', start)), context);
-    handlers.get('resident-agents:remove')({}, 'one');
-    assert.equal(JSON.stringify(calls), JSON.stringify([{ cleanup: true }, 'definitions']));
+    await handlers.get('resident-agents:remove')({}, 'one');
+    assert.equal(JSON.stringify(calls), JSON.stringify([{ cleanup: true }, 'replies', 'definitions']));
     assert.equal(fs.existsSync(launch) || fs.existsSync(recordFile), runtime !== null); // ランタイムが無ければ片付ける（あれば、ランタイムの削除処理に任せる）
     if (runtime === null) {
       files.save({ version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' });
@@ -327,11 +327,11 @@ test('定義の無い常駐ペインを手放す処理を揃える: 定義の削
   const warned = [];
   const context = { ipcMain: { handle: (name, callback) => handlers.set(name, callback) }, assertResidentDefinitionSender() {}, DATA_DIR: directory, residentRuntime: null, console: { warn: (...args) => warned.push(args) },
     require: request => { if (request.endsWith('residentAgentFiles')) throw new Error('EACCES'); return require(request.startsWith('./') ? path.join(__dirname, '..', request) : request); },
-    residentAgents: { remove: () => ({ ok: true }) }, reconcileResidents: options => calls.push(options), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
+    residentAgents: { remove: () => ({ ok: true }) }, reconcileResidents: options => calls.push(options), processRoomReplyNotifications: async () => calls.push('replies'), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
   const start = source.indexOf("ipcMain.handle('resident-agents:remove'");
   vm.runInNewContext(source.slice(start, source.indexOf('// サイドバーの一覧が、再起動しなくても', start)), context);
-  handlers.get('resident-agents:remove')({}, 'one');
-  assert.equal(calls.length, 2);
+  await handlers.get('resident-agents:remove')({}, 'one');
+  assert.equal(calls.length, 3);
   assert.equal(warned.length, 1);
 });
 

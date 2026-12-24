@@ -37,7 +37,8 @@ test('投稿時の状態と宛先ごとの取り下げ・不明を区別し、�
   assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 20, to: 'a', state: 'unread' }]), []);
   assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 20, to: 'a', state: 'dropped' }]), ['@A は届いていません']);
   assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 20, to: 'a', state: 'unconfirmed' }]), ['@A は届いたか確認できませんでした']);
-  assert.equal(M.recordOnly({ mentions: [{ status: 'limit-reached' }] }), true);
+  assert.equal(M.recordOnly({ mentions: [{ status: 'limit-reached' }] }), false);
+  assert.equal(M.recordOnly({ mentions: [{ status: 'thread-stopped' }] }), true);
 });
 
 test('A5: 受理後に届かなくなった4理由と未知の理由を区別する', () => {
@@ -45,4 +46,11 @@ test('A5: 受理後に届かなくなった4理由と未知の理由を区別す
   for (const [reason, text] of Object.entries({ 'recipient-stopped': '停止されたため', 'recipient-removed': '削除されたため', 'thread-stopped': 'スレッドが止められたため', 'invalid-text': '本文を届けられない形式のため', unknown: '', toString: '' })) {
     assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 1, to: 'a', state: 'dropped', reason }]), [`@A は${text}届いていません`]);
   }
+});
+
+test('#785 U2: 上限で届かない相手だけを注記し、混在した返事を記録専用にしない', () => {
+  const message = { seq: 1, author: { kind: 'human' }, mentions: [{ id: 'a', name: 'ハル', status: 'queued' }, { id: 'b', name: 'ハルカ', status: 'limit-reached' }] };
+  assert.equal(M.recordOnly(message), false);
+  assert.deepEqual(M.deliveryNotes(message), ['@ハルカ は常駐同士の会話が終了し、要返事もないため届いていません']);
+  assert.deepEqual(M.deliveryNotes({ ...message, author: { kind: 'resident' } }), ['@ハルカ は常駐同士の会話が終了したため届いていません']);
 });

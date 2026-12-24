@@ -163,6 +163,7 @@ internalBrowserSidebar.innerHTML = `<div class="internal-browser-resizer" role="
   <div class="internal-browser-notice" role="status" hidden></div><div class="internal-browser-error" role="status" hidden><p class="internal-browser-error-message">ページを表示できませんでした</p><button type="button" data-action="reload">再読み込み</button><button type="button" data-action="external">外部ブラウザで開く</button></div><div class="internal-browser-page"></div>`;
 let internalBrowserOpen = false;
 let internalBrowserHomeRequestGeneration = 0;
+let internalBrowserTemporarilyHidden = false;
 // 広く表示中だけ値を持つ（createWideState の戻り値）。
 let internalBrowserWide = null;
 let internalBrowserUrl = '';
@@ -467,21 +468,25 @@ function syncInternalBrowserLayout() {
   }
 }
 
-function setInternalBrowserOpen(value, { focus = internalBrowserHasPage ? 'preserve' : 'address' } = {}) {
+function setInternalBrowserOpen(value, { focus = internalBrowserHasPage ? 'preserve' : 'address', temporarilyHide = false } = {}) {
+  const hiding = !value && temporarilyHide;
+  const wasHidden = typeof internalBrowserTemporarilyHidden !== 'undefined' && internalBrowserTemporarilyHidden;
+  internalBrowserTemporarilyHidden = hiding;
   // ブラウザを閉じるときは広く表示を解除し、格納したペインをグリッドへ戻す。
-  if (!value && typeof browserFindStates !== 'undefined') {
+  if (!value && !hiding && typeof browserFindStates !== 'undefined') {
     for (const state of browserFindStates.values()) state.open = false;
     closeBrowserFind(false);
   }
   if (!value && internalBrowserWide) exitInternalBrowserWide();
-  if (internalBrowserOpen !== value) VKIpc.send('internal-browser:session-open', value);
+  // 一時非表示では保存を継続し、再表示までページからの新規要求だけを拒否する。
+  if (internalBrowserOpen !== value || wasHidden !== hiding) VKIpc.send('internal-browser:session-open', hiding ? 'hidden' : value);
   internalBrowserOpen = value;
-  if (!value) {
+  if (!value && !hiding) {
     internalBrowserHomeRequestGeneration++;
     internalBrowserSidebar.querySelector('.internal-browser-home-error').textContent = '';
   }
   if (!value && internalBrowserSidebar.contains(document.activeElement)) document.getElementById('internal-browser-toggle')?.focus();
-  if (!value) setInternalBrowserHomeNotice(false);
+  if (!value && !hiding) setInternalBrowserHomeNotice(false);
   syncInternalBrowserEmptyView();
   syncInternalBrowserLayout();
   // 空状態はレイアウト反映後に入力可能にする。再表示は操作元にフォーカスを残す。
@@ -677,7 +682,7 @@ internalBrowserSidebar.addEventListener('click', event => {
     const requestGeneration = internalBrowserHomeRequestGeneration;
     const failureMessage = 'ホームページを開けませんでした。もう一度お試しください。';
     const showHomeFailure = () => {
-      if (!internalBrowserOpen || requestGeneration !== internalBrowserHomeRequestGeneration) return;
+      if ((!internalBrowserOpen && !internalBrowserTemporarilyHidden) || requestGeneration !== internalBrowserHomeRequestGeneration) return;
       if (showGenericToast(failureMessage)) {
         internalBrowserSidebar.querySelector('.internal-browser-home-error').textContent = '';
         externalUrlToastEl.dataset.homeFailure = 'true';
@@ -689,7 +694,7 @@ internalBrowserSidebar.addEventListener('click', event => {
     VKIpc.invoke('internal-browser:action', action, internalBrowserDisplayedTabId).then(result => {
       if (requestGeneration !== internalBrowserHomeRequestGeneration) return;
       if (result === false) { showHomeFailure(); return; }
-      if (internalBrowserOpen) setInternalBrowserHomeNotice(result === 'home-unset');
+      if (internalBrowserOpen || internalBrowserTemporarilyHidden) setInternalBrowserHomeNotice(result === 'home-unset');
       internalBrowserSidebar.querySelector('.internal-browser-home-error').textContent = '';
       if (internalBrowserOpen) syncInternalBrowserLayout();
       if (externalUrlToastEl?.dataset.homeFailure === 'true' && !externalUrlToastEl.hidden) hideExternalUrlToast();
@@ -3604,6 +3609,7 @@ function createResidentAgentsGroup() {
     confirmStop: () => openResidentStopConfirmDialog('このスレッドを止めますか？まだ届いていない発言は届かなくなり、以後の発言は記録だけで、誰にも届きません。止めたスレッドは再開できません。', { label: 'スレッドを止める確認', action: '止める' }),
     announce: text => residentSidebar?.announce(text),
   });
+  VKIpc.on('resident-room:open-message', request => { showResidentRoom(); residentRoomView.openMessage(request); });
   residentSidebar = createResidentSidebar({
     document,
     ipc: VKIpc,
@@ -6013,6 +6019,11 @@ function releaseNormalPaneFocusMode() {
 function showResidentRoom() {
   flushPendingLayoutUpdate();
   if (!tree || !residentRoomView) return;
+  if (document.getElementById('root')?.classList.contains('internal-browser-overlay')) {
+    // 相談ルームを覆う表示を閉じ、遅延したフォーカス復帰で移動先を奪わない。
+    internalBrowserOverlayFocusOrigin = null;
+    setInternalBrowserOpen(false, { temporarilyHide: true });
+  }
   if (paneFocusMode?.room) { residentRoomView.focus(); return; }
   residentHandoff.noteDisplayChoice();
   if (internalBrowserWide) exitInternalBrowserWide();

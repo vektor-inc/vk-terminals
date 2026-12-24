@@ -1959,3 +1959,89 @@ test('所属タブ不明のポップアップ要求は拒否し、選択中タ�
     browser.destroy();
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+// #785 U5: 非表示・確認中・明示終了を、実際の保存イベントで組み合わせる。
+for (const end of ['complete', 'close', 'destroy']) {
+  test(`U5: 一時非表示の保存は継続し、終了経路に従う（${end}）`, async () => {
+    const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-u5-'));
+    let confirmations = 0;
+    const { browser, session, messages } = setup({ app: { getPath: () => directory }, quarantine: async () => {},
+      dialog: { showMessageBoxSync() { confirmations++; return 1; } } });
+    const item = name => Object.assign(new EventEmitter(), {
+      getFilename: () => name, setSavePath(target) { this.savePath = target; },
+      cancel() { this.cancelled = true; this.emit('done', {}, 'cancelled'); },
+    });
+    const emit = download => {
+      let rejected = false;
+      session.emit('will-download', { preventDefault() { rejected = true; } }, download);
+      return rejected;
+    };
+    try {
+      const active = item('active.txt');
+      assert.equal(emit(active), false);
+      fs.writeFileSync(active.savePath, 'partial');
+      browser.setSessionOpen('hidden');
+      assert.equal(active.cancelled, undefined);
+      assert.equal(fs.readFileSync(active.savePath, 'utf8'), 'partial');
+      const notices = () => messages.filter(m => m.channel === 'internal-browser:download').map(m => m.state.status);
+      assert.deepEqual(notices(), ['started']);
+      assert.equal(emit(item('hidden.txt')), true);
+      assert.equal(confirmations, 0);
+      assert.deepEqual(notices(), ['started']);
+      if (end === 'complete') {
+        active.emit('done', {}, 'completed');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(notices(), ['started', 'completed']);
+        assert.equal(browser.showDownload('invalid'), false);
+        // 再表示しても初回の枠は戻らず、拒否後の状態も再表示をまたいで残る。
+        browser.setSessionOpen(true);
+        assert.equal(emit(item('confirm.txt')), true);
+        assert.equal(confirmations, 1);
+        browser.setSessionOpen('hidden'); browser.setSessionOpen(true);
+        assert.equal(emit(item('rejected.txt')), true);
+        assert.equal(confirmations, 1);
+        browser.setSessionOpen('hidden'); browser.setSessionOpen(false); browser.setSessionOpen(true);
+        assert.equal(emit(item('fresh.txt')), false);
+        assert.equal(confirmations, 1);
+      } else {
+        if (end === 'close') browser.setSessionOpen(false);
+        else browser.destroy();
+        assert.equal(active.cancelled, true);
+        assert.equal(fs.existsSync(active.savePath), false);
+        const count = messages.length;
+        active.emit('done', {}, 'completed');
+        assert.equal(messages.length, count);
+      }
+    } finally { browser.destroy(); fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+}
+
+for (const reopen of [false, true]) {
+  for (const accepted of [false, true]) {
+    test(`U5: 保存の確認中に隠すと古い応答で保存しない（再表示=${reopen}、許可=${accepted}）`, () => {
+      const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-u5-dialog-'));
+      let confirmations = 0;
+      const { browser, session } = setup({ app: { getPath: () => directory }, dialog: {
+        showMessageBoxSync() {
+          confirmations++;
+          browser.setSessionOpen('hidden');
+          if (reopen) browser.setSessionOpen(true);
+          return accepted ? 0 : 1;
+        },
+      } });
+      const item = () => Object.assign(new EventEmitter(), { getFilename: () => 'file.txt', setSavePath(target) { this.savePath = target; } });
+      try {
+        session.emit('will-download', { preventDefault() { assert.fail(); } }, item());
+        const pending = item();
+        let rejected = 0;
+        session.emit('will-download', { preventDefault() { rejected++; } }, pending);
+        assert.equal(confirmations, 1);
+        assert.equal(rejected, 1);
+        assert.equal(pending.savePath, undefined);
+        assert.equal(fs.readdirSync(directory).length, 1);
+      } finally { browser.destroy(); fs.rmSync(directory, { recursive: true, force: true }); }
+    });
+  }
+}

@@ -311,6 +311,47 @@ const waitForPost = async f => {
   }
   assert.fail('偽 gh の POST が始まらなかった');
 };
+
+test('#785/#797: 起票の開始・結果と並行する要返事の変更を保存し、再起動で通知を繰り返さない', async t => {
+  const f = await fixture(t, 'slow');
+  const ask = text => f.room.post({ author: { kind: 'resident', id: 'one', name: '常駐' }, threadId: f.input.thread, text, awaitUserReply: true });
+  const first = await ask('確認1');
+  assert.equal((await f.room.claimNotifications()).length, 1);
+  const pending = f.create();
+  await waitForPost(f);
+  // 通信中にも質問を追加し、通知済みの質問を件数から外す。
+  const second = await ask('確認2');
+  await f.room.dismiss({ threadId: f.input.thread, seq: first.seq, dismissed: true });
+  assert.equal((await pending).ok, true);
+  await f.restart();
+  const stored = validateThread(f.stored(), f.input.thread);
+  assert.equal(stored.createdIssueCount, 1);
+  assert.equal(stored.messages[first.seq - 1].replyState, 'dismissed');
+  assert.equal(stored.messages[first.seq - 1].replyNotified, true);
+  assert.equal(stored.messages[second.seq - 1].replyState, 'waiting');
+  assert.equal((await f.room.list()).threads[0].replyCount, 1);
+  assert.deepEqual((await f.room.claimNotifications()).map(n => n.seq), [second.seq]);
+  await f.room.dismiss({ threadId: f.input.thread, seq: first.seq, dismissed: false });
+  assert.deepEqual(await f.room.claimNotifications(), []);
+  assert.equal((await f.room.post({ author: { kind: 'human' }, threadId: f.input.thread, text: '回答' })).ok, true);
+  assert.equal((await f.room.list()).threads[0].replyCount, 0);
+  assert.equal(f.stored().createdIssueCount, 1);
+});
+
+test('#785/#797: 往復上限後は要返事への返事だけ受け付け、起票は送信しない', async t => {
+  const f = await fixture(t);
+  f.state.maxRounds = 3;
+  for (let i = 0; i < 6; i++) await f.room.post({ author: { kind: 'resident', id: 'one', name: '常駐' }, threadId: f.input.thread, text: '@別の常駐 相談' });
+  await f.room.post({ author: { kind: 'resident', id: 'one', name: '常駐' }, threadId: f.input.thread, text: '確認', awaitUserReply: true });
+  assert.equal((await f.create()).reason, 'limit-reached');
+  assert.equal(f.calls().length, 0);
+  const reply = await f.room.post({ author: { kind: 'human' }, threadId: f.input.thread, text: '@常駐 @別の常駐 回答' });
+  assert.deepEqual(reply.mentions.map(m => m.status), ['queued', 'limit-reached']);
+  assert.equal(reply.limit.countedMessages, 6);
+  assert.equal((await f.room.list()).threads[0].replyCount, 0);
+  assert.equal(f.stored().createdIssueCount ?? 0, 0);
+});
+
 test('A3 通信中の投稿と停止が先に完了し、待機中の起票を送信しない。URL と投稿を保つ', async t => {
   const f = await fixture(t, 'slow');
   const first = f.create(); const second = f.create();

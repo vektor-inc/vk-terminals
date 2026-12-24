@@ -74,7 +74,7 @@ ipcMain.handle('internal-browser:home-available', (event) => {
 });
 ipcMain.on('internal-browser:bounds', (event, rect) => { if (isInternalBrowserSender(event)) internalBrowser?.setBounds(rect); });
 ipcMain.on('internal-browser:visible', (event, visible) => { if (isInternalBrowserSender(event)) internalBrowser?.setVisible(visible); });
-ipcMain.on('internal-browser:session-open', (event, open) => { if (isInternalBrowserSender(event) && typeof open === 'boolean') internalBrowser?.setSessionOpen(open); });
+ipcMain.on('internal-browser:session-open', (event, open) => { if (isInternalBrowserSender(event) && (typeof open === 'boolean' || open === 'hidden')) internalBrowser?.setSessionOpen(open); });
 ipcMain.on('internal-browser:modal-count', (event, count) => { if (isInternalBrowserSender(event)) internalBrowser?.setModalCount(count); });
 const pty = require('node-pty');
 const path = require('path');
@@ -521,7 +521,7 @@ ipcMain.handle('resident-agents:save', (event, value) => {
   if (result.ok) { reconcileResidents({ retryId: result.agent?.id }); notifyResidentDefinitionsChanged(); }
   return result;
 });
-ipcMain.handle('resident-agents:remove', (event, id) => {
+ipcMain.handle('resident-agents:remove', async (event, id) => {
   assertResidentDefinitionSender(event);
   const result = residentAgents.remove(id);
   if (result.ok) {
@@ -529,7 +529,9 @@ ipcMain.handle('resident-agents:remove', (event, id) => {
     if (!residentRuntime) {
       try { require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR).remove(id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
     }
-    reconcileResidents({ cleanup: true }); notifyResidentDefinitionsChanged();
+    reconcileResidents({ cleanup: true });
+    try { await processRoomReplyNotifications(); } catch (error) { console.warn('Room reply cleanup:', error.message); }
+    notifyResidentDefinitionsChanged();
   }
   return result;
 });
@@ -921,6 +923,7 @@ async function deliverResidentNotice(id, text, { shouldContinue, maxChars }) {
     return await residentRuntime.deliverRoom(id, text, { maxChars, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
   } finally { release(); }
 }
+let visibleResidentRoom = null;
 const residentRoom = require('./utils/residentRoom').createResidentRoom({
   files: require('./utils/residentRoomFiles').createRoomFiles(DATA_DIR),
   workPaneState: key => residentWorkPanes.state(key),
@@ -933,7 +936,7 @@ const residentRoom = require('./utils/residentRoom').createResidentRoom({
   deliver: deliverResidentNotice,
   maxRounds: () => (liveConfig ? liveConfig.residentRoomMaxRounds : undefined),
   stopMark: id => (residentRuntime ? residentRuntime.stopRevision(id) : 0),
-  notify: ({ threadId }) => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:changed', { threadId }); },
+  notify: ({ threadId }) => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:changed', { threadId }); processRoomReplyNotifications().catch(error => console.warn('Room notification:', error.message)); },
 });
 const residentPaneWatch = require('./utils/residentPaneWatch').createResidentPaneWatch({
   files: require('./utils/residentPaneWatch').createWatchFiles(DATA_DIR),
@@ -1732,6 +1735,21 @@ async function sendPushNotificationToAllSubscriptions(payload) {
   }
 }
 
+async function processRoomReplyNotifications() {
+  await require('./utils/residentRoomNotification').notifyRoomReplies({
+    room: residentRoom, Notification,
+    enabled: () => usageConfig().notifyOnWaiting !== false,
+    isVisible: id => win && !win.isDestroyed() && win.isFocused() && win.isVisible() && visibleResidentRoom === id,
+    announce: text => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:reply-announcement', text); },
+    open: item => {
+      if (!win || win.isDestroyed()) return;
+      if (win.isMinimized()) win.restore();
+      win.show(); win.focus();
+      win.webContents.send('resident-room:open-message', { threadId: item.threadId, seq: item.seq });
+    },
+    push: sendPushNotificationToAllSubscriptions,
+  });
+}
 /**
  * cachedStates（terminal:report-states で届いた最新の状態）から、入力待ち・マージ待ちへの
  * 遷移を検知し、該当ペインへ通知を送る。設定（notifyOnWaiting / notifyOnWaitingMerge）が
@@ -4222,6 +4240,7 @@ function startResidents() {
   residentTimer = setInterval(() => {
     residentRuntime.tick().catch(error => console.error('Resident tick:', error.message));
     residentPaneWatch.pump();
+    processRoomReplyNotifications().catch(error => console.warn('Room notification:', error.message));
     residentRoom.pump().catch(error => console.error('Resident room:', error.message)); // 待機中になった常駐へ、相談ルームの未読を届ける。
   }, 2000);
 }
@@ -4298,6 +4317,18 @@ ipcMain.handle('resident-agents:handoff-dismiss', (event, id) => {
   return true;
 });
 // 相談ルーム（#734）の画面（#735）が使う入口。送信元の確認は、常駐の定義の IPC と同じ関数を通す。人の発言は、発言者を「人」として記録する。
+ipcMain.on('resident-room:visible', (event, id) => {
+  assertResidentDefinitionSender(event);
+  if (id === null || (typeof id === 'string' && /^[0-9a-f-]{36}$/.test(id))) visibleResidentRoom = id;
+});
+ipcMain.handle('resident-room:preview', (event, request) => {
+  assertResidentDefinitionSender(event);
+  return residentRoom.preview(request?.threadId, request?.text);
+});
+ipcMain.handle('resident-room:dismiss', (event, request) => {
+  assertResidentDefinitionSender(event);
+  return residentRoom.dismiss(request || {});
+});
 ipcMain.handle('resident-room:list', event => {
   assertResidentDefinitionSender(event);
   return residentRoom.list();

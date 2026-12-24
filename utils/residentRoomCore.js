@@ -8,6 +8,7 @@
 //   - 読み直すときに確かめるのは、定義の記録などと同じ、ファイルの形式・持ち主・アクセス権。本文を読む経路と、要約を採用する経路の、どちらでも同じ検査を通す。
 //   - 読めない理由は 3 つに分ける: 形式・検査の拒否（kind: corrupt。一覧から外して報告するだけで、上書き・削除しない）、
 //     ファイルが無い（kind: missing）、一時的な入出力の失敗（kind: temporary。壊れたものとは扱わず、次の読み込みで直る）。
+const { replyState } = require('./residentRoomReply');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
@@ -64,6 +65,10 @@ function validateThread(value, id) {
   if (!Array.isArray(value.messages) || value.messages.length > MAX_MESSAGES || !Array.isArray(value.deliveries)) fail();
   const messages = value.messages.map((message, index) => {
     if (!message || message.seq !== index + 1 || !isTime(message.at) || typeof message.counted !== 'boolean') fail();
+    if (message.awaitUserReply !== undefined && typeof message.awaitUserReply !== 'boolean') fail();
+    if (message.replyState !== undefined && !['waiting', 'dismissed', 'ended'].includes(message.replyState)) fail();
+    if (message.replySeq !== undefined && (!Number.isSafeInteger(message.replySeq) || message.replySeq < 1 || message.replySeq > value.messages.length)) fail();
+    if (message.replyNotified !== undefined && typeof message.replyNotified !== 'boolean') fail();
     const author = message.author;
     if (!author || !['resident', 'human', 'system'].includes(author.kind) || !isName(author.name) || (author.kind === 'resident' && !(typeof author.id === 'string' && author.id && author.id.length <= MAX_NAME_CHARS))) fail();
     // 保存された本文も、投稿のときと同じ検査（制御文字・不可視文字・大きさ）を通す。ファイルを書き換えられても、使えない文字を含む文は届けない。
@@ -74,6 +79,7 @@ function validateThread(value, id) {
       return { name: mention.name, ...(mention.id ? { id: mention.id } : {}), status: mention.status };
     });
     return { seq: message.seq, at: message.at, author: author.kind !== 'resident' ? { kind: author.kind, name: author.name } : { kind: 'resident', id: author.id, name: author.name }, text: checked.text, mentions, counted: message.counted,
+      ...(message.awaitUserReply && author.kind === 'resident' ? { awaitUserReply: true, replyState: message.replyState || 'waiting', ...(message.replySeq ? { replySeq: message.replySeq } : {}), replyNotified: message.replyNotified === true } : {}),
       ...(author.kind === 'system' && message.workPane && THREAD_ID.test(message.workPane.key) && /^[1-9][0-9]{0,8}$/.test(message.workPane.pane)
         && typeof message.workPane.purpose === 'string' && message.workPane.purpose.length <= 160
         ? { workPane: { key: message.workPane.key, pane: message.workPane.pane, purpose: message.workPane.purpose } } : {}) };
@@ -115,6 +121,10 @@ function summarize(thread) {
   return { id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt, messageCount: thread.messages.length, countedMessages: thread.countedMessages,
     limitReached: thread.limitReached, limitReachedAtRounds: thread.limitReached ? thread.limitReachedAtRounds : null, stopped: thread.stopped,
     participants: thread.participants.map(id => ({ id, name: nameOf(thread, id) })),
+    replyWaits: thread.messages.filter(m => replyState(thread, m) === 'waiting').map(m => ({ seq: m.seq, id: m.author.id })),
+    replyPending: thread.messages.some(m => m.awaitUserReply && m.replyState !== 'ended'),
+    replyOwners: [...new Set(thread.messages.filter(m => m.awaitUserReply && m.replyState !== 'ended').map(m => m.author.id))],
+    replyUnnotified: thread.messages.some(m => m.awaitUserReply && !m.replyNotified),
     unread: [...unread].map(([to, at]) => ({ to, at })), sending };
 }
 
@@ -125,10 +135,12 @@ function normalizeEntry(value) {
   if (!isCount(value.messageCount) || value.messageCount > MAX_MESSAGES || !isCount(value.countedMessages) || typeof value.limitReached !== 'boolean' || typeof value.stopped !== 'boolean' || typeof value.sending !== 'boolean') bad();
   if (value.limitReached ? !isCount(value.limitReachedAtRounds) : value.limitReachedAtRounds !== null) bad();
   if (!Array.isArray(value.participants) || value.participants.length > 1000 || !value.participants.every(item => item && typeof item.id === 'string' && item.id && item.id.length <= MAX_NAME_CHARS && isName(item.name))) bad();
+  if (!Array.isArray(value.replyOwners) || !value.replyOwners.every(id => typeof id === 'string' && id.length > 0 && id.length <= MAX_NAME_CHARS)) bad();
+  if (!Array.isArray(value.replyWaits) || typeof value.replyPending !== 'boolean' || typeof value.replyUnnotified !== 'boolean' || !value.replyWaits.every(m => m && Number.isSafeInteger(m.seq) && m.seq >= 1 && m.seq <= value.messageCount && typeof m.id === 'string' && m.id.length > 0 && m.id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.unread) || value.unread.length > 1000 || !value.unread.every(item => item && typeof item.to === 'string' && item.to && item.to.length <= MAX_NAME_CHARS && isTime(item.at))) bad();
   return { summary: { id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, countedMessages: value.countedMessages,
     limitReached: value.limitReached, limitReachedAtRounds: value.limitReachedAtRounds, stopped: value.stopped, participants: value.participants.map(item => ({ id: item.id, name: item.name })),
-    unread: value.unread.map(item => ({ to: item.to, at: item.at })), sending: value.sending }, fingerprint: value.fingerprint };
+    replyOwners: value.replyOwners, replyWaits: value.replyWaits, replyPending: value.replyPending, replyUnnotified: value.replyUnnotified, unread: value.unread.map(item => ({ to: item.to, at: item.at })), sending: value.sending }, fingerprint: value.fingerprint };
 }
 
 function writeTemporary(file, text) {

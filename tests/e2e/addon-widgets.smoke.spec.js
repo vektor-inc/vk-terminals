@@ -1,3 +1,4 @@
+const { resetSharedBrowser } = require('./helpers/reset-shared-browser');
 const { test, expect } = require('@playwright/test');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -15,19 +16,36 @@ function declaration(cwd) {
   };
 }
 
+test.describe.serial('追加リストの共有起動', () => {
+  let shared;
+  let sharedRoot;
+  test.beforeAll(async () => {
+    sharedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-addon-shared-'));
+    for (const dir of ['addons', 'work', 'bin']) fs.mkdirSync(path.join(sharedRoot, dir));
+    const fake = `#!/usr/bin/env node\nrequire('fs').appendFileSync(process.env.VK_ADDON_E2E_CAPTURE, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }) + '\\n'); setTimeout(() => {}, 60000);\n`;
+    for (const engine of ['claude', 'codex']) fs.writeFileSync(path.join(sharedRoot, 'bin', engine), fake, { mode: 0o755 });
+    fs.writeFileSync(path.join(sharedRoot, 'addons/project.json'), JSON.stringify(declaration(path.join(sharedRoot, 'work'))));
+    shared = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-addon-shared-', config: { addonWidgetsPath: path.join(sharedRoot, 'addons'), addonWidgetIds: ['project'] }, env: { PATH: `${path.join(sharedRoot, 'bin')}${path.delimiter}${process.env.PATH}`, VK_ADDON_E2E_CAPTURE: path.join(sharedRoot, 'calls.jsonl') } });
+  });
+  test.afterAll(async () => {
+    try { if (shared) await closeApp(shared); }
+    finally { if (sharedRoot) fs.rmSync(sharedRoot, { recursive: true, force: true }); }
+  });
 test('追加リストのカードを確認して新しい作業ペインを開く', async () => {
-  const fixtures = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-addon-e2e-'));
+  const fixtures = sharedRoot;
   const addonsDir = path.join(fixtures, 'addons');
   const cwd = path.join(fixtures, 'work');
   const bin = path.join(fixtures, 'bin');
-  fs.mkdirSync(addonsDir); fs.mkdirSync(cwd); fs.mkdirSync(bin);
+
   fs.writeFileSync(path.join(addonsDir, 'project.json'), JSON.stringify(declaration(cwd)));
   const capture = path.join(fixtures, 'calls.jsonl');
   const fake = `#!/usr/bin/env node\nrequire('fs').appendFileSync(process.env.VK_ADDON_E2E_CAPTURE, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }) + '\\n'); setTimeout(() => {}, 60000);\n`;
   for (const engine of ['claude', 'codex']) fs.writeFileSync(path.join(bin, engine), fake, { mode: 0o755 });
   let launched;
   try {
-    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-addon-e2e-', config: { addonWidgetsPath: addonsDir, addonWidgetIds: ['project'] }, env: { PATH: `${bin}${path.delimiter}${process.env.PATH}`, VK_ADDON_E2E_CAPTURE: capture } });
+    launched = shared;
+    await launched.win.reload();
+    await expect(launched.win.locator('#addon-widget-project')).toBeVisible();
     const { win } = launched;
     const section = win.locator('#addon-widget-project');
     await expect(section).toBeVisible();
@@ -65,8 +83,18 @@ test('追加リストのカードを確認して新しい作業ペインを開�
     expect(call.args).toContain('更新を確認してください');
     expect(call.args).not.toContain('EVIL_PROMPT');
   } finally {
-    if (launched) await closeApp(launched);
-    fs.rmSync(fixtures, { recursive: true, force: true });
+    fs.writeFileSync(path.join(sharedRoot, 'addons/project.json'), JSON.stringify(declaration(path.join(sharedRoot, 'work'))));
+    try {
+      if (launched) {
+        // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+        await expect(launched.win.locator('#addon-widget-project .sidebar-section-label')).toHaveText('プロジェクト一覧');
+      }
+    } finally {
+      fs.rmSync(path.join(fixtures, 'calls.jsonl'), { force: true });
+    }
   }
 });
 
@@ -84,14 +112,16 @@ test('登録ファイルが無ければ追加リストを出さない', async ()
 });
 
 test('宣言更新後もリンクと開閉ボタンのフォーカスと開閉状態を保つ', async () => {
-  const fixtures = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-addon-focus-'));
+  const fixtures = sharedRoot;
   let launched;
   try {
-    const file = path.join(fixtures, 'project.json');
+    const file = path.join(fixtures, 'addons/project.json');
     const value = declaration(fixtures);
     value.cards[0].url = 'https://example.org/';
     fs.writeFileSync(file, JSON.stringify(value));
-    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-addon-focus-', config: { addonWidgetsPath: fixtures, addonWidgetIds: ['project'] } });
+    launched = shared;
+    await launched.win.reload();
+    await expect(launched.win.locator('#addon-widget-project')).toBeVisible();
     const section = launched.win.locator('#addon-widget-project');
     const initialToggle = section.locator('.sidebar-section-toggle');
     if (await initialToggle.getAttribute('aria-expanded') === 'false') await initialToggle.click();
@@ -112,26 +142,38 @@ test('宣言更新後もリンクと開閉ボタンのフォーカスと開閉�
     await expect(toggle).toBeFocused({ timeout: 10_000 });
     await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   } finally {
-    if (launched) await closeApp(launched);
-    fs.rmSync(fixtures, { recursive: true, force: true });
+    fs.writeFileSync(path.join(sharedRoot, 'addons/project.json'), JSON.stringify(declaration(path.join(sharedRoot, 'work'))));
+    try {
+      if (launched) {
+        // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+        await expect(launched.win.locator('#addon-widget-project .sidebar-section-label')).toHaveText('プロジェクト一覧');
+      }
+    } finally {
+      fs.rmSync(path.join(fixtures, 'calls.jsonl'), { force: true });
+    }
   }
 });
 
 test('確認後に宣言の内容が変わると作業ペインを起動しない', async () => {
-  const fixtures = fs.mkdtempSync(path.join(os.tmpdir(), 'vkt-addon-changed-'));
+  const fixtures = sharedRoot;
   let launched;
   try {
     const addonsDir = path.join(fixtures, 'addons');
-    fs.mkdirSync(addonsDir);
+
     const file = path.join(addonsDir, 'project.json');
     const value = declaration(fixtures);
     fs.writeFileSync(file, JSON.stringify(value));
     const capture = path.join(fixtures, 'calls.jsonl');
     const bin = path.join(fixtures, 'bin');
-    fs.mkdirSync(bin);
+
     const fake = `#!/usr/bin/env node\nrequire('fs').appendFileSync(process.env.VK_ADDON_E2E_CAPTURE, 'launched\\n'); setTimeout(() => {}, 60000);\n`;
     for (const engine of ['claude', 'codex']) fs.writeFileSync(path.join(bin, engine), fake, { mode: 0o755 });
-    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vkt-addon-changed-', config: { addonWidgetsPath: addonsDir, addonWidgetIds: ['project'] }, env: { PATH: `${bin}${path.delimiter}${process.env.PATH}`, VK_ADDON_E2E_CAPTURE: capture } });
+    launched = shared;
+    await launched.win.reload();
+    await expect(launched.win.locator('#addon-widget-project')).toBeVisible();
     const toggle = launched.win.locator('#addon-widget-project .sidebar-section-toggle');
     if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
     await launched.win.locator('#addon-widget-project .addon-item-open-pane').click();
@@ -143,7 +185,19 @@ test('確認後に宣言の内容が変わると作業ペインを起動しな�
     await expect(launched.win.locator('.pane')).toHaveCount(1);
     await expect.poll(() => fs.existsSync(capture)).toBe(false);
   } finally {
-    if (launched) await closeApp(launched);
-    fs.rmSync(fixtures, { recursive: true, force: true });
+    fs.writeFileSync(path.join(sharedRoot, 'addons/project.json'), JSON.stringify(declaration(path.join(sharedRoot, 'work'))));
+    try {
+      if (launched) {
+        // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+        await expect(launched.win.locator('#addon-widget-project .sidebar-section-label')).toHaveText('プロジェクト一覧');
+      }
+    } finally {
+      fs.rmSync(path.join(fixtures, 'calls.jsonl'), { force: true });
+    }
   }
+});
+
 });

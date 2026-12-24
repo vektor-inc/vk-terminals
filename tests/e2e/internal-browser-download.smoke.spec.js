@@ -5,91 +5,100 @@ const http = require('node:http');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { test, expect } = require('@playwright/test');
+const { rememberAppState, resetAppState } = require('./helpers/shared-app-state');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
 
-test('アプリ内ブラウザのダウンロードを重複名なしで保存し Finder で表示する', async () => {
-  const server = http.createServer((_request, response) => {
-    response.writeHead(200, {
-      'content-type': 'application/octet-stream',
-      'content-disposition': 'attachment; filename="sample.txt"',
-    });
-    response.end('downloaded');
+let shared;
+function shareDownloads(confirmClose) {
+  // 閉じる確認設定ごとに起動を共有し、各通知の ID・ブラウザ・寸法・差し替えを戻す。
+  test.beforeAll(async () => {
+    const port = await getFreePort();
+    shared = { ...await launchAppAndWait({ port, prefix: 'vk-download-shared-', config: { openInitialPane: false, ...(confirmClose ? { confirmClose } : {}) } }), port };
+    await rememberAppState(shared);
   });
-  let launched;
-  try {
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, '127.0.0.1', resolve);
+  test.afterEach(async () => { if (shared) await resetAppState(shared, { panes: false, viewport: true }); });
+  test.afterAll(async () => { if (shared) await closeApp(shared); shared = null; });
+}
+test.describe.serial('閉じる確認なしのダウンロード', () => {
+  shareDownloads('never');
+  test('アプリ内ブラウザのダウンロードを重複名なしで保存し Finder で表示する', async () => {
+    const server = http.createServer((_request, response) => {
+      response.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': 'attachment; filename="sample.txt"',
+      });
+      response.end('downloaded');
     });
-    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-',
-      config: { confirmClose: 'never', openInitialPane: false } });
-    const downloads = path.join(launched.tmpRoot, 'Downloads');
-    fs.mkdirSync(downloads);
-    fs.writeFileSync(path.join(downloads, 'sample.txt'), 'existing');
-    await launched.app.evaluate(({ app, shell }, folder) => {
-      app.setPath('downloads', folder);
-      globalThis.__shownDownloads = [];
-      shell.showItemInFolder = target => globalThis.__shownDownloads.push(target);
-    }, downloads);
-    const address = launched.win.locator('.internal-browser-toolbar .internal-browser-url');
-    await launched.win.locator('#internal-browser-toggle').click();
-    await address.fill(`http://127.0.0.1:${server.address().port}/download`);
-    await address.press('Enter');
-    const notice = launched.win.locator('.vk-download-notice').filter({ hasText: 'sample.txt をダウンロードしました。' });
-    await expect(notice).toBeVisible();
-    await expect(notice).toHaveAttribute('role', 'status');
-    await expect(notice).toHaveAttribute('aria-live', 'polite');
-    const finder = notice.getByRole('button', { name: 'Finder で表示' });
-    await expect(finder).toBeVisible();
-    const actions = notice.locator('.vk-download-notice-actions');
-    await expect(actions.locator('button')).toHaveCount(2);
-    const spacing = await actions.evaluate(group => {
-      const [first, second] = [...group.querySelectorAll('button')].map(button => button.getBoundingClientRect());
-      return { gap: second.left - first.right, sameRow: Math.abs(second.top - first.top) < 1 };
-    });
-    expect(spacing.sameRow).toBe(true);
-    expect(spacing.gap).toBeGreaterThanOrEqual(8);
-    await launched.win.waitForTimeout(5200);
-    await expect(finder).toBeVisible();
-    await finder.focus();
-    await launched.win.keyboard.press('Tab');
-    await expect(notice.getByRole('button', { name: '閉じる' })).toBeFocused();
-    await launched.win.keyboard.press('Shift+Tab');
-    await expect(finder).toBeFocused();
-    await finder.click();
-    await expect.poll(() => launched.app.evaluate(() => globalThis.__shownDownloads.length)).toBe(1);
-    expect(await launched.app.evaluate(() => globalThis.__shownDownloads[0])).toBe(path.join(downloads, 'sample (1).txt'));
-    expect(fs.readFileSync(path.join(downloads, 'sample.txt'), 'utf8')).toBe('existing');
-    // 保存先の作成直後は空の場合があるため、内容の書き込みまで待つ。
-    const firstDownload = path.join(downloads, 'sample (1).txt');
-    await expect.poll(() => fs.existsSync(firstDownload) ? fs.readFileSync(firstDownload, 'utf8') : null).toBe('downloaded');
-    await launched.win.setViewportSize({ width: 600, height: 650 });
-    expect(await notice.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-    await notice.getByRole('button', { name: '閉じる' }).press('Enter');
-    await expect(notice).toHaveCount(0);
-    await expect(address).toBeFocused();
-    // 明示的に閉じて開き直すと、次のダウンロードは新しい初回保存枠を使う。
-    await launched.win.locator('#internal-browser-toggle').click();
-    await launched.win.locator('#internal-browser-toggle').click();
-    await address.fill(`http://127.0.0.1:${server.address().port}/download`);
-    await address.press('Enter');
-    const secondDownload = path.join(downloads, 'sample (2).txt');
-    await expect.poll(() => fs.existsSync(secondDownload) ? fs.readFileSync(secondDownload, 'utf8') : null).toBe('downloaded');
-    await expect(launched.win.locator('.vk-download-notice')).toHaveCount(1);
-    if (process.platform === 'darwin') {
-      expect(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', path.join(downloads, 'sample (1).txt')])).toBeTruthy();
+    let launched;
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      launched = shared;
+      const downloads = path.join(launched.tmpRoot, 'Downloads');
+      fs.mkdirSync(downloads);
+      fs.writeFileSync(path.join(downloads, 'sample.txt'), 'existing');
+      await launched.app.evaluate(({ app, shell }, folder) => {
+        app.setPath('downloads', folder);
+        globalThis.__shownDownloads = [];
+        shell.showItemInFolder = target => globalThis.__shownDownloads.push(target);
+      }, downloads);
+      const address = launched.win.locator('.internal-browser-toolbar .internal-browser-url');
+      await launched.win.locator('#internal-browser-toggle').click();
+      await address.fill(`http://127.0.0.1:${server.address().port}/download`);
+      await address.press('Enter');
+      const notice = launched.win.locator('.vk-download-notice').filter({ hasText: 'sample.txt をダウンロードしました。' });
+      await expect(notice).toBeVisible();
+      await expect(notice).toHaveAttribute('role', 'status');
+      await expect(notice).toHaveAttribute('aria-live', 'polite');
+      const finder = notice.getByRole('button', { name: 'Finder で表示' });
+      await expect(finder).toBeVisible();
+      const actions = notice.locator('.vk-download-notice-actions');
+      await expect(actions.locator('button')).toHaveCount(2);
+      const spacing = await actions.evaluate(group => {
+        const [first, second] = [...group.querySelectorAll('button')].map(button => button.getBoundingClientRect());
+        return { gap: second.left - first.right, sameRow: Math.abs(second.top - first.top) < 1 };
+      });
+      expect(spacing.sameRow).toBe(true);
+      expect(spacing.gap).toBeGreaterThanOrEqual(8);
+      await launched.win.waitForTimeout(5200);
+      await expect(finder).toBeVisible();
+      await finder.focus();
+      await launched.win.keyboard.press('Tab');
+      await expect(notice.getByRole('button', { name: '閉じる' })).toBeFocused();
+      await launched.win.keyboard.press('Shift+Tab');
+      await expect(finder).toBeFocused();
+      await finder.click();
+      await expect.poll(() => launched.app.evaluate(() => globalThis.__shownDownloads.length)).toBe(1);
+      expect(await launched.app.evaluate(() => globalThis.__shownDownloads[0])).toBe(path.join(downloads, 'sample (1).txt'));
+      expect(fs.readFileSync(path.join(downloads, 'sample.txt'), 'utf8')).toBe('existing');
+      // 保存先の作成直後は空の場合があるため、内容の書き込みまで待つ。
+      const firstDownload = path.join(downloads, 'sample (1).txt');
+      await expect.poll(() => fs.existsSync(firstDownload) ? fs.readFileSync(firstDownload, 'utf8') : null).toBe('downloaded');
+      await launched.win.setViewportSize({ width: 600, height: 650 });
+      expect(await notice.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await notice.getByRole('button', { name: '閉じる' }).press('Enter');
+      await expect(notice).toHaveCount(0);
+      await expect(address).toBeFocused();
+      // 明示的に閉じて開き直すと、次のダウンロードは新しい初回保存枠を使う。
+      await launched.win.locator('#internal-browser-toggle').click();
+      await launched.win.locator('#internal-browser-toggle').click();
+      await address.fill(`http://127.0.0.1:${server.address().port}/download`);
+      await address.press('Enter');
+      const secondDownload = path.join(downloads, 'sample (2).txt');
+      await expect.poll(() => fs.existsSync(secondDownload) ? fs.readFileSync(secondDownload, 'utf8') : null).toBe('downloaded');
+      await expect(launched.win.locator('.vk-download-notice')).toHaveCount(1);
+      if (process.platform === 'darwin') {
+        expect(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', path.join(downloads, 'sample (1).txt')])).toBeTruthy();
+      }
+    } finally {
+      if (server.listening) await new Promise(resolve => server.close(resolve));
     }
-  } finally {
-    try { if (launched) await closeApp(launched); }
-    finally { if (server.listening) await new Promise(resolve => server.close(resolve)); }
-  }
-});
+  });
 
-test('狭い画面で長い名前と3件の進行状況を別々に表示する', async () => {
-  let launched;
-  try {
-    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-layout-',
-      config: { confirmClose: 'never', openInitialPane: false } });
+  test('狭い画面で長い名前と3件の進行状況を別々に表示する', async () => {
+    const launched = shared;
     await launched.win.setViewportSize({ width: 600, height: 650 });
     const filename = `${'long-file-name-'.repeat(20)}.zip`;
     for (const [id, name] of [[1, filename], [2, 'second.txt'], [3, 'third.txt']]) {
@@ -130,14 +139,15 @@ test('狭い画面で長い名前と3件の進行状況を別々に表示する'
     await firstClose.press('Enter');
     await expect(notices).toHaveCount(2);
     await expect(notices.nth(0).getByRole('button', { name: '閉じる' })).toBeFocused();
-  } finally { if (launched) await closeApp(launched); }
+  });
+
 });
 
-test('ブラウザを閉じた状態で実際の設定モーダルを開くと通知層の制限が外れ、閉じると戻る', async () => {
-  const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-settings-',
-    config: { openInitialPane: false } });
-  const { app, win } = launched;
-  try {
+test.describe.serial('既定の閉じる確認とダウンロード通知', () => {
+  shareDownloads();
+  test('ブラウザを閉じた状態で実際の設定モーダルを開くと通知層の制限が外れ、閉じると戻る', async () => {
+    const launched = shared;
+    const { app, win } = launched;
     await win.setViewportSize({ width: 1280, height: 800 });
     await expect(win.locator('#internal-browser-sidebar')).toBeHidden();
     await app.evaluate(({ BrowserWindow }) => {
@@ -174,8 +184,7 @@ test('ブラウザを閉じた状態で実際の設定モーダルを開くと�
     await expect(layer).toHaveClass(/vk-toast-layer--scrollable/);
     await expect(latest).toBeInViewport({ ratio: 0.99 });
     await latest.getByRole('button', { name: 'Finder で表示' }).click({ trial: true });
-  } finally { await closeApp(launched); }
-});
+  });
 
 async function expectModalClearOfNotices(notices, ...targets) {
   const toast = await notices.boundingBox();
@@ -194,11 +203,9 @@ async function expectModalClearOfNotices(notices, ...targets) {
   }
 }
 
-test('600×400でも多数のダウンロード通知が設定内リンクの失敗トーストを押し出さない', async () => {
-  const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-generic-toast-',
-    config: { openInitialPane: false } });
-  const { app, win } = launched;
-  try {
+  test('600×400でも多数のダウンロード通知が設定内リンクの失敗トーストを押し出さない', async () => {
+    const launched = shared;
+    const { app, win } = launched;
     await win.setViewportSize({ width: 600, height: 400 });
     expect(await win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, 400]);
     await app.evaluate(({ BrowserWindow, shell, clipboard }) => {
@@ -255,8 +262,7 @@ test('600×400でも多数のダウンロード通知が設定内リンクの失
     await expect(toast).toBeHidden();
     await cancel.click();
     await expect(settings).toHaveCount(0);
-  } finally { await closeApp(launched); }
-});
+  });
 
 async function expectDownloadNoticesSuppressed(layer, count) {
   const notices = layer.locator('.vk-download-notice');
@@ -287,15 +293,13 @@ async function expectScrollToEnd(scrollable) {
   expect(Math.abs(end - max)).toBeLessThanOrEqual(1);
 }
 
-for (const [width, height] of [
-  [600, 400], [640, 480], [641, 400], [600, 481],
-  [1103, 800], [1104, 800], [1263, 800], [1264, 800], [1280, 800],
-]) {
-  test(`${width}×${height} でトースト表示中も設定・確認の座標を保ち、モーダル終了後にダウンロード通知が復帰する`, async () => {
-    const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-e2e-download-modal-',
-      config: { openInitialPane: false } });
-    const { app, win } = launched;
-    try {
+  for (const [width, height] of [
+    [600, 400], [640, 480], [641, 400], [600, 481],
+    [1103, 800], [1104, 800], [1263, 800], [1264, 800], [1280, 800],
+  ]) {
+    test(`${width}×${height} でトースト表示中も設定・確認の座標を保ち、モーダル終了後にダウンロード通知が復帰する`, async () => {
+      const launched = shared;
+      const { app, win } = launched;
       await win.setViewportSize({ width, height });
       expect(await win.evaluate(() => [innerWidth, innerHeight])).toEqual([width, height]);
       const layer = win.locator('.vk-toast-layer');
@@ -502,6 +506,6 @@ for (const [width, height] of [
       await expect(close).toBeFocused();
       await close.click();
       await expect(latest).toHaveCount(0);
-    } finally { await closeApp(launched); }
-  });
-}
+    });
+  }
+});

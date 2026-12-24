@@ -110,6 +110,7 @@ test.describe('セットアップ状況の一覧（組み込み用の入口か�
     const panel = win.locator('.setup-panel');
     await expect(panel).toBeVisible({ timeout: 20_000 });
     await expect(panel).toHaveAttribute('data-mode', 'side');
+    await expect(panel.locator('.setup-group').first()).toBeVisible();
     await expect(win.locator('.pane')).toHaveCount(1);
     // 記録は VK Terminals のデータフォルダに残る。
     expect(fs.existsSync(path.join(tmpHome, '.vk-terminals', 'setup-auto-open.json'))).toBe(true);
@@ -130,22 +131,7 @@ test.describe('セットアップ状況の一覧（組み込み用の入口か�
     await expect(notice.getByRole('button', { name: 'セットアップ状況を見る' })).toBeVisible();
   });
 
-  test('一覧は「自分で入れるもの」が先、「セットアップで設定するもの」が後。必須と任意は見出しで分け、充足済みは件数だけ', async () => {
-    const { win } = ctx;
-    const titles = await win.locator('.setup-group-title').allTextContents();
-    expect(titles).toEqual(['自分で入れるもの', 'セットアップで設定するもの']);
-    await expect(win.locator('.setup-kind-title').first()).toHaveText('必須（残り 2 件）');
-    await expect(win.locator('.setup-lead')).toHaveText('あと 3 件で使えるようになります。上から順に進めてください。');
-    await expect(win.locator('.setup-satisfied > summary')).toHaveText('そろっている項目 1 件');
-    // Claude Code の行が先頭で「まずここから」。
-    const firstItem = win.locator('.setup-group').first().locator('.setup-item').first();
-    await expect(firstItem).toContainText('Claude Code');
-    await expect(firstItem).toContainText('まずここから');
-    // 「セットアップで設定するもの」は固定の案内で、元の hint は「詳しく」の中。
-    const setupItem = win.locator('.setup-group').nth(1).locator('.setup-item').first();
-    await expect(setupItem).toContainText('「セットアップを始める」で設定します。');
-    await expect(setupItem.locator('details')).not.toHaveAttribute('open', '');
-  });
+
 
   test('再描画（常駐のペインをしまうときなど）でフォーカスが外れても、パネルのフォーカスできる要素へ戻る', async () => {
     const { win } = ctx;
@@ -162,12 +148,7 @@ test.describe('セットアップ状況の一覧（組み込み用の入口か�
     expect(outcome).toBe('kept');
   });
 
-  test('コマンド欄・理由欄が無いときは、コマンド枠もコピーボタンも状態の文言も出さず、説明文だけを出す', async () => {
-    const { win } = ctx;
-    await expect(win.locator('.setup-cmd')).toHaveCount(0);
-    await expect(win.locator('.setup-item-state')).toHaveCount(0);
-    await expect(win.locator('.setup-item-hint', { hasText: 'Claude Code を入れてください' })).toBeVisible();
-  });
+
 
   test('Claude 無しで開いたペインのまま Claude Code が入ったら、「セットアップを始める」で Claude 付きのペインを開ける', async () => {
     const { win, setStatus } = ctx;

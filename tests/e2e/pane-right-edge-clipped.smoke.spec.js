@@ -208,6 +208,8 @@ async function findRowRenderMismatches(win, paneId = 'pane-1') {
 }
 
 test.describe('ペイン右端の文字が見切れる不具合の回帰確認（issue #408）', () => {
+  // fullyParallel でも起動を一度にし、各試験でサイドバーと描画出力を準備する。
+  test.describe.configure({ mode: 'serial' });
   let app;
   let win;
   let tmpRoot;
@@ -220,6 +222,19 @@ test.describe('ペイン右端の文字が見切れる不具合の回帰確認�
       prefix: 'vk-terminals-e2e-pane-right-edge-clipped-',
     }));
     await waitForPtyRegistration(port);
+  });
+
+  test.beforeEach(async () => {
+    if (!await win.locator('#root').evaluate(root => root.classList.contains('sidebar-open'))) {
+      await win.click('#menu-btn');
+    }
+    await win.waitForFunction(() => document.getElementById('root').classList.contains('sidebar-open'));
+  });
+  test.afterEach(async () => {
+    if (!await win.locator('#root').evaluate(root => root.classList.contains('sidebar-open'))) {
+      await win.click('#menu-btn');
+    }
+    await win.waitForFunction(() => document.getElementById('root').classList.contains('sidebar-open'));
   });
 
   test.afterAll(async () => {
@@ -272,6 +287,10 @@ test.describe('ペイン右端の文字が見切れる不具合の回帰確認�
     // 異なる resize を実際に発生させる。resize が起きたこと自体を確認してから、
     // その直後に可視行の DOM 描画内容がバッファ内容とずれていないか（＝古い描画が
     // 残っていないか）を確認する。
+    // 前の試験の出力に依存せず、今回比較する日本語行を描画する。
+    const sentence = 'リサイズ後も日本語の描画内容とバッファ内容が一致することを確認します。'.repeat(4);
+    await postSend(port, `printf '%s\\n' "${sentence}"\r`);
+    await waitForWrappedTail(win, sentence);
     const beforeCols = await win.evaluate(() => terminals['pane-1']?.term.cols ?? null);
     expect(beforeCols).not.toBeNull();
 

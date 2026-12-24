@@ -145,54 +145,10 @@ test('⌘ + W はアプリ内ブラウザのタブを 1 つ閉じ、最後のタ
 });
 
 // @title 作業ペインを操作しているときの ⌘ + W は何もしない
-test('作業ペインを操作しているときの ⌘ + W は何もしない', async () => {
-  let launched;
-  try {
-    launched = await start('vk-terminals-e2e-cmd-w-pane-');
-    const { app, win } = launched;
-    await installFileMenu(app);
-    const { paneId } = await waitForFirstPane(win);
-    // 画面のキー入力（ペインへ届く入力）を記録する。
-    await win.evaluate(() => {
-      window.__commandWKeys = 0;
-      window.addEventListener('keydown', event => { if (event.metaKey && event.key.toLowerCase() === 'w') window.__commandWKeys += 1; }, true);
-    });
-    // @step ペインにフォーカスを置いて ⌘ + W を押す
-    await win.evaluate(id => terminals[id].term.focus(), paneId);
-    await pressCommandW(app, 'window');
-    // @check ウィンドウもペインも残り、ペインへキー入力は届かない
-    await expect.poll(() => win.evaluate(() => Object.keys(terminals).length)).toBe(1);
-    expect(await windowCount(app)).toBe(1);
-    expect(await win.evaluate(() => window.__commandWKeys)).toBe(0);
-  } finally {
-    if (launched) await closeApp(launched);
-  }
-});
+
 
 // @title ウィンドウを閉じても作業ペインは動き続け、Dock から開くと同じペインへつながる
-test('ウィンドウを閉じても作業ペインは動き続け、Dock から開くと同じペインへつながる', async () => {
-  let launched;
-  try {
-    launched = await start('vk-terminals-e2e-window-reopen-');
-    const { app } = launched;
-    let { win } = launched;
-    const first = await waitForFirstPane(win);
-    // @step ペインに目印を表示してから、ウィンドウを閉じる
-    await printMarker(win, first.paneId, 'BEFORE_CLOSE_649');
-    await closeWindow(app);
 
-    // @step Dock のアイコンを押す
-    win = await reopenFromDock(app);
-    // @check 同じ番号のペインが 1 枚だけ戻り、閉じる前の表示も戻る
-    await expect.poll(() => win.evaluate(() => Object.values(terminals).map(t => t.termId))).toEqual([first.termId]);
-    const reopened = await waitForFirstPane(win);
-    await waitForMarker(win, reopened.paneId, 'BEFORE_CLOSE_649');
-    // @check 戻ったペインへ入力でき、出力が画面に出る
-    await printMarker(win, reopened.paneId, 'AFTER_REOPEN_649');
-  } finally {
-    if (launched) await closeApp(launched);
-  }
-});
 
 async function postJson(port, pathname, payload) {
   const res = await fetch(`http://127.0.0.1:${port}${pathname}`, {
@@ -227,51 +183,7 @@ test('セットアップ用シェルの組み込み起動でも、Dock から開
 });
 
 // @title 閉じる保護・入力待ち・作業フォルダは、ウィンドウを作り直しても戻る
-test('閉じる保護・入力待ち・作業フォルダは、ウィンドウを作り直しても戻る', async () => {
-  let launched;
-  try {
-    launched = await start('vk-terminals-e2e-window-reopen-state-');
-    const { app, port, tmpHome } = launched;
-    let { win } = launched;
-    const first = await waitForFirstPane(win);
-    const second = await win.evaluate(async () => {
-      const { paneId } = await addPane(null, { noClaude: true });
-      return { paneId, termId: terminals[paneId].termId };
-    });
-    // @step 1 枚目は閉じられないよう保護し、作業フォルダの通知を /a → /b の順に出す
-    expect((await postJson(port, '/api/set-lock', { termId: first.termId, lock: { close: false } })).status).toBe(200);
-    await expect(win.locator(`.pane[data-id="${first.paneId}"] .btn-close`)).toHaveAttribute('aria-disabled', 'true');
-    const dirA = path.join(tmpHome, 'a');
-    const dirB = path.join(tmpHome, 'b');
-    await win.evaluate(({ id, a, b }) => terminals[id].term.input(`printf '\\033]7;file://h%s\\007\\033]7;file://h%s\\007' ${a} ${b}\r`), { id: first.paneId, a: dirA, b: dirB });
-    await expect.poll(() => win.evaluate(id => terminals[id].cwdFull, first.paneId)).toBe(dirB);
-    // 並びの記録が main へ届くのを待つ（保存は 100ms まとめてから送る）
-    await new Promise(resolve => setTimeout(resolve, 500));
 
-    // @step ウィンドウを閉じている間に、2 枚目を保護し、1 枚目を入力待ちにする
-    await closeWindow(app);
-    expect((await postJson(port, '/api/set-lock', { termId: second.termId, lock: { close: false } })).status).toBe(200);
-    expect((await postJson(port, '/api/set-status', { termId: first.termId, waiting: true })).status).toBe(200);
-
-    // @step Dock のアイコンを押す
-    win = await reopenFromDock(app);
-    await expect.poll(() => win.evaluate(() => Object.keys(terminals).length)).toBe(2);
-    const paneIdOf = termId => win.evaluate(id => Object.keys(terminals).find(key => terminals[key].termId === id), termId);
-    const firstPaneId = await paneIdOf(first.termId);
-    const secondPaneId = await paneIdOf(second.termId);
-    // @check 閉じる前と閉じている間の保護が残り、閉じる操作をしてもペインは閉じない
-    for (const paneId of [firstPaneId, secondPaneId]) {
-      await expect(win.locator(`.pane[data-id="${paneId}"] .btn-close`)).toHaveAttribute('aria-disabled', 'true');
-      await win.locator(`.pane[data-id="${paneId}"] .btn-close`).click({ force: true });
-    }
-    expect(await win.evaluate(() => Object.keys(terminals).length)).toBe(2);
-    // @check 入力待ちと、最後に通知された作業フォルダ（/b）が戻る
-    expect(await win.evaluate(id => terminals[id].externalWaiting, firstPaneId)).toBe(true);
-    await expect.poll(() => win.evaluate(id => terminals[id].cwdFull, firstPaneId)).toBe(dirB);
-  } finally {
-    if (launched) await closeApp(launched);
-  }
-});
 
 // @title 保持役を使うとき、ウィンドウを閉じても tmux のペインを止めず、Dock から開くと同じペインへつながる
 test('保持役を使うとき、ウィンドウを閉じても tmux のペインを止めず、Dock から開くと同じペインへつながる', async () => {
@@ -313,4 +225,123 @@ test('保持役を使うとき、ウィンドウを閉じても tmux のペイ�
     spawnSync(tmux, ['-S', socket, 'kill-server'], { stdio: 'ignore' });
     fs.rmSync(runDir, { recursive: true, force: true });
   }
+});
+
+test.describe.serial('標準作業ペインのプロセスを共有', () => {
+  let shared;
+  test.beforeAll(async () => {
+    shared = await start('vk-window-reopen-shared-');
+    await shared.app.evaluate(({ Menu }) => {
+      const original = Menu.getApplicationMenu();
+      globalThis.__restoreWindowMenu = () => Menu.setApplicationMenu(original);
+    });
+  });
+  test.beforeEach(async () => {
+    // 新しいシェルを用意し、前のケースの出力・フォーカス・保護状態を分離する。
+    const { win } = shared;
+    const ids = await win.evaluate(() => {
+      const ids = Object.values(terminals).map(t => t.termId);
+      for (const id of Object.keys(terminals)) closePane(id, { force: true });
+      return ids;
+    });
+    await expect.poll(async () => {
+      const response = await fetch(`http://127.0.0.1:${shared.port}/api/states`);
+      const state = await response.json();
+      return Object.values(state.terminals || {}).some(t => ids.includes(t.termId));
+    }).toBe(false);
+    await win.evaluate(async () => { await addPane(null, { noClaude: true }); });
+    await waitForFirstPane(win);
+  });
+  test.afterEach(async () => {
+    if (!shared) return;
+    // 途中で失敗してウィンドウが無い場合も開き直し、次のケースへ参照を渡す。
+    shared.win = shared.app.windows().find(win => !win.isClosed()) || await reopenFromDock(shared.app);
+    await shared.win.evaluate(() => {
+      if (window.__commandWListener) window.removeEventListener('keydown', window.__commandWListener, true);
+      delete window.__commandWListener;
+      delete window.__commandWKeys;
+      document.activeElement?.blur();
+    });
+    await shared.app.evaluate(() => globalThis.__restoreWindowMenu());
+  });
+  test.afterAll(async () => { if (shared) await closeApp(shared); });
+  test('作業ペインを操作しているときの ⌘ + W は何もしない', async () => {
+    const launched = shared;
+    const { app, win } = launched;
+    await installFileMenu(app);
+    const { paneId } = await waitForFirstPane(win);
+    // 画面のキー入力（ペインへ届く入力）を記録する。
+    await win.evaluate(() => {
+      window.__commandWKeys = 0;
+      window.__commandWListener = event => { if (event.metaKey && event.key.toLowerCase() === 'w') window.__commandWKeys += 1; };
+      window.addEventListener('keydown', window.__commandWListener, true);
+    });
+    // @step ペインにフォーカスを置いて ⌘ + W を押す
+    await win.evaluate(id => terminals[id].term.focus(), paneId);
+    await pressCommandW(app, 'window');
+    // @check ウィンドウもペインも残り、ペインへキー入力は届かない
+    await expect.poll(() => win.evaluate(() => Object.keys(terminals).length)).toBe(1);
+    expect(await windowCount(app)).toBe(1);
+    expect(await win.evaluate(() => window.__commandWKeys)).toBe(0);
+  });
+
+  test('ウィンドウを閉じても作業ペインは動き続け、Dock から開くと同じペインへつながる', async () => {
+    const launched = shared;
+    const { app } = launched;
+    let { win } = launched;
+    const first = await waitForFirstPane(win);
+    // @step ペインに目印を表示してから、ウィンドウを閉じる
+    await printMarker(win, first.paneId, 'BEFORE_CLOSE_649');
+    await closeWindow(app);
+
+    // @step Dock のアイコンを押す
+    win = await reopenFromDock(app);
+    // @check 同じ番号のペインが 1 枚だけ戻り、閉じる前の表示も戻る
+    await expect.poll(() => win.evaluate(() => Object.values(terminals).map(t => t.termId))).toEqual([first.termId]);
+    const reopened = await waitForFirstPane(win);
+    await waitForMarker(win, reopened.paneId, 'BEFORE_CLOSE_649');
+    // @check 戻ったペインへ入力でき、出力が画面に出る
+    await printMarker(win, reopened.paneId, 'AFTER_REOPEN_649');
+  });
+
+  test('閉じる保護・入力待ち・作業フォルダは、ウィンドウを作り直しても戻る', async () => {
+    const launched = shared;
+    const { app, port, tmpHome } = launched;
+    let { win } = launched;
+    const first = await waitForFirstPane(win);
+    const second = await win.evaluate(async () => {
+      const { paneId } = await addPane(null, { noClaude: true });
+      return { paneId, termId: terminals[paneId].termId };
+    });
+    // @step 1 枚目は閉じられないよう保護し、作業フォルダの通知を /a → /b の順に出す
+    expect((await postJson(port, '/api/set-lock', { termId: first.termId, lock: { close: false } })).status).toBe(200);
+    await expect(win.locator(`.pane[data-id="${first.paneId}"] .btn-close`)).toHaveAttribute('aria-disabled', 'true');
+    const dirA = path.join(tmpHome, 'a');
+    const dirB = path.join(tmpHome, 'b');
+    await win.evaluate(({ id, a, b }) => terminals[id].term.input(`printf '\\033]7;file://h%s\\007\\033]7;file://h%s\\007' ${a} ${b}\r`), { id: first.paneId, a: dirA, b: dirB });
+    await expect.poll(() => win.evaluate(id => terminals[id].cwdFull, first.paneId)).toBe(dirB);
+    // 並びの記録が main へ届くのを待つ（保存は 100ms まとめてから送る）
+    await new Promise(resolve => setTimeout(resolve, 500));
+
+    // @step ウィンドウを閉じている間に、2 枚目を保護し、1 枚目を入力待ちにする
+    await closeWindow(app);
+    expect((await postJson(port, '/api/set-lock', { termId: second.termId, lock: { close: false } })).status).toBe(200);
+    expect((await postJson(port, '/api/set-status', { termId: first.termId, waiting: true })).status).toBe(200);
+
+    // @step Dock のアイコンを押す
+    win = await reopenFromDock(app);
+    await expect.poll(() => win.evaluate(() => Object.keys(terminals).length)).toBe(2);
+    const paneIdOf = termId => win.evaluate(id => Object.keys(terminals).find(key => terminals[key].termId === id), termId);
+    const firstPaneId = await paneIdOf(first.termId);
+    const secondPaneId = await paneIdOf(second.termId);
+    // @check 閉じる前と閉じている間の保護が残り、閉じる操作をしてもペインは閉じない
+    for (const paneId of [firstPaneId, secondPaneId]) {
+      await expect(win.locator(`.pane[data-id="${paneId}"] .btn-close`)).toHaveAttribute('aria-disabled', 'true');
+      await win.locator(`.pane[data-id="${paneId}"] .btn-close`).click({ force: true });
+    }
+    expect(await win.evaluate(() => Object.keys(terminals).length)).toBe(2);
+    // @check 入力待ちと、最後に通知された作業フォルダ（/b）が戻る
+    expect(await win.evaluate(id => terminals[id].externalWaiting, firstPaneId)).toBe(true);
+    await expect.poll(() => win.evaluate(id => terminals[id].cwdFull, firstPaneId)).toBe(dirB);
+  });
 });

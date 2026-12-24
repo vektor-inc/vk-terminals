@@ -1,5 +1,15 @@
-const { test, expect } = require('@playwright/test');
+const { test: base, expect } = require('@playwright/test');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
+
+const { resetSharedBrowser } = require('./helpers/reset-shared-browser');
+// 起動設定が共通のため直列で共有し、失敗時にも次のケースへ状態を持ち越さない。
+const test = base.extend({
+  sharedApp: [async ({}, use) => {
+    const launched = await start('vk-terminals-e2e-layout-transition-shared-');
+    try { await use(launched); } finally { await closeApp(launched); }
+  }, { scope: 'worker' }],
+});
+test.describe.configure({ mode: 'serial' });
 
 // レイアウト切り替えのアニメーション（issue #629）。
 // 実アプリの renderer で、main へ送る IPC・遷移の開始・再フィットの呼び出しを記録して確かめる。
@@ -43,8 +53,7 @@ const pageRect = (win) => win.evaluate(() => {
 });
 
 // @title アプリ内ブラウザを開く・広く表示する間はページ表示を隠し、終わったら最終の位置で出し直す
-test('アプリ内ブラウザを開く・広く表示する間はページ表示を隠し、終わったら最終の位置で出し直す', async () => {
-  const launched = await start('vk-terminals-e2e-layout-transition-browser-');
+test('アプリ内ブラウザを開く・広く表示する間はページ表示を隠し、終わったら最終の位置で出し直す', async ({ sharedApp: launched }) => {
   const { win } = launched;
   try {
     // @step ペインを 2 枚開き、IPC と再フィットの記録を始める
@@ -90,13 +99,14 @@ test('アプリ内ブラウザを開く・広く表示する間はページ表�
     // @check 遷移が終わるとペインとブラウザに付けた遷移用の名前が外れる
     expect(await win.evaluate(() => document.getElementById('internal-browser-sidebar').style.getPropertyValue('view-transition-name'))).toBe('');
   } finally {
-    await closeApp(launched);
+    await resetSharedBrowser(launched);
+    await launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
+    await expect.poll(() => launched.win.evaluate(() => innerWidth)).toBe(1400);
   }
 });
 
 // @title ペインを広く表示すると遷移の中で他のペインが格納され、終わってから再フィットする
-test('ペインを広く表示すると遷移の中で他のペインが格納され、終わってから再フィットする', async () => {
-  const launched = await start('vk-terminals-e2e-layout-transition-pane-');
+test('ペインを広く表示すると遷移の中で他のペインが格納され、終わってから再フィットする', async ({ sharedApp: launched }) => {
   const { win } = launched;
   try {
     // @step ペインを 3 枚開き、記録を始める
@@ -127,13 +137,14 @@ test('ペインを広く表示すると遷移の中で他のペインが格納�
     await expect.poll(() => transitionActive(win)).toBe(false);
     expect((await layoutLog(win)).transitions).toBe(2);
   } finally {
-    await closeApp(launched);
+    await resetSharedBrowser(launched);
+    await launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
+    await expect.poll(() => launched.win.evaluate(() => innerWidth)).toBe(1400);
   }
 });
 
 // @title 遷移の途中で次の操作をすると、前の遷移を打ち切って最後の操作の状態へ即時に切り替える
-test('遷移の途中で次の操作をすると、前の遷移を打ち切って最後の操作の状態へ即時に切り替える', async () => {
-  const launched = await start('vk-terminals-e2e-layout-transition-skip-');
+test('遷移の途中で次の操作をすると、前の遷移を打ち切って最後の操作の状態へ即時に切り替える', async ({ sharedApp: launched }) => {
   const { win } = launched;
   try {
     // @step ペインを 1 枚開き、記録を始める
@@ -156,7 +167,9 @@ test('遷移の途中で次の操作をすると、前の遷移を打ち切っ�
     expect(visibles.at(-1).value).toBe(false);
     expect(await transitionActive(win)).toBe(false);
   } finally {
-    await closeApp(launched);
+    await resetSharedBrowser(launched);
+    await launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
+    await expect.poll(() => launched.win.evaluate(() => innerWidth)).toBe(1400);
   }
 });
 
@@ -175,8 +188,7 @@ async function startFitCounting(win) {
 }
 
 // @title 左サイドバーが一緒に開閉する遷移でも、再フィットは遷移の終わりの 1 回だけにする
-test('左サイドバーが一緒に開閉する遷移でも、再フィットは遷移の終わりの 1 回だけにする', async () => {
-  const launched = await start('vk-terminals-e2e-layout-transition-fit-once-');
+test('左サイドバーが一緒に開閉する遷移でも、再フィットは遷移の終わりの 1 回だけにする', async ({ sharedApp: launched }) => {
   const { app, win } = launched;
   try {
     // @step ペインを 2 枚開き、左サイドバーを閉じておく
@@ -218,13 +230,14 @@ test('左サイドバーが一緒に開閉する遷移でも、再フィット�
     expect(counts.fits).toBe(1);
     expect(counts.resizes).toBeLessThanOrEqual(2);
   } finally {
-    await closeApp(launched);
+    await resetSharedBrowser(launched);
+    await launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
+    await expect.poll(() => launched.win.evaluate(() => innerWidth)).toBe(1400);
   }
 });
 
 // @title 遷移の状態変更が反映される前に左サイドバーを操作しても、後からブラウザの開閉が巻き戻らない
-test('遷移の状態変更が反映される前に左サイドバーを操作しても、後からブラウザの開閉が巻き戻らない', async () => {
-  const launched = await start('vk-terminals-e2e-layout-transition-sidebar-');
+test('遷移の状態変更が反映される前に左サイドバーを操作しても、後からブラウザの開閉が巻き戻らない', async ({ sharedApp: launched }) => {
   const { app, win } = launched;
   try {
     // @step 左右のサイドバーを同時に開けない 900px にし、ペインを 1 枚開いてアプリ内ブラウザを開く
@@ -255,13 +268,14 @@ test('遷移の状態変更が反映される前に左サイドバーを操作�
     // @check ブラウザは開いたまま、左サイドバーは閉じたまま
     expect(await win.evaluate(() => ({ browser: internalBrowserOpen, sidebar: sidebarOpen }))).toEqual({ browser: true, sidebar: false });
   } finally {
-    await closeApp(launched);
+    await resetSharedBrowser(launched);
+    await launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
+    await expect.poll(() => launched.win.evaluate(() => innerWidth)).toBe(1400);
   }
 });
 
 // @title 視差効果を減らす設定では、遷移もページ表示を隠す処理も行わず即時に切り替える
-test('視差効果を減らす設定では、遷移もページ表示を隠す処理も行わず即時に切り替える', async () => {
-  const launched = await start('vk-terminals-e2e-layout-transition-reduced-');
+test('視差効果を減らす設定では、遷移もページ表示を隠す処理も行わず即時に切り替える', async ({ sharedApp: launched }) => {
   const { win } = launched;
   try {
     // @step 視差効果を減らす設定を有効にし、ペインを 2 枚開いて記録を始める
@@ -294,7 +308,9 @@ test('視差効果を減らす設定では、遷移もページ表示を隠す�
     log = await layoutLog(win);
     expect(log.transitions).toBe(0);
   } finally {
-    await closeApp(launched);
+    await resetSharedBrowser(launched);
+    await launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
+    await expect.poll(() => launched.win.evaluate(() => innerWidth)).toBe(1400);
   }
 });
 
@@ -336,8 +352,7 @@ async function readImageChoice(win) {
 }
 
 // @title 切り替えの前後どちらにもあるペイン・ブラウザは、大きいほうの姿だけを出して二重に写さない
-test('切り替えの前後どちらにもあるペイン・ブラウザは、大きいほうの姿だけを出して二重に写さない', async () => {
-  const launched = await start('vk-terminals-e2e-layout-transition-image-');
+test('切り替えの前後どちらにもあるペイン・ブラウザは、大きいほうの姿だけを出して二重に写さない', async ({ sharedApp: launched }) => {
   const { win } = launched;
   try {
     // @step ペインを 2 枚開く
@@ -393,6 +408,8 @@ test('切り替えの前後どちらにもあるペイン・ブラウザは、�
     expect(choice[paneName].side).toBe('new');
     await expect.poll(() => transitionActive(win)).toBe(false);
   } finally {
-    await closeApp(launched);
+    await resetSharedBrowser(launched);
+    await launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 800));
+    await expect.poll(() => launched.win.evaluate(() => innerWidth)).toBe(1400);
   }
 });

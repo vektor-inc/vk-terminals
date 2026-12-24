@@ -1,9 +1,19 @@
 'use strict';
 
 const http = require('node:http');
-const { test, expect } = require('@playwright/test');
+const { test: base, expect } = require('@playwright/test');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
 const { PARTITION } = require('../../utils/internalBrowserPolicy');
+
+const { resetSharedBrowser } = require('./helpers/reset-shared-browser');
+// HTTPS の登録と起動を共有し、各ケース後に全タブ・通知・フォーカスを初期化する。
+const test = base.extend({
+  sharedApp: [async ({}, use) => {
+    const launched = await start('vk-terminals-e2e-browser-tabs-shared-');
+    try { await use(launched); } finally { await closeApp(launched); }
+  }, { scope: 'worker' }],
+});
+test.describe.configure({ mode: 'serial' });
 
 // アプリ内ブラウザのタブ（issue #644）を、実アプリの画面・IPC・WebContentsView で確かめる。
 // ページは手元の HTTP サーバー、または専用セッションの https をアプリ内で応答して用意し、外部の通信には頼らない。
@@ -63,10 +73,9 @@ async function openAddress(win, url) {
 }
 
 // @title タブを足して切り替え、閉じる。最後のタブを閉じるとサイドバーごと閉じる
-test('タブを足して切り替え、閉じる。最後のタブを閉じるとサイドバーごと閉じる', async () => {
+test('タブを足して切り替え、閉じる。最後のタブを閉じるとサイドバーごと閉じる', async ({ sharedApp: launched }) => {
   const pages = await startPageServer(FAVICON_BASE64);
   const origin = pages.origin;
-  const launched = await start('vk-terminals-e2e-browser-tabs-');
   const { win } = launched;
   try {
     // @step タイトルバーの切り替えボタンでアプリ内ブラウザを開く
@@ -177,14 +186,12 @@ test('タブを足して切り替え、閉じる。最後のタブを閉じる�
     await expect(win.locator('.internal-browser-empty')).toBeVisible();
     await expect(address(win)).toBeFocused();
   } finally {
-    await closeApp(launched);
-    await pages.stop();
+    try { await resetSharedBrowser(launched); } finally { await pages.stop(); }
   }
 });
 
 // @title 「アプリ内で開く」は同じページのタブへ切り替え、上限 10 個では案内を出す
-test('「アプリ内で開く」は同じページのタブへ切り替え、上限 10 個では案内を出す', async () => {
-  const launched = await start('vk-terminals-e2e-browser-tab-limit-');
+test('「アプリ内で開く」は同じページのタブへ切り替え、上限 10 個では案内を出す', async ({ sharedApp: launched }) => {
   const { win } = launched;
   // ペインのリンクを押したときと同じ開き先メニューを出し、「アプリ内で開く」を選ぶ。
   const openFromPane = async url => {
@@ -310,13 +317,12 @@ test('「アプリ内で開く」は同じページのタブへ切り替え、�
       return selected.left >= visible.left - 0.5 && selected.right <= visible.right + 0.5;
     })).toBe(true);
   } finally {
-    await closeApp(launched);
+    await resetSharedBrowser(launched);
   }
 });
 
 // @title 普通のリンクを修飾キー付きでクリックすると、元のタブの右・後ろに開く
-test('普通のリンクを ⌘/Ctrl+クリックすると後ろの新しいタブに開く', async () => {
-  const launched = await start('vk-link-modifier-');
+test('普通のリンクを ⌘/Ctrl+クリックすると後ろの新しいタブに開く', async ({ sharedApp: launched }) => {
   const { app, win } = launched;
   try {
     await win.locator('#internal-browser-toggle').click();
@@ -330,6 +336,6 @@ test('普通のリンクを ⌘/Ctrl+クリックすると後ろの新しいタ�
     await expect(tabs(win).nth(1)).toContainText('ページ C');
     expect(page.url()).toBe('https://example.test/a');
   } finally {
-    await closeApp(launched);
+    await resetSharedBrowser(launched);
   }
 });

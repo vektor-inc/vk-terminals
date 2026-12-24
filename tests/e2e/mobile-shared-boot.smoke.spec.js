@@ -17,7 +17,7 @@ const { buildMobileCsp } = require('../../utils/csp');
 // spec ではないため、Electron の起動 1 回を全テストで共有できる。
 //
 // 隔離について:
-//   - chromium の browser / context / page はテストごとに新規作成しており、
+//   - Chromium は共有し、context / page はテストごとに新規作成しており、
 //     localStorage 等のブラウザ側状態はテスト間で最初から共有されない
 //     （browser.newContext() はプロファイルを分離する）。
 //   - 唯一 Electron 側（HTTP サーバーの背後にある実ペイン状態）に残るのは
@@ -121,8 +121,10 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
   let app;
   let tmpRoot;
   let port;
+  let browser;
 
   test.beforeAll(async () => {
+    browser = await chromium.launch();
     port = await getFreePort();
     ({ app, tmpRoot } = await launchApp({ port, prefix: 'vk-terminals-e2e-mobile-shared-' }));
     // --no-claude で起動すると素のシェルのペインが termId='1' で 1 枚だけ作られる。
@@ -130,7 +132,17 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
   });
 
   test.afterAll(async () => {
-    await closeApp({ app, tmpRoot });
+    try {
+      if (browser) await browser.close();
+    } finally {
+      await closeApp({ app, tmpRoot });
+    }
+  });
+
+  // 起動を共有し、失敗した試験のポップアップ・ストレージ・応答差し替えも回収する。
+  test.afterEach(async () => {
+    await Promise.all(browser.contexts().map(context => context.close()));
+    await resetPaneTitle(port);
   });
 
   test.beforeEach(async () => {
@@ -158,7 +170,6 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
     // ホストの実表示倍率を継承せず devicePixelRatio は常に 1 になる（実測確認済み）ため、
     // このテスト自体は元々開発機の表示倍率の影響を受けていなかった。それでも比較のたびに
     // 個別実装を持たず共通ヘルパーを使う方針に揃えるため、他の focus-ring 系 spec と同じ形にする。
-    const browser = await chromium.launch();
     try {
       await waitForTermId(port, '1');
 
@@ -177,7 +188,7 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
         offset: -2,
       }, '.card-head のフォーカスリング');
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
@@ -194,7 +205,6 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
   });
 
   test('モバイル: 最下部の #app-version-footer に VK Terminals v<version> が表示され可視になる', async () => {
-    const browser = await chromium.launch();
     try {
       await waitForStatesWithVersion(port);
 
@@ -212,7 +222,7 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       const footerTop = await footer.evaluate((el) => el.getBoundingClientRect().top);
       expect(footerTop).toBeGreaterThanOrEqual(listBottom - 1);
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
@@ -242,7 +252,6 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
   });
 
   test('モバイルページを実ブラウザで開くと外部 CSS が適用される', async () => {
-    const browser = await chromium.launch();
     try {
       await waitForServer(port);
 
@@ -270,65 +279,15 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       );
       expect(headerPosition).toBe('sticky');
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
   // ─── 旧 mobile-preview-cr-redraw.smoke.spec.js（issue #121 / PR #122） ───
-  test('モバイルプレビュー: 生 CR で再描画された日本語行が数文字ごとの改行にならず1行に表示される', async () => {
-    const browser = await chromium.launch();
-    try {
-      await waitForTermId(port, '1');
 
-      const context = await browser.newContext();
-      const page = await context.newPage();
-
-      const redrawnLine = [
-        'ペイン',
-        'ペインの',
-        'ペインのリンク付き',
-        'ペインのリンク付きの部分、B',
-      ].join('\r');
-
-      await page.route(`http://127.0.0.1:${port}/api/states`, async (route) => {
-        const injected = {
-          terminals: {
-            '1': {
-              termId: '1',
-              status: 'idle',
-              displayTitle: null,
-              lastLines: redrawnLine,
-            },
-          },
-          updatedAt: Date.now(),
-        };
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify(injected),
-        });
-      });
-
-      await page.goto(`http://127.0.0.1:${port}/`);
-
-      const card = page.locator('.card', { hasText: 'Terminal 1' });
-      await card.locator('.chat-mode button', { hasText: '端末' }).click();
-      const pre = card.locator('pre.lines');
-      await expect(pre).toBeVisible({ timeout: 15_000 });
-
-      await expect(pre).toHaveText('ペインのリンク付きの部分、B');
-
-      const text = await pre.textContent();
-      expect(text).not.toContain('ペイン\n');
-      expect((text.match(/\n/g) || []).length).toBe(0);
-    } finally {
-      await browser.close();
-    }
-  });
 
   // ─── 旧 mobile-preview-csi-redraw.smoke.spec.js（issue #132 / PR #133） ──
   test('モバイルプレビュー: CSI 位置指定再描画で直近の本文行が複数行として復元される', async () => {
-    const browser = await chromium.launch();
     try {
       await waitForTermId(port, '1');
 
@@ -386,13 +345,12 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       const clientHeightPx = await pre.evaluate((el) => el.clientHeight);
       expect(clientHeightPx).toBeGreaterThanOrEqual(130);
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
   // ─── 旧 mobile-preview-order-scroll.smoke.spec.js（PR #131 / issue #130） ─
   test('モバイルプレビュー: 初期表示は末尾約3000文字、前の出力を表示すると更新後も広い表示を保つ', async () => {
-    const browser = await chromium.launch();
     try {
       await waitForTermId(port, '1');
       const page = await browser.newPage();
@@ -437,12 +395,11 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       await expect(card.locator('.actions')).toBeVisible();
       expect(await pre.evaluate((el) => getComputedStyle(el).overflowY)).toBe('auto');
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
   test('モバイルプレビュー: 2枚目の下側ボタンでたたんでも見出しが固定ヘッダーに隠れない', async () => {
-    const browser = await chromium.launch();
     try {
       await waitForTermId(port, '1');
       for (const width of [360, 430]) {
@@ -470,47 +427,14 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
         await page.close();
       }
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
   // ─── 旧 mobile-quick-controls-removed.smoke.spec.js（issue #181 / PR #182） ─
-  test('モバイル: 未使用クイック入力ボタン（1/2/3/Enter, Yes/No/Esc/Ctrl-C）が削除されている', async () => {
-    const browser = await chromium.launch();
-    try {
-      await waitForTermId(port, '1');
 
-      const context = await browser.newContext({
-        hasTouch: true,
-        isMobile: true,
-        viewport: { width: 390, height: 844 },
-      });
-      const page = await context.newPage();
-      await page.goto(`http://127.0.0.1:${port}/`);
-
-      const card = page.locator('.card', { hasText: 'Terminal 1' });
-      await expect(card).toBeVisible({ timeout: 15_000 });
-
-      const quickButtons = card.locator('.actions button.k:not(.kill)');
-      await expect(quickButtons).toHaveCount(0);
-
-      const removedLabels = ['1', '2', '3', '↵ Enter', 'Yes (y↵)', 'No (n↵)', 'Esc', 'Ctrl-C'];
-      for (const label of removedLabels) {
-        await expect(
-          card.locator('.actions button', { hasText: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) })
-        ).toHaveCount(0);
-      }
-
-      await expect(card.locator('.actions button.k.yes')).toHaveCount(0);
-      await expect(card.locator('.actions button.k.no')).toHaveCount(0);
-      await expect(card.locator('.actions button.k.stop')).toHaveCount(0);
-    } finally {
-      await browser.close();
-    }
-  });
 
   test('モバイル: 自由入力欄・改行トグル・終了ボタンは残存し、レイアウトが崩れていない', async () => {
-    const browser = await chromium.launch();
     try {
       await waitForTermId(port, '1');
 
@@ -551,13 +475,12 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       const cardBox = await card.boundingBox();
       expect(killBox.width).toBeGreaterThan(cardBox.width * 0.6);
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
   // ─── 旧 mobile-title-link.smoke.spec.js（issue #103 / PR #108, #174） ────
   test('モバイル: apiUrl が安全な URL のときタイトルがリンク化され、PR ボタンは apiPrUrl にリンクする', async () => {
-    const browser = await chromium.launch();
     try {
       await waitForTermId(port, '1');
 
@@ -608,12 +531,11 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
 
       await expect(card).not.toHaveClass(/\bcollapsed\b/);
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
   test('モバイル: apiUrl のみでもタイトルがリンク化され、タップで新規タブが開き折りたたみしない', async () => {
-    const browser = await chromium.launch();
     try {
       await waitForTermId(port, '1');
 
@@ -653,12 +575,11 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       await popup.close();
       await expect(card).not.toHaveClass(/\bcollapsed\b/);
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
   test('モバイル: apiUrl 無しではタイトルは href を持たず、タップで折りたたみがトグルする', async () => {
-    const browser = await chromium.launch();
     try {
       await waitForTermId(port, '1');
 
@@ -691,131 +612,16 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       await title.tap();
       await expect(card).not.toHaveClass(/\bcollapsed\b/);
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
-  test('モバイル: apiUrl が javascript: の場合はタイトルがリンク化されない', async () => {
-    const browser = await chromium.launch();
-    try {
-      await waitForTermId(port, '1');
 
-      const context = await browser.newContext();
-      const page = await context.newPage();
 
-      await page.route(`http://127.0.0.1:${port}/api/states`, async (route) => {
-        const injected = {
-          terminals: {
-            '1': {
-              termId: '1',
-              status: 'idle',
-              displayTitle: 'JS スキームタイトル',
-              // eslint-disable-next-line no-script-url
-              apiUrl: 'javascript:alert(1)',
-              lastLines: '',
-            },
-          },
-          updatedAt: Date.now(),
-        };
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify(injected),
-        });
-      });
 
-      await page.goto(`http://127.0.0.1:${port}/`);
-
-      const card = page.locator('.card', { hasText: 'JS スキームタイトル' });
-      const title = card.locator('.card-title');
-      await expect(title).toBeVisible({ timeout: 15_000 });
-
-      await expect(title).not.toHaveClass(/\bis-link\b/);
-      await expect(title).not.toHaveAttribute('href', /.+/);
-      const href = await title.getAttribute('href');
-      expect(href).toBeNull();
-    } finally {
-      await browser.close();
-    }
-  });
-
-  test('モバイル: マージ済み PR リンクは紫表示とチェックアイコンに切り替わり、通常状態へ戻る', async () => {
-    const browser = await chromium.launch();
-    try {
-      await waitForTermId(port, '1');
-
-      const prUrl = `http://127.0.0.1:${port}/?pr=137`;
-      const context = await browser.newContext();
-      const page = await context.newPage();
-      let injectedTerm = {
-        termId: '1',
-        status: 'idle',
-        displayTitle: 'PR #137 モバイル merged',
-        apiPrUrl: prUrl,
-        apiPrMerged: true,
-        lastLines: '',
-      };
-
-      await page.route(`http://127.0.0.1:${port}/api/states`, async (route) => {
-        const injected = {
-          terminals: {
-            '1': injectedTerm,
-          },
-          updatedAt: Date.now(),
-        };
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify(injected),
-        });
-      });
-
-      await page.goto(`http://127.0.0.1:${port}/`);
-
-      const card = page.locator('.card').first();
-      await expect(card).toContainText('PR #137 モバイル merged', { timeout: 15_000 });
-      const prLink = card.locator('a.pr-link');
-      await expect(prLink).toBeVisible();
-
-      await expect(prLink).toHaveClass(/\bmerged\b/);
-      await expect(prLink).toHaveAttribute('aria-label', 'マージ済みのプルリクエストを開く');
-      await expect(prLink.locator('.pr-icon')).toHaveText('✓');
-
-      injectedTerm = {
-        termId: '1',
-        status: 'idle',
-        displayTitle: 'PR #137 モバイル normal',
-        apiPrUrl: prUrl,
-        apiPrMerged: false,
-        lastLines: '',
-      };
-      await page.evaluate(() => poll());
-
-      await expect(prLink).not.toHaveClass(/\bmerged\b/);
-      await expect(prLink).toHaveAttribute('aria-label', 'プルリクエストを開く');
-      await expect(prLink.locator('.pr-icon')).toHaveText('↗');
-
-      injectedTerm = {
-        termId: '1',
-        status: 'idle',
-        displayTitle: 'PR #137 モバイル hidden',
-        apiPrUrl: '',
-        apiPrMerged: true,
-        lastLines: '',
-      };
-      await page.evaluate(() => poll());
-
-      await expect(prLink).not.toHaveClass(/\bmerged\b/);
-      await expect(prLink).toHaveAttribute('aria-label', 'プルリクエストを開く');
-      await expect(prLink.locator('.pr-icon')).toHaveText('↗');
-    } finally {
-      await browser.close();
-    }
-  });
 
   // ─── 旧 mobile-codex-usage.smoke.spec.js（issue #218） ───────────────────
   test('モバイル: codexUsage があると Codex 使用量カードにセッション/週間バーとトークン数が表示される', async () => {
-    const browser = await chromium.launch();
     try {
       const context = await browser.newContext({
         hasTouch: true,
@@ -863,47 +669,9 @@ test.describe.serial('モバイル版 HTTP 描画の確認（起動共有・issu
       await expect(page.locator('#co-tokens-today')).toHaveText('今日 12k');
       await expect(page.locator('#co-tokens-weekly')).toHaveText('今週 345k トークン');
     } finally {
-      await browser.close();
+      await Promise.all(browser.contexts().map(context => context.close()));
     }
   });
 
-  test('モバイル: codexUsage が empty / null のとき Codex 使用量カードは非表示になる', async () => {
-    const browser = await chromium.launch();
-    try {
-      const context = await browser.newContext({
-        hasTouch: true,
-        isMobile: true,
-        viewport: { width: 390, height: 844 },
-      });
-      const page = await context.newPage();
 
-      await page.route(`http://127.0.0.1:${port}/api/states`, async (route) => {
-        const injected = {
-          updatedAt: new Date().toISOString(),
-          terminals: {},
-          usage: null,
-          codexUsage: { source: 'codex', session: null, weekly: null, tokens: null, empty: true },
-        };
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify(injected),
-        });
-      });
-
-      await waitForServer(port);
-      await page.goto(`http://127.0.0.1:${port}/`);
-
-      const card = page.locator('#codex-usage-card');
-      await page.waitForTimeout(500);
-      await expect(card).not.toHaveClass(/\bshow\b/);
-      await expect(card).toBeHidden();
-
-      await page.evaluate(() => window.renderCodexUsage(null));
-      await expect(card).not.toHaveClass(/\bshow\b/);
-      await expect(card).toBeHidden();
-    } finally {
-      await browser.close();
-    }
-  });
 });

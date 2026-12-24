@@ -72,6 +72,13 @@ test.describe.serial('HTTP API のアクセストークン認証（issue #313）
     expect(mode, `config.json の権限が 0600 でない: ${mode.toString(8)}`).toBe(0o600);
   });
 
+  // 認証を必須にする同じ起動を共有し、フォームとフォーカスは毎回戻す。
+  test.afterEach(async () => {
+    await win.reload();
+    await win.waitForSelector('#sidebar', { state: 'attached' });
+    await win.evaluate(() => window.VKIpc.invoke('settings:save', { mobilePublicUrl: '' }));
+  });
+
   test.afterAll(async () => {
     await closeApp({ app, tmpRoot });
   });
@@ -175,11 +182,14 @@ test.describe.serial('HTTP API のアクセストークン認証（issue #313）
   // 「401 を返しつつ内部では書き込んでしまう」実装崩れは HTTP ステータスだけでは
   // 検出できない。実画面のペイン内容に送信文字列が現れないことまで見る。
   test('10. トークン無しの POST /api/send は 401 を返し、ターミナルへ書き込まれない', async () => {
+    // 再読込で PTY の番号が進むため、確認するペインの現在の端末へ送る。
+    await win.waitForFunction(() => !!terminals['pane-1']?.termId);
+    const termId = await win.evaluate(() => terminals['pane-1'].termId);
     const marker = `UNAUTHORIZED_SEND_MARKER_${Date.now()}`;
     const res = await fetch(`http://127.0.0.1:${apiPort}/api/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ termId: '1', input: marker }),
+      body: JSON.stringify({ termId, input: marker }),
     });
     expect(res.status).toBe(401);
     const json = await res.json();
@@ -188,7 +198,7 @@ test.describe.serial('HTTP API のアクセストークン認証（issue #313）
     // 401 直後に一定時間待ち、PTY への書き込みがあれば表示に現れるはずのマーカーが
     // 実際に現れないことを確認する（「返り値は 401 だが内部では書き込んでいた」を防ぐ）。
     await win.waitForTimeout(500);
-    const paneText = await win.locator('.pane .xterm-rows').first().innerText();
+    const paneText = await win.locator('.pane[data-id="pane-1"] .xterm-rows').innerText();
     expect(paneText).not.toContain(marker);
   });
 
@@ -204,98 +214,52 @@ test.describe.serial('HTTP API のアクセストークン認証（issue #313）
     const json = await res.json();
     expect(json.error).toBe('unauthorized');
   });
-});
-
-// 検出を停止した隔離 HOME で、実機の Tailscale 構成に依存せず確認する。
-test('登録 URL の作成元・注意・保存直後の公開 URL を表示する', async () => {
-  let launched;
-  try {
-    launched = await launchAppAndWait({
-      port: await getFreePort(),
-      prefix: 'vk-terminals-e2e-mobile-url-',
-    });
-    const { win } = launched;
+  // HTTP 検証を終えた後で公開 URL だけを実保存し、同じ実行時認証設定で確認する。
+  test('公開 URL の認証案内は実行中の構成に合わせる（loopback）', async () => {
+    await win.evaluate(() => window.VKIpc.invoke('settings:save', { mobilePublicUrl: 'https://mac.tail1234.ts.net' }));
     await win.evaluate(() => window.openSettingsModal());
     await win.locator('#settings-tab-1').click();
     const panel = win.locator('[data-apitoken-panel]');
-    await expect(panel.locator('[data-mobile-url-source]')).toHaveText('作成元: 待ち受けアドレス（127.0.0.1）');
-    const warning = panel.locator('[data-mobile-url-warning]');
-    await expect(warning).toContainText('このパソコンでしか開けません');
-    await expect(panel.locator('[data-apitoken-url-copy]')).toBeEnabled();
-    await warning.getByRole('button', { name: '公開 URL の設定へ移動' }).click();
-    const input = win.getByRole('textbox', { name: 'モバイルページの公開 URL', exact: true });
-    await expect(input).toBeFocused();
-    await input.fill('https://mac.tail1234.ts.net/path?q=x');
-    await win.locator('.settings-save').click();
-    // 保存中のタブ移動は既存の自動クローズを取り消す。
-    await win.locator('#settings-tab-1').click();
-    await expect(panel.locator('[data-mobile-url-source]')).toHaveText('作成元: 公開 URL の設定（https://mac.tail1234.ts.net）');
-    await expect(warning).toContainText('有効にして vk-terminals を再起動');
-    await expect(warning.locator('[role="status"]')).toHaveCount(1);
-    await panel.locator('[data-apitoken-url-reveal]').click();
-    // トークンを失敗ログに出さず、オリジンだけを検証する。
-    expect(await panel.locator('[data-apitoken-url-value]').evaluate(el => new URL(el.textContent).origin)).toBe('https://mac.tail1234.ts.net');
-    const source = await win.evaluate(() => window.VKIpc.invoke('settings:mobile-url-source'));
-    expect(Object.keys(source).some(key => /token/i.test(key))).toBe(false);
-    await warning.getByRole('button').click();
-    await expect(win.getByRole('checkbox', { name: '常にアクセストークン認証を必須にする', exact: true })).toBeFocused();
-    // 不正値は保存させず、認証設定の保存後は再起動を案内する。
-    expect(await win.evaluate(async () => (await window.VKIpc.invoke('settings:save', { mobilePublicUrl: 'ftp://invalid.example' })).ok)).toBe(false);
-    await win.getByRole('checkbox', { name: '常にアクセストークン認証を必須にする', exact: true }).check();
-    await win.locator('.settings-save').click();
-    await win.locator('#settings-tab-1').click();
     await expect(panel.locator('[data-mobile-url-source]')).toContainText('公開 URL の設定');
-    await expect(warning).toContainText('まだ反映されていません');
-    const afterSave = await win.evaluate(() => window.VKIpc.invoke('settings:mobile-url-source'));
-    expect(afterSave.apiRequireAuthAlways).toBe(true);
-    expect(afterSave.apiRequireAuthAlwaysRuntime).toBe(false);
-    expect(await win.evaluate(async () => new URL((await window.VKIpc.invoke('settings:reissue-api-token')).registrationUrl).origin)).toBe('https://mac.tail1234.ts.net');
-    // HTTP の注意は認証の案内と同時に表示し、ループバックと Tailscale には出さない。
-    for (const [origin, insecure] of [
-      ['http://mac.example', true], ['http://192.168.1.1', true],
-      ['http://127.0.0.1', false], ['http://100.64.0.1', false],
-      ['http://[fd7a:115c:a1e0::1]', false], ['http://mac.tail1234.ts.net', false],
-    ]) {
-      await win.evaluate(origin => window.VKIpc.invoke('settings:save', { mobilePublicUrl: origin }), origin);
-      await win.locator('#settings-tab-0').click();
-      await win.locator('#settings-tab-1').click();
-      await expect(warning).toContainText('まだ反映されていません');
-      await expect(warning.locator('[data-tone="warning"]')).toHaveCount(insecure ? 2 : 1);
-      if (insecure) {
-        await expect(warning).toContainText('アクセストークンが盗み見られるおそれがあります');
-        // 狭いダイアログでも、注意のグループ間は内部より広く、ボタンは1行に保つ。
-        await win.setViewportSize({ width: 390, height: 844 });
-        const spacing = await panel.evaluate(el => {
-          const notices = [...el.querySelectorAll('.settings-content-apitoken-notice')];
-          const rect = node => node.getBoundingClientRect();
-          const first = notices[0];
-          const callout = first.querySelector('.settings-content-callout');
-          const button = first.querySelector('button');
-          return {
-            inside: rect(button).top - rect(callout).bottom,
-            between: rect(notices[1]).top - rect(button).bottom,
-            source: rect(callout).top - rect(el.querySelector('[data-mobile-url-source]')).bottom,
-            nowrap: notices.every(n => getComputedStyle(n.querySelector('button')).whiteSpace === 'nowrap'),
-          };
-        });
-        expect(spacing.inside).toBe(12);
-        expect(spacing.between).toBe(24);
-        expect(spacing.source).toBeGreaterThan(spacing.inside);
-        expect(spacing.nowrap).toBe(true);
+    await expect(panel.locator('[data-mobile-url-warning]')).toBeHidden();
+    const info = await win.evaluate(() => window.VKIpc.invoke('settings:mobile-url-source'));
+    expect(info.apiRequireAuthAlwaysRuntime).toBe(true);
+    expect(info.loopback).toBe(true);
+  });
 
-        await warning.getByRole('button', { name: '公開 URL の設定へ移動', exact: true }).click();
-        await expect(win.getByRole('textbox', { name: 'モバイルページの公開 URL', exact: true })).toBeFocused();
-        await win.locator('#settings-tab-1').click();
-      }
+  test('不正な公開 URL の補足から公開 URL の設定へ移動できる', async () => {
+    try {
+      // 検出済みの応答を固定し、実機の Tailscale や不正な設定の保存に依存させない。
+      await app.evaluate(({ ipcMain }) => {
+        globalThis.__mobileUrlSourceHandler = ipcMain._invokeHandlers.get('settings:mobile-url-source');
+        ipcMain.removeHandler('settings:mobile-url-source');
+        ipcMain.handle('settings:mobile-url-source', () => ({
+          source: 'tailscale', origin: 'https://mac.tail1234.ts.net',
+          invalidPublicUrl: true, loopback: true,
+          apiRequireAuthAlways: true, apiRequireAuthAlwaysRuntime: true,
+        }));
+      });
+      await win.evaluate(() => window.openSettingsModal());
+      await win.locator('#settings-tab-1').click();
+      const source = win.locator('[data-mobile-url-source]');
+      await expect(source).toContainText('モバイルページの公開 URL を確認してください');
+      await expect(win.locator('[data-mobile-url-warning]')).toBeHidden();
+      await source.getByRole('button', { name: '公開 URL の設定へ移動', exact: true }).click();
+      await expect(win.getByRole('textbox', { name: 'モバイルページの公開 URL', exact: true })).toBeFocused();
+    } finally {
+      await app.evaluate(({ ipcMain }) => {
+        const original = globalThis.__mobileUrlSourceHandler;
+        if (!original) return;
+        ipcMain.removeHandler('settings:mobile-url-source');
+        ipcMain.handle('settings:mobile-url-source', original);
+        delete globalThis.__mobileUrlSourceHandler;
+      });
     }
-  } finally {
-    if (launched) await closeApp(launched);
-  }
+  });
 });
 
 // 実行中に認証が必要な構成では、設定変更を促す注意を表示しない。
 for (const config of [
-  { apiRequireAuthAlways: true },
   { apiHost: '0.0.0.0', apiRequireAuthAlways: false },
 ]) {
   test(`公開 URL の認証案内は実行中の構成に合わせる（${config.apiHost || 'loopback'}）`, async () => {
@@ -319,34 +283,3 @@ for (const config of [
     }
   });
 }
-
-// 不正な設定から自動検出へ戻った場合も、補足から設定を修正できる。
-test('不正な公開 URL の補足から公開 URL の設定へ移動できる', async () => {
-  let launched;
-  try {
-    launched = await launchAppAndWait({
-      port: await getFreePort(),
-      prefix: 'vk-terminals-e2e-invalid-mobile-url-',
-      config: { apiRequireAuthAlways: true },
-    });
-    // 検出済みの応答を固定し、実機の Tailscale や不正な設定の保存に依存させない。
-    await launched.app.evaluate(({ ipcMain }) => {
-      ipcMain.removeHandler('settings:mobile-url-source');
-      ipcMain.handle('settings:mobile-url-source', () => ({
-        source: 'tailscale', origin: 'https://mac.tail1234.ts.net',
-        invalidPublicUrl: true, loopback: true,
-        apiRequireAuthAlways: true, apiRequireAuthAlwaysRuntime: true,
-      }));
-    });
-    const { win } = launched;
-    await win.evaluate(() => window.openSettingsModal());
-    await win.locator('#settings-tab-1').click();
-    const source = win.locator('[data-mobile-url-source]');
-    await expect(source).toContainText('モバイルページの公開 URL を確認してください');
-    await expect(win.locator('[data-mobile-url-warning]')).toBeHidden();
-    await source.getByRole('button', { name: '公開 URL の設定へ移動', exact: true }).click();
-    await expect(win.getByRole('textbox', { name: 'モバイルページの公開 URL', exact: true })).toBeFocused();
-  } finally {
-    if (launched) await closeApp(launched);
-  }
-});

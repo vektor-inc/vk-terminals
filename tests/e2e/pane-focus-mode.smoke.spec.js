@@ -13,11 +13,44 @@ async function clippedPaneActionButtons(pane) {
   });
 }
 
-test('ペインを広く表示して、今回格納したペインだけを戻す', async () => {
-  const port = await getFreePort();
-  const launched = await launchAppAndWait({ port, prefix: 'vk-terminals-e2e-pane-focus-', config: { confirmClose: 'never' } });
-  const { win } = launched;
-  try {
+// 設定が同じ2件は直列で起動を共有し、途中失敗でもペインと画面寸法を戻す。
+test.describe.serial('ペイン単独表示（起動共有）', () => {
+  let launched;
+  let initialId;
+  let originalSize;
+  let originalMinimumSize;
+  test.beforeAll(async () => {
+    const port = await getFreePort();
+    launched = await launchAppAndWait({ port, prefix: 'vk-terminals-e2e-pane-focus-', config: { confirmClose: 'never' } });
+    initialId = await launched.win.evaluate(() => tree.order[0]);
+    originalMinimumSize = await launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getMinimumSize());
+    originalSize = await launched.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+  });
+  test.afterEach(async () => {
+    // 単独表示を解除してから追加・手動格納ペインを閉じ、初期ペインだけに戻す。
+    await launched.win.evaluate(async (initial) => {
+      if (paneFocusMode) togglePaneFocusMode(paneFocusMode.selectedId);
+      for (const id of Object.keys(terminals)) {
+        if (id !== initial && !terminals[id].resident) await closePane(id, { force: true });
+      }
+      focusPane(initial);
+    }, initialId);
+    await launched.app.evaluate(({ BrowserWindow }, { size, minimum }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      window.setMinimumSize(...minimum);
+      window.setContentSize(...size);
+    }, { size: originalSize, minimum: originalMinimumSize });
+    if (!await launched.win.locator('#root').evaluate(root => root.classList.contains('sidebar-open'))) {
+      await launched.win.locator('#menu-btn').click();
+    }
+    await expect(launched.win.locator('.pane')).toHaveCount(1);
+    await expect(launched.win.locator('.stash-item')).toHaveCount(0);
+    await expect(launched.win.locator('#root')).toHaveClass(/\bsidebar-open\b/);
+  });
+  test.afterAll(async () => { if (launched) await closeApp(launched); });
+
+  test('ペインを広く表示して、今回格納したペインだけを戻す', async () => {
+    const { win } = launched;
     // 初期ペイン以外に3枚追加し、1枚をあらかじめ手動で格納する。
     const ids = await win.evaluate(async () => {
       const initial = tree.order[0];
@@ -46,16 +79,10 @@ test('ペインを広く表示して、今回格納したペインだけを戻�
     await expect(win.locator(`.pane[data-id="${ids.c}"]`)).toHaveCount(0);
     await expect(win.locator(`.stash-item[data-id="${ids.c}"]`)).toHaveCount(1);
     await expect(win.locator(`.pane[data-id="${ids.a}"] .btn-focus-mode`)).toHaveAttribute('aria-pressed', 'false');
-  } finally {
-    await closeApp(launched);
-  }
-});
+  });
 
-test('390px の単独表示ではサイドバーを閉じ、操作群と格納ペインを使える', async () => {
-  const port = await getFreePort();
-  const launched = await launchAppAndWait({ port, prefix: 'vk-terminals-e2e-pane-focus-narrow-', config: { confirmClose: 'never' } });
-  const { app, win } = launched;
-  try {
+  test('390px の単独表示ではサイドバーを閉じ、操作群と格納ペインを使える', async () => {
+    const { app, win } = launched;
     // テスト用ウィンドウだけ最小幅を下げ、報告された 390px を再現する。
     await app.evaluate(({ BrowserWindow }) => {
       const window = BrowserWindow.getAllWindows()[0];
@@ -87,7 +114,6 @@ test('390px の単独表示ではサイドバーを閉じ、操作群と格納�
     await win.locator('#menu-btn').click();
     await win.locator(`.stash-item[data-id="${otherId}"] .btn-stash-restore`).click();
     await expect(win.locator(`.pane[data-id="${otherId}"]`)).toHaveCount(1);
-  } finally {
-    await closeApp(launched);
-  }
+  });
+
 });

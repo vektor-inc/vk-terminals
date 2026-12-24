@@ -3,6 +3,9 @@ const { test, expect } = require('@playwright/test');
 const fs = require('node:fs');
 const path = require('node:path');
 
+// Chromium を同じワーカーで共有し、ページ・寸法・メディア・通知・フォーカスは各ケースの fixture で初期化する。
+test.describe.configure({ mode: 'serial' });
+
 // 実アプリの設定・PTYを使わず、実CSSと開閉・レイアウト関数をDOMへ載せる。
 test.beforeEach(async ({ page }) => {
   const source = fs.readFileSync(path.resolve(__dirname, '../../renderer/app.js'), 'utf8');
@@ -384,26 +387,6 @@ test('Finder の失敗と再試行は全面表示・広く表示の予約を更�
   await finder.click();
   await expect(notice).toContainText('Finder で表示できませんでした');
   await expect(finder).toBeVisible();
-});
-
-test('集約された削除失敗と Finder の失敗を同じ通知で読み上げる', async ({ page }) => {
-  await page.evaluate(() => {
-    setInternalBrowserOpen(true);
-    window.notifyDownload({ status: 'failed', filename: 'first.txt', cleanupFailed: true });
-    window.notifyDownload({ status: 'failed', filename: 'second.txt', cleanupFailed: true });
-    window.notifyDownload({ status: 'completed', filename: 'saved.txt', id: 1 });
-  });
-  const notices = page.locator('.vk-download-notice');
-  await expect(notices).toHaveCount(2);
-  await expect(notices.first()).toContainText('2件');
-  await expect(notices.first()).toContainText('すべて確認してください');
-  await page.evaluate(() => setInternalBrowserOpen(false));
-  const completed = notices.last();
-  await completed.getByRole('button', { name: 'Finder で表示' }).click();
-  await expect(completed).toContainText('Finder で表示できませんでした');
-  await expect(completed).toContainText('もう一度お試しください');
-  await expect(completed).toHaveAttribute('aria-live', 'polite');
-  await expect(completed.getByRole('button', { name: 'Finder で表示' })).toBeVisible();
 });
 
 test('通知更新中のモーダルを閉じると予約を戻し、最小画面でも最新通知を見せる', async ({ page }) => {

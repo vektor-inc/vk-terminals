@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { rememberAppState, resetAppState } = require('./helpers/shared-app-state');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
 
 const holderLauncherPath = path.resolve(__dirname, '..', 'fixtures', 'embeddedHolderLauncher.js');
@@ -36,11 +37,16 @@ const wideButton = (win) => win.locator('.internal-browser-toolbar [data-action=
 const browserWidth = (win) => win.locator('#internal-browser-sidebar').evaluate(element => Math.round(element.getBoundingClientRect().width));
 const gridOrder = (win) => win.evaluate(() => tree.order.slice());
 
-// @title 広く表示でペインを全部格納し、もう一度押すと元の並びと比率に戻る
-test('広く表示でペインを全部格納し、もう一度押すと元の並びと比率に戻る', async () => {
-  const launched = await start('vk-terminals-e2e-browser-wide-');
-  const { win } = launched;
-  try {
+test.describe.serial('標準のブラウザ起動を共有', () => {
+  let shared;
+  // 可視・格納ペインの PTY を終了し、両サイドバー・比率・選択・通知を復元する。
+  test.beforeAll(async () => { shared = await start('vk-browser-wide-shared-'); await rememberAppState(shared); });
+  test.afterEach(async () => { if (shared) await resetAppState(shared); });
+  test.afterAll(async () => { if (shared) await closeApp(shared); });
+  // @title 広く表示でペインを全部格納し、もう一度押すと元の並びと比率に戻る
+  test('広く表示でペインを全部格納し、もう一度押すと元の並びと比率に戻る', async () => {
+    const launched = shared;
+    const { win } = launched;
     // @step ペインを 3 枚開き、1 枚をオーケストレーターと同じ閉鎖保護にし、列の幅を手動で変えておく
     const ids = await win.evaluate(async () => {
       const a = (await addPane(null, { noClaude: true })).paneId;
@@ -93,16 +99,12 @@ test('広く表示でペインを全部格納し、もう一度押すと元の�
     await expect(win.locator('.internal-browser-resizer')).toBeAttached();
     expect(await win.evaluate(() => localStorage.getItem('vk-terminals.internalBrowserWidth'))).toBe(savedWidth);
     await expect(wideButton(win)).toHaveAttribute('aria-label', 'ブラウザを広く表示');
-  } finally {
-    await closeApp(launched);
-  }
-});
+  });
 
-// @title 広く表示中に増えたペイン・閉じたペインの扱い
-test('広く表示中に API で増えたペインは格納のまま残し、閉じたペインは戻さない', async () => {
-  const launched = await start('vk-terminals-e2e-browser-wide-api-');
-  const { win, port } = launched;
-  try {
+  // @title 広く表示中に増えたペイン・閉じたペインの扱い
+  test('広く表示中に API で増えたペインは格納のまま残し、閉じたペインは戻さない', async () => {
+    const launched = shared;
+    const { win, port } = launched;
     // @step ペインを 2 枚開き、アプリ内ブラウザを広く表示にする
     const ids = await win.evaluate(async () => {
       const a = (await addPane(null, { noClaude: true })).paneId;
@@ -136,16 +138,12 @@ test('広く表示中に API で増えたペインは格納のまま残し、閉
     await expect(win.locator(`.stash-item[data-id="${apiIds.stashed}"]`)).toHaveCount(1);
     // @check ペインの数が変わったため、比率は均等のまま戻る
     expect(await win.evaluate(() => [tree.colFr, tree.rowFr])).toEqual([null, null]);
-  } finally {
-    await closeApp(launched);
-  }
-});
+  });
 
-// @title ペインをグリッドへ出す操作・ブラウザを閉じる操作で広く表示を解除する
-test('格納ペインを戻す操作やブラウザを閉じる操作で広く表示を解除する', async () => {
-  const launched = await start('vk-terminals-e2e-browser-wide-exit-');
-  const { win } = launched;
-  try {
+  // @title ペインをグリッドへ出す操作・ブラウザを閉じる操作で広く表示を解除する
+  test('格納ペインを戻す操作やブラウザを閉じる操作で広く表示を解除する', async () => {
+    const launched = shared;
+    const { win } = launched;
     // @step ペインを 3 枚開き、アプリ内ブラウザを広く表示にする
     const ids = await win.evaluate(async () => {
       const a = (await addPane(null, { noClaude: true })).paneId;
@@ -185,16 +183,12 @@ test('格納ペインを戻す操作やブラウザを閉じる操作で広く�
     await expect(win.locator('#root')).not.toHaveClass(/\binternal-browser-open\b/);
     expect(await win.evaluate(() => paneFocusMode)).toBeNull();
     await expect.poll(() => gridOrder(win)).toEqual([ids.a, ids.b, ids.c]);
-  } finally {
-    await closeApp(launched);
-  }
-});
+  });
 
-// @title 左サイドバーを閉じているときはブラウザを全幅にし、通知は右下に出してページを詰める
-test('左サイドバーを閉じた広く表示ではブラウザを全幅にし、通知の表示中だけページの下端を詰める', async () => {
-  const launched = await start('vk-terminals-e2e-browser-wide-closed-sidebar-');
-  const { win } = launched;
-  try {
+  // @title 左サイドバーを閉じているときはブラウザを全幅にし、通知は右下に出してページを詰める
+  test('左サイドバーを閉じた広く表示ではブラウザを全幅にし、通知の表示中だけページの下端を詰める', async () => {
+    const launched = shared;
+    const { win } = launched;
     // @step 左サイドバーを閉じたままペインを開き、アプリ内ブラウザを広く表示にする
     await win.evaluate(async () => { await addPane(null, { noClaude: true }); });
     await openBrowser(win, { sidebar: false });
@@ -232,16 +226,12 @@ test('左サイドバーを閉じた広く表示ではブラウザを全幅に�
     await expect(toast).toBeHidden();
     // @check ページ領域の下端が元に戻る
     await expect.poll(pageBottom).toBe(fullBottom);
-  } finally {
-    await closeApp(launched);
-  }
-});
+  });
 
-// @title 操作列のグループの間が、グループの中の間隔より広い
-test('操作列は表示内容の操作と表示の操作の間を、グループ内のどの間隔より広く空ける', async () => {
-  const launched = await start('vk-terminals-e2e-browser-wide-toolbar-gap-');
-  const { win } = launched;
-  try {
+  // @title 操作列のグループの間が、グループの中の間隔より広い
+  test('操作列は表示内容の操作と表示の操作の間を、グループ内のどの間隔より広く空ける', async () => {
+    const launched = shared;
+    const { win } = launched;
     // @step アプリ内ブラウザを開き、狭い幅（360px）と広く表示の両方で操作列の間隔を測る
     await openBrowser(win, { sidebar: true });
     // 見えている端を返す。ボタンはホバー・押した状態で背景（ボタンの箱）が見え、
@@ -290,16 +280,12 @@ test('操作列は表示内容の操作と表示の操作の間を、グルー�
     await expect(win.locator('#root')).toHaveClass(/\binternal-browser-wide\b/);
     const wide = await check();
     expect(wide.between).toBeGreaterThan(wide.within);
-  } finally {
-    await closeApp(launched);
-  }
-});
+  });
 
-// @title ペインを 1 枚だけ広く表示した状態から、ブラウザの広く表示へ切り替える
-test('先頭以外のペインを単独表示した状態からブラウザを広く表示しても、元の並びに戻る', async () => {
-  const launched = await start('vk-terminals-e2e-browser-wide-focus-');
-  const { win } = launched;
-  try {
+  // @title ペインを 1 枚だけ広く表示した状態から、ブラウザの広く表示へ切り替える
+  test('先頭以外のペインを単独表示した状態からブラウザを広く表示しても、元の並びに戻る', async () => {
+    const launched = shared;
+    const { win } = launched;
     // @step ペインを 3 枚開き、3 枚目だけを「このペインを広く表示」にする
     const ids = await win.evaluate(async () => {
       const a = (await addPane(null, { noClaude: true })).paneId;
@@ -319,16 +305,12 @@ test('先頭以外のペインを単独表示した状態からブラウザを�
     await expect(win.locator('.pane')).toHaveCount(3);
     expect(await gridOrder(win)).toEqual([ids.a, ids.b, ids.c]);
     expect(await win.evaluate(() => paneFocusMode)).toBeNull();
-  } finally {
-    await closeApp(launched);
-  }
-});
+  });
 
-// @title 広く表示中に使い方ガイドを開く
-test('広く表示中に使い方ガイドを開くと、解除して元のペインの後ろにガイドを出す', async () => {
-  const launched = await start('vk-terminals-e2e-browser-wide-guide-');
-  const { win } = launched;
-  try {
+  // @title 広く表示中に使い方ガイドを開く
+  test('広く表示中に使い方ガイドを開くと、解除して元のペインの後ろにガイドを出す', async () => {
+    const launched = shared;
+    const { win } = launched;
     // @step ペインを 2 枚開き、アプリ内ブラウザを広く表示にする
     const ids = await win.evaluate(async () => {
       const a = (await addPane(null, { noClaude: true })).paneId;
@@ -352,9 +334,8 @@ test('広く表示中に使い方ガイドを開くと、解除して元のペ�
     expect(await gridOrder(win)).toEqual([ids.a, ids.b, guideId]);
     await expect(win.locator(`.pane[data-id="${guideId}"]`)).toHaveClass(/\bfocused\b/);
     expect(await win.evaluate(() => tree.stashOrder)).toEqual([]);
-  } finally {
-    await closeApp(launched);
-  }
+  });
+
 });
 
 // @title 広く表示を解除するとセットアップ状況の一覧が再表示される

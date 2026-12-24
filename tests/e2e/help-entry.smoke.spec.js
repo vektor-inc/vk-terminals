@@ -1,3 +1,4 @@
+const { resetSharedBrowser } = require('./helpers/reset-shared-browser');
 const { test, expect } = require('@playwright/test');
 const fs = require('fs');
 const os = require('os');
@@ -41,9 +42,25 @@ test('単体起動: 設定カードの上下端とキーボードで設定を開
   }
 });
 
+// 同じ組み込み条件を共有し、文書・状態を各ケースで用意し直す。
+test.describe.serial('組み込みヘルプの共有起動', () => {
+  let sharedHelp;
+  let sharedHelpRoot;
+  test.beforeAll(async () => {
+    sharedHelpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-help-shared-'));
+    fs.mkdirSync(path.join(sharedHelpRoot, 'guide'));
+    fs.writeFileSync(path.join(sharedHelpRoot, 'help.html'), '<h1>Help</h1>');
+    fs.writeFileSync(path.join(sharedHelpRoot, 'status.json'), '{}');
+    sharedHelp = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-help-shared-', entry: path.resolve(__dirname, '../fixtures/embeddedHelpLauncher.js'), env: { VK_TEST_HELP_ROOT: sharedHelpRoot } });
+    await sharedHelp.app.evaluate(({ shell }) => { global.originalHelpOpenExternal = shell.openExternal; });
+  });
+  test.afterAll(async () => {
+    try { if (sharedHelp) await closeApp(sharedHelp); }
+    finally { if (sharedHelpRoot) fs.rmSync(sharedHelpRoot, { recursive: true, force: true }); }
+  });
 test('前ページの画像読み込み中でも案内を開いて設定を閉じる', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-help-pending-e2e-'));
-  fs.mkdirSync(path.join(root, 'guide'));
+  const root = sharedHelpRoot;
+  fs.mkdirSync(path.join(root, 'guide'), { recursive: true });
   fs.writeFileSync(path.join(root, 'help.html'), '<html><body>Help guide</body></html>');
   fs.writeFileSync(path.join(root, 'status.json'), '{}');
   let pendingImage;
@@ -65,7 +82,9 @@ test('前ページの画像読み込み中でも案内を開いて設定を閉�
   await new Promise((resolve) => previousPage.listen(0, '127.0.0.1', resolve));
   let launched;
   try {
-    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-help-pending-', entry: path.resolve(__dirname, '../fixtures/embeddedHelpLauncher.js'), env: { VK_TEST_HELP_ROOT: root } });
+    launched = sharedHelp;
+    await launched.win.reload();
+    await launched.win.waitForSelector('#sidebar');
     const { win } = launched;
     // 前ページの本文表示後も画像応答を保留し、読み込み中に案内へ切り替える。
     await win.locator('#internal-browser-toggle').click();
@@ -81,20 +100,32 @@ test('前ページの画像読み込み中でも案内を開いて設定を閉�
   } finally {
     if (imageResponse && !imageResponse.destroyed) imageResponse.end();
     if (pageResponse && !pageResponse.destroyed) pageResponse.end('</body></html>');
-    if (launched) await closeApp(launched);
-    await new Promise((resolve) => previousPage.close(resolve));
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.writeFileSync(path.join(sharedHelpRoot, 'status.json'), '{}');
+    try {
+      if (launched) {
+        await launched.app.evaluate(({ shell }) => { shell.openExternal = global.originalHelpOpenExternal; });
+        // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+      }
+    } finally {
+      await new Promise((resolve) => previousPage.close(resolve));
+    }
+
   }
 });
 
 test('ヘルプは保存予約と条件付き入力を確認し、起動応答待ちの追加編集も残す', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-help-save-queue-'));
-  fs.mkdirSync(path.join(root, 'guide'));
+  const root = sharedHelpRoot;
+  fs.mkdirSync(path.join(root, 'guide'), { recursive: true });
   fs.writeFileSync(path.join(root, 'help.html'), '<h1>Help</h1>');
   fs.writeFileSync(path.join(root, 'status.json'), '{}');
   let launched;
   try {
-    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-help-save-queue-', entry: path.resolve(__dirname, '../fixtures/embeddedHelpLauncher.js'), env: { VK_TEST_HELP_ROOT: root } });
+    launched = sharedHelp;
+    await launched.win.reload();
+    await launched.win.waitForSelector('#sidebar');
     const { win } = launched;
     const config = require('../../settings-schema.json');
     const engineFields = config.groups.flatMap(group => group.fields || [])
@@ -307,14 +338,21 @@ test('ヘルプは保存予約と条件付き入力を確認し、起動応答�
     await expect(footer).toContainText('保存しました');
     expect(await win.evaluate(() => window.savedValues.internalBrowserHomeUrl)).toBe('https://example.com/badpath');
   } finally {
-    if (launched) await closeApp(launched);
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.writeFileSync(path.join(sharedHelpRoot, 'status.json'), '{}');
+    if (launched) {
+      await launched.app.evaluate(({ shell }) => { shell.openExternal = global.originalHelpOpenExternal; });
+      // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+      await launched.win.reload();
+      await launched.win.waitForSelector('#sidebar');
+      await resetSharedBrowser(launched);
+    }
+
   }
 });
 
 test('使い方・ヘルプ: 確認失敗の再確認、未保存キャンセル、連打と格納復帰', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-help-e2e-'));
-  fs.mkdirSync(path.join(root, 'guide'));
+  const root = sharedHelpRoot;
+  fs.mkdirSync(path.join(root, 'guide'), { recursive: true });
   const linkedPage = http.createServer((request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/html' });
     response.end(`<html><body>${request.url}<a href="/next">Next</a></body></html>`);
@@ -327,7 +365,9 @@ test('使い方・ヘルプ: 確認失敗の再確認、未保存キャンセル
   fs.writeFileSync(statusFile, '{}');
   let launched;
   try {
-    launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'vk-help-', entry: path.resolve(__dirname, '../fixtures/embeddedHelpLauncher.js'), env: { VK_TEST_HELP_ROOT: root } });
+    launched = sharedHelp;
+    await launched.win.reload();
+    await launched.win.waitForSelector('#sidebar');
     const { win, app } = launched;
     await app.evaluate(({ shell }) => { global.helpDocumentUrls = []; shell.openExternal = async (url) => { global.helpDocumentUrls.push(url); }; });
     // 組み込みの入口だけに表示され、タブの無い設定画面にも着地できる。
@@ -620,13 +660,24 @@ test('使い方・ヘルプ: 確認失敗の再確認、未保存キャンセル
     await expect(win.locator('.pane')).toHaveCount(count);
     expect(await win.evaluate(() => tree.stashOrder.length)).toBe(0);
   } finally {
-    if (launched) await closeApp(launched);
-    fs.rmSync(root, { recursive: true, force: true });
-    await new Promise((resolve) => linkedPage.close(resolve));
+    fs.writeFileSync(path.join(sharedHelpRoot, 'status.json'), '{}');
+    try {
+      if (launched) {
+        await launched.app.evaluate(({ shell }) => { shell.openExternal = global.originalHelpOpenExternal; });
+        // 再読込でケース内の IPC 差し替えを解消してから、タブとペインを破棄する。
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+      }
+    } finally {
+      await new Promise((resolve) => linkedPage.close(resolve));
+    }
   }
 });
 
 // 実際の IPC → PTY → CLI を通し、シェルへ渡った値を外側から確かめる。
+});
+
 test('ガイドの実起動: 状態変化、専用経路、Codex の引数と cwd', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-help-launch-'));
   const guide = path.join(root, 'guide');

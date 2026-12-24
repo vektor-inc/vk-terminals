@@ -176,3 +176,65 @@ test('isFieldDisabled: 深さ上限を超えた anyOf は fail-open で enabled'
 
   assert.equal(isFieldDisabled({ disabledWhen: condition }, { engine: 'codex' }), false);
 });
+
+{
+  const nodeTest = require('node:test');
+  const settingsRenderer = require('./helpers/settings-renderer');
+
+  // 元の題名・検証・定義を使い、実寸を必要としない DOM 条件を確かめる。
+  const test = Object.assign((...args) => nodeTest.test(...args), {
+    describe: nodeTest.describe, beforeEach: nodeTest.beforeEach, afterEach: nodeTest.afterEach,
+  });
+  let win;
+  let expect;
+
+  test.describe('設定描画の単体検証', () => {
+    test.beforeEach(t => {
+      const ui = settingsRenderer(t);
+      win = ui.win;
+      expect = ui.expect;
+    });
+
+    test.describe('設定ダイアログの visibleWhen 表示切替（issue #213）', () => {
+      // renderer の window.VKIpc.invoke（renderer 側の中継レイヤ／issue #268）を差し替え、
+      // visibleWhen 付き descriptor を返させる。制御フィールド confirmClose（select）を
+      // never にすると、依存フィールド initialCommand（text, visibleWhen hide:true）が
+      // 隠れる、という PR の代表例を再現する。あわせて pattern 付きの依存フィールド
+      // depPattern も置き、非表示時に検証がスキップされる（保存を妨げない）ことも確認する。
+      const { installVisibilityDescriptor: installMockDescriptor } = require('./helpers/settings-field-fixtures');
+
+      // フィールド id は描画順採番（confirmClose=0, initialCommand=1, depPattern=2,
+      // engine=3, model=4, preset=5）。
+      const CONFIRM_ID = '#set-field-0';
+      const INITIAL_ID = '#set-field-1';
+
+      // 指定入力の属する .settings-row 要素を取得する。
+      function rowOf(win, inputSelector) {
+        return win.locator(inputSelector).locator('xpath=ancestor::*[contains(@class,"settings-row")][1]');
+      }
+
+      // 各テストの前にモックを入れ直し、設定モーダルを開き直す（DOM を毎回まっさらに）。
+      test.beforeEach(async () => {
+        await installMockDescriptor(win);
+        await win.evaluate(() => window.openSettingsModal());
+        await win.waitForSelector('.settings-modal', { state: 'visible' });
+        await win.waitForSelector(CONFIRM_ID, { state: 'visible' });
+      });
+
+      // 各テストの後にキャンセルボタンで確実に閉じる（次テストで再オープンできるように）。
+      // ※ Escape は <select> にフォーカスがあると select 側に飲み込まれて閉じないことが
+      //    あるため、ボタンクリックで閉じる。
+      test.afterEach(async () => {
+        await win.locator('.settings-cancel').click().catch(() => {});
+        await win.waitForSelector('.settings-modal', { state: 'detached' }).catch(() => {});
+      });
+
+      test('1: 初期状態（busy）では依存行が表示されている', async () => {
+        // 初期値 busy では visibleWhen(hide:true) の条件に一致しないので表示。
+        await expect(win.locator(INITIAL_ID)).toBeVisible();
+        await expect(rowOf(win, INITIAL_ID)).toBeVisible();
+      });
+
+    });
+  });
+}

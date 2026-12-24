@@ -1,15 +1,29 @@
 'use strict';
-const { test, expect } = require('@playwright/test');
+const { test: base, expect } = require('@playwright/test');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
 const { PARTITION } = require('../../utils/internalBrowserPolicy');
 
-test('ページ内検索の開閉・件数・移動・タブ保持', async () => {
-  const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'browser-find', config: { confirmClose: 'never', openInitialPane: false } });
+const { resetSharedBrowser } = require('./helpers/reset-shared-browser');
+// 同じ起動と HTTPS ハンドラーを共有し、検索・タブ・幅・通知は毎回破棄する。
+const test = base.extend({
+  sharedApp: [async ({}, use) => {
+    const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'browser-find-shared', config: { confirmClose: 'never', openInitialPane: false } });
+    try {
+      await launched.app.evaluate(({ session }, partition) => {
+        session.fromPartition(partition).protocol.handle('https', request => new Response(
+          new URL(request.url).pathname === '/focus' ? `<!doctype html><p>${'apple '.repeat(180)}</p>` : '<!doctype html><title>Find</title><p>apple apple apple</p>',
+          { headers: { 'Content-Type': 'text/html' } },
+        ));
+      }, PARTITION);
+      await use(launched);
+    } finally { await closeApp(launched); }
+  }, { scope: 'worker' }],
+});
+test.describe.configure({ mode: 'serial' });
+
+test('ページ内検索の開閉・件数・移動・タブ保持', async ({ sharedApp: launched }) => {
   const { app, win } = launched;
   try {
-    await app.evaluate(({ session }, partition) => {
-      session.fromPartition(partition).protocol.handle('https', () => new Response('<!doctype html><title>Find</title><p>apple apple apple</p>', { headers: { 'Content-Type': 'text/html' } }));
-    }, PARTITION);
     await win.evaluate(async () => { setInternalBrowserOpen(true); await VKIpc.invoke('internal-browser:open-tab', 'https://find.test/a'); });
     await expect.poll(() => win.evaluate(() => internalBrowserHasPage)).toBe(true);
     const address = win.locator('.internal-browser-url');
@@ -86,18 +100,14 @@ test('ページ内検索の開閉・件数・移動・タブ保持', async () =>
     await win.locator('.xterm-helper-textarea').first().focus();
     await win.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f');
     await expect(input).toBeHidden();
-  } finally { await closeApp(launched); }
+  } finally { await resetSharedBrowser(launched); }
 });
 
 
-test('検索欄のフォーカス枠は420px・280pxで件数表示に重ならない', async () => {
-  const launched = await launchAppAndWait({ port: await getFreePort(), prefix: 'browser-find-focus', config: { confirmClose: 'never', openInitialPane: false } });
-  const { app, win } = launched;
+test('検索欄のフォーカス枠は420px・280pxで件数表示に重ならない', async ({ sharedApp: launched }) => {
+  const { win } = launched;
   try {
     // 実際の検索結果で、件数あり・該当なしの両方を確認する。
-    await app.evaluate(({ session }, partition) => {
-      session.fromPartition(partition).protocol.handle('https', () => new Response(`<!doctype html><p>${'apple '.repeat(180)}</p>`, { headers: { 'Content-Type': 'text/html' } }));
-    }, PARTITION);
     await win.evaluate(async () => { setInternalBrowserOpen(true); await VKIpc.invoke('internal-browser:open-tab', 'https://find.test/focus'); });
     await expect.poll(() => win.evaluate(() => internalBrowserHasPage)).toBe(true);
     const address = win.locator('.internal-browser-url');
@@ -134,5 +144,5 @@ test('検索欄のフォーカス枠は420px・280pxで件数表示に重なら�
         expect(reference.outline).toContain('2px');
       }
     }
-  } finally { await closeApp(launched); }
+  } finally { await resetSharedBrowser(launched); }
 });

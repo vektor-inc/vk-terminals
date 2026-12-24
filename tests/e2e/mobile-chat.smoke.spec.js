@@ -1,9 +1,17 @@
-const { test, expect, chromium } = require('@playwright/test');
+const { test: base, expect, chromium } = require('@playwright/test');
 const { closeApp, getFreePort, launchApp } = require('./helpers/electron-app');
 
-test('full chat keeps choices visible when older history is unavailable', async () => {
-  const port = await getFreePort();
-  const { app, tmpRoot } = await launchApp({ port, prefix: 'vk-terminals-e2e-chat-short-' });
+// 配信プロセスだけを共有し、通信差し替え・寸法・保存値はケースごとのコンテキストで隔離する。
+const test = base.extend({
+  mobileServer: [async ({}, use) => {
+    const port = await getFreePort();
+    const launched = await launchApp({ port, prefix: 'vk-terminals-e2e-chat-shared-' });
+    try { await use(port); } finally { await closeApp(launched); }
+  }, { scope: 'worker' }],
+});
+test.describe.configure({ mode: 'serial' });
+
+test('full chat keeps choices visible when older history is unavailable', async ({ mobileServer: port }) => {
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage();
@@ -38,14 +46,11 @@ test('full chat keeps choices visible when older history is unavailable', async 
     }
   } finally {
     await browser.close();
-    await closeApp({ app, tmpRoot });
   }
 });
 
 // フック所有の会話取得 API を差し替え、カードの表示操作をブラウザで確かめる。
-test('mobile chat switches, remembers mode, opens history and shows choices', async () => {
-  const port = await getFreePort();
-  const { app, tmpRoot } = await launchApp({ port, prefix: 'vk-terminals-e2e-chat-' });
+test('mobile chat switches, remembers mode, opens history and shows choices', async ({ mobileServer: port }) => {
   const browser = await chromium.launch();
   try {
     const context = await browser.newContext();
@@ -218,13 +223,11 @@ test('mobile chat switches, remembers mode, opens history and shows choices', as
     await page.unroute('**/api/mobile-chat?*');
     await page.reload();
     await expect(page.locator('#list .card').first().locator('.chat-unavailable')).toContainText('チャット表示にできません');
-  } finally { await browser.close(); await closeApp({ app, tmpRoot }); }
+  } finally { await browser.close(); }
 });
 
 // カード内の実際の描画経路で、長い出力と読書位置の維持を確かめる。
-test('mobile card outputs are bounded and follow only at the bottom', async () => {
-  const port = await getFreePort();
-  const { app, tmpRoot } = await launchApp({ port, prefix: 'vk-terminals-e2e-output-scroll-' });
+test('mobile card outputs are bounded and follow only at the bottom', async ({ mobileServer: port }) => {
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, baseURL: `http://127.0.0.1:${port}` });
@@ -343,6 +346,5 @@ test('mobile card outputs are bounded and follow only at the bottom', async () =
     await expect.poll(() => pre.evaluate(bottomGap)).toBeLessThanOrEqual(1);
   } finally {
     await browser.close();
-    await closeApp({ app, tmpRoot });
   }
 });

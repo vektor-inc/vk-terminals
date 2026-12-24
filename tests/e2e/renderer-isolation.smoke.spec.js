@@ -235,6 +235,10 @@ test.describe.serial('renderer の隔離（issue #268）', () => {
     expect(await win.evaluate(() => location.href)).toBe(before);
     // 外部リンクを開く導線は shell.openExternal 側に残っている（塞いだのは遷移だけ）。
     expect(await win.evaluate(() => typeof window.VKShell.openExternal)).toBe('function');
+
+    // 拒否された遷移を Playwright が待ち続けないよう、検証後に文書を再読込する。
+    await win.reload();
+    await expect(win.locator('#sidebar')).toBeAttached();
   });
 
   // ─── CSP（issue #324） ──────────────────────────────────────────────────────
@@ -404,7 +408,6 @@ test.describe.serial('renderer の隔離（issue #268）', () => {
     expect(result.spriteFileCount).toBeGreaterThan(0);
     expect(result.windowSpriteFileCount).toBe(result.spriteFileCount);
   });
-});
 
 // ─── 起動に失敗したときの見え方 ───────────────────────────────────────────────
 //
@@ -418,14 +421,10 @@ test.describe.serial('renderer の隔離（issue #268）', () => {
 // なっていた。ここでは 3 つの経路を個別に踏んで、それぞれ固定の文言へ振り分けられる
 // ことを確認する。
 //
-// 上の describe.serial とは app を共有しない。再読み込みを挟むため、
-// 共有インスタンスを壊さないよう専用に起動する。
+// 正常系の後に故障を注入し、各ケースの finally で正常リソースと購読を戻す。
 test('script の実体は見つかるが読み込みに失敗したときは、その原因専用の文言を画面に出す', async () => {
-  const port = await getFreePort();
-  const launched = await launchAppAndWait({
-    port,
-    prefix: 'vk-terminals-e2e-boot-failure-load-',
-  });
+  const launched = { app, win };
+  const resources = await win.evaluate(() => window.vkBridge.xterm.getResources());
   try {
     // 正常に起動できていることを先に確かめる（この後の失敗が仕込みによるものだと分かる）。
     await expect(launched.win.locator('#sidebar')).toBeAttached();
@@ -456,16 +455,20 @@ test('script の実体は見つかるが読み込みに失敗したときは、�
     // 空の #root のまま放置されていない。
     await expect(launched.win.locator('#sidebar')).toHaveCount(0);
   } finally {
-    await closeApp(launched);
+    await app.evaluate(({ ipcMain, session }, resources) => {
+      session.defaultSession.webRequest.onBeforeRequest(null);
+      ipcMain.removeHandler('app:get-xterm-resources');
+      ipcMain.handle('app:get-xterm-resources', () => resources);
+    }, resources);
+    await win.reload();
+    await expect(win.locator('#sidebar')).toBeAttached();
+    await expect(win.locator('.boot-error')).toHaveCount(0);
   }
 });
 
 test('script の実体を解決できないときは、専用の文言を画面に出す', async () => {
-  const port = await getFreePort();
-  const launched = await launchAppAndWait({
-    port,
-    prefix: 'vk-terminals-e2e-boot-failure-resolve-',
-  });
+  const launched = { app, win };
+  const resources = await win.evaluate(() => window.vkBridge.xterm.getResources());
   try {
     await expect(launched.win.locator('#sidebar')).toBeAttached();
     await expect(launched.win.locator('.boot-error')).toHaveCount(0);
@@ -491,16 +494,20 @@ test('script の実体を解決できないときは、専用の文言を画面�
     );
     await expect(launched.win.locator('#sidebar')).toHaveCount(0);
   } finally {
-    await closeApp(launched);
+    await app.evaluate(({ ipcMain, session }, resources) => {
+      session.defaultSession.webRequest.onBeforeRequest(null);
+      ipcMain.removeHandler('app:get-xterm-resources');
+      ipcMain.handle('app:get-xterm-resources', () => resources);
+    }, resources);
+    await win.reload();
+    await expect(win.locator('#sidebar')).toBeAttached();
+    await expect(win.locator('.boot-error')).toHaveCount(0);
   }
 });
 
 test('xterm.css を読み込めないときは、専用の文言を画面に出す', async () => {
-  const port = await getFreePort();
-  const launched = await launchAppAndWait({
-    port,
-    prefix: 'vk-terminals-e2e-boot-failure-css-',
-  });
+  const launched = { app, win };
+  const resources = await win.evaluate(() => window.vkBridge.xterm.getResources());
   try {
     await expect(launched.win.locator('#sidebar')).toBeAttached();
     await expect(launched.win.locator('.boot-error')).toHaveCount(0);
@@ -531,6 +538,15 @@ test('xterm.css を読み込めないときは、専用の文言を画面に出�
     );
     await expect(launched.win.locator('#sidebar')).toHaveCount(0);
   } finally {
-    await closeApp(launched);
+    await app.evaluate(({ ipcMain, session }, resources) => {
+      session.defaultSession.webRequest.onBeforeRequest(null);
+      ipcMain.removeHandler('app:get-xterm-resources');
+      ipcMain.handle('app:get-xterm-resources', () => resources);
+    }, resources);
+    await win.reload();
+    await expect(win.locator('#sidebar')).toBeAttached();
+    await expect(win.locator('.boot-error')).toHaveCount(0);
   }
+});
+
 });

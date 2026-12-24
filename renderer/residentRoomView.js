@@ -141,8 +141,13 @@
       messages.scrollTop = scrollPosition; scrollPosition = messages.scrollTop;
     }
     function bottom() { messages.scrollTop = messages.scrollHeight; jump.hidden = true; scrollPosition = messages.scrollTop; followBottom = true; }
+    // モーダルと全面ブラウザの背後は、寸法が残っていても見ている扱いにしない。
+    function isThreadVisible() {
+      return visible && !reopenPending && current && currentId === current.id && !loadFailed
+        && !section.closest?.('[inert]') && (!messages.getClientRects || messages.getClientRects().length > 0);
+    }
     function markRead() {
-      if (!visible || reopenPending || !current || currentId !== current.id || !atBottom() || section.closest?.('[inert]') || (messages.getClientRects && !messages.getClientRects().length)) return;
+      if (!isThreadVisible() || !atBottom()) return;
       jump.hidden = true;
       read[current.id] = current.messages.length; firstUnreadBeforePost.delete(current.id); persist(); syncSidebar(); renderList();
     }
@@ -197,11 +202,17 @@
       });
     }
     function reportVisibility() {
-      const shown = visible && current && !loadFailed && (!messages.getClientRects || messages.getClientRects().length > 0);
-      ipc.send?.('resident-room:visible', shown ? selected : null);
+      ipc.send?.('resident-room:visible', isThreadVisible() ? current.id : null);
     }
     const sizeObserver = document.defaultView?.ResizeObserver;
     if (sizeObserver) new sizeObserver(reportVisibility).observe(detail);
+    // inert の付け外しでは ResizeObserver が動かない。祖先だけを対象に報告と既読を更新する。
+    const mutationObserver = document.defaultView?.MutationObserver;
+    if (mutationObserver) new mutationObserver(records => {
+      if (!records.some(record => record.target === section || record.target.contains?.(section))) return;
+      reportVisibility();
+      markRead();
+    }).observe(document.body, { attributes: true, subtree: true, attributeFilter: ['inert'] });
     function showFailure(text) { setText(alert, text || ''); alert.hidden = !text; }
     function renderComposer() {
       // 遅れて届いた操作の応答で、読み取り失敗を新規入力へ変えない。

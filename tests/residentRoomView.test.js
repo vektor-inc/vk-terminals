@@ -32,6 +32,8 @@ function fixture(saved = null, overrides = {}) {
       async fire(k, event = {}) { for (const fn of this.listeners[k] || []) await fn(event); },
     }; nodes.push(node); return node;
   } };
+  doc.defaultView = overrides.defaultView;
+  doc.body = doc.createElement('body');
   const pending = [], handlers = {}, sent = []; let ticks = 0, cleared = 0, intervalCallback;
   const view = create({ document: doc, ipc: { send: (name, value) => sent.push({ name, value }), on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => name === 'resident-room:preview' ? Promise.resolve(overrides.preview ? overrides.preview(value) : { ok: true, recipients: [], count: 0 }) : new Promise(resolve => pending.push({ name, value, resolve })) },
     storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
@@ -1138,3 +1140,58 @@ test('#785 U4: 読み取り失敗中は通知し、復旧しても同じ発言�
   await notifyRoomReplies(deps); assert.equal(shown.length, 1);
   f.view.setVisible(false);
 });
+
+// #785 W1: 寸法が変わらない覆いも、属性変更だけで通知抑止を解除する。
+for (const coveredBy of ['設定・確認ダイアログ', 'アプリ内ブラウザの全面表示']) {
+  test(`#785 W1: ${coveredBy}の背後は通知を抑止せず、解除時に表示と既読を更新する`, async () => {
+    let mutate, resize; const observations = [], saved = [];
+    const f = fixture(JSON.stringify({ a: 0 }), {
+      defaultView: { ResizeObserver: class { constructor(callback) { resize = callback; } observe() {} }, MutationObserver: class {
+        constructor(callback) { mutate = callback; }
+        observe(target, options) { observations.push({ target, options }); }
+      } },
+      storage: { getItem: () => JSON.stringify({ a: 0 }), setItem: (_, value) => saved.push(JSON.parse(value)) },
+    });
+    const ancestor = f.doc.createElement('div');
+    f.doc.body.append(ancestor); ancestor.append(f.view.element);
+    // モーダルは #root、全面ブラウザはその直下の相談ルームを inert にする。
+    const coverTarget = coveredBy === '設定・確認ダイアログ' ? ancestor : f.view.element;
+    ancestor.contains = node => node === f.view.element;
+    f.view.element.closest = () => ancestor.inert || f.view.element.inert ? coverTarget : null;
+    const messages = byClass(f, 'resident-room-messages');
+    Object.assign(messages, { scrollHeight: 100, clientHeight: 100, scrollTop: 0 });
+    await openThread(f);
+    const reported = () => f.sent.filter(s => s.name === 'resident-room:visible').at(-1).value;
+    assert.equal(reported(), 'a');
+    coverTarget.inert = true;
+    assert.ok(mutate, 'inert の変更を監視する');
+    assert.ok(observations.some(o => o.target === f.doc.body && o.options.subtree && o.options.attributeFilter.includes('inert')));
+    mutate([{ target: coverTarget, attributeName: 'inert' }]);
+    assert.equal(reported(), null);
+    const before = saved.at(-1).a;
+    await refreshThread(f, roomListing(2), roomBody(2));
+    assert.equal(reported(), null);
+    assert.equal(saved.at(-1).a, before, '覆われている間の新着を既読にしない');
+    // 途中を読んでいるときは、覆いが外れても未読を残す。
+    Object.assign(messages, { scrollHeight: 1000, scrollTop: 100 });
+    coverTarget.inert = false;
+    mutate([{ target: coverTarget, attributeName: 'inert' }]);
+    assert.equal(reported(), 'a');
+    assert.equal(saved.at(-1).a, before);
+    coverTarget.inert = true; mutate([{ target: coverTarget, attributeName: 'inert' }]);
+    Object.assign(messages, { scrollHeight: 100, scrollTop: 0 });
+    coverTarget.inert = false; mutate([{ target: coverTarget, attributeName: 'inert' }]);
+    assert.equal(reported(), 'a');
+    assert.equal(saved.at(-1).a, 2, '末尾を見ていた場合は解除時に既読にする');
+    // 一覧への切り替えなど、本文自体が非表示のときも通知を抑止しない。
+    messages.getClientRects = () => []; resize(); assert.equal(reported(), null);
+    messages.getClientRects = () => [{}]; resize(); assert.equal(reported(), 'a');
+    // 別の層の変化と、しまった後の変化では表示中に戻さない。
+    const count = f.sent.length;
+    mutate([{ target: f.doc.createElement('div'), attributeName: 'inert' }]);
+    assert.equal(f.sent.length, count);
+    f.view.setVisible(false);
+    mutate([{ target: coverTarget, attributeName: 'inert' }]);
+    assert.equal(reported(), null);
+  });
+}

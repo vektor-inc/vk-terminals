@@ -383,7 +383,7 @@ test('MCP サーバーは許可したツールだけを返し、本体の応答�
   const init = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }, one.file);
   assert.equal(init.result.protocolVersion, '2025-06-18');
   const tools = await mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, one.file);
-  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['git_history', 'git_diff', 'git_blame', 'read_github', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['git_history', 'git_diff', 'git_blame', 'read_github', 'create_issue', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
   assert.ok(!JSON.stringify(tools).includes(one.credential));
   const list = await mcp.handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_panes', arguments: {} } }, one.file);
   assert.equal(list.result.isError, false);
@@ -575,7 +575,7 @@ test('A13 一時領域の親を渡せば、実アプリの置き場（データ�
 // ---- 起動引数 ---------------------------------------------------------------------------
 
 const ACCESS = { command: '/Applications/VK Terminals.app/Contents/MacOS/VK Terminals', script: '/Applications/VK Terminals.app/Contents/Resources/app.asar/utils/residentPaneMcp.js', accessFile: '/data/resident-agents/k-t.launch.access' };
-const TOOL_NAMES = ['git_history', 'git_diff', 'git_blame', 'read_github', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads'];
+const TOOL_NAMES = ['git_history', 'git_diff', 'git_blame', 'read_github', 'create_issue', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads'];
 
 test('Claude Code の起動引数は、入口のツール名だけを許可し、可変長の引数を = の形で渡す（後ろの位置引数を飲み込まない）', () => {
   const args = buildResidentArguments({ engine: 'claude', model: '', instructionsFile: '/i.md', sessionId: TOKEN, supportsSnapshot: true, paneAccess: ACCESS });
@@ -1839,7 +1839,7 @@ test('実際の MCP サーバー: 接続情報のファイルが無い状態で�
   const init = await server.call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   assert.equal(init.result.serverInfo.name, 'vk-terminals-panes');
   const list = await server.call('tools/list', {});
-  assert.deepEqual(list.result.tools.map(tool => tool.name), ['git_history', 'git_diff', 'git_blame', 'read_github', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['git_history', 'git_diff', 'git_blame', 'read_github', 'create_issue', 'open_work_pane', 'list_panes', 'read_pane', 'send_to_pane', 'watch_pane', 'unwatch_pane', 'post_to_room', 'read_room_thread', 'list_room_threads']);
   const before = await server.call('tools/call', { name: 'list_panes', arguments: {} });
   assert.equal(before.result.isError, true);
   assert.equal(before.result.content[0].text, mcp.UNAVAILABLE);

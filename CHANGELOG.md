@@ -1,5 +1,7 @@
 # Changelog
 
+- [ 機能追加 ] 常駐エージェントが相談ルームから担当者・既存ラベル付きの GitHub issue を作成し、同じスレッドの新しい発言へ URL を記録できる専用ツールを追加。作成中の投稿・停止と、日本語・絵文字の入力に対応（1スレッド10件まで）（[#797](https://github.com/vektor-inc/vk-terminals/issues/797)）
+
 - [ 機能追加 ] 常駐エージェントが登録フォルダ内に作業ペインを開いて依頼し、完了・入力待ち・起動失敗・閉鎖を受け取り、相談ルームから状態を確認できるツールを追加（[#782](https://github.com/vektor-inc/vk-terminals/issues/782)）
 
 - [ 機能追加 ] 常駐エージェントがコミット済みの変更履歴・差分・行の変更元と GitHub の issue・PR・CI 結果を読み取れる専用ツールを追加（[#783](https://github.com/vektor-inc/vk-terminals/issues/783)）
@@ -16,6 +18,8 @@
 - [ 不具合修正 ] Codex で会話名や貼り付けた文が長いと、自動引き継ぎや相談の配達が止まる問題を修正（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
 
 - [ 不具合修正 ] 手の空いた常駐エージェントへの相談ルーム・見守りの知らせが、報告文や Claude Code の管理用プロセスによって届かなくなる問題を修正（[#788](https://github.com/vektor-inc/vk-terminals/issues/788)）
+
+- [ 開発環境 ] Linux の protected-sync テストで能力 API の確認が失敗する問題を修正（[#775](https://github.com/vektor-inc/vk-terminals/issues/775)）
 
 ## 1.119.2
 

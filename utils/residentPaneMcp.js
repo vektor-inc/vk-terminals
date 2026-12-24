@@ -21,6 +21,7 @@ const PANE = { type: 'string', pattern: '^[1-9][0-9]{0,8}$', description: 'ペ�
 /** ツールの定義。名前は MCP サーバー名と合わせて許可一覧（--allowedTools・自動承認）へ入れる。 */
 const TOOLS = Object.freeze([
   ...require('./residentHistory').HISTORY_TOOLS,
+  require('./residentIssueCreation').ISSUE_TOOL,
   {
     name: 'open_work_pane', operation: 'open', mutating: true,
     description: '登録済みフォルダ内に作業ペインを開いて依頼する。常駐ごとに2つ、全体6つまで。目的は短い1行。requestId は依頼ごとに変え、再実行では同じ値を使う。閉じるまで停止の知らせが届くので待たずに終えてよい。信頼の確認は利用者が答える。',

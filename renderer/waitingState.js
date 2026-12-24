@@ -608,16 +608,19 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
 
   // 質問 UI にも中断案内があるため、構造的な待ちを先に通す。
   if (hasCodexQuestionUi(liveScreen)) return liveScreen;
-  let tail = liveScreen.trimEnd().split('\n').slice(-12).join('\n');
+  let live = liveScreen.trimEnd();
   // 画面内でも、新しい返答より前のスピナーは過去の作業表示。
   const assistant = engine === 'claude' ? /^[●⏺][ \t]+/gm
     : /^•[ \t]+(?![ \t])(?!(?:Messages\s+to\s+be\s+submitted\s+(?:after\s+next\s+tool\s+call|at\s+end\s+of\s+turn)|Queued\s+follow-up\s+inputs)(?=\s|$))/gm;
-  const lastResponse = [...tail.matchAll(assistant)].at(-1);
-  if (lastResponse) tail = tail.slice(lastResponse.index);
+  let lastResponse = null;
+  for (const match of live.matchAll(assistant)) lastResponse = match;
+  if (lastResponse) live = live.slice(lastResponse.index);
+  // 作業行は最新の返答以降全体、中断案内はその下端 12 行から読む。
+  const tail = live.split('\n').slice(-12).join('\n');
   const interrupt = /^[ \t]*(?:(?:⏵⏵|⏸|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*(?:interrupt|[a-z]*…)/im;
   const spinner = /^(?:[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)|[·*][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)[ \t]*(?:\((?:\d+[hms]\b|esc\b|running\b)|$))/m;
   const codexWorking = /^[ \t]*[◦•][ \t]+[^\n(]*\([^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
-  if (interrupt.test(tail) || spinner.test(tail) || codexWorking.test(tail)) {
+  if (interrupt.test(tail) || spinner.test(live) || codexWorking.test(live)) {
     return findStructuralWaitingMatch(buffers.quiescent ? liveScreen : selected) || '';
   }
 

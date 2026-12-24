@@ -123,6 +123,67 @@ for (const { name, screen, accept } of positions) {
 
 // #789: renderer の静止・再開を繰り返し、表示と通知の入口を通す。
 const claudeInput = '\n────────────────────\n❯ \n────────────────────\n⏵⏵ bypass permissions on';
+
+// #789: 作業表示の探索範囲を、下書き・タスク一覧・確認画面の受理表で照合する。
+for (const engine of ['claude', 'codex']) {
+  const ai = engine === 'claude' ? '⏺' : '•';
+  const prompt = engine === 'claude' ? '❯' : '›';
+  const mode = engine === 'claude' ? '⏵⏵ bypass permissions on' : '  ? for shortcuts';
+  const works = engine === 'claude' ? ['✻ Working…']
+    : ['◦ Working (2s • esc to interrupt)', '• Working (2s • esc to interrupt)'];
+  const question = `${ai} マージ判断をお願いします。`;
+  const draft = (count, footer = mode) => '\n────────────────────\n'
+    + Array.from({ length: count }, (_, i) => `${i === 0 ? prompt : ' '} 下書き ${i + 1}`).join('\n')
+    + '\n────────────────────\n' + footer;
+  const rows = [];
+  for (const work of works) {
+    for (const count of [8, 9, 10, 12]) {
+      for (const footer of engine === 'claude' ? [mode, `${mode} · esc to inte…`] : [mode]) {
+        rows.push({ name: `下書き ${work} ${count} ${footer}`, screen: question + '\n' + work + draft(count, footer), waiting: false });
+      }
+    }
+    for (const count of [6, 7, 10]) {
+      const tasks = Array.from({ length: count }, (_, i) => `  □ タスク ${i + 1}`).join('\n');
+      rows.push({ name: `タスク一覧 ${work} ${count}`, screen: `${question}\n${work}\nTasks\n${tasks}`
+        + (engine === 'claude' ? claudeInput : `\n────────────────────\n${prompt} \n────────────────────\n${mode}`), waiting: false });
+    }
+    for (const suffix of ['', draft(12)]) {
+      rows.push({ name: `過去の作業行 ${work} ${suffix ? '下書きあり' : '下書きなし'}`,
+        screen: `${work}\nesc to interrupt\n${question}` + suffix, waiting: true });
+    }
+    const dialogs = ['❯ 1. Yes\n  2. No\nEsc to cancel', 'Allow this edit',
+      ...(engine === 'codex' ? [require('./fixtures/pane-send/codex-question-live.json').screen] : [])];
+    for (const [index, dialog] of dialogs.entries()) {
+      rows.push({ name: `確認画面 ${work} ${index}`, screen: question + '\n' + work + draft(12) + '\n' + dialog, waiting: true });
+    }
+  }
+  const completed = engine === 'claude' ? '✻ Cooked for 5s' : '• Worked for 5s';
+  rows.push({ name: '完了後の確認', screen: question + '\n' + completed + draft(12), waiting: true });
+  rows.push({ name: '下端の中断案内', screen: question + '\nesc to interrupt', waiting: false });
+  rows.push({ name: '本文の中断案内', screen: question + '\nesc to interrupt\n' + '補足です。\n'.repeat(12) + draft(12), waiting: true });
+  for (const row of rows) {
+    test(`作業範囲の受理表 ${engine} ${row.name}`, () => {
+      const { pane, context, setNow } = pipeline(row.screen);
+      pane.engine = engine;
+      let beeps = 0;
+      context.isPaneDisplayWaiting = t => t.waiting;
+      context.shouldBeepForPaneWaiting = require('../renderer/statusState').shouldBeepForPaneWaiting;
+      context.VKShell = { beep: () => beeps++ };
+      // 静止と出力中の評価を同じ画面に交互に適用する。
+      for (let cycle = 1; cycle <= 4; cycle++) {
+        for (const quiescent of [true, false]) {
+          setNow(cycle * 20000);
+          pane.lastOutputTime = cycle * 20000 - (quiescent ? 2000 : 0);
+          pane.recentLines = row.waiting ? row.screen : '進捗を更新中';
+          context.checkWaiting('pane');
+          assert.equal(pane.waiting, row.waiting, `cycle=${cycle}, 静止=${quiescent}`);
+        }
+      }
+      assert.equal(beeps, row.waiting ? 1 : 0);
+    });
+  }
+}
+
 for (const footer of [
   'esc to interrupt',
   '⏵⏵ bypass permissions on · esc to inte…',

@@ -323,7 +323,19 @@
             activeThread.replyCount = Math.max(0, (activeThread.replyCount || 0) + (state === 'waiting' ? -1 : 1));
           }
           for (const item of activeThread.messages) renderReply(messageNodes.get(item.seq), item, activeThread);
-          renderComposer(); entry.replyToggle?.focus({ preventScroll: true }); requestRefresh();
+          renderComposer();
+          const target = entry.replyToggle;
+          target?.focus({ preventScroll: true });
+          if (target) {
+            // 入力欄の再表示で一覧が縮んでも、外枠を動かさずフォーカス枠まで見せる。
+            const frame = messages.getBoundingClientRect(), rect = target.getBoundingClientRect();
+            const style = document.defaultView?.getComputedStyle?.(target);
+            const outline = Math.max(0, (parseFloat(style?.outlineWidth) || 0) + (parseFloat(style?.outlineOffset) || 0));
+            if (rect.bottom + outline > frame.bottom) messages.scrollTop += rect.bottom + outline - frame.bottom;
+            else if (rect.top - outline < frame.top) messages.scrollTop += rect.top - outline - frame.top;
+            rememberPosition();
+          }
+          requestRefresh();
         });
         entry.replyToggle = toggle;
         if (!M.blocked(thread)) controls.append(reply);

@@ -545,7 +545,7 @@ test('F1: 作業記録の番号と状態を分断せず長い目的を枠内に�
 
 // @title 要返事の発言に位置を合わせて返事する
 // @step 長いスレッドの要返事を開き、返事を書く。240pxのサイドバーを表示する。
-// @check 最古の要返事が見え、下書きが残り、件数の札が枠内に収まる。
+// @check 最古の要返事が見え、下書きが残り、件数の札が枠内に収まる。上限後の辞退と復帰でもフォーカス枠が一覧内に見え、外枠がずれない。
 test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
   await mountRoom(page);
   await page.evaluate(() => {
@@ -553,12 +553,22 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
     const original = roomView.element;
     original.remove();
     const body = { id: 'waiting', title: '利用者への確認', replyCount: 2, deliveries: [], messages: Array.from({ length: 30 }, (_, i) => ({ seq: i + 1, at: 1, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: `発言 ${i}\n`.repeat(8), mentions: [], ...(i === 7 || i === 20 ? { awaitUserReply: true, userReplyState: 'waiting' } : i === 8 ? { awaitUserReply: true, userReplyState: 'answered' } : {}) })) };
-    const ipc = { on() {}, async invoke(name) {
-      if (name === 'resident-room:list') return { ok: true, threads: [{ id: body.id, title: body.title, messageCount: 30, replyCount: 2, updatedAt: 1 }] };
+    const ipc = { on() {}, async invoke(name, value) {
+      if (name === 'resident-room:list') return { ok: true, threads: [{ id: body.id, title: body.title, messageCount: 30, replyCount: body.replyCount, updatedAt: 1 }] };
+      if (name === 'resident-room:dismiss') {
+        body.messages.find(message => message.seq === value.seq).userReplyState = value.dismissed ? 'dismissed' : 'waiting';
+        body.replyCount = body.messages.filter(message => message.userReplyState === 'waiting').length;
+        return { ok: true };
+      }
       if (name === 'resident-room:preview') return { ok: true, recipients: [{ id: 'haru', name: 'ハル' }], count: 2 };
       return { ok: true, thread: structuredClone(body) };
     } };
     roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
+    window.limitReplyThread = async () => {
+      body.limitReached = true; body.maxRounds = 3; body.replyCount = 1;
+      body.messages[20].userReplyState = 'answered';
+      await roomView.refresh();
+    };
     document.getElementById('room-host').append(roomView.element);
     const sidebar = document.createElement('div'); sidebar.style.width = '240px'; document.body.append(sidebar);
     roomView.syncSidebar({ body: sidebar, summary: document.createElement('span'), definitions: [{ id: 'haru', name: 'ハル' }], states: new Map(), availability: { supported: true } });
@@ -578,6 +588,39 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
   const row = page.locator('.resident-room-row').last();
   await expect(row).toContainText('要返事 2');
   expect(await row.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  // #785 A18 / U6: 末尾以外で最後の要返事を辞退し、広がった一覧の下側から戻す。
+  await page.evaluate(() => limitReplyThread());
+  const messages = page.locator('.resident-room-messages');
+  const placeToggle = async () => message.getByRole('button', { name: /返事をしない|要返事に戻す/ }).evaluate(node => {
+    const container = node.closest('.resident-room-messages');
+    container.scrollTop += node.getBoundingClientRect().bottom - container.getBoundingClientRect().bottom + 8;
+    container.dispatchEvent(new Event('scroll'));
+  });
+  const outerPosition = () => page.evaluate(() => ({ page: scrollY, host: document.getElementById('room-host').scrollTop, room: roomView.element.scrollTop }));
+  const focusedWithinList = () => page.evaluate(() => {
+    const target = document.activeElement, container = target.closest('.resident-room-messages');
+    if (!container) return false;
+    const frame = container.getBoundingClientRect(), rect = target.getBoundingClientRect(), style = getComputedStyle(target);
+    const outline = Math.max(0, parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset));
+    return rect.top - outline >= frame.top - 1 && rect.bottom + outline <= frame.bottom + 1;
+  });
+  await placeToggle();
+  expect(await messages.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeGreaterThan(48);
+  const outer = await outerPosition();
+  await message.getByRole('button', { name: '返事をしない', exact: true }).click();
+  await expect(input).toBeHidden();
+  await expect(message.getByRole('button', { name: '要返事に戻す' })).toBeFocused();
+  await expect.poll(focusedWithinList).toBe(true);
+  expect(await outerPosition()).toEqual(outer);
+  await placeToggle();
+  await message.getByRole('button', { name: '要返事に戻す' }).click();
+  await expect(input).toBeVisible();
+  await expect(message.getByRole('button', { name: '返事をしない', exact: true })).toBeFocused();
+  await expect.poll(focusedWithinList).toBe(true);
+  // 操作直後の位置を、後続の読み直しでも保つ。
+  await page.evaluate(() => roomView.refresh());
+  await expect.poll(focusedWithinList).toBe(true);
+  expect(await outerPosition()).toEqual(outer);
 });
 
 // @title 短い要返事を開いて続く新着を読む

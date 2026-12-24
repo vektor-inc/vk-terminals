@@ -1065,6 +1065,18 @@ test('#785 A3: 上限後の最後の辞退で返事を書くを消し、戻す�
   };
   await openThread(f, replyListing, limitedBody());
   await refreshThread(f, replyListing, limitedBody());
+  // #785 A18 / U6: 入力欄の復帰で隠れるボタンと、フォーカス枠の寸法を与える。
+  const messages = byClass(f, 'resident-room-messages'), form = f.nodes.find(n => n.tag === 'form');
+  Object.assign(messages, { scrollTop: 100, scrollHeight: 2000, clientHeight: 200,
+    getBoundingClientRect: () => ({ top: 0, bottom: form.hidden ? 400 : 200 }) });
+  f.doc.defaultView = { getComputedStyle: () => ({ outlineWidth: '2px', outlineOffset: '2px' }) };
+  const createElement = f.doc.createElement.bind(f.doc);
+  f.doc.createElement = tag => {
+    const node = createElement(tag);
+    if (tag === 'button') node.getBoundingClientRect = () => ({ top: 400 - messages.scrollTop, bottom: 430 - messages.scrollTop });
+    return node;
+  };
+  await messages.fire('scroll');
   const change = async (text, dismissed) => {
     const button = f.nodes.find(n => attached(n) && n.textContent === text);
     const operation = button.fire('click'); const call = f.pending.shift(); call.resolve({ ok: true }); await operation;
@@ -1077,7 +1089,10 @@ test('#785 A3: 上限後の最後の辞退で返事を書くを消し、戻す�
   assert.equal(f.nodes.find(n => n.tag === 'form').hidden, true);
   assert.equal(f.nodes.some(n => attached(n) && n.textContent.endsWith('に返事を書く')), false);
   assert.equal(f.doc.activeElement.textContent, '要返事に戻す');
+  assert.equal(messages.scrollTop, 100, '一覧が広がる辞退では位置を変えない');
   await change('要返事に戻す', false);
+  assert.equal(messages.scrollTop, 234, '再描画後もフォーカス枠の下端まで見える最小量だけ動く');
+  assert.deepEqual(f.doc.activeElement.focusOptions, { preventScroll: true });
   assert.equal(f.nodes.find(n => n.tag === 'form').hidden, false);
   assert.ok(f.nodes.some(n => attached(n) && n.textContent === 'ハルに返事を書く'));
   f.view.setVisible(false);

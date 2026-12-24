@@ -615,12 +615,21 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
   let lastResponse = null;
   for (const match of live.matchAll(assistant)) lastResponse = match;
   if (lastResponse) live = live.slice(lastResponse.index);
-  // 作業行は最新の返答以降全体、中断案内はその下端 12 行から読む。
-  const tail = live.split('\n').slice(-12).join('\n');
+  // 作業行は最新の返答以降、中断案内は入力欄の下のフッターから読む。
+  const prompt = engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/;
+  const liveLines = live.split('\n');
+  const promptIndex = liveLines.findLastIndex(line => prompt.test(line));
+  let footerStart = promptIndex + 1;
+  // 複数行の下書きは、入力欄を閉じる罫線までを含む。
+  if (promptIndex >= 0) {
+    const borderIndex = liveLines.findIndex((line, index) => index > promptIndex && /^[─━]{3,}$/.test(line.trim()));
+    if (borderIndex >= 0) footerStart = borderIndex + 1;
+  }
+  const tail = liveLines.slice(Math.max(liveLines.length - 12, footerStart)).join('\n');
   const interrupt = /^[ \t]*(?:(?:⏵⏵|⏸|bypass permissions on|accept edits on|plan mode)[^\n]*?)?esc\s*to\s*(?:interrupt|[a-z]*…)/im;
   const spinner = /^(?:[✢✳✶✻✽✺][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)|[·*][ \t]+[^\s….][^\n]*?(?:…|\.\.\.)[ \t]*(?:\((?:\d+[hms]\b|esc\b|running\b)|$))/m;
-  const codexWorking = /^[ \t]*[◦•][ \t]+[^\n(]*\([^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
-  if (interrupt.test(tail) || spinner.test(live) || codexWorking.test(live)) {
+  const codexWorking = /^[◦•][ \t]+[^\n(]*\([^\n]*esc\s*to\s*(?:interrupt|[a-z]*…)/im;
+  if (interrupt.test(tail) || spinner.test(live) || (engine === 'codex' && codexWorking.test(live))) {
     return findStructuralWaitingMatch(buffers.quiescent ? liveScreen : selected) || '';
   }
 
@@ -636,8 +645,7 @@ function selectPaneWaitingBuffer({ engine, agentGeneration, agentLifecycleState,
     || /^[─━]{3,}$/.test(lines[end - 1].trim())
     || /^(?:⏵⏵|⏸)(?:[ \t]|$)/.test(lines[end - 1])
     || /^\? for shortcuts(?:$| ·)/.test(lines[end - 1]))) end--;
-  const input = engine === 'claude' ? /^❯(?:[ \t\u00a0]|$)/ : /^›(?:[ \t\u00a0]|$)/;
-  const conversation = end > 0 && input.test(lines[end - 1])
+  const conversation = end > 0 && prompt.test(lines[end - 1])
     ? lines.slice(0, end - 1).join('\n') : full;
 
   // 最新の返答は、最後の利用者発言の後にある AI の出力全体。

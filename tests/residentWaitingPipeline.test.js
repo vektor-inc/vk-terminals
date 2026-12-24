@@ -184,6 +184,82 @@ for (const engine of ['claude', 'codex']) {
   }
 }
 
+// #789: 行の種類と位置を、両エンジンの同じ画面配置で照合する。
+for (const engine of ['claude', 'codex']) {
+  const ai = engine === 'claude' ? '⏺' : '•';
+  const prompt = engine === 'claude' ? '❯' : '›';
+  const question = `${ai} ご確認をお願いします。`;
+  const border = '────────────────────';
+  const input = `\n${border}\n${prompt} \n${border}\n  ? for shortcuts`;
+  const work = engine === 'claude' ? '✻ Working…' : '◦ Working (3s • esc to interrupt)';
+  const rows = [];
+  for (const kind of ['作業行', '作業行の引用', '中断案内', '中断案内の引用']) {
+    for (const position of ['返答前', '本文', '入力欄前', '下書き', 'フッター', '入力欄なし']) {
+      const working = kind.startsWith('作業行');
+      const quote = kind.endsWith('引用');
+      const footer = position === 'フッター' || position === '入力欄なし';
+      let line = working ? work : 'esc to interrupt';
+      if (quote) line = (working || !footer ? '  ' : '> ') + line;
+      else if (position === '下書き') line = '  ' + line;
+      let screen;
+      if (position === '返答前') screen = `${line}\n${question}${input}`;
+      if (position === '本文') screen = `${question}\n${line}\n補足です。\n補足です。${input}`;
+      if (position === '入力欄前') screen = `${question}\n${line}${input}`;
+      if (position === '下書き') screen = `${question}\n${border}\n${prompt} 下書き\n${line}\n${border}\n  ? for shortcuts`;
+      if (position === 'フッター') screen = `${question}${input}\n${line}`;
+      if (position === '入力欄なし') screen = `${question}\n${line}`;
+      rows.push({ name: `${kind} ${position}`, screen,
+        waiting: working ? quote || position === '返答前' || position === '下書き' : quote || !footer });
+    }
+  }
+  // 字下げと本文の長さ、入力欄の高さをそれぞれ変える。
+  for (const count of [2, 14]) {
+    for (const line of ['  • Working (3s • esc to interrupt)', '  ◦ Working (3s • esc to interrupt)', 'esc to interrupt']) {
+      rows.push({ name: `本文 ${count} ${line}`, screen: `${question}\n${line}\n` + '補足です。\n'.repeat(count) + input, waiting: true });
+    }
+  }
+  for (const count of [8, 9, 12]) {
+    for (const line of ['  • Working (3s • esc to interrupt)', '  esc to interrupt']) {
+      const draft = Array.from({ length: count }, (_, i) => i === 0 ? `${prompt} 下書き` : i === count - 2 ? line : '  下書き').join('\n');
+      rows.push({ name: `下書き引用 ${count} ${line}`, screen: `${question}\n${border}\n${draft}\n${border}\n  ? for shortcuts`, waiting: true });
+    }
+  }
+  for (const line of ['esc to interrupt', '  esc to inte…', '⏵⏵ bypass permissions on · esc to interrupt', '  esc to\ninterrupt']) {
+    rows.push({ name: `フッター表記 ${JSON.stringify(line)}`, screen: question + input + '\n' + line, waiting: false });
+  }
+  // 保存済みの通常入力欄には、罫線のない配置と NBSP の配置もある。
+  for (const file of engine === 'claude' ? ['claude-empty.json', 'claude-draft.json'] : ['codex-empty.json', 'codex-draft.json']) {
+    const fixture = require('./fixtures/pane-send/' + file);
+    const savedInput = fixture.lines.map(line => line.text).join('\n');
+    rows.push({ name: `保存済み入力欄の本文 ${file}`, screen: `${question}\n  • Working (3s • esc to interrupt)\nesc to interrupt\n補足です。\n補足です。\n${savedInput}`, waiting: true });
+    rows.push({ name: `保存済み入力欄のフッター ${file}`, screen: `${question}\n${savedInput}\n  esc to inte…`, waiting: false });
+  }
+  if (engine === 'claude') {
+    for (const marker of ['•', '◦']) rows.push({ name: `本文の記号 ${marker}`,
+      screen: `${question}\n${marker} Working (3s • esc to interrupt)${input}`, waiting: true });
+  }
+  for (const row of rows) {
+    test(`行と位置の受理表 ${engine} ${row.name}`, () => {
+      const { pane, context, setNow } = pipeline(row.screen);
+      pane.engine = engine;
+      let beeps = 0;
+      context.isPaneDisplayWaiting = t => t.waiting;
+      context.shouldBeepForPaneWaiting = require('../renderer/statusState').shouldBeepForPaneWaiting;
+      context.VKShell = { beep: () => beeps++ };
+      for (let cycle = 1; cycle <= 4; cycle++) {
+        for (const quiescent of [true, false]) {
+          setNow(cycle * 20000);
+          pane.lastOutputTime = cycle * 20000 - (quiescent ? 2000 : 0);
+          pane.recentLines = row.waiting ? row.screen : '進捗を更新中';
+          context.checkWaiting('pane');
+          assert.equal(pane.waiting, row.waiting, `cycle=${cycle}, 静止=${quiescent}`);
+        }
+      }
+      assert.equal(beeps, row.waiting ? 1 : 0);
+    });
+  }
+}
+
 for (const footer of [
   'esc to interrupt',
   '⏵⏵ bypass permissions on · esc to inte…',

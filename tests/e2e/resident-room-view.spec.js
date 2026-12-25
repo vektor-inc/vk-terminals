@@ -930,8 +930,8 @@ test('#796 配達待ちの件数と宛先のまとまりを実寸で確認する
 });
 
 // @title #787 狭い窓でも常駐見出しと相談の操作が枠内に収まる
-// @step 名前と待機状態を変えて見出しを測り、長い名前の停止・異常と宛先追加を表示して候補を開く。
-// @check ボタンが枠内にあり、続きの語句が一行になり、送信と候補に届く。描画位置は実アプリで検証する。
+// @step 名前と待機状態を変えて候補を開き、初回案内ありの停止・異常・宛先の理由・既存スレッドを600×600で表示する。
+// @check 送信が窓内に収まり、候補とフォーカス枠に届く。661px高では入力まわりの余白を保つ。描画位置は実アプリで検証する。
 test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async ({}, testInfo) => {
   const name = '長い名前のレビュー担当エージェント確認係です';
   const agent = { id: 'layout-a', name, role: '確認', persona: '丁寧', engine: 'claude', model: 'sonnet', knowledge: [] };
@@ -962,23 +962,28 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
         }
       }
     }
-    await win.evaluate(agent => {
+    const mountLayoutRoom = showGuide => win.evaluate(({ agent, showGuide }) => {
       showResidentRoom(); residentRoomView.setVisible(false);
+      window.layoutRoomView?.setVisible(false);
       const thread = { id: 'layout-thread', title: '続きの相談', participants: [{ id: agent.id }], messageCount: 1, updatedAt: 1 };
       const ipc = { on() {}, send() {}, async invoke(channel) {
+        if (channel === 'resident-room:read') return { ok: true, thread: { ...thread, messages: [{ seq: 1, at: 1, author: { kind: 'human' }, text: '前の相談', mentions: [] }], deliveries: [] } };
         return channel === 'resident-room:list' ? { ok: true, threads: [thread] } : { ok: true, recipients: [] };
       } };
       // 実アプリの枠とCSSを使い、状態通知はテストから一定に保つ。
-      window.layoutRoomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => 'seen', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
-      residentRoomView.element.replaceWith(layoutRoomView.element);
+      const previous = window.layoutRoomView || residentRoomView;
+      window.layoutRoomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => showGuide ? null : 'seen', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+      previous.element.replaceWith(layoutRoomView.element);
       layoutRoomView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [agent], availability: { supported: true }, states: new Map() });
       layoutRoomView.setVisible(true); layoutRoomView.openAgent(agent);
-    }, agent);
+    }, { agent, showGuide });
+    await mountLayoutRoom(false);
     await expect(win.locator('.resident-room-recent h4')).toHaveText(`${name}との続きを開く`);
     await win.locator('#resident-room-input').fill('書きかけ @');
     // ランタイム起動は共有し、表示モジュールへ渡す停止・異常の通知だけを切り替える。
-    for (const height of [800, 700, 600]) for (const status of ['stopped', 'error']) {
+    for (const height of [800, 700, 661, 600]) for (const status of ['stopped', 'error']) {
       await app.evaluate(({ BrowserWindow }, height) => BrowserWindow.getAllWindows()[0].setContentSize(600, height), height);
+      await expect.poll(() => win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, height]);
       await win.evaluate(({ agent, status }) => {
         layoutRoomView.openAgent(agent);
         layoutRoomView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [agent], availability: { supported: true }, states: new Map([[agent.id, { status, error: '原因を確かめてください。', roomPane: true }]]) });
@@ -990,12 +995,13 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
         const rect = s => document.querySelector(s).getBoundingClientRect().toJSON();
         const heading = document.querySelector('.resident-room-recent h4');
         const suffix = heading.lastChild; const range = document.createRange(); range.selectNodeContents(suffix);
-        return { room: rect('.resident-room'), recipient: rect('.resident-room-recipient button'), send: rect('.resident-room-compose > .resident-room-actions button'), label: rect('.resident-room-compose label'), options: rect('.resident-room-options'), suffixLines: new Set([...range.getClientRects()].map(r => r.top)).size };
+        return { viewportBottom: window.innerHeight, room: rect('.resident-room'), recipient: rect('.resident-room-recipient button'), send: rect('.resident-room-compose > .resident-room-actions button'), label: rect('.resident-room-compose label'), options: rect('.resident-room-options'), suffixLines: new Set([...range.getClientRects()].map(r => r.top)).size };
       });
       console.log('R2/R3/U33/U34', JSON.stringify({ height, status, ...geometry }));
       expect.soft(geometry.suffixLines).toBe(1);
       expect.soft(geometry.recipient.right).toBeLessThanOrEqual(geometry.room.right);
       expect.soft(geometry.send.bottom).toBeLessThanOrEqual(geometry.room.bottom);
+      expect.soft(geometry.send.bottom).toBeLessThanOrEqual(geometry.viewportBottom);
       expect.soft(geometry.options.bottom).toBeCloseTo(geometry.label.top, 1);
       expect(geometry.options.top).toBeGreaterThanOrEqual(geometry.room.top);
       await input.press('Escape');
@@ -1029,5 +1035,60 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
     // 案内を持たない通常状態では、空の入れ物による高さや間隔を足さない。
     await win.locator('.resident-room-threads > button').evaluate(node => node.click());
     await expect(win.locator('.resident-room-compose-context')).toBeHidden();
+
+    // #787 R4: 初回案内と2行の補足を実アプリで重ねる。起動は上の検査と共有する。
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(600, 600));
+    await expect.poll(() => win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, 600]);
+    await mountLayoutRoom(true);
+    const guide = win.locator('.resident-room-guide');
+    const input = win.locator('#resident-room-input');
+    const measureCompose = () => win.evaluate(() => {
+      const rect = selector => document.querySelector(selector).getBoundingClientRect().toJSON();
+      const compose = document.querySelector('.resident-room-compose'), style = getComputedStyle(compose);
+      const hint = document.querySelector('#resident-room-hint'), range = document.createRange(); range.selectNodeContents(hint);
+      return { viewportBottom: window.innerHeight, roomBottom: rect('.resident-room').bottom,
+        sendBottom: rect('.resident-room-compose > .resident-room-actions button').bottom,
+        hintLines: new Set([...range.getClientRects()].map(r => r.top)).size,
+        paddingTop: parseFloat(style.paddingTop), paddingBottom: parseFloat(style.paddingBottom), gap: parseFloat(style.rowGap),
+        actionsMarginTop: parseFloat(getComputedStyle(compose.lastElementChild).marginTop),
+        inputHintGap: rect('#resident-room-hint').top - rect('#resident-room-input').bottom,
+        hintActionsGap: rect('.resident-room-compose > .resident-room-actions').top - rect('#resident-room-hint').bottom };
+    });
+    for (const status of ['stopped', 'error', 'idle', 'existing']) {
+      if (status === 'existing') {
+        // カードの「続き」から実際に既存スレッドを選び、読み込み後に補足を折り返す。
+        await win.locator('.resident-room-recent [data-thread-id="layout-thread"]').click();
+        await expect(win.locator('.resident-room article')).toHaveCount(1);
+        await expect(win.locator('.resident-room-compose label')).toHaveText('「続きの相談」への返事');
+      } else {
+        // 無関係な下書きを残してカードを開くと、停止していなくても宛先の理由が出る。
+        await expect(input).toBeVisible(); await input.fill('書きかけ @');
+        await win.evaluate(({ agent, status }) => {
+          layoutRoomView.openAgent(agent);
+          layoutRoomView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [agent], availability: { supported: true }, states: new Map([[agent.id, { status, error: '原因を確かめてください。', roomPane: true }]]) });
+        }, { agent, status });
+        await expect(win.locator('#resident-room-recipient-note')).toContainText('宛先に');
+        await expect(win.locator('.resident-room-card-status')).toBeVisible({ visible: status !== 'idle' });
+      }
+      await expect(guide).toBeVisible();
+      await input.fill('書きかけ @'); await input.press('Escape');
+      await expect(win.locator('#resident-room-hint')).toHaveText('この発言は誰にも届きません。名前や停止状態を確認してください。');
+      const geometry = await measureCompose();
+      console.log('R4', JSON.stringify({ status, ...geometry }));
+      expect.soft(geometry.hintLines, status).toBe(2);
+      expect.soft(geometry.sendBottom, status).toBeLessThanOrEqual(geometry.roomBottom);
+      expect.soft(geometry.sendBottom, `${status}: 窓の下端`).toBeLessThanOrEqual(geometry.viewportBottom);
+      expect.soft(geometry.gap, status).toBe(12);
+      expect.soft(geometry.inputHintGap, status).toBe(12);
+      expect.soft(geometry.hintActionsGap, status).toBe(12);
+      await win.screenshot({ path: testInfo.outputPath(`room-guide-600-${status}.png`) });
+    }
+    // 低い窓への規則が661px以上へ漏れず、入力欄の内外の間隔が従来どおりになる。
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(600, 661));
+    await expect.poll(() => win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, 661]);
+    const tall = await measureCompose();
+    console.log('R4-661', JSON.stringify(tall));
+    expect({ paddingTop: tall.paddingTop, paddingBottom: tall.paddingBottom, actionsMarginTop: tall.actionsMarginTop, gap: tall.gap,
+      inputHintGap: tall.inputHintGap, hintActionsGap: tall.hintActionsGap }).toEqual({ paddingTop: 24, paddingBottom: 24, actionsMarginTop: 12, gap: 12, inputHintGap: 12, hintActionsGap: 24 });
   } finally { if (running) await closeApp(running); }
 });

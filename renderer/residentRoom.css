@@ -36,6 +36,12 @@
 .resident-room-compose textarea { display: block; width: 100%; box-sizing: border-box; min-height: 60px; max-height: 180px; resize: vertical; padding: 10px; background: #161b22; border: 1px solid #8b949e; border-radius: 6px; color: #c9d1d9; font: inherit; line-height: 1.4; }
 .resident-room-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
 .resident-room-compose .resident-room-hint { line-height: 1.4; }
+/* 低い窓の入力欄
+   ========================================================================== */
+@media (max-height: 660px) {
+  .resident-room-compose { padding-top: 12px; padding-bottom: 12px; }
+  .resident-room-compose > .resident-room-actions { margin-top: 0; }
+}
 .resident-room-options { position: absolute; bottom: 100%; left: 0; right: 0; max-height: 220px; overflow: auto; background: #161b22; border: 1px solid #8b949e; border-radius: 6px; z-index: 2; padding: 12px; }
 .resident-room-options [role="option"] { padding: 4px 8px; cursor: pointer; }
 .resident-room-options [aria-selected="true"] { background: #163354; }

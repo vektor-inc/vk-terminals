@@ -1,4 +1,5 @@
 const { test, expect } = require('@playwright/test');
+const path = require('node:path');
 // 起動〜初期描画待ちは共通ヘルパーへ集約している（issue #263）。
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
 
@@ -60,6 +61,7 @@ test.describe.serial('モーダルのフォーカストラップ（issue #282）
     ({ app, win, tmpRoot } = await launchAppAndWait({
       port,
       prefix: 'vk-terminals-e2e-modal-focus-trap-',
+      isolatedProfile: true,
       // 確認ダイアログをペインの ✕ から実際に開けるようにする（既定の busy では
       // idle のペインは確認なしで閉じてしまい、実操作での確認ができない）。
       config: { confirmClose: 'always' },
@@ -235,3 +237,39 @@ test.describe.serial('モーダルのフォーカストラップ（issue #282）
     expect(await isInert(win, '#root')).toBe(false);
   });
 });
+
+// issue #813 A20 / U27: showModal() の画面外への focus() はブラウザに拒まれるため、
+// スタブでは分からない Tab の停止を、実際のダイアログとキー入力で確かめる。
+for (const nativeModal of [false, true]) {
+  test(`${nativeModal ? 'showModal()' : '通常のモーダル'}でトースト表示中も Tab / Shift+Tab が循環する（issue #813）`, async ({ page }) => {
+    await page.setContent(`<!doctype html><html lang="ja"><body>
+      <div data-vk-inert-exempt><div id="toast"><button id="toast-close">通知を閉じる</button></div></div>
+      <dialog aria-label="添付画像の拡大">
+        <button id="previous">前の画像</button><button id="next">次の画像</button><button id="close">閉じる</button>
+      </dialog>
+    </body></html>`);
+    await page.addScriptTag({ path: path.resolve(__dirname, '../../renderer/focusTrap.js') });
+    await expect(page.locator('#toast-close')).toBeVisible();
+    await page.evaluate((modal) => {
+      const dialog = document.querySelector('dialog');
+      const traps = window.VKFocusTrap.createFocusTrapStack(document);
+      traps.setAdditionalContainer(document.querySelector('#toast'));
+      if (modal) dialog.showModal();
+      else dialog.show();
+      traps.activate(dialog, { initialFocus: document.querySelector('#close') });
+    }, nativeModal);
+    await expect(page.locator('#close')).toBeFocused();
+
+    // 往復それぞれ二周し、外へ出ないだけでなく全ボタンを順に移動できることを見る。
+    const forward = nativeModal ? ['previous', 'next', 'close'] : ['toast-close', 'previous', 'next', 'close'];
+    for (const id of [...forward, ...forward]) {
+      await page.keyboard.press('Tab');
+      await expect(page.locator(`#${id}`)).toBeFocused();
+    }
+    const backward = nativeModal ? ['next', 'previous', 'close'] : ['next', 'previous', 'toast-close', 'close'];
+    for (const id of [...backward, ...backward]) {
+      await page.keyboard.press('Shift+Tab');
+      await expect(page.locator(`#${id}`)).toBeFocused();
+    }
+  });
+}

@@ -150,7 +150,8 @@ function createFocusTrapStack(documentRef, onCountChange = () => {}) {
     const modalStops = collectTabbable(trap.container);
     // 登録後に DOM へ追加・表示された場合も、現在の最前面トラップだけが拾う。
     const layer = additionalContainer?.parentElement;
-    const extraStops = layer && layer.parentElement === documentRef.body
+    // showModal() の画面外にはフォーカスできないため、トーストを行き先に含めない。
+    const extraStops = !trap.container.matches?.(':modal') && layer && layer.parentElement === documentRef.body
       && layer.hasAttribute('data-vk-inert-exempt') && !layer.inert && isFocusable(additionalContainer)
       ? collectTabbable(additionalContainer)
       : [];

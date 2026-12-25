@@ -238,8 +238,10 @@ test('#787 状態欄は確認を先に並べ、更新後も同じ操作にフォ
   const style = document.createElement('style'); style.textContent = require('node:fs').readFileSync(require.resolve('../renderer/residentRoom.css'), 'utf8'); document.head.append(style);
   const groupStyle = window.getComputedStyle(controls);
   assert.equal(groupStyle.display, 'flex'); assert.equal(groupStyle.flexWrap, 'wrap');
+  assert.equal(groupStyle.width, 'max-content'); assert.equal(groupStyle.maxWidth, '100%');
+  assert.notEqual(groupStyle.alignSelf, 'stretch');
   const buttonStyles = [...controls.children].map(n => window.getComputedStyle(n));
-  for (const computed of buttonStyles) { assert.ok(Number(computed.flexGrow) > 0); assert.equal(computed.flexBasis, buttonStyles[0].flexBasis); assert.equal(computed.maxWidth, '100%'); }
+  for (const computed of buttonStyles) { assert.ok(Number(computed.flexGrow) > 0); assert.equal(computed.flexBasis, 'auto'); assert.equal(computed.minWidth, '0'); assert.equal(computed.whiteSpace, 'normal'); assert.equal(computed.overflowWrap, 'anywhere'); assert.equal(computed.maxWidth, '100%'); }
 
   assert.deepEqual([...controls.children].map(n => n.dataset.roomAction), ['pane', 'resume']);
   controls.children[0].click(); controls.children[1].click(); assert.deepEqual(calls, ['pane:a', 'a']);
@@ -297,3 +299,50 @@ for (const scenario of ['宛先を消して書き始める', '宛先を打ち直
     edit('宛先を削除した文'); assert.equal(group.hidden, true);
   });
 }
+
+// #787 改名・削除・読み取り失敗でも、案内と追加する宛先を同じ定義に揃える。
+for (const change of ['rename', 'delete', 'empty']) {
+  test(`#787 定義変更 ${change} 後の宛先追加は一度で案内を終了する`, async t => {
+    const { window } = new JSDOM(); const { document } = window;
+    const original = { id: 'a', name: 'ナツ' }, other = { id: 'b', name: 'ハル' };
+    const thread = { id: 'recent', title: '相談', updatedAt: 100, messageCount: 1, replyCount: 0, participants: [{ id: 'a' }], messages: [], deliveries: [] };
+    const view = create({ document, ipc: { on() {}, send() {}, async invoke(channel) {
+      if (channel === 'resident-room:read') return { ok: true, thread };
+      return channel === 'resident-room:list' ? { ok: true, threads: [thread] } : { ok: true, recipients: [] };
+    } }, onHide() {}, onOpen() {}, setInterval: () => 1, clearInterval() {} });
+    t.after(() => { view.setVisible(false); window.close(); }); document.body.append(view.element);
+    const sync = definitions => view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions, availability: { supported: true }, states: new Map([['a', { status: 'stopped' }]]) });
+    sync([original, other]); view.setVisible(true); await pause(); view.openAgent(original); await pause();
+    const input = view.element.querySelector('textarea'), group = view.element.querySelector('.resident-room-recipient');
+    input.value = '相談'; input.dispatchEvent(new window.Event('input')); view.openAgent(original);
+    assert.equal(group.hidden, false);
+    const latest = { ...original, name: 'フユ' };
+    sync(change === 'rename' ? [latest, other] : change === 'delete' ? [other] : []); await pause();
+    const name = change === 'rename' ? 'フユ' : 'ナツ';
+    assert.equal(group.querySelector('button').textContent, `@${name} を宛先に加える`);
+    assert.match(group.textContent, new RegExp(`宛先に ${name} は入っていません`));
+    assert.match(view.element.querySelector('.resident-room-card-status').textContent, new RegExp(`${name}は停止中`));
+    assert.equal(view.element.querySelector('.resident-room-recent h4').textContent, `${name}との続きを開く`);
+    const add = group.querySelector('button'); add.click();
+    assert.equal(group.hidden, true); assert.equal(input.value, `@${name} 相談`);
+    // 操作が隠れるため二度押しできず、宛先も一つだけになる。
+    assert.equal(add.hidden, true);
+    assert.equal(input.value.split(`@${name}`).length - 1, 1);
+    input.value = '続ける相談'; input.dispatchEvent(new window.Event('input')); assert.equal(group.hidden, true);
+  });
+}
+
+test('#787 改名前の自動宛先だけの下書きは次のカード操作で新しい名前に替わる', async t => {
+  const { window } = new JSDOM(); const { document } = window;
+  const view = create({ document, ipc: { on() {}, send() {}, async invoke(channel) {
+    return channel === 'resident-room:list' ? { ok: true, threads: [] } : { ok: true, recipients: [] };
+  } }, onHide() {}, onOpen() {}, setInterval: () => 1, clearInterval() {} });
+  t.after(() => { view.setVisible(false); window.close(); }); document.body.append(view.element);
+  const sync = agent => view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: [agent], availability: { supported: true }, states: new Map() });
+  const old = { id: 'a', name: 'ナツ' }, renamed = { id: 'a', name: 'フユ' };
+  sync(old); view.setVisible(true); await pause(); view.openAgent(old);
+  const input = view.element.querySelector('textarea'); assert.equal(input.value, '@ナツ ');
+  sync(renamed); await pause(); assert.equal(input.value, '@ナツ ');
+  view.openAgent(renamed); assert.equal(input.value, '@フユ ');
+  assert.equal(view.element.querySelector('.resident-room-recipient').hidden, true);
+});

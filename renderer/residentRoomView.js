@@ -92,12 +92,14 @@
     compose.addEventListener('submit', event => { event.preventDefault(); post(); });
     const cardStatus = el('div', 'resident-room-card-status'); cardStatus.hidden = true; cardStatus.setAttribute('role', 'status');
     const addRecipient = button('', () => {
-      if (composing || selected !== null || !cardAgent) return;
-      if (!input.value || M.cardDraft(input.value, cardAgent.name, automaticDraft, agents).add) {
-        const wasEmpty = !input.value;
-        input.value = `@${cardAgent.name} ` + input.value; drafts.set(null, input.value);
-        automaticDraft = wasEmpty ? input.value : '';
+      const agent = currentCardAgent();
+      if (composing || selected !== null || !agent) return;
+      if (M.cardDraft(input.value, agent.name, automaticDraft, agents).add) {
+        input.value = `@${agent.name} ` + input.value; drafts.set(null, input.value);
+        automaticDraft = '';
       }
+      // 定義が消えて宛先を認識できなくても、押した案内はここで終了する。
+      offerRecipient = false;
       renderCardContext(); updateHint(); input.focus();
     }); addRecipient.hidden = true;
     const notice = el('div', 'resident-room-guide'); notice.hidden = true;
@@ -723,8 +725,10 @@
       if (section.clientWidth && section.clientWidth < 640 && !section.classList.contains('show-detail')) (list.querySelector('[aria-current="true"]') || newButton).focus();
       else (compose.hidden ? heading : input).focus();
     }
+    // 改名は最新の定義に揃え、削除・読み取り失敗では押したカードを使う。
+    function currentCardAgent() { return agents.find(a => a.id === cardAgent?.id) || cardAgent; }
     function renderCardContext() {
-      const agent = agents.find(a => a.id === cardAgent?.id) || cardAgent;
+      const agent = currentCardAgent();
       const state = agentStates.get(agent?.id);
       const problem = selected === null && agent && ['stopped', 'error'].includes(state?.status);
       const operation = state?.roomOperation;
@@ -767,13 +771,14 @@
       select(null);
     }
     function renderNew() {
-      const recent = cardAgent ? M.recentThreads(threads, cardAgent.id) : [];
+      const agent = currentCardAgent();
+      const recent = agent ? M.recentThreads(threads, agent.id) : [];
       const focusedRecent = messages.contains(document.activeElement) ? document.activeElement.dataset.threadId : null;
-      updateContent(messages, JSON.stringify(['new', cardAgent?.id, cardAgent?.name, recent.map(({ id, title, updatedAt, messageCount, replyCount }) => [id, title, updatedAt, messageCount, replyCount])]), () => {
+      updateContent(messages, JSON.stringify(['new', agent?.id, agent?.name, recent.map(({ id, title, updatedAt, messageCount, replyCount }) => [id, title, updatedAt, messageCount, replyCount])]), () => {
         const nodes = [el('p', '', '新しいスレッドを始めます。相談してほしい相手を @名前 で指定して書き込んでください')];
         if (recent.length) {
           const group = el('section', 'resident-room-recent');
-          group.append(el('h4', '', `${cardAgent.name}との続きを開く`));
+          group.append(el('h4', '', `${agent.name}との続きを開く`));
           for (const thread of recent) {
             const node = button('', () => select(thread.id), 'resident-room-thread'); node.dataset.threadId = thread.id;
             node.append(el('strong', '', thread.title), el('span', 'resident-room-hint', `最終 ${time(thread.updatedAt)}・${thread.messageCount} 件`));

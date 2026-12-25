@@ -1532,3 +1532,123 @@ test('#817 本文を消した時点で、添付を消すのを待つ間も配達
   assert.equal((await removing).ok, true);
   assert.deepEqual(roomNames(f, id), []);
 });
+
+// ---- #817 一時的に読めないことと、待ちのあとの状態の確かめ直し --------------------------
+
+// 本文を覚えておく数を超えるスレッドを作り、それより前の本文を読み直させる。
+const evictBodies = async f => { for (let i = 0; i < 9; i++) await post(f, f.human, `別の相談 ${i}`); };
+// 指定したスレッドの本文の読み取りを、when が true の回だけ一時的に失敗させる。
+function breakRead(f, id, when = () => true) {
+  const read = f.files.read.bind(f.files);
+  let calls = 0;
+  f.files.read = async target => { if (target === id && when(++calls)) throw Object.assign(new Error('EIO'), { kind: 'temporary', code: 'EIO' }); return read(target); };
+  return () => { f.files.read = read; };
+}
+const issueRequest = (f, threadId, prepare) => f.room.createIssue({ threadId, author: f.resident('wada', '和田'), isCurrent: () => true, canSend: () => true, notSent: () => ({ ok: false, reason: 'issue-not-sent' }), prepare });
+const failedPrepare = { ok: false, reason: 'labels-not-found', message: 'ラベルがありません。' };
+
+for (const [label, during, expected] of [
+  ['一時停止と再開が済んだ', async (f, id) => { await f.room.pause(id); await f.room.resume(id); }, 'thread-paused'],
+  ['削除された', async (f, id) => { await f.room.remove(id); }, 'thread-not-found'],
+  ['何も起きていない', async () => {}, 'labels-not-found'],
+  ['本文を一時的に読めない', async (f, id) => { await evictBodies(f); breakRead(f, id); }, 'labels-not-found'],
+]) test(`#817 起票の事前確認が失敗し、待つ間に${label}ときの応答`, async t => {
+  const f = roomFixture(t);
+  const made = await post(f, f.resident('wada', '和田'), '起票の相談');
+  const result = await issueRequest(f, made.thread, async () => { await during(f, made.thread); return failedPrepare; });
+  assert.equal(result.reason, expected);
+});
+
+test('#817 一時停止中のスレッドの本文を一時的に読めなくても、投稿には一時停止の案内を返す', async t => {
+  const f = roomFixture(t);
+  const made = await post(f, f.human, '相談');
+  await f.room.pause(made.thread); await evictBodies(f); breakRead(f, made.thread);
+  assert.equal((await post(f, f.human, '追記', made.thread)).reason, 'thread-paused');
+});
+
+// 要返事を確保したあとに一時停止し、本文を覚えていない状態にする。
+async function claimedThenPaused(t) {
+  const f = roomFixture(t);
+  await f.room.post({ author: f.resident('wada', '和田'), text: '質問', awaitUserReply: true });
+  const [item] = await f.room.claimNotifications();
+  await f.room.pause(item.threadId); await evictBodies(f);
+  return { f, item };
+}
+
+test('#817 通知を戻すときに本文を一時的に読めなくても、復旧して再開すると要返事を通知する', async t => {
+  const { f, item } = await claimedThenPaused(t);
+  const restore = breakRead(f, item.threadId);
+  await f.room.releaseNotice(item);
+  await f.room.pump(); // 読めない間は残す。
+  restore();
+  await f.room.pump();
+  await f.room.resume(item.threadId);
+  assert.deepEqual((await f.room.claimNotifications()).map(n => [n.threadId, n.seq]), [[item.threadId, 1]]);
+  assert.deepEqual(await f.room.claimNotifications(), []);
+});
+
+test('#817 通知を戻し切れないまま削除したスレッドは、再試行の対象から外す', async t => {
+  const { f, item } = await claimedThenPaused(t);
+  const restore = breakRead(f, item.threadId);
+  await f.room.releaseNotice(item);
+  restore();
+  assert.equal((await f.room.remove(item.threadId)).ok, true);
+  const warnings = f.state.warnings.length;
+  await f.room.pump();
+  assert.equal(f.state.warnings.length, warnings);
+});
+
+// wada へ配達済みのスレッドを、古い順に count 件作る。
+async function deliveredThreads(f, count = 1) {
+  const ids = [];
+  for (let i = 0; i < count; i++) { ids.push((await post(f, f.human, `@和田 依頼 ${i}`)).thread); await f.room.pump(); }
+  return ids;
+}
+const openWork = f => f.room.recordWorkPane({ residentId: 'wada', name: '和田' }, { key: uuidOf(900), pane: '7', purpose: '作業' });
+const workCount = async (f, id) => (await f.room.readFull(id)).thread.messages.filter(m => m.workPane).length;
+
+for (const [label, when] of [['候補を探すとき', () => true], ['記録する直前', calls => calls > 1]]) {
+  test(`#817 作業ペインの記録先を${label}に一時的に読めなければ、別のスレッドへ記録しない`, async t => {
+    const f = roomFixture(t);
+    const [older, latest] = await deliveredThreads(f, 2);
+    await f.room.pause(latest); await evictBodies(f);
+    const total = (await f.room.list()).threads.length;
+    const restore = breakRead(f, latest, when);
+    assert.deepEqual(await openWork(f), { ok: false, reason: 'thread-unavailable' });
+    restore();
+    assert.equal((await f.room.list()).threads.length, total);
+    assert.equal(await workCount(f, older), 0);
+    assert.equal((await openWork(f)).thread, latest);
+  });
+}
+
+test('#817 配達先より前に更新が止まったスレッドを読めないだけなら、作業ペインは配達先へ記録する', async t => {
+  const f = roomFixture(t);
+  const unrelated = (await post(f, f.human, '無関係な相談')).thread;
+  const [target] = await deliveredThreads(f);
+  await evictBodies(f); breakRead(f, unrelated);
+  assert.equal((await openWork(f)).thread, target);
+});
+
+// 起動したときから読めないスレッドを作る（要約も無い状態）。
+function restartWithUnavailable(f, id) {
+  f.room = f.make();
+  const load = f.files.loadIndex.bind(f.files);
+  f.files.loadIndex = async () => { const found = await load(); return { ...found, threads: found.threads.filter(item => item.id !== id), temporary: [id] }; };
+  f.files.loadOne = async () => ({ kind: 'temporary' });
+}
+
+test('#817 起動時から読めないスレッドがある間は、作業ペインの記録を新しいスレッドに分けない', async t => {
+  const f = roomFixture(t);
+  const [target] = await deliveredThreads(f);
+  restartWithUnavailable(f, target);
+  assert.deepEqual(await openWork(f), { ok: false, reason: 'thread-unavailable' });
+  assert.deepEqual((await f.room.list()).threads, []);
+});
+
+test('#817 読めないスレッドの削除は、無いとは扱わず、いま読めないと返す', async t => {
+  const f = roomFixture(t);
+  const made = await post(f, f.human, '相談');
+  restartWithUnavailable(f, made.thread);
+  assert.equal((await f.room.remove(made.thread)).reason, 'thread-unavailable');
+});

@@ -5,6 +5,7 @@ const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const { inspectImage, imageName, MAX_IMAGE_BYTES } = require('./residentRoomImageHeader');
 const { decodeImage } = require('./residentRoomImageDecode');
+const { kindOf } = require('./residentRoomCore');
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const MAX_TOTAL = 512 * 1024 * 1024, MAX_MESSAGE = 20 * 1024 * 1024;
 const MAX_REMOVAL_BYTES = 1024 * 1024;
@@ -71,6 +72,11 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
   }
   async function removeImage(id) {
     await attemptAll(['.png', '.jpeg', '.thumb', '.json'], suffix => unlink(id + suffix));
+  }
+  // 削除の対象を調べる読み取り。一時的な失敗は「対象でない」と扱えないため投げ、壊れた・無いファイルは飛ばす。
+  function skipUnusable(error, name) {
+    if (kindOf(error) === 'temporary') throw error;
+    warning(name);
   }
   async function descriptors(thread, message) {
     try {
@@ -228,7 +234,16 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
       catch { warning(meta.id + '.thumb'); }
       return { ...meta, thumbnail };
     }))),
-    cancel: id => serial(async () => { if (!drafts.has(id)) return; if (publishing.has(id)) throw new Error('送信中の画像は取り消せません。'); await removeImage(id); drafts.delete(id); }),
+    cancel: id => serial(async () => {
+      const meta = drafts.get(id);
+      if (!meta) return;
+      if (publishing.has(id)) throw new Error('送信中の画像は取り消せません。');
+      // 原画像を先に消す。消せなければ、縮小画像と管理情報を残して下書きを保つ。
+      await unlink(id + '.' + meta.format);
+      drafts.delete(id);
+      // 残ったファイルは、猶予後の掃除が回収する。
+      try { await removeImage(id); } catch { warning(id); }
+    }),
     /**
      * スレッドの添付の削除を準備する。消す対象を確定して記録するだけで、画像・下書き・対応表は変えない。
      * 本文を消せたら commit で消し、消せなければ cancel で記録を捨てる。commit できなかった分は、掃除が記録から消し直す。
@@ -241,8 +256,8 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
       const names = await fs.readdir(directory);
       for (const name of names.filter(n => n.endsWith('.transaction.json'))) {
         let transaction;
-        // 読めない記録は、どのスレッドのものか分からないため残す。
-        try { transaction = await json(name); validateTransaction(transaction); } catch { warning(name); continue; }
+        // 壊れた記録は、どのスレッドのものか分からないため残す。
+        try { transaction = await json(name); validateTransaction(transaction); } catch (error) { skipUnusable(error, name); continue; }
         if (transaction.thread !== thread) continue;
         for (const image of transaction.images) images.add(image.id);
         files.add(transaction.binding).add(name);
@@ -255,7 +270,7 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
       }
       // 対応表に無い公開済みの画像は、管理情報のスレッド ID で見つける。
       for (const name of names.filter(n => UUID.test(n.slice(0, -5)) && n.endsWith('.json'))) {
-        try { if ((await json(name)).thread === thread) images.add(name.slice(0, -5)); } catch { warning(name); }
+        try { if ((await json(name)).thread === thread) images.add(name.slice(0, -5)); } catch (error) { skipUnusable(error, name); }
       }
       const record = { thread, images: [...images], files: [...files] };
       const recordName = thread + REMOVAL_SUFFIX;

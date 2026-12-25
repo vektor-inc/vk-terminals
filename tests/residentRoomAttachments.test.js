@@ -535,3 +535,58 @@ test('#817 本文の有無を確かめられない間は、削除の記録を残
   time += 60000; await next.room.pump();
   assert.deepEqual(await namesWith(f, made.thread, made.sent), []);
 });
+
+// 指定したファイルへの操作だけを、一時的な入出力の失敗にする。
+function breakFile(t, method, file) {
+  const original = fs[method];
+  return t.mock.method(fs, method, async (target, ...rest) => { if (target === file) throw Object.assign(new Error('EIO'), { code: 'EIO' }); return original(target, ...rest); });
+}
+
+test('#817 添付の取り消しで原画像を消せないときは、縮小画像と管理情報を残して下書きを保つ', async t => {
+  const f = await fixture(t), image = await f.add();
+  const mock = breakFile(t, 'unlink', path.join(f.folder, image.id + '.png'));
+  await assert.rejects(f.attachments.cancel(image.id), /EIO/);
+  mock.mock.restore();
+  const [draft] = await f.attachments.draftList();
+  assert.equal(draft.id, image.id);
+  assert.match(draft.thumbnail, /^data:image\/png;base64,./);
+  assert.equal((await namesWith(f, image.id)).length, 3);
+});
+
+test('#817 添付の取り消しで原画像を消せたら、ほかのファイルが残っても下書き一覧から外す', async t => {
+  let time = Date.now();
+  const f = await fixture(t, { now: () => time, warn() {} }), image = await f.add();
+  const mock = breakFile(t, 'unlink', path.join(f.folder, image.id + '.thumb'));
+  await f.attachments.cancel(image.id);
+  mock.mock.restore();
+  assert.deepEqual(await f.attachments.draftList(), []);
+  assert.ok(!(await namesWith(f, image.id)).includes(image.id + '.png'));
+  time += 2 * 86400000; await f.attachments.initialize();
+  assert.deepEqual(await namesWith(f, image.id), []);
+});
+
+for (const kind of ['管理情報', '取引記録']) test(`#817 ${kind}を一時的に読めないときは、削除を失敗にしてスレッドを残す`, async t => {
+  const f = await fixture(t), app = await roomWithAttachments(t, f);
+  const made = await threadWithImages(app);
+  let file = path.join(f.folder, made.sent + '.json');
+  if (kind === '取引記録') {
+    // 中断した公開が残した取引記録（どのスレッドのものかは、読むまで分からない）。
+    file = path.join(f.folder, '00000000-0000-4000-8000-0000000000aa.transaction.json');
+    await fs.writeFile(file, '{}', { mode: 0o600 });
+  }
+  const mock = breakFile(t, 'open', file);
+  assert.equal((await app.room.remove(made.thread)).reason, 'delete-failed');
+  mock.mock.restore();
+  assert.equal((await app.room.list()).threads.length, 1);
+  assert.equal((await app.room.remove(made.thread)).ok, true);
+  assert.deepEqual(await namesWith(f, made.sent, made.draft, made.thread), []);
+});
+
+test('#817 画像の検査を待つ間に削除され、検査も失敗した取り込みには、見つからないと返す', async t => {
+  let during = null;
+  const f = await fixture(t);
+  const app = await roomWithAttachments(t, f, { decode: async bytes => { if (during) { await during(); throw new Error('decode rejected'); } return { ...inspectImage(bytes), thumbnail: PNG.toString('base64') }; } });
+  const made = await app.room.post({ author: { kind: 'human' }, text: '相談' });
+  during = () => app.room.remove(made.thread);
+  assert.match((await app.room.importAttachment({ thread: made.thread, name: 'a.png', bytes: PNG })).message, /指定したスレッドが見つかりません/);
+});

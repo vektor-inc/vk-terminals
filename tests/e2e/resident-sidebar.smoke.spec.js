@@ -3316,7 +3316,7 @@ for (const width of [1400, 600]) {
   });
 }
 
-withApp('E05', () => launch([]), async ({ win }) => {
+withApp('E05', () => launch([], { isolatedProfile: true }), async ({ win }) => {
   // @title 見守り札の有無でペイン番号の表示幅を切り替える
   // @check 386〜420px は見守り中だけ番号を隠し、385px 以下は常に隠す。
   await playwright.step('見守り札のあるヘッダーだけ420px以下でペイン番号を隠す', async () => {
@@ -3344,19 +3344,20 @@ withApp('E05', () => launch([]), async ({ win }) => {
   await resetSidebarFixture(win);
 
   // @title 常駐カードの見守り行と操作ボタンの余白
-  // @check ボタンは名前の行に固定し、見守り解除で元の高さへ戻す。
+  // @check #787 異常・入力待ちのペインボタンと失敗の文を離し、最終行の下にもカード内の最大間隔以上の余白を保つ。
   await playwright.step('見守り行があってもボタンは名前の行に残り、hiddenでは余白が残らない', async () => {
     // 所属はすべて同じ常駐エージェント。名前・補足・見守り札を同じ箱で検証する。
-    for (const kind of ['watch-only', 'role', 'error', 'failure-only', 'role-failure', 'error-failure', 'watch-failure', 'role-watch-failure', 'error-watch-failure']) {
+    for (const kind of ['idle', 'error-only', 'error-no-pane-failure', 'waiting', 'waiting-watch', 'waiting-failure', 'waiting-watch-failure', 'watch-only', 'role', 'error', 'failure-only', 'role-failure', 'error-failure', 'watch-failure', 'role-watch-failure', 'error-watch-failure']) {
       const hasFailure = kind.includes('failure');
-      const hasWatch = !hasFailure || kind.includes('watch');
+      const hasWatch = kind.includes('watch') || ['role', 'error'].includes(kind);
+      const hasPane = !kind.includes('no-pane');
       const state = { id: 'f1', status: kind.startsWith('error') ? 'error' : 'running',
-        error: kind.startsWith('error') ? '接続を確認してください' : '', termId: 't9', liveConfirmed: true, watchingPanes: [] };
+        error: kind.startsWith('error') ? '接続を確認してください' : '', termId: hasPane ? 't9' : null, liveConfirmed: true, watchingPanes: [] };
       await mountFakeSidebar(win, {
         state,
-        pane: { displayStatus: 'idle' }, agents: [{ id: 'f1', name: 'Watcher', role: kind.startsWith('role') ? '実装担当' : '' }],
+        pane: { displayStatus: kind.startsWith('waiting') ? 'waiting' : 'idle' }, agents: [{ id: 'f1', name: 'Watcher', role: kind.startsWith('role') ? '実装担当' : '' }],
       });
-      await win.evaluate(state => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(state); }, state);
+      await win.evaluate(state => { window.__fake.calls.paneReady = !!state.termId; window.__fake.mount.applyChanged(state); }, state);
       const target = win.locator('#fake-sidebar-root .resident-card');
       await expect(target.locator('.resident-card-sub')).toBeVisible({ visible: kind.startsWith('error') });
       const measure = () => target.evaluate(el => {
@@ -3382,8 +3383,13 @@ withApp('E05', () => launch([]), async ({ win }) => {
         const gaps = edges.slice(1).map((edge, i) => edge.top - edges[i].bottom);
         const failure = el.querySelector('.resident-card-failure');
         const sub = el.querySelector('.resident-card-sub');
-        return { height: el.getBoundingClientRect().height, buttonTop: button.top,
-          shown: el.classList.contains('is-shown'), maxGap: Math.max(...gaps), gaps,
+        const watch = el.querySelector('.pane-watch-card');
+        return { paneLabel: pane.classList.contains('has-label'),
+          paneFailureGap: !pane.classList.contains('has-label') || failure.hidden ? null : failure.getBoundingClientRect().top - pane.getBoundingClientRect().bottom,
+          watchFailureGap: watch.hidden || failure.hidden ? null : failure.getBoundingClientRect().top - watch.getBoundingClientRect().bottom,
+          padding: getComputedStyle(el).padding,
+          height: el.getBoundingClientRect().height, buttonTop: button.top,
+          shown: el.classList.contains('is-shown'), maxGap: Math.max(0, ...gaps), gaps,
           subLineGap: sub.hidden ? null : ink(sub).lineGap,
           failureLineGap: failure.hidden ? null : ink(failure).lineGap,
           subFailureGap: failure.hidden || sub.hidden ? null : ink(failure).top - ink(sub).bottom,
@@ -3406,15 +3412,19 @@ withApp('E05', () => launch([]), async ({ win }) => {
         if (hasWatch) await expect(target.locator('.pane-watch-card')).toBeVisible();
         else await expect(target.locator('.pane-watch-card')).toBeHidden();
         const watched = await measure();
-        // 旧指定も同じ描画環境で測り、修正前後の比較値を残す。
-        await target.locator('.resident-card-failure').evaluate(el => { el.style.margin = '4px 0 0'; });
-        const old = await measure();
-        await target.locator('.resident-card-failure').evaluate(el => el.style.removeProperty('margin'));
-        console.log('watch card spacing (px)', { kind, shown, old, watched });
+        console.log('watch card spacing (px)', JSON.stringify({ kind, shown, watched }));
         expect(watched.shown).toBe(shown);
-        expect(watched.bottom).toBeGreaterThanOrEqual(watched.maxGap);
-        if (hasFailure && !hasWatch && watched.subLineGap !== null) {
-          expect(watched.subFailureGap).toBeGreaterThan(Math.max(watched.subLineGap, watched.failureLineGap));
+        expect.soft(watched.bottom, `${kind}: 下の余白 >= 最大間隔 ${watched.maxGap}px`).toBeGreaterThanOrEqual(watched.maxGap);
+        if (watched.paneFailureGap !== null) {
+          expect.soft(watched.paneFailureGap, `${kind}: ボタンと失敗の文は8px以上`).toBeGreaterThanOrEqual(8);
+        }
+        if (hasFailure && hasWatch) expect(watched.watchFailureGap).toBe(6);
+        if (kind === 'idle') {
+          expect(watched.height).toBe(38);
+          expect(watched.padding).toBe('6px 8px');
+        }
+        if (hasFailure && !hasWatch && !watched.paneLabel && watched.subLineGap !== null) {
+          expect.soft(watched.subFailureGap, `${kind}: 補足と失敗の文は行間より広い`).toBeGreaterThan(Math.max(watched.subLineGap, watched.failureLineGap));
         }
         expect(watched.buttonTop).toBe(before.buttonTop);
         expect(watched.below).toBeLessThan(0);
@@ -3533,7 +3543,7 @@ runGroup('E35', '自動終了と手動操作の入力先', 360_000);
 runGroup('E36', '狭幅でのフォーカス', 240_000);
 runGroup('E37', 'API追加時の入力先', 240_000);
 
-withApp('E05', () => launch([]), async ({ win }) => {
+withApp('E05', () => launch([], { isolatedProfile: true }), async ({ win }) => {
   // @title カード全体のクリック範囲と停止操作の分離
   // @check CSS の疑似要素による実際のヒット領域と hidden の表示を確認する。
   await playwright.step('2行目から相談ルームを開き、停止ボタンでは開かない', async () => {

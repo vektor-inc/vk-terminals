@@ -2261,8 +2261,9 @@ button.sidebar-section-header:hover {
   word-break: auto-phrase;
 }
 /* 札がないときも、補足と失敗の文を行間より広く離す。 */
-.resident-card-sub:where(:not([hidden])) + .pane-watch-card[hidden] + .resident-card-failure {
-  margin-top: 4px;
+.resident-card-pane.has-label + .pane-watch-card[hidden] + .resident-card-failure,
+.resident-card-sub:not([hidden]) + .resident-card-pane:not(.has-label) + .pane-watch-card[hidden] + .resident-card-failure {
+  margin-top: 8px;
 }
 .resident-card-failure[hidden] {
   display: none;
@@ -5390,6 +5391,8 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   height: auto;
   min-height: 24px;
 }
+
+.resident-card:has(> .resident-card-pane.has-label) { padding-bottom: 8px; }
 
 /* 失敗の文が補足や見守り札の前に割り込まないよう、行は DOM 順に並べる。 */
 .resident-card-failure { margin-bottom: 10px; }

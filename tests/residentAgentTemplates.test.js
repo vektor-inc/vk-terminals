@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { describeTemplates, registerTemplates } = require('../utils/residentAgentTemplates');
+const { createResidentFiles } = require('../utils/residentAgentFiles');
+const { createResidentRuntime } = require('../utils/residentAgentRuntime');
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-template-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -64,4 +66,80 @@ test('送信元が不正な登録要求は main が処理前に拒否する', ()
     assertResidentDefinitionSender() { validated = true; throw Error('sender'); },
   });
   assert.throws(() => handlers.get('resident-agents:register-templates')({}, ['design']), /sender/); assert.equal(validated, true);
+});
+
+// 実際の運用記録と起動管理を一時フォルダで使い、停止の維持と既存データを確かめる（#780）。
+function realFixture(t) {
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'resident-template-real-')));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const store = require('../utils/residentAgents').createStore(directory);
+  const files = createResidentFiles(directory);
+  const existing = { id: 'existing', name: '手動', engine: 'claude', model: '', role: '担当', persona: '丁寧', knowledge: [] };
+  assert.equal(store.save(existing).ok, true);
+  const record = { version: 1, id: existing.id, engine: 'claude', stopped: true, status: 'stopped',
+    termId: null, conversationId: '11111111-1111-4111-8111-111111111111', failures: 0, error: '', definitionHash: '' };
+  files.save(record);
+  const launches = [];
+  const options = { files, launch: async request => { launches.push(request); return { termId: String(launches.length), conversationId: null }; },
+    stop: async () => {}, restore: async () => null, screen: async () => null, alive: async () => false };
+  const definition = store.read().agents[0];
+  const assertExistingKept = () => {
+    assert.deepEqual(store.read().agents[0], definition);
+    assert.deepEqual(files.read(existing.id), record);
+  };
+  return { directory, store, files, launches, options, assertExistingKept };
+}
+
+test('登録直後・再起動後・編集保存後も「再開」まで起動せず、既存の記録を変えない', async t => {
+  const { store, files, launches, options, assertExistingKept } = realFixture(t);
+  let runtime = createResidentRuntime(options);
+  let pending, reconciles = 0, notices = 0;
+  const run = () => registerTemplates({ ids: ['development', 'design'], store, files,
+    reconcile: () => { reconciles++; pending = runtime.reconcile(store.read()); }, notify: () => notices++ });
+  const result = run();
+  assert.equal(result.ok, true); await pending;
+  assert.deepEqual([reconciles, notices], [1, 1]);
+  assert.equal(launches.length, 0);
+  assertExistingKept();
+  // 追加する人がいない再実行では、調停も通知もしない。
+  assert.equal(run().added.length, 0);
+  assert.deepEqual([reconciles, notices], [1, 1]);
+  // アプリの再起動に相当する作り直しと調停。
+  await runtime.close();
+  runtime = createResidentRuntime(options);
+  await runtime.reconcile(store.read());
+  const edited = { ...result.added[0], role: '編集後' };
+  assert.equal(store.save(edited).ok, true);
+  await runtime.reconcile(store.read(), { retryId: edited.id });
+  await runtime.tick();
+  assert.equal(launches.length, 0);
+  assertExistingKept();
+  await runtime.resume(edited.id);
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].agent.id, edited.id);
+  assert.equal(launches[0].agent.role, '編集後');
+  assertExistingKept();
+  await runtime.close();
+});
+
+for (const failure of ['停止記録', '定義']) test(`${failure}の書き込みに失敗したら調停も通知もせず、既存の定義と記録を変えない`, t => {
+  const { directory, store, files, assertExistingKept } = realFixture(t);
+  const original = fs.renameSync;
+  const states = path.join(directory, 'resident-agents');
+  const definitions = path.join(directory, 'resident-agents.json');
+  let stateWrites = 0, injected = 0;
+  // 停止記録は2人目で失敗させ、途中まで書けた場合を再現する。
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if ((failure === '停止記録' && path.dirname(to) === states && ++stateWrites === 2) || (failure === '定義' && to === definitions)) {
+      injected++; throw new Error('disk failure');
+    }
+    return original(from, to);
+  });
+  const result = registerTemplates({ ids: ['development', 'design'], store, files,
+    reconcile() { assert.fail('調停しない'); }, notify() { assert.fail('通知しない'); } });
+  mock.mock.restore();
+  assert.equal(injected, 1);
+  assert.equal(result.ok, false);
+  assert.equal(store.read().agents.length, 1);
+  assertExistingKept();
 });

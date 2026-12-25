@@ -35,13 +35,13 @@
         const dirty = () => draft && (JSON.stringify(draft) !== baseline || customModel !== baselineCustomModel);
         const message = (text, error = false) => { status.textContent = text; status.classList.toggle('ok', Boolean(text) && !error); status.classList.toggle('err', Boolean(text) && error); };
         // 確認も共通の重なり順・フォーカス管理を使い、Esc は最前面だけを閉じる。
-        function confirm(title, body, choices, configure = null) {
+        function confirm(title, body, choices, { configure = null, initialKey = choices[0][0], className = '' } = {}) {
           if (confirming) return Promise.resolve('cancel');
           const opener = document.activeElement;
           confirming = true;
           return new Promise(resolve => {
             const cover = document.createElement('div');
-            cover.className = 'confirm-overlay resident-confirm';
+            cover.className = `confirm-overlay resident-confirm ${className}`.trim();
             cover.innerHTML = '<div class="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="resident-confirm-title" aria-describedby="resident-confirm-body"><h2 class="confirm-title" id="resident-confirm-title"></h2><p class="confirm-message" id="resident-confirm-body"></p><div class="confirm-actions"></div></div>';
             cover.querySelector('h2').textContent = title;
             // 段落の余白を個別に指定し、名前も HTML として解釈せず表示する。
@@ -65,7 +65,7 @@
             if (configure) configure(messageBody, buttons, close);
             document.body.append(cover);
             const undoEscape = escapeLayers.register(() => close('cancel'));
-            const undoTrap = focusTraps.activate(cover.firstElementChild, { initialFocus: buttons[0] });
+            const undoTrap = focusTraps.activate(cover.firstElementChild, { initialFocus: buttons[choices.findIndex(([key]) => key === initialKey)] });
             function close(key) {
               undoEscape(); undoTrap(); cover.remove(); confirming = false;
               // 確認を閉じたら、背後の操作元へ戻してフォーカスの消失を防ぐ。
@@ -280,9 +280,9 @@
         addButton.onclick = () => {
           const blank = draft && !agents.some(a => a.id === draft.id) && !draft.name && !draft.role && !draft.persona && !draft.model && !customModel && draft.engine === 'claude' && !draft.knowledge.length;
           return transition(async () => {
-            const choice = await confirm('常駐エージェントを追加', '追加方法を選んでください。', [['cancel', 'キャンセル'], ['templates', 'テンプレートから選ぶ'], ['blank', 'ゼロから作る']]);
+            const choice = await confirm('常駐エージェントを追加', '追加方法を選んでください。', [['templates', 'テンプレートから選ぶ'], ['blank', 'ゼロから作る'], ['cancel', 'キャンセル']], { initialKey: 'cancel', className: 'resident-choice' });
             if (choice === 'blank') {
-              select({ id: crypto.randomUUID(), engine: 'claude', model: '', name: '', role: '', persona: '', knowledge: [] });
+              select({ id: crypto.randomUUID(), engine: 'claude', model: '', name: '', role: '', persona: '', knowledge: [] }, true);
               editor.querySelector('#resident-name').focus();
             } else if (choice === 'templates') await addTemplates();
           }, false, blank);
@@ -297,28 +297,33 @@
           finally { setBusy(false); }
           const existing = new Set(latest.agents.map(a => a.name.trim().toLowerCase()));
           const selected = new Set(templates.filter(t => !existing.has(t.name.trim().toLowerCase())).map(t => t.id));
-          const choice = await confirm('テンプレートから選ぶ', '', [['cancel', 'キャンセル'], ['add', '追加する']], (body, buttons) => {
-            const guidance = document.createElement('span');
-            guidance.textContent = '停止した状態で登録します。使うにはこの画面を閉じ、サイドバーの「常駐エージェント（β）」で「再開」を押してください。';
-            body.append(guidance);
+          const guidance = '停止した状態で登録します。使うにはこの画面を閉じ、サイドバーの「常駐エージェント（β）」で「再開」を押してください。';
+          const choice = await confirm('テンプレートから選ぶ', guidance, [['cancel', 'キャンセル'], ['add', '追加する']], { configure: (body, buttons) => {
+            // 案内だけをダイアログの説明にするため、選択肢は本文の外へ置く。
+            const members = group(body.parentElement, '追加するメンバー'); members.className = 'resident-template-group';
+            body.after(members);
             for (const template of templates) {
               const row = document.createElement('label'); row.className = 'resident-template-option';
               const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.value = template.id;
               checkbox.disabled = existing.has(template.name.trim().toLowerCase()); checkbox.checked = !checkbox.disabled;
-              const text = document.createElement('span'); text.textContent = template.name;
+              const text = document.createElement('span');
+              const name = document.createElement('span'); name.id = `resident-template-name-${template.id}`; name.textContent = template.name;
               const detail = document.createElement('small'); detail.id = `resident-template-${template.id}`;
               detail.textContent = template.summary + (checkbox.disabled ? '（同じ名前が登録済みのため追加できません）' : '');
+              // 行全体を label にしたまま、要約が名前にも読まれないようにする。
+              checkbox.setAttribute('aria-labelledby', name.id);
               checkbox.setAttribute('aria-describedby', detail.id);
               checkbox.onchange = () => { if (checkbox.checked) selected.add(template.id); else selected.delete(template.id); update(); };
-              text.append(detail); row.append(checkbox, text); body.append(row);
+              text.append(name, detail); row.append(checkbox, text); members.append(row);
             }
-            const reason = document.createElement('span'); reason.setAttribute('role', 'status'); body.append(reason);
+            const reason = document.createElement('p'); reason.className = 'resident-template-reason'; reason.setAttribute('role', 'status');
+            members.after(reason);
             function update() {
               buttons[1].disabled = !selected.size;
               reason.textContent = selected.size ? '' : (templates.every(t => existing.has(t.name.trim().toLowerCase())) ? '全員が登録済みです。' : '1人以上選んでください。');
             }
             update();
-          });
+          } });
           if (choice !== 'add' || !selected.size) return;
           setBusy(true);
           try {

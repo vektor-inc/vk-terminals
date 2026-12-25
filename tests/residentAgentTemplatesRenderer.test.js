@@ -71,3 +71,35 @@ test('全員登録済みでは選択不可の理由を出して登録しない',
   assert.ok([...s.doc.querySelectorAll('input[type=checkbox]')].every(b => b.disabled));
   assert.match(s.doc.querySelector('.resident-confirm').textContent, /全員が登録済み/);
 });
+test('追加方法は見た目の順に並べ、最初のフォーカスはキャンセルに置く', async t => {
+  const s = await screen(t); await s.click('追加');
+  assert.deepEqual([...s.doc.querySelectorAll('.resident-choice .confirm-actions button')].map(b => b.textContent), ['テンプレートから選ぶ', 'ゼロから作る', 'キャンセル']);
+  assert.equal(s.doc.activeElement.textContent, 'キャンセル');
+});
+test('白紙の下書きは未保存として扱い、閉じると確認する', async t => {
+  const s = await screen(t); await s.click('追加'); await s.click('ゼロから作る');
+  assert.match(s.doc.querySelector('.resident-list button').textContent, /未保存/);
+  await s.click('閉じる'); assert.match(s.doc.querySelector('#resident-confirm-title').textContent, /未保存/);
+  await s.click('キャンセル'); assert.ok(s.doc.querySelector('#resident-name'));
+  // 「追加」を押し直すときは、白紙なので未保存の確認を挟まない。
+  await s.click('追加'); assert.equal(s.doc.querySelector('#resident-confirm-title').textContent, '常駐エージェントを追加');
+});
+test('テンプレートの選択肢は群の名前を持ち、各欄の名前と説明を分ける', async t => {
+  const s = await screen(t); await s.click('追加'); await s.click('テンプレートから選ぶ');
+  const dialog = s.doc.querySelector('.resident-confirm [role=alertdialog]');
+  const description = s.doc.getElementById(dialog.getAttribute('aria-describedby'));
+  assert.match(description.textContent, /^停止した状態で登録します。/);
+  assert.doesNotMatch(description.textContent, /開発担当/);
+  assert.equal(description.querySelector('input'), null);
+  assert.equal(dialog.querySelector('fieldset > legend').textContent, '追加するメンバー');
+  const templates = require('../utils/residentAgentTemplates').describeTemplates();
+  const rows = [...dialog.querySelectorAll('fieldset > label')];
+  assert.equal(rows.length, templates.length);
+  rows.forEach((row, i) => {
+    const box = row.querySelector('input');
+    assert.equal(s.doc.getElementById(box.getAttribute('aria-labelledby')).textContent, templates[i].name);
+    assert.equal(s.doc.getElementById(box.getAttribute('aria-describedby')).textContent, templates[i].summary);
+  });
+  // 要約の位置を押しても、行のチェックが切り替わる。
+  rows[0].querySelector('small').click(); assert.equal(rows[0].querySelector('input').checked, false);
+});

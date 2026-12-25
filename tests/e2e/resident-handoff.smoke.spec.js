@@ -524,7 +524,7 @@ test('完了印が無い応答では確定しない', async () => {
 });
 
 // @title 常駐エージェントの会話の引き継ぎ（停止の帯の「設定を開く」）
-// @check アプリ内ブラウザを閉じていても、「設定を開く」で設定画面が開き、「設定」タブの「常駐エージェント」の項目が見える位置に出てフォーカスが当たる。
+// @check アプリ内ブラウザを閉じていても、「設定を開く」で設定画面が開き、「設定」タブの「常駐エージェント（β）」の項目が見える位置に出てフォーカスが当たる。
 test('停止の帯の「設定を開く」は、アプリ内ブラウザが閉じていても設定画面を開き、引き継ぐタイミングの項目へ移す', async () => {
   let running;
   try {
@@ -539,7 +539,7 @@ test('停止の帯の「設定を開く」は、アプリ内ブラウザが閉�
     await win.getByRole('button', { name: '設定を開く' }).click();
     await expect(win.locator('.settings-modal')).toBeVisible();
     const field = win.getByLabel('新しい会話へ自動で引き継ぐタイミング', { exact: true });
-    await expect(win.locator('.settings-modal').getByText('常駐エージェント', { exact: true }).first()).toBeVisible();
+    await expect(win.locator('.settings-modal').getByText('常駐エージェント（β）', { exact: true }).first()).toBeVisible();
     await expect(field).toBeVisible();
     await expect(field).toBeInViewport();
     await expect(field).toBeFocused();

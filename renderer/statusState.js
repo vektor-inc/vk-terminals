@@ -22,6 +22,7 @@ function isResizeRedrawOnly({ now, resizeRedrawAt }) {
 // deriveStatus: waiting / running / idle を純粋に判定する。
 function deriveStatus({
   localWaiting,
+  suppressWaiting,
   externalWaiting,
   now,
   lastOutputTime,
@@ -29,7 +30,7 @@ function deriveStatus({
   runningIdleTimeoutMs,
   runningInputGuardMs,
 }) {
-  if (localWaiting || externalWaiting) return 'waiting';
+  if (!suppressWaiting && (localWaiting || externalWaiting)) return 'waiting';
   const recentOutput = now - (lastOutputTime || 0) <= runningIdleTimeoutMs;
   const recentInput = now - (lastInputTime || 0) <= runningInputGuardMs;
   return (recentOutput && !recentInput) ? 'running' : 'idle';
@@ -47,20 +48,42 @@ function isManagedPaneState({ apiUrl } = {}) {
 }
 
 // apiUrl がある管理ペインは、外部権威または TUI 構造で確定できる待ちだけを表示する。
-function deriveDisplayWaiting({ localWaiting, structuralWaiting, externalWaiting, apiUrl }) {
+function deriveDisplayWaiting({ localWaiting, structuralWaiting, externalWaiting, apiUrl, suppressWaiting }) {
+  if (suppressWaiting) return false;
   const managed = isManagedPaneState({ apiUrl });
   return !!externalWaiting || (managed ? !!structuralWaiting : !!localWaiting);
 }
 
 // 管理ペインは表示上の待ち、非管理ペインは従来のローカル待ちの立ち上がりで鳴らす。
-function shouldBeepForPaneWaiting({ apiUrl, waitingBefore, waiting, displayWaitingBefore, displayWaiting }) {
+function shouldBeepForPaneWaiting({ apiUrl, waitingBefore, waiting, displayWaitingBefore, displayWaiting, suppressWaiting }) {
+  if (suppressWaiting) return false;
   const managed = isManagedPaneState({ apiUrl });
   return managed
     ? !displayWaitingBefore && !!displayWaiting
     : !waitingBefore && !!waiting;
 }
 
+// 通知の基準記録は指定中も更新し、解除自体を新しい待機と取り違えない。
+function shouldNotifyPaneWaiting(current, previous) {
+  return !current?.suppressWaiting && !previous?.suppressWaiting;
+}
+
+// 公開値だけを抑え、安全確認に使う元の待機情報は変更しない。
+function publicPaneState(state) {
+  if (!state?.suppressWaiting) return state;
+  const status = deriveStatus({ ...state, suppressWaiting: true, now: Date.now(),
+    runningIdleTimeoutMs: 1500, runningInputGuardMs: 200 });
+  return { ...state, waiting: false, externalWaiting: false, structuralWaiting: false, displayWaiting: false,
+    status: state.status === 'waiting' ? status : state.status,
+    displayStatus: state.displayStatus === 'waiting' ? (state.backgroundWorkRunning ? 'running' : status) : state.displayStatus };
+}
+function publicPaneStates(states) {
+  return Object.fromEntries(Object.entries(states).map(([id, state]) => [id, publicPaneState(state)]));
+}
+
 return {
+  publicPaneStates,
+  shouldNotifyPaneWaiting,
   RESIZE_REDRAW_WINDOW_MS,
   isResizeRedrawOnly,
   deriveStatus,

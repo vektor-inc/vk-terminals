@@ -40,7 +40,7 @@ test('確認は人数・名前・同名説明・起動手順の順に並び、�
   assert.equal(paragraphs[0], '次の1人を、役割・ペルソナ・知識を入れた状態で追加します。');
   assert.equal(paragraphs[1], '<b>新規</b>');
   assert.equal(paragraphs[2], '『登録済み』は同じ名前の常駐エージェントがすでにあるため、追加しません。今の内容はそのまま残ります。');
-  assert.equal(paragraphs[3], '追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。');
+  assert.equal(paragraphs[3], '追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント（β）」で使うメンバーの「再開」を押して起動してください。');
   assert.equal(body.children.length, 4);
   assert.equal(body.querySelectorAll(':scope > span').length, 4);
   assert.equal(body.children[1].className, 'resident-confirm-names');
@@ -53,7 +53,7 @@ test('全員追加の確認は同名説明を省き、名前の次に起動手�
   assert.deepEqual([...body.children].map(span => span.textContent), [
     '次の2人を、役割・ペルソナ・知識を入れた状態で追加します。',
     '<b>新規</b>、登録済み',
-    '追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。',
+    '追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント（β）」で使うメンバーの「再開」を押して起動してください。',
   ]);
   assert.equal(body.children[1].className, 'resident-confirm-names');
   assert.equal(body.querySelector('b'), null);
@@ -96,6 +96,6 @@ for (const count of [0, 1]) test(`完了文は実際の追加人数と画面を�
   const added = count ? [{ id: 'new', engine: 'claude', model: '', name: '新規', role: '', persona: '', knowledge: [] }] : [];
   const ui = await screen(t, { result: { ok: true, agents: added, added, missing: false } }); await ui.confirm();
   assert.equal(ui.document.querySelector('[role="status"]').textContent, count
-    ? 'チームを1人追加しました。停止した状態で登録しています。この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。'
+    ? 'チームを1人追加しました。停止した状態で登録しています。この画面を閉じて、サイドバーの「常駐エージェント（β）」で使うメンバーの「再開」を押して起動してください。'
     : 'チームは2人ともすでに登録されています。追加したものはありません。');
 });

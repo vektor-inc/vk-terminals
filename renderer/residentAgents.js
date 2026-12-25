@@ -19,7 +19,7 @@
         let confirming = false;
         const overlay = document.createElement('div');
         overlay.className = 'settings-overlay resident-overlay';
-        overlay.innerHTML = '<div class="settings-modal resident-modal" role="dialog" aria-modal="true" aria-labelledby="resident-title" tabindex="-1"><header><h2 id="resident-title">常駐エージェントの定義</h2><button type="button" class="resident-close settings-secondary-button">閉じる</button></header><div class="resident-layout"><nav aria-label="常駐エージェントの一覧"><button type="button" class="resident-add settings-secondary-button">追加</button><div class="resident-list"></div></nav><div class="resident-editor"></div></div><p class="settings-msg" role="status"></p></div>';
+        overlay.innerHTML = '<div class="settings-modal resident-modal" role="dialog" aria-modal="true" aria-labelledby="resident-title" tabindex="-1"><header><h2 id="resident-title">常駐エージェント（β）の定義</h2><button type="button" class="resident-close settings-secondary-button">閉じる</button></header><div class="resident-layout"><nav aria-label="常駐エージェントの一覧"><button type="button" class="resident-add settings-secondary-button">追加</button><div class="resident-list"></div></nav><div class="resident-editor"></div></div><p class="settings-msg" role="status"></p></div>';
         document.body.append(overlay);
         const modal = overlay.firstElementChild;
         const list = modal.querySelector('.resident-list');
@@ -301,13 +301,13 @@
                 { text: added.map(a => a.name).join('、'), className: 'resident-confirm-names' },
               ];
               if (skipped.length) body.push({ text: `${skipped.map(a => `『${a.name}』`).join('、')}は同じ名前の常駐エージェントがすでにあるため、追加しません。今の内容はそのまま残ります。` });
-              body.push({ text: '追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。' });
+              body.push({ text: '追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント（β）」で使うメンバーの「再開」を押して起動してください。' });
               if (await confirm(`${presets.groupLabel}を追加しますか？`, body, [['cancel', 'キャンセル'], ['add', '追加する']], true) !== 'add') return;
               const result = await ipc.invoke('resident-agents:register-presets', presets.id);
               if (!result.ok) { message(`${presets.groupLabel}を追加できませんでした。${result.error || 'もう一度お試しください。'}`, true); return; }
               agents = result.agents;
               select(result.added[0] || agents.find(a => a.id === draft?.id) || agents[0]);
-              message((result.added.length ? `${presets.groupLabel}を${result.added.length}人追加しました。停止した状態で登録しています。この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。` : `${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`) + (result.missing ? '知識の場所が見つからないメンバーがいます。各メンバーの「知識」を確認してください。' : ''));
+              message((result.added.length ? `${presets.groupLabel}を${result.added.length}人追加しました。停止した状態で登録しています。この画面を閉じて、サイドバーの「常駐エージェント（β）」で使うメンバーの「再開」を押して起動してください。` : `${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`) + (result.missing ? '知識の場所が見つからないメンバーがいます。各メンバーの「知識」を確認してください。' : ''));
               focusBeforeBusy = list.querySelector('[aria-current="true"]') || presetButton;
             } catch { message(`${presets.groupLabel}を追加できませんでした。もう一度お試しください。`, true); }
             finally { setBusy(false); }

@@ -17,6 +17,7 @@
 - [ 仕様変更 ] 常駐ペインでは編集やサブエージェントの起動をせず、作業は作業ペインで行い、開始報告と結論を相談ルームへ投稿する方式に変更（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
 
 - [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）
+- [ 仕様変更 ] 常駐エージェントの画面名に β を付けて実験段階であることを表示し、サイドバーの最小幅を 240px から 280px に拡大（[#809](https://github.com/vektor-inc/vk-terminals/issues/809)）
 - [ 開発環境 ] E2E のアプリ起動を使い回し、画面を起動せず確かめられる確認を単体テストへ移して、全件実行の起動回数を削減（[#791](https://github.com/vektor-inc/vk-terminals/issues/791)）
 
 - [ 不具合修正 ] Codex が質問の回答を待っているのに処理中へ戻る問題を修正（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
@@ -28,6 +29,8 @@
 - [ 不具合修正 ] AI の作業中に過去の会話や利用者の発言へ反応して入力待ち表示と通知音が繰り返される問題を修正（[#789](https://github.com/vektor-inc/vk-terminals/issues/789)）
 
 - [ 不具合修正 ] ペインの幅を縮めたときに右側へ古い文字や全角文字の断片が残る問題を修正（[#798](https://github.com/vektor-inc/vk-terminals/issues/798)）
+
+- [ 不具合修正 ] 人の入力を待たないペインでも、流れた記録の「承認待ち」などの語で「入力待ち」の表示が付いたままになる問題を、ペインごとに入力待ちを出さない API 指定（`suppressWaiting`）を追加して修正（[#808](https://github.com/vektor-inc/vk-terminals/issues/808)）
 
 - [ 開発環境 ] Linux の protected-sync テストで能力 API の確認が失敗する問題を修正（[#775](https://github.com/vektor-inc/vk-terminals/issues/775)）
 

@@ -30,7 +30,7 @@ for (const duplicate of [false, true]) test(`一括追加・再実行・キャ�
     await open(win); const modal = win.locator('.resident-modal'); const add = modal.locator('.resident-presets-add');
     if (!duplicate) await expect(modal.locator('.resident-empty')).toContainText('5人をまとめて登録');
     // 確認のキャンセルと Escape では保存せず、操作元へ戻す。
-    await add.click(); await expect(confirm(win)).toContainText('追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。');
+    await add.click(); await expect(confirm(win)).toContainText('追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント（β）」で使うメンバーの「再開」を押して起動してください。');
     if (duplicate) await expect(confirm(win)).toContainText('Member 0』は同じ名前');
     await win.keyboard.press('Escape'); await expect(add).toBeFocused();
     expect(JSON.parse(fs.readFileSync(path.join(tmpHome, '.vk-terminals/resident-agents.json'))).agents).toHaveLength(duplicate ? 1 : 0);
@@ -43,7 +43,7 @@ for (const duplicate of [false, true]) test(`一括追加・再実行・キャ�
     await win.keyboard.press('Escape'); await expect(modal.locator('#resident-name')).toHaveValue('書きかけ');
     await add.click(); await confirm(win).getByRole('button', { name: '破棄して移動', exact: true }).click();
     await confirm(win).getByRole('button', { name: '追加する', exact: true }).click();
-    await expect(modal.locator('.settings-msg')).toHaveText(`テストメンバーを${duplicate ? 4 : 5}人追加しました。停止した状態で登録しています。この画面を閉じて、サイドバーの「常駐エージェント」で使うメンバーの「再開」を押して起動してください。`);
+    await expect(modal.locator('.settings-msg')).toHaveText(`テストメンバーを${duplicate ? 4 : 5}人追加しました。停止した状態で登録しています。この画面を閉じて、サイドバーの「常駐エージェント（β）」で使うメンバーの「再開」を押して起動してください。`);
     await expect(modal.locator('[aria-current="true"]')).toBeFocused();
     await expect(modal.locator('.resident-list button')).toHaveCount(5);
     // 調停が済んだ停止カードが表示されても、追加分の CLI は一度も起動しない。

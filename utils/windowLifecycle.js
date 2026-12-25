@@ -5,7 +5,7 @@
 
 const TEXT_LIMIT = 4096;
 const TEXT_KEYS = ['taskTitle', 'apiTitle', 'apiUrl', 'apiPrUrl', 'apiPaneNote'];
-const BOOLEAN_KEYS = ['apiPrMerged', 'apiWaitingMerge', 'externalWaiting', 'createdByAutomation'];
+const BOOLEAN_KEYS = ['apiPrMerged', 'apiWaitingMerge', 'externalWaiting', 'suppressWaiting', 'createdByAutomation'];
 
 /**
  * ウィンドウが実際に閉じ終わったときにアプリ内ブラウザを破棄する。

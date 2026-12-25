@@ -84,7 +84,7 @@ test('0件のときは説明と追加の入口を出し、追加するとカー�
   try {
     const group = win.locator('#resident-agents');
     await expect(group).toBeVisible();
-    await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント');
+    await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント（β）');
     await expect(group.locator('.resident-agents-empty')).toHaveText('常駐エージェントはまだありません。名前・役割・ペルソナを決めると、相談ルームで話しかけられます。');
     // 「使い方・ヘルプ」とタスク一覧の間に置く（ヘルプがあるときはその直後、タスク一覧の直前）。
     const order = await win.evaluate(() => Array.from(document.querySelectorAll('#sidebar-menu > *')).map(el => el.id));
@@ -463,13 +463,13 @@ test = stepsFor('E05');
 
 // @title サイドバー最小幅での崩れ
 // @check 長い名前・理由・英数字でも横にはみ出さず、操作が24px以上で並ぶ。
-test('最小幅 240px でカードが横にはみ出さない', async () => {
+test('最小幅 280px でカードが横にはみ出さない', async () => {
   const longName = '非常に長い名前の常駐エージェントです' + 'abcdefghijklmnopqrstuvwxyz0123456789';
   const running = await launch([residentDefinition('a1', longName, 'RoleWithoutSpaces' + 'x'.repeat(80)), residentDefinition('b2', '和田')]);
   const { win } = running;
   try {
     await waitResidentsRunning(running, 2);
-    await win.evaluate(() => { setSidebarWidth(240); });
+    await win.evaluate(() => { setSidebarWidth(280); });
     const overflow = await win.evaluate(() => {
       const sidebar = document.querySelector('#sidebar');
       const right = sidebar.getBoundingClientRect().right;
@@ -3426,12 +3426,12 @@ withApp('E05', () => launch([]), async ({ win }) => {
   await resetSidebarFixture(win);
 
   // @title 折りたたんだ常駐見出しと件数を狭い幅でも読める
-  // @step 240px・330pxで件数なし、3種類の件数、99+を順に表示する。
+  // @step 280px・330pxで件数なし、3種類の件数、99+を順に表示する。
   // @check 題は省略されず、件数は2段目の1行、操作は同じ高さでDOM順に並ぶ。
   await playwright.step('R1: 折りたたんだ見出しの件数は独立した2段目に収まる', async () => {
     const group = win.locator('#resident-agents');
     await expect(group).toBeVisible();
-    for (const width of [240, 330]) {
+    for (const width of [280, 330]) {
       await win.evaluate(width => {
         const sidebar = document.querySelector('#sidebar');
         sidebar.style.width = `${width}px`; sidebar.style.minWidth = `${width}px`; sidebar.style.maxWidth = `${width}px`;
@@ -3463,7 +3463,7 @@ withApp('E05', () => launch([]), async ({ win }) => {
         expect(focus.extent).toBeLessThanOrEqual(0);
       }
 
-      await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント');
+      await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント（β）');
       for (const unread of ['13', '99+']) {
         await group.locator('.resident-agents-summary').evaluate((n, unread) => {
           n.replaceChildren();

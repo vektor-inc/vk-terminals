@@ -1,3 +1,4 @@
+const { shouldNotifyPaneWaiting } = require('../renderer/statusState');
 'use strict';
 
 // Web Push 通知（issue #396）の送信契機（状態が変わった瞬間の検知）と通知文面の組み立てを行う
@@ -170,7 +171,7 @@ function computeNotificationEvents({ prevSnapshot, states, excludePatterns, isFi
     const waitingFires = isFirstExternalWaitingTrue
       ? (!previous.waiting && current.waitingInternal)
       : (!previous.waiting && current.waiting);
-    if (waitingFires) {
+    if (waitingFires && shouldNotifyPaneWaiting(paneState, previous)) {
       events.push({ termId, kind: 'waiting', paneLabel: resolvePaneLabel(paneState, termId) });
     }
 
@@ -182,6 +183,7 @@ function computeNotificationEvents({ prevSnapshot, states, excludePatterns, isFi
     }
 
     nextSnapshot[termId] = {
+      ...(paneState.suppressWaiting === true ? { suppressWaiting: true } : {}),
       waiting: current.waiting,
       waitingMerge: current.waitingMerge,
       // 一度 true を観測したら以後もずっと true のまま（sticky）。false に戻っても

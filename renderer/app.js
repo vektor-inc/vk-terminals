@@ -1913,6 +1913,7 @@ function checkWaiting(paneId) {
   // 通知音を鳴らす。解除と再検知が短時間で往復してもクールダウンで抑止する。
   if (shouldBeepForPaneWaiting({
     apiUrl: t.apiUrl,
+    suppressWaiting: t.suppressWaiting,
     waitingBefore,
     waiting,
     displayWaitingBefore,
@@ -2116,7 +2117,7 @@ function recomputeStatus(paneId) {
   if (!t) return false;
   const next = deriveStatus({
     localWaiting: t.waiting,
-    externalWaiting: t.externalWaiting,
+    externalWaiting: t.externalWaiting, suppressWaiting: t.suppressWaiting,
     now: Date.now(),
     lastOutputTime: t.lastOutputTime,
     lastInputTime: t.lastInputTime,
@@ -2128,6 +2129,7 @@ function recomputeStatus(paneId) {
     backgroundWorkRunning: t.backgroundWorkRunning,
     localWaiting: displayWaiting,
     externalWaiting: false,
+    suppressWaiting: false,
     now: Date.now(),
     lastOutputTime: t.lastOutputTime,
     lastInputTime: t.lastInputTime,
@@ -2152,7 +2154,7 @@ function isPaneDisplayWaiting(t) {
   return deriveDisplayWaiting({
     localWaiting: t.waiting,
     structuralWaiting: t.structuralWaiting,
-    externalWaiting: t.externalWaiting,
+    externalWaiting: t.externalWaiting, suppressWaiting: t.suppressWaiting,
     apiUrl: t.apiUrl,
   });
 }
@@ -2332,6 +2334,7 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     // ローカル PTY 検知(waiting)と OR で status に合流する。markPaneInput / リサイズ / 再描画 /
     // 自動入力では解除されず、明示的な false push でのみ解除される。
     externalWaiting: false,
+    suppressWaiting: false,
     // status: 表示用ステータス。issue #23 で追加。
     // 初期値 'idle' は何も表示しない（.pane-status[data-status="idle"] は display:none）。
     status: 'idle',
@@ -2526,7 +2529,7 @@ VKIpc.on('terminal:pane-screen-request', (requestId, id, expected) => {
     VKIpc.send('terminal:pane-screen-response', requestId, {
       ...window.VKPaneSnapshot.capturePaneScreen(t.term),
       engine: t.engine, status: t.status || 'idle', displayStatus: t.displayStatus || 'idle',
-      waiting: t.waiting, structuralWaiting: t.structuralWaiting, externalWaiting: t.externalWaiting,
+      waiting: t.waiting, structuralWaiting: t.structuralWaiting, externalWaiting: t.externalWaiting, suppressWaiting: t.suppressWaiting,
       backgroundWorkRunning: t.backgroundWorkRunning, lastOutputTime: t.lastOutputTime,
       // 常駐エージェントの引き継ぎ（#731）が、始めてよいかの判断に使う値。入力の最後の時刻・変換中か・利用者に見えているか（しまっているペインは待たずに始める）。
       lastInputTime: t.lastInputTime, composing: t.composing === true, visible: isPaneVisibleForHandoff(t),
@@ -3185,8 +3188,9 @@ let sidebarResizeState = null;
 const DEFAULT_SIDEBAR_WIDTH = 330;
 // 下限を 200px から 240px へ引き上げた（issue vk-orchestrator#470）。200px まで縮められると
 // タスク編集パネルのプルダウンが 48px まで潰れ、選択中の項目が「全」の 1 文字しか読めなく
-// なるため。240px ではプルダウンが 88px となり「全体設定に」まで読める。
-const SIDEBAR_MIN_WIDTH = 240;
+// なるため。240px ではプルダウンが 88px となり「全体設定に」まで読める。さらに 240px から
+// 280px へ引き上げた（issue #809）。見出し「常駐エージェント（β）」を省略せず1行で出すため。
+const SIDEBAR_MIN_WIDTH = 280;
 migrateLegacyState();
 // null プロトタイプのため、hasOwnProperty など Object.prototype のメソッドは持たない。
 const sidebarSectionsCollapsed = readCollapsedSections();
@@ -6697,8 +6701,8 @@ function savePaneLayout() {
     taskTitle: t.taskTitle, apiTitle: t.apiTitle, apiUrl: t.apiUrl,
     apiPrUrl: t.apiPrUrl, apiPrMerged: t.apiPrMerged,
     apiWaitingMerge: t.apiWaitingMerge, apiPaneNote: t.apiPaneNote,
-    // 閉じる保護と外部からの入力待ちは、ウィンドウを作り直したときに戻すために送る（ファイルには保存しない）。
-    lock: t.lock || null, externalWaiting: t.externalWaiting === true,
+    // 閉じる保護・外部の待機情報と抑制指定を、開き直しと保持役の復元用に送る。
+    lock: t.lock || null, externalWaiting: t.externalWaiting === true, suppressWaiting: t.suppressWaiting === true,
   }));
   // 広く表示中に終了しても、次の起動で全ペインが格納されたままにならないよう前の並びを保存する。
   // 常駐ペインは並びに含めない。常駐の表示中は、表示を始める前の並びとして保存する。
@@ -10371,7 +10375,7 @@ async function initApp() {
         if (saved.resident !== true && !tree.order.includes(saved.paneId) && !tree.stashOrder.includes(saved.paneId)) tree.order.push(saved.paneId);
         await createTerminal(saved.paneId, saved.cwd, { createdByAutomation: saved.createdByAutomation === true, resident: saved.resident === true }, { id: saved.id, cwd: saved.cwd, engine: saved.engine });
         const t = terminals[saved.paneId];
-        for (const key of ['workTitle', 'workKey', 'taskTitle', 'apiTitle', 'apiUrl', 'apiPrUrl', 'apiPrMerged', 'apiWaitingMerge', 'apiPaneNote', 'externalWaiting', 'backgroundWorkRunning']) {
+        for (const key of ['workTitle', 'workKey', 'taskTitle', 'apiTitle', 'apiUrl', 'apiPrUrl', 'apiPrMerged', 'apiWaitingMerge', 'apiPaneNote', 'externalWaiting', 'suppressWaiting', 'backgroundWorkRunning']) {
           if (Object.hasOwn(saved, key)) t[key] = saved[key];
         }
         if (Object.hasOwn(saved, 'lock')) t.lock = (saved.lock && typeof saved.lock.close === 'boolean') ? { close: saved.lock.close } : null;
@@ -10579,6 +10583,7 @@ setInterval(() => {
       waiting: t.waiting,
       // externalWaiting は POST /api/set-status 由来の外部権威フラグ。
       externalWaiting: t.externalWaiting || false,
+      suppressWaiting: t.suppressWaiting === true,
       structuralWaiting: t.structuralWaiting || false,
       displayWaiting: isPaneDisplayWaiting(t),
       displayStatus: t.displayStatus || 'idle',
@@ -10846,12 +10851,13 @@ VKIpc.on('terminal:engine-changed', (termId, engine) => {
 
 // ─── Status update from main (HTTP API POST /api/set-status) ────────────────
 // 外部権威の入力待ちフラグを明示的に設定する。markPaneInput / 自動入力では解除しない。
-VKIpc.on('terminal:set-status', (termId, waiting) => {
+VKIpc.on('terminal:set-status', (termId, waiting, suppressWaiting) => {
   const paneId = Object.keys(terminals).find(k => terminals[k]?.termId === termId);
   if (!paneId) return;
   const t = terminals[paneId];
   if (!t) return;
   t.externalWaiting = !!waiting;
+  if (typeof suppressWaiting === 'boolean') t.suppressWaiting = suppressWaiting;
   recomputeStatus(paneId);
   schedulePaneLayoutSave();
 });

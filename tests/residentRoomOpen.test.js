@@ -110,3 +110,48 @@ test('U5: セッション IPC は送信元と真偽値・hidden だけを受け�
   }
   assert.deepEqual(calls, [true, false, 'hidden']);
 });
+
+// #787: 本番の入口と「しまう」の配線を使い、通知が古いカードを戻し先にしないことを確かめる。
+for (const entry of ['card', 'notification', 'row']) {
+  test(`#787 相談ルームをしまうと今回の入口に応じてフォーカスを戻す（${entry}）`, t => {
+    const { window } = new (require('jsdom').JSDOM)();
+    t.after(() => window.close());
+    const { document } = window;
+    const makeButton = () => { const button = document.createElement('button'); document.body.append(button); return button; };
+    const card = makeButton(), row = makeButton(), menu = makeButton(), elsewhere = makeButton(), hide = makeButton();
+    const input = document.createElement('textarea'); document.body.append(input);
+    let roomOptions, sidebarOptions;
+    const handlers = new Map(), requests = [], callersAtOpen = [], focusedCards = [];
+    const context = vm.createContext({
+      document, residentRoomCaller: null, residentRoomView: null, residentSidebar: null, sidebarOpen: true,
+      VKIpc: { on: (channel, handler) => handlers.set(channel, handler) }, localStorage: {},
+      VKResidentRoomView: { create(options) {
+        roomOptions = options; hide.addEventListener('click', options.onHide);
+        return { openAgent() {}, openMessage: request => requests.push(request), focusRow() { row.focus(); return true; } };
+      } },
+      createResidentSidebar(options) {
+        sidebarOptions = options;
+        return { load() {}, section: document.createElement('section'), focusCard(id) { focusedCards.push(id); card.focus(); return true; } };
+      },
+      showResidentRoom() { callersAtOpen.push(context.residentRoomCaller); input.focus(); },
+      hideResidentPane() {}, residentPaneSnapshot() {}, focusPane() {}, openResidentStopConfirmDialog() {},
+      createSidebarSectionHeader() {}, BACKGROUND_WORK_REASON: '', handleResidentAgentState() {}, refreshResidentPaneNames() {},
+    });
+    menu.id = 'menu-btn';
+    const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+    const factory = source.match(/function createResidentAgentsGroup\([^]*?\n\}/)?.[0];
+    assert.ok(factory); vm.runInContext(factory, context); context.createResidentAgentsGroup();
+
+    // カードから開いた履歴を残して別の場所へ移り、今回の入口から開く。
+    sidebarOptions.openRoom({ id: 'a' }); elsewhere.focus();
+    const request = { threadId: 'thread', messageId: 'message' };
+    if (entry === 'notification') handlers.get('resident-room:open-message')(request);
+    if (entry === 'row') roomOptions.onOpen();
+    assert.equal(document.activeElement, entry === 'card' ? elsewhere : input);
+    hide.click();
+    assert.equal(document.activeElement, entry === 'card' ? card : row);
+    assert.deepEqual(focusedCards, entry === 'card' ? ['a'] : []);
+    assert.equal(callersAtOpen.at(-1), entry === 'card' ? 'a' : null);
+    assert.deepEqual(requests, entry === 'notification' ? [request] : []);
+  });
+}

@@ -27,7 +27,7 @@
     }
     return request;
   }
-  function create({ document, ipc, storage, onOpen, onHide, confirmStop, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
+  function create({ document, ipc, storage, onOpen, onHide, confirmStop, onResume = () => {}, onShowPane = () => {}, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
     const el = (tag, className = '', text = '') => {
       const node = document.createElement(tag);
       node.className = className;
@@ -49,6 +49,10 @@
     let loadFailed = false, targetSeq = null, hintRevision = 0;
     let hintTimer = null, lastHintAnnouncement = '';
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
+    let cardAgent = null, offerRecipient = false, automaticDraft = '', pendingCard = null, guideSeen = false;
+    const GUIDE_KEY = 'resident-card-room-guide-v1';
+    try { guideSeen = !!storage?.getItem(GUIDE_KEY); } catch (_) { /* 保存を読めない環境ではこの起動の間だけ覚える。 */ }
+    let agentStates = new Map();
     const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), replyFailures = new Map(), responseFailures = new Map(), messageNodes = new Map();
     const firstUnreadBeforePost = new Map();
     try { const raw = storage?.getItem(READ_KEY); read = raw ? JSON.parse(raw) : null; } catch (_) { read = {}; } // 保存が禁止・破損でも画面を使えるようにする。
@@ -59,7 +63,7 @@
     header.append(heading, button('相談ルームをしまう', onHide));
     const layout = el('div', 'resident-room-layout');
     const aside = el('nav', 'resident-room-threads'); aside.setAttribute('aria-label', 'スレッド一覧');
-    const newButton = button(NEW, () => select(null));
+    const newButton = button(NEW, () => { clearCard(); select(null); });
     const list = el('div', 'resident-room-thread-list');
     const listNote = el('div', 'resident-room-list-note', '読み込んでいます…'); listNote.setAttribute('role', 'status');
     aside.append(newButton, list, listNote);
@@ -86,7 +90,28 @@
     const shortcut = el('span', 'resident-room-hint', /Mac/.test(globalThis.navigator?.platform || '') ? '⌘ + Enter で送信' : 'Ctrl + Enter で送信');
     actions.append(submit, shortcut); compose.append(label, suggestionList, input, hint, actions);
     compose.addEventListener('submit', event => { event.preventDefault(); post(); });
-    detail.append(detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, layout);
+    const cardStatus = el('div', 'resident-room-card-status'); cardStatus.hidden = true; cardStatus.setAttribute('role', 'status');
+    const addRecipient = button('', () => {
+      const agent = currentCardAgent();
+      if (composing || selected !== null || !agent) return;
+      if (M.cardDraft(input.value, agent.name, automaticDraft, agents).add) {
+        input.value = `@${agent.name} ` + input.value; drafts.set(null, input.value);
+        automaticDraft = '';
+      }
+      // 定義が消えて宛先を認識できなくても、押した案内はここで終了する。
+      offerRecipient = false;
+      renderCardContext(); updateHint(); input.focus();
+    }); addRecipient.hidden = true;
+    const notice = el('div', 'resident-room-guide'); notice.hidden = true;
+    notice.append(el('p', '', 'カードから相談ルームで話しかけられます。常駐ペインはカードの「ペインを表示」から開けます。'), button('閉じる', () => { notice.hidden = true; focusVisible(); }));
+    const recipientGroup = el('div', 'resident-room-recipient');
+    const recipientNote = el('p'); recipientNote.id = 'resident-room-recipient-note'; recipientNote.setAttribute('role', 'status'); input.setAttribute('aria-describedby', `${hint.id} ${recipientNote.id}`); recipientGroup.append(recipientNote, addRecipient);
+    const context = el('div', 'resident-room-compose-context');
+    context.append(cardStatus, recipientGroup);
+    const field = el('div', 'resident-room-compose-field');
+    field.append(label, suggestionList, input);
+    compose.replaceChildren(context, field, hint, actions);
+    detail.append(detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, notice, layout);
     const row = el('div', 'resident-room-row'); row.hidden = true;
     const rowButton = button('相談ルーム', onOpen, 'resident-room-open'); rowButton.id = 'resident-room-open';
     const rowTitle = el('span', 'resident-room-row-title'); const rowName = el('span', 'resident-room-row-name', '相談ルーム');
@@ -137,7 +162,13 @@
       if (messages.getClientRects && !messages.getClientRects().length) return;
       scrollPosition = messages.scrollTop; followBottom = atBottom();
     }
+    function showGuide() {
+      if (!visible || guideSeen || !agents.length || !section.isConnected || section.closest('[hidden], [inert]') || !section.getClientRects().length) return;
+      notice.hidden = false; guideSeen = true;
+      try { storage?.setItem(GUIDE_KEY, 'seen'); } catch (_) { /* 保存できない場合はこの起動の間だけ覚える。 */ }
+    }
     function restorePosition() {
+      showGuide();
       aside.scrollTop = listPosition;
       if (followBottom) bottom(); else keepPosition();
     }
@@ -223,6 +254,7 @@
     }).observe(document.body, { attributes: true, subtree: true, attributeFilter: ['inert'] });
     function showFailure(text) { setText(alert, text || ''); alert.hidden = !text; }
     function renderComposer() {
+      renderCardContext();
       // 遅れて届いた操作の応答で、読み取り失敗を新規入力へ変えない。
       if (loadFailed) return;
       const closed = M.blocked(current);
@@ -236,7 +268,7 @@
         if (!closed) return [el('p', '', '常駐同士の会話は終了しました。要返事のある常駐への返事は届きます。')];
         const nodes = [el('p', '', current.stopped ? 'このスレッドは止めました。以後の発言は記録だけで、誰にも届きません。続ける場合は、新しいスレッドを始めてください。' : `常駐同士の会話は終了しました（上限 ${current.limitReachedAtRounds || current.maxRounds} 往復）。続ける場合は、新しいスレッドを始めてください。`)];
         if (drafts.get(selected)) nodes.push(el('p', 'resident-room-draft', `下書き（未送信）: ${drafts.get(selected)}`));
-        nodes.push(button(NEW, () => select(null))); return nodes;
+        nodes.push(button(NEW, () => { clearCard(); select(null); })); return nodes;
       });
       if (closed && focusedInput) band.querySelector('button')?.focus();
       setText(title, current?.title || NEW);
@@ -336,7 +368,7 @@
         const controls = el('div', 'resident-room-actions');
         const reply = button(`${replyName}に返事を書く`, () => {
           const mention = '@' + replyName;
-          if (!M.splitMentions(input.value, agents).some(p => p.mention && p.text.toLowerCase() === mention.toLowerCase())) input.value = `${mention} ${input.value}`;
+          if (!M.hasRecipient(input.value, replyName, agents)) input.value = `${mention} ${input.value}`;
           drafts.set(selected, input.value); updateHint(); input.focus({ preventScroll: true });
         });
         const toggle = button(state === 'waiting' ? '返事をしない' : '要返事に戻す', async () => {
@@ -691,8 +723,81 @@
         else (compose.hidden ? heading : input).focus({ preventScroll: true });
       }
     }
+    // 自動宛先の寿命は新規下書きに合わせ、カード情報の解除では消さない。
+    function clearCard() { cardAgent = null; }
+    function focusVisible() {
+      if (section.clientWidth && section.clientWidth < 640 && !section.classList.contains('show-detail')) (list.querySelector('[aria-current="true"]') || newButton).focus();
+      else (compose.hidden ? heading : input).focus();
+    }
+    // 改名は最新の定義に揃え、削除・読み取り失敗では押したカードを使う。
+    function currentCardAgent() { return agents.find(a => a.id === cardAgent?.id) || cardAgent; }
+    function renderCardContext() {
+      const agent = currentCardAgent();
+      const state = agentStates.get(agent?.id);
+      const problem = selected === null && agent && ['stopped', 'error'].includes(state?.status);
+      const operation = state?.roomOperation;
+      const focusedAction = cardStatus.contains(document.activeElement) ? document.activeElement.dataset.roomAction : null;
+      const key = JSON.stringify([selected, agent?.id, agent?.name, state?.status, state?.error, state?.roomBlocked, operation, state?.roomFailure, state?.roomPane]);
+      setHidden(cardStatus, !problem);
+      updateContent(cardStatus, key, () => {
+        if (!problem) return [];
+        const nodes = [el('p', '', `${agent.name}は${state.status === 'stopped' ? '停止中です。再開してから送ってください。' : `異常で止まっています。${state.error || ''}${state.roomPane ? 'ペインで原因を確かめてください。' : ''}`}`)];
+        // 停止の応答待ちを、再開中と誤って案内しない。
+        const resume = button(operation === 'resume' ? '再開しています…' : operation === 'stop' ? '停止しています…' : `${agent.name}を再開`, () => { if (!state.roomBlocked && !operation) onResume(agent.id); });
+        resume.dataset.roomAction = 'resume';
+        resume.setAttribute('aria-disabled', state.roomBlocked || operation ? 'true' : 'false');
+        const controls = el('div', 'resident-room-actions');
+        if (state.status === 'error' && state.roomPane) {
+          const pane = button('ペインを表示して確認', () => onShowPane(agent.id));
+          pane.dataset.roomAction = 'pane'; controls.append(pane);
+        }
+        controls.append(resume); nodes.push(controls);
+        if (state.roomFailure) nodes.push(el('p', 'resident-room-error', state.roomFailure));
+        return nodes;
+      });
+      if (focusedAction && !cardStatus.contains(document.activeElement)) (cardStatus.querySelector(`[data-room-action="${focusedAction}"]`) || input).focus();
+      // 案内はカード操作でだけ開始し、終了後は入力中に出し直さない。
+      const draft = drafts.get(null) || '';
+      if (!agent || !draft || M.hasRecipient(draft, agent.name, agents)) offerRecipient = false;
+      const add = selected === null && offerRecipient;
+      setHidden(addRecipient, !add); setHidden(recipientGroup, !add);
+      setText(recipientNote, add ? `書きかけの文を残しています。宛先に ${agent.name} は入っていません。` : '');
+      if (agent) setText(addRecipient, `@${agent.name} を宛先に加える`);
+    }
+    function openAgent(agent) {
+      // IME の確定前は選択と文字列の変更を遅らせる。
+      if (composing) { pendingCard = agent; return; }
+      cardAgent = agent;
+      const before = drafts.get(null) || '';
+      const next = M.cardDraft(before, agent.name, automaticDraft, agents);
+      offerRecipient = next.add;
+      if (next.text !== before) automaticDraft = next.text;
+      drafts.set(null, next.text);
+      select(null);
+    }
     function renderNew() {
-      updateContent(messages, threads.length ? 'new' : 'empty', () => [el('p', '', threads.length ? '新しいスレッドを始めます。相談してほしい相手を @名前 で指定して書き込んでください' : 'まだ相談はありません。常駐エージェントに相談してほしいことを、@名前 を付けて書き込むと、スレッドが始まります。')]);
+      const agent = currentCardAgent();
+      const recent = agent ? M.recentThreads(threads, agent.id) : [];
+      const focusedRecent = messages.contains(document.activeElement) ? document.activeElement.dataset.threadId : null;
+      updateContent(messages, JSON.stringify(['new', agent?.id, agent?.name, recent.map(({ id, title, updatedAt, messageCount, replyCount }) => [id, title, updatedAt, messageCount, replyCount])]), () => {
+        const nodes = [el('p', '', '新しいスレッドを始めます。相談してほしい相手を @名前 で指定して書き込んでください')];
+        if (recent.length) {
+          const group = el('section', 'resident-room-recent');
+          const recentHeading = el('h4', '', agent.name);
+          recentHeading.append(el('span', 'resident-room-nowrap', 'との続きを開く'));
+          group.append(recentHeading);
+          for (const thread of recent) {
+            const node = button('', () => select(thread.id), 'resident-room-thread'); node.dataset.threadId = thread.id;
+            node.append(el('strong', '', thread.title), el('span', 'resident-room-hint', `最終 ${time(thread.updatedAt)}・${thread.messageCount} 件`));
+            node.classList.toggle('needs-reply', thread.replyCount > 0);
+            if (thread.replyCount) node.append(el('span', 'resident-room-reply-count', `要返事 ${thread.replyCount}`));
+            group.append(node);
+          }
+          nodes.push(group);
+        }
+        return nodes;
+      });
+      if (focusedRecent) ([...messages.querySelectorAll('button')].find(n => n.dataset.threadId === focusedRecent) || input).focus();
     }
     const requestRefresh = createRefreshQueue(refresh);
     function select(id) {
@@ -715,6 +820,7 @@
       const response = await invoke('resident-room:post', { ...(id ? { threadId: id } : {}), text });
       sending.delete(id);
       if (response.ok) {
+        if (id === null) { clearCard(); automaticDraft = ''; }
         if (drafts.get(id) === text) drafts.delete(id);
         // 自分の発言だけ既読に足す。先行する他者の新着は残す。
         if (!read) read = {};
@@ -759,7 +865,9 @@
       const value = '@' + options[index].name + ' ';
       input.value = input.value.slice(0, query.start) + value + input.value.slice(query.end);
       input.setSelectionRange(query.start + value.length, query.start + value.length);
-      drafts.set(selected, input.value); closeOptions(); updateHint(); input.focus({ preventScroll: true });
+      drafts.set(selected, input.value);
+      if (selected === null) automaticDraft = '';
+      renderCardContext(); closeOptions(); updateHint(); input.focus({ preventScroll: true });
     }
     function updateOptions() {
       if (composing || escaped || input.readOnly) return;
@@ -780,7 +888,8 @@
       if (!wasOpen) announce(`候補 ${options.length} 件。上下キーで選び、Enter で入れます`);
     }
     input.addEventListener('input', () => {
-      drafts.set(selected, input.value); escaped = false; updateHint(); updateOptions();
+      if (selected === null) automaticDraft = '';
+      drafts.set(selected, input.value); renderCardContext(); escaped = false; updateHint(); updateOptions();
       input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px';
     });
     input.addEventListener('click', () => { escaped = false; updateOptions(); });
@@ -797,6 +906,13 @@
         else { optionIndex = M.nextCandidate(options, optionIndex, event.key === 'ArrowDown' ? 1 : -1); highlightOption(true); }
       }
     });
+    input.addEventListener('compositionend', () => {
+      if (pendingCard) later(() => {
+        if (!pendingCard || composing) return;
+        drafts.set(selected, input.value);
+        const agent = pendingCard; pendingCard = null; openAgent(agent);
+      }, 0);
+    });
     ipc.send?.('resident-room:visible', null);
     ipc.on('resident-room:changed', requestRefresh);
     ipc.on('resident-room:reply-announcement', text => announce(text));
@@ -812,24 +928,29 @@
     });
     requestRefresh();
     return {
+      openAgent,
       element: section, row, refresh: requestRefresh, restorePosition,
       syncSidebar({ body, summary, definitions, availability, states }) {
+        agentStates = states;
         sidebarBody = body; sidebarSummary = summary; supported = availability.supported === true;
         const previousAgents = JSON.stringify(agents.map(({ id, name, stopped }) => [id, name, stopped]));
         agents = definitions.map(a => ({ ...a, stopped: states.get(a.id)?.status === 'stopped' || states.get(a.id)?.stopped === true }));
         syncSidebar();
+        renderCardContext();
         if (previousAgents !== JSON.stringify(agents.map(({ id, name, stopped }) => [id, name, stopped]))) requestRefresh();
         if (!suggestionList.hidden) updateOptions();
       },
       openMessage({ threadId, seq }) { select(threadId); targetSeq = seq; },
       setVisible(value) {
         if (visible === value) return;
-        if (!value) { rememberPosition(); ipc.send?.('resident-room:visible', null); }
+        if (!value) { notice.hidden = true; rememberPosition(); ipc.send?.('resident-room:visible', null); }
         hintRevision++; cancelHintAnnouncement();
         if (!value && waitTimer !== null) { cancelLater(waitTimer); waitTimer = null; }
         visible = value; focusPending = value; generation++; syncSidebar(); closeOptions();
         if (timer) cancel(timer); timer = null;
-        if (value) { reopenPending = true; restorePosition(); timer = every(requestRefresh, 5000); requestRefresh(); }
+        if (value) {
+          showGuide();
+          reopenPending = true; restorePosition(); timer = every(requestRefresh, 5000); requestRefresh(); }
       },
       focus() { (compose.hidden ? heading : input).focus({ preventScroll: true }); },
       focusRow() { if (row.hidden) return false; rowButton.focus(); return true; },

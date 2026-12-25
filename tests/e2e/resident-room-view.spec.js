@@ -7,7 +7,7 @@ const { readJsonLines } = require('./helpers/resident-pane-access-cli');
 
 for (const engine of ['claude', 'codex']) {
   // @title 相談ルームの画面から常駐と相談する
-  // @step サイドバーから開き、@候補で人が投稿する。常駐の返事を同じスレッドへ投稿し、スレッドを止める。
+  // @step カードを Enter で開き押しっぱなしを確認し（Claude は幅600px）、@候補で人が投稿する。常駐の返事を同じスレッドへ投稿し、スレッドを止める。
   // @check 時系列の発言・即時の追記・宛先への配達・停止状態・閉じた間の新着が表示され、しまうと通常ペインが元の並びに戻る。
   test(`${engine}: 相談ルームの表示・投稿・新着・停止・ペイン復元`, async () => {
     test.setTimeout(240000);
@@ -33,7 +33,39 @@ for (const engine of ['claude', 'codex']) {
         return { order: tree.order.slice(), stash: tree.stashOrder.slice() };
       });
       await win.evaluate(() => setSidebarOpen(true));
-      const row = win.locator('#resident-room-open'); await expect(row).toBeVisible(); await row.click();
+      // #787 カードのキーボード操作で新規入力へ移り、再度押しても手入力を保つ。
+      const card = win.locator('.resident-card-main').first();
+      // #787 実際のフォーカスと既定のキー入力は、狭い画面の E2E で確認する。
+      if (engine === 'claude') {
+        await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(600, 800));
+        await expect.poll(() => win.evaluate(() => window.innerWidth)).toBe(600);
+      }
+      await card.focus();
+      await win.evaluate(() => {
+        window.__cardRoomFocus = [];
+        document.addEventListener('focusin', event => window.__cardRoomFocus.push({ id: event.target.id, inRoom: !!event.target.closest('.resident-room') }), true);
+      });
+      await win.keyboard.down('Enter');
+      await expect(win.locator('#resident-room-input')).toBeFocused();
+      await expect(win.locator('#resident-room-input')).toHaveValue('@相談役A ');
+      // 押しっぱなしの繰り返しが、移動先の改行や送信にならない。
+      for (let i = 0; i < 6; i++) await win.keyboard.down('Enter');
+      await win.keyboard.up('Enter');
+      await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await expect(win.locator('#resident-room-input')).toBeFocused();
+      await expect(win.locator('#resident-room-input')).toHaveValue('@相談役A ');
+      await expect(win.locator('.resident-room article')).toHaveCount(0);
+      const focusMoves = await win.evaluate(() => window.__cardRoomFocus);
+      expect(focusMoves.every(move => move.inRoom)).toBe(true);
+      expect(focusMoves.filter(move => move.id === 'resident-room-input')).toHaveLength(1);
+      if (engine === 'claude') {
+        await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 800));
+      }
+      await win.locator('#resident-room-input').fill('@相談役A 書きかけ');
+      await win.evaluate(() => setSidebarOpen(true));
+      await card.click();
+      await expect(win.locator('#resident-room-input')).toHaveValue('@相談役A 書きかけ');
+      const row = win.locator('#resident-room-open'); await expect(row).toBeVisible();
       const room = win.locator('.resident-room'); await expect(room).toBeVisible();
       const input = room.locator('textarea'); await expect(input).toBeVisible();
       await input.fill('@相談');
@@ -893,5 +925,178 @@ test('#796 配達待ちの件数と宛先のまとまりを実寸で確認する
   }
   // 全ての件数表示で、0件の非表示も維持する。
   await page.evaluate(async () => { layoutListing.deliveryWaitCount = 0; await layoutView.refresh(); });
+  await expect(page.locator('.resident-room-delivery-count')).toHaveCount(3);
   for (const count of await page.locator('.resident-room-delivery-count').all()) await expect(count).toBeHidden();
+});
+
+// @title #787 狭い窓でも常駐見出しと相談の操作が枠内に収まる
+// @step 名前と待機状態を変えて候補を開き、初回案内ありの停止・異常・宛先の理由・既存スレッドを600×600で表示する。
+// @check 送信が窓内に収まり、候補とフォーカス枠に届く。661px高では入力まわりの余白を保つ。描画位置は実アプリで検証する。
+test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async ({}, testInfo) => {
+  const name = '長い名前のレビュー担当エージェント確認係です';
+  const agent = { id: 'layout-a', name, role: '確認', persona: '丁寧', engine: 'claude', model: 'sonnet', knowledge: [] };
+  let running;
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-room-layout-', isolatedProfile: true, launchAi: true, env: { SHELL: '/bin/zsh' },
+      config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }), seedHome: home => seedRoom(home, [agent]),
+    });
+    const { win, app } = running;
+    await expect.poll(() => readJsonLines(path.join(running.tmpHome, 'launches.jsonl')).length).toBeGreaterThanOrEqual(1);
+    await win.evaluate(() => setSidebarOpen(true));
+    await win.locator('.resident-card-pane').click({ timeout: 15000 });
+    const header = win.locator('.pane-header').filter({ has: win.locator('.resident-pane-name') });
+    await expect(header).toBeVisible();
+    // 実際のヘッダー要素で名前と状態の表示幅を測る。状態遷移の組み合わせは既存の単体テストが担当する。
+    for (const width of [600, 850]) {
+      await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setContentSize(width, 800), width);
+      for (const label of ['レビュー', name]) for (const status of ['待機中', '入力待ち']) {
+        await header.locator('.resident-pane-name').evaluate((node, label) => { node.textContent = label; node.title = label; }, label);
+        await header.locator('.pane-status').evaluate((node, status) => { node.textContent = status; }, status);
+        for (const auto of [false, true]) {
+          await header.locator('.auto-input-badge').evaluate((node, auto) => { node.hidden = !auto; node.textContent = auto ? '🤖 自動入力' : ''; }, auto);
+          const geometry = await header.evaluate(node => ({ right: node.getBoundingClientRect().right, buttons: [...node.querySelectorAll('.btn-resident-room, .btn-resident-hide')].map(b => b.getBoundingClientRect().right) }));
+          console.log('R1', JSON.stringify({ width, label, status, auto, ...geometry }));
+          expect(geometry.buttons).toHaveLength(2);
+          for (const right of geometry.buttons) expect.soft(right).toBeLessThanOrEqual(geometry.right);
+          await expect(header.locator('.btn-resident-hide')).toHaveAttribute('aria-label', /をしまう$/);
+        }
+      }
+    }
+    const mountLayoutRoom = showGuide => win.evaluate(({ agent, showGuide }) => {
+      showResidentRoom(); residentRoomView.setVisible(false);
+      window.layoutRoomView?.setVisible(false);
+      const thread = { id: 'layout-thread', title: '続きの相談', participants: [{ id: agent.id }], messageCount: 1, updatedAt: 1 };
+      const ipc = { on() {}, send() {}, async invoke(channel) {
+        if (channel === 'resident-room:read') return { ok: true, thread: { ...thread, messages: [{ seq: 1, at: 1, author: { kind: 'human' }, text: '前の相談', mentions: [] }], deliveries: [] } };
+        return channel === 'resident-room:list' ? { ok: true, threads: [thread] } : { ok: true, recipients: [] };
+      } };
+      // 実アプリの枠とCSSを使い、状態通知はテストから一定に保つ。
+      const previous = window.layoutRoomView || residentRoomView;
+      window.layoutRoomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => showGuide ? null : 'seen', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+      previous.element.replaceWith(layoutRoomView.element);
+      layoutRoomView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [agent], availability: { supported: true }, states: new Map() });
+      layoutRoomView.setVisible(true); layoutRoomView.openAgent(agent);
+    }, { agent, showGuide });
+    await mountLayoutRoom(false);
+    await expect(win.locator('.resident-room-recent h4')).toHaveText(`${name}との続きを開く`);
+    await win.locator('#resident-room-input').fill('書きかけ @');
+    // ランタイム起動は共有し、表示モジュールへ渡す停止・異常の通知だけを切り替える。
+    for (const height of [800, 700, 661, 600]) for (const status of ['stopped', 'error']) {
+      await app.evaluate(({ BrowserWindow }, height) => BrowserWindow.getAllWindows()[0].setContentSize(600, height), height);
+      await expect.poll(() => win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, height]);
+      await win.evaluate(({ agent, status }) => {
+        layoutRoomView.openAgent(agent);
+        layoutRoomView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [agent], availability: { supported: true }, states: new Map([[agent.id, { status, error: '原因を確かめてください。', roomPane: true }]]) });
+      }, { agent, status });
+      const input = win.locator('#resident-room-input'); await input.fill('書きかけ @');
+      await expect(win.locator('.resident-room-options [role=option]').first()).toContainText(name);
+      await expect(win.locator('.resident-room-options')).toBeVisible();
+      const geometry = await win.evaluate(() => {
+        const rect = s => document.querySelector(s).getBoundingClientRect().toJSON();
+        const heading = document.querySelector('.resident-room-recent h4');
+        const suffix = heading.lastChild; const range = document.createRange(); range.selectNodeContents(suffix);
+        return { viewportBottom: window.innerHeight, room: rect('.resident-room'), recipient: rect('.resident-room-recipient button'), send: rect('.resident-room-compose > .resident-room-actions button'), label: rect('.resident-room-compose label'), options: rect('.resident-room-options'), suffixLines: new Set([...range.getClientRects()].map(r => r.top)).size };
+      });
+      console.log('R2/R3/U33/U34', JSON.stringify({ height, status, ...geometry }));
+      expect.soft(geometry.suffixLines).toBe(1);
+      expect.soft(geometry.recipient.right).toBeLessThanOrEqual(geometry.room.right);
+      expect.soft(geometry.send.bottom).toBeLessThanOrEqual(geometry.room.bottom);
+      expect.soft(geometry.send.bottom).toBeLessThanOrEqual(geometry.viewportBottom);
+      expect.soft(geometry.options.bottom).toBeCloseTo(geometry.label.top, 1);
+      expect(geometry.options.top).toBeGreaterThanOrEqual(geometry.room.top);
+      await input.press('Escape');
+      // #787 A28/U35: 実際のキー入力で各操作へ移り、スクロール後の枠の外端を測る。
+      const buttons = [win.locator('.resident-room-recipient button'), win.locator('[data-room-action="resume"]')];
+      if (status === 'error') buttons.push(win.locator('[data-room-action="pane"]'));
+      for (const button of buttons) {
+        await win.keyboard.press('Shift+Tab');
+        await expect(button).toBeFocused();
+        const focus = await button.evaluate(node => {
+          const box = node.getBoundingClientRect(), style = getComputedStyle(node);
+          const width = parseFloat(style.outlineWidth), offset = parseFloat(style.outlineOffset);
+          const outer = { left: box.left - width - offset, right: box.right + width + offset,
+            top: box.top - width - offset, bottom: box.bottom + width + offset };
+          const context = node.closest('.resident-room-compose-context'), clip = context.getBoundingClientRect();
+          // clientWidth/Height はスクロールバーと枠線を除く、実際に描画できる範囲。
+          const visible = { left: clip.left + context.clientLeft, top: clip.top + context.clientTop };
+          visible.right = visible.left + context.clientWidth; visible.bottom = visible.top + context.clientHeight;
+          return { text: node.textContent, focusVisible: node.matches(':focus-visible'), width, offset, outlineStyle: style.outlineStyle, outer, visible };
+        });
+        console.log('A28/U35', JSON.stringify({ height, status, ...focus }));
+        expect(focus.focusVisible).toBe(true);
+        expect(focus.width).toBeGreaterThan(0);
+        expect(focus.outlineStyle).toBe('solid');
+        for (const edge of ['left', 'top']) expect.soft(focus.outer[edge], `${focus.text} ${edge}`).toBeGreaterThanOrEqual(focus.visible[edge] - 0.1);
+        for (const edge of ['right', 'bottom']) expect.soft(focus.outer[edge], `${focus.text} ${edge}`).toBeLessThanOrEqual(focus.visible[edge] + 0.1);
+      }
+      await expect(win.locator('.resident-room-card-status')).toHaveAttribute('role', 'status');
+      await win.screenshot({ path: testInfo.outputPath(`room-${height}-${status}.png`) });
+    }
+    // 案内を持たない通常状態では、空の入れ物による高さや間隔を足さない。
+    await win.locator('.resident-room-threads > button').evaluate(node => node.click());
+    await expect(win.locator('.resident-room-compose-context')).toBeHidden();
+
+    // #787 R4: 初回案内と2行の補足を実アプリで重ねる。起動は上の検査と共有する。
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(600, 600));
+    await expect.poll(() => win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, 600]);
+    await mountLayoutRoom(true);
+    const guide = win.locator('.resident-room-guide');
+    const input = win.locator('#resident-room-input');
+    const measureCompose = () => win.evaluate(() => {
+      const rect = selector => document.querySelector(selector).getBoundingClientRect().toJSON();
+      const compose = document.querySelector('.resident-room-compose'), style = getComputedStyle(compose);
+      const hint = document.querySelector('#resident-room-hint'), range = document.createRange(); range.selectNodeContents(hint);
+      const input = document.querySelector('#resident-room-input'), inputStyle = getComputedStyle(input);
+      return { viewportBottom: window.innerHeight, roomBottom: rect('.resident-room').bottom,
+        sendBottom: rect('.resident-room-compose > .resident-room-actions button').bottom,
+        hintLines: new Set([...range.getClientRects()].map(r => r.top)).size,
+        paddingTop: parseFloat(style.paddingTop), paddingBottom: parseFloat(style.paddingBottom), gap: parseFloat(style.rowGap),
+        actionsMarginTop: parseFloat(getComputedStyle(compose.lastElementChild).marginTop),
+        focusVisible: input.matches(':focus-visible'),
+        focusExtent: parseFloat(inputStyle.outlineWidth) + parseFloat(inputStyle.outlineOffset),
+        inputHintGap: rect('#resident-room-hint').top - rect('#resident-room-input').bottom,
+        hintActionsGap: rect('.resident-room-compose > .resident-room-actions').top - rect('#resident-room-hint').bottom };
+    });
+    for (const status of ['stopped', 'error', 'idle', 'existing']) {
+      if (status === 'existing') {
+        // カードの「続き」から実際に既存スレッドを選び、読み込み後に補足を折り返す。
+        await win.locator('.resident-room-recent [data-thread-id="layout-thread"]').click();
+        await expect(win.locator('.resident-room article')).toHaveCount(1);
+        await expect(win.locator('.resident-room-compose label')).toHaveText('「続きの相談」への返事');
+      } else {
+        // 無関係な下書きを残してカードを開くと、停止していなくても宛先の理由が出る。
+        await expect(input).toBeVisible(); await input.fill('書きかけ @');
+        await win.evaluate(({ agent, status }) => {
+          layoutRoomView.openAgent(agent);
+          layoutRoomView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [agent], availability: { supported: true }, states: new Map([[agent.id, { status, error: '原因を確かめてください。', roomPane: true }]]) });
+        }, { agent, status });
+        await expect(win.locator('#resident-room-recipient-note')).toContainText('宛先に');
+        await expect(win.locator('.resident-room-card-status')).toBeVisible({ visible: status !== 'idle' });
+      }
+      await expect(guide).toBeVisible();
+      await input.fill('書きかけ @'); await input.press('Escape');
+      await expect(win.locator('#resident-room-hint')).toHaveText('この発言は誰にも届きません。名前や停止状態を確認してください。');
+      const geometry = await measureCompose();
+      console.log('R4', JSON.stringify({ status, ...geometry }));
+      expect.soft(geometry.hintLines, status).toBe(2);
+      expect.soft(geometry.sendBottom, status).toBeLessThanOrEqual(geometry.roomBottom);
+      expect.soft(geometry.sendBottom, `${status}: 窓の下端`).toBeLessThanOrEqual(geometry.viewportBottom);
+      expect.soft(geometry.gap, status).toBe(12);
+      // #787 U38: 補足は入力欄へ近づけ、外側4pxのフォーカス枠とは重ねない。
+      expect.soft(geometry.inputHintGap, status).toBe(8);
+      expect.soft(geometry.hintActionsGap, status).toBe(12);
+      expect.soft(geometry.hintActionsGap, status).toBeGreaterThan(geometry.inputHintGap);
+      expect(geometry.focusVisible, status).toBe(true);
+      expect(geometry.focusExtent, status).toBe(4);
+      expect.soft(geometry.inputHintGap, status).toBeGreaterThan(geometry.focusExtent);
+      await win.screenshot({ path: testInfo.outputPath(`room-guide-600-${status}.png`) });
+    }
+    // 低い窓への規則が661px以上へ漏れず、入力欄の内外の間隔が従来どおりになる。
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(600, 661));
+    await expect.poll(() => win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, 661]);
+    const tall = await measureCompose();
+    console.log('R4-661', JSON.stringify(tall));
+    expect({ paddingTop: tall.paddingTop, paddingBottom: tall.paddingBottom, actionsMarginTop: tall.actionsMarginTop, gap: tall.gap,
+      inputHintGap: tall.inputHintGap, hintActionsGap: tall.hintActionsGap }).toEqual({ paddingTop: 24, paddingBottom: 24, actionsMarginTop: 12, gap: 12, inputHintGap: 12, hintActionsGap: 24 });
+  } finally { if (running) await closeApp(running); }
 });

@@ -85,7 +85,7 @@ test('0件のときは説明と追加の入口を出し、追加するとカー�
     const group = win.locator('#resident-agents');
     await expect(group).toBeVisible();
     await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント（β）');
-    await expect(group.locator('.resident-agents-empty')).toHaveText('常駐エージェントはまだありません。名前・役割・ペルソナを決めると、専用のペインで動かし続けられます。');
+    await expect(group.locator('.resident-agents-empty')).toHaveText('常駐エージェントはまだありません。名前・役割・ペルソナを決めると、相談ルームで話しかけられます。');
     // 「使い方・ヘルプ」とタスク一覧の間に置く（ヘルプがあるときはその直後、タスク一覧の直前）。
     const order = await win.evaluate(() => Array.from(document.querySelectorAll('#sidebar-menu > *')).map(el => el.id));
     expect(order.indexOf('resident-agents')).toBeGreaterThan(order.indexOf('sidebar-settings'));
@@ -140,26 +140,26 @@ test('カードから常駐ペインを全面表示し、別カードへ切り�
 
     // Alpha を表示する。保護した通常ペインも含めて全部格納され、1枚だけが出る。
     const alpha = card(win, 'a1');
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(win.locator('.pane')).toHaveCount(1);
     const shownPane = win.locator('.pane');
     await expect(shownPane.locator('.resident-pane-name')).toHaveText('Alpha');
     await expect(shownPane.getByRole('button', { name: 'Alphaをしまう' })).toBeVisible();
     for (const hidden of ['.btn-focus-mode', '.btn-stash', '.btn-move', '.btn-split', '.btn-close']) await expect(shownPane.locator(hidden)).toHaveCount(0);
-    await expect(alpha.locator('.resident-card-main')).toHaveAttribute('aria-current', 'true');
-    await expect(alpha.locator('.resident-card-main')).toHaveAttribute('aria-current', 'true');
+    await expect(alpha.locator('.resident-card-pane')).toHaveAttribute('aria-current', 'true');
+    await expect(alpha.locator('.resident-card-pane')).toHaveAttribute('aria-current', 'true');
     await expect(win.locator('.stash-item')).toHaveCount(3);
     await expect(shownPane.locator('.xterm')).toContainText('FAKE-RESIDENT');
     await expect.poll(() => win.evaluate(() => document.activeElement?.closest('.pane')?.dataset.id || '')).not.toBe('');
 
     // もう一度押しても、ペインへフォーカスするだけで並びは変わらない。
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(win.locator('.pane')).toHaveCount(1);
 
     // 別の常駐へ切り替える。Alpha は表示中ではなくなる。
-    await card(win, 'b2').locator('.resident-card-main').click();
+    await card(win, 'b2').locator('.resident-card-pane').click();
     await expect(shownPane.locator('.resident-pane-name')).toHaveText('Beta');
-    await expect(alpha.locator('.resident-card-main')).not.toHaveAttribute('aria-current', 'true');
+    await expect(alpha.locator('.resident-card-pane')).not.toHaveAttribute('aria-current', 'true');
     await expect(win.locator('.stash-item')).toHaveCount(3);
 
     // しまう。通常ペインは保護したものも元の順に戻り、操作前から格納済みのものはそのまま。
@@ -174,7 +174,7 @@ test('カードから常駐ペインを全面表示し、別カードへ切り�
 
     // 再表示しても同じペインで、会話は新しく始まらない。
     const beforeTerm = await win.evaluate(() => Object.values(terminals).find(t => t.resident && t.termId).termId);
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(win.locator('.pane')).toHaveCount(1);
     expect(readLaunches(running.tmpHome)).toHaveLength(2);
     expect(await win.evaluate(() => Object.values(terminals).filter(t => t.resident).length)).toBe(2);
@@ -197,7 +197,7 @@ test('しまっている間も出力と状態判定が続き、表示すると�
     await expect.poll(() => win.evaluate(() => Object.values(terminals).find(x => x.resident).term.buffer.active.length)).toBeGreaterThan(5);
     expect(await win.evaluate(() => { const t = Object.values(terminals).find(x => x.resident); return { cols: t.term.cols, rows: t.term.rows }; })).toEqual(size);
     await expect(card(win, 'a1').locator('.resident-card-status')).toHaveText('- 待機中 -', { timeout: 15000 });
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect.poll(() => win.evaluate(() => { const t = Object.values(terminals).find(x => x.resident); return t.term.cols; })).toBeGreaterThan(size.cols);
   } finally { await closeApp(running); }
 });
@@ -248,7 +248,7 @@ test('状態の変化・停止の確認・再開・異常の表示', async () =>
     await expect(alpha.locator('.resident-card-sub')).not.toContainText('「再開」');
     await expect(toggle).toHaveText('再開');
     await expect(toggle).toBeFocused();
-    await expect(alpha.locator('.resident-card-main')).toHaveAttribute('aria-disabled', 'true');
+    await expect(alpha.locator('.resident-card-pane')).toHaveAttribute('aria-disabled', 'true');
     expect(readLaunches(running.tmpHome)).toHaveLength(1);
 
     // 再開。同じ会話の続きから始まる。
@@ -282,7 +282,7 @@ test('表示中のペインを停止すると元の並びへ戻り、編集後�
     await waitResidentsRunning(running, 1);
     const before = await win.evaluate(() => tree.order.slice());
     const alpha = card(win, 'a1');
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(win.locator('.pane')).toHaveCount(1);
     // 表示した直後は画面の描き直しで一瞬「処理中」になるため、待機中になってから停止する（待機中でも確認が出る）。
     await expect(alpha.locator('.resident-card-status')).toHaveText('- 待機中 -', { timeout: 15000 });
@@ -315,7 +315,7 @@ test('表示中の常駐エージェントを改名すると、ペインの見�
   try {
     await waitResidentsRunning(running, 1);
     const alpha = card(win, 'a1');
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     const pane = win.locator('.pane');
     await expect(pane.locator('.resident-pane-name')).toHaveText('Alpha');
     await win.locator('.resident-agents-settings').click();
@@ -374,6 +374,7 @@ async function mountFakeSidebar(win, { state, pane, backgroundReason = '', agent
       openEditor: () => {},
       createHeader: (section, { controls = [] }) => { const header = document.createElement('div'); header.append(...controls); return { header }; },
       backgroundReason,
+      openRoom: () => { calls.room = (calls.room || 0) + 1; },
     });
     root.append(mount.section);
     window.__fake = { mount, calls, pane };
@@ -413,7 +414,7 @@ test('表示中の常駐の停止を待つ間に別のサイドバーボタン�
   try {
     await waitResidentsRunning(running, 1);
     const alpha = card(win, 'a1');
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(alpha.locator('.resident-card-status')).toHaveText('- 待機中 -', { timeout: 15000 });
     await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     // 停止の応答を、こちらが許すまで止める。
@@ -439,7 +440,7 @@ test('表示中の常駐の停止を待つ間に空白をクリックしたら�
   try {
     await waitResidentsRunning(running, 1);
     const alpha = card(win, 'a1');
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(alpha.locator('.resident-card-status')).toHaveText('- 待機中 -', { timeout: 15000 });
     await win.evaluate(() => {
       const original = window.VKIpc.invoke.bind(window.VKIpc);
@@ -524,7 +525,7 @@ test('表示中にアプリを再起動しても、常駐ペインはしまわ�
     });
     await waitResidentsRunning(running, 1);
     const extra = await running.win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
-    await card(running.win, 'a1').locator('.resident-card-main').click();
+    await card(running.win, 'a1').locator('.resident-card-pane').click();
     await expect(running.win.locator('.pane')).toHaveCount(1);
     await running.win.waitForFunction(() => paneLayoutSaveTimer === null);
     await running.app.close(); running.closed = true;
@@ -586,7 +587,7 @@ test('アプリ内ブラウザの広い表示と常駐の全面表示を行き�
     // 広い表示中にカードを押す。広い表示は解け、常駐がエリアいっぱいに出る。
     await wideButton(win).click();
     await expect(win.locator('#root')).toHaveClass(/\binternal-browser-wide\b/);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('#root')).not.toHaveClass(/\binternal-browser-wide\b/);
     await expect(win.locator('.pane')).toHaveCount(1);
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
@@ -636,7 +637,7 @@ test('表示中の常駐が終了し、復旧までにブラウザを広く表�
   try {
     await waitResidentsRunning(running, 1);
     await openBrowser(win);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     const old = await killShownResident(win, { hold: true });
     await wideButton(win).click();
@@ -658,10 +659,10 @@ test('表示中の常駐が終了し、別カードを表示してしまって�
   const { win } = running;
   try {
     await waitResidentsRunning(running, 2);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     const old = await killShownResident(win, { hold: true });
-    await card(win, 'b2').locator('.resident-card-main').click();
+    await card(win, 'b2').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Beta');
     await win.getByRole('button', { name: 'Betaをしまう' }).click();
     await expect.poll(() => shownResidentCount(win)).toBe(0);
@@ -680,7 +681,7 @@ test('表示中の常駐が終了し、何も選ばないまま復旧したら�
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     const old = await killShownResident(win);
     await waitRecovered(win, 'a1', old);
@@ -699,7 +700,7 @@ test('表示中の常駐が終了し、通常ペインをクリックしてか�
   try {
     await waitResidentsRunning(running, 1);
     const normalId = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     const old = await killShownResident(win, { hold: true });
     await expect(win.locator(`.pane[data-id="${normalId}"]`)).toBeVisible();
@@ -721,7 +722,7 @@ test('表示中の常駐が終了し、通常ペインへファイルをドロ�
   try {
     await waitResidentsRunning(running, 1);
     const normalId = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     const old = await killShownResident(win, { hold: true });
     const pane = win.locator(`.pane[data-id="${normalId}"]`);
@@ -756,7 +757,7 @@ test('表示中の常駐が終了し、アプリ内ブラウザのページを�
   try {
     await waitResidentsRunning(running, 1);
     const normalId = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     const old = await killShownResident(win, { hold: true });
     await expect(win.locator(`.pane[data-id="${normalId}"]`)).toBeVisible();
@@ -782,7 +783,7 @@ test('表示中の常駐の停止を待つ間に格納済みペインのボタ�
     // 常駐を表示する前に、通常ペインを1枚格納しておく（表示で格納されるものとは別）。
     const stashed = await win.evaluate(async () => { const id = (await addPane(null, { noClaude: true })).paneId; stashPane(id); return id; });
     const alpha = card(win, 'a1');
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(alpha.locator('.resident-card-status')).toHaveText('- 待機中 -', { timeout: 15000 });
     await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     await win.evaluate(() => {
@@ -883,7 +884,7 @@ test('再描画で、格納項目のフォーカスできる要素は同じ要�
       const button = document.createElement('button'); button.id = 'probe-addon'; button.textContent = 'probe'; holder.append(button);
       setInternalBrowserOpen(true, { focus: 'preserve' });
     });
-    const others = ['#sidebar-settings > .sidebar-section-header', '.resident-card-main', '#probe-addon', '.internal-browser-url'];
+    const others = ['#sidebar-settings > .sidebar-section-header', '.resident-card-pane', '#probe-addon', '.internal-browser-url'];
     for (const selector of others) {
       const outcome = await win.evaluate(selector => {
         const el = document.querySelector(selector);
@@ -914,7 +915,7 @@ test('表示中の常駐の停止を待つ間に格納済みペインのタス�
       return id;
     });
     const alpha = card(win, 'a1');
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(alpha.locator('.resident-card-status')).toHaveText('- 待機中 -', { timeout: 15000 });
     await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     await win.evaluate(() => {
@@ -946,7 +947,7 @@ test('表示中の常駐の停止を待つ間に「下へ移動」へ移り、�
       return id;
     });
     const alpha = card(win, 'a1');
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(alpha.locator('.resident-card-status')).toHaveText('- 待機中 -', { timeout: 15000 });
     await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     // 表示のために一時的に格納されたペインが後ろに並ぶので、いまは「下へ移動」が押せる。
@@ -976,7 +977,7 @@ test('表示中の常駐のターミナルに入力していて終了しても�
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     await expect.poll(() => win.evaluate(() => !!paneFocusMode?.selectedId && document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode.selectedId)).toBe(true);
     const old = await killShownResident(win);
@@ -996,7 +997,7 @@ test('表示中の常駐が終了したとき別の場所にフォーカスが�
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     const settings = win.locator('#sidebar-settings > .sidebar-section-header').first();
@@ -1028,7 +1029,7 @@ test('停止の応答待ちに一時格納されたペインの入力欄へ移�
       return { a, b };
     });
     const alpha = card(win, 'a1');
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(alpha.locator('.resident-card-status')).toHaveText('- 待機中 -', { timeout: 15000 });
     await win.evaluate(() => {
       const original = window.VKIpc.invoke.bind(window.VKIpc);
@@ -1076,7 +1077,7 @@ test('表示中の常駐が終了して復旧しても、一時格納した通�
       focusPane(b);
       return { a, b };
     });
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     const item = win.locator(`.stash-item[data-id="${ids.a}"]`);
     await item.locator('.btn-stash-toggle').click();
@@ -1112,7 +1113,7 @@ test('表示中の常駐が終了して復旧しても、あらかじめ格納�
       focusPane(b);
       return { a, b };
     });
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     const item = win.locator(`.stash-item[data-id="${ids.a}"]`);
     await item.locator('.btn-stash-toggle').click();
@@ -1141,7 +1142,7 @@ test('表示中の常駐が終了して復旧しても、アプリ内ブラウ�
     await setWindowWidth(running, 950);
     await waitWidth(win, 950);
     await win.evaluate(() => setSidebarWidth(330));
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     // 左サイドバーを閉じ、アプリ内ブラウザを開いて URL 欄へ入る（この幅では、左サイドバーとブラウザは同時に開けない）。
@@ -1172,7 +1173,7 @@ test('表示中の常駐が終了して復旧しても、手動で開いた左�
     await setWindowWidth(running, 650);
     await waitWidth(win, 650);
     await win.evaluate(() => setSidebarWidth(330));
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     await waitShownPaneFocused(win); // 表示の最後の描画（requestAnimationFrame）でフォーカスがペインへ移り終わってから、別の場所へ動かす。
     // この幅では、表示で左サイドバーが自動で閉じる。手動で開き直して、設定ボタンへ移る。
@@ -1297,7 +1298,7 @@ test('表示中の常駐が通常ペインになるときは、しまう流れ�
   try {
     await waitResidentsRunning(running, 1);
     const before = await win.evaluate(() => tree.order.slice());
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane')).toHaveCount(1);
     expect(await shownResidentCount(win)).toBe(1);
     const termId = await residentTermId(win);
@@ -1718,7 +1719,7 @@ test('左サイドバーを閉じている間は Tab / Shift+Tab でサイドバ
     await running.app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setContentSize(600, 800); });
     await expect.poll(() => win.evaluate(() => Math.round(window.innerWidth))).toBe(600);
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     await expect.poll(async () => (await sidebarState()).open).toBe(false);
     expect((await sidebarState()).inert).toBe(true);
@@ -1848,7 +1849,7 @@ test('Esc でサイドバーを閉じても、常駐の表示中はペインに�
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
     await expect.poll(() => sidebarInert(win)).toBe(false);
     // 表示中: ペイン。
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(card(win, 'a1').locator('.resident-card-status')).toHaveText('- 待機中 -', { timeout: 15000 });
     await waitShownPaneFocused(win);
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
@@ -1873,7 +1874,7 @@ test('通常のペインが無いとき、サイドバーを閉じて「しま�
     await waitResidentsRunning(running, 1);
     await win.evaluate(() => { for (const id of [...tree.order]) if (!terminals[id]?.resident) closePane(id, { force: true, skipConfirm: true }); });
     await expect.poll(() => win.evaluate(() => tree.order.filter(id => !terminals[id]?.resident).length + tree.stashOrder.filter(id => !terminals[id]?.resident).length)).toBe(0);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await waitShownPaneFocused(win);
     await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
     await expect.poll(() => sidebarInert(win)).toBe(true);
@@ -1893,7 +1894,7 @@ test('「しまう」の描画を待つ間に別の場所へ移ったら、描�
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await waitShownPaneFocused(win);
     await win.evaluate(() => {
       hideResidentPane({ focus: 'auto' });
@@ -1983,7 +1984,7 @@ test('しまう常駐ペインの「しまう」ボタンにいて、フォー�
   try {
     await waitResidentsRunning(running, 1);
     const showAndFocusHide = async () => {
-      await card(win, 'a1').locator('.resident-card-main').click();
+      await card(win, 'a1').locator('.resident-card-pane').click();
       await waitShownPaneFocused(win);
       await win.locator('.pane .btn-resident-hide').focus();
     };
@@ -2018,7 +2019,7 @@ test('しまう常駐ペインの「しまう」ボタンにいて、フォー�
     // 別の場所にあったフォーカスは動かさない。
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
     await expect.poll(() => sidebarInert(win)).toBe(false);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await waitShownPaneFocused(win);
     await win.locator('#sidebar-settings > .sidebar-section-header').first().focus();
     await hideQuietly();
@@ -2062,7 +2063,7 @@ for (const sidebarIsOpen of [true, false]) {
     const { win } = running;
     try {
       await waitResidentsRunning(running, 1);
-      await card(win, 'a1').locator('.resident-card-main').click();
+      await card(win, 'a1').locator('.resident-card-pane').click();
       await expect(win.locator('.pane')).toHaveCount(1);
       await waitShownPaneFocused(win);
       const termId = await residentTermId(win);
@@ -2097,7 +2098,7 @@ test('「しまう」ボタンにフォーカスがあるまま常駐が通常�
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await waitShownPaneFocused(win);
     const termId = await residentTermId(win);
     await win.locator('.pane .btn-resident-hide').focus();
@@ -2118,14 +2119,14 @@ test('常駐の表示中にブラウザの広く表示へ入るとき、途中�
   try {
     await waitResidentsRunning(running, 1);
     await openBrowser(win);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await waitShownPaneFocused(win);
     await win.locator('.pane .btn-resident-hide').focus();
     await win.evaluate(() => {
       window.__focusins = [];
       document.addEventListener('focusin', e => {
         const el = e.target;
-        window.__focusins.push(el.closest?.('.resident-card-main') ? 'card' : el.closest?.('.pane') ? 'pane' : 'other');
+        window.__focusins.push(el.closest?.('.resident-card') ? 'card' : el.closest?.('.pane') ? 'pane' : 'other');
       }, true);
       enterInternalBrowserWide();
     });
@@ -2175,7 +2176,7 @@ test('通常ペインが0枚の状態から常駐が通常のペインとして�
     await waitResidentsRunning(running, 1);
     await win.evaluate(() => { for (const id of tree.order.slice()) stashPane(id); });
     expect(await win.evaluate(() => tree.order.length)).toBe(0);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await waitShownPaneFocused(win);
     const termId = await residentTermId(win);
     await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
@@ -2199,7 +2200,7 @@ const watchFocusins = win => win.evaluate(() => {
   document.addEventListener('focusin', e => {
     const el = e.target;
     const item = el.closest?.('.stash-item');
-    window.__focusins.push(el.closest?.('.resident-card-main') ? 'card'
+    window.__focusins.push(el.closest?.('.resident-card') ? 'card'
       : item ? `stash:${item.dataset.id}:${el.className}`
       : el.closest?.('.pane') ? `pane:${el.closest('.pane').dataset.id}`
       : el.closest?.('[data-action="wide"]') ? 'wide' : 'other');
@@ -2214,7 +2215,7 @@ async function stashThenShowResident(win) {
     stashPane(id);
     return id;
   });
-  await card(win, 'a1').locator('.resident-card-main').click();
+  await card(win, 'a1').locator('.resident-card-pane').click();
   await waitShownPaneFocused(win);
   return stashed;
 }
@@ -2249,7 +2250,7 @@ test('常駐の表示中にブラウザの広く表示をキーボードで押�
   try {
     await waitResidentsRunning(running, 1);
     await openBrowser(win);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await waitShownPaneFocused(win);
     await wideButton(win).focus();
     await watchFocusins(win);
@@ -2353,7 +2354,7 @@ for (const sidebarIsOpen of [true, false]) {
     const { win } = running;
     try {
       await waitResidentsRunning(running, 1);
-      await card(win, 'a1').locator('.resident-card-main').click();
+      await card(win, 'a1').locator('.resident-card-pane').click();
       await waitShownPaneFocused(win);
       const termId = await residentTermId(win);
       await recordTerminalInput(win);
@@ -2388,7 +2389,7 @@ test('フォーカスが元から無いときは、通常ペインの追加・�
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await waitShownPaneFocused(win);
     await win.evaluate(() => document.activeElement?.blur());
     await watchFocusins(win);
@@ -2418,7 +2419,7 @@ test('格納項目の上下の移動をキーボードで押しても、フォ�
       for (let i = 0; i < 3; i += 1) { const id = (await addPane(null, { noClaude: true })).paneId; stashPane(id); made.push(id); }
       return made;
     });
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await waitShownPaneFocused(win);
     const [first] = ids;
     const count = await win.evaluate(() => tree.stashOrder.length); // 常駐の表示で格納された元のペインも含む
@@ -2473,7 +2474,7 @@ for (const reduced of [false, true]) {
     try {
       await waitResidentsRunning(running, 1);
       if (reduced) await win.emulateMedia({ reducedMotion: 'reduce' });
-      await card(win, 'a1').locator('.resident-card-main').click();
+      await card(win, 'a1').locator('.resident-card-pane').click();
       await waitShownPaneFocused(win);
       await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
       await expect.poll(() => sidebarInert(win)).toBe(true);
@@ -2564,7 +2565,7 @@ test('常駐への入力中に別の通常ペインが閉じても、常駐の�
   const { win } = running;
   try {
     await waitResidentsRunning(running, 1);
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await waitShownPaneFocused(win);
     const termId = await residentTermId(win);
     const stashed = await win.evaluate(() => tree.stashOrder.find(id => !terminals[id].resident));
@@ -2588,7 +2589,7 @@ test('表示中の常駐の停止を確定してから「再開」に変わる�
   try {
     await waitResidentsRunning(running, 1);
     const alpha = card(win, 'a1');
-    await alpha.locator('.resident-card-main').click();
+    await alpha.locator('.resident-card-pane').click();
     await expect(alpha.locator('.resident-card-status')).toHaveText('- 待機中 -', { timeout: 15000 });
     await waitShownPaneFocused(win);
     await win.evaluate(() => {
@@ -2627,7 +2628,7 @@ for (const sidebarIsOpen of [true, false]) {
       const { win } = running;
       try {
         await waitResidentsRunning(running, 1);
-        await card(win, 'a1').locator('.resident-card-main').click();
+        await card(win, 'a1').locator('.resident-card-pane').click();
         await waitShownPaneFocused(win);
         const normal = await win.evaluate(() => Object.keys(terminals).find(id => !terminals[id].resident));
         const normalTermId = await win.evaluate(id => terminals[id].termId, normal);
@@ -2677,16 +2678,16 @@ async function startOperationWithShownPane(running, operation) {
     await gateOperationReply(running, 'resume');
     await card(win, 'a1').locator('.resident-card-toggle').click();
     await expect(card(win, 'a1').locator('.resident-card-toggle')).toHaveText('再開しています…');
-    await expect(card(win, 'a1').locator('.resident-card-main')).toHaveAttribute('aria-disabled', 'false', { timeout: 20000 });
+    await expect(card(win, 'a1').locator('.resident-card-pane')).toHaveAttribute('aria-disabled', 'false', { timeout: 20000 });
   } else {
-    await card(win, 'a1').locator('.resident-card-main').click();
+    await card(win, 'a1').locator('.resident-card-pane').click();
     await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
     await gateOperationReply(running, 'stop');
     await confirmStopOnCard(win, card(win, 'a1'));
     await expect(card(win, 'a1').locator('.resident-card-toggle')).toHaveText('停止しています…');
     return;
   }
-  await card(win, 'a1').locator('.resident-card-main').click();
+  await card(win, 'a1').locator('.resident-card-pane').click();
   await expect(win.locator('.pane .resident-pane-name')).toHaveText('Alpha');
 }
 
@@ -2730,7 +2731,7 @@ for (const layout of ['サイドバーを閉じている', '常駐と格納の�
     try {
       await expectIsolatedProfile(running);
       await waitResidentsRunning(running, 1);
-      await card(win, 'a1').locator('.resident-card-main').click();
+      await card(win, 'a1').locator('.resident-card-pane').click();
       await waitShownPaneFocused(win);
       await expect.poll(async () => (await states(win)).find(s => s.id === 'a1')?.liveConfirmed, { timeout: 30000 }).toBe(true);
       if (layout === 'サイドバーを閉じている') {
@@ -2806,7 +2807,7 @@ for (const layout of A133_LAYOUTS) {
     try {
       await expectIsolatedProfile(running);
       await waitResidentsRunning(running, 1);
-      await card(win, 'a1').locator('.resident-card-main').click();
+      await card(win, 'a1').locator('.resident-card-pane').click();
       await waitShownPaneFocused(win);
       await expect.poll(async () => (await states(win)).find(s => s.id === 'a1')?.liveConfirmed, { timeout: 30000 }).toBe(true);
       for (const id of layout.collapse) {
@@ -2878,7 +2879,7 @@ async function showResidentWithStashedPane(running) {
   const { win } = running;
   await waitResidentsRunning(running, 1);
   const added = await win.evaluate(async () => (await addPane(null, { noClaude: true })).paneId);
-  await card(win, 'a1').locator('.resident-card-main').click();
+  await card(win, 'a1').locator('.resident-card-pane').click();
   await waitShownPaneFocused(win);
   await expect.poll(async () => (await states(win)).find(s => s.id === 'a1')?.liveConfirmed, { timeout: 30000 }).toBe(true);
   await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
@@ -3119,9 +3120,9 @@ withApp('E34', () => launch([residentDefinition('a1', 'Alpha')], { isolatedProfi
 
 test = stepsFor('E32');
 
-// @title 通常の Enter でカードを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない（A140）
-// @check カードを Enter で押して常駐の端末へフォーカスが移り、押したままテンキーの Enter を押して離したあとも、通常の Enter の繰り返し（6回）は端末へ届かない。
-test('通常の Enter でカードを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない', async () => {
+// @title 通常の Enter でカードのペイン表示ボタンを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない（A140）
+// @check カードのペイン表示ボタンを Enter で押して常駐の端末へフォーカスが移り、押したままテンキーの Enter を押して離したあとも、通常の Enter の繰り返し（6回）は端末へ届かない。
+test('通常の Enter でカードのペイン表示ボタンを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
   const { win } = running;
   const cdp = await win.context().newCDPSession(win);
@@ -3129,7 +3130,7 @@ test('通常の Enter でカードを押したまま、テンキーの Enter を
     await waitResidentsRunning(running, 1);
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
     await recordTerminalInput(win);
-    await card(win, 'a1').locator('.resident-card-main').focus();
+    await card(win, 'a1').locator('.resident-card-pane').focus();
     const normal = KEY_PARAMS.Enter;
     const numpad = { key: 'Enter', code: 'NumpadEnter', windowsVirtualKeyCode: 13, text: '\r', location: 3 };
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...normal });
@@ -3154,7 +3155,7 @@ async function showResidentWithGridPaneAndClosedSidebar(running) {
   const { win } = running;
   await waitResidentsRunning(running, 1);
   await win.evaluate(async () => { await addPane(null, { noClaude: true }); });
-  await card(win, 'a1').locator('.resident-card-main').click();
+  await card(win, 'a1').locator('.resident-card-pane').click();
   await waitShownPaneFocused(win);
   await expect.poll(async () => (await states(win)).find(s => s.id === 'a1')?.liveConfirmed, { timeout: 30000 }).toBe(true);
   await win.evaluate(() => setSidebarOpen(false, { focusFirst: false }));
@@ -3231,9 +3232,9 @@ test('利用者の操作によらずサイドバーが閉じたときは、フ�
 test = stepsFor('E36');
 
 // ---- 第23回の追補: 狭いウィンドウでカードから表示したときのフォーカスの動き・HTTP API の格納 ----
-// @title 狭いウィンドウでカードを Enter で押したとき、フォーカスはメニューボタンを経由せず、常駐の入力欄へ1回だけ動く（A144）
-// @check 幅600でサイドバーを開き、カードを Enter で押して常駐を表示すると、フォーカスの移動は常駐の入力欄への1回だけ（メニューボタンへは入らない）。
-test('幅600でカードを Enter で押したとき、フォーカスは常駐の入力欄へ1回だけ動く', async () => {
+// @title 狭いウィンドウでカードのペイン表示ボタンを Enter で押したとき、フォーカスはメニューボタンを経由せず、常駐の入力欄へ1回だけ動く（A144）
+// @check 幅600でサイドバーを開き、カードのペイン表示ボタンを Enter で押して常駐を表示すると、フォーカスの移動は常駐の入力欄への1回だけ（メニューボタンへは入らない）。
+test('幅600でカードのペイン表示ボタンを Enter で押したとき、フォーカスは常駐の入力欄へ1回だけ動く', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
   const { win } = running;
   try {
@@ -3243,7 +3244,7 @@ test('幅600でカードを Enter で押したとき、フォーカスは常駐�
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
     await expect.poll(() => sidebarInert(win)).toBe(false);
     await afterLayout(win);
-    await card(win, 'a1').locator('.resident-card-main').focus();
+    await card(win, 'a1').locator('.resident-card-pane').focus();
     await win.evaluate(() => {
       window.__focusLog = [];
       document.addEventListener('focusin', e => window.__focusLog.push(e.target.id || (e.target.classList.contains('xterm-helper-textarea') ? 'xterm-helper-textarea' : e.target.className || e.target.tagName)), true);
@@ -3291,7 +3292,7 @@ for (const width of [1400, 600]) {
       await waitResidentsRunning(running, 1);
       await setWindowWidth(running, width);
       await waitWidth(win, width);
-      await card(win, 'a1').locator('.resident-card-main').click();
+      await card(win, 'a1').locator('.resident-card-pane').click();
       await waitShownPaneFocused(win);
       await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
       await expect.poll(() => sidebarInert(win)).toBe(false);
@@ -3315,7 +3316,7 @@ for (const width of [1400, 600]) {
   });
 }
 
-withApp('E05', () => launch([]), async ({ win }) => {
+withApp('E05', () => launch([], { isolatedProfile: true }), async ({ win }) => {
   // @title 見守り札の有無でペイン番号の表示幅を切り替える
   // @check 386〜420px は見守り中だけ番号を隠し、385px 以下は常に隠す。
   await playwright.step('見守り札のあるヘッダーだけ420px以下でペイン番号を隠す', async () => {
@@ -3343,20 +3344,22 @@ withApp('E05', () => launch([]), async ({ win }) => {
   await resetSidebarFixture(win);
 
   // @title 常駐カードの見守り行と操作ボタンの余白
-  // @check ボタンは名前の行に固定し、見守り解除で元の高さへ戻す。
+  // @check #787 異常・入力待ちのペインボタンと失敗の文を離し、最終行の下にもカード内の最大間隔以上の余白を保つ。
   await playwright.step('見守り行があってもボタンは名前の行に残り、hiddenでは余白が残らない', async () => {
     // 所属はすべて同じ常駐エージェント。名前・補足・見守り札を同じ箱で検証する。
-    for (const kind of ['watch-only', 'role', 'error', 'failure-only', 'role-failure', 'error-failure', 'watch-failure', 'role-watch-failure', 'error-watch-failure']) {
+    for (const kind of ['idle', 'error-only', 'error-no-pane-failure', 'waiting', 'waiting-watch', 'waiting-failure', 'waiting-watch-failure', 'watch-only', 'role', 'error', 'failure-only', 'role-failure', 'error-failure', 'watch-failure', 'role-watch-failure', 'error-watch-failure']) {
       const hasFailure = kind.includes('failure');
-      const hasWatch = !hasFailure || kind.includes('watch');
+      const hasWatch = kind.includes('watch') || ['role', 'error'].includes(kind);
+      const hasPane = !kind.includes('no-pane');
       const state = { id: 'f1', status: kind.startsWith('error') ? 'error' : 'running',
-        error: kind.startsWith('error') ? '接続を確認してください' : '', termId: 't9', liveConfirmed: true, watchingPanes: [] };
+        error: kind.startsWith('error') ? '接続を確認してください' : '', termId: hasPane ? 't9' : null, liveConfirmed: true, watchingPanes: [] };
       await mountFakeSidebar(win, {
         state,
-        pane: { displayStatus: 'idle' }, agents: [{ id: 'f1', name: 'Watcher', role: kind.startsWith('role') ? '実装担当' : '' }],
+        pane: { displayStatus: kind.startsWith('waiting') ? 'waiting' : 'idle' }, agents: [{ id: 'f1', name: 'Watcher', role: kind.startsWith('role') ? '実装担当' : '' }],
       });
-      await win.evaluate(state => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(state); }, state);
+      await win.evaluate(state => { window.__fake.calls.paneReady = !!state.termId; window.__fake.mount.applyChanged(state); }, state);
       const target = win.locator('#fake-sidebar-root .resident-card');
+      await expect(target.locator('.resident-card-sub')).toBeVisible({ visible: kind.startsWith('error') });
       const measure = () => target.evaluate(el => {
         const button = el.querySelector('.resident-card-toggle').getBoundingClientRect();
         // Canvas の実際の字面と Range のフォント領域から、行箱の余分を除く。
@@ -3372,14 +3375,31 @@ withApp('E05', () => launch([]), async ({ win }) => {
             lineGap: parseFloat(style.lineHeight) - metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent };
         };
         const nodes = [el.querySelector('.resident-card-name'), ...['.resident-card-sub', '.pane-watch-card', '.resident-card-failure'].map(selector => el.querySelector(selector)).filter(node => !node.hidden)];
+        // #787 ペイン表示ボタンが別行に出る状態も、実際の並び順で間隔を測る。
+        const pane = el.querySelector('.resident-card-pane');
         const edges = nodes.map(node => node.matches('.pane-watch-card') ? node.getBoundingClientRect() : ink(node));
+        const labelled = pane.classList.contains('has-label');
+        // 名前の行は、字面より下に見える背景・枠線付きボタンの下端まで含める。
+        edges[0] = { ...edges[0], bottom: Math.max(edges[0].bottom, button.bottom,
+          labelled ? 0 : pane.getBoundingClientRect().bottom) };
+        if (labelled) edges.push(pane.getBoundingClientRect());
+        edges.sort((a, b) => a.top - b.top);
         const gaps = edges.slice(1).map((edge, i) => edge.top - edges[i].bottom);
+        const paneIndex = labelled ? edges.findIndex(edge => edge.top === pane.getBoundingClientRect().top) : -1;
         const failure = el.querySelector('.resident-card-failure');
         const sub = el.querySelector('.resident-card-sub');
-        return { height: el.getBoundingClientRect().height, buttonTop: button.top,
-          shown: el.classList.contains('is-shown'), maxGap: Math.max(...gaps), gaps,
+        const watch = el.querySelector('.pane-watch-card');
+        return { paneLabel: pane.classList.contains('has-label'),
+          paneTopGap: paneIndex > 0 ? gaps[paneIndex - 1] : null,
+          paneWatchGap: !labelled || watch.hidden ? null : watch.getBoundingClientRect().top - pane.getBoundingClientRect().bottom,
+          paneFailureGap: !pane.classList.contains('has-label') || failure.hidden ? null : failure.getBoundingClientRect().top - pane.getBoundingClientRect().bottom,
+          watchFailureGap: watch.hidden || failure.hidden ? null : failure.getBoundingClientRect().top - watch.getBoundingClientRect().bottom,
+          padding: getComputedStyle(el).padding,
+          height: el.getBoundingClientRect().height, buttonTop: button.top,
+          shown: el.classList.contains('is-shown'), maxGap: Math.max(0, ...gaps), gaps,
           subLineGap: sub.hidden ? null : ink(sub).lineGap,
           failureLineGap: failure.hidden ? null : ink(failure).lineGap,
+          subFailureGap: failure.hidden || sub.hidden ? null : ink(failure).top - ink(sub).bottom,
           bottom: el.getBoundingClientRect().bottom - parseFloat(getComputedStyle(el).borderBottomWidth) - edges.at(-1).bottom,
           below: button.top - edges.at(-1).bottom };
 
@@ -3399,15 +3419,25 @@ withApp('E05', () => launch([]), async ({ win }) => {
         if (hasWatch) await expect(target.locator('.pane-watch-card')).toBeVisible();
         else await expect(target.locator('.pane-watch-card')).toBeHidden();
         const watched = await measure();
-        // 旧指定も同じ描画環境で測り、修正前後の比較値を残す。
-        await target.locator('.resident-card-failure').evaluate(el => { el.style.margin = '4px 0 0'; });
-        const old = await measure();
-        await target.locator('.resident-card-failure').evaluate(el => el.style.removeProperty('margin'));
-        console.log('watch card spacing (px)', { kind, shown, old, watched });
+        console.log('watch card spacing (px)', JSON.stringify({ kind, shown, watched }));
         expect(watched.shown).toBe(shown);
-        expect(watched.bottom).toBeGreaterThanOrEqual(watched.maxGap);
-        if (hasFailure && !hasWatch && kind !== 'failure-only') {
-          expect(watched.gaps.at(-1)).toBeGreaterThan(Math.max(watched.subLineGap, watched.failureLineGap));
+        expect.soft(watched.bottom, `${kind}: 下の余白 >= 最大間隔 ${watched.maxGap}px`).toBeGreaterThanOrEqual(watched.maxGap);
+        if (watched.paneLabel) {
+          expect.soft(watched.paneTopGap, `${kind}: 文字つきボタンの上は7px以上`).toBeGreaterThanOrEqual(7);
+        }
+        if (watched.paneWatchGap !== null) {
+          expect.soft(watched.paneWatchGap, `${kind}: 文字つきボタンと見守り札は6px`).toBe(6);
+        }
+        if (watched.paneFailureGap !== null) {
+          expect.soft(watched.paneFailureGap, `${kind}: ボタンと失敗の文は8px以上`).toBeGreaterThanOrEqual(8);
+        }
+        if (hasFailure && hasWatch) expect(watched.watchFailureGap).toBe(6);
+        if (kind === 'idle') {
+          expect(watched.height).toBe(38);
+          expect(watched.padding).toBe('6px 8px');
+        }
+        if (hasFailure && !hasWatch && !watched.paneLabel && watched.subLineGap !== null) {
+          expect.soft(watched.subFailureGap, `${kind}: 補足と失敗の文は行間より広い`).toBeGreaterThan(Math.max(watched.subLineGap, watched.failureLineGap));
         }
         expect(watched.buttonTop).toBe(before.buttonTop);
         expect(watched.below).toBeLessThan(0);
@@ -3526,10 +3556,10 @@ runGroup('E35', '自動終了と手動操作の入力先', 360_000);
 runGroup('E36', '狭幅でのフォーカス', 240_000);
 runGroup('E37', 'API追加時の入力先', 240_000);
 
-withApp('E05', () => launch([]), async ({ win }) => {
+withApp('E05', () => launch([], { isolatedProfile: true }), async ({ win }) => {
   // @title カード全体のクリック範囲と停止操作の分離
   // @check CSS の疑似要素による実際のヒット領域と hidden の表示を確認する。
-  await playwright.step('2行目からペインを開き、停止ボタンでは開かない', async () => {
+  await playwright.step('2行目から相談ルームを開き、停止ボタンでは開かない', async () => {
     await mountFakeSidebar(win, {
       state: { id: 'f1', status: 'running', termId: 't9' },
       backgroundReason: '裏で作業が動いています',
@@ -3537,7 +3567,7 @@ withApp('E05', () => launch([]), async ({ win }) => {
     });
     await win.evaluate(() => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(window.__fake.state || { id: 'f1', status: 'running', termId: 't9' }); });
     const target = win.locator('#fake-sidebar-root .resident-card');
-    await expect(target.locator('.resident-card-main')).toHaveAttribute('aria-disabled', 'false');
+    await expect(target.locator('.resident-card-pane')).toHaveAttribute('aria-disabled', 'false');
     await win.evaluate(() => {
       window.__cardClicks = 0;
       document.querySelector('#fake-sidebar-root .resident-card-main').addEventListener('click', () => window.__cardClicks++);
@@ -3545,7 +3575,7 @@ withApp('E05', () => launch([]), async ({ win }) => {
     const box = await target.locator('.resident-card-sub').boundingBox();
     await win.mouse.click(box.x + 8, box.y + box.height / 2);
     expect(await win.evaluate(() => window.__cardClicks)).toBe(1);
-    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(1);
+    expect(await win.evaluate(() => window.__fake.calls.room)).toBe(1);
     // 疑似要素より状態文字が手前にあり、理由を表示でき、その座標からも開ける。
     await win.evaluate(() => {
       window.__fake.pane.backgroundWorkRunning = true;
@@ -3561,11 +3591,11 @@ withApp('E05', () => launch([]), async ({ win }) => {
     const statusBox = await status.boundingBox();
     await win.mouse.click(statusBox.x + statusBox.width / 2, statusBox.y + statusBox.height / 2);
     expect(await win.evaluate(() => window.__cardClicks)).toBe(2);
-    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(2);
+    expect(await win.evaluate(() => window.__fake.calls.room)).toBe(2);
     await target.locator('.resident-card-toggle').click();
     await expect.poll(async () => (await confirmations(win)).length).toBe(1);
     expect(await win.evaluate(() => window.__cardClicks)).toBe(2);
-    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(2);
+    expect(await win.evaluate(() => window.__fake.calls.room)).toBe(2);
     const settings = win.locator('#fake-sidebar-root .resident-agents-settings');
     await settings.evaluate(el => { el.hidden = true; });
     await expect(settings).toHaveCSS('display', 'none');

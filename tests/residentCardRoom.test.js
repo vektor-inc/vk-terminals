@@ -134,7 +134,7 @@ test('#787 再開の可否・実行中・失敗・ペイン操作と宛先追加
   view.openAgent(agents[1]); await pause(); const group = view.element.querySelector('.resident-room-recipient'); assert.equal(group.hidden, false);
   input.value += ' @ナ'; input.dispatchEvent(new window.Event('input')); input.setSelectionRange(input.value.length, input.value.length); input.dispatchEvent(new window.Event('click'));
   view.element.querySelector('[role=option]').click(); assert.equal(group.hidden, true); assert.match(input.value, /@ナツ /);
-  input.value = '@ナ'; input.dispatchEvent(new window.Event('input')); assert.equal(group.hidden, false);
+  input.value = '@ナ'; input.dispatchEvent(new window.Event('input')); assert.equal(group.hidden, true);
 });
 
 // 仕様書の状態表を、4種類の新規下書きと全イベントの積で確かめる。
@@ -161,6 +161,7 @@ for (const event of transitions) for (const kind of draftKinds) {
     const edit = text => { input.value = text; input.dispatchEvent(new window.Event('input')); };
     const initial = kind === 'empty' ? '' : kind === 'automatic' ? input.value : kind === 'without' ? '相談中' : '@ナツ 相談中';
     if (kind !== 'automatic') edit(initial);
+    if (['without', 'with'].includes(kind)) view.openAgent(agents[event === 'same' ? 1 : 0]);
     const group = view.element.querySelector('.resident-room-recipient');
     const status = view.element.querySelector('.resident-room-card-status');
     const newButton = () => view.element.querySelector('.resident-room-threads > button');
@@ -188,7 +189,7 @@ for (const event of transitions) for (const kind of draftKinds) {
       offered = kind === 'without';
     } else if (event === 'input' || event === 'erase' || event === 'candidate' || event === 'recipient') {
       view.openAgent(agents[1]);
-      if (event === 'input') { edit('手で書いた文'); expected = input.value; offered = true; }
+      if (event === 'input') { edit('手で書いた文'); expected = input.value; offered = kind === 'without'; }
       if (event === 'erase') { edit(''); expected = ''; offered = false; }
       if (event === 'candidate') {
         edit(initial + ' @ナ'); input.setSelectionRange(input.value.length, input.value.length); input.dispatchEvent(new window.Event('click'));
@@ -250,3 +251,49 @@ test('#787 状態欄は確認を先に並べ、更新後も同じ操作にフォ
   }
   sync({ status: 'stopped' }); assert.equal(document.activeElement, view.element.querySelector('textarea'));
 });
+
+for (const scenario of ['宛先を消して書き始める', '宛先を打ち直す', '全部消して書き直す']) {
+  test(`#787 案内はカード操作の結果としてだけ表示する: ${scenario}`, async t => {
+    const { window } = new JSDOM(); const { document } = window;
+    const agents = [{ id: 'a', name: 'ハル' }];
+    const thread = { id: 'old', title: '既存', updatedAt: 1, messageCount: 0, messages: [], deliveries: [] };
+    const view = create({ document, ipc: { on() {}, send() {}, async invoke(channel) {
+      if (channel === 'resident-room:list') return { ok: true, threads: [thread] };
+      if (channel === 'resident-room:read') return { ok: true, thread };
+      if (channel === 'resident-room:post') return { ok: false, message: '失敗' };
+      return { ok: true, recipients: [] };
+    } }, onHide() {}, onOpen() {}, setInterval: () => 1, clearInterval() {} });
+    t.after(() => { view.setVisible(false); window.close(); }); document.body.append(view.element);
+    view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states: new Map() });
+    view.setVisible(true); await pause(); view.openAgent(agents[0]);
+    const input = view.element.querySelector('textarea'), group = view.element.querySelector('.resident-room-recipient');
+    const edit = value => { input.value = value; input.dispatchEvent(new window.Event('input')); };
+    assert.equal(input.value, '@ハル '); assert.equal(group.hidden, true);
+    if (scenario === '宛先を消して書き始める') {
+      edit('相談を書き始める'); assert.equal(group.hidden, true);
+      edit('相談を書き足す'); assert.equal(group.hidden, true);
+    } else if (scenario === '宛先を打ち直す') {
+      for (const value of ['@ハ', '@ハル', '@ハル 相談', '@ハ']) {
+        edit(value); assert.equal(group.hidden, true, value);
+      }
+    } else {
+      edit('相談中'); view.openAgent(agents[0]); assert.equal(group.hidden, false);
+      edit('相談中、追記'); assert.equal(group.hidden, false);
+      view.setVisible(false); view.setVisible(true); await pause(); assert.equal(group.hidden, false);
+      // スレッドの往復・送信失敗・開閉では、表示中の案内を保つ。
+      view.openMessage({ threadId: 'old' }); await pause(); assert.equal(group.hidden, true);
+      view.openMessage({ threadId: null }); await pause(); assert.equal(group.hidden, false);
+      view.element.querySelector('.resident-room-compose > .resident-room-actions button').click(); await pause();
+      assert.equal(group.hidden, false);
+      edit(''); assert.equal(group.hidden, true);
+      edit('もう一度相談を書く'); assert.equal(group.hidden, true);
+    }
+    view.openMessage({ threadId: 'old' }); await pause();
+    view.openMessage({ threadId: null }); await pause(); assert.equal(group.hidden, true);
+    view.setVisible(false); view.setVisible(true); await pause(); assert.equal(group.hidden, true);
+    // 次のカード操作でだけ、案内を再び開始できる。
+    edit('相談中'); view.openAgent(agents[0]); assert.equal(group.hidden, false);
+    group.querySelector('button').click(); assert.equal(group.hidden, true); assert.equal(input.value, '@ハル 相談中');
+    edit('宛先を削除した文'); assert.equal(group.hidden, true);
+  });
+}

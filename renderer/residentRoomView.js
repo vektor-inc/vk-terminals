@@ -49,7 +49,7 @@
     let loadFailed = false, targetSeq = null, hintRevision = 0;
     let hintTimer = null, lastHintAnnouncement = '';
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
-    let cardAgent = null, automaticDraft = '', pendingCard = null, guideSeen = false;
+    let cardAgent = null, offerRecipient = false, automaticDraft = '', pendingCard = null, guideSeen = false;
     const GUIDE_KEY = 'resident-card-room-guide-v1';
     try { guideSeen = !!storage?.getItem(GUIDE_KEY); } catch (_) { /* 保存を読めない環境ではこの起動の間だけ覚える。 */ }
     let agentStates = new Map();
@@ -747,7 +747,10 @@
         return nodes;
       });
       if (focusedAction && !cardStatus.contains(document.activeElement)) (cardStatus.querySelector(`[data-room-action="${focusedAction}"]`) || input).focus();
-      const add = selected === null && agent && M.cardDraft(drafts.get(null) || '', agent.name, automaticDraft, agents).add;
+      // 案内はカード操作でだけ開始し、終了後は入力中に出し直さない。
+      const draft = drafts.get(null) || '';
+      if (!agent || !draft || M.hasRecipient(draft, agent.name, agents)) offerRecipient = false;
+      const add = selected === null && offerRecipient;
       setHidden(addRecipient, !add); setHidden(recipientGroup, !add);
       setText(recipientNote, add ? `書きかけの文を残しています。宛先に ${agent.name} は入っていません。` : '');
       if (agent) setText(addRecipient, `@${agent.name} を宛先に加える`);
@@ -758,6 +761,7 @@
       cardAgent = agent;
       const before = drafts.get(null) || '';
       const next = M.cardDraft(before, agent.name, automaticDraft, agents);
+      offerRecipient = next.add;
       if (next.text !== before) automaticDraft = next.text;
       drafts.set(null, next.text);
       select(null);

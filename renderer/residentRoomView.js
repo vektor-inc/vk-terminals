@@ -501,10 +501,14 @@
         let node = recipientNodes.get(agent.id);
         if (!node) {
           node = button('', event => toggleRecipient(agent.id, event), 'resident-room-to-button');
+          // 名前だけを省略しても「（停止中）」が残るように分ける。
+          node.nameLabel = el('span', 'resident-room-to-name'); node.stateLabel = el('span', 'resident-room-to-state');
+          node.append(node.nameLabel, node.stateLabel);
           recipientNodes.set(agent.id, node);
         }
         const pressed = M.hasRecipient(input.value, agent.name, agents);
-        setText(node, `@${agent.name}${agent.stopped ? '（停止中）' : ''}`);
+        setText(node.nameLabel, `@${agent.name}`); setText(node.stateLabel, agent.stopped ? '（停止中）' : '');
+        node.title = `@${agent.name}`;
         node.setAttribute('aria-pressed', pressed ? 'true' : 'false');
         node.setAttribute('aria-disabled', (agent.stopped && !pressed) || input.readOnly ? 'true' : 'false');
         if (recipientButtons.children[index] !== node) recipientButtons.insertBefore(node, recipientButtons.children[index] || null);
@@ -568,8 +572,9 @@
       const frame = messages.getBoundingClientRect(), rect = target.getBoundingClientRect();
       const style = document.defaultView?.getComputedStyle?.(target);
       const outline = Math.max(0, (parseFloat(style?.outlineWidth) || 0) + (parseFloat(style?.outlineOffset) || 0));
-      if (rect.bottom + outline > frame.bottom) messages.scrollTop += rect.bottom + outline - frame.bottom;
-      else if (rect.top - outline < frame.top) messages.scrollTop += rect.top - outline - frame.top;
+      // 画素への丸めで枠が欠けないよう、下へ送る量は切り上げ、上へ戻す量は切り下げる。
+      if (rect.bottom + outline > frame.bottom) messages.scrollTop = Math.ceil(messages.scrollTop + rect.bottom + outline - frame.bottom);
+      else if (rect.top - outline < frame.top) messages.scrollTop = Math.floor(messages.scrollTop + rect.top - outline - frame.top);
     }
     function renderReply(entry, message, thread) {
       if (!message.awaitUserReply) return;
@@ -965,7 +970,8 @@
           if (position === 'reply' || position === 'unread') {
             // 外側の overflow:hidden な祖先を動かさず、発言一覧の中だけで位置を合わせる。
             const anchor = position === 'reply' ? messageNodes.get(targetSeq)?.article : unreadDivider;
-            if (anchor) messages.scrollTop += anchor.getBoundingClientRect().top - messages.getBoundingClientRect().top - messages.clientTop;
+            // scrollTop は画面の画素に丸められる。切り上がると区切りや発言の上端が欠けるため、手前の整数に揃える。
+            if (anchor) messages.scrollTop = Math.floor(messages.scrollTop + anchor.getBoundingClientRect().top - messages.getBoundingClientRect().top - messages.clientTop);
             if (position === 'reply') targetSeq = null;
             // 短い本文を読み終えた位置なら追従する。非表示の高さ0は末尾とみなさない。
             scrollPosition = messages.scrollTop;

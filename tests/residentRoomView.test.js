@@ -1662,7 +1662,7 @@ async function chatFixture(messages, states = new Map(), saved = '{}') {
   await answer(f, 'resident-room:read', { ok: true, thread: { id: 'a', title: 'a', messages, deliveries: [] } });
   return f;
 }
-const toButton = (f, label) => f.nodes.find(n => n.className === 'resident-room-to-button' && n.textContent === label);
+const toButton = (f, label) => f.nodes.find(n => n.className === 'resident-room-to-button' && n.children.map(child => child.textContent).join('') === label);
 const resident = (seq, name, extra = {}) => ({ seq, at: 1, author: { kind: 'resident', id: name, name }, text: '本文', mentions: [], ...extra });
 
 test('#814 宛先ボタンは手入力と押下状態を同期し、前方一致する別の宛先を残して付け外しする', async () => {

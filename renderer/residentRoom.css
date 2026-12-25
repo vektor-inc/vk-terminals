@@ -114,6 +114,8 @@
 .resident-room-compose > * { flex-shrink: 0; }
 .resident-room-compose > .resident-room-compose-context { flex-shrink: 1; min-height: 56px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
 .resident-room-compose-context > * { flex-shrink: 0; }
+/* フォーカス移動の送り位置は画素に丸められるため、端に余裕を持たせて枠が欠けないようにする。 */
+.resident-room-compose-context { scroll-padding-block: 2px; }
 .resident-room-compose > .resident-room-compose-context:where(:not(:has(> :not([hidden])))) { display: none; }
 
 /* 宛先ボタンと届き先の案内
@@ -143,6 +145,25 @@
    ========================================================================== */
 @media (max-height: 660px) {
   .resident-room-compose { padding-top: 12px; padding-bottom: 12px; gap: 8px; }
+}
+/* 背の低い狭い画面の宛先ボタン
+   ========================================================================== */
+/* 入力欄と送信を画面内に残すため、宛先は名前を1行に省略して1段分だけ見せ、残りは縦に送る。 */
+@media (max-height: 720px) {
+  @container (max-width: 639px) {
+    .resident-room-to-buttons { flex: 1 1 0; flex-wrap: wrap; max-height: 28px; }
+    .resident-room-to-button { display: flex; min-width: 0; white-space: nowrap; }
+    .resident-room-to-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .resident-room-to-state { flex-shrink: 0; }
+    .resident-room-to { row-gap: 4px; }
+    .resident-room-to > p.resident-room-hint { flex-basis: 100%; }
+  }
+}
+/* 宛先の段を足した分、660px以下では上の余白も詰めて送信ボタンを画面内に収める。 */
+@media (max-height: 660px) {
+  @container (max-width: 639px) {
+    .resident-room-compose { padding-top: 8px; }
+  }
 }
 .resident-room-options { position: absolute; bottom: 100%; left: 0; right: 0; max-height: 220px; overflow: auto; background: #161b22; border: 1px solid #8b949e; border-radius: 6px; z-index: 2; padding: 12px; }
 .resident-room-options [role="option"] { padding: 4px 8px; cursor: pointer; }

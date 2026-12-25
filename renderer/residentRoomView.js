@@ -27,7 +27,7 @@
     }
     return request;
   }
-  function create({ document, ipc, storage, onOpen, onHide, confirmStop, escapeLayers, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
+  function create({ document, ipc, storage, onOpen, onHide, confirmStop, escapeLayers, focusTraps, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
     const el = (tag, className = '', text = '') => {
       const node = document.createElement(tag);
       node.className = className;
@@ -265,8 +265,11 @@
       dialog.append(name, image, error, navigation); document.body.append(dialog);
       // 背後のサイドバーが Esc の標準動作を止めないよう、共通の最前面レイヤーで受ける。
       const unregisterEscape = escapeLayers.register(() => dialog.close());
-      dialog.addEventListener('close', () => { unregisterEscape(); revision++; dialog.remove(); imageModalOpen = false; reportVisibility(); origin.focus(); });
-      dialog.showModal(); closeImage.focus(); show();
+      dialog.addEventListener('close', () => { unregisterEscape(); releaseFocusTrap(); revision++; dialog.remove(); imageModalOpen = false; reportVisibility(); origin.focus(); });
+      dialog.showModal();
+      // 共通管理に登録し、拡大中はアプリ内ブラウザのページも隠す。
+      const releaseFocusTrap = focusTraps.activate(dialog, { initialFocus: closeImage });
+      show();
     }
     function syncSidebar() {
       const delayCount = threads.reduce((sum, t) => sum + (t.deliveryWaitCount || 0), 0);

@@ -3629,7 +3629,7 @@ function createSidebar() {
 // 一覧の組み立てと更新は renderer/residentSidebar.js が持ち、ここでは画面全体の部品（ペイン・確認・編集画面）を渡す。
 function createResidentAgentsGroup() {
   residentRoomView = VKResidentRoomView.create({
-    document, ipc: VKIpc, escapeLayers, storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
+    document, ipc: VKIpc, escapeLayers, focusTraps, storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
     onOpen: showResidentRoom,
     onHide: () => { hideResidentPane({ focus: 'caller' }); if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
     confirmStop: () => openResidentStopConfirmDialog('このスレッドを止めますか？まだ届いていない発言は届かなくなり、以後の発言は記録だけで、誰にも届きません。止めたスレッドは再開できません。', { label: 'スレッドを止める確認', action: '止める' }),

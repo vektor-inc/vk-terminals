@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createRefreshQueue, create } = require('../renderer/residentRoomView');
+const { createFocusTrapStack } = require('../renderer/focusTrap');
 
 test('通知をまとめ、読み取り中は重ねず、最後に一度だけ取り直す', async () => {
   const scheduled = []; let calls = 0, finish;
@@ -53,6 +54,7 @@ function fixture(saved = null, overrides = {}) {
   const pending = [], handlers = {}, sent = []; let ticks = 0, cleared = 0, intervalCallback;
   const view = create({ document: doc, ipc: { send: (name, value) => sent.push({ name, value }), on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => name === 'resident-room:preview' ? Promise.resolve(overrides.preview ? overrides.preview(value) : { ok: true, recipients: [], count: 0 }) : new Promise(resolve => pending.push({ name, value, resolve })) },
     escapeLayers: { register: () => () => {} },
+    focusTraps: { activate: (_dialog, { initialFocus }) => { initialFocus.focus(); return () => {}; } },
     storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
     setInterval(fn) { intervalCallback = fn; ticks++; return ticks; }, clearInterval() { cleared++; }, ...overrides,
   });
@@ -1573,9 +1575,19 @@ for (const check of ['U9', 'U10']) test(`#813 ${check}: 画像の表示順と拡
   }
 });
 
-for (const via of ['Escape', '閉じる']) test(`#813 E1: ${via} で画像を閉じ、Escape レイヤーを解除して元の画像へ戻る`, async () => {
+for (const via of ['Escape', '閉じる']) test(`#813 E1/A19: ${via} で画像を閉じ、共通モーダル管理を解除して元の画像へ戻る`, async () => {
   let onEscape = null;
-  const f = fixture(null, { escapeLayers: { register(handler) { onEscape = handler; return () => { onEscape = null; }; } } });
+  const counts = [];
+  let focusTraps;
+  const f = fixture(null, {
+    escapeLayers: { register(handler) { onEscape = handler; return () => { onEscape = null; }; } },
+    focusTraps: { activate: (...args) => focusTraps.activate(...args) },
+  });
+  // 実際の共通管理で、モーダル数の通知と背後の無効化も確認する。
+  f.doc.addEventListener = () => {};
+  f.doc.removeEventListener = () => {};
+  focusTraps = createFocusTrapStack(f.doc, count => counts.push(count));
+  f.doc.body.append(f.view.element);
   f.view.setVisible(true); await pause();
   await answer(f, 'resident-room:list', listing);
   const body = thread('a'); body.messages[0].attachments = [{ id: 'one', name: 'screen.png' }];
@@ -1586,16 +1598,32 @@ for (const via of ['Escape', '閉じる']) test(`#813 E1: ${via} で画像を閉
   let dialog;
   f.doc.createElement = tag => {
     const node = createElement(tag);
-    if (tag === 'dialog') { dialog = node; node.showModal = () => {}; node.close = () => node.fire('close'); }
+    if (tag === 'dialog') {
+      dialog = node;
+      node.contains = target => { for (; target; target = target.parentNode) if (target === node) return true; return false; };
+      node.showModal = () => { node.open = true; };
+      node.close = () => node.fire('close');
+    }
     return node;
   };
   const tile = f.nodes.find(n => n.tag === 'button' && n.className.includes('resident-room-sent-image'));
+  const focusTile = tile.focus.bind(tile);
+  tile.focus = () => {
+    assert.deepEqual(counts, [1, 0]);
+    assert.equal(onEscape, null);
+    assert.notEqual(f.view.element.inert, true);
+    focusTile();
+  };
   await tile.fire('click');
+  assert.equal(dialog.open, true);
+  assert.deepEqual(counts, [1]);
+  assert.equal(f.view.element.inert, true);
   assert.equal(typeof onEscape, 'function');
   assert.equal(f.doc.activeElement.textContent, '閉じる');
   if (via === 'Escape') await onEscape();
   else await f.doc.activeElement.fire('click');
   assert.equal(onEscape, null);
+  assert.deepEqual(counts, [1, 0]);
   assert.equal(dialog.parentNode, null);
   assert.equal(f.doc.activeElement, tile);
   f.view.setVisible(false);

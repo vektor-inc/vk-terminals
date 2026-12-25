@@ -2088,9 +2088,9 @@ button.sidebar-section-header:hover {
 .resident-card {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto 24px;
   align-items: center;
-  padding: 6px 8px;
+  padding: 6px 8px 10px;
   column-gap: 6px;
   margin-bottom: 8px;
   border: 1px solid #3a4756;
@@ -5389,3 +5389,6 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   height: auto;
   min-height: 24px;
 }
+
+/* 操作結果はペイン操作から離して示す。 */
+.resident-card-failure { grid-row: 2; margin-bottom: 10px; }

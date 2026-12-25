@@ -98,10 +98,12 @@
       }
       offerRecipient = false; renderCardContext(); updateHint(); input.focus();
     }); addRecipient.hidden = true;
-    const notice = el('div', 'resident-room-band'); notice.hidden = true;
+    const notice = el('div', 'resident-room-guide'); notice.hidden = true;
     notice.append(el('p', '', 'カードから相談ルームで話しかけられます。常駐ペインはカードの「ペインを表示」から開けます。'), button('閉じる', () => { notice.hidden = true; focusVisible(); }));
-    compose.replaceChildren(cardStatus, addRecipient, label, suggestionList, input, hint, actions);
-    detail.append(notice, detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, layout);
+    const recipientGroup = el('div', 'resident-room-recipient');
+    const recipientNote = el('p'); recipientNote.setAttribute('role', 'status'); recipientGroup.append(recipientNote, addRecipient);
+    compose.replaceChildren(cardStatus, recipientGroup, label, suggestionList, input, hint, actions);
+    detail.append(detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, notice, layout);
     const row = el('div', 'resident-room-row'); row.hidden = true;
     const rowButton = button('相談ルーム', onOpen, 'resident-room-open'); rowButton.id = 'resident-room-open';
     const rowTitle = el('span', 'resident-room-row-title'); const rowName = el('span', 'resident-room-row-name', '相談ルーム');
@@ -732,7 +734,8 @@
       if (focused) (cardStatus.querySelector('button') || input).focus();
       if (agent && M.hasRecipient(drafts.get(null) || '', agent.name, agents)) offerRecipient = false;
       const add = selected === null && agent && offerRecipient;
-      setHidden(addRecipient, !add);
+      setHidden(addRecipient, !add); setHidden(recipientGroup, !add);
+      setText(recipientNote, add ? `書きかけの文を残しています。宛先に ${agent.name} は入っていません。` : '');
       if (agent) setText(addRecipient, `@${agent.name} を宛先に加える`);
     }
     function openAgent(agent) {

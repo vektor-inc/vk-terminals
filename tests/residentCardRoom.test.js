@@ -359,6 +359,44 @@ test('#787 改名前の自動宛先だけの下書きは次のカード操作で
   assert.equal(view.element.querySelector('.resident-room-recipient').hidden, true);
 });
 
+for (const outcome of ['cancel', 'read-failure']) test(`#813 宛先の案内後に画像がなくなっても宛先を追加する ${outcome}`, async t => {
+  const { window } = new JSDOM(); const { document } = window;
+  let rejectRead;
+  const view = create({ document, ipc: { on() {}, send() {}, async invoke(channel) {
+    if (channel === 'resident-room:list') return { ok: true, threads: [] };
+    if (channel === 'resident-room:attachment-import') return { ok: true, attachment: { id: 'image-a', name: 'screen.png', thumbnail: 'data:image/png;base64,AA==' } };
+    return { ok: true, recipients: [] };
+  } }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+  t.after(() => { view.setVisible(false); window.close(); }); document.body.append(view.element);
+  const agents = [{ id: 'a', name: 'ハル' }, { id: 'b', name: 'ナツ' }];
+  view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states: new Map() });
+  view.setVisible(true); await pause(); view.openAgent(agents[0]); await pause();
+  const input = view.element.querySelector('textarea'), group = view.element.querySelector('.resident-room-recipient');
+  assert.equal(input.value, '@ハル ');
+  // 添付済み、または読み込み待ちの状態で別のカードを選ぶ。
+  const event = new window.Event('paste', { cancelable: true });
+  event.clipboardData = { getData: () => '', files: [{ name: 'screen.png', size: 10, arrayBuffer: () => outcome === 'read-failure' ? new Promise((resolve, reject) => { rejectRead = reject; }) : Promise.resolve(new ArrayBuffer(10)) }] };
+  input.dispatchEvent(event); await pause();
+  view.openAgent(agents[1]); await pause();
+  assert.equal(input.value, '@ハル '); assert.equal(group.hidden, false);
+  assert.equal(group.querySelector('button').textContent, '@ナツ を宛先に加える');
+  if (outcome === 'cancel') {
+    assert.equal(view.element.querySelectorAll('.resident-room-draft-image').length, 1);
+    view.element.querySelector('.resident-room-image-remove').click();
+  } else {
+    assert.match(view.element.querySelector('[role=status].resident-room-hint').textContent, /画像を読み込んでいます/);
+    rejectRead(new Error('read failed'));
+  }
+  await pause();
+  // 画像がなくなっても表示中の操作は有効で、元の宛先を残して追加する。
+  assert.equal(view.element.querySelectorAll('.resident-room-draft-image').length, 0);
+  if (outcome === 'read-failure') assert.match(view.element.querySelector('form > [role=alert].resident-room-error').textContent, /読み込めませんでした/);
+  assert.equal(input.value, '@ハル '); assert.equal(group.hidden, false);
+  group.querySelector('button').click();
+  assert.equal(input.value, '@ナツ @ハル '); assert.equal(group.hidden, true);
+  group.querySelector('button').click(); assert.equal(input.value, '@ナツ @ハル ');
+});
+
 for (const mode of ['automatic', 'image-only', 'loading']) test(`#813/#787 カード切替で画像の下書きと宛先を守り、送信後に消す ${mode}`, async t => {
   const { window } = new JSDOM(); t.after(() => window.close());
   const { document } = window; const posts = []; let finish;

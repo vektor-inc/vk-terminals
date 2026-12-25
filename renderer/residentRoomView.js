@@ -108,7 +108,8 @@
     const addRecipient = button('', () => {
       const agent = currentCardAgent();
       if (composing || selected !== null || !agent) return;
-      if (M.cardDraft(input.value, agent.name, automaticDraft, agents).add || ((draftImages(null).length || imageLoading.get(null)) && !M.hasRecipient(input.value, agent.name, agents))) {
+      // 案内後に画像を取り消したり読み込みが失敗しても、宛先追加は実行する。
+      if (offerRecipient && !M.hasRecipient(input.value, agent.name, agents)) {
         input.value = `@${agent.name} ` + input.value; drafts.set(null, input.value);
         automaticDraft = '';
       }

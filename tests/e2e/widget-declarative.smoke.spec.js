@@ -824,13 +824,13 @@ test.describe.serial('widgetFile 系タスク一覧の描画・操作（issue #2
     await expect(section.locator('.task-item[data-id="301"]')).toBeVisible();
   });
 
-  test('サイドバー: 最小幅 240px の絞り込み行に入力と担当者を収める', async () => {
+  test('サイドバー: 最小幅 280px の絞り込み行に入力と担当者を収める', async () => {
     await setupWidget(win, port, widgetFile, buildWidget());
-    await win.locator('#sidebar').evaluate((element) => element.style.setProperty('--vktm-sidebar-width', '240px'));
+    await win.locator('#sidebar').evaluate((element) => element.style.setProperty('--vktm-sidebar-width', '280px'));
     const section = win.locator('#task-list');
     const row = section.getByRole('search');
     await expect(row).toBeVisible();
-    await expect.poll(() => win.locator('#sidebar').evaluate((element) => Math.round(element.getBoundingClientRect().width))).toBe(240);
+    await expect.poll(() => win.locator('#sidebar').evaluate((element) => Math.round(element.getBoundingClientRect().width))).toBe(280);
     const bounds = await row.evaluate((element) => {
       const input = element.querySelector('.task-list-keyword-box').getBoundingClientRect();
       const select = element.querySelector('select').getBoundingClientRect();

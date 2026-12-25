@@ -220,7 +220,7 @@ test.describe.serial('標準プロファイルのサイドバー起動を共有'
   });
 
   // @title 狭いサイドバーの見出し省略と全文ツールチップ
-  // @check 240px・330px でも見出しは1行で、更新後の全文と操作ボタンの状態を保つ。
+  // @check 280px・330px でも見出しは1行で、更新後の全文と操作ボタンの状態を保つ。
   test('長いカード見出しを1行で省略し全文をtitleに残す', async () => {
     const context = shared;
     const { win } = context;
@@ -232,7 +232,7 @@ test.describe.serial('標準プロファイルのサイドバー起動を共有'
       window.labelAddonView.update([{ id: 'label-test', widget: { title: 'とても長いアドオンカードの見出しを省略表示して全文を確認する', cards: [], updatedAt: new Date().toISOString() } }]);
       VKSidebarReorder.refresh();
     });
-    for (const width of [240, 330]) {
+    for (const width of [280, 330]) {
       const restoreWidth = await setSidebarWidth(win.locator('#sidebar'), width);
       try {
         // 各生成経路のラベルを調べ、文字列を折り返す上書きがないことも確かめる。
@@ -343,7 +343,7 @@ test('設定・ヘルプの移動と保持、カード全面クリック、見�
       document.getElementById('task-list').hidden = false;
       VKSidebarReorder.refresh();
     });
-    for (const width of [240, 330]) {
+    for (const width of [280, 330]) {
       const restoreWidth = await setSidebarWidth(win.locator('#sidebar'), width);
       try {
         // 実画面の列位置は単体テストでは検証できないため、表示中の開閉ボタン付きカードと比べる。

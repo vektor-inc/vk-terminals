@@ -367,6 +367,8 @@ async function expectScrollToEnd(scrollable) {
 
         await showFailedToast();
         await expect(toast).toBeVisible();
+        // 測定に5秒以上かかっても自動で隠れないよう、マウスを載せて保持する。
+        await toast.hover();
         expect(await getPositions()).toEqual(positions);
         const longMessage = '長い通知の本文です。'.repeat(100);
         await win.evaluate(message => setExternalUrlToastMessage(message), longMessage);

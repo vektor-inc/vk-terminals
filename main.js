@@ -511,11 +511,11 @@ ipcMain.handle('resident-agents:read', event => {
   const state = residentAgents.read();
   // 読めなくなったことを記録し、読めない状態から読めるようになったときだけ、同じ state で調停と掃除を行う（普通の読み取りでは何もしない）。
   if (recordResidentDefinitionsRead(state)) reconcileResidents({ state, recovered: true });
-  return { ...state, codexModels: require('./utils/residentModelOptions').readCodexModelOptions(), presets: residentPresetApi.describePresets(residentPresets) };
+  return { ...state, codexModels: require('./utils/residentModelOptions').readCodexModelOptions(), templates: residentTemplateApi.describeTemplates() };
 });
-ipcMain.handle('resident-agents:register-presets', (event, id) => {
+ipcMain.handle('resident-agents:register-templates', (event, ids) => {
   assertResidentDefinitionSender(event);
-  return residentPresetApi.registerPresets({ presets: residentPresets, id, store: residentAgents, files: require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR), reconcile: () => reconcileResidents(), notify: notifyResidentDefinitionsChanged });
+  return residentTemplateApi.registerTemplates({ ids, store: residentAgents, files: require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR), reconcile: () => reconcileResidents(), notify: notifyResidentDefinitionsChanged });
 });
 ipcMain.handle('resident-agents:save', (event, value) => {
   assertResidentDefinitionSender(event);
@@ -552,19 +552,7 @@ const { USER_CONFIG_MAX_BYTES, normalizeLiveConfig, changedLiveKeys, normalizeRe
 const { createRestartApplication } = require('./utils/restartApplication');
 // 組み込み用の入口（embedded.js）から起動されたときだけ値が入る。electron . では null。
 const EMBEDDED_OPTIONS = getEmbeddedOptions();
-// 起動時の定義だけを保持し、設定のライブ反映では差し替えない。
-const residentPresetApi = require('./utils/residentAgentPresets');
-const residentPresets = (() => {
-  try {
-    const file = settingsDescriptorPath();
-    if (!file) return null;
-    const descriptor = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return isValidSettingsDescriptor(descriptor) ? residentPresetApi.validateResidentAgentPresets(descriptor.residentAgentPresets, message => console.warn(`[vk-terminals] ${message}`)) : null;
-  } catch (error) {
-    console.warn(`[vk-terminals] residentAgentPresets unavailable: settings descriptor ${error instanceof SyntaxError ? 'JSON parse' : 'read'} failed`);
-    return null;
-  }
-})();
+const residentTemplateApi = require('./utils/residentAgentTemplates');
 
 const SETUP_SHELL = EMBEDDED_OPTIONS?.setupShell || null;
 const PANE_HOLDER = SETUP_SHELL ? null : resolvePaneHolder({ argv: process.argv, embedded: EMBEDDED_OPTIONS, warn: message => console.warn(`[vk-terminals] ${message}`) });

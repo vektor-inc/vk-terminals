@@ -92,6 +92,7 @@ test('0件のときは説明と追加の入口を出し、追加するとカー�
     expect(order.indexOf('resident-agents')).toBe(order.indexOf('task-list') - 1);
 
     await group.getByRole('button', { name: '常駐エージェントを追加' }).click();
+    await win.getByRole('button', { name: 'ゼロから作る', exact: true }).click();
     const name = win.locator('#resident-name');
     await expect(name).toBeFocused();
     await name.fill('Alpha');

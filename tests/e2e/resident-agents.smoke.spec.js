@@ -13,7 +13,6 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     const open = async () => { await win.locator('#settings-btn').click(); await win.locator('.resident-open').click(); };
     await open();
     const modal = win.locator('.resident-modal');
-    await expect(modal.locator('.resident-presets-add')).toHaveCount(0);
     // PC の一覧列と最小幅の両方で、ボタン名「追加」が同じ行に収まる。
     for (const width of [1280, 600]) {
       await win.setViewportSize({ width, height: 900 });
@@ -34,6 +33,7 @@ test('定義の追加・編集・複製・削除と再起動後の復元', async
     }
     await win.setViewportSize({ width: 1280, height: 900 });
     await modal.getByRole('button', { name: '追加', exact: true }).click();
+    await win.getByRole('button', { name: 'ゼロから作る', exact: true }).click();
     await modal.getByRole('button', { name: '保存', exact: true }).click();
     await expect(modal.getByText('名前を入力してください。', { exact: true })).toBeVisible();
     await modal.getByLabel('名前（必須）', { exact: true }).fill('Wada');
@@ -181,6 +181,7 @@ test('長い名前とモデル名を持つ複製を一覧の列内で折り返�
     await win.locator('.resident-open').click();
     const modal = win.locator('.resident-modal');
     await modal.getByRole('button', { name: '追加', exact: true }).click();
+    await win.getByRole('button', { name: 'ゼロから作る', exact: true }).click();
     await modal.getByLabel('名前（必須）', { exact: true }).fill('Wada Reviewer');
     await modal.getByLabel('モデル', { exact: true }).selectOption('__custom__');
     await modal.getByLabel('モデル名', { exact: true }).fill('claude-sonnet-4-6-20260101');
@@ -233,6 +234,7 @@ for (const choice of ['破棄して移動', '保存して移動']) {
       await win.locator('.resident-open').click();
       const modal = win.locator('.resident-modal');
       await modal.getByRole('button', { name: '追加', exact: true }).click();
+      await win.getByRole('button', { name: 'ゼロから作る', exact: true }).click();
       await modal.getByLabel('名前（必須）', { exact: true }).fill('複製元');
       await modal.getByLabel('ペルソナ', { exact: true }).fill('保存済み');
       await modal.getByRole('button', { name: '保存', exact: true }).click();
@@ -267,12 +269,14 @@ for (const hasSavedAgent of [false, true]) {
       const add = modal.getByRole('button', { name: '追加', exact: true });
       if (hasSavedAgent) {
         await add.click();
+        await win.getByRole('button', { name: 'ゼロから作る', exact: true }).click();
         await modal.getByLabel('名前（必須）', { exact: true }).fill('保存済み定義');
         await modal.getByRole('button', { name: '保存', exact: true }).click();
         await expect(modal.locator('.settings-msg')).toHaveText('保存しました。');
       }
       // 新規定義は保存せず、その変更を破棄して複製を試みる。
       await add.click();
+      await win.getByRole('button', { name: 'ゼロから作る', exact: true }).click();
       await modal.getByLabel('名前（必須）', { exact: true }).fill('破棄する新規定義');
       await modal.getByLabel('ペルソナ', { exact: true }).fill('破棄する内容');
       await modal.getByRole('button', { name: '複製', exact: true }).click();
@@ -329,6 +333,7 @@ test('プルダウンのモデルを保存して開き直す', async () => {
     await win.locator('.resident-open').click();
     const modal = win.locator('.resident-modal');
     await modal.getByRole('button', { name: '追加', exact: true }).click();
+    await win.getByRole('button', { name: 'ゼロから作る', exact: true }).click();
     await modal.getByLabel('名前（必須）', { exact: true }).fill('モデル選択');
     await modal.getByLabel('モデル', { exact: true }).selectOption('opus');
     await modal.getByRole('button', { name: '保存', exact: true }).click();
@@ -340,4 +345,35 @@ test('プルダウンのモデルを保存して開き直す', async () => {
   } finally {
     if (running) await closeApp(running);
   }
+});
+
+// @title テンプレート追加のキーボード導線と停止登録
+// 実際のフォーカスの復帰と Esc の重なり順は Electron で確かめる。
+test('テンプレート選択を Esc で閉じて操作元に戻り、選んだ1人を停止登録する', async () => {
+  let running;
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-template-' });
+    const win = running.win;
+    await win.locator('#settings-btn').click();
+    await win.locator('.resident-open').click();
+    const modal = win.locator('.resident-modal');
+    await modal.locator('.resident-add').focus();
+    await win.keyboard.press('Enter');
+    await win.getByRole('button', { name: 'テンプレートから選ぶ', exact: true }).click();
+    const picker = win.locator('.resident-confirm');
+    await expect(picker.getByRole('checkbox')).toHaveCount(4);
+    await win.keyboard.press('Escape');
+    await expect(modal).toBeVisible();
+    await expect(modal.locator('.resident-add')).toBeFocused();
+    await modal.locator('.resident-add').click();
+    await win.getByRole('button', { name: 'テンプレートから選ぶ', exact: true }).click();
+    for (const box of await picker.getByRole('checkbox').all()) await box.uncheck();
+    await expect(picker.getByRole('button', { name: '追加する', exact: true })).toBeDisabled();
+    await picker.getByRole('checkbox').first().check();
+    await picker.getByRole('button', { name: '追加する', exact: true }).click();
+    await expect(modal.locator('.settings-msg')).toContainText('1人追加しました');
+    await expect(modal.locator('#resident-name')).toHaveValue('開発担当');
+    await modal.locator('.resident-close').click();
+    await expect(win.locator('.resident-card').getByRole('button', { name: '開発担当を再開', exact: true })).toBeVisible();
+  } finally { if (running) await closeApp(running); }
 });

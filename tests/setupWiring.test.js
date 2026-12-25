@@ -151,7 +151,8 @@ test('renderer: 組み込みのオプションが無いときはパネルを作�
   // 定義 1 + 呼び出し 1。
   assert.equal(calls.length, 2);
   assert.match(app, /cfg && cfg\.setupPanelEnabled === true && !setupPanel\) setupPanel = createSetupPanelController\(\)/);
-  assert.match(app, /const mainNodes = setupPanel \? setupPanel\.layout\(newContent, \{ preserveContent: !!paneFocusMode\?\.room \}\) : \[newContent\];/);
+  // 相談ルームの表示中は、パネルを並べない。
+  assert.match(app, /const mainNodes = setupPanel && !roomOpen \? setupPanel\.layout\(newContent\) : \[newContent\];/);
   assert.match(app, /VKIpc\.invoke\('setup:initial-pane'\)/);
 });
 

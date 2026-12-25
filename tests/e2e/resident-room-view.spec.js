@@ -209,8 +209,8 @@ for (const engine of ['claude', 'codex']) {
       await expect(room.locator('article[data-seq="2"]')).toBeInViewport();
       expect(await win.locator('#root').evaluate(node => node.scrollTop)).toBe(0);
       await expect(input).toBeInViewport();
-      // @step #785 A15: ブラウザを全面表示し、通知の受け口から発言を開く（相談ルームの非表示時・表示済みの両方）。
-      // @check inert が外れ、外枠がずれず対象発言・見出し・しまう・再表示後のタブが見える。
+      // @step #785 A15: ブラウザと相談ルームが並ばない幅でブラウザを前に出し、通知の受け口から発言を開く（相談ルームの非表示時・表示済みの両方）。
+      // @check inert が外れ、外枠がずれず対象発言・会話の題・しまう・再表示後のタブが見える。
       await running.app.evaluate(({ session }, partition) => {
         session.fromPartition(partition).protocol.handle('https', () => new Response('<title>A15 保持するページ</title><p>保持する本文</p>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
       }, require('../../utils/internalBrowserPolicy').PARTITION);
@@ -227,13 +227,21 @@ for (const engine of ['claude', 'codex']) {
       });
       await win.evaluate(() => setInternalBrowserOpen(false));
       await resizeRoomWindow(running, [1080, 900]);
+      // #816 相談ルームの表示中は全面表示の重ね表示を使わず、幅が足りなければ後から開いた列だけを出す。
+      const expectBrowserColumnOnly = async () => {
+        await expect(win.locator('#root')).not.toHaveClass(/internal-browser-overlay/);
+        await expect(room).toBeHidden();
+        await expect.poll(() => win.evaluate(() => internalBrowserSidebar.getBoundingClientRect().width === document.getElementById('root').clientWidth)).toBe(true);
+        await expect(win.getByRole('button', { name: '相談ルームを表示', exact: true })).toBeVisible();
+      };
       for (const alreadyOpen of [false, true]) {
         if (!alreadyOpen) await room.getByRole('button', { name: '相談ルームをしまう' }).click();
-        // ウィンドウの最小幅を変えず、表示の拡大で正規の全面表示に入る。
+        // ウィンドウの最小幅を変えず、表示の拡大で相談ルームとブラウザが並ばない幅にする。
         await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(2));
         await win.evaluate(() => setInternalBrowserOpen(true));
-        await expect(win.locator('#root')).toHaveClass(/internal-browser-overlay/);
-        await expect.poll(() => win.evaluate(() => !!document.querySelector('.resident-room')?.inert)).toBe(alreadyOpen);
+        if (alreadyOpen) await expectBrowserColumnOnly();
+        else await expect(win.locator('#root')).toHaveClass(/internal-browser-overlay/);
+        await expect(room).toBeHidden();
         await expect.poll(() => running.app.evaluate(() => globalThis.a15RoomVisible)).toBeNull();
         const request = await win.evaluate(async () => ({ threadId: (await VKIpc.invoke('resident-room:list')).threads[0].id, seq: 2 }));
         await running.app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.send('resident-room:open-message', value), request);
@@ -248,7 +256,7 @@ for (const engine of ['claude', 'codex']) {
         // #785 R1: overflow:hidden の外枠もプログラムからはスクロールできるため、座標も検証する。
         expect(await win.locator('#root').evaluate(node => node.scrollTop)).toBe(0);
         const titlebarBottom = await win.locator('.titlebar').evaluate(node => node.getBoundingClientRect().bottom);
-        for (const control of [room.locator('h2').first(), room.getByRole('button', { name: '相談ルームをしまう' }), input]) {
+        for (const control of [room.locator('.resident-room-title'), room.getByRole('button', { name: '相談ルームをしまう' }), input]) {
           await expect(control).toBeInViewport();
           expect(await control.evaluate(node => node.getBoundingClientRect().top)).toBeGreaterThanOrEqual(titlebarBottom);
         }
@@ -260,7 +268,7 @@ for (const engine of ['claude', 'codex']) {
         expect(await win.evaluate(() => VKIpc.invoke('internal-browser:get-tabs'))).toEqual(browserTabs);
         expect(await running.app.evaluate(({ webContents }) => webContents.getAllWebContents().filter(wc => wc.getURL() === 'https://a15.test/retained').map(wc => wc.id))).toEqual(retainedPages);
         await win.locator('#internal-browser-toggle').click();
-        await expect(win.locator('#root')).toHaveClass(/internal-browser-overlay/);
+        await expectBrowserColumnOnly();
         await expect(win.locator('.internal-browser-tab').filter({ hasText: 'A15 保持するページ' })).toHaveCount(1);
         expect(await win.locator('#root').evaluate(node => node.scrollTop)).toBe(0);
         expect(await win.locator('.internal-browser-tab').first().evaluate(node => node.getBoundingClientRect().top)).toBeGreaterThanOrEqual(titlebarBottom);
@@ -309,7 +317,7 @@ async function mountRoom(page, width = 1100) {
   await page.setViewportSize({ width, height: 800 });
   await page.setContent('<main id="room-host" style="display:flex;height:760px"></main>');
   await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
-  for (const file of ['residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
+  for (const file of ['escapeLayer.js', 'residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
   await page.evaluate(() => {
     const threads = Array.from({ length: 30 }, (_, i) => ({ id: `t${i}`, title: `相談 ${i}`, messageCount: 20, updatedAt: 1 }));
     const body = id => ({ id, title: id, messages: Array.from({ length: 20 }, (_, i) => ({ seq: i + 1, at: 1, author: { kind: 'resident', name: '相談役' }, text: `発言 ${i}\n`.repeat(4), mentions: [] })), deliveries: [] });
@@ -327,7 +335,7 @@ async function mountRoom(page, width = 1100) {
       if (name === 'resident-room:post') return { ok: true, thread: value.threadId, seq: appendMessage(value.threadId, value.text, { kind: 'human' }) };
       return { ok: true, thread: structuredClone(bodies.get(value)) };
     } };
-    window.roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => JSON.stringify({}), setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
+    window.roomView = VKResidentRoomView.create({ document, ipc, escapeLayers: VKEscapeLayer.createEscapeLayerStack(document), storage: { getItem: () => JSON.stringify({}), setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
     window.addRoomMessage = async text => {
       appendMessage('t0', text, { kind: 'resident', name: '相談役' });
       await roomView.refresh();
@@ -338,6 +346,12 @@ async function mountRoom(page, width = 1100) {
     roomView.setVisible(true);
   });
   await expect(page.locator('.resident-room article')).toHaveCount(20);
+}
+
+// スレッドはタイトルを押して開く一覧から選ぶ。
+async function pickThread(page, id) {
+  await page.locator('.resident-room-title').click();
+  await page.locator(`.resident-room-threads [data-thread-id="${id}"]`).click();
 }
 
 // @title 途中を読んでいるときに送った返事を確認できる
@@ -400,13 +414,12 @@ for (const unread of [0, 1, 3]) test(`A11: 未読${unread}件で返事した後�
 // @title 相談ルームの一覧と本文のスクロールを復元する
 // @step 一覧と本文を途中へ動かし、しまってDOMを外してから開き直す。
 // @check 両方の位置が保たれ、末尾を見ていた場合には末尾へ戻る。
-test('A1: 一覧と本文のスクロール位置・末尾追従を復元する', async ({ page }) => {
+test('A1: 本文のスクロール位置・末尾追従を復元する', async ({ page }) => {
   await mountRoom(page);
-  const messages = page.locator('.resident-room-messages'), aside = page.locator('.resident-room-threads');
+  const messages = page.locator('.resident-room-messages');
   await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
   await expect(page.locator('#resident-room-open')).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
   await messages.evaluate(node => { node.scrollTop = 150; node.dispatchEvent(new Event('scroll')); });
-  await aside.evaluate(node => { node.scrollTop = 100; node.dispatchEvent(new Event('scroll')); });
   const reopen = () => page.evaluate(() => {
     roomView.setVisible(false); roomView.element.remove();
     roomView.setVisible(true);
@@ -414,30 +427,31 @@ test('A1: 一覧と本文のスクロール位置・末尾追従を復元する'
   });
   await reopen();
   await expect.poll(() => messages.evaluate(node => node.scrollTop)).toBe(150);
-  await expect.poll(() => aside.evaluate(node => node.scrollTop)).toBe(100);
   await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
   await reopen();
   await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
 });
 
-// @title 狭い相談ルームでは見た発言だけ既読にする
-// @step 一覧だけで開き、本文へ進んで末尾を見てから一覧に戻す。
-// @check 非表示の本文の新着は減らず、実際に本文を見たスレッドだけ既読になる。
-test('A3: 狭い幅の一覧表示中は非表示の本文を既読にしない', async ({ page }) => {
+// @title タイトルと作業ペインの一覧はキーで操作して閉じられる
+// @step 会話のタイトルを押してスレッド一覧を開き、下キーで移動してから Esc で閉じる。
+// @check 選択中のスレッドにフォーカスがあり、一覧は列の内側に収まり、閉じるとタイトルへフォーカスが戻る。
+test('#816: スレッド一覧の開閉とキー操作', async ({ page }) => {
   await mountRoom(page, 600);
-  const row = page.locator('#resident-room-open');
-  await expect(row).toContainText('新着 99+');
-  expect(await page.evaluate(() => roomView.row.querySelector('.resident-room-unread').textContent)).toBe('新着 99+');
-  // 件数の丸めに隠れないよう、aria-label の実数で前後を照合する。
-  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 600 件');
-  await page.locator('[data-thread-id="t0"]').click();
-  await expect(page.getByText('ここから新着', { exact: true })).toBeInViewport();
-  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 600 件');
-  await page.getByRole('button', { name: '新しい発言 20 件 ↓', exact: true }).click();
-  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
-  await page.getByRole('button', { name: 'スレッド一覧へ' }).click();
-  await page.evaluate(() => roomView.refresh());
-  await expect(row).toHaveAttribute('aria-label', '相談ルーム、新着 580 件');
+  const title = page.locator('.resident-room-title'), menu = page.locator('.resident-room-threads');
+  await expect(menu).toBeHidden();
+  await title.click();
+  await expect(title).toHaveAttribute('aria-expanded', 'true');
+  await expect(menu.locator('[aria-current="true"]')).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(menu.getByRole('button', { name: '新しいスレッドを始める' })).toBeFocused();
+  const inside = await menu.evaluate(node => {
+    const box = node.getBoundingClientRect(), room = node.closest('.resident-room').getBoundingClientRect();
+    return box.left >= room.left && box.right <= room.right;
+  });
+  expect(inside).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(title).toBeFocused();
 });
 
 // @title メンション候補のキー選択を枠内に保つ
@@ -537,8 +551,8 @@ test('A14: IME変換中の読み取り失敗後も下書きと入力操作を保
   await page.evaluate(() => { window.failRoomRead = false; roomView.refresh(); });
   await expect(input).toBeVisible(); await expect(input).toHaveValue('前文へんかん');
   console.log('A14 composition events after hide/recovery:', await page.evaluate(() => imeEvents));
-  await page.locator('[data-thread-id="t1"]').click(); await expect(input).toHaveValue('');
-  await page.locator('[data-thread-id="t0"]').click(); await expect(input).toHaveValue('前文へんかん');
+  await pickThread(page, 't1'); await expect(input).toHaveValue('');
+  await pickThread(page, 't0'); await expect(input).toHaveValue('前文へんかん');
   await input.press('End'); await input.pressSequentially(' @');
   await expect(page.getByRole('option').first()).toBeVisible();
   await page.getByRole('option', { name: '担当0', exact: true }).click();
@@ -555,7 +569,7 @@ async function mountLoadingRoom(page, count, channel = 'list') {
   await page.setViewportSize({ width: 1100, height: 800 });
   await page.setContent('<button id="outside">別の操作</button><main id="room-host" style="display:flex;height:700px"></main>');
   await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
-  for (const file of ['residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
+  for (const file of ['escapeLayer.js', 'residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
   await page.evaluate(({ count, channel }) => {
     const threads = Array.from({ length: count }, (_, i) => ({ id: `t${i}`, title: `相談 ${i}`, messageCount: 1, updatedAt: 1 }));
     window.roomCalls = [];
@@ -573,7 +587,7 @@ async function mountLoadingRoom(page, count, channel = 'list') {
       if (name === 'resident-room:list') return { ok: true, threads, corrupt: [], unavailable: [] };
       return { ok: true, thread: { id: value, title: `相談 ${value.slice(1)}`, messages: [{ seq: 1, at: 1, author: { kind: 'human' }, text: value, mentions: [] }], deliveries: [] } };
     } };
-    window.roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    window.roomView = VKResidentRoomView.create({ document, ipc, escapeLayers: VKEscapeLayer.createEscapeLayerStack(document), storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
     document.getElementById('room-host').append(roomView.element);
     roomView.setVisible(true);
   }, { count, channel });
@@ -623,8 +637,11 @@ for (const action of ['hide', 'new', 'select']) test(`E3: 初回読み込み中�
   if (action === 'hide') {
     await page.evaluate(() => roomView.setVisible(false));
     await page.locator('#outside').focus();
-  } else if (action === 'new') await page.getByRole('button', { name: '新しいスレッドを始める', exact: true }).click();
-  else await page.locator('[data-thread-id="t1"]').click();
+  } else if (action === 'new') {
+    await page.locator('.resident-room-title').click();
+    await page.locator('.resident-room-new-thread').click();
+  }
+  else await pickThread(page, 't1');
   await page.evaluate(() => releaseRoom());
   await expect.poll(() => page.evaluate(() => roomCalls.filter(c => c.name === 'resident-room:list').length)).toBeGreaterThanOrEqual(2);
   if (action === 'hide') await expect(page.locator('#outside')).toBeFocused();
@@ -645,7 +662,7 @@ test('F1: 作業記録の番号と状態を分断せず長い目的を枠内に�
   await page.setContent('<main id="room-host" style="display:flex;height:960px;width:320px"></main>');
   await page.addStyleTag({ content: 'body { margin: 0; }' });
   await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
-  for (const file of ['residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
+  for (const file of ['escapeLayer.js', 'residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
   const purposes = ['確認', '長い目的の表示と折り返しを確認するための作業'.repeat(4), 'https://example.test/' + 'a1B2'.repeat(60) + '<img src=x>'];
   await page.evaluate(purposes => {
     const messages = purposes.map((purpose, index) => ({ seq: index + 1, at: 1, author: { kind: 'system' }, text: '相談役の作業記録', mentions: [],
@@ -656,12 +673,12 @@ test('F1: 作業記録の番号と状態を分断せず長い目的を枠内に�
       return { ok: true, thread: { id: 'work', title: '作業の相談', messages: structuredClone(messages), deliveries: [] } };
     } };
     window.updateWorkState = state => handlers['resident-room:work-panes-changed'](messages.map(message => ({ key: message.workPane.key, state })));
-    const view = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    const view = VKResidentRoomView.create({ document, ipc, escapeLayers: VKEscapeLayer.createEscapeLayerStack(document), storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
     document.getElementById('room-host').append(view.element); view.setVisible(true);
   }, purposes);
   const summaries = page.locator('.resident-room-work-summary');
   await expect(summaries).toHaveCount(purposes.length);
-  await page.locator('[data-thread-id="work"]').click();
+  await pickThread(page, 'work');
   await expect(summaries).toHaveCount(purposes.length);
   // 状態通知で既存の番号・目的・ボタンを作り直していないことも確かめる。
   await page.evaluate(() => { window.firstWorkLabel = document.querySelector('.resident-room-work-summary').firstChild; });
@@ -721,7 +738,7 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
       window.replyScrollReads++;
       return { ok: true, thread: structuredClone(body) };
     } };
-    roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
+    roomView = VKResidentRoomView.create({ document, ipc, escapeLayers: VKEscapeLayer.createEscapeLayerStack(document), storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
     window.appendReplyScrollMessage = async () => {
       body.messages.push({ seq: body.messages.length + 1, at: 2, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: '続く新着\n'.repeat(50), mentions: [] });
       await roomView.refresh();
@@ -747,7 +764,6 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
   const message = page.locator('article[data-seq="8"]'); await expect(message).toBeInViewport();
   // @step #785 UX-785-12: 名前と箱の幅を変え、辞退・復帰のボタン組も折り返す。
   // @check 狭い箱では両端が揃って枠内に収まり、広い箱では元の幅で横に並ぶ。単独ボタンは広がらない。
-  await page.locator('.resident-room').evaluate(node => node.classList.add('show-detail'));
   const controls = message.locator('.resident-room-actions');
   const write = controls.locator('button').first();
   const originalLabel = await write.textContent();
@@ -886,7 +902,7 @@ test('#785: 短い要返事の既読と新着への末尾追従', async ({ page 
       if (name === 'resident-room:preview') return { ok: true, recipients: [{ id: 'haru', name: 'ハル' }], count: 1 };
       return { ok: true, thread: structuredClone(body) };
     } };
-    roomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
+    roomView = VKResidentRoomView.create({ document, ipc, escapeLayers: VKEscapeLayer.createEscapeLayerStack(document), storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true, setInterval: () => 1, clearInterval() {} });
     window.appendWaitingMessage = () => {
       body.messages.push({ seq: 2, at: 2, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: '新着の長い報告\n'.repeat(100), mentions: [] });
       roomView.refresh();
@@ -907,7 +923,7 @@ test('#785: 短い要返事の既読と新着への末尾追従', async ({ page 
 
 // @title #796 配達待ちの注記から常駐ペインを確認する
 // @step 隔離HOMEに5分超の相談と入力中の偽CLIを用意し、しまった状態の件数からペインを開く。
-// @check 実IPC・描画・ペイン切替を通し、下書き・フォーカスを保持して配達後に注記と件数を消す。
+// @check 実IPC・描画を通して常駐ペインが会話の横に開き、相談へ戻っても下書きを保持し、配達後に注記と件数を消す。
 test('claude: #796 配達待ちをサイドバーで見つけ、常駐ペインを開いて相談へ戻る', async () => {
   test.setTimeout(180000);
   let running;
@@ -939,11 +955,16 @@ test('claude: #796 配達待ちをサイドバーで見つけ、常駐ペイン�
     await open.focus();
     await expect.poll(() => open.evaluate(node => document.activeElement === node)).toBe(true);
     await open.click();
-    await expect(room).not.toBeVisible();
     const state = await win.evaluate(async () => (await VKIpc.invoke('resident-agents:states')).find(s => s.id === 'delay-haru'));
     const paneId = await win.evaluate(termId => Object.keys(terminals).find(id => String(terminals[id].termId) === String(termId)), state.termId);
-    await expect(win.locator(`.pane[data-id="${paneId}"]`)).toBeVisible();
+    const pane = win.locator(`.pane[data-id="${paneId}"]`);
+    await expect(pane).toBeVisible();
+    // #816 相談ルームは列として残り、開いた常駐ペインは会話の左に並ぶ。入力先はペインへ移る。
+    await expect(room).toBeVisible();
+    await expect.poll(() => pane.evaluate(node => node.contains(document.activeElement))).toBe(true);
+    expect((await pane.boundingBox()).x + (await pane.boundingBox()).width).toBeLessThanOrEqual((await room.boundingBox()).x);
     await sidebar.click();
+    await expect.poll(() => room.evaluate(node => node.contains(document.activeElement))).toBe(true);
     await expect(input).toHaveValue('相談の下書き');
     await win.evaluate(termId => VKIpc.send('terminal:input', termId, '\r'), state.termId);
     await expect(wait).toHaveCount(0, { timeout: 60000 });
@@ -958,7 +979,7 @@ test('claude: #796 配達待ちをサイドバーで見つけ、常駐ペイン�
 test('#796 配達待ちの件数と宛先のまとまりを実寸で確認する', async ({ page }) => {
   await page.setContent('<div id="sidebar"></div><span id="summary"></span><main style="display:flex;height:800px"></main>');
   await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
-  for (const file of ['../utils/residentRoomDelay.js', 'residentRoomModel.js', 'residentRoomView.js']) {
+  for (const file of ['../utils/residentRoomDelay.js', 'escapeLayer.js', 'residentRoomModel.js', 'residentRoomView.js']) {
     await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
   }
   await page.evaluate(() => {
@@ -975,7 +996,7 @@ test('#796 配達待ちの件数と宛先のまとまりを実寸で確認する
       if (name === 'resident-room:delivery-wait-pane') return { ok: false, message: '常駐ペインはまだ開けません' };
       return { ok: true, thread: { ...layoutListing, messages, deliveries } };
     } };
-    window.layoutView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    window.layoutView = VKResidentRoomView.create({ document, ipc, escapeLayers: VKEscapeLayer.createEscapeLayerStack(document), storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
     document.querySelector('main').append(layoutView.element);
     layoutView.syncSidebar({ body: document.querySelector('#sidebar'), summary: document.querySelector('#summary'), definitions: [{ id: 'ハル', name: 'ハル' }], availability: { supported: true }, states: new Map() });
     layoutView.setVisible(true);
@@ -983,7 +1004,7 @@ test('#796 配達待ちの件数と宛先のまとまりを実寸で確認する
   await expect(page.locator('article')).toHaveCount(6);
   for (const width of [1280, 600]) {
     await page.setViewportSize({ width, height: 800 });
-    if (await page.locator('.resident-room-back').isVisible()) await page.locator('.resident-room-back').click();
+    await page.locator('.resident-room-title').click();
     await page.locator('.resident-room-thread').click();
     await expect(page.locator('article')).toHaveCount(6);
     await expect(page.locator('.resident-room-delivery-count')).toHaveCount(3);
@@ -1079,7 +1100,7 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
       } };
       // 実アプリの枠とCSSを使い、状態通知はテストから一定に保つ。
       const previous = window.layoutRoomView || residentRoomView;
-      window.layoutRoomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => showGuide ? null : 'seen', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+      window.layoutRoomView = VKResidentRoomView.create({ document, ipc, escapeLayers, storage: { getItem: () => showGuide ? null : 'seen', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
       previous.element.replaceWith(layoutRoomView.element);
       layoutRoomView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [agent], availability: { supported: true }, states: new Map() });
       layoutRoomView.setVisible(true); layoutRoomView.openAgent(agent);
@@ -1091,6 +1112,8 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
     for (const height of [800, 700, 661, 600]) for (const status of ['stopped', 'error']) {
       await app.evaluate(({ BrowserWindow }, height) => BrowserWindow.getAllWindows()[0].setContentSize(600, height), height);
       await expect.poll(() => win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, height]);
+      // #816 幅を縮めると左サイドバーが遷移して閉じる。途中の小数幅を測らないよう、列が窓の幅になるまで待つ。
+      await expect.poll(() => win.locator('.resident-room-column').evaluate(node => { const { x, width } = node.getBoundingClientRect(); return [x, width]; })).toEqual([0, 600]);
       await win.evaluate(({ agent, status }) => {
         layoutRoomView.openAgent(agent);
         layoutRoomView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [agent], availability: { supported: true }, states: new Map([[agent.id, { status, error: '原因を確かめてください。', roomPane: true }]]) });
@@ -1211,7 +1234,7 @@ test('#814: 吹き出しの左右・連続発言・長いURL・宛先ボタン',
   await page.setViewportSize({ width: 1100, height: 800 });
   await page.setContent('<main id="room-host" style="display:flex;height:760px"></main>');
   await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
-  for (const file of ['residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
+  for (const file of ['escapeLayer.js', 'residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
   await page.evaluate(() => {
     const haru = { kind: 'resident', id: 'haru', name: 'ハル' };
     const human = { kind: 'human', name: '利用者' };
@@ -1230,7 +1253,7 @@ test('#814: 吹き出しの左右・連続発言・長いURL・宛先ボタン',
       if (name === 'resident-room:preview') return { ok: true, recipients: [{ id: 'haru', name: 'ハル' }], count: 0 };
       return { ok: true, thread: { id: 'chat', title: '相談', messages, deliveries: [] } };
     } };
-    window.chatView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{"chat":5}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    window.chatView = VKResidentRoomView.create({ document, ipc, escapeLayers: VKEscapeLayer.createEscapeLayerStack(document), storage: { getItem: () => '{"chat":5}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
     document.getElementById('room-host').append(chatView.element);
     chatView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [{ id: 'haru', name: 'ハル' }], availability: { supported: true }, states: new Map() });
     chatView.setVisible(true);
@@ -1241,8 +1264,7 @@ test('#814: 吹き出しの左右・連続発言・長いURL・宛先ボタン',
   await expect(articles.nth(2)).toHaveAttribute('data-continued', 'true');
   for (const width of [1100, 600]) {
     await page.setViewportSize({ width, height: 800 });
-    await room.evaluate(node => node.classList.add('show-detail'));
-    const layout = await articles.evaluateAll(nodes => nodes.map(node => {
+      const layout = await articles.evaluateAll(nodes => nodes.map(node => {
       const frame = node.getBoundingClientRect(), bubble = node.querySelector('.resident-room-message-text').getBoundingClientRect(), time = node.querySelector('time').getBoundingClientRect();
       return { left: bubble.left - frame.left, right: frame.right - bubble.right, timeLeft: time.right <= bubble.left, timeRight: time.left >= bubble.right,
         overflow: node.closest('.resident-room-messages').scrollWidth - node.closest('.resident-room-messages').clientWidth };

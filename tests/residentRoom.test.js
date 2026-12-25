@@ -31,7 +31,7 @@ function tempDirectory(t) {
 const uuidOf = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 
 // 配達の外との境界（常駐の状態・届ける処理）を、テストから操作できる形にした相談ルーム。
-function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds = 10, runtime = null } = {}) {
+function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds = 10, runtime = null, workPaneState } = {}) {
   const state = { agents, stops: {}, stopped: new Set(), gate: {}, outcome: { status: 'delivered' }, delivered: [], gates: [], rounds, time: 1_000, uuid: 0, notified: [], warnings: [], hook: null, definitionsUnreadable: false };
   const fixture = { files: createRoomFiles(directory) };
   // make() は、アプリを起動し直したのと同じ（前の起動の所有権を手放し、保存先から読み直す新しい起動を作る）。
@@ -42,7 +42,7 @@ function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds 
     return build(fixture.files);
   };
   const build = files => createResidentRoom({
-    files, retryOwnershipMs: 0,
+    files, retryOwnershipMs: 0, workPaneState,
     listDefinitions: () => { state.hook?.(); return state.definitionsUnreadable ? null : { agents: state.agents }; },
     isStopped: id => runtime ? runtime.isStopped(id) : state.stopped.has(id),
     canDeliver: async id => { state.gates.push(id); return state.gate[id] || { ok: true, reason: null, message: '' }; },
@@ -1128,6 +1128,18 @@ test('作業ペインのアプリ記録は配達と往復数に入らず保存�
   await f.room.pump(); assert.equal(f.state.delivered.length, 0);
   const restored = f.make(); const history = await restored.readForResident(posted.thread);
   assert.equal(history.messages[0].author.kind, 'system'); assert.equal(history.messages[0].workPane.state, 'closed');
+});
+test('一覧は、閉じていない作業ペインの件数を返す', async t => {
+  const states = new Map([[uuidOf(900), 'waiting'], [uuidOf(901), 'closed']]);
+  const f = roomFixture(t, { workPaneState: key => states.get(key) || 'closed' });
+  const source = { residentId: 'wada', name: '和田' };
+  const { thread } = await post(f, f.human, '@和田 依頼'); await f.room.pump();
+  await f.room.recordWorkPane(source, { key: uuidOf(900), pane: '7', purpose: '一つ目' });
+  await f.room.recordWorkPane(source, { key: uuidOf(901), pane: '8', purpose: '二つ目' });
+  const item = async () => (await f.room.list()).threads.find(entry => entry.id === thread);
+  assert.equal((await item()).workPaneCount, 1);
+  states.set(uuidOf(901), 'busy');
+  assert.equal((await item()).workPaneCount, 2);
 });
 test('最後に配達されたスレッドへ記録し、人が止めた後は新しいスレッドへ記録する', async t => {
   const f = roomFixture(t);

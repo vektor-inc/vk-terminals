@@ -6,9 +6,7 @@
 .resident-room-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 16px; border-bottom: 1px solid #21262d; }
 .resident-room h2, .resident-room h3, .resident-room p { margin: 0; }
 .resident-room h2, .resident-room h3 { font-size: 15px; line-height: 1.3; }
-.resident-room-layout { display: flex; flex: 1; min-height: 0; }
-.resident-room-threads { width: 240px; flex-shrink: 0; overflow: auto; padding: 16px; border-right: 1px solid #21262d; box-sizing: border-box; }
-.resident-room-thread-list { margin-top: 24px; display: flex; flex-direction: column; gap: 12px; }
+.resident-room-thread-list { display: flex; flex-direction: column; gap: 12px; }
 .resident-room-thread { display: flex; flex-direction: column; gap: 4px; width: 100%; padding: 12px; border: 1px solid #6e7681; border-radius: 6px; background: #161b22; color: inherit; font-size: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
 .resident-room-thread[aria-current="true"] { border-color: #58a6ff; }
 .resident-room-thread strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
@@ -17,7 +15,7 @@
 /* 画像添付
    ========================================================================== */
 .resident-room-detail { overflow: auto; }
-.resident-room-detail > .resident-room-header, .resident-room-band { flex-shrink: 0; }
+.resident-room-header, .resident-room-band { flex-shrink: 0; }
 /* 添付があるときは本文と送信欄の高さを残し、右側全体をスクロールする。 */
 .resident-room-detail:has(.resident-room-draft-image) .resident-room-compose { flex-shrink: 0; }
 .resident-room-detail:has(.resident-room-draft-image) .resident-room-messages { min-height: 80px; }
@@ -55,7 +53,8 @@
 }
 @media (max-height: 500px) { .resident-room-draft-image img { height: 48px; } }
 .resident-room-messages { flex: 1; min-height: 0; overflow: auto; padding: 24px; }
-.resident-room-messages > p + button, .resident-room-list-note > p + button { margin-top: 24px; }
+.resident-room-messages > p + button { margin-top: 24px; }
+.resident-room-list-note > p + button { margin-top: 6px; }
 .resident-room-message-text, .resident-room-draft { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
 .resident-room-mention { color: #79c0ff; background: #163354; border-radius: 3px; }
 .resident-room-warning, .resident-room-divider { color: #d29922; }
@@ -171,24 +170,14 @@
 /* エラーと再試行の間に、本文側の余白を二重に加えない。 */
 .resident-room-detail > .resident-room-error { padding: 24px 24px 0; }
 .resident-room-detail > .resident-room-error:where(:not([hidden])) + .resident-room-band:where(:not([hidden])) { margin-top: 24px; }
-/* 一覧の内側の余白は親の列に任せ、カードと文・操作の端をそろえる。 */
-.resident-room-list-note { padding: 24px 0 0; }
+/* 一覧の箱の中の注記は、前後の間隔を箱の内側の余白より広げない。 */
+.resident-room-list-note { padding: 10px 0 0; }
 .resident-room-list-note > button { width: 100%; }
 .resident-room-unread { color: #79c0ff; font-size: 12px; }
 .resident-room-row { margin-bottom: 12px; }
-.resident-room-back { display: none; }
 .resident-room button:focus-visible, .resident-room textarea:focus-visible, .resident-room-messages:focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
 /* スクロール領域で枠が切れないよう内側に描く。同じ詳細度の .resident-room button:focus-visible より後ろに置く。 */
 .resident-room-compose-context button:focus-visible { outline-offset: -2px; }
-/* 狭いメインエリア
-   ========================================================================== */
-@container (max-width: 639px) {
-  .resident-room-threads { width: 100%; border-right: 0; }
-  .resident-room-detail { display: none; }
-  .show-detail .resident-room-threads { display: none; }
-  .show-detail .resident-room-detail { display: flex; }
-  .resident-room-back { display: inline-block; }
-}
 /* サイドバーの行
    ========================================================================== */
 .resident-room-row { border: 1px solid #3a4756; border-radius: var(--vktm--border-radius--md); background: #0d1117; overflow: hidden; }
@@ -220,8 +209,7 @@
   overflow-wrap: break-word;
   word-break: auto-phrase;
 }
-.resident-room h3,
-.resident-room-thread strong,
+.resident-room-pane-item,
 .resident-room-message header strong,
 .resident-room-message-text,
 .resident-room-draft,
@@ -230,6 +218,14 @@
 .resident-room-options [role="option"] {
   overflow-wrap: anywhere;
   word-break: normal;
+}
+
+/* 会話の題は文節で折り返し、最後の1文字だけが次の行へ落ちないようにする。 */
+.resident-room-thread strong,
+.resident-room-title-text {
+  overflow-wrap: anywhere;
+  word-break: auto-phrase;
+  line-break: strict;
 }
 
 .resident-room-row.is-shown .resident-room-row-sub { color: #a3acb6; }
@@ -324,3 +320,55 @@
 .resident-room-recipient { margin-bottom: 20px; }
 .resident-room-recipient p { margin: 0 0 8px; }
 .resident-room-recipient button { width: auto; max-width: 100%; white-space: normal; overflow-wrap: anywhere; justify-self: start; }
+
+/* 相談ルームの列（ペインとブラウザの間）
+   ========================================================================== */
+.resident-room-column { position: relative; display: flex; min-width: 0; min-height: 0; border-left: 1px solid #30363d; }
+.resident-room-column[hidden] { display: none; }
+.resident-room-resizer { position: absolute; left: -5px; top: 0; bottom: 0; width: 10px; cursor: col-resize; z-index: 2; }
+.resident-room-resizer:hover, .resident-room-resizer:focus-visible, .resizing-resident-room .resident-room-resizer { background: rgba(88, 166, 255, 0.35); }
+.resizing-resident-room { cursor: col-resize; user-select: none; }
+
+/* 見出し（題と、その下の一覧を開くボタン）
+   ========================================================================== */
+/* 一覧は見出しを基準に置き、列の外（ブラウザの重なる領域）へはみ出さないようにする。 */
+/* 題が 200px を保てない幅では、右の操作を次の行へ送る。 */
+/* 操作が下の行に回る幅では、行の間を見出しの中の間隔より広くする。 */
+.resident-room-header { position: relative; align-items: flex-start; row-gap: 16px; }
+.resident-room-heading { flex: 1 1 200px; min-width: 0; }
+.resident-room-title-block { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
+.resident-room-anchor { display: flex; min-width: 0; max-width: 100%; }
+.resident-room-anchor > h3 { display: flex; min-width: 0; }
+.resident-room-title { display: flex; align-items: center; gap: 4px; min-width: 0; min-height: 24px; padding: 0 4px; margin-left: -4px; border: 0; border-radius: 5px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.resident-room-title:hover { background: #21262d; }
+.resident-room-title-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.resident-room p.resident-room-others { font-size: 12px; line-height: 1.4; }
+/* 要返事は切り替え先の情報なので、下のボタンより題に近く見せる。0件で隠すときに空きが残らないよう、余白はボタンに持たせる。 */
+.resident-room-panes-toggle { display: flex; align-items: center; gap: 8px; min-height: 28px; max-width: 100%; margin-top: 6px; }
+.resident-room .resident-room-panes-toggle[hidden] { display: none; }
+.resident-room-tools { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.resident-room-icon { width: 16px; height: 16px; flex-shrink: 0; fill: none; stroke: currentColor; }
+.resident-room-icon-button { display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #8b949e; cursor: pointer; }
+.resident-room-icon-button:hover { background: #21262d; color: #e6edf3; }
+.resident-room-icon-button:disabled, .resident-room-icon-button:disabled:hover { background: transparent; color: #484f58; cursor: default; }
+
+/* 開閉する一覧
+   ========================================================================== */
+.resident-room-menu { position: absolute; top: calc(100% - 8px); left: 16px; z-index: 3; box-sizing: border-box; width: min(420px, calc(100% - 32px)); max-height: min(440px, 60vh); overflow: auto; padding: 12px; background: #161b22; border: 1px solid #8b949e; border-radius: 6px; box-shadow: 0 8px 24px rgba(1, 4, 9, 0.6); }
+.resident-room-threads .resident-room-thread { flex-shrink: 0; background: #0d1117; }
+.resident-room-new-thread { display: block; width: 100%; margin-top: 12px; padding: 8px 12px; border: 1px dashed #6e7681; border-radius: 6px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.resident-room-new-thread::before { content: "＋ "; content: "＋ " / ""; }
+.resident-room-list-note:empty { display: none; }
+.resident-room-list-note:where(:not(:empty)) + .resident-room-new-thread { margin-top: 8px; }
+/* 復旧の操作は説明の文に寄せ、別の操作である新規作成とは離す。 */
+.resident-room-list-note:where(:has(> button)) + .resident-room-new-thread { margin-top: 12px; }
+.resident-room-new-thread:hover, .resident-room-pane-item:hover { background: #21262d; }
+/* 行の文字どうしの間隔より、箱の端から文字までを広く保つ。 */
+.resident-room-panes { display: flex; flex-direction: column; gap: 2px; padding: 12px 14px; }
+.resident-room-pane-item { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 32px; padding: 4px 8px; border: 0; border-radius: 4px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.resident-room-pane-item[aria-current="true"] { background: #163354; }
+.resident-room-pane-purpose { min-width: 0; }
+.resident-room-pane-state { flex-shrink: 0; font-size: 12px; color: #8b949e; }
+.resident-room-pane-item[data-state="busy"] .resident-room-pane-state { color: #7ee787; }
+.resident-room-pane-item[data-state="waiting"] .resident-room-pane-state { color: #d29922; }
+.resident-room-pane-item[data-state="failed"] .resident-room-pane-state { color: #f85149; }

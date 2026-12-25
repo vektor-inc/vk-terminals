@@ -764,7 +764,7 @@ test('タイトルバーから空状態を開くと表示後にURL欄へ移り�
   const focusHelper = source.match(/function focusInternalBrowserToolbar\([\s\S]*?\n\}/)?.[0];
   const homeNoticeHelper = source.match(/function setInternalBrowserHomeNotice\([\s\S]*?\n\}/)?.[0];
   const emptyViewHelper = source.match(/function syncInternalBrowserEmptyView\([\s\S]*?\n\}/)?.[0];
-  const toggleHandler = source.match(/document\.getElementById\('internal-browser-toggle'\)\.addEventListener\('click',.*\);/)?.[0];
+  const toggleHandler = source.match(/document\.getElementById\('internal-browser-toggle'\)\.addEventListener\('click', \(\) => \{[^]*?\n\}\);/)?.[0];
   assert.ok(setter && focusHelper && homeNoticeHelper && emptyViewHelper && toggleHandler);
   const calls = [];
   const document = { activeElement: null, getElementById: () => toggle };
@@ -786,7 +786,7 @@ test('タイトルバーから空状態を開くと表示後にURL欄へ移り�
       '.internal-browser-home-notice': homeNotice,
       '.internal-browser-home-error': { textContent: '' },
     })[selector] };
-  const context = vm.createContext({ document, internalBrowserSidebar: sidebar,
+  const context = vm.createContext({ document, internalBrowserSidebar: sidebar, roomBrowserHidden: false,
     internalBrowserOpen: false, internalBrowserHasPage: false, internalBrowserWide: null,
     internalBrowserHomeRequestGeneration: 0, internalBrowserPendingUrl: '',
     VKIpc: { invoke: async channel => { calls.push(channel); return true; }, send() {} },
@@ -2255,7 +2255,8 @@ test('U5: ホーム要求中の一時非表示でも遅延した結果を保持�
     });
     const { setInternalBrowserOpen } = vm.runInContext(`${setOpen}\n${clickHandler}\n({ setInternalBrowserOpen })`, context);
     click({ target: { closest: () => ({ dataset: { action: 'home' } }) } });
-    setInternalBrowserOpen(false, { temporarilyHide: true });
+    // 配置で隠すだけの間は開いたままなので、結果はそのまま反映される。
+    sidebar.hidden = true;
     assert.equal(homeError.textContent, '');
     if (replyKind === 'false') pending.resolve(false);
     else if (replyKind === 'reject') pending.reject(new Error('IPC failed'));

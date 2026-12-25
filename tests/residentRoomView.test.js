@@ -199,7 +199,7 @@ async function refreshThread(f, data = listing, body = thread('a')) {
   await answer(f, 'resident-room:list', data);
   await answer(f, 'resident-room:read', { ok: true, thread: body });
 }
-const byClass = (f, name) => f.nodes.find(n => n.className === name);
+const byClass = (f, name) => f.nodes.find(n => n.className.split(' ').includes(name));
 test('A2: 末尾を追う連続新着には区切りを増やさず、離れた後の区切りは1本だけ', async () => {
   const f = fixture(JSON.stringify({ a: 1, b: 1 }));
   const messages = byClass(f, 'resident-room-messages');
@@ -879,7 +879,7 @@ for (const mode of ['read', 'same', 'list', 'owned']) test(`R3: ${mode}失敗で
     await answer(f, 'resident-room:read', { ok: false, message: '失敗' });
   }
   const expected = mode === 'same' ? 'a' : 'b';
-  assert.equal(f.nodes.find(n => n.tag === 'h3').textContent, expected);
+  assert.equal(byClass(f, 'resident-room-title-text').textContent, expected);
   const messages = f.nodes.find(n => n.className === 'resident-room-messages');
   assert.equal(messages.attrs['aria-label'], `スレッド「${expected}」の発言`);
   assert.equal(messages.children.some(n => n.tag === 'article'), false);
@@ -918,7 +918,7 @@ for (const action of ['stop', 'post']) for (const ok of [true, false]) test(`A13
   assert.equal(response.name, `resident-room:${action}`);
   response.resolve(ok ? { ok: true, thread: 'a', seq: 2 } : { ok: false, message: '操作の失敗' });
   await operation;
-  assert.equal(f.nodes.find(n => n.tag === 'h3').textContent, 'a');
+  assert.equal(byClass(f, 'resident-room-title-text').textContent, 'a');
   assert.equal(f.nodes.find(n => n.tag === 'form').hidden, true);
   assert.equal(byClass(f, 'resident-room-messages').attrs['aria-label'], 'スレッド「a」の発言');
   if (ok) assert.ok(announcements.includes(action === 'stop' ? 'スレッドを止めました' : '送信しました'));
@@ -938,7 +938,7 @@ for (const target of ['b', null]) test(`A13: 失敗中から${target || '新規'
   await f.nodes.find(n => target ? n.dataset.threadId === target : n.tag === 'button' && n.textContent === '新しいスレッドを始める').fire('click');
   await pause(); await answer(f, 'resident-room:list', listing);
   if (target) await answer(f, 'resident-room:read', { ok: true, thread: thread(target) });
-  assert.equal(f.nodes.find(n => n.tag === 'h3').textContent, target || '新しいスレッドを始める');
+  assert.equal(byClass(f, 'resident-room-title-text').textContent, target || '新しいスレッドを始める');
   assert.equal(f.nodes.find(n => n.tag === 'form').hidden, false);
   f.view.setVisible(false);
 });

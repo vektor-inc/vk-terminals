@@ -86,7 +86,7 @@ function functionBody(source, name) {
 }
 
 test('エリアの見せ方を選ぶ入口は、すべて表示操作として記録する', () => {
-  for (const name of ['showResidentPane', 'hideResidentPane', 'togglePaneFocusMode', 'enterInternalBrowserWide', 'exitInternalBrowserWide']) {
+  for (const name of ['showResidentPane', 'hideResidentPane', 'showRoomPane', 'releaseRoomPane', 'togglePaneFocusMode', 'enterInternalBrowserWide', 'exitInternalBrowserWide']) {
     assert.match(functionBody(appSource, name), /residentHandoff\.noteDisplayChoice\(\)/, name);
   }
 });
@@ -98,7 +98,7 @@ test('利用者の操作は文書全体で1か所に集めて世代を進める'
 test('終了の記録は、しまう処理の後に行い、復旧待ちは表示がないときだけ引き継ぐ', () => {
   const body = functionBody(appSource, 'closeResidentPane');
   assert.ok(body.indexOf('hideResidentPane(') < body.indexOf('residentHandoff.arm('));
-  assert.match(functionBody(appSource, 'handleResidentAgentState'), /canShow: !!candidate && !paneFocusMode && !internalBrowserWide/);
+  assert.match(functionBody(appSource, 'handleResidentAgentState'), /canShow: !!candidate && \(!paneFocusMode \|\| \(paneFocusMode\.room === true && !paneFocusMode\.selectedId\)\) && !internalBrowserWide/);
 });
 
 test('常駐の定義を読み書きする受け口は、すべて送信元の確認を通す', () => {

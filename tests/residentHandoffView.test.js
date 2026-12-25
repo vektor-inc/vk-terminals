@@ -1605,7 +1605,7 @@ test('renderは画面へ取り付けた帯を端末のfit予約より前に同�
     schedulePaneLayoutSave: noop, hideTermLinkTooltip: noop,
     document: { getElementById: () => root }, sidebarOpen: false, ensureSidebar: () => ({}),
     paneFocusMode: null, renderGrid: () => ({}), tree: {}, setupPanel: null, internalBrowserSidebar: {},
-    ensureAddonWidgetView: noop, syncInternalBrowserLayout: noop, renderPaneStash: noop,
+    ensureAddonWidgetView: noop, syncInternalBrowserLayout: noop, renderPaneStash: noop, ensureRoomColumn: () => null,
     setSidebarWidth: noop, getSidebarWidth: noop, getAllLeafIds: () => [], terminals: {},
     attachHiddenResidents: () => events.push('attach'),
     residentHandoffBands: new Map([['a', f.band], ['b', detached]]), residentSidebar: null,

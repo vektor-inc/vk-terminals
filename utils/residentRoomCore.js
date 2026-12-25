@@ -138,6 +138,7 @@ function summarize(thread) {
   return { oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt, deliveryWaits, responsePending: thread.deliveries.some(d => d.noReply?.state === 'watching'), noReplyCount: thread.deliveries.filter(NoReply.visible).length, id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt, messageCount: thread.messages.length, countedMessages: thread.countedMessages,
     limitReached: thread.limitReached, limitReachedAtRounds: thread.limitReached ? thread.limitReachedAtRounds : null, stopped: thread.stopped,
     participants: thread.participants.map(id => ({ id, name: nameOf(thread, id) })),
+    workPanes: thread.messages.filter(m => m.workPane).map(m => m.workPane.key),
     replyWaits: thread.messages.filter(m => replyState(thread, m) === 'waiting').map(m => ({ seq: m.seq, id: m.author.id })),
     replyPending: thread.messages.some(m => m.awaitUserReply && m.replyState !== 'ended'),
     replyOwners: [...new Set(thread.messages.filter(m => m.awaitUserReply && m.replyState !== 'ended').map(m => m.author.id))],
@@ -155,12 +156,14 @@ function normalizeEntry(value) {
   if (!isCount(value.messageCount) || value.messageCount > MAX_MESSAGES || !isCount(value.countedMessages) || typeof value.limitReached !== 'boolean' || typeof value.stopped !== 'boolean' || typeof value.sending !== 'boolean') bad();
   if (value.limitReached ? !isCount(value.limitReachedAtRounds) : value.limitReachedAtRounds !== null) bad();
   if (!Array.isArray(value.participants) || value.participants.length > 1000 || !value.participants.every(item => item && typeof item.id === 'string' && item.id && item.id.length <= MAX_NAME_CHARS && isName(item.name))) bad();
+  // 作業ペインの記録を持たない古い索引は、本文から作り直す。
+  if (!Array.isArray(value.workPanes) || value.workPanes.length > MAX_MESSAGES || !value.workPanes.every(key => THREAD_ID.test(key))) bad();
   if (!Array.isArray(value.replyOwners) || !value.replyOwners.every(id => typeof id === 'string' && id.length > 0 && id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.replyWaits) || typeof value.replyPending !== 'boolean' || typeof value.replyUnnotified !== 'boolean' || !value.replyWaits.every(m => m && Number.isSafeInteger(m.seq) && m.seq >= 1 && m.seq <= value.messageCount && typeof m.id === 'string' && m.id.length > 0 && m.id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.unread) || value.unread.length > 1000 || !value.unread.every(item => item && typeof item.to === 'string' && item.to && item.to.length <= MAX_NAME_CHARS && isTime(item.at))) bad();
   return { summary: { oldestDeliveryWaitAt: value.oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt: value.oldestDeliveryUnnotifiedAt, deliveryWaits: value.deliveryWaits.map(({ seq, at, human, notified }) => ({ seq, at, human, notified })), responsePending: value.responsePending, noReplyCount: value.noReplyCount, id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, countedMessages: value.countedMessages,
     limitReached: value.limitReached, limitReachedAtRounds: value.limitReachedAtRounds, stopped: value.stopped, participants: value.participants.map(item => ({ id: item.id, name: item.name })),
-    replyOwners: value.replyOwners, replyWaits: value.replyWaits, replyPending: value.replyPending, replyUnnotified: value.replyUnnotified, unread: value.unread.map(item => ({ to: item.to, at: item.at })), sending: value.sending }, fingerprint: value.fingerprint };
+    workPanes: value.workPanes, replyOwners: value.replyOwners, replyWaits: value.replyWaits, replyPending: value.replyPending, replyUnnotified: value.replyUnnotified, unread: value.unread.map(item => ({ to: item.to, at: item.at })), sending: value.sending }, fingerprint: value.fingerprint };
 }
 
 function writeTemporary(file, text) {

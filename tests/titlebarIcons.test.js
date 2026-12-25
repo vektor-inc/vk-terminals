@@ -53,3 +53,13 @@ test('常駐の再開・停止は12px枠の専用アイコンを使う', () => {
   assert.match(iconSprite, /id="resident-pause" viewBox="0 0 12 12" fill="currentColor"><rect x="2" y="1" width="2.6" height="10" \/><rect x="7.4" y="1" width="2.6" height="10"/);
   assert.match(iconSprite, /id="play" viewBox="0 0 24 24"/);
 });
+
+test('隠れた列へ戻るボタンの右の余白は、ブラウザのボタンと8px以上離れる', () => {
+  const px = (selector, property) => {
+    const block = style.match(new RegExp(`\\n${selector.replace('.', '\\.')} \\{([^}]*)\\}`))?.[1];
+    const value = block?.match(new RegExp(`(?:^|[;\\s])${property}: (\\d+)px`))?.[1];
+    assert.ok(value, `${selector} の ${property}`);
+    return Number(value);
+  };
+  assert.ok(px('.room-layout-switch', 'margin-right') >= px('.internal-browser-toggle', 'right') + px('.titlebar-btn', 'width') + 8);
+});

@@ -27,7 +27,7 @@
     }
     return request;
   }
-  function create({ document, ipc, storage, onOpen, onHide, confirmStop, escapeLayers, focusTraps, onResume = () => {}, onShowPane = () => {}, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
+  function create({ document, ipc, storage, onOpen, onHide, confirmStop, escapeLayers, focusTraps, onResume = () => {}, onShowPane = () => {}, onThreadChange = () => {}, onWorkPanesChange = () => {}, onToggleWide = () => {}, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
     const el = (tag, className = '', text = '') => {
       const node = document.createElement(tag);
       node.className = className;
@@ -62,21 +62,58 @@
     try { const raw = storage?.getItem(READ_KEY); read = raw ? JSON.parse(raw) : null; } catch (_) { read = {}; } // 保存が禁止・破損でも画面を使えるようにする。
     function persist() { try { storage?.setItem(READ_KEY, JSON.stringify(read)); } catch (_) { /* 保存できない場合もメモリでは既読を保つ。 */ } }
     const section = el('section', 'resident-room'); section.setAttribute('aria-label', '相談ルーム');
+    const icon = name => {
+      // テストの簡易 DOM には SVG の生成が無いため、空の要素で代える。
+      if (!document.createElementNS) return el('span');
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('class', 'resident-room-icon'); svg.setAttribute('aria-hidden', 'true');
+      const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+      use.setAttribute('href', `icons/ui.svg#${name}`); svg.append(use);
+      return svg;
+    };
+    const iconButton = (name, label, action) => {
+      const node = button('', action, 'resident-room-icon-button');
+      node.title = label; node.setAttribute('aria-label', label); node.append(icon(name));
+      return node;
+    };
     const header = el('header', 'resident-room-header');
-    const heading = el('h2', '', '相談ルーム'); heading.tabIndex = -1;
-    header.append(heading, button('相談ルームをしまう', onHide));
-    const layout = el('div', 'resident-room-layout');
-    const aside = el('nav', 'resident-room-threads'); aside.setAttribute('aria-label', 'スレッド一覧');
-    const newButton = button(NEW, () => { clearCard(); select(null); });
+    const headingGroup = el('div', 'resident-room-heading');
+    const heading = el('h2', 'resident-room-sr-only', '相談ルーム'); heading.tabIndex = -1;
+    const titleBlock = el('div', 'resident-room-title-block');
+    const titleAnchor = el('div', 'resident-room-anchor');
+    const title = el('span', 'resident-room-title-text');
+    const titleButton = button('', () => {}, 'resident-room-title'); titleButton.append(title, icon('chevron-down'));
+    const titleHeading = el('h3'); titleHeading.append(titleButton);
+    const aside = el('nav', 'resident-room-menu resident-room-threads'); aside.setAttribute('aria-label', 'スレッド一覧'); aside.id = 'resident-room-thread-menu';
+    const newButton = button(NEW, () => { clearCard(); select(null); }, 'resident-room-new-thread');
     const list = el('div', 'resident-room-thread-list');
     const listNote = el('div', 'resident-room-list-note', '読み込んでいます…'); listNote.setAttribute('role', 'status');
-    aside.append(newButton, list, listNote);
-    const detail = el('div', 'resident-room-detail');
-    const detailHeader = el('header', 'resident-room-header');
-    const back = button('スレッド一覧へ', () => { section.classList.remove('show-detail'); ipc.send?.('resident-room:visible', null); list.querySelector('[aria-current="true"]')?.focus(); }, 'settings-secondary-button resident-room-back');
-    const title = el('h3');
+    aside.append(list, listNote, newButton);
+    titleAnchor.append(titleHeading, aside);
+    const others = el('p', 'resident-room-others resident-room-warning'); others.hidden = true;
+    const panesAnchor = el('div', 'resident-room-anchor');
+    const panesCount = el('span'), panesWaiting = el('span', 'resident-room-warning');
+    const panesButton = button('', () => {}, 'settings-secondary-button resident-room-panes-toggle'); panesButton.append(panesCount, panesWaiting, icon('chevron-down')); panesButton.hidden = true;
+    const panesMenu = el('div', 'resident-room-menu resident-room-panes'); panesMenu.id = 'resident-room-pane-menu';
+    panesMenu.setAttribute('role', 'group'); panesMenu.setAttribute('aria-label', '作業ペイン');
+    panesAnchor.append(panesButton, panesMenu);
+    titleBlock.append(titleAnchor, others, panesAnchor);
+    headingGroup.append(heading, titleBlock);
+    const tools = el('div', 'resident-room-tools');
     const stop = button('スレッドを止める', stopThread); stop.hidden = true;
-    detailHeader.append(back, title, stop);
+    const wideButton = iconButton('maximize', '会話を広く表示', onToggleWide); wideButton.disabled = true;
+    tools.append(stop, wideButton, iconButton('x', '相談ルームをしまう', onHide));
+    header.append(headingGroup, tools);
+    const threadMenu = disclosure(titleButton, aside, {
+      items: () => [...Array.from(list.children), newButton],
+      current: () => list.querySelector('[aria-current="true"]') || newButton,
+      onOpen: () => requestRefresh(),
+    });
+    const paneMenu = disclosure(panesButton, panesMenu, {
+      items: () => Array.from(panesMenu.children),
+      current: () => panesMenu.querySelector('[aria-current="true"]') || panesMenu.children[0],
+    });
+    const detail = el('div', 'resident-room-detail');
     const alert = el('p', 'resident-room-error'); alert.setAttribute('role', 'alert'); alert.hidden = true;
     const band = el('div', 'resident-room-band'); band.hidden = true;
     let startNewButton = null;
@@ -131,7 +168,7 @@
     const field = el('div', 'resident-room-compose-field');
     field.append(label, suggestionList, input, actions, dropHint);
     compose.replaceChildren(context, recipientRow, draftGallery, field, imageAlert, imageStatus, imagePicker);
-    detail.append(detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, notice, layout);
+    detail.append(alert, band, messages, jump, compose); section.append(header, notice, detail);
     const row = el('div', 'resident-room-row'); row.hidden = true;
     const rowButton = button('相談ルーム', onOpen, 'resident-room-open'); rowButton.id = 'resident-room-open';
     const rowTitle = el('span', 'resident-room-row-title'); const rowName = el('span', 'resident-room-row-name', '相談ルーム');
@@ -144,6 +181,40 @@
     const delayBadge = el('span', 'resident-room-warning resident-room-delivery-count'), delaySummary = el('span', 'resident-room-warning resident-room-delivery-count');
     rowTitle.append(delayBadge);
 
+    // ボタンで開く一覧。Esc と外側の操作で閉じ、矢印キーで項目を移る。
+    function disclosure(trigger, panel, { items, current: currentItem, onOpen = () => {} }) {
+      let release = null;
+      panel.hidden = true;
+      trigger.setAttribute('aria-expanded', 'false'); trigger.setAttribute('aria-controls', panel.id);
+      const close = restore => {
+        if (panel.hidden) return;
+        panel.hidden = true; trigger.setAttribute('aria-expanded', 'false');
+        release?.(); release = null;
+        if (restore) trigger.focus();
+      };
+      const open = () => {
+        panel.hidden = false; trigger.setAttribute('aria-expanded', 'true');
+        release = escapeLayers.register(() => close(true));
+        currentItem()?.focus();
+        onOpen();
+      };
+      trigger.addEventListener('click', () => (panel.hidden ? open() : close(false)));
+      trigger.addEventListener('keydown', event => { if (event.key === 'ArrowDown' && panel.hidden) { event.preventDefault(); open(); } });
+      panel.addEventListener('keydown', event => {
+        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+        const nodes = items(), position = nodes.indexOf(document.activeElement);
+        if (!nodes.length) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? nodes.length - 1 : (position + (event.key === 'ArrowDown' ? 1 : -1) + nodes.length) % nodes.length;
+        nodes[next].focus();
+      });
+      const outside = target => !panel.contains(target) && !trigger.contains(target);
+      for (const node of [trigger, panel]) node.addEventListener('focusout', event => { if (event.relatedTarget && outside(event.relatedTarget)) close(false); });
+      document.addEventListener?.('pointerdown', event => { if (!panel.hidden && outside(event.target)) close(false); }, true);
+      // アプリ内ブラウザのページを押した操作は document に届かないため、ウィンドウ側のフォーカスの移動で閉じる。
+      document.defaultView?.addEventListener?.('blur', () => close(false));
+      return { close };
+    }
     async function invoke(channel, value) {
       try { return await ipc.invoke(channel, value); } catch (error) { return { ok: false, message: `読み書きできませんでした。${error.message}` }; }
     }
@@ -380,20 +451,12 @@
           node = button('', () => select(thread.id), 'resident-room-thread');
           node.dataset.threadId = thread.id;
           node.append(el('strong'), el('span', 'resident-room-hint'), el('span', 'resident-room-unread'), el('span'), el('span', 'resident-room-reply-count'), el('span', 'resident-room-warning'), el('span', 'resident-room-warning resident-room-delivery-count'));
-          node.addEventListener('keydown', event => {
-            if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
-            event.preventDefault(); const children = Array.from(list.children), position = children.indexOf(node);
-            const next = event.key === 'Home' ? 0 : event.key === 'End' ? children.length - 1 : (position + (event.key === 'ArrowDown' ? 1 : -1) + children.length) % children.length;
-            children.forEach((n, i) => { n.tabIndex = i === next ? 0 : -1; }); children[next]?.focus();
-          });
           threadNodes.set(thread.id, node);
         }
-        const tabIndex = focused ? (focused === thread.id ? 0 : -1) : (thread.id === selected || (!selected && index === 0) ? 0 : -1);
-        if (node.tabIndex !== tabIndex) node.tabIndex = tabIndex;
         const active = thread.id === selected ? 'true' : 'false';
         if (node.getAttribute('aria-current') !== active) node.setAttribute('aria-current', active);
         const unread = Math.max(0, thread.messageCount - (read?.[thread.id] || 0));
-        [thread.title, `最終 ${time(thread.updatedAt)}・${thread.messageCount} 件`, unread ? `新着 ${unread}` : '', M.threadStatus(thread)].forEach((text, i) => { setText(node.children[i], text); setHidden(node.children[i], !text); });
+        [thread.title, `最終 ${time(thread.updatedAt)}${thread.workPaneCount ? `・作業ペイン ${thread.workPaneCount} 件` : ''}`, unread ? `新着 ${unread}` : '', M.threadStatus(thread)].forEach((text, i) => { setText(node.children[i], text); setHidden(node.children[i], !text); });
         setText(node.children[5], thread.noReplyCount ? '返事の投稿なし' : ''); setHidden(node.children[5], !thread.noReplyCount);
         setText(node.children[6], thread.deliveryWaitCount ? `配達待ち ${thread.deliveryWaitCount}` : ''); setHidden(node.children[6], !thread.deliveryWaitCount);
         node.classList.toggle('needs-reply', thread.replyCount > 0);
@@ -405,6 +468,9 @@
           } else list.insertBefore(node, list.children[index] || null);
         }
       });
+      // 一覧を開かなくても、ほかのスレッドの返事待ちに気づけるようにする。
+      const otherReplies = threads.reduce((sum, thread) => sum + (thread.id === selected ? 0 : thread.replyCount || 0), 0);
+      setText(others, otherReplies ? `ほかのスレッドに要返事 ${otherReplies}` : ''); setHidden(others, !otherReplies);
       const noteKey = JSON.stringify([result?.ok, result?.message, result?.corrupt || [], result?.unavailable || []]);
       updateContent(listNote, noteKey, () => {
         if (result?.ok === false) return [el('p', 'resident-room-error', result.message || '読み込めませんでした。'), button('再読み込み', requestRefresh)];
@@ -422,7 +488,14 @@
       ipc.send?.('resident-room:visible', isThreadVisible() ? current.id : null);
     }
     const sizeObserver = document.defaultView?.ResizeObserver;
-    if (sizeObserver) new sizeObserver(reportVisibility).observe(detail);
+    let observedWidth = 0;
+    if (sizeObserver) new sizeObserver(() => {
+      // 列幅が変わると本文が折り返し直るため、末尾を読んでいたなら末尾に留まる。
+      const width = messages.clientWidth;
+      if (width && width !== observedWidth && visible && followBottom && !reopenPending) bottom();
+      if (width) observedWidth = width;
+      reportVisibility();
+    }).observe(detail);
     // inert の付け外しでは ResizeObserver が動かない。祖先だけを対象に報告と既読を更新する。
     const mutationObserver = document.defaultView?.MutationObserver;
     if (mutationObserver) new mutationObserver(records => {
@@ -544,9 +617,48 @@
       });
     }
     const workStates = new Map();
+    const paneNodes = new Map();
+    const WORK_STATES = { busy: '処理中', idle: '待機中', waiting: '入力待ち', closed: '閉じました', failed: '起動に失敗しました' };
+    let shownWorkKey = null;
+    // 表示中のスレッドから開いた作業ペイン。閉じたものは一覧にも件数にも含めない。
+    function renderWorkPanes() {
+      const works = new Map();
+      for (const message of current?.messages || []) if (message.workPane) works.set(message.workPane.key, message.workPane);
+      onWorkPanesChange([...works.keys()]);
+      const stateOf = work => workStates.get(work.key) || work.state;
+      const opened = [...works.values()].filter(work => stateOf(work) !== 'closed');
+      for (const [key, node] of paneNodes) if (!opened.some(work => work.key === key)) {
+        if (document.activeElement === node) panesButton.focus();
+        node.remove(); paneNodes.delete(key);
+      }
+      opened.forEach((work, index) => {
+        let node = paneNodes.get(work.key);
+        if (!node) {
+          node = button('', async () => {
+            paneMenu.close(true);
+            const response = await invoke('resident-room:show-work-pane', work.key);
+            if (!response.ok) { workStates.set(work.key, 'closed'); renderWorkPanes(); }
+          }, 'resident-room-pane-item');
+          node.purposeLabel = el('span', 'resident-room-pane-purpose'); node.stateLabel = el('span', 'resident-room-pane-state');
+          node.append(node.purposeLabel, node.stateLabel);
+          paneNodes.set(work.key, node);
+        }
+        const state = stateOf(work);
+        setText(node.purposeLabel, work.purpose); setText(node.stateLabel, WORK_STATES[state] || WORK_STATES.busy);
+        node.title = `ペイン ${work.pane}「${work.purpose}」`;
+        node.dataset.state = state;
+        node.setAttribute('aria-current', work.key === shownWorkKey ? 'true' : 'false');
+        if (panesMenu.children[index] !== node) panesMenu.insertBefore(node, panesMenu.children[index] || null);
+      });
+      const waiting = opened.filter(work => stateOf(work) === 'waiting').length;
+      setText(panesCount, `作業ペイン ${opened.length} 件`);
+      setText(panesWaiting, waiting ? `入力待ち ${waiting}` : ''); setHidden(panesWaiting, !waiting);
+      if (!opened.length) paneMenu.close(false);
+      setHidden(panesButton, !opened.length);
+    }
     function renderWorkPane(entry, work) {
       entry.notes.className = 'resident-room-work-pane';
-      const label = { busy: '処理中', idle: '待機中', waiting: '入力待ち', closed: '閉じました', failed: '起動に失敗しました' }[work.state] || '処理中';
+      const label = WORK_STATES[work.state] || WORK_STATES.busy;
       if (!entry.workSummary) {
         // 固定ラベルを分断せず、長い目的だけを枠内で折り返す。
         entry.workSummary = el('p', 'resident-room-work-summary');
@@ -561,7 +673,7 @@
       } else if (work.state !== 'closed' && !entry.workButton) {
         entry.workButton = button(`ペイン ${work.pane} を表示`, async () => {
           const result = await invoke('resident-room:show-work-pane', work.key);
-          if (!result.ok) { work.state = 'closed'; workStates.set(work.key, 'closed'); renderWorkPane(entry, work); }
+          if (!result.ok) { work.state = 'closed'; workStates.set(work.key, 'closed'); renderWorkPane(entry, work); renderWorkPanes(); }
         });
         entry.notes.append(entry.workButton);
       }
@@ -892,6 +1004,7 @@
         record ||= M.recordOnly(message); limited ||= (message.mentions || []).some(m => m.status === 'limit-reached'); previousDay = day;
       }
       current = thread;
+      renderWorkPanes();
       markContinued(thread);
       if (opening && targetSeq === null) targetSeq = thread.messages.find(m => m.userReplyState === 'waiting')?.seq || null;
       const position = targetSeq !== null ? 'reply' : alignUnread && unreadDivider ? 'unread' : (opening || near ? 'bottom' : 'preserve');
@@ -909,6 +1022,7 @@
       loadFailed = true; hintRevision++; cancelHintAnnouncement();
       ipc.send?.('resident-room:visible', null);
       current = null; currentId = null; messageNodes.clear();
+      renderWorkPanes();
       const selectedThread = threads.find(thread => thread.id === selected);
       setText(title, selectedThread?.title || NEW);
       messages.setAttribute('aria-label', selectedThread ? `スレッド「${selectedThread.title}」の発言` : '新しいスレッド');
@@ -937,9 +1051,11 @@
       syncSidebar();
       if (!visible) return;
       renderList();
-      aside.hidden = next.reason === 'room-owned-elsewhere';
-      detailHeader.hidden = aside.hidden;
-      if (aside.hidden) section.classList.add('show-detail');
+      const owned = next.reason === 'room-owned-elsewhere';
+      titleBlock.hidden = owned;
+      // 題を出せない間は、相談ルームの見出しを画面にも出す。
+      heading.className = owned ? '' : 'resident-room-sr-only';
+      if (owned) threadMenu.close(false);
       if (!next.ok) {
         clearFailedThread(); showFailure('');
         updateContent(messages, JSON.stringify(['error', next.reason, next.message]), () => [el('p', '', next.reason === 'room-owned-elsewhere' ? OWNED : next.message || '読み込めませんでした。'), button('もう一度確認する', requestRefresh)]);
@@ -948,7 +1064,9 @@
       }
       if (selected === undefined || (selected === null && !explicitNew && !hasDraft(null)) || (selected && !threads.some(t => t.id === selected))) {
         // 消えた通知先の発言番号を、切り替え先へ持ち越さない。
+        const replaced = typeof selected === 'string';
         selected = threads[0]?.id || null; targetSeq = null;
+        if (replaced) onThreadChange();
       }
       if (!selected) ipc.send?.('resident-room:visible', null);
       if (selected) {
@@ -985,22 +1103,21 @@
         else { clearFailedThread(); showFailure(response.message); updateContent(messages, 'read-error', () => [button('もう一度読み込む', requestRefresh)]); }
       } else {
         current = null; currentId = null; messageNodes.clear();
+        renderWorkPanes();
         loadFailed = false; renderNew();
         renderComposer();
       }
       renderList();
       if (focusPending) {
         focusPending = false;
-        if (section.clientWidth && section.clientWidth < 640 && !section.classList.contains('show-detail')) (list.querySelector('[aria-current="true"]') || newButton).focus();
-        else (compose.hidden ? heading : input).focus({ preventScroll: true });
+        fallbackTarget().focus({ preventScroll: true });
       }
     }
     // 自動宛先の寿命は新規下書きに合わせ、カード情報の解除では消さない。
     function clearCard() { cardAgent = null; }
-    function focusVisible() {
-      if (section.clientWidth && section.clientWidth < 640 && !section.classList.contains('show-detail')) (list.querySelector('[aria-current="true"]') || newButton).focus();
-      else (compose.hidden ? heading : input).focus();
-    }
+    // 入力欄を出せないときは題のボタン、それも出せないときは見出しへ移す。
+    function fallbackTarget() { return !compose.hidden ? input : titleBlock.hidden ? heading : titleButton; }
+    function focusVisible() { fallbackTarget().focus(); }
     // 改名は最新の定義に揃え、削除・読み取り失敗では押したカードを使う。
     function currentCardAgent() { return agents.find(a => a.id === cardAgent?.id) || cardAgent; }
     function renderCardContext() {
@@ -1080,13 +1197,17 @@
       // 読み取りに失敗して残った通知の位置は、次の選択へ引き継がない。
       targetSeq = null;
       loadFailed = false; cancelHintAnnouncement(); lastHintAnnouncement = '';
-      generation++; hintRevision++; focusPending = true; explicitNew = id === null; selected = id; current = null; showFailure(''); closeOptions(); section.classList.add('show-detail');
+      const previous = selected;
+      generation++; hintRevision++; focusPending = true; explicitNew = id === null; selected = id; current = null; showFailure(''); closeOptions();
+      // 一覧の中から選んだときは、消える項目の代わりに題のボタンへフォーカスを残す。
+      threadMenu.close(aside.contains(document.activeElement)); paneMenu.close(false); renderWorkPanes();
       contentKeys.delete(messages);
       if (id === null) renderNew(); else messages.replaceChildren(el('p', '', '読み込んでいます…')); messageNodes.clear(); currentId = null;
       compose.hidden = true; stop.hidden = true; band.hidden = true;
       requestRefresh();
       // 新規は読み取りを待つ必要がない。
       if (id === null && result?.ok) { renderComposer(); focusPending = false; input.focus({ preventScroll: true }); }
+      if (previous !== undefined && previous !== id) onThreadChange();
     }
     async function post() {
       const id = selected ?? null, text = input.value, token = generation;
@@ -1204,11 +1325,24 @@
         const entry = messageNodes.get(message.seq);
         if (entry) renderWorkPane(entry, message.workPane);
       }
+      renderWorkPanes();
     });
     requestRefresh();
     return {
       openAgent,
       element: section, row, refresh: requestRefresh, restorePosition,
+      setWide({ wide, disabled }) {
+        const label = wide ? '元の表示に戻す' : '会話を広く表示';
+        wideButton.disabled = disabled;
+        if (wideButton.getAttribute('aria-label') === label) return;
+        wideButton.title = label; wideButton.setAttribute('aria-label', label);
+        wideButton.replaceChildren(icon(wide ? 'minimize' : 'maximize'));
+      },
+      setShownWorkPane(key) {
+        if (shownWorkKey === key) return;
+        shownWorkKey = key;
+        for (const [id, node] of paneNodes) node.setAttribute('aria-current', id === key ? 'true' : 'false');
+      },
       syncSidebar({ body, summary, definitions, availability, states }) {
         agentStates = states;
         sidebarBody = body; sidebarSummary = summary; supported = availability.supported === true;
@@ -1223,7 +1357,7 @@
       openMessage({ threadId, seq }) { select(threadId); targetSeq = seq; },
       setVisible(value) {
         if (visible === value) return;
-        if (!value) { notice.hidden = true; rememberPosition(); ipc.send?.('resident-room:visible', null); }
+        if (!value) { threadMenu.close(false); paneMenu.close(false); notice.hidden = true; rememberPosition(); ipc.send?.('resident-room:visible', null); }
         hintRevision++; cancelHintAnnouncement();
         if (!value && waitTimer !== null) { cancelLater(waitTimer); waitTimer = null; }
         visible = value; focusPending = value; generation++; syncSidebar(); closeOptions();
@@ -1232,7 +1366,7 @@
           showGuide();
           reopenPending = true; restorePosition(); timer = every(requestRefresh, 5000); requestRefresh(); }
       },
-      focus() { (compose.hidden ? heading : input).focus({ preventScroll: true }); },
+      focus() { fallbackTarget().focus({ preventScroll: true }); },
       focusRow() { if (row.hidden) return false; rowButton.focus(); return true; },
     };
   }

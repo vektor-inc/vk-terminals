@@ -164,7 +164,6 @@ internalBrowserSidebar.innerHTML = `<div class="internal-browser-resizer" role="
   <div class="internal-browser-notice" role="status" hidden></div><div class="internal-browser-error" role="status" hidden><p class="internal-browser-error-message">ページを表示できませんでした</p><button type="button" data-action="reload">再読み込み</button><button type="button" data-action="external">外部ブラウザで開く</button></div><div class="internal-browser-page"></div>`;
 let internalBrowserOpen = false;
 let internalBrowserHomeRequestGeneration = 0;
-let internalBrowserTemporarilyHidden = false;
 // 広く表示中だけ値を持つ（createWideState の戻り値）。
 let internalBrowserWide = null;
 let internalBrowserUrl = '';
@@ -179,6 +178,16 @@ let internalBrowserOverlayFocusOrigin = null;
 let residentSidebar = null;
 let residentRoomView = null;
 let residentRoomCaller = null;
+// 相談ルームの列。開いた順・広く表示・幅は列が持つ。
+let residentRoomColumn = null;
+// 表示中のスレッドの作業ペイン（key）。左サイドバーに重ねて出さない。
+let roomThreadWorkKeys = new Set();
+// 幅が足りず左サイドバーを閉じたか・利用者が開いて残しているか。
+let roomSidebarFolded = false;
+let roomSidebarPinned = false;
+// 列の出し分けで隠しているもの。
+let roomBrowserHidden = false;
+let roomPaneHidden = false;
 let internalBrowserHasPage = false;
 let internalBrowserChoice = null;
 let unregisterInternalBrowserEscape = null;
@@ -338,7 +347,7 @@ function syncSidebarInert(aside, overlay) {
   if (inert && !aside.inert && !overlay && aside.contains(document.activeElement) && sidebarFocusDecidedByCaller) {
     sidebarFocusSettledOnClose = true;
   } else if (inert && !aside.inert && !overlay && aside.contains(document.activeElement)) {
-    const shown = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
+    const shown = paneFocusMode?.resident && !roomPaneHidden ? paneFocusMode.selectedId : null;
     if (shown && terminals[shown] && sidebarToggledByUser) focusPane(shown);
     else document.getElementById('menu-btn')?.focus();
     sidebarFocusSettledOnClose = true;
@@ -352,8 +361,12 @@ function syncInternalBrowserLayout() {
   const { browserAvailableWidth, shouldFoldSetupPanel, clampBrowserWidth, browserWidthMax, shouldWrapToastPhrase, shouldSeparateSidebars, shouldOverlayBrowser, MIN_TERMINAL_WIDTH } = window.VKInternalBrowserLayout;
   const columns = gridDims().cols;
   const windowWidth = root.clientWidth;
+  // 相談ルームを開いている間は、列の出し分けを syncRoomColumns が決める。
+  const room = typeof syncRoomColumns === 'function' ? syncRoomColumns(root) : null;
+  if (room === 'relayout') return;
+  const browserShown = internalBrowserOpen && (!room || room.browserShown);
   // 開き途中の実幅ではなく設定幅で判定し、左右の開閉が往復しないようにする。
-  if (internalBrowserOpen && sidebarOpen && shouldSeparateSidebars(windowWidth, getSidebarWidth())) {
+  if (!room && internalBrowserOpen && sidebarOpen && shouldSeparateSidebars(windowWidth, getSidebarWidth())) {
     const focusToggle = !!document.activeElement?.closest('#sidebar');
     setSidebarOpen(false, { focusFirst: false, focusToggle });
     return;
@@ -361,13 +374,13 @@ function syncInternalBrowserLayout() {
   const leftSidebar = root.classList.contains('sidebar-open') ? document.getElementById('sidebar')?.getBoundingClientRect().width || 0 : 0;
   root.style.setProperty('--vktm-left-sidebar-width', `${leftSidebar}px`);
   // 広く表示ではグリッドとセットアップ状況パネルを隠すため、横並び要素の幅を測る前に反映する。
-  const browserWide = internalBrowserOpen && !!internalBrowserWide;
+  const browserWide = room ? room.browserWide : internalBrowserOpen && !!internalBrowserWide;
   root.classList.toggle('internal-browser-wide', browserWide);
   // .grid.grid-empty などの display 指定に負けないよう、クラスではなく要素の style で隠す。
   // render() は毎回グリッドを作り直すため、ここで現在の子へ反映し直す。
   for (const child of root.children) {
     if (child === internalBrowserSidebar || child.id === 'sidebar') continue;
-    if (browserWide) { child.style.display = 'none'; child.dataset.wideHidden = 'true'; }
+    if (browserWide && !room) { child.style.display = 'none'; child.dataset.wideHidden = 'true'; }
     else if (child.dataset?.wideHidden) { child.style.display = ''; delete child.dataset.wideHidden; }
   }
   syncInternalBrowserWideToggle(browserWide);
@@ -396,13 +409,13 @@ function syncInternalBrowserLayout() {
     .filter(element => { const style = getComputedStyle(element); return style.display !== 'none' && style.position !== 'absolute'; })
     .map(element => element === setupPanelElement ? setupPanelMinimumWidth : element.getBoundingClientRect().width);
   const availableWidth = browserAvailableWidth(windowWidth, leftSidebar, otherWidths);
-  const browserMustOverlay = internalBrowserOpen && shouldOverlayBrowser(windowWidth);
+  const browserMustOverlay = !room && internalBrowserOpen && shouldOverlayBrowser(windowWidth);
   const browserWasOverlay = root.classList.contains('internal-browser-overlay');
   // 広く表示の幅は保存幅（preferredInternalBrowserWidth）と別に計算し、保存幅は上書きしない。
   const wideWidth = browserWide ? window.VKInternalBrowserLayout.wideBrowserWidth(availableWidth) : 0;
-  const maxWidth = browserMustOverlay ? windowWidth
+  const maxWidth = room ? room.browserMax : browserMustOverlay ? windowWidth
     : browserWide ? wideWidth : browserWidthMax(availableWidth, columns, windowWidth, effectiveGridMinimumWidth);
-  displayedInternalBrowserWidth = browserMustOverlay ? windowWidth
+  displayedInternalBrowserWidth = room ? room.browserWidth : browserMustOverlay ? windowWidth
     : browserWide ? wideWidth
       : clampBrowserWidth(preferredInternalBrowserWidth || NaN, availableWidth, columns, windowWidth, effectiveGridMinimumWidth);
   // inert を付けるとブラウザが背後の activeElement を body へ移すため、
@@ -436,7 +449,7 @@ function syncInternalBrowserLayout() {
   }
   // 全面表示と、左サイドバーを閉じた広く表示では、ブラウザの左にトーストの置き場所が無い。
   // トーストを通常の右下に出し、表示中だけページ領域の下端を詰める（issue #613）。
-  const toastAtCorner = browserMustOverlay || (browserWide && leftSidebar === 0);
+  const toastAtCorner = room ? room.browserAlone && leftSidebar === 0 : browserMustOverlay || (browserWide && leftSidebar === 0);
   root.classList.toggle('internal-browser-toast-corner', toastAtCorner);
   // 右下に出すときは画面全体の幅を使えるため、ブラウザ幅を差し引かない。
   root.classList.toggle('toast-phrase-wrap', shouldWrapToastPhrase(windowWidth, toastAtCorner ? 0 : displayedInternalBrowserWidth));
@@ -448,52 +461,147 @@ function syncInternalBrowserLayout() {
   resizer.setAttribute('aria-valuemin', String(Math.min(360, maxWidth)));
   resizer.setAttribute('aria-valuemax', String(maxWidth));
   resizer.setAttribute('aria-valuenow', String(displayedInternalBrowserWidth));
-  internalBrowserSidebar.hidden = !internalBrowserOpen;
-  root.classList.toggle('internal-browser-open', internalBrowserOpen);
+  internalBrowserSidebar.hidden = !browserShown;
+  // ブラウザだけが残る幅では、左右に分ける相手がいないため境界を隠す。
+  resizer.hidden = !!room?.browserAlone;
+  root.classList.toggle('internal-browser-open', browserShown);
   document.getElementById('internal-browser-toggle')?.setAttribute('aria-pressed', String(internalBrowserOpen));
   // トーストの位置は上のクラス・幅の反映後に決まるため、ページ領域を測る直前に空ける。
   const toastReserve = internalBrowserToastReserve(toastAtCorner, grid);
-  internalBrowserSidebar.style.paddingBottom = `${internalBrowserOpen ? toastReserve : 0}px`;
-  root.style.setProperty('--vktm-empty-grid-notice-reserve', `${internalBrowserOpen ? 0 : toastReserve}px`);
+  internalBrowserSidebar.style.paddingBottom = `${browserShown ? toastReserve : 0}px`;
+  root.style.setProperty('--vktm-empty-grid-notice-reserve', `${browserShown ? 0 : toastReserve}px`);
   const page = internalBrowserSidebar.querySelector('.internal-browser-page');
   if (page) {
     const rect = page.getBoundingClientRect();
     const zoom = window.VKWebFrame?.getZoomFactor?.() || 1;
     VKIpc.send('internal-browser:bounds', { x: rect.x * zoom, y: rect.y * zoom, width: rect.width * zoom, height: rect.height * zoom });
   }
-  VKIpc.send('internal-browser:visible', internalBrowserOpen && !document.body.classList.contains('resizing-internal-browser') && !layoutTransition);
-  const layout = `${internalBrowserOpen}:${browserWide}:${displayedInternalBrowserWidth}:${columns}:${leftSidebar}`;
+  VKIpc.send('internal-browser:visible', browserShown && !document.body.classList.contains('resizing-internal-browser') && !layoutTransition);
+  const layout = `${browserShown}:${browserWide}:${displayedInternalBrowserWidth}:${columns}:${leftSidebar}:${room?.layoutKey || ''}`;
   if (layout !== previousInternalBrowserLayout) {
     previousInternalBrowserLayout = layout;
-    if (document.body.classList.contains('resizing-internal-browser') || document.body.classList.contains('resizing-sidebar')) debouncedFitAll();
+    if (['resizing-internal-browser', 'resizing-sidebar', 'resizing-resident-room'].some(name => document.body.classList.contains(name))) debouncedFitAll();
     else requestAnimationFrame(fitAll);
   }
 }
 
-function setInternalBrowserOpen(value, { focus = internalBrowserHasPage ? 'preserve' : 'address', temporarilyHide = false } = {}) {
-  const hiding = !value && temporarilyHide;
-  const wasHidden = typeof internalBrowserTemporarilyHidden !== 'undefined' && internalBrowserTemporarilyHidden;
-  internalBrowserTemporarilyHidden = hiding;
+function setInternalBrowserOpen(value, { focus = internalBrowserHasPage ? 'preserve' : 'address' } = {}) {
+  // 相談ルームの横では、開いたブラウザを最も新しい列にする。
+  if (typeof residentRoomColumn !== 'undefined' && residentRoomColumn) {
+    if (value) { residentRoomColumn.touch('browser'); roomSidebarPinned = false; }
+    else residentRoomColumn.forget('browser');
+  }
   // ブラウザを閉じるときは広く表示を解除し、格納したペインをグリッドへ戻す。
-  if (!value && !hiding && typeof browserFindStates !== 'undefined') {
+  if (!value && typeof browserFindStates !== 'undefined') {
     for (const state of browserFindStates.values()) state.open = false;
     closeBrowserFind(false);
   }
   if (!value && internalBrowserWide) exitInternalBrowserWide();
-  // 一時非表示では保存を継続し、再表示までページからの新規要求だけを拒否する。
-  if (internalBrowserOpen !== value || wasHidden !== hiding) VKIpc.send('internal-browser:session-open', hiding ? 'hidden' : value);
+  if (internalBrowserOpen !== value) VKIpc.send('internal-browser:session-open', value);
   internalBrowserOpen = value;
-  if (!value && !hiding) {
+  if (!value) {
     internalBrowserHomeRequestGeneration++;
     internalBrowserSidebar.querySelector('.internal-browser-home-error').textContent = '';
   }
   if (!value && internalBrowserSidebar.contains(document.activeElement)) document.getElementById('internal-browser-toggle')?.focus();
-  if (!value && !hiding) setInternalBrowserHomeNotice(false);
+  if (!value) setInternalBrowserHomeNotice(false);
   syncInternalBrowserEmptyView();
   syncInternalBrowserLayout();
   // 空状態はレイアウト反映後に入力可能にする。再表示は操作元にフォーカスを残す。
   // 値や選択範囲には触れず、閉じている間の入力も保持する。
   if (value && focus === 'address') focusInternalBrowserToolbar();
+}
+
+// 相談ルームの列は一度だけ作り、render() をまたいで同じ要素を使い続ける。
+function ensureRoomColumn() {
+  if (!residentRoomColumn && residentRoomView && typeof VKResidentRoomColumn !== 'undefined') {
+    residentRoomColumn = VKResidentRoomColumn.create({
+      document, content: residentRoomView.element, switcher: document.getElementById('room-layout-switch'),
+      storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
+      onLayout: syncInternalBrowserLayout,
+      onReturn: name => {
+        if (name === 'room') residentRoomView.focus();
+        else if (name === 'browser') focusInternalBrowserToolbar();
+        else if (paneFocusMode?.selectedId) focusPane(paneFocusMode.selectedId);
+      },
+    });
+  }
+  return residentRoomColumn;
+}
+
+// 配置で隠したブラウザのページは、再表示まで新規の保存要求を受け付けない。
+function setRoomBrowserHidden(hidden) {
+  if (!internalBrowserOpen) { roomBrowserHidden = false; return; }
+  if (roomBrowserHidden === hidden) return;
+  roomBrowserHidden = hidden;
+  VKIpc.send('internal-browser:session-open', hidden ? 'hidden' : true);
+}
+
+// 相談ルームや会話の横のペインを出し、呼び出し元がこの後フォーカスの行き先を決める間は true。
+// 幅のために左サイドバーを閉じても、中にあったフォーカスをメニューボタンへ寄り道させない。
+let roomCallerDecidesFocus = false;
+
+// 相談ルームの列の出し分けを反映する。閉じているときは null、左サイドバーの開閉で配置し直したときは 'relayout'。
+function syncRoomColumns(root) {
+  const column = residentRoomColumn;
+  if (!column) return null;
+  if (paneFocusMode?.room !== true) {
+    column.apply(null);
+    setRoomBrowserHidden(false);
+    roomPaneHidden = false;
+    // 幅のために閉じた左サイドバーは、相談ルームをしまったら戻す。
+    if (roomSidebarFolded) {
+      roomSidebarFolded = false;
+      const { shouldSeparateSidebars } = window.VKInternalBrowserLayout;
+      if (!sidebarOpen && !(internalBrowserOpen && shouldSeparateSidebars(root.clientWidth, getSidebarWidth()))) {
+        setSidebarOpen(true, { focusFirst: false });
+        return 'relayout';
+      }
+    }
+    return null;
+  }
+  const paneOpen = !!paneFocusMode.selectedId;
+  const state = { rootWidth: root.clientWidth, paneOpen, browserOpen: internalBrowserOpen, recency: column.recency, wide: column.wide };
+  const fold = window.VKResidentRoomLayout.shouldFoldSidebar({ ...state, sidebarWidth: getSidebarWidth() });
+  if (sidebarOpen && fold && !roomSidebarPinned && !column.holdsSidebar) {
+    roomSidebarFolded = true;
+    setSidebarOpen(false, { focusFirst: false, focusToggle: !!document.activeElement?.closest('#sidebar'), focusDecidedByCaller: roomCallerDecidesFocus });
+    return 'relayout';
+  }
+  if (!sidebarOpen && !fold && roomSidebarFolded) {
+    roomSidebarFolded = false;
+    setSidebarOpen(true, { focusFirst: false });
+    return 'relayout';
+  }
+  const leftSidebar = root.classList.contains('sidebar-open') ? document.getElementById('sidebar')?.getBoundingClientRect().width || 0 : 0;
+  const layout = window.VKResidentRoomLayout.computeRoomColumns({
+    ...state, sidebarWidth: leftSidebar, preferredRoomWidth: column.preferredWidth, preferredBrowserWidth: preferredInternalBrowserWidth,
+  });
+  const { visible } = layout;
+  const active = document.activeElement;
+  const grid = root.querySelector('.grid');
+  const hidesFocus = (!visible.room && column.element.contains(active)) || (!visible.pane && !!grid?.contains(active))
+    || (!visible.browser && internalBrowserSidebar.contains(active));
+  if (grid) grid.style.display = visible.pane ? '' : 'none';
+  const appeared = column.apply(layout);
+  if (appeared) residentRoomView.restorePosition();
+  residentRoomView.setWide({ wide: column.wide === 'room', disabled: column.wide !== 'room' && !visible.pane && !visible.browser });
+  residentRoomView.setShownWorkPane(terminals[paneFocusMode.selectedId]?.workKey || null);
+  setRoomBrowserHidden(!visible.browser);
+  const paneHidden = paneOpen && !visible.pane;
+  if (roomPaneHidden !== paneHidden) {
+    roomPaneHidden = paneHidden;
+    residentSidebar?.sync();
+  }
+  // 隠れた列にいたフォーカスは、戻るための操作へ移す。描画の後で別の場所へ移っていれば奪わない。
+  if (hidesFocus) requestAnimationFrame(() => {
+    if (document.activeElement === active || isFocusLost()) document.querySelector('.room-layout-switch-button')?.focus();
+  });
+  return {
+    browserShown: visible.browser, browserWidth: layout.browserWidth, browserMax: layout.browserMax,
+    browserAlone: visible.browser && !visible.room && !visible.pane, browserWide: column.wide === 'browser',
+    layoutKey: `${visible.pane}:${visible.room}:${layout.roomWidth}`,
+  };
 }
 
 // 表示しているタブが空の新規タブのときだけ入力の案内を出す。「ホームを開く」は、押したときに開くページが
@@ -569,7 +677,11 @@ function exitInternalBrowserWide({ focusPaneId = null } = {}) {
 }
 
 function toggleInternalBrowserWide() {
-  if (internalBrowserWide) exitInternalBrowserWide();
+  // 相談ルームの横では、ペインと相談ルームを一時的に隠すだけにする。
+  if (residentRoomColumn && paneFocusMode?.room) {
+    residentRoomColumn.toggleWide('browser');
+    syncInternalBrowserLayout();
+  } else if (internalBrowserWide) exitInternalBrowserWide();
   else enterInternalBrowserWide();
   // render() で操作列が付け直されてもボタンにフォーカスを残し、続けて戻せるようにする。
   internalBrowserSidebar.querySelector('.internal-browser-wide-toggle')?.focus();
@@ -684,7 +796,7 @@ internalBrowserSidebar.addEventListener('click', event => {
     const requestGeneration = internalBrowserHomeRequestGeneration;
     const failureMessage = 'ホームページを開けませんでした。もう一度お試しください。';
     const showHomeFailure = () => {
-      if ((!internalBrowserOpen && !internalBrowserTemporarilyHidden) || requestGeneration !== internalBrowserHomeRequestGeneration) return;
+      if (!internalBrowserOpen || requestGeneration !== internalBrowserHomeRequestGeneration) return;
       if (showGenericToast(failureMessage)) {
         internalBrowserSidebar.querySelector('.internal-browser-home-error').textContent = '';
         externalUrlToastEl.dataset.homeFailure = 'true';
@@ -696,7 +808,7 @@ internalBrowserSidebar.addEventListener('click', event => {
     VKIpc.invoke('internal-browser:action', action, internalBrowserDisplayedTabId).then(result => {
       if (requestGeneration !== internalBrowserHomeRequestGeneration) return;
       if (result === false) { showHomeFailure(); return; }
-      if (internalBrowserOpen || internalBrowserTemporarilyHidden) setInternalBrowserHomeNotice(result === 'home-unset');
+      if (internalBrowserOpen) setInternalBrowserHomeNotice(result === 'home-unset');
       internalBrowserSidebar.querySelector('.internal-browser-home-error').textContent = '';
       if (internalBrowserOpen) syncInternalBrowserLayout();
       if (externalUrlToastEl?.dataset.homeFailure === 'true' && !externalUrlToastEl.hidden) hideExternalUrlToast();
@@ -857,7 +969,16 @@ internalBrowserAddress.addEventListener('keydown', event => {
     () => rejectInternalBrowserAddressRequest(requestId, submission),
   );
 });
-document.getElementById('internal-browser-toggle').addEventListener('click', () => animateLayoutChange(() => setInternalBrowserOpen(!internalBrowserOpen), { direction: internalBrowserOpen ? 'exit' : 'enter' }));
+document.getElementById('internal-browser-toggle').addEventListener('click', () => {
+  // 幅や広く表示で隠れているブラウザは、閉じずに表示する。
+  if (roomBrowserHidden) {
+    residentRoomColumn.touch('browser');
+    syncInternalBrowserLayout();
+    focusInternalBrowserToolbar();
+    return;
+  }
+  animateLayoutChange(() => setInternalBrowserOpen(!internalBrowserOpen), { direction: internalBrowserOpen ? 'exit' : 'enter' });
+});
 const internalBrowserResizer = internalBrowserSidebar.querySelector('.internal-browser-resizer');
 internalBrowserResizer.addEventListener('pointerdown', event => {
   event.preventDefault();
@@ -896,6 +1017,8 @@ internalBrowserResizer.addEventListener('keydown', event => {
 });
 // 遷移中に寸法が変わると切り替え後の位置が古くなるため、先に打ち切ってから測り直す。
 window.addEventListener('resize', cancelLayoutTransition);
+// 幅が変わったら、利用者が開いて残した左サイドバーも改めて判定する。
+window.addEventListener('resize', () => { roomSidebarPinned = false; residentRoomColumn?.releaseSidebar(); });
 window.addEventListener('resize', syncInternalBrowserLayout);
 VKIpc.on('internal-browser:state', state => {
   // 操作列は選んでいるタブの状態だけを映す。選んだときに main が状態を送り直す。
@@ -3634,7 +3757,14 @@ function createResidentAgentsGroup() {
     onOpen: () => { residentRoomCaller = null; showResidentRoom(); },
     onResume: id => residentSidebar?.resumeFromRoom(id),
     onShowPane: id => residentSidebar?.showPaneFromRoom(id),
-    onHide: () => { hideResidentPane({ focus: 'caller' }); if (residentRoomCaller && residentSidebar?.focusCard(residentRoomCaller)) { residentRoomCaller = null; return; } if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
+    onThreadChange: () => { if (paneFocusMode?.room) releaseRoomPane({ focus: 'none' }); },
+    onWorkPanesChange: keys => {
+      if (keys.length === roomThreadWorkKeys.size && keys.every(key => roomThreadWorkKeys.has(key))) return;
+      roomThreadWorkKeys = new Set(keys);
+      if (paneFocusMode?.room) renderWorkPaneAddition();
+    },
+    onToggleWide: () => { residentRoomColumn?.toggleWide('room'); syncInternalBrowserLayout(); },
+    onHide: () => { hideResidentPane({ focus: 'caller', leaveRoom: true }); if (residentRoomCaller && residentSidebar?.focusCard(residentRoomCaller)) { residentRoomCaller = null; return; } if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
     confirmStop: () => openResidentStopConfirmDialog('このスレッドを止めますか？まだ届いていない発言は届かなくなり、以後の発言は記録だけで、誰にも届きません。止めたスレッドは再開できません。', { label: 'スレッドを止める確認', action: '止める' }),
     announce: text => residentSidebar?.announce(text),
   });
@@ -3646,7 +3776,8 @@ function createResidentAgentsGroup() {
     getPane: residentPaneSnapshot,
     openRoom: agent => { residentRoomCaller = agent.id; showResidentRoom(); residentRoomView.openAgent(agent); },
     onRoomSync: snapshot => residentRoomView.syncSidebar(snapshot),
-    getShownPaneId: () => (paneFocusMode?.resident ? paneFocusMode.selectedId : null),
+    // 列が隠れている間は表示中にしない（カードの「ペインを表示」で列を前に出す）。
+    getShownPaneId: () => (paneFocusMode?.resident && !roomPaneHidden ? paneFocusMode.selectedId : null),
     showPane: paneId => showResidentPane(paneId),
     focusPane,
     hideShownPane: termId => {
@@ -4118,9 +4249,20 @@ function onSidebarResizerKey(e) {
 function renderPaneStash() {
   const section = document.getElementById('pane-stash');
   if (!section) return;
-  const stash = (tree && Array.isArray(tree.stashOrder)) ? tree.stashOrder : [];
+  // 相談ルームの表示中は、表示中のスレッドの作業ペインを重ねて出さない（タイトル下の一覧にある）。
+  const roomOpen = typeof paneFocusMode !== 'undefined' && paneFocusMode?.room === true;
+  const all = (tree && Array.isArray(tree.stashOrder)) ? tree.stashOrder : [];
+  const stash = roomOpen ? all.filter(id => !roomThreadWorkKeys.has(terminals[id]?.workKey)) : all;
   // 0 件のときはセクションごと隠す。
   section.hidden = stash.length === 0;
+  const heading = roomOpen ? 'ほかのペイン' : '格納したペイン';
+  const headingLabel = section.querySelector('.sidebar-section-label');
+  if (headingLabel && headingLabel.textContent !== heading) {
+    headingLabel.textContent = headingLabel.title = heading;
+    section.setAttribute('aria-label', heading);
+    const toggle = section.querySelector('.sidebar-section-toggle');
+    if (toggle) updateSidebarSectionToggle(toggle, heading, !section.classList.contains('collapsed'));
+  }
   const list = section.querySelector('.pane-stash-list');
   if (!list) return;
   list.replaceChildren();
@@ -4594,7 +4736,7 @@ function renderStashItem(id, idx, count) {
       <button class="btn btn-stash-down" title="下へ移動" aria-label="下へ移動">↓</button>
       <button class="btn btn-stash-toggle" title="${escAttr(stashToggleLabel(xtermOpen))}" aria-label="${escAttr(stashToggleLabel(xtermOpen))}" aria-expanded="${xtermOpen ? 'true' : 'false'}">${escText(stashToggleGlyph(xtermOpen))}</button>
       <span class="stash-actions-sep" aria-hidden="true"></span>
-      <button class="btn btn-stash-restore" title="グリッドへ戻す" aria-label="グリッドへ戻す">→</button>
+      <button class="btn btn-stash-restore" title="${paneFocusMode?.room ? '会話の横に開く' : 'グリッドへ戻す'}" aria-label="${paneFocusMode?.room ? '会話の横に開く' : 'グリッドへ戻す'}">→</button>
       <button class="btn btn-close${closeLocked ? ' is-locked' : ''}" title="${escAttr(closeLabel)}" aria-label="${escAttr(closeLabel)}"${closeLocked ? ' aria-disabled="true"' : ''}>✕</button>
     </div>
   `;
@@ -4697,7 +4839,10 @@ function setSidebarOpen(open, options = {}) {
   const root = document.getElementById('root');
   const btn = document.getElementById('menu-btn');
   // 狭幅で左側を手動で開いた場合は、その操作を優先する。
-  if (open && internalBrowserOpen && root && window.VKInternalBrowserLayout.shouldSeparateSidebars(root.clientWidth, getSidebarWidth())) {
+  // 相談ルームを開いている間は、ブラウザを閉じず列の出し分けで場所を作る。
+  const roomShown = typeof paneFocusMode !== 'undefined' && paneFocusMode?.room === true;
+  if (options.userInitiated === true) { roomSidebarPinned = !!open; roomSidebarFolded = false; }
+  if (open && !roomShown && internalBrowserOpen && root && window.VKInternalBrowserLayout.shouldSeparateSidebars(root.clientWidth, getSidebarWidth())) {
     // サイドバーを開くためにブラウザを閉じるので、全面表示の前にいた要素へは戻さない（行き先はこの関数が1回だけ決める）。
     internalBrowserOverlayFocusOrigin = null;
     setInternalBrowserOpen(false);
@@ -5399,8 +5544,10 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
   }
   // 残るペインがあるときの再描画で外れるフォーカスを戻すため、片付ける前に控える。
   // 閉じるペイン自身のターミナルで入力中だったときは控えず、動かさない（続けて打つ文字を別のペインへ届けない）。
-  const focusedBefore = terminalPaneIdOfFocus() === paneId ? null : captureRenderFocus();
-  if (paneFocusMode?.selectedId === paneId) togglePaneFocusMode(paneId);
+  const typingInClosing = terminalPaneIdOfFocus() === paneId;
+  const focusedBefore = typingInClosing ? null : captureRenderFocus();
+  if (paneFocusMode?.room && paneFocusMode.selectedId === paneId) releaseRoomPane({ focus: 'none' });
+  else if (paneFocusMode?.selectedId === paneId) togglePaneFocusMode(paneId);
   disposePaneTerminal(paneId);
 
   // グリッド・格納のどちらに居ても取り除く（issue #89）。
@@ -5416,6 +5563,8 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
     resetGridSizing();
     render();
     document.querySelector('.grid-empty-btn')?.focus();
+    // 相談ルームの表示中は空画面を出さないため、会話へ戻す（閉じたペインで入力中だったときを除く）。
+    if (paneFocusMode?.room && !typingInClosing && isFocusLost()) residentRoomView.focus();
     return;
   }
   // ペイン数が変わりグリッド寸法が変化するため、手動リサイズ比率は均等にリセットする。
@@ -5434,6 +5583,7 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
   render();
   // force（HTTP API・PTY の終了などの自動系）は利用者の操作ではない。
   restoreFocusAfterRender(focusedBefore, { userInitiated: !force });
+  if (paneFocusMode?.room && !typingInClosing && isFocusLost()) residentRoomView.focus();
   requestAnimationFrame(fitAll);
 }
 
@@ -5918,6 +6068,12 @@ function stashPane(paneId, { renderNow = true, keepXtermOpen = false } = {}) {
   if (!tree || !Array.isArray(tree.order)) return;
   const i = tree.order.indexOf(paneId);
   if (i < 0) return;
+  // 相談ルームの横のペインを格納したら会話だけに戻し、しまった後も格納したままにする。
+  if (paneFocusMode?.room && paneFocusMode.selectedId === paneId) {
+    paneFocusMode.stashedIds = paneFocusMode.stashedIds.filter(id => id !== paneId);
+    releaseRoomPane({ userInitiated: renderNow });
+    return;
+  }
   if (paneFocusMode?.selectedId === paneId) togglePaneFocusMode(paneId);
   tree.order.splice(tree.order.indexOf(paneId), 1);
   tree.stashOrder = Array.isArray(tree.stashOrder) ? tree.stashOrder : [];
@@ -5949,6 +6105,11 @@ function unstashPane(paneId, { renderNow = true } = {}) {
   if (internalBrowserWide) {
     exitInternalBrowserWide({ focusPaneId: paneId });
     if (!Array.isArray(tree.stashOrder) || !tree.stashOrder.includes(paneId)) return;
+  }
+  // 相談ルームの表示中は、会話の横の1枚分の場所に出す。
+  if (renderNow && paneFocusMode?.room) {
+    showRoomPane(paneId);
+    return;
   }
   // 常駐の表示中にペインをグリッドへ出したら、表示をしまって格納したペインを全部戻す。
   if (paneFocusMode?.resident) {
@@ -6032,7 +6193,8 @@ function residentPaneSnapshot(termId) {
   // label: 見出しのバッジの今の表示文（getStatusPresentation）。visible: 利用者に実際に見えているか（表示中で、ブラウザの全面表示に覆われていない。
   // モーダルを開いている間も見えている扱いで、#root の inert では判定しない）。状態の変化の読み上げ（residentSidebar.js）がこの2つで決める。
   const { label } = getStatusPresentation(t.displayStatus || 'idle', t.apiPaneNote);
-  const visible = isResidentShown(paneId) && !document.getElementById('root')?.classList.contains('internal-browser-overlay');
+  const visible = isResidentShown(paneId) && !document.getElementById('root')?.classList.contains('internal-browser-overlay')
+    && !(typeof roomPaneHidden !== 'undefined' && roomPaneHidden);
   return { paneId, displayStatus: t.displayStatus || 'idle', backgroundWorkRunning: t.backgroundWorkRunning === true, label, visible };
 }
 
@@ -6050,12 +6212,17 @@ function releaseNormalPaneFocusMode() {
 function showResidentRoom() {
   flushPendingLayoutUpdate();
   if (!tree || !residentRoomView) return;
-  if (document.getElementById('root')?.classList.contains('internal-browser-overlay')) {
-    // 相談ルームを覆う表示を閉じ、遅延したフォーカス復帰で移動先を奪わない。
-    internalBrowserOverlayFocusOrigin = null;
-    setInternalBrowserOpen(false, { temporarilyHide: true });
+  // 全面表示から移るときは、遅延したフォーカス復帰で移動先を奪わない。
+  if (document.getElementById('root')?.classList.contains('internal-browser-overlay')) internalBrowserOverlayFocusOrigin = null;
+  roomSidebarPinned = false;
+  ensureRoomColumn()?.touch('room');
+  if (paneFocusMode?.room) {
+    roomCallerDecidesFocus = true;
+    syncInternalBrowserLayout();
+    roomCallerDecidesFocus = false;
+    residentRoomView.focus();
+    return;
   }
-  if (paneFocusMode?.room) { residentRoomView.focus(); return; }
   residentHandoff.noteDisplayChoice();
   if (internalBrowserWide) exitInternalBrowserWide();
   releaseNormalPaneFocusMode();
@@ -6071,7 +6238,9 @@ function showResidentRoom() {
   }
   focusedPaneId = null;
   residentRoomView.setVisible(true);
+  roomCallerDecidesFocus = true;
   render();
+  roomCallerDecidesFocus = false;
   residentRoomView.focus();
 }
 
@@ -6083,6 +6252,11 @@ function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepX
   flushPendingLayoutUpdate();
   if (!tree || !terminals[paneId]?.resident) return;
   residentHandoff.noteDisplayChoice();
+  // 相談ルームの表示中は、会話の横の1枚分の場所に出す。
+  if (paneFocusMode?.room) {
+    showRoomPane(paneId, { focus, automatic: preserveSidebar });
+    return;
+  }
   if (isResidentShown(paneId)) {
     if (focus) focusPane(paneId);
     return;
@@ -6094,7 +6268,6 @@ function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepX
     tree.order = tree.order.filter(id => id !== paneFocusMode.selectedId);
     tree.order.push(paneId);
     paneFocusMode.selectedId = paneId;
-    if (paneFocusMode.room) { residentRoomView.setVisible(false); delete paneFocusMode.room; }
     resetGridSizing();
   } else {
     const stashedIds = ResidentPaneView.panesToStash(tree.order, terminals);
@@ -6127,7 +6300,7 @@ function showResidentPane(paneId, { focus = true, preserveSidebar = false, keepX
 // 再描画の前後でフォーカスを戻すための控え。作り直す領域は次のとおり（render() の呼び出し順）。
 //   - #sidebar（常駐エージェントの一覧・他のグループ・アドオンのウィジェットを含む）: 同じ要素のまま残る（identity で戻す）。
 //   - グリッド（renderGrid）: 毎回作り直す。常駐の表示中は常駐ペインだけが入っており、しまうと消える（戻さない）。
-//   - 相談ルーム（residentRoomView.element）: 表示中は同じ要素のまま残る。
+//   - 相談ルームの列（residentRoomColumn.element）: 一度入れたら外さず、動かさない。
 //   - セットアップ状況のパネル: 同じ要素のまま残る。中身はペインの開閉で変わったときだけ作り直す（data-setup-key で戻す）。
 //   - アプリ内ブラウザのサイドバー: 同じ要素のまま残る（identity で戻す）。
 //   - 格納一覧（renderPaneStash）: 毎回作り直す（項目の data-id と、項目内で要素を一意にする印で戻す。無ければ「ターミナルを表示」）。
@@ -6196,19 +6369,92 @@ function terminalPaneIdOfFocus() {
   return pane?.dataset.id && pane.querySelector('.term-container')?.contains(active) ? pane.dataset.id : null;
 }
 
+// 相談ルームの横の場所から今のペインを外す。通常ペインは格納の元の位置へ戻す。
+function removeRoomPane() {
+  const view = paneFocusMode;
+  const paneId = view?.selectedId;
+  if (!paneId) return;
+  view.selectedId = null;
+  if (!tree.order.includes(paneId)) return;
+  tree.order = tree.order.filter(id => id !== paneId);
+  const t = terminals[paneId];
+  if (!t || t.resident) return;
+  tree.stashOrder = ResidentPaneView.returnToSlot(Array.isArray(tree.stashOrder) ? tree.stashOrder : [], paneId, view.slot);
+  t.stashXtermOpen = false;
+}
+
+// 会話の横に1枚だけペインを出す。別のペインを出していれば入れ替える。
+// automatic: 利用者の操作ではない表示（自動復旧）。左サイドバー・見えている列・広く表示を変えない。
+function showRoomPane(paneId, { focus = true, automatic = false } = {}) {
+  flushPendingLayoutUpdate();
+  if (!tree || paneFocusMode?.room !== true || !terminals[paneId]) return;
+  residentHandoff.noteDisplayChoice();
+  if (automatic) residentRoomColumn?.append('pane');
+  else {
+    roomSidebarPinned = false;
+    residentRoomColumn?.touch('pane');
+  }
+  if (paneFocusMode.selectedId !== paneId) {
+    removeRoomPane();
+    if (!terminals[paneId].resident) {
+      paneFocusMode.slot = ResidentPaneView.slotOf(tree.stashOrder || [], paneId);
+      if (paneFocusMode.slot) tree.stashOrder = tree.stashOrder.filter(id => id !== paneId);
+    }
+    paneFocusMode.selectedId = paneId;
+    tree.order = [paneId];
+    resetGridSizing();
+  }
+  focusedPaneId = paneId;
+  const focusedBefore = focus ? null : captureRenderFocus();
+  roomCallerDecidesFocus = focus;
+  render();
+  roomCallerDecidesFocus = false;
+  restoreRenderFocus(focusedBefore);
+  requestAnimationFrame(() => {
+    fitAll();
+    if (focus && paneFocusMode?.selectedId === paneId) focusPane(paneId);
+  });
+}
+
+// 会話の横のペインを閉じて、会話だけに戻す。focus と userInitiated の意味は hideResidentPane と同じ。
+function releaseRoomPane({ focus = 'auto', userInitiated = false } = {}) {
+  flushPendingLayoutUpdate();
+  if (paneFocusMode?.room !== true || !paneFocusMode.selectedId) return;
+  residentHandoff.noteDisplayChoice();
+  const focusedBefore = userInitiated ? null : captureRenderFocus();
+  // 自動でしまうペインのターミナルで入力中だったときは、続けて打つ文字を相談ルームへ届けない。
+  const typing = focus === 'none' && !userInitiated && terminalPaneIdOfFocus() === paneFocusMode.selectedId;
+  removeRoomPane();
+  residentRoomColumn?.forget('pane');
+  focusedPaneId = null;
+  render();
+  restoreRenderFocus(focusedBefore);
+  // 'caller' は呼び出し元が行き先を決める。フォーカスを失ったときは、相談ルームへ戻す。
+  if (focus !== 'caller' && (userInitiated || focus === 'auto' || (!typing && focusedBefore && isFocusLost()))) residentRoomView.focus();
+}
+
 // 常駐の表示をしまい、開始時に格納した通常ペインを元の並び・列幅で戻す。
+// 相談ルームの表示中は会話の横のペインだけを閉じ、leaveRoom のときに相談ルームごとしまう。
 // focus は 'auto'（サイドバーが開いていればカードの本体ボタン、閉じていればグリッドのペイン）・
 // 'none'（描画で外れたフォーカスだけ戻し、戻せず失われたときは行き先へ移す）・
 // 'caller'（フォーカスの行き先は呼び出し元が決めるため、ここでは行き先へ移さない）。
 // userInitiated は、利用者がその場で「しまう」などを操作したときだけ true（行き先に通常ペインの入力欄を使ってよい）。自然な終了・停止の完了・削除・復旧の失敗は既定の false。
-function hideResidentPane({ focus = 'auto', focusPaneId = null, userInitiated = false } = {}) {
+function hideResidentPane({ focus = 'auto', focusPaneId = null, userInitiated = false, leaveRoom = false } = {}) {
   flushPendingLayoutUpdate();
   const view = paneFocusMode;
   if (!view?.resident || !tree) return;
+  if (view.room && !leaveRoom) {
+    releaseRoomPane({ focus, userInitiated });
+    return;
+  }
   residentHandoff.noteDisplayChoice();
-  if (view.room) residentRoomView?.setVisible(false);
   const shownTermId = terminals[view.selectedId]?.termId;
   const agentId = residentSidebar?.agentIdForTermId(shownTermId) || null;
+  if (view.room) {
+    removeRoomPane();
+    residentRoomView?.setVisible(false);
+    residentRoomColumn?.forget('pane');
+  }
   const restoreIds = ResidentPaneView.panesToRestore(view.stashedIds, tree.stashOrder || [], terminals);
   // 再描画で #root の子が差し替わりフォーカスが外れるため、直前にフォーカスしていた要素を覚えておく（しまう操作のあと戻す）。
   // 'caller' は呼び出し元が最後の描画のあとに1回だけ決めるため、ここでは控えも復帰もしない（同じボタンへ2回入らない）。
@@ -6327,11 +6573,12 @@ function handleResidentAgentState({ id, previous, next, name = id }) {
   }
   // 表示できるペインが実在してから待ちを消費する（古い termId の通知では消費しない）。
   const candidate = next?.termId != null ? findResidentPaneIdByTermId(next.termId) : null;
-  const termId = residentHandoff.take({ id, next, now: Date.now(), canShow: !!candidate && !paneFocusMode && !internalBrowserWide });
+  const columns = residentHandoff.carried(id);
+  const termId = residentHandoff.take({ id, next, now: Date.now(), canShow: !!candidate && (!paneFocusMode || (paneFocusMode.room === true && !paneFocusMode.selectedId)) && !internalBrowserWide });
   if (termId != null && candidate) {
     const typing = residentRecoveryTyping.get(id) === true;
     residentRecoveryTyping.delete(id);
-    showRecoveredResidentPane(candidate, typing, id);
+    showRecoveredResidentPane(candidate, typing, id, columns);
   }
 }
 
@@ -6342,7 +6589,9 @@ const residentRecoveryTyping = new Map();
 // フォーカスの移動は描画のあと（requestAnimationFrame）に行うため、実行の直前に利用者の操作が無いことを確かめ直す。
 // 自動の復旧は利用者の操作ではないため、左右のサイドバーの開閉は変えず（ブラウザの入力欄・サイドバーのボタンを動かさない）、
 // 入力中だった格納ペインのターミナルは、再格納しても開いたままにする。
-function showRecoveredResidentPane(paneId, typingInTerminal, agentId = null) {
+// columns: 相談ルームで終了前にペインの列が見えていたときの列の順番。見えていなかったときは null で、隠したままにする。
+function showRecoveredResidentPane(paneId, typingInTerminal, agentId = null, columns = null) {
+  if (columns && paneFocusMode?.room) residentRoomColumn?.restore(columns);
   const before = typingInTerminal ? null : captureRenderFocus();
   const keepOpenFor = typingInTerminal ? null : terminalPaneIdOfFocus();
   showResidentPane(paneId, { focus: false, preserveSidebar: true, keepXtermOpenFor: keepOpenFor });
@@ -6360,7 +6609,10 @@ function showRecoveredResidentPane(paneId, typingInTerminal, agentId = null) {
   }
   const generation = residentHandoff.generation();
   requestAnimationFrame(() => {
-    if (generation === residentHandoff.generation() && isResidentShown(paneId)) focusPane(paneId);
+    if (generation !== residentHandoff.generation() || !isResidentShown(paneId)) return;
+    // 幅が変わるなどで列が隠れていれば、非表示のターミナルではなく、列を出すボタンへ移す。
+    if (paneFocusMode?.room && roomPaneHidden) document.querySelector('.room-layout-switch-button[data-column="pane"]')?.focus();
+    else focusPane(paneId);
   });
 }
 
@@ -6415,8 +6667,10 @@ function closeResidentPane(paneId) {
     // 入力していたときはフォーカスを動かさない（'caller'。続けて打つ文字を別のペインやカードへ届けない）。別の場所にいたときは、その場所に残す（'none'）。
     // 復旧で新しいペインになったときの入力の引き継ぎは、利用者の停止以外の終了だけ（residentRecoveryTyping）。
     const typing = terminalPaneIdOfFocus() === paneId;
+    // 会話の横でペインの列が見えていたときは、復旧で同じ見え方へ戻せるよう、しまう前の列の順番を預ける。
+    const columns = paneFocusMode?.room && !roomPaneHidden ? residentRoomColumn?.snapshot() : null;
     hideResidentPane({ focus: typing ? 'caller' : 'none' });
-    if (!stopping && agentId) { residentHandoff.arm(agentId, Date.now()); residentRecoveryTyping.set(agentId, typing); }
+    if (!stopping && agentId) { residentHandoff.arm(agentId, Date.now(), columns); residentRecoveryTyping.set(agentId, typing); }
   }
   disposePaneTerminal(paneId);
   if (focusedPaneId === paneId) focusedPaneId = tree?.order?.length ? tree.order[tree.order.length - 1] : null;
@@ -6432,7 +6686,11 @@ function moveStashPane(paneId, dir) {
   if (!Array.isArray(arr)) return;
   const i = arr.indexOf(paneId);
   if (i < 0) return;
-  const j = dir === 'up' ? i - 1 : i + 1;
+  // 相談ルームで一覧から外している作業ペインは飛ばして入れ替える。
+  const hidden = id => typeof paneFocusMode !== 'undefined' && paneFocusMode?.room === true && roomThreadWorkKeys.has(terminals[id]?.workKey);
+  const step = dir === 'up' ? -1 : 1;
+  let j = i + step;
+  while (j >= 0 && j < arr.length && hidden(arr[j])) j += step;
   if (j < 0 || j >= arr.length) return;
   [arr[i], arr[j]] = [arr[j], arr[i]];
   const focusedBefore = captureRenderFocus();
@@ -6734,23 +6992,24 @@ function render() {
   // 描画途中のスタイル計算で閉状態が確定し、起動時にも開く遷移が走るのを防ぐ。
   root.classList.toggle('sidebar-open', sidebarOpen);
   const sidebar = ensureSidebar(root);
-  const newContent = paneFocusMode?.room ? residentRoomView.element : renderGrid(tree);
+  const roomOpen = paneFocusMode?.room === true;
+  // 会話だけの間は、場所を取らない空の枠を置く（空グリッドの案内は出さない）。
+  const newContent = roomOpen && !tree.order.length ? Object.assign(document.createElement('div'), { className: 'grid', hidden: true }) : renderGrid(tree);
   // セットアップ状況のパネルがあるときだけ、グリッドの右（または上端の帯の下）に並べる。
-  const mainNodes = setupPanel ? setupPanel.layout(newContent, { preserveContent: !!paneFocusMode?.room }) : [newContent];
-  // サイドバーがすでに先頭の子なら付けたままにし、後ろの子（グリッド・セットアップのパネル・アプリ内ブラウザ）だけを差し替える。
-  // 付け直すと、フォーカス中のボタンが外れて同じボタンへ入り直し、読み上げが重なる（常駐の停止の完了など）。まだ付いていないとき（初回など）は丸ごと組む。
-  if (paneFocusMode?.room && root.firstChild === sidebar) {
-    // 相談ルームを外すと入力の変換とスクロールが失われるため、必要な兄弟だけ動かす。
-    const nodes = [sidebar, ...mainNodes, internalBrowserSidebar];
-    for (const child of Array.from(root.children)) if (!nodes.includes(child)) child.remove();
-    nodes.forEach((node, index) => { if (root.children[index] !== node) root.insertBefore(node, root.children[index] || null); });
+  const mainNodes = setupPanel && !roomOpen ? setupPanel.layout(newContent) : [newContent];
+  const roomColumn = ensureRoomColumn()?.element;
+  const tail = roomColumn ? [roomColumn, internalBrowserSidebar] : [internalBrowserSidebar];
+  // サイドバーと後ろの列は付けたままにし、間の子（グリッド・セットアップのパネル）だけを差し替える。
+  // 付け直すと、フォーカス中のボタンが外れて読み上げが重なり、相談ルームは入力の変換とスクロールも失う。
+  if (root.firstChild === sidebar && tail.every(node => node.parentNode === root)) {
+    while (sidebar.nextSibling !== tail[0]) sidebar.nextSibling.remove();
+    sidebar.after(...mainNodes);
   } else if (root.firstChild === sidebar) {
     while (sidebar.nextSibling) sidebar.nextSibling.remove();
-    sidebar.after(...mainNodes, internalBrowserSidebar);
+    sidebar.after(...mainNodes, ...tail);
   } else {
-    root.replaceChildren(sidebar, ...mainNodes, internalBrowserSidebar);
+    root.replaceChildren(sidebar, ...mainNodes, ...tail);
   }
-  if (paneFocusMode?.room) residentRoomView.restorePosition();
   ensureAddonWidgetView();
   syncInternalBrowserLayout();
 
@@ -7064,7 +7323,9 @@ function renderLeaf(node) {
     <span class="pane-cwd" title="${escAttr(cwd)}">${escText(cwd)}</span>
     <div class="pane-actions">
       <span class="pane-badge auto-input-badge" hidden></span>
-      ${isResident ? `<button class="btn btn-resident-room">相談ルームで話す</button><button class="btn btn-resident-hide" title="${escAttr(residentHideLabel)}" aria-label="${escAttr(residentHideLabel)}">${paneIconSvg('minimize')}<span class="btn-resident-hide-label">しまう</span></button>` : `
+      ${isResident ? `<button class="btn btn-resident-room">相談ルームで話す</button><button class="btn btn-resident-hide" title="${escAttr(residentHideLabel)}" aria-label="${escAttr(residentHideLabel)}">${paneIconSvg('minimize')}<span class="btn-resident-hide-label">しまう</span></button>` : paneFocusMode?.room ? `
+      <button class="btn btn-resident-hide" title="作業ペインをしまって会話だけに戻る" aria-label="作業ペインをしまって会話だけに戻る">${paneIconSvg('minimize')}<span class="btn-resident-hide-label">しまう</span></button>
+      <button class="btn btn-close${closeLocked ? ' is-locked' : ''}" title="${escAttr(closeLabel)}" aria-label="${escAttr(closeLabel)}"${closeLocked ? ' aria-disabled="true"' : ''}>${paneIconSvg('x')}</button>` : `
       <button class="btn btn-focus-mode" title="${focusModeLabel}" aria-label="${focusModeLabel}" aria-pressed="${paneFocusMode ? 'true' : 'false'}">${paneIconSvg(paneFocusMode ? 'minimize' : 'maximize')}</button>
       <button class="btn btn-stash" title="サイドバーに格納" aria-label="サイドバーに格納">${paneIconSvg('panel-left-close')}</button>
       <span class="pane-actions-sep" aria-hidden="true"></span>
@@ -10936,6 +11197,10 @@ VKIpc.on('terminal:show-resident-response', ({ termId }) => {
 VKIpc.on('terminal:show-work-pane', ({ termId, key }) => {
   const id = Object.keys(terminals).find(id => String(terminals[id].termId) === termId && terminals[id].workKey === key);
   if (!id) return;
+  if (paneFocusMode?.room) {
+    showRoomPane(id);
+    return;
+  }
   if (paneFocusMode?.resident) hideResidentPane({ focus: 'none' });
   if ((tree.stashOrder || []).includes(id)) unstashPane(id);
   if (paneFocusMode && !paneFocusMode.resident) releaseNormalPaneFocusMode();

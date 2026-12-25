@@ -2301,7 +2301,8 @@ button.sidebar-section-header:hover {
   color: #c9d1d9;
   text-overflow: ellipsis;
 }
-.btn.btn-resident-hide {
+.btn.btn-resident-hide,
+.btn.btn-resident-room {
   width: auto;
   gap: 4px;
   padding: 0 8px;

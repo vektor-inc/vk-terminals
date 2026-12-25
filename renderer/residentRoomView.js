@@ -93,7 +93,7 @@
     const cardStatus = el('div', 'resident-room-card-status'); cardStatus.hidden = true; cardStatus.setAttribute('role', 'status');
     const addRecipient = button('', () => {
       if (composing || selected !== null || !cardAgent) return;
-      if (M.cardDraft(input.value, cardAgent.name, automaticDraft).add) {
+      if (M.cardDraft(input.value, cardAgent.name, automaticDraft, agents).add) {
         input.value = `@${cardAgent.name} ` + input.value; drafts.set(null, input.value);
       }
       renderCardContext(); updateHint(); input.focus();
@@ -352,7 +352,7 @@
         const controls = el('div', 'resident-room-actions');
         const reply = button(`${replyName}に返事を書く`, () => {
           const mention = '@' + replyName;
-          if (!M.splitMentions(input.value, agents).some(p => p.mention && p.text.toLowerCase() === mention.toLowerCase())) input.value = `${mention} ${input.value}`;
+          if (!M.hasRecipient(input.value, replyName, agents)) input.value = `${mention} ${input.value}`;
           drafts.set(selected, input.value); updateHint(); input.focus({ preventScroll: true });
         });
         const toggle = button(state === 'waiting' ? '返事をしない' : '要返事に戻す', async () => {
@@ -714,7 +714,7 @@
       const key = JSON.stringify([selected, agent?.id, agent?.name, state?.status, state?.error]);
       setHidden(cardStatus, !problem);
       updateContent(cardStatus, key, () => problem ? [el('p', '', `${agent.name}は${state.status === 'stopped' ? '停止中です。再開してから送ってください。' : `異常で止まっています。${state.error || ''}`}`), button(`${agent.name}を再開`, () => onResume(agent.id))] : []);
-      const add = selected === null && agent && M.cardDraft(drafts.get(null) || '', agent.name, automaticDraft).add;
+      const add = selected === null && agent && M.cardDraft(drafts.get(null) || '', agent.name, automaticDraft, agents).add;
       setHidden(addRecipient, !add);
       if (agent) setText(addRecipient, `@${agent.name} を宛先に加える`);
     }
@@ -723,7 +723,7 @@
       if (composing) { pendingCard = agent; return; }
       cardAgent = agent;
       const before = drafts.get(null) || '';
-      const next = M.cardDraft(before, agent.name, automaticDraft);
+      const next = M.cardDraft(before, agent.name, automaticDraft, agents);
       if (next.text !== before) automaticDraft = next.text;
       drafts.set(null, next.text);
       select(null);
@@ -806,7 +806,9 @@
       const value = '@' + options[index].name + ' ';
       input.value = input.value.slice(0, query.start) + value + input.value.slice(query.end);
       input.setSelectionRange(query.start + value.length, query.start + value.length);
-      drafts.set(selected, input.value); closeOptions(); updateHint(); input.focus({ preventScroll: true });
+      drafts.set(selected, input.value);
+      if (selected === null) automaticDraft = '';
+      renderCardContext(); closeOptions(); updateHint(); input.focus({ preventScroll: true });
     }
     function updateOptions() {
       if (composing || escaped || input.readOnly) return;

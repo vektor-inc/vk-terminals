@@ -69,3 +69,16 @@ test('#787 続きは参加者で絞り要返事優先・新しい順で最大3�
   assert.deepEqual(recentThreads(threads, 'a').map(t => t.id), [1, 4, 3]);
   assert.deepEqual(recentThreads(threads, 'none'), []);
 });
+
+// 短い名前を長い名前の一部として扱わない。
+test('#787 宛先は全定義で最長一致した名前を比較する', () => {
+  const agents = [{ name: 'ハル' }, { name: 'ハルカ' }, { name: 'アキ' }, { name: 'アキラ' }];
+  for (const [text, name, expected] of [
+    ['@ハルカ 相談', 'ハル', false], ['@ハル 相談', 'ハル', true],
+    ['@アキラ', 'アキ', false], ['@アキ', 'アキ', true],
+    ['本文\n@ハル', 'ハル', true], ['', 'ハル', false],
+  ]) {
+    assert.equal(M.hasRecipient(text, name, agents), expected, text);
+    assert.equal(M.cardDraft(text, name, '', agents).add, !!text && !expected, text);
+  }
+});

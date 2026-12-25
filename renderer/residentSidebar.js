@@ -311,7 +311,7 @@
       if (sub.text) setAttr(entry.main, 'aria-describedby', entry.sub.id);
       else entry.main.removeAttribute('aria-describedby');
       const openable = !!pane;
-      setAttr(entry.main, 'aria-disabled', 'false');
+      setAttr(entry.main, 'aria-disabled', key === 'inactive' ? 'true' : 'false');
       const paneLabel = key === 'waiting' ? 'ペインを表示して答える' : key === 'error' && openable ? 'ペインを表示して確認' : '';
       setText(entry.paneLabel, paneLabel);
       entry.paneButton.classList.toggle('has-label', !!paneLabel);
@@ -320,7 +320,7 @@
       setAttr(entry.paneButton, 'title', entry.paneButton.getAttribute('aria-label'));
       setFlag(entry.main, 'aria-current', shown);
       setFlag(entry.paneButton, 'aria-current', shown);
-      setAttr(entry.main, 'title', `${agent.name}に相談ルームで話す`);
+      setAttr(entry.main, 'title', key === 'inactive' ? '' : `${agent.name}に相談ルームで話す`);
       setHidden(entry.toggle, key === 'inactive');
       if (key !== 'inactive') {
         const action = toggleAction(key);
@@ -423,7 +423,7 @@
       const active = document.activeElement;
       if (!active || !section.contains(active)) return null;
       const card = active.closest?.('.resident-card');
-      if (card) return { id: card.dataset.id, part: ['main', 'toggle'].find(part => active.classList.contains(`resident-card-${part}`)) };
+      if (card) return { id: card.dataset.id, part: ['main', 'toggle', 'pane'].find(part => active.classList.contains(`resident-card-${part}`)) };
       return { part: ['add', 'reload', 'settings'].find(part => active.classList.contains(`resident-agents-${part}`)) };
     }
 
@@ -446,7 +446,7 @@
     // focusTarget の戻し先の要素（無ければ null）。
     function targetElement(target) {
       if (target.part === 'settings') return settings;
-      return target.id ? view.cards.get(target.id)?.[target.part] : body.querySelector(`.resident-agents-${target.part}`);
+      return target.id ? view.cards.get(target.id)?.[target.part === 'pane' ? 'paneButton' : target.part] : body.querySelector(`.resident-agents-${target.part}`);
     }
 
     function focusTarget(target) {

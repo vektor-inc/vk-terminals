@@ -38,9 +38,15 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
   async function json(name) { return JSON.parse((await read(name, 65536)).toString()); }
   async function write(name, bytes) {
     const temporary = path.join(directory, randomUUID() + '.tmp');
-    const fd = await fs.open(temporary, 'wx', 0o600);
-    try { await fd.writeFile(bytes); } finally { await fd.close(); }
-    try { await fs.rename(temporary, path.join(directory, name)); } finally { await fs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
+    let created = false;
+    try {
+      const fd = await fs.open(temporary, 'wx', 0o600);
+      created = true;
+      try { await fd.writeFile(bytes); } finally { await fd.close(); }
+      await fs.rename(temporary, path.join(directory, name));
+    } finally {
+      if (created) await fs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    }
   }
   const bindingName = (thread, seq) => {
     if (!UUID.test(thread) || !Number.isSafeInteger(seq) || seq < 1) throw new Error('invalid attachment message');

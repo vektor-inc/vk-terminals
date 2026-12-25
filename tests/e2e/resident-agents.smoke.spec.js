@@ -215,6 +215,8 @@ test('長い名前とモデル名を持つ複製を一覧の列内で折り返�
     const otherLeft = await unselected.evaluate(el => { const range = document.createRange(); range.selectNodeContents(el.firstChild); return range.getBoundingClientRect().left; });
     expect(otherLeft).toBe(left);
     await unselected.click();
+    // マウスが行の上に残るとホバー色になるため、選択中の色を見る前に外す。
+    await win.mouse.move(0, 0);
     await expect(selected).toHaveCSS('background-color', 'rgb(33, 38, 45)');
   } finally { if (running) await closeApp(running); }
 });

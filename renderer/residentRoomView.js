@@ -49,7 +49,7 @@
     let loadFailed = false, targetSeq = null, hintRevision = 0;
     let hintTimer = null, lastHintAnnouncement = '';
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
-    let cardAgent = null, automaticDraft = '', pendingCard = null, guideSeen = false, offerRecipient = false;
+    let cardAgent = null, automaticDraft = '', pendingCard = null, guideSeen = false;
     const GUIDE_KEY = 'resident-card-room-guide-v1';
     try { guideSeen = !!storage?.getItem(GUIDE_KEY); } catch (_) { /* 保存を読めない環境ではこの起動の間だけ覚える。 */ }
     let agentStates = new Map();
@@ -93,10 +93,12 @@
     const cardStatus = el('div', 'resident-room-card-status'); cardStatus.hidden = true; cardStatus.setAttribute('role', 'status');
     const addRecipient = button('', () => {
       if (composing || selected !== null || !cardAgent) return;
-      if (M.cardDraft(input.value, cardAgent.name, automaticDraft, agents).add) {
+      if (!input.value || M.cardDraft(input.value, cardAgent.name, automaticDraft, agents).add) {
+        const wasEmpty = !input.value;
         input.value = `@${cardAgent.name} ` + input.value; drafts.set(null, input.value);
+        automaticDraft = wasEmpty ? input.value : '';
       }
-      offerRecipient = false; renderCardContext(); updateHint(); input.focus();
+      renderCardContext(); updateHint(); input.focus();
     }); addRecipient.hidden = true;
     const notice = el('div', 'resident-room-guide'); notice.hidden = true;
     notice.append(el('p', '', 'カードから相談ルームで話しかけられます。常駐ペインはカードの「ペインを表示」から開けます。'), button('閉じる', () => { notice.hidden = true; focusVisible(); }));
@@ -715,7 +717,8 @@
         else (compose.hidden ? heading : input).focus({ preventScroll: true });
       }
     }
-    function clearCard() { cardAgent = null; automaticDraft = ''; offerRecipient = false; }
+    // 自動宛先の寿命は新規下書きに合わせ、カード情報の解除では消さない。
+    function clearCard() { cardAgent = null; }
     function focusVisible() {
       if (section.clientWidth && section.clientWidth < 640 && !section.classList.contains('show-detail')) (list.querySelector('[aria-current="true"]') || newButton).focus();
       else (compose.hidden ? heading : input).focus();
@@ -725,21 +728,26 @@
       const state = agentStates.get(agent?.id);
       const problem = selected === null && agent && ['stopped', 'error'].includes(state?.status);
       const operation = state?.roomOperation;
-      const focused = cardStatus.contains(document.activeElement);
+      const focusedAction = cardStatus.contains(document.activeElement) ? document.activeElement.dataset.roomAction : null;
       const key = JSON.stringify([selected, agent?.id, agent?.name, state?.status, state?.error, state?.roomBlocked, operation, state?.roomFailure, state?.roomPane]);
       setHidden(cardStatus, !problem);
       updateContent(cardStatus, key, () => {
         if (!problem) return [];
         const nodes = [el('p', '', `${agent.name}は${state.status === 'stopped' ? '停止中です。再開してから送ってください。' : `異常で止まっています。${state.error || ''}${state.roomPane ? 'ペインで原因を確かめてください。' : ''}`}`)];
         const resume = button(operation ? '再開しています…' : `${agent.name}を再開`, () => { if (!state.roomBlocked && !operation) onResume(agent.id); });
-        resume.setAttribute('aria-disabled', state.roomBlocked || operation ? 'true' : 'false'); nodes.push(resume);
+        resume.dataset.roomAction = 'resume';
+        resume.setAttribute('aria-disabled', state.roomBlocked || operation ? 'true' : 'false');
+        const controls = el('div', 'resident-room-actions');
+        if (state.status === 'error' && state.roomPane) {
+          const pane = button('ペインを表示して確認', () => onShowPane(agent.id));
+          pane.dataset.roomAction = 'pane'; controls.append(pane);
+        }
+        controls.append(resume); nodes.push(controls);
         if (state.roomFailure) nodes.push(el('p', 'resident-room-error', state.roomFailure));
-        if (state.status === 'error' && state.roomPane) nodes.push(button('ペインを表示して確認', () => onShowPane(agent.id)));
         return nodes;
       });
-      if (focused && !cardStatus.contains(document.activeElement)) (cardStatus.querySelector('button') || input).focus();
-      if (agent && M.hasRecipient(drafts.get(null) || '', agent.name, agents)) offerRecipient = false;
-      const add = selected === null && agent && offerRecipient;
+      if (focusedAction && !cardStatus.contains(document.activeElement)) (cardStatus.querySelector(`[data-room-action="${focusedAction}"]`) || input).focus();
+      const add = selected === null && agent && M.cardDraft(drafts.get(null) || '', agent.name, automaticDraft, agents).add;
       setHidden(addRecipient, !add); setHidden(recipientGroup, !add);
       setText(recipientNote, add ? `書きかけの文を残しています。宛先に ${agent.name} は入っていません。` : '');
       if (agent) setText(addRecipient, `@${agent.name} を宛先に加える`);
@@ -750,7 +758,6 @@
       cardAgent = agent;
       const before = drafts.get(null) || '';
       const next = M.cardDraft(before, agent.name, automaticDraft, agents);
-      offerRecipient = next.add;
       if (next.text !== before) automaticDraft = next.text;
       drafts.set(null, next.text);
       select(null);
@@ -797,7 +804,7 @@
       const response = await invoke('resident-room:post', { ...(id ? { threadId: id } : {}), text });
       sending.delete(id);
       if (response.ok) {
-        if (id === null) clearCard();
+        if (id === null) { clearCard(); automaticDraft = ''; }
         if (drafts.get(id) === text) drafts.delete(id);
         // 自分の発言だけ既読に足す。先行する他者の新着は残す。
         if (!read) read = {};

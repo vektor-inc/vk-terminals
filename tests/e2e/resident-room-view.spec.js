@@ -902,5 +902,6 @@ test('#796 配達待ちの件数と宛先のまとまりを実寸で確認する
   }
   // 全ての件数表示で、0件の非表示も維持する。
   await page.evaluate(async () => { layoutListing.deliveryWaitCount = 0; await layoutView.refresh(); });
+  await expect(page.locator('.resident-room-delivery-count')).toHaveCount(3);
   for (const count of await page.locator('.resident-room-delivery-count').all()) await expect(count).toBeHidden();
 });

@@ -58,7 +58,8 @@ test('#787 新規下書き・停止表示・IME保留・案内の保存を確認
   assert.equal(saved.get('resident-card-room-guide-v1'), 'seen');
   view.setVisible(false);
   const reopened = make(); reopened.element.getClientRects = () => [{}]; document.body.append(reopened.element); reopened.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states: new Map() }); reopened.setVisible(true); await pause();
-  assert.equal([...reopened.element.querySelectorAll('.resident-room-band')].every(n => n.hidden), true);
+  const guides = reopened.element.querySelectorAll('.resident-room-guide');
+  assert.equal(guides.length, 1); assert.equal(guides[0].hidden, true);
   reopened.setVisible(false);
 });
 
@@ -123,9 +124,9 @@ test('#787 再開の可否・実行中・失敗・ペイン操作と宛先追加
   const agents = [{ id: 'a', name: 'ハル' }, { id: 'b', name: 'ナツ' }];
   const sync = state => view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states: new Map([['a', state]]) });
   sync({ status: 'error', roomBlocked: true, roomPane: true, error: '破損' }); view.setVisible(true); await pause(); view.openAgent(agents[0]); await pause();
-  const status = view.element.querySelector('.resident-room-card-status'); const resume = () => status.querySelector('button');
+  const status = view.element.querySelector('.resident-room-card-status'); const resume = () => status.querySelector('[data-room-action=resume]');
   assert.equal(resume().getAttribute('aria-disabled'), 'true'); resume().click(); assert.deepEqual(calls, []);
-  status.querySelectorAll('button')[1].click(); assert.deepEqual(calls, ['pane:a']);
+  status.querySelector('[data-room-action=pane]').click(); assert.deepEqual(calls, ['pane:a']);
   sync({ status: 'stopped', roomOperation: 'resume' }); assert.equal(resume().textContent, '再開しています…');
   sync({ status: 'stopped', roomFailure: '再開失敗' }); assert.match(status.textContent, /再開失敗/); assert.equal(status.querySelectorAll('button').length, 1);
   resume().click(); assert.deepEqual(calls, ['pane:a', 'a']);
@@ -133,5 +134,119 @@ test('#787 再開の可否・実行中・失敗・ペイン操作と宛先追加
   view.openAgent(agents[1]); await pause(); const group = view.element.querySelector('.resident-room-recipient'); assert.equal(group.hidden, false);
   input.value += ' @ナ'; input.dispatchEvent(new window.Event('input')); input.setSelectionRange(input.value.length, input.value.length); input.dispatchEvent(new window.Event('click'));
   view.element.querySelector('[role=option]').click(); assert.equal(group.hidden, true); assert.match(input.value, /@ナツ /);
-  input.value = '@ナ'; input.dispatchEvent(new window.Event('input')); assert.equal(group.hidden, true);
+  input.value = '@ナ'; input.dispatchEvent(new window.Event('input')); assert.equal(group.hidden, false);
+});
+
+// 仕様書の状態表を、4種類の新規下書きと全イベントの積で確かめる。
+const draftKinds = ['empty', 'automatic', 'without', 'with'];
+const transitions = ['other', 'same', 'new-list', 'new-band', 'existing', 'input', 'erase', 'candidate', 'recipient', 'success', 'failure', 'ime', 'reopen'];
+for (const event of transitions) for (const kind of draftKinds) {
+  test(`#787 状態表 ${event}/${kind}`, async t => {
+    const { window } = new JSDOM(); const { document } = window;
+    const agents = [{ id: 'a', name: 'ハル' }, { id: 'b', name: 'ナツ' }];
+    const failPost = event === 'failure'; let posts = 0;
+    const thread = { id: 'old', title: '既存', stopped: true, updatedAt: 1, messageCount: 0, participants: [{ id: 'b' }], messages: [], deliveries: [] };
+    const view = create({ document, ipc: { on() {}, send() {}, async invoke(channel) {
+      if (channel === 'resident-room:list') return { ok: true, threads: [thread] };
+      if (channel === 'resident-room:read') return { ok: true, thread };
+      if (channel === 'resident-room:post') { posts++; return failPost ? { ok: false, message: '失敗' } : { ok: true, thread: 'old', seq: 1 }; }
+      return { ok: true, recipients: [] };
+    } }, onHide() {}, onOpen() {}, setInterval: () => 1, clearInterval() {} });
+    t.after(() => { view.setVisible(false); window.close(); });
+    document.body.append(view.element);
+    view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states: new Map(agents.map(a => [a.id, { status: 'error' }])) });
+    view.setVisible(true); await pause();
+    view.openAgent(agents[event === 'same' ? 1 : 0]);
+    const input = view.element.querySelector('textarea');
+    const edit = text => { input.value = text; input.dispatchEvent(new window.Event('input')); };
+    const initial = kind === 'empty' ? '' : kind === 'automatic' ? input.value : kind === 'without' ? '相談中' : '@ナツ 相談中';
+    if (kind !== 'automatic') edit(initial);
+    const group = view.element.querySelector('.resident-room-recipient');
+    const status = view.element.querySelector('.resident-room-card-status');
+    const newButton = () => view.element.querySelector('.resident-room-threads > button');
+    let expected = initial, offered = kind === 'without' || (kind === 'with' && event !== 'same'), context = true;
+    if (['other', 'same', 'existing', 'ime'].includes(event)) {
+      if (event === 'existing') {
+        view.openMessage({ threadId: 'old' }); await pause(); edit('既存の文');
+      }
+      if (event === 'ime') input.dispatchEvent(new window.Event('compositionstart'));
+      view.openAgent(agents[1]);
+      if (event === 'ime') {
+        assert.equal(input.value, initial);
+        input.dispatchEvent(new window.Event('compositionend')); await pause();
+      }
+      expected = ['empty', 'automatic'].includes(kind) ? '@ナツ ' : initial;
+      offered = kind === 'without';
+    } else if (event.startsWith('new-')) {
+      if (event === 'new-band') {
+        view.openMessage({ threadId: 'old' }); await pause();
+        view.element.querySelector('.resident-room-band button').click();
+      } else newButton().click();
+      assert.equal(input.value, initial); assert.equal(status.hidden, true);
+      view.openAgent(agents[1]);
+      expected = ['empty', 'automatic'].includes(kind) ? '@ナツ ' : initial;
+      offered = kind === 'without';
+    } else if (event === 'input' || event === 'erase' || event === 'candidate' || event === 'recipient') {
+      view.openAgent(agents[1]);
+      if (event === 'input') { edit('手で書いた文'); expected = input.value; offered = true; }
+      if (event === 'erase') { edit(''); expected = ''; offered = false; }
+      if (event === 'candidate') {
+        edit(initial + ' @ナ'); input.setSelectionRange(input.value.length, input.value.length); input.dispatchEvent(new window.Event('click'));
+        view.element.querySelector('[role=option]').click(); expected = initial + ' @ナツ '; offered = false;
+      }
+      if (event === 'recipient') {
+        offered = false;
+        if (kind === 'without') group.querySelector('button').click();
+        expected = kind === 'without' ? '@ナツ ' + initial : ['empty', 'automatic'].includes(kind) ? '@ナツ ' : initial;
+      }
+    } else if (event === 'success' || event === 'failure') {
+      view.element.querySelector('.resident-room-compose > .resident-room-actions button').click(); await pause();
+      assert.equal(posts, kind === 'empty' ? 0 : 1);
+      if (failPost && kind !== 'empty') assert.match(view.element.querySelector('.resident-room-error').textContent, /失敗/);
+      if (event === 'success' && kind !== 'empty') {
+        newButton().click(); expected = ''; context = false;
+        assert.equal(input.value, ''); assert.equal(status.hidden, true);
+        // 同じ文字列を手で書き直しても、自動宛先とは扱わない。
+        edit(initial); view.openAgent(agents[1]); expected = initial; context = true; offered = kind !== 'with';
+      }
+    } else {
+      view.setVisible(false); view.setVisible(true); await pause();
+    }
+    assert.equal(input.value, expected); assert.equal(group.hidden, !offered);
+    assert.equal(status.hidden, !context);
+    if (context) {
+      const targetNatsu = !['success', 'failure', 'reopen'].includes(event) || (event === 'success' && kind !== 'empty');
+      assert.match(status.textContent, targetNatsu ? /ナツ.*異常/ : /ハル.*異常/);
+    }
+    // 新規下書きの操作で、既存スレッドの下書きを変えていない。
+    if (event === 'existing') { view.openMessage({ threadId: 'old' }); await pause(); assert.equal(input.value, '既存の文'); }
+  });
+}
+
+test('#787 状態欄は確認を先に並べ、更新後も同じ操作にフォーカスを戻す', async t => {
+  const { window } = new JSDOM(); const { document } = window;
+  const calls = [], agent = { id: 'a', name: 'ハル' };
+  const view = create({ document, ipc: { on() {}, send() {}, async invoke() { return { ok: true, threads: [] }; } }, onHide() {}, onOpen() {}, onResume: id => calls.push(id), onShowPane: id => calls.push(`pane:${id}`), setInterval: () => 1, clearInterval() {} });
+  t.after(() => { view.setVisible(false); window.close(); }); document.body.append(view.element);
+  const sync = state => view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: [agent], availability: { supported: true }, states: new Map([['a', state]]) });
+  const state = { status: 'error', roomPane: true };
+  sync(state); view.setVisible(true); await pause(); view.openAgent(agent);
+  const status = view.element.querySelector('.resident-room-card-status');
+  const controls = status.querySelector('.resident-room-actions'); assert.ok(controls);
+  // レイアウト計算はE2Eに委ね、折り返した段の幅を揃える伸縮条件を確かめる。
+  const style = document.createElement('style'); style.textContent = require('node:fs').readFileSync(require.resolve('../renderer/residentRoom.css'), 'utf8'); document.head.append(style);
+  const groupStyle = window.getComputedStyle(controls);
+  assert.equal(groupStyle.display, 'flex'); assert.equal(groupStyle.flexWrap, 'wrap');
+  const buttonStyles = [...controls.children].map(n => window.getComputedStyle(n));
+  for (const computed of buttonStyles) { assert.ok(Number(computed.flexGrow) > 0); assert.equal(computed.flexBasis, buttonStyles[0].flexBasis); assert.equal(computed.maxWidth, '100%'); }
+
+  assert.deepEqual([...controls.children].map(n => n.dataset.roomAction), ['pane', 'resume']);
+  controls.children[0].click(); controls.children[1].click(); assert.deepEqual(calls, ['pane:a', 'a']);
+  for (const action of ['resume', 'pane']) {
+    status.querySelector(`[data-room-action=${action}]`).focus();
+    sync({ ...state, roomFailure: action });
+    assert.equal(document.activeElement.dataset.roomAction, action);
+    assert.equal(status.lastChild.textContent, action); assert.equal(status.lastChild.previousSibling.className, 'resident-room-actions');
+  }
+  sync({ status: 'stopped' }); assert.equal(document.activeElement, view.element.querySelector('textarea'));
 });

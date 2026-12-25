@@ -818,7 +818,7 @@
     return {
       section,
       showPaneFromRoom(id) { view.cards.get(id)?.paneButton.click(); },
-      focusCard(id) { const node = view.cards.get(id)?.main; if (!node) return false; node.focus(); return true; },
+      focusCard(id) { const node = view.cards.get(id)?.main; if (!node || node.closest('[hidden], [inert]')) return false; node.focus(); return document.activeElement === node; },
       resumeFromRoom(id) { const agent = latestAgent(id); if (agent && toggleAction(modelOf(agent).key) === 'resume') return onToggle(id); },
       load,
       render,

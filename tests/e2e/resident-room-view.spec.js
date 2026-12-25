@@ -58,9 +58,17 @@ for (const engine of ['claude', 'codex']) {
       await expect(room.locator('article')).toHaveCount(1);
       const postedImage = room.getByRole('button', { name: '画像1（screenshot.png）を拡大', exact: true });
       await expect(postedImage.locator('img')).toBeVisible();
-      await postedImage.click();
-      await expect(win.getByRole('dialog', { name: '添付画像の拡大' }).locator('img')).toBeVisible();
-      await win.keyboard.press('Escape'); await expect(postedImage).toBeFocused();
+      // #813 E1: Esc は背後のサイドバーへ渡さず、両方の閉じ方で元の画像へ戻す。
+      const imageDialog = win.getByRole('dialog', { name: '添付画像の拡大' });
+      for (const via of ['Escape', '閉じる']) {
+        await postedImage.click();
+        await expect(imageDialog.locator('img')).toBeVisible();
+        if (via === 'Escape') await win.keyboard.press('Escape');
+        else await imageDialog.getByRole('button', { name: '閉じる', exact: true }).click();
+        await expect(imageDialog).toHaveCount(0);
+        await expect(postedImage).toBeFocused();
+        expect(await win.evaluate(() => sidebarOpen)).toBe(true);
+      }
       // 常駐にも画像の場所が返ることを偽CLIの実際のMCP経由で確かめる。
       const imageResults = path.join(tmpHome, 'room-results.json'); fs.rmSync(imageResults, { force: true });
       const imageThread = await win.evaluate(async () => (await VKIpc.invoke('resident-room:list')).threads[0].id);

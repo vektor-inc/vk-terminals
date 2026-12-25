@@ -27,7 +27,7 @@
     }
     return request;
   }
-  function create({ document, ipc, storage, onOpen, onHide, confirmStop, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
+  function create({ document, ipc, storage, onOpen, onHide, confirmStop, escapeLayers, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
     const el = (tag, className = '', text = '') => {
       const node = document.createElement(tag);
       node.className = className;
@@ -263,7 +263,9 @@
       if (message.attachments.length === 1) { navigation.children[0].hidden = true; navigation.children[1].hidden = true; }
       dialog.setAttribute('aria-label', '添付画像の拡大');
       dialog.append(name, image, error, navigation); document.body.append(dialog);
-      dialog.addEventListener('close', () => { revision++; dialog.remove(); imageModalOpen = false; reportVisibility(); origin.focus(); });
+      // 背後のサイドバーが Esc の標準動作を止めないよう、共通の最前面レイヤーで受ける。
+      const unregisterEscape = escapeLayers.register(() => dialog.close());
+      dialog.addEventListener('close', () => { unregisterEscape(); revision++; dialog.remove(); imageModalOpen = false; reportVisibility(); origin.focus(); });
       dialog.showModal(); closeImage.focus(); show();
     }
     function syncSidebar() {

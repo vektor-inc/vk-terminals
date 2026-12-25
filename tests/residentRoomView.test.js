@@ -52,6 +52,7 @@ function fixture(saved = null, overrides = {}) {
   doc.body = doc.createElement('body');
   const pending = [], handlers = {}, sent = []; let ticks = 0, cleared = 0, intervalCallback;
   const view = create({ document: doc, ipc: { send: (name, value) => sent.push({ name, value }), on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => name === 'resident-room:preview' ? Promise.resolve(overrides.preview ? overrides.preview(value) : { ok: true, recipients: [], count: 0 }) : new Promise(resolve => pending.push({ name, value, resolve })) },
+    escapeLayers: { register: () => () => {} },
     storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
     setInterval(fn) { intervalCallback = fn; ticks++; return ticks; }, clearInterval() { cleared++; }, ...overrides,
   });
@@ -1570,4 +1571,32 @@ for (const check of ['U9', 'U10']) test(`#813 ${check}: 画像の表示順と拡
     assert.equal(f.nodes.find(n => n.textContent === '次の画像').hidden, true);
     assert.equal(f.doc.activeElement.textContent, '閉じる');
   }
+});
+
+for (const via of ['Escape', '閉じる']) test(`#813 E1: ${via} で画像を閉じ、Escape レイヤーを解除して元の画像へ戻る`, async () => {
+  let onEscape = null;
+  const f = fixture(null, { escapeLayers: { register(handler) { onEscape = handler; return () => { onEscape = null; }; } } });
+  f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  const body = thread('a'); body.messages[0].attachments = [{ id: 'one', name: 'screen.png' }];
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+  await answer(f, 'resident-room:attachment-image', { ok: true, data: 'data:image/png;base64,AA==' });
+  // ブラウザの close イベントを模して、両方の終了操作が同じ後片付けを通ることを確かめる。
+  const createElement = f.doc.createElement;
+  let dialog;
+  f.doc.createElement = tag => {
+    const node = createElement(tag);
+    if (tag === 'dialog') { dialog = node; node.showModal = () => {}; node.close = () => node.fire('close'); }
+    return node;
+  };
+  const tile = f.nodes.find(n => n.tag === 'button' && n.className.includes('resident-room-sent-image'));
+  await tile.fire('click');
+  assert.equal(typeof onEscape, 'function');
+  assert.equal(f.doc.activeElement.textContent, '閉じる');
+  if (via === 'Escape') await onEscape();
+  else await f.doc.activeElement.fire('click');
+  assert.equal(onEscape, null);
+  assert.equal(dialog.parentNode, null);
+  assert.equal(f.doc.activeElement, tile);
+  f.view.setVisible(false);
 });

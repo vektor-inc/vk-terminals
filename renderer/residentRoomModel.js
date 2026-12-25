@@ -92,11 +92,22 @@
     if (find(text)) {
       for (let found = find(text); found; found = find(text)) {
         let { start, end } = found;
-        if (SPACE.test(text[end] || '')) end++;
+        const before = ranges(text).filter(part => part.mention && part.end <= start).pop();
+        // 別の名前につながらないよう足した改行は、宛先と一緒に外す。
+        if (text[end] === '\n' && SPACE.test(text[start - 1] || '') && SPACE.test(text[end + 1] || '')
+          && splitMentions(text.slice(start, end) + text.slice(end + 1), agents)[0].text.toLowerCase() !== target) { start--; end++; }
+        // 足した半角空白の側を外し、本文にある全角空白やタブを残す。
+        else if (text[start - 1] === ' ' && SPACE.test(text[end] || '')) start--;
+        else if (SPACE.test(text[end] || '')) end++;
         else if (text[end] === '\n' && (!start || text[start - 1] === '\n')) end++;
         else if (SPACE.test(text[start - 1] || '')) start--;
         text = text.slice(0, start) + text.slice(end);
         if (caret > start) caret = Math.max(start, caret - (end - start));
+        // 外した結果、直前の宛先が空白を含む別の名前につながる場合は改行で区切る。
+        if (before && ranges(text).find(part => part.start === before.start)?.text !== before.text) {
+          text = text.slice(0, before.end) + '\n' + text.slice(before.end);
+          if (caret > before.end) caret++;
+        }
       }
       if (!text.trim()) text = '';
       return { text, caret: Math.min(caret, text.length) };
@@ -109,7 +120,9 @@
     }
     const head = text.slice(0, insertAt), tail = text.slice(insertAt);
     const build = separator => {
-      const added = insertAt ? ` @${name}${!tail || (!SPACE.test(tail[0]) && tail[0] !== '\n') ? separator : ''}` : `@${name}${separator}`;
+      // 改行は、続く文が空白で始まっていても必ず入れる。
+      const needed = separator === '\n' || !tail || (!SPACE.test(tail[0]) && tail[0] !== '\n');
+      const added = insertAt ? ` @${name}${needed ? separator : ''}` : `@${name}${separator}`;
       return { text: head + added + tail, caret: caret >= insertAt ? caret + added.length : caret };
     };
     const next = build(' ');

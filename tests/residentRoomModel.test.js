@@ -117,6 +117,40 @@ test('#814 宛先の付け外しは入力位置を保ち、空白を含む別の
   assert.equal(M.hasRecipient(result.text, '和田 花子', agents), false);
 });
 
+test('#814 改行で区切る場合も別の名前につなげず、押し直すと元の本文に戻る', () => {
+  // 続く文の先頭の区切りと、その区切りを含む長い名前の組を掛け合わせる。
+  for (const gap of [' ', '  ', '\u3000', '\t', '\n', ' \n']) {
+    // 名前は改行を含まないため、改行の場合は半角空白の名前で確かめる。
+    const agents = [{ name: '植草' }, { name: '和田' }, { name: `和田${gap[0] === '\n' ? ' ' : gap[0]}花子` }, { name: '和田 花子' }];
+    for (const [head, separator] of [['', ''], ['', gap], ['@植草', gap]]) {
+      const text = `${head}${separator}花子の件`;
+      const added = M.toggleMention(text, '和田', agents);
+      const label = JSON.stringify([text, added.text]);
+      assert.equal(M.hasRecipient(added.text, '和田', agents), true, label);
+      for (const { name } of agents.slice(2)) assert.equal(M.hasRecipient(added.text, name, agents), false, label);
+      assert.equal(M.toggleMention(added.text, '和田', agents).text, text, label);
+    }
+  }
+  const agents = [{ name: '植草' }, { name: '和田' }, { name: '和田 花子' }];
+  assert.deepEqual(M.toggleMention('@植草 花子の件', '和田', agents, 8), { text: '@植草 @和田\n 花子の件', caret: 13 });
+  assert.deepEqual(M.toggleMention('@植草 @和田\n 花子の件', '和田', agents, 13), { text: '@植草 花子の件', caret: 8 });
+  // 続く文が無い場合は改行を足さない。
+  for (const [text, expected] of [['', '@和田 '], ['@植草', '@植草 @和田 '], ['@植草 ', '@植草 @和田 ']]) {
+    assert.equal(M.toggleMention(text, '和田', agents).text, expected, JSON.stringify(text));
+  }
+  // 手入力の字下げは、区切り用の改行とみなさない。
+  assert.equal(M.toggleMention('@植草 @和田\n\u3000本文', '和田', agents).text, '@植草\n\u3000本文');
+  assert.equal(M.toggleMention('@植草 @和田\n花子', '和田', [...agents, { name: '和田花子' }]).text, '@植草\n花子');
+});
+
+test('#814 間の宛先を外しても、直前の宛先を別の名前につなげない', () => {
+  const agents = [{ name: '植草' }, { name: '和田' }, { name: '和田 花子' }];
+  const result = M.toggleMention('@和田 @植草 花子の件', '植草', agents);
+  assert.equal(result.text, '@和田\n 花子の件');
+  assert.equal(M.hasRecipient(result.text, '和田', agents), true);
+  assert.equal(M.hasRecipient(result.text, '和田 花子', agents), false);
+});
+
 test('#814 空行を段落の境目にし、段落内の改行は残す', () => {
   assert.deepEqual(M.paragraphs('a\nb\n\nc\r\n \u3000\r\n\nd\n'), ['a\nb', 'c', 'd']);
   assert.deepEqual(M.paragraphs('  字下げ'), ['  字下げ']);

@@ -665,7 +665,7 @@
             : delivery?.state === 'unconfirmed' ? 'に届いたか確認できません。' : null;
         if (!initial && notice) announce(`@${delivery.residentName || node.waitName} ${notice}`);
       }
-      if (entry.waitMark) { setText(entry.waitMark, waits.length ? '配達待ち' : ''); setHidden(entry.waitMark, !waits.length); }
+      if (entry.waitMark) { setText(entry.waitMark, waits.length ? '配達待ち' : ''); setHidden(entry.waitMark, !waits.length); entry.waitMark.classList.toggle('resident-room-warning', waits.some(d => d.highlight)); }
       for (const d of waits) {
         let node = entry.waits.get(d.to);
         if (!node) {

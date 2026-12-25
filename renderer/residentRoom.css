@@ -54,6 +54,9 @@
   .resident-room-draft-image img { max-width: 100%; }
   .resident-room-image-name { display: none; }
   .resident-room-message > .resident-room-sent-images > div { width: calc(50% - 6px); max-width: 200px; }
+  /* 画像だけの発言の2列。1枚にも当てると、時刻との間が空いて画像が縮む。 */
+  .resident-room-line > .resident-room-sent-images:has(> div + div) { flex: 1 1 0; max-width: 412px; }
+  .resident-room-line > .resident-room-sent-images:has(> div + div) > div { width: calc(50% - 6px); max-width: 200px; }
 }
 @media (max-height: 500px) { .resident-room-draft-image img { height: 48px; } }
 .resident-room-messages { flex: 1; min-height: 0; overflow: auto; padding: 24px; }

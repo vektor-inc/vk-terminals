@@ -1206,7 +1206,7 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
 
 // @title #814 チャット風の吹き出しと宛先ボタンで相談する
 // @step 利用者と常駐の発言が並ぶスレッドを開き、宛先ボタンを押して入力する。狭い幅にも切り替える。
-// @check 利用者は右の青い吹き出し、常駐は左にアイコンと名前が付き、連続した発言では省く。長いURLがはみ出さず、宛先は本文と同期する。
+// @check 利用者は右の青い吹き出し、常駐は左にアイコンと名前が付き、連続した発言では省く。長いURLがはみ出さず、宛先は本文と同期する。画像だけの発言は狭い幅で2列になる。
 test('#814: 吹き出しの左右・連続発言・長いURL・宛先ボタン', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 800 });
   await page.setContent('<main id="room-host" style="display:flex;height:760px"></main>');
@@ -1218,19 +1218,22 @@ test('#814: 吹き出しの左右・連続発言・長いURL・宛先ボタン',
       { seq: 1, at: 1, author: { kind: 'human' }, text: '@ハル 相談です\n\n二段落目', mentions: [{ id: 'haru', name: 'ハル', status: 'queued' }] },
       { seq: 2, at: 1, author: haru, text: `https://example.com/${'a'.repeat(300)}`, mentions: [] },
       { seq: 3, at: 1, author: haru, text: '続きです', mentions: [] },
+      { seq: 4, at: 1, author: { kind: 'human' }, text: '', mentions: [], attachments: [1, 2, 3].map(id => ({ id: `${id}`, name: `${id}.png` })) },
+      { seq: 5, at: 1, author: haru, text: '', mentions: [], attachments: [{ id: '4', name: '4.png' }] },
     ];
     const ipc = { on() {}, async invoke(name) {
-      if (name === 'resident-room:list') return { ok: true, threads: [{ id: 'chat', title: '相談', messageCount: 3, updatedAt: 1 }] };
+      if (name === 'resident-room:list') return { ok: true, threads: [{ id: 'chat', title: '相談', messageCount: 5, updatedAt: 1 }] };
+      if (name === 'resident-room:attachment-image') return { ok: false };
       if (name === 'resident-room:preview') return { ok: true, recipients: [{ id: 'haru', name: 'ハル' }], count: 0 };
       return { ok: true, thread: { id: 'chat', title: '相談', messages, deliveries: [] } };
     } };
-    window.chatView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{"chat":3}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    window.chatView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{"chat":5}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
     document.getElementById('room-host').append(chatView.element);
     chatView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [{ id: 'haru', name: 'ハル' }], availability: { supported: true }, states: new Map() });
     chatView.setVisible(true);
   });
   const room = page.locator('.resident-room'), articles = room.locator('article');
-  await expect(articles).toHaveCount(3);
+  await expect(articles).toHaveCount(5);
   await expect(articles.nth(1).locator('.resident-room-avatar')).toBeVisible();
   await expect(articles.nth(2)).toHaveAttribute('data-continued', 'true');
   for (const width of [1100, 600]) {
@@ -1246,6 +1249,16 @@ test('#814: 吹き出しの左右・連続発言・長いURL・宛先ボタン',
     expect(layout[1].left).toBeCloseTo(48, 0);
     expect(layout[1].timeRight).toBe(true);
     for (const item of layout) expect(item.overflow).toBeLessThanOrEqual(0);
+    // 画像だけの発言も狭い幅では2列にし、1枚でも時刻を画像の横に置く。
+    const images = await articles.evaluateAll(nodes => nodes.slice(3).map(node => {
+      const tiles = [...node.querySelectorAll('.resident-room-sent-images > div')].map(tile => tile.getBoundingClientRect());
+      const time = node.querySelector('time').getBoundingClientRect();
+      return { rows: new Set(tiles.map(tile => Math.round(tile.top))).size, width: tiles[0].width,
+        gap: node.classList.contains('is-human') ? Math.min(...tiles.map(tile => tile.left)) - time.right : time.left - tiles[0].right };
+    }));
+    if (width === 600) expect(images[0].rows).toBe(2);
+    expect(images[1].width).toBeCloseTo(200, 0);
+    for (const item of images) expect(item.gap).toBeCloseTo(8, 0);
   }
   const input = room.locator('textarea'), recipient = room.getByRole('button', { name: '@ハル', exact: true });
   await input.fill('お願いします');

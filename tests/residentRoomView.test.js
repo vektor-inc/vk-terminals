@@ -17,7 +17,7 @@ function fixture(saved = null, overrides = {}) {
   const nodes = [];
   const doc = { activeElement: null, createElement(tag) {
     const node = { tag, className: '', textContent: '', children: [], attrs: {}, dataset: {}, style: {}, listeners: {}, value: '', hidden: false,
-      classList: { add() {}, remove() {}, toggle() {} },
+      classList: { add() {}, remove() {}, toggle(name, force) { (node.toggled ||= {})[name] = force; } },
       contains(target) { return this === target || this.children.some(child => child.contains(target)); },
       append(...items) { for (const item of items) { if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item); item.parentNode = this; this.children.push(item); } },
       prepend(item) { item.parentNode = this; this.children.unshift(item); },
@@ -1535,6 +1535,27 @@ test('#813 U1/U2/U3/U4/U9/U10: 案内・送信操作・番号・配達注意の�
   assert.equal(f.nodes.find(n => n.textContent === '前の画像').hidden, true);
   assert.equal(f.nodes.find(n => n.textContent === '次の画像').hidden, true);
   assert.equal(f.doc.activeElement.textContent, '閉じる');
+});
+
+test('#814 利用者の操作が必要か5分超の配達待ちは時刻の上も黄色にし、外れたら戻す', async () => {
+  let time = 100000;
+  const f = fixture(null, { now: () => time }); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  const body = thread('a');
+  const wait = (to, waitReason) => ({ kind: 'message', seq: 1, to, residentName: to, state: 'unread', at: 90000, waitChecked: true, waitReason });
+  const read = async (...deliveries) => {
+    body.deliveries = deliveries;
+    await answer(f, 'resident-room:read', { ok: true, thread: structuredClone(body) });
+    const mark = f.nodes.find(n => n.attrs['aria-hidden'] === 'true' && n.textContent === '配達待ち');
+    return mark.toggled['resident-room-warning'];
+  };
+  const again = async (...deliveries) => { f.tick(); await pause(); await answer(f, 'resident-room:list', listing); return read(...deliveries); };
+  assert.equal(await read(wait('和田', 'waiting')), true);
+  assert.equal(await again(wait('和田', 'busy')), false);
+  assert.equal(await again(wait('和田', 'busy'), wait('植草', 'error')), true);
+  assert.equal(await again(wait('和田', 'busy')), false);
+  time += 600000;
+  assert.equal(await again(wait('和田', 'busy')), true);
 });
 
 test('#813 U8: 画像だけの拒否理由は入力欄付近の alert に一度だけ出す', async () => {

@@ -114,6 +114,9 @@
     return {
       element, resizer, apply, touch, append, forget,
       releaseSidebar() { holdsSidebar = false; },
+      // 自動でしまって出し直すときに、列の順番を控えて戻す。
+      snapshot() { return { recency: [...recency], holdsSidebar }; },
+      restore(saved) { recency = [...saved.recency]; holdsSidebar = saved.holdsSidebar; },
       get holdsSidebar() { return holdsSidebar; },
       toggleWide(name) { wide = wide === name ? null : name; },
       get wide() { return wide; },

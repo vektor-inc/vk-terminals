@@ -5540,7 +5540,8 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
   }
   // 残るペインがあるときの再描画で外れるフォーカスを戻すため、片付ける前に控える。
   // 閉じるペイン自身のターミナルで入力中だったときは控えず、動かさない（続けて打つ文字を別のペインへ届けない）。
-  const focusedBefore = terminalPaneIdOfFocus() === paneId ? null : captureRenderFocus();
+  const typingInClosing = terminalPaneIdOfFocus() === paneId;
+  const focusedBefore = typingInClosing ? null : captureRenderFocus();
   if (paneFocusMode?.room && paneFocusMode.selectedId === paneId) releaseRoomPane({ focus: 'none' });
   else if (paneFocusMode?.selectedId === paneId) togglePaneFocusMode(paneId);
   disposePaneTerminal(paneId);
@@ -5558,8 +5559,8 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
     resetGridSizing();
     render();
     document.querySelector('.grid-empty-btn')?.focus();
-    // 相談ルームの表示中は空画面を出さないため、会話へ戻す。
-    if (paneFocusMode?.room && isFocusLost()) residentRoomView.focus();
+    // 相談ルームの表示中は空画面を出さないため、会話へ戻す（閉じたペインで入力中だったときを除く）。
+    if (paneFocusMode?.room && !typingInClosing && isFocusLost()) residentRoomView.focus();
     return;
   }
   // ペイン数が変わりグリッド寸法が変化するため、手動リサイズ比率は均等にリセットする。
@@ -5578,7 +5579,7 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
   render();
   // force（HTTP API・PTY の終了などの自動系）は利用者の操作ではない。
   restoreFocusAfterRender(focusedBefore, { userInitiated: !force });
-  if (paneFocusMode?.room && isFocusLost()) residentRoomView.focus();
+  if (paneFocusMode?.room && !typingInClosing && isFocusLost()) residentRoomView.focus();
   requestAnimationFrame(fitAll);
 }
 
@@ -6411,13 +6412,15 @@ function releaseRoomPane({ focus = 'auto', userInitiated = false } = {}) {
   if (paneFocusMode?.room !== true || !paneFocusMode.selectedId) return;
   residentHandoff.noteDisplayChoice();
   const focusedBefore = userInitiated ? null : captureRenderFocus();
+  // 自動でしまうペインのターミナルで入力中だったときは、続けて打つ文字を相談ルームへ届けない。
+  const typing = focus === 'none' && !userInitiated && terminalPaneIdOfFocus() === paneFocusMode.selectedId;
   removeRoomPane();
   residentRoomColumn?.forget('pane');
   focusedPaneId = null;
   render();
   restoreRenderFocus(focusedBefore);
   // 'caller' は呼び出し元が行き先を決める。フォーカスを失ったときは、相談ルームへ戻す。
-  if (focus !== 'caller' && (userInitiated || focus === 'auto' || (focusedBefore && isFocusLost()))) residentRoomView.focus();
+  if (focus !== 'caller' && (userInitiated || focus === 'auto' || (!typing && focusedBefore && isFocusLost()))) residentRoomView.focus();
 }
 
 // 常駐の表示をしまい、開始時に格納した通常ペインを元の並び・列幅で戻す。
@@ -6560,11 +6563,12 @@ function handleResidentAgentState({ id, previous, next, name = id }) {
   }
   // 表示できるペインが実在してから待ちを消費する（古い termId の通知では消費しない）。
   const candidate = next?.termId != null ? findResidentPaneIdByTermId(next.termId) : null;
+  const columns = residentHandoff.carried(id);
   const termId = residentHandoff.take({ id, next, now: Date.now(), canShow: !!candidate && (!paneFocusMode || (paneFocusMode.room === true && !paneFocusMode.selectedId)) && !internalBrowserWide });
   if (termId != null && candidate) {
     const typing = residentRecoveryTyping.get(id) === true;
     residentRecoveryTyping.delete(id);
-    showRecoveredResidentPane(candidate, typing, id);
+    showRecoveredResidentPane(candidate, typing, id, columns);
   }
 }
 
@@ -6575,7 +6579,9 @@ const residentRecoveryTyping = new Map();
 // フォーカスの移動は描画のあと（requestAnimationFrame）に行うため、実行の直前に利用者の操作が無いことを確かめ直す。
 // 自動の復旧は利用者の操作ではないため、左右のサイドバーの開閉は変えず（ブラウザの入力欄・サイドバーのボタンを動かさない）、
 // 入力中だった格納ペインのターミナルは、再格納しても開いたままにする。
-function showRecoveredResidentPane(paneId, typingInTerminal, agentId = null) {
+// columns: 相談ルームで終了前にペインの列が見えていたときの列の順番。見えていなかったときは null で、隠したままにする。
+function showRecoveredResidentPane(paneId, typingInTerminal, agentId = null, columns = null) {
+  if (columns && paneFocusMode?.room) residentRoomColumn?.restore(columns);
   const before = typingInTerminal ? null : captureRenderFocus();
   const keepOpenFor = typingInTerminal ? null : terminalPaneIdOfFocus();
   showResidentPane(paneId, { focus: false, preserveSidebar: true, keepXtermOpenFor: keepOpenFor });
@@ -6593,7 +6599,10 @@ function showRecoveredResidentPane(paneId, typingInTerminal, agentId = null) {
   }
   const generation = residentHandoff.generation();
   requestAnimationFrame(() => {
-    if (generation === residentHandoff.generation() && isResidentShown(paneId)) focusPane(paneId);
+    if (generation !== residentHandoff.generation() || !isResidentShown(paneId)) return;
+    // 幅が変わるなどで列が隠れていれば、非表示のターミナルではなく、列を出すボタンへ移す。
+    if (paneFocusMode?.room && roomPaneHidden) document.querySelector('.room-layout-switch-button[data-column="pane"]')?.focus();
+    else focusPane(paneId);
   });
 }
 
@@ -6648,8 +6657,10 @@ function closeResidentPane(paneId) {
     // 入力していたときはフォーカスを動かさない（'caller'。続けて打つ文字を別のペインやカードへ届けない）。別の場所にいたときは、その場所に残す（'none'）。
     // 復旧で新しいペインになったときの入力の引き継ぎは、利用者の停止以外の終了だけ（residentRecoveryTyping）。
     const typing = terminalPaneIdOfFocus() === paneId;
+    // 会話の横でペインの列が見えていたときは、復旧で同じ見え方へ戻せるよう、しまう前の列の順番を預ける。
+    const columns = paneFocusMode?.room && !roomPaneHidden ? residentRoomColumn?.snapshot() : null;
     hideResidentPane({ focus: typing ? 'caller' : 'none' });
-    if (!stopping && agentId) { residentHandoff.arm(agentId, Date.now()); residentRecoveryTyping.set(agentId, typing); }
+    if (!stopping && agentId) { residentHandoff.arm(agentId, Date.now(), columns); residentRecoveryTyping.set(agentId, typing); }
   }
   disposePaneTerminal(paneId);
   if (focusedPaneId === paneId) focusedPaneId = tree?.order?.length ? tree.order[tree.order.length - 1] : null;

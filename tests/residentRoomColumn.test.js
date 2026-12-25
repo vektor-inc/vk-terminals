@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { JSDOM } = require('jsdom');
+const ResidentHandoff = require('../renderer/residentHandoff');
 const L = require('../utils/residentRoomLayout');
 const C = require('../renderer/residentRoomColumn');
 
@@ -145,12 +146,13 @@ const appFunction = name => {
 };
 
 // 相談ルームの列の表示を、app.js の関数と実際の列で動かす。
-function room(t, { rootWidth, sidebarWidth = 280, browserOpen = false }) {
+function room(t, options) {
+  const { sidebarWidth = 280, browserOpen = false } = options;
   const { window } = new JSDOM('<div id="root" class="sidebar-open"><nav id="sidebar"></nav></div><div id="switch" hidden></div>');
   t.after(() => window.close());
   const { document } = window;
   const root = document.getElementById('root');
-  Object.defineProperty(root, 'clientWidth', { get: () => rootWidth });
+  Object.defineProperty(root, 'clientWidth', { get: () => options.rootWidth });
   document.getElementById('sidebar').getBoundingClientRect = () => ({ width: sidebarWidth });
   const noop = () => {};
   const context = vm.createContext({
@@ -171,11 +173,34 @@ function room(t, { rootWidth, sidebarWidth = 280, browserOpen = false }) {
   const apply = column.apply;
   column.apply = layout => { shown = layout; return apply(layout); };
   context.render = () => { while (context.syncRoomColumns(root) === 'relayout'); };
-  vm.runInContext(['syncRoomColumns', 'removeRoomPane', 'showRoomPane', 'showResidentPane'].map(appFunction).join('\n'), context);
+  // フォーカスは端末の ID で表し、描画の後の処理は flush() でまとめて実行する。
+  const frames = [], focused = [], conversation = [];
+  let typingIn = null;
+  Object.assign(context, {
+    ResidentHandoff, residentHandoff: ResidentHandoff.create(), ResidentPaneView: require('../renderer/residentPaneView'),
+    residentRecoveryTyping: new Map(), paneWatchOwners: new Map(), internalBrowserWide: false,
+    refreshPaneWatchBadges: noop, refreshResidentHandoffView: noop, fitAll: noop, disposePaneTerminal: id => delete context.terminals[id],
+    ensureResidentDock: () => document.createElement('div'), terminalPaneIdOfFocus: () => typingIn,
+    isResidentShown: id => context.paneFocusMode.selectedId === id, isFocusLost: () => false, focusAfterResidentHidden: noop,
+    requestAnimationFrame: run => frames.push(run), focusPane: id => focused.push([id, context.roomPaneHidden]),
+  });
+  context.residentRoomView.focus = () => conversation.push('room');
+  context.terminals.p.termId = 1;
+  context.residentSidebar = { agentIdForTermId: () => 'a1', isStopping: () => false, sync: noop };
+  vm.runInContext(['syncRoomColumns', 'removeRoomPane', 'showRoomPane', 'releaseRoomPane', 'showResidentPane', 'hideResidentPane',
+    'closeResidentPane', 'findResidentPaneIdByTermId', 'handleResidentAgentState', 'showRecoveredResidentPane'].map(appFunction).join('\n'), context);
   column.touch('room');
   context.render();
+  const flush = () => { while (frames.length) frames.shift()(); };
   return {
-    context, column,
+    context, column, focused, flush,
+    type: id => { typingIn = id; },
+    exit: () => { context.closeResidentPane('p'); typingIn = null; flush(); },
+    restart() {
+      context.terminals.q = { resident: true, termId: 2 };
+      context.handleResidentAgentState({ id: 'a1', previous: { status: 'starting' }, next: { status: 'running', termId: 2 } });
+      flush();
+    },
     recover: () => context.showResidentPane('p', { focus: false, preserveSidebar: true }),
     choose: () => context.showResidentPane('p'),
     state: () => ({ sidebar: context.sidebarOpen, ...shown.visible }),
@@ -267,4 +292,112 @@ test('816: 左サイドバーを閉じるときのフォーカスは、隠れて
   context.syncSidebarInert(aside, false);
   assert.deepEqual(focused, []);
   assert.equal(document.activeElement.id, 'menu-btn');
+});
+
+for (const rootWidth of [600, 850, 900, 1600]) for (const typing of [false, true]) {
+  test(`816: 幅${rootWidth}pxで見えていた常駐ペインは、${typing ? '入力中でも' : ''}自動の復旧で終了前と同じ列と左サイドバーに戻る`, t => {
+    const f = room(t, { rootWidth });
+    f.choose(); f.flush();
+    const before = f.state(), recency = [...f.column.recency];
+    assert.equal(before.pane, true);
+    f.focused.length = 0;
+    if (typing) f.type('p');
+    f.exit();
+    f.restart();
+    assert.deepEqual(f.state(), before);
+    assert.deepEqual(f.column.recency, recency);
+    assert.deepEqual(f.focused, typing ? [['q', false]] : []);
+  });
+}
+
+test('816: 終了前から隠れていた常駐ペインは、自動の復旧でも隠したままにする', t => {
+  const f = room(t, { rootWidth: 850 });
+  f.choose(); f.column.toggleWide('room'); f.context.render(); f.flush();
+  const before = f.state();
+  f.focused.length = 0;
+  f.exit(); f.restart();
+  assert.deepEqual(f.state(), before);
+  assert.equal(f.column.wide, 'room');
+  assert.deepEqual(f.focused, []);
+});
+
+test('816: 利用者が開いて残した左サイドバーは、自動の復旧で閉じない', t => {
+  const f = room(t, { rootWidth: 900 });
+  f.choose(); f.flush();
+  f.context.roomSidebarPinned = true;
+  f.context.setSidebarOpen(true); f.context.render();
+  const before = f.state();
+  assert.equal(before.sidebar, true);
+  f.exit(); f.restart();
+  assert.deepEqual(f.state(), before);
+  assert.equal(f.context.roomSidebarPinned, true);
+});
+
+test('816: 入力中に終了し、復旧までに幅が狭くなったら、非表示のターミナルではなく列を出すボタンへ移す', t => {
+  const options = { rootWidth: 1600 };
+  const f = room(t, options);
+  f.choose(); f.column.touch('room'); f.context.render(); f.flush();
+  f.focused.length = 0;
+  f.type('p'); f.exit();
+  options.rootWidth = 600;
+  f.restart();
+  assert.deepEqual(f.focused, []);
+  assert.equal(f.context.document.activeElement.dataset.column, 'pane');
+});
+
+test('816: 復旧の待ちが取り消し・期限切れになると、控えた列の順番も残らない', () => {
+  const handoff = ResidentHandoff.create();
+  handoff.arm('a1', 0, { recency: ['pane'] });
+  handoff.noteDisplayChoice();
+  assert.equal(handoff.carried('a1'), null);
+  handoff.arm('a1', 0, { recency: ['pane'] });
+  handoff.take({ id: 'a1', next: { status: 'running', termId: 2 }, now: ResidentHandoff.WAIT_MS + 1, canShow: true });
+  assert.equal(handoff.carried('a1'), null);
+});
+
+// 会話の横の作業ペインの終了を、app.js の closePane と実際のフォーカスで動かす。
+function closing(t, { others = ['other'] } = {}) {
+  const { window } = new JSDOM('<textarea id="draft"></textarea><div class="pane" data-id="w"><div class="term-container"><textarea></textarea></div><button></button></div>');
+  t.after(() => window.close());
+  const { document } = window;
+  const noop = () => {};
+  const pane = document.querySelector('.pane');
+  const context = vm.createContext({
+    document, terminals: Object.fromEntries(['w', ...others].map(id => [id, {}])),
+    tree: { order: ['w'], stashOrder: [...others] }, focusedPaneId: 'w', internalBrowserWide: null,
+    paneFocusMode: { resident: true, room: true, selectedId: 'w', stashedIds: [], originalOrder: [] },
+    ResidentPaneView: require('../renderer/residentPaneView'), residentHandoff: { noteDisplayChoice: noop }, residentRoomColumn: null,
+    residentRoomView: { focus: () => document.getElementById('draft').focus() },
+    paneExists: id => id in context.terminals, isCloseLocked: () => false, forgetWidePane: noop,
+    flushPendingLayoutUpdate: noop, resetGridSizing: noop, requestAnimationFrame: noop, fitAll: noop,
+    disposePaneTerminal: id => delete context.terminals[id], restoreRenderFocus: noop, restoreFocusAfterRender: noop,
+    captureRenderFocus: () => (document.activeElement === document.body ? null : {}),
+    render: () => { if (!context.tree.order.includes('w')) pane.remove(); },
+  });
+  for (const name of ['isFocusLost']) vm.runInContext(app.match(new RegExp(`^const ${name} = .*`, 'm'))[0].replace('const ', 'var '), context);
+  vm.runInContext(['terminalPaneIdOfFocus', 'removeRoomPane', 'releaseRoomPane', 'closePane'].map(appFunction).join('\n'), context);
+  return { context, document, pane };
+}
+
+for (const [name, others] of [['ほかのペインがあるとき', ['other']], ['最後のペインのとき', []]]) {
+  test(`816: 入力中の作業ペインが終了しても、相談ルームの入力欄へ移さない（${name}）`, t => {
+    const f = closing(t, { others });
+    f.pane.querySelector('.term-container textarea').focus();
+    f.context.closePane('w', { force: true });
+    assert.equal(f.document.activeElement, f.document.body);
+  });
+
+  test(`816: ターミナル以外にいるときに作業ペインを閉じると、会話へ戻す（${name}）`, t => {
+    const f = closing(t, { others });
+    f.pane.querySelector('button').focus();
+    f.context.closePane('w', { force: true });
+    assert.equal(f.document.activeElement.id, 'draft');
+  });
+}
+
+test('816: 相談の切り替わりで自動的にしまうペインで入力中なら、相談ルームの入力欄へ移さない', t => {
+  const f = closing(t);
+  f.pane.querySelector('.term-container textarea').focus();
+  f.context.releaseRoomPane({ focus: 'none' });
+  assert.equal(f.document.activeElement, f.document.body);
 });

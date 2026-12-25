@@ -16,11 +16,13 @@
 
     return {
       // エリアの見せ方を選ぶ操作が起きたときに呼ぶ。
-      noteDisplayChoice() { generation += 1; },
+      noteDisplayChoice() { generation += 1; pending = null; },
       // 表示操作の世代。遅れて実行する処理が、待っている間の利用者の操作を検出するために使う。
       generation() { return generation; },
       // 利用者の停止以外で、表示中の常駐が終了したときに呼ぶ（しまう処理のあとに呼ぶこと）。
-      arm(agentId, now) { pending = { agentId, until: now + WAIT_MS, generation }; },
+      // carry は復旧で表示するときに使う控え。待ちの取り消し・期限切れと一緒に捨てる。
+      arm(agentId, now, carry = null) { pending = { agentId, until: now + WAIT_MS, generation, carry }; },
+      carried(agentId) { return pending?.agentId === agentId ? pending.carry : null; },
       clear() { pending = null; },
       // 状態の通知ごとに呼ぶ。引き継いで表示してよいときだけ、表示する termId を返す。
       take({ id, next, now, canShow }) {

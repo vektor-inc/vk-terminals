@@ -571,7 +571,7 @@
     }
 
     function syncRoom() {
-      onRoomSync({ body, summary, definitions: view.readError ? [] : view.definitions, availability: view.availability, states: view.states });
+      onRoomSync({ body, summary, definitions: view.readError ? [] : view.definitions, availability: view.availability, states: new Map(view.definitions.map(agent => { const model = modelOf(agent); return [agent.id, { ...model.state, roomBlocked: model.operationBlocked, roomOperation: view.operations.get(agent.id), roomFailure: view.failures.get(agent.id), roomPane: !!model.pane }]; })) });
     }
 
     function render() {
@@ -658,6 +658,7 @@
       // 動いていない状態からの再開だけを「再開しました」の読み上げ待ちにする（すでに動いているなら何も起きない）。
       const waitsForStart = action === 'resume' && ['stopped', 'error'].includes(model.state?.status);
       updateCard(entry, modelOf(agent));
+      syncRoom();
       const hadFocus = document.activeElement === entry.toggle;
       // 応答を待つ間に、利用者が別の場所をクリックする・別の要素へフォーカスを移したかを覚える。
       // 比べる先は、そのときのカードのボタン（待つ間にカードが作り直されても、古いボタンと比べない）。
@@ -700,6 +701,7 @@
       } finally {
         watch.stop();
         view.operations.delete(id);
+        syncRoom();
         const latest = view.cards.get(id);
         const named = latestAgent(id);
         if (latest && named) {
@@ -815,6 +817,8 @@
 
     return {
       section,
+      showPaneFromRoom(id) { view.cards.get(id)?.paneButton.click(); },
+      focusCard(id) { const node = view.cards.get(id)?.main; if (!node) return false; node.focus(); return true; },
       resumeFromRoom(id) { const agent = latestAgent(id); if (agent && toggleAction(modelOf(agent).key) === 'resume') return onToggle(id); },
       load,
       render,

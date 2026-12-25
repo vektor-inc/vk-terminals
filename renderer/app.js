@@ -178,6 +178,7 @@ let internalBrowserOverlayFocusOrigin = null;
 // 常駐エージェントのグループ（createResidentAgentsGroup で作る）。レイアウトの同期など、作る前から呼ばれうる関数が参照するため、先頭で宣言する。
 let residentSidebar = null;
 let residentRoomView = null;
+let residentRoomCaller = null;
 let internalBrowserHasPage = false;
 let internalBrowserChoice = null;
 let unregisterInternalBrowserEscape = null;
@@ -3628,7 +3629,8 @@ function createResidentAgentsGroup() {
     document, ipc: VKIpc, storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
     onOpen: showResidentRoom,
     onResume: id => residentSidebar?.resumeFromRoom(id),
-    onHide: () => { hideResidentPane({ focus: 'caller' }); if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
+    onShowPane: id => residentSidebar?.showPaneFromRoom(id),
+    onHide: () => { hideResidentPane({ focus: 'caller' }); if (residentRoomCaller && residentSidebar?.focusCard(residentRoomCaller)) { residentRoomCaller = null; return; } if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
     confirmStop: () => openResidentStopConfirmDialog('このスレッドを止めますか？まだ届いていない発言は届かなくなり、以後の発言は記録だけで、誰にも届きません。止めたスレッドは再開できません。', { label: 'スレッドを止める確認', action: '止める' }),
     announce: text => residentSidebar?.announce(text),
   });
@@ -3637,7 +3639,7 @@ function createResidentAgentsGroup() {
     document,
     ipc: VKIpc,
     getPane: residentPaneSnapshot,
-    openRoom: agent => { showResidentRoom(); residentRoomView.openAgent(agent); },
+    openRoom: agent => { residentRoomCaller = agent.id; showResidentRoom(); residentRoomView.openAgent(agent); },
     onRoomSync: snapshot => residentRoomView.syncSidebar(snapshot),
     getShownPaneId: () => (paneFocusMode?.resident ? paneFocusMode.selectedId : null),
     showPane: paneId => showResidentPane(paneId),
@@ -7108,7 +7110,7 @@ function renderLeaf(node) {
 
   header.querySelector('.btn-resident-room')?.addEventListener('click', () => {
     const agent = residentSidebar?.definitionForTermId(t.termId);
-    if (agent) { showResidentRoom(); residentRoomView.openAgent(agent); }
+    if (agent) { residentRoomCaller = agent.id; showResidentRoom(); residentRoomView.openAgent(agent); }
   });
   header.querySelector('.btn-resident-hide')?.addEventListener('click', e => {
     e.stopPropagation();

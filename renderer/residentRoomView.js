@@ -27,7 +27,7 @@
     }
     return request;
   }
-  function create({ document, ipc, storage, onOpen, onHide, confirmStop, onResume = () => {}, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
+  function create({ document, ipc, storage, onOpen, onHide, confirmStop, onResume = () => {}, onShowPane = () => {}, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
     const el = (tag, className = '', text = '') => {
       const node = document.createElement(tag);
       node.className = className;
@@ -49,7 +49,7 @@
     let loadFailed = false, targetSeq = null, hintRevision = 0;
     let hintTimer = null, lastHintAnnouncement = '';
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
-    let cardAgent = null, automaticDraft = '', pendingCard = null, guideSeen = false;
+    let cardAgent = null, automaticDraft = '', pendingCard = null, guideSeen = false, offerRecipient = false;
     const GUIDE_KEY = 'resident-card-room-guide-v1';
     try { guideSeen = !!storage?.getItem(GUIDE_KEY); } catch (_) { /* 保存を読めない環境ではこの起動の間だけ覚える。 */ }
     let agentStates = new Map();
@@ -63,7 +63,7 @@
     header.append(heading, button('相談ルームをしまう', onHide));
     const layout = el('div', 'resident-room-layout');
     const aside = el('nav', 'resident-room-threads'); aside.setAttribute('aria-label', 'スレッド一覧');
-    const newButton = button(NEW, () => select(null));
+    const newButton = button(NEW, () => { clearCard(); select(null); });
     const list = el('div', 'resident-room-thread-list');
     const listNote = el('div', 'resident-room-list-note', '読み込んでいます…'); listNote.setAttribute('role', 'status');
     aside.append(newButton, list, listNote);
@@ -96,10 +96,10 @@
       if (M.cardDraft(input.value, cardAgent.name, automaticDraft, agents).add) {
         input.value = `@${cardAgent.name} ` + input.value; drafts.set(null, input.value);
       }
-      renderCardContext(); updateHint(); input.focus();
+      offerRecipient = false; renderCardContext(); updateHint(); input.focus();
     }); addRecipient.hidden = true;
     const notice = el('div', 'resident-room-band'); notice.hidden = true;
-    notice.append(el('p', '', 'カードから相談ルームで話しかけられます。常駐ペインはカードの「ペインを表示」から開けます。'), button('閉じる', () => { notice.hidden = true; input.focus(); }));
+    notice.append(el('p', '', 'カードから相談ルームで話しかけられます。常駐ペインはカードの「ペインを表示」から開けます。'), button('閉じる', () => { notice.hidden = true; focusVisible(); }));
     compose.replaceChildren(cardStatus, addRecipient, label, suggestionList, input, hint, actions);
     detail.append(notice, detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, layout);
     const row = el('div', 'resident-room-row'); row.hidden = true;
@@ -252,7 +252,7 @@
         if (!closed) return [el('p', '', '常駐同士の会話は終了しました。要返事のある常駐への返事は届きます。')];
         const nodes = [el('p', '', current.stopped ? 'このスレッドは止めました。以後の発言は記録だけで、誰にも届きません。続ける場合は、新しいスレッドを始めてください。' : `常駐同士の会話は終了しました（上限 ${current.limitReachedAtRounds || current.maxRounds} 往復）。続ける場合は、新しいスレッドを始めてください。`)];
         if (drafts.get(selected)) nodes.push(el('p', 'resident-room-draft', `下書き（未送信）: ${drafts.get(selected)}`));
-        nodes.push(button(NEW, () => select(null))); return nodes;
+        nodes.push(button(NEW, () => { clearCard(); select(null); })); return nodes;
       });
       if (closed && focusedInput) band.querySelector('button')?.focus();
       setText(title, current?.title || NEW);
@@ -707,14 +707,31 @@
         else (compose.hidden ? heading : input).focus({ preventScroll: true });
       }
     }
+    function clearCard() { cardAgent = null; automaticDraft = ''; offerRecipient = false; }
+    function focusVisible() {
+      if (section.clientWidth && section.clientWidth < 640 && !section.classList.contains('show-detail')) (list.querySelector('[aria-current="true"]') || newButton).focus();
+      else (compose.hidden ? heading : input).focus();
+    }
     function renderCardContext() {
       const agent = agents.find(a => a.id === cardAgent?.id) || cardAgent;
       const state = agentStates.get(agent?.id);
       const problem = selected === null && agent && ['stopped', 'error'].includes(state?.status);
-      const key = JSON.stringify([selected, agent?.id, agent?.name, state?.status, state?.error]);
+      const operation = state?.roomOperation;
+      const focused = cardStatus.contains(document.activeElement);
+      const key = JSON.stringify([selected, agent?.id, agent?.name, state, operation]);
       setHidden(cardStatus, !problem);
-      updateContent(cardStatus, key, () => problem ? [el('p', '', `${agent.name}は${state.status === 'stopped' ? '停止中です。再開してから送ってください。' : `異常で止まっています。${state.error || ''}`}`), button(`${agent.name}を再開`, () => onResume(agent.id))] : []);
-      const add = selected === null && agent && M.cardDraft(drafts.get(null) || '', agent.name, automaticDraft, agents).add;
+      updateContent(cardStatus, key, () => {
+        if (!problem) return [];
+        const nodes = [el('p', '', `${agent.name}は${state.status === 'stopped' ? '停止中です。再開してから送ってください。' : `異常で止まっています。${state.error || ''}${state.roomPane ? 'ペインで原因を確かめてください。' : ''}`}`)];
+        const resume = button(operation ? '再開しています…' : `${agent.name}を再開`, () => { if (!state.roomBlocked && !operation) onResume(agent.id); });
+        resume.setAttribute('aria-disabled', state.roomBlocked || operation ? 'true' : 'false'); nodes.push(resume);
+        if (state.roomFailure) nodes.push(el('p', 'resident-room-error', state.roomFailure));
+        if (state.status === 'error' && state.roomPane) nodes.push(button('ペインを表示して確認', () => onShowPane(agent.id)));
+        return nodes;
+      });
+      if (focused) (cardStatus.querySelector('button') || input).focus();
+      if (agent && M.hasRecipient(drafts.get(null) || '', agent.name, agents)) offerRecipient = false;
+      const add = selected === null && agent && offerRecipient;
       setHidden(addRecipient, !add);
       if (agent) setText(addRecipient, `@${agent.name} を宛先に加える`);
     }
@@ -724,22 +741,31 @@
       cardAgent = agent;
       const before = drafts.get(null) || '';
       const next = M.cardDraft(before, agent.name, automaticDraft, agents);
+      offerRecipient = next.add;
       if (next.text !== before) automaticDraft = next.text;
       drafts.set(null, next.text);
       select(null);
     }
     function renderNew() {
       const recent = cardAgent ? M.recentThreads(threads, cardAgent.id) : [];
-      updateContent(messages, JSON.stringify(['new', threads.length, cardAgent, recent]), () => {
+      const focusedRecent = messages.contains(document.activeElement) ? document.activeElement.dataset.threadId : null;
+      updateContent(messages, JSON.stringify(['new', cardAgent?.id, recent.map(({ id, title, updatedAt, messageCount, replyCount }) => [id, title, updatedAt, messageCount, replyCount])]), () => {
         const nodes = [el('p', '', '新しいスレッドを始めます。相談してほしい相手を @名前 で指定して書き込んでください')];
         if (recent.length) {
           const group = el('section', 'resident-room-recent');
           group.append(el('h4', '', `${cardAgent.name}との続きを開く`));
-          for (const thread of recent) group.append(button(`${thread.title}${thread.replyCount ? `　要返事 ${thread.replyCount}` : ''}`, () => select(thread.id), 'resident-room-thread'));
+          for (const thread of recent) {
+            const node = button('', () => select(thread.id), 'resident-room-thread'); node.dataset.threadId = thread.id;
+            node.append(el('strong', '', thread.title), el('span', 'resident-room-hint', `最終 ${time(thread.updatedAt)}・${thread.messageCount} 件`));
+            node.classList.toggle('needs-reply', thread.replyCount > 0);
+            if (thread.replyCount) node.append(el('span', 'resident-room-reply-count', `要返事 ${thread.replyCount}`));
+            group.append(node);
+          }
           nodes.push(group);
         }
         return nodes;
       });
+      if (focusedRecent) ([...messages.querySelectorAll('button')].find(n => n.dataset.threadId === focusedRecent) || input).focus();
     }
     const requestRefresh = createRefreshQueue(refresh);
     function select(id) {
@@ -762,6 +788,7 @@
       const response = await invoke('resident-room:post', { ...(id ? { threadId: id } : {}), text });
       sending.delete(id);
       if (response.ok) {
+        if (id === null) clearCard();
         if (drafts.get(id) === text) drafts.delete(id);
         // 自分の発言だけ既読に足す。先行する他者の新着は残す。
         if (!read) read = {};

@@ -54,7 +54,7 @@
 @media (max-height: 500px) { .resident-room-draft-image img { height: 48px; } }
 .resident-room-messages { flex: 1; min-height: 0; overflow: auto; padding: 24px; }
 .resident-room-messages > p + button { margin-top: 24px; }
-.resident-room-list-note > p + button { margin-top: 10px; }
+.resident-room-list-note > p + button { margin-top: 6px; }
 .resident-room-message-text, .resident-room-draft { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
 .resident-room-mention { color: #79c0ff; background: #163354; border-radius: 3px; }
 .resident-room-warning, .resident-room-divider { color: #d29922; }
@@ -360,6 +360,8 @@
 .resident-room-new-thread::before { content: "＋ "; content: "＋ " / ""; }
 .resident-room-list-note:empty { display: none; }
 .resident-room-list-note:where(:not(:empty)) + .resident-room-new-thread { margin-top: 8px; }
+/* 復旧の操作は説明の文に寄せ、別の操作である新規作成とは離す。 */
+.resident-room-list-note:where(:has(> button)) + .resident-room-new-thread { margin-top: 12px; }
 .resident-room-new-thread:hover, .resident-room-pane-item:hover { background: #21262d; }
 /* 行の文字どうしの間隔より、箱の端から文字までを広く保つ。 */
 .resident-room-panes { display: flex; flex-direction: column; gap: 2px; padding: 12px 14px; }

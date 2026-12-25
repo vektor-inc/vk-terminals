@@ -17,6 +17,7 @@ function fixture(saved = null, overrides = {}) {
   const doc = { activeElement: null, createElement(tag) {
     const node = { tag, className: '', textContent: '', children: [], attrs: {}, dataset: {}, style: {}, listeners: {}, value: '', hidden: false,
       classList: { add() {}, remove() {}, toggle() {} },
+      contains(target) { return this === target || this.children.some(child => child.contains(target)); },
       append(...items) { for (const item of items) { if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item); item.parentNode = this; this.children.push(item); } },
       prepend(item) { item.parentNode = this; this.children.unshift(item); },
       replaceChildren(...items) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...items); },

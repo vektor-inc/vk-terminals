@@ -953,7 +953,7 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
         await header.locator('.resident-pane-name').evaluate((node, label) => { node.textContent = label; node.title = label; }, label);
         await header.locator('.pane-status').evaluate((node, status) => { node.textContent = status; }, status);
         for (const auto of [false, true]) {
-          await header.locator('.auto-input-badge').evaluate((node, auto) => { node.hidden = !auto; node.textContent = auto ? '自動入力' : ''; }, auto);
+          await header.locator('.auto-input-badge').evaluate((node, auto) => { node.hidden = !auto; node.textContent = auto ? '🤖 自動入力' : ''; }, auto);
           const geometry = await header.evaluate(node => ({ right: node.getBoundingClientRect().right, buttons: [...node.querySelectorAll('.btn-resident-room, .btn-resident-hide')].map(b => b.getBoundingClientRect().right) }));
           console.log('R1', JSON.stringify({ width, label, status, auto, ...geometry }));
           expect(geometry.buttons).toHaveLength(2);
@@ -995,15 +995,34 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
       console.log('R2/R3/U33/U34', JSON.stringify({ height, status, ...geometry }));
       expect.soft(geometry.suffixLines).toBe(1);
       expect.soft(geometry.recipient.right).toBeLessThanOrEqual(geometry.room.right);
-      if (height >= 700) expect.soft(geometry.send.bottom).toBeLessThanOrEqual(geometry.room.bottom);
+      expect.soft(geometry.send.bottom).toBeLessThanOrEqual(geometry.room.bottom);
       expect.soft(geometry.options.bottom).toBeCloseTo(geometry.label.top, 1);
       expect(geometry.options.top).toBeGreaterThanOrEqual(geometry.room.top);
       await input.press('Escape');
-      const resume = win.locator('[data-room-action="resume"]');
-      await resume.focus(); await expect(resume).toBeFocused();
-      // スクロールする案内内の次の操作へ Tab でも進める。
-      await win.keyboard.press('Tab');
-      await expect(win.locator('.resident-room-recipient button')).toBeFocused();
+      // #787 A28/U35: 実際のキー入力で各操作へ移り、スクロール後の枠の外端を測る。
+      const buttons = [win.locator('.resident-room-recipient button'), win.locator('[data-room-action="resume"]')];
+      if (status === 'error') buttons.push(win.locator('[data-room-action="pane"]'));
+      for (const button of buttons) {
+        await win.keyboard.press('Shift+Tab');
+        await expect(button).toBeFocused();
+        const focus = await button.evaluate(node => {
+          const box = node.getBoundingClientRect(), style = getComputedStyle(node);
+          const width = parseFloat(style.outlineWidth), offset = parseFloat(style.outlineOffset);
+          const outer = { left: box.left - width - offset, right: box.right + width + offset,
+            top: box.top - width - offset, bottom: box.bottom + width + offset };
+          const context = node.closest('.resident-room-compose-context'), clip = context.getBoundingClientRect();
+          // clientWidth/Height はスクロールバーと枠線を除く、実際に描画できる範囲。
+          const visible = { left: clip.left + context.clientLeft, top: clip.top + context.clientTop };
+          visible.right = visible.left + context.clientWidth; visible.bottom = visible.top + context.clientHeight;
+          return { text: node.textContent, focusVisible: node.matches(':focus-visible'), width, offset, outlineStyle: style.outlineStyle, outer, visible };
+        });
+        console.log('A28/U35', JSON.stringify({ height, status, ...focus }));
+        expect(focus.focusVisible).toBe(true);
+        expect(focus.width).toBeGreaterThan(0);
+        expect(focus.outlineStyle).toBe('solid');
+        for (const edge of ['left', 'top']) expect.soft(focus.outer[edge], `${focus.text} ${edge}`).toBeGreaterThanOrEqual(focus.visible[edge] - 0.1);
+        for (const edge of ['right', 'bottom']) expect.soft(focus.outer[edge], `${focus.text} ${edge}`).toBeLessThanOrEqual(focus.visible[edge] + 0.1);
+      }
       await expect(win.locator('.resident-room-card-status')).toHaveAttribute('role', 'status');
       await win.screenshot({ path: testInfo.outputPath(`room-${height}-${status}.png`) });
     }

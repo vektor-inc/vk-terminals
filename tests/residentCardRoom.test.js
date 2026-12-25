@@ -98,6 +98,12 @@ test('#787 続きの表示・更新時のフォーカス・カード情報の解
   guide.querySelector('button').click(); assert.equal(guide.hidden, true); assert.equal(document.activeElement, input);
   const recent = view.element.querySelector('.resident-room-recent'); assert.match(recent.textContent, /ハルとの続きを開く/);
   assert.match(recent.textContent, /3 件/); assert.match(recent.textContent, /要返事 1/); assert.equal(recent.querySelector('.needs-reply')?.dataset.threadId, 'one');
+  const recentButton = recent.querySelector('button'); recentButton.focus();
+  threads[0].internalOnly = '表示しない更新'; view.refresh(); await pause(); assert.equal(document.activeElement, recentButton);
+  threads[0].messageCount = 4; view.refresh(); await pause();
+  assert.equal(document.activeElement.dataset.threadId, 'one'); assert.match(document.activeElement.textContent, /4 件/);
+  document.activeElement.click(); await pause(); assert.match(view.element.querySelector('h3').textContent, /続き/);
+  view.openAgent(agents[0]); await pause();
   const resume = view.element.querySelector('.resident-room-card-status button'); resume.focus();
   sync({ status: 'running' }); assert.equal(document.activeElement, input);
   input.dispatchEvent(new window.Event('compositionstart')); view.openAgent(agents[1]); assert.equal(input.value, '@ハル ');
@@ -125,6 +131,7 @@ test('#787 再開の可否・実行中・失敗・ペイン操作と宛先追加
   resume().click(); assert.deepEqual(calls, ['pane:a', 'a']);
   const input = view.element.querySelector('textarea'); input.value = '@ハル 書きかけ'; input.dispatchEvent(new window.Event('input'));
   view.openAgent(agents[1]); await pause(); const group = view.element.querySelector('.resident-room-recipient'); assert.equal(group.hidden, false);
-  input.value += ' @ナツ '; input.dispatchEvent(new window.Event('input')); assert.equal(group.hidden, true);
+  input.value += ' @ナ'; input.dispatchEvent(new window.Event('input')); input.setSelectionRange(input.value.length, input.value.length); input.dispatchEvent(new window.Event('click'));
+  view.element.querySelector('[role=option]').click(); assert.equal(group.hidden, true); assert.match(input.value, /@ナツ /);
   input.value = '@ナ'; input.dispatchEvent(new window.Event('input')); assert.equal(group.hidden, true);
 });

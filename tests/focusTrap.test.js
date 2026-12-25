@@ -381,6 +381,36 @@ test('後から登録したトーストの表示状態を最前面の Tab 循環
   assert.equal(doc.dispatchKey('Tab').defaultPrevented, false);
 });
 
+// issue #813 A20 / U27: :modal の場合だけ、画面外のトーストを行き先から外す。
+for (const nativeModal of [undefined, false, true]) {
+  test(`:modal=${nativeModal} の Tab 境界でトーストへの移動を切り替える`, () => {
+    const { doc, modal, buttons } = createScreen();
+    if (nativeModal !== undefined) {
+      modal.matches = selector => {
+        assert.equal(selector, ':modal');
+        return nativeModal;
+      };
+    }
+    const layer = doc.createElement({ attributes: { 'data-vk-inert-exempt': '' } });
+    const toast = doc.createElement();
+    const closeToast = doc.createElement({ candidate: true });
+    toast.append(closeToast);
+    layer.append(toast);
+    doc.body.append(layer);
+    const traps = createFocusTrapStack(doc);
+    traps.setAdditionalContainer(toast);
+    traps.activate(modal);
+
+    // 末尾からの順行と先頭からの逆行の両方で、追加停止位置の採否を確認する。
+    buttons.save.focus();
+    assert.equal(doc.dispatchKey('Tab').defaultPrevented, true);
+    assert.equal(doc.activeElement, nativeModal ? buttons.close : closeToast);
+    buttons.close.focus();
+    assert.equal(doc.dispatchKey('Tab', { shiftKey: true }).defaultPrevented, true);
+    assert.equal(doc.activeElement, nativeModal ? buttons.save : closeToast);
+  });
+}
+
 test('モーダル自身ではなく overlay が body 直下にあっても、その overlay は無効化しない', () => {
   const doc = createDocument();
   const root = doc.createElement({ name: 'root' });

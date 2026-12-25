@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createRefreshQueue, create } = require('../renderer/residentRoomView');
+const { createFocusTrapStack } = require('../renderer/focusTrap');
 
 test('通知をまとめ、読み取り中は重ねず、最後に一度だけ取り直す', async () => {
   const scheduled = []; let calls = 0, finish;
@@ -22,14 +23,30 @@ function fixture(saved = null, overrides = {}) {
       prepend(item) { item.parentNode = this; this.children.unshift(item); },
       replaceChildren(...items) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...items); },
       getAttribute(k) { return this.attrs[k]; },
-      insertBefore(item, before) { if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item); item.parentNode = this; const i = this.children.indexOf(before); this.children.splice(i < 0 ? this.children.length : i, 0, item); },
+      insertBefore(item, before) {
+        if (before != null && before.parentNode !== this) throw new DOMException('Reference is not a child', 'NotFoundError');
+        if (item === before) return item;
+        if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item);
+        item.parentNode = this;
+        const i = this.children.indexOf(before); this.children.splice(i < 0 ? this.children.length : i, 0, item);
+        return item;
+      },
       remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(n => n !== this); this.parentNode = null; },
       setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },
       addEventListener(k, fn) { (this.listeners[k] ||= []).push(fn); },
       scrollIntoView() { this.scrolled = true; },
       clientTop: 0,
       getBoundingClientRect() { return { top: this.parentNode?.className === 'resident-room-messages' ? this.parentNode.children.indexOf(this) * 100 - (this.parentNode.scrollTop || 0) : 0 }; },
-      focus(options) { this.focusOptions = options; this.focusCalls = (this.focusCalls || 0) + 1; doc.activeElement = this; }, querySelector(selector) { return this.children.find(n => selector === 'button' ? n.tag === 'button' : n.attrs['aria-current'] === 'true') || null; },
+      focus(options) { this.focusOptions = options; this.focusCalls = (this.focusCalls || 0) + 1; doc.activeElement = this; },
+      querySelectorAll(selector) {
+        const matches = [];
+        for (const child of this.children) {
+          if (selector === 'button' ? child.tag === 'button' : child.attrs['aria-current'] === 'true') matches.push(child);
+          matches.push(...child.querySelectorAll(selector));
+        }
+        return matches;
+      },
+      querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
       async fire(k, event = {}) { for (const fn of this.listeners[k] || []) await fn(event); },
     }; nodes.push(node); return node;
   } };
@@ -37,11 +54,40 @@ function fixture(saved = null, overrides = {}) {
   doc.body = doc.createElement('body');
   const pending = [], handlers = {}, sent = []; let ticks = 0, cleared = 0, intervalCallback;
   const view = create({ document: doc, ipc: { send: (name, value) => sent.push({ name, value }), on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => name === 'resident-room:preview' ? Promise.resolve(overrides.preview ? overrides.preview(value) : { ok: true, recipients: [], count: 0 }) : new Promise(resolve => pending.push({ name, value, resolve })) },
+    escapeLayers: { register: () => () => {} },
+    focusTraps: { activate: (_dialog, { initialFocus }) => { initialFocus.focus(); return () => {}; } },
     storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
     setInterval(fn) { intervalCallback = fn; ticks++; return ticks; }, clearInterval() { cleared++; }, ...overrides,
   });
   return { view, nodes, pending, handlers, sent, doc, tick: () => intervalCallback(), counters: () => ({ ticks, cleared }) };
 }
+
+test('画像の読み込み中にスレッドを切り替えても、取り込み先と文章の下書きを保持する', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  const input = f.nodes.find(n => n.tag === 'textarea');
+  let finish;
+  const file = { name: 'screen.png', size: 10, arrayBuffer: () => new Promise(resolve => { finish = resolve; }) };
+  let prevented = false;
+  await input.fire('paste', { clipboardData: { getData: () => '', files: [file] }, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(f.nodes.find(n => n.tag === 'button' && n.textContent === '送信').attrs['aria-disabled'], 'true');
+  await f.nodes.find(n => n.dataset.threadId === 'b').fire('click'); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  input.value = 'Bの下書き'; await input.fire('input');
+  finish(new ArrayBuffer(10)); await pause();
+  const pending = f.pending.find(item => item.name === 'resident-room:attachment-import');
+  f.pending.splice(f.pending.indexOf(pending), 1);
+  assert.equal(pending.value.thread, 'a');
+  pending.resolve({ ok: true, attachment: { id: 'image-a', name: 'screen.png', thumbnail: 'data:image/png;base64,AA==' } }); await pause();
+  assert.equal(input.value, 'Bの下書き');
+  await f.nodes.find(n => n.dataset.threadId === 'a').fire('click'); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  assert.ok(f.nodes.some(n => n.tag === 'button' && n.attrs['aria-label'] === '画像1（screen.png）の添付を取り消す'));
+});
 const pause = () => new Promise(resolve => setTimeout(resolve, 110));
 test('表示中だけ5秒の再確認を持ち、閉じた後の読み取りは画面へ反映しない', async () => {
   const f = fixture(); f.view.setVisible(true); f.view.setVisible(true);
@@ -1392,5 +1438,194 @@ test('#785 U7: 返事を書くボタンを作り直しても同じ操作へフ�
   await refreshThread(f, replyListing, next);
   assert.equal(f.doc.activeElement.textContent, 'ハルに返事を書く'); assert.ok(attached(f.doc.activeElement));
   assert.deepEqual(f.doc.activeElement.focusOptions, { preventScroll: true });
+  f.view.setVisible(false);
+});
+
+async function addReviewDraft(f, name) {
+  const input = f.nodes.find(n => n.tag === 'textarea');
+  await input.fire('paste', { clipboardData: { getData: () => '', files: [{ name, size: 10, arrayBuffer: async () => new ArrayBuffer(10) }] }, preventDefault() {} });
+  await pause();
+  await answer(f, 'resident-room:attachment-import', { ok: true, attachment: { id: name, name, thumbnail: 'data:image/png;base64,AA==' } });
+}
+
+// #813: 待ち時間中の連続操作と、画面の作り直しを含めて状態を確認する。
+test('#813 A2/U5: 復元した画像と連続した貼り付け・選択・ドロップを順番に取り込む', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  await addReviewDraft(f, 'restored.png');
+  const input = f.nodes.find(n => n.tag === 'textarea'), picker = f.nodes.find(n => n.type === 'file');
+  const detail = f.nodes.find(n => n.className === 'resident-room-detail');
+  const submit = f.nodes.find(n => n.textContent === '送信');
+  let finish;
+  const file = name => ({ name, size: 10, arrayBuffer: async () => new ArrayBuffer(10) });
+  const first = { ...file('one.png'), arrayBuffer: () => new Promise(resolve => { finish = resolve; }) };
+  await input.fire('paste', { clipboardData: { getData: () => '', files: [first] }, preventDefault() {} });
+  picker.files = [file('two.png')]; await picker.fire('change');
+  await detail.fire('drop', { dataTransfer: { types: ['Files'], files: [file('three.png'), file('over.png')] }, preventDefault() {} });
+  assert.equal(submit.attrs['aria-disabled'], 'true');
+  assert.equal(f.nodes.find(n => n.textContent === '画像を添付').disabled, false);
+  finish(new ArrayBuffer(10)); await pause();
+  for (const name of ['one.png', 'two.png', 'three.png']) {
+    const item = f.pending.shift(); assert.equal(item.name, 'resident-room:attachment-import'); assert.equal(item.value.name, name); assert.equal(item.value.thread, 'a');
+    item.resolve({ ok: true, attachment: { id: name, name, thumbnail: 'data:image/png;base64,AA==' } }); await pause();
+  }
+  assert.equal(f.pending.some(n => n.name === 'resident-room:attachment-import'), false);
+  assert.equal(submit.attrs['aria-disabled'], 'false');
+  assert.ok(f.nodes.some(n => n.textContent.includes('上限を超えた画像')));
+  assert.equal(f.nodes.find(n => n.className === 'resident-room-draft-images').children.length, 4);
+});
+
+for (const removeLast of [false, true]) for (const closed of [{ stopped: true }, { limitReached: true, maxRounds: 10 }]) test(`#813 A12/U18: 停止帯の再描画と取消後のフォーカス ${JSON.stringify(closed)}・末尾取消${removeLast}`, async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  await addReviewDraft(f, 'one.png'); await addReviewDraft(f, 'two.png');
+  f.nodes.find(n => n.tag === 'textarea').focus();
+  f.view.refresh(); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), ...closed } });
+  const band = f.nodes.find(n => n.className === 'resident-room-band');
+  const gallery = f.nodes.find(n => n.className === 'resident-room-draft-images');
+  const note = f.nodes.find(n => n.textContent === '添付した画像 2 枚（未送信）');
+  const start = band.children.find(n => n.tag === 'button');
+  assert.equal(f.doc.activeElement, start);
+  await refreshThread(f, listing, { ...thread('a'), ...closed });
+  assert.equal(band.querySelector('button'), gallery.querySelector('button'));
+  assert.equal(f.doc.activeElement, start);
+  const grouped = band.children.indexOf(note) < band.children.indexOf(gallery) && band.children.indexOf(gallery) < band.children.indexOf(start);
+  for (const remaining of [1, 0]) {
+    const remove = gallery.children[removeLast ? gallery.children.length - 1 : 0].children.find(n => n.tag === 'button');
+    const cancelling = remove.fire('click'); await pause();
+    await answer(f, 'resident-room:attachment-cancel', { ok: true }); await cancelling;
+    if (remaining) {
+      assert.equal(note.textContent, '添付した画像 1 枚（未送信）');
+      assert.equal(f.doc.activeElement, gallery.querySelector('button'));
+    }
+  }
+  assert.equal(note.parentNode, null); assert.equal(gallery.hidden, true); assert.equal(f.doc.activeElement, start); assert.equal(grouped, true);
+  // 帯の再作成後も、新しい帯のボタンへ戻る。
+  await refreshThread(f, listing, { ...thread('a'), ...closed, maxRounds: 11 });
+  const rebuilt = band.children.find(n => n.tag === 'button');
+  assert.notEqual(rebuilt, start);
+  f.nodes.find(n => n.tag === 'textarea').focus();
+  await refreshThread(f, listing, { ...thread('a'), ...closed, maxRounds: 11 });
+  assert.equal(f.doc.activeElement, rebuilt);
+});
+
+test('#813 U1/U2/U3/U4/U9/U10: 案内・送信操作・番号・配達注意の順序と単一画像の拡大', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  const drop = f.nodes.find(n => n.className === 'resident-room-drop-hint');
+  assert.deepEqual(drop.children.map(n => n.textContent), ['ここで離すと、返事に画像を添付します', 'まだ送信はされません']);
+  const actions = f.nodes.find(n => n.className === 'resident-room-actions');
+  assert.equal(actions.children[0].textContent, '送信'); assert.match(actions.children[1].textContent, /Enter で送信/); assert.equal(actions.children[2].textContent, '画像を添付');
+  await answer(f, 'resident-room:list', listing);
+  const body = thread('a'); body.messages[0].attachments = [{ id: 'one', name: 'screen.png' }];
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+  const tile = f.nodes.find(n => n.className.includes('resident-room-sent-image') && n.tag === 'button');
+  const article = f.nodes.find(n => n.tag === 'article');
+  assert.ok(article.children.findIndex(n => n.className === 'resident-room-sent-images') < article.children.findIndex(n => n.className === 'resident-room-warning'));
+  await answer(f, 'resident-room:attachment-image', { ok: true, data: 'data:image/png;base64,AA==' });
+  assert.equal(tile.parentNode.children[1].textContent, '画像1');
+  // 実ブラウザを起動せず dialog の呼び出しとフォーカス先を記録する。
+  const createElement = f.doc.createElement;
+  f.doc.createElement = tag => { const node = createElement(tag); if (tag === 'dialog') node.showModal = () => {}; return node; };
+  await tile.fire('click');
+  assert.equal(f.nodes.find(n => n.textContent === '前の画像').hidden, true);
+  assert.equal(f.nodes.find(n => n.textContent === '次の画像').hidden, true);
+  assert.equal(f.doc.activeElement.textContent, '閉じる');
+});
+
+test('#813 U8: 画像だけの拒否理由は入力欄付近の alert に一度だけ出す', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  await addReviewDraft(f, 'one.png');
+  const sending = f.nodes.find(n => n.textContent === '送信').fire('click'); await pause();
+  const message = '画像だけでは誰にも届きません。届けたい相手を @名前 で書いてください。';
+  await answer(f, 'resident-room:post', { ok: false, message }); await sending;
+  const alerts = f.nodes.filter(n => n.attrs.role === 'alert' && !n.hidden && n.textContent === message);
+  assert.equal(alerts.length, 1); assert.equal(alerts[0].parentNode.tag, 'form');
+  assert.equal(f.doc.activeElement.tag, 'textarea');
+});
+
+
+test('#813 A1: 画面の準備後に main の画像下書きをスレッドへ復元する', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', { ...listing, draftAttachments: [{ id: 'one', thread: 'a', name: 'one.png', thumbnail: 'data:image/png;base64,AA==' }] });
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  assert.equal(f.nodes.find(n => n.className === 'resident-room-draft-images').children.length, 1);
+});
+
+for (const check of ['U9', 'U10']) test(`#813 ${check}: 画像の表示順と拡大時の操作`, async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  const body = thread('a'); body.messages[0].attachments = [{ id: 'one', name: 'screen.png' }];
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+  const tile = f.nodes.find(n => n.tag === 'button' && n.className.includes('resident-room-sent-image'));
+  if (check === 'U10') {
+    const article = f.nodes.find(n => n.tag === 'article');
+    assert.equal(article.children[2].className, 'resident-room-sent-images');
+  } else {
+    const createElement = f.doc.createElement;
+    f.doc.createElement = tag => { const node = createElement(tag); if (tag === 'dialog') node.showModal = () => {}; return node; };
+    await tile.fire('click');
+    assert.equal(f.nodes.find(n => n.textContent === '前の画像').hidden, true);
+    assert.equal(f.nodes.find(n => n.textContent === '次の画像').hidden, true);
+    assert.equal(f.doc.activeElement.textContent, '閉じる');
+  }
+});
+
+for (const via of ['Escape', '閉じる']) test(`#813 E1/A19: ${via} で画像を閉じ、共通モーダル管理を解除して元の画像へ戻る`, async () => {
+  let onEscape = null;
+  const counts = [];
+  let focusTraps;
+  const f = fixture(null, {
+    escapeLayers: { register(handler) { onEscape = handler; return () => { onEscape = null; }; } },
+    focusTraps: { activate: (...args) => focusTraps.activate(...args) },
+  });
+  // 実際の共通管理で、モーダル数の通知と背後の無効化も確認する。
+  f.doc.addEventListener = () => {};
+  f.doc.removeEventListener = () => {};
+  focusTraps = createFocusTrapStack(f.doc, count => counts.push(count));
+  f.doc.body.append(f.view.element);
+  f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  const body = thread('a'); body.messages[0].attachments = [{ id: 'one', name: 'screen.png' }];
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+  await answer(f, 'resident-room:attachment-image', { ok: true, data: 'data:image/png;base64,AA==' });
+  // ブラウザの close イベントを模して、両方の終了操作が同じ後片付けを通ることを確かめる。
+  const createElement = f.doc.createElement;
+  let dialog;
+  f.doc.createElement = tag => {
+    const node = createElement(tag);
+    if (tag === 'dialog') {
+      dialog = node;
+      node.contains = target => { for (; target; target = target.parentNode) if (target === node) return true; return false; };
+      node.showModal = () => { node.open = true; };
+      node.close = () => node.fire('close');
+    }
+    return node;
+  };
+  const tile = f.nodes.find(n => n.tag === 'button' && n.className.includes('resident-room-sent-image'));
+  const focusTile = tile.focus.bind(tile);
+  tile.focus = () => {
+    assert.deepEqual(counts, [1, 0]);
+    assert.equal(onEscape, null);
+    assert.notEqual(f.view.element.inert, true);
+    focusTile();
+  };
+  await tile.fire('click');
+  assert.equal(dialog.open, true);
+  assert.deepEqual(counts, [1]);
+  assert.equal(f.view.element.inert, true);
+  assert.equal(typeof onEscape, 'function');
+  assert.equal(f.doc.activeElement.textContent, '閉じる');
+  if (via === 'Escape') await onEscape();
+  else await f.doc.activeElement.fire('click');
+  assert.equal(onEscape, null);
+  assert.deepEqual(counts, [1, 0]);
+  assert.equal(dialog.parentNode, null);
+  assert.equal(f.doc.activeElement, tile);
   f.view.setVisible(false);
 });

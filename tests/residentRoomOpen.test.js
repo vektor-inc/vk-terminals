@@ -123,7 +123,7 @@ for (const entry of ['card', 'notification', 'row']) {
     let roomOptions, sidebarOptions;
     const handlers = new Map(), requests = [], callersAtOpen = [], focusedCards = [];
     const context = vm.createContext({
-      document, residentRoomCaller: null, residentRoomView: null, residentSidebar: null, sidebarOpen: true,
+      document, escapeLayers: {}, focusTraps: {}, residentRoomCaller: null, residentRoomView: null, residentSidebar: null, sidebarOpen: true,
       VKIpc: { on: (channel, handler) => handlers.set(channel, handler) }, localStorage: {},
       VKResidentRoomView: { create(options) {
         roomOptions = options; hide.addEventListener('click', options.onHide);
@@ -141,6 +141,8 @@ for (const entry of ['card', 'notification', 'row']) {
     const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
     const factory = source.match(/function createResidentAgentsGroup\([^]*?\n\}/)?.[0];
     assert.ok(factory); vm.runInContext(factory, context); context.createResidentAgentsGroup();
+    assert.equal(roomOptions.escapeLayers, context.escapeLayers);
+    assert.equal(roomOptions.focusTraps, context.focusTraps);
 
     // カードから開いた履歴を残して別の場所へ移り、今回の入口から開く。
     sidebarOptions.openRoom({ id: 'a' }); elsewhere.focus();

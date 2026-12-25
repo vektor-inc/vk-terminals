@@ -3630,7 +3630,7 @@ function createSidebar() {
 // 一覧の組み立てと更新は renderer/residentSidebar.js が持ち、ここでは画面全体の部品（ペイン・確認・編集画面）を渡す。
 function createResidentAgentsGroup() {
   residentRoomView = VKResidentRoomView.create({
-    document, ipc: VKIpc, storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
+    document, ipc: VKIpc, escapeLayers, focusTraps, storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
     onOpen: () => { residentRoomCaller = null; showResidentRoom(); },
     onResume: id => residentSidebar?.resumeFromRoom(id),
     onShowPane: id => residentSidebar?.showPaneFromRoom(id),

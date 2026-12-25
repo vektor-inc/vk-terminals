@@ -48,6 +48,7 @@ const INVOKE_CHANNELS = new Set([
   'resident-agents:read', 'resident-agents:register-presets', 'resident-agents:save', 'resident-agents:remove',
   'resident-agents:stop', 'resident-agents:resume', 'resident-agents:states', 'resident-agents:availability',
   'resident-agents:handoff-pending-add', 'resident-agents:handoff-pending-remove', 'resident-agents:handoff-take-held', 'resident-agents:handoff-send-now', 'resident-agents:handoff-retry', 'resident-agents:handoff-dismiss',
+  'resident-room:attachment-import', 'resident-room:attachment-cancel', 'resident-room:attachment-image',
   'resident-room:response', 'resident-room:delivery-wait-pane', 'resident-room:preview', 'resident-room:dismiss', 'resident-room:show-work-pane', 'resident-room:list', 'resident-room:read', 'resident-room:post', 'resident-room:stop',
   'app:get-config',
   'app:restart-required',

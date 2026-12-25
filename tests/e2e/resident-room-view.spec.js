@@ -5,6 +5,86 @@ const { launchAppAndWait, getFreePort, closeApp } = require('./helpers/electron-
 const { seedRoom } = require('./helpers/resident-room-cli');
 const { readJsonLines } = require('./helpers/resident-pane-access-cli');
 
+// リサイズと倍率の反映を待ち、前の表示領域で測る競合を防ぐ（#813 A22）。
+async function resizeRoomWindow(running, size, zoom = 1) {
+  const content = await running.app.evaluate(({ BrowserWindow }, size) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    // OS のタイトルバーを除いた低い表示領域も、この隔離窓で再現する。
+    window.setMinimumSize(Math.min(600, size[0]), Math.min(400, size[1]));
+    window.webContents.setZoomFactor(1); window.setSize(...size);
+    return window.getContentSize();
+  }, size);
+  await expect.poll(() => running.win.evaluate(() => [innerWidth, innerHeight])).toEqual(content);
+  if (zoom !== 1) {
+    await running.app.evaluate(({ BrowserWindow }, zoom) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(zoom), zoom);
+    // Chromium の倍率適用時は整数画素への丸めがある。
+    await expect.poll(() => running.win.evaluate(({ content, zoom }) =>
+      Math.max(Math.abs(innerWidth - content[0] / zoom), Math.abs(innerHeight - content[1] / zoom)), { content, zoom })).toBeLessThanOrEqual(1);
+  }
+}
+
+async function checkImageDialogLayout(running, postedImage, imageDialog) {
+  const originalSize = await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize());
+  const originalMinimum = await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getMinimumSize());
+  const cases = [
+    { size: [1280, 800], pixels: [1200, 800], nameLength: 18, noScroll: true },
+    { size: [600, 400], pixels: [800, 1200], nameLength: 120, multiple: true, noScroll: true },
+    { size: [600, 400], zoom: 1.2 ** 4, pixels: [1200, 800], nameLength: 30 },
+    { size: [600, 372], pixels: [1200, 800], nameLength: 255, multiple: true },
+    { size: [600, 400], zoom: 1.2, pixels: [1200, 800], nameLength: 255 },
+    { size: [600, 400], zoom: 1.2 ** 2, pixels: [1200, 800], nameLength: 120, multiple: true },
+    { size: [600, 400], pixels: [1170, 2532], nameLength: 18, portrait: true, noScroll: true },
+    { size: [1280, 800], pixels: [1170, 2532], nameLength: 18, portrait: true },
+  ];
+  try {
+    for (const scenario of cases) {
+      await resizeRoomWindow(running, originalSize);
+      await postedImage.click();
+      await expect(imageDialog.locator('img')).toBeVisible();
+      await resizeRoomWindow(running, scenario.size, scenario.zoom);
+      // 実際の拡大表示の中身だけを置換し、データ準備と表示処理を共有する。
+      await imageDialog.evaluate(async (dialog, { pixels, nameLength, multiple }) => {
+        const canvas = document.createElement('canvas'); [canvas.width, canvas.height] = pixels;
+        const image = dialog.querySelector('img'); image.src = canvas.toDataURL(); await image.decode();
+        dialog.querySelector('p').textContent = `画像1（${'長いスクリーンショットのファイル名'.repeat(nameLength).slice(0, nameLength)}.png） 1 / ${multiple ? 2 : 1}`;
+        for (const button of [...dialog.querySelectorAll('button')].slice(0, 2)) button.hidden = !multiple;
+        dialog.scrollTop = 0;
+      }, scenario);
+      const layout = await imageDialog.evaluate(dialog => {
+        const rect = node => { const r = node.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height, bottom: r.bottom }; };
+        return { box: rect(dialog), image: rect(dialog.querySelector('img')), close: rect(dialog.querySelector('button:last-child')),
+          name: rect(dialog.querySelector('p')), actions: rect(dialog.querySelector('.resident-room-actions')),
+          viewport: [innerWidth, innerHeight], scrollHeight: dialog.scrollHeight, clientHeight: dialog.clientHeight };
+      });
+      console.log(`#813 image layout ${JSON.stringify(scenario)}: ${JSON.stringify(layout)}`);
+      expect.soft(layout.image.height, '画像の高さが消えない').toBeGreaterThan(0);
+      expect.soft(layout.image.width, '画像の幅が消えない').toBeGreaterThan(0);
+      expect.soft(Math.abs(layout.box.x * 2 + layout.box.width - layout.viewport[0])).toBeLessThanOrEqual(2);
+      expect.soft(Math.abs(layout.box.y * 2 + layout.box.height - layout.viewport[1])).toBeLessThanOrEqual(2);
+      if (scenario.noScroll) {
+        expect.soft(layout.scrollHeight).toBeLessThanOrEqual(layout.clientHeight + 1);
+        expect.soft(layout.close.bottom).toBeLessThanOrEqual(layout.viewport[1]);
+      }
+      if (scenario.portrait) {
+        // 画像・名前・操作の実幅を超える余分な横幅を作らない。
+        expect.soft(layout.box.width - Math.max(layout.image.width, layout.name.width, layout.actions.width)).toBeLessThanOrEqual(51);
+      }
+      // 画像と閉じるの両方へ実際にスクロールできることを確かめる。
+      await imageDialog.locator('img').scrollIntoViewIfNeeded();
+      await expect.soft(imageDialog.locator('img')).toBeInViewport();
+      const close = imageDialog.getByRole('button', { name: '閉じる', exact: true });
+      await close.scrollIntoViewIfNeeded();
+      await expect(close).toBeInViewport({ ratio: 1 });
+      console.log(`#813 close reached: ${JSON.stringify(await close.boundingBox())}`);
+      await close.click();
+      await expect(imageDialog).toHaveCount(0);
+    }
+  } finally {
+    await resizeRoomWindow(running, originalSize);
+    await running.app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setMinimumSize(...size), originalMinimum);
+  }
+}
+
 for (const engine of ['claude', 'codex']) {
   // @title 相談ルームの画面から常駐と相談する
   // @step カードを Enter で開き押しっぱなしを確認し（Claude は幅600px）、@候補で人が投稿する。常駐の返事を同じスレッドへ投稿し、スレッドを止める。
@@ -71,14 +151,58 @@ for (const engine of ['claude', 'codex']) {
       await input.fill('@相談');
       await room.getByRole('option', { name: '相談役A', exact: true }).click();
       await expect(input).toHaveValue('@相談役A ');
+      // ボタン・ドロップ・画像だけの貼り付けを、隔離HOMEの実際の取り込み経路へ通す。
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAUElEQVR4nO3PsQkAAAzDsPz/dHpFliLwbFCaTBvvu94DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAAcuOzw4j9XSHcAAAAASUVORK5CYII=', 'base64');
+      await room.locator('input[type="file"]').setInputFiles({ name: 'screenshot.png', mimeType: 'image/png', buffer: png });
+      await expect(room.locator('.resident-room-draft-image')).toHaveCount(1);
+      for (const kind of ['drop', 'paste']) {
+        await room.locator(kind === 'drop' ? '.resident-room-detail' : 'textarea').evaluate((node, [kind, encoded]) => {
+          const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+          const transfer = new DataTransfer(); transfer.items.add(new File([bytes], 'clipboard.png', { type: 'image/png' }));
+          const event = kind === 'drop' ? new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }) : new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer });
+          node.dispatchEvent(event);
+        }, [kind, png.toString('base64')]);
+        await expect(room.locator('.resident-room-draft-image')).toHaveCount(2);
+        await room.getByRole('button', { name: '画像2（clipboard.png）の添付を取り消す', exact: true }).click();
+        await expect(room.locator('.resident-room-draft-image')).toHaveCount(1);
+      }
+      // #813/#787 実画面の低い窓で、カードから開いた添付と送信へスクロールで届く。
+      await resizeRoomWindow(running, [600, 400]);
+      for (const control of [input, room.locator('.resident-room-draft-image').first(), room.getByRole('button', { name: '送信', exact: true })]) {
+        await control.scrollIntoViewIfNeeded(); await expect(control).toBeInViewport();
+      }
+      await resizeRoomWindow(running, [1280, 800]);
       await input.fill('@相談役A 人からの相談です'); await room.getByRole('button', { name: '送信', exact: true }).click();
       await expect(room.locator('article')).toHaveCount(1);
+      const postedImage = room.getByRole('button', { name: '画像1（screenshot.png）を拡大', exact: true });
+      await expect(postedImage.locator('img')).toBeVisible();
+      // #813 E1: Esc は背後のサイドバーへ渡さず、両方の閉じ方で元の画像へ戻す。
+      const imageDialog = win.getByRole('dialog', { name: '添付画像の拡大' });
+      for (const via of ['Escape', '閉じる']) {
+        await postedImage.click();
+        await expect(imageDialog.locator('img')).toBeVisible();
+        if (via === 'Escape') await win.keyboard.press('Escape');
+        else await imageDialog.getByRole('button', { name: '閉じる', exact: true }).click();
+        await expect(imageDialog).toHaveCount(0);
+        await expect(postedImage).toBeFocused();
+        expect(await win.evaluate(() => sidebarOpen)).toBe(true);
+      }
+      // #813 E2・E3・A21・U28: 同じ相談データで通常・低い画面・縦長画像を測る。
+      await checkImageDialogLayout(running, postedImage, imageDialog);
+      // 常駐にも画像の場所が返ることを偽CLIの実際のMCP経由で確かめる。
+      const imageResults = path.join(tmpHome, 'room-results.json'); fs.rmSync(imageResults, { force: true });
+      const imageThread = await win.evaluate(async () => (await VKIpc.invoke('resident-room:list')).threads[0].id);
+      fs.writeFileSync(path.join(tmpHome, 'trigger.json'), JSON.stringify({ as: '相談役A', steps: [{ tool: 'read_room_thread', args: { thread: imageThread } }] }));
+      let readImages;
+      await expect.poll(() => { try { readImages = JSON.parse(fs.readFileSync(imageResults, 'utf8')); return readImages[1]?.body?.messages?.[0]?.attachments?.[0]?.path; } catch { return null; } }).toBeTruthy();
+      expect(readImages[1].body.messages[0].attachments[0].path.startsWith(path.join(tmpHome, '.vk-terminals/resident-agents/room-attachments') + path.sep)).toBe(true);
+
       await expect.poll(() => readJsonLines(path.join(tmpHome, 'room-received.jsonl')).some(item => item.name === '相談役A' && item.text.includes('人からの相談です')), { timeout: 60000 }).toBe(true);
       await run('調査の返事です', true);
       await expect(room.locator('article')).toHaveCount(2, { timeout: 30000 });
       await expect(room.locator('article .resident-room-message-text')).toHaveText(['@相談役A 人からの相談です', '調査の返事です']);
       // #785 R1: ブラウザなしの低いウィンドウでも、通知先と入力欄を見せて外枠を保つ。
-      await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1280, 480));
+      await resizeRoomWindow(running, [1280, 480]);
       const lowWindowRequest = await win.evaluate(async () => ({ threadId: (await VKIpc.invoke('resident-room:list')).threads[0].id, seq: 2 }));
       await running.app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.send('resident-room:open-message', value), lowWindowRequest);
       await expect(input).toBeFocused();
@@ -102,7 +226,7 @@ for (const engine of ['claude', 'codex']) {
         ipcMain.on('resident-room:visible', (_event, value) => { globalThis.a15RoomVisible = value; });
       });
       await win.evaluate(() => setInternalBrowserOpen(false));
-      await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1080, 900));
+      await resizeRoomWindow(running, [1080, 900]);
       for (const alreadyOpen of [false, true]) {
         if (!alreadyOpen) await room.getByRole('button', { name: '相談ルームをしまう' }).click();
         // ウィンドウの最小幅を変えず、表示の拡大で正規の全面表示に入る。

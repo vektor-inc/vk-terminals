@@ -207,7 +207,7 @@ test('起動時の指示文: 入口が使えるときだけ相談ルームの使
 test('人の入口（IPC）: 一覧・読み取り・投稿・スレッド停止は、常駐の定義の IPC と同じ送信元の確認を通す。preload の許可リストにあり、変更の通知を画面へ流す', async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const preload = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
-  for (const channel of ['list', 'read', 'post', 'stop', 'preview', 'dismiss']) {
+  for (const channel of ['list', 'read', 'post', 'stop', 'preview', 'dismiss', 'attachment-import', 'attachment-cancel', 'attachment-image']) {
     const start = main.indexOf(`ipcMain.handle('resident-room:${channel}'`);
     assert.ok(start > 0, `${channel} のハンドラ`);
     assert.ok(main.slice(start, start + 200).includes('assertResidentDefinitionSender(event);'), `${channel} は送信元を確かめる`);
@@ -216,7 +216,7 @@ test('人の入口（IPC）: 一覧・読み取り・投稿・スレッド停止
   const visibleStart = main.indexOf("ipcMain.on('resident-room:visible'");
   assert.ok(main.slice(visibleStart, visibleStart + 200).includes('assertResidentDefinitionSender(event);'));
   // 人の投稿の発言者は、呼び出し側の申告ではなく、人と決まっている。
-  assert.match(main, /residentRoom\.post\(\{ author: \{ kind: 'human' \}, threadId: request\.threadId \?\? undefined, text: request\.text \}\)/);
+  assert.match(main, /residentRoom\.post\(\{ author: \{ kind: 'human' \}, threadId: request\.threadId \?\? undefined, text: request\.text, attachmentIds: request\.attachmentIds \}\)/);
   assert.ok(preload.includes("'resident-room:changed'") && main.includes("win.webContents.send('resident-room:changed'"));
   assert.ok(main.includes('room: residentRoom,'), '常駐の入口へ相談ルームを渡している');
 });

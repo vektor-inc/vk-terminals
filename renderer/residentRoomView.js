@@ -27,7 +27,7 @@
     }
     return request;
   }
-  function create({ document, ipc, storage, onOpen, onHide, confirmStop, onResume = () => {}, onShowPane = () => {}, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
+  function create({ document, ipc, storage, onOpen, onHide, confirmStop, escapeLayers, focusTraps, onResume = () => {}, onShowPane = () => {}, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
     const el = (tag, className = '', text = '') => {
       const node = document.createElement(tag);
       node.className = className;
@@ -54,6 +54,10 @@
     try { guideSeen = !!storage?.getItem(GUIDE_KEY); } catch (_) { /* 保存を読めない環境ではこの起動の間だけ覚える。 */ }
     let agentStates = new Map();
     const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), replyFailures = new Map(), responseFailures = new Map(), messageNodes = new Map();
+    const imageDrafts = new Map(), imageLoading = new Map(), imageErrors = new Map(), imagePendingCounts = new Map();
+    let imageModalOpen = false, imagesRestored = false;
+    const draftImages = id => imageDrafts.get(id) || [];
+    const hasDraft = id => !!(drafts.get(id) || draftImages(id).length || imageLoading.get(id));
     const firstUnreadBeforePost = new Map();
     try { const raw = storage?.getItem(READ_KEY); read = raw ? JSON.parse(raw) : null; } catch (_) { read = {}; } // 保存が禁止・破損でも画面を使えるようにする。
     function persist() { try { storage?.setItem(READ_KEY, JSON.stringify(read)); } catch (_) { /* 保存できない場合もメモリでは既読を保つ。 */ } }
@@ -75,6 +79,7 @@
     detailHeader.append(back, title, stop);
     const alert = el('p', 'resident-room-error'); alert.setAttribute('role', 'alert'); alert.hidden = true;
     const band = el('div', 'resident-room-band'); band.hidden = true;
+    let startNewButton = null;
     const messages = el('div', 'resident-room-messages'); messages.tabIndex = 0;
     messages.append(el('p', '', '読み込んでいます…'));
     const jump = button('', () => { bottom(); markRead(); }); jump.hidden = true;
@@ -88,13 +93,23 @@
     const actions = el('div', 'resident-room-actions');
     const submit = button('送信', () => post());
     const shortcut = el('span', 'resident-room-hint', /Mac/.test(globalThis.navigator?.platform || '') ? '⌘ + Enter で送信' : 'Ctrl + Enter で送信');
-    actions.append(submit, shortcut); compose.append(label, suggestionList, input, hint, actions);
+    const imagePicker = el('input'); imagePicker.type = 'file'; imagePicker.accept = 'image/png,image/jpeg'; imagePicker.multiple = true; imagePicker.hidden = true;
+    const attach = button('画像を添付', () => imagePicker.click());
+    attach.title = 'PNG・JPEGを添付します。ドラッグや画像だけの貼り付けも使えます。1枚10 MB、4枚・合計20 MBまで。';
+    const draftGallery = el('div', 'resident-room-draft-images');
+    const stoppedImageNote = el('p', 'resident-room-draft');
+    const imageAlert = el('p', 'resident-room-error'); imageAlert.setAttribute('role', 'alert'); imageAlert.hidden = true;
+    const imageStatus = el('p', 'resident-room-hint'); imageStatus.setAttribute('role', 'status'); imageStatus.hidden = true;
+    const dropHint = el('div', 'resident-room-drop-hint'); dropHint.hidden = true;
+    dropHint.append(el('strong', '', 'ここで離すと、返事に画像を添付します'), el('span', 'resident-room-hint', 'まだ送信はされません'));
+    actions.append(submit, shortcut, attach);
     compose.addEventListener('submit', event => { event.preventDefault(); post(); });
     const cardStatus = el('div', 'resident-room-card-status'); cardStatus.hidden = true; cardStatus.setAttribute('role', 'status');
     const addRecipient = button('', () => {
       const agent = currentCardAgent();
       if (composing || selected !== null || !agent) return;
-      if (M.cardDraft(input.value, agent.name, automaticDraft, agents).add) {
+      // 案内後に画像を取り消したり読み込みが失敗しても、宛先追加は実行する。
+      if (offerRecipient && !M.hasRecipient(input.value, agent.name, agents)) {
         input.value = `@${agent.name} ` + input.value; drafts.set(null, input.value);
         automaticDraft = '';
       }
@@ -109,8 +124,8 @@
     const context = el('div', 'resident-room-compose-context');
     context.append(cardStatus, recipientGroup);
     const field = el('div', 'resident-room-compose-field');
-    field.append(label, suggestionList, input);
-    compose.replaceChildren(context, field, hint, actions);
+    field.append(label, suggestionList, input, dropHint);
+    compose.replaceChildren(context, field, hint, draftGallery, imageAlert, imageStatus, imagePicker, actions);
     detail.append(detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, notice, layout);
     const row = el('div', 'resident-room-row'); row.hidden = true;
     const rowButton = button('相談ルーム', onOpen, 'resident-room-open'); rowButton.id = 'resident-room-open';
@@ -126,6 +141,161 @@
 
     async function invoke(channel, value) {
       try { return await ipc.invoke(channel, value); } catch (error) { return { ok: false, message: `読み書きできませんでした。${error.message}` }; }
+    }
+    function canAttach() {
+      return visible && selected !== undefined && !loadFailed && !compose.hidden && !sending.has(selected) && !M.blocked(current) && result?.ok === true && result.draftAttachments !== null;
+    }
+    function renderDraftImages(closed = M.blocked(current)) {
+      const images = draftImages(selected);
+      const key = JSON.stringify([selected, images.map(image => image.id), sending.has(selected)]);
+      updateContent(draftGallery, key, () => images.map((image, index) => {
+        const card = el('div', 'resident-room-draft-image');
+        const preview = el('img'); preview.src = image.thumbnail; preview.alt = ''; preview.width = 120; preview.height = 72;
+        const caption = el('span', '', `画像${index + 1}`), name = el('span', 'resident-room-image-name', image.name);
+        const remove = button('×', async () => {
+          const id = selected;
+          remove.disabled = true;
+          const response = await invoke('resident-room:attachment-cancel', image.id);
+          if (!response.ok) { imageErrors.set(id, response.message); remove.disabled = false; }
+          else {
+            imageDrafts.set(id, draftImages(id).filter(item => item.id !== image.id));
+            announce(`画像${index + 1}の添付を取り消しました。残り ${draftImages(id).length} 枚`);
+          }
+          if (selected !== id) return;
+          renderComposer();
+          const buttons = draftGallery.querySelectorAll?.('button') || [];
+          (buttons[Math.min(index, buttons.length - 1)] || (M.blocked(current) ? startNewButton : input)).focus();
+        }, 'settings-secondary-button resident-room-image-remove');
+        remove.disabled = sending.has(selected);
+        remove.setAttribute('aria-label', `画像${index + 1}（${image.name}）の添付を取り消す`);
+        card.append(preview, caption, name, remove); return card;
+      }));
+      draftGallery.hidden = !images.length;
+      if (closed && images.length) {
+        setText(stoppedImageNote, `添付した画像 ${images.length} 枚（未送信）`);
+        if (stoppedImageNote.parentNode !== band) band.insertBefore(stoppedImageNote, startNewButton);
+        if (draftGallery.parentNode !== band) band.insertBefore(draftGallery, startNewButton);
+      } else {
+        stoppedImageNote.remove();
+        if (draftGallery.parentNode !== compose) compose.insertBefore(draftGallery, imageAlert);
+      }
+      setText(imageAlert, imageErrors.get(selected) || ''); setHidden(imageAlert, !imageErrors.get(selected));
+      setText(imageStatus, imageLoading.get(selected) ? '画像を読み込んでいます…' : ''); setHidden(imageStatus, !imageLoading.get(selected));
+    }
+    async function importImages(files, origin) {
+      if (!canAttach()) return;
+      const id = selected;
+      // File はイベント中に取得し、スレッドごとの待ち行列で順番を保つ。
+      const previous = imageLoading.get(id) || Promise.resolve();
+      const accepted = files.slice(0, Math.max(0, 4 - draftImages(id).length - (imagePendingCounts.get(id) || 0)));
+      const overflow = accepted.length < files.length;
+      imagePendingCounts.set(id, (imagePendingCounts.get(id) || 0) + accepted.length);
+      const reads = accepted.map(file => {
+        if (file.size > 10 * 1024 * 1024) return Promise.resolve({ name: file.name, error: '10 MBを超えています。縮小してから添付してください。' });
+        return file.arrayBuffer().then(bytes => ({ name: file.name, bytes: new Uint8Array(bytes) }), () => ({ name: file.name, error: '読み込めませんでした。もう一度添付してください。' }));
+      });
+      const task = previous.then(async () => {
+        const errors = overflow ? ['添付できるのは4枚までです。上限を超えた画像は添付していません。'] : []; let added = 0;
+        for (const read of reads) {
+          try {
+            const item = await read;
+            if (draftImages(id).length >= 4) { errors.push('添付できるのは4枚までです。上限を超えた画像は添付していません。'); continue; }
+            if (item.error) { errors.push(`「${item.name}」は${item.error}`); continue; }
+            const response = await invoke('resident-room:attachment-import', { thread: id, name: item.name, bytes: item.bytes });
+            if (response.ok) { imageDrafts.set(id, [...draftImages(id), response.attachment]); added++; }
+            else errors.push(`「${item.name}」: ${response.message || '画像を読み込めませんでした。もう一度添付してください。'}`);
+          } finally { imagePendingCounts.set(id, imagePendingCounts.get(id) - 1); }
+        }
+        imageErrors.set(id, [imageErrors.get(id), ...errors].filter(Boolean).join('\n'));
+        if (added) announce(`画像を ${added} 枚添付しました。合計 ${draftImages(id).length} 枚`);
+      }).finally(() => {
+        if (imageLoading.get(id) === task) imageLoading.delete(id);
+        if (selected === id) { renderComposer(); (M.blocked(current) ? startNewButton : origin === 'button' ? attach : input)?.focus(); }
+      });
+      if (!imageLoading.has(id)) imageErrors.delete(id);
+      imageLoading.set(id, task); renderComposer();
+      await task;
+    }
+    imagePicker.addEventListener('change', () => { const files = Array.from(imagePicker.files || []); imagePicker.value = ''; importImages(files, 'button'); });
+    input.addEventListener('paste', event => {
+      if (event.clipboardData?.getData('text/plain')) return;
+      const files = Array.from(event.clipboardData?.files || []);
+      if (!files.length || !canAttach()) return;
+      event.preventDefault(); importImages(files, 'paste');
+    });
+    const isFileDrag = event => Array.from(event.dataTransfer?.types || []).includes('Files');
+    detail.addEventListener('dragover', event => {
+      if (!isFileDrag(event) || !canAttach()) return;
+      event.preventDefault(); detail.classList.add('room-drag-over'); dropHint.hidden = false;
+    });
+    detail.addEventListener('dragleave', event => { if (!detail.contains?.(event.relatedTarget)) { detail.classList.remove('room-drag-over'); dropHint.hidden = true; } });
+    detail.addEventListener('drop', event => {
+      detail.classList.remove('room-drag-over'); dropHint.hidden = true;
+      if (!isFileDrag(event) || !canAttach()) return;
+      event.preventDefault();
+      importImages(Array.from(event.dataTransfer.files || []), 'drop');
+      detail.classList.add('room-drop-done'); later(() => detail.classList.remove('room-drop-done'), 400);
+    });
+    document.addEventListener?.('dragenter', event => { if (isFileDrag(event) && canAttach()) detail.classList.add('room-drag-ready'); });
+    const clearDrag = () => { detail.classList.remove('room-drag-ready', 'room-drag-over'); dropHint.hidden = true; };
+    document.addEventListener?.('drop', clearDrag);
+    document.addEventListener?.('dragend', clearDrag);
+    document.addEventListener?.('dragleave', event => { if (!event.relatedTarget) clearDrag(); });
+    function renderMessageImages(entry, message, thread) {
+      if (!message.attachments?.length) return;
+      if (!entry.images) { entry.images = el('div', 'resident-room-sent-images'); entry.article.insertBefore(entry.images, entry.notes); entry.imageNodes = new Map(); }
+      message.attachments.forEach((image, index) => {
+        let tile = entry.imageNodes.get(image.id);
+        if (!tile) {
+          tile = button('', () => expandImage(thread, message, index, tile), 'settings-secondary-button resident-room-sent-image');
+          tile.setAttribute('aria-label', `画像${index + 1}（${image.name}）を拡大`);
+          tile.classList.add('image-unavailable');
+          tile.append(el('span', '', `画像${index + 1}（${image.name}）`));
+          const card = el('div');
+          card.append(tile, el('span', 'resident-room-sent-image-caption', `画像${index + 1}`));
+          entry.images.append(card); entry.imageNodes.set(image.id, tile);
+        }
+        if (tile.imageLoaded || tile.imagePending) return;
+        tile.imagePending = true;
+        invoke('resident-room:attachment-image', { thread, seq: message.seq, id: image.id }).then(response => {
+          tile.imagePending = false;
+          if (response.ok) {
+            const preview = el('img'); preview.src = response.data; preview.alt = `画像${index + 1}（${image.name}）`; preview.width = 200; preview.height = 128;
+            preview.addEventListener('error', () => { tile.imageLoaded = false; tile.classList.add('image-unavailable'); setText(tile, `画像を読み込めません（${image.name}）`); });
+            tile.replaceChildren(preview); tile.classList.remove('image-unavailable'); tile.imageLoaded = true;
+          } else setText(tile, `${response.missing ? '画像が見つかりません' : '画像を読み込めません'}（${image.name}）`);
+        });
+      });
+    }
+    async function expandImage(thread, message, index, origin) {
+      if (imageModalOpen) return;
+      imageModalOpen = true; reportVisibility();
+      const dialog = el('dialog', 'resident-room-image-dialog');
+      const name = el('p'), image = el('img'), error = el('p', 'resident-room-error'); error.setAttribute('role', 'alert');
+      image.addEventListener('error', () => { image.hidden = true; setText(error, '画像を読み込めません'); });
+      const navigation = el('div', 'resident-room-actions');
+      let revision = 0;
+      const show = async () => {
+        const token = ++revision, meta = message.attachments[index];
+        setText(name, `画像${index + 1}（${meta.name}） ${index + 1} / ${message.attachments.length}`);
+        image.alt = name.textContent; image.hidden = true; setText(error, '');
+        const response = await invoke('resident-room:attachment-image', { thread, seq: message.seq, id: meta.id, full: true });
+        if (token !== revision) return;
+        if (response.ok) { image.src = response.data; image.hidden = false; }
+        else setText(error, response.missing ? '画像が見つかりません' : '画像を読み込めません');
+      };
+      const closeImage = button('閉じる', () => dialog.close());
+      navigation.append(button('前の画像', () => { index = (index + message.attachments.length - 1) % message.attachments.length; show(); }), button('次の画像', () => { index = (index + 1) % message.attachments.length; show(); }), closeImage);
+      if (message.attachments.length === 1) { navigation.children[0].hidden = true; navigation.children[1].hidden = true; }
+      dialog.setAttribute('aria-label', '添付画像の拡大');
+      dialog.append(name, image, error, navigation); document.body.append(dialog);
+      // 背後のサイドバーが Esc の標準動作を止めないよう、共通の最前面レイヤーで受ける。
+      const unregisterEscape = escapeLayers.register(() => dialog.close());
+      dialog.addEventListener('close', () => { unregisterEscape(); releaseFocusTrap(); revision++; dialog.remove(); imageModalOpen = false; reportVisibility(); origin.focus(); });
+      dialog.showModal();
+      // 共通管理に登録し、拡大中はアプリ内ブラウザのページも隠す。
+      const releaseFocusTrap = focusTraps.activate(dialog, { initialFocus: closeImage });
+      show();
     }
     function syncSidebar() {
       const delayCount = threads.reduce((sum, t) => sum + (t.deliveryWaitCount || 0), 0);
@@ -180,7 +350,7 @@
     function bottom() { messages.scrollTop = messages.scrollHeight; jump.hidden = true; scrollPosition = messages.scrollTop; followBottom = true; }
     // モーダルと全面ブラウザの背後は、寸法が残っていても見ている扱いにしない。
     function isThreadVisible() {
-      return visible && !reopenPending && current && currentId === current.id && !loadFailed
+      return visible && !imageModalOpen && !reopenPending && current && currentId === current.id && !loadFailed
         && !section.closest?.('[inert]') && (!messages.getClientRects || messages.getClientRects().length > 0);
     }
     function markRead() {
@@ -264,19 +434,23 @@
       const showBand = closed || current?.limitReached;
       band.hidden = !showBand;
       updateContent(band, JSON.stringify([current?.id, closed, showBand, current?.stopped, current?.limitReachedAtRounds, current?.maxRounds, drafts.get(selected)]), () => {
+        startNewButton = null;
         if (!showBand) return [];
         if (!closed) return [el('p', '', '常駐同士の会話は終了しました。要返事のある常駐への返事は届きます。')];
         const nodes = [el('p', '', current.stopped ? 'このスレッドは止めました。以後の発言は記録だけで、誰にも届きません。続ける場合は、新しいスレッドを始めてください。' : `常駐同士の会話は終了しました（上限 ${current.limitReachedAtRounds || current.maxRounds} 往復）。続ける場合は、新しいスレッドを始めてください。`)];
         if (drafts.get(selected)) nodes.push(el('p', 'resident-room-draft', `下書き（未送信）: ${drafts.get(selected)}`));
-        nodes.push(button(NEW, () => { clearCard(); select(null); })); return nodes;
+        startNewButton = button(NEW, () => { clearCard(); select(null); });
+        nodes.push(startNewButton); return nodes;
       });
-      if (closed && focusedInput) band.querySelector('button')?.focus();
+      if (closed && focusedInput) startNewButton?.focus();
       setText(title, current?.title || NEW);
       messages.setAttribute('aria-label', current ? `スレッド「${current.title}」の発言` : '新しいスレッド');
       setText(label, current ? `「${current.title}」への返事` : NEW);
       const value = drafts.get(selected) || ''; if (!composing && input.value !== value) input.value = value;
       input.readOnly = sending.has(selected); compose.setAttribute('aria-busy', input.readOnly ? 'true' : 'false');
-      submit.setAttribute('aria-disabled', input.readOnly ? 'true' : 'false'); setText(submit, input.readOnly ? '送信中…' : '送信');
+      const loading = !!imageLoading.get(selected);
+      attach.disabled = input.readOnly;
+      submit.setAttribute('aria-disabled', input.readOnly || loading ? 'true' : 'false'); setText(submit, input.readOnly ? '送信中…' : '送信');
       // 状態が変わった発言に、以前の保存失敗を残さない。
       const replyFailure = replyFailures.get(selected);
       if (replyFailure && current?.messages.find(item => item.seq === replyFailure.seq)?.userReplyState !== replyFailure.state) replyFailures.delete(selected);
@@ -288,6 +462,8 @@
         }
         if (!responseErrors.size) responseFailures.delete(selected);
       }
+      if (!canAttach()) clearDrag();
+      renderDraftImages(closed);
       updateHint(); showFailure([failures.get(selected), stopFailures.get(selected), replyFailures.get(selected)?.message, ...[...(responseFailures.get(selected)?.values() || [])].map(f => f.message)].filter(Boolean).join('\n'));
     }
     // 確認中は読まず、最後に確定した案内だけを入力の静穏後に知らせる。
@@ -618,6 +794,7 @@
           previousDay = day;
           continue;
         }
+        renderMessageImages(entry, message, thread.id);
         renderReply(entry, message, thread);
         renderNoReply(entry, message, thread);
         renderDeliveryWait(entry, message, thread, !entry.waitInitialized); entry.waitInitialized = true;
@@ -657,6 +834,10 @@
       if (token !== generation) { requestRefresh(); return; }
       result = next;
       if (next.ok) {
+        if (!imagesRestored && next.draftAttachments !== null) {
+          for (const image of next.draftAttachments || []) imageDrafts.set(image.thread, [...draftImages(image.thread), image]);
+          imagesRestored = true;
+        }
         threads = next.threads; read = M.reconcileRead(threads, read);
         for (const id of responseFailures.keys()) if (!threads.some(thread => thread.id === id)) responseFailures.delete(id);
         for (const id of replyFailures.keys()) if (!threads.some(thread => thread.id === id)) replyFailures.delete(id);
@@ -675,7 +856,7 @@
         if (focusPending) { focusPending = false; messages.querySelector('button')?.focus({ preventScroll: true }); }
         return;
       }
-      if (selected === undefined || (selected === null && !explicitNew && !drafts.get(null)) || (selected && !threads.some(t => t.id === selected))) {
+      if (selected === undefined || (selected === null && !explicitNew && !hasDraft(null)) || (selected && !threads.some(t => t.id === selected))) {
         // 消えた通知先の発言番号を、切り替え先へ持ち越さない。
         selected = threads[0]?.id || null; targetSeq = null;
       }
@@ -758,7 +939,7 @@
       if (focusedAction && !cardStatus.contains(document.activeElement)) (cardStatus.querySelector(`[data-room-action="${focusedAction}"]`) || input).focus();
       // 案内はカード操作でだけ開始し、終了後は入力中に出し直さない。
       const draft = drafts.get(null) || '';
-      if (!agent || !draft || M.hasRecipient(draft, agent.name, agents)) offerRecipient = false;
+      if (!agent || !hasDraft(null) || M.hasRecipient(draft, agent.name, agents)) offerRecipient = false;
       const add = selected === null && offerRecipient;
       setHidden(addRecipient, !add); setHidden(recipientGroup, !add);
       setText(recipientNote, add ? `書きかけの文を残しています。宛先に ${agent.name} は入っていません。` : '');
@@ -769,7 +950,10 @@
       if (composing) { pendingCard = agent; return; }
       cardAgent = agent;
       const before = drafts.get(null) || '';
-      const next = M.cardDraft(before, agent.name, automaticDraft, agents);
+      // 添付済み・読み込み中の画像も、手入力と同じく宛先を自動変更しない。
+      const next = draftImages(null).length || imageLoading.get(null)
+        ? { text: before, add: !M.hasRecipient(before, agent.name, agents) }
+        : M.cardDraft(before, agent.name, automaticDraft, agents);
       offerRecipient = next.add;
       if (next.text !== before) automaticDraft = next.text;
       drafts.set(null, next.text);
@@ -815,13 +999,15 @@
     }
     async function post() {
       const id = selected ?? null, text = input.value, token = generation;
-      if (!text.trim() || sending.has(id) || M.blocked(current) || !visible) return;
+      if ((!text.trim() && !draftImages(id).length) || imageLoading.get(id) || sending.has(id) || M.blocked(current) || !visible) return;
       drafts.set(id, text); sending.add(id); failures.delete(id); renderComposer(); closeOptions();
-      const response = await invoke('resident-room:post', { ...(id ? { threadId: id } : {}), text });
+      const attachmentIds = draftImages(id).map(image => image.id);
+      const response = await invoke('resident-room:post', { ...(id ? { threadId: id } : {}), text, ...(attachmentIds.length ? { attachmentIds } : {}) });
       sending.delete(id);
       if (response.ok) {
         if (id === null) { clearCard(); automaticDraft = ''; }
         if (drafts.get(id) === text) drafts.delete(id);
+        imageDrafts.delete(id); imageErrors.delete(id);
         // 自分の発言だけ既読に足す。先行する他者の新着は残す。
         if (!read) read = {};
         // 既読件数を増やしても、返事より前に残った最初の未読の位置は動かさない。
@@ -834,7 +1020,9 @@
           // 未読が残っていなければ、送った返事が見える末尾へ移す。
           if (!firstUnreadBeforePost.has(response.thread)) followBottom = true;
         }
-      } else failures.set(id, response.message || '投稿できませんでした。');
+      } else if (!text.trim() && attachmentIds.length && response.message?.startsWith('画像だけでは')) {
+        failures.delete(id); imageErrors.set(id, response.message); if (selected === id) input.focus();
+      } else { failures.set(id, response.message || '送信できませんでした。文章と画像は残っています。もう一度送信してください。'); if (!text.trim()) input.focus(); }
       if (visible && generation === token) renderComposer();
       requestRefresh();
     }
@@ -848,7 +1036,7 @@
       const response = await invoke('resident-room:stop', id); stop.disabled = false;
       if (response.ok) stopFailures.delete(id); else stopFailures.set(id, response.message);
       if (visible && token === generation) {
-        if (response.ok) { if (current) current.stopped = true; renderComposer(); band.querySelector('button')?.focus(); announce('スレッドを止めました'); }
+        if (response.ok) { if (current) current.stopped = true; renderComposer(); startNewButton?.focus(); announce('スレッドを止めました'); }
         else renderComposer();
       }
       requestRefresh();

@@ -250,9 +250,7 @@
       if (!message.attachments?.length) return;
       if (!entry.images) {
         entry.images = el('div', 'resident-room-sent-images'); entry.imageNodes = new Map();
-        // 画像だけの発言は、吹き出しの位置に置いて時刻を横に並べる。
-        if (entry.body?.hidden) entry.line.insertBefore(entry.images, entry.side);
-        else entry.article.insertBefore(entry.images, entry.notes);
+        entry.article.insertBefore(entry.images, entry.notes);
       }
       message.attachments.forEach((image, index) => {
         let tile = entry.imageNodes.get(image.id);
@@ -831,8 +829,6 @@
       const side = el('div', 'resident-room-side');
       entry.waitMark = el('span'); entry.waitMark.hidden = true; entry.waitMark.setAttribute('aria-hidden', 'true');
       side.append(entry.waitMark, at);
-      body.hidden = !body.children.length;
-      entry.body = body; entry.line = line; entry.side = side;
       line.append(body, side); article.append(meta, line, notes);
       return entry;
     }

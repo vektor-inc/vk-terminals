@@ -178,6 +178,7 @@ let internalBrowserOverlayFocusOrigin = null;
 // 常駐エージェントのグループ（createResidentAgentsGroup で作る）。レイアウトの同期など、作る前から呼ばれうる関数が参照するため、先頭で宣言する。
 let residentSidebar = null;
 let residentRoomView = null;
+let residentRoomCaller = null;
 let internalBrowserHasPage = false;
 let internalBrowserChoice = null;
 let unregisterInternalBrowserEscape = null;
@@ -329,7 +330,7 @@ function animateLayoutChange(update, { direction = 'enter', shouldAnimate = () =
 let sidebarFocusSettledOnClose = false;
 // 今の開閉が、利用者がその場でサイドバーを閉じる・開く操作（setSidebarOpen の userInitiated）によるものか。
 let sidebarToggledByUser = false;
-// 今の開閉の、中にあったフォーカスの行き先を呼び出し元が決めるか（setSidebarOpen の focusDecidedByCaller。カードから常駐を表示するとき）。
+// 今の開閉の、中にあったフォーカスの行き先を呼び出し元が決めるか（setSidebarOpen の focusDecidedByCaller。ペイン表示ボタンから常駐を表示するとき）。
 // 決めるなら、ここでは動かさない（メニューボタンを経由して二度動かさない）。
 let sidebarFocusDecidedByCaller = false;
 function syncSidebarInert(aside, overlay) {
@@ -3630,16 +3631,20 @@ function createSidebar() {
 function createResidentAgentsGroup() {
   residentRoomView = VKResidentRoomView.create({
     document, ipc: VKIpc, escapeLayers, focusTraps, storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
-    onOpen: showResidentRoom,
-    onHide: () => { hideResidentPane({ focus: 'caller' }); if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
+    onOpen: () => { residentRoomCaller = null; showResidentRoom(); },
+    onResume: id => residentSidebar?.resumeFromRoom(id),
+    onShowPane: id => residentSidebar?.showPaneFromRoom(id),
+    onHide: () => { hideResidentPane({ focus: 'caller' }); if (residentRoomCaller && residentSidebar?.focusCard(residentRoomCaller)) { residentRoomCaller = null; return; } if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
     confirmStop: () => openResidentStopConfirmDialog('このスレッドを止めますか？まだ届いていない発言は届かなくなり、以後の発言は記録だけで、誰にも届きません。止めたスレッドは再開できません。', { label: 'スレッドを止める確認', action: '止める' }),
     announce: text => residentSidebar?.announce(text),
   });
-  VKIpc.on('resident-room:open-message', request => { showResidentRoom(); residentRoomView.openMessage(request); });
+  // 通知から開くときは、以前のカードをフォーカスの戻し先にしない。
+  VKIpc.on('resident-room:open-message', request => { residentRoomCaller = null; showResidentRoom(); residentRoomView.openMessage(request); });
   residentSidebar = createResidentSidebar({
     document,
     ipc: VKIpc,
     getPane: residentPaneSnapshot,
+    openRoom: agent => { residentRoomCaller = agent.id; showResidentRoom(); residentRoomView.openAgent(agent); },
     onRoomSync: snapshot => residentRoomView.syncSidebar(snapshot),
     getShownPaneId: () => (paneFocusMode?.resident ? paneFocusMode.selectedId : null),
     showPane: paneId => showResidentPane(paneId),
@@ -7059,7 +7064,7 @@ function renderLeaf(node) {
     <span class="pane-cwd" title="${escAttr(cwd)}">${escText(cwd)}</span>
     <div class="pane-actions">
       <span class="pane-badge auto-input-badge" hidden></span>
-      ${isResident ? `<button class="btn btn-resident-hide" title="${escAttr(residentHideLabel)}" aria-label="${escAttr(residentHideLabel)}">${paneIconSvg('minimize')}<span class="btn-resident-hide-label">しまう</span></button>` : `
+      ${isResident ? `<button class="btn btn-resident-room">相談ルームで話す</button><button class="btn btn-resident-hide" title="${escAttr(residentHideLabel)}" aria-label="${escAttr(residentHideLabel)}">${paneIconSvg('minimize')}<span class="btn-resident-hide-label">しまう</span></button>` : `
       <button class="btn btn-focus-mode" title="${focusModeLabel}" aria-label="${focusModeLabel}" aria-pressed="${paneFocusMode ? 'true' : 'false'}">${paneIconSvg(paneFocusMode ? 'minimize' : 'maximize')}</button>
       <button class="btn btn-stash" title="サイドバーに格納" aria-label="サイドバーに格納">${paneIconSvg('panel-left-close')}</button>
       <span class="pane-actions-sep" aria-hidden="true"></span>
@@ -7108,6 +7113,10 @@ function renderLeaf(node) {
     el.appendChild(room);
   }
 
+  header.querySelector('.btn-resident-room')?.addEventListener('click', () => {
+    const agent = residentSidebar?.definitionForTermId(t.termId);
+    if (agent) { residentRoomCaller = agent.id; showResidentRoom(); residentRoomView.openAgent(agent); }
+  });
   header.querySelector('.btn-resident-hide')?.addEventListener('click', e => {
     e.stopPropagation();
     hideResidentPane({ focus: 'auto', userInitiated: true });

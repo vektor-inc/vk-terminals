@@ -14,6 +14,8 @@
 
 - [ 機能追加 ] 相談ルームの配達待ちの理由・経過時間と常駐ペインへの操作を表示し、5分を超えた未配達を一覧・サイドバーと通知で知らせる機能を追加（[#796](https://github.com/vektor-inc/vk-terminals/issues/796)）
 
+- [ 仕様変更 ] 常駐エージェントのカードから相談ルームの新規入力と最近の相談を開き、常駐ペインは専用ボタンから表示する方式に変更（[#787](https://github.com/vektor-inc/vk-terminals/issues/787)）
+
 - [ 仕様変更 ] 常駐ペインでは編集やサブエージェントの起動をせず、作業は作業ペインで行い、開始報告と結論を相談ルームへ投稿する方式に変更（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
 
 - [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）

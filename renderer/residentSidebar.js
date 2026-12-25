@@ -25,7 +25,7 @@
 
   const TEXT = Object.freeze({
     label: '常駐エージェント（β）',
-    empty: '常駐エージェントはまだありません。名前・役割・ペルソナを決めると、専用のペインで動かし続けられます。',
+    empty: '常駐エージェントはまだありません。名前・役割・ペルソナを決めると、相談ルームで話しかけられます。',
     add: '常駐エージェントを追加',
     reload: '再読み込み',
     windows: 'Windows では常駐エージェントを利用できません。',
@@ -176,7 +176,7 @@
    * @returns {object} section と、読み込み・更新・状態反映の操作
    */
   function createResidentSidebar(deps) {
-    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {}, focusFallback = () => {}, onRoomSync = () => {} } = deps;
+    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {}, focusFallback = () => {}, onRoomSync = () => {}, openRoom = () => {} } = deps;
     const view = {
       loaded: false, definitions: [], readError: '', availability: { supported: true, reason: null },
       states: new Map(), operations: new Map(), failures: new Map(), keys: new Map(), reasons: new Map(),
@@ -311,9 +311,16 @@
       if (sub.text) setAttr(entry.main, 'aria-describedby', entry.sub.id);
       else entry.main.removeAttribute('aria-describedby');
       const openable = !!pane;
-      setAttr(entry.main, 'aria-disabled', openable ? 'false' : 'true');
+      setAttr(entry.main, 'aria-disabled', key === 'inactive' ? 'true' : 'false');
+      const paneLabel = key === 'waiting' ? 'ペインを表示して答える' : key === 'error' && openable ? 'ペインを表示して確認' : '';
+      setText(entry.paneLabel, paneLabel);
+      entry.paneButton.classList.toggle('has-label', !!paneLabel);
+      setAttr(entry.paneButton, 'aria-disabled', openable ? 'false' : 'true');
+      setAttr(entry.paneButton, 'aria-label', openable ? (paneLabel || `${agent.name}のペインを表示`) : `${agent.name}のペインはまだありません`);
+      setAttr(entry.paneButton, 'title', entry.paneButton.getAttribute('aria-label'));
       setFlag(entry.main, 'aria-current', shown);
-      setAttr(entry.main, 'title', openable ? `${agent.name}のペインを表示` : `${agent.name}のペインはまだありません`);
+      setFlag(entry.paneButton, 'aria-current', shown);
+      setAttr(entry.main, 'title', key === 'inactive' ? '' : `${agent.name}に相談ルームで話す`);
       setHidden(entry.toggle, key === 'inactive');
       if (key !== 'inactive') {
         const action = toggleAction(key);
@@ -416,7 +423,7 @@
       const active = document.activeElement;
       if (!active || !section.contains(active)) return null;
       const card = active.closest?.('.resident-card');
-      if (card) return { id: card.dataset.id, part: ['main', 'toggle'].find(part => active.classList.contains(`resident-card-${part}`)) };
+      if (card) return { id: card.dataset.id, part: ['main', 'toggle', 'pane'].find(part => active.classList.contains(`resident-card-${part}`)) };
       return { part: ['add', 'reload', 'settings'].find(part => active.classList.contains(`resident-agents-${part}`)) };
     }
 
@@ -439,7 +446,7 @@
     // focusTarget の戻し先の要素（無ければ null）。
     function targetElement(target) {
       if (target.part === 'settings') return settings;
-      return target.id ? view.cards.get(target.id)?.[target.part] : body.querySelector(`.resident-agents-${target.part}`);
+      return target.id ? view.cards.get(target.id)?.[target.part === 'pane' ? 'paneButton' : target.part] : body.querySelector(`.resident-agents-${target.part}`);
     }
 
     function focusTarget(target) {
@@ -509,10 +516,19 @@
       const failure = document.createElement('p');
       failure.className = 'resident-card-failure';
       failure.hidden = true;
-      li.append(main, toggle, sub, watching, failure);
+      const paneButton = button('resident-card-pane resident-card-button', '');
+      const paneLabel = document.createElement('span');
+      const paneIcon = document.createElement('span'); paneIcon.textContent = '›_'; paneIcon.setAttribute('aria-hidden', 'true');
+      paneButton.append(paneIcon, paneLabel);
+      paneButton.addEventListener('click', () => {
+        const pane = paneOf(view.states.get(agent.id));
+        if (!pane) return;
+        if (getShownPaneId() === pane.paneId) focusPane(pane.paneId); else showPane(pane.paneId);
+      });
+      li.append(main, toggle, sub, paneButton, watching, failure);
       main.addEventListener('click', () => onMain(agent.id));
       toggle.addEventListener('click', () => onToggle(agent.id));
-      return { li, main, name, status, sub, watching, toggle, toggleIcon, toggleLabel, failure };
+      return { li, main, name, status, sub, watching, toggle, toggleIcon, toggleLabel, failure, paneButton, paneLabel };
     }
 
     function rebuild() {
@@ -555,7 +571,7 @@
     }
 
     function syncRoom() {
-      onRoomSync({ body, summary, definitions: view.readError ? [] : view.definitions, availability: view.availability, states: view.states });
+      onRoomSync({ body, summary, definitions: view.readError ? [] : view.definitions, availability: view.availability, states: new Map(view.definitions.map(agent => { const model = modelOf(agent); return [agent.id, { ...model.state, roomBlocked: model.operationBlocked, roomOperation: view.operations.get(agent.id), roomFailure: view.failures.get(agent.id), roomPane: !!model.pane }]; })) });
     }
 
     function render() {
@@ -570,10 +586,8 @@
     function onMain(id) {
       const entry = view.cards.get(id);
       if (!entry || entry.main.getAttribute('aria-disabled') === 'true') return;
-      const pane = paneOf(view.states.get(id));
-      if (!pane) return;
-      if (getShownPaneId() === pane.paneId) focusPane(pane.paneId);
-      else showPane(pane.paneId);
+      const agent = view.definitions.find(item => item.id === id);
+      if (agent) openRoom(agent);
     }
 
     // 待ち（確認・応答）のあとは、押した時点の定義を使い回さず、毎回 ID から最新の定義を取り直す（名前の変更・削除が待ちの間にあるため）。
@@ -644,6 +658,7 @@
       // 動いていない状態からの再開だけを「再開しました」の読み上げ待ちにする（すでに動いているなら何も起きない）。
       const waitsForStart = action === 'resume' && ['stopped', 'error'].includes(model.state?.status);
       updateCard(entry, modelOf(agent));
+      syncRoom();
       const hadFocus = document.activeElement === entry.toggle;
       // 応答を待つ間に、利用者が別の場所をクリックする・別の要素へフォーカスを移したかを覚える。
       // 比べる先は、そのときのカードのボタン（待つ間にカードが作り直されても、古いボタンと比べない）。
@@ -686,6 +701,7 @@
       } finally {
         watch.stop();
         view.operations.delete(id);
+        syncRoom();
         const latest = view.cards.get(id);
         const named = latestAgent(id);
         if (latest && named) {
@@ -801,6 +817,9 @@
 
     return {
       section,
+      showPaneFromRoom(id) { view.cards.get(id)?.paneButton.click(); },
+      focusCard(id) { const node = view.cards.get(id)?.main; if (!node || node.closest('[hidden], [inert]')) return false; node.focus(); return document.activeElement === node; },
+      resumeFromRoom(id) { const agent = latestAgent(id); if (agent && toggleAction(modelOf(agent).key) === 'resume') return onToggle(id); },
       load,
       render,
       applyChanged(state) { setState(state); if (view.loaded) render(); },

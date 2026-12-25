@@ -23,7 +23,7 @@
     for (const [name, value] of Object.entries({ role: 'separator', 'aria-label': '相談ルームの幅を変更', 'aria-orientation': 'vertical', 'aria-valuemin': L.MIN_WIDTHS.room, 'aria-valuemax': L.DEFAULT_ROOM_WIDTH, 'aria-valuenow': L.DEFAULT_ROOM_WIDTH })) resizer.setAttribute(name, String(value));
     element.append(resizer, content);
 
-    let recency = [], wide = null, width = 0, dragRight = 0;
+    let recency = [], wide = null, width = 0, dragRight = 0, holdsSidebar = false;
     let preferredWidth = NaN;
     try { preferredWidth = Number(storage?.getItem(WIDTH_KEY)); } catch (_) { /* 読めない場合は既定の幅を使う。 */ }
     const save = () => { try { storage?.setItem(WIDTH_KEY, String(preferredWidth)); } catch (_) { /* 保存できない場合はこの起動の間だけ覚える。 */ } };
@@ -32,8 +32,17 @@
     function touch(name) {
       recency = [name, ...recency.filter(item => item !== name)];
       wide = null;
+      holdsSidebar = false;
+    }
+    // 利用者の操作ではない表示で使う。順番の記録に無い列は、相談ルームとブラウザの後ろに置いて
+    // 見えている列と広く表示を変えず、次の利用者の操作まで左サイドバーも閉じない。記録にあれば何もしない。
+    function append(name) {
+      if (recency.includes(name)) return;
+      recency = [...new Set([...recency, 'room', 'browser', name])];
+      holdsSidebar = true;
     }
     function forget(name) {
+      if (name === 'pane') holdsSidebar = false;
       recency = recency.filter(item => item !== name);
       if (wide === name) wide = null;
     }
@@ -103,7 +112,9 @@
     });
 
     return {
-      element, resizer, apply, touch, forget,
+      element, resizer, apply, touch, append, forget,
+      releaseSidebar() { holdsSidebar = false; },
+      get holdsSidebar() { return holdsSidebar; },
       toggleWide(name) { wide = wide === name ? null : name; },
       get wide() { return wide; },
       get recency() { return recency; },

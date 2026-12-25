@@ -136,3 +136,135 @@ test('会話を広く表示は、隠れるものが画面に無ければ無効�
   assert.equal(f.switcher.hidden, false);
   assert.equal(f.switcher.textContent, '作業ペインを表示');
 });
+
+const app = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+const appFunction = name => {
+  const found = app.match(new RegExp(`\\nfunction ${name}\\([^]*?\\n\\}`))?.[0];
+  assert.ok(found, name);
+  return found;
+};
+
+// 相談ルームの列の表示を、app.js の関数と実際の列で動かす。
+function room(t, { rootWidth, sidebarWidth = 280, browserOpen = false }) {
+  const { window } = new JSDOM('<div id="root" class="sidebar-open"><nav id="sidebar"></nav></div><div id="switch" hidden></div>');
+  t.after(() => window.close());
+  const { document } = window;
+  const root = document.getElementById('root');
+  Object.defineProperty(root, 'clientWidth', { get: () => rootWidth });
+  document.getElementById('sidebar').getBoundingClientRect = () => ({ width: sidebarWidth });
+  const noop = () => {};
+  const context = vm.createContext({
+    window: { VKResidentRoomLayout: L }, document,
+    paneFocusMode: { resident: true, room: true, selectedId: null }, terminals: { p: { resident: true } },
+    tree: { order: [], stashOrder: [] }, focusedPaneId: null, internalBrowserOpen: browserOpen,
+    internalBrowserSidebar: document.createElement('aside'), preferredInternalBrowserWidth: 0,
+    roomPaneHidden: false, roomSidebarPinned: false, roomSidebarFolded: false, sidebarOpen: true,
+    getSidebarWidth: () => sidebarWidth, setRoomBrowserHidden: noop, residentSidebar: null,
+    residentHandoff: { noteDisplayChoice: noop }, flushPendingLayoutUpdate: noop, resetGridSizing: noop,
+    captureRenderFocus: () => null, restoreRenderFocus: noop, requestAnimationFrame: noop,
+    residentRoomView: { restorePosition: noop, setShownWorkPane: noop, setWide: noop },
+  });
+  const column = C.create({ document, content: document.createElement('section'), switcher: document.getElementById('switch'), onLayout: () => context.render() });
+  context.residentRoomColumn = column;
+  context.setSidebarOpen = open => { context.sidebarOpen = open; root.classList.toggle('sidebar-open', open); };
+  let shown;
+  const apply = column.apply;
+  column.apply = layout => { shown = layout; return apply(layout); };
+  context.render = () => { while (context.syncRoomColumns(root) === 'relayout'); };
+  vm.runInContext(['syncRoomColumns', 'removeRoomPane', 'showRoomPane', 'showResidentPane'].map(appFunction).join('\n'), context);
+  column.touch('room');
+  context.render();
+  return {
+    context, column,
+    recover: () => context.showResidentPane('p', { focus: false, preserveSidebar: true }),
+    choose: () => context.showResidentPane('p'),
+    state: () => ({ sidebar: context.sidebarOpen, ...shown.visible }),
+  };
+}
+
+for (const [name, options, prepare] of [
+  ['左サイドバーを出したままでは並ばない幅のとき', { rootWidth: 900 }, () => {}],
+  ['相談ルームだけが入る幅のとき', { rootWidth: 700 }, () => {}],
+  ['順番の記録に無いブラウザが出ているとき', { rootWidth: 1100, browserOpen: true }, () => {}],
+  ['相談ルームを広く表示しているとき', { rootWidth: 1600 }, f => { f.column.toggleWide('room'); f.context.render(); }],
+]) {
+  test(`816: 自動の復旧は、${name}も左サイドバーと見えている列を変えない`, t => {
+    const f = room(t, options);
+    prepare(f);
+    const before = f.state(), wide = f.column.wide;
+    f.recover();
+    f.context.render();
+    assert.deepEqual(f.state(), { ...before, pane: false });
+    assert.equal(f.column.wide, wide);
+    assert.equal(f.context.roomPaneHidden, true);
+  });
+}
+
+test('816: 自動の復旧で隠れたままのペインは、利用者が選ぶと左サイドバーを閉じて前に出る', t => {
+  const f = room(t, { rootWidth: 900 });
+  f.recover();
+  assert.deepEqual(f.state(), { sidebar: true, pane: false, room: true, browser: false });
+  f.choose();
+  assert.deepEqual(f.state(), { sidebar: false, pane: true, room: true, browser: false });
+});
+
+test('816: 自動の復旧の後に利用者が列を開くか窓の幅を変えると、左サイドバーの自動の開閉が戻る', t => {
+  const f = room(t, { rootWidth: 900 });
+  f.recover();
+  assert.equal(f.column.holdsSidebar, true);
+  f.column.touch('room');
+  assert.equal(f.column.holdsSidebar, false);
+  const g = room(t, { rootWidth: 900 });
+  g.recover();
+  const resize = app.match(/^window\.addEventListener\('resize', \(\) => \{ roomSidebarPinned.*$/m)[0];
+  let listener;
+  vm.runInNewContext(resize, { window: { addEventListener: (_, fn) => { listener = fn; } }, residentRoomColumn: g.column, roomSidebarPinned: false });
+  listener();
+  g.context.render();
+  assert.equal(g.context.sidebarOpen, false);
+});
+
+test('816: 常駐ペインの列が隠れている間は、カードの「ペインを表示」で列を出し、出ている間はフォーカスだけを移す', async t => {
+  const { window } = new JSDOM();
+  t.after(() => window.close());
+  const { document } = window;
+  const source = app.match(/^ +getShownPaneId: (.*),$/m)[1];
+  const context = vm.createContext({ paneFocusMode: { resident: true, room: true, selectedId: 'p' }, roomPaneHidden: true });
+  const calls = [];
+  const sidebar = require('../renderer/residentSidebar').createResidentSidebar({
+    document,
+    ipc: { invoke: async c => c.endsWith(':read') ? { agents: [{ id: 'one', name: 'ハル' }] }
+      : c.endsWith(':availability') ? { supported: true } : [{ id: 'one', status: 'running', termId: 2 }] },
+    getPane: () => ({ paneId: 'p', label: '' }), getShownPaneId: vm.runInContext(source, context),
+    showPane: id => calls.push(['show', id]), focusPane: id => calls.push(['focus', id]),
+    createHeader: () => ({ header: document.createElement('div') }),
+  });
+  document.body.append(sidebar.section);
+  await sidebar.load();
+  const card = () => document.querySelector('.resident-card-pane');
+  card().click();
+  assert.equal(card().getAttribute('aria-current'), null);
+  context.roomPaneHidden = false;
+  sidebar.render();
+  card().click();
+  assert.equal(card().getAttribute('aria-current'), 'true');
+  assert.deepEqual(calls, [['show', 'p'], ['focus', 'p']]);
+});
+
+test('816: 左サイドバーを閉じるときのフォーカスは、隠れている常駐ペインへ移さない', t => {
+  const { window } = new JSDOM('<button id="menu-btn"></button><nav><button></button></nav>');
+  t.after(() => window.close());
+  const { document } = window;
+  const focused = [];
+  const context = vm.createContext({
+    document, sidebarOpen: false, sidebarFocusDecidedByCaller: false, sidebarFocusSettledOnClose: false,
+    sidebarToggledByUser: true, paneFocusMode: { resident: true, room: true, selectedId: 'p' },
+    roomPaneHidden: true, terminals: { p: {} }, focusPane: id => focused.push(id),
+  });
+  vm.runInContext(appFunction('syncSidebarInert'), context);
+  const aside = document.querySelector('nav');
+  aside.querySelector('button').focus();
+  context.syncSidebarInert(aside, false);
+  assert.deepEqual(focused, []);
+  assert.equal(document.activeElement.id, 'menu-btn');
+});

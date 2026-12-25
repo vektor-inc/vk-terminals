@@ -3627,6 +3627,7 @@ function createResidentAgentsGroup() {
   residentRoomView = VKResidentRoomView.create({
     document, ipc: VKIpc, storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
     onOpen: showResidentRoom,
+    onResume: id => residentSidebar?.resumeFromRoom(id),
     onHide: () => { hideResidentPane({ focus: 'caller' }); if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
     confirmStop: () => openResidentStopConfirmDialog('このスレッドを止めますか？まだ届いていない発言は届かなくなり、以後の発言は記録だけで、誰にも届きません。止めたスレッドは再開できません。', { label: 'スレッドを止める確認', action: '止める' }),
     announce: text => residentSidebar?.announce(text),
@@ -3636,6 +3637,7 @@ function createResidentAgentsGroup() {
     document,
     ipc: VKIpc,
     getPane: residentPaneSnapshot,
+    openRoom: agent => { showResidentRoom(); residentRoomView.openAgent(agent); },
     onRoomSync: snapshot => residentRoomView.syncSidebar(snapshot),
     getShownPaneId: () => (paneFocusMode?.resident ? paneFocusMode.selectedId : null),
     showPane: paneId => showResidentPane(paneId),
@@ -7055,7 +7057,7 @@ function renderLeaf(node) {
     <span class="pane-cwd" title="${escAttr(cwd)}">${escText(cwd)}</span>
     <div class="pane-actions">
       <span class="pane-badge auto-input-badge" hidden></span>
-      ${isResident ? `<button class="btn btn-resident-hide" title="${escAttr(residentHideLabel)}" aria-label="${escAttr(residentHideLabel)}">${paneIconSvg('minimize')}<span class="btn-resident-hide-label">しまう</span></button>` : `
+      ${isResident ? `<button class="btn btn-resident-room">相談ルームで話す</button><button class="btn btn-resident-hide" title="${escAttr(residentHideLabel)}" aria-label="${escAttr(residentHideLabel)}">${paneIconSvg('minimize')}<span class="btn-resident-hide-label">しまう</span></button>` : `
       <button class="btn btn-focus-mode" title="${focusModeLabel}" aria-label="${focusModeLabel}" aria-pressed="${paneFocusMode ? 'true' : 'false'}">${paneIconSvg(paneFocusMode ? 'minimize' : 'maximize')}</button>
       <button class="btn btn-stash" title="サイドバーに格納" aria-label="サイドバーに格納">${paneIconSvg('panel-left-close')}</button>
       <span class="pane-actions-sep" aria-hidden="true"></span>
@@ -7104,6 +7106,10 @@ function renderLeaf(node) {
     el.appendChild(room);
   }
 
+  header.querySelector('.btn-resident-room')?.addEventListener('click', () => {
+    const agent = residentSidebar?.definitionForTermId(t.termId);
+    if (agent) { showResidentRoom(); residentRoomView.openAgent(agent); }
+  });
   header.querySelector('.btn-resident-hide')?.addEventListener('click', e => {
     e.stopPropagation();
     hideResidentPane({ focus: 'auto', userInitiated: true });

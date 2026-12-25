@@ -25,7 +25,7 @@
 
   const TEXT = Object.freeze({
     label: '常駐エージェント',
-    empty: '常駐エージェントはまだありません。名前・役割・ペルソナを決めると、専用のペインで動かし続けられます。',
+    empty: '常駐エージェントはまだありません。名前・役割・ペルソナを決めると、相談ルームで話しかけられます。',
     add: '常駐エージェントを追加',
     reload: '再読み込み',
     windows: 'Windows では常駐エージェントを利用できません。',
@@ -176,7 +176,7 @@
    * @returns {object} section と、読み込み・更新・状態反映の操作
    */
   function createResidentSidebar(deps) {
-    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {}, focusFallback = () => {}, onRoomSync = () => {} } = deps;
+    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {}, focusFallback = () => {}, onRoomSync = () => {}, openRoom = () => {} } = deps;
     const view = {
       loaded: false, definitions: [], readError: '', availability: { supported: true, reason: null },
       states: new Map(), operations: new Map(), failures: new Map(), keys: new Map(), reasons: new Map(),
@@ -311,9 +311,16 @@
       if (sub.text) setAttr(entry.main, 'aria-describedby', entry.sub.id);
       else entry.main.removeAttribute('aria-describedby');
       const openable = !!pane;
-      setAttr(entry.main, 'aria-disabled', openable ? 'false' : 'true');
+      setAttr(entry.main, 'aria-disabled', 'false');
+      const paneLabel = key === 'waiting' ? 'ペインを表示して答える' : key === 'error' && openable ? 'ペインを表示して確認' : '';
+      setText(entry.paneLabel, paneLabel);
+      entry.paneButton.classList.toggle('has-label', !!paneLabel);
+      setAttr(entry.paneButton, 'aria-disabled', openable ? 'false' : 'true');
+      setAttr(entry.paneButton, 'aria-label', openable ? (paneLabel || `${agent.name}のペインを表示`) : `${agent.name}のペインはまだありません`);
+      setAttr(entry.paneButton, 'title', entry.paneButton.getAttribute('aria-label'));
       setFlag(entry.main, 'aria-current', shown);
-      setAttr(entry.main, 'title', openable ? `${agent.name}のペインを表示` : `${agent.name}のペインはまだありません`);
+      setFlag(entry.paneButton, 'aria-current', shown);
+      setAttr(entry.main, 'title', `${agent.name}に相談ルームで話す`);
       setHidden(entry.toggle, key === 'inactive');
       if (key !== 'inactive') {
         const action = toggleAction(key);
@@ -509,10 +516,19 @@
       const failure = document.createElement('p');
       failure.className = 'resident-card-failure';
       failure.hidden = true;
-      li.append(main, toggle, sub, watching, failure);
+      const paneButton = button('resident-card-pane resident-card-button', '');
+      const paneLabel = document.createElement('span');
+      const paneIcon = document.createElement('span'); paneIcon.textContent = '›_'; paneIcon.setAttribute('aria-hidden', 'true');
+      paneButton.append(paneIcon, paneLabel);
+      paneButton.addEventListener('click', () => {
+        const pane = paneOf(view.states.get(agent.id));
+        if (!pane) return;
+        if (getShownPaneId() === pane.paneId) focusPane(pane.paneId); else showPane(pane.paneId);
+      });
+      li.append(main, toggle, sub, paneButton, watching, failure);
       main.addEventListener('click', () => onMain(agent.id));
       toggle.addEventListener('click', () => onToggle(agent.id));
-      return { li, main, name, status, sub, watching, toggle, toggleIcon, toggleLabel, failure };
+      return { li, main, name, status, sub, watching, toggle, toggleIcon, toggleLabel, failure, paneButton, paneLabel };
     }
 
     function rebuild() {
@@ -570,10 +586,8 @@
     function onMain(id) {
       const entry = view.cards.get(id);
       if (!entry || entry.main.getAttribute('aria-disabled') === 'true') return;
-      const pane = paneOf(view.states.get(id));
-      if (!pane) return;
-      if (getShownPaneId() === pane.paneId) focusPane(pane.paneId);
-      else showPane(pane.paneId);
+      const agent = view.definitions.find(item => item.id === id);
+      if (agent) openRoom(agent);
     }
 
     // 待ち（確認・応答）のあとは、押した時点の定義を使い回さず、毎回 ID から最新の定義を取り直す（名前の変更・削除が待ちの間にあるため）。
@@ -801,6 +815,7 @@
 
     return {
       section,
+      resumeFromRoom(id) { const agent = latestAgent(id); if (agent && toggleAction(modelOf(agent).key) === 'resume') return onToggle(id); },
       load,
       render,
       applyChanged(state) { setState(state); if (view.loaded) render(); },

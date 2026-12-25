@@ -33,7 +33,16 @@ for (const engine of ['claude', 'codex']) {
         return { order: tree.order.slice(), stash: tree.stashOrder.slice() };
       });
       await win.evaluate(() => setSidebarOpen(true));
-      const row = win.locator('#resident-room-open'); await expect(row).toBeVisible(); await row.click();
+      // #787 カードのキーボード操作で新規入力へ移り、再度押しても手入力を保つ。
+      const card = win.locator('.resident-card-main').first();
+      await card.focus(); await card.press('Enter');
+      await expect(win.locator('#resident-room-input')).toBeFocused();
+      await expect(win.locator('#resident-room-input')).toHaveValue('@相談役A ');
+      await win.locator('#resident-room-input').fill('@相談役A 書きかけ');
+      await win.evaluate(() => setSidebarOpen(true));
+      await card.click();
+      await expect(win.locator('#resident-room-input')).toHaveValue('@相談役A 書きかけ');
+      const row = win.locator('#resident-room-open'); await expect(row).toBeVisible();
       const room = win.locator('.resident-room'); await expect(room).toBeVisible();
       const input = room.locator('textarea'); await expect(input).toBeVisible();
       await input.fill('@相談');

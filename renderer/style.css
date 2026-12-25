@@ -2088,7 +2088,7 @@ button.sidebar-section-header:hover {
 .resident-card {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   padding: 6px 8px;
   column-gap: 6px;
@@ -5375,3 +5375,16 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-card.is-shown .resident-card-status[data-tone="error"],
 .resident-card.is-shown .resident-card-sub[data-kind="error"],
 .resident-card.is-shown .resident-card-failure { color: #ff7b72; }
+
+/* 常駐ペインの表示操作
+   ========================================================================== */
+.resident-card-pane { grid-column: 3; grid-row: 1; }
+.resident-card-pane.has-label {
+  grid-column: 1 / -1;
+  grid-row: auto;
+  justify-self: start;
+  margin-top: 8px;
+  white-space: normal;
+  height: auto;
+  min-height: 24px;
+}

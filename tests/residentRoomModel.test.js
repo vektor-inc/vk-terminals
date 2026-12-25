@@ -54,3 +54,18 @@ test('#785 U2: 上限で届かない相手だけを注記し、混在した返�
   assert.deepEqual(M.deliveryNotes(message), ['@ハルカ は常駐同士の会話が終了し、要返事もないため届いていません']);
   assert.deepEqual(M.deliveryNotes({ ...message, author: { kind: 'resident' } }), ['@ハルカ は常駐同士の会話が終了したため届いていません']);
 });
+
+test('#787 カードの宛先は空欄と自動挿入だけを差し替え、手入力を守る', () => {
+  const { cardDraft } = require('../renderer/residentRoomModel');
+  assert.deepEqual(cardDraft('', 'ナツ', ''), { text: '@ナツ ', add: false });
+  assert.deepEqual(cardDraft('@ハル ', 'ナツ', '@ハル '), { text: '@ナツ ', add: false });
+  assert.deepEqual(cardDraft('@ハル 相談', 'ナツ', '@ハル '), { text: '@ハル 相談', add: true });
+  assert.deepEqual(cardDraft('@ナツ 相談', 'ナツ', ''), { text: '@ナツ 相談', add: false });
+  assert.deepEqual(cardDraft('@ハル ', 'ナツ', ''), { text: '@ハル ', add: true });
+});
+test('#787 続きは参加者で絞り要返事優先・新しい順で最大3件', () => {
+  const { recentThreads } = require('../renderer/residentRoomModel');
+  const threads = [1, 2, 3, 4, 5].map(id => ({ id, updatedAt: id, replyCount: id === 1 ? 1 : 0, participants: [{ id: id === 5 ? 'b' : 'a' }] }));
+  assert.deepEqual(recentThreads(threads, 'a').map(t => t.id), [1, 4, 3]);
+  assert.deepEqual(recentThreads(threads, 'none'), []);
+});

@@ -160,3 +160,10 @@
 .resident-room-no-reply .resident-room-delivery-wait { margin-top: 8px; }
 .resident-room-delivery-wait button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .resident-room .resident-room-delivery-auto { margin-top: 16px; }
+
+/* カードから開いた相談の状態
+   ========================================================================== */
+.resident-room-card-status { color: #d29922; }
+.resident-room-card-status p { margin: 0 0 8px; }
+.resident-room-recent { display: flex; flex-direction: column; gap: 12px; margin-top: 24px; }
+.resident-room-recent h4 { margin: 0; }

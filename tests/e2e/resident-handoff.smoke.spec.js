@@ -83,7 +83,7 @@ test('要点をまとめている間に入力すると取りやめて元の会�
     await makeLong(running);
     await expect.poll(async () => (await states(win))[0].handoff?.phase, { timeout: 60000 }).toBe('summarizing');
     // ペインを表示すると、見出しに青い「引き継ぎ中」、上部に案内の帯が出る（しまってある間は、始めるのを待たずに始めるため、始まってから表示する）。
-    await win.locator('.resident-card-main').click();
+    await win.locator('.resident-card-pane').click();
     await expect(win.locator('.pane-status[data-status="handoff"]')).toHaveText('引き継ぎ中');
     await expect(win.locator('.resident-handoff-band:not([hidden]) .resident-handoff-title')).toContainText('1/2 要点をまとめています');
     await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'a'), termId);
@@ -106,7 +106,7 @@ async function enterSwitchingWithTerminalFocus(running, onRows = () => {}) {
   const { win } = running;
   await makeLong(running);
   await expect.poll(async () => (await states(win))[0].handoff?.phase, { timeout: 60000 }).toBe('summarizing');
-  await win.locator('.resident-card-main').click();
+  await win.locator('.resident-card-pane').click();
   await win.locator('.pane .xterm').click();
   expect(await focusInTerminal(win)).toBe(true);
   onRows(await win.evaluate(() => Object.values(terminals).find(t => t.resident).term.rows));
@@ -413,7 +413,7 @@ test('「今すぐやり直す」が始められないときは、帯に理由�
     await makeLong(running);
     await expect.poll(() => launches(tmpHome).length, { timeout: 90000 }).toBe(3);
     await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 30000 }).toBe('failed');
-    await win.locator('.resident-card-main').click();
+    await win.locator('.resident-card-pane').click();
     const retry = win.getByRole('button', { name: '今すぐやり直す' });
     await expect(retry).toBeVisible();
     // 記録のファイルの場所に、中身のあるフォルダを置いて、保存を確実に失敗させる（保存のたびに置き場の権限は戻されるため、権限では防げない）。アプリ側の処理は本物のまま。
@@ -535,7 +535,7 @@ test('停止の帯の「設定を開く」は、アプリ内ブラウザが閉�
     await expect.poll(async () => (await states(win))[0]?.handoffNotice, { timeout: 90000 }).toBe('halted');
     // アプリ内ブラウザは閉じたまま（開いていない）。常駐ペインを表示して、案内の帯のボタンを押す。
     expect(await win.evaluate(() => document.getElementById('root')?.classList.contains('internal-browser-overlay') === true)).toBe(false);
-    await win.locator('.resident-card-main').click();
+    await win.locator('.resident-card-pane').click();
     await win.getByRole('button', { name: '設定を開く' }).click();
     await expect(win.locator('.settings-modal')).toBeVisible();
     const field = win.getByLabel('新しい会話へ自動で引き継ぐタイミング', { exact: true });
@@ -559,7 +559,7 @@ test('600×400: 2回断られても端末とボタンを保ち、入力を消す
     await expect.poll(async () => (await states(win))[0].handoffNotice, { timeout: 90000 }).toBe('request-unconfirmed');
     await expect.poll(async () => (await states(win))[0].handoff, { timeout: 60000 }).toBeNull();
     fs.rmSync(freeze);
-    await win.locator('.resident-card-main').click();
+    await win.locator('.resident-card-pane').click();
     await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(600, 400));
     const termId = (await states(win))[0].termId;
     await win.evaluate(id => window.VKIpc.send('terminal:input', id, '\x15abc'), termId);

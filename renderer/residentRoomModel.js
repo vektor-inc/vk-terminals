@@ -71,5 +71,15 @@
   // 停止済みのスレッドだけを記録専用にする。上限後も要返事には返信できる。
   const recordOnly = message => (message.mentions || []).some(m => m.status === 'thread-stopped');
   const threadStatus = thread => thread?.stopped ? '停止済み' : thread?.limitReached ? '上限到達' : '';
-  return { waitDeadline: d => Delay.start(d) + Delay.GRACE, deliveryWaits, blocked, roomVisible, reconcileRead, unreadCount, mentionQuery, candidates, nextCandidate, splitMentions, deliveryNotes, recordOnly, threadStatus };
+  // カードからは新規の下書きだけを更新する。手入力と自動挿入を区別する。
+  function cardDraft(text, name, automatic) {
+    const mention = `@${name} `;
+    const present = splitMentions(text, [{ name }]).some(part => part.mention);
+    return { text: !text || text === automatic ? mention : text, add: !!text && text !== automatic && !present };
+  }
+  function recentThreads(threads, id) {
+    return threads.filter(t => t.participants?.some(p => p.id === id))
+      .sort((a, b) => Number(b.replyCount > 0) - Number(a.replyCount > 0) || b.updatedAt - a.updatedAt).slice(0, 3);
+  }
+  return { cardDraft, recentThreads, waitDeadline: d => Delay.start(d) + Delay.GRACE, deliveryWaits, blocked, roomVisible, reconcileRead, unreadCount, mentionQuery, candidates, nextCandidate, splitMentions, deliveryNotes, recordOnly, threadStatus };
 });

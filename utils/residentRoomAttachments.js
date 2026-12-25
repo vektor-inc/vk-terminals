@@ -78,9 +78,17 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
   async function retract(transaction, name) {
     validateTransaction(transaction);
     // 記録は最後に消す。途中で失敗しても次の掃除で撤回をやり直す。
-    await fs.unlink(path.join(directory, transaction.binding)).catch(error => { if (error.code !== 'ENOENT') throw error; });
-    bindings.delete(transaction.binding);
-    for (const image of transaction.images) await write(image.id + '.json', JSON.stringify(image));
+    let binding = null;
+    try { binding = await json(transaction.binding); if (binding === null) throw new Error('invalid binding'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (binding !== null && (typeof binding !== 'object' || !/^[a-f0-9]{64}$/.test(binding.fingerprint) || !Array.isArray(binding.images) || binding.images.some(image => !image || !UUID.test(image.id)))) throw new Error('invalid binding');
+    // 同じ発言番号が次の投稿に使われても、その対応表と公開の印を戻さない。
+    if (binding?.fingerprint === transaction.fingerprint) {
+      await fs.unlink(path.join(directory, transaction.binding)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      bindings.delete(transaction.binding);
+    }
+    const retained = new Set(binding && binding.fingerprint !== transaction.fingerprint ? binding.images.map(image => image.id) : []);
+    for (const image of transaction.images) if (!retained.has(image.id)) await write(image.id + '.json', JSON.stringify(image));
     await fs.unlink(path.join(directory, name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
   }
   return {
@@ -170,8 +178,10 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
       if (!Array.isArray(ids) || !ids.length || ids.length > 4 || new Set(ids).size !== ids.length || ids.some(id => !drafts.has(id) || publishing.has(id) || drafts.get(id).thread !== draftThread)) throw new Error('添付を確認できません。もう一度添付してください。');
       if (ids.reduce((sum, id) => sum + drafts.get(id).size, 0) > MAX_MESSAGE) throw new Error('画像は合計20 MBまでです。');
       for (const name of (await fs.readdir(directory)).filter(n => n.endsWith('.transaction.json'))) {
-        const previous = await json(name);
-        if (previous.images?.some(image => ids.includes(image.id))) await retract(previous, name);
+        let previous;
+        try { previous = await json(name); validateTransaction(previous); }
+        catch { warning(name); continue; }
+        if (previous.images.some(image => ids.includes(image.id))) await retract(previous, name);
       }
       const images = ids.map(id => { const { thread: _thread, ...meta } = drafts.get(id); return meta; });
       const transaction = { thread, seq: message.seq, binding: bindingName(thread, message.seq), fingerprint: fingerprint(message), images };

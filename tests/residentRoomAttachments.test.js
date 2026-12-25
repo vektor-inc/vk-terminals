@@ -229,3 +229,126 @@ test('#813 A4: メタデータの巻き戻し書き込みが失敗しても再�
   assert.equal((await fs.readdir(f.folder)).filter(n => n.endsWith('.transaction.json')).length, 0);
   assert.equal((await f.attachments.list(thread, { ...message, at: 2000 })).length, 1);
 });
+
+// #813 根B: 再利用された発言番号と撤回記録の故障を、隔離した保存場所で確認する。
+test('#813 A13: 古い画像の撤回で同じ発言番号の新しい画像を外さない', async t => {
+  let clock = Date.now();
+  const f = await fixture(t, { now: () => clock, warn() {} });
+  const a = await f.add('a.png', thread);
+  const first = await f.attachments.bind(thread, message, [a.id], thread);
+  const unlink = fs.unlink;
+  const broken = t.mock.method(fs, 'unlink', async file => {
+    if (file.endsWith('.binding.json')) throw new Error('rollback failed');
+    return unlink(file);
+  });
+  await assert.rejects(first.rollback()); broken.mock.restore();
+  await f.attachments.cancel(a.id);
+  const b = await f.add('b.png', thread), next = { ...message, at: 2000, text: '次の画像' };
+  await (await f.attachments.bind(thread, next, [b.id], thread)).commit();
+  clock += 60000;
+  await f.attachments.initialize(async () => false);
+  assert.equal((await f.attachments.list(thread, next))[0]?.id, b.id);
+  assert.equal(JSON.parse(await fs.readFile(path.join(f.folder, b.id + '.json'))).state, 'published');
+  assert.equal((await f.attachments.image(thread, next, b.id, true)).ok, true);
+});
+
+for (const contents of ['', '{"images":', '{}', 'null', '{"images":[null]}']) {
+  test(`#813 A14: 壊れた撤回記録 ${contents} は警告1回で飛ばし、無関係な送信を続ける`, async t => {
+    const warnings = [], f = await fixture(t, { warn: (...args) => warnings.push(args) });
+    const name = thread + '.transaction.json';
+    await fs.writeFile(path.join(f.folder, name), contents, { mode: 0o600 });
+    const image = await f.add();
+    for (const at of [2000, 3000]) {
+      const binding = await f.attachments.bind(thread, { ...message, at }, [image.id], null);
+      await binding.rollback();
+    }
+    assert.equal(warnings.length, 1); assert.equal(warnings[0][1], name);
+    // 掃除・再起動後も、壊れた記録が無関係な画像を消したり送信を止めたりしない。
+    const restarted = createRoomAttachments(f.directory, { warn() {}, decode: async bytes => ({ ...inspectImage(bytes), thumbnail: PNG.toString('base64') }) });
+    await restarted.initialize(async () => false);
+    const other = await restarted.import({ name: 'other.png', thread: null, bytes: PNG });
+    await (await restarted.bind(thread, message, [other.id], null)).commit();
+    assert.equal((await restarted.list(thread, message))[0].id, other.id);
+    assert.ok(await fs.stat(path.join(f.folder, image.id + '.png')));
+  });
+}
+
+test('#813 A14: 重なる撤回記録を撤回できなければ文章と画像を保持して送信を止める', async t => {
+  const f = await fixture(t, { warn() {} }), files = createRoomFiles(f.directory);
+  const room = createResidentRoom({ files, attachments: f.attachments, listDefinitions: () => ({ agents: [] }), isStopped: () => false, canDeliver: async () => ({ ok: false }), deliver: async () => ({}), maxRounds: () => 10, autoPump: false, warn() {} });
+  t.after(async () => { await room.close(); files.releaseOwnership(); });
+  const image = await f.add();
+  const binding = await f.attachments.bind(thread, message, [image.id], null);
+  const unlink = fs.unlink;
+  const broken = t.mock.method(fs, 'unlink', async file => { if (file.endsWith('.binding.json')) throw new Error('rollback failed'); return unlink(file); });
+  await assert.rejects(binding.rollback());
+  const result = await room.post({ author: { kind: 'human' }, text: '残す文章', attachmentIds: [image.id] });
+  assert.equal(result.reason, 'save-failed');
+  assert.equal((await f.attachments.draftList())[0].id, image.id);
+  assert.ok(await fs.stat(path.join(f.folder, image.id + '.png')));
+  broken.mock.restore();
+  const retried = await room.post({ author: { kind: 'human' }, text: '残す文章', attachmentIds: [image.id] });
+  assert.equal(retried.ok, true);
+});
+
+for (const stage of ['transaction-write', 'image-write', 'binding-write', 'rollback-delete', 'commit-delete', 'interrupted-before-save', 'interrupted-after-save']) {
+  test(`#813 根B: ${stage} の後も送信済み画像と再送用の画像を保持する`, async t => {
+    const f = await fixture(t, { warn() {} }), image = await f.add();
+    const rename = fs.rename, unlink = fs.unlink;
+    const brokenWrite = t.mock.method(fs, 'rename', async (from, to) => {
+      if ((stage === 'transaction-write' && to.endsWith('.transaction.json')) ||
+          (stage === 'image-write' && to === path.join(f.folder, image.id + '.json')) ||
+          (stage === 'binding-write' && to.endsWith('.binding.json'))) throw new Error('write failed');
+      return rename(from, to);
+    });
+    const brokenDelete = t.mock.method(fs, 'unlink', async file => {
+      if (['rollback-delete', 'commit-delete'].includes(stage) && file.endsWith('.transaction.json')) throw new Error('delete failed');
+      return unlink(file);
+    });
+    const saved = ['commit-delete', 'interrupted-after-save'].includes(stage);
+    if (stage.endsWith('-write')) await assert.rejects(f.attachments.bind(thread, message, [image.id], null));
+    else {
+      const binding = await f.attachments.bind(thread, message, [image.id], null);
+      if (stage === 'rollback-delete') await assert.rejects(binding.rollback());
+      if (stage === 'commit-delete') await binding.commit();
+    }
+    brokenWrite.mock.restore(); brokenDelete.mock.restore();
+    // 新しいインスタンスで、中断前に保存された発言だけを確定する。
+    const restarted = createRoomAttachments(f.directory, { warn() {} });
+    await restarted.initialize(async () => saved);
+    assert.ok(await fs.stat(path.join(f.folder, image.id + '.png')));
+    assert.equal(JSON.parse(await fs.readFile(path.join(f.folder, image.id + '.json'))).state, saved ? 'published' : 'draft');
+    assert.equal((await restarted.list(thread, message)).length, saved ? 1 : 0);
+    if (!saved && stage !== 'interrupted-before-save') {
+      assert.equal((await f.attachments.draftList())[0].id, image.id);
+      await (await f.attachments.bind(thread, { ...message, at: 2000 }, [image.id], null)).commit();
+      assert.equal((await f.attachments.list(thread, { ...message, at: 2000 })).length, 1);
+    }
+  });
+}
+
+for (const contents of ['', '{', 'null', '{}']) {
+  test(`#813 根B: 対応表を確かめられないときは撤回で消さない ${contents}`, async t => {
+    const f = await fixture(t, { warn() {} }), image = await f.add();
+    const binding = await f.attachments.bind(thread, message, [image.id], null);
+    const file = path.join(f.folder, thread + '-1.binding.json');
+    await fs.writeFile(file, contents);
+    await assert.rejects(binding.rollback());
+    assert.equal(await fs.readFile(file, 'utf8'), contents);
+    assert.equal(JSON.parse(await fs.readFile(path.join(f.folder, image.id + '.json'))).state, 'published');
+    assert.equal((await f.attachments.draftList())[0].id, image.id);
+  });
+}
+
+test('#813 根B: 別発言の対応表が同じ画像を参照していれば公開の印も保持する', async t => {
+  const f = await fixture(t, { warn() {} }), image = await f.add();
+  const binding = await f.attachments.bind(thread, message, [image.id], null);
+  const file = path.join(f.folder, thread + '-1.binding.json');
+  const next = { ...message, at: 2000 };
+  const value = JSON.parse(await fs.readFile(file));
+  value.fingerprint = require('../utils/residentRoomAttachments').fingerprint(next);
+  await fs.writeFile(file, JSON.stringify(value));
+  await binding.rollback();
+  assert.equal((await f.attachments.list(thread, next))[0].id, image.id);
+  assert.equal(JSON.parse(await fs.readFile(path.join(f.folder, image.id + '.json'))).state, 'published');
+});

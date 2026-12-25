@@ -75,6 +75,7 @@
     detailHeader.append(back, title, stop);
     const alert = el('p', 'resident-room-error'); alert.setAttribute('role', 'alert'); alert.hidden = true;
     const band = el('div', 'resident-room-band'); band.hidden = true;
+    let startNewButton = null;
     const messages = el('div', 'resident-room-messages'); messages.tabIndex = 0;
     messages.append(el('p', '', '読み込んでいます…'));
     const jump = button('', () => { bottom(); markRead(); }); jump.hidden = true;
@@ -137,7 +138,7 @@
           if (selected !== id) return;
           renderComposer();
           const buttons = draftGallery.querySelectorAll?.('button') || [];
-          (buttons[Math.min(index, buttons.length - 1)] || (M.blocked(current) ? band.querySelector('button') : input)).focus();
+          (buttons[Math.min(index, buttons.length - 1)] || (M.blocked(current) ? startNewButton : input)).focus();
         }, 'settings-secondary-button resident-room-image-remove');
         remove.disabled = sending.has(selected);
         remove.setAttribute('aria-label', `画像${index + 1}（${image.name}）の添付を取り消す`);
@@ -146,8 +147,8 @@
       draftGallery.hidden = !images.length;
       if (closed && images.length) {
         setText(stoppedImageNote, `添付した画像 ${images.length} 枚（未送信）`);
-        band.insertBefore(stoppedImageNote, band.querySelector('button'));
-        band.insertBefore(draftGallery, band.querySelector('button'));
+        if (stoppedImageNote.parentNode !== band) band.insertBefore(stoppedImageNote, startNewButton);
+        if (draftGallery.parentNode !== band) band.insertBefore(draftGallery, startNewButton);
       } else {
         stoppedImageNote.remove();
         if (draftGallery.parentNode !== compose) compose.insertBefore(draftGallery, imageAlert);
@@ -183,7 +184,7 @@
         if (added) announce(`画像を ${added} 枚添付しました。合計 ${draftImages(id).length} 枚`);
       }).finally(() => {
         if (imageLoading.get(id) === task) imageLoading.delete(id);
-        if (selected === id) { renderComposer(); (M.blocked(current) ? band.querySelector('button') : origin === 'button' ? attach : input)?.focus(); }
+        if (selected === id) { renderComposer(); (M.blocked(current) ? startNewButton : origin === 'button' ? attach : input)?.focus(); }
       });
       if (!imageLoading.has(id)) imageErrors.delete(id);
       imageLoading.set(id, task); renderComposer();
@@ -395,13 +396,15 @@
       const showBand = closed || current?.limitReached;
       band.hidden = !showBand;
       updateContent(band, JSON.stringify([current?.id, closed, showBand, current?.stopped, current?.limitReachedAtRounds, current?.maxRounds, drafts.get(selected)]), () => {
+        startNewButton = null;
         if (!showBand) return [];
         if (!closed) return [el('p', '', '常駐同士の会話は終了しました。要返事のある常駐への返事は届きます。')];
         const nodes = [el('p', '', current.stopped ? 'このスレッドは止めました。以後の発言は記録だけで、誰にも届きません。続ける場合は、新しいスレッドを始めてください。' : `常駐同士の会話は終了しました（上限 ${current.limitReachedAtRounds || current.maxRounds} 往復）。続ける場合は、新しいスレッドを始めてください。`)];
         if (drafts.get(selected)) nodes.push(el('p', 'resident-room-draft', `下書き（未送信）: ${drafts.get(selected)}`));
-        nodes.push(button(NEW, () => select(null))); return nodes;
+        startNewButton = button(NEW, () => select(null));
+        nodes.push(startNewButton); return nodes;
       });
-      if (closed && focusedInput) band.querySelector('button')?.focus();
+      if (closed && focusedInput) startNewButton?.focus();
       setText(title, current?.title || NEW);
       messages.setAttribute('aria-label', current ? `スレッド「${current.title}」の発言` : '新しいスレッド');
       setText(label, current ? `「${current.title}」への返事` : NEW);
@@ -918,7 +921,7 @@
       const response = await invoke('resident-room:stop', id); stop.disabled = false;
       if (response.ok) stopFailures.delete(id); else stopFailures.set(id, response.message);
       if (visible && token === generation) {
-        if (response.ok) { if (current) current.stopped = true; renderComposer(); band.querySelector('button')?.focus(); announce('スレッドを止めました'); }
+        if (response.ok) { if (current) current.stopped = true; renderComposer(); startNewButton?.focus(); announce('スレッドを止めました'); }
         else renderComposer();
       }
       requestRefresh();

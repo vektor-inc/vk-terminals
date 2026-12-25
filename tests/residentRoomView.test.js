@@ -21,14 +21,30 @@ function fixture(saved = null, overrides = {}) {
       prepend(item) { item.parentNode = this; this.children.unshift(item); },
       replaceChildren(...items) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...items); },
       getAttribute(k) { return this.attrs[k]; },
-      insertBefore(item, before) { if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item); item.parentNode = this; const i = this.children.indexOf(before); this.children.splice(i < 0 ? this.children.length : i, 0, item); },
+      insertBefore(item, before) {
+        if (before != null && before.parentNode !== this) throw new DOMException('Reference is not a child', 'NotFoundError');
+        if (item === before) return item;
+        if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item);
+        item.parentNode = this;
+        const i = this.children.indexOf(before); this.children.splice(i < 0 ? this.children.length : i, 0, item);
+        return item;
+      },
       remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(n => n !== this); this.parentNode = null; },
       setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },
       addEventListener(k, fn) { (this.listeners[k] ||= []).push(fn); },
       scrollIntoView() { this.scrolled = true; },
       clientTop: 0,
       getBoundingClientRect() { return { top: this.parentNode?.className === 'resident-room-messages' ? this.parentNode.children.indexOf(this) * 100 - (this.parentNode.scrollTop || 0) : 0 }; },
-      focus(options) { this.focusOptions = options; this.focusCalls = (this.focusCalls || 0) + 1; doc.activeElement = this; }, querySelector(selector) { return this.children.find(n => selector === 'button' ? n.tag === 'button' : n.attrs['aria-current'] === 'true') || null; },
+      focus(options) { this.focusOptions = options; this.focusCalls = (this.focusCalls || 0) + 1; doc.activeElement = this; },
+      querySelectorAll(selector) {
+        const matches = [];
+        for (const child of this.children) {
+          if (selector === 'button' ? child.tag === 'button' : child.attrs['aria-current'] === 'true') matches.push(child);
+          matches.push(...child.querySelectorAll(selector));
+        }
+        return matches;
+      },
+      querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
       async fire(k, event = {}) { for (const fn of this.listeners[k] || []) await fn(event); },
     }; nodes.push(node); return node;
   } };
@@ -1456,26 +1472,41 @@ test('#813 A2/U5: 復元した画像と連続した貼り付け・選択・ド�
   assert.equal(f.nodes.find(n => n.className === 'resident-room-draft-images').children.length, 4);
 });
 
-test('#813 A5/U6/U7: 停止中の下書きはボタンの前にまとまり、最後の取消後は新規ボタンへ移る', async () => {
+for (const removeLast of [false, true]) for (const closed of [{ stopped: true }, { limitReached: true, maxRounds: 10 }]) test(`#813 A12/U18: 停止帯の再描画と取消後のフォーカス ${JSON.stringify(closed)}・末尾取消${removeLast}`, async () => {
   const f = fixture(); f.view.setVisible(true); await pause();
   await answer(f, 'resident-room:list', listing);
   await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
   await addReviewDraft(f, 'one.png'); await addReviewDraft(f, 'two.png');
+  f.nodes.find(n => n.tag === 'textarea').focus();
   f.view.refresh(); await pause();
   await answer(f, 'resident-room:list', listing);
-  await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), stopped: true } });
+  await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), ...closed } });
   const band = f.nodes.find(n => n.className === 'resident-room-band');
   const gallery = f.nodes.find(n => n.className === 'resident-room-draft-images');
   const note = f.nodes.find(n => n.textContent === '添付した画像 2 枚（未送信）');
   const start = band.children.find(n => n.tag === 'button');
+  assert.equal(f.doc.activeElement, start);
+  await refreshThread(f, listing, { ...thread('a'), ...closed });
+  assert.equal(band.querySelector('button'), gallery.querySelector('button'));
+  assert.equal(f.doc.activeElement, start);
   const grouped = band.children.indexOf(note) < band.children.indexOf(gallery) && band.children.indexOf(gallery) < band.children.indexOf(start);
   for (const remaining of [1, 0]) {
-    const remove = gallery.children[0].children.find(n => n.tag === 'button');
+    const remove = gallery.children[removeLast ? gallery.children.length - 1 : 0].children.find(n => n.tag === 'button');
     const cancelling = remove.fire('click'); await pause();
     await answer(f, 'resident-room:attachment-cancel', { ok: true }); await cancelling;
-    if (remaining) assert.equal(note.textContent, '添付した画像 1 枚（未送信）');
+    if (remaining) {
+      assert.equal(note.textContent, '添付した画像 1 枚（未送信）');
+      assert.equal(f.doc.activeElement, gallery.querySelector('button'));
+    }
   }
   assert.equal(note.parentNode, null); assert.equal(gallery.hidden, true); assert.equal(f.doc.activeElement, start); assert.equal(grouped, true);
+  // 帯の再作成後も、新しい帯のボタンへ戻る。
+  await refreshThread(f, listing, { ...thread('a'), ...closed, maxRounds: 11 });
+  const rebuilt = band.children.find(n => n.tag === 'button');
+  assert.notEqual(rebuilt, start);
+  f.nodes.find(n => n.tag === 'textarea').focus();
+  await refreshThread(f, listing, { ...thread('a'), ...closed, maxRounds: 11 });
+  assert.equal(f.doc.activeElement, rebuilt);
 });
 
 test('#813 U1/U2/U3/U4/U9/U10: 案内・送信操作・番号・配達注意の順序と単一画像の拡大', async () => {

@@ -84,7 +84,7 @@ test('0件のときは説明と追加の入口を出し、追加するとカー�
   try {
     const group = win.locator('#resident-agents');
     await expect(group).toBeVisible();
-    await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント');
+    await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント（β）');
     await expect(group.locator('.resident-agents-empty')).toHaveText('常駐エージェントはまだありません。名前・役割・ペルソナを決めると、専用のペインで動かし続けられます。');
     // 「使い方・ヘルプ」とタスク一覧の間に置く（ヘルプがあるときはその直後、タスク一覧の直前）。
     const order = await win.evaluate(() => Array.from(document.querySelectorAll('#sidebar-menu > *')).map(el => el.id));
@@ -3462,7 +3462,7 @@ withApp('E05', () => launch([]), async ({ win }) => {
         expect(focus.extent).toBeLessThanOrEqual(0);
       }
 
-      await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント');
+      await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント（β）');
       for (const unread of ['13', '99+']) {
         await group.locator('.resident-agents-summary').evaluate((n, unread) => {
           n.replaceChildren();

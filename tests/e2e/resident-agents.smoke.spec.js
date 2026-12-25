@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const { launchAppAndWait, closeApp, getFreePort } = require('./helpers/electron-app');
 
-// @title 常駐エージェントの定義管理
+// @title 常駐エージェント（β）の定義管理
 // @check 隔離 HOME で CRUD・検証・永続化・キーボード操作を確認する。
 test('定義の追加・編集・複製・削除と再起動後の復元', async () => {
   let running;
@@ -291,8 +291,8 @@ for (const hasSavedAgent of [false, true]) {
 }
 
 // @title 常駐エージェントの定義への入口の位置（#731）
-// @check 設定の「常駐エージェント」の枠の中の最後（引き継ぐタイミングの項目と説明のあと）に入口が 1 つだけ出て、枠の外には出ず、押すと定義の画面が開く。
-test('定義への入口は「常駐エージェント」の枠の中の最後に 1 つだけ出る', async () => {
+// @check 設定の「常駐エージェント（β）」の枠の中の最後（引き継ぐタイミングの項目と説明のあと）に入口が 1 つだけ出て、枠の外には出ず、押すと定義の画面が開く。
+test('定義への入口は「常駐エージェント（β）」の枠の中の最後に 1 つだけ出る', async () => {
   let running;
   try {
     running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-entry-place-' });

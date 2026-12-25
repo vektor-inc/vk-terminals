@@ -1,4 +1,5 @@
 const { publicPaneStates } = require('./renderer/statusState');
+const { createLatestStateWriter } = require('./utils/stateFileWriter');
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
 // パスを持つローカル変数 shell と名前がぶつかるため、紛らわしさを避けて別名にしている。
 const { app, BrowserWindow, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification } = require('electron');
@@ -3037,7 +3038,8 @@ function normalizeHolderPane(pane, tmuxPaneId) {
     apiUrl: safeText(pane.apiUrl), apiPrUrl: safeText(pane.apiPrUrl),
     apiPrMerged: pane.apiPrMerged === true, apiWaitingMerge: pane.apiWaitingMerge === true,
     apiPaneNote: safeText(pane.apiPaneNote),
-    externalWaiting: pane.externalWaiting === true, suppressWaiting: pane.suppressWaiting === true,
+    externalWaiting: pane.suppressWaiting === true && pane.externalWaiting === true,
+    suppressWaiting: pane.suppressWaiting === true,
   };
 }
 
@@ -4417,6 +4419,23 @@ ipcMain.on('terminal:renderer-ready', async event => {
 fs.mkdirSync(DATA_DIR, { recursive: true });
 cleanupBackgroundWorkSettings(DATA_DIR).catch(error => console.warn(`${LOG_PREFIX} Background work cleanup failed`, error.message));
 
+// 公開 API と状態ファイルで、生存状態・画面識別値・待機抑制の適用をそろえる。
+function getPublicPaneStates() {
+  return publicPaneStates(mergeConditionalScreenIdentifiers(
+    mergeAgentLifecycleStates(
+      cachedStates,
+      (termId) => agentGenerations.get(termId),
+      (termId, generation) => agentLifecycles.get(termId, generation)
+    ),
+    reportedScreenSnapshots,
+    conditionalTerminalInput
+  ));
+}
+
+const writeStateFile = createLatestStateWriter((payload, done) => {
+  fs.writeFile(STATE_FILE, payload, 'utf8', done);
+});
+
 ipcMain.on('terminal:report-states', (event, states) => {
   // 定期報告への応答で、出力と独立した AI の生存状態を届ける（#789）。
   event.sender.send('terminal:agent-lifecycles', [...ptys.keys()].map(id => {
@@ -4448,18 +4467,8 @@ ipcMain.on('terminal:report-states', (event, states) => {
     }
   }
   reportedScreenSnapshots = nextScreenSnapshots;
-  // 状態ファイルに書き出し（非同期、エラーは無視）
-  const statesWithScreenIdentifiers = mergeConditionalScreenIdentifiers(
-    mergeAgentLifecycleStates(
-      states,
-      (termId) => agentGenerations.get(termId),
-      (termId, generation) => agentLifecycles.get(termId, generation)
-    ),
-    reportedScreenSnapshots,
-    conditionalTerminalInput
-  );
-  const payload = JSON.stringify({ updatedAt: new Date().toISOString(), terminals: publicPaneStates(statesWithScreenIdentifiers) }, null, 2);
-  fs.writeFile(STATE_FILE, payload, 'utf8', () => {});
+  // 定期報告と API の更新を同じ公開処理・書き込みキューへ渡す。
+  writeStateFile(JSON.stringify({ updatedAt: new Date().toISOString(), terminals: getPublicPaneStates() }, null, 2));
   // Web Push 通知（issue #396）: 入力待ち・マージ待ちへ変わった瞬間を検知して送信する。
   // POST /api/set-status・POST /api/set-title 由来の値も、renderer 側の terminals[paneId] を
   // 経由してこの states に反映されるため（renderer/app.js の VKIpc.on('terminal:set-status'|
@@ -5193,21 +5202,10 @@ function startHttpApi() {
         Promise.resolve(getUsageUnified()).catch(() => null),
         Promise.resolve(getCodexUsageUnified()).catch(() => null),
       ]).then(([usage, codexUsage]) => {
-        // 世代番号は renderer に持たせず、main が管理する termId の記録を応答時に加える。
-        // cachedStates の既存キー・値は変更しないため、既存クライアントには additive。
-        const statesWithScreenIdentifiers = mergeConditionalScreenIdentifiers(
-          mergeAgentLifecycleStates(
-            cachedStates,
-            (termId) => agentGenerations.get(termId),
-            (termId, generation) => agentLifecycles.get(termId, generation)
-          ),
-          reportedScreenSnapshots,
-          conditionalTerminalInput
-        );
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({
           updatedAt: new Date().toISOString(),
-          terminals: publicPaneStates(statesWithScreenIdentifiers),
+          terminals: getPublicPaneStates(),
           usage,
           codexUsage,
           version: require('./package.json').version,
@@ -5596,13 +5594,14 @@ function startHttpApi() {
           for (const state of Object.values(cachedStates)) {
             if (String(state.termId) === termId) Object.assign(state, patch);
           }
-          fs.writeFile(STATE_FILE, JSON.stringify({ updatedAt: new Date().toISOString(), terminals: publicPaneStates(cachedStates) }), 'utf8', () => {});
+          writeStateFile(JSON.stringify({ updatedAt: new Date().toISOString(), terminals: getPublicPaneStates() }, null, 2));
           if (win && !win.isDestroyed()) {
             win.webContents.send('terminal:set-status', termId, waiting, parsed.suppressWaiting);
           } else {
             // ウィンドウを閉じている間は、作り直したウィンドウへ戻す並びの記録へ反映する（issue #649）。
             lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, termId, patch);
-            saveHolderLayout(lastPaneLayout);
+            try { saveHolderLayout(lastPaneLayout); }
+            catch (error) { console.warn(`${LOG_PREFIX} holder metadata save failed:`, error); }
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, termId, waiting }));

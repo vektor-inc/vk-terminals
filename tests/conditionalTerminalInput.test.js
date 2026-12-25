@@ -200,7 +200,9 @@ test('issue #517: 画面出力の無い PTY 書き込みの後、states の識�
 test('issue #517: main は /api/states と状態ファイルの識別値をガードの現在番号で照合する', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const calls = source.match(/mergeConditionalScreenIdentifiers\([\s\S]*?reportedScreenSnapshots,\s*conditionalTerminalInput\s*\)/g) || [];
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 1);
+  // 定期報告・set-status・GET の3経路が共通の照合処理を通る。
+  assert.equal((source.match(/terminals: getPublicPaneStates\(\)/g) || []).length, 3);
 });
 
 // ─── issue #517 差し戻し: 出力の無い書き込みの後、静止時間が過ぎたら識別値を採り直す ──────

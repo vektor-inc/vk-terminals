@@ -46,6 +46,7 @@ Dock のアイコンを押したとき（`activate`）と、二重起動で前�
 
 `POST /api/set-status` の `suppressWaiting` は外部の `waiting` とともに並びの記録へ保持する。
 renderer の保存・復元と `planLivePaneReattach` を通し、保持役では `normalizeHolderPane` で真偽値へ正規化してソケットと同じディレクトリの `panes.json` に保存する。
+`panes.json` の `externalWaiting` は抑制中（`suppressWaiting: true`）のペインだけ元の値を保存し、それ以外は `false` とする。
 アプリ起動時は `readPaneMetadata` から保持役ペインへ復元する。ウィンドウ不在時の更新も同じ保存へ反映する。
 表示・公開値の抑制判断は `renderer/statusState.js` に集約し、元の待機値は捨てない。
 常駐エージェントの見守りと送信前確認は元情報を参照し、公開 API と states.json のみ待機値を抑える。

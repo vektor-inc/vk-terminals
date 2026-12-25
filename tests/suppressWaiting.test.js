@@ -16,15 +16,23 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const main = fs.readFileSync(require.resolve('../main.js'), 'utf8');
 const app = fs.readFileSync(require.resolve('../renderer/app.js'), 'utf8');
-function statusApi(body, windowOpen = true) {
+function statusApi(body, windowOpen = true, overrides = {}) {
   const sent = [];
   const res = { writeHead(code) { this.code = code; }, end(value) { this.body = JSON.parse(value); } };
   const context = { req: { method: 'POST' }, url: { pathname: '/api/set-status' }, res,
     isForbiddenOrigin: () => false, readJsonBody: (_req, _res, _max, callback) => callback(JSON.stringify(body)),
-    cachedStates: {}, publicPaneStates: status.publicPaneStates, fs: { writeFile: () => {} }, STATE_FILE: '/unused', ptys: new Map([['1', {}]]), win: windowOpen ? { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } } : null,
+    agentGenerations: { get: () => 0 }, agentLifecycles: { get: () => 'unknown' },
+    reportedScreenSnapshots: new Map(), conditionalTerminalInput: { isCurrent: () => true },
+    mergeAgentLifecycleStates: require('../utils/agentLifecycle').mergeAgentLifecycleStates,
+    mergeConditionalScreenIdentifiers: require('../utils/conditionalTerminalInput').mergeConditionalScreenIdentifiers,
+    writeStateFile: () => {}, cachedStates: {}, publicPaneStates: status.publicPaneStates, ptys: new Map([['1', {}]]), win: windowOpen ? { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } } : null,
     lastPaneLayout: { panes: [{ paneId: 'pane-1', termId: '1', suppressWaiting: true }] },
     applyPaneStateToLayout: require('../utils/windowLifecycle').applyPaneStateToLayout, saveHolderLayout: () => {} };
   const route = main.slice(main.indexOf("    if (req.method === 'POST' && url.pathname === '/api/set-status')"), main.indexOf('    // POST /api/set-lock'));
+  Object.assign(context, overrides);
+  // API が使う共通公開処理も実際の実装を通す。
+  const publication = main.match(/function getPublicPaneStates\(\) \{[^]*?\n\}/);
+  vm.runInNewContext(publication[0], context);
   vm.runInNewContext(`(function(){${route}})()`, context);
   return { res, sent, context };
 }
@@ -87,4 +95,56 @@ test('指定中と解除直後は通知せず、新しい待機への遷移で�
   assert.equal(step(false, true).length, 0);
   assert.equal(step(false, false).length, 0);
   assert.equal(step(false, true).length, 1);
+});
+
+// #808 A1: 指定のないペインを再起動後の入力待ちへ変えない。
+test('保持役は抑制中だけ外部待機をディスクへ保存する', () => {
+  const source = main.slice(main.indexOf('function normalizeHolderPane('), main.indexOf('function fallbackHolderMetadata('));
+  const context = { isProtectedResidentPane: () => false, agentGenerations: { get: () => 0 }, workPaneMark: () => null };
+  vm.runInNewContext(source, context);
+  for (const suppressWaiting of [undefined, false, true]) {
+    for (const externalWaiting of [false, true]) {
+      const saved = context.normalizeHolderPane({ termId: '1', suppressWaiting, externalWaiting }, '%1');
+      assert.equal(saved.externalWaiting, suppressWaiting === true && externalWaiting);
+    }
+  }
+});
+
+// #808 A2: 指定省略でも全ペインの世代・生存状態と画面識別値の失効を保つ。
+test('set-status の状態ファイルも公開用の統合と抑制を通す', () => {
+  let written;
+  const result = statusApi({ termId: '1', waiting: true }, true, {
+    cachedStates: {
+      p: { termId: '1', screenIdentifier: 'old' },
+      q: { termId: '2', screenIdentifier: 'old', suppressWaiting: true, waiting: true },
+    },
+    agentGenerations: { get: () => 4 }, agentLifecycles: { get: () => 'running' },
+    reportedScreenSnapshots: new Map(['1', '2'].map(id => [id, { agentGeneration: 4, screenIdentifier: 'old' }])),
+    conditionalTerminalInput: { isCurrent: () => false },
+    mergeAgentLifecycleStates: require('../utils/agentLifecycle').mergeAgentLifecycleStates,
+    mergeConditionalScreenIdentifiers: require('../utils/conditionalTerminalInput').mergeConditionalScreenIdentifiers,
+    writeStateFile: payload => { written = JSON.parse(payload); },
+  });
+  assert.equal(result.res.code, 200);
+  for (const pane of Object.values(written.terminals)) {
+    assert.equal(pane.agentGeneration, 4);
+    assert.equal(pane.agentCommandState, 'running');
+    assert.equal(pane.screenIdentifierStale, true);
+    assert.equal(pane.screenIdentifier, null);
+  }
+  assert.equal(written.terminals.q.waiting, false);
+  assert.equal(result.context.cachedStates.q.waiting, true);
+});
+
+// #808 A3: 保存に失敗しても反映済みの更新は成功として返す。
+test('ウィンドウ不在時の保持役保存失敗は警告し200を返す', () => {
+  const warnings = [];
+  const result = statusApi({ termId: '1', waiting: true, suppressWaiting: false }, false, {
+    saveHolderLayout: () => { throw new Error('disk failure'); },
+    LOG_PREFIX: '[test]', console: { warn: (...args) => warnings.push(args) },
+  });
+  assert.equal(result.res.code, 200);
+  assert.equal(result.context.lastPaneLayout.panes[0].suppressWaiting, false);
+  assert.equal(result.context.lastPaneLayout.panes[0].externalWaiting, true);
+  assert.match(warnings[0][0], /holder metadata save failed/);
 });

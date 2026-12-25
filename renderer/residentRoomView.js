@@ -154,7 +154,13 @@
       if (messages.getClientRects && !messages.getClientRects().length) return;
       scrollPosition = messages.scrollTop; followBottom = atBottom();
     }
+    function showGuide() {
+      if (!visible || guideSeen || !agents.length || !section.isConnected || section.closest('[hidden], [inert]') || !section.getClientRects().length) return;
+      notice.hidden = false; guideSeen = true;
+      try { storage?.setItem(GUIDE_KEY, 'seen'); } catch (_) { /* 保存できない場合はこの起動の間だけ覚える。 */ }
+    }
     function restorePosition() {
+      showGuide();
       aside.scrollTop = listPosition;
       if (followBottom) bottom(); else keepPosition();
     }
@@ -920,10 +926,7 @@
         visible = value; focusPending = value; generation++; syncSidebar(); closeOptions();
         if (timer) cancel(timer); timer = null;
         if (value) {
-          if (!guideSeen && agents.length && section.isConnected && !section.closest('[hidden], [inert]')) {
-            guideSeen = true; notice.hidden = false;
-            try { storage?.setItem(GUIDE_KEY, 'seen'); } catch (_) { /* 保存できなくても、この起動では再表示しない。 */ }
-          }
+          showGuide();
           reopenPending = true; restorePosition(); timer = every(requestRefresh, 5000); requestRefresh(); }
       },
       focus() { (compose.hidden ? heading : input).focus({ preventScroll: true }); },

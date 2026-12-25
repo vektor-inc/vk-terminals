@@ -38,7 +38,7 @@ test('#787 新規下書き・停止表示・IME保留・案内の保存を確認
   const { window } = new JSDOM(); t.after(() => window.close());
   const { document } = window; const saved = new Map(), resumed = [];
   const make = () => create({ document, ipc: { on() {}, send() {}, async invoke(channel) { return channel === 'resident-room:list' ? { ok: true, threads: [] } : { ok: true, recipients: [] }; } }, storage: { getItem: k => saved.get(k), setItem: (k, v) => saved.set(k, v) }, onHide() {}, onOpen() {}, onResume: id => resumed.push(id), setInterval: () => 1, clearInterval() {} });
-  const view = make(); document.body.append(view.element);
+  const view = make(); view.element.getClientRects = () => [{}]; document.body.append(view.element);
   const agents = [{ id: 'a', name: 'ハル' }, { id: 'b', name: 'ナツ' }];
   const sync = states => view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states });
   sync(new Map([['a', { status: 'stopped' }]])); view.setVisible(true); await pause();
@@ -57,7 +57,7 @@ test('#787 新規下書き・停止表示・IME保留・案内の保存を確認
   sync(new Map([['a', { status: 'running' }]])); assert.equal(view.element.querySelector('.resident-room-card-status').hidden, true);
   assert.equal(saved.get('resident-card-room-guide-v1'), 'seen');
   view.setVisible(false);
-  const reopened = make(); reopened.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states: new Map() }); reopened.setVisible(true); await pause();
+  const reopened = make(); reopened.element.getClientRects = () => [{}]; document.body.append(reopened.element); reopened.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states: new Map() }); reopened.setVisible(true); await pause();
   assert.equal([...reopened.element.querySelectorAll('.resident-room-band')].every(n => n.hidden), true);
   reopened.setVisible(false);
 });
@@ -71,7 +71,7 @@ test('#787 カードから開いても既存スレッドの下書きは保存し
     if (channel === 'resident-room:read') return { ok: true, thread: { ...summary, messages: [], deliveries: [] } };
     return { ok: true, recipients: [] };
   } }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
-  document.body.append(view.element); view.setVisible(true); await pause();
+  view.element.getClientRects = () => [{}]; document.body.append(view.element); view.setVisible(true); await pause();
   view.openAgent({ id: 'a', name: 'ハル' }); await pause();
   const input = view.element.querySelector('textarea'); assert.equal(input.value, '@ハル ');
   view.openMessage({ threadId: 'thread' }); await pause();
@@ -89,7 +89,7 @@ test('#787 続きの表示・更新時のフォーカス・カード情報の解
     if (channel === 'resident-room:read') return { ok: true, thread: { ...threads[0], messages: [], deliveries: [] } };
     return channel === 'resident-room:list' ? { ok: true, threads } : { ok: true, recipients: [] };
   } }, storage: { getItem: k => saved.get(k), setItem: (k,v) => saved.set(k,v) }, onHide() {}, onOpen() {}, setInterval: () => 1, clearInterval() {} });
-  document.body.append(view.element); t.after(() => view.setVisible(false));
+  view.element.getClientRects = () => [{}]; document.body.append(view.element); t.after(() => view.setVisible(false));
   const agents = [{ id: 'a', name: 'ハル' }, { id: 'b', name: 'ナツ' }];
   const sync = state => view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states: new Map([['a', state]]) });
   sync({ status: 'stopped' }); view.setVisible(true); await pause(); view.openAgent(agents[0]); await pause();
@@ -119,7 +119,7 @@ test('#787 再開の可否・実行中・失敗・ペイン操作と宛先追加
   const { window } = new JSDOM(); t.after(() => window.close()); const { document } = window;
   const calls = [];
   const view = create({ document, ipc: { on() {}, send() {}, async invoke(channel) { return channel === 'resident-room:list' ? { ok: true, threads: [] } : { ok: true, recipients: [] }; } }, onHide() {}, onOpen() {}, onResume: id => calls.push(id), onShowPane: id => calls.push(`pane:${id}`), setInterval: () => 1, clearInterval() {} });
-  document.body.append(view.element); t.after(() => view.setVisible(false));
+  view.element.getClientRects = () => [{}]; document.body.append(view.element); t.after(() => view.setVisible(false));
   const agents = [{ id: 'a', name: 'ハル' }, { id: 'b', name: 'ナツ' }];
   const sync = state => view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states: new Map([['a', state]]) });
   sync({ status: 'error', roomBlocked: true, roomPane: true, error: '破損' }); view.setVisible(true); await pause(); view.openAgent(agents[0]); await pause();

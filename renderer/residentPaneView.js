@@ -31,15 +31,38 @@
     return withoutResidents(ids, terminals);
   }
 
+  // 格納一覧からペインを一時的に抜くときに、前後のペインの ID を控える。並びに無ければ null。
+  // 抜いている間にほかのペインが終了・追加されると番号はずれるため、番号ではなく隣で覚える。
+  function slotOf(stashOrder, paneId) {
+    const index = stashOrder.indexOf(paneId);
+    if (index < 0) return null;
+    return { before: stashOrder.slice(0, index), after: stashOrder.slice(index + 1) };
+  }
+
+  // 抜いたペインを戻した並びを返す。残っている後ろのペインの直前、無ければ残っている前のペインの直後へ入れる。
+  // どちらも残っていなければ、今あるのは後から追加されたペインだけなので先頭へ入れる。控えが無ければ末尾。
+  function returnToSlot(stashOrder, paneId, slot) {
+    const result = stashOrder.filter(id => id !== paneId);
+    let index = result.length;
+    if (slot) {
+      const next = slot.after.find(id => result.includes(id));
+      // 前のペインが1つも残っていなければ indexOf(undefined) が -1 になり、先頭へ入る。
+      const previous = slot.before.findLast(id => result.includes(id));
+      index = next !== undefined ? result.indexOf(next) : result.indexOf(previous) + 1;
+    }
+    result.splice(index, 0, paneId);
+    return result;
+  }
+
   // 保存・保持役へ送る並び。常駐ペインは並びに含めず、表示中は表示を始める前の並びとして保存する。
   // 保存した並びに常駐ペインが入らないので、再起動後もしまわれたまま戻る。
   function layoutForSave({ order, stashOrder, focusedPaneId, view, terminals }) {
     let grid = withoutResidents(order, terminals);
-    const stashed = withoutResidents(stashOrder, terminals);
+    let stashed = withoutResidents(stashOrder, terminals);
     // 相談ルームの横に出している通常ペインは、格納したままの扱いに戻してから組み直す。
     if (view?.room && grid.includes(view.selectedId)) {
       grid = grid.filter(id => id !== view.selectedId);
-      stashed.splice(view.slotStashIndex ?? stashed.length, 0, view.selectedId);
+      stashed = returnToSlot(stashed, view.selectedId, view.slot);
     }
     if (!view) return { order: grid, stashOrder: stashed, focusedPaneId: isResident(terminals, focusedPaneId) ? null : focusedPaneId };
     const restoreIds = panesToRestore(view.stashedIds, stashed, terminals);
@@ -73,5 +96,5 @@
     return same && (view.colFr || view.rowFr) ? { colFr: view.colFr, rowFr: view.rowFr } : null;
   }
 
-  return { panesToStash, panesToRestore, visibleNormalIds, layoutForSave, layoutForRestore, canInheritFrom, sizingToRestore, withoutResidents };
+  return { panesToStash, panesToRestore, visibleNormalIds, layoutForSave, layoutForRestore, canInheritFrom, sizingToRestore, withoutResidents, slotOf, returnToSlot };
 });

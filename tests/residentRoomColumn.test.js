@@ -101,3 +101,38 @@ test('描き直しは相談ルームの列を DOM から外さず、フォーカ
   assert.equal(input.value, 'へんかんちゅう');
   assert.deepEqual([...root.children], [sidebar, root.querySelector('.grid'), f.column.element, browser]);
 });
+
+test('会話を広く表示は、隠れるものが画面に無ければ無効にし、戻る操作を残す', t => {
+  const f = setup(t);
+  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const sync = source.match(/\nfunction syncRoomColumns\(root\) \{[^]*?\n\}/)?.[0];
+  assert.ok(sync);
+  const root = f.document.createElement('div');
+  let rootWidth = 1200, button;
+  Object.defineProperty(root, 'clientWidth', { get: () => rootWidth });
+  const noop = () => {};
+  const context = vm.createContext({
+    window: { VKResidentRoomLayout: L }, document: f.document, residentRoomColumn: f.column,
+    paneFocusMode: { room: true, selectedId: 'p' }, terminals: { p: {} }, internalBrowserOpen: false,
+    internalBrowserSidebar: f.document.createElement('aside'), preferredInternalBrowserWidth: 0,
+    roomPaneHidden: false, roomSidebarPinned: false, roomSidebarFolded: false, sidebarOpen: false,
+    getSidebarWidth: () => 0, setRoomBrowserHidden: noop, residentSidebar: null, requestAnimationFrame: noop,
+    residentRoomView: { restorePosition: noop, setShownWorkPane: noop, setWide: value => { button = value; } },
+  });
+  vm.runInContext(sync, context);
+  const apply = () => context.syncRoomColumns(root);
+  const state = () => [button.wide, button.disabled];
+  apply();
+  assert.deepEqual(state(), [false, false]);
+  // 作業ペインが幅不足で隠れ、相談ルームだけが出ている。
+  rootWidth = 600; f.column.touch('room'); apply();
+  assert.deepEqual(state(), [false, true]);
+  assert.equal(f.switcher.textContent, '作業ペインを表示');
+  // 広く表示にしたまま狭くなっても、元に戻せて、戻すと隠れた列へのボタンが出る。
+  rootWidth = 1200; apply(); f.column.toggleWide('room'); apply();
+  rootWidth = 600; apply();
+  assert.deepEqual(state(), [true, false]);
+  f.column.toggleWide('room'); apply();
+  assert.equal(f.switcher.hidden, false);
+  assert.equal(f.switcher.textContent, '作業ペインを表示');
+});

@@ -54,14 +54,16 @@ html, body {
   flex-shrink: 0;
 }
 
-/* 幅が足りず隠れた列へ戻るボタン。右端のブラウザのボタンと重ねない。 */
+/* 幅が足りず隠れた列へ戻るボタン。右端のブラウザのボタンと重ねないため、
+   右の余白はそのボタンの位置（right: 44px）と幅（32px）に間隔 8px を足した値にする。 */
 .room-layout-switch {
   grid-column: 3;
   grid-row: 1;
   justify-self: end;
   display: flex;
   gap: 4px;
-  margin-right: 48px;
+  margin-left: 8px;
+  margin-right: 84px;
   -webkit-app-region: no-drag;
 }
 .room-layout-switch[hidden] { display: none; }

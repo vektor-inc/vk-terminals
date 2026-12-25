@@ -184,3 +184,13 @@ test('#814 アイコンの色は常駐ごとに安定し、白文字と 4.5:1 �
     assert.ok(1.05 / (0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05) >= 4.5, hex);
   }
 });
+
+test('会話の題は文節で折り返す', () => {
+  const css = require('node:fs').readFileSync(require('node:path').join(__dirname, '../renderer/residentRoom.css'), 'utf8');
+  const block = css.match(/\n\.resident-room-thread strong,\n\.resident-room-title-text \{([^}]*)\}/)?.[1];
+  assert.match(block, /overflow-wrap: anywhere;/);
+  assert.match(block, /word-break: auto-phrase;/);
+  assert.match(block, /line-break: strict;/);
+  // 後ろの指定で打ち消さない。
+  for (const rule of css.matchAll(/\n\.resident-room-title-text \{([^}]*)\}/g)) assert.doesNotMatch(rule[1], /word-break: normal/);
+});

@@ -581,7 +581,7 @@ function syncRoomColumns(root) {
   if (grid) grid.style.display = visible.pane ? '' : 'none';
   const appeared = column.apply(layout);
   if (appeared) residentRoomView.restorePosition();
-  residentRoomView.setWide({ wide: column.wide === 'room', disabled: column.wide !== 'room' && !paneOpen && !internalBrowserOpen });
+  residentRoomView.setWide({ wide: column.wide === 'room', disabled: column.wide !== 'room' && !visible.pane && !visible.browser });
   residentRoomView.setShownWorkPane(terminals[paneFocusMode.selectedId]?.workKey || null);
   setRoomBrowserHidden(!visible.browser);
   const paneHidden = paneOpen && !visible.pane;
@@ -6369,8 +6369,7 @@ function removeRoomPane() {
   tree.order = tree.order.filter(id => id !== paneId);
   const t = terminals[paneId];
   if (!t || t.resident) return;
-  tree.stashOrder = Array.isArray(tree.stashOrder) ? tree.stashOrder : [];
-  tree.stashOrder.splice(view.slotStashIndex ?? tree.stashOrder.length, 0, paneId);
+  tree.stashOrder = ResidentPaneView.returnToSlot(Array.isArray(tree.stashOrder) ? tree.stashOrder : [], paneId, view.slot);
   t.stashXtermOpen = false;
 }
 
@@ -6384,11 +6383,8 @@ function showRoomPane(paneId, { focus = true } = {}) {
   if (paneFocusMode.selectedId !== paneId) {
     removeRoomPane();
     if (!terminals[paneId].resident) {
-      const index = (tree.stashOrder || []).indexOf(paneId);
-      if (index >= 0) {
-        tree.stashOrder.splice(index, 1);
-        paneFocusMode.slotStashIndex = index;
-      }
+      paneFocusMode.slot = ResidentPaneView.slotOf(tree.stashOrder || [], paneId);
+      if (paneFocusMode.slot) tree.stashOrder = tree.stashOrder.filter(id => id !== paneId);
     }
     paneFocusMode.selectedId = paneId;
     tree.order = [paneId];

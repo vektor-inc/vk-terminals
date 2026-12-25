@@ -1,3 +1,4 @@
+const { publicPaneStates } = require('./renderer/statusState');
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
 // パスを持つローカル変数 shell と名前がぶつかるため、紛らわしさを避けて別名にしている。
 const { app, BrowserWindow, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification } = require('electron');
@@ -3036,6 +3037,7 @@ function normalizeHolderPane(pane, tmuxPaneId) {
     apiUrl: safeText(pane.apiUrl), apiPrUrl: safeText(pane.apiPrUrl),
     apiPrMerged: pane.apiPrMerged === true, apiWaitingMerge: pane.apiWaitingMerge === true,
     apiPaneNote: safeText(pane.apiPaneNote),
+    externalWaiting: pane.externalWaiting === true, suppressWaiting: pane.suppressWaiting === true,
   };
 }
 
@@ -4456,7 +4458,7 @@ ipcMain.on('terminal:report-states', (event, states) => {
     reportedScreenSnapshots,
     conditionalTerminalInput
   );
-  const payload = JSON.stringify({ updatedAt: new Date().toISOString(), terminals: statesWithScreenIdentifiers }, null, 2);
+  const payload = JSON.stringify({ updatedAt: new Date().toISOString(), terminals: publicPaneStates(statesWithScreenIdentifiers) }, null, 2);
   fs.writeFile(STATE_FILE, payload, 'utf8', () => {});
   // Web Push 通知（issue #396）: 入力待ち・マージ待ちへ変わった瞬間を検知して送信する。
   // POST /api/set-status・POST /api/set-title 由来の値も、renderer 側の terminals[paneId] を
@@ -5205,7 +5207,7 @@ function startHttpApi() {
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({
           updatedAt: new Date().toISOString(),
-          terminals: statesWithScreenIdentifiers,
+          terminals: publicPaneStates(statesWithScreenIdentifiers),
           usage,
           codexUsage,
           version: require('./package.json').version,
@@ -5582,12 +5584,25 @@ function startHttpApi() {
             res.end(JSON.stringify({ error: 'waiting must be a boolean' }));
             return;
           }
+          if (Object.hasOwn(parsed, 'suppressWaiting') && typeof parsed.suppressWaiting !== 'boolean') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'suppressWaiting must be a boolean' }));
+            return;
+          }
           const waiting = parsed.waiting;
+          const patch = { externalWaiting: waiting };
+          if (Object.hasOwn(parsed, 'suppressWaiting')) patch.suppressWaiting = parsed.suppressWaiting;
+          // 画面の定期報告を待たず、公開 API と状態ファイルにも指定を反映する。
+          for (const state of Object.values(cachedStates)) {
+            if (String(state.termId) === termId) Object.assign(state, patch);
+          }
+          fs.writeFile(STATE_FILE, JSON.stringify({ updatedAt: new Date().toISOString(), terminals: publicPaneStates(cachedStates) }), 'utf8', () => {});
           if (win && !win.isDestroyed()) {
-            win.webContents.send('terminal:set-status', termId, waiting);
+            win.webContents.send('terminal:set-status', termId, waiting, parsed.suppressWaiting);
           } else {
             // ウィンドウを閉じている間は、作り直したウィンドウへ戻す並びの記録へ反映する（issue #649）。
-            lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, termId, { externalWaiting: waiting });
+            lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, termId, patch);
+            saveHolderLayout(lastPaneLayout);
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, termId, waiting }));

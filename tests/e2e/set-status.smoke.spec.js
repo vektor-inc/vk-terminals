@@ -97,6 +97,25 @@ test('POST /api/set-status が renderer の waiting 表示へ反映される', a
     await expect(status).toHaveAttribute('data-status', 'waiting');
     await expect(pane).toHaveClass(/\bwaiting\b/);
 
+    // API の抑制指定が実際のデスクトップ表示と公開状態へ届くことを確かめる。
+    const suppressed = await fetch(`http://127.0.0.1:${port}/api/set-status`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ termId: '1', waiting: true, suppressWaiting: true }),
+    });
+    expect(suppressed.status).toBe(200);
+    await expect(pane).not.toHaveClass(/\bwaiting\b/);
+    await expect.poll(async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/states`);
+      const body = await response.json();
+      const state = Object.values(body.terminals).find(t => t.termId === '1');
+      return state && [state.waiting, state.externalWaiting, state.structuralWaiting, state.displayWaiting];
+    }).toEqual([false, false, false, false]);
+    await fetch(`http://127.0.0.1:${port}/api/set-status`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ termId: '1', waiting: true, suppressWaiting: false }),
+    });
+    await expect(pane).toHaveClass(/\bwaiting\b/);
+
     const clearResult = await postSetStatus(port, false);
     expect(clearResult.response.status).toBe(200);
 

@@ -738,6 +738,7 @@ curl -s http://127.0.0.1:13847/api/states \
 | `cwd` / `cwdShort` | カレントディレクトリ（フルパス / 短縮表示） |
 | `engine` | そのペインが起動した AI エンジン（`claude` / `codex`）。不明なときは `null`（issue #417） |
 | `waiting` | API 互換用のローカル入力待ち状態。管理ペインでは地の文の依頼表現でも `true` になりうる |
+| `suppressWaiting` | `true` の間、入力待ちの表示・通知・公開値を抑制（既定 `false`） |
 | `externalWaiting` | `POST /api/set-status` で設定された外部権威の入力待ち状態 |
 | `structuralWaiting` | TUI 固有の選択肢・定型フッターから確定した入力待ち状態 |
 | `displayWaiting` | 画面表示・利用者向け通知に使う入力待ち状態。管理ペインでは `structuralWaiting` または `externalWaiting` を反映 |
@@ -923,6 +924,18 @@ curl -i -s -X POST http://127.0.0.1:13847/api/set-title \
 
 #### `POST /api/set-status`
 
+任意の `suppressWaiting`（真偽値、既定 `false`）を `waiting` と一緒に指定できます。
+`true` の間は文言・画面構造・外部指定による入力待ちを、デスクトップ／モバイルのラベル・通知音・スマートフォン通知に出しません。
+`GET /api/states` と states.json の `waiting` / `externalWaiting` / `structuralWaiting` / `displayWaiting` は `false`、`status` / `displayStatus` は通常の実行中または待機状態になります。実行中の表示は保ちます。
+省略時は現在の指定を保持します。`null`・文字列・数値など真偽値以外は 400 となり、`waiting` も変更しません。`waiting` は引き続き必須です。
+指定中も外部の `waiting` を保持し、`false` で解除すると最新の指定と現在の画面に基づく判定へ戻ります。解除だけで過去の待機を通知しません。
+ウィンドウの開き直しと、保持役のペインをアプリ起動後につなぎ直す場合にも指定を復元します。送信前の安全確認には抑制前の情報を使います。
+
+```json
+{ "termId": "1", "waiting": false, "suppressWaiting": true }
+```
+
+
 指定ペインの入力待ち状態を外部権威として設定します。オーケストレーター等が GitHub status などの外部状態をもとに、ローカル PTY のパターン検知とは別レイヤーで `waiting` 表示を制御するための API です。
 
 ```bash
@@ -962,7 +975,7 @@ curl -s -X POST http://127.0.0.1:13847/api/set-status \
 - `400 {"error": "waiting must be a boolean"}` — `waiting` が真偽値以外
 - `404 {"error": "terminal <id> not found"}` — 指定 `termId` のペインが存在しない
 
-設定された値は `GET /api/states` のレスポンス（および `~/.vk-terminals/states.json`）の各ペインオブジェクトに `externalWaiting` フィールドとして含まれます。表示用 `status` はローカル `waiting` と `externalWaiting` の OR で `waiting` になります。
+設定された値は `GET /api/states` のレスポンス（および `~/.vk-terminals/states.json`）の各ペインオブジェクトに `externalWaiting` フィールドとして含まれます。`suppressWaiting` が無効なとき、表示用 `status` はローカル `waiting` と `externalWaiting` の OR で `waiting` になります。
 
 #### `POST /api/new-pane`
 

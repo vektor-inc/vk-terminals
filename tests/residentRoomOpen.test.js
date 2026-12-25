@@ -8,7 +8,7 @@ const vm = require('node:vm');
 // 実際の開閉・配置処理を組み合わせ、相談ルームへの遷移順を確かめる。
 function mount({ overlay, alreadyOpen }) {
   const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
-  const functions = ['showResidentRoom', 'setInternalBrowserOpen', 'syncInternalBrowserLayout'].map(name => {
+  const functions = ['showResidentRoom', 'setInternalBrowserOpen', 'syncInternalBrowserLayout', 'syncRoomColumns', 'setRoomBrowserHidden'].map(name => {
     const fn = source.match(new RegExp(`function ${name}\\([^]*?\\n\\}`))?.[0];
     assert.ok(fn, name);
     return fn;
@@ -24,10 +24,18 @@ function mount({ overlay, alreadyOpen }) {
   const document = { activeElement: null, body: { style: { setProperty() {} }, classList: { contains: () => false } }, getElementById: id => id === 'root' ? root : field };
   const origin = { isConnected: true, focus() { document.activeElement = origin; calls.push('old-focus'); } };
   const roomInput = { focus() { assert.equal(element.inert, false, 'フォーカス前に inert が外れる'); document.activeElement = roomInput; } };
-  const view = { setVisible(value) { calls.push(['visible', value]); }, focus() { roomInput.focus(); } };
+  const view = { setVisible(value) { calls.push(['visible', value]); }, focus() { roomInput.focus(); },
+    setWide() {}, setShownWorkPane() {}, restorePosition() {} };
+  // 列の部品は、開いた順だけを持つ代わりを使う（要素の扱いは residentRoomColumn.test.js）。
+  const column = { element: { contains: () => false }, recency: [], wide: null, preferredWidth: 500,
+    touch(name) { this.recency = [name, ...this.recency.filter(item => item !== name)]; },
+    forget(name) { this.recency = this.recency.filter(item => item !== name); },
+    apply() { return false; } };
   const context = vm.createContext({
     getComputedStyle: () => ({ display: 'flex', position: 'static' }),
-    document, window: { VKInternalBrowserLayout: require('../utils/internalBrowserLayout') },
+    document, window: { VKInternalBrowserLayout: require('../utils/internalBrowserLayout'), VKResidentRoomLayout: require('../utils/residentRoomLayout') },
+    residentRoomColumn: column, ensureRoomColumn: () => column, roomSidebarPinned: false, roomSidebarFolded: false, roomBrowserHidden: false, roomPaneHidden: false,
+    residentSidebar: null, setSidebarOpen() {}, isFocusLost: () => false,
     tree: { order: [] }, residentRoomView: view, paneFocusMode: alreadyOpen ? { resident: true, room: true } : null,
     residentHandoff: { noteDisplayChoice() {} }, terminals: {}, focusedPaneId: null,
     ResidentPaneView: { panesToStash: () => [] }, stashPane() {}, releaseNormalPaneFocusMode() {},
@@ -50,7 +58,9 @@ for (const alreadyOpen of [false, true]) {
   test(`#785 A15: 全面表示を閉じて相談ルームへ移り、遅延したフォーカス復帰を抑える（表示済み=${alreadyOpen}）`, () => {
     const f = mount({ overlay: true, alreadyOpen });
     f.context.showResidentRoom();
-    assert.equal(f.context.internalBrowserOpen, false);
+    // ブラウザは開いたまま、幅が足りないので隠すだけにする。
+    assert.equal(f.context.internalBrowserOpen, true);
+    assert.equal(f.context.internalBrowserSidebar.hidden, true);
     assert.equal(f.classes.has('internal-browser-overlay'), false);
     assert.equal(f.element.inert, false);
     assert.deepEqual(f.sent.filter(([name]) => name === 'internal-browser:session-open'), [['internal-browser:session-open', 'hidden']]);
@@ -84,6 +94,7 @@ test('U5: 自動非表示では検索・ホームの作業を保ち、明示終�
   assert.equal(f.context.internalBrowserHomeRequestGeneration, 9);
   assert.equal(error.textContent, '保持するエラー');
   assert.deepEqual(notices, []);
+  assert.equal(f.context.internalBrowserOpen, true);
   // 非表示中の明示終了も本体へ通知し、保存の中止とリセットを行える。
   f.context.setInternalBrowserOpen(false);
   assert.equal(state.open, false);

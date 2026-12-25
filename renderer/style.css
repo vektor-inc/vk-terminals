@@ -54,8 +54,34 @@ html, body {
   flex-shrink: 0;
 }
 
+/* 幅が足りず隠れた列へ戻るボタン。右端のブラウザのボタンと重ねない。 */
+.room-layout-switch {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+  display: flex;
+  gap: 4px;
+  margin-right: 48px;
+  -webkit-app-region: no-drag;
+}
+.room-layout-switch[hidden] { display: none; }
+.room-layout-switch-button {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--vktm--color--border-interactive);
+  border-radius: 5px;
+  background: #21262d;
+  color: #c9d1d9;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.room-layout-switch-button:hover { background: #30363d; }
+.grid[hidden] { display: none; }
+
 .app-title {
   grid-column: 2;
+  grid-row: 1;
   color: #6e7681;
   font-size: 12px;
   font-weight: 500;

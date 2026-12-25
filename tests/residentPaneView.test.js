@@ -68,6 +68,19 @@ test('並びを元へ戻せたときだけ列幅・行の比率を戻す', () =>
   assert.equal(sizingToRestore({ originalOrder: ['a'], colFr: null, rowFr: null }, ['a']), null);
 });
 
+test('相談ルームの横に出している通常ペインは、開く前の並びとして保存する', () => {
+  const terminals = { a: {}, b: {}, old: {}, r: { resident: true } };
+  const base = { resident: true, room: true, originalOrder: ['a', 'b'], stashedIds: ['a', 'b'], focusedPaneId: 'a' };
+  // 開く前にグリッドにあったペインは、グリッドへ戻した形で保存する。
+  const shown = layoutForSave({ order: ['b'], stashOrder: ['old', 'a'], focusedPaneId: 'b', view: { ...base, selectedId: 'b', slotStashIndex: 2 }, terminals });
+  assert.deepEqual(shown, { order: ['a', 'b'], stashOrder: ['old'], focusedPaneId: 'a' });
+  // もとから格納していたペインは、元の位置の格納のまま保存する。
+  const stashed = layoutForSave({ order: ['old'], stashOrder: ['a', 'b'], focusedPaneId: 'old', view: { ...base, selectedId: 'old', slotStashIndex: 0 }, terminals });
+  assert.deepEqual(stashed, { order: ['a', 'b'], stashOrder: ['old'], focusedPaneId: 'a' });
+  const resident = layoutForSave({ order: ['r'], stashOrder: ['old', 'a', 'b'], focusedPaneId: 'r', view: { ...base, selectedId: 'r' }, terminals });
+  assert.deepEqual(resident, { order: ['a', 'b'], stashOrder: ['old'], focusedPaneId: 'a' });
+});
+
 test('相談ルーム表示中の保存は通常ペインの元の並びと追加ペインを復元し、既存の格納を保つ', () => {
   const terminals = { a: {}, b: { lock: { close: false } }, old: {}, added: {}, r: { resident: true } };
   const view = { resident: true, room: true, selectedId: null, originalOrder: ['b', 'a'], stashedIds: ['b', 'a', 'added'], focusedPaneId: 'a' };

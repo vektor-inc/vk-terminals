@@ -32,6 +32,8 @@
     <button id="menu-btn" class="titlebar-menu-btn" type="button" aria-label="メニュー" aria-expanded="true" aria-controls="sidebar-menu" title="メニュー">
       <svg class="titlebar-icon" aria-hidden="true"><use href="icons/ui.svg#menu"></use></svg>
     </button>
+    <!-- 幅が足りず隠れた列へ戻るボタン（相談ルームの表示中だけ）。 -->
+    <div id="room-layout-switch" class="room-layout-switch" hidden></div>
     <span class="app-title">VK Terminals</span>
     <!-- 歯車は常時表示。設定モーダル（設定項目のみ）を開く。Claude の使用量は
          サイドバー最上部のカードへ統合した。使用率 80% 超過時の警告ドットは
@@ -66,6 +68,7 @@
   <script src="../utils/loopbackHost.js"></script>
   <script src="../utils/terminalLinkPolicy.js"></script>
   <script src="../utils/internalBrowserLayout.js"></script>
+  <script src="../utils/residentRoomLayout.js"></script>
   <script src="../utils/sidebarSectionState.js"></script>
   <script src="../utils/sidebarOrder.js"></script>
   <script src="sidebarOrder.js"></script>
@@ -97,6 +100,7 @@
   <script src="../utils/residentRoomDelay.js"></script>
   <script src="residentRoomModel.js"></script>
   <script src="residentRoomView.js"></script>
+  <script src="residentRoomColumn.js"></script>
   <script src="paneEnginePolicy.js"></script>
   <script src="internalBrowserWideMode.js"></script>
   <script src="taskQueueLink.js"></script>

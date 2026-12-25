@@ -372,7 +372,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   }
   function listItem(item, agents) {
     return { deliveryWaitCount: delayedCount(item), noReplyCount: item.noReplyCount || 0, replyCount: replyCount(item, agents), id: item.id, title: item.title, createdAt: item.createdAt, updatedAt: item.updatedAt, messageCount: item.messageCount, countedMessages: item.countedMessages, maxRounds: roundsOf(item),
-      limitReached: item.limitReached, limitReachedAtRounds: item.limitReachedAtRounds, stopped: item.stopped, participants: item.participants.map(({ id, name }) => ({ id, name })) };
+      limitReached: item.limitReached, limitReachedAtRounds: item.limitReachedAtRounds, stopped: item.stopped, participants: item.participants.map(({ id, name }) => ({ id, name })),
+      // 閉じた作業ペインは数えない。
+      workPaneCount: (item.workPanes || []).filter(key => workPaneState(key) !== 'closed').length };
   }
 
   // 宛先ごとの結果。名前と状態コードを返し、説明文は状態ごとに 1 度だけ付ける。同じ宛先は 1 つにまとめられているため、応答の大きさは入力の上限の内側に収まる。

@@ -34,8 +34,13 @@
   // 保存・保持役へ送る並び。常駐ペインは並びに含めず、表示中は表示を始める前の並びとして保存する。
   // 保存した並びに常駐ペインが入らないので、再起動後もしまわれたまま戻る。
   function layoutForSave({ order, stashOrder, focusedPaneId, view, terminals }) {
-    const grid = withoutResidents(order, terminals);
+    let grid = withoutResidents(order, terminals);
     const stashed = withoutResidents(stashOrder, terminals);
+    // 相談ルームの横に出している通常ペインは、格納したままの扱いに戻してから組み直す。
+    if (view?.room && grid.includes(view.selectedId)) {
+      grid = grid.filter(id => id !== view.selectedId);
+      stashed.splice(view.slotStashIndex ?? stashed.length, 0, view.selectedId);
+    }
     if (!view) return { order: grid, stashOrder: stashed, focusedPaneId: isResident(terminals, focusedPaneId) ? null : focusedPaneId };
     const restoreIds = panesToRestore(view.stashedIds, stashed, terminals);
     const restored = [...grid, ...restoreIds];

@@ -180,7 +180,7 @@ test('128 render はサイドバーを外さず後続だけを交換し、未接
     schedulePaneLayoutSave: noop, hideTermLinkTooltip: noop, setupPanel: null,
     ensureSidebar: () => ui.el('#sidebar') || Object.assign(ui.document.createElement('nav'), { id: 'sidebar' }),
     renderGrid: () => ui.document.createElement('main'), internalBrowserSidebar: ui.document.createElement('aside'),
-    ensureAddonWidgetView: noop, syncInternalBrowserLayout: noop, renderPaneStash: noop,
+    ensureAddonWidgetView: noop, syncInternalBrowserLayout: noop, renderPaneStash: noop, ensureRoomColumn: () => null,
     setSidebarWidth: noop, getSidebarWidth: noop, getAllLeafIds: () => [], attachHiddenResidents: noop, observePanes: noop,
     residentHandoffBands: new Map(),
   });

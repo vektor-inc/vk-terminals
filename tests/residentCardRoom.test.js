@@ -111,7 +111,7 @@ test('#787 続きの表示・更新時のフォーカス・カード情報の解
   input.dispatchEvent(new window.Event('compositionend')); await pause(); assert.equal(input.value, '@ナツ ');
   assert.equal(view.element.querySelector('.resident-room-recent'), null);
   view.openAgent(agents[0]); await pause();
-  [...view.element.querySelectorAll('button')].find(n => n.textContent === '新しいスレッドを始める').click(); await pause();
+  view.element.querySelector('.resident-room-new-thread').click(); await pause();
   assert.equal(view.element.querySelector('.resident-room-recent'), null); assert.equal(view.element.querySelector('.resident-room-card-status').hidden, true);
   view.setVisible(false); view.setVisible(true); await pause(); assert.equal(guide.hidden, true);
 });

@@ -101,7 +101,7 @@
     const notice = el('div', 'resident-room-guide'); notice.hidden = true;
     notice.append(el('p', '', 'カードから相談ルームで話しかけられます。常駐ペインはカードの「ペインを表示」から開けます。'), button('閉じる', () => { notice.hidden = true; focusVisible(); }));
     const recipientGroup = el('div', 'resident-room-recipient');
-    const recipientNote = el('p'); recipientNote.setAttribute('role', 'status'); recipientGroup.append(recipientNote, addRecipient);
+    const recipientNote = el('p'); recipientNote.id = 'resident-room-recipient-note'; recipientNote.setAttribute('role', 'status'); input.setAttribute('aria-describedby', `${hint.id} ${recipientNote.id}`); recipientGroup.append(recipientNote, addRecipient);
     compose.replaceChildren(cardStatus, recipientGroup, label, suggestionList, input, hint, actions);
     detail.append(detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, notice, layout);
     const row = el('div', 'resident-room-row'); row.hidden = true;
@@ -720,7 +720,7 @@
       const problem = selected === null && agent && ['stopped', 'error'].includes(state?.status);
       const operation = state?.roomOperation;
       const focused = cardStatus.contains(document.activeElement);
-      const key = JSON.stringify([selected, agent?.id, agent?.name, state, operation]);
+      const key = JSON.stringify([selected, agent?.id, agent?.name, state?.status, state?.error, state?.roomBlocked, operation, state?.roomFailure, state?.roomPane]);
       setHidden(cardStatus, !problem);
       updateContent(cardStatus, key, () => {
         if (!problem) return [];
@@ -731,7 +731,7 @@
         if (state.status === 'error' && state.roomPane) nodes.push(button('ペインを表示して確認', () => onShowPane(agent.id)));
         return nodes;
       });
-      if (focused) (cardStatus.querySelector('button') || input).focus();
+      if (focused && !cardStatus.contains(document.activeElement)) (cardStatus.querySelector('button') || input).focus();
       if (agent && M.hasRecipient(drafts.get(null) || '', agent.name, agents)) offerRecipient = false;
       const add = selected === null && agent && offerRecipient;
       setHidden(addRecipient, !add); setHidden(recipientGroup, !add);
@@ -920,7 +920,7 @@
         visible = value; focusPending = value; generation++; syncSidebar(); closeOptions();
         if (timer) cancel(timer); timer = null;
         if (value) {
-          if (!guideSeen && agents.length) {
+          if (!guideSeen && agents.length && section.isConnected && !section.closest('[hidden], [inert]')) {
             guideSeen = true; notice.hidden = false;
             try { storage?.setItem(GUIDE_KEY, 'seen'); } catch (_) { /* 保存できなくても、この起動では再表示しない。 */ }
           }

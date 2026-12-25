@@ -330,7 +330,7 @@ function animateLayoutChange(update, { direction = 'enter', shouldAnimate = () =
 let sidebarFocusSettledOnClose = false;
 // 今の開閉が、利用者がその場でサイドバーを閉じる・開く操作（setSidebarOpen の userInitiated）によるものか。
 let sidebarToggledByUser = false;
-// 今の開閉の、中にあったフォーカスの行き先を呼び出し元が決めるか（setSidebarOpen の focusDecidedByCaller。カードから常駐を表示するとき）。
+// 今の開閉の、中にあったフォーカスの行き先を呼び出し元が決めるか（setSidebarOpen の focusDecidedByCaller。ペイン表示ボタンから常駐を表示するとき）。
 // 決めるなら、ここでは動かさない（メニューボタンを経由して二度動かさない）。
 let sidebarFocusDecidedByCaller = false;
 function syncSidebarInert(aside, overlay) {
@@ -3627,7 +3627,7 @@ function createSidebar() {
 function createResidentAgentsGroup() {
   residentRoomView = VKResidentRoomView.create({
     document, ipc: VKIpc, storage: { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) },
-    onOpen: showResidentRoom,
+    onOpen: () => { residentRoomCaller = null; showResidentRoom(); },
     onResume: id => residentSidebar?.resumeFromRoom(id),
     onShowPane: id => residentSidebar?.showPaneFromRoom(id),
     onHide: () => { hideResidentPane({ focus: 'caller' }); if (residentRoomCaller && residentSidebar?.focusCard(residentRoomCaller)) { residentRoomCaller = null; return; } if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },

@@ -126,6 +126,7 @@
 .resident-room-to-button { max-width: 100%; min-height: 28px; padding: 4px 12px; border: 1px solid #6e7681; border-radius: 999px; background: transparent; color: #c9d1d9; font: inherit; font-size: 12px; line-height: 1.4; cursor: pointer; }
 .resident-room-to-button[aria-pressed="true"] { border-color: #58a6ff; background: #163354; color: #a5d6ff; }
 .resident-room-to-button[aria-disabled="true"] { border-style: dashed; color: #8b949e; cursor: default; }
+.resident-room-to > span.resident-room-hint { white-space: nowrap; }
 .resident-room-to > p.resident-room-hint { flex: 1 1 220px; margin-left: 4px; }
 /* 送りの枠でフォーカス枠が切れないよう内側に描く。 */
 .resident-room .resident-room-to-button:focus-visible { outline-offset: -2px; }

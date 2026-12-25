@@ -1679,6 +1679,21 @@ test('#814 宛先ボタンは手入力と押下状態を同期し、前方一致
   assert.equal(input.value, '@和田2 確認');
 });
 
+test('#814 宛先の見出しは常駐の増減に合わせて人数を示し、読み上げのグループ名は変えない', async () => {
+  const f = await chatFixture([resident(1, '和田')]);
+  const group = f.nodes.find(n => n.className === 'resident-room-to-buttons');
+  const label = group.parentNode.children[0];
+  const sync = definitions => f.view.syncSidebar({ body: f.doc.createElement('div'), summary: f.doc.createElement('span'), definitions, availability: { supported: true }, states: new Map() });
+  assert.equal(label.textContent, '宛先（全3人）');
+  sync(chatAgents.slice(0, 2));
+  assert.equal(label.textContent, '宛先（全2人）');
+  sync(chatAgents.slice(0, 1));
+  assert.equal(label.textContent, '宛先');
+  sync(chatAgents);
+  assert.equal(label.textContent, '宛先（全3人）');
+  assert.equal(group.attrs['aria-label'], '宛先');
+});
+
 test('#814 宛先ボタンは変換中と送信中に本文を書き換えない', async () => {
   const f = await chatFixture([resident(1, '和田')]);
   const input = f.nodes.find(n => n.tag === 'textarea');

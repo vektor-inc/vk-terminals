@@ -513,6 +513,8 @@
         node.setAttribute('aria-disabled', (agent.stopped && !pressed) || input.readOnly ? 'true' : 'false');
         if (recipientButtons.children[index] !== node) recipientButtons.insertBefore(node, recipientButtons.children[index] || null);
       });
+      // 送り枠の外に隠れた常駐がいても気づけるよう、2人以上なら見出しに人数を添える。
+      setText(recipientLabel, agents.length > 1 ? `宛先（全${agents.length}人）` : '宛先');
       setHidden(recipientLabel, !agents.length); setHidden(recipientButtons, !agents.length);
     }
     function toggleRecipient(id, event) {

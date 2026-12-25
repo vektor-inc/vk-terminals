@@ -2180,12 +2180,11 @@ button.sidebar-section-header:hover {
 .resident-card[data-status="stopped"] .resident-card-dot { border-color: #8b949e; background: transparent; }
 .resident-card.is-error .resident-card-dot { background: #f85149; border-color: #f85149; }
 .resident-card[data-status="inactive"] .resident-card-dot { display: none; }
-/* #809: 狭いサイドバーでも常駐エージェントの題を省略せず、操作ボタンと並べる。 */
-.sidebar-section-card:has(.resident-agents-settings) {
-  padding-inline: 0;
-}
-.sidebar-section-card:has(.resident-agents-settings) .sidebar-section-label {
-  font-feature-settings: "palt";
+/* #809: 狭いサイドバーでは常駐エージェントの見出しだけ折り返す。 */
+.sidebar-section-header:has(.resident-agents-settings) .sidebar-section-label {
+  white-space: normal;
+  overflow: visible;
+  line-height: 1.25;
 }
 /* 歯車を追加した見出しでも、最小幅で題を省略しない。 */
 .sidebar-section-controls:has(> .resident-agents-settings) {

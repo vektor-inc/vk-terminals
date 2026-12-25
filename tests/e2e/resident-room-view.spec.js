@@ -442,9 +442,9 @@ test('A1: 本文のスクロール位置・末尾追従を復元する', async (
   await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
 });
 
-// @title タイトルと作業ペインの一覧はキーで操作して閉じられる
-// @step 会話のタイトルを押してスレッド一覧を開き、下キーで移動してから Esc で閉じる。
-// @check 選択中のスレッドにフォーカスがあり、一覧は列の内側に収まり、閉じるとタイトルへフォーカスが戻る。
+// @title 一時停止中に「返事を書く」を押すと案内先の「再開する」が分かる
+// @step 要返事のある一時停止中のスレッドで、「返事を書く」をマウスで押す。
+// @check 「再開する」にフォーカスが移り、枠が表示される。
 test('#817: 一時停止中にマウスで「返事を書く」を押すと、「再開する」に枠が出る', async ({ page }) => {
   await mountRoom(page);
   await page.evaluate(() => {
@@ -466,6 +466,9 @@ test('#817: 一時停止中にマウスで「返事を書く」を押すと、�
   await expect(resume).toHaveCSS('outline-style', 'solid');
 });
 
+// @title タイトルと作業ペインの一覧はキーで操作して閉じられる
+// @step 会話のタイトルを押してスレッド一覧を開き、下キーで移動してから Esc で閉じる。
+// @check 選択中のスレッドにフォーカスがあり、一覧は列の内側に収まり、閉じるとタイトルへフォーカスが戻る。
 test('#816: スレッド一覧の開閉とキー操作', async ({ page }) => {
   await mountRoom(page, 600);
   const title = page.locator('.resident-room-title'), menu = page.locator('.resident-room-threads');

@@ -395,11 +395,12 @@ test('#817 削除したスレッドは、画像を含めて再起動後も戻ら
 });
 
 // 相談ルームと添付を、実際の保存先で組み合わせる。
-async function roomWithAttachments(t, f, { decode, now } = {}) {
+async function roomWithAttachments(t, f, { decode, now, beforeLoad } = {}) {
   const files = createRoomFiles(f.directory, { worker: false });
   const attachments = createRoomAttachments(f.directory, { decode: decode || (async bytes => ({ ...inspectImage(bytes), thumbnail: PNG.toString('base64') })), ...(now ? { now } : {}), warn: () => {} });
   const room = createResidentRoom({ files, attachments, listDefinitions: () => ({ agents: [{ id: 'a', name: '担当' }] }), isStopped: () => false, canDeliver: async () => ({ ok: false }), deliver: async () => ({ status: 'not-sent' }), maxRounds: () => 10, autoPump: false, warn: () => {} });
   t.after(() => files.releaseOwnership());
+  beforeLoad?.(files);
   await room.list();
   return { files, attachments, room };
 }
@@ -431,6 +432,8 @@ test('#817 本文を消したあとで消せなかった画像は、記録から
   await fs.unlink(blocker); await fs.mkdir(blocker, { mode: 0o700 });
   assert.equal((await app.room.remove(made.thread)).ok, true);
   assert.ok((await fs.readdir(f.folder)).includes(made.thread + '.removal.json'));
+  // 1 件が消せなくても、残りの画像と対応表は消す。
+  assert.deepEqual(await namesWith(f, made.draft, made.thread + '-1.binding'), []);
   await fs.rmdir(blocker);
   time += 60000; await app.room.pump();
   assert.deepEqual(await namesWith(f, made.thread, made.sent, made.draft), []);
@@ -473,29 +476,62 @@ test('#817 所属を持たない以前の管理情報は読め、起動時に対
   assert.deepEqual(await namesWith(f, made.sent), []);
 });
 
-for (const first of ['取り込み', '削除']) test(`#817 添付の取り込みと削除は順番に行う（${first}が先）`, async t => {
-  let release, started = false;
-  const gate = new Promise(resolve => { release = resolve; });
-  let hold = false;
+// 復号を止めておける相談ルーム。
+async function roomWithHeldDecode(t) {
+  const held = { on: false, started: false };
+  held.gate = new Promise(resolve => { held.release = resolve; });
   const f = await fixture(t), app = await roomWithAttachments(t, f, { decode: async bytes => {
-    if (hold) { started = true; await gate; }
+    if (held.on) { held.started = true; await held.gate; }
     return { ...inspectImage(bytes), thumbnail: PNG.toString('base64') };
   } });
   const { thread: id } = await app.room.post({ author: { kind: 'human' }, text: '相談' });
   const load = () => app.room.importAttachment({ thread: id, name: 'a.png', bytes: PNG });
-  if (first === '取り込み') {
-    hold = true;
-    const importing = load();
-    while (!started) await new Promise(resolve => setTimeout(resolve, 2));
-    const removing = app.room.remove(id);
-    release();
-    assert.equal((await importing).ok, true);
-    assert.equal((await removing).ok, true);
-  } else {
-    const removing = app.room.remove(id), importing = load();
-    assert.equal((await removing).ok, true);
-    assert.equal((await importing).reason, 'thread-not-found');
-  }
-  assert.deepEqual(await fs.readdir(f.folder), []);
-  assert.deepEqual((await app.room.list()).draftAttachments, []);
+  return { f, app, id, load, held, startHeld: async () => { held.on = true; const importing = load(); while (!held.started) await new Promise(resolve => setTimeout(resolve, 2)); return { importing }; } };
+}
+
+test('#817 画像の復号を待つ間も、一時停止と投稿と再開は進み、下書きは確定する', async t => {
+  const r = await roomWithHeldDecode(t);
+  const { importing } = await r.startHeld();
+  assert.equal((await r.app.room.pause(r.id)).ok, true);
+  assert.equal((await r.app.room.resume(r.id)).ok, true);
+  assert.equal((await r.app.room.post({ author: { kind: 'human' }, threadId: r.id, text: '追記' })).ok, true);
+  r.held.release();
+  assert.equal((await importing).ok, true);
+});
+
+test('#817 画像の復号を待つ間に削除したスレッドへは、下書きを書かない', async t => {
+  const r = await roomWithHeldDecode(t);
+  const { importing } = await r.startHeld();
+  assert.equal((await r.app.room.remove(r.id)).ok, true);
+  r.held.release();
+  assert.equal((await importing).reason, 'thread-not-found');
+  assert.deepEqual(await fs.readdir(r.f.folder), []);
+  assert.deepEqual((await r.app.room.list()).draftAttachments, []);
+});
+
+test('#817 削除の受け付け中に始めた添付の取り込みは断る', async t => {
+  const r = await roomWithHeldDecode(t);
+  const removing = r.app.room.remove(r.id), importing = r.load();
+  assert.equal((await removing).ok, true);
+  assert.equal((await importing).reason, 'thread-not-found');
+  assert.deepEqual(await fs.readdir(r.f.folder), []);
+});
+
+test('#817 本文の有無を確かめられない間は、削除の記録を残し、確かめられてから消し直す', async t => {
+  let time = 1000;
+  const f = await fixture(t), app = await roomWithAttachments(t, f);
+  const made = await threadWithImages(app);
+  await app.attachments.prepareRemoval(made.thread);
+  await app.files.remove(made.thread);
+  app.files.releaseOwnership();
+  let read;
+  const next = await roomWithAttachments(t, f, { now: () => time, beforeLoad: files => {
+    read = files.read;
+    files.read = () => Promise.reject(Object.assign(new Error('EIO'), { kind: 'temporary' }));
+  } });
+  assert.ok((await fs.readdir(f.folder)).includes(made.thread + '.removal.json'));
+  assert.ok((await namesWith(f, made.sent)).length > 0);
+  next.files.read = read;
+  time += 60000; await next.room.pump();
+  assert.deepEqual(await namesWith(f, made.thread, made.sent), []);
 });

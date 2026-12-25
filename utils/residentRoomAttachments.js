@@ -18,7 +18,7 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
   const drafts = new Map(), publishing = new Set(), bindings = new Set(), warned = new Set();
   // 削除の途中のスレッド。周期の掃除は、その削除の記録に触れない。
   const removing = new Set();
-  let chain = Promise.resolve(), lastSweep = -Infinity;
+  let chain = Promise.resolve(), decoding = Promise.resolve(), lastSweep = -Infinity;
   const serial = task => { const result = chain.then(task); chain = result.catch(() => {}); return result; };
   async function folder() {
     for (const dir of [dataDirectory, parent, directory]) {
@@ -62,8 +62,15 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
     for (const name of await fs.readdir(directory)) total += (await fs.lstat(path.join(directory, name))).size;
     return total;
   }
+  const unlink = name => fs.unlink(path.join(directory, name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  // 途中で失敗しても残りを続け、最初の失敗を最後に返す。
+  async function attemptAll(items, task) {
+    let failure = null;
+    for (const item of items) { try { await task(item); } catch (error) { failure ||= error; } }
+    if (failure) throw failure;
+  }
   async function removeImage(id) {
-    for (const suffix of ['.png', '.jpeg', '.thumb', '.json']) await fs.unlink(path.join(directory, id + suffix)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await attemptAll(['.png', '.jpeg', '.thumb', '.json'], suffix => unlink(id + suffix));
   }
   async function descriptors(thread, message) {
     try {
@@ -96,16 +103,17 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
     for (const image of transaction.images) if (!retained.has(image.id)) await write(image.id + '.json', JSON.stringify(image));
     await fs.unlink(path.join(directory, name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
   }
-  const unlink = name => fs.unlink(path.join(directory, name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
-  // 削除の記録の対象を消す。記録は最後に消し、途中で失敗しても次の掃除でやり直す。
+  // 削除の記録の対象をすべて消す。記録は、残りが無くなってから消す。
   async function erase(record) {
-    for (const id of record.images) { drafts.delete(id); await removeImage(id); }
-    for (const name of record.files) { await unlink(name); bindings.delete(name); }
+    await attemptAll([...record.images.map(id => ({ id })), ...record.files.map(name => ({ name }))], async ({ id, name }) => {
+      if (id) { drafts.delete(id); await removeImage(id); }
+      else { await unlink(name); bindings.delete(name); }
+    });
     await unlink(record.thread + REMOVAL_SUFFIX);
   }
-  // 中断した削除。本文が残っていれば削除は成立していないため記録を捨て、無ければ消し直す。
-  async function resumeRemovals(threadExists) {
-    if (!threadExists) return;
+  // 中断した削除。本文があれば削除は成立していないため記録を捨て、無ければ消し直す。確かめられなければ記録を残す。
+  async function resumeRemovals(threadPresence) {
+    if (!threadPresence) return;
     for (const name of (await fs.readdir(directory)).filter(n => n.endsWith(REMOVAL_SUFFIX))) {
       const thread = name.slice(0, -REMOVAL_SUFFIX.length);
       if (!UUID.test(thread) || removing.has(thread)) continue;
@@ -113,18 +121,48 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
         const record = await json(name, MAX_REMOVAL_BYTES);
         if (record.thread !== thread || !Array.isArray(record.images) || record.images.some(id => !UUID.test(id))
           || !Array.isArray(record.files) || record.files.some(file => typeof file !== 'string' || path.basename(file) !== file || !file.endsWith('.json'))) throw new Error('invalid removal');
-        if (await threadExists(thread)) await unlink(name);
-        else await erase(record);
+        const presence = await threadPresence(thread);
+        if (presence === 'present') await unlink(name);
+        else if (presence === 'missing') await erase(record);
       } catch { warning(name); }
     }
   }
+  const LIMIT_MESSAGE = '添付できるのは1発言4枚までです。';
+  const QUOTA_MESSAGE = '画像の保存容量が512 MBに達しました。新しい画像は添付できません。';
+  // 画像の検査と復号。保存場所には触れず、復号だけを 1 件ずつ行う。
+  async function prepare(request) {
+    if (!request || !(request.thread === null || (typeof request.thread === 'string' && UUID.test(request.thread)))) throw new Error(LIMIT_MESSAGE);
+    const raw = request.bytes;
+    if (!(raw instanceof Uint8Array) || raw.byteLength > MAX_IMAGE_BYTES) throw new Error('画像は1枚10 MBまでです。');
+    const bytes = Buffer.from(raw);
+    const header = inspectImage(bytes);
+    const run = decoding.then(() => decode(bytes));
+    decoding = run.catch(() => {});
+    const decoded = await run;
+    const thumbnail = Buffer.from(decoded.thumbnail, 'base64');
+    if (!thumbnail.length || thumbnail.length > 2 * 1024 * 1024 || decoded.width !== header.width || decoded.height !== header.height) throw new Error('画像を読み込めませんでした。');
+    return { thread: request.thread, name: imageName(request.name), bytes, header, thumbnail };
+  }
+  // 下書きの確定。枚数と容量は、書き込む直前の状態で確かめる。
+  const publish = ({ thread, name, bytes, header, thumbnail }) => serial(async () => {
+    await folder();
+    const existing = [...drafts.values()].filter(meta => meta.thread === thread);
+    if (existing.length >= 4) throw new Error(LIMIT_MESSAGE);
+    if (existing.reduce((sum, meta) => sum + meta.size, 0) + bytes.length > MAX_MESSAGE) throw new Error('1発言の画像は合計20 MBまでです。');
+    if (await usage() + bytes.length + thumbnail.length + 8192 > quota) throw new Error(QUOTA_MESSAGE);
+    const id = randomUUID(), meta = { id, name, size: bytes.length, ...header, at: now(), state: 'draft' };
+    try { await write(id + '.' + header.format, bytes); await write(id + '.thumb', thumbnail); await write(id + '.json', JSON.stringify(meta)); }
+    catch (error) { await removeImage(id); throw error; }
+    drafts.set(id, { ...meta, thread });
+    return { ...meta, thumbnail: 'data:image/png;base64,' + thumbnail.toString('base64') };
+  });
   return {
     // 所有権を得た相談ルームの ready の後だけ呼ぶ。参照を検査できないときは何も消さない。
-    initialize: (messageMatches = null, threadExists = null) => serial(async () => {
+    initialize: (messageMatches = null, threadPresence = null) => serial(async () => {
       if (now() - lastSweep < 60000) return;
       lastSweep = now();
       await folder();
-      await resumeRemovals(threadExists);
+      await resumeRemovals(threadPresence);
       const referenced = new Set();
       let names = await fs.readdir(directory);
       for (const name of names.filter(n => n.endsWith('.binding.json'))) bindings.add(name);
@@ -181,27 +219,9 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
         }
       } catch { warning(checking); } // 参照や所有者を確かめられない保存物は残す。
     }),
-    import: request => serial(async () => {
-      await folder();
-      const existing = [...drafts.values()].filter(meta => meta.thread === request?.thread);
-      if (!request || !(request.thread === null || (typeof request.thread === 'string' && UUID.test(request.thread))) || existing.length >= 4) throw new Error('添付できるのは1発言4枚までです。');
-      const raw = request.bytes;
-      if (!(raw instanceof Uint8Array) || raw.byteLength > MAX_IMAGE_BYTES) throw new Error('画像は1枚10 MBまでです。');
-      const bytes = Buffer.from(raw);
-      const header = inspectImage(bytes);
-      const previous = existing.reduce((sum, meta) => sum + meta.size, 0);
-      if (previous + bytes.length > MAX_MESSAGE) throw new Error('1発言の画像は合計20 MBまでです。');
-      if (await usage() + bytes.length > quota) throw new Error('画像の保存容量が512 MBに達しました。新しい画像は添付できません。');
-      const decoded = await decode(bytes);
-      const thumbnail = Buffer.from(decoded.thumbnail, 'base64');
-      if (!thumbnail.length || thumbnail.length > 2 * 1024 * 1024 || decoded.width !== header.width || decoded.height !== header.height) throw new Error('画像を読み込めませんでした。');
-      const id = randomUUID(), meta = { id, name: imageName(request.name), size: bytes.length, ...header, at: now(), state: 'draft' };
-      if (await usage() + bytes.length + thumbnail.length + 8192 > quota) throw new Error('画像の保存容量が512 MBに達しました。新しい画像は添付できません。');
-      try { await write(id + '.' + header.format, bytes); await write(id + '.thumb', thumbnail); await write(id + '.json', JSON.stringify(meta)); }
-      catch (error) { await removeImage(id); throw error; }
-      drafts.set(id, { ...meta, thread: request.thread });
-      return { ...meta, thumbnail: 'data:image/png;base64,' + thumbnail.toString('base64') };
-    }),
+    prepare,
+    publish,
+    import: async request => publish(await prepare(request)),
     draftList: () => serial(async () => publishing.size ? null : Promise.all([...drafts.values()].map(async meta => {
       let thumbnail = '';
       try { thumbnail = 'data:image/png;base64,' + (await read(meta.id + '.thumb', 2 * 1024 * 1024)).toString('base64'); }

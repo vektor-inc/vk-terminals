@@ -147,12 +147,26 @@ test('#817 一時停止中に受け付けた起票は、順番を待つ間に再
   const first = f.create();
   await waitForPost(f);
   await f.room.pause(f.input.thread);
+  let firstDone = false; first.then(() => { firstDone = true; });
   const second = f.create();
   await f.room.resume(f.input.thread);
-  assert.equal((await first).ok, true);
   assert.equal((await second).reason, 'thread-paused');
+  assert.equal(firstDone, false, '先の起票の通信を待たずに断る');
+  assert.equal((await first).ok, true);
   assert.equal(f.calls().filter(c => c.input).length, 1);
   assert.equal(f.stored().createdIssueCount, 1);
+});
+
+test('#817 順番を待つ間に一時停止し、期限も過ぎた起票には、一時停止の案内を返す', async t => {
+  const f = await fixture(t, 'slow');
+  const first = f.create();
+  await waitForPost(f);
+  let connected = true;
+  const second = f.create({}, f.source, { isConnected: () => connected });
+  await f.room.pause(f.input.thread);
+  connected = false;
+  assert.equal((await first).ok, true);
+  assert.equal((await second).reason, 'thread-paused');
 });
 
 test('#817 事前確認の間に一時停止と再開が済んだ起票は送らず、何も記録しない', async t => {

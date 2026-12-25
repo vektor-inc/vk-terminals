@@ -31,7 +31,7 @@ function tempDirectory(t) {
 const uuidOf = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 
 // 配達の外との境界（常駐の状態・届ける処理）を、テストから操作できる形にした相談ルーム。
-function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds = 10, runtime = null, workPaneState } = {}) {
+function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds = 10, runtime = null, workPaneState, attachments } = {}) {
   const state = { agents, stops: {}, stopped: new Set(), gate: {}, outcome: { status: 'delivered' }, delivered: [], gates: [], rounds, time: 1_000, uuid: 0, notified: [], warnings: [], hook: null, definitionsUnreadable: false };
   const fixture = { files: createRoomFiles(directory) };
   // make() は、アプリを起動し直したのと同じ（前の起動の所有権を手放し、保存先から読み直す新しい起動を作る）。
@@ -42,7 +42,7 @@ function roomFixture(t, { directory = tempDirectory(t), agents = AGENTS, rounds 
     return build(fixture.files);
   };
   const build = files => createResidentRoom({
-    files, retryOwnershipMs: 0, workPaneState,
+    files, retryOwnershipMs: 0, workPaneState, attachments,
     listDefinitions: () => { state.hook?.(); return state.definitionsUnreadable ? null : { agents: state.agents }; },
     isStopped: id => runtime ? runtime.isStopped(id) : state.stopped.has(id),
     canDeliver: async id => { state.gates.push(id); return state.gate[id] || { ok: true, reason: null, message: '' }; },
@@ -1425,4 +1425,110 @@ test('#817 通知の確保のあとに一時停止と再開が済んでも、確
   assert.equal(f.room.isPausedSince(item), false);
   await f.room.pause(item.threadId); await f.room.resume(item.threadId);
   assert.equal(f.room.isPausedSince(item), true);
+});
+
+test('#817 通知を戻す保存が一時的に失敗しても、復旧後に 1 回だけ通知する', async t => {
+  const { notifyRoomReplies } = require('../utils/residentRoomNotification');
+  const f = roomFixture(t);
+  const ask = text => f.room.post({ author: f.resident('wada', '和田'), text, awaitUserReply: true });
+  await ask('一つめ'); const second = await ask('二つめ');
+  const save = f.files.save;
+  const pushed = [];
+  const run = push => notifyRoomReplies({ room: f.room, Notification: { isSupported: () => false }, enabled: () => true, isVisible: () => false, announce() {}, open() {}, push });
+  await run(async value => {
+    pushed.push(value.tag);
+    await f.room.pause(second.thread);
+    f.files.save = async () => { f.files.save = save; throw new Error('disk full'); };
+  });
+  assert.equal(f.files.save, save, '通知を戻す保存が失敗した');
+  await f.room.pump();
+  await f.room.resume(second.thread);
+  const push = async value => { pushed.push(value.tag); };
+  await run(push); await run(push);
+  assert.equal(pushed.filter(tag => tag === `room-${second.thread}-1`).length, 1);
+  f.room = f.make();
+  assert.deepEqual(await f.room.claimNotifications(), []);
+});
+
+for (const author of ['常駐', '利用者']) test(`#817 再開の保存が終わる前に受け付けた${author}の投稿は記録しない`, async t => {
+  const f = roomFixture(t);
+  const { thread: id } = await post(f, f.human, '相談');
+  await f.room.pause(id);
+  const save = f.files.save;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  f.files.save = async (...args) => { await gate; return save(...args); };
+  const resuming = f.room.resume(id);
+  const posting = post(f, author === '常駐' ? f.resident('wada', '和田') : f.human, '停止中の発言', id);
+  release();
+  assert.equal((await resuming).ok, true);
+  assert.equal((await posting).reason, 'thread-paused');
+  assert.equal((await f.room.readFull(id)).thread.messages.length, 1);
+});
+
+// 削除の途中で止めておける添付の代わり。prepare は本文を消す前、commit は本文を消したあと。
+function heldRemoval() {
+  const held = {};
+  for (const stage of ['prepare', 'commit']) held[stage] = { reached: false, on: false, gate: null };
+  const wait = async stage => {
+    const point = held[stage];
+    if (!point.on) return;
+    point.reached = true;
+    await point.gate;
+  };
+  held.hold = stage => { let release; held[stage].on = true; held[stage].gate = new Promise(resolve => { release = resolve; }); return release; };
+  held.attachments = { initialize: async () => {}, list: async () => [], resident: async () => [], draftList: async () => [],
+    prepareRemoval: async () => { await wait('prepare'); return { commit: () => wait('commit'), cancel: async () => {} }; } };
+  return held;
+}
+
+test('#817 削除の受け付け中に届いた操作は、順番が来たら断る', async t => {
+  const held = heldRemoval();
+  const f = roomFixture(t, { attachments: held.attachments });
+  const { thread: id } = await post(f, f.human, '@和田 お願い');
+  const release = held.hold('prepare');
+  const removing = f.room.remove(id);
+  await until(() => held.prepare.reached);
+  const operations = [post(f, f.human, '追記', id), post(f, f.resident('wada', '和田'), '追記', id), f.room.pause(id), f.room.resume(id),
+    f.room.dismiss({ threadId: id, seq: 1, dismissed: true }), f.room.responseAction({ threadId: id, seq: 1, residentId: 'wada', action: 'dismiss' }),
+    f.room.deliveryWaitAction({ threadId: id, seq: 1, residentId: 'wada' }),
+    f.room.createIssue({ threadId: id, author: { id: 'wada', name: '和田' }, isCurrent: () => true, canSend: () => true, notSent: () => ({ ok: false }), prepare: async () => assert.fail('送らない') })];
+  release();
+  assert.equal((await removing).ok, true);
+  for (const result of await Promise.all(operations)) assert.equal(result.reason, 'thread-not-found', JSON.stringify(result));
+  assert.deepEqual(roomNames(f, id), []);
+});
+
+test('#817 本文を消した時点で、添付を消すのを待つ間も読み取りを断る', async t => {
+  const held = heldRemoval();
+  const f = roomFixture(t, { attachments: held.attachments });
+  const { thread: id } = await post(f, f.human, '相談');
+  await f.room.readFull(id);
+  const release = held.hold('commit');
+  const removing = f.room.remove(id);
+  await until(() => held.commit.reached);
+  assert.equal(f.room.isDeleted(id), true);
+  for (const result of [await f.room.readFull(id), await f.room.readForResident(id), await f.room.preview(id, '追記')]) assert.equal(result.reason, 'thread-not-found');
+  assert.deepEqual((await f.room.list()).threads, []);
+  release();
+  assert.equal((await removing).ok, true);
+});
+
+test('#817 本文を消した時点で、添付を消すのを待つ間も配達を続けない', async t => {
+  const held = heldRemoval();
+  const f = roomFixture(t, { attachments: held.attachments });
+  const { thread: id } = await post(f, f.human, '@和田 お願い');
+  const release = held.hold('commit');
+  let verdict, removing;
+  f.state.outcome = async ({ options }) => {
+    removing = f.room.remove(id);
+    await until(() => held.commit.reached);
+    verdict = options.shouldContinue();
+    release();
+    return { status: 'not-sent' };
+  };
+  await f.room.pump();
+  assert.equal(verdict, false);
+  assert.equal((await removing).ok, true);
+  assert.deepEqual(roomNames(f, id), []);
 });

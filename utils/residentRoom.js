@@ -1061,6 +1061,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   /** 未読のある宛先へ、配達を試みる。周期の確認と、投稿のあとに呼ぶ。同じ宛先の配達は重ねない。未読が無ければ、本文は読まない。定義の取得と要約の走査は、1 回の周期で 1 回だけ行う。 */
   async function pump() {
     if (await ready()) return;
+    if (attachments) { try { await attachments.initialize(); } catch (error) { warn('Room attachments:', error.message); } }
     await retryPending();
     await observeResponses();
     const byRecipient = unreadByRecipient();

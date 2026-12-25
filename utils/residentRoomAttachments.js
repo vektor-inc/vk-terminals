@@ -13,7 +13,7 @@ const fingerprint = message => createHash('sha256').update(JSON.stringify([messa
 function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date.now, quota = MAX_TOTAL } = {}) {
   const parent = path.join(dataDirectory, 'resident-agents'), directory = path.join(parent, 'room-attachments');
   const drafts = new Map(), publishing = new Set(), bindings = new Set();
-  let chain = Promise.resolve(), initialized = false;
+  let chain = Promise.resolve(), initialized = false, lastSweep = -Infinity;
   const serial = task => { const result = chain.then(task); chain = result.catch(() => {}); return result; };
   async function folder() {
     for (const dir of [dataDirectory, parent, directory]) {
@@ -72,7 +72,8 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
   return {
     // 所有権を得た相談ルームの ready の後だけ呼ぶ。参照を検査できないときは何も消さない。
     initialize: () => serial(async () => {
-      if (initialized) return;
+      if (initialized && now() - lastSweep < 60000) return;
+      lastSweep = now();
       await folder();
       const referenced = new Set();
       const names = await fs.readdir(directory);

@@ -88,6 +88,8 @@ test('掃除は24時間経過した未送信画像だけ。参照表が壊れて
   const sent = await f.add(), draft = await f.add();
   const binding = await f.attachments.bind(thread, message, [sent.id], null); binding.commit();
   clock += 86400001;
+  await f.attachments.initialize();
+  assert.ok(await fs.stat(path.join(f.folder, draft.id + '.png')), '編集中の下書きは稼働中の掃除でも残す');
   const restarted = createRoomAttachments(f.directory, { now: () => clock }); await restarted.initialize();
   await assert.rejects(fs.stat(path.join(f.folder, draft.id + '.png')), { code: 'ENOENT' });
   assert.ok(await fs.stat(path.join(f.folder, sent.id + '.png')));

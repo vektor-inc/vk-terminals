@@ -80,9 +80,75 @@
     const present = hasRecipient(text, name, agents);
     return { text: !text || text === automatic ? mention : text, add: !!text && text !== automatic && !present };
   }
+  const SPACE = /[ \t\u3000]/;
+  // 宛先ボタン用。判定は本体の読み取りと同じ splitMentions に揃え、前方一致する別の名前には触れない。
+  function toggleMention(text, name, agents, caret = text.length) {
+    const target = `@${name}`.toLowerCase();
+    const ranges = value => {
+      let at = 0;
+      return splitMentions(value, agents).map(part => ({ ...part, start: at, end: (at += part.text.length) }));
+    };
+    const find = value => ranges(value).filter(part => part.mention && part.text.toLowerCase() === target).pop();
+    if (find(text)) {
+      for (let found = find(text); found; found = find(text)) {
+        let { start, end } = found;
+        const before = ranges(text).filter(part => part.mention && part.end <= start).pop();
+        // 別の名前につながらないよう足した改行は、宛先と一緒に外す。
+        if (text[end] === '\n' && SPACE.test(text[start - 1] || '') && SPACE.test(text[end + 1] || '')
+          && splitMentions(text.slice(start, end) + text.slice(end + 1), agents)[0].text.toLowerCase() !== target) { start--; end++; }
+        // 足した半角空白の側を外し、本文にある全角空白やタブを残す。
+        else if (text[start - 1] === ' ' && SPACE.test(text[end] || '')) start--;
+        else if (SPACE.test(text[end] || '')) end++;
+        else if (text[end] === '\n' && (!start || text[start - 1] === '\n')) end++;
+        else if (SPACE.test(text[start - 1] || '')) start--;
+        text = text.slice(0, start) + text.slice(end);
+        if (caret > start) caret = Math.max(start, caret - (end - start));
+        // 外した結果、直前の宛先が空白を含む別の名前につながる場合は改行で区切る。
+        if (before && ranges(text).find(part => part.start === before.start)?.text !== before.text) {
+          text = text.slice(0, before.end) + '\n' + text.slice(before.end);
+          if (caret > before.end) caret++;
+        }
+      }
+      if (!text.trim()) text = '';
+      return { text, caret: Math.min(caret, text.length) };
+    }
+    // 先頭に並ぶ宛先の後ろへ足し、選んだ順に並べる。
+    let insertAt = 0;
+    for (const part of ranges(text)) {
+      if (part.mention && (!text[part.end] || /\s/.test(text[part.end]))) insertAt = part.end;
+      else if (part.mention || [...part.text].some(char => !SPACE.test(char))) break;
+    }
+    const head = text.slice(0, insertAt), tail = text.slice(insertAt);
+    const build = separator => {
+      // 改行は、続く文が空白で始まっていても必ず入れる。
+      const needed = separator === '\n' || !tail || (!SPACE.test(tail[0]) && tail[0] !== '\n');
+      const added = insertAt ? ` @${name}${needed ? separator : ''}` : `@${name}${separator}`;
+      return { text: head + added + tail, caret: caret >= insertAt ? caret + added.length : caret };
+    };
+    const next = build(' ');
+    // 空白を含む別の名前につながる場合は、改行で区切る。
+    return hasRecipient(next.text, name, agents) ? next : build('\n');
+  }
+  // 空行を段落の境目にする。段落内の改行はそのまま残す。
+  const paragraphs = text => String(text).replace(/\r\n?/g, '\n').split(/\n(?:[^\S\n]*\n)+/)
+    .map(part => part.replace(/^\n+|\n+$/g, '')).filter(part => part.trim());
+  // 直前の発言と同じ人なら名前とアイコンを省く。アプリの記録は連続に含めない。
+  function sameSpeaker(previous, message) {
+    if (!previous || !message || previous.workPane || message.workPane) return false;
+    const kind = message.author.kind;
+    if (kind === 'system' || previous.author.kind !== kind) return false;
+    if (new Date(previous.at).toDateString() !== new Date(message.at).toDateString()) return false;
+    return kind === 'human' || (previous.author.id || previous.author.name) === (message.author.id || message.author.name);
+  }
+  const AVATAR_TONES = 8;
+  function avatar(author) {
+    let hash = 0;
+    for (const char of String(author.id || author.name || '')) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+    return { initial: Array.from(String(author.name || '').trim())[0] || '?', tone: hash % AVATAR_TONES };
+  }
   function recentThreads(threads, id) {
     return threads.filter(t => t.participants?.some(p => p.id === id))
       .sort((a, b) => Number(b.replyCount > 0) - Number(a.replyCount > 0) || b.updatedAt - a.updatedAt).slice(0, 3);
   }
-  return { hasRecipient, cardDraft, recentThreads, waitDeadline: d => Delay.start(d) + Delay.GRACE, deliveryWaits, blocked, roomVisible, reconcileRead, unreadCount, mentionQuery, candidates, nextCandidate, splitMentions, deliveryNotes, recordOnly, threadStatus };
+  return { toggleMention, paragraphs, sameSpeaker, avatar, hasRecipient, cardDraft, recentThreads, waitDeadline: d => Delay.start(d) + Delay.GRACE, deliveryWaits, blocked, roomVisible, reconcileRead, unreadCount, mentionQuery, candidates, nextCandidate, splitMentions, deliveryNotes, recordOnly, threadStatus };
 });

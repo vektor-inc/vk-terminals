@@ -91,8 +91,13 @@
     const suggestionList = el('div', 'resident-room-options'); suggestionList.id = 'resident-room-options'; suggestionList.setAttribute('role', 'listbox'); suggestionList.hidden = true;
     const hint = el('p', 'resident-room-hint'); hint.id = 'resident-room-hint'; input.setAttribute('aria-describedby', hint.id);
     const actions = el('div', 'resident-room-actions');
-    const submit = button('送信', () => post());
-    const shortcut = el('span', 'resident-room-hint', /Mac/.test(globalThis.navigator?.platform || '') ? '⌘ + Enter で送信' : 'Ctrl + Enter で送信');
+    const submit = button('送信', () => post(), 'resident-room-send');
+    input.placeholder = `メッセージを入力（${/Mac/.test(globalThis.navigator?.platform || '') ? '⌘' : 'Ctrl'} + Enter で送信）`;
+    label.className = 'resident-room-sr-only';
+    const recipientRow = el('div', 'resident-room-to');
+    const recipientButtons = el('div', 'resident-room-to-buttons'); recipientButtons.setAttribute('role', 'group'); recipientButtons.setAttribute('aria-label', '宛先');
+    const recipientLabel = el('span', 'resident-room-hint', '宛先'); recipientLabel.setAttribute('aria-hidden', 'true');
+    recipientRow.append(recipientLabel, recipientButtons, hint);
     const imagePicker = el('input'); imagePicker.type = 'file'; imagePicker.accept = 'image/png,image/jpeg'; imagePicker.multiple = true; imagePicker.hidden = true;
     const attach = button('画像を添付', () => imagePicker.click());
     attach.title = 'PNG・JPEGを添付します。ドラッグや画像だけの貼り付けも使えます。1枚10 MB、4枚・合計20 MBまで。';
@@ -102,7 +107,7 @@
     const imageStatus = el('p', 'resident-room-hint'); imageStatus.setAttribute('role', 'status'); imageStatus.hidden = true;
     const dropHint = el('div', 'resident-room-drop-hint'); dropHint.hidden = true;
     dropHint.append(el('strong', '', 'ここで離すと、返事に画像を添付します'), el('span', 'resident-room-hint', 'まだ送信はされません'));
-    actions.append(submit, shortcut, attach);
+    actions.append(attach, submit);
     compose.addEventListener('submit', event => { event.preventDefault(); post(); });
     const cardStatus = el('div', 'resident-room-card-status'); cardStatus.hidden = true; cardStatus.setAttribute('role', 'status');
     const addRecipient = button('', () => {
@@ -124,8 +129,8 @@
     const context = el('div', 'resident-room-compose-context');
     context.append(cardStatus, recipientGroup);
     const field = el('div', 'resident-room-compose-field');
-    field.append(label, suggestionList, input, dropHint);
-    compose.replaceChildren(context, field, hint, draftGallery, imageAlert, imageStatus, imagePicker, actions);
+    field.append(label, suggestionList, input, actions, dropHint);
+    compose.replaceChildren(context, recipientRow, draftGallery, field, imageAlert, imageStatus, imagePicker);
     detail.append(detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, notice, layout);
     const row = el('div', 'resident-room-row'); row.hidden = true;
     const rowButton = button('相談ルーム', onOpen, 'resident-room-open'); rowButton.id = 'resident-room-open';
@@ -177,7 +182,7 @@
         if (draftGallery.parentNode !== band) band.insertBefore(draftGallery, startNewButton);
       } else {
         stoppedImageNote.remove();
-        if (draftGallery.parentNode !== compose) compose.insertBefore(draftGallery, imageAlert);
+        if (draftGallery.parentNode !== compose) compose.insertBefore(draftGallery, field);
       }
       setText(imageAlert, imageErrors.get(selected) || ''); setHidden(imageAlert, !imageErrors.get(selected));
       setText(imageStatus, imageLoading.get(selected) ? '画像を読み込んでいます…' : ''); setHidden(imageStatus, !imageLoading.get(selected));
@@ -243,7 +248,10 @@
     document.addEventListener?.('dragleave', event => { if (!event.relatedTarget) clearDrag(); });
     function renderMessageImages(entry, message, thread) {
       if (!message.attachments?.length) return;
-      if (!entry.images) { entry.images = el('div', 'resident-room-sent-images'); entry.article.insertBefore(entry.images, entry.notes); entry.imageNodes = new Map(); }
+      if (!entry.images) {
+        entry.images = el('div', 'resident-room-sent-images'); entry.imageNodes = new Map();
+        entry.article.insertBefore(entry.images, entry.notes);
+      }
       message.attachments.forEach((image, index) => {
         let tile = entry.imageNodes.get(image.id);
         if (!tile) {
@@ -480,11 +488,52 @@
         lastHintAnnouncement = text; announce(text);
       }, 500);
     }
+    // ボタンは使い回し、定期更新でフォーカスを失わせない。
+    const recipientNodes = new Map();
+    function renderRecipients() {
+      for (const [id, node] of recipientNodes) if (!agents.some(agent => agent.id === id)) {
+        if (document.activeElement === node) input.focus({ preventScroll: true });
+        node.remove(); recipientNodes.delete(id);
+      }
+      agents.forEach((agent, index) => {
+        let node = recipientNodes.get(agent.id);
+        if (!node) {
+          node = button('', event => toggleRecipient(agent.id, event), 'resident-room-to-button');
+          // 名前だけを省略しても「（停止中）」が残るように分ける。
+          node.nameLabel = el('span', 'resident-room-to-name'); node.stateLabel = el('span', 'resident-room-to-state');
+          node.append(node.nameLabel, node.stateLabel);
+          recipientNodes.set(agent.id, node);
+        }
+        const pressed = M.hasRecipient(input.value, agent.name, agents);
+        setText(node.nameLabel, `@${agent.name}`); setText(node.stateLabel, agent.stopped ? '（停止中）' : '');
+        node.title = `@${agent.name}`;
+        node.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+        node.setAttribute('aria-disabled', (agent.stopped && !pressed) || input.readOnly ? 'true' : 'false');
+        if (recipientButtons.children[index] !== node) recipientButtons.insertBefore(node, recipientButtons.children[index] || null);
+      });
+      // 送り枠の外に隠れた常駐がいても気づけるよう、2人以上なら見出しに人数を添える。
+      setText(recipientLabel, agents.length > 1 ? `宛先（全${agents.length}人）` : '宛先');
+      setHidden(recipientLabel, !agents.length); setHidden(recipientButtons, !agents.length);
+    }
+    function toggleRecipient(id, event) {
+      const agent = agents.find(item => item.id === id);
+      if (!agent || composing || input.readOnly || sending.has(selected)) return;
+      if (agent.stopped && !M.hasRecipient(input.value, agent.name, agents)) return;
+      const next = M.toggleMention(input.value, agent.name, agents, input.selectionStart ?? input.value.length);
+      input.value = next.text; input.setSelectionRange?.(next.caret, next.caret);
+      drafts.set(selected, input.value);
+      if (selected === null) automaticDraft = '';
+      resizeInput(); closeOptions(); renderCardContext(); updateHint();
+      // キーボード操作では続けて宛先を選べるよう、ボタンに留まる。
+      if (event?.detail) input.focus({ preventScroll: true });
+    }
+    function resizeInput() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px'; }
     function updateHint() {
+      renderRecipients();
       cancelHintAnnouncement();
       const revision = ++hintRevision;
       if (!current?.replyCount && !input.value.includes('@')) {
-        setHint(input.value ? 'この発言には @名前 がないため、誰にも届きません。' : '届けたい相手に @名前 を付けてください。', revision);
+        setHint(input.value ? 'この発言には @名前 がないため、誰にも届きません。' : agents.length ? '届けたい相手を選んでください。' : '届けたい相手に @名前 を付けてください。', revision);
         return;
       }
       setText(hint, '宛先を確認しています…');
@@ -523,8 +572,9 @@
       const frame = messages.getBoundingClientRect(), rect = target.getBoundingClientRect();
       const style = document.defaultView?.getComputedStyle?.(target);
       const outline = Math.max(0, (parseFloat(style?.outlineWidth) || 0) + (parseFloat(style?.outlineOffset) || 0));
-      if (rect.bottom + outline > frame.bottom) messages.scrollTop += rect.bottom + outline - frame.bottom;
-      else if (rect.top - outline < frame.top) messages.scrollTop += rect.top - outline - frame.top;
+      // 画素への丸めで枠が欠けないよう、下へ送る量は切り上げ、上へ戻す量は切り下げる。
+      if (rect.bottom + outline > frame.bottom) messages.scrollTop = Math.ceil(messages.scrollTop + rect.bottom + outline - frame.bottom);
+      else if (rect.top - outline < frame.top) messages.scrollTop = Math.floor(messages.scrollTop + rect.top - outline - frame.top);
     }
     function renderReply(entry, message, thread) {
       if (!message.awaitUserReply) return;
@@ -620,6 +670,7 @@
             : delivery?.state === 'unconfirmed' ? 'に届いたか確認できません。' : null;
         if (!initial && notice) announce(`@${delivery.residentName || node.waitName} ${notice}`);
       }
+      if (entry.waitMark) { setText(entry.waitMark, waits.length ? '配達待ち' : ''); setHidden(entry.waitMark, !waits.length); entry.waitMark.classList.toggle('resident-room-warning', waits.some(d => d.highlight)); }
       for (const d of waits) {
         let node = entry.waits.get(d.to);
         if (!node) {
@@ -637,6 +688,8 @@
         const parent = entry.responses?.get(d.to) || entry.article;
         if (node.parentNode !== parent) parent.append(node);
         setText(node.label, d.label + '　'); node.label.classList.toggle('resident-room-warning', d.highlight);
+        // 経過時間の無い「配達待ち」は時刻の上に出すため、ここは読み上げにだけ残す。
+        node.label.classList.toggle('resident-room-sr-only', d.label === '配達待ち');
         setText(node.reason, d.text);
         if (d.action && !node.openPane) {
           node.openPane = button(`${node.waitName}の常駐ペインを開く`, async () => {
@@ -747,6 +800,48 @@
         if (focused && !node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
       }
     }
+    function createMessage(message) {
+      const kind = message.workPane || message.author.kind === 'system' ? 'record' : message.author.kind === 'human' ? 'human' : 'resident';
+      const article = el('article', `resident-room-message is-${kind}`); article.dataset.seq = message.seq;
+      const meta = el('header'); const at = el('time', '', time(message.at)); at.dateTime = new Date(message.at).toISOString(); at.title = new Date(message.at).toLocaleString('ja-JP');
+      // 作業ペインの記録は、1行目（誰が開いたか）だけを文として出す。残りはペインの状態の行が示す。
+      const text = message.workPane ? message.text.split('\n')[0] : message.text;
+      const body = el('div', 'resident-room-message-text');
+      for (const paragraph of M.paragraphs(text)) {
+        const node = el('p');
+        for (const part of M.splitMentions(paragraph, message.mentions)) node.append(el('span', part.mention ? 'resident-room-mention' : '', part.text));
+        body.append(node);
+      }
+      const notes = el('div', 'resident-room-warning');
+      const entry = { article, notes, noteKey: '' };
+      if (kind === 'record') {
+        meta.append(el('span', '', 'アプリの記録'), at);
+        article.append(meta, body, notes);
+        return entry;
+      }
+      if (kind === 'resident') {
+        const { initial, tone } = M.avatar(message.author);
+        const icon = el('span', 'resident-room-avatar', initial); icon.setAttribute('aria-hidden', 'true'); icon.dataset.tone = tone;
+        meta.append(icon);
+      }
+      meta.append(el('strong', '', kind === 'human' ? '利用者' : message.author.name), el('span', '', kind === 'human' ? '人' : '常駐'));
+      const line = el('div', 'resident-room-line');
+      const side = el('div', 'resident-room-side');
+      entry.waitMark = el('span'); entry.waitMark.hidden = true; entry.waitMark.setAttribute('aria-hidden', 'true');
+      side.append(entry.waitMark, at);
+      line.append(body, side); article.append(meta, line, notes);
+      return entry;
+    }
+    // 区切りは後から付け外しするため、描画のたびに並び全体から連続を判定し直す。
+    function markContinued(thread) {
+      const bySeq = new Map(thread.messages.map(message => [String(message.seq), message]));
+      let previous = null;
+      for (const node of Array.from(messages.children)) {
+        const message = node.dataset?.seq === undefined ? null : bySeq.get(String(node.dataset.seq));
+        if (message) node.dataset.continued = M.sameSpeaker(previous, message) ? 'true' : 'false';
+        previous = message;
+      }
+    }
     function renderMessages(thread, opening) {
       const near = followBottom;
       const alignUnread = opening || (reopenPending && followBottom);
@@ -772,20 +867,13 @@
         const day = new Date(message.at).toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric' });
         let entry = messageNodes.get(message.seq);
         if (!entry) {
-          if (day !== previousDay) messages.append(el('div', 'resident-room-divider', day));
+          if (day !== previousDay) messages.append(el('div', 'resident-room-divider is-day', day));
           if (!limited && (message.mentions || []).some(m => m.status === 'limit-reached')) messages.append(el('div', 'resident-room-divider', '常駐同士の会話は終了しました'));
           if (M.recordOnly(message) && !record) messages.append(el('div', 'resident-room-divider', 'ここから先は記録だけで、誰にも届きません'));
-          const article = el('article', `resident-room-message${message.author.kind === 'human' ? ' is-human' : ''}`); article.dataset.seq = message.seq;
-          const meta = el('header'); const at = el('time', '', time(message.at)); at.dateTime = new Date(message.at).toISOString(); at.title = new Date(message.at).toLocaleString('ja-JP');
-          if (message.workPane) meta.append(el('span', '', message.text.split('\n')[0]), at);
-          else meta.append(el('strong', '', message.author.kind === 'human' ? '利用者' : message.author.name), el('span', '', message.author.kind === 'human' ? '人' : message.author.kind === 'system' ? 'アプリの記録' : '常駐'), at);
-          const body = el('p', 'resident-room-message-text'); body.hidden = !!message.workPane;
-          for (const part of M.splitMentions(message.workPane ? '' : message.text, message.mentions)) body.append(el('span', part.mention ? 'resident-room-mention' : '', part.text));
-          const notes = el('div', 'resident-room-warning'); article.append(meta, body, notes); messages.append(article);
-          entry = { article, notes, noteKey: '' }; messageNodes.set(message.seq, entry);
+          entry = createMessage(message); messages.append(entry.article); messageNodes.set(message.seq, entry);
         }
         if (message.seq === unreadBoundary && !unreadDivider) {
-          unreadDivider = el('div', 'resident-room-divider', 'ここから新着');
+          unreadDivider = el('div', 'resident-room-divider is-unread', 'ここから新着');
           messages.insertBefore(unreadDivider, entry.article);
         }
         if (message.workPane) {
@@ -798,11 +886,13 @@
         renderReply(entry, message, thread);
         renderNoReply(entry, message, thread);
         renderDeliveryWait(entry, message, thread, !entry.waitInitialized); entry.waitInitialized = true;
-        const notes = M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
-        if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', '', n))); entry.noteKey = key; }
+        const unrouted = message.author.kind === 'human' && !(message.mentions || []).length;
+        const notes = unrouted ? ['宛先がないため、記録だけ残しました。'] : M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
+        if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', unrouted ? 'resident-room-unrouted' : '', n))); entry.noteKey = key; }
         record ||= M.recordOnly(message); limited ||= (message.mentions || []).some(m => m.status === 'limit-reached'); previousDay = day;
       }
       current = thread;
+      markContinued(thread);
       if (opening && targetSeq === null) targetSeq = thread.messages.find(m => m.userReplyState === 'waiting')?.seq || null;
       const position = targetSeq !== null ? 'reply' : alignUnread && unreadDivider ? 'unread' : (opening || near ? 'bottom' : 'preserve');
       const count = thread.messages.length - (read?.[thread.id] || 0);
@@ -878,7 +968,8 @@
           if (position === 'reply' || position === 'unread') {
             // 外側の overflow:hidden な祖先を動かさず、発言一覧の中だけで位置を合わせる。
             const anchor = position === 'reply' ? messageNodes.get(targetSeq)?.article : unreadDivider;
-            if (anchor) messages.scrollTop += anchor.getBoundingClientRect().top - messages.getBoundingClientRect().top - messages.clientTop;
+            // scrollTop は画面の画素に丸められる。切り上がると区切りや発言の上端が欠けるため、手前の整数に揃える。
+            if (anchor) messages.scrollTop = Math.floor(messages.scrollTop + anchor.getBoundingClientRect().top - messages.getBoundingClientRect().top - messages.clientTop);
             if (position === 'reply') targetSeq = null;
             // 短い本文を読み終えた位置なら追従する。非表示の高さ0は末尾とみなさない。
             scrollPosition = messages.scrollTop;
@@ -1078,7 +1169,7 @@
     input.addEventListener('input', () => {
       if (selected === null) automaticDraft = '';
       drafts.set(selected, input.value); renderCardContext(); escaped = false; updateHint(); updateOptions();
-      input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px';
+      resizeInput();
     });
     input.addEventListener('click', () => { escaped = false; updateOptions(); });
     input.addEventListener('compositionstart', () => { composing = true; hintRevision++; cancelHintAnnouncement(); });
@@ -1125,6 +1216,7 @@
         agents = definitions.map(a => ({ ...a, stopped: states.get(a.id)?.status === 'stopped' || states.get(a.id)?.stopped === true }));
         syncSidebar();
         renderCardContext();
+        renderRecipients();
         if (previousAgents !== JSON.stringify(agents.map(({ id, name, stopped }) => [id, name, stopped]))) requestRefresh();
         if (!suggestionList.hidden) updateOptions();
       },

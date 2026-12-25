@@ -211,7 +211,7 @@ for (const event of transitions) for (const kind of draftKinds) {
         expected = kind === 'without' ? '@ナツ ' + initial : ['empty', 'automatic'].includes(kind) ? '@ナツ ' : initial;
       }
     } else if (event === 'success' || event === 'failure') {
-      view.element.querySelector('.resident-room-compose > .resident-room-actions button').click(); await pause();
+      view.element.querySelector('.resident-room-send').click(); await pause();
       assert.equal(posts, kind === 'empty' ? 0 : 1);
       if (failPost && kind !== 'empty') assert.match(view.element.querySelector('.resident-room-error').textContent, /失敗/);
       if (event === 'success' && kind !== 'empty') {
@@ -295,7 +295,7 @@ for (const scenario of ['宛先を消して書き始める', '宛先を打ち直
       // スレッドの往復・送信失敗・開閉では、表示中の案内を保つ。
       view.openMessage({ threadId: 'old' }); await pause(); assert.equal(group.hidden, true);
       view.openMessage({ threadId: null }); await pause(); assert.equal(group.hidden, false);
-      view.element.querySelector('.resident-room-compose > .resident-room-actions button').click(); await pause();
+      view.element.querySelector('.resident-room-send').click(); await pause();
       assert.equal(group.hidden, false);
       edit(''); assert.equal(group.hidden, true);
       edit('もう一度相談を書く'); assert.equal(group.hidden, true);

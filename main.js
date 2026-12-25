@@ -903,7 +903,7 @@ function latestResidentDefinition(id) {
   const agent = state.agents.find(item => item.id === id);
   return agent ? require('./utils/residentAgents').normalize(agent) : null;
 }
-// 常駐エージェント同士の相談ルーム（#734）。保存・投稿の受付・メンションの解釈・新着の配達・往復の上限・スレッドの停止は utils/residentRoom.js が持ち、ここでは外との境界だけを渡す。
+// 常駐エージェント同士の相談ルーム（#734）。保存・投稿の受付・メンションの解釈・新着の配達・往復の上限・スレッドの一時停止と削除は utils/residentRoom.js が持ち、ここでは外との境界だけを渡す。
 // 配達は、ランタイムの「いま届けてよいか」と、引き継ぎの預かった文と同じ貼り付けの経路（送信の予約つき）を使う。さらに、宛先のペインを paneSend と共有する予約で押さえ、POST /api/send と混ざらないようにする。
 async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSubmitted }) {
   const termId = residentRuntime?.states().find(state => state.id === id)?.termId;
@@ -4374,9 +4374,20 @@ ipcMain.handle('resident-room:post', (event, request) => {
   if (!valid) return { ok: false, reason: 'message-invalid', message: '入力の形が正しくありません。text に文章、threadId にスレッド ID（新しいスレッドなら省略）を指定してください。' };
   return residentRoom.post({ author: { kind: 'human' }, threadId: request.threadId ?? undefined, text: request.text, attachmentIds: request.attachmentIds });
 });
-ipcMain.handle('resident-room:stop', (event, threadId) => {
+// 一時停止・再開・削除は、人だけの操作（常駐向けの道具にはしない）。スレッド ID の検査は相談ルーム側で行う。
+ipcMain.handle('resident-room:pause', (event, threadId) => {
   assertResidentDefinitionSender(event);
-  return residentRoom.stop(threadId);
+  return residentRoom.pause(threadId);
+});
+ipcMain.handle('resident-room:resume', (event, threadId) => {
+  assertResidentDefinitionSender(event);
+  return residentRoom.resume(threadId);
+});
+ipcMain.handle('resident-room:delete', async (event, threadId) => {
+  assertResidentDefinitionSender(event);
+  const result = await residentRoom.remove(threadId);
+  if (result.ok) require('./utils/residentRoomNotification').closeRoomNotifications(threadId);
+  return result;
 });
 // 終了・再起動のときは、相談ルームの受け付け済みの保存（ワーカーで行う）と、始めた配達の結果の保存がすべて終わるのを待つ（最長 5 秒）。
 // 通常の終了（before-quit）・設定や更新後の再起動（restartApplication）・組み込みのホストの終了前の入口（embedded.js の prepareForExit）が、同じ待ち処理を使う。

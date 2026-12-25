@@ -99,7 +99,7 @@ test('停止中の常駐・停止スレッドでは頼み直せない。IDと発
   const f = fixture(t); const id = (await f.post('@ハル 相談')).thread; await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
   assert.equal((await f.action(id, 1, 'read', '../arbitrary')).ok, false);
   f.state.stopped = true; assert.equal((await f.action(id, 1, 'retry')).ok, false);
-  f.state.stopped = false; await f.room.stop(id); assert.equal((await f.action(id, 1, 'retry')).ok, false);
+  f.state.stopped = false; await f.room.pause(id); assert.equal((await f.action(id, 1, 'retry')).ok, false);
 });
 
 test('Enter より前に受付した投稿は配達後まで保存が遅れても解決に使わない', async t => {
@@ -149,7 +149,7 @@ test('定義を一時的に読めなくても観測を継続する', async t => 
 for (const stop of ['thread', 'resident']) test(`頼み直しの取り下げ ${stop} は以前の表示に戻す`, async t => {
   const f = fixture(t), id = (await f.post('@ハル 相談')).thread; await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
   await f.action(id, 1, 'retry');
-  if (stop === 'thread') await f.room.stop(id); else { f.state.stopped = true; f.state.stop++; await f.room.pump(); }
+  if (stop === 'thread') await f.room.pause(id); else { f.state.stopped = true; f.state.stop++; await f.room.pump(); }
   const d = tickets(await f.read(id))[0]; assert.equal(d.state, 'dropped'); assert.equal(d.noReply.state, 'missing');
   assert.equal((await f.action(id, 1, 'dismiss')).ok, true);
 });
@@ -277,7 +277,7 @@ test('入力待ちの期限は復元後に数え直し、休止時間を含め�
 for (const retry of [false, true]) for (const cause of ['thread', 'resident', 'deleted']) test(`停止の入口表: ${retry ? '頼み直し' : '初回'} / ${cause}`, async t => {
   const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
   if (retry) { await f.room.pump(); f.state.result = 'missing'; await f.room.pump(); await f.action(id, 1, 'retry'); }
-  if (cause === 'thread') await f.room.stop(id);
+  if (cause === 'thread') await f.room.pause(id);
   else if (cause === 'resident') { f.state.stopped = true; f.state.stop++; }
   else f.state.agents = [];
   await f.room.pump(); const d = (await f.read(id)).deliveries[0];
@@ -331,9 +331,9 @@ for (const retry of [false, true]) for (const timing of ['responding', 'after-su
     await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
     assert.equal((await f.action(id, 1, 'retry')).ok, true); f.state.result = 'watching';
   }
-  if (timing === 'after-submit') f.state.hook = () => f.room.stop(id);
+  if (timing === 'after-submit') f.state.hook = () => f.room.pause(id);
   await f.room.pump();
-  if (timing === 'responding') assert.equal((await f.room.stop(id)).ok, true);
+  if (timing === 'responding') assert.equal((await f.room.pause(id)).ok, true);
   f.state.canDeliver = false; await f.room.pump();
   assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');
   f.state.result = 'missing'; f.state.canDeliver = true; await f.room.pump();
@@ -347,7 +347,7 @@ test('A15: 頼み直し送信前の停止は配達を取り下げ、以前の案
   const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
   await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
   assert.equal((await f.action(id, 1, 'retry')).ok, true);
-  assert.equal((await f.room.stop(id)).ok, true); await f.room.pump();
+  assert.equal((await f.room.pause(id)).ok, true); await f.room.pump();
   const d = tickets(await f.read(id))[0];
   assert.equal(d.state, 'dropped'); assert.equal(d.noReply.state, 'missing');
   assert.equal(f.state.deliveries.length, 1);
@@ -366,7 +366,7 @@ for (const reason of ['not-found', 'starting', 'handoff', 'busy', 'waiting', 'in
 });
 test('A15: 停止スレッドでも配達済み応答の終了証拠が無ければ入力待ち5分で確認不能', async t => {
   const f = fixture(t), id = (await f.post('@ハル 相談')).thread;
-  await f.room.pump(); await f.room.stop(id);
+  await f.room.pump(); await f.room.pause(id);
   f.state.clock = Date.now(); await f.room.pump();
   f.state.clock += 299999; await f.room.pump();
   assert.equal(tickets(await f.read(id))[0].noReply.state, 'watching');

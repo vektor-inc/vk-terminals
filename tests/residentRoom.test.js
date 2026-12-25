@@ -581,24 +581,151 @@ test('往復の上限: 通知は待機中になった時点で届け、処理中
 
 // ---- スレッドの停止 ---------------------------------------------------------------------
 
-test('スレッドの停止: 未配達の分も以後の発言も届けない。発言は記録され、結果に理由が返る。別のスレッドは動く', async t => {
+test('#817 一時停止: 人と常駐の投稿を指定の文で断って記録せず、未配達は再開しても届けない', async t => {
   const f = roomFixture(t);
   const posted = await post(f, f.resident('ueki', 'Ueki'), '@和田 お願い');
   const other = await post(f, f.resident('ueki', 'Ueki'), '@安藤 別のスレッド');
-  const stopped = await f.room.stop(posted.thread);
-  assert.deepEqual([stopped.ok, stopped.stopped], [true, true]);
-  const later = await post(f, f.human, '@和田 止めたあとの発言', posted.thread);
-  assert.equal(later.ok, true);
-  assert.equal(later.mentions[0].status, 'thread-stopped');
-  assert.equal(later.stopped, true);
-  assert.ok(later.statusNotes['thread-stopped'].includes('人が止めました'));
+  const paused = await f.room.pause(posted.thread);
+  assert.deepEqual([paused.ok, paused.stopped], [true, true]);
+  for (const author of [f.human, f.resident('wada', '和田')]) {
+    const refused = await post(f, author, '@和田 停止中の発言', posted.thread);
+    assert.deepEqual(refused, { ok: false, reason: 'thread-paused', message: '一時停止中のため書き込めませんでした。再開されるまで待ってください。' });
+  }
   await f.room.pump();
-  assert.deepEqual(f.state.delivered.map(item => item.id), ['ando'], '止めたスレッドの発言は、未配達の分も届かない');
-  assert.equal((await f.room.readFull(posted.thread)).thread.messages.length, 2);
+  assert.deepEqual(f.state.delivered.map(item => item.id), ['ando']);
+  assert.equal((await f.room.readFull(posted.thread)).thread.messages.length, 1);
   assert.equal((await f.room.readFull(other.thread)).thread.stopped, false);
-  assert.equal((await f.make().readFull(posted.thread)).thread.stopped, true, '再起動後も止まったまま');
-  assert.equal((await f.room.stop(uuidOf(555))).reason, 'thread-not-found');
-  assert.equal((await f.room.stop(posted.thread)).ok, true, '二重の停止は何もしない');
+  assert.equal((await f.make().readFull(posted.thread)).thread.stopped, true, '再起動後も一時停止中');
+});
+
+test('#817 再開: 未配達だった発言は届けず、再開後の投稿は届く。存在しないIDと不正なIDは断る', async t => {
+  const f = roomFixture(t);
+  const posted = await post(f, f.resident('ueki', 'Ueki'), '@和田 お願い');
+  await f.room.pause(posted.thread);
+  assert.deepEqual(await f.room.resume(posted.thread), { ok: true, thread: posted.thread, stopped: false });
+  await f.room.pump();
+  assert.equal(f.state.delivered.length, 0);
+  assert.equal(f.files && (await f.room.readFull(posted.thread)).thread.deliveries[0].reason, 'thread-stopped');
+  assert.equal((await post(f, f.human, '@和田 再開しました', posted.thread)).ok, true);
+  await f.room.pump();
+  assert.deepEqual(f.state.delivered.map(item => item.id), ['wada']);
+  assert.equal((await f.make().readFull(posted.thread)).thread.stopped, false);
+  for (const operation of ['pause', 'resume', 'remove']) {
+    assert.equal((await f.room[operation](uuidOf(555))).reason, 'thread-not-found');
+    for (const invalid of ['../x', `${posted.thread}/..`, '', null, 7, '*']) assert.equal((await f.room[operation](invalid)).reason, 'thread-not-found', `${operation} ${invalid}`);
+  }
+});
+
+test('#817 配達途中の一時停止と再開: 書き込み前に断られた発言は、未読へ戻さず届けない', async t => {
+  for (const reason of ['busy', 'stopped']) {
+    const f = roomFixture(t);
+    const posted = await post(f, f.resident('ueki', 'Ueki'), '@和田 お願い');
+    let verdicts;
+    f.state.outcome = async ({ options }) => {
+      verdicts = [options.shouldContinue()];
+      await f.room.pause(posted.thread); await f.room.resume(posted.thread);
+      verdicts.push(options.shouldContinue());
+      return { status: 'not-sent', reason };
+    };
+    await f.room.pump();
+    assert.deepEqual(verdicts, [true, false]);
+    const [delivery] = (await f.room.readFull(posted.thread)).thread.deliveries;
+    assert.deepEqual([delivery.state, delivery.reason], ['dropped', 'thread-stopped']);
+    f.state.outcome = { status: 'delivered' };
+    await f.room.pump();
+    assert.equal(f.state.delivered.length, 1);
+  }
+});
+
+test('#817 要返事: 一時停止中も件数を残し、返事をしない操作が使え、再開で戻る', async t => {
+  const f = roomFixture(t);
+  const { thread: id } = await f.room.post({ author: f.resident('wada', '和田'), text: '質問', awaitUserReply: true });
+  await f.room.pause(id);
+  assert.equal(await waits(f, id), 1);
+  assert.equal((await f.room.readFull(id)).thread.messages[0].userReplyState, 'waiting');
+  assert.deepEqual(await f.room.claimNotifications(), [], '一時停止中は通知しない');
+  assert.equal((await f.room.dismiss({ threadId: id, seq: 1, dismissed: true })).ok, true);
+  assert.equal((await f.room.dismiss({ threadId: id, seq: 1, dismissed: false })).ok, true);
+  await f.room.resume(id);
+  assert.equal(await waits(f, id), 1);
+});
+
+test('#817 以前の版で停止したスレッド: 一時停止中として再開でき、終了扱いの要返事を戻す（登録削除の分は戻さない）', async t => {
+  const f = roomFixture(t);
+  const ask = (id, name, threadId) => f.room.post({ author: f.resident(id, name), threadId, text: '質問', awaitUserReply: true });
+  const { thread: id } = await ask('wada', '和田');
+  await ask('ando', '安藤', id);
+  await f.room.close();
+  const file = path.join(f.directory, 'resident-agents', `room-${id}.json`);
+  const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+  Object.assign(stored, { stopped: true, stoppedAt: 5000 });
+  for (const message of stored.messages) Object.assign(message, { replyState: 'ended', replyNotified: true });
+  fs.writeFileSync(file, JSON.stringify(stored));
+  f.state.agents = AGENTS.filter(agent => agent.id !== 'ando');
+  f.room = f.make();
+  assert.equal((await f.room.list()).threads[0].stopped, true);
+  assert.equal((await f.room.resume(id)).ok, true);
+  const { thread } = await f.room.readFull(id);
+  assert.equal(thread.stopped, false);
+  assert.deepEqual(thread.messages.map(m => m.userReplyState), ['waiting', 'ended']);
+  assert.equal(await waits(f, id), 1);
+});
+
+const roomNames = (f, id) => fs.readdirSync(path.join(f.directory, 'resident-agents')).filter(name => name.includes(id));
+
+test('#817 削除: 本文・要約・一時ファイル・未読を消し、並行する書き込みと再起動でも戻らない', async t => {
+  const f = roomFixture(t);
+  const { thread: id } = await post(f, f.resident('ueki', 'Ueki'), '@和田 お願い');
+  const other = await post(f, f.human, '残すスレッド');
+  fs.writeFileSync(path.join(f.directory, 'resident-agents', `room-${id}.json.leftover.tmp`), 'x', { mode: 0o600 });
+  const removing = f.room.remove(id);
+  const queued = [post(f, f.human, '追記', id), f.room.pause(id), f.room.resume(id), f.room.dismiss({ threadId: id, seq: 1, dismissed: true })];
+  assert.deepEqual(await removing, { ok: true, thread: id });
+  for (const result of await Promise.all(queued)) assert.equal(result.ok, false);
+  await f.room.pump();
+  assert.equal(f.state.delivered.length, 0);
+  assert.deepEqual(roomNames(f, id), []);
+  assert.deepEqual((await f.room.list()).threads.map(item => item.id), [other.thread]);
+  assert.equal(f.room.isDeleted(id), true);
+  await f.room.close();
+  f.room = f.make();
+  assert.deepEqual((await f.room.list()).threads.map(item => item.id), [other.thread]);
+  assert.deepEqual(roomNames(f, id), []);
+});
+
+test('#817 削除: 配達の最中に削除すると書き込みを続けず、配達結果の保存で復活しない', async t => {
+  const f = roomFixture(t);
+  const { thread: id } = await post(f, f.human, '@和田 お願い');
+  let verdicts;
+  f.state.outcome = async ({ options }) => { verdicts = [options.shouldContinue()]; await f.room.remove(id); verdicts.push(options.shouldContinue()); return { status: 'delivered' }; };
+  await f.room.pump();
+  assert.deepEqual(verdicts, [true, false]);
+  assert.deepEqual(roomNames(f, id), []);
+});
+
+test('#817 削除: 保存に失敗してメモリに残った内容は、削除後の再試行と終了時の保存で復活しない', async t => {
+  const f = roomFixture(t);
+  const { thread: id } = await post(f, f.human, '@和田 お願い');
+  const original = f.files.save;
+  f.state.outcome = async () => { f.files.save = () => Promise.reject(new Error('disk full')); return { status: 'delivered' }; };
+  await f.room.pump();
+  f.files.save = original;
+  assert.equal((await f.room.remove(id)).ok, true);
+  await f.room.pump();
+  await f.room.close();
+  assert.deepEqual(roomNames(f, id), []);
+});
+
+test('#817 削除: ファイルを消せないときは失敗を返し、スレッドを残す', async t => {
+  const f = roomFixture(t);
+  const { thread: id } = await post(f, f.human, '残る');
+  const blocker = path.join(f.directory, 'resident-agents', `room-${id}.json.blocked.tmp`);
+  fs.mkdirSync(blocker, { mode: 0o700 });
+  assert.deepEqual(await f.room.remove(id), { ok: false, reason: 'delete-failed', message: 'スレッドを削除できませんでした。ファイルを消せませんでした。もう一度試してください。' });
+  assert.equal((await f.room.readFull(id)).thread.messages.length, 1);
+  assert.equal((await f.room.list()).threads.length, 1);
+  fs.rmdirSync(blocker);
+  assert.equal((await f.room.remove(id)).ok, true);
 });
 
 test('スレッドの停止と配達の競合: 状態の確認の待ち中に止められたら書き込まない。書き込みの最中に止められたら続けない', async t => {
@@ -611,7 +738,7 @@ test('スレッドの停止と配達の競合: 状態の確認の待ち中に止
     canDeliver: async () => { reached = true; await gate; return { ok: true }; }, deliver: async () => { f.state.delivered.push('written'); return { status: 'delivered' }; }, maxRounds: () => 10, autoPump: false, warn: () => {} });
   const running = slow.pump();
   await until(() => reached);
-  assert.equal((await slow.stop(posted.thread)).ok, true); // 確認の待ち中に、人が止める
+  assert.equal((await slow.pause(posted.thread)).ok, true); // 確認の待ち中に、人が止める
   hold();
   await running;
   assert.equal(f.state.delivered.length, 0);
@@ -619,7 +746,7 @@ test('スレッドの停止と配達の競合: 状態の確認の待ち中に止
   const g = roomFixture(t);
   const second = await post(g, g.resident('ueki', 'Ueki'), '@和田 お願い');
   let verdicts;
-  g.state.outcome = async ({ options }) => { verdicts = [options.shouldContinue()]; (await g.room.stop(second.thread)); verdicts.push(options.shouldContinue()); return { status: 'not-sent' }; };
+  g.state.outcome = async ({ options }) => { verdicts = [options.shouldContinue()]; (await g.room.pause(second.thread)); verdicts.push(options.shouldContinue()); return { status: 'not-sent' }; };
   await g.room.pump();
   assert.deepEqual(verdicts, [true, false]);
   assert.equal((await g.room.readFull(second.thread)).thread.deliveries[0].state, 'dropped', '書き込み前に断られても、止めたスレッドは未読に戻さない');
@@ -656,7 +783,7 @@ test('投稿・配達のたびに変更を通知する（画面の更新用）',
   const posted = await post(f, f.human, '@和田 こんにちは');
   assert.deepEqual(f.state.notified, [posted.thread]);
   await f.room.pump();
-  await f.room.stop(posted.thread);
+  await f.room.pause(posted.thread);
   assert.ok(f.state.notified.length >= 3);
 });
 
@@ -741,12 +868,12 @@ test('失敗の文: 理由の文は操作の名前を含まず、操作ごとの
   assert.equal(humanPost.message, '投稿できませんでした。指定したスレッドが見つかりません。スレッド ID を確かめてください。', '人の経路には、ツール名を出さない');
   assert.equal((await f.room.readFull(missing)).message, '読み返せませんでした。指定したスレッドが見つかりません。スレッド ID を確かめてください。');
   assert.equal((await f.room.readForResident(missing)).message, '読み返せませんでした。指定したスレッドが見つかりません。スレッド ID を確かめてください。（list_room_threads で一覧を読めます）');
-  assert.equal((await f.room.stop(missing)).message, 'スレッドを止められませんでした。指定したスレッドが見つかりません。スレッド ID を確かめてください。');
+  assert.equal((await f.room.pause(missing)).message, 'スレッドを一時停止できませんでした。指定したスレッドが見つかりません。スレッド ID を確かめてください。');
   // 保存の失敗は、操作に合った前置きになる（停止の失敗が「投稿できませんでした」と出ない）。
   const created = await post(f, f.human, '最初');
   const original = f.files.save;
   f.files.save = () => { throw new Error('disk full'); };
-  assert.equal((await f.room.stop(created.thread)).message, 'スレッドを止められませんでした。記録を保存できませんでした。もう一度試してください。');
+  assert.equal((await f.room.pause(created.thread)).message, 'スレッドを一時停止できませんでした。記録を保存できませんでした。もう一度試してください。');
   assert.equal((await post(f, f.human, '追記', created.thread)).message, '投稿できませんでした。記録を保存できませんでした。もう一度試してください。');
   f.files.save = original;
   // 壊れたスレッド。
@@ -755,8 +882,8 @@ test('失敗の文: 理由の文は操作の名前を含まず、操作ごとの
   const restarted = f.make();
   assert.equal((await restarted.readFull(brokenId)).message, '読み返せませんでした。このスレッドの記録が壊れていて、読めません。');
   assert.equal((await restarted.readForResident(brokenId)).message, '読み返せませんでした。このスレッドの記録が壊れていて、読めません。人に伝えてください。');
-  assert.equal((await restarted.stop(brokenId)).message, 'スレッドを止められませんでした。このスレッドの記録が壊れていて、読めません。');
-  for (const reason of Object.keys(REFUSALS)) assert.ok(!/list_room_threads|人に伝えてください|(?:投稿|読み返|止め)(?:できませんでした|られませんでした)/.test(REFUSALS[reason]), `${reason}: 理由の文は操作・読み手に依らない`);
+  assert.equal((await restarted.pause(brokenId)).message, 'スレッドを一時停止できませんでした。このスレッドの記録が壊れていて、読めません。');
+  for (const reason of Object.keys(REFUSALS)) assert.ok(!/list_room_threads|人に伝えてください|(?:投稿|読み返|一時停止|再開|削除)できませんでした/.test(REFUSALS[reason]), `${reason}: 理由の文は操作・読み手に依らない`);
 });
 
 // ---- 受信者の停止と配達の競合 ------------------------------------------------------------------
@@ -935,7 +1062,7 @@ test('一時的な読み取りの失敗: 壊れたものとは扱わず、閲覧
   f.files.read = async id => { if (failing && id === posted.thread) throw Object.assign(new Error('EIO'), { kind: 'temporary', code: 'EIO' }); return read(id); };
   // 要約は使えるので一覧に出る。本文は読めない。
   assert.equal((await restarted.list()).threads.length, 2);
-  for (const result of [await restarted.readFull(posted.thread), await restarted.stop(posted.thread), await restarted.post({ author: f.human, threadId: posted.thread, text: '追記' })]) {
+  for (const result of [await restarted.readFull(posted.thread), await restarted.pause(posted.thread), await restarted.post({ author: f.human, threadId: posted.thread, text: '追記' })]) {
     assert.equal(result.ok, false);
     assert.equal(result.reason, 'thread-unavailable');
   }
@@ -1141,15 +1268,19 @@ test('一覧は、閉じていない作業ペインの件数を返す', async t 
   states.set(uuidOf(901), 'busy');
   assert.equal((await item()).workPaneCount, 2);
 });
-test('最後に配達されたスレッドへ記録し、人が止めた後は新しいスレッドへ記録する', async t => {
+test('最後に配達されたスレッドへ記録し、一時停止中は同じスレッドに残し、削除の後は別のスレッドへ記録する', async t => {
   const f = roomFixture(t);
   const older = await post(f, f.human, '@和田 古い依頼'); await f.room.pump();
   const thread = await post(f, f.human, '@和田 依頼'); await f.room.pump();
   const source = { residentId: 'wada', name: '和田' };
   assert.equal((await f.room.recordWorkPane(source, { key: uuidOf(900), pane: '7', purpose: '目的' })).thread, thread.thread);
-  await f.room.stop(thread.thread);
-  const fresh = (await f.room.recordWorkPane(source, { key: uuidOf(901), pane: '8', purpose: '次' })).thread;
-  assert.notEqual(fresh, thread.thread); assert.notEqual(fresh, older.thread);
+  await f.room.pause(thread.thread);
+  assert.equal((await f.room.recordWorkPane(source, { key: uuidOf(901), pane: '8', purpose: '次' })).thread, thread.thread);
+  await f.room.pump();
+  assert.equal(f.state.delivered.length, 2, 'アプリの記録は配達しない');
+  await f.room.remove(thread.thread);
+  const after = (await f.room.recordWorkPane(source, { key: uuidOf(902), pane: '9', purpose: '削除後' })).thread;
+  assert.equal(after, older.thread);
 });
 
 // 要返事は発言を単位に保存し、配達先に対応する質問だけを解く。
@@ -1189,14 +1320,14 @@ test('要返事: 返事をしない操作は保存され、後からの明示返
   await f.room.dismiss({ threadId: id, seq: 1, dismissed: true }); await post(f, f.human, '@和田 はい', id);
   assert.equal((await f.room.readFull(id)).thread.messages[0].userReplyState, 'answered');
 });
-test('要返事: 停止再開は件数だけ変え、削除・スレッド停止は終了を保存する', async t => {
+test('要返事: 停止再開は件数だけ変え、常駐の削除は終了を保存し、一時停止は残す', async t => {
   const f = roomFixture(t); const { thread: id } = await askUser(f, 'wada', '質問');
   f.state.stopped.add('wada'); assert.equal(await waits(f, id), 0);
   f.state.stopped.delete('wada'); assert.equal(await waits(f, id), 1);
   f.state.agents = f.state.agents.filter(a => a.id !== 'wada'); await f.room.claimNotifications();
   f.state.agents = AGENTS; assert.equal(await waits(f, id), 0);
-  await askUser(f, 'wada', '質問2', id); await f.room.stop(id); assert.equal(await waits(f, id), 0);
-  await f.room.close(); f.room = f.make(); assert.equal(await waits(f, id), 0);
+  await askUser(f, 'wada', '質問2', id); await f.room.pause(id); assert.equal(await waits(f, id), 1);
+  await f.room.close(); f.room = f.make(); assert.equal(await waits(f, id), 1);
 });
 test('要返事: 上限後にも質問でき、待つ相手への返事だけ届き、往復件数は増えない', async t => {
   const f = roomFixture(t, { rounds: 3 });

@@ -204,10 +204,10 @@ test('起動時の指示文: 入口が使えるときだけ相談ルームの使
   assert.ok(!buildResidentInstructions(agent, [agent, other]).includes('post_to_room'));
 });
 
-test('人の入口（IPC）: 一覧・読み取り・投稿・スレッド停止は、常駐の定義の IPC と同じ送信元の確認を通す。preload の許可リストにあり、変更の通知を画面へ流す', async () => {
+test('人の入口（IPC）: 一覧・読み取り・投稿・スレッドの一時停止と削除は、常駐の定義の IPC と同じ送信元の確認を通す。preload の許可リストにあり、変更の通知を画面へ流す', async () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const preload = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
-  for (const channel of ['list', 'read', 'post', 'stop', 'preview', 'dismiss', 'attachment-import', 'attachment-cancel', 'attachment-image']) {
+  for (const channel of ['list', 'read', 'post', 'pause', 'resume', 'delete', 'preview', 'dismiss', 'attachment-import', 'attachment-cancel', 'attachment-image']) {
     const start = main.indexOf(`ipcMain.handle('resident-room:${channel}'`);
     assert.ok(start > 0, `${channel} のハンドラ`);
     assert.ok(main.slice(start, start + 200).includes('assertResidentDefinitionSender(event);'), `${channel} は送信元を確かめる`);

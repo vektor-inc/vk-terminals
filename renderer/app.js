@@ -3765,7 +3765,7 @@ function createResidentAgentsGroup() {
     },
     onToggleWide: () => { residentRoomColumn?.toggleWide('room'); syncInternalBrowserLayout(); },
     onHide: () => { hideResidentPane({ focus: 'caller', leaveRoom: true }); if (residentRoomCaller && residentSidebar?.focusCard(residentRoomCaller)) { residentRoomCaller = null; return; } if (!sidebarOpen || !residentRoomView.focusRow()) document.getElementById('menu-btn')?.focus(); },
-    confirmStop: () => openResidentStopConfirmDialog('このスレッドを止めますか？まだ届いていない発言は届かなくなり、以後の発言は記録だけで、誰にも届きません。止めたスレッドは再開できません。', { label: 'スレッドを止める確認', action: '止める' }),
+    confirmDelete: () => openResidentConfirmDialog(['やりとりの記録がすべて消えます。元には戻せません。', '動いている作業ペインは止まらず、左の「ほかのペイン」に移ります。'], { title: 'このスレッドを削除しますか？', action: '削除する', modalClass: 'resident-room-delete-confirm' }),
     announce: text => residentSidebar?.announce(text),
   });
   // 通知から開くときは、以前のカードをフォーカスの戻し先にしない。
@@ -3799,22 +3799,38 @@ function createResidentAgentsGroup() {
   return residentSidebar.section;
 }
 
-// 常駐エージェントの停止の確認。既存の確認ダイアログと同じ作りで、初期フォーカスはキャンセル。
-// 「停止する」なら true、キャンセル・Esc・背景クリックなら false で解決する。
-function openResidentStopConfirmDialog(message, { label = '常駐エージェントを停止する確認', action = '停止する' } = {}) {
+// 常駐エージェントの停止の確認。
+function openResidentStopConfirmDialog(message) {
+  return openResidentConfirmDialog([message], { label: '常駐エージェントを停止する確認', action: '停止する', actionClass: 'resident-stop-confirm' });
+}
+
+// 常駐エージェントと相談ルームの、赤いボタンで実行する確認。既存の確認ダイアログと同じ作りで、初期フォーカスはキャンセル。
+// 実行するなら true、キャンセル・Esc・背景クリックなら false で解決する。title が無いときは label を名前にする。
+function openResidentConfirmDialog(paragraphs, { title = '', label = title, action, actionClass = '', modalClass = '' }) {
   return new Promise(resolve => {
     hideTermLinkTooltip();
     const overlay = document.createElement('div');
     overlay.className = 'confirm-overlay';
     const modal = document.createElement('div');
-    modal.className = 'confirm-modal';
+    modal.className = `confirm-modal ${modalClass}`.trim();
     modal.setAttribute('role', 'alertdialog');
     modal.setAttribute('aria-modal', 'true');
-    modal.setAttribute('aria-label', label);
-    const msgEl = document.createElement('p');
+    let titleEl = null;
+    if (title) {
+      titleEl = document.createElement('h2');
+      titleEl.className = 'confirm-title';
+      titleEl.id = 'resident-confirm-title';
+      titleEl.textContent = title;
+      modal.setAttribute('aria-labelledby', titleEl.id);
+    } else modal.setAttribute('aria-label', label);
+    const msgEl = document.createElement('div');
     msgEl.className = 'confirm-message';
     msgEl.id = 'resident-stop-confirm-body';
-    msgEl.textContent = message;
+    for (const text of paragraphs) {
+      const paragraph = document.createElement('p');
+      paragraph.textContent = text;
+      msgEl.appendChild(paragraph);
+    }
     modal.setAttribute('aria-describedby', msgEl.id);
     const actions = document.createElement('div');
     actions.className = 'confirm-actions';
@@ -3824,9 +3840,10 @@ function openResidentStopConfirmDialog(message, { label = '常駐エージェン
     cancelBtn.textContent = 'キャンセル';
     const stopBtn = document.createElement('button');
     stopBtn.type = 'button';
-    stopBtn.className = 'confirm-close-pane resident-stop-confirm';
+    stopBtn.className = `confirm-close-pane ${actionClass}`.trim();
     stopBtn.textContent = action;
     actions.append(cancelBtn, stopBtn);
+    if (titleEl) modal.append(titleEl);
     modal.append(msgEl, actions);
     overlay.appendChild(modal);
     document.body.appendChild(overlay);

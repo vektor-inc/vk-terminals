@@ -23,7 +23,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 /**
  * 常駐エージェント同士の相談ルーム（#734）を、実際のアプリ（隔離した HOME）と偽 CLI で通しで確かめる。
  * A が B をメンションして投稿 → B が待機中のペインに新着が届く → B が返事を投稿 → A に届く。メンションされていない C には何も届かない。
- * 続けて、人の投稿（メンションした C だけに届く）と、人がスレッドを止めたあとの投稿（届かない）、発言の保存（ファイル）を確かめる。
+ * 続けて、人の投稿（メンションした C だけに届く）と、人がスレッドを一時停止している間の投稿（断られる）と再開・削除、発言の保存（ファイル）を確かめる。
  */
 async function runRoomScenario(engine) {
   let running;
@@ -110,15 +110,17 @@ async function runRoomScenario(engine) {
     const read = await invoke(win, 'resident-room:read', thread);
     assert.deepEqual(read.thread.messages.map(item => item.author.kind), ['resident', 'resident', 'human']);
 
-    // 人がスレッドを止めると、以後の発言は記録されるが届かない。
-    const stopped = await invoke(win, 'resident-room:stop', thread);
-    assert.equal(stopped.ok, true);
-    const after = await run('相談役A', [{ tool: 'post_to_room', args: { thread, text: '@相談役B 止めたあとの発言です。' } }]);
-    assert.equal(after[1].body.ok, true);
-    assert.equal(after[1].body.mentions[0].status, 'thread-stopped');
+    // 一時停止中の投稿は断られて記録されない。再開でき、削除するとファイルが消える。
+    assert.equal((await invoke(win, 'resident-room:pause', thread)).ok, true);
+    const after = await run('相談役A', [{ tool: 'post_to_room', args: { thread, text: '@相談役B 一時停止中の発言です。' } }]);
+    assert.equal(after[1].body.ok, false);
+    assert.equal(after[1].body.message, '一時停止中のため書き込めませんでした。再開されるまで待ってください。');
     await sleep(6000);
-    assert.equal(received('相談役B').length, 1, '止めたスレッドの発言は届かない');
-    assert.equal((await invoke(win, 'resident-room:read', thread)).thread.messages.length, 4, '記録は残る');
+    assert.equal(received('相談役B').length, 1, '一時停止中の発言は届かない');
+    assert.equal((await invoke(win, 'resident-room:read', thread)).thread.messages.length, 3, '記録されない');
+    assert.equal((await invoke(win, 'resident-room:resume', thread)).stopped, false);
+    assert.equal((await invoke(win, 'resident-room:delete', thread)).ok, true);
+    assert.equal(fs.existsSync(file), false);
 
     // 自分自身・存在しない名前へのメンションは、新しいスレッドの結果で理由が返る。
     const odd = await run('相談役A', [{ tool: 'post_to_room', args: { text: '@相談役A と @だれもいない と @相談役C' } }]);

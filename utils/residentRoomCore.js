@@ -316,6 +316,18 @@ function createRoomCore(dataDirectory) {
       const prepared = this.prepare(thread, options);
       try { return this.publish(prepared); } catch (error) { this.discard(prepared); throw error; }
     },
+    /**
+     * 1 つのスレッドのファイルを消す。要約と一時ファイルを先に、本文を最後に消すため、途中で失敗しても本文は残り、やり直せる。
+     * 無いファイルは消せたものとする。名前は検査済みの ID で始まるものに限り、リンクはリンク自体だけを消す。
+     */
+    remove(id) {
+      const main = fileOf(id);
+      const directory = path.dirname(main);
+      for (const name of fs.readdirSync(directory)) {
+        if (name.startsWith(`room-${id}.`) && name !== path.basename(main)) fs.rmSync(path.join(directory, name), { force: true });
+      }
+      fs.rmSync(main, { force: true });
+    },
     /** スレッドの要約を作る（本文は変えない）。 */
     summarizeThread(thread) { return summarize(thread); },
     /** 置き場を使えるか（作れて、信頼できるか）。 */

@@ -56,7 +56,7 @@ function fixture(saved = null, overrides = {}) {
   const view = create({ document: doc, ipc: { send: (name, value) => sent.push({ name, value }), on: (name, fn) => { handlers[name] = fn; }, invoke: (name, value) => name === 'resident-room:preview' ? Promise.resolve(overrides.preview ? overrides.preview(value) : { ok: true, recipients: [], count: 0 }) : new Promise(resolve => pending.push({ name, value, resolve })) },
     escapeLayers: { register: () => () => {} },
     focusTraps: { activate: (_dialog, { initialFocus }) => { initialFocus.focus(); return () => {}; } },
-    storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmStop: async () => true,
+    storage: { getItem() { return saved; }, setItem() {} }, onOpen() {}, onHide() {}, confirmDelete: async () => true,
     setInterval(fn) { intervalCallback = fn; ticks++; return ticks; }, clearInterval() { cleared++; }, ...overrides,
   });
   return { view, nodes, pending, handlers, sent, doc, tick: () => intervalCallback(), counters: () => ({ ticks, cleared }) };
@@ -142,21 +142,109 @@ test('投稿の応答待ちに別スレッドへ移っても、別の下書き�
   await answer(f, 'resident-room:list', listing);
 });
 
-test('外から止まったスレッドは入力と停止操作を隠し、未送信の下書きを読める形で残す', async () => {
+test('#817 外から一時停止されたスレッドは入力欄の代わりに案内と再開ボタンを出し、再開で下書きが戻る', async () => {
   const f = fixture(); f.view.setVisible(true); await pause();
   await answer(f, 'resident-room:list', listing);
   await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
-  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '残したい文章'; await input.fire('input');
-  f.handlers['resident-room:changed'](); await pause();
-  await answer(f, 'resident-room:list', listing);
-  await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), stopped: true } });
-  assert.equal(f.nodes.find(n => n.tag === 'form').hidden, true);
-  assert.equal(f.nodes.find(n => n.tag === 'button' && n.textContent === 'スレッドを止める').hidden, true);
-  assert.equal(f.nodes.some(n => n.textContent === '下書き（未送信）: 残したい文章'), true);
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '残したい文章'; await input.fire('input'); input.focus();
+  await refreshThread(f, listing, { ...thread('a'), stopped: true, limitReached: true, maxRounds: 10 });
+  const bar = byClass(f, 'resident-room-paused'), form = f.nodes.find(n => n.tag === 'form');
+  assert.equal(form.hidden, true);
+  assert.equal(bar.hidden, false);
+  assert.equal(bar.children[0].textContent, '一時停止中です。発言は誰にも届きません。');
+  assert.equal(bar.children[1].textContent, '再開する');
+  assert.equal(f.doc.activeElement, bar.children[1]);
+  assert.equal(byClass(f, 'resident-room-band').hidden, true, '上限より一時停止を優先する');
   assert.equal(input.value, '残したい文章');
   assert.equal(f.nodes.filter(n => n.tag === 'article').length, 1, '更新で発言ノードを作り直さない');
+  await refreshThread(f, listing, { ...thread('a'), limitReached: true, maxRounds: 10, stopped: false });
+  assert.equal(bar.hidden, true);
+  assert.equal(byClass(f, 'resident-room-band').hidden, false, '再開後は上限の表示へ戻す');
   f.view.setVisible(false);
 });
+
+const actionItems = f => f.nodes.filter(n => n.tag === 'button' && n.className.startsWith('resident-room-action-item'));
+const actionsToggle = f => f.nodes.find(n => n.tag === 'button' && n.attrs['aria-label'] === 'スレッドの操作');
+test('#817 メニュー: 一時停止と再開を確認なしで切り替え、新しい相談の画面では出さない', async () => {
+  const announcements = [];
+  const f = fixture(null, { announce: text => announcements.push(text), confirmDelete: () => assert.fail('確認しない') });
+  await openThread(f);
+  const toggle = actionsToggle(f), [pauseItem, deleteItem] = actionItems(f);
+  assert.equal(toggle.hidden, false);
+  assert.deepEqual(pauseItem.children.map(n => n.textContent), ['一時停止', 'あとで再開できます']);
+  assert.deepEqual(deleteItem.children.map(n => n.textContent), ['スレッドを削除', 'やりとりを完全に消します']);
+  for (const [channel, stopped, title, text] of [['resident-room:pause', true, '再開する', 'スレッドを一時停止しました'], ['resident-room:resume', false, '一時停止', 'スレッドを再開しました']]) {
+    const clicking = pauseItem.fire('click'); await pause();
+    assert.equal(f.pending[0].value, 'a');
+    await answer(f, channel, { ok: true }); await clicking;
+    await answer(f, 'resident-room:list', listing);
+    await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), stopped } });
+    assert.equal(pauseItem.children[0].textContent, title);
+    assert.ok(announcements.includes(text));
+  }
+  await f.nodes.find(n => n.tag === 'button' && n.textContent === '新しいスレッドを始める').fire('click'); await pause();
+  assert.equal(toggle.hidden, true);
+  await answer(f, 'resident-room:list', listing);
+  f.view.setVisible(false);
+});
+
+test('#817 削除: キャンセルは何も呼ばず、確認中に切り替えても開いたときのスレッドだけを消し、下書きを忘れる', async () => {
+  let confirm; const announcements = [];
+  const f = fixture(null, { confirmDelete: () => new Promise(resolve => { confirm = resolve; }), announce: text => announcements.push(text) });
+  await openThread(f);
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = 'Aの下書き'; await input.fire('input');
+  const [, deleteItem] = actionItems(f);
+  const cancelled = deleteItem.fire('click'); confirm(false); await cancelled;
+  assert.equal(f.pending.length, 0);
+  assert.equal(f.doc.activeElement, actionsToggle(f));
+  const deleting = deleteItem.fire('click');
+  await f.nodes.find(n => n.dataset.threadId === 'b').fire('click'); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  confirm(true); await pause();
+  assert.equal(f.pending[0].value, 'a');
+  await answer(f, 'resident-room:delete', { ok: true }); await deleting;
+  assert.ok(announcements.includes('スレッドを削除しました'));
+  assert.equal(byClass(f, 'resident-room-title-text').textContent, 'b');
+  await answer(f, 'resident-room:list', { ...listing, threads: [listing.threads[1]] });
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  assert.equal(f.nodes.some(n => n.dataset.threadId === 'a' && n.parentNode), false);
+  f.view.setVisible(false);
+});
+
+test('#817 削除: 表示中のスレッドを消すと次のスレッドへ移り、作業ペインの所属が外れる。失敗はスレッドを残して画面に出す', async () => {
+  const workKeys = [], f = fixture(null, { onWorkPanesChange: keys => workKeys.push(keys) });
+  const work = { seq: 1, at: 1, author: { kind: 'system', name: 'アプリ' }, text: '', mentions: [], workPane: { key: 'work-a', pane: '7', purpose: '実装', state: 'busy' } };
+  await openThread(f, listing, { ...thread('a'), messages: [work] });
+  assert.deepEqual(workKeys.at(-1), ['work-a']);
+  const [, deleteItem] = actionItems(f);
+  const failing = deleteItem.fire('click'); await pause();
+  await answer(f, 'resident-room:delete', { ok: false, message: 'ファイルを消せません' }); await failing;
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  assert.equal(byClass(f, 'resident-room-error').textContent, 'ファイルを消せません');
+  assert.equal(byClass(f, 'resident-room-title-text').textContent, 'a');
+  const deleting = deleteItem.fire('click'); await pause();
+  await answer(f, 'resident-room:delete', { ok: true }); await deleting; await pause();
+  const rest = { ...listing, threads: [listing.threads[1]] };
+  await answer(f, 'resident-room:list', rest);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  assert.equal(byClass(f, 'resident-room-title-text').textContent, 'b');
+  // 所属が外れたペインは、左の「ほかのペイン」に出る。
+  assert.deepEqual(workKeys.at(-1), []);
+  f.view.setVisible(false);
+});
+
+test('#817 一時停止中も「返事を書く」を出し、押すと「再開する」へ移って案内する', async () => {
+  const announcements = [], f = fixture(null, { announce: text => announcements.push(text) });
+  const question = { seq: 1, at: 1, author: { kind: 'resident', id: 'r', name: 'ハル' }, text: '質問', mentions: [], awaitUserReply: true, userReplyState: 'waiting' };
+  await openThread(f, listing, { ...thread('a'), messages: [question], stopped: true });
+  await f.nodes.find(n => n.tag === 'button' && n.textContent === 'ハルに返事を書く').fire('click');
+  assert.equal(f.doc.activeElement, byClass(f, 'resident-room-paused').children[1]);
+  assert.ok(announcements.includes('一時停止中です。再開すると返事を書けます。'));
+  f.view.setVisible(false);
+});
+
 test('停止中候補はaria-disabledを持ち、上下キーとTabで選ばれない', async () => {
   const f = fixture();
   f.view.syncSidebar({ body: f.doc.createElement('div'), summary: f.doc.createElement('span'), availability: { supported: true },
@@ -536,10 +624,10 @@ for (const mode of ['explicit', 'draft']) test(`A4: ${mode} の新規入力は�
   assert.equal(byClass(f, 'resident-room-messages').children[0].textContent, '新しいスレッドを始めます。相談してほしい相手を @名前 で指定して書き込んでください');
   f.view.setVisible(false);
 });
-test('A6: 停止失敗を更新・選択変更後も保持し、次の停止操作で消す', async () => {
+test('A6: 一時停止の失敗を更新・選択変更後も保持し、次の操作で消す', async () => {
   const f = fixture(); await openThread(f);
-  const stop = f.nodes.find(n => n.textContent === 'スレッドを止める');
-  const stopping = stop.fire('click'); await pause(); await answer(f, 'resident-room:stop', { ok: false, message: '停止を保存できません' }); await stopping;
+  const [stop] = actionItems(f);
+  const stopping = stop.fire('click'); await pause(); await answer(f, 'resident-room:pause', { ok: false, message: '停止を保存できません' }); await stopping;
   await answer(f, 'resident-room:list', listing); await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
   assert.equal(byClass(f, 'resident-room-error').textContent, '停止を保存できません');
   await f.nodes.find(n => n.dataset.threadId === 'b').fire('click'); await pause();
@@ -549,7 +637,7 @@ test('A6: 停止失敗を更新・選択変更後も保持し、次の停止操�
   await answer(f, 'resident-room:list', listing); await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
   assert.equal(byClass(f, 'resident-room-error').textContent, '停止を保存できません');
   const retry = stop.fire('click'); await pause(); assert.equal(byClass(f, 'resident-room-error').hidden, true);
-  await answer(f, 'resident-room:stop', { ok: true }); await retry;
+  await answer(f, 'resident-room:pause', { ok: true }); await retry;
   f.view.setVisible(false); await pause(); await answer(f, 'resident-room:list', listing);
 });
 test('A7: 同じ一覧・注記・停止帯ではDOMを保ち、更新でフォーカスし直さない', async () => {
@@ -885,7 +973,7 @@ for (const mode of ['read', 'same', 'list', 'owned']) test(`R3: ${mode}失敗で
   assert.equal(messages.children.some(n => n.tag === 'article'), false);
   assert.equal(f.nodes.find(n => n.tag === 'form').hidden, true);
   assert.equal(f.nodes.find(n => n.className === 'resident-room-band').hidden, true);
-  assert.equal(f.nodes.find(n => n.tag === 'button' && n.textContent === 'スレッドを止める').hidden, true);
+  assert.equal(actionsToggle(f).hidden, true);
   // 回復後の選択と、元のスレッドへ戻った下書きを確かめる。
   f.handlers['resident-room:changed'](); await pause();
   await answer(f, 'resident-room:list', listing);
@@ -901,30 +989,29 @@ for (const mode of ['read', 'same', 'list', 'owned']) test(`R3: ${mode}失敗で
 });
 
 // A13: 確認・送信の待機中に本文が読めなくなっても、応答は失敗表示を壊さない。
-for (const action of ['stop', 'post']) for (const ok of [true, false]) test(`A13: ${action}の${ok ? '成功' : '失敗'}が読み取り失敗中に届く`, async () => {
-  let confirm; const announcements = [];
-  const f = fixture(null, { confirmStop: () => new Promise(resolve => { confirm = resolve; }), announce: text => announcements.push(text) });
+for (const action of ['pause', 'post']) for (const ok of [true, false]) test(`A13: ${action}の${ok ? '成功' : '失敗'}が読み取り失敗中に届く`, async () => {
+  const announcements = [];
+  const f = fixture(null, { announce: text => announcements.push(text) });
   f.view.setVisible(true); await pause();
   await answer(f, 'resident-room:list', listing);
   await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
   const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '残す下書き'; await input.fire('input');
-  const operation = f.nodes.find(n => n.tag === 'button' && n.textContent === (action === 'stop' ? 'スレッドを止める' : '送信')).fire('click');
-  const pendingPost = action === 'post' ? f.pending.shift() : null;
+  const operation = (action === 'pause' ? actionItems(f)[0] : f.nodes.find(n => n.tag === 'button' && n.textContent === '送信')).fire('click');
+  const pendingPost = f.pending.shift();
   f.view.refresh(); await pause();
   await answer(f, 'resident-room:list', listing);
   await answer(f, 'resident-room:read', { ok: false, message: '本文の失敗' });
-  if (action === 'stop') { confirm(true); await Promise.resolve(); await Promise.resolve(); }
-  const response = pendingPost || f.pending.shift();
+  const response = pendingPost;
   assert.equal(response.name, `resident-room:${action}`);
   response.resolve(ok ? { ok: true, thread: 'a', seq: 2 } : { ok: false, message: '操作の失敗' });
   await operation;
   assert.equal(byClass(f, 'resident-room-title-text').textContent, 'a');
   assert.equal(f.nodes.find(n => n.tag === 'form').hidden, true);
   assert.equal(byClass(f, 'resident-room-messages').attrs['aria-label'], 'スレッド「a」の発言');
-  if (ok) assert.ok(announcements.includes(action === 'stop' ? 'スレッドを止めました' : '送信しました'));
+  if (ok) assert.ok(announcements.includes(action === 'pause' ? 'スレッドを一時停止しました' : '送信しました'));
   await pause();
   await answer(f, 'resident-room:list', listing);
-  await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), stopped: action === 'stop' && ok } });
+  await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), stopped: action === 'pause' && ok } });
   if (!ok) assert.equal(byClass(f, 'resident-room-error').textContent, '操作の失敗');
   f.view.setVisible(false);
 });
@@ -1476,7 +1563,7 @@ test('#813 A2/U5: 復元した画像と連続した貼り付け・選択・ド�
   assert.equal(f.nodes.find(n => n.className === 'resident-room-draft-images').children.length, 4);
 });
 
-for (const removeLast of [false, true]) for (const closed of [{ stopped: true }, { limitReached: true, maxRounds: 10 }]) test(`#813 A12/U18: 停止帯の再描画と取消後のフォーカス ${JSON.stringify(closed)}・末尾取消${removeLast}`, async () => {
+for (const removeLast of [false, true]) for (const closed of [{ limitReached: true, maxRounds: 10 }]) test(`#813 A12/U18: 停止帯の再描画と取消後のフォーカス ${JSON.stringify(closed)}・末尾取消${removeLast}`, async () => {
   const f = fixture(); f.view.setVisible(true); await pause();
   await answer(f, 'resident-room:list', listing);
   await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });

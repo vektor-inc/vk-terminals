@@ -173,6 +173,29 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
       return { ...meta, thumbnail };
     }))),
     cancel: id => serial(async () => { if (!drafts.has(id)) return; if (publishing.has(id)) throw new Error('送信中の画像は取り消せません。'); await removeImage(id); drafts.delete(id); }),
+    // スレッドの下書き・送信済みの画像と対応表を消す。対応表は画像の後に消し、途中で失敗しても次の削除でやり直せるようにする。
+    removeThread: thread => serial(async () => {
+      if (!UUID.test(thread)) throw new Error('invalid attachment thread');
+      await folder();
+      const unlink = name => fs.unlink(path.join(directory, name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      for (const [id, meta] of [...drafts]) if (meta.thread === thread) { await removeImage(id); drafts.delete(id); }
+      const names = await fs.readdir(directory);
+      for (const name of names.filter(n => n.endsWith('.transaction.json'))) {
+        let transaction;
+        // 読めない記録は、どのスレッドのものか分からないため残す。
+        try { transaction = await json(name); validateTransaction(transaction); } catch { warning(name); continue; }
+        if (transaction.thread !== thread) continue;
+        for (const image of transaction.images) await removeImage(image.id);
+        await unlink(transaction.binding); bindings.delete(transaction.binding);
+        await unlink(name);
+      }
+      for (const name of (await fs.readdir(directory)).filter(n => n.startsWith(thread + '-') && n.endsWith('.binding.json'))) {
+        const binding = await json(name);
+        if (!Array.isArray(binding.images) || binding.images.some(image => !UUID.test(image?.id))) throw new Error('invalid binding');
+        for (const image of binding.images) await removeImage(image.id);
+        await unlink(name); bindings.delete(name);
+      }
+    }),
     // 対応表を先に公開する。投稿保存が失敗したら表だけ撤回し、再送できる下書きへ戻す。
     bind: (thread, message, ids, draftThread) => serial(async () => {
       if (!Array.isArray(ids) || !ids.length || ids.length > 4 || new Set(ids).size !== ids.length || ids.some(id => !drafts.has(id) || publishing.has(id) || drafts.get(id).thread !== draftThread)) throw new Error('添付を確認できません。もう一度添付してください。');

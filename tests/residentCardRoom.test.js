@@ -155,7 +155,7 @@ for (const event of transitions) for (const kind of draftKinds) {
     const { window } = new JSDOM(); const { document } = window;
     const agents = [{ id: 'a', name: 'ハル' }, { id: 'b', name: 'ナツ' }];
     const failPost = event === 'failure'; let posts = 0;
-    const thread = { id: 'old', title: '既存', stopped: true, updatedAt: 1, messageCount: 0, participants: [{ id: 'b' }], messages: [], deliveries: [] };
+    const thread = { id: 'old', title: '既存', limitReached: true, maxRounds: 10, updatedAt: 1, messageCount: 0, participants: [{ id: 'b' }], messages: [], deliveries: [] };
     const view = create({ document, ipc: { on() {}, send() {}, async invoke(channel) {
       if (channel === 'resident-room:list') return { ok: true, threads: [thread] };
       if (channel === 'resident-room:read') return { ok: true, thread };

@@ -87,9 +87,9 @@ async function checkImageDialogLayout(running, postedImage, imageDialog) {
 
 for (const engine of ['claude', 'codex']) {
   // @title 相談ルームの画面から常駐と相談する
-  // @step カードを Enter で開き押しっぱなしを確認し（Claude は幅600px）、@候補で人が投稿する。常駐の返事を同じスレッドへ投稿し、スレッドを止める。
+  // @step カードを Enter で開き押しっぱなしを確認し（Claude は幅600px）、@候補で人が投稿する。常駐の返事を同じスレッドへ投稿し、スレッドを一時停止して再開し、削除する。
   // @check 時系列の発言・即時の追記・宛先への配達・停止状態・閉じた間の新着が表示され、しまうと通常ペインが元の並びに戻る。
-  test(`${engine}: 相談ルームの表示・投稿・新着・停止・ペイン復元`, async () => {
+  test(`${engine}: 相談ルームの表示・投稿・新着・一時停止・削除・ペイン復元`, async () => {
     test.setTimeout(240000);
     let running;
     try {
@@ -304,10 +304,20 @@ for (const engine of ['claude', 'codex']) {
       await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
       await room.getByRole('button', { name: '相談ルームをしまう' }).click(); await row.click();
       await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
-      await room.getByRole('button', { name: 'スレッドを止める', exact: true }).click();
-      await win.getByRole('alertdialog', { name: 'スレッドを止める確認' }).getByRole('button', { name: '止める', exact: true }).click();
-      await expect(room.locator('.resident-room-band')).toContainText('このスレッドは止めました');
-      await expect(input).toBeHidden(); await expect(room.getByRole('button', { name: 'スレッドを止める', exact: true })).toBeHidden();
+      const actions = room.getByRole('button', { name: 'スレッドの操作', exact: true });
+      await actions.click();
+      await room.getByRole('button', { name: '一時停止', exact: true }).click();
+      await expect(room.locator('.resident-room-paused')).toContainText('一時停止中です。発言は誰にも届きません。');
+      await expect(input).toBeHidden();
+      await room.locator('.resident-room-paused').getByRole('button', { name: '再開する', exact: true }).click();
+      await expect(input).toBeVisible(); await expect(input).toBeFocused();
+      await actions.click();
+      await room.getByRole('button', { name: 'スレッドを削除', exact: true }).click();
+      const confirm = win.getByRole('alertdialog', { name: 'このスレッドを削除しますか？' });
+      await expect(confirm.getByRole('button', { name: 'キャンセル' })).toBeFocused();
+      await confirm.getByRole('button', { name: '削除する', exact: true }).click();
+      await expect(confirm).toHaveCount(0);
+      await expect(actions).toBeHidden();
     } finally { await closeApp(running); }
   });
 }

@@ -27,7 +27,7 @@
     }
     return request;
   }
-  function create({ document, ipc, storage, onOpen, onHide, confirmStop, escapeLayers, focusTraps, onResume = () => {}, onShowPane = () => {}, onThreadChange = () => {}, onWorkPanesChange = () => {}, onToggleWide = () => {}, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
+  function create({ document, ipc, storage, onOpen, onHide, confirmDelete, escapeLayers, focusTraps, onResume = () => {}, onShowPane = () => {}, onThreadChange = () => {}, onWorkPanesChange = () => {}, onToggleWide = () => {}, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
     const el = (tag, className = '', text = '') => {
       const node = document.createElement(tag);
       node.className = className;
@@ -53,12 +53,14 @@
     const GUIDE_KEY = 'resident-card-room-guide-v1';
     try { guideSeen = !!storage?.getItem(GUIDE_KEY); } catch (_) { /* 保存を読めない環境ではこの起動の間だけ覚える。 */ }
     let agentStates = new Map();
-    const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), replyFailures = new Map(), responseFailures = new Map(), messageNodes = new Map();
+    const drafts = new Map(), sending = new Set(), failures = new Map(), actionFailures = new Map(), replyFailures = new Map(), responseFailures = new Map(), messageNodes = new Map();
     const imageDrafts = new Map(), imageLoading = new Map(), imageErrors = new Map(), imagePendingCounts = new Map();
     let imageModalOpen = false, imagesRestored = false;
     const draftImages = id => imageDrafts.get(id) || [];
     const hasDraft = id => !!(drafts.get(id) || draftImages(id).length || imageLoading.get(id));
     const firstUnreadBeforePost = new Map();
+    // 一時停止・再開・削除の応答待ちと、そのうち削除中のスレッド。
+    const operating = new Set(), deleting = new Set();
     try { const raw = storage?.getItem(READ_KEY); read = raw ? JSON.parse(raw) : null; } catch (_) { read = {}; } // 保存が禁止・破損でも画面を使えるようにする。
     function persist() { try { storage?.setItem(READ_KEY, JSON.stringify(read)); } catch (_) { /* 保存できない場合もメモリでは既読を保つ。 */ } }
     const section = el('section', 'resident-room'); section.setAttribute('aria-label', '相談ルーム');
@@ -100,9 +102,23 @@
     titleBlock.append(titleAnchor, others, panesAnchor);
     headingGroup.append(heading, titleBlock);
     const tools = el('div', 'resident-room-tools');
-    const stop = button('スレッドを止める', stopThread); stop.hidden = true;
+    const actionsButton = iconButton('ellipsis', 'スレッドの操作', () => {}); actionsButton.hidden = true;
+    const actionsPanel = el('div', 'resident-room-menu resident-room-thread-actions'); actionsPanel.id = 'resident-room-action-menu';
+    actionsPanel.setAttribute('role', 'group'); actionsPanel.setAttribute('aria-label', 'スレッドの操作');
+    const actionItem = (id, title, note, action) => {
+      const node = button('', action, 'resident-room-action-item');
+      const name = el('strong', '', title), description = el('span', '', note);
+      name.id = `resident-room-${id}-name`; description.id = `resident-room-${id}-note`;
+      node.setAttribute('aria-labelledby', name.id); node.setAttribute('aria-describedby', description.id);
+      node.append(name, description);
+      return { node, name, description };
+    };
+    const pauseItem = actionItem('pause', '一時停止', 'あとで再開できます', () => { actionsMenu.close(true); return changePause(!current?.stopped); });
+    const deleteItem = actionItem('delete', 'スレッドを削除', 'やりとりを完全に消します', () => deleteThread());
+    deleteItem.node.classList.add('is-danger');
+    actionsPanel.append(pauseItem.node, el('hr'), deleteItem.node);
     const wideButton = iconButton('maximize', '会話を広く表示', onToggleWide); wideButton.disabled = true;
-    tools.append(stop, wideButton, iconButton('x', '相談ルームをしまう', onHide));
+    tools.append(actionsButton, actionsPanel, wideButton, iconButton('x', '相談ルームをしまう', onHide));
     header.append(headingGroup, tools);
     const threadMenu = disclosure(titleButton, aside, {
       items: () => [...Array.from(list.children), newButton],
@@ -113,10 +129,17 @@
       items: () => Array.from(panesMenu.children),
       current: () => panesMenu.querySelector('[aria-current="true"]') || panesMenu.children[0],
     });
+    const actionsMenu = disclosure(actionsButton, actionsPanel, {
+      items: () => [pauseItem.node, deleteItem.node],
+      current: () => pauseItem.node,
+    });
     const detail = el('div', 'resident-room-detail');
     const alert = el('p', 'resident-room-error'); alert.setAttribute('role', 'alert'); alert.hidden = true;
     const band = el('div', 'resident-room-band'); band.hidden = true;
     let startNewButton = null;
+    const pausedBar = el('div', 'resident-room-paused'); pausedBar.hidden = true;
+    const resumeButton = button('再開する', () => changePause(false));
+    pausedBar.append(el('p', '', '一時停止中です。発言は誰にも届きません。'), resumeButton);
     const messages = el('div', 'resident-room-messages'); messages.tabIndex = 0;
     messages.append(el('p', '', '読み込んでいます…'));
     const jump = button('', () => { bottom(); markRead(); }); jump.hidden = true;
@@ -168,7 +191,7 @@
     const field = el('div', 'resident-room-compose-field');
     field.append(label, suggestionList, input, actions, dropHint);
     compose.replaceChildren(context, recipientRow, draftGallery, field, imageAlert, imageStatus, imagePicker);
-    detail.append(alert, band, messages, jump, compose); section.append(header, notice, detail);
+    detail.append(alert, band, messages, jump, pausedBar, compose); section.append(header, notice, detail);
     const row = el('div', 'resident-room-row'); row.hidden = true;
     const rowButton = button('相談ルーム', onOpen, 'resident-room-open'); rowButton.id = 'resident-room-open';
     const rowTitle = el('span', 'resident-room-row-title'); const rowName = el('span', 'resident-room-row-name', '相談ルーム');
@@ -218,10 +241,13 @@
     async function invoke(channel, value) {
       try { return await ipc.invoke(channel, value); } catch (error) { return { ok: false, message: `読み書きできませんでした。${error.message}` }; }
     }
+    // 入力欄が閉じているときの移動先。
+    function composeTarget() { return current?.stopped ? resumeButton : M.blocked(current) ? startNewButton : input; }
     function canAttach() {
       return visible && selected !== undefined && !loadFailed && !compose.hidden && !sending.has(selected) && !M.blocked(current) && result?.ok === true && result.draftAttachments !== null;
     }
-    function renderDraftImages(closed = M.blocked(current)) {
+    // 一時停止中の下書きは再開で元に戻すため、帯へは移さない。
+    function renderDraftImages(closed = M.blocked(current) && !current?.stopped) {
       const images = draftImages(selected);
       const key = JSON.stringify([selected, images.map(image => image.id), sending.has(selected)]);
       updateContent(draftGallery, key, () => images.map((image, index) => {
@@ -240,7 +266,7 @@
           if (selected !== id) return;
           renderComposer();
           const buttons = draftGallery.querySelectorAll?.('button') || [];
-          (buttons[Math.min(index, buttons.length - 1)] || (M.blocked(current) ? startNewButton : input)).focus();
+          (buttons[Math.min(index, buttons.length - 1)] || composeTarget()).focus();
         }, 'settings-secondary-button resident-room-image-remove');
         remove.disabled = sending.has(selected);
         remove.setAttribute('aria-label', `画像${index + 1}（${image.name}）の添付を取り消す`);
@@ -286,7 +312,7 @@
         if (added) announce(`画像を ${added} 枚添付しました。合計 ${draftImages(id).length} 枚`);
       }).finally(() => {
         if (imageLoading.get(id) === task) imageLoading.delete(id);
-        if (selected === id) { renderComposer(); (M.blocked(current) ? startNewButton : origin === 'button' ? attach : input)?.focus(); }
+        if (selected === id) { renderComposer(); (M.blocked(current) ? composeTarget() : origin === 'button' ? attach : input)?.focus(); }
       });
       if (!imageLoading.has(id)) imageErrors.delete(id);
       imageLoading.set(id, task); renderComposer();
@@ -509,21 +535,33 @@
       // 遅れて届いた操作の応答で、読み取り失敗を新規入力へ変えない。
       if (loadFailed) return;
       const closed = M.blocked(current);
-      compose.hidden = selected === undefined || closed || result?.ok === false;
-      stop.hidden = !current || closed || result?.ok === false;
+      const paused = !!current?.stopped && result?.ok !== false;
       const focusedInput = document.activeElement === input;
-      const showBand = closed || current?.limitReached;
+      const focusedCompose = focusedInput || !!compose.contains?.(document.activeElement);
+      const focusedResume = document.activeElement === resumeButton;
+      compose.hidden = selected === undefined || closed || result?.ok === false;
+      pausedBar.hidden = !paused;
+      resumeButton.setAttribute('aria-disabled', operating.has(selected) ? 'true' : 'false');
+      actionsButton.hidden = !current || result?.ok === false;
+      if (actionsButton.hidden) actionsMenu.close(false);
+      setText(pauseItem.name, current?.stopped ? '再開する' : '一時停止');
+      setText(pauseItem.description, current?.stopped ? '発言が届くようになります' : 'あとで再開できます');
+      // 一時停止中は、上限の表示より一時停止を優先する。
+      const showBand = !paused && (closed || current?.limitReached);
       band.hidden = !showBand;
-      updateContent(band, JSON.stringify([current?.id, closed, showBand, current?.stopped, current?.limitReachedAtRounds, current?.maxRounds, drafts.get(selected)]), () => {
+      updateContent(band, JSON.stringify([current?.id, closed, showBand, current?.limitReachedAtRounds, current?.maxRounds, drafts.get(selected)]), () => {
         startNewButton = null;
         if (!showBand) return [];
         if (!closed) return [el('p', '', '常駐同士の会話は終了しました。要返事のある常駐への返事は届きます。')];
-        const nodes = [el('p', '', current.stopped ? 'このスレッドは止めました。以後の発言は記録だけで、誰にも届きません。続ける場合は、新しいスレッドを始めてください。' : `常駐同士の会話は終了しました（上限 ${current.limitReachedAtRounds || current.maxRounds} 往復）。続ける場合は、新しいスレッドを始めてください。`)];
+        const nodes = [el('p', '', `常駐同士の会話は終了しました（上限 ${current.limitReachedAtRounds || current.maxRounds} 往復）。続ける場合は、新しいスレッドを始めてください。`)];
         if (drafts.get(selected)) nodes.push(el('p', 'resident-room-draft', `下書き（未送信）: ${drafts.get(selected)}`));
         startNewButton = button(NEW, () => { clearCard(); select(null); });
         nodes.push(startNewButton); return nodes;
       });
-      if (closed && focusedInput) startNewButton?.focus();
+      // 入力欄と再開ボタンが入れ替わるときは、フォーカスを残った側へ移す。
+      if (paused && focusedCompose) resumeButton.focus();
+      else if (closed && focusedInput) startNewButton?.focus();
+      else if (!paused && focusedResume) (!compose.hidden ? input : startNewButton || titleButton).focus();
       setText(title, current?.title || NEW);
       messages.setAttribute('aria-label', current ? `スレッド「${current.title}」の発言` : '新しいスレッド');
       setText(label, current ? `「${current.title}」への返事` : NEW);
@@ -544,8 +582,8 @@
         if (!responseErrors.size) responseFailures.delete(selected);
       }
       if (!canAttach()) clearDrag();
-      renderDraftImages(closed);
-      updateHint(); showFailure([failures.get(selected), stopFailures.get(selected), replyFailures.get(selected)?.message, ...[...(responseFailures.get(selected)?.values() || [])].map(f => f.message)].filter(Boolean).join('\n'));
+      renderDraftImages(closed && !paused);
+      updateHint(); showFailure([failures.get(selected), actionFailures.get(selected), replyFailures.get(selected)?.message, ...[...(responseFailures.get(selected)?.values() || [])].map(f => f.message)].filter(Boolean).join('\n'));
     }
     // 確認中は読まず、最後に確定した案内だけを入力の静穏後に知らせる。
     function cancelHintAnnouncement() {
@@ -697,7 +735,7 @@
       if (!entry.reply) { entry.reply = el('div', 'resident-room-reply'); entry.article.append(entry.reply); }
       const focusedControl = entry.replyToggle && document.activeElement === entry.replyToggle ? 'toggle'
         : entry.replyWrite && document.activeElement === entry.replyWrite ? 'write' : null;
-      updateContent(entry.reply, JSON.stringify([state, replyName, M.blocked(thread)]), () => {
+      updateContent(entry.reply, JSON.stringify([state, replyName, M.blocked(thread), !!thread.stopped]), () => {
         if (!['waiting', 'dismissed'].includes(state)) {
           entry.replyToggle = null; entry.replyWrite = null;
           return [el('p', '', state === 'paused' ? '常駐の再開後に返事を受け付けます' : state === 'answered' ? '返事済み' : '返事の受け付けは終了しました')];
@@ -705,6 +743,8 @@
         const status = el('p', '', state === 'waiting' ? 'あなたの返事を待っています' : '返事をしない発言');
         const controls = el('div', 'resident-room-actions');
         const reply = button(`${replyName}に返事を書く`, () => {
+          // 一時停止中は入力欄が無いため、再開の操作へ案内する。
+          if (current?.stopped) { resumeButton.focus(); announce('一時停止中です。再開すると返事を書けます。'); return; }
           const mention = '@' + replyName;
           if (!M.hasRecipient(input.value, replyName, agents)) input.value = `${mention} ${input.value}`;
           drafts.set(selected, input.value); updateHint(); input.focus({ preventScroll: true });
@@ -742,7 +782,7 @@
         });
         if (entry.replyPending) toggle.setAttribute('aria-disabled', 'true');
         entry.replyToggle = toggle;
-        entry.replyWrite = M.blocked(thread) ? null : reply;
+        entry.replyWrite = M.blocked(thread) && !thread.stopped ? null : reply;
         if (entry.replyWrite) controls.append(reply);
         controls.append(toggle); return [status, controls];
       });
@@ -974,14 +1014,13 @@
       if (waitTimer !== null) { cancelLater(waitTimer); waitTimer = null; }
       const deadlines = thread.deliveries.filter(d => d.state === 'unread' && d.waitChecked).map(d => M.waitDeadline(d) - now()).filter(ms => ms > 0);
       if (deadlines.length) waitTimer = later(() => { waitTimer = null; if (visible) requestRefresh(); }, Math.min(...deadlines));
-      let record = false, limited = false, previousDay = '';
+      let limited = false, previousDay = '';
       for (const message of thread.messages) {
         const day = new Date(message.at).toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric' });
         let entry = messageNodes.get(message.seq);
         if (!entry) {
           if (day !== previousDay) messages.append(el('div', 'resident-room-divider is-day', day));
           if (!limited && (message.mentions || []).some(m => m.status === 'limit-reached')) messages.append(el('div', 'resident-room-divider', '常駐同士の会話は終了しました'));
-          if (M.recordOnly(message) && !record) messages.append(el('div', 'resident-room-divider', 'ここから先は記録だけで、誰にも届きません'));
           entry = createMessage(message); messages.append(entry.article); messageNodes.set(message.seq, entry);
         }
         if (message.seq === unreadBoundary && !unreadDivider) {
@@ -1001,7 +1040,7 @@
         const unrouted = message.author.kind === 'human' && !(message.mentions || []).length;
         const notes = unrouted ? ['宛先がないため、記録だけ残しました。'] : M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
         if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', unrouted ? 'resident-room-unrouted' : '', n))); entry.noteKey = key; }
-        record ||= M.recordOnly(message); limited ||= (message.mentions || []).some(m => m.status === 'limit-reached'); previousDay = day;
+        limited ||= (message.mentions || []).some(m => m.status === 'limit-reached'); previousDay = day;
       }
       current = thread;
       renderWorkPanes();
@@ -1027,7 +1066,7 @@
       setText(title, selectedThread?.title || NEW);
       messages.setAttribute('aria-label', selectedThread ? `スレッド「${selectedThread.title}」の発言` : '新しいスレッド');
       setText(label, '');
-      compose.hidden = true; stop.hidden = true; band.hidden = true; jump.hidden = true;
+      compose.hidden = true; pausedBar.hidden = true; actionsButton.hidden = true; actionsMenu.close(false); band.hidden = true; jump.hidden = true;
       band.replaceChildren(); contentKeys.delete(band); closeOptions();
     }
     // 選択・開閉の世代が変わった応答は画面に反映しない。
@@ -1062,6 +1101,8 @@
         if (focusPending) { focusPending = false; messages.querySelector('button')?.focus({ preventScroll: true }); }
         return;
       }
+      // 削除中のスレッドは、応答が来るまで表示を切り替えない。
+      if (selected && deleting.has(selected)) return;
       if (selected === undefined || (selected === null && !explicitNew && !hasDraft(null)) || (selected && !threads.some(t => t.id === selected))) {
         // 消えた通知先の発言番号を、切り替え先へ持ち越さない。
         const replaced = typeof selected === 'string';
@@ -1116,7 +1157,7 @@
     // 自動宛先の寿命は新規下書きに合わせ、カード情報の解除では消さない。
     function clearCard() { cardAgent = null; }
     // 入力欄を出せないときは題のボタン、それも出せないときは見出しへ移す。
-    function fallbackTarget() { return !compose.hidden ? input : titleBlock.hidden ? heading : titleButton; }
+    function fallbackTarget() { return !compose.hidden ? input : !pausedBar.hidden ? resumeButton : titleBlock.hidden ? heading : titleButton; }
     function focusVisible() { fallbackTarget().focus(); }
     // 改名は最新の定義に揃え、削除・読み取り失敗では押したカードを使う。
     function currentCardAgent() { return agents.find(a => a.id === cardAgent?.id) || cardAgent; }
@@ -1200,10 +1241,10 @@
       const previous = selected;
       generation++; hintRevision++; focusPending = true; explicitNew = id === null; selected = id; current = null; showFailure(''); closeOptions();
       // 一覧の中から選んだときは、消える項目の代わりに題のボタンへフォーカスを残す。
-      threadMenu.close(aside.contains(document.activeElement)); paneMenu.close(false); renderWorkPanes();
+      threadMenu.close(aside.contains(document.activeElement)); paneMenu.close(false); actionsMenu.close(false); renderWorkPanes();
       contentKeys.delete(messages);
       if (id === null) renderNew(); else messages.replaceChildren(el('p', '', '読み込んでいます…')); messageNodes.clear(); currentId = null;
-      compose.hidden = true; stop.hidden = true; band.hidden = true;
+      compose.hidden = true; pausedBar.hidden = true; actionsButton.hidden = true; band.hidden = true;
       requestRefresh();
       // 新規は読み取りを待つ必要がない。
       if (id === null && result?.ok) { renderComposer(); focusPending = false; input.focus({ preventScroll: true }); }
@@ -1238,18 +1279,53 @@
       if (visible && generation === token) renderComposer();
       requestRefresh();
     }
-    async function stopThread() {
+    async function changePause(pause) {
       const id = selected, token = generation;
-      if (!current || M.blocked(current)) return;
-      const answer = await confirmStop();
-      if (!visible || token !== generation || id !== selected) return;
-      if (!answer) { stop.focus(); return; }
-      stopFailures.delete(id); renderComposer(); stop.disabled = true;
-      const response = await invoke('resident-room:stop', id); stop.disabled = false;
-      if (response.ok) stopFailures.delete(id); else stopFailures.set(id, response.message);
+      if (!id || current?.id !== id || !!current.stopped === pause || operating.has(id)) return;
+      operating.add(id); actionFailures.delete(id); renderComposer();
+      const response = await invoke(pause ? 'resident-room:pause' : 'resident-room:resume', id);
+      operating.delete(id);
+      // 一時停止で断られた送信の失敗は、再開したら残さない。
+      if (!response.ok) actionFailures.set(id, response.message); else if (!pause) failures.delete(id);
       if (visible && token === generation) {
-        if (response.ok) { if (current) current.stopped = true; renderComposer(); startNewButton?.focus(); announce('スレッドを止めました'); }
-        else renderComposer();
+        if (response.ok && current) current.stopped = pause;
+        renderComposer();
+      }
+      if (response.ok) announce(pause ? 'スレッドを一時停止しました' : 'スレッドを再開しました');
+      requestRefresh();
+    }
+    // 削除したスレッドに属する、画面側の控えをすべて忘れる。
+    function forgetThread(id) {
+      threads = threads.filter(thread => thread.id !== id);
+      for (const state of [drafts, failures, actionFailures, replyFailures, responseFailures, imageDrafts, imageErrors, firstUnreadBeforePost]) state.delete(id);
+      if (read) { delete read[id]; persist(); }
+      syncSidebar();
+    }
+    async function deleteThread() {
+      // 確認中に表示が切り替わっても、確認を開いたときのスレッドだけを消す。
+      const id = selected, token = generation;
+      if (!id || current?.id !== id || operating.has(id)) return;
+      actionsMenu.close(true);
+      const answer = await confirmDelete();
+      if (!answer) { if (visible && token === generation) actionsButton.focus(); return; }
+      const order = threads.map(thread => thread.id);
+      operating.add(id); deleting.add(id); actionFailures.delete(id);
+      const response = await invoke('resident-room:delete', id);
+      operating.delete(id); deleting.delete(id);
+      if (response.ok) {
+        forgetThread(id);
+        if (selected === id) {
+          // 一覧の次のスレッド、無ければ前のスレッドへ移る。
+          const at = order.indexOf(id);
+          const next = [...order.slice(at + 1), ...order.slice(0, at).reverse()].find(other => threads.some(thread => thread.id === other)) ?? null;
+          if (visible) select(next);
+          else { selected = undefined; current = null; currentId = null; messageNodes.clear(); generation++; renderWorkPanes(); onThreadChange(); }
+        } else if (visible) renderList();
+        announce('スレッドを削除しました');
+      } else {
+        actionFailures.set(id, response.message || 'スレッドを削除できませんでした。');
+        if (visible && selected === id) { renderComposer(); actionsButton.focus(); }
+        else announce(actionFailures.get(id));
       }
       requestRefresh();
     }
@@ -1357,7 +1433,7 @@
       openMessage({ threadId, seq }) { select(threadId); targetSeq = seq; },
       setVisible(value) {
         if (visible === value) return;
-        if (!value) { threadMenu.close(false); paneMenu.close(false); notice.hidden = true; rememberPosition(); ipc.send?.('resident-room:visible', null); }
+        if (!value) { threadMenu.close(false); paneMenu.close(false); actionsMenu.close(false); notice.hidden = true; rememberPosition(); ipc.send?.('resident-room:visible', null); }
         hintRevision++; cancelHintAnnouncement();
         if (!value && waitTimer !== null) { cancelLater(waitTimer); waitTimer = null; }
         visible = value; focusPending = value; generation++; syncSidebar(); closeOptions();

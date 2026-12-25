@@ -80,7 +80,7 @@ test('容量: 上限の直前でも、人はスレッドを止められる。止
   const room = L.start();
   const first = await room.post({ author: human, text: '@和田 @Ueki @安藤 最初の発言' });
   await fillToLimit(room, first.thread, { author: resident('ueki', 'Ueki'), mention: '@和田 @安藤' });
-  const stopped = await room.stop(first.thread);
+  const stopped = await room.pause(first.thread);
   assert.deepEqual([stopped.ok, stopped.stopped], [true, true], '上限の直前でも停止を保存できる');
   assert.ok(countedBytes(L.folder, first.thread) <= MAX_WRITE_BYTES);
   const restarted = L.start();
@@ -251,7 +251,7 @@ test('所有権: 二つの起動が同じ保存先を使うとき、取れなか
   unavailable((await other.listForResident()), 'listForResident');
   unavailable((await other.readFull(posted.thread)), 'readFull');
   unavailable((await other.readForResident(posted.thread)), 'readForResident');
-  unavailable((await other.stop(posted.thread)), 'stop');
+  unavailable((await other.pause(posted.thread)), 'pause');
   await other.pump();
   assert.equal(secondLauncher.state.delivered.length, 0, '取れなかった起動は配達を始めない');
   assert.equal((await owner.readFull(posted.thread)).thread.messages.length, 1);
@@ -319,10 +319,10 @@ test('所有権: 二つの起動からの保存が競合しない。握れなか
   const b = second.start();
   // 取れなかった側の周期処理（pump）と、人向けの入口からの保存は、何も書かない。
   await b.pump();
-  await b.stop(posted.thread);
+  await b.pause(posted.thread);
   await b.post({ author: human, threadId: posted.thread, text: '取れなかった側からの投稿' });
   await a.post({ author: resident('wada', '和田'), threadId: posted.thread, text: '@Ueki 了解です' });
-  assert.equal((await a.stop(posted.thread)).ok, true);
+  assert.equal((await a.pause(posted.thread)).ok, true);
   await b.pump();
   const stored = JSON.parse(fs.readFileSync(path.join(first.folder, `room-${posted.thread}.json`), 'utf8'));
   assert.deepEqual(stored.messages.map(item => item.text), ['@和田 相談です', '@Ueki 了解です']);

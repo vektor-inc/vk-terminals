@@ -352,3 +352,42 @@ test('#813 根B: 別発言の対応表が同じ画像を参照していれば公
   assert.equal((await f.attachments.list(thread, next))[0].id, image.id);
   assert.equal(JSON.parse(await fs.readFile(path.join(f.folder, image.id + '.json'))).state, 'published');
 });
+
+test('#817 スレッドの削除で、送信済みと下書きの画像・対応表を消し、ほかのスレッドの画像は残す', async t => {
+  const f = await fixture(t);
+  const other = '00000000-0000-4000-8000-000000000002';
+  const sent = await f.add('sent.png'); (await f.attachments.bind(thread, message, [sent.id], null)).commit();
+  const draft = await f.add('draft.png', thread);
+  const kept = await f.add('kept.png'); await (await f.attachments.bind(other, message, [kept.id], null)).commit();
+  await f.attachments.removeThread(thread);
+  const names = await fs.readdir(f.folder);
+  for (const id of [sent.id, draft.id, thread]) assert.equal(names.some(name => name.includes(id)), false, id);
+  assert.equal((await f.attachments.image(other, message, kept.id, false)).ok, true);
+  assert.deepEqual((await f.attachments.draftList()).map(item => item.id), []);
+  await assert.rejects(f.attachments.removeThread('../x'), /invalid/);
+});
+
+test('#817 削除したスレッドは、画像を含めて再起動後も戻らない。画像を消せないときは削除に失敗する', async t => {
+  const f = await fixture(t);
+  const build = () => {
+    const files = createRoomFiles(f.directory, { worker: false });
+    const attachments = createRoomAttachments(f.directory, { decode: async bytes => ({ ...inspectImage(bytes), thumbnail: PNG.toString('base64') }) });
+    const room = createResidentRoom({ files, attachments, listDefinitions: () => ({ agents: [{ id: 'a', name: '担当' }] }), isStopped: () => false, canDeliver: async () => ({ ok: false }), deliver: async () => ({ status: 'not-sent' }), maxRounds: () => 10, autoPump: false, warn: () => {} });
+    return { files, attachments, room };
+  };
+  let app = build();
+  t.after(async () => { app.files.releaseOwnership(); });
+  await app.room.list();
+  const uploaded = await app.room.importAttachment({ thread: null, name: 'a.png', bytes: PNG });
+  const posted = await app.room.post({ author: { kind: 'human' }, text: '@担当 画像', attachmentIds: [uploaded.attachment.id] });
+  const binding = path.join(f.folder, `${posted.thread}-1.binding.json`);
+  const original = await fs.readFile(binding);
+  await fs.writeFile(binding, '{broken');
+  assert.equal((await app.room.remove(posted.thread)).reason, 'delete-failed');
+  assert.equal((await app.room.list()).threads.length, 1);
+  await fs.writeFile(binding, original);
+  assert.equal((await app.room.remove(posted.thread)).ok, true);
+  assert.equal((await fs.readdir(f.folder)).some(name => name.includes(posted.thread) || name.includes(uploaded.attachment.id)), false);
+  app.files.releaseOwnership(); app = build();
+  assert.deepEqual((await app.room.list()).threads, []);
+});

@@ -115,7 +115,7 @@ test('保存の再試行: 順番が来た時点の最新の本文を保存する
   f.control.saves[1].fail(new Error('disk full'));
   await pumping;
   // 保存できずにメモリだけに残る状態へ、停止が加わる（失敗した保存は、メモリの状態を進める）。続けて、再試行が最新を保存する。
-  const stopping = f.room.stop(first.thread);
+  const stopping = f.room.pause(first.thread);
   await until(() => f.control.saves.length === 3);
   f.control.saves[2].fail(new Error('disk full')); // 停止の保存も失敗する（厳密な保存のため、拒否される）
   assert.equal((await stopping).reason, 'save-failed');
@@ -341,7 +341,7 @@ test('停止: スレッドの停止の保存を待っている間に配達の周
   const f = build(t);
   const first = await f.room.post({ author: f.resident('ueki', 'Ueki'), text: '@和田 お願い' });
   f.control.manual = true;
-  const stopping = f.room.stop(first.thread);
+  const stopping = f.room.pause(first.thread);
   await until(() => f.control.saves.length === 1);
   const pumping = f.room.pump();
   await flushTurns();
@@ -462,7 +462,7 @@ test('終了: スレッドの停止の保存を待っている間に終了の手
   const f = build(t);
   const first = await f.room.post({ author: f.human, text: '最初' });
   f.control.manual = true;
-  const stopping = f.room.stop(first.thread);
+  const stopping = f.room.pause(first.thread);
   await until(() => f.control.saves.length === 1);
   const closing = f.room.close();
   let closed = false;
@@ -646,7 +646,7 @@ for (const mode of ['要約の名前の付け替えが失敗する', '要約の�
     f.state.stops.ando = 1;
     await f.room.pump(); // 取り下げ
     assert.equal(f.stored(other.thread).deliveries[0].state, 'dropped');
-    const stopped = await f.room.stop(other.thread);
+    const stopped = await f.room.pause(other.thread);
     assert.equal(stopped.ok, true, '停止の応答も、ディスクと一致する');
     assert.equal(f.stored(other.thread).stopped, true);
   });

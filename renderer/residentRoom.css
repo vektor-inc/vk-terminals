@@ -372,3 +372,19 @@
 .resident-room-pane-item[data-state="busy"] .resident-room-pane-state { color: #7ee787; }
 .resident-room-pane-item[data-state="waiting"] .resident-room-pane-state { color: #d29922; }
 .resident-room-pane-item[data-state="failed"] .resident-room-pane-state { color: #f85149; }
+
+/* スレッドの操作の一覧
+   ========================================================================== */
+.resident-room-tools { position: relative; }
+.resident-room-icon-button[aria-expanded="true"] { background: #21262d; color: #e6edf3; }
+.resident-room-menu.resident-room-thread-actions { top: calc(100% + 4px); right: 0; left: auto; width: 260px; padding: 12px; }
+.resident-room-action-item { display: flex; flex-direction: column; gap: 4px; width: 100%; padding: 8px; border: 0; border-radius: 4px; background: transparent; color: inherit; font: inherit; line-height: 1.4; text-align: left; cursor: pointer; }
+.resident-room-action-item:hover { background: #21262d; }
+.resident-room-action-item > span { font-size: 12px; color: #8b949e; }
+.resident-room-action-item.is-danger > strong { color: #f85149; }
+.resident-room-thread-actions > hr { margin: 4px 8px; border: 0; border-top: 1px solid #30363d; }
+
+/* 一時停止中（入力欄の代わり）
+   ========================================================================== */
+.resident-room-paused { display: flex; flex-shrink: 0; flex-direction: column; align-items: center; gap: 12px; padding: 16px 24px; border-top: 1px solid #21262d; text-align: center; }
+.resident-room-paused > p { color: #d29922; line-height: 1.4; word-break: auto-phrase; }

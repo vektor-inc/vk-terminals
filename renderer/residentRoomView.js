@@ -106,7 +106,11 @@
     notice.append(el('p', '', 'カードから相談ルームで話しかけられます。常駐ペインはカードの「ペインを表示」から開けます。'), button('閉じる', () => { notice.hidden = true; focusVisible(); }));
     const recipientGroup = el('div', 'resident-room-recipient');
     const recipientNote = el('p'); recipientNote.id = 'resident-room-recipient-note'; recipientNote.setAttribute('role', 'status'); input.setAttribute('aria-describedby', `${hint.id} ${recipientNote.id}`); recipientGroup.append(recipientNote, addRecipient);
-    compose.replaceChildren(cardStatus, recipientGroup, label, suggestionList, input, hint, actions);
+    const context = el('div', 'resident-room-compose-context');
+    context.append(cardStatus, recipientGroup);
+    const field = el('div', 'resident-room-compose-field');
+    field.append(label, suggestionList, input);
+    compose.replaceChildren(context, field, hint, actions);
     detail.append(detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, notice, layout);
     const row = el('div', 'resident-room-row'); row.hidden = true;
     const rowButton = button('相談ルーム', onOpen, 'resident-room-open'); rowButton.id = 'resident-room-open';
@@ -779,7 +783,9 @@
         const nodes = [el('p', '', '新しいスレッドを始めます。相談してほしい相手を @名前 で指定して書き込んでください')];
         if (recent.length) {
           const group = el('section', 'resident-room-recent');
-          group.append(el('h4', '', `${agent.name}との続きを開く`));
+          const recentHeading = el('h4', '', agent.name);
+          recentHeading.append(el('span', 'resident-room-nowrap', 'との続きを開く'));
+          group.append(recentHeading);
           for (const thread of recent) {
             const node = button('', () => select(thread.id), 'resident-room-thread'); node.dataset.threadId = thread.id;
             node.append(el('strong', '', thread.title), el('span', 'resident-room-hint', `最終 ${time(thread.updatedAt)}・${thread.messageCount} 件`));

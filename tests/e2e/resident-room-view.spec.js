@@ -928,3 +928,87 @@ test('#796 配達待ちの件数と宛先のまとまりを実寸で確認する
   await expect(page.locator('.resident-room-delivery-count')).toHaveCount(3);
   for (const count of await page.locator('.resident-room-delivery-count').all()) await expect(count).toBeHidden();
 });
+
+// @title #787 狭い窓でも常駐見出しと相談の操作が枠内に収まる
+// @step 名前と待機状態を変えて見出しを測り、長い名前の停止・異常と宛先追加を表示して候補を開く。
+// @check ボタンが枠内にあり、続きの語句が一行になり、送信と候補に届く。描画位置は実アプリで検証する。
+test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async ({}, testInfo) => {
+  const name = '長い名前のレビュー担当エージェント確認係です';
+  const agent = { id: 'layout-a', name, role: '確認', persona: '丁寧', engine: 'claude', model: 'sonnet', knowledge: [] };
+  let running;
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-room-layout-', isolatedProfile: true, launchAi: true, env: { SHELL: '/bin/zsh' },
+      config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }), seedHome: home => seedRoom(home, [agent]),
+    });
+    const { win, app } = running;
+    await expect.poll(() => readJsonLines(path.join(running.tmpHome, 'launches.jsonl')).length).toBeGreaterThanOrEqual(1);
+    await win.evaluate(() => setSidebarOpen(true));
+    await win.locator('.resident-card-pane').click({ timeout: 15000 });
+    const header = win.locator('.pane-header').filter({ has: win.locator('.resident-pane-name') });
+    await expect(header).toBeVisible();
+    // 実際のヘッダー要素で名前と状態の表示幅を測る。状態遷移の組み合わせは既存の単体テストが担当する。
+    for (const width of [600, 850]) {
+      await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setContentSize(width, 800), width);
+      for (const label of ['レビュー', name]) for (const status of ['待機中', '入力待ち']) {
+        await header.locator('.resident-pane-name').evaluate((node, label) => { node.textContent = label; node.title = label; }, label);
+        await header.locator('.pane-status').evaluate((node, status) => { node.textContent = status; }, status);
+        for (const auto of [false, true]) {
+          await header.locator('.auto-input-badge').evaluate((node, auto) => { node.hidden = !auto; node.textContent = auto ? '自動入力' : ''; }, auto);
+          const geometry = await header.evaluate(node => ({ right: node.getBoundingClientRect().right, buttons: [...node.querySelectorAll('.btn-resident-room, .btn-resident-hide')].map(b => b.getBoundingClientRect().right) }));
+          console.log('R1', JSON.stringify({ width, label, status, auto, ...geometry }));
+          expect(geometry.buttons).toHaveLength(2);
+          for (const right of geometry.buttons) expect.soft(right).toBeLessThanOrEqual(geometry.right);
+          await expect(header.locator('.btn-resident-hide')).toHaveAttribute('aria-label', /をしまう$/);
+        }
+      }
+    }
+    await win.evaluate(agent => {
+      showResidentRoom(); residentRoomView.setVisible(false);
+      const thread = { id: 'layout-thread', title: '続きの相談', participants: [{ id: agent.id }], messageCount: 1, updatedAt: 1 };
+      const ipc = { on() {}, send() {}, async invoke(channel) {
+        return channel === 'resident-room:list' ? { ok: true, threads: [thread] } : { ok: true, recipients: [] };
+      } };
+      // 実アプリの枠とCSSを使い、状態通知はテストから一定に保つ。
+      window.layoutRoomView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => 'seen', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+      residentRoomView.element.replaceWith(layoutRoomView.element);
+      layoutRoomView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [agent], availability: { supported: true }, states: new Map() });
+      layoutRoomView.setVisible(true); layoutRoomView.openAgent(agent);
+    }, agent);
+    await expect(win.locator('.resident-room-recent h4')).toHaveText(`${name}との続きを開く`);
+    await win.locator('#resident-room-input').fill('書きかけ @');
+    // ランタイム起動は共有し、表示モジュールへ渡す停止・異常の通知だけを切り替える。
+    for (const height of [800, 700, 600]) for (const status of ['stopped', 'error']) {
+      await app.evaluate(({ BrowserWindow }, height) => BrowserWindow.getAllWindows()[0].setContentSize(600, height), height);
+      await win.evaluate(({ agent, status }) => {
+        layoutRoomView.openAgent(agent);
+        layoutRoomView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [agent], availability: { supported: true }, states: new Map([[agent.id, { status, error: '原因を確かめてください。', roomPane: true }]]) });
+      }, { agent, status });
+      const input = win.locator('#resident-room-input'); await input.fill('書きかけ @');
+      await expect(win.locator('.resident-room-options [role=option]').first()).toContainText(name);
+      await expect(win.locator('.resident-room-options')).toBeVisible();
+      const geometry = await win.evaluate(() => {
+        const rect = s => document.querySelector(s).getBoundingClientRect().toJSON();
+        const heading = document.querySelector('.resident-room-recent h4');
+        const suffix = heading.lastChild; const range = document.createRange(); range.selectNodeContents(suffix);
+        return { room: rect('.resident-room'), recipient: rect('.resident-room-recipient button'), send: rect('.resident-room-compose > .resident-room-actions button'), label: rect('.resident-room-compose label'), options: rect('.resident-room-options'), suffixLines: new Set([...range.getClientRects()].map(r => r.top)).size };
+      });
+      console.log('R2/R3/U33/U34', JSON.stringify({ height, status, ...geometry }));
+      expect.soft(geometry.suffixLines).toBe(1);
+      expect.soft(geometry.recipient.right).toBeLessThanOrEqual(geometry.room.right);
+      if (height >= 700) expect.soft(geometry.send.bottom).toBeLessThanOrEqual(geometry.room.bottom);
+      expect.soft(geometry.options.bottom).toBeCloseTo(geometry.label.top, 1);
+      expect(geometry.options.top).toBeGreaterThanOrEqual(geometry.room.top);
+      await input.press('Escape');
+      const resume = win.locator('[data-room-action="resume"]');
+      await resume.focus(); await expect(resume).toBeFocused();
+      // スクロールする案内内の次の操作へ Tab でも進める。
+      await win.keyboard.press('Tab');
+      await expect(win.locator('.resident-room-recipient button')).toBeFocused();
+      await expect(win.locator('.resident-room-card-status')).toHaveAttribute('role', 'status');
+      await win.screenshot({ path: testInfo.outputPath(`room-${height}-${status}.png`) });
+    }
+    // 案内を持たない通常状態では、空の入れ物による高さや間隔を足さない。
+    await win.locator('.resident-room-threads > button').evaluate(node => node.click());
+    await expect(win.locator('.resident-room-compose-context')).toBeHidden();
+  } finally { if (running) await closeApp(running); }
+});

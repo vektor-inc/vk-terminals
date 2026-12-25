@@ -2291,8 +2291,10 @@ button.sidebar-section-header:hover {
   clip-path: inset(50%);
   white-space: nowrap;
 }
-/* 常駐ペインのヘッダー（表示中）。名前は縮め、「しまう」は文字と一緒に残す。 */
-.resident-pane-name {
+/* 常駐ペインのヘッダー（表示中）。名前を縮め、状態と操作を優先する。 */
+.pane-badge.resident-pane-name {
+  display: block;
+  line-height: 18px;
   flex: 0 1 auto;
   min-width: 0;
   max-width: 40%;
@@ -2309,6 +2311,18 @@ button.sidebar-section-header:hover {
   padding: 0 8px;
   font-size: 11px;
   white-space: nowrap;
+}
+/* 狭い常駐見出しでは状態と操作を優先し、名前を省略する。 */
+@container pane-header (max-width: 420px) {
+  .resident-pane-name ~ .pane-cwd { display: none; }
+  .resident-pane-name ~ .pane-actions { margin-left: auto; }
+  .pane-badge.resident-pane-name { max-width: none; padding: 0; margin-right: 0; }
+  .btn.btn-resident-room, .btn.btn-resident-hide { padding: 0 4px; }
+  .pane-header:has(> .resident-pane-name) > .pane-status { margin-right: 0; }
+  .resident-pane-name ~ .pane-actions .auto-input-badge:where(:not([hidden])) ~ .btn-resident-hide .btn-resident-hide-label { display: none; }
+}
+@container pane-header (max-width: 290px) {
+  .resident-pane-name ~ .pane-actions .btn-resident-hide-label { display: none; }
 }
 /* 常駐ペインの引き継ぎの案内の帯と、下部の欄（#731）
    ========================================================================== */

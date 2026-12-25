@@ -332,7 +332,9 @@ for (const change of ['rename', 'delete', 'empty']) {
     assert.equal(group.querySelector('button').textContent, `@${name} を宛先に加える`);
     assert.match(group.textContent, new RegExp(`宛先に ${name} は入っていません`));
     assert.match(view.element.querySelector('.resident-room-card-status').textContent, new RegExp(`${name}は停止中`));
-    assert.equal(view.element.querySelector('.resident-room-recent h4').textContent, `${name}との続きを開く`);
+    const heading = view.element.querySelector('.resident-room-recent h4');
+    assert.equal(heading.textContent, `${name}との続きを開く`);
+    assert.equal(heading.querySelector('.resident-room-nowrap').textContent, 'との続きを開く');
     const add = group.querySelector('button'); add.click();
     assert.equal(group.hidden, true); assert.equal(input.value, `@${name} 相談`);
     // 操作が隠れるため二度押しできず、宛先も一つだけになる。

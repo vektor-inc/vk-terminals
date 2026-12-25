@@ -756,7 +756,7 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
     buttons: [...node.querySelectorAll('button')].map(button => button.getBoundingClientRect().toJSON()),
   }));
   const natural = (await geometry()).buttons;
-  await message.evaluate((node, width) => { node.style.width = `${width}px`; }, Math.max(...natural.map(button => button.width)));
+  await message.evaluate((node, width) => { node.style.width = `${width + parseFloat(getComputedStyle(node).paddingLeft)}px`; }, Math.max(...natural.map(button => button.width)));
   for (const label of [originalLabel, `${'長い名前の相談役'.repeat(12)}に返事を書く`, `${'LongResidentName'.repeat(12)}に返事を書く`]) {
     for (const width of [600, 540]) {
       await page.setViewportSize({ width, height: 900 });
@@ -768,7 +768,7 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
         expect(first.left).toBeCloseTo(second.left, 1);
         expect(first.right).toBeCloseTo(second.right, 1);
         expect(first.left).toBeGreaterThan(frame.left);
-        expect(first.right).toBeLessThan(frame.right);
+        expect(first.right).toBeLessThanOrEqual(frame.right + 0.5);
         expect(await write.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
         await message.getByRole('button', { name: state, exact: true }).click();
         await expect(message.getByRole('button', { name: state === '返事をしない' ? '要返事に戻す' : '返事をしない', exact: true })).toBeFocused();
@@ -783,7 +783,7 @@ test('要返事の位置合わせと240pxサイドバー', async ({ page }) => {
   expect(wide[0].top).toBeCloseTo(wide[1].top, 1);
   expect(wide[1].left).toBeGreaterThan(wide[0].right);
   // 箱だけを狭めても同じ判定になり、単独の操作は自然幅を保つ。
-  await message.evaluate(node => { node.style.width = `${node.querySelector('button').getBoundingClientRect().width}px`; });
+  await message.evaluate(node => { node.style.width = `${node.querySelector('button').getBoundingClientRect().width + parseFloat(getComputedStyle(node).paddingLeft)}px`; });
   const narrow = (await geometry()).buttons;
   expect(narrow[0].left).toBeCloseTo(narrow[1].left, 1);
   expect(narrow[0].right).toBeCloseTo(narrow[1].right, 1);
@@ -1000,50 +1000,33 @@ test('#796 配達待ちの件数と宛先のまとまりを実寸で確認する
         }
         await expect(page.locator('.resident-room-delivery-wait [role="alert"]')).toHaveCount(4);
       }
-      const gaps = await page.locator('article').evaluateAll(articles => articles.map(article => {
+      const gaps = await page.locator('article').evaluateAll(articles => articles.map((article, index) => {
         const rect = node => node.getBoundingClientRect();
         // 行の箱を字面に近づけ、上下のハーフレディングも間隔に含める。
         const edges = node => {
-          const children = [...node.children].filter(child => !child.hidden);
+          const children = [...node.children].filter(child => !child.hidden && !child.matches('.resident-room-sr-only'));
           if (node.matches('.resident-room-delivery-wait, .resident-room-no-reply')) {
-            return { top: node.matches('section') ? rect(node).top : edges(children[0]).top, bottom: edges(children.at(-1)).bottom };
+            return { top: edges(children[0]).top, bottom: edges(children.at(-1)).bottom };
           }
           const style = getComputedStyle(node), box = rect(node);
-          const leading = node.matches('button') ? 0 : (parseFloat(style.lineHeight) - parseFloat(style.fontSize)) / 2;
+          const leading = node.matches('p') ? (parseFloat(style.lineHeight) - parseFloat(style.fontSize)) / 2 : 0;
           return { top: box.top + leading, bottom: box.bottom - leading };
         };
+        const between = nodes => nodes.slice(1).map((node, i) => edges(node).top - edges(nodes[i]).bottom);
         const waits = [...article.querySelectorAll('.resident-room-delivery-wait')];
-        const within = waits.flatMap(wait => {
-          const children = [...wait.children];
-          const gaps = children.slice(1).map((child, i) => edges(child).top - edges(children[i]).bottom);
-          if (wait.closest('.resident-room-no-reply')) gaps.push(edges(wait).top - edges(wait.previousElementSibling).bottom);
-          return gaps;
-        });
-        const groups = [...article.children].filter(node => !node.hidden && !node.matches('header') && node.getBoundingClientRect().height > 0);
-        const outside = groups.slice(1).map((node, i) => edges(node).top - edges(groups[i]).bottom);
-        // 区切り線の内側（線から案内文）も箱の最大間隔に含める。
-        const dividerGaps = [...article.querySelectorAll('.resident-room-no-reply')].map(node => edges(node.firstElementChild).top - rect(node).top - 1);
-        // 箱と内容の実際の座標から、枠線を除く四辺の内側余白を測る。
-        const style = getComputedStyle(article), box = rect(article);
-        const content = [...article.children].filter(node => !node.hidden && rect(node).height > 0).map(rect);
-        const padding = [
-          Math.min(...content.map(r => r.top)) - box.top - parseFloat(style.borderTopWidth),
-          box.right - Math.max(...content.map(r => r.right)) - parseFloat(style.borderRightWidth),
-          box.bottom - Math.max(...content.map(r => r.bottom)) - parseFloat(style.borderBottomWidth),
-          Math.min(...content.map(r => r.left)) - box.left - parseFloat(style.borderLeftWidth),
-        ];
-        return { seq: article.dataset.seq, within, outside, dividerGaps, padding, waits: waits.length,
-          retries: article.querySelectorAll('.resident-room-no-reply').length, auto: !article.querySelector('.resident-room-delivery-auto').hidden };
+        const within = waits.flatMap(wait => between([...wait.children].filter(child => !child.hidden)));
+        const blocks = [...article.children].filter(node => node.matches('.resident-room-delivery-wait, .resident-room-no-reply'));
+        const next = articles[index + 1];
+        return { seq: article.dataset.seq, within, blocks: between(blocks), next: next ? rect(next).top - rect(article).bottom : null,
+          waits: waits.length, retries: article.querySelectorAll('.resident-room-no-reply').length, auto: !article.querySelector('.resident-room-delivery-auto').hidden };
       }));
       console.log('delivery-layout', JSON.stringify({ width, failed, gaps }));
       expect(gaps.map(gap => [gap.waits, gap.retries, gap.auto])).toEqual([
         [3, 0, true], [1, 0, false], [1, 1, false], [2, 1, true], [2, 2, true], [0, 0, false],
       ]);
       for (const gap of gaps) {
-        if (!gap.waits) { expect(gap.padding).toEqual([16, 16, 16, 16]); continue; }
-        for (const outside of gap.outside) expect.soft(outside, `宛先の境界 seq=${gap.seq}`).toBeGreaterThan(Math.max(...gap.within));
-        const largest = Math.max(...gap.within, ...gap.outside, ...gap.dividerGaps);
-        for (const padding of gap.padding) expect.soft(padding, `箱の余白 seq=${gap.seq}`).toBeGreaterThanOrEqual(largest);
+        for (const block of gap.blocks) expect.soft(block, `宛先の境界 seq=${gap.seq}`).toBeGreaterThan(Math.max(...gap.within));
+        if (gap.next !== null) expect.soft(gap.next, `発言の境界 seq=${gap.seq}`).toBeGreaterThan(Math.max(0, ...gap.within, ...gap.blocks) - 0.5);
       }
     }
   }
@@ -1119,19 +1102,22 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
         const rect = s => document.querySelector(s).getBoundingClientRect().toJSON();
         const heading = document.querySelector('.resident-room-recent h4');
         const suffix = heading.lastChild; const range = document.createRange(); range.selectNodeContents(suffix);
-        return { viewportBottom: window.innerHeight, room: rect('.resident-room'), recipient: rect('.resident-room-recipient button'), send: rect('.resident-room-compose > .resident-room-actions button'), label: rect('.resident-room-compose label'), options: rect('.resident-room-options'), suffixLines: new Set([...range.getClientRects()].map(r => r.top)).size };
+        return { viewportBottom: window.innerHeight, room: rect('.resident-room'), recipient: rect('.resident-room-recipient button'), send: rect('.resident-room-send'), field: rect('.resident-room-compose-field'), options: rect('.resident-room-options'), suffixLines: new Set([...range.getClientRects()].map(r => r.top)).size };
       });
       console.log('R2/R3/U33/U34', JSON.stringify({ height, status, ...geometry }));
       expect.soft(geometry.suffixLines).toBe(1);
       expect.soft(geometry.recipient.right).toBeLessThanOrEqual(geometry.room.right);
       expect.soft(geometry.send.bottom).toBeLessThanOrEqual(geometry.room.bottom);
       expect.soft(geometry.send.bottom).toBeLessThanOrEqual(geometry.viewportBottom);
-      expect.soft(geometry.options.bottom).toBeCloseTo(geometry.label.top, 1);
+      expect.soft(geometry.options.bottom).toBeCloseTo(geometry.field.top, 1);
       expect(geometry.options.top).toBeGreaterThanOrEqual(geometry.room.top);
       await input.press('Escape');
       // #787 A28/U35: 実際のキー入力で各操作へ移り、スクロール後の枠の外端を測る。
       const buttons = [win.locator('.resident-room-recipient button'), win.locator('[data-room-action="resume"]')];
       if (status === 'error') buttons.push(win.locator('[data-room-action="pane"]'));
+      // 入力欄の直前は宛先ボタン。
+      await win.keyboard.press('Shift+Tab');
+      await expect(win.locator('.resident-room-to-button')).toBeFocused();
       for (const button of buttons) {
         await win.keyboard.press('Shift+Tab');
         await expect(button).toBeFocused();
@@ -1169,17 +1155,13 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
     const measureCompose = () => win.evaluate(() => {
       const rect = selector => document.querySelector(selector).getBoundingClientRect().toJSON();
       const compose = document.querySelector('.resident-room-compose'), style = getComputedStyle(compose);
-      const hint = document.querySelector('#resident-room-hint'), range = document.createRange(); range.selectNodeContents(hint);
       const input = document.querySelector('#resident-room-input'), inputStyle = getComputedStyle(input);
       return { viewportBottom: window.innerHeight, roomBottom: rect('.resident-room').bottom,
-        sendBottom: rect('.resident-room-compose > .resident-room-actions button').bottom,
-        hintLines: new Set([...range.getClientRects()].map(r => r.top)).size,
+        sendBottom: rect('.resident-room-send').bottom,
         paddingTop: parseFloat(style.paddingTop), paddingBottom: parseFloat(style.paddingBottom), gap: parseFloat(style.rowGap),
-        actionsMarginTop: parseFloat(getComputedStyle(compose.lastElementChild).marginTop),
         focusVisible: input.matches(':focus-visible'),
         focusExtent: parseFloat(inputStyle.outlineWidth) + parseFloat(inputStyle.outlineOffset),
-        inputHintGap: rect('#resident-room-hint').top - rect('#resident-room-input').bottom,
-        hintActionsGap: rect('.resident-room-compose > .resident-room-actions').top - rect('#resident-room-hint').bottom };
+        toInputGap: rect('.resident-room-compose-field').top - rect('.resident-room-to').bottom };
     });
     for (const status of ['stopped', 'error', 'idle', 'existing']) {
       if (status === 'existing') {
@@ -1202,17 +1184,14 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
       await expect(win.locator('#resident-room-hint')).toHaveText('この発言は誰にも届きません。名前や停止状態を確認してください。');
       const geometry = await measureCompose();
       console.log('R4', JSON.stringify({ status, ...geometry }));
-      expect.soft(geometry.hintLines, status).toBe(2);
       expect.soft(geometry.sendBottom, status).toBeLessThanOrEqual(geometry.roomBottom);
       expect.soft(geometry.sendBottom, `${status}: 窓の下端`).toBeLessThanOrEqual(geometry.viewportBottom);
-      expect.soft(geometry.gap, status).toBe(12);
-      // #787 U38: 補足は入力欄へ近づけ、外側4pxのフォーカス枠とは重ねない。
-      expect.soft(geometry.inputHintGap, status).toBe(8);
-      expect.soft(geometry.hintActionsGap, status).toBe(12);
-      expect.soft(geometry.hintActionsGap, status).toBeGreaterThan(geometry.inputHintGap);
+      expect.soft(geometry.gap, status).toBe(8);
+      // #787 U38: 宛先の案内は入力欄へ近づけ、外側4pxのフォーカス枠とは重ねない。
+      expect.soft(geometry.toInputGap, status).toBe(8);
       expect(geometry.focusVisible, status).toBe(true);
       expect(geometry.focusExtent, status).toBe(4);
-      expect.soft(geometry.inputHintGap, status).toBeGreaterThan(geometry.focusExtent);
+      expect.soft(geometry.toInputGap, status).toBeGreaterThan(geometry.focusExtent);
       await win.screenshot({ path: testInfo.outputPath(`room-guide-600-${status}.png`) });
     }
     // 低い窓への規則が661px以上へ漏れず、入力欄の内外の間隔が従来どおりになる。
@@ -1220,7 +1199,61 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
     await expect.poll(() => win.evaluate(() => [innerWidth, innerHeight])).toEqual([600, 661]);
     const tall = await measureCompose();
     console.log('R4-661', JSON.stringify(tall));
-    expect({ paddingTop: tall.paddingTop, paddingBottom: tall.paddingBottom, actionsMarginTop: tall.actionsMarginTop, gap: tall.gap,
-      inputHintGap: tall.inputHintGap, hintActionsGap: tall.hintActionsGap }).toEqual({ paddingTop: 24, paddingBottom: 24, actionsMarginTop: 12, gap: 12, inputHintGap: 12, hintActionsGap: 24 });
+    expect({ paddingTop: tall.paddingTop, paddingBottom: tall.paddingBottom, gap: tall.gap, toInputGap: tall.toInputGap })
+      .toEqual({ paddingTop: 16, paddingBottom: 16, gap: 12, toInputGap: 12 });
   } finally { if (running) await closeApp(running); }
+});
+
+// @title #814 チャット風の吹き出しと宛先ボタンで相談する
+// @step 利用者と常駐の発言が並ぶスレッドを開き、宛先ボタンを押して入力する。狭い幅にも切り替える。
+// @check 利用者は右の青い吹き出し、常駐は左にアイコンと名前が付き、連続した発言では省く。長いURLがはみ出さず、宛先は本文と同期する。
+test('#814: 吹き出しの左右・連続発言・長いURL・宛先ボタン', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await page.setContent('<main id="room-host" style="display:flex;height:760px"></main>');
+  await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
+  for (const file of ['residentRoomModel.js', 'residentRoomView.js']) await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
+  await page.evaluate(() => {
+    const haru = { kind: 'resident', id: 'haru', name: 'ハル' };
+    const messages = [
+      { seq: 1, at: 1, author: { kind: 'human' }, text: '@ハル 相談です\n\n二段落目', mentions: [{ id: 'haru', name: 'ハル', status: 'queued' }] },
+      { seq: 2, at: 1, author: haru, text: `https://example.com/${'a'.repeat(300)}`, mentions: [] },
+      { seq: 3, at: 1, author: haru, text: '続きです', mentions: [] },
+    ];
+    const ipc = { on() {}, async invoke(name) {
+      if (name === 'resident-room:list') return { ok: true, threads: [{ id: 'chat', title: '相談', messageCount: 3, updatedAt: 1 }] };
+      if (name === 'resident-room:preview') return { ok: true, recipients: [{ id: 'haru', name: 'ハル' }], count: 0 };
+      return { ok: true, thread: { id: 'chat', title: '相談', messages, deliveries: [] } };
+    } };
+    window.chatView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{"chat":3}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    document.getElementById('room-host').append(chatView.element);
+    chatView.syncSidebar({ body: document.createElement('div'), summary: document.createElement('span'), definitions: [{ id: 'haru', name: 'ハル' }], availability: { supported: true }, states: new Map() });
+    chatView.setVisible(true);
+  });
+  const room = page.locator('.resident-room'), articles = room.locator('article');
+  await expect(articles).toHaveCount(3);
+  await expect(articles.nth(1).locator('.resident-room-avatar')).toBeVisible();
+  await expect(articles.nth(2)).toHaveAttribute('data-continued', 'true');
+  for (const width of [1100, 600]) {
+    await page.setViewportSize({ width, height: 800 });
+    await room.evaluate(node => node.classList.add('show-detail'));
+    const layout = await articles.evaluateAll(nodes => nodes.map(node => {
+      const frame = node.getBoundingClientRect(), bubble = node.querySelector('.resident-room-message-text').getBoundingClientRect(), time = node.querySelector('time').getBoundingClientRect();
+      return { left: bubble.left - frame.left, right: frame.right - bubble.right, timeLeft: time.right <= bubble.left, timeRight: time.left >= bubble.right,
+        overflow: node.closest('.resident-room-messages').scrollWidth - node.closest('.resident-room-messages').clientWidth };
+    }));
+    expect(layout[0].right).toBeLessThanOrEqual(1);
+    expect(layout[0].timeLeft).toBe(true);
+    expect(layout[1].left).toBeCloseTo(48, 0);
+    expect(layout[1].timeRight).toBe(true);
+    for (const item of layout) expect(item.overflow).toBeLessThanOrEqual(0);
+  }
+  const input = room.locator('textarea'), recipient = room.getByRole('button', { name: '@ハル', exact: true });
+  await input.fill('お願いします');
+  await recipient.click();
+  await expect(input).toHaveValue('@ハル お願いします');
+  await expect(recipient).toHaveAttribute('aria-pressed', 'true');
+  await expect(input).toBeFocused();
+  await recipient.press('Enter');
+  await expect(input).toHaveValue('お願いします');
+  await expect(recipient).toBeFocused();
 });

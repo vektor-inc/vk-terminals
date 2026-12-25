@@ -949,7 +949,7 @@ test('アプリの作業記録は発言者と区別し、実体キーで表示�
   const msg = { seq: 1, at: Date.now(), author: { kind: 'system', name: 'アプリ' }, text: '<img src=x onerror=alert(1)>', mentions: [], counted: false, workPane: { key: 'unique-key', pane: '7', purpose: '確認', state: 'busy' } };
   await answer(f, 'resident-room:read', { ok: true, thread: { id: 'a', title: '作業', messages: [msg], deliveries: [], participants: [], stopped: false } });
   const show = f.nodes.find(n => n.tag === 'button' && n.textContent === 'ペイン 7 を表示');
-  assert.ok(show); assert.ok(!f.nodes.some(n => n.textContent === 'アプリの記録'));
+  assert.ok(show); assert.ok(f.nodes.some(n => n.textContent === 'アプリの記録'));
   const click = show.fire('click');
   const call = f.pending.shift();
   assert.equal(call.name, 'resident-room:show-work-pane'); assert.equal(call.value, 'unique-key');
@@ -1518,7 +1518,8 @@ test('#813 U1/U2/U3/U4/U9/U10: 案内・送信操作・番号・配達注意の�
   const drop = f.nodes.find(n => n.className === 'resident-room-drop-hint');
   assert.deepEqual(drop.children.map(n => n.textContent), ['ここで離すと、返事に画像を添付します', 'まだ送信はされません']);
   const actions = f.nodes.find(n => n.className === 'resident-room-actions');
-  assert.equal(actions.children[0].textContent, '送信'); assert.match(actions.children[1].textContent, /Enter で送信/); assert.equal(actions.children[2].textContent, '画像を添付');
+  assert.deepEqual(actions.children.map(n => n.textContent), ['画像を添付', '送信']);
+  assert.match(f.nodes.find(n => n.tag === 'textarea').placeholder, /^メッセージを入力（(⌘|Ctrl) \+ Enter で送信）$/);
   await answer(f, 'resident-room:list', listing);
   const body = thread('a'); body.messages[0].attachments = [{ id: 'one', name: 'screen.png' }];
   await answer(f, 'resident-room:read', { ok: true, thread: body });
@@ -1628,4 +1629,81 @@ for (const via of ['Escape', '閉じる']) test(`#813 E1/A19: ${via} で画像�
   assert.equal(dialog.parentNode, null);
   assert.equal(f.doc.activeElement, tile);
   f.view.setVisible(false);
+});
+
+// #814: チャット風の表示と宛先ボタン。
+const chatAgents = [{ id: 'wada', name: '和田' }, { id: 'wada2', name: '和田2' }, { id: 'ueda', name: '植草' }];
+async function chatFixture(messages, states = new Map(), saved = '{}') {
+  const f = fixture(saved);
+  f.view.syncSidebar({ body: f.doc.createElement('div'), summary: f.doc.createElement('span'), definitions: chatAgents, availability: { supported: true }, states });
+  f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', { ok: true, threads: [{ id: 'a', title: 'a', messageCount: messages.length, updatedAt: 1 }] });
+  await answer(f, 'resident-room:read', { ok: true, thread: { id: 'a', title: 'a', messages, deliveries: [] } });
+  return f;
+}
+const toButton = (f, label) => f.nodes.find(n => n.className === 'resident-room-to-button' && n.textContent === label);
+const resident = (seq, name, extra = {}) => ({ seq, at: 1, author: { kind: 'resident', id: name, name }, text: '本文', mentions: [], ...extra });
+
+test('#814 宛先ボタンは手入力と押下状態を同期し、前方一致する別の宛先を残して付け外しする', async () => {
+  const f = await chatFixture([resident(1, '和田')]);
+  const input = f.nodes.find(n => n.tag === 'textarea');
+  input.value = '@和田2 確認'; await input.fire('input');
+  assert.equal(toButton(f, '@和田2').attrs['aria-pressed'], 'true');
+  assert.equal(toButton(f, '@和田').attrs['aria-pressed'], 'false');
+  await toButton(f, '@和田').fire('click', { detail: 1 });
+  assert.equal(input.value, '@和田2 @和田 確認');
+  assert.equal(toButton(f, '@和田').attrs['aria-pressed'], 'true');
+  assert.equal(f.doc.activeElement, input);
+  await toButton(f, '@和田').fire('click', { detail: 0 });
+  assert.equal(input.value, '@和田2 確認');
+});
+
+test('#814 宛先ボタンは変換中と送信中に本文を書き換えない', async () => {
+  const f = await chatFixture([resident(1, '和田')]);
+  const input = f.nodes.find(n => n.tag === 'textarea');
+  input.value = '相談'; await input.fire('input');
+  await input.fire('compositionstart');
+  await toButton(f, '@植草').fire('click', { detail: 1 });
+  assert.equal(input.value, '相談');
+  await input.fire('compositionend');
+  const sending = f.nodes.find(n => n.textContent === '送信').fire('click'); await pause();
+  assert.equal(toButton(f, '@植草').attrs['aria-disabled'], 'true');
+  await toButton(f, '@植草').fire('click', { detail: 1 });
+  assert.equal(input.value, '相談');
+  await answer(f, 'resident-room:post', { ok: false, message: '失敗' }); await sending;
+});
+
+test('#814 停止中の常駐は追加できず、本文に入っていれば外せる', async () => {
+  const f = await chatFixture([resident(1, '和田')], new Map([['ueda', { status: 'stopped' }]]));
+  const input = f.nodes.find(n => n.tag === 'textarea');
+  const button = toButton(f, '@植草（停止中）');
+  assert.equal(button.attrs['aria-disabled'], 'true');
+  await button.fire('click', { detail: 1 });
+  assert.equal(input.value, '');
+  input.value = '@植草 相談'; await input.fire('input');
+  assert.equal(button.attrs['aria-disabled'], 'false');
+  await button.fire('click', { detail: 1 });
+  assert.equal(input.value, '相談');
+});
+
+test('#814 連続した発言の判定は区切りの挿入と撤去に追従する', async () => {
+  const messages = [resident(1, '和田'), resident(2, '和田')];
+  const f = await chatFixture(messages, new Map(), JSON.stringify({ a: 2 }));
+  const articles = () => f.nodes.filter(n => n.tag === 'article' && n.parentNode).map(n => n.dataset.continued);
+  assert.deepEqual(articles(), ['false', 'true']);
+  // 末尾から離れて新着を受けると、区切りの直後の発言は名前を省かない。
+  const list = f.nodes.find(n => n.className === 'resident-room-messages');
+  Object.assign(list, { scrollHeight: 1000, clientHeight: 100, scrollTop: 0 });
+  await list.fire('scroll');
+  list.scrollTop = 1; await list.fire('scroll');
+  await refreshThread(f, { ok: true, threads: [{ id: 'a', title: 'a', messageCount: 3, updatedAt: 2 }] }, { id: 'a', title: 'a', messages: [...messages, resident(3, '和田')], deliveries: [] });
+  assert.equal(list.children.some(n => n.textContent === 'ここから新着'), true);
+  assert.equal(articles().at(-1), 'false');
+});
+
+test('#814 宛先の無い利用者の発言は記録だけと案内し、空行は段落に分ける', async () => {
+  const f = await chatFixture([{ seq: 1, at: 1, author: { kind: 'human' }, text: '一段落\n続き\n\n二段落', mentions: [] }]);
+  assert.ok(f.nodes.some(n => n.textContent === '宛先がないため、記録だけ残しました。'));
+  const body = f.nodes.find(n => n.className === 'resident-room-message-text');
+  assert.deepEqual(body.children.map(p => p.children.map(n => n.textContent).join('')), ['一段落\n続き', '二段落']);
 });

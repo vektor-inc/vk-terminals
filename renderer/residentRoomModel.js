@@ -5,6 +5,7 @@
   else root.VKResidentRoomModel = api;
 })(typeof window !== 'undefined' ? window : globalThis, function () {
   'use strict';
+  const Delay = typeof module === 'object' && module.exports ? require('../utils/residentRoomDelay') : globalThis.VKResidentRoomDelay;
   const blocked = thread => !!(thread?.stopped || (thread?.limitReached && !thread?.replyCount));
   function roomVisible(supported, definitions, result) {
     return supported && (definitions.length > 0 || ['threads', 'corrupt', 'unavailable'].some(key => result?.[key]?.length > 0));
@@ -61,8 +62,14 @@
       return reason ? [`@${m.name} は${reason}`] : [];
     });
   }
+  function deliveryWaits(message, deliveries, now = Date.now(), previous = new Set()) {
+    return deliveries.filter(d => d.kind === 'message' && d.seq === message.seq && d.waitChecked && d.waitReason !== 'stopped'
+      && ((d.state === 'unread' && Delay.elapsed(d, now) >= Delay.GRACE) || (d.state === 'sending' && previous.has(d.to))))
+      .map(d => ({ ...d, label: Delay.label(d, now), text: Delay.text(d.residentName || message.mentions?.find(m => m.id === d.to)?.name || d.to, d.waitReason),
+        automatic: Delay.automatic(d.waitReason), action: message.author.kind === 'human' && Delay.actionable(d.waitReason, Delay.long(d, now)), highlight: Delay.long(d, now) || ['waiting', 'error'].includes(d.waitReason) }));
+  }
   // 停止済みのスレッドだけを記録専用にする。上限後も要返事には返信できる。
   const recordOnly = message => (message.mentions || []).some(m => m.status === 'thread-stopped');
   const threadStatus = thread => thread?.stopped ? '停止済み' : thread?.limitReached ? '上限到達' : '';
-  return { blocked, roomVisible, reconcileRead, unreadCount, mentionQuery, candidates, nextCandidate, splitMentions, deliveryNotes, recordOnly, threadStatus };
+  return { waitDeadline: d => Delay.start(d) + Delay.GRACE, deliveryWaits, blocked, roomVisible, reconcileRead, unreadCount, mentionQuery, candidates, nextCandidate, splitMentions, deliveryNotes, recordOnly, threadStatus };
 });

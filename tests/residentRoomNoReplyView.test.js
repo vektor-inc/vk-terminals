@@ -5,12 +5,13 @@ const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const { create } = require('../renderer/residentRoomView');
 const until = async check => { const end = Date.now() + 3000; while (!check()) { if (Date.now() > end) throw new Error('DOM update timeout'); await new Promise(r => setTimeout(r, 10)); } };
-async function fixture(t) {
+async function fixture(t, viewOptions = {}) {
   const dom = new JSDOM('<!doctype html><body></body>'); t.after(() => dom.window.close());
   const document = dom.window.document, calls = [], announcements = [];
   const body = { id: 'a', title: '相談', messages: [{ seq: 1, at: 1, author: { kind: 'human' }, text: '@ハル 相談', mentions: [{ id: 'haru', name: 'ハル', status: 'queued' }] }], deliveries: [{ to: 'haru', kind: 'message', seq: 1, state: 'delivered', residentName: 'ハル', canReadResponse: true, retryAllowed: true, retryReason: '常駐やスレッドが停止中、または上限のため頼み直せません。', noReply: { nonce: '123456abcdef', state: 'missing', attempt: 1, requestedAt: 1 } }] };
   const listing = { ok: true, threads: [{ id: 'a', title: '相談', updatedAt: 1, messageCount: 1, noReplyCount: 1 }], corrupt: [], unavailable: [] };
   const view = create({ document, storage: { getItem: () => JSON.stringify({ a: 1 }), setItem() {} }, announce: text => announcements.push(text), setInterval: () => 1, clearInterval() {}, onOpen() {}, onHide() {},
+    ...viewOptions,
     ipc: { on() {}, send() {}, async invoke(name, args) {
       calls.push({ name, args });
       if (name === 'resident-room:list') return listing;
@@ -265,4 +266,162 @@ test('U5: 常駐名を含む理由文はHTMLとして解釈しない', async t =
   f.view.refresh();
   await until(() => f.document.querySelector('.resident-room-no-reply-reason').textContent === delivery.retryReason);
   assert.equal(f.document.querySelector('.resident-room-no-reply img'), null);
+});
+
+test('#796 再依頼と配達待ちは同じ宛先のまとまりで表示し、分の更新でも操作のフォーカスと下書きを保つ', async t => {
+  const f = await fixture(t), d = f.document;
+  const delivery = f.body.deliveries[0];
+  Object.assign(delivery, { at: 1, state: 'unread', deliveryWaitAt: 1, waitChecked: true, waitReason: 'waiting', noReply: { ...delivery.noReply, state: 'queued', attempt: 2 } });
+  f.view.refresh();
+  await until(() => d.querySelector('.resident-room-delivery-wait button'));
+  const section = d.querySelector('.resident-room-no-reply'), row = d.querySelector('.resident-room-delivery-wait');
+  assert.ok(section.contains(row)); assert.equal(d.querySelectorAll('.resident-room-delivery-wait').length, 1);
+  const control = row.querySelector('button'); assert.equal(control.textContent, 'ハルの常駐ペインを開く');
+  const input = d.querySelector('textarea'); input.value = '下書き'; input.dispatchEvent(new d.defaultView.Event('input'));
+  control.focus(); f.view.refresh(); await new Promise(r => setTimeout(r, 130));
+  assert.equal(row.querySelector('button'), control); assert.equal(d.activeElement, control); assert.equal(input.value, '下書き');
+  control.click(); await until(() => f.calls.some(c => c.name === 'resident-room:delivery-wait-pane'));
+  assert.deepEqual(f.calls.find(c => c.name === 'resident-room:delivery-wait-pane').args, { threadId: 'a', seq: 1, residentId: 'haru' });
+  Object.assign(delivery, { state: 'delivered', waitChecked: false, noReply: { ...delivery.noReply, state: 'watching' } });
+  f.view.refresh(); await until(() => !d.querySelector('.resident-room-delivery-wait'));
+  assert.equal(d.activeElement.tagName, 'ARTICLE');
+});
+
+test('#796 相談ルームをしまっていても変更通知でサイドバーと折りたたみ見出しを更新する', async t => {
+  const f = await fixture(t), d = f.document;
+  const sidebar = d.createElement('div'), summary = d.createElement('div'); d.body.append(sidebar, summary);
+  f.view.syncSidebar({ body: sidebar, summary, definitions: [{ id: 'haru', name: 'ハル' }], availability: { supported: true }, states: new Map() });
+  f.view.setVisible(false); f.listing.threads[0].deliveryWaitCount = 2; f.view.refresh();
+  await until(() => sidebar.textContent.includes('配達待ち 2'));
+  assert.match(summary.textContent, /配達待ち 2/);
+  assert.match(sidebar.querySelector('button').getAttribute('aria-label'), /5分を超える配達待ち 2 件/);
+  assert.equal(sidebar.firstChild.classList.contains('needs-reply'), false);
+  f.listing.threads[0].deliveryWaitCount = 0; f.view.refresh();
+  await until(() => !sidebar.textContent.includes('配達待ち'));
+});
+
+
+test('#796 3秒の期限で最新状態を読み、すでに届いていれば配達待ちを描画・読み上げしない', async t => {
+  let clock = 1000; const pending = [];
+  const f = await fixture(t, { now: () => clock, setTimeout: (run, ms) => { pending.push({ run, ms }); return pending.length; }, clearTimeout() {} });
+  Object.assign(f.body.deliveries[0], { at: 1000, state: 'unread', waitChecked: true, waitReason: 'waiting' });
+  f.view.refresh(); await until(() => pending.some(p => p.ms === 3000));
+  assert.equal(f.document.querySelector('.resident-room-delivery-wait'), null);
+  f.body.deliveries[0].state = 'delivered'; clock = 4000;
+  const reads = f.calls.filter(c => c.name === 'resident-room:read').length;
+  pending.find(p => p.ms === 3000).run();
+  await until(() => f.calls.filter(c => c.name === 'resident-room:read').length > reads);
+  assert.equal(f.document.querySelector('.resident-room-delivery-wait'), null);
+  assert.equal(f.announcements.some(text => text.includes('配達待ち')), false);
+});
+
+
+// #796: 状態の組み合わせと非同期応答は、隔離した DOM と IPC で確かめる。
+async function deliveryWaitFixture(t) {
+  const f = await fixture(t, { now: () => 400000 });
+  Object.assign(f.body.deliveries[0], { at: 1, state: 'unread', waitChecked: true, waitReason: 'waiting', noReply: null });
+  f.refreshWait = async () => {
+    const reads = f.calls.filter(c => c.name === 'resident-room:read').length;
+    f.view.refresh();
+    await until(() => f.calls.filter(c => c.name === 'resident-room:read').length > reads);
+  };
+  await f.refreshWait();
+  f.waitRow = f.document.querySelector('.resident-room-delivery-wait');
+  assert.ok(f.waitRow);
+  f.announcements.length = 0;
+  return f;
+}
+
+test('#796 A1/U1: 失敗を一度だけ通知し、同じ失敗の再通知・成功・開き直しで古い失敗を残さない', async t => {
+  const f = await deliveryWaitFixture(t), row = f.waitRow, control = row.querySelector('button');
+  const changes = [];
+  const observer = new f.document.defaultView.MutationObserver(records => changes.push(...records));
+  observer.observe(row, { childList: true, subtree: true }); t.after(() => observer.disconnect());
+  f.body.actionFailure = '常駐ペインはまだ開けません'; control.focus();
+  let previous;
+  for (let i = 0; i < 2; i++) {
+    changes.length = 0;
+    control.click(); await until(() => row.querySelector('[role="alert"]'));
+    const failure = row.querySelector('[role="alert"]');
+    assert.equal(failure.textContent, f.body.actionFailure);
+    assert.notEqual(failure, previous); previous = failure;
+    assert.equal(row.querySelectorAll('[role="alert"]').length, 1);
+    assert.equal(changes.filter(r => r.target === row && [...r.addedNodes].includes(failure)).length, 1);
+    assert.equal(changes.filter(r => r.target === failure && r.addedNodes.length).length, 1, 'DOM へ置いた空の alert に文字を一度だけ追加する');
+    assert.deepEqual(f.announcements, [], 'alert と announce で二重通知しない');
+    assert.equal(f.document.activeElement, control);
+  }
+  f.body.actionFailure = null;
+  control.click(); assert.equal(row.querySelector('[role="alert"]'), null, '再試行の先頭で消す');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(row.querySelector('[role="alert"]'), null);
+  control.click(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(row.querySelector('[role="alert"]'), null);
+  assert.equal(f.document.activeElement, control);
+});
+
+test('#796 A1/U1: 同じ理由なら失敗を保ち、改名でボタン名を更新し、理由が変われば失敗を消す', async t => {
+  const f = await deliveryWaitFixture(t), row = f.waitRow, control = row.querySelector('button');
+  f.body.actionFailure = '常駐ペインはまだ開けません'; control.click();
+  await until(() => row.textContent.includes(f.body.actionFailure)); control.focus();
+  await f.refreshWait(); assert.ok(row.querySelector('[role="alert"]'));
+  f.body.deliveries[0].residentName = '春'; await f.refreshWait();
+  assert.equal(row.querySelector('button'), control);
+  assert.equal(control.textContent, '春の常駐ペインを開く');
+  assert.match(row.textContent, /@春/); assert.equal(f.document.activeElement, control);
+  f.body.deliveries[0].waitReason = 'error'; await f.refreshWait();
+  assert.equal(row.querySelector('[role="alert"]'), null);
+  assert.equal(row.textContent.includes(f.body.actionFailure), false);
+  assert.equal(f.document.activeElement, control);
+});
+
+for (const change of ['reason', 'reason-back', 'button', 'row', 'thread', 'hide', 'reopen', 'newer-click']) {
+  test(`#796 A1/U1: 応答待ち中の ${change} 後に古い失敗を追加しない`, async t => {
+    const f = await deliveryWaitFixture(t), row = f.waitRow, control = row.querySelector('button');
+    let finish; f.body.actionGate = new Promise(resolve => { finish = resolve; });
+    f.body.actionFailure = '古い失敗'; control.click();
+    await until(() => f.calls.some(c => c.name === 'resident-room:delivery-wait-pane'));
+    if (change === 'reason' || change === 'reason-back') {
+      f.body.deliveries[0].waitReason = 'error'; await f.refreshWait();
+      if (change === 'reason-back') { f.body.deliveries[0].waitReason = 'waiting'; await f.refreshWait(); }
+    } else if (change === 'button') {
+      f.body.deliveries[0].waitReason = 'busy'; await f.refreshWait();
+    } else if (change === 'row') {
+      f.body.deliveries[0].state = 'delivered'; await f.refreshWait();
+    } else if (change === 'thread') {
+      f.view.openMessage({ threadId: 'b', seq: 1 }); await until(() => !row.isConnected);
+    } else if (change === 'hide' || change === 'reopen') {
+      f.view.setVisible(false);
+      if (change === 'reopen') { f.view.setVisible(true); await f.refreshWait(); }
+    } else {
+      f.body.actionGate = null; f.body.actionFailure = null; control.click();
+      await new Promise(resolve => setImmediate(resolve)); f.body.actionFailure = '古い失敗';
+    }
+    finish(); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(row.textContent.includes('古い失敗'), false);
+    assert.equal(f.document.querySelector('.resident-room-delivery-wait [role="alert"]'), null);
+  });
+}
+
+for (const [state, expected] of [
+  ['delivered', '@ハル の配達待ちが解消しました。'],
+  ['dropped', '@ハル には届きませんでした。'],
+  ['unconfirmed', '@ハル に届いたか確認できません。'],
+  ['stopped', null], ['removed', null], ['thread-stopped', null], ['missing', null],
+]) test(`#796 A2: 配達待ち行の削除通知は最新の同じ発言・宛先の状態を使う ${state}`, async t => {
+  const f = await deliveryWaitFixture(t), delivery = f.body.deliveries[0];
+  if (['stopped', 'removed', 'thread-stopped'].includes(state)) {
+    delivery.waitChecked = false;
+    if (state === 'thread-stopped') f.body.stopped = true;
+    else f.body.messages[0].mentions[0].status = state === 'stopped' ? 'stopped' : 'not-found';
+  } else if (state === 'missing') f.body.deliveries = [];
+  else delivery.state = state;
+  // 別の発言・宛先・kind の成功から、届いたと推測しない。
+  f.body.deliveries.unshift({ ...delivery, state: 'delivered', seq: 2 }, { ...delivery, state: 'delivered', to: 'natsu' }, { ...delivery, state: 'delivered', kind: 'limit' });
+  f.waitRow.querySelector('button').focus(); await f.refreshWait();
+  assert.equal(f.waitRow.isConnected, false);
+  assert.deepEqual(f.announcements, expected ? [expected] : []);
+  assert.equal(f.document.activeElement.tagName, 'ARTICLE');
+  if (['stopped', 'removed'].includes(state)) assert.match(f.document.querySelector('.resident-room-message').textContent, /届いていません/);
+  await f.refreshWait(); assert.deepEqual(f.announcements, expected ? [expected] : [], '周期確認で再通知しない');
 });

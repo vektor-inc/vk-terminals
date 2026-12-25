@@ -748,3 +748,150 @@ test('#785: 短い要返事の既読と新着への末尾追従', async ({ page 
   await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
   await expect(row).toHaveAttribute('aria-label', '相談ルーム、要返事 1 件');
 });
+
+// @title #796 配達待ちの注記から常駐ペインを確認する
+// @step 隔離HOMEに5分超の相談と入力中の偽CLIを用意し、しまった状態の件数からペインを開く。
+// @check 実IPC・描画・ペイン切替を通し、下書き・フォーカスを保持して配達後に注記と件数を消す。
+test('claude: #796 配達待ちをサイドバーで見つけ、常駐ペインを開いて相談へ戻る', async () => {
+  test.setTimeout(180000);
+  let running;
+  const id = '00000000-0000-4000-8000-000000000796';
+  try {
+    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'room-delivery-wait-', isolatedProfile: true, launchAi: true, env: { SHELL: '/bin/zsh' },
+      config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome, notifyOnWaiting: false }),
+      seedHome: home => {
+        seedRoom(home, [{ id: 'delay-haru', name: 'ハル', role: '相談', persona: '丁寧', engine: 'claude', model: 'sonnet', knowledge: [] }]);
+        // 偽CLIの入力欄だけを保留状態で開始する。実データと実CLIには触れない。
+        const cli = path.join(home.tmpHome, 'bin', 'claude');
+        fs.writeFileSync(cli, fs.readFileSync(cli, 'utf8').replace("let typed = '';", "let typed = '保留中の入力';"), { mode: 0o755 });
+        const at = Date.now() - 360000, folder = path.join(home.configDir, 'resident-agents');
+        fs.mkdirSync(folder, { recursive: true });
+        fs.writeFileSync(path.join(folder, `room-${id}.json`), JSON.stringify({ version: 1, id, title: '配達待ちの相談', createdAt: at, updatedAt: at, stopped: false, limitReached: false, countedMessages: 0,
+          participants: ['delay-haru'], messages: [{ seq: 1, at, counted: false, author: { kind: 'human', name: '利用者' }, text: '@ハル 相談', mentions: [{ id: 'delay-haru', name: 'ハル', status: 'queued' }] }],
+          deliveries: [{ key: 'm1:delay-haru', seq: 1, to: 'delay-haru', kind: 'message', state: 'unread', at }] }), { mode: 0o600 });
+      },
+    });
+    const { win } = running;
+    await win.evaluate(() => setSidebarOpen(true));
+    const sidebar = win.locator('#resident-room-open');
+    await expect(sidebar).toContainText('配達待ち 1', { timeout: 60000 });
+    await sidebar.click();
+    const room = win.locator('.resident-room'), wait = room.locator('.resident-room-delivery-wait');
+    await expect(wait).toContainText('書きかけの文字', { timeout: 60000 });
+    const input = room.locator('textarea'); await input.fill('相談の下書き');
+    const open = wait.getByRole('button', { name: 'ハルの常駐ペインを開く' });
+    await open.focus();
+    await expect.poll(() => open.evaluate(node => document.activeElement === node)).toBe(true);
+    await open.click();
+    await expect(room).not.toBeVisible();
+    const state = await win.evaluate(async () => (await VKIpc.invoke('resident-agents:states')).find(s => s.id === 'delay-haru'));
+    const paneId = await win.evaluate(termId => Object.keys(terminals).find(id => String(terminals[id].termId) === String(termId)), state.termId);
+    await expect(win.locator(`.pane[data-id="${paneId}"]`)).toBeVisible();
+    await sidebar.click();
+    await expect(input).toHaveValue('相談の下書き');
+    await win.evaluate(termId => VKIpc.send('terminal:input', termId, '\r'), state.termId);
+    await expect(wait).toHaveCount(0, { timeout: 60000 });
+    await expect(sidebar).not.toContainText('配達待ち');
+    await expect(input).toHaveValue('相談の下書き');
+  } finally { if (running) await closeApp(running); }
+});
+
+// @title #796 件数の文字サイズと宛先別の余白をそろえる
+// @step 通常幅と600pxで通常・混在・二人の頼み直しを操作失敗の前後で表示する。
+// @check 件数は12pxで改行せず、宛先内より本文境界・宛先間・共通案内前が広い。
+test('#796 配達待ちの件数と宛先のまとまりを実寸で確認する', async ({ page }) => {
+  await page.setContent('<div id="sidebar"></div><span id="summary"></span><main style="display:flex;height:800px"></main>');
+  await page.addStyleTag({ path: path.join(__dirname, '../../renderer/residentRoom.css') });
+  for (const file of ['../utils/residentRoomDelay.js', 'residentRoomModel.js', 'residentRoomView.js']) {
+    await page.addScriptTag({ path: path.join(__dirname, '../../renderer', file) });
+  }
+  await page.evaluate(() => {
+    const at = Date.now() - 420000;
+    const messages = [1, 2, 3, 4, 5, 6].map(seq => ({ seq, at, author: { kind: 'human' }, text: '相談の本文', mentions: [] }));
+    const delivery = (seq, to, waitReason) => ({ seq, to, residentName: to, kind: 'message', state: 'unread', at, waitChecked: true, waitReason });
+    const deliveries = [delivery(1, 'ハル', 'waiting'), delivery(1, 'ナツ', 'waiting'), delivery(1, 'アキ', 'busy'), delivery(2, 'ハル', 'waiting'),
+      { ...delivery(3, 'ハル', 'waiting'), noReply: { state: 'queued', attempt: 2, requestedAt: at } },
+      { ...delivery(4, 'ハル', 'waiting'), noReply: { state: 'queued', attempt: 2, requestedAt: at } }, delivery(4, 'ナツ', 'busy'),
+      ...['ハル', 'アキ'].map(to => ({ ...delivery(5, to, 'busy'), noReply: { state: 'queued', attempt: 2, requestedAt: at } }))];
+    window.layoutListing = { id: 'layout', title: '相談', messageCount: messages.length, updatedAt: at, deliveryWaitCount: 3, replyCount: 1 };
+    const ipc = { on() {}, async invoke(name) {
+      if (name === 'resident-room:list') return { ok: true, threads: [layoutListing] };
+      if (name === 'resident-room:delivery-wait-pane') return { ok: false, message: '常駐ペインはまだ開けません' };
+      return { ok: true, thread: { ...layoutListing, messages, deliveries } };
+    } };
+    window.layoutView = VKResidentRoomView.create({ document, ipc, storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    document.querySelector('main').append(layoutView.element);
+    layoutView.syncSidebar({ body: document.querySelector('#sidebar'), summary: document.querySelector('#summary'), definitions: [{ id: 'ハル', name: 'ハル' }], availability: { supported: true }, states: new Map() });
+    layoutView.setVisible(true);
+  });
+  await expect(page.locator('article')).toHaveCount(6);
+  for (const width of [1280, 600]) {
+    await page.setViewportSize({ width, height: 800 });
+    if (await page.locator('.resident-room-back').isVisible()) await page.locator('.resident-room-back').click();
+    await page.locator('.resident-room-thread').click();
+    await expect(page.locator('article')).toHaveCount(6);
+    await expect(page.locator('.resident-room-delivery-count')).toHaveCount(3);
+    for (const count of await page.locator('.resident-room-delivery-count').all()) {
+      await expect(count).toHaveCSS('font-size', '12px');
+      await expect(count).toHaveCSS('white-space', 'nowrap');
+    }
+    for (const failed of [false, true]) {
+      // 通常・囲み内の操作に実際の失敗文を表示し、同じ境界を測り直す。
+      if (failed) {
+        for (const article of await page.locator('article').all()) {
+          const button = article.locator('.resident-room-delivery-wait button').first();
+          if (await button.count()) await button.click();
+        }
+        await expect(page.locator('.resident-room-delivery-wait [role="alert"]')).toHaveCount(4);
+      }
+      const gaps = await page.locator('article').evaluateAll(articles => articles.map(article => {
+        const rect = node => node.getBoundingClientRect();
+        // 行の箱を字面に近づけ、上下のハーフレディングも間隔に含める。
+        const edges = node => {
+          const children = [...node.children].filter(child => !child.hidden);
+          if (node.matches('.resident-room-delivery-wait, .resident-room-no-reply')) {
+            return { top: node.matches('section') ? rect(node).top : edges(children[0]).top, bottom: edges(children.at(-1)).bottom };
+          }
+          const style = getComputedStyle(node), box = rect(node);
+          const leading = node.matches('button') ? 0 : (parseFloat(style.lineHeight) - parseFloat(style.fontSize)) / 2;
+          return { top: box.top + leading, bottom: box.bottom - leading };
+        };
+        const waits = [...article.querySelectorAll('.resident-room-delivery-wait')];
+        const within = waits.flatMap(wait => {
+          const children = [...wait.children];
+          const gaps = children.slice(1).map((child, i) => edges(child).top - edges(children[i]).bottom);
+          if (wait.closest('.resident-room-no-reply')) gaps.push(edges(wait).top - edges(wait.previousElementSibling).bottom);
+          return gaps;
+        });
+        const groups = [...article.children].filter(node => !node.hidden && !node.matches('header') && node.getBoundingClientRect().height > 0);
+        const outside = groups.slice(1).map((node, i) => edges(node).top - edges(groups[i]).bottom);
+        // 区切り線の内側（線から案内文）も箱の最大間隔に含める。
+        const dividerGaps = [...article.querySelectorAll('.resident-room-no-reply')].map(node => edges(node.firstElementChild).top - rect(node).top - 1);
+        // 箱と内容の実際の座標から、枠線を除く四辺の内側余白を測る。
+        const style = getComputedStyle(article), box = rect(article);
+        const content = [...article.children].filter(node => !node.hidden && rect(node).height > 0).map(rect);
+        const padding = [
+          Math.min(...content.map(r => r.top)) - box.top - parseFloat(style.borderTopWidth),
+          box.right - Math.max(...content.map(r => r.right)) - parseFloat(style.borderRightWidth),
+          box.bottom - Math.max(...content.map(r => r.bottom)) - parseFloat(style.borderBottomWidth),
+          Math.min(...content.map(r => r.left)) - box.left - parseFloat(style.borderLeftWidth),
+        ];
+        return { seq: article.dataset.seq, within, outside, dividerGaps, padding, waits: waits.length,
+          retries: article.querySelectorAll('.resident-room-no-reply').length, auto: !article.querySelector('.resident-room-delivery-auto').hidden };
+      }));
+      console.log('delivery-layout', JSON.stringify({ width, failed, gaps }));
+      expect(gaps.map(gap => [gap.waits, gap.retries, gap.auto])).toEqual([
+        [3, 0, true], [1, 0, false], [1, 1, false], [2, 1, true], [2, 2, true], [0, 0, false],
+      ]);
+      for (const gap of gaps) {
+        if (!gap.waits) { expect(gap.padding).toEqual([16, 16, 16, 16]); continue; }
+        for (const outside of gap.outside) expect.soft(outside, `宛先の境界 seq=${gap.seq}`).toBeGreaterThan(Math.max(...gap.within));
+        const largest = Math.max(...gap.within, ...gap.outside, ...gap.dividerGaps);
+        for (const padding of gap.padding) expect.soft(padding, `箱の余白 seq=${gap.seq}`).toBeGreaterThanOrEqual(largest);
+      }
+    }
+  }
+  // 全ての件数表示で、0件の非表示も維持する。
+  await page.evaluate(async () => { layoutListing.deliveryWaitCount = 0; await layoutView.refresh(); });
+  for (const count of await page.locator('.resident-room-delivery-count').all()) await expect(count).toBeHidden();
+});

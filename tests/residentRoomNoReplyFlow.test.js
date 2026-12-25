@@ -757,3 +757,23 @@ test('U5: 受付済みの読み取り・頼み直しも終了処理中なら理�
   assert.deepEqual(await action, { ok: false, message: retryMessages.blocked }); await closing;
   assert.deepEqual(await f.action(id, 1, 'retry'), { ok: false, message: retryMessages.blocked });
 });
+
+test('#796 再依頼の専用起点は送信直前の観測更新と未送信復帰で動かず、通知済みも保持する', async t => {
+  const f = fixture(t); f.state.clock = 1000;
+  const id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  const original = (await f.read(id)).deliveries[0].at;
+  f.state.clock = 900000;
+  assert.equal((await f.action(id, 1, 'retry')).ok, true);
+  f.state.canDeliver = false; f.state.deliveryReason = 'waiting'; await f.room.pump();
+  let d = (await f.read(id)).deliveries[0];
+  assert.equal(d.at, original); assert.equal(d.deliveryWaitAt, 900000);
+  f.state.clock = 1200000; assert.deepEqual(await f.room.claimDelayNotifications(), []);
+  f.state.clock++; assert.equal((await f.room.claimDelayNotifications()).length, 1);
+  f.state.clock += 1000; f.state.canDeliver = true; f.state.outcome = { status: 'not-sent', reason: 'input-not-empty' };
+  await f.room.pump(); d = (await f.read(id)).deliveries[0];
+  assert.equal(d.deliveryWaitAt, 900000); assert.notEqual(d.noReply.requestedAt, d.deliveryWaitAt);
+  assert.equal(d.waitReason, 'input-not-empty'); assert.deepEqual(await f.room.claimDelayNotifications(), []);
+  await f.restart(); f.state.canDeliver = false; await f.room.pump();
+  assert.deepEqual(await f.room.claimDelayNotifications(), []);
+});

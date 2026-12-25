@@ -310,7 +310,7 @@ test('定義の無い常駐ペインを手放す処理を揃える: 定義の削
     const calls = [];
     const context = { ipcMain: { handle: (name, callback) => handlers.set(name, callback) }, assertResidentDefinitionSender() {}, DATA_DIR: directory, residentRuntime: runtime, console,
       require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request),
-      residentAgents: { remove: () => ({ ok: true }) }, reconcileResidents: options => calls.push(options), processRoomReplyNotifications: async () => calls.push('replies'), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
+      residentAgents: { remove: () => ({ ok: true }) }, reconcileResidents: options => calls.push(options), processRoomNotifications: async () => calls.push('replies'), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
     const start = source.indexOf("ipcMain.handle('resident-agents:remove'");
     vm.runInNewContext(source.slice(start, source.indexOf('// サイドバーの一覧が、再起動しなくても', start)), context);
     await handlers.get('resident-agents:remove')({}, 'one');
@@ -327,7 +327,7 @@ test('定義の無い常駐ペインを手放す処理を揃える: 定義の削
   const warned = [];
   const context = { ipcMain: { handle: (name, callback) => handlers.set(name, callback) }, assertResidentDefinitionSender() {}, DATA_DIR: directory, residentRuntime: null, console: { warn: (...args) => warned.push(args) },
     require: request => { if (request.endsWith('residentAgentFiles')) throw new Error('EACCES'); return require(request.startsWith('./') ? path.join(__dirname, '..', request) : request); },
-    residentAgents: { remove: () => ({ ok: true }) }, reconcileResidents: options => calls.push(options), processRoomReplyNotifications: async () => calls.push('replies'), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
+    residentAgents: { remove: () => ({ ok: true }) }, reconcileResidents: options => calls.push(options), processRoomNotifications: async () => calls.push('replies'), notifyResidentDefinitionsChanged: () => calls.push('definitions') };
   const start = source.indexOf("ipcMain.handle('resident-agents:remove'");
   vm.runInNewContext(source.slice(start, source.indexOf('// サイドバーの一覧が、再起動しなくても', start)), context);
   await handlers.get('resident-agents:remove')({}, 'one');

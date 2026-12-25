@@ -27,7 +27,7 @@
     }
     return request;
   }
-  function create({ document, ipc, storage, onOpen, onHide, confirmStop, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout }) {
+  function create({ document, ipc, storage, onOpen, onHide, confirmStop, announce = () => {}, setInterval: every = setInterval, clearInterval: cancel = clearInterval, setTimeout: later = setTimeout, clearTimeout: cancelLater = clearTimeout, now = Date.now }) {
     const el = (tag, className = '', text = '') => {
       const node = document.createElement(tag);
       node.className = className;
@@ -96,11 +96,16 @@
     rowTitle.append(rowName, replyBadge, badge);
     const subtitle = el('span', 'resident-room-row-sub'); rowButton.replaceChildren(rowTitle, subtitle); row.append(rowButton);
     const summaryBadge = el('span', 'resident-room-unread');
+    const delayBadge = el('span', 'resident-room-warning resident-room-delivery-count'), delaySummary = el('span', 'resident-room-warning resident-room-delivery-count');
+    rowTitle.append(delayBadge);
 
     async function invoke(channel, value) {
       try { return await ipc.invoke(channel, value); } catch (error) { return { ok: false, message: `読み書きできませんでした。${error.message}` }; }
     }
     function syncSidebar() {
+      const delayCount = threads.reduce((sum, t) => sum + (t.deliveryWaitCount || 0), 0);
+      setText(delayBadge, delayCount ? `配達待ち ${delayCount}` : ''); setHidden(delayBadge, !delayCount);
+      setText(delaySummary, delayBadge.textContent); setHidden(delaySummary, !delayCount);
       const replyCount = threads.reduce((sum, t) => sum + (t.replyCount || 0), 0);
       row.classList.toggle('needs-reply', replyCount > 0);
       setText(replyBadge, replyCount ? `要返事 ${replyCount}` : ''); setHidden(replyBadge, !replyCount);
@@ -110,12 +115,13 @@
       setHidden(row, !M.roomVisible(supported, agents, result));
       row.classList.toggle('is-shown', visible);
       rowButton.setAttribute('aria-current', visible ? 'true' : 'false');
-      rowButton.setAttribute('aria-label', `相談ルーム${replyCount ? `、要返事 ${replyCount} 件` : ''}${count ? `、新着 ${count} 件` : ''}`);
+      rowButton.setAttribute('aria-label', `相談ルーム${replyCount ? `、要返事 ${replyCount} 件` : ''}${count ? `、新着 ${count} 件` : ''}${delayCount ? `、5分を超える配達待ち ${delayCount} 件` : ''}`);
       setText(badge, count ? `新着 ${count > 99 ? '99+' : count}` : ''); setHidden(badge, !count);
       setText(summaryBadge, badge.textContent); setHidden(summaryBadge, !count);
       setText(subtitle, result?.reason === 'room-owned-elsewhere' ? '別の起動が使用中' : threads.length ? `スレッド ${threads.length} 件・最終 ${time(Math.max(...threads.map(thread => thread.updatedAt)))}` : 'まだ相談はありません');
       if (sidebarBody && row.parentNode !== sidebarBody) sidebarBody.prepend(row);
       if (sidebarSummary && summaryBadge.parentNode !== sidebarSummary) sidebarSummary.append(summaryBadge);
+      if (sidebarSummary && sidebarSummary.lastChild !== delaySummary) sidebarSummary.append(delaySummary);
       if (!visible && !lastUnread && count) announce('相談ルームに新しい発言があります');
       lastUnread = count;
     }
@@ -164,7 +170,7 @@
         if (!node) {
           node = button('', () => select(thread.id), 'resident-room-thread');
           node.dataset.threadId = thread.id;
-          node.append(el('strong'), el('span', 'resident-room-hint'), el('span', 'resident-room-unread'), el('span'), el('span', 'resident-room-reply-count'), el('span', 'resident-room-warning'));
+          node.append(el('strong'), el('span', 'resident-room-hint'), el('span', 'resident-room-unread'), el('span'), el('span', 'resident-room-reply-count'), el('span', 'resident-room-warning'), el('span', 'resident-room-warning resident-room-delivery-count'));
           node.addEventListener('keydown', event => {
             if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault(); const children = Array.from(list.children), position = children.indexOf(node);
@@ -180,6 +186,7 @@
         const unread = Math.max(0, thread.messageCount - (read?.[thread.id] || 0));
         [thread.title, `最終 ${time(thread.updatedAt)}・${thread.messageCount} 件`, unread ? `新着 ${unread}` : '', M.threadStatus(thread)].forEach((text, i) => { setText(node.children[i], text); setHidden(node.children[i], !text); });
         setText(node.children[5], thread.noReplyCount ? '返事の投稿なし' : ''); setHidden(node.children[5], !thread.noReplyCount);
+        setText(node.children[6], thread.deliveryWaitCount ? `配達待ち ${thread.deliveryWaitCount}` : ''); setHidden(node.children[6], !thread.deliveryWaitCount);
         node.classList.toggle('needs-reply', thread.replyCount > 0);
         setText(node.children[4], thread.replyCount ? `要返事 ${thread.replyCount}` : ''); setHidden(node.children[4], !thread.replyCount);
         if (list.children[index] !== node) {
@@ -376,6 +383,7 @@
         if (document.activeElement !== target) target.focus({ preventScroll: true });
       }
     }
+    let waitTimer = null;
     let responseReasonId = 0;
     // 保存失敗は、操作した発言・常駐・観測票の状態が続く間だけ残す。
     function responseFailureKey(d) {
@@ -390,6 +398,64 @@
           else control.removeAttribute('aria-disabled');
         }
       }
+    }
+    function renderDeliveryWait(entry, message, thread, initial) {
+      if (!entry.waits) entry.waits = new Map();
+      const waits = M.deliveryWaits(message, thread.deliveries, now(), new Set(entry.waits.keys()));
+      for (const [id, node] of entry.waits) if (!waits.some(d => d.to === id)) {
+        if (node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
+        node.remove(); entry.waits.delete(id);
+        // 行が消えただけでは配達成功とみなさず、同じ発言・宛先の確定状態を伝える。
+        const delivery = thread.deliveries.find(d => d.kind === 'message' && d.seq === message.seq && d.to === id);
+        const notice = delivery?.state === 'delivered' ? 'の配達待ちが解消しました。'
+          : delivery?.state === 'dropped' ? 'には届きませんでした。'
+            : delivery?.state === 'unconfirmed' ? 'に届いたか確認できません。' : null;
+        if (!initial && notice) announce(`@${delivery.residentName || node.waitName} ${notice}`);
+      }
+      for (const d of waits) {
+        let node = entry.waits.get(d.to);
+        if (!node) {
+          node = el('div', 'resident-room-delivery-wait resident-room-hint');
+          node.label = el('span'); node.reason = el('span'); node.line = el('p');
+          node.line.append(node.label, node.reason); node.append(node.line);
+          entry.waits.set(d.to, node);
+          if (!initial) announce(`${d.label} ${d.text}`);
+        } else if (!initial && !node.needsAction && d.action) announce(d.text);
+        if (node.waitReason !== d.waitReason) {
+          node.failure?.remove(); node.failure = null; node.waitRequest = null;
+        }
+        node.waitReason = d.waitReason;
+        node.waitName = d.residentName || d.to; node.needsAction = d.action;
+        const parent = entry.responses?.get(d.to) || entry.article;
+        if (node.parentNode !== parent) parent.append(node);
+        setText(node.label, d.label + '　'); node.label.classList.toggle('resident-room-warning', d.highlight);
+        setText(node.reason, d.text);
+        if (d.action && !node.openPane) {
+          node.openPane = button(`${node.waitName}の常駐ペインを開く`, async () => {
+            node.failure?.remove(); node.failure = null;
+            const request = {}; node.waitRequest = request;
+            const control = node.openPane, revision = generation;
+            const result = await invoke('resident-room:delivery-wait-pane', { threadId: thread.id, seq: message.seq, residentId: d.to });
+            // 理由の変更・再操作・画面の切り替えを追い越した失敗は表示しない。
+            if (node.waitRequest !== request || entry.waits.get(d.to) !== node || node.openPane !== control
+              || !node.isConnected || !control?.isConnected || !visible || selected !== thread.id || generation !== revision) return;
+            if (!result.ok) {
+              // 空の live region を先に置き、同じ失敗も一度だけ読み上げる。
+              node.failure = el('p'); node.failure.setAttribute('role', 'alert'); node.append(node.failure);
+              setText(node.failure, result.message || '常駐ペインはまだ開けません');
+            }
+          }); node.append(node.openPane);
+        } else if (!d.action && node.openPane) {
+          if (document.activeElement === node.openPane) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
+          node.openPane.remove(); node.openPane = null;
+          node.failure?.remove(); node.failure = null; node.waitRequest = null;
+        }
+        if (node.openPane) setText(node.openPane, `${node.waitName}の常駐ペインを開く`);
+      }
+      if (!entry.waitAuto) { entry.waitAuto = el('p', 'resident-room-delivery-auto resident-room-hint'); entry.article.append(entry.waitAuto); }
+      if (entry.article.lastChild !== entry.waitAuto) entry.article.append(entry.waitAuto);
+      setText(entry.waitAuto, waits.some(d => d.automatic) ? '相手が受け取れる状態になると、自動で届きます。' : '');
+      entry.waitAuto.hidden = !waits.some(d => d.automatic);
     }
     function renderNoReply(entry, message, thread) {
       if (message.author.kind !== 'human') return;
@@ -490,6 +556,9 @@
         unreadBoundary = firstUnreadBeforePost.get(thread.id) ?? (readCount + 1);
       }
       reopenPending = false;
+      if (waitTimer !== null) { cancelLater(waitTimer); waitTimer = null; }
+      const deadlines = thread.deliveries.filter(d => d.state === 'unread' && d.waitChecked).map(d => M.waitDeadline(d) - now()).filter(ms => ms > 0);
+      if (deadlines.length) waitTimer = later(() => { waitTimer = null; if (visible) requestRefresh(); }, Math.min(...deadlines));
       let record = false, limited = false, previousDay = '';
       for (const message of thread.messages) {
         const day = new Date(message.at).toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric' });
@@ -519,6 +588,7 @@
         }
         renderReply(entry, message, thread);
         renderNoReply(entry, message, thread);
+        renderDeliveryWait(entry, message, thread, !entry.waitInitialized); entry.waitInitialized = true;
         const notes = M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
         if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', '', n))); entry.noteKey = key; }
         record ||= M.recordOnly(message); limited ||= (message.mentions || []).some(m => m.status === 'limit-reached'); previousDay = day;
@@ -756,6 +826,7 @@
         if (visible === value) return;
         if (!value) { rememberPosition(); ipc.send?.('resident-room:visible', null); }
         hintRevision++; cancelHintAnnouncement();
+        if (!value && waitTimer !== null) { cancelLater(waitTimer); waitTimer = null; }
         visible = value; focusPending = value; generation++; syncSidebar(); closeOptions();
         if (timer) cancel(timer); timer = null;
         if (value) { reopenPending = true; restorePosition(); timer = every(requestRefresh, 5000); requestRefresh(); }

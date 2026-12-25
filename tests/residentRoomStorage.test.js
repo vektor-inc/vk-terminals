@@ -407,3 +407,25 @@ test('保存: 要約の作成は本体を使わず、ワーカーで行える（
   assert.deepEqual(summary.unread, [{ to: 'wada', at: 5 }]);
   assert.equal(summary.messageCount, 1);
 });
+
+test('#796 旧本文の通知印なしを読み、古い索引だけを再構築し、通知印と再依頼の起点を保存する', async t => {
+  const f = launcher(t), room = f.start({ canDeliver: async () => ({ ok: false, reason: 'busy' }) });
+  const id = (await room.post({ author: human, text: '@和田 相談' })).thread;
+  const file = path.join(f.folder, `room-${id}.json`), index = path.join(f.folder, `room-${id}.index.json`);
+  await room.close(); f.state.files.releaseOwnership();
+  const body = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(body.version, 1); assert.equal(body.messages[0].deliveryDelayNotified, undefined);
+  // 古い索引を再現し、起動時の既存の再構築を通す。
+  const old = JSON.parse(fs.readFileSync(index, 'utf8'));
+  delete old.deliveryWaits; delete old.oldestDeliveryWaitAt; delete old.oldestDeliveryUnnotifiedAt;
+  fs.writeFileSync(index, JSON.stringify(old), { mode: 0o600 });
+  const restored = f.start({ canDeliver: async () => ({ ok: false, reason: 'busy' }) });
+  await restored.list();
+  const rebuilt = JSON.parse(fs.readFileSync(index, 'utf8'));
+  assert.equal(rebuilt.oldestDeliveryWaitAt, body.deliveries[0].at);
+  f.state.time = 900000; await restored.pump();
+  assert.equal((await restored.claimDelayNotifications()).length, 1);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved.messages[0].deliveryDelayNotified, true); assert.equal(saved.updatedAt, body.updatedAt);
+  assert.equal(saved.deliveries[0].waitReason, undefined);
+});

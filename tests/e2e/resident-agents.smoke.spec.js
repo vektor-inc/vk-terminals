@@ -2,6 +2,7 @@ const { test, expect } = require('@playwright/test');
 const fs = require('fs');
 const path = require('path');
 const { launchAppAndWait, closeApp, getFreePort } = require('./helpers/electron-app');
+const { seedResidents, readLaunches } = require('./helpers/resident-fake-cli');
 
 // @title 常駐エージェント（β）の定義管理
 // @check 隔離 HOME で CRUD・検証・永続化・キーボード操作を確認する。
@@ -349,11 +350,16 @@ test('プルダウンのモデルを保存して開き直す', async () => {
 
 // @title テンプレート追加のキーボード導線と停止登録
 // 実際のフォーカスの復帰と Esc の重なり順は Electron で確かめる。
+// 停止・再開の操作は AI を起動する指定でだけ出るため、偽の CLI を置いて起動する。
 test('テンプレート選択を Esc で閉じて操作元に戻り、選んだ1人を停止登録する', async () => {
   let running;
   try {
-    running = await launchAppAndWait({ port: await getFreePort(), prefix: 'resident-template-' });
-    const win = running.win;
+    running = await launchAppAndWait({
+      port: await getFreePort(), prefix: 'resident-template-', launchAi: true, isolatedProfile: true, env: { SHELL: '/bin/zsh' },
+      config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }),
+      seedHome: home => seedResidents(home, []),
+    });
+    const { win, tmpHome } = running;
     await win.locator('#settings-btn').click();
     await win.locator('.resident-open').click();
     const modal = win.locator('.resident-modal');
@@ -374,6 +380,17 @@ test('テンプレート選択を Esc で閉じて操作元に戻り、選んだ
     await expect(modal.locator('.settings-msg')).toContainText('1人追加しました');
     await expect(modal.locator('#resident-name')).toHaveValue('開発担当');
     await modal.locator('.resident-close').click();
-    await expect(win.locator('.resident-card').getByRole('button', { name: '開発担当を再開', exact: true })).toBeVisible();
+    await win.keyboard.press('Escape');
+    // 常駐の調停が停止状態を反映したあとでも、登録しただけでは CLI が一度も起動していない。
+    await expect.poll(async () => (await win.evaluate(() => window.VKIpc.invoke('resident-agents:states'))).filter(state => state.stopped && state.status === 'stopped').length).toBe(1);
+    const card = win.locator('.resident-card').filter({ has: win.locator('.resident-card-name', { hasText: '開発担当' }) });
+    await expect(card.locator('.resident-card-status')).toContainText('停止中');
+    const resume = card.getByRole('button', { name: '開発担当を再開', exact: true });
+    await expect(resume).toBeVisible();
+    expect(readLaunches(tmpHome)).toHaveLength(0);
+    // 利用者が「再開」を押して、初めて起動する。
+    await resume.click();
+    await expect.poll(() => readLaunches(tmpHome).length, { timeout: 60000 }).toBe(1);
+    await expect(card.getByRole('button', { name: '開発担当を停止', exact: true })).toBeVisible();
   } finally { if (running) await closeApp(running); }
 });

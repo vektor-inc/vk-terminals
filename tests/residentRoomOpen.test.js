@@ -34,7 +34,7 @@ function mount({ overlay, alreadyOpen }) {
   const context = vm.createContext({
     getComputedStyle: () => ({ display: 'flex', position: 'static' }),
     document, window: { VKInternalBrowserLayout: require('../utils/internalBrowserLayout'), VKResidentRoomLayout: require('../utils/residentRoomLayout') },
-    residentRoomColumn: column, ensureRoomColumn: () => column, roomSidebarPinned: false, roomSidebarFolded: false, roomBrowserHidden: false, roomPaneHidden: false,
+    residentRoomColumn: column, ensureRoomColumn: () => column, roomSidebarPinned: false, roomSidebarFolded: false, roomCallerDecidesFocus: false, roomBrowserHidden: false, roomPaneHidden: false,
     residentSidebar: null, setSidebarOpen() {}, isFocusLost: () => false,
     tree: { order: [] }, residentRoomView: view, paneFocusMode: alreadyOpen ? { resident: true, room: true } : null,
     residentHandoff: { noteDisplayChoice() {} }, terminals: {}, focusedPaneId: null,

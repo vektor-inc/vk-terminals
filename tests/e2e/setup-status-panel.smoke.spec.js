@@ -497,6 +497,7 @@ test('組み込みのオプションが無い起動（electron .）では、受�
         setupPaneRejected,
         panelElements: document.querySelectorAll('.setup-panel, .setup-band, .setup-main-area, .task-list-setup-link').length,
         rootChildren: Array.from(document.getElementById('root').children).map((c) => c.id || c.className),
+        roomColumnHidden: document.querySelector('.resident-room-column')?.hidden,
       };
     });
     expect(state.hasSetupKey).toBe(false);
@@ -504,8 +505,9 @@ test('組み込みのオプションが無い起動（electron .）では、受�
     expect(state.initialRejected).toBe(true);
     expect(state.setupPaneRejected).toBe(true);
     expect(state.panelElements).toBe(0);
-    // セットアップ用の要素は増えず、通常のサイドバー・グリッド・ブラウザだけ。
-    expect(state.rootChildren).toEqual(['sidebar', 'grid', 'internal-browser-sidebar']);
+    // セットアップ用の要素は増えず、通常のサイドバー・グリッド・ブラウザと、開くまで隠れた相談ルームの列（#816）だけ。
+    expect(state.rootChildren).toEqual(['sidebar', 'grid', 'resident-room-column', 'internal-browser-sidebar']);
+    expect(state.roomColumnHidden).toBe(true);
     // 「Orchestrator 停止中」の文言は従来のまま（セットアップ未完了の文言にならない）。
     const noticeText = await win.evaluate(() => document.querySelector('#task-list .task-list-stale')?.textContent || '');
     expect(noticeText).not.toContain('セットアップ');

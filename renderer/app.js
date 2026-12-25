@@ -537,6 +537,10 @@ function setRoomBrowserHidden(hidden) {
   VKIpc.send('internal-browser:session-open', hidden ? 'hidden' : true);
 }
 
+// 相談ルームや会話の横のペインを出し、呼び出し元がこの後フォーカスの行き先を決める間は true。
+// 幅のために左サイドバーを閉じても、中にあったフォーカスをメニューボタンへ寄り道させない。
+let roomCallerDecidesFocus = false;
+
 // 相談ルームの列の出し分けを反映する。閉じているときは null、左サイドバーの開閉で配置し直したときは 'relayout'。
 function syncRoomColumns(root) {
   const column = residentRoomColumn;
@@ -561,7 +565,7 @@ function syncRoomColumns(root) {
   const fold = window.VKResidentRoomLayout.shouldFoldSidebar({ ...state, sidebarWidth: getSidebarWidth() });
   if (sidebarOpen && fold && !roomSidebarPinned && !column.holdsSidebar) {
     roomSidebarFolded = true;
-    setSidebarOpen(false, { focusFirst: false, focusToggle: !!document.activeElement?.closest('#sidebar') });
+    setSidebarOpen(false, { focusFirst: false, focusToggle: !!document.activeElement?.closest('#sidebar'), focusDecidedByCaller: roomCallerDecidesFocus });
     return 'relayout';
   }
   if (!sidebarOpen && !fold && roomSidebarFolded) {
@@ -6213,7 +6217,9 @@ function showResidentRoom() {
   roomSidebarPinned = false;
   ensureRoomColumn()?.touch('room');
   if (paneFocusMode?.room) {
+    roomCallerDecidesFocus = true;
     syncInternalBrowserLayout();
+    roomCallerDecidesFocus = false;
     residentRoomView.focus();
     return;
   }
@@ -6232,7 +6238,9 @@ function showResidentRoom() {
   }
   focusedPaneId = null;
   residentRoomView.setVisible(true);
+  roomCallerDecidesFocus = true;
   render();
+  roomCallerDecidesFocus = false;
   residentRoomView.focus();
 }
 
@@ -6398,7 +6406,9 @@ function showRoomPane(paneId, { focus = true, automatic = false } = {}) {
   }
   focusedPaneId = paneId;
   const focusedBefore = focus ? null : captureRenderFocus();
+  roomCallerDecidesFocus = focus;
   render();
+  roomCallerDecidesFocus = false;
   restoreRenderFocus(focusedBefore);
   requestAnimationFrame(() => {
     fitAll();

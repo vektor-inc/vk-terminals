@@ -117,6 +117,7 @@ test('会話を広く表示は、隠れるものが画面に無ければ無効�
     paneFocusMode: { room: true, selectedId: 'p' }, terminals: { p: {} }, internalBrowserOpen: false,
     internalBrowserSidebar: f.document.createElement('aside'), preferredInternalBrowserWidth: 0,
     roomPaneHidden: false, roomSidebarPinned: false, roomSidebarFolded: false, sidebarOpen: false,
+    roomCallerDecidesFocus: false,
     getSidebarWidth: () => 0, setRoomBrowserHidden: noop, residentSidebar: null, requestAnimationFrame: noop,
     residentRoomView: { restorePosition: noop, setShownWorkPane: noop, setWide: value => { button = value; } },
   });
@@ -161,6 +162,7 @@ function room(t, options) {
     tree: { order: [], stashOrder: [] }, focusedPaneId: null, internalBrowserOpen: browserOpen,
     internalBrowserSidebar: document.createElement('aside'), preferredInternalBrowserWidth: 0,
     roomPaneHidden: false, roomSidebarPinned: false, roomSidebarFolded: false, sidebarOpen: true,
+    roomCallerDecidesFocus: false,
     getSidebarWidth: () => sidebarWidth, setRoomBrowserHidden: noop, residentSidebar: null,
     residentHandoff: { noteDisplayChoice: noop }, flushPendingLayoutUpdate: noop, resetGridSizing: noop,
     captureRenderFocus: () => null, restoreRenderFocus: noop, requestAnimationFrame: noop,
@@ -224,6 +226,20 @@ for (const [name, options, prepare] of [
     assert.equal(f.context.roomPaneHidden, true);
   });
 }
+
+test('816: 幅のために左サイドバーを閉じるとき、フォーカス先を呼び出し元が決める場合だけメニューボタンを経由させない', t => {
+  const decided = options => {
+    const f = room(t, { rootWidth: 900 }), seen = [];
+    const close = f.context.setSidebarOpen;
+    f.context.setSidebarOpen = (open, value) => { if (!open) seen.push(value.focusDecidedByCaller); close(open); };
+    options(f);
+    return seen;
+  };
+  // 利用者がペインを選んだ場合は、この後で端末の入力欄へ移す。
+  assert.deepEqual(decided(f => f.choose()), [true]);
+  // 窓の幅が変わった場合は、移す先を決める呼び出し元がない。
+  assert.deepEqual(decided(f => { f.column.touch('pane'); f.context.paneFocusMode.selectedId = 'p'; f.context.render(); }), [false]);
+});
 
 test('816: 自動の復旧で隠れたままのペインは、利用者が選ぶと左サイドバーを閉じて前に出る', t => {
   const f = room(t, { rootWidth: 900 });

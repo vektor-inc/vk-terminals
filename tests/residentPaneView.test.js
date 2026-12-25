@@ -106,7 +106,7 @@ function roomHarness(stashOrder) {
     ResidentPaneView: require('../renderer/residentPaneView'), terminals,
     tree: { order: [], stashOrder: stashOrder.slice() },
     paneFocusMode: { resident: true, room: true, selectedId: null, stashedIds: [], originalOrder: [] },
-    focusedPaneId: null, roomSidebarPinned: false, residentRoomColumn: null, residentHandoff: { noteDisplayChoice: noop },
+    focusedPaneId: null, roomSidebarPinned: false, roomCallerDecidesFocus: false, residentRoomColumn: null, residentHandoff: { noteDisplayChoice: noop },
     flushPendingLayoutUpdate: noop, resetGridSizing: noop, captureRenderFocus: () => null, restoreRenderFocus: noop,
     render: noop, requestAnimationFrame: noop, isFocusLost: () => false, residentRoomView: { focus: noop },
   });

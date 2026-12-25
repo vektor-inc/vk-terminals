@@ -85,7 +85,7 @@ test('0件のときは説明と追加の入口を出し、追加するとカー�
     const group = win.locator('#resident-agents');
     await expect(group).toBeVisible();
     await expect(group.locator('.sidebar-section-label')).toHaveText('常駐エージェント');
-    await expect(group.locator('.resident-agents-empty')).toHaveText('常駐エージェントはまだありません。名前・役割・ペルソナを決めると、専用のペインで動かし続けられます。');
+    await expect(group.locator('.resident-agents-empty')).toHaveText('常駐エージェントはまだありません。名前・役割・ペルソナを決めると、相談ルームで話しかけられます。');
     // 「使い方・ヘルプ」とタスク一覧の間に置く（ヘルプがあるときはその直後、タスク一覧の直前）。
     const order = await win.evaluate(() => Array.from(document.querySelectorAll('#sidebar-menu > *')).map(el => el.id));
     expect(order.indexOf('resident-agents')).toBeGreaterThan(order.indexOf('sidebar-settings'));
@@ -374,6 +374,7 @@ async function mountFakeSidebar(win, { state, pane, backgroundReason = '', agent
       openEditor: () => {},
       createHeader: (section, { controls = [] }) => { const header = document.createElement('div'); header.append(...controls); return { header }; },
       backgroundReason,
+      openRoom: () => { calls.room = (calls.room || 0) + 1; },
     });
     root.append(mount.section);
     window.__fake = { mount, calls, pane };
@@ -2125,7 +2126,7 @@ test('常駐の表示中にブラウザの広く表示へ入るとき、途中�
       window.__focusins = [];
       document.addEventListener('focusin', e => {
         const el = e.target;
-        window.__focusins.push(el.closest?.('.resident-card-pane') ? 'card' : el.closest?.('.pane') ? 'pane' : 'other');
+        window.__focusins.push(el.closest?.('.resident-card') ? 'card' : el.closest?.('.pane') ? 'pane' : 'other');
       }, true);
       enterInternalBrowserWide();
     });
@@ -2199,7 +2200,7 @@ const watchFocusins = win => win.evaluate(() => {
   document.addEventListener('focusin', e => {
     const el = e.target;
     const item = el.closest?.('.stash-item');
-    window.__focusins.push(el.closest?.('.resident-card-pane') ? 'card'
+    window.__focusins.push(el.closest?.('.resident-card') ? 'card'
       : item ? `stash:${item.dataset.id}:${el.className}`
       : el.closest?.('.pane') ? `pane:${el.closest('.pane').dataset.id}`
       : el.closest?.('[data-action="wide"]') ? 'wide' : 'other');
@@ -3529,7 +3530,7 @@ runGroup('E37', 'API追加時の入力先', 240_000);
 withApp('E05', () => launch([]), async ({ win }) => {
   // @title カード全体のクリック範囲と停止操作の分離
   // @check CSS の疑似要素による実際のヒット領域と hidden の表示を確認する。
-  await playwright.step('2行目からペインを開き、停止ボタンでは開かない', async () => {
+  await playwright.step('2行目から相談ルームを開き、停止ボタンでは開かない', async () => {
     await mountFakeSidebar(win, {
       state: { id: 'f1', status: 'running', termId: 't9' },
       backgroundReason: '裏で作業が動いています',
@@ -3540,12 +3541,12 @@ withApp('E05', () => launch([]), async ({ win }) => {
     await expect(target.locator('.resident-card-pane')).toHaveAttribute('aria-disabled', 'false');
     await win.evaluate(() => {
       window.__cardClicks = 0;
-      document.querySelector('#fake-sidebar-root .resident-card-pane').addEventListener('click', () => window.__cardClicks++);
+      document.querySelector('#fake-sidebar-root .resident-card-main').addEventListener('click', () => window.__cardClicks++);
     });
     const box = await target.locator('.resident-card-sub').boundingBox();
     await win.mouse.click(box.x + 8, box.y + box.height / 2);
     expect(await win.evaluate(() => window.__cardClicks)).toBe(1);
-    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(1);
+    expect(await win.evaluate(() => window.__fake.calls.room)).toBe(1);
     // 疑似要素より状態文字が手前にあり、理由を表示でき、その座標からも開ける。
     await win.evaluate(() => {
       window.__fake.pane.backgroundWorkRunning = true;
@@ -3561,11 +3562,11 @@ withApp('E05', () => launch([]), async ({ win }) => {
     const statusBox = await status.boundingBox();
     await win.mouse.click(statusBox.x + statusBox.width / 2, statusBox.y + statusBox.height / 2);
     expect(await win.evaluate(() => window.__cardClicks)).toBe(2);
-    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(2);
+    expect(await win.evaluate(() => window.__fake.calls.room)).toBe(2);
     await target.locator('.resident-card-toggle').click();
     await expect.poll(async () => (await confirmations(win)).length).toBe(1);
     expect(await win.evaluate(() => window.__cardClicks)).toBe(2);
-    expect(await win.evaluate(() => window.__fake.calls.shown)).toBe(2);
+    expect(await win.evaluate(() => window.__fake.calls.room)).toBe(2);
     const settings = win.locator('#fake-sidebar-root .resident-agents-settings');
     await settings.evaluate(el => { el.hidden = true; });
     await expect(settings).toHaveCSS('display', 'none');

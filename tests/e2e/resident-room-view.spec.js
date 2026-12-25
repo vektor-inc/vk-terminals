@@ -1046,11 +1046,14 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
       const rect = selector => document.querySelector(selector).getBoundingClientRect().toJSON();
       const compose = document.querySelector('.resident-room-compose'), style = getComputedStyle(compose);
       const hint = document.querySelector('#resident-room-hint'), range = document.createRange(); range.selectNodeContents(hint);
+      const input = document.querySelector('#resident-room-input'), inputStyle = getComputedStyle(input);
       return { viewportBottom: window.innerHeight, roomBottom: rect('.resident-room').bottom,
         sendBottom: rect('.resident-room-compose > .resident-room-actions button').bottom,
         hintLines: new Set([...range.getClientRects()].map(r => r.top)).size,
         paddingTop: parseFloat(style.paddingTop), paddingBottom: parseFloat(style.paddingBottom), gap: parseFloat(style.rowGap),
         actionsMarginTop: parseFloat(getComputedStyle(compose.lastElementChild).marginTop),
+        focusVisible: input.matches(':focus-visible'),
+        focusExtent: parseFloat(inputStyle.outlineWidth) + parseFloat(inputStyle.outlineOffset),
         inputHintGap: rect('#resident-room-hint').top - rect('#resident-room-input').bottom,
         hintActionsGap: rect('.resident-room-compose > .resident-room-actions').top - rect('#resident-room-hint').bottom };
     });
@@ -1079,8 +1082,13 @@ test('#787: 狭い窓の常駐見出し・相談入力と候補の位置', async
       expect.soft(geometry.sendBottom, status).toBeLessThanOrEqual(geometry.roomBottom);
       expect.soft(geometry.sendBottom, `${status}: 窓の下端`).toBeLessThanOrEqual(geometry.viewportBottom);
       expect.soft(geometry.gap, status).toBe(12);
-      expect.soft(geometry.inputHintGap, status).toBe(12);
+      // #787 U38: 補足は入力欄へ近づけ、外側4pxのフォーカス枠とは重ねない。
+      expect.soft(geometry.inputHintGap, status).toBe(8);
       expect.soft(geometry.hintActionsGap, status).toBe(12);
+      expect.soft(geometry.hintActionsGap, status).toBeGreaterThan(geometry.inputHintGap);
+      expect(geometry.focusVisible, status).toBe(true);
+      expect(geometry.focusExtent, status).toBe(4);
+      expect.soft(geometry.inputHintGap, status).toBeGreaterThan(geometry.focusExtent);
       await win.screenshot({ path: testInfo.outputPath(`room-guide-600-${status}.png`) });
     }
     // 低い窓への規則が661px以上へ漏れず、入力欄の内外の間隔が従来どおりになる。

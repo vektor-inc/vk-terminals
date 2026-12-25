@@ -40,6 +40,7 @@
    ========================================================================== */
 @media (max-height: 660px) {
   .resident-room-compose { padding-top: 12px; padding-bottom: 12px; }
+  .resident-room-compose > .resident-room-hint { margin-top: -4px; }
   .resident-room-compose > .resident-room-actions { margin-top: 0; }
 }
 .resident-room-options { position: absolute; bottom: 100%; left: 0; right: 0; max-height: 220px; overflow: auto; background: #161b22; border: 1px solid #8b949e; border-radius: 6px; z-index: 2; padding: 12px; }

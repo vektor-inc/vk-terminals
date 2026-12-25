@@ -39,8 +39,36 @@ for (const engine of ['claude', 'codex']) {
       await input.fill('@相談');
       await room.getByRole('option', { name: '相談役A', exact: true }).click();
       await expect(input).toHaveValue('@相談役A ');
+      // ボタン・ドロップ・画像だけの貼り付けを、隔離HOMEの実際の取り込み経路へ通す。
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAUElEQVR4nO3PsQkAAAzDsPz/dHpFliLwbFCaTBvvu94DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAAcuOzw4j9XSHcAAAAASUVORK5CYII=', 'base64');
+      await room.locator('input[type="file"]').setInputFiles({ name: 'screenshot.png', mimeType: 'image/png', buffer: png });
+      await expect(room.locator('.resident-room-draft-image')).toHaveCount(1);
+      for (const kind of ['drop', 'paste']) {
+        await room.locator(kind === 'drop' ? '.resident-room-detail' : 'textarea').evaluate((node, [kind, encoded]) => {
+          const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+          const transfer = new DataTransfer(); transfer.items.add(new File([bytes], 'clipboard.png', { type: 'image/png' }));
+          const event = kind === 'drop' ? new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }) : new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer });
+          node.dispatchEvent(event);
+        }, [kind, png.toString('base64')]);
+        await expect(room.locator('.resident-room-draft-image')).toHaveCount(2);
+        await room.getByRole('button', { name: '画像2（clipboard.png）の添付を取り消す', exact: true }).click();
+        await expect(room.locator('.resident-room-draft-image')).toHaveCount(1);
+      }
       await input.fill('@相談役A 人からの相談です'); await room.getByRole('button', { name: '送信', exact: true }).click();
       await expect(room.locator('article')).toHaveCount(1);
+      const postedImage = room.getByRole('button', { name: '画像1（screenshot.png）を拡大', exact: true });
+      await expect(postedImage.locator('img')).toBeVisible();
+      await postedImage.click();
+      await expect(win.getByRole('dialog', { name: '添付画像の拡大' }).locator('img')).toBeVisible();
+      await win.keyboard.press('Escape'); await expect(postedImage).toBeFocused();
+      // 常駐にも画像の場所が返ることを偽CLIの実際のMCP経由で確かめる。
+      const imageResults = path.join(tmpHome, 'room-results.json'); fs.rmSync(imageResults, { force: true });
+      const imageThread = await win.evaluate(async () => (await VKIpc.invoke('resident-room:list')).threads[0].id);
+      fs.writeFileSync(path.join(tmpHome, 'trigger.json'), JSON.stringify({ as: '相談役A', steps: [{ tool: 'read_room_thread', args: { thread: imageThread } }] }));
+      let readImages;
+      await expect.poll(() => { try { readImages = JSON.parse(fs.readFileSync(imageResults, 'utf8')); return readImages[1]?.body?.messages?.[0]?.attachments?.[0]?.path; } catch { return null; } }).toBeTruthy();
+      expect(readImages[1].body.messages[0].attachments[0].path.startsWith(path.join(tmpHome, '.vk-terminals/resident-agents/room-attachments') + path.sep)).toBe(true);
+
       await expect.poll(() => readJsonLines(path.join(tmpHome, 'room-received.jsonl')).some(item => item.name === '相談役A' && item.text.includes('人からの相談です')), { timeout: 60000 }).toBe(true);
       await run('調査の返事です', true);
       await expect(room.locator('article')).toHaveCount(2, { timeout: 30000 });

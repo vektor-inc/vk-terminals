@@ -41,6 +41,33 @@ function fixture(saved = null, overrides = {}) {
   });
   return { view, nodes, pending, handlers, sent, doc, tick: () => intervalCallback(), counters: () => ({ ticks, cleared }) };
 }
+
+test('画像の読み込み中にスレッドを切り替えても、取り込み先と文章の下書きを保持する', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  const input = f.nodes.find(n => n.tag === 'textarea');
+  let finish;
+  const file = { name: 'screen.png', size: 10, arrayBuffer: () => new Promise(resolve => { finish = resolve; }) };
+  let prevented = false;
+  await input.fire('paste', { clipboardData: { getData: () => '', files: [file] }, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(f.nodes.find(n => n.tag === 'button' && n.textContent === '送信').attrs['aria-disabled'], 'true');
+  await f.nodes.find(n => n.dataset.threadId === 'b').fire('click'); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('b') });
+  input.value = 'Bの下書き'; await input.fire('input');
+  finish(new ArrayBuffer(10)); await pause();
+  const pending = f.pending.find(item => item.name === 'resident-room:attachment-import');
+  f.pending.splice(f.pending.indexOf(pending), 1);
+  assert.equal(pending.value.thread, 'a');
+  pending.resolve({ ok: true, attachment: { id: 'image-a', name: 'screen.png', thumbnail: 'data:image/png;base64,AA==' } }); await pause();
+  assert.equal(input.value, 'Bの下書き');
+  await f.nodes.find(n => n.dataset.threadId === 'a').fire('click'); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  assert.ok(f.nodes.some(n => n.tag === 'button' && n.attrs['aria-label'] === '画像1（screen.png）の添付を取り消す'));
+});
 const pause = () => new Promise(resolve => setTimeout(resolve, 110));
 test('表示中だけ5秒の再確認を持ち、閉じた後の読み取りは画面へ反映しない', async () => {
   const f = fixture(); f.view.setVisible(true); f.view.setVisible(true);

@@ -1,0 +1,144 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { inspectImage, imageName } = require('../utils/residentRoomImageHeader');
+const { createRoomAttachments } = require('../utils/residentRoomAttachments');
+const { createRoomFiles, validateThread } = require('../utils/residentRoomFiles');
+const { createResidentRoom } = require('../utils/residentRoom');
+const { composeNewMessages } = require('../utils/residentRoomText');
+
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAUElEQVR4nO3PsQkAAAzDsPz/dHpFliLwbFCaTBvvu94DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAAcuOzw4j9XSHcAAAAASUVORK5CYII=', 'base64');
+const thread = '00000000-0000-4000-8000-000000000001';
+const message = { seq: 1, at: 1000, author: { kind: 'human', name: '利用者' }, text: '画像です' };
+async function fixture(t, options = {}) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'vkt-attachments-test-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const attachments = createRoomAttachments(directory, { decode: async bytes => ({ ...inspectImage(bytes), thumbnail: PNG.toString('base64') }), ...options });
+  await attachments.initialize();
+  const add = (name = 'screen.png', target = null, bytes = PNG) => attachments.import({ name, thread: target, existing: [], bytes });
+  return { directory, attachments, add, folder: path.join(directory, 'resident-agents/room-attachments') };
+}
+
+test('画像の先頭・寸法・バイト数を検査し、拡張子では形式を決めない', () => {
+  assert.deepEqual(inspectImage(PNG), { width: 64, height: 64, format: 'png' });
+  for (const bytes of [Buffer.from('not an image'), PNG.subarray(0, 20), Buffer.alloc(10 * 1024 * 1024 + 1)]) assert.throws(() => inspectImage(bytes));
+  const oversized = Buffer.from(PNG); oversized.writeUInt32BE(32000001, 16);
+  assert.throws(() => inspectImage(oversized), /画素/);
+  const jpeg = Buffer.from([255, 216, 255, 192, 0, 8, 8, 0, 2, 0, 3, 0]);
+  assert.equal(inspectImage(jpeg).format, 'jpeg');
+  assert.throws(() => inspectImage(jpeg.subarray(0, 8)));
+  assert.equal(imageName('a\n\u202e\u200b<|/\\`b.png'), 'ab.png');
+});
+
+test('復号失敗した画像は保存しない。renderer のローカルパスを受け付けない', async t => {
+  const f = await fixture(t, { decode: async () => { throw new Error('decode rejected'); } });
+  await assert.rejects(f.add(), /decode rejected/);
+  await assert.rejects(f.attachments.import({ thread: null, path: '/etc/passwd', existing: [] }));
+  assert.deepEqual(await fs.readdir(f.folder), []);
+});
+
+test('4枚・20 MB・保存全体の上限は main 側の状態で決め、申告の枚数を信頼しない', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 4; i++) await f.add('ignored.pdf');
+  await assert.rejects(f.add(), /4枚/);
+  const large = Buffer.concat([PNG, Buffer.alloc(10 * 1024 * 1024 - PNG.length)]);
+  await f.add('one.png', thread, large); await f.add('two.png', thread, large);
+  await assert.rejects(f.add('three.png', thread), /20 MB/);
+  const limited = await fixture(t, { quota: 100 });
+  await assert.rejects(limited.add(), /512 MB/);
+});
+
+test('画像の公開・撤回・再送、対応表の欠損と旧版の本文書き換えを安全に扱う', async t => {
+  const f = await fixture(t), image = await f.add('a\n\u202eb.png');
+  assert.equal(image.name, 'ab.png');
+  assert.equal((await fs.stat(f.folder)).mode & 0o777, 0o700);
+  assert.equal((await fs.stat(path.join(f.folder, image.id + '.png'))).mode & 0o777, 0o600);
+  const binding = await f.attachments.bind(thread, message, [image.id], null);
+  await assert.rejects(f.attachments.cancel(image.id), /送信中/);
+  assert.equal((await f.attachments.resident(thread, message))[0].path, path.join(f.folder, image.id + '.png'));
+  await binding.rollback();
+  assert.deepEqual(await f.attachments.list(thread, message), []);
+  const retried = await f.attachments.bind(thread, message, [image.id], null); retried.commit();
+  await f.attachments.cancel(image.id);
+  assert.equal((await f.attachments.image(thread, message, image.id, false)).ok, true);
+  assert.deepEqual(await f.attachments.list(thread, { ...message, text: '旧版で別の発言に変更' }), []);
+  await fs.unlink(path.join(f.folder, image.id + '.png'));
+  assert.equal((await f.attachments.image(thread, message, image.id, false)).missing, true);
+  await fs.writeFile(path.join(f.folder, `${thread}-1.binding.json`), '{broken');
+  assert.deepEqual(await f.attachments.list(thread, message), []);
+});
+
+test('画像のシンボリックリンク・緩い権限・別スレッドの下書きを拒否する', async t => {
+  const f = await fixture(t), image = await f.add();
+  await assert.rejects(f.attachments.bind(thread, message, [image.id], thread));
+  const binding = await f.attachments.bind(thread, message, [image.id], null); binding.commit();
+  const file = path.join(f.folder, image.id + '.png');
+  await fs.chmod(file, 0o644);
+  assert.equal((await f.attachments.image(thread, message, image.id, true)).ok, false);
+  await fs.unlink(file); await fs.symlink('/etc/passwd', file);
+  assert.equal((await f.attachments.image(thread, message, image.id, true)).ok, false);
+});
+
+test('掃除は24時間経過した未送信画像だけ。参照表が壊れていれば消さない', async t => {
+  let clock = 1000;
+  const f = await fixture(t, { now: () => clock });
+  const sent = await f.add(), draft = await f.add();
+  const binding = await f.attachments.bind(thread, message, [sent.id], null); binding.commit();
+  clock += 86400001;
+  const restarted = createRoomAttachments(f.directory, { now: () => clock }); await restarted.initialize();
+  await assert.rejects(fs.stat(path.join(f.folder, draft.id + '.png')), { code: 'ENOENT' });
+  assert.ok(await fs.stat(path.join(f.folder, sent.id + '.png')));
+  // 対応表だけを失っても、画像側の公開の印で送信済みを保護する。
+  await fs.unlink(path.join(f.folder, `${thread}-1.binding.json`));
+  await createRoomAttachments(f.directory, { now: () => clock }).initialize();
+  assert.ok(await fs.stat(path.join(f.folder, sent.id + '.png')));
+  const held = await f.add(); clock += 86400001;
+  await fs.writeFile(path.join(f.folder, `${thread}-1.binding.json`), '{}');
+  await createRoomAttachments(f.directory, { now: () => clock }).initialize();
+  assert.ok(await fs.stat(path.join(f.folder, held.id + '.png')));
+});
+
+test('発言の保存に失敗したら画像の対応表を撤回し、下書きを再送できる', async t => {
+  const f = await fixture(t), files = createRoomFiles(f.directory);
+  const save = files.save;
+  let rejectSave = true;
+  files.save = (...args) => rejectSave ? Promise.reject(new Error('disk failure')) : save(...args);
+  const room = createResidentRoom({ files, attachments: f.attachments, listDefinitions: () => ({ agents: [] }), isStopped: () => false, canDeliver: async () => ({ ok: false }), deliver: async () => ({}), maxRounds: () => 10, autoPump: false, warn() {} });
+  t.after(async () => { await room.close(); files.releaseOwnership(); });
+  const image = await f.add();
+  const post = () => room.post({ author: { kind: 'human' }, text: '画像です', attachmentIds: [image.id] });
+  assert.equal((await post()).ok, false);
+  assert.equal((await fs.readdir(f.folder)).filter(name => name.endsWith('.binding.json')).length, 0);
+  rejectSave = false;
+  const response = await post(); assert.equal(response.ok, true);
+  assert.equal((await room.readFull(response.thread)).thread.messages[0].attachments.length, 1);
+});
+
+test('投稿は既存の発言形式を保ち、画像だけの投稿は要返事がある場合に限る', async t => {
+  const f = await fixture(t), files = createRoomFiles(f.directory);
+  const room = createResidentRoom({ files, attachments: f.attachments, listDefinitions: () => ({ agents: [{ id: 'a', name: '担当' }] }), isStopped: () => false, canDeliver: async () => ({ ok: false }), deliver: async () => ({}), maxRounds: () => 10, autoPump: false });
+  t.after(async () => { await room.close(); files.releaseOwnership(); });
+  const image = await f.add();
+  assert.equal((await room.post({ author: { kind: 'human' }, text: '', attachmentIds: [image.id] })).ok, false);
+  const first = await room.post({ author: { kind: 'resident', id: 'a', name: '担当' }, text: '見せてください', awaitUserReply: true });
+  // 新規入力の画像を取り消して、スレッドに属する画像を取り込む。
+  await f.attachments.cancel(image.id);
+  const replyImage = await f.add('reply.png', first.thread);
+  const reply = await room.post({ author: { kind: 'human' }, threadId: first.thread, text: '', attachmentIds: [replyImage.id] });
+  assert.equal(reply.ok, true);
+  const disk = await files.read(first.thread); validateThread(disk, first.thread);
+  assert.equal(disk.version, 1); assert.equal(disk.messages[1].text, '（画像添付）'); assert.equal(disk.messages[1].attachments, undefined);
+  const resident = await room.readForResident(first.thread);
+  assert.ok(resident.messages[1].attachments[0].path.endsWith('.png'));
+  await fs.writeFile(path.join(f.folder, `${first.thread}-2.binding.json`), '{bad');
+  assert.equal((await room.readFull(first.thread)).thread.messages[1].text, '（画像添付）');
+});
+
+test('配達文は本文を切っても画像の案内を4000文字以内に残す', () => {
+  const output = composeNewMessages({ thread: { id: thread }, messages: [{ ...message, text: '長'.repeat(10000), attachments: [{ id: 'dummy' }] }] });
+  assert.ok(Array.from(output.text).length <= 4000);
+  assert.match(output.text, /画像が 1 枚あります/); assert.match(output.text, /attachments の path/);
+});

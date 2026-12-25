@@ -1,3 +1,8 @@
+// 配布版の実行ファイルでも、アプリ本体の初期化前に画像専用の処理へ分岐する。
+if (process.argv[1] === '--vkt-room-image-decoder') {
+  require('./utils/residentRoomImageDecoder');
+  return;
+}
 const { publicPaneStates } = require('./renderer/statusState');
 const { createLatestStateWriter } = require('./utils/stateFileWriter');
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
@@ -928,6 +933,7 @@ async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSub
 let visibleResidentRoom = null;
 const residentRoom = require('./utils/residentRoom').createResidentRoom({
   files: require('./utils/residentRoomFiles').createRoomFiles(DATA_DIR),
+  attachments: require('./utils/residentRoomAttachments').createRoomAttachments(DATA_DIR),
   workPaneState: key => residentWorkPanes.state(key),
   responseReader: require('./utils/residentRoomNoReply').createResponseReader(),
   conversation: id => residentRuntime?.states().find(state => state.id === id) || null,
@@ -4362,11 +4368,23 @@ ipcMain.handle('resident-room:read', (event, threadId) => {
   assertResidentDefinitionSender(event);
   return residentRoom.readFull(threadId);
 });
+ipcMain.handle('resident-room:attachment-import', (event, request) => {
+  assertResidentDefinitionSender(event);
+  return residentRoom.importAttachment(request);
+});
+ipcMain.handle('resident-room:attachment-cancel', (event, id) => {
+  assertResidentDefinitionSender(event);
+  return residentRoom.cancelAttachment(id);
+});
+ipcMain.handle('resident-room:attachment-image', (event, request) => {
+  assertResidentDefinitionSender(event);
+  return residentRoom.attachmentImage(request);
+});
 ipcMain.handle('resident-room:post', (event, request) => {
   assertResidentDefinitionSender(event);
   const valid = request && typeof request === 'object' && typeof request.text === 'string' && (request.threadId === undefined || request.threadId === null || typeof request.threadId === 'string');
   if (!valid) return { ok: false, reason: 'message-invalid', message: '入力の形が正しくありません。text に文章、threadId にスレッド ID（新しいスレッドなら省略）を指定してください。' };
-  return residentRoom.post({ author: { kind: 'human' }, threadId: request.threadId ?? undefined, text: request.text });
+  return residentRoom.post({ author: { kind: 'human' }, threadId: request.threadId ?? undefined, text: request.text, attachmentIds: request.attachmentIds });
 });
 ipcMain.handle('resident-room:stop', (event, threadId) => {
   assertResidentDefinitionSender(event);

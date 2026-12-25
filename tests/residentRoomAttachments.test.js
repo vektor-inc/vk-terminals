@@ -359,12 +359,12 @@ test('#817 スレッドの削除で、送信済みと下書きの画像・対応
   const sent = await f.add('sent.png'); (await f.attachments.bind(thread, message, [sent.id], null)).commit();
   const draft = await f.add('draft.png', thread);
   const kept = await f.add('kept.png'); await (await f.attachments.bind(other, message, [kept.id], null)).commit();
-  await f.attachments.removeThread(thread);
+  await (await f.attachments.prepareRemoval(thread)).commit();
   const names = await fs.readdir(f.folder);
   for (const id of [sent.id, draft.id, thread]) assert.equal(names.some(name => name.includes(id)), false, id);
   assert.equal((await f.attachments.image(other, message, kept.id, false)).ok, true);
   assert.deepEqual((await f.attachments.draftList()).map(item => item.id), []);
-  await assert.rejects(f.attachments.removeThread('../x'), /invalid/);
+  await assert.rejects(f.attachments.prepareRemoval('../x'), /invalid/);
 });
 
 test('#817 削除したスレッドは、画像を含めて再起動後も戻らない。画像を消せないときは削除に失敗する', async t => {
@@ -382,12 +382,120 @@ test('#817 削除したスレッドは、画像を含めて再起動後も戻ら
   const posted = await app.room.post({ author: { kind: 'human' }, text: '@担当 画像', attachmentIds: [uploaded.attachment.id] });
   const binding = path.join(f.folder, `${posted.thread}-1.binding.json`);
   const original = await fs.readFile(binding);
+  const draft = await app.room.importAttachment({ thread: posted.thread, name: 'b.png', bytes: PNG });
   await fs.writeFile(binding, '{broken');
   assert.equal((await app.room.remove(posted.thread)).reason, 'delete-failed');
   assert.equal((await app.room.list()).threads.length, 1);
+  assert.deepEqual((await app.room.list()).draftAttachments.map(item => item.id), [draft.attachment.id]);
   await fs.writeFile(binding, original);
   assert.equal((await app.room.remove(posted.thread)).ok, true);
   assert.equal((await fs.readdir(f.folder)).some(name => name.includes(posted.thread) || name.includes(uploaded.attachment.id)), false);
   app.files.releaseOwnership(); app = build();
   assert.deepEqual((await app.room.list()).threads, []);
+});
+
+// 相談ルームと添付を、実際の保存先で組み合わせる。
+async function roomWithAttachments(t, f, { decode, now } = {}) {
+  const files = createRoomFiles(f.directory, { worker: false });
+  const attachments = createRoomAttachments(f.directory, { decode: decode || (async bytes => ({ ...inspectImage(bytes), thumbnail: PNG.toString('base64') })), ...(now ? { now } : {}), warn: () => {} });
+  const room = createResidentRoom({ files, attachments, listDefinitions: () => ({ agents: [{ id: 'a', name: '担当' }] }), isStopped: () => false, canDeliver: async () => ({ ok: false }), deliver: async () => ({ status: 'not-sent' }), maxRounds: () => 10, autoPump: false, warn: () => {} });
+  t.after(() => files.releaseOwnership());
+  await room.list();
+  return { files, attachments, room };
+}
+// 送信済みの画像 1 枚と下書き 1 枚を持つスレッドを作る。
+async function threadWithImages(app) {
+  const uploaded = await app.room.importAttachment({ thread: null, name: 'sent.png', bytes: PNG });
+  const posted = await app.room.post({ author: { kind: 'human' }, text: '@担当 画像', attachmentIds: [uploaded.attachment.id] });
+  const draft = await app.room.importAttachment({ thread: posted.thread, name: 'draft.png', bytes: PNG });
+  return { thread: posted.thread, sent: uploaded.attachment.id, draft: draft.attachment.id };
+}
+const namesWith = async (f, ...ids) => (await fs.readdir(f.folder)).filter(name => ids.some(id => name.includes(id)));
+
+test('#817 本文を消せないときは、添付と下書きを残し、削除の記録も残さない', async t => {
+  const f = await fixture(t), app = await roomWithAttachments(t, f);
+  const made = await threadWithImages(app);
+  const blocker = path.join(f.directory, 'resident-agents', `room-${made.thread}.json.blocked.tmp`);
+  await fs.mkdir(blocker, { mode: 0o700 });
+  assert.equal((await app.room.remove(made.thread)).reason, 'delete-failed');
+  assert.equal((await app.room.attachmentImage({ thread: made.thread, seq: 1, id: made.sent, full: true })).ok, true);
+  assert.deepEqual((await app.room.list()).draftAttachments.map(item => item.id), [made.draft]);
+  assert.equal((await fs.readdir(f.folder)).some(name => name.endsWith('.removal.json')), false);
+});
+
+test('#817 本文を消したあとで消せなかった画像は、記録から周期の確認で消し直す', async t => {
+  let time = 1000;
+  const f = await fixture(t), app = await roomWithAttachments(t, f, { now: () => time });
+  const made = await threadWithImages(app);
+  const blocker = path.join(f.folder, made.sent + '.thumb');
+  await fs.unlink(blocker); await fs.mkdir(blocker, { mode: 0o700 });
+  assert.equal((await app.room.remove(made.thread)).ok, true);
+  assert.ok((await fs.readdir(f.folder)).includes(made.thread + '.removal.json'));
+  await fs.rmdir(blocker);
+  time += 60000; await app.room.pump();
+  assert.deepEqual(await namesWith(f, made.thread, made.sent, made.draft), []);
+});
+
+for (const exists of [true, false]) test(`#817 中断した削除の記録は、起動時に本文が${exists ? '残っていれば捨てる' : '無ければ消し直す'}`, async t => {
+  const f = await fixture(t), app = await roomWithAttachments(t, f);
+  const made = await threadWithImages(app);
+  await app.attachments.prepareRemoval(made.thread);
+  if (!exists) await app.files.remove(made.thread);
+  app.files.releaseOwnership();
+  const next = await roomWithAttachments(t, f);
+  assert.equal((await fs.readdir(f.folder)).some(name => name.endsWith('.removal.json')), false);
+  if (exists) assert.equal((await next.room.attachmentImage({ thread: made.thread, seq: 1, id: made.sent, full: true })).ok, true);
+  else assert.deepEqual(await namesWith(f, made.thread, made.sent), []);
+});
+
+test('#817 公開済みの画像は、管理情報のスレッド ID で削除の対象にする', async t => {
+  const f = await fixture(t), app = await roomWithAttachments(t, f);
+  const made = await threadWithImages(app);
+  const meta = JSON.parse(await fs.readFile(path.join(f.folder, made.sent + '.json')));
+  assert.deepEqual([meta.thread, meta.seq], [made.thread, 1]);
+  await fs.unlink(path.join(f.folder, `${made.thread}-1.binding.json`));
+  assert.equal((await app.room.remove(made.thread)).ok, true);
+  assert.deepEqual(await namesWith(f, made.sent), []);
+});
+
+test('#817 所属を持たない以前の管理情報は読め、起動時に対応表から補って削除の対象にする', async t => {
+  const f = await fixture(t), app = await roomWithAttachments(t, f);
+  const made = await threadWithImages(app);
+  const file = path.join(f.folder, made.sent + '.json');
+  const { thread: _thread, seq: _seq, ...legacy } = JSON.parse(await fs.readFile(file));
+  await fs.writeFile(file, JSON.stringify(legacy));
+  app.files.releaseOwnership();
+  const next = await roomWithAttachments(t, f);
+  assert.equal((await next.room.attachmentImage({ thread: made.thread, seq: 1, id: made.sent, full: true })).ok, true);
+  assert.equal(JSON.parse(await fs.readFile(file)).thread, made.thread);
+  await fs.unlink(path.join(f.folder, `${made.thread}-1.binding.json`));
+  assert.equal((await next.room.remove(made.thread)).ok, true);
+  assert.deepEqual(await namesWith(f, made.sent), []);
+});
+
+for (const first of ['取り込み', '削除']) test(`#817 添付の取り込みと削除は順番に行う（${first}が先）`, async t => {
+  let release, started = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  let hold = false;
+  const f = await fixture(t), app = await roomWithAttachments(t, f, { decode: async bytes => {
+    if (hold) { started = true; await gate; }
+    return { ...inspectImage(bytes), thumbnail: PNG.toString('base64') };
+  } });
+  const { thread: id } = await app.room.post({ author: { kind: 'human' }, text: '相談' });
+  const load = () => app.room.importAttachment({ thread: id, name: 'a.png', bytes: PNG });
+  if (first === '取り込み') {
+    hold = true;
+    const importing = load();
+    while (!started) await new Promise(resolve => setTimeout(resolve, 2));
+    const removing = app.room.remove(id);
+    release();
+    assert.equal((await importing).ok, true);
+    assert.equal((await removing).ok, true);
+  } else {
+    const removing = app.room.remove(id), importing = load();
+    assert.equal((await removing).ok, true);
+    assert.equal((await importing).reason, 'thread-not-found');
+  }
+  assert.deepEqual(await fs.readdir(f.folder), []);
+  assert.deepEqual((await app.room.list()).draftAttachments, []);
 });

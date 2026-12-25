@@ -239,9 +239,61 @@ test('#817 一時停止中も「返事を書く」を出し、押すと「再開
   const announcements = [], f = fixture(null, { announce: text => announcements.push(text) });
   const question = { seq: 1, at: 1, author: { kind: 'resident', id: 'r', name: 'ハル' }, text: '質問', mentions: [], awaitUserReply: true, userReplyState: 'waiting' };
   await openThread(f, listing, { ...thread('a'), messages: [question], stopped: true });
+  const resume = byClass(f, 'resident-room-paused').children[1], classes = new Set();
+  resume.classList = { add: name => classes.add(name), remove: name => classes.delete(name), toggle() {} };
   await f.nodes.find(n => n.tag === 'button' && n.textContent === 'ハルに返事を書く').fire('click');
-  assert.equal(f.doc.activeElement, byClass(f, 'resident-room-paused').children[1]);
+  assert.equal(f.doc.activeElement, resume);
+  assert.deepEqual([...classes], ['is-guided'], '案内先に枠を付ける');
+  await resume.fire('blur');
+  assert.deepEqual([...classes], [], 'フォーカスが外れたら枠を外す');
   assert.ok(announcements.includes('一時停止中です。再開すると返事を書けます。'));
+  f.view.setVisible(false);
+});
+
+// 応答を待っている依頼を、順序に関係なく取り出して返す。
+async function answerNamed(f, name, response) {
+  const index = f.pending.findIndex(item => item.name === name);
+  assert.notEqual(index, -1, name);
+  f.pending.splice(index, 1)[0].resolve(response); await pause();
+}
+
+test('#817 削除: 削除前に取り始めた一覧が後から届いても、消した行は戻らない', async () => {
+  const f = fixture();
+  await openThread(f);
+  const [, deleteItem] = actionItems(f);
+  const deleting = deleteItem.fire('click'); await pause();
+  await f.nodes.find(n => n.dataset.threadId === 'b').fire('click'); await pause();
+  assert.deepEqual(f.pending.map(item => item.name), ['resident-room:delete', 'resident-room:list']);
+  await answerNamed(f, 'resident-room:delete', { ok: true }); await deleting;
+  await answerNamed(f, 'resident-room:list', listing);
+  assert.equal(f.nodes.some(n => n.dataset.threadId === 'a' && n.parentNode), false);
+  f.view.setVisible(false);
+});
+
+test('#817 削除: しまっている間に成功しても、本文と入力欄の内容を残さない', async () => {
+  const f = fixture();
+  await openThread(f, listing, thread('a', '消える本文'));
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = 'Aの下書き'; await input.fire('input');
+  const [, deleteItem] = actionItems(f);
+  const deleting = deleteItem.fire('click'); await pause();
+  f.view.setVisible(false);
+  await answerNamed(f, 'resident-room:delete', { ok: true }); await deleting;
+  const attached = node => !!node && (node.className === 'resident-room' || attached(node.parentNode));
+  assert.equal(f.nodes.some(n => n.textContent === '消える本文' && attached(n)), false);
+  assert.equal(input.value, '');
+});
+
+test('#817 削除: 削除のあとに届いた添付の取り込みの応答は反映しない', async () => {
+  const announcements = [], f = fixture(null, { announce: text => announcements.push(text) });
+  await openThread(f);
+  const input = f.nodes.find(n => n.tag === 'textarea');
+  const file = { name: 'screen.png', size: 10, arrayBuffer: async () => new ArrayBuffer(10) };
+  await input.fire('paste', { clipboardData: { getData: () => '', files: [file] }, preventDefault() {} }); await pause();
+  const [, deleteItem] = actionItems(f);
+  const deleting = deleteItem.fire('click'); await pause();
+  await answerNamed(f, 'resident-room:delete', { ok: true }); await deleting;
+  await answerNamed(f, 'resident-room:attachment-import', { ok: true, attachment: { id: 'image-a', name: 'screen.png', thumbnail: 'data:image/png;base64,AA==' } });
+  assert.equal(announcements.some(text => text.startsWith('画像を ')), false);
   f.view.setVisible(false);
 });
 

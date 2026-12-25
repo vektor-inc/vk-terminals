@@ -445,6 +445,27 @@ test('A1: 本文のスクロール位置・末尾追従を復元する', async (
 // @title タイトルと作業ペインの一覧はキーで操作して閉じられる
 // @step 会話のタイトルを押してスレッド一覧を開き、下キーで移動してから Esc で閉じる。
 // @check 選択中のスレッドにフォーカスがあり、一覧は列の内側に収まり、閉じるとタイトルへフォーカスが戻る。
+test('#817: 一時停止中にマウスで「返事を書く」を押すと、「再開する」に枠が出る', async ({ page }) => {
+  await mountRoom(page);
+  await page.evaluate(() => {
+    roomView.setVisible(false); roomView.element.remove(); roomView.row.remove();
+    const body = { id: 'paused', title: '一時停止', stopped: true, deliveries: [], messages: [
+      { seq: 1, at: 1, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: '確認です', mentions: [], awaitUserReply: true, userReplyState: 'waiting' },
+    ] };
+    const ipc = { on() {}, async invoke(name) {
+      if (name === 'resident-room:list') return { ok: true, threads: [{ id: body.id, title: body.title, messageCount: 1, updatedAt: 1 }] };
+      return { ok: true, thread: structuredClone(body) };
+    } };
+    roomView = VKResidentRoomView.create({ document, ipc, escapeLayers: VKEscapeLayer.createEscapeLayerStack(document), storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    document.getElementById('room-host').append(roomView.element);
+    roomView.setVisible(true);
+  });
+  await page.getByRole('button', { name: 'ハルに返事を書く' }).click();
+  const resume = page.getByRole('button', { name: '再開する', exact: true });
+  await expect(resume).toBeFocused();
+  await expect(resume).toHaveCSS('outline-style', 'solid');
+});
+
 test('#816: スレッド一覧の開閉とキー操作', async ({ page }) => {
   await mountRoom(page, 600);
   const title = page.locator('.resident-room-title'), menu = page.locator('.resident-room-threads');

@@ -1401,3 +1401,28 @@ test('#785 U2: 常駐向けの上限案内も利用者の返事を記録専用�
     assert.equal(/以後の(?:発言|投稿)は記録だけ/.test(text), false);
   }
 });
+
+test('#817 通知の送信を待つ間に一時停止したスレッドは出さず、要返事は再開後に改めて通知する', async t => {
+  const { notifyRoomReplies } = require('../utils/residentRoomNotification');
+  const f = roomFixture(t);
+  const ask = text => f.room.post({ author: f.resident('wada', '和田'), text, awaitUserReply: true });
+  const first = await ask('一つめ'), second = await ask('二つめ');
+  const pushed = [];
+  const run = push => notifyRoomReplies({ room: f.room, Notification: { isSupported: () => false }, enabled: () => true, isVisible: () => false, announce() {}, open() {}, push });
+  await run(async value => { pushed.push(value.tag); await f.room.pause(second.thread); });
+  assert.deepEqual(pushed, [`room-${first.thread}-1`]);
+  await run(async value => { pushed.push(value.tag); });
+  assert.equal(pushed.length, 1, '一時停止中は通知しない');
+  await f.room.resume(second.thread);
+  await run(async value => { pushed.push(value.tag); });
+  assert.deepEqual(pushed, [`room-${first.thread}-1`, `room-${second.thread}-1`]);
+});
+
+test('#817 通知の確保のあとに一時停止と再開が済んでも、確保した通知は古いと判定する', async t => {
+  const f = roomFixture(t);
+  await f.room.post({ author: f.resident('wada', '和田'), text: '質問', awaitUserReply: true });
+  const [item] = await f.room.claimNotifications();
+  assert.equal(f.room.isPausedSince(item), false);
+  await f.room.pause(item.threadId); await f.room.resume(item.threadId);
+  assert.equal(f.room.isPausedSince(item), true);
+});

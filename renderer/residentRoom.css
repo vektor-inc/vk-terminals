@@ -175,7 +175,7 @@
 .resident-room-list-note > button { width: 100%; }
 .resident-room-unread { color: #79c0ff; font-size: 12px; }
 .resident-room-row { margin-bottom: 12px; }
-.resident-room button:focus-visible, .resident-room textarea:focus-visible, .resident-room-messages:focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
+.resident-room button:focus-visible, .resident-room button.is-guided:focus, .resident-room textarea:focus-visible, .resident-room-messages:focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
 /* スクロール領域で枠が切れないよう内側に描く。同じ詳細度の .resident-room button:focus-visible より後ろに置く。 */
 .resident-room-compose-context button:focus-visible { outline-offset: -2px; }
 /* サイドバーの行

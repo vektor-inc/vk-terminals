@@ -282,6 +282,11 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     return !!message && require('./residentRoomAttachments').fingerprint(message) === expected;
   }
 
+  // 読めないだけのスレッドは、残っているものとして扱う。
+  async function threadExists(thread) {
+    try { await files.read(thread); return true; } catch (error) { return !(error.kind === 'missing' || error.code === 'ENOENT'); }
+  }
+
   async function initialize() {
     const owner = files.acquireOwnership();
     if (!owner.ok) { blocked = { reason: owner.reason === 'owned-elsewhere' ? 'room-owned-elsewhere' : 'room-unavailable', at: Date.now() }; return blocked.reason; }
@@ -292,7 +297,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       corrupt = new Set(result.corrupt);
       for (const id of result.temporary || []) unavailable.add(id);
       await Promise.all(result.threads.filter(item => item.sending).map(item => restoreSending(item.id)));
-      if (attachments) { try { await attachments.initialize(attachmentMessageMatches); } catch (error) { warn('Room attachments:', error.message); } }
+      if (attachments) { try { await attachments.initialize(attachmentMessageMatches, threadExists); } catch (error) { warn('Room attachments:', error.message); } }
       loadedAt = now();
       loaded = true;
       blocked = null;
@@ -473,23 +478,27 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   /** GitHub の待ち合わせだけを別の列にし、投稿・一時停止の排他を空ける。 */
   function createIssue(options) {
     const id = options.threadId;
-    const task = (issueChains.get(id) || Promise.resolve()).then(() => performIssue(options));
+    // 順番を待つ前の、受け付けた時点の一時停止の状態を控える。
+    const accepted = { stopped: summaries.get(id)?.stopped === true, pauseMark: pauseMarkOf(id) };
+    const task = (issueChains.get(id) || Promise.resolve()).then(() => performIssue(options, accepted));
     const tail = task.catch(() => {});
     issueChains.set(id, tail);
     tail.then(() => { if (issueChains.get(id) === tail) issueChains.delete(id); });
     return task;
   }
 
-  async function performIssue({ threadId, author, isCurrent, canSend, notSent, prepare }) {
+  async function performIssue({ threadId, author, isCurrent, canSend, notSent, prepare }, accepted) {
     const acceptedGeneration = deliveryGeneration;
     const gate = await ready();
     if (gate) return refuse(gate, 'issue', 'resident');
     const denied = (reason, message) => ({ ok: false, reason, message: 'issue は作成していません。' + message });
+    // 受け付けたあとに一時停止があれば、再開されていても送らない。
+    const pausedSinceAccepted = base => base.stopped || accepted.stopped || pauseMarkOf(threadId) !== accepted.pauseMark;
     const check = base => {
       if (!isCurrent()) return refuse('source-expired', 'issue', 'resident');
       if (!canSend()) return notSent();
       if (!base.participants.includes(author.id)) return denied('thread-not-participant', '参加しているスレッドを指定してください。');
-      if (base.stopped) return paused();
+      if (pausedSinceAccepted(base)) return paused();
       if (base.limitReached || base.countedMessages >= limitMax()) return denied('limit-reached', 'このスレッドは往復の上限に達しています。新しいスレッドで相談してください。');
       if ((base.createdIssueCount ?? 0) >= 10) return denied('issue-limit-reached', 'このスレッドで作成できる issue の上限10件に達しました。新しいスレッドで続けてください。');
       if (base.messages.length + 2 > MAX_MESSAGES) return refuse('thread-full', 'issue', 'resident');
@@ -530,7 +539,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const started = await locked(base => {
       const refusal = !isCurrent() ? refuse('source-expired', 'issue', 'resident')
         : !canSend() ? notSent()
-          : base.stopped ? paused()
+          : pausedSinceAccepted(base) ? paused()
             : base.limitReached || base.countedMessages >= limitMax() ? denied('limit-reached', '往復の上限に達しました。新しいスレッドで相談してください。') : null;
       return { pending: refusal ? Promise.resolve(refusal) : prepared.run() };
     });
@@ -713,7 +722,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
             if (!definitions.agents.some(a => a.id === m.author.id)) { m.replyState = 'ended'; changed = true; }
             if (!m.replyNotified) {
               m.replyNotified = true; changed = true;
-              if (Reply.replyState(next, m) === 'waiting' && !isStopped(m.author.id)) claimed.push({ threadId: next.id, seq: m.seq, name: definitions.agents.find(a => a.id === m.author.id)?.name || m.author.name, title: next.title, text: m.text });
+              if (Reply.replyState(next, m) === 'waiting' && !isStopped(m.author.id)) claimed.push({ threadId: next.id, seq: m.seq, pauseMark: pauseMarkOf(next.id), name: definitions.agents.find(a => a.id === m.author.id)?.name || m.author.name, title: next.title, text: m.text });
             }
           }
           if (changed) { await commit(next); notices.push(...claimed); }
@@ -721,6 +730,22 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       } catch (error) { warn('Resident room notification claim:', summary.id, error.message); }
     }
     return notices;
+  }
+
+  /** 通知の確保のあとに、そのスレッドが一時停止されたか（再開されていても true）。 */
+  const isPausedSince = item => summaries.get(item.threadId)?.stopped === true || pauseMarkOf(item.threadId) !== item.pauseMark;
+
+  /** 出さなかった要返事の通知を、再開後にもう一度確保できるようにする。 */
+  async function releaseNotice({ threadId, seq }) {
+    if (await ready()) return;
+    await exclusive(threadId, async () => {
+      if (deleted.has(threadId)) return;
+      const next = clone(await bodyOf(threadId));
+      const message = next.messages.find(m => m.seq === seq);
+      if (!message?.replyNotified) return;
+      message.replyNotified = false;
+      await commit(next);
+    }).catch(error => warn('Resident room notification release:', threadId, error.message));
   }
 
   async function claimDelayNotifications() {
@@ -741,7 +766,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
             const targets = next.deliveries.filter(d => d.kind === 'message' && d.seq === m.seq && d.state === 'unread' && waitEligible(d) && Delay.long(d, now()) && agents.some(a => a.id === d.to) && isDeliverable(d, stopMark(d.to)));
             if (!targets.some(notificationEligible)) continue;
             m.deliveryDelayNotified = true;
-            claimed.push({ threadId: next.id, seq: m.seq, title: next.title, targets: targets.map(d => ({ name: residentName(next, d, agents), reason: waitReasons.get(d.to) })) });
+            claimed.push({ threadId: next.id, seq: m.seq, pauseMark: pauseMarkOf(next.id), title: next.title, targets: targets.map(d => ({ name: residentName(next, d, agents), reason: waitReasons.get(d.to) })) });
           }
           if (claimed.length) { await commit(next); notices.push(...claimed); }
         });
@@ -830,7 +855,10 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     return result;
   }
 
-  /** 人がスレッドを削除する。添付と本文のファイルを消せたときだけ、メモリの状態も忘れる。元に戻せない。 */
+  /**
+   * 人がスレッドを削除する。元に戻せない。本文のファイルを消せたときだけ成功にする。
+   * 添付は、本文を消したあとで消す。本文を消すまでは、添付と下書きに手を付けない。
+   */
   async function remove(threadId) {
     const gate = await ready();
     if (gate) return refuse(gate, 'delete', 'human');
@@ -841,14 +869,18 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       try { body = await bodyOf(threadId); } catch (error) { warn('Resident room delete read:', error.message); }
       // 消している途中の配達は続けない。
       deleting.add(threadId);
+      let removal = null;
       try {
-        if (attachments) await attachments.removeThread(threadId);
+        if (attachments) removal = await attachments.prepareRemoval(threadId);
         await files.remove(threadId);
       } catch (error) {
         warn('Resident room delete:', error.message);
+        try { await removal?.cancel(); } catch (cancelError) { warn('Room attachment removal cancel:', cancelError.message); }
         return refuse('delete-failed', 'delete', 'human');
       } finally { deleting.delete(threadId); }
       deleted.add(threadId);
+      // ここで失敗した添付は、残した記録から周期の確認と次の起動で消し直す。
+      try { await removal?.commit(); } catch (error) { warn('Room attachment removal:', error.message); }
       for (const d of body?.deliveries || []) if (d.noReply) { deliveryGenerations.delete(d.noReply.nonce); responseSettledSince.delete(d.noReply.nonce); }
       for (const state of [summaries, cache, dirty, unavailable, restoring, corrupt, checkedThreads, delayCounts, pauseMarks]) state.delete(threadId);
       touch(threadId); // 読み取り中の古い本文を反映させない。
@@ -1145,7 +1177,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   /** 未読のある宛先へ、配達を試みる。周期の確認と、投稿のあとに呼ぶ。同じ宛先の配達は重ねない。未読が無ければ、本文は読まない。定義の取得と要約の走査は、1 回の周期で 1 回だけ行う。 */
   async function pump() {
     if (await ready()) return;
-    if (attachments) { try { await attachments.initialize(attachmentMessageMatches); } catch (error) { warn('Room attachments:', error.message); } }
+    if (attachments) { try { await attachments.initialize(attachmentMessageMatches, threadExists); } catch (error) { warn('Room attachments:', error.message); } }
     await retryPending();
     await observeResponses();
     const byRecipient = unreadByRecipient();
@@ -1198,16 +1230,18 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     importAttachment: tracked(async request => {
       const gate = await ready();
       if (gate) return refuse(gate, 'post', 'human');
-      try {
-        if (request?.thread != null) {
-          const found = await lookup(request.thread, 'read', 'human');
-          if (!found.ok) return found;
-        }
-        const attachment = await attachments.import(request);
-        // 取り込みの間に削除されたスレッドへは、下書きを残さない。
-        if (deleted.has(request?.thread) || deleting.has(request?.thread)) { await attachments.cancel(attachment.id); return refuse('thread-not-found', 'post', 'human'); }
-        return { ok: true, attachment };
-      } catch (error) { return { ok: false, message: error.message }; }
+      const thread = request?.thread;
+      const load = async () => {
+        try {
+          if (thread != null) {
+            const found = await lookup(thread, 'read', 'human');
+            if (!found.ok) return found;
+          }
+          return { ok: true, attachment: await attachments.import(request) };
+        } catch (error) { return { ok: false, message: error.message }; }
+      };
+      // 既存のスレッドへの取り込みは、スレッドの順番待ちに通す。
+      return typeof thread === 'string' && THREAD_ID.test(thread) ? exclusive(thread, load) : load();
     }),
     cancelAttachment: tracked(async id => {
       const gate = await ready(); if (gate) return refuse(gate, 'post', 'human');
@@ -1219,7 +1253,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       return message && attachments ? attachments.image(request.thread, message, request.id, request.full === true) : { ok: false, missing: true };
     },
     preview, dismiss: tracked(dismiss), claimNotifications: tracked(claimNotifications),
-    createIssue: tracked(createIssue), recordWorkPane: tracked(recordWorkPane), post: tracked(post), pause: tracked(pause), resume: tracked(resume), remove: tracked(remove), isDeleted: threadId => deleted.has(threadId), pump,
+    createIssue: tracked(createIssue), recordWorkPane: tracked(recordWorkPane), post: tracked(post), pause: tracked(pause), resume: tracked(resume), remove: tracked(remove), isDeleted: threadId => deleted.has(threadId), isPausedSince, releaseNotice: tracked(releaseNotice), pump,
     responseAction: tracked(responseAction), deliveryWaitAction: tracked(deliveryWaitAction), claimDelayNotifications: tracked(claimDelayNotifications),
     list: listThreads, listForResident, readFull, readForResident,
     close,

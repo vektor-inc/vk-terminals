@@ -7,12 +7,17 @@ const { inspectImage, imageName, MAX_IMAGE_BYTES } = require('./residentRoomImag
 const { decodeImage } = require('./residentRoomImageDecode');
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const MAX_TOTAL = 512 * 1024 * 1024, MAX_MESSAGE = 20 * 1024 * 1024;
+const MAX_REMOVAL_BYTES = 1024 * 1024;
+const REMOVAL_SUFFIX = '.removal.json';
+const BINDING_NAME = /^([a-f0-9-]{36})-([1-9][0-9]*)\.binding\.json$/;
 const fingerprint = message => createHash('sha256').update(JSON.stringify([message.seq, message.at, message.author, message.text])).digest('hex');
 
 /** 発言ファイルとは独立した対応表。本文の読めることを添付の健全性に依存させない。 */
 function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date.now, quota = MAX_TOTAL, warn = console.warn } = {}) {
   const parent = path.join(dataDirectory, 'resident-agents'), directory = path.join(parent, 'room-attachments');
   const drafts = new Map(), publishing = new Set(), bindings = new Set(), warned = new Set();
+  // 削除の途中のスレッド。周期の掃除は、その削除の記録に触れない。
+  const removing = new Set();
   let chain = Promise.resolve(), lastSweep = -Infinity;
   const serial = task => { const result = chain.then(task); chain = result.catch(() => {}); return result; };
   async function folder() {
@@ -35,7 +40,7 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
       return bytes.subarray(0, count);
     } finally { await fd.close(); }
   }
-  async function json(name) { return JSON.parse((await read(name, 65536)).toString()); }
+  async function json(name, limit = 65536) { return JSON.parse((await read(name, limit)).toString()); }
   async function write(name, bytes) {
     const temporary = path.join(directory, randomUUID() + '.tmp');
     let created = false;
@@ -91,17 +96,40 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
     for (const image of transaction.images) if (!retained.has(image.id)) await write(image.id + '.json', JSON.stringify(image));
     await fs.unlink(path.join(directory, name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
   }
+  const unlink = name => fs.unlink(path.join(directory, name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  // 削除の記録の対象を消す。記録は最後に消し、途中で失敗しても次の掃除でやり直す。
+  async function erase(record) {
+    for (const id of record.images) { drafts.delete(id); await removeImage(id); }
+    for (const name of record.files) { await unlink(name); bindings.delete(name); }
+    await unlink(record.thread + REMOVAL_SUFFIX);
+  }
+  // 中断した削除。本文が残っていれば削除は成立していないため記録を捨て、無ければ消し直す。
+  async function resumeRemovals(threadExists) {
+    if (!threadExists) return;
+    for (const name of (await fs.readdir(directory)).filter(n => n.endsWith(REMOVAL_SUFFIX))) {
+      const thread = name.slice(0, -REMOVAL_SUFFIX.length);
+      if (!UUID.test(thread) || removing.has(thread)) continue;
+      try {
+        const record = await json(name, MAX_REMOVAL_BYTES);
+        if (record.thread !== thread || !Array.isArray(record.images) || record.images.some(id => !UUID.test(id))
+          || !Array.isArray(record.files) || record.files.some(file => typeof file !== 'string' || path.basename(file) !== file || !file.endsWith('.json'))) throw new Error('invalid removal');
+        if (await threadExists(thread)) await unlink(name);
+        else await erase(record);
+      } catch { warning(name); }
+    }
+  }
   return {
     // 所有権を得た相談ルームの ready の後だけ呼ぶ。参照を検査できないときは何も消さない。
-    initialize: (messageMatches = null) => serial(async () => {
+    initialize: (messageMatches = null, threadExists = null) => serial(async () => {
       if (now() - lastSweep < 60000) return;
       lastSweep = now();
       await folder();
+      await resumeRemovals(threadExists);
       const referenced = new Set();
       let names = await fs.readdir(directory);
       for (const name of names.filter(n => n.endsWith('.binding.json'))) bindings.add(name);
       // 壊れた管理ファイルが一つでもあれば、後始末も含めて削除しない。
-      for (const name of names.filter(n => n.endsWith('.json'))) {
+      for (const name of names.filter(n => n.endsWith('.json') && !n.endsWith(REMOVAL_SUFFIX))) {
         try {
           const value = await json(name);
           if (name.endsWith('.transaction.json')) validateTransaction(value);
@@ -127,7 +155,15 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
           checking = name;
           const binding = await json(name);
           if (!Array.isArray(binding.images)) throw new Error('invalid binding');
-          for (const image of binding.images) { if (!UUID.test(image.id)) throw new Error('invalid image'); referenced.add(image.id); }
+          const owner = BINDING_NAME.exec(name);
+          for (const image of binding.images) {
+            if (!UUID.test(image.id)) throw new Error('invalid image');
+            referenced.add(image.id);
+            // 所属を持たない公開済みの画像は、対応表から補う。
+            if (!owner || !names.includes(image.id + '.json')) continue;
+            const meta = await json(image.id + '.json');
+            if (meta.state === 'published' && !meta.thread) await write(image.id + '.json', JSON.stringify({ ...meta, thread: owner[1], seq: Number(owner[2]) }));
+          }
         }
         const obsolete = [];
         for (const name of names.filter(n => UUID.test(n.slice(0, -5)) && n.endsWith('.json'))) {
@@ -173,28 +209,44 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
       return { ...meta, thumbnail };
     }))),
     cancel: id => serial(async () => { if (!drafts.has(id)) return; if (publishing.has(id)) throw new Error('送信中の画像は取り消せません。'); await removeImage(id); drafts.delete(id); }),
-    // スレッドの下書き・送信済みの画像と対応表を消す。対応表は画像の後に消し、途中で失敗しても次の削除でやり直せるようにする。
-    removeThread: thread => serial(async () => {
+    /**
+     * スレッドの添付の削除を準備する。消す対象を確定して記録するだけで、画像・下書き・対応表は変えない。
+     * 本文を消せたら commit で消し、消せなければ cancel で記録を捨てる。commit できなかった分は、掃除が記録から消し直す。
+     */
+    prepareRemoval: thread => serial(async () => {
       if (!UUID.test(thread)) throw new Error('invalid attachment thread');
       await folder();
-      const unlink = name => fs.unlink(path.join(directory, name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
-      for (const [id, meta] of [...drafts]) if (meta.thread === thread) { await removeImage(id); drafts.delete(id); }
+      const images = new Set([...drafts].filter(([, meta]) => meta.thread === thread).map(([id]) => id));
+      const files = new Set();
       const names = await fs.readdir(directory);
       for (const name of names.filter(n => n.endsWith('.transaction.json'))) {
         let transaction;
         // 読めない記録は、どのスレッドのものか分からないため残す。
         try { transaction = await json(name); validateTransaction(transaction); } catch { warning(name); continue; }
         if (transaction.thread !== thread) continue;
-        for (const image of transaction.images) await removeImage(image.id);
-        await unlink(transaction.binding); bindings.delete(transaction.binding);
-        await unlink(name);
+        for (const image of transaction.images) images.add(image.id);
+        files.add(transaction.binding).add(name);
       }
-      for (const name of (await fs.readdir(directory)).filter(n => n.startsWith(thread + '-') && n.endsWith('.binding.json'))) {
+      for (const name of names.filter(n => n.startsWith(thread + '-') && n.endsWith('.binding.json'))) {
         const binding = await json(name);
         if (!Array.isArray(binding.images) || binding.images.some(image => !UUID.test(image?.id))) throw new Error('invalid binding');
-        for (const image of binding.images) await removeImage(image.id);
-        await unlink(name); bindings.delete(name);
+        for (const image of binding.images) images.add(image.id);
+        files.add(name);
       }
+      // 対応表に無い公開済みの画像は、管理情報のスレッド ID で見つける。
+      for (const name of names.filter(n => UUID.test(n.slice(0, -5)) && n.endsWith('.json'))) {
+        try { if ((await json(name)).thread === thread) images.add(name.slice(0, -5)); } catch { warning(name); }
+      }
+      const record = { thread, images: [...images], files: [...files] };
+      const recordName = thread + REMOVAL_SUFFIX;
+      const empty = !record.images.length && !record.files.length;
+      if (!empty) await write(recordName, JSON.stringify(record));
+      removing.add(thread);
+      const finish = task => serial(async () => {
+        try { if (!empty) await task(); }
+        finally { removing.delete(thread); }
+      });
+      return { commit: () => finish(() => erase(record)), cancel: () => finish(() => unlink(recordName)) };
     }),
     // 対応表を先に公開する。投稿保存が失敗したら表だけ撤回し、再送できる下書きへ戻す。
     bind: (thread, message, ids, draftThread) => serial(async () => {
@@ -214,7 +266,7 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
       try {
         for (const image of images) {
           inspectImage(await read(image.id + '.' + image.format, MAX_IMAGE_BYTES));
-          await write(image.id + '.json', JSON.stringify({ ...image, state: 'published' }));
+          await write(image.id + '.json', JSON.stringify({ ...image, state: 'published', thread, seq: message.seq }));
         }
         await write(bindingName(thread, message.seq), JSON.stringify({ fingerprint: fingerprint(message), images }));
         bindings.add(bindingName(thread, message.seq));

@@ -48,3 +48,11 @@ test('#785 A5: 通知の参照を上限まで保ち、click・close・failedで�
   // 他のテストへ通知を持ち越さない。
   for (const notice of [...retained]) notice.close(); assert.equal(retained.size, 0);
 });
+
+test('#817 配達待ちの通知も、一時停止したスレッドの分は出さず、通知済みを戻さない', async () => {
+  const { notifyRoomDelays } = require('../utils/residentRoomNotification');
+  const spoken = [], released = [];
+  const room = { async claimDelayNotifications() { return [{ threadId: 't', seq: 1 }]; }, isPausedSince: () => true, async releaseNotice(item) { released.push(item); } };
+  await notifyRoomDelays({ room, announce: text => spoken.push(text), enabled: () => true, isVisible: () => false, push: async () => assert.fail('送らない') });
+  assert.deepEqual([spoken, released], [[], []]);
+});

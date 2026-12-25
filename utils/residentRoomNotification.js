@@ -8,6 +8,11 @@ async function notifyRoomNotifications({ room, Notification, enabled, isVisible,
   const notices = await (delay ? room.claimDelayNotifications() : room.claimNotifications());
   for (const item of notices) {
     if (room.isDeleted?.(item.threadId)) continue;
+    // 前の通知の送信を待つ間に一時停止したスレッドは出さない。以下は次の送信まで待ちが無い。
+    if (room.isPausedSince?.(item)) {
+      if (!delay) await room.releaseNotice(item);
+      continue;
+    }
     const title = delay ? '相談ルームの発言が5分を超えても届いていません' : `${item.name}があなたの返事を待っています`;
     announce(title);
     if (!enabled() || isVisible(item.threadId)) continue;

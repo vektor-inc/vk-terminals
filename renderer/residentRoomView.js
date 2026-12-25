@@ -61,6 +61,8 @@
     const firstUnreadBeforePost = new Map();
     // 一時停止・再開・削除の応答待ちと、そのうち削除中のスレッド。
     const operating = new Set(), deleting = new Set();
+    // 削除が成功したスレッド。遅れて届いた応答を反映しない。
+    const removed = new Set();
     try { const raw = storage?.getItem(READ_KEY); read = raw ? JSON.parse(raw) : null; } catch (_) { read = {}; } // 保存が禁止・破損でも画面を使えるようにする。
     function persist() { try { storage?.setItem(READ_KEY, JSON.stringify(read)); } catch (_) { /* 保存できない場合もメモリでは既読を保つ。 */ } }
     const section = el('section', 'resident-room'); section.setAttribute('aria-label', '相談ルーム');
@@ -140,6 +142,7 @@
     const pausedBar = el('div', 'resident-room-paused'); pausedBar.hidden = true;
     const resumeButton = button('再開する', () => changePause(false));
     pausedBar.append(el('p', '', '一時停止中です。発言は誰にも届きません。'), resumeButton);
+    resumeButton.addEventListener('blur', () => resumeButton.classList.remove('is-guided'));
     const messages = el('div', 'resident-room-messages'); messages.tabIndex = 0;
     messages.append(el('p', '', '読み込んでいます…'));
     const jump = button('', () => { bottom(); markRead(); }); jump.hidden = true;
@@ -258,6 +261,7 @@
           const id = selected;
           remove.disabled = true;
           const response = await invoke('resident-room:attachment-cancel', image.id);
+          if (removed.has(id)) return;
           if (!response.ok) { imageErrors.set(id, response.message); remove.disabled = false; }
           else {
             imageDrafts.set(id, draftImages(id).filter(item => item.id !== image.id));
@@ -301,13 +305,16 @@
         for (const read of reads) {
           try {
             const item = await read;
+            if (removed.has(id)) continue;
             if (draftImages(id).length >= 4) { errors.push('添付できるのは4枚までです。上限を超えた画像は添付していません。'); continue; }
             if (item.error) { errors.push(`「${item.name}」は${item.error}`); continue; }
             const response = await invoke('resident-room:attachment-import', { thread: id, name: item.name, bytes: item.bytes });
+            if (removed.has(id)) continue;
             if (response.ok) { imageDrafts.set(id, [...draftImages(id), response.attachment]); added++; }
             else errors.push(`「${item.name}」: ${response.message || '画像を読み込めませんでした。もう一度添付してください。'}`);
           } finally { imagePendingCounts.set(id, imagePendingCounts.get(id) - 1); }
         }
+        if (removed.has(id)) return;
         imageErrors.set(id, [imageErrors.get(id), ...errors].filter(Boolean).join('\n'));
         if (added) announce(`画像を ${added} 枚添付しました。合計 ${draftImages(id).length} 枚`);
       }).finally(() => {
@@ -744,7 +751,11 @@
         const controls = el('div', 'resident-room-actions');
         const reply = button(`${replyName}に返事を書く`, () => {
           // 一時停止中は入力欄が無いため、再開の操作へ案内する。
-          if (current?.stopped) { resumeButton.focus(); announce('一時停止中です。再開すると返事を書けます。'); return; }
+          if (current?.stopped) {
+            // マウスで押したあとの移動には枠が付かないため、案内先が分かるように枠を付ける。
+            resumeButton.classList.add('is-guided'); resumeButton.focus();
+            announce('一時停止中です。再開すると返事を書けます。'); return;
+          }
           const mention = '@' + replyName;
           if (!M.hasRecipient(input.value, replyName, agents)) input.value = `${mention} ${input.value}`;
           drafts.set(selected, input.value); updateHint(); input.focus({ preventScroll: true });
@@ -920,6 +931,7 @@
             const result = await invoke('resident-room:response', { ...request, action });
             entry.responsePending = false;
             syncResponseControls(entry);
+            if (removed.has(thread.id)) return;
             if (result.ok) responseFailures.get(thread.id)?.delete(key);
             else {
               if (!responseFailures.has(thread.id)) responseFailures.set(thread.id, new Map());
@@ -1073,8 +1085,10 @@
     async function refresh() {
       workStates.clear();
       const token = generation;
-      const next = await invoke('resident-room:list');
+      const listed = await invoke('resident-room:list');
       if (token !== generation) { requestRefresh(); return; }
+      const next = !listed.ok ? listed : { ...listed, threads: listed.threads.filter(thread => !removed.has(thread.id)),
+        ...(listed.draftAttachments ? { draftAttachments: listed.draftAttachments.filter(image => !removed.has(image.thread)) } : {}) };
       result = next;
       if (next.ok) {
         if (!imagesRestored && next.draftAttachments !== null) {
@@ -1113,7 +1127,7 @@
       if (selected) {
         const id = selected;
         const response = await invoke('resident-room:read', id);
-        if (token !== generation || !visible || selected !== id) return;
+        if (token !== generation || !visible || selected !== id || removed.has(id)) return;
         if (response.ok) {
           loadFailed = false;
           // 画面外へスクロールした利用者を、選択中のボタンへ引き戻さない。
@@ -1257,6 +1271,7 @@
       const attachmentIds = draftImages(id).map(image => image.id);
       const response = await invoke('resident-room:post', { ...(id ? { threadId: id } : {}), text, ...(attachmentIds.length ? { attachmentIds } : {}) });
       sending.delete(id);
+      if (removed.has(response.ok ? response.thread : id)) { requestRefresh(); return; }
       if (response.ok) {
         if (id === null) { clearCard(); automaticDraft = ''; }
         if (drafts.get(id) === text) drafts.delete(id);
@@ -1285,6 +1300,7 @@
       operating.add(id); actionFailures.delete(id); renderComposer();
       const response = await invoke(pause ? 'resident-room:pause' : 'resident-room:resume', id);
       operating.delete(id);
+      if (removed.has(id)) return;
       // 一時停止で断られた送信の失敗は、再開したら残さない。
       if (!response.ok) actionFailures.set(id, response.message); else if (!pause) failures.delete(id);
       if (visible && token === generation) {
@@ -1296,6 +1312,7 @@
     }
     // 削除したスレッドに属する、画面側の控えをすべて忘れる。
     function forgetThread(id) {
+      removed.add(id);
       threads = threads.filter(thread => thread.id !== id);
       for (const state of [drafts, failures, actionFailures, replyFailures, responseFailures, imageDrafts, imageErrors, firstUnreadBeforePost]) state.delete(id);
       if (read) { delete read[id]; persist(); }
@@ -1318,8 +1335,10 @@
           // 一覧の次のスレッド、無ければ前のスレッドへ移る。
           const at = order.indexOf(id);
           const next = [...order.slice(at + 1), ...order.slice(0, at).reverse()].find(other => threads.some(thread => thread.id === other)) ?? null;
-          if (visible) select(next);
-          else { selected = undefined; current = null; currentId = null; messageNodes.clear(); generation++; renderWorkPanes(); onThreadChange(); }
+          // しまっている間に消えた場合も、本文と入力欄の内容を残さない。
+          input.value = ''; setText(title, NEW);
+          for (const node of [band, draftGallery]) { node.replaceChildren(); contentKeys.delete(node); }
+          select(visible ? next : undefined);
         } else if (visible) renderList();
         announce('スレッドを削除しました');
       } else {

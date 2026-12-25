@@ -332,6 +332,19 @@ test('所有権: 二つの起動からの保存が競合しない。握れなか
 
 // ---- 要約の再構築・保存の準備と公開 ------------------------------------------------------------
 
+test('#817 要返事の数え方の版を持たない以前の要約は、本文から作り直す', async t => {
+  const L = launcher(t);
+  const room = L.start();
+  const posted = await room.post({ author: resident('ueki', 'Ueki'), text: '質問です', awaitUserReply: true });
+  assert.equal((await room.pause(posted.thread)).ok, true);
+  const { replyWaitsVersion, ...legacy } = JSON.parse(fs.readFileSync(sidecarOf(L, posted.thread), 'utf8'));
+  assert.equal(replyWaitsVersion, 2);
+  // 以前の版は、停止したスレッドの要返事を数えなかった。
+  fs.writeFileSync(sidecarOf(L, posted.thread), JSON.stringify({ ...legacy, replyWaits: [] }));
+  const next = L.start();
+  assert.equal((await next.list()).threads[0].replyCount, 1);
+});
+
 test('索引の作り直し: 本文を正常に読めたあとで、指紋の取得だけが一時的に失敗しても、壊れたものとは扱わず、一覧と配達の候補に戻す', async t => {
   const L = launcher(t);
   const room = L.start();

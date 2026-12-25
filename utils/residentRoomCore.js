@@ -29,6 +29,8 @@ const MAX_SIDECAR_BYTES = 256 * 1024;
 const MAX_MESSAGES = 1000;
 const MAX_TITLE_CHARS = 80;
 const MAX_NAME_CHARS = 200;
+// 要返事の数え方の版。数え方を変えたら上げて、前の版の要約を本文から作り直す。
+const REPLY_WAITS_VERSION = 2;
 // 受け付けた発言の配達と停止が、あとで必ず保存できるよう、投稿の受け付けのときに空けておく領域。
 // 項目ごとの最終状態（state の長さの差・reason（最大 100 文字）・doneAt）と、スレッド全体の停止の印の分。
 const RESERVE_BASE_BYTES = 1024;
@@ -135,7 +137,7 @@ function summarize(thread) {
   const oldestDeliveryWaitAt = deliveryWaits.length ? Math.min(...deliveryWaits.map(d => d.at)) : null;
   const unnotified = deliveryWaits.filter(d => d.human && !d.notified);
   const oldestDeliveryUnnotifiedAt = unnotified.length ? Math.min(...unnotified.map(d => d.at)) : null;
-  return { oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt, deliveryWaits, responsePending: thread.deliveries.some(d => d.noReply?.state === 'watching'), noReplyCount: thread.deliveries.filter(NoReply.visible).length, id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt, messageCount: thread.messages.length, countedMessages: thread.countedMessages,
+  return { replyWaitsVersion: REPLY_WAITS_VERSION, oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt, deliveryWaits, responsePending: thread.deliveries.some(d => d.noReply?.state === 'watching'), noReplyCount: thread.deliveries.filter(NoReply.visible).length, id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt, messageCount: thread.messages.length, countedMessages: thread.countedMessages,
     limitReached: thread.limitReached, limitReachedAtRounds: thread.limitReached ? thread.limitReachedAtRounds : null, stopped: thread.stopped,
     participants: thread.participants.map(id => ({ id, name: nameOf(thread, id) })),
     workPanes: thread.messages.filter(m => m.workPane).map(m => m.workPane.key),
@@ -156,12 +158,13 @@ function normalizeEntry(value) {
   if (!isCount(value.messageCount) || value.messageCount > MAX_MESSAGES || !isCount(value.countedMessages) || typeof value.limitReached !== 'boolean' || typeof value.stopped !== 'boolean' || typeof value.sending !== 'boolean') bad();
   if (value.limitReached ? !isCount(value.limitReachedAtRounds) : value.limitReachedAtRounds !== null) bad();
   if (!Array.isArray(value.participants) || value.participants.length > 1000 || !value.participants.every(item => item && typeof item.id === 'string' && item.id && item.id.length <= MAX_NAME_CHARS && isName(item.name))) bad();
+  if (value.replyWaitsVersion !== REPLY_WAITS_VERSION) bad();
   // 作業ペインの記録を持たない古い索引は、本文から作り直す。
   if (!Array.isArray(value.workPanes) || value.workPanes.length > MAX_MESSAGES || !value.workPanes.every(key => THREAD_ID.test(key))) bad();
   if (!Array.isArray(value.replyOwners) || !value.replyOwners.every(id => typeof id === 'string' && id.length > 0 && id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.replyWaits) || typeof value.replyPending !== 'boolean' || typeof value.replyUnnotified !== 'boolean' || !value.replyWaits.every(m => m && Number.isSafeInteger(m.seq) && m.seq >= 1 && m.seq <= value.messageCount && typeof m.id === 'string' && m.id.length > 0 && m.id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.unread) || value.unread.length > 1000 || !value.unread.every(item => item && typeof item.to === 'string' && item.to && item.to.length <= MAX_NAME_CHARS && isTime(item.at))) bad();
-  return { summary: { oldestDeliveryWaitAt: value.oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt: value.oldestDeliveryUnnotifiedAt, deliveryWaits: value.deliveryWaits.map(({ seq, at, human, notified }) => ({ seq, at, human, notified })), responsePending: value.responsePending, noReplyCount: value.noReplyCount, id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, countedMessages: value.countedMessages,
+  return { summary: { replyWaitsVersion: value.replyWaitsVersion, oldestDeliveryWaitAt: value.oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt: value.oldestDeliveryUnnotifiedAt, deliveryWaits: value.deliveryWaits.map(({ seq, at, human, notified }) => ({ seq, at, human, notified })), responsePending: value.responsePending, noReplyCount: value.noReplyCount, id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, countedMessages: value.countedMessages,
     limitReached: value.limitReached, limitReachedAtRounds: value.limitReachedAtRounds, stopped: value.stopped, participants: value.participants.map(item => ({ id: item.id, name: item.name })),
     workPanes: value.workPanes, replyOwners: value.replyOwners, replyWaits: value.replyWaits, replyPending: value.replyPending, replyUnnotified: value.replyUnnotified, unread: value.unread.map(item => ({ to: item.to, at: item.at })), sending: value.sending }, fingerprint: value.fingerprint };
 }

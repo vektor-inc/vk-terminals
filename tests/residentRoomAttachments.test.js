@@ -144,3 +144,19 @@ test('配達文は本文を切っても画像の案内を4000文字以内に残�
   assert.ok(Array.from(output.text).length <= 4000);
   assert.match(output.text, /画像が 1 枚あります/); assert.match(output.text, /attachments の path/);
 });
+
+test('画像だけの投稿は、保存の準備中に宛先が止まった場合も公開せず下書きへ戻す', async t => {
+  const f = await fixture(t), files = createRoomFiles(f.directory);
+  let stopped = false;
+  const room = createResidentRoom({ files, attachments: f.attachments, listDefinitions: () => ({ agents: [{ id: 'a', name: '担当' }] }), isStopped: () => stopped, canDeliver: async () => ({ ok: false }), deliver: async () => ({}), maxRounds: () => 10, autoPump: false });
+  t.after(async () => { await room.close(); files.releaseOwnership(); });
+  const first = await room.post({ author: { kind: 'resident', id: 'a', name: '担当' }, text: '画像を見せてください', awaitUserReply: true });
+  const image = await f.add('screen.png', first.thread);
+  const save = files.save;
+  files.save = (...args) => { stopped = true; return save(...args); };
+  const response = await room.post({ author: { kind: 'human' }, threadId: first.thread, text: '', attachmentIds: [image.id] });
+  assert.equal(response.ok, false); assert.match(response.message, /画像だけでは誰にも届きません/);
+  assert.equal((await room.readFull(first.thread)).thread.messages.length, 1);
+  assert.equal((await fs.readdir(f.folder)).filter(name => name.endsWith('.binding.json')).length, 0);
+  await f.attachments.cancel(image.id);
+});

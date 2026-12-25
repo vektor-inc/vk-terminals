@@ -421,6 +421,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
             if (isCurrent() !== true) { rejected = 'source-expired'; return false; }
             const latest = listDefinitions();
             if (!latest || definitionKey(latest) !== built.definitionKey) { rejected = 'definitions-changed'; return false; }
+            if (imageOnly && !Reply.recipients(base, '', latest.agents, isStopped).recipients.length) { rejected = 'image-recipient-changed'; return false; }
             return true;
           };
           let binding = null;
@@ -431,6 +432,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
           } catch (error) {
             if (binding) await binding.rollback();
             if (error.code === 'guard-rejected') {
+              if (rejected === 'image-recipient-changed') return { ok: false, message: '画像だけでは誰にも届きません。届けたい相手を @名前 で書いてください。' };
               if (rejected === 'definitions-changed') continue; // 定義が変わった。読み直して組み立て直す。
               return refuse('source-expired', 'post', audience);
             }

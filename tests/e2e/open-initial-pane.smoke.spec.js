@@ -106,9 +106,9 @@ test.describe.serial('標準の空グリッドを共有', () => {
     await launched.app.evaluate(({ BrowserWindow }) => {
       const window = BrowserWindow.getAllWindows()[0];
       window.setMinimumSize(0, 0);
-      window.setSize(420, 640);
+      window.setSize(460, 640);
     });
-    await expect.poll(() => launched.win.locator('#sidebar').evaluate(el => el.getBoundingClientRect().width)).toBe(240);
+    await expect.poll(() => launched.win.locator('#sidebar').evaluate(el => el.getBoundingClientRect().width)).toBe(280);
     expect(await launched.win.locator('.grid').evaluate(grid => grid.getBoundingClientRect().width)).toBeLessThanOrEqual(200);
     await expect(launched.win.locator('.grid-empty-btn')).toBeVisible();
     await expectEmptyButtonsFit(launched.win);

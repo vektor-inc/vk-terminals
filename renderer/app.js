@@ -3184,8 +3184,9 @@ let sidebarResizeState = null;
 const DEFAULT_SIDEBAR_WIDTH = 330;
 // 下限を 200px から 240px へ引き上げた（issue vk-orchestrator#470）。200px まで縮められると
 // タスク編集パネルのプルダウンが 48px まで潰れ、選択中の項目が「全」の 1 文字しか読めなく
-// なるため。240px ではプルダウンが 88px となり「全体設定に」まで読める。
-const SIDEBAR_MIN_WIDTH = 240;
+// なるため。240px ではプルダウンが 88px となり「全体設定に」まで読める。さらに 240px から
+// 280px へ引き上げた（issue #809）。見出し「常駐エージェント（β）」を省略せず1行で出すため。
+const SIDEBAR_MIN_WIDTH = 280;
 migrateLegacyState();
 // null プロトタイプのため、hasOwnProperty など Object.prototype のメソッドは持たない。
 const sidebarSectionsCollapsed = readCollapsedSections();

@@ -227,9 +227,10 @@ test.describe.serial('タスク一覧の再取得ボタン（issue #617）', () 
     expectFilterReadable(layout);
   });
 
-  // サイドバーの下限幅（SIDEBAR_MIN_WIDTH = 240px。ドラッグで到達できる最小）から、
-  // 修正前に 2 段へ折り返していた境目（265px 以下）を含めて確かめる。
-  // 200px はドラッグで到達できない幅のため対象にしない。
+  // サイドバーの下限幅（SIDEBAR_MIN_WIDTH = 280px。ドラッグで到達できる最小）から、
+  // 240〜267px は以前折り返していた境目として、下限より狭い条件のまま確かめ続ける。
+  // 240〜267px は以前折り返していた境目だが、下限より狭くドラッグで到達できないため、
+  // 下限より狭い条件を引き続き確かめる。
   for (const widthPx of [240, 241, 265, 266, 267]) {
     test(`サイドバー幅 ${widthPx}px でも見出し・再取得ボタン・開閉ボタンが 1 行に収まる`, async () => {
       await setupWidget(win, port, widgetFile, buildGithubWidget({ refreshCommand: { action: 'refresh-tasks' } }), commandsPath);

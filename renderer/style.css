@@ -5244,21 +5244,9 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-modal header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .resident-modal h2 { margin: 0; font-size: 20px; }
 .resident-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 32px; overflow: auto; }
-/* 一括追加がある場合だけ、二つの追加操作を縦に揃える。
-   ========================================================================== */
-.resident-add-actions { display: grid; gap: 8px; }
-.resident-add-actions button { width: 100%; white-space: normal; overflow-wrap: anywhere; }
-.resident-presets-confirm .confirm-modal { box-sizing: border-box; overflow-wrap: anywhere; }
-.resident-presets-confirm .confirm-message { white-space: pre-wrap; }
-/* 人数と名前を近づけ、説明どうしの間隔より箱の内側を広く保つ。 */
-.resident-presets-confirm .confirm-modal { padding: 22px; }
-.resident-presets-confirm .confirm-title { margin-bottom: 12px; }
-.resident-presets-confirm .confirm-message > span { display: block; }
-.resident-presets-confirm .confirm-message > span + span { margin-top: 11px; }
-.resident-presets-confirm .confirm-message > .resident-confirm-names { margin-top: 2px; }
 .resident-list { display: grid; gap: 8px; margin-top: 16px; }
 /* 案内と確認本文の語句が途中で分断されるのを防ぐ。 */
-.resident-empty, .resident-confirm .confirm-message { word-break: auto-phrase; }
+.resident-empty, .resident-confirm .confirm-message, .resident-template-group, .resident-template-reason { word-break: auto-phrase; }
 .resident-list button { text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .resident-list [aria-current="true"] { border-left: 4px solid currentColor; font-weight: bold; }
 .resident-list small { display: block; font-weight: normal; }
@@ -5411,3 +5399,28 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 
 /* 失敗の文が補足や見守り札の前に割り込まないよう、行は DOM 順に並べる。 */
 .resident-card-failure { margin-bottom: 10px; }
+
+/* 常駐エージェントの確認ダイアログ
+   ========================================================================== */
+.resident-confirm .confirm-modal { box-sizing: border-box; max-height: min(90vh, 100%); padding: 24px; overflow-y: auto; overflow-wrap: anywhere; }
+.resident-confirm .confirm-actions { flex-wrap: wrap; }
+/* 長い3ボタン（キャンセル・破棄して閉じる・保存して閉じる）が内寸に収まる余白。広げると1つだけ次の段に落ちる。 */
+.resident-confirm .confirm-actions button { padding-inline: 10px; }
+.resident-confirm .confirm-actions button:disabled { color: #6e7681; background: transparent; cursor: default; }
+
+/* 追加方法の選択
+   ========================================================================== */
+.resident-choice .confirm-actions { flex-direction: column; }
+
+/* テンプレートの選択
+   ========================================================================== */
+.resident-template-group { color-scheme: dark; min-width: 0; margin: 0 0 20px; padding: 0; border: 0; line-height: 1.4; text-align: left; }
+.resident-template-group legend { margin-bottom: 8px; padding: 0; font-weight: 600; }
+.resident-template-option { display: flex; align-items: start; gap: 8px; }
+.resident-template-option + .resident-template-option { margin-top: 8px; }
+.resident-template-option input { flex-shrink: 0; margin: 3px 0 0; }
+.resident-template-option small { display: block; margin-top: 2px; }
+.resident-template-reason { margin: 0; line-height: 1.6; }
+.resident-template-reason:where(:not(:empty)) { margin-bottom: 20px; }
+/* 理由の文は選択肢のまとまりへ寄せ、ボタンより群に属して見えるようにする。 */
+.resident-template-group:has(+ .resident-template-reason:where(:not(:empty))) { margin-bottom: 8px; }

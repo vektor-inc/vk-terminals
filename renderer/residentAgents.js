@@ -10,7 +10,7 @@
       return guard.protect(async ({ release, setFailureCleanup }) => {
         const state = await ipc.invoke('resident-agents:read');
         let agents = state.agents;
-        const presets = state.presets;
+        const templates = state.templates || [];
         let draft = null;
         let baseline = '';
         let customModel = false;
@@ -35,13 +35,13 @@
         const dirty = () => draft && (JSON.stringify(draft) !== baseline || customModel !== baselineCustomModel);
         const message = (text, error = false) => { status.textContent = text; status.classList.toggle('ok', Boolean(text) && !error); status.classList.toggle('err', Boolean(text) && error); };
         // 確認も共通の重なり順・フォーカス管理を使い、Esc は最前面だけを閉じる。
-        function confirm(title, body, choices, preset = false) {
+        function confirm(title, body, choices, { configure = null, initialKey = choices[0][0], className = '' } = {}) {
           if (confirming) return Promise.resolve('cancel');
           const opener = document.activeElement;
           confirming = true;
           return new Promise(resolve => {
             const cover = document.createElement('div');
-            cover.className = `confirm-overlay resident-confirm${preset ? ' resident-presets-confirm' : ''}`;
+            cover.className = `confirm-overlay resident-confirm ${className}`.trim();
             cover.innerHTML = '<div class="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="resident-confirm-title" aria-describedby="resident-confirm-body"><h2 class="confirm-title" id="resident-confirm-title"></h2><p class="confirm-message" id="resident-confirm-body"></p><div class="confirm-actions"></div></div>';
             cover.querySelector('h2').textContent = title;
             // 段落の余白を個別に指定し、名前も HTML として解釈せず表示する。
@@ -62,9 +62,10 @@
               cover.querySelector('.confirm-actions').append(button);
               return button;
             });
+            if (configure) configure(messageBody, buttons, close);
             document.body.append(cover);
             const undoEscape = escapeLayers.register(() => close('cancel'));
-            const undoTrap = focusTraps.activate(cover.firstElementChild, { initialFocus: buttons[0] });
+            const undoTrap = focusTraps.activate(cover.firstElementChild, { initialFocus: buttons[choices.findIndex(([key]) => key === initialKey)] });
             function close(key) {
               undoEscape(); undoTrap(); cover.remove(); confirming = false;
               // 確認を閉じたら、背後の操作元へ戻してフォーカスの消失を防ぐ。
@@ -82,7 +83,7 @@
           if (!rows.length) {
             const empty = document.createElement('p');
             empty.className = 'resident-empty';
-            empty.textContent = presets ? `常駐エージェントはまだありません。「追加」を押して1人ずつ入力するか、「${presets.buttonLabel}」を押して${presets.agents.length}人をまとめて登録します。` : '常駐エージェントはまだありません。「追加」を押して、名前・役割・ペルソナを入力します。';
+            empty.textContent = '常駐エージェントはまだありません。「追加」からテンプレートを選ぶか、ゼロから作成できます。';
             list.append(empty);
           }
           for (const agent of rows) {
@@ -131,6 +132,7 @@
           modal.setAttribute('aria-busy', String(value));
           modal.querySelectorAll('input, select, textarea, button').forEach(input => { input.disabled = value; });
           if (!value) {
+            modal.querySelector('.resident-add').disabled = Boolean(state.error);
             const target = focusBeforeBusy?.isConnected && modal.contains(focusBeforeBusy) ? focusBeforeBusy : list.querySelector('[aria-current="true"]') || modal.querySelector('.resident-add');
             target.focus();
           }
@@ -274,44 +276,65 @@
           }).classList.add('settings-content-apitoken-btn-danger');
         }
         function select(agent, fresh = false) { message(''); customModel = false; draft = agent ? structuredClone(agent) : null; baseline = fresh ? '' : JSON.stringify(draft); renderForm(); baselineCustomModel = customModel; renderList(); }
-        modal.querySelector('.resident-add').onclick = () => transition(() => { select({ id: crypto.randomUUID(), engine: 'claude', model: '', name: '', role: '', persona: '', knowledge: [] }, true); editor.querySelector('#resident-name').focus(); });
-        if (presets) {
-          // 増やす操作をひとまとまりにし、一覧とは間隔を分ける。
-          const actions = document.createElement('div'); actions.className = 'resident-add-actions';
-          const add = modal.querySelector('.resident-add'); add.before(actions); actions.append(add);
-          const presetButton = button(actions, presets.buttonLabel, () => {
-            // 白紙の下書きの例外は、この一括追加の入口だけに限定する。
-            const blank = draft && !agents.some(a => a.id === draft.id) && !draft.name && !draft.role && !draft.persona && !draft.model && !customModel && draft.engine === 'claude' && !draft.knowledge.length;
-            return transition(addPresets, false, blank);
-          });
-          presetButton.classList.add('resident-presets-add');
-          presetButton.disabled = Boolean(state.error);
-          async function addPresets() {
-            // 確認には最新の名前を使い、保存時にも main が再判定する。
-            setBusy(true);
-            try {
-              const latest = await ipc.invoke('resident-agents:read');
-              if (latest.error) { message(`${presets.groupLabel}を追加できませんでした。${latest.error}`, true); return; }
-              const existing = new Set(latest.agents.map(a => a.name.trim().toLowerCase()));
-              const added = presets.agents.filter(a => !existing.has(a.name.trim().toLowerCase()));
-              const skipped = presets.agents.filter(a => existing.has(a.name.trim().toLowerCase()));
-              if (!added.length) { message(`${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`); return; }
-              const body = [
-                { text: `次の${added.length}人を、役割・ペルソナ・知識を入れた状態で追加します。` },
-                { text: added.map(a => a.name).join('、'), className: 'resident-confirm-names' },
-              ];
-              if (skipped.length) body.push({ text: `${skipped.map(a => `『${a.name}』`).join('、')}は同じ名前の常駐エージェントがすでにあるため、追加しません。今の内容はそのまま残ります。` });
-              body.push({ text: '追加しただけでは起動しません。追加したあと、この画面を閉じて、サイドバーの「常駐エージェント（β）」で使うメンバーの「再開」を押して起動してください。' });
-              if (await confirm(`${presets.groupLabel}を追加しますか？`, body, [['cancel', 'キャンセル'], ['add', '追加する']], true) !== 'add') return;
-              const result = await ipc.invoke('resident-agents:register-presets', presets.id);
-              if (!result.ok) { message(`${presets.groupLabel}を追加できませんでした。${result.error || 'もう一度お試しください。'}`, true); return; }
-              agents = result.agents;
-              select(result.added[0] || agents.find(a => a.id === draft?.id) || agents[0]);
-              message((result.added.length ? `${presets.groupLabel}を${result.added.length}人追加しました。停止した状態で登録しています。この画面を閉じて、サイドバーの「常駐エージェント（β）」で使うメンバーの「再開」を押して起動してください。` : `${presets.groupLabel}は${presets.agents.length}人ともすでに登録されています。追加したものはありません。`) + (result.missing ? '知識の場所が見つからないメンバーがいます。各メンバーの「知識」を確認してください。' : ''));
-              focusBeforeBusy = list.querySelector('[aria-current="true"]') || presetButton;
-            } catch { message(`${presets.groupLabel}を追加できませんでした。もう一度お試しください。`, true); }
-            finally { setBusy(false); }
-          }
+        const addButton = modal.querySelector('.resident-add');
+        addButton.onclick = () => {
+          const blank = draft && !agents.some(a => a.id === draft.id) && !draft.name && !draft.role && !draft.persona && !draft.model && !customModel && draft.engine === 'claude' && !draft.knowledge.length;
+          return transition(async () => {
+            const choice = await confirm('常駐エージェントを追加', '追加方法を選んでください。', [['templates', 'テンプレートから選ぶ'], ['blank', 'ゼロから作る'], ['cancel', 'キャンセル']], { initialKey: 'cancel', className: 'resident-choice' });
+            if (choice === 'blank') {
+              select({ id: crypto.randomUUID(), engine: 'claude', model: '', name: '', role: '', persona: '', knowledge: [] }, true);
+              editor.querySelector('#resident-name').focus();
+            } else if (choice === 'templates') await addTemplates();
+          }, false, blank);
+        };
+        async function addTemplates() {
+          setBusy(true);
+          let latest;
+          try {
+            latest = await ipc.invoke('resident-agents:read');
+            if (latest.error) { state.error = latest.error; message(`追加できませんでした。${latest.error} ファイルを確認して画面を開き直してください。`, true); return; }
+          } catch { message('一覧を読み込めませんでした。画面を開き直してください。', true); return; }
+          finally { setBusy(false); }
+          const existing = new Set(latest.agents.map(a => a.name.trim().toLowerCase()));
+          const selected = new Set(templates.filter(t => !existing.has(t.name.trim().toLowerCase())).map(t => t.id));
+          const guidance = '停止した状態で登録します。使うにはこの画面を閉じ、サイドバーの「常駐エージェント（β）」で「再開」を押してください。';
+          const choice = await confirm('テンプレートから選ぶ', guidance, [['cancel', 'キャンセル'], ['add', '追加する']], { configure: (body, buttons) => {
+            // 案内だけをダイアログの説明にするため、選択肢は本文の外へ置く。
+            const members = group(body.parentElement, '追加するメンバー'); members.className = 'resident-template-group';
+            body.after(members);
+            for (const template of templates) {
+              const row = document.createElement('label'); row.className = 'resident-template-option';
+              const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.value = template.id;
+              checkbox.disabled = existing.has(template.name.trim().toLowerCase()); checkbox.checked = !checkbox.disabled;
+              const text = document.createElement('span');
+              const name = document.createElement('span'); name.id = `resident-template-name-${template.id}`; name.textContent = template.name;
+              const detail = document.createElement('small'); detail.id = `resident-template-${template.id}`;
+              detail.textContent = template.summary + (checkbox.disabled ? '（同じ名前が登録済みのため追加できません）' : '');
+              // 行全体を label にしたまま、要約が名前にも読まれないようにする。
+              checkbox.setAttribute('aria-labelledby', name.id);
+              checkbox.setAttribute('aria-describedby', detail.id);
+              checkbox.onchange = () => { if (checkbox.checked) selected.add(template.id); else selected.delete(template.id); update(); };
+              text.append(name, detail); row.append(checkbox, text); members.append(row);
+            }
+            const reason = document.createElement('p'); reason.className = 'resident-template-reason'; reason.setAttribute('role', 'status');
+            members.after(reason);
+            function update() {
+              buttons[1].disabled = !selected.size;
+              reason.textContent = selected.size ? '' : (templates.every(t => existing.has(t.name.trim().toLowerCase())) ? '全員が登録済みです。' : '1人以上選んでください。');
+            }
+            update();
+          } });
+          if (choice !== 'add' || !selected.size) return;
+          setBusy(true);
+          try {
+            const result = await ipc.invoke('resident-agents:register-templates', [...selected]);
+            if (!result.ok) { message(`追加できませんでした。${result.error || '画面を開き直して、もう一度お試しください。'}`, true); return; }
+            agents = result.agents;
+            select(result.added[0] || agents.find(a => a.id === draft?.id) || agents[0]);
+            message(`${result.added.length}人追加しました。停止した状態で登録しています。この画面を閉じ、サイドバーの「常駐エージェント（β）」で「再開」を押してください。` + (result.skipped?.length ? `同名のため追加しませんでした：${result.skipped.join('、')}` : ''));
+            focusBeforeBusy = list.querySelector('[aria-current="true"]') || addButton;
+          } catch { message('追加できませんでした。保存先を確認して、もう一度お試しください。', true); }
+          finally { setBusy(false); }
         }
         const close = () => transition(cleanup, true);
         modal.querySelector('.resident-close').onclick = close;
@@ -319,9 +342,8 @@
         untrap = focusTraps.activate(modal, { initialFocus: modal });
         const initial = agents.find(a => a.id === id) || agents[0];
         if (initial) select(initial);
-        // 定義が1件も無いときだけ、サイドバーの追加入口から新規の下書きで始める。
-        else if (startNew && !state.error) modal.querySelector('.resident-add').onclick();
-        else select(undefined);
+        // 定義が1件も無いときだけ、サイドバーの追加入口から方法を選ぶ。
+        else { select(undefined); if (startNew && !state.error) { addButton.focus(); addButton.onclick(); } }
         if (state.error) { message(state.error, true); modal.querySelector('.resident-add').disabled = true; }
       });
     };

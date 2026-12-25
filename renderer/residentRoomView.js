@@ -758,7 +758,7 @@
     function renderNew() {
       const recent = cardAgent ? M.recentThreads(threads, cardAgent.id) : [];
       const focusedRecent = messages.contains(document.activeElement) ? document.activeElement.dataset.threadId : null;
-      updateContent(messages, JSON.stringify(['new', cardAgent?.id, recent.map(({ id, title, updatedAt, messageCount, replyCount }) => [id, title, updatedAt, messageCount, replyCount])]), () => {
+      updateContent(messages, JSON.stringify(['new', cardAgent?.id, cardAgent?.name, recent.map(({ id, title, updatedAt, messageCount, replyCount }) => [id, title, updatedAt, messageCount, replyCount])]), () => {
         const nodes = [el('p', '', '新しいスレッドを始めます。相談してほしい相手を @名前 で指定して書き込んでください')];
         if (recent.length) {
           const group = el('section', 'resident-room-recent');

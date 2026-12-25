@@ -5386,11 +5386,12 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
   grid-column: 1 / -1;
   grid-row: auto;
   justify-self: start;
-  margin-top: 8px;
+  margin-top: 5px;
   white-space: normal;
   height: auto;
   min-height: 24px;
 }
+.resident-card-pane.has-label + .pane-watch-card { margin-top: 6px; }
 
 .resident-card:has(> .resident-card-pane.has-label) { padding-bottom: 8px; }
 

@@ -3378,13 +3378,20 @@ withApp('E05', () => launch([], { isolatedProfile: true }), async ({ win }) => {
         // #787 ペイン表示ボタンが別行に出る状態も、実際の並び順で間隔を測る。
         const pane = el.querySelector('.resident-card-pane');
         const edges = nodes.map(node => node.matches('.pane-watch-card') ? node.getBoundingClientRect() : ink(node));
-        if (pane.classList.contains('has-label')) edges.push(pane.getBoundingClientRect());
+        const labelled = pane.classList.contains('has-label');
+        // 名前の行は、字面より下に見える背景・枠線付きボタンの下端まで含める。
+        edges[0] = { ...edges[0], bottom: Math.max(edges[0].bottom, button.bottom,
+          labelled ? 0 : pane.getBoundingClientRect().bottom) };
+        if (labelled) edges.push(pane.getBoundingClientRect());
         edges.sort((a, b) => a.top - b.top);
         const gaps = edges.slice(1).map((edge, i) => edge.top - edges[i].bottom);
+        const paneIndex = labelled ? edges.findIndex(edge => edge.top === pane.getBoundingClientRect().top) : -1;
         const failure = el.querySelector('.resident-card-failure');
         const sub = el.querySelector('.resident-card-sub');
         const watch = el.querySelector('.pane-watch-card');
         return { paneLabel: pane.classList.contains('has-label'),
+          paneTopGap: paneIndex > 0 ? gaps[paneIndex - 1] : null,
+          paneWatchGap: !labelled || watch.hidden ? null : watch.getBoundingClientRect().top - pane.getBoundingClientRect().bottom,
           paneFailureGap: !pane.classList.contains('has-label') || failure.hidden ? null : failure.getBoundingClientRect().top - pane.getBoundingClientRect().bottom,
           watchFailureGap: watch.hidden || failure.hidden ? null : failure.getBoundingClientRect().top - watch.getBoundingClientRect().bottom,
           padding: getComputedStyle(el).padding,
@@ -3415,6 +3422,12 @@ withApp('E05', () => launch([], { isolatedProfile: true }), async ({ win }) => {
         console.log('watch card spacing (px)', JSON.stringify({ kind, shown, watched }));
         expect(watched.shown).toBe(shown);
         expect.soft(watched.bottom, `${kind}: 下の余白 >= 最大間隔 ${watched.maxGap}px`).toBeGreaterThanOrEqual(watched.maxGap);
+        if (watched.paneLabel) {
+          expect.soft(watched.paneTopGap, `${kind}: 文字つきボタンの上は7px以上`).toBeGreaterThanOrEqual(7);
+        }
+        if (watched.paneWatchGap !== null) {
+          expect.soft(watched.paneWatchGap, `${kind}: 文字つきボタンと見守り札は6px`).toBe(6);
+        }
         if (watched.paneFailureGap !== null) {
           expect.soft(watched.paneFailureGap, `${kind}: ボタンと失敗の文は8px以上`).toBeGreaterThanOrEqual(8);
         }

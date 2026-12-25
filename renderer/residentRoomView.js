@@ -738,7 +738,8 @@
       updateContent(cardStatus, key, () => {
         if (!problem) return [];
         const nodes = [el('p', '', `${agent.name}は${state.status === 'stopped' ? '停止中です。再開してから送ってください。' : `異常で止まっています。${state.error || ''}${state.roomPane ? 'ペインで原因を確かめてください。' : ''}`}`)];
-        const resume = button(operation ? '再開しています…' : `${agent.name}を再開`, () => { if (!state.roomBlocked && !operation) onResume(agent.id); });
+        // 停止の応答待ちを、再開中と誤って案内しない。
+        const resume = button(operation === 'resume' ? '再開しています…' : operation === 'stop' ? '停止しています…' : `${agent.name}を再開`, () => { if (!state.roomBlocked && !operation) onResume(agent.id); });
         resume.dataset.roomAction = 'resume';
         resume.setAttribute('aria-disabled', state.roomBlocked || operation ? 'true' : 'false');
         const controls = el('div', 'resident-room-actions');

@@ -3638,7 +3638,8 @@ function createResidentAgentsGroup() {
     confirmStop: () => openResidentStopConfirmDialog('このスレッドを止めますか？まだ届いていない発言は届かなくなり、以後の発言は記録だけで、誰にも届きません。止めたスレッドは再開できません。', { label: 'スレッドを止める確認', action: '止める' }),
     announce: text => residentSidebar?.announce(text),
   });
-  VKIpc.on('resident-room:open-message', request => { showResidentRoom(); residentRoomView.openMessage(request); });
+  // 通知から開くときは、以前のカードをフォーカスの戻し先にしない。
+  VKIpc.on('resident-room:open-message', request => { residentRoomCaller = null; showResidentRoom(); residentRoomView.openMessage(request); });
   residentSidebar = createResidentSidebar({
     document,
     ipc: VKIpc,

@@ -127,7 +127,17 @@ test('#787 再開の可否・実行中・失敗・ペイン操作と宛先追加
   const status = view.element.querySelector('.resident-room-card-status'); const resume = () => status.querySelector('[data-room-action=resume]');
   assert.equal(resume().getAttribute('aria-disabled'), 'true'); resume().click(); assert.deepEqual(calls, []);
   status.querySelector('[data-room-action=pane]').click(); assert.deepEqual(calls, ['pane:a']);
-  sync({ status: 'stopped', roomOperation: 'resume' }); assert.equal(resume().textContent, '再開しています…');
+  // #787: 停止・再開の応答待ちは操作名を区別し、どちらも再開を受け付けない。
+  for (const [operation, label] of [['stop', '停止しています…'], ['resume', '再開しています…']]) {
+    sync({ status: 'stopped', roomOperation: operation });
+    assert.match(status.textContent, /ハルは停止中/);
+    assert.equal(resume().textContent, label);
+    assert.equal(resume().getAttribute('aria-disabled'), 'true');
+    resume().click(); assert.deepEqual(calls, ['pane:a']);
+  }
+  sync({ status: 'stopped' });
+  assert.equal(resume().textContent, 'ハルを再開');
+  assert.equal(resume().getAttribute('aria-disabled'), 'false');
   sync({ status: 'stopped', roomFailure: '再開失敗' }); assert.match(status.textContent, /再開失敗/); assert.equal(status.querySelectorAll('button').length, 1);
   resume().click(); assert.deepEqual(calls, ['pane:a', 'a']);
   const input = view.element.querySelector('textarea'); input.value = '@ハル 書きかけ'; input.dispatchEvent(new window.Event('input'));

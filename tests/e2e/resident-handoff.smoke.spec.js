@@ -539,7 +539,7 @@ test('停止の帯の「設定を開く」は、アプリ内ブラウザが閉�
     await win.getByRole('button', { name: '設定を開く' }).click();
     await expect(win.locator('.settings-modal')).toBeVisible();
     const field = win.getByLabel('新しい会話へ自動で引き継ぐタイミング', { exact: true });
-    await expect(win.locator('.settings-modal').getByText('常駐エージェント', { exact: true }).first()).toBeVisible();
+    await expect(win.locator('.settings-modal').getByText('常駐エージェント（β）', { exact: true }).first()).toBeVisible();
     await expect(field).toBeVisible();
     await expect(field).toBeInViewport();
     await expect(field).toBeFocused();

@@ -160,3 +160,72 @@ test('画像だけの投稿は、保存の準備中に宛先が止まった場�
   assert.equal((await fs.readdir(f.folder)).filter(name => name.endsWith('.binding.json')).length, 0);
   await f.attachments.cancel(image.id);
 });
+
+test('#813 A1: main の下書き一覧はスレッド・名前・縮小画像を返し、復元後も取り消せる', async t => {
+  const f = await fixture(t);
+  const images = [await f.add(), await f.add('reply.png', thread)];
+  const restored = await f.attachments.draftList();
+  assert.deepEqual(restored.map(m => m.thread), [null, thread]);
+  assert.deepEqual(restored.map(m => m.id), images.map(m => m.id));
+  assert.match(restored[1].thumbnail, /^data:image\/png;base64,/);
+  await f.attachments.cancel(restored[0].id);
+  assert.equal((await f.attachments.draftList()).length, 1);
+});
+
+test('#813 A3/A6: 壊れた管理ファイルでも掃除を1分に制限し、警告は名前ごとに1回', async t => {
+  let clock = Date.now(); const warnings = [];
+  const f = await fixture(t, { now: () => clock, warn: (...args) => warnings.push(args) });
+  const bad = `${thread}-1.binding.json`;
+  await fs.writeFile(path.join(f.folder, bad), '{}', { mode: 0o600 });
+  const orphan = path.join(f.folder, thread + '.png'), temporary = path.join(f.folder, thread + '.tmp');
+  for (const file of [orphan, temporary]) { await fs.writeFile(file, PNG, { mode: 0o600 }); await fs.utimes(file, 1, 1); }
+  clock += 60000; await f.attachments.initialize();
+  assert.equal(warnings.length, 1); assert.equal(warnings[0][1], bad);
+  await fs.unlink(path.join(f.folder, bad));
+  for (let i = 0; i < 29; i++) { clock += 2000; await f.attachments.initialize(); }
+  assert.ok(await fs.stat(orphan));
+  clock += 2000; await f.attachments.initialize();
+  for (const file of [orphan, temporary]) await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+  await fs.writeFile(path.join(f.folder, bad), '{}', { mode: 0o600 });
+  clock += 60000; await f.attachments.initialize(); assert.equal(warnings.length, 1);
+});
+
+test('#813 A4: 保存と撤回が両方失敗しても save-failed を返し、再起動後に後始末を再試行する', async t => {
+  let clock = Date.now();
+  const f = await fixture(t, { now: () => clock, warn() {} }), files = createRoomFiles(f.directory);
+  files.save = async () => { throw new Error('save failed'); };
+  const room = createResidentRoom({ files, attachments: f.attachments, listDefinitions: () => ({ agents: [] }), isStopped: () => false, canDeliver: async () => ({ ok: false }), deliver: async () => ({}), maxRounds: () => 10, autoPump: false, warn() {} });
+  t.after(async () => { await room.close(); files.releaseOwnership(); });
+  const image = await f.add();
+  const unlink = fs.unlink;
+  const mock = t.mock.method(fs, 'unlink', async file => { if (file.endsWith('.binding.json')) throw new Error('rollback failed'); return unlink(file); });
+  const result = await room.post({ author: { kind: 'human' }, text: '画像です', attachmentIds: [image.id] });
+  assert.equal(result.ok, false); assert.equal(result.reason, 'save-failed');
+  mock.mock.restore();
+  // 別の起動では送信されなかった発言を照合して公開の印も戻す。
+  const restarted = createRoomAttachments(f.directory, { now: () => clock });
+  await restarted.initialize(async () => false);
+  assert.equal(JSON.parse(await fs.readFile(path.join(f.folder, image.id + '.json'))).state, 'draft');
+  await f.attachments.cancel(image.id);
+  assert.deepEqual(await f.attachments.draftList(), []);
+});
+
+test('#813 S1: 復号用の環境変数はダミー入力の許可リストだけを返す', () => {
+  const { decoderEnvironment } = require('../utils/residentRoomImageDecode');
+  const source = { PATH: 'dummy-path', HOME: 'dummy-home', TMPDIR: 'dummy-tmp', DISPLAY: ':dummy', SystemRoot: 'dummy-root', ELECTRON_ENABLE_LOGGING: '1', ELECTRON_RUN_AS_NODE: '1', DUMMY_PRIVATE_VALUE: 'dummy-secret', NODE_OPTIONS: 'dummy-options' };
+  assert.deepEqual(decoderEnvironment(source), { PATH: 'dummy-path', HOME: 'dummy-home', TMPDIR: 'dummy-tmp', DISPLAY: ':dummy', SystemRoot: 'dummy-root', ELECTRON_ENABLE_LOGGING: '1' });
+  assert.equal(source.DUMMY_PRIVATE_VALUE, 'dummy-secret');
+});
+
+test('#813 A4: メタデータの巻き戻し書き込みが失敗しても再送でき、古い撤回記録を残さない', async t => {
+  const f = await fixture(t, { warn() {} }), image = await f.add();
+  const binding = await f.attachments.bind(thread, message, [image.id], null);
+  const rename = fs.rename;
+  const mock = t.mock.method(fs, 'rename', async (from, to) => { if (to === path.join(f.folder, image.id + '.json')) throw new Error('metadata unavailable'); return rename(from, to); });
+  await assert.rejects(binding.rollback(), /metadata unavailable/);
+  mock.mock.restore();
+  const retried = await f.attachments.bind(thread, { ...message, at: 2000 }, [image.id], null);
+  await retried.commit();
+  assert.equal((await fs.readdir(f.folder)).filter(n => n.endsWith('.transaction.json')).length, 0);
+  assert.equal((await f.attachments.list(thread, { ...message, at: 2000 })).length, 1);
+});

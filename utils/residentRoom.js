@@ -266,6 +266,13 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     });
   }
 
+  async function attachmentMessageMatches(thread, seq, expected) {
+    let stored;
+    try { stored = await files.read(thread); } catch (error) { if (error.kind === 'missing' || error.code === 'ENOENT') return false; throw error; }
+    const message = stored.messages.find(item => item.seq === seq);
+    return !!message && require('./residentRoomAttachments').fingerprint(message) === expected;
+  }
+
   async function initialize() {
     const owner = files.acquireOwnership();
     if (!owner.ok) { blocked = { reason: owner.reason === 'owned-elsewhere' ? 'room-owned-elsewhere' : 'room-unavailable', at: Date.now() }; return blocked.reason; }
@@ -276,7 +283,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       corrupt = new Set(result.corrupt);
       for (const id of result.temporary || []) unavailable.add(id);
       await Promise.all(result.threads.filter(item => item.sending).map(item => restoreSending(item.id)));
-      if (attachments) { try { await attachments.initialize(); } catch (error) { warn('Room attachments:', error.message); } }
+      if (attachments) { try { await attachments.initialize(attachmentMessageMatches); } catch (error) { warn('Room attachments:', error.message); } }
       loadedAt = now();
       loaded = true;
       blocked = null;
@@ -428,9 +435,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
           try {
             if (attachmentIds.length) binding = await attachments.bind(built.next.id, built.next.messages.at(-1), attachmentIds, threadId ?? null);
             await commit(built.next, { reserve: true, guard });
-            binding?.commit();
+            await binding?.commit();
           } catch (error) {
-            if (binding) await binding.rollback();
+            if (binding) { try { await binding.rollback(); } catch (rollbackError) { warn('Room attachment rollback:', rollbackError.message); } }
             if (error.code === 'guard-rejected') {
               if (rejected === 'image-recipient-changed') return { ok: false, message: '画像だけでは誰にも届きません。届けたい相手を @名前 で書いてください。' };
               if (rejected === 'definitions-changed') continue; // 定義が変わった。読み直して組み立て直す。
@@ -588,7 +595,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     if (gate) return refuse(gate, 'list', audience);
     const agents = listDefinitions()?.agents || [];
     const all = [...summaries.values()].map(item => listItem(item, agents)).sort((a, b) => (audience === 'human' ? Number(b.replyCount > 0) - Number(a.replyCount > 0) : 0) || b.updatedAt - a.updatedAt);
-    return { ok: true, threads: all, corrupt: [...corrupt], unavailable: [...unavailable] };
+    return { ok: true, threads: all, ...(audience === 'human' && attachments ? { draftAttachments: await attachments.draftList() } : {}), corrupt: [...corrupt], unavailable: [...unavailable] };
   }
 
   /** 常駐向けの一覧（新しい順に一部だけ）。 */
@@ -1063,7 +1070,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   /** 未読のある宛先へ、配達を試みる。周期の確認と、投稿のあとに呼ぶ。同じ宛先の配達は重ねない。未読が無ければ、本文は読まない。定義の取得と要約の走査は、1 回の周期で 1 回だけ行う。 */
   async function pump() {
     if (await ready()) return;
-    if (attachments) { try { await attachments.initialize(); } catch (error) { warn('Room attachments:', error.message); } }
+    if (attachments) { try { await attachments.initialize(attachmentMessageMatches); } catch (error) { warn('Room attachments:', error.message); } }
     await retryPending();
     await observeResponses();
     const byRecipient = unreadByRecipient();

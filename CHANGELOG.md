@@ -1,6 +1,6 @@
 # Changelog
 
-- [ 機能追加 ] 相談ルームの新しい相談・返事にPNG・JPEG画像をボタン・ドラッグ・貼り付けで添付し、縮小表示・拡大・常駐への共有ができる機能を追加（[#813](https://github.com/vektor-inc/vk-terminals/issues/813)）
+- [ 機能追加 ] 相談ルームの新しい相談・返事にPNG・JPEG画像をボタン・ドラッグ・貼り付けで添付し、縮小表示・拡大・常駐への共有ができる機能を追加。未送信画像は画面の再読み込みでも復元し、連続した添付を順に受け付ける（[#813](https://github.com/vektor-inc/vk-terminals/issues/813)）
 
 - [ 機能追加 ] 常駐エージェントが相談ルームから担当者・既存ラベル付きの GitHub issue を作成し、同じスレッドの新しい発言へ URL を記録できる専用ツールを追加。作成中の投稿・停止と、日本語・絵文字の入力に対応（1スレッド10件まで）（[#797](https://github.com/vektor-inc/vk-terminals/issues/797)）
 

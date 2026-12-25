@@ -50,8 +50,8 @@
     let hintTimer = null, lastHintAnnouncement = '';
     let current = null, currentId = null, composing = false, options = [], optionIndex = -1, query = null, escaped = false;
     const drafts = new Map(), sending = new Set(), failures = new Map(), stopFailures = new Map(), replyFailures = new Map(), responseFailures = new Map(), messageNodes = new Map();
-    const imageDrafts = new Map(), imageLoading = new Map(), imageErrors = new Map();
-    let imageModalOpen = false;
+    const imageDrafts = new Map(), imageLoading = new Map(), imageErrors = new Map(), imagePendingCounts = new Map();
+    let imageModalOpen = false, imagesRestored = false;
     const draftImages = id => imageDrafts.get(id) || [];
     const hasDraft = id => !!(drafts.get(id) || draftImages(id).length || imageLoading.get(id));
     const firstUnreadBeforePost = new Map();
@@ -95,8 +95,9 @@
     const stoppedImageNote = el('p', 'resident-room-draft');
     const imageAlert = el('p', 'resident-room-error'); imageAlert.setAttribute('role', 'alert'); imageAlert.hidden = true;
     const imageStatus = el('p', 'resident-room-hint'); imageStatus.setAttribute('role', 'status'); imageStatus.hidden = true;
-    const dropHint = el('div', 'resident-room-drop-hint', 'ここで離すと、返事に画像を添付します／まだ送信はされません'); dropHint.hidden = true;
-    actions.append(submit, attach, shortcut); compose.append(label, suggestionList, input, hint, draftGallery, imageAlert, imageStatus, actions, imagePicker, dropHint);
+    const dropHint = el('div', 'resident-room-drop-hint'); dropHint.hidden = true;
+    dropHint.append(el('strong', '', 'ここで離すと、返事に画像を添付します'), el('span', 'resident-room-hint', 'まだ送信はされません'));
+    actions.append(submit, shortcut, attach); compose.append(label, suggestionList, input, hint, draftGallery, imageAlert, imageStatus, actions, imagePicker, dropHint);
     compose.addEventListener('submit', event => { event.preventDefault(); post(); });
     detail.append(detailHeader, alert, band, messages, jump, compose); layout.append(aside, detail); section.append(header, layout);
     const row = el('div', 'resident-room-row'); row.hidden = true;
@@ -115,7 +116,7 @@
       try { return await ipc.invoke(channel, value); } catch (error) { return { ok: false, message: `読み書きできませんでした。${error.message}` }; }
     }
     function canAttach() {
-      return visible && selected !== undefined && !loadFailed && !compose.hidden && !sending.has(selected) && !M.blocked(current) && result?.ok === true;
+      return visible && selected !== undefined && !loadFailed && !compose.hidden && !sending.has(selected) && !M.blocked(current) && result?.ok === true && result.draftAttachments !== null;
     }
     function renderDraftImages(closed = M.blocked(current)) {
       const images = draftImages(selected);
@@ -136,7 +137,7 @@
           if (selected !== id) return;
           renderComposer();
           const buttons = draftGallery.querySelectorAll?.('button') || [];
-          (buttons[Math.min(index, buttons.length - 1)] || input).focus();
+          (buttons[Math.min(index, buttons.length - 1)] || (M.blocked(current) ? band.querySelector('button') : input)).focus();
         }, 'settings-secondary-button resident-room-image-remove');
         remove.disabled = sending.has(selected);
         remove.setAttribute('aria-label', `画像${index + 1}（${image.name}）の添付を取り消す`);
@@ -145,34 +146,48 @@
       draftGallery.hidden = !images.length;
       if (closed && images.length) {
         setText(stoppedImageNote, `添付した画像 ${images.length} 枚（未送信）`);
-        if (stoppedImageNote.parentNode !== band) band.append(stoppedImageNote);
-        if (draftGallery.parentNode !== band) band.append(draftGallery);
-      } else if (draftGallery.parentNode !== compose) compose.insertBefore(draftGallery, imageAlert);
+        band.insertBefore(stoppedImageNote, band.querySelector('button'));
+        band.insertBefore(draftGallery, band.querySelector('button'));
+      } else {
+        stoppedImageNote.remove();
+        if (draftGallery.parentNode !== compose) compose.insertBefore(draftGallery, imageAlert);
+      }
       setText(imageAlert, imageErrors.get(selected) || ''); setHidden(imageAlert, !imageErrors.get(selected));
       setText(imageStatus, imageLoading.get(selected) ? '画像を読み込んでいます…' : ''); setHidden(imageStatus, !imageLoading.get(selected));
     }
     async function importImages(files, origin) {
-      if (!canAttach() || imageLoading.get(selected)) return;
+      if (!canAttach()) return;
       const id = selected;
-      const errors = [];
-      // drop のイベント内で File を取得し、その場で読み始める。元のパスは main に渡さない。
-      const reads = files.slice(0, 4 - draftImages(id).length).map(file => {
+      // File はイベント中に取得し、スレッドごとの待ち行列で順番を保つ。
+      const previous = imageLoading.get(id) || Promise.resolve();
+      const accepted = files.slice(0, Math.max(0, 4 - draftImages(id).length - (imagePendingCounts.get(id) || 0)));
+      const overflow = accepted.length < files.length;
+      imagePendingCounts.set(id, (imagePendingCounts.get(id) || 0) + accepted.length);
+      const reads = accepted.map(file => {
         if (file.size > 10 * 1024 * 1024) return Promise.resolve({ name: file.name, error: '10 MBを超えています。縮小してから添付してください。' });
         return file.arrayBuffer().then(bytes => ({ name: file.name, bytes: new Uint8Array(bytes) }), () => ({ name: file.name, error: '読み込めませんでした。もう一度添付してください。' }));
       });
-      if (files.length > reads.length) errors.push('添付できるのは4枚までです。上限を超えた画像は添付していません。');
-      imageLoading.set(id, true); imageErrors.delete(id); renderComposer();
-      let added = 0;
-      for (const read of reads) {
-        const item = await read;
-        if (item.error) { errors.push(`「${item.name}」は${item.error}`); continue; }
-        const response = await invoke('resident-room:attachment-import', { thread: id, existing: draftImages(id).map(image => image.id), name: item.name, bytes: item.bytes });
-        if (response.ok) { imageDrafts.set(id, [...draftImages(id), response.attachment]); added++; }
-        else errors.push(`「${item.name}」: ${response.message || '画像を読み込めませんでした。もう一度添付してください。'}`);
-      }
-      imageLoading.delete(id); imageErrors.set(id, errors.join('\n'));
-      if (added) announce(`画像を ${added} 枚添付しました。合計 ${draftImages(id).length} 枚`);
-      if (selected === id) { renderComposer(); (origin === 'button' ? attach : input).focus(); }
+      const task = previous.then(async () => {
+        const errors = overflow ? ['添付できるのは4枚までです。上限を超えた画像は添付していません。'] : []; let added = 0;
+        for (const read of reads) {
+          try {
+            const item = await read;
+            if (draftImages(id).length >= 4) { errors.push('添付できるのは4枚までです。上限を超えた画像は添付していません。'); continue; }
+            if (item.error) { errors.push(`「${item.name}」は${item.error}`); continue; }
+            const response = await invoke('resident-room:attachment-import', { thread: id, name: item.name, bytes: item.bytes });
+            if (response.ok) { imageDrafts.set(id, [...draftImages(id), response.attachment]); added++; }
+            else errors.push(`「${item.name}」: ${response.message || '画像を読み込めませんでした。もう一度添付してください。'}`);
+          } finally { imagePendingCounts.set(id, imagePendingCounts.get(id) - 1); }
+        }
+        imageErrors.set(id, [imageErrors.get(id), ...errors].filter(Boolean).join('\n'));
+        if (added) announce(`画像を ${added} 枚添付しました。合計 ${draftImages(id).length} 枚`);
+      }).finally(() => {
+        if (imageLoading.get(id) === task) imageLoading.delete(id);
+        if (selected === id) { renderComposer(); (M.blocked(current) ? band.querySelector('button') : origin === 'button' ? attach : input)?.focus(); }
+      });
+      if (!imageLoading.has(id)) imageErrors.delete(id);
+      imageLoading.set(id, task); renderComposer();
+      await task;
     }
     imagePicker.addEventListener('change', () => { const files = Array.from(imagePicker.files || []); imagePicker.value = ''; importImages(files, 'button'); });
     input.addEventListener('paste', event => {
@@ -201,14 +216,17 @@
     document.addEventListener?.('dragleave', event => { if (!event.relatedTarget) clearDrag(); });
     function renderMessageImages(entry, message, thread) {
       if (!message.attachments?.length) return;
-      if (!entry.images) { entry.images = el('div', 'resident-room-sent-images'); entry.article.append(entry.images); entry.imageNodes = new Map(); }
+      if (!entry.images) { entry.images = el('div', 'resident-room-sent-images'); entry.article.insertBefore(entry.images, entry.notes); entry.imageNodes = new Map(); }
       message.attachments.forEach((image, index) => {
         let tile = entry.imageNodes.get(image.id);
         if (!tile) {
           tile = button('', () => expandImage(thread, message, index, tile), 'settings-secondary-button resident-room-sent-image');
           tile.setAttribute('aria-label', `画像${index + 1}（${image.name}）を拡大`);
+          tile.classList.add('image-unavailable');
           tile.append(el('span', '', `画像${index + 1}（${image.name}）`));
-          entry.images.append(tile); entry.imageNodes.set(image.id, tile);
+          const card = el('div');
+          card.append(tile, el('span', 'resident-room-sent-image-caption', `画像${index + 1}`));
+          entry.images.append(card); entry.imageNodes.set(image.id, tile);
         }
         if (tile.imageLoaded || tile.imagePending) return;
         tile.imagePending = true;
@@ -216,8 +234,8 @@
           tile.imagePending = false;
           if (response.ok) {
             const preview = el('img'); preview.src = response.data; preview.alt = `画像${index + 1}（${image.name}）`; preview.width = 200; preview.height = 128;
-            preview.addEventListener('error', () => { tile.imageLoaded = false; setText(tile, `画像を読み込めません（${image.name}）`); });
-            tile.replaceChildren(preview); tile.imageLoaded = true;
+            preview.addEventListener('error', () => { tile.imageLoaded = false; tile.classList.add('image-unavailable'); setText(tile, `画像を読み込めません（${image.name}）`); });
+            tile.replaceChildren(preview); tile.classList.remove('image-unavailable'); tile.imageLoaded = true;
           } else setText(tile, `${response.missing ? '画像が見つかりません' : '画像を読み込めません'}（${image.name}）`);
         });
       });
@@ -239,11 +257,13 @@
         if (response.ok) { image.src = response.data; image.hidden = false; }
         else setText(error, response.missing ? '画像が見つかりません' : '画像を読み込めません');
       };
-      navigation.append(button('前の画像', () => { index = (index + message.attachments.length - 1) % message.attachments.length; show(); }), button('次の画像', () => { index = (index + 1) % message.attachments.length; show(); }), button('閉じる', () => dialog.close()));
+      const closeImage = button('閉じる', () => dialog.close());
+      navigation.append(button('前の画像', () => { index = (index + message.attachments.length - 1) % message.attachments.length; show(); }), button('次の画像', () => { index = (index + 1) % message.attachments.length; show(); }), closeImage);
+      if (message.attachments.length === 1) { navigation.children[0].hidden = true; navigation.children[1].hidden = true; }
       dialog.setAttribute('aria-label', '添付画像の拡大');
       dialog.append(name, image, error, navigation); document.body.append(dialog);
       dialog.addEventListener('close', () => { revision++; dialog.remove(); imageModalOpen = false; reportVisibility(); origin.focus(); });
-      dialog.showModal(); show();
+      dialog.showModal(); closeImage.focus(); show();
     }
     function syncSidebar() {
       const delayCount = threads.reduce((sum, t) => sum + (t.deliveryWaitCount || 0), 0);
@@ -388,7 +408,7 @@
       const value = drafts.get(selected) || ''; if (!composing && input.value !== value) input.value = value;
       input.readOnly = sending.has(selected); compose.setAttribute('aria-busy', input.readOnly ? 'true' : 'false');
       const loading = !!imageLoading.get(selected);
-      attach.disabled = input.readOnly || loading;
+      attach.disabled = input.readOnly;
       submit.setAttribute('aria-disabled', input.readOnly || loading ? 'true' : 'false'); setText(submit, input.readOnly ? '送信中…' : '送信');
       // 状態が変わった発言に、以前の保存失敗を残さない。
       const replyFailure = replyFailures.get(selected);
@@ -773,6 +793,10 @@
       if (token !== generation) { requestRefresh(); return; }
       result = next;
       if (next.ok) {
+        if (!imagesRestored && next.draftAttachments !== null) {
+          for (const image of next.draftAttachments || []) imageDrafts.set(image.thread, [...draftImages(image.thread), image]);
+          imagesRestored = true;
+        }
         threads = next.threads; read = M.reconcileRead(threads, read);
         for (const id of responseFailures.keys()) if (!threads.some(thread => thread.id === id)) responseFailures.delete(id);
         for (const id of replyFailures.keys()) if (!threads.some(thread => thread.id === id)) replyFailures.delete(id);
@@ -878,6 +902,8 @@
           // 未読が残っていなければ、送った返事が見える末尾へ移す。
           if (!firstUnreadBeforePost.has(response.thread)) followBottom = true;
         }
+      } else if (!text.trim() && attachmentIds.length && response.message?.startsWith('画像だけでは')) {
+        failures.delete(id); imageErrors.set(id, response.message); if (selected === id) input.focus();
       } else { failures.set(id, response.message || '送信できませんでした。文章と画像は残っています。もう一度送信してください。'); if (!text.trim()) input.focus(); }
       if (visible && generation === token) renderComposer();
       requestRefresh();

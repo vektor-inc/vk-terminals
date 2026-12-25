@@ -1420,3 +1420,123 @@ test('#785 U7: 返事を書くボタンを作り直しても同じ操作へフ�
   assert.deepEqual(f.doc.activeElement.focusOptions, { preventScroll: true });
   f.view.setVisible(false);
 });
+
+async function addReviewDraft(f, name) {
+  const input = f.nodes.find(n => n.tag === 'textarea');
+  await input.fire('paste', { clipboardData: { getData: () => '', files: [{ name, size: 10, arrayBuffer: async () => new ArrayBuffer(10) }] }, preventDefault() {} });
+  await pause();
+  await answer(f, 'resident-room:attachment-import', { ok: true, attachment: { id: name, name, thumbnail: 'data:image/png;base64,AA==' } });
+}
+
+// #813: 待ち時間中の連続操作と、画面の作り直しを含めて状態を確認する。
+test('#813 A2/U5: 復元した画像と連続した貼り付け・選択・ドロップを順番に取り込む', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  await addReviewDraft(f, 'restored.png');
+  const input = f.nodes.find(n => n.tag === 'textarea'), picker = f.nodes.find(n => n.type === 'file');
+  const detail = f.nodes.find(n => n.className === 'resident-room-detail');
+  const submit = f.nodes.find(n => n.textContent === '送信');
+  let finish;
+  const file = name => ({ name, size: 10, arrayBuffer: async () => new ArrayBuffer(10) });
+  const first = { ...file('one.png'), arrayBuffer: () => new Promise(resolve => { finish = resolve; }) };
+  await input.fire('paste', { clipboardData: { getData: () => '', files: [first] }, preventDefault() {} });
+  picker.files = [file('two.png')]; await picker.fire('change');
+  await detail.fire('drop', { dataTransfer: { types: ['Files'], files: [file('three.png'), file('over.png')] }, preventDefault() {} });
+  assert.equal(submit.attrs['aria-disabled'], 'true');
+  assert.equal(f.nodes.find(n => n.textContent === '画像を添付').disabled, false);
+  finish(new ArrayBuffer(10)); await pause();
+  for (const name of ['one.png', 'two.png', 'three.png']) {
+    const item = f.pending.shift(); assert.equal(item.name, 'resident-room:attachment-import'); assert.equal(item.value.name, name); assert.equal(item.value.thread, 'a');
+    item.resolve({ ok: true, attachment: { id: name, name, thumbnail: 'data:image/png;base64,AA==' } }); await pause();
+  }
+  assert.equal(f.pending.some(n => n.name === 'resident-room:attachment-import'), false);
+  assert.equal(submit.attrs['aria-disabled'], 'false');
+  assert.ok(f.nodes.some(n => n.textContent.includes('上限を超えた画像')));
+  assert.equal(f.nodes.find(n => n.className === 'resident-room-draft-images').children.length, 4);
+});
+
+test('#813 A5/U6/U7: 停止中の下書きはボタンの前にまとまり、最後の取消後は新規ボタンへ移る', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  await addReviewDraft(f, 'one.png'); await addReviewDraft(f, 'two.png');
+  f.view.refresh(); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), stopped: true } });
+  const band = f.nodes.find(n => n.className === 'resident-room-band');
+  const gallery = f.nodes.find(n => n.className === 'resident-room-draft-images');
+  const note = f.nodes.find(n => n.textContent === '添付した画像 2 枚（未送信）');
+  const start = band.children.find(n => n.tag === 'button');
+  const grouped = band.children.indexOf(note) < band.children.indexOf(gallery) && band.children.indexOf(gallery) < band.children.indexOf(start);
+  for (const remaining of [1, 0]) {
+    const remove = gallery.children[0].children.find(n => n.tag === 'button');
+    const cancelling = remove.fire('click'); await pause();
+    await answer(f, 'resident-room:attachment-cancel', { ok: true }); await cancelling;
+    if (remaining) assert.equal(note.textContent, '添付した画像 1 枚（未送信）');
+  }
+  assert.equal(note.parentNode, null); assert.equal(gallery.hidden, true); assert.equal(f.doc.activeElement, start); assert.equal(grouped, true);
+});
+
+test('#813 U1/U2/U3/U4/U9/U10: 案内・送信操作・番号・配達注意の順序と単一画像の拡大', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  const drop = f.nodes.find(n => n.className === 'resident-room-drop-hint');
+  assert.deepEqual(drop.children.map(n => n.textContent), ['ここで離すと、返事に画像を添付します', 'まだ送信はされません']);
+  const actions = f.nodes.find(n => n.className === 'resident-room-actions');
+  assert.equal(actions.children[0].textContent, '送信'); assert.match(actions.children[1].textContent, /Enter で送信/); assert.equal(actions.children[2].textContent, '画像を添付');
+  await answer(f, 'resident-room:list', listing);
+  const body = thread('a'); body.messages[0].attachments = [{ id: 'one', name: 'screen.png' }];
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+  const tile = f.nodes.find(n => n.className.includes('resident-room-sent-image') && n.tag === 'button');
+  const article = f.nodes.find(n => n.tag === 'article');
+  assert.ok(article.children.findIndex(n => n.className === 'resident-room-sent-images') < article.children.findIndex(n => n.className === 'resident-room-warning'));
+  await answer(f, 'resident-room:attachment-image', { ok: true, data: 'data:image/png;base64,AA==' });
+  assert.equal(tile.parentNode.children[1].textContent, '画像1');
+  // 実ブラウザを起動せず dialog の呼び出しとフォーカス先を記録する。
+  const createElement = f.doc.createElement;
+  f.doc.createElement = tag => { const node = createElement(tag); if (tag === 'dialog') node.showModal = () => {}; return node; };
+  await tile.fire('click');
+  assert.equal(f.nodes.find(n => n.textContent === '前の画像').hidden, true);
+  assert.equal(f.nodes.find(n => n.textContent === '次の画像').hidden, true);
+  assert.equal(f.doc.activeElement.textContent, '閉じる');
+});
+
+test('#813 U8: 画像だけの拒否理由は入力欄付近の alert に一度だけ出す', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  await addReviewDraft(f, 'one.png');
+  const sending = f.nodes.find(n => n.textContent === '送信').fire('click'); await pause();
+  const message = '画像だけでは誰にも届きません。届けたい相手を @名前 で書いてください。';
+  await answer(f, 'resident-room:post', { ok: false, message }); await sending;
+  const alerts = f.nodes.filter(n => n.attrs.role === 'alert' && !n.hidden && n.textContent === message);
+  assert.equal(alerts.length, 1); assert.equal(alerts[0].parentNode.tag, 'form');
+  assert.equal(f.doc.activeElement.tag, 'textarea');
+});
+
+
+test('#813 A1: 画面の準備後に main の画像下書きをスレッドへ復元する', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', { ...listing, draftAttachments: [{ id: 'one', thread: 'a', name: 'one.png', thumbnail: 'data:image/png;base64,AA==' }] });
+  await answer(f, 'resident-room:read', { ok: true, thread: thread('a') });
+  assert.equal(f.nodes.find(n => n.className === 'resident-room-draft-images').children.length, 1);
+});
+
+for (const check of ['U9', 'U10']) test(`#813 ${check}: 画像の表示順と拡大時の操作`, async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  await answer(f, 'resident-room:list', listing);
+  const body = thread('a'); body.messages[0].attachments = [{ id: 'one', name: 'screen.png' }];
+  await answer(f, 'resident-room:read', { ok: true, thread: body });
+  const tile = f.nodes.find(n => n.tag === 'button' && n.className.includes('resident-room-sent-image'));
+  if (check === 'U10') {
+    const article = f.nodes.find(n => n.tag === 'article');
+    assert.equal(article.children[2].className, 'resident-room-sent-images');
+  } else {
+    const createElement = f.doc.createElement;
+    f.doc.createElement = tag => { const node = createElement(tag); if (tag === 'dialog') node.showModal = () => {}; return node; };
+    await tile.fire('click');
+    assert.equal(f.nodes.find(n => n.textContent === '前の画像').hidden, true);
+    assert.equal(f.nodes.find(n => n.textContent === '次の画像').hidden, true);
+    assert.equal(f.doc.activeElement.textContent, '閉じる');
+  }
+});

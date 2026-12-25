@@ -24,9 +24,9 @@
 .resident-room-image-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .resident-room-image-remove { position: absolute; top: 0; right: 0; width: 28px; height: 28px; padding: 0; }
 .resident-room-sent-images { grid-template-columns: repeat(auto-fit, minmax(0, 200px)); margin-top: 12px; }
-.resident-room-sent-image { width: 200px; max-width: 100%; height: 128px; padding: 0; overflow: hidden; overflow-wrap: anywhere; }
-.resident-room-sent-image img { display: block; width: 100%; height: 128px; object-fit: contain; }
-.resident-room-drop-hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; background: var(--vktm--color--bg, #161b22); color: inherit; pointer-events: none; }
+.resident-room-sent-image { width: 200px; max-width: 100%; height: 128px; box-sizing: border-box; padding: 8px; white-space: normal; overflow: hidden; overflow-wrap: anywhere; }
+.resident-room-sent-image img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.resident-room-drop-hint { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 8px; text-align: center; word-break: auto-phrase; align-items: center; justify-content: center; padding: 24px; background: var(--vktm--color--bg, #161b22); color: inherit; pointer-events: none; }
 .room-drag-ready { outline: 2px solid #3d8fd9; outline-offset: -2px; }
 .room-drag-over, .room-drop-done { outline: 2px solid #56d364; outline-offset: -2px; }
 .room-drop-done { animation: room-image-drop 0.4s ease-out; }
@@ -190,3 +190,13 @@
 .resident-room-no-reply .resident-room-delivery-wait { margin-top: 8px; }
 .resident-room-delivery-wait button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .resident-room .resident-room-delivery-auto { margin-top: 16px; }
+
+/* 添付の状態と停止した下書き
+   ========================================================================== */
+.resident-room-sent-image.image-unavailable { border-style: dashed; }
+.resident-room-drop-hint strong { color: #56d364; }
+.resident-room-band > .resident-room-draft + .resident-room-draft-images { margin-top: 12px; }
+
+.resident-room-sent-image-caption { display: block; margin-top: 4px; line-height: 1.4; }
+
+.resident-room-band > .resident-room-draft-images + button { margin-top: 24px; }

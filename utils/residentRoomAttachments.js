@@ -10,10 +10,10 @@ const MAX_TOTAL = 512 * 1024 * 1024, MAX_MESSAGE = 20 * 1024 * 1024;
 const fingerprint = message => createHash('sha256').update(JSON.stringify([message.seq, message.at, message.author, message.text])).digest('hex');
 
 /** 発言ファイルとは独立した対応表。本文の読めることを添付の健全性に依存させない。 */
-function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date.now, quota = MAX_TOTAL } = {}) {
+function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date.now, quota = MAX_TOTAL, warn = console.warn } = {}) {
   const parent = path.join(dataDirectory, 'resident-agents'), directory = path.join(parent, 'room-attachments');
-  const drafts = new Map(), publishing = new Set(), bindings = new Set();
-  let chain = Promise.resolve(), initialized = false, lastSweep = -Infinity;
+  const drafts = new Map(), publishing = new Set(), bindings = new Set(), warned = new Set();
+  let chain = Promise.resolve(), lastSweep = -Infinity;
   const serial = task => { const result = chain.then(task); chain = result.catch(() => {}); return result; };
   async function folder() {
     for (const dir of [dataDirectory, parent, directory]) {
@@ -69,29 +69,73 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
       return binding.images.filter(m => UUID.test(m.id) && typeof m.name === 'string' && ['png', 'jpeg'].includes(m.format)).map(m => ({ ...m, name: imageName(m.name) }));
     } catch { return []; } // 添付の欠損・破損で文章の読み取りを止めない。
   }
+  function warning(name) {
+    if (!warned.has(name)) { warned.add(name); warn('Room attachment metadata:', name); }
+  }
+  function validateTransaction(transaction) {
+    if (!UUID.test(transaction.thread) || transaction.binding !== bindingName(transaction.thread, transaction.seq) || !/^[a-f0-9]{64}$/.test(transaction.fingerprint) || !Array.isArray(transaction.images) || !transaction.images.length || transaction.images.length > 4 || transaction.images.some(image => !UUID.test(image.id) || image.state !== 'draft')) throw new Error('invalid transaction');
+  }
+  async function retract(transaction, name) {
+    validateTransaction(transaction);
+    // 記録は最後に消す。途中で失敗しても次の掃除で撤回をやり直す。
+    await fs.unlink(path.join(directory, transaction.binding)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    bindings.delete(transaction.binding);
+    for (const image of transaction.images) await write(image.id + '.json', JSON.stringify(image));
+    await fs.unlink(path.join(directory, name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
   return {
     // 所有権を得た相談ルームの ready の後だけ呼ぶ。参照を検査できないときは何も消さない。
-    initialize: () => serial(async () => {
-      if (initialized && now() - lastSweep < 60000) return;
+    initialize: (messageMatches = null) => serial(async () => {
+      if (now() - lastSweep < 60000) return;
       lastSweep = now();
       await folder();
       const referenced = new Set();
-      const names = await fs.readdir(directory);
+      let names = await fs.readdir(directory);
       for (const name of names.filter(n => n.endsWith('.binding.json'))) bindings.add(name);
+      // 壊れた管理ファイルが一つでもあれば、後始末も含めて削除しない。
+      for (const name of names.filter(n => n.endsWith('.json'))) {
+        try {
+          const value = await json(name);
+          if (name.endsWith('.transaction.json')) validateTransaction(value);
+          if (UUID.test(name.slice(0, -5)) && (value.id !== name.slice(0, -5) || !['draft', 'published'].includes(value.state) || !Number.isFinite(value.at))) throw new Error('invalid metadata');
+          if (name.endsWith('.binding.json') && (!Array.isArray(value.images) || value.images.some(image => !UUID.test(image.id)))) throw new Error('invalid binding');
+        } catch { warning(name); return; }
+      }
+      // 中断した公開は、保存済み発言を照合してから確定または撤回する。
+      for (const name of names.filter(n => UUID.test(n.slice(0, -17)) && n.endsWith('.transaction.json'))) {
+        try {
+          const transaction = await json(name);
+          validateTransaction(transaction);
+          if (transaction.images.some(image => publishing.has(image.id))) continue;
+          if (!messageMatches) return;
+          if (await messageMatches(transaction.thread, transaction.seq, transaction.fingerprint)) await fs.unlink(path.join(directory, name));
+          else await retract(transaction, name);
+        } catch { warning(name); return; }
+      }
+      names = await fs.readdir(directory);
+      let checking = directory;
       try {
         for (const name of names.filter(n => n.endsWith('.binding.json'))) {
+          checking = name;
           const binding = await json(name);
-          if (!Array.isArray(binding.images)) return;
-          for (const image of binding.images) { if (!UUID.test(image.id)) return; referenced.add(image.id); }
+          if (!Array.isArray(binding.images)) throw new Error('invalid binding');
+          for (const image of binding.images) { if (!UUID.test(image.id)) throw new Error('invalid image'); referenced.add(image.id); }
         }
         const obsolete = [];
         for (const name of names.filter(n => UUID.test(n.slice(0, -5)) && n.endsWith('.json'))) {
+          checking = name;
           const id = name.slice(0, -5), meta = await json(name);
           if (!referenced.has(id) && meta.state === 'draft' && Number.isFinite(meta.at) && now() - meta.at > 86400000 && !drafts.has(id)) obsolete.push(id);
         }
         for (const id of obsolete) await removeImage(id);
-        initialized = true;
-      } catch { /* 参照や所有者を確かめられない保存物は残す。 */ }
+        // 管理ファイルを書く前の画像と、一時書き込みも猶予後に回収する。
+        for (const name of names.filter(n => /^[a-f0-9-]{36}\.(tmp|png|jpeg|thumb)$/.test(n))) {
+          const id = name.slice(0, name.lastIndexOf('.'));
+          if (drafts.has(id) || publishing.has(id) || referenced.has(id) || names.includes(id + '.json')) continue;
+          const st = await fs.lstat(path.join(directory, name));
+          if (st.isFile() && !st.isSymbolicLink() && st.nlink === 1 && !(st.mode & 0o077) && (!process.getuid || st.uid === process.getuid()) && now() - st.mtimeMs > 86400000) await fs.unlink(path.join(directory, name));
+        }
+      } catch { warning(checking); } // 参照や所有者を確かめられない保存物は残す。
     }),
     import: request => serial(async () => {
       await folder();
@@ -114,12 +158,25 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
       drafts.set(id, { ...meta, thread: request.thread });
       return { ...meta, thumbnail: 'data:image/png;base64,' + thumbnail.toString('base64') };
     }),
+    draftList: () => serial(async () => publishing.size ? null : Promise.all([...drafts.values()].map(async meta => {
+      let thumbnail = '';
+      try { thumbnail = 'data:image/png;base64,' + (await read(meta.id + '.thumb', 2 * 1024 * 1024)).toString('base64'); }
+      catch { warning(meta.id + '.thumb'); }
+      return { ...meta, thumbnail };
+    }))),
     cancel: id => serial(async () => { if (!drafts.has(id)) return; if (publishing.has(id)) throw new Error('送信中の画像は取り消せません。'); await removeImage(id); drafts.delete(id); }),
     // 対応表を先に公開する。投稿保存が失敗したら表だけ撤回し、再送できる下書きへ戻す。
     bind: (thread, message, ids, draftThread) => serial(async () => {
       if (!Array.isArray(ids) || !ids.length || ids.length > 4 || new Set(ids).size !== ids.length || ids.some(id => !drafts.has(id) || publishing.has(id) || drafts.get(id).thread !== draftThread)) throw new Error('添付を確認できません。もう一度添付してください。');
       if (ids.reduce((sum, id) => sum + drafts.get(id).size, 0) > MAX_MESSAGE) throw new Error('画像は合計20 MBまでです。');
+      for (const name of (await fs.readdir(directory)).filter(n => n.endsWith('.transaction.json'))) {
+        const previous = await json(name);
+        if (previous.images?.some(image => ids.includes(image.id))) await retract(previous, name);
+      }
       const images = ids.map(id => { const { thread: _thread, ...meta } = drafts.get(id); return meta; });
+      const transaction = { thread, seq: message.seq, binding: bindingName(thread, message.seq), fingerprint: fingerprint(message), images };
+      const transactionName = randomUUID() + '.transaction.json';
+      await write(transactionName, JSON.stringify(transaction));
       // 対応表が失われても送信済みの画像を下書きと誤認して掃除しない。
       try {
         for (const image of images) {
@@ -129,14 +186,22 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
         await write(bindingName(thread, message.seq), JSON.stringify({ fingerprint: fingerprint(message), images }));
         bindings.add(bindingName(thread, message.seq));
       } catch (error) {
-        for (const image of images) await write(image.id + '.json', JSON.stringify(image));
+        try { await retract(transaction, transactionName); } catch { warning(transactionName); }
         throw error;
       }
       for (const id of ids) publishing.add(id);
       let settled = false;
       return {
-        commit() { if (settled) return; settled = true; for (const id of ids) { drafts.delete(id); publishing.delete(id); } },
-        rollback: () => serial(async () => { if (settled) return; await fs.unlink(path.join(directory, bindingName(thread, message.seq))); bindings.delete(bindingName(thread, message.seq)); for (const image of images) await write(image.id + '.json', JSON.stringify(image)); settled = true; for (const id of ids) publishing.delete(id); }),
+        commit: () => serial(async () => {
+          if (settled) return; settled = true;
+          for (const id of ids) { drafts.delete(id); publishing.delete(id); }
+          await fs.unlink(path.join(directory, transactionName)).catch(() => warning(transactionName));
+        }),
+        rollback: () => serial(async () => {
+          if (settled) return;
+          try { await retract(transaction, transactionName); }
+          finally { settled = true; for (const id of ids) publishing.delete(id); }
+        }),
       };
     }),
     async list(thread, message) { return descriptors(thread, message); },

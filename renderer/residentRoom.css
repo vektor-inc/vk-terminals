@@ -32,10 +32,14 @@
 .room-drop-done { animation: room-image-drop 0.4s ease-out; }
 @keyframes room-image-drop { from { outline-width: 4px; } to { outline-width: 2px; } }
 @media (prefers-reduced-motion: reduce) { .room-drop-done { animation: none; } }
-.resident-room-image-dialog { max-width: 90vw; max-height: 90vh; padding: 24px; background: #161b22; color: #c9d1d9; border: 1px solid #8b949e; }
-.resident-room-image-dialog > img { display: block; max-width: 80vw; max-height: 65vh; object-fit: contain; margin-top: 12px; }
+/* 全体リセットで失われる中央配置を戻し、低い窓では画像だけを縮める。 */
+.resident-room-image-dialog { margin: auto; max-width: 90vw; max-height: 90vh; padding: 24px; background: #161b22; color: #c9d1d9; border: 1px solid #8b949e; }
+.resident-room-image-dialog[open] { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+.resident-room-image-dialog > img { display: block; flex: 0 1 auto; min-height: 0; max-width: 80vw; object-fit: scale-down; align-self: center; }
+.resident-room-image-dialog > .resident-room-actions { flex-shrink: 0; margin-top: 0; }
 .resident-room-image-dialog [hidden] { display: none; }
-.resident-room-image-dialog > p { overflow-wrap: anywhere; }
+.resident-room-image-dialog > p { flex-shrink: 0; max-width: 100%; overflow-wrap: anywhere; }
+.resident-room-image-dialog > p:empty { display: none; }
 @container (max-width: 639px) {
   .resident-room-draft-images { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .resident-room-draft-image img { max-width: 100%; }

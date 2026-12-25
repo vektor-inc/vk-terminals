@@ -69,6 +69,34 @@ for (const engine of ['claude', 'codex']) {
         await expect(postedImage).toBeFocused();
         expect(await win.evaluate(() => sidebarOpen)).toBe(true);
       }
+      // #813 E2・E3: 実際の配置で中央寄せと、低い窓での操作領域を確かめる。
+      const originalSize = await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize());
+      for (const [width, height] of [[1280, 800], [600, 400]]) {
+        await postedImage.click();
+        await running.app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setSize(...size), [width, height]);
+        await expect(imageDialog.locator('img')).toBeVisible();
+        // 大きな画像と長い名前に切り替え、名前・画像・操作が占める実寸を測る。
+        await imageDialog.evaluate(async (dialog, narrow) => {
+          const canvas = document.createElement('canvas');
+          canvas.width = narrow ? 800 : 1200; canvas.height = narrow ? 1200 : 800;
+          const image = dialog.querySelector('img'); image.src = canvas.toDataURL(); await image.decode();
+          dialog.querySelector('p').textContent = `画像1（${'長いスクリーンショットのファイル名'.repeat(narrow ? 12 : 1).slice(0, 120)}.png） 1 / 2`;
+          for (const button of dialog.querySelectorAll('button')) button.hidden = false;
+        }, width === 600);
+        const layout = await imageDialog.evaluate(dialog => {
+          const box = dialog.getBoundingClientRect();
+          const close = dialog.querySelector('button:last-child').getBoundingClientRect();
+          return { x: box.x, y: box.y, right: innerWidth - box.right, bottom: innerHeight - box.bottom,
+            closeBottom: close.bottom, viewportHeight: innerHeight, scrollHeight: dialog.scrollHeight, clientHeight: dialog.clientHeight };
+        });
+        console.log(`#813 image layout ${width}x${height}: ${JSON.stringify(layout)}`);
+        expect.soft(Math.abs(layout.x - layout.right)).toBeLessThanOrEqual(2);
+        expect.soft(Math.abs(layout.y - layout.bottom)).toBeLessThanOrEqual(2);
+        expect.soft(layout.closeBottom).toBeLessThanOrEqual(layout.viewportHeight);
+        expect.soft(layout.scrollHeight).toBeLessThanOrEqual(layout.clientHeight + 1);
+        await imageDialog.getByRole('button', { name: '閉じる', exact: true }).click();
+      }
+      await running.app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setSize(...size), originalSize);
       // 常駐にも画像の場所が返ることを偽CLIの実際のMCP経由で確かめる。
       const imageResults = path.join(tmpHome, 'room-results.json'); fs.rmSync(imageResults, { force: true });
       const imageThread = await win.evaluate(async () => (await VKIpc.invoke('resident-room:list')).threads[0].id);

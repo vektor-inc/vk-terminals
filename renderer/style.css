@@ -5421,4 +5421,6 @@ body:has(#root.internal-browser-toast-corner) .vk-toast { max-width: min(320px, 
 .resident-template-option input { flex-shrink: 0; margin: 3px 0 0; }
 .resident-template-option small { display: block; margin-top: 2px; }
 .resident-template-reason { margin: 0; line-height: 1.6; }
-.resident-template-reason:not(:empty) { margin-bottom: 20px; }
+.resident-template-reason:where(:not(:empty)) { margin-bottom: 20px; }
+/* 理由の文は選択肢のまとまりへ寄せ、ボタンより群に属して見えるようにする。 */
+.resident-template-group:has(+ .resident-template-reason:where(:not(:empty))) { margin-bottom: 8px; }

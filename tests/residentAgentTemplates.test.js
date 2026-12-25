@@ -12,13 +12,16 @@ function fixture(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const store = require('../utils/residentAgents').createStore(dir);
   const records = [];
-  return { store, records, run: (ids, files = { save: value => { assert.equal(store.read().agents.length, 0); records.push(value); } }) => registerTemplates({ ids, store, files, reconcile() {}, notify() {} }) };
+  // 停止記録を保存した時点で公開済みだった定義の数。
+  const published = [];
+  return { store, records, published, run: (ids, files = { save: value => { published.push(store.read().agents.length); records.push(value); } }) => registerTemplates({ ids, store, files, reconcile() {}, notify() {} }) };
 }
 test('4人の本文・モデル・エンジン・知識と停止記録の先行保存', t => {
   const f = fixture(t); const templates = describeTemplates();
   assert.deepEqual(templates.map(t => t.name), ['開発担当', 'デザイナー', '進行管理', 'マーケティング担当']);
   const result = f.run(templates.map(t => t.id));
   assert.equal(result.ok, true); assert.equal(result.added.length, 4); assert.equal(f.records.length, 4);
+  assert.deepEqual(f.published, [0, 0, 0, 0]);
   for (const agent of result.added) {
     assert.equal(agent.model, ''); assert.equal(agent.engine, 'claude'); assert.deepEqual(agent.knowledge, []);
     assert.match(agent.persona, /観点を必ず確認する/); assert.match(agent.persona, /環境にスキルやプロジェクトのルールがあれば、そちらを優先する。/);
@@ -135,11 +138,13 @@ for (const failure of ['停止記録', '定義']) test(`${failure}の書き込�
     }
     return original(from, to);
   });
+  let reconciles = 0, notices = 0;
   const result = registerTemplates({ ids: ['development', 'design'], store, files,
-    reconcile() { assert.fail('調停しない'); }, notify() { assert.fail('通知しない'); } });
+    reconcile: () => reconciles++, notify: () => notices++ });
   mock.mock.restore();
   assert.equal(injected, 1);
   assert.equal(result.ok, false);
+  assert.deepEqual([reconciles, notices], [0, 0]);
   assert.equal(store.read().agents.length, 1);
   assertExistingKept();
 });

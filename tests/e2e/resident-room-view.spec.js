@@ -7,7 +7,7 @@ const { readJsonLines } = require('./helpers/resident-pane-access-cli');
 
 for (const engine of ['claude', 'codex']) {
   // @title 相談ルームの画面から常駐と相談する
-  // @step サイドバーから開き、@候補で人が投稿する。常駐の返事を同じスレッドへ投稿し、スレッドを止める。
+  // @step カードを Enter で開き押しっぱなしを確認し（Claude は幅600px）、@候補で人が投稿する。常駐の返事を同じスレッドへ投稿し、スレッドを止める。
   // @check 時系列の発言・即時の追記・宛先への配達・停止状態・閉じた間の新着が表示され、しまうと通常ペインが元の並びに戻る。
   test(`${engine}: 相談ルームの表示・投稿・新着・停止・ペイン復元`, async () => {
     test.setTimeout(240000);
@@ -35,9 +35,32 @@ for (const engine of ['claude', 'codex']) {
       await win.evaluate(() => setSidebarOpen(true));
       // #787 カードのキーボード操作で新規入力へ移り、再度押しても手入力を保つ。
       const card = win.locator('.resident-card-main').first();
-      await card.focus(); await card.press('Enter');
+      // #787 実際のフォーカスと既定のキー入力は、狭い画面の E2E で確認する。
+      if (engine === 'claude') {
+        await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(600, 800));
+        await expect.poll(() => win.evaluate(() => window.innerWidth)).toBe(600);
+      }
+      await card.focus();
+      await win.evaluate(() => {
+        window.__cardRoomFocus = [];
+        document.addEventListener('focusin', event => window.__cardRoomFocus.push({ id: event.target.id, inRoom: !!event.target.closest('.resident-room') }), true);
+      });
+      await win.keyboard.down('Enter');
       await expect(win.locator('#resident-room-input')).toBeFocused();
       await expect(win.locator('#resident-room-input')).toHaveValue('@相談役A ');
+      // 押しっぱなしの繰り返しが、移動先の改行や送信にならない。
+      for (let i = 0; i < 6; i++) await win.keyboard.down('Enter');
+      await win.keyboard.up('Enter');
+      await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await expect(win.locator('#resident-room-input')).toBeFocused();
+      await expect(win.locator('#resident-room-input')).toHaveValue('@相談役A ');
+      await expect(win.locator('.resident-room article')).toHaveCount(0);
+      const focusMoves = await win.evaluate(() => window.__cardRoomFocus);
+      expect(focusMoves.every(move => move.inRoom)).toBe(true);
+      expect(focusMoves.filter(move => move.id === 'resident-room-input')).toHaveLength(1);
+      if (engine === 'claude') {
+        await running.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 800));
+      }
       await win.locator('#resident-room-input').fill('@相談役A 書きかけ');
       await win.evaluate(() => setSidebarOpen(true));
       await card.click();

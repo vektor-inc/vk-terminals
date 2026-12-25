@@ -3120,9 +3120,9 @@ withApp('E34', () => launch([residentDefinition('a1', 'Alpha')], { isolatedProfi
 
 test = stepsFor('E32');
 
-// @title 通常の Enter でカードを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない（A140）
-// @check カードを Enter で押して常駐の端末へフォーカスが移り、押したままテンキーの Enter を押して離したあとも、通常の Enter の繰り返し（6回）は端末へ届かない。
-test('通常の Enter でカードを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない', async () => {
+// @title 通常の Enter でカードのペイン表示ボタンを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない（A140）
+// @check カードのペイン表示ボタンを Enter で押して常駐の端末へフォーカスが移り、押したままテンキーの Enter を押して離したあとも、通常の Enter の繰り返し（6回）は端末へ届かない。
+test('通常の Enter でカードのペイン表示ボタンを押したまま、テンキーの Enter を押して離しても、通常の Enter の繰り返しが端末へ届かない', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
   const { win } = running;
   const cdp = await win.context().newCDPSession(win);
@@ -3130,7 +3130,7 @@ test('通常の Enter でカードを押したまま、テンキーの Enter を
     await waitResidentsRunning(running, 1);
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
     await recordTerminalInput(win);
-    await card(win, 'a1').locator('.resident-card-main').focus();
+    await card(win, 'a1').locator('.resident-card-pane').focus();
     const normal = KEY_PARAMS.Enter;
     const numpad = { key: 'Enter', code: 'NumpadEnter', windowsVirtualKeyCode: 13, text: '\r', location: 3 };
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...normal });
@@ -3232,9 +3232,9 @@ test('利用者の操作によらずサイドバーが閉じたときは、フ�
 test = stepsFor('E36');
 
 // ---- 第23回の追補: 狭いウィンドウでカードから表示したときのフォーカスの動き・HTTP API の格納 ----
-// @title 狭いウィンドウでカードを Enter で押したとき、フォーカスはメニューボタンを経由せず、常駐の入力欄へ1回だけ動く（A144）
-// @check 幅600でサイドバーを開き、カードを Enter で押して常駐を表示すると、フォーカスの移動は常駐の入力欄への1回だけ（メニューボタンへは入らない）。
-test('幅600でカードを Enter で押したとき、フォーカスは常駐の入力欄へ1回だけ動く', async () => {
+// @title 狭いウィンドウでカードのペイン表示ボタンを Enter で押したとき、フォーカスはメニューボタンを経由せず、常駐の入力欄へ1回だけ動く（A144）
+// @check 幅600でサイドバーを開き、カードのペイン表示ボタンを Enter で押して常駐を表示すると、フォーカスの移動は常駐の入力欄への1回だけ（メニューボタンへは入らない）。
+test('幅600でカードのペイン表示ボタンを Enter で押したとき、フォーカスは常駐の入力欄へ1回だけ動く', async () => {
   const running = await launch([residentDefinition('a1', 'Alpha')], { isolatedProfile: true });
   const { win } = running;
   try {
@@ -3244,7 +3244,7 @@ test('幅600でカードを Enter で押したとき、フォーカスは常駐�
     await win.evaluate(() => setSidebarOpen(true, { focusFirst: false }));
     await expect.poll(() => sidebarInert(win)).toBe(false);
     await afterLayout(win);
-    await card(win, 'a1').locator('.resident-card-main').focus();
+    await card(win, 'a1').locator('.resident-card-pane').focus();
     await win.evaluate(() => {
       window.__focusLog = [];
       document.addEventListener('focusin', e => window.__focusLog.push(e.target.id || (e.target.classList.contains('xterm-helper-textarea') ? 'xterm-helper-textarea' : e.target.className || e.target.tagName)), true);
@@ -3358,6 +3358,7 @@ withApp('E05', () => launch([]), async ({ win }) => {
       });
       await win.evaluate(state => { window.__fake.calls.paneReady = true; window.__fake.mount.applyChanged(state); }, state);
       const target = win.locator('#fake-sidebar-root .resident-card');
+      await expect(target.locator('.resident-card-sub')).toBeVisible({ visible: kind.startsWith('error') });
       const measure = () => target.evaluate(el => {
         const button = el.querySelector('.resident-card-toggle').getBoundingClientRect();
         // Canvas の実際の字面と Range のフォント領域から、行箱の余分を除く。
@@ -3373,7 +3374,11 @@ withApp('E05', () => launch([]), async ({ win }) => {
             lineGap: parseFloat(style.lineHeight) - metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent };
         };
         const nodes = [el.querySelector('.resident-card-name'), ...['.resident-card-sub', '.pane-watch-card', '.resident-card-failure'].map(selector => el.querySelector(selector)).filter(node => !node.hidden)];
+        // #787 ペイン表示ボタンが別行に出る状態も、実際の並び順で間隔を測る。
+        const pane = el.querySelector('.resident-card-pane');
         const edges = nodes.map(node => node.matches('.pane-watch-card') ? node.getBoundingClientRect() : ink(node));
+        if (pane.classList.contains('has-label')) edges.push(pane.getBoundingClientRect());
+        edges.sort((a, b) => a.top - b.top);
         const gaps = edges.slice(1).map((edge, i) => edge.top - edges[i].bottom);
         const failure = el.querySelector('.resident-card-failure');
         const sub = el.querySelector('.resident-card-sub');
@@ -3381,6 +3386,7 @@ withApp('E05', () => launch([]), async ({ win }) => {
           shown: el.classList.contains('is-shown'), maxGap: Math.max(...gaps), gaps,
           subLineGap: sub.hidden ? null : ink(sub).lineGap,
           failureLineGap: failure.hidden ? null : ink(failure).lineGap,
+          subFailureGap: failure.hidden || sub.hidden ? null : ink(failure).top - ink(sub).bottom,
           bottom: el.getBoundingClientRect().bottom - parseFloat(getComputedStyle(el).borderBottomWidth) - edges.at(-1).bottom,
           below: button.top - edges.at(-1).bottom };
 
@@ -3407,8 +3413,8 @@ withApp('E05', () => launch([]), async ({ win }) => {
         console.log('watch card spacing (px)', { kind, shown, old, watched });
         expect(watched.shown).toBe(shown);
         expect(watched.bottom).toBeGreaterThanOrEqual(watched.maxGap);
-        if (hasFailure && !hasWatch && kind !== 'failure-only') {
-          expect(watched.gaps.at(-1)).toBeGreaterThan(Math.max(watched.subLineGap, watched.failureLineGap));
+        if (hasFailure && !hasWatch && watched.subLineGap !== null) {
+          expect(watched.subFailureGap).toBeGreaterThan(Math.max(watched.subLineGap, watched.failureLineGap));
         }
         expect(watched.buttonTop).toBe(before.buttonTop);
         expect(watched.below).toBeLessThan(0);

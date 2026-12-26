@@ -56,6 +56,11 @@ function host() {
     subscribe(name, headers = {}, extra = {}, body = {}) {
       context.subscribe({ method: 'POST', headers, body: JSON.stringify({ subscription: { ...subscription(name), ...extra }, ...body }) }, response, { pathname: '/api/push-subscribe' });
     },
+    // 画面の登録と同じ順序（登録してから refresh で確かめる）。
+    register(name, headers = {}, extra = {}) {
+      this.subscribe(name, headers, extra);
+      this.subscribe(name, headers, {}, { refresh: true });
+    },
     async send(options) {
       state.sent.length = 0;
       await context.sendPushNotificationToAllSubscriptions({ title: 't' }, options);
@@ -67,10 +72,10 @@ function host() {
 test('相談ルームの通知は、今の登録を確かめた端末だけに送る。本文で送った世代は使わない', async () => {
   const h = host();
   const generation = auth.deriveRegistrationGeneration(TOKEN);
-  h.subscribe('registered', { cookie: cookie(TOKEN) });
-  h.subscribe('plain', {}, { registration: generation });
-  h.subscribe('token-cookie', { cookie: `${auth.AUTH_COOKIE_NAME}=${TOKEN}` });
-  h.subscribe('header', { authorization: `Bearer ${TOKEN}` });
+  h.register('registered', { cookie: cookie(TOKEN) });
+  h.register('plain', {}, { registration: generation });
+  h.register('token-cookie', { cookie: `${auth.AUTH_COOKIE_NAME}=${TOKEN}` });
+  h.register('header', { authorization: `Bearer ${TOKEN}` });
   assert.deepEqual(plain(h.context.pushSubscriptions.map(s => s.registration ?? null)), [generation, null, null, null]);
   assert.deepEqual(await h.send({ registeredOnly: true }), ['registered']);
   // ペインの通知の配信先は変えない。
@@ -82,25 +87,32 @@ test('再発行の後は前の世代へ送らず、登録済みの端末が送�
   h.state.saved = JSON.stringify([subscription('old')]);
   h.context.pushSubscriptions = h.context.loadPushSubscriptions();
   assert.deepEqual(await h.send({ registeredOnly: true }), [], '世代の記録が無い宛先');
-  h.subscribe('old', { cookie: cookie(TOKEN) });
+  h.register('old', { cookie: cookie(TOKEN) });
   h.context.pushSubscriptions = h.context.loadPushSubscriptions();
   assert.deepEqual(await h.send({ registeredOnly: true }), ['old']);
   h.context.API_TOKEN = NEXT_TOKEN;
   assert.deepEqual(await h.send({ registeredOnly: true }), []);
-  h.subscribe('old', { cookie: cookie(TOKEN) });
+  h.register('old', { cookie: cookie(TOKEN) });
   assert.deepEqual(await h.send({ registeredOnly: true }), [], '前の登録の Cookie では引き継がない');
-  h.subscribe('old', { cookie: cookie(NEXT_TOKEN) });
+  h.register('old', { cookie: cookie(NEXT_TOKEN) });
   assert.deepEqual(await h.send({ registeredOnly: true }), ['old']);
 });
 
 test('期限切れの宛先は、相談ルームの通知でも削除し、送らなかった宛先は残す', async () => {
   const h = host();
   h.subscribe('plain');
-  h.subscribe('registered', { cookie: cookie(TOKEN) });
+  h.register('registered', { cookie: cookie(TOKEN) });
   h.state.expired.add(subscription('registered').endpoint);
   await h.send({ registeredOnly: true });
   assert.deepEqual(h.context.pushSubscriptions.map(s => s.endpoint), [subscription('plain').endpoint]);
   assert.deepEqual(JSON.parse(h.state.saved).map(s => s.endpoint), [subscription('plain').endpoint]);
+});
+
+test('登録だけでは相談ルームの通知の宛先にせず、ペインの通知の宛先にする', async () => {
+  const h = host();
+  h.subscribe('new', { cookie: cookie(TOKEN) });
+  assert.deepEqual(await h.send({ registeredOnly: true }), []);
+  assert.deepEqual(await h.send(), ['new']);
 });
 
 test('ページを開いたときの再確認は、保存済みの同じ宛先へ世代を付けるだけで、宛先を作らない', async () => {

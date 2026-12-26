@@ -273,7 +273,6 @@ const {
 } = require('./utils/notificationTrigger');
 const {
   normalizeSubscription,
-  withRegistration,
   normalizeStoredSubscription,
   selectRegisteredSubscriptions,
   reconfirmSubscription,
@@ -5187,9 +5186,9 @@ function startHttpApi() {
           res.end(JSON.stringify({ error: 'too many subscriptions' }));
           return;
         }
-        // 登録の世代はサーバーが決める（本文の値は normalizeSubscription が落とす）。
-        const generation = isRegisteredDevice(req, API_TOKEN) ? deriveRegistrationGeneration(API_TOKEN) : '';
-        pushSubscriptions = upsertSubscription(pushSubscriptions, withRegistration(normalized, generation));
+        // 登録の世代は、ここでは付けない（本文の値は normalizeSubscription が落とす）。
+        // 相談ルームの通知の宛先にするのは、ページが上の refresh で確かめた後。
+        pushSubscriptions = upsertSubscription(pushSubscriptions, normalized);
         savePushSubscriptions(pushSubscriptions);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));

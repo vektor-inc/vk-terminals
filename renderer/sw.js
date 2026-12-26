@@ -74,6 +74,12 @@ function showRoomNotice(ref) {
   });
 }
 
+// ページは、この応答を受け取ってから相談ルームの通知の宛先を本体へ登録する（issue #825）。
+self.addEventListener("message", function (event) {
+  if (!event.data || event.data.type !== "vkt-room-notice-support") return;
+  if (event.ports && event.ports[0]) event.ports[0].postMessage({ type: "vkt-room-notice-supported" });
+});
+
 self.addEventListener("push", function (event) {
   var data = {};
   try {
@@ -85,6 +91,12 @@ self.addEventListener("push", function (event) {
   }
   if (data && data.kind === "room") {
     event.waitUntil(showRoomNotice(data.ref));
+    return;
+  }
+  // タグが room- で始まる通知は、受け取った題・本文を使わず、固定の文にする。
+  // 相談ルームの内容は、本体へ問い合わせて返ったものだけを表示する。
+  if (data && typeof data.tag === "string" && data.tag.indexOf("room-") === 0) {
+    event.waitUntil(showRoomNotice(null));
     return;
   }
   var title = (data && data.title) || "VK Terminals";

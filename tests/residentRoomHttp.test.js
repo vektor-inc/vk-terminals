@@ -305,6 +305,46 @@ test('通知の内容の参照は、件数の上限を超えると古いもの�
   assert.equal(refs.get(ids[1], 'g'), null);
 });
 
+test('通知の内容は、追加や問い合わせが無くても期限で消し、次の期限を予約する', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { createRoomPushRefs } = require('../utils/residentRoomPushRefs');
+  const refs = createRoomPushRefs({ ttlMs: 1000 });
+  refs.add({}, 'g');
+  t.mock.timers.tick(400);
+  refs.add({}, 'g');
+  t.mock.timers.tick(599);
+  assert.equal(refs.size, 2);
+  t.mock.timers.tick(1);
+  assert.equal(refs.size, 1);
+  t.mock.timers.tick(400);
+  assert.equal(refs.size, 0);
+  refs.add({}, 'g');
+  t.mock.timers.tick(1000);
+  assert.equal(refs.size, 0, '空になった後の追加も予約する');
+});
+
+test('通知の内容をまとめて無効にすると予約も解除し、後の追加は新しい期限で消す', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const cleared = t.mock.method(globalThis, 'clearTimeout');
+  const { createRoomPushRefs } = require('../utils/residentRoomPushRefs');
+  const refs = createRoomPushRefs({ ttlMs: 1000 });
+  refs.add({}, 'g');
+  refs.clear();
+  assert.equal(cleared.mock.calls.filter(call => call.arguments[0]).length, 1);
+  t.mock.timers.tick(500);
+  refs.add({}, 'g');
+  t.mock.timers.tick(999);
+  assert.equal(refs.size, 1);
+  t.mock.timers.tick(1);
+  assert.equal(refs.size, 0);
+});
+
+test('通知の内容の消去の予約は、プロセスの終了を待たせない', () => {
+  const { execFileSync } = require('node:child_process');
+  const script = `require(${JSON.stringify(require.resolve('../utils/residentRoomPushRefs'))}).createRoomPushRefs({ ttlMs: 600000 }).add({}, 'g')`;
+  assert.doesNotThrow(() => execFileSync(process.execPath, ['-e', script], { timeout: 30000 }));
+});
+
 test('本体が実際に返す一覧と会話の形は、画面の定義をすべて通る', async t => {
   const State = require('../renderer/mobileRoomState');
   const f = await fixture(t);

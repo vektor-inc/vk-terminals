@@ -197,7 +197,8 @@ test('登録済みの端末で開いたとき、既存の購読だけを送り�
   const vm = require('node:vm');
   for (const existing of [{ toJSON: () => ({ endpoint: 'e' }) }, null]) {
     const calls = [];
-    const context = vm.createContext({ getExistingPushSubscription: async () => existing, fetch: async (url, options) => calls.push([url, options.body]) });
+    const context = vm.createContext({ getExistingPushSubscription: async () => existing, fetch: async (url, options) => calls.push([url, options.body]),
+      ensureServiceWorkerRegistration: async () => ({}), waitForRoomNoticeWorker: async () => true });
     vm.runInContext(extractFunctionSource(js, 'function reconfirmPushSubscription()'), context);
     await context.reconfirmPushSubscription();
     assert.deepEqual(calls, existing ? [['/api/push-subscribe', '{"subscription":{"endpoint":"e"},"refresh":true}']] : []);
@@ -212,6 +213,7 @@ test('「停止」は、開いたときの再確認の通信が返らなくて�
   const context = vm.createContext({
     getExistingPushSubscription: async () => subscription,
     ensureServiceWorkerRegistration: async () => ({ pushManager: { getSubscription: async () => subscription } }),
+    waitForRoomNoticeWorker: async () => true,
     fetch: url => { calls.push(url); return url.endsWith('push-subscribe') ? new Promise(() => {}) : Promise.resolve({ status: 200 }); },
     setNotifyError() {}, setNotifyLive() {}, refreshNotifyCard: async () => {}, notifyStopBtn: null, showAuthExpired() {},
   });
@@ -220,4 +222,108 @@ test('「停止」は、開いたときの再確認の通信が返らなくて�
   await new Promise(resolve => setImmediate(resolve));
   await context.handleNotifyStopClick();
   assert.deepEqual(calls, ['/api/push-subscribe', 'unsubscribe', '/api/push-unsubscribe']);
+});
+
+// renderer/sw.js を読み込み、ページからの問い合わせを受ける役にする。
+function roomNoticeWorker() {
+  const vm = require('node:vm');
+  const listeners = {};
+  const self = { addEventListener: (name, listener) => { listeners[name] = listener; } };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'renderer', 'sw.js'), 'utf8'), { self });
+  return { postMessage: (data, ports) => listeners.message({ data, ports }) };
+}
+// 問い合わせに応答しない Service Worker。
+const silentWorker = { postMessage() {} };
+
+// 画面の確認と再確認の関数を、実際のソースのまま動かす。
+function reconfirmPage(active, { ready = new Promise(() => {}) } = {}) {
+  const vm = require('node:vm');
+  const listeners = new Set(), calls = [], timers = [], closed = [];
+  const registration = { active, update: async () => calls.push('update') };
+  class Channel {
+    constructor() {
+      this.port1 = { onmessage: null, close: () => closed.push(true) };
+      this.port2 = { postMessage: data => queueMicrotask(() => this.port1.onmessage({ data })) };
+    }
+  }
+  const context = vm.createContext({
+    MessageChannel: Channel,
+    ROOM_NOTICE_SUPPORT_TIMEOUT: 10000,
+    setTimeout: callback => { timers.push(callback); return timers.length; }, clearTimeout() {},
+    navigator: { serviceWorker: { ready,
+      addEventListener: (_name, listener) => listeners.add(listener), removeEventListener: (_name, listener) => listeners.delete(listener) } },
+    getExistingPushSubscription: async () => ({ toJSON: () => ({ endpoint: 'e' }) }),
+    ensureServiceWorkerRegistration: async () => registration,
+    fetch: async (url, options) => calls.push(JSON.parse(options.body).refresh),
+  });
+  vm.runInContext([extractFunctionSource(js, 'function waitForRoomNoticeWorker(registration)'),
+    extractFunctionSource(js, 'function reconfirmPushSubscription()')].join('\n'), context);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  return {
+    registration, calls, closed, settle, listeners,
+    start: () => context.reconfirmPushSubscription(),
+    change: () => [...listeners].forEach(listener => listener()),
+    expire: () => timers.forEach(callback => callback()),
+  };
+}
+
+test('再確認は、有効な Service Worker が対応を応答した後にだけ refresh を送る', async () => {
+  const page = reconfirmPage(roomNoticeWorker());
+  await page.start();
+  assert.deepEqual(page.calls, ['update', true]);
+  assert.equal(page.listeners.size, 0);
+});
+
+test('応答しない Service Worker が有効な間は送らず、切り替わった後に尋ね直して送る', async () => {
+  const page = reconfirmPage(silentWorker);
+  const done = page.start();
+  await page.settle();
+  assert.deepEqual(page.calls, ['update']);
+  page.change();
+  await page.settle();
+  assert.deepEqual(page.calls, ['update'], '切り替わっても応答が無ければ送らない');
+  page.registration.active = roomNoticeWorker();
+  page.change();
+  await done;
+  assert.deepEqual(page.calls, ['update', true]);
+  assert.equal(page.listeners.size, 0);
+  assert.equal(page.closed.length, 3, '尋ねた口はすべて閉じる');
+});
+
+test('有効な Service Worker がまだ無いときは、有効になってから尋ねる', async () => {
+  let activate;
+  const page = reconfirmPage(null, { ready: new Promise(resolve => { activate = resolve; }) });
+  const done = page.start();
+  await page.settle();
+  assert.deepEqual(page.calls, ['update']);
+  page.registration.active = roomNoticeWorker();
+  activate();
+  await done;
+  assert.deepEqual(page.calls, ['update', true]);
+});
+
+test('時間内に応答が無ければ、送らずに終える', async () => {
+  const page = reconfirmPage(silentWorker);
+  const done = page.start();
+  await page.settle();
+  page.expire();
+  await done;
+  assert.deepEqual(page.calls, ['update']);
+  assert.equal(page.listeners.size, 0);
+});
+
+test('「通知を受け取る」の登録は、登録の後に同じ再確認を通し、完了は待たない', async () => {
+  const vm = require('node:vm');
+  const calls = [];
+  const context = vm.createContext({
+    Notification: { requestPermission: async () => 'granted' },
+    ensureServiceWorkerRegistration: async () => ({ pushManager: { subscribe: async () => ({ toJSON: () => ({ endpoint: 'e' }) }) } }),
+    fetch: async (url, options) => { calls.push(options.body || url); return { ok: true, status: 200, json: async () => ({ publicKey: 'k' }) }; },
+    reconfirmPushSubscription: () => { calls.push('reconfirm'); return new Promise(() => {}); },
+    urlBase64ToUint8Array: value => value, notifyRequestBtn: null, showAuthExpired() {},
+    setNotifyError() {}, setNotifyLive() {}, refreshNotifyCard: async () => {},
+  });
+  vm.runInContext(`async ${extractFunctionSource(js, 'function handleNotifyRequestClick()')}`, context);
+  await context.handleNotifyRequestClick();
+  assert.deepEqual(calls, ['/api/push-public-key', '{"subscription":{"endpoint":"e"}}', 'reconfirm']);
 });

@@ -132,6 +132,35 @@ test('通知: ペインの通知は問い合わせずにそのまま表示する
   assert.deepEqual([notice.title, notice.body, notice.data, sw.requests.length], ['t', 'b', null, 0]);
 });
 
+test('通知: タグが room- で始まる通知は、受け取った題と本文を使わず固定の文にし、押すと一覧を開く', async () => {
+  const { notifyRoomReplies, notifyRoomDelays } = require('../utils/residentRoomNotification');
+  // 本体が作る通知（要返事・配達の遅れ）を、そのまま Push の中身として渡す。
+  const item = { threadId: ID, seq: 4, name: 'ミナト', title: '題', text: '質問', targets: [{ name: 'ソラ', reason: 'busy' }] };
+  const room = { claimNotifications: async () => [item], claimDelayNotifications: async () => [item] };
+  const payloads = [];
+  const options = { room, enabled: () => true, isVisible: () => false, announce() {},
+    Notification: { isSupported: () => false }, push: async payload => payloads.push(payload) };
+  await notifyRoomReplies(options);
+  await notifyRoomDelays(options);
+  assert.deepEqual(payloads.map(p => p.tag), [`room-${ID}-4`, `room-delay-${ID}-4`]);
+  for (const payload of payloads) {
+    const sw = serviceWorker([]);
+    const notice = await sw.push(payload);
+    assert.deepEqual([sw.shown.length, sw.requests.length, notice.title, notice.body], [1, 0, '相談ルームに新しい知らせがあります', 'パソコンとつないで、スマホ画面で読んでください']);
+    await sw.click(notice.data);
+    assert.deepEqual(sw.opened, ['/?room=list']);
+  }
+});
+
+test('通知: ペインの通知のタグは、固定の文の対象にしない', async () => {
+  const { buildNotificationPayload } = require('../utils/notificationTrigger');
+  for (const event of [{ termId: '1', kind: 'waiting', paneLabel: 'room-a' }, { termId: 'room-1', kind: 'merge', paneLabel: 'b' }]) {
+    const payload = buildNotificationPayload(event);
+    const notice = await serviceWorker([]).push(payload);
+    assert.deepEqual([notice.title, notice.body, notice.tag], [payload.title, payload.body, payload.tag]);
+  }
+});
+
 test('通知: 前面に出せなかったときは、受理の後でも開き直した後でも新しく開く', async () => {
   const fail = async () => { throw new Error('not allowed'); };
   const accepted = pageClient('/', { accepts: true });

@@ -70,10 +70,12 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
   const realTimeout = window.setTimeout.bind(window);
   window.setTimeout = (callback, ms) => {
     if (ms === 2000 || ms === 30000) { next = callback; api.delay = ms; return 0; }
-    // popstate が来ないときの処理は、テストが giveUp で呼ぶ（並列実行の遅れで勝手に走らないようにする）。
-    if (ms === 1000) { api.giveUp = callback; return 0; }
+    // popstate を待つのをやめる処理は、テストが giveUp で呼ぶ（並列実行の遅れで勝手に走らないようにする）。
+    if (ms === 1000) { api.giveUp = callback; return -1; }
     return ms === 10000 ? 0 : realTimeout(callback, ms);
   };
+  const realClear = window.clearTimeout.bind(window);
+  window.clearTimeout = id => { if (id === -1) api.giveUp = null; else realClear(id); };
   const worker = new window.EventTarget();
   Object.defineProperty(window.navigator, 'serviceWorker', { configurable: true, value: worker });
   window.localStorage.setItem('vkt.mobileRoom.read', '{}');
@@ -1058,12 +1060,30 @@ test('拡大画像を閉じて通知の移動先へ向かう途中で 403 にな
 });
 
 // ─── 段の移動の表 ────────────────────────────────────────────────────────────
-// 会話 A（ID）と会話 B。戻る移動（history.back）は呼ばれた回数だけ控え、行の出来事を起こした後で 1 段ずつ進める。
-// これで「移動の途中」に次の出来事を起こせる。
+// 会話 A（ID）と会話 B。戻る移動（history.back）は控えておき、行の出来事を起こした後で 1 段ずつ進める。
+// これで「移動の途中」に次の出来事を起こせる。控えた移動が届く先は、2 通りで確かめる。
+//   実行時: 届いた時点の位置から 1 段戻る（仕様の順番どおりに処理するブラウザ）
+//   呼出時: 呼んだ時点の 1 段前に着く（Chromium。呼んだ後に pushState しても、呼んだ時点の行き先へ移る）
+// 段の先頭が「+」付きのものは、先の段（端末の「進む」で行ける段）がある状態から始める。
+const MODELS = ['実行時', '呼出時'];
 const OTHER = '00000000-0000-4000-8000-000000000009';
 
-async function moves(t, start) {
+async function moves(t, from, model = '実行時') {
+  // 「thread+」は、会話の段にいて、先の段（画像の拡大）がある状態。1 つ先の段まで進んでから戻って作る。
+  const [base, ahead] = from.split('+');
+  const start = ahead === undefined ? base : { list: 'thread', thread: 'image' }[base];
   const ui = screen(t);
+  // 呼出時の行き先を求めるために、準備の操作より前から、履歴の段の目印の並びと今の位置を写しておく。
+  const keyOf = () => ui.window.history.state?.key ?? '';
+  const stack = [''];
+  let index = 0;
+  const realPush = ui.window.history.pushState.bind(ui.window.history);
+  ui.window.history.pushState = (state, ...rest) => {
+    realPush(state, ...rest);
+    stack.splice(index + 1, Infinity, state.key);
+    index += 1;
+  };
+  ui.window.addEventListener('popstate', () => { index = stack.indexOf(keyOf()); }, true);
   const deleted = new Set();
   const pageOf = url => {
     const id = new URL(url, 'http://localhost').searchParams.get('id');
@@ -1087,13 +1107,34 @@ async function moves(t, start) {
 
   const history = ui.window.history;
   const realBack = history.back.bind(history);
-  let held = 0;
-  history.back = () => { held += 1; };
-  history.go = () => assert.fail('history.go は使わない');
   const travel = async move => {
     const arrived = new Promise(resolve => ui.window.addEventListener('popstate', resolve, { once: true }));
     move();
     await arrived;
+    await settle();
+  };
+  if (ahead !== undefined) await travel(realBack);
+
+  let held = []; // 控えた戻る移動の、呼出時の行き先
+  history.back = () => { held.push((held.length ? held.at(-1) : index) - 1); };
+  history.go = () => assert.fail('history.go は使わない');
+  const realGo = Object.getPrototypeOf(history).go.bind(history);
+  const arriveHeld = async () => {
+    const target = held.shift();
+    if (model === '実行時') await travel(realBack);
+    else if (target !== index) await travel(() => realGo(target - index));
+  };
+  const release = async () => {
+    for (let i = 0; held.length; i += 1) {
+      assert.ok(i < 10, '戻る移動が終わらない');
+      await arriveHeld();
+    }
+    await settle();
+  };
+  const giveUp = async () => {
+    const run = ui.giveUp;
+    ui.giveUp = null;
+    run?.();
     await settle();
   };
   let notified = 0, accepted = 0;
@@ -1117,17 +1158,18 @@ async function moves(t, start) {
     行を押す: () => ui.$('.mroom-thread').click(),
     画像を押す: () => ui.$('.mroom-image').click(),
     // 端末の「戻る」が、出した戻る移動と重なって 1 回の移動になった場合。
-    端末の戻る: async () => { held = 0; await travel(realBack); },
-    // 出した戻る移動の popstate が来ない場合。
-    popstateなし: async () => {
-      while (ui.giveUp) {
-        const run = ui.giveUp;
-        ui.giveUp = null;
-        held = 0;
-        run();
-        await settle();
-      }
-    },
+    端末の戻る: async () => { held = []; await travel(realBack); },
+    // 端末の「進む」が、出した戻る移動より先に届いた場合（戻る移動は後で届く）。
+    端末の進む: () => travel(() => history.forward()),
+    // 端末の「進む」で、出した戻る移動が打ち消された場合（Chromium）。
+    進むで打ち消し: async () => { held = []; await travel(() => history.forward()); },
+    // 出した戻る移動が届いた後で、端末の「進む」を押した場合。
+    届いてから進む: async () => { await release(); await travel(() => history.forward()); },
+    // 1 秒たっても popstate が来ない場合。戻る移動は、この後で届きうる。
+    時間切れ: giveUp,
+    // 出した戻る移動が実行されなかった場合。
+    実行されない: async () => { held = []; await giveUp(); },
+    戻るが届く: release,
   };
   const where = () => {
     if (ui.$('#room-view').hidden) return 'トップ';
@@ -1137,10 +1179,19 @@ async function moves(t, start) {
     return step.view === 'image' ? `画像${name}` : `会話${name}`;
   };
   return {
-    ui, where, events,
+    ui, where, events, release,
     replies: () => [accepted, notified],
-    async release() { while (held) { held -= 1; await travel(realBack); } await settle(); },
-    async back() { await travel(realBack); },
+    // 今の画面と、そこから端末の「戻る」をトップまで押していったときの画面の並び。
+    async ladder() {
+      const seen = [where()];
+      while (seen.at(-1) !== 'トップ') {
+        assert.ok(seen.length < 8, `トップへ戻れない: ${seen}`);
+        await travel(realBack);
+        await release();
+        seen.push(where());
+      }
+      return seen.join(' > ');
+    },
   };
 }
 
@@ -1183,42 +1234,108 @@ const MOVES = [
   ['image', ['404', '端末の戻る'], '一覧（削除の知らせ）'],
 ];
 
-for (const [start, sequence, expected] of MOVES) {
-  test(`段の移動: ${start} で ${sequence.join(' → ')} の後は ${expected}`, async t => {
-    const { where, events, replies, release, back } = await moves(t, start);
-    for (const name of sequence) await events[name]();
-    await release();
-    assert.equal(where(), expected);
-    const [accepted, notified] = replies();
-    assert.equal(accepted, notified, 'すべての通知に受理を返す');
-    // 積んだ段は 会話 → 一覧 → トップの順に戻れる。
-    if (expected.startsWith('会話')) { await back(); assert.match(where(), /^一覧/); }
-    if (expected !== 'トップ') { await back(); assert.equal(where(), 'トップ'); }
-  });
+// 最後の画面から「戻る」で 会話 → 一覧 → トップの順になる並び。
+const downFrom = screenName => (screenName.startsWith('会話') ? [screenName, '一覧', 'トップ']
+  : screenName === 'トップ' ? ['トップ'] : [screenName, 'トップ']).join(' > ');
+
+for (const model of MODELS) {
+  for (const [start, sequence, expected] of MOVES) {
+    test(`段の移動（${model}）: ${start} で ${sequence.join(' → ')} の後は ${expected}`, async t => {
+      const { where, events, replies, release, ladder } = await moves(t, start, model);
+      for (const name of sequence) await events[name]();
+      await release();
+      assert.equal(where(), expected);
+      const [accepted, notified] = replies();
+      assert.equal(accepted, notified, 'すべての通知に受理を返す');
+      assert.equal(await ladder(), downFrom(expected));
+    });
+  }
 }
 
-// popstate が来なくても固まらず、次の操作を受ける。
-for (const [start, sequence, expected] of [
-  ['list', ['‹'], 'トップ'], ['thread', ['‹'], '一覧'], ['image', ['閉じる'], '会話A'],
-  ['thread', ['一覧の通知'], '一覧'], ['image', ['通知B'], '会話B'], ['image', ['一覧の通知'], '一覧'],
-  ['thread', ['404'], '一覧（削除の知らせ）'], ['image', ['404'], '一覧（削除の知らせ）'],
+// 遅れて届く戻る移動・端末の「進む」との重なり・実行されない戻る移動。
+// [始める段, 出来事, 最後の画面から「戻る」を押していった並び, 届く先の形（省略は両方）, 受理を返していない通知の数]
+const DEL = '一覧（削除の知らせ）';
+const A = '会話A > 一覧 > トップ';
+const B = '会話B > 一覧 > トップ';
+const DISTURBED = [
+  // 1 秒を過ぎてから届く。
+  ['list', ['‹', '時間切れ', '戻るが届く'], 'トップ'],
+  ['thread', ['一覧の通知', '時間切れ', '戻るが届く'], '一覧 > トップ'],
+  ['image', ['通知B', '時間切れ', '戻るが届く'], B],
+  ['image', ['一覧の通知', '時間切れ', '戻るが届く'], '一覧 > トップ'],
+  ['thread', ['404', '時間切れ', '戻るが届く'], `${DEL} > トップ`],
+  // 待つのをやめた後に通知の移動先を開き、その後で前の戻る移動が届く。移動先へ戻る。
+  ['thread', ['‹', '時間切れ', '通知B', '戻るが届く'], B],
+  ['list', ['‹', '時間切れ', '通知B', '戻るが届く'], B],
+  ['list', ['‹', '時間切れ', '一覧の通知', '戻るが届く'], '一覧 > トップ'],
+  ['thread', ['‹', '時間切れ', '通知B', '通知A', '戻るが届く'], A],
+  ['image', ['閉じる', '時間切れ', '通知B', '戻るが届く'], B],
+  ['image', ['通知B', '時間切れ', '通知A', '戻るが届く'], A],
+  // 実行されない。履歴は書き換えないので、段は重ならない。
+  ['list', ['‹', '実行されない'], '一覧 > トップ'],
+  ['thread', ['‹', '実行されない'], A],
+  ['image', ['閉じる', '実行されない'], '画像A > 会話A > 一覧 > トップ'],
+  ['thread', ['‹', '実行されない', '‹', '戻るが届く'], '一覧 > トップ'],
+  // 待っている通知は、次に段に着いたときに開く。それまでは受理を返さない。
+  ['thread', ['一覧の通知', '実行されない'], A, undefined, 1],
+  // 待っている通知より後に画面の操作で段を開いたら、通知の移動先は開かない。
+  ['thread', ['一覧の通知', '実行されない', '画像を押す'], '画像A > 会話A > 一覧 > トップ', undefined, 1],
+  // 開き済みの移動先は、画面の「‹」を押したら開き直さない。
+  ['thread', ['‹', '実行されない', '通知B', '‹', '戻るが届く'], '一覧 > トップ'],
+  // 端末の「進む」が先に届き、その後で戻る移動が届く。
+  ['thread+', ['‹', '端末の進む', '戻るが届く'], A, '実行時'],
+  ['thread+', ['‹', '端末の進む', '戻るが届く'], '一覧 > トップ', '呼出時'],
+  ['thread+', ['一覧の通知', '端末の進む', '戻るが届く'], '一覧 > トップ'],
+  ['thread+', ['404', '端末の進む', '戻るが届く'], `${DEL} > トップ`],
+  ['list+', ['‹', '端末の進む', '戻るが届く'], '一覧 > トップ', '実行時'],
+  ['list+', ['‹', '端末の進む', '戻るが届く'], 'トップ', '呼出時'],
+  // 「進む」で戻る移動が打ち消される。
+  ['thread+', ['‹', '進むで打ち消し', '時間切れ'], '画像A > 会話A > 一覧 > トップ'],
+  ['thread+', ['一覧の通知', '進むで打ち消し', '時間切れ', '戻るが届く'], '一覧 > トップ'],
+  ['thread+', ['404', '進むで打ち消し', '時間切れ', '戻るが届く'], `${DEL} > トップ`],
+  // 届いた後の「進む」は、利用者の新しい操作。
+  ['thread+', ['‹', '届いてから進む'], A],
+  ['thread+', ['一覧の通知', '届いてから進む'], A],
+  // 見分けられない組: 戻る移動が実行されなかったのか、この後で届くのかは分からない。
+  // そのため、次の端末の「戻る」の後で、通知の移動先を 1 回だけ開き直す。
+  ['thread', ['‹', '実行されない', '通知B'], '会話B > 会話B > 一覧 > トップ'],
+  ['image', ['通知B', '実行されない', '閉じる', '戻るが届く'], '会話B > 会話B > 一覧 > トップ'],
+  ['image', ['一覧の通知', '実行されない', '通知B', '戻るが届く'], '会話B > 会話B > 一覧 > トップ'],
+  ['thread', ['一覧の通知', '実行されない', '‹', '戻るが届く'], '一覧 > 一覧 > トップ'],
+];
+
+for (const [start, sequence, expected, only, unanswered = 0] of DISTURBED) {
+  for (const model of only ? [only] : MODELS) {
+    test(`段の乱れ（${model}）: ${start} で ${sequence.join(' → ')} の後は ${expected}`, async t => {
+      const { events, replies, ladder } = await moves(t, start, model);
+      for (const name of sequence) await events[name]();
+      // 「戻るが届く」が無い行は、控えた戻る移動が残っていないことが前提。
+      const [accepted, notified] = replies();
+      assert.equal(notified - accepted, unanswered);
+      assert.equal(await ladder(), expected);
+    });
+  }
+}
+
+// popstate が来なくても固まらず、次の通知を開ける（実行されなかった戻る移動の後）。
+for (const [start, sequence] of [
+  ['list', ['‹']], ['thread', ['‹']], ['image', ['閉じる']],
+  ['thread', ['一覧の通知']], ['image', ['通知B']], ['thread', ['404']], ['image', ['404']],
 ]) {
-  test(`段の移動: ${start} で ${sequence.join(' → ')} の popstate が来なくても ${expected}`, async t => {
-    const { ui, where, events, replies } = await moves(t, start);
-    for (const name of [...sequence, 'popstateなし']) await events[name]();
-    assert.equal(where(), expected);
+  test(`段の移動: ${start} で ${sequence.join(' → ')} の戻る移動が実行されなくても、次の通知を開ける`, async t => {
+    const { ui, where, events, replies, release } = await moves(t, start);
+    for (const name of [...sequence, '実行されない', '通知B']) await events[name]();
+    await release();
+    assert.equal(where(), '会話B');
     const [accepted, notified] = replies();
     assert.equal(accepted, notified);
-    events.通知B();
-    await settle();
-    assert.equal(where(), '会話B');
     assert.equal(ui.$('.mroom-viewer').hidden, true);
   });
 }
 
 test('段の移動: 画像の拡大を閉じる途中で 401 になったら、閉じたまま戻る移動も受理も出さない', async t => {
   const { where, events, replies, release } = await moves(t, 'image');
-  for (const name of ['通知B', '401', 'popstateなし']) await events[name]();
+  for (const name of ['通知B', '401', '時間切れ']) await events[name]();
   await release();
   assert.equal(where(), 'トップ');
   assert.deepEqual(replies(), [0, 1]);

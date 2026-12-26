@@ -131,25 +131,39 @@ function askToOpen(client, message) {
   });
 }
 
-// room が null なら、相談ルームの一覧を開く。
-function openRoom(room) {
+// 通知を押した順番。後から押した通知があれば、前の通知の処理は何もせずに終える。
+// Service Worker が止まると番号は消えるが、処理の途中の通知がある間は止まらない（waitUntil）。
+var lastClick = 0;
+// 出して終わっていない navigate() と openWindow()。後の通知は、終わるのを待ってから、最新の移動先を反映する。
+var opening = Promise.resolve();
+
+function track(promise) {
+  var ignore = function () {};
+  opening = promise.then(ignore, ignore);
+  return promise;
+}
+
+// room が null なら、相談ルームの一覧を開く。isLatest は、後から押した通知が無い間だけ true。
+function openRoom(room, isLatest) {
   var url = room ? "/?room=" + room.thread + "&seq=" + room.seq : "/?room=list";
   var message = room ? { type: "vkt-open-room", thread: room.thread, seq: room.seq } : { type: "vkt-open-room", list: true };
-  var openNew = function () { return self.clients.openWindow ? self.clients.openWindow(url) : undefined; };
+  var openNew = function () { return isLatest() && self.clients.openWindow ? track(self.clients.openWindow(url)) : undefined; };
   return self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(function (clientList) {
+    if (!isLatest()) return undefined;
     var pages = clientList.filter(function (client) { return "focus" in client && isMobilePage(client); });
     var client = pages.find(function (page) { return page.focused; })
       || pages.find(function (page) { return page.visibilityState === "visible"; })
       || pages[0];
     if (!client) return openNew();
     return askToOpen(client, message).then(function (accepted) {
+      if (!isLatest()) return undefined;
       // 前面に出せなかったときは、新しく開く。
       if (accepted) return client.focus().catch(openNew);
       // 受け取る処理の無いページ（更新前から開いたままのもの等）は、移動先の URL で開き直す。
       if (!client.navigate) return openNew();
-      return client.navigate(url).then(function (moved) {
+      return track(client.navigate(url)).then(function (moved) {
         if (!moved) throw new Error("not navigated");
-        return moved.focus();
+        return isLatest() ? moved.focus() : undefined;
       }).catch(openNew);
     });
   });
@@ -159,22 +173,27 @@ self.addEventListener("notificationclick", function (event) {
   event.notification.close();
   var data = event.notification.data;
   var room = roomTarget(data && data.room);
-  if (room || (data && data.roomList === true)) {
-    event.waitUntil(openRoom(room));
-    return;
-  }
-  event.waitUntil(
-    self.clients
-      .matchAll({ type: "window", includeUncontrolled: true })
-      .then(function (clientList) {
-        for (var i = 0; i < clientList.length; i++) {
-          var client = clientList[i];
-          if ("focus" in client) {
-            return client.focus();
-          }
-        }
-        if (self.clients.openWindow) return self.clients.openWindow("/");
-        return undefined;
-      })
-  );
+  var click = ++lastClick;
+  var isLatest = function () { return click === lastClick; };
+  var handle = room || (data && data.roomList === true)
+    ? function () { return openRoom(room, isLatest); }
+    : function () { return openPanes(isLatest); };
+  event.waitUntil(opening.then(function () { return isLatest() ? handle() : undefined; }));
 });
+
+// 相談ルーム以外の通知は、開いているページを前面に出し、無ければ新しく開く。
+function openPanes(isLatest) {
+  return self.clients
+    .matchAll({ type: "window", includeUncontrolled: true })
+    .then(function (clientList) {
+      if (!isLatest()) return undefined;
+      for (var i = 0; i < clientList.length; i++) {
+        var client = clientList[i];
+        if ("focus" in client) {
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) return track(self.clients.openWindow("/"));
+      return undefined;
+    });
+}

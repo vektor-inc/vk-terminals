@@ -44,7 +44,7 @@
 
   // ─── 画面の骨組み ──────────────────────────────────────────────────────────
   var head = el("div", "mroom-head");
-  var back = button("mroom-back", "‹", function () { goBack(); });
+  var back = button("mroom-back", "‹", function () { userBack(); });
   back.setAttribute("aria-label", "戻る");
   var title = el("h2", "mroom-title");
   title.id = "room-view-title";
@@ -58,7 +58,7 @@
   var live = el("div", "mroom-sr-only");
   live.setAttribute("aria-live", "polite");
   var viewer = el("div", "mroom-viewer");
-  var viewerClose = button("mroom-button", "閉じる", function () { goBack(); });
+  var viewerClose = button("mroom-button", "閉じる", function () { userBack(); });
   var viewerImage = el("img", "mroom-viewer-image");
   var viewerState = el("div", "mroom-viewer-state");
   var viewerText = el("p", "");
@@ -86,8 +86,11 @@
   var talk = null; // 表示中の会話
   var shown = null; // いま描いている段（null はトップ）
   var notice = ""; // 一覧に 1 回だけ出す知らせ
-  var pending = null; // 戻る移動が終わってから開く、通知の移動先
-  var moveTimer = null; // 戻る移動を出して popstate を待つ間は、null でない
+  var pending = null; // 次に段に着いたら開く、通知の移動先（done は開き済みで、遅れた移動の後に開き直す分）
+  var moveTimer = null; // 戻る移動を出して popstate を待つ間（画面の操作を受けない間）は、null でない
+  var move = null; // 出した戻る移動で着くはずの段の目印。待つのをやめた後も、着くまで持つ
+  var late = false; // 出した戻る移動が、この後で届くかもしれない
+  var strayed = false; // 戻る移動を待つ間に、着くはずではない段に着いた
   var gone = null; // 削除済みと分かり、離れようとしている会話の ID
   var stopped = false, timer = null, running = false;
   var operated = false; // 直近の履歴の移動より後に、利用者の操作を受けた
@@ -661,29 +664,48 @@
   }
 
   // ─── 段の移動（履歴）──────────────────────────────────────────────────────
+  // 履歴の段は { vktRoom: 段, key: この段の目印, parent: 手前の段の目印 }。相談ルームを開いていない段の目印は ""。
   function currentStep() { return (history.state && history.state.vktRoom) || null; }
-  function push(step) { history.pushState({ vktRoom: step }, "", "/"); }
+  function currentKey() { return (history.state && history.state.key) || ""; }
+  function push(step) {
+    var key = Date.now().toString(36) + Math.random().toString(36).slice(2);
+    history.pushState({ vktRoom: step, key: key, parent: currentKey() }, "", "/");
+  }
   // 画面の操作で段を進める。戻る移動の途中の操作は、移る前の画面に向けたものなので受けない。
-  function go(step) { if (moveTimer === null) { push(step); render(); } }
+  // 受けた操作は、待っている通知の移動先より新しい。
+  function go(step) {
+    if (moveTimer !== null) return;
+    pending = null;
+    push(step);
+    render();
+  }
+  // 画面の操作の「戻る」。開き済みの通知の移動先は、もう開き直さない。
+  function userBack() {
+    if (pending && pending.done) pending = null;
+    goBack();
+  }
 
   // 戻る移動は、ここからだけ 1 段ずつ出す。移動の途中に重ねて呼ばれた分は出さない
   // （同じ画面への連打は 1 段にし、通知と削除の続きは、着いた段を見て arrive が決める）。
   function goBack() {
     if (moveTimer !== null || stopped) return;
-    moveTimer = setTimeout(replaceWithParent, MOVE_TIMEOUT);
+    move = (history.state && history.state.parent) || "";
+    moveTimer = setTimeout(stopWaiting, MOVE_TIMEOUT);
     history.back();
   }
-  // popstate が来ない（戻る先が無いなど）ときは、今の段を 1 つ手前の段に置き換えて先へ進む。
-  function replaceWithParent() {
-    var step = currentStep();
-    var parent = !step || step.view === "list" ? null : (step.view === "image" ? { view: "thread", thread: step.thread } : { view: "list" });
-    history.replaceState(parent && { vktRoom: parent }, "", "/");
+  // popstate が来ないときは、画面の操作の受け付けを再開するだけにする。履歴は書き換えない
+  // （遅れて届く戻る移動と重なると、段がずれる・重なるため）。続きは、次に段に着いたときに決める。
+  // ただし、待つ間に違う段に着いていれば、後が続かなかったので、今いる段を基準に続きを決める。
+  function stopWaiting() {
+    moveTimer = null;
+    if (!strayed) { late = true; return; }
+    strayed = false;
+    move = null;
     arrive();
   }
-  // 移動を終えた段を描き、続きを決める。通知の移動先を最優先し、無ければ削除済みの会話から離れる。
+  // 段に着いたら描き、続きを決める。通知の移動先を最優先し、無ければ削除済みの会話から離れる。
+  // 端末の「進む」などで別の段にいても、今いる段を基準に決める。
   function arrive() {
-    clearTimeout(moveTimer);
-    moveTimer = null;
     render();
     if (moveTimer !== null) return; // 描画が次の戻る移動を出した（画像を開けない段）
     if (pending) {
@@ -712,7 +734,7 @@
     backGuard = new window.CloseWatcher();
     backGuard.onclose = function () {
       backGuard = null; // 閉じたものは使えないため、戻った後の render で作り直す
-      goBack();
+      userBack();
     };
   }
 
@@ -789,25 +811,27 @@
       goBack();
       return;
     }
+    var done = inOrder(pending && pending.accepted, accepted);
+    // 出した戻る移動が後で届くと、移動先から離れる。届いた段で開き直せるように控える。
+    pending = late || (pending && pending.done) ? { target: target, done: true } : null;
+    late = false;
     gone = null;
     if (target.list) {
       if (!step) push({ view: "list" });
-      render();
-      tick();
-      if (accepted) accepted();
-      return;
-    }
-    var next = { view: "thread", thread: target.thread, seq: target.seq };
-    if (!step) { push({ view: "list" }); push(next); }
-    else if (step.view === "list") push(next);
-    else {
-      history.replaceState({ vktRoom: next }, "", "/");
-      // 同じ会話を開いていれば読み直して、その発言へ合わせる。
-      talk = null;
+    } else {
+      var next = { view: "thread", thread: target.thread, seq: target.seq };
+      if (!step) { push({ view: "list" }); push(next); }
+      else if (step.view === "list") push(next);
+      else {
+        // 同じ位置の段を差し替える（目印は、位置のものを保つ）。
+        history.replaceState({ vktRoom: next, key: history.state.key, parent: history.state.parent }, "", "/");
+        // 同じ会話を開いていれば読み直して、その発言へ合わせる。
+        talk = null;
+      }
     }
     render();
     tick();
-    if (accepted) accepted();
+    if (done) done();
   }
   function inOrder(first, second) {
     if (!first || !second) return first || second;
@@ -818,6 +842,20 @@
   scroller.addEventListener("scroll", function () { if (talk) markShown(talk); }, { passive: true });
   window.addEventListener("popstate", function () {
     operated = false;
+    var expected = move !== null && currentKey() === move;
+    if (moveTimer !== null && !expected && !strayed) {
+      // 違う段（端末の「進む」など）。出した戻る移動が続けて届くので、描くだけにして 1 回だけ待つ。
+      // ここで次の戻る移動を出すと、2 本が重なって行き過ぎる。
+      strayed = true;
+      render();
+      return;
+    }
+    // 待つのをやめた後に届いたなら、遅れていた分はこれで全部。
+    if (moveTimer === null && expected) late = false;
+    if (moveTimer !== null || expected) move = null;
+    strayed = false;
+    clearTimeout(moveTimer);
+    moveTimer = null;
     arrive();
   });
   // クリックは、タップとキーボードでのボタン操作で起きる。スクロールだけでは起きない。
@@ -827,7 +865,7 @@
   }, true);
   document.addEventListener("keydown", function (event) {
     // CloseWatcher があるときの Escape は、そちらの close で戻る（ここでも戻ると 2 段になる）。
-    if (event.key === "Escape" && !root.hidden && !backGuard) goBack();
+    if (event.key === "Escape" && !root.hidden && !backGuard) userBack();
   });
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible" && talk) markShown(talk);
@@ -856,6 +894,8 @@
       gone = null;
       clearTimeout(moveTimer);
       moveTimer = null;
+      move = null;
+      strayed = false;
       wipe();
       setOpen(false);
     }

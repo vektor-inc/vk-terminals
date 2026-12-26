@@ -60,13 +60,13 @@ const NOTICE = { title: 'ミナトがあなたの返事を待っています', b
 const respond = body => async () => ({ ok: true, json: async () => body });
 
 // request は本体への問い合わせ役。上限時間の待ちは、すぐに切れるようにする。
-function serviceWorker(windows, { request = respond(NOTICE) } = {}) {
+function serviceWorker(windows, { request = respond(NOTICE), matchAll, openWindow } = {}) {
   const listeners = {}, shown = [], opened = [], requests = [];
   const self = {
     location: { origin: PAGE_ORIGIN },
     addEventListener: (name, listener) => { listeners[name] = listener; },
     registration: { showNotification: async (title, options) => shown.push({ title, ...options }) },
-    clients: { matchAll: async () => windows, openWindow: async url => opened.push(url) },
+    clients: { matchAll: matchAll || (async () => windows), openWindow: openWindow || (async url => opened.push(url)) },
   };
   const fetch = (url, options) => { requests.push({ url, ...options }); return request(url, options); };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../renderer/sw.js'), 'utf8'),
@@ -330,4 +330,115 @@ test('過去の分は持っていない発言だけを足し、末尾の判定�
   const box = scrollTop => ({ scrollHeight: 1000, clientHeight: 500, scrollTop });
   assert.deepEqual([451, 452, 500].map(top => State.atBottom(box(top))), [false, true, true]);
   assert.equal(State.atBottom({ scrollHeight: 300, clientHeight: 500, scrollTop: 0 }), true);
+});
+
+// ─── 通知を続けて押した場合 ──────────────────────────────────────────────────
+const SECOND = { room: { thread: ID, seq: 3 } };
+const SECOND_URL = `/?room=${ID}&seq=3`;
+const turn = () => new Promise(resolve => setTimeout(resolve, 5));
+// 呼ばれるたびに控え、テストが解決する非同期の処理。
+function controlled() {
+  const calls = [];
+  const run = (...args) => new Promise((resolve, reject) => calls.push({ args, resolve, reject }));
+  return { calls, run };
+}
+
+test('通知の順番: 先の通知が返事を待つ間に次を押したら、先の通知は開き直しも前面への表示もしない', async () => {
+  const mobile = pageClient('/');
+  // 先の通知（seq 2）には返事をせず、後の通知（seq 3）だけを受理する。
+  mobile.postMessage = (message, ports) => {
+    mobile.log.messages.push({ ...message });
+    if (message.seq === 3) ports[0].postMessage({ type: 'vkt-open-room-accepted' });
+  };
+  const sw = serviceWorker([mobile]);
+  const first = sw.click(ROOM);
+  await turn();
+  await Promise.all([first, sw.click(SECOND)]);
+  assert.deepEqual(mobile.log.messages.map(m => m.seq), [2, 3]);
+  assert.deepEqual([mobile.log.navigated, mobile.log.focused, sw.opened], [[], 1, []]);
+});
+
+test('通知の順番: ページの一覧の取得が逆の順に終わっても、最後に押した通知だけを渡す', async () => {
+  const mobile = pageClient('/', { accepts: true });
+  const list = controlled();
+  const sw = serviceWorker([], { matchAll: list.run });
+  const first = sw.click(ROOM);
+  await turn();
+  const second = sw.click(SECOND);
+  await turn();
+  list.calls[1].resolve([mobile]);
+  await second;
+  list.calls[0].resolve([mobile]);
+  await first;
+  assert.deepEqual(mobile.log.messages.map(m => m.seq), [3]);
+  assert.equal(mobile.log.focused, 1);
+});
+
+test('通知の順番: 出した navigate() が終わっていなければ、終わってから最後の移動先を反映する', async () => {
+  const mobile = pageClient('/');
+  const navigate = controlled();
+  mobile.navigate = url => { mobile.log.navigated.push(url); return navigate.run(); };
+  const sw = serviceWorker([mobile]);
+  const first = sw.click(ROOM);
+  while (!navigate.calls.length) await new Promise(resolve => setTimeout(resolve, 20));
+  const second = sw.click(SECOND);
+  await turn();
+  assert.equal(mobile.log.messages.length, 1, '前の移動が終わるまで、次を渡さない');
+  mobile.postMessage = (message, ports) => {
+    mobile.log.messages.push({ ...message });
+    ports[0].postMessage({ type: 'vkt-open-room-accepted' });
+  };
+  navigate.calls[0].resolve(mobile);
+  await Promise.all([first, second]);
+  assert.deepEqual(mobile.log.messages.map(m => m.seq), [2, 3]);
+  assert.deepEqual([mobile.log.navigated, mobile.log.focused, sw.opened], [[ROOM_URL], 1, []]);
+});
+
+for (const [label, next, url] of [['相談ルーム', SECOND, SECOND_URL], ['ペイン', null, null]]) {
+  test(`通知の順番: 出した openWindow() が終わってから、次の${label}の通知を処理する`, async () => {
+    const windows = [], opened = [];
+    const open = controlled();
+    const sw = serviceWorker(windows, { openWindow: target => { opened.push(target); return open.run(); } });
+    const first = sw.click(ROOM);
+    await turn();
+    const second = sw.click(next);
+    await turn();
+    assert.deepEqual(opened, [ROOM_URL]);
+    const mobile = pageClient('/', { accepts: true });
+    windows.push(mobile);
+    open.calls[0].resolve(mobile);
+    await Promise.all([first, second]);
+    // 開いたページを使うため、2 つ目の画面は開かない。
+    assert.deepEqual(opened, [ROOM_URL]);
+    assert.equal(mobile.log.focused, 1);
+    assert.equal(mobile.log.messages.length, url ? 1 : 0);
+  });
+}
+
+test('通知の順番: 先の通知の focus() や navigate() が後から失敗しても、古い移動先を開かない', async () => {
+  for (const method of ['focus', 'navigate']) {
+    const mobile = pageClient('/', { accepts: method === 'focus' });
+    const call = controlled();
+    const real = mobile[method];
+    mobile[method] = () => call.run();
+    const sw = serviceWorker([mobile]);
+    const first = sw.click(ROOM);
+    while (!call.calls.length) await new Promise(resolve => setTimeout(resolve, 20));
+    mobile[method] = real;
+    mobile.postMessage = (message, ports) => ports[0].postMessage({ type: 'vkt-open-room-accepted' });
+    const second = sw.click(SECOND);
+    call.calls[0].reject(new Error('failed'));
+    await Promise.all([first, second]);
+    assert.deepEqual(sw.opened, [], method);
+    assert.equal(mobile.log.focused, 1, method);
+  }
+});
+
+test('通知の順番: 相談ルームとペインを続けて押したら、後から押した方だけが前面に出す', async () => {
+  for (const [label, clicks, messages] of [['相談ルーム → ペイン', [ROOM, null], 0], ['ペイン → 相談ルーム', [null, ROOM], 1]]) {
+    const mobile = pageClient('/', { accepts: true });
+    const sw = serviceWorker([mobile]);
+    await Promise.all(clicks.map(sw.click));
+    assert.deepEqual([mobile.log.focused, mobile.log.messages.length, sw.opened], [1, messages, []], label);
+  }
 });

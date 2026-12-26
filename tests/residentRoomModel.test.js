@@ -7,7 +7,8 @@ test('起動可否と定義・読めない記録を含む履歴で行を決め�
   assert.equal(M.roomVisible(false, [{}], { threads: [{}] }), false);
   assert.equal(M.roomVisible(true, [], { threads: [] }), false);
   assert.equal(M.blocked({ limitReached: true }), true);
-  assert.equal(M.threadStatus({ stopped: true }), '停止済み');
+  assert.equal(M.threadStatus({ stopped: true }), '一時停止中');
+  assert.equal(M.threadStatus({ stopped: true, limitReached: true }), '一時停止中');
 });
 test('初回既読・後から追加・壊れた値・削除の掃除と件数の縮小', () => {
   const threads = [{ id: 'a', messageCount: 3 }, { id: 'b', messageCount: 2 }];
@@ -33,24 +34,21 @@ test('メンションは最長一致し HTML は文字列として残す', () =>
 });
 test('投稿時の状態と宛先ごとの取り下げ・不明を区別し、到達発言は配達対象', () => {
   const message = { seq: 20, mentions: [{ id: 'a', name: 'A', status: 'queued' }] };
-  assert.equal(M.recordOnly(message), false);
   assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 20, to: 'a', state: 'unread' }]), []);
   assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 20, to: 'a', state: 'dropped' }]), ['@A は届いていません']);
   assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 20, to: 'a', state: 'unconfirmed' }]), ['@A は届いたか確認できませんでした']);
-  assert.equal(M.recordOnly({ mentions: [{ status: 'limit-reached' }] }), false);
-  assert.equal(M.recordOnly({ mentions: [{ status: 'thread-stopped' }] }), true);
+  assert.deepEqual(M.deliveryNotes({ seq: 1, author: { kind: 'human' }, mentions: [{ id: 'a', name: '担当', status: 'thread-stopped' }] }), ['@担当 はスレッドを一時停止していたため届いていません']);
 });
 
 test('A5: 受理後に届かなくなった4理由と未知の理由を区別する', () => {
   const message = { seq: 1, mentions: [{ id: 'a', name: 'A', status: 'queued' }] };
-  for (const [reason, text] of Object.entries({ 'recipient-stopped': '停止されたため', 'recipient-removed': '削除されたため', 'thread-stopped': 'スレッドが止められたため', 'invalid-text': '本文を届けられない形式のため', unknown: '', toString: '' })) {
+  for (const [reason, text] of Object.entries({ 'recipient-stopped': '停止されたため', 'recipient-removed': '削除されたため', 'thread-stopped': 'スレッドを一時停止したため', 'invalid-text': '本文を届けられない形式のため', unknown: '', toString: '' })) {
     assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 1, to: 'a', state: 'dropped', reason }]), [`@A は${text}届いていません`]);
   }
 });
 
 test('#785 U2: 上限で届かない相手だけを注記し、混在した返事を記録専用にしない', () => {
   const message = { seq: 1, author: { kind: 'human' }, mentions: [{ id: 'a', name: 'ハル', status: 'queued' }, { id: 'b', name: 'ハルカ', status: 'limit-reached' }] };
-  assert.equal(M.recordOnly(message), false);
   assert.deepEqual(M.deliveryNotes(message), ['@ハルカ は常駐同士の会話が終了し、要返事もないため届いていません']);
   assert.deepEqual(M.deliveryNotes({ ...message, author: { kind: 'resident' } }), ['@ハルカ は常駐同士の会話が終了したため届いていません']);
 });

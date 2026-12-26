@@ -87,9 +87,9 @@ async function checkImageDialogLayout(running, postedImage, imageDialog) {
 
 for (const engine of ['claude', 'codex']) {
   // @title 相談ルームの画面から常駐と相談する
-  // @step カードを Enter で開き押しっぱなしを確認し（Claude は幅600px）、@候補で人が投稿する。常駐の返事を同じスレッドへ投稿し、スレッドを止める。
+  // @step カードを Enter で開き押しっぱなしを確認し（Claude は幅600px）、@候補で人が投稿する。常駐の返事を同じスレッドへ投稿し、スレッドを一時停止して再開し、削除する。
   // @check 時系列の発言・即時の追記・宛先への配達・停止状態・閉じた間の新着が表示され、しまうと通常ペインが元の並びに戻る。
-  test(`${engine}: 相談ルームの表示・投稿・新着・停止・ペイン復元`, async () => {
+  test(`${engine}: 相談ルームの表示・投稿・新着・一時停止・削除・ペイン復元`, async () => {
     test.setTimeout(240000);
     let running;
     try {
@@ -304,10 +304,20 @@ for (const engine of ['claude', 'codex']) {
       await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
       await room.getByRole('button', { name: '相談ルームをしまう' }).click(); await row.click();
       await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
-      await room.getByRole('button', { name: 'スレッドを止める', exact: true }).click();
-      await win.getByRole('alertdialog', { name: 'スレッドを止める確認' }).getByRole('button', { name: '止める', exact: true }).click();
-      await expect(room.locator('.resident-room-band')).toContainText('このスレッドは止めました');
-      await expect(input).toBeHidden(); await expect(room.getByRole('button', { name: 'スレッドを止める', exact: true })).toBeHidden();
+      const actions = room.getByRole('button', { name: 'スレッドの操作', exact: true });
+      await actions.click();
+      await room.getByRole('button', { name: '一時停止', exact: true }).click();
+      await expect(room.locator('.resident-room-paused')).toContainText('一時停止中です。発言は誰にも届きません。');
+      await expect(input).toBeHidden();
+      await room.locator('.resident-room-paused').getByRole('button', { name: '再開する', exact: true }).click();
+      await expect(input).toBeVisible(); await expect(input).toBeFocused();
+      await actions.click();
+      await room.getByRole('button', { name: 'スレッドを削除', exact: true }).click();
+      const confirm = win.getByRole('alertdialog', { name: 'このスレッドを削除しますか？' });
+      await expect(confirm.getByRole('button', { name: 'キャンセル' })).toBeFocused();
+      await confirm.getByRole('button', { name: '削除する', exact: true }).click();
+      await expect(confirm).toHaveCount(0);
+      await expect(actions).toBeHidden();
     } finally { await closeApp(running); }
   });
 }
@@ -430,6 +440,30 @@ test('A1: 本文のスクロール位置・末尾追従を復元する', async (
   await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
   await reopen();
   await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
+});
+
+// @title 一時停止中に「返事を書く」を押すと案内先の「再開する」が分かる
+// @step 要返事のある一時停止中のスレッドで、「返事を書く」をマウスで押す。
+// @check 「再開する」にフォーカスが移り、枠が表示される。
+test('#817: 一時停止中にマウスで「返事を書く」を押すと、「再開する」に枠が出る', async ({ page }) => {
+  await mountRoom(page);
+  await page.evaluate(() => {
+    roomView.setVisible(false); roomView.element.remove(); roomView.row.remove();
+    const body = { id: 'paused', title: '一時停止', stopped: true, deliveries: [], messages: [
+      { seq: 1, at: 1, author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: '確認です', mentions: [], awaitUserReply: true, userReplyState: 'waiting' },
+    ] };
+    const ipc = { on() {}, async invoke(name) {
+      if (name === 'resident-room:list') return { ok: true, threads: [{ id: body.id, title: body.title, messageCount: 1, updatedAt: 1 }] };
+      return { ok: true, thread: structuredClone(body) };
+    } };
+    roomView = VKResidentRoomView.create({ document, ipc, escapeLayers: VKEscapeLayer.createEscapeLayerStack(document), storage: { getItem: () => '{}', setItem() {} }, onOpen() {}, onHide() {}, setInterval: () => 1, clearInterval() {} });
+    document.getElementById('room-host').append(roomView.element);
+    roomView.setVisible(true);
+  });
+  await page.getByRole('button', { name: 'ハルに返事を書く' }).click();
+  const resume = page.getByRole('button', { name: '再開する', exact: true });
+  await expect(resume).toBeFocused();
+  await expect(resume).toHaveCSS('outline-style', 'solid');
 });
 
 // @title タイトルと作業ペインの一覧はキーで操作して閉じられる

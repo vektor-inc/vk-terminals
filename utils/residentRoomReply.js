@@ -1,7 +1,7 @@
 'use strict';
 const { parseMentions } = require('./residentRoomMentions');
 function replyState(thread, message) {
-  if (!message.awaitUserReply || message.replyState === 'ended' || thread.stopped) return 'ended';
+  if (!message.awaitUserReply || message.replyState === 'ended') return 'ended';
   if (message.replySeq) {
     const delivery = thread.deliveries.find(d => d.seq === message.replySeq && d.to === message.author.id && d.kind === 'message');
     if (delivery && delivery.state !== 'dropped') return 'answered';

@@ -138,6 +138,8 @@ function createRoomFiles(dataDirectory, { worker = true, workers = MAX_WORKERS }
         return publisher.publish(prepared);
       } catch (error) { publisher.discard(prepared); throw error; }
     },
+    /** 1 つのスレッドのファイル（本文・要約・書きかけの一時ファイル）を消す。数個の削除だけなので、本体で行う。消せなければ例外。 */
+    async remove(id) { publisher.remove(id); },
     /** スレッドの要約を作る（本文は変えない）。大きなスレッドでも本体を止めないよう、ワーカーで行う。 */
     summarize(thread) { return run('summarize', [thread]); },
     /** 置き場を使えるか（作れて、信頼できるか）。 */

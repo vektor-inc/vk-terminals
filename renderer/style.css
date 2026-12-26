@@ -4372,6 +4372,10 @@ body.pane-dragging * {
   margin: 0 0 16px;
   line-height: 1.6;
 }
+.confirm-message > p { margin: 0; }
+.confirm-message > p + p { margin-top: 8px; }
+/* 相談ルームのスレッドの削除。本文の段落間より、箱の内側を広く取る。 */
+.resident-room-delete-confirm { padding: 24px; word-break: auto-phrase; }
 .confirm-actions {
   display: flex;
   justify-content: flex-end;

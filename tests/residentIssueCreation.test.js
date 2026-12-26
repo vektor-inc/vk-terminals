@@ -120,7 +120,7 @@ test('旧形式を0件として読み、投稿・配達・停止・要約再構�
   assert.equal(f.stored().createdIssueCount, 1);
   await f.room.recordWorkPane(f.source, {key: '11111111-1111-4111-8111-111111111111', pane: '2', purpose: '実装'});
   assert.equal(f.stored().createdIssueCount, 1);
-  await f.room.stop(f.input.thread);
+  await f.room.pause(f.input.thread);
   assert.equal(f.stored().createdIssueCount, 1);
   await f.restart();
   fs.unlinkSync(path.join(f.directory, 'resident-agents', `room-${f.input.thread}.index.json`));
@@ -135,9 +135,62 @@ test('参加はメンション先も含み、未参加・停止・無いスレ�
   f.state.failSave = true;
   assert.equal((await f.create()).reason, 'save-failed');
   f.state.failSave = false;
-  await f.room.stop(f.input.thread);
-  assert.equal((await f.create()).reason, 'thread-stopped');
+  await f.room.pause(f.input.thread);
+  const before = f.stored().messages.length;
+  assert.deepEqual(await f.create(), { ok: false, reason: 'thread-paused', message: '一時停止中のため書き込めませんでした。再開されるまで待ってください。' });
+  assert.equal(f.stored().messages.length, before);
   assert.equal(f.calls().filter(c => c.input).length, 0);
+});
+
+test('#817 一時停止中に受け付けた起票は、順番を待つ間に再開されても送らない', async t => {
+  const f = await fixture(t, 'slow');
+  const first = f.create();
+  await waitForPost(f);
+  await f.room.pause(f.input.thread);
+  let firstDone = false; first.then(() => { firstDone = true; });
+  const second = f.create();
+  await f.room.resume(f.input.thread);
+  assert.equal((await second).reason, 'thread-paused');
+  assert.equal(firstDone, false, '先の起票の通信を待たずに断る');
+  assert.equal((await first).ok, true);
+  assert.equal(f.calls().filter(c => c.input).length, 1);
+  assert.equal(f.stored().createdIssueCount, 1);
+});
+
+test('#817 順番を待つ間に一時停止し、期限も過ぎた起票には、一時停止の案内を返す', async t => {
+  const f = await fixture(t, 'slow');
+  const first = f.create();
+  await waitForPost(f);
+  let connected = true;
+  const second = f.create({}, f.source, { isConnected: () => connected });
+  await f.room.pause(f.input.thread);
+  connected = false;
+  assert.equal((await first).ok, true);
+  assert.equal((await second).reason, 'thread-paused');
+});
+
+test('#817 事前確認の間に一時停止と再開が済んだ起票は送らず、何も記録しない', async t => {
+  const f = await fixture(t);
+  const before = f.stored().messages.length;
+  const running = f.create();
+  while (!f.calls().length) await new Promise(resolve => setTimeout(resolve, 2));
+  await f.room.pause(f.input.thread);
+  await f.room.resume(f.input.thread);
+  assert.equal((await running).reason, 'thread-paused');
+  assert.equal(f.calls().filter(c => c.input).length, 0);
+  assert.equal(f.stored().messages.length, before);
+});
+
+test('#817 起票の送信後に削除されても、作成済みの URL を返し、スレッドは復活しない', async t => {
+  const f = await fixture(t, 'slow');
+  const first = f.create();
+  await waitForPost(f);
+  assert.equal((await f.room.remove(f.input.thread)).ok, true);
+  const result = await first;
+  assert.equal(result.ok, true);
+  assert.match(result.url, /issues\/42/);
+  assert.equal(result.recordWarning, 'スレッドが削除されたため、結果は記録していません。結果は人に直接伝えてください。');
+  assert.equal(fs.existsSync(path.join(f.directory, 'resident-agents', `room-${f.input.thread}.json`)), false);
 });
 
 test('送信元の失効は送信前に拒否し、送信開始後は終了まで処理して URL を保存する', async t => {
@@ -358,10 +411,10 @@ test('A3 通信中の投稿と停止が先に完了し、待機中の起票を�
   await waitForPost(f);
   let finished = false; first.then(() => { finished = true; });
   assert.equal((await f.room.post({author: {kind: 'human'}, threadId: f.input.thread, text: '待つ間の投稿'})).ok, true);
-  await f.room.stop(f.input.thread);
+  await f.room.pause(f.input.thread);
   assert.equal(finished, false);
   assert.equal((await first).ok, true);
-  assert.equal((await second).reason, 'thread-stopped');
+  assert.equal((await second).reason, 'thread-paused');
   const stored = f.stored();
   assert.equal(stored.stopped, true); assert.equal(stored.createdIssueCount, 1);
   assert.ok(stored.messages.some(m => m.text === '待つ間の投稿'));
@@ -454,7 +507,7 @@ test('A3 確実な拒否では最新の本文の件数だけ戻し、待つ間�
   });
   await sending;
   await f.room.post({author: {kind: 'human'}, threadId: f.input.thread, text: '失敗を待つ間の投稿'});
-  await f.room.stop(f.input.thread);
+  await f.room.pause(f.input.thread);
   release({ok: false, message: 'issue は作成していません。作成する権限がありません。'});
   await result;
   const stored = f.stored();
@@ -577,8 +630,8 @@ test('C1 開始前の拒否も未作成から始まり、発言と件数を残�
     assert.equal(f.stored().messages.length, 1);
     assert.equal(f.stored().createdIssueCount, 0);
   }
-  await f.room.stop(f.input.thread);
-  assert.match((await f.create()).message, /^issue は作成していません。/);
+  await f.room.pause(f.input.thread);
+  assert.equal((await f.create()).message, '一時停止中のため書き込めませんでした。再開されるまで待ってください。');
   assert.equal(f.calls().filter(c => c.input).length, 0);
 });
 
@@ -603,7 +656,7 @@ test('UX-004 開始・成功・拒否・結果不明の全案内にツール名�
       if (result.unconfirmed) { assert.match(result.message, /read_github/); assert.match(messages.at(-1).text, /常駐エージェントに「作成済みか確認して」/); }
     });
   }
-  for (const mode of ['expired', 'disconnected', 'deadline', 'stopped', 'limit']) {
+  for (const mode of ['expired', 'disconnected', 'deadline', 'stopped', 'resumed', 'limit']) {
     await t.test(`送信直前 ${mode}`, async t => {
       const f = await fixture(t);
       let connected = true;
@@ -617,13 +670,14 @@ test('UX-004 開始・成功・拒否・結果不明の全案内にツール名�
         if (mode === 'expired') f.state.current = false;
         if (mode === 'disconnected') connected = false;
         if (mode === 'deadline') t.mock.method(Date, 'now', () => options.deadline + 1);
-        if (mode === 'stopped') void f.room.stop(f.input.thread);
+        if (mode === 'stopped') void f.room.pause(f.input.thread);
+        if (mode === 'resumed') { void f.room.pause(f.input.thread); void f.room.resume(f.input.thread); }
         if (mode === 'limit') f.state.maxRounds = 3;
       };
       const result = await f.create({}, f.source, options);
       const messages = f.stored().messages;
       assertUserIssueMessages(messages.filter(m => m.author.kind === 'resident' && !m.counted));
-      assert.equal(result.reason, {expired: 'source-expired', disconnected: 'issue-not-sent', deadline: 'issue-not-sent', stopped: 'thread-stopped', limit: 'limit-reached'}[mode]);
+      assert.equal(result.reason, {expired: 'source-expired', disconnected: 'issue-not-sent', deadline: 'issue-not-sent', stopped: 'thread-paused', resumed: 'thread-paused', limit: 'limit-reached'}[mode]);
       assert.match(messages.at(-1).text, /^issue は作成していません。/);
       assert.equal(f.stored().createdIssueCount, 0);
       assert.equal(f.calls().filter(c => c.input).length, 0);

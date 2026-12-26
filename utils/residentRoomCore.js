@@ -29,6 +29,8 @@ const MAX_SIDECAR_BYTES = 256 * 1024;
 const MAX_MESSAGES = 1000;
 const MAX_TITLE_CHARS = 80;
 const MAX_NAME_CHARS = 200;
+// 要返事の数え方の版。数え方を変えたら上げて、前の版の要約を本文から作り直す。
+const REPLY_WAITS_VERSION = 2;
 // 受け付けた発言の配達と停止が、あとで必ず保存できるよう、投稿の受け付けのときに空けておく領域。
 // 項目ごとの最終状態（state の長さの差・reason（最大 100 文字）・doneAt）と、スレッド全体の停止の印の分。
 const RESERVE_BASE_BYTES = 1024;
@@ -135,7 +137,7 @@ function summarize(thread) {
   const oldestDeliveryWaitAt = deliveryWaits.length ? Math.min(...deliveryWaits.map(d => d.at)) : null;
   const unnotified = deliveryWaits.filter(d => d.human && !d.notified);
   const oldestDeliveryUnnotifiedAt = unnotified.length ? Math.min(...unnotified.map(d => d.at)) : null;
-  return { oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt, deliveryWaits, responsePending: thread.deliveries.some(d => d.noReply?.state === 'watching'), noReplyCount: thread.deliveries.filter(NoReply.visible).length, id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt, messageCount: thread.messages.length, countedMessages: thread.countedMessages,
+  return { replyWaitsVersion: REPLY_WAITS_VERSION, oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt, deliveryWaits, responsePending: thread.deliveries.some(d => d.noReply?.state === 'watching'), noReplyCount: thread.deliveries.filter(NoReply.visible).length, id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt, messageCount: thread.messages.length, countedMessages: thread.countedMessages,
     limitReached: thread.limitReached, limitReachedAtRounds: thread.limitReached ? thread.limitReachedAtRounds : null, stopped: thread.stopped,
     participants: thread.participants.map(id => ({ id, name: nameOf(thread, id) })),
     workPanes: thread.messages.filter(m => m.workPane).map(m => m.workPane.key),
@@ -156,12 +158,13 @@ function normalizeEntry(value) {
   if (!isCount(value.messageCount) || value.messageCount > MAX_MESSAGES || !isCount(value.countedMessages) || typeof value.limitReached !== 'boolean' || typeof value.stopped !== 'boolean' || typeof value.sending !== 'boolean') bad();
   if (value.limitReached ? !isCount(value.limitReachedAtRounds) : value.limitReachedAtRounds !== null) bad();
   if (!Array.isArray(value.participants) || value.participants.length > 1000 || !value.participants.every(item => item && typeof item.id === 'string' && item.id && item.id.length <= MAX_NAME_CHARS && isName(item.name))) bad();
+  if (value.replyWaitsVersion !== REPLY_WAITS_VERSION) bad();
   // 作業ペインの記録を持たない古い索引は、本文から作り直す。
   if (!Array.isArray(value.workPanes) || value.workPanes.length > MAX_MESSAGES || !value.workPanes.every(key => THREAD_ID.test(key))) bad();
   if (!Array.isArray(value.replyOwners) || !value.replyOwners.every(id => typeof id === 'string' && id.length > 0 && id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.replyWaits) || typeof value.replyPending !== 'boolean' || typeof value.replyUnnotified !== 'boolean' || !value.replyWaits.every(m => m && Number.isSafeInteger(m.seq) && m.seq >= 1 && m.seq <= value.messageCount && typeof m.id === 'string' && m.id.length > 0 && m.id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.unread) || value.unread.length > 1000 || !value.unread.every(item => item && typeof item.to === 'string' && item.to && item.to.length <= MAX_NAME_CHARS && isTime(item.at))) bad();
-  return { summary: { oldestDeliveryWaitAt: value.oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt: value.oldestDeliveryUnnotifiedAt, deliveryWaits: value.deliveryWaits.map(({ seq, at, human, notified }) => ({ seq, at, human, notified })), responsePending: value.responsePending, noReplyCount: value.noReplyCount, id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, countedMessages: value.countedMessages,
+  return { summary: { replyWaitsVersion: value.replyWaitsVersion, oldestDeliveryWaitAt: value.oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt: value.oldestDeliveryUnnotifiedAt, deliveryWaits: value.deliveryWaits.map(({ seq, at, human, notified }) => ({ seq, at, human, notified })), responsePending: value.responsePending, noReplyCount: value.noReplyCount, id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, countedMessages: value.countedMessages,
     limitReached: value.limitReached, limitReachedAtRounds: value.limitReachedAtRounds, stopped: value.stopped, participants: value.participants.map(item => ({ id: item.id, name: item.name })),
     workPanes: value.workPanes, replyOwners: value.replyOwners, replyWaits: value.replyWaits, replyPending: value.replyPending, replyUnnotified: value.replyUnnotified, unread: value.unread.map(item => ({ to: item.to, at: item.at })), sending: value.sending }, fingerprint: value.fingerprint };
 }
@@ -176,6 +179,11 @@ function writeTemporary(file, text) {
 
 function fingerprintOf(stat) { return `${stat.size}:${stat.mtimeMs}:${stat.ino}`; }
 
+// 要約の参加者の ID。往復の上限に達したスレッドは、参加者でない常駐にも返事が届くため、使わない。
+function membersOf(value) {
+  if (value.version !== 1 || value.limitReached !== false || !Array.isArray(value.participants) || !value.participants.every(item => typeof item?.id === 'string' && item.id)) return undefined;
+  return value.participants.map(item => item.id);
+}
 /** 読めない理由を 3 つに分ける。ファイルが無い（missing）・一時的な入出力の失敗（temporary）・形式や検査の拒否（corrupt）。 */
 function kindOf(error) {
   const code = error && error.code;
@@ -219,8 +227,12 @@ function createRoomCore(dataDirectory) {
       if (kind !== 'missing' && kind !== 'temporary') console.warn('Resident room thread skipped:', id, error.message);
       return { kind };
     }
+    let members;
     try {
-      const entry = normalizeEntry(JSON.parse(readSmallPrivateFile(sidecarOf(id), MAX_SIDECAR_BYTES)));
+      const value = JSON.parse(readSmallPrivateFile(sidecarOf(id), MAX_SIDECAR_BYTES));
+      // 集計に使えない版の要約でも、本文と照合できれば、本文を読めないときの参加者の確認に使う。
+      if (value?.id === id && value.fingerprint === fingerprintOf(stat)) members = membersOf(value);
+      const entry = normalizeEntry(value);
       if (entry.summary.id === id && entry.fingerprint === fingerprintOf(stat)) return { summary: entry.summary };
     } catch (_) { /* 要約が無い・壊れている・古い: 本文から作り直す */ }
     // 本文の検証と、要約の保存を分ける。本文を読めて検証も済んだなら、そのあとの指紋の取得・要約の保存が失敗しても、メモリ用の要約は返す。
@@ -228,7 +240,7 @@ function createRoomCore(dataDirectory) {
     try { summary = summarize(readThread(id)); } catch (error) {
       const kind = error.kind || kindOf(error);
       if (kind !== 'missing' && kind !== 'temporary') console.warn('Resident room thread skipped:', id, error.message);
-      return { kind, rebuilt: true };
+      return { kind, rebuilt: true, ...(members ? { members } : {}) };
     }
     try { writeSidecar(summary, fingerprintOf(fs.statSync(file))); } catch (error) { console.warn('Resident room index save:', error.message); }
     return { summary, rebuilt: true };
@@ -246,6 +258,7 @@ function createRoomCore(dataDirectory) {
       const threads = [];
       const corrupt = [];
       const temporary = [];
+      const members = {};
       const present = new Set();
       let rebuilt = 0;
       for (const name of names) {
@@ -256,16 +269,16 @@ function createRoomCore(dataDirectory) {
         if (result.rebuilt) rebuilt += 1;
         if (result.summary) threads.push(result.summary);
         else if (result.kind === 'corrupt') corrupt.push(match[1]);
-        else if (result.kind === 'temporary') temporary.push(match[1]);
+        else if (result.kind === 'temporary') { temporary.push(match[1]); if (result.members) members[match[1]] = result.members; }
       }
       for (const name of names) { // 本文の無いスレッドの要約は、写しにすぎないため片付ける。
         const match = SIDECAR_FILE.exec(name);
         if (match && !present.has(match[1])) { try { fs.rmSync(path.join(directory, name), { force: true }); } catch (_) { /* 次の起動で片付ける */ } }
       }
-      return { threads, corrupt, temporary, rebuilt };
+      return { threads, corrupt, temporary, members, rebuilt };
     },
     /** 1 つのスレッドの要約を読み直す（loadIndex と同じ検査）。 @returns {{summary?: object, kind?: string}} */
-    loadOne(id) { folder(); const { summary, kind } = loadEntry(id); return { summary, kind }; },
+    loadOne(id) { folder(); const { summary, kind, members } = loadEntry(id); return { summary, kind, members }; },
     /** 1 つのスレッドの本文を読む。例外には kind（missing・corrupt・temporary）が付く。 */
     read(id) { return readThread(id); },
     /**
@@ -315,6 +328,18 @@ function createRoomCore(dataDirectory) {
     save(thread, options = {}) {
       const prepared = this.prepare(thread, options);
       try { return this.publish(prepared); } catch (error) { this.discard(prepared); throw error; }
+    },
+    /**
+     * 1 つのスレッドのファイルを消す。要約と一時ファイルを先に、本文を最後に消すため、途中で失敗しても本文は残り、やり直せる。
+     * 無いファイルは消せたものとする。名前は検査済みの ID で始まるものに限り、リンクはリンク自体だけを消す。
+     */
+    remove(id) {
+      const main = fileOf(id);
+      const directory = path.dirname(main);
+      for (const name of fs.readdirSync(directory)) {
+        if (name.startsWith(`room-${id}.`) && name !== path.basename(main)) fs.rmSync(path.join(directory, name), { force: true });
+      }
+      fs.rmSync(main, { force: true });
     },
     /** スレッドの要約を作る（本文は変えない）。 */
     summarizeThread(thread) { return summarize(thread); },

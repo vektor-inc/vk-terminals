@@ -161,6 +161,35 @@ test('トークンを再発行すると、本体に持つ通知の内容を全�
   assert.match(source, /notificationRefs: roomPushRefs \}\);/);
 });
 
+test('スリープに入る合図と復帰の合図で、本体に持つ通知の内容を全部無効にする', async () => {
+  const { EventEmitter } = require('node:events');
+  const { createRoomHttp } = require('../utils/residentRoomHttp');
+  const refs = createRoomPushRefs({ ttlMs: 60000 });
+  const powerMonitor = new EventEmitter();
+  const context = vm.createContext({ roomPushRefs: refs });
+  vm.runInContext(block('function clearRoomPushRefsAcrossSleep(powerMonitor) {'), context);
+  context.clearRoomPushRefsAcrossSleep(powerMonitor);
+  const handle = createRoomHttp({ room: {}, listDefinitions: () => null, getToken: () => TOKEN, notificationRefs: refs });
+  const status = async ref => {
+    let code;
+    await handle({ method: 'GET', headers: { cookie: cookie(TOKEN) } }, { writeHead: value => { code = value; }, end() {} },
+      new URL(`http://127.0.0.1/api/resident-room/notification?ref=${ref}`));
+    return code;
+  };
+  const add = () => refs.add({ title: '題', body: '本文', tag: 'room-a-1', room: { thread: 'a', seq: 1 } }, auth.deriveRegistrationGeneration(TOKEN));
+  for (const signals of [['suspend'], ['resume'], ['suspend', 'resume']]) {
+    const before = add();
+    signals.forEach(signal => powerMonitor.emit(signal));
+    assert.equal(await status(before), 404, signals.join());
+    assert.equal(await status(add()), 200, '合図の後に追加した内容は返す');
+  }
+  // 登録は app の ready の後。powerMonitor は ready の前に読み込まない。
+  const ready = source.indexOf('app.whenReady().then(async () => {');
+  const call = source.indexOf("clearRoomPushRefsAcrossSleep(require('electron').powerMonitor);");
+  assert.ok(ready !== -1 && call > ready && call < source.indexOf('await ', ready));
+  assert.doesNotMatch(source, /\{[^}]*powerMonitor[^}]*\} = require\('electron'\)/);
+});
+
 test('認証ゲートが Cookie の期限を付け直すのは、登録の Cookie で通った要求だけ', () => {
   const context = vm.createContext({ ...auth, API_TOKEN: TOKEN, LOG_PREFIX: '', console: { warn() {} }, authRequired: true });
   vm.runInContext(`function gate(req, res, url) { ${block('if (!isAuthExemptPath(req.method, url.pathname) && authRequired) {')} }`, context);

@@ -13,6 +13,7 @@ const { THREAD_ID, MAX_MESSAGES } = require('./residentRoomFiles');
 const NoReply = require('./residentRoomNoReply');
 const Model = require('../renderer/residentRoomModel');
 
+const hash = text => createHash('sha1').update(text).digest('hex');
 const PREFIX = '/api/resident-room/';
 const MAX_LIST = 30;
 const MAX_PAGE = 50;
@@ -129,17 +130,22 @@ function createRoomHttp({ room, listDefinitions, getToken, notificationRefs, now
       || (from !== null && (before !== null || limit !== null)) || (query.rev !== undefined && !/^[a-f0-9]{40}$/.test(query.rev))) {
       return sendJson(res, 400, { error: 'invalid-query' });
     }
-    const result = await room.readWindow(query.id, { before, from, limit: limit ?? DEFAULT_PAGE });
+    const at = now();
+    const result = await room.readWindow(query.id, { before, from, limit: limit ?? DEFAULT_PAGE, at,
+      isUnchanged: stamp => query.rev === hash(stamp) });
     if (!result.ok) {
       if (result.reason === 'thread-not-found') return reply(req, res, { error: 'thread-not-found' }, 404);
       return reply(req, res, { error: unavailableReason(result.reason) }, 503);
     }
+    // 版が同じなら、本文を組み立てずに返す。
+    if (result.unchanged) return reply(req, res, { unchanged: true, rev: query.rev });
     const body = {
       thread: { id: result.thread.id, title: result.thread.title, paused: result.thread.stopped === true, limitReached: result.thread.limitReached === true,
         messageCount: result.messageCount, otherCount: result.otherCount },
-      messages: result.thread.messages.map(message => messageView(message, result.thread, now())),
+      messages: result.thread.messages.map(message => messageView(message, result.thread, at)),
     };
-    const rev = createHash('sha1').update(JSON.stringify(body)).digest('hex');
+    // 版が無いとき（添付を確かめられなかったとき）は、組み立てた本文で比べる。
+    const rev = hash(result.stamp ?? JSON.stringify(body));
     return reply(req, res, query.rev === rev ? { unchanged: true, rev } : { ...body, rev });
   }
 

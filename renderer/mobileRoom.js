@@ -567,6 +567,7 @@
     var anchor = attached && Array.from(messageList.children).find(function (node) {
       return node.dataset.seq && node.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top;
     });
+    var anchorSeq = anchor ? Number(anchor.dataset.seq) : 0;
     var anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
 
     var unreadSeq = firstUnread(current, messages);
@@ -614,7 +615,11 @@
       current.opened = true;
       positionOpened(current, messages, unreadSeq);
     } else if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
-    else if (anchor && anchor.isConnected) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+    else if (anchor) {
+      // 基準の発言も描き直しで要素が替わるため、番号で今の要素を取り直して、ずれを戻す。
+      var held = current.nodes.get(anchorSeq);
+      if (held && held.node.isConnected) scroller.scrollTop += held.node.getBoundingClientRect().top - anchorTop;
+    }
     markShown(current);
   }
 

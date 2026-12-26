@@ -351,3 +351,48 @@ test('配達の状況や注記だけの更新では、添付画像の要素を�
   await update({ images: [images[0], { ...images[1], name: 'c.png' }] });
   assert.ok(!elements().includes(kept[0]));
 });
+
+// 高さは本文の文字数にする。発言の上端は、前にある要素の高さの合計から、スクロール量を引いた値。
+function layout(ui) {
+  ui.window.Element.prototype.getBoundingClientRect = function () {
+    if (!this.dataset.seq || !this.isConnected) return { top: 0, bottom: 0 };
+    let top = -ui.size.top;
+    for (let node = this.previousElementSibling; node; node = node.previousElementSibling) {
+      if (node.dataset.seq) top += node.textContent.length;
+    }
+    return { top, bottom: top + this.textContent.length };
+  };
+}
+const anchorTop = (ui, seq) => ui.document.querySelector(`.mroom-message[data-seq="${seq}"]`).getBoundingClientRect().top;
+
+test('基準にした発言と、それより上の発言の高さが同じ更新で変わっても、読んでいる位置を保つ', async t => {
+  const ui = screen(t, { content: 2000 });
+  layout(ui);
+  const messages = [message(1), message(2), message(3)];
+  ui.server.list = () => [200, threadList(3)];
+  ui.server.thread = () => [200, page(messages)];
+  await ui.openThread();
+  // 2 番目の発言が画面の上端にまたがる位置。
+  const first = ui.document.querySelector('.mroom-message[data-seq="1"]').textContent.length;
+  ui.scrollTo(first + 5);
+  assert.equal(anchorTop(ui, 2), -5);
+  const before = ui.document.querySelector('.mroom-message[data-seq="2"]');
+  ui.server.thread = () => [200, page([message(1, 'あ'.repeat(80)), message(2, '状態が変わった発言'), message(3)], { rev: rev('b') })];
+  await ui.tick();
+  assert.notEqual(ui.document.querySelector('.mroom-message[data-seq="2"]'), before, '基準の発言も差し替わる');
+  assert.equal(anchorTop(ui, 2), -5);
+});
+
+test('「さらに前を読み込む」で基準の発言が差し替わっても、読んでいる位置を保つ', async t => {
+  const ui = screen(t, { content: 2000 });
+  layout(ui);
+  const messages = [message(31, '続きの発言', { at: 1_000_031 }), message(32)];
+  ui.server.list = () => [200, threadList(32)];
+  ui.server.thread = () => [200, page(messages)];
+  await ui.openThread();
+  ui.scrollTo(3);
+  ui.server.thread = () => [200, page([message(30, '過去の発言')], { rev: rev('e') })];
+  ui.$('.mroom-older').click();
+  await until(() => ui.bubbles().length === 3, '過去の発言');
+  assert.equal(anchorTop(ui, 31), -3);
+});

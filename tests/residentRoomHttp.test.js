@@ -20,18 +20,29 @@ const registeredCookie = token => `${auth.AUTH_COOKIE_NAME}=${auth.deriveCookieT
 
 async function fixture(t, { files } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-room-http-'));
-  const state = { token: TOKEN, agents: AGENTS, warnings: [], reads: 0 };
+  const state = { token: TOKEN, agents: AGENTS, warnings: [], reads: 0, clock: null, stopped: new Set(), stops: new Map(), busy: 'busy', ready: false,
+    response: 'watching', listed: 0, results: [] };
+  const now = () => state.clock ?? Date.now();
   const roomFiles = files || createRoomFiles(directory);
   const attachments = createRoomAttachments(directory, { decode: async bytes => ({ ...inspectImage(bytes), thumbnail: PNG.toString('base64') }) });
+  // 本文を組み立てるときだけ呼ぶ、添付の対応表の読み取りを数える。
+  const list = attachments.list;
+  attachments.list = (...args) => { state.listed += 1; return list(...args); };
   const room = createResidentRoom({
-    files: roomFiles, attachments, autoPump: false, warn: () => {},
-    listDefinitions: () => ({ agents: state.agents }), isStopped: () => false,
-    canDeliver: async () => ({ ok: false, reason: 'busy' }), deliver: async () => ({ status: 'delivered' }), maxRounds: () => 10,
+    files: roomFiles, attachments, autoPump: false, warn: () => {}, now,
+    listDefinitions: () => ({ agents: state.agents }), isStopped: id => state.stopped.has(id), stopMark: id => state.stops.get(id) || 0,
+    canDeliver: async () => ({ ok: state.ready, reason: state.ready ? null : state.busy }),
+    deliver: async (id, text, options) => { options.onSubmitted(); return { status: 'delivered' }; }, maxRounds: () => 10,
+    conversation: () => ({ engine: 'claude', conversationId: '00000000-0000-4000-8000-000000000099', definitionHash: 'same' }),
+    responseReader: {
+      prepare: (record, nonce, at, attempt) => ({ ...record, nonce, fileIdentity: '1:1', offset: 0, state: 'watching', requestedAt: at, attempt }),
+      read: () => ({ state: state.response, text: null }), available: () => false,
+    },
   });
   const counted = { list: (...args) => { state.reads += 1; return room.list(...args); },
-    readWindow: async (...args) => { state.reads += 1; const result = await room.readWindow(...args); state.afterRead?.(); return result; },
+    readWindow: async (...args) => { state.reads += 1; const result = await room.readWindow(...args); state.results.push(result); state.afterRead?.(); return result; },
     attachmentImage: async (...args) => { state.reads += 1; const result = await room.attachmentImage(...args); state.afterRead?.(); return result; } };
-  const handle = createRoomHttp({ room: counted, listDefinitions: () => ({ agents: state.agents }), getToken: () => state.token, warn: (...args) => state.warnings.push(args) });
+  const handle = createRoomHttp({ room: counted, listDefinitions: () => ({ agents: state.agents }), getToken: () => state.token, now, warn: (...args) => state.warnings.push(args) });
   const server = http.createServer((req, res) => handle(req, res, new URL(req.url, 'http://127.0.0.1')));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
@@ -44,7 +55,7 @@ async function fixture(t, { files } = {}) {
   const get = (route, headers = { cookie: registeredCookie(TOKEN) }, method = 'GET') => fetch(base + route, { headers, method });
   const json = async (route, headers) => (await get(route, headers)).json();
   const post = (author, text, threadId, extra = {}) => room.post({ author, threadId, text, ...extra });
-  return { directory, state, room, get, json, post, resident: { kind: 'resident', id: 'resident-minato', name: 'ミナト' }, human: { kind: 'human' } };
+  return { directory, roomFiles, state, room, get, json, post, resident: { kind: 'resident', id: 'resident-minato', name: 'ミナト' }, human: { kind: 'human' } };
 }
 
 const ROUTES = ['threads', 'thread?id=00000000-0000-4000-8000-000000000001', 'image?thread=00000000-0000-4000-8000-000000000001&seq=1&id=00000000-0000-4000-8000-000000000002&size=full'];
@@ -441,4 +452,177 @@ test('本体が実際に返す一覧と会話の形は、画面の定義をす�
   f.state.agents = [];
   const ended = await f.json(`thread?id=${asked.thread}`);
   assert.equal(State.judgeThreadResponse(ended, asked.thread, ''), 'page', JSON.stringify(ended));
+});
+
+// 同じ版の取得は本文を組み立てない（issue #825）。応答を左右する値ごとに、変われば新しい本文が返ることを確かめる。
+/** 読み込んで同じ版なら「変化なし」になることを確かめ、取得する関数を返す。 */
+async function loaded(f, route) {
+  const before = await f.json(route);
+  assert.ok(before.messages, JSON.stringify(before));
+  const again = () => f.json(`${route}&rev=${before.rev}`);
+  assert.deepEqual(await again(), { unchanged: true, rev: before.rev });
+  return { before, changed: async label => {
+    const after = await again();
+    assert.ok(after.messages, `${label}: 新しい本文が返る`);
+    assert.notEqual(after.rev, before.rev, label);
+    return after;
+  } };
+}
+async function withImagePost(t, text = '@ミナト 画像です') {
+  const f = await fixture(t);
+  const imported = await f.room.importAttachment({ name: 'screen.png', thread: null, bytes: PNG });
+  const posted = await f.post(f.human, text, undefined, { attachmentIds: [imported.attachment.id] });
+  const binding = path.join(f.directory, 'resident-agents', 'room-attachments', `${posted.thread}-1.binding.json`);
+  return { f, posted, binding, route: `thread?id=${posted.thread}` };
+}
+
+test('版: 同じ版の連続取得では、添付の対応表を開き直さず、本文を組み立てない', async t => {
+  const { f, route } = await withImagePost(t);
+  const first = await f.json(route);
+  const listed = f.state.listed;
+  assert.ok(listed > 0);
+  for (const query of ['', '&from=1', '', '&from=1']) {
+    assert.deepEqual(await f.json(`${route}${query}&rev=${first.rev}`), { unchanged: true, rev: first.rev }, query);
+    assert.equal(f.state.results.at(-1).thread, undefined);
+  }
+  assert.equal(f.state.listed, listed);
+});
+
+test('版: 発言の追加・返事の状態・一時停止と再開・上限到達で、新しい本文が返る', async t => {
+  const f = await fixture(t);
+  const asked = await f.post(f.resident, '確認です', undefined, { awaitUserReply: true });
+  const route = `thread?id=${asked.thread}&from=1`;
+  let view = await loaded(f, route);
+  await f.post(f.resident, '続きです', asked.thread);
+  assert.equal((await view.changed('発言の追加')).messages.length, 2);
+  view = await loaded(f, route);
+  await f.room.dismiss({ threadId: asked.thread, seq: 1, dismissed: true });
+  assert.equal((await view.changed('返事の状態')).messages[0].reply, 'dismissed');
+  view = await loaded(f, route);
+  await f.room.pause(asked.thread);
+  assert.equal((await view.changed('一時停止')).thread.paused, true);
+  view = await loaded(f, route);
+  await f.room.resume(asked.thread);
+  assert.equal((await view.changed('再開')).thread.paused, false);
+  view = await loaded(f, route);
+  // 上限に達するまで往復させる（到達した発言も新しい本文になる）。
+  let reached = false;
+  for (let i = 0; i < 100 && !reached; i += 1) reached = (await f.post(f.resident, `@ソラ ${i}`, asked.thread)).limit.reached;
+  assert.equal(reached, true);
+  assert.equal((await view.changed('上限到達')).thread.limitReached, true);
+});
+
+test('版: 常駐の定義の名前と削除・停止・停止回数・配達待ちの理由が変われば、新しい本文が返る', async t => {
+  const f = await fixture(t);
+  const asked = await f.post(f.resident, '確認です', undefined, { awaitUserReply: true });
+  await f.post(f.human, '@ソラ お願いします', asked.thread);
+  const route = `thread?id=${asked.thread}&from=1`;
+  await f.room.pump();
+  f.state.clock = Date.now() + 10000;
+  let view = await loaded(f, route);
+  assert.match(view.before.messages[1].waits[0].text, /処理中/);
+  f.state.busy = 'waiting';
+  await f.room.pump();
+  assert.match((await view.changed('配達待ちの理由')).messages[1].waits[0].text, /入力待ち/);
+  view = await loaded(f, route);
+  f.state.agents = [AGENTS[0], { id: 'resident-sora', name: 'そら' }];
+  assert.match((await view.changed('定義の名前')).messages[1].waits[0].text, /@そら/);
+  view = await loaded(f, route);
+  f.state.stopped = new Set(['resident-sora']);
+  assert.deepEqual((await view.changed('宛先の停止')).messages[1].waits, []);
+  f.state.stopped = new Set();
+  view = await loaded(f, route);
+  f.state.stops = new Map([['resident-sora', 1]]);
+  assert.deepEqual((await view.changed('停止回数')).messages[1].waits, []);
+  view = await loaded(f, route);
+  f.state.stopped = new Set(['resident-minato']);
+  assert.equal(view.before.messages[0].reply, 'waiting');
+  assert.equal((await view.changed('発言者の停止')).messages[0].reply, 'paused');
+  f.state.stopped = new Set();
+  view = await loaded(f, route);
+  f.state.agents = [f.state.agents[1]];
+  assert.equal((await view.changed('定義の削除')).messages[0].reply, 'ended');
+});
+
+test('版: 配達待ちの出始め・5分の超過・経過の分数で、新しい本文が返る', async t => {
+  const f = await fixture(t);
+  const start = f.state.clock = Date.now();
+  const posted = await f.post(f.human, '@ソラ お願いします');
+  await f.room.pump();
+  const route = `thread?id=${posted.thread}&from=1`;
+  let view = await loaded(f, route);
+  assert.deepEqual(view.before.messages[0].waits, []);
+  for (const [elapsed, expected] of [[3000, /^配達待ち: /], [300001, /^配達待ち（5分経過）: /], [360000, /^配達待ち（6分経過）: /]]) {
+    f.state.clock = start + elapsed - 1;
+    if (elapsed === 360000) assert.equal((await f.json(`${route}&rev=${view.before.rev}`)).unchanged, true, '同じ分の間は変化なし');
+    f.state.clock = start + elapsed;
+    assert.match((await view.changed(`${elapsed}ms`)).messages[0].waits[0].text, expected);
+    view = await loaded(f, route);
+  }
+});
+
+test('版: 配達の状態と、返事の投稿なしの判定が変われば、新しい本文が返る', async t => {
+  const f = await fixture(t);
+  f.state.clock = Date.now();
+  const posted = await f.post(f.human, '@ソラ お願いします');
+  await f.room.pump();
+  f.state.clock += 10000;
+  const route = `thread?id=${posted.thread}&from=1`;
+  let view = await loaded(f, route);
+  f.state.ready = true;
+  await f.room.pump();
+  assert.deepEqual((await view.changed('配達の状態')).messages[0].waits, []);
+  view = await loaded(f, route);
+  assert.deepEqual(view.before.messages[0].noReply, []);
+  f.state.response = 'missing';
+  await f.room.pump();
+  assert.equal((await view.changed('返事の投稿なし')).messages[0].noReply.length, 1);
+});
+
+test('版: 添付の対応表の書き換え・削除があれば、組み立て直す。読めない間は組み立てた本文で比べ、直れば新しい本文が返る', async t => {
+  const { f, binding, route } = await withImagePost(t);
+  const view = await loaded(f, route);
+  assert.equal(view.before.messages[0].images.length, 1);
+  const original = fs.readFileSync(binding);
+  fs.writeFileSync(binding, '{broken');
+  const broken = await view.changed('対応表の書き換え');
+  assert.deepEqual(broken.messages[0].images, []);
+  const listed = f.state.listed;
+  assert.deepEqual(await f.json(`${route}&rev=${broken.rev}`), { unchanged: true, rev: broken.rev });
+  assert.ok(f.state.listed > listed, '読めない間は毎回確かめる');
+  fs.writeFileSync(binding, original);
+  assert.equal((await f.json(`${route}&rev=${broken.rev}`)).messages[0].images.length, 1);
+  const restored = await loaded(f, route);
+  fs.rmSync(binding);
+  assert.deepEqual((await restored.changed('対応表の削除')).messages[0].images, []);
+});
+
+test('版: 取得する範囲が変われば本文が返り、本体を起動し直した後は前の版を使わず、削除後は 404', async t => {
+  const f = await fixture(t);
+  const posted = await f.post(f.human, '相談 1');
+  await f.post(f.human, '相談 2', posted.thread);
+  const route = `thread?id=${posted.thread}`;
+  const view = await loaded(f, `${route}&from=2`);
+  assert.equal((await f.json(`${route}&from=1&rev=${view.before.rev}`)).messages.length, 2);
+  assert.equal((await f.json(`${route}&limit=2&rev=${view.before.rev}`)).messages.length, 2);
+  await f.room.close();
+  f.roomFiles.releaseOwnership();
+  // 起動し直した直後は改訂番号がどちらも 0 になる。保存内容が同じでも、版は一致しない。
+  const start = () => {
+    const files = createRoomFiles(f.directory);
+    const started = createResidentRoom({ files, autoPump: false, warn: () => {}, listDefinitions: () => ({ agents: f.state.agents }), isStopped: () => false,
+      canDeliver: async () => ({ ok: false, reason: 'busy' }), deliver: async () => ({ status: 'delivered' }), maxRounds: () => 10 });
+    return { files, room: started, close: async () => { await started.close(); files.releaseOwnership(); } };
+  };
+  const earlier = start();
+  const previous = await earlier.room.readWindow(posted.thread, { from: 2 });
+  await earlier.close();
+  const later = start();
+  t.after(later.close);
+  const room = later.room;
+  const restarted = await room.readWindow(posted.thread, { from: 2, isUnchanged: stamp => stamp === previous.stamp });
+  assert.equal(restarted.unchanged, undefined);
+  assert.equal(restarted.thread.messages.length, 1);
+  await room.remove(posted.thread);
+  assert.equal((await room.readWindow(posted.thread, { isUnchanged: () => true })).reason, 'thread-not-found');
 });

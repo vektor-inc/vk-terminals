@@ -1535,6 +1535,11 @@ const PUSH_TTL_SECONDS = 900;
 const PUSH_TIMEOUT_MS = 10000;
 // 相談ルームの通知の内容は本体で持ち、Push には参照 ID だけを入れる（issue #825）。
 const roomPushRefs = require('./utils/residentRoomPushRefs').createRoomPushRefs({ ttlMs: PUSH_TTL_SECONDS * 1000 });
+// スリープをまたいだ通知の内容は無効にする（消した後の問い合わせには返さない）。powerMonitor は app の ready の後に使う。
+function clearRoomPushRefsAcrossSleep(powerMonitor) {
+  powerMonitor.on('suspend', () => roomPushRefs.clear());
+  powerMonitor.on('resume', () => roomPushRefs.clear());
+}
 
 /**
  * 通知機能を使う直前（VAPID 公開鍵の取得・購読登録・送信）に呼ぶ。鍵がまだ無ければ
@@ -2247,6 +2252,7 @@ app.on('will-quit', () => shellPathAbort.abort());
 
 app.whenReady().then(async () => {
   if (blockedByAlreadyRunning) return;
+  clearRoomPushRefsAcrossSleep(require('electron').powerMonitor);
   if (GUARD_ALREADY_RUNNING) {
     const apiHost = normalizeApiHost(loadUserConfig().apiHost);
     if (await isPortInUse(API_PORT, apiHost)) {

@@ -20,12 +20,14 @@ function fixture(t, realEngine) {
     deliver: async (id, text, options) => { state.deliveries.push({ id, text }); await state.beforeSubmit?.(); if (state.outcome?.status !== 'not-sent') options.onSubmitted(); await state.hook?.(); return state.outcome || { status: 'delivered' }; },
     responseReader: realEngine ? require('../utils/residentRoomNoReply').createResponseReader({ claudeDir: () => directory, codexDir: () => directory }) : {
       prepare: (record, nonce, at, attempt) => ({ ...record, nonce, fileIdentity: '1:1', offset: 0, state: 'watching', requestedAt: at, attempt }),
-      read: () => ({ caughtUp: state.caughtUp, retrying: state.retrying, state: state.result, text: state.result === 'missing' ? '内緒の最後の応答' : null }),
+      read: () => { state.watch?.('read'); return { caughtUp: state.caughtUp, retrying: state.retrying, state: state.result, text: state.result === 'missing' ? '内緒の最後の応答' : null }; },
+      available: () => { state.watch?.('available'); return true; },
     }, uuid: () => uuid(++state.serial),
   });
   room = make();
   const f = { directory, state, get files() { return files; }, get room() { return room; }, post: (text, threadId, author = { kind: 'human' }) => room.post({ author, text, threadId }),
     read: async id => (await room.readFull(id)).thread,
+    watch: listener => { state.watch = listener; },
     restart: async edit => { await room.close(); if (edit) await edit(files); files.releaseOwnership(); room = make(); },
     action: (id, seq, action, residentId = 'haru') => room.responseAction({ threadId: id, seq, action, residentId }),
   };
@@ -107,7 +109,10 @@ test('#817 一時停止・再開の応答は、頼み直しの可否を読み直
   for (const [operation, allowed] of [['pause', false], ['resume', true]]) {
     const { snapshot } = await f.room[operation](id);
     assert.equal(tickets(snapshot.thread)[0].retryAllowed, allowed);
-    assert.deepEqual(snapshot.thread, await f.read(id));
+    // 応答を開けるかは会話ログから分かる値で、操作の応答には含めない。
+    const read = await f.read(id);
+    for (const d of tickets(read)) delete d.canReadResponse;
+    assert.deepEqual(snapshot.thread, read);
     assert.deepEqual(snapshot.summary, (await f.room.list()).threads[0]);
   }
 });
@@ -786,4 +791,21 @@ test('#796 再依頼の専用起点は送信直前の観測更新と未送信復
   assert.equal(d.waitReason, 'input-not-empty'); assert.deepEqual(await f.room.claimDelayNotifications(), []);
   await f.restart(); f.state.canDeliver = false; await f.room.pump();
   assert.deepEqual(await f.room.claimDelayNotifications(), []);
+});
+
+test('#817 一時停止・再開の応答は会話ログを読まず、本文の読み取りでだけ読む', async t => {
+  const f = fixture(t); const id = (await f.post('@ハル 相談')).thread;
+  await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  const logs = [];
+  const thread = await f.read(id);
+  assert.equal(tickets(thread)[0].canReadResponse, true);
+  f.watch(name => logs.push(name));
+  for (const operation of ['pause', 'resume', 'resume']) {
+    const { snapshot } = await f.room[operation](id);
+    assert.equal(tickets(snapshot.thread)[0].noReply.hasText, true);
+    assert.equal('canReadResponse' in tickets(snapshot.thread)[0], false);
+    assert.deepEqual(logs, [], operation);
+  }
+  assert.equal(tickets(await f.read(id))[0].canReadResponse, true);
+  assert.deepEqual(logs, ['read', 'available']);
 });

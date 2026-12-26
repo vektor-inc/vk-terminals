@@ -1,5 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createRoomFiles } = require('../utils/residentRoomFiles');
+const { createResidentRoom } = require('../utils/residentRoom');
 const { createRefreshQueue, create } = require('../renderer/residentRoomView');
 const { createFocusTrapStack } = require('../renderer/focusTrap');
 
@@ -2081,5 +2086,77 @@ test('#817 新しい相談へ移った後に削除が成功したら、続きの
   assert.deepEqual(recent(), ['a', 'b']);
   await answerNamed(f, 'resident-room:delete', { ok: true }); await deleting;
   assert.deepEqual(recent(), ['b']);
+  f.view.setVisible(false);
+});
+
+// 本体（utils/residentRoom.js）が実際に返した応答を画面へ渡す。配達と会話ログの読み取りだけを差し替える。
+function realRoom(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-room-view-'));
+  const files = createRoomFiles(directory, { worker: false });
+  const state = { time: Date.now(), ids: 0, gate: { ok: true, reason: null }, deliver: async () => ({ status: 'delivered' }), response: 'watching', logs: 0, warnings: [] };
+  const room = createResidentRoom({
+    files, autoPump: false, maxRounds: () => 10, now: () => ++state.time, warn: (...args) => state.warnings.push(args),
+    uuid: () => `00000000-0000-4000-8000-${String(++state.ids).padStart(12, '0')}`,
+    listDefinitions: () => ({ agents: [{ id: 'haru', name: 'ハル' }] }), isStopped: () => false,
+    canDeliver: async () => state.gate, deliver: (...args) => state.deliver(...args),
+    conversation: () => ({ engine: 'claude', conversationId: '00000000-0000-4000-8000-000000000099', definitionHash: 'same' }),
+    responseReader: {
+      prepare: (record, nonce, at, attempt) => ({ ...record, nonce, fileIdentity: '1:1', offset: 0, state: 'watching', requestedAt: at, attempt }),
+      read: () => { state.logs += 1; return { caughtUp: true, state: state.response, text: state.response === 'missing' ? '最後の応答' : null }; },
+      available: () => { state.logs += 1; return true; },
+    },
+  });
+  t.after(async () => { await room.close(); files.releaseOwnership(); fs.rmSync(directory, { recursive: true, force: true }); });
+  const post = async (text, threadId) => (await room.post({ author: { kind: 'human' }, text, threadId })).thread;
+  return { room, state, post };
+}
+// 画面が待っている要求に、本体の応答を返す。
+async function serve(f, real, name) {
+  const index = f.pending.findIndex(item => item.name === name);
+  assert.notEqual(index, -1, name);
+  const [item] = f.pending.splice(index, 1);
+  const operation = { 'resident-room:list': 'list', 'resident-room:read': 'readFull', 'resident-room:pause': 'pause', 'resident-room:resume': 'resume' }[name];
+  const response = await real.room[operation](item.value);
+  item.resolve(response); await pause();
+  return response;
+}
+async function openReal(f, real) {
+  f.view.setVisible(true); await pause();
+  await serve(f, real, 'resident-room:list'); await serve(f, real, 'resident-room:read');
+}
+// 本文の応答を保留したまま、一時停止か再開を実行する。
+async function operateReal(f, real, stopped) {
+  const channel = stopped ? 'resident-room:pause' : 'resident-room:resume';
+  const clicking = actionItems(f)[0].fire('click'); await pause();
+  const response = await serve(f, real, channel); await clicking;
+  assert.equal(response.ok, true);
+  return response;
+}
+
+test('#817 一時停止と再開は会話ログを読まず、画面にある「最後の応答を読む」を保つ', async t => {
+  const real = realRoom(t); await real.post('@ハル 相談');
+  await real.room.pump(); real.state.response = 'missing'; await real.room.pump();
+  const f = fixture(); await openReal(f, real);
+  const details = () => f.nodes.filter(n => n.tag === 'details' && n.parentNode && n.children.some(child => child.textContent === 'ペインでの最後の応答を読む'));
+  const [before] = details();
+  assert.ok(before);
+  f.view.refresh(); await pause(); await serve(f, real, 'resident-room:list');
+  const logs = real.state.logs;
+  for (const stopped of [true, false]) {
+    const response = await operateReal(f, real, stopped);
+    assert.equal(response.snapshot.thread.stopped, stopped);
+    assert.equal(real.state.logs, logs);
+    assert.deepEqual(details(), [before]);
+  }
+  f.view.setVisible(false);
+});
+
+test('#817 操作の応答の観測票が別の nonce に変わっていれば、応答を開けるかを引き継がない', async () => {
+  const ticket = (nonce, extra) => ({ messages: [message], deliveries: [delivery({ state: 'delivered', retryAllowed: true, retryReason: '', noReply: { state: 'missing', attempt: 1, nonce, requestedAt: 1, hasText: true }, ...extra })] });
+  const f = fixture(); await openWithHeldRead(f, false, ticket('old', { canReadResponse: true }));
+  const shown = () => f.nodes.some(n => n.tag === 'details' && n.parentNode && n.children.some(child => child.textContent === 'ペインでの最後の応答を読む'));
+  assert.equal(shown(), true);
+  await operate(f, true, savedState(true, ticket('new')));
+  assert.equal(shown(), false);
   f.view.setVisible(false);
 });

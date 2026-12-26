@@ -1307,8 +1307,15 @@
       if (selected === null && result?.ok) renderNew();
       if (current?.id !== id) return;
       const saved = new Map((snapshot?.thread.messages || []).map(message => [message.seq, message]));
+      // 応答を開けるかは会話ログから分かる値で、操作の応答には無い。同じ宛先・同じ nonce の分だけ、画面の値を引き継ぐ。
+      const responseKey = d => JSON.stringify([d.to, d.noReply.nonce]);
+      const opened = new Map((current.deliveries || []).filter(d => d.noReply).map(d => [responseKey(d), d]));
+      const deliveries = snapshot?.thread.deliveries?.map(d => {
+        const held = d.noReply && opened.get(responseKey(d));
+        return held ? { ...d, canReadResponse: d.noReply.state === 'missing' ? held.canReadResponse : false, noReply: { ...d.noReply, hasText: held.noReply.hasText } } : d;
+      });
       // 添付と作業ペインは画面の値を残す。画面にまだ無い発言は、続く読み直しで足す。
-      current = { ...current, ...snapshot?.thread, stopped,
+      current = { ...current, ...snapshot?.thread, stopped, ...(deliveries ? { deliveries } : {}),
         messages: current.messages.map(held => saved.has(held.seq) ? { ...saved.get(held.seq), attachments: held.attachments, workPane: held.workPane } : held) };
       for (const message of current.messages) {
         if (!message.workPane) renderMessageState(messageNodes.get(message.seq), message, current, !visible);

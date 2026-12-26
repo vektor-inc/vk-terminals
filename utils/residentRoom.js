@@ -717,13 +717,15 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const images = [];
     if (attachments) for (const message of found.thread.messages) images.push(await attachments.list(threadId, workMessage(message)));
     if (deleted.has(threadId)) return refuse('thread-not-found', 'read', 'human');
-    const thread = fullOf(found.thread);
+    const thread = savedFullOf(found.thread);
+    readResponses(thread);
     images.forEach((list, index) => { thread.messages[index] = { ...thread.messages[index], attachments: list }; });
     return { ok: true, thread };
   }
 
-  // 画面向けの本文のうち、添付を除く部分。読み取りと、一時停止・再開の応答で共通にする。
-  function fullOf(thread) {
+  // 画面向けの本文のうち、添付を除く保存済みの状態。読み取りと、一時停止・再開の応答で共通にする。
+  // 一時停止・再開の応答を待たせないため、会話ログは読まない（ログから分かる値は readResponses で足す）。
+  function savedFullOf(thread) {
     const agents = listDefinitions()?.agents;
     const messages = thread.messages.map(m => {
       if (!m.awaitUserReply) return workMessage(m);
@@ -739,19 +741,25 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       d.waitReason = waitReasons.get(d.to);
       d.residentName = residentName(thread, d, agents);
     }
-    const responses = new Map();
     for (const d of full.deliveries) if (d.noReply) {
       d.residentName = residentName(thread, d, agents);
       d.retryReason = retryDenial(thread, d, agents);
       d.retryAllowed = !d.retryReason;
+    }
+    return { ...full, replyCount: replyCount(summaries.get(thread.id)), messages, maxRounds: roundsOf(thread) };
+  }
+
+  // 会話ログを探して、最後の応答を開けるかを本文へ足す。人向けの読み取りでだけ呼ぶ。
+  function readResponses(full) {
+    const responses = new Map();
+    for (const d of full.deliveries) if (d.noReply) {
       // 末尾確定後に本文が増えた票も、人が開く時点の応答で展開可否を判断する。
       if (d.noReply.state === 'missing' && responseReader) {
-        if (!responses.has(d.noReply.nonce)) responses.set(d.noReply.nonce, responseReader.read(d.noReply, thread.id, { fresh: true }));
+        if (!responses.has(d.noReply.nonce)) responses.set(d.noReply.nonce, responseReader.read(d.noReply, full.id, { fresh: true }));
         d.noReply.hasText = !!responses.get(d.noReply.nonce)?.text;
       }
       d.canReadResponse = d.noReply.state === 'missing' && d.noReply.hasText === true && responseReader?.available?.(d.noReply) !== false;
     }
-    return { ...full, replyCount: replyCount(summaries.get(thread.id)), messages, maxRounds: roundsOf(thread) };
   }
 
   async function preview(threadId, text) {
@@ -911,7 +919,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   // 画面が読み直しを待たずに合わせる、保存後の一覧の行と本文（添付は含めない）。
   function snapshotOf(thread) {
     // 組み立てられなくても、保存できた操作は成功として返す（画面は読み直しで追いつく）。
-    try { return { summary: listItem(summaries.get(thread.id), listDefinitions()?.agents || []), thread: fullOf(thread) }; }
+    try { return { summary: listItem(summaries.get(thread.id), listDefinitions()?.agents || []), thread: savedFullOf(thread) }; }
     catch (error) { warn('Resident room snapshot:', error.message); return undefined; }
   }
 

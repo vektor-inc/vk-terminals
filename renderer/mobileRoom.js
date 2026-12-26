@@ -489,7 +489,8 @@
   var REPLY_TEXT = { waiting: "あなたの返事を待っています。返事は、パソコンの相談ルームでできます。", answered: "返事済み", dismissed: "返事をしない発言",
     paused: "常駐エージェントは停止中です", ended: "返事の受け付けは終了しました" };
 
-  function createMessage(threadId, message) {
+  // keptImages は、描き直す前の添付の要素。同じ画像ならそのまま使い、取り直さない。
+  function createMessage(threadId, message, keptImages) {
     var node = el("div", "mroom-message is-" + message.kind);
     node.dataset.seq = String(message.seq);
     node.tabIndex = -1;
@@ -512,7 +513,7 @@
     var line = el("div", "mroom-line");
     line.append(bubble, at);
     node.append(meta, line);
-    if (message.images.length) node.append(createImages(threadId, message));
+    if (message.images.length) node.append(keptImages || createImages(threadId, message));
     if (message.reply) node.append(el("p", "mroom-note" + (message.reply === "waiting" ? " is-warning" : ""), REPLY_TEXT[message.reply] || ""));
     message.notes.forEach(function (text) { node.append(el("p", "mroom-note", text)); });
     message.waits.forEach(function (wait) { node.append(el("p", "mroom-note" + (wait.highlight ? " is-warning" : ""), wait.text)); });
@@ -579,13 +580,14 @@
       var content = JSON.stringify(message);
       var entry = current.nodes.get(message.seq);
       if (!entry || entry.content !== content) {
-        var node = createMessage(current.id, message);
+        var focused = !!entry && entry.node.contains(document.activeElement);
+        var images = JSON.stringify(message.images.map(function (image) { return [image.id, image.name]; }));
+        var node = createMessage(current.id, message, entry && entry.images === images ? entry.node.querySelector(".mroom-images") : null);
         if (entry) {
-          var focused = entry.node.contains(document.activeElement);
           entry.node.replaceWith(node);
           if (focused) node.focus({ preventScroll: true });
         }
-        entry = { node: node, content: content };
+        entry = { node: node, content: content, images: images };
         current.nodes.set(message.seq, entry);
       }
       entry.node.classList.toggle("is-continued", Model.sameSpeaker(previous, { at: message.at, author: { kind: message.kind, name: message.name } }));

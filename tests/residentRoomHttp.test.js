@@ -268,7 +268,7 @@ test('返事の投稿が無いときの文: 本体が頼んでいる最中でな
 test('通知の内容: 登録・期限・世代がそろうときだけ、保持した題・本文・タグ・移動先を返す', async t => {
   const { createRoomPushRefs } = require('../utils/residentRoomPushRefs');
   let time = 0, token = TOKEN;
-  const refs = createRoomPushRefs({ ttlMs: 1000, now: () => time });
+  const refs = createRoomPushRefs({ ttlMs: 1000, now: () => time, monotonic: () => 0 });
   const handle = createRoomHttp({ room: {}, listDefinitions: () => null, getToken: () => token, notificationRefs: refs });
   const get = async (ref, headers = { cookie: registeredCookie(token) }) => {
     let status, body;
@@ -336,6 +336,88 @@ test('通知の内容をまとめて無効にすると予約も解除し、後�
   t.mock.timers.tick(999);
   assert.equal(refs.size, 1);
   t.mock.timers.tick(1);
+  assert.equal(refs.size, 0);
+});
+
+// 2 つの時計を別々に動かせる保管場所。
+function clockedRefs(options) {
+  const { createRoomPushRefs } = require('../utils/residentRoomPushRefs');
+  const clock = { wall: 1_000_000, monotonic: 0 };
+  const refs = createRoomPushRefs({ ttlMs: 1000, now: () => clock.wall, monotonic: () => clock.monotonic, ...options });
+  return { refs, clock, add: () => refs.add({ title: '題' }, 'g'), found: id => !!refs.get(id, 'g') };
+}
+
+test('通知の内容は、壁時計と単調時計のどちらかが期限に達したら返さず、消す', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cases = [['両方', 1, 1], ['壁時計だけ（スリープを含む）', 1, 0], ['単調時計だけ', 0, 1]];
+  for (const [label, wall, monotonic] of cases) {
+    const { refs, clock, add, found } = clockedRefs();
+    const id = add();
+    clock.wall += 999 * wall;
+    clock.monotonic += 999 * monotonic;
+    assert.equal(found(id), true, `${label}: 期限の直前`);
+    clock.wall += wall;
+    clock.monotonic += monotonic;
+    assert.equal(found(id), false, `${label}: ちょうど期限`);
+    assert.equal(refs.size, 0, label);
+  }
+});
+
+test('通知の内容は、時計を大きく進めると返さず、時計を戻しても持つ時間は延びない', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const forward = clockedRefs();
+  const early = forward.add();
+  forward.clock.wall += 86_400_000;
+  assert.equal(forward.found(early), false);
+  const back = clockedRefs();
+  const id = back.add();
+  back.clock.wall -= 86_400_000;
+  back.clock.monotonic += 999;
+  assert.equal(back.found(id), true);
+  back.clock.monotonic += 1;
+  assert.equal(back.found(id), false);
+});
+
+test('通知の内容は、後から追加した参照が先に期限を迎えても、個別に判定して消し、予約を最短に合わせる', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { refs, clock, add, found } = clockedRefs();
+  const first = add();
+  clock.wall -= 5000;
+  const second = add();
+  // 予約した処理だけで消えることを、問い合わせずに確かめる。
+  clock.wall += 1000;
+  clock.monotonic += 500;
+  t.mock.timers.tick(999);
+  assert.equal(refs.size, 2);
+  t.mock.timers.tick(1);
+  assert.equal(refs.size, 1);
+  assert.deepEqual([found(first), found(second)], [true, false]);
+  clock.monotonic += 500;
+  t.mock.timers.tick(500);
+  assert.equal(refs.size, 0);
+});
+
+test('通知の内容は、件数の上限で追い出した後と、まとめて無効にした後も、残りを期限で消す', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { refs, clock, add, found } = clockedRefs({ max: 2 });
+  const advance = ms => { clock.wall += ms; clock.monotonic += ms; t.mock.timers.tick(ms); };
+  const ids = [add()];
+  advance(100);
+  ids.push(add());
+  advance(100);
+  ids.push(add());
+  assert.deepEqual(ids.map(found), [false, true, true]);
+  advance(900);
+  assert.equal(refs.size, 1);
+  advance(100);
+  assert.equal(refs.size, 0);
+  const before = add();
+  refs.clear();
+  assert.deepEqual([refs.size, found(before)], [0, false]);
+  const after = add();
+  advance(999);
+  assert.equal(found(after), true);
+  advance(1);
   assert.equal(refs.size, 0);
 });
 

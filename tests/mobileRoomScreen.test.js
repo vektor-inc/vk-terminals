@@ -320,3 +320,34 @@ for (const from of ['トップ', '会話', '拡大画像']) {
     await settle();
   });
 }
+
+test('配達の状況や注記だけの更新では、添付画像の要素をそのまま使い、画像が変わったら作り直す', async t => {
+  const ui = screen(t);
+  const images = [{ id: IMAGE, name: 'a.png' }, { id: '00000000-0000-4000-8000-000000000003', name: 'b.png' }];
+  const wait = text => [{ text, automatic: true, highlight: false }];
+  let revision = 0;
+  // 次の定期更新で、発言の内容を差し替える。
+  const update = async extra => {
+    const next = page([message(1, '画像', { images, ...extra })], { rev: rev(String(++revision)) });
+    ui.server.thread = () => [200, next];
+    await ui.tick();
+  };
+  ui.server.thread = () => [200, page([message(1, '画像', { images, waits: wait('配達待ち 1分') })])];
+  await ui.openThread();
+  const elements = () => Array.from(ui.document.querySelectorAll('.mroom-image, .mroom-image img'));
+  const before = elements();
+  assert.equal(before.length, 4);
+  // 読めなかったサムネイルは、状況の更新では取り直さない（通信が回復したときに作り直す）。
+  before[2].dispatchEvent(new ui.window.Event('error'));
+  const kept = elements();
+  before[0].focus();
+  for (const waits of [wait('配達待ち 2分'), []]) {
+    await update({ waits });
+    assert.equal(elements().length, kept.length);
+    assert.ok(elements().every((node, index) => node === kept[index]));
+    assert.equal(ui.$('.mroom-images').closest('.mroom-message'), ui.document.activeElement);
+  }
+  assert.doesNotMatch(ui.text(), /配達待ち/);
+  await update({ images: [images[0], { ...images[1], name: 'c.png' }] });
+  assert.ok(!elements().includes(kept[0]));
+});

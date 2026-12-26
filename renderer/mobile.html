@@ -75,7 +75,7 @@
        畳む（display:none・visibility:hidden はどちらもツリーから外れるため使わない）。 -->
   <div class="notify-error" id="notify-error" role="alert"></div>
 </div>
-<!-- 相談ルームの入口（issue #825）。常駐エージェントか記録があるときだけ mobileRoom.js が出す。 -->
+<!-- 相談ルームの入口（issue #825）。出す条件は mobileRoom.js の renderCard。 -->
 <button type="button" id="room-card" class="mroom-card" hidden></button>
 <div id="usage-card" role="group" aria-labelledby="usage-card-title">
   <div class="u-card-title" id="usage-card-title">Claude使用量</div>

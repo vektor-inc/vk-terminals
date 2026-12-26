@@ -42,7 +42,7 @@ const APP_SCRIPTS = Array.from(APP_HTML.matchAll(/<script src="\/([^"]+)"><\/scr
 const BEFORE_ROOM = APP_SCRIPTS.slice(0, APP_SCRIPTS.indexOf('mobile.js') + 1)
   .map(name => fs.readFileSync(resolveStaticFilePath(ROOT, STATIC_FILES[`/${name}`]), 'utf8'));
 
-function screen(t, { height = 500, content = 500, closeWatcher = false, search = '', app = false, expired = false } = {}) {
+function screen(t, { height = 500, content = 500, closeWatcher = false, search = '', app = false, expired = false, list, thread } = {}) {
   const dom = new JSDOM(app ? APP_HTML.replace(/<script[\s\S]*?<\/script>/g, '') : '<!DOCTYPE html><div id="list"></div><button id="room-card" hidden></button><div id="room-view" hidden></div>',
     { url: `http://localhost/${search}`, runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
@@ -55,13 +55,14 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
     scrollTop: { configurable: true, get: () => size.top, set: value => { size.top = Math.max(0, Math.min(value, size.content - size.height)); } },
   });
   window.Element.prototype.scrollIntoView = () => {};
-  const server = { list: () => [200, threadList(2)], thread: () => [200, page([message(1), message(2)])] };
+  // list・thread は、最初の取得から返したい応答があるときに渡す。
+  const server = { list: list || (() => [200, threadList(2)]), thread: thread || (() => [200, page([message(1), message(2)])]) };
   const requests = [];
   const pane = { status: expired ? 401 : 200 };
   window.fetch = async url => {
     requests.push(String(url));
     if (!String(url).includes('/api/resident-room/')) return { status: pane.status, ok: pane.status < 300, json: async () => ({}) };
-    const [status, body] = url.includes('/threads') ? server.list(url) : server.thread(url);
+    const [status, body] = await (url.includes('/threads') ? server.list(url) : server.thread(url));
     return { status, ok: status < 300, json: async () => JSON.parse(JSON.stringify(body)) };
   };
   let next = null;
@@ -614,3 +615,143 @@ for (const [route, search, arrived] of [
     assert.doesNotMatch(ui.text(), /発言 1|相談の題/);
   });
 }
+
+// ─── 一覧を一度も受け取れていないときの入口カード（issue #825）──────────────────
+const offline = () => { throw new TypeError('Failed to fetch'); };
+const LIST_FAILURES = [
+  ['HTTP 500', () => [500, {}]],
+  ['形の合わない応答', () => [200, { available: true }]],
+  ['通信エラー', offline],
+];
+const noAgents = () => [200, { available: true, hasAgents: false, total: 0, replyTotal: 0, unreadable: 0, threads: [] }];
+const unavailable = (hasAgents, reason) => () => [200, { available: false, reason, hasAgents }];
+function assertFailedCard(ui) {
+  assert.equal(ui.$('#room-card').hidden, false);
+  assert.equal(ui.$('.mroom-card-text').textContent, '読み込めませんでした');
+  assert.equal(ui.document.querySelectorAll('#room-card .mroom-badge').length, 0);
+  assert.equal(ui.$('#room-card').classList.contains('needs-reply'), false);
+}
+const listMessage = ui => ui.$('.mroom-state p').textContent;
+
+for (const [kind, fail] of LIST_FAILURES) {
+  for (const [after, succeed, visible] of [['常駐あり', () => [200, threadList(2)], true], ['常駐も記録も無い', noAgents, false]]) {
+    test(`最初の一覧の取得が${kind}ならカードで知らせ、次の成功（${after}）で今の条件に戻る`, async t => {
+      const ui = screen(t, { list: fail });
+      await settle();
+      assertFailedCard(ui);
+      ui.server.list = succeed;
+      await ui.tick();
+      assert.equal(ui.$('#room-card').hidden, !visible);
+      if (visible) assert.equal(ui.$('.mroom-card-text').textContent, '');
+    });
+  }
+
+  test(`${kind}のカードを押すと一覧が開き、「もう一度読み込む」で読み直せる`, async t => {
+    const ui = screen(t, { list: fail });
+    await settle();
+    ui.$('#room-card').click();
+    await settle();
+    assert.equal(listMessage(ui), '相談ルームを読み込めませんでした。');
+    // 読み直しがまた失敗しても、一覧の案内とカードは残る。
+    ui.$('.mroom-state button').click();
+    await settle();
+    assert.equal(listMessage(ui), '相談ルームを読み込めませんでした。');
+    assertFailedCard(ui);
+    ui.server.list = () => [200, threadList(2)];
+    ui.$('.mroom-state button').click();
+    await until(() => ui.$('.mroom-thread'), '一覧');
+    assert.equal(ui.$('#room-card').hidden, false);
+    assert.equal(ui.$('.mroom-card-text').textContent, '');
+  });
+}
+
+test('「もう一度読み込む」の応答を待つ間にトップへ戻っても、カードは残る', async t => {
+  const ui = screen(t, { list: () => [500, {}] });
+  await settle();
+  ui.$('#room-card').click();
+  await settle();
+  ui.window.fetch = () => new Promise(() => {});
+  ui.$('.mroom-state button').click();
+  assert.equal(listMessage(ui), '読み込んでいます…');
+  ui.window.history.back();
+  await until(() => ui.view() === null, 'トップ');
+  assertFailedCard(ui);
+  assert.equal(ui.document.activeElement, ui.$('#room-card'));
+});
+
+test('最初の応答を待っている間は、カードを出さない', async t => {
+  const ui = screen(t, { list: () => new Promise(() => {}) });
+  await settle();
+  assert.equal(ui.$('#room-card').hidden, true);
+});
+
+test('403 の後は通信エラーや 500 でもカードを出さず、登録を確かめた後の失敗では残す', async t => {
+  const ui = screen(t, { list: () => [403, {}] });
+  await settle();
+  assert.equal(ui.$('#room-card').hidden, true);
+  for (const [kind, fail] of LIST_FAILURES) {
+    ui.server.list = fail;
+    await ui.tick();
+    assert.equal(ui.$('#room-card').hidden, true, kind);
+  }
+  ui.server.list = () => [200, threadList(2)];
+  await ui.tick();
+  assert.equal(ui.$('#room-card').hidden, false);
+  ui.server.list = offline;
+  await ui.tick();
+  assert.equal(ui.$('#room-card').hidden, false);
+});
+
+test('失敗のカードを出した後に 403 になったら、カードを消す', async t => {
+  const ui = screen(t, { list: () => [500, {}] });
+  await settle();
+  assertFailedCard(ui);
+  ui.server.list = () => [403, {}];
+  await ui.tick();
+  assert.equal(ui.$('#room-card').hidden, true);
+  ui.server.list = offline;
+  await ui.tick();
+  assert.equal(ui.$('#room-card').hidden, true);
+});
+
+test('最初の一覧の取得が 401 なら、失敗のカードは出さない', async t => {
+  const ui = screen(t, { app: true, list: () => [401, {}] });
+  await until(() => !ui.$('#auth-expired').hidden, '認証切れ');
+  assert.equal(ui.$('#room-card').hidden, true);
+});
+
+for (const [reason, text] of [['unavailable', '読み込めませんでした'], ['owned-elsewhere', '別の VK Terminals が使用中です']]) {
+  test(`本体が読めないと返した（${reason}）ときの仮の一覧は、常駐の有無を最新の応答に合わせる`, async t => {
+    const ui = screen(t, { list: unavailable(false, reason) });
+    await settle();
+    assert.equal(ui.$('#room-card').hidden, true);
+    ui.server.list = unavailable(true, reason);
+    await ui.tick();
+    assert.equal(ui.$('#room-card').hidden, false);
+    assert.equal(ui.$('.mroom-card-text').textContent, text);
+    ui.server.list = unavailable(false, reason);
+    await ui.tick();
+    assert.equal(ui.$('#room-card').hidden, true);
+  });
+}
+
+test('通知から直接開いて一覧も会話も読めなかったときは、トップへ戻るとカードがある', async t => {
+  const ui = screen(t, { search: `?room=${ID}&seq=1`, list: offline, thread: offline });
+  await settle();
+  assert.equal(listMessage(ui), '相談ルームを読み込めませんでした。');
+  ui.window.history.back();
+  await until(() => ui.view() === 'list', '一覧');
+  assert.equal(listMessage(ui), '相談ルームを読み込めませんでした。');
+  ui.window.history.back();
+  await until(() => ui.view() === null, 'トップ');
+  assertFailedCard(ui);
+});
+
+test('失敗のカードは、ペインの画面を操作できるままにする', async t => {
+  const ui = screen(t, { app: true, list: () => [500, {}] });
+  await settle();
+  assertFailedCard(ui);
+  assert.equal(ui.document.body.classList.contains('mroom-open'), false);
+  assert.equal(Array.from(ui.document.body.children).some(node => node.inert), false);
+  assert.equal(ui.$('#auth-expired').hidden, true);
+});

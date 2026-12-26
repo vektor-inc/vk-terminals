@@ -78,6 +78,7 @@
 
   // ─── 状態 ─────────────────────────────────────────────────────────────────
   var list = null, listAt = 0, listProblem = null, listRequest = 0;
+  var unregistered = false; // 403 を受けた後、一覧の取得で登録をまだ確かめられていない
   var talk = null; // 表示中の会話
   var shown = null; // いま描いている段（null はトップ）
   var notice = ""; // 一覧に 1 回だけ出す知らせ
@@ -170,6 +171,7 @@
   // 登録が無いと分かったら内容を消し、開いていた画面に登録の案内を出す。
   function revoke() {
     wipe();
+    unregistered = true;
     listProblem = "unregistered";
     if (talk) {
       talk = createTalk(talk.id, null);
@@ -198,10 +200,12 @@
       listProblem = result.problem;
     } else {
       var data = result.data;
+      unregistered = false;
       listProblem = data.available ? null : (data.reason === "owned-elsewhere" ? "owned-elsewhere" : "failed");
       // 読めなかったときは、直前の一覧を残す。
       if (data.available) { list = data; listAt = Date.now(); }
-      else if (!list) list = { hasAgents: data.hasAgents, total: 0, replyTotal: 0, unreadable: 0, threads: [], empty: true };
+      // 一度も読めていない間の仮の一覧は、常駐の有無を最新の応答に合わせる。
+      else if (!list || list.empty) list = { hasAgents: data.hasAgents, total: 0, replyTotal: 0, unreadable: 0, threads: [], empty: true };
       if (data.available && needsMarks && data.marks && typeof data.marks === "object") {
         var marks = State.parseRead(JSON.stringify(data.marks)) || {};
         Object.keys(readBeforeBaseline).forEach(function (id) { marks[id] = Math.max(marks[id] || 0, readBeforeBaseline[id]); });
@@ -337,9 +341,20 @@
   }
 
   function renderCard() {
-    var visible = !!list && (list.hasAgents || list.total > 0 || list.unreadable > 0);
+    // 応答を待っている間は表示を変えない（最初の応答の前は隠れたまま。「もう一度読み込む」の直後は直前のまま）。
+    if (!list && !listProblem) return;
+    // 一覧を一度も受け取れていなくても、失敗はカードで知らせる（押すと一覧から読み直せる）。
+    var failed = !list && !unregistered && (listProblem === "failed" || listProblem === "offline");
+    var visible = failed || (!!list && (list.hasAgents || list.total > 0 || list.unreadable > 0));
     card.hidden = !visible;
     if (!visible) return;
+    if (failed) {
+      setText(cardText, "読み込めませんでした");
+      cardText.hidden = false;
+      renderBadges(cardBadges, []);
+      card.classList.remove("needs-reply");
+      return;
+    }
     var read = loadRead();
     var unread = list.threads.reduce(function (sum, t) { return sum + State.unreadOf(t, read); }, 0);
     var badges = [];

@@ -2160,3 +2160,24 @@ test('#817 操作の応答の観測票が別の nonce に変わっていれば�
   assert.equal(shown(), false);
   f.view.setVisible(false);
 });
+
+test('#817 一時停止と再開の成功で、本文を待たずに要返事を優先した更新順へ並べ直し、行のフォーカスを保つ', async t => {
+  const real = realRoom(t);
+  const asked = (await real.room.post({ author: { kind: 'resident', id: 'haru', name: 'ハル' }, text: '確認の質問', awaitUserReply: true })).thread;
+  const older = await real.post('先の相談');
+  const newer = await real.post('後の相談');
+  const f = fixture(); await openReal(f, real);
+  const order = () => byClass(f, 'resident-room-thread-list').children.map(node => node.dataset.threadId);
+  assert.deepEqual(order(), [asked, newer, older]);
+  await rowOf(f, older).fire('click'); await pause();
+  await serve(f, real, 'resident-room:list'); await serve(f, real, 'resident-room:read');
+  const row = rowOf(f, older);
+  f.view.refresh(); await pause(); await serve(f, real, 'resident-room:list');
+  row.focus();
+  await operateReal(f, real, true);
+  assert.deepEqual(order(), [asked, older, newer]);
+  assert.equal(f.doc.activeElement, row);
+  // 画面の並びは、本体の一覧と同じになる。
+  assert.deepEqual(order(), (await real.room.list()).threads.map(item => item.id));
+  f.view.setVisible(false);
+});

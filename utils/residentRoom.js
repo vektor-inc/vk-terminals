@@ -99,6 +99,7 @@ function refuse(reason, operation = 'post', audience = 'human') {
   return { ok: false, reason, message: `${PREFIXES[operation] || ''}${REFUSALS[reason]}${hint ? hint : ''}` };
 }
 const Delay = require('./residentRoomDelay');
+const { compareThreadRows } = require('../renderer/residentRoomModel');
 const clean = (value, chars) => Array.from(String(value).replace(INVISIBLE, ' ').replace(/\s+/g, ' ').trim()).slice(0, chars).join('');
 
 /**
@@ -673,7 +674,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const agents = listDefinitions()?.agents || [];
     const drafts = audience === 'human' && attachments ? await attachments.draftList() : undefined;
     // 下書きを待つ間の一時停止・再開も反映するため、要約は待ったあとで読む。
-    const all = [...summaries.values()].map(item => listItem(item, agents)).sort((a, b) => (audience === 'human' ? Number(b.replyCount > 0) - Number(a.replyCount > 0) : 0) || b.updatedAt - a.updatedAt);
+    const all = [...summaries.values()].map(item => listItem(item, agents)).sort(audience === 'human' ? compareThreadRows : (a, b) => b.updatedAt - a.updatedAt);
     // 下書きを集める間に削除が確定したスレッドは、返さない。
     return { ok: true, threads: all.filter(item => !deleted.has(item.id)), ...(drafts === undefined ? {} : { draftAttachments: drafts && drafts.filter(item => !deleted.has(item.thread)) }), corrupt: [...corrupt], unavailable: [...unavailable] };
   }

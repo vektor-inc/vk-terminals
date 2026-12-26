@@ -70,6 +70,8 @@
   }
   // 一時停止は上限到達より優先して示す。
   const threadStatus = thread => thread?.stopped ? '一時停止中' : thread?.limitReached ? '上限到達' : '';
+  // 人向けのスレッドの並び順（要返事を優先し、同じ区分では更新の新しい順）。本体の一覧と画面で共有する。
+  const compareThreadRows = (a, b) => Number(b.replyCount > 0) - Number(a.replyCount > 0) || b.updatedAt - a.updatedAt;
   // カードからは新規の下書きだけを更新する。手入力と自動挿入を区別する。
   function hasRecipient(text, name, agents = [{ name }]) {
     return splitMentions(text, agents).some(part => part.mention && part.text.toLowerCase() === `@${name}`.toLowerCase());
@@ -147,7 +149,7 @@
   }
   function recentThreads(threads, id) {
     return threads.filter(t => t.participants?.some(p => p.id === id))
-      .sort((a, b) => Number(b.replyCount > 0) - Number(a.replyCount > 0) || b.updatedAt - a.updatedAt).slice(0, 3);
+      .sort(compareThreadRows).slice(0, 3);
   }
-  return { toggleMention, paragraphs, sameSpeaker, avatar, hasRecipient, cardDraft, recentThreads, waitDeadline: d => Delay.start(d) + Delay.GRACE, deliveryWaits, blocked, roomVisible, reconcileRead, unreadCount, mentionQuery, candidates, nextCandidate, splitMentions, deliveryNotes, threadStatus };
+  return { toggleMention, paragraphs, sameSpeaker, avatar, hasRecipient, cardDraft, recentThreads, compareThreadRows, waitDeadline: d => Delay.start(d) + Delay.GRACE, deliveryWaits, blocked, roomVisible, reconcileRead, unreadCount, mentionQuery, candidates, nextCandidate, splitMentions, deliveryNotes, threadStatus };
 });

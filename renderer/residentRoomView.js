@@ -1302,7 +1302,7 @@
     }
     // 読み直しを待たず、成功した一時停止・再開の確定した状態へ、保持している一覧の行と本文を合わせる。
     function applyPause(id, stopped, snapshot) {
-      threads = threads.map(thread => thread.id !== id ? thread : snapshot?.summary || { ...thread, stopped });
+      threads = threads.map(thread => thread.id !== id ? thread : snapshot?.summary || { ...thread, stopped }).sort(M.compareThreadRows);
       syncSidebar(); renderList();
       if (selected === null && result?.ok) renderNew();
       if (current?.id !== id) return;

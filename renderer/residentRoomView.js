@@ -60,6 +60,8 @@
     const draftImages = id => imageDrafts.get(id) || [];
     const hasDraft = id => !!(drafts.get(id) || draftImages(id).length || imageLoading.get(id));
     const firstUnreadBeforePost = new Map();
+    // 一時停止の前に配達待ちを表示していて、結果がまだ決まらない分。スレッド ID → [発言番号, 宛先] を JSON にした集合。
+    const unsettledWaits = new Map();
     // 一時停止・再開・削除の応答待ちと、そのうち削除中のスレッド。
     const operating = new Set(), deleting = new Set();
     // 削除が成功したスレッド。遅れて届いた応答を反映しない。
@@ -823,7 +825,14 @@
     }
     function renderDeliveryWait(entry, message, thread, initial) {
       if (!entry.waits) entry.waits = new Map();
-      const waits = M.deliveryWaits(message, thread.deliveries, now(), new Set(entry.waits.keys()));
+      const checking = new Set(), unsettled = unsettledWaits.get(thread.id);
+      for (const key of unsettled || []) {
+        const [seq, to] = JSON.parse(key);
+        if (seq !== message.seq) continue;
+        if (thread.deliveries.some(d => d.kind === 'message' && d.seq === seq && d.to === to && d.state === 'sending')) checking.add(to);
+        else unsettled.delete(key);
+      }
+      const waits = M.deliveryWaits(message, thread.deliveries, now(), new Set([...entry.waits.keys(), ...checking]), checking);
       for (const [id, node] of entry.waits) if (!waits.some(d => d.to === id)) {
         if (node.contains(document.activeElement)) { entry.article.tabIndex = -1; entry.article.focus({ preventScroll: true }); }
         node.remove(); entry.waits.delete(id);
@@ -1324,6 +1333,8 @@
     async function changePause(pause) {
       const id = selected;
       if (!id || current?.id !== id || !!current.stopped === pause || operating.has(id)) return;
+      // 応答が届く前に画面が切り替わっても分かるように、表示中の配達待ちは押した時点で控える。
+      const shown = pause ? [...messageNodes].flatMap(([seq, entry]) => [...entry.waits?.keys() || []].map(to => [seq, to])) : [];
       operating.add(id); actionFailures.delete(id); renderComposer();
       const response = await invoke(pause ? 'resident-room:pause' : 'resident-room:resume', id);
       operating.delete(id);
@@ -1331,7 +1342,15 @@
       // 一時停止で断られた送信の失敗は、再開したら残さない。
       if (!response.ok) actionFailures.set(id, response.message); else if (!pause) failures.delete(id);
       // 成功より前に始まった一覧・本文の応答は、古い状態のため使わない。
-      if (response.ok) { pauseRevision++; applyPause(id, pause, response.snapshot); }
+      if (response.ok) {
+        // 配達の処理中に一時停止した分は、再開後も結果が決まるまで配達待ちとして示す。
+        for (const [seq, to] of shown) {
+          if (!response.snapshot?.thread.deliveries?.some(d => d.kind === 'message' && d.seq === seq && d.to === to && d.state === 'sending')) continue;
+          if (!unsettledWaits.has(id)) unsettledWaits.set(id, new Set());
+          unsettledWaits.get(id).add(JSON.stringify([seq, to]));
+        }
+        pauseRevision++; applyPause(id, pause, response.snapshot);
+      }
       // しまっている間に済んだ操作も、開き直した直後の入力欄へ反映する。
       if (selected === id && current?.id === id) renderComposer();
       if (response.ok) announce(pause ? 'スレッドを一時停止しました' : 'スレッドを再開しました');
@@ -1341,7 +1360,7 @@
     function forgetThread(id) {
       removed.add(id);
       threads = threads.filter(thread => thread.id !== id);
-      for (const state of [drafts, failures, actionFailures, replyFailures, responseFailures, imageDrafts, imageErrors, firstUnreadBeforePost]) state.delete(id);
+      for (const state of [drafts, failures, actionFailures, replyFailures, responseFailures, imageDrafts, imageErrors, firstUnreadBeforePost, unsettledWaits]) state.delete(id);
       if (read) { delete read[id]; persist(); }
       syncSidebar();
     }

@@ -62,11 +62,16 @@
       return reason ? [`@${m.name} は${reason}`] : [];
     });
   }
-  function deliveryWaits(message, deliveries, now = Date.now(), previous = new Set()) {
+  // checking は、一時停止と再開をまたいで結果を確認中の宛先。理由は分からないため、自動配達や操作は案内しない。
+  function deliveryWaits(message, deliveries, now = Date.now(), previous = new Set(), checking = new Set()) {
     return deliveries.filter(d => d.kind === 'message' && d.seq === message.seq && d.waitChecked && d.waitReason !== 'stopped'
       && ((d.state === 'unread' && Delay.elapsed(d, now) >= Delay.GRACE) || (d.state === 'sending' && previous.has(d.to))))
-      .map(d => ({ ...d, label: Delay.label(d, now), text: Delay.text(d.residentName || message.mentions?.find(m => m.id === d.to)?.name || d.to, d.waitReason),
-        automatic: Delay.automatic(d.waitReason), action: message.author.kind === 'human' && Delay.actionable(d.waitReason, Delay.long(d, now)), highlight: Delay.long(d, now) || ['waiting', 'error'].includes(d.waitReason) }));
+      .map(d => {
+        const unsettled = d.state === 'sending' && checking.has(d.to);
+        const waitReason = unsettled ? null : d.waitReason;
+        return { ...d, waitReason, label: Delay.label(d, now), text: Delay.text(d.residentName || message.mentions?.find(m => m.id === d.to)?.name || d.to, waitReason),
+          automatic: !unsettled && Delay.automatic(waitReason), action: !unsettled && message.author.kind === 'human' && Delay.actionable(waitReason, Delay.long(d, now)), highlight: Delay.long(d, now) || ['waiting', 'error'].includes(waitReason) };
+      });
   }
   // 一時停止は上限到達より優先して示す。
   const threadStatus = thread => thread?.stopped ? '一時停止中' : thread?.limitReached ? '上限到達' : '';

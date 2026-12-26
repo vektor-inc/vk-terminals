@@ -2181,3 +2181,65 @@ test('#817 一時停止と再開の成功で、本文を待たずに要返事を
   assert.deepEqual(order(), (await real.room.list()).threads.map(item => item.id));
   f.view.setVisible(false);
 });
+
+for (const [label, outcome, notice] of [['Enter の後の受理確認中', 'delivered', '@ハル の配達待ちが解消しました。'], ['Enter の前の取りやめ待ち', 'not-sent', '@ハル には届きませんでした。']]) {
+  test(`#817 配達の処理中（${label}）に一時停止と再開を続けても、本文に配達待ちを戻し、結果が決まれば外す`, async t => {
+    const real = realRoom(t);
+    real.state.gate = { ok: false, reason: 'busy' };
+    const id = await real.post('@ハル 相談');
+    await real.room.pump();
+    // 5分を超えた配達待ちにして、一覧とサイドバーの件数にも出す。
+    real.state.time += 6 * 60 * 1000;
+    const announcements = [];
+    const f = fixture(null, { now: () => real.state.time, announce: text => announcements.push(text) });
+    await openReal(f, real);
+    // 作り直す前の要素を数えないよう、いま発言の一覧に付いているものだけを見る。
+    const attached = name => f.nodes.filter(n => n.className.split(' ').includes(name) && byClass(f, 'resident-room-messages').contains(n));
+    const waits = () => attached('resident-room-delivery-wait');
+    const autoShown = () => attached('resident-room-delivery-auto').some(n => !n.hidden);
+    assert.equal(waits().length, 1);
+    assert.equal(autoShown(), true);
+    // 常駐が空いて送信が始まり、結果はまだ保存されない。
+    let settle, started;
+    const sending = new Promise(resolve => { started = resolve; });
+    real.state.gate = { ok: true, reason: null };
+    real.state.deliver = () => new Promise(resolve => { settle = resolve; started(); });
+    const pumping = real.room.pump(); await sending;
+    f.view.refresh(); await pause(); await serve(f, real, 'resident-room:list');
+    await operateReal(f, real, true);
+    assert.equal(waits().length, 0);
+    const resumed = await operateReal(f, real, false);
+    assert.equal(resumed.snapshot.thread.deliveries[0].state, 'sending');
+    assert.equal(resumed.snapshot.summary.deliveryWaitCount, 1);
+    const shown = () => {
+      assert.equal(rowOf(f, id).children[6].textContent, '配達待ち 1');
+      assert.equal(f.nodes.find(n => n.textContent === '配達待ち 1' && n !== rowOf(f, id).children[6]).hidden, false);
+      assert.equal(waits().length, 1);
+      assert.equal(waits()[0].children[0].children[1].textContent, '@ハル にはまだ届いていません。');
+      assert.equal(autoShown(), false);
+      assert.equal(f.nodes.find(n => n.tag === 'form').hidden, false);
+    };
+    shown();
+    // 戻した表示のまま、もう一度続けて切り替えても残る。
+    await operateReal(f, real, true);
+    assert.equal(waits().length, 0);
+    await operateReal(f, real, false);
+    shown();
+    // 続く読み直し、別のスレッドを経た開き直しでも、結果が決まるまで示す。
+    await serve(f, real, 'resident-room:read');
+    await serve(f, real, 'resident-room:list'); await serve(f, real, 'resident-room:read');
+    shown();
+    await f.nodes.find(n => n.tag === 'button' && n.textContent === '新しいスレッドを始める').fire('click'); await pause();
+    await serve(f, real, 'resident-room:list');
+    await rowOf(f, id).fire('click'); await pause();
+    await serve(f, real, 'resident-room:list'); await serve(f, real, 'resident-room:read');
+    shown();
+    settle({ status: outcome }); await pumping;
+    announcements.length = 0;
+    f.view.refresh(); await pause(); await serve(f, real, 'resident-room:list'); await serve(f, real, 'resident-room:read');
+    assert.equal(rowOf(f, id).children[6].hidden, true);
+    assert.equal(waits().length, 0);
+    assert.ok(announcements.includes(notice), JSON.stringify(announcements));
+    f.view.setVisible(false);
+  });
+}

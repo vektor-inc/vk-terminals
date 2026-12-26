@@ -1,47 +1,29 @@
 # Changelog
 
+## 1.120.0
+
 - [ 機能追加 ] 相談ルームの新しい相談・返事にPNG・JPEG画像をボタン・ドラッグ・貼り付けで添付し、縮小表示・拡大・常駐への共有ができる機能を追加。未送信画像は画面の再読み込みでも復元し、連続した添付を順に受け付ける（[#813](https://github.com/vektor-inc/vk-terminals/issues/813)）
-
 - [ 機能追加 ] 常駐エージェントが相談ルームから担当者・既存ラベル付きの GitHub issue を作成し、同じスレッドの新しい発言へ URL を記録できる専用ツールを追加。作成中の投稿・停止と、日本語・絵文字の入力に対応（1スレッド10件まで）（[#797](https://github.com/vektor-inc/vk-terminals/issues/797)）
-
 - [ 機能追加 ] 常駐エージェントが登録フォルダ内に作業ペインを開いて依頼し、完了・入力待ち・起動失敗・閉鎖を受け取り、相談ルームから状態を確認できるツールを追加（[#782](https://github.com/vektor-inc/vk-terminals/issues/782)）
-
 - [ 機能追加 ] 常駐エージェントがコミット済みの変更履歴・差分・行の変更元と GitHub の issue・PR・CI 結果を読み取れる専用ツールを追加（[#783](https://github.com/vektor-inc/vk-terminals/issues/783)）
-
 - [ 機能追加 ] 常駐エージェントからの確認を相談ルームの要返事として表示し、件数と通知から返事できる機能を追加（[#785](https://github.com/vektor-inc/vk-terminals/issues/785)）
-
 - [ 機能追加 ] 相談ルームへ返事を投稿せず応答を終えた常駐の表示と、再依頼・最後の応答の確認機能を追加（[#786](https://github.com/vektor-inc/vk-terminals/issues/786)）
-
 - [ 機能追加 ] 相談ルームの配達待ちの理由・経過時間と常駐ペインへの操作を表示し、5分を超えた未配達を一覧・サイドバーと通知で知らせる機能を追加（[#796](https://github.com/vektor-inc/vk-terminals/issues/796)）
-
 - [ 仕様変更 ] 相談ルームの「スレッドを止める」を廃止し、会話タイトル横の「…」から選ぶ一時停止（再開可）と削除（記録を完全に消去）に変更（[#817](https://github.com/vektor-inc/vk-terminals/issues/817)）
-
 - [ 仕様変更 ] 相談ルームをペインとアプリ内ブラウザの間の列に変更し、会話の横に作業ペインを1枚開く機能と、会話のタイトルから開くスレッド一覧を追加（[#816](https://github.com/vektor-inc/vk-terminals/issues/816)）
-
 - [ 仕様変更 ] 相談ルームのやりとりを、自分と常駐エージェントの発言を左右に分けたチャット風の吹き出し表示に変更し、入力欄の上のボタンで宛先を付け外しできる機能を追加（[#814](https://github.com/vektor-inc/vk-terminals/issues/814)）
-
 - [ 仕様変更 ] 常駐エージェントの起動元からの一括登録を廃止し、追加時に本体同梱の4人のテンプレートまたはゼロからの作成を選ぶ方式に変更（[#780](https://github.com/vektor-inc/vk-terminals/issues/780)）
-
 - [ 仕様変更 ] 常駐エージェントのカードから相談ルームの新規入力と最近の相談を開き、常駐ペインは専用ボタンから表示する方式に変更（[#787](https://github.com/vektor-inc/vk-terminals/issues/787)）
-
 - [ 仕様変更 ] 常駐ペインでは編集やサブエージェントの起動をせず、作業は作業ペインで行い、開始報告と結論を相談ルームへ投稿する方式に変更（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
-
 - [ 仕様変更 ] 常駐エージェントのモデルをエンジン別の候補から選択できるように変更（[#778](https://github.com/vektor-inc/vk-terminals/issues/778)）
 - [ 仕様変更 ] 常駐エージェントの画面名に β を付けて実験段階であることを表示し、サイドバーの最小幅を 240px から 280px に拡大（[#809](https://github.com/vektor-inc/vk-terminals/issues/809)）
-- [ 開発環境 ] E2E のアプリ起動を使い回し、画面を起動せず確かめられる確認を単体テストへ移して、全件実行の起動回数を削減（[#791](https://github.com/vektor-inc/vk-terminals/issues/791)）
-
 - [ 不具合修正 ] Codex が質問の回答を待っているのに処理中へ戻る問題を修正（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
-
 - [ 不具合修正 ] Codex で会話名や貼り付けた文が長いと、自動引き継ぎや相談の配達が止まる問題を修正（[#784](https://github.com/vektor-inc/vk-terminals/issues/784)）
-
 - [ 不具合修正 ] 手の空いた常駐エージェントへの相談ルーム・見守りの知らせが、報告文や Claude Code の管理用プロセスによって届かなくなる問題を修正（[#788](https://github.com/vektor-inc/vk-terminals/issues/788)）
-
 - [ 不具合修正 ] AI の作業中に過去の会話や利用者の発言へ反応して入力待ち表示と通知音が繰り返される問題を修正（[#789](https://github.com/vektor-inc/vk-terminals/issues/789)）
-
 - [ 不具合修正 ] ペインの幅を縮めたときに右側へ古い文字や全角文字の断片が残る問題を修正（[#798](https://github.com/vektor-inc/vk-terminals/issues/798)）
-
 - [ 不具合修正 ] 人の入力を待たないペインでも、流れた記録の「承認待ち」などの語で「入力待ち」の表示が付いたままになる問題を、ペインごとに入力待ちを出さない API 指定（`suppressWaiting`）を追加して修正（[#808](https://github.com/vektor-inc/vk-terminals/issues/808)）
-
+- [ 開発環境 ] E2E のアプリ起動を使い回し、画面を起動せず確かめられる確認を単体テストへ移して、全件実行の起動回数を削減（[#791](https://github.com/vektor-inc/vk-terminals/issues/791)）
 - [ 開発環境 ] Linux の protected-sync テストで能力 API の確認が失敗する問題を修正（[#775](https://github.com/vektor-inc/vk-terminals/issues/775)）
 
 ## 1.119.2

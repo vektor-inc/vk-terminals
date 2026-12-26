@@ -143,6 +143,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   let corrupt = new Set();
   // いま読めない（一時的な入出力の失敗）スレッド。壊れたものとは扱わず、周期の確認で読み直す。
   const unavailable = new Set();
+  // 読めないスレッドのうち、要約の参加者欄を本文と照合できたもの。id → 参加者の ID。
+  const members = new Map();
+  const keepMembers = (id, ids) => { if (ids) members.set(id, ids); else members.delete(id); };
   // 起動時に配達中の印（sending）を直せなかったスレッド。周期の確認でやり直す。
   const restoring = new Set();
   // 本文を読んだスレッドの一部。使った順に並べ、あふれたら古いものから外す。配達中のスレッドは外さない。
@@ -306,7 +309,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       if (closed) return 'room-unavailable';
       summaries = new Map(result.threads.map(item => [item.id, item]));
       corrupt = new Set(result.corrupt);
-      for (const id of result.temporary || []) unavailable.add(id);
+      for (const id of result.temporary || []) { unavailable.add(id); keepMembers(id, result.members?.[id]); }
       await Promise.all(result.threads.filter(item => item.sending).map(item => restoreSending(item.id)));
       if (attachments) { try { await attachments.initialize(attachmentMessageMatches, threadPresence); } catch (error) { warn('Room attachments:', error.message); } }
       loadedAt = now();
@@ -346,7 +349,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       try {
         await exclusive(id, async () => {
           if (!unavailable.has(id)) return;
-          const { summary, kind } = await files.loadOne(id);
+          const { summary, kind, members: ids } = await files.loadOne(id);
+          keepMembers(id, kind === 'temporary' ? ids : undefined);
           if (summary) { summaries.set(id, summary); unavailable.delete(id); if (summary.sending) restoring.add(id); touch(id); }
           else if (kind === 'corrupt') { corrupt.add(id); unavailable.delete(id); touch(id); } else if (kind === 'missing') { unavailable.delete(id); touch(id); }
         });
@@ -366,22 +370,24 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     if (gate) return { ok: false, reason: gate };
     let chosen = null;
     let latest = 0;
-    const unread = []; // 本文をいま読めず、配達の記録を確かめられないスレッドの要約
+    const unread = []; // 本文をいま読めず、この常駐への配達が無いとも言えないスレッド
     // 実際に配達した記録を正とする。単なる最終投稿では紐付けない。
     for (const summary of summaries.values()) {
       let thread;
       try { thread = await bodyOf(summary.id); } catch (error) {
         warn('Resident room work pane:', error.message);
-        if (!isGone(summary.id, error)) unread.push(summary); // 走査中に削除された・壊れたスレッドだけを候補から外す。
+        // 返事の配達先は参加者に加わる。往復の上限に達したあとだけは、参加者でない常駐にも届く。
+        const absent = !summary.limitReached && !summary.participants.some(item => item.id === source.residentId);
+        if (!absent && !isGone(summary.id, error)) unread.push(summary.id);
         continue;
       }
       for (const delivery of thread.deliveries) if (delivery.to === source.residentId && delivery.kind === 'message' && delivery.state === 'delivered' && delivery.doneAt > latest) {
         latest = delivery.doneAt; chosen = summary.id;
       }
     }
-    // 記録先を確定できないときは、別のスレッドへ分けずに失敗を返す。更新が配達先より後に無いスレッドは、記録先になり得ない。
-    // 起動時から読めないスレッドは要約が無く、比べられないため、確定できないものとする。
-    if (unavailable.size || unread.some(summary => !deleted.has(summary.id) && summary.updatedAt > latest)) return { ok: false, reason: 'thread-unavailable' };
+    // 記録先の候補を読めないときは、別のスレッドへ分けずに失敗を返す。起動時から読めないスレッドは、参加者を照合できたものだけ候補から外せる。
+    const undetermined = unread.some(id => !deleted.has(id)) || [...unavailable].some(id => !members.get(id) || members.get(id).includes(source.residentId));
+    if (undetermined) return { ok: false, reason: 'thread-unavailable' };
     const fresh = freshThread(entry.purpose);
     if (!chosen && summaries.size >= MAX_THREADS) return { ok: false, reason: 'room-full' };
     return exclusive(chosen || fresh.id, async () => {
@@ -665,8 +671,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const gate = await ready();
     if (gate) return refuse(gate, 'list', audience);
     const agents = listDefinitions()?.agents || [];
-    const all = [...summaries.values()].map(item => listItem(item, agents)).sort((a, b) => (audience === 'human' ? Number(b.replyCount > 0) - Number(a.replyCount > 0) : 0) || b.updatedAt - a.updatedAt);
     const drafts = audience === 'human' && attachments ? await attachments.draftList() : undefined;
+    // 下書きを待つ間の一時停止・再開も反映するため、要約は待ったあとで読む。
+    const all = [...summaries.values()].map(item => listItem(item, agents)).sort((a, b) => (audience === 'human' ? Number(b.replyCount > 0) - Number(a.replyCount > 0) : 0) || b.updatedAt - a.updatedAt);
     // 下書きを集める間に削除が確定したスレッドは、返さない。
     return { ok: true, threads: all.filter(item => !deleted.has(item.id)), ...(drafts === undefined ? {} : { draftAttachments: drafts && drafts.filter(item => !deleted.has(item.thread)) }), corrupt: [...corrupt], unavailable: [...unavailable] };
   }
@@ -691,8 +698,20 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     } catch (error) { return refuse(reasonOf(error), operation, audience); }
   }
 
+  // 本文の応答を組み立てる。添付を待つ間に削除されていれば断り、一時停止・再開が済んでいれば最新の本文から組み立て直す。
+  async function readSteady(threadId, audience, build) {
+    for (;;) {
+      const mark = pauseMarkOf(threadId), stopped = summaries.get(threadId)?.stopped === true;
+      const result = await build();
+      if (!result.ok) return result;
+      if (deleted.has(threadId)) return refuse('thread-not-found', 'read', audience);
+      if (pauseMarkOf(threadId) === mark && (summaries.get(threadId)?.stopped === true) === stopped) return result;
+    }
+  }
+
   /** 人向けの読み取り。発言と、宛先ごとの配達の状態をすべて返す。 */
-  async function readFull(threadId) {
+  const readFull = threadId => readSteady(threadId, 'human', () => buildFull(threadId));
+  async function buildFull(threadId) {
     const found = await lookup(threadId, 'read', 'human');
     if (!found.ok) return found;
     const agents = listDefinitions()?.agents;
@@ -858,7 +877,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   }
 
   /** 常駐向けの読み取り。after より後の発言を、件数と大きさの上限まで返す。 */
-  async function readForResident(threadId, { after = 0, limit = 20 } = {}) {
+  const readForResident = (threadId, options) => readSteady(threadId, 'resident', () => buildForResident(threadId, options));
+  async function buildForResident(threadId, { after = 0, limit = 20 } = {}) {
     const found = await lookup(threadId, 'read', 'resident');
     if (!found.ok) return found;
     const thread = found.thread;

@@ -1882,3 +1882,25 @@ test('#814 宛先の無い利用者の発言は記録だけと案内し、空行
   const body = f.nodes.find(n => n.className === 'resident-room-message-text');
   assert.deepEqual(body.children.map(p => p.children.map(n => n.textContent).join('')), ['一段落\n続き', '二段落']);
 });
+
+// 操作の成功より前に始まった一覧・本文の応答は、画面へ反映しない。
+for (const [label, channel, paused] of [['一時停止', 'resident-room:pause', true], ['再開', 'resident-room:resume', false]]) {
+  for (const stale of ['resident-room:list', 'resident-room:read']) {
+    test(`#817 ${label}の成功前に始まった${stale === 'resident-room:list' ? '一覧' : '本文'}の応答は、画面へ反映しない`, async () => {
+      const f = fixture(); await openThread(f, listing, { ...thread('a'), stopped: !paused });
+      const [pauseItem] = actionItems(f);
+      f.view.refresh(); await pause();
+      if (stale === 'resident-room:read') await answer(f, 'resident-room:list', listing);
+      const clicking = pauseItem.fire('click'); await pause();
+      await answerNamed(f, channel, { ok: true }); await clicking;
+      await answerNamed(f, stale, stale === 'resident-room:list' ? listing : { ok: true, thread: { ...thread('a'), stopped: !paused } });
+      assert.equal(pauseItem.children[0].textContent, paused ? '再開する' : '一時停止');
+      // 古い応答は使わず、一覧から読み直す。
+      assert.deepEqual(f.pending.map(item => item.name), ['resident-room:list']);
+      await answer(f, 'resident-room:list', listing);
+      await answer(f, 'resident-room:read', { ok: true, thread: { ...thread('a'), stopped: paused } });
+      assert.equal(pauseItem.children[0].textContent, paused ? '再開する' : '一時停止');
+      f.view.setVisible(false);
+    });
+  }
+}

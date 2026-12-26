@@ -45,6 +45,7 @@
     let focusPending = false, explicitNew = false, unreadBoundary = null, unreadDivider = null, reopenPending = false;
     let scrollPosition = 0, followBottom = true, listPosition = 0;
     const threadNodes = new Map(), contentKeys = new WeakMap();
+    let pauseRevision = 0;
     let generation = 0, timer = null, read = null, lastUnread = 0, sidebarBody = null, sidebarSummary = null;
     let loadFailed = false, targetSeq = null, hintRevision = 0;
     let hintTimer = null, lastHintAnnouncement = '';
@@ -1084,9 +1085,9 @@
     // 選択・開閉の世代が変わった応答は画面に反映しない。
     async function refresh() {
       workStates.clear();
-      const token = generation;
+      const token = generation, paused = pauseRevision;
       const listed = await invoke('resident-room:list');
-      if (token !== generation) { requestRefresh(); return; }
+      if (token !== generation || paused !== pauseRevision) { requestRefresh(); return; }
       const next = !listed.ok ? listed : { ...listed, threads: listed.threads.filter(thread => !removed.has(thread.id)),
         ...(listed.draftAttachments ? { draftAttachments: listed.draftAttachments.filter(image => !removed.has(image.thread)) } : {}) };
       result = next;
@@ -1128,6 +1129,7 @@
         const id = selected;
         const response = await invoke('resident-room:read', id);
         if (token !== generation || !visible || selected !== id || removed.has(id)) return;
+        if (paused !== pauseRevision) { requestRefresh(); return; }
         if (response.ok) {
           loadFailed = false;
           // 画面外へスクロールした利用者を、選択中のボタンへ引き戻さない。
@@ -1303,6 +1305,8 @@
       if (removed.has(id)) return;
       // 一時停止で断られた送信の失敗は、再開したら残さない。
       if (!response.ok) actionFailures.set(id, response.message); else if (!pause) failures.delete(id);
+      // 成功より前に始まった一覧・本文の応答は、古い状態のため使わない。
+      if (response.ok) pauseRevision++;
       if (visible && token === generation) {
         if (response.ok && current) current.stopped = pause;
         renderComposer();

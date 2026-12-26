@@ -179,6 +179,11 @@ function writeTemporary(file, text) {
 
 function fingerprintOf(stat) { return `${stat.size}:${stat.mtimeMs}:${stat.ino}`; }
 
+// 要約の参加者の ID。往復の上限に達したスレッドは、参加者でない常駐にも返事が届くため、使わない。
+function membersOf(value) {
+  if (value.version !== 1 || value.limitReached !== false || !Array.isArray(value.participants) || !value.participants.every(item => typeof item?.id === 'string' && item.id)) return undefined;
+  return value.participants.map(item => item.id);
+}
 /** 読めない理由を 3 つに分ける。ファイルが無い（missing）・一時的な入出力の失敗（temporary）・形式や検査の拒否（corrupt）。 */
 function kindOf(error) {
   const code = error && error.code;
@@ -222,8 +227,12 @@ function createRoomCore(dataDirectory) {
       if (kind !== 'missing' && kind !== 'temporary') console.warn('Resident room thread skipped:', id, error.message);
       return { kind };
     }
+    let members;
     try {
-      const entry = normalizeEntry(JSON.parse(readSmallPrivateFile(sidecarOf(id), MAX_SIDECAR_BYTES)));
+      const value = JSON.parse(readSmallPrivateFile(sidecarOf(id), MAX_SIDECAR_BYTES));
+      // 集計に使えない版の要約でも、本文と照合できれば、本文を読めないときの参加者の確認に使う。
+      if (value?.id === id && value.fingerprint === fingerprintOf(stat)) members = membersOf(value);
+      const entry = normalizeEntry(value);
       if (entry.summary.id === id && entry.fingerprint === fingerprintOf(stat)) return { summary: entry.summary };
     } catch (_) { /* 要約が無い・壊れている・古い: 本文から作り直す */ }
     // 本文の検証と、要約の保存を分ける。本文を読めて検証も済んだなら、そのあとの指紋の取得・要約の保存が失敗しても、メモリ用の要約は返す。
@@ -231,7 +240,7 @@ function createRoomCore(dataDirectory) {
     try { summary = summarize(readThread(id)); } catch (error) {
       const kind = error.kind || kindOf(error);
       if (kind !== 'missing' && kind !== 'temporary') console.warn('Resident room thread skipped:', id, error.message);
-      return { kind, rebuilt: true };
+      return { kind, rebuilt: true, ...(members ? { members } : {}) };
     }
     try { writeSidecar(summary, fingerprintOf(fs.statSync(file))); } catch (error) { console.warn('Resident room index save:', error.message); }
     return { summary, rebuilt: true };
@@ -249,6 +258,7 @@ function createRoomCore(dataDirectory) {
       const threads = [];
       const corrupt = [];
       const temporary = [];
+      const members = {};
       const present = new Set();
       let rebuilt = 0;
       for (const name of names) {
@@ -259,16 +269,16 @@ function createRoomCore(dataDirectory) {
         if (result.rebuilt) rebuilt += 1;
         if (result.summary) threads.push(result.summary);
         else if (result.kind === 'corrupt') corrupt.push(match[1]);
-        else if (result.kind === 'temporary') temporary.push(match[1]);
+        else if (result.kind === 'temporary') { temporary.push(match[1]); if (result.members) members[match[1]] = result.members; }
       }
       for (const name of names) { // 本文の無いスレッドの要約は、写しにすぎないため片付ける。
         const match = SIDECAR_FILE.exec(name);
         if (match && !present.has(match[1])) { try { fs.rmSync(path.join(directory, name), { force: true }); } catch (_) { /* 次の起動で片付ける */ } }
       }
-      return { threads, corrupt, temporary, rebuilt };
+      return { threads, corrupt, temporary, members, rebuilt };
     },
     /** 1 つのスレッドの要約を読み直す（loadIndex と同じ検査）。 @returns {{summary?: object, kind?: string}} */
-    loadOne(id) { folder(); const { summary, kind } = loadEntry(id); return { summary, kind }; },
+    loadOne(id) { folder(); const { summary, kind, members } = loadEntry(id); return { summary, kind, members }; },
     /** 1 つのスレッドの本文を読む。例外には kind（missing・corrupt・temporary）が付く。 */
     read(id) { return readThread(id); },
     /**

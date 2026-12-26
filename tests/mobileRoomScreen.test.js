@@ -962,3 +962,95 @@ test('別起動のカードは、会話の「もう一度読み込む」の応�
   await until(() => ui.view() === null, 'トップ');
   assert.equal(cardCode(ui), '別');
 });
+
+// 通知の移動先（seq 5）が最新の 30 件（31〜60）より古い会話。from 付きの取得は、その番号からを返す。
+const range = (from, to) => page(Array.from({ length: to - from + 1 }, (_, i) => message(from + i)), { otherCount: 60 });
+const deep = url => {
+  const from = Number(new URL(url, 'http://localhost').searchParams.get('from'));
+  return [200, range(from || 31, 60)];
+};
+const deepList = () => [200, threadList(60)];
+// 通知の 2 経路。
+const NOTIFIED = [
+  ['通知の URL で開いた', (t, server) => screen(t, { search: `?room=${ID}&seq=5`, ...server }), () => {}],
+  ['開いているページが通知を受け取った', (t, server) => screen(t, server), ui => ui.notify({ thread: ID, seq: 5 })],
+];
+// 発言や区切りへスクロールで移動した先を控える。
+function recordMoves(ui) {
+  const moved = [];
+  ui.window.Element.prototype.scrollIntoView = function () { moved.push(this.dataset.seq); };
+  return moved;
+}
+
+for (const [route, start, notify] of NOTIFIED) {
+  for (const source of ['一覧', '会話']) {
+    test(`${route}後、移動する前に${source}の取得が 403 になっても、登録の確認後に古い発言を取得して移動する`, async t => {
+      // 一覧の 403 では、会話の応答が 403 より後に届く順にする（先に届くと、移動した後になる）。
+      let release = () => {};
+      const ui = start(t, source === '一覧'
+        ? { list: forbidden, thread: () => new Promise(resolve => { release = () => resolve([403, {}]); }) }
+        : { list: deepList, thread: forbidden });
+      const moved = recordMoves(ui);
+      notify(ui);
+      await settle();
+      release();
+      await settle();
+      assert.equal(ui.view(), 'thread');
+      assert.equal(ui.bubbles().length, 0);
+      ui.server.list = deepList;
+      ui.server.thread = deep;
+      await ui.tick();
+      await until(() => ui.$('.mroom-message.is-target'), '移動先');
+      assert.equal(ui.$('.mroom-message.is-target').dataset.seq, '5');
+      assert.deepEqual(moved, ['5']);
+      assert.ok(ui.requests.some(url => url.includes('&from=2')));
+    });
+
+    test(`${route}後、移動した後に${source}の取得が 403 になったら、登録の確認後は古い移動先へ戻さない`, async t => {
+      const ui = start(t, { list: deepList, thread: deep });
+      const moved = recordMoves(ui);
+      notify(ui);
+      await until(() => ui.$('.mroom-message.is-target'), '移動先');
+      if (source === '一覧') ui.server.list = forbidden;
+      else ui.server.thread = forbidden;
+      await ui.tick();
+      assert.equal(ui.bubbles().length, 0);
+      const sent = ui.requests.length;
+      moved.length = 0;
+      ui.size.top = 0;
+      ui.size.content = 2000;
+      // 新着も返事待ちも無い状態にして、末尾へ開くことを確かめる。
+      ui.window.localStorage.setItem('vkt.mobileRoom.read', JSON.stringify({ [ID]: 60 }));
+      ui.server.list = deepList;
+      ui.server.thread = deep;
+      await ui.tick();
+      await until(() => ui.bubbles().length === 30, '会話');
+      assert.equal(ui.$('.mroom-message.is-target'), null);
+      assert.deepEqual(moved, []);
+      assert.equal(ui.size.top, 1500, '末尾');
+      assert.ok(!ui.requests.slice(sent).some(url => url.includes('&from=')));
+    });
+  }
+}
+
+test('拡大画像を閉じて通知の移動先へ向かう途中で 403 になっても、移動先を捨てない', async t => {
+  const ui = screen(t);
+  ui.server.thread = () => [200, page([message(60, '画像', { images: [{ id: IMAGE, name: 'screen.png' }] })])];
+  await ui.openThread();
+  ui.$('.mroom-image').click();
+  // 履歴の移動が終わる前に 403 が届く順にする。
+  const back = ui.window.history.back.bind(ui.window.history);
+  ui.window.history.back = () => {};
+  ui.notify({ thread: ID, seq: 5 });
+  ui.server.list = forbidden;
+  ui.server.thread = forbidden;
+  await ui.tick();
+  back();
+  await until(() => ui.view() === 'thread' && ui.window.history.state.vktRoom.seq === 5, '移動先を反映した会話の段');
+  await settle();
+  ui.server.list = deepList;
+  ui.server.thread = deep;
+  await ui.tick();
+  await until(() => ui.$('.mroom-message.is-target'), '移動先');
+  assert.equal(ui.$('.mroom-message.is-target').dataset.seq, '5');
+});

@@ -158,7 +158,6 @@
     listRequest += 1;
     list = null;
     notice = "";
-    pending = null;
     threadRows.clear();
     closeViewerImage();
     viewer.hidden = true;
@@ -175,7 +174,8 @@
   function revoke() {
     wipe();
     unregistered = true;
-    if (talk) talk = createTalk(talk.id, null);
+    // 移動先は受け取った内容ではないため、まだ移動していなければ引き継ぐ（通知の移動待ちの pending も残す）。
+    if (talk) talk = createTalk(talk.id, talk.target);
     [head, scroller].forEach(function (node) { node.inert = false; });
     if (!shown) return;
     if (shown.view === "list") { renderList(); return; }
@@ -648,6 +648,7 @@
   // 開いた直後の位置。通知の発言、新着の先頭、返事を待っている発言、末尾の順。
   function positionOpened(current, messages, unreadSeq) {
     var entry = current.target && current.nodes.get(current.target);
+    current.target = null; // 移動は 1 回だけ。読んでいた会話を作り直しても、引き戻さない
     if (entry) { showTarget(entry.node); return; }
     if (unreadSeq) { current.dividers.get("unread").scrollIntoView({ block: "start" }); return; }
     var waiting = messages.find(function (m) { return m.reply === "waiting"; });
@@ -816,6 +817,7 @@
       clearTimeout(timer);
       syncBackGuard();
       talk = null;
+      pending = null;
       wipe();
       setOpen(false);
     }

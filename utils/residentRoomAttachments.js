@@ -21,11 +21,15 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
   const removing = new Set();
   let chain = Promise.resolve(), decoding = Promise.resolve(), lastSweep = -Infinity;
   const serial = task => { const result = chain.then(task); chain = result.catch(() => {}); return result; };
+  // 保存場所の検査。何も作らない。
+  async function inspectFolder(dir) {
+    const st = await fs.lstat(dir);
+    if (!st.isDirectory() || st.isSymbolicLink() || (dir !== dataDirectory && (st.mode & 0o077)) || (process.getuid && st.uid !== process.getuid())) throw new Error('添付の保存場所の権限を確認してください。');
+  }
   async function folder() {
     for (const dir of [dataDirectory, parent, directory]) {
       await fs.mkdir(dir, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
-      const st = await fs.lstat(dir);
-      if (!st.isDirectory() || st.isSymbolicLink() || (dir !== dataDirectory && (st.mode & 0o077)) || (process.getuid && st.uid !== process.getuid())) throw new Error('添付の保存場所の権限を確認してください。');
+      await inspectFolder(dir);
     }
   }
   async function read(name, limit) {
@@ -327,23 +331,22 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
     // onError は、対応表を読めずに空で返したときに呼ぶ。
     async list(thread, message, onError) { return descriptors(thread, message, onError); },
     /**
-     * 指定した発言の対応表の版。対応表は開かず、ファイルの更新時刻と大きさだけを見る。
-     * 対応表の追加・書き換え・削除があると値が変わる。確かめられないときは null。
+     * 指定した発言の対応表の版。対応表は開かず、保存場所の検査と、ファイルの状態だけを見る。
+     * 対応表の追加・書き換え・差し替え・削除・権限の変更があると値が変わる。確かめられないときは null。
      */
     async stamp(thread, seqs) {
-      const parts = [];
-      for (const seq of seqs) {
-        try {
-          const name = bindingName(thread, seq);
-          if (!bindings.has(name)) continue;
+      try {
+        const known = seqs.map(seq => [seq, bindingName(thread, seq)]).filter(([, name]) => bindings.has(name));
+        if (!known.length) return '';
+        // フォルダの権限の変更は、中のファイルの状態に表れないため、ここで確かめる。
+        for (const dir of [dataDirectory, parent, directory]) await inspectFolder(dir);
+        const parts = [];
+        for (const [seq, name] of known) {
           const st = await fs.lstat(path.join(directory, name), { bigint: true });
-          parts.push(`${seq}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`);
-        } catch (error) {
-          if (error.code !== 'ENOENT') return null;
-          parts.push(`${seq}:missing`);
+          parts.push([seq, st.dev, st.ino, st.mode, st.nlink, st.uid, st.size, st.mtimeNs, st.ctimeNs].join(':'));
         }
-      }
-      return parts.join(' ');
+        return parts.join(' ');
+      } catch { return null; }
     },
     async resident(thread, message) {
       return Promise.all((await descriptors(thread, message)).map(async (meta, index) => {

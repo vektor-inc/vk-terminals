@@ -438,6 +438,65 @@ test('通知の内容の消去の予約は、プロセスの終了を待たせ�
   assert.doesNotThrow(() => execFileSync(process.execPath, ['-e', script], { timeout: 30000 }));
 });
 
+// Linux の時計（/proc/uptime）と壁時計を別々に動かせる保管場所。スリープの合図は使わない。
+function uptimeRefs(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { createRoomPushRefs, sleepInclusiveClock } = require('../utils/residentRoomPushRefs');
+  const clock = { wall: 1_000_000_000, uptime: '5000.00 100.00\n', error: null };
+  const monotonic = sleepInclusiveClock({ platform: 'linux', readUptime: () => { if (clock.error) throw clock.error; return clock.uptime; } });
+  const refs = createRoomPushRefs({ ttlMs: 900_000, now: () => clock.wall, monotonic });
+  return { refs, clock, add: () => refs.add({ title: '題' }, 'g'), found: id => !!refs.get(id, 'g') };
+}
+
+test('通知の内容は、Linux では起動からの経過時間が 900 秒に達したら、壁時計が進まなくても戻っても返さない', t => {
+  const { refs, clock, add, found } = uptimeRefs(t);
+  for (const [label, wall] of [['壁時計が進まない', 0], ['壁時計が戻る', -3_600_000], ['壁時計が進む', 899_000]]) {
+    clock.wall = 1_000_000_000;
+    clock.uptime = '5000.00 100.00\n';
+    const id = add();
+    clock.wall += wall;
+    clock.uptime = '5899.99 100.00\n';
+    assert.equal(found(id), true, `${label}: 期限の直前`);
+    clock.uptime = '5900.00 100.00\n';
+    assert.equal(found(id), false, `${label}: ちょうど期限`);
+    assert.equal(refs.size, 0, label);
+  }
+});
+
+test('通知の内容は、時計を読めない・値が不正なときは返さず、読めるようになった後の参照は返す', t => {
+  const { refs, clock, add, found } = uptimeRefs(t);
+  const valid = clock.uptime;
+  const broken = [['読めない', () => { clock.error = new Error('ENOENT'); }],
+    ...['', 'abc 1\n', '-1.0 1\n', 'NaN 1\n', 'Infinity 1\n', '1e9 1\n', ' 5000.00 1\n', '5000.00'].map(text => [JSON.stringify(text), () => { clock.uptime = text; }])];
+  for (const [label, breakClock] of broken) {
+    const recover = () => { clock.error = null; clock.uptime = valid; };
+    // 問い合わせるときに読めない。
+    const asked = add();
+    assert.equal(found(asked), true, label);
+    breakClock();
+    assert.equal(found(asked), false, `問い合わせ時: ${label}`);
+    recover();
+    assert.equal(found(asked), false, `読めるようになっても戻らない: ${label}`);
+    // 追加するときに読めない。
+    breakClock();
+    const added = add();
+    assert.equal(found(added), false, `追加時: ${label}`);
+    assert.equal(refs.size, 0, label);
+    recover();
+    assert.equal(found(added), false, label);
+    assert.equal(found(add()), true, `復旧した後の新しい参照: ${label}`);
+    refs.clear();
+  }
+});
+
+test('通知の内容の時計は、Linux 以外では performance.now() を使う', t => {
+  const { sleepInclusiveClock } = require('../utils/residentRoomPushRefs');
+  t.mock.method(performance, 'now', () => 1234);
+  for (const platform of ['darwin', 'win32']) {
+    assert.equal(sleepInclusiveClock({ platform, readUptime: () => assert.fail('読まない') })(), 1234, platform);
+  }
+});
+
 test('本体が実際に返す一覧と会話の形は、画面の定義をすべて通る', async t => {
   const State = require('../renderer/mobileRoomState');
   const f = await fixture(t);
@@ -625,4 +684,51 @@ test('版: 取得する範囲が変われば本文が返り、本体を起動し
   assert.equal(restarted.thread.messages.length, 1);
   await room.remove(posted.thread);
   assert.equal((await room.readWindow(posted.thread, { isUnchanged: () => true })).reason, 'thread-not-found');
+});
+
+test('版: 別のスレッドの rev を付けても、指定したスレッドの本文を返す', async t => {
+  const f = await fixture(t);
+  f.state.clock = Date.now();
+  const first = await f.post(f.human, '相談 A');
+  const second = await f.post(f.human, '相談 B');
+  const a = await f.json(`thread?id=${first.thread}`);
+  const other = await f.json(`thread?id=${second.thread}&rev=${a.rev}`);
+  assert.equal(other.thread?.id, second.thread);
+  assert.notEqual(other.rev, a.rev);
+});
+
+test('版: 保存フォルダと親フォルダの権限が変わると添付が消え、戻すと再び返る。同じ版の間は対応表を開かない', { skip: process.platform === 'win32' }, async t => {
+  const { f, route } = await withImagePost(t);
+  const room = path.join(f.directory, 'resident-agents', 'room-attachments');
+  for (const directory of [room, path.dirname(room)]) {
+    const view = await loaded(f, route);
+    assert.equal(view.before.messages[0].images.length, 1);
+    const listed = f.state.listed;
+    assert.equal((await f.json(`${route}&rev=${view.before.rev}`)).unchanged, true);
+    assert.equal(f.state.listed, listed);
+    // 親フォルダの権限は本文の記録の読み取りにも使うため、読み込み済みの会話で確かめる。
+    fs.chmodSync(directory, 0o755);
+    t.after(() => { if (fs.existsSync(directory)) fs.chmodSync(directory, 0o700); });
+    const changed = await view.changed(directory);
+    assert.deepEqual(changed.messages[0].images, [], directory);
+    assert.deepEqual(await f.json(`${route}&rev=${changed.rev}`), { unchanged: true, rev: changed.rev });
+    assert.equal(fs.statSync(directory).mode & 0o777, 0o755, '版の確認はフォルダを変えない');
+    fs.chmodSync(directory, 0o700);
+    assert.equal((await f.json(`${route}&rev=${changed.rev}`)).messages[0].images.length, 1, directory);
+  }
+});
+
+test('版: 対応表のファイルの権限やリンク数が変わっても、組み立て直す', { skip: process.platform === 'win32' }, async t => {
+  const { f, binding, route } = await withImagePost(t);
+  for (const [label, change, restore] of [
+    ['権限', () => fs.chmodSync(binding, 0o644), () => fs.chmodSync(binding, 0o600)],
+    ['リンク数', () => fs.linkSync(binding, `${binding}.link`), () => fs.rmSync(`${binding}.link`)],
+  ]) {
+    const view = await loaded(f, route);
+    change();
+    const changed = await view.changed(label);
+    assert.deepEqual(changed.messages[0].images, [], label);
+    restore();
+    assert.equal((await f.json(`${route}&rev=${changed.rev}`)).messages[0].images.length, 1, label);
+  }
 });

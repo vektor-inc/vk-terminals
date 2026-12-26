@@ -761,14 +761,14 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   }
 
   /**
-   * readWindow の版。応答を左右する入力を並べる。
+   * readWindow の版。応答を左右する入力を並べる。先頭は、本体の起動とスレッドの区別。
    * 本文（発言・題・一時停止・上限到達・返事と配達の状態・返事の投稿なし）は改訂番号、取得範囲は先頭の番号・件数・全件数、
    * 添付は対応表の版。残りは、本文を変えずに応答を変える値（定義・停止・停止回数・配達待ちの理由・経過時間）。
    */
   function windowStamp(thread, { revision, first, count, files, at }) {
     const ids = new Set(thread.deliveries.map(d => d.to));
     for (const m of thread.messages) if (m.awaitUserReply) ids.add(m.author.id);
-    return JSON.stringify([bootId, revision, first, count, thread.messages.length, files, listDefinitions()?.agents ?? null,
+    return JSON.stringify([bootId, thread.id, revision, first, count, thread.messages.length, files, listDefinitions()?.agents ?? null,
       [...ids].map(id => [id, isStopped(id), stopMark(id), waitReasons.has(id), waitReasons.get(id) ?? null]),
       // 配達待ちの表示は、出始めと、長くなった後の分数で変わる。
       thread.deliveries.filter(d => d.kind === 'message' && d.state === 'unread' && d.seq >= first)

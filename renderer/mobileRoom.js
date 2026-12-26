@@ -78,7 +78,10 @@
 
   // ─── 状態 ─────────────────────────────────────────────────────────────────
   var list = null, listAt = 0, listProblem = null, listRequest = 0;
-  var unregistered = false; // 403 を受けた後、一覧の取得で登録をまだ確かめられていない
+  // 403 を受けた後、一覧の取得で登録をまだ確かめられていない。登録の有無はこれだけで判断し、
+  // 直近の結果（listProblem・talk.problem）は使わない（後の通信エラーなどで上書きされるため）。
+  // 真の間は、カードを出さず、会話を取りに行かず、一覧と会話には登録の案内を出す。
+  var unregistered = false;
   var talk = null; // 表示中の会話
   var shown = null; // いま描いている段（null はトップ）
   var notice = ""; // 一覧に 1 回だけ出す知らせ
@@ -172,11 +175,7 @@
   function revoke() {
     wipe();
     unregistered = true;
-    listProblem = "unregistered";
-    if (talk) {
-      talk = createTalk(talk.id, null);
-      talk.problem = "unregistered";
-    }
+    if (talk) talk = createTalk(talk.id, null);
     [head, scroller].forEach(function (node) { node.inert = false; });
     if (!shown) return;
     if (shown.view === "list") { renderList(); return; }
@@ -204,8 +203,8 @@
       listProblem = data.available ? null : (data.reason === "owned-elsewhere" ? "owned-elsewhere" : "failed");
       // 読めなかったときは、直前の一覧を残す。
       if (data.available) { list = data; listAt = Date.now(); }
-      // 一度も読めていない間の仮の一覧は、常駐の有無を最新の応答に合わせる。
-      else if (!list || list.empty) list = { hasAgents: data.hasAgents, total: 0, replyTotal: 0, unreadable: 0, threads: [], empty: true };
+      // 見せる記録が無ければ（仮の一覧・空の一覧）、常駐の有無を最新の応答に合わせて作り直す。
+      else if (!list || (!list.total && !list.unreadable)) list = { hasAgents: data.hasAgents, total: 0, replyTotal: 0, unreadable: 0, threads: [], empty: true };
       if (data.available && needsMarks && data.marks && typeof data.marks === "object") {
         var marks = State.parseRead(JSON.stringify(data.marks)) || {};
         Object.keys(readBeforeBaseline).forEach(function (id) { marks[id] = Math.max(marks[id] || 0, readBeforeBaseline[id]); });
@@ -241,7 +240,7 @@
 
   async function refreshTalk() {
     var current = talk;
-    if (!current || current.busy) return;
+    if (!current || current.busy || unregistered) return;
     current.busy = true;
     try {
       var from = firstSeq(current);
@@ -287,7 +286,7 @@
 
   async function loadOlder() {
     var current = talk;
-    if (!current || current.loadingOlder) return;
+    if (!current || current.loadingOlder || unregistered) return;
     current.loadingOlder = true;
     current.olderFailed = false;
     renderTalk();
@@ -312,12 +311,12 @@
     try {
       await refreshList();
       // 登録が無いと分かっている間は、会話を取りに行かない。
-      if (!stopped && shown && shown.view !== "list" && listProblem !== "unregistered") await refreshTalk();
+      if (!stopped && shown && shown.view !== "list") await refreshTalk();
     } catch (error) {
       console.error("相談ルームの表示を更新できませんでした:", error);
     } finally {
       running = false;
-      if (!stopped) timer = setTimeout(tick, listProblem === "unregistered" ? UNREGISTERED_INTERVAL : INTERVAL);
+      if (!stopped) timer = setTimeout(tick, unregistered ? UNREGISTERED_INTERVAL : INTERVAL);
     }
   }
 
@@ -340,11 +339,14 @@
     target.hidden = !badges.length;
   }
 
+  // 入口カードに何を出すかは、ここだけで決める（登録・持っている一覧・直近の結果）。認証切れは stop が隠す。
   function renderCard() {
-    // 応答を待っている間は表示を変えない（最初の応答の前は隠れたまま。「もう一度読み込む」の直後は直前のまま）。
-    if (!list && !listProblem) return;
+    if (unregistered) { card.hidden = true; return; }
+    // 中身を受け取れていない（一覧なし・仮の一覧）まま応答を待つ間は、表示を変えない
+    // （最初の応答の前は隠れたまま。「もう一度読み込む」の直後は直前のまま）。
+    if ((!list || list.empty) && !listProblem) return;
     // 一覧を一度も受け取れていなくても、失敗はカードで知らせる（押すと一覧から読み直せる）。
-    var failed = !list && !unregistered && (listProblem === "failed" || listProblem === "offline");
+    var failed = !list && (listProblem === "failed" || listProblem === "offline");
     var visible = failed || (!!list && (list.hasAgents || list.total > 0 || list.unreadable > 0));
     card.hidden = !visible;
     if (!visible) return;
@@ -386,8 +388,9 @@
     retry.hidden = !canRetry;
     setChildren(scroller, [stateBox]);
   }
+  // 内容が無いときの一覧と会話の表示。登録が無い間は、直近の結果より登録の案内を優先する。
   function showProblem(problem) {
-    if (problem === "unregistered") showState(UNREGISTERED, false);
+    if (unregistered) showState(UNREGISTERED, false);
     else if (problem === "owned-elsewhere") showState(OWNED, false);
     else if (problem) showState("相談ルームを読み込めませんでした。", true);
     else showState("読み込んでいます…", false);
@@ -710,7 +713,7 @@
     // ペインの全画面チャットは、相談ルームの下に残さない。
     if (!from && typeof closeChatFull === "function") closeChatFull();
     setOpen(true);
-    var viewing = step.view === "image" && listProblem !== "unregistered";
+    var viewing = step.view === "image" && !unregistered;
     viewer.hidden = !viewing;
     [head, scroller].forEach(function (node) { node.inert = viewing; });
     if (step.view === "list") {

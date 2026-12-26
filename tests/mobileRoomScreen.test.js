@@ -69,7 +69,7 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
   // 定期更新の予約だけを控え、それ以外（履歴の移動に jsdom が使うものを含む）はそのまま動かす。
   const realTimeout = window.setTimeout.bind(window);
   window.setTimeout = (callback, ms) => {
-    if (ms === 2000 || ms === 30000) { next = callback; return 0; }
+    if (ms === 2000 || ms === 30000) { next = callback; api.delay = ms; return 0; }
     return ms === 10000 ? 0 : realTimeout(callback, ms);
   };
   const worker = new window.EventTarget();
@@ -754,4 +754,211 @@ test('失敗のカードは、ペインの画面を操作できるままにす�
   assert.equal(ui.document.body.classList.contains('mroom-open'), false);
   assert.equal(Array.from(ui.document.body.children).some(node => node.inert), false);
   assert.equal(ui.$('#auth-expired').hidden, true);
+});
+
+// ─── 状態の組み合わせ（持っている一覧 × 直近の結果）───────────────────────────
+const listed = () => [200, threadList(2)];
+const emptyList = hasAgents => () => [200, { available: true, hasAgents, total: 0, replyTotal: 0, unreadable: 0, threads: [] }];
+const HELD = {
+  'なし': () => [500, {}],
+  '仮（常駐あり）': unavailable(true, 'unavailable'),
+  '仮（常駐なし）': unavailable(false, 'unavailable'),
+  '空（常駐あり）': emptyList(true),
+  '空（常駐なし）': emptyList(false),
+  '記録あり': listed,
+};
+const RESULTS = {
+  '成功': listed,
+  'HTTP 500': () => [500, {}],
+  '形の不正': () => [200, { available: true }],
+  '通信エラー': offline,
+  '別起動（常駐あり）': unavailable(true, 'owned-elsewhere'),
+  '別起動（常駐なし）': unavailable(false, 'owned-elsewhere'),
+  '読めない（常駐あり）': unavailable(true, 'unavailable'),
+  '読めない（常駐なし）': unavailable(false, 'unavailable'),
+};
+// カード: ×=出さない、失=読み込めませんでした、別=別の VK Terminals が使用中、空=まだ相談はありません、件=件数だけ。
+// 並びは RESULTS の順。
+const CARD = {
+  'なし': '件失失失別×失×',
+  '仮（常駐あり）': '件失失失別×失×',
+  '仮（常駐なし）': '件×××別×失×',
+  '空（常駐あり）': '件空空空別×失×',
+  '空（常駐なし）': '件×××別×失×',
+  '記録あり': '件件件件件件件件',
+};
+// 一覧: 行=スレッド、無=「まだ相談はありません」、失=読み込み失敗と再読み込み、別=別起動の案内。2 文字目は上の帯（切=通信切れ）。
+const LIST_VIEW = {
+  'なし': ['行', '失', '失', '失', '別', '別', '失', '失'],
+  '仮（常駐あり）': ['行', '失', '失', '失', '別', '別', '失', '失'],
+  '仮（常駐なし）': ['行', '失', '失', '失', '別', '別', '失', '失'],
+  '空（常駐あり）': ['行', '無失', '無失', '無切', '別', '別', '失', '失'],
+  '空（常駐なし）': ['行', '無失', '無失', '無切', '別', '別', '失', '失'],
+  '記録あり': ['行', '行失', '行失', '行切', '行別', '行別', '行失', '行失'],
+};
+const OWNED_TEXT = /^パソコンで別に起動している VK Terminals/;
+function cardCode(ui) {
+  if (ui.$('#room-card').hidden) return '×';
+  const text = ui.$('.mroom-card-text');
+  if (text.hidden) return '件';
+  return { '読み込めませんでした': '失', '別の VK Terminals が使用中です': '別', 'まだ相談はありません': '空' }[text.textContent];
+}
+function bannerCode(ui) {
+  const banner = ui.$('.mroom-banner');
+  if (banner.hidden) return '';
+  if (/^パソコンとつながっていません。/.test(banner.textContent)) return '切';
+  if (OWNED_TEXT.test(banner.textContent)) return '別';
+  return /^相談ルームを読み込めませんでした。/.test(banner.textContent) ? '失' : banner.textContent;
+}
+function listCode(ui) {
+  const state = ui.$('.mroom-state p');
+  if (state && state.textContent === '相談ルームを読み込めませんでした。') return '失' + bannerCode(ui);
+  if (state) return (OWNED_TEXT.test(state.textContent) ? '別' : state.textContent) + bannerCode(ui);
+  if (ui.$('.mroom-thread')) return '行' + bannerCode(ui);
+  return (ui.$('.mroom-list-foot').textContent.startsWith('まだ相談はありません。') ? '無' : '?') + bannerCode(ui);
+}
+
+for (const [held, first] of Object.entries(HELD)) {
+  Object.entries(RESULTS).forEach(([result, next], index) => {
+    test(`持っている一覧「${held}」に「${result}」が返ったときの、カードと一覧`, async t => {
+      const ui = screen(t, { list: first });
+      await settle();
+      ui.server.list = next;
+      await ui.tick();
+      assert.equal(cardCode(ui), Array.from(CARD[held])[index], 'カード');
+      ui.notify({ list: true });
+      await settle();
+      assert.equal(listCode(ui), LIST_VIEW[held][index], '一覧');
+    });
+  });
+}
+
+// 会話は、会話の取得の結果で決まる。並びは、本文が無いときの表示と、本文があるときの上の帯。
+for (const [result, respond, withoutBody, withBody] of [
+  ['500', () => [500, {}], '失', '失'],
+  ['形の不正', () => [200, {}], '失', '失'],
+  ['通信エラー', offline, '失', '切'],
+  ['別起動', () => [409, { error: 'owned-elsewhere' }], '別', '別'],
+  ['読めない', () => [503, { error: 'unavailable' }], '失', '失'],
+]) {
+  test(`会話の取得が「${result}」のとき、本文が無ければ状態の表示、あれば本文を残して帯を出す`, async t => {
+    const empty = screen(t, { search: `?room=${ID}&seq=1`, thread: respond });
+    await settle();
+    assert.equal(listCode(empty), withoutBody);
+    const ui = screen(t);
+    await ui.openThread();
+    ui.server.thread = respond;
+    await ui.tick();
+    assert.equal(ui.bubbles().length, 2);
+    assert.equal(bannerCode(ui), withBody);
+  });
+}
+
+// ─── 403 の後（issue #825）────────────────────────────────────────────────────
+const forbidden = () => [403, {}];
+function assertRegistrationGuide(ui) {
+  assert.match(ui.$('.mroom-state p').textContent, /^この端末は登録されていない/);
+  assert.equal(ui.$('.mroom-state button').hidden, true);
+  assert.equal(ui.$('.mroom-banner').hidden, true);
+  assert.equal(ui.$('#room-card').hidden, true);
+  assert.equal(ui.$('.mroom-viewer').hidden, true);
+  assert.equal(ui.$('.mroom-viewer-image').hasAttribute('src'), false);
+  assert.equal(ui.bubbles().length, 0);
+}
+const threadRequests = ui => ui.requests.filter(url => url.includes('/api/resident-room/thread?')).length;
+
+for (const [route, forbid] of [
+  ['一覧', async ui => { ui.server.list = forbidden; await ui.tick(); }],
+  ['会話', async ui => { ui.server.thread = forbidden; await ui.tick(); }],
+  ['過去の発言', async ui => { ui.server.thread = forbidden; ui.$('.mroom-older').click(); }],
+]) {
+  for (const [kind, fail] of LIST_FAILURES) {
+    test(`${route}の取得が 403 になった後に${kind}が続いても、登録の案内を保ち、確かめるまで会話を取らない`, async t => {
+      const ui = screen(t);
+      ui.server.thread = () => [200, page([message(31, '本文')])];
+      await ui.openThread();
+      await forbid(ui);
+      await settle();
+      const sent = threadRequests(ui);
+      // 会話の取得は通る状態にしても、一覧で登録を確かめるまで取りに行かない。
+      ui.server.thread = () => [200, page([message(31, '本文')])];
+      ui.server.list = fail;
+      await ui.tick();
+      assertRegistrationGuide(ui);
+      assert.equal(ui.delay, 30000);
+      ui.notify({ thread: ID, seq: 31 });
+      await settle();
+      assertRegistrationGuide(ui);
+      ui.window.history.back();
+      await until(() => ui.view() === 'list', '一覧');
+      assertRegistrationGuide(ui);
+      ui.window.history.forward();
+      await until(() => ui.view() === 'thread', '会話');
+      await settle();
+      assertRegistrationGuide(ui);
+      assert.equal(threadRequests(ui), sent);
+      ui.server.list = listed;
+      await ui.tick();
+      assert.deepEqual(ui.bubbles(), ['本文']);
+      assert.equal(ui.delay, 2000);
+    });
+  }
+}
+
+test('403 と通信エラーの後に画像の段へ進んでも、画像を開かない', async t => {
+  const ui = screen(t);
+  ui.server.thread = () => [200, withImage()];
+  await ui.openThread();
+  ui.$('.mroom-image').click();
+  ui.server.list = forbidden;
+  await ui.tick();
+  await until(() => ui.view() === 'thread', '会話の段');
+  ui.server.list = offline;
+  await ui.tick();
+  ui.window.history.forward();
+  await until(() => ui.view() === 'thread' && ui.$('.mroom-state'), '会話の段へ戻る');
+  await settle();
+  assertRegistrationGuide(ui);
+});
+
+test('成功、失敗、403 の順では、残していた内容を消して登録の案内を出す', async t => {
+  const ui = screen(t);
+  await ui.openThread();
+  ui.server.list = offline;
+  ui.server.thread = offline;
+  await ui.tick();
+  assert.equal(ui.bubbles().length, 2);
+  ui.server.list = forbidden;
+  await ui.tick();
+  assertRegistrationGuide(ui);
+});
+
+test('403 の後に本体が読めないと返したら、登録を確かめたものとしてカードを出す', async t => {
+  const ui = screen(t, { list: forbidden });
+  await settle();
+  ui.server.list = unavailable(true, 'unavailable');
+  await ui.tick();
+  assert.equal(cardCode(ui), '失');
+});
+
+test('仮の一覧と空の一覧を行き来しても、カードは最新の応答に合わせる', async t => {
+  const ui = screen(t, { list: unavailable(true, 'owned-elsewhere') });
+  await settle();
+  for (const [next, code] of [[emptyList(false), '×'], [unavailable(true, 'unavailable'), '失'], [emptyList(true), '空'], [unavailable(false, 'owned-elsewhere'), '×']]) {
+    ui.server.list = next;
+    await ui.tick();
+    assert.equal(cardCode(ui), code);
+  }
+});
+
+test('別起動のカードは、会話の「もう一度読み込む」の応答を待つ間も変えない', async t => {
+  const ui = screen(t, { search: `?room=${ID}&seq=1`, list: unavailable(true, 'owned-elsewhere'), thread: () => [500, {}] });
+  await settle();
+  ui.window.fetch = () => new Promise(() => {});
+  ui.$('.mroom-state button').click();
+  ui.window.history.back();
+  await until(() => ui.view() === 'list', '一覧');
+  ui.window.history.back();
+  await until(() => ui.view() === null, 'トップ');
+  assert.equal(cardCode(ui), '別');
 });

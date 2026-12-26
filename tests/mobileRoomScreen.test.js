@@ -70,6 +70,8 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
   const realTimeout = window.setTimeout.bind(window);
   window.setTimeout = (callback, ms) => {
     if (ms === 2000 || ms === 30000) { next = callback; api.delay = ms; return 0; }
+    // popstate が来ないときの処理は、テストが giveUp で呼ぶ（並列実行の遅れで勝手に走らないようにする）。
+    if (ms === 1000) { api.giveUp = callback; return 0; }
     return ms === 10000 ? 0 : realTimeout(callback, ms);
   };
   const worker = new window.EventTarget();
@@ -1053,4 +1055,171 @@ test('拡大画像を閉じて通知の移動先へ向かう途中で 403 にな
   await ui.tick();
   await until(() => ui.$('.mroom-message.is-target'), '移動先');
   assert.equal(ui.$('.mroom-message.is-target').dataset.seq, '5');
+});
+
+// ─── 段の移動の表 ────────────────────────────────────────────────────────────
+// 会話 A（ID）と会話 B。戻る移動（history.back）は呼ばれた回数だけ控え、行の出来事を起こした後で 1 段ずつ進める。
+// これで「移動の途中」に次の出来事を起こせる。
+const OTHER = '00000000-0000-4000-8000-000000000009';
+
+async function moves(t, start) {
+  const ui = screen(t);
+  const deleted = new Set();
+  const pageOf = url => {
+    const id = new URL(url, 'http://localhost').searchParams.get('id');
+    if (deleted.has(id)) return [404, { error: 'thread-not-found' }];
+    const body = page([message(31, '画像', { images: [{ id: IMAGE, name: 'screen.png' }] })]);
+    body.thread.id = id;
+    return [200, body];
+  };
+  ui.server.thread = pageOf;
+  if (start !== 'top') {
+    await until(() => !ui.$('#room-card').hidden, 'カード');
+    ui.$('#room-card').click();
+    await until(() => ui.$('.mroom-thread'), '一覧');
+    if (start !== 'list') {
+      ui.$('.mroom-thread').click();
+      await until(() => ui.$('.mroom-image'), '会話');
+    }
+    if (start === 'image') ui.$('.mroom-image').click();
+  } else await until(() => !ui.$('#room-card').hidden, 'カード');
+  await settle();
+
+  const history = ui.window.history;
+  const realBack = history.back.bind(history);
+  let held = 0;
+  history.back = () => { held += 1; };
+  history.go = () => assert.fail('history.go は使わない');
+  const travel = async move => {
+    const arrived = new Promise(resolve => ui.window.addEventListener('popstate', resolve, { once: true }));
+    move();
+    await arrived;
+    await settle();
+  };
+  let notified = 0, accepted = 0;
+  const notify = data => {
+    notified += 1;
+    const event = new ui.window.MessageEvent('message', { data: { type: 'vkt-open-room', ...data } });
+    Object.defineProperty(event, 'ports', { value: [{ postMessage: () => { accepted += 1; } }] });
+    ui.worker.dispatchEvent(event);
+  };
+  const events = {
+    通知A: () => notify({ thread: ID, seq: 31 }),
+    通知B: () => notify({ thread: OTHER, seq: 31 }),
+    一覧の通知: () => notify({ list: true }),
+    '404': async () => { deleted.add(ID); await ui.tick(); },
+    過去の404: async () => { deleted.add(ID); ui.$('.mroom-older').click(); await settle(); },
+    '403': async () => { ui.server.list = forbidden; ui.server.thread = forbidden; await ui.tick(); },
+    '401': () => ui.window.VKMobileRoom.stop(),
+    '‹': () => ui.$('.mroom-back').click(),
+    閉じる: () => ui.$('.mroom-viewer button').click(),
+    Escape: () => ui.escape(),
+    行を押す: () => ui.$('.mroom-thread').click(),
+    画像を押す: () => ui.$('.mroom-image').click(),
+    // 端末の「戻る」が、出した戻る移動と重なって 1 回の移動になった場合。
+    端末の戻る: async () => { held = 0; await travel(realBack); },
+    // 出した戻る移動の popstate が来ない場合。
+    popstateなし: async () => {
+      while (ui.giveUp) {
+        const run = ui.giveUp;
+        ui.giveUp = null;
+        held = 0;
+        run();
+        await settle();
+      }
+    },
+  };
+  const where = () => {
+    if (ui.$('#room-view').hidden) return 'トップ';
+    const step = history.state.vktRoom;
+    if (step.view === 'list') return ui.$('.mroom-banner').textContent.includes('削除されています') ? '一覧（削除の知らせ）' : '一覧';
+    const name = step.thread === ID ? 'A' : 'B';
+    return step.view === 'image' ? `画像${name}` : `会話${name}`;
+  };
+  return {
+    ui, where, events,
+    replies: () => [accepted, notified],
+    async release() { while (held) { held -= 1; await travel(realBack); } await settle(); },
+    async back() { await travel(realBack); },
+  };
+}
+
+// [今いる段, 出来事（左から順。移動の途中に次が起きる）, 最後の画面]
+const MOVES = [
+  // 通知だけ。後の通知が勝つ。
+  ['top', ['通知B'], '会話B'], ['top', ['一覧の通知'], '一覧'],
+  ['list', ['通知B'], '会話B'], ['list', ['一覧の通知'], '一覧'],
+  ['thread', ['通知B'], '会話B'], ['thread', ['一覧の通知'], '一覧'],
+  ['image', ['通知B'], '会話B'], ['image', ['一覧の通知'], '一覧'],
+  ['thread', ['一覧の通知', '通知B'], '会話B'],
+  ['image', ['通知B', '一覧の通知'], '一覧'],
+  ['image', ['一覧の通知', '通知B'], '会話B'],
+  ['image', ['通知B', '通知A'], '会話A'],
+  // 削除済みの会話の段には留まらない。通知の移動先があれば、そちらが勝つ。
+  ['thread', ['404'], '一覧（削除の知らせ）'], ['image', ['404'], '一覧（削除の知らせ）'],
+  ['thread', ['過去の404'], '一覧（削除の知らせ）'],
+  ['thread', ['一覧の通知', '404'], '一覧（削除の知らせ）'], ['image', ['一覧の通知', '404'], '一覧（削除の知らせ）'],
+  ['thread', ['一覧の通知', '過去の404'], '一覧（削除の知らせ）'],
+  ['image', ['通知B', '404'], '会話B'],
+  ['thread', ['404', '一覧の通知'], '一覧（削除の知らせ）'], ['image', ['404', '一覧の通知'], '一覧（削除の知らせ）'],
+  ['thread', ['404', '通知B'], '会話B'], ['image', ['404', '通知B'], '会話B'],
+  ['image', ['404', '通知A'], '一覧（削除の知らせ）'], // 移動先そのものが削除済み
+  ['image', ['通知A', '404'], '一覧（削除の知らせ）'],
+  ['thread', ['‹', '404'], '一覧（削除の知らせ）'], ['image', ['‹', '404'], '一覧（削除の知らせ）'],
+  ['thread', ['404', '‹'], '一覧（削除の知らせ）'], ['image', ['404', '閉じる'], '一覧（削除の知らせ）'],
+  // 1 回の戻る操作は 1 段。移動の途中の画面の操作は受けない。
+  ['list', ['‹'], 'トップ'], ['thread', ['‹'], '一覧'], ['image', ['閉じる'], '会話A'],
+  ['thread', ['‹', '‹'], '一覧'], ['thread', ['Escape', 'Escape'], '一覧'], ['image', ['閉じる', 'Escape'], '会話A'],
+  ['thread', ['‹', '画像を押す'], '一覧'], ['list', ['‹', '行を押す'], 'トップ'],
+  // 戻る移動の途中の通知は、着いてから開く。
+  ['list', ['‹', '通知B'], '会話B'], ['list', ['‹', '一覧の通知'], '一覧'],
+  ['thread', ['‹', '通知B'], '会話B'], ['image', ['閉じる', '一覧の通知'], '一覧'],
+  // 403。移動先は今の仕様のまま。
+  ['image', ['403'], '会話A'],
+  ['thread', ['一覧の通知', '403'], '一覧'], ['thread', ['403', '一覧の通知'], '一覧'],
+  ['image', ['一覧の通知', '403'], '一覧'], ['image', ['通知B', '403'], '会話B'], ['image', ['403', '通知B'], '会話B'],
+  // 端末の「戻る」と重なった場合。
+  ['thread', ['一覧の通知', '端末の戻る'], '一覧'], ['image', ['通知B', '端末の戻る'], '会話B'],
+  ['image', ['404', '端末の戻る'], '一覧（削除の知らせ）'],
+];
+
+for (const [start, sequence, expected] of MOVES) {
+  test(`段の移動: ${start} で ${sequence.join(' → ')} の後は ${expected}`, async t => {
+    const { where, events, replies, release, back } = await moves(t, start);
+    for (const name of sequence) await events[name]();
+    await release();
+    assert.equal(where(), expected);
+    const [accepted, notified] = replies();
+    assert.equal(accepted, notified, 'すべての通知に受理を返す');
+    // 積んだ段は 会話 → 一覧 → トップの順に戻れる。
+    if (expected.startsWith('会話')) { await back(); assert.match(where(), /^一覧/); }
+    if (expected !== 'トップ') { await back(); assert.equal(where(), 'トップ'); }
+  });
+}
+
+// popstate が来なくても固まらず、次の操作を受ける。
+for (const [start, sequence, expected] of [
+  ['list', ['‹'], 'トップ'], ['thread', ['‹'], '一覧'], ['image', ['閉じる'], '会話A'],
+  ['thread', ['一覧の通知'], '一覧'], ['image', ['通知B'], '会話B'], ['image', ['一覧の通知'], '一覧'],
+  ['thread', ['404'], '一覧（削除の知らせ）'], ['image', ['404'], '一覧（削除の知らせ）'],
+]) {
+  test(`段の移動: ${start} で ${sequence.join(' → ')} の popstate が来なくても ${expected}`, async t => {
+    const { ui, where, events, replies } = await moves(t, start);
+    for (const name of [...sequence, 'popstateなし']) await events[name]();
+    assert.equal(where(), expected);
+    const [accepted, notified] = replies();
+    assert.equal(accepted, notified);
+    events.通知B();
+    await settle();
+    assert.equal(where(), '会話B');
+    assert.equal(ui.$('.mroom-viewer').hidden, true);
+  });
+}
+
+test('段の移動: 画像の拡大を閉じる途中で 401 になったら、閉じたまま戻る移動も受理も出さない', async t => {
+  const { where, events, replies, release } = await moves(t, 'image');
+  for (const name of ['通知B', '401', 'popstateなし']) await events[name]();
+  await release();
+  assert.equal(where(), 'トップ');
+  assert.deepEqual(replies(), [0, 1]);
 });

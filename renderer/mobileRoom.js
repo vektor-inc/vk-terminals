@@ -17,6 +17,7 @@
   var INTERVAL = 2000;
   var UNREGISTERED_INTERVAL = 30000;
   var TIMEOUT = 10000;
+  var MOVE_TIMEOUT = 1000; // 戻る移動を出した後、popstate を待つ時間
   var API = "/api/resident-room/";
 
   function el(tag, className, text) {
@@ -43,7 +44,7 @@
 
   // ─── 画面の骨組み ──────────────────────────────────────────────────────────
   var head = el("div", "mroom-head");
-  var back = button("mroom-back", "‹", function () { history.back(); });
+  var back = button("mroom-back", "‹", function () { goBack(); });
   back.setAttribute("aria-label", "戻る");
   var title = el("h2", "mroom-title");
   title.id = "room-view-title";
@@ -57,7 +58,7 @@
   var live = el("div", "mroom-sr-only");
   live.setAttribute("aria-live", "polite");
   var viewer = el("div", "mroom-viewer");
-  var viewerClose = button("mroom-button", "閉じる", function () { history.back(); });
+  var viewerClose = button("mroom-button", "閉じる", function () { goBack(); });
   var viewerImage = el("img", "mroom-viewer-image");
   var viewerState = el("div", "mroom-viewer-state");
   var viewerText = el("p", "");
@@ -85,8 +86,9 @@
   var talk = null; // 表示中の会話
   var shown = null; // いま描いている段（null はトップ）
   var notice = ""; // 一覧に 1 回だけ出す知らせ
-  var pending = null; // 画像の拡大を閉じてから移る先
-  var closingImage = false; // 登録が無くなり、画像の拡大から戻っている途中
+  var pending = null; // 戻る移動が終わってから開く、通知の移動先
+  var moveTimer = null; // 戻る移動を出して popstate を待つ間は、null でない
+  var gone = null; // 削除済みと分かり、離れようとしている会話の ID
   var stopped = false, timer = null, running = false;
   var operated = false; // 直近の履歴の移動より後に、利用者の操作を受けた
   var backGuard = null; // 操作を受けるまでの間、端末の「戻る」を受け取る CloseWatcher
@@ -180,12 +182,7 @@
     if (!shown) return;
     if (shown.view === "list") { renderList(); return; }
     renderTalk();
-    if (shown.view === "image") closeImageStep();
-  }
-  function closeImageStep() {
-    if (closingImage) return;
-    closingImage = true;
-    history.back();
+    if (shown.view === "image") goBack();
   }
 
   async function refreshList() {
@@ -276,8 +273,9 @@
       if (!shown || shown.view === "list") return;
       notice = "このスレッドは削除されています。";
       talk = null;
-      // 画像を開いていれば 2 段、会話なら 1 段戻ると一覧になる。
-      history.go(shown.view === "image" ? -2 : -1);
+      // 一覧に着くまで 1 段ずつ戻る（移動の途中なら、着いてから arrive が続ける）。
+      gone = current.id;
+      goBack();
       return;
     }
     current.problem = problem;
@@ -665,7 +663,39 @@
   // ─── 段の移動（履歴）──────────────────────────────────────────────────────
   function currentStep() { return (history.state && history.state.vktRoom) || null; }
   function push(step) { history.pushState({ vktRoom: step }, "", "/"); }
-  function go(step) { push(step); render(); }
+  // 画面の操作で段を進める。戻る移動の途中の操作は、移る前の画面に向けたものなので受けない。
+  function go(step) { if (moveTimer === null) { push(step); render(); } }
+
+  // 戻る移動は、ここからだけ 1 段ずつ出す。移動の途中に重ねて呼ばれた分は出さない
+  // （同じ画面への連打は 1 段にし、通知と削除の続きは、着いた段を見て arrive が決める）。
+  function goBack() {
+    if (moveTimer !== null || stopped) return;
+    moveTimer = setTimeout(replaceWithParent, MOVE_TIMEOUT);
+    history.back();
+  }
+  // popstate が来ない（戻る先が無いなど）ときは、今の段を 1 つ手前の段に置き換えて先へ進む。
+  function replaceWithParent() {
+    var step = currentStep();
+    var parent = !step || step.view === "list" ? null : (step.view === "image" ? { view: "thread", thread: step.thread } : { view: "list" });
+    history.replaceState(parent && { vktRoom: parent }, "", "/");
+    arrive();
+  }
+  // 移動を終えた段を描き、続きを決める。通知の移動先を最優先し、無ければ削除済みの会話から離れる。
+  function arrive() {
+    clearTimeout(moveTimer);
+    moveTimer = null;
+    render();
+    if (moveTimer !== null) return; // 描画が次の戻る移動を出した（画像を開けない段）
+    if (pending) {
+      var next = pending;
+      pending = null;
+      openTarget(next.target, next.accepted);
+      return;
+    }
+    var step = currentStep();
+    if (gone && step && step.thread === gone) goBack();
+    else gone = null;
+  }
 
   // Chromium は、利用者の操作なしに積んだ履歴を、端末の「戻る」でまとめて飛ばす。その間は「戻る」を
   // CloseWatcher で受け、飛ばされない history.back() で 1 段ずつ戻る。
@@ -682,10 +712,7 @@
     backGuard = new window.CloseWatcher();
     backGuard.onclose = function () {
       backGuard = null; // 閉じたものは使えないため、戻った後の render で作り直す
-      // 通知の移動先へ向かって戻っている途中は、重ねて戻らない。
-      if (pending || closingImage) return;
-      if (shown && shown.view === "image") closeImageStep();
-      else history.back();
+      goBack();
     };
   }
 
@@ -714,9 +741,12 @@
     // ペインの全画面チャットは、相談ルームの下に残さない。
     if (!from && typeof closeChatFull === "function") closeChatFull();
     setOpen(true);
-    var viewing = step.view === "image" && !unregistered;
+    var leavingGone = !!gone && step.thread === gone;
+    var viewing = step.view === "image" && !unregistered && !leavingGone;
     viewer.hidden = !viewing;
     [head, scroller].forEach(function (node) { node.inert = viewing; });
+    // 削除済みの会話の段は通り過ぎるだけで、取り直さない。
+    if (leavingGone) { closeViewerImage(); return; }
     if (step.view === "list") {
       var leaving = talk && talk.id;
       talk = null;
@@ -737,7 +767,7 @@
       loadViewerImage(imageUrl(step.thread, step.seq, step.image, "full"));
       viewerClose.focus();
     } else if (step.view === "image") {
-      closeImageStep();
+      goBack();
     } else if (from && from.view === "image") {
       closeViewerImage();
       var thumb = Array.from(scroller.querySelectorAll(".mroom-image")).find(function (node) { return node.dataset.imageId === from.image; });
@@ -751,12 +781,15 @@
   function openTarget(target, accepted) {
     if (stopped) return;
     var step = currentStep();
-    if (step && (step.view === "image" || (target.list && step.view === "thread"))) {
-      pending = { target: target, accepted: accepted };
-      if (step.view === "image") closeImageStep();
-      else history.back();
+    var mustGoBack = !!step && (step.view === "image" || (!!target.list && step.view === "thread"));
+    if (moveTimer !== null || mustGoBack) {
+      // 後の通知が先の通知に勝つ。先の通知の受理も、後の移動先を反映した時点で返す。
+      // 返さないと、Service Worker が先の移動先の URL でページを開き直す。
+      pending = { target: target, accepted: inOrder(pending && pending.accepted, accepted) };
+      goBack();
       return;
     }
+    gone = null;
     if (target.list) {
       if (!step) push({ view: "list" });
       render();
@@ -776,14 +809,16 @@
     tick();
     if (accepted) accepted();
   }
+  function inOrder(first, second) {
+    if (!first || !second) return first || second;
+    return function () { first(); second(); };
+  }
 
   // 古い発言から末尾までスクロールしたら、既読を進める。
   scroller.addEventListener("scroll", function () { if (talk) markShown(talk); }, { passive: true });
   window.addEventListener("popstate", function () {
-    closingImage = false;
     operated = false;
-    render();
-    if (pending) { var next = pending; pending = null; openTarget(next.target, next.accepted); }
+    arrive();
   });
   // クリックは、タップとキーボードでのボタン操作で起きる。スクロールだけでは起きない。
   document.addEventListener("click", function () {
@@ -792,7 +827,7 @@
   }, true);
   document.addEventListener("keydown", function (event) {
     // CloseWatcher があるときの Escape は、そちらの close で戻る（ここでも戻ると 2 段になる）。
-    if (event.key === "Escape" && !root.hidden && !backGuard) history.back();
+    if (event.key === "Escape" && !root.hidden && !backGuard) goBack();
   });
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible" && talk) markShown(talk);
@@ -818,6 +853,9 @@
       syncBackGuard();
       talk = null;
       pending = null;
+      gone = null;
+      clearTimeout(moveTimer);
+      moveTimer = null;
       wipe();
       setOpen(false);
     }

@@ -1904,3 +1904,101 @@ for (const [label, channel, paused] of [['一時停止', 'resident-room:pause', 
     });
   }
 }
+
+// 本文の応答を保留したまま、成功した操作が保持中の一覧と入力欄へ反映されることを確かめる。
+const rowOf = (f, id) => byClass(f, 'resident-room-thread-list').children.find(n => n.dataset.threadId === id);
+function assertPauseShown(f, stopped) {
+  assert.equal(rowOf(f, 'a').children[3].textContent, stopped ? '一時停止中' : '');
+  assert.equal(byClass(f, 'resident-room-paused').hidden, !stopped);
+  assert.equal(f.nodes.find(n => n.tag === 'form').hidden, stopped);
+  assert.equal(actionItems(f)[0].children[0].textContent, stopped ? '再開する' : '一時停止');
+}
+// 一覧と本文を同じ停止状態で開き、次の本文の応答を保留する。
+async function openWithHeldRead(f, stopped, body = {}) {
+  const data = { ...listing, threads: listing.threads.map(item => item.id === 'a' ? { ...item, stopped } : item) };
+  await openThread(f, data, { ...thread('a'), ...body, stopped });
+  f.view.refresh(); await pause();
+  await answer(f, 'resident-room:list', data);
+}
+for (const [label, channel, paused] of [['一時停止', 'resident-room:pause', true], ['再開', 'resident-room:resume', false]]) {
+  test(`#817 本文の応答待ちに${label}が成功したら、一覧の行と入力欄をすぐ切り替える`, async () => {
+    const f = fixture(); await openWithHeldRead(f, !paused);
+    const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '残したい下書き'; await input.fire('input');
+    const clicking = actionItems(f)[0].fire('click'); await pause();
+    await answerNamed(f, channel, { ok: true }); await clicking;
+    assert.deepEqual(f.pending.map(item => item.name), ['resident-room:read']);
+    assertPauseShown(f, paused);
+    assert.equal(input.value, '残したい下書き');
+    f.view.setVisible(false);
+  });
+
+  test(`#817 しまっている間に${label}が成功したら、開き直した直後から保持している状態で描く`, async () => {
+    const f = fixture(); await openWithHeldRead(f, !paused);
+    const clicking = actionItems(f)[0].fire('click'); await pause();
+    f.view.setVisible(false);
+    await answerNamed(f, channel, { ok: true }); await clicking;
+    f.view.setVisible(true);
+    assert.deepEqual(f.pending.map(item => item.name), ['resident-room:read']);
+    assertPauseShown(f, paused);
+    f.view.setVisible(false);
+  });
+
+  test(`#817 別のスレッドへ移った後に${label}が成功したら、元の行だけを切り替える`, async () => {
+    const f = fixture();
+    const data = { ...listing, threads: listing.threads.map(item => item.id === 'a' ? { ...item, stopped: !paused } : item) };
+    await openThread(f, data, { ...thread('a'), stopped: !paused });
+    const clicking = actionItems(f)[0].fire('click'); await pause();
+    await rowOf(f, 'b').fire('click'); await pause();
+    await answerNamed(f, 'resident-room:list', data);
+    await answerNamed(f, 'resident-room:read', { ok: true, thread: thread('b') });
+    const input = f.nodes.find(n => n.tag === 'textarea'); input.value = 'Bの下書き'; await input.fire('input'); input.focus();
+    await answerNamed(f, channel, { ok: true }); await clicking;
+    assert.equal(rowOf(f, 'a').children[3].textContent, paused ? '一時停止中' : '');
+    assert.equal(rowOf(f, 'b').children[3].textContent, '');
+    assert.equal(byClass(f, 'resident-room-paused').hidden, true);
+    assert.equal(f.nodes.find(n => n.tag === 'form').hidden, false);
+    assert.equal(input.value, 'Bの下書き');
+    assert.equal(f.doc.activeElement, input);
+    f.view.setVisible(false);
+  });
+}
+
+test('#817 上限に達したスレッドの再開が成功したら、本文を待たずに「返事を書く」を外す', async () => {
+  const note = { seq: 1, at: 1, author: { kind: 'resident', id: 'r', name: 'ハル' }, text: '質問', mentions: [], awaitUserReply: true, userReplyState: 'dismissed' };
+  const f = fixture(); await openWithHeldRead(f, true, { messages: [note], limitReached: true, maxRounds: 10 });
+  const write = () => f.nodes.filter(n => n.tag === 'button' && n.textContent === 'ハルに返事を書く' && n.parentNode?.parentNode?.children.includes(n.parentNode));
+  assert.equal(write().length, 1);
+  const clicking = actionItems(f)[0].fire('click'); await pause();
+  await answerNamed(f, 'resident-room:resume', { ok: true }); await clicking;
+  assert.equal(write().length, 0);
+  f.view.setVisible(false);
+});
+
+for (const [label, moved] of [['表示中のスレッド', false], ['別のスレッドへ移った後', true]]) {
+  test(`#817 削除の成功時（${label}）は、一覧の応答を待たずに行を消す`, async () => {
+    const f = fixture(); await openThread(f);
+    const deleting = actionItems(f)[1].fire('click'); await pause();
+    // 本文の応答を保留し、次の一覧の読み取りを待たせる。
+    if (moved) await rowOf(f, 'b').fire('click'); else f.view.refresh();
+    await pause();
+    await answerNamed(f, 'resident-room:list', listing);
+    await answerNamed(f, 'resident-room:delete', { ok: true }); await deleting;
+    assert.equal(rowOf(f, 'a'), undefined);
+    assert.ok(rowOf(f, 'b'));
+    f.view.setVisible(false);
+  });
+}
+
+test('#817 新しい相談へ移った後に削除が成功したら、続きの候補からも消す', async () => {
+  const f = fixture(); await openThread(f);
+  const data = { ...listing, threads: listing.threads.map(item => ({ ...item, participants: [{ id: 'r' }] })) };
+  await refreshThread(f, data);
+  const deleting = actionItems(f)[1].fire('click'); await pause();
+  f.view.openAgent({ id: 'r', name: 'ハル' }); await pause();
+  await answerNamed(f, 'resident-room:list', data);
+  const recent = () => byClass(f, 'resident-room-messages').children.flatMap(n => n.children).filter(n => n.tag === 'button').map(n => n.dataset.threadId);
+  assert.deepEqual(recent(), ['a', 'b']);
+  await answerNamed(f, 'resident-room:delete', { ok: true }); await deleting;
+  assert.deepEqual(recent(), ['b']);
+  f.view.setVisible(false);
+});

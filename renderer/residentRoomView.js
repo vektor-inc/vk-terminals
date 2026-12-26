@@ -1296,8 +1296,16 @@
       if (visible && generation === token) renderComposer();
       requestRefresh();
     }
+    // 読み直しを待たず、成功した一時停止・再開を、保持している一覧の行と本文へ反映する。
+    function applyPause(id, stopped) {
+      threads = threads.map(thread => thread.id === id ? { ...thread, stopped } : thread);
+      renderList();
+      if (current?.id !== id) return;
+      current.stopped = stopped;
+      for (const item of current.messages) renderReply(messageNodes.get(item.seq), item, current);
+    }
     async function changePause(pause) {
-      const id = selected, token = generation;
+      const id = selected;
       if (!id || current?.id !== id || !!current.stopped === pause || operating.has(id)) return;
       operating.add(id); actionFailures.delete(id); renderComposer();
       const response = await invoke(pause ? 'resident-room:pause' : 'resident-room:resume', id);
@@ -1306,11 +1314,9 @@
       // 一時停止で断られた送信の失敗は、再開したら残さない。
       if (!response.ok) actionFailures.set(id, response.message); else if (!pause) failures.delete(id);
       // 成功より前に始まった一覧・本文の応答は、古い状態のため使わない。
-      if (response.ok) pauseRevision++;
-      if (visible && token === generation) {
-        if (response.ok && current) current.stopped = pause;
-        renderComposer();
-      }
+      if (response.ok) { pauseRevision++; applyPause(id, pause); }
+      // しまっている間に済んだ操作も、開き直した直後の入力欄へ反映する。
+      if (selected === id && current?.id === id) renderComposer();
       if (response.ok) announce(pause ? 'スレッドを一時停止しました' : 'スレッドを再開しました');
       requestRefresh();
     }
@@ -1343,7 +1349,11 @@
           input.value = ''; setText(title, NEW);
           for (const node of [band, draftGallery]) { node.replaceChildren(); contentKeys.delete(node); }
           select(visible ? next : undefined);
-        } else if (visible) renderList();
+        }
+        // 新しい相談の「続きを開く」にも、消したスレッドを残さない。
+        else if (selected === null && result?.ok) renderNew();
+        // 切り替えより後に行を消し、一覧の行にあったフォーカスは切り替え側で題へ戻す。
+        renderList();
         announce('スレッドを削除しました');
       } else {
         actionFailures.set(id, response.message || 'スレッドを削除できませんでした。');

@@ -673,6 +673,12 @@
         if (!named) return;
         const after = view.states.get(id);
         if (action === 'stop') {
+          // 定義の保存のあとのやり直しへ引き継がれた停止は、応答では案内しない（このあとの状態の通知が伝える）。
+          // まだ止まっていなければ、停止の完了の読み上げ待ちだけを残す（再開されていれば残さない）。
+          if (!isStopCompleted(after) && Array.isArray(states) && states.some(state => state?.id === id && state.stopSuperseded === true)) {
+            if (after?.stopped !== false) view.pendingStop.add(id);
+            return;
+          }
           if (!isStopCompleted(after)) throw new Error('not stopped');
           // 表示中のペインをしまう本流は、状態の通知（followShown）。ここは押した時点の termId との一致だけを見る保険で、食い違えばしまわない（誤って別のペインをしまわない）。
           hideShownPane(model.state?.termId);

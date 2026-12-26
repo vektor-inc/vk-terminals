@@ -337,6 +337,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const id = entry.record.id;
     if (entry.ownedOnDelete && entry.record.termId) {
       try { await stopPane(entry, { ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on delete:', error.message); }
+      // 停止を待つ間にアプリの終了が始まったら、手放し・記録の削除・通知へ進まず、次の起動の片付けに任せる。終了を試みたペインは、close で止め直さない。
+      if (closed) { entry.ownedOnDelete = false; return; }
     }
     let demoted = [];
     try { demoted = forget(id) || []; } catch (error) { console.warn('Resident hand-off:', error.message); }
@@ -445,6 +447,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         entry.revision++; // 同じ内容での保存でも、再試行より前に始まった処理の古い失敗を採用しない。内容が変わって既に進めていても、改訂は比べるだけなので二重に進めて害は無い。
         retry(entry, { keepStopFailure: true });
       }
+      // 定義の保存の印。停止を待つ間の保存を、停止の失敗の側で見分ける（同じ内容での保存は、改訂番号が進まないことがある）。
+      if (next && (entry.record.id === retryId || JSON.stringify(next) !== JSON.stringify(entry.desired))) entry.saveCount = (entry.saveCount || 0) + 1;
       setDesired(entry, next);
     }
     return enqueue(async () => {
@@ -603,6 +607,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.published = JSON.stringify(entry.record); // 停止要求はプロセス終了待ちより前に永続化した。通知の失敗は保存の結果と分ける。
     publishSafe(entry);
     const revision = entry.revision;
+    const saveCount = entry.saveCount;
     return enqueue(async () => {
       if (!entry.desired || !await recoverOwnership(entry)) return; // 保存済みの要求は、復元できたあとの周期で実行される。定義が無くなっていたら、手放す処理に任せる。
       try {
@@ -615,6 +620,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       } catch (error) {
         // 待ちの途中で定義が無くなったものは、失敗を呼び出し元へ返さない（ペインは手放しの通知で伝わる）。ログは残す。
         if (!entry.desired) { console.warn('Resident operation after deletion:', error.message); return; }
+        // 停止の終了を待つ間に定義が保存され、停止の要求が残っていれば、後ろに並んだ保存の調停がすぐに停止をやり直す。
+        // この失敗は状態にも呼び出し元への例外にもせず、引き継いだことを結果で返す（やり直しの結果は状態の通知で伝わる）。
+        // やり直しが始まらないとき（アプリの終了中・定義を読めない）は、引き継ぎにしない。
+        if (stopped && error.residentStopFailed === true && entry.saveCount !== saveCount && entry.record.stopped && !closed && validDefinitions) {
+          console.warn('Resident stop superseded by a save:', error.message);
+          return { superseded: true };
+        }
         // 停止の失敗は、周期の確認と同じ形（stop-failed の異常）で、応答を返す前に状態へ反映する（改訂が変わっていれば、あとの調停に任せる）。
         if (stopped) markFailed(entry, revision, error);
         throw error;

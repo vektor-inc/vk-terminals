@@ -1962,7 +1962,7 @@ test('A153: 最初の停止を待つ間に内容を変えて保存し、停止�
   const { f, stopping, release } = await pendingStopFixture();
   const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
   release('fail');
-  await assert.rejects(stopping, /cannot stop/);
+  assert.deepEqual(await stopping, { superseded: true }); // 保存のあとのやり直しへ引き継がれる（#744）
   await saving;
   await f.runtime.tick(); // やり直しも失敗する
   assert.equal(f.runtime.states()[0].reason, 'stop-failed');
@@ -1980,7 +1980,7 @@ test('A153: 最初の停止を待つ間に保存した内容の差は、停止�
   const { f, stopping, release, setMode } = await pendingStopFixture();
   const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
   release('fail');
-  await assert.rejects(stopping, /cannot stop/);
+  assert.deepEqual(await stopping, { superseded: true }); // 保存のあとのやり直しへ引き継がれる（#744）
   await saving;
   await f.runtime.tick();
   f.setLive(true);
@@ -2009,7 +2009,7 @@ test('A153: 最初の停止を待つ間に同じ内容で保存しても、停�
   const { f, stopping, release } = await pendingStopFixture();
   const saving = f.runtime.reconcile({ agents: [agent()], error: '' }, { retryId: 'one' });
   release('fail');
-  await assert.rejects(stopping, /cannot stop/);
+  assert.deepEqual(await stopping, { superseded: true }); // 保存のあとのやり直しへ引き継がれる（#744）
   await saving;
   await f.runtime.tick();
   const stopsBefore = f.stops.length;
@@ -2149,7 +2149,7 @@ test('A153: 停止の失敗を内容の変更つきの保存で引き継いだ�
   await tickOnce();
   const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
   pending[0].reject(new Error('cannot stop'));
-  await assert.rejects(stopping, /cannot stop/);
+  assert.deepEqual(await stopping, { superseded: true }); // 保存のあとのやり直しへ引き継がれる（#744）
   await tickOnce();
   assert.equal(pending.length, 2); // 保存の調停が、停止のやり直しを始めている
   const resuming = f.runtime.resume('one'); // やり直しの途中（理由はまだ空）
@@ -2259,3 +2259,101 @@ test('権限を確認できない起動は3回で止まり、再開で確認を�
   assert.equal(f.runtime.states()[0].failures, 0);
   await f.runtime.close();
 });
+
+// #744（A174）: 停止を待つ間に同じ定義を保存すると、最初の停止の失敗は、保存のあとのやり直しに引き継がれる。
+async function supersededStopFixture({ retryFails = false } = {}) {
+  let rejectFirst;
+  let attempts = 0;
+  const f = fixture({ stop: async request => {
+    f.stops.push(request);
+    attempts += 1;
+    if (attempts === 1) await new Promise((_, reject) => { rejectFirst = reject; });
+    else if (retryFails) throw new Error('cannot stop');
+  } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  f.notifications.length = 0;
+  const stopping = f.runtime.stop('one');
+  stopping.catch(() => {}); // 失敗は各テストで確かめる。
+  await new Promise(resolve => setImmediate(resolve));
+  return { f, stopping, fail: () => rejectFirst(new Error('cannot stop')) };
+}
+const errorNotes = f => f.notifications.filter(note => note.status === 'error');
+
+for (const [label, next] of [['内容を変えた保存', { ...agent(), role: '変更' }], ['同じ内容の保存', agent()]]) {
+  test(`A174: 停止を待つ間の${label}のあと最初の停止が失敗しても、引き継ぎとして返し、異常にしない。やり直しで止まる`, async () => {
+    const { f, stopping, fail } = await supersededStopFixture();
+    const saving = f.runtime.reconcile({ agents: [next], error: '' }, { retryId: 'one' });
+    fail();
+    assert.deepEqual(await stopping, { superseded: true });
+    await saving;
+    assert.deepEqual(errorNotes(f), []);
+    assert.equal(f.stops.length, 2);
+    const [view] = f.runtime.states();
+    assert.deepEqual([view.status, view.stopped, view.termId], ['stopped', true, null]);
+  });
+
+  test(`A174: 停止を待つ間の${label}のあと、やり直しも失敗したら、停止の失敗（stop-failed）になる`, async () => {
+    const { f, stopping, fail } = await supersededStopFixture({ retryFails: true });
+    const saving = f.runtime.reconcile({ agents: [next], error: '' }, { retryId: 'one' });
+    fail();
+    assert.deepEqual(await stopping, { superseded: true });
+    await saving;
+    assert.deepEqual(errorNotes(f).map(note => note.reason), ['stop-failed']);
+    const [view] = f.runtime.states();
+    assert.deepEqual([view.status, view.reason, view.stopped, view.termId], ['error', 'stop-failed', true, '1']);
+  });
+}
+
+test('A174: 保存を挟まない停止の失敗は、今までどおり例外を返す', async () => {
+  const { f, stopping, fail } = await supersededStopFixture();
+  fail();
+  await assert.rejects(stopping, /cannot stop/);
+  assert.deepEqual(errorNotes(f).map(note => note.reason), ['stop-failed']);
+});
+
+test('A174: 保存のあとに再開された停止の失敗は、停止の要求が残っていないため、引き継ぎにしない', async () => {
+  const { f, stopping, fail } = await supersededStopFixture();
+  const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
+  const resuming = f.runtime.resume('one');
+  fail();
+  await assert.rejects(stopping, /cannot stop/);
+  await saving; await resuming;
+  assert.equal(f.runtime.states()[0].stopped, false);
+});
+
+test('A174: 保存のあとに定義の読み込みに失敗していて、やり直しが始まらないときは、引き継ぎにしない', async () => {
+  const { f, stopping, fail } = await supersededStopFixture();
+  const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
+  const broken = f.runtime.reconcile({ agents: [], error: 'broken definitions' });
+  fail();
+  await assert.rejects(stopping, /cannot stop/);
+  await saving; await broken;
+});
+
+// A177: 削除による停止を待つ間にアプリの終了が始まったら、手放し・記録の削除・通知へ進まない。
+for (const failing of [false, true]) {
+  test(`A177: 削除による停止を待つ間にアプリを終了すると、停止が${failing ? '失敗' : '成功'}しても片付けず、ペインを止め直さない`, async () => {
+    let release;
+    const hold = new Promise(resolve => { release = resolve; });
+    const handedOff = [];
+    const shutdownStops = [];
+    const f = fixture({
+      stop: async request => { f.stops.push(request); await hold; if (failing) throw new Error('cannot stop'); },
+      stopForShutdown: async request => { shutdownStops.push(request); },
+      forget: id => { handedOff.push(id); return []; },
+    });
+    await f.runtime.reconcile({ agents: [agent()], error: '' });
+    const deleting = f.runtime.reconcile({ agents: [], error: '' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.stops.length, 1);
+    f.notifications.length = 0;
+    const closing = f.runtime.close();
+    release();
+    await deleting; await closing;
+    assert.deepEqual(handedOff, []);
+    assert.equal(f.stored.has('one'), true);
+    assert.deepEqual(f.notifications, []);
+    assert.equal(f.stops.length, 1);
+    assert.deepEqual(shutdownStops, []);
+  });
+}

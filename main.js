@@ -4272,8 +4272,10 @@ async function handleResidentCommand(event, action, id) {
     ? residentAgents.read().agents.map(agent => ({ id: agent.id, status: 'error', termId: null, reason: 'platform-unsupported', error: 'Windows では常駐エージェントを利用できません。' }))
     : (residentRuntime?.states() || []).map(state => ({ ...state, watchingPanes: residentPaneWatch.panes(state.id) }));
   if (!residentRuntime || typeof id !== 'string') throw new Error('Resident runtime unavailable');
-  await residentRuntime[action](id);
-  return residentRuntime.states().map(state => ({ ...state, watchingPanes: residentPaneWatch.panes(state.id) }));
+  const result = await residentRuntime[action](id);
+  // 停止の失敗がやり直しへ引き継がれたことは、対象の行に付けて返す（例外の独自の項目は、IPC を越えて画面へ届かない）。
+  return residentRuntime.states().map(state => ({ ...state, watchingPanes: residentPaneWatch.panes(state.id),
+    ...(result?.superseded && state.id === id ? { stopSuperseded: true } : {}) }));
 }
 ipcMain.handle('resident-agents:stop', (event, id) => handleResidentCommand(event, 'stop', id));
 ipcMain.handle('resident-agents:resume', (event, id) => handleResidentCommand(event, 'resume', id));

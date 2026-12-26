@@ -1,5 +1,8 @@
 # Changelog
 
+- [ 不具合修正 ] 常駐エージェントの停止中に定義を保存すると、自動のやり直しが続いていても停止の失敗が案内されることがある問題を修正（[#744](https://github.com/vektor-inc/vk-terminals/issues/744)）
+- [ 不具合修正 ] 常駐エージェントの削除中にアプリを終了すると、終了の開始後も片付けが続く問題を修正（[#744](https://github.com/vektor-inc/vk-terminals/issues/744)）
+
 ## 1.120.0
 
 - [ 機能追加 ] 相談ルームの新しい相談・返事にPNG・JPEG画像をボタン・ドラッグ・貼り付けで添付し、縮小表示・拡大・常駐への共有ができる機能を追加。未送信画像は画面の再読み込みでも復元し、連続した添付を順に受け付ける（[#813](https://github.com/vektor-inc/vk-terminals/issues/813)）

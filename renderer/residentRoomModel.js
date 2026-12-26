@@ -62,14 +62,15 @@
       return reason ? [`@${m.name} は${reason}`] : [];
     });
   }
-  // checking は、一時停止と再開をまたいで結果を確認中の宛先。理由は分からないため、自動配達や操作は案内しない。
+  // checking は、一時停止と再開をまたいで結果を確認中の宛先。届いたかはまだ分からないため、確認中とだけ伝え、自動配達や操作は案内しない。
   function deliveryWaits(message, deliveries, now = Date.now(), previous = new Set(), checking = new Set()) {
     return deliveries.filter(d => d.kind === 'message' && d.seq === message.seq && d.waitChecked && d.waitReason !== 'stopped'
       && ((d.state === 'unread' && Delay.elapsed(d, now) >= Delay.GRACE) || (d.state === 'sending' && previous.has(d.to))))
       .map(d => {
         const unsettled = d.state === 'sending' && checking.has(d.to);
         const waitReason = unsettled ? null : d.waitReason;
-        return { ...d, waitReason, label: Delay.label(d, now), text: Delay.text(d.residentName || message.mentions?.find(m => m.id === d.to)?.name || d.to, waitReason),
+        const name = d.residentName || message.mentions?.find(m => m.id === d.to)?.name || d.to;
+        return { ...d, waitReason, label: Delay.label(d, now), text: unsettled ? `@${name} への配達結果を確認中です。` : Delay.text(name, waitReason),
           automatic: !unsettled && Delay.automatic(waitReason), action: !unsettled && message.author.kind === 'human' && Delay.actionable(waitReason, Delay.long(d, now)), highlight: Delay.long(d, now) || ['waiting', 'error'].includes(waitReason) };
       });
   }

@@ -2215,7 +2215,7 @@ for (const [label, outcome, notice] of [['Enter の後の受理確認中', 'deli
       assert.equal(rowOf(f, id).children[6].textContent, '配達待ち 1');
       assert.equal(f.nodes.find(n => n.textContent === '配達待ち 1' && n !== rowOf(f, id).children[6]).hidden, false);
       assert.equal(waits().length, 1);
-      assert.equal(waits()[0].children[0].children[1].textContent, '@ハル にはまだ届いていません。');
+      assert.equal(waits()[0].children[0].children[1].textContent, '@ハル への配達結果を確認中です。');
       assert.equal(autoShown(), false);
       assert.equal(f.nodes.find(n => n.tag === 'form').hidden, false);
     };

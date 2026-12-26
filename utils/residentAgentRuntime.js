@@ -146,7 +146,15 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   async function release(entry) {
     if (!entry.record.termId) return;
-    await stopPane(entry, { ...entry.record, token: entry.token, preserveConversationId: steps?.isDiscarded(entry, entry.token) === true });
+    entry.heldStopFailure = null; // 引き継いだ停止の失敗は、このやり直しの結果に置き換える。
+    // 失敗には、どの停止の要求・どのペインの停止かを残す（isSameStop）。保存で改訂が進んでも、同じ停止が続いているかを判定する。
+    const attempt = { stopCount: entry.record.stopCount, termId: entry.record.termId, token: entry.token };
+    try {
+      await stopPane(entry, { ...entry.record, token: entry.token, preserveConversationId: steps?.isDiscarded(entry, entry.token) === true });
+    } catch (error) {
+      if (error && typeof error === 'object') error.residentStop = attempt;
+      throw error;
+    }
     clearPane(entry);
     // 停止の完了（停止を求められていて、ペインを片付けた）なら、前回の停止の失敗の理由は残さない。
     transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.stopped ? '' : entry.record.reason });
@@ -337,6 +345,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const id = entry.record.id;
     if (entry.ownedOnDelete && entry.record.termId) {
       try { await stopPane(entry, { ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on delete:', error.message); }
+      // 停止を待つ間にアプリの終了が始まったら、手放し・記録の削除・通知へ進まず、次の起動の片付けに任せる。終了を試みたペインは、close で止め直さない。
+      if (closed) { entry.ownedOnDelete = false; return; }
     }
     let demoted = [];
     try { demoted = forget(id) || []; } catch (error) { console.warn('Resident hand-off:', error.message); }
@@ -346,7 +356,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   // 調停のあと、引き継ぎが無く取りやめた候補の CLI も居なければ、使われていない要点を片付ける。
   async function settle(entry) {
-    try { await settleOnce(entry); } finally { if (entry.desired) steps?.cleanupIfIdle(entry); }
+    try { await settleOnce(entry); } finally {
+      reportHeldStopFailure(entry);
+      if (entry.desired) steps?.cleanupIfIdle(entry);
+    }
   }
   async function settleOnce(entry) {
     if (closed || !validDefinitions) return;
@@ -406,12 +419,24 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   // 処理の失敗を異常として状態へ反映する（周期の確認・停止の要求で共用）。
   // 処理の間に定義が無くなった・改訂が変わったものは、古い処理の失敗を採用せず（状態を変えず）、あとの調停に任せる。
+  // ただし停止の失敗は、同じ停止の要求とペインが続いていれば、改訂が変わっていても採用する（あとの調停がやり直せないことがある）。
   function markFailed(entry, revision, error) {
-    if (!entry.desired || entry.revision !== revision) return;
+    if (!entry.desired || (entry.revision !== revision && !isSameStop(entry, error?.residentStop))) return;
     // 停止を求められている常駐のペインを終了できなかったときは、起動の失敗ではなく停止の失敗として伝える（次の調停でやり直す）。
     const stopFailed = error?.residentStopFailed === true && entry.record.stopped;
     transition(entry, { status: 'error', reason: entry.corrupt ? 'record-corrupt' : stopFailed ? 'stop-failed' : error.reason || 'launch-failed' });
     publishSafe(entry);
+  }
+  // release が失敗した停止の要求とペインが、今も続いているか。再開・別の停止の要求・アプリの終了のあとは false。
+  function isSameStop(entry, attempt) {
+    return !closed && !!attempt && entry.record.stopped && entry.record.stopCount === attempt.stopCount && entry.record.termId === attempt.termId && entry.token === attempt.token;
+  }
+  // やり直しへ引き継いだ停止の失敗が、やり直し（release）に進めないまま調停が打ち切られたら、状態に出す。
+  function reportHeldStopFailure(entry) {
+    const error = entry.heldStopFailure;
+    if (!error) return;
+    entry.heldStopFailure = null;
+    if (isSameStop(entry, error.residentStop)) markFailed(entry, entry.revision, error);
   }
   async function isolate(entry, operation) {
     const revision = entry.revision;
@@ -445,10 +470,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         entry.revision++; // 同じ内容での保存でも、再試行より前に始まった処理の古い失敗を採用しない。内容が変わって既に進めていても、改訂は比べるだけなので二重に進めて害は無い。
         retry(entry, { keepStopFailure: true });
       }
+      // 定義の保存の印。停止を待つ間の保存を、停止の失敗の側で見分ける（同じ内容での保存は、改訂番号が進まないことがある）。
+      if (next && (entry.record.id === retryId || JSON.stringify(next) !== JSON.stringify(entry.desired))) entry.saveCount = (entry.saveCount || 0) + 1;
       setDesired(entry, next);
     }
     return enqueue(async () => {
-      if (closed || !validDefinitions) return;
+      // 定義を読めず調停できないときは、引き継いだ停止の失敗をここで状態に出す。
+      if (closed || !validDefinitions) { for (const entry of entries.values()) reportHeldStopFailure(entry); return; }
       // 復元は遅い（プロセス表の取得を含む）。復元を1件も始める前に、全定義の entry を登録する。
       // 復元が済むまでの entry は restoring として見せ、停止・再開は受け付けない（画面もボタンを押せなくしている）。
       for (const agent of agents) {
@@ -603,6 +631,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.published = JSON.stringify(entry.record); // 停止要求はプロセス終了待ちより前に永続化した。通知の失敗は保存の結果と分ける。
     publishSafe(entry);
     const revision = entry.revision;
+    const saveCount = entry.saveCount;
+    const stopCount = entry.record.stopCount;
     return enqueue(async () => {
       if (!entry.desired || !await recoverOwnership(entry)) return; // 保存済みの要求は、復元できたあとの周期で実行される。定義が無くなっていたら、手放す処理に任せる。
       try {
@@ -615,8 +645,16 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       } catch (error) {
         // 待ちの途中で定義が無くなったものは、失敗を呼び出し元へ返さない（ペインは手放しの通知で伝わる）。ログは残す。
         if (!entry.desired) { console.warn('Resident operation after deletion:', error.message); return; }
-        // 停止の失敗は、周期の確認と同じ形（stop-failed の異常）で、応答を返す前に状態へ反映する（改訂が変わっていれば、あとの調停に任せる）。
-        if (stopped) markFailed(entry, revision, error);
+        // 停止の終了を待つ間に定義が保存され、同じ停止の要求が続いていれば、後ろに並んだ保存の調停へ引き継ぎ、結果で返す。
+        // 失敗は持っておき、調停がやり直しに進めないまま打ち切られたら、状態に出す（reportHeldStopFailure）。
+        if (stopped && entry.saveCount !== saveCount && isSameStop(entry, error.residentStop)) {
+          console.warn('Resident stop superseded by a save:', error.message);
+          entry.heldStopFailure = error;
+          return { superseded: true };
+        }
+        // 停止の失敗は、周期の確認と同じ形（stop-failed の異常）で、応答を返す前に状態へ反映する。
+        // あとから別の停止の要求を受け付けていれば、その要求の停止に任せる。
+        if (stopped && entry.record.stopCount === stopCount) markFailed(entry, revision, error);
         throw error;
       }
     });

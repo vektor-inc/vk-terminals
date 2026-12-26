@@ -1105,3 +1105,118 @@ for (const supported of [true, false]) {
     expect(win.locator('.resident-card').text()).not.toContain('担当役割');
   });
 }
+
+// #744（A174）: 停止を待つ間に定義を保存し、最初の停止の失敗がやり直しへ引き継がれた（応答の行に stopSuperseded）ときは、状態の通知だけで案内する。
+describe('A174: やり直しへ引き継がれた停止', () => {
+  const superseded = state => [{ id: 'f1', stopped: true, ...state, stopSuperseded: true }];
+  async function pendingStop(win) {
+    await mountRunningFake(win);
+    await fakeToggle(win).click();
+    await apply(win, { status: 'running', stopped: true, termId: 't9' });
+  }
+  const respond = async (win, state) => {
+    win.fake.calls.resolve['resident-agents:stop'](superseded(state));
+    await expect.poll(() => win.fake.mount.isOperating('f1')).toBe(false);
+  };
+  const failureHidden = win => win.locator('#fake-sidebar-root .resident-card-failure').hidden();
+  const failed = { status: 'error', stopped: true, termId: 't9', reason: 'stop-failed', error: STOP_FAILED_TEXT };
+  const done = { status: 'stopped', stopped: true, termId: null };
+
+  test('応答が先: 失敗を表示も読み上げもせず、やり直しで止まったら一度だけ「停止しました」', async t => {
+    const win = fixture(t);
+    await pendingStop(win);
+    await respond(win, { status: 'running', termId: 't9' });
+    expect(failureHidden(win)).toBe(true);
+    await flushAnnounce(win, 'MARK-S1');
+    expect(await stopFailedSentences(win)).toEqual([]);
+    expect(stoppedCount(win)).toBe(0);
+    await apply(win, done);
+    await apply(win, done);
+    await flushAnnounce(win, 'MARK-S1B');
+    expect(stoppedCount(win)).toBe(1);
+  });
+
+  test('応答が先: やり直しも失敗したら、状態の理由の文だけで案内する', async t => {
+    const win = fixture(t);
+    await pendingStop(win);
+    await respond(win, { status: 'running', termId: 't9' });
+    await apply(win, failed);
+    await expect.poll(() => win.locator('#fake-sidebar-root .resident-card-sub').text()).toBe(STOP_FAILED_TEXT);
+    expect(failureHidden(win)).toBe(true);
+    await flushAnnounce(win, 'MARK-S2');
+    expect(await stopFailedSentences(win)).toEqual(['Fakeを停止できませんでした']);
+  });
+
+  test('応答の行が停止中でペインが残る形（内容を変えた保存）でも、失敗を出さず、止まったら一度だけ「停止しました」', async t => {
+    const win = fixture(t);
+    await pendingStop(win);
+    await respond(win, { status: 'stopped', termId: 't9' });
+    expect(failureHidden(win)).toBe(true);
+    await flushAnnounce(win, 'MARK-S1C');
+    expect(await stopFailedSentences(win)).toEqual([]);
+    expect(stoppedCount(win)).toBe(0);
+    await apply(win, done);
+    await flushAnnounce(win, 'MARK-S1D');
+    expect(stoppedCount(win)).toBe(1);
+  });
+
+  test('やり直しの成功の通知が応答より先でも、「停止しました」は一度だけ', async t => {
+    const win = fixture(t);
+    await pendingStop(win);
+    await apply(win, done);
+    await respond(win, done);
+    await apply(win, done);
+    await flushAnnounce(win, 'MARK-S3');
+    expect(stoppedCount(win)).toBe(1);
+    expect(await stopFailedSentences(win)).toEqual([]);
+    expect(failureHidden(win)).toBe(true);
+  });
+
+  test('やり直しの失敗の通知が応答より先でも、案内は状態の理由の文の1回だけ', async t => {
+    const win = fixture(t);
+    await pendingStop(win);
+    await apply(win, failed);
+    await respond(win, failed);
+    expect(failureHidden(win)).toBe(true);
+    await flushAnnounce(win, 'MARK-S4');
+    expect(await stopFailedSentences(win)).toEqual(['Fakeを停止できませんでした']);
+  });
+
+  test('応答のあとに再開・削除されたら、あとの停止の完了を読み上げない', async t => {
+    const win = fixture(t);
+    await pendingStop(win);
+    await respond(win, { status: 'running', termId: 't9' });
+    await apply(win, { status: 'starting', stopped: false, termId: 't9' });
+    await apply(win, done);
+    await flushAnnounce(win, 'MARK-S5');
+    expect(stoppedCount(win)).toBe(0);
+    const second = fixture(t);
+    await pendingStop(second);
+    await respond(second, { status: 'running', termId: 't9' });
+    await apply(second, { ...done, deleted: true });
+    await apply(second, done);
+    await flushAnnounce(second, 'MARK-S6');
+    expect(stoppedCount(second)).toBe(0);
+  });
+
+  test('応答より先に再開・削除が届いていたら、失敗も「停止しました」も出さない', async t => {
+    const win = fixture(t);
+    await pendingStop(win);
+    const resumed = { status: 'starting', stopped: false, termId: 't9' };
+    await apply(win, resumed);
+    await respond(win, resumed);
+    expect(failureHidden(win)).toBe(true);
+    await apply(win, done);
+    await flushAnnounce(win, 'MARK-S7');
+    expect(stoppedCount(win)).toBe(0);
+    expect(await stopFailedSentences(win)).toEqual([]);
+    const second = fixture(t);
+    await pendingStop(second);
+    await apply(second, { ...done, deleted: true });
+    second.fake.calls.resolve['resident-agents:stop']([]);
+    await expect.poll(() => second.fake.mount.isOperating('f1')).toBe(false);
+    await flushAnnounce(second, 'MARK-S8');
+    expect(stoppedCount(second)).toBe(0);
+    expect(await stopFailedSentences(second)).toEqual([]);
+  });
+});

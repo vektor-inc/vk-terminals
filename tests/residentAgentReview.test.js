@@ -198,3 +198,14 @@ test('A7: 途中・上限超過・壊れた候補が混じると既存IDを上�
     assert.equal(ownedCodexConversation(10, execute), null);
   }
 });
+
+test('A174: 停止がやり直しへ引き継がれたことを、対象の常駐の状態に付けて画面へ返す', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const handle = source.slice(source.indexOf('async function handleResidentCommand('), source.indexOf("ipcMain.handle('resident-agents:stop'"));
+  const run = result => vm.runInNewContext(handle + "\nhandleResidentCommand({}, 'stop', 'one');", {
+    process: { platform: 'darwin' }, assertResidentDefinitionSender: () => {}, residentPaneWatch: { panes: () => [] },
+    residentRuntime: { stop: async () => result, states: () => [{ id: 'one' }, { id: 'two' }] },
+  });
+  assert.deepEqual((await run({ superseded: true })).map(state => state.stopSuperseded === true), [true, false]);
+  assert.deepEqual((await run(undefined)).map(state => 'stopSuperseded' in state), [false, false]);
+});

@@ -2243,3 +2243,26 @@ for (const [label, outcome, notice] of [['Enter の後の受理確認中', 'deli
     f.view.setVisible(false);
   });
 }
+
+for (const [label, action, stopped] of [['非表示にして一時停止', 'dismiss', true], ['非表示にして再開', 'dismiss', false], ['再依頼して一時停止', 'retry', true]]) {
+  test(`#817 まとめて届いた発言の後の1件を${label}しても、先の発言の「最後の応答を読む」は開いたまま残る`, async t => {
+    const real = realRoom(t); const id = await real.post('@ハル 1件目');
+    await real.post('@ハル 2件目', id);
+    await real.room.pump(); real.state.response = 'missing'; await real.room.pump();
+    if (!stopped) assert.equal((await real.room.pause(id)).ok, true);
+    const f = fixture(); await openReal(f, real);
+    const details = () => f.nodes.filter(n => n.tag === 'details' && byClass(f, 'resident-room-messages').contains(n));
+    assert.equal(details().length, 2);
+    const [first] = details(); first.open = true;
+    const { deliveries } = (await real.room.readFull(id)).thread;
+    assert.equal(deliveries[0].noReply.nonce, deliveries[1].noReply.nonce);
+    assert.equal((await real.room.responseAction({ threadId: id, seq: 2, residentId: 'haru', action })).ok, true);
+    f.view.refresh(); await pause(); await serve(f, real, 'resident-room:list'); await serve(f, real, 'resident-room:read');
+    assert.deepEqual(details(), [first]);
+    f.view.refresh(); await pause(); await serve(f, real, 'resident-room:list');
+    await operateReal(f, real, stopped);
+    assert.deepEqual(details(), [first]);
+    assert.equal(first.open, true);
+    f.view.setVisible(false);
+  });
+}

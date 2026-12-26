@@ -1316,8 +1316,9 @@
       if (selected === null && result?.ok) renderNew();
       if (current?.id !== id) return;
       const saved = new Map((snapshot?.thread.messages || []).map(message => [message.seq, message]));
-      // 応答を開けるかは会話ログから分かる値で、操作の応答には無い。同じ宛先・同じ nonce の分だけ、画面の値を引き継ぐ。
-      const responseKey = d => JSON.stringify([d.to, d.noReply.nonce]);
+      // 応答を開けるかは会話ログから分かる値で、操作の応答には無い。同じ配達項目・同じ観測票の分だけ、画面の値を引き継ぐ。
+      // まとめて届いた発言は宛先と nonce が同じになるため、配達項目の key（スレッド内で一意）で見分ける。
+      const responseKey = d => JSON.stringify([d.key, d.noReply.nonce]);
       const opened = new Map((current.deliveries || []).filter(d => d.noReply).map(d => [responseKey(d), d]));
       const deliveries = snapshot?.thread.deliveries?.map(d => {
         const held = d.noReply && opened.get(responseKey(d));

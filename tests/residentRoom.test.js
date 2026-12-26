@@ -602,7 +602,9 @@ test('#817 再開: 未配達だった発言は届けず、再開後の投稿は�
   const f = roomFixture(t);
   const posted = await post(f, f.resident('ueki', 'Ueki'), '@和田 お願い');
   await f.room.pause(posted.thread);
-  assert.deepEqual(await f.room.resume(posted.thread), { ok: true, thread: posted.thread, stopped: false });
+  const { snapshot, ...resumed } = await f.room.resume(posted.thread);
+  assert.deepEqual(resumed, { ok: true, thread: posted.thread, stopped: false });
+  assert.equal(snapshot.thread.stopped, false);
   await f.room.pump();
   assert.equal(f.state.delivered.length, 0);
   assert.equal(f.files && (await f.room.readFull(posted.thread)).thread.deliveries[0].reason, 'thread-stopped');
@@ -1329,6 +1331,55 @@ test('要返事: 停止再開は件数だけ変え、常駐の削除は終了を
   await askUser(f, 'wada', '質問2', id); await f.room.pause(id); assert.equal(await waits(f, id), 1);
   await f.room.close(); f.room = f.make(); assert.equal(await waits(f, id), 1);
 });
+// 一時停止・再開の応答に載せる状態は、直後の一覧・本文の読み取りと同じでなければならない。
+async function operateAndCompare(f, operation, id) {
+  const result = await f.room[operation](id);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.snapshot.summary, (await f.room.list()).threads.find(item => item.id === id), `${operation} の一覧の行`);
+  assert.deepEqual(result.snapshot.thread, (await f.room.readFull(id)).thread, `${operation} の本文`);
+  return result.snapshot;
+}
+
+test('#817 一時停止・再開の応答: 配達待ちを打ち切った状態を返し、読み直しと一致する', async t => {
+  const f = roomFixture(t);
+  f.state.gate.wada = { ok: false, reason: 'busy', message: '処理中' };
+  const { thread: id } = await post(f, f.human, '@和田 お願い');
+  await f.room.pump();
+  f.state.time += 10 * 60 * 1000;
+  assert.equal((await f.room.list()).threads[0].deliveryWaitCount, 1);
+  const paused = await operateAndCompare(f, 'pause', id);
+  assert.equal(paused.summary.deliveryWaitCount, 0);
+  assert.deepEqual([paused.thread.deliveries[0].state, paused.thread.deliveries[0].reason, paused.thread.deliveries[0].waitChecked], ['dropped', 'thread-stopped', undefined]);
+  // すでにその状態でも、画面が合わせられるように状態を返す。
+  await operateAndCompare(f, 'pause', id);
+  await operateAndCompare(f, 'resume', id);
+});
+
+test('#817 一時停止・再開の応答: 配達の処理中の項目は、打ち切った項目と区別して返す', async t => {
+  const f = roomFixture(t);
+  const { thread: id } = await post(f, f.human, '@和田 お願い');
+  let paused, resumed;
+  f.state.outcome = async () => { paused = await operateAndCompare(f, 'pause', id); resumed = await operateAndCompare(f, 'resume', id); return { status: 'delivered' }; };
+  await f.room.pump();
+  assert.deepEqual([paused.thread.deliveries[0].state, paused.thread.deliveries[0].reason], ['sending', undefined]);
+  assert.equal(resumed.thread.deliveries[0].state, 'sending');
+});
+
+test('#817 一時停止・再開の応答: 上限で未配達の返信を打ち切ると、要返事を戻した状態を返す', async t => {
+  const f = roomFixture(t, { rounds: 3 });
+  const { thread: id } = await post(f, f.resident('ueki', 'Ueki'), '@和田 相談');
+  for (let i = 0; i < 5; i++) await post(f, f.resident('ueki', 'Ueki'), '@和田 往復', id);
+  await f.room.post({ author: f.resident('wada', '和田'), threadId: id, text: '質問', awaitUserReply: true });
+  await post(f, f.human, '回答', id);
+  const question = thread => thread.messages.find(message => message.awaitUserReply).userReplyState;
+  const before = (await f.room.readFull(id)).thread;
+  assert.deepEqual([before.limitReached, before.replyCount, question(before)], [true, 0, 'answered']);
+  const paused = await operateAndCompare(f, 'pause', id);
+  assert.deepEqual([paused.summary.replyCount, question(paused.thread)], [1, 'waiting']);
+  const resumed = await operateAndCompare(f, 'resume', id);
+  assert.deepEqual([resumed.summary.replyCount, question(resumed.thread)], [1, 'waiting']);
+});
+
 test('要返事: 上限後にも質問でき、待つ相手への返事だけ届き、往復件数は増えない', async t => {
   const f = roomFixture(t, { rounds: 3 });
   const { thread: id } = await post(f, f.resident('wada', '和田'), '@安藤 一往復目');

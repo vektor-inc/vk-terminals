@@ -102,6 +102,16 @@ test('停止中の常駐・停止スレッドでは頼み直せない。IDと発
   f.state.stopped = false; await f.room.pause(id); assert.equal((await f.action(id, 1, 'retry')).ok, false);
 });
 
+test('#817 一時停止・再開の応答は、頼み直しの可否を読み直しと同じ内容で返す', async t => {
+  const f = fixture(t); const id = (await f.post('@ハル 相談')).thread; await f.room.pump(); f.state.result = 'missing'; await f.room.pump();
+  for (const [operation, allowed] of [['pause', false], ['resume', true]]) {
+    const { snapshot } = await f.room[operation](id);
+    assert.equal(tickets(snapshot.thread)[0].retryAllowed, allowed);
+    assert.deepEqual(snapshot.thread, await f.read(id));
+    assert.deepEqual(snapshot.summary, (await f.room.list()).threads[0]);
+  }
+});
+
 test('Enter より前に受付した投稿は配達後まで保存が遅れても解決に使わない', async t => {
   const f = fixture(t); const id = (await f.post('@ハル 相談')).thread;
   let posting, saved = false;

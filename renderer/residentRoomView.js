@@ -997,6 +997,16 @@
       line.append(body, side); article.append(meta, line, notes);
       return entry;
     }
+    // 発言のうち、状態が変わると描き直す部分。initial は配達待ちの変化を読み上げない指定。
+    function renderMessageState(entry, message, thread, initial) {
+      renderMessageImages(entry, message, thread.id);
+      renderReply(entry, message, thread);
+      renderNoReply(entry, message, thread);
+      renderDeliveryWait(entry, message, thread, initial);
+      const unrouted = message.author.kind === 'human' && !(message.mentions || []).length;
+      const notes = unrouted ? ['宛先がないため、記録だけ残しました。'] : M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
+      if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', unrouted ? 'resident-room-unrouted' : '', n))); entry.noteKey = key; }
+    }
     // 区切りは後から付け外しするため、描画のたびに並び全体から連続を判定し直す。
     function markContinued(thread) {
       const bySeq = new Map(thread.messages.map(message => [String(message.seq), message]));
@@ -1046,13 +1056,7 @@
           previousDay = day;
           continue;
         }
-        renderMessageImages(entry, message, thread.id);
-        renderReply(entry, message, thread);
-        renderNoReply(entry, message, thread);
-        renderDeliveryWait(entry, message, thread, !entry.waitInitialized); entry.waitInitialized = true;
-        const unrouted = message.author.kind === 'human' && !(message.mentions || []).length;
-        const notes = unrouted ? ['宛先がないため、記録だけ残しました。'] : M.deliveryNotes(message, thread.deliveries); const key = notes.join('\n');
-        if (key !== entry.noteKey) { entry.notes.replaceChildren(...notes.map(n => el('p', unrouted ? 'resident-room-unrouted' : '', n))); entry.noteKey = key; }
+        renderMessageState(entry, message, thread, !entry.waitInitialized); entry.waitInitialized = true;
         limited ||= (message.mentions || []).some(m => m.status === 'limit-reached'); previousDay = day;
       }
       current = thread;
@@ -1296,13 +1300,19 @@
       if (visible && generation === token) renderComposer();
       requestRefresh();
     }
-    // 読み直しを待たず、成功した一時停止・再開を、保持している一覧の行と本文へ反映する。
-    function applyPause(id, stopped) {
-      threads = threads.map(thread => thread.id === id ? { ...thread, stopped } : thread);
-      renderList();
+    // 読み直しを待たず、成功した一時停止・再開の確定した状態へ、保持している一覧の行と本文を合わせる。
+    function applyPause(id, stopped, snapshot) {
+      threads = threads.map(thread => thread.id !== id ? thread : snapshot?.summary || { ...thread, stopped });
+      syncSidebar(); renderList();
+      if (selected === null && result?.ok) renderNew();
       if (current?.id !== id) return;
-      current.stopped = stopped;
-      for (const item of current.messages) renderReply(messageNodes.get(item.seq), item, current);
+      const saved = new Map((snapshot?.thread.messages || []).map(message => [message.seq, message]));
+      // 添付と作業ペインは画面の値を残す。画面にまだ無い発言は、続く読み直しで足す。
+      current = { ...current, ...snapshot?.thread, stopped,
+        messages: current.messages.map(held => saved.has(held.seq) ? { ...saved.get(held.seq), attachments: held.attachments, workPane: held.workPane } : held) };
+      for (const message of current.messages) {
+        if (!message.workPane) renderMessageState(messageNodes.get(message.seq), message, current, !visible);
+      }
     }
     async function changePause(pause) {
       const id = selected;
@@ -1314,7 +1324,7 @@
       // 一時停止で断られた送信の失敗は、再開したら残さない。
       if (!response.ok) actionFailures.set(id, response.message); else if (!pause) failures.delete(id);
       // 成功より前に始まった一覧・本文の応答は、古い状態のため使わない。
-      if (response.ok) { pauseRevision++; applyPause(id, pause); }
+      if (response.ok) { pauseRevision++; applyPause(id, pause, response.snapshot); }
       // しまっている間に済んだ操作も、開き直した直後の入力欄へ反映する。
       if (selected === id && current?.id === id) renderComposer();
       if (response.ok) announce(pause ? 'スレッドを一時停止しました' : 'スレッドを再開しました');

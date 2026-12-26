@@ -19,6 +19,7 @@ function fixture(saved = null, overrides = {}) {
     const node = { tag, className: '', textContent: '', children: [], attrs: {}, dataset: {}, style: {}, listeners: {}, value: '', hidden: false,
       classList: { add() {}, remove() {}, toggle(name, force) { (node.toggled ||= {})[name] = force; } },
       contains(target) { return this === target || this.children.some(child => child.contains(target)); },
+      get childNodes() { return [...this.children]; },
       append(...items) { for (const item of items) { if (item.parentNode) item.parentNode.children = item.parentNode.children.filter(n => n !== item); item.parentNode = this; this.children.push(item); } },
       prepend(item) { item.parentNode = this; this.children.unshift(item); },
       replaceChildren(...items) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...items); },
@@ -1988,6 +1989,86 @@ for (const [label, moved] of [['表示中のスレッド', false], ['別のス�
     f.view.setVisible(false);
   });
 }
+
+// 一時停止・再開の応答に載る、保存後の状態。一覧の行と本文を同じ内容にする。
+const savedState = (stopped, body, summary = {}) => ({ ok: true, thread: 'a', stopped,
+  snapshot: { summary: { ...listing.threads[0], stopped, ...summary }, thread: { ...thread('a'), ...body, stopped } } });
+// 本文と一覧の応答を保留したまま、操作の応答だけを返す。
+async function operate(f, stopped, response) {
+  const clicking = actionItems(f)[0].fire('click'); await pause();
+  await answerNamed(f, stopped ? 'resident-room:pause' : 'resident-room:resume', response); await clicking;
+  assert.deepEqual(f.pending.map(item => item.name), ['resident-room:read']);
+}
+const byExactClass = (f, name) => f.nodes.filter(n => n.className === name && n.parentNode);
+const message = { seq: 1, at: 1, author: { kind: 'human' }, text: '@ハル 相談', mentions: [{ id: 'r', name: 'ハル', status: 'queued' }] };
+const delivery = extra => ({ kind: 'message', seq: 1, to: 'r', residentName: 'ハル', at: 0, ...extra });
+
+test('#817 一時停止の成功で、本文を待たずに配達待ちの案内と件数を外し、届けない理由を出す', async () => {
+  const waiting = { messages: [message], deliveries: [delivery({ state: 'unread', waitChecked: true, waitReason: 'busy' })] };
+  const f = fixture(); await openWithHeldRead(f, false, waiting);
+  const data = { ...listing, threads: listing.threads.map(item => item.id === 'a' ? { ...item, deliveryWaitCount: 1 } : item) };
+  const auto = byClass(f, 'resident-room-delivery-auto');
+  assert.equal(auto.hidden, false);
+  await operate(f, true, savedState(true, { messages: [message], deliveries: [delivery({ state: 'dropped', reason: 'thread-stopped' })] }, { deliveryWaitCount: 0 }));
+  assert.equal(auto.hidden, true);
+  assert.equal(rowOf(f, 'a').children[6].hidden, true);
+  assert.ok(byClass(f, 'resident-room-message').contains(f.nodes.find(n => n.textContent === '@ハル はスレッドを一時停止したため届いていません')));
+  assert.equal(data.threads[0].deliveryWaitCount, 1);
+  f.view.setVisible(false);
+});
+
+test('#817 再開の成功で、本文を待たずに配達の処理中の発言へ配達待ちを戻す', async () => {
+  const f = fixture(); await openWithHeldRead(f, true, { messages: [message], deliveries: [delivery({ state: 'sending' })] });
+  await operate(f, false, savedState(false, { messages: [message], deliveries: [delivery({ state: 'unread', waitChecked: true, waitReason: 'busy' })] }, { deliveryWaitCount: 1 }));
+  assert.equal(byClass(f, 'resident-room-delivery-auto').hidden, false);
+  assert.equal(rowOf(f, 'a').children[6].textContent, '配達待ち 1');
+  f.view.setVisible(false);
+});
+
+test('#817 上限に達したスレッドは、一時停止と再開の確定した要返事へ本文を待たずに合わせる', async () => {
+  const note = state => ({ seq: 1, at: 1, author: { kind: 'resident', id: 'r', name: 'ハル' }, text: '質問', mentions: [], awaitUserReply: true, userReplyState: state });
+  const limit = { limitReached: true, maxRounds: 10 };
+  const f = fixture(); await openWithHeldRead(f, false, { ...limit, messages: [note('answered')], replyCount: 0 });
+  const form = f.nodes.find(n => n.tag === 'form');
+  const has = text => byClass(f, 'resident-room-messages').children.some(article => article.contains(f.nodes.find(n => n.textContent === text && article.contains(n))));
+  assert.equal(form.hidden, true);
+  const restored = { ...limit, messages: [note('waiting')], replyCount: 1 };
+  await operate(f, true, savedState(true, restored, { replyCount: 1 }));
+  assert.equal(has('返事済み'), false);
+  assert.equal(has('あなたの返事を待っています'), true);
+  assert.equal(rowOf(f, 'a').children[4].textContent, '要返事 1');
+  await operate(f, false, savedState(false, restored, { replyCount: 1 }));
+  assert.equal(form.hidden, false);
+  assert.equal(has('ハルに返事を書く'), true);
+  assert.equal(byClass(f, 'resident-room-band').children[0].textContent, '常駐同士の会話は終了しました。要返事のある常駐への返事は届きます。');
+  f.view.setVisible(false);
+});
+
+test('#817 一時停止と再開の成功で、本文を待たずに「もう一度返事を頼む」の可否を切り替える', async () => {
+  const ticket = retryAllowed => delivery({ state: 'delivered', retryAllowed, retryReason: retryAllowed ? '' : '頼み直せません', noReply: { state: 'missing', attempt: 1, nonce: 'n', requestedAt: 1 } });
+  const body = retryAllowed => ({ messages: [message], deliveries: [ticket(retryAllowed)] });
+  const f = fixture(); await openWithHeldRead(f, false, body(true));
+  const retry = f.nodes.find(n => n.tag === 'button' && n.dataset.responseRetry);
+  assert.equal(retry.attrs['aria-disabled'], undefined);
+  await operate(f, true, savedState(true, body(false)));
+  assert.equal(retry.attrs['aria-disabled'], 'true');
+  await operate(f, false, savedState(false, body(true)));
+  assert.equal(retry.attrs['aria-disabled'], undefined);
+  f.view.setVisible(false);
+});
+
+test('#817 操作の応答に含めない添付と、画面にまだ無い発言の扱いを保つ', async () => {
+  const image = { id: 'i', name: 'screen.png' };
+  const f = fixture(); await openThread(f, listing, { ...thread('a'), messages: [{ ...message, attachments: [image] }] });
+  const tiles = () => byExactClass(f, 'settings-secondary-button resident-room-sent-image').length;
+  assert.equal(tiles(), 1);
+  await answerNamed(f, 'resident-room:attachment-image', { ok: true, data: 'data:image/png;base64,AA==' });
+  f.view.refresh(); await pause(); await answer(f, 'resident-room:list', listing);
+  await operate(f, true, savedState(true, { messages: [message, { ...message, seq: 2, text: '新しい発言' }] }));
+  assert.equal(tiles(), 1);
+  assert.equal(f.nodes.filter(n => n.tag === 'article' && n.parentNode).length, 1);
+  f.view.setVisible(false);
+});
 
 test('#817 新しい相談へ移った後に削除が成功したら、続きの候補からも消す', async () => {
   const f = fixture(); await openThread(f);

@@ -492,7 +492,10 @@ async function roomWithHeldDecode(t) {
 test('#817 画像の復号を待つ間も、一時停止と投稿と再開は進み、下書きは確定する', async t => {
   const r = await roomWithHeldDecode(t);
   const { importing } = await r.startHeld();
-  assert.equal((await r.app.room.pause(r.id)).ok, true);
+  const paused = await r.app.room.pause(r.id);
+  assert.equal(paused.ok, true);
+  // 応答は添付の読み取りを待たないため、添付の欄を持たない。
+  assert.ok(paused.snapshot.thread.messages.every(message => message.attachments === undefined || message.attachments.length === 0));
   assert.equal((await r.app.room.resume(r.id)).ok, true);
   assert.equal((await r.app.room.post({ author: { kind: 'human' }, threadId: r.id, text: '追記' })).ok, true);
   r.held.release();

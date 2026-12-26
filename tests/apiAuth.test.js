@@ -364,3 +364,14 @@ test('evaluateTokenRegistration: トークン未指定（空文字）も認証�
   assert.equal(result.authorized, false);
   assert.equal(result.redirectLocation, null);
 });
+
+test('端末の登録の世代は、トークンごとに変わり、認証には使えない', () => {
+  const auth = require('../utils/apiAuth');
+  const token = 'a'.repeat(64);
+  const generation = auth.deriveRegistrationGeneration(token);
+  assert.match(generation, /^[a-f0-9]{64}$/);
+  assert.notEqual(generation, auth.deriveRegistrationGeneration('b'.repeat(64)));
+  assert.notEqual(generation, auth.deriveCookieToken(token));
+  assert.equal(auth.deriveRegistrationGeneration(''), '');
+  assert.equal(auth.isAuthorizedRequest({ headers: { authorization: `Bearer ${generation}` } }, token), false);
+});

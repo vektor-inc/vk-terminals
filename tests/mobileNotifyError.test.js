@@ -192,3 +192,16 @@ test('handleNotifyStopClick: 先頭と成功時の2か所だけで消し、順�
     'setNotifyLive("通知を停止しました")'
   );
 });
+
+test('登録済みの端末で開いたとき、既存の購読だけを送り直す（ボタンを押し直さない）', async () => {
+  const vm = require('node:vm');
+  for (const existing of [{ toJSON: () => ({ endpoint: 'e' }) }, null]) {
+    const calls = [];
+    const context = vm.createContext({ getExistingPushSubscription: async () => existing, fetch: async (url, options) => calls.push([url, options.body]) });
+    vm.runInContext(`var pushReconfirm; function reconfirmPushSubscription() ${extractFunctionSource(js, 'function reconfirmPushSubscription()').replace(/^[^{]*/, '')}`, context);
+    context.reconfirmPushSubscription();
+    await context.pushReconfirm;
+    assert.deepEqual(calls, existing ? [['/api/push-subscribe', '{"subscription":{"endpoint":"e"}}']] : []);
+  }
+  assert.match(js, /if \(notifyCard\) \{\s*refreshNotifyCard\(\);\s*reconfirmPushSubscription\(\);/);
+});

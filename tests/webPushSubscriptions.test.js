@@ -226,3 +226,15 @@ test('isExpiredSubscriptionStatus: それ以外のステータス・非数値は
   assert.equal(isExpiredSubscriptionStatus(undefined), false);
   assert.equal(isExpiredSubscriptionStatus('404'), false);
 });
+
+test('登録の世代: 利用者の入力からは取らず、保存の読み込みでは残し、形の合わない値では選ばない', () => {
+  const push = require('../utils/webPushSubscriptions');
+  const raw = { endpoint: 'https://push.example.com/a', registration: 'c'.repeat(64),
+    keys: { p256dh: Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 1)]).toString('base64url'), auth: Buffer.alloc(16, 2).toString('base64url') } };
+  assert.equal('registration' in push.normalizeSubscription(raw), false);
+  assert.equal(push.normalizeStoredSubscription(raw).registration, raw.registration);
+  assert.equal('registration' in push.normalizeStoredSubscription({ ...raw, registration: 'x' }), false);
+  assert.equal(push.normalizeStoredSubscription({ ...raw, endpoint: 1 }), null);
+  assert.deepEqual(push.selectRegisteredSubscriptions([raw, { endpoint: 'b' }], raw.registration), [raw]);
+  for (const generation of ['', undefined, 'x']) assert.deepEqual(push.selectRegisteredSubscriptions([raw, { endpoint: 'b' }], generation), []);
+});

@@ -231,3 +231,36 @@ test('利用者以外の発言数を持たない古い索引は、本文から�
   assert.equal((await files.loadIndex()).threads[0].otherCount, 1);
   await files.close();
 });
+
+test('認証: 配下の未知のパスやメソッドも、登録を先に確かめる', async t => {
+  const f = await fixture(t);
+  for (const [route, method] of [['unknown', 'GET'], ['', 'GET'], ['threads/extra', 'GET'], ['threads', 'POST'], ['thread', 'DELETE'], ['image', 'PUT'], ['unknown', 'OPTIONS']]) {
+    const response = await f.get(route, {}, method);
+    assert.equal(response.status, 403, `${method} ${route}`);
+  }
+  assert.equal(f.state.reads, 0);
+  assert.equal((await f.get('unknown')).status, 404);
+  assert.equal((await f.get('threads', undefined, 'POST')).status, 405);
+});
+
+test('返事の投稿が無いときの文: 本体が頼んでいる最中でなければ、次にすることを添える', async t => {
+  const NoReply = require('../utils/residentRoomNoReply');
+  const visible = NoReply.visible;
+  NoReply.visible = () => true;
+  t.after(() => { NoReply.visible = visible; });
+  const states = [{ state: 'queued' }, { state: 'watching' }, { state: 'unknown' }, { state: 'missing', attempt: 2 }, { state: 'missing', attempt: 1 }];
+  const thread = { id: 'x', title: 't', deliveries: states.map(noReply => ({ kind: 'message', seq: 1, residentName: 'ミナト', noReply })),
+    messages: [{ seq: 1, at: 1, author: { kind: 'human' }, text: 'a', mentions: [] }] };
+  const handle = createRoomHttp({ room: { readWindow: async () => ({ ok: true, thread, messageCount: 1, otherCount: 0 }) }, listDefinitions: () => null, getToken: () => TOKEN });
+  let body;
+  await handle({ method: 'GET', headers: { cookie: registeredCookie(TOKEN) } }, { writeHead() {}, end: text => { body = JSON.parse(text); } },
+    new URL('http://127.0.0.1/api/resident-room/thread?id=00000000-0000-4000-8000-000000000001'));
+  const next = 'パソコンの相談ルームで確認してください。';
+  assert.deepEqual(body.messages[0].noReply, [
+    'ミナトに、返事の投稿をもう一度頼みました。',
+    'ミナトに、返事の投稿をもう一度頼みました。',
+    `ミナトの応答を確認できませんでした。${next}`,
+    `もう一度頼みましたが、返事が投稿されていません（2 回目）。${next}`,
+    `ミナトの応答は終わりましたが、返事が投稿されていません。${next}`,
+  ]);
+});

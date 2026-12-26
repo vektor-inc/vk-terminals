@@ -57,7 +57,19 @@
   var viewer = el("div", "mroom-viewer");
   var viewerClose = button("mroom-button", "閉じる", function () { history.back(); });
   var viewerImage = el("img", "mroom-viewer-image");
-  viewer.append(viewerClose, viewerImage);
+  var viewerState = el("div", "mroom-viewer-state");
+  var viewerText = el("p", "");
+  viewerText.setAttribute("role", "status");
+  var viewerRetry = button("mroom-button", "もう一度読み込む", function () {
+    var src = viewerImage.getAttribute("src");
+    viewerImage.removeAttribute("src");
+    loadViewerImage(src);
+    viewerClose.focus();
+  });
+  viewerState.append(viewerText, viewerRetry);
+  viewerImage.addEventListener("load", function () { if (viewerImage.hasAttribute("src")) showViewerState("loaded"); });
+  viewerImage.addEventListener("error", function () { if (viewerImage.hasAttribute("src")) showViewerState("failed"); });
+  viewer.append(viewerClose, viewerState, viewerImage);
   viewer.hidden = true;
   root.append(head, banner, scroller, foot, live, viewer);
   foot.hidden = true;
@@ -68,6 +80,7 @@
   var shown = null; // いま描いている段（null はトップ）
   var notice = ""; // 一覧に 1 回だけ出す知らせ
   var pending = null; // 画像の拡大を閉じてから移る先
+  var closingImage = false; // 登録が無くなり、画像の拡大から戻っている途中
   var stopped = false, timer = null, running = false;
   var threadRows = new Map();
 
@@ -95,6 +108,23 @@
     saveRead(marks);
   }
 
+  // ─── 拡大画像 ─────────────────────────────────────────────────────────────
+  function showViewerState(state) {
+    viewerImage.hidden = state !== "loaded";
+    viewerState.hidden = state === "loaded" || state === "";
+    setText(viewerText, state === "loading" ? "読み込んでいます…" : (state === "failed" ? "画像を読み込めませんでした。" : ""));
+    viewerRetry.hidden = state !== "failed";
+  }
+  function loadViewerImage(src) {
+    showViewerState("loading");
+    viewerImage.src = src;
+  }
+  function closeViewerImage() {
+    viewerImage.removeAttribute("src");
+    viewerImage.alt = "";
+    showViewerState("");
+  }
+
   // ─── 取得 ─────────────────────────────────────────────────────────────────
   // 返す problem は offline（つながらない）・failed（読めない）・unregistered・deleted・owned-elsewhere・auth。
   async function request(path) {
@@ -103,7 +133,8 @@
     try {
       var response = await fetch(API + path, { cache: "no-store", signal: controller.signal });
       if (response.status === 401) return { problem: "auth" };
-      if (response.status === 403) return { problem: "unregistered" };
+      // 一覧・会話・過去の分のどれで分かっても、同じ後始末をする。
+      if (response.status === 403) { if (!stopped) revoke(); return { problem: "unregistered" }; }
       var data = null;
       try { data = await response.json(); } catch (error) { if (controller.signal.aborted) throw error; }
       if (response.status === 404 && data && data.error === "thread-not-found") return { problem: "deleted" };
@@ -114,11 +145,42 @@
     } finally { clearTimeout(timeout); }
   }
 
-  // 登録が無いと分かったら、受け取っていた内容を残さない。
-  function forget() {
+  // 受け取った内容を、記憶と画面の両方から消す。待っている応答も使わない。
+  function wipe() {
+    listRequest += 1;
     list = null;
-    if (talk) talk = createTalk(talk.id, null);
+    notice = "";
+    pending = null;
     threadRows.clear();
+    closeViewerImage();
+    viewer.hidden = true;
+    [scroller, listNode, messageList].forEach(function (node) { node.replaceChildren(); });
+    [listFoot, live].forEach(function (node) { setText(node, ""); });
+    setText(title, "相談ルーム");
+    showBanner("");
+    foot.hidden = true;
+    renderBadges(cardBadges, []);
+    setText(cardText, "");
+    card.hidden = true;
+  }
+  // 登録が無いと分かったら内容を消し、開いていた画面に登録の案内を出す。
+  function revoke() {
+    wipe();
+    listProblem = "unregistered";
+    if (talk) {
+      talk = createTalk(talk.id, null);
+      talk.problem = "unregistered";
+    }
+    [head, scroller].forEach(function (node) { node.inert = false; });
+    if (!shown) return;
+    if (shown.view === "list") { renderList(); return; }
+    renderTalk();
+    if (shown.view === "image") closeImageStep();
+  }
+  function closeImageStep() {
+    if (closingImage) return;
+    closingImage = true;
+    history.back();
   }
 
   async function refreshList() {
@@ -130,7 +192,6 @@
     if (result.data && !State.isThreadList(result.data)) result = { problem: "failed" };
     if (result.problem) {
       listProblem = result.problem;
-      if (result.problem === "unregistered") forget();
     } else {
       var data = result.data;
       listProblem = data.available ? null : (data.reason === "owned-elsewhere" ? "owned-elsewhere" : "failed");
@@ -153,16 +214,21 @@
       openRead: null, opened: false, problem: null, at: 0, busy: false, loadingOlder: false, olderFailed: false };
   }
 
+  // 最新の取得と差分の取得の反映。スレッドの状態と rev は、ここでだけ更新する。
   function merge(current, page) {
     current.thread = page.thread;
+    current.rev = page.rev;
     page.messages.forEach(function (message) { current.messages.set(message.seq, message); });
   }
   function firstSeq(current) { return current.messages.size ? Math.min.apply(null, Array.from(current.messages.keys())) : 0; }
 
-  async function fetchPage(current, query) {
-    var result = await request("thread?id=" + encodeURIComponent(current.id) + query);
-    if (result.data && !result.data.unchanged && !State.isThreadPage(result.data, current.id)) result = { problem: "failed" };
-    return result;
+  // 形を確かめてから返す。確かめられない応答は読み込み失敗として扱い、表示は変えない。
+  async function fetchPage(current, query, sentRev) {
+    var result = await request("thread?id=" + encodeURIComponent(current.id) + query + (sentRev ? "&rev=" + sentRev : ""));
+    if (!result.data) return result;
+    var kind = State.judgeThreadResponse(result.data, current.id, sentRev);
+    if (kind === "invalid") return { problem: "failed" };
+    return { data: result.data, unchanged: kind === "unchanged" };
   }
 
   async function refreshTalk() {
@@ -171,7 +237,7 @@
     current.busy = true;
     try {
       var from = firstSeq(current);
-      var result = await fetchPage(current, from ? "&from=" + from + (current.rev ? "&rev=" + current.rev : "") : "");
+      var result = await fetchPage(current, from ? "&from=" + from : "", from ? current.rev : "");
       // 会話を切り替えたあとに届いた応答は捨てる。
       if (stopped || talk !== current) return;
       // 通知の発言が最新の分より前にあれば、その少し前からを読む。
@@ -184,15 +250,15 @@
       var wasProblem = current.problem;
       current.problem = null;
       current.at = Date.now();
-      if (result.data.unchanged) {
-        if (wasProblem) renderTalk();
+      if (result.unchanged) {
+        if (wasProblem) { renderTalk(); retryThumbnails(); }
         else markShown(current);
         return;
       }
       var known = current.opened ? new Set(current.messages.keys()) : null;
-      current.rev = result.data.rev;
       merge(current, result.data);
       renderTalk();
+      if (wasProblem) retryThumbnails();
       if (known) announceNew(result.data.messages.filter(function (m) { return !known.has(m.seq) && m.kind === "resident"; }));
     } finally { current.busy = false; }
   }
@@ -207,7 +273,6 @@
       history.go(shown.view === "image" ? -2 : -1);
       return;
     }
-    if (problem === "unregistered") { forget(); current = talk; renderCard(); }
     current.problem = problem;
     renderTalk();
   }
@@ -221,9 +286,9 @@
     var result = await fetchPage(current, "&before=" + firstSeq(current));
     current.loadingOlder = false;
     if (stopped || talk !== current) return;
-    if (result.problem === "auth" || result.problem === "deleted" || result.problem === "unregistered") { talkFailed(current, result.problem); return; }
+    if (result.problem === "auth" || result.problem === "deleted") { talkFailed(current, result.problem); return; }
     if (result.problem) current.olderFailed = true;
-    else merge(current, result.data);
+    else State.mergeOlder(current.messages, result.data.messages);
     renderTalk();
   }
 
@@ -238,7 +303,8 @@
     clearTimeout(timer);
     try {
       await refreshList();
-      if (!stopped && shown && shown.view !== "list") await refreshTalk();
+      // 登録が無いと分かっている間は、会話を取りに行かない。
+      if (!stopped && shown && shown.view !== "list" && listProblem !== "unregistered") await refreshTalk();
     } catch (error) {
       console.error("相談ルームの表示を更新できませんでした:", error);
     } finally {
@@ -391,23 +457,36 @@
   function imageUrl(threadId, seq, id, size) {
     return API + "image?thread=" + encodeURIComponent(threadId) + "&seq=" + seq + "&id=" + encodeURIComponent(id) + "&size=" + size;
   }
+  // 読めなかった画像は文に置き換える。src は作り直すときのために控える。
+  function fillThumbnail(open) {
+    var img = el("img", "");
+    img.alt = "添付画像 " + open.dataset.imageName;
+    img.addEventListener("error", function () {
+      open.classList.add("is-failed");
+      open.replaceChildren(el("span", "", "画像を表示できません"));
+    });
+    img.src = open.dataset.src;
+    open.classList.remove("is-failed");
+    open.replaceChildren(img);
+  }
+  function retryThumbnails() {
+    messageList.querySelectorAll(".mroom-image.is-failed").forEach(fillThumbnail);
+  }
   function createImages(threadId, message) {
     var box = el("div", "mroom-images");
     message.images.forEach(function (image) {
       var open = button("mroom-image", undefined, function () { go({ view: "image", thread: threadId, seq: message.seq, image: image.id, name: image.name }); });
       open.setAttribute("aria-label", "添付画像 " + image.name + " を拡大");
       open.dataset.imageId = image.id;
-      var img = el("img", "");
-      img.alt = "添付画像 " + image.name;
-      img.addEventListener("error", function () { open.replaceChildren(el("span", "", "画像を表示できません")); });
-      img.src = imageUrl(threadId, message.seq, image.id, "thumb");
-      open.append(img);
+      open.dataset.imageName = image.name;
+      open.dataset.src = imageUrl(threadId, message.seq, image.id, "thumb");
+      fillThumbnail(open);
       box.append(open);
     });
     return box;
   }
 
-  var REPLY_TEXT = { waiting: "あなたの返事を待っています", answered: "返事済み", dismissed: "返事をしない発言",
+  var REPLY_TEXT = { waiting: "あなたの返事を待っています。返事は、パソコンの相談ルームでできます。", answered: "返事済み", dismissed: "返事をしない発言",
     paused: "常駐エージェントは停止中です", ended: "返事の受け付けは終了しました" };
 
   function createMessage(threadId, message) {
@@ -458,8 +537,10 @@
     return null;
   }
 
+  // 既読を進めるのは、会話が前面にあり、末尾まで見えているときだけ（スクロールの要らない短い会話はそのまま既読）。
   function markShown(current) {
     if (document.visibilityState !== "visible" || talk !== current || !current.thread || !shown || shown.view !== "thread") return;
+    if (messageList.parentNode !== scroller || !State.atBottom(scroller)) return;
     markRead(current.id, current.thread.otherCount);
     renderCard();
   }
@@ -579,8 +660,9 @@
     // ペインの全画面チャットは、相談ルームの下に残さない。
     if (!from && typeof closeChatFull === "function") closeChatFull();
     setOpen(true);
-    viewer.hidden = step.view !== "image";
-    [head, scroller].forEach(function (node) { node.inert = step.view === "image"; });
+    var viewing = step.view === "image" && listProblem !== "unregistered";
+    viewer.hidden = !viewing;
+    [head, scroller].forEach(function (node) { node.inert = viewing; });
     if (step.view === "list") {
       var leaving = talk && talk.id;
       talk = null;
@@ -596,14 +678,16 @@
       setChildren(scroller, []);
     }
     renderTalk();
-    if (step.view === "image") {
+    if (viewing) {
       viewerImage.alt = "添付画像 " + step.name;
-      viewerImage.src = imageUrl(step.thread, step.seq, step.image, "full");
+      loadViewerImage(imageUrl(step.thread, step.seq, step.image, "full"));
       viewerClose.focus();
+    } else if (step.view === "image") {
+      closeImageStep();
     } else if (from && from.view === "image") {
-      viewerImage.removeAttribute("src");
+      closeViewerImage();
       var thumb = Array.from(scroller.querySelectorAll(".mroom-image")).find(function (node) { return node.dataset.imageId === from.image; });
-      if (thumb) thumb.focus({ preventScroll: true });
+      (thumb || back).focus({ preventScroll: true });
     } else if (switched && !scroller.contains(document.activeElement)) back.focus({ preventScroll: true });
     if (switched) refreshTalk();
   }
@@ -625,7 +709,10 @@
     tick();
   }
 
+  // 古い発言から末尾までスクロールしたら、既読を進める。
+  scroller.addEventListener("scroll", function () { if (talk) markShown(talk); }, { passive: true });
   window.addEventListener("popstate", function () {
+    closingImage = false;
     render();
     if (pending) { var target = pending; pending = null; openTarget(target); }
   });
@@ -639,7 +726,10 @@
     navigator.serviceWorker.addEventListener("message", function (event) {
       var data = event.data;
       var target = data && data.type === "vkt-open-room" ? State.target(data.thread, data.seq) : null;
-      if (target) openTarget(target);
+      if (!target || stopped) return;
+      openTarget(target);
+      // 受理したことを返す。返事が無いと、Service Worker はこのページを移動先の URL で開き直す。
+      if (event.ports && event.ports[0]) event.ports[0].postMessage({ type: "vkt-open-room-accepted" });
     });
     if (navigator.serviceWorker.startMessages) navigator.serviceWorker.startMessages();
   }
@@ -649,13 +739,9 @@
     stop: function () {
       stopped = true;
       clearTimeout(timer);
-      list = null;
       talk = null;
-      threadRows.clear();
-      scroller.replaceChildren();
-      viewerImage.removeAttribute("src");
+      wipe();
       setOpen(false);
-      card.hidden = true;
     }
   };
 

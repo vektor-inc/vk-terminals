@@ -53,9 +53,11 @@ function noReplyNotes(message, deliveries) {
   return deliveries.filter(d => d.kind === 'message' && d.seq === message.seq && d.noReply && NoReply.visible(d)).map(d => {
     const name = d.residentName, o = d.noReply;
     if (['queued', 'watching'].includes(o.state)) return `${name}に、返事の投稿をもう一度頼みました。`;
-    if (o.state === 'unknown') return `${name}の応答を確認できませんでした。`;
-    if (o.attempt > 1) return `もう一度頼みましたが、返事が投稿されていません（${o.attempt} 回目）。`;
-    return `${name}の応答は終わりましたが、返事が投稿されていません。`;
+    // 本体が頼んでいる最中でなければ、利用者が次にすることを添える。
+    const next = 'パソコンの相談ルームで確認してください。';
+    if (o.state === 'unknown') return `${name}の応答を確認できませんでした。${next}`;
+    if (o.attempt > 1) return `もう一度頼みましたが、返事が投稿されていません（${o.attempt} 回目）。${next}`;
+    return `${name}の応答は終わりましたが、返事が投稿されていません。${next}`;
   });
 }
 

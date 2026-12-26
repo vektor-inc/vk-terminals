@@ -294,6 +294,20 @@ async function handleNotifyRequestClick() {
   }
 }
 
+// 通知を登録済みの端末でこのページを開いたら、今の宛先をもう一度送り、サーバーに端末の登録を確かめてもらう
+// （相談ルームの通知は登録済みの端末だけに届く。ボタンの押し直しは要らない）。失敗は次に開いたときにやり直す。
+var pushReconfirm = Promise.resolve();
+function reconfirmPushSubscription() {
+  pushReconfirm = getExistingPushSubscription().then(function (subscription) {
+    if (!subscription) return null;
+    return fetch("/api/push-subscribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ subscription: subscription.toJSON() })
+    });
+  }).catch(function () { return null; });
+}
+
 // 「停止」の失敗も #notify-error に出す（司の判断: 植草の指摘は登録失敗が対象だが、
 // 同じ通知カード内の操作のため表示場所を揃えて一貫性を保つ）。
 async function handleNotifyStopClick() {
@@ -304,6 +318,8 @@ async function handleNotifyStopClick() {
     notifyStopBtn.textContent = NOTIFY_STOP_LABEL_BUSY;
   }
   try {
+    // 停止より後に再確認が届くと、宛先が登録し直されるため、先に終わらせる。
+    await pushReconfirm;
     var reg = await ensureServiceWorkerRegistration();
     var subscription = reg ? await reg.pushManager.getSubscription() : null;
     var endpoint = subscription ? subscription.endpoint : "";
@@ -337,7 +353,10 @@ if (notifyRequestBtn) notifyRequestBtn.addEventListener("click", handleNotifyReq
 if (notifyStopBtn) notifyStopBtn.addEventListener("click", handleNotifyStopClick);
 if (notifyReloadBtn) notifyReloadBtn.addEventListener("click", function () { location.reload(); });
 
-if (notifyCard) refreshNotifyCard();
+if (notifyCard) {
+  refreshNotifyCard();
+  reconfirmPushSubscription();
+}
 
 // タスクの語彙・遷移・確認文言・色は自前に持たず、GET /api/widgets が返す宣言（tasks-widget.json の
 // サニタイズ済みペイロード）を共有レンダラ（/widgetView.js）で描画する。契約ロジックは

@@ -57,9 +57,57 @@ self.addEventListener("push", function (event) {
   );
 });
 
+// 相談ルームの移動先を受け取れるのは、スマホ画面（/ と /index.html）だけ。
+function isMobilePage(client) {
+  try {
+    var url = new URL(client.url);
+    return url.origin === self.location.origin && (url.pathname === "/" || url.pathname === "/index.html");
+  } catch (e) {
+    return false;
+  }
+}
+
+// 開いているページへ移動先を渡し、受理の返事を待つ。返事が無ければ false。
+// 通知を押した操作が有効なうちに別の手段（openWindow）へ移れるよう、待つ時間は短くする。
+function askToOpen(client, room) {
+  return new Promise(function (resolve) {
+    var channel = new MessageChannel();
+    var finish = function (accepted) {
+      clearTimeout(timer);
+      channel.port1.close();
+      resolve(accepted);
+    };
+    var timer = setTimeout(function () { finish(false); }, 500);
+    channel.port1.onmessage = function (event) { finish(!!event.data && event.data.type === "vkt-open-room-accepted"); };
+    client.postMessage({ type: "vkt-open-room", thread: room.thread, seq: room.seq }, [channel.port2]);
+  });
+}
+
+function openRoom(room) {
+  var url = "/?room=" + room.thread + "&seq=" + room.seq;
+  var openNew = function () { return self.clients.openWindow ? self.clients.openWindow(url) : undefined; };
+  return self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(function (clientList) {
+    var pages = clientList.filter(function (client) { return "focus" in client && isMobilePage(client); });
+    var client = pages.find(function (page) { return page.focused; })
+      || pages.find(function (page) { return page.visibilityState === "visible"; })
+      || pages[0];
+    if (!client) return openNew();
+    return askToOpen(client, room).then(function (accepted) {
+      if (accepted) return client.focus();
+      // 受け取る処理の無いページ（更新前から開いたままのもの等）は、移動先の URL で開き直す。
+      if (!client.navigate) return openNew();
+      return client.navigate(url).then(function (moved) { return moved ? moved.focus() : openNew(); }, openNew);
+    });
+  });
+}
+
 self.addEventListener("notificationclick", function (event) {
   event.notification.close();
   var room = roomTarget(event.notification.data && event.notification.data.room);
+  if (room) {
+    event.waitUntil(openRoom(room));
+    return;
+  }
   event.waitUntil(
     self.clients
       .matchAll({ type: "window", includeUncontrolled: true })
@@ -67,12 +115,10 @@ self.addEventListener("notificationclick", function (event) {
         for (var i = 0; i < clientList.length; i++) {
           var client = clientList[i];
           if ("focus" in client) {
-            // 開いているページには移動先を渡して、ページの中で会話へ移る。
-            if (room) client.postMessage({ type: "vkt-open-room", thread: room.thread, seq: room.seq });
             return client.focus();
           }
         }
-        if (self.clients.openWindow) return self.clients.openWindow(room ? "/?room=" + room.thread + "&seq=" + room.seq : "/");
+        if (self.clients.openWindow) return self.clients.openWindow("/");
         return undefined;
       })
   );

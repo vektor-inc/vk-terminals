@@ -122,6 +122,19 @@ test.describe.serial('スマホ画面の相談ルーム（issue #825）', () => 
     } finally { await context.close(); }
   });
 
+  test('古い発言への通知で開いただけでは既読にせず、末尾まで見たら既読にする', async () => {
+    const { context, page } = await openPage();
+    try {
+      await page.evaluate(() => localStorage.setItem('vkt.mobileRoom.read', '{}'));
+      await page.goto(`${base}/?room=${LONG_ID}&seq=20`);
+      await expect(page.locator('.mroom-message[data-seq="20"]')).toBeFocused();
+      const read = () => page.evaluate(id => JSON.parse(localStorage.getItem('vkt.mobileRoom.read'))[id] || 0, LONG_ID);
+      expect(await read()).toBe(0);
+      await page.locator('.mroom-scroll').evaluate(node => { node.scrollTop = node.scrollHeight; });
+      await expect.poll(read).toBe(45);
+    } finally { await context.close(); }
+  });
+
   test('相談ルームの取得が失敗・停滞しても、ペインの一覧は更新され続ける', async () => {
     const { context, page } = await openPage();
     try {

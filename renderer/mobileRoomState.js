@@ -29,7 +29,9 @@
   /** 一覧の 1 件の新着数。初回より後にできたスレッドは、記録が無いので全件が新着になる。 */
   const unreadOf = (thread, read) => (read ? Math.max(0, thread.otherCount - (read[thread.id] || 0)) : 0);
 
-  const isThreadRow = t => !!t && typeof t.id === 'string' && THREAD_ID.test(t.id) && typeof t.title === 'string' && Number.isFinite(t.updatedAt)
+  // 画面で日時として扱える数か（有限でも、範囲外の数は日時にできない）。
+  const isDate = value => Number.isFinite(value) && Number.isFinite(new Date(value).getTime());
+  const isThreadRow = t => !!t && typeof t.id === 'string' && THREAD_ID.test(t.id) && typeof t.title === 'string' && isDate(t.updatedAt)
     && [t.otherCount, t.replyCount, t.deliveryWaitCount, t.noReplyCount].every(isCount);
   /** 一覧の応答が、画面に使える形か。 */
   function isThreadList(data) {
@@ -39,7 +41,7 @@
       && Array.isArray(data.threads) && data.threads.every(isThreadRow);
   }
   const isStrings = list => Array.isArray(list) && list.every(item => typeof item === 'string');
-  const isMessage = m => !!m && Number.isSafeInteger(m.seq) && m.seq > 0 && Number.isFinite(m.at) && typeof m.text === 'string' && typeof m.name === 'string'
+  const isMessage = m => !!m && Number.isSafeInteger(m.seq) && m.seq > 0 && isDate(m.at) && typeof m.text === 'string' && typeof m.name === 'string'
     && ['human', 'resident', 'system'].includes(m.kind) && isStrings(m.mentions) && isStrings(m.notes) && isStrings(m.noReply)
     && Array.isArray(m.waits) && m.waits.every(w => w && typeof w.text === 'string')
     && Array.isArray(m.images) && m.images.every(i => i && THREAD_ID.test(i.id) && typeof i.name === 'string');
@@ -48,6 +50,22 @@
     return !!data && !!data.thread && data.thread.id === id && typeof data.thread.title === 'string' && isCount(data.thread.otherCount)
       && isCount(data.thread.messageCount) && typeof data.rev === 'string' && Array.isArray(data.messages) && data.messages.every(isMessage);
   }
+
+  /**
+   * 会話の応答の扱い。「変化なし」は、rev を送った差分取得で、同じ rev が返ったときだけ受け付ける。
+   * それ以外は会話の本体が必要。
+   * @returns {'unchanged'|'page'|'invalid'}
+   */
+  function judgeThreadResponse(data, id, sentRev) {
+    if (data && data.unchanged === true && sentRev && data.rev === sentRev) return 'unchanged';
+    return isThreadPage(data, id) ? 'page' : 'invalid';
+  }
+  /** 過去の分の応答は、持っていない発言を足すだけにする（持っている発言は、より新しい内容のため）。 */
+  function mergeOlder(messages, older) {
+    older.forEach(message => { if (!messages.has(message.seq)) messages.set(message.seq, message); });
+  }
+  /** 末尾まで見ているか（パソコンの相談ルームの既読の条件と同じ 48px）。 */
+  const atBottom = box => box.scrollHeight - box.scrollTop - box.clientHeight <= 48;
 
   /** 一覧の時刻。今日は時刻、昨日は「昨日 時刻」、それより前は「月/日 時刻」。 */
   function listTime(at, now) {
@@ -61,5 +79,5 @@
     return `${year}${date.getMonth() + 1}/${date.getDate()} ${time}`;
   }
 
-  return { target, targetFromSearch, parseRead, unreadOf, isThreadList, isThreadPage, listTime };
+  return { target, targetFromSearch, parseRead, unreadOf, isThreadList, isThreadPage, judgeThreadResponse, mergeOlder, atBottom, listTime };
 });

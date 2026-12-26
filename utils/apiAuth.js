@@ -222,6 +222,22 @@ function isRegisteredDevice(req, expectedToken) {
   return timingSafeEqualStrings(cookie, deriveCookieToken(expectedToken));
 }
 
+/**
+ * 端末の登録の世代。通知の宛先に記録し、今の登録の宛先かどうかを照合する（issue #825）。
+ * Cookie 用の値とは用途を分けて導出するため、この値は認証に使えない。
+ * @param {string} apiToken 現在有効なアクセストークン（本体）
+ * @returns {string} 確かめられないときは空文字
+ */
+function deriveRegistrationGeneration(apiToken) {
+  if (!isValidApiTokenFormat(apiToken)) return '';
+  return crypto.createHmac('sha256', apiToken).update('push-registration-v1').digest('hex');
+}
+
+/** Cookie の有効期限を付け直すのは、登録の Cookie で通った要求だけにする。 */
+function shouldRefreshAuthCookie(req, expectedToken) {
+  return extractTokenFromRequest(req).source === 'cookie' && isRegisteredDevice(req, expectedToken);
+}
+
 // 認証を課さない GET パス（issue #313 レビュー対応・重大-2）。
 //   - `/api/health`: ヘルスチェック用途。ここだけこのファイルで直接管理する
 //     （utils/staticRoutes.js は「静的ファイル」の一覧であり、動的な /api/* は含めない）。
@@ -282,6 +298,8 @@ module.exports = {
   extractTokenFromRequest,
   isAuthorizedRequest,
   isRegisteredDevice,
+  deriveRegistrationGeneration,
+  shouldRefreshAuthCookie,
   deriveCookieToken,
   buildAuthCookieHeader,
   isAuthExemptPath,

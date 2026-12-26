@@ -236,10 +236,12 @@ const {
   isValidApiTokenFormat,
   shouldRequireAuth,
   isAuthorizedRequest,
-  extractTokenFromRequest,
   buildAuthCookieHeader,
   isAuthExemptPath,
   evaluateTokenRegistration,
+  isRegisteredDevice,
+  deriveRegistrationGeneration,
+  shouldRefreshAuthCookie,
 } = require('./utils/apiAuth');
 const { isAllowedApiHost } = require('./utils/apiHostAllowlist');
 const { containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, createUserInputRevisions } = require('./utils/terminalUserInput');
@@ -271,6 +273,9 @@ const {
 } = require('./utils/notificationTrigger');
 const {
   normalizeSubscription,
+  withRegistration,
+  normalizeStoredSubscription,
+  selectRegisteredSubscriptions,
   upsertSubscription,
   removeSubscriptionByEndpoint,
   canAddSubscription,
@@ -1699,8 +1704,9 @@ function tryLoadExistingVapidKeys() {
  * それ以外のエラー（一時的なネットワーク障害等）は購読情報を保持したまま次回に委ねる。
  * VAPID 鍵が準備できていない（ensurePushReady() が false）場合は何もしない。
  * @param {{ title: string, body: string, tag: string }} payload
+ * @param {{ registeredOnly?: boolean }} [options] registeredOnly は、今の登録の世代を持つ端末だけに送る
  */
-async function sendPushNotificationToAllSubscriptions(payload) {
+async function sendPushNotificationToAllSubscriptions(payload, { registeredOnly = false } = {}) {
   if (!pushSubscriptions.length) return;
   if (!ensurePushReady()) return;
   const body = JSON.stringify(payload);
@@ -1709,7 +1715,10 @@ async function sendPushNotificationToAllSubscriptions(payload) {
   // 基準にする pushSubscriptions（下の `next`）は await の後に改めて読むことで、送信中に
   // 増えた新規登録を削除計算から誤って落とさないようにする（安藤のセキュリティレビュー
   // 指摘・LOW-9 のコメント要望）。
-  const targets = pushSubscriptions;
+  // 世代は送る直前の値で判定する（再発行した後は、前の登録の宛先へ送らない）。
+  const targets = registeredOnly
+    ? selectRegisteredSubscriptions(pushSubscriptions, deriveRegistrationGeneration(API_TOKEN))
+    : pushSubscriptions;
   const results = await Promise.allSettled(
     targets.map((subscription) => webpush.sendNotification(subscription, body, {
       TTL: PUSH_TTL_SECONDS,
@@ -1748,7 +1757,8 @@ async function processRoomNotifications(delay = false) {
       win.show(); win.focus();
       win.webContents.send('resident-room:open-message', { threadId: item.threadId, seq: item.seq });
     },
-    push: sendPushNotificationToAllSubscriptions,
+    // 相談ルームの通知は、登録済みの端末だけに送る。
+    push: payload => sendPushNotificationToAllSubscriptions(payload, { registeredOnly: true }),
   });
 }
 /**
@@ -2575,7 +2585,7 @@ function loadPushSubscriptions() {
     if (!fs.existsSync(WEBPUSH_SUBSCRIPTIONS_FILE)) return [];
     const raw = JSON.parse(fs.readFileSync(WEBPUSH_SUBSCRIPTIONS_FILE, 'utf8'));
     if (!Array.isArray(raw)) return [];
-    return raw.map((item) => normalizeSubscription(item)).filter((item) => item !== null);
+    return raw.map((item) => normalizeStoredSubscription(item)).filter((item) => item !== null);
   } catch (e) {
     // ログに例外オブジェクトをそのまま出さないよう変更（安藤の指摘・A-7）。
     console.error(
@@ -4970,6 +4980,13 @@ function startHttpApi() {
       return;
     }
 
+    // /api/resident-room/*（issue #825）— スマホ画面の相談ルーム。認証は共通の認証ゲートではなく中の処理が持ち、
+    // パスとメソッドによらず、最初に登録済みの端末かどうかを確かめる（登録が無ければ 403）。
+    if (url.pathname.startsWith('/api/resident-room/')) {
+      roomHttp(req, res, url);
+      return;
+    }
+
     // ─── 認証ゲート（issue #313）───────────────────────────────────────────────
     //   全リクエストを対象に、入口のここ 1 か所だけで認証を確認する。ルートごとに
     //   同じチェックをコピーすると、新しい API を追加した時に入れ忘れる事故が起きる
@@ -4992,8 +5009,7 @@ function startHttpApi() {
       // Cookie 経由（スマホのブラウザ）で通った場合だけ付け直す。Authorization ヘッダ
       // 経由（curl・オーケストレーター等）にまで Set-Cookie を返すと、レスポンスヘッダを
       // ログするツールにトークンが平文で残りうるため、Cookie 認証時に限定する。
-      const { source } = extractTokenFromRequest(req);
-      if (source === 'cookie') {
+      if (shouldRefreshAuthCookie(req, API_TOKEN)) {
         res.setHeader('Set-Cookie', buildAuthCookieHeader(API_TOKEN));
       }
     }
@@ -5095,13 +5111,6 @@ function startHttpApi() {
       return;
     }
 
-    // GET /api/resident-room/*（issue #825）— スマホ画面の相談ルーム。上の認証ゲートが不要と判断した接続でも、
-    // 登録済みの端末かどうかを中で必ず確かめる。
-    if (url.pathname.startsWith('/api/resident-room/')) {
-      roomHttp(req, res, url);
-      return;
-    }
-
     // GET /api/push-public-key（issue #396）— モバイルページが PushManager.subscribe() の
     // applicationServerKey に渡す VAPID 公開鍵。公開鍵自体は秘密情報ではないが、他の
     // データ系 /api/* と同じく認証必須のままにする（一貫性のため。この 1 か所だけ免除する
@@ -5157,7 +5166,9 @@ function startHttpApi() {
           res.end(JSON.stringify({ error: 'too many subscriptions' }));
           return;
         }
-        pushSubscriptions = upsertSubscription(pushSubscriptions, normalized);
+        // 登録の世代はサーバーが決める（本文の値は normalizeSubscription が落とす）。
+        const generation = isRegisteredDevice(req, API_TOKEN) ? deriveRegistrationGeneration(API_TOKEN) : '';
+        pushSubscriptions = upsertSubscription(pushSubscriptions, withRegistration(normalized, generation));
         savePushSubscriptions(pushSubscriptions);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));

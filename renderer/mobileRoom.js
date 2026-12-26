@@ -82,6 +82,8 @@
   var pending = null; // 画像の拡大を閉じてから移る先
   var closingImage = false; // 登録が無くなり、画像の拡大から戻っている途中
   var stopped = false, timer = null, running = false;
+  var operated = false; // 直近の履歴の移動より後に、利用者の操作を受けた
+  var backGuard = null; // 操作を受けるまでの間、端末の「戻る」を受け取る CloseWatcher
   var threadRows = new Map();
 
   // ─── 既読（端末ごと）────────────────────────────────────────────────────
@@ -644,6 +646,28 @@
   function push(step) { history.pushState({ vktRoom: step }, "", "/"); }
   function go(step) { push(step); render(); }
 
+  // Chromium は、利用者の操作なしに積んだ履歴を、端末の「戻る」でまとめて飛ばす。その間は「戻る」を
+  // CloseWatcher で受け、飛ばされない history.back() で 1 段ずつ戻る。
+  // 一度操作していても、端末の「戻る」で履歴を移動すると、次の操作まで同じ扱いになる。
+  // そのため navigator.userActivation ではなく、直近の履歴の移動より後の操作で判断する。
+  function syncBackGuard() {
+    var needed = !stopped && !!shown && !operated && typeof window.CloseWatcher === "function";
+    if (!needed) {
+      if (backGuard) backGuard.destroy();
+      backGuard = null;
+      return;
+    }
+    if (backGuard) return;
+    backGuard = new window.CloseWatcher();
+    backGuard.onclose = function () {
+      backGuard = null; // 閉じたものは使えないため、戻った後の render で作り直す
+      // 通知の移動先へ向かって戻っている途中は、重ねて戻らない。
+      if (pending || closingImage) return;
+      if (shown && shown.view === "image") closeImageStep();
+      else history.back();
+    };
+  }
+
   function setOpen(open) {
     root.hidden = !open;
     document.body.classList.toggle("mroom-open", open);
@@ -657,6 +681,7 @@
     var step = currentStep();
     var from = shown;
     shown = step;
+    syncBackGuard();
     if (!step) {
       talk = null;
       notice = "";
@@ -735,11 +760,18 @@
   scroller.addEventListener("scroll", function () { if (talk) markShown(talk); }, { passive: true });
   window.addEventListener("popstate", function () {
     closingImage = false;
+    operated = false;
     render();
     if (pending) { var next = pending; pending = null; openTarget(next.target, next.accepted); }
   });
+  // クリックは、タップとキーボードでのボタン操作で起きる。スクロールだけでは起きない。
+  document.addEventListener("click", function () {
+    operated = true;
+    syncBackGuard();
+  }, true);
   document.addEventListener("keydown", function (event) {
-    if (event.key === "Escape" && !root.hidden) history.back();
+    // CloseWatcher があるときの Escape は、そちらの close で戻る（ここでも戻ると 2 段になる）。
+    if (event.key === "Escape" && !root.hidden && !backGuard) history.back();
   });
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible" && talk) markShown(talk);
@@ -762,6 +794,7 @@
     stop: function () {
       stopped = true;
       clearTimeout(timer);
+      syncBackGuard();
       talk = null;
       wipe();
       setOpen(false);

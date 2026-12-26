@@ -35,9 +35,9 @@ async function until(check, label) {
 }
 const settle = () => new Promise(resolve => setTimeout(resolve, 20));
 
-function screen(t, { height = 500, content = 500 } = {}) {
+function screen(t, { height = 500, content = 500, closeWatcher = false, search = '' } = {}) {
   const dom = new JSDOM('<!DOCTYPE html><div id="list"></div><button id="room-card" hidden></button><div id="room-view" hidden></div>',
-    { url: 'http://localhost/', runScripts: 'outside-only', pretendToBeVisual: true });
+    { url: `http://localhost/${search}`, runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
   const { document } = window;
   t.after(() => window.close());
@@ -63,12 +63,28 @@ function screen(t, { height = 500, content = 500 } = {}) {
   const worker = new window.EventTarget();
   Object.defineProperty(window.navigator, 'serviceWorker', { configurable: true, value: worker });
   window.localStorage.setItem('vkt.mobileRoom.read', '{}');
+  // jsdom に無い CloseWatcher の代わり。破棄も close もされていないものを watchers に持つ。
+  const watchers = new Set();
+  if (closeWatcher) window.CloseWatcher = class {
+    constructor() { watchers.add(this); }
+    destroy() { watchers.delete(this); }
+  };
   SCRIPTS.forEach(source => window.eval(source));
 
   const $ = selector => document.querySelector(selector);
   const view = () => window.history.state?.vktRoom?.view ?? null;
   const api = {
-    window, document, size, server, worker, $, view,
+    window, document, size, server, worker, $, view, watchers,
+    // 端末の「戻る」（close request）。受け取る CloseWatcher があれば閉じ、無ければ false。
+    closeRequest: () => {
+      const watcher = [...watchers].at(-1);
+      if (!watcher) return false;
+      watchers.delete(watcher);
+      watcher.onclose();
+      return true;
+    },
+    notify: data => worker.dispatchEvent(new window.MessageEvent('message', { data: { type: 'vkt-open-room', ...data } })),
+    escape: () => document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
     text: () => $('#room-view').textContent + $('#room-card').textContent,
     read: () => JSON.parse(window.localStorage.getItem('vkt.mobileRoom.read'))[ID] || 0,
     bubbles: () => Array.from(document.querySelectorAll('.mroom-bubble'), node => node.textContent),
@@ -395,4 +411,123 @@ test('「さらに前を読み込む」で基準の発言が差し替わって�
   ui.$('.mroom-older').click();
   await until(() => ui.bubbles().length === 3, '過去の発言');
   assert.equal(anchorTop(ui, 31), -3);
+});
+
+// ─── 操作を受ける前の端末の「戻る」（issue #825）──────────────────────────
+const closed = async (ui, expected) => {
+  assert.equal(ui.watchers.size, 1, '受け取る CloseWatcher は 1 つ');
+  assert.equal(ui.closeRequest(), true);
+  await until(() => ui.view() === expected, `戻った先 ${expected}`);
+  await settle();
+};
+
+for (const [route, options, arrive] of [
+  ['閉じた状態で通知から開いた', { search: `?room=${ID}&seq=1` }, () => {}],
+  ['開いているページへ通知の移動先を渡した', {}, ui => ui.notify({ thread: ID, seq: 1 })],
+]) {
+  test(`${route}会話は、操作の前の「戻る」で一覧、トップの順に 1 段ずつ戻る`, async t => {
+    const ui = screen(t, { closeWatcher: true, ...options });
+    await until(() => !ui.$('#room-card').hidden, 'カード');
+    arrive(ui);
+    await until(() => ui.bubbles().length === 2, '会話');
+    await closed(ui, 'list');
+    await closed(ui, null);
+    assert.equal(ui.watchers.size, 0, 'トップでは持たない');
+  });
+}
+
+for (const [route, options, arrive] of [
+  ['閉じた状態で固定の文の通知から開いた', { search: '?room=list' }, () => {}],
+  ['開いているページへ固定の文の通知を渡した', {}, ui => ui.notify({ list: true })],
+]) {
+  test(`${route}一覧は、操作の前の「戻る」でトップへ戻る`, async t => {
+    const ui = screen(t, { closeWatcher: true, ...options });
+    await until(() => !ui.$('#room-card').hidden, 'カード');
+    arrive(ui);
+    assert.equal(ui.view(), 'list');
+    await closed(ui, null);
+    assert.equal(ui.watchers.size, 0);
+  });
+}
+
+test('CloseWatcher があるときの Escape は、close の 1 回だけで戻る', async t => {
+  const ui = screen(t, { closeWatcher: true, search: `?room=${ID}&seq=1` });
+  await until(() => ui.bubbles().length === 2, '会話');
+  // Chromium は keydown の後で close watcher を閉じる。keydown の側では戻らない。
+  ui.escape();
+  await settle();
+  assert.equal(ui.view(), 'thread');
+  await closed(ui, 'list');
+});
+
+test('操作を受けたら CloseWatcher を破棄し、Escape は今までどおり 1 段戻る', async t => {
+  const ui = screen(t, { closeWatcher: true, search: `?room=${ID}&seq=1` });
+  await until(() => ui.bubbles().length === 2, '会話');
+  ui.$('.mroom-messages').click();
+  assert.equal(ui.watchers.size, 0);
+  ui.escape();
+  await until(() => ui.view() === 'list', '一覧');
+  await settle();
+});
+
+test('操作の後に端末の「戻る」で履歴を移動したら、次の通知の移動先でも CloseWatcher を持つ', async t => {
+  const ui = screen(t, { closeWatcher: true });
+  await ui.openThread();
+  assert.equal(ui.watchers.size, 0);
+  // ブラウザが処理する「戻る」で、一覧、トップへ移る。
+  ui.window.history.back();
+  await until(() => ui.view() === 'list', '一覧');
+  ui.window.history.back();
+  await until(() => ui.view() === null, 'トップ');
+  ui.notify({ thread: ID, seq: 1 });
+  await until(() => ui.bubbles().length === 2, '会話');
+  await closed(ui, 'list');
+  await closed(ui, null);
+});
+
+test('通知の移動先へ向かって戻っている途中の「戻る」は、重ねて戻らない', async t => {
+  const ui = screen(t, { closeWatcher: true, search: `?room=${ID}&seq=1` });
+  await until(() => ui.bubbles().length === 2, '会話');
+  // jsdom は続けて呼んだ back() を同じ移動先にまとめるため、呼んだ回数で確かめる。
+  let backs = 0;
+  const back = ui.window.history.back.bind(ui.window.history);
+  ui.window.history.back = () => { backs += 1; back(); };
+  // 会話から一覧への移動先は、1 段戻ってから反映する。戻り終える前に close request が届く。
+  ui.notify({ list: true });
+  assert.equal(ui.closeRequest(), true);
+  assert.equal(backs, 1);
+  await until(() => ui.view() === 'list', '一覧');
+  await settle();
+  assert.equal(ui.view(), 'list', 'トップまで戻らない');
+  assert.equal(ui.watchers.size, 1);
+});
+
+test('操作の前に拡大画像の段にいるときの「戻る」は、画像だけを閉じる', async t => {
+  const ui = screen(t, { closeWatcher: true });
+  ui.server.thread = () => [200, withImage()];
+  await ui.openThread();
+  ui.$('.mroom-image').click();
+  // 端末の「戻る」と「進む」で、操作しないまま拡大画像の段にいる状態を作る。
+  ui.window.history.back();
+  await until(() => ui.view() === 'thread', '会話');
+  ui.window.history.forward();
+  await until(() => ui.view() === 'image', '拡大画像');
+  await closed(ui, 'thread');
+  assert.equal(ui.$('.mroom-viewer').hidden, true);
+});
+
+test('認証切れで止めたら、CloseWatcher を破棄する', async t => {
+  const ui = screen(t, { closeWatcher: true, search: '?room=list' });
+  assert.equal(ui.watchers.size, 1);
+  ui.window.VKMobileRoom.stop();
+  assert.equal(ui.watchers.size, 0);
+});
+
+test('CloseWatcher が無いブラウザでは、Escape で 1 段戻る', async t => {
+  const ui = screen(t, { search: `?room=${ID}&seq=1` });
+  await until(() => ui.bubbles().length === 2, '会話');
+  ui.escape();
+  await until(() => ui.view() === 'list', '一覧');
+  await settle();
+  assert.equal(ui.view(), 'list');
 });

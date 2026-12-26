@@ -122,6 +122,28 @@ test.describe.serial('スマホ画面の相談ルーム（issue #825）', () => 
     } finally { await context.close(); }
   });
 
+  // close request と CloseWatcher の実際の振る舞いは、Chromium でしか確かめられない。端末の「戻る」の代わりに Escape を送る。
+  test('通知から開いた直後の、操作の前の close request は、1 回で 1 段ずつ戻る', async () => {
+    const { context, page } = await openPage();
+    try {
+      await context.addInitScript(() => {
+        const Native = window.CloseWatcher;
+        window.closeCount = 0;
+        window.CloseWatcher = class extends Native {
+          constructor() { super(); this.addEventListener('close', () => { window.closeCount += 1; }); }
+        };
+      });
+      await page.goto(`${base}/?room=${LONG_ID}&seq=5`);
+      await expect(page.locator('.mroom-message[data-seq="5"]')).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(page.locator('#room-view-title')).toHaveText('相談ルーム');
+      expect(await step(page)).toBe('list');
+      await page.keyboard.press('Escape');
+      await expect(page.locator('#room-view')).toBeHidden();
+      expect(await page.evaluate(() => window.closeCount)).toBe(2);
+    } finally { await context.close(); }
+  });
+
   test('古い発言への通知で開いただけでは既読にせず、末尾まで見たら既読にする', async () => {
     const { context, page } = await openPage();
     try {

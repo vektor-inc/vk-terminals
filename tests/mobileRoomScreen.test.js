@@ -5,6 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const { JSDOM } = require('jsdom');
 
 const { STATIC_FILES, resolveStaticFilePath } = require('../utils/staticRoutes');
@@ -35,8 +36,14 @@ async function until(check, label) {
 }
 const settle = () => new Promise(resolve => setTimeout(resolve, 20));
 
-function screen(t, { height = 500, content = 500, closeWatcher = false, search = '' } = {}) {
-  const dom = new JSDOM('<!DOCTYPE html><div id="list"></div><button id="room-card" hidden></button><div id="room-view" hidden></div>',
+// app には、実際の mobile.html の骨組みと、相談ルームより前に読む mobile.js 側のスクリプトを使う。
+const APP_HTML = fs.readFileSync(path.join(ROOT, 'renderer', 'mobile.html'), 'utf8');
+const APP_SCRIPTS = Array.from(APP_HTML.matchAll(/<script src="\/([^"]+)"><\/script>/g), match => match[1]);
+const BEFORE_ROOM = APP_SCRIPTS.slice(0, APP_SCRIPTS.indexOf('mobile.js') + 1)
+  .map(name => fs.readFileSync(resolveStaticFilePath(ROOT, STATIC_FILES[`/${name}`]), 'utf8'));
+
+function screen(t, { height = 500, content = 500, closeWatcher = false, search = '', app = false, expired = false } = {}) {
+  const dom = new JSDOM(app ? APP_HTML.replace(/<script[\s\S]*?<\/script>/g, '') : '<!DOCTYPE html><div id="list"></div><button id="room-card" hidden></button><div id="room-view" hidden></div>',
     { url: `http://localhost/${search}`, runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
   const { document } = window;
@@ -49,7 +56,11 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
   });
   window.Element.prototype.scrollIntoView = () => {};
   const server = { list: () => [200, threadList(2)], thread: () => [200, page([message(1), message(2)])] };
+  const requests = [];
+  const pane = { status: expired ? 401 : 200 };
   window.fetch = async url => {
+    requests.push(String(url));
+    if (!String(url).includes('/api/resident-room/')) return { status: pane.status, ok: pane.status < 300, json: async () => ({}) };
     const [status, body] = url.includes('/threads') ? server.list(url) : server.thread(url);
     return { status, ok: status < 300, json: async () => JSON.parse(JSON.stringify(body)) };
   };
@@ -69,12 +80,16 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
     constructor() { watchers.add(this); }
     destroy() { watchers.delete(this); }
   };
-  SCRIPTS.forEach(source => window.eval(source));
+  const startRoom = () => SCRIPTS.forEach(source => window.eval(source));
+  // mobile.js は "use strict" で、eval では authExpired や poll がグローバルにならないため、ページと同じ通常のスクリプトとして実行する。
+  if (app) BEFORE_ROOM.forEach(source => new vm.Script(source).runInContext(dom.getInternalVMContext()));
+  // 認証切れを先に確定させる場合は、呼び出し側が startRoom を呼ぶ。
+  if (!expired) startRoom();
 
   const $ = selector => document.querySelector(selector);
   const view = () => window.history.state?.vktRoom?.view ?? null;
   const api = {
-    window, document, size, server, worker, $, view, watchers,
+    window, document, size, server, worker, $, view, watchers, requests, pane, startRoom,
     // 端末の「戻る」（close request）。受け取る CloseWatcher があれば閉じ、無ければ false。
     closeRequest: () => {
       const watcher = [...watchers].at(-1);
@@ -531,3 +546,71 @@ test('CloseWatcher が無いブラウザでは、Escape で 1 段戻る', async 
   await settle();
   assert.equal(ui.view(), 'list');
 });
+
+// ─── 認証切れ（issue #825）─────────────────────────────────────────────────
+// 通知の移動先を受け取り、受理の返事の数を返す。
+const offer = (ui, data) => {
+  let replies = 0;
+  const event = new ui.window.MessageEvent('message', { data: { type: 'vkt-open-room', ...data } });
+  Object.defineProperty(event, 'ports', { value: [{ postMessage: () => { replies += 1; } }] });
+  ui.worker.dispatchEvent(event);
+  return replies;
+};
+function assertExpiredScreen(ui) {
+  assert.equal(ui.$('#room-view').hidden, true);
+  assert.equal(ui.$('#room-card').hidden, true);
+  assert.equal(ui.document.body.classList.contains('mroom-open'), false);
+  assert.equal(ui.$('#auth-expired').hidden, false);
+  assert.equal(ui.$('#auth-expired-reload').closest('[inert]'), null);
+  assert.equal(Array.from(ui.document.body.children).some(node => node.inert), false);
+  assert.equal(ui.watchers.size, 0);
+}
+
+for (const [route, search] of [['会話の通知', `?room=${ID}&seq=1`], ['固定の文の通知', '?room=list'], ['通知なし', '']]) {
+  test(`認証切れが先に確定したら、${route}で開いても相談ルームを始めない`, async t => {
+    const ui = screen(t, { app: true, expired: true, closeWatcher: true, search });
+    await until(() => ui.window.authExpired, '認証切れ');
+    ui.startRoom();
+    await settle();
+    assertExpiredScreen(ui);
+    assert.equal(ui.view(), null);
+    assert.deepEqual(ui.requests.filter(url => url.includes('/api/resident-room/')), []);
+    // 移動先は URL に残り、認証が通る状態で再読み込みすると開ける。
+    assert.equal(ui.window.location.search, search);
+    // 受理を返さないため、Service Worker はこのページを移動先の URL で開き直す。
+    assert.equal(offer(ui, { thread: ID, seq: 1 }), 0);
+    assert.equal(offer(ui, { list: true }), 0);
+  });
+}
+
+for (const [route, search, arrived] of [
+  ['会話の通知', `?room=${ID}&seq=1`, ui => ui.bubbles().length === 2],
+  ['固定の文の通知', '?room=list', ui => !!ui.$('.mroom-thread')],
+  ['通知なし', '', ui => !ui.$('#room-card').hidden],
+]) {
+  test(`${route}で開いた後に 401 が届いたら閉じて、後からの応答・戻る・通知でも開かない`, async t => {
+    const ui = screen(t, { app: true, closeWatcher: true, search });
+    await until(() => arrived(ui), '表示');
+    // 相談ルームの応答を止めておき、認証切れの後で返す。
+    const realFetch = ui.window.fetch;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    ui.window.fetch = async url => {
+      const response = await realFetch(url);
+      if (String(url).includes('/api/resident-room/')) await gate;
+      return response;
+    };
+    const waiting = ui.tick();
+    ui.pane.status = 401;
+    await ui.window.poll();
+    assertExpiredScreen(ui);
+    release();
+    await waiting;
+    ui.window.history.back();
+    await settle();
+    assert.equal(offer(ui, { thread: ID, seq: 1 }), 0);
+    await settle();
+    assertExpiredScreen(ui);
+    assert.doesNotMatch(ui.text(), /発言 1|相談の題/);
+  });
+}

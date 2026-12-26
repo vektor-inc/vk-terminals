@@ -9,7 +9,9 @@
   var State = window.VKMobileRoomState;
   var card = document.getElementById("room-card");
   var root = document.getElementById("room-view");
-  if (!Model || !State || !card || !root) return;
+  // 認証切れが先に確定していたら（mobile.js の取得が先に 401 になった場合）、何も始めない。
+  // 始めると、認証切れの画面の手前に相談ルームが開き、「再読み込み」を覆う。URL の移動先は残す。
+  if (!Model || !State || !card || !root || window.authExpired) return;
 
   var READ_KEY = "vkt.mobileRoom.read";
   var INTERVAL = 2000;

@@ -419,7 +419,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     return (item.replyWaits || []).filter(m => agents.some(a => a.id === m.id) && !isStopped(m.id)).length;
   }
   function listItem(item, agents) {
-    return { deliveryWaitCount: delayedCount(item), noReplyCount: item.noReplyCount || 0, replyCount: replyCount(item, agents), id: item.id, title: item.title, createdAt: item.createdAt, updatedAt: item.updatedAt, messageCount: item.messageCount, countedMessages: item.countedMessages, maxRounds: roundsOf(item),
+    return { deliveryWaitCount: delayedCount(item), noReplyCount: item.noReplyCount || 0, replyCount: replyCount(item, agents), id: item.id, title: item.title, createdAt: item.createdAt, updatedAt: item.updatedAt, messageCount: item.messageCount, otherCount: item.otherCount, countedMessages: item.countedMessages, maxRounds: roundsOf(item),
       limitReached: item.limitReached, limitReachedAtRounds: item.limitReachedAtRounds, stopped: item.stopped, participants: item.participants.map(({ id, name }) => ({ id, name })),
       // 閉じた作業ペインは数えない。
       workPaneCount: (item.workPanes || []).filter(key => workPaneState(key) !== 'closed').length };
@@ -722,6 +722,29 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     readResponses(thread);
     images.forEach((list, index) => { thread.messages[index] = { ...thread.messages[index], attachments: list }; });
     return { ok: true, thread };
+  }
+
+  /**
+   * 人向けの読み取りのうち、指定した範囲の発言だけを返す（スマホ画面。issue #825）。発言の番号は追記のたびに増えるだけなので、番号を位置の指定に使う。
+   * from を指定すると、その番号以降をすべて返す。指定しなければ、before より前（省略時は末尾まで）の新しい limit 件を返す。
+   * 添付の確認は返す発言の分だけ行い、会話ログは読まない。
+   */
+  const readWindow = (threadId, range) => readSteady(threadId, 'human', () => buildWindow(threadId, range));
+  async function buildWindow(threadId, { before = null, from = null, limit = 30 } = {}) {
+    const found = await lookup(threadId, 'read', 'human');
+    if (!found.ok) return found;
+    const thread = savedFullOf(found.thread);
+    const all = thread.messages;
+    const older = before === null ? all : all.filter(m => m.seq < before);
+    const messages = from === null ? older.slice(-limit) : all.filter(m => m.seq >= from);
+    if (attachments) {
+      const originals = new Map(found.thread.messages.map(m => [m.seq, workMessage(m)]));
+      for (let index = 0; index < messages.length; index += 1) {
+        messages[index] = { ...messages[index], attachments: await attachments.list(threadId, originals.get(messages[index].seq)) };
+      }
+    }
+    if (deleted.has(threadId)) return refuse('thread-not-found', 'read', 'human');
+    return { ok: true, thread: { ...thread, messages }, messageCount: all.length, otherCount: all.filter(m => m.author.kind !== 'human').length };
   }
 
   // 画面向けの本文のうち、添付を除く保存済みの状態。読み取りと、一時停止・再開の応答で共通にする。
@@ -1377,7 +1400,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     preview, dismiss: tracked(dismiss), claimNotifications: tracked(claimNotifications),
     createIssue: tracked(createIssue), recordWorkPane: tracked(recordWorkPane), post: tracked(post), pause: tracked(pause), resume: tracked(resume), remove: tracked(remove), isDeleted: threadId => deleted.has(threadId), isPausedSince, releaseNotice: tracked(releaseNotice), pump,
     responseAction: tracked(responseAction), deliveryWaitAction: tracked(deliveryWaitAction), claimDelayNotifications: tracked(claimDelayNotifications),
-    list: listThreads, listForResident, readFull, readForResident,
+    list: listThreads, listForResident, readFull, readWindow, readForResident,
     close,
   };
 }

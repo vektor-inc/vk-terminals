@@ -72,7 +72,7 @@ function stripLineComments(source) {
 // ── 1. #notify-error の HTML 属性 ──────────────────────────────────────────
 
 test('#notify-error は #notify-card 内にあり role="alert" を最初から持つ', () => {
-  const cardMatch = html.match(/<div id="notify-card"[^>]*>([\s\S]*?)\n<\/div>\n<div id="usage-card"/);
+  const cardMatch = html.match(/<div id="notify-card"[^>]*>([\s\S]*?)\n<\/div>\n<!-- 相談ルーム/);
   assert.ok(cardMatch, '#notify-card のブロックが見つからない');
   const cardHtml = cardMatch[1];
   const errMatch = cardHtml.match(/<div[^>]*\bid="notify-error"[^>]*>/);

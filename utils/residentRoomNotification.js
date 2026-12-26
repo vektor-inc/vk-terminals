@@ -34,7 +34,7 @@ async function notifyRoomNotifications({ room, Notification, enabled, isVisible,
         try { notice.show(); } catch (error) { release(); throw error; }
       }
     } catch (error) { warn('Room notification:', error.message); }
-    try { await push({ title, body: delay ? body : `${body}\nパソコンの相談ルームで返事をしてください`, tag: `${delay ? 'room-delay' : 'room'}-${item.threadId}-${item.seq}` }); }
+    try { await push({ title, body: delay ? body : `${body}\nパソコンの相談ルームで返事をしてください`, tag: `${delay ? 'room-delay' : 'room'}-${item.threadId}-${item.seq}`, room: { thread: item.threadId, seq: item.seq } }); }
     catch (error) { warn('Room push notification:', error.message); }
   }
 }

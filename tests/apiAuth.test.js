@@ -299,6 +299,11 @@ const EXPECTED_AUTH_EXEMPT_GET_PATHS = [
   '/mobilePreviewText.js',
   '/mobile.js',
   '/notificationUiState.js',
+  '/residentRoomDelay.js',
+  '/residentRoomModel.js',
+  '/mobileRoomState.js',
+  '/mobileRoom.js',
+  '/mobileRoom.css',
   '/pushErrorMessages.js',
   '/sw.js',
   '/manifest.webmanifest',
@@ -307,11 +312,11 @@ const EXPECTED_AUTH_EXEMPT_GET_PATHS = [
   '/icons/ui.svg',
 ];
 
-test('AUTH_EXEMPT_GET_PATHS: 免除パスの集合は明示列挙した20パスと完全一致する（安藤のセキュリティレビュー再指摘・A-4。新しい静的ファイルを STATIC_FILES に足したら、このテストを更新する意思決定を必ず一度通す）', () => {
+test('AUTH_EXEMPT_GET_PATHS: 免除パスの集合は明示列挙した25パスと完全一致する（安藤のセキュリティレビュー再指摘・A-4。新しい静的ファイルを STATIC_FILES に足したら、このテストを更新する意思決定を必ず一度通す）', () => {
   const actual = [...AUTH_EXEMPT_GET_PATHS].sort();
   const expected = [...EXPECTED_AUTH_EXEMPT_GET_PATHS].sort();
   assert.deepEqual(actual, expected);
-  assert.equal(AUTH_EXEMPT_GET_PATHS.size, EXPECTED_AUTH_EXEMPT_GET_PATHS.length, '重複無しで20件であること');
+  assert.equal(AUTH_EXEMPT_GET_PATHS.size, EXPECTED_AUTH_EXEMPT_GET_PATHS.length, '重複無しで25件であること');
 });
 
 test('isAuthExemptPath: データを返す /api/* はすべて false（唯一の例外は /api/health）', () => {

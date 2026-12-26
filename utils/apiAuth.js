@@ -208,6 +208,20 @@ function buildAuthCookieHeader(token) {
   return `${AUTH_COOKIE_NAME}=${encoded}; Max-Age=${AUTH_COOKIE_MAX_AGE_SECONDS}; Path=/; HttpOnly; SameSite=Strict`;
 }
 
+/**
+ * このリクエストが、初回登録を済ませた端末からのものかを判定する（相談ルームの入口。issue #825）。
+ * 登録済みを示すのは初回登録で発行した Cookie だけとする。認証が不要な接続元かどうか・Authorization ヘッダは見ない。
+ * 呼ぶたびに現在のトークンと照合するため、再発行すると登録済みだった端末はすぐに通らなくなる。
+ * @param {import('http').IncomingMessage} req
+ * @param {string} expectedToken 現在有効なアクセストークン（本体）
+ * @returns {boolean} 確かめられないときは false
+ */
+function isRegisteredDevice(req, expectedToken) {
+  if (!isValidApiTokenFormat(expectedToken)) return false;
+  const cookie = parseCookieHeader(req?.headers?.cookie)[AUTH_COOKIE_NAME];
+  return timingSafeEqualStrings(cookie, deriveCookieToken(expectedToken));
+}
+
 // 認証を課さない GET パス（issue #313 レビュー対応・重大-2）。
 //   - `/api/health`: ヘルスチェック用途。ここだけこのファイルで直接管理する
 //     （utils/staticRoutes.js は「静的ファイル」の一覧であり、動的な /api/* は含めない）。
@@ -267,6 +281,7 @@ module.exports = {
   parseCookieHeader,
   extractTokenFromRequest,
   isAuthorizedRequest,
+  isRegisteredDevice,
   deriveCookieToken,
   buildAuthCookieHeader,
   isAuthExemptPath,

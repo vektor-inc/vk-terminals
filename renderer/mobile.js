@@ -93,6 +93,7 @@ function showAuthExpired() {
   var notifyCardEl = document.getElementById("notify-card");
   if (notifyCardEl) notifyCardEl.hidden = true;
   if (addPaneBtn) addPaneBtn.hidden = true;
+  if (window.VKMobileRoom) window.VKMobileRoom.stop();
 }
 
 // ─── 通知カード（issue #396）───────────────────────────────────────────────

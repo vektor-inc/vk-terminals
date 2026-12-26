@@ -919,16 +919,18 @@ async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSub
   } finally { release(); }
 }
 let visibleResidentRoom = null;
+// 定義されている常駐エージェントの ID と名前（読めないとき null）。
+function listResidentNames() {
+  const state = residentAgents.read();
+  return state.error ? null : { agents: state.agents.map(({ id, name }) => ({ id, name })) };
+}
 const residentRoom = require('./utils/residentRoom').createResidentRoom({
   files: require('./utils/residentRoomFiles').createRoomFiles(DATA_DIR),
   attachments: require('./utils/residentRoomAttachments').createRoomAttachments(DATA_DIR),
   workPaneState: key => residentWorkPanes.state(key),
   responseReader: require('./utils/residentRoomNoReply').createResponseReader(),
   conversation: id => residentRuntime?.states().find(state => state.id === id) || null,
-  listDefinitions: () => {
-    const state = residentAgents.read();
-    return state.error ? null : { agents: state.agents.map(({ id, name }) => ({ id, name })) };
-  },
+  listDefinitions: listResidentNames,
   isStopped: id => residentRuntime?.isStopped(id) === true,
   canDeliver: id => (residentRuntime ? residentRuntime.canDeliver(id) : Promise.resolve({ ok: false, reason: 'starting' })),
   deliver: deliverResidentNotice,
@@ -4919,6 +4921,9 @@ function startHttpApi() {
     });
   };
 
+  // 相談ルームの読み取りの入口（issue #825）。トークンは再発行で変わるため、呼ぶたびに読む。
+  const roomHttp = require('./utils/residentRoomHttp').createRoomHttp({ room: residentRoom, listDefinitions: listResidentNames, getToken: () => API_TOKEN });
+
   httpServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${API_PORT}`);
     const authRequired = shouldRequireAuth({
@@ -5087,6 +5092,13 @@ function startHttpApi() {
         });
         res.end(data);
       });
+      return;
+    }
+
+    // GET /api/resident-room/*（issue #825）— スマホ画面の相談ルーム。上の認証ゲートが不要と判断した接続でも、
+    // 登録済みの端末かどうかを中で必ず確かめる。
+    if (url.pathname.startsWith('/api/resident-room/')) {
+      roomHttp(req, res, url);
       return;
     }
 

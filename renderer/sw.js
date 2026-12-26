@@ -22,6 +22,13 @@ self.addEventListener("activate", function (event) {
   event.waitUntil(self.clients.claim());
 });
 
+// 相談ルームの移動先は、形を確かめた値だけを使う。移動先の URL はここで組み立て、受け取った文字列は URL にしない。
+function roomTarget(value) {
+  if (!value || typeof value.thread !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value.thread)) return null;
+  if (!Number.isSafeInteger(value.seq) || value.seq < 1 || value.seq >= 1000000) return null;
+  return { thread: value.thread, seq: value.seq };
+}
+
 self.addEventListener("push", function (event) {
   var data = {};
   try {
@@ -34,6 +41,7 @@ self.addEventListener("push", function (event) {
   var title = (data && data.title) || "VK Terminals";
   var body = (data && data.body) || "";
   var tag = (data && data.tag) || "vk-terminals";
+  var room = roomTarget(data && data.room);
   event.waitUntil(
     self.registration.showNotification(title, {
       body: body,
@@ -43,21 +51,28 @@ self.addEventListener("push", function (event) {
       // 再度バイブレーション・音を鳴らさない（連続する状態変化での過剰な通知を避ける）。
       icon: "/icons/icon-192.png",
       badge: "/icons/icon-192.png",
+      // 相談ルームの通知は、押したときの移動先（スレッドと発言の番号）を持たせる（issue #825）。
+      data: room ? { room: room } : null,
     })
   );
 });
 
 self.addEventListener("notificationclick", function (event) {
   event.notification.close();
+  var room = roomTarget(event.notification.data && event.notification.data.room);
   event.waitUntil(
     self.clients
       .matchAll({ type: "window", includeUncontrolled: true })
       .then(function (clientList) {
         for (var i = 0; i < clientList.length; i++) {
           var client = clientList[i];
-          if ("focus" in client) return client.focus();
+          if ("focus" in client) {
+            // 開いているページには移動先を渡して、ページの中で会話へ移る。
+            if (room) client.postMessage({ type: "vkt-open-room", thread: room.thread, seq: room.seq });
+            return client.focus();
+          }
         }
-        if (self.clients.openWindow) return self.clients.openWindow("/");
+        if (self.clients.openWindow) return self.clients.openWindow(room ? "/?room=" + room.thread + "&seq=" + room.seq : "/");
         return undefined;
       })
   );

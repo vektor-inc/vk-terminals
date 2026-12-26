@@ -2328,6 +2328,8 @@ test('A174: 保存のあとに定義の読み込みに失敗していて、や�
   fail();
   await assert.rejects(stopping, /cannot stop/);
   await saving; await broken;
+  const [view] = f.runtime.states();
+  assert.deepEqual([view.status, view.reason, view.stopped, view.termId], ['error', 'stop-failed', true, '1']);
 });
 
 // A177: 削除による停止を待つ間にアプリの終了が始まったら、手放し・記録の削除・通知へ進まない。

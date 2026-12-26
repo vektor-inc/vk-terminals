@@ -415,6 +415,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     transition(entry, { status: 'error', reason: entry.corrupt ? 'record-corrupt' : stopFailed ? 'stop-failed' : error.reason || 'launch-failed' });
     publishSafe(entry);
   }
+  // 停止を求められている常駐の調停（settleOnce）が、いま、ペインの終了まで進めるか。進めない条件を足したら、ここにも反映する。
+  // abortPending: 引き継ぎの取りやめを保存できていない（settleOnce の flushPending と、周期の確認の steps.step が、ここで打ち切る）。
+  // flushPending のもう一方の条件（保存できなかった引き継ぎの判断）は、停止の要求の保存が引き継ぎを外すため、ここでは残らない。
+  // 所有権の復元の失敗は、停止の受け付けの前に拒否し、停止の終了を待つ間には起きない。
+  function stopRetryCanStart(entry) {
+    return !closed && validDefinitions && !entry.abortPending;
+  }
   async function isolate(entry, operation) {
     const revision = entry.revision;
     try { await operation(); } catch (error) {
@@ -622,13 +629,15 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         if (!entry.desired) { console.warn('Resident operation after deletion:', error.message); return; }
         // 停止の終了を待つ間に定義が保存され、停止の要求が残っていれば、後ろに並んだ保存の調停がすぐに停止をやり直す。
         // この失敗は状態にも呼び出し元への例外にもせず、引き継いだことを結果で返す（やり直しの結果は状態の通知で伝わる）。
-        // やり直しが始まらないとき（アプリの終了中・定義を読めない）は、引き継ぎにしない。
-        if (stopped && error.residentStopFailed === true && entry.saveCount !== saveCount && entry.record.stopped && !closed && validDefinitions) {
+        // やり直しが始まらないとき（stopRetryCanStart）は、引き継ぎにしない。
+        const savedWhileStopping = stopped && error.residentStopFailed === true && entry.saveCount !== saveCount && entry.record.stopped;
+        if (savedWhileStopping && stopRetryCanStart(entry)) {
           console.warn('Resident stop superseded by a save:', error.message);
           return { superseded: true };
         }
         // 停止の失敗は、周期の確認と同じ形（stop-failed の異常）で、応答を返す前に状態へ反映する（改訂が変わっていれば、あとの調停に任せる）。
-        if (stopped) markFailed(entry, revision, error);
+        // 保存で改訂が変わっていても、その保存の調停がやり直せないなら、任せる先が無いので今の改訂で反映する（アプリの終了中は除く）。
+        if (stopped) markFailed(entry, savedWhileStopping && !closed ? entry.revision : revision, error);
         throw error;
       }
     });

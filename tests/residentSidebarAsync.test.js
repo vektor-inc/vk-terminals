@@ -1147,6 +1147,19 @@ describe('A174: やり直しへ引き継がれた停止', () => {
     expect(await stopFailedSentences(win)).toEqual(['Fakeを停止できませんでした']);
   });
 
+  test('応答の行が停止中でペインが残る形（内容を変えた保存）でも、失敗を出さず、止まったら一度だけ「停止しました」', async t => {
+    const win = fixture(t);
+    await pendingStop(win);
+    await respond(win, { status: 'stopped', termId: 't9' });
+    expect(failureHidden(win)).toBe(true);
+    await flushAnnounce(win, 'MARK-S1C');
+    expect(await stopFailedSentences(win)).toEqual([]);
+    expect(stoppedCount(win)).toBe(0);
+    await apply(win, done);
+    await flushAnnounce(win, 'MARK-S1D');
+    expect(stoppedCount(win)).toBe(1);
+  });
+
   test('やり直しの成功の通知が応答より先でも、「停止しました」は一度だけ', async t => {
     const win = fixture(t);
     await pendingStop(win);

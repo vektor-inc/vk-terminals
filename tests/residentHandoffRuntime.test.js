@@ -2035,3 +2035,37 @@ for (const engine of ['claude', 'codex']) {
     });
   }
 }
+
+// #744（A174）: 停止を待つ間の保存で運用記録を書けず、引き継ぎの取りやめを保存できないと、保存の調停は停止をやり直せない。失敗を隠さない。
+test('A174: 停止を待つ間の保存で運用記録を書けないときは、引き継ぎにせず停止の失敗にする。書けるようになったらやり直して止まる', async () => {
+  let rejectFirst;
+  let attempts = 0;
+  const stops = [];
+  const f = await started({ overrides: { stop: async request => {
+    stops.push(request);
+    attempts += 1;
+    if (attempts === 1) await new Promise((_, reject) => { rejectFirst = reject; });
+  } } });
+  const stopping = f.runtime.stop('one').then(value => ({ value }), error => ({ error }));
+  await new Promise(resolve => setImmediate(resolve));
+  const save = f.options.files.save;
+  f.options.files.save = () => { throw new Error('disk full'); };
+  const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
+  rejectFirst(Object.assign(new Error('cannot stop'), { residentStopFailed: true }));
+  const result = await stopping;
+  await saving;
+  await tick(f.runtime);
+  assert.equal(result.value, undefined, '引き継ぎにしない');
+  assert.equal(result.error?.message, 'cannot stop');
+  assert.equal(stops.length, 1, '書けない間は、やり直しが始まらない');
+  assert.deepEqual([f.view().status, f.view().reason, f.view().termId], ['error', 'stop-failed', '1']);
+  assert.equal(f.calls.notifications.at(-1).reason, 'stop-failed');
+
+  f.options.files.save = save;
+  f.calls.notifications.length = 0;
+  await tick(f.runtime);
+  await tick(f.runtime);
+  assert.equal(stops.length, 2);
+  assert.deepEqual([f.view().status, f.view().reason, f.view().termId], ['stopped', '', null]);
+  assert.equal(f.calls.notifications.filter(note => note.status === 'stopped' && note.termId === null).length, 1);
+});

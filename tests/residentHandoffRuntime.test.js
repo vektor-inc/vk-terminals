@@ -2036,36 +2036,163 @@ for (const engine of ['claude', 'codex']) {
   }
 }
 
-// #744（A174）: 停止を待つ間の保存で運用記録を書けず、引き継ぎの取りやめを保存できないと、保存の調停は停止をやり直せない。失敗を隠さない。
-test('A174: 停止を待つ間の保存で運用記録を書けないときは、引き継ぎにせず停止の失敗にする。書けるようになったらやり直して止まる', async () => {
-  let rejectFirst;
-  let attempts = 0;
+// #744（A174）: 停止を待つ間の保存で引き継いだ停止の失敗は、やり直しに進めないか、やり直しも失敗したら、必ず stop-failed にする。
+// 常駐 two は、調停を待たせる別の常駐の削除用。停止の呼び出しは、常駐と回数ごとに止めて、テストから成否を決める。
+async function heldStopFixture() {
+  const two = { ...agent(), id: 'two', name: 'two' };
   const stops = [];
-  const f = await started({ overrides: { stop: async request => {
-    stops.push(request);
-    attempts += 1;
-    if (attempts === 1) await new Promise((_, reject) => { rejectFirst = reject; });
+  const gates = new Map();
+  const hold = new Set(['one:1']);
+  const f = fixture({ overrides: { stop: async request => {
+    stops.push(request.id);
+    const key = `${request.id}:${stops.filter(id => id === request.id).length}`;
+    if (hold.has(key)) await new Promise((resolve, reject) => gates.set(key, { resolve, reject }));
   } } });
-  const stopping = f.runtime.stop('one').then(value => ({ value }), error => ({ error }));
-  await new Promise(resolve => setImmediate(resolve));
+  await f.runtime.reconcile({ agents: [two, agent()], error: '' });
+  const idleLoop = async () => { for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve)); };
   const save = f.options.files.save;
-  f.options.files.save = () => { throw new Error('disk full'); };
-  const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
-  rejectFirst(Object.assign(new Error('cannot stop'), { residentStopFailed: true }));
-  const result = await stopping;
-  await saving;
-  await tick(f.runtime);
-  assert.equal(result.value, undefined, '引き継ぎにしない');
-  assert.equal(result.error?.message, 'cannot stop');
-  assert.equal(stops.length, 1, '書けない間は、やり直しが始まらない');
-  assert.deepEqual([f.view().status, f.view().reason, f.view().termId], ['error', 'stop-failed', '1']);
-  assert.equal(f.calls.notifications.at(-1).reason, 'stop-failed');
-
-  f.options.files.save = save;
+  const edit = (role, others = [two]) => f.runtime.reconcile({ agents: [...others, { ...agent(), role }], error: '' }, { retryId: 'one' });
+  const stopping = f.runtime.stop('one').then(value => value, error => error.message);
+  await idleLoop();
   f.calls.notifications.length = 0;
-  await tick(f.runtime);
-  await tick(f.runtime);
-  assert.equal(stops.length, 2);
+  return {
+    f, two, edit, hold, stopping, idleLoop,
+    fail: key => gates.get(key).reject(Object.assign(new Error('cannot stop'), { residentStopFailed: true })),
+    release: key => gates.get(key).resolve(),
+    breakWrites: () => { f.options.files.save = () => { throw new Error('disk full'); }; },
+    failNextWrite: () => { f.options.files.save = () => { f.options.files.save = save; throw new Error('disk full'); }; },
+    restoreWrites: () => { f.options.files.save = save; },
+    result: () => {
+      const view = f.runtime.states().find(state => state.id === 'one');
+      return {
+        state: view && [view.status, view.reason, view.termId],
+        notices: f.calls.notifications.filter(note => note.id === 'one' && note.reason === 'stop-failed').length,
+        attempts: stops.filter(id => id === 'one').length,
+      };
+    },
+  };
+}
+const HELD = ['error', 'stop-failed', '1'];
+const STOPPED = ['stopped', '', null];
+// 待たされる調停を作る: two を削除して one を編集し、one の最初の停止を失敗させると、調停は two の停止で待つ。
+async function waitBehindOtherDeletion(h) {
+  h.hold.add('two:1');
+  const saving = h.edit('変更', []);
+  h.fail('one:1');
+  await h.idleLoop();
+  return saving;
+}
+async function waitDuringRetry(h) {
+  h.hold.add('one:2');
+  const saving = h.edit('変更');
+  h.fail('one:1');
+  await h.idleLoop();
+  return saving;
+}
+
+for (const [label, run, expected] of [
+  ['保存がずっと書けない', async h => {
+    h.breakWrites();
+    const saving = h.edit('変更');
+    h.fail('one:1');
+    await saving;
+  }, { state: HELD, notices: 1, attempts: 1 }],
+  ['保存時の書き込みの失敗が1回だけ', async h => {
+    h.failNextWrite();
+    const saving = h.edit('変更');
+    h.fail('one:1');
+    await saving;
+  }, { state: STOPPED, notices: 0, attempts: 2 }],
+  ['別の常駐の削除で待たされる間の再編集で書けない', async h => {
+    const saving = waitBehindOtherDeletion(h);
+    await h.idleLoop();
+    h.breakWrites();
+    const again = h.edit('再変更', []);
+    h.release('two:1');
+    await saving; await again;
+  }, { state: HELD, notices: 1, attempts: 1 }],
+  ['別の常駐の削除で待たされる間に定義を読めなくなる', async h => {
+    const saving = waitBehindOtherDeletion(h);
+    await h.idleLoop();
+    const broken = h.f.runtime.reconcile({ agents: [], error: 'broken definitions' });
+    h.release('two:1');
+    await saving; await broken;
+  }, { state: HELD, notices: 1, attempts: 1 }],
+  ['保存のあとで定義を読めなくなる（調停が始まる前）', async h => {
+    const saving = h.edit('変更');
+    const broken = h.f.runtime.reconcile({ agents: [], error: 'broken definitions' });
+    h.fail('one:1');
+    await saving; await broken;
+  }, { state: HELD, notices: 1, attempts: 1 }],
+  ['やり直し中の再編集で書けず、やり直しも失敗する', async h => {
+    const saving = waitDuringRetry(h);
+    await h.idleLoop();
+    h.breakWrites();
+    const again = h.edit('再変更');
+    h.fail('one:2');
+    await saving; await again;
+  }, { state: HELD, notices: 1, attempts: 2 }],
+]) {
+  test(`A174 判定表: ${label}`, async () => {
+    const h = await heldStopFixture();
+    await run(h);
+    assert.deepEqual(await h.stopping, { superseded: true });
+    await h.idleLoop();
+    assert.deepEqual(h.result(), expected);
+    // 書き込みが直って定義が読めれば、やり直して止まり、同じ失敗を重ねて通知しない。
+    h.restoreWrites();
+    await h.edit('復旧', label.startsWith('別の常駐') ? [] : [h.two]);
+    await tick(h.f.runtime);
+    assert.deepEqual(h.result().state, STOPPED);
+    assert.equal(h.result().notices, expected.notices);
+  });
+}
+
+test('A174 判定表: 順番待ちの間に停止の要求が2回重なったら、先の要求の失敗は出さず、後の要求の停止に任せる', async () => {
+  const two = { ...agent(), id: 'two', name: 'two' };
+  let releaseTwo;
+  let attempts = 0;
+  const f = fixture({ overrides: { stop: async request => {
+    if (request.id === 'two') await new Promise(resolve => { releaseTwo = resolve; });
+    else if (++attempts === 1) throw Object.assign(new Error('cannot stop'), { residentStopFailed: true });
+  } } });
+  await f.runtime.reconcile({ agents: [two, agent()], error: '' });
+  f.calls.notifications.length = 0;
+  const blocking = f.runtime.stop('two'); // 順番待ちを作る（two の停止が終わるまで、one の停止は始まらない）
+  const first = f.runtime.stop('one').catch(error => error.message);
+  const second = f.runtime.stop('one');
+  for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve));
+  releaseTwo();
+  assert.equal(await first, 'cannot stop');
+  await second; await blocking;
+  assert.equal(f.calls.notifications.filter(note => note.reason === 'stop-failed').length, 0);
   assert.deepEqual([f.view().status, f.view().reason, f.view().termId], ['stopped', '', null]);
-  assert.equal(f.calls.notifications.filter(note => note.status === 'stopped' && note.termId === null).length, 1);
 });
+
+// 引き継いだ失敗を持ったまま、再開・削除・別の停止の要求に切り替わったら、古い失敗は出さない。
+for (const [label, interrupt] of [
+  ['再開', h => h.f.runtime.resume('one')],
+  ['削除', h => h.f.runtime.reconcile({ agents: [], error: '' })],
+  ['別の停止の要求', h => h.f.runtime.stop('one')],
+]) {
+  test(`A174 判定表: 待たされる間の${label}のあとは、古い失敗を出さない`, async () => {
+    const h = await heldStopFixture();
+    const saving = waitBehindOtherDeletion(h);
+    await h.idleLoop();
+    const next = interrupt(h);
+    const broken = label === '削除' ? null : h.f.runtime.reconcile({ agents: [], error: 'broken definitions' });
+    h.release('two:1');
+    await saving; await next; await broken;
+    assert.equal(h.result().notices, 0);
+  });
+
+  test(`A174 判定表: やり直し中の${label}のあと、やり直しが失敗しても古い失敗を出さない`, async () => {
+    const h = await heldStopFixture();
+    const saving = waitDuringRetry(h);
+    await h.idleLoop();
+    const next = interrupt(h);
+    h.fail('one:2');
+    await saving; await next;
+    assert.equal(h.result().notices, 0);
+  });
+}

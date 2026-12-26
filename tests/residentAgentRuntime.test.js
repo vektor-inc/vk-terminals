@@ -2321,12 +2321,12 @@ test('A174: 保存のあとに再開された停止の失敗は、停止の要�
   assert.equal(f.runtime.states()[0].stopped, false);
 });
 
-test('A174: 保存のあとに定義の読み込みに失敗していて、やり直しが始まらないときは、引き継ぎにしない', async () => {
+test('A174: 保存のあとに定義の読み込みに失敗していて、やり直しが始まらないときは、状態を停止の失敗にする', async () => {
   const { f, stopping, fail } = await supersededStopFixture();
   const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
   const broken = f.runtime.reconcile({ agents: [], error: 'broken definitions' });
   fail();
-  await assert.rejects(stopping, /cannot stop/);
+  assert.deepEqual(await stopping, { superseded: true });
   await saving; await broken;
   const [view] = f.runtime.states();
   assert.deepEqual([view.status, view.reason, view.stopped, view.termId], ['error', 'stop-failed', true, '1']);

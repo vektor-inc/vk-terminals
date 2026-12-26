@@ -1,6 +1,7 @@
 # Changelog
 
 - [ 不具合修正 ] 常駐エージェントの停止中に定義を保存すると、自動のやり直しが続いていても停止の失敗が案内されることがある問題を修正（[#744](https://github.com/vektor-inc/vk-terminals/issues/744)）
+- [ 不具合修正 ] 常駐エージェントの停止中に定義を保存すると、停止できていないのに異常が表示されないことがある問題を修正（[#744](https://github.com/vektor-inc/vk-terminals/issues/744)）
 - [ 不具合修正 ] 常駐エージェントの削除中にアプリを終了すると、終了の開始後も片付けが続く問題を修正（[#744](https://github.com/vektor-inc/vk-terminals/issues/744)）
 
 ## 1.120.0

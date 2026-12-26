@@ -238,3 +238,17 @@ test('登録の世代: 利用者の入力からは取らず、保存の読み込
   assert.deepEqual(push.selectRegisteredSubscriptions([raw, { endpoint: 'b' }], raw.registration), [raw]);
   for (const generation of ['', undefined, 'x']) assert.deepEqual(push.selectRegisteredSubscriptions([raw, { endpoint: 'b' }], generation), []);
 });
+
+test('再確認: 同じ宛先が無ければ一覧を変えず、あれば世代だけを付ける', () => {
+  const push = require('../utils/webPushSubscriptions');
+  const generation = 'c'.repeat(64);
+  const item = { endpoint: 'a', keys: { p256dh: 'p', auth: 'q' } };
+  const list = [item];
+  for (const target of [{ ...item, endpoint: 'b' }, { ...item, keys: { p256dh: 'x', auth: 'q' } }, null]) {
+    assert.equal(push.reconfirmSubscription(list, target, generation), list);
+  }
+  assert.equal(push.reconfirmSubscription(list, item, ''), list);
+  const next = push.reconfirmSubscription(list, { ...item }, generation);
+  assert.deepEqual(next, [{ ...item, registration: generation }]);
+  assert.equal(push.reconfirmSubscription(next, item, generation), next, '同じ世代なら保存し直さない');
+});

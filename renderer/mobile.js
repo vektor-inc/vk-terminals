@@ -294,16 +294,16 @@ async function handleNotifyRequestClick() {
   }
 }
 
-// 通知を登録済みの端末でこのページを開いたら、今の宛先をもう一度送り、サーバーに端末の登録を確かめてもらう
+// 通知を受け取っている端末でこのページを開いたら、今の宛先をもう一度送り、サーバーに端末の登録を確かめてもらう
 // （相談ルームの通知は登録済みの端末だけに届く。ボタンの押し直しは要らない）。失敗は次に開いたときにやり直す。
-var pushReconfirm = Promise.resolve();
+// サーバーは本体にある宛先を更新するだけで作らないため、「停止」はこの通信を待たない。
 function reconfirmPushSubscription() {
-  pushReconfirm = getExistingPushSubscription().then(function (subscription) {
+  return getExistingPushSubscription().then(function (subscription) {
     if (!subscription) return null;
     return fetch("/api/push-subscribe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ subscription: subscription.toJSON() })
+      body: JSON.stringify({ subscription: subscription.toJSON(), refresh: true })
     });
   }).catch(function () { return null; });
 }
@@ -318,8 +318,6 @@ async function handleNotifyStopClick() {
     notifyStopBtn.textContent = NOTIFY_STOP_LABEL_BUSY;
   }
   try {
-    // 停止より後に再確認が届くと、宛先が登録し直されるため、先に終わらせる。
-    await pushReconfirm;
     var reg = await ensureServiceWorkerRegistration();
     var subscription = reg ? await reg.pushManager.getSubscription() : null;
     var endpoint = subscription ? subscription.endpoint : "";

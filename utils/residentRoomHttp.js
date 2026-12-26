@@ -3,10 +3,12 @@
 //   GET /api/resident-room/threads  スレッドの一覧（要返事を先に、新しい順で 30 件と総数）
 //   GET /api/resident-room/thread   会話（番号を指定して 30 件ずつさかのぼる）
 //   GET /api/resident-room/image    添付画像（スレッド・発言・画像の番号を照合する）
+//   GET /api/resident-room/notification  Push の参照 ID に対応する通知の内容
 // どれも登録済みの端末（初回登録の Cookie）からだけ使える。応答は、内部の記録から削るのではなく、返す項目を 1 つずつ組み立てる。
 // 失敗の応答は固定の短い語だけを返し、パスや例外の文は出さない。
 const { createHash } = require('node:crypto');
-const { isRegisteredDevice } = require('./apiAuth');
+const { isRegisteredDevice, deriveRegistrationGeneration } = require('./apiAuth');
+const { REF_ID } = require('./residentRoomPushRefs');
 const { THREAD_ID, MAX_MESSAGES } = require('./residentRoomFiles');
 const NoReply = require('./residentRoomNoReply');
 const Model = require('../renderer/residentRoomModel');
@@ -87,8 +89,9 @@ function messageView(message, thread, now) {
  * @param {{list: Function, readWindow: Function, attachmentImage: Function}} deps.room 相談ルーム（utils/residentRoom.js）
  * @param {() => ({agents: object[]}|null)} deps.listDefinitions 定義されている常駐エージェント
  * @param {() => string} deps.getToken 現在有効なアクセストークン
+ * @param {{get: Function}} [deps.notificationRefs] 通知の内容（utils/residentRoomPushRefs.js）
  */
-function createRoomHttp({ room, listDefinitions, getToken, now = Date.now, warn = console.warn }) {
+function createRoomHttp({ room, listDefinitions, getToken, notificationRefs, now = Date.now, warn = console.warn }) {
   const registered = req => isRegisteredDevice(req, getToken());
   const refuse = res => sendJson(res, 403, { error: 'not-registered' });
   // 読み取りを待つ間にトークンが再発行されたら、内容も失敗の理由も返さない。
@@ -155,7 +158,17 @@ function createRoomHttp({ room, listDefinitions, getToken, now = Date.now, warn 
     res.end(bytes);
   }
 
-  const routes = new Map([['threads', threads], ['thread', thread], ['image', image]]);
+  // 通知の内容。参照の期限と登録の世代が合うときだけ返す（登録の Cookie は入口で確かめている）。
+  async function notification(req, res, url) {
+    const query = readQuery(url.searchParams, ['ref']);
+    if (!query || !REF_ID.test(query.ref || '')) return sendJson(res, 400, { error: 'invalid-query' });
+    const payload = notificationRefs?.get(query.ref, deriveRegistrationGeneration(getToken()));
+    if (!payload) return reply(req, res, { error: 'notification-not-found' }, 404);
+    const { title, body, tag, room: target } = payload;
+    return reply(req, res, { title, body, tag, room: { thread: target.thread, seq: target.seq } });
+  }
+
+  const routes = new Map([['threads', threads], ['thread', thread], ['image', image], ['notification', notification]]);
 
   return async function handle(req, res, url) {
     try {

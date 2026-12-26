@@ -14,8 +14,10 @@
     const number = typeof seq === 'string' && /^[1-9][0-9]{0,5}$/.test(seq) ? Number(seq) : seq;
     return Number.isSafeInteger(number) && number > 0 && number < 1000000 ? { thread, seq: number } : null;
   }
+  /** URL の移動先。room=list は一覧。 */
   function targetFromSearch(search) {
     const params = new URLSearchParams(search);
+    if (params.get('room') === 'list') return { list: true };
     return target(params.get('room'), params.get('seq'));
   }
 
@@ -29,27 +31,41 @@
   /** 一覧の 1 件の新着数。初回より後にできたスレッドは、記録が無いので全件が新着になる。 */
   const unreadOf = (thread, read) => (read ? Math.max(0, thread.otherCount - (read[thread.id] || 0)) : 0);
 
+  // ─── 本体の応答の形 ───────────────────────────────────────────────────────
+  // 描画と再取得で使う項目は、すべてここで型と範囲を定める。どれも値を文字列などへ変換せずに確かめ、欠けは受け付けない。
+  // 本体が返す形は utils/residentRoomHttp.js。
+  const MAX_SEQ = 1000; // 1 スレッドの発言の上限（utils/residentRoomCore.js の MAX_MESSAGES）
+  const TONES = 8; // renderer/residentRoomModel.js の avatar() の色の数
+  const REV = /^[a-f0-9]{40}$/;
+  const isText = value => typeof value === 'string';
+  const isFlag = value => typeof value === 'boolean';
+  const isId = value => isText(value) && THREAD_ID.test(value);
+  const isRev = value => isText(value) && REV.test(value);
   // 画面で日時として扱える数か（有限でも、範囲外の数は日時にできない）。
   const isDate = value => Number.isFinite(value) && Number.isFinite(new Date(value).getTime());
-  const isThreadRow = t => !!t && typeof t.id === 'string' && THREAD_ID.test(t.id) && typeof t.title === 'string' && isDate(t.updatedAt)
-    && [t.otherCount, t.replyCount, t.deliveryWaitCount, t.noReplyCount].every(isCount);
+  const isSeq = value => Number.isSafeInteger(value) && value >= 1 && value <= MAX_SEQ;
+  const oneOf = (...values) => value => values.includes(value);
+  const listOf = check => value => Array.isArray(value) && value.every(check);
+  const shape = fields => value => !!value && typeof value === 'object' && !Array.isArray(value)
+    && Object.entries(fields).every(([name, check]) => check(value[name]));
+
+  const isThreadRow = shape({ id: isId, title: isText, updatedAt: isDate, otherCount: isCount, replyCount: isCount,
+    deliveryWaitCount: isCount, noReplyCount: isCount, paused: isFlag, limitReached: isFlag });
+  const isAvailableList = shape({ available: oneOf(true), hasAgents: isFlag, total: isCount, replyTotal: isCount,
+    unreadable: isCount, threads: listOf(isThreadRow) });
+  const isUnavailableList = shape({ available: oneOf(false), hasAgents: isFlag, reason: oneOf('owned-elsewhere', 'unavailable') });
   /** 一覧の応答が、画面に使える形か。 */
-  function isThreadList(data) {
-    if (!data || typeof data !== 'object' || typeof data.hasAgents !== 'boolean') return false;
-    if (data.available === false) return typeof data.reason === 'string';
-    return data.available === true && isCount(data.total) && isCount(data.replyTotal) && isCount(data.unreadable)
-      && Array.isArray(data.threads) && data.threads.every(isThreadRow);
-  }
-  const isStrings = list => Array.isArray(list) && list.every(item => typeof item === 'string');
-  const isMessage = m => !!m && Number.isSafeInteger(m.seq) && m.seq > 0 && isDate(m.at) && typeof m.text === 'string' && typeof m.name === 'string'
-    && ['human', 'resident', 'system'].includes(m.kind) && isStrings(m.mentions) && isStrings(m.notes) && isStrings(m.noReply)
-    && Array.isArray(m.waits) && m.waits.every(w => w && typeof w.text === 'string')
-    && Array.isArray(m.images) && m.images.every(i => i && THREAD_ID.test(i.id) && typeof i.name === 'string');
+  const isThreadList = data => isAvailableList(data) || isUnavailableList(data);
+
+  const isMessage = shape({ seq: isSeq, at: isDate, kind: oneOf('human', 'resident', 'system'), name: isText,
+    tone: value => isCount(value) && value < TONES, text: isText, mentions: listOf(isText),
+    reply: oneOf(null, 'waiting', 'answered', 'dismissed', 'paused', 'ended'), limit: isFlag, notes: listOf(isText),
+    waits: listOf(shape({ text: isText, automatic: isFlag, highlight: isFlag })), noReply: listOf(isText),
+    images: listOf(shape({ id: isId, name: isText })) });
+  const isPage = shape({ rev: isRev, messages: listOf(isMessage),
+    thread: shape({ id: isId, title: isText, paused: isFlag, limitReached: isFlag, messageCount: isCount, otherCount: isCount }) });
   /** 会話の応答が、指定したスレッドのもので、画面に使える形か。 */
-  function isThreadPage(data, id) {
-    return !!data && !!data.thread && data.thread.id === id && typeof data.thread.title === 'string' && isCount(data.thread.otherCount)
-      && isCount(data.thread.messageCount) && typeof data.rev === 'string' && Array.isArray(data.messages) && data.messages.every(isMessage);
-  }
+  const isThreadPage = (data, id) => isPage(data) && data.thread.id === id;
 
   /**
    * 会話の応答の扱い。「変化なし」は、rev を送った差分取得で、同じ rev が返ったときだけ受け付ける。

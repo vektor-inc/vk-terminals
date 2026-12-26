@@ -15,18 +15,21 @@ const IMAGE = '00000000-0000-4000-8000-000000000002';
 const SCRIPTS = ['residentRoomDelay.js', 'residentRoomModel.js', 'mobileRoomState.js', 'mobileRoom.js']
   .map(name => fs.readFileSync(resolveStaticFilePath(ROOT, STATIC_FILES[`/${name}`]), 'utf8'));
 
+// 本体の rev は sha1 の 16 進 40 文字。
+const rev = letter => letter.repeat(40);
 const message = (seq, text = `発言 ${seq}`, extra = {}) => ({ seq, at: 1_000_000 + seq, kind: 'resident', name: 'ミナト', tone: 0, text,
   mentions: [], reply: null, limit: false, notes: [], waits: [], noReply: [], images: [], ...extra });
-const page = (messages, { rev = 'a', otherCount = messages.at(-1).seq, title = '相談の題' } = {}) => ({
-  thread: { id: ID, title, paused: false, limitReached: false, messageCount: otherCount, otherCount }, messages, rev });
+const page = (messages, { rev: revision = rev('a'), otherCount = messages.at(-1).seq, title = '相談の題' } = {}) => ({
+  thread: { id: ID, title, paused: false, limitReached: false, messageCount: otherCount, otherCount }, messages, rev: revision });
 const threadList = otherCount => ({ available: true, hasAgents: true, total: 1, replyTotal: 0, unreadable: 0,
   threads: [{ id: ID, title: '相談の題', updatedAt: 1_000_000, otherCount, replyCount: 0, deliveryWaitCount: 0, noReplyCount: 0, paused: false, limitReached: false }] });
 
 // 条件を満たすまで、非同期の処理（fetch の応答・履歴の移動）を進める。
 async function until(check, label) {
-  for (let i = 0; i < 200; i += 1) {
+  // 回数ではなく時間で打ち切る（並列実行で処理が遅れても、待ち切れるようにする）。
+  for (const limit = Date.now() + 10000; Date.now() < limit;) {
     if (check()) return;
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setTimeout(resolve, 2));
   }
   assert.fail(`条件を満たさない: ${label}`);
 }
@@ -124,7 +127,7 @@ test('403 を受けた時点で拡大画像を外す（履歴の移動を待た�
 
 test('403 より前に送った応答が後から届いても、内容を戻さない', async t => {
   const ui = screen(t);
-  ui.server.thread = () => [200, page([message(31, '秘密の本文')], { rev: 'b' })];
+  ui.server.thread = () => [200, page([message(31, '秘密の本文')], { rev: rev('b') })];
   await ui.openThread();
   let release;
   const realFetch = ui.window.fetch;
@@ -147,7 +150,7 @@ test('既読は末尾まで見たときだけ進む。古い発言への移動�
   ui.worker.dispatchEvent(new ui.window.MessageEvent('message', { data: { type: 'vkt-open-room', thread: ID, seq: 5 } }));
   await until(() => ui.bubbles().length === 30, '会話');
   assert.equal(ui.read(), 0, '古い発言を開いただけ');
-  ui.server.thread = () => [200, { unchanged: true, rev: 'a' }];
+  ui.server.thread = () => [200, { unchanged: true, rev: rev('a') }];
   await ui.tick();
   ui.document.dispatchEvent(new ui.window.Event('visibilitychange'));
   ui.scrollTo(1451);
@@ -164,34 +167,34 @@ test('スクロールの要らない短い会話は、開いた時点で既読�
 
 test('過去の分の応答は発言を足すだけで、持っている発言・スレッドの状態を戻さない。次の差分取得は広がった範囲を読む', async t => {
   const ui = screen(t);
-  ui.server.thread = () => [200, page([message(31, '新しい内容')], { rev: 'a', title: '今の題' })];
+  ui.server.thread = () => [200, page([message(31, '新しい内容')], { rev: rev('a'), title: '今の題' })];
   await ui.openThread();
-  ui.server.thread = () => [200, page([message(30, '過去の発言'), message(31, '古い内容')], { rev: 'z', title: '古い題' })];
+  ui.server.thread = () => [200, page([message(30, '過去の発言'), message(31, '古い内容')], { rev: rev('e'), title: '古い題' })];
   ui.$('.mroom-older').click();
   await until(() => ui.bubbles().length === 2, '過去の発言');
   assert.deepEqual(ui.bubbles(), ['過去の発言', '新しい内容']);
   assert.equal(ui.$('.mroom-title').textContent, '今の題');
   const urls = [];
-  ui.server.thread = url => { urls.push(url); return [200, { unchanged: true, rev: 'a' }]; };
+  ui.server.thread = url => { urls.push(url); return [200, { unchanged: true, rev: rev('a') }]; };
   await ui.tick();
-  assert.match(urls[0], /&from=30&rev=a$/);
+  assert.match(urls[0], /&from=30&rev=a{40}$/);
 });
 
 test('形を確かめられない応答は読み込み失敗として扱い、直前の表示を保つ', async t => {
   const ui = screen(t);
   await ui.openThread();
   const broken = [
-    { unchanged: true, rev: 'other' },
-    { unchanged: 'true', rev: 'a' },
+    { unchanged: true, rev: rev('c') },
+    { unchanged: 'true', rev: rev('a') },
     {},
-    page([message(1, '壊れた日時', { at: 1e20 })], { rev: 'b' }),
+    page([message(1, '壊れた日時', { at: 1e20 })], { rev: rev('b') }),
   ];
   for (const body of broken) {
     ui.server.thread = () => [200, body];
     await ui.tick();
     assert.deepEqual(ui.bubbles(), ['発言 1', '発言 2'], JSON.stringify(body));
     assert.match(ui.$('.mroom-banner').textContent, /読み込めませんでした/);
-    ui.server.thread = () => [200, { unchanged: true, rev: 'a' }];
+    ui.server.thread = () => [200, { unchanged: true, rev: rev('a') }];
     await ui.tick();
     assert.equal(ui.$('.mroom-banner').hidden, true);
   }
@@ -199,7 +202,7 @@ test('形を確かめられない応答は読み込み失敗として扱い、�
 
 test('最初の取得に「変化なし」が返っても、読み込み失敗として扱う', async t => {
   const ui = screen(t);
-  ui.server.thread = () => [200, { unchanged: true, rev: 'a' }];
+  ui.server.thread = () => [200, { unchanged: true, rev: rev('a') }];
   await ui.openThread();
   assert.match(ui.$('.mroom-state').textContent, /読み込めませんでした。/);
 });
@@ -240,7 +243,7 @@ test('会話の取得が失敗から回復したら、読めなかったサム�
   ui.server.thread = () => [503, {}];
   await ui.tick();
   assert.equal(failed.textContent, '画像を表示できません');
-  ui.server.thread = () => [200, { unchanged: true, rev: 'a' }];
+  ui.server.thread = () => [200, { unchanged: true, rev: rev('a') }];
   await ui.tick();
   assert.ok(failed.querySelector('img'));
   assert.equal(loaded.querySelector('img'), kept);
@@ -261,3 +264,59 @@ test('通知の移動先を受け取ったら、受理したことを返す。�
   assert.deepEqual(replies, ['vkt-open-room-accepted']);
   await settle();
 });
+
+test('末尾から 49px の位置では、新しい発言や過去の分を反映しても末尾へ動かず、既読も進まない', async t => {
+  const ui = screen(t, { content: 2000 });
+  const messages = Array.from({ length: 30 }, (_, i) => message(i + 31));
+  ui.server.list = () => [200, threadList(60)];
+  ui.server.thread = () => [200, page(messages)];
+  await ui.openThread();
+  ui.window.localStorage.setItem('vkt.mobileRoom.read', '{}');
+  ui.scrollTo(2000 - 500 - 49);
+  ui.server.thread = () => [200, page([...messages, message(61, '新しい発言')], { rev: rev('b') })];
+  await ui.tick();
+  assert.equal(ui.bubbles().length, 31);
+  assert.deepEqual([ui.size.top, ui.read()], [1451, 0]);
+  ui.server.thread = () => [200, page([message(30, '過去の発言')], { rev: rev('e') })];
+  ui.$('.mroom-older').click();
+  await until(() => ui.bubbles().length === 32, '過去の発言');
+  assert.deepEqual([ui.size.top, ui.read()], [1451, 0]);
+  ui.size.top = 2000 - 500 - 48;
+  ui.server.thread = () => [200, page([...messages, message(62, 'さらに新しい発言')], { rev: rev('c') })];
+  await ui.tick();
+  assert.equal(ui.size.top, 1500, '48px なら末尾へ付いていく');
+});
+
+test('拡大中に移動先を受け取ったら、移動先を履歴へ反映してから受理を返す', async t => {
+  const ui = screen(t);
+  ui.server.thread = () => [200, withImage()];
+  await ui.openThread();
+  ui.$('.mroom-image').click();
+  const replies = [];
+  const event = new ui.window.MessageEvent('message', { data: { type: 'vkt-open-room', thread: ID, seq: 1 } });
+  Object.defineProperty(event, 'ports', { value: [{ postMessage: () => replies.push(ui.view()) }] });
+  ui.worker.dispatchEvent(event);
+  assert.deepEqual(replies, [], '戻る前には返さない');
+  await until(() => replies.length, '受理');
+  assert.deepEqual(replies, ['thread']);
+  await settle();
+});
+
+for (const from of ['トップ', '会話', '拡大画像']) {
+  test(`${from}から一覧への移動先を受け取ったら、一覧を開いて受理を返し、戻るとトップになる`, async t => {
+    const ui = screen(t);
+    ui.server.thread = () => [200, withImage()];
+    await until(() => !ui.$('#room-card').hidden, 'カード');
+    if (from !== 'トップ') await ui.openThread();
+    if (from === '拡大画像') ui.$('.mroom-image').click();
+    const replies = [];
+    const event = new ui.window.MessageEvent('message', { data: { type: 'vkt-open-room', list: true } });
+    Object.defineProperty(event, 'ports', { value: [{ postMessage: () => replies.push(ui.view()) }] });
+    ui.worker.dispatchEvent(event);
+    await until(() => replies.length, '受理');
+    assert.deepEqual(replies, ['list']);
+    ui.window.history.back();
+    await until(() => ui.view() === null, 'トップ');
+    await settle();
+  });
+}

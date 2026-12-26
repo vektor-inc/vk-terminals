@@ -325,7 +325,10 @@ Tailscale IP は、Tailscale の管理コンソール（Machines の一覧）、
 補足:
 
 - Safari で登録済みの状態からホーム画面に追加すると、Cookie が引き継がれず端末登録をやり直す必要がある場合があります。その場合は追加後の画面の案内に従って再登録してください。
-- 相談ルームの通知は、登録済みの端末だけに届きます。トークンを再発行した後は、新しい「初回登録用の URL」で端末を登録し直すと、また届きます。
+- 相談ルームの通知は、登録済みの端末だけに届きます。
+  - これまで通知を受け取っていた端末は、VK Terminals を更新して起動した後に、スマホ画面を一度閉じて開き直してください（ホーム画面に追加している場合は、アプリの切り替え画面で終了してから開き直します）。「通知を受け取る」の押し直しは不要です。
+  - 開き直しても届かない場合と、トークンを再発行した後は、設定パネルの「初回登録用の URL」で端末を登録し直してください。
+  - 通知を受け取ったときに端末が VK Terminals とつながらないと、相談の内容は出ず、「相談ルームに新しい知らせがあります」とだけ表示します。
 - `tailscale serve` の公開アドレス（マシン名や tailnet 名）が変わると、登録済みの通知は届かなくなります。その場合はモバイルページで「通知を受け取る」を押し直してください。
 - 入力待ち・マージ待ちそれぞれの通知は、設定パネルの「設定」タブ「基本」グループの `notifyOnWaiting` / `notifyOnWaitingMerge`（既定は両方 ON）でオン・オフできます。
 - VK Terminals を動かしている Mac がインターネットにつながっていないと、通知は送れません（送信先はプッシュ配信サーバーのため、tailnet 内の通信だけでは届きません）。
@@ -1311,7 +1314,7 @@ curl -s -X POST http://127.0.0.1:13847/api/agentroom \
 
 #### `GET /api/resident-room/*`（issue #825）
 
-モバイルページの相談ルーム用です（`threads`・`thread`・`image`）。ほかの入口と違い、認証が不要な接続元でも、初回登録で発行した Cookie が必要です（`Authorization` ヘッダでは使えません）。詳細は [`docs/specification-resident-agents.md`](docs/specification-resident-agents.md#スマホ画面の相談ルーム825) を参照してください。
+モバイルページの相談ルーム用です（`threads`・`thread`・`image`・`notification`）。ほかの入口と違い、認証が不要な接続元でも、初回登録で発行した Cookie が必要です（`Authorization` ヘッダでは使えません）。詳細は [`docs/specification-resident-agents.md`](docs/specification-resident-agents.md#スマホ画面の相談ルーム825) を参照してください。
 
 #### `GET /api/push-public-key`（issue #396）
 
@@ -1323,7 +1326,7 @@ curl -s http://127.0.0.1:13847/api/push-public-key -H 'Authorization: Bearer <�
 
 #### `POST /api/push-subscribe`（issue #396）
 
-モバイルページの「通知を受け取る」ボタンが、`PushManager.subscribe()` で得た購読情報（この端末への通知の宛先）を登録するために呼びます。同じ `endpoint` が既にあれば置き換えます（重複登録しません）。モバイルページは、登録済みの宛先があれば開くたびにも呼びます。相談ルームの通知は、初回登録で発行した Cookie を持つ端末から登録された宛先だけに送ります。
+モバイルページの「通知を受け取る」ボタンが、`PushManager.subscribe()` で得た購読情報（この端末への通知の宛先）を登録するために呼びます。同じ `endpoint` が既にあれば置き換えます（重複登録しません）。モバイルページは、通知を受け取っている端末で開くたびに `refresh: true` を付けても呼びます。この場合は、保存済みの同じ宛先に端末の登録を記録するだけで、宛先は作りません。相談ルームの通知は、初回登録で発行した Cookie を持つ端末から登録された宛先だけに送ります。
 
 ```bash
 curl -s -X POST http://127.0.0.1:13847/api/push-subscribe \

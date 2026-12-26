@@ -29,6 +29,51 @@ function roomTarget(value) {
   return { thread: value.thread, seq: value.seq };
 }
 
+// 相談ルームの通知は、Push には参照 ID だけが入る。内容は本体へ問い合わせ、返ったときだけ表示する（issue #825）。
+var ROOM_NOTICE_TIMEOUT = 4000;
+
+var isFilled = function (value) { return typeof value === "string" && value !== ""; };
+
+// 本体の応答のうち、表示に使える形だけを受け付ける。それ以外は null。
+function roomNotice(value) {
+  if (!value || !isFilled(value.title) || typeof value.body !== "string" || !isFilled(value.tag)) return null;
+  var room = roomTarget(value.room);
+  return room ? { title: value.title, body: value.body, tag: value.tag, room: room } : null;
+}
+
+function fetchRoomNotice(ref) {
+  if (typeof ref !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(ref)) return Promise.resolve(null);
+  var controller = new AbortController();
+  var timer = setTimeout(function () { controller.abort(); }, ROOM_NOTICE_TIMEOUT);
+  return fetch("/api/resident-room/notification?ref=" + ref, { credentials: "same-origin", cache: "no-store", signal: controller.signal })
+    .then(function (response) { return response.ok ? response.json() : null; })
+    .then(roomNotice)
+    .catch(function () { return null; })
+    .finally(function () { clearTimeout(timer); });
+}
+
+function show(title, body, tag, data) {
+  return self.registration.showNotification(title, {
+    body: body,
+    tag: tag,
+    // 同じ tag の通知は上書きする（issue #396: 同じペインの通知が積み重なって
+    // 鳴り続けないようにする）。renotify は既定 false のままにし、上書き時に
+    // 再度バイブレーション・音を鳴らさない（連続する状態変化での過剰な通知を避ける）。
+    icon: "/icons/icon-192.png",
+    badge: "/icons/icon-192.png",
+    // 相談ルームの通知は、押したときの移動先を持たせる（issue #825）。
+    data: data,
+  });
+}
+
+// Push を受けたら、内容を取れなくても必ず通知を 1 つ表示する（表示しないと、購読が外れる端末がある）。
+function showRoomNotice(ref) {
+  return fetchRoomNotice(ref).then(function (notice) {
+    if (notice) return show(notice.title, notice.body, notice.tag, { room: notice.room });
+    return show("相談ルームに新しい知らせがあります", "パソコンとつないで、スマホ画面で読んでください", "room-unavailable-" + (typeof ref === "string" ? ref.slice(0, 32) : ""), { roomList: true });
+  });
+}
+
 self.addEventListener("push", function (event) {
   var data = {};
   try {
@@ -38,23 +83,14 @@ self.addEventListener("push", function (event) {
     // （内容不明の通知を出さずに黙って捨てると「届いたはずが来ない」と誤解されるため）。
     data = {};
   }
+  if (data && data.kind === "room") {
+    event.waitUntil(showRoomNotice(data.ref));
+    return;
+  }
   var title = (data && data.title) || "VK Terminals";
   var body = (data && data.body) || "";
   var tag = (data && data.tag) || "vk-terminals";
-  var room = roomTarget(data && data.room);
-  event.waitUntil(
-    self.registration.showNotification(title, {
-      body: body,
-      tag: tag,
-      // 同じ tag の通知は上書きする（issue #396: 同じペインの通知が積み重なって
-      // 鳴り続けないようにする）。renotify は既定 false のままにし、上書き時に
-      // 再度バイブレーション・音を鳴らさない（連続する状態変化での過剰な通知を避ける）。
-      icon: "/icons/icon-192.png",
-      badge: "/icons/icon-192.png",
-      // 相談ルームの通知は、押したときの移動先（スレッドと発言の番号）を持たせる（issue #825）。
-      data: room ? { room: room } : null,
-    })
-  );
+  event.waitUntil(show(title, body, tag, null));
 });
 
 // 相談ルームの移動先を受け取れるのは、スマホ画面（/ と /index.html）だけ。
@@ -69,7 +105,7 @@ function isMobilePage(client) {
 
 // 開いているページへ移動先を渡し、受理の返事を待つ。返事が無ければ false。
 // 通知を押した操作が有効なうちに別の手段（openWindow）へ移れるよう、待つ時間は短くする。
-function askToOpen(client, room) {
+function askToOpen(client, message) {
   return new Promise(function (resolve) {
     var channel = new MessageChannel();
     var finish = function (accepted) {
@@ -79,12 +115,14 @@ function askToOpen(client, room) {
     };
     var timer = setTimeout(function () { finish(false); }, 500);
     channel.port1.onmessage = function (event) { finish(!!event.data && event.data.type === "vkt-open-room-accepted"); };
-    client.postMessage({ type: "vkt-open-room", thread: room.thread, seq: room.seq }, [channel.port2]);
+    client.postMessage(message, [channel.port2]);
   });
 }
 
+// room が null なら、相談ルームの一覧を開く。
 function openRoom(room) {
-  var url = "/?room=" + room.thread + "&seq=" + room.seq;
+  var url = room ? "/?room=" + room.thread + "&seq=" + room.seq : "/?room=list";
+  var message = room ? { type: "vkt-open-room", thread: room.thread, seq: room.seq } : { type: "vkt-open-room", list: true };
   var openNew = function () { return self.clients.openWindow ? self.clients.openWindow(url) : undefined; };
   return self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(function (clientList) {
     var pages = clientList.filter(function (client) { return "focus" in client && isMobilePage(client); });
@@ -92,19 +130,24 @@ function openRoom(room) {
       || pages.find(function (page) { return page.visibilityState === "visible"; })
       || pages[0];
     if (!client) return openNew();
-    return askToOpen(client, room).then(function (accepted) {
-      if (accepted) return client.focus();
+    return askToOpen(client, message).then(function (accepted) {
+      // 前面に出せなかったときは、新しく開く。
+      if (accepted) return client.focus().catch(openNew);
       // 受け取る処理の無いページ（更新前から開いたままのもの等）は、移動先の URL で開き直す。
       if (!client.navigate) return openNew();
-      return client.navigate(url).then(function (moved) { return moved ? moved.focus() : openNew(); }, openNew);
+      return client.navigate(url).then(function (moved) {
+        if (!moved) throw new Error("not navigated");
+        return moved.focus();
+      }).catch(openNew);
     });
   });
 }
 
 self.addEventListener("notificationclick", function (event) {
   event.notification.close();
-  var room = roomTarget(event.notification.data && event.notification.data.room);
-  if (room) {
+  var data = event.notification.data;
+  var room = roomTarget(data && data.room);
+  if (room || (data && data.roomList === true)) {
     event.waitUntil(openRoom(room));
     return;
   }

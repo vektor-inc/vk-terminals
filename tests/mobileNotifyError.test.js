@@ -198,10 +198,26 @@ test('登録済みの端末で開いたとき、既存の購読だけを送り�
   for (const existing of [{ toJSON: () => ({ endpoint: 'e' }) }, null]) {
     const calls = [];
     const context = vm.createContext({ getExistingPushSubscription: async () => existing, fetch: async (url, options) => calls.push([url, options.body]) });
-    vm.runInContext(`var pushReconfirm; function reconfirmPushSubscription() ${extractFunctionSource(js, 'function reconfirmPushSubscription()').replace(/^[^{]*/, '')}`, context);
-    context.reconfirmPushSubscription();
-    await context.pushReconfirm;
-    assert.deepEqual(calls, existing ? [['/api/push-subscribe', '{"subscription":{"endpoint":"e"}}']] : []);
+    vm.runInContext(extractFunctionSource(js, 'function reconfirmPushSubscription()'), context);
+    await context.reconfirmPushSubscription();
+    assert.deepEqual(calls, existing ? [['/api/push-subscribe', '{"subscription":{"endpoint":"e"},"refresh":true}']] : []);
   }
   assert.match(js, /if \(notifyCard\) \{\s*refreshNotifyCard\(\);\s*reconfirmPushSubscription\(\);/);
+});
+
+test('「停止」は、開いたときの再確認の通信が返らなくても、解除と本体の削除へ進む', async () => {
+  const vm = require('node:vm');
+  const calls = [];
+  const subscription = { endpoint: 'e', toJSON: () => ({ endpoint: 'e' }), unsubscribe: async () => calls.push('unsubscribe') };
+  const context = vm.createContext({
+    getExistingPushSubscription: async () => subscription,
+    ensureServiceWorkerRegistration: async () => ({ pushManager: { getSubscription: async () => subscription } }),
+    fetch: url => { calls.push(url); return url.endsWith('push-subscribe') ? new Promise(() => {}) : Promise.resolve({ status: 200 }); },
+    setNotifyError() {}, setNotifyLive() {}, refreshNotifyCard: async () => {}, notifyStopBtn: null, showAuthExpired() {},
+  });
+  vm.runInContext([extractFunctionSource(js, 'function reconfirmPushSubscription()'), `async ${extractFunctionSource(js, 'function handleNotifyStopClick()')}`].join('\n'), context);
+  context.reconfirmPushSubscription();
+  await new Promise(resolve => setImmediate(resolve));
+  await context.handleNotifyStopClick();
+  assert.deepEqual(calls, ['/api/push-subscribe', 'unsubscribe', '/api/push-unsubscribe']);
 });

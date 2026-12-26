@@ -276,6 +276,7 @@ const {
   withRegistration,
   normalizeStoredSubscription,
   selectRegisteredSubscriptions,
+  reconfirmSubscription,
   upsertSubscription,
   removeSubscriptionByEndpoint,
   canAddSubscription,
@@ -1533,6 +1534,8 @@ let notificationBaselineEstablished = false;
 //   - timeout 未指定だと応答しない宛先への接続が開いたままになりうるため 10 秒で打ち切る。
 const PUSH_TTL_SECONDS = 900;
 const PUSH_TIMEOUT_MS = 10000;
+// 相談ルームの通知の内容は本体で持ち、Push には参照 ID だけを入れる（issue #825）。
+const roomPushRefs = require('./utils/residentRoomPushRefs').createRoomPushRefs({ ttlMs: PUSH_TTL_SECONDS * 1000 });
 
 /**
  * 通知機能を使う直前（VAPID 公開鍵の取得・購読登録・送信）に呼ぶ。鍵がまだ無ければ
@@ -1744,6 +1747,12 @@ async function sendPushNotificationToAllSubscriptions(payload, { registeredOnly 
   }
 }
 
+/** 相談ルームの通知を、登録済みの端末だけに送る。内容は、端末が受け取った後に本体へ問い合わせる。 */
+function sendRoomPushNotification(payload) {
+  const ref = roomPushRefs.add(payload, deriveRegistrationGeneration(API_TOKEN));
+  return sendPushNotificationToAllSubscriptions({ kind: 'room', ref }, { registeredOnly: true });
+}
+
 async function processRoomNotifications(delay = false) {
   const { notifyRoomReplies, notifyRoomDelays } = require('./utils/residentRoomNotification');
   await (delay ? notifyRoomDelays : notifyRoomReplies)({
@@ -1757,8 +1766,7 @@ async function processRoomNotifications(delay = false) {
       win.show(); win.focus();
       win.webContents.send('resident-room:open-message', { threadId: item.threadId, seq: item.seq });
     },
-    // 相談ルームの通知は、登録済みの端末だけに送る。
-    push: payload => sendPushNotificationToAllSubscriptions(payload, { registeredOnly: true }),
+    push: sendRoomPushNotification,
   });
 }
 /**
@@ -2903,6 +2911,7 @@ ipcMain.handle('settings:reissue-api-token', async () => {
   }
   API_TOKEN = newToken;
   apiTokenPersisted = true;
+  roomPushRefs.clear();
   const { origin } = await resolveMobileUrlSource();
   // 検出を待つ間に別の再発行があっても、現在有効なトークンを返す。
   return {
@@ -4932,7 +4941,7 @@ function startHttpApi() {
   };
 
   // 相談ルームの読み取りの入口（issue #825）。トークンは再発行で変わるため、呼ぶたびに読む。
-  const roomHttp = require('./utils/residentRoomHttp').createRoomHttp({ room: residentRoom, listDefinitions: listResidentNames, getToken: () => API_TOKEN });
+  const roomHttp = require('./utils/residentRoomHttp').createRoomHttp({ room: residentRoom, listDefinitions: listResidentNames, getToken: () => API_TOKEN, notificationRefs: roomPushRefs });
 
   httpServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${API_PORT}`);
@@ -5157,6 +5166,18 @@ function startHttpApi() {
         if (!normalized) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'invalid subscription' }));
+          return;
+        }
+        // ページを開いたときの再確認（refresh）は、本体にある同じ宛先へ世代を付けるだけで、宛先を作らない。
+        if (parsed.refresh === true) {
+          const next = reconfirmSubscription(pushSubscriptions, normalized,
+            isRegisteredDevice(req, API_TOKEN) ? deriveRegistrationGeneration(API_TOKEN) : '');
+          if (next !== pushSubscriptions) {
+            pushSubscriptions = next;
+            savePushSubscriptions(pushSubscriptions);
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
           return;
         }
         // 保存件数の上限（安藤のセキュリティレビュー指摘・MEDIUM-4）。既存 endpoint の

@@ -186,6 +186,17 @@ function normalizeStoredSubscription(raw) {
   return subscription && withRegistration(subscription, raw.registration);
 }
 
+/**
+ * 保存済みの同じ宛先（endpoint と鍵が一致するもの）へ、登録の世代を付け直す。宛先は増やさない。
+ * @returns {Array} 変化が無ければ引数の list そのもの
+ */
+function reconfirmSubscription(list, subscription, generation) {
+  if (!isGeneration(generation) || !subscription) return list;
+  const matches = (item) => item && item.endpoint === subscription.endpoint && item.registration !== generation
+    && item.keys?.p256dh === subscription.keys.p256dh && item.keys?.auth === subscription.keys.auth;
+  return list.some(matches) ? list.map((item) => (matches(item) ? withRegistration(item, generation) : item)) : list;
+}
+
 /** 登録の世代が一致する宛先だけを返す。世代を確かめられなければ 1 件も返さない。 */
 function selectRegisteredSubscriptions(list, generation) {
   if (!isGeneration(generation) || !Array.isArray(list)) return [];
@@ -263,6 +274,7 @@ module.exports = {
   withRegistration,
   normalizeStoredSubscription,
   selectRegisteredSubscriptions,
+  reconfirmSubscription,
   upsertSubscription,
   removeSubscriptionByEndpoint,
   canAddSubscription,

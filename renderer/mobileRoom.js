@@ -561,7 +561,8 @@
       current.openCount = current.thread.otherCount;
     }
     var attached = messageList.parentNode === scroller && current.opened;
-    var nearBottom = attached && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
+    // 末尾に付いていく条件は、既読の条件と同じにする。
+    var nearBottom = attached && State.atBottom(scroller);
     var anchor = attached && Array.from(messageList.children).find(function (node) {
       return node.dataset.seq && node.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top;
     });
@@ -692,11 +693,24 @@
     if (switched) refreshTalk();
   }
 
-  // 通知から会話へ移る。戻る操作は、会話 → 一覧 → トップの順になるように積む。
-  function openTarget(target) {
+  // 通知から会話（target.list は一覧）へ移る。戻る操作は、会話 → 一覧 → トップの順になるように積む。
+  // accepted は、移動先を履歴へ反映した時点で呼ぶ（先に戻る必要があるときは、戻った後）。
+  function openTarget(target, accepted) {
     if (stopped) return;
     var step = currentStep();
-    if (step && step.view === "image") { pending = target; history.back(); return; }
+    if (step && (step.view === "image" || (target.list && step.view === "thread"))) {
+      pending = { target: target, accepted: accepted };
+      if (step.view === "image") closeImageStep();
+      else history.back();
+      return;
+    }
+    if (target.list) {
+      if (!step) push({ view: "list" });
+      render();
+      tick();
+      if (accepted) accepted();
+      return;
+    }
     var next = { view: "thread", thread: target.thread, seq: target.seq };
     if (!step) { push({ view: "list" }); push(next); }
     else if (step.view === "list") push(next);
@@ -707,6 +721,7 @@
     }
     render();
     tick();
+    if (accepted) accepted();
   }
 
   // 古い発言から末尾までスクロールしたら、既読を進める。
@@ -714,7 +729,7 @@
   window.addEventListener("popstate", function () {
     closingImage = false;
     render();
-    if (pending) { var target = pending; pending = null; openTarget(target); }
+    if (pending) { var next = pending; pending = null; openTarget(next.target, next.accepted); }
   });
   document.addEventListener("keydown", function (event) {
     if (event.key === "Escape" && !root.hidden) history.back();
@@ -725,11 +740,12 @@
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.addEventListener("message", function (event) {
       var data = event.data;
-      var target = data && data.type === "vkt-open-room" ? State.target(data.thread, data.seq) : null;
-      if (!target || stopped) return;
-      openTarget(target);
+      if (!data || data.type !== "vkt-open-room" || stopped) return;
+      var target = data.list === true ? { list: true } : State.target(data.thread, data.seq);
+      if (!target) return;
+      var port = event.ports && event.ports[0];
       // 受理したことを返す。返事が無いと、Service Worker はこのページを移動先の URL で開き直す。
-      if (event.ports && event.ports[0]) event.ports[0].postMessage({ type: "vkt-open-room-accepted" });
+      openTarget(target, function () { if (port) port.postMessage({ type: "vkt-open-room-accepted" }); });
     });
     if (navigator.serviceWorker.startMessages) navigator.serviceWorker.startMessages();
   }

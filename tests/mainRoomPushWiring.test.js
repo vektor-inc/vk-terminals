@@ -8,6 +8,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const auth = require('../utils/apiAuth');
 const push = require('../utils/webPushSubscriptions');
+const { createRoomPushRefs, REF_ID } = require('../utils/residentRoomPushRefs');
 
 const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
 function block(signature) {
@@ -52,8 +53,8 @@ function host() {
   const response = { writeHead() {}, end() {} };
   return {
     state, context,
-    subscribe(name, headers = {}, extra = {}) {
-      context.subscribe({ method: 'POST', headers, body: JSON.stringify({ subscription: { ...subscription(name), ...extra } }) }, response, { pathname: '/api/push-subscribe' });
+    subscribe(name, headers = {}, extra = {}, body = {}) {
+      context.subscribe({ method: 'POST', headers, body: JSON.stringify({ subscription: { ...subscription(name), ...extra }, ...body }) }, response, { pathname: '/api/push-subscribe' });
     },
     async send(options) {
       state.sent.length = 0;
@@ -102,16 +103,50 @@ test('期限切れの宛先は、相談ルームの通知でも削除し、送�
   assert.deepEqual(JSON.parse(h.state.saved).map(s => s.endpoint), [subscription('plain').endpoint]);
 });
 
-test('相談ルームの通知（要返事・配達の遅れ）は、登録済みの端末に限って送る', async () => {
+test('ページを開いたときの再確認は、保存済みの同じ宛先へ世代を付けるだけで、宛先を作らない', async () => {
+  const h = host();
+  const registered = { cookie: cookie(TOKEN) };
+  const refresh = (name, headers, extra) => h.subscribe(name, headers, extra, { refresh: true });
+  refresh('removed', registered);
+  assert.deepEqual(plain(h.context.pushSubscriptions), []);
+  h.subscribe('kept');
+  const before = plain(h.context.pushSubscriptions);
+  refresh('kept');
+  refresh('kept', registered, { keys: { ...keys, auth: Buffer.alloc(16, 3).toString('base64url') } });
+  assert.deepEqual(plain(h.context.pushSubscriptions), before, '登録が無い・鍵が違う');
+  refresh('kept', registered);
+  assert.equal(h.context.pushSubscriptions[0].registration, auth.deriveRegistrationGeneration(TOKEN));
+  assert.deepEqual(await h.send({ registeredOnly: true }), ['kept']);
+  assert.deepEqual(JSON.parse(h.state.saved).length, 1);
+});
+
+test('相談ルームの通知（要返事・配達の遅れ）の Push には、種別と参照 ID だけを入れる', async () => {
   const calls = [];
-  const context = vm.createContext({
-    require: () => ({ notifyRoomReplies: o => o.push({ tag: 'reply' }), notifyRoomDelays: o => o.push({ tag: 'delay' }) }),
-    residentRoom: {}, Notification: {}, sendPushNotificationToAllSubscriptions: (payload, options) => calls.push([payload.tag, options]),
+  const refs = createRoomPushRefs({ ttlMs: 1000 });
+  const content = tag => ({ title: '題', body: '抜粋', tag, room: { thread: 'x', seq: 1 } });
+  const context = vm.createContext({ ...auth, API_TOKEN: TOKEN, roomPushRefs: refs,
+    require: () => ({ notifyRoomReplies: o => o.push(content('reply')), notifyRoomDelays: o => o.push(content('delay')) }),
+    residentRoom: {}, Notification: {}, sendPushNotificationToAllSubscriptions: (payload, options) => calls.push([payload, options]),
   });
-  vm.runInContext(block('async function processRoomNotifications(delay = false) {'), context);
+  vm.runInContext(`${block('function sendRoomPushNotification(payload) {')}\n${block('async function processRoomNotifications(delay = false) {')}`, context);
   await context.processRoomNotifications();
   await context.processRoomNotifications(true);
-  assert.deepEqual(plain(calls), [['reply', { registeredOnly: true }], ['delay', { registeredOnly: true }]]);
+  assert.equal(calls.length, 2);
+  for (const [index, tag] of ['reply', 'delay'].entries()) {
+    const [payload, options] = plain(calls[index]);
+    assert.deepEqual(Object.keys(payload).sort(), ['kind', 'ref']);
+    assert.equal(payload.kind, 'room');
+    assert.match(payload.ref, REF_ID);
+    assert.deepEqual(options, { registeredOnly: true });
+    assert.equal(refs.get(payload.ref, auth.deriveRegistrationGeneration(TOKEN)).tag, tag);
+  }
+});
+
+test('トークンを再発行すると、本体に持つ通知の内容を全部無効にする', () => {
+  const handler = source.slice(source.indexOf("ipcMain.handle('settings:reissue-api-token'"));
+  assert.match(handler.slice(0, handler.indexOf('\n});')), /API_TOKEN = newToken;\s*apiTokenPersisted = true;\s*roomPushRefs\.clear\(\);/);
+  assert.match(source, /createRoomPushRefs\(\{ ttlMs: PUSH_TTL_SECONDS \* 1000 \}\)/);
+  assert.match(source, /notificationRefs: roomPushRefs \}\);/);
 });
 
 test('認証ゲートが Cookie の期限を付け直すのは、登録の Cookie で通った要求だけ', () => {

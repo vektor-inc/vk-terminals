@@ -11,6 +11,7 @@ const ID = '00000000-0000-4000-8000-000000000001';
 
 test('移動先は、スレッドと発言の番号の形が正しいときだけ受け付ける', () => {
   assert.deepEqual(State.targetFromSearch(`?room=${ID}&seq=3`), { thread: ID, seq: 3 });
+  assert.deepEqual(State.targetFromSearch('?room=list'), { list: true });
   for (const search of ['', `?room=${ID}`, `?room=${ID}&seq=0`, `?room=${ID}&seq=1e3`, `?room=${ID}&seq=1000000`, '?room=../x&seq=1', '?room=https://example.com&seq=1']) {
     assert.equal(State.targetFromSearch(search), null, search);
   }
@@ -26,19 +27,6 @@ test('新着は利用者以外の発言数で数え、基準の受け取り前�
   assert.equal(State.parseRead('[1]'), null);
   assert.equal(State.parseRead(null), null);
   assert.deepEqual(State.parseRead(`{"${ID}":2,"x":1}`), { [ID]: 2 });
-});
-
-test('形の合わない応答や、別のスレッドの応答は使わない', () => {
-  const message = { seq: 1, at: 1, text: 'a', name: 'b', kind: 'human', mentions: [], notes: [], noReply: [], waits: [], images: [] };
-  const page = { thread: { id: ID, title: 't', otherCount: 0, messageCount: 1 }, rev: 'r', messages: [message] };
-  assert.equal(State.isThreadPage(page, ID), true);
-  assert.equal(State.isThreadPage(page, '00000000-0000-4000-8000-000000000002'), false);
-  assert.equal(State.isThreadPage({ ...page, messages: [{ ...message, text: null }] }, ID), false);
-  assert.equal(State.isThreadPage({}, ID), false);
-  assert.equal(State.isThreadList({ available: true, hasAgents: true, total: 0, replyTotal: 0, unreadable: 0, threads: [] }), true);
-  for (const bad of [null, {}, { available: true, hasAgents: true }, { available: true, hasAgents: true, total: 1, replyTotal: 0, unreadable: 0, threads: [{}] }]) {
-    assert.equal(State.isThreadList(bad), false);
-  }
 });
 
 test('一覧の時刻は、今日・昨日・それより前で書き分ける', () => {
@@ -67,30 +55,103 @@ function pageClient(url, { accepts = false, navigable = true, ...extra } = {}) {
   return client;
 }
 
-function serviceWorker(windows) {
-  const listeners = {}, shown = [], opened = [];
+const REF = 'r'.repeat(32);
+const NOTICE = { title: 'ミナトがあなたの返事を待っています', body: '題\n質問', tag: 'room-x-4', room: { thread: ID, seq: 4 } };
+const respond = body => async () => ({ ok: true, json: async () => body });
+
+// request は本体への問い合わせ役。上限時間の待ちは、すぐに切れるようにする。
+function serviceWorker(windows, { request = respond(NOTICE) } = {}) {
+  const listeners = {}, shown = [], opened = [], requests = [];
   const self = {
     location: { origin: PAGE_ORIGIN },
     addEventListener: (name, listener) => { listeners[name] = listener; },
     registration: { showNotification: async (title, options) => shown.push({ title, ...options }) },
     clients: { matchAll: async () => windows, openWindow: async url => opened.push(url) },
   };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../renderer/sw.js'), 'utf8'), { self, URL, MessageChannel, setTimeout, clearTimeout });
+  const fetch = (url, options) => { requests.push({ url, ...options }); return request(url, options); };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../renderer/sw.js'), 'utf8'),
+    { self, URL, MessageChannel, AbortController, fetch, setTimeout: (callback, ms) => setTimeout(callback, ms === 4000 ? 20 : ms), clearTimeout });
   const fire = async (name, event) => { let done; listeners[name]({ ...event, waitUntil: promise => { done = promise; } }); await done; };
   const push = async payload => { await fire('push', { data: { json: () => payload } }); return shown.at(-1); };
   const click = data => fire('notificationclick', { notification: { data, close() {} } });
-  return { push, click, opened };
+  return { push, click, opened, shown, requests };
 }
 
 const ROOM = { room: { thread: ID, seq: 2 } };
 const ROOM_URL = `/?room=${ID}&seq=2`;
 
-test('通知: ページが閉じていれば、検証した番号から同一オリジンの決まった URL を開く', async () => {
+test('通知: 参照 ID で本体へ問い合わせ、返った内容を表示して、その移動先を開く', async () => {
   const sw = serviceWorker([]);
-  const notice = await sw.push({ title: 't', body: 'b', tag: 'room', room: { thread: ID, seq: 4, url: 'https://example.com/' } });
-  assert.deepEqual({ ...notice.data.room }, { thread: ID, seq: 4 });
+  const notice = await sw.push({ kind: 'room', ref: REF });
+  const [request] = sw.requests;
+  assert.deepEqual([request.url, request.credentials, request.cache], [`/api/resident-room/notification?ref=${REF}`, 'same-origin', 'no-store']);
+  assert.deepEqual([notice.title, notice.body, notice.tag], [NOTICE.title, NOTICE.body, NOTICE.tag]);
   await sw.click(notice.data);
   assert.deepEqual(sw.opened, [`/?room=${ID}&seq=4`]);
+});
+
+test('通知: 内容を取れないときは固定の文を 1 つ表示し、押すと一覧を開く', async () => {
+  const cases = [
+    ['拒否', { request: async () => ({ ok: false, json: async () => NOTICE }) }],
+    ['通信の失敗', { request: async () => { throw new Error('offline'); } }],
+    ['時間切れ', { request: (url, { signal }) => new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(new Error('abort')))) }],
+    ['JSON でない', { request: async () => ({ ok: true, json: async () => { throw new SyntaxError('x'); } }) }],
+    ['null', { request: respond(null) }],
+    ['題が無い', { request: respond({ ...NOTICE, title: undefined }) }],
+    ['題が空', { request: respond({ ...NOTICE, title: '' }) }],
+    ['題が文字列にできない値', { request: respond({ ...NOTICE, title: { toString: null, valueOf: null } }) }],
+    ['本文が数', { request: respond({ ...NOTICE, body: 1 }) }],
+    ['本文が null', { request: respond({ ...NOTICE, body: null }) }],
+    ['タグが無い', { request: respond({ ...NOTICE, tag: undefined }) }],
+    ['移動先が無い', { request: respond({ ...NOTICE, room: null }) }],
+    ['移動先のスレッドが違う形', { request: respond({ ...NOTICE, room: { thread: 'https://example.com', seq: 1 } }) }],
+    ['移動先の番号が文字列', { request: respond({ ...NOTICE, room: { thread: ID, seq: '1' } }) }],
+    ['移動先の番号が範囲外', { request: respond({ ...NOTICE, room: { thread: ID, seq: 0 } }) }],
+  ];
+  for (const [label, options] of cases) {
+    const sw = serviceWorker([], options);
+    const notice = await sw.push({ kind: 'room', ref: REF });
+    assert.equal(sw.shown.length, 1, label);
+    assert.deepEqual([notice.title, notice.body], ['相談ルームに新しい知らせがあります', 'パソコンとつないで、スマホ画面で読んでください'], label);
+    await sw.click(notice.data);
+    assert.deepEqual(sw.opened, ['/?room=list'], label);
+  }
+});
+
+test('通知: 参照 ID の形が違えば、問い合わせずに固定の文を表示する', async () => {
+  for (const ref of [undefined, null, 1, '', 'short', `${'r'.repeat(31)}/`, { toString: null, valueOf: null }]) {
+    const sw = serviceWorker([]);
+    await sw.push({ kind: 'room', ref });
+    assert.deepEqual([sw.requests.length, sw.shown.length, sw.shown[0].title], [0, 1, '相談ルームに新しい知らせがあります']);
+  }
+});
+
+test('通知: ペインの通知は問い合わせずにそのまま表示する', async () => {
+  const sw = serviceWorker([]);
+  const notice = await sw.push({ title: 't', body: 'b', tag: 'pane', room: { thread: ID, seq: 1 } });
+  assert.deepEqual([notice.title, notice.body, notice.data, sw.requests.length], ['t', 'b', null, 0]);
+});
+
+test('通知: 前面に出せなかったときは、受理の後でも開き直した後でも新しく開く', async () => {
+  const fail = async () => { throw new Error('not allowed'); };
+  const accepted = pageClient('/', { accepts: true });
+  accepted.focus = fail;
+  const first = serviceWorker([accepted]);
+  await first.click(ROOM);
+  assert.deepEqual([accepted.log.navigated, first.opened], [[], [ROOM_URL]]);
+  const silent = pageClient('/');
+  silent.focus = fail;
+  const second = serviceWorker([silent]);
+  await second.click(ROOM);
+  assert.deepEqual([silent.log.navigated, second.opened], [[ROOM_URL], [ROOM_URL]]);
+});
+
+test('通知: 一覧への移動も、開いているページには移動先を渡す', async () => {
+  const mobile = pageClient('/', { accepts: true });
+  const sw = serviceWorker([mobile]);
+  await sw.click({ roomList: true });
+  assert.deepEqual(mobile.log.messages, [{ type: 'vkt-open-room', list: true }]);
+  assert.deepEqual(sw.opened, []);
 });
 
 test('通知: スマホ画面のページだけに移動先を渡し、受理されたらフォーカスする', async () => {
@@ -142,45 +203,95 @@ test('通知: 相談ルーム以外は今までどおり、先頭のページに
 test('通知: 形の合わない移動先は使わず、トップを開く', async () => {
   for (const room of [{ thread: 'https://example.com', seq: 1 }, { thread: ID, seq: '1' }, { thread: ID, seq: 0 }, { thread: ID }, 'x', undefined]) {
     const sw = serviceWorker([]);
-    const notice = await sw.push({ title: 't', room });
-    assert.equal(notice.data, null, JSON.stringify(room));
-    await sw.click({ room });
-    assert.deepEqual(sw.opened, ['/']);
+    await sw.click({ room, roomList: 'true' });
+    assert.deepEqual(sw.opened, ['/'], JSON.stringify(room));
   }
 });
 
-// 会話の応答の形ごとの扱い。sent は、差分取得で送った rev（送っていなければ空）。
-const MESSAGE = { seq: 1, at: 1, text: 'a', name: 'b', kind: 'human', mentions: [], notes: [], noReply: [], waits: [], images: [] };
-const PAGE = { thread: { id: ID, title: 't', otherCount: 0, messageCount: 1 }, rev: 'r', messages: [MESSAGE] };
-const withAt = at => ({ ...PAGE, messages: [{ ...MESSAGE, at }] });
+// 応答の形の表。項目ごとに、受け付ける値と受け付けない値を並べる。どの項目も、欠けと「文字列に変換できない値」は受け付けない。
+const REV = 'a'.repeat(40);
+const HOSTILE = { toString: null, valueOf: null };
+const COMMON_BAD = [undefined, HOSTILE];
+const TEXT = { good: ['', 'a'], bad: [null, 1, true, [], ['a']] };
+const FLAG = { good: [true, false], bad: [null, 0, 1, 'true'] };
+const COUNT = { good: [0, 7], bad: [null, -1, 1.5, '1', NaN, Infinity, 2 ** 53] };
+const DATE = { good: [1, 8.64e15], bad: [null, '1', NaN, Infinity, 8.64e15 + 1] };
+const UUID = { good: [ID], bad: [null, 1, '', 'x', `${ID}x`, ID.toUpperCase().replace(/0/g, 'G'), [ID]] };
+const TEXTS = { good: [[], ['a']], bad: [null, 'a', [1], [null], [HOSTILE], {}] };
 
-test('会話の応答は、受け付ける形だけを受け付ける', () => {
+const MESSAGE = { seq: 1, at: 1, kind: 'human', name: 'b', tone: 0, text: 'a', mentions: [], reply: null, limit: false,
+  notes: [], waits: [], noReply: [], images: [] };
+const THREAD = { id: ID, title: 't', paused: false, limitReached: false, messageCount: 1, otherCount: 0 };
+const PAGE = { thread: THREAD, rev: REV, messages: [MESSAGE] };
+const WAIT = { text: 'a', automatic: false, highlight: false };
+const IMAGE = { id: ID, name: 'a.png' };
+const ROW = { id: ID, title: 't', updatedAt: 1, otherCount: 0, replyCount: 0, deliveryWaitCount: 0, noReplyCount: 0, paused: false, limitReached: false };
+const LIST = { available: true, hasAgents: true, total: 1, replyTotal: 0, unreadable: 0, threads: [ROW] };
+const UNAVAILABLE = { available: false, hasAgents: true, reason: 'unavailable' };
+
+const inMessage = patch => ({ ...PAGE, messages: [{ ...MESSAGE, ...patch }] });
+const page = data => State.isThreadPage(data, ID);
+const FIELDS = [
+  ['一覧の行', ROW, patch => State.isThreadList({ ...LIST, threads: [{ ...ROW, ...patch }] }), {
+    id: UUID, title: TEXT, updatedAt: DATE, otherCount: COUNT, replyCount: COUNT, deliveryWaitCount: COUNT, noReplyCount: COUNT, paused: FLAG, limitReached: FLAG }],
+  ['一覧', LIST, patch => State.isThreadList({ ...LIST, ...patch }), {
+    available: { good: [true], bad: [false, null, 'true', 1] }, hasAgents: FLAG, total: COUNT, replyTotal: COUNT, unreadable: COUNT,
+    threads: { good: [[], [ROW, ROW]], bad: [null, {}, [null], [[]], ['a']] } }],
+  ['使えない一覧', UNAVAILABLE, patch => State.isThreadList({ ...UNAVAILABLE, ...patch }), {
+    available: { good: [false], bad: [null, 0, 'false'] }, hasAgents: FLAG,
+    reason: { good: ['unavailable', 'owned-elsewhere'], bad: [null, '', 'other', 1, ['unavailable']] } }],
+  ['会話', PAGE, patch => page({ ...PAGE, ...patch }), {
+    rev: { good: [REV, '0123456789'.repeat(4)], bad: [null, '', 'r', 'a'.repeat(39), 'a'.repeat(41), 'A'.repeat(40), 'g'.repeat(40), `${'a'.repeat(39)}&`, [REV]] },
+    messages: { good: [[], [MESSAGE]], bad: [null, {}, [null], [[]], 'a'] },
+    thread: { good: [THREAD], bad: [null, {}, [], 'a'] } }],
+  ['会話のスレッド', THREAD, patch => page({ ...PAGE, thread: { ...THREAD, ...patch } }), {
+    id: { good: [ID], bad: [null, '', '00000000-0000-4000-8000-000000000002', [ID]] }, title: TEXT, paused: FLAG, limitReached: FLAG, messageCount: COUNT, otherCount: COUNT }],
+  ['発言', MESSAGE, patch => page(inMessage(patch)), {
+    seq: { good: [1, 1000], bad: [null, 0, -1, 1.5, '1', 1001] }, at: DATE,
+    kind: { good: ['human', 'resident', 'system'], bad: [null, '', 'other', ['human']] }, name: TEXT,
+    tone: { good: [0, 7], bad: [null, -1, 8, 1.5, '0'] }, text: TEXT, mentions: TEXTS,
+    reply: { good: [null, 'waiting', 'answered', 'dismissed', 'paused', 'ended'], bad: [false, '', 'other', 0, ['waiting']] },
+    limit: FLAG, notes: TEXTS, noReply: TEXTS,
+    waits: { good: [[], [WAIT]], bad: [null, {}, [null], ['a'], [{}]] },
+    images: { good: [[], [IMAGE]], bad: [null, {}, [null], ['a'], [{}]] } }],
+  ['配達待ち', WAIT, patch => page(inMessage({ waits: [{ ...WAIT, ...patch }] })), { text: TEXT, automatic: FLAG, highlight: FLAG }],
+  ['添付画像', IMAGE, patch => page(inMessage({ images: [{ ...IMAGE, ...patch }] })), { id: UUID, name: TEXT }],
+];
+
+test('本体の応答は、項目ごとに決めた型と範囲だけを受け付ける（例外にしない）', () => {
+  for (const [label, base, accepts, fields] of FIELDS) {
+    assert.deepEqual(Object.keys(fields).sort(), Object.keys(base).sort(), `${label}: 表に無い項目`);
+    assert.equal(accepts({}), true, `${label}: 基準の形`);
+    for (const [name, { good, bad }] of Object.entries(fields)) {
+      for (const value of good) assert.equal(accepts({ [name]: value }), true, `${label}.${name} を受け付ける: ${JSON.stringify(value)}`);
+      [...bad, ...COMMON_BAD].forEach((value, index) => assert.equal(accepts({ [name]: value }), false, `${label}.${name} を拒否する（${index}）`));
+    }
+  }
+  for (const data of [null, undefined, [], 'a', 1, {}]) assert.deepEqual([State.isThreadList(data), page(data)], [false, false]);
+});
+
+test('「変化なし」は、送った rev と同じ rev のときだけ受け付ける', () => {
   const cases = [
-    ['変化なし・rev が一致', { unchanged: true, rev: 'r' }, 'r', 'unchanged'],
-    ['変化なし・rev を送っていない', { unchanged: true, rev: 'r' }, '', 'invalid'],
-    ['変化なし・rev が違う', { unchanged: true, rev: 'x' }, 'r', 'invalid'],
-    ['変化なし・rev が無い', { unchanged: true }, 'r', 'invalid'],
-    ['変化なしが文字列', { unchanged: 'true', rev: 'r' }, 'r', 'invalid'],
-    ['変化なしが数', { unchanged: 1, rev: 'r' }, 'r', 'invalid'],
-    ['変化なしが false で本体が無い', { unchanged: false, rev: 'r' }, 'r', 'invalid'],
-    ['空', {}, 'r', 'invalid'],
-    ['null', null, 'r', 'invalid'],
+    ['rev が一致', { unchanged: true, rev: REV }, REV, 'unchanged'],
+    ['rev を送っていない', { unchanged: true, rev: REV }, '', 'invalid'],
+    ['rev が違う', { unchanged: true, rev: 'b'.repeat(40) }, REV, 'invalid'],
+    ['rev が無い', { unchanged: true }, REV, 'invalid'],
+    ['文字列の true', { unchanged: 'true', rev: REV }, REV, 'invalid'],
+    ['数の 1', { unchanged: 1, rev: REV }, REV, 'invalid'],
+    ['false で本体が無い', { unchanged: false, rev: REV }, REV, 'invalid'],
+    ['空', {}, REV, 'invalid'],
+    ['null', null, REV, 'invalid'],
     ['本体', PAGE, '', 'page'],
-    ['差分取得に本体', PAGE, 'x', 'page'],
-    ['日時の上限', withAt(8.64e15), '', 'page'],
-    ['日時にできない数', withAt(8.64e15 + 1), '', 'invalid'],
-    ['日時が非数', withAt(NaN), '', 'invalid'],
-    ['日時が文字列', withAt('1'), '', 'invalid'],
-    ['日時が null', withAt(null), '', 'invalid'],
+    ['差分取得に本体', PAGE, 'b'.repeat(40), 'page'],
   ];
   for (const [label, data, sent, expected] of cases) assert.equal(State.judgeThreadResponse(data, ID, sent), expected, label);
 });
 
-test('一覧の日時も、日時にできる数だけを受け付ける', () => {
-  const row = { id: ID, title: 't', updatedAt: 1e20, otherCount: 0, replyCount: 0, deliveryWaitCount: 0, noReplyCount: 0 };
-  const list = { available: true, hasAgents: true, total: 1, replyTotal: 0, unreadable: 0, threads: [row] };
-  assert.equal(State.isThreadList(list), false);
-  assert.equal(State.isThreadList({ ...list, threads: [{ ...row, updatedAt: 1 }] }), true);
+test('画面が受け付ける上限は、本体の上限と色の数に合わせる', () => {
+  assert.equal(require('../utils/residentRoomCore').MAX_MESSAGES, 1000);
+  const model = require('../renderer/residentRoomModel');
+  const tones = new Set(Array.from({ length: 200 }, (_, i) => model.avatar({ id: `id-${i}` }).tone));
+  assert.deepEqual([Math.min(...tones), Math.max(...tones)], [0, 7]);
 });
 
 test('過去の分は持っていない発言だけを足し、末尾の判定は 48px まで', () => {

@@ -264,3 +264,59 @@ test('返事の投稿が無いときの文: 本体が頼んでいる最中でな
     `ミナトの応答は終わりましたが、返事が投稿されていません。${next}`,
   ]);
 });
+
+test('通知の内容: 登録・期限・世代がそろうときだけ、保持した題・本文・タグ・移動先を返す', async t => {
+  const { createRoomPushRefs } = require('../utils/residentRoomPushRefs');
+  let time = 0, token = TOKEN;
+  const refs = createRoomPushRefs({ ttlMs: 1000, now: () => time });
+  const handle = createRoomHttp({ room: {}, listDefinitions: () => null, getToken: () => token, notificationRefs: refs });
+  const get = async (ref, headers = { cookie: registeredCookie(token) }) => {
+    let status, body;
+    await handle({ method: 'GET', headers }, { writeHead: code => { status = code; }, end: text => { body = JSON.parse(text); } },
+      new URL(`http://127.0.0.1/api/resident-room/notification?ref=${ref}`));
+    return [status, body];
+  };
+  const content = { title: '題', body: '本文', tag: 'room-a-1', room: { thread: 'a', seq: 1 } };
+  const add = () => refs.add({ ...content, extra: '返さない' }, auth.deriveRegistrationGeneration(token));
+  const ref = add();
+  assert.deepEqual(await get(ref), [200, content]);
+  assert.deepEqual(await get(ref, {}), [403, { error: 'not-registered' }]);
+  assert.deepEqual(await get(ref, { authorization: `Bearer ${token}` }), [403, { error: 'not-registered' }]);
+  assert.equal((await get('x'))[0], 400);
+  assert.equal((await get('z'.repeat(32)))[0], 404);
+  time = 999;
+  assert.equal((await get(ref))[0], 200);
+  time = 1000;
+  assert.deepEqual(await get(ref), [404, { error: 'notification-not-found' }]);
+  assert.equal(refs.size, 0, '期限を過ぎた参照は消す');
+  const before = add();
+  token = 'b'.repeat(64);
+  assert.equal((await get(before))[0], 404, '記録した世代が今と違う');
+});
+
+test('通知の内容の参照は、件数の上限を超えると古いものから消し、まとめて無効にできる', () => {
+  const { createRoomPushRefs, REF_ID, MAX_REFS } = require('../utils/residentRoomPushRefs');
+  const refs = createRoomPushRefs({ ttlMs: 1000 });
+  const ids = Array.from({ length: MAX_REFS + 1 }, (_, i) => refs.add({ i }, 'g'));
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(ids.every(id => REF_ID.test(id)));
+  assert.deepEqual([refs.size, refs.get(ids[0], 'g'), refs.get(ids[1], 'g').i], [MAX_REFS, null, 1]);
+  refs.clear();
+  assert.equal(refs.get(ids[1], 'g'), null);
+});
+
+test('本体が実際に返す一覧と会話の形は、画面の定義をすべて通る', async t => {
+  const State = require('../renderer/mobileRoomState');
+  const f = await fixture(t);
+  const asked = await f.post(f.human, '@ソラ 見てください');
+  await f.post(f.resident, '返事をください', asked.thread, { awaitUserReply: true });
+  const list = await f.json('threads');
+  assert.equal(State.isThreadList(list), true, JSON.stringify(list));
+  const loaded = await f.json(`thread?id=${asked.thread}`);
+  assert.equal(State.judgeThreadResponse(loaded, asked.thread, ''), 'page', JSON.stringify(loaded));
+  const same = await f.json(`thread?id=${asked.thread}&from=1&rev=${loaded.rev}`);
+  assert.equal(State.judgeThreadResponse(same, asked.thread, loaded.rev), 'unchanged');
+  f.state.agents = [];
+  const ended = await f.json(`thread?id=${asked.thread}`);
+  assert.equal(State.judgeThreadResponse(ended, asked.thread, ''), 'page', JSON.stringify(ended));
+});

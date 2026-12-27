@@ -175,7 +175,7 @@
       if (!text.trim()) { input.focus(); return; }
       if (State.tooLong(text)) { setStatus("too-large"); return; }
       attempt = State.sendAttempt(attempt, text, window.crypto);
-      var ticket = deps.onSend();
+      deps.onSend();
       sending = true;
       uncertain = false;
       setStatus("");
@@ -202,9 +202,9 @@
       }
       renderRecipients();
       // 自動では送り直さず、会話を読み直して、届いたかを利用者が確かめられるようにする。
-      if (outcome === "sent") deps.onSent(ticket, result.data.seq);
+      if (outcome === "sent") deps.onSent();
       else if (outcome === "deleted") deps.onDeleted();
-      else deps.onNotSent(ticket);
+      else deps.onNotSent();
     }
 
     input.addEventListener("input", edited);

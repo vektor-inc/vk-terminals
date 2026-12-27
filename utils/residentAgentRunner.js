@@ -201,6 +201,7 @@ function keepStartTime(state, save, { list = listProcessTable, interval = 1000 }
   let stopped = false;
   let saved = false;
   const pending = () => !stopped && !state.exited && !saved;
+  const missingCliStart = () => !!state.cliPid && !state.cliStart;
   const schedule = () => {
     if (!pending()) return;
     timer = setTimeout(attempt, interval);
@@ -210,12 +211,16 @@ function keepStartTime(state, save, { list = listProcessTable, interval = 1000 }
     timer = null;
     if (!pending()) return;
     try {
-      if (!state.lstart) {
-        const lstart = (await list()).get(state.pid)?.lstart;
+      if (!state.lstart || missingCliStart()) {
+        const table = await list();
         // 待っている間に終了・別経路での設定があれば、何も書かない。
         if (!pending()) return;
         // state は同じオブジェクトを共有するため、会話 ID の保存と競合して値を失わない。
+        const lstart = table.get(state.pid)?.lstart;
         if (lstart && !state.lstart) state.lstart = lstart;
+        // CLI 本体の起動時刻は、生存の確認に使う。読めなければ載せず、確認の側がコマンドで見分ける。
+        const cliStart = table.get(state.cliPid)?.lstart;
+        if (cliStart && !state.cliStart) state.cliStart = cliStart;
       }
       if (state.lstart) { save(); saved = true; return; }
     } catch { /* 取得か保存に失敗した。取得済みの時刻は残し、次の周期でやり直す。 */ }
@@ -224,7 +229,7 @@ function keepStartTime(state, save, { list = listProcessTable, interval = 1000 }
   return {
     start() {
       // CLI 起動前の保存で lstart が書けていれば、取り直しは要らない。
-      if (state.lstart) saved = true;
+      if (state.lstart && !missingCliStart()) saved = true;
       schedule();
     },
     stop() { stopped = true; clearTimeout(timer); timer = null; },
@@ -275,6 +280,7 @@ async function run(file) {
     const args = buildResidentArguments({ ...config, supportsSnapshot, defaultModel, permissionProfile });
     save();
     const child = spawn(config.engine, args, { stdio: 'inherit', env });
+    if (child.pid) state.cliPid = child.pid;
     startTime.start();
     let timer;
     const poll = () => {

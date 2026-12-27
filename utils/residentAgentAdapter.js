@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { listProcessTable, isSameProcessStart } = require('./agentLifecycle');
+const { listProcessCommands } = require('./backgroundWork');
 const { residentError } = require('./residentAgentErrors');
 const { randomUUID } = require('node:crypto');
 const { RESTRICTION_VERSION, agentKey, atomicWrite, privateDirectory, readPrivateJson } = require('./residentAgentFiles');
@@ -122,7 +123,14 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
+// 常駐の CLI 本体の起動形（実行ファイル・node かシェルが実行する入口）。会話の照会で起動する app-server は含めない。
+function isResidentCliCommand(command, engine) {
+  if (engine !== 'claude' && engine !== 'codex') return false;
+  // パスは空白を含んでもよいが、引数の区切り（空白のあとの - や /）はまたがない。
+  const directory = '(?:/(?:(?! [-/]).)*/)?';
+  return new RegExp(`^(?:${directory}(?:node|sh|bash)\\s+)?${directory}${engine}(?:\\.js)?(?:\\s|$)`).test(command) && !/\sapp-server(?:\s|$)/.test(command);
+}
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, listCommands = listProcessCommands, settleCreatedPane = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
@@ -358,6 +366,17 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   function forget(id) {
     return handOff([...owners].filter(([, owner]) => owner.id === id).map(([termId]) => termId));
   }
+  // ランナーの子のうち、終了していない CLI 本体があるか。起動結果に CLI の識別情報があれば照合し、無ければ（更新前のランナー）コマンドで見分ける。
+  async function isCliAlive(result, processes, engine) {
+    const children = [...processes.values()].filter(row => row.ppid === result.pid && !row.stat?.startsWith('Z'));
+    if (result.cliStart) return children.some(row => row.pid === result.cliPid && isSameProcessStart(row.lstart, result.cliStart));
+    if (!children.length) return false;
+    const commands = await listCommands(children.map(row => row.pid));
+    return children.some(row => {
+      const found = commands.get(row.pid);
+      return !!found && isSameProcessStart(found.lstart, row.lstart) && isResidentCliCommand(found.command, engine);
+    });
+  }
   async function alive(record) {
     const owner = owners.get(record.termId);
     if (!owner || owner.token !== record.token) return null;
@@ -383,9 +402,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (!result.lstart) return null;
       if (!isSameProcessStart(process.lstart, result.lstart)) return false;
       // ランナーは CLI を起動する前から結果ファイルを書くため、ランナーが動いているだけでは CLI の生存とは言えない。
-      // CLI（ランナーの子プロセス）が実在するときだけ true を返し、まだ見えないあいだは不明として扱う。
-      for (const candidate of processes.values()) {
-        if (candidate.ppid !== result.pid) continue;
+      // CLI 本体の生存を確かめられたときだけ true を返し、確かめられないあいだは不明として扱う。
+      if (await isCliAlive(result, processes, record.engine)) {
         // 再発行の直前に起動結果を読み直し、同じ起動がまだ終了していないときだけ進める。読めなければ、次の周期で確かめる。
         let latest;
         try { latest = readPrivateJson(owner.file + '.result'); } catch { return null; }

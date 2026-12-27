@@ -25,6 +25,8 @@ function socketDirectory(t) {
 const TOKEN = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
 const AGENT = { id: 'one', name: '見回り役', role: '作業ペインを見る', persona: '丁寧', knowledge: [], engine: 'claude', model: '' };
+// 偽のプロセス表の子プロセスは、CLI 本体とする。
+const listCommands = async pids => new Map(pids.map(pid => [pid, { lstart: 'Sun Dec 20 10:00:00 2026', command: 'claude --session-id x' }]));
 
 function screen(engine = 'claude', text = '') {
   const content = `${engine === 'claude' ? '────────' : 'old conversation'}\n${engine === 'claude' ? '❯\u00a0' : '› '}${text}\n${engine === 'claude' ? '────────' : ''}\n${engine === 'claude' ? '  ⏵⏵ bypass permissions on (shift+tab to cycle)' : '  100% context left'}`;
@@ -656,7 +658,7 @@ async function adapterFixture(t, { directory, listProcesses, wrapAccess } = {}) 
     getStates: () => [{ termId: '2', engine: 'claude', displayTitle: '作業', status: 'idle' }], isOpen: id => panes.has(id) || id === '2', isResident: () => false, send: async () => ({ result: 'delivered' }), socketDirectory: socketDirectory(t) });
   t.after(() => access.close());
   await access.ready;
-  adapter = createResidentAdapter({ dataDirectory: dir, files, paneAccess: wrapAccess ? wrapAccess(access) : access, listProcesses, listPtys: () => [...panes], getPty: id => panes.get(id), getStartupDir: () => dir,
+  adapter = createResidentAdapter({ listCommands, dataDirectory: dir, files, paneAccess: wrapAccess ? wrapAccess(access) : access, listProcesses, listPtys: () => [...panes], getPty: id => panes.get(id), getStartupDir: () => dir,
     createPane: async () => { panes.set('9', { isTmuxPane: false, cwd: dir }); return { termId: '9' }; },
     shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {},
     stopPane: async id => { stopped.push(id); panes.delete(id); },
@@ -709,7 +711,7 @@ test('会話の引き継ぎ・再起動で持ち主が変わると、前の起�
 
 test('起動に失敗したときは、入口の資格情報とアクセスファイルを残さない', async t => {
   const f = await adapterFixture(t);
-  const failing = createResidentAdapter({ dataDirectory: f.dir, files: f.files, paneAccess: f.access, listPtys: () => [], getPty: () => ({}), getStartupDir: () => f.dir,
+  const failing = createResidentAdapter({ listCommands, dataDirectory: f.dir, files: f.files, paneAccess: f.access, listPtys: () => [], getPty: () => ({}), getStartupDir: () => f.dir,
     createPane: async () => ({ error: 'no pane' }), shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async () => {} });
   await assert.rejects(failing.launch({ agent: AGENT, agents: [AGENT], conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {} }));
   assert.equal(fs.existsSync(f.accessFile(TOKEN)), false);
@@ -771,7 +773,7 @@ test('入口の仕組みが渡されていれば、待受が使えず接続情�
 
 test('入口の仕組みが渡されていない環境では、これまでと同じ（入口の設定も指示文の入口も付けない）', async t => {
   const f = await adapterFixture(t);
-  const plain = createResidentAdapter({ dataDirectory: f.dir, files: f.files, listPtys: () => [], getPty: id => f.panes.get(id), getStartupDir: () => f.dir, createPane: async () => { f.panes.set('9', {}); return { termId: '9' }; },
+  const plain = createResidentAdapter({ listCommands, dataDirectory: f.dir, files: f.files, listPtys: () => [], getPty: id => f.panes.get(id), getStartupDir: () => f.dir, createPane: async () => { f.panes.set('9', {}); return { termId: '9' }; },
     shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async () => {},
     restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => { configure({}); afterStop(); return true; } });
   await plain.launch({ agent: AGENT, agents: [AGENT], conversationId: null, token: TOKEN, isCurrent: () => true, onPane() {} });
@@ -1059,7 +1061,7 @@ test('A6 復元では接続情報を発行せず、生存監視が同じ CLI・�
   const realIssue = second.access.issue.bind(second.access);
   second.access.issue = args => { if (failures > 0) { failures -= 1; throw new Error('disk full'); } return realIssue(args); };
   const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart }], [4243, { pid: 4243, ppid: 4242, lstart }]]);
-  const adapter = createResidentAdapter({ dataDirectory: dir, files: second.files, paneAccess: second.access, listPtys: () => [...second.panes], getPty: id => second.panes.get(id), getStartupDir: () => dir,
+  const adapter = createResidentAdapter({ listCommands, dataDirectory: dir, files: second.files, paneAccess: second.access, listPtys: () => [...second.panes], getPty: id => second.panes.get(id), getStartupDir: () => dir,
     createPane: async () => ({ termId: '9' }), shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async () => {},
     restart: async () => { restarts += 1; return true; }, listProcesses: async () => processes });
   second.panes.set('9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN, cwd: dir });
@@ -1096,7 +1098,7 @@ test('A6 復元の直後は、確認できる CLI が無いあいだ（ランナ
   let issued = 0; const realIssue = second.access.issue.bind(second.access);
   second.access.issue = args => { issued += 1; return realIssue(args); };
   let processes = new Map([[4242, { pid: 4242, ppid: 1, lstart: 'Mon Jan  4 03:00:00 2027' }]]); // 同じ pid の別のプロセス
-  const adapter = createResidentAdapter({ dataDirectory: dir, files: second.files, paneAccess: second.access, listPtys: () => [...second.panes], getPty: id => second.panes.get(id), getStartupDir: () => dir,
+  const adapter = createResidentAdapter({ listCommands, dataDirectory: dir, files: second.files, paneAccess: second.access, listPtys: () => [...second.panes], getPty: id => second.panes.get(id), getStartupDir: () => dir,
     createPane: async () => ({ termId: '9' }), shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async () => {}, restart: async () => true, listProcesses: async () => processes });
   second.panes.set('9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN, cwd: dir });
   await adapter.restore({ id: 'one', termId: '2', ownerToken: OTHER });
@@ -1121,7 +1123,7 @@ async function restoredFixture(t) {
   writeResult(TOKEN);
   const second = await adapterFixture(t, { directory: dir });
   const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart }], [4243, { pid: 4243, ppid: 4242, lstart }]]);
-  const adapter = createResidentAdapter({ dataDirectory: dir, files: second.files, paneAccess: second.access, listPtys: () => [...second.panes], getPty: id => second.panes.get(id), getStartupDir: () => dir,
+  const adapter = createResidentAdapter({ listCommands, dataDirectory: dir, files: second.files, paneAccess: second.access, listPtys: () => [...second.panes], getPty: id => second.panes.get(id), getStartupDir: () => dir,
     createPane: async () => ({ termId: '9' }), shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async () => {}, restart: async () => true, listProcesses: async () => processes });
   second.panes.set('9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN, cwd: dir });
   const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -1295,7 +1297,7 @@ async function pendingAccessFixture(t, { runtime } = {}) {
   second.access.issue = args => { issued += 1; return realIssue(args); };
   const hooks = { during: () => {} };
   const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart }], [4243, { pid: 4243, ppid: 4242, lstart }]]);
-  const adapter = createResidentAdapter({ dataDirectory: dir, files: second.files, paneAccess: second.access, listPtys: () => [...second.panes], getPty: id => second.panes.get(id), getStartupDir: () => dir,
+  const adapter = createResidentAdapter({ listCommands, dataDirectory: dir, files: second.files, paneAccess: second.access, listPtys: () => [...second.panes], getPty: id => second.panes.get(id), getStartupDir: () => dir,
     createPane: async () => ({ termId: '9' }), shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async () => {}, restart: async () => true,
     listProcesses: async () => { await hooks.during(adapter); return processes; } });
   if (runtime) adapter.setRuntime(runtime);

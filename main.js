@@ -918,7 +918,7 @@ function latestResidentDefinition(id) {
 }
 // 常駐エージェント同士の相談ルーム（#734）。保存・投稿の受付・メンションの解釈・新着の配達・往復の上限・スレッドの一時停止と削除は utils/residentRoom.js が持ち、ここでは外との境界だけを渡す。
 // 配達は、ランタイムの「いま届けてよいか」と、引き継ぎの預かった文と同じ貼り付けの経路（送信の予約つき）を使う。さらに、宛先のペインを paneSend と共有する予約で押さえ、POST /api/send と混ざらないようにする。
-async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSubmitted, onDetail, nonce }) {
+async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSubmitted, onDetail }) {
   const refused = (reason, detail) => { onDetail?.(detail); return { status: 'not-sent', reason }; };
   const termId = residentRuntime?.states().find(state => state.id === id)?.termId;
   if (!termId) return refused('starting', 'no-pane');
@@ -929,7 +929,7 @@ async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSub
   if (!release) return refused('external-send', 'pane-held');
   const imeMark = imeStarts.get(pane) || 0;
   try {
-    return await residentRuntime.deliverRoom(id, text, { maxChars, onSubmitted, onDetail, nonce, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
+    return await residentRuntime.deliverRoom(id, text, { maxChars, onSubmitted, onDetail, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
   } finally { release(); }
 }
 let visibleResidentRoom = null;
@@ -3310,6 +3310,10 @@ ipcMain.handle('terminal:restore', async (event) => {
   }
   // 保持役へ保存される外部指定の入力待ちは、抑制を指定したペインのものだけ。
   for (const pane of panes) if (pane.externalWaiting === true) acceptedWaitingByTermId.set(pane.id, { externalWaiting: true, suppressWaiting: true });
+  const ids = new Set(panes.map(pane => pane.paneId));
+  const restored = { panes, order: (Array.isArray(metadata.order) ? metadata.order : []).filter(id => ids.has(id)), stashOrder: (Array.isArray(metadata.stashOrder) ? metadata.stashOrder : []).filter(id => ids.has(id)), focusedPaneId: ids.has(metadata.focusedPaneId) ? metadata.focusedPaneId : null };
+  // 裏の作業の復元を待つ間の入力待ちの指定も保持役へ保存できるよう、最初の await の前に、復元した並びを本体へ登録する。
+  lastPaneLayout = restored;
   // 全生存ペインの登録を終えてから復元する。ペインが指す接続情報は守り、旧世代だけを回収する。
   await restoreHolderBackgroundWork(backgroundWorkTargets, [...live.values()].map(identity => ({
     identity, generation: panes.find(pane => pane.tmuxPaneId === identity.paneId)?.generation ?? null,
@@ -3319,11 +3323,7 @@ ipcMain.handle('terminal:restore', async (event) => {
   if (!holderWarning) residentWorkPanes.finishRestoration();
   restoredPaneCount = panes.length;
   if (panes.length) firstTerminalCreated = true;
-  const ids = new Set(panes.map(pane => pane.paneId));
-  const restored = { panes, order: (Array.isArray(metadata.order) ? metadata.order : []).filter(id => ids.has(id)), stashOrder: (Array.isArray(metadata.stashOrder) ? metadata.stashOrder : []).filter(id => ids.has(id)), focusedPaneId: ids.has(metadata.focusedPaneId) ? metadata.focusedPaneId : null };
-  // 画面が並びを保存する前に受け付けた指定も保存できるよう、復元した並びを覚えておく。
-  lastPaneLayout = restored;
-  return { ...restored, missing: metadataRejected && !panes.length ? -1 : missingSavedPaneCount(metadata.panes.length, matchedSavedCount), metadataLost: metadataRejected, holderWarning: holderWarning ? EMBEDDED_OPTIONS?.paneHolderWarning : null };
+  return { ...withAcceptedWaiting(restored), missing: metadataRejected && !panes.length ? -1 : missingSavedPaneCount(metadata.panes.length, matchedSavedCount), metadataLost: metadataRejected, holderWarning: holderWarning ? EMBEDDED_OPTIONS?.paneHolderWarning : null };
 });
 ipcMain.on('terminal:restore-abandon', (event, ids) => {
   if (event.sender !== win?.webContents) return;
@@ -4278,8 +4278,6 @@ function startResidents() {
     files, ...residentAdapter,
     latestDefinition: latestResidentDefinition,
     log: residentDeliveryLog,
-    // 常駐へ送った文の応答が終わったかを、会話の記録で確かめる。
-    observeTurn: require('./utils/residentTurnScan').createTurnObserver(),
     // 端末の出力を伴わずに変わる状態は、本体の最新の値で、CLI を終了する直前にも確かめる。
     restartHold: id => (acceptedWaitingByTermId.get(String(id))?.externalWaiting ? 'external'
       : backgroundWork.isRunning(id) ? 'background-work' : null),

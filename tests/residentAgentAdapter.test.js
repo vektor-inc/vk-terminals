@@ -67,16 +67,17 @@ test('A2: 非同期プロセス表の取得失敗は不明、PIDの消失だけ�
   let table;
   const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN }]],
     getPty: () => ({}), restoreLifecycle: async () => { throw new Error('timeout'); }, send() {},
-    listProcesses: async () => { if (!table) throw new Error('timeout'); return table; } });
+    listProcesses: async () => { if (!table) throw new Error('timeout'); return table; },
+    listCommands: async pids => new Map(pids.map(pid => [pid, { lstart: table.get(pid).lstart, command: 'codex resume' }])) });
   await adapter.restore({ id: 'one' });
-  assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), null);
+  assert.equal(await adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' }), null);
   // ランナーだけが動いていて、CLI（子プロセス）がまだ無いあいだは、生存とは言わない（起動に失敗しているかもしれない）。
   table = new Map([[123, { pid: 123, ppid: 1, lstart: 'Fri Dec 18 10:00:00 2026' }]]);
-  assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), null);
+  assert.equal(await adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' }), null);
   table.set(124, { pid: 124, ppid: 123, lstart: 'Fri Dec 18 10:00:01 2026' });
-  assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), true);
+  assert.equal(await adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' }), true);
   table.clear();
-  assert.equal(await adapter.alive({ termId: '9', token: TOKEN }), false);
+  assert.equal(await adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' }), false);
 });
 
 test('A5/A6: 所有権の移行前の失敗では旧ペインを解放せず、実際の開始フォルダを記録する', async t => {

@@ -43,7 +43,7 @@ function machine(t) {
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const sockets = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-'));
   t.after(() => fs.rmSync(sockets, { recursive: true, force: true }));
-  const m = { base, sockets, panes: new Map(), screen: 'idle', restarts: 0, delivered: [], agent: AGENT, ime: 0, input: 0, hold: null, turnDone: false, submit: true, pending: [], observed: [], clock: 0 };
+  const m = { base, sockets, panes: new Map(), screen: 'idle', restarts: 0, delivered: [], agent: AGENT, ime: 0, input: 0, hold: null, submit: true, pending: [], clock: 0, commands: new Map([[4243, 'claude --session-id x']]) };
   m.ticketDirectory = path.join(base, 'resident-agents');
   m.ticket = () => path.join(m.ticketDirectory, fs.readdirSync(m.ticketDirectory).find(name => name.endsWith('.launch')));
   m.log = () => {
@@ -90,6 +90,7 @@ async function app(t, m) {
   await access.ready;
   const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart: LSTART }], [4243, { pid: 4243, ppid: 4242, lstart: LSTART }]]);
   adapter = createResidentAdapter({ dataDirectory: m.base, files, paneAccess: access, listProcesses: async () => { m.onListProcesses?.(); return m.processes || processes; },
+    listCommands: async pids => { m.onListCommands?.(); return new Map(pids.filter(pid => m.commands.has(pid)).map(pid => [pid, { lstart: LSTART, command: m.commands.get(pid) }])); },
     listPtys: () => [...m.panes], getPty: id => m.panes.get(id), getStartupDir: () => m.base,
     createPane: async () => {
       m.panes.set('5', { cwd: m.base, isTmuxPane: true, windowId: '@5', residentToken: null, setResidentToken(value) { this.residentToken = value; } });
@@ -107,8 +108,7 @@ async function app(t, m) {
     } });
   const log = createResidentDeliveryLog(m.base);
   runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => m.agent, now: () => Date.now() + m.clock,
-    restartHold: () => m.hold, observeTurn: (record, text, nonce) => { m.observed.push(nonce); return () => m.turnDone; },
-    screen: async () => screenOf(m.screen), isScreenCurrent: () => true,
+    restartHold: () => m.hold, screen: async () => screenOf(m.screen), isScreenCurrent: () => true,
     handoff: { measure: async () => ({ percent: 1 }), threshold: () => 90, removeSummaries() {}, userInputRevision: () => m.input,
       humanInput: { mark: () => m.ime, changedSince: (id, mark) => m.ime !== mark },
       pending: { list: () => m.pending, setState() {}, remove: () => { m.pending = []; } },
@@ -116,7 +116,7 @@ async function app(t, m) {
   adapter.setRuntime(runtime);
   room = createResidentRoom({ files: createRoomFiles(m.base), log, listDefinitions: () => ({ agents: [{ id: m.agent.id, name: m.agent.name }] }),
     isStopped: id => runtime.isStopped(id), stopMark: id => runtime.stopRevision(id), canDeliver: (id, options) => runtime.canDeliver(id, options),
-    deliver: (id, text, options) => { m.nonce = options.nonce; return runtime.deliverRoom(id, text, options); }, maxRounds: () => 10, autoPump: false, warn: () => {} });
+    deliver: (id, text, options) => runtime.deliverRoom(id, text, options), maxRounds: () => 10, autoPump: false, warn: () => {} });
   const call = async (name, args = {}, accessFile = m.ticket() + '.access') => {
     const reply = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, accessFile);
     return { isError: reply.result.isError, text: reply.result.content[0].text };
@@ -312,7 +312,7 @@ test('#827 見送った理由は、変わったときと解消したときだけ
   await second.runtime.tick();
   m.screen = 'idle';
   await second.room.pump();
-  m.turnDone = true; // 届けた発言への応答が終わった。
+  m.clock += 10 * 60_000; // 届けた発言の送信から 10 分。
   await second.runtime.tick();
   const lines = m.log();
   const pick = kind => lines.filter(line => line.kind === kind).map(line => [line.outcome, line.reason, line.detail]);
@@ -345,38 +345,30 @@ const SUBMISSIONS = {
   '預かった文': async ({ m }) => { m.screen = 'idle'; }, // 預かった文は、起動し直しを待つ状態を作る前に置いてある。
 };
 for (const [label, submit] of Object.entries(SUBMISSIONS)) {
-  test(`#827 ${label}を届けたあとは、その応答の完了を確かめるまで起動し直さない`, async t => {
+  test(`#827 ${label}を届けたあと 10 分間は起動し直さない`, async t => {
     const f = await waitingToRestart(t, label === '預かった文' ? m => { m.pending = [{ id: 'p1', text: '依頼', state: 'queued' }]; } : undefined);
     await submit(f);
     await f.second.runtime.tick();
     assert.equal(f.m.delivered.length, 1);
     f.m.screen = 'prose';
-    f.m.clock += 60_000; // 周期をまたいで、応答が出力の無いまま遅れる。
+    f.m.clock += 10 * 60_000 - 5_000;
     await f.second.runtime.tick();
     await f.second.runtime.tick();
     assert.equal(f.m.restarts, 0);
     assert.ok(restartReasons(f.m).includes('turn-pending'));
-    f.m.turnDone = true;
+    f.m.clock += 5_000;
     await f.second.runtime.tick();
     assert.equal(f.m.restarts, 1);
   });
 }
 
-test('#827 相談ルームの配達の識別子は、送信元から応答の観測へ渡す', async t => {
+test('#827 10 分を過ぎても、画面が処理中の間は起動し直さない', async t => {
   const f = await waitingToRestart(t);
   await SUBMISSIONS['相談ルームの発言'](f);
-  assert.match(f.m.nonce, /^[a-f0-9]{12}$/);
-  assert.deepEqual(f.m.observed, [f.m.nonce]);
-});
-
-test('#827 応答の完了を観測できないときも、上限を超えたら起動し直す', async t => {
-  const f = await waitingToRestart(t);
-  await SUBMISSIONS['相談ルームの発言'](f);
-  await f.second.runtime.tick();
-  assert.equal(f.m.restarts, 0);
+  f.m.screen = 'running';
   f.m.clock += 10 * 60_000;
   await f.second.runtime.tick();
-  assert.equal(f.m.restarts, 1);
+  assert.equal(f.m.restarts, 0);
 });
 
 test('#827 送信が成立しなかったときは、起動し直しを延期しない', async t => {
@@ -480,9 +472,19 @@ function editResult(m, edit) {
   const file = m.ticket() + '.result';
   fs.writeFileSync(file, JSON.stringify(edit(JSON.parse(fs.readFileSync(file, 'utf8')))), { mode: 0o600 });
 }
+const CLI = { pid: 4243, ppid: 4242, lstart: LSTART, stat: 'S+' };
+const table = (...children) => new Map([[4242, { pid: 4242, ppid: 1, lstart: LSTART }], ...children.map(child => [child.pid, child])]);
 const STILL_HELD = {
   'CLI が終了している': m => { const file = m.ticket() + '.result'; fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), exited: true }), { mode: 0o600 }); },
   '生存を確かめられない': m => { m.processes = new Map([[4242, { pid: 4242, ppid: 1, lstart: LSTART }]]); },
+  'CLI が終了状態': m => { m.processes = table({ ...CLI, stat: 'Z+' }); },
+  '子が会話の照会の処理だけ': m => { m.commands = new Map([[4243, 'codex app-server -c x=y']]); },
+  '子がプロセス一覧の取得だけ': m => { m.commands = new Map([[4243, 'ps -axo pid=,ppid=']]); },
+  '子が CLI の名前のファイルを扱う別の処理だけ': m => { m.commands = new Map([[4243, '/usr/bin/tail -f /tmp/claude']]); },
+  '子のコマンドを読めない': m => { m.commands = new Map(); },
+  '起動結果の CLI と子の開始時刻が違う': m => editResult(m, result => ({ ...result, cliPid: 4243, cliStart: 'Fri Dec 18 11:00:00 2026' })),
+  '起動結果の CLI が子にいない': m => editResult(m, result => ({ ...result, cliPid: 5000, cliStart: LSTART })),
+  'コマンドの取得中に CLI が終了する': m => { m.onListCommands = () => editResult(m, result => ({ ...result, exited: true })); },
   '持ち主のペインが変わった': m => { m.onListProcesses = () => { m.panes.set('5', { ...m.panes.get('5') }); }; },
   'プロセス一覧の取得中に CLI が終了する': m => { m.onListProcesses = () => editResult(m, result => ({ ...result, exited: true })); },
   'プロセス一覧の取得中に起動結果が読めなくなる': m => { m.onListProcesses = () => fs.writeFileSync(m.ticket() + '.result', '{', { mode: 0o600 }); },
@@ -498,3 +500,31 @@ for (const [label, change] of Object.entries(STILL_HELD)) {
     assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), false);
   });
 }
+
+// 更新前のランナーの起動結果には CLI の識別情報が無いため、コマンドで見分ける。
+const COMMANDS = {
+  '実行ファイル': 'claude --session-id x',
+  'パス指定の実行ファイル': '/Users/a b/.local/bin/claude --resume x',
+  'node が実行する版': 'node /opt/homebrew/bin/claude --resume x',
+  'シェルの入口': '/bin/sh /usr/local/bin/claude --resume x',
+};
+for (const [label, command] of Object.entries(COMMANDS)) {
+  test(`#827 識別情報の無い起動結果でも、${label}の CLI を確かめて道具を使える`, async t => {
+    const { m, first } = await running(t);
+    await first.quit();
+    m.commands = new Map([[4243, command]]);
+    const second = await app(t, m);
+    await second.runtime.tick();
+    await useAllTools(second);
+  });
+}
+
+test('#827 起動結果の識別情報が一致する CLI は、コマンドを読まずに確かめる', async t => {
+  const { m, first } = await running(t);
+  await first.quit();
+  editResult(m, result => ({ ...result, cliPid: 4243, cliStart: LSTART }));
+  m.commands = new Map();
+  const second = await app(t, m);
+  await second.runtime.tick();
+  await useAllTools(second);
+});

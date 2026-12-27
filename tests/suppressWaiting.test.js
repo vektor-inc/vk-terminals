@@ -59,7 +59,7 @@ test('renderer は指定を即時反映し、省略時に保持して解除時�
   let handler;
   const source = app.slice(app.indexOf("VKIpc.on('terminal:set-status'"), app.indexOf('// ─── Lock update from main'));
   vm.runInNewContext(source, { VKIpc: { on: (_name, callback) => { handler = callback; } }, terminals: { p: pane },
-    recomputeStatus: () => { pane.displayWaiting = status.deriveDisplayWaiting({ ...pane, localWaiting: pane.waiting }); }, schedulePaneLayoutSave: () => {} });
+    restoreWaitingUpdates: null, recomputeStatus: () => { pane.displayWaiting = status.deriveDisplayWaiting({ ...pane, localWaiting: pane.waiting }); }, schedulePaneLayoutSave: () => {} });
   handler('1', true, true);
   assert.equal(pane.displayWaiting, false);
   handler('1', false);
@@ -147,4 +147,24 @@ test('ウィンドウ不在時の保持役保存失敗は警告し200を返す',
   assert.equal(result.context.lastPaneLayout.panes[0].suppressWaiting, false);
   assert.equal(result.context.lastPaneLayout.panes[0].externalWaiting, true);
   assert.match(warnings[0][0], /holder metadata save failed/);
+});
+
+test('復元でペインを作る前と作る途中に届いた指定は、保存値を戻したあとに適用する', async () => {
+  const source = app.slice(app.indexOf("VKIpc.on('terminal:set-status'"), app.indexOf('// ─── Lock update from main'));
+  const loop = app.match(/for \(const saved of validPanes\) \{\n        if \(saved\.resident[^]*?\n      \}(?=\n      focusedPaneId)/)[0];
+  const validPanes = [['pane-1', '1', false], ['pane-2', '2', true]].map(([paneId, id, externalWaiting]) => ({ paneId, id, cwd: '/tmp', externalWaiting, suppressWaiting: true }));
+  let handler;
+  const context = vm.createContext({ VKIpc: { on: (_name, callback) => { handler = callback; } }, terminals: {}, validPanes, tree: { order: [], stashOrder: [] },
+    restoreWaitingUpdates: new Map(), isSafeExternalUrl: () => true, _idCounter: 0, recomputeStatus() {}, schedulePaneLayoutSave() {},
+    createTerminal: async (paneId, cwd, options, created) => {
+      if (created.id === '1') handler('2', false); // 2 つ目のペインを作る前
+      context.terminals[paneId] = { termId: created.id };
+      if (created.id === '1') handler('1', true); // 作ったペインへ保存値を戻す前
+    } });
+  vm.runInContext(source, context);
+  await vm.runInContext(`(async () => { ${loop} })()`, context);
+  assert.equal(context.terminals['pane-1'].externalWaiting, true);
+  assert.equal(context.terminals['pane-2'].externalWaiting, false);
+  assert.equal(context.terminals['pane-2'].suppressWaiting, true);
+  assert.match(app, /restoreWaitingUpdates = new Map\(\);\n\s*try \{ restored = await VKIpc\.invoke\('terminal:restore'\)/);
 });

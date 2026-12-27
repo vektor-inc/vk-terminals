@@ -20,9 +20,9 @@ const agedDefinitionHash = (agent, restrictionVersion) => sha256(restrictionVers
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, log = NO_DELIVERY_LOG, observeTurn, restartHold }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, log = NO_DELIVERY_LOG, restartHold }) {
   const entries = new Map();
-  const turns = createPendingTurns({ observe: observeTurn, now });
+  const turns = createPendingTurns({ now });
   let queue = Promise.resolve();
   let closed = false;
   let closing = null;
@@ -387,8 +387,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   async function settleOnce(entry) {
     if (closed || !validDefinitions) return;
-    // 起動し直しの予定が無くても毎周期確かめ、終わった応答の待ちを残さない。
-    const awaitingTurn = turns.pending(entry);
     if (!entry.desired) { await handOffDeleted(entry); return; }
     if (!await recoverOwnership(entry) || closed) return; // 復元できるまで、停止・起動へ進まない。
     if (steps && !steps.flushPending(entry)) { publishSafe(entry); return; } // 編集・削除の取りやめを保存できるまで、確認も起動し直しも進めない（入力先は固定のまま、次の周期でやり直す）。
@@ -436,7 +434,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       const defer = (reason, detail) => log.deferred('restart', entry.record.id, null, reason, detail);
       if (entry.sendLock) return defer('busy', 'send-lock');
       if (entry.restrictionChanged && entry.record.handoff) return defer('handoff', 'in-progress');
-      if (awaitingTurn) return defer('busy', 'turn-pending');
+      if (turns.pending(entry)) return defer('busy', 'turn-pending');
       const stopBlocked = steps?.watchForStop(entry.record.termId); // 画面を取る前に控える。
       const snapshot = await screen(entry.record.termId);
       if (!current(entry, revision)) return;
@@ -448,7 +446,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (!isScreenCurrent(entry.record.termId, snapshot)) return defer('unknown', 'screen-changed');
       let blocked = null;
       const outcome = await start(entry, true, () => {
-        blocked = entry.sendLock ? { reason: 'busy', detail: 'send-lock' } : entry.pendingTurn ? { reason: 'busy', detail: 'turn-pending' } : stopBlocked?.() || null;
+        blocked = entry.sendLock ? { reason: 'busy', detail: 'send-lock' } : turns.pending(entry) ? { reason: 'busy', detail: 'turn-pending' } : stopBlocked?.() || null;
         return !blocked && isScreenCurrent(entry.record.termId, snapshot);
       });
       // 終了の直前の確認で外れて、元の CLI のまま残った。
@@ -816,7 +814,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     async deliverRoom(id, text, options = {}) {
       const entry = typeof id === 'string' ? entries.get(id) : null;
       if (!entry || !entry.desired || !steps) { options.onDetail?.('unregistered'); return { status: 'not-sent', reason: 'not-found' }; }
-      return steps.deliverRoomText(entry, text, options.shouldContinue, options.maxChars, options.onSubmitted, options.onDetail, options.nonce);
+      return steps.deliverRoomText(entry, text, options.shouldContinue, options.maxChars, options.onSubmitted, options.onDetail);
     },
     handoff: {
       // 定義が無くなったあとも、そのペインの CLI を終了するか所有権を手放すまで（entries から外れるまで）、入力先の判定の対象に残す。

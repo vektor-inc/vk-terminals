@@ -87,8 +87,41 @@ test('画面の保存より前に受け付けた値は、最初の保存に反�
   assert.deepEqual(f.stored(), [true, true]);
 });
 
-test('保持役から復元した並びを覚え、画面の最初の保存より前の受け付けも保存する', () => {
-  assert.match(source, /lastPaneLayout = restored;\n\s*return \{ \.\.\.restored, /);
+// 起動時の復元を実際に動かし、裏の作業の復元を待つ間の受け付けを差し込む。
+async function restoring(saved, during) {
+  const f = main();
+  f.context.ptys.clear();
+  Object.assign(f.context, {
+    reattachLivePanes: false, restoreAttempted: false, SETUP_SHELL: null, tmuxUnavailable: false, path: require('node:path'), os: require('node:os'),
+    process: { env: {} }, console, LOG_PREFIX: 'test', EMBEDDED_OPTIONS: null, HOLDER_TMUX: 'tmux', nextId: 1, firstTerminalCreated: false, restoredPaneCount: 0,
+    TmuxHolder: class {}, holderOptions: () => ({}), residentMarks: () => ({}), residentWorkPanes: { finishRestoration() {} }, verifyHolder: () => true,
+    resolveHolderPaneAgent: () => ({ hasAgent: false, generation: 1, engine: 'claude' }), missingSavedPaneCount: () => 0,
+    registerTerminalProcess: (id, pane) => f.context.ptys.set(id, pane),
+    readPaneMetadata: () => ({ panes: [{ paneId: 'pane-1', termId: '5', tmuxPaneId: '%1', cwd: '/tmp', ...saved }], order: ['pane-1'], stashOrder: [] }),
+    restoreHolderBackgroundWork: async () => during(f),
+  });
+  f.context.tmuxHolder = { active: true, socket: 's', reattached: true, listPanes: () => [{ paneId: '%1', termId: '5', windowId: '@1' }],
+    attachPane: () => ({ isTmuxPane: true, paneId: '%1', beginReplay() {}, replay: {} }) };
+  f.context.ipcMain.handle = (channel, handler) => { f.context.restore = handler; };
+  vm.runInContext(between("ipcMain.handle('terminal:restore'", "ipcMain.on('terminal:restore-abandon'"), f.context);
+  const response = await f.context.restore({ sender: null });
+  return { f, pane: response.panes[0] };
+}
+
+for (const [from, to] of [[true, false], [false, true]]) {
+  test(`復元を終える前に受け付けた ${from} から ${to} への変更を、保持役の保存と復元の応答へ反映する`, async () => {
+    let storedDuring;
+    const { f, pane } = await restoring({ suppressWaiting: true, externalWaiting: from }, g => { g.report(to); storedDuring = g.context.saved && g.stored(); });
+    assert.deepEqual(storedDuring, [to, true], '待つ間の保存');
+    assert.deepEqual([pane.externalWaiting, pane.suppressWaiting], [to, true], '復元の応答');
+    assert.equal(f.hold(), to ? 'external' : null);
+  });
+}
+
+test('抑制の指定が無いペインは、復元中の入力待ちを画面へ渡し、保持役へは保存しない', async () => {
+  const { f, pane } = await restoring({}, g => g.report(true));
+  assert.equal(pane.externalWaiting, true);
+  assert.deepEqual(f.stored(), [false, false]);
 });
 
 test('外部指定の入力待ちは、保持役からの復元で引き継ぎ、ペインを外すと消す', () => {

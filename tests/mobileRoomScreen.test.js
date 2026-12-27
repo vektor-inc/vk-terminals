@@ -49,12 +49,14 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
   const { document } = window;
   t.after(() => window.close());
   // extra は、描き直しで増減する要素の高さ。content に足して中身の高さにする。
-  const size = { height, content, top: 0, extra: () => 0 };
+  // covered は、題・帯・一時停止の案内が増えて表示域が縮む高さ。height から引いた値を表示域の高さにする。
+  const size = { height, content, top: 0, extra: () => 0, covered: () => 0 };
   const scrollHeight = () => size.content + size.extra();
+  const clientHeight = () => size.height - size.covered();
   Object.defineProperties(window.HTMLElement.prototype, {
-    clientHeight: { configurable: true, get: () => size.height },
+    clientHeight: { configurable: true, get: clientHeight },
     scrollHeight: { configurable: true, get: scrollHeight },
-    scrollTop: { configurable: true, get: () => size.top, set: value => { size.top = Math.max(0, Math.min(value, scrollHeight() - size.height)); } },
+    scrollTop: { configurable: true, get: () => size.top, set: value => { size.top = Math.max(0, Math.min(value, scrollHeight() - clientHeight())); } },
   });
   window.Element.prototype.scrollIntoView = () => {};
   // list・thread は、最初の取得から返したい応答があるときに渡す。
@@ -619,6 +621,74 @@ for (const [name, rest] of [['末尾の 40px 手前', 40], ['ちょうど末尾'
     assert.equal(anchorTop(ui, 32), before);
   });
 }
+
+// 帯は 62px、一時停止の案内は 90px、2 行の題は 1 行の題より 22px 高いものとして、表示域を縮める。
+function coverLayout(ui) {
+  // 発言が 1 件増えるごとに、中身は 100px 高くなる。
+  ui.size.extra = () => Math.max(0, ui.bubbles().length - 2) * 100;
+  ui.size.covered = () => (ui.$('.mroom-banner').hidden ? 0 : 62) + (ui.$('.mroom-foot').hidden ? 0 : 90)
+    + (ui.$('.mroom-title').textContent.length > 20 ? 22 : 0);
+}
+const paused = data => ({ ...data, thread: { ...data.thread, paused: true } });
+const two = [message(1), message(2)];
+const COVERS = [
+  ['定期取得の失敗の帯', () => [500, {}]],
+  ['一時停止の案内', () => [200, paused(page(two, { rev: rev('b') }))]],
+  ['題が長くなった見出し', () => [200, page(two, { rev: rev('b'), title: 'とても長い題'.repeat(6) })]],
+];
+for (const [name, respond] of COVERS) {
+  for (const [place, rest] of [['末尾の 40px 手前', 40], ['ちょうど末尾', 0]]) {
+    test(`${place}を読んでいるときに${name}が出ても、末尾が見え続け、新着にも付いていく`, async t => {
+      const ui = screen(t, { content: 2000 });
+      coverLayout(ui);
+      await ui.openThread();
+      ui.scrollTo(1500 - rest);
+      ui.server.thread = respond;
+      await ui.tick();
+      assert.ok(ui.size.covered() > 0);
+      assert.equal(ui.size.top, 2000 - (500 - ui.size.covered()), '表示域が縮んだ後');
+      ui.server.thread = () => [200, page([...two, message(3)], { rev: rev('c') })];
+      await ui.tick();
+      assert.equal(ui.size.top, 2100 - (500 - ui.size.covered()), '新着');
+      assert.equal(ui.read(), 3);
+    });
+  }
+}
+
+for (const [name, respond] of COVERS.slice(0, 2)) {
+  test(`途中を読んでいるときに、${name}が消えるのと新着が重なっても、末尾へ飛ばない`, async t => {
+    const ui = screen(t, { content: 2000 });
+    coverLayout(ui);
+    await ui.openThread();
+    ui.scrollTo(0);
+    ui.server.thread = respond;
+    await ui.tick();
+    // 末尾まで 80px。案内が消えて表示域が広がると、48px 以内に入る位置。
+    const top = 2000 - (500 - ui.size.covered()) - 80;
+    ui.scrollTo(top);
+    ui.server.thread = () => [200, page([...two, message(3)], { rev: rev('c') })];
+    await ui.tick();
+    assert.equal(ui.size.covered(), 0);
+    assert.equal(ui.size.top, top);
+    assert.equal(ui.read(), 0);
+  });
+}
+
+test('過去の分の失敗の表示中に帯が出ても消えても、見えていたボタンは画面の外へ出ない', async t => {
+  const { ui, messages, fail } = await failedOlder(t, 530);
+  coverLayout(ui);
+  ui.scrollTo(0);
+  fail();
+  await olderIdle(ui);
+  ui.server.thread = () => [500, {}];
+  await ui.tick();
+  assert.equal(ui.$('.mroom-banner').hidden, false);
+  assert.equal(ui.size.top, 0, '帯が出た');
+  ui.server.thread = () => [200, page(messages)];
+  await ui.tick();
+  assert.equal(ui.$('.mroom-banner').hidden, true);
+  assert.equal(ui.size.top, 0, '帯が消えた');
+});
 
 // ─── 操作を受ける前の端末の「戻る」（issue #825）──────────────────────────
 const closed = async (ui, expected) => {

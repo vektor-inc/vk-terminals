@@ -604,6 +604,13 @@
   function renderTalk(olderJustFailed) {
     var current = talk;
     if (!current || !shown || shown.view === "list") return;
+    // 末尾やボタンが見えていたかは、題・帯・一時停止の案内で表示域の高さが変わる前に調べる。
+    // 後で調べると、帯が出たときに末尾への追従が外れ、帯が消えたときに末尾へ飛ぶ。
+    var attached = messageList.parentNode === scroller && current.opened;
+    var olderShown = older.parentNode === scroller && older.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top;
+    // 末尾に付いていく条件は、既読の条件と同じにする。ただし過去の分の読み込み中と失敗の表示中は、
+    // ボタンが見えていれば付いていかない（ボタンが画面の外へ出るため）。
+    var nearBottom = attached && State.atBottom(scroller) && !(olderShown && (current.loadingOlder || current.olderFailed));
     var row = list && list.threads.find(function (t) { return t.id === current.id; });
     setText(title, current.thread ? current.thread.title : (row ? row.title : "相談ルーム"));
     if (!current.thread) { foot.hidden = true; showBanner(""); showProblem(current.problem === "offline" ? "failed" : current.problem); return; }
@@ -616,11 +623,8 @@
       current.openRead = marks ? (marks[current.id] || 0) : null;
       current.openCount = current.thread.otherCount;
     }
-    var attached = messageList.parentNode === scroller && current.opened;
-    var olderShown = older.parentNode === scroller && older.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top;
-    // 末尾に付いていく条件は、既読の条件と同じにする。ただし過去の分の読み込み中と失敗の表示中は、
-    // ボタンが見えていれば付いていかない（ボタンが画面の外へ出るため）。
-    var nearBottom = attached && State.atBottom(scroller) && !(olderShown && (current.loadingOlder || current.olderFailed));
+    // 基準の発言は、帯などの更新の後に調べる。前に調べると、帯の高さ分のずれを戻して、
+    // 見えていた過去の分のボタンが見出しの下へ隠れる。
     var anchor = attached && Array.from(messageList.children).find(function (node) {
       return node.dataset.seq && node.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top;
     });

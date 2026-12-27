@@ -706,7 +706,11 @@
         var composer = composers.get(threadId);
         if (!composer) return;
         revealSeq = message.seq;
+        var typing = document.activeElement === composer.input;
         composer.writeTo(message.replyName);
+        // キーボードが出たままの低い画面では、範囲が縮まず位置が合わないため、ここで質問の末尾を見せる。
+        var bubble = typing && viewport && viewport.height <= 200 && write.closest(".mroom-message").querySelector(".mroom-bubble");
+        if (bubble) bubble.scrollIntoView({ block: "end" });
       });
       write.dataset.action = "write";
       actions.append(write);

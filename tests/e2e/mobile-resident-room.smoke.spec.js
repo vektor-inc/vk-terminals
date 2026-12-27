@@ -213,6 +213,55 @@ test.describe('スマホ画面の相談ルームから返事をする（issue #8
       await expect(input).not.toBeFocused();
       expect(parseFloat(await input.evaluate(node => getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(16);
 
+      // 横向きでキーボードを出した高さでは、失敗の文があっても、入力欄と送信は全体が見える（issue #826）。
+      // キーボードは、見えている高さを差し替えて代える。レイアウトは実際の画面でしか確かめられない。
+      const low = await (await browser.newContext({ viewport: { width: 568, height: 320 }, storageState: await page.context().storageState() })).newPage();
+      await low.addInitScript(() => {
+        Object.defineProperty(window, 'visualViewport', { value: Object.assign(new EventTarget(), { height: 320, offsetTop: 0, scale: 1 }) });
+      });
+      await low.route('**/api/resident-room/post', route => route.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"save-failed"}' }));
+      await low.goto(`${base}/?room=${REPLY_ID}&seq=1`);
+      const rowVisible = async () => {
+        for (const part of ['.mroom-input', '.mroom-send']) {
+          // ratio は 1 で、画面からも下部の箱からもはみ出していないことを表す。
+          await expect(low.locator(part)).toBeInViewport({ ratio: 1 });
+          const box = await low.locator(part).boundingBox();
+          expect(box.y + box.height).toBeLessThanOrEqual(140);
+        }
+      };
+      // 質問の本文の最後の行は、見出しと下部の箱の間に見える。
+      await low.locator('.mroom-input').focus();
+      await low.evaluate(() => { window.visualViewport.height = 140; window.visualViewport.dispatchEvent(new Event('resize')); });
+      await expect.poll(() => low.evaluate(() => {
+        const bubble = document.querySelector('.mroom-message.needs-reply .mroom-bubble');
+        const range = document.createRange();
+        range.selectNodeContents(bubble);
+        const line = Array.from(range.getClientRects()).pop();
+        const area = document.querySelector('.mroom-scroll').getBoundingClientRect();
+        return line.top >= area.top - 1 && line.bottom <= area.bottom + 1;
+      })).toBe(true);
+      await low.locator('.mroom-input').fill('返事');
+      await rowVisible();
+      // 箱を先頭と末尾へ動かしても、送信の行は箱からはみ出さない。
+      const rowInFoot = async () => {
+        for (const end of [false, true]) {
+          expect(await low.locator('.mroom-foot').evaluate((foot, toEnd) => {
+            foot.scrollTop = toEnd ? foot.scrollHeight : 0;
+            const box = foot.getBoundingClientRect();
+            return Array.from(foot.querySelectorAll('.mroom-input, .mroom-send')).every(node => {
+              const rect = node.getBoundingClientRect();
+              return rect.top >= box.top && rect.bottom <= Math.min(box.bottom, 140);
+            });
+          }, end)).toBe(true);
+        }
+      };
+      await rowInFoot();
+      await low.locator('.mroom-send').click();
+      await expect(low.locator('.mroom-send-status')).not.toBeEmpty();
+      await expect(low.locator('.mroom-send-status')).toBeInViewport();
+      await rowVisible();
+      await rowInFoot();
+
       await page.getByRole('button', { name: '返事をしない' }).click();
       await expect(page.getByRole('button', { name: '要返事に戻す' })).toBeVisible();
       await page.getByRole('button', { name: '要返事に戻す' }).click();
@@ -232,29 +281,6 @@ test.describe('スマホ画面の相談ルームから返事をする（issue #8
       await expect(page.locator('.mroom-message').first()).toContainText('返事済み');
       await expect(input).toHaveValue('');
       await expect(page.locator('.mroom-message.is-human')).toBeInViewport();
-
-      // 横向きでキーボードを出した高さでは、失敗の文があっても、入力欄と送信は全体が見える（issue #826）。
-      // キーボードは、見えている高さを差し替えて代える。レイアウトは実際の画面でしか確かめられない。
-      const low = await (await browser.newContext({ viewport: { width: 568, height: 320 }, storageState: await page.context().storageState() })).newPage();
-      await low.addInitScript(() => {
-        Object.defineProperty(window, 'visualViewport', { value: Object.assign(new EventTarget(), { height: 140, offsetTop: 0, scale: 1 }) });
-      });
-      await low.route('**/api/resident-room/post', route => route.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"save-failed"}' }));
-      await low.goto(`${base}/?room=${REPLY_ID}&seq=1`);
-      const rowVisible = async () => {
-        for (const part of ['.mroom-input', '.mroom-send']) {
-          // ratio は 1 で、画面からも下部の箱からもはみ出していないことを表す。
-          await expect(low.locator(part)).toBeInViewport({ ratio: 1 });
-          const box = await low.locator(part).boundingBox();
-          expect(box.y + box.height).toBeLessThanOrEqual(140);
-        }
-      };
-      await low.locator('.mroom-input').fill('返事');
-      await rowVisible();
-      await low.locator('.mroom-send').click();
-      await expect(low.locator('.mroom-send-status')).not.toBeEmpty();
-      await expect(low.locator('.mroom-send-status')).toBeInViewport();
-      await rowVisible();
     } finally {
       await browser?.close();
       if (launched) await closeApp(launched);

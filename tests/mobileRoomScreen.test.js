@@ -2340,6 +2340,32 @@ for (const [name, statusTop, expected] of [
   });
 }
 
+// 案内を読んだ後に箱を戻して宛先を選び直せるように、同じ案内のままなら箱を動かさない。
+test('返事: 結果不明の案内が同じまま宛先や本文を変えても、箱のスクロール位置は変わらない', async t => {
+  const ui = await openReply(t, ui => { ui.server.write = route => (route === 'post' ? [500, { error: 'write-failed' }] : [200, { recipients: [], count: 0 }]); });
+  const rects = { 'mroom-foot': [300, 100], 'mroom-compose-row': [360, 48], 'mroom-send-status': [460, 40] };
+  ui.window.Element.prototype.getBoundingClientRect = function () {
+    const [top, height] = rects[this.className] || [0, 0];
+    return { top, bottom: top + height };
+  };
+  let scrollTop = 0;
+  Object.defineProperty(ui.$('.mroom-foot'), 'scrollTop', { get: () => scrollTop, set: value => { scrollTop = value; } });
+  ui.type('お願いします');
+  sendButton(ui).click();
+  await until(() => status(ui) === UNKNOWN, '結果不明の案内');
+  assert.equal(scrollTop, 156, '案内が出た時点では箱を送る');
+  scrollTop = 0;
+  ui.$('.mroom-to-button').click();
+  ui.type('@ミナト 書き直し');
+  assert.equal(status(ui), UNKNOWN);
+  assert.equal(scrollTop, 0);
+  // 送り直すと文がいったん消えるため、同じ結果でも案内をもう一度見せる。
+  sendButton(ui).click();
+  assert.equal(status(ui), '');
+  await until(() => status(ui) === UNKNOWN, '2 回目の案内');
+  assert.equal(scrollTop, 156);
+});
+
 const hintText = ui => ui.$('.mroom-hint').textContent;
 for (const [name, change] of [
   ['宛先の状態の版だけ', body => body],

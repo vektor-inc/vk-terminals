@@ -70,9 +70,12 @@
     input.setAttribute("aria-describedby", hint.id);
     node.append(to, status, row, hint);
 
+    // 文が変わらないときは何もしない（宛先を選び直している途中で、箱を文の位置へ戻さない）。
     function setStatus(outcome) {
-      deps.layout(function () { setText(status, outcome ? SEND_MESSAGES[outcome] : ""); });
-      if (outcome) revealStatus();
+      var text = outcome ? SEND_MESSAGES[outcome] : "";
+      if (status.textContent === text) return;
+      deps.layout(function () { setText(status, text); });
+      if (text) revealStatus();
     }
     // 箱が低くて中をスクロールするときは、文が送信の行の裏や箱の外に出るため、出た時点で文の先頭を見せる。
     // CSS は箱のスクロール位置を変えられないため、ここで動かす。見えていれば動かさない。

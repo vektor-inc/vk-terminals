@@ -612,7 +612,8 @@
       // 読み上げは、会話の画面を表示している間だけ（画像の拡大中は流さない）。
       var canAnnounce = function () { return isShown() && !!shown && shown.view === "thread"; };
       composer = Compose.create({ threadId: id, request: request, onAuth: function () { showAuthExpired(); },
-        layout: function (change) { if (isShown()) keepBottom(change); else change(); },
+        // 入力欄が画面から外れている間（別の会話・一時停止などの理由の表示中）は、会話の位置に触れない。
+        layout: function (change) { if (isShown() && composer && composer.node.parentNode === foot) keepBottom(change); else change(); },
         announce: function (text) { if (canAnnounce()) say(text); },
         // 送信は利用者の操作なので、その場で 1 回だけ末尾を見せ、返事先を解除する。送信の結果では位置を動かさない。
         onSend: function () {
@@ -652,11 +653,16 @@
     }
     if (composer) composer.update({ agents: current.agents, replyCount: current.thread.replyCount, offline: current.problem === "offline", previewRev: current.previewRev });
   }
-  // 高さが変わる書き換えは、末尾を見ていたら末尾を見せ続ける。
+  // 会話を末尾まで送る量。中身か表示域の高さが変わると変わる。
+  function scrollRange() { return scroller.scrollHeight - scroller.clientHeight; }
+  // 高さが変わる書き換えは、末尾を見ていたら末尾を見せ続ける。高さが変わらなければ位置を動かさない。
+  // 入力欄の高さを測る途中の値で位置が詰められることがあるため、書き換え前の位置へ戻す。
   function keepBottom(change) {
     var attached = !footRendering && !foot.hidden && messageList.parentNode === scroller && State.atBottom(scroller);
+    var range = scrollRange(), top = scroller.scrollTop;
     change();
-    if (attached) scroller.scrollTop = scroller.scrollHeight;
+    if (attached && scrollRange() !== range) scroller.scrollTop = scroller.scrollHeight;
+    else if (scroller.scrollTop !== top) scroller.scrollTop = top;
   }
 
   async function toggleDismiss(threadId, message) {
@@ -792,6 +798,8 @@
     // ボタンが見えていれば付いていかない（ボタンが画面の外へ出るため）。
     var nearBottom = attached && State.atBottom(scroller) && !(olderShown && (current.loadingOlder || current.olderFailed));
     var row = list && list.threads.find(function (t) { return t.id === current.id; });
+    // 末尾へ付いていくのは、高さか最後の発言が変わったときだけ。どちらも同じ描き直しでは動かさない。
+    var range = scrollRange(), tail = tailSeq();
     setText(title, current.thread ? current.thread.title : (row ? row.title : "相談ルーム"));
     if (!current.thread) { foot.hidden = true; showBanner(""); showProblem(current.problem === "offline" ? "failed" : current.problem); return; }
     showBanner(staleText(current.problem, current.at), "error");
@@ -862,7 +870,7 @@
     } else if (olderJustFailed && olderShown) {
       // 失敗の文が増えた分の位置の補正で、押し直すボタンが隠れないように先頭へ戻す。
       scroller.scrollTop = 0;
-    } else if (nearBottom && !olderJustFailed) {
+    } else if (nearBottom && !olderJustFailed && (scrollRange() !== range || tailSeq() !== tail)) {
       // 失敗の直後は末尾の近くでも付いていかず、次の枝で読んでいる発言の位置を保つ。
       scroller.scrollTop = scroller.scrollHeight;
     } else if (anchor) {
@@ -872,6 +880,9 @@
     }
     markShown(current);
   }
+
+  // 描いている最後の発言の番号。
+  function tailSeq() { return messageList.lastElementChild ? messageList.lastElementChild.dataset.seq : ""; }
 
   // 開いた直後の位置。通知の発言、新着の先頭、返事を待っている発言、末尾の順。
   function positionOpened(current, messages, unreadSeq) {

@@ -2695,7 +2695,9 @@ test('返事: 宛先に関係しない更新が続いても、確認の結果を
 const sentThread = (last, letter, from = 2) => url => { const [code, body] = replyThread(url);
   if (url.includes('&before=')) return [code, { ...body, messages: [message(from - 1)] }];
   return [code, { ...body, rev: rev(letter),
-    messages: Array.from({ length: last - from + 1 }, (_, i) => message(from + i, `発言 ${from + i}`, i ? {} : { images: [{ id: IMAGE, name: 'screen.png' }] })) }]; };
+    // 3 番は、送った返事の番号（利用者の発言）。
+    messages: Array.from({ length: last - from + 1 }, (_, i) => message(from + i, `発言 ${from + i}`,
+      from + i === 3 ? { kind: 'human', name: '利用者' } : i ? {} : { images: [{ id: IMAGE, name: 'screen.png' }] })) }]; };
 async function openSending(t, { from = 2, last = 2 } = {}) {
   const finishes = [];
   const ui = await openReply(t, ui => {
@@ -2714,6 +2716,7 @@ async function openSending(t, { from = 2, last = 2 } = {}) {
 async function deliver(ui) {
   ui.server.thread = sentThread(3, 'b');
   await ui.tick();
+  assert.equal(ui.document.querySelectorAll('.mroom-message.is-human').length, 1, '利用者の吹き出し');
   return ui.size.top;
 }
 const OUTCOMES = [
@@ -2820,6 +2823,105 @@ for (const [name, text] of [['空の文', '  '], ['長すぎる文', 'あ'.repea
     assert.equal(ui.size.top, 100);
   });
 }
+
+// 末尾の近く（35px 手前）まで読み返した後は、高さが変わらない更新では動かさない。
+const unchangedAs = thread => url => (url.includes('&rev=') ? [200, { unchanged: true, rev: url.match(/&rev=([^&]+)/)[1] }] : thread(url));
+
+test('返事: 位置: 末尾の近くまで読み返したら、短い文の送信の成功では動かさない', async t => {
+  const { ui, send, finish } = await openSending(t);
+  ui.server.thread = unchangedAs(sentThread(2, 'a'));
+  send();
+  ui.scrollTo(465);
+  await finish();
+  assert.equal(ui.input().value, '');
+  assert.equal(ui.size.top, 465);
+});
+
+for (const [name, answer] of OUTCOMES) {
+  test(`返事: 位置: 送信中に一時停止して入力欄が外れたら、${name}でも末尾の近くの位置を動かさない`, async t => {
+    const { ui, send, finish } = await openSending(t);
+    send();
+    const paused = url => { const [code, body] = sentThread(2, 'c')(url);
+      return [code, { ...body, thread: { ...body.thread, paused: true } }]; };
+    ui.server.thread = paused;
+    await ui.tick();
+    assert.equal(ui.input(), null, '入力欄が外れる');
+    ui.server.thread = unchangedAs(paused);
+    ui.scrollTo(465);
+    await finish(answer);
+    assert.equal(ui.size.top, 465);
+  });
+}
+
+test('返事: 位置: 発言も高さも変わらない描き直しでは、末尾の近くの位置を動かさない', async t => {
+  const { ui } = await openSending(t);
+  ui.scrollTo(465);
+  ui.server.thread = sentThread(2, 'b');
+  await ui.tick();
+  assert.equal(ui.size.top, 465);
+});
+
+// 入力欄は 1 行 40、改行ごとに 20 高くなり、その分だけ会話の表示域が縮む。状態の文は 30。
+// 高さを読むと、ブラウザと同じように、その時点の表示域で位置が詰められる。
+async function openGrowing(t) {
+  const opened = await openSending(t);
+  const { ui } = opened;
+  const input = ui.input();
+  ui.size.covered = () => (parseInt(input.style.height, 10) || 40) - 40 + (status(ui) ? 30 : 0);
+  Object.defineProperty(input, 'scrollHeight', { configurable: true, get: () => {
+    ui.size.top = Math.min(ui.size.top, ui.size.content + ui.size.extra() - (ui.size.height - ui.size.covered()));
+    return 38 + 20 * (input.value.split('\n').length - 1);
+  } });
+  const end = () => ui.size.content + ui.size.extra() - (ui.size.height - ui.size.covered());
+  return { ...opened, end };
+}
+
+test('返事: 位置: 複数行の返事で入力欄の高さが変わる間は、末尾を見せ続ける', async t => {
+  const { ui, finish, end } = await openGrowing(t);
+  ui.scrollTo(465);
+  ui.type('1\n2\n3\n4\n5');
+  assert.equal(ui.size.covered(), 80);
+  assert.equal(ui.size.top, end(), '入力欄が伸びる');
+  sendButton(ui).click();
+  assert.equal(ui.size.top, end(), '送信');
+  ui.scrollTo(end() - 35);
+  await finish();
+  assert.equal(ui.size.covered(), 0);
+  assert.equal(ui.size.top, end(), '入力欄が戻る');
+});
+
+for (const back of [0, 35, 60]) {
+  test(`返事: 位置: 入力欄の高さが変わらない編集では、末尾から ${back}px の位置を動かさない`, async t => {
+    const { ui, end } = await openGrowing(t);
+    ui.type('1\n2\n3\n4\n5');
+    ui.scrollTo(end() - back);
+    ui.type('1\n2\n3\n4\n5 追記');
+    assert.equal(ui.size.top, end() - back);
+  });
+}
+
+test('返事: 位置: 失敗の文で高さが変わるときは、末尾を見せ続ける', async t => {
+  const { ui, send, finish, end } = await openGrowing(t);
+  send();
+  ui.scrollTo(465);
+  await finish(OUTCOMES[1][1]);
+  assert.equal(ui.size.covered(), 30);
+  assert.equal(ui.size.top, end());
+});
+
+test('返事: 位置: 表示範囲の移動だけでは動かさず、縮むときは末尾を見せ続ける', async t => {
+  const ui = screen(t, { viewport: true, content: 1000 });
+  ui.server.thread = replyThread;
+  await ui.openThread();
+  const viewport = ui.window.visualViewport;
+  ui.size.covered = () => (ui.$('#room-view').style.height === '400px' ? 100 : 0);
+  ui.scrollTo(465);
+  viewport.dispatchEvent(new ui.window.Event('scroll'));
+  assert.equal(ui.size.top, 465);
+  viewport.height = 400;
+  viewport.dispatchEvent(new ui.window.Event('resize'));
+  assert.equal(ui.size.top, 600);
+});
 
 // 「返事を書く」の返事先は、送信を押した時点で解除する。
 for (const [name, answer] of OUTCOMES) {

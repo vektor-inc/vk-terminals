@@ -550,6 +550,58 @@ test('「さらに前を読み込む」で基準の発言が差し替わって�
   assert.equal(anchorTop(ui, 31), -3);
 });
 
+// 過去の分のボタンは先頭の 54px、失敗の文はその下の 38px として、発言の位置を置き直す。
+function olderLayout(ui) {
+  layout(ui);
+  const messageRect = ui.window.Element.prototype.getBoundingClientRect;
+  ui.window.Element.prototype.getBoundingClientRect = function () {
+    if (this.classList.contains('mroom-older')) return { top: 10 - ui.size.top, bottom: 54 - ui.size.top };
+    const rect = messageRect.call(this);
+    const shift = this.dataset.seq && ui.$('.mroom-older-error') ? 38 : 0;
+    return { top: rect.top + shift, bottom: rect.bottom + shift };
+  };
+}
+async function failedOlder(t, content) {
+  const ui = screen(t, { content });
+  olderLayout(ui);
+  const messages = [message(31, 'あ'.repeat(300)), message(32, 'い'.repeat(300))];
+  ui.server.list = () => [200, threadList(32)];
+  ui.server.thread = () => [200, page(messages)];
+  await ui.openThread();
+  const fail = () => { ui.server.thread = () => [500, {}]; ui.$('.mroom-older').click(); };
+  return { ui, messages, fail };
+}
+const olderIdle = ui => until(() => ui.$('.mroom-older').getAttribute('aria-disabled') === 'false', '読み込みの終了');
+
+for (const [name, content] of [['長い会話', 2000], ['末尾に近い扱いになる短い会話', 530]]) {
+  test(`過去の分の読み込みに失敗しても、見えていたボタンは画面の外へ出ない（${name}）`, async t => {
+    const { ui, messages, fail } = await failedOlder(t, content);
+    ui.scrollTo(0);
+    for (const round of ['1 回目', '押し直し']) {
+      fail();
+      assert.equal(ui.size.top, 0, `${round}の読み込み中`);
+      await olderIdle(ui);
+      assert.ok(ui.$('.mroom-older-error'));
+      assert.equal(ui.size.top, 0, `${round}の失敗`);
+    }
+    ui.server.thread = () => [200, page([...messages, message(33, '新しい発言')], { rev: rev('b') })];
+    await ui.tick();
+    assert.equal(ui.bubbles().length, 3);
+    assert.equal(ui.size.top, 0, '定期更新');
+  });
+}
+
+test('過去の分を待つ間に下へ読み進めていたら、失敗しても読んでいる位置を動かさない', async t => {
+  const { ui, fail } = await failedOlder(t, 2000);
+  ui.scrollTo(0);
+  fail();
+  ui.scrollTo(200);
+  const before = anchorTop(ui, 31);
+  await olderIdle(ui);
+  assert.ok(ui.$('.mroom-older-error'));
+  assert.equal(anchorTop(ui, 31), before);
+});
+
 // ─── 操作を受ける前の端末の「戻る」（issue #825）──────────────────────────
 const closed = async (ui, expected) => {
   assert.equal(ui.watchers.size, 1, '受け取る CloseWatcher は 1 つ');

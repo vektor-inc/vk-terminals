@@ -320,7 +320,7 @@
     if (result.problem === "auth" || result.problem === "deleted") { talkFailed(current, result.problem); return; }
     if (result.problem) current.olderFailed = true;
     else State.mergeOlder(current.messages, result.data.messages);
-    renderTalk();
+    renderTalk(current.olderFailed);
   }
 
   function announceNew(fresh) {
@@ -600,7 +600,8 @@
     renderCard();
   }
 
-  function renderTalk() {
+  // olderJustFailed は、過去の分の読み込みが終わった直後の描き直しで、それが失敗だったことを表す。
+  function renderTalk(olderJustFailed) {
     var current = talk;
     if (!current || !shown || shown.view === "list") return;
     var row = list && list.threads.find(function (t) { return t.id === current.id; });
@@ -616,8 +617,10 @@
       current.openCount = current.thread.otherCount;
     }
     var attached = messageList.parentNode === scroller && current.opened;
-    // 末尾に付いていく条件は、既読の条件と同じにする。
-    var nearBottom = attached && State.atBottom(scroller);
+    var olderShown = older.parentNode === scroller && older.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top;
+    // 末尾に付いていく条件は、既読の条件と同じにする。ただし過去の分の読み込み中と失敗の表示中は、
+    // ボタンが見えていれば付いていかない（ボタンが画面の外へ出るため）。
+    var nearBottom = attached && State.atBottom(scroller) && !(olderShown && (current.loadingOlder || current.olderFailed));
     var anchor = attached && Array.from(messageList.children).find(function (node) {
       return node.dataset.seq && node.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top;
     });
@@ -674,6 +677,8 @@
       var held = current.nodes.get(anchorSeq);
       if (held && held.node.isConnected) scroller.scrollTop += held.node.getBoundingClientRect().top - anchorTop;
     }
+    // 失敗の文が増えた分の位置の補正で、押し直すボタンが隠れないようにする。下へ読み進めていた場合は動かさない。
+    if (olderJustFailed && olderShown) scroller.scrollTop = 0;
     markShown(current);
   }
 

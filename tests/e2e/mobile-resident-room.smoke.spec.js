@@ -71,6 +71,13 @@ test.describe.serial('スマホ画面の相談ルーム（issue #825）', () => 
       await expect(page.locator('#room-view-title')).toHaveText('相談ルーム');
       await page.locator('.mroom-thread', { hasText: '長い相談' }).click();
       await expect(page.locator('.mroom-message')).toHaveCount(30);
+      // 読み込みの失敗で失敗の文が増えても、押し直すボタンが見出しの下へ隠れない（issue #825）。
+      const olderRequest = /\/api\/resident-room\/thread\?.*before=/;
+      await page.route(olderRequest, route => route.fulfill({ status: 500, contentType: 'application/json', body: '{}' }));
+      await page.getByRole('button', { name: 'さらに前を読み込む' }).click();
+      await expect(page.locator('.mroom-older-error')).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole('button', { name: 'さらに前を読み込む' })).toBeInViewport({ ratio: 1 });
+      await page.unroute(olderRequest);
       await page.getByRole('button', { name: 'さらに前を読み込む' }).click();
       await expect(page.locator('.mroom-message')).toHaveCount(45);
       await expect(page.locator('.mroom-message').first()).toContainText('経過の発言 1');

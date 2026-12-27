@@ -171,6 +171,38 @@ function normalizeSubscription(raw) {
   };
 }
 
+// 登録の世代（utils/apiAuth.js の deriveRegistrationGeneration）の形。
+const REGISTRATION_GENERATION = /^[a-f0-9]{64}$/;
+const isGeneration = value => typeof value === 'string' && REGISTRATION_GENERATION.test(value);
+
+/** サーバーが確かめた登録の世代を記録する。世代が無ければ記録しない。 */
+function withRegistration(subscription, generation) {
+  return isGeneration(generation) ? { ...subscription, registration: generation } : subscription;
+}
+
+/** 保存ファイルから読んだ 1 件。normalizeSubscription（利用者の入力用）と違い、記録した世代を残す。 */
+function normalizeStoredSubscription(raw) {
+  const subscription = normalizeSubscription(raw);
+  return subscription && withRegistration(subscription, raw.registration);
+}
+
+/**
+ * 保存済みの同じ宛先（endpoint と鍵が一致するもの）へ、登録の世代を付け直す。宛先は増やさない。
+ * @returns {Array} 変化が無ければ引数の list そのもの
+ */
+function reconfirmSubscription(list, subscription, generation) {
+  if (!isGeneration(generation) || !subscription) return list;
+  const matches = (item) => item && item.endpoint === subscription.endpoint && item.registration !== generation
+    && item.keys?.p256dh === subscription.keys.p256dh && item.keys?.auth === subscription.keys.auth;
+  return list.some(matches) ? list.map((item) => (matches(item) ? withRegistration(item, generation) : item)) : list;
+}
+
+/** 登録の世代が一致する宛先だけを返す。世代を確かめられなければ 1 件も返さない。 */
+function selectRegisteredSubscriptions(list, generation) {
+  if (!isGeneration(generation) || !Array.isArray(list)) return [];
+  return list.filter((item) => item && item.registration === generation);
+}
+
 /**
  * 購読情報を endpoint で一意化して追加・更新する（同じ endpoint が既にあれば置き換える）。
  * ブラウザは同じ端末でも再購読すると別の endpoint を発行しうるため、置換ではなく
@@ -239,6 +271,10 @@ module.exports = {
   isValidP256dhKey,
   isValidAuthKey,
   normalizeSubscription,
+  withRegistration,
+  normalizeStoredSubscription,
+  selectRegisteredSubscriptions,
+  reconfirmSubscription,
   upsertSubscription,
   removeSubscriptionByEndpoint,
   canAddSubscription,

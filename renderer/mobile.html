@@ -7,6 +7,7 @@
 <title>VK Terminals - Remote</title>
 <link rel="stylesheet" href="/shared.css">
 <link rel="stylesheet" href="mobile.css">
+<link rel="stylesheet" href="/mobileRoom.css">
 <!-- Web App Manifest（issue #396）。iOS の「ホーム画面に追加」・Android の PWA インストールが
      アプリ名・アイコンを読み取るのに使う。iOS 16.4 以降、ホーム画面に追加したページでないと
      Web Push の通知を受け取れないため必須。 -->
@@ -39,7 +40,7 @@
 <div id="notify-card" role="group" aria-labelledby="notify-card-title">
   <div class="u-card-title" id="notify-card-title">🔔 通知</div>
   <div id="notify-state-not-requested">
-    <p class="notify-text">ペインが入力待ち・マージ待ちになった瞬間に、このスマートフォンへ通知を送ります。ページを閉じていても届きます。</p>
+    <p class="notify-text">ペインが入力待ち・マージ待ちになったときや、相談ルームで返事が必要になったときに、このスマートフォンへ通知を送ります。ページを閉じていても届きます。</p>
     <button type="button" id="notify-request-btn" class="notify-btn">通知を受け取る</button>
   </div>
   <div id="notify-state-granted-registered" class="notify-row" hidden>
@@ -74,6 +75,8 @@
        畳む（display:none・visibility:hidden はどちらもツリーから外れるため使わない）。 -->
   <div class="notify-error" id="notify-error" role="alert"></div>
 </div>
+<!-- 相談ルームの入口（issue #825）。出す条件は mobileRoom.js の renderCard。 -->
+<button type="button" id="room-card" class="mroom-card" hidden></button>
 <div id="usage-card" role="group" aria-labelledby="usage-card-title">
   <div class="u-card-title" id="usage-card-title">Claude使用量</div>
   <!-- 公式 usage API 取得時（issue #73）: セッション% / 週間% の 2 バー表示 -->
@@ -168,5 +171,11 @@
      （Node 側テストと共有）。 -->
 <script src="/pushErrorMessages.js"></script>
 <script src="/mobile.js"></script>
+<!-- 相談ルーム（issue #825）。ペインの表示とは独立して取得する。中身は mobileRoom.js が組み立てる。 -->
+<div id="room-view" class="mroom" role="dialog" aria-modal="true" aria-labelledby="room-view-title" hidden></div>
+<script src="/residentRoomDelay.js"></script>
+<script src="/residentRoomModel.js"></script>
+<script src="/mobileRoomState.js"></script>
+<script src="/mobileRoom.js"></script>
 </body>
 </html>

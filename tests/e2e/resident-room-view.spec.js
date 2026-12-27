@@ -282,12 +282,22 @@ for (const engine of ['claude', 'codex']) {
       await run('画面を閉じた間の新しい発言');
       await expect(row).toContainText('新着 1');
       await row.click(); await expect(room.locator('article')).toHaveCount(3);
+      // 開き直すと少し遅れて本文を読み直し、最後に入力欄へフォーカスを移す。その前に操作すると、
+      // 開いたメニューがこのフォーカス移動で閉じる。表示中の報告は読み直して描いた後にだけ届くので、完了の合図にする（受け口は上の A15 で張ったもの）。
+      // 入力欄のフォーカスや控えた表示位置は読み直しを待たずに戻るため、合図にならない。
+      const reopenRoom = async () => {
+        const threadId = await win.evaluate(async () => (await VKIpc.invoke('resident-room:list')).threads[0].id);
+        await room.getByRole('button', { name: '相談ルームをしまう' }).click();
+        await expect.poll(() => running.app.evaluate(() => globalThis.a15RoomVisible)).toBeNull();
+        await row.click();
+        await expect.poll(() => running.app.evaluate(() => globalThis.a15RoomVisible)).toBe(threadId);
+      };
       // A1: 長い本文の途中と末尾を、しまう操作とペイン追加の再描画をまたいで保つ。
       await run('スクロール確認\n'.repeat(100));
       await expect(room.locator('article')).toHaveCount(4);
       const messages = room.locator('.resident-room-messages');
       await messages.evaluate(node => { node.scrollTop = 120; node.dispatchEvent(new Event('scroll')); });
-      await room.getByRole('button', { name: '相談ルームをしまう' }).click(); await row.click();
+      await reopenRoom();
       await expect.poll(() => messages.evaluate(node => node.scrollTop)).toBe(120);
       await input.fill('変換途中の下書き');
       await input.evaluate(node => {
@@ -302,7 +312,7 @@ for (const engine of ['claude', 'codex']) {
       await expect.poll(() => messages.evaluate(node => node.scrollTop)).toBe(120);
       await input.dispatchEvent('compositionend');
       await messages.evaluate(node => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event('scroll')); });
-      await room.getByRole('button', { name: '相談ルームをしまう' }).click(); await row.click();
+      await reopenRoom();
       await expect.poll(() => messages.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1);
       const actions = room.getByRole('button', { name: 'スレッドの操作', exact: true });
       await actions.click();

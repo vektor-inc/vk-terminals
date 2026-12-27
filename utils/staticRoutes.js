@@ -68,6 +68,27 @@ const STATIC_FILES = {
     relPath: ['utils', 'pushErrorMessages.js'],
     contentType: 'text/javascript; charset=utf-8',
   },
+  // 相談ルーム（issue #825）。配達待ちの判定と表示の計算はパソコンの画面と共有する。
+  '/residentRoomDelay.js': {
+    relPath: ['utils', 'residentRoomDelay.js'],
+    contentType: 'text/javascript; charset=utf-8',
+  },
+  '/residentRoomModel.js': {
+    relPath: ['renderer', 'residentRoomModel.js'],
+    contentType: 'text/javascript; charset=utf-8',
+  },
+  '/mobileRoomState.js': {
+    relPath: ['renderer', 'mobileRoomState.js'],
+    contentType: 'text/javascript; charset=utf-8',
+  },
+  '/mobileRoom.js': {
+    relPath: ['renderer', 'mobileRoom.js'],
+    contentType: 'text/javascript; charset=utf-8',
+  },
+  '/mobileRoom.css': {
+    relPath: ['renderer', 'mobileRoom.css'],
+    contentType: 'text/css; charset=utf-8',
+  },
   '/sw.js': {
     relPath: ['renderer', 'sw.js'],
     contentType: 'text/javascript; charset=utf-8',

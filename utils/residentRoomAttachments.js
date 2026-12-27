@@ -21,11 +21,15 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
   const removing = new Set();
   let chain = Promise.resolve(), decoding = Promise.resolve(), lastSweep = -Infinity;
   const serial = task => { const result = chain.then(task); chain = result.catch(() => {}); return result; };
+  // 保存場所の検査。何も作らない。
+  async function inspectFolder(dir) {
+    const st = await fs.lstat(dir);
+    if (!st.isDirectory() || st.isSymbolicLink() || (dir !== dataDirectory && (st.mode & 0o077)) || (process.getuid && st.uid !== process.getuid())) throw new Error('添付の保存場所の権限を確認してください。');
+  }
   async function folder() {
     for (const dir of [dataDirectory, parent, directory]) {
       await fs.mkdir(dir, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
-      const st = await fs.lstat(dir);
-      if (!st.isDirectory() || st.isSymbolicLink() || (dir !== dataDirectory && (st.mode & 0o077)) || (process.getuid && st.uid !== process.getuid())) throw new Error('添付の保存場所の権限を確認してください。');
+      await inspectFolder(dir);
     }
   }
   async function read(name, limit) {
@@ -78,14 +82,14 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
     if (kindOf(error) === 'temporary') throw error;
     warning(name);
   }
-  async function descriptors(thread, message) {
+  async function descriptors(thread, message, onError) {
     try {
       const name = bindingName(thread, message.seq);
       if (!bindings.has(name)) return [];
       const binding = await json(name);
       if (binding.fingerprint !== fingerprint(message) || !Array.isArray(binding.images) || binding.images.length > 4) return [];
       return binding.images.filter(m => UUID.test(m.id) && typeof m.name === 'string' && ['png', 'jpeg'].includes(m.format)).map(m => ({ ...m, name: imageName(m.name) }));
-    } catch { return []; } // 添付の欠損・破損で文章の読み取りを止めない。
+    } catch { onError?.(); return []; } // 添付の欠損・破損で文章の読み取りを止めない。
   }
   function warning(name) {
     if (!warned.has(name)) { warned.add(name); warn('Room attachment metadata:', name); }
@@ -324,7 +328,26 @@ function createRoomAttachments(dataDirectory, { decode = decodeImage, now = Date
         }),
       };
     }),
-    async list(thread, message) { return descriptors(thread, message); },
+    // onError は、対応表を読めずに空で返したときに呼ぶ。
+    async list(thread, message, onError) { return descriptors(thread, message, onError); },
+    /**
+     * 指定した発言の対応表の版。対応表は開かず、保存場所の検査と、ファイルの状態だけを見る。
+     * 対応表の追加・書き換え・差し替え・削除・権限の変更があると値が変わる。確かめられないときは null。
+     */
+    async stamp(thread, seqs) {
+      try {
+        const known = seqs.map(seq => [seq, bindingName(thread, seq)]).filter(([, name]) => bindings.has(name));
+        if (!known.length) return '';
+        // フォルダの権限の変更は、中のファイルの状態に表れないため、ここで確かめる。
+        for (const dir of [dataDirectory, parent, directory]) await inspectFolder(dir);
+        const parts = [];
+        for (const [seq, name] of known) {
+          const st = await fs.lstat(path.join(directory, name), { bigint: true });
+          parts.push([seq, st.dev, st.ino, st.mode, st.nlink, st.uid, st.size, st.mtimeNs, st.ctimeNs].join(':'));
+        }
+        return parts.join(' ');
+      } catch { return null; }
+    },
     async resident(thread, message) {
       return Promise.all((await descriptors(thread, message)).map(async (meta, index) => {
         try { await read(meta.id + '.' + meta.format, MAX_IMAGE_BYTES); return { number: index + 1, name: meta.name, path: path.join(directory, meta.id + '.' + meta.format) }; }

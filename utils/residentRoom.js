@@ -119,6 +119,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   // 要約（本文を含まない）。id → summarize() の結果。
   let summaries = new Map();
   const waitReasons = new Map(), delayCounts = new Map(), checkedThreads = new Set();
+  // 改訂番号は起動のたびに 0 から数えるため、読み取りの版には起動ごとの値を含める。
+  const bootId = randomUUID();
   // 表示・操作は配達を確認した宛先だけにする。起動途中の通知は別の猶予で抑える。
   function waitEligible(d) { return waitReasons.has(d.to) && !isStopped(d.to) && waitReasons.get(d.to) !== 'stopped'; }
   let loadedAt = null;
@@ -419,7 +421,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     return (item.replyWaits || []).filter(m => agents.some(a => a.id === m.id) && !isStopped(m.id)).length;
   }
   function listItem(item, agents) {
-    return { deliveryWaitCount: delayedCount(item), noReplyCount: item.noReplyCount || 0, replyCount: replyCount(item, agents), id: item.id, title: item.title, createdAt: item.createdAt, updatedAt: item.updatedAt, messageCount: item.messageCount, countedMessages: item.countedMessages, maxRounds: roundsOf(item),
+    return { deliveryWaitCount: delayedCount(item), noReplyCount: item.noReplyCount || 0, replyCount: replyCount(item, agents), id: item.id, title: item.title, createdAt: item.createdAt, updatedAt: item.updatedAt, messageCount: item.messageCount, otherCount: item.otherCount, countedMessages: item.countedMessages, maxRounds: roundsOf(item),
       limitReached: item.limitReached, limitReachedAtRounds: item.limitReachedAtRounds, stopped: item.stopped, participants: item.participants.map(({ id, name }) => ({ id, name })),
       // 閉じた作業ペインは数えない。
       workPaneCount: (item.workPanes || []).filter(key => workPaneState(key) !== 'closed').length };
@@ -722,6 +724,55 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     readResponses(thread);
     images.forEach((list, index) => { thread.messages[index] = { ...thread.messages[index], attachments: list }; });
     return { ok: true, thread };
+  }
+
+  /**
+   * 人向けの読み取りのうち、指定した範囲の発言だけを返す（スマホ画面。issue #825）。発言の番号は追記のたびに増えるだけなので、番号を位置の指定に使う。
+   * from を指定すると、その番号以降をすべて返す。指定しなければ、before より前（省略時は末尾まで）の新しい limit 件を返す。
+   * 添付の確認は返す発言の分だけ行い、会話ログは読まない。
+   * 応答には、内容を左右する値をまとめた版（stamp）を付ける。isUnchanged(stamp) が真なら、本文を組み立てず、添付の対応表も開かずに
+   * { unchanged: true } を返す。添付を確かめられなかったときの stamp は null。at は、時間で変わる表示の基準の時刻。
+   */
+  const readWindow = (threadId, range) => readSteady(threadId, 'human', () => buildWindow(threadId, range));
+  async function buildWindow(threadId, { before = null, from = null, limit = 30, at = now(), isUnchanged } = {}) {
+    // 読み取りを待つ間の変更が次の版に表れるように、改訂番号は読む前に控える。
+    const revision = revisionOf(threadId);
+    const found = await lookup(threadId, 'read', 'human');
+    if (!found.ok) return found;
+    const saved = found.thread.messages;
+    const older = before === null ? saved : saved.filter(m => m.seq < before);
+    const originals = from === null ? older.slice(-limit) : saved.filter(m => m.seq >= from);
+    const files = attachments ? await attachments.stamp(threadId, originals.map(m => m.seq)) : '';
+    if (deleted.has(threadId)) return refuse('thread-not-found', 'read', 'human');
+    // 版の計算と本文の状態の確定（savedFullOf）の間では、待たない。
+    const stamp = files === null ? null : windowStamp(found.thread, { revision, first: originals[0]?.seq ?? 0, count: originals.length, files, at });
+    if (stamp !== null && isUnchanged?.(stamp)) return { ok: true, unchanged: true, stamp };
+    const thread = savedFullOf(found.thread);
+    const wanted = new Set(originals.map(m => m.seq));
+    const messages = thread.messages.filter(m => wanted.has(m.seq));
+    let unsure = false;
+    if (attachments) {
+      for (let index = 0; index < messages.length; index += 1) {
+        messages[index] = { ...messages[index], attachments: await attachments.list(threadId, workMessage(originals[index]), () => { unsure = true; }) };
+      }
+    }
+    if (deleted.has(threadId)) return refuse('thread-not-found', 'read', 'human');
+    return { ok: true, thread: { ...thread, messages }, messageCount: saved.length, otherCount: saved.filter(m => m.author.kind !== 'human').length, stamp: unsure ? null : stamp };
+  }
+
+  /**
+   * readWindow の版。応答を左右する入力を並べる。先頭は、本体の起動とスレッドの区別。
+   * 本文（発言・題・一時停止・上限到達・返事と配達の状態・返事の投稿なし）は改訂番号、取得範囲は先頭の番号・件数・全件数、
+   * 添付は対応表の版。残りは、本文を変えずに応答を変える値（定義・停止・停止回数・配達待ちの理由・経過時間）。
+   */
+  function windowStamp(thread, { revision, first, count, files, at }) {
+    const ids = new Set(thread.deliveries.map(d => d.to));
+    for (const m of thread.messages) if (m.awaitUserReply) ids.add(m.author.id);
+    return JSON.stringify([bootId, thread.id, revision, first, count, thread.messages.length, files, listDefinitions()?.agents ?? null,
+      [...ids].map(id => [id, isStopped(id), stopMark(id), waitReasons.has(id), waitReasons.get(id) ?? null]),
+      // 配達待ちの表示は、出始めと、長くなった後の分数で変わる。
+      thread.deliveries.filter(d => d.kind === 'message' && d.state === 'unread' && d.seq >= first)
+        .map(d => [d.key, Delay.elapsed(d, at) < Delay.GRACE ? '' : Delay.label(d, at)])]);
   }
 
   // 画面向けの本文のうち、添付を除く保存済みの状態。読み取りと、一時停止・再開の応答で共通にする。
@@ -1377,7 +1428,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     preview, dismiss: tracked(dismiss), claimNotifications: tracked(claimNotifications),
     createIssue: tracked(createIssue), recordWorkPane: tracked(recordWorkPane), post: tracked(post), pause: tracked(pause), resume: tracked(resume), remove: tracked(remove), isDeleted: threadId => deleted.has(threadId), isPausedSince, releaseNotice: tracked(releaseNotice), pump,
     responseAction: tracked(responseAction), deliveryWaitAction: tracked(deliveryWaitAction), claimDelayNotifications: tracked(claimDelayNotifications),
-    list: listThreads, listForResident, readFull, readForResident,
+    list: listThreads, listForResident, readFull, readWindow, readForResident,
     close,
   };
 }

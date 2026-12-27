@@ -208,6 +208,36 @@ function buildAuthCookieHeader(token) {
   return `${AUTH_COOKIE_NAME}=${encoded}; Max-Age=${AUTH_COOKIE_MAX_AGE_SECONDS}; Path=/; HttpOnly; SameSite=Strict`;
 }
 
+/**
+ * このリクエストが、初回登録を済ませた端末からのものかを判定する（相談ルームの入口。issue #825）。
+ * 登録済みを示すのは初回登録で発行した Cookie だけとする。認証が不要な接続元かどうか・Authorization ヘッダは見ない。
+ * 呼ぶたびに現在のトークンと照合するため、再発行すると登録済みだった端末はすぐに通らなくなる。
+ * @param {import('http').IncomingMessage} req
+ * @param {string} expectedToken 現在有効なアクセストークン（本体）
+ * @returns {boolean} 確かめられないときは false
+ */
+function isRegisteredDevice(req, expectedToken) {
+  if (!isValidApiTokenFormat(expectedToken)) return false;
+  const cookie = parseCookieHeader(req?.headers?.cookie)[AUTH_COOKIE_NAME];
+  return timingSafeEqualStrings(cookie, deriveCookieToken(expectedToken));
+}
+
+/**
+ * 端末の登録の世代。通知の宛先に記録し、今の登録の宛先かどうかを照合する（issue #825）。
+ * Cookie 用の値とは用途を分けて導出するため、この値は認証に使えない。
+ * @param {string} apiToken 現在有効なアクセストークン（本体）
+ * @returns {string} 確かめられないときは空文字
+ */
+function deriveRegistrationGeneration(apiToken) {
+  if (!isValidApiTokenFormat(apiToken)) return '';
+  return crypto.createHmac('sha256', apiToken).update('push-registration-v1').digest('hex');
+}
+
+/** Cookie の有効期限を付け直すのは、登録の Cookie で通った要求だけにする。 */
+function shouldRefreshAuthCookie(req, expectedToken) {
+  return extractTokenFromRequest(req).source === 'cookie' && isRegisteredDevice(req, expectedToken);
+}
+
 // 認証を課さない GET パス（issue #313 レビュー対応・重大-2）。
 //   - `/api/health`: ヘルスチェック用途。ここだけこのファイルで直接管理する
 //     （utils/staticRoutes.js は「静的ファイル」の一覧であり、動的な /api/* は含めない）。
@@ -267,6 +297,9 @@ module.exports = {
   parseCookieHeader,
   extractTokenFromRequest,
   isAuthorizedRequest,
+  isRegisteredDevice,
+  deriveRegistrationGeneration,
+  shouldRefreshAuthCookie,
   deriveCookieToken,
   buildAuthCookieHeader,
   isAuthExemptPath,

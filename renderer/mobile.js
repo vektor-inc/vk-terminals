@@ -93,6 +93,7 @@ function showAuthExpired() {
   var notifyCardEl = document.getElementById("notify-card");
   if (notifyCardEl) notifyCardEl.hidden = true;
   if (addPaneBtn) addPaneBtn.hidden = true;
+  if (window.VKMobileRoom) window.VKMobileRoom.stop();
 }
 
 // ─── 通知カード（issue #396）───────────────────────────────────────────────
@@ -282,6 +283,8 @@ async function handleNotifyRequestClick() {
     setNotifyError("");
     setNotifyLive("通知を有効にしました");
     await refreshNotifyCard();
+    // 相談ルームの通知の宛先になるのは、この再確認の後。ボタンは待たせない。
+    reconfirmPushSubscription();
   } catch (e) {
     setNotifyError("通知の登録に失敗しました: " + (e && e.message ? e.message : e));
     await refreshNotifyCard();
@@ -291,6 +294,61 @@ async function handleNotifyRequestClick() {
       notifyRequestBtn.textContent = NOTIFY_REQUEST_LABEL;
     }
   }
+}
+
+// 有効な Service Worker が、相談ルームの通知の形式に対応していると応答するまで待つ。
+// 切り替わったら改めて尋ねる。時間内に応答が無ければ false（次にページを開いたときにやり直す）。
+var ROOM_NOTICE_SUPPORT_TIMEOUT = 10000;
+function waitForRoomNoticeWorker(registration) {
+  return new Promise(function (resolve) {
+    var ports = [];
+    var done = false;
+    var finish = function (supported) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      navigator.serviceWorker.removeEventListener("controllerchange", ask);
+      ports.forEach(function (port) { port.close(); });
+      resolve(supported);
+    };
+    var ask = function () {
+      var worker = registration.active;
+      if (done || !worker) return;
+      var channel = new MessageChannel();
+      ports.push(channel.port1);
+      channel.port1.onmessage = function (event) {
+        if (event.data && event.data.type === "vkt-room-notice-supported") finish(true);
+      };
+      worker.postMessage({ type: "vkt-room-notice-support" }, [channel.port2]);
+    };
+    var timer = setTimeout(function () { finish(false); }, ROOM_NOTICE_SUPPORT_TIMEOUT);
+    // 尋ねている間の切り替わりを逃さないよう、先に待ち受ける。
+    navigator.serviceWorker.addEventListener("controllerchange", ask);
+    navigator.serviceWorker.ready.then(ask);
+    ask();
+    // 新しい Service Worker があれば、ここで取り込ませる。
+    if (registration.update) registration.update().catch(function () { });
+  });
+}
+
+// 通知を受け取っている端末でこのページを開いたら、今の宛先をもう一度送り、サーバーに端末の登録を確かめてもらう
+// （相談ルームの通知は登録済みの端末だけに届く。ボタンの押し直しは要らない）。失敗は次に開いたときにやり直す。
+// サーバーは本体にある宛先を更新するだけで作らないため、「停止」はこの通信を待たない。
+function reconfirmPushSubscription() {
+  return getExistingPushSubscription().then(function (subscription) {
+    if (!subscription) return null;
+    return ensureServiceWorkerRegistration().then(waitForRoomNoticeWorker).then(function (supported) {
+      if (!supported) return null;
+      return fetch("/api/push-subscribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subscription: subscription.toJSON(), refresh: true })
+      }).then(function (response) {
+        // 結果は使わないが、本文は読み切る。読み残すと、通信が終わらないまま残る。
+        return response.text();
+      });
+    });
+  }).catch(function () { return null; });
 }
 
 // 「停止」の失敗も #notify-error に出す（司の判断: 植草の指摘は登録失敗が対象だが、
@@ -336,7 +394,10 @@ if (notifyRequestBtn) notifyRequestBtn.addEventListener("click", handleNotifyReq
 if (notifyStopBtn) notifyStopBtn.addEventListener("click", handleNotifyStopClick);
 if (notifyReloadBtn) notifyReloadBtn.addEventListener("click", function () { location.reload(); });
 
-if (notifyCard) refreshNotifyCard();
+if (notifyCard) {
+  refreshNotifyCard();
+  reconfirmPushSubscription();
+}
 
 // タスクの語彙・遷移・確認文言・色は自前に持たず、GET /api/widgets が返す宣言（tasks-widget.json の
 // サニタイズ済みペイロード）を共有レンダラ（/widgetView.js）で描画する。契約ロジックは

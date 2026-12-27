@@ -121,12 +121,15 @@ function nameOf(thread, id) {
  */
 function summarize(thread) {
   const unread = new Map();
+  // 宛先ごとの未読が受け付けられた時点の停止回数の最大値（いまの回数で届けられる未読があるかを、本文を読まずに判定する）。
+  const stops = new Map();
   let sending = false;
   for (const item of thread.deliveries) {
     if (item.state === 'sending') sending = true;
     if (item.state !== 'unread') continue;
     const known = unread.get(item.to);
     if (known === undefined || item.at < known) unread.set(item.to, item.at);
+    stops.set(item.to, Math.max(stops.get(item.to) ?? 0, item.stop ?? 0));
   }
   // 一発言の最古の宛先だけを集計し、宛先が多くても索引を膨らませない。
   const waits = new Map();
@@ -147,7 +150,7 @@ function summarize(thread) {
     replyPending: thread.messages.some(m => m.awaitUserReply && m.replyState !== 'ended'),
     replyOwners: [...new Set(thread.messages.filter(m => m.awaitUserReply && m.replyState !== 'ended').map(m => m.author.id))],
     replyUnnotified: thread.messages.some(m => m.awaitUserReply && !m.replyNotified),
-    unread: [...unread].map(([to, at]) => ({ to, at })), sending };
+    unread: [...unread].map(([to, at]) => ({ to, at, stop: stops.get(to) })), sending };
 }
 
 function normalizeEntry(value) {
@@ -167,10 +170,10 @@ function normalizeEntry(value) {
   if (!Array.isArray(value.workPanes) || value.workPanes.length > MAX_MESSAGES || !value.workPanes.every(key => THREAD_ID.test(key))) bad();
   if (!Array.isArray(value.replyOwners) || !value.replyOwners.every(id => typeof id === 'string' && id.length > 0 && id.length <= MAX_NAME_CHARS)) bad();
   if (!Array.isArray(value.replyWaits) || typeof value.replyPending !== 'boolean' || typeof value.replyUnnotified !== 'boolean' || !value.replyWaits.every(m => m && Number.isSafeInteger(m.seq) && m.seq >= 1 && m.seq <= value.messageCount && typeof m.id === 'string' && m.id.length > 0 && m.id.length <= MAX_NAME_CHARS)) bad();
-  if (!Array.isArray(value.unread) || value.unread.length > 1000 || !value.unread.every(item => item && typeof item.to === 'string' && item.to && item.to.length <= MAX_NAME_CHARS && isTime(item.at))) bad();
+  if (!Array.isArray(value.unread) || value.unread.length > 1000 || !value.unread.every(item => item && typeof item.to === 'string' && item.to && item.to.length <= MAX_NAME_CHARS && isTime(item.at) && isCount(item.stop))) bad();
   return { summary: { replyWaitsVersion: value.replyWaitsVersion, oldestDeliveryWaitAt: value.oldestDeliveryWaitAt, oldestDeliveryUnnotifiedAt: value.oldestDeliveryUnnotifiedAt, deliveryWaits: value.deliveryWaits.map(({ seq, at, human, notified }) => ({ seq, at, human, notified })), responsePending: value.responsePending, noReplyCount: value.noReplyCount, id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt, messageCount: value.messageCount, otherCount: value.otherCount, countedMessages: value.countedMessages,
     limitReached: value.limitReached, limitReachedAtRounds: value.limitReachedAtRounds, stopped: value.stopped, participants: value.participants.map(item => ({ id: item.id, name: item.name })),
-    workPanes: value.workPanes, replyOwners: value.replyOwners, replyWaits: value.replyWaits, replyPending: value.replyPending, replyUnnotified: value.replyUnnotified, unread: value.unread.map(item => ({ to: item.to, at: item.at })), sending: value.sending }, fingerprint: value.fingerprint };
+    workPanes: value.workPanes, replyOwners: value.replyOwners, replyWaits: value.replyWaits, replyPending: value.replyPending, replyUnnotified: value.replyUnnotified, unread: value.unread.map(item => ({ to: item.to, at: item.at, stop: item.stop })), sending: value.sending }, fingerprint: value.fingerprint };
 }
 
 function writeTemporary(file, text) {

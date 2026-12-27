@@ -16,7 +16,7 @@ const identifier = value => (typeof value === 'string' && value ? value.replace(
  */
 function createResidentDeliveryLog(dataDir, { maxBytes, fsImpl, now = Date.now } = {}) {
   const write = createJsonlLog(path.join(dataDir, FILE_NAME), { maxBytes, fsImpl, label: 'resident delivery' });
-  const pending = new Map(); // 見送り中の常駐・スレッドと、最後に書いた理由。
+  const pending = new Map(); // 見送り中の常駐・スレッドごとの、最後に観測した理由と、見送りを一度でも書けたか。
   const keyOf = (kind, resident, thread) => `${kind}\n${resident}\n${thread || ''}`;
   const entryOf = (kind, resident, thread, outcome, reason, detail) => ({ time: new Date(now()).toISOString(), kind, resident: identifier(resident), thread: identifier(thread), outcome, reason: code(reason), detail: code(detail) });
   const append = entry => {
@@ -32,15 +32,20 @@ function createResidentDeliveryLog(dataDir, { maxBytes, fsImpl, now = Date.now }
     deferred(kind, resident, thread, reason, detail) {
       const key = keyOf(kind, resident, thread);
       const signature = `${reason}\n${detail || ''}`;
-      if (pending.get(key) === signature) return;
-      // 書けたときだけ覚える。同じ理由がもう一度来たら書く。
-      if (append(entryOf(kind, resident, thread, 'deferred', reason, detail))) pending.set(key, signature);
+      const known = pending.get(key);
+      if (known?.signature === signature) return;
+      // 追記の成否にかかわらず理由を覚える（書けない間、同じ理由を周期ごとに書き直さない）。
+      const written = append(entryOf(kind, resident, thread, 'deferred', reason, detail));
+      pending.set(key, { signature, written: written || known?.written === true });
     },
     unconfirmed: finish('unconfirmed'),
     dropped: finish('dropped'),
     // 見送りを記録していたものが解消したときだけ書く。
     resolved(kind, resident, thread) {
-      if (pending.delete(keyOf(kind, resident, thread))) append(entryOf(kind, resident, thread, 'resolved'));
+      const key = keyOf(kind, resident, thread);
+      const written = pending.get(key)?.written;
+      pending.delete(key);
+      if (written) append(entryOf(kind, resident, thread, 'resolved'));
     },
     // 削除したスレッドの見送りの状態を捨てる。
     forget(thread) {

@@ -14,7 +14,7 @@ function setup(t, options) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-delivery-log-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const file = path.join(directory, FILE_NAME);
-  const lines = () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []);
+  const lines = () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []);
   return { directory, file, lines, log: createResidentDeliveryLog(directory, options) };
 }
 const summary = lines => lines.map(line => [line.outcome, line.thread, line.reason, line.detail]);
@@ -110,21 +110,25 @@ test('記録の書き込みに失敗しても、配達は続く', async t => {
 // 指定した回だけ失敗するファイル操作。
 const flaky = (name, fail) => ({ ...fs, [name]: (...args) => { if (fail.now) throw new Error(`${name} failed`); return fs[name](...args); } });
 
-test('追記に成功した理由だけを覚え、同じ理由がもう一度来たら書く。解消と取り下げは書き直さない', t => {
+test('追記に失敗した理由も覚えて書き直さず、解消は見送りを書けた場合だけ書く', t => {
   const fail = { now: false };
   const f = setup(t, { fsImpl: flaky('writeSync', fail) });
-  t.mock.method(console, 'warn', () => {});
+  const warn = t.mock.method(console, 'warn', () => {});
   fail.now = true;
-  f.log.deferred('delivery', 'one', 'a', 'busy', 'running');
+  for (let i = 0; i < 3; i++) f.log.deferred('delivery', 'one', 'a', 'busy', 'running');
+  assert.equal(warn.mock.callCount(), 1);
   fail.now = false;
   f.log.deferred('delivery', 'one', 'a', 'busy', 'running');
-  fail.now = true;
   f.log.resolved('delivery', 'one', 'a');
+  assert.deepEqual(f.lines(), []);
+  f.log.deferred('delivery', 'one', 'a', 'busy', 'running');
+  fail.now = true;
+  f.log.deferred('delivery', 'one', 'a', 'waiting', 'structural'); // 理由が変われば、追記を試みる。
   f.log.dropped('delivery', 'one', 'b', 'thread-stopped');
   fail.now = false;
+  f.log.deferred('delivery', 'one', 'a', 'waiting', 'structural');
   f.log.resolved('delivery', 'one', 'a');
-  f.log.deferred('delivery', 'one', 'a', 'busy', 'running');
-  assert.deepEqual(summary(f.lines()), [['deferred', 'a', 'busy', 'running'], ['deferred', 'a', 'busy', 'running']]);
+  assert.deepEqual(summary(f.lines()), [['deferred', 'a', 'busy', 'running'], ['resolved', 'a', undefined, undefined]]);
 });
 
 test('ファイルを閉じるときの失敗を、呼び出し元へ伝えない', t => {
@@ -324,3 +328,62 @@ for (const [label, stage] of [['配達できるかの確認', 'check'], ['本文
     assert.deepEqual(f.lines().filter(line => line.outcome === 'deferred'), []);
   });
 }
+
+test('停止の前に受け付けた未読だけのときは、見送り中にせず、取り下げだけを記録する', async t => {
+  const f = await roomFixture(t, { gate: { ok: false, reason: 'busy' } });
+  f.state.stops += 1; // 投稿のあと、宛先が停止されて再開された。
+  await f.room.pump();
+  assert.deepEqual(summary(f.lines()), []);
+  f.state.gate = { ok: true };
+  await f.room.pump();
+  assert.deepEqual(summary(f.lines()), [['dropped', f.thread, 'recipient-stopped', undefined]]);
+});
+
+test('再開のあとに受け付けた未読があれば、見送り中にする', async t => {
+  const f = await roomFixture(t, { gate: { ok: false, reason: 'busy' } });
+  f.state.stops += 1;
+  await f.room.post({ author: { kind: 'human' }, threadId: f.thread, text: '@見回り役 再開後の依頼です' });
+  await f.room.pump();
+  assert.deepEqual(summary(f.lines()), [['deferred', f.thread, 'busy', 'recent-output']]);
+});
+
+test('受け付けたときの停止回数を持たない索引は、本文から作り直す', async t => {
+  const f = await roomFixture(t);
+  f.state.stops = 2;
+  await f.room.post({ author: { kind: 'human' }, threadId: f.thread, text: '@見回り役 追加です' });
+  await f.room.close();
+  f.files.releaseOwnership();
+  const sidecar = path.join(f.directory, 'resident-agents', `room-${f.thread}.index.json`);
+  const value = JSON.parse(fs.readFileSync(sidecar, 'utf8'));
+  value.unread = value.unread.map(({ to, at }) => ({ to, at }));
+  fs.writeFileSync(sidecar, JSON.stringify(value), { mode: 0o600 });
+  const files = createRoomFiles(f.directory);
+  t.after(() => files.releaseOwnership());
+  files.acquireOwnership();
+  const loaded = await files.loadIndex();
+  assert.deepEqual(loaded.threads[0].unread.map(item => [item.to, item.stop]), [['one', 2]]);
+});
+
+test('添付の確認を待つ間にほかのスレッドが保存されても、見送った理由が残る', async t => {
+  const f = setup(t);
+  const wait = waiting();
+  const real = createRoomAttachments(f.directory);
+  let held = false;
+  const attachments = { ...real, list: async (...args) => { if (!held) { held = true; await wait.hold(); } return real.list(...args); } };
+  const files = createRoomFiles(f.directory);
+  const { read, save } = files;
+  let target = null;
+  files.read = async id => { if (id === target) throw Object.assign(new Error('busy'), { kind: 'temporary' }); return read.call(files, id); };
+  files.save = async (thread, options) => { if (thread.id === target) throw new Error('disk full'); return save.call(files, thread, options); };
+  const room = createResidentRoom({ files, log: f.log, attachments, listDefinitions: () => ({ agents: [{ id: 'one', name: '見回り役' }] }),
+    isStopped: () => false, canDeliver: async () => ({ ok: true }), deliver: async () => ({ status: 'delivered' }), maxRounds: () => 10, autoPump: false, warn: () => {} });
+  t.after(() => room.close());
+  const posted = await room.post({ author: { kind: 'human' }, text: '@見回り役 お願いします' });
+  const pumping = room.pump();
+  await wait.entered;
+  for (let i = 0; i < 9; i++) assert.equal((await room.post({ author: { kind: 'human' }, text: `別の相談 ${i}` })).ok, true);
+  target = posted.thread;
+  wait.release();
+  await pumping;
+  assert.deepEqual(summary(f.lines()), [['deferred', posted.thread, 'unknown', 'mark-save-failed']]);
+});

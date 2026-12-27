@@ -139,10 +139,43 @@
 定義の編集と制限の版の移行による起動し直しは、画面の条件に加えて次を確かめる。
 
 - 常駐へ送った文の応答を待っていない。相談ルームの発言・見守りの知らせ・画面の「送る」・引き継ぎの預かった文で Enter を書いた時点から待つ（`utils/residentPendingTurn.js`）。送った直後は入力欄が空になり、出力が無いまま前の問いかけが画面に残ることがあるため、入力欄が空なことと無出力の時間だけでは、応答の完了と判断しない。Enter を書かなかった送信は待たない。利用者が端末で押す Enter と `POST /api/send` は対象にしない（選択の操作などでも起動し直しが延びるため）。待ちはアプリを起動し直すと消える。
-- 待つのは次のどれかまで。起動（持ち主のトークン）が変わる。会話の記録で、送った文のターンの完了を確かめる（返事の見張りと同じ読み取り。`residentRoomNoReply.createResponseReader`）。直近の送信から 10 分。完了を確かめないまま送信が続いた場合は、最初の送信から 60 分。上限を置くのは、会話の記録を読めない・会話が切り替わったなどで完了を観測できないときに、起動し直しが始まらないままになるのを防ぐため。読み取りの結果が `unknown` のときは完了にしない（会話の圧縮のようにターンの途中でも返るため）。
-- 画面を取ったあと、終了の直前までに、変換（IME）の開始・利用者の打鍵や貼り付け・外部指定の入力待ち・裏の作業の開始が無い。端末の出力を伴わずに変わるため、画面の識別値とは別に本体の最新の値で照合する。引き継ぎで元の会話を終了する直前にも、外部指定の入力待ちと裏の作業を照合し、あれば要点の確認へ戻してやり直す（変換と打鍵は引き継ぎの取りやめの条件で扱う）。
+- 待つのは次のどれかまで。起動（持ち主のトークン）が変わる。会話の記録で、送った文のターンの完了を確かめる（下の表。`utils/residentTurnScan.js`）。直近の送信から 10 分。完了を確かめないまま送信が続いた場合は、最初の送信から 60 分。上限を置くのは、会話の記録を読めない・会話が切り替わった・完了の行が書かれないなどで完了を観測できないときに、起動し直しが始まらないままになるのを防ぐため。
+- 画面を取ったあと、終了の直前までに、変換（IME）の開始・利用者の打鍵や貼り付け・外部指定の入力待ち・裏の作業の開始が無い。端末の出力を伴わずに変わるため、画面の識別値とは別に本体の最新の値で照合する。外部指定の入力待ちは、`POST /api/set-status` が受け付けと同時に更新する本体の集合（`externalWaitingByTermId`）で判定する。画面の定期報告で置き換わる公開用の状態は使わない。この集合は、保持役からの復元で画面へ戻す値（抑制の指定があるペインの入力待ち）を引き継ぎ、ペインを外すと消す。引き継ぎで元の会話を終了する直前にも、外部指定の入力待ちと裏の作業を照合し、あれば要点の確認へ戻してやり直す（変換と打鍵は引き継ぎの取りやめの条件で扱う）。
 
-終了の直前の確認が通って停止を確定した時点で、その起動の道具の受け付けを止め、認可の改訂番号（`accessEpoch`）を進める。停止の前に延期したときは受け付けを続ける。停止できず同じ CLI が残ったときは、生存を確かめて接続情報を書き直してから受け付ける。新しい起動は、持ち主のトークンを切り替えたあと、通常の条件で判定する。
+##### 送った文のターンの完了の判定
+
+会話の記録は、Enter を書いた時点の末尾より後ろだけを読む（行の途中なら、その行は飛ばす）。相談ルームの文は本文の区切りの識別子（`<<<本文 ` と 12 桁）で、ほかの文は空白と改行を除いた全体の一致で、送った入力を特定する。会話 ID がまだ分からない CLI は、識別子のある文だけを、ID が分かってから記録の先頭より読む。返事の見張り（`residentRoomNoReply`）とは別の読み取りで、見張りの判定は変えない。
+
+- Claude Code の完了: 送った入力（利用者の行、または実行中の会話へ預けた `queued_command`）から `parentUuid` でつながる系列に、最後の応答が `end_turn` のあとの `system:turn_duration` があり、そのあとに系列の応答・利用者の行（自動の入力・ツールの結果を含む）・API エラーが続いていない。
+- Codex の完了: 送った入力の直前の `task_started` の `turn_id` と、同じ `turn_id` の `task_complete`（`error` なし）。
+
+| 記録の並び | 起動し直し | 返事の見張り | 差の理由 |
+|---|---|---|---|
+| Claude: 入力→`end_turn`→`turn_duration` | 解除 | missing | 同じ |
+| Claude: 入力→`end_turn`→フックの行→`turn_duration` | 解除 | missing | 同じ |
+| Claude: 入力→`end_turn`（完了の行なし） | 待つ | missing | 見張りは返事の本文を拾えばよい。起動し直しは続きがないと言い切れない |
+| Claude: 入力→`end_turn`→`hook_success`→`stop_hook_summary` | 待つ | missing | 同上 |
+| Claude: 上の並びのあとに応答が続く | 待つ | watching | 同じ |
+| Claude: 続いた応答→`turn_duration` | 解除 | missing | 同じ |
+| Claude: `turn_duration` のあとに自動の入力 | 待つ | missing | 同上 |
+| Claude: 完了の行の前に次の入力 | 待つ | missing | 同上 |
+| Claude: ツールの実行中 | 待つ | watching | 同じ |
+| Claude: 中断 | 待つ | unknown | 同じ |
+| Claude: 会話の圧縮 | 待つ | unknown | 同じ |
+| Claude: `end_turn` のあとに API エラー | 待つ | watching | 同じ |
+| Claude: サブ系列の応答と完了の行だけ | 待つ | watching | 同じ |
+| Claude: 系列につながらない `turn_duration` | 待つ | missing | 完了の行は系列で照合する |
+| Claude: `queued_command` で預けた入力→完了の行 | 解除 | missing | 同じ |
+| Claude・Codex: 読めない行 | 待つ | unknown | 同じ |
+| Claude: 送った文と同じ直前のターンが Enter より前にある | 待つ | 対象外 | 見張りは相談の識別子で照合する |
+| Claude: 送った文を一部に含む別の入力 | 待つ | 対象外 | 同上 |
+| Codex: `task_started`→入力→`task_complete`（圧縮をはさむ場合も） | 解除 | missing | 同じ |
+| Codex: 処理中・別の `turn_id` の完了 | 待つ | watching | 同じ |
+| Codex: 開始の行が Enter より前（実行中のターンへの差し込み） | 待つ | watching | 同じ |
+| Codex: 中断・失敗した完了・完了しないまま次のターン | 待つ | unknown | 同じ |
+| 記録が無い・リンク・置き換わった・短くなった | 待つ | watching / unknown | どちらも完了にしない |
+
+終了の直前の確認が通って停止を確定した時点で、その起動の道具の受け付けを止め、認可の改訂番号（`accessEpoch`）を進める。停止の前に延期したときは受け付けを続ける。停止できず同じ CLI が残ったときは、生存を確かめて接続情報を書き直してから受け付ける。起動し直しの失敗が上限（3 回）に達して異常になったあとも、この保留があるあいだは周期の確認で生存を確かめ、同じ持ち主の CLI が生きていて接続情報を書けたときに保留を解く（失敗の回数と異常の表示は変えない）。CLI が終了している・生存を確かめられない・持ち主が変わった場合は解かない。新しい起動は、持ち主のトークンを切り替えたあと、通常の条件で判定する。
 
 常駐起動も `/api/restart-agent` も、`createPaneAgentLaunch`・`restartAgentInTerminal`・直列化スロットを共有する。HTTPの検証・応答コード・処理順序・モデル必須の条件は維持する。常駐用のHTTP入口は追加しない。Claude Codeの裏作業フックも既存の準備・保持役への結び付けを通す。
 
@@ -1242,7 +1275,7 @@ Codex CLI 0.178.0 を一時 HOME / CODEX_HOME と localhost の偽 Responses サ
 相談ルームの配達と、起動し直し（定義の編集・制限の版の移行）を見送った理由は、`~/.vk-terminals/resident-delivery-log.jsonl` に1行1件で残す（`utils/residentDeliveryLog.js`。追記は `pane-send-log.jsonl` と共通の `utils/jsonlLog.js`: 0600・リンクを辿らない・通常ファイルだけ・1 MiB を超えるときは `.1` へ 1 世代だけ移す。書き込みの失敗は警告にして配達を止めない）。
 
 - 項目: `time`（ISO 8601）・`kind`（`delivery` / `restart`）・`resident`（定義 ID）・`thread`（スレッド ID。起動し直しには無い）・`outcome`（`deferred` 見送り / `unconfirmed` 未確認 / `dropped` 取り下げ / `resolved` 解消）・`reason`・`detail`。発言の本文・スレッド名・ファイルのパス・資格情報は書かない。
-- 2 秒おきの確認のため、`deferred` は同じ常駐・同じスレッドで理由か詳細が変わったときだけ書く。`resolved` は、見送りを記録していたものが届いた・起動し直しを待つ理由が無くなったときに書く。追記できなかった `deferred` と `resolved` は、次の確認で書き直す。一時停止・再開で未読を取り下げたときは、宛先ごとに `dropped`（`thread-stopped`）を書く。スレッドを削除したら、そのスレッドの見送りの状態を捨てる。
+- 2 秒おきの確認のため、`deferred` は同じ常駐・同じスレッドで理由か詳細が変わったときだけ書く。`resolved` は、見送りを記録していたものが届いた・起動し直しを待つ理由が無くなったときに書く。追記できなかった `deferred` は、次の確認で書き直す。追記できなかった `resolved`・`dropped`・`unconfirmed` は控えておき、相談ルームの次の周期で書き直す（未読が無くなったあとでも書き直し、配達はやり直さない。同じ常駐・スレッドの新しい記録が起きた・スレッドを削除した場合は、控えを捨てる）。確認を待つ間に一時停止（再開を含む）・取り下げ・削除があったスレッドは、`deferred` を書かない。送信できずに戻る場合は、未読へ戻したあとに書く。一時停止・再開で未読を取り下げたときは、宛先ごとに `dropped`（`thread-stopped`）を書く。スレッドを削除したら、そのスレッドの見送りの状態を捨てる。
 - `detail` は、1 つの理由にまとまる条件の内部コード。`starting`: `no-pane`・`not-running`・`live-unconfirmed`・`restart-pending`・`restore-pending`・`restarting`・`runtime-missing`。`unknown`: `screen-unavailable`・`engine`・`output-time`・`status`・`bracketed-paste`・`field-unreadable`・`changed-during-check`・`screen-changed`・`guard-deferred`・`definitions-unreadable`・`check-failed`・`thread-read-failed`・`mark-save-failed`。ほかに `busy`（`send-lock`・`running`・`background-work`・`recent-output`）、`waiting`（`structural`・`external`・`field-unreadable`）、`definition-changed`（`access-denied`・`revision-changed`）など。
 - 起動し直しだけの `detail`: `busy` の `turn-pending`（送った文の応答を待っている）と `background-work`、`input-not-empty` の `composing`・`user-input`、`waiting` の `external`（`composing` 以外は、終了の直前の確認で外れた場合を含む）。
 

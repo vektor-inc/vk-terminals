@@ -20,7 +20,7 @@ const visible = item => ['delivered', 'dropped', 'unconfirmed'].includes(item.st
 const safeText = text => String(text || '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u206f]/g, '').slice(0, 24000);
 const texts = content => typeof content === 'string' ? content : Array.isArray(content) ? content.filter(b => ['text', 'input_text'].includes(b.type)).map(b => b.text || '').join('\n') : '';
 function createScan(engine) { return { engine, started: false, final: null, state: 'watching', turnId: null, parent: null, ancestors: new Set(), messageId: null, blocks: [], retrying: false, hasToolUse: false, endTurn: false }; }
-function feed(scan, entry, observation, threadId, match) {
+function feed(scan, entry, observation, threadId) {
   if (scan.state !== 'watching' || entry.isSidechain) return;
   const p = entry.payload;
   if (scan.engine === 'codex' && entry.type === 'event_msg' && p?.type === 'task_started') {
@@ -32,7 +32,7 @@ function feed(scan, entry, observation, threadId, match) {
     : entry.type === 'response_item' && p?.type === 'message' && p.role === 'user';
   if (input) {
     const text = scan.engine === 'claude' ? prompts.join('\n') : texts(p.content);
-    const matches = match ? match(text) : text.includes(`本文 ${observation.nonce}`) && text.includes(threadId);
+    const matches = text.includes(`本文 ${observation.nonce}`) && text.includes(threadId);
     if (scan.started) {
       finishScan(scan);
       if (scan.state === 'watching') { scan.state = 'unknown'; scan.final = null; }
@@ -109,7 +109,7 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
       try { return normalize({ nonce, engine: record.engine, conversationId: record.conversationId, definitionHash: record.definitionHash || '', fileIdentity: `${opened.stat.dev}:${opened.stat.ino}`, offset: opened.stat.size, state: 'watching', attempt, requestedAt: at }); }
       finally { fs.closeSync(opened.fd); }
     },
-    read(o, threadId, { fresh = false, conversationId = o.conversationId, settled = true, allowProvisional = true, provisionalWaitMs = 0, at = Date.now(), match } = {}) {
+    read(o, threadId, { fresh = false, conversationId = o.conversationId, settled = true, allowProvisional = true, provisionalWaitMs = 0, at = Date.now() } = {}) {
       const candidate = { ...o, conversationId };
       const found = locate(candidate);
       if (!found.file) return { state: 'watching', text: null, caughtUp: false };
@@ -131,7 +131,7 @@ function createResponseReader({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR 
         const data = Buffer.concat([scan.carry, bytes.subarray(0, count)]);
         let start = 0;
         for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
-          try { feed(scan, JSON.parse(data.subarray(start, end).toString('utf8')), o, threadId, match); } catch { scan.state = 'unknown'; }
+          try { feed(scan, JSON.parse(data.subarray(start, end).toString('utf8')), o, threadId); } catch { scan.state = 'unknown'; }
           start = end + 1;
           if (scan.engine === 'claude' && scan.state !== 'watching') break;
         }

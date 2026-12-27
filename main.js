@@ -816,6 +816,8 @@ const INSTANCE_ID = resolveInstanceId(process.env);
 const SEND_ENTER_SPLIT_DELAY_MS = 150;
 let residentPaneWatchStates = {};
 let cachedStates = {};  // renderer から受け取った状態キャッシュ
+// POST /api/set-status の入力待ち。cachedStates は画面の定期報告で置き換わるため、終了の直前の確認はこちらを使う（#827）。
+const externalWaitingByTermId = new Set();
 // 通常 API の認証とは分離し、ペイン送信だけに使える資格情報を起動ごとに束縛する。
 const { createPaneSender, createPaneSendBroker } = require('./utils/paneSend');
 // 本体の別の経路（POST /api/send など）が文を送っている間のペイン。paneSend は、その間のペインへは送らない（#732）。
@@ -3040,7 +3042,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id); reportedPaneSizes.delete(id);
-    launchInputQuiet.delete(id); userInputRevisions.delete(id);
+    launchInputQuiet.delete(id); userInputRevisions.delete(id); externalWaitingByTermId.delete(id);
     const responder = restartTrustResponders.get(id);
     if (responder) responder.dispose();
     restartTrustResponders.delete(id); paneCreationTrustWatchers.delete(id);
@@ -3300,6 +3302,7 @@ ipcMain.handle('terminal:restore', async (event) => {
     panes.push({ ...normalized, ...marks, id });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
+  for (const pane of panes) if (pane.externalWaiting === true) externalWaitingByTermId.add(pane.id);
   // 全生存ペインの登録を終えてから復元する。ペインが指す接続情報は守り、旧世代だけを回収する。
   await restoreHolderBackgroundWork(backgroundWorkTargets, [...live.values()].map(identity => ({
     identity, generation: panes.find(pane => pane.tmuxPaneId === identity.paneId)?.generation ?? null,
@@ -3331,7 +3334,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id);
-    launchInputQuiet.delete(id); userInputRevisions.delete(id);
+    launchInputQuiet.delete(id); userInputRevisions.delete(id); externalWaitingByTermId.delete(id);
     tmuxHolder?.panes.delete(pane.paneId);
   }
   restoredPaneCount = [...ptys.values()].filter(pane => pane.isTmuxPane).length;
@@ -3996,7 +3999,7 @@ function killPane(id) {
     reportedScreenSnapshots.delete(id);
     restartAgentOperations.delete(id);
     reportedPaneSizes.delete(id);
-    launchInputQuiet.delete(id); userInputRevisions.delete(id);
+    launchInputQuiet.delete(id); userInputRevisions.delete(id); externalWaitingByTermId.delete(id);
     // ptyProcess.onExit 側でも同じ後始末をするが、ここで管理している Map と食い違わない
     // よう、削除する Map を揃えておく（安藤の指摘・LOW-F）。
     const restartTrustResponder = restartTrustResponders.get(id);
@@ -4266,9 +4269,9 @@ function startResidents() {
     latestDefinition: latestResidentDefinition,
     log: residentDeliveryLog,
     // 常駐へ送った文の応答が終わったかを、会話の記録で確かめる。
-    observeTurn: require('./utils/residentPendingTurn').createTurnObserver(require('./utils/residentRoomNoReply').createResponseReader()),
+    observeTurn: require('./utils/residentTurnScan').createTurnObserver(),
     // 端末の出力を伴わずに変わる状態は、本体の最新の値で、CLI を終了する直前にも確かめる。
-    restartHold: id => (Object.values(cachedStates).some(state => String(state.termId) === id && state.externalWaiting === true) ? 'external'
+    restartHold: id => (externalWaitingByTermId.has(String(id)) ? 'external'
       : backgroundWork.isRunning(id) ? 'background-work' : null),
     canLaunch: () => !!win && !win.isDestroyed(),
     screen: requestPaneScreen,
@@ -5682,6 +5685,7 @@ function startHttpApi() {
           }
           const waiting = parsed.waiting;
           const patch = { externalWaiting: waiting };
+          if (waiting) externalWaitingByTermId.add(termId); else externalWaitingByTermId.delete(termId);
           if (Object.hasOwn(parsed, 'suppressWaiting')) patch.suppressWaiting = parsed.suppressWaiting;
           // 画面の定期報告を待たず、公開 API と状態ファイルにも指定を反映する。
           for (const state of Object.values(cachedStates)) {

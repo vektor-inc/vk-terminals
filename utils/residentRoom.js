@@ -138,9 +138,12 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     if (changed) for (const item of list) announce(item.threadId);
   }
   // 配達を見送った理由を、対象のスレッドごとに記録する（変わったときだけ書かれる）。
+  // 確認を待つ間に、削除・一時停止（再開を含む）・取り下げがあったスレッドは、見送り中にしない。pauseMark は、候補を作った時点の一時停止の回数。
   function logDeferred(id, list, reason, detail) {
-    // 削除より前に始まった確認で、捨てた見送りの状態を作り直さない。
-    for (const item of list) if (!deleting.has(item.threadId) && !deleted.has(item.threadId)) log.deferred('delivery', id, item.threadId, reason, detail);
+    for (const { threadId, pauseMark } of list) {
+      if (deleting.has(threadId) || deleted.has(threadId) || pausedSince(threadId, pauseMark)) continue;
+      if (summaries.get(threadId)?.unread.some(item => item.to === id)) log.deferred('delivery', id, threadId, reason, detail);
+    }
   }
   function updateDelayCounts() {
     for (const summary of summaries.values()) {
@@ -1150,7 +1153,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     for (const summary of summaries.values()) {
       for (const item of summary.unread) {
         const list = byRecipient.get(item.to) || [];
-        list.push({ threadId: summary.id, at: item.at, stopped: summary.stopped });
+        list.push({ threadId: summary.id, at: item.at, stopped: summary.stopped, pauseMark: pauseMarkOf(summary.id) });
         byRecipient.set(item.to, list);
       }
     }
@@ -1245,7 +1248,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     // 書き込みの前に sending として保存する。保存できなければ届けない（届いたのに記録が残らず、再起動後に二重に届くのを防ぐ）。
     pin(threadId);
     try {
-      try { await setStates(threadId, { keys, to: id, from: ['unread'], deliverableAt: () => stopMark(id), onlyIf: thread => !thread.stopped }, 'sending', { strict: true, observation: plan.nonce && responseReader ? responseReader.prepare(conversation(id), plan.nonce, now(), plan.items[0]?.noReply?.attempt || 1) : null }); } catch (error) { warn('Resident room delivery mark:', error.message); logDeferred(id, [{ threadId }], 'unknown', 'mark-save-failed'); return; }
+      try { await setStates(threadId, { keys, to: id, from: ['unread'], deliverableAt: () => stopMark(id), onlyIf: thread => !thread.stopped }, 'sending', { strict: true, observation: plan.nonce && responseReader ? responseReader.prepare(conversation(id), plan.nonce, now(), plan.items[0]?.noReply?.attempt || 1) : null }); } catch (error) { warn('Resident room delivery mark:', error.message); logDeferred(id, [{ threadId, pauseMark }], 'unknown', 'mark-save-failed'); return; }
       // 配達中の確認は、メモリの本文で行う（配達中のスレッドは、覚えておく本文から外さない）。宛先・種類・状態を本文で確かめる。終了の手続きに入ったときも、続けない。
       const stillSending = () => {
         const latest = dirty.get(threadId) || cache.get(threadId);
@@ -1266,7 +1269,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
         else if (isStopped(id)) await finish('dropped', 'recipient-stopped');
         // 停止と再開が済んでいたときは、順番待ちの中で項目ごとに判定する。停止の前に受け付けた項目だけ取り下げ、再開後に受け付けた項目は未読に戻して次の周期で届ける。
         else if (stopMark(id) !== mark || outcome.reason === 'stopped') await setStates(threadId, { keys, to: id, from: ['sending'], pauseMark, staleBelow: () => stopMark(id), otherwise: 'unread' }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room delivery record:', error.message));
-        else { recordWait(id, outcome.reason, [{ threadId }]); logDeferred(id, [{ threadId }], outcome.reason || 'not-sent', detail); await finish('unread'); }
+        // 未読へ戻してから記録する。戻す前に一時停止などがあれば、取り下げになり、見送り中にしない。
+        else { recordWait(id, outcome.reason, [{ threadId }]); await finish('unread'); logDeferred(id, [{ threadId, pauseMark }], outcome.reason || 'not-sent', detail); }
       } else await finish('unconfirmed', 'unconfirmed');
     } finally { unpin(threadId); }
   }
@@ -1385,6 +1389,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     if (attachments) { try { await attachments.initialize(attachmentMessageMatches, threadPresence); } catch (error) { warn('Room attachments:', error.message); } }
     await retryPending();
     await observeResponses();
+    log.retryUnwritten(); // 未読が無くなったあとでも、書けなかった記録を書き直す。
     const byRecipient = unreadByRecipient();
     for (const id of waitReasons.keys()) if (!byRecipient.has(id) && !delivering.has(id)) waitReasons.delete(id);
     if (!byRecipient.size) { updateDelayCounts(); return; }

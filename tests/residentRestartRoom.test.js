@@ -89,7 +89,7 @@ async function app(t, m) {
   t.after(() => access.close());
   await access.ready;
   const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart: LSTART }], [4243, { pid: 4243, ppid: 4242, lstart: LSTART }]]);
-  adapter = createResidentAdapter({ dataDirectory: m.base, files, paneAccess: access, listProcesses: async () => processes,
+  adapter = createResidentAdapter({ dataDirectory: m.base, files, paneAccess: access, listProcesses: async () => { m.onListProcesses?.(); return m.processes || processes; },
     listPtys: () => [...m.panes], getPty: id => m.panes.get(id), getStartupDir: () => m.base,
     createPane: async () => {
       m.panes.set('5', { cwd: m.base, isTmuxPane: true, windowId: '@5', residentToken: null, setResidentToken(value) { this.residentToken = value; } });
@@ -446,3 +446,40 @@ test('#827 停止できず元の CLI が残ったときは、生存を確かめ�
   assert.ok(Number.isSafeInteger(after) && after !== before);
   await useAllTools(second);
 });
+
+// 停止できないまま起動し直しの失敗が上限に達した状態を作る。
+async function exhausted(t) {
+  const { m, second } = await waitingToRestart(t);
+  const who = whoOf(m);
+  m.screen = 'prose';
+  m.stopFails = true;
+  for (let i = 0; i < 3; i++) await second.runtime.tick();
+  assert.equal(second.runtime.states()[0].status, 'error');
+  assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), false);
+  return { m, second, who };
+}
+
+test('#827 失敗が上限に達しても、同じ CLI の生存を確かめたら保留を解き、回数と異常の表示は保つ', async t => {
+  const { m, second, who } = await exhausted(t);
+  await second.runtime.tick();
+  assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), true);
+  assert.equal((await second.call('list_panes')).isError, false);
+  const state = second.runtime.states()[0];
+  assert.deepEqual([state.status, state.failures], ['error', 3]);
+  assert.equal(m.restarts, 0);
+});
+
+const STILL_HELD = {
+  'CLI が終了している': m => { const file = m.ticket() + '.result'; fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), exited: true }), { mode: 0o600 }); },
+  '生存を確かめられない': m => { m.processes = new Map([[4242, { pid: 4242, ppid: 1, lstart: LSTART }]]); },
+  '持ち主のペインが変わった': m => { m.onListProcesses = () => { m.panes.set('5', { ...m.panes.get('5') }); }; },
+};
+for (const [label, change] of Object.entries(STILL_HELD)) {
+  test(`#827 失敗が上限に達したあと、${label}ときは、保留を解かない`, async t => {
+    const { m, second, who } = await exhausted(t);
+    change(m);
+    await second.runtime.tick();
+    await second.runtime.tick();
+    assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), false);
+  });
+}

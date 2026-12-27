@@ -765,6 +765,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
               steps?.onLiveConfirmed(entry); // 元の会話を開き直した CLI が生きていれば、復旧を終える。
             }
           }
+          // 起動し直しの回数が上限に達しても、接続情報の保留は、同じ持ち主の CLI の生存を確かめて解く（回数と異常の表示は変えない）。
+          if (entry.accessHold && entry.record.termId && !entry.record.stopped && entry.record.failures >= MAX_FAILURES) {
+            try { await alive({ ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident liveness check:', error.message); }
+            if (closed) return;
+          }
           if (steps && entry.record.termId && !entry.record.stopped && entry.record.failures >= MAX_FAILURES && steps.isPinned(entry)) {
             // 起動の失敗が続いて止まったペイン。固定の根拠だった CLI（候補・終了中・戻している途中）が終了したと確かめるまで、入力先は固定したまま。読み取れない・確かめられないときは固定を保つ。
             const token = entry.token;

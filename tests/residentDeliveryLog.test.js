@@ -158,7 +158,7 @@ for (const operation of ['pause', 'resume']) {
 test('スレッドを削除したら見送りの状態を捨て、削除より前に始まった確認で登録し直さない', async t => {
   const f = setup(t);
   const calls = [];
-  const log = Object.fromEntries(['deferred', 'unconfirmed', 'dropped', 'resolved', 'forget'].map(name => [name, (...args) => { calls.push([name, ...args]); f.log[name]?.(...args); }]));
+  const log = Object.fromEntries(['deferred', 'unconfirmed', 'dropped', 'resolved', 'forget', 'retryUnwritten'].map(name => [name, (...args) => { calls.push([name, ...args]); f.log[name]?.(...args); }]));
   let release; let entered;
   const reached = new Promise(resolve => { entered = resolve; });
   const gate = new Promise(resolve => { release = resolve; });
@@ -171,7 +171,7 @@ test('スレッドを削除したら見送りの状態を捨て、削除より�
   assert.equal((await room.remove(posted.thread)).ok, true);
   release();
   await pumping;
-  assert.deepEqual(calls, [['forget', posted.thread]]);
+  assert.deepEqual(calls.filter(([name]) => name !== 'retryUnwritten'), [['forget', posted.thread]]);
 });
 
 test('捨てたスレッドの見送り状態は、残さない', t => {
@@ -192,4 +192,77 @@ test('追記の関数は、閉じるときの失敗があっても例外を出�
   assert.equal(closing({ a: 1 }), true);
   const failing = createJsonlLog(f.file, { fsImpl: { ...fs, writeSync() { throw new Error('disk full'); } } });
   assert.equal(failing({ a: 2 }), false);
+});
+
+// 確認や送信を待っている間に、スレッドを一時停止（して、すぐ再開）する。
+function gatedRoom(t, f, { canDeliver, deliver }) {
+  const room = createResidentRoom({ files: createRoomFiles(f.directory), log: f.log, listDefinitions: () => ({ agents: [{ id: 'one', name: '見回り役' }] }),
+    isStopped: () => false, canDeliver, deliver, maxRounds: () => 10, autoPump: false, warn: () => {} });
+  t.after(() => room.close());
+  return room;
+}
+const waiting = () => {
+  let release; let enter;
+  const entered = new Promise(resolve => { enter = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  return { entered, release: () => release(), hold: async () => { enter(); await gate; } };
+};
+const PATHS = {
+  '配達できるかの確認': wait => ({ canDeliver: async () => { await wait.hold(); return { ok: false, reason: 'busy' }; }, deliver: async () => ({ status: 'not-sent' }) }),
+  '例外で終わる確認': wait => ({ canDeliver: async () => { await wait.hold(); throw new Error('screen'); }, deliver: async () => ({ status: 'not-sent' }) }),
+  '送信の結果': wait => ({ canDeliver: async () => ({ ok: true }), deliver: async () => { await wait.hold(); return { status: 'not-sent', reason: 'busy' }; } }),
+};
+for (const [label, options] of Object.entries(PATHS)) {
+  for (const resume of [false, true]) {
+    test(`${label}を待つ間に一時停止${resume ? 'して再開' : ''}したら、取り下げた発言を見送り中にしない`, async t => {
+      const f = setup(t);
+      const wait = waiting();
+      const room = gatedRoom(t, f, options(wait));
+      const posted = await room.post({ author: { kind: 'human' }, text: '@見回り役 お願いします' });
+      const pumping = room.pump();
+      await wait.entered;
+      assert.equal((await room.pause(posted.thread)).ok, true);
+      if (resume) assert.equal((await room.resume(posted.thread)).ok, true);
+      wait.release();
+      await pumping;
+      assert.deepEqual(f.lines().filter(line => line.outcome === 'deferred'), []);
+    });
+  }
+}
+
+test('届いたあとの解消の記録を書けなかったときは、配達をやり直さずに次の周期で書く', async t => {
+  const fail = { now: false };
+  const written = setup(t, { fsImpl: flaky('writeSync', fail) });
+  t.mock.method(console, 'warn', () => {});
+  let deliveries = 0;
+  const room = gatedRoom(t, written, { canDeliver: async () => ({ ok: true }),
+    deliver: async () => { deliveries += 1; if (deliveries === 1) return { status: 'not-sent', reason: 'busy' }; fail.now = true; return { status: 'delivered' }; } });
+  await room.post({ author: { kind: 'human' }, text: '@見回り役 お願いします' });
+  await room.pump();
+  await room.pump();
+  assert.deepEqual(written.lines().map(line => line.outcome), ['deferred']);
+  fail.now = false;
+  await room.pump();
+  await room.pump();
+  assert.deepEqual(written.lines().map(line => line.outcome), ['deferred', 'resolved']);
+  assert.equal(deliveries, 2);
+});
+
+test('書き直しの前に新しい見送り・取り下げ・削除が起きたら、古い記録は書かない', t => {
+  const fail = { now: false };
+  const f = setup(t, { fsImpl: flaky('writeSync', fail) });
+  t.mock.method(console, 'warn', () => {});
+  const failResolve = thread => { f.log.deferred('delivery', 'one', thread, 'busy', 'running'); fail.now = true; f.log.resolved('delivery', 'one', thread); fail.now = false; };
+  failResolve('a'); f.log.deferred('delivery', 'one', 'a', 'waiting', 'structural');
+  failResolve('b'); f.log.dropped('delivery', 'one', 'b', 'thread-stopped');
+  failResolve('c'); f.log.forget('c');
+  const before = f.lines().length;
+  f.log.retryUnwritten();
+  assert.equal(f.lines().length, before);
+  fail.now = true;
+  f.log.dropped('delivery', 'one', 'd', 'thread-stopped');
+  fail.now = false;
+  f.log.retryUnwritten();
+  f.log.retryUnwritten();
+  assert.deepEqual(summary(f.lines()).slice(before), [['dropped', 'd', 'thread-stopped', undefined]]);
 });

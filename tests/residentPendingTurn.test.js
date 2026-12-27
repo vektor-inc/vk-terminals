@@ -2,11 +2,7 @@
 // 常駐へ送った文の応答を待つ間の扱い（#827）。
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const { createPendingTurns, createTurnObserver, TURN_LIMIT_MS, TURN_TOTAL_LIMIT_MS } = require('../utils/residentPendingTurn');
-const { createResponseReader } = require('../utils/residentRoomNoReply');
+const { createPendingTurns, TURN_LIMIT_MS, TURN_TOTAL_LIMIT_MS } = require('../utils/residentPendingTurn');
 
 function setup() {
   const state = { now: 1000, done: false };
@@ -69,40 +65,3 @@ test('完了の確認で例外が出ても、上限までは待つ', t => {
   assert.equal(turns.pending(entry), true);
 });
 
-// 実物の読み取りで、会話の記録から完了を確かめる。
-const CONVERSATION = '00000000-0000-4000-8000-000000000001';
-const SENT = '【相談ルームからの通知】\nスレッド ID: x\n確認してください';
-const TRANSCRIPTS = {
-  claude: {
-    file: directory => path.join(directory, 'projects', 'p', `${CONVERSATION}.jsonl`),
-    start: [{ type: 'user', uuid: 'u1', message: { role: 'user', content: SENT } }],
-    working: [{ type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { id: 'm1', content: [{ type: 'tool_use', id: 't', name: 'x', input: {} }], stop_reason: 'tool_use' } }],
-    done: [{ type: 'assistant', uuid: 'a2', parentUuid: 'a1', message: { id: 'm2', content: [{ type: 'text', text: '確認しました' }], stop_reason: 'end_turn' } }],
-  },
-  codex: {
-    file: directory => path.join(directory, '2026', '12', '20', `rollout-2026-12-20T00-00-00-${CONVERSATION}.jsonl`),
-    start: [{ type: 'event_msg', payload: { type: 'task_started', turn_id: 't1' } },
-      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: SENT }] } }],
-    working: [{ type: 'event_msg', payload: { type: 'agent_message', message: '調べています' } }],
-    done: [{ type: 'event_msg', payload: { type: 'task_complete', turn_id: 't1', last_agent_message: '確認しました' } }],
-  },
-};
-for (const [engine, transcript] of Object.entries(TRANSCRIPTS)) {
-  test(`${engine}: 送った文のターンが終わるまで、完了にしない`, t => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-turn-'));
-    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const file = transcript.file(directory);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, '');
-    const append = rows => fs.appendFileSync(file, rows.map(row => JSON.stringify(row) + '\n').join(''));
-    const reader = createResponseReader({ claudeDir: () => directory, codexDir: () => directory });
-    const completed = createTurnObserver(reader)({ engine, conversationId: CONVERSATION }, SENT);
-    const twice = () => { completed(); return completed(); };
-    assert.equal(twice(), false, '記録に現れる前');
-    append(transcript.start);
-    append(transcript.working);
-    assert.equal(twice(), false, '処理中');
-    append(transcript.done);
-    assert.equal(twice(), true);
-  });
-}

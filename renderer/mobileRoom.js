@@ -585,7 +585,7 @@
     var composer = canWrite(current) ? composerFor(current.id) : null;
     setChildren(foot, current.thread.paused ? pausedNotes : (composer ? [composer.node] : [noAgentsNote]));
     foot.hidden = false;
-    if (composer) composer.update({ agents: current.agents, replyCount: current.thread.replyCount, offline: current.problem === "offline" });
+    if (composer) composer.update({ agents: current.agents, replyCount: current.thread.replyCount, offline: current.problem === "offline", rev: current.rev });
   }
   // 高さが変わる書き換えは、末尾を見ていたら末尾を見せ続ける。
   function keepBottom(change) {

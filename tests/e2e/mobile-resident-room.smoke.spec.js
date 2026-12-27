@@ -226,7 +226,7 @@ test.describe('スマホ画面の相談ルームから返事をする（issue #8
       await expect(page.locator('.mroom-message')).toHaveCount(1);
       await expect(page.locator('.mroom-hint')).toHaveText('ミナト に届きます。1 件が返事済みになります。');
 
-      await page.getByRole('button', { name: '送信' }).click();
+      await page.locator('.mroom-send').click();
       await expect(page.locator('.mroom-message')).toHaveCount(2);
       await expect(page.locator('.mroom-message.is-human .mroom-bubble')).toContainText('2行目');
       await expect(page.locator('.mroom-message').first()).toContainText('返事済み');

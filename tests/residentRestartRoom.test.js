@@ -125,7 +125,7 @@ async function app(t, m) {
   const quit = async () => { if (closed) return; closed = true; await room.close(); await runtime.close(); access.close(); };
   t.after(quit);
   await runtime.reconcile({ agents: [m.agent], error: '' });
-  return { runtime, room, call, accessText, quit };
+  return { runtime, room, call, accessText, quit, adapter };
 }
 
 // 起動し直す前の状態を作る: 常駐が起動して動き、入口を使える。
@@ -513,7 +513,7 @@ test('#827 起動の失敗が上限に達したペインでも、CLI の生存�
   m.processes = new Map();
   await second.runtime.tick();
   await second.runtime.tick();
-  assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), false);
+  assert.equal(second.adapter.paneOf(who), null);
   assert.equal((await second.call('list_panes')).isError, true);
   const state = second.runtime.states()[0];
   assert.deepEqual([state.status, state.failures], ['error', 3]);
@@ -534,4 +534,117 @@ test('#827 接続情報を再発行した起動は、起動結果を確かめら
   }
   fs.writeFileSync(file, saved, { mode: 0o600 });
   assert.equal((await second.call('list_panes')).isError, false);
+});
+
+// 生存確認の結果ごとの環境。確認の周期を回したあと環境を元へ戻すため、そのあとの受け付けは、確認の結果で決まる。
+const OUTCOMES = {
+  true: () => {},
+  null: m => { m.processes = table(); },
+  false: m => { m.processes = new Map(); },
+  exited: m => editResult(m, result => ({ ...result, exited: true })),
+  '例外': m => { fs.writeFileSync(m.ticket() + '.result', '{', { mode: 0o600 }); },
+};
+async function probe(m, outcome, run) {
+  const file = m.ticket() + '.result';
+  const saved = fs.readFileSync(file, 'utf8');
+  OUTCOMES[outcome](m);
+  try { return await run(); } finally {
+    m.processes = null;
+    if (fs.existsSync(file)) fs.writeFileSync(file, saved, { mode: 0o600 });
+  }
+}
+
+// 接続情報を再発行した起動。上限の前: [受け付け, 自動の起動の回数, 状態, 失敗の回数]
+const BEFORE_LIMIT = {
+  true: [true, 0, 'running', 0],
+  null: [false, 0, 'running', 0],
+  false: [false, 1, 'running', 1],
+  exited: [false, 1, 'running', 1],
+  '例外': [false, 0, 'error', 0], // 確認の例外は、異常の表示になる。
+};
+for (const [outcome, expected] of Object.entries(BEFORE_LIMIT)) {
+  test(`#827 再発行した起動で生存確認が ${outcome} のとき（上限の前）`, async t => {
+    const { m, first } = await running(t);
+    await first.quit();
+    const second = await app(t, m);
+    await second.runtime.tick();
+    const accessFile = m.ticket() + '.access';
+    await probe(m, outcome, () => second.runtime.tick());
+    const accepted = !(await second.call('list_panes', {}, accessFile)).isError;
+    const state = second.runtime.states()[0];
+    assert.deepEqual([accepted, m.restarts, state.status, state.failures], expected);
+    if (expected[1] === 0) { // 次に true になったら、受け付けを戻す。
+      await second.runtime.tick();
+      assert.equal((await second.call('list_panes')).isError, false);
+    }
+  });
+}
+
+// 上限に達したペイン: 受け付けは true の間だけ。自動の起動はせず、異常の表示と失敗の回数は変えない。
+for (const outcome of Object.keys(OUTCOMES)) {
+  test(`#827 再発行した起動で生存確認が ${outcome} のとき（上限に達したあと）`, async t => {
+    const { m, second } = await exhausted(t);
+    await second.runtime.tick();
+    const shown = second.runtime.states()[0].error;
+    await probe(m, outcome, () => second.runtime.tick());
+    assert.equal(!(await second.call('list_panes')).isError, outcome === 'true');
+    const state = second.runtime.states()[0];
+    assert.deepEqual([m.restarts, state.status, state.failures, state.error], [0, 'error', 3, shown]);
+    await second.runtime.tick();
+    assert.equal((await second.call('list_panes')).isError, false);
+  });
+}
+
+// 再発行していない通常の起動: 終了が確定した場合（false・exited）だけ受け付けない。
+for (const outcome of Object.keys(OUTCOMES)) {
+  test(`#827 再発行していない起動で生存確認が ${outcome} のとき`, async t => {
+    const { m, first } = await running(t);
+    const who = whoOf(m);
+    await probe(m, outcome, () => first.adapter.alive({ termId: '5', token: who.ownerToken, engine: 'claude' }).catch(() => {}));
+    assert.equal(first.adapter.paneOf(who), ['false', 'exited'].includes(outcome) ? null : '5');
+  });
+}
+
+// 起動票が古くなってから、起動結果が 1 周期だけ見つからない場合。
+function hideResult(m) {
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(m.ticket(), old, old);
+  const file = m.ticket() + '.result';
+  const saved = fs.readFileSync(file, 'utf8');
+  fs.rmSync(file);
+  return () => fs.writeFileSync(file, saved, { mode: 0o600 });
+}
+
+test('#827 上限に達したペインで起動結果が一時的に見つからなくても、生存を確かめられたら道具を使える', async t => {
+  const { m, second } = await exhausted(t);
+  await second.runtime.tick();
+  const show = hideResult(m);
+  await second.runtime.tick();
+  assert.equal((await second.call('list_panes')).isError, true);
+  show();
+  await second.runtime.tick();
+  assert.equal((await second.call('list_panes')).isError, false);
+});
+
+test('#827 起動結果を確かめた起動は、一時的に見つからなくても起動し直さない', async t => {
+  const { m, first } = await running(t);
+  await first.quit();
+  const second = await app(t, m);
+  await second.runtime.tick();
+  const show = hideResult(m);
+  await second.runtime.tick();
+  assert.equal(m.restarts, 0);
+  show();
+  await second.runtime.tick();
+  assert.equal((await second.call('list_panes')).isError, false);
+});
+
+test('#827 新しいペインで起動した常駐は、接続情報を再発行せずに道具の受け付けを始める', async t => {
+  const m = machine(t);
+  const first = await app(t, m);
+  m.startCli();
+  assert.equal(first.runtime.isPaneAccessAllowed(whoOf(m), { definition: AGENT }), true);
+  const before = first.accessText();
+  await first.runtime.tick();
+  assert.equal(first.accessText(), before);
 });

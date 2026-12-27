@@ -143,7 +143,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (owners.get(termId) !== owner || !getPty(termId) || getPty(termId) !== before.pty) return;
     if (runtime?.revisionOf?.(owner.id) !== before.revision) return;
     if (runtime?.isPaneAccessAllowed?.({ residentId: owner.id, ownerToken: owner.token, termId }, { ignoreHold: true }) === false) return;
-    if (issueAccess(owner.id, owner.token, owner.file)) { delete owner.accessPending; owner.reissued = true; runtime?.finishAccessRenewal?.(owner.id, owner.token); }
+    if (issueAccess(owner.id, owner.token, owner.file)) { delete owner.accessPending; owner.live = true; runtime?.finishAccessRenewal?.(owner.id, owner.token); }
   };
   // 起動票とその付属ファイル（結果・ログ・入口の資格情報）を消し、資格情報を失効させる。
   const removeLaunchFiles = (file, token) => {
@@ -193,6 +193,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     let result;
     try { result = readPrivateJson(file + '.result'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (result && result.token !== record.ownerToken) throw new Error('Resident result ownership mismatch');
+    if (result) owners.get(record.termId).resultSeen = true;
     const conversationId = result?.conversationId || config.conversationId || config.sessionId || null;
     if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('Invalid resident conversation');
     return { token: record.ownerToken, termId: record.termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '', agedDefinition: agedDefinitionOf(config),
@@ -358,14 +359,23 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   function forget(id) {
     return handOff([...owners].filter(([, owner]) => owner.id === id).map(([termId]) => termId));
   }
+  // 生存を確かめ、結果を持ち主の印（live。paneOf が受け付けの判断に使う）に残す。
+  // 印は、接続情報を再発行した起動では最後の確認が true の間だけ true。そのほかの起動では、終了が確定するまで付けない。
   async function alive(record) {
     const owner = owners.get(record.termId);
     if (!owner || owner.token !== record.token) return null;
+    let live;
+    try { return (live = await checkAlive(record, owner)); } finally {
+      if (owner.live !== undefined || live === false || live?.exited === true) owner.live = live === true;
+    }
+  }
+  async function checkAlive(record, owner) {
     if (!getPty(record.termId)) return { exited: true, paneLost: true, reason: 'cli-exited' };
     const before = { pty: getPty(record.termId), revision: runtime?.revisionOf?.(owner.id) };
     try {
       const result = readPrivateJson(owner.file + '.result');
       if (result.token !== owner.token) throw new Error('Resident launch ownership mismatch');
+      owner.resultSeen = true;
       // 停止の前に取り直した ID があるあいだは、結果ファイルがその前の ID のままである限り、取り直した ID を優先する（ランナーの次の確認までの間、古い ID で戻さない）。
       let conversationId = result.conversationId;
       if (owner.refreshed) {
@@ -395,6 +405,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       return null;
     } catch (error) {
       if (error.code === 'ENOENT') {
+        // 一度確かめた起動結果が見つからないのは、不明として次の確認へ回す。起動の時間切れは、初回の起動結果を待つ間だけ。
+        if (owner.resultSeen) return null;
         const age = Date.now() - fs.statSync(owner.file).mtimeMs;
         if (age > 30000) return { exited: true, reason: 'launcher-timeout' };
         return null;
@@ -465,8 +477,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         let result = null;
         try { result = readPrivateJson(owner.file + '.result'); } catch (_) { /* まだ書かれていない・読めない */ }
         if (result?.exited) return null;
-        // 接続情報を再発行した起動には起動結果があるため、確かめられない間は受け付けない。初回の起動は、作られるまで生存確認が判断する。
-        if (owner.reissued && result?.token !== owner.token) return null;
+        // 生存確認の印がある起動は、最後の確認が true で、起動結果を確かめられる間だけ受け付ける。
+        if (owner.live !== undefined && (!owner.live || result?.token !== owner.token)) return null;
         return termId;
       }
       return null;

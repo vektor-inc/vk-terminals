@@ -2212,3 +2212,29 @@ for (const [label, interrupt] of [
     assert.equal(h.result().notices, 0);
   });
 }
+
+// 起動の失敗が上限に達したペインの固定は、終了が確定した場合だけ外す。
+for (const [label, probe, held] of [
+  ['true', () => true, true],
+  ['null', () => null, true],
+  ['例外', () => { throw new Error('result file unreadable'); }, true],
+  ['false', () => false, false],
+  ['exited', () => ({ exited: true, reason: 'cli-exited' }), false],
+]) {
+  test(`#827 上限に達したペインの固定は、生存確認が ${label} のとき${held ? '保つ' : '外す'}`, async () => {
+    let outcome = null;
+    let f;
+    f = await switching({ overrides: { alive: async () => (outcome ? outcome() : f?.state.live ?? true) } });
+    f.state.seen = false;
+    f.state.live = false;
+    f.state.failAll = true;
+    await tick(f.runtime);
+    f.state.live = true;
+    for (let i = 0; i < 8; i += 1) await tick(f.runtime);
+    assert.equal(f.view().status, 'error');
+    assert.equal(f.runtime.handoff.isHolding('1'), true);
+    outcome = probe;
+    await tick(f.runtime);
+    assert.equal(f.runtime.handoff.isHolding('1'), held);
+  });
+}

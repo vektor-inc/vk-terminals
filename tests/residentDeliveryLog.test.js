@@ -387,3 +387,45 @@ test('添付の確認を待つ間にほかのスレッドが保存されても�
   await pumping;
   assert.deepEqual(summary(f.lines()), [['deferred', posted.thread, 'unknown', 'mark-save-failed']]);
 });
+
+const outcomes = f => f.lines().map(line => [line.outcome, line.reason]);
+
+for (const [label, reason] of [['同じ理由', 'busy'], ['違う理由', 'starting']]) {
+  test(`停止の前の発言を取り下げても、再開後の発言の見送り（${label}）は残り、届いたら解消を 1 回記録する`, async t => {
+    const f = await roomFixture(t, { gate: { ok: false, reason: 'busy' } });
+    await f.room.pump();
+    f.state.stops += 1;
+    await f.room.post({ author: { kind: 'human' }, threadId: f.thread, text: '@見回り役 再開後の依頼です' });
+    f.state.gate = { ok: false, reason };
+    await f.room.pump();
+    f.state.gate = { ok: true };
+    await f.room.pump();
+    await f.room.pump();
+    assert.deepEqual(outcomes(f), [['deferred', 'busy'], ...(reason === 'busy' ? [] : [['deferred', reason]]), ['dropped', 'recipient-stopped'], ['resolved', undefined]]);
+  });
+}
+
+test('停止の前の発言だけを見送っていたときは、取り下げのあと解消を記録しない', async t => {
+  const f = await roomFixture(t, { gate: { ok: false, reason: 'busy' } });
+  await f.room.pump();
+  f.state.stops += 1;
+  await f.room.post({ author: { kind: 'human' }, threadId: f.thread, text: '@見回り役 再開後の依頼です' });
+  f.state.gate = { ok: true };
+  await f.room.pump();
+  assert.deepEqual(outcomes(f), [['deferred', 'busy'], ['dropped', 'recipient-stopped']]);
+});
+
+test('分けて届けるときは、届いた分で解消を記録し、残りの見送りは改めて記録する', async t => {
+  const f = await roomFixture(t, { gate: { ok: false, reason: 'busy' } });
+  // 1 回の配達に入りきらない長さの発言を足して、2 回に分ける。
+  for (const mark of ['あ', 'い']) assert.equal((await f.room.post({ author: { kind: 'human' }, threadId: f.thread, text: `@見回り役 ${mark.repeat(2600)}` })).ok, true);
+  await f.room.pump();
+  f.state.gate = { ok: true };
+  await f.room.pump(); // 一部が届く。
+  f.state.gate = { ok: false, reason: 'busy' };
+  await f.room.pump();
+  f.state.gate = { ok: true };
+  await f.room.pump();
+  await f.room.pump();
+  assert.deepEqual(outcomes(f), [['deferred', 'busy'], ['resolved', undefined], ['deferred', 'busy'], ['resolved', undefined]]);
+});

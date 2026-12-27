@@ -108,7 +108,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     // 動いていない状態へ移ったら、生存の確認は無効にする。
     if (status !== 'running') entry.liveConfirmed = false;
   }
-  // needsRestart（入力枠を待たず、次の調停で起動し直す印）を書く箇所: retry（立てる・既に立っていれば保つ）、tick の生存確認の失敗（立てる。起動の失敗が上限に達したペインでは、受け付けを止める印になる）、
+  // needsRestart（入力枠を待たず、次の調停で起動し直す印）を書く箇所: retry（立てる・既に立っていれば保つ）、tick の生存確認の失敗（立てる）、
   // start の catch（旧 CLI を終了したあとの失敗・取り消しで立てる）。下ろすのは、start の成功（改訂が変わっても起動したペインを使う場合を含む）と、停止の完了（settle・setStopped の停止）だけ。
   // keepStopFailure: 定義の保存（内容を変えた保存・同じ内容での保存）による呼び出し。停止を求められていて、ペインが残り、前回の終了に失敗している
   // （理由が stop-failed）あいだは、停止のやり直しが続いているため状態と理由を保つ（保存で「停止中」に戻さず、次の失敗で同じ案内を繰り返さない）。
@@ -211,6 +211,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
         // 旧 CLI の終了を確定する直前に呼ばれる。終了すると決まったら、この起動の道具の受け付けを止める。
         beforeTerminate: () => {
           if (handoffRun && handoffRun.beforeStop(token, definitionHash(agent)) !== true) return false; // 候補が使う定義の指紋も、候補の保存と同じ遷移で残す
+          // 新しいペインでは持ち主がすでにこの起動に切り替わっていて、終了する CLI が無いため、受け付けは止めない。
+          if (entry.token === token) return true;
           entry.stoppingToken = entry.token;
           entry.accessHold = true; // 停止できず同じ CLI が残ったときは、生存を確かめて接続情報を更新してから受け付ける。
           entry.accessEpoch += 1;
@@ -765,16 +767,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
           }
           if (entry.record.termId && !entry.record.stopped && entry.record.failures >= MAX_FAILURES) {
             // 起動の失敗が上限に達したペインでも、CLI の生存を確かめる（回数と異常の表示は変えず、起動し直さない）。
-            // 生きていれば接続情報の保留が解け、終了していれば受け付けを止める。固定した入力先は、CLI が終了したと確かめるまで保つ。
+            // 確かめた結果は、接続情報の保留の解除と受け付けの判断に使われる。固定した入力先は、CLI が終了したと確かめるまで保つ。
             const token = entry.token;
-            const revision = entry.revision;
             let live = null;
             try { live = await alive({ ...entry.record, token }); } catch (error) { console.warn('Resident liveness check:', error.message); }
             if (closed || !entry.desired || entry.record.stopped || entry.token !== token) return;
-            if (live === false || live?.exited === true) {
-              if (entry.revision === revision) entry.needsRestart = true;
-              if (steps?.isPinned(entry)) steps.confirmCliGone(entry);
-            }
+            if ((live === false || live?.exited === true) && steps?.isPinned(entry)) steps.confirmCliGone(entry);
           }
           if (steps && await steps.step(entry)) return; // 引き継ぎが進んだ回は、通常の調停へ進まない。
           await settle(entry);

@@ -16,7 +16,7 @@ const identifier = value => (typeof value === 'string' && value ? value.replace(
  */
 function createResidentDeliveryLog(dataDir, { maxBytes, fsImpl, now = Date.now } = {}) {
   const write = createJsonlLog(path.join(dataDir, FILE_NAME), { maxBytes, fsImpl, label: 'resident delivery' });
-  const pending = new Map(); // 見送り中の常駐・スレッドごとの、最後に観測した理由と、見送りを一度でも書けたか。
+  const pending = new Map(); // 見送り中の常駐・スレッドごとの、最後に観測した理由と停止回数、見送りを一度でも書けたか。
   const keyOf = (kind, resident, thread) => `${kind}\n${resident}\n${thread || ''}`;
   const entryOf = (kind, resident, thread, outcome, reason, detail) => ({ time: new Date(now()).toISOString(), kind, resident: identifier(resident), thread: identifier(thread), outcome, reason: code(reason), detail: code(detail) });
   const append = entry => {
@@ -24,19 +24,21 @@ function createResidentDeliveryLog(dataDir, { maxBytes, fsImpl, now = Date.now }
     catch (error) { console.warn('resident delivery log failed:', error.message); return false; } // 記録の失敗で配達を止めない。
   };
   // 届けないと決まった・確かめられない（このあと自動では送らない）。
-  const finish = outcome => (kind, resident, thread, reason, detail) => {
-    pending.delete(keyOf(kind, resident, thread));
+  // before は、停止の前に受け付けた項目だけを取り下げたときの停止回数の境界。その回数以降に観測した見送りは残す。
+  const finish = outcome => (kind, resident, thread, reason, detail, before) => {
+    const key = keyOf(kind, resident, thread);
+    if (before === undefined || !(pending.get(key)?.stops >= before)) pending.delete(key);
     append(entryOf(kind, resident, thread, outcome, reason, detail));
   };
   return {
-    deferred(kind, resident, thread, reason, detail) {
+    deferred(kind, resident, thread, reason, detail, stops) {
       const key = keyOf(kind, resident, thread);
       const signature = `${reason}\n${detail || ''}`;
       const known = pending.get(key);
-      if (known?.signature === signature) return;
+      if (known?.signature === signature) { known.stops = stops; return; }
       // 追記の成否にかかわらず理由を覚える（書けない間、同じ理由を周期ごとに書き直さない）。
       const written = append(entryOf(kind, resident, thread, 'deferred', reason, detail));
-      pending.set(key, { signature, written: written || known?.written === true });
+      pending.set(key, { signature, stops, written: written || known?.written === true });
     },
     unconfirmed: finish('unconfirmed'),
     dropped: finish('dropped'),

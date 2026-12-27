@@ -147,7 +147,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       const remaining = keys
         ? (dirty.get(threadId) || cache.get(threadId))?.deliveries.some(item => keys.includes(item.key) && item.state === 'unread')
         : summaries.get(threadId)?.unread.some(item => item.to === id && isDeliverable(item, mark));
-      if (remaining) log.deferred('delivery', id, threadId, reason, detail);
+      if (remaining) log.deferred('delivery', id, threadId, reason, detail, mark);
     }
   }
   function updateDelayCounts() {
@@ -1105,6 +1105,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       const next = clone(base);
       const at = now();
       let changed = 0;
+      let droppedOther = false; // 停止より前の項目の取り下げ以外で、取り下げたか。
       const finished = new Map(); // 記録へ残す結果（届いた・確かめられない・取り下げ）。
       const deliverableAt = typeof selector.deliverableAt === 'function' ? selector.deliverableAt() : selector.deliverableAt; // 順番が来た時点の停止回数
       const staleBelow = typeof selector.staleBelow === 'function' ? selector.staleBelow() : selector.staleBelow; // 順番が来た時点の停止回数
@@ -1121,6 +1122,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
         }
         // 配達の途中で一時停止があった分は、未読へ戻さない（再開後に届けない）。
         if (target === 'unread' && selector.pauseMark !== undefined && selector.pauseMark !== pauseMarkOf(threadId)) { target = 'dropped'; targetReason = 'thread-stopped'; }
+        if (target === 'dropped' && targetReason !== 'recipient-stopped') droppedOther = true;
         NoReply.transition(item, target, { observation: next.messages[item.seq - 1]?.author.kind === 'human' ? observation : undefined });
         if (targetReason) item.reason = targetReason; else delete item.reason;
         if (item.state !== 'unread' && item.state !== 'sending') item.doneAt = at; else delete item.doneAt;
@@ -1138,7 +1140,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       announce(threadId);
       for (const [outcome, why] of finished) {
         if (outcome === 'delivered') log.resolved('delivery', selector.to, threadId);
-        else log[outcome]('delivery', selector.to, threadId, why);
+        // 停止の前の項目だけを取り下げたときは、再開後に記録した見送りを残す。
+        else log[outcome]('delivery', selector.to, threadId, why, undefined, outcome === 'dropped' && !droppedOther ? staleBelow : undefined);
       }
       return changed;
     });

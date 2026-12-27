@@ -707,10 +707,10 @@
         if (!composer) return;
         revealSeq = message.seq;
         composer.writeTo(message.replyName);
-        // キーボードが出たままの低い画面では、範囲が縮まず位置が合わないため、ここで質問の末尾を見せる。
+        // キーボードが出たままだと範囲が縮まず位置が合わないため、質問の本文が隠れていればここで見せる。
         // 端末によっては押した時点でボタンへフォーカスが移るため、入力欄にフォーカスがあったかは見ない。
-        var bubble = viewport && viewport.scale <= 1.01 && viewport.height <= 200 && write.closest(".mroom-message").querySelector(".mroom-bubble");
-        if (bubble) bubble.scrollIntoView({ block: "end" });
+        var bubble = viewport && viewport.scale <= 1.01 && write.closest(".mroom-message").querySelector(".mroom-bubble");
+        if (bubble) bubble.scrollIntoView({ block: "nearest" });
       });
       write.dataset.action = "write";
       actions.append(write);

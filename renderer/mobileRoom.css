@@ -44,10 +44,10 @@ body.mroom-open { overflow: hidden; }
 .mroom-scroll { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 10px; }
 .mroom-scroll > * { flex: none; }
 /* 見える高さが足りないときは、箱が縮んで中をスクロールする。 */
-.mroom-foot { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 12px; border-top: 1px solid var(--card-border); background: var(--card); }
+.mroom-foot { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px; border-top: 1px solid var(--card-border); background: var(--card); }
 .mroom-foot[hidden] { display: none; }
-/* 入力欄がある間は、案内の帯より先に縮み、入力欄が広がった送信の行（上の余白 14px と下のフォーカスの枠 4px、境界線を含む）は残す。 */
-.mroom-foot:has(.mroom-compose) { flex-shrink: 100; min-height: calc(max(48px, min(120px, calc(100cqh - 116px))) + 19px); padding-block: 0; }
+/* 入力欄がある間は、ほかより先に縮む。残す高さは「入力欄がある会話の画面の下限」で決める。 */
+.mroom-foot:has(.mroom-compose) { flex-shrink: 100; padding-block: 0; }
 .mroom-foot p { margin: 0; line-height: 1.5; }
 .mroom-foot-warning { font-size: 14px; color: var(--waiting); }
 .mroom-foot .mroom-foot-hint { margin-top: 8px; font-size: 12px; color: var(--muted); }
@@ -59,7 +59,7 @@ body.mroom-open { overflow: hidden; }
 /* 返事の入力欄
    ========================================================================== */
 /* 上下の余白は、箱ではなくここで取る。箱に余白があると、固定した送信の行の位置がずれる。 */
-.mroom-compose { display: flex; flex-direction: column; gap: 10px; padding-block: 14px; }
+.mroom-compose { display: flex; flex-direction: column; gap: var(--compose-gap); padding-block: var(--compose-pad); }
 /* 常駐が多くても、会話の表示域を残す。内側の余白は、フォーカスの枠が切れないためのもの。 */
 .mroom-to { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-height: 104px; margin: -4px; padding: 4px; overflow-y: auto; }
 .mroom-to[hidden] { display: none; }
@@ -74,41 +74,91 @@ body.mroom-open { overflow: hidden; }
 .mroom-compose-row { position: sticky; inset-block: 4px; display: flex; align-items: flex-end; gap: 8px; background: var(--card); box-shadow: 0 0 0 4px var(--card); }
 /* 文字を 16px より小さくすると、iOS がフォーカスで画面を拡大する。 */
 .mroom-input { flex: 1; min-width: 0; height: 48px; min-height: 48px; max-height: 120px; padding: 11px 12px; border: 1px solid #8b949e; border-radius: 10px; background: #0d0f13; color: var(--fg); font: inherit; font-size: 16px; line-height: 1.5; resize: none; }
-/* 画面が低いときは、入力欄が広がる上限を下げる。116px は、見出し・帯・一覧の余白と、送信の行の上の余白と下の枠の分。 */
-.mroom-input { max-height: max(48px, min(120px, calc(100cqh - 116px))); }
 .mroom-send { flex: none; min-width: 66px; min-height: 48px; padding: 10px 14px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent); color: #fff; font-size: 14px; font-weight: 700; line-height: 1.3; white-space: nowrap; cursor: pointer; }
 .mroom-send[aria-disabled="true"] { border-color: #606c7c; background: #2a2f37; color: #adbac7; cursor: default; }
 .mroom-hint { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 
+/* 入力欄がある会話の画面の下限
+   ========================================================================== */
+/*
+ * どの高さでも、送信の行、失敗の文の 1 行目と帯の 1 行、本文の最後の 1 行、宛先と案内の順に高さを使う。
+ * 部品の高さは変数に持ち、入力欄の上限と下部の箱が残す高さを同じ値から求める。:where() は、後の低い画面の指定で上書きするためのもの。
+ * 変数を画面の箱ではなく子に持たせるのは、コンテナクエリがコンテナ自身には効かないため。
+ */
+.mroom:where(:has(> .mroom-foot:not([hidden]) > .mroom-compose)) > * {
+  --head-height: 58px; /* 題が 2 行の見出し */
+  --scroll-pad: 10px;
+  --banner-pad: 10px;
+  --banner-line: 20.8px;
+  --banner-room: 0px; /* 帯の 1 行の分。帯があるときだけ取る。 */
+  --compose-pad: 14px;
+  --compose-gap: 10px;
+  --status-line: 19.5px;
+  --status-room: 0px; /* 失敗の文の 1 行の分。文があるときだけ取る。 */
+  --status-reserve: var(--status-room); /* 入力欄の上限を決めるときに空けておく分 */
+  --input-min: 48px;
+  /* 21px は本文の 1 行が読める高さ、5px は下部の箱の境界線と送信の行の下の枠の分。 */
+  --reply-row-max: max(var(--input-min), min(120px, calc(100cqh - var(--head-height) - var(--banner-room) - var(--scroll-pad) * 2 - 21px - var(--compose-pad) - var(--status-reserve) - 5px)));
+}
+.mroom:where(:has(> .mroom-banner:not([hidden]))) > * { --banner-room: calc(var(--banner-pad) + var(--banner-line)); }
+.mroom:where(:has(> .mroom-foot:not([hidden]) .mroom-send-status:not(:empty))) > * { --status-room: calc(var(--status-line) + var(--compose-gap)); }
+/* 帯と失敗の文の両方があるときは、226px に満たないと余白が入りきらないため、帯と会話の余白を高さに合わせて詰める。 */
+.mroom:where(:has(> .mroom-banner:not([hidden])):has(> .mroom-foot:not([hidden]) .mroom-send-status:not(:empty))) > * {
+  --scroll-pad: clamp(0px, calc((100cqh - 197px) / 3), 10px);
+  --banner-pad: var(--scroll-pad);
+}
+.mroom:where(:has(> .mroom-foot:not([hidden]) > .mroom-compose)) > .mroom-banner { min-height: calc(var(--banner-pad) + var(--banner-line)); padding-block: var(--banner-pad); line-height: var(--banner-line); }
+.mroom:where(:has(> .mroom-foot:not([hidden]) > .mroom-compose)) > .mroom-scroll { min-height: calc(var(--scroll-pad) * 2 + 21px); padding-block: var(--scroll-pad); }
+.mroom:where(:has(> .mroom-foot:not([hidden]) > .mroom-compose)) > .mroom-foot { min-height: calc(var(--reply-row-max) + var(--compose-pad) + var(--status-room) + 5px); }
+.mroom-compose .mroom-input { max-height: var(--reply-row-max); }
+/*
+ * 質問の末尾に合わせたとき、吹き出しの下の余白と枠に隠れず、本文の最後の行が残るようにする。
+ * 会話の余白が 10px なら 8px、余白が無ければ吹き出しの下の余白と枠の分（-13px）になる。
+ */
+.mroom:where(:has(> .mroom-foot:not([hidden]) > .mroom-compose)) .mroom-message .mroom-bubble { scroll-margin-bottom: calc(var(--scroll-pad) * 2.1 - 13px); }
+
 /* 見える高さが低いとき（小さい端末でキーボードを出したときなど）
    ========================================================================== */
-/* 長い題が本文を押し出さないように、入力欄がある会話の画面は題を 2 行で打ち切る。キーボードのない横向き（568×320）は対象にしない。 */
+/*
+ * 箱が縮むときは、失敗の文を宛先より先に見せる。宛先が 2 段・返事が 6 行・帯あり・80 文字の題では、501px でも箱の中のスクロールが要る。
+ * 520px 以上では要らないため、宛先が先の並びのままにする。
+ */
+@container mroom (max-height: 519px) {
+  .mroom-foot .mroom-send-status { order: -1; }
+}
+/*
+ * 長い題が本文を押し出さないように、入力欄がある会話の画面は題を 2 行で打ち切る。帯も失敗の文も無いキーボードなしの横向き（568×320）は対象にしない。
+ * 帯か失敗の文があると、80 文字の題は 399px まで見出しに収まらないため、範囲を広げる。
+ */
+.mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) .mroom-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--title-lines, none); overflow: hidden; }
 @container mroom (max-height: 319px) {
-  .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) .mroom-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .mroom > * { --title-lines: 2; }
+}
+@container mroom (max-height: 399px) {
+  .mroom:where(:has(> .mroom-banner:not([hidden])), :has(> .mroom-foot:not([hidden]) .mroom-send-status:not(:empty))) > * { --title-lines: 2; }
 }
 
 /* 見える高さがごく低いとき（横向きでキーボードを出したときなど）
    ========================================================================== */
-/* 入力欄がある会話の画面だけを詰める。高さは、送信の行、失敗の文と帯の 1 行ずつ、本文の 1 行、宛先と案内の順に使う。 */
+/* 入力欄がある会話の画面は、見出し・帯・会話・下部の箱の余白を詰める。 */
 @container mroom (max-height: 200px) {
+  .mroom:where(:has(> .mroom-foot:not([hidden]) > .mroom-compose)) > * {
+    --head-height: 45px;
+    --scroll-pad: 0px;
+    --banner-pad: 0px;
+    --banner-line: 17px;
+    --compose-pad: 4px;
+    --compose-gap: 4px;
+    --status-line: 17px;
+    /* 失敗の文が出たときに入力欄が縮まないように、文が無い間も空けておく。 */
+    --status-reserve: calc(var(--status-line) + var(--compose-gap));
+    --input-min: 44px;
+  }
   .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-head { min-height: 44px; padding-block: 0; }
   .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) .mroom-title { line-height: 22px; }
-  .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-banner { min-height: 17px; padding-block: 0; line-height: 17px; }
-  /* 21px は、本文の 1 行が読める高さ。 */
-  .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-scroll { min-height: 21px; padding-block: 0; }
-  /* 入力欄の上限。下部の箱が残す高さもここから決め、足りない分は帯の 2 行目以降から縮める。 */
-  .mroom-foot { --reply-row-max: max(44px, min(120px, calc(100cqh - 96px))); }
-  .mroom-banner:not([hidden]) ~ .mroom-foot { --reply-row-max: max(44px, calc(100cqh - 113px)); }
-  /* 9px は送信の行の上下の枠と境界線、30px はそれに失敗の文の 1 行を足した高さ。 */
-  .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-foot { min-height: calc(var(--reply-row-max) + 9px); }
-  .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-foot:has(.mroom-send-status:not(:empty)) { min-height: calc(var(--reply-row-max) + 30px); }
-  .mroom-foot .mroom-compose { gap: 4px; padding-block: 4px; }
-  /* 失敗の文は、宛先より先に見せる。 */
-  .mroom-foot .mroom-send-status { order: -1; line-height: 17px; }
-  .mroom-compose .mroom-input { min-height: 44px; max-height: var(--reply-row-max); padding-block: 9px; }
-  .mroom-compose .mroom-send { min-height: 44px; }
-  /* 質問の末尾に合わせたとき、吹き出しの下の余白と枠ではなく、本文の最後の行が残るようにする。 */
-  .mroom-message .mroom-bubble { scroll-margin-bottom: -13px; }
+  .mroom-foot .mroom-send-status { line-height: var(--status-line); }
+  .mroom-compose .mroom-input { min-height: var(--input-min); padding-block: 9px; }
+  .mroom-compose .mroom-send { min-height: var(--input-min); }
 }
 
 /* 157px（見出し 45px・帯 17px・下部の箱 74px・本文 21px）に満たないと、帯と失敗の文と本文は同時に入らない。 */

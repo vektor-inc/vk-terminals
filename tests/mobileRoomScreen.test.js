@@ -2517,11 +2517,12 @@ test('返事: 「返事を書く」で開いた場合も、吹き出しの末尾
   const { ui, shown, resize } = await openQuestion(t, 900);
   ui.$('[data-action="write"]').click();
   resize(400);
-  assert.deepEqual(shown, [['mroom-bubble', 'end']]);
+  assert.deepEqual(shown, [['mroom-bubble', 'nearest'], ['mroom-bubble', 'end']]);
 });
 
 // 端末によっては、click の前にボタンへフォーカスが移り、入力欄のフォーカスが外れる（issue #826）。
-test('返事: キーボードが出たままの低い画面で、ボタンへフォーカスが移ってから「返事を書く」を押しても、吹き出しの末尾に合わせる', async t => {
+// nearest は、本文の最後の行が見えていれば動かさず、隠れていれば最小限だけ動かす。画面の高さでは分けない。
+test('返事: キーボードが出たままの画面で、ボタンへフォーカスが移ってから「返事を書く」を押しても、隠れた吹き出しを見せる', async t => {
   const { ui, shown, resize } = await openQuestion(t, 900);
   ui.input().focus();
   resize(175);
@@ -2530,7 +2531,7 @@ test('返事: キーボードが出たままの低い画面で、ボタンへフ
   assert.equal(ui.document.activeElement, write);
   assert.deepEqual(shown, []);
   write.click();
-  assert.deepEqual(shown, [['mroom-bubble', 'end']]);
+  assert.deepEqual(shown, [['mroom-bubble', 'nearest']]);
   // 押した質問が返事先として残り、さらに縮んでも末尾に合わせる。
   resize(140);
   assert.equal(shown.length, 2);
@@ -2994,6 +2995,7 @@ for (const [name, answer] of OUTCOMES) {
     let finish;
     ui.server.write = route => (route === 'post' ? new Promise(resolve => { finish = resolve; }) : [200, { recipients: [], count: 0 }]);
     ui.$('[data-action="write"]').click();
+    shown.length = 0; // 押した直後の移動は数えず、範囲が縮んだときの移動だけを見る。
     resize(400);
     assert.equal(shown.length, 1);
     ui.type('@ミナト はい');

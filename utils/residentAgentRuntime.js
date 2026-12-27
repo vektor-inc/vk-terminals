@@ -80,7 +80,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   // 入口（#732）が受け付けた要求を、あとの照合で見分けるための認可の改訂番号（accessEpoch）。「いま許可されているか」ではなく、
   // 「受け付けた時から一度も無効になっていないか」を照合できるよう、許可が途切れうる操作のたびに進める。進める操作:
-  // 持ち主のトークンの変更・起動し直しの要求が立つこと（trackAccess の setter）・定義の変更や削除（setDesired）・停止と再開の保存（setStopped）・起動し直しの停止の開始（beforeTerminate）・定義の読み取りの結果（observeDefinitions: 失敗、定義の内容の変更・欠落）・アプリの終了（close）。
+  // 持ち主のトークンの変更・起動し直しの要求が立つこと（trackAccess の setter）・定義の変更や削除（setDesired）・停止と再開の保存（setStopped）・起動し直しの停止の開始（beforeTerminate）・アダプターが受け付けを止めたこと（advanceAccessEpoch）・定義の読み取りの結果（observeDefinitions: 失敗、定義の内容の変更・欠落）・アプリの終了（close）。
   // 状態が変わっていない保存・再確認では進めない（正当な送信が途中で unconfirmed にならない）。
   function trackAccess(entry) {
     let token = entry.token;
@@ -730,6 +730,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     observeDefinitions,
     /** 停止後に同じ CLI のまま再開して、生存確認と接続情報の更新が済むのを待っているか（アダプターが、更新するかの判断に使う）。 */
     isAccessHeld: (id, token) => { const entry = entries.get(id); return !!entry && entry.accessHold === true && entry.token === token; },
+    /** 受け付けを止めたら認可の改訂番号を進める（定義・ペイン・所有トークンが、いまのものと一致する場合）。 */
+    advanceAccessEpoch(id, token, termId) { const entry = entries.get(id); if (entry && entry.token === token && String(entry.record.termId) === String(termId)) entry.accessEpoch += 1; },
     /** 接続情報の更新が済んだ。以後の新しい要求だけを受け付ける。 */
     finishAccessRenewal(id, token) { const entry = entries.get(id); if (entry && entry.token === token) entry.accessHold = false; },
     /** 常駐の改訂番号（停止・編集などで増える）。長い待ちの前後で、同じ状態のままかを確かめるために使う。 */

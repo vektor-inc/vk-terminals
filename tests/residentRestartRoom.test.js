@@ -4,7 +4,7 @@
 // 「アプリの起動し直し」は、同じデータフォルダ・同じペインのまま、本体の側をすべて作り直して表す。
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -84,18 +84,18 @@ async function app(t, m) {
     },
     getStates: () => [{ termId: '2', engine: 'claude', displayTitle: '作業', status: 'idle' }], isOpen: id => id === '2' || m.panes.has(id), isResident: () => false,
     send: async () => ({ result: 'delivered' }), socketDirectory: m.sockets,
-    room: { post: args => room.post(args), readForResident: (...args) => room.readForResident(...args), listForResident: (...args) => room.listForResident(...args) },
+    room: { post: async args => { await m.beforePost?.(); return room.post(args); }, readForResident: (...args) => room.readForResident(...args), listForResident: (...args) => room.listForResident(...args) },
   });
   t.after(() => access.close());
   await access.ready;
   const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart: LSTART }], [4243, { pid: 4243, ppid: 4242, lstart: LSTART }]]);
-  adapter = createResidentAdapter({ dataDirectory: m.base, files, paneAccess: access, listProcesses: async () => { m.onListProcesses?.(); return m.processes || processes; },
+  adapter = createResidentAdapter({ dataDirectory: m.base, files, paneAccess: access, listProcesses: async () => { m.onListProcesses?.(); return (await m.listHook?.(processes)) || m.processes || processes; },
     listPtys: () => [...m.panes], getPty: id => m.panes.get(id), getStartupDir: () => m.base,
     createPane: async () => {
       m.panes.set('5', { cwd: m.base, isTmuxPane: true, windowId: '@5', residentToken: null, setResidentToken(value) { this.residentToken = value; } });
       return { termId: '5' };
     },
-    shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async id => { m.panes.delete(id); },
+    shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => { m.onRestoreLifecycle?.(); }, send() {}, stopPane: async id => { m.panes.delete(id); },
     restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate) => {
       configure({});
       await m.onRestart?.();
@@ -533,6 +533,8 @@ test('#827 接続情報を再発行した起動は、起動結果を確かめら
     assert.equal((await second.call('list_panes')).isError, true, String(broken));
   }
   fs.writeFileSync(file, saved, { mode: 0o600 });
+  assert.equal((await second.call('list_panes')).isError, true, '次の生存確認までは止めたまま');
+  await second.runtime.tick();
   assert.equal((await second.call('list_panes')).isError, false);
 });
 
@@ -647,4 +649,162 @@ test('#827 新しいペインで起動した常駐は、接続情報を再発行
   const before = first.accessText();
   await first.runtime.tick();
   assert.equal(first.accessText(), before);
+});
+
+test('#827 復元の 1 回目に確かめた起動結果は、その直後に見つからなくても起動の時間切れにしない', async t => {
+  const { m, first } = await running(t);
+  await first.quit();
+  let show;
+  m.onRestoreLifecycle = () => { show ||= hideResult(m); };
+  const second = await app(t, m);
+  await second.runtime.tick();
+  assert.equal(m.restarts, 0);
+  show();
+  await second.runtime.tick();
+  assert.equal((await second.call('list_panes')).isError, false);
+});
+
+test('#827 要求のときに確かめた起動結果は、そのあと見つからなくても起動の時間切れにしない', async t => {
+  const m = machine(t);
+  const first = await app(t, m);
+  m.startCli();
+  m.restarts = 0;
+  assert.equal((await first.call('list_panes')).isError, false);
+  hideResult(m);
+  await first.runtime.tick();
+  assert.equal(m.restarts, 0);
+});
+
+const settleTurns = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
+// 1 回目のプロセス一覧の取得だけを、release するまで止める。
+function holdFirstList(m, first, later) {
+  let release; let calls = 0;
+  const held = new Promise(resolve => { release = resolve; });
+  m.listHook = async processes => {
+    calls += 1;
+    if (calls > 1) return later(processes);
+    await held;
+    return first(processes);
+  };
+  return { release, calls: () => calls };
+}
+
+for (const [label, earlier, latest, accepted] of [
+  ['先の確認が true で、あとの確認が null', processes => processes, () => table(), false],
+  ['先の確認が null で、あとの確認が true', () => table(), processes => processes, true],
+]) {
+  test(`#827 復元直後の確認と周期の確認は順番に行う（${label}）`, async t => {
+    const { m, first } = await running(t);
+    await first.quit();
+    const hold = holdFirstList(m, earlier, latest);
+    const second = await app(t, m);
+    await settleTurns();
+    assert.equal(hold.calls(), 1, '復元直後の確認が始まっている');
+    const tick = second.runtime.tick();
+    await settleTurns();
+    hold.release();
+    await tick;
+    await settleTurns();
+    assert.equal(!(await second.call('list_panes')).isError, accepted);
+  });
+}
+
+// 通常の起動の持ち主に、生存確認を直接呼ぶ。
+async function directChecks(t) {
+  const { m, first } = await running(t);
+  const record = { termId: '5', token: whoOf(m).ownerToken, engine: 'claude' };
+  return { m, first, record };
+}
+
+test('#827 前の生存確認が例外で終わっても、次の確認は進む', async t => {
+  const { m, first, record } = await directChecks(t);
+  const file = m.ticket() + '.result';
+  const saved = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, '{', { mode: 0o600 });
+  const failed = first.adapter.alive(record);
+  const next = first.adapter.alive(record);
+  await assert.rejects(failed);
+  await assert.rejects(next);
+  fs.writeFileSync(file, saved, { mode: 0o600 });
+  assert.equal(await first.adapter.alive(record), true);
+});
+
+test('#827 持ち主が変わったら前の持ち主の確認を待たず、順番待ちの前の持ち主の確認は結果を返さない', async t => {
+  const { m, first, record } = await directChecks(t);
+  const hold = holdFirstList(m, processes => processes, processes => processes);
+  const held = first.adapter.alive(record);
+  const queued = first.adapter.alive(record);
+  await settleTurns();
+  assert.equal(hold.calls(), 1, '同じ持ち主の確認は順番に始める');
+  const nextOwner = randomUUID();
+  await first.adapter.launch({ agent: AGENT, agents: [AGENT], token: nextOwner, termId: '5', isCurrent: () => true, canRestart: () => true, onPane: () => {} });
+  m.startCli();
+  assert.equal(await first.adapter.alive({ ...record, token: nextOwner }), true);
+  hold.release();
+  assert.equal(await held, null); // 前の起動票は消えているため、不明。
+  assert.equal(await queued, null);
+  assert.equal(hold.calls(), 2, '順番待ちだった前の持ち主の確認は、プロセス一覧を取得しない');
+});
+
+// 投稿の要求を受け付けたあと、保存の前で change を行う。
+async function postAcross(second, m, change) {
+  let failure = null; // 要求の処理の中の失敗は応答に隠れるため、応答のあとで投げ直す。
+  m.beforePost = async () => { m.beforePost = null; try { await change(); } catch (error) { failure = error; } };
+  const posted = await second.call('post_to_room', { text: '受け付け済みの投稿です' });
+  if (failure) throw failure;
+  return posted;
+}
+
+async function reissued(t) {
+  const { m, first } = await running(t);
+  await first.quit();
+  const second = await app(t, m);
+  await second.runtime.tick();
+  return { m, second, who: whoOf(m) };
+}
+
+test('#827 受け付けを止めたら認可の改訂番号を 1 回だけ進め、生存確認が true に戻ったら新しい要求を受け付ける', async t => {
+  const { m, second, who } = await reissued(t);
+  const before = second.runtime.paneAccessEpoch(who, { definition: AGENT });
+  const posted = await postAcross(second, m, async () => {
+    m.processes = table();
+    await second.runtime.tick();
+    assert.equal(second.runtime.paneAccessEpoch(who, { definition: AGENT }), before + 1);
+    await second.runtime.tick();
+    assert.equal(second.adapter.paneOf(who), null);
+    assert.equal(second.runtime.paneAccessEpoch(who, { definition: AGENT }), before + 1);
+    m.processes = null;
+    await second.runtime.tick();
+  });
+  assert.equal(posted.isError, true, posted.text);
+  await useAllTools(second);
+});
+
+for (const [label, broken] of [['起動結果が読めない', '{'], ['起動結果の持ち主が違う', null]]) {
+  test(`#827 要求の確認で${label}ために受け付けを止めたら、認可の改訂番号を 1 回だけ進める`, async t => {
+    const { m, second, who } = await reissued(t);
+    const before = second.runtime.paneAccessEpoch(who, { definition: AGENT });
+    const file = m.ticket() + '.result';
+    const saved = fs.readFileSync(file, 'utf8');
+    const posted = await postAcross(second, m, async () => {
+      fs.writeFileSync(file, broken ?? JSON.stringify({ ...JSON.parse(saved), token: 'other' }), { mode: 0o600 });
+      assert.equal(second.adapter.paneOf(who), null);
+      assert.equal(second.adapter.paneOf(who), null);
+      assert.equal(second.runtime.paneAccessEpoch(who, { definition: AGENT }), before + 1);
+      fs.writeFileSync(file, saved, { mode: 0o600 });
+      assert.equal(second.adapter.paneOf(who), null, '次の生存確認までは止めたまま');
+      await second.runtime.tick();
+    });
+    assert.equal(posted.isError, true, posted.text);
+    await useAllTools(second);
+  });
+}
+
+test('#827 再発行していない起動は、起動結果が読めなくても認可の改訂番号を進めない', async t => {
+  const { m, first } = await running(t);
+  const who = whoOf(m);
+  const before = first.runtime.paneAccessEpoch(who, { definition: AGENT });
+  fs.writeFileSync(m.ticket() + '.result', '{', { mode: 0o600 });
+  assert.equal(first.adapter.paneOf(who), '5');
+  assert.equal(first.runtime.paneAccessEpoch(who, { definition: AGENT }), before);
 });

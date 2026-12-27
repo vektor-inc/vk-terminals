@@ -134,6 +134,17 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (!paneAccess || paneAccess.available?.() !== true) return false;
     try { privateDirectory(path.dirname(file)); paneAccess.issue({ residentId: agentId, ownerToken: token, file: accessFileOf(file) }); return true; } catch (error) { console.warn('Resident pane access:', error.message); return false; }
   };
+  // 起動結果を読み、持ち主のトークンと一致したら、確かめた起動結果の印を付ける。一致しないときの扱いは呼び出し側が決める。
+  const readResult = owner => {
+    const result = readPrivateJson(owner.file + '.result');
+    if (result.token === owner.token) owner.resultSeen = true;
+    return result;
+  };
+  // 受け付けを止める。受け付けていた（live が true の）起動では、止めたときに 1 回だけ認可の改訂番号を進める。
+  const suspendAccess = (owner, termId) => {
+    if (owner.live === true) runtime?.advanceAccessEpoch?.(owner.id, owner.token, termId);
+    owner.live = false;
+  };
   // 入口の資格情報の再発行。起動のとき書けなかったとき・復元のとき（accessPending）と、停止のあと同じ CLI のまま再開したとき（ランタイムが保留中）に、
   // 復元・周期の確認のどちらも、この 1 つの関数で行う（復元は、生存を確かめる前に発行しない）。同じ CLI・同じ持ち主と確かめられたあとで発行し、成功するまでやり直す（CLI は起動し直さない）。
   // 長い待ち（プロセス表の取得）の前に控えた所有者・ペイン・ランタイムの改訂が待ったあとも同じで、現行の定義で許可される状態のときだけ発行する。
@@ -184,16 +195,16 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       // 復元では発行しない。未発行として記録し、生存監視（alive）が、同じ CLI・同じ持ち主を確かめたうえで発行する（CLI は起動し直さない）。
       if (config.paneAccess) owners.get(record.termId).accessPending = true;
     }
+    const restoredOwner = owners.get(record.termId);
     try {
-      const result = readPrivateJson(file + '.result');
+      const result = readResult(restoredOwner);
       if (result.token === record.ownerToken && !result.exited) await restoreLifecycle(record.termId, result.pid);
     } catch (error) {
       console.warn('Resident lifecycle restoration:', error.message);
     }
     let result;
-    try { result = readPrivateJson(file + '.result'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    try { result = readResult(restoredOwner); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (result && result.token !== record.ownerToken) throw new Error('Resident result ownership mismatch');
-    if (result) owners.get(record.termId).resultSeen = true;
     const conversationId = result?.conversationId || config.conversationId || config.sessionId || null;
     if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('Invalid resident conversation');
     return { token: record.ownerToken, termId: record.termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '', agedDefinition: agedDefinitionOf(config),
@@ -309,7 +320,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (record.engine !== 'codex' || !runtime) return;
     try {
       let result = null;
-      try { result = readPrivateJson(owner.file + '.result'); } catch { /* 結果ファイルが無い・読めないときは取り直せない。 */ }
+      try { result = readResult(owner); } catch { /* 結果ファイルが無い・読めないときは取り直せない。 */ }
       if (!result || result.token !== owner.token || result.exited || !Number.isInteger(result.pid) || !result.lstart) return;
       const id = await withinLimit(async () => {
         const process = (await listProcesses()).get(result.pid);
@@ -361,21 +372,27 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   }
   // 生存を確かめ、結果を持ち主の印（live。paneOf が受け付けの判断に使う）に残す。
   // 印は、接続情報を再発行した起動では最後の確認が true の間だけ true。そのほかの起動では、終了が確定するまで付けない。
+  // 同じ起動の生存確認は順番に行う（前の確認が終わってから次を始める）。順番が来たときに持ち主が変わっていれば、確認しない。
   async function alive(record) {
     const owner = owners.get(record.termId);
     if (!owner || owner.token !== record.token) return null;
-    let live;
-    try { return (live = await checkAlive(record, owner)); } finally {
-      if (owner.live !== undefined || live === false || live?.exited === true) owner.live = live === true;
-    }
+    const turn = Promise.resolve(owner.checking).then(async () => {
+      if (owners.get(record.termId) !== owner) return null;
+      let live;
+      try { return (live = await checkAlive(record, owner)); } finally {
+        if (live === true) { if (owner.live !== undefined) owner.live = true; }
+        else if (owner.live !== undefined || live === false || live?.exited === true) suspendAccess(owner, record.termId);
+      }
+    });
+    owner.checking = turn.catch(() => {});
+    return turn;
   }
   async function checkAlive(record, owner) {
     if (!getPty(record.termId)) return { exited: true, paneLost: true, reason: 'cli-exited' };
     const before = { pty: getPty(record.termId), revision: runtime?.revisionOf?.(owner.id) };
     try {
-      const result = readPrivateJson(owner.file + '.result');
+      const result = readResult(owner);
       if (result.token !== owner.token) throw new Error('Resident launch ownership mismatch');
-      owner.resultSeen = true;
       // 停止の前に取り直した ID があるあいだは、結果ファイルがその前の ID のままである限り、取り直した ID を優先する（ランナーの次の確認までの間、古い ID で戻さない）。
       let conversationId = result.conversationId;
       if (owner.refreshed) {
@@ -397,7 +414,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if ([...processes.values()].some(child => child.ppid === result.pid && !child.stat?.startsWith('Z'))) {
         // 再発行の直前に起動結果を読み直し、同じ起動がまだ終了していないときだけ進める。読めなければ、次の周期で確かめる。
         let latest;
-        try { latest = readPrivateJson(owner.file + '.result'); } catch { return null; }
+        try { latest = readResult(owner); } catch { return null; }
         if (latest.token !== owner.token || latest.exited || latest.pid !== result.pid || latest.lstart !== result.lstart) return null;
         reissuePendingAccess(owner, record.termId, before);
         return true;
@@ -475,10 +492,13 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (owner.id !== residentId || owner.token !== ownerToken || !getPty(termId)) continue;
         // ランナーが CLI の終了を記録した起動は、ペインと持ち主のトークンが残っていても使えない。
         let result = null;
-        try { result = readPrivateJson(owner.file + '.result'); } catch (_) { /* まだ書かれていない・読めない */ }
+        try { result = readResult(owner); } catch (_) { /* まだ書かれていない・読めない */ }
         if (result?.exited) return null;
-        // 生存確認の印がある起動は、最後の確認が true で、起動結果を確かめられる間だけ受け付ける。
-        if (owner.live !== undefined && (!owner.live || result?.token !== owner.token)) return null;
+        // 生存確認の印がある起動は、最後の確認が true の間だけ受け付ける。起動結果を確かめられなければ受け付けを止め、次の生存確認が true になれば戻す。
+        if (owner.live !== undefined) {
+          if (result?.token !== owner.token) suspendAccess(owner, termId);
+          if (!owner.live) return null;
+        }
         return termId;
       }
       return null;

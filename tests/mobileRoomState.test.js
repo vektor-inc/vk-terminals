@@ -410,3 +410,84 @@ test('通知の順番: ペインの通知の取り消しは、スマホ画面の
   await serviceWorker([api, mobile]).click(null);
   assert.deepEqual([api.log.messages, mobile.log.messages], [[], [{ type: 'vkt-cancel-room' }]]);
 });
+
+// ─── 開いている画面が無いときに、通知を続けて押す ───────────────────────────
+function openingWorker() {
+  const open = controlled();
+  const windows = [];
+  const sw = serviceWorker(windows, { openWindow: open.run });
+  return { ...sw, open, windows, urls: () => open.calls.map(call => call.args[0]) };
+}
+
+for (const [label, clicks, messages] of [
+  ['相談ルーム → 相談ルーム', [ROOM, SECOND], [{ type: 'vkt-open-room', thread: ID, seq: 3 }]],
+  ['相談ルーム → 一覧', [ROOM, { roomList: true }], [{ type: 'vkt-open-room', list: true }]],
+  ['ペイン → 相談ルーム', [null, SECOND], [{ type: 'vkt-open-room', thread: ID, seq: 3 }]],
+  ['相談ルーム → ペイン', [ROOM, null], [{ type: 'vkt-cancel-room' }]],
+  ['ペイン → ペイン', [null, null], [{ type: 'vkt-cancel-room' }]],
+  ['相談ルーム → ペイン → 相談ルーム', [ROOM, null, SECOND], [{ type: 'vkt-open-room', thread: ID, seq: 3 }]],
+]) {
+  test(`開いている途中の画面: ${label}の順に押しても 1 枚だけ開き、開き終えた画面へ最後の通知を渡す`, async () => {
+    const sw = openingWorker();
+    const page = pageClient('/', { accepts: true });
+    const done = [];
+    for (const data of clicks) { done.push(sw.click(data)); await turn(); }
+    assert.equal(sw.open.calls.length, 1);
+    assert.deepEqual(page.log.messages, [], '開き終える前は渡さない');
+    sw.open.calls[0].resolve(page);
+    await Promise.all(done);
+    assert.deepEqual([page.log.messages, page.log.navigated, sw.open.calls.length], [messages, [], 1]);
+  });
+}
+
+test('開いている途中の画面: 返事をしなければ、最後に押した移動先の URL で開き直す', async () => {
+  const sw = openingWorker();
+  const page = pageClient('/');
+  const first = sw.click(ROOM);
+  await turn();
+  const second = sw.click(SECOND);
+  await turn();
+  assert.equal(sw.open.calls.length, 1);
+  sw.open.calls[0].resolve(page);
+  await Promise.all([first, second]);
+  assert.deepEqual([page.log.navigated, sw.urls()], [[SECOND_URL], [ROOM_URL]]);
+});
+
+for (const [label, settleFirst] of [['開けた画面が分からない', call => call.resolve(null)], ['開けなかった', call => call.reject(new Error('not allowed'))]]) {
+  test(`開いている途中の画面: ${label}ときは、最後に押した移動先で開く`, async () => {
+    const sw = openingWorker();
+    const first = sw.click(ROOM);
+    await turn();
+    const second = sw.click(SECOND);
+    await turn();
+    settleFirst(sw.open.calls[0]);
+    await turn();
+    assert.deepEqual(sw.urls(), [ROOM_URL, SECOND_URL]);
+    sw.open.calls[1].resolve(null);
+    await Promise.all([first, second]);
+  });
+}
+
+test('開いている途中の画面: 開き終えた後の通知は、また新しく開く', async () => {
+  const sw = openingWorker();
+  const first = sw.click(ROOM);
+  await turn();
+  sw.open.calls[0].resolve(null);
+  await first;
+  const second = sw.click(SECOND);
+  await turn();
+  assert.deepEqual(sw.urls(), [ROOM_URL, SECOND_URL]);
+  sw.open.calls[1].resolve(null);
+  await second;
+});
+
+test('開いている途中の画面: ページが見つかれば、開き終えるのを待たずに前面へ出す', async () => {
+  const sw = openingWorker();
+  sw.click(ROOM);
+  await turn();
+  const page = pageClient('/', { accepts: true });
+  sw.windows.push(page);
+  await sw.click(SECOND);
+  assert.deepEqual([page.log.focused, page.log.messages.map(m => m.seq), sw.open.calls.length], [1, [3], 1]);
+  sw.open.calls[0].resolve(page);
+});

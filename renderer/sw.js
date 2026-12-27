@@ -137,13 +137,39 @@ var lastClick = 0;
 
 function windowClients() { return self.clients.matchAll({ type: "window", includeUncontrolled: true }); }
 
+// 開いている途中の画面。開き終える前に次の通知を押しても、もう 1 枚は開かない。
+var opening = null;
+
+// 新しい画面を開く。開いている途中なら、開き終えた画面（開けなければ null）を reuse へ渡す。
+function openPage(url, isLatest, reuse) {
+  if (!isLatest() || !self.clients.openWindow) return undefined;
+  if (opening) {
+    return opening.then(function (page) {
+      if (!isLatest()) return undefined;
+      return page ? reuse(page) : openPage(url, isLatest, reuse);
+    });
+  }
+  var current = opening = self.clients.openWindow(url)
+    .catch(function () { return null; })
+    .finally(function () { if (opening === current) opening = null; });
+  return current;
+}
+
 // room が null なら、相談ルームの一覧を開く。isLatest は、後から押した通知が無い間だけ true。
 // 通知 1 回の操作で許される focus() / openWindow() は 1 回なので、開いているページがあれば先に前面へ出し、
 // 移動先はその後で渡す。
 function openRoom(room, isLatest) {
   var url = room ? "/?room=" + room.thread + "&seq=" + room.seq : "/?room=list";
   var message = room ? { type: "vkt-open-room", thread: room.thread, seq: room.seq } : { type: "vkt-open-room", list: true };
-  var openNew = function () { return isLatest() && self.clients.openWindow ? self.clients.openWindow(url) : undefined; };
+  var openNew = function () { return openPage(url, isLatest, hand); };
+  var hand = function (client) {
+    return askToOpen(client, message).then(function (accepted) {
+      if (accepted || !isLatest()) return undefined;
+      // 返事をしないページ（更新前から開いたままのもの、止まっているもの）は、移動先の URL で開き直す。
+      if (!client.navigate) return openNew();
+      return client.navigate(url).catch(openNew);
+    });
+  };
   return windowClients().then(function (clientList) {
     if (!isLatest()) return undefined;
     var pages = clientList.filter(function (client) { return "focus" in client && isMobilePage(client); });
@@ -152,13 +178,7 @@ function openRoom(room, isLatest) {
       || pages[0];
     if (!client) return openNew();
     return client.focus().then(function () {
-      if (!isLatest()) return undefined;
-      return askToOpen(client, message).then(function (accepted) {
-        if (accepted || !isLatest()) return undefined;
-        // 返事をしないページ（更新前から開いたままのもの、止まっているもの）は、移動先の URL で開き直す。
-        if (!client.navigate) return openNew();
-        return client.navigate(url).catch(openNew);
-      });
+      return isLatest() ? hand(client) : undefined;
     }, openNew); // 前面に出せなかったときは、新しく開く。
   });
 }
@@ -175,8 +195,7 @@ function openPanes(isLatest) {
         return client.focus();
       }
     }
-    if (self.clients.openWindow) return self.clients.openWindow("/");
-    return undefined;
+    return openPage("/", isLatest, function (page) { page.postMessage({ type: "vkt-cancel-room" }); });
   });
 }
 

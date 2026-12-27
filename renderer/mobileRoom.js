@@ -9,6 +9,16 @@
   var State = window.VKMobileRoomState;
   var card = document.getElementById("room-card");
   var root = document.getElementById("room-view");
+  // ペインの通知が後から押されたら、まだ開いていない移動先は開かない。URL に残した移動先も消す。
+  // 認証切れで止まった後や、始めなかったページでも受け取れるように、下の判定より先に登録する。
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", function (event) {
+      if (!event.data || event.data.type !== "vkt-cancel-room") return;
+      pending = null;
+      if (new URLSearchParams(location.search).has("room")) history.replaceState(history.state, "", "/");
+    });
+    if (navigator.serviceWorker.startMessages) navigator.serviceWorker.startMessages();
+  }
   // 認証切れが先に確定していたら（mobile.js の取得が先に 401 になった場合）、何も始めない。
   // 始めると、認証切れの画面の手前に相談ルームが開き、「再読み込み」を覆う。URL の移動先は残す。
   if (!Model || !State || !card || !root || window.authExpired) return;
@@ -18,6 +28,7 @@
   var UNREGISTERED_INTERVAL = 30000;
   var TIMEOUT = 10000;
   var MOVE_TIMEOUT = 1000; // 戻る移動を出した後、popstate を待つ時間
+  var SHOW_WAIT = 1500; // 前面に出た後、通知の移動先を待って既読を進めない時間
   var API = "/api/resident-room/";
 
   function el(tag, className, text) {
@@ -90,6 +101,7 @@
   var moveTimer = null; // 戻る移動を出して popstate を待つ間（画面の操作を受けない間）は、null でない
   var gone = null; // 削除済みと分かり、離れようとしている会話の ID
   var stopped = false, timer = null, running = false;
+  var showWait = null; // 前面に出た直後の、既読を進めない間は、null でない
   var operated = false; // 直近の履歴の移動より後に、利用者の操作を受けた
   var backGuard = null; // 操作を受けるまでの間、端末の「戻る」を受け取る CloseWatcher
   var threadRows = new Map();
@@ -559,7 +571,13 @@
   }
 
   // 既読を進めるのは、会話が前面にあり、末尾まで見えているときだけ（スクロールの要らない短い会話はそのまま既読）。
+  // 前面に出た直後と、通知の移動先へ向かっている間は、今の会話の既読を進めない。
+  function endShowWait() {
+    clearTimeout(showWait);
+    showWait = null;
+  }
   function markShown(current) {
+    if (showWait !== null || pending) return;
     if (document.visibilityState !== "visible" || talk !== current || !current.thread || !shown || shown.view !== "thread") return;
     if (messageList.parentNode !== scroller || !State.atBottom(scroller)) return;
     markRead(current.id, current.thread.otherCount);
@@ -789,6 +807,8 @@
     }
     pending = null;
     gone = null;
+    // 移動先が決まったので、前面に出た直後の待ちを終える（開いた会話は、すぐ既読にできる）。
+    endShowWait();
     if (target.list) {
       if (!step) push({ view: "list" });
     } else {
@@ -810,6 +830,7 @@
   // 古い発言から末尾までスクロールしたら、既読を進める。
   scroller.addEventListener("scroll", function () { if (talk) markShown(talk); }, { passive: true });
   window.addEventListener("popstate", function () {
+    if (stopped) { history.replaceState(history.state, "", pending ? targetUrl(pending) : "/"); return; }
     operated = false;
     arrive();
   });
@@ -817,21 +838,28 @@
   document.addEventListener("click", function () {
     operated = true;
     syncBackGuard();
+    // 画面の操作は、通知を押さずに戻ったことを示すので、待ちを終えて既読を進める（この操作で画面が移る前に進める）。
+    if (showWait === null) return;
+    endShowWait();
+    if (talk) markShown(talk);
   }, true);
   document.addEventListener("keydown", function (event) {
     // CloseWatcher があるときの Escape は、そちらの close で戻る（ここでも戻ると 2 段になる）。
     if (event.key === "Escape" && !root.hidden && !backGuard) goBack();
   });
+  // 通知を押して戻った場合は、前面に出た直後に移動先が届く。少し待ってから、表示中の会話の既読を進める。
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible" && talk) markShown(talk);
+    endShowWait();
+    if (document.visibilityState !== "visible") return;
+    showWait = setTimeout(function () {
+      showWait = null;
+      if (talk) markShown(talk);
+    }, SHOW_WAIT);
   });
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.addEventListener("message", function (event) {
       var data = event.data;
-      if (!data || stopped) return;
-      // ペインの通知が後から押されたら、まだ開いていない移動先は開かない。
-      if (data.type === "vkt-cancel-room") { pending = null; return; }
-      if (data.type !== "vkt-open-room") return;
+      if (!data || stopped || data.type !== "vkt-open-room") return;
       var target = data.list === true ? { list: true } : State.target(data.thread, data.seq);
       if (!target) return;
       // 受け取ったらすぐ返事をする。いつ移るかは、このページだけが決める。
@@ -840,7 +868,6 @@
       if (port) port.postMessage({ type: "vkt-open-room-accepted" });
       openTarget(target);
     });
-    if (navigator.serviceWorker.startMessages) navigator.serviceWorker.startMessages();
   }
 
   window.VKMobileRoom = {
@@ -851,8 +878,8 @@
       syncBackGuard();
       talk = null;
       // 受け取って、まだ開いていない移動先は URL に残し、「再読み込み」の後に開く。
+      // pending は持ったままにし、出し済みの戻る移動が後から届いたら、着いた段の URL に書き直す。
       if (pending) history.replaceState(history.state, "", targetUrl(pending));
-      pending = null;
       gone = null;
       clearTimeout(moveTimer);
       moveTimer = null;

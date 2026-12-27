@@ -42,7 +42,7 @@ const APP_SCRIPTS = Array.from(APP_HTML.matchAll(/<script src="\/([^"]+)"><\/scr
 const BEFORE_ROOM = APP_SCRIPTS.slice(0, APP_SCRIPTS.indexOf('mobile.js') + 1)
   .map(name => fs.readFileSync(resolveStaticFilePath(ROOT, STATIC_FILES[`/${name}`]), 'utf8'));
 
-function screen(t, { height = 500, content = 500, closeWatcher = false, search = '', app = false, expired = false, list, thread } = {}) {
+function screen(t, { height = 500, content = 500, closeWatcher = false, search = '', step = null, app = false, expired = false, list, thread } = {}) {
   const dom = new JSDOM(app ? APP_HTML.replace(/<script[\s\S]*?<\/script>/g, '') : '<!DOCTYPE html><div id="list"></div><button id="room-card" hidden></button><div id="room-view" hidden></div>',
     { url: `http://localhost/${search}`, runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
@@ -72,10 +72,16 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
     if (ms === 2000 || ms === 30000) { next = callback; api.delay = ms; return 0; }
     // popstate を待つのをやめる処理は、テストが giveUp で呼ぶ（並列実行の遅れで勝手に走らないようにする）。
     if (ms === 1000) { api.giveUp = callback; return -1; }
+    // 前面に出た直後の待ちは、テストが endShowWait で終える。
+    if (ms === 1500) { api.endShowWait = callback; return -2; }
     return ms === 10000 ? 0 : realTimeout(callback, ms);
   };
   const realClear = window.clearTimeout.bind(window);
-  window.clearTimeout = id => { if (id === -1) api.giveUp = null; else realClear(id); };
+  window.clearTimeout = id => {
+    if (id === -1) api.giveUp = null;
+    else if (id === -2) api.endShowWait = null;
+    else realClear(id);
+  };
   const worker = new window.EventTarget();
   Object.defineProperty(window.navigator, 'serviceWorker', { configurable: true, value: worker });
   window.localStorage.setItem('vkt.mobileRoom.read', '{}');
@@ -88,6 +94,8 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
   const startRoom = () => SCRIPTS.forEach(source => window.eval(source));
   // mobile.js は "use strict" で、eval では authExpired や poll がグローバルにならないため、ページと同じ通常のスクリプトとして実行する。
   if (app) BEFORE_ROOM.forEach(source => new vm.Script(source).runInContext(dom.getInternalVMContext()));
+  // 「再読み込み」は、今の段の history.state を保ったまま開き直す。
+  if (step) window.history.replaceState({ vktRoom: step }, '');
   // 認証切れを先に確定させる場合は、呼び出し側が startRoom を呼ぶ。
   if (!expired) startRoom();
 
@@ -189,6 +197,7 @@ test('既読は末尾まで見たときだけ進む。古い発言への移動�
   ui.server.thread = () => [200, { unchanged: true, rev: rev('a') }];
   await ui.tick();
   ui.document.dispatchEvent(new ui.window.Event('visibilitychange'));
+  ui.endShowWait();
   ui.scrollTo(1451);
   assert.equal(ui.read(), 0, '末尾から 49px');
   ui.scrollTo(1452);
@@ -1331,6 +1340,142 @@ test('段の移動: 画像の拡大を閉じる途中で 401 になったら、�
   events.通知A();
   assert.deepEqual(replies(), [1, 2]);
   await release();
+});
+
+// ─── 通知を押して前面に出たときの既読（issue #825）──────────────────────────
+// 会話 A（ID）を末尾まで見た状態で裏に回し、その間に A へ新着が入る。
+async function hiddenWithNewMessage(t, { image = false } = {}) {
+  const ui = screen(t);
+  let count = 2;
+  ui.server.list = () => [200, threadList(count)];
+  ui.server.thread = url => {
+    const id = new URL(url, 'http://localhost').searchParams.get('id');
+    const length = id === ID ? count : 1;
+    const body = page(Array.from({ length }, (_, i) => message(i + 1, `発言 ${i + 1}`, i ? {} : { images: [{ id: IMAGE, name: 'screen.png' }] })),
+      { rev: rev(length === 3 ? 'b' : 'a') });
+    body.thread.id = id;
+    return [200, body];
+  };
+  await ui.openThread();
+  assert.equal(ui.read(), 2);
+  if (image) ui.$('.mroom-image').click();
+  let visibility = 'visible';
+  Object.defineProperty(ui.document, 'visibilityState', { configurable: true, get: () => visibility });
+  ui.setVisibility = value => { visibility = value; ui.document.dispatchEvent(new ui.window.Event('visibilitychange')); };
+  ui.setVisibility('hidden');
+  count = 3;
+  await ui.tick();
+  assert.equal(ui.read(), 2, '裏にある間は進まない');
+  return ui;
+}
+
+test('通知を押さずに戻ったら、少し待ってから表示中の会話の既読を進める', async t => {
+  const ui = await hiddenWithNewMessage(t);
+  ui.setVisibility('visible');
+  await ui.tick();
+  ui.scrollTo(0);
+  assert.equal(ui.read(), 2, '待っている間は、定期更新とスクロールでも進めない');
+  ui.endShowWait();
+  assert.equal(ui.read(), 3);
+});
+
+test('戻ってすぐ画面を操作したら、移る前に表示中の会話の既読を進める', async t => {
+  const ui = await hiddenWithNewMessage(t);
+  ui.setVisibility('visible');
+  ui.$('.mroom-back').click();
+  assert.equal(ui.read(), 3);
+  assert.equal(ui.endShowWait, null);
+  await until(() => ui.view() === 'list', '一覧');
+});
+
+test('待っている間に裏へ回ったら、待ちを取り消して、次に戻ったときに数え直す', async t => {
+  const ui = await hiddenWithNewMessage(t);
+  ui.setVisibility('visible');
+  ui.setVisibility('hidden');
+  assert.equal(ui.endShowWait, null);
+  assert.equal(ui.read(), 2);
+  ui.setVisibility('visible');
+  ui.endShowWait();
+  assert.equal(ui.read(), 3);
+});
+
+for (const [label, target] of [['別の会話', { thread: '00000000-0000-4000-8000-000000000009', seq: 1 }], ['一覧', { list: true }]]) {
+  for (const image of [false, true]) {
+    test(`${image ? '画像の拡大中' : '会話'}に${label}の通知を押して戻ったら、直前の会話の新着は既読にしない`, async t => {
+      const ui = await hiddenWithNewMessage(t, { image });
+      ui.setVisibility('visible');
+      ui.notify(target);
+      await until(() => (target.list ? ui.view() === 'list' : ui.window.history.state?.vktRoom?.thread === target.thread), '移動先');
+      await settle();
+      assert.equal(ui.endShowWait, null, '移動先を開いたら待ちを終える');
+      assert.equal(ui.read(), 2);
+      // 開いた会話は、待たずに既読にする。
+      if (!target.list) assert.equal(JSON.parse(ui.window.localStorage.getItem('vkt.mobileRoom.read'))[target.thread], 1);
+    });
+  }
+}
+
+test('移動先へ戻っている途中に待ちが終わっても、直前の会話の新着は既読にしない', async t => {
+  const ui = await hiddenWithNewMessage(t, { image: true });
+  const back = ui.window.history.back.bind(ui.window.history);
+  ui.window.history.back = () => {};
+  ui.setVisibility('visible');
+  ui.notify({ list: true });
+  ui.endShowWait();
+  await ui.tick();
+  assert.equal(ui.read(), 2);
+  back();
+  await until(() => ui.view() === 'thread', '会話の段');
+  assert.equal(ui.read(), 2);
+});
+
+// ─── 認証切れで残した移動先（issue #825）────────────────────────────────────
+const cancel = ui => ui.worker.dispatchEvent(new ui.window.MessageEvent('message', { data: { type: 'vkt-cancel-room' } }));
+const threadOf = url => {
+  const id = new URL(url, 'http://localhost').searchParams.get('id');
+  const body = page([message(31)]);
+  body.thread.id = id;
+  return [200, body];
+};
+// [始める段, 401 までの出来事, 残る移動先の URL]
+const STOPPED = [
+  ['image', ['通知B'], `?room=${OTHER}&seq=31`],
+  ['thread', ['一覧の通知'], '?room=list'],
+  ['thread', ['‹', '通知B'], `?room=${OTHER}&seq=31`],
+];
+
+for (const model of MODELS) {
+  for (const [start, sequence, search] of STOPPED) {
+    test(`認証切れ（${model}）: ${start} で ${sequence.join(' → ')} → 401 の後に戻る移動が届いても、移動先の URL を保ち、開き直すと開く`, async t => {
+      const { ui, events, release } = await moves(t, start, model);
+      for (const name of [...sequence, '401']) await events[name]();
+      assert.equal(ui.window.location.search, search);
+      await release();
+      assert.equal(ui.window.location.search, search);
+      const reloaded = screen(t, { search, step: ui.window.history.state?.vktRoom, thread: threadOf });
+      if (search === '?room=list') await until(() => reloaded.view() === 'list' && reloaded.$('.mroom-thread'), '一覧');
+      else await until(() => reloaded.window.history.state.vktRoom?.thread === OTHER && reloaded.bubbles().length === 1, '会話');
+      assert.equal(reloaded.$('#room-view').hidden, false);
+      assert.equal(reloaded.window.location.search, '');
+    });
+
+    for (const [when, order] of [['届く前', ['cancel', 'release']], ['届いた後', ['release', 'cancel']]]) {
+      test(`認証切れ（${model}）: ${start} で ${sequence.join(' → ')} → 401 の後、戻る移動が${when}にペインの通知を押したら、移動先を残さない`, async t => {
+        const { ui, events, release } = await moves(t, start, model);
+        for (const name of [...sequence, '401']) await events[name]();
+        for (const action of order) await (action === 'cancel' ? cancel(ui) : release());
+        assert.equal(ui.window.location.search, '');
+      });
+    }
+  }
+}
+
+test('認証切れが先に確定して始めなかったページでも、ペインの通知で URL の移動先を消す', async t => {
+  const ui = screen(t, { app: true, expired: true, search: `?room=${ID}&seq=1` });
+  await until(() => ui.window.authExpired, '認証切れ');
+  ui.startRoom();
+  cancel(ui);
+  assert.equal(ui.window.location.search, '');
 });
 
 // ─── Service Worker とページをつないで、通知を押す ───────────────────────────

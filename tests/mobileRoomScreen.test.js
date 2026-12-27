@@ -2540,3 +2540,197 @@ for (const [name, answer] of [['成功', [200, { ok: true, seq: 3 }]], ['失敗'
     await until(() => live.textContent === '送信しました', '表示中の会話の送信の完了');
   });
 }
+
+// 添付画像のある会話。拡大中の読み上げを確かめる。
+const imageThread = url => { const [code, body] = replyThread(url);
+  return [code, { ...body, messages: [message(1, '画像', { images: [{ id: IMAGE, name: 'screen.png' }] }), message(2)] }]; };
+async function openImage(ui) {
+  ui.$('.mroom-image').click();
+  await settle();
+  assert.equal(ui.view(), 'image');
+}
+async function closeImage(ui) {
+  ui.escape();
+  await until(() => ui.view() === 'thread', '会話に戻る');
+}
+
+for (const [name, answer, failure] of [['成功', [200, { ok: true, seq: 3 }], ''], ['失敗', [409, { error: 'save-failed' }], RETRY]]) {
+  test(`返事: 画像の拡大中に送信が${name}しても読み上げず、会話に戻ると結果が見える`, async t => {
+    let finish;
+    const ui = await openReply(t, ui => {
+      ui.server.thread = imageThread;
+      ui.server.write = route => (route === 'post' ? new Promise(resolve => { finish = resolve; }) : [200, { recipients: [], count: 0 }]);
+    });
+    const live = ui.$('[aria-live]');
+    ui.type('お願いします');
+    sendButton(ui).click();
+    assert.equal(live.textContent, '送信中');
+    await openImage(ui);
+    assert.equal(live.textContent, '', '拡大するときに前の読み上げを消す');
+    finish(answer);
+    await settle();
+    await settle();
+    assert.equal(live.textContent, '');
+    await closeImage(ui);
+    assert.equal(live.textContent, '');
+    assert.equal(status(ui), failure);
+    assert.equal(ui.input().value, failure ? 'お願いします' : '');
+  });
+}
+
+test('返事: 画像の拡大中に入力欄が理由に変わったら、会話に戻ってから読み上げる', async t => {
+  const ui = await openReply(t, ui => { ui.server.thread = imageThread; });
+  await openImage(ui);
+  ui.server.thread = url => { const [code, body] = imageThread(url); return [code, { ...body, rev: rev('b'), thread: { ...body.thread, paused: true } }]; };
+  await ui.tick();
+  const live = ui.$('[aria-live]');
+  assert.equal(live.textContent, '');
+  await closeImage(ui);
+  assert.match(live.textContent, /^一時停止中です。/);
+});
+
+// 会話の取得のたびに版が変わる（新しい発言が続く）場合。
+function changingThread(patch = body => body) {
+  let version = 0;
+  return url => {
+    const [code, body] = replyThread(url);
+    version += 1;
+    return [code, patch({ ...body, rev: version.toString(16).padStart(40, '0') })];
+  };
+}
+async function failingPreview(t) {
+  const ui = await openReply(t, ui => { ui.server.write = () => [503, { error: 'unavailable' }]; });
+  ui.type('@ミナト はい');
+  await until(() => hintText(ui) === '宛先を確認できません。', '失敗の案内');
+  return ui;
+}
+
+test('返事: 宛先の確認が失敗し続ける間は、会話の版が変わっても待ちを引き継ぐ', async t => {
+  const ui = await failingPreview(t);
+  ui.server.thread = changingThread();
+  const counts = [];
+  for (let i = 0; i < 8; i += 1) {
+    await ui.tick();
+    counts.push(previewCount(ui));
+    assert.equal(hintText(ui), '宛先を確認できません。');
+  }
+  assert.deepEqual(counts, [2, 2, 3, 3, 3, 3, 4, 4]);
+});
+
+test('返事: 宛先の確認の失敗中でも、本文の編集はすぐ確かめる', async t => {
+  const ui = await failingPreview(t);
+  ui.server.thread = changingThread();
+  await ui.tick();
+  await ui.tick();
+  ui.server.write = () => [200, { recipients: ['ソラ'], count: 0 }];
+  ui.type('@ソラ はい');
+  await until(() => hintText(ui) === 'ソラ に届きます。', '編集後の案内');
+});
+
+test('返事: 宛先の確認の失敗中でも、本体に聞かずに決まる案内と通信切れ・回復は待たずに反映する', async t => {
+  const ui = await openReply(t, ui => {
+    ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...body, thread: { ...body.thread, replyCount: 1 } }]; };
+    ui.server.write = () => [503, { error: 'unavailable' }];
+  });
+  ui.type('はい');
+  await until(() => hintText(ui) === '宛先を確認できません。', '失敗の案内');
+  ui.server.thread = changingThread();
+  await ui.tick();
+  assert.equal(hintText(ui), 'この発言には @名前 がないため、誰にも届きません。');
+  ui.type('@ミナト はい');
+  await until(() => hintText(ui) === '宛先を確認できません。', '再び失敗');
+  ui.server.thread = () => { throw new Error('offline'); };
+  await ui.tick();
+  assert.equal(hintText(ui), 'つながると送信できます。書いた文は残っています。');
+  ui.server.write = () => [200, { recipients: ['ミナト'], count: 0 }];
+  ui.server.thread = changingThread();
+  await ui.tick();
+  await until(() => hintText(ui) === 'ミナト に届きます。', '回復後の案内');
+});
+
+test('返事: 宛先の確認のやり直し中に会話が変わったら、前の状態の結果は出さずに確かめ直す', async t => {
+  const ui = await failingPreview(t);
+  const answers = [];
+  ui.server.write = () => new Promise(resolve => { answers.push(resolve); });
+  ui.server.thread = changingThread();
+  await ui.tick();
+  await until(() => answers.length === 1, 'やり直し');
+  await ui.tick();
+  assert.equal(previewCount(ui), 2, 'やり直しの応答を待つ間は、重ねて確かめない');
+  answers[0]([200, { recipients: ['ミナト'], count: 0 }]);
+  await until(() => answers.length === 2, '確かめ直し');
+  assert.equal(hintText(ui), '宛先を確認しています…');
+  answers[1]([200, { recipients: [], count: 0 }]);
+  await until(() => hintText(ui) === 'この発言は誰にも届きません。名前や停止状態を確認してください。', '新しい案内');
+});
+
+// 送信後の位置。会話は、自分の発言（3 番）と後の発言を順に返す。
+const sentThread = (last, letter) => url => { const [code, body] = replyThread(url);
+  return [code, { ...body, rev: rev(letter), messages: Array.from({ length: last }, (_, i) => message(i + 1)) }]; };
+async function openSending(t) {
+  let finish;
+  const ui = await openReply(t, ui => {
+    ui.size.content = 1000;
+    ui.server.write = route => (route === 'post' ? new Promise(resolve => { finish = resolve; }) : [200, { recipients: [], count: 0 }]);
+  });
+  ui.scrollTo(100);
+  ui.type('お願いします');
+  sendButton(ui).click();
+  return { ui, finish: async () => { finish([200, { ok: true, seq: 3 }]); await settle(); await settle(); } };
+}
+
+test('返事: 送信の応答より先に自分の発言を取得しても、後の新着で末尾へ飛ばない', async t => {
+  const { ui, finish } = await openSending(t);
+  ui.server.thread = sentThread(3, 'b');
+  await ui.tick();
+  assert.equal(ui.size.top, 100);
+  ui.server.thread = url => (url.includes(`&rev=${rev('b')}`) ? [200, { unchanged: true, rev: rev('b') }] : sentThread(3, 'b')(url));
+  await finish();
+  assert.equal(ui.size.top, 500, '自分の発言まで 1 回だけ動かす');
+  ui.scrollTo(100);
+  ui.server.thread = sentThread(4, 'c');
+  await ui.tick();
+  assert.equal(ui.size.top, 100);
+});
+
+test('返事: 送った発言が後の更新で届いたら、その更新で一度だけ末尾へ動かす', async t => {
+  const { ui, finish } = await openSending(t);
+  await finish();
+  assert.equal(ui.size.top, 100, '自分の発言が届くまでは動かさない');
+  ui.server.thread = sentThread(3, 'b');
+  await ui.tick();
+  assert.equal(ui.size.top, 500);
+  ui.scrollTo(100);
+  ui.server.thread = sentThread(4, 'c');
+  await ui.tick();
+  assert.equal(ui.size.top, 100);
+});
+
+test('返事: 送信の応答を待つ間に通知から開き直したら、応答が届いても末尾へ動かさない', async t => {
+  const { ui, finish } = await openSending(t);
+  ui.server.thread = sentThread(3, 'b');
+  ui.notify({ thread: ID, seq: 1 });
+  await until(() => ui.bubbles().length === 3, '開き直し');
+  ui.scrollTo(100);
+  await finish();
+  assert.equal(ui.size.top, 100);
+  // 次に送った返事は、今までどおり末尾まで見せる。
+  ui.server.write = route => (route === 'post' ? [200, { ok: true, seq: 4 }] : [200, { recipients: [], count: 0 }]);
+  ui.server.thread = sentThread(4, 'c');
+  ui.type('もう一度');
+  sendButton(ui).click();
+  await until(() => ui.size.top === 500, '末尾');
+});
+
+test('返事: 送った後に表示範囲が縮んでも、返事をする前の質問へ戻さない', async t => {
+  const { ui, shown, resize } = await openQuestion(t, 900);
+  ui.server.thread = () => [200, page([message(1, '質問', { reply: 'answered' }), message(2, '後の発言'), message(3, '返事', { kind: 'human', name: '利用者' })], { rev: rev('b') })];
+  ui.$('[data-action="write"]').click();
+  resize(400);
+  assert.equal(shown.length, 1);
+  sendButton(ui).click();
+  await until(() => ui.bubbles().includes('返事') && ui.input().value === '', '送信の完了');
+  await settle();
+  resize(300);
+  assert.equal(shown.length, 1);
+});

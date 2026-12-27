@@ -284,6 +284,15 @@
     page.messages.forEach(function (message) { current.messages.set(message.seq, message); });
   }
   function firstSeq(current) { return current.messages.size ? Math.min.apply(null, Array.from(current.messages.keys())) : 0; }
+  function lastSeq(current) { return current.messages.size ? Math.max.apply(null, Array.from(current.messages.keys())) : 0; }
+  // 返事を送った直後は、自分の発言まで見せる。発言を読み込んだ時点で 1 回だけ動かす。
+  function showSent(current) {
+    if (!current.sentSeq || lastSeq(current) < current.sentSeq) return;
+    current.sentSeq = 0;
+    revealSeq = 0; // この後に表示範囲が縮んでも、返事をする前の質問へ戻さない
+    scroller.scrollTop = scroller.scrollHeight;
+    markShown(current);
+  }
 
   // 形を確かめてから返す。確かめられない応答は読み込み失敗として扱い、表示は変えない。
   async function fetchPage(current, query, sentRev) {
@@ -323,8 +332,7 @@
       merge(current, result.data);
       renderTalk();
       recheckRecipients(current);
-      // 返事を送った直後は、自分の発言まで見せる。
-      if (current.toBottom) { current.toBottom = false; scroller.scrollTop = scroller.scrollHeight; markShown(current); }
+      showSent(current);
       if (wasProblem) retryThumbnails();
       if (known) announceNew(result.data.messages.filter(function (m) { return !known.has(m.seq) && m.kind === "resident"; }));
     } finally {
@@ -338,11 +346,13 @@
     var composer = composers.get(current.id);
     if (composer && composer.node.parentNode === foot) composer.refresh();
   }
-  // 返事などを送った後の読み直し。
-  function reload(id, toBottom) {
+  // 返事などを送った後の読み直し。sentSeq は、送った返事の発言番号。
+  function reload(id, sentSeq) {
     var current = talk;
     if (!current || current.id !== id || stopped) return;
-    if (toBottom) current.toBottom = true;
+    // 定期更新が先に自分の発言を取得していたら、ここで見せる（後の更新へ持ち越さない）。
+    if (sentSeq && !current.keepTarget) { current.sentSeq = sentSeq; showSent(current); }
+    if (sentSeq) current.keepTarget = false;
     if (current.busy) current.again = true;
     else refreshTalk();
   }
@@ -611,11 +621,13 @@
     if (!composer) {
       // 送信や宛先の確認は、別の会話へ移った後に終わることがある。共有の表示と読み上げは、表示中の会話の分だけを扱う。
       var isShown = function () { return !!talk && talk.id === id; };
+      // 読み上げは、会話の画面を表示している間だけ（画像の拡大中は流さない）。
+      var canAnnounce = function () { return isShown() && !!shown && shown.view === "thread"; };
       composer = Compose.create({ threadId: id, request: request, onAuth: function () { showAuthExpired(); },
         layout: function (change) { if (isShown()) keepBottom(change); else change(); },
-        announce: function (text) { if (isShown()) say(text); },
+        announce: function (text) { if (canAnnounce()) say(text); },
         // 理由の表示中に送り終えた場合は、「書いた文は残っています」を消す。
-        onSent: function () { if (isShown() && draftNote.parentNode === foot) renderTalk(); reload(id, true); tick(); },
+        onSent: function (seq) { if (isShown() && draftNote.parentNode === foot) renderTalk(); reload(id, seq); tick(); },
         onUnknown: function () { reload(id); },
         // 表示中でなければ、次に開いたときの取得で削除が分かる。
         onDeleted: function () { if (isShown()) talkFailed(talk, "deleted"); tick(); } });
@@ -635,9 +647,12 @@
     setChildren(foot, nodes);
     foot.hidden = false;
     // 表示中に入力欄と理由が入れ替わったら、読み上げる（開いた直後は読み上げない）。
-    var state = reason || "";
-    if (current.footState !== undefined && current.footState !== state) say(reason ? nodes.map(function (node) { return node.textContent; }).join("") : "");
-    current.footState = state;
+    // 画像の拡大中の入れ替わりは、会話に戻ったときに読み上げる。
+    if (shown.view !== "image") {
+      var state = reason || "";
+      if (current.footState !== undefined && current.footState !== state) say(reason ? nodes.map(function (node) { return node.textContent; }).join("") : "");
+      current.footState = state;
+    }
     if (composer) composer.update({ agents: current.agents, replyCount: current.thread.replyCount, offline: current.problem === "offline", rev: current.rev });
   }
   // 高さが変わる書き換えは、末尾を見ていたら末尾を見せ続ける。
@@ -983,8 +998,10 @@
     if (!step) listTop = 0;
     else if (from && from.view === "list" && step.view !== "list") listTop = scroller.scrollTop;
     syncBackGuard();
-    // 別の会話や一覧へ移ったら、前の会話の読み上げと返事先を持ち越さない。
-    if (!talk || !step || step.thread !== talk.id) { say(""); revealSeq = 0; }
+    // 別の会話や一覧へ移ったら、前の会話の読み上げと返事先を持ち越さない。画像を拡大するときも、読み上げは消す。
+    var leftTalk = !talk || !step || step.thread !== talk.id;
+    if (leftTalk) revealSeq = 0;
+    if (leftTalk || step.view === "image") say("");
     if (!step) {
       talk = null;
       notice = "";
@@ -1015,6 +1032,9 @@
     var switched = !talk || talk.id !== step.thread;
     if (switched) {
       talk = createTalk(step.thread, step.seq || null);
+      // 送信の応答を待つ間に通知から開き直したら、その応答では通知の発言から動かさない。
+      var composer = composers.get(step.thread);
+      talk.keepTarget = !!step.seq && !!composer && composer.isSending();
       notice = "";
       setChildren(scroller, []);
     }

@@ -116,6 +116,10 @@
     }
 
     // ─── 届く相手の案内 ─────────────────────────────────────────────────────
+    // 本体に聞かずに決まる案内。聞く必要があれば null。
+    function fixedHint(text) {
+      return context.offline ? OFFLINE_HINT : State.localHint(text, context.replyCount, (context.agents || []).length);
+    }
     function updateHint(delay, retry) {
       var text = input.value;
       // 本文も会話も変わっていなければ、確かめ直さない（案内をちらつかせない）。
@@ -126,7 +130,7 @@
       if (!retry) previewFailures = 0;
       var current = ++revision;
       clearTimeout(previewTimer);
-      var fixed = context.offline ? OFFLINE_HINT : State.localHint(text, context.replyCount, (context.agents || []).length);
+      var fixed = fixedHint(text);
       if (fixed !== null) { deps.layout(function () { setText(hint, fixed); }); return; }
       // 確かめ直す間は、前の本文や会話に対する案内を残さない。
       // 同じ内容のやり直しでは「確認できません」のままにする（表示を往復させない）。
@@ -135,8 +139,11 @@
         var result = await deps.request("preview", { thread: deps.threadId, text: text });
         if (disposed || current !== revision) return;
         if (result.problem === "auth") { deps.onAuth(); return; }
-        if (result.data && Array.isArray(result.data.recipients)) previewFailures = 0;
-        else {
+        if (result.data && Array.isArray(result.data.recipients)) {
+          previewFailures = 0;
+          // やり直しの応答を待つ間に会話が変わっていたら、前の状態の結果は出さずに確かめ直す。
+          if (JSON.stringify([text, context]) !== key) { updateHint(0); return; }
+        } else {
           // 失敗は確認済みにしない。続くときは、やり直すまでの間隔を 0・1・3・7・15 回と広げる。
           hintKey = "";
           previewFailures += 1;
@@ -189,7 +196,7 @@
       }
       renderRecipients();
       // 自動では送り直さず、会話を読み直して、届いたかを利用者が確かめられるようにする。
-      if (outcome === "sent") deps.onSent();
+      if (outcome === "sent") deps.onSent(result.data.seq);
       else if (outcome === "deleted") deps.onDeleted();
       else deps.onUnknown();
     }
@@ -201,6 +208,7 @@
     return {
       node: node,
       input: input,
+      isSending: function () { return sending; },
       update: function (next) {
         var key = JSON.stringify(next);
         if (key === contextKey) return;
@@ -208,6 +216,8 @@
         context = next;
         renderSend();
         renderRecipients();
+        // 宛先の確認が失敗し続けている間は、会話が変わっても待ちを引き継ぐ。やり直しは refresh が最新の状態で行う。
+        if (previewFailures && fixedHint(input.value) === null) return;
         updateHint(0);
       },
       // 会話の取得に成功するたびに呼ぶ（変化が無い場合も）。失敗した宛先の確認だけをやり直す。

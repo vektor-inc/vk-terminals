@@ -165,15 +165,16 @@ test('通知: 前面に出せなかったときは、受理の後でも開き直
   const fail = async () => { throw new Error('not allowed'); };
   const accepted = pageClient('/', { accepts: true });
   accepted.focus = fail;
-  // 前面に出せなかったページには、移動先を渡さない。
+  // 移動先は focus() の結果を待たずに渡している。前面に出せなければ、開き直さずに新しく開く。
+  const message = { type: 'vkt-open-room', thread: ID, seq: 2 };
   const first = serviceWorker([accepted]);
   await first.click(ROOM);
-  assert.deepEqual([accepted.log.messages, accepted.log.navigated, first.opened], [[], [], [ROOM_URL]]);
+  assert.deepEqual([accepted.log.messages, accepted.log.navigated, first.opened], [[message], [], [ROOM_URL]]);
   const silent = pageClient('/');
   silent.focus = fail;
   const second = serviceWorker([silent]);
   await second.click(ROOM);
-  assert.deepEqual([silent.log.messages, silent.log.navigated, second.opened], [[], [], [ROOM_URL]]);
+  assert.deepEqual([silent.log.messages, silent.log.navigated, second.opened], [[message], [], [ROOM_URL]]);
 });
 
 test('通知: 一覧への移動も、開いているページには移動先を渡す', async () => {
@@ -423,7 +424,6 @@ for (const [label, clicks, messages] of [
   ['相談ルーム → 相談ルーム', [ROOM, SECOND], [{ type: 'vkt-open-room', thread: ID, seq: 3 }]],
   ['相談ルーム → 一覧', [ROOM, { roomList: true }], [{ type: 'vkt-open-room', list: true }]],
   ['ペイン → 相談ルーム', [null, SECOND], [{ type: 'vkt-open-room', thread: ID, seq: 3 }]],
-  ['相談ルーム → ペイン', [ROOM, null], [{ type: 'vkt-cancel-room' }]],
   ['ペイン → ペイン', [null, null], [{ type: 'vkt-cancel-room' }]],
   ['相談ルーム → ペイン → 相談ルーム', [ROOM, null, SECOND], [{ type: 'vkt-open-room', thread: ID, seq: 3 }]],
 ]) {
@@ -439,6 +439,48 @@ for (const [label, clicks, messages] of [
     assert.deepEqual([page.log.messages, page.log.navigated, sw.open.calls.length], [messages, [], 1]);
   });
 }
+
+test('開いている途中の画面: 相談ルーム → ペインの順に押すと、開き終えた画面を「/」へ開き直す', async () => {
+  const sw = openingWorker();
+  const page = pageClient('/', { accepts: true });
+  const first = sw.click(ROOM);
+  await turn();
+  const second = sw.click(null);
+  await turn();
+  assert.deepEqual([sw.open.calls.length, page.log.navigated], [1, []]);
+  sw.open.calls[0].resolve(page);
+  await Promise.all([first, second]);
+  assert.deepEqual([page.log.messages, page.log.navigated, sw.open.calls.length], [[], ['/'], 1]);
+});
+
+for (const [label, navigable] of [['開き直せる', true], ['開き直しに失敗する', false]]) {
+  test(`開いている途中の画面: ページが一覧にあれば、ペインの通知は待たずに前面へ出す（${label}）`, async () => {
+    const sw = openingWorker();
+    sw.click(ROOM);
+    await turn();
+    const page = pageClient('/', { navigable });
+    sw.windows.push(page);
+    const done = sw.click(null);
+    await turn();
+    assert.deepEqual([page.log.focused, page.log.navigated], [1, []]);
+    sw.open.calls[0].resolve(page);
+    await done;
+    assert.deepEqual([page.log.navigated, sw.open.calls.length], [navigable ? ['/'] : [], 1]);
+  });
+}
+
+test('開いている途中の画面: 相談ルームを開けなかったときは、ペインの通知が「/」を開く', async () => {
+  const sw = openingWorker();
+  const first = sw.click(ROOM);
+  await turn();
+  const second = sw.click(null);
+  await turn();
+  sw.open.calls[0].reject(new Error('not allowed'));
+  await turn();
+  assert.deepEqual(sw.urls(), [ROOM_URL, '/']);
+  sw.open.calls[1].resolve(null);
+  await Promise.all([first, second]);
+});
 
 test('開いている途中の画面: 返事をしなければ、最後に押した移動先の URL で開き直す', async () => {
   const sw = openingWorker();

@@ -115,20 +115,24 @@ function isMobilePage(client) {
   }
 }
 
-// 開いているページへ移動先を渡し、受理の返事を待つ。返事が無ければ false。
-// 通知を押した操作が有効なうちに別の手段（openWindow）へ移れるよう、待つ時間は短くする。
-function askToOpen(client, message) {
-  return new Promise(function (resolve) {
-    var channel = new MessageChannel();
-    var finish = function (accepted) {
+// 開いているページへ移動先を渡す。返り値は、受理の返事を待つ関数で、返事が無ければ false。
+// 渡すのと待つのを分けるのは、裏で止まっているページが、前面に出るまで返事をできないため。待つ時間は、呼んだときから数える。
+// 先に届いた返事は、そのまま使う。待つ関数は、返事の口を閉じるため、必ず呼ぶ。
+function sendTarget(client, message) {
+  var channel = new MessageChannel();
+  var reply = new Promise(function (resolve) {
+    channel.port1.onmessage = function (event) { resolve(!!event.data && event.data.type === "vkt-open-room-accepted"); };
+  });
+  client.postMessage(message, [channel.port2]);
+  return function () {
+    var timer;
+    var timeout = new Promise(function (resolve) { timer = setTimeout(function () { resolve(false); }, 500); });
+    return Promise.race([reply, timeout]).then(function (accepted) {
       clearTimeout(timer);
       channel.port1.close();
-      resolve(accepted);
-    };
-    var timer = setTimeout(function () { finish(false); }, 500);
-    channel.port1.onmessage = function (event) { finish(!!event.data && event.data.type === "vkt-open-room-accepted"); };
-    client.postMessage(message, [channel.port2]);
-  });
+      return accepted;
+    });
+  };
 }
 
 // 通知を押した順番。後から押した通知があれば、前の通知の処理はそこでやめる。
@@ -137,37 +141,51 @@ var lastClick = 0;
 
 function windowClients() { return self.clients.matchAll({ type: "window", includeUncontrolled: true }); }
 
-// 開いている途中の画面。開き終える前に次の通知を押しても、もう 1 枚は開かない。
+// URL を開いている途中のもの（openWindow() と navigate()）。room は相談ルームの URL、navigating は開いているページを
+// navigate() で開き直している途中。done は、開き終えた画面（開けなければ null）。
 var opening = null;
 
-// 新しい画面を開く。開いている途中なら、開き終えた画面（開けなければ null）を reuse へ渡す。
+function track(url, going, navigating) {
+  var current = { room: url !== "/", navigating: !!navigating };
+  var finish = function (page) {
+    if (opening === current) opening = null;
+    return page;
+  };
+  current.done = going.then(finish, function () { return finish(null); });
+  opening = current;
+  return current.done;
+}
+
+// 新しい画面を開く。開いている途中なら、もう 1 枚は開かず、開き終えた画面を reuse へ渡す。
 function openPage(url, isLatest, reuse) {
   if (!isLatest() || !self.clients.openWindow) return undefined;
   if (opening) {
-    return opening.then(function (page) {
+    return opening.done.then(function (page) {
       if (!isLatest()) return undefined;
       return page ? reuse(page) : openPage(url, isLatest, reuse);
     });
   }
-  var current = opening = self.clients.openWindow(url)
-    .catch(function () { return null; })
-    .finally(function () { if (opening === current) opening = null; });
-  return current;
+  return track(url, self.clients.openWindow(url));
 }
 
 // room が null なら、相談ルームの一覧を開く。isLatest は、後から押した通知が無い間だけ true。
-// 通知 1 回の操作で許される focus() / openWindow() は 1 回なので、開いているページがあれば先に前面へ出し、
-// 移動先はその後で渡す。
+// 通知 1 回の操作で許される focus() / openWindow() は 1 回なので、開いているページがあれば前面へ出し、
+// 移動先は focus() の完了を待たずに渡す。待つと、その間に前の会話が既読になる。
 function openRoom(room, isLatest) {
   var url = room ? "/?room=" + room.thread + "&seq=" + room.seq : "/?room=list";
   var message = room ? { type: "vkt-open-room", thread: room.thread, seq: room.seq } : { type: "vkt-open-room", list: true };
-  var openNew = function () { return openPage(url, isLatest, hand); };
-  var hand = function (client) {
-    return askToOpen(client, message).then(function (accepted) {
-      if (accepted || !isLatest()) return undefined;
-      // 返事をしないページ（更新前から開いたままのもの、止まっているもの）は、移動先の URL で開き直す。
-      if (!client.navigate) return openNew();
-      return client.navigate(url).catch(openNew);
+  var openNew = function () { return openPage(url, isLatest, function (page) { return answer(page, sendTarget(page, message)); }); };
+  // 移動先の URL で開き直す。
+  var reopen = function (client) {
+    if (!client.navigate) return openNew();
+    var going = client.navigate(url);
+    track(url, going, true);
+    return going.catch(openNew);
+  };
+  // 返事をしないページ（更新前から開いたままのもの、止まっているもの）は、開き直す。
+  var answer = function (client, wait) {
+    return wait().then(function (accepted) {
+      return accepted || !isLatest() ? undefined : reopen(client);
     });
   };
   return windowClients().then(function (clientList) {
@@ -177,9 +195,15 @@ function openRoom(room, isLatest) {
       || pages.find(function (page) { return page.visibilityState === "visible"; })
       || pages[0];
     if (!client) return openNew();
+    // 開き直している途中は、移る前のページに渡しても失われるので、渡さずに、移動先の URL で開き直す。
+    var wait = opening && opening.navigating ? null : sendTarget(client, message);
     return client.focus().then(function () {
-      return isLatest() ? hand(client) : undefined;
-    }, openNew); // 前面に出せなかったときは、新しく開く。
+      if (wait) return answer(client, wait);
+      return isLatest() ? reopen(client) : undefined;
+    }, function () { // 前面に出せなかったときは、新しく開く。
+      if (wait) wait();
+      return openNew();
+    });
   });
 }
 
@@ -188,14 +212,22 @@ function openRoom(room, isLatest) {
 function openPanes(isLatest) {
   return windowClients().then(function (clientList) {
     if (!isLatest()) return undefined;
-    clientList.filter(isMobilePage).forEach(function (page) { page.postMessage({ type: "vkt-cancel-room" }); });
-    for (var i = 0; i < clientList.length; i++) {
-      var client = clientList[i];
-      if ("focus" in client) {
-        return client.focus();
-      }
-    }
-    return openPage("/", isLatest, function (page) { page.postMessage({ type: "vkt-cancel-room" }); });
+    var cancel = function (page) { page.postMessage({ type: "vkt-cancel-room" }); };
+    clientList.filter(isMobilePage).forEach(cancel);
+    var front = clientList.find(function (client) { return "focus" in client; });
+    var openTop = function () { return front ? undefined : openPage("/", isLatest, cancel); };
+    if (!opening || !opening.room) return front ? front.focus() : openTop();
+    // 相談ルームの URL で開いている途中のページには、取り消しが届かないので、開き終えた後に「/」へ開き直す。
+    var done = opening.done;
+    var focused = front && front.focus().catch(function () {});
+    return Promise.all([focused, done.then(function (page) {
+      if (!isLatest()) return undefined;
+      if (!page) return openTop();
+      if (!page.navigate) return undefined;
+      var going = page.navigate("/");
+      track("/", going, true);
+      return going.catch(function () {}); // 開き直せないページは、そのままにする。
+    })]);
   });
 }
 

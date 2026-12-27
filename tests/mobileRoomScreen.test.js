@@ -1495,10 +1495,10 @@ function notifications(clients) {
   return { log, click };
 }
 // ui の画面へメッセージを届けるページ役。ui が null なら、返事をしない古いページ。
-const client = (ui, { name = 'page', visibilityState = 'visible', navigate } = {}) => log => {
+const client = (ui, { name = 'page', visibilityState = 'visible', navigate, focus } = {}) => log => {
   const page = {
     url: 'http://localhost/', visibilityState,
-    focus: async () => { log.push(`focus ${name}`); return page; },
+    focus: async () => { log.push(`focus ${name}`); await focus?.(); return page; },
     postMessage: (data, ports) => {
       log.push(`post ${data.type}`);
       if (!ui) return;
@@ -1527,7 +1527,7 @@ test('通知とページ: 拡大中に相談ルーム → ペインの順に押�
   await settle();
   await release();
   assert.equal(where(), '会話A');
-  assert.deepEqual(sw.log, ['focus page', 'post vkt-open-room', 'post vkt-cancel-room', 'focus page']);
+  assert.deepEqual(sw.log, ['post vkt-open-room', 'focus page', 'post vkt-cancel-room', 'focus page']);
   assert.equal(step(ui).thread, ID);
 });
 
@@ -1546,25 +1546,25 @@ test('通知とページ: 移動を待つページは開き直さず、移動は
   await sw.click(ROOM_B);
   // 返事を待つ時間を過ぎても、navigate() も openWindow() も出さない。
   await new Promise(resolve => setTimeout(resolve, 600));
-  assert.deepEqual(sw.log, ['focus page', 'post vkt-open-room']);
+  assert.deepEqual(sw.log, ['post vkt-open-room', 'focus page']);
   await release();
   assert.equal(where(), '会話B');
 });
 
-test('通知とページ: ページが裏にあっても、前面に出してから移動先を渡す', async t => {
+test('通知とページ: ページが裏にあっても、移動先を渡して前面に出す', async t => {
   const ui = screen(t);
   await until(() => !ui.$('#room-card').hidden, 'カード');
   const sw = notifications([client(ui, { visibilityState: 'hidden' })]);
   await sw.click(ROOM_B);
   await settle();
-  assert.deepEqual(sw.log, ['focus page', 'post vkt-open-room']);
+  assert.deepEqual(sw.log, ['post vkt-open-room', 'focus page']);
   assert.equal(step(ui).thread, OTHER);
 });
 
-test('通知とページ: 返事をしない古いページは、前面に出してから移動先の URL で開き直す', async () => {
+test('通知とページ: 返事をしない古いページは、前面に出した後で移動先の URL で開き直す', async () => {
   const sw = notifications([client(null)]);
   await sw.click(ROOM_B);
-  assert.deepEqual(sw.log, ['focus page', 'post vkt-open-room', `navigate ${URL_B}`]);
+  assert.deepEqual(sw.log, ['post vkt-open-room', 'focus page', `navigate ${URL_B}`]);
 });
 
 test('通知とページ: 先の navigate() が終わらなくても、次の通知はすぐ前面に出して処理する', async () => {
@@ -1575,6 +1575,7 @@ test('通知とページ: 先の navigate() が終わらなくても、次の通
   sw.log.length = 0;
   sw.click(ROOM_B);
   await settle();
+  // 開き直している途中は、移る前のページに渡さず、前面に出してから後の移動先で開き直す。
   assert.equal(sw.log[0], 'focus page');
   while (urls.length < 2) await settle();
   assert.equal(urls[1], URL_B);
@@ -1584,4 +1585,171 @@ test('通知とページ: 対象のページが無ければ、移動先の URL �
   const sw = notifications([]);
   await sw.click(ROOM_B);
   assert.deepEqual(sw.log, [`open ${URL_B}`]);
+});
+
+test('通知とページ: focus() の完了が遅れても、移動先は先に届き、直前の会話の新着は既読にしない', async t => {
+  const ui = await hiddenWithNewMessage(t);
+  let release;
+  const focus = () => { ui.setVisibility('visible'); return new Promise(resolve => { release = resolve; }); };
+  const sw = notifications([client(ui, { focus })]);
+  const done = sw.click({ room: { thread: OTHER, seq: 1 } });
+  await until(() => release, 'focus()');
+  assert.deepEqual(sw.log, ['post vkt-open-room', 'focus page']);
+  assert.equal(step(ui).thread, OTHER, 'focus() の完了前に移る');
+  // focus() が終わらないうちに、前面に出た後の待ち時間が過ぎる。
+  ui.endShowWait?.();
+  await ui.tick();
+  assert.equal(ui.read(), 2);
+  release();
+  await done;
+  assert.equal(sw.log.length, 2, '受理の返事を使い、開き直さない');
+});
+
+// ─── 読み込み中の画面と、ペインの通知（issue #825）──────────────────────────
+// openWindow() と navigate() は、finish を呼ぶまで読み込み中。読み込みが終わると、その URL で新しい画面が始まる。
+// 同じ画面の後の読み込みは、前の読み込みを打ち切る。読み込み中に届いた知らせは、移る前の画面があればそこへ、無ければ読み込み後に届く。
+function browser(t, { listed = true, silent = false } = {}) {
+  const listeners = {}, windows = [], loads = [], log = [];
+  const deliver = (ui, data, ports) => {
+    const event = new ui.window.MessageEvent('message', { data: { ...data } });
+    Object.defineProperty(event, 'ports', { value: (ports || []).map(port => ({ postMessage: reply => port.postMessage(reply) })) });
+    ui.worker.dispatchEvent(event);
+  };
+  const createWindow = () => {
+    const win = { ui: null, queue: [], latest: 0, silent: false };
+    win.client = {
+      url: 'http://localhost/', visibilityState: 'visible',
+      focus: async () => { log.push('focus'); return win.client; },
+      postMessage: (data, ports) => {
+        if (win.silent) return;
+        if (win.ui) deliver(win.ui, data, ports);
+        else win.queue.push([data, ports]);
+      },
+      navigate: url => { log.push(`navigate ${url}`); return load(win, url); },
+    };
+    windows.push(win);
+    return win;
+  };
+  const load = (win, url) => new Promise((resolve, reject) => {
+    const number = win.latest += 1;
+    loads.push(() => {
+      if (number !== win.latest) { reject(new Error('superseded')); return; }
+      win.silent = false;
+      win.ui = screen(t, { search: new URL(url, 'http://localhost').search, thread: threadOf });
+      win.queue.splice(0).forEach(([data, ports]) => deliver(win.ui, data, ports));
+      resolve(win.client);
+    });
+  });
+  if (silent) createWindow().silent = true;
+  const self = { location: { origin: 'http://localhost' }, addEventListener: (name, listener) => { listeners[name] = listener; },
+    clients: {
+      matchAll: async () => windows.filter(win => listed || win.ui || win.silent).map(win => win.client),
+      openWindow: url => { log.push(`open ${url}`); return load(createWindow(), url); },
+    } };
+  vm.runInNewContext(SW_SOURCE, { self, URL, MessageChannel, setTimeout, clearTimeout });
+  return {
+    windows, log, loads,
+    click: data => {
+      let done;
+      listeners.notificationclick({ notification: { data, close() {} }, waitUntil: promise => { done = promise; } });
+      return done;
+    },
+    async started(count) { await until(() => loads.length >= count, `読み込みの開始 ${count}`); },
+    async finish() {
+      await until(() => loads.length, '読み込みの開始');
+      loads.shift()();
+      await settle();
+    },
+  };
+}
+
+async function assertTop(ui) {
+  await until(() => !ui.$('#room-card').hidden, 'トップ');
+  assert.equal(ui.view(), null);
+  assert.equal(ui.$('#room-view').hidden, true);
+}
+async function assertRoomB(ui) {
+  await until(() => ui.view() === 'thread' && ui.bubbles().length === 1, '会話B');
+  assert.equal(ui.window.history.state.vktRoom.thread, OTHER);
+  assert.equal(ui.$('#room-view').hidden, false);
+}
+const ROOM_A = { room: { thread: ID, seq: 31 } };
+// [読み込みの始まり方, browser の指定]
+const LOADING = [
+  ['新しく開いている途中（一覧に出ない画面）', { listed: false }],
+  ['新しく開いている途中（一覧に出る画面）', { listed: true }],
+  ['開き直している途中', { silent: true }],
+];
+
+for (const [label, options] of LOADING) {
+  test(`${label}にペインの通知を押すと、読み込みの後はペインの画面になり、次の相談ルームの通知で会話を開く`, async t => {
+    const app = browser(t, options);
+    app.click(ROOM_A);
+    await app.started(1);
+    const focused = app.log.filter(entry => entry === 'focus').length;
+    app.click(null);
+    await settle();
+    // 一覧に出る画面は、読み込みを待たずに前面へ出す。
+    const listed = options.listed !== false;
+    assert.equal(app.log.filter(entry => entry === 'focus').length, focused + (listed ? 1 : 0));
+    await app.finish();
+    await app.finish();
+    await assertTop(app.windows[0].ui);
+    await app.click(ROOM_B);
+    await assertRoomB(app.windows[0].ui);
+    assert.equal(app.windows.length, 1);
+  });
+
+  test(`${label}にペイン → 相談ルームの順に押すと、後の会話が開く`, async t => {
+    const app = browser(t, options);
+    app.click(ROOM_A);
+    await app.started(1);
+    app.click(null);
+    await settle();
+    const done = app.click(ROOM_B);
+    // 開き終えた後に、返事が無ければ開き直す。
+    await app.finish();
+    for (let i = 0; i < 40; i += 1) {
+      while (app.loads.length) await app.finish();
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    await done;
+    await assertRoomB(app.windows[0].ui);
+    assert.equal(app.windows.length, 1);
+  });
+
+  test(`${label}にペインの通知を押し、「/」へ開き直している途中で相談ルームの通知を押すと、その会話が開く`, async t => {
+    const app = browser(t, options);
+    app.click(ROOM_A);
+    await app.started(1);
+    app.click(null);
+    await settle();
+    await app.finish();
+    await app.started(1);
+    assert.equal(app.log.at(-1), 'navigate /');
+    const done = app.click(ROOM_B);
+    await settle();
+    while (app.loads.length) await app.finish();
+    for (let i = 0; i < 40; i += 1) {
+      while (app.loads.length) await app.finish();
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    await done;
+    await assertRoomB(app.windows[0].ui);
+    assert.equal(app.windows.length, 1);
+  });
+}
+
+test('移動先の URL へ開き直している途中で次の通知を押したら、移る前のページが返事をできても、後の会話が開く', async t => {
+  const app = browser(t, { silent: true });
+  app.click(ROOM_A);
+  await app.started(1);
+  // 移る前のページが、返事をできる状態に戻った。
+  app.windows[0].silent = false;
+  app.windows[0].ui = screen(t, { thread: threadOf });
+  const done = app.click(ROOM_B);
+  await app.started(2);
+  while (app.loads.length) await app.finish();
+  await done;
+  await assertRoomB(app.windows[0].ui);
 });

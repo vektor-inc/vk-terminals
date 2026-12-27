@@ -96,14 +96,16 @@ body.mroom-open { overflow: hidden; }
   .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-banner { min-height: 17px; padding-block: 0; line-height: 17px; }
   /* 21px は、本文の 1 行が読める高さ。 */
   .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-scroll { min-height: 21px; padding-block: 0; }
-  /* 53px は送信の行とフォーカスの枠、74px はそれに失敗の文の 1 行を足した高さ。 */
-  .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-foot { min-height: 53px; }
-  .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-foot:has(.mroom-send-status:not(:empty)) { min-height: 74px; }
+  /* 入力欄の上限。下部の箱が残す高さもここから決め、足りない分は帯の 2 行目以降から縮める。 */
+  .mroom-foot { --reply-row-max: max(44px, min(120px, calc(100cqh - 96px))); }
+  .mroom-banner:not([hidden]) ~ .mroom-foot { --reply-row-max: max(44px, calc(100cqh - 113px)); }
+  /* 9px は送信の行の上下の枠と境界線、30px はそれに失敗の文の 1 行を足した高さ。 */
+  .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-foot { min-height: calc(var(--reply-row-max) + 9px); }
+  .mroom:has(> .mroom-foot:not([hidden]) > .mroom-compose) > .mroom-foot:has(.mroom-send-status:not(:empty)) { min-height: calc(var(--reply-row-max) + 30px); }
   .mroom-foot .mroom-compose { gap: 4px; padding-block: 4px; }
   /* 失敗の文は、宛先より先に見せる。 */
   .mroom-foot .mroom-send-status { order: -1; line-height: 17px; }
-  .mroom-compose .mroom-input { min-height: 44px; max-height: max(44px, min(120px, calc(100cqh - 96px))); padding-block: 9px; }
-  .mroom:has(> .mroom-banner:not([hidden])) .mroom-compose .mroom-input { max-height: max(44px, calc(100cqh - 113px)); }
+  .mroom-compose .mroom-input { min-height: 44px; max-height: var(--reply-row-max); padding-block: 9px; }
   .mroom-compose .mroom-send { min-height: 44px; }
   /* 質問の末尾に合わせたとき、吹き出しの下の余白と枠ではなく、本文の最後の行が残るようにする。 */
   .mroom-message .mroom-bubble { scroll-margin-bottom: -13px; }

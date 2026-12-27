@@ -2520,6 +2520,22 @@ test('返事: 「返事を書く」で開いた場合も、吹き出しの末尾
   assert.deepEqual(shown, [['mroom-bubble', 'end']]);
 });
 
+// 端末によっては、click の前にボタンへフォーカスが移り、入力欄のフォーカスが外れる（issue #826）。
+test('返事: キーボードが出たままの低い画面で、ボタンへフォーカスが移ってから「返事を書く」を押しても、吹き出しの末尾に合わせる', async t => {
+  const { ui, shown, resize } = await openQuestion(t, 900);
+  ui.input().focus();
+  resize(175);
+  const write = ui.$('[data-action="write"]');
+  write.focus();
+  assert.equal(ui.document.activeElement, write);
+  assert.deepEqual(shown, []);
+  write.click();
+  assert.deepEqual(shown, [['mroom-bubble', 'end']]);
+  // 押した質問が返事先として残り、さらに縮んでも末尾に合わせる。
+  resize(140);
+  assert.equal(shown.length, 2);
+});
+
 // 宛先の確認が失敗した場合。会話の取得は、rev を送ると「変化なし」を返す。
 const unchangedThread = url => (url.includes('&rev=') ? [200, { unchanged: true, rev: rev('a') }] : replyThread(url));
 const previewCount = ui => ui.writes.filter(item => item.route === 'preview').length;

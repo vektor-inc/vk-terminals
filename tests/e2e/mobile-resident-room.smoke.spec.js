@@ -271,6 +271,26 @@ test.describe('スマホ画面の相談ルームから返事をする（issue #8
       await low.setViewportSize({ width: 320, height: 568 });
       await low.goto(`${base}/?room=${LONG_TITLE_ID}&seq=1`);
       await lastLineVisible(308);
+      // 6 行の返事・折り返す通信切れの帯・失敗の文が重なる低い画面でも、失敗の文の最初の行は送信の行に覆われない。
+      await low.setViewportSize({ width: 480, height: 568 });
+      await low.goto(`${base}/?room=${REPLY_ID}&seq=1`);
+      await low.locator('.mroom-input').focus();
+      await low.evaluate(() => { window.visualViewport.height = 175; window.visualViewport.dispatchEvent(new Event('resize')); });
+      await low.locator('.mroom-input').fill(Array.from({ length: 6 }, () => '返事').join('\n'));
+      await low.locator('.mroom-send').click();
+      await expect(low.locator('.mroom-send-status')).not.toBeEmpty();
+      await low.route('**/api/resident-room/thread?**', route => route.abort());
+      await expect(low.locator('.mroom-banner')).toBeVisible({ timeout: 30000 });
+      await expect.poll(() => low.evaluate(() => {
+        const foot = document.querySelector('.mroom-foot');
+        foot.scrollTop = 0;
+        const range = document.createRange();
+        range.selectNodeContents(document.querySelector('.mroom-send-status'));
+        const line = range.getClientRects()[0];
+        const row = document.querySelector('.mroom-compose-row').getBoundingClientRect();
+        // 4px は送信の行の影の分。
+        return line.top >= foot.getBoundingClientRect().top && line.bottom <= row.top - 4;
+      })).toBe(true);
 
       await page.getByRole('button', { name: '返事をしない' }).click();
       await expect(page.getByRole('button', { name: '要返事に戻す' })).toBeVisible();

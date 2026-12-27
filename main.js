@@ -910,17 +910,18 @@ function latestResidentDefinition(id) {
 }
 // 常駐エージェント同士の相談ルーム（#734）。保存・投稿の受付・メンションの解釈・新着の配達・往復の上限・スレッドの一時停止と削除は utils/residentRoom.js が持ち、ここでは外との境界だけを渡す。
 // 配達は、ランタイムの「いま届けてよいか」と、引き継ぎの預かった文と同じ貼り付けの経路（送信の予約つき）を使う。さらに、宛先のペインを paneSend と共有する予約で押さえ、POST /api/send と混ざらないようにする。
-async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSubmitted }) {
+async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSubmitted, onDetail }) {
+  const refused = (reason, detail) => { onDetail?.(detail); return { status: 'not-sent', reason }; };
   const termId = residentRuntime?.states().find(state => state.id === id)?.termId;
-  if (!termId) return { status: 'not-sent', reason: 'starting' };
+  if (!termId) return refused('starting', 'no-pane');
   const pane = String(termId);
   // 利用者が変換中のペイン・本体の別の経路（POST /api/send など）が送信中のペインへは書かない。貼り付けの最中に変換が始まったときも止める。
-  if (imeComposing.has(pane)) return { status: 'not-sent', reason: 'input-not-empty' };
+  if (imeComposing.has(pane)) return refused('input-not-empty', 'composing');
   const release = externalSends.holdForPaneSend(pane);
-  if (!release) return { status: 'not-sent', reason: 'external-send' };
+  if (!release) return refused('external-send', 'pane-held');
   const imeMark = imeStarts.get(pane) || 0;
   try {
-    return await residentRuntime.deliverRoom(id, text, { maxChars, onSubmitted, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
+    return await residentRuntime.deliverRoom(id, text, { maxChars, onSubmitted, onDetail, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
   } finally { release(); }
 }
 let visibleResidentRoom = null;
@@ -929,6 +930,8 @@ function listResidentNames() {
   const state = residentAgents.read();
   return state.error ? null : { agents: state.agents.map(({ id, name }) => ({ id, name })) };
 }
+// 相談ルームの配達と常駐の起動し直しを見送った理由の記録（#827）。
+const residentDeliveryLog = require('./utils/residentDeliveryLog').createResidentDeliveryLog(DATA_DIR);
 const residentRoom = require('./utils/residentRoom').createResidentRoom({
   files: require('./utils/residentRoomFiles').createRoomFiles(DATA_DIR),
   attachments: require('./utils/residentRoomAttachments').createRoomAttachments(DATA_DIR),
@@ -937,8 +940,13 @@ const residentRoom = require('./utils/residentRoom').createResidentRoom({
   conversation: id => residentRuntime?.states().find(state => state.id === id) || null,
   listDefinitions: listResidentNames,
   isStopped: id => residentRuntime?.isStopped(id) === true,
-  canDeliver: id => (residentRuntime ? residentRuntime.canDeliver(id) : Promise.resolve({ ok: false, reason: 'starting' })),
+  canDeliver: (id, options) => {
+    if (residentRuntime) return residentRuntime.canDeliver(id, options);
+    options?.onDetail?.('runtime-missing');
+    return Promise.resolve({ ok: false, reason: 'starting' });
+  },
   deliver: deliverResidentNotice,
+  log: residentDeliveryLog,
   maxRounds: () => (liveConfig ? liveConfig.residentRoomMaxRounds : undefined),
   stopMark: id => (residentRuntime ? residentRuntime.stopRevision(id) : 0),
   notify: ({ threadId }) => { if (win && !win.isDestroyed()) win.webContents.send('resident-room:changed', { threadId }); processRoomNotifications().catch(error => console.warn('Room notification:', error.message)); },
@@ -993,7 +1001,7 @@ const residentPaneAccess = require('./utils/residentPaneAccess').createResidentP
     const termId = residentAdapter?.paneOf({ residentId, ownerToken });
     if (!termId) return null;
     // 停止の要求・アプリの終了・持ち主の切り替えも、ランタイムの記録で確かめる（受付時と処理の途中で同じ判定を使う）。
-    // 照合は、最新の定義（latestDefinition。読めない・無いときは不許可）と、起動した CLI の定義の一致、取りやめた候補でないことを含む。
+    // 照合は、最新の定義（latestDefinition。読めない・無いときは不許可）と、起動した CLI の定義の一致（制限の版だけが古い起動は当時の式で照合）、取りやめた候補でないことを含む。
     // 認可と名前は、1 回の読み取りの結果を両方に使う。
     const agent = latestResidentDefinition(residentId);
     const epoch = residentRuntime?.paneAccessEpoch({ residentId, ownerToken, termId }, { definition: agent });
@@ -4256,6 +4264,7 @@ function startResidents() {
   residentRuntime = require('./utils/residentAgentRuntime').createResidentRuntime({
     files, ...residentAdapter,
     latestDefinition: latestResidentDefinition,
+    log: residentDeliveryLog,
     canLaunch: () => !!win && !win.isDestroyed(),
     screen: requestPaneScreen,
     isScreenCurrent: (id, state) => state?.renderGeneration === getRenderGeneration() && state?.screenIdentifierGeneration === agentGenerations.get(id)

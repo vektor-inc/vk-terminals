@@ -4,19 +4,22 @@ const { RESTRICTION_VERSION } = require('./residentAgentFiles');
 const { normalize } = require('./residentAgents');
 const { isValidConversationId } = require('../renderer/claudeModel');
 const { residentMessage } = require('./residentAgentErrors');
-const { targetReason } = require('./paneSend');
-const { createHandoffSteps, HANDOFF_KEYS, DELIVERY_REASONS } = require('./residentHandoffSteps');
+const { createHandoffSteps, screenDeliveryCheck, HANDOFF_KEYS, DELIVERY_REASONS } = require('./residentHandoffSteps');
+const { NO_DELIVERY_LOG } = require('./residentDeliveryLog');
 
 // 起動直後の一時的な成功だけでは失敗回数を戻さず、1 分の継続稼働を復旧の目安にする。
 const STABLE_RUNNING_MS = 60_000;
 const MAX_FAILURES = 3;
-const definitionHash = agent => createHash('sha256').update(JSON.stringify({ restrictionVersion: RESTRICTION_VERSION, agent })).digest('hex');
+const sha256 = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const definitionHash = agent => sha256({ restrictionVersion: RESTRICTION_VERSION, agent });
+// 古い版の起動票が使っていた式。版のない起動票（null）は定義だけ、版のある起動票はその版と定義から作る。
+const agedDefinitionHash = (agent, restrictionVersion) => sha256(restrictionVersion === null ? agent : { restrictionVersion, agent });
 
 /**
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, log = NO_DELIVERY_LOG }) {
   const entries = new Map();
   let queue = Promise.resolve();
   let closed = false;
@@ -197,6 +200,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     entry.record.engine = agent.engine;
     const token = randomUUID();
     const previousConversation = entry.record.conversationId;
+    // 起動し直しを進めている間は、相談ルームの配達を始めない（終了する CLI や、その後のシェルへ書かない）。
+    entry.restarting = replacing && !handoffRun; // 引き継ぎの起動は、記録の handoff で断る。
     try {
       const result = await launch({ termId: replacing ? entry.record.termId : null, definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), cwd: entry.record.cwd, conversationId: handoffRun ? null : entry.record.conversationId, handoffFile: handoffRun ? handoffRun.file : null, token,
         candidateSessionId: handoffRun ? handoffRun.candidateId : null,
@@ -253,6 +258,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (handoffRun) return 'failed'; // 引き継ぎの失敗は、起動の失敗の回数に数えない。呼び出し側が元の会話へ戻す。
       if (current(entry, revision)) failed(entry, error.reason, agent.engine); // 取り消しではない失敗は、1回と数える。
     } finally {
+      entry.restarting = false;
       entry.engineChange = null;
       restoreEngine(); // 失敗以外の戻り（取り消し・回収）も、ここで戻す。
       if (reverted) publishSafe(entry);
@@ -272,6 +278,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     deliveryEpoch: entry => paneAccessEpoch({ residentId: entry.record.id, ownerToken: entry.token, termId: entry.record.termId }) }) : null;
   function adopt(entry, restored) {
     entry.restrictionChanged = restored.restrictionChanged === true;
+    // 記録には保存しない。同じ起動（持ち主のトークン）の間だけ使う。
+    entry.agedDefinition = restored.agedDefinition ? { token: restored.token, ...restored.agedDefinition } : null;
     entry.token = restored.token; entry.record.ownerToken = restored.token;
     entry.restored = true; // アプリの再起動で復元した CLI。画面の状態を取れない周期は、状態の復元をやり直す。
     entry.liveConfirmed = false; // 復元しただけでは未確認。次の生存確認で印を付ける。
@@ -357,6 +365,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   // 調停のあと、引き継ぎが無く取りやめた候補の CLI も居なければ、使われていない要点を片付ける。
   async function settle(entry) {
     try { await settleOnce(entry); } finally {
+      // 起動し直しを待つ理由が無くなった（反映した・定義を戻した・停止した・ペインが無い）ら、見送りの記録を閉じる。
+      if (!entry.desired || entry.record.stopped || !entry.record.termId || entry.record.definitionHash === definitionHash(entry.desired)) log.resolved('restart', entry.record.id);
       reportHeldStopFailure(entry);
       if (entry.desired) steps?.cleanupIfIdle(entry);
     }
@@ -407,12 +417,19 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (entry.record.termId && entry.record.definitionHash !== definitionHash(entry.desired)) {
       const revision = entry.revision;
       // 旧 CLI の移行だけを延期し、定義編集後の復旧を妨げない。
-      if (entry.sendLock || (entry.restrictionChanged && entry.record.handoff)) return;
+      const defer = (reason, detail) => log.deferred('restart', entry.record.id, null, reason, detail);
+      if (entry.sendLock) return defer('busy', 'send-lock');
+      if (entry.restrictionChanged && entry.record.handoff) return defer('handoff', 'in-progress');
       const snapshot = await screen(entry.record.termId);
-      // 既存の入力枠・状態判定を再利用し、書きかけや不明時には触れない。
-      if (!current(entry, revision) || entry.sendLock || (entry.restrictionChanged && snapshot?.composing === true) || targetReason(snapshot, now()) !== null
-        || !isScreenCurrent(entry.record.termId, snapshot)) return;
-      await start(entry, true, () => !entry.sendLock && isScreenCurrent(entry.record.termId, snapshot));
+      if (!current(entry, revision)) return;
+      if (entry.sendLock) return defer('busy', 'send-lock');
+      // 画面の条件は配達と同じ（文章だけの入力待ちは待たない）。書きかけ・処理中・確認待ち・不明時には触れない。
+      const check = screenDeliveryCheck(snapshot, now());
+      if (check.reason) return defer(check.reason, check.detail);
+      if (!isScreenCurrent(entry.record.termId, snapshot)) return defer('unknown', 'screen-changed');
+      const outcome = await start(entry, true, () => !entry.sendLock && isScreenCurrent(entry.record.termId, snapshot));
+      // 終了の直前の確認で外れて、元の CLI のまま残った。
+      if (outcome === undefined && current(entry, revision) && entry.record.definitionHash !== definitionHash(entry.desired)) defer('unknown', 'guard-deferred');
       return;
     }
     await start(entry);
@@ -575,10 +592,17 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     }
   }
   // 入口の資格情報がいま有効か。許可なら認可の改訂番号を、そうでなければ null を返す。受付時に番号を控え、あとの照合で一致を条件にする。
-  // 許可の条件: 最新の定義（latestDefinition。読めない・無いときは不許可）のハッシュが、起動した CLI の定義のハッシュと同じ・停止の要求が無い・
+  // 許可の条件: 最新の定義（latestDefinition。読めない・無いときは不許可）の内容が、起動した CLI の定義と同じ（runsDefinition）・停止の要求が無い・
   // CLI の終了が分かっていない（起動し直しの要求が無い）・停止後の再開で同じ CLI の生存確認と接続情報の更新が済んでいる（ignoreHold で、その更新の判断だけ除く）・取りやめた引き継ぎの候補でない・所有トークンとペインが一致・アプリが終了していない。
   // この資格情報の持ち主の起動について、許可しない状態を見つけたときは、番号を進める（その後に状態が戻っても、受け付け済みの要求は通さない）。
   // options.definition: 呼び出し側が 1 回の読み取りで得た最新の定義（読めないときは undefined、無いときは null）。キーごと渡さなければ latestDefinition で読む。
+  // 起動した CLI の定義の内容が、最新の定義と同じか。制限の版だけが古い起動は、起動し直しを待つ間も、当時の式で照合して同じと扱う（#827）。
+  // 起動し直しが必要かの判定（settle の definitionHash の比較）には使わない。
+  function runsDefinition(entry, latest) {
+    if (entry.record.definitionHash === definitionHash(latest)) return true;
+    const aged = entry.agedDefinition;
+    return !!aged && aged.token === entry.token && entry.record.definitionHash === '' && aged.hash === agedDefinitionHash(latest, aged.restrictionVersion);
+  }
   function paneAccessEpoch({ residentId, ownerToken, termId }, options = {}) {
     const { ignoreHold = false } = options;
     const entry = entries.get(residentId);
@@ -587,7 +611,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     let latest = options.definition;
     if (!('definition' in options)) { try { latest = latestDefinition ? latestDefinition(residentId) : entry.desired; } catch (_) { latest = undefined; } }
     const allowed = lineage && !closed && validDefinitions && !!entry.desired && !entry.record.stopped && !entry.needsRestart && (ignoreHold || !entry.accessHold)
-      && !!latest && entry.record.definitionHash === definitionHash(latest) && steps?.isDiscarded(entry, entry.token) !== true;
+      && !!latest && runsDefinition(entry, latest) && steps?.isDiscarded(entry, entry.token) !== true;
     if (allowed) return entry.accessEpoch;
     if (lineage) entry.accessEpoch += 1;
     return null;
@@ -674,7 +698,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     isPaneAccessAllowed: (who, options) => paneAccessEpoch(who, options) !== null,
     /**
      * 入口の資格情報がいま有効なら、認可の改訂番号を返す。無効なら null。受付時に控え、処理の途中の照合で一致を条件にする。
-     * 許可の条件: 現在の定義と起動時の定義（起動票に対応する定義のハッシュ）が同じ（再起動の保留中は許可しない）・停止の要求が無い・
+     * 許可の条件: 現在の定義と起動時の定義（起動票に対応する定義のハッシュ）が同じ（定義の内容の反映を待つ間は許可しない。制限の版だけが古い起動は許可する）・停止の要求が無い・
      * 停止後の再開で同じ CLI の生存を確かめ終えている・所有トークンとペインが一致・アプリが終了していない。
      */
     paneAccessEpoch,
@@ -753,16 +777,17 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     /** 停止を受け付けた回数（運用記録に永続化した値。相談ルームが、受け付けより前の停止と、配達の間の停止と再開を見分ける）。 */
     stopRevision(id) { return stopRecord(id)?.stopCount || 0; },
     isStopped(id) { return stopRecord(id)?.stopped === true; },
-    async canDeliver(id) {
+    // options.onDetail: 見送った条件の内部コード（記録用。結果には載せない）。
+    async canDeliver(id, options = {}) {
       const entry = typeof id === 'string' ? entries.get(id) : null;
-      if (!entry || !entry.desired || !steps) return { ok: false, reason: 'not-found', message: DELIVERY_REASONS['not-found'] };
-      return steps.canDeliver(entry);
+      if (!entry || !entry.desired || !steps) { options.onDetail?.('unregistered'); return { ok: false, reason: 'not-found', message: DELIVERY_REASONS['not-found'] }; }
+      return steps.canDeliver(entry, options);
     },
     // 相談ルーム（#734）の新着を、常駐のペインへ届ける。待機中でなければ何も書かず理由を返す。届いたか確認できないとき（unconfirmed）は、呼ぶ側が自動で送り直さない。
     async deliverRoom(id, text, options = {}) {
       const entry = typeof id === 'string' ? entries.get(id) : null;
-      if (!entry || !entry.desired || !steps) return { status: 'not-sent', reason: 'not-found' };
-      return steps.deliverRoomText(entry, text, options.shouldContinue, options.maxChars, options.onSubmitted);
+      if (!entry || !entry.desired || !steps) { options.onDetail?.('unregistered'); return { status: 'not-sent', reason: 'not-found' }; }
+      return steps.deliverRoomText(entry, text, options.shouldContinue, options.maxChars, options.onSubmitted, options.onDetail);
     },
     handoff: {
       // 定義が無くなったあとも、そのペインの CLI を終了するか所有権を手放すまで（entries から外れるまで）、入力先の判定の対象に残す。

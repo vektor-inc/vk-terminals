@@ -36,6 +36,9 @@ const widthOf = text => [...text].reduce((n, c) => n + (c.charCodeAt(0) > 0x2e80
 //   Claude Code: 3 行を超える（4 行以上）か、800 文字を超えたら折り畳む（公式の端末設定 https://code.claude.com/docs/en/terminal-config#paste-large-content）。採取記録とも合う（3 行の claude-paste.json は展開、+24 lines の claude-long-paste.json は折り畳み）。行は、改行で分けた行の数。
 //   Codex: 1,000 文字を超えたら折り畳む（codex-rs/tui の chat_composer.rs の基準。記録は 2,225・2,915 文字の折り畳みと短い本文の展開まで）。
 const foldsPaste = text => engine === 'claude' ? text.split('\\n').length > 3 || [...text].length > 800 : [...text].length > 1000;
+const asking = () => fs.existsSync(path.join(home, 'prose-waiting'));
+let asked = asking();
+setInterval(() => { if (asked !== asking()) { asked = asking(); draw(); } }, 300);
 const draw = () => {
   // 貼り付けの表示は、採取記録（tests/fixtures/pane-send。説明は docs/specification-pane-send.md）に合わせる。折り畳まない文は、画面の幅で折り返す。
   const cols = process.stdout.columns || 80;
@@ -51,6 +54,8 @@ const draw = () => {
   // Claude Code の入力欄は上へ伸びる。画面に収まらない分の見え方は記録が無く未確認のため、末尾側だけを描く。
   if (engine === 'claude') rows = rows.slice(-(total - 3));
   let out = '\\x1b[?2004h\\x1b[2J\\x1b[HFAKE-ROOM ' + name;
+  // HOME に prose-waiting があるあいだは、入力欄の上に文章の問いかけを出す（アプリは「入力待ち」と判定する。選択肢や許可の確認ではない）。
+  if (asking()) out += '\\x1b[' + Math.max(2, total - 6) + ';1H続行しますか？';
   let cursorRow; let cursorColumn;
   if (engine === 'claude') {
     const start = total - 1 - rows.length;

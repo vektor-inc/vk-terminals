@@ -28,6 +28,40 @@ const DELIVERY_REASONS = Object.freeze({
 });
 const deliveryResult = reason => (reason ? { ok: false, reason, message: DELIVERY_REASONS[reason] } : { ok: true, reason: null, message: '' });
 
+// 「いま届けてよいか」の、画面の状態による判定。画面を取れない・入力欄に文字がある・処理中・構造的な確認待ち・外部指定の入力待ちなら、その理由。よければ reason は null。
+// 文章だけの入力待ちは、入力欄が空などの安全条件を満たせば届ける。
+// 配達と、定義・制限の版を反映する起動し直し（ランタイムの settle）で共用する。
+// detail は、1 つの理由にまとまる複数の条件を、記録（residentDeliveryLog）で見分けるためのコード。
+function screenDeliveryCheck(snapshot, checkedAt) {
+  const verdict = (reason, detail) => ({ reason, detail });
+  if (!snapshot) return verdict('unknown', 'screen-unavailable');
+  if (snapshot.composing === true) return verdict('input-not-empty', 'composing');
+  const reason = targetReason(snapshot, checkedAt);
+  const field = inputField(snapshot);
+  if (isProseWaiting(snapshot, reason, field)) {
+    // paneActivity は待ちを先に返すため、隠れていた安全条件を全て検査する。
+    if (snapshot.backgroundWorkRunning) return verdict('busy', 'background-work');
+    if (snapshot.status === 'running' || snapshot.displayStatus === 'running') return verdict('busy', 'running');
+    if (!Number.isFinite(checkedAt) || !Number.isFinite(snapshot.lastOutputTime)) return verdict('unknown', 'output-time');
+    if (checkedAt - snapshot.lastOutputTime < 1000) return verdict('busy', 'recent-output');
+    if (!['idle', 'waiting'].includes(snapshot.status)) return verdict('unknown', 'status');
+    if (snapshot.bracketedPaste !== true) return verdict('unknown', 'bracketed-paste');
+    return field.text === '' ? verdict(null) : verdict('input-not-empty', 'field-text');
+  }
+  if (!reason) return verdict(null);
+  if (reason === 'target-waiting') {
+    return verdict('waiting', snapshot.externalWaiting === true ? 'external' : snapshot.structuralWaiting !== false ? 'structural' : 'field-unreadable');
+  }
+  if (reason === 'target-busy') {
+    return verdict('busy', snapshot.backgroundWorkRunning ? 'background-work' : snapshot.status === 'running' || snapshot.displayStatus === 'running' ? 'running' : 'recent-output');
+  }
+  if (reason === 'target-input-not-empty') return verdict('input-not-empty', 'field-text');
+  return verdict('unknown', !['claude', 'codex'].includes(snapshot.engine) ? 'engine'
+    : !Number.isFinite(snapshot.lastOutputTime) ? 'output-time'
+      : !['idle', 'waiting'].includes(snapshot.status) ? 'status'
+        : snapshot.bracketedPaste !== true ? 'bracketed-paste' : 'field-unreadable');
+}
+
 const HANDOFF_KEYS = Object.freeze(['handoff', 'discardedTokens', 'discardedGone', 'handoffRequestPending', 'handoffFailures', 'handoffRetryAt', 'handoffNotice', 'handoffHalted', 'handoffHaltedId', 'handoffGuardId', 'handoffSummaryId', 'handoffNoticeAt']);
 // 測る間隔。statusline のファイルが無いとき、会話の記録の末尾を毎回読まないための間引き。
 const MEASURE_INTERVAL_MS = 10_000;
@@ -118,37 +152,23 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     return { release: () => { if (entry.sendLock !== lock) return false; entry.sendLock = null; return true; } };
   }
 
-  // 「いま届けてよいか」の、画面を見る前の判定（canDeliver と相談ルームの配達が共用する）。だめな理由を返す。よければ null。
-  function earlyDeliveryReason(entry) {
+  // 「いま届けてよいか」の、画面を見る前の判定（canDeliver と相談ルームの配達が共用する）。だめな理由を返す。よければ reason は null。
+  function earlyDeliveryCheck(entry) {
     const record = entry.record;
-    if (!entry.desired) return 'not-found';
-    if (record.stopped) return 'stopped';
-    if (record.status === 'error') return 'error';
-    if (!record.termId || record.status !== 'running' || entry.liveConfirmed !== true || entry.needsRestart || entry.restorePending) return 'starting';
-    if (record.handoff) return 'handoff';
-    if (entry.sendLock) return 'busy';
-    if (pinned(entry)) return 'handoff';
-    return null;
+    const verdict = (reason, detail) => ({ reason, detail });
+    if (!entry.desired) return verdict('not-found');
+    if (record.stopped) return verdict('stopped');
+    if (record.status === 'error') return verdict('error');
+    // restarting: 起動し直しを進めている間は、終了する CLI（やその後のシェル）へ書かない。
+    const starting = !record.termId ? 'no-pane' : record.status !== 'running' ? 'not-running' : entry.liveConfirmed !== true ? 'live-unconfirmed'
+      : entry.needsRestart ? 'restart-pending' : entry.restorePending ? 'restore-pending' : entry.restarting ? 'restarting' : null;
+    if (starting) return verdict('starting', starting);
+    if (record.handoff) return verdict('handoff', 'in-progress');
+    if (entry.sendLock) return verdict('busy', 'send-lock');
+    if (pinned(entry)) return verdict('handoff', 'pinned');
+    return verdict(null);
   }
-  // 「いま届けてよいか」の、画面の状態による判定。画面を取れない・入力欄に文字がある・処理中・構造的な確認待ち・外部指定の入力待ちなら、その理由。よければ null。
-  // 文章だけの入力待ちは、入力欄が空などの安全条件を満たせば届ける。
-  function snapshotReason(snapshot) {
-    if (!snapshot) return 'unknown';
-    if (snapshot.composing === true) return 'input-not-empty';
-    const checkedAt = now();
-    let reason = targetReason(snapshot, checkedAt);
-    const field = inputField(snapshot);
-    if (isProseWaiting(snapshot, reason, field)) {
-      // paneActivity は待ちを先に返すため、隠れていた安全条件を全て検査する。
-      if (snapshot.backgroundWorkRunning || snapshot.status === 'running' || snapshot.displayStatus === 'running') return 'busy';
-      if (!Number.isFinite(checkedAt) || !Number.isFinite(snapshot.lastOutputTime)) return 'unknown';
-      if (checkedAt - snapshot.lastOutputTime < 1000) return 'busy';
-      if (!['idle', 'waiting'].includes(snapshot.status) || snapshot.bracketedPaste !== true) return 'unknown';
-      reason = field.text === '' ? null : 'target-input-not-empty';
-    }
-    const map = { 'target-waiting': 'waiting', 'target-busy': 'busy', 'target-input-not-empty': 'input-not-empty' };
-    return reason ? map[reason] || 'unknown' : null;
-  }
+  const snapshotCheck = snapshot => screenDeliveryCheck(snapshot, now());
 
   // 利用者の入力を止めている間か。文を送っている間（予約を含む）と、pinned の間。
   // 段階 1/2・旧 CLI の終了の直前までは止めず、旧 CLI へそのまま届ける（取りやめのきっかけとして覚える）。
@@ -851,15 +871,19 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * いま文を届けてよいか（見回り・相談ルーム向けの入口。待ち行列は作らず、見た時点の答えだけを返す）。
      * @returns {Promise<{ok: boolean, reason: string|null, message: string}>}
      */
-    async canDeliver(entry) {
-      const early = earlyDeliveryReason(entry);
-      if (early) return deliveryResult(early);
+    async canDeliver(entry, { onDetail = () => {} } = {}) {
+      const answer = ({ reason, detail }) => { if (detail) onDetail(detail); return deliveryResult(reason); };
+      const early = earlyDeliveryCheck(entry);
+      if (early.reason) return answer(early);
       const record = entry.record;
       const revision = entry.revision;
       let snapshot = null;
       try { snapshot = await screen(record.termId); } catch (error) { console.warn('Resident delivery check:', error.message); }
-      if (!current(entry, revision) || entry.record.handoff || entry.sendLock || pinned(entry)) return deliveryResult(entry.record.handoff || pinned(entry) ? 'handoff' : entry.sendLock ? 'busy' : 'unknown');
-      return deliveryResult(snapshotReason(snapshot));
+      if (!current(entry, revision) || entry.record.handoff || entry.sendLock || pinned(entry)) {
+        return answer(entry.record.handoff || pinned(entry) ? { reason: 'handoff', detail: 'started-during-check' }
+          : entry.sendLock ? { reason: 'busy', detail: 'send-lock' } : { reason: 'unknown', detail: 'changed-during-check' });
+      }
+      return answer(snapshotCheck(snapshot));
     },
     /**
      * 相談ルーム（#734）の新着を、待機中の常駐のペインへ届ける。canDeliver と同じ条件を、送信の予約を取ったうえで確かめ直し、満たすときだけ、引き継ぎの預かった文と同じ貼り付けの経路で送る。
@@ -870,17 +894,20 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * @param {string} text 届ける文
      * @param {() => boolean} shouldContinue 本文を書く直前と Enter の直前に確かめる、続けてよいか（スレッドの停止など、呼び出し側の事情）
      * @param {number} [maxChars] 内部で組み立てた配達文の文字数上限（最大 2 Mi 文字）
+     * @param {() => void} [onSubmitted] Enter を書いたとき
+     * @param {(detail: string) => void} [onDetail] 見送った条件の内部コード（記録用。結果には載せない）
      * @returns {Promise<{status: 'delivered'|'not-sent'|'unconfirmed', reason?: string}>}
      */
-    async deliverRoomText(entry, text, shouldContinue = () => true, maxChars = 4000, onSubmitted = () => {}) {
+    async deliverRoomText(entry, text, shouldContinue = () => true, maxChars = 4000, onSubmitted = () => {}, onDetail = () => {}) {
+      const refused = (reason, detail) => { if (detail) onDetail(detail); return { status: 'not-sent', reason }; };
       // 見守りは複数ペインの末尾20行をまとめるため、内部の呼び出し元が上限を指定する。
       const checked = normalizeDeliveryText(text, Number.isSafeInteger(maxChars) ? Math.min(maxChars, 2 * 1024 * 1024) : 4000);
       if (!checked.ok) return { status: 'not-sent', reason: 'invalid' };
-      const early = earlyDeliveryReason(entry);
-      if (early) return { status: 'not-sent', reason: early };
+      const early = earlyDeliveryCheck(entry);
+      if (early.reason) return refused(early.reason, early.detail);
       // 配達の開始時に、宛先の定義・所有トークン・CLI の世代・停止の改訂を固定する（ペイン間の送信と同じ、入口の認可の改訂番号）。貼り付けと Enter の直前にも照合する。
       const epoch = deliveryEpoch ? deliveryEpoch(entry) : null;
-      if (deliveryEpoch && epoch === null) return { status: 'not-sent', reason: 'definition-changed' };
+      if (deliveryEpoch && epoch === null) return refused('definition-changed', 'access-denied');
       const revision = entry.revision;
       const termId = entry.record.termId;
       const stopMark = entry.record.stopCount || 0; // 最初の画面確認より前に控える。配達の間に停止と再開が済んでも、停止があったことを理由として返す。
@@ -893,23 +920,24 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       };
       const inputChanged = () => inputMark !== null && readInputRevision(termId) !== inputMark;
       const lock = acquireSend(entry); // 検査から受理の確認まで、二重の送信・引き継ぎの開始・定義の反映による起動し直しを止め、打鍵は端末へ渡さず書く欄に預かる。
-      if (!lock) return { status: 'not-sent', reason: 'busy' };
+      if (!lock) return refused('busy', 'send-lock');
       let status = 'unconfirmed';
       let result = { status };
       try {
         let snapshot = null;
         try { snapshot = await screen(termId); } catch (error) { console.warn('Resident room delivery check:', error.message); }
         const stale = staleReason();
-        if (stale) result = { status: 'not-sent', reason: stale };
-        else if (entry.record.handoff || pinned(entry)) result = { status: 'not-sent', reason: 'handoff' };
-        else if (inputChanged()) result = { status: 'not-sent', reason: 'input-not-empty' }; // 画面を確かめている間に、利用者が打鍵・貼り付けを始めた。
+        if (stale) result = refused(stale, stale === 'definition-changed' ? 'revision-changed' : undefined);
+        else if (entry.record.handoff || pinned(entry)) result = refused('handoff', 'started-during-check');
+        else if (inputChanged()) result = refused('input-not-empty', 'user-input'); // 画面を確かめている間に、利用者が打鍵・貼り付けを始めた。
         else {
-          const reason = snapshotReason(snapshot);
-          if (reason) result = { status: 'not-sent', reason };
+          const check = snapshotCheck(snapshot);
+          if (check.reason) result = refused(check.reason, check.detail);
           else {
             status = await deps.deliverText({ record: { ...entry.record }, text: checked.text, snapshot, onSubmitted,
               shouldContinue: () => !staleReason() && !entry.record.handoff && !pinned(entry) && !inputChanged() && shouldContinue() === true });
             // 書き込み前に中止したときは、中止の理由も返す（呼び出し側が、停止などをまたいだ分を届けない記録にできる）。
+            if (status === 'not-sent') onDetail('paste-aborted');
             result = status === 'not-sent' ? { status, ...(staleReason() ? { reason: staleReason() } : entry.record.handoff || pinned(entry) ? { reason: 'handoff' } : inputChanged() ? { reason: 'input-not-empty' } : {}) } : { status };
           }
         }
@@ -1048,4 +1076,4 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   };
 }
 
-module.exports = { createHandoffSteps, HANDOFF_KEYS, MEASURE_INTERVAL_MS, DELIVERY_REASONS };
+module.exports = { createHandoffSteps, HANDOFF_KEYS, MEASURE_INTERVAL_MS, DELIVERY_REASONS, screenDeliveryCheck };

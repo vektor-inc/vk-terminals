@@ -1,0 +1,320 @@
+'use strict';
+// アプリを起動し直したあとも、前から動いていた常駐エージェントが相談ルームを使えること（#827）。
+// 実物のアダプター・ランタイム・専用の入口（residentPaneAccess）・MCP サーバー・相談ルームをつなぎ、ペインと CLI だけを偽物にする。
+// 「アプリの起動し直し」は、同じデータフォルダ・同じペインのまま、本体の側をすべて作り直して表す。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createResidentAdapter } = require('../utils/residentAgentAdapter');
+const { createResidentRuntime } = require('../utils/residentAgentRuntime');
+const { createResidentFiles, RESTRICTION_VERSION } = require('../utils/residentAgentFiles');
+const { createResidentPaneAccess } = require('../utils/residentPaneAccess');
+const { createResidentRoom } = require('../utils/residentRoom');
+const { createRoomFiles } = require('../utils/residentRoomFiles');
+const { createResidentDeliveryLog } = require('../utils/residentDeliveryLog');
+const mcp = require('../utils/residentPaneMcp');
+
+const AGENT = { id: 'one', engine: 'claude', model: '', name: '見回り役', role: '作業ペインを見る', persona: '', knowledge: [] };
+const LSTART = 'Sun Dec 20 10:00:00 2026';
+const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+function screenOf(kind) {
+  const base = { engine: 'claude', status: 'idle', structuralWaiting: false, lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 1,
+    lines: [{ text: '────' }, { text: '❯ ' }, { text: '────' }, { text: '? for shortcuts' }] };
+  if (kind === 'prose') return { ...base, status: 'waiting', cursorY: 2, lines: [{ text: 'どちらの案で進めますか？' }, ...base.lines] };
+  if (kind === 'running') return { ...base, status: 'running' };
+  if (kind === 'structural') return { ...base, status: 'waiting', structuralWaiting: true };
+  // 以下は、文章の入力待ちに、待つべき条件が重なった画面。
+  const prose = screenOf.bind(null, 'prose');
+  if (kind === 'external') return { ...prose(), externalWaiting: true };
+  if (kind === 'background') return { ...prose(), backgroundWorkRunning: true };
+  if (kind === 'composing') return { ...prose(), composing: true };
+  if (kind === 'draft') { const s = prose(); s.lines[2] = { text: '❯ draft' }; s.cursorX = 7; return s; }
+  if (kind === 'recent') return { ...prose(), lastOutputTime: Date.now() + 60000 };
+  return base;
+}
+
+// データフォルダ・ペインなど、アプリを起動し直しても残るもの。
+function machine(t) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rr-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const sockets = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-'));
+  t.after(() => fs.rmSync(sockets, { recursive: true, force: true }));
+  const m = { base, sockets, panes: new Map(), screen: 'idle', restarts: 0, delivered: [], agent: AGENT };
+  m.ticketDirectory = path.join(base, 'resident-agents');
+  m.ticket = () => path.join(m.ticketDirectory, fs.readdirSync(m.ticketDirectory).find(name => name.endsWith('.launch')));
+  m.log = () => {
+    try { return fs.readFileSync(path.join(base, 'resident-delivery-log.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  };
+  // 動いている CLI の結果ファイル（ランナーが書くもの）。
+  m.startCli = () => {
+    const ticket = m.ticket();
+    const config = JSON.parse(fs.readFileSync(ticket, 'utf8'));
+    fs.writeFileSync(ticket + '.result', JSON.stringify({ token: config.token, pid: 4242, lstart: LSTART, exited: false, conversationId: config.sessionId }), { mode: 0o600 });
+  };
+  m.editTicket = edit => {
+    const ticket = m.ticket();
+    const config = JSON.parse(fs.readFileSync(ticket, 'utf8'));
+    edit(config);
+    fs.writeFileSync(ticket, JSON.stringify(config), { mode: 0o600 });
+  };
+  // 起動票を、制限の版が古い（版なし、または古い版の）ものに見立てる。定義の識別値は当時の式で入れる。
+  m.age = version => m.editTicket(config => {
+    delete config.restrictionVersion;
+    if (version !== undefined) config.restrictionVersion = version;
+    config.definitionHash = sha(version === undefined ? AGENT : { restrictionVersion: version, agent: AGENT });
+  });
+  return m;
+}
+
+// 本体の 1 回分の起動。
+async function app(t, m) {
+  let adapter; let runtime; let room;
+  const files = createResidentFiles(m.base);
+  const access = createResidentPaneAccess({
+    resolveSource: who => {
+      const termId = adapter.paneOf(who);
+      if (!termId) return null;
+      const epoch = runtime.paneAccessEpoch({ ...who, termId }, { definition: m.agent });
+      return Number.isSafeInteger(epoch) ? { termId, name: m.agent.name, epoch, isCurrent: () => adapter.paneOf(who) === termId, inHandoff: () => false } : null;
+    },
+    getStates: () => [{ termId: '2', engine: 'claude', displayTitle: '作業', status: 'idle' }], isOpen: id => id === '2' || m.panes.has(id), isResident: () => false,
+    send: async () => ({ result: 'delivered' }), socketDirectory: m.sockets,
+    room: { post: args => room.post(args), readForResident: (...args) => room.readForResident(...args), listForResident: (...args) => room.listForResident(...args) },
+  });
+  t.after(() => access.close());
+  await access.ready;
+  const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart: LSTART }], [4243, { pid: 4243, ppid: 4242, lstart: LSTART }]]);
+  adapter = createResidentAdapter({ dataDirectory: m.base, files, paneAccess: access, listProcesses: async () => processes,
+    listPtys: () => [...m.panes], getPty: id => m.panes.get(id), getStartupDir: () => m.base,
+    createPane: async () => {
+      m.panes.set('5', { cwd: m.base, isTmuxPane: true, windowId: '@5', residentToken: null, setResidentToken(value) { this.residentToken = value; } });
+      return { termId: '5' };
+    },
+    shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async id => { m.panes.delete(id); },
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => {
+      configure({});
+      await m.onRestart?.();
+      if (!canRestart()) return 'deferred';
+      m.restarts += 1; afterStop(); return true;
+    } });
+  const log = createResidentDeliveryLog(m.base);
+  runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => m.agent,
+    screen: async () => screenOf(m.screen), isScreenCurrent: () => true,
+    handoff: { measure: async () => ({ percent: 1 }), threshold: () => 90, removeSummaries() {}, humanInput: { mark: () => 0, changedSince: () => false },
+      deliverText: async ({ text }) => { m.delivered.push(text); return 'delivered'; } } });
+  adapter.setRuntime(runtime);
+  room = createResidentRoom({ files: createRoomFiles(m.base), log, listDefinitions: () => ({ agents: [{ id: m.agent.id, name: m.agent.name }] }),
+    isStopped: id => runtime.isStopped(id), stopMark: id => runtime.stopRevision(id), canDeliver: (id, options) => runtime.canDeliver(id, options),
+    deliver: (id, text, options) => runtime.deliverRoom(id, text, options), maxRounds: () => 10, autoPump: false, warn: () => {} });
+  const call = async (name, args = {}) => {
+    const reply = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, m.ticket() + '.access');
+    return { isError: reply.result.isError, text: reply.result.content[0].text };
+  };
+  const accessText = () => fs.readFileSync(m.ticket() + '.access', 'utf8');
+  let closed = false;
+  const quit = async () => { if (closed) return; closed = true; await room.close(); await runtime.close(); access.close(); };
+  t.after(quit);
+  await runtime.reconcile({ agents: [m.agent], error: '' });
+  return { runtime, room, call, accessText, quit };
+}
+
+// 起動し直す前の状態を作る: 常駐が起動して動き、入口を使える。
+async function running(t) {
+  const m = machine(t);
+  const first = await app(t, m);
+  m.startCli();
+  await first.runtime.tick();
+  assert.equal((await first.call('list_panes')).isError, false);
+  m.restarts = 0;
+  return { m, first };
+}
+
+async function useAllTools(second) {
+  const posted = await second.call('post_to_room', { text: '起動し直しのあとの投稿です' });
+  assert.equal(posted.isError, false, posted.text);
+  const thread = JSON.parse(posted.text).thread;
+  const read = await second.call('read_room_thread', { thread });
+  assert.equal(read.isError, false, read.text);
+  assert.ok(read.text.includes('起動し直しのあとの投稿です'));
+  const panes = await second.call('list_panes');
+  assert.equal(panes.isError, false, panes.text);
+}
+
+const mention = second => second.room.post({ author: { kind: 'human' }, text: '@見回り役 確認してください' });
+
+test('#827 同じ版で起動した常駐は、アプリを起動し直しても道具を使え、待機中へ発言が届く', async t => {
+  const { m, first } = await running(t);
+  await first.quit();
+  const second = await app(t, m);
+  await second.runtime.tick();
+  await useAllTools(second);
+  assert.equal((await mention(second)).ok, true);
+  await second.room.pump();
+  assert.equal(m.delivered.length, 1);
+  assert.equal(m.restarts, 0);
+});
+
+for (const version of [undefined, 1]) {
+  const label = version === undefined ? '版なし' : `版${version}`;
+
+  test(`#827 ${label}の起動票で文章の入力待ちの常駐は、アプリの起動し直しのあと、今の版への起動し直しが行われる`, async t => {
+    const { m, first } = await running(t);
+    await first.quit();
+    m.age(version);
+    m.screen = 'prose';
+    const second = await app(t, m);
+    await second.runtime.tick();
+    assert.equal(m.restarts, 1);
+    assert.equal(JSON.parse(fs.readFileSync(m.ticket(), 'utf8')).restrictionVersion, RESTRICTION_VERSION);
+    m.startCli();
+    await second.runtime.tick();
+    await useAllTools(second);
+  });
+
+  test(`#827 ${label}の起動票の常駐は、起動し直しを待つ間も道具を使え、入力待ちになれば発言が届く`, async t => {
+    const { m, first } = await running(t);
+    const before = first.accessText();
+    await first.quit();
+    m.age(version);
+    m.screen = 'running';
+    const second = await app(t, m);
+    await second.runtime.tick();
+    await second.runtime.tick();
+    assert.equal(m.restarts, 0, '処理中は起動し直さない');
+    assert.notEqual(second.accessText(), before, '接続情報を書き直す');
+    await useAllTools(second);
+    assert.equal((await mention(second)).ok, true);
+    await second.room.pump();
+    assert.equal(m.delivered.length, 0, '処理中には届けない');
+    // 起動し直しを始める周期の確認より先に、配達の周期が来た場合。
+    m.screen = 'prose';
+    await second.room.pump();
+    assert.equal(m.delivered.length, 1);
+  });
+}
+
+test('#827 起動し直しを進めている間は、終了する古い CLI へ発言を届けない', async t => {
+  const { m, first } = await running(t);
+  await first.quit();
+  m.age(undefined);
+  m.screen = 'running';
+  const second = await app(t, m);
+  await second.runtime.tick(); // 生存を確かめた（配達できる）状態にする。
+  let release; const gate = new Promise(resolve => { release = resolve; });
+  let entered; const reached = new Promise(resolve => { entered = resolve; });
+  m.onRestart = () => { entered(); return gate; };
+  m.screen = 'prose';
+  const ticking = second.runtime.tick();
+  await reached;
+  const result = await second.runtime.deliverRoom('one', '新着');
+  release();
+  await ticking;
+  assert.deepEqual(result, { status: 'not-sent', reason: 'starting' });
+  assert.equal(m.delivered.length, 0);
+});
+
+test('#827 文章の入力待ちでも、待つ条件が重なる間は起動し直さない', async t => {
+  const { m, first } = await running(t);
+  await first.quit();
+  m.age(undefined);
+  m.screen = 'structural';
+  const second = await app(t, m);
+  for (const screen of ['structural', 'external', 'background', 'composing', 'draft', 'recent', 'running']) {
+    m.screen = screen;
+    await second.runtime.tick();
+    assert.equal(m.restarts, 0, screen);
+  }
+  m.screen = 'prose';
+  await second.runtime.tick();
+  assert.equal(m.restarts, 1);
+});
+
+test('#827 定義の編集も、文章の入力待ちなら起動し直して反映する', async t => {
+  const { m, first } = await running(t);
+  await first.quit();
+  m.agent = { ...AGENT, role: '別の役割' };
+  m.screen = 'prose';
+  const second = await app(t, m);
+  await second.runtime.tick();
+  assert.equal(m.restarts, 1);
+});
+
+// 許可を緩めるのは、制限の版だけが古く、定義の内容が同じ場合だけ。
+const REFUSED = {
+  '定義の内容が変わった': m => { m.age(undefined); m.agent = { ...AGENT, role: '別の役割' }; },
+  '起動票の版が現行より新しい': m => m.age(RESTRICTION_VERSION + 1),
+  '起動票の版が不正（0）': m => m.age(0),
+  '起動票の版が不正（文字列）': m => m.age('1'),
+  '起動票の識別値が別の版の式で作られている': m => { m.age(1); m.editTicket(config => { config.definitionHash = sha(AGENT); }); },
+  '起動票の識別値が無い': m => { m.age(undefined); m.editTicket(config => { delete config.definitionHash; }); },
+};
+for (const [label, change] of Object.entries(REFUSED)) {
+  test(`#827 ${label}ときは、今までどおり接続情報を書き直さず、発言も届けない`, async t => {
+    const { m, first } = await running(t);
+    const before = first.accessText();
+    await first.quit();
+    change(m);
+    m.screen = 'running';
+    const second = await app(t, m);
+    await second.runtime.tick();
+    await second.runtime.tick();
+    assert.equal(second.accessText(), before);
+    assert.equal((await second.call('list_panes')).isError, true);
+    m.screen = 'idle';
+    const result = await second.runtime.deliverRoom('one', '新着');
+    assert.deepEqual(result, { status: 'not-sent', reason: 'definition-changed' });
+    assert.equal(m.delivered.length, 0);
+  });
+}
+
+test('#827 版が古い常駐でも、定義を読めない・停止・持ち主の不一致では、入口を許可しない', async t => {
+  const { m, first } = await running(t);
+  await first.quit();
+  m.age(undefined);
+  m.screen = 'running';
+  const second = await app(t, m);
+  await second.runtime.tick();
+  const ownerToken = JSON.parse(fs.readFileSync(m.ticket(), 'utf8')).token;
+  const who = { residentId: 'one', ownerToken, termId: '5' };
+  assert.ok(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }));
+  assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: undefined }), false, '定義を読めない');
+  assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: null }), false, '定義が無い');
+  assert.equal(second.runtime.isPaneAccessAllowed({ ...who, ownerToken: '22222222-2222-4222-8222-222222222222' }, { definition: AGENT }), false);
+  assert.equal(second.runtime.isPaneAccessAllowed({ ...who, termId: '6' }, { definition: AGENT }), false);
+  await second.runtime.stop('one');
+  assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), false, '停止');
+});
+
+test('#827 見送った理由は、変わったときと解消したときだけ記録し、本文やパスは書かない', async t => {
+  const { m, first } = await running(t);
+  await first.quit();
+  m.age(undefined);
+  m.screen = 'running';
+  const second = await app(t, m);
+  await second.runtime.tick();
+  await second.runtime.tick();
+  const posted = await mention(second);
+  await second.room.pump();
+  await second.room.pump();
+  m.screen = 'structural';
+  await second.room.pump();
+  await second.runtime.tick();
+  m.screen = 'idle';
+  await second.room.pump();
+  await second.runtime.tick();
+  const lines = m.log();
+  const pick = kind => lines.filter(line => line.kind === kind).map(line => [line.outcome, line.reason, line.detail]);
+  assert.deepEqual(pick('delivery'), [['deferred', 'busy', 'running'], ['deferred', 'waiting', 'structural'], ['resolved', undefined, undefined]]);
+  assert.deepEqual(pick('restart'), [['deferred', 'busy', 'running'], ['deferred', 'waiting', 'structural'], ['resolved', undefined, undefined]]);
+  assert.ok(lines.every(line => line.resident === 'one' && Number.isFinite(Date.parse(line.time))));
+  assert.ok(lines.every(line => line.thread === (line.kind === 'delivery' ? posted.thread : undefined)));
+  const file = path.join(m.base, 'resident-delivery-log.jsonl');
+  const raw = fs.readFileSync(file, 'utf8');
+  for (const secret of ['確認してください', '見回り役', m.base, 'credential']) assert.ok(!raw.includes(secret), secret);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});

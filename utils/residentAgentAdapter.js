@@ -112,6 +112,15 @@ function withinLimit(operation, ms) {
   });
 }
 
+// 制限の版だけが古い起動票の、定義の識別値。起動し直しを待つ間、定義の内容が同じかを当時の式で照合するために使う（#827）。
+// 版が現行・現行より新しい・不正な形、識別値が不正な起動票は null（照合に使わない）。版のない起動票は restrictionVersion: null。
+function agedDefinitionOf({ restrictionVersion, definitionHash }) {
+  const older = restrictionVersion === undefined
+    || (Number.isInteger(restrictionVersion) && restrictionVersion >= 1 && restrictionVersion < RESTRICTION_VERSION);
+  if (!older || typeof definitionHash !== 'string' || !/^[0-9a-f]{64}$/.test(definitionHash)) return null;
+  return { restrictionVersion: restrictionVersion ?? null, hash: definitionHash };
+}
+
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
 function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
@@ -186,7 +195,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (result && result.token !== record.ownerToken) throw new Error('Resident result ownership mismatch');
     const conversationId = result?.conversationId || config.conversationId || config.sessionId || null;
     if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('Invalid resident conversation');
-    return { token: record.ownerToken, termId: record.termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '',
+    return { token: record.ownerToken, termId: record.termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '', agedDefinition: agedDefinitionOf(config),
       conversationId: config.engine === 'claude' ? config.conversationId || record.conversationId || conversationId : conversationId, cwd: config.cwd || getPty(record.termId)?.cwd };
   }
   async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, beforeTerminate }) {

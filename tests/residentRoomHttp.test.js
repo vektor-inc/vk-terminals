@@ -4,9 +4,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
+const { EventEmitter } = require('node:events');
+const vm = require('node:vm');
 const os = require('node:os');
 const path = require('node:path');
-const { createRoomHttp } = require('../utils/residentRoomHttp');
+const { createRoomHttp, rejectTooLarge } = require('../utils/residentRoomHttp');
 const { createResidentRoom } = require('../utils/residentRoom');
 const { createRoomFiles } = require('../utils/residentRoomFiles');
 const { createRoomAttachments } = require('../utils/residentRoomAttachments');
@@ -18,10 +20,24 @@ const AGENTS = [{ id: 'resident-minato', name: 'ミナト' }, { id: 'resident-so
 const TOKEN = 'a'.repeat(64);
 const registeredCookie = token => `${auth.AUTH_COOKIE_NAME}=${auth.deriveCookieToken(token)}`;
 
+const MAIN = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+function mainHelper(name, context) {
+  const start = MAIN.indexOf(`const ${name} = (`);
+  const end = MAIN.indexOf('\n  };\n', start) + '\n  };'.length;
+  assert.ok(start !== -1 && end > start);
+  return vm.runInNewContext(`${MAIN.slice(start, end)}; ${name}`, context);
+}
+function mainHelpers(state) {
+  const context = { URL, Buffer, console, LOG_PREFIX: '' };
+  const read = mainHelper('readJsonBody', context);
+  return { isForbiddenOrigin: mainHelper('isForbiddenOrigin', context),
+    readJsonBody: (req, res, max, onBody, onTooLarge) => read(req, res, max, body => { state.afterBody?.(); return onBody(body); }, onTooLarge) };
+}
+
 async function fixture(t, { files } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-room-http-'));
   const state = { token: TOKEN, agents: AGENTS, warnings: [], reads: 0, clock: null, stopped: new Set(), stops: new Map(), busy: 'busy', ready: false,
-    response: 'watching', listed: 0, results: [] };
+    response: 'watching', listed: 0, results: [], writes: 0, definitionReads: 0 };
   const now = () => state.clock ?? Date.now();
   const roomFiles = files || createRoomFiles(directory);
   const attachments = createRoomAttachments(directory, { decode: async bytes => ({ ...inspectImage(bytes), thumbnail: PNG.toString('base64') }) });
@@ -30,7 +46,7 @@ async function fixture(t, { files } = {}) {
   attachments.list = (...args) => { state.listed += 1; return list(...args); };
   const room = createResidentRoom({
     files: roomFiles, attachments, autoPump: false, warn: () => {}, now,
-    listDefinitions: () => ({ agents: state.agents }), isStopped: id => state.stopped.has(id), stopMark: id => state.stops.get(id) || 0,
+    listDefinitions: () => { state.definitionReads += 1; return { agents: state.agents }; }, isStopped: id => state.stopped.has(id), stopMark: id => state.stops.get(id) || 0,
     canDeliver: async () => ({ ok: state.ready, reason: state.ready ? null : state.busy }),
     deliver: async (id, text, options) => { options.onSubmitted(); return { status: 'delivered' }; }, maxRounds: () => 10,
     conversation: () => ({ engine: 'claude', conversationId: '00000000-0000-4000-8000-000000000099', definitionHash: 'same' }),
@@ -42,7 +58,10 @@ async function fixture(t, { files } = {}) {
   const counted = { list: (...args) => { state.reads += 1; return room.list(...args); },
     readWindow: async (...args) => { state.reads += 1; const result = await room.readWindow(...args); state.results.push(result); state.afterRead?.(); return result; },
     attachmentImage: async (...args) => { state.reads += 1; const result = await room.attachmentImage(...args); state.afterRead?.(); return result; } };
-  const handle = createRoomHttp({ room: counted, listDefinitions: () => ({ agents: state.agents }), getToken: () => state.token, now, warn: (...args) => state.warnings.push(args) });
+  Object.assign(counted, { recipientChoices: room.recipientChoices, preview: room.preview,
+    post: request => { state.writes += 1; return room.post(request); }, dismiss: (...args) => { state.writes += 1; return room.dismiss(...args); } });
+  // 本文の受信と Origin の検査は、main.js の実装をそのまま使う。
+  const handle = createRoomHttp({ room: counted, listDefinitions: () => { state.definitionReads += 1; return { agents: state.agents }; }, getToken: () => state.token, now, warn: (...args) => state.warnings.push(args), ...mainHelpers(state) });
   const server = http.createServer((req, res) => handle(req, res, new URL(req.url, 'http://127.0.0.1')));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
@@ -55,7 +74,9 @@ async function fixture(t, { files } = {}) {
   const get = (route, headers = { cookie: registeredCookie(TOKEN) }, method = 'GET') => fetch(base + route, { headers, method });
   const json = async (route, headers) => (await get(route, headers)).json();
   const post = (author, text, threadId, extra = {}) => room.post({ author, threadId, text, ...extra });
-  return { directory, roomFiles, state, room, get, json, post, resident: { kind: 'resident', id: 'resident-minato', name: 'ミナト' }, human: { kind: 'human' } };
+  const send = (route, body, headers = { cookie: registeredCookie(TOKEN) }) => fetch(base + route, { method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+  return { base, directory, roomFiles, state, room, get, json, post, send, resident: { kind: 'resident', id: 'resident-minato', name: 'ミナト' }, human: { kind: 'human' } };
 }
 
 const ROUTES = ['threads', 'thread?id=00000000-0000-4000-8000-000000000001', 'image?thread=00000000-0000-4000-8000-000000000001&seq=1&id=00000000-0000-4000-8000-000000000002&size=full'];
@@ -138,9 +159,10 @@ test('会話: 内部の記録（配達・参加者の ID・パスなど）を返
   assert.doesNotMatch(raw, /resident-minato|deliveries|participants|countedMessages|draft|sessionId|conversation/);
   assert.equal(raw.includes(f.directory), false);
   const data = JSON.parse(raw);
-  assert.deepEqual(Object.keys(data.thread).sort(), ['id', 'limitReached', 'messageCount', 'otherCount', 'paused', 'title']);
+  assert.deepEqual(Object.keys(data.thread).sort(), ['id', 'limitReached', 'messageCount', 'otherCount', 'paused', 'replyCount', 'title']);
+  assert.deepEqual(data.agents, [{ name: 'ミナト', stopped: false }, { name: 'ソラ', stopped: false }]);
   for (const message of data.messages) {
-    assert.deepEqual(Object.keys(message).sort(), ['at', 'images', 'kind', 'limit', 'mentions', 'name', 'noReply', 'notes', 'reply', 'seq', 'text', 'tone', 'waits']);
+    assert.deepEqual(Object.keys(message).sort(), ['at', 'images', 'kind', 'limit', 'mentions', 'name', 'noReply', 'notes', 'reply', 'replyName', 'seq', 'text', 'tone', 'waits']);
   }
   assert.equal(data.messages[0].text, '@ミナト <img src=x onerror=alert(1)> お願いします');
   assert.equal(data.messages[1].reply, 'waiting');
@@ -262,7 +284,7 @@ test('返事の投稿が無いときの文: 本体が頼んでいる最中でな
   const states = [{ state: 'queued' }, { state: 'watching' }, { state: 'unknown' }, { state: 'missing', attempt: 2 }, { state: 'missing', attempt: 1 }];
   const thread = { id: 'x', title: 't', deliveries: states.map(noReply => ({ kind: 'message', seq: 1, residentName: 'ミナト', noReply })),
     messages: [{ seq: 1, at: 1, author: { kind: 'human' }, text: 'a', mentions: [] }] };
-  const handle = createRoomHttp({ room: { readWindow: async () => ({ ok: true, thread, messageCount: 1, otherCount: 0 }) }, listDefinitions: () => null, getToken: () => TOKEN });
+  const handle = createRoomHttp({ room: { recipientChoices: () => null, readWindow: async () => ({ ok: true, thread, messageCount: 1, otherCount: 0, recipientState: '' }) }, listDefinitions: () => null, getToken: () => TOKEN });
   let body;
   await handle({ method: 'GET', headers: { cookie: registeredCookie(TOKEN) } }, { writeHead() {}, end: text => { body = JSON.parse(text); } },
     new URL('http://127.0.0.1/api/resident-room/thread?id=00000000-0000-4000-8000-000000000001'));
@@ -731,4 +753,241 @@ test('版: 対応表のファイルの権限やリンク数が変わっても、
     restore();
     assert.equal((await f.json(`${route}&rev=${changed.rev}`)).messages[0].images.length, 1, label);
   }
+});
+
+// ─── 返事の投稿（issue #826） ────────────────────────────────────────────────
+const REQUEST = '11111111-1111-4111-8111-111111111111';
+async function asked(t, options) {
+  const f = await fixture(t, options);
+  const { thread } = await f.post(f.resident, '確認してください', undefined, { awaitUserReply: true });
+  const messages = async () => (await f.room.readFull(thread)).thread.messages;
+  const reply = (patch = {}, headers) => f.send('post', { thread, text: 'はい', requestId: REQUEST, ...patch }, headers);
+  return { ...f, thread, messages, reply };
+}
+
+test('返事: 発言者を利用者にして投稿し、要返事は返事済みになる', async t => {
+  const f = await asked(t);
+  const preview = await (await f.send('preview', { thread: f.thread, text: 'はい' })).json();
+  const { previewRev, ...recipients } = preview;
+  assert.deepEqual(recipients, { recipients: ['ミナト'], count: 1 });
+  assert.match(previewRev, /^[a-f0-9]{40}$/);
+  const response = await f.reply();
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, seq: 2 });
+  const [, posted] = await f.messages();
+  assert.deepEqual([posted.author.kind, posted.text], ['human', 'はい']);
+  assert.equal((await f.json(`thread?id=${f.thread}`)).messages[0].reply, 'answered');
+});
+
+test('返事: 登録の無い端末・別のサイトからの要求は、本文を読む前に断る', async t => {
+  const f = await asked(t);
+  let bodies = 0;
+  f.state.afterBody = () => { bodies += 1; };
+  assert.equal((await f.reply({}, {})).status, 403);
+  assert.equal((await f.reply({}, { authorization: `Bearer ${TOKEN}` })).status, 403);
+  for (const route of ['preview', 'post', 'dismiss']) {
+    const response = await f.send(route, {}, { cookie: registeredCookie(TOKEN), origin: 'http://evil.example' });
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: 'forbidden-origin' });
+    assert.equal((await f.get(route)).status, 405);
+  }
+  assert.deepEqual([bodies, f.state.writes], [0, 0]);
+  assert.equal((await f.send('threads', {})).status, 405);
+});
+
+test('返事: 本文を受け取る間や保存の直前にトークンが再発行されたら、投稿しない', async t => {
+  const f = await asked(t);
+  f.state.afterBody = () => { f.state.token = 'c'.repeat(64); };
+  assert.equal((await f.reply()).status, 403);
+  assert.equal(f.state.writes, 0);
+  f.state.afterBody = null;
+  f.state.token = TOKEN;
+  // 本体の投稿が始まった後の再発行は、公開の直前の確認で止まる。
+  const running = f.reply();
+  while (!f.state.writes) await new Promise(resolve => setImmediate(resolve));
+  f.state.token = 'c'.repeat(64);
+  assert.equal((await running).status, 403);
+  assert.equal((await f.messages()).length, 1);
+});
+
+test('返事: 決まった項目以外は拒否し、新しいスレッドは作れない。32 KiB を超える本文は受け取らない', async t => {
+  const f = await asked(t);
+  const good = { thread: f.thread, text: 'はい', requestId: REQUEST };
+  for (const body of [
+    { ...good, author: { kind: 'resident', id: 'resident-sora', name: 'ソラ' } }, { ...good, attachmentIds: [] }, { ...good, awaitUserReply: true },
+    { text: 'はい', requestId: REQUEST }, { ...good, thread: null }, { ...good, thread: '' }, { ...good, requestId: '1' }, { ...good, text: 1 }, [good], 'null', '{',
+  ]) assert.equal((await f.send('post', body)).status, 400, JSON.stringify(body));
+  assert.equal((await f.send('post', { ...good, thread: '00000000-0000-4000-8000-000000000001' })).status, 404);
+  const writes = f.state.writes;
+  for (const [route, body] of [
+    ['preview', { thread: f.thread, text: 'a'.repeat(33 * 1024) }],
+    ['post', { ...good, text: 'a'.repeat(33 * 1024) }],
+    ['post', { ...good, text: 'a'.repeat(300 * 1024) }],
+    ['dismiss', { thread: f.thread, seq: 1, dismissed: 'a'.repeat(33 * 1024) }],
+  ]) {
+    // 接続が切れた場合は、send が失敗してテストも失敗する。
+    const response = await f.send(route, body);
+    assert.equal(response.status, 413, route);
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('connection'), 'close');
+    assert.deepEqual(await response.json(), { error: 'payload too large' });
+  }
+  assert.equal(f.state.writes, writes, '上限を超えた本文は、書き込みへ渡さない');
+  assert.equal((await f.messages()).length, 1);
+  assert.equal((await f.room.list()).threads.length, 1);
+});
+
+test('返事: 同じ番号は、同時・後からの再送でも発言を増やさず、最初の結果を返す。違う文章は断る', async t => {
+  const f = await asked(t);
+  const both = await Promise.all([f.reply(), f.reply()]);
+  for (const response of both) assert.deepEqual(await response.json(), { ok: true, seq: 2 });
+  // 一時停止の後の再送でも、記録できた送信は成功を返す。
+  await f.room.pause(f.thread);
+  assert.deepEqual(await (await f.reply()).json(), { ok: true, seq: 2 });
+  const conflict = await f.reply({ text: '違う文' });
+  assert.equal(conflict.status, 409);
+  assert.deepEqual(await conflict.json(), { error: 'request-conflict' });
+  assert.equal((await f.messages()).length, 2);
+  const paused = await f.reply({ requestId: '22222222-2222-4222-8222-222222222222' });
+  assert.deepEqual(await paused.json(), { error: 'thread-paused' });
+});
+
+test('返事: 投稿に失敗した番号は、再送で投稿できる', async t => {
+  const f = await asked(t);
+  const save = f.roomFiles.save;
+  f.roomFiles.save = async () => { throw new Error('disk'); };
+  const failed = await f.reply();
+  assert.deepEqual([failed.status, await failed.json()], [409, { error: 'save-failed' }]);
+  f.roomFiles.save = save;
+  assert.deepEqual(await (await f.reply()).json(), { ok: true, seq: 2 });
+});
+
+test('返事: 識別番号は記録に残り、アプリを起動し直した後の再送でも増えない', async t => {
+  const f = await asked(t);
+  await f.reply();
+  await f.room.close();
+  f.roomFiles.releaseOwnership();
+  const restarted = createResidentRoom({ files: createRoomFiles(f.directory), listDefinitions: () => ({ agents: AGENTS }), isStopped: () => false,
+    canDeliver: async () => ({ ok: false, reason: 'busy' }), deliver: async () => ({ status: 'not-sent' }), maxRounds: () => 10, autoPump: false, warn: () => {} });
+  t.after(() => restarted.close());
+  const again = await restarted.post({ author: f.human, threadId: f.thread, text: 'はい', requestId: REQUEST });
+  assert.deepEqual([again.ok, again.seq, again.duplicate], [true, 2, true]);
+  assert.equal((await restarted.readFull(f.thread)).thread.messages.length, 2);
+});
+
+test('返事: 宛先が停止中なら記録だけされ、届かなかったことが会話に出る', async t => {
+  const f = await asked(t);
+  f.state.stopped.add('resident-minato');
+  const { previewRev, ...recipients } = await (await f.send('preview', { thread: f.thread, text: '@ミナト はい' })).json();
+  assert.deepEqual(recipients, { recipients: [], count: 0 });
+  assert.equal((await f.json(`thread?id=${f.thread}`)).previewRev, previewRev);
+  assert.equal((await f.reply({ text: '@ミナト はい' })).status, 200);
+  const data = await f.json(`thread?id=${f.thread}`);
+  assert.deepEqual(data.messages[1].notes, ['@ミナト は停止中のため届いていません']);
+  assert.equal(data.agents[0].stopped, true);
+});
+
+test('返事をしない・要返事に戻す: 状態を切り替え、対象でない発言は断る', async t => {
+  const f = await asked(t);
+  const toggle = (patch = {}) => f.send('dismiss', { thread: f.thread, seq: 1, dismissed: true, ...patch });
+  const state = async () => (await f.json(`thread?id=${f.thread}`)).messages[0].reply;
+  assert.equal((await toggle()).status, 200);
+  assert.equal(await state(), 'dismissed');
+  assert.equal((await toggle({ dismissed: false })).status, 200);
+  assert.equal(await state(), 'waiting');
+  assert.equal((await toggle({ seq: 9 })).status, 409);
+  for (const patch of [{ seq: '1' }, { seq: 0 }, { dismissed: 'true' }, { extra: 1 }]) assert.equal((await toggle(patch)).status, 400, JSON.stringify(patch));
+  // 保存の直前にトークンが再発行されたら、変えない。
+  const running = toggle();
+  const writes = f.state.writes;
+  while (f.state.writes === writes) await new Promise(resolve => setImmediate(resolve));
+  f.state.token = 'c'.repeat(64);
+  assert.equal((await running).status, 403);
+  f.state.token = TOKEN;
+  assert.equal(await state(), 'waiting');
+});
+
+test('会話: 宛先の候補が変わると版が変わり、「変化なし」にしない', async t => {
+  const f = await asked(t);
+  const route = `thread?id=${f.thread}`;
+  const first = await f.json(route);
+  assert.equal((await f.json(`${route}&from=1&rev=${first.rev}`)).unchanged, true);
+  f.state.stopped.add('resident-sora');
+  const next = await f.json(`${route}&from=1&rev=${first.rev}`);
+  assert.equal(next.unchanged, undefined);
+  assert.equal(next.agents[1].stopped, true);
+});
+
+test('会話: 常駐の定義を読む回数は、発言の数に比例しない', async t => {
+  const f = await fixture(t);
+  const one = await f.post(f.human, '1 件目');
+  const many = await f.post(f.human, '1 件目');
+  for (let i = 2; i <= 20; i += 1) await f.post(f.human, `${i} 件目`, many.thread);
+  const reads = async thread => {
+    f.state.definitionReads = 0;
+    await f.json(`thread?id=${thread}`);
+    return f.state.definitionReads;
+  };
+  assert.equal(await reads(many.thread), await reads(one.thread));
+});
+
+test('受信の上限: 本文を送り続けても、413 を届けてから接続を閉じる', async t => {
+  const f = await asked(t);
+  const url = new URL(`${f.base}post`);
+  const request = http.request(url, { method: 'POST', headers: { cookie: registeredCookie(TOKEN) } });
+  t.after(() => request.destroy());
+  request.on('error', () => {});
+  const answered = new Promise(resolve => request.on('response', resolve));
+  const closed = new Promise(resolve => request.on('close', resolve));
+  request.write(Buffer.alloc(40 * 1024, 'a')); // 終わりは送らない
+  const response = await answered;
+  assert.equal(response.statusCode, 413);
+  response.resume();
+  await closed;
+  assert.equal(f.state.writes, 0);
+});
+
+test('受信の上限: 読み捨てる量と時間の上限で、接続を閉じる', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const exchange = () => {
+    const req = new EventEmitter();
+    const res = Object.assign(new EventEmitter(), { writableEnded: false, writeHead() {}, write() {}, end() { this.writableEnded = true; } });
+    rejectTooLarge(req, res);
+    return { req, res };
+  };
+  const bytes = exchange();
+  bytes.req.emit('data', Buffer.alloc(1024 * 1024));
+  assert.equal(bytes.res.writableEnded, false);
+  bytes.req.emit('data', Buffer.alloc(1));
+  assert.equal(bytes.res.writableEnded, true);
+  const slow = exchange();
+  t.mock.timers.tick(1999);
+  assert.equal(slow.res.writableEnded, false);
+  t.mock.timers.tick(1);
+  assert.equal(slow.res.writableEnded, true);
+});
+
+test('宛先の確認の版: 会話の取得と確認で一致し、宛先の結果に関係する変化だけで変わる', async t => {
+  const f = await asked(t);
+  const current = async () => {
+    const preview = await (await f.send('preview', { thread: f.thread, text: 'はい' })).json();
+    const data = await f.json(`thread?id=${f.thread}`);
+    assert.equal(data.previewRev, preview.previewRev);
+    return data;
+  };
+  let last = await current();
+  const step = async (label, change, changed) => {
+    await change();
+    const next = await current();
+    assert[changed ? 'notEqual' : 'equal'](next.previewRev, last.previewRev, label);
+    assert.notEqual(next.rev, last.rev, `${label}: 会話は更新されている`);
+    last = next;
+  };
+  await step('返事を求めない発言', () => f.post(f.resident, '途中の報告', f.thread), false);
+  await step('返事を求める発言', () => f.post(f.resident, 'もう一つ確認してください', f.thread, { awaitUserReply: true }), true);
+  await step('返事をしない', () => f.send('dismiss', { thread: f.thread, seq: 1, dismissed: true }), true);
+  await step('要返事に戻す', () => f.send('dismiss', { thread: f.thread, seq: 1, dismissed: false }), true);
+  await step('常駐の停止', () => f.state.stopped.add('resident-minato'), true);
 });

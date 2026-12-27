@@ -87,6 +87,8 @@ function validateThread(value, id) {
       return { name: mention.name, ...(mention.id ? { id: mention.id } : {}), status: mention.status };
     });
     return { ...(message.deliveryDelayNotified === true ? { deliveryDelayNotified: true } : {}), seq: message.seq, at: message.at, author: author.kind !== 'resident' ? { kind: author.kind, name: author.name } : { kind: 'resident', id: author.id, name: author.name }, text: checked.text, mentions, counted: message.counted,
+      // 送信の識別番号。再起動をまたぐ再送でも、同じ発言を増やさない。
+      ...(author.kind === 'human' && THREAD_ID.test(message.requestId || '') ? { requestId: message.requestId } : {}),
       ...(message.awaitUserReply && author.kind === 'resident' ? { awaitUserReply: true, replyState: message.replyState || 'waiting', ...(message.replySeq ? { replySeq: message.replySeq } : {}), replyNotified: message.replyNotified === true } : {}),
       ...(author.kind === 'system' && message.workPane && THREAD_ID.test(message.workPane.key) && /^[1-9][0-9]{0,8}$/.test(message.workPane.pane)
         && typeof message.workPane.purpose === 'string' && message.workPane.purpose.length <= 160

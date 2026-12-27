@@ -20,4 +20,11 @@ function recipients(thread, text, agents, isStopped) {
   const count = thread.messages.filter(m => ['waiting', 'dismissed'].includes(replyState(thread, m)) && queued.some(q => q.id === m.author.id)).length;
   return { mentions, recipients: queued.map(({ id, name }) => ({ id, name })), count };
 }
-module.exports = { replyState, waiting, recipients };
+// recipients の結果を左右する状態（定義・停止・要返事と辞退の数・一時停止・往復の上限）。発言や配達の状況は含めない。
+function recipientState(thread, agents, isStopped) {
+  return JSON.stringify([thread.stopped === true, thread.limitReached === true, agents.map(({ id, name }) => {
+    const states = thread.messages.filter(m => m.author.id === id).map(m => replyState(thread, m));
+    return [id, name, !!isStopped(id), states.filter(s => s === 'waiting').length, states.filter(s => s === 'dismissed').length];
+  })]);
+}
+module.exports = { replyState, waiting, recipients, recipientState };

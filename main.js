@@ -4764,7 +4764,8 @@ function startHttpApi() {
   //   - chunk は Buffer のまま貯めて最後に一度だけ decode する（日本語がチャンク境界で
   //     割れて文字化け→JSON 破損するのを防ぐ）。
   //   - サイズ制限はバイト数で判定し、超過したら 413 を返して破棄する（onBody は呼ばない）。
-  const readJsonBody = (req, res, maxBytes, onBody) => {
+  //     onTooLarge を渡した呼び出しは、超過した時点の応答と接続の後始末を自分で行う。
+  const readJsonBody = (req, res, maxBytes, onBody, onTooLarge) => {
     const chunks = [];
     let size = 0;
     let aborted = false;
@@ -4773,6 +4774,8 @@ function startHttpApi() {
       size += chunk.length; // chunk は Buffer なので length はバイト数
       if (size > maxBytes) {
         aborted = true;
+        chunks.length = 0;
+        if (onTooLarge) { onTooLarge(); return; }
         res.writeHead(413, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'payload too large' }));
         req.destroy();
@@ -4945,8 +4948,8 @@ function startHttpApi() {
     });
   };
 
-  // 相談ルームの読み取りの入口（issue #825）。トークンは再発行で変わるため、呼ぶたびに読む。
-  const roomHttp = require('./utils/residentRoomHttp').createRoomHttp({ room: residentRoom, listDefinitions: listResidentNames, getToken: () => API_TOKEN, notificationRefs: roomPushRefs });
+  // 相談ルームの入口（issue #825・#826）。トークンは再発行で変わるため、呼ぶたびに読む。
+  const roomHttp = require('./utils/residentRoomHttp').createRoomHttp({ room: residentRoom, listDefinitions: listResidentNames, getToken: () => API_TOKEN, isForbiddenOrigin, readJsonBody, notificationRefs: roomPushRefs });
 
   httpServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${API_PORT}`);

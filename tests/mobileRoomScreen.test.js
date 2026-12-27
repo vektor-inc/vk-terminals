@@ -13,15 +13,18 @@ const { STATIC_FILES, resolveStaticFilePath } = require('../utils/staticRoutes')
 const ROOT = path.join(__dirname, '..');
 const ID = '00000000-0000-4000-8000-000000000001';
 const IMAGE = '00000000-0000-4000-8000-000000000002';
-const SCRIPTS = ['residentRoomDelay.js', 'residentRoomModel.js', 'mobileRoomState.js', 'mobileRoom.js']
+const SCRIPTS = ['residentRoomDelay.js', 'residentRoomModel.js', 'mobileRoomState.js', 'mobileRoomCompose.js', 'mobileRoom.js']
   .map(name => fs.readFileSync(resolveStaticFilePath(ROOT, STATIC_FILES[`/${name}`]), 'utf8'));
 
 // 本体の rev は sha1 の 16 進 40 文字。
 const rev = letter => letter.repeat(40);
+// 宛先の確認の結果を左右する状態の版（形は rev と同じ）。
+const PREVIEW_REV = rev('e');
 const message = (seq, text = `発言 ${seq}`, extra = {}) => ({ seq, at: 1_000_000 + seq, kind: 'resident', name: 'ミナト', tone: 0, text,
-  mentions: [], reply: null, limit: false, notes: [], waits: [], noReply: [], images: [], ...extra });
+  mentions: [], reply: null, replyName: null, limit: false, notes: [], waits: [], noReply: [], images: [], ...extra });
 const page = (messages, { rev: revision = rev('a'), otherCount = messages.at(-1).seq, title = '相談の題' } = {}) => ({
-  thread: { id: ID, title, paused: false, limitReached: false, messageCount: otherCount, otherCount }, messages, rev: revision });
+  thread: { id: ID, title, paused: false, limitReached: false, messageCount: otherCount, otherCount, replyCount: 0 },
+  agents: [{ name: 'ミナト', stopped: false }, { name: 'ソラ', stopped: false }], messages, rev: revision, previewRev: PREVIEW_REV });
 const threadList = otherCount => ({ available: true, hasAgents: true, total: 1, replyTotal: 0, unreadable: 0,
   threads: [{ id: ID, title: '相談の題', updatedAt: 1_000_000, otherCount, replyCount: 0, deliveryWaitCount: 0, noReplyCount: 0, paused: false, limitReached: false }] });
 
@@ -42,7 +45,7 @@ const APP_SCRIPTS = Array.from(APP_HTML.matchAll(/<script src="\/([^"]+)"><\/scr
 const BEFORE_ROOM = APP_SCRIPTS.slice(0, APP_SCRIPTS.indexOf('mobile.js') + 1)
   .map(name => fs.readFileSync(resolveStaticFilePath(ROOT, STATIC_FILES[`/${name}`]), 'utf8'));
 
-function screen(t, { height = 500, content = 500, closeWatcher = false, search = '', step = null, app = false, expired = false, list, thread } = {}) {
+function screen(t, { height = 500, content = 500, closeWatcher = false, search = '', step = null, app = false, expired = false, viewport = false, list, thread } = {}) {
   const dom = new JSDOM(app ? APP_HTML.replace(/<script[\s\S]*?<\/script>/g, '') : '<!DOCTYPE html><div id="list"></div><button id="room-card" hidden></button><div id="room-view" hidden></div>',
     { url: `http://localhost/${search}`, runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
@@ -59,15 +62,30 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
     scrollTop: { configurable: true, get: () => size.top, set: value => { size.top = Math.max(0, Math.min(value, scrollHeight() - clientHeight())); } },
   });
   window.Element.prototype.scrollIntoView = () => {};
+  // キーボードで縮む表示範囲。jsdom に無いため、求められたテストだけに入れる。
+  if (viewport) Object.defineProperty(window, 'visualViewport', { configurable: true, value: Object.assign(new window.EventTarget(), { height: 700, offsetTop: 0, scale: 1 }) });
   // list・thread は、最初の取得から返したい応答があるときに渡す。
   const server = { list: list || (() => [200, threadList(2)]), thread: thread || (() => [200, page([message(1), message(2)])]) };
+  server.previewRev = PREVIEW_REV;
   const requests = [];
+  // 書き込みの応答。投げると、応答が届かない扱いになる。
+  server.write = (route, body) => (route === 'preview' ? [200, { recipients: ['ミナト'], count: 1 }] : [200, { ok: true, seq: 3 }]);
+  const writes = [];
+  if (!window.crypto?.getRandomValues) Object.defineProperty(window, 'crypto', { configurable: true, value: require('node:crypto').webcrypto });
   const pane = { status: expired ? 401 : 200 };
-  window.fetch = async url => {
+  window.fetch = async (url, init) => {
     requests.push(String(url));
     if (!String(url).includes('/api/resident-room/')) return { status: pane.status, ok: pane.status < 300, json: async () => ({}) };
-    const [status, body] = await (url.includes('/threads') ? server.list(url) : server.thread(url));
-    return { status, ok: status < 300, json: async () => JSON.parse(JSON.stringify(body)) };
+    let answer;
+    if (init?.method === 'POST') {
+      const route = url.split('/').pop(), sent = JSON.parse(init.body);
+      writes.push({ route, ...sent });
+      answer = server.write(route, sent);
+    } else answer = url.includes('/threads') ? server.list(url) : server.thread(url);
+    const [status, body] = await answer;
+    // 宛先の確認の応答には、指定が無ければ今の版を付ける。
+    const sent = String(url).endsWith('/preview') && body.recipients ? { previewRev: server.previewRev, ...body } : body;
+    return { status, ok: status < 300, json: async () => JSON.parse(JSON.stringify(sent)) };
   };
   let next = null;
   // 定期更新の予約だけを控え、それ以外（履歴の移動に jsdom が使うものを含む）はそのまま動かす。
@@ -106,7 +124,10 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
   const $ = selector => document.querySelector(selector);
   const view = () => window.history.state?.vktRoom?.view ?? null;
   const api = {
-    window, document, size, server, worker, $, view, watchers, requests, pane, startRoom,
+    window, document, size, server, worker, $, view, watchers, requests, pane, startRoom, writes,
+    posts: () => writes.filter(item => item.route === 'post'),
+    input: () => $('.mroom-input'),
+    type(text) { const input = $('.mroom-input'); input.value = text; input.dispatchEvent(new window.Event('input', { bubbles: true })); },
     // 端末の「戻る」（close request）。受け取る CloseWatcher があれば閉じ、無ければ false。
     closeRequest: () => {
       const watcher = [...watchers].at(-1);
@@ -365,11 +386,17 @@ test('最初の取得に「変化なし」が返っても、読み込み失敗�
   assert.match(ui.$('.mroom-state').textContent, /読み込めませんでした。/);
 });
 
-test('返事を待っている発言には、返事ができる場所を書く', async t => {
+test('返事を待っている発言には、返事を書く・返事をしないのボタンを出す', async t => {
   const ui = screen(t);
-  ui.server.thread = () => [200, page([message(1, '質問', { reply: 'waiting' })])];
+  ui.server.thread = () => [200, page([message(1, '質問', { reply: 'waiting', replyName: 'ミナト' })])];
   await ui.openThread();
-  assert.equal(ui.$('.mroom-note').textContent, 'あなたの返事を待っています。返事は、パソコンの相談ルームでできます。');
+  assert.equal(ui.$('.mroom-note').textContent, 'あなたの返事を待っています');
+  assert.deepEqual(Array.from(ui.document.querySelectorAll('.mroom-replies button'), node => node.textContent), ['ミナトに返事を書く', '返事をしない']);
+  // 通知や一覧から開いただけでは、入力欄を開かない。
+  assert.notEqual(ui.document.activeElement, ui.input());
+  ui.$('[data-action="write"]').click();
+  assert.equal(ui.input().value, '@ミナト ');
+  assert.equal(ui.document.activeElement, ui.input());
 });
 
 test('拡大画像は読み込み中と失敗を知らせ、もう一度読み込める', async t => {
@@ -626,7 +653,7 @@ for (const [name, rest] of [['末尾の 40px 手前', 40], ['ちょうど末尾'
 function coverLayout(ui) {
   // 発言が 1 件増えるごとに、中身は 100px 高くなる。
   ui.size.extra = () => Math.max(0, ui.bubbles().length - 2) * 100;
-  ui.size.covered = () => (ui.$('.mroom-banner').hidden ? 0 : 62) + (ui.$('.mroom-foot').hidden ? 0 : 90)
+  ui.size.covered = () => (ui.$('.mroom-banner').hidden ? 0 : 62) + (ui.$('.mroom-foot-warning') ? 90 : 0)
     + (ui.$('.mroom-title').textContent.length > 20 ? 22 : 0);
 }
 const paused = data => ({ ...data, thread: { ...data.thread, paused: true } });
@@ -2002,3 +2029,1066 @@ test('移動先の URL へ開き直している途中で次の通知を押した
   await done;
   await assertRoomB(app.windows[0].ui);
 });
+
+// ─── 返事（issue #826） ──────────────────────────────────────────────────────
+const sendButton = ui => ui.$('.mroom-send');
+const status = ui => ui.$('.mroom-send-status').textContent;
+const OTHER_THREAD = '00000000-0000-4000-8000-000000000009';
+const replyThread = url => {
+  const id = new URL(url, 'http://localhost').searchParams.get('id');
+  const body = page([message(1), message(2)]);
+  return [200, { ...body, thread: { ...body.thread, id } }];
+};
+async function openReply(t, setup) {
+  const ui = screen(t);
+  ui.server.thread = replyThread;
+  setup?.(ui);
+  await ui.openThread();
+  return ui;
+}
+
+test('返事: 送信中は押せず、二度押しても 1 回だけ送る。成功したら入力欄を空にする', async t => {
+  let finish;
+  const ui = await openReply(t, ui => { ui.server.write = () => new Promise(resolve => { finish = resolve; }); });
+  ui.type('お願いします');
+  sendButton(ui).click();
+  sendButton(ui).click();
+  assert.equal(sendButton(ui).textContent, '送信中…');
+  assert.equal(sendButton(ui).getAttribute('aria-disabled'), 'true');
+  assert.equal(ui.input().readOnly, true);
+  assert.equal(ui.posts().length, 1);
+  assert.deepEqual(Object.keys(ui.posts()[0]).sort(), ['requestId', 'route', 'text', 'thread']);
+  finish([200, { ok: true, seq: 3 }]);
+  await until(() => ui.input().value === '', '入力欄が空');
+  assert.equal(sendButton(ui).textContent, '送信');
+  assert.equal(status(ui), '');
+});
+
+test('返事: 本体が断ったら失敗の文を出し、書いた文を残す', async t => {
+  const ui = await openReply(t, ui => { ui.server.write = () => [409, { error: 'save-failed' }]; });
+  ui.type('残る文');
+  sendButton(ui).click();
+  await until(() => status(ui), '失敗の文');
+  assert.equal(status(ui), '送信できませんでした。書いた文は残っています。もう一度送信してください。');
+  assert.equal(ui.input().value, '残る文');
+});
+
+test('返事: 応答が届かないときは自動で送り直さず会話を読み直し、同じ文なら同じ番号で送る', async t => {
+  const ui = await openReply(t, ui => { ui.server.write = route => { if (route === 'post') throw new Error('offline'); return [200, { recipients: [], count: 0 }]; }; });
+  ui.type('届いたかもしれない文');
+  const reads = () => ui.requests.filter(url => url.includes('/thread?')).length;
+  const before = reads();
+  sendButton(ui).click();
+  await until(() => status(ui), '不明の文');
+  assert.equal(status(ui), '送信できたか確認できません。先に会話を確かめ、出ていなければもう一度送信してください。');
+  await until(() => reads() > before, '読み直し');
+  await settle();
+  assert.equal(ui.posts().length, 1, '自動では送り直さない');
+  sendButton(ui).click();
+  await until(() => ui.posts().length === 2 && status(ui), '2 回目');
+  assert.equal(ui.posts()[1].requestId, ui.posts()[0].requestId);
+  ui.type('直した文');
+  sendButton(ui).click();
+  await until(() => ui.posts().length === 3 && status(ui), '3 回目');
+  assert.notEqual(ui.posts()[2].requestId, ui.posts()[0].requestId);
+  // 欄を空にしてから書いた同じ文は、新しい発言にする。
+  ui.type('');
+  ui.type('直した文');
+  sendButton(ui).click();
+  await until(() => ui.posts().length === 4 && status(ui), '4 回目');
+  assert.notEqual(ui.posts()[3].requestId, ui.posts()[2].requestId);
+});
+
+test('返事: 書いた文・カーソル・送信の状態は、定期更新と会話の切り替えをまたいで、スレッドごとに残る', async t => {
+  let finish;
+  const ui = await openReply(t, ui => { ui.server.write = route => (route === 'post' ? new Promise(resolve => { finish = resolve; }) : [200, { recipients: [], count: 0 }]); });
+  const first = ui.input();
+  ui.type('1 つ目の下書き');
+  first.focus();
+  first.setSelectionRange(3, 3);
+  ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...body, rev: rev('b'), messages: [...body.messages, message(3)] }]; };
+  await ui.tick();
+  assert.equal(ui.input(), first);
+  assert.equal(ui.document.activeElement, first);
+  assert.deepEqual([first.value, first.selectionStart], ['1 つ目の下書き', 3]);
+  sendButton(ui).click();
+
+  ui.notify({ thread: OTHER_THREAD, seq: 1 });
+  await until(() => ui.input() && ui.input() !== first, '別のスレッドの入力欄');
+  assert.equal(ui.input().value, '');
+  assert.equal(sendButton(ui).textContent, '送信');
+  assert.notEqual(ui.document.activeElement, ui.input(), '通知から開いても入力欄にフォーカスしない');
+  ui.type('2 つ目の下書き');
+
+  ui.notify({ thread: ID, seq: 1 });
+  await until(() => ui.input() === first, '元の入力欄');
+  assert.equal(first.value, '1 つ目の下書き');
+  assert.equal(sendButton(ui).textContent, '送信中…');
+  finish([200, { ok: true, seq: 4 }]);
+  await until(() => first.value === '', '送信の完了');
+  ui.notify({ thread: OTHER_THREAD, seq: 1 });
+  await until(() => ui.input() && ui.input() !== first, '別のスレッド');
+  assert.equal(ui.input().value, '2 つ目の下書き');
+});
+
+test('返事: 改行キーでは送らない', async t => {
+  const ui = await openReply(t);
+  ui.type('改行する文');
+  for (const init of [{ key: 'Enter' }, { key: 'Enter', metaKey: true }, { key: 'Enter', isComposing: true }]) {
+    const event = new ui.window.KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+    ui.input().dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false);
+  }
+  await settle();
+  assert.equal(ui.posts().length, 0);
+  assert.equal(ui.input().closest('form'), null);
+});
+
+test('返事: 通信が切れたら送信を押せず、書いた文を残すと案内する', async t => {
+  const ui = await openReply(t);
+  ui.type('書きかけ');
+  ui.server.thread = () => { throw new Error('offline'); };
+  ui.server.list = () => { throw new Error('offline'); };
+  await ui.tick();
+  assert.equal(ui.$('.mroom-hint').textContent, 'つながると送信できます。書いた文は残っています。');
+  assert.equal(sendButton(ui).getAttribute('aria-disabled'), 'true');
+  sendButton(ui).click();
+  await settle();
+  assert.equal(ui.posts().length, 0);
+  assert.equal(ui.input().value, '書きかけ');
+  ui.server.thread = replyThread;
+  ui.server.list = () => [200, threadList(2)];
+  await ui.tick();
+  assert.equal(sendButton(ui).getAttribute('aria-disabled'), 'false');
+});
+
+test('返事: 一時停止中と届けられる常駐エージェントがいないときは、入力欄の代わりに理由を出す', async t => {
+  const variant = patch => url => { const [code, body] = replyThread(url); return [code, patch(body)]; };
+  const paused = await openReply(t, ui => { ui.server.thread = variant(body => ({ ...body, thread: { ...body.thread, paused: true },
+    messages: [message(1, '質問', { reply: 'waiting', replyName: 'ミナト' })] })); });
+  assert.equal(paused.input(), null);
+  assert.match(paused.$('.mroom-foot').textContent, /一時停止中です。発言は誰にも届きません。/);
+  assert.equal(paused.$('[data-action="write"]'), null);
+  assert.ok(paused.$('[data-action="toggle"]'));
+  const none = await openReply(t, ui => { ui.server.thread = variant(body => ({ ...body, agents: [] })); });
+  assert.equal(none.input(), null);
+  assert.equal(none.$('.mroom-foot').textContent, '返事を届けられる常駐エージェントがいません。');
+});
+
+test('返事: 宛先のボタンで @名前 を出し入れし、停止中の相手は足せない。名前は文字のまま表示する', async t => {
+  const ui = await openReply(t, ui => { ui.server.thread = url => { const [code, body] = replyThread(url);
+    return [code, { ...body, agents: [{ name: 'ミナト', stopped: false }, { name: '<img src=x>', stopped: true }] }]; }; });
+  const [minato, stopped] = ui.document.querySelectorAll('.mroom-to-button');
+  assert.equal(stopped.textContent, '@<img src=x>（停止中）');
+  assert.equal(ui.document.querySelector('.mroom-to img'), null);
+  stopped.click();
+  assert.equal(ui.input().value, '');
+  minato.click();
+  assert.equal(ui.input().value, '@ミナト ');
+  assert.equal(minato.getAttribute('aria-pressed'), 'true');
+  await until(() => ui.$('.mroom-hint').textContent === 'ミナト に届きます。1 件が返事済みになります。', '案内');
+  minato.click();
+  assert.equal(ui.input().value, '');
+});
+
+test('返事: 「返事をしない」は発言の番号を指定して送り、失敗したら知らせる', async t => {
+  const ui = await openReply(t, ui => {
+    ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...body, messages: [message(1, '質問', { reply: 'waiting', replyName: 'ミナト' })] }]; };
+    ui.server.write = () => [409, { error: 'save-failed' }];
+  });
+  ui.$('[data-action="toggle"]').click();
+  await until(() => ui.$('.mroom-note.is-error'), '失敗の文');
+  assert.deepEqual(ui.writes.filter(item => item.route === 'dismiss'), [{ route: 'dismiss', thread: ID, seq: 1, dismissed: true }]);
+  assert.equal(ui.$('.mroom-note.is-error').textContent, '保存できませんでした。もう一度操作してください。');
+});
+
+test('返事: 送信が 403 になったら、書いた文を含めて内容を消し、登録の案内を出す', async t => {
+  const ui = await openReply(t, ui => { ui.server.write = () => [403, { error: 'not-registered' }]; });
+  ui.type('秘密の返事');
+  sendButton(ui).click();
+  await until(() => ui.$('.mroom-state'), '案内');
+  assert.match(ui.$('.mroom-state').textContent, /この端末は登録されていない/);
+  assert.equal(ui.input(), null);
+});
+
+// 本体が断った理由ごとの、画面の文と書いた文の扱い。not-registered は上の 403 のテスト、thread-not-found は下のテスト。
+const KEPT = '書いた文は残っています。';
+const RETRY = `送信できませんでした。${KEPT}もう一度送信してください。`;
+const TOO_LONG = `送信できませんでした。文章が長すぎます。短くするか、分けて送ってください（日本語は約 2,700 文字まで）。${KEPT}`;
+const UNKNOWN = '送信できたか確認できません。先に会話を確かめ、出ていなければもう一度送信してください。';
+for (const [code, error, expected] of [
+  [403, 'forbidden-origin', RETRY],
+  [409, 'thread-full', `送信できませんでした。このスレッドには、これ以上記録できません。パソコンの相談ルームで新しい相談を始めてください。${KEPT}`],
+  [413, 'payload too large', TOO_LONG],
+  [409, 'message-too-large', TOO_LONG],
+  [409, 'message-invalid', `送信できませんでした。空でない文章にし、制御文字や不可視の文字（ゼロ幅文字など）を含めないでください。`],
+  [409, 'save-failed', RETRY],
+  [409, 'thread-paused', RETRY],
+  [500, 'write-failed', UNKNOWN],
+]) {
+  test(`返事: ${code} ${error} で断られたら、理由に合う文を出して書いた文を残す`, async t => {
+    const ui = await openReply(t, ui => { ui.server.write = route => (route === 'post' ? [code, { error }] : [200, { recipients: [], count: 0 }]); });
+    ui.type('残る文');
+    sendButton(ui).click();
+    await until(() => status(ui), '失敗の文');
+    await settle();
+    assert.equal(status(ui), expected);
+    assert.equal(ui.input().value, '残る文');
+    assert.equal(ui.$('.mroom-state'), null, '登録の案内は出さない');
+  });
+}
+
+test('返事: 送信の前にスレッドが削除されていたら、一覧へ戻って削除を知らせる', async t => {
+  const ui = await openReply(t, ui => { ui.server.write = route => (route === 'post' ? [404, { error: 'thread-not-found' }] : [200, { recipients: [], count: 0 }]); });
+  ui.type('届かない文');
+  sendButton(ui).click();
+  await until(() => ui.view() === 'list', '一覧');
+  await settle();
+  assert.match(ui.$('.mroom-banner').textContent, /このスレッドは削除されています。/);
+  assert.equal(ui.input(), null);
+});
+
+test('返事: 「返事をしない」が送信元の検査で断られても、内容と書いた文を消さない', async t => {
+  const ui = await openReply(t, ui => {
+    ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...body, messages: [message(1, '質問', { reply: 'waiting', replyName: 'ミナト' })] }]; };
+    ui.server.write = route => (route === 'dismiss' ? [403, { error: 'forbidden-origin' }] : [200, { recipients: [], count: 0 }]);
+  });
+  ui.type('書きかけ');
+  ui.$('[data-action="toggle"]').click();
+  await until(() => ui.$('.mroom-note.is-error'), '失敗の文');
+  assert.equal(ui.input().value, '書きかけ');
+  assert.equal(ui.$('.mroom-state'), null);
+});
+
+test('返事: 長すぎる文は送らずに、書いた文を残して長さを案内する', async t => {
+  const ui = await openReply(t);
+  const long = 'あ'.repeat(2731);
+  ui.type(long);
+  sendButton(ui).click();
+  await settle();
+  assert.equal(status(ui), TOO_LONG);
+  assert.equal(ui.input().value, long);
+  assert.equal(ui.posts().length, 0);
+});
+
+test('返事: 届いたか分からない案内は、編集しても欄を空にしても、次に送るまで残る', async t => {
+  let lost = true;
+  const ui = await openReply(t, ui => { ui.server.write = route => {
+    if (route !== 'post') return [200, { recipients: [], count: 0 }];
+    if (lost) throw new Error('offline');
+    return [200, { ok: true, seq: 3 }];
+  }; });
+  ui.type('届いたかもしれない文');
+  sendButton(ui).click();
+  await until(() => status(ui), '不明の文');
+  for (const text of ['直した文', '', 'あ'.repeat(3000)]) {
+    ui.type(text);
+    assert.equal(status(ui), UNKNOWN, `${text.length} 文字`);
+  }
+  // 送らずに断る長すぎる文の案内の後も、編集すれば戻る。
+  sendButton(ui).click();
+  assert.equal(status(ui), TOO_LONG);
+  ui.type('短くした文');
+  assert.equal(status(ui), UNKNOWN);
+  lost = false;
+  sendButton(ui).click();
+  await until(() => ui.input().value === '', '送信の完了');
+  assert.equal(status(ui), '');
+  ui.type('次の文');
+  assert.equal(status(ui), '');
+});
+
+test('返事: 送信中と送信しましたは常設の読み上げ領域に流し、失敗は状態の要素だけで伝える', async t => {
+  let finish;
+  const ui = await openReply(t, ui => { ui.server.write = route => (route === 'post' ? new Promise(resolve => { finish = resolve; }) : [200, { recipients: [], count: 0 }]); });
+  const live = ui.$('[aria-live]');
+  const element = ui.$('.mroom-send-status');
+  // 読み上げの要素は、文が無いときも隠さない。
+  assert.equal(element.hidden, false);
+  ui.type('お願いします');
+  sendButton(ui).click();
+  assert.equal(live.textContent, '送信中');
+  finish([409, { error: 'save-failed' }]);
+  await until(() => status(ui), '失敗の文');
+  assert.equal(live.textContent, '', '失敗を二重に読み上げない');
+  sendButton(ui).click();
+  assert.equal(live.textContent, '送信中');
+  finish([200, { ok: true, seq: 3 }]);
+  await until(() => live.textContent === '送信しました', '送信しました');
+  assert.equal(element.hidden, false);
+});
+
+// 下部の箱が低いと、失敗の文は送信の行の裏に出る。見えていないときだけ、箱を文の先頭まで送る。
+for (const [name, statusTop, expected] of [
+  ['送信の行の裏に出たら、箱を文の先頭まで送る', 460, 156],
+  ['送信の行より上に全部見えていたら、箱を動かさない', 310, 0],
+]) {
+  test(`返事: 失敗の文が${name}`, async t => {
+    const ui = await openReply(t, ui => { ui.server.write = route => (route === 'post' ? [409, { error: 'save-failed' }] : [200, { recipients: [], count: 0 }]); });
+    // 箱は 300〜、送信の行は 360〜、文の高さは 40。
+    const rects = { 'mroom-foot': [300, 100], 'mroom-compose-row': [360, 48], 'mroom-send-status': [statusTop, 40] };
+    ui.window.Element.prototype.getBoundingClientRect = function () {
+      const [top, height] = rects[this.className] || [0, 0];
+      return { top, bottom: top + height };
+    };
+    let scrollTop = 0;
+    Object.defineProperty(ui.$('.mroom-foot'), 'scrollTop', { get: () => scrollTop, set: value => { scrollTop = value; } });
+    ui.type('お願いします');
+    sendButton(ui).click();
+    await until(() => status(ui), '失敗の文');
+    assert.equal(scrollTop, expected);
+  });
+}
+
+// 案内を読んだ後に箱を戻して宛先を選び直せるように、同じ案内のままなら箱を動かさない。
+test('返事: 結果不明の案内が同じまま宛先や本文を変えても、箱のスクロール位置は変わらない', async t => {
+  const ui = await openReply(t, ui => { ui.server.write = route => (route === 'post' ? [500, { error: 'write-failed' }] : [200, { recipients: [], count: 0 }]); });
+  const rects = { 'mroom-foot': [300, 100], 'mroom-compose-row': [360, 48], 'mroom-send-status': [460, 40] };
+  ui.window.Element.prototype.getBoundingClientRect = function () {
+    const [top, height] = rects[this.className] || [0, 0];
+    return { top, bottom: top + height };
+  };
+  let scrollTop = 0;
+  Object.defineProperty(ui.$('.mroom-foot'), 'scrollTop', { get: () => scrollTop, set: value => { scrollTop = value; } });
+  ui.type('お願いします');
+  sendButton(ui).click();
+  await until(() => status(ui) === UNKNOWN, '結果不明の案内');
+  assert.equal(scrollTop, 156, '案内が出た時点では箱を送る');
+  scrollTop = 0;
+  ui.$('.mroom-to-button').click();
+  ui.type('@ミナト 書き直し');
+  assert.equal(status(ui), UNKNOWN);
+  assert.equal(scrollTop, 0);
+  // 送り直すと文がいったん消えるため、同じ結果でも案内をもう一度見せる。
+  sendButton(ui).click();
+  assert.equal(status(ui), '');
+  await until(() => status(ui) === UNKNOWN, '2 回目の案内');
+  assert.equal(scrollTop, 156);
+});
+
+const hintText = ui => ui.$('.mroom-hint').textContent;
+for (const [name, change] of [
+  ['宛先の状態の版だけ', body => body],
+  ['要返事の件数', body => ({ ...body, thread: { ...body.thread, replyCount: 1 } })],
+  ['宛先の停止状態', body => ({ ...body, agents: [{ name: 'ミナト', stopped: true }, { name: 'ソラ', stopped: false }] })],
+]) {
+  test(`返事: 本文を変えずに${name}が変わったら、応答が届くまで前の宛先の案内を残さない`, async t => {
+    let held = null;
+    const ui = await openReply(t, ui => { ui.server.write = () => (held ? new Promise(held) : [200, { recipients: ['ミナト'], count: 0 }]); });
+    ui.type('@ミナト はい');
+    await until(() => hintText(ui) === 'ミナト に届きます。', '最初の案内');
+    // 変化の無い定期更新では、確かめ直さない。
+    const previews = () => ui.writes.filter(item => item.route === 'preview').length;
+    const before = previews();
+    await ui.tick();
+    assert.equal(previews(), before);
+    assert.equal(hintText(ui), 'ミナト に届きます。');
+    let answer;
+    held = resolve => { answer = resolve; };
+    ui.server.previewRev = rev('d');
+    ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...change(body), rev: rev('b'), previewRev: rev('d') }]; };
+    await ui.tick();
+    assert.equal(hintText(ui), '宛先を確認しています…');
+    await until(() => answer, '確かめ直し');
+    answer([200, { recipients: [], count: 0 }]);
+    await until(() => hintText(ui) === 'この発言は誰にも届きません。名前や停止状態を確認してください。', '新しい案内');
+  });
+}
+
+test('返事: 宛先を書き換えたら、すぐに確認中にする', async t => {
+  const ui = await openReply(t);
+  ui.type('@ミナト はい');
+  await until(() => hintText(ui) === 'ミナト に届きます。1 件が返事済みになります。', '最初の案内');
+  ui.type('@ソラ はい');
+  assert.equal(hintText(ui), '宛先を確認しています…');
+});
+
+// 入力欄を出せない理由ごとの、理由の文と、書きかけがあるときに足す文。
+const NO_AGENTS = '返事を届けられる常駐エージェントがいません。';
+const stoppedAll = [{ name: 'ミナト', stopped: true }, { name: 'ソラ', stopped: true }];
+for (const [name, change, reason, draft] of [
+  ['一時停止', body => ({ ...body, thread: { ...body.thread, paused: true } }),
+    '一時停止中です。発言は誰にも届きません。再開は、パソコンの相談ルームの「再開する」からできます。', '書いた文は残っています。再開すると表示されます。'],
+  ['往復の上限で要返事なし', body => ({ ...body, thread: { ...body.thread, limitReached: true } }),
+    '常駐同士の会話は終了しました。続ける場合は、パソコンの相談ルームで新しい相談を始めてください。', '書いた文は残っています。返事を待つ発言があるときに表示されます。'],
+  ['常駐エージェントが無い', body => ({ ...body, agents: [] }), NO_AGENTS, '書いた文は残っています。常駐エージェントを追加すると表示されます。'],
+  ['全員停止中', body => ({ ...body, agents: stoppedAll }),
+    `${NO_AGENTS}常駐エージェントはすべて停止中です。再開は、パソコンの VK Terminals からできます。`, '書いた文は残っています。常駐エージェントを再開すると表示されます。'],
+]) {
+  test(`返事: ${name}に変わったら、入力欄の代わりに理由を出して読み上げ、書きかけは残す`, async t => {
+    const ui = await openReply(t);
+    ui.type('書きかけ');
+    ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...change(body), rev: rev('b') }]; };
+    await ui.tick();
+    assert.equal(ui.input(), null);
+    assert.equal(ui.$('.mroom-foot').textContent, reason + draft);
+    assert.equal(ui.$('[aria-live]').textContent, reason + draft);
+    ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...body, rev: rev('c') }]; };
+    await ui.tick();
+    assert.equal(ui.input().value, '書きかけ');
+    assert.equal(ui.$('[aria-live]').textContent, '');
+  });
+
+  test(`返事: ${name}の会話を開いたときは、書きかけの案内も読み上げもしない`, async t => {
+    const ui = await openReply(t, ui => { ui.server.thread = url => { const [code, body] = replyThread(url); return [code, change(body)]; }; });
+    assert.equal(ui.input(), null);
+    assert.equal(ui.$('.mroom-foot').textContent, reason);
+    assert.equal(ui.$('[aria-live]').textContent, '');
+  });
+}
+
+test('返事: 入力欄が理由に変わるのと新着が重なっても、両方を読み上げる', async t => {
+  const ui = await openReply(t);
+  ui.server.thread = url => { const [code, body] = replyThread(url);
+    return [code, { ...body, rev: rev('b'), thread: { ...body.thread, limitReached: true }, messages: [...body.messages, message(3, '要点の報告')] }]; };
+  await ui.tick();
+  assert.match(ui.$('[aria-live]').textContent, /常駐同士の会話は終了しました。.*ミナトの発言: 要点の報告/);
+});
+
+test('返事: 往復の上限でも要返事があれば、入力欄を出す', async t => {
+  const ui = await openReply(t, ui => { ui.server.thread = url => { const [code, body] = replyThread(url);
+    return [code, { ...body, thread: { ...body.thread, limitReached: true, replyCount: 1 } }]; }; });
+  assert.ok(ui.input());
+});
+
+test('返事: 一部の常駐エージェントが停止中なら、停止中の宛先を書いても送れて、届かなかったことが会話に出る', async t => {
+  const ui = await openReply(t, ui => {
+    ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...body, agents: [{ name: 'ミナト', stopped: false }, { name: 'ソラ', stopped: true }] }]; };
+    ui.server.write = route => (route === 'preview' ? [200, { recipients: [], count: 0 }] : [200, { ok: true, seq: 3 }]);
+  });
+  ui.type('@ソラ お願いします');
+  await until(() => hintText(ui) === 'この発言は誰にも届きません。名前や停止状態を確認してください。', '案内');
+  ui.server.thread = url => { const [code, body] = replyThread(url);
+    return [code, { ...body, rev: rev('b'), messages: [...body.messages, message(3, '@ソラ お願いします', { kind: 'human', name: '利用者', notes: ['@ソラ は停止中のため届いていません'] })] }]; };
+  sendButton(ui).click();
+  await until(() => /停止中のため届いていません/.test(ui.text()), '届かなかった表示');
+  assert.equal(ui.posts().length, 1);
+});
+
+// キーボードで表示範囲が縮むときの位置。見えている範囲は 0〜500、吹き出しの上下は差し込む。
+async function openQuestion(t, bubbleTop, bubbleHeight = 80) {
+  const ui = screen(t, { viewport: true });
+  ui.server.thread = () => [200, page([message(1, '質問', { reply: 'waiting', replyName: 'ミナト' }), message(2, '後の発言')])];
+  await ui.openThread();
+  const shown = [];
+  ui.window.Element.prototype.scrollIntoView = function (options) { shown.push([this.className, options.block]); };
+  ui.window.Element.prototype.getBoundingClientRect = function () {
+    const top = this.classList.contains('mroom-bubble') ? bubbleTop : 0;
+    return { top, bottom: top + (this.classList.contains('mroom-scroll') ? 500 : bubbleHeight) };
+  };
+  const resize = height => {
+    ui.window.visualViewport.height = height;
+    ui.window.visualViewport.dispatchEvent(new ui.window.Event('resize'));
+  };
+  resize(700);
+  return { ui, shown, resize };
+}
+
+test('返事: 質問が見えている状態で入力欄を押して範囲が縮んだら、吹き出しの末尾に合わせる', async t => {
+  const { ui, shown, resize } = await openQuestion(t, 200);
+  ui.input().focus();
+  resize(400);
+  assert.deepEqual(shown, [['mroom-bubble', 'end']]);
+  // 範囲が縮まない移動や、広がるときは、合わせ直さない。
+  resize(400);
+  resize(700);
+  assert.equal(shown.length, 1);
+});
+
+for (const type of ['pointerdown', 'touchmove', 'wheel']) {
+  test(`返事: 利用者が会話を動かした（${type}）後は、範囲が縮んでも位置を戻さない`, async t => {
+    const { ui, shown, resize } = await openQuestion(t, 200);
+    ui.input().focus();
+    resize(400);
+    ui.$('.mroom-scroll').dispatchEvent(new ui.window.Event(type));
+    resize(300);
+    assert.equal(shown.length, 1);
+  });
+}
+
+test('返事: 質問が見えていなければ、入力欄を押しても位置を合わせない', async t => {
+  const { ui, shown, resize } = await openQuestion(t, 900);
+  ui.input().focus();
+  resize(400);
+  assert.deepEqual(shown, []);
+});
+
+test('返事: 「返事を書く」で開いた場合も、吹き出しの末尾に合わせる', async t => {
+  const { ui, shown, resize } = await openQuestion(t, 900);
+  ui.$('[data-action="write"]').click();
+  resize(400);
+  assert.deepEqual(shown, [['mroom-bubble', 'end'], ['mroom-bubble', 'end']]);
+});
+
+// 端末によっては、click の前にボタンへフォーカスが移り、入力欄のフォーカスが外れる（issue #826）。
+// 本文の最後の行が隠れていれば末尾に合わせる。画面の高さでは分けない。
+test('返事: キーボードが出たままの画面で、ボタンへフォーカスが移ってから「返事を書く」を押しても、隠れた吹き出しを見せる', async t => {
+  const { ui, shown, resize } = await openQuestion(t, 900);
+  ui.input().focus();
+  resize(175);
+  const write = ui.$('[data-action="write"]');
+  write.focus();
+  assert.equal(ui.document.activeElement, write);
+  assert.deepEqual(shown, []);
+  write.click();
+  assert.deepEqual(shown, [['mroom-bubble', 'end']]);
+  // 押した質問が返事先として残り、さらに縮んでも末尾に合わせる。
+  resize(140);
+  assert.equal(shown.length, 2);
+});
+
+// 会話の表示域は 0〜500。余白は、吹き出しの下の余白と枠（13px）と行の高さ（22px）を差し込んで確かめる。
+for (const [name, top, height, inset, moved] of [
+  ['吹き出しの上端と下端がどちらも表示域の外', -100, 700, false, true],
+  ['上側だけが隠れて、最後の行は見えている', -100, 400, false, false],
+  ['下端が隠れている', 450, 80, false, true],
+  ['吹き出し全体が上に外れている', -200, 80, false, true],
+  ['下の余白だけが見えている', -70, 80, true, true],
+  ['下の余白だけが隠れている', 430, 80, true, false],
+]) {
+  test(`返事: 「返事を書く」は、本文の最後の行が隠れているときだけ末尾に合わせる（${name}）`, async t => {
+    const { ui, shown } = await openQuestion(t, top, height);
+    if (inset) Object.assign(ui.$('.mroom-message.needs-reply .mroom-bubble').style, { paddingBottom: '12px', borderBottom: '1px solid', lineHeight: '22px' });
+    ui.$('[data-action="write"]').click();
+    assert.deepEqual(shown, moved ? [['mroom-bubble', 'end']] : []);
+  });
+}
+
+// 拡大している間は、利用者が見ている位置を動かさない。
+for (const [name, bubbleTop, operate] of [
+  ['「返事を書く」を押し', 900, ui => ui.$('[data-action="write"]').click()],
+  ['入力欄を直接押し', 200, ui => ui.input().focus()],
+]) {
+  test(`返事: 拡大中は${name}ても、その後に範囲が縮んでも会話を動かさない`, async t => {
+    const { ui, shown, resize } = await openQuestion(t, bubbleTop);
+    ui.window.visualViewport.scale = 2;
+    operate(ui);
+    assert.equal(ui.document.activeElement, ui.input());
+    assert.deepEqual(shown, [], '押した直後');
+    resize(350);
+    resize(200);
+    assert.deepEqual(shown, [], '範囲が縮んだ時点');
+    // キーボードが出たまま拡大をやめると範囲は広がる。ここでも合わせ直さない。
+    ui.window.visualViewport.scale = 1;
+    resize(400);
+    assert.deepEqual(shown, [], '拡大をやめた時点');
+  });
+}
+
+// 宛先の確認が失敗した場合。会話の取得は、rev を送ると「変化なし」を返す。
+const unchangedThread = url => (url.includes('&rev=') ? [200, { unchanged: true, rev: rev('a') }] : replyThread(url));
+const previewCount = ui => ui.writes.filter(item => item.route === 'preview').length;
+for (const [name, failure, thread] of [
+  ['503', () => [503, { error: 'unavailable' }], unchangedThread],
+  ['通信の失敗', () => { throw new Error('offline'); }, unchangedThread],
+  ['503（会話の本体が返る更新）', () => [503, { error: 'unavailable' }], replyThread],
+]) {
+  test(`返事: 宛先の確認が ${name} で一度失敗しても、次の定期更新で確かめ直す`, async t => {
+    let failed = false;
+    const ui = await openReply(t, ui => {
+      ui.server.thread = thread;
+      ui.server.write = () => {
+        if (failed) return [200, { recipients: ['ミナト'], count: 0 }];
+        failed = true;
+        return failure();
+      };
+    });
+    ui.type('@ミナト はい');
+    await until(() => hintText(ui) === '宛先を確認できません。', '失敗の案内');
+    await ui.tick();
+    await until(() => hintText(ui) === 'ミナト に届きます。', '回復した案内');
+    // 確認できた結果は、変化の無い更新では使い回す。
+    await ui.tick();
+    await ui.tick();
+    assert.equal(previewCount(ui), 2);
+  });
+}
+
+test('返事: 宛先の確認が失敗し続けるときは、やり直す間隔を広げる', async t => {
+  const ui = await openReply(t, ui => { ui.server.thread = unchangedThread; ui.server.write = () => [503, { error: 'unavailable' }]; });
+  ui.type('@ミナト はい');
+  await until(() => hintText(ui) === '宛先を確認できません。', '失敗の案内');
+  const counts = [];
+  for (let i = 0; i < 16; i += 1) {
+    await ui.tick();
+    counts.push(previewCount(ui));
+    assert.equal(hintText(ui), '宛先を確認できません。', 'やり直しで表示を往復させない');
+  }
+  assert.deepEqual(counts, [2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5]);
+});
+
+// 別の会話へ移った後に、前の会話の送信が終わる場合。
+for (const [name, answer] of [['成功', [200, { ok: true, seq: 3 }]], ['失敗', [409, { error: 'save-failed' }]]]) {
+  test(`返事: 別の会話の送信の${name}は、表示中の会話の読み上げと位置を変えない`, async t => {
+    const finish = new Map();
+    const ui = await openReply(t, ui => {
+      ui.size.content = 1000;
+      // 定期更新の描き直しで位置が動かないように、会話は「変化なし」を返す。
+      ui.server.thread = unchangedThread;
+      ui.server.write = (route, body) => (route === 'post' ? new Promise(resolve => { finish.set(body.thread, resolve); }) : [200, { recipients: [], count: 0 }]);
+    });
+    const live = ui.$('[aria-live]');
+    const first = ui.input();
+    ui.type('1 つ目の返事');
+    sendButton(ui).click();
+    assert.equal(live.textContent, '送信中');
+    ui.notify({ thread: OTHER_THREAD, seq: 1 });
+    await until(() => ui.input() && ui.input() !== first, '別の会話');
+    await settle();
+    assert.equal(live.textContent, '', '前の会話の読み上げを持ち越さない');
+    ui.type('2 つ目の返事');
+    sendButton(ui).click();
+    assert.equal(live.textContent, '送信中');
+    ui.scrollTo(460);
+    finish.get(ID)(answer);
+    await settle();
+    await settle();
+    assert.equal(live.textContent, '送信中');
+    assert.equal(ui.size.top, 460);
+    finish.get(OTHER_THREAD)([200, { ok: true, seq: 3 }]);
+    await until(() => live.textContent === '送信しました', '表示中の会話の送信の完了');
+  });
+}
+
+// 添付画像のある会話。拡大中の読み上げを確かめる。
+const imageThread = url => { const [code, body] = replyThread(url);
+  return [code, { ...body, messages: [message(1, '画像', { images: [{ id: IMAGE, name: 'screen.png' }] }), message(2)] }]; };
+async function openImage(ui) {
+  ui.$('.mroom-image').click();
+  await settle();
+  assert.equal(ui.view(), 'image');
+}
+async function closeImage(ui) {
+  ui.escape();
+  await until(() => ui.view() === 'thread', '会話に戻る');
+}
+
+for (const [name, answer, failure] of [['成功', [200, { ok: true, seq: 3 }], ''], ['失敗', [409, { error: 'save-failed' }], RETRY]]) {
+  test(`返事: 画像の拡大中に送信が${name}しても読み上げず、会話に戻ると結果が見える`, async t => {
+    let finish;
+    const ui = await openReply(t, ui => {
+      ui.server.thread = imageThread;
+      ui.server.write = route => (route === 'post' ? new Promise(resolve => { finish = resolve; }) : [200, { recipients: [], count: 0 }]);
+    });
+    const live = ui.$('[aria-live]');
+    ui.type('お願いします');
+    sendButton(ui).click();
+    assert.equal(live.textContent, '送信中');
+    await openImage(ui);
+    assert.equal(live.textContent, '', '拡大するときに前の読み上げを消す');
+    finish(answer);
+    await settle();
+    await settle();
+    assert.equal(live.textContent, '');
+    await closeImage(ui);
+    assert.equal(live.textContent, '');
+    assert.equal(status(ui), failure);
+    assert.equal(ui.input().value, failure ? 'お願いします' : '');
+  });
+}
+
+test('返事: 画像の拡大中に入力欄が理由に変わったら、会話に戻ってから読み上げる', async t => {
+  const ui = await openReply(t, ui => { ui.server.thread = imageThread; });
+  await openImage(ui);
+  ui.server.thread = url => { const [code, body] = imageThread(url); return [code, { ...body, rev: rev('b'), thread: { ...body.thread, paused: true } }]; };
+  await ui.tick();
+  const live = ui.$('[aria-live]');
+  assert.equal(live.textContent, '');
+  await closeImage(ui);
+  assert.match(live.textContent, /^一時停止中です。/);
+});
+
+// 会話の取得のたびに版が変わる（新しい発言が続く）場合。
+function changingThread(ui) {
+  let version = 0;
+  return url => {
+    const [code, body] = replyThread(url);
+    version += 1;
+    ui.server.previewRev = version.toString(16).padStart(40, '1');
+    return [code, { ...body, rev: version.toString(16).padStart(40, '0'), previewRev: ui.server.previewRev }];
+  };
+}
+async function failingPreview(t) {
+  const ui = await openReply(t, ui => { ui.server.write = () => [503, { error: 'unavailable' }]; });
+  ui.type('@ミナト はい');
+  await until(() => hintText(ui) === '宛先を確認できません。', '失敗の案内');
+  return ui;
+}
+
+test('返事: 宛先の確認が失敗し続ける間は、会話の版が変わっても待ちを引き継ぐ', async t => {
+  const ui = await failingPreview(t);
+  ui.server.thread = changingThread(ui);
+  const counts = [];
+  for (let i = 0; i < 8; i += 1) {
+    await ui.tick();
+    counts.push(previewCount(ui));
+    assert.equal(hintText(ui), '宛先を確認できません。');
+  }
+  assert.deepEqual(counts, [2, 2, 3, 3, 3, 3, 4, 4]);
+});
+
+test('返事: 宛先の確認の失敗中でも、本文の編集はすぐ確かめる', async t => {
+  const ui = await failingPreview(t);
+  ui.server.thread = changingThread(ui);
+  await ui.tick();
+  await ui.tick();
+  ui.server.write = () => [200, { recipients: ['ソラ'], count: 0 }];
+  ui.type('@ソラ はい');
+  await until(() => hintText(ui) === 'ソラ に届きます。', '編集後の案内');
+});
+
+test('返事: 宛先の確認の失敗中でも、本体に聞かずに決まる案内と通信切れ・回復は待たずに反映する', async t => {
+  const ui = await openReply(t, ui => {
+    ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...body, thread: { ...body.thread, replyCount: 1 } }]; };
+    ui.server.write = () => [503, { error: 'unavailable' }];
+  });
+  ui.type('はい');
+  await until(() => hintText(ui) === '宛先を確認できません。', '失敗の案内');
+  ui.server.thread = changingThread(ui);
+  await ui.tick();
+  assert.equal(hintText(ui), 'この発言には @名前 がないため、誰にも届きません。');
+  ui.type('@ミナト はい');
+  await until(() => hintText(ui) === '宛先を確認できません。', '再び失敗');
+  ui.server.thread = () => { throw new Error('offline'); };
+  await ui.tick();
+  assert.equal(hintText(ui), 'つながると送信できます。書いた文は残っています。');
+  ui.server.write = () => [200, { recipients: ['ミナト'], count: 0 }];
+  ui.server.thread = changingThread(ui);
+  await ui.tick();
+  await until(() => hintText(ui) === 'ミナト に届きます。', '回復後の案内');
+});
+
+test('返事: 宛先の状態と違う版の応答は出さず、次の会話の取得で確かめ直す', async t => {
+  const ui = await failingPreview(t);
+  const answers = [];
+  ui.server.write = () => new Promise(resolve => { answers.push(resolve); });
+  ui.server.thread = changingThread(ui);
+  await ui.tick();
+  await until(() => answers.length === 1, 'やり直し');
+  await ui.tick();
+  assert.equal(previewCount(ui), 2, 'やり直しの応答を待つ間は、重ねて確かめない');
+  answers[0]([200, { recipients: ['ミナト'], count: 0, previewRev: PREVIEW_REV }]);
+  await settle();
+  assert.equal(hintText(ui), '宛先を確認しています…');
+  await ui.tick();
+  await until(() => answers.length === 2, '確かめ直し');
+  answers[1]([200, { recipients: [], count: 0 }]);
+  await until(() => hintText(ui) === 'この発言は誰にも届きません。名前や停止状態を確認してください。', '新しい案内');
+});
+
+test('返事: 宛先に関係しない更新が続いても、確認の結果を出して確かめ直さない', async t => {
+  let answer;
+  const ui = await openReply(t, ui => { ui.server.write = () => new Promise(resolve => { answer = resolve; }); });
+  ui.type('@ミナト はい');
+  await until(() => answer, '確認');
+  for (const letter of ['b', 'c', 'd']) {
+    ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...body, rev: rev(letter), messages: [...body.messages, message(3, letter)] }]; };
+    await ui.tick();
+  }
+  answer([200, { recipients: ['ミナト'], count: 0 }]);
+  await until(() => hintText(ui) === 'ミナト に届きます。', '案内');
+  await ui.tick();
+  assert.equal(previewCount(ui), 1);
+});
+
+// ─── 送信と位置 ───
+// 送信を押した時点で 1 回だけ末尾へ動かし、送信の結果では動かさない。その後は末尾の近くの追従だけ。
+// 表示域は 500、中身は 1000（末尾は 500）。100 にいる状態から送る。
+// 会話は 2 番から（「さらに前を読み込む」が出る）。2 番には添付画像がある。
+const sentThread = (last, letter, from = 2) => url => { const [code, body] = replyThread(url);
+  if (url.includes('&before=')) return [code, { ...body, messages: [message(from - 1)] }];
+  return [code, { ...body, rev: rev(letter),
+    // 3 番は、送った返事の番号（利用者の発言）。
+    messages: Array.from({ length: last - from + 1 }, (_, i) => message(from + i, `発言 ${from + i}`,
+      from + i === 3 ? { kind: 'human', name: '利用者' } : i ? {} : { images: [{ id: IMAGE, name: 'screen.png' }] })) }]; };
+async function openSending(t, { from = 2, last = 2 } = {}) {
+  const finishes = [];
+  const ui = await openReply(t, ui => {
+    ui.size.content = 1000;
+    ui.server.thread = sentThread(last, 'a', from);
+    ui.server.write = route => (route === 'post' ? new Promise(resolve => { finishes.push(resolve); }) : [200, { recipients: [], count: 0 }]);
+  });
+  const send = () => { ui.type('お願いします'); sendButton(ui).click(); };
+  const finish = async (answer = [200, { ok: true, seq: 3 }]) => { finishes.shift()(answer); await settle(); await settle(); };
+  // 自分の発言が描かれると、中身が 100 増えて末尾は 600 になる。
+  ui.size.extra = () => (ui.document.querySelectorAll('.mroom-bubble').length > 1 ? 100 : 0);
+  ui.scrollTo(100);
+  return { ui, send, finish };
+}
+// 自分の発言（3 番）を定期更新で届け、位置を返す。
+async function deliver(ui) {
+  ui.server.thread = sentThread(3, 'b');
+  await ui.tick();
+  assert.equal(ui.document.querySelectorAll('.mroom-message.is-human').length, 1, '利用者の吹き出し');
+  return ui.size.top;
+}
+const OUTCOMES = [
+  ['成功', [200, { ok: true, seq: 3 }]],
+  ['失敗', [409, { error: 'save-failed' }]],
+  ['結果不明', [503, { error: 'unavailable' }]],
+];
+
+test('返事: 位置: 途中を読んでいて送信を押すと、応答を待たずに末尾へ動く', async t => {
+  const { ui, send } = await openSending(t);
+  send();
+  assert.equal(ui.size.top, 500);
+});
+
+for (const [name, answer] of OUTCOMES) {
+  test(`返事: 位置: 送信の後に離れた位置まで読み返したら、${name}でも発言の取得でも動かさない`, async t => {
+    const { ui, send, finish } = await openSending(t);
+    send();
+    ui.scrollTo(100);
+    await finish(answer);
+    assert.equal(ui.size.top, 100, '応答');
+    assert.equal(await deliver(ui), 100, '発言の取得');
+  });
+}
+
+test('返事: 位置: 送信の後に何もしなければ、自分の発言を取得した後も末尾にいる', async t => {
+  const { ui, send, finish } = await openSending(t);
+  send();
+  await finish();
+  assert.equal(await deliver(ui), 600);
+});
+
+// 送信中に画面を移って戻る操作。戻った先で離れた位置を読んでいれば、送信の結果では動かない。
+const AWAY = [
+  ['一覧へ戻って開き直す', async ui => {
+    ui.escape();
+    await until(() => ui.view() === 'list' && ui.$('.mroom-thread'), '一覧');
+    ui.$('.mroom-thread').click();
+    await until(() => ui.input() && ui.bubbles().length, '開き直し');
+  }],
+  ['通知から開き直す', async ui => {
+    ui.notify({ thread: ID, seq: 2 });
+    await until(() => ui.bubbles().length, '開き直し');
+  }],
+  ['画像を開いて閉じる', async ui => { await openImage(ui); await closeImage(ui); }],
+];
+for (const [name, away] of AWAY) {
+  for (const [outcome, answer] of OUTCOMES) {
+    test(`返事: 位置: 送信中に${name}と、${outcome}でも発言の取得でも位置を変えない`, async t => {
+      const { ui, send, finish } = await openSending(t);
+      send();
+      await away(ui);
+      await settle();
+      ui.scrollTo(100);
+      await finish(answer);
+      assert.equal(ui.size.top, 100, '応答');
+      assert.equal(await deliver(ui), 100, '発言の取得');
+    });
+  }
+}
+
+// 末尾の近くにいる理由は問わない（PR #830 の追従のまま）。
+test('返事: 位置: 送信中に開き直して末尾にいれば、自分の発言の取得に付いていく', async t => {
+  const { ui, send, finish } = await openSending(t);
+  send();
+  await AWAY[0][1](ui);
+  ui.scrollTo(500);
+  await finish();
+  assert.equal(await deliver(ui), 600);
+});
+
+for (const [name, answer] of OUTCOMES.slice(1)) {
+  test(`返事: 位置: ${name}の後の再送でも、押した時点で末尾へ動く`, async t => {
+    const { ui, send, finish } = await openSending(t);
+    send();
+    ui.scrollTo(100);
+    await finish(answer);
+    assert.equal(ui.size.top, 100);
+    send();
+    assert.equal(ui.size.top, 500);
+  });
+}
+
+test('返事: 位置: 結果不明の再送で古い番号が返っても動かさない', async t => {
+  const { ui, send, finish } = await openSending(t, { from: 31, last: 60 });
+  send();
+  await finish([503, { error: 'unavailable' }]);
+  send();
+  ui.scrollTo(100);
+  await finish([200, { ok: true, seq: 3 }]);
+  assert.equal(ui.size.top, 100);
+  ui.server.thread = sentThread(61, 'b', 31);
+  await ui.tick();
+  assert.equal(ui.size.top, 100);
+});
+
+for (const [name, text] of [['空の文', '  '], ['長すぎる文', 'あ'.repeat(4001)]]) {
+  test(`返事: 位置: ${name}で送らなかったときは動かさない`, async t => {
+    const { ui } = await openSending(t);
+    ui.type(text);
+    sendButton(ui).click();
+    await settle();
+    assert.equal(ui.posts().length, 0);
+    assert.equal(ui.size.top, 100);
+  });
+}
+
+// 末尾の近く（35px 手前）まで読み返した後は、高さが変わらない更新では動かさない。
+const unchangedAs = thread => url => (url.includes('&rev=') ? [200, { unchanged: true, rev: url.match(/&rev=([^&]+)/)[1] }] : thread(url));
+
+test('返事: 位置: 末尾の近くまで読み返したら、短い文の送信の成功では動かさない', async t => {
+  const { ui, send, finish } = await openSending(t);
+  ui.server.thread = unchangedAs(sentThread(2, 'a'));
+  send();
+  ui.scrollTo(465);
+  await finish();
+  assert.equal(ui.input().value, '');
+  assert.equal(ui.size.top, 465);
+});
+
+for (const [name, answer] of OUTCOMES) {
+  test(`返事: 位置: 送信中に一時停止して入力欄が外れたら、${name}でも末尾の近くの位置を動かさない`, async t => {
+    const { ui, send, finish } = await openSending(t);
+    send();
+    const paused = url => { const [code, body] = sentThread(2, 'c')(url);
+      return [code, { ...body, thread: { ...body.thread, paused: true } }]; };
+    ui.server.thread = paused;
+    await ui.tick();
+    assert.equal(ui.input(), null, '入力欄が外れる');
+    ui.server.thread = unchangedAs(paused);
+    ui.scrollTo(465);
+    await finish(answer);
+    assert.equal(ui.size.top, 465);
+  });
+}
+
+test('返事: 位置: 発言も高さも変わらない描き直しでは、末尾の近くの位置を動かさない', async t => {
+  const { ui } = await openSending(t);
+  ui.scrollTo(465);
+  ui.server.thread = sentThread(2, 'b');
+  await ui.tick();
+  assert.equal(ui.size.top, 465);
+});
+
+// 入力欄は 1 行 40、改行ごとに 20 高くなり、その分だけ会話の表示域が縮む。状態の文は 30。
+// 高さを読むと、ブラウザと同じように、その時点の表示域で位置が詰められる。
+async function openGrowing(t) {
+  const opened = await openSending(t);
+  const { ui } = opened;
+  const input = ui.input();
+  ui.size.covered = () => (parseInt(input.style.height, 10) || 40) - 40 + (status(ui) ? 30 : 0);
+  Object.defineProperty(input, 'scrollHeight', { configurable: true, get: () => {
+    ui.size.top = Math.min(ui.size.top, ui.size.content + ui.size.extra() - (ui.size.height - ui.size.covered()));
+    return 38 + 20 * (input.value.split('\n').length - 1);
+  } });
+  const end = () => ui.size.content + ui.size.extra() - (ui.size.height - ui.size.covered());
+  return { ...opened, end };
+}
+
+test('返事: 位置: 複数行の返事で入力欄の高さが変わる間は、末尾を見せ続ける', async t => {
+  const { ui, finish, end } = await openGrowing(t);
+  ui.scrollTo(465);
+  ui.type('1\n2\n3\n4\n5');
+  assert.equal(ui.size.covered(), 80);
+  assert.equal(ui.size.top, end(), '入力欄が伸びる');
+  sendButton(ui).click();
+  assert.equal(ui.size.top, end(), '送信');
+  ui.scrollTo(end() - 35);
+  await finish();
+  assert.equal(ui.size.covered(), 0);
+  assert.equal(ui.size.top, end(), '入力欄が戻る');
+});
+
+for (const back of [0, 35, 60]) {
+  test(`返事: 位置: 入力欄の高さが変わらない編集では、末尾から ${back}px の位置を動かさない`, async t => {
+    const { ui, end } = await openGrowing(t);
+    ui.type('1\n2\n3\n4\n5');
+    ui.scrollTo(end() - back);
+    ui.type('1\n2\n3\n4\n5 追記');
+    assert.equal(ui.size.top, end() - back);
+  });
+}
+
+test('返事: 位置: 失敗の文で高さが変わるときは、末尾を見せ続ける', async t => {
+  const { ui, send, finish, end } = await openGrowing(t);
+  send();
+  ui.scrollTo(465);
+  await finish(OUTCOMES[1][1]);
+  assert.equal(ui.size.covered(), 30);
+  assert.equal(ui.size.top, end());
+});
+
+test('返事: 位置: 表示範囲の移動だけでは動かさず、縮むときは末尾を見せ続ける', async t => {
+  const ui = screen(t, { viewport: true, content: 1000 });
+  ui.server.thread = replyThread;
+  await ui.openThread();
+  const viewport = ui.window.visualViewport;
+  ui.size.covered = () => (ui.$('#room-view').style.height === '400px' ? 100 : 0);
+  ui.scrollTo(465);
+  viewport.dispatchEvent(new ui.window.Event('scroll'));
+  assert.equal(ui.size.top, 465);
+  viewport.height = 400;
+  viewport.dispatchEvent(new ui.window.Event('resize'));
+  assert.equal(ui.size.top, 600);
+});
+
+// 「返事を書く」の返事先は、送信を押した時点で解除する。
+for (const [name, answer] of OUTCOMES) {
+  test(`返事: 送信の後に表示範囲が縮んでも、質問へ戻さない（${name}）`, async t => {
+    const { ui, shown, resize } = await openQuestion(t, 900);
+    let finish;
+    ui.server.write = route => (route === 'post' ? new Promise(resolve => { finish = resolve; }) : [200, { recipients: [], count: 0 }]);
+    ui.$('[data-action="write"]').click();
+    shown.length = 0; // 押した直後の移動は数えず、範囲が縮んだときの移動だけを見る。
+    resize(400);
+    assert.equal(shown.length, 1);
+    ui.type('@ミナト はい');
+    sendButton(ui).click();
+    resize(350);
+    finish(answer);
+    await settle();
+    await settle();
+    resize(300);
+    assert.equal(shown.length, 1);
+  });
+}
+
+// ─── 「返事をしない」「要返事に戻す」の結果 ───
+for (const [label, before, after] of [['返事をしない', 'waiting', 'dismissed'], ['要返事に戻す', 'dismissed', 'waiting']]) {
+  const threadOf = (reply, letter) => url => { const [code, body] = replyThread(url);
+    return [code, { ...body, rev: rev(letter), messages: [message(1, '質問', { reply, replyName: 'ミナト' })] }]; };
+  const failure = ui => ui.$('.mroom-note.is-error');
+  async function toggle(t) {
+    let finish;
+    const ui = await openReply(t, ui => {
+      ui.server.thread = threadOf(before, 'a');
+      ui.server.write = () => new Promise((resolve, reject) => { finish = { resolve, reject }; });
+    });
+    ui.$('[data-action="toggle"]').click();
+    await settle();
+    return { ui, finish };
+  }
+
+  test(`返事: 「${label}」が画面に反映された後に応答が途切れても、失敗は出さない`, async t => {
+    const { ui, finish } = await toggle(t);
+    ui.server.thread = threadOf(after, 'b');
+    await ui.tick();
+    finish.reject(new Error('offline'));
+    await settle();
+    await settle();
+    assert.equal(failure(ui), null);
+  });
+
+  test(`返事: 「${label}」の応答が途切れた後の取得で反映されていたら、失敗の表示を消す`, async t => {
+    const { ui, finish } = await toggle(t);
+    finish.reject(new Error('offline'));
+    await until(() => failure(ui), '失敗の文');
+    ui.server.thread = threadOf(after, 'b');
+    await ui.tick();
+    assert.equal(failure(ui), null);
+  });
+
+  test(`返事: 「${label}」を本体が断ったら、状態が同じになっても失敗の表示を残す`, async t => {
+    const { ui, finish } = await toggle(t);
+    ui.server.thread = threadOf(after, 'b');
+    await ui.tick();
+    finish.resolve([409, { error: 'save-failed' }]);
+    await until(() => failure(ui), '失敗の文');
+    await ui.tick();
+    assert.ok(failure(ui));
+  });
+}

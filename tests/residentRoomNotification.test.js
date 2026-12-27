@@ -19,7 +19,8 @@ for (const mode of ['visible', 'disabled', 'notify']) test(`要返事の通知: 
   assert.equal(shown.length, mode === 'notify' ? 1 : 0); assert.equal(pushed.length, shown.length);
   if (mode === 'notify') {
     assert.equal(shown[0].payload.title, spoken[0]); assert.equal(shown[0].payload.body, '相談\n質問です');
-    assert.ok(pushed[0].body.endsWith('パソコンの相談ルームで返事をしてください'));
+    // 返事はスマホ画面からもできるため、パソコンへの案内は付けない。
+    assert.equal(pushed[0].body, shown[0].payload.body);
     // スマホ画面が該当の会話へ移るための番号（issue #825）。
     assert.deepEqual(pushed[0].room, { thread: item.threadId, seq: item.seq });
     shown[0].handlers.click(); assert.deepEqual(opened, [item]);

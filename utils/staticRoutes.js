@@ -81,6 +81,10 @@ const STATIC_FILES = {
     relPath: ['renderer', 'mobileRoomState.js'],
     contentType: 'text/javascript; charset=utf-8',
   },
+  '/mobileRoomCompose.js': {
+    relPath: ['renderer', 'mobileRoomCompose.js'],
+    contentType: 'application/javascript; charset=utf-8',
+  },
   '/mobileRoom.js': {
     relPath: ['renderer', 'mobileRoom.js'],
     contentType: 'text/javascript; charset=utf-8',

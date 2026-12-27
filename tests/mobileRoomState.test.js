@@ -258,10 +258,10 @@ const DATE = { good: [1, 8.64e15], bad: [null, '1', NaN, Infinity, 8.64e15 + 1] 
 const UUID = { good: [ID], bad: [null, 1, '', 'x', `${ID}x`, ID.toUpperCase().replace(/0/g, 'G'), [ID]] };
 const TEXTS = { good: [[], ['a']], bad: [null, 'a', [1], [null], [HOSTILE], {}] };
 
-const MESSAGE = { seq: 1, at: 1, kind: 'human', name: 'b', tone: 0, text: 'a', mentions: [], reply: null, limit: false,
+const MESSAGE = { seq: 1, at: 1, kind: 'human', name: 'b', tone: 0, text: 'a', mentions: [], reply: null, replyName: null, limit: false,
   notes: [], waits: [], noReply: [], images: [] };
-const THREAD = { id: ID, title: 't', paused: false, limitReached: false, messageCount: 1, otherCount: 0 };
-const PAGE = { thread: THREAD, rev: REV, messages: [MESSAGE] };
+const THREAD = { id: ID, title: 't', paused: false, limitReached: false, messageCount: 1, otherCount: 0, replyCount: 0 };
+const PAGE = { thread: THREAD, agents: [], rev: REV, previewRev: REV, messages: [MESSAGE] };
 const WAIT = { text: 'a', automatic: false, highlight: false };
 const IMAGE = { id: ID, name: 'a.png' };
 const ROW = { id: ID, title: 't', updatedAt: 1, otherCount: 0, replyCount: 0, deliveryWaitCount: 0, noReplyCount: 0, paused: false, limitReached: false };
@@ -281,15 +281,18 @@ const FIELDS = [
     reason: { good: ['unavailable', 'owned-elsewhere'], bad: [null, '', 'other', 1, ['unavailable']] } }],
   ['会話', PAGE, patch => page({ ...PAGE, ...patch }), {
     rev: { good: [REV, '0123456789'.repeat(4)], bad: [null, '', 'r', 'a'.repeat(39), 'a'.repeat(41), 'A'.repeat(40), 'g'.repeat(40), `${'a'.repeat(39)}&`, [REV]] },
+    previewRev: { good: [REV, '0123456789'.repeat(4)], bad: [null, '', 'r', 'a'.repeat(39), 'a'.repeat(41), 'A'.repeat(40), 'g'.repeat(40), `${'a'.repeat(39)}&`, [REV]] },
     messages: { good: [[], [MESSAGE]], bad: [null, {}, [null], [[]], 'a'] },
-    thread: { good: [THREAD], bad: [null, {}, [], 'a'] } }],
+    thread: { good: [THREAD], bad: [null, {}, [], 'a'] },
+    agents: { good: [null, [], [{ name: 'a', stopped: true }]], bad: [{}, 'a', [null], [{}], [{ name: 'a' }]] } }],
   ['会話のスレッド', THREAD, patch => page({ ...PAGE, thread: { ...THREAD, ...patch } }), {
-    id: { good: [ID], bad: [null, '', '00000000-0000-4000-8000-000000000002', [ID]] }, title: TEXT, paused: FLAG, limitReached: FLAG, messageCount: COUNT, otherCount: COUNT }],
+    id: { good: [ID], bad: [null, '', '00000000-0000-4000-8000-000000000002', [ID]] }, title: TEXT, paused: FLAG, limitReached: FLAG, messageCount: COUNT, otherCount: COUNT, replyCount: COUNT }],
   ['発言', MESSAGE, patch => page(inMessage(patch)), {
     seq: { good: [1, 1000], bad: [null, 0, -1, 1.5, '1', 1001] }, at: DATE,
     kind: { good: ['human', 'resident', 'system'], bad: [null, '', 'other', ['human']] }, name: TEXT,
     tone: { good: [0, 7], bad: [null, -1, 8, 1.5, '0'] }, text: TEXT, mentions: TEXTS,
     reply: { good: [null, 'waiting', 'answered', 'dismissed', 'paused', 'ended'], bad: [false, '', 'other', 0, ['waiting']] },
+    replyName: { good: [null, 'ミナト'], bad: [false, 0, ['a']] },
     limit: FLAG, notes: TEXTS, noReply: TEXTS,
     waits: { good: [[], [WAIT]], bad: [null, {}, [null], ['a'], [{}]] },
     images: { good: [[], [IMAGE]], bad: [null, {}, [null], ['a'], [{}]] } }],
@@ -539,4 +542,72 @@ test('開いている途中の画面: ページが見つかれば、開き終え
   await sw.click(SECOND);
   assert.deepEqual([page.log.focused, page.log.messages.map(m => m.seq), sw.open.calls.length], [1, [3], 1]);
   sw.open.calls[0].resolve(page);
+});
+
+// ─── 返事の送信（issue #826） ────────────────────────────────────────────────
+const webcrypto = require('node:crypto').webcrypto;
+
+test('送信の識別番号は UUID で、同じ文なら同じ番号、文を変えたら新しい番号にする', () => {
+  const first = State.sendAttempt(null, '本文', webcrypto);
+  assert.match(first.id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+  assert.equal(State.sendAttempt(first, '本文', webcrypto).id, first.id);
+  assert.notEqual(State.sendAttempt(first, '本文。', webcrypto).id, first.id);
+  assert.notEqual(State.sendAttempt(null, '本文', webcrypto).id, first.id);
+});
+
+test('送信の結果は、本体が断ったと分かるものだけを失敗にし、ほかは届いたか分からないとする', () => {
+  const cases = [
+    [{ data: { ok: true, seq: 2 } }, 'sent'],
+    [{ problem: 'failed', status: 409, code: 'thread-paused' }, 'failed'],
+    [{ problem: 'deleted' }, 'unknown'],
+    [{ problem: 'failed', status: 400, code: 'invalid-request' }, 'failed'],
+    [{ problem: 'failed', status: 413, code: 'payload too large' }, 'too-large'],
+    [{ problem: 'failed', status: 409, code: 'message-too-large' }, 'too-large'],
+    [{ problem: 'failed', status: 409, code: 'message-invalid' }, 'invalid'],
+    [{ problem: 'failed', status: 500, code: 'write-failed' }, 'unknown'],
+    [{ problem: 'offline' }, 'unknown'],
+    [{ problem: 'failed' }, 'unknown'],
+    [{ data: {} }, 'unknown'],
+  ];
+  for (const [result, expected] of cases) assert.equal(State.sendOutcome(result), expected, JSON.stringify(result));
+});
+
+test('届く相手の案内は、聞かずに決まるものと、本体に聞くものを分ける', () => {
+  assert.equal(State.localHint('', 0, 2), '届けたい相手を選んでください。');
+  assert.equal(State.localHint('', 0, 0), '届けたい相手に @名前 を付けてください。');
+  assert.equal(State.localHint('宛先なし', 0, 2), 'この発言には @名前 がないため、誰にも届きません。');
+  assert.equal(State.localHint('@ミナト はい', 0, 2), null);
+  assert.equal(State.localHint('', 1, 2), null);
+  assert.equal(State.previewHint(undefined), '宛先を確認できません。');
+  assert.equal(State.previewHint({ recipients: [], count: 0 }), 'この発言は誰にも届きません。名前や停止状態を確認してください。');
+  assert.equal(State.previewHint({ recipients: ['ミナト', 'ソラ'], count: 1 }), 'ミナト と ソラ に届きます。1 件が返事済みになります。');
+});
+
+test('返事の送信: 上限と削除は、ほかの失敗と分ける', () => {
+  assert.equal(State.sendOutcome({ status: 409, code: 'thread-full' }), 'full');
+  assert.equal(State.sendOutcome({ status: 404, code: 'thread-not-found' }), 'deleted');
+  assert.equal(State.sendOutcome({ status: 403, code: 'forbidden-origin' }), 'failed');
+  assert.equal(State.sendOutcome({ status: 413 }), 'too-large');
+});
+
+test('長すぎる文は、4,000 文字か UTF-8 の 8,192 バイトを超える文', () => {
+  for (const [text, expected] of [
+    ['a'.repeat(4000), false], ['a'.repeat(4001), true],
+    ['あ'.repeat(2730), false], ['あ'.repeat(2731), true],
+    ['é'.repeat(4000), false], [`${'é'.repeat(3999)}あああ`, true],
+    ['\u{20000}'.repeat(2048), false], ['\u{20000}'.repeat(2049), true],
+  ]) assert.equal(State.tooLong(text), expected, `${text.slice(0, 2)} × ${text.length}`);
+});
+
+test('入力欄を出せない理由', () => {
+  const on = { name: 'ミナト', stopped: false }, off = { name: 'ソラ', stopped: true };
+  for (const [thread, agents, expected] of [
+    [{}, [on, off], null],
+    [{}, null, null],
+    [{}, [], 'no-agents'],
+    [{}, [off], 'all-stopped'],
+    [{ limitReached: true, replyCount: 0 }, [on], 'limit'],
+    [{ limitReached: true, replyCount: 1 }, [on], null],
+    [{ paused: true, limitReached: true, replyCount: 0 }, [off], 'paused'],
+  ]) assert.equal(State.blockedReason({ paused: false, limitReached: false, replyCount: 0, ...thread }, agents), expected, JSON.stringify([thread, agents]));
 });

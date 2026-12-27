@@ -24,3 +24,13 @@
 - 実際に選ばれている選択肢の注意文だけを入力欄の下に表示する。保存前の選択・定期更新で再描画した未保存の選択にも追従する。注意文が無いときは表示と読み上げの参照を外す。
 - 注意文は項目名には含めず、select の `aria-describedby` で説明として関連付ける。親子関係の説明がある場合は両方を保持する。
 - `note` は `textContent` で描画し HTML として解釈しない。注意文の有無と文言は VK Orchestrator が決め、VK Terminals は固定文を持たない。
+
+## タスク編集画面の全件 E2E（追加リストとは別の契約）
+
+以下も `kind: "task-list"` のタスクの `controls` に渡す仕様であり、デスクトップ・モバイルともに適用する。
+
+- `type: "select"`, `field: "reviewE2eFull"`, `label: "全件 E2E"` とし、`section: { "id": "review", "label": "レビュー" }` に置く。値は `auto`（自動・既定）・`skip`（スキップする）。
+- 選択肢の `command` は `{ "action": "set-review-e2e-full", "taskId": "10", "to": "skip", "expected": "auto" }` の形。単独の操作と `apply-batch` の `ops` の両方で受理する（ops 内では taskId は不要）。
+- この項目を渡さない版の VK Orchestrator の宣言も、そのまま表示・保存できる。
+- 既存の `reviewE2e` は項目名と操作名（`set-review-e2e`）を変えない。VK Orchestrator が渡す表示名は `e2e` から `UI テスト（麗美）` に変わる。表示名は VK Orchestrator が決め、VK Terminals は固定文を持たない。
+

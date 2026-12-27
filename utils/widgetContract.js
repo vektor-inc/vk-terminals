@@ -41,8 +41,8 @@
   const WIDGET_TONE_SET = new Set(WIDGET_TONES);
   const DEFAULT_TONE = 'neutral';
 
-  // コマンドの action は 12 種のみ（新規作成しない）。
-  const COMMAND_ACTIONS = Object.freeze(['set-status', 'set-priority', 'set-sequential', 'set-automerge', 'set-review-ux', 'set-review-security', 'set-review-e2e', 'set-review-coderabbit', 'set-review-code-review', 'set-review-run-ci', 'set-spec-model', 'set-main-engine']);
+  // コマンドの action は 13 種のみ（新規作成しない）。
+  const COMMAND_ACTIONS = Object.freeze(['set-status', 'set-priority', 'set-sequential', 'set-automerge', 'set-review-ux', 'set-review-security', 'set-review-e2e', 'set-review-e2e-full', 'set-review-coderabbit', 'set-review-code-review', 'set-review-run-ci', 'set-spec-model', 'set-main-engine']);
   const COMMAND_ACTION_SET = new Set(COMMAND_ACTIONS);
 
   // 再取得の依頼（refreshCommand。vk-orchestrator#952）の action。タスクに紐づかないため
@@ -53,8 +53,8 @@
   // ops にも入れない契約のため、COMMAND_ACTIONS とは別に扱う（混ぜると ops へ紛れ込める形になる）。
   const START_ACTION = 'start-task';
 
-  // コントロールの field は 12 種、type は select のみ。
-  const CONTROL_FIELDS = Object.freeze(['status', 'priority', 'sequential', 'automerge', 'reviewUx', 'reviewSecurity', 'reviewE2e', 'reviewCoderabbit', 'reviewCodeReview', 'reviewRunCi', 'specModel', 'mainEngine']);
+  // コントロールの field は 13 種、type は select のみ。
+  const CONTROL_FIELDS = Object.freeze(['status', 'priority', 'sequential', 'automerge', 'reviewUx', 'reviewSecurity', 'reviewE2e', 'reviewE2eFull', 'reviewCoderabbit', 'reviewCodeReview', 'reviewRunCi', 'specModel', 'mainEngine']);
   const CONTROL_FIELD_SET = new Set(CONTROL_FIELDS);
   const CONTROL_TYPES = Object.freeze(['select']);
   const CONTROL_TYPE_SET = new Set(CONTROL_TYPES);

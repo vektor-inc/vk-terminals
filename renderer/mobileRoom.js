@@ -509,7 +509,9 @@
     img.alt = "添付画像 " + open.dataset.imageName;
     img.addEventListener("error", function () {
       open.classList.add("is-failed");
-      open.replaceChildren(el("span", "", "画像を表示できません"));
+      var note = el("span", "");
+      note.append(document.createTextNode("画像を"), el("span", "mroom-image-failed-tail", "表示できません"));
+      open.replaceChildren(note);
     });
     img.src = open.dataset.src;
     open.classList.remove("is-failed");

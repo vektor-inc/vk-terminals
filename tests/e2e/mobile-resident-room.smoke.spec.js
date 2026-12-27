@@ -185,14 +185,17 @@ test.describe.serial('スマホ画面の相談ルーム（issue #825）', () => 
 });
 
 const REPLY_ID = '00000000-0000-4000-8000-000000000002';
+const LONG_TITLE_ID = '00000000-0000-4000-8000-000000000003';
 
 // 常駐エージェントは偽の CLI にして、要返事の質問を起動前に置く。
 function seedReply(home) {
   seedResidents(home, [residentDefinition('minato', 'ミナト')]);
   const at = Date.now() - 100_000;
-  createRoomCore(home.configDir).save({ version: 1, id: REPLY_ID, title: '返事の相談', createdAt: at, updatedAt: at, stopped: false, limitReached: false,
-    countedMessages: 0, participants: ['minato'], deliveries: [],
-    messages: [{ seq: 1, at, author: { kind: 'resident', id: 'minato', name: 'ミナト' }, text: 'どちらにしますか？', mentions: [], counted: false, awaitUserReply: true }] });
+  for (const [id, title] of [[REPLY_ID, '返事の相談'], [LONG_TITLE_ID, '題'.repeat(80)]]) {
+    createRoomCore(home.configDir).save({ version: 1, id, title, createdAt: at, updatedAt: at, stopped: false, limitReached: false,
+      countedMessages: 0, participants: ['minato'], deliveries: [],
+      messages: [{ seq: 1, at, author: { kind: 'resident', id: 'minato', name: 'ミナト' }, text: 'どちらにしますか？', mentions: [], counted: false, awaitUserReply: true }] });
+  }
 }
 
 test.describe('スマホ画面の相談ルームから返事をする（issue #826）', () => {
@@ -230,16 +233,19 @@ test.describe('スマホ画面の相談ルームから返事をする（issue #8
         }
       };
       // 質問の本文の最後の行は、見出しと下部の箱の間に見える。
-      await low.locator('.mroom-input').focus();
-      await low.evaluate(() => { window.visualViewport.height = 140; window.visualViewport.dispatchEvent(new Event('resize')); });
-      await expect.poll(() => low.evaluate(() => {
-        const bubble = document.querySelector('.mroom-message.needs-reply .mroom-bubble');
-        const range = document.createRange();
-        range.selectNodeContents(bubble);
-        const line = Array.from(range.getClientRects()).pop();
-        const area = document.querySelector('.mroom-scroll').getBoundingClientRect();
-        return line.top >= area.top - 1 && line.bottom <= area.bottom + 1;
-      })).toBe(true);
+      const lastLineVisible = async height => {
+        await low.locator('.mroom-input').focus();
+        await low.evaluate(value => { window.visualViewport.height = value; window.visualViewport.dispatchEvent(new Event('resize')); }, height);
+        await expect.poll(() => low.evaluate(() => {
+          const bubble = document.querySelector('.mroom-message.needs-reply .mroom-bubble');
+          const range = document.createRange();
+          range.selectNodeContents(bubble);
+          const line = Array.from(range.getClientRects()).pop();
+          const area = document.querySelector('.mroom-scroll').getBoundingClientRect();
+          return line.top >= area.top - 1 && line.bottom <= area.bottom + 1;
+        })).toBe(true);
+      };
+      await lastLineVisible(140);
       await low.locator('.mroom-input').fill('返事');
       await rowVisible();
       // 箱を先頭と末尾へ動かしても、送信の行は箱からはみ出さない。
@@ -261,6 +267,10 @@ test.describe('スマホ画面の相談ルームから返事をする（issue #8
       await expect(low.locator('.mroom-send-status')).toBeInViewport();
       await rowVisible();
       await rowInFoot();
+      // 小さい端末でキーボードを出した高さでは、長い題でも質問の本文の最後の行が見える。
+      await low.setViewportSize({ width: 320, height: 568 });
+      await low.goto(`${base}/?room=${LONG_TITLE_ID}&seq=1`);
+      await lastLineVisible(308);
 
       await page.getByRole('button', { name: '返事をしない' }).click();
       await expect(page.getByRole('button', { name: '要返事に戻す' })).toBeVisible();

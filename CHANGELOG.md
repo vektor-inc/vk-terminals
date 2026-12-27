@@ -1,5 +1,6 @@
 # Changelog
 
+- [ 機能追加 ] タスク編集画面で全件 E2E の「自動」「スキップする」を選んで保存できる機能を追加（VK Orchestrator 側の対応が必要）（[#828](https://github.com/vektor-inc/vk-terminals/issues/828)）
 - [ 不具合修正 ] 常駐エージェントの停止中に定義を保存すると、自動のやり直しが続いていても停止の失敗が案内されることがある問題を修正（[#744](https://github.com/vektor-inc/vk-terminals/issues/744)）
 - [ 不具合修正 ] 常駐エージェントの停止中に定義を保存すると、停止できていないのに異常が表示されないことがある問題を修正（[#744](https://github.com/vektor-inc/vk-terminals/issues/744)）
 - [ 不具合修正 ] 常駐エージェントの削除中にアプリを終了すると、終了の開始後も片付けが続く問題を修正（[#744](https://github.com/vektor-inc/vk-terminals/issues/744)）

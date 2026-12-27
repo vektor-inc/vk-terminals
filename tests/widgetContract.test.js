@@ -926,3 +926,25 @@ test('run-ci: 単独・一括操作と項目、note の制限を受理する', (
     }
   }
 });
+
+test('全件 E2E: reviewE2eFull の項目と単独・一括操作を受理する', () => {
+  const op = { action: 'set-review-e2e-full', to: 'skip', expected: 'auto' };
+  assert.deepEqual(contract.sanitizeCommand({ ...op, taskId: '10' }), { ...op, taskId: '10' });
+  assert.deepEqual(contract.sanitizeBatchCommand({ action: 'apply-batch', taskId: '10', ops: [op] }), {
+    action: 'apply-batch', taskId: '10', ops: [op],
+  });
+  const widget = contract.sanitizeWidget(baseRawWidget({ groups: [{ id: 'g', items: [{ id: '10', editable: true, controls: [{
+    type: 'select', field: 'reviewE2eFull', label: '全件 E2E', current: 'auto',
+    section: { id: 'review', label: 'レビュー' },
+    options: [
+      { value: 'auto', label: '自動' },
+      { value: 'skip', label: 'スキップする', command: { ...op, taskId: '10' } },
+    ],
+  }] }] }] }));
+  const [control] = widget.groups[0].items[0].controls;
+  assert.equal(control.field, 'reviewE2eFull');
+  assert.equal(control.label, '全件 E2E');
+  assert.deepEqual(control.section, { id: 'review', label: 'レビュー' });
+  assert.deepEqual(control.options.map((option) => option.value), ['auto', 'skip']);
+  assert.deepEqual(control.options[1].command, { ...op, taskId: '10' });
+});

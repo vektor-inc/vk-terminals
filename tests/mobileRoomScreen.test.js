@@ -13,15 +13,16 @@ const { STATIC_FILES, resolveStaticFilePath } = require('../utils/staticRoutes')
 const ROOT = path.join(__dirname, '..');
 const ID = '00000000-0000-4000-8000-000000000001';
 const IMAGE = '00000000-0000-4000-8000-000000000002';
-const SCRIPTS = ['residentRoomDelay.js', 'residentRoomModel.js', 'mobileRoomState.js', 'mobileRoom.js']
+const SCRIPTS = ['residentRoomDelay.js', 'residentRoomModel.js', 'mobileRoomState.js', 'mobileRoomCompose.js', 'mobileRoom.js']
   .map(name => fs.readFileSync(resolveStaticFilePath(ROOT, STATIC_FILES[`/${name}`]), 'utf8'));
 
 // 本体の rev は sha1 の 16 進 40 文字。
 const rev = letter => letter.repeat(40);
 const message = (seq, text = `発言 ${seq}`, extra = {}) => ({ seq, at: 1_000_000 + seq, kind: 'resident', name: 'ミナト', tone: 0, text,
-  mentions: [], reply: null, limit: false, notes: [], waits: [], noReply: [], images: [], ...extra });
+  mentions: [], reply: null, replyName: null, limit: false, notes: [], waits: [], noReply: [], images: [], ...extra });
 const page = (messages, { rev: revision = rev('a'), otherCount = messages.at(-1).seq, title = '相談の題' } = {}) => ({
-  thread: { id: ID, title, paused: false, limitReached: false, messageCount: otherCount, otherCount }, messages, rev: revision });
+  thread: { id: ID, title, paused: false, limitReached: false, messageCount: otherCount, otherCount, replyCount: 0 },
+  agents: [{ name: 'ミナト', stopped: false }, { name: 'ソラ', stopped: false }], messages, rev: revision });
 const threadList = otherCount => ({ available: true, hasAgents: true, total: 1, replyTotal: 0, unreadable: 0,
   threads: [{ id: ID, title: '相談の題', updatedAt: 1_000_000, otherCount, replyCount: 0, deliveryWaitCount: 0, noReplyCount: 0, paused: false, limitReached: false }] });
 
@@ -62,11 +63,21 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
   // list・thread は、最初の取得から返したい応答があるときに渡す。
   const server = { list: list || (() => [200, threadList(2)]), thread: thread || (() => [200, page([message(1), message(2)])]) };
   const requests = [];
+  // 書き込みの応答。投げると、応答が届かない扱いになる。
+  server.write = (route, body) => (route === 'preview' ? [200, { recipients: ['ミナト'], count: 1 }] : [200, { ok: true, seq: 3 }]);
+  const writes = [];
+  if (!window.crypto?.getRandomValues) Object.defineProperty(window, 'crypto', { configurable: true, value: require('node:crypto').webcrypto });
   const pane = { status: expired ? 401 : 200 };
-  window.fetch = async url => {
+  window.fetch = async (url, init) => {
     requests.push(String(url));
     if (!String(url).includes('/api/resident-room/')) return { status: pane.status, ok: pane.status < 300, json: async () => ({}) };
-    const [status, body] = await (url.includes('/threads') ? server.list(url) : server.thread(url));
+    let answer;
+    if (init?.method === 'POST') {
+      const route = url.split('/').pop(), sent = JSON.parse(init.body);
+      writes.push({ route, ...sent });
+      answer = server.write(route, sent);
+    } else answer = url.includes('/threads') ? server.list(url) : server.thread(url);
+    const [status, body] = await answer;
     return { status, ok: status < 300, json: async () => JSON.parse(JSON.stringify(body)) };
   };
   let next = null;
@@ -106,7 +117,10 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
   const $ = selector => document.querySelector(selector);
   const view = () => window.history.state?.vktRoom?.view ?? null;
   const api = {
-    window, document, size, server, worker, $, view, watchers, requests, pane, startRoom,
+    window, document, size, server, worker, $, view, watchers, requests, pane, startRoom, writes,
+    posts: () => writes.filter(item => item.route === 'post'),
+    input: () => $('.mroom-input'),
+    type(text) { const input = $('.mroom-input'); input.value = text; input.dispatchEvent(new window.Event('input', { bubbles: true })); },
     // 端末の「戻る」（close request）。受け取る CloseWatcher があれば閉じ、無ければ false。
     closeRequest: () => {
       const watcher = [...watchers].at(-1);
@@ -365,11 +379,17 @@ test('最初の取得に「変化なし」が返っても、読み込み失敗�
   assert.match(ui.$('.mroom-state').textContent, /読み込めませんでした。/);
 });
 
-test('返事を待っている発言には、返事ができる場所を書く', async t => {
+test('返事を待っている発言には、返事を書く・返事をしないのボタンを出す', async t => {
   const ui = screen(t);
-  ui.server.thread = () => [200, page([message(1, '質問', { reply: 'waiting' })])];
+  ui.server.thread = () => [200, page([message(1, '質問', { reply: 'waiting', replyName: 'ミナト' })])];
   await ui.openThread();
-  assert.equal(ui.$('.mroom-note').textContent, 'あなたの返事を待っています。返事は、パソコンの相談ルームでできます。');
+  assert.equal(ui.$('.mroom-note').textContent, 'あなたの返事を待っています');
+  assert.deepEqual(Array.from(ui.document.querySelectorAll('.mroom-replies button'), node => node.textContent), ['ミナトに返事を書く', '返事をしない']);
+  // 通知や一覧から開いただけでは、入力欄を開かない。
+  assert.notEqual(ui.document.activeElement, ui.input());
+  ui.$('[data-action="write"]').click();
+  assert.equal(ui.input().value, '@ミナト ');
+  assert.equal(ui.document.activeElement, ui.input());
 });
 
 test('拡大画像は読み込み中と失敗を知らせ、もう一度読み込める', async t => {
@@ -626,7 +646,7 @@ for (const [name, rest] of [['末尾の 40px 手前', 40], ['ちょうど末尾'
 function coverLayout(ui) {
   // 発言が 1 件増えるごとに、中身は 100px 高くなる。
   ui.size.extra = () => Math.max(0, ui.bubbles().length - 2) * 100;
-  ui.size.covered = () => (ui.$('.mroom-banner').hidden ? 0 : 62) + (ui.$('.mroom-foot').hidden ? 0 : 90)
+  ui.size.covered = () => (ui.$('.mroom-banner').hidden ? 0 : 62) + (ui.$('.mroom-foot-warning') ? 90 : 0)
     + (ui.$('.mroom-title').textContent.length > 20 ? 22 : 0);
 }
 const paused = data => ({ ...data, thread: { ...data.thread, paused: true } });
@@ -2001,4 +2021,185 @@ test('移動先の URL へ開き直している途中で次の通知を押した
   while (app.loads.length) await app.finish();
   await done;
   await assertRoomB(app.windows[0].ui);
+});
+
+// ─── 返事（issue #826） ──────────────────────────────────────────────────────
+const sendButton = ui => ui.$('.mroom-send');
+const status = ui => (ui.$('.mroom-send-status').hidden ? '' : ui.$('.mroom-send-status').textContent);
+const OTHER_THREAD = '00000000-0000-4000-8000-000000000009';
+const replyThread = url => {
+  const id = new URL(url, 'http://localhost').searchParams.get('id');
+  const body = page([message(1), message(2)]);
+  return [200, { ...body, thread: { ...body.thread, id } }];
+};
+async function openReply(t, setup) {
+  const ui = screen(t);
+  ui.server.thread = replyThread;
+  setup?.(ui);
+  await ui.openThread();
+  return ui;
+}
+
+test('返事: 送信中は押せず、二度押しても 1 回だけ送る。成功したら入力欄を空にする', async t => {
+  let finish;
+  const ui = await openReply(t, ui => { ui.server.write = () => new Promise(resolve => { finish = resolve; }); });
+  ui.type('お願いします');
+  sendButton(ui).click();
+  sendButton(ui).click();
+  assert.equal(sendButton(ui).textContent, '送信中…');
+  assert.equal(sendButton(ui).getAttribute('aria-disabled'), 'true');
+  assert.equal(ui.input().readOnly, true);
+  assert.equal(ui.posts().length, 1);
+  assert.deepEqual(Object.keys(ui.posts()[0]).sort(), ['requestId', 'route', 'text', 'thread']);
+  finish([200, { ok: true, seq: 3 }]);
+  await until(() => ui.input().value === '', '入力欄が空');
+  assert.equal(sendButton(ui).textContent, '送信');
+  assert.equal(status(ui), '');
+});
+
+test('返事: 本体が断ったら失敗の文を出し、書いた文を残す', async t => {
+  const ui = await openReply(t, ui => { ui.server.write = () => [409, { error: 'save-failed' }]; });
+  ui.type('残る文');
+  sendButton(ui).click();
+  await until(() => status(ui), '失敗の文');
+  assert.equal(status(ui), '送信できませんでした。書いた文は残っています。もう一度送信してください。');
+  assert.equal(ui.input().value, '残る文');
+});
+
+test('返事: 応答が届かないときは自動で送り直さず会話を読み直し、同じ文なら同じ番号で送る', async t => {
+  const ui = await openReply(t, ui => { ui.server.write = route => { if (route === 'post') throw new Error('offline'); return [200, { recipients: [], count: 0 }]; }; });
+  ui.type('届いたかもしれない文');
+  const reads = () => ui.requests.filter(url => url.includes('/thread?')).length;
+  const before = reads();
+  sendButton(ui).click();
+  await until(() => status(ui), '不明の文');
+  assert.equal(status(ui), '送信できたか確認できません。会話に出ていなければ、もう一度送信してください。');
+  await until(() => reads() > before, '読み直し');
+  await settle();
+  assert.equal(ui.posts().length, 1, '自動では送り直さない');
+  sendButton(ui).click();
+  await until(() => ui.posts().length === 2 && status(ui), '2 回目');
+  assert.equal(ui.posts()[1].requestId, ui.posts()[0].requestId);
+  ui.type('直した文');
+  sendButton(ui).click();
+  await until(() => ui.posts().length === 3 && status(ui), '3 回目');
+  assert.notEqual(ui.posts()[2].requestId, ui.posts()[0].requestId);
+  // 欄を空にしてから書いた同じ文は、新しい発言にする。
+  ui.type('');
+  ui.type('直した文');
+  sendButton(ui).click();
+  await until(() => ui.posts().length === 4 && status(ui), '4 回目');
+  assert.notEqual(ui.posts()[3].requestId, ui.posts()[2].requestId);
+});
+
+test('返事: 書いた文・カーソル・送信の状態は、定期更新と会話の切り替えをまたいで、スレッドごとに残る', async t => {
+  let finish;
+  const ui = await openReply(t, ui => { ui.server.write = route => (route === 'post' ? new Promise(resolve => { finish = resolve; }) : [200, { recipients: [], count: 0 }]); });
+  const first = ui.input();
+  ui.type('1 つ目の下書き');
+  first.focus();
+  first.setSelectionRange(3, 3);
+  ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...body, rev: rev('b'), messages: [...body.messages, message(3)] }]; };
+  await ui.tick();
+  assert.equal(ui.input(), first);
+  assert.equal(ui.document.activeElement, first);
+  assert.deepEqual([first.value, first.selectionStart], ['1 つ目の下書き', 3]);
+  sendButton(ui).click();
+
+  ui.notify({ thread: OTHER_THREAD, seq: 1 });
+  await until(() => ui.input() && ui.input() !== first, '別のスレッドの入力欄');
+  assert.equal(ui.input().value, '');
+  assert.equal(sendButton(ui).textContent, '送信');
+  assert.notEqual(ui.document.activeElement, ui.input(), '通知から開いても入力欄にフォーカスしない');
+  ui.type('2 つ目の下書き');
+
+  ui.notify({ thread: ID, seq: 1 });
+  await until(() => ui.input() === first, '元の入力欄');
+  assert.equal(first.value, '1 つ目の下書き');
+  assert.equal(sendButton(ui).textContent, '送信中…');
+  finish([200, { ok: true, seq: 4 }]);
+  await until(() => first.value === '', '送信の完了');
+  ui.notify({ thread: OTHER_THREAD, seq: 1 });
+  await until(() => ui.input() && ui.input() !== first, '別のスレッド');
+  assert.equal(ui.input().value, '2 つ目の下書き');
+});
+
+test('返事: 改行キーでは送らない', async t => {
+  const ui = await openReply(t);
+  ui.type('改行する文');
+  for (const init of [{ key: 'Enter' }, { key: 'Enter', metaKey: true }, { key: 'Enter', isComposing: true }]) {
+    const event = new ui.window.KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+    ui.input().dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false);
+  }
+  await settle();
+  assert.equal(ui.posts().length, 0);
+  assert.equal(ui.input().closest('form'), null);
+});
+
+test('返事: 通信が切れたら送信を押せず、書いた文を残すと案内する', async t => {
+  const ui = await openReply(t);
+  ui.type('書きかけ');
+  ui.server.thread = () => { throw new Error('offline'); };
+  ui.server.list = () => { throw new Error('offline'); };
+  await ui.tick();
+  assert.equal(ui.$('.mroom-hint').textContent, 'つながると送信できます。書いた文は残っています。');
+  assert.equal(sendButton(ui).getAttribute('aria-disabled'), 'true');
+  sendButton(ui).click();
+  await settle();
+  assert.equal(ui.posts().length, 0);
+  assert.equal(ui.input().value, '書きかけ');
+  ui.server.thread = replyThread;
+  ui.server.list = () => [200, threadList(2)];
+  await ui.tick();
+  assert.equal(sendButton(ui).getAttribute('aria-disabled'), 'false');
+});
+
+test('返事: 一時停止中と届けられる常駐エージェントがいないときは、入力欄の代わりに理由を出す', async t => {
+  const variant = patch => url => { const [code, body] = replyThread(url); return [code, patch(body)]; };
+  const paused = await openReply(t, ui => { ui.server.thread = variant(body => ({ ...body, thread: { ...body.thread, paused: true },
+    messages: [message(1, '質問', { reply: 'waiting', replyName: 'ミナト' })] })); });
+  assert.equal(paused.input(), null);
+  assert.match(paused.$('.mroom-foot').textContent, /一時停止中です。発言は誰にも届きません。/);
+  assert.equal(paused.$('[data-action="write"]'), null);
+  assert.ok(paused.$('[data-action="toggle"]'));
+  const none = await openReply(t, ui => { ui.server.thread = variant(body => ({ ...body, agents: [] })); });
+  assert.equal(none.input(), null);
+  assert.equal(none.$('.mroom-foot').textContent, '返事を届けられる常駐エージェントがいません。');
+});
+
+test('返事: 宛先のボタンで @名前 を出し入れし、停止中の相手は足せない。名前は文字のまま表示する', async t => {
+  const ui = await openReply(t, ui => { ui.server.thread = url => { const [code, body] = replyThread(url);
+    return [code, { ...body, agents: [{ name: 'ミナト', stopped: false }, { name: '<img src=x>', stopped: true }] }]; }; });
+  const [minato, stopped] = ui.document.querySelectorAll('.mroom-to-button');
+  assert.equal(stopped.textContent, '@<img src=x>（停止中）');
+  assert.equal(ui.document.querySelector('.mroom-to img'), null);
+  stopped.click();
+  assert.equal(ui.input().value, '');
+  minato.click();
+  assert.equal(ui.input().value, '@ミナト ');
+  assert.equal(minato.getAttribute('aria-pressed'), 'true');
+  await until(() => ui.$('.mroom-hint').textContent === 'ミナト に届きます。1 件が返事済みになります。', '案内');
+  minato.click();
+  assert.equal(ui.input().value, '');
+});
+
+test('返事: 「返事をしない」は発言の番号を指定して送り、失敗したら知らせる', async t => {
+  const ui = await openReply(t, ui => {
+    ui.server.thread = url => { const [code, body] = replyThread(url); return [code, { ...body, messages: [message(1, '質問', { reply: 'waiting', replyName: 'ミナト' })] }]; };
+    ui.server.write = () => [409, { error: 'save-failed' }];
+  });
+  ui.$('[data-action="toggle"]').click();
+  await until(() => ui.$('.mroom-note.is-error'), '失敗の文');
+  assert.deepEqual(ui.writes.filter(item => item.route === 'dismiss'), [{ route: 'dismiss', thread: ID, seq: 1, dismissed: true }]);
+  assert.equal(ui.$('.mroom-note.is-error').textContent, '保存できませんでした。もう一度操作してください。');
+});
+
+test('返事: 送信が 403 になったら、書いた文を含めて内容を消し、登録の案内を出す', async t => {
+  const ui = await openReply(t, ui => { ui.server.write = () => [403, { error: 'not-registered' }]; });
+  ui.type('秘密の返事');
+  sendButton(ui).click();
+  await until(() => ui.$('.mroom-state'), '案内');
+  assert.match(ui.$('.mroom-state').textContent, /この端末は登録されていない/);
+  assert.equal(ui.input(), null);
 });

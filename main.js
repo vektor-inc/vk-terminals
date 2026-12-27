@@ -4945,8 +4945,8 @@ function startHttpApi() {
     });
   };
 
-  // 相談ルームの読み取りの入口（issue #825）。トークンは再発行で変わるため、呼ぶたびに読む。
-  const roomHttp = require('./utils/residentRoomHttp').createRoomHttp({ room: residentRoom, listDefinitions: listResidentNames, getToken: () => API_TOKEN, notificationRefs: roomPushRefs });
+  // 相談ルームの入口（issue #825・#826）。トークンは再発行で変わるため、呼ぶたびに読む。
+  const roomHttp = require('./utils/residentRoomHttp').createRoomHttp({ room: residentRoom, listDefinitions: listResidentNames, getToken: () => API_TOKEN, isForbiddenOrigin, readJsonBody, notificationRefs: roomPushRefs });
 
   httpServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${API_PORT}`);

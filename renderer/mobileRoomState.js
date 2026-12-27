@@ -31,6 +31,40 @@
   /** 一覧の 1 件の新着数。初回より後にできたスレッドは、記録が無いので全件が新着になる。 */
   const unreadOf = (thread, read) => (read ? Math.max(0, thread.otherCount - (read[thread.id] || 0)) : 0);
 
+  // ─── 返事の送信 ───────────────────────────────────────────────────────────
+  /** 本体が二重送信を見分ける識別番号（UUID）。http の画面でも使えるように、getRandomValues だけで作る。 */
+  function requestId(random) {
+    const bytes = random.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  /** 今回の送信の文と番号。直前に送った文と同じなら同じ番号にする（実は届いていた場合に、二重にならない）。 */
+  const sendAttempt = (previous, text, random) => (previous && previous.text === text ? previous : { text, id: requestId(random) });
+  /**
+   * 送信の結果。本体が断ったと分かるものだけを失敗にし、応答が届かない・本体の中で失敗したものは、届いたか分からないとする。
+   * @returns {'sent'|'failed'|'too-large'|'invalid'|'unknown'}
+   */
+  function sendOutcome(result) {
+    if (result.data && result.data.ok === true) return 'sent';
+    if (result.status === 413 || result.code === 'message-too-large') return 'too-large';
+    if (result.code === 'message-invalid') return 'invalid';
+    return result.status >= 400 && result.status < 500 ? 'failed' : 'unknown';
+  }
+  /** 本体に聞かずに決まる案内。聞く必要があれば null（条件はパソコンの相談ルームと同じ）。 */
+  function localHint(text, replyCount, agentCount) {
+    if (replyCount || text.includes('@')) return null;
+    if (text) return 'この発言には @名前 がないため、誰にも届きません。';
+    return agentCount ? '届けたい相手を選んでください。' : '届けたい相手に @名前 を付けてください。';
+  }
+  /** 本体に届く相手を聞いた結果の案内。data は応答の本文（取得できなければ undefined）。 */
+  function previewHint(data) {
+    if (!data || !Array.isArray(data.recipients)) return '宛先を確認できません。';
+    if (!data.recipients.length) return 'この発言は誰にも届きません。名前や停止状態を確認してください。';
+    return `${data.recipients.join(' と ')} に届きます。${data.count ? `${data.count} 件が返事済みになります。` : ''}`;
+  }
+
   // ─── 本体の応答の形 ───────────────────────────────────────────────────────
   // 描画と再取得で使う項目は、すべてここで型と範囲を定める。どれも値を文字列などへ変換せずに確かめ、欠けは受け付けない。
   // 本体が返す形は utils/residentRoomHttp.js。
@@ -59,11 +93,12 @@
 
   const isMessage = shape({ seq: isSeq, at: isDate, kind: oneOf('human', 'resident', 'system'), name: isText,
     tone: value => isCount(value) && value < TONES, text: isText, mentions: listOf(isText),
-    reply: oneOf(null, 'waiting', 'answered', 'dismissed', 'paused', 'ended'), limit: isFlag, notes: listOf(isText),
+    reply: oneOf(null, 'waiting', 'answered', 'dismissed', 'paused', 'ended'), replyName: value => value === null || isText(value), limit: isFlag, notes: listOf(isText),
     waits: listOf(shape({ text: isText, automatic: isFlag, highlight: isFlag })), noReply: listOf(isText),
     images: listOf(shape({ id: isId, name: isText })) });
   const isPage = shape({ rev: isRev, messages: listOf(isMessage),
-    thread: shape({ id: isId, title: isText, paused: isFlag, limitReached: isFlag, messageCount: isCount, otherCount: isCount }) });
+    agents: value => value === null || listOf(shape({ name: isText, stopped: isFlag }))(value),
+    thread: shape({ id: isId, title: isText, paused: isFlag, limitReached: isFlag, messageCount: isCount, otherCount: isCount, replyCount: isCount }) });
   /** 会話の応答が、指定したスレッドのもので、画面に使える形か。 */
   const isThreadPage = (data, id) => isPage(data) && data.thread.id === id;
 
@@ -95,5 +130,5 @@
     return `${year}${date.getMonth() + 1}/${date.getDate()} ${time}`;
   }
 
-  return { target, targetFromSearch, parseRead, unreadOf, isThreadList, isThreadPage, judgeThreadResponse, mergeOlder, atBottom, listTime };
+  return { requestId, sendAttempt, sendOutcome, localHint, previewHint, target, targetFromSearch, parseRead, unreadOf, isThreadList, isThreadPage, judgeThreadResponse, mergeOlder, atBottom, listTime };
 });

@@ -47,9 +47,29 @@ body.mroom-open { overflow: hidden; }
 .mroom-foot p { margin: 0; line-height: 1.5; }
 .mroom-foot-warning { font-size: 14px; color: var(--waiting); }
 .mroom-foot .mroom-foot-hint { margin-top: 8px; font-size: 12px; color: var(--muted); }
+.mroom-foot .mroom-foot-hint:first-child { margin-top: 0; }
 .mroom-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .mroom-button { min-height: 44px; padding: 10px 16px; border: 1px solid #606c7c; border-radius: 8px; background: #2a2f37; color: var(--fg); font-size: 14px; font-weight: 700; line-height: 1.3; cursor: pointer; }
 .mroom-button[hidden] { display: none; }
+
+/* 返事の入力欄
+   ========================================================================== */
+.mroom-compose { display: flex; flex-direction: column; gap: 10px; }
+/* 常駐が多くても、会話の表示域を残す。 */
+.mroom-to { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-height: 96px; overflow-y: auto; }
+.mroom-to[hidden] { display: none; }
+.mroom-to-label { font-size: 12px; line-height: 1.3; color: var(--muted); }
+.mroom-to-button { max-width: 100%; min-height: 44px; padding: 8px 14px; border: 1px solid #606c7c; border-radius: 999px; background: none; color: var(--fg); font-size: 14px; line-height: 1.3; overflow-wrap: anywhere; cursor: pointer; }
+.mroom-to-button[aria-pressed="true"] { border-color: #58a6ff; background: #163354; color: #a5d6ff; }
+.mroom-to-button[aria-disabled="true"] { color: var(--muted); cursor: default; }
+.mroom-send-status { font-size: 13px; color: #ffb4b4; }
+.mroom-send-status[hidden] { display: none; }
+.mroom-compose-row { display: flex; align-items: flex-end; gap: 8px; }
+/* 文字を 16px より小さくすると、iOS がフォーカスで画面を拡大する。 */
+.mroom-input { flex: 1; min-width: 0; height: 48px; min-height: 48px; max-height: 120px; padding: 11px 12px; border: 1px solid #8b949e; border-radius: 10px; background: #0d0f13; color: var(--fg); font: inherit; font-size: 16px; line-height: 1.5; resize: none; }
+.mroom-send { flex: none; min-width: 66px; min-height: 48px; padding: 10px 14px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent); color: #fff; font-size: 14px; font-weight: 700; line-height: 1.3; white-space: nowrap; cursor: pointer; }
+.mroom-send[aria-disabled="true"] { border-color: #606c7c; background: #2a2f37; color: #adbac7; cursor: default; }
+.mroom-hint { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 
 /* 読み込み中・読み込み失敗
    ========================================================================== */
@@ -106,6 +126,12 @@ body.mroom-open { overflow: hidden; }
 .mroom-message.is-human .mroom-mention { background: none; color: #a5d6ff; font-weight: 700; }
 .mroom-note { margin: 6px 0 0; font-size: 12px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
 .mroom-note.is-warning { color: var(--waiting); }
+.mroom-note.is-request { font-weight: 700; }
+.mroom-note.is-error { color: #ffb4b4; }
+/* 名前が長くて折り返すときは、2 つのボタンの端がそろう。 */
+.mroom-replies { display: flex; flex-wrap: wrap; gap: 8px; width: max-content; margin-top: 8px; }
+.mroom-replies > .mroom-button { flex: 1 0 auto; max-width: 100%; overflow-wrap: anywhere; }
+.mroom-replies > .mroom-button[aria-disabled="true"] { color: var(--muted); cursor: default; }
 
 /* 添付画像
    ========================================================================== */
@@ -127,4 +153,5 @@ body.mroom-open { overflow: hidden; }
    ========================================================================== */
 .mroom-card:focus-visible,
 .mroom button:focus-visible,
+.mroom textarea:focus-visible,
 .mroom-message:focus-visible { outline: var(--vktm--outline--focus-ring); outline-offset: var(--vktm--outline-offset--focus-ring); }

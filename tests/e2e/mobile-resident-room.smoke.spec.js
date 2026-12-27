@@ -2,6 +2,7 @@
 const { test, expect, chromium } = require('@playwright/test');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
 const { createRoomCore } = require('../../utils/residentRoomCore');
+const { seedResidents, residentDefinition } = require('./helpers/resident-fake-cli');
 
 const TOKEN = 'e'.repeat(64);
 const LONG_ID = '00000000-0000-4000-8000-000000000001';
@@ -180,5 +181,60 @@ test.describe.serial('スマホ画面の相談ルーム（issue #825）', () => 
       await expect.poll(() => states, { timeout: 10000 }).toBeGreaterThan(2);
       await expect(page.locator('#err')).toBeHidden();
     } finally { await context.close(); }
+  });
+});
+
+const REPLY_ID = '00000000-0000-4000-8000-000000000002';
+
+// 常駐エージェントは偽の CLI にして、要返事の質問を起動前に置く。
+function seedReply(home) {
+  seedResidents(home, [residentDefinition('minato', 'ミナト')]);
+  const at = Date.now() - 100_000;
+  createRoomCore(home.configDir).save({ version: 1, id: REPLY_ID, title: '返事の相談', createdAt: at, updatedAt: at, stopped: false, limitReached: false,
+    countedMessages: 0, participants: ['minato'], deliveries: [],
+    messages: [{ seq: 1, at, author: { kind: 'resident', id: 'minato', name: 'ミナト' }, text: 'どちらにしますか？', mentions: [], counted: false, awaitUserReply: true }] });
+}
+
+test.describe('スマホ画面の相談ルームから返事をする（issue #826）', () => {
+  // 改行キー・フォーカス・文字の大きさは、実際のブラウザで確かめる。
+  test('返事をしない・要返事に戻すを切り替え、改行キーでは送らず、送信ボタンで返事をすると返事済みになる', async () => {
+    const port = await getFreePort();
+    let launched, browser;
+    try {
+      launched = await launchAppAndWait({ port, prefix: 'vk-terminals-e2e-mobile-reply-', launchAi: true, isolatedProfile: true, env: { SHELL: '/bin/zsh' },
+        config: ({ tmpHome }) => ({ apiToken: TOKEN, newPaneStartupDir: tmpHome }), seedHome: seedReply });
+      browser = await chromium.launch();
+      const page = await (await browser.newContext({ viewport: { width: 390, height: 844 } })).newPage();
+      const base = `http://127.0.0.1:${port}`;
+      await page.goto(`${base}/?token=${TOKEN}`);
+      await page.goto(`${base}/?room=${REPLY_ID}&seq=1`);
+      const input = page.getByRole('textbox', { name: '返事' });
+      await expect(input).toBeVisible();
+      await expect(input).not.toBeFocused();
+      expect(parseFloat(await input.evaluate(node => getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(16);
+
+      await page.getByRole('button', { name: '返事をしない' }).click();
+      await expect(page.getByRole('button', { name: '要返事に戻す' })).toBeVisible();
+      await page.getByRole('button', { name: '要返事に戻す' }).click();
+      await page.getByRole('button', { name: 'ミナトに返事を書く' }).click();
+      await expect(input).toBeFocused();
+      await expect(input).toHaveValue('@ミナト ');
+      await page.keyboard.type('1行目');
+      await page.keyboard.press('Enter');
+      await page.keyboard.type('2行目');
+      await expect(input).toHaveValue('@ミナト 1行目\n2行目');
+      await expect(page.locator('.mroom-message')).toHaveCount(1);
+      await expect(page.locator('.mroom-hint')).toHaveText('ミナト に届きます。1 件が返事済みになります。');
+
+      await page.getByRole('button', { name: '送信' }).click();
+      await expect(page.locator('.mroom-message')).toHaveCount(2);
+      await expect(page.locator('.mroom-message.is-human .mroom-bubble')).toContainText('2行目');
+      await expect(page.locator('.mroom-message').first()).toContainText('返事済み');
+      await expect(input).toHaveValue('');
+      await expect(page.locator('.mroom-message.is-human')).toBeInViewport();
+    } finally {
+      await browser?.close();
+      if (launched) await closeApp(launched);
+    }
   });
 });

@@ -64,6 +64,10 @@ const STATIC_FILES = {
   },
   // issue #396 植草の UX レビュー再指摘・U-1 で追加。宛先登録失敗時の理由別文言
   // （Node/ブラウザ共有）。
+  '/pushErrorMessages.js': {
+    relPath: ['utils', 'pushErrorMessages.js'],
+    contentType: 'text/javascript; charset=utf-8',
+  },
   // 相談ルーム（issue #825）。配達待ちの判定と表示の計算はパソコンの画面と共有する。
   '/residentRoomDelay.js': {
     relPath: ['utils', 'residentRoomDelay.js'],
@@ -84,10 +88,6 @@ const STATIC_FILES = {
   '/mobileRoom.css': {
     relPath: ['renderer', 'mobileRoom.css'],
     contentType: 'text/css; charset=utf-8',
-  },
-  '/pushErrorMessages.js': {
-    relPath: ['utils', 'pushErrorMessages.js'],
-    contentType: 'text/javascript; charset=utf-8',
   },
   '/sw.js': {
     relPath: ['renderer', 'sw.js'],

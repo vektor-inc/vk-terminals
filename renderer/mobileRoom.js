@@ -96,6 +96,7 @@
   var unregistered = false;
   var talk = null; // 表示中の会話
   var shown = null; // いま描いている段（null はトップ）
+  var listTop = 0; // 一覧の段に入ったときに戻すスクロール位置
   var notice = ""; // 一覧に 1 回だけ出す知らせ
   var pending = null; // 戻る移動で段に着いてから開く、通知の移動先
   var moveTimer = null; // 戻る移動を出して popstate を待つ間（画面の操作を受けない間）は、null でない
@@ -156,12 +157,16 @@
   async function request(path) {
     var controller = new AbortController();
     var timeout = setTimeout(function () { controller.abort(); }, TIMEOUT);
+    var drained; // 結果を返した後も続く、本文の読み切り
     try {
       var response = await fetch(API + path, { cache: "no-store", signal: controller.signal });
-      if (response.status === 401) { await drain(response); return { problem: "auth" }; }
-      // 一覧・会話・過去の分のどれで分かっても、同じ後始末をする。
-      // 後始末は、本文を読み終えるのを待たずに行う。
-      if (response.status === 403) { if (!stopped) revoke(); await drain(response); return { problem: "unregistered" }; }
+      // 401・403 は本文を使わないため、本文を待たずに結果を返す。
+      if (response.status === 401 || response.status === 403) {
+        // 403 は、一覧・会話・過去の分のどれで分かっても、同じ後始末をする。
+        if (response.status === 403 && !stopped) revoke();
+        drained = drain(response);
+        return { problem: response.status === 401 ? "auth" : "unregistered" };
+      }
       var data = null;
       try { data = await response.json(); } catch (error) { if (controller.signal.aborted) throw error; }
       if (response.status === 404 && data && data.error === "thread-not-found") return { problem: "deleted" };
@@ -169,13 +174,17 @@
       return data ? { data: data } : { problem: "failed" };
     } catch (_) {
       return { problem: "offline" };
-    } finally { clearTimeout(timeout); }
+    } finally {
+      // 打ち切りのタイマーは、本文の読み切りが終わるまで有効にしておく。
+      Promise.resolve(drained).then(function () { clearTimeout(timeout); });
+    }
   }
 
   // 受け取った内容を、記憶と画面の両方から消す。待っている応答も使わない。
   function wipe() {
     listRequest += 1;
     list = null;
+    listTop = 0;
     notice = "";
     threadRows.clear();
     closeViewerImage();
@@ -752,6 +761,10 @@
     var step = currentStep();
     var from = shown;
     shown = step;
+    // 一覧と会話は同じ要素をスクロールするため、一覧の位置は中身を差し替える前に控える。
+    // トップから開く一覧は、先頭から表示する。
+    if (!step) listTop = 0;
+    else if (from && from.view === "list" && step.view !== "list") listTop = scroller.scrollTop;
     syncBackGuard();
     if (!step) {
       talk = null;
@@ -774,6 +787,8 @@
       var leaving = talk && talk.id;
       talk = null;
       renderList();
+      // 一覧を表示したままの描き直しでは、位置を動かさない。
+      if (!from || from.view !== "list") scroller.scrollTop = listTop;
       var row = leaving && threadRows.get(leaving);
       (row && row.open.isConnected ? row.open : back).focus({ preventScroll: true });
       return;

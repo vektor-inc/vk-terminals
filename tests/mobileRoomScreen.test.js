@@ -170,6 +170,102 @@ for (const status of [401, 403]) {
   });
 }
 
+for (const status of [401, 403]) {
+  test(`中身を使わない ${status} の応答は、本文を待たずに結果を返し、読み終えてから打ち切りのタイマーを解除する`, async t => {
+    const ui = screen(t);
+    await until(() => !ui.$('#room-card').hidden, 'カード');
+    let expired = 0;
+    ui.window.showAuthExpired = () => { expired += 1; };
+    const set = ui.window.setTimeout;
+    const clear = ui.window.clearTimeout;
+    let cleared = false;
+    ui.window.setTimeout = (callback, ms) => (ms === 10000 ? -3 : set(callback, ms));
+    ui.window.clearTimeout = id => { if (id === -3) cleared = true; else clear(id); };
+    let finish;
+    ui.window.fetch = async () => ({ status, ok: false, text: () => new Promise(resolve => { finish = resolve; }) });
+    let returned = false;
+    ui.tick().then(() => { returned = true; });
+    await until(() => returned, '結果');
+    assert.equal(expired, status === 401 ? 1 : 0);
+    assert.equal(ui.$('#room-card').hidden, status === 403);
+    assert.equal(cleared, false);
+    finish('');
+    await until(() => cleared, 'タイマーの解除');
+  });
+}
+
+// ─── 一覧のスクロール位置（issue #825）──────────────────────────────────────────
+// 一覧と会話は同じ要素をスクロールする。会話を開くと末尾（1500）へ動く。
+async function scrolledList(t, top) {
+  const ui = screen(t, { content: 2000 });
+  await until(() => !ui.$('#room-card').hidden, 'カード');
+  ui.$('#room-card').click();
+  await until(() => ui.$('.mroom-thread'), '一覧');
+  ui.scrollTo(top);
+  return ui;
+}
+async function backTo(ui, view) {
+  ui.$('.mroom-back').click();
+  await until(() => ui.view() === view, `戻った段 ${view}`);
+  await settle();
+}
+
+for (const [route, open] of [
+  ['一覧の行', ui => ui.$('.mroom-thread').click()],
+  ['通知', ui => ui.notify({ thread: ID, seq: 1 })],
+]) {
+  for (const top of [0, 700]) {
+    test(`${route}から会話を開いて一覧へ戻ると、離れたときの位置（${top}）に戻る`, async t => {
+      const ui = await scrolledList(t, top);
+      open(ui);
+      await until(() => ui.bubbles().length === 2, '会話');
+      ui.scrollTo(1500);
+      await backTo(ui, 'list');
+      assert.equal(ui.size.top, top);
+    });
+  }
+}
+
+test('一覧を表示したままの定期更新と、一覧への通知では、位置を動かさない', async t => {
+  const ui = await scrolledList(t, 700);
+  await ui.tick();
+  assert.equal(ui.size.top, 700);
+  ui.notify({ list: true });
+  await settle();
+  assert.equal(ui.size.top, 700);
+});
+
+test('トップへ戻って開き直した一覧は、先頭から表示する', async t => {
+  const ui = await scrolledList(t, 700);
+  await backTo(ui, null);
+  ui.$('#room-card').click();
+  await settle();
+  assert.equal(ui.size.top, 0);
+});
+
+test('トップから通知で会話を開いて一覧へ戻ると、先頭から表示する', async t => {
+  const ui = await scrolledList(t, 700);
+  ui.$('.mroom-thread').click();
+  await settle();
+  await backTo(ui, 'list');
+  await backTo(ui, null);
+  ui.notify({ thread: ID, seq: 1 });
+  await until(() => ui.bubbles().length === 2, '会話');
+  ui.scrollTo(1500);
+  await backTo(ui, 'list');
+  assert.equal(ui.size.top, 0);
+});
+
+test('登録が無くなって内容を消した後の一覧は、先頭から表示する', async t => {
+  const ui = await scrolledList(t, 700);
+  ui.$('.mroom-thread').click();
+  await until(() => ui.bubbles().length === 2, '会話');
+  ui.server.list = () => [403, {}];
+  await ui.tick();
+  await backTo(ui, 'list');
+  assert.equal(ui.size.top, 0);
+});
+
 test('403 を受けた時点で拡大画像を外す（履歴の移動を待たない）', async t => {
   const ui = screen(t);
   ui.server.thread = () => [200, withImage()];

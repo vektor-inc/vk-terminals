@@ -9,9 +9,12 @@
 // このファイルは Service Worker 専用のグローバルスコープで実行されるため、
 // mobile.js とは実行コンテキストが別（DOM に触れない・window が無い）。
 // ロジックをできるだけ薄く保ち、通知の中身の組み立て（タイトル・本文・tag）は
-// すべて main.js 側（utils/notificationTrigger.js の buildNotificationPayload）が
-// 済ませたペイロードをそのまま表示するだけにする（issue の指示どおり、通知には
-// ペイン名と種別以外の情報を含めない設計を Service Worker 側でも壊さないため）。
+// すべて本体側で行う。ペインの通知は、main.js 側
+// （utils/notificationTrigger.js の buildNotificationPayload）が組み立てた
+// ペイロードをそのまま表示する（issue の指示どおり、通知にはペイン名と種別以外の
+// 情報を含めない設計を Service Worker 側でも壊さないため）。
+// 相談ルームの通知は、ペイロードには参照 ID だけが入り、表示の直前に本体から
+// 内容を受け取る（受け取れなければ固定の文を表示する）。
 
 self.addEventListener("install", function () {
   // 即座に有効化する（既存タブへの介入は controllerchange 相当の影響が無いため待たない）。

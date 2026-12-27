@@ -16,6 +16,7 @@ const { createResidentRoom } = require('../utils/residentRoom');
 const { createRoomFiles } = require('../utils/residentRoomFiles');
 const { createResidentDeliveryLog } = require('../utils/residentDeliveryLog');
 const mcp = require('../utils/residentPaneMcp');
+const Delay = require('../utils/residentRoomDelay');
 
 const AGENT = { id: 'one', engine: 'claude', model: '', name: '見回り役', role: '作業ペインを見る', persona: '', knowledge: [] };
 const LSTART = 'Sun Dec 20 10:00:00 2026';
@@ -106,12 +107,12 @@ async function app(t, m) {
       m.restarts += 1; afterStop(); return true;
     } });
   const log = createResidentDeliveryLog(m.base);
-  runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => m.agent, now: () => Date.now() + m.clock,
-    restartHold: () => m.hold, screen: async () => screenOf(m.screen), isScreenCurrent: () => true,
+  runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => m.unreadable ? undefined : m.agent, now: () => Date.now() + m.clock,
+    restartHold: () => m.hold, screen: async () => { m.onScreen?.(); return screenOf(m.screen); }, isScreenCurrent: () => true,
     handoff: { measure: async () => ({ percent: 1 }), threshold: () => 90, removeSummaries() {}, userInputRevision: () => m.input,
       humanInput: { mark: () => m.ime, changedSince: (id, mark) => m.ime !== mark },
       pending: { list: () => m.pending, setState() {}, remove: () => { m.pending = []; } },
-      deliverText: async ({ text, onSubmitted }) => { if (!m.submit) return 'not-sent'; m.delivered.push(text); onSubmitted?.(); return 'delivered'; } } });
+      deliverText: async ({ text, onSubmitted, shouldContinue }) => { if (!m.submit) return 'not-sent'; if (m.onPaste) { m.onPaste(); if (!shouldContinue()) return 'not-sent'; } m.delivered.push(text); onSubmitted?.(); return 'delivered'; } } });
   adapter.setRuntime(runtime);
   room = createResidentRoom({ files: createRoomFiles(m.base), log, listDefinitions: () => ({ agents: [{ id: m.agent.id, name: m.agent.name }] }),
     isStopped: id => runtime.isStopped(id), stopMark: id => runtime.stopRevision(id), canDeliver: (id, options) => runtime.canDeliver(id, options),
@@ -813,3 +814,50 @@ test('#827 再発行していない起動は、起動結果が読めなくても
   assert.equal(first.adapter.paneOf(who), '5');
   assert.equal(first.runtime.paneAccessEpoch(who, { definition: AGENT }), before);
 });
+
+// 配達の途中で認可の改訂番号が進んでも、定義の内容が変わっていなければ、配達ログには定義の変更と書かない。
+// 画面へ渡す理由（waitReason）は、どちらの場合も変えない。
+const holdAccess = ({ m, second, who }) => {
+  const file = m.ticket() + '.result';
+  const saved = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, '{', { mode: 0o600 });
+  assert.equal(second.adapter.paneOf(who), null);
+  fs.writeFileSync(file, saved, { mode: 0o600 });
+};
+const editDefinition = ({ m }) => { m.agent = { ...AGENT, role: '別の役割' }; };
+const unreadable = ({ m }) => { m.unreadable = true; };
+// 画面の確認は、配達前の確認（canDeliver）と配達の中で 1 回ずつ行う。2 回目が配達の中。
+const STAGES = {
+  '配達の開始時': (m, change) => { let done = false; m.onScreen = () => { if (!done) { done = true; change(); } }; },
+  '画面の取得中': (m, change) => { let count = 0; m.onScreen = () => { if (++count === 2) change(); }; },
+  '貼り付けから Enter までの間': (m, change) => { m.onPaste = () => { m.onPaste = null; change(); }; },
+};
+for (const [stage, label, change, reason, detail] of [
+  ['配達の開始時', '定義が読めなくなる', unreadable, 'unknown', 'access-changed'],
+  ['配達の開始時', '定義の内容が変わる', editDefinition, 'definition-changed', 'access-denied'],
+  ['画面の取得中', '受け付けが止まる', holdAccess, 'unknown', 'access-changed'],
+  ['画面の取得中', '定義の内容が変わる', editDefinition, 'definition-changed', 'revision-changed'],
+  ['貼り付けから Enter までの間', '受け付けが止まる', holdAccess, 'unknown', 'access-changed'],
+  ['貼り付けから Enter までの間', '定義の内容が変わる', editDefinition, 'definition-changed', 'paste-aborted'],
+]) {
+  test(`#827 ${stage}に${label}ときの配達ログの理由は ${reason}（${detail}）`, async t => {
+    const context = await reissued(t);
+    const { m, second } = context;
+    m.screen = 'idle';
+    const posted = await mention(second);
+    const logged = m.log().length;
+    STAGES[stage](m, () => change(context));
+    await second.room.pump();
+    assert.equal(m.delivered.length, 0);
+    assert.deepEqual(m.log().slice(logged).map(line => [line.kind, line.outcome, line.reason, line.detail]), [['delivery', 'deferred', reason, detail]]);
+    const [delivery] = (await second.room.readFull(posted.thread)).thread.deliveries;
+    assert.equal(delivery.state, 'unread');
+    assert.equal(delivery.waitReason, Delay.reasonOf('definition-changed'));
+    if (change === editDefinition) return;
+    m.onScreen = null;
+    m.unreadable = false;
+    await second.runtime.tick();
+    await second.room.pump();
+    assert.equal(m.delivered.length, 1, '次の周期で届く');
+  });
+}

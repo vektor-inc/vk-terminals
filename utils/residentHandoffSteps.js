@@ -116,7 +116,7 @@ function retryScreenDecision(snapshot, currentScreen, checkedAt) {
  * @param {number} context.maxFailures 起動の失敗の上限
  * @param {(agent: object) => string} [context.definitionHash] 定義の内容の識別値（復元した候補の起動票と、いまの定義を照合する）
  */
-function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryEpoch = null, turns, restartHold = () => null }) {
+function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryEpoch = null, definitionChanged = () => true, turns, restartHold = () => null }) {
   const eligible = entry => !!entry.desired && !entry.record.stopped && !!entry.record.termId && entry.record.status === 'running'
     && entry.liveConfirmed === true && !entry.needsRestart && entry.record.failures < maxFailures && !entry.restorePending;
   const human = {
@@ -920,9 +920,11 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       if (!checked.ok) return { status: 'not-sent', reason: 'invalid' };
       const early = earlyDeliveryCheck(entry);
       if (early.reason) return refused(early.reason, early.detail);
+      // 配達ログの詳細。定義の内容が変わっていないのに許可だけが外れた場合は、access-changed にする（呼び出し側へ返す reason は変えない）。
+      const accessDetail = detail => (definitionChanged(entry) ? detail : 'access-changed');
       // 配達の開始時に、宛先の定義・所有トークン・CLI の世代・停止の改訂を固定する（ペイン間の送信と同じ、入口の認可の改訂番号）。貼り付けと Enter の直前にも照合する。
       const epoch = deliveryEpoch ? deliveryEpoch(entry) : null;
-      if (deliveryEpoch && epoch === null) return refused('definition-changed', 'access-denied');
+      if (deliveryEpoch && epoch === null) return refused('definition-changed', accessDetail('access-denied'));
       const revision = entry.revision;
       const termId = entry.record.termId;
       const stopMark = entry.record.stopCount || 0; // 最初の画面確認より前に控える。配達の間に停止と再開が済んでも、停止があったことを理由として返す。
@@ -942,7 +944,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         let snapshot = null;
         try { snapshot = await screen(termId); } catch (error) { console.warn('Resident room delivery check:', error.message); }
         const stale = staleReason();
-        if (stale) result = refused(stale, stale === 'definition-changed' ? 'revision-changed' : undefined);
+        if (stale) result = refused(stale, stale === 'definition-changed' ? accessDetail('revision-changed') : undefined);
         else if (entry.record.handoff || pinned(entry)) result = refused('handoff', 'started-during-check');
         else if (inputChanged()) result = refused('input-not-empty', 'user-input'); // 画面を確かめている間に、利用者が打鍵・貼り付けを始めた。
         else {
@@ -953,7 +955,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
             status = await deps.deliverText({ record: { ...entry.record }, text: checked.text, snapshot, onSubmitted: () => { submitted(); onSubmitted(); },
               shouldContinue: () => !staleReason() && !entry.record.handoff && !pinned(entry) && !inputChanged() && shouldContinue() === true });
             // 書き込み前に中止したときは、中止の理由も返す（呼び出し側が、停止などをまたいだ分を届けない記録にできる）。
-            if (status === 'not-sent') onDetail('paste-aborted');
+            if (status === 'not-sent') onDetail(staleReason() === 'definition-changed' ? accessDetail('paste-aborted') : 'paste-aborted');
             result = status === 'not-sent' ? { status, ...(staleReason() ? { reason: staleReason() } : entry.record.handoff || pinned(entry) ? { reason: 'handoff' } : inputChanged() ? { reason: 'input-not-empty' } : {}) } : { status };
           }
         }

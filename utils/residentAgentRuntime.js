@@ -291,7 +291,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
     turns, restartHold,
-    deliveryEpoch: entry => paneAccessEpoch({ residentId: entry.record.id, ownerToken: entry.token, termId: entry.record.termId }) }) : null;
+    deliveryEpoch: entry => paneAccessEpoch({ residentId: entry.record.id, ownerToken: entry.token, termId: entry.record.termId }), definitionChanged }) : null;
   function adopt(entry, restored) {
     entry.restrictionChanged = restored.restrictionChanged === true;
     // 記録には保存しない。同じ起動（持ち主のトークン）の間だけ使う。
@@ -626,13 +626,25 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const aged = entry.agedDefinition;
     return !!aged && aged.token === entry.token && entry.record.definitionHash === '' && aged.hash === agedDefinitionHash(latest, aged.restrictionVersion);
   }
+  // 許可の判定と配達ログが使う、最新の定義。読めないときは undefined、定義が無いときは null。
+  function latestOf(entry, residentId) {
+    try { return latestDefinition ? latestDefinition(residentId) : entry.desired; } catch (_) { return undefined; }
+  }
+  // 起動した CLI の定義から、内容が実際に変わった（削除を含む）と分かるか。配達ログの理由の区別だけに使う（#827）。
+  // 読めないときと、起動した定義の識別値が使えず比べられないときは、変わったとは扱わない。
+  function definitionChanged(entry) {
+    const latest = latestOf(entry, entry.record.id);
+    if (latest === undefined) return false;
+    if (latest === null) return true;
+    const comparable = !!entry.record.definitionHash || (!!entry.agedDefinition && entry.agedDefinition.token === entry.token);
+    return comparable && !runsDefinition(entry, latest);
+  }
   function paneAccessEpoch({ residentId, ownerToken, termId }, options = {}) {
     const { ignoreHold = false } = options;
     const entry = entries.get(residentId);
     if (!entry) return null;
     const lineage = !!entry.token && entry.token === ownerToken && !!entry.record.termId && String(entry.record.termId) === String(termId);
-    let latest = options.definition;
-    if (!('definition' in options)) { try { latest = latestDefinition ? latestDefinition(residentId) : entry.desired; } catch (_) { latest = undefined; } }
+    const latest = 'definition' in options ? options.definition : latestOf(entry, residentId);
     // 停止を始めた起動は、接続情報の更新の判断（ignoreHold）でも受け付けない。
     const allowed = lineage && entry.stoppingToken !== entry.token && !closed && validDefinitions && !!entry.desired && !entry.record.stopped && !entry.needsRestart && (ignoreHold || !entry.accessHold)
       && !!latest && runsDefinition(entry, latest) && steps?.isDiscarded(entry, entry.token) !== true;

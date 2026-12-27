@@ -928,8 +928,16 @@ async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSub
   const release = externalSends.holdForPaneSend(pane);
   if (!release) return refused('external-send', 'pane-held');
   const imeMark = imeStarts.get(pane) || 0;
+  let refusedByComposing = false; // 配達ログで、呼び出し側の拒否のうち、変換が原因のものを見分ける。
   try {
-    return await residentRuntime.deliverRoom(id, text, { maxChars, onSubmitted, onDetail, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
+    return await residentRuntime.deliverRoom(id, text, {
+      maxChars, onSubmitted,
+      onDetail: (detail, logReason) => (refusedByComposing && logReason === 'not-sent' ? onDetail?.('composing', 'input-not-empty') : onDetail?.(detail, logReason)),
+      shouldContinue: () => {
+        refusedByComposing = imeComposing.has(pane) || (imeStarts.get(pane) || 0) !== imeMark;
+        return !refusedByComposing && shouldContinue() === true;
+      },
+    });
   } finally { release(); }
 }
 let visibleResidentRoom = null;

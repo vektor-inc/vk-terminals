@@ -1262,7 +1262,9 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     // 書き込みの前に sending として保存する。保存できなければ届けない（届いたのに記録が残らず、再起動後に二重に届くのを防ぐ）。
     try { await setStates(threadId, { keys, to: id, from: ['unread'], deliverableAt: () => stopMark(id), onlyIf: thread => !thread.stopped }, 'sending', { strict: true, observation: plan.nonce && responseReader ? responseReader.prepare(conversation(id), plan.nonce, now(), plan.items[0]?.noReply?.attempt || 1) : null }); } catch (error) { warn('Resident room delivery mark:', error.message); logDeferred(id, mark, [{ threadId, pauseMark, keys }], 'unknown', 'mark-save-failed'); return; }
     // 配達中の確認は、メモリの本文で行う（配達中のスレッドは、覚えておく本文から外さない）。宛先・種類・状態を本文で確かめる。終了の手続きに入ったときも、続けない。
+    let refusedWhileDeleting = false; // 削除に失敗すると取り下げにならないため、配達ログへ残す。
     const stillSending = () => {
+      refusedWhileDeleting = deleting.has(threadId);
       const latest = dirty.get(threadId) || cache.get(threadId);
       if (closed || !latest || deleting.has(threadId) || deleted.has(threadId) || pausedSince(threadId, pauseMark, latest) || isStopped(id) || stopMark(id) !== mark) return false;
       return keys.every(key => { const entry = latest.deliveries.find(item => item.key === key); return entry && entry.to === id && entry.state === 'sending' && isDeliverable(entry, stopMark(id)); });
@@ -1271,7 +1273,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const onSubmitted = () => { if (plan.nonce && deliveryGenerations.get(plan.nonce) === Infinity) deliveryGenerations.set(plan.nonce, ++deliveryGeneration); };
     let detail;
     let loggedReason; // 配達の結果の理由と記録する理由が違うときだけ渡される。
-    try { outcome = await deliver(id, plan.text, { shouldContinue: stillSending, onSubmitted, onDetail: (value, reason) => { detail = value; loggedReason = reason; } }) || outcome; } catch (error) { warn('Resident room delivery:', error.message); }
+    try { outcome = await deliver(id, plan.text, { shouldContinue: stillSending, onSubmitted, onDetail: (value, reason) => { detail = refusedWhileDeleting && reason === 'not-sent' ? 'thread-deleting' : value; loggedReason = reason; } }) || outcome; } catch (error) { warn('Resident room delivery:', error.message); }
     const finish = (state, reason) => setStates(threadId, { keys, to: id, from: ['sending'], pauseMark }, state, { reason }).catch(error => warn('Resident room delivery record:', error.message));
     if (outcome.status === 'delivered') { if (plan.nonce && deliveryGenerations.get(plan.nonce) === Infinity) onSubmitted(); await finish('delivered'); }
     else if (outcome.status === 'not-sent') {

@@ -116,7 +116,7 @@ function retryScreenDecision(snapshot, currentScreen, checkedAt) {
  * @param {number} context.maxFailures 起動の失敗の上限
  * @param {(agent: object) => string} [context.definitionHash] 定義の内容の識別値（復元した候補の起動票と、いまの定義を照合する）
  */
-function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryEpoch = null, definitionChanged = () => true, turns, restartHold = () => null }) {
+function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryAccess = null, turns, restartHold = () => null }) {
   const eligible = entry => !!entry.desired && !entry.record.stopped && !!entry.record.termId && entry.record.status === 'running'
     && entry.liveConfirmed === true && !entry.needsRestart && entry.record.failures < maxFailures && !entry.restorePending;
   const human = {
@@ -920,20 +920,24 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       if (!checked.ok) return { status: 'not-sent', reason: 'invalid' };
       const early = earlyDeliveryCheck(entry);
       if (early.reason) return refused(early.reason, early.detail);
+      // 認可の番号と、配達ログ用の分類を、まとめて読む。
+      const readAccess = () => (deliveryAccess ? deliveryAccess(entry) : { epoch: null, definitionChanged: true });
       // 配達ログの詳細。定義の内容が変わっていないのに許可だけが外れた場合は、access-changed にする（呼び出し側へ返す reason は変えない）。
-      const accessDetail = detail => (definitionChanged(entry) ? detail : 'access-changed');
+      const accessDetail = (detail, accessState) => (accessState.definitionChanged ? detail : 'access-changed');
       // 配達の開始時に、宛先の定義・所有トークン・CLI の世代・停止の改訂を固定する（ペイン間の送信と同じ、入口の認可の改訂番号）。貼り付けと Enter の直前にも照合する。
-      const epoch = deliveryEpoch ? deliveryEpoch(entry) : null;
-      if (deliveryEpoch && epoch === null) return refused('definition-changed', accessDetail('access-denied'));
+      const started = readAccess();
+      if (deliveryAccess && started.epoch === null) return refused('definition-changed', accessDetail('access-denied', started));
       const revision = entry.revision;
       const termId = entry.record.termId;
       const stopMark = entry.record.stopCount || 0; // 最初の画面確認より前に控える。配達の間に停止と再開が済んでも、停止があったことを理由として返す。
       const inputMark = readInputRevision(termId);
-      const staleReason = () => {
-        if (!entry.desired) return 'not-found';
-        if (entry.record.stopped || (entry.record.stopCount || 0) !== stopMark) return 'stopped';
-        if (!current(entry, revision) || (deliveryEpoch && deliveryEpoch(entry) !== epoch)) return 'definition-changed';
-        return null;
+      // 配達を続けられない理由。definition-changed のときは、その判断に使った読み取り（accessState）も返す。
+      const staleCheck = () => {
+        if (!entry.desired) return { reason: 'not-found' };
+        if (entry.record.stopped || (entry.record.stopCount || 0) !== stopMark) return { reason: 'stopped' };
+        const replaced = !current(entry, revision);
+        const accessState = readAccess();
+        return replaced || accessState.epoch !== started.epoch ? { reason: 'definition-changed', accessState } : null;
       };
       const inputChanged = () => inputMark !== null && readInputRevision(termId) !== inputMark;
       const lock = acquireSend(entry); // 検査から受理の確認まで、二重の送信・引き継ぎの開始・定義の反映による起動し直しを止め、打鍵は端末へ渡さず書く欄に預かる。
@@ -943,8 +947,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       try {
         let snapshot = null;
         try { snapshot = await screen(termId); } catch (error) { console.warn('Resident room delivery check:', error.message); }
-        const stale = staleReason();
-        if (stale) result = refused(stale, stale === 'definition-changed' ? accessDetail('revision-changed') : undefined);
+        const stale = staleCheck();
+        if (stale) result = refused(stale.reason, stale.accessState ? accessDetail('revision-changed', stale.accessState) : undefined);
         else if (entry.record.handoff || pinned(entry)) result = refused('handoff', 'started-during-check');
         else if (inputChanged()) result = refused('input-not-empty', 'user-input'); // 画面を確かめている間に、利用者が打鍵・貼り付けを始めた。
         else {
@@ -955,12 +959,12 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
             // 中止の後片付けを待つ間に状況が変わるため、配達ログの理由は、最初に続けないと判断した時点で控える。
             let abortLog = null;
             const abortCause = () => {
-              const stale = staleReason();
-              if (stale === 'definition-changed') {
-                const detail = accessDetail('paste-aborted');
-                return { reason: detail === 'access-changed' ? 'unknown' : stale, detail };
+              const stale = staleCheck();
+              if (stale?.accessState) {
+                const detail = accessDetail('paste-aborted', stale.accessState);
+                return { reason: detail === 'access-changed' ? 'unknown' : stale.reason, detail };
               }
-              const reason = stale || (entry.record.handoff || pinned(entry) ? 'handoff' : inputChanged() ? 'input-not-empty' : shouldContinue() !== true ? 'not-sent' : null);
+              const reason = stale?.reason || (entry.record.handoff || pinned(entry) ? 'handoff' : inputChanged() ? 'input-not-empty' : shouldContinue() !== true ? 'not-sent' : null);
               return reason && { reason, detail: 'paste-aborted' };
             };
             status = await deps.deliverText({ record: { ...entry.record }, text: checked.text, snapshot, onSubmitted: () => { submitted(); onSubmitted(); },
@@ -968,7 +972,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
             // 書き込み前に中止したときは、中止の理由も返す（呼び出し側が、停止などをまたいだ分を届けない記録にできる）。
             // 続けない判断をせずに断られた（貼り付けた文を照合できないなど）ときは、後片付け中の変化を理由にしない。
             if (status === 'not-sent') onDetail(abortLog?.detail || 'paste-aborted', abortLog?.reason || 'not-sent');
-            result = status === 'not-sent' ? { status, ...(staleReason() ? { reason: staleReason() } : entry.record.handoff || pinned(entry) ? { reason: 'handoff' } : inputChanged() ? { reason: 'input-not-empty' } : {}) } : { status };
+            const after = status === 'not-sent' ? staleCheck() : null;
+            result = status === 'not-sent' ? { status, ...(after ? { reason: after.reason } : entry.record.handoff || pinned(entry) ? { reason: 'handoff' } : inputChanged() ? { reason: 'input-not-empty' } : {}) } : { status };
           }
         }
       } catch (error) {

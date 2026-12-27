@@ -290,8 +290,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     return !!restored && restored.token === token && String(restored.termId) === String(termId) && !!entry.desired && entry.token === token && entry.revision === revision;
   }
   const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
-    turns, restartHold,
-    deliveryEpoch: entry => paneAccessEpoch({ residentId: entry.record.id, ownerToken: entry.token, termId: entry.record.termId }), definitionChanged }) : null;
+    turns, restartHold, deliveryAccess }) : null;
   function adopt(entry, restored) {
     entry.restrictionChanged = restored.restrictionChanged === true;
     // 記録には保存しない。同じ起動（持ち主のトークン）の間だけ使う。
@@ -632,8 +631,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   // 起動した CLI の定義から、内容が実際に変わった（削除を含む）と分かるか。配達ログの理由の区別だけに使う（#827）。
   // 読めないときと、起動した定義の識別値が使えず比べられないときは、変わったとは扱わない。
-  function definitionChanged(entry) {
-    const latest = latestOf(entry, entry.record.id);
+  function definitionChanged(entry, latest) {
     if (latest === undefined) return false;
     if (latest === null) return true;
     const comparable = !!entry.record.definitionHash || (!!entry.agedDefinition && entry.agedDefinition.token === entry.token);
@@ -651,6 +649,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     if (allowed) return entry.accessEpoch;
     if (lineage) entry.accessEpoch += 1;
     return null;
+  }
+  // 配達の認可の番号と、配達ログが使う分類。判断と記録が食い違わないよう、定義は 1 回だけ読む。
+  function deliveryAccess(entry) {
+    const definition = latestOf(entry, entry.record.id);
+    const epoch = paneAccessEpoch({ residentId: entry.record.id, ownerToken: entry.token, termId: entry.record.termId }, { definition });
+    return { epoch, definitionChanged: definitionChanged(entry, definition) };
   }
   function setStopped(id, stopped) { return applyStopped(id, stopped); }
 

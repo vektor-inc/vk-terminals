@@ -44,7 +44,7 @@ function machine(t) {
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const sockets = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-'));
   t.after(() => fs.rmSync(sockets, { recursive: true, force: true }));
-  const m = { base, sockets, panes: new Map(), screen: 'idle', restarts: 0, delivered: [], agent: AGENT, ime: 0, input: 0, hold: null, submit: true, pending: [], clock: 0 };
+  const m = { base, sockets, panes: new Map(), screen: 'idle', restarts: 0, delivered: [], agent: AGENT, composing: new Set(), imeStarts: new Map(), ime: 0, input: 0, hold: null, submit: true, pending: [], clock: 0 };
   m.ticketDirectory = path.join(base, 'resident-agents');
   m.ticket = () => path.join(m.ticketDirectory, fs.readdirSync(m.ticketDirectory).find(name => name.endsWith('.launch')));
   m.log = () => {
@@ -70,6 +70,14 @@ function machine(t) {
     config.definitionHash = sha(version === undefined ? AGENT : { restrictionVersion: version, agent: AGENT });
   });
   return m;
+}
+
+// main.js の配達の入口（deliverResidentNotice）を、変換の状態を差し替えて取り出す。
+function mainDeliver(m, runtime) {
+  const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const code = source.slice(source.indexOf('async function deliverResidentNotice('), source.indexOf('let visibleResidentRoom'));
+  return new Function('residentRuntime', 'imeComposing', 'imeStarts', 'externalSends', `${code}\nreturn deliverResidentNotice;`)(
+    runtime, m.composing, m.imeStarts, { holdForPaneSend: () => () => {} });
 }
 
 // 本体の 1 回分の起動。
@@ -107,16 +115,19 @@ async function app(t, m) {
       m.restarts += 1; afterStop(); return true;
     } });
   const log = createResidentDeliveryLog(m.base);
-  runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => m.unreadable ? undefined : m.agent, now: () => Date.now() + m.clock,
+  runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => { if (m.nextRead) { const read = m.nextRead; m.nextRead = null; return read.value; } return m.unreadable ? undefined : m.agent; }, now: () => Date.now() + m.clock,
     restartHold: () => m.hold, screen: async () => { m.onScreen?.(); return screenOf(m.screen); }, isScreenCurrent: () => true,
     handoff: { measure: async () => ({ percent: 1 }), threshold: () => 90, removeSummaries() {}, userInputRevision: () => m.input,
       humanInput: { mark: () => m.ime, changedSince: (id, mark) => m.ime !== mark },
       pending: { list: () => m.pending, setState() {}, remove: () => { m.pending = []; } },
-      deliverText: async ({ text, onSubmitted, shouldContinue }) => { if (!m.submit) return 'not-sent'; if (m.onPaste) { m.onPaste(); if (!shouldContinue()) { m.onCleanup?.(); return 'not-sent'; } } m.delivered.push(text); onSubmitted?.(); return 'delivered'; } } });
+      deliverText: async ({ text, onSubmitted, shouldContinue }) => { if (!m.submit) { m.onCleanup?.(); return 'not-sent'; } if (m.onPaste) { await m.onPaste(); if (!shouldContinue()) { m.onCleanup?.(); return 'not-sent'; } } m.delivered.push(text); onSubmitted?.(); return 'delivered'; } } });
   adapter.setRuntime(runtime);
-  room = createResidentRoom({ files: createRoomFiles(m.base), log, listDefinitions: () => ({ agents: [{ id: m.agent.id, name: m.agent.name }] }),
+  const roomFiles = createRoomFiles(m.base);
+  const removeFile = roomFiles.remove.bind(roomFiles);
+  roomFiles.remove = (...args) => (m.removeFile ? m.removeFile(...args) : removeFile(...args));
+  room = createResidentRoom({ files: roomFiles, log, listDefinitions: () => ({ agents: [{ id: m.agent.id, name: m.agent.name }] }),
     isStopped: id => runtime.isStopped(id), stopMark: id => runtime.stopRevision(id), canDeliver: (id, options) => runtime.canDeliver(id, options),
-    deliver: (id, text, options) => runtime.deliverRoom(id, text, options), maxRounds: () => 10, autoPump: false, warn: () => {} });
+    deliver: (id, text, options) => (m.useMain ? mainDeliver(m, runtime)(id, text, options) : runtime.deliverRoom(id, text, options)), maxRounds: () => 10, autoPump: false, warn: () => {} });
   const call = async (name, args = {}, accessFile = m.ticket() + '.access') => {
     const reply = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, accessFile);
     return { isError: reply.result.isError, text: reply.result.content[0].text };
@@ -886,3 +897,77 @@ for (const [label, cause, during, reason, detail] of [
     assert.equal(delivery.waitReason, Delay.reasonOf('definition-changed')); // 画面へ渡す理由は変えない。
   });
 }
+
+// 配達をやめる判断と配達ログの分類は、同じ 1 回の定義の読み取りを使う。次の読み取りだけを別の値にして、読み直しを見分ける。
+const EDITED = { ...AGENT, role: '別の役割' };
+for (const [label, first, rest, reason, detail] of [
+  ['定義が変わったと読んだ直後に元へ戻る', EDITED, AGENT, 'definition-changed', null],
+  ['定義を読めなかった直後に編集後が見える', undefined, EDITED, 'unknown', 'access-changed'],
+]) {
+  for (const [stage, changed] of [['配達の開始時', 'access-denied'], ['画面の取得中', 'revision-changed'], ['貼り付けから Enter までの間', 'paste-aborted']]) {
+    test(`#827 ${stage}に${label}ときの配達ログは、判断に使った読み取りで分類する`, async t => {
+      const { m, second } = await reissued(t);
+      m.screen = 'idle';
+      await mention(second);
+      const logged = m.log().length;
+      STAGES[stage](m, () => { m.agent = rest; m.nextRead = { value: first }; });
+      await second.room.pump();
+      assert.equal(m.delivered.length, 0);
+      assert.deepEqual(m.log().slice(logged).map(line => [line.reason, line.detail]), [[reason, detail || changed]]);
+    });
+  }
+}
+
+// 本体（main.js）の入口を通し、貼り付けたあとに呼び出し側が拒否したときの配達ログを確かめる。
+async function throughMain(t) {
+  const context = await reissued(t);
+  const { m, second } = context;
+  m.screen = 'idle';
+  m.useMain = true;
+  const posted = await mention(second);
+  const logged = m.log().length;
+  const lines = () => m.log().slice(logged).map(line => [line.kind, line.outcome, line.reason, line.detail]);
+  const delivery = async () => (await second.room.readFull(posted.thread)).thread.deliveries[0];
+  return { ...context, posted, lines, delivery };
+}
+
+for (const [label, compose] of [
+  ['変換が始まった', m => { m.imeStarts.set('5', 1); m.composing.add('5'); }],
+  ['変換が始まって終わった', m => { m.imeStarts.set('5', 1); }],
+]) {
+  test(`#827 貼り付けたあとに${label}ための中止は、配達ログに変換中と記録する`, async t => {
+    const { m, second, lines, delivery } = await throughMain(t);
+    m.onPaste = () => { m.onPaste = null; compose(m); };
+    await second.room.pump();
+    assert.equal(m.delivered.length, 0);
+    assert.deepEqual(lines(), [['delivery', 'deferred', 'input-not-empty', 'composing']]);
+    assert.equal((await delivery()).state, 'unread');
+    assert.equal((await delivery()).waitReason, Delay.reasonOf(undefined)); // 画面へ渡す理由は変えない。
+  });
+}
+
+test('#827 削除に失敗したスレッドは、削除中の拒否と記録し、後片付け中に始まった変換を理由にしない', async t => {
+  const { m, second, posted, lines, delivery } = await throughMain(t);
+  let fail; let removing;
+  m.onPaste = async () => {
+    m.onPaste = null;
+    await new Promise(started => {
+      m.removeFile = () => new Promise((resolve, reject) => { fail = () => reject(new Error('remove failed')); started(); });
+      removing = second.room.remove(posted.thread);
+    });
+    m.onCleanup = () => { m.composing.add('5'); fail(); };
+  };
+  await second.room.pump();
+  assert.equal((await removing).ok, false);
+  assert.equal(m.delivered.length, 0);
+  assert.deepEqual(lines(), [['delivery', 'deferred', 'not-sent', 'thread-deleting']]);
+  assert.equal((await delivery()).state, 'unread');
+});
+
+test('#827 続けない判断をせずに断られた貼り付けは、後片付け中に変換が始まっても理由を変えない', async t => {
+  const { m, second, lines } = await throughMain(t);
+  m.submit = false;
+  m.onCleanup = () => { m.composing.add('5'); };
+  await second.room.pump();
+  assert.deepEqual(lines(), [['delivery', 'deferred', 'not-sent', 'paste-aborted']]);
+});

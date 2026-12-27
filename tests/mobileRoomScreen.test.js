@@ -2725,6 +2725,11 @@ async function reopenFromList(ui) {
   await until(() => ui.input() && ui.bubbles().length, '開き直し');
 }
 
+// 入力欄で Tab を押し、会話の中のボタンへ移る。キーは放さない。
+const tabInto = ui => {
+  dispatch(ui, '.mroom-input', 'keydown', { key: 'Tab', shiftKey: true });
+  ui.$('.mroom-image').focus();
+};
 // 予約を捨てる出来事。どれも、その後に成功して自分の発言が届いても動かさない。
 const DISCARDS = [
   ['別の会話へ移る', async ui => { ui.notify({ thread: OTHER_THREAD, seq: 1 }); await until(() => ui.window.history.state.vktRoom.thread === OTHER_THREAD && ui.bubbles().length, '別の会話'); }],
@@ -2738,7 +2743,7 @@ const DISCARDS = [
   ['スクロールバーを押す', ui => dispatch(ui, '.mroom-scroll', 'pointerdown')],
   ...['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].map(key =>
     [`キー「${key}」で動かす`, ui => dispatch(ui, '.mroom-scroll', 'keydown', { key })]),
-  ['Tab で会話の中へ移る', ui => dispatch(ui, '.mroom-message', 'keyup', { key: 'Tab' })],
+  ['Tab で会話の中へ移る', ui => tabInto(ui)],
   ['「さらに前を読み込む」を押す', async ui => { ui.$('.mroom-older').click(); await settle(); }],
 ];
 // 予約を残す出来事（プログラムの位置の移動と、会話を動かさない操作）。
@@ -2825,6 +2830,157 @@ test('返事: 送信後の位置: 再送で返った古い番号が読み込ん�
   assert.equal(ui.size.top, 100);
   assert.equal(status(ui), '');
   assert.equal(ui.input().value, '');
+});
+
+// ─── 送信中と返事の表示前の、末尾への追従 ───
+// 末尾は 500。465 は末尾の 35px 上で、送信していなければ末尾に付いていく位置。
+// 位置を動かす処理ごとの期待する動き。「離れる」は画面を離れる操作（戻る・別の段へ移る）。
+//
+// | 処理                                          | 利用者の操作         | 送信中     | 成功後の取得待ち | それ以外   |
+// | keepBottom（入力欄・失敗の文・案内・表示範囲） | 動かしていない       | 付いていく | 付いていく       | 付いていく |
+// |                                               | 手で動かした・離れる | 保つ       | 保つ             | 付いていく |
+// | renderTalk の末尾追従（scrollTop）             | 動かしていない       | 付いていく | 付いていく       | 付いていく |
+// |                                               | 手で動かした・離れる | 保つ       | 保つ             | 付いていく |
+// | applySendMove（返事を読み込んだ 1 回）         | 動かしていない       | -          | 末尾へ           | -          |
+// |                                               | 手で動かした・離れる | -          | 動かさない       | -          |
+// 手で動かした後に自分で末尾まで戻したら、どの段階でも付いていく。
+// 次は末尾への追従ではなく利用者の操作への応答なので、この状態では変えない: positionOpened・showTarget の
+// scrollIntoView と scrollTop（会話を開く）、一覧の位置の復元、過去の分の失敗時の先頭への移動、基準の発言のずれ戻し、
+// 返事を書くときの吹き出しへの scrollIntoView。会話の中への focus() は preventScroll を付けている。
+const wheelUp = ui => { dispatch(ui, '.mroom-scroll', 'wheel'); ui.scrollTo(465); };
+const FOLLOW_CASES = [
+  ['動かしていない', ui => ui.scrollTo(465), 500],
+  ['wheel で動かした', wheelUp, 465],
+  ['指で動かした', ui => { dispatch(ui, '.mroom-scroll', 'touchmove'); ui.scrollTo(465); }, 465],
+  ['スクロールバーで動かした', ui => { dispatch(ui, '.mroom-scroll', 'pointerdown'); ui.scrollTo(465); }, 465],
+  ['キーで動かした', ui => { dispatch(ui, '.mroom-scroll', 'keydown', { key: 'PageUp' }); ui.scrollTo(465); }, 465],
+  ['Tab で動かした', ui => { tabInto(ui); ui.scrollTo(465); }, 465],
+  ['戻る操作をした（戻り着く前）', ui => { ui.window.history.back = () => {}; ui.scrollTo(465); ui.escape(); }, 465],
+  ['手で動かした後に末尾まで戻した', ui => { wheelUp(ui); ui.scrollTo(500); }, 500],
+  ['末尾で位置の変わらない操作をした', ui => dispatch(ui, '.mroom-scroll', 'wheel'), 500],
+];
+// 返事を含まない更新で描き直す。
+async function rerender(ui) {
+  ui.server.thread = sentThread(2, 'c');
+  await ui.tick();
+}
+for (const [name, act, expected] of FOLLOW_CASES) {
+  test(`返事: 追従: 送信中に${name}ら、描き直し・成功の応答・返事の取得の後の位置は ${expected}`, async t => {
+    const { ui, finish } = await openSending(t);
+    ui.scrollTo(500);
+    act(ui);
+    await rerender(ui);
+    assert.equal(ui.size.top, expected, '送信中の描き直し');
+    await finish();
+    assert.equal(ui.size.top, expected, '成功の応答');
+    assert.equal(await deliver(ui), expected, '返事の取得');
+  });
+
+  test(`返事: 追従: 成功の後の取得待ちで${name}ら、描き直し・返事の取得の後の位置は ${expected}`, async t => {
+    const { ui, finish } = await openSending(t);
+    ui.scrollTo(500);
+    await finish();
+    act(ui);
+    await rerender(ui);
+    assert.equal(ui.size.top, expected, '取得待ちの描き直し');
+    assert.equal(await deliver(ui), expected, '返事の取得');
+  });
+}
+
+test('返事: 追従: 戻る操作の直後、戻り着く前に成功の応答が届いても末尾へ飛ばない', async t => {
+  const { ui, finish } = await openSending(t);
+  ui.window.history.back = () => {};
+  ui.escape();
+  await finish();
+  assert.equal(ui.size.top, 100);
+});
+
+test('返事: 追従: Shift+Tab で会話へ移り、キーを放す前に成功の応答が届いても末尾へ戻さない', async t => {
+  const { ui, finish } = await openSending(t);
+  tabInto(ui);
+  ui.scrollTo(100);
+  await finish();
+  assert.equal(ui.size.top, 100);
+});
+
+test('返事: 追従: 開き直した会話を読み込む前は、末尾まで戻したと扱わない', async t => {
+  const { ui, finish } = await openSending(t);
+  ui.escape();
+  await until(() => ui.view() === 'list' && ui.$('.mroom-thread'), '一覧');
+  let load;
+  ui.server.thread = url => new Promise(resolve => { load = () => resolve(sentThread(2, 'a')(url)); });
+  ui.$('.mroom-thread').click();
+  await until(() => load, '会話の取得');
+  ui.scrollTo(500);
+  load();
+  await until(() => ui.input() && ui.bubbles().length, '開き直し');
+  ui.scrollTo(465);
+  await finish();
+  assert.equal(ui.size.top, 465);
+});
+
+test('返事: 追従: 手で 35px 上へ戻った後の成功の応答では、入力欄を空にしても末尾へ動かさない', async t => {
+  const { ui, finish } = await openSending(t);
+  wheelUp(ui);
+  await finish();
+  assert.equal(ui.input().value, '');
+  assert.equal(ui.size.top, 465);
+});
+
+test('返事: 追従: 成功の後、返事の取得の前に 35px 上へ戻ったら、取得しても末尾へ動かさない', async t => {
+  const { ui, finish } = await openSending(t);
+  await finish();
+  wheelUp(ui);
+  assert.equal(await deliver(ui), 465);
+});
+
+test('返事: 追従: 入力欄が縮んでブラウザが末尾へ寄せた分は、利用者が戻したと扱わない', async t => {
+  const { ui, finish } = await openSending(t);
+  // 入力欄が空になると表示域が 40px 広がり、ブラウザは位置を末尾へ寄せて scroll を起こす。
+  let box = 40;
+  ui.size.covered = () => box;
+  const max = () => ui.size.content - (ui.size.height - box);
+  Object.defineProperty(ui.window.HTMLElement.prototype, 'scrollTop', { configurable: true,
+    get: () => (ui.size.top = Math.min(ui.size.top, max())),
+    set: value => { ui.size.top = Math.max(0, Math.min(value, max())); } });
+  dispatch(ui, '.mroom-scroll', 'wheel');
+  ui.scrollTo(505);
+  Object.defineProperty(ui.input().style, 'height', { configurable: true, get: () => '', set: () => { box = ui.input().value ? 40 : 0; } });
+  await finish();
+  assert.equal(ui.size.top, 500, 'ブラウザが寄せた位置');
+  ui.scrollTo(500);
+  // 返事の取得で中身が増えても、付いていかない。
+  ui.size.content = 1100;
+  assert.equal(await deliver(ui), 500);
+});
+
+for (const [name, answer] of [['失敗', [409, { error: 'save-failed' }]], ['結果不明', [503, { error: 'unavailable' }]]]) {
+  test(`返事: 追従: 手で動かした送信が${name}に終わったら、以後の追従と次の送信に残さない`, async t => {
+    const { ui, send, finish } = await openSending(t);
+    // 版が同じ間は、本体は「変化なし」を返す。
+    ui.server.thread = unchangedThread;
+    wheelUp(ui);
+    await finish(answer);
+    assert.equal(ui.size.top, 465, '失敗の文が出ても保つ');
+    await rerender(ui);
+    assert.equal(ui.size.top, 500, '以後の追従');
+    wheelUp(ui);
+    send();
+    await finish();
+    assert.equal(await deliver(ui), 500, '次の送信');
+  });
+}
+
+test('返事: 追従: 手で動かした後でも、次の送信と返事を表示した後は元の追従に戻る', async t => {
+  const { ui, send, finish } = await openSending(t);
+  wheelUp(ui);
+  await finish();
+  send();
+  await finish();
+  assert.equal(ui.size.top, 500, '次の送信');
+  wheelUp(ui);
+  assert.equal(await deliver(ui), 465);
+  assert.equal(await deliver(ui, 4, 'c'), 500, '返事を表示した後');
 });
 
 // 「返事を書く」の返事先は、成功の応答で解除する（発言の取得は待たない）。

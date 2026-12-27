@@ -146,6 +146,9 @@
   /** 末尾まで見ているか（パソコンの相談ルームの既読の条件と同じ 48px）。 */
   const atBottom = box => box.scrollHeight - box.scrollTop - box.clientHeight <= 48;
 
+  /** 末尾そのものにいるか（小数の位置の分だけ許す）。利用者が末尾まで戻したかの判定に使う。 */
+  const atEnd = box => box.scrollHeight - box.scrollTop - box.clientHeight <= 1;
+
   /** 一覧の時刻。今日は時刻、昨日は「昨日 時刻」、それより前は「月/日 時刻」。 */
   function listTime(at, now) {
     const date = new Date(at), today = new Date(now);
@@ -158,5 +161,5 @@
     return `${year}${date.getMonth() + 1}/${date.getDate()} ${time}`;
   }
 
-  return { requestId, sendAttempt, sendOutcome, tooLong, blockedReason, localHint, previewHint, target, targetFromSearch, parseRead, unreadOf, isThreadList, isThreadPage, judgeThreadResponse, mergeOlder, atBottom, listTime };
+  return { requestId, sendAttempt, sendOutcome, tooLong, blockedReason, localHint, previewHint, target, targetFromSearch, parseRead, unreadOf, isThreadList, isThreadPage, judgeThreadResponse, mergeOlder, atBottom, atEnd, listTime };
 });

@@ -1312,7 +1312,7 @@ curl -s -X POST http://127.0.0.1:13847/api/agentroom \
 
 更新は最終受信から 90 秒間「新鮮」として優先表示され、それを過ぎると PTY 出力ベースのフォールバック表示に切り替わります（[エージェントルーム](#エージェントルームissue-58)を参照）。
 
-#### `GET /api/resident-room/*`（issue #825）
+#### `GET / POST /api/resident-room/*`（issue #825）
 
 モバイルページの相談ルーム用です（GET の `threads`・`thread`・`image`・`notification` と、POST の `preview`・`post`・`dismiss`）。ほかの入口と違い、認証が不要な接続元でも、初回登録で発行した Cookie が必要です（`Authorization` ヘッダでは使えません）。詳細は [`docs/specification-resident-agents.md`](docs/specification-resident-agents.md#スマホ画面の相談ルーム825) を参照してください。
 

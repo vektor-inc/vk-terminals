@@ -127,9 +127,12 @@
   var spoken = null; // 同じ処理の中で読み上げ領域に流した文
   var footRendering = false;
   var screenNumber = 0; // 会話の画面が替わる（移る・開き直す）たびに増える
-  // 返事を送った後に末尾へ動かす予約。送信 1 回ごとに作り、画面が替わる・利用者が会話を動かす・
-  // 送れなかった・次を送る、のどれかで捨てる。捨てた予約は、遅れて届いた応答では戻らない。
-  var sendMove = null;
+  // 返事の送信を始めてから、その返事を表示し終えるまでの位置の扱い。スレッド ID ごと。
+  // 送れなかった・表示し終えたら消し、同じ会話の次の送信で作り直す。
+  //   move: 返事を読み込んだら 1 回だけ末尾へ動かす。利用者が位置を選んだら捨て、戻さない。
+  //   held: 利用者が位置を選んだので、末尾に付いていかない。利用者が末尾まで戻したら解く。
+  //   clamped: 表示域が広がって、ブラウザが末尾へ寄せた。利用者が戻したとは扱わない。
+  var follows = new Map();
 
   // ─── 既読（端末ごと）────────────────────────────────────────────────────
   // 保存できない環境では、このページを開いている間だけ覚える。
@@ -223,6 +226,7 @@
     viewer.hidden = true;
     composers.forEach(function (composer) { composer.dispose(); });
     composers.clear();
+    follows.clear();
     replyOps.clear();
     foot.replaceChildren();
     [scroller, listNode, messageList].forEach(function (node) { node.replaceChildren(); });
@@ -290,15 +294,38 @@
   }
   function firstSeq(current) { return current.messages.size ? Math.min.apply(null, Array.from(current.messages.keys())) : 0; }
 
-  function dropSendMove() { sendMove = null; }
-  // 成功した送信の予約を使う。自分の発言を読み込んでいれば、1 回だけ末尾へ動かす。
+  function shownFollow() { return (talk && follows.get(talk.id)) || null; }
+  // 利用者が会話を動かした、または画面を離れる操作をした。
+  function takePosition() {
+    var follow = shownFollow();
+    if (!follow) return;
+    follow.move = false;
+    follow.held = true;
+  }
+  // 末尾に付いていくのを止めているか。高さを変える前と、位置が動いたときに調べる。
+  function holdsPosition() {
+    var follow = shownFollow();
+    if (!follow) return false;
+    if (messageList.parentNode !== scroller) return follow.held; // 読み込み前の空の会話は、末尾と扱わない
+    if (!State.atEnd(scroller)) follow.clamped = false;
+    else if (!follow.clamped) follow.held = false;
+    return follow.held;
+  }
+  // 付いていかずに高さを変えた後、末尾に来ていたら、ブラウザが寄せた分。
+  function noteClamp() {
+    var follow = shownFollow();
+    if (follow && follow.held && State.atEnd(scroller)) follow.clamped = true;
+  }
+  // 送った返事を読み込んでいれば、予約が残っている場合だけ末尾へ動かし、この送信の扱いを終える。
   function applySendMove() {
-    if (!sendMove || !sendMove.seq || !talk) return;
-    if (talk.messages.has(sendMove.seq)) {
-      dropSendMove();
+    var follow = shownFollow();
+    if (!follow || !follow.seq) return;
+    if (talk.messages.has(follow.seq)) {
+      follows.delete(talk.id);
+      if (!follow.move) return;
       scroller.scrollTop = scroller.scrollHeight;
       markShown(talk);
-    } else if (sendMove.seq < firstSeq(talk)) dropSendMove(); // 再送で返った、読み込んだ範囲より前の発言
+    } else if (follow.seq < firstSeq(talk)) follows.delete(talk.id); // 再送で返った、読み込んだ範囲より前の発言
   }
 
   // 形を確かめてから返す。確かめられない応答は読み込み失敗として扱い、表示は変えない。
@@ -369,6 +396,7 @@
       talk = null;
       if (composers.has(current.id)) composers.get(current.id).dispose();
       composers.delete(current.id);
+      follows.delete(current.id);
       // 一覧に着くまで 1 段ずつ戻る（移動の途中なら、着いてから arrive が続ける）。
       gone = current.id;
       goBack();
@@ -381,7 +409,7 @@
   async function loadOlder() {
     var current = talk;
     if (!current || current.loadingOlder || unregistered) return;
-    dropSendMove(); // 過去の分を読む操作
+    takePosition(); // 過去の分を読む操作
     current.loadingOlder = true;
     current.olderFailed = false;
     renderTalk();
@@ -631,17 +659,21 @@
       composer = Compose.create({ threadId: id, request: request, onAuth: function () { showAuthExpired(); },
         layout: function (change) { if (isShown()) keepBottom(change); else change(); },
         announce: function (text) { if (canAnnounce()) say(text); },
-        onSend: function () { sendMove = { screenNumber: screenNumber, seq: 0 }; return sendMove; },
+        onSend: function () {
+          var follow = { screenNumber: screenNumber, seq: 0, move: true, held: false, clamped: false };
+          follows.set(id, follow);
+          return follow;
+        },
         onSent: function (ticket, seq) {
           // 返事先は、送った画面のままなら、発言の取得を待たずに解除する（表示範囲が縮んでも質問へ戻さない）。
           if (ticket.screenNumber === screenNumber) revealSeq = 0;
           // 理由の表示中に送り終えた場合は、「書いた文は残っています」を消す。
           if (isShown() && draftNote.parentNode === foot) renderTalk();
-          if (ticket === sendMove) { sendMove.seq = seq; applySendMove(); }
+          if (ticket === follows.get(id)) { ticket.seq = seq; applySendMove(); }
           reload(id);
           tick();
         },
-        onNotSent: function (ticket) { if (ticket === sendMove) dropSendMove(); reload(id); },
+        onNotSent: function (ticket) { if (ticket === follows.get(id)) follows.delete(id); reload(id); },
         // 表示中でなければ、次に開いたときの取得で削除が分かる。
         onDeleted: function () { if (isShown()) talkFailed(talk, "deleted"); tick(); } });
       composers.set(id, composer);
@@ -670,9 +702,12 @@
   }
   // 高さが変わる書き換えは、末尾を見ていたら末尾を見せ続ける。
   function keepBottom(change) {
-    var attached = !footRendering && !foot.hidden && messageList.parentNode === scroller && State.atBottom(scroller);
+    if (footRendering) { change(); return; } // 描き直しの中では、renderTalk がまとめて決める
+    var held = holdsPosition();
+    var attached = !held && !foot.hidden && messageList.parentNode === scroller && State.atBottom(scroller);
     change();
     if (attached) scroller.scrollTop = scroller.scrollHeight;
+    else if (held) noteClamp();
   }
 
   async function toggleDismiss(threadId, message) {
@@ -806,7 +841,9 @@
     var olderShown = older.parentNode === scroller && older.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top;
     // 末尾に付いていく条件は、既読の条件と同じにする。ただし過去の分の読み込み中と失敗の表示中は、
     // ボタンが見えていれば付いていかない（ボタンが画面の外へ出るため）。
-    var nearBottom = attached && State.atBottom(scroller) && !(olderShown && (current.loadingOlder || current.olderFailed));
+    // 送信中・返事の表示前に利用者が位置を選んでいれば、末尾の近くでも付いていかない。
+    var held = attached && holdsPosition();
+    var nearBottom = attached && !held && State.atBottom(scroller) && !(olderShown && (current.loadingOlder || current.olderFailed));
     var row = list && list.threads.find(function (t) { return t.id === current.id; });
     setText(title, current.thread ? current.thread.title : (row ? row.title : "相談ルーム"));
     if (!current.thread) { foot.hidden = true; showBanner(""); showProblem(current.problem === "offline" ? "failed" : current.problem); return; }
@@ -883,9 +920,10 @@
       scroller.scrollTop = scroller.scrollHeight;
     } else if (anchor) {
       // 基準の発言も描き直しで要素が替わるため、番号で今の要素を取り直して、ずれを戻す。
-      var held = current.nodes.get(anchorSeq);
-      if (held && held.node.isConnected) scroller.scrollTop += held.node.getBoundingClientRect().top - anchorTop;
+      var kept = current.nodes.get(anchorSeq);
+      if (kept && kept.node.isConnected) scroller.scrollTop += kept.node.getBoundingClientRect().top - anchorTop;
     }
+    if (held) noteClamp();
     markShown(current);
   }
 
@@ -923,6 +961,7 @@
   // popstate が来ないときは、画面の操作の受け付けを再開するだけにする。
   function goBack() {
     if (moveTimer !== null || stopped) return;
+    takePosition(); // 離れる画面の位置を、戻り着くまでに届いた送信の結果で動かさない
     moveTimer = setTimeout(function () { moveTimer = null; }, MOVE_TIMEOUT);
     history.back();
   }
@@ -1004,17 +1043,21 @@
     scroller.addEventListener(type, function () { revealSeq = 0; }, { passive: true });
   });
 
-  // 利用者が会話を動かしたら、送信後に末尾へ動かす予約を捨てる。プログラムで位置を動かしても、これらは起きない。
+  // 利用者が会話を動かしたら、送った返事に合わせた移動をやめる。プログラムで位置を動かしても、これらは起きない。
   var SCROLL_KEYS = ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "];
-  ["touchmove", "wheel"].forEach(function (type) { scroller.addEventListener(type, dropSendMove, { passive: true }); });
+  ["touchmove", "wheel"].forEach(function (type) { scroller.addEventListener(type, takePosition, { passive: true }); });
   // 会話の中を押すだけでは動かないため、スクロールバー（会話の枠そのもの）を押した場合に限る。
-  scroller.addEventListener("pointerdown", function (event) { if (event.target === scroller) dropSendMove(); });
-  scroller.addEventListener("keyup", function (event) { if (event.key === "Tab") dropSendMove(); });
+  scroller.addEventListener("pointerdown", function (event) { if (event.target === scroller) takePosition(); });
+  // Tab で会話の中へ移ると、移った先まで会話が動く。キーを放す前に送信の応答が届くことがあるため、keyup は待たない。
+  var tabbing = false;
+  document.addEventListener("keydown", function (event) { if (event.key === "Tab") tabbing = true; });
+  document.addEventListener("keyup", function (event) { if (event.key === "Tab") tabbing = false; });
+  scroller.addEventListener("focusin", function () { if (tabbing) takePosition(); });
   document.addEventListener("keydown", function (event) {
     if (!SCROLL_KEYS.includes(event.key) || foot.contains(event.target)) return;
     // ボタンの上の Space は、そのボタンを押すだけで、会話は動かない。
     if (event.key === " " && event.target.closest && event.target.closest("button")) return;
-    dropSendMove();
+    takePosition();
   });
 
   function setOpen(open) {
@@ -1039,7 +1082,7 @@
     // 同じ会話の同じ段を描き直すとき以外は、画面が替わる。
     if (!talk || !from || !step || step.thread !== talk.id || step.view !== from.view) {
       screenNumber += 1;
-      dropSendMove();
+      takePosition();
     }
     // 別の会話や一覧へ移ったら、前の会話の読み上げと返事先を持ち越さない。画像を拡大するときも、読み上げは消す。
     var leftTalk = !talk || !step || step.thread !== talk.id;
@@ -1097,7 +1140,7 @@
   // 先に戻る必要があるときは、移動先を控えて、段に着いてから開く。後の通知が先の通知に勝つ。
   function openTarget(target) {
     if (stopped) return;
-    dropSendMove(); // 通知で開く位置を、送信の結果で動かさない
+    takePosition(); // 通知で開く位置を、送信の結果で動かさない
     var step = currentStep();
     var mustGoBack = !!step && (step.view === "image" || (!!target.list && step.view === "thread"));
     if (moveTimer !== null || mustGoBack) {
@@ -1128,7 +1171,10 @@
   function targetUrl(target) { return target.list ? "/?room=list" : "/?room=" + target.thread + "&seq=" + target.seq; }
 
   // 古い発言から末尾までスクロールしたら、既読を進める。
-  scroller.addEventListener("scroll", function () { if (talk) markShown(talk); }, { passive: true });
+  scroller.addEventListener("scroll", function () {
+    holdsPosition(); // 利用者が末尾まで戻したら、付いていくのを再開する
+    if (talk) markShown(talk);
+  }, { passive: true });
   window.addEventListener("popstate", function () {
     if (stopped) { history.replaceState(history.state, "", pending ? targetUrl(pending) : "/"); return; }
     operated = false;

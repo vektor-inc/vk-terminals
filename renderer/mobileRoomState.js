@@ -44,13 +44,41 @@
   const sendAttempt = (previous, text, random) => (previous && previous.text === text ? previous : { text, id: requestId(random) });
   /**
    * 送信の結果。本体が断ったと分かるものだけを失敗にし、応答が届かない・本体の中で失敗したものは、届いたか分からないとする。
-   * @returns {'sent'|'failed'|'too-large'|'invalid'|'unknown'}
+   * full はスレッドが記録の上限（何度送っても入らない）、deleted はスレッドが削除済み。登録が無い場合（not-registered）はここへ来ない。
+   * @returns {'sent'|'failed'|'full'|'deleted'|'too-large'|'invalid'|'unknown'}
    */
   function sendOutcome(result) {
     if (result.data && result.data.ok === true) return 'sent';
     if (result.status === 413 || result.code === 'message-too-large') return 'too-large';
     if (result.code === 'message-invalid') return 'invalid';
+    if (result.code === 'thread-full') return 'full';
+    if (result.code === 'thread-not-found') return 'deleted';
     return result.status >= 400 && result.status < 500 ? 'failed' : 'unknown';
+  }
+  // 本体が受け付ける文の上限（utils/paneSend.js の validateMessage）。
+  const MAX_TEXT_CHARS = 4000;
+  const MAX_TEXT_BYTES = 8192;
+  /** 本体に送る前に分かる、長すぎる文。文字はコードポイントで、大きさは UTF-8 のバイト数で数える。 */
+  function tooLong(text) {
+    let chars = 0, bytes = 0;
+    for (const char of text) {
+      const code = char.codePointAt(0);
+      chars += 1;
+      bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    }
+    return chars > MAX_TEXT_CHARS || bytes > MAX_TEXT_BYTES;
+  }
+  /**
+   * 返事の入力欄を出せない理由。出せるなら null。一時停止と往復の上限はパソコンの相談ルームと同じ条件で、
+   * 加えて、届けられる常駐エージェントがいないとき（定義が無い・全員停止中）も出さない。
+   * @returns {null|'paused'|'limit'|'no-agents'|'all-stopped'}
+   */
+  function blockedReason(thread, agents) {
+    if (thread.paused) return 'paused';
+    if (thread.limitReached && !thread.replyCount) return 'limit';
+    if (!agents) return null; // 定義を読めないときは、本体の判断に任せる
+    if (!agents.length) return 'no-agents';
+    return agents.every(agent => agent.stopped) ? 'all-stopped' : null;
   }
   /** 本体に聞かずに決まる案内。聞く必要があれば null（条件はパソコンの相談ルームと同じ）。 */
   function localHint(text, replyCount, agentCount) {
@@ -130,5 +158,5 @@
     return `${year}${date.getMonth() + 1}/${date.getDate()} ${time}`;
   }
 
-  return { requestId, sendAttempt, sendOutcome, localHint, previewHint, target, targetFromSearch, parseRead, unreadOf, isThreadList, isThreadPage, judgeThreadResponse, mergeOlder, atBottom, listTime };
+  return { requestId, sendAttempt, sendOutcome, tooLong, blockedReason, localHint, previewHint, target, targetFromSearch, parseRead, unreadOf, isThreadList, isThreadPage, judgeThreadResponse, mergeOlder, atBottom, listTime };
 });

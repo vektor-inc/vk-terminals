@@ -67,7 +67,19 @@
   var foot = el("div", "mroom-foot");
   var pausedNotes = [el("p", "mroom-foot-warning", "一時停止中です。発言は誰にも届きません。"),
     el("p", "mroom-foot-hint", "再開は、パソコンの相談ルームの「再開する」からできます。")];
-  var noAgentsNote = el("p", "mroom-foot-hint", "返事を届けられる常駐エージェントがいません。");
+  var NO_AGENTS = "返事を届けられる常駐エージェントがいません。";
+  // 入力欄を出せない理由ごとの表示。draft は、書きかけがあるときだけ足す文。
+  var BLOCKED = {
+    paused: { notes: pausedNotes, draft: "書いた文は残っています。再開すると表示されます。" },
+    limit: { notes: [el("p", "mroom-foot-warning", "常駐同士の会話は終了しました。"),
+      el("p", "mroom-foot-hint", "続ける場合は、パソコンの相談ルームで新しい相談を始めてください。")],
+      draft: "書いた文は残っています。返事を待つ発言があるときに表示されます。" },
+    "no-agents": { notes: [el("p", "mroom-foot-hint", NO_AGENTS)], draft: "書いた文は残っています。常駐エージェントを追加すると表示されます。" },
+    "all-stopped": { notes: [el("p", "mroom-foot-hint", NO_AGENTS),
+      el("p", "mroom-foot-hint", "常駐エージェントはすべて停止中です。再開は、パソコンの VK Terminals からできます。")],
+      draft: "書いた文は残っています。常駐エージェントを再開すると表示されます。" }
+  };
+  var draftNote = el("p", "mroom-foot-hint");
   var live = el("div", "mroom-sr-only");
   live.setAttribute("aria-live", "polite");
   var viewer = el("div", "mroom-viewer");
@@ -111,6 +123,8 @@
   var composers = new Map(); // スレッドごとの返事の入力欄
   var replyOps = new Map(); // 「返事をしない」「要返事に戻す」の送信中と失敗。スレッド ID と発言番号ごと
   var revealSeq = 0; // キーボードが開いても末尾を見せる、返事先の発言
+  var viewportHeight = 0; // 直前に合わせた、見えている範囲の高さ
+  var spoken = null; // 同じ処理の中で読み上げ領域に流した文
   var footRendering = false;
 
   // ─── 既読（端末ごと）────────────────────────────────────────────────────
@@ -169,16 +183,21 @@
       var init = { cache: "no-store", signal: controller.signal };
       if (body) Object.assign(init, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       var response = await fetch(API + path, init);
-      // 401・403 は本文を使わないため、本文を待たずに結果を返す。
-      if (response.status === 401 || response.status === 403) {
-        // 403 は、一覧・会話・過去の分のどれで分かっても、同じ後始末をする。
+      // 401 と読み取りの 403 は本文を使わないため、本文を待たずに結果を返す。
+      if (response.status === 401 || (response.status === 403 && !body)) {
+        // 読み取りの 403 は、一覧・会話・過去の分のどれで分かっても、同じ後始末をする。
         if (response.status === 403 && !stopped) revoke();
         drained = drain(response);
         return { problem: response.status === 401 ? "auth" : "unregistered" };
       }
       var data = null;
       try { data = await response.json(); } catch (error) { if (controller.signal.aborted) throw error; }
-      if (response.status === 404 && data && data.error === "thread-not-found") return { problem: "deleted" };
+      // 書き込みの 403 は、登録が無い場合だけ後始末をする。送信元の検査などの拒否では、書いた文を残す。
+      if (response.status === 403 && data && data.error === "not-registered") {
+        if (!stopped) revoke();
+        return { problem: "unregistered" };
+      }
+      if (response.status === 404 && data && data.error === "thread-not-found") return { problem: "deleted", status: 404, code: data.error };
       if (!response.ok) return { problem: data && data.error === "owned-elsewhere" ? "owned-elsewhere" : "failed", status: response.status, code: data && data.error };
       return data ? { data: data } : { problem: "failed" };
     } catch (_) {
@@ -353,9 +372,19 @@
     renderTalk(current.olderFailed);
   }
 
+  // 読み上げ領域に流す。同じ処理の中で続けて流す文は、前の文を消さずに続ける。空文字は消すだけ。
+  function say(text) {
+    if (!text) { spoken = null; setText(live, ""); return; }
+    if (!spoken) {
+      spoken = [];
+      Promise.resolve().then(function () { spoken = null; });
+    }
+    spoken.push(text);
+    setText(live, spoken.join(" "));
+  }
   function announceNew(fresh) {
     if (!fresh.length) return;
-    setText(live, fresh.length === 1 ? fresh[0].name + "の発言: " + fresh[0].text.slice(0, 60) : "新しい発言が " + fresh.length + " 件あります");
+    say(fresh.length === 1 ? fresh[0].name + "の発言: " + fresh[0].text.slice(0, 60) : "新しい発言が " + fresh.length + " 件あります");
   }
 
   async function tick() {
@@ -567,24 +596,37 @@
   var REPLY_TEXT = { answered: "返事済み", paused: "常駐エージェントは停止中です", ended: "返事の受け付けは終了しました" };
 
   // ─── 返事の入力欄と操作 ───────────────────────────────────────────────────
-  // 入力欄を出せるか。一時停止中と、届けられる常駐エージェントがいないときは出せない。
   function canWrite(current) {
-    return !current.thread.paused && !(current.agents && !current.agents.length);
+    return !State.blockedReason(current.thread, current.agents);
   }
   function composerFor(id) {
     var composer = composers.get(id);
     if (!composer) {
-      composer = Compose.create({ threadId: id, request: request, layout: keepBottom, onAuth: function () { showAuthExpired(); },
-        onSent: function () { reload(id, true); tick(); },
-        onUnknown: function () { reload(id); } });
+      composer = Compose.create({ threadId: id, request: request, layout: keepBottom, announce: say, onAuth: function () { showAuthExpired(); },
+        // 理由の表示中に送り終えた場合は、「書いた文は残っています」を消す。
+        onSent: function () { if (draftNote.parentNode === foot) renderTalk(); reload(id, true); tick(); },
+        onUnknown: function () { reload(id); },
+        // 表示中でなければ、次に開いたときの取得で削除が分かる。
+        onDeleted: function () { if (talk && talk.id === id) talkFailed(talk, "deleted"); tick(); } });
       composers.set(id, composer);
     }
     return composer;
   }
   function renderFoot(current) {
-    var composer = canWrite(current) ? composerFor(current.id) : null;
-    setChildren(foot, current.thread.paused ? pausedNotes : (composer ? [composer.node] : [noAgentsNote]));
+    var reason = State.blockedReason(current.thread, current.agents);
+    var composer = reason ? null : composerFor(current.id);
+    var nodes = composer ? [composer.node] : BLOCKED[reason].notes;
+    var written = reason && composers.get(current.id);
+    if (written && written.input.value) {
+      setText(draftNote, BLOCKED[reason].draft);
+      nodes = nodes.concat(draftNote);
+    }
+    setChildren(foot, nodes);
     foot.hidden = false;
+    // 表示中に入力欄と理由が入れ替わったら、読み上げる（開いた直後は読み上げない）。
+    var state = reason || "";
+    if (current.footState !== undefined && current.footState !== state) say(reason ? nodes.map(function (node) { return node.textContent; }).join("") : "");
+    current.footState = state;
     if (composer) composer.update({ agents: current.agents, replyCount: current.thread.replyCount, offline: current.problem === "offline", rev: current.rev });
   }
   // 高さが変わる書き換えは、末尾を見ていたら末尾を見せ続ける。
@@ -874,20 +916,42 @@
   function fitViewport() {
     if (!viewport || root.hidden) return;
     var zoomed = viewport.scale > 1.01;
+    var shrunk = viewport.height < viewportHeight;
+    viewportHeight = viewport.height;
     keepBottom(function () {
       root.style.top = zoomed ? "" : viewport.offsetTop + "px";
       root.style.height = zoomed ? "" : viewport.height + "px";
     });
-    // 「〇〇に返事を書く」で開いた場合は、質問の末尾が見える位置にする。
+    // 返事を書くために範囲が縮むときは、質問の吹き出しの末尾が見える位置にする。
     var composer = talk && composers.get(talk.id);
-    var target = revealSeq && composer && document.activeElement === composer.input && talk.nodes.get(revealSeq);
-    if (target) target.node.scrollIntoView({ block: "end" });
+    var target = shrunk && revealSeq && composer && document.activeElement === composer.input && talk.nodes.get(revealSeq);
+    var bubble = target && target.node.querySelector(".mroom-bubble");
+    if (bubble) bubble.scrollIntoView({ block: "end" });
+  }
+  // いま会話の表示域に見えている、返事待ちの質問（複数なら下のもの）。無ければ 0。
+  function visibleQuestion() {
+    if (!talk || messageList.parentNode !== scroller) return 0;
+    var area = scroller.getBoundingClientRect();
+    var found = 0;
+    messageList.querySelectorAll(".mroom-message.needs-reply").forEach(function (node) {
+      var rect = node.querySelector(".mroom-bubble").getBoundingClientRect();
+      if (rect.bottom > area.top && rect.top < area.bottom) found = Number(node.dataset.seq);
+    });
+    return found;
   }
   if (viewport) {
     viewport.addEventListener("resize", fitViewport);
     viewport.addEventListener("scroll", fitViewport);
   }
+  // 入力欄を直接押した場合は、キーボードで範囲が縮む前に、見えていた質問を覚える。
+  foot.addEventListener("focusin", function (event) {
+    if (!revealSeq && event.target.classList.contains("mroom-input")) revealSeq = visibleQuestion();
+  });
   foot.addEventListener("focusout", function () { revealSeq = 0; });
+  // 利用者が会話を自分で動かした後は、位置を戻さない。
+  ["pointerdown", "touchmove", "wheel"].forEach(function (type) {
+    scroller.addEventListener(type, function () { revealSeq = 0; }, { passive: true });
+  });
 
   function setOpen(open) {
     root.hidden = !open;

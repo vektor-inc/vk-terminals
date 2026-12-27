@@ -22,6 +22,9 @@ const MAX_LIST = 30;
 const MAX_PAGE = 50;
 const DEFAULT_PAGE = 30;
 const MAX_BODY = 32 * 1024;
+// 上限を超えた後に、読み捨てて受け取る量と時間の上限。
+const DRAIN_BYTES = 1024 * 1024;
+const DRAIN_MS = 2000;
 const NUMBER = /^[1-9][0-9]{0,5}$/;
 const IMAGE_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 // 本体が作るデータ URL のうち、そのまま返してよい種類。
@@ -31,6 +34,28 @@ const SECURITY_HEADERS = Object.freeze({ 'Cache-Control': 'no-store', 'X-Content
 function sendJson(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...SECURITY_HEADERS });
   res.end(JSON.stringify(body));
+}
+
+/**
+ * 受信の上限を超えた要求を断る。先に 413 を送り、残りの本文は貯めずに読み捨ててから接続を閉じる。
+ * 送った直後に接続を破棄すると、送信中の画面に 413 が届かないことがある。読み捨てには量と時間の上限を付ける。
+ */
+function rejectTooLarge(req, res) {
+  const body = JSON.stringify({ error: 'payload too large' });
+  res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), Connection: 'close', ...SECURITY_HEADERS });
+  res.write(body);
+  let drained = 0, timer = null;
+  const finish = () => {
+    clearTimeout(timer);
+    if (!res.writableEnded) res.end(); // Connection: close のため、送り終えると接続が閉じる
+  };
+  timer = setTimeout(finish, DRAIN_MS);
+  req.on('data', chunk => {
+    drained += chunk.length;
+    if (drained > DRAIN_BYTES) finish();
+  });
+  req.on('end', finish);
+  res.on('close', () => clearTimeout(timer));
 }
 
 /** 指定した名前のパラメータだけを、重複なしで受け付ける。それ以外があれば null。 */
@@ -108,7 +133,7 @@ function messageView(message, thread, now, definitions) {
  * @param {() => string} deps.getToken 現在有効なアクセストークン
  * @param {{get: Function}} [deps.notificationRefs] 通知の内容（utils/residentRoomPushRefs.js）
  * @param {(req: object) => boolean} [deps.isForbiddenOrigin] 別のサイトからの要求か（main.js のほかの POST と共通）
- * @param {(req: object, res: object, maxBytes: number, onBody: Function) => void} [deps.readJsonBody] 本文の受信（main.js のほかの POST と共通）
+ * @param {(req: object, res: object, maxBytes: number, onBody: Function, onTooLarge: Function) => void} [deps.readJsonBody] 本文の受信（main.js のほかの POST と共通）
  */
 function createRoomHttp({ room, listDefinitions, getToken, notificationRefs, isForbiddenOrigin, readJsonBody, now = Date.now, warn = console.warn }) {
   const registered = req => isRegisteredDevice(req, getToken());
@@ -160,11 +185,13 @@ function createRoomHttp({ room, listDefinitions, getToken, notificationRefs, isF
     }
     // 版が同じなら、本文を組み立てずに返す。
     if (result.unchanged) return reply(req, res, { unchanged: true, rev: query.rev });
+    // 定義は同期でファイルを読むため、発言ごとに取り直さない。
+    const definitions = listDefinitions()?.agents;
     const body = {
       thread: { id: result.thread.id, title: result.thread.title, paused: result.thread.stopped === true, limitReached: result.thread.limitReached === true,
         messageCount: result.messageCount, otherCount: result.otherCount, replyCount: result.thread.replyCount || 0 },
       agents,
-      messages: result.thread.messages.map(message => messageView(message, result.thread, at, listDefinitions()?.agents)),
+      messages: result.thread.messages.map(message => messageView(message, result.thread, at, definitions)),
     };
     // 版が無いとき（添付を確かめられなかったとき）は、組み立てた本文で比べる。
     const rev = revOf(result.stamp ?? JSON.stringify(body));
@@ -248,7 +275,7 @@ function createRoomHttp({ room, listDefinitions, getToken, notificationRefs, isF
         if (!fields) return sendJson(res, 400, { error: 'invalid-request' });
         await route.run(req, res, fields);
       } catch (error) { fail(res, error, 'write-failed'); }
-    });
+    }, () => rejectTooLarge(req, res));
   }
 
   return async function handle(req, res, url) {
@@ -264,4 +291,4 @@ function createRoomHttp({ room, listDefinitions, getToken, notificationRefs, isF
   };
 }
 
-module.exports = { createRoomHttp };
+module.exports = { createRoomHttp, rejectTooLarge };

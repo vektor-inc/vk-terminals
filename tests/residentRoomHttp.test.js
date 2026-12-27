@@ -4,10 +4,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
+const { EventEmitter } = require('node:events');
 const vm = require('node:vm');
 const os = require('node:os');
 const path = require('node:path');
-const { createRoomHttp } = require('../utils/residentRoomHttp');
+const { createRoomHttp, rejectTooLarge } = require('../utils/residentRoomHttp');
 const { createResidentRoom } = require('../utils/residentRoom');
 const { createRoomFiles } = require('../utils/residentRoomFiles');
 const { createRoomAttachments } = require('../utils/residentRoomAttachments');
@@ -30,13 +31,13 @@ function mainHelpers(state) {
   const context = { URL, Buffer, console, LOG_PREFIX: '' };
   const read = mainHelper('readJsonBody', context);
   return { isForbiddenOrigin: mainHelper('isForbiddenOrigin', context),
-    readJsonBody: (req, res, max, onBody) => read(req, res, max, body => { state.afterBody?.(); return onBody(body); }) };
+    readJsonBody: (req, res, max, onBody, onTooLarge) => read(req, res, max, body => { state.afterBody?.(); return onBody(body); }, onTooLarge) };
 }
 
 async function fixture(t, { files } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vk-room-http-'));
   const state = { token: TOKEN, agents: AGENTS, warnings: [], reads: 0, clock: null, stopped: new Set(), stops: new Map(), busy: 'busy', ready: false,
-    response: 'watching', listed: 0, results: [], writes: 0 };
+    response: 'watching', listed: 0, results: [], writes: 0, definitionReads: 0 };
   const now = () => state.clock ?? Date.now();
   const roomFiles = files || createRoomFiles(directory);
   const attachments = createRoomAttachments(directory, { decode: async bytes => ({ ...inspectImage(bytes), thumbnail: PNG.toString('base64') }) });
@@ -45,7 +46,7 @@ async function fixture(t, { files } = {}) {
   attachments.list = (...args) => { state.listed += 1; return list(...args); };
   const room = createResidentRoom({
     files: roomFiles, attachments, autoPump: false, warn: () => {}, now,
-    listDefinitions: () => ({ agents: state.agents }), isStopped: id => state.stopped.has(id), stopMark: id => state.stops.get(id) || 0,
+    listDefinitions: () => { state.definitionReads += 1; return { agents: state.agents }; }, isStopped: id => state.stopped.has(id), stopMark: id => state.stops.get(id) || 0,
     canDeliver: async () => ({ ok: state.ready, reason: state.ready ? null : state.busy }),
     deliver: async (id, text, options) => { options.onSubmitted(); return { status: 'delivered' }; }, maxRounds: () => 10,
     conversation: () => ({ engine: 'claude', conversationId: '00000000-0000-4000-8000-000000000099', definitionHash: 'same' }),
@@ -60,7 +61,7 @@ async function fixture(t, { files } = {}) {
   Object.assign(counted, { recipientChoices: room.recipientChoices, preview: room.preview,
     post: request => { state.writes += 1; return room.post(request); }, dismiss: (...args) => { state.writes += 1; return room.dismiss(...args); } });
   // 本文の受信と Origin の検査は、main.js の実装をそのまま使う。
-  const handle = createRoomHttp({ room: counted, listDefinitions: () => ({ agents: state.agents }), getToken: () => state.token, now, warn: (...args) => state.warnings.push(args), ...mainHelpers(state) });
+  const handle = createRoomHttp({ room: counted, listDefinitions: () => { state.definitionReads += 1; return { agents: state.agents }; }, getToken: () => state.token, now, warn: (...args) => state.warnings.push(args), ...mainHelpers(state) });
   const server = http.createServer((req, res) => handle(req, res, new URL(req.url, 'http://127.0.0.1')));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
@@ -75,7 +76,7 @@ async function fixture(t, { files } = {}) {
   const post = (author, text, threadId, extra = {}) => room.post({ author, threadId, text, ...extra });
   const send = (route, body, headers = { cookie: registeredCookie(TOKEN) }) => fetch(base + route, { method: 'POST',
     headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
-  return { directory, roomFiles, state, room, get, json, post, send, resident: { kind: 'resident', id: 'resident-minato', name: 'ミナト' }, human: { kind: 'human' } };
+  return { base, directory, roomFiles, state, room, get, json, post, send, resident: { kind: 'resident', id: 'resident-minato', name: 'ミナト' }, human: { kind: 'human' } };
 }
 
 const ROUTES = ['threads', 'thread?id=00000000-0000-4000-8000-000000000001', 'image?thread=00000000-0000-4000-8000-000000000001&seq=1&id=00000000-0000-4000-8000-000000000002&size=full'];
@@ -815,8 +816,23 @@ test('返事: 決まった項目以外は拒否し、新しいスレッドは作
     { text: 'はい', requestId: REQUEST }, { ...good, thread: null }, { ...good, thread: '' }, { ...good, requestId: '1' }, { ...good, text: 1 }, [good], 'null', '{',
   ]) assert.equal((await f.send('post', body)).status, 400, JSON.stringify(body));
   assert.equal((await f.send('post', { ...good, thread: '00000000-0000-4000-8000-000000000001' })).status, 404);
-  const large = await f.send('post', { ...good, text: 'a'.repeat(33 * 1024) }).then(response => response.status, () => 'closed');
-  assert.ok(large === 413 || large === 'closed');
+  const writes = f.state.writes;
+  for (const [route, body] of [
+    ['preview', { thread: f.thread, text: 'a'.repeat(33 * 1024) }],
+    ['post', { ...good, text: 'a'.repeat(33 * 1024) }],
+    ['post', { ...good, text: 'a'.repeat(300 * 1024) }],
+    ['dismiss', { thread: f.thread, seq: 1, dismissed: 'a'.repeat(33 * 1024) }],
+  ]) {
+    // 接続が切れた場合は、send が失敗してテストも失敗する。
+    const response = await f.send(route, body);
+    assert.equal(response.status, 413, route);
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('connection'), 'close');
+    assert.deepEqual(await response.json(), { error: 'payload too large' });
+  }
+  assert.equal(f.state.writes, writes, '上限を超えた本文は、書き込みへ渡さない');
   assert.equal((await f.messages()).length, 1);
   assert.equal((await f.room.list()).threads.length, 1);
 });
@@ -898,4 +914,53 @@ test('会話: 宛先の候補が変わると版が変わり、「変化なし」
   const next = await f.json(`${route}&from=1&rev=${first.rev}`);
   assert.equal(next.unchanged, undefined);
   assert.equal(next.agents[1].stopped, true);
+});
+
+test('会話: 常駐の定義を読む回数は、発言の数に比例しない', async t => {
+  const f = await fixture(t);
+  const one = await f.post(f.human, '1 件目');
+  const many = await f.post(f.human, '1 件目');
+  for (let i = 2; i <= 20; i += 1) await f.post(f.human, `${i} 件目`, many.thread);
+  const reads = async thread => {
+    f.state.definitionReads = 0;
+    await f.json(`thread?id=${thread}`);
+    return f.state.definitionReads;
+  };
+  assert.equal(await reads(many.thread), await reads(one.thread));
+});
+
+test('受信の上限: 本文を送り続けても、413 を届けてから接続を閉じる', async t => {
+  const f = await asked(t);
+  const url = new URL(`${f.base}post`);
+  const request = http.request(url, { method: 'POST', headers: { cookie: registeredCookie(TOKEN) } });
+  t.after(() => request.destroy());
+  request.on('error', () => {});
+  const answered = new Promise(resolve => request.on('response', resolve));
+  const closed = new Promise(resolve => request.on('close', resolve));
+  request.write(Buffer.alloc(40 * 1024, 'a')); // 終わりは送らない
+  const response = await answered;
+  assert.equal(response.statusCode, 413);
+  response.resume();
+  await closed;
+  assert.equal(f.state.writes, 0);
+});
+
+test('受信の上限: 読み捨てる量と時間の上限で、接続を閉じる', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const exchange = () => {
+    const req = new EventEmitter();
+    const res = Object.assign(new EventEmitter(), { writableEnded: false, writeHead() {}, write() {}, end() { this.writableEnded = true; } });
+    rejectTooLarge(req, res);
+    return { req, res };
+  };
+  const bytes = exchange();
+  bytes.req.emit('data', Buffer.alloc(1024 * 1024));
+  assert.equal(bytes.res.writableEnded, false);
+  bytes.req.emit('data', Buffer.alloc(1));
+  assert.equal(bytes.res.writableEnded, true);
+  const slow = exchange();
+  t.mock.timers.tick(1999);
+  assert.equal(slow.res.writableEnded, false);
+  t.mock.timers.tick(1);
+  assert.equal(slow.res.writableEnded, true);
 });

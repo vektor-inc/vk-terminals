@@ -10,9 +10,11 @@
   var MAX_INPUT_HEIGHT = 120;
   var SEND_MESSAGES = {
     failed: "送信できませんでした。書いた文は残っています。もう一度送信してください。",
-    "too-large": "送信できませんでした。文章は 4,000 文字・8 KiB 以内にしてください。",
+    full: "送信できませんでした。このスレッドには、これ以上記録できません。パソコンの相談ルームで新しい相談を始めてください。書いた文は残っています。",
+    deleted: "送信できませんでした。このスレッドは削除されています。",
+    "too-large": "送信できませんでした。文章が長すぎます。短くするか、分けて送ってください（日本語は約 2,700 文字まで）。書いた文は残っています。",
     invalid: "送信できませんでした。空でない文章にし、制御文字や不可視の文字（ゼロ幅文字など）を含めないでください。",
-    unknown: "送信できたか確認できません。会話に出ていなければ、もう一度送信してください。"
+    unknown: "送信できたか確認できません。先に会話を確かめ、出ていなければもう一度送信してください。"
   };
   var OFFLINE_HINT = "つながると送信できます。書いた文は残っています。";
   var serial = 0;
@@ -34,15 +36,17 @@
   function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
 
   /**
-   * @param {{threadId: string, request: Function, layout: Function, onSent: Function, onUnknown: Function, onAuth: Function}} deps
+   * @param {{threadId: string, request: Function, layout: Function, announce: Function, onSent: Function, onUnknown: Function, onDeleted: Function, onAuth: Function}} deps
    * request は相談ルームの通信（mobileRoom.js）。layout は、高さが変わる書き換えを会話の末尾を保って行う。
+   * announce は、画面に常にある読み上げ領域へ流す。
    */
   function create(deps) {
     var context = { agents: null, replyCount: 0, offline: false };
     var contextKey = "";
     var sending = false, composing = false, disposed = false;
     var attempt = null; // 直近に送った文と、その識別番号
-    var revision = 0, previewTimer = null;
+    var uncertain = false; // 直近の送信が届いたか分からない。次に送るまで、案内を残す
+    var revision = 0, previewTimer = null, hintKey = "";
 
     var node = el("div", "mroom-compose");
     var to = el("div", "mroom-to");
@@ -52,7 +56,6 @@
     toLabel.setAttribute("aria-hidden", "true");
     var status = el("p", "mroom-send-status");
     status.setAttribute("role", "status");
-    status.hidden = true;
     var row = el("div", "mroom-compose-row");
     var input = el("textarea", "mroom-input");
     input.rows = 1;
@@ -66,10 +69,7 @@
     node.append(to, status, row, hint);
 
     function setStatus(outcome) {
-      deps.layout(function () {
-        setText(status, outcome ? SEND_MESSAGES[outcome] : "");
-        status.hidden = !outcome;
-      });
+      deps.layout(function () { setText(status, outcome ? SEND_MESSAGES[outcome] : ""); });
     }
     function resize() {
       deps.layout(function () {
@@ -115,12 +115,17 @@
 
     // ─── 届く相手の案内 ─────────────────────────────────────────────────────
     function updateHint(delay) {
+      var text = input.value;
+      // 本文も会話も変わっていなければ、確かめ直さない（案内をちらつかせない）。
+      var key = JSON.stringify([text, context]);
+      if (key === hintKey) return;
+      hintKey = key;
       var current = ++revision;
       clearTimeout(previewTimer);
-      var fixed = context.offline ? OFFLINE_HINT : State.localHint(input.value, context.replyCount, (context.agents || []).length);
+      var fixed = context.offline ? OFFLINE_HINT : State.localHint(text, context.replyCount, (context.agents || []).length);
       if (fixed !== null) { deps.layout(function () { setText(hint, fixed); }); return; }
-      if (!hint.textContent) setText(hint, "宛先を確認しています…");
-      var text = input.value;
+      // 確かめ直す間は、前の本文や会話に対する案内を残さない。
+      deps.layout(function () { setText(hint, "宛先を確認しています…"); });
       previewTimer = setTimeout(async function () {
         var result = await deps.request("preview", { thread: deps.threadId, text: text });
         if (disposed || current !== revision) return;
@@ -129,10 +134,11 @@
       }, delay);
     }
     // 利用者が文を変えた後の更新。直前の送信の失敗は、もう示さない。
+    // 届いたか分からない場合の案内だけは、二重に送らないように、次に送るまで残す。
     function edited() {
       // 欄を空にした後の文は、同じ内容でも新しい発言にする。
       if (!input.value) attempt = null;
-      setStatus("");
+      setStatus(uncertain ? "unknown" : "");
       resize();
       renderRecipients();
       updateHint(PREVIEW_DELAY);
@@ -143,9 +149,12 @@
       if (sending || context.offline) return;
       var text = input.value;
       if (!text.trim()) { input.focus(); return; }
+      if (State.tooLong(text)) { setStatus("too-large"); return; }
       attempt = State.sendAttempt(attempt, text, window.crypto);
       sending = true;
+      uncertain = false;
       setStatus("");
+      deps.announce("送信中");
       renderSend();
       renderRecipients();
       var result = await deps.request("post", { thread: deps.threadId, text: text, requestId: attempt.id });
@@ -159,10 +168,17 @@
         attempt = null;
         resize();
         updateHint(0);
-      } else setStatus(outcome);
+        deps.announce("送信しました");
+      } else {
+        uncertain = outcome === "unknown";
+        // 失敗の文は状態の要素が読み上げる。「送信中」は消して、次の送信でもう一度読めるようにする。
+        deps.announce("");
+        setStatus(outcome);
+      }
       renderRecipients();
       // 自動では送り直さず、会話を読み直して、届いたかを利用者が確かめられるようにする。
       if (outcome === "sent") deps.onSent();
+      else if (outcome === "deleted") deps.onDeleted();
       else deps.onUnknown();
     }
 

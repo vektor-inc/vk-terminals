@@ -581,3 +581,32 @@ test('届く相手の案内は、聞かずに決まるものと、本体に聞�
   assert.equal(State.previewHint({ recipients: [], count: 0 }), 'この発言は誰にも届きません。名前や停止状態を確認してください。');
   assert.equal(State.previewHint({ recipients: ['ミナト', 'ソラ'], count: 1 }), 'ミナト と ソラ に届きます。1 件が返事済みになります。');
 });
+
+test('返事の送信: 上限と削除は、ほかの失敗と分ける', () => {
+  assert.equal(State.sendOutcome({ status: 409, code: 'thread-full' }), 'full');
+  assert.equal(State.sendOutcome({ status: 404, code: 'thread-not-found' }), 'deleted');
+  assert.equal(State.sendOutcome({ status: 403, code: 'forbidden-origin' }), 'failed');
+  assert.equal(State.sendOutcome({ status: 413 }), 'too-large');
+});
+
+test('長すぎる文は、4,000 文字か UTF-8 の 8,192 バイトを超える文', () => {
+  for (const [text, expected] of [
+    ['a'.repeat(4000), false], ['a'.repeat(4001), true],
+    ['あ'.repeat(2730), false], ['あ'.repeat(2731), true],
+    ['é'.repeat(4000), false], [`${'é'.repeat(3999)}あああ`, true],
+    ['\u{20000}'.repeat(2048), false], ['\u{20000}'.repeat(2049), true],
+  ]) assert.equal(State.tooLong(text), expected, `${text.slice(0, 2)} × ${text.length}`);
+});
+
+test('入力欄を出せない理由', () => {
+  const on = { name: 'ミナト', stopped: false }, off = { name: 'ソラ', stopped: true };
+  for (const [thread, agents, expected] of [
+    [{}, [on, off], null],
+    [{}, null, null],
+    [{}, [], 'no-agents'],
+    [{}, [off], 'all-stopped'],
+    [{ limitReached: true, replyCount: 0 }, [on], 'limit'],
+    [{ limitReached: true, replyCount: 1 }, [on], null],
+    [{ paused: true, limitReached: true, replyCount: 0 }, [off], 'paused'],
+  ]) assert.equal(State.blockedReason({ paused: false, limitReached: false, replyCount: 0, ...thread }, agents), expected, JSON.stringify([thread, agents]));
+});

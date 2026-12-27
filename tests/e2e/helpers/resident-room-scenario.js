@@ -161,13 +161,17 @@ async function runRoomRestartScenario(engine, { aged = false } = {}) {
       const used = await run([{ tool: 'read_room_thread', args: { thread: posted[1].body.thread } }, { tool: 'list_panes', args: {} }]);
       assert.deepEqual(used.slice(1).map(item => [item.isError, item.body.ok]), [[false, true], [false, true]], JSON.stringify(used));
     };
-    const resident = () => invoke(running.win, 'resident-agents:states').then(states => states.find(state => state.termId && state.status === 'running'));
+    // liveConfirmed は、CLI の生存を確かめ終えた（復元したあとは、接続情報の更新へ進んだ）印。
+    const resident = () => invoke(running.win, 'resident-agents:states').then(states => states.find(state => state.termId && state.status === 'running' && state.liveConfirmed === true));
     await waitFor(() => launches().length === 1, { message: '常駐の起動' });
     const { termId } = await waitFor(resident, { message: '常駐の状態' });
     await useTools();
     const send = text => running.win.evaluate(([id, data]) => window.VKIpc.send('terminal:input', id, data), [termId, text]);
     // 更新前の常駐は、書きかけがある間は起動し直さない。その間の道具を確かめるため、入力欄に文字を残しておく。
-    if (aged) { await send('draft'); await sleep(1500); }
+    if (aged) {
+      await send('draft');
+      await waitFor(() => { try { return fs.readFileSync(path.join(tmpHome, 'room-input.txt'), 'utf8') === 'draft'; } catch { return false; } }, { message: '書きかけの表示' });
+    }
 
     await running.app.close(); running.closed = true;
     if (aged) {
@@ -180,6 +184,8 @@ async function runRoomRestartScenario(engine, { aged = false } = {}) {
     } else fs.writeFileSync(path.join(tmpHome, 'prose-waiting'), '');
     await restartApp(running, entry);
     await waitFor(resident, { message: '復元した常駐' });
+    // 何も書き換えない道具が通ることを確かめてから、投稿を試す。
+    await waitFor(async () => (await run([{ tool: 'list_panes', args: {} }]))[1]?.isError === false, { timeout: 90000, message: '新しい接続情報の反映' });
     await useTools(); // 起動し直す前からの CLI が、新しい接続情報で道具を使える。
     assert.equal(launches().length, 1, '同じ CLI のまま');
 

@@ -139,7 +139,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   }
   // 配達を見送った理由を、対象のスレッドごとに記録する（変わったときだけ書かれる）。
   function logDeferred(id, list, reason, detail) {
-    for (const item of list) log.deferred('delivery', id, item.threadId, reason, detail);
+    // 削除より前に始まった確認で、捨てた見送りの状態を作り直さない。
+    for (const item of list) if (!deleting.has(item.threadId) && !deleted.has(item.threadId)) log.deferred('delivery', id, item.threadId, reason, detail);
   }
   function updateDelayCounts() {
     for (const summary of summaries.values()) {
@@ -1009,32 +1010,36 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       const next = clone(found.thread);
       const at = now();
       next.stopped = value; next.updatedAt = at;
-      change(next, at);
+      const dropped = change(next, at) || [];
       try { await commit(next); } catch (error) { warn(`Resident room ${operation}:`, error.message); return refuse('save-failed', operation, 'human'); }
+      for (const to of dropped) log.dropped('delivery', to, threadId, 'thread-stopped');
       if (value) pauseMarks.set(threadId, pauseMarkOf(threadId) + 1);
       announce(threadId);
       return { ok: true, thread: threadId, stopped: value, snapshot: snapshotOf(next) };
     });
   }
 
-  // 未配達の分を、届けない記録にする。
+  // 未配達の分を、届けない記録にする。取り下げた宛先を返す。
   function dropUnread(thread, at) {
-    for (const item of thread.deliveries) if (item.state === 'unread') { NoReply.transition(item, 'dropped'); item.reason = 'thread-stopped'; item.doneAt = at; }
+    const dropped = new Set();
+    for (const item of thread.deliveries) if (item.state === 'unread') { NoReply.transition(item, 'dropped'); item.reason = 'thread-stopped'; item.doneAt = at; dropped.add(item.to); }
+    return [...dropped];
   }
 
   /** 人がスレッドを一時停止する。未配達の分は、再開しても届けない。 */
   function pause(threadId) {
-    return changePause(threadId, 'pause', true, (next, at) => { next.stoppedAt = at; dropUnread(next, at); });
+    return changePause(threadId, 'pause', true, (next, at) => { next.stoppedAt = at; return dropUnread(next, at); });
   }
 
   /** 一時停止を解く。停止が原因で終了扱いにされていた要返事（以前の版の記録）は、受け付けに戻す。 */
   async function resume(threadId) {
     const result = await changePause(threadId, 'resume', false, (next, at) => {
       delete next.stoppedAt;
-      dropUnread(next, at);
+      const dropped = dropUnread(next, at);
       // 'ended' の原因は停止か常駐の登録削除だけなので、定義に残る常駐の分は停止が原因と分かる。
       const agents = listDefinitions()?.agents;
       for (const m of next.messages) if (m.replyState === 'ended' && (!agents || agents.some(a => a.id === m.author.id))) m.replyState = 'waiting';
+      return dropped;
     });
     if (result.ok) kick();
     return result;
@@ -1067,6 +1072,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       } finally { deleting.delete(threadId); }
       // 本文を消した時点で削除は確定する。添付を消すのを待つ前に、メモリの状態を忘れる。
       deleted.add(threadId);
+      log.forget(threadId);
       for (const d of body?.deliveries || []) if (d.noReply) { deliveryGenerations.delete(d.noReply.nonce); responseSettledSince.delete(d.noReply.nonce); }
       for (const state of [summaries, cache, dirty, unavailable, restoring, corrupt, checkedThreads, delayCounts, pauseMarks, releasing]) state.delete(threadId);
       touch(threadId); // 読み取り中の古い本文を反映させない。

@@ -6,6 +6,7 @@ const { isValidConversationId } = require('../renderer/claudeModel');
 const { residentMessage } = require('./residentAgentErrors');
 const { createHandoffSteps, screenDeliveryCheck, HANDOFF_KEYS, DELIVERY_REASONS } = require('./residentHandoffSteps');
 const { NO_DELIVERY_LOG } = require('./residentDeliveryLog');
+const { createPendingTurns } = require('./residentPendingTurn');
 
 // 起動直後の一時的な成功だけでは失敗回数を戻さず、1 分の継続稼働を復旧の目安にする。
 const STABLE_RUNNING_MS = 60_000;
@@ -19,8 +20,9 @@ const agedDefinitionHash = (agent, restrictionVersion) => sha256(restrictionVers
  * 常駐状態の調停。launch/stop/restore はペインを操作するアダプターから注入する。
  * stop は配下のプロセスとペインの終了まで待ち、launch は所有権 token をペインに記録する。
  */
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, log = NO_DELIVERY_LOG }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, log = NO_DELIVERY_LOG, observeTurn, restartHold }) {
   const entries = new Map();
+  const turns = createPendingTurns({ observe: observeTurn, now });
   let queue = Promise.resolve();
   let closed = false;
   let closing = null;
@@ -78,7 +80,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   // 入口（#732）が受け付けた要求を、あとの照合で見分けるための認可の改訂番号（accessEpoch）。「いま許可されているか」ではなく、
   // 「受け付けた時から一度も無効になっていないか」を照合できるよう、許可が途切れうる操作のたびに進める。進める操作:
-  // 持ち主のトークンの変更・起動し直しの要求が立つこと（trackAccess の setter）・定義の変更や削除（setDesired）・停止と再開の保存（setStopped）・定義の読み取りの結果（observeDefinitions: 失敗、定義の内容の変更・欠落）・アプリの終了（close）。
+  // 持ち主のトークンの変更・起動し直しの要求が立つこと（trackAccess の setter）・定義の変更や削除（setDesired）・停止と再開の保存（setStopped）・起動し直しの停止の開始（beforeTerminate）・定義の読み取りの結果（observeDefinitions: 失敗、定義の内容の変更・欠落）・アプリの終了（close）。
   // 状態が変わっていない保存・再確認では進めない（正当な送信が途中で unconfirmed にならない）。
   function trackAccess(entry) {
     let token = entry.token;
@@ -206,11 +208,19 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       const result = await launch({ termId: replacing ? entry.record.termId : null, definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), cwd: entry.record.cwd, conversationId: handoffRun ? null : entry.record.conversationId, handoffFile: handoffRun ? handoffRun.file : null, token,
         candidateSessionId: handoffRun ? handoffRun.candidateId : null,
         requireConversation: !handoffRun && entry.record.handoff?.rollback === true,
-        beforeTerminate: handoffRun ? () => handoffRun.beforeStop(token, definitionHash(agent)) : undefined, // 候補が使う定義の指紋も、候補の保存と同じ遷移で残す
+        // 旧 CLI の終了を確定する直前に呼ばれる。終了すると決まったら、この起動の道具の受け付けを止める。
+        beforeTerminate: () => {
+          if (handoffRun && handoffRun.beforeStop(token, definitionHash(agent)) !== true) return false; // 候補が使う定義の指紋も、候補の保存と同じ遷移で残す
+          entry.stoppingToken = entry.token;
+          entry.accessHold = true; // 停止できず同じ CLI が残ったときは、生存を確かめて接続情報を更新してから受け付ける。
+          entry.accessEpoch += 1;
+          return true;
+        },
         isCurrent: () => current(entry, revision),
         canRestart: () => current(entry, revision) && screenCurrent(),
         onPane: termId => {
           entry.record.termId = termId; entry.token = token; entry.record.ownerToken = token;
+          entry.accessHold = false; // 持ち主を新しい起動へ切り替えた。
           // 元の会話を開き直す起動票のトークンを保存し、その CLI の生存を確かめるまで復旧を終えない（アプリの再起動をまたいでも判定できる）。
           if (!handoffRun && entry.record.handoff?.rollback === true) entry.record.handoff.rollbackToken = token;
           transition(entry, { status: 'starting' }); publishSafe(entry);
@@ -258,6 +268,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       if (handoffRun) return 'failed'; // 引き継ぎの失敗は、起動の失敗の回数に数えない。呼び出し側が元の会話へ戻す。
       if (current(entry, revision)) failed(entry, error.reason, agent.engine); // 取り消しではない失敗は、1回と数える。
     } finally {
+      // 停止を始めたあとに元の持ち主へ戻った場合も、生存の確認と接続情報の更新を待つ。
+      if (entry.stoppingToken && entry.token === entry.stoppingToken) entry.accessHold = true;
+      entry.stoppingToken = null;
       entry.restarting = false;
       entry.engineChange = null;
       restoreEngine(); // 失敗以外の戻り（取り消し・回収）も、ここで戻す。
@@ -275,6 +288,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     return !!restored && restored.token === token && String(restored.termId) === String(termId) && !!entry.desired && entry.token === token && entry.revision === revision;
   }
   const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
+    turns, restartHold,
     deliveryEpoch: entry => paneAccessEpoch({ residentId: entry.record.id, ownerToken: entry.token, termId: entry.record.termId }) }) : null;
   function adopt(entry, restored) {
     entry.restrictionChanged = restored.restrictionChanged === true;
@@ -373,6 +387,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
   }
   async function settleOnce(entry) {
     if (closed || !validDefinitions) return;
+    // 起動し直しの予定が無くても毎周期確かめ、終わった応答の待ちを残さない。
+    const awaitingTurn = turns.pending(entry);
     if (!entry.desired) { await handOffDeleted(entry); return; }
     if (!await recoverOwnership(entry) || closed) return; // 復元できるまで、停止・起動へ進まない。
     if (steps && !steps.flushPending(entry)) { publishSafe(entry); return; } // 編集・削除の取りやめを保存できるまで、確認も起動し直しも進めない（入力先は固定のまま、次の周期でやり直す）。
@@ -420,16 +436,23 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
       const defer = (reason, detail) => log.deferred('restart', entry.record.id, null, reason, detail);
       if (entry.sendLock) return defer('busy', 'send-lock');
       if (entry.restrictionChanged && entry.record.handoff) return defer('handoff', 'in-progress');
+      if (awaitingTurn) return defer('busy', 'turn-pending');
+      const stopBlocked = steps?.watchForStop(entry.record.termId); // 画面を取る前に控える。
       const snapshot = await screen(entry.record.termId);
       if (!current(entry, revision)) return;
       if (entry.sendLock) return defer('busy', 'send-lock');
+      if (turns.pending(entry)) return defer('busy', 'turn-pending'); // 画面を取る間に文が届いた。
       // 画面の条件は配達と同じ（文章だけの入力待ちは待たない）。書きかけ・処理中・確認待ち・不明時には触れない。
       const check = screenDeliveryCheck(snapshot, now());
       if (check.reason) return defer(check.reason, check.detail);
       if (!isScreenCurrent(entry.record.termId, snapshot)) return defer('unknown', 'screen-changed');
-      const outcome = await start(entry, true, () => !entry.sendLock && isScreenCurrent(entry.record.termId, snapshot));
+      let blocked = null;
+      const outcome = await start(entry, true, () => {
+        blocked = entry.sendLock ? { reason: 'busy', detail: 'send-lock' } : entry.pendingTurn ? { reason: 'busy', detail: 'turn-pending' } : stopBlocked?.() || null;
+        return !blocked && isScreenCurrent(entry.record.termId, snapshot);
+      });
       // 終了の直前の確認で外れて、元の CLI のまま残った。
-      if (outcome === undefined && current(entry, revision) && entry.record.definitionHash !== definitionHash(entry.desired)) defer('unknown', 'guard-deferred');
+      if (outcome === undefined && current(entry, revision) && entry.record.definitionHash !== definitionHash(entry.desired)) defer(blocked?.reason || 'unknown', blocked?.detail || 'guard-deferred');
       return;
     }
     await start(entry);
@@ -610,7 +633,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     const lineage = !!entry.token && entry.token === ownerToken && !!entry.record.termId && String(entry.record.termId) === String(termId);
     let latest = options.definition;
     if (!('definition' in options)) { try { latest = latestDefinition ? latestDefinition(residentId) : entry.desired; } catch (_) { latest = undefined; } }
-    const allowed = lineage && !closed && validDefinitions && !!entry.desired && !entry.record.stopped && !entry.needsRestart && (ignoreHold || !entry.accessHold)
+    // 停止を始めた起動は、接続情報の更新の判断（ignoreHold）でも受け付けない。
+    const allowed = lineage && entry.stoppingToken !== entry.token && !closed && validDefinitions && !!entry.desired && !entry.record.stopped && !entry.needsRestart && (ignoreHold || !entry.accessHold)
       && !!latest && runsDefinition(entry, latest) && steps?.isDiscarded(entry, entry.token) !== true;
     if (allowed) return entry.accessEpoch;
     if (lineage) entry.accessEpoch += 1;

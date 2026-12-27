@@ -116,7 +116,7 @@ function retryScreenDecision(snapshot, currentScreen, checkedAt) {
  * @param {number} context.maxFailures 起動の失敗の上限
  * @param {(agent: object) => string} [context.definitionHash] 定義の内容の識別値（復元した候補の起動票と、いまの定義を照合する）
  */
-function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryEpoch = null }) {
+function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryEpoch = null, turns, restartHold = () => null }) {
   const eligible = entry => !!entry.desired && !entry.record.stopped && !!entry.record.termId && entry.record.status === 'running'
     && entry.liveConfirmed === true && !entry.needsRestart && entry.record.failures < maxFailures && !entry.restorePending;
   const human = {
@@ -143,6 +143,18 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   function readInputRevision(termId) {
     if (typeof deps.userInputRevision !== 'function') return null;
     try { const value = deps.userInputRevision(termId); return Number.isSafeInteger(value) ? value : null; } catch (_) { return null; }
+  }
+
+  // 画面を取る前に呼ぶ。返した関数は、CLI を終了する直前までに、画面に出ないまま変わりうる状態を確かめ直し、終了できない理由（無ければ null）を返す。
+  function watchForStop(termId) {
+    const imeMark = human.mark(termId);
+    const inputMark = readInputRevision(termId);
+    return () => {
+      if (imeMark !== null && human.changed(termId, imeMark)) return { reason: 'input-not-empty', detail: 'composing' };
+      if (inputMark !== null && readInputRevision(termId) !== inputMark) return { reason: 'input-not-empty', detail: 'user-input' };
+      const held = restartHold(termId);
+      return held ? { reason: held === 'external' ? 'waiting' : 'busy', detail: held } : null;
+    };
   }
 
   function acquireSend(entry) {
@@ -453,7 +465,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       } };
     entry.handoffRun = run;
     publishSafe(entry);
-    const screenCurrent = () => { const ok = isScreenCurrent(record.termId, snapshot); if (!ok) run.screenMismatch = true; return ok; };
+    // 外部指定の入力待ち・裏の作業が始まったときも、画面の照合の不一致と同じく、要点の確認へ戻してやり直す。
+    const screenCurrent = () => { const ok = isScreenCurrent(record.termId, snapshot) && !restartHold(record.termId); if (!ok) run.screenMismatch = true; return ok; };
     const status = await start(entry, true, screenCurrent, run);
     if (record.handoff?.requestId !== handoff.requestId) {
       // 起動の途中で編集・停止が届いて取りやめられた。起動してしまった新しい会話は使わず、元の会話を開き直す（元の会話の ID は変えていない）。
@@ -682,8 +695,9 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     if (!lock) return;
     publishSafe(entry);
     let status = 'unconfirmed';
+    const onSubmitted = turns.prepare(entry, item.text);
     try {
-      status = await deps.deliverText({ record: { ...record }, text: item.text, snapshot, shouldContinue: () => stillQueued() });
+      status = await deps.deliverText({ record: { ...record }, text: item.text, snapshot, onSubmitted, shouldContinue: () => stillQueued() });
     } catch (error) { console.warn('Resident handoff delivery:', error.message); } finally { lock.release(); }
     if (status === 'delivered') {
       // 届いた。保存からの削除に失敗したときは、項目を画面と配達順に残す（届いたか確認できない文として、再送しない）。
@@ -732,6 +746,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   }
 
   return {
+    watchForStop,
     HANDOFF_KEYS,
     /** 引き継ぎ・文の送信の間か。入力の入口がこれを見て入力を止める。 */
     isHolding,
@@ -934,7 +949,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
           const check = snapshotCheck(snapshot);
           if (check.reason) result = refused(check.reason, check.detail);
           else {
-            status = await deps.deliverText({ record: { ...entry.record }, text: checked.text, snapshot, onSubmitted,
+            const submitted = turns.prepare(entry, checked.text);
+            status = await deps.deliverText({ record: { ...entry.record }, text: checked.text, snapshot, onSubmitted: () => { submitted(); onSubmitted(); },
               shouldContinue: () => !staleReason() && !entry.record.handoff && !pinned(entry) && !inputChanged() && shouldContinue() === true });
             // 書き込み前に中止したときは、中止の理由も返す（呼び出し側が、停止などをまたいだ分を届けない記録にできる）。
             if (status === 'not-sent') onDetail('paste-aborted');
@@ -985,7 +1001,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         if (!snapshot || snapshot.composing === true || reason === 'target-input-not-empty') return { ok: false, reason: snapshot ? 'input-not-empty' : 'unavailable' };
         if (reason === 'target-waiting') return { ok: false, reason: 'waiting' };
         if (reason && reason !== 'target-busy') return { ok: false, reason: 'unavailable' };
-        const status = await deps.deliverText({ record: { ...record }, text: checked.text, snapshot, shouldContinue: () => current(entry, revision) && !record.handoff && !pinned(entry) });
+        const onSubmitted = turns.prepare(entry, checked.text);
+        const status = await deps.deliverText({ record: { ...record }, text: checked.text, snapshot, onSubmitted, shouldContinue: () => current(entry, revision) && !record.handoff && !pinned(entry) });
         return status === 'delivered' ? { ok: true } : { ok: false, reason: status === 'not-sent' ? 'not-sent' : 'unconfirmed' };
       } catch (error) {
         console.warn('Resident send now:', error.message);

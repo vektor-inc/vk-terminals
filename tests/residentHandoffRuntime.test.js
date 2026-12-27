@@ -228,6 +228,22 @@ test('元の会話の終了の直前に文字の入力があったときは、�
   assert.equal(f.view().conversationId, ORIGINAL);
 });
 
+test('#827 元の会話の終了の直前に外部指定の入力待ち・裏の作業が始まったら、終了せず、収まってからやり直す', async () => {
+  for (const held of ['external', 'background-work']) {
+    let hold = null;
+    const f = await started({ overrides: { restartHold: () => hold } });
+    await tick(f.runtime);
+    f.state.summary = { ok: true, text: '要点' };
+    hold = held;
+    await tick(f.runtime);
+    assert.equal(f.calls.stops.length, 0, held);
+    assert.equal(f.view().handoff.phase, 'summarizing', held);
+    hold = null;
+    await tick(f.runtime);
+    assert.equal(f.calls.stops.length, 1, held);
+  }
+});
+
 test('段階 2/2 の間は入力の入口が止められ、預かった文は確定後に新しい会話へ届く。書きかけの文は自動で送らない', async () => {
   const f = await started();
   await tick(f.runtime);

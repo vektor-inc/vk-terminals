@@ -61,13 +61,14 @@ test('リンクは辿らず、書けなくても例外を出さない', t => {
 async function roomFixture(t, { gate = { ok: true }, outcome = { status: 'delivered' }, log } = {}) {
   const f = setup(t);
   const state = { gate, outcome, stopped: false, stops: 0 };
-  const room = createResidentRoom({ files: createRoomFiles(f.directory), log: log || f.log, listDefinitions: () => ({ agents: [{ id: 'one', name: '見回り役' }] }),
+  const files = createRoomFiles(f.directory);
+  const room = createResidentRoom({ files, log: log || f.log, listDefinitions: () => ({ agents: [{ id: 'one', name: '見回り役' }] }),
     isStopped: () => state.stopped, stopMark: () => state.stops, canDeliver: async (id, { onDetail }) => { if (!state.gate.ok) onDetail('recent-output'); return state.gate; },
     deliver: async (id, text, { onDetail }) => { if (state.outcome.status === 'not-sent') onDetail('pane-held'); return state.outcome; },
     maxRounds: () => 10, autoPump: false, warn: () => {} });
   t.after(() => room.close());
   const posted = await room.post({ author: { kind: 'human' }, text: '@見回り役 お願いします' });
-  return { ...f, room, state, thread: posted.thread };
+  return { ...f, files, room, state, thread: posted.thread };
 }
 
 test('配達の直前に見送られた理由と、そのあと届いたことを記録する', async t => {
@@ -103,4 +104,92 @@ test('記録の書き込みに失敗しても、配達は続く', async t => {
   const thread = (await f.room.readFull(f.thread)).thread;
   assert.ok(thread.messages.length === 1);
   assert.deepEqual(broken.lines(), []);
+});
+
+// 指定した回だけ失敗するファイル操作。
+const flaky = (name, fail) => ({ ...fs, [name]: (...args) => { if (fail.now) throw new Error(`${name} failed`); return fs[name](...args); } });
+
+test('書き込みに失敗した理由と解消は、次の機会に書く', t => {
+  const fail = { now: false };
+  const f = setup(t, { fsImpl: flaky('writeSync', fail) });
+  t.mock.method(console, 'warn', () => {});
+  fail.now = true;
+  f.log.deferred('delivery', 'one', 'a', 'busy', 'running');
+  fail.now = false;
+  f.log.deferred('delivery', 'one', 'a', 'busy', 'running');
+  fail.now = true;
+  f.log.resolved('delivery', 'one', 'a');
+  fail.now = false;
+  f.log.resolved('delivery', 'one', 'a');
+  assert.deepEqual(summary(f.lines()), [['deferred', 'a', 'busy', 'running'], ['resolved', 'a', undefined, undefined]]);
+});
+
+test('ファイルを閉じるときの失敗を、呼び出し元へ伝えない', t => {
+  const fsImpl = { ...fs, closeSync: fd => { fs.closeSync(fd); throw new Error('close failed'); } };
+  const f = setup(t, { fsImpl });
+  t.mock.method(console, 'warn', () => {});
+  assert.doesNotThrow(() => f.log.deferred('delivery', 'one', 'a', 'busy', 'running'));
+  assert.doesNotThrow(() => f.log.resolved('delivery', 'one', 'a'));
+});
+
+for (const operation of ['pause', 'resume']) {
+  test(`スレッドの${operation === 'pause' ? '一時停止' : '再開'}で取り下げた発言を記録する`, async t => {
+    const f = await roomFixture(t, { gate: { ok: false, reason: 'busy' } });
+    await f.room.pump();
+    if (operation === 'resume') {
+      // 一時停止のまま未読が残ったスレッドは、再開のときに取り下げる。
+      await f.room.close();
+      f.files.releaseOwnership();
+      const name = fs.readdirSync(f.directory, { recursive: true }).find(item => String(item).endsWith(`room-${f.thread}.json`));
+      const file = path.join(f.directory, String(name));
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      saved.stopped = true; saved.stoppedAt = saved.updatedAt;
+      fs.writeFileSync(file, JSON.stringify(saved));
+      const reopened = createResidentRoom({ files: createRoomFiles(f.directory), log: f.log, listDefinitions: () => ({ agents: [{ id: 'one', name: '見回り役' }] }),
+        isStopped: () => false, canDeliver: async () => ({ ok: false, reason: 'busy' }), deliver: async () => ({ status: 'not-sent' }), maxRounds: () => 10, autoPump: false, warn: () => {} });
+      t.after(() => reopened.close());
+      const resumed = await reopened.resume(f.thread);
+      assert.equal(resumed.ok, true, JSON.stringify(resumed));
+    } else assert.equal((await f.room.pause(f.thread)).ok, true);
+    assert.deepEqual(summary(f.lines()).at(-1), ['dropped', f.thread, 'thread-stopped', undefined]);
+  });
+}
+
+test('スレッドを削除したら見送りの状態を捨て、削除より前に始まった確認で登録し直さない', async t => {
+  const f = setup(t);
+  const calls = [];
+  const log = Object.fromEntries(['deferred', 'unconfirmed', 'dropped', 'resolved', 'forget'].map(name => [name, (...args) => { calls.push([name, ...args]); f.log[name]?.(...args); }]));
+  let release; let entered;
+  const reached = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const room = createResidentRoom({ files: createRoomFiles(f.directory), log, listDefinitions: () => ({ agents: [{ id: 'one', name: '見回り役' }] }),
+    isStopped: () => false, canDeliver: async () => { entered(); await gate; return { ok: false, reason: 'busy' }; }, deliver: async () => ({ status: 'not-sent' }), maxRounds: () => 10, autoPump: false, warn: () => {} });
+  t.after(() => room.close());
+  const posted = await room.post({ author: { kind: 'human' }, text: '@見回り役 お願いします' });
+  const pumping = room.pump();
+  await reached;
+  assert.equal((await room.remove(posted.thread)).ok, true);
+  release();
+  await pumping;
+  assert.deepEqual(calls, [['forget', posted.thread]]);
+});
+
+test('捨てたスレッドの見送り状態は、残さない', t => {
+  const f = setup(t);
+  f.log.deferred('delivery', 'one', 'a', 'busy', 'running');
+  f.log.deferred('delivery', 'one', 'b', 'busy', 'running');
+  f.log.forget('a');
+  f.log.resolved('delivery', 'one', 'a');
+  f.log.resolved('delivery', 'one', 'b');
+  assert.deepEqual(summary(f.lines()).slice(2), [['resolved', 'b', undefined, undefined]]);
+});
+
+test('追記の関数は、閉じるときの失敗があっても例外を出さず、追記の成否を返す', t => {
+  t.mock.method(console, 'warn', () => {});
+  const f = setup(t);
+  const { createJsonlLog } = require('../utils/jsonlLog');
+  const closing = createJsonlLog(f.file, { fsImpl: { ...fs, closeSync: fd => { fs.closeSync(fd); throw new Error('close failed'); } } });
+  assert.equal(closing({ a: 1 }), true);
+  const failing = createJsonlLog(f.file, { fsImpl: { ...fs, writeSync() { throw new Error('disk full'); } } });
+  assert.equal(failing({ a: 2 }), false);
 });

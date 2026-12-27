@@ -5,7 +5,7 @@ const path = require('node:path');
 /**
  * 1 行 1 件の記録を、上限付きのファイルへ追記する関数を作る（pane send の記録と、常駐の配達の記録で共用）。
  * 本人だけが読める権限（0600）で作り、リンクは辿らず、通常ファイル以外には書かない。上限を超えるときは、今のファイルを .1 へ移す（1 世代だけ残す）。
- * 書き込みの失敗は警告にして、呼び出し元の処理は止めない。
+ * 書き込みの失敗は警告にして、呼び出し元の処理は止めない。返す関数の戻り値は、追記できたか。
  */
 function createJsonlLog(file, { maxBytes = 1024 * 1024, fsImpl = fs, label = 'jsonl' } = {}) {
   return record => {
@@ -31,8 +31,14 @@ function createJsonlLog(file, { maxBytes = 1024 * 1024, fsImpl = fs, label = 'js
         openRegular();
       }
       fsImpl.writeSync(fd, line);
-    } catch (error) { console.warn(`${label} log failed:`, error.message); }
-    finally { if (fd !== undefined) fsImpl.closeSync(fd); }
+      return true;
+    } catch (error) {
+      console.warn(`${label} log failed:`, error.message);
+      return false;
+    } finally {
+      // 閉じるときの失敗も、呼び出し元へ伝えない。
+      try { if (fd !== undefined) fsImpl.closeSync(fd); } catch (error) { console.warn(`${label} log close failed:`, error.message); }
+    }
   };
 }
 module.exports = { createJsonlLog };

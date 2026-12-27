@@ -43,7 +43,7 @@ function machine(t) {
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const sockets = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-'));
   t.after(() => fs.rmSync(sockets, { recursive: true, force: true }));
-  const m = { base, sockets, panes: new Map(), screen: 'idle', restarts: 0, delivered: [], agent: AGENT };
+  const m = { base, sockets, panes: new Map(), screen: 'idle', restarts: 0, delivered: [], agent: AGENT, ime: 0, input: 0, hold: null, turnDone: false, submit: true, pending: [], clock: 0 };
   m.ticketDirectory = path.join(base, 'resident-agents');
   m.ticket = () => path.join(m.ticketDirectory, fs.readdirSync(m.ticketDirectory).find(name => name.endsWith('.launch')));
   m.log = () => {
@@ -96,23 +96,29 @@ async function app(t, m) {
       return { termId: '5' };
     },
     shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, stopPane: async id => { m.panes.delete(id); },
-    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => {
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate) => {
       configure({});
       await m.onRestart?.();
       if (!canRestart()) return 'deferred';
+      if (beforeTerminate && beforeTerminate() !== true) return 'deferred';
+      await m.onStop?.();
+      if (m.stopFails) return false;
       m.restarts += 1; afterStop(); return true;
     } });
   const log = createResidentDeliveryLog(m.base);
-  runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => m.agent,
+  runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => m.agent, now: () => Date.now() + m.clock,
+    restartHold: () => m.hold, observeTurn: () => () => m.turnDone,
     screen: async () => screenOf(m.screen), isScreenCurrent: () => true,
-    handoff: { measure: async () => ({ percent: 1 }), threshold: () => 90, removeSummaries() {}, humanInput: { mark: () => 0, changedSince: () => false },
-      deliverText: async ({ text }) => { m.delivered.push(text); return 'delivered'; } } });
+    handoff: { measure: async () => ({ percent: 1 }), threshold: () => 90, removeSummaries() {}, userInputRevision: () => m.input,
+      humanInput: { mark: () => m.ime, changedSince: (id, mark) => m.ime !== mark },
+      pending: { list: () => m.pending, setState() {}, remove: () => { m.pending = []; } },
+      deliverText: async ({ text, onSubmitted }) => { if (!m.submit) return 'not-sent'; m.delivered.push(text); onSubmitted?.(); return 'delivered'; } } });
   adapter.setRuntime(runtime);
   room = createResidentRoom({ files: createRoomFiles(m.base), log, listDefinitions: () => ({ agents: [{ id: m.agent.id, name: m.agent.name }] }),
     isStopped: id => runtime.isStopped(id), stopMark: id => runtime.stopRevision(id), canDeliver: (id, options) => runtime.canDeliver(id, options),
     deliver: (id, text, options) => runtime.deliverRoom(id, text, options), maxRounds: () => 10, autoPump: false, warn: () => {} });
-  const call = async (name, args = {}) => {
-    const reply = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, m.ticket() + '.access');
+  const call = async (name, args = {}, accessFile = m.ticket() + '.access') => {
+    const reply = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, accessFile);
     return { isError: reply.result.isError, text: reply.result.content[0].text };
   };
   const accessText = () => fs.readFileSync(m.ticket() + '.access', 'utf8');
@@ -306,6 +312,7 @@ test('#827 見送った理由は、変わったときと解消したときだけ
   await second.runtime.tick();
   m.screen = 'idle';
   await second.room.pump();
+  m.turnDone = true; // 届けた発言への応答が終わった。
   await second.runtime.tick();
   const lines = m.log();
   const pick = kind => lines.filter(line => line.kind === kind).map(line => [line.outcome, line.reason, line.detail]);
@@ -317,4 +324,125 @@ test('#827 見送った理由は、変わったときと解消したときだけ
   const raw = fs.readFileSync(file, 'utf8');
   for (const secret of ['確認してください', '見回り役', m.base, 'credential']) assert.ok(!raw.includes(secret), secret);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});
+
+// 版の古い起動票で、処理中のため起動し直しを待っている状態を作る。
+async function waitingToRestart(t, prepare = () => {}) {
+  const { m, first } = await running(t);
+  await first.quit();
+  prepare(m);
+  m.age(undefined);
+  m.screen = 'running';
+  const second = await app(t, m);
+  await second.runtime.tick();
+  return { m, second };
+}
+const restartReasons = m => m.log().filter(line => line.kind === 'restart').map(line => line.detail);
+
+const SUBMISSIONS = {
+  '相談ルームの発言': async ({ m, second }) => { await mention(second); m.screen = 'prose'; await second.room.pump(); },
+  '画面から送った文': async ({ m, second }) => { m.screen = 'idle'; assert.deepEqual(await second.runtime.handoff.sendNow('one', '依頼'), { ok: true }); m.screen = 'prose'; },
+  '預かった文': async ({ m }) => { m.screen = 'idle'; }, // 預かった文は、起動し直しを待つ状態を作る前に置いてある。
+};
+for (const [label, submit] of Object.entries(SUBMISSIONS)) {
+  test(`#827 ${label}を届けたあとは、その応答の完了を確かめるまで起動し直さない`, async t => {
+    const f = await waitingToRestart(t, label === '預かった文' ? m => { m.pending = [{ id: 'p1', text: '依頼', state: 'queued' }]; } : undefined);
+    await submit(f);
+    await f.second.runtime.tick();
+    assert.equal(f.m.delivered.length, 1);
+    f.m.screen = 'prose';
+    f.m.clock += 60_000; // 周期をまたいで、応答が出力の無いまま遅れる。
+    await f.second.runtime.tick();
+    await f.second.runtime.tick();
+    assert.equal(f.m.restarts, 0);
+    assert.ok(restartReasons(f.m).includes('turn-pending'));
+    f.m.turnDone = true;
+    await f.second.runtime.tick();
+    assert.equal(f.m.restarts, 1);
+  });
+}
+
+test('#827 応答の完了を観測できないときも、上限を超えたら起動し直す', async t => {
+  const f = await waitingToRestart(t);
+  await SUBMISSIONS['相談ルームの発言'](f);
+  await f.second.runtime.tick();
+  assert.equal(f.m.restarts, 0);
+  f.m.clock += 10 * 60_000;
+  await f.second.runtime.tick();
+  assert.equal(f.m.restarts, 1);
+});
+
+test('#827 送信が成立しなかったときは、起動し直しを延期しない', async t => {
+  const f = await waitingToRestart(t);
+  f.m.submit = false;
+  await SUBMISSIONS['相談ルームの発言'](f);
+  await f.second.runtime.tick();
+  assert.equal(f.m.restarts, 1);
+});
+
+// 画面を取ったあと、終了する直前までに状態が変わった場合。
+const CHANGED_BEFORE_STOP = {
+  '変換を始めた': [m => { m.ime += 1; }, () => {}, 'composing'],
+  '打鍵した': [m => { m.input += 1; }, () => {}, 'user-input'],
+  '外部指定の入力待ちになった': [m => { m.hold = 'external'; }, m => { m.hold = null; }, 'external'],
+  '裏の作業が始まった': [m => { m.hold = 'background-work'; }, m => { m.hold = null; }, 'background-work'],
+};
+for (const [label, [change, restore, detail]] of Object.entries(CHANGED_BEFORE_STOP)) {
+  test(`#827 終了の直前に${label}ときは、起動し直さない`, async t => {
+    const { m, second } = await waitingToRestart(t);
+    m.screen = 'prose';
+    m.onRestart = () => change(m);
+    await second.runtime.tick();
+    assert.equal(m.restarts, 0);
+    assert.ok(restartReasons(m).includes(detail), restartReasons(m).join());
+    m.onRestart = null;
+    restore(m);
+    await second.runtime.tick();
+    assert.equal(m.restarts, 1);
+  });
+}
+
+const whoOf = m => ({ residentId: 'one', ownerToken: JSON.parse(fs.readFileSync(m.ticket(), 'utf8')).token, termId: '5' });
+
+test('#827 起動し直しの停止を始めたら、道具の受け付けを止める', async t => {
+  const { m, second } = await waitingToRestart(t);
+  const who = whoOf(m);
+  const accessFile = m.ticket() + '.access';
+  let during;
+  m.onStop = async () => {
+    during = { tool: (await second.call('list_panes', {}, accessFile)).isError,
+      allowed: second.runtime.isPaneAccessAllowed(who, { definition: AGENT }),
+      renewal: second.runtime.isPaneAccessAllowed(who, { definition: AGENT, ignoreHold: true }) };
+  };
+  m.screen = 'prose';
+  await second.runtime.tick();
+  assert.deepEqual(during, { tool: true, allowed: false, renewal: false });
+  m.startCli();
+  await second.runtime.tick();
+  await useAllTools(second);
+});
+
+test('#827 停止の前に起動し直しを延期したときは、道具の受け付けを続ける', async t => {
+  const { m, second } = await waitingToRestart(t);
+  const who = whoOf(m);
+  const before = second.runtime.paneAccessEpoch(who, { definition: AGENT });
+  m.screen = 'prose';
+  m.onRestart = () => { m.hold = 'external'; };
+  await second.runtime.tick();
+  assert.equal(second.runtime.paneAccessEpoch(who, { definition: AGENT }), before);
+});
+
+test('#827 停止できず元の CLI が残ったときは、生存を確かめて接続情報を更新してから受け付ける', async t => {
+  const { m, second } = await waitingToRestart(t);
+  const who = whoOf(m);
+  const before = second.runtime.paneAccessEpoch(who, { definition: AGENT });
+  m.screen = 'prose';
+  m.stopFails = true;
+  await second.runtime.tick();
+  assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), false);
+  m.screen = 'running'; // 起動し直しを試み直さない周期で、生存を確かめる。
+  await second.runtime.tick();
+  const after = second.runtime.paneAccessEpoch(who, { definition: AGENT });
+  assert.ok(Number.isSafeInteger(after) && after !== before);
+  await useAllTools(second);
 });

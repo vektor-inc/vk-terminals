@@ -74,6 +74,8 @@ const draw = () => {
     cursorRow = start + rows.length - 1; cursorColumn = 3 + widthOf(rows[rows.length - 1]);
   }
   process.stdout.write(out + '\\x1b[' + cursorRow + ';' + cursorColumn + 'H');
+  // 入力欄へ描いた文。テストは、書きかけが描かれたことをここで確かめる。
+  fs.writeFileSync(path.join(home,'room-input.txt'), typed);
 };
 draw(); process.stdout.on('resize', draw);
 // 端末からの入力は、チャンクの境界で多バイト文字や貼り付けの印が分かれても壊さずに読む（本物の CLI と同じ）。

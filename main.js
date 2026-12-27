@@ -4265,6 +4265,11 @@ function startResidents() {
     files, ...residentAdapter,
     latestDefinition: latestResidentDefinition,
     log: residentDeliveryLog,
+    // 常駐へ送った文の応答が終わったかを、会話の記録で確かめる。
+    observeTurn: require('./utils/residentPendingTurn').createTurnObserver(require('./utils/residentRoomNoReply').createResponseReader()),
+    // 端末の出力を伴わずに変わる状態は、本体の最新の値で、CLI を終了する直前にも確かめる。
+    restartHold: id => (Object.values(cachedStates).some(state => String(state.termId) === id && state.externalWaiting === true) ? 'external'
+      : backgroundWork.isRunning(id) ? 'background-work' : null),
     canLaunch: () => !!win && !win.isDestroyed(),
     screen: requestPaneScreen,
     isScreenCurrent: (id, state) => state?.renderGeneration === getRenderGeneration() && state?.screenIdentifierGeneration === agentGenerations.get(id)

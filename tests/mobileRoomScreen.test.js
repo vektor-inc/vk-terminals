@@ -323,7 +323,7 @@ test('末尾から 49px の位置では、新しい発言や過去の分を反�
   assert.equal(ui.size.top, 1500, '48px なら末尾へ付いていく');
 });
 
-test('拡大中に移動先を受け取ったら、移動先を履歴へ反映してから受理を返す', async t => {
+test('拡大中に移動先を受け取ったら、すぐ受理を返し、拡大を閉じてから移動先を開く', async t => {
   const ui = screen(t);
   ui.server.thread = () => [200, withImage()];
   await ui.openThread();
@@ -332,9 +332,8 @@ test('拡大中に移動先を受け取ったら、移動先を履歴へ反映�
   const event = new ui.window.MessageEvent('message', { data: { type: 'vkt-open-room', thread: ID, seq: 1 } });
   Object.defineProperty(event, 'ports', { value: [{ postMessage: () => replies.push(ui.view()) }] });
   ui.worker.dispatchEvent(event);
-  assert.deepEqual(replies, [], '戻る前には返さない');
-  await until(() => replies.length, '受理');
-  assert.deepEqual(replies, ['thread']);
+  assert.deepEqual(replies, ['image'], '戻る前に返す');
+  await until(() => ui.view() === 'thread' && ui.window.history.state.vktRoom.seq === 1, '移動先');
   await settle();
 });
 
@@ -349,8 +348,8 @@ for (const from of ['トップ', '会話', '拡大画像']) {
     const event = new ui.window.MessageEvent('message', { data: { type: 'vkt-open-room', list: true } });
     Object.defineProperty(event, 'ports', { value: [{ postMessage: () => replies.push(ui.view()) }] });
     ui.worker.dispatchEvent(event);
-    await until(() => replies.length, '受理');
-    assert.deepEqual(replies, ['list']);
+    assert.equal(replies.length, 1, '受け取った時点で返す');
+    await until(() => ui.view() === 'list', '一覧');
     ui.window.history.back();
     await until(() => ui.view() === null, 'トップ');
     await settle();
@@ -1073,16 +1072,18 @@ async function moves(t, from, model = '実行時') {
   const [base, ahead] = from.split('+');
   const start = ahead === undefined ? base : { list: 'thread', thread: 'image' }[base];
   const ui = screen(t);
-  // 呼出時の行き先を求めるために、準備の操作より前から、履歴の段の目印の並びと今の位置を写しておく。
-  const keyOf = () => ui.window.history.state?.key ?? '';
-  const stack = [''];
-  let index = 0;
+  // 呼出時の行き先を求めるために、準備の操作より前から、積んだ段に番号を振り、並びと今の位置を写しておく。
+  const keyOf = () => ui.window.history.state?.entry ?? 0;
+  const stack = [0];
+  let index = 0, entries = 0;
   const realPush = ui.window.history.pushState.bind(ui.window.history);
   ui.window.history.pushState = (state, ...rest) => {
-    realPush(state, ...rest);
-    stack.splice(index + 1, Infinity, state.key);
+    realPush({ ...state, entry: entries += 1 }, ...rest);
+    stack.splice(index + 1, Infinity, entries);
     index += 1;
   };
+  const realReplace = ui.window.history.replaceState.bind(ui.window.history);
+  ui.window.history.replaceState = (state, ...rest) => realReplace(state && { ...state, entry: keyOf() }, ...rest);
   ui.window.addEventListener('popstate', () => { index = stack.indexOf(keyOf()); }, true);
   const deleted = new Set();
   const pageOf = url => {
@@ -1122,7 +1123,8 @@ async function moves(t, from, model = '実行時') {
   const arriveHeld = async () => {
     const target = held.shift();
     if (model === '実行時') await travel(realBack);
-    else if (target !== index) await travel(() => realGo(target - index));
+    // 先頭より前への戻る移動は、ブラウザと同じく何も起こさない。
+    else if (target >= 0 && target !== index) await travel(() => realGo(target - index));
   };
   const release = async () => {
     for (let i = 0; held.length; i += 1) {
@@ -1253,65 +1255,52 @@ for (const model of MODELS) {
 }
 
 // 遅れて届く戻る移動・端末の「進む」との重なり・実行されない戻る移動。
-// [始める段, 出来事, 最後の画面から「戻る」を押していった並び, 届く先の形（省略は両方）, 受理を返していない通知の数]
+// [始める段, 出来事, 最後の画面から「戻る」を押していった並び, 届く先の形（省略は両方）]
 const DEL = '一覧（削除の知らせ）';
 const A = '会話A > 一覧 > トップ';
 const B = '会話B > 一覧 > トップ';
 const DISTURBED = [
-  // 1 秒を過ぎてから届く。
+  // 1 秒を過ぎてから届く。待っていた通知の移動先は、届いた段で開く。
   ['list', ['‹', '時間切れ', '戻るが届く'], 'トップ'],
   ['thread', ['一覧の通知', '時間切れ', '戻るが届く'], '一覧 > トップ'],
   ['image', ['通知B', '時間切れ', '戻るが届く'], B],
   ['image', ['一覧の通知', '時間切れ', '戻るが届く'], '一覧 > トップ'],
   ['thread', ['404', '時間切れ', '戻るが届く'], `${DEL} > トップ`],
-  // 待つのをやめた後に通知の移動先を開き、その後で前の戻る移動が届く。移動先へ戻る。
-  ['thread', ['‹', '時間切れ', '通知B', '戻るが届く'], B],
-  ['list', ['‹', '時間切れ', '通知B', '戻るが届く'], B],
-  ['list', ['‹', '時間切れ', '一覧の通知', '戻るが届く'], '一覧 > トップ'],
-  ['thread', ['‹', '時間切れ', '通知B', '通知A', '戻るが届く'], A],
-  ['image', ['閉じる', '時間切れ', '通知B', '戻るが届く'], B],
-  ['image', ['通知B', '時間切れ', '通知A', '戻るが届く'], A],
   // 実行されない。履歴は書き換えないので、段は重ならない。
   ['list', ['‹', '実行されない'], '一覧 > トップ'],
   ['thread', ['‹', '実行されない'], A],
   ['image', ['閉じる', '実行されない'], '画像A > 会話A > 一覧 > トップ'],
   ['thread', ['‹', '実行されない', '‹', '戻るが届く'], '一覧 > トップ'],
-  // 待っている通知は、次に段に着いたときに開く。それまでは受理を返さない。
-  ['thread', ['一覧の通知', '実行されない'], A, undefined, 1],
+  ['thread', ['‹', '実行されない', '通知B'], B],
+  // 待っている通知は、次に段に着いたときに開く。
+  ['thread', ['一覧の通知', '実行されない'], A],
+  ['thread', ['一覧の通知', '実行されない', '‹', '戻るが届く'], '一覧 > トップ'],
+  ['image', ['通知B', '実行されない', '閉じる', '戻るが届く'], B],
+  ['image', ['一覧の通知', '実行されない', '通知B', '戻るが届く'], B],
   // 待っている通知より後に画面の操作で段を開いたら、通知の移動先は開かない。
-  ['thread', ['一覧の通知', '実行されない', '画像を押す'], '画像A > 会話A > 一覧 > トップ', undefined, 1],
-  // 開き済みの移動先は、画面の「‹」を押したら開き直さない。
-  ['thread', ['‹', '実行されない', '通知B', '‹', '戻るが届く'], '一覧 > トップ'],
-  // 端末の「進む」が先に届き、その後で戻る移動が届く。
+  ['thread', ['一覧の通知', '実行されない', '画像を押す'], '画像A > 会話A > 一覧 > トップ'],
+  // 端末の「進む」との重なり。
   ['thread+', ['‹', '端末の進む', '戻るが届く'], A, '実行時'],
   ['thread+', ['‹', '端末の進む', '戻るが届く'], '一覧 > トップ', '呼出時'],
-  ['thread+', ['一覧の通知', '端末の進む', '戻るが届く'], '一覧 > トップ'],
-  ['thread+', ['404', '端末の進む', '戻るが届く'], `${DEL} > トップ`],
   ['list+', ['‹', '端末の進む', '戻るが届く'], '一覧 > トップ', '実行時'],
   ['list+', ['‹', '端末の進む', '戻るが届く'], 'トップ', '呼出時'],
   // 「進む」で戻る移動が打ち消される。
   ['thread+', ['‹', '進むで打ち消し', '時間切れ'], '画像A > 会話A > 一覧 > トップ'],
-  ['thread+', ['一覧の通知', '進むで打ち消し', '時間切れ', '戻るが届く'], '一覧 > トップ'],
-  ['thread+', ['404', '進むで打ち消し', '時間切れ', '戻るが届く'], `${DEL} > トップ`],
+  ['thread+', ['一覧の通知', '進むで打ち消し', '戻るが届く'], '一覧 > トップ'],
+  ['thread+', ['404', '進むで打ち消し', '戻るが届く'], `${DEL} > トップ`],
   // 届いた後の「進む」は、利用者の新しい操作。
   ['thread+', ['‹', '届いてから進む'], A],
   ['thread+', ['一覧の通知', '届いてから進む'], A],
-  // 見分けられない組: 戻る移動が実行されなかったのか、この後で届くのかは分からない。
-  // そのため、次の端末の「戻る」の後で、通知の移動先を 1 回だけ開き直す。
-  ['thread', ['‹', '実行されない', '通知B'], '会話B > 会話B > 一覧 > トップ'],
-  ['image', ['通知B', '実行されない', '閉じる', '戻るが届く'], '会話B > 会話B > 一覧 > トップ'],
-  ['image', ['一覧の通知', '実行されない', '通知B', '戻るが届く'], '会話B > 会話B > 一覧 > トップ'],
-  ['thread', ['一覧の通知', '実行されない', '‹', '戻るが届く'], '一覧 > 一覧 > トップ'],
 ];
 
-for (const [start, sequence, expected, only, unanswered = 0] of DISTURBED) {
+for (const [start, sequence, expected, only] of DISTURBED) {
   for (const model of only ? [only] : MODELS) {
     test(`段の乱れ（${model}）: ${start} で ${sequence.join(' → ')} の後は ${expected}`, async t => {
       const { events, replies, ladder } = await moves(t, start, model);
       for (const name of sequence) await events[name]();
       // 「戻るが届く」が無い行は、控えた戻る移動が残っていないことが前提。
       const [accepted, notified] = replies();
-      assert.equal(notified - accepted, unanswered);
+      assert.equal(accepted, notified, 'すべての通知に受理を返す');
       assert.equal(await ladder(), expected);
     });
   }
@@ -1333,10 +1322,121 @@ for (const [start, sequence] of [
   });
 }
 
-test('段の移動: 画像の拡大を閉じる途中で 401 になったら、閉じたまま戻る移動も受理も出さない', async t => {
-  const { where, events, replies, release } = await moves(t, 'image');
+test('段の移動: 画像の拡大を閉じる途中で 401 になったら、戻る移動を重ねず、待っていた移動先を URL に残す', async t => {
+  const { ui, where, events, replies, release } = await moves(t, 'image');
   for (const name of ['通知B', '401', '時間切れ']) await events[name]();
-  await release();
+  assert.equal(ui.window.location.search, `?room=${OTHER}&seq=31`);
   assert.equal(where(), 'トップ');
-  assert.deepEqual(replies(), [0, 1]);
+  // 止まった後の通知には返事をしない（Service Worker が移動先の URL で開き直す）。
+  events.通知A();
+  assert.deepEqual(replies(), [1, 2]);
+  await release();
+});
+
+// ─── Service Worker とページをつないで、通知を押す ───────────────────────────
+const SW_SOURCE = fs.readFileSync(path.join(ROOT, 'renderer', 'sw.js'), 'utf8');
+
+// clients はスマホ画面のページ役。log に focus・post・navigate・openWindow を起きた順で控える。
+function notifications(clients) {
+  const listeners = {}, log = [];
+  const self = { location: { origin: 'http://localhost' }, addEventListener: (name, listener) => { listeners[name] = listener; },
+    clients: { matchAll: async () => clients.map(client => client(log)), openWindow: async url => { log.push(`open ${url}`); } } };
+  vm.runInNewContext(SW_SOURCE, { self, URL, MessageChannel, setTimeout, clearTimeout });
+  const click = data => {
+    let done;
+    listeners.notificationclick({ notification: { data, close() {} }, waitUntil: promise => { done = promise; } });
+    return done;
+  };
+  return { log, click };
+}
+// ui の画面へメッセージを届けるページ役。ui が null なら、返事をしない古いページ。
+const client = (ui, { name = 'page', visibilityState = 'visible', navigate } = {}) => log => {
+  const page = {
+    url: 'http://localhost/', visibilityState,
+    focus: async () => { log.push(`focus ${name}`); return page; },
+    postMessage: (data, ports) => {
+      log.push(`post ${data.type}`);
+      if (!ui) return;
+      const event = new ui.window.MessageEvent('message', { data: { ...data } });
+      Object.defineProperty(event, 'ports', { value: (ports || []).map(port => ({ postMessage: reply => port.postMessage(reply) })) });
+      ui.worker.dispatchEvent(event);
+    },
+    navigate: navigate || (async url => { log.push(`navigate ${url}`); return page; }),
+  };
+  return page;
+};
+const ROOM_B = { room: { thread: OTHER, seq: 31 } };
+const URL_B = `/?room=${OTHER}&seq=31`;
+const step = ui => ui.window.history.state?.vktRoom;
+
+// 画像の拡大中の画面。戻る移動は控えて、release で届ける。
+async function viewingImage(t) {
+  const room = await moves(t, 'image');
+  return { ...room, sw: notifications([client(room.ui)]) };
+}
+
+test('通知とページ: 拡大中に相談ルーム → ペインの順に押したら、待っていた会話を開かない', async t => {
+  const { ui, where, release, sw } = await viewingImage(t);
+  await sw.click(ROOM_B);
+  await sw.click(null);
+  await settle();
+  await release();
+  assert.equal(where(), '会話A');
+  assert.deepEqual(sw.log, ['focus page', 'post vkt-open-room', 'post vkt-cancel-room', 'focus page']);
+  assert.equal(step(ui).thread, ID);
+});
+
+test('通知とページ: ペインの通知は、開き終えた会話を残す', async t => {
+  const { where, release, sw } = await viewingImage(t);
+  await sw.click(ROOM_B);
+  await release();
+  await sw.click(null);
+  await settle();
+  assert.equal(where(), '会話B');
+});
+
+test('通知とページ: 移動を待つページは開き直さず、移動は後で反映する', async t => {
+  const { where, events, release, sw } = await viewingImage(t);
+  events.閉じる();
+  await sw.click(ROOM_B);
+  // 返事を待つ時間を過ぎても、navigate() も openWindow() も出さない。
+  await new Promise(resolve => setTimeout(resolve, 600));
+  assert.deepEqual(sw.log, ['focus page', 'post vkt-open-room']);
+  await release();
+  assert.equal(where(), '会話B');
+});
+
+test('通知とページ: ページが裏にあっても、前面に出してから移動先を渡す', async t => {
+  const ui = screen(t);
+  await until(() => !ui.$('#room-card').hidden, 'カード');
+  const sw = notifications([client(ui, { visibilityState: 'hidden' })]);
+  await sw.click(ROOM_B);
+  await settle();
+  assert.deepEqual(sw.log, ['focus page', 'post vkt-open-room']);
+  assert.equal(step(ui).thread, OTHER);
+});
+
+test('通知とページ: 返事をしない古いページは、前面に出してから移動先の URL で開き直す', async () => {
+  const sw = notifications([client(null)]);
+  await sw.click(ROOM_B);
+  assert.deepEqual(sw.log, ['focus page', 'post vkt-open-room', `navigate ${URL_B}`]);
+});
+
+test('通知とページ: 先の navigate() が終わらなくても、次の通知はすぐ前面に出して処理する', async () => {
+  const urls = [];
+  const sw = notifications([client(null, { navigate: url => { urls.push(url); return new Promise(() => {}); } })]);
+  sw.click({ room: { thread: ID, seq: 31 } });
+  while (!urls.length) await settle();
+  sw.log.length = 0;
+  sw.click(ROOM_B);
+  await settle();
+  assert.equal(sw.log[0], 'focus page');
+  while (urls.length < 2) await settle();
+  assert.equal(urls[1], URL_B);
+});
+
+test('通知とページ: 対象のページが無ければ、移動先の URL で開く', async () => {
+  const sw = notifications([]);
+  await sw.click(ROOM_B);
+  assert.deepEqual(sw.log, [`open ${URL_B}`]);
 });

@@ -44,7 +44,7 @@
 
   // ─── 画面の骨組み ──────────────────────────────────────────────────────────
   var head = el("div", "mroom-head");
-  var back = button("mroom-back", "‹", function () { userBack(); });
+  var back = button("mroom-back", "‹", function () { goBack(); });
   back.setAttribute("aria-label", "戻る");
   var title = el("h2", "mroom-title");
   title.id = "room-view-title";
@@ -58,7 +58,7 @@
   var live = el("div", "mroom-sr-only");
   live.setAttribute("aria-live", "polite");
   var viewer = el("div", "mroom-viewer");
-  var viewerClose = button("mroom-button", "閉じる", function () { userBack(); });
+  var viewerClose = button("mroom-button", "閉じる", function () { goBack(); });
   var viewerImage = el("img", "mroom-viewer-image");
   var viewerState = el("div", "mroom-viewer-state");
   var viewerText = el("p", "");
@@ -86,11 +86,8 @@
   var talk = null; // 表示中の会話
   var shown = null; // いま描いている段（null はトップ）
   var notice = ""; // 一覧に 1 回だけ出す知らせ
-  var pending = null; // 次に段に着いたら開く、通知の移動先（done は開き済みで、遅れた移動の後に開き直す分）
+  var pending = null; // 戻る移動で段に着いてから開く、通知の移動先
   var moveTimer = null; // 戻る移動を出して popstate を待つ間（画面の操作を受けない間）は、null でない
-  var move = null; // 出した戻る移動で着くはずの段の目印。待つのをやめた後も、着くまで持つ
-  var late = false; // 出した戻る移動が、この後で届くかもしれない
-  var strayed = false; // 戻る移動を待つ間に、着くはずではない段に着いた
   var gone = null; // 削除済みと分かり、離れようとしている会話の ID
   var stopped = false, timer = null, running = false;
   var operated = false; // 直近の履歴の移動より後に、利用者の操作を受けた
@@ -664,13 +661,8 @@
   }
 
   // ─── 段の移動（履歴）──────────────────────────────────────────────────────
-  // 履歴の段は { vktRoom: 段, key: この段の目印, parent: 手前の段の目印 }。相談ルームを開いていない段の目印は ""。
   function currentStep() { return (history.state && history.state.vktRoom) || null; }
-  function currentKey() { return (history.state && history.state.key) || ""; }
-  function push(step) {
-    var key = Date.now().toString(36) + Math.random().toString(36).slice(2);
-    history.pushState({ vktRoom: step, key: key, parent: currentKey() }, "", "/");
-  }
+  function push(step) { history.pushState({ vktRoom: step }, "", "/"); }
   // 画面の操作で段を進める。戻る移動の途中の操作は、移る前の画面に向けたものなので受けない。
   // 受けた操作は、待っている通知の移動先より新しい。
   function go(step) {
@@ -679,39 +671,25 @@
     push(step);
     render();
   }
-  // 画面の操作の「戻る」。開き済みの通知の移動先は、もう開き直さない。
-  function userBack() {
-    if (pending && pending.done) pending = null;
-    goBack();
-  }
 
   // 戻る移動は、ここからだけ 1 段ずつ出す。移動の途中に重ねて呼ばれた分は出さない
   // （同じ画面への連打は 1 段にし、通知と削除の続きは、着いた段を見て arrive が決める）。
+  // popstate が来ないときは、画面の操作の受け付けを再開するだけにする。
   function goBack() {
     if (moveTimer !== null || stopped) return;
-    move = (history.state && history.state.parent) || "";
-    moveTimer = setTimeout(stopWaiting, MOVE_TIMEOUT);
+    moveTimer = setTimeout(function () { moveTimer = null; }, MOVE_TIMEOUT);
     history.back();
   }
-  // popstate が来ないときは、画面の操作の受け付けを再開するだけにする。履歴は書き換えない
-  // （遅れて届く戻る移動と重なると、段がずれる・重なるため）。続きは、次に段に着いたときに決める。
-  // ただし、待つ間に違う段に着いていれば、後が続かなかったので、今いる段を基準に続きを決める。
-  function stopWaiting() {
-    moveTimer = null;
-    if (!strayed) { late = true; return; }
-    strayed = false;
-    move = null;
-    arrive();
-  }
   // 段に着いたら描き、続きを決める。通知の移動先を最優先し、無ければ削除済みの会話から離れる。
-  // 端末の「進む」などで別の段にいても、今いる段を基準に決める。
   function arrive() {
+    clearTimeout(moveTimer);
+    moveTimer = null;
     render();
     if (moveTimer !== null) return; // 描画が次の戻る移動を出した（画像を開けない段）
     if (pending) {
-      var next = pending;
+      var target = pending;
       pending = null;
-      openTarget(next.target, next.accepted);
+      openTarget(target);
       return;
     }
     var step = currentStep();
@@ -734,7 +712,7 @@
     backGuard = new window.CloseWatcher();
     backGuard.onclose = function () {
       backGuard = null; // 閉じたものは使えないため、戻った後の render で作り直す
-      userBack();
+      goBack();
     };
   }
 
@@ -799,22 +777,17 @@
   }
 
   // 通知から会話（target.list は一覧）へ移る。戻る操作は、会話 → 一覧 → トップの順になるように積む。
-  // accepted は、移動先を履歴へ反映した時点で呼ぶ（先に戻る必要があるときは、戻った後）。
-  function openTarget(target, accepted) {
+  // 先に戻る必要があるときは、移動先を控えて、段に着いてから開く。後の通知が先の通知に勝つ。
+  function openTarget(target) {
     if (stopped) return;
     var step = currentStep();
     var mustGoBack = !!step && (step.view === "image" || (!!target.list && step.view === "thread"));
     if (moveTimer !== null || mustGoBack) {
-      // 後の通知が先の通知に勝つ。先の通知の受理も、後の移動先を反映した時点で返す。
-      // 返さないと、Service Worker が先の移動先の URL でページを開き直す。
-      pending = { target: target, accepted: inOrder(pending && pending.accepted, accepted) };
+      pending = target;
       goBack();
       return;
     }
-    var done = inOrder(pending && pending.accepted, accepted);
-    // 出した戻る移動が後で届くと、移動先から離れる。届いた段で開き直せるように控える。
-    pending = late || (pending && pending.done) ? { target: target, done: true } : null;
-    late = false;
+    pending = null;
     gone = null;
     if (target.list) {
       if (!step) push({ view: "list" });
@@ -823,39 +796,21 @@
       if (!step) { push({ view: "list" }); push(next); }
       else if (step.view === "list") push(next);
       else {
-        // 同じ位置の段を差し替える（目印は、位置のものを保つ）。
-        history.replaceState({ vktRoom: next, key: history.state.key, parent: history.state.parent }, "", "/");
+        history.replaceState({ vktRoom: next }, "", "/");
         // 同じ会話を開いていれば読み直して、その発言へ合わせる。
         talk = null;
       }
     }
     render();
     tick();
-    if (done) done();
   }
-  function inOrder(first, second) {
-    if (!first || !second) return first || second;
-    return function () { first(); second(); };
-  }
+  // 移動先を URL にする（形は sw.js と同じ。State.targetFromSearch で読み戻せる）。
+  function targetUrl(target) { return target.list ? "/?room=list" : "/?room=" + target.thread + "&seq=" + target.seq; }
 
   // 古い発言から末尾までスクロールしたら、既読を進める。
   scroller.addEventListener("scroll", function () { if (talk) markShown(talk); }, { passive: true });
   window.addEventListener("popstate", function () {
     operated = false;
-    var expected = move !== null && currentKey() === move;
-    if (moveTimer !== null && !expected && !strayed) {
-      // 違う段（端末の「進む」など）。出した戻る移動が続けて届くので、描くだけにして 1 回だけ待つ。
-      // ここで次の戻る移動を出すと、2 本が重なって行き過ぎる。
-      strayed = true;
-      render();
-      return;
-    }
-    // 待つのをやめた後に届いたなら、遅れていた分はこれで全部。
-    if (moveTimer === null && expected) late = false;
-    if (moveTimer !== null || expected) move = null;
-    strayed = false;
-    clearTimeout(moveTimer);
-    moveTimer = null;
     arrive();
   });
   // クリックは、タップとキーボードでのボタン操作で起きる。スクロールだけでは起きない。
@@ -865,7 +820,7 @@
   }, true);
   document.addEventListener("keydown", function (event) {
     // CloseWatcher があるときの Escape は、そちらの close で戻る（ここでも戻ると 2 段になる）。
-    if (event.key === "Escape" && !root.hidden && !backGuard) userBack();
+    if (event.key === "Escape" && !root.hidden && !backGuard) goBack();
   });
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible" && talk) markShown(talk);
@@ -873,12 +828,17 @@
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.addEventListener("message", function (event) {
       var data = event.data;
-      if (!data || data.type !== "vkt-open-room" || stopped) return;
+      if (!data || stopped) return;
+      // ペインの通知が後から押されたら、まだ開いていない移動先は開かない。
+      if (data.type === "vkt-cancel-room") { pending = null; return; }
+      if (data.type !== "vkt-open-room") return;
       var target = data.list === true ? { list: true } : State.target(data.thread, data.seq);
       if (!target) return;
+      // 受け取ったらすぐ返事をする。いつ移るかは、このページだけが決める。
+      // 返事が無いと、Service Worker はこのページを移動先の URL で開き直す。
       var port = event.ports && event.ports[0];
-      // 受理したことを返す。返事が無いと、Service Worker はこのページを移動先の URL で開き直す。
-      openTarget(target, function () { if (port) port.postMessage({ type: "vkt-open-room-accepted" }); });
+      if (port) port.postMessage({ type: "vkt-open-room-accepted" });
+      openTarget(target);
     });
     if (navigator.serviceWorker.startMessages) navigator.serviceWorker.startMessages();
   }
@@ -890,12 +850,12 @@
       clearTimeout(timer);
       syncBackGuard();
       talk = null;
+      // 受け取って、まだ開いていない移動先は URL に残し、「再読み込み」の後に開く。
+      if (pending) history.replaceState(history.state, "", targetUrl(pending));
       pending = null;
       gone = null;
       clearTimeout(moveTimer);
       moveTimer = null;
-      move = null;
-      strayed = false;
       wipe();
       setOpen(false);
     }

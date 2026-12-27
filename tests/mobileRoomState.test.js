@@ -47,7 +47,7 @@ function pageClient(url, { accepts = false, navigable = true, ...extra } = {}) {
     focus: async () => { log.focused += 1; return client; },
     postMessage: (message, ports) => {
       log.messages.push({ ...message });
-      if (accepts) ports[0].postMessage({ type: 'vkt-open-room-accepted' });
+      if (accepts && ports) ports[0].postMessage({ type: 'vkt-open-room-accepted' });
     },
     navigate: async target => { if (!navigable) throw new Error('not controlled'); log.navigated.push(target); return client; },
     log,
@@ -165,14 +165,15 @@ test('通知: 前面に出せなかったときは、受理の後でも開き直
   const fail = async () => { throw new Error('not allowed'); };
   const accepted = pageClient('/', { accepts: true });
   accepted.focus = fail;
+  // 前面に出せなかったページには、移動先を渡さない。
   const first = serviceWorker([accepted]);
   await first.click(ROOM);
-  assert.deepEqual([accepted.log.navigated, first.opened], [[], [ROOM_URL]]);
+  assert.deepEqual([accepted.log.messages, accepted.log.navigated, first.opened], [[], [], [ROOM_URL]]);
   const silent = pageClient('/');
   silent.focus = fail;
   const second = serviceWorker([silent]);
   await second.click(ROOM);
-  assert.deepEqual([silent.log.navigated, second.opened], [[ROOM_URL], [ROOM_URL]]);
+  assert.deepEqual([silent.log.messages, silent.log.navigated, second.opened], [[], [], [ROOM_URL]]);
 });
 
 test('通知: 一覧への移動も、開いているページには移動先を渡す', async () => {
@@ -211,7 +212,8 @@ test('通知: 受理の返事が無ければ移動先の URL で開き直し、�
   const uncontrolled = pageClient('/', { navigable: false });
   const second = serviceWorker([uncontrolled]);
   await second.click(ROOM);
-  assert.deepEqual([uncontrolled.log.focused, second.opened], [0, [ROOM_URL]]);
+  // 前面に出した後の openWindow() は、Chromium では拒否される。その場合も、ページは前面に出ている。
+  assert.deepEqual([uncontrolled.log.focused, second.opened], [1, [ROOM_URL]]);
 });
 
 test('通知: 対応するページが無ければ、新しく開く', async () => {
@@ -355,7 +357,8 @@ test('通知の順番: 先の通知が返事を待つ間に次を押したら、
   await turn();
   await Promise.all([first, sw.click(SECOND)]);
   assert.deepEqual(mobile.log.messages.map(m => m.seq), [2, 3]);
-  assert.deepEqual([mobile.log.navigated, mobile.log.focused, sw.opened], [[], 1, []]);
+  // どちらの通知も、前面に出すところまでは進む。
+  assert.deepEqual([mobile.log.navigated, mobile.log.focused, sw.opened], [[], 2, []]);
 });
 
 test('通知の順番: ページの一覧の取得が逆の順に終わっても、最後に押した通知だけを渡す', async () => {
@@ -374,50 +377,9 @@ test('通知の順番: ページの一覧の取得が逆の順に終わっても
   assert.equal(mobile.log.focused, 1);
 });
 
-test('通知の順番: 出した navigate() が終わっていなければ、終わってから最後の移動先を反映する', async () => {
-  const mobile = pageClient('/');
-  const navigate = controlled();
-  mobile.navigate = url => { mobile.log.navigated.push(url); return navigate.run(); };
-  const sw = serviceWorker([mobile]);
-  const first = sw.click(ROOM);
-  while (!navigate.calls.length) await new Promise(resolve => setTimeout(resolve, 20));
-  const second = sw.click(SECOND);
-  await turn();
-  assert.equal(mobile.log.messages.length, 1, '前の移動が終わるまで、次を渡さない');
-  mobile.postMessage = (message, ports) => {
-    mobile.log.messages.push({ ...message });
-    ports[0].postMessage({ type: 'vkt-open-room-accepted' });
-  };
-  navigate.calls[0].resolve(mobile);
-  await Promise.all([first, second]);
-  assert.deepEqual(mobile.log.messages.map(m => m.seq), [2, 3]);
-  assert.deepEqual([mobile.log.navigated, mobile.log.focused, sw.opened], [[ROOM_URL], 1, []]);
-});
-
-for (const [label, next, url] of [['相談ルーム', SECOND, SECOND_URL], ['ペイン', null, null]]) {
-  test(`通知の順番: 出した openWindow() が終わってから、次の${label}の通知を処理する`, async () => {
-    const windows = [], opened = [];
-    const open = controlled();
-    const sw = serviceWorker(windows, { openWindow: target => { opened.push(target); return open.run(); } });
-    const first = sw.click(ROOM);
-    await turn();
-    const second = sw.click(next);
-    await turn();
-    assert.deepEqual(opened, [ROOM_URL]);
-    const mobile = pageClient('/', { accepts: true });
-    windows.push(mobile);
-    open.calls[0].resolve(mobile);
-    await Promise.all([first, second]);
-    // 開いたページを使うため、2 つ目の画面は開かない。
-    assert.deepEqual(opened, [ROOM_URL]);
-    assert.equal(mobile.log.focused, 1);
-    assert.equal(mobile.log.messages.length, url ? 1 : 0);
-  });
-}
-
 test('通知の順番: 先の通知の focus() や navigate() が後から失敗しても、古い移動先を開かない', async () => {
   for (const method of ['focus', 'navigate']) {
-    const mobile = pageClient('/', { accepts: method === 'focus' });
+    const mobile = pageClient('/');
     const call = controlled();
     const real = mobile[method];
     mobile[method] = () => call.run();
@@ -430,15 +392,21 @@ test('通知の順番: 先の通知の focus() や navigate() が後から失敗
     call.calls[0].reject(new Error('failed'));
     await Promise.all([first, second]);
     assert.deepEqual(sw.opened, [], method);
-    assert.equal(mobile.log.focused, 1, method);
   }
 });
 
 test('通知の順番: 相談ルームとペインを続けて押したら、後から押した方だけが前面に出す', async () => {
-  for (const [label, clicks, messages] of [['相談ルーム → ペイン', [ROOM, null], 0], ['ペイン → 相談ルーム', [null, ROOM], 1]]) {
+  for (const [label, clicks, types] of [['相談ルーム → ペイン', [ROOM, null], ['vkt-cancel-room']], ['ペイン → 相談ルーム', [null, ROOM], ['vkt-open-room']]]) {
     const mobile = pageClient('/', { accepts: true });
     const sw = serviceWorker([mobile]);
     await Promise.all(clicks.map(sw.click));
-    assert.deepEqual([mobile.log.focused, mobile.log.messages.length, sw.opened], [1, messages, []], label);
+    assert.deepEqual([mobile.log.focused, mobile.log.messages.map(m => m.type), sw.opened], [1, types, []], label);
   }
+});
+
+test('通知の順番: ペインの通知の取り消しは、スマホ画面のページだけに送る', async () => {
+  const api = pageClient('/api/states');
+  const mobile = pageClient('/');
+  await serviceWorker([api, mobile]).click(null);
+  assert.deepEqual([api.log.messages, mobile.log.messages], [[], [{ type: 'vkt-cancel-room' }]]);
 });

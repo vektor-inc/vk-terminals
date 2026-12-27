@@ -1,9 +1,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { readJsonLines } = require('./resident-pane-access-cli');
 
 // 常駐エージェント同士の相談ルーム（#734）の E2E で使う偽の CLI（claude / codex）を、隔離した HOME へ置く。
 // resident-pane-access-cli.js（#732）の常駐の動きに、入力欄を足したもの。
-//   - 起動引数の MCP サーバー設定から MCP サーバーを起動し、HOME の trigger.json（{as: 常駐の名前, steps: [{tool, args}]}）の手順で、ツールを呼ぶ。結果は HOME の room-results.json。
+//   - 起動引数の MCP サーバー設定から MCP サーバーを起動し、HOME の trigger.json（{as: 常駐の名前, steps: [{tool, args}]}）の手順で、ツールを呼ぶ。結果は HOME の room-results.json（先頭の pid は、呼び出した CLI のプロセス）。
 //   - room-received.jsonl の display は、Enter の直前の入力欄の見え方（plain: そのまま・clipped: Codex の縦スクロール・folded: 1 行に折り畳み）。
 //   - 入力欄を描く（Claude Code は ❯ と罫線とフッター、Codex は › と下 2 行）。貼り付けを入力欄へ映し、Enter で受け取った文を room-received.jsonl（{name, text}）に残して欄を空にする。
 //     本物の CLI と同じく、アプリが貼り付けた文だけが入力欄に入る。偽 CLI 同士が互いのペインへ書き込むことはない。
@@ -55,7 +56,8 @@ const draw = () => {
   if (engine === 'claude') rows = rows.slice(-(total - 3));
   let out = '\\x1b[?2004h\\x1b[2J\\x1b[HFAKE-ROOM ' + name;
   // HOME に prose-waiting があるあいだは、入力欄の上に文章の問いかけを出す（アプリは「入力待ち」と判定する。選択肢や許可の確認ではない）。
-  if (asking()) out += '\\x1b[' + Math.max(2, total - 6) + ';1H続行しますか？';
+  // 入力欄が上へ伸びても重ならない行に描く（重なると問いかけの文字が入力欄の中に残り、アプリが貼り付けた文を照合できない）。
+  if (asking()) out += '\\x1b[' + Math.max(2, Math.min(total - 6, total - rows.length - 4)) + ';1H続行しますか？';
   let cursorRow; let cursorColumn;
   if (engine === 'claude') {
     const start = total - 1 - rows.length;
@@ -67,7 +69,8 @@ const draw = () => {
     cursorRow = start + rows.length - 1; cursorColumn = (rows.length === 1 ? 3 : 1) + widthOf(rows[rows.length - 1]);
   } else {
     const start = total - 2 - rows.length;
-    out += '\\x1b[' + start + ';1H› ' + rows[0];
+    // 空の入力欄には、本物の Codex と同じく薄字の案内文を出す（tests/fixtures/pane-send/codex-empty.json）。行末の空白だけでは、起動し直したあとの画面の描き直しで残らず、書きかけと読まれる。
+    out += '\\x1b[' + start + ';1H› ' + (rows.length === 1 && !rows[0] ? '\\x1b[2mAsk Codex to do anything\\x1b[22m' : rows[0]);
     if (clipped) out += '\\x1b[' + start + ';' + cols + 'H↑';
     rows.slice(1).forEach((row, i) => { out += '\\x1b[' + (start + 1 + i) + ';3H' + row; });
     out += '\\x1b[' + total + ';1H  100% context left';
@@ -112,7 +115,7 @@ async function runSteps(steps) {
   const call = (method, params) => new Promise(resolve => { const id = next++; waiting.set(id, resolve); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\\n'); });
   await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '1' } });
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\\n');
-  results.push({ tools: (await call('tools/list', {})).result.tools.map(tool => tool.name) });
+  results.push({ pid: process.pid, tools: (await call('tools/list', {})).result.tools.map(tool => tool.name) });
   for (const step of steps) {
     const reply = await call('tools/call', { name: step.tool, arguments: step.args });
     results.push({ tool: step.tool, isError: reply.result?.isError, body: reply.result ? JSON.parse(reply.result.content[0].text) : reply.error });
@@ -176,4 +179,14 @@ function seedRoom({ tmpHome, configDir }, definitions) {
   fs.writeFileSync(path.join(configDir, 'resident-agents.json'), JSON.stringify({ version: 1, agents: definitions }));
 }
 
-module.exports = { seedRoom, createInputReader };
+/**
+ * 偽 CLI の起動のうち、常駐の分。launches.jsonl には、launchAi で開く通常ペインの AI も残るため、常駐にだけ渡す指示の指定で見分ける。
+ * @param {string} tmpHome 隔離した HOME
+ * @returns {{engine: string, args: string[], pid: number}[]}
+ */
+function residentLaunches(tmpHome) {
+  return readJsonLines(path.join(tmpHome, 'launches.jsonl'))
+    .filter(item => item.args.includes('--append-system-prompt-file') || item.args.some(arg => arg.startsWith('developer_instructions=')));
+}
+
+module.exports = { seedRoom, createInputReader, residentLaunches };

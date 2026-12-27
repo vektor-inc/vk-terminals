@@ -57,7 +57,9 @@ const draw = () => {
   let out = '\\x1b[?2004h\\x1b[2J\\x1b[HFAKE-ROOM ' + name;
   // HOME に prose-waiting があるあいだは、入力欄の上に文章の問いかけを出す（アプリは「入力待ち」と判定する。選択肢や許可の確認ではない）。
   // 入力欄が上へ伸びても重ならない行に描く（重なると問いかけの文字が入力欄の中に残り、アプリが貼り付けた文を照合できない）。
-  if (asking()) out += '\\x1b[' + Math.max(2, Math.min(total - 6, total - rows.length - 4)) + ';1H続行しますか？';
+  // 本物の CLI の返答と同じく、行頭に返答の印（Claude Code は ⏺、Codex は •）を付ける。印が無いと、起動し直したあとに前の画面と描き直した画面が
+  // 並んだとき、前の画面の入力欄の案内文や書きかけが最後の利用者の発言と読まれ、問いかけが返答に数えられない（どちらが先に届くかで、結果が変わる）。
+  if (asking()) out += '\\x1b[' + Math.max(2, Math.min(total - 6, total - rows.length - 4)) + ';1H' + (engine === 'claude' ? '⏺' : '•') + ' 続行しますか？';
   let cursorRow; let cursorColumn;
   if (engine === 'claude') {
     const start = total - 1 - rows.length;

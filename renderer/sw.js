@@ -46,7 +46,8 @@ function fetchRoomNotice(ref) {
   var controller = new AbortController();
   var timer = setTimeout(function () { controller.abort(); }, ROOM_NOTICE_TIMEOUT);
   return fetch("/api/resident-room/notification?ref=" + ref, { credentials: "same-origin", cache: "no-store", signal: controller.signal })
-    .then(function (response) { return response.ok ? response.json() : null; })
+    // 使わない応答も本文は読み切る。読み残すと、通信が終わらないまま残る。
+    .then(function (response) { return response.ok ? response.json() : response.text().then(function () { return null; }); })
     .then(roomNotice)
     .catch(function () { return null; })
     .finally(function () { clearTimeout(timer); });

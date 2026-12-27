@@ -118,6 +118,13 @@ test('通知: 内容を取れないときは固定の文を 1 つ表示し、押
   }
 });
 
+test('通知: 拒否された応答も、本文を読み切る', async () => {
+  let reads = 0;
+  const sw = serviceWorker([], { request: async () => ({ ok: false, text: async () => { reads += 1; return ''; } }) });
+  await sw.push({ kind: 'room', ref: REF });
+  assert.equal(reads, 1);
+});
+
 test('通知: 参照 ID の形が違えば、問い合わせずに固定の文を表示する', async () => {
   for (const ref of [undefined, null, 1, '', 'short', `${'r'.repeat(31)}/`, { toString: null, valueOf: null }]) {
     const sw = serviceWorker([]);

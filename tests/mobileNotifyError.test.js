@@ -206,6 +206,17 @@ test('登録済みの端末で開いたとき、既存の購読だけを送り�
   assert.match(js, /if \(notifyCard\) \{\s*refreshNotifyCard\(\);\s*reconfirmPushSubscription\(\);/);
 });
 
+test('購読の再確認は、結果を使わない応答の本文も読み切る', async () => {
+  const vm = require('node:vm');
+  let reads = 0;
+  const context = vm.createContext({ getExistingPushSubscription: async () => ({ toJSON: () => ({ endpoint: 'e' }) }),
+    fetch: async () => ({ status: 200, text: async () => { reads += 1; return ''; } }),
+    ensureServiceWorkerRegistration: async () => ({}), waitForRoomNoticeWorker: async () => true });
+  vm.runInContext(extractFunctionSource(js, 'function reconfirmPushSubscription()'), context);
+  await context.reconfirmPushSubscription();
+  assert.equal(reads, 1);
+});
+
 test('「停止」は、開いたときの再確認の通信が返らなくても、解除と本体の削除へ進む', async () => {
   const vm = require('node:vm');
   const calls = [];

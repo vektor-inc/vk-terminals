@@ -157,6 +157,19 @@ for (const [route, forbid] of [
   });
 }
 
+// 本文を読み残すと、ブラウザではその通信が終わらないまま残る。
+for (const status of [401, 403]) {
+  test(`中身を使わない ${status} の応答も、本文を読み切る`, async t => {
+    const ui = screen(t);
+    await until(() => !ui.$('#room-card').hidden, 'カード');
+    ui.window.showAuthExpired = () => {};
+    let reads = 0;
+    ui.window.fetch = async () => ({ status, ok: false, text: async () => { reads += 1; return ''; } });
+    await ui.tick();
+    assert.equal(reads, 1);
+  });
+}
+
 test('403 を受けた時点で拡大画像を外す（履歴の移動を待たない）', async t => {
   const ui = screen(t);
   ui.server.thread = () => [200, withImage()];

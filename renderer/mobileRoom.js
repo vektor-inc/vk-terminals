@@ -148,15 +148,20 @@
   }
 
   // ─── 取得 ─────────────────────────────────────────────────────────────────
+  // 中身を使わない応答も、本文は読み切る。読み残すと、ブラウザではその通信が終わらないまま残る。
+  async function drain(response) {
+    try { await response.text(); } catch (_) { /* 読めなくても、状態コードでの判定は変えない */ }
+  }
   // 返す problem は offline（つながらない）・failed（読めない）・unregistered・deleted・owned-elsewhere・auth。
   async function request(path) {
     var controller = new AbortController();
     var timeout = setTimeout(function () { controller.abort(); }, TIMEOUT);
     try {
       var response = await fetch(API + path, { cache: "no-store", signal: controller.signal });
-      if (response.status === 401) return { problem: "auth" };
+      if (response.status === 401) { await drain(response); return { problem: "auth" }; }
       // 一覧・会話・過去の分のどれで分かっても、同じ後始末をする。
-      if (response.status === 403) { if (!stopped) revoke(); return { problem: "unregistered" }; }
+      // 後始末は、本文を読み終えるのを待たずに行う。
+      if (response.status === 403) { if (!stopped) revoke(); await drain(response); return { problem: "unregistered" }; }
       var data = null;
       try { data = await response.json(); } catch (error) { if (controller.signal.aborted) throw error; }
       if (response.status === 404 && data && data.error === "thread-not-found") return { problem: "deleted" };

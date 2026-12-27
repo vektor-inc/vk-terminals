@@ -343,6 +343,9 @@ function reconfirmPushSubscription() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ subscription: subscription.toJSON(), refresh: true })
+      }).then(function (response) {
+        // 結果は使わないが、本文は読み切る。読み残すと、通信が終わらないまま残る。
+        return response.text();
       });
     });
   }).catch(function () { return null; });

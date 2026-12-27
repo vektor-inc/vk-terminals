@@ -147,6 +147,8 @@ test.describe.serial('スマホ画面の相談ルーム（issue #825）', () => 
   test('古い発言への通知で開いただけでは既読にせず、末尾まで見たら既読にする', async () => {
     const { context, page } = await openPage();
     try {
+      // 初回の一覧が届くと「開いた時点の発言は既読」が保存される。保存される前に空にすると、後から上書きされる。
+      await expect.poll(() => page.evaluate(() => localStorage.getItem('vkt.mobileRoom.read'))).not.toBeNull();
       await page.evaluate(() => localStorage.setItem('vkt.mobileRoom.read', '{}'));
       await page.goto(`${base}/?room=${LONG_ID}&seq=20`);
       await expect(page.locator('.mroom-message[data-seq="20"]')).toBeFocused();

@@ -316,11 +316,13 @@
       if (result.unchanged) {
         if (wasProblem) { renderTalk(); retryThumbnails(); }
         else markShown(current);
+        recheckRecipients(current);
         return;
       }
       var known = current.opened ? new Set(current.messages.keys()) : null;
       merge(current, result.data);
       renderTalk();
+      recheckRecipients(current);
       // 返事を送った直後は、自分の発言まで見せる。
       if (current.toBottom) { current.toBottom = false; scroller.scrollTop = scroller.scrollHeight; markShown(current); }
       if (wasProblem) retryThumbnails();
@@ -330,6 +332,11 @@
       // 取得の途中で書き込みがあったら、その後の内容を取り直す。
       if (current.again) { current.again = false; if (talk === current && !stopped) refreshTalk(); }
     }
+  }
+  // 入力欄を出しているときだけ、失敗した宛先の確認をやり直す。
+  function recheckRecipients(current) {
+    var composer = composers.get(current.id);
+    if (composer && composer.node.parentNode === foot) composer.refresh();
   }
   // 返事などを送った後の読み直し。
   function reload(id, toBottom) {
@@ -602,12 +609,16 @@
   function composerFor(id) {
     var composer = composers.get(id);
     if (!composer) {
-      composer = Compose.create({ threadId: id, request: request, layout: keepBottom, announce: say, onAuth: function () { showAuthExpired(); },
+      // 送信や宛先の確認は、別の会話へ移った後に終わることがある。共有の表示と読み上げは、表示中の会話の分だけを扱う。
+      var isShown = function () { return !!talk && talk.id === id; };
+      composer = Compose.create({ threadId: id, request: request, onAuth: function () { showAuthExpired(); },
+        layout: function (change) { if (isShown()) keepBottom(change); else change(); },
+        announce: function (text) { if (isShown()) say(text); },
         // 理由の表示中に送り終えた場合は、「書いた文は残っています」を消す。
-        onSent: function () { if (draftNote.parentNode === foot) renderTalk(); reload(id, true); tick(); },
+        onSent: function () { if (isShown() && draftNote.parentNode === foot) renderTalk(); reload(id, true); tick(); },
         onUnknown: function () { reload(id); },
         // 表示中でなければ、次に開いたときの取得で削除が分かる。
-        onDeleted: function () { if (talk && talk.id === id) talkFailed(talk, "deleted"); tick(); } });
+        onDeleted: function () { if (isShown()) talkFailed(talk, "deleted"); tick(); } });
       composers.set(id, composer);
     }
     return composer;
@@ -972,6 +983,8 @@
     if (!step) listTop = 0;
     else if (from && from.view === "list" && step.view !== "list") listTop = scroller.scrollTop;
     syncBackGuard();
+    // 別の会話や一覧へ移ったら、前の会話の読み上げと返事先を持ち越さない。
+    if (!talk || !step || step.thread !== talk.id) { say(""); revealSeq = 0; }
     if (!step) {
       talk = null;
       notice = "";

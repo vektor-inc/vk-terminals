@@ -8,6 +8,7 @@
   var State = window.VKMobileRoomState;
   var PREVIEW_DELAY = 300;
   var MAX_INPUT_HEIGHT = 120;
+  var MAX_RETRY_GAP = 15; // 宛先の確認が失敗し続けるときに、次の確認まで見送る会話の更新の回数の上限
   var SEND_MESSAGES = {
     failed: "送信できませんでした。書いた文は残っています。もう一度送信してください。",
     full: "送信できませんでした。このスレッドには、これ以上記録できません。パソコンの相談ルームで新しい相談を始めてください。書いた文は残っています。",
@@ -47,6 +48,7 @@
     var attempt = null; // 直近に送った文と、その識別番号
     var uncertain = false; // 直近の送信が届いたか分からない。次に送るまで、案内を残す
     var revision = 0, previewTimer = null, hintKey = "";
+    var previewFailures = 0, retryWait = null; // retryWait が null でなければ、宛先の確認をやり直す
 
     var node = el("div", "mroom-compose");
     var to = el("div", "mroom-to");
@@ -114,22 +116,32 @@
     }
 
     // ─── 届く相手の案内 ─────────────────────────────────────────────────────
-    function updateHint(delay) {
+    function updateHint(delay, retry) {
       var text = input.value;
       // 本文も会話も変わっていなければ、確かめ直さない（案内をちらつかせない）。
       var key = JSON.stringify([text, context]);
       if (key === hintKey) return;
       hintKey = key;
+      retryWait = null;
+      if (!retry) previewFailures = 0;
       var current = ++revision;
       clearTimeout(previewTimer);
       var fixed = context.offline ? OFFLINE_HINT : State.localHint(text, context.replyCount, (context.agents || []).length);
       if (fixed !== null) { deps.layout(function () { setText(hint, fixed); }); return; }
       // 確かめ直す間は、前の本文や会話に対する案内を残さない。
-      deps.layout(function () { setText(hint, "宛先を確認しています…"); });
+      // 同じ内容のやり直しでは「確認できません」のままにする（表示を往復させない）。
+      if (!retry) deps.layout(function () { setText(hint, "宛先を確認しています…"); });
       previewTimer = setTimeout(async function () {
         var result = await deps.request("preview", { thread: deps.threadId, text: text });
         if (disposed || current !== revision) return;
         if (result.problem === "auth") { deps.onAuth(); return; }
+        if (result.data && Array.isArray(result.data.recipients)) previewFailures = 0;
+        else {
+          // 失敗は確認済みにしない。続くときは、やり直すまでの間隔を 0・1・3・7・15 回と広げる。
+          hintKey = "";
+          previewFailures += 1;
+          retryWait = Math.min(Math.pow(2, previewFailures - 1) - 1, MAX_RETRY_GAP);
+        }
         deps.layout(function () { setText(hint, State.previewHint(result.data)); });
       }, delay);
     }
@@ -197,6 +209,12 @@
         renderSend();
         renderRecipients();
         updateHint(0);
+      },
+      // 会話の取得に成功するたびに呼ぶ（変化が無い場合も）。失敗した宛先の確認だけをやり直す。
+      refresh: function () {
+        if (retryWait === null) return;
+        if (retryWait > 0) retryWait -= 1;
+        else updateHint(0, true);
       },
       // 「〇〇に返事を書く」。宛先に無ければ足して、入力欄を開く。
       writeTo: function (name) {

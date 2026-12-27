@@ -2465,3 +2465,78 @@ test('返事: 「返事を書く」で開いた場合も、吹き出しの末尾
   resize(400);
   assert.deepEqual(shown, [['mroom-bubble', 'end']]);
 });
+
+// 宛先の確認が失敗した場合。会話の取得は、rev を送ると「変化なし」を返す。
+const unchangedThread = url => (url.includes('&rev=') ? [200, { unchanged: true, rev: rev('a') }] : replyThread(url));
+const previewCount = ui => ui.writes.filter(item => item.route === 'preview').length;
+for (const [name, failure, thread] of [
+  ['503', () => [503, { error: 'unavailable' }], unchangedThread],
+  ['通信の失敗', () => { throw new Error('offline'); }, unchangedThread],
+  ['503（会話の本体が返る更新）', () => [503, { error: 'unavailable' }], replyThread],
+]) {
+  test(`返事: 宛先の確認が ${name} で一度失敗しても、次の定期更新で確かめ直す`, async t => {
+    let failed = false;
+    const ui = await openReply(t, ui => {
+      ui.server.thread = thread;
+      ui.server.write = () => {
+        if (failed) return [200, { recipients: ['ミナト'], count: 0 }];
+        failed = true;
+        return failure();
+      };
+    });
+    ui.type('@ミナト はい');
+    await until(() => hintText(ui) === '宛先を確認できません。', '失敗の案内');
+    await ui.tick();
+    await until(() => hintText(ui) === 'ミナト に届きます。', '回復した案内');
+    // 確認できた結果は、変化の無い更新では使い回す。
+    await ui.tick();
+    await ui.tick();
+    assert.equal(previewCount(ui), 2);
+  });
+}
+
+test('返事: 宛先の確認が失敗し続けるときは、やり直す間隔を広げる', async t => {
+  const ui = await openReply(t, ui => { ui.server.thread = unchangedThread; ui.server.write = () => [503, { error: 'unavailable' }]; });
+  ui.type('@ミナト はい');
+  await until(() => hintText(ui) === '宛先を確認できません。', '失敗の案内');
+  const counts = [];
+  for (let i = 0; i < 16; i += 1) {
+    await ui.tick();
+    counts.push(previewCount(ui));
+    assert.equal(hintText(ui), '宛先を確認できません。', 'やり直しで表示を往復させない');
+  }
+  assert.deepEqual(counts, [2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5]);
+});
+
+// 別の会話へ移った後に、前の会話の送信が終わる場合。
+for (const [name, answer] of [['成功', [200, { ok: true, seq: 3 }]], ['失敗', [409, { error: 'save-failed' }]]]) {
+  test(`返事: 別の会話の送信の${name}は、表示中の会話の読み上げと位置を変えない`, async t => {
+    const finish = new Map();
+    const ui = await openReply(t, ui => {
+      ui.size.content = 1000;
+      // 定期更新の描き直しで位置が動かないように、会話は「変化なし」を返す。
+      ui.server.thread = unchangedThread;
+      ui.server.write = (route, body) => (route === 'post' ? new Promise(resolve => { finish.set(body.thread, resolve); }) : [200, { recipients: [], count: 0 }]);
+    });
+    const live = ui.$('[aria-live]');
+    const first = ui.input();
+    ui.type('1 つ目の返事');
+    sendButton(ui).click();
+    assert.equal(live.textContent, '送信中');
+    ui.notify({ thread: OTHER_THREAD, seq: 1 });
+    await until(() => ui.input() && ui.input() !== first, '別の会話');
+    await settle();
+    assert.equal(live.textContent, '', '前の会話の読み上げを持ち越さない');
+    ui.type('2 つ目の返事');
+    sendButton(ui).click();
+    assert.equal(live.textContent, '送信中');
+    ui.scrollTo(460);
+    finish.get(ID)(answer);
+    await settle();
+    await settle();
+    assert.equal(live.textContent, '送信中');
+    assert.equal(ui.size.top, 460);
+    finish.get(OTHER_THREAD)([200, { ok: true, seq: 3 }]);
+    await until(() => live.textContent === '送信しました', '表示中の会話の送信の完了');
+  });
+}

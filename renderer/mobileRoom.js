@@ -978,7 +978,7 @@
     });
     // 返事を書くために範囲が縮むときは、質問の吹き出しの末尾が見える位置にする。
     var composer = talk && composers.get(talk.id);
-    var target = shrunk && revealSeq && composer && document.activeElement === composer.input && talk.nodes.get(revealSeq);
+    var target = !zoomed && shrunk && revealSeq && composer && document.activeElement === composer.input && talk.nodes.get(revealSeq);
     var bubble = target && target.node.querySelector(".mroom-bubble");
     if (bubble) bubble.scrollIntoView({ block: "end" });
   }

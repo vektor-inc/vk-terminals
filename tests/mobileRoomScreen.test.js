@@ -2555,12 +2555,25 @@ for (const [name, top, height, inset, moved] of [
 }
 
 // 拡大している間は、利用者が見ている位置を動かさない。
-test('返事: 拡大中は「返事を書く」を押しても会話を動かさない', async t => {
-  const { ui, shown } = await openQuestion(t, 900);
-  ui.window.visualViewport.scale = 2;
-  ui.$('[data-action="write"]').click();
-  assert.deepEqual(shown, []);
-});
+for (const [name, bubbleTop, operate] of [
+  ['「返事を書く」を押し', 900, ui => ui.$('[data-action="write"]').click()],
+  ['入力欄を直接押し', 200, ui => ui.input().focus()],
+]) {
+  test(`返事: 拡大中は${name}ても、その後に範囲が縮んでも会話を動かさない`, async t => {
+    const { ui, shown, resize } = await openQuestion(t, bubbleTop);
+    ui.window.visualViewport.scale = 2;
+    operate(ui);
+    assert.equal(ui.document.activeElement, ui.input());
+    assert.deepEqual(shown, [], '押した直後');
+    resize(350);
+    resize(200);
+    assert.deepEqual(shown, [], '範囲が縮んだ時点');
+    // キーボードが出たまま拡大をやめると範囲は広がる。ここでも合わせ直さない。
+    ui.window.visualViewport.scale = 1;
+    resize(400);
+    assert.deepEqual(shown, [], '拡大をやめた時点');
+  });
+}
 
 // 宛先の確認が失敗した場合。会話の取得は、rev を送ると「変化なし」を返す。
 const unchangedThread = url => (url.includes('&rev=') ? [200, { unchanged: true, rev: rev('a') }] : replyThread(url));

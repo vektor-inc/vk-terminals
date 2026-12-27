@@ -30,20 +30,24 @@
    ========================================================================== */
 body.mroom-open { overflow: hidden; }
 /* line-break は、長音や小書き文字が行の先頭に来ないようにする（中の要素にも引き継がれる）。 */
-.mroom { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; background: var(--bg); color: var(--fg); line-break: strict; }
+/* container は、キーボードで縮んだ後の画面の高さを、中の指定から参照するためのもの。 */
+.mroom { container: mroom / size; position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; background: var(--bg); color: var(--fg); line-break: strict; }
 .mroom[hidden] { display: none; }
 .mroom-head { display: flex; align-items: center; gap: 4px; min-height: 56px; padding: 6px 12px 6px 4px; border-bottom: 1px solid var(--card-border); }
 .mroom-back { flex: none; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--fg); font-size: 28px; line-height: 1; cursor: pointer; }
 /* 題は長さに上限があるため、折り返して全部を見せる。文節での改行は、対応するブラウザだけに効く。 */
 .mroom-title { flex: 1; min-width: 0; margin: 0; font-size: 16px; font-weight: 700; line-height: 1.4; overflow-wrap: anywhere; word-break: auto-phrase; }
-.mroom-banner { padding: 10px 14px; font-size: 13px; line-height: 1.6; }
+.mroom-banner { min-height: 0; overflow-y: auto; padding: 10px 14px; font-size: 13px; line-height: 1.6; }
 .mroom-banner[hidden] { display: none; }
 .mroom-banner.is-error { background: #4a1e1e; color: #ffb4b4; }
 .mroom-banner.is-info { background: #163354; color: #cfe5ff; }
 .mroom-scroll { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 10px; }
 .mroom-scroll > * { flex: none; }
-.mroom-foot { padding: 14px 12px; border-top: 1px solid var(--card-border); background: var(--card); }
+/* 見える高さが足りないときは、箱が縮んで中をスクロールする。 */
+.mroom-foot { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 12px; border-top: 1px solid var(--card-border); background: var(--card); }
 .mroom-foot[hidden] { display: none; }
+/* 入力欄がある間は、案内の帯より先に縮み、送信の行と失敗の文の 1 行分（フォーカスの枠を含む）は残す。 */
+.mroom-foot:has(.mroom-compose) { flex-shrink: 100; min-height: 82px; }
 .mroom-foot p { margin: 0; line-height: 1.5; }
 .mroom-foot-warning { font-size: 14px; color: var(--waiting); }
 .mroom-foot .mroom-foot-hint { margin-top: 8px; font-size: 12px; color: var(--muted); }
@@ -65,12 +69,24 @@ body.mroom-open { overflow: hidden; }
 .mroom-send-status { font-size: 13px; color: #ffb4b4; }
 /* 読み上げのために常に置く。文が無い間は、行の間隔を取らない。 */
 .mroom-send-status:empty { position: absolute; }
-.mroom-compose-row { display: flex; align-items: flex-end; gap: 8px; }
+/* 箱の中をスクロールしても、送信の行は全体が見える位置に残す。固定する位置は箱の内側の余白（14px）の
+   内側から数えられるため、引き戻して、フォーカスの枠の 4px だけを空ける。 */
+.mroom-compose-row { position: sticky; top: -10px; bottom: -10px; display: flex; align-items: flex-end; gap: 8px; background: var(--card); box-shadow: 0 0 0 4px var(--card); }
 /* 文字を 16px より小さくすると、iOS がフォーカスで画面を拡大する。 */
 .mroom-input { flex: 1; min-width: 0; height: 48px; min-height: 48px; max-height: 120px; padding: 11px 12px; border: 1px solid #8b949e; border-radius: 10px; background: #0d0f13; color: var(--fg); font: inherit; font-size: 16px; line-height: 1.5; resize: none; }
+/* 画面が低いときは、入力欄が広がる上限を下げる。92px は、見出しと、送信の行のほかに残す高さ。 */
+.mroom-input { max-height: max(48px, min(120px, calc(100cqh - 92px))); }
 .mroom-send { flex: none; min-width: 66px; min-height: 48px; padding: 10px 14px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent); color: #fff; font-size: 14px; font-weight: 700; line-height: 1.3; white-space: nowrap; cursor: pointer; }
 .mroom-send[aria-disabled="true"] { border-color: #606c7c; background: #2a2f37; color: #adbac7; cursor: default; }
 .mroom-hint { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+
+/* 見える高さがごく低いとき（横向きでキーボードを出したときなど）
+   ========================================================================== */
+/* 上下の内側の余白は縮まないため、送信の行の分を空ける。 */
+@container mroom (max-height: 200px) {
+  .mroom-banner,
+  .mroom-scroll { padding-block: 0; }
+}
 
 /* 読み込み中・読み込み失敗
    ========================================================================== */

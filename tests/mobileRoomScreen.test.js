@@ -2318,6 +2318,28 @@ test('返事: 送信中と送信しましたは常設の読み上げ領域に流
   assert.equal(element.hidden, false);
 });
 
+// 下部の箱が低いと、失敗の文は送信の行の裏に出る。見えていないときだけ、箱を文の先頭まで送る。
+for (const [name, statusTop, expected] of [
+  ['送信の行の裏に出たら、箱を文の先頭まで送る', 460, 156],
+  ['送信の行より上に全部見えていたら、箱を動かさない', 310, 0],
+]) {
+  test(`返事: 失敗の文が${name}`, async t => {
+    const ui = await openReply(t, ui => { ui.server.write = route => (route === 'post' ? [409, { error: 'save-failed' }] : [200, { recipients: [], count: 0 }]); });
+    // 箱は 300〜、送信の行は 360〜、文の高さは 40。
+    const rects = { 'mroom-foot': [300, 100], 'mroom-compose-row': [360, 48], 'mroom-send-status': [statusTop, 40] };
+    ui.window.Element.prototype.getBoundingClientRect = function () {
+      const [top, height] = rects[this.className] || [0, 0];
+      return { top, bottom: top + height };
+    };
+    let scrollTop = 0;
+    Object.defineProperty(ui.$('.mroom-foot'), 'scrollTop', { get: () => scrollTop, set: value => { scrollTop = value; } });
+    ui.type('お願いします');
+    sendButton(ui).click();
+    await until(() => status(ui), '失敗の文');
+    assert.equal(scrollTop, expected);
+  });
+}
+
 const hintText = ui => ui.$('.mroom-hint').textContent;
 for (const [name, change] of [
   ['宛先の状態の版だけ', body => body],

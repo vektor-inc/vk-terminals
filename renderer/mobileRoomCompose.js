@@ -72,6 +72,16 @@
 
     function setStatus(outcome) {
       deps.layout(function () { setText(status, outcome ? SEND_MESSAGES[outcome] : ""); });
+      if (outcome) revealStatus();
+    }
+    // 箱が低くて中をスクロールするときは、文が送信の行の裏や箱の外に出るため、出た時点で文の先頭を見せる。
+    // CSS は箱のスクロール位置を変えられないため、ここで動かす。見えていれば動かさない。
+    function revealStatus() {
+      var box = node.parentNode;
+      if (!box) return;
+      var view = box.getBoundingClientRect(), text = status.getBoundingClientRect();
+      if (text.top >= view.top && text.bottom <= row.getBoundingClientRect().top) return;
+      box.scrollTop += text.top - view.top - 4;
     }
     function resize() {
       deps.layout(function () {

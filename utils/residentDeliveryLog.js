@@ -6,6 +6,9 @@ const path = require('node:path');
 const { createJsonlLog } = require('./jsonlLog');
 
 const FILE_NAME = 'resident-delivery-log.jsonl';
+// 書けなかった記録を控える件数と、1 周期に書き直す件数の上限（同期の書き込みで本体を待たせない）。
+const MAX_UNWRITTEN = 200;
+const RETRY_PER_CYCLE = 20;
 // 理由はコードの形のものだけを残す（文章が混ざらないようにする）。
 const code = value => (typeof value === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(value) ? value : undefined);
 const identifier = value => (typeof value === 'string' && value ? value.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 100) : undefined);
@@ -24,11 +27,20 @@ function createResidentDeliveryLog(dataDir, { maxBytes, fsImpl, now = Date.now }
     try { return write(entry); }
     catch (error) { console.warn('resident delivery log failed:', error.message); return false; } // 記録の失敗で配達を止めない。
   };
-  // 書けなければ控える。同じ常駐・スレッドの新しい記録が起きたら、古い控えは捨てる。
+  let discarded = 0; // 上限を超えて捨てた件数。書けるようになったときに、まとめて警告する。
+  // 書けなければ控える。同じ常駐・スレッドの新しい記録が起きたら、古い控えは捨てる。上限を超えたら、古いものから捨てる。
   const once = (key, entry) => {
     const written = append(entry);
-    if (written) unwritten.delete(key); else unwritten.set(key, entry);
-    return written;
+    unwritten.delete(key);
+    if (written) return true;
+    unwritten.set(key, entry);
+    if (unwritten.size > MAX_UNWRITTEN) {
+      const [oldest, dropped] = unwritten.entries().next().value;
+      unwritten.delete(oldest);
+      if (dropped.outcome === 'resolved') pending.delete(oldest);
+      discarded += 1;
+    }
+    return false;
   };
   // 届けないと決まった・確かめられない（このあと自動では送らない）。
   const finish = outcome => (kind, resident, thread, reason, detail) => {
@@ -58,11 +70,18 @@ function createResidentDeliveryLog(dataDir, { maxBytes, fsImpl, now = Date.now }
     forget(thread) {
       for (const map of [pending, unwritten]) for (const key of map.keys()) if (key.split('\n')[2] === thread) map.delete(key);
     },
+    // 最初の失敗でこの周期を打ち切る。
     retryUnwritten() {
+      let count = 0;
       for (const [key, entry] of unwritten) {
-        if (!append(entry)) continue;
+        if (count >= RETRY_PER_CYCLE || !append(entry)) break;
+        count += 1;
         unwritten.delete(key);
         if (entry.outcome === 'resolved') pending.delete(key);
+      }
+      if (count && discarded) {
+        console.warn(`resident delivery log: discarded ${discarded} unwritten records`);
+        discarded = 0;
       }
     },
   };

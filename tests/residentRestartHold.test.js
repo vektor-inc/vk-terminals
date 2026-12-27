@@ -8,17 +8,28 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
 
-function main() {
-  const start = source.indexOf("if (req.method === 'POST' && url.pathname === '/api/set-status')");
-  const route = source.slice(start, source.indexOf("if (req.method === ", start + 20));
+const between = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from) + from.length));
+
+// 本体の受け付け・画面の保存・保持役への保存の各処理を取り出して動かす。
+function main({ window = true } = {}) {
+  const route = between("if (req.method === 'POST' && url.pathname === '/api/set-status')", 'if (req.method === ');
   const hold = source.match(/restartHold: (id => \([\s\S]*?\)),\n\s*canLaunch/)[1];
+  const save = between("ipcMain.on('terminal:save-layout'", 'function hasRecentHolderMetadata');
+  const holder = between('const acceptedWaitingByTermId', '// 通常 API の認証') + between('function normalizeHolderPane(', 'function fallbackHolderMetadata(')
+    + between('let lastPaneLayout = null;', '// 保持役を使わないペインの出力を');
   const context = { url: { pathname: '/api/set-status' }, isForbiddenOrigin: () => false, readJsonBody: (req, res, max, done) => done(req.body),
-    ptys: new Map([['5', {}]]), cachedStates: { a: { termId: '5' } }, externalWaitingByTermId: new Set(), writeStateFile() {}, getPublicPaneStates: () => [],
-    win: { isDestroyed: () => false, webContents: { send() {} } }, backgroundWork: { isRunning: () => false } };
+    ptys: new Map([['5', { isTmuxPane: true, paneId: '%1' }]]), cachedStates: { a: { termId: '5' } }, writeStateFile() {}, getPublicPaneStates: () => [],
+    win: window ? { isDestroyed: () => false, webContents: { send() {} } } : null, backgroundWork: { isRunning: () => false },
+    PANE_HOLDER: 'tmux', tmuxHolder: { active: true, socket: 's' }, isProtectedResidentPane: () => false, agentGenerations: new Map(), workPaneMark: () => null,
+    applyPaneStateToLayout: require('../utils/windowLifecycle').applyPaneStateToLayout, saved: null,
+    writePaneMetadata: (socket, value) => { context.saved = value.panes[0]; },
+    ipcMain: { on: (channel, handler) => { context.saveLayout = layout => handler({}, layout); } } };
   vm.createContext(context);
-  vm.runInContext(`function handle(req, res) { ${route} }\nvar hold = ${hold};`, context);
-  const report = waiting => context.handle({ method: 'POST', headers: {}, body: JSON.stringify({ termId: '5', waiting }) }, { writeHead() {}, end() {} });
-  return { context, report, hold: () => context.hold('5') };
+  vm.runInContext(`${holder}\n${save}\nfunction handle(req, res) { ${route} }\nvar hold = ${hold};`, context);
+  const report = (waiting, suppressWaiting) => context.handle({ method: 'POST', headers: {}, body: JSON.stringify({ termId: '5', waiting, suppressWaiting }) }, { writeHead() {}, end() {} });
+  const layout = state => context.saveLayout({ order: ['pane-1'], stashOrder: [], panes: [{ paneId: 'pane-1', termId: '5', ...state }] });
+  const stored = () => [context.saved.externalWaiting, context.saved.suppressWaiting];
+  return { context, report, layout, stored, hold: () => context.hold('5') };
 }
 
 test('入力待ちの受け付けのあとに古い画面の報告が届いても、起動し直しを止める', () => {
@@ -33,7 +44,54 @@ test('入力待ちの受け付けのあとに古い画面の報告が届いて�
   assert.equal(f.hold(), null);
 });
 
+for (const window of [true, false]) {
+  const label = window ? '画面がある間' : '画面が無い間';
+  test(`${label}に受け付けた値を、画面の保存を待たずに保持役へ保存する`, () => {
+    const f = main({ window });
+    f.layout({ suppressWaiting: true, externalWaiting: true });
+    f.report(false);
+    assert.deepEqual(f.stored(), [false, true]);
+    f.report(true);
+    assert.deepEqual(f.stored(), [true, true]);
+    f.report(true, false);
+    assert.deepEqual(f.stored(), [false, false], '抑制の指定が無いペインの入力待ちは保存しない');
+    f.report(true, true);
+    assert.deepEqual(f.stored(), [true, true]);
+  });
+
+  test(`${label}に受け付けた値は、古い画面の保存が届いても置き換わらない`, () => {
+    const f = main({ window });
+    f.layout({ suppressWaiting: false, externalWaiting: false });
+    f.report(true, true);
+    f.layout({ suppressWaiting: false, externalWaiting: false });
+    assert.deepEqual(f.stored(), [true, true]);
+    f.report(false);
+    f.layout({ suppressWaiting: true, externalWaiting: true });
+    assert.deepEqual(f.stored(), [false, true]);
+  });
+}
+
+test('受け付けたことのないペインと、指定されていない抑制は、画面の値を保存する', () => {
+  const f = main();
+  f.layout({ suppressWaiting: true, externalWaiting: true });
+  assert.deepEqual(f.stored(), [true, true]);
+  f.report(false);
+  f.layout({ suppressWaiting: false, externalWaiting: true });
+  assert.deepEqual(f.stored(), [false, false]);
+});
+
+test('画面の保存より前に受け付けた値は、最初の保存に反映する', () => {
+  const f = main();
+  f.report(true, true);
+  f.layout({});
+  assert.deepEqual(f.stored(), [true, true]);
+});
+
+test('保持役から復元した並びを覚え、画面の最初の保存より前の受け付けも保存する', () => {
+  assert.match(source, /lastPaneLayout = restored;\n\s*return \{ \.\.\.restored, /);
+});
+
 test('外部指定の入力待ちは、保持役からの復元で引き継ぎ、ペインを外すと消す', () => {
-  assert.equal(source.match(/externalWaitingByTermId\.delete\(id\)/g)?.length, source.match(/userInputRevisions\.delete\(id\)/g)?.length);
-  assert.match(source, /if \(pane\.externalWaiting === true\) externalWaitingByTermId\.add\(pane\.id\);/);
+  assert.equal(source.match(/acceptedWaitingByTermId\.delete\(id\)/g)?.length, source.match(/userInputRevisions\.delete\(id\)/g)?.length);
+  assert.match(source, /if \(pane\.externalWaiting === true\) acceptedWaitingByTermId\.set\(pane\.id, \{ externalWaiting: true, suppressWaiting: true \}\);/);
 });

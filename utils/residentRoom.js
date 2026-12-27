@@ -1223,7 +1223,10 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       if (closed || isStopped(id) || stopMark(id) !== mark) return; // 取り下げの待ちの間に停止・再開があった。この周期は見送る
       const plan = await planOf(thread, id, stops);
       if (!plan) { await repairSummary(threadId); continue; } // 索引の写しが本文と食い違っていた。本文を正として直し、次の候補へ。
-      await deliverPlan(id, threadId, plan, mark, stops);
+      // 本文と添付の確認を待つ間に、停止・削除・一時停止（再開を含む）があった計画は使わず、次の周期で作り直す。
+      if (closed || isStopped(id) || stopMark(id) !== mark) return;
+      if (deleting.has(threadId) || deleted.has(threadId) || pausedSince(threadId, candidate.pauseMark)) continue;
+      await deliverPlan(id, candidate, plan, mark, stops);
       return;
     }
   }
@@ -1238,9 +1241,14 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     }).catch(error => warn('Resident room summary:', error.message));
   }
 
-  async function deliverPlan(id, threadId, plan, mark, stops) {
+  async function deliverPlan(id, { threadId, pauseMark }, plan, mark, stops) {
     const keys = plan.items.map(entry => entry.key);
-    const pauseMark = pauseMarkOf(threadId);
+    // 見送り中にするのは、宛先が停止されておらず、計画に含めた発言が未読で残っている場合だけ。
+    const deferPlan = (reason, detail) => {
+      if (isStopped(id) || stopMark(id) !== mark) return;
+      const latest = dirty.get(threadId) || cache.get(threadId);
+      if (latest?.deliveries.some(item => keys.includes(item.key) && item.state === 'unread')) logDeferred(id, [{ threadId, pauseMark }], reason, detail);
+    };
     if (plan.nonce) {
       const previous = plan.items.find(d => d.noReply?.attempt > 1)?.noReply;
       deliveryGenerations.set(plan.nonce, previous ? (deliveryGenerations.get(previous.nonce) || 0) : Infinity);
@@ -1248,7 +1256,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     // 書き込みの前に sending として保存する。保存できなければ届けない（届いたのに記録が残らず、再起動後に二重に届くのを防ぐ）。
     pin(threadId);
     try {
-      try { await setStates(threadId, { keys, to: id, from: ['unread'], deliverableAt: () => stopMark(id), onlyIf: thread => !thread.stopped }, 'sending', { strict: true, observation: plan.nonce && responseReader ? responseReader.prepare(conversation(id), plan.nonce, now(), plan.items[0]?.noReply?.attempt || 1) : null }); } catch (error) { warn('Resident room delivery mark:', error.message); logDeferred(id, [{ threadId, pauseMark }], 'unknown', 'mark-save-failed'); return; }
+      try { await setStates(threadId, { keys, to: id, from: ['unread'], deliverableAt: () => stopMark(id), onlyIf: thread => !thread.stopped }, 'sending', { strict: true, observation: plan.nonce && responseReader ? responseReader.prepare(conversation(id), plan.nonce, now(), plan.items[0]?.noReply?.attempt || 1) : null }); } catch (error) { warn('Resident room delivery mark:', error.message); deferPlan('unknown', 'mark-save-failed'); return; }
       // 配達中の確認は、メモリの本文で行う（配達中のスレッドは、覚えておく本文から外さない）。宛先・種類・状態を本文で確かめる。終了の手続きに入ったときも、続けない。
       const stillSending = () => {
         const latest = dirty.get(threadId) || cache.get(threadId);
@@ -1258,7 +1266,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       let outcome = { status: 'unconfirmed' };
       const onSubmitted = () => { if (plan.nonce && deliveryGenerations.get(plan.nonce) === Infinity) deliveryGenerations.set(plan.nonce, ++deliveryGeneration); };
       let detail;
-      try { outcome = await deliver(id, plan.text, { shouldContinue: stillSending, onSubmitted, onDetail: value => { detail = value; } }) || outcome; } catch (error) { warn('Resident room delivery:', error.message); }
+      try { outcome = await deliver(id, plan.text, { shouldContinue: stillSending, onSubmitted, nonce: plan.nonce, onDetail: value => { detail = value; } }) || outcome; } catch (error) { warn('Resident room delivery:', error.message); }
       const finish = (state, reason) => setStates(threadId, { keys, to: id, from: ['sending'], pauseMark }, state, { reason }).catch(error => warn('Resident room delivery record:', error.message));
       if (outcome.status === 'delivered') { if (plan.nonce && deliveryGenerations.get(plan.nonce) === Infinity) onSubmitted(); await finish('delivered'); }
       else if (outcome.status === 'not-sent') {
@@ -1270,7 +1278,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
         // 停止と再開が済んでいたときは、順番待ちの中で項目ごとに判定する。停止の前に受け付けた項目だけ取り下げ、再開後に受け付けた項目は未読に戻して次の周期で届ける。
         else if (stopMark(id) !== mark || outcome.reason === 'stopped') await setStates(threadId, { keys, to: id, from: ['sending'], pauseMark, staleBelow: () => stopMark(id), otherwise: 'unread' }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room delivery record:', error.message));
         // 未読へ戻してから記録する。戻す前に一時停止などがあれば、取り下げになり、見送り中にしない。
-        else { recordWait(id, outcome.reason, [{ threadId }]); await finish('unread'); logDeferred(id, [{ threadId, pauseMark }], outcome.reason || 'not-sent', detail); }
+        else { recordWait(id, outcome.reason, [{ threadId }]); await finish('unread'); deferPlan(outcome.reason || 'not-sent', detail); }
       } else await finish('unconfirmed', 'unconfirmed');
     } finally { unpin(threadId); }
   }

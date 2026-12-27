@@ -913,7 +913,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * @param {(detail: string) => void} [onDetail] 見送った条件の内部コード（記録用。結果には載せない）
      * @returns {Promise<{status: 'delivered'|'not-sent'|'unconfirmed', reason?: string}>}
      */
-    async deliverRoomText(entry, text, shouldContinue = () => true, maxChars = 4000, onSubmitted = () => {}, onDetail = () => {}) {
+    async deliverRoomText(entry, text, shouldContinue = () => true, maxChars = 4000, onSubmitted = () => {}, onDetail = () => {}, nonce = undefined) {
       const refused = (reason, detail) => { if (detail) onDetail(detail); return { status: 'not-sent', reason }; };
       // 見守りは複数ペインの末尾20行をまとめるため、内部の呼び出し元が上限を指定する。
       const checked = normalizeDeliveryText(text, Number.isSafeInteger(maxChars) ? Math.min(maxChars, 2 * 1024 * 1024) : 4000);
@@ -949,7 +949,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
           const check = snapshotCheck(snapshot);
           if (check.reason) result = refused(check.reason, check.detail);
           else {
-            const submitted = turns.prepare(entry, checked.text);
+            const submitted = turns.prepare(entry, checked.text, nonce);
             status = await deps.deliverText({ record: { ...entry.record }, text: checked.text, snapshot, onSubmitted: () => { submitted(); onSubmitted(); },
               shouldContinue: () => !staleReason() && !entry.record.handoff && !pinned(entry) && !inputChanged() && shouldContinue() === true });
             // 書き込み前に中止したときは、中止の理由も返す（呼び出し側が、停止などをまたいだ分を届けない記録にできる）。

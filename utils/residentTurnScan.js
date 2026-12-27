@@ -32,7 +32,8 @@ function feedClaude(scan, entry) {
   if (entry.type === 'system' && entry.subtype === 'turn_duration') { scan.done = scan.ended; return; }
   if (entry.type === 'system' && entry.subtype === 'api_error') { scan.ended = false; scan.done = false; return; }
   if (entry.type === 'assistant') { scan.ended = entry.message?.stop_reason === 'end_turn'; scan.done = false; return; }
-  if (entry.type === 'user' || queued) scan.done = false; // ツールの結果・フックなどの自動の続き
+  // ツールの結果・フックなどの自動の続き。そのあとの終了の行と完了の行を、改めて待つ。
+  if (entry.type === 'user' || queued) { scan.ended = false; scan.done = false; }
 }
 
 // Codex: 送った入力を受け付けたターン（直前の task_started）の turn_id と、同じ turn_id の task_complete で完了。
@@ -52,10 +53,12 @@ function feedCodex(scan, entry) {
 }
 
 /**
- * @returns {(record: object, text: string) => ((record?: object) => boolean)|null} Enter を書いたときに呼ぶ。返した関数は、完了を確かめたら true。
+ * @param {number} [options.stepBytes] 1 回の確認で読む量
+ * @returns {(record: object, text: string, nonce?: string) => ((record?: object) => boolean)|null} Enter を書いたときに呼ぶ。nonce は、送信元が本文の区切りに入れた識別子。
+ *   返した関数は、完了を確かめたら true。その linked() は、送った文の入力を記録で見つけていれば true。
  */
 function createTurnObserver({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'),
-  codexDir = () => path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions') } = {}) {
+  codexDir = () => path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'), stepBytes = STEP_BYTES } = {}) {
   const locate = (engine, id) => engine === 'codex' ? transcript.locateCodexRollout(codexDir(), id) : transcript.locateClaudeTranscript(claudeDir(), id);
   const identityOf = stat => `${stat.dev}:${stat.ino}`;
   // Enter を書いた時点の末尾。それより前の行は、送った文と同じでも読まない。分からなければ null。
@@ -71,19 +74,18 @@ function createTurnObserver({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR ||
       return { offset: stat.size, identity: identityOf(stat), skipping: partial };
     } finally { fs.closeSync(opened.fd); }
   }
-  return (record, text) => {
+  return (record, text, nonce) => {
     const engine = record.engine === 'codex' ? 'codex' : 'claude';
-    // 相談ルームの文は、本文の区切りに送信ごとの識別子が入る。ほかの文は、全体の一致で照合する。
-    const nonce = /<<<本文 [a-f0-9]{12}/.exec(text)?.[0];
+    // 送信元が識別子を渡した文は、その区切りを含む入力と照合する。ほかの文は、全体の一致で照合する。
     const sent = squish(text);
-    const matches = input => nonce ? input.includes(nonce) : squish(input) === sent;
+    const matches = input => nonce ? input.includes(`本文 ${nonce}`) : squish(input) === sent;
     // 会話 ID が分からないまま送ると、前の会話の同じ文と区別できないため、識別子がある文だけを先頭から読む。
     const start = record.conversationId ? startOf(engine, record.conversationId) : nonce ? { offset: 0, identity: '', skipping: false } : null;
     if (!start) return null;
     const scan = { matches, chain: null, turnId: null, current: null, ended: false, done: false, closed: false, stuck: false, carry: Buffer.alloc(0), ...start };
     let conversationId = record.conversationId;
     const feed = engine === 'codex' ? feedCodex : feedClaude;
-    return (latest = record) => {
+    const completed = (latest = record) => {
       if (scan.stuck) return false;
       conversationId = conversationId || latest.conversationId;
       if (!conversationId) return false;
@@ -95,7 +97,7 @@ function createTurnObserver({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR ||
         // 記録が置き換わった・短くなった場合は、続きを確かめられない。
         if ((scan.identity && scan.identity !== identityOf(stat)) || stat.size < scan.offset) { scan.stuck = true; return false; }
         scan.identity = identityOf(stat);
-        const bytes = Buffer.alloc(Math.min(stat.size - scan.offset, STEP_BYTES));
+        const bytes = Buffer.alloc(Math.min(stat.size - scan.offset, stepBytes));
         const count = fs.readSync(fd, bytes, 0, bytes.length, scan.offset);
         scan.offset += count;
         const data = Buffer.concat([scan.carry, bytes.subarray(0, count)]);
@@ -111,7 +113,9 @@ function createTurnObserver({ claudeDir = () => process.env.CLAUDE_CONFIG_DIR ||
         return scan.done && (scan.closed || (scan.offset >= stat.size && scan.carry.length === 0));
       } finally { fs.closeSync(opened.fd); }
     };
+    completed.linked = () => !!(scan.chain || scan.turnId);
+    return completed;
   };
 }
 
-module.exports = { createTurnObserver };
+module.exports = { createTurnObserver, squish };

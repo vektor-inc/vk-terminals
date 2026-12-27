@@ -816,7 +816,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, is
     async deliverRoom(id, text, options = {}) {
       const entry = typeof id === 'string' ? entries.get(id) : null;
       if (!entry || !entry.desired || !steps) { options.onDetail?.('unregistered'); return { status: 'not-sent', reason: 'not-found' }; }
-      return steps.deliverRoomText(entry, text, options.shouldContinue, options.maxChars, options.onSubmitted, options.onDetail);
+      return steps.deliverRoomText(entry, text, options.shouldContinue, options.maxChars, options.onSubmitted, options.onDetail, options.nonce);
     },
     handoff: {
       // 定義が無くなったあとも、そのペインの CLI を終了するか所有権を手放すまで（entries から外れるまで）、入力先の判定の対象に残す。

@@ -8,6 +8,7 @@ const path = require('node:path');
 const { createResidentDeliveryLog, FILE_NAME } = require('../utils/residentDeliveryLog');
 const { createResidentRoom } = require('../utils/residentRoom');
 const { createRoomFiles } = require('../utils/residentRoomFiles');
+const { createRoomAttachments } = require('../utils/residentRoomAttachments');
 
 function setup(t, options) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-delivery-log-'));
@@ -55,6 +56,44 @@ test('リンクは辿らず、書けなくても例外を出さない', t => {
   t.mock.method(console, 'warn', () => {});
   assert.doesNotThrow(() => f.log.deferred('delivery', 'one', 'a', 'busy', 'running'));
   assert.equal(fs.readFileSync(target, 'utf8'), '');
+});
+
+// 追記の回数を数え、指定の間だけ失敗させる。
+function failingWrites() {
+  const state = { fail: true, writes: 0 };
+  return { state, fsImpl: { ...fs, writeSync: (...args) => { state.writes += 1; if (state.fail) throw new Error('disk full'); return fs.writeSync(...args); } } };
+}
+
+test('書き直しは最初の失敗でその周期を打ち切り、復旧後も 1 周期の件数を制限する', t => {
+  t.mock.method(console, 'warn', () => {});
+  const { state, fsImpl } = failingWrites();
+  const f = setup(t, { fsImpl });
+  for (let i = 0; i < 45; i++) f.log.dropped('delivery', 'one', `t${i}`, 'thread-stopped');
+  state.writes = 0;
+  f.log.retryUnwritten();
+  assert.equal(state.writes, 1);
+  state.fail = false;
+  f.log.retryUnwritten();
+  assert.equal(f.lines().length, 20);
+  f.log.retryUnwritten();
+  f.log.retryUnwritten();
+  assert.deepEqual(f.lines().map(line => line.thread), Array.from({ length: 45 }, (_, i) => `t${i}`));
+});
+
+test('控える件数には上限があり、超えた分は件数をまとめて警告する', t => {
+  const warnings = [];
+  t.mock.method(console, 'warn', message => warnings.push(String(message)));
+  const { state, fsImpl } = failingWrites();
+  const f = setup(t, { fsImpl });
+  for (let i = 0; i < 205; i++) f.log.dropped('delivery', 'one', `t${i}`, 'thread-stopped');
+  const discarded = () => warnings.filter(message => message.includes('discarded'));
+  for (let i = 0; i < 5; i++) f.log.retryUnwritten();
+  assert.deepEqual(discarded(), [], '書けない間は、周期ごとに警告しない');
+  state.fail = false;
+  for (let i = 0; i < 15; i++) f.log.retryUnwritten();
+  assert.deepEqual(discarded(), ['resident delivery log: discarded 5 unwritten records']);
+  assert.equal(f.lines().length, 200);
+  assert.equal(f.lines()[0].thread, 't5', '古いものから捨てる');
 });
 
 // 実物の相談ルームで、配達の結果ごとに記録されること。
@@ -228,6 +267,71 @@ for (const [label, options] of Object.entries(PATHS)) {
       assert.deepEqual(f.lines().filter(line => line.outcome === 'deferred'), []);
     });
   }
+}
+
+// 添付の確認（配達の文を組み立てる途中）を待つ間の操作。
+const DURING_ATTACHMENTS = {
+  '一時停止': async ({ room, thread }) => { assert.equal((await room.pause(thread)).ok, true); },
+  '一時停止して再開し、同じ宛先へ新しい発言を投稿': async ({ room, thread }) => {
+    assert.equal((await room.pause(thread)).ok, true);
+    assert.equal((await room.resume(thread)).ok, true);
+    assert.equal((await room.post({ author: { kind: 'human' }, threadId: thread, text: '@見回り役 追加です' })).ok, true);
+  },
+  '宛先を停止して再開し、同じ宛先へ新しい発言を投稿': async ({ room, thread, state }) => {
+    state.stops += 1;
+    assert.equal((await room.post({ author: { kind: 'human' }, threadId: thread, text: '@見回り役 追加です' })).ok, true);
+  },
+  'スレッドを削除': async ({ room, thread }) => { assert.equal((await room.remove(thread)).ok, true); },
+};
+for (const [label, act] of Object.entries(DURING_ATTACHMENTS)) {
+  test(`添付の確認を待つ間に${label}したら、取り下げた発言を見送り中にも配達中にもしない`, async t => {
+    const f = setup(t);
+    const wait = waiting();
+    const state = { stops: 0 };
+    const sent = [];
+    const real = createRoomAttachments(f.directory);
+    let held = false;
+    const attachments = { ...real, list: async (...args) => { if (!held) { held = true; await wait.hold(); } return real.list(...args); } };
+    const room = createResidentRoom({ files: createRoomFiles(f.directory), log: f.log, attachments, listDefinitions: () => ({ agents: [{ id: 'one', name: '見回り役' }] }),
+      isStopped: () => false, stopMark: () => state.stops, canDeliver: async () => ({ ok: true }),
+      deliver: async (id, text) => { sent.push(text); return { status: 'delivered' }; }, maxRounds: () => 10, autoPump: false, warn: () => {} });
+    t.after(() => room.close());
+    const posted = await room.post({ author: { kind: 'human' }, text: '@見回り役 お願いします' });
+    const pumping = room.pump();
+    await wait.entered;
+    await act({ room, thread: posted.thread, state });
+    wait.release();
+    await pumping;
+    assert.deepEqual(f.lines().filter(line => line.outcome === 'deferred'), []);
+    assert.deepEqual(sent, []);
+  });
+}
+
+// 配達の状態を保存する間に宛先が停止された場合。state は、保存しようとしている配達の状態。
+for (const [label, stateName, fail] of [['配達中の印の保存に失敗し、その間に', 'sending', true], ['未読へ戻す保存を待つ間に', 'unread', false]]) {
+  test(`${label}宛先が停止されたら、見送り中にしない`, async t => {
+    const f = setup(t);
+    const state = { stops: 0, sending: false };
+    const files = createRoomFiles(f.directory);
+    const save = files.save;
+    files.save = async (thread, options) => {
+      const states = thread.deliveries.map(item => item.state);
+      if (states.includes('sending')) state.sending = true;
+      if (states.includes(stateName) && (stateName !== 'unread' || state.sending)) {
+        state.stops += 1;
+        if (fail) throw new Error('disk full');
+      }
+      return save.call(files, thread, options);
+    };
+    const room = createResidentRoom({ files, log: f.log, listDefinitions: () => ({ agents: [{ id: 'one', name: '見回り役' }] }),
+      isStopped: () => false, stopMark: () => state.stops, canDeliver: async () => ({ ok: true }),
+      deliver: async () => ({ status: 'not-sent', reason: 'busy' }), maxRounds: () => 10, autoPump: false, warn: () => {} });
+    t.after(() => room.close());
+    await room.post({ author: { kind: 'human' }, text: '@見回り役 お願いします' });
+    await room.pump();
+    assert.ok(state.stops > 0);
+    assert.deepEqual(f.lines().filter(line => line.outcome === 'deferred'), []);
+  });
 }
 
 test('届いたあとの解消の記録を書けなかったときは、配達をやり直さずに次の周期で書く', async t => {

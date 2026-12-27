@@ -384,7 +384,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (!isSameProcessStart(process.lstart, result.lstart)) return false;
       // ランナーは CLI を起動する前から結果ファイルを書くため、ランナーが動いているだけでは CLI の生存とは言えない。
       // CLI（ランナーの子プロセス）が実在するときだけ true を返し、まだ見えないあいだは不明として扱う。
-      for (const candidate of processes.values()) if (candidate.ppid === result.pid) { reissuePendingAccess(owner, record.termId, before); return true; }
+      for (const candidate of processes.values()) {
+        if (candidate.ppid !== result.pid) continue;
+        // 再発行の直前に起動結果を読み直し、同じ起動がまだ終了していないときだけ進める。読めなければ、次の周期で確かめる。
+        let latest;
+        try { latest = readPrivateJson(owner.file + '.result'); } catch { return null; }
+        if (latest.token !== owner.token || latest.exited || latest.pid !== result.pid || latest.lstart !== result.lstart) return null;
+        reissuePendingAccess(owner, record.termId, before);
+        return true;
+      }
       return null;
     } catch (error) {
       if (error.code === 'ENOENT') {

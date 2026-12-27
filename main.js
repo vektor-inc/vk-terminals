@@ -816,8 +816,14 @@ const INSTANCE_ID = resolveInstanceId(process.env);
 const SEND_ENTER_SPLIT_DELAY_MS = 150;
 let residentPaneWatchStates = {};
 let cachedStates = {};  // renderer から受け取った状態キャッシュ
-// POST /api/set-status の入力待ち。cachedStates は画面の定期報告で置き換わるため、終了の直前の確認はこちらを使う（#827）。
-const externalWaitingByTermId = new Set();
+// POST /api/set-status で受け付けた入力待ちと抑制の指定（termId → 指定された項目だけ）。画面の報告は受け付けより前の値で届くことがあるため、
+// 終了の直前の確認と、保持役へ保存する値は、こちらを使う（#827）。
+const acceptedWaitingByTermId = new Map();
+function withAcceptedWaiting(layout) {
+  let next = layout;
+  for (const [termId, patch] of acceptedWaitingByTermId) next = applyPaneStateToLayout(next, termId, patch);
+  return next;
+}
 // 通常 API の認証とは分離し、ペイン送信だけに使える資格情報を起動ごとに束縛する。
 const { createPaneSender, createPaneSendBroker } = require('./utils/paneSend');
 // 本体の別の経路（POST /api/send など）が文を送っている間のペイン。paneSend は、その間のペインへは送らない（#732）。
@@ -912,7 +918,7 @@ function latestResidentDefinition(id) {
 }
 // 常駐エージェント同士の相談ルーム（#734）。保存・投稿の受付・メンションの解釈・新着の配達・往復の上限・スレッドの一時停止と削除は utils/residentRoom.js が持ち、ここでは外との境界だけを渡す。
 // 配達は、ランタイムの「いま届けてよいか」と、引き継ぎの預かった文と同じ貼り付けの経路（送信の予約つき）を使う。さらに、宛先のペインを paneSend と共有する予約で押さえ、POST /api/send と混ざらないようにする。
-async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSubmitted, onDetail }) {
+async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSubmitted, onDetail, nonce }) {
   const refused = (reason, detail) => { onDetail?.(detail); return { status: 'not-sent', reason }; };
   const termId = residentRuntime?.states().find(state => state.id === id)?.termId;
   if (!termId) return refused('starting', 'no-pane');
@@ -923,7 +929,7 @@ async function deliverResidentNotice(id, text, { shouldContinue, maxChars, onSub
   if (!release) return refused('external-send', 'pane-held');
   const imeMark = imeStarts.get(pane) || 0;
   try {
-    return await residentRuntime.deliverRoom(id, text, { maxChars, onSubmitted, onDetail, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
+    return await residentRuntime.deliverRoom(id, text, { maxChars, onSubmitted, onDetail, nonce, shouldContinue: () => !imeComposing.has(pane) && (imeStarts.get(pane) || 0) === imeMark && shouldContinue() === true });
   } finally { release(); }
 }
 let visibleResidentRoom = null;
@@ -3042,7 +3048,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
     agentLifecycles.delete(id); clearPaneBackgroundWork(id);
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id); reportedPaneSizes.delete(id);
-    launchInputQuiet.delete(id); userInputRevisions.delete(id); externalWaitingByTermId.delete(id);
+    launchInputQuiet.delete(id); userInputRevisions.delete(id); acceptedWaitingByTermId.delete(id);
     const responder = restartTrustResponders.get(id);
     if (responder) responder.dispose();
     restartTrustResponders.delete(id); paneCreationTrustWatchers.delete(id);
@@ -3198,8 +3204,8 @@ ipcMain.on('terminal:restore-ready', async (event, readyPanes) => {
   catch (error) { console.warn(`${LOG_PREFIX} holder metadata save failed:`, error); }
 });
 ipcMain.on('terminal:save-layout', (_event, layout) => {
-  lastPaneLayout = layout;
-  try { saveHolderLayout(layout); } catch (error) { console.warn(`${LOG_PREFIX} holder metadata save failed:`, error); }
+  lastPaneLayout = withAcceptedWaiting(layout);
+  try { saveHolderLayout(lastPaneLayout); } catch (error) { console.warn(`${LOG_PREFIX} holder metadata save failed:`, error); }
 });
 function hasRecentHolderMetadata(socket) {
   try { return Date.now() - fs.statSync(metadataPath(socket)).mtimeMs < 24 * 60 * 60 * 1000; }
@@ -3302,7 +3308,8 @@ ipcMain.handle('terminal:restore', async (event) => {
     panes.push({ ...normalized, ...marks, id });
     if (agent.restoreBackgroundWork) backgroundWorkTargets.push({ id, identity, generation: agent.generation });
   }
-  for (const pane of panes) if (pane.externalWaiting === true) externalWaitingByTermId.add(pane.id);
+  // 保持役へ保存される外部指定の入力待ちは、抑制を指定したペインのものだけ。
+  for (const pane of panes) if (pane.externalWaiting === true) acceptedWaitingByTermId.set(pane.id, { externalWaiting: true, suppressWaiting: true });
   // 全生存ペインの登録を終えてから復元する。ペインが指す接続情報は守り、旧世代だけを回収する。
   await restoreHolderBackgroundWork(backgroundWorkTargets, [...live.values()].map(identity => ({
     identity, generation: panes.find(pane => pane.tmuxPaneId === identity.paneId)?.generation ?? null,
@@ -3313,7 +3320,10 @@ ipcMain.handle('terminal:restore', async (event) => {
   restoredPaneCount = panes.length;
   if (panes.length) firstTerminalCreated = true;
   const ids = new Set(panes.map(pane => pane.paneId));
-  return { panes, order: (Array.isArray(metadata.order) ? metadata.order : []).filter(id => ids.has(id)), stashOrder: (Array.isArray(metadata.stashOrder) ? metadata.stashOrder : []).filter(id => ids.has(id)), focusedPaneId: ids.has(metadata.focusedPaneId) ? metadata.focusedPaneId : null, missing: metadataRejected && !panes.length ? -1 : missingSavedPaneCount(metadata.panes.length, matchedSavedCount), metadataLost: metadataRejected, holderWarning: holderWarning ? EMBEDDED_OPTIONS?.paneHolderWarning : null };
+  const restored = { panes, order: (Array.isArray(metadata.order) ? metadata.order : []).filter(id => ids.has(id)), stashOrder: (Array.isArray(metadata.stashOrder) ? metadata.stashOrder : []).filter(id => ids.has(id)), focusedPaneId: ids.has(metadata.focusedPaneId) ? metadata.focusedPaneId : null };
+  // 画面が並びを保存する前に受け付けた指定も保存できるよう、復元した並びを覚えておく。
+  lastPaneLayout = restored;
+  return { ...restored, missing: metadataRejected && !panes.length ? -1 : missingSavedPaneCount(metadata.panes.length, matchedSavedCount), metadataLost: metadataRejected, holderWarning: holderWarning ? EMBEDDED_OPTIONS?.paneHolderWarning : null };
 });
 ipcMain.on('terminal:restore-abandon', (event, ids) => {
   if (event.sender !== win?.webContents) return;
@@ -3334,7 +3344,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
     agentLifecycles.delete(id); clearPaneBackgroundWork(id, { keepFiles: true });
     conditionalTerminalInput.delete(id); silentWriteRefresher.delete(id);
     reportedScreenSnapshots.delete(id); restartAgentOperations.delete(id);
-    launchInputQuiet.delete(id); userInputRevisions.delete(id); externalWaitingByTermId.delete(id);
+    launchInputQuiet.delete(id); userInputRevisions.delete(id); acceptedWaitingByTermId.delete(id);
     tmuxHolder?.panes.delete(pane.paneId);
   }
   restoredPaneCount = [...ptys.values()].filter(pane => pane.isTmuxPane).length;
@@ -3999,7 +4009,7 @@ function killPane(id) {
     reportedScreenSnapshots.delete(id);
     restartAgentOperations.delete(id);
     reportedPaneSizes.delete(id);
-    launchInputQuiet.delete(id); userInputRevisions.delete(id); externalWaitingByTermId.delete(id);
+    launchInputQuiet.delete(id); userInputRevisions.delete(id); acceptedWaitingByTermId.delete(id);
     // ptyProcess.onExit 側でも同じ後始末をするが、ここで管理している Map と食い違わない
     // よう、削除する Map を揃えておく（安藤の指摘・LOW-F）。
     const restartTrustResponder = restartTrustResponders.get(id);
@@ -4271,7 +4281,7 @@ function startResidents() {
     // 常駐へ送った文の応答が終わったかを、会話の記録で確かめる。
     observeTurn: require('./utils/residentTurnScan').createTurnObserver(),
     // 端末の出力を伴わずに変わる状態は、本体の最新の値で、CLI を終了する直前にも確かめる。
-    restartHold: id => (externalWaitingByTermId.has(String(id)) ? 'external'
+    restartHold: id => (acceptedWaitingByTermId.get(String(id))?.externalWaiting ? 'external'
       : backgroundWork.isRunning(id) ? 'background-work' : null),
     canLaunch: () => !!win && !win.isDestroyed(),
     screen: requestPaneScreen,
@@ -5685,21 +5695,18 @@ function startHttpApi() {
           }
           const waiting = parsed.waiting;
           const patch = { externalWaiting: waiting };
-          if (waiting) externalWaitingByTermId.add(termId); else externalWaitingByTermId.delete(termId);
           if (Object.hasOwn(parsed, 'suppressWaiting')) patch.suppressWaiting = parsed.suppressWaiting;
+          acceptedWaitingByTermId.set(termId, { ...acceptedWaitingByTermId.get(termId), ...patch });
           // 画面の定期報告を待たず、公開 API と状態ファイルにも指定を反映する。
           for (const state of Object.values(cachedStates)) {
             if (String(state.termId) === termId) Object.assign(state, patch);
           }
           writeStateFile(JSON.stringify({ updatedAt: new Date().toISOString(), terminals: getPublicPaneStates() }, null, 2));
-          if (win && !win.isDestroyed()) {
-            win.webContents.send('terminal:set-status', termId, waiting, parsed.suppressWaiting);
-          } else {
-            // ウィンドウを閉じている間は、作り直したウィンドウへ戻す並びの記録へ反映する（issue #649）。
-            lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, termId, patch);
-            try { saveHolderLayout(lastPaneLayout); }
-            catch (error) { console.warn(`${LOG_PREFIX} holder metadata save failed:`, error); }
-          }
+          if (win && !win.isDestroyed()) win.webContents.send('terminal:set-status', termId, waiting, parsed.suppressWaiting);
+          // 画面の保存を待たず、作り直したウィンドウへ戻す並びの記録（issue #649）と保持役へ反映する。
+          lastPaneLayout = applyPaneStateToLayout(lastPaneLayout, termId, patch);
+          try { saveHolderLayout(lastPaneLayout); }
+          catch (error) { console.warn(`${LOG_PREFIX} holder metadata save failed:`, error); }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, termId, waiting }));
         } catch (e) {

@@ -43,7 +43,7 @@ function machine(t) {
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const sockets = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-'));
   t.after(() => fs.rmSync(sockets, { recursive: true, force: true }));
-  const m = { base, sockets, panes: new Map(), screen: 'idle', restarts: 0, delivered: [], agent: AGENT, ime: 0, input: 0, hold: null, turnDone: false, submit: true, pending: [], clock: 0 };
+  const m = { base, sockets, panes: new Map(), screen: 'idle', restarts: 0, delivered: [], agent: AGENT, ime: 0, input: 0, hold: null, turnDone: false, submit: true, pending: [], observed: [], clock: 0 };
   m.ticketDirectory = path.join(base, 'resident-agents');
   m.ticket = () => path.join(m.ticketDirectory, fs.readdirSync(m.ticketDirectory).find(name => name.endsWith('.launch')));
   m.log = () => {
@@ -107,7 +107,7 @@ async function app(t, m) {
     } });
   const log = createResidentDeliveryLog(m.base);
   runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => m.agent, now: () => Date.now() + m.clock,
-    restartHold: () => m.hold, observeTurn: () => () => m.turnDone,
+    restartHold: () => m.hold, observeTurn: (record, text, nonce) => { m.observed.push(nonce); return () => m.turnDone; },
     screen: async () => screenOf(m.screen), isScreenCurrent: () => true,
     handoff: { measure: async () => ({ percent: 1 }), threshold: () => 90, removeSummaries() {}, userInputRevision: () => m.input,
       humanInput: { mark: () => m.ime, changedSince: (id, mark) => m.ime !== mark },
@@ -116,7 +116,7 @@ async function app(t, m) {
   adapter.setRuntime(runtime);
   room = createResidentRoom({ files: createRoomFiles(m.base), log, listDefinitions: () => ({ agents: [{ id: m.agent.id, name: m.agent.name }] }),
     isStopped: id => runtime.isStopped(id), stopMark: id => runtime.stopRevision(id), canDeliver: (id, options) => runtime.canDeliver(id, options),
-    deliver: (id, text, options) => runtime.deliverRoom(id, text, options), maxRounds: () => 10, autoPump: false, warn: () => {} });
+    deliver: (id, text, options) => { m.nonce = options.nonce; return runtime.deliverRoom(id, text, options); }, maxRounds: () => 10, autoPump: false, warn: () => {} });
   const call = async (name, args = {}, accessFile = m.ticket() + '.access') => {
     const reply = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, accessFile);
     return { isError: reply.result.isError, text: reply.result.content[0].text };
@@ -362,6 +362,13 @@ for (const [label, submit] of Object.entries(SUBMISSIONS)) {
   });
 }
 
+test('#827 相談ルームの配達の識別子は、送信元から応答の観測へ渡す', async t => {
+  const f = await waitingToRestart(t);
+  await SUBMISSIONS['相談ルームの発言'](f);
+  assert.match(f.m.nonce, /^[a-f0-9]{12}$/);
+  assert.deepEqual(f.m.observed, [f.m.nonce]);
+});
+
 test('#827 応答の完了を観測できないときも、上限を超えたら起動し直す', async t => {
   const f = await waitingToRestart(t);
   await SUBMISSIONS['相談ルームの発言'](f);
@@ -469,10 +476,18 @@ test('#827 失敗が上限に達しても、同じ CLI の生存を確かめた�
   assert.equal(m.restarts, 0);
 });
 
+function editResult(m, edit) {
+  const file = m.ticket() + '.result';
+  fs.writeFileSync(file, JSON.stringify(edit(JSON.parse(fs.readFileSync(file, 'utf8')))), { mode: 0o600 });
+}
 const STILL_HELD = {
   'CLI が終了している': m => { const file = m.ticket() + '.result'; fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), exited: true }), { mode: 0o600 }); },
   '生存を確かめられない': m => { m.processes = new Map([[4242, { pid: 4242, ppid: 1, lstart: LSTART }]]); },
   '持ち主のペインが変わった': m => { m.onListProcesses = () => { m.panes.set('5', { ...m.panes.get('5') }); }; },
+  'プロセス一覧の取得中に CLI が終了する': m => { m.onListProcesses = () => editResult(m, result => ({ ...result, exited: true })); },
+  'プロセス一覧の取得中に起動結果が読めなくなる': m => { m.onListProcesses = () => fs.writeFileSync(m.ticket() + '.result', '{', { mode: 0o600 }); },
+  'プロセス一覧の取得中に起動結果の PID が変わる': m => { m.onListProcesses = () => editResult(m, result => ({ ...result, pid: 5000 })); },
+  'プロセス一覧の取得中に起動結果の持ち主が変わる': m => { m.onListProcesses = () => editResult(m, result => ({ ...result, token: 'other' })); },
 };
 for (const [label, change] of Object.entries(STILL_HELD)) {
   test(`#827 失敗が上限に達したあと、${label}ときは、保留を解かない`, async t => {

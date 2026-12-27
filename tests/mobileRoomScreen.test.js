@@ -48,11 +48,13 @@ function screen(t, { height = 500, content = 500, closeWatcher = false, search =
   const { window } = dom;
   const { document } = window;
   t.after(() => window.close());
-  const size = { height, content, top: 0 };
+  // extra は、描き直しで増減する要素の高さ。content に足して中身の高さにする。
+  const size = { height, content, top: 0, extra: () => 0 };
+  const scrollHeight = () => size.content + size.extra();
   Object.defineProperties(window.HTMLElement.prototype, {
     clientHeight: { configurable: true, get: () => size.height },
-    scrollHeight: { configurable: true, get: () => size.content },
-    scrollTop: { configurable: true, get: () => size.top, set: value => { size.top = Math.max(0, Math.min(value, size.content - size.height)); } },
+    scrollHeight: { configurable: true, get: scrollHeight },
+    scrollTop: { configurable: true, get: () => size.top, set: value => { size.top = Math.max(0, Math.min(value, scrollHeight() - size.height)); } },
   });
   window.Element.prototype.scrollIntoView = () => {};
   // list・thread は、最初の取得から返したい応答があるときに渡す。
@@ -554,15 +556,17 @@ test('「さらに前を読み込む」で基準の発言が差し替わって�
 function olderLayout(ui) {
   layout(ui);
   const messageRect = ui.window.Element.prototype.getBoundingClientRect;
+  const errorHeight = () => (ui.$('.mroom-older-error') ? 38 : 0);
+  ui.size.extra = errorHeight;
   ui.window.Element.prototype.getBoundingClientRect = function () {
     if (this.classList.contains('mroom-older')) return { top: 10 - ui.size.top, bottom: 54 - ui.size.top };
     const rect = messageRect.call(this);
-    const shift = this.dataset.seq && ui.$('.mroom-older-error') ? 38 : 0;
+    const shift = this.dataset.seq ? errorHeight() : 0;
     return { top: rect.top + shift, bottom: rect.bottom + shift };
   };
 }
-async function failedOlder(t, content) {
-  const ui = screen(t, { content });
+async function failedOlder(t, content, height) {
+  const ui = screen(t, { content, height });
   olderLayout(ui);
   const messages = [message(31, 'あ'.repeat(300)), message(32, 'い'.repeat(300))];
   ui.server.list = () => [200, threadList(32)];
@@ -601,6 +605,20 @@ test('過去の分を待つ間に下へ読み進めていたら、失敗して�
   assert.ok(ui.$('.mroom-older-error'));
   assert.equal(anchorTop(ui, 31), before);
 });
+
+// 中身 700px・表示 200px。末尾の 48px 以内は、失敗していなければ末尾へ付いていく範囲。
+for (const [name, rest] of [['末尾の 40px 手前', 40], ['ちょうど末尾', 0]]) {
+  test(`過去の分を待つ間に${name}まで読み進めていたら、失敗しても読んでいる位置を動かさない`, async t => {
+    const { ui, fail } = await failedOlder(t, 700, 200);
+    ui.scrollTo(0);
+    fail();
+    ui.scrollTo(500 - rest);
+    const before = anchorTop(ui, 32);
+    await olderIdle(ui);
+    assert.ok(ui.$('.mroom-older-error'));
+    assert.equal(anchorTop(ui, 32), before);
+  });
+}
 
 // ─── 操作を受ける前の端末の「戻る」（issue #825）──────────────────────────
 const closed = async (ui, expected) => {

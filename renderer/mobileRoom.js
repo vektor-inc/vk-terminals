@@ -671,14 +671,17 @@
     if (!current.opened) {
       current.opened = true;
       positionOpened(current, messages, unreadSeq);
-    } else if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
-    else if (anchor) {
+    } else if (olderJustFailed && olderShown) {
+      // 失敗の文が増えた分の位置の補正で、押し直すボタンが隠れないように先頭へ戻す。
+      scroller.scrollTop = 0;
+    } else if (nearBottom && !olderJustFailed) {
+      // 失敗の直後は末尾の近くでも付いていかず、次の枝で読んでいる発言の位置を保つ。
+      scroller.scrollTop = scroller.scrollHeight;
+    } else if (anchor) {
       // 基準の発言も描き直しで要素が替わるため、番号で今の要素を取り直して、ずれを戻す。
       var held = current.nodes.get(anchorSeq);
       if (held && held.node.isConnected) scroller.scrollTop += held.node.getBoundingClientRect().top - anchorTop;
     }
-    // 失敗の文が増えた分の位置の補正で、押し直すボタンが隠れないようにする。下へ読み進めていた場合は動かさない。
-    if (olderJustFailed && olderShown) scroller.scrollTop = 0;
     markShown(current);
   }
 

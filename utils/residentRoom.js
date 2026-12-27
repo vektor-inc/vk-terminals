@@ -1270,7 +1270,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     let outcome = { status: 'unconfirmed' };
     const onSubmitted = () => { if (plan.nonce && deliveryGenerations.get(plan.nonce) === Infinity) deliveryGenerations.set(plan.nonce, ++deliveryGeneration); };
     let detail;
-    try { outcome = await deliver(id, plan.text, { shouldContinue: stillSending, onSubmitted, onDetail: value => { detail = value; } }) || outcome; } catch (error) { warn('Resident room delivery:', error.message); }
+    let loggedReason; // 配達の結果の理由と記録する理由が違うときだけ渡される。
+    try { outcome = await deliver(id, plan.text, { shouldContinue: stillSending, onSubmitted, onDetail: (value, reason) => { detail = value; loggedReason = reason; } }) || outcome; } catch (error) { warn('Resident room delivery:', error.message); }
     const finish = (state, reason) => setStates(threadId, { keys, to: id, from: ['sending'], pauseMark }, state, { reason }).catch(error => warn('Resident room delivery record:', error.message));
     if (outcome.status === 'delivered') { if (plan.nonce && deliveryGenerations.get(plan.nonce) === Infinity) onSubmitted(); await finish('delivered'); }
     else if (outcome.status === 'not-sent') {
@@ -1282,7 +1283,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       // 停止と再開が済んでいたときは、順番待ちの中で項目ごとに判定する。停止の前に受け付けた項目だけ取り下げ、再開後に受け付けた項目は未読に戻して次の周期で届ける。
       else if (stopMark(id) !== mark || outcome.reason === 'stopped') await setStates(threadId, { keys, to: id, from: ['sending'], pauseMark, staleBelow: () => stopMark(id), otherwise: 'unread' }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room delivery record:', error.message));
       // 未読へ戻してから記録する。戻す前に一時停止などがあれば、取り下げになり、見送り中にしない。
-      else { recordWait(id, outcome.reason, [{ threadId }]); await finish('unread'); logDeferred(id, mark, [{ threadId, pauseMark, keys }], detail === 'access-changed' ? 'unknown' : outcome.reason || 'not-sent', detail); }
+      else { recordWait(id, outcome.reason, [{ threadId }]); await finish('unread'); logDeferred(id, mark, [{ threadId, pauseMark, keys }], loggedReason || (detail === 'access-changed' ? 'unknown' : outcome.reason || 'not-sent'), detail); }
     } else await finish('unconfirmed', 'unconfirmed');
   }
 

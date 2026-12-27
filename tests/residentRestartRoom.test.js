@@ -112,7 +112,7 @@ async function app(t, m) {
     handoff: { measure: async () => ({ percent: 1 }), threshold: () => 90, removeSummaries() {}, userInputRevision: () => m.input,
       humanInput: { mark: () => m.ime, changedSince: (id, mark) => m.ime !== mark },
       pending: { list: () => m.pending, setState() {}, remove: () => { m.pending = []; } },
-      deliverText: async ({ text, onSubmitted, shouldContinue }) => { if (!m.submit) return 'not-sent'; if (m.onPaste) { m.onPaste(); if (!shouldContinue()) return 'not-sent'; } m.delivered.push(text); onSubmitted?.(); return 'delivered'; } } });
+      deliverText: async ({ text, onSubmitted, shouldContinue }) => { if (!m.submit) return 'not-sent'; if (m.onPaste) { m.onPaste(); if (!shouldContinue()) { m.onCleanup?.(); return 'not-sent'; } } m.delivered.push(text); onSubmitted?.(); return 'delivered'; } } });
   adapter.setRuntime(runtime);
   room = createResidentRoom({ files: createRoomFiles(m.base), log, listDefinitions: () => ({ agents: [{ id: m.agent.id, name: m.agent.name }] }),
     isStopped: id => runtime.isStopped(id), stopMark: id => runtime.stopRevision(id), canDeliver: (id, options) => runtime.canDeliver(id, options),
@@ -859,5 +859,30 @@ for (const [stage, label, change, reason, detail] of [
     await second.runtime.tick();
     await second.room.pump();
     assert.equal(m.delivered.length, 1, '次の周期で届く');
+  });
+}
+
+// 貼り付けを中止したあとの後片付けを待つ間に状況が変わっても、配達ログの理由は、中止を決めた時点のもののままにする。
+const typeByUser = ({ m }) => { m.input += 1; };
+const revertDefinition = ({ m }) => { m.agent = AGENT; };
+for (const [label, cause, during, reason, detail] of [
+  ['受け付けの停止で中止し、後片付け中に定義を編集する', holdAccess, editDefinition, 'unknown', 'access-changed'],
+  ['定義の編集で中止し、後片付け中に定義を元へ戻す', editDefinition, revertDefinition, 'definition-changed', 'paste-aborted'],
+  ['利用者の入力で中止し、後片付け中に受け付けが止まる', typeByUser, holdAccess, 'input-not-empty', 'paste-aborted'],
+]) {
+  test(`#827 ${label}ときの配達ログは、中止した時点の理由のまま`, async t => {
+    const context = await reissued(t);
+    const { m, second } = context;
+    m.screen = 'idle';
+    const posted = await mention(second);
+    const logged = m.log().length;
+    m.onPaste = () => { m.onPaste = () => {}; cause(context); };
+    m.onCleanup = () => during(context);
+    await second.room.pump();
+    assert.equal(m.delivered.length, 0);
+    assert.deepEqual(m.log().slice(logged).map(line => [line.kind, line.outcome, line.reason, line.detail]), [['delivery', 'deferred', reason, detail]]);
+    const [delivery] = (await second.room.readFull(posted.thread)).thread.deliveries;
+    assert.equal(delivery.state, 'unread');
+    assert.equal(delivery.waitReason, Delay.reasonOf('definition-changed')); // 画面へ渡す理由は変えない。
   });
 }

@@ -910,7 +910,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * @param {() => boolean} shouldContinue 本文を書く直前と Enter の直前に確かめる、続けてよいか（スレッドの停止など、呼び出し側の事情）
      * @param {number} [maxChars] 内部で組み立てた配達文の文字数上限（最大 2 Mi 文字）
      * @param {() => void} [onSubmitted] Enter を書いたとき
-     * @param {(detail: string) => void} [onDetail] 見送った条件の内部コード（記録用。結果には載せない）
+     * @param {(detail: string, logReason?: string) => void} [onDetail] 見送った条件の内部コード（記録用。結果には載せない）。貼り付けの中止では、中止を決めた時点の記録用の理由も渡す
      * @returns {Promise<{status: 'delivered'|'not-sent'|'unconfirmed', reason?: string}>}
      */
     async deliverRoomText(entry, text, shouldContinue = () => true, maxChars = 4000, onSubmitted = () => {}, onDetail = () => {}) {
@@ -952,10 +952,22 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
           if (check.reason) result = refused(check.reason, check.detail);
           else {
             const submitted = turns.prepare(entry);
+            // 中止の後片付けを待つ間に状況が変わるため、配達ログの理由は、最初に続けないと判断した時点で控える。
+            let abortLog = null;
+            const abortCause = () => {
+              const stale = staleReason();
+              if (stale === 'definition-changed') {
+                const detail = accessDetail('paste-aborted');
+                return { reason: detail === 'access-changed' ? 'unknown' : stale, detail };
+              }
+              const reason = stale || (entry.record.handoff || pinned(entry) ? 'handoff' : inputChanged() ? 'input-not-empty' : shouldContinue() !== true ? 'not-sent' : null);
+              return reason && { reason, detail: 'paste-aborted' };
+            };
             status = await deps.deliverText({ record: { ...entry.record }, text: checked.text, snapshot, onSubmitted: () => { submitted(); onSubmitted(); },
-              shouldContinue: () => !staleReason() && !entry.record.handoff && !pinned(entry) && !inputChanged() && shouldContinue() === true });
+              shouldContinue: () => { const cause = abortCause(); abortLog = abortLog || cause; return !cause; } });
             // 書き込み前に中止したときは、中止の理由も返す（呼び出し側が、停止などをまたいだ分を届けない記録にできる）。
-            if (status === 'not-sent') onDetail(staleReason() === 'definition-changed' ? accessDetail('paste-aborted') : 'paste-aborted');
+            // 続けない判断をせずに断られた（貼り付けた文を照合できないなど）ときは、後片付け中の変化を理由にしない。
+            if (status === 'not-sent') onDetail(abortLog?.detail || 'paste-aborted', abortLog?.reason || 'not-sent');
             result = status === 'not-sent' ? { status, ...(staleReason() ? { reason: staleReason() } : entry.record.handoff || pinned(entry) ? { reason: 'handoff' } : inputChanged() ? { reason: 'input-not-empty' } : {}) } : { status };
           }
         }

@@ -780,14 +780,19 @@ test('#827 受け付けを止めたら認可の改訂番号を 1 回だけ進め
   await useAllTools(second);
 });
 
-for (const [label, broken] of [['起動結果が読めない', '{'], ['起動結果の持ち主が違う', null]]) {
+for (const [label, broken] of [
+  ['起動結果が読めない', () => '{'],
+  ['起動結果の持ち主が違う', result => JSON.stringify({ ...result, token: 'other' })],
+  ['起動結果に終了の印がある', result => JSON.stringify({ ...result, exited: true })],
+  ['起動結果の持ち主が違い終了の印もある', result => JSON.stringify({ ...result, token: 'other', exited: true })],
+]) {
   test(`#827 要求の確認で${label}ために受け付けを止めたら、認可の改訂番号を 1 回だけ進める`, async t => {
     const { m, second, who } = await reissued(t);
     const before = second.runtime.paneAccessEpoch(who, { definition: AGENT });
     const file = m.ticket() + '.result';
     const saved = fs.readFileSync(file, 'utf8');
     const posted = await postAcross(second, m, async () => {
-      fs.writeFileSync(file, broken ?? JSON.stringify({ ...JSON.parse(saved), token: 'other' }), { mode: 0o600 });
+      fs.writeFileSync(file, broken(JSON.parse(saved)), { mode: 0o600 });
       assert.equal(second.adapter.paneOf(who), null);
       assert.equal(second.adapter.paneOf(who), null);
       assert.equal(second.runtime.paneAccessEpoch(who, { definition: AGENT }), before + 1);

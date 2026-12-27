@@ -493,12 +493,11 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         // ランナーが CLI の終了を記録した起動は、ペインと持ち主のトークンが残っていても使えない。
         let result = null;
         try { result = readResult(owner); } catch (_) { /* まだ書かれていない・読めない */ }
-        if (result?.exited) return null;
-        // 生存確認の印がある起動は、最後の確認が true の間だけ受け付ける。起動結果を確かめられなければ受け付けを止め、次の生存確認が true になれば戻す。
+        // 生存確認の印がある起動は、最後の確認が true の間だけ受け付ける。起動結果を確かめられないか、終了の記録があれば受け付けを止め、次の生存確認が true になれば戻す。
         if (owner.live !== undefined) {
-          if (result?.token !== owner.token) suspendAccess(owner, termId);
+          if (result?.token !== owner.token || result.exited) suspendAccess(owner, termId);
           if (!owner.live) return null;
-        }
+        } else if (result?.exited) return null;
         return termId;
       }
       return null;

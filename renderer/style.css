@@ -3155,19 +3155,21 @@ button.sidebar-section-header:hover {
 }
 .widget-control {
   display: grid;
-  /* ラベル列はラベル自身の width: 13ch で決まる（下記）。全行が同じ幅になるため
+  /* ラベル列はラベル自身の width: 9em で決まる（下記）。全行が同じ幅になるため
      select 列の左端がそろう。 */
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: 8px;
 }
 .widget-control-label {
-  /* 13ch はラベル自身のフォント（11px / 600）で解決されるため、文字サイズを変えれば
+  /* 9em はラベル自身の文字サイズ（11px）で解決されるため、文字サイズを変えれば
      欄幅も一緒に追従する（issue #470: 「/code-review」が旧 68px 決め打ちに収まらず
-     折り返していたための対応）。固定長を維持する（max-content 等の中身依存にしない）のは、
+     折り返していたための対応）。ch は使わない。ch は数字「0」の幅が基準でフォントに
+     よって変わる一方、全角文字の幅は約 1em のままなので、0 が狭いフォントでは
+     「UI テスト（麗美）」が2行に割れる。固定長を維持する（max-content 等の中身依存にしない）のは、
      .widget-control が項目ごとに独立した <label> として生成され、中身依存にすると
      行ごとに欄幅が変わり select 列の左端が揃わなくなるため。 */
-  width: 13ch;
+  width: 9em;
   color: #8b949e;
   font-size: 11px;
   font-weight: 600;

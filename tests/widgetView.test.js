@@ -1558,6 +1558,65 @@ test('render: mainEngine の変更は保存時に set-main-engine のコマン�
   await new Promise((resolve) => setTimeout(resolve, 60));
 });
 
+// レビュー欄に UI テスト（reviewE2e）と、渡された場合のみ全件 E2E を持つタスクを開き、skip を選んで保存する。
+async function saveReviewE2eSkip({ uiLabel, withFull, field }) {
+  const reviewControl = (name, label, action) => ({
+    type: 'select', field: name, label, current: 'auto',
+    section: { id: 'review', label: 'レビュー' },
+    options: [
+      { value: 'auto', label: '自動' },
+      { value: 'skip', label: 'スキップする', command: { action, taskId: '10', to: 'skip', expected: 'auto' } },
+    ],
+  });
+  const widget = sanitized([{ id: 'ready', label: '実行待ち', tone: 'info', items: [{
+    id: '10', title: 'T', editable: true,
+    controls: [
+      reviewControl('reviewE2e', uiLabel, 'set-review-e2e'),
+      ...(withFull ? [reviewControl('reviewE2eFull', '全件 E2E', 'set-review-e2e-full')] : []),
+    ],
+  }] }]);
+  const sent = [];
+  const { groupsEl, view } = makeView({
+    sendCommand: async (cmd) => { sent.push(cmd); return { ok: true }; },
+    pendingTimeoutMs: 40,
+    pendingErrorTimeoutMs: 40,
+  });
+  view.render(widget, { now: Date.parse('2026-07-21T00:00:10.000Z') });
+  groupsEl.querySelectorAll((el) => el.classList.contains('task-item-edit'))[0].dispatch('click');
+  view.render(widget, { now: Date.parse('2026-07-21T00:00:10.000Z') });
+
+  const labels = groupsEl.querySelectorAll((el) => el.classList.contains('widget-control-label')).map((el) => el.textContent);
+  const select = groupsEl.querySelectorAll((el) => el.tagName === 'SELECT').find((el) => el.dataset.field === field);
+  select.value = 'skip';
+  select.dispatch('change');
+  groupsEl.querySelectorAll((el) => el.classList.contains('task-edit-save'))[0].dispatch('click');
+  await Promise.resolve();
+
+  // 反映待ちのタイムアウトを発火させてタイマーを片付ける。
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  return { labels, sent };
+}
+
+test('render: 全件 E2E を表示し、選んだ値を set-review-e2e-full の操作として保存する', async () => {
+  const { labels, sent } = await saveReviewE2eSkip({ uiLabel: 'UI テスト（麗美）', withFull: true, field: 'reviewE2eFull' });
+  assert.deepEqual(labels, ['UI テスト（麗美）', '全件 E2E']);
+  assert.deepEqual(sent, [{
+    action: 'apply-batch',
+    taskId: '10',
+    ops: [{ action: 'set-review-e2e-full', to: 'skip', expected: 'auto' }],
+  }]);
+});
+
+test('render: 全件 E2E を渡さない古い宣言でも従来どおり表示・保存できる', async () => {
+  const { labels, sent } = await saveReviewE2eSkip({ uiLabel: 'e2e', withFull: false, field: 'reviewE2e' });
+  assert.deepEqual(labels, ['e2e']);
+  assert.deepEqual(sent, [{
+    action: 'apply-batch',
+    taskId: '10',
+    ops: [{ action: 'set-review-e2e', to: 'skip', expected: 'auto' }],
+  }]);
+});
+
 test('render: 同じ section.id でも間に別項目を挟んで再登場した場合は別グループになる', () => {
   const widget = sanitized([
     { id: 'ready', label: '実行待ち', tone: 'info', items: [{
@@ -1586,7 +1645,7 @@ test('render: 同じ section.id でも間に別項目を挟んで再登場した
   assert.equal(fieldsets[2].querySelectorAll((el) => el.tagName === 'SELECT').length, 1);
 });
 
-test('render: 実際の並び（ステータス/優先度/実行方式/自動マージ → 仕様検討 → レビュー）で、レビュー 5 項目の見出しは保たれる（issue #404）', () => {
+test('render: 実際の並び（ステータス/優先度/実行方式/自動マージ → 仕様検討 → レビュー）で、レビュー 6 項目の見出しは保たれる（issue #404）', () => {
   const widget = sanitized([
     { id: 'ready', label: '実行待ち', tone: 'info', items: [{
       id: '10', title: 'T', editable: true,
@@ -1608,7 +1667,10 @@ test('render: 実際の並び（ステータス/優先度/実行方式/自動マ
         { type: 'select', field: 'reviewSecurity', label: 'セキュリティー', current: 'auto',
           section: { id: 'review', label: 'レビュー' },
           options: [{ value: 'auto', label: '自動' }] },
-        { type: 'select', field: 'reviewE2e', label: 'e2e', current: 'auto',
+        { type: 'select', field: 'reviewE2e', label: 'UI テスト（麗美）', current: 'auto',
+          section: { id: 'review', label: 'レビュー' },
+          options: [{ value: 'auto', label: '自動' }] },
+        { type: 'select', field: 'reviewE2eFull', label: '全件 E2E', current: 'auto',
           section: { id: 'review', label: 'レビュー' },
           options: [{ value: 'auto', label: '自動' }] },
         { type: 'select', field: 'reviewCodeReview', label: 'コードレビュー', current: 'disabled',
@@ -1630,10 +1692,10 @@ test('render: 実際の並び（ステータス/優先度/実行方式/自動マ
 
   // 仕様検討の fieldset には specModel の select が 1 個入る。
   assert.equal(fieldsets[0].querySelectorAll((el) => el.tagName === 'SELECT').length, 1);
-  // レビューの fieldset には UX → セキュリティー → e2e → /code-review → CodeRabbit の 5 個が入る。
+  // レビューの fieldset には UX → セキュリティー → UI テスト → 全件 E2E → /code-review → CodeRabbit の 6 個が入る。
   const reviewSelects = fieldsets[1].querySelectorAll((el) => el.tagName === 'SELECT');
   assert.deepEqual(reviewSelects.map((select) => select.dataset.field), [
-    'reviewUx', 'reviewSecurity', 'reviewE2e', 'reviewCodeReview', 'reviewCoderabbit',
+    'reviewUx', 'reviewSecurity', 'reviewE2e', 'reviewE2eFull', 'reviewCodeReview', 'reviewCoderabbit',
   ]);
 
   // section 無しの 4 項目（ステータス/優先度/実行方式/自動マージ）は fieldset の外に平坦に並ぶ。
@@ -1642,7 +1704,7 @@ test('render: 実際の並び（ステータス/優先度/実行方式/自動マ
     controlsContainer.children.map((c) => c.tagName),
     ['LABEL', 'LABEL', 'LABEL', 'LABEL', 'FIELDSET', 'FIELDSET'],
   );
-  assert.equal(groupsEl.querySelectorAll((el) => el.tagName === 'SELECT').length, 10);
+  assert.equal(groupsEl.querySelectorAll((el) => el.tagName === 'SELECT').length, 11);
 });
 
 test('render: section 付きと section 無しの項目が混在する場合、無し項目を挟むと前後の同じ section.id は別グループになる', () => {

@@ -37,7 +37,7 @@
   function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
 
   /**
-   * @param {{threadId: string, request: Function, layout: Function, announce: Function, onSent: Function, onUnknown: Function, onDeleted: Function, onAuth: Function}} deps
+   * @param {{threadId: string, request: Function, layout: Function, announce: Function, onSend: Function, onSent: Function, onNotSent: Function, onDeleted: Function, onAuth: Function}} deps
    * request は相談ルームの通信（mobileRoom.js）。layout は、高さが変わる書き換えを会話の末尾を保って行う。
    * announce は、画面に常にある読み上げ領域へ流す。
    */
@@ -141,8 +141,13 @@
         if (result.problem === "auth") { deps.onAuth(); return; }
         if (result.data && Array.isArray(result.data.recipients)) {
           previewFailures = 0;
-          // やり直しの応答を待つ間に会話が変わっていたら、前の状態の結果は出さずに確かめ直す。
-          if (JSON.stringify([text, context]) !== key) { updateHint(0); return; }
+          // 会話の取得と宛先の状態が違う応答は出さず、次に会話を取得できたときに確かめ直す。
+          if (result.data.previewRev !== context.previewRev) {
+            hintKey = "";
+            retryWait = 0;
+            deps.layout(function () { setText(hint, "宛先を確認しています…"); });
+            return;
+          }
         } else {
           // 失敗は確認済みにしない。続くときは、やり直すまでの間隔を 0・1・3・7・15 回と広げる。
           hintKey = "";
@@ -170,6 +175,7 @@
       if (!text.trim()) { input.focus(); return; }
       if (State.tooLong(text)) { setStatus("too-large"); return; }
       attempt = State.sendAttempt(attempt, text, window.crypto);
+      var ticket = deps.onSend();
       sending = true;
       uncertain = false;
       setStatus("");
@@ -196,9 +202,9 @@
       }
       renderRecipients();
       // 自動では送り直さず、会話を読み直して、届いたかを利用者が確かめられるようにする。
-      if (outcome === "sent") deps.onSent(result.data.seq);
+      if (outcome === "sent") deps.onSent(ticket, result.data.seq);
       else if (outcome === "deleted") deps.onDeleted();
-      else deps.onUnknown();
+      else deps.onNotSent(ticket);
     }
 
     input.addEventListener("input", edited);
@@ -208,7 +214,6 @@
     return {
       node: node,
       input: input,
-      isSending: function () { return sending; },
       update: function (next) {
         var key = JSON.stringify(next);
         if (key === contextKey) return;
@@ -220,7 +225,7 @@
         if (previewFailures && fixedHint(input.value) === null) return;
         updateHint(0);
       },
-      // 会話の取得に成功するたびに呼ぶ（変化が無い場合も）。失敗した宛先の確認だけをやり直す。
+      // 会話の取得に成功するたびに呼ぶ（変化が無い場合も）。結果を出せていない宛先の確認だけをやり直す。
       refresh: function () {
         if (retryWait === null) return;
         if (retryWait > 0) retryWait -= 1;

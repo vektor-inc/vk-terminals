@@ -261,7 +261,7 @@ const TEXTS = { good: [[], ['a']], bad: [null, 'a', [1], [null], [HOSTILE], {}] 
 const MESSAGE = { seq: 1, at: 1, kind: 'human', name: 'b', tone: 0, text: 'a', mentions: [], reply: null, replyName: null, limit: false,
   notes: [], waits: [], noReply: [], images: [] };
 const THREAD = { id: ID, title: 't', paused: false, limitReached: false, messageCount: 1, otherCount: 0, replyCount: 0 };
-const PAGE = { thread: THREAD, agents: [], rev: REV, messages: [MESSAGE] };
+const PAGE = { thread: THREAD, agents: [], rev: REV, previewRev: REV, messages: [MESSAGE] };
 const WAIT = { text: 'a', automatic: false, highlight: false };
 const IMAGE = { id: ID, name: 'a.png' };
 const ROW = { id: ID, title: 't', updatedAt: 1, otherCount: 0, replyCount: 0, deliveryWaitCount: 0, noReplyCount: 0, paused: false, limitReached: false };
@@ -281,6 +281,7 @@ const FIELDS = [
     reason: { good: ['unavailable', 'owned-elsewhere'], bad: [null, '', 'other', 1, ['unavailable']] } }],
   ['会話', PAGE, patch => page({ ...PAGE, ...patch }), {
     rev: { good: [REV, '0123456789'.repeat(4)], bad: [null, '', 'r', 'a'.repeat(39), 'a'.repeat(41), 'A'.repeat(40), 'g'.repeat(40), `${'a'.repeat(39)}&`, [REV]] },
+    previewRev: { good: [REV, '0123456789'.repeat(4)], bad: [null, '', 'r', 'a'.repeat(39), 'a'.repeat(41), 'A'.repeat(40), 'g'.repeat(40), `${'a'.repeat(39)}&`, [REV]] },
     messages: { good: [[], [MESSAGE]], bad: [null, {}, [null], [[]], 'a'] },
     thread: { good: [THREAD], bad: [null, {}, [], 'a'] },
     agents: { good: [null, [], [{ name: 'a', stopped: true }]], bad: [{}, 'a', [null], [{}], [{ name: 'a' }]] } }],

@@ -756,6 +756,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const stamp = files === null ? null : windowStamp(found.thread, { revision, first: originals[0]?.seq ?? 0, count: originals.length, files, at });
     if (stamp !== null && isUnchanged?.(stamp)) return { ok: true, unchanged: true, stamp };
     const thread = savedFullOf(found.thread);
+    const recipientState = Reply.recipientState(found.thread, listDefinitions()?.agents || [], isStopped);
     const wanted = new Set(originals.map(m => m.seq));
     const messages = thread.messages.filter(m => wanted.has(m.seq));
     let unsure = false;
@@ -765,7 +766,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       }
     }
     if (deleted.has(threadId)) return refuse('thread-not-found', 'read', 'human');
-    return { ok: true, thread: { ...thread, messages }, messageCount: saved.length, otherCount: saved.filter(m => m.author.kind !== 'human').length, stamp: unsure ? null : stamp };
+    return { ok: true, recipientState, thread: { ...thread, messages }, messageCount: saved.length, otherCount: saved.filter(m => m.author.kind !== 'human').length, stamp: unsure ? null : stamp };
   }
 
   /**
@@ -829,7 +830,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     if (!found.ok || typeof text !== 'string') return found.ok ? refuse('message-invalid') : found;
     const definitions = listDefinitions();
     if (!definitions) return refuse('definitions-unreadable');
-    return { ok: true, ...Reply.recipients(found.thread, text, definitions.agents, isStopped) };
+    return { ok: true, ...Reply.recipients(found.thread, text, definitions.agents, isStopped),
+      recipientState: Reply.recipientState(found.thread, definitions.agents, isStopped) };
   }
   // isCurrent は、保存の直前に確かめる送信元の有効性。
   async function dismiss({ threadId, seq, dismissed }, { isCurrent = () => true } = {}) {

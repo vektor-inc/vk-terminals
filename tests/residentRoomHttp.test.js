@@ -284,7 +284,7 @@ test('返事の投稿が無いときの文: 本体が頼んでいる最中でな
   const states = [{ state: 'queued' }, { state: 'watching' }, { state: 'unknown' }, { state: 'missing', attempt: 2 }, { state: 'missing', attempt: 1 }];
   const thread = { id: 'x', title: 't', deliveries: states.map(noReply => ({ kind: 'message', seq: 1, residentName: 'ミナト', noReply })),
     messages: [{ seq: 1, at: 1, author: { kind: 'human' }, text: 'a', mentions: [] }] };
-  const handle = createRoomHttp({ room: { recipientChoices: () => null, readWindow: async () => ({ ok: true, thread, messageCount: 1, otherCount: 0 }) }, listDefinitions: () => null, getToken: () => TOKEN });
+  const handle = createRoomHttp({ room: { recipientChoices: () => null, readWindow: async () => ({ ok: true, thread, messageCount: 1, otherCount: 0, recipientState: '' }) }, listDefinitions: () => null, getToken: () => TOKEN });
   let body;
   await handle({ method: 'GET', headers: { cookie: registeredCookie(TOKEN) } }, { writeHead() {}, end: text => { body = JSON.parse(text); } },
     new URL('http://127.0.0.1/api/resident-room/thread?id=00000000-0000-4000-8000-000000000001'));
@@ -768,7 +768,9 @@ async function asked(t, options) {
 test('返事: 発言者を利用者にして投稿し、要返事は返事済みになる', async t => {
   const f = await asked(t);
   const preview = await (await f.send('preview', { thread: f.thread, text: 'はい' })).json();
-  assert.deepEqual(preview, { recipients: ['ミナト'], count: 1 });
+  const { previewRev, ...recipients } = preview;
+  assert.deepEqual(recipients, { recipients: ['ミナト'], count: 1 });
+  assert.match(previewRev, /^[a-f0-9]{40}$/);
   const response = await f.reply();
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { ok: true, seq: 2 });
@@ -878,7 +880,9 @@ test('返事: 識別番号は記録に残り、アプリを起動し直した後
 test('返事: 宛先が停止中なら記録だけされ、届かなかったことが会話に出る', async t => {
   const f = await asked(t);
   f.state.stopped.add('resident-minato');
-  assert.deepEqual(await (await f.send('preview', { thread: f.thread, text: '@ミナト はい' })).json(), { recipients: [], count: 0 });
+  const { previewRev, ...recipients } = await (await f.send('preview', { thread: f.thread, text: '@ミナト はい' })).json();
+  assert.deepEqual(recipients, { recipients: [], count: 0 });
+  assert.equal((await f.json(`thread?id=${f.thread}`)).previewRev, previewRev);
   assert.equal((await f.reply({ text: '@ミナト はい' })).status, 200);
   const data = await f.json(`thread?id=${f.thread}`);
   assert.deepEqual(data.messages[1].notes, ['@ミナト は停止中のため届いていません']);
@@ -963,4 +967,27 @@ test('受信の上限: 読み捨てる量と時間の上限で、接続を閉じ
   assert.equal(slow.res.writableEnded, false);
   t.mock.timers.tick(1);
   assert.equal(slow.res.writableEnded, true);
+});
+
+test('宛先の確認の版: 会話の取得と確認で一致し、宛先の結果に関係する変化だけで変わる', async t => {
+  const f = await asked(t);
+  const current = async () => {
+    const preview = await (await f.send('preview', { thread: f.thread, text: 'はい' })).json();
+    const data = await f.json(`thread?id=${f.thread}`);
+    assert.equal(data.previewRev, preview.previewRev);
+    return data;
+  };
+  let last = await current();
+  const step = async (label, change, changed) => {
+    await change();
+    const next = await current();
+    assert[changed ? 'notEqual' : 'equal'](next.previewRev, last.previewRev, label);
+    assert.notEqual(next.rev, last.rev, `${label}: 会話は更新されている`);
+    last = next;
+  };
+  await step('返事を求めない発言', () => f.post(f.resident, '途中の報告', f.thread), false);
+  await step('返事を求める発言', () => f.post(f.resident, 'もう一つ確認してください', f.thread, { awaitUserReply: true }), true);
+  await step('返事をしない', () => f.send('dismiss', { thread: f.thread, seq: 1, dismissed: true }), true);
+  await step('要返事に戻す', () => f.send('dismiss', { thread: f.thread, seq: 1, dismissed: false }), true);
+  await step('常駐の停止', () => f.state.stopped.add('resident-minato'), true);
 });

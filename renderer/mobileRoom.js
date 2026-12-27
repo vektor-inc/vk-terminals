@@ -126,6 +126,10 @@
   var viewportHeight = 0; // 直前に合わせた、見えている範囲の高さ
   var spoken = null; // 同じ処理の中で読み上げ領域に流した文
   var footRendering = false;
+  var screenNumber = 0; // 会話の画面が替わる（移る・開き直す）たびに増える
+  // 返事を送った後に末尾へ動かす予約。送信 1 回ごとに作り、画面が替わる・利用者が会話を動かす・
+  // 送れなかった・次を送る、のどれかで捨てる。捨てた予約は、遅れて届いた応答では戻らない。
+  var sendMove = null;
 
   // ─── 既読（端末ごと）────────────────────────────────────────────────────
   // 保存できない環境では、このページを開いている間だけ覚える。
@@ -281,17 +285,20 @@
     current.thread = page.thread;
     current.agents = page.agents;
     current.rev = page.rev;
+    current.previewRev = page.previewRev;
     page.messages.forEach(function (message) { current.messages.set(message.seq, message); });
   }
   function firstSeq(current) { return current.messages.size ? Math.min.apply(null, Array.from(current.messages.keys())) : 0; }
-  function lastSeq(current) { return current.messages.size ? Math.max.apply(null, Array.from(current.messages.keys())) : 0; }
-  // 返事を送った直後は、自分の発言まで見せる。発言を読み込んだ時点で 1 回だけ動かす。
-  function showSent(current) {
-    if (!current.sentSeq || lastSeq(current) < current.sentSeq) return;
-    current.sentSeq = 0;
-    revealSeq = 0; // この後に表示範囲が縮んでも、返事をする前の質問へ戻さない
-    scroller.scrollTop = scroller.scrollHeight;
-    markShown(current);
+
+  function dropSendMove() { sendMove = null; }
+  // 成功した送信の予約を使う。自分の発言を読み込んでいれば、1 回だけ末尾へ動かす。
+  function applySendMove() {
+    if (!sendMove || !sendMove.seq || !talk) return;
+    if (talk.messages.has(sendMove.seq)) {
+      dropSendMove();
+      scroller.scrollTop = scroller.scrollHeight;
+      markShown(talk);
+    } else if (sendMove.seq < firstSeq(talk)) dropSendMove(); // 再送で返った、読み込んだ範囲より前の発言
   }
 
   // 形を確かめてから返す。確かめられない応答は読み込み失敗として扱い、表示は変えない。
@@ -332,7 +339,7 @@
       merge(current, result.data);
       renderTalk();
       recheckRecipients(current);
-      showSent(current);
+      applySendMove();
       if (wasProblem) retryThumbnails();
       if (known) announceNew(result.data.messages.filter(function (m) { return !known.has(m.seq) && m.kind === "resident"; }));
     } finally {
@@ -346,13 +353,10 @@
     var composer = composers.get(current.id);
     if (composer && composer.node.parentNode === foot) composer.refresh();
   }
-  // 返事などを送った後の読み直し。sentSeq は、送った返事の発言番号。
-  function reload(id, sentSeq) {
+  // 返事などを送った後の読み直し。
+  function reload(id) {
     var current = talk;
     if (!current || current.id !== id || stopped) return;
-    // 定期更新が先に自分の発言を取得していたら、ここで見せる（後の更新へ持ち越さない）。
-    if (sentSeq && !current.keepTarget) { current.sentSeq = sentSeq; showSent(current); }
-    if (sentSeq) current.keepTarget = false;
     if (current.busy) current.again = true;
     else refreshTalk();
   }
@@ -377,6 +381,7 @@
   async function loadOlder() {
     var current = talk;
     if (!current || current.loadingOlder || unregistered) return;
+    dropSendMove(); // 過去の分を読む操作
     current.loadingOlder = true;
     current.olderFailed = false;
     renderTalk();
@@ -626,9 +631,17 @@
       composer = Compose.create({ threadId: id, request: request, onAuth: function () { showAuthExpired(); },
         layout: function (change) { if (isShown()) keepBottom(change); else change(); },
         announce: function (text) { if (canAnnounce()) say(text); },
-        // 理由の表示中に送り終えた場合は、「書いた文は残っています」を消す。
-        onSent: function (seq) { if (isShown() && draftNote.parentNode === foot) renderTalk(); reload(id, seq); tick(); },
-        onUnknown: function () { reload(id); },
+        onSend: function () { sendMove = { screenNumber: screenNumber, seq: 0 }; return sendMove; },
+        onSent: function (ticket, seq) {
+          // 返事先は、送った画面のままなら、発言の取得を待たずに解除する（表示範囲が縮んでも質問へ戻さない）。
+          if (ticket.screenNumber === screenNumber) revealSeq = 0;
+          // 理由の表示中に送り終えた場合は、「書いた文は残っています」を消す。
+          if (isShown() && draftNote.parentNode === foot) renderTalk();
+          if (ticket === sendMove) { sendMove.seq = seq; applySendMove(); }
+          reload(id);
+          tick();
+        },
+        onNotSent: function (ticket) { if (ticket === sendMove) dropSendMove(); reload(id); },
         // 表示中でなければ、次に開いたときの取得で削除が分かる。
         onDeleted: function () { if (isShown()) talkFailed(talk, "deleted"); tick(); } });
       composers.set(id, composer);
@@ -653,7 +666,7 @@
       if (current.footState !== undefined && current.footState !== state) say(reason ? nodes.map(function (node) { return node.textContent; }).join("") : "");
       current.footState = state;
     }
-    if (composer) composer.update({ agents: current.agents, replyCount: current.thread.replyCount, offline: current.problem === "offline", rev: current.rev });
+    if (composer) composer.update({ agents: current.agents, replyCount: current.thread.replyCount, offline: current.problem === "offline", previewRev: current.previewRev });
   }
   // 高さが変わる書き換えは、末尾を見ていたら末尾を見せ続ける。
   function keepBottom(change) {
@@ -664,18 +677,30 @@
 
   async function toggleDismiss(threadId, message) {
     var key = threadId + ":" + message.seq;
-    if (replyOps.get(key) === "pending") return;
-    replyOps.set(key, "pending");
+    if (replyOps.get(key)?.state === "pending") return;
+    var dismissed = message.reply === "waiting";
+    replyOps.set(key, { state: "pending" });
     renderTalk();
-    var result = await request("dismiss", { thread: threadId, seq: message.seq, dismissed: message.reply === "waiting" });
+    var result = await request("dismiss", { thread: threadId, seq: message.seq, dismissed: dismissed });
     if (stopped) return;
     if (result.problem === "auth") { showAuthExpired(); return; }
     if (result.problem === "unregistered") return;
     if (result.data && result.data.ok === true) replyOps.delete(key);
-    else replyOps.set(key, "failed");
+    // 本体が断った（4xx）場合のほかは、保存できたかが分からない。
+    else replyOps.set(key, { state: "failed", dismissed: dismissed, unsure: !(result.status >= 400 && result.status < 500) });
     if (talk && talk.id === threadId) renderTalk();
     reload(threadId);
     tick();
+  }
+
+  // 「返事をしない」「要返事に戻す」の表示する状態（送信中・失敗・無し）。
+  function replyOperation(threadId, message) {
+    var key = threadId + ":" + message.seq;
+    var operation = replyOps.get(key);
+    if (!operation) return "";
+    // 応答が届かなくても、発言が要求どおりになっていれば保存できている。
+    if (operation.unsure && message.reply === (operation.dismissed ? "dismissed" : "waiting")) { replyOps.delete(key); return ""; }
+    return operation.state;
   }
 
   function appendReply(node, threadId, message, options) {
@@ -812,7 +837,7 @@
       if (key !== previousDay) nodes.push(divider(current, "day" + key, "is-day", day));
       if (message.limit && !limited) { limited = true; nodes.push(divider(current, "limit", "is-day", "常駐同士の会話は終了しました")); }
       if (message.seq === unreadSeq) nodes.push(divider(current, "unread", "is-unread", "ここから新着"));
-      var options = message.reply ? { canWrite: canWrite(current), operation: replyOps.get(current.id + ":" + message.seq) || "" } : null;
+      var options = message.reply ? { canWrite: canWrite(current), operation: replyOperation(current.id, message) } : null;
       var content = JSON.stringify([message, options]);
       var entry = current.nodes.get(message.seq);
       if (!entry || entry.content !== content) {
@@ -979,6 +1004,19 @@
     scroller.addEventListener(type, function () { revealSeq = 0; }, { passive: true });
   });
 
+  // 利用者が会話を動かしたら、送信後に末尾へ動かす予約を捨てる。プログラムで位置を動かしても、これらは起きない。
+  var SCROLL_KEYS = ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "];
+  ["touchmove", "wheel"].forEach(function (type) { scroller.addEventListener(type, dropSendMove, { passive: true }); });
+  // 会話の中を押すだけでは動かないため、スクロールバー（会話の枠そのもの）を押した場合に限る。
+  scroller.addEventListener("pointerdown", function (event) { if (event.target === scroller) dropSendMove(); });
+  scroller.addEventListener("keyup", function (event) { if (event.key === "Tab") dropSendMove(); });
+  document.addEventListener("keydown", function (event) {
+    if (!SCROLL_KEYS.includes(event.key) || foot.contains(event.target)) return;
+    // ボタンの上の Space は、そのボタンを押すだけで、会話は動かない。
+    if (event.key === " " && event.target.closest && event.target.closest("button")) return;
+    dropSendMove();
+  });
+
   function setOpen(open) {
     root.hidden = !open;
     if (open) fitViewport();
@@ -998,6 +1036,11 @@
     if (!step) listTop = 0;
     else if (from && from.view === "list" && step.view !== "list") listTop = scroller.scrollTop;
     syncBackGuard();
+    // 同じ会話の同じ段を描き直すとき以外は、画面が替わる。
+    if (!talk || !from || !step || step.thread !== talk.id || step.view !== from.view) {
+      screenNumber += 1;
+      dropSendMove();
+    }
     // 別の会話や一覧へ移ったら、前の会話の読み上げと返事先を持ち越さない。画像を拡大するときも、読み上げは消す。
     var leftTalk = !talk || !step || step.thread !== talk.id;
     if (leftTalk) revealSeq = 0;
@@ -1032,9 +1075,6 @@
     var switched = !talk || talk.id !== step.thread;
     if (switched) {
       talk = createTalk(step.thread, step.seq || null);
-      // 送信の応答を待つ間に通知から開き直したら、その応答では通知の発言から動かさない。
-      var composer = composers.get(step.thread);
-      talk.keepTarget = !!step.seq && !!composer && composer.isSending();
       notice = "";
       setChildren(scroller, []);
     }
@@ -1057,6 +1097,7 @@
   // 先に戻る必要があるときは、移動先を控えて、段に着いてから開く。後の通知が先の通知に勝つ。
   function openTarget(target) {
     if (stopped) return;
+    dropSendMove(); // 通知で開く位置を、送信の結果で動かさない
     var step = currentStep();
     var mustGoBack = !!step && (step.view === "image" || (!!target.list && step.view === "thread"));
     if (moveTimer !== null || mustGoBack) {

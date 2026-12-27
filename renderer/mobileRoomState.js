@@ -124,7 +124,7 @@
     reply: oneOf(null, 'waiting', 'answered', 'dismissed', 'paused', 'ended'), replyName: value => value === null || isText(value), limit: isFlag, notes: listOf(isText),
     waits: listOf(shape({ text: isText, automatic: isFlag, highlight: isFlag })), noReply: listOf(isText),
     images: listOf(shape({ id: isId, name: isText })) });
-  const isPage = shape({ rev: isRev, messages: listOf(isMessage),
+  const isPage = shape({ rev: isRev, previewRev: isRev, messages: listOf(isMessage),
     agents: value => value === null || listOf(shape({ name: isText, stopped: isFlag }))(value),
     thread: shape({ id: isId, title: isText, paused: isFlag, limitReached: isFlag, messageCount: isCount, otherCount: isCount, replyCount: isCount }) });
   /** 会話の応答が、指定したスレッドのもので、画面に使える形か。 */

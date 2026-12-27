@@ -192,6 +192,8 @@ function createRoomHttp({ room, listDefinitions, getToken, notificationRefs, isF
         messageCount: result.messageCount, otherCount: result.otherCount, replyCount: result.thread.replyCount || 0 },
       agents,
       messages: result.thread.messages.map(message => messageView(message, result.thread, at, definitions)),
+      // 宛先の確認の応答が、この会話の状態に対するものかを画面が見分ける版。
+      previewRev: hash(result.recipientState),
     };
     // 版が無いとき（添付を確かめられなかったとき）は、組み立てた本文で比べる。
     const rev = revOf(result.stamp ?? JSON.stringify(body));
@@ -233,7 +235,7 @@ function createRoomHttp({ room, listDefinitions, getToken, notificationRefs, isF
     if (!isThreadId(id) || typeof text !== 'string') return sendJson(res, 400, { error: 'invalid-request' });
     const result = await room.preview(id, text);
     if (!result.ok) return refused(req, res, result);
-    return reply(req, res, { recipients: result.recipients.map(item => String(item.name)), count: result.count });
+    return reply(req, res, { recipients: result.recipients.map(item => String(item.name)), count: result.count, previewRev: hash(result.recipientState) });
   }
 
   async function post(req, res, { thread: id, text, requestId }) {

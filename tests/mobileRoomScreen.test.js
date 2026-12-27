@@ -2466,7 +2466,7 @@ test('返事: 一部の常駐エージェントが停止中なら、停止中の
 });
 
 // キーボードで表示範囲が縮むときの位置。見えている範囲は 0〜500、吹き出しの上下は差し込む。
-async function openQuestion(t, bubbleTop) {
+async function openQuestion(t, bubbleTop, bubbleHeight = 80) {
   const ui = screen(t, { viewport: true });
   ui.server.thread = () => [200, page([message(1, '質問', { reply: 'waiting', replyName: 'ミナト' }), message(2, '後の発言')])];
   await ui.openThread();
@@ -2474,7 +2474,7 @@ async function openQuestion(t, bubbleTop) {
   ui.window.Element.prototype.scrollIntoView = function (options) { shown.push([this.className, options.block]); };
   ui.window.Element.prototype.getBoundingClientRect = function () {
     const top = this.classList.contains('mroom-bubble') ? bubbleTop : 0;
-    return { top, bottom: top + (this.classList.contains('mroom-scroll') ? 500 : 80) };
+    return { top, bottom: top + (this.classList.contains('mroom-scroll') ? 500 : bubbleHeight) };
   };
   const resize = height => {
     ui.window.visualViewport.height = height;
@@ -2517,11 +2517,11 @@ test('返事: 「返事を書く」で開いた場合も、吹き出しの末尾
   const { ui, shown, resize } = await openQuestion(t, 900);
   ui.$('[data-action="write"]').click();
   resize(400);
-  assert.deepEqual(shown, [['mroom-bubble', 'nearest'], ['mroom-bubble', 'end']]);
+  assert.deepEqual(shown, [['mroom-bubble', 'end'], ['mroom-bubble', 'end']]);
 });
 
 // 端末によっては、click の前にボタンへフォーカスが移り、入力欄のフォーカスが外れる（issue #826）。
-// nearest は、本文の最後の行が見えていれば動かさず、隠れていれば最小限だけ動かす。画面の高さでは分けない。
+// 本文の最後の行が隠れていれば末尾に合わせる。画面の高さでは分けない。
 test('返事: キーボードが出たままの画面で、ボタンへフォーカスが移ってから「返事を書く」を押しても、隠れた吹き出しを見せる', async t => {
   const { ui, shown, resize } = await openQuestion(t, 900);
   ui.input().focus();
@@ -2531,10 +2531,35 @@ test('返事: キーボードが出たままの画面で、ボタンへフォー
   assert.equal(ui.document.activeElement, write);
   assert.deepEqual(shown, []);
   write.click();
-  assert.deepEqual(shown, [['mroom-bubble', 'nearest']]);
+  assert.deepEqual(shown, [['mroom-bubble', 'end']]);
   // 押した質問が返事先として残り、さらに縮んでも末尾に合わせる。
   resize(140);
   assert.equal(shown.length, 2);
+});
+
+// 会話の表示域は 0〜500。余白は、吹き出しの下の余白と枠（13px）と行の高さ（22px）を差し込んで確かめる。
+for (const [name, top, height, inset, moved] of [
+  ['吹き出しの上端と下端がどちらも表示域の外', -100, 700, false, true],
+  ['上側だけが隠れて、最後の行は見えている', -100, 400, false, false],
+  ['下端が隠れている', 450, 80, false, true],
+  ['吹き出し全体が上に外れている', -200, 80, false, true],
+  ['下の余白だけが見えている', -70, 80, true, true],
+  ['下の余白だけが隠れている', 430, 80, true, false],
+]) {
+  test(`返事: 「返事を書く」は、本文の最後の行が隠れているときだけ末尾に合わせる（${name}）`, async t => {
+    const { ui, shown } = await openQuestion(t, top, height);
+    if (inset) Object.assign(ui.$('.mroom-message.needs-reply .mroom-bubble').style, { paddingBottom: '12px', borderBottom: '1px solid', lineHeight: '22px' });
+    ui.$('[data-action="write"]').click();
+    assert.deepEqual(shown, moved ? [['mroom-bubble', 'end']] : []);
+  });
+}
+
+// 拡大している間は、利用者が見ている位置を動かさない。
+test('返事: 拡大中は「返事を書く」を押しても会話を動かさない', async t => {
+  const { ui, shown } = await openQuestion(t, 900);
+  ui.window.visualViewport.scale = 2;
+  ui.$('[data-action="write"]').click();
+  assert.deepEqual(shown, []);
 });
 
 // 宛先の確認が失敗した場合。会話の取得は、rev を送ると「変化なし」を返す。

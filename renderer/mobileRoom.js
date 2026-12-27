@@ -707,10 +707,14 @@
         if (!composer) return;
         revealSeq = message.seq;
         composer.writeTo(message.replyName);
-        // キーボードが出たままだと範囲が縮まず位置が合わないため、質問の本文が隠れていればここで見せる。
+        // キーボードが出たままだと範囲が縮まず位置が合わないため、質問の本文の最後の行が隠れていればここで見せる。
         // 端末によっては押した時点でボタンへフォーカスが移るため、入力欄にフォーカスがあったかは見ない。
         var bubble = viewport && viewport.scale <= 1.01 && write.closest(".mroom-message").querySelector(".mroom-bubble");
-        if (bubble) bubble.scrollIntoView({ block: "nearest" });
+        if (!bubble) return;
+        // nearest は、表示域より長い吹き出しが上下にはみ出していると動かないため、最後の行の位置を自分で比べる。
+        var style = window.getComputedStyle(bubble), area = scroller.getBoundingClientRect();
+        var lineEnd = bubble.getBoundingClientRect().bottom - (parseFloat(style.paddingBottom) || 0) - (parseFloat(style.borderBottomWidth) || 0);
+        if (lineEnd > area.bottom || lineEnd - (parseFloat(style.lineHeight) || 0) < area.top) bubble.scrollIntoView({ block: "end" });
       });
       write.dataset.action = "write";
       actions.append(write);

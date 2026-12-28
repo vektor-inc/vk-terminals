@@ -113,7 +113,7 @@ test('保持役の初期化失敗後は次のペインで再試行せず、接�
   const attempts = [];
   const warnings = [];
   const context = {
-    tmuxHolder: null, tmuxUnavailable: false, PANE_HOLDER: 'tmux',
+    tmuxHolder: null, PANE_HOLDER: 'tmux',
     TmuxHolder: class { constructor() { attempts.push(1); throw new Error('socket is in use'); } },
     path, RESOURCE_ROOT: '/tmp', process: { env: { VK_TERMINALS_HOLDER_RUN_DIR: '/tmp/holder' } },
     os, LOG_PREFIX: 'test', console: { warn: message => warnings.push(message) },
@@ -125,18 +125,18 @@ test('保持役の初期化失敗後は次のペインで再試行せず、接�
   await initialize();
   assert.equal(attempts.length, 1);
   assert.equal(warnings.length, 1);
-  assert.equal(context.tmuxUnavailable, true);
-  context.tmuxUnavailable = false;
+  assert.equal(context.holderConnection.unavailable, true);
+  context.holderConnection = connectionFor(context);
   context.tmuxHolder = { active: false };
   await initialize();
   assert.equal(attempts.length, 2);
   // 起動後の接続の失敗でサーバーの有無を確かめられない場合は、node-pty へ固定せず、次の接続は周期の処理が応答を確かめてから行う。
-  context.tmuxHolder = null; context.tmuxUnavailable = false;
+  context.tmuxHolder = null;
   context.holderConnection = connectionFor(context, () => 'unconfirmed');
   await initialize();
   await initialize();
   assert.equal(attempts.length, 3); // 応答を確かめるまで、次の作成では接続しない
-  assert.equal(context.tmuxUnavailable, false);
+  assert.equal(context.holderConnection.unavailable, false);
 });
 
 test('復元で保持役を生成できない場合だけ、次の生成を止める', async () => {
@@ -148,7 +148,7 @@ test('復元で保持役を生成できない場合だけ、次の生成を止�
     let handler;
     const context = {
       ipcMain: { handle: (_name, callback) => { handler = callback; } },
-      reattachLivePanes: false, restoreAttempted: false, PANE_HOLDER: 'tmux', SETUP_SHELL: null, tmuxUnavailable: false,
+      reattachLivePanes: false, restoreAttempted: false, PANE_HOLDER: 'tmux', SETUP_SHELL: null,
       tmuxHolder: null, RESOURCE_ROOT: '/tmp', path, os, process: { env: {} },
       TmuxHolder: class {
         constructor() {
@@ -166,7 +166,7 @@ test('復元で保持役を生成できない場合だけ、次の生成を止�
     context.holderConnection = connectionFor(context, () => (failure === 'unconfirmed' ? 'unconfirmed' : 'absent'));
     vm.runInNewContext(source.slice(start, end) + '\n});', context);
     await handler();
-    assert.equal(context.tmuxUnavailable, failure === 'constructor', failure);
+    assert.equal(context.holderConnection.unavailable, failure === 'constructor', failure);
   }
 });
 

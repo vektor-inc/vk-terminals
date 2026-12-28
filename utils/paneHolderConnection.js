@@ -10,27 +10,28 @@
  * 状態とは別に、ペインの作成からつないではいけない理由を持つ（どれかがあれば mayOpen が false）。
  * - startupBlocked: 起動時につなげなかった。サーバーが無いと確かめるまで下ろさない。
  * - reconnectBlocked: ペインの作成の接続が確かめられずに失敗した。応答があり制御クライアントが無いか、サーバーが無いと確かめたら下ろす。
- * - unavailable: サーバーが無いと確かめたうえで、新設できなかった。起動中は下ろさない。
+ * - unavailable: サーバーが無いと確かめた結果を渡した接続が失敗した。起動中は下ろさず、新設も接続も繰り返さない。
  *
  * @param {object} deps
  *   getHolder()・setHolder(holder): 本体が持つ保持役。create(presence): サーバーの有無の結果を渡して TmuxHolder を作る。
  *   socket(): 保持役のソケット。env・tmux: 保持役と同じ環境と実行ファイル。
- *   enabled(): このアプリが保持役を使うか。record(): 保存してあるサーバーの記録。
+ *   enabled(): このアプリが保持役を使うか。record(): 控えているサーバーの記録。
+ *   persisted(): 記録の書き込みに失敗したままでないか。flush(): 記録を保存し直し、保存できたかを返す。
  *   onConnect(holder): サーバーの記録を保存する。接続した直後と、記録が不完全な間の周期の処理で呼ぶ。
  */
 function createHolderConnection({ getHolder, setHolder, create, socket, env = process.env, tmux = 'tmux', enabled = () => true, record = () => null, onConnect = () => {},
-  holder = require('./paneHolder') }) {
+  persisted = () => true, flush = () => true, holder = require('./paneHolder') }) {
   let state = null; // まだ調べていなければ null。
   let probing = null; // { unchanged, done }
   let startupBlocked = false; // 起動時の接続が終わっていないか、確かめられずに終わった。
   let reconnectBlocked = false; // 応答の無い tmux への接続を、ペインの作成のたびに繰り返さないための印。
-  let createFailed = false; // 新設に失敗し、サーバーが残ったかどうかをまだ確かめていない。
   let unavailable = false;
   let attempts = 0; // 接続を試した回数。
   let handed = null; // 直後の同期の処理の open() に渡す、照会の結果。
   let retrying = null;
   let noting = null; // 記録の保存の途中の { holder, done }
   let noted = { holder: null, delay: 0, retryAt: 0 };
+  let writing = { delay: 0, retryAt: 0 };
   const connected = () => !!getHolder()?.active;
   const query = () => ({ env, record: record() });
 
@@ -42,14 +43,27 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
     return () => live() === held && attempts === count;
   }
 
-  // 接続した保持役の記録が揃っているか。
-  function recorded(current) {
+  // やり直すたびに間隔を倍にする（2秒から、上限1分）。
+  const paced = (pace, started) => {
+    pace.delay = Math.min(pace.delay * 2 || 2000, 60000);
+    pace.retryAt = started + pace.delay;
+  };
+
+  // 書き込みだけに失敗した記録は、照会し直さずに保存する。
+  function saveUnsaved() {
+    if (persisted()) { writing = { delay: 0, retryAt: 0 }; return; }
+    const started = Date.now();
+    if (started >= writing.retryAt && !flush()) paced(writing, started);
+  }
+
+  // 接続した保持役の識別情報が控えに揃っているか（書き込みの成否は saveUnsaved が扱う）。
+  function identified(current) {
     const saved = record();
     return !!saved?.executable && saved.socket === current.socket
       && saved.pid === current.server?.pid && saved.startTime === current.server.startTime;
   }
 
-  // 記録を保存する（同じ保持役では同時に1件）。揃わなければ、次に試すまでの間隔を倍にする（上限1分）。
+  // 記録を控える（同じ保持役では同時に1件）。識別情報が揃わなければ、次に照会するまでの間隔を空ける。
   function note(current) {
     if (noting?.holder === current) return noting.done;
     if (noted.holder !== current) noted = { holder: current, delay: 0, retryAt: 0 };
@@ -59,8 +73,8 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
     const done = saving.catch(error => console.warn('tmux holder record:', error.message)).then(() => {
       if (noting?.done === done) noting = null;
       if (noted.holder !== current) return;
-      noted.delay = recorded(current) ? 0 : Math.min(noted.delay * 2 || 2000, 60000);
-      noted.retryAt = started + noted.delay;
+      if (identified(current)) noted.delay = noted.retryAt = 0;
+      else paced(noted, started);
     });
     noting = { holder: current, done };
     return done;
@@ -75,15 +89,15 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
       const opened = create(presence);
       setHolder(opened);
       state = 'connected';
-      startupBlocked = reconnectBlocked = createFailed = false;
+      startupBlocked = reconnectBlocked = false;
       note(opened);
       return opened;
     } catch (error) {
       const definite = !['HOLDER_UNCONFIRMED', 'ETIMEDOUT'].includes(error.code);
-      const none = definite && presence === 'absent';
-      // サーバーを残したかもしれない失敗は、次の非同期の照会で確かめる。
-      createFailed = none && !!error.serverMayRemain;
-      state = none && !error.serverMayRemain ? 'absent' : 'unconfirmed';
+      // 無いと確かめたうえでの失敗は、起動中に繰り返さない。
+      unavailable ||= presence === 'absent';
+      // 時間切れや、サーバーを残したかもしれない失敗は、無いと言い切らず次の非同期の照会で確かめる。
+      state = presence === 'absent' && definite && !error.serverMayRemain ? 'absent' : 'unconfirmed';
       reconnectBlocked = state === 'unconfirmed';
       throw error;
     }
@@ -105,8 +119,8 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
     const { error, stdout } = await run(['list-clients', '-t', session, '-F', '#{client_pid}'], timeout);
     return !!error || !!stdout.trim();
   }
-  // ソケットの戻りと、直前の制御クライアントが離れるのを待つ。待ち始めたら startWaiting を呼ぶ。
-  async function waitForServer({ intervalMs, commandMs, expired, startWaiting }) {
+  // ソケットの戻りと、直前の制御クライアントが離れるのを待ち、接続に渡す結果を返す（接続へ進まないなら null）。
+  async function waitForServer({ intervalMs, commandMs, expired, startWaiting, stopWaiting }) {
     let probed = await ping(commandMs);
     let restoring = false;
     if (probed.answer === 'none' && !expired()) {
@@ -118,8 +132,13 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
       await new Promise(resolve => setTimeout(resolve, intervalMs));
       probed = await ping(commandMs);
     }
-    // 残るサーバーが無ければ、接続へ進んで本来の失敗理由を受け取る。
-    return probed.answer !== 'failed' || await holder.holderServerPresence(socket(), query()) === 'absent';
+    stopWaiting();
+    if (expired()) return null;
+    // 保持役が応答し、制御クライアントがいなければ、有無を調べずにつなぐ（absent でないので新設はしない）。
+    if (probed.answer === 'answered' && probed.session) return { presence: 'unconfirmed', unchanged: mark() };
+    const found = await ask();
+    // 応答を確かめられないときは、残るサーバーが無い場合だけ、接続へ進んで本来の失敗理由を受け取る。
+    return probed.answer !== 'failed' || found.presence === 'absent' ? found : null;
   }
 
   // サーバーの有無を調べ、直後の open() に渡す形で返す。
@@ -130,7 +149,7 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
 
   /**
    * 起動時の接続の前の確認。ソケットが無ければ作り直させ、戻るのと、直前のアプリの制御クライアントが離れるのを、
-   * main を止めずに待ってから、サーバーの有無を調べる。
+   * main を止めずに待つ。保持役の応答と制御クライアントの不在を確かめられないときは、サーバーの有無を調べる。
    * 全体は waitMs、そのうち戻りと離れるのを待つのは settleMs まで。
    * 打ち切ったときと、応答を確かめられないサーバーがあるときは null（同期の接続を始めない）。
    */
@@ -143,12 +162,8 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
     timers.push(setTimeout(giveUp, waitMs));
     let settling = null;
     const startWaiting = () => { if (!settling && !expired) timers.push(settling = setTimeout(giveUp, settleMs)); };
-    const work = async () => {
-      const answering = await waitForServer({ intervalMs, commandMs, expired: () => expired, startWaiting });
-      clearTimeout(settling);
-      return answering && !expired ? ask() : null;
-    };
-    const found = await Promise.race([work(), deadline]).finally(() => timers.forEach(clearTimeout));
+    const waited = waitForServer({ intervalMs, commandMs, expired: () => expired, startWaiting, stopWaiting: () => clearTimeout(settling) });
+    const found = await Promise.race([waited, deadline]).finally(() => timers.forEach(clearTimeout));
     if (found) return found;
     if (connected()) return { presence: 'connected', unchanged: mark() };
     if (unchanged()) state = 'unconfirmed';
@@ -157,11 +172,12 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
 
   async function recheck() {
     if (!enabled()) return;
+    saveUnsaved();
     const unchanged = mark();
     if (connected()) {
       const current = getHolder();
       await current.recoverSocket();
-      if (unchanged() && !recorded(current) && (noted.holder !== current || Date.now() >= noted.retryAt)) await note(current);
+      if (unchanged() && !identified(current) && (noted.holder !== current || Date.now() >= noted.retryAt)) await note(current);
       return;
     }
     if (state !== 'unconfirmed') return;
@@ -203,6 +219,7 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
       });
     },
     get mayOpen() { return !startupBlocked && !reconnectBlocked && !unavailable; },
+    get unavailable() { return unavailable; },
     get state() { return connected() ? 'connected' : state === 'connected' ? null : state; },
     /** いまの状態を調べる。つながっていなければ、サーバーの有無だけを非同期で調べる（接続はしない）。 */
     async probe({ signal } = {}) {
@@ -214,11 +231,7 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
           if (connected()) return 'connected';
           if (!unchanged()) return 'unconfirmed';
           state = found;
-          if (found === 'absent') {
-            unavailable ||= createFailed;
-            startupBlocked = reconnectBlocked = false;
-          }
-          createFailed = false;
+          if (found === 'absent') startupBlocked = reconnectBlocked = false;
           return found;
         }).finally(() => { if (probing?.done === done) probing = null; });
         probing = { unchanged, done };

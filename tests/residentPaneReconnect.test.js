@@ -290,7 +290,7 @@ function restoreWorld(w, { record, save } = {}) {
   const m = mainWorld(w, null, { record, save });
   let handler;
   Object.assign(m.context, { ipcMain: { handle: (_name, callback) => { handler = callback; } }, os, fs, path, reattachLivePanes: false, SETUP_SHELL: null, restoreAttempted: false,
-    PANE_HOLDER: 'tmux', tmuxUnavailable: false, win: null, EMBEDDED_OPTIONS: null, LOG_PREFIX: 'test', lastPaneLayout: null, restoredPaneCount: 0, firstTerminalCreated: false,
+    PANE_HOLDER: 'tmux', win: null, EMBEDDED_OPTIONS: null, LOG_PREFIX: 'test', lastPaneLayout: null, restoredPaneCount: 0, firstTerminalCreated: false,
     residentWorkPanes: { finishRestoration() {} }, acceptedWaitingByTermId: new Map(), withAcceptedWaiting: layout => layout, restoreHolderBackgroundWork: async () => {},
     residentMarks: () => ({}), hasRecentHolderMetadata: () => false, holderFailure() {}, blockHolderPaneCreation() {}, holderSocketPath: () => path.join(w.dir, 'tmux.sock'),
     readPaneMetadata: require('../utils/paneHolder').readPaneMetadata, ...require('../utils/paneHolderRestorePlan') });

@@ -90,14 +90,20 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
     handovers: deferred(),
   });
   let saved = JSON.stringify(snapshot()); // 保存に成功した内容。
+  let unsaved = false; // 直前の書き込みに失敗し、ファイルが控えより古い。
   const persist = () => {
     const records = snapshot();
     const serialized = JSON.stringify(records);
-    if (serialized === saved) return;
-    save(records);
-    saved = serialized;
+    if (serialized !== saved) {
+      try { save(records); } catch (error) { unsaved = true; throw error; }
+      saved = serialized;
+    }
+    unsaved = false;
   };
-  const persistQuietly = () => { try { persist(); } catch (error) { console.warn('Resident stop records:', error.message); } };
+  // ファイルへ保存できたかを返す。
+  const persistQuietly = () => {
+    try { persist(); return true; } catch (error) { console.warn('Resident stop records:', error.message); return false; }
+  };
   const forget = (id, item) => {
     if (panes.get(String(id)) !== item) return;
     panes.delete(String(id));
@@ -112,15 +118,19 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       for (const { token, ...place } of records.handovers) handovers.set(token, place);
       saved = null;
     },
-    /** 接続した tmux サーバーを控える。 */
+    /** 接続した tmux サーバーを控え、ファイルへ保存できたかを返す。 */
     rememberServer(value) {
-      if (!value) return;
+      if (!value) return false;
       const same = server?.pid === value.pid && server.startTime === value.startTime && server.socket === value.socket;
       const executable = value.executable || (same ? server.executable : undefined);
       server = { pid: value.pid, startTime: value.startTime, socket: value.socket, ...(executable ? { executable } : {}) };
-      persistQuietly();
+      return persistQuietly();
     },
     server: () => server,
+    /** 書き込みに失敗したままの内容が無ければ true。 */
+    persisted: () => !unsaved,
+    /** 控えを保存し直し、保存できたかを返す。 */
+    flush: persistQuietly,
     /** 通常のペインへ戻す相手を控える。保存できなければ例外（呼び出し側は、起動票を消さない）。 */
     defer(token, paneServer = null) {
       const added = !handovers.has(token);

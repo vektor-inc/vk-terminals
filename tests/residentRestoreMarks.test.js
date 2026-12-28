@@ -35,7 +35,7 @@ async function restore(t, { saved, live, tickets = [], owned = new Set(), folder
     residentAgents: { read: () => definitions ? { agents: definitions.map(id => ({ id })), error: '' } : { agents: [], error: '読めません' } },
     provisionalResidentPanes: { has: () => false },
     ipcMain: { handle: (_name, callback) => { handler = callback; } },
-    reattachLivePanes: false, restoreAttempted: false, PANE_HOLDER: 'tmux', SETUP_SHELL: null, tmuxUnavailable: false,
+    reattachLivePanes: false, restoreAttempted: false, PANE_HOLDER: 'tmux', SETUP_SHELL: null,
     tmuxHolder: null, path, os, process: { env: { SHELL: '/bin/sh' } }, DATA_DIR: dataDir, HOLDER_TMUX: 'tmux', LOG_PREFIX: 'test',
     console: { warn: () => {} }, EMBEDDED_OPTIONS: null, win: null, nextId: 100,
     require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request),

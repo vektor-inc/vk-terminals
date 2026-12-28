@@ -583,8 +583,13 @@ class TmuxHolder {
       this.control = spawn(tmux, ['-S', this.socket, '-f', config, '-C', 'attach-session', '-t', this.session], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
       if (this.control) this.control.kill();
-      if (created && isSafeSocketPresent(this.socket)) {
-        try { this.command(['kill-server']); fs.unlinkSync(this.socket); } catch (_) { error.serverMayRemain = true; }
+      if (created) {
+        // 終了を指示できなかったサーバーは、残っている扱いにする。
+        try {
+          if (!isSafeSocketPresent(this.socket)) throw new Error('tmux socket is missing');
+          this.command(['kill-server']);
+          fs.unlinkSync(this.socket);
+        } catch (_) { error.serverMayRemain = true; }
       }
       throw error;
     } finally {

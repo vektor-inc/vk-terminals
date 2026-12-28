@@ -615,6 +615,8 @@ const holderConnection = require('./utils/paneHolderConnection').createHolderCon
   tmux: HOLDER_TMUX,
   enabled: () => PANE_HOLDER === 'tmux',
   record: () => residentPaneStop.server(),
+  persisted: () => residentPaneStop.persisted(),
+  flush: () => residentPaneStop.flush(),
   onConnect: holder => rememberHolderServer(holder),
 });
 // 保持役との接続の周期処理。常駐の機能を使わない起動（--plain・--no-claude）でも動かす。
@@ -634,10 +636,6 @@ async function rememberHolderServer(holder) {
   // 照会の間に接続が変わったか、別のサーバーを控えていれば、古い結果は使わない。
   const saved = residentPaneStop.server();
   if (record && unchanged() && saved?.pid === record.pid && saved.startTime === record.startTime) residentPaneStop.rememberServer(record);
-}
-// ペインを作る入口は、この中で同期の create を呼ぶ（保持役へつなぐ必要があるときは、サーバーの有無を待ってから呼ぶ）。
-function whenHolderReady(create) {
-  return tmuxUnavailable ? create() : holderConnection.whenReady(create);
 }
 // 引き渡し待ちの相手（entry）と同じペインか。トークンを消したあとは、控えた場所（サーバー・ペイン番号・pid）で照合する。
 function isDeferredPane(entry, { token, server, paneId, pid }) {
@@ -661,7 +659,6 @@ function holderFailure(error, socket) {
   throw error;
 }
 let tmuxHolder = null;
-let tmuxUnavailable = false; // 保持役のサーバーが無いと確かめたうえで、作れなかった。起動中は作り直さない。
 let holderPaneCreationBlocked = null;
 function blockHolderPaneCreation(error) {
   if (holderPaneCreationBlocked?.code === 'HOLDER_VERIFICATION_FAILED' && error.code !== 'HOLDER_VERIFICATION_FAILED') return;
@@ -3313,7 +3310,7 @@ ipcMain.handle('terminal:restore', async (event) => {
   if (SETUP_SHELL) return { panes: [], order: [], stashOrder: [], missing: 0 };
   if (restoreAttempted) return { panes: [], order: [], stashOrder: [], missing: 0 };
   restoreAttempted = true;
-  if (PANE_HOLDER !== 'tmux' || tmuxUnavailable) {
+  if (PANE_HOLDER !== 'tmux' || holderConnection.unavailable) {
     if (PANE_HOLDER !== 'tmux') residentWorkPanes.finishRestoration();
     return { panes: [], order: [], stashOrder: [], missing: 0 };
   }
@@ -3343,8 +3340,6 @@ ipcMain.handle('terminal:restore', async (event) => {
     }
   } catch (error) {
     console.warn(`${LOG_PREFIX} holder restore failed:`, error);
-    // 保持役の生成失敗を初期ペイン作成時に繰り返して起動を止めない。
-    if (!tmuxHolder && holderConnection.state !== 'unconfirmed') tmuxUnavailable = true;
     if (error.code === 'HOLDER_VERIFICATION_FAILED') blockHolderPaneCreation(error);
     const socket = tmuxHolder?.socket || holderSocketPath();
     if (error.code !== 'HOLDER_VERIFICATION_FAILED') holderFailure(error, socket);
@@ -3440,7 +3435,8 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
   restoredPaneCount = [...ptys.values()].filter(pane => pane.isTmuxPane).length;
   if (!restoredPaneCount) firstTerminalCreated = false;
 });
-ipcMain.handle('terminal:create', (_event, cwd, options = {}) => whenHolderReady(() => {
+// ペインを作る入口は whenReady の中で呼ぶ（保持役へつなぐ必要があるときは、サーバーの有無を待ってから作る）。
+ipcMain.handle('terminal:create', (_event, cwd, options = {}) => holderConnection.whenReady(() => {
   // renderer が送れるのは識別子と選択（id と value）だけ。作業フォルダと本文は押した時点で main が再取得する。
   if (options && options.addonWidget !== undefined) {
     const request = options.addonWidget;
@@ -3640,11 +3636,9 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
   try {
     if (holderPaneCreationBlocked) throw holderPaneCreationBlockedError();
     if (tmuxHolder && !tmuxHolder.active) tmuxHolder = null;
-    if (PANE_HOLDER === 'tmux' && !tmuxHolder && !tmuxUnavailable && holderConnection.mayOpen) {
+    if (PANE_HOLDER === 'tmux' && !tmuxHolder && holderConnection.mayOpen) {
       try { holderConnection.open(); }
       catch (error) {
-        // サーバーが無いのに作れない初期化失敗は、起動中に繰り返さない。接続後の停止は上の active 判定で再生成する。
-        if (holderConnection.state !== 'unconfirmed') tmuxUnavailable = true;
         holderFailure(error, holderSocketPath());
         console.warn(`${LOG_PREFIX} tmux holder failed (${error.message}; socket: ${holderSocketPath()}); using node-pty`);
       }
@@ -4019,7 +4013,7 @@ ipcMain.handle('help:document', async () => {
 const openGuideTerminal = createGuideOpener({
   enabled: !!HELP_FEATURE,
   check: checkHelpStatus,
-  create: (engine) => whenHolderReady(() => createTerminalPane(null, {}, { token: GUIDE_LAUNCH, engine })),
+  create: (engine) => holderConnection.whenReady(() => createTerminalPane(null, {}, { token: GUIDE_LAUNCH, engine })),
   isAlive: (id) => ptys.has(id),
 });
 ipcMain.handle('help:open-guide', () => openGuideTerminal());

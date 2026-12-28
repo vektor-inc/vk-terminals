@@ -1,5 +1,7 @@
 # Changelog
 
+## 1.122.0
+
 - [ 機能追加 ] スマートフォンの相談ルームから、今あるスレッドへの返事と「返事をしない」「要返事に戻す」ができる機能を追加。あわせて要返事の通知文から「パソコンの相談ルームで返事をしてください」を削除（[#826](https://github.com/vektor-inc/vk-terminals/issues/826)）
 - [ 機能追加 ] 追加リストのカードから作業ペインを開く確認画面で、アドオンが用意した選択肢を選んで起動できる機能を追加（VK Orchestrator 側の対応が必要）（[#836](https://github.com/vektor-inc/vk-terminals/issues/836)）
 - [ 仕様変更 ] 相談ルームの発言が届かないときの理由を後から調べられるように、設定フォルダの `resident-delivery-log.jsonl` に記録するように変更（本文は記録しません）（[#827](https://github.com/vektor-inc/vk-terminals/issues/827)）

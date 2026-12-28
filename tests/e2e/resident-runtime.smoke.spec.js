@@ -2,6 +2,7 @@ const { test, expect } = require('@playwright/test');
 const fs = require('node:fs');
 const path = require('node:path');
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app');
+const { restartApp } = require('./helpers/restart-app');
 
 const definition = engine => ({ id: 'resident-one', engine, model: engine === 'claude' ? 'sonnet' : 'gpt-5.4', name: 'Resident', role: 'ROLE_ALPHA $(touch sentinel)', persona: '丁寧', knowledge: [] });
 const ipc = (win, action, value) => win.evaluate(([action, value]) => window.VKIpc.invoke(`resident-agents:${action}`, value), [action, value]);
@@ -144,19 +145,6 @@ for (const engine of ['claude', 'codex']) {
   });
 }
 
-async function restartApp(running, entry = '.') {
-  if (!running.closed) await running.app.close();
-  const { _electron } = require('@playwright/test');
-  const { tmpHome } = running;
-  const env = { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, SHELL: '/bin/zsh',
-    VK_TERMINALS_E2E: '1', VK_TERMINALS_API_PORT: String(await getFreePort()), VK_TERMINALS_DISABLE_TAILSCALE_DETECTION: '1',
-    VK_TERMINALS_HOLDER_RUN_DIR: running.holderDir || '', PATH: path.join(tmpHome, 'bin') + path.delimiter + process.env.PATH };
-  delete env.CLAUDE_CONFIG_DIR; delete env.CODEX_HOME; delete env.ELECTRON_RUN_AS_NODE;
-  running.app = await _electron.launch({ args: [entry], cwd: path.resolve(__dirname, '../..'), env });
-  running.closed = false;
-  running.win = await running.app.firstWindow();
-  await running.win.waitForSelector('#sidebar', { state: 'attached' });
-}
 for (const engine of ['claude', 'codex']) {
   // @title アプリとウィンドウの再作成後の停止状態と保護
   // @check 停止状態・会話ID・閉じる保護が再起動後も維持される。

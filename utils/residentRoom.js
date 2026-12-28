@@ -26,6 +26,7 @@ const Reply = require('./residentRoomReply');
 //   - 宛先の常駐が停止されたとき、その前に受け付けた未配達は、再開後も届けない。項目には、受け付けたときの宛先の停止回数（stop）を持たせ、配達の直前に、いまの停止回数（stopMark。常駐の運用記録に永続化している）と比べる。
 //     時刻ではなく回数で比べるため、時計の変更や同じ時刻の影響を受けず、相談ルームを使えなかった起動のあとでも同じ判定になる。
 const { randomUUID } = require('node:crypto');
+const { NO_DELIVERY_LOG } = require('./residentDeliveryLog');
 const { validateMessage } = require('./paneSend');
 const { parseMentions } = require('./residentRoomMentions');
 const { composeNewMessages, composeLimitNotice } = require('./residentRoomText');
@@ -115,7 +116,7 @@ const clean = (value, chars) => Array.from(String(value).replace(INVISIBLE, ' ')
  * @param {(id: string) => number} [deps.stopMark] 宛先が停止された回数（常駐の運用記録に永続化した値。受け付けより前の停止の分を届けない判定と、配達の間に停止と再開が済んだかの判定に使う）
    * @param {number} [deps.retryOwnershipMs] 所有権を取れなかったとき、取り直すまでの間隔
  */
-function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, deliver, maxRounds, notify = () => {}, now = Date.now, uuid = randomUUID, autoPump = true, warn = console.warn, retryOwnershipMs = 5000, stopMark = () => 0, workPaneState = () => 'closed', responseReader = null, conversation = () => null, attachments = null }) {
+function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, deliver, maxRounds, notify = () => {}, now = Date.now, uuid = randomUUID, autoPump = true, warn = console.warn, retryOwnershipMs = 5000, stopMark = () => 0, workPaneState = () => 'closed', responseReader = null, conversation = () => null, attachments = null, log = NO_DELIVERY_LOG }) {
   // 要約（本文を含まない）。id → summarize() の結果。
   let summaries = new Map();
   const waitReasons = new Map(), delayCounts = new Map(), checkedThreads = new Set();
@@ -135,6 +136,19 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const changed = !waitReasons.has(id) || waitReasons.get(id) !== next;
     waitReasons.set(id, next);
     if (changed) for (const item of list) announce(item.threadId);
+  }
+  // 配達を見送った理由を、対象のスレッドごとに記録する（変わったときだけ書かれる）。見送りを書く条件は、すべてここで確かめる。
+  // 確認を待つ間に、宛先の停止（再開を含む）や、削除・一時停止（再開を含む）・取り下げがあったものは、見送り中にしない。
+  // mark は配達を始める前の宛先の停止回数、pauseMark は候補を作った時点の一時停止の回数。keys があれば、その配達が未読のまま残っているかを見る。
+  function logDeferred(id, mark, list, reason, detail) {
+    if (closed || isStopped(id) || stopMark(id) !== mark) return;
+    for (const { threadId, pauseMark, keys } of list) {
+      if (deleting.has(threadId) || deleted.has(threadId) || pausedSince(threadId, pauseMark)) continue;
+      const remaining = keys
+        ? (dirty.get(threadId) || cache.get(threadId))?.deliveries.some(item => keys.includes(item.key) && item.state === 'unread')
+        : summaries.get(threadId)?.unread.some(item => item.to === id && isDeliverable(item, mark));
+      if (remaining) log.deferred('delivery', id, threadId, reason, detail, mark);
+    }
   }
   function updateDelayCounts() {
     for (const summary of summaries.values()) {
@@ -282,9 +296,11 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       try {
         const thread = clone(await bodyOf(id));
         let changed = false;
-        for (const entry of thread.deliveries) if (entry.state === 'sending') { NoReply.transition(entry, 'unconfirmed'); entry.reason = 'restarted'; entry.doneAt = now(); changed = true; }
+        const cut = new Set(); // 途中で終了して確かめられなくなった宛先。
+        for (const entry of thread.deliveries) if (entry.state === 'sending') { NoReply.transition(entry, 'unconfirmed'); entry.reason = 'restarted'; entry.doneAt = now(); changed = true; cut.add(entry.to); }
         restoring.delete(id);
         if (changed) await commit(thread, { strict: false });
+        for (const to of cut) log.unconfirmed('delivery', to, id, 'restarted');
       } catch (error) {
         if (error.kind === 'temporary') restoring.add(id);
         warn('Resident room restore:', error.message);
@@ -1002,32 +1018,36 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       const next = clone(found.thread);
       const at = now();
       next.stopped = value; next.updatedAt = at;
-      change(next, at);
+      const dropped = change(next, at) || [];
       try { await commit(next); } catch (error) { warn(`Resident room ${operation}:`, error.message); return refuse('save-failed', operation, 'human'); }
+      for (const to of dropped) log.dropped('delivery', to, threadId, 'thread-stopped');
       if (value) pauseMarks.set(threadId, pauseMarkOf(threadId) + 1);
       announce(threadId);
       return { ok: true, thread: threadId, stopped: value, snapshot: snapshotOf(next) };
     });
   }
 
-  // 未配達の分を、届けない記録にする。
+  // 未配達の分を、届けない記録にする。取り下げた宛先を返す。
   function dropUnread(thread, at) {
-    for (const item of thread.deliveries) if (item.state === 'unread') { NoReply.transition(item, 'dropped'); item.reason = 'thread-stopped'; item.doneAt = at; }
+    const dropped = new Set();
+    for (const item of thread.deliveries) if (item.state === 'unread') { NoReply.transition(item, 'dropped'); item.reason = 'thread-stopped'; item.doneAt = at; dropped.add(item.to); }
+    return [...dropped];
   }
 
   /** 人がスレッドを一時停止する。未配達の分は、再開しても届けない。 */
   function pause(threadId) {
-    return changePause(threadId, 'pause', true, (next, at) => { next.stoppedAt = at; dropUnread(next, at); });
+    return changePause(threadId, 'pause', true, (next, at) => { next.stoppedAt = at; return dropUnread(next, at); });
   }
 
   /** 一時停止を解く。停止が原因で終了扱いにされていた要返事（以前の版の記録）は、受け付けに戻す。 */
   async function resume(threadId) {
     const result = await changePause(threadId, 'resume', false, (next, at) => {
       delete next.stoppedAt;
-      dropUnread(next, at);
+      const dropped = dropUnread(next, at);
       // 'ended' の原因は停止か常駐の登録削除だけなので、定義に残る常駐の分は停止が原因と分かる。
       const agents = listDefinitions()?.agents;
       for (const m of next.messages) if (m.replyState === 'ended' && (!agents || agents.some(a => a.id === m.author.id))) m.replyState = 'waiting';
+      return dropped;
     });
     if (result.ok) kick();
     return result;
@@ -1060,6 +1080,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       } finally { deleting.delete(threadId); }
       // 本文を消した時点で削除は確定する。添付を消すのを待つ前に、メモリの状態を忘れる。
       deleted.add(threadId);
+      log.forget(threadId);
       for (const d of body?.deliveries || []) if (d.noReply) { deliveryGenerations.delete(d.noReply.nonce); responseSettledSince.delete(d.noReply.nonce); }
       for (const state of [summaries, cache, dirty, unavailable, restoring, corrupt, checkedThreads, delayCounts, pauseMarks, releasing]) state.delete(threadId);
       touch(threadId); // 読み取り中の古い本文を反映させない。
@@ -1084,6 +1105,8 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       const next = clone(base);
       const at = now();
       let changed = 0;
+      let droppedOther = false; // 停止より前の項目の取り下げ以外で、取り下げたか。
+      const finished = new Map(); // 記録へ残す結果（届いた・確かめられない・取り下げ）。
       const deliverableAt = typeof selector.deliverableAt === 'function' ? selector.deliverableAt() : selector.deliverableAt; // 順番が来た時点の停止回数
       const staleBelow = typeof selector.staleBelow === 'function' ? selector.staleBelow() : selector.staleBelow; // 順番が来た時点の停止回数
       for (const item of next.deliveries) {
@@ -1099,9 +1122,11 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
         }
         // 配達の途中で一時停止があった分は、未読へ戻さない（再開後に届けない）。
         if (target === 'unread' && selector.pauseMark !== undefined && selector.pauseMark !== pauseMarkOf(threadId)) { target = 'dropped'; targetReason = 'thread-stopped'; }
+        if (target === 'dropped' && targetReason !== 'recipient-stopped') droppedOther = true;
         NoReply.transition(item, target, { observation: next.messages[item.seq - 1]?.author.kind === 'human' ? observation : undefined });
         if (targetReason) item.reason = targetReason; else delete item.reason;
         if (item.state !== 'unread' && item.state !== 'sending') item.doneAt = at; else delete item.doneAt;
+        if (['delivered', 'unconfirmed', 'dropped'].includes(target)) finished.set(target, targetReason);
         changed += 1;
       }
       if (changed === 0 || (strict && selector.keys && changed !== selector.keys.length)) {
@@ -1113,6 +1138,11 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
       next.updatedAt = at;
       await commit(next, { strict });
       announce(threadId);
+      for (const [outcome, why] of finished) {
+        if (outcome === 'delivered') log.resolved('delivery', selector.to, threadId);
+        // 停止の前の項目だけを取り下げたときは、再開後に記録した見送りを残す。
+        else log[outcome]('delivery', selector.to, threadId, why, undefined, outcome === 'dropped' && !droppedOther ? staleBelow : undefined);
+      }
       return changed;
     });
   }
@@ -1131,7 +1161,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     for (const summary of summaries.values()) {
       for (const item of summary.unread) {
         const list = byRecipient.get(item.to) || [];
-        list.push({ threadId: summary.id, at: item.at, stopped: summary.stopped });
+        list.push({ threadId: summary.id, at: item.at, stopped: summary.stopped, pauseMark: pauseMarkOf(summary.id) });
         byRecipient.set(item.to, list);
       }
     }
@@ -1165,7 +1195,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   // list は、周期の最初に 1 回の走査で作った、宛先の未読を持つスレッド。definitions は、周期の最初に 1 回読んだ定義。
   async function attempt(id, list, definitions) {
     const mark = stopMark(id); // 配達を始める前に控える（待ち中に停止と再開が済んだ分を、再開後に届けない）
-    if (!definitions) { recordWait(id, null, list); return; }
+    if (!definitions) { recordWait(id, null, list); logDeferred(id, mark, list, 'unknown', 'definitions-unreadable'); return; }
     if (!definitions.agents.some(agent => agent.id === id)) { waitReasons.delete(id); await dropThreads(id, list, 'recipient-removed'); return; }
     if (isStopped(id)) { waitReasons.delete(id); await dropThreads(id, list, 'recipient-stopped', { stale: stopMark(id) }); return; }
     const stoppedThreads = list.filter(item => item.stopped);
@@ -1173,10 +1203,14 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     const open = list.filter(item => !item.stopped);
     if (!open.length) return;
     let gate;
-    try { gate = await canDeliver(id); }
-    catch (error) { recordWait(id, null, open); throw error; }
+    let detail;
+    try { gate = await canDeliver(id, { onDetail: value => { detail = value; } }); }
+    catch (error) { recordWait(id, null, open); logDeferred(id, mark, open, 'unknown', 'check-failed'); throw error; }
     if (isStopped(id) || stopMark(id) !== mark) waitReasons.delete(id);
-    else recordWait(id, gate.ok ? null : gate.reason, open);
+    else {
+      recordWait(id, gate.ok ? null : gate.reason, open);
+      if (!gate.ok && gate.reason !== 'stopped') logDeferred(id, mark, open, gate.reason, detail); // 停止は、下の取り下げで記録する。
+    }
     // ランタイムの未登録（not-found）は削除とは限らない。削除は周期の定義だけで判定する。
     if (!gate.ok) {
       if (gate.reason === 'stopped') await dropThreads(id, open, 'recipient-stopped', { stale: stopMark(id) });
@@ -1186,19 +1220,26 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     if (closed || isStopped(id) || stopMark(id) !== mark) return;
     for (const candidate of open) {
       const threadId = candidate.threadId;
-      // 本文を取れないスレッドは、配達も取り下げもせず見送る。項目ごとの停止回数は、本文を取れたときだけ判定する。
-      let thread;
-      try { thread = await bodyOf(threadId); } catch (error) { warn('Resident room delivery read:', error.message); continue; }
-      if (closed || isStopped(id) || stopMark(id) !== mark) return; // 待っている間に停止・再開があった。この周期は見送る
-      // 停止回数が、受け付けたときより増えていれば、停止の前に受け付けた未配達。停止中に再開されていても、届けない記録にする。取り下げを保存できなくても、下の計画からは外れる。
-      const stops = stopMark(id);
-      const stale = thread.deliveries.filter(entry => entry.to === id && entry.state === 'unread' && isStaleForStop(entry, stops)).map(entry => entry.key);
-      if (stale.length) await setStates(threadId, { keys: stale, to: id, from: ['unread'], staleBelow: stops }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room drop:', error.message));
-      if (closed || isStopped(id) || stopMark(id) !== mark) return; // 取り下げの待ちの間に停止・再開があった。この周期は見送る
-      const plan = await planOf(thread, id, stops);
-      if (!plan) { await repairSummary(threadId); continue; } // 索引の写しが本文と食い違っていた。本文を正として直し、次の候補へ。
-      await deliverPlan(id, threadId, plan, mark, stops);
-      return;
+      // 本文の取得から配達の結果の記録まで、覚えておく本文から外さない（待つ間に外れると、見送った理由を残せない）。
+      pin(threadId);
+      try {
+        // 本文を取れないスレッドは、配達も取り下げもせず見送る。項目ごとの停止回数は、本文を取れたときだけ判定する。
+        let thread;
+        try { thread = await bodyOf(threadId); } catch (error) { warn('Resident room delivery read:', error.message); logDeferred(id, mark, [candidate], 'unknown', 'thread-read-failed'); continue; }
+        if (closed || isStopped(id) || stopMark(id) !== mark) return; // 待っている間に停止・再開があった。この周期は見送る
+        // 停止回数が、受け付けたときより増えていれば、停止の前に受け付けた未配達。停止中に再開されていても、届けない記録にする。取り下げを保存できなくても、下の計画からは外れる。
+        const stops = stopMark(id);
+        const stale = thread.deliveries.filter(entry => entry.to === id && entry.state === 'unread' && isStaleForStop(entry, stops)).map(entry => entry.key);
+        if (stale.length) await setStates(threadId, { keys: stale, to: id, from: ['unread'], staleBelow: stops }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room drop:', error.message));
+        if (closed || isStopped(id) || stopMark(id) !== mark) return; // 取り下げの待ちの間に停止・再開があった。この周期は見送る
+        const plan = await planOf(thread, id, stops);
+        if (!plan) { await repairSummary(threadId); continue; } // 索引の写しが本文と食い違っていた。本文を正として直し、次の候補へ。
+        // 本文と添付の確認を待つ間に、停止・削除・一時停止（再開を含む）があった計画は使わず、次の周期で作り直す。
+        if (closed || isStopped(id) || stopMark(id) !== mark) return;
+        if (deleting.has(threadId) || deleted.has(threadId) || pausedSince(threadId, candidate.pauseMark)) continue;
+        await deliverPlan(id, candidate, plan, mark, stops);
+        return;
+      } finally { unpin(threadId); }
     }
   }
 
@@ -1212,39 +1253,40 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
     }).catch(error => warn('Resident room summary:', error.message));
   }
 
-  async function deliverPlan(id, threadId, plan, mark, stops) {
+  async function deliverPlan(id, { threadId, pauseMark }, plan, mark, stops) {
     const keys = plan.items.map(entry => entry.key);
-    const pauseMark = pauseMarkOf(threadId);
     if (plan.nonce) {
       const previous = plan.items.find(d => d.noReply?.attempt > 1)?.noReply;
       deliveryGenerations.set(plan.nonce, previous ? (deliveryGenerations.get(previous.nonce) || 0) : Infinity);
     }
     // 書き込みの前に sending として保存する。保存できなければ届けない（届いたのに記録が残らず、再起動後に二重に届くのを防ぐ）。
-    pin(threadId);
-    try {
-      try { await setStates(threadId, { keys, to: id, from: ['unread'], deliverableAt: () => stopMark(id), onlyIf: thread => !thread.stopped }, 'sending', { strict: true, observation: plan.nonce && responseReader ? responseReader.prepare(conversation(id), plan.nonce, now(), plan.items[0]?.noReply?.attempt || 1) : null }); } catch (error) { warn('Resident room delivery mark:', error.message); return; }
-      // 配達中の確認は、メモリの本文で行う（配達中のスレッドは、覚えておく本文から外さない）。宛先・種類・状態を本文で確かめる。終了の手続きに入ったときも、続けない。
-      const stillSending = () => {
-        const latest = dirty.get(threadId) || cache.get(threadId);
-        if (closed || !latest || deleting.has(threadId) || deleted.has(threadId) || pausedSince(threadId, pauseMark, latest) || isStopped(id) || stopMark(id) !== mark) return false;
-        return keys.every(key => { const entry = latest.deliveries.find(item => item.key === key); return entry && entry.to === id && entry.state === 'sending' && isDeliverable(entry, stopMark(id)); });
-      };
-      let outcome = { status: 'unconfirmed' };
-      const onSubmitted = () => { if (plan.nonce && deliveryGenerations.get(plan.nonce) === Infinity) deliveryGenerations.set(plan.nonce, ++deliveryGeneration); };
-      try { outcome = await deliver(id, plan.text, { shouldContinue: stillSending, onSubmitted }) || outcome; } catch (error) { warn('Resident room delivery:', error.message); }
-      const finish = (state, reason) => setStates(threadId, { keys, to: id, from: ['sending'], pauseMark }, state, { reason }).catch(error => warn('Resident room delivery record:', error.message));
-      if (outcome.status === 'delivered') { if (plan.nonce && deliveryGenerations.get(plan.nonce) === Infinity) onSubmitted(); await finish('delivered'); }
-      else if (outcome.status === 'not-sent') {
-        const latest = dirty.get(threadId) || cache.get(threadId) || null;
-        if (outcome.reason === 'invalid') await finish('dropped', 'invalid-text');
-        else if (pausedSince(threadId, pauseMark, latest)) await finish('dropped', 'thread-stopped');
-        // 受信者が停止された間に断られた分は、再開より前に、届けない記録にする（再開後に、停止をまたいだ発言を届けない）。
-        else if (isStopped(id)) await finish('dropped', 'recipient-stopped');
-        // 停止と再開が済んでいたときは、順番待ちの中で項目ごとに判定する。停止の前に受け付けた項目だけ取り下げ、再開後に受け付けた項目は未読に戻して次の周期で届ける。
-        else if (stopMark(id) !== mark || outcome.reason === 'stopped') await setStates(threadId, { keys, to: id, from: ['sending'], pauseMark, staleBelow: () => stopMark(id), otherwise: 'unread' }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room delivery record:', error.message));
-        else { recordWait(id, outcome.reason, [{ threadId }]); await finish('unread'); }
-      } else await finish('unconfirmed', 'unconfirmed');
-    } finally { unpin(threadId); }
+    try { await setStates(threadId, { keys, to: id, from: ['unread'], deliverableAt: () => stopMark(id), onlyIf: thread => !thread.stopped }, 'sending', { strict: true, observation: plan.nonce && responseReader ? responseReader.prepare(conversation(id), plan.nonce, now(), plan.items[0]?.noReply?.attempt || 1) : null }); } catch (error) { warn('Resident room delivery mark:', error.message); logDeferred(id, mark, [{ threadId, pauseMark, keys }], 'unknown', 'mark-save-failed'); return; }
+    // 配達中の確認は、メモリの本文で行う（配達中のスレッドは、覚えておく本文から外さない）。宛先・種類・状態を本文で確かめる。終了の手続きに入ったときも、続けない。
+    let refusedWhileDeleting = false; // 削除に失敗すると取り下げにならないため、配達ログへ残す。
+    const stillSending = () => {
+      refusedWhileDeleting = deleting.has(threadId);
+      const latest = dirty.get(threadId) || cache.get(threadId);
+      if (closed || !latest || deleting.has(threadId) || deleted.has(threadId) || pausedSince(threadId, pauseMark, latest) || isStopped(id) || stopMark(id) !== mark) return false;
+      return keys.every(key => { const entry = latest.deliveries.find(item => item.key === key); return entry && entry.to === id && entry.state === 'sending' && isDeliverable(entry, stopMark(id)); });
+    };
+    let outcome = { status: 'unconfirmed' };
+    const onSubmitted = () => { if (plan.nonce && deliveryGenerations.get(plan.nonce) === Infinity) deliveryGenerations.set(plan.nonce, ++deliveryGeneration); };
+    let detail;
+    let loggedReason; // 配達の結果の理由と記録する理由が違うときだけ渡される。
+    try { outcome = await deliver(id, plan.text, { shouldContinue: stillSending, onSubmitted, onDetail: (value, reason) => { detail = refusedWhileDeleting && reason === 'not-sent' ? 'thread-deleting' : value; loggedReason = reason; } }) || outcome; } catch (error) { warn('Resident room delivery:', error.message); }
+    const finish = (state, reason) => setStates(threadId, { keys, to: id, from: ['sending'], pauseMark }, state, { reason }).catch(error => warn('Resident room delivery record:', error.message));
+    if (outcome.status === 'delivered') { if (plan.nonce && deliveryGenerations.get(plan.nonce) === Infinity) onSubmitted(); await finish('delivered'); }
+    else if (outcome.status === 'not-sent') {
+      const latest = dirty.get(threadId) || cache.get(threadId) || null;
+      if (outcome.reason === 'invalid') await finish('dropped', 'invalid-text');
+      else if (pausedSince(threadId, pauseMark, latest)) await finish('dropped', 'thread-stopped');
+      // 受信者が停止された間に断られた分は、再開より前に、届けない記録にする（再開後に、停止をまたいだ発言を届けない）。
+      else if (isStopped(id)) await finish('dropped', 'recipient-stopped');
+      // 停止と再開が済んでいたときは、順番待ちの中で項目ごとに判定する。停止の前に受け付けた項目だけ取り下げ、再開後に受け付けた項目は未読に戻して次の周期で届ける。
+      else if (stopMark(id) !== mark || outcome.reason === 'stopped') await setStates(threadId, { keys, to: id, from: ['sending'], pauseMark, staleBelow: () => stopMark(id), otherwise: 'unread' }, 'dropped', { reason: 'recipient-stopped' }).catch(error => warn('Resident room delivery record:', error.message));
+      // 未読へ戻してから記録する。戻す前に一時停止などがあれば、取り下げになり、見送り中にしない。
+      else { recordWait(id, outcome.reason, [{ threadId }]); await finish('unread'); logDeferred(id, mark, [{ threadId, pauseMark, keys }], loggedReason || (detail === 'access-changed' ? 'unknown' : outcome.reason || 'not-sent'), detail); }
+    } else await finish('unconfirmed', 'unconfirmed');
   }
 
   function resolveResponses(thread, residentId, generation) {

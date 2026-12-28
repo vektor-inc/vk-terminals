@@ -8,6 +8,8 @@ function residentMessage(reason, engine) {
     case 'restriction-unconfirmed': return 'Codex の操作の制限を確認できないため、起動しませんでした。Codex の設定（組織の管理設定を含む）と CLI の版を確かめてから、サイドバーの「再開」を押してください。';
     case 'claude-outdated': return 'Claude Code が古いため起動できません。最新版に更新してから、サイドバーの「再開」を押してください。';
     case 'duplicate-panes': return '同じ定義のペインが複数見つかりました。この定義を削除して保存し、アプリを起動し直してから定義を作り直してください。';
+    case 'ticket-mismatch': return '前回のペインの起動票の内容が合わないため、引き継げません。この定義を削除して保存すると、残っているペインは通常のペインとして開けます。そのあと、定義を作り直してください。';
+    case 'pane-unconfirmed': return '前のペインが終了したか確認できないため、起動を待っています。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。';
     case 'record-corrupt': return '常駐エージェントの実行記録が壊れています。この定義を削除して、作り直してください。';
     case 'ownership-mismatch': return '前回のペインを確認できません。サイドバーの「再開」でもう一度確認し、直らないときはアプリを起動し直してください。';
     case 'restore-failed': return '前回のペインを引き継げませんでした。自動でやり直しています。しばらく待っても直らないときは、アプリを起動し直してください。定義の編集と削除はできます。';

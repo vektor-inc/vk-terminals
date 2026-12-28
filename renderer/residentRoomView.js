@@ -1193,14 +1193,14 @@
     function renderCardContext() {
       const agent = currentCardAgent();
       const state = agentStates.get(agent?.id);
-      const problem = selected === null && agent && ['stopped', 'error'].includes(state?.status);
+      const problem = selected === null && agent && ['stopping', 'stopped', 'error'].includes(state?.status);
       const operation = state?.roomOperation;
       const focusedAction = cardStatus.contains(document.activeElement) ? document.activeElement.dataset.roomAction : null;
       const key = JSON.stringify([selected, agent?.id, agent?.name, state?.status, state?.error, state?.roomBlocked, operation, state?.roomFailure, state?.roomPane]);
       setHidden(cardStatus, !problem);
       updateContent(cardStatus, key, () => {
         if (!problem) return [];
-        const nodes = [el('p', '', `${agent.name}は${state.status === 'stopped' ? '停止中です。再開してから送ってください。' : `異常で止まっています。${state.error || ''}${state.roomPane ? 'ペインで原因を確かめてください。' : ''}`}`)];
+        const nodes = [el('p', '', `${agent.name}は${state.status === 'stopping' ? '停止を確認しています。再開してから送ってください。' : state.status === 'stopped' ? '停止中です。再開してから送ってください。' : `異常で止まっています。${state.error || ''}${state.roomPane ? 'ペインで原因を確かめてください。' : ''}`}`)];
         // 停止の応答待ちを、再開中と誤って案内しない。
         const resume = button(operation === 'resume' ? '再開しています…' : operation === 'stop' ? '停止しています…' : `${agent.name}を再開`, () => { if (!state.roomBlocked && !operation) onResume(agent.id); });
         resume.dataset.roomAction = 'resume';

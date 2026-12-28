@@ -8,6 +8,7 @@ const vm = require('node:vm');
 const { TmuxHolder } = require('../utils/paneHolder');
 const { terminatePtyAndWait } = require('../utils/ptyShutdown');
 const { createResidentPaneStop } = require('../utils/residentPaneStop');
+const { stopAgentChildren } = require('../utils/restartAgent');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
 const tmux = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'tmux')).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return true; } catch (_) { return false; } });
@@ -71,8 +72,8 @@ test('消えたことを確かめられない停止は失敗し、ペイン一�
   assert.equal(f.ptys.has('1'), false);
   assert.equal(f.listed(pane), true);
   f.holder.tmux = path.join(f.dir, 'missing-tmux'); // 問い合わせも届かない
-  await assert.rejects(f.stopPane('1'), error => error.reason === 'stop-failed');
-  await assert.rejects(f.stopPane('1'), error => error.reason === 'stop-failed');
+  await assert.rejects(f.stopPane('1'), error => error.residentPaneUnconfirmed === true);
+  await assert.rejects(f.stopPane('1'), error => error.residentPaneUnconfirmed === true);
   f.holder.tmux = tmux;
   await f.stopPane('1');
   assert.equal(f.listed(pane), false);
@@ -85,7 +86,7 @@ test('kill-pane が効かずペインが残るあいだは、停止を失敗に�
   const wrapper = path.join(f.dir, 'tmux-no-kill');
   fs.writeFileSync(wrapper, `#!/bin/sh\ncase " $* " in *" kill-pane "*) exit 1;; esac\nexec '${tmux}' "$@"\n`, { mode: 0o700 });
   f.holder.tmux = wrapper;
-  await assert.rejects(f.stopPane('1'), error => error.reason === 'stop-failed');
+  await assert.rejects(f.stopPane('1'), error => error.residentPaneUnconfirmed === true);
   assert.equal(f.ptys.has('1'), true);
   assert.equal(f.listed(pane), true);
 });
@@ -102,7 +103,7 @@ test('すでに消えたペインと、終了した tmux サーバーは、消�
   assert.equal(rest.exited, true);
 });
 
-test('番号が同じでもプロセスが違うペイン（作り直した tmux サーバーのもの）は終了しない', { skip }, async t => {
+test('停止する対象の照合は、ペイン番号とプロセス番号の両方で行う', { skip }, async t => {
   const f = holderFixture(t);
   const pane = f.add('1');
   const real = pane.pid;
@@ -132,4 +133,128 @@ test('アプリの終了の停止は、tmux への問い合わせを待たない
   const ledger = createResidentPaneStop(); ledger.track('1', pane);
   await mainStopPane(new Map([['1', pane]]), ledger, [])('1', { shutdown: true });
   assert.deepEqual(calls, ['kill']);
+});
+
+const quiet = t => { const warn = console.warn; console.warn = () => {}; t.after(() => { console.warn = warn; }); };
+
+test('tmux サーバーが動いたままソケットが無くなっても、ペインが消えたとは扱わない', { skip }, async t => {
+  const f = holderFixture(t);
+  const pane = f.add('1');
+  fs.unlinkSync(f.holder.socket);
+  // 後片付けのために、ソケットを作り直させる。
+  const restoreSocket = async () => {
+    process.kill(f.holder.server.pid, 'SIGUSR1');
+    for (let i = 0; i < 100 && !fs.existsSync(f.holder.socket); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  };
+  try {
+    await assert.rejects(f.stopPane('1'), error => error.residentPaneUnconfirmed === true);
+    assert.equal(pane.exited, false);
+    assert.equal(f.ledger.tracks('1'), true);
+  } finally { await restoreSocket(); }
+  await f.stopPane('1');
+  assert.equal(f.listed(pane), false);
+});
+
+test('配下の停止が失敗しても、照会し直してペインが消えていれば成功にする', { skip }, async t => {
+  const f = holderFixture(t);
+  const pane = f.add('1');
+  await f.ledger.stop('1', async () => { f.command(['kill-pane', '-t', pane.paneId]); throw new Error('Resident process could not be stopped'); });
+  assert.equal(pane.exited, true);
+  assert.equal(f.ledger.tracks('1'), false);
+});
+
+test('停止する対象の照合は、終了の指示と同じ操作で行う', { skip }, async t => {
+  const f = holderFixture(t);
+  const pane = f.add('1');
+  const query = f.holder.hasPane.bind(f.holder);
+  // 事前の照会は通して、指示の側の照合を確かめる。
+  const killAfterQuery = async target => {
+    let first = true;
+    f.holder.hasPane = async (...args) => { if (first) { first = false; return true; } return query(...args); };
+    try { await f.holder.killPaneConfirmed(target); } finally { f.holder.hasPane = query; }
+  };
+  await killAfterQuery({ paneId: pane.paneId, pid: pane.pid + 1000000 });
+  assert.equal(f.listed(pane), true);
+  const server = f.holder.server;
+  f.holder.server = { ...server, startTime: server.startTime + 1 };
+  await assert.rejects(killAfterQuery(pane));
+  assert.equal(f.listed(pane), true);
+  f.holder.server = server;
+  await f.holder.killPaneConfirmed(pane);
+  assert.equal(f.listed(pane), false);
+});
+
+test('配下の停止は、起点の起動時刻を照合してから指示を送る', async () => {
+  const signals = [];
+  const table = '10 1 Mon Dec 28 10:00:00 2026\n11 10 Mon Dec 28 10:00:01 2026\n';
+  const deps = { platform: 'darwin', listProcesses: async () => table, killProcess: pid => signals.push(pid), wait: async () => {} };
+  assert.equal(await stopAgentChildren(10, deps, { rootStartedAt: 'Mon Dec 28 09:00:00 2026', timeoutMs: 20 }), false);
+  assert.deepEqual(signals, []);
+});
+
+test('停止は、照会の前に控えた起動時刻を配下の停止へ渡す', async () => {
+  const calls = [];
+  const ledger = createResidentPaneStop({ processStartedAt: async () => { calls.push('start'); return 'started'; } });
+  ledger.track('1', { isTmuxPane: true, pid: 10, exit() {}, holder: { hasPane: async () => { calls.push('query'); return true; }, killPaneConfirmed: async () => {} } });
+  await ledger.stop('1', async (pid, startedAt) => calls.push(`${pid} ${startedAt}`));
+  assert.deepEqual(calls, ['start', 'query', '10 started']);
+});
+
+test('tmux の照会を待っている停止は、アプリの終了で打ち切り、終了の指示へ進まない', { skip }, async t => {
+  const f = holderFixture(t);
+  const pane = f.add('1');
+  const wrapper = path.join(f.dir, 'tmux-hang');
+  fs.writeFileSync(wrapper, '#!/bin/sh\nexec sleep 30\n', { mode: 0o700 });
+  f.holder.tmux = wrapper;
+  const started = Date.now();
+  const stopping = f.stopPane('1');
+  setTimeout(() => f.ledger.abort(), 100);
+  await assert.rejects(stopping, error => error.residentStopAborted === true);
+  assert.ok(Date.now() - started < 1500, String(Date.now() - started));
+  await assert.rejects(f.stopPane('1'), error => error.residentStopAborted === true);
+  f.holder.tmux = tmux;
+  assert.equal(f.listed(pane), true);
+  assert.deepEqual(f.stoppedChildren, []);
+});
+
+test('控えは、同じペインのものだけを外す', () => {
+  const ledger = createResidentPaneStop();
+  const first = { isTmuxPane: true }; const second = { isTmuxPane: true };
+  ledger.track('1', first);
+  ledger.track('1', undefined); // 一覧に無いペインの控え直しで、外れない
+  ledger.track('2', { isTmuxPane: false });
+  ledger.untrack('1', second);
+  assert.equal(ledger.get('1'), first);
+  assert.equal(ledger.tracks('2'), false);
+  ledger.untrack('1', first);
+  assert.equal(ledger.tracks('1'), false);
+});
+
+test('終了が確定したペインの控えは解放し、制御クライアントの切断による終了の通知では保つ', () => {
+  const marker = 'function registerTerminalProcess';
+  const body = source.slice(source.indexOf(marker), source.indexOf('\n}\n', source.indexOf(marker)) + 2);
+  const noop = new Proxy(function () {}, { get: (target, key) => key === Symbol.toPrimitive ? () => '' : key === 'then' ? undefined : noop, apply: () => noop, construct: () => noop });
+  for (const active of [true, false]) {
+    const ledger = createResidentPaneStop();
+    let exit;
+    const pane = { isTmuxPane: true, holder: { active }, write() {}, resize() {}, onData() {}, onExit(callback) { exit = callback; } };
+    const context = { residentPaneStop: ledger, console };
+    vm.createContext(context);
+    vm.runInContext(body, context);
+    // 関数が参照するほかの名前は、何もしない値に置き換える。
+    const run = action => {
+      for (;;) {
+        try { return action(); } catch (error) {
+          const name = /^(\S+) is not defined$/.exec(error.message)?.[1];
+          if (!name) throw error;
+          context[name] = noop;
+        }
+      }
+    };
+    run(() => context.registerTerminalProcess('1', pane, '/bin/sh', { hasAgent: false }));
+    assert.equal(ledger.tracks('1'), false); // 常駐でないペインは控えない
+    ledger.track('1', pane);
+    run(() => exit());
+    assert.equal(ledger.tracks('1'), !active);
+  }
 });

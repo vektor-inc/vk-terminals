@@ -27,7 +27,7 @@
       // 状態の通知ごとに呼ぶ。引き継いで表示してよいときだけ、表示する termId を返す。
       take({ id, next, now, canShow }) {
         if (!pending || pending.agentId !== id) return null;
-        if (!next || next.status === 'stopped' || now > pending.until || pending.generation !== generation) {
+        if (!next || next.status === 'stopped' || next.status === 'stopping' || now > pending.until || pending.generation !== generation) {
           pending = null;
           return null;
         }

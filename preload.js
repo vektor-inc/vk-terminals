@@ -46,7 +46,7 @@ function isSafeHttpUrl(url) {
 // renderer → main（応答あり）
 const INVOKE_CHANNELS = new Set([
   'resident-agents:read', 'resident-agents:register-templates', 'resident-agents:save', 'resident-agents:remove',
-  'resident-agents:stop', 'resident-agents:resume', 'resident-agents:states', 'resident-agents:availability',
+  'resident-agents:stop', 'resident-agents:resume', 'resident-agents:states', 'resident-agents:availability', 'resident-agents:demoted-pane',
   'resident-agents:handoff-pending-add', 'resident-agents:handoff-pending-remove', 'resident-agents:handoff-take-held', 'resident-agents:handoff-send-now', 'resident-agents:handoff-retry', 'resident-agents:handoff-dismiss',
   'resident-room:attachment-import', 'resident-room:attachment-cancel', 'resident-room:attachment-image',
   'resident-room:response', 'resident-room:delivery-wait-pane', 'resident-room:preview', 'resident-room:dismiss', 'resident-room:show-work-pane', 'resident-room:list', 'resident-room:read', 'resident-room:post', 'resident-room:pause', 'resident-room:resume', 'resident-room:delete',
@@ -98,6 +98,7 @@ const SEND_CHANNELS = new Set([
   'terminal:input', 'terminal:composition',
   'terminal:resize',
   'terminal:kill',
+  'terminal:adopt-ready',
   'terminal:new-pane-created',
   'terminal:close-pane-done',
   'terminal:renderer-ready',
@@ -127,7 +128,7 @@ const ON_CHANNELS = new Set([
   'terminal:title',
   'terminal:set-status',
   'terminal:set-lock',
-  'resident-agents:changed', 'resident-agents:definitions-changed', 'resident-agents:demoted', 'resident-agents:handoff-input-held', 'resident-room:open-message', 'resident-room:reply-announcement', 'resident-room:changed', 'resident-room:work-panes-changed',
+  'resident-agents:changed', 'resident-agents:definitions-changed', 'resident-agents:demoted', 'resident-agents:pane-unconfirmed', 'resident-agents:handoff-input-held', 'resident-room:open-message', 'resident-room:reply-announcement', 'resident-room:changed', 'resident-room:work-panes-changed',
   'terminal:auto-input',
   'terminal:agentroom',
   'terminal:show-resident-response', 'terminal:show-work-pane', 'terminal:request-new-pane',

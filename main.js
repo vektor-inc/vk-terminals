@@ -111,7 +111,15 @@ const { getReadyPatternForEngine, attachTrustAutoResponder } = require('./utils/
 // 終了時、各 pty の onExit（終了通知）が届くまで待ってから終わらせるための小道具
 // （issue #409）。詳細は utils/ptyShutdown.js のコメントを参照。
 const { terminatePtyAndWait, terminateAllPtysAndWaitIncludingExiting } = require('./utils/ptyShutdown');
-const residentPaneStop = require('./utils/residentPaneStop').createResidentPaneStop();
+const residentPaneStop = require('./utils/residentPaneStop').createResidentPaneStop({
+  processStartedAt: async pid => parseProcessTable(await listProcessesForRestart()).startedAtByPid.get(pid),
+});
+const residentPaneHandover = require('./utils/residentPaneHandover').createResidentPaneHandover({
+  getPty: id => ptys.get(id), ledger: residentPaneStop,
+  reattach: (id, pane) => reattachHeldPane(id, pane),
+  announce: (ids, cause) => announceDemotedResidentPanes(ids, cause),
+  notifyUnconfirmed: () => { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:pane-unconfirmed'); },
+});
 // before-quit の待ち合わせ状態（idle/pending/done）とペイン作成の可否判定を切り出した
 // 状態機械（issue #409 レビュー対応・MEDIUM-2）。詳細は utils/ptyShutdownGate.js を参照。
 const { createPtyShutdownGate } = require('./utils/ptyShutdownGate');
@@ -198,6 +206,7 @@ const {
   createAgentGenerationStore,
   validateRestartAgentRequest,
   stopAgentChildren,
+  parseProcessTable,
   STOP_GUARDED,
 } = require('./utils/restartAgent');
 const { resolveInstanceId, buildHealthResponse } = require('./utils/instanceId');
@@ -3048,6 +3057,8 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
     if (visibleData && win && !win.isDestroyed()) win.webContents.send('terminal:data', id, visibleData, screenSnapshot);
   });
   ptyProcess.onExit(() => {
+    // 終了が確定したペインは控えから外す。制御クライアントが落ちた通知だけのときは、実物が残りうるため控えを保つ。
+    if (ptyProcess.holder?.active) residentPaneStop.untrack(id, ptyProcess);
     stopPromptWatcher();
     outputReplay.delete(id);
     ptys.delete(id);
@@ -3064,7 +3075,6 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
     if (win && !win.isDestroyed()) win.webContents.send('terminal:exit', id);
   });
   ptys.set(id, ptyProcess);
-  residentPaneStop.track(id, ptyProcess);
   ptyShellExecutables.set(id, shell);
   agentGenerations.initialize(id, hasAgent);
   for (let index = 1; index < generation; index++) agentGenerations.increment(id);
@@ -3386,7 +3396,7 @@ ipcMain.handle('terminal:create', (_event, cwd, options = {}) => {
   if (!options || options.launchAttemptId === undefined) {
     const created = createTerminalPane(cwd, options);
     // main が出した常駐の作成要求の番号と一致するときだけ、登録した直後（画面との往復の前）に常駐の印を付ける。
-    provisionalResidentPanes.claim(options?.residentRequestId, created?.id);
+    if (provisionalResidentPanes.claim(options?.residentRequestId, created?.id)) residentPaneStop.track(created.id, ptys.get(String(created.id)));
     return created;
   }
   const ledger = getLaunchAttemptLedger();
@@ -4061,8 +4071,37 @@ ipcMain.on('terminal:close-pane-done', (event, payload = {}) => {
 async function discardResidentPane(id) {
   if (!residentPaneStop.tracks(id)) { killPane(id); return; }
   try { await residentPaneStop.stop(id); }
-  catch (error) { console.warn('Resident pane cleanup:', error.message); announceDemotedResidentPanes([id]); }
+  catch (error) {
+    console.warn('Resident pane cleanup:', error.message);
+    if (!error.residentStopAborted) await residentPaneHandover.handOver([id], 'cleanup');
+  }
 }
+
+// 一覧（ptys）から外れた保持役のペインを、同じペインのまま登録し直す。
+function reattachHeldPane(id, held) {
+  if (!tmuxHolder?.active) tmuxHolder = new TmuxHolder(holderOptions());
+  const identity = tmuxHolder.listPanes().find(pane => pane.paneId === held.paneId && pane.pid === held.pid);
+  if (!identity) throw new Error('held pane is not listed');
+  if (!verifyHolder({ stage: 'restore', tmuxPath: HOLDER_TMUX, socket: tmuxHolder.socket, paneId: identity.paneId })) throw new Error('tmux holder verification failed');
+  const pane = tmuxHolder.attachPane(identity);
+  const agent = resolveHolderPaneAgent(identity);
+  registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.hasAgent ? agent.generation : 1 });
+  try { pane.setResidentToken(null); } catch (error) { console.warn('Resident token could not be cleared:', error.message); }
+}
+// 画面に端末の無いペインを通常のペインとして作るための値。常駐として保護しているペインには返さない。
+ipcMain.handle('resident-agents:demoted-pane', (event, termId) => {
+  const id = String(termId);
+  if (event.sender !== win?.webContents || !ptys.has(id) || isProtectedResidentPane(id)) return null;
+  return { id, cwd: lastPaneLayout?.panes?.find(pane => String(pane.id) === id)?.cwd || os.homedir() };
+});
+// 上で作った端末の準備ができた。覚えている画面を流す手順は、起動時の復元と同じ。
+ipcMain.on('terminal:adopt-ready', (event, ready) => {
+  const pane = ptys.get(String(ready?.id));
+  if (event.sender !== win?.webContents || !pane) return;
+  if (pane.isTmuxPane) { pane.beginReplay(); pane.pendingReplay = pane.replay; }
+  else outputReplay.hold(String(ready.id));
+  ipcMain.emit('terminal:restore-ready', event, [ready]);
+});
 
 /**
  * 指定された cwd で追加ペインを 1 枚作成する。
@@ -4151,14 +4190,14 @@ function notifyResidentState(state) {
   if (state.stopped || state.deleted) residentPaneWatch.stop(state.id);
   residentAdapter.notify({ ...shown, watchingPanes: residentPaneWatch.panes(state.id) });
   residentPaneWatch.pump();
-  if (state.deleted) announceDemotedResidentPanes(demoted);
+  if (state.deleted) void residentPaneHandover.handOver(demoted);
 }
 // 手放したペイン（常駐のトークンを消したもの）を通常のペインとして画面へ知らせる。画面は常駐の印を外して並べる。
 // 常駐の保護は印だけで持ち、API・利用者が付けたロック（lock）には触れない。通知を受けられなくても、トークンが無いので、作り直し・起動し直しでも通常ペインとして出る。
-function announceDemotedResidentPanes(termIds) {
+function announceDemotedResidentPanes(termIds, cause) {
   if (!Array.isArray(termIds) || !termIds.length) return;
   if (!win || win.isDestroyed()) return;
-  try { win.webContents.send('resident-agents:demoted', termIds); } catch (error) { console.warn('Resident demotion notice:', error.message); }
+  try { win.webContents.send('resident-agents:demoted', termIds, ...(cause ? [cause] : [])); } catch (error) { console.warn('Resident demotion notice:', error.message); }
 }
 // 定義を正しく読めた状態で、トークンを持つのに、所有も作成の途中でもなく、起動票の鍵がどの定義にも一致しない（または起動票が無い）ペインを手放す。
 // ペインは終了しない。定義か起動票のフォルダを読めないときは何もしない。
@@ -4233,7 +4272,12 @@ function startResidents() {
   residentAdapter = require('./utils/residentAgentAdapter').createResidentAdapter({
     dataDirectory: DATA_DIR, files, getPty: id => ptys.get(id), listPtys: () => [...ptys],
     paneAccess: residentPaneAccess,
-    createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
+    // 片付けを確かめられていないペインがある間は、新しいペインを作らない。
+    createPane: async cwd => (await residentPaneHandover.settle())
+      ? createAdditionalPane(cwd, { noClaude: true, resident: true })
+      : { error: 'resident pane cleanup is not confirmed', unconfirmed: true },
+    holdPane: id => residentPaneStop.track(id, ptys.get(id)),
+    isPaneHeld: id => residentPaneStop.tracks(id),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
     restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate) => {
@@ -4276,9 +4320,9 @@ function startResidents() {
     },
     stopPane: async (id, { shutdown = false } = {}) => {
       const p = ptys.get(id);
-      const stopChildren = async pid => {
+      const stopChildren = async (pid, rootStartedAt) => {
         agentLifecycles.cancelPending(id, agentGenerations.get(id));
-        const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal) });
+        const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal) }, { rootStartedAt });
         if (!stopped) throw new Error('Resident process could not be stopped');
       };
       // 保持役のペインは、一覧（ptys）に無くても実物を確かめる。アプリの終了の停止は、待ち時間を増やさないため確かめない。
@@ -4299,6 +4343,7 @@ function startResidents() {
   });
   residentRuntime = require('./utils/residentAgentRuntime').createResidentRuntime({
     files, ...residentAdapter,
+    abortStopChecks: () => residentPaneStop.abort(),
     latestDefinition: latestResidentDefinition,
     log: residentDeliveryLog,
     // 端末の出力を伴わずに変わる状態は、本体の最新の値で、CLI を終了する直前にも確かめる。
@@ -4315,6 +4360,7 @@ function startResidents() {
   reconcileResidents({ cleanup: true });
   residentTimer = setInterval(() => {
     residentRuntime.tick().catch(error => console.error('Resident tick:', error.message));
+    void residentPaneHandover.settle();
     residentPaneWatch.pump();
     processRoomNotifications().catch(error => console.warn('Room notification:', error.message));
     residentRoom.pump().then(() => processRoomNotifications(true)).catch(error => console.error('Resident room:', error.message)); // 待機中になった常駐へ、相談ルームの未読を届ける。

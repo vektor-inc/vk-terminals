@@ -19,6 +19,7 @@
     idle: { label: '待機中', tone: 'idle' },
     busy: { label: '処理中', tone: 'busy' },
     waiting: { label: '入力待ち', tone: 'waiting' },
+    stopping: { label: '停止確認中', tone: 'starting' },
     stopped: { label: '停止中', tone: 'stopped' },
     error: { label: '異常', tone: 'error' },
   });
@@ -64,8 +65,9 @@
   function statusKey(state, pane) {
     if (!state || state.restoring === true) return 'starting';
     if (state.status === 'stopped') return 'stopped';
+    if (state.status === 'stopping') return 'stopping';
     if (state.status === 'error') return 'error';
-    // 表示の優先順位: 停止中 > 異常 > 復元待ちの起動中 > 引き継ぎ中 > 通常の起動中 > 入力待ち > 処理中 > 待機中。
+    // 表示の優先順位: 停止確認中・停止中 > 異常 > 復元待ちの起動中 > 引き継ぎ中 > 通常の起動中 > 入力待ち > 処理中 > 待機中。
     if (HandoffView.isHandingOff(state)) return 'handoff';
     if (state.status !== 'running' || !pane || state.liveConfirmed !== true) return 'starting';
     return paneKey(pane);
@@ -118,9 +120,9 @@
     return `「${name}」を停止しますか？${after}`;
   }
 
-  // 停止・再開のどちらを出すか。停止は起動中・動作中、再開は停止中・異常のとき。
+  // 停止・再開のどちらを出すか。停止は起動中・動作中、再開は停止確認中・停止中・異常のとき。
   function toggleAction(key) {
-    if (key === 'stopped' || key === 'error') return 'resume';
+    if (key === 'stopping' || key === 'stopped' || key === 'error') return 'resume';
     return 'stop';
   }
 
@@ -656,7 +658,7 @@
       view.pendingResume.delete(id);
       view.pendingStop.delete(id);
       // 動いていない状態からの再開だけを「再開しました」の読み上げ待ちにする（すでに動いているなら何も起きない）。
-      const waitsForStart = action === 'resume' && ['stopped', 'error'].includes(model.state?.status);
+      const waitsForStart = action === 'resume' && ['stopping', 'stopped', 'error'].includes(model.state?.status);
       updateCard(entry, modelOf(agent));
       syncRoom();
       const hadFocus = document.activeElement === entry.toggle;

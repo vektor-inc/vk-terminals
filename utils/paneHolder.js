@@ -172,8 +172,12 @@ function parseListedPanes(output) {
   return panes;
 }
 
-// tmux サーバーが無いときの応答。権限の拒否など、ほかの接続の失敗は含めない。
-const NO_SERVER = /no server running|(?:error connecting to|failed to connect to server).*(?:No such file or directory|Connection refused)/i;
+function parseServerIdentity(output) {
+  const match = /^(\d+) (\d+)$/.exec(String(output).trim());
+  return match ? { pid: Number(match[1]), startTime: Number(match[2]) } : null;
+}
+// 同じ pid のプロセスを tmux サーバーより後に起動したものと見なす、起動時刻の差（ps と tmux の丸めを含む）。
+const SERVER_START_TOLERANCE_MS = 5000;
 
 class PaneAdapter {
   constructor(holder, paneId, pid, windowId) {
@@ -424,6 +428,8 @@ class TmuxHolder {
         this.command(['new-session', '-d', '-s', this.session, '-n', 'holder', 'sleep', '2147483647']);
         created = true;
       }
+      // 停止の照会と指示を、接続した tmux サーバーに結び付けるために控える。
+      this.server = parseServerIdentity(this.command(['display-message', '-p', '#{pid} #{start_time}']));
       isSafeSocketPresent(this.socket);
       this.control = spawn(tmux, ['-S', this.socket, '-f', config, '-C', 'attach-session', '-t', this.session], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
@@ -492,33 +498,57 @@ class TmuxHolder {
     return execFileSync(this.tmux, ['-S', this.socket, '-f', this.config, ...args.map(escapeTmuxArgument)], { env: this.env, encoding: 'utf8', timeout: 5000 });
   }
   // 制御クライアントを通さず、別の tmux を非同期で呼ぶ。制御クライアントが落ちていても届き、応答が遅くても main を止めない。
-  run(args) {
+  run(args, { signal } = {}) {
     return new Promise((resolve, reject) => {
-      execFile(this.tmux, ['-S', this.socket, '-f', this.config, ...args.map(escapeTmuxArgument)], { env: this.env, encoding: 'utf8', timeout: 3000 },
+      signal?.throwIfAborted();
+      execFile(this.tmux, ['-S', this.socket, '-f', this.config, ...args.map(escapeTmuxArgument)], { env: this.env, encoding: 'utf8', timeout: 3000, signal },
         (error, stdout, stderr) => (error ? reject(Object.assign(error, { stderr })) : resolve(stdout)));
     });
   }
+  // 接続した tmux サーバーのプロセスが終了したことを確かめられたときだけ true。
+  async serverEnded({ signal } = {}) {
+    if (!this.server) return false;
+    try { process.kill(this.server.pid, 0); } catch (error) { return error.code === 'ESRCH'; }
+    // pid が別のプロセスに使い回されていれば、そのプロセスはサーバーより後に起動している。
+    const startedAt = await new Promise(resolve => {
+      execFile('ps', ['-o', 'lstart=', '-p', String(this.server.pid)], { env: { ...this.env, LC_ALL: 'C' }, encoding: 'utf8', timeout: 2000, signal },
+        (error, stdout) => resolve(error ? NaN : Date.parse(stdout.trim())));
+    });
+    return startedAt > this.server.startTime * 1000 + SERVER_START_TOLERANCE_MS;
+  }
   /**
-   * このペインが tmux に残っているか。tmux サーバーが終了していれば false、問い合わせに失敗して分からなければ例外。
-   * ペイン番号は作り直したサーバーで使い回されるため、プロセス番号も照合する。
+   * このペインが tmux に残っているか。残っていれば true、消えたと確かめられれば false、分からなければ例外。
+   * ソケットが無い・接続できないだけでは消えたと扱わず、接続したサーバーの終了を確かめる。
+   * ペインの照合は、サーバー・ペイン番号・プロセス番号で行う。
    */
-  async hasPane({ paneId, pid }) {
-    if (!isSafeSocketPresent(this.socket)) return false;
-    let output;
-    try { output = await this.run(['list-panes', '-a', '-F', '#{pane_id} #{pane_pid}']); }
-    catch (error) {
-      if (NO_SERVER.test(error.stderr)) return false;
-      throw error;
-    }
-    return output.split('\n').includes(`${paneId} ${pid}`);
+  async hasPane({ paneId, pid }, { signal } = {}) {
+    let failure;
+    try {
+      if (!isSafeSocketPresent(this.socket)) throw new Error('tmux holder socket is missing');
+      const identity = `${this.server?.pid} ${this.server?.startTime}`;
+      const output = await this.run(['list-panes', '-a', '-F', '#{pid} #{start_time} #{pane_id} #{pane_pid}'], { signal });
+      const lines = output.split('\n').filter(Boolean);
+      if (lines.includes(`${identity} ${paneId} ${pid}`)) return true;
+      if (lines.some(line => line.startsWith(`${identity} `))) return false;
+      // 一覧が空のときは、応答したサーバーを別に確かめる。
+      if (!lines.length && (await this.run(['display-message', '-p', '#{pid} #{start_time}'], { signal })).trim() === identity) return false;
+      throw new Error('tmux holder server has changed');
+    } catch (error) { failure = error; }
+    if (await this.serverEnded({ signal })) return false;
+    throw failure;
   }
   /** ペインを終了し、消えたことを確かめる。残っている・確かめられないときは例外。 */
-  async killPaneConfirmed(pane) {
-    if (!await this.hasPane(pane)) return;
+  async killPaneConfirmed(pane, { signal } = {}) {
+    if (!await this.hasPane(pane, { signal })) return;
     let failure;
+    // 停止する対象の照合は、終了の指示と同じ操作の中で行う。
     // 直前に自然終了したペインは失敗するため、成否は下の問い合わせで決める。
-    try { await this.run(['kill-pane', '-t', pane.paneId]); } catch (error) { failure = error; }
-    if (await this.hasPane(pane)) throw new Error(`tmux pane ${pane.paneId} is still running${failure ? `: ${failure.message}` : ''}`);
+    try {
+      await this.run(['if-shell', '-F', '-t', pane.paneId,
+        `#{==:#{pid} #{start_time} #{pane_id} #{pane_pid},${this.server.pid} ${this.server.startTime} ${pane.paneId} ${pane.pid}}`,
+        `kill-pane -t ${pane.paneId}`], { signal });
+    } catch (error) { failure = error; }
+    if (await this.hasPane(pane, { signal })) throw new Error(`tmux pane ${pane.paneId} is still running${failure ? `: ${failure.message}` : ''}`);
   }
   createPane({ shell, cwd, env, termId, cols = 80, rows = 24 }) {
     if (!this.active) throw new Error('tmux control client stopped');

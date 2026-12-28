@@ -6633,10 +6633,43 @@ function showRecoveredResidentPane(paneId, typingInTerminal, agentId = null, col
   });
 }
 
+// 通常のペインにしたことの案内。cause が 'cleanup' なら、作成に失敗したペインの片付けを確かめられなかった場合。
+function demotedPaneMessage(cause) {
+  return cause === 'cleanup'
+    ? '常駐エージェントのペインを作れず、片付けも確認できませんでした。通常のペインとして残しました。不要なら閉じてください。'
+    : '定義を削除した常駐エージェントのペインが残っています。通常のペインとして残しました。不要なら閉じてください。';
+}
+
+// 通常のペインにする対象のうち、画面に端末が無いものは、動いているペインにつなぐ端末を作る。
+async function adoptMissingPanes(termIds, cause) {
+  if (!initialRenderDone) return;
+  let added = false;
+  for (const termId of termIds.map(String)) {
+    const exists = () => Object.values(terminals).some(t => String(t?.termId) === termId);
+    if (exists()) continue;
+    const info = await VKIpc.invoke('resident-agents:demoted-pane', termId);
+    if (!info || exists()) continue;
+    const paneId = newId();
+    await createTerminal(paneId, info.cwd, {}, info);
+    placeNewPane(paneId);
+    renderWorkPaneAddition();
+    added = true;
+    requestAnimationFrame(() => {
+      fitAll();
+      const term = terminals[paneId]?.term;
+      if (term) VKIpc.send('terminal:adopt-ready', { id: info.id, cols: term.cols, rows: term.rows });
+    });
+  }
+  if (!added) return;
+  showGenericToast(demotedPaneMessage(cause));
+  schedulePaneLayoutSave();
+}
+
 // 定義が無くなり、常駐でなくなったペインを、通常ペインとして並べる（main の判定を受け取る）。
 // 端末の中身と入力は失わない。表示中の常駐だったときは、先に「しまう」と同じ流れを通す。
-function demoteResidentPanes(termIds) {
+function demoteResidentPanes(termIds, cause) {
   if (!tree || !Array.isArray(termIds)) return;
+  void adoptMissingPanes(termIds, cause);
   flushPendingLayoutUpdate();
   const known = new Set(termIds.map(String));
   const targets = Object.keys(terminals).filter(id => terminals[id]?.resident && known.has(String(terminals[id].termId)));
@@ -6665,7 +6698,7 @@ function demoteResidentPanes(termIds) {
   // 入力していなかった場合（「しまう」ボタンにいたなど）で body に残ったときだけ、しまったあとの行き先へ移す。
   // 作り直された要素へ戻せず失われたままなら（しまった・しまわないにかかわらず）、行き先へ移す。元からフォーカスが無かったときは動かさない。
   if (!typingPaneId && isFocusLost() && (hidden || focusedBefore)) focusAfterResidentHidden(hiddenAgentId);
-  showGenericToast('定義を削除した常駐エージェントのペインが残っています。通常のペインとして残しました。不要なら閉じてください。'); // 複数でも1回
+  showGenericToast(demotedPaneMessage(cause)); // 複数でも1回
   requestAnimationFrame(() => {
     fitAll();
     if (typingPaneId && (!document.activeElement || document.activeElement === document.body) && paneExists(typingPaneId) && tree.order.includes(typingPaneId)) focusPane(typingPaneId);
@@ -11197,7 +11230,8 @@ const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTra
 // 常駐エージェントの状態・定義の変更を、サイドバーの一覧へ反映する。
 VKIpc.on('resident-agents:changed', state => residentSidebar?.applyChanged(state));
 VKIpc.on('resident-agents:definitions-changed', () => residentSidebar?.load());
-VKIpc.on('resident-agents:demoted', termIds => demoteResidentPanes(termIds));
+VKIpc.on('resident-agents:demoted', (termIds, cause) => demoteResidentPanes(termIds, cause));
+VKIpc.on('resident-agents:pane-unconfirmed', () => showGenericToast('常駐エージェントのペインが終了したか確認できません。確認できるまで、新しい常駐エージェントのペインは作りません。確認できしだい、残っているペインは通常のペインとして表示します。', 'default', { persistent: true }));
 
 // 定義を読み直したあと、表示中の常駐ペインの見出しと「しまう」の名前を新しい定義に合わせる。名前は文字として入れる（HTML として解釈しない）。
 function refreshResidentPaneNames() {

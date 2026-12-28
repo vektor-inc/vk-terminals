@@ -2359,3 +2359,101 @@ for (const failing of [false, true]) {
     assert.deepEqual(shutdownStops, []);
   });
 }
+
+// 停止を確かめていない間に「停止中」（status: 'stopped'）とペイン番号が同時に出た通知を返す。
+const shownAsStopped = notifications => notifications.filter(note => note.status === 'stopped' && note.termId);
+
+test('停止の確認を待つ間に定義を保存しても、確かめ終えるまで「停止中」にしない（最初の停止が失敗してやり直す場合も）', async () => {
+  for (const firstFails of [false, true]) {
+    const gates = [];
+    const f = fixture({ stop: () => new Promise((resolve, reject) => gates.push({ resolve, reject })) });
+    await f.runtime.reconcile({ agents: [agent()], error: '' });
+    const warn = console.warn; console.warn = () => {};
+    try {
+      const stopping = f.runtime.stop('one').catch(() => {});
+      await tick();
+      const saving = f.runtime.reconcile({ agents: [{ ...agent(), role: '変更' }], error: '' }, { retryId: 'one' });
+      assert.equal(f.runtime.states()[0].status, 'stopping');
+      if (firstFails) { gates[0].reject(new Error('cannot stop')); await tick(); await tick(); }
+      assert.deepEqual(shownAsStopped(f.notifications), []);
+      gates.at(-1).resolve();
+      await stopping; await saving;
+    } finally { console.warn = warn; }
+    assert.equal(f.runtime.states()[0].status, 'stopped');
+    assert.equal(f.runtime.states()[0].termId, null);
+  }
+});
+
+test('停止でペインが残ったままアプリを起動し直しても、確かめ終えるまで「停止中」にしない', async () => {
+  const saved = { version: 1, id: 'one', engine: 'claude', stopped: true, status: 'stopped', termId: '1', ownerToken: UUID, conversationId: null, failures: 0, error: '', definitionHash: 'x' };
+  let finish;
+  const f = fixture({ restore: async () => ({ termId: '1', token: UUID }), stop: () => new Promise(resolve => { finish = resolve; }) });
+  f.stored.set('one', saved);
+  const running = f.runtime.reconcile({ agents: [agent()], error: '' });
+  await tick();
+  assert.equal(f.runtime.states()[0].status, 'stopping');
+  assert.deepEqual(shownAsStopped(f.notifications), []);
+  finish(); await running;
+  assert.equal(f.runtime.states()[0].status, 'stopped');
+});
+
+test('アプリの終了は、停止の確認の打ち切りを最初に指示し、打ち切った削除は終了専用の停止で扱う', async () => {
+  let abort; const shutdownStops = []; const removed = [];
+  const f = fixture({
+    stop: () => new Promise((_, reject) => { abort = () => reject(Object.assign(new Error('aborted'), { residentPaneUnconfirmed: true, residentStopAborted: true })); }),
+    abortStopChecks: () => abort?.(),
+    stopForShutdown: async record => { shutdownStops.push(record.termId); },
+  });
+  f.options.files.remove = id => removed.push(id);
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  const warn = console.warn; console.warn = () => {};
+  try {
+    const deleting = f.runtime.reconcile({ agents: [], error: '' });
+    await tick();
+    const closing = f.runtime.close();
+    await Promise.race([closing, new Promise((_, reject) => setTimeout(() => reject(new Error('close did not finish')), 1000).unref())]);
+    await deleting;
+  } finally { console.warn = warn; }
+  assert.deepEqual(shutdownStops, ['1']);
+  assert.deepEqual(removed, []); // 記録は次の起動へ残す
+});
+
+test('停止を求めていない片付けの失敗は stop-failed にせず、前のペインを確かめられない起動は回数に数えずやり直す', async () => {
+  const unconfirmed = () => Object.assign(new Error('unknown'), { residentPaneUnconfirmed: true });
+  let lost = false; let failStop = true;
+  const f = fixture({ alive: async () => lost ? { exited: true, paneLost: true } : true, stop: async () => { if (failStop) throw unconfirmed(); } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  const warn = console.warn; console.warn = () => {};
+  try {
+    lost = true;
+    await f.runtime.tick();
+    assert.equal(f.runtime.states()[0].reason, 'pane-unconfirmed');
+    assert.equal(f.launches.length, 1);
+    lost = false;
+    let blocked = true;
+    const launch = f.options.launch;
+    const g = fixture({ launch: async request => { if (blocked) throw Object.assign(new Error('pending'), { reason: 'pane-unconfirmed' }); return launch(request); } });
+    await g.runtime.reconcile({ agents: [agent()], error: '' });
+    for (let i = 0; i < 4; i++) await g.runtime.tick();
+    assert.equal(g.runtime.states()[0].reason, 'pane-unconfirmed');
+    assert.equal(g.runtime.states()[0].failures, 0);
+    blocked = false;
+    await g.runtime.tick();
+    assert.equal(g.runtime.states()[0].status, 'running');
+  } finally { console.warn = warn; }
+});
+
+test('異常表示用のペインの作成が失敗しても、カードの起動の失敗の理由を保つ', async () => {
+  for (const failure of [{ residentStopFailed: true }, { reason: 'pane-unconfirmed' }]) {
+    const f = fixture({
+      launch: async () => { throw Object.assign(new Error('missing'), { reason: 'cli-missing' }); },
+      retainErrorPane: async () => { throw Object.assign(new Error('pane creation failed'), failure); },
+    });
+    const warn = console.warn; console.warn = () => {};
+    try {
+      await f.runtime.reconcile({ agents: [agent()], error: '' });
+      for (let i = 0; i < 4; i++) await f.runtime.tick();
+    } finally { console.warn = warn; }
+    assert.equal(f.runtime.states()[0].reason, 'cli-missing');
+  }
+});

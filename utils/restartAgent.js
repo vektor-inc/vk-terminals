@@ -265,6 +265,8 @@ async function stopAgentChildren(shellPid, dependencies, options = {}) {
     const { childrenByParent, livePids, startedAtByPid } = parseProcessTable(
       await dependencies.listProcesses()
     );
+    // 起動時刻を指定されたときは、起点の起動時刻も照合する。
+    if (options.rootStartedAt && livePids.has(rootPid) && !isSameProcessStart(startedAtByPid.get(rootPid), options.rootStartedAt, lstartToleranceMs)) return false;
     for (const pid of collectDescendantPids(rootPid, childrenByParent)) {
       if (!targets.has(pid)) targets.set(pid, startedAtByPid.get(pid));
     }

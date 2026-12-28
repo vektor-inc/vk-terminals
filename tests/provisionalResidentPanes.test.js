@@ -45,6 +45,7 @@ function mainFlow() {
   const provisionalResidentPanes = createProvisionalResidentPanes();
   const timers = [];
   const killed = [];
+  const tracked = [];
   let handler;
   const context = {
     workPaneRequests: new Map(),
@@ -52,13 +53,14 @@ function mainFlow() {
     nextNewPaneRequestId: 1, pendingNewPaneCallbacks: callbacks, provisionalResidentPanes,
     setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout: () => {}, Promise,
     ipcMain: { handle: (_name, callback) => { handler = callback; } },
+    ptys: new Map(), residentPaneStop: { track: id => tracked.push(id) },
     addonWidgets: {}, loadUserConfig: () => ({}), getLaunchAttemptLedger: () => null, killed, created: [],
     killPane: id => killed.push(id), discardResidentPane: async id => { killed.push(id); }, createTerminalPane: () => { context.created.push(1); return { id: '7' }; },
   };
   vm.runInNewContext(source.slice(source.indexOf('function createAdditionalPane'), source.indexOf('// 常駐処理は最初のペイン')), context);
   const create = source.slice(source.indexOf("ipcMain.handle('terminal:create'"), source.indexOf('// 新規ペインで起動するシェル。'));
   vm.runInNewContext(create, context);
-  return { context, sent, callbacks, provisionalResidentPanes, timers, killed, create: (cwd, options) => handler({}, cwd, options),
+  return { context, sent, callbacks, provisionalResidentPanes, timers, killed, tracked, create: (cwd, options) => handler({}, cwd, options),
     request: options => { const promise = context.createAdditionalPane('/tmp', options); return { promise, requestId: sent.at(-1)[1].requestId }; } };
 }
 
@@ -67,12 +69,14 @@ test('常駐ペインの保護を作成の時点から付ける: PTY の登録�
   const { promise, requestId } = f.request({ noClaude: true, resident: true });
   f.create('/tmp', { resident: true }); // 番号の無い作成は今までどおり（画面が resident と言うだけでは印は付かない）
   assert.equal(f.provisionalResidentPanes.has('7'), false);
+  assert.deepEqual(f.tracked, []); // 通常のペインは、停止を確かめる対象に控えない
   const createdBefore = f.context.created.length;
   assert.throws(() => f.create('/tmp', { residentRequestId: 'forged' }), /not pending/);
   assert.throws(() => f.create('/tmp', { residentRequestId: 12 }), /not pending/);
   assert.equal(f.context.created.length, createdBefore); // 拒否では PTY を作らない
   f.create('/tmp', { residentRequestId: requestId }); // main が出した要求の番号
   assert.equal(f.provisionalResidentPanes.has('7'), true);
+  assert.deepEqual(f.tracked, ['7']); // 常駐の作成要求だけを控える
   assert.throws(() => f.create('/tmp', { residentRequestId: requestId }), /not pending/); // 同じ要求で2枚目は作らない
   f.callbacks.get(requestId)({ termId: '7' });
   assert.equal(JSON.stringify(await promise), '{"termId":"7"}');

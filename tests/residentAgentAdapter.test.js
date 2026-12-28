@@ -206,7 +206,7 @@ test('常駐ペインの保護の判定を揃える: 復元は保持役の一覧
   f.add('9', TOKEN);
   const file = path.join(f.directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
   atomicWrite(file, JSON.stringify({ id: 'another', token: TOKEN, engine: 'codex' }));
-  await assert.rejects(f.adapter.restore({ id: 'one' }), error => error.reason === 'restore-failed'); // 中身の ID が違う
+  await assert.rejects(f.adapter.restore({ id: 'one' }), error => error.reason === 'ticket-mismatch'); // 中身の ID が違う
 });
 
 test('定義の無い常駐ペインの扱いを揃える: 手放したペインは所有を外し、復元でも停止でも二度と対象にしない（終了に失敗していても）', async t => {
@@ -522,7 +522,9 @@ for (const [name, body] of UNVERIFIABLE_TICKETS) {
     const f = fixture(t);
     f.add('9', TOKEN);
     breakTicket(f, TOKEN, body);
-    await assert.rejects(f.adapter.restore({ id: 'one' }), error => error.matchedToken === TOKEN);
+    // 内容の食い違いは専用の理由にし、一時的になりうる読み取り失敗は今までどおりの理由にする。
+    await assert.rejects(f.adapter.restore({ id: 'one' }), error => error.matchedToken === TOKEN
+      && error.reason === (body === null ? 'restore-failed' : 'ticket-mismatch'));
     assert.equal(f.adapter.owns('9'), true); // 保護を保ち、定義の削除で通常のペインへ戻せるようにする
     assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), null);
     f.adapter.rememberSession('9', OTHER); // 確かめられない起動票は書き換えない
@@ -555,10 +557,56 @@ test('起動票の中身が食い違う間は新しいペインを起動せず�
   await runtime.reconcile(definitions);
   await runtime.tick(); await runtime.tick();
   assert.equal(launches, 0);
-  assert.equal(runtime.states()[0].reason, 'restore-failed');
-  assert.match(runtime.states()[0].error, /引き継げませんでした/);
+  assert.equal(runtime.states()[0].reason, 'ticket-mismatch');
+  assert.match(runtime.states()[0].error, /起動票の内容が合わないため.*定義を削除して保存すると/);
   atomicWrite(file, original);
   await runtime.tick();
   assert.equal(runtime.states()[0].termId, '9');
   await runtime.close();
+});
+
+// 起動まで動かすアダプター。ペインの作成・CLI の起動・停止の成否を差し替えられる。
+function launchFixture(t, overrides = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-launch-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const files = createResidentFiles(directory);
+  const panes = new Map(); const held = []; const created = [];
+  const warn = console.warn; console.warn = () => {};
+  t.after(() => { console.warn = warn; });
+  const adapter = createResidentAdapter({ dataDirectory: directory, files,
+    listPtys: () => [...panes], getPty: id => panes.get(id), getStartupDir: () => directory,
+    createPane: async () => { created.push('7'); panes.set('7', { isTmuxPane: true, setResidentToken() {} }); return { termId: '7' }; },
+    restart: async () => { throw new Error('cli start failed'); }, stopPane: async () => { throw new Error('cannot confirm'); },
+    shell: () => '/bin/sh', executable: process.execPath, restoreLifecycle: async () => {}, send() {}, holdPane: id => held.push(id), ...overrides });
+  const request = extra => ({ agent: { id: 'one', engine: 'claude', model: '', name: 'one', role: 'r', persona: '', knowledge: [] },
+    agents: [], conversationId: null, token: TOKEN, isCurrent: () => true, canRestart: () => true, onPane() {}, ...extra });
+  return { adapter, request, panes, held, created, directory };
+}
+
+test('起動に失敗した新しいペインの片付けを確かめられなくても、元の失敗を返す', async t => {
+  const f = launchFixture(t);
+  await assert.rejects(f.adapter.launch(f.request()), error => error.message === 'cli start failed'
+    && error.residentStopFailed === true && !error.residentPaneReleased && !error.reason);
+  assert.deepEqual(f.held, ['7']); // 所有したペインは、停止を確かめる対象に控える
+});
+
+test('所有していたペインが一覧から外れていたら、消えたことを確かめられるまで次のペインを作らない', async t => {
+  const f = launchFixture(t);
+  await assert.rejects(f.adapter.launch(f.request()));
+  f.panes.delete('7'); // 制御クライアントの切断で一覧から外れた
+  await assert.rejects(f.adapter.launch(f.request({ termId: '7', token: OTHER })), error => error.reason === 'pane-unconfirmed');
+  assert.deepEqual(f.created, ['7']);
+});
+
+test('前のペインの片付けを待っているための作成の失敗は、理由を分ける', async t => {
+  const f = launchFixture(t, { createPane: async () => ({ error: 'resident pane cleanup is not confirmed', unconfirmed: true }) });
+  await assert.rejects(f.adapter.launch(f.request()), error => error.reason === 'pane-unconfirmed');
+  await assert.rejects(f.adapter.retainErrorPane({ id: 'one' }), error => error.reason === 'pane-unconfirmed');
+});
+
+test('定義の削除で手放すペインには、一覧から外れていても停止を確かめる対象に控えているものを含める', async t => {
+  const f = launchFixture(t, { isPaneHeld: id => id === '7' });
+  await assert.rejects(f.adapter.launch(f.request()));
+  f.panes.delete('7');
+  assert.deepEqual(f.adapter.forget('one'), ['7']);
 });

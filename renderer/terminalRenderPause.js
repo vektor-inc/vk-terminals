@@ -4,7 +4,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   const guardedServices = new WeakSet()
 
-  // xterm.js 6.0.0 の非表示中の選択更新による全行描画を抑える（issue #800）。
+  // xterm.js 6.0.0 の非表示中の全行描画と、再表示時の寸法同期漏れを補正する（issue #800）。
   // 内部 API のため、更新時は配布版 lib/xterm.js と単体・E2E テストで再確認する。
   // 本家の修正を取り込んだら、この回避処理を外す。
   function installSelectionPauseGuard(term) {
@@ -33,8 +33,43 @@
       this._needsFullRefresh = true
       this._needsSelectionRefresh = true
     }
+    installResizePauseGuard(term)
     guardedServices.add(service)
     return true
+  }
+
+  // 保留したリサイズの反映後に、旧行数のままのスクロール領域を同期する。
+  function installResizePauseGuard(term) {
+    const service = term._core._renderService
+    const viewport = term._core._viewport
+    if (typeof term.onResize !== 'function' || typeof term.scrollToBottom !== 'function'
+      || typeof viewport?.queueSync !== 'function'
+      || typeof service.addRefreshCallback !== 'function') return
+
+    let pendingResize = false
+    let followBottom = false
+    term.onResize(() => {
+      if (!service._isPaused) return
+      if (!pendingResize) {
+        const buffer = term.buffer.active
+        followBottom = buffer.viewportY === buffer.baseY
+      }
+      pendingResize = true
+    })
+    const handleIntersectionChange = service._handleIntersectionChange
+    service._handleIntersectionChange = function (entry) {
+      const result = handleIntersectionChange.call(this, entry)
+      if (!this._isPaused && pendingResize) {
+        pendingResize = false
+        // 寸法の同期を先に予約し、その後で末尾への追従を戻す。履歴閲覧中は動かさない。
+        viewport.queueSync()
+        const shouldFollow = followBottom
+        this.addRefreshCallback(() => {
+          if (shouldFollow && !this._isPaused) term.scrollToBottom()
+        })
+      }
+      return result
+    }
   }
 
   return { installSelectionPauseGuard }

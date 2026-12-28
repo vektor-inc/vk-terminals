@@ -1,6 +1,20 @@
 const { test, expect } = require('@playwright/test')
 const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app')
 
+// 描画済みの全行をバッファと照合し、行の欠けや古い表示が無いことを確かめる。
+async function expectRenderedBuffer(win, paneId) {
+  await expect.poll(() => win.evaluate(id => {
+    const term = terminals[id].term
+    const buffer = term.buffer.active
+    const actual = Array.from(term.element.querySelector('.xterm-rows').children, row => row.textContent.trimEnd())
+    const expected = Array.from({ length: term.rows }, (_, row) => buffer.getLine(buffer.viewportY + row)?.translateToString(true) || '')
+    return {
+      atBottom: buffer.viewportY === buffer.baseY,
+      matches: actual.length === expected.length && actual.every((row, index) => row === expected[index])
+    }
+  }, paneId)).toEqual({ atBottom: true, matches: true })
+}
+
 // 実物の DOM レンダラで、非表示中の描画と幅測定を観測する（issue #800）。
 test('一度も開いていない格納ペインの出力を描画せず、開閉・グリッド復帰で最新内容と選択を表示する', async () => {
   const port = await getFreePort()
@@ -49,12 +63,14 @@ test('一度も開いていない格納ペインの出力を描画せず、開�
     await win.locator(`.stash-item[data-id="${paneId}"] .btn-stash-toggle`).click()
     await win.waitForFunction(id => !terminals[id].term._core._renderService._isPaused, paneId)
     await expect(win.locator(`.stash-item[data-id="${paneId}"] .xterm-rows`)).toContainText('hidden-latest')
+    await expectRenderedBuffer(win, paneId)
     expect(await win.evaluate(() => window.renderPauseCounts.rows)).toBeGreaterThan(0)
     expect(await win.evaluate(() => window.renderPauseCounts.measure)).toBeGreaterThan(0)
 
     // グリッドで選択してから折り畳んで格納し、行数変更による選択解除を避ける。
     await win.locator(`.stash-item[data-id="${paneId}"] .btn-stash-restore`).click()
     await expect(win.locator(`.pane[data-id="${paneId}"] .xterm-rows`)).toContainText('hidden-latest')
+    await expectRenderedBuffer(win, paneId)
     await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     await win.evaluate(id => {
       const term = terminals[id].term

@@ -116,6 +116,41 @@ test('表示中は元の処理を呼び、二重適用せず端末間の状態�
   assert.equal(second.service._needsFullRefresh, false)
 })
 
+for (const atBottom of [true, false]) {
+  test(`非表示中のリサイズは再開後に寸法を同期し、${atBottom ? '末尾への追従を戻す' : '履歴の閲覧位置を保持する'}`, t => {
+    const { term, service, calls, flush } = createTerminal(t)
+    let resize
+    term.onResize = callback => { resize = callback }
+    term.buffer = { active: { baseY: 100, viewportY: atBottom ? 100 : 30 } }
+    term._core._viewport = {
+      queueSync() { service.addRefreshCallback(() => calls.push(['sync'])) }
+    }
+    term.scrollToBottom = () => calls.push(['bottom'])
+    installSelectionPauseGuard(term)
+
+    // 表示中のサイズ変更には介入しない。
+    resize()
+    flush()
+    assert.deepEqual(calls, [])
+    service._handleIntersectionChange({ isIntersecting: false })
+    resize()
+    // 旧寸法で表示位置が補正されても、最初のリサイズ時の追従状態を失わない。
+    term.buffer.active.viewportY = 20
+    resize()
+    flush()
+    assert.deepEqual(calls, [])
+    service._handleIntersectionChange({ isIntersecting: false })
+    flush()
+    assert.deepEqual(calls, [])
+
+    // 再開を重ねても同期は1回で、寸法が反映されてからスクロールする。
+    service._handleIntersectionChange({ isIntersecting: true })
+    service._handleIntersectionChange({ isIntersecting: true })
+    flush()
+    assert.deepEqual(calls, atBottom ? [['sync'], ['bottom']] : [['sync']])
+  })
+}
+
 test('open 前や将来の内部構造では例外を出さず、元の処理を変更しない', t => {
   for (const term of [undefined, {}, { _core: {} }, { _core: { _renderService: {} } }]) {
     assert.equal(installSelectionPauseGuard(term), false)

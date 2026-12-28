@@ -228,6 +228,22 @@ test('元の会話の終了の直前に文字の入力があったときは、�
   assert.equal(f.view().conversationId, ORIGINAL);
 });
 
+test('#827 元の会話の終了の直前に外部指定の入力待ち・裏の作業が始まったら、終了せず、収まってからやり直す', async () => {
+  for (const held of ['external', 'background-work']) {
+    let hold = null;
+    const f = await started({ overrides: { restartHold: () => hold } });
+    await tick(f.runtime);
+    f.state.summary = { ok: true, text: '要点' };
+    hold = held;
+    await tick(f.runtime);
+    assert.equal(f.calls.stops.length, 0, held);
+    assert.equal(f.view().handoff.phase, 'summarizing', held);
+    hold = null;
+    await tick(f.runtime);
+    assert.equal(f.calls.stops.length, 1, held);
+  }
+});
+
 test('段階 2/2 の間は入力の入口が止められ、預かった文は確定後に新しい会話へ届く。書きかけの文は自動で送らない', async () => {
   const f = await started();
   await tick(f.runtime);
@@ -2194,5 +2210,31 @@ for (const [label, interrupt] of [
     h.fail('one:2');
     await saving; await next;
     assert.equal(h.result().notices, 0);
+  });
+}
+
+// 起動の失敗が上限に達したペインの固定は、終了が確定した場合だけ外す。
+for (const [label, probe, held] of [
+  ['true', () => true, true],
+  ['null', () => null, true],
+  ['例外', () => { throw new Error('result file unreadable'); }, true],
+  ['false', () => false, false],
+  ['exited', () => ({ exited: true, reason: 'cli-exited' }), false],
+]) {
+  test(`#827 上限に達したペインの固定は、生存確認が ${label} のとき${held ? '保つ' : '外す'}`, async () => {
+    let outcome = null;
+    let f;
+    f = await switching({ overrides: { alive: async () => (outcome ? outcome() : f?.state.live ?? true) } });
+    f.state.seen = false;
+    f.state.live = false;
+    f.state.failAll = true;
+    await tick(f.runtime);
+    f.state.live = true;
+    for (let i = 0; i < 8; i += 1) await tick(f.runtime);
+    assert.equal(f.view().status, 'error');
+    assert.equal(f.runtime.handoff.isHolding('1'), true);
+    outcome = probe;
+    await tick(f.runtime);
+    assert.equal(f.runtime.handoff.isHolding('1'), held);
   });
 }

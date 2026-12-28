@@ -417,7 +417,7 @@ test('保存: 要約の作成は本体を使わず、ワーカーで行える（
     messages: [{ seq: 1, at: 1, author: { kind: 'resident', id: 'ueki', name: 'Ueki' }, text: '@和田', mentions: [{ name: '和田', id: 'wada', status: 'queued' }], counted: true }],
     deliveries: [{ key: 'm1:wada', to: 'wada', kind: 'message', seq: 1, state: 'unread', at: 5 }] };
   const summary = await files.summarize(thread);
-  assert.deepEqual(summary.unread, [{ to: 'wada', at: 5 }]);
+  assert.deepEqual(summary.unread, [{ to: 'wada', at: 5, stop: 0 }]);
   assert.equal(summary.messageCount, 1);
 });
 

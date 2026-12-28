@@ -6969,6 +6969,7 @@ function fitAll() {
 // ウィンドウを閉じて作り直したときにも同じ並びで戻す（issue #649）。
 let paneLayoutSaveTimer = null;
 let initialRestorePending = true;
+let restoreWaitingUpdates = null; // 復元中に届いた入力待ちの指定（termId → 指定された項目）。
 function savePaneLayout() {
   if (!tree || !Array.isArray(tree.order)) return;
   const panes = Object.entries(terminals).map(([paneId, t]) => ({
@@ -10633,6 +10634,7 @@ async function initApp() {
   if (initialRestorePending && Object.keys(terminals).length === 0) {
     initialRestorePending = false;
     let restored = null;
+    restoreWaitingUpdates = new Map();
     try { restored = await VKIpc.invoke('terminal:restore'); } catch (error) { console.warn('pane restore failed', error); }
     if (restored?.panes?.length) {
       terminals = {};
@@ -10660,6 +10662,7 @@ async function initApp() {
         if (Object.hasOwn(saved, 'lock')) t.lock = (saved.lock && typeof saved.lock.close === 'boolean') ? { close: saved.lock.close } : null;
         if (!isSafeExternalUrl(t.apiUrl)) t.apiUrl = '';
         if (!isSafeExternalUrl(t.apiPrUrl)) t.apiPrUrl = '';
+        Object.assign(t, restoreWaitingUpdates?.get(t.termId)); // 復元の応答より新しい指定を優先する。
         _idCounter = Math.max(_idCounter, Number(saved.paneId.slice(5)));
       }
       focusedPaneId = [...tree.order, ...tree.stashOrder].includes(restored.focusedPaneId) ? restored.focusedPaneId : (tree.order[0] || tree.stashOrder[0]);
@@ -10691,6 +10694,7 @@ async function initApp() {
         }
         else restored.missing = -1;
       } finally {
+        restoreWaitingUpdates = null;
         if (!readyScheduled) {
           const result = classifyRenderedRestorePanes(validPanes, terminals);
           if (result.ready.length) VKIpc.send('terminal:restore-ready', result.ready.map(id => {
@@ -10704,6 +10708,7 @@ async function initApp() {
       }
       if (Object.keys(terminals).length) return;
     }
+    restoreWaitingUpdates = null;
     if (restored?.holderWarning) {
       holderPaneCreationWarning = restored.holderWarning;
       showGenericToast(restored.holderWarning, 'default', { persistent: true });
@@ -11131,12 +11136,15 @@ VKIpc.on('terminal:engine-changed', (termId, engine) => {
 // ─── Status update from main (HTTP API POST /api/set-status) ────────────────
 // 外部権威の入力待ちフラグを明示的に設定する。markPaneInput / 自動入力では解除しない。
 VKIpc.on('terminal:set-status', (termId, waiting, suppressWaiting) => {
+  const patch = { externalWaiting: !!waiting };
+  if (typeof suppressWaiting === 'boolean') patch.suppressWaiting = suppressWaiting;
+  // 復元中はペインがまだ無いか、このあと保存値を戻すため、控えておいて作成時に適用する。
+  restoreWaitingUpdates?.set(termId, { ...restoreWaitingUpdates.get(termId), ...patch });
   const paneId = Object.keys(terminals).find(k => terminals[k]?.termId === termId);
   if (!paneId) return;
   const t = terminals[paneId];
   if (!t) return;
-  t.externalWaiting = !!waiting;
-  if (typeof suppressWaiting === 'boolean') t.suppressWaiting = suppressWaiting;
+  Object.assign(t, patch);
   recomputeStatus(paneId);
   schedulePaneLayoutSave();
 });

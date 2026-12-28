@@ -54,7 +54,7 @@ async function restore(t, { saved, live, tickets = [], owned = new Set(), folder
     registerTerminalProcess: (id, pane) => { ptys.set(id, pane); },
     ptys,
     normalizeHolderPane: (pane, tmuxPaneId) => ({ paneId: pane.paneId, termId: String(pane.termId), tmuxPaneId, cwd: pane.cwd || '' }),
-    restoreHolderBackgroundWork: async () => {}, restoredPaneCount: 0, firstTerminalCreated: false,
+    restoreHolderBackgroundWork: async () => {}, withAcceptedWaiting: layout => layout, restoredPaneCount: 0, firstTerminalCreated: false,
   };
   vm.runInNewContext(wiring, context);
   vm.runInNewContext(source.slice(start, end), context);

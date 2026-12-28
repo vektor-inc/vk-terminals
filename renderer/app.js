@@ -6647,33 +6647,46 @@ function demotedPaneMessage(cause) {
 
 // 終了を確認できないペインの案内を出すトーストの鍵。結果の案内で置き換え、確認が済んだら閉じる。
 const RESIDENT_UNCONFIRMED_TOAST = 'resident-pane-unconfirmed';
+// 本体が知らせた、終了を確認できないペインの数。
+let residentUnconfirmedCount = 0;
 function showUnconfirmedResidentPanes(count) {
+  residentUnconfirmedCount = count;
   if (count > 0) showGenericToast('常駐エージェントのペインが終了したか確認できません。確認できしだい、残っているペインは通常のペインとして表示します。しばらく待っても表示されないときは、アプリを起動し直してください。', 'default', { persistent: true, key: RESIDENT_UNCONFIRMED_TOAST });
   else if (externalUrlToastEl?.dataset.key === RESIDENT_UNCONFIRMED_TOAST) hideExternalUrlToast();
 }
 
-// 端末を作っている最中のペインの番号。
-const adoptingResidentPanes = new Set();
-// 通常のペインにする対象のうち、画面に端末が無いものは、動いているペインにつなぐ端末を作る。
-// 通常のペインとして登録できたことを本体へ応答する。応答の無いペインは、本体が渡し直す。
-async function adoptMissingPanes(termIds, cause) {
-  if (!initialRenderDone) return;
-  let added = false;
+// 通常のペインへ引き渡している最中のペインの番号。
+const handingOverResidentPanes = new Set();
+
+// 定義が無くなるなどで常駐でなくなったペインを、通常ペインとして並べる（main の判定を受け取る）。
+// 端末の中身と入力は失わない。画面に端末の無いペインは、動いているペインにつなぐ端末を作る。
+// 配置 → 描画 → 応答の順に進め、描画まで終わったペインだけを応答する。応答の無いペインは、本体が渡し直す。
+async function demoteResidentPanes(termIds, cause) {
+  if (!tree || !Array.isArray(termIds)) return;
+  let demoted = false;
   for (const termId of termIds.map(String)) {
-    const find = () => Object.values(terminals).find(t => String(t?.termId) === termId);
-    if (adoptingResidentPanes.has(termId)) continue;
-    if (find()) { if (!find().resident) VKIpc.send('resident-agents:demoted-ack', termId); continue; }
-    adoptingResidentPanes.add(termId);
-    let paneId = null;
+    // 変換の途中は描き直さない。次の引き渡しでやり直す。
+    if (workPaneCompositionActive || handingOverResidentPanes.has(termId)) continue;
+    const find = () => Object.keys(terminals).find(id => String(terminals[id]?.termId) === termId);
+    let paneId = find();
+    // 通常のペインになっている端末は、描画まで終わっている（途中で失敗したものは元へ戻す）。
+    if (paneId && !terminals[paneId].resident) { VKIpc.send('resident-agents:demoted-ack', termId); continue; }
+    handingOverResidentPanes.add(termId);
+    let created = null;
     try {
-      const info = await VKIpc.invoke('resident-agents:demoted-pane', termId);
-      if (!info || find()) continue;
-      paneId = newId();
-      await createTerminal(paneId, info.cwd, {}, info);
-      placeNewPane(paneId);
-      renderWorkPaneAddition();
-      added = true;
+      if (!paneId) {
+        if (!initialRenderDone) continue;
+        const info = await VKIpc.invoke('resident-agents:demoted-pane', termId);
+        if (!info || find()) continue;
+        paneId = newId();
+        created = { paneId, info };
+        await createTerminal(paneId, info.cwd, {}, info);
+      }
+      if (!showDemotedPane(paneId, { created: !!created })) continue;
       VKIpc.send('resident-agents:demoted-ack', termId);
+      demoted = true;
+      if (!created) continue;
+      const { info } = created;
       const createdId = paneId;
       requestAnimationFrame(() => {
         fitAll();
@@ -6682,61 +6695,84 @@ async function adoptMissingPanes(termIds, cause) {
       });
     } catch (error) {
       console.warn('Resident pane could not be shown:', error);
-      // 作りかけの画面だけを片付ける。ペインのプロセスは残し、次の引き渡しでやり直す。
-      if (paneId) {
-        disposePaneTerminal(paneId, { terminateBackend: false });
-        if (tree) tree.order = tree.order.filter(id => id !== paneId);
-        document.querySelector(`.pane[data-id="${paneId}"]`)?.remove();
-      }
+      // 端末を作る途中の失敗。画面だけを片付け、ペインのプロセスは残す。
+      if (created) discardDemotedPane(created.paneId);
     } finally {
-      adoptingResidentPanes.delete(termId);
+      handingOverResidentPanes.delete(termId);
     }
   }
-  if (!added) return;
-  showGenericToast(demotedPaneMessage(cause), 'default', { replaces: RESIDENT_UNCONFIRMED_TOAST });
+  if (!demoted) return;
+  // 終了を確認できないペインが残る間は、その案内を置き換えない。
+  showGenericToast(demotedPaneMessage(cause), 'default', { replaces: residentUnconfirmedCount ? '' : RESIDENT_UNCONFIRMED_TOAST }); // 複数でも1回
+  requestAnimationFrame(() => fitAll());
   schedulePaneLayoutSave();
 }
 
-// 定義が無くなり、常駐でなくなったペインを、通常ペインとして並べる（main の判定を受け取る）。
-// 端末の中身と入力は失わない。表示中の常駐だったときは、先に「しまう」と同じ流れを通す。
-function demoteResidentPanes(termIds, cause) {
-  if (!tree || !Array.isArray(termIds)) return;
-  void adoptMissingPanes(termIds, cause);
+// 並び・格納・表示モードの控えから、ペインの番号を取り除く。
+function removeFromPaneLayout(paneId) {
+  const without = ids => (Array.isArray(ids) ? ids.filter(id => id !== paneId) : ids);
+  tree.order = without(tree.order);
+  tree.stashOrder = without(tree.stashOrder);
+  if (paneFocusMode) paneFocusMode.stashedIds = without(paneFocusMode.stashedIds);
+  if (internalBrowserWide) internalBrowserWide.stashedIds = without(internalBrowserWide.stashedIds);
+  if (focusedPaneId === paneId) focusedPaneId = tree.order[0] || null;
+}
+
+// 作りかけの端末を片付ける。本体へ終了の指示は送らない。
+function discardDemotedPane(paneId) {
+  removeFromPaneLayout(paneId);
+  disposePaneTerminal(paneId, { terminateBackend: false });
+  document.querySelector(`.pane[data-id="${paneId}"]`)?.remove();
+  document.querySelector(`.stash-item[data-id="${paneId}"]`)?.remove();
+}
+
+// 端末のあるペインを通常ペインの並びへ置いて描く。表示中の常駐だったときは、先に「しまう」と同じ流れを通す。
+// 描画まで終われば true。失敗したら、常駐の印と並びを戻し、今回作った端末は片付ける。
+function showDemotedPane(paneId, { created }) {
+  // 変換が始まっていたら描かない。作った端末は片付けて、次の引き渡しでやり直す。
+  if (workPaneCompositionActive) {
+    if (created) discardDemotedPane(paneId);
+    return false;
+  }
   flushPendingLayoutUpdate();
-  const known = new Set(termIds.map(String));
-  const targets = Object.keys(terminals).filter(id => terminals[id]?.resident && known.has(String(terminals[id].termId)));
-  if (!targets.length) return;
+  const t = terminals[paneId];
+  const wasResident = t.resident;
   // 表示中のペインへ入力していたときは、通常ペインになった同じペインへ入力の場所を戻す（しまう流れで一度置き場へ移るため）。
-  const typingPaneId = targets.find(id => terminalPaneIdOfFocus() === id) || null;
-  const focusedBefore = typingPaneId ? null : captureRenderFocus();
+  const typing = terminalPaneIdOfFocus() === paneId;
+  const focusedBefore = typing ? null : captureRenderFocus();
   // 行き先はこの関数で決める（入力していたペインへ戻す、または失われたときだけ行き先へ移す）。しまう側では動かさない。
   let hiddenAgentId = null;
   let hidden = false;
-  for (const id of targets) {
-    if (!isResidentShown(id)) continue;
-    hidden = true;
-    hiddenAgentId = residentSidebar?.agentIdForTermId(terminals[id]?.termId) || null;
-    hideResidentPane({ focus: 'caller' });
-  }
-  for (const id of targets) {
-    const t = terminals[id];
-    if (!t?.resident) continue;
+  try {
+    if (wasResident && isResidentShown(paneId)) {
+      hidden = true;
+      hiddenAgentId = residentSidebar?.agentIdForTermId(t.termId) || null;
+      hideResidentPane({ focus: 'caller' });
+    }
     t.resident = false;
-    placeNewPane(id);
-    updatePaneCloseLock(id);
-    VKIpc.send('resident-agents:demoted-ack', String(t.termId));
+    placeNewPane(paneId);
+    updatePaneCloseLock(paneId);
+    render();
+  } catch (error) {
+    console.warn('Resident pane could not be shown:', error);
+    if (created) discardDemotedPane(paneId);
+    else {
+      removeFromPaneLayout(paneId);
+      t.resident = wasResident;
+    }
+    try { render(); } catch (renderError) { console.warn('Resident pane layout could not be restored:', renderError); }
+    return false;
   }
-  render();
   restoreRenderFocus(focusedBefore);
   // 入力していなかった場合（「しまう」ボタンにいたなど）で body に残ったときだけ、しまったあとの行き先へ移す。
   // 作り直された要素へ戻せず失われたままなら（しまった・しまわないにかかわらず）、行き先へ移す。元からフォーカスが無かったときは動かさない。
-  if (!typingPaneId && isFocusLost() && (hidden || focusedBefore)) focusAfterResidentHidden(hiddenAgentId);
-  showGenericToast(demotedPaneMessage(cause), 'default', { replaces: RESIDENT_UNCONFIRMED_TOAST }); // 複数でも1回
-  requestAnimationFrame(() => {
-    fitAll();
-    if (typingPaneId && (!document.activeElement || document.activeElement === document.body) && paneExists(typingPaneId) && tree.order.includes(typingPaneId)) focusPane(typingPaneId);
-  });
-  schedulePaneLayoutSave();
+  if (!typing && isFocusLost() && (hidden || focusedBefore)) focusAfterResidentHidden(hiddenAgentId);
+  if (typing) {
+    requestAnimationFrame(() => {
+      if ((!document.activeElement || document.activeElement === document.body) && paneExists(paneId) && tree.order.includes(paneId)) focusPane(paneId);
+    });
+  }
+  return true;
 }
 
 // 常駐ペインを閉じる（プロセスの終了・停止・削除）。表示中ならしまってから片付ける。

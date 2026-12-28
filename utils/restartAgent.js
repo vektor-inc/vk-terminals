@@ -280,9 +280,12 @@ async function stopAgentChildren(shellPid, dependencies, options = {}) {
       && (!verifyRoot || ([startedAtByPid.get(rootPid), options.rootStartedAt].every(value => Number.isFinite(Date.parse(value)))
         && isSameProcessStart(startedAtByPid.get(rootPid), options.rootStartedAt, lstartToleranceMs)));
     if (rootAlive) {
+      const known = targets.size;
       for (const pid of collectDescendantPids(rootPid, childrenByParent)) {
         if (!targets.has(pid)) targets.set(pid, startedAtByPid.get(pid));
       }
+      // 対象が増えたら、終了シグナルを送る前に呼び出し側へ知らせる。
+      if (targets.size !== known) options.onTargets?.();
     } else if (targets.size === 0) {
       // シェルが見えない初回結果はプロセス表を信用せず、停止成功にはしない。
       if (!livePids.has(rootPid)) throw new Error('failed to read process table');

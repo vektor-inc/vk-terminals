@@ -4,12 +4,13 @@
  * 常駐でなくなったペインを、利用者が開いて閉じられる通常のペインとして画面へ渡す。
  * 画面が通常のペインとして登録したと応答する（acknowledge）まで残し、呼ぶたび（settle）に渡し直す。
  * ペインの一覧（ptys）から外れた保持役のペインは、問い合わせが通ってから同じペインを登録し直す。
+ * 終了を確かめていない配下がある控えは、画面の応答のあとも残し、ペインが消えたら配下の終了を確かめる。
  *
  * @param {object} deps getPty(id)・ledger（residentPaneStop）・reattach(id, pane)・announce(ids, cause)・
- *   notifyUnconfirmed(count)（終了を確認できないペインの数が変わったとき）。
+ *   notifyUnconfirmed(count)（終了を確認できないペインの数が変わったとき）・stopChildren(id)（ledger.stop に渡す配下の終了）。
  */
-function createResidentPaneHandover({ getPty, ledger, reattach, announce, notifyUnconfirmed }) {
-  const pending = new Map(); // id → { pane, cause, unconfirmed }
+function createResidentPaneHandover({ getPty, ledger, reattach, announce, notifyUnconfirmed, stopChildren = () => undefined }) {
+  const pending = new Map(); // id → { pane, cause, unconfirmed, delivered }
   let running = null;
   let reported = 0;
   const report = () => {
@@ -28,10 +29,16 @@ function createResidentPaneHandover({ getPty, ledger, reattach, announce, notify
     for (const [id, item] of [...pending]) {
       try {
         if (!getPty(id)) {
-          // 消えたと確かめたペインは、渡すものが無い。
-          if (!item.pane || !await item.pane.holder.hasPane(item.pane, { signal: ledger.signal })) { drop(id, item); continue; }
+          // 消えたと確かめたペインは、渡すものが無い。控えている配下があれば、終了を確かめてから外す。
+          if (!item.pane || !await item.pane.holder.hasPane(item.pane, { signal: ledger.signal })) {
+            if (ledger.hasChildren(id)) await ledger.stop(id, stopChildren(id));
+            drop(id, item);
+            continue;
+          }
           await reattach(id, item.pane);
+          item.delivered = false;
         }
+        if (item.delivered) continue;
         item.unconfirmed = false;
         if (!ready.has(item.cause)) ready.set(item.cause, []);
         ready.get(item.cause).push(id);
@@ -54,14 +61,19 @@ function createResidentPaneHandover({ getPty, ledger, reattach, announce, notify
     /** ids のペインを通常のペインとして渡す。cause は画面の案内の出し分けに使う。 */
     handOver(ids, cause) {
       if (!Array.isArray(ids) || !ids.length) return Promise.resolve();
-      for (const id of ids.map(String)) pending.set(id, { pane: ledger.get(id), cause, unconfirmed: false });
+      for (const id of ids.map(String)) pending.set(id, { pane: ledger.get(id), cause, unconfirmed: false, delivered: false });
       return running ? running.then(settle) : settle();
     },
     /** 画面が通常のペインとして登録した。 */
     acknowledge(id) {
       const item = pending.get(String(id));
-      if (item) drop(String(id), item);
+      if (!item) return;
+      if (ledger.hasChildren(id)) item.delivered = true;
+      else drop(String(id), item);
     },
+    has: id => pending.has(String(id)),
+    /** 画面へ知らせた、終了を確認できないペインの数。 */
+    unconfirmed: () => reported,
   };
 }
 module.exports = { createResidentPaneHandover };

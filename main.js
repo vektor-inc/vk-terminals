@@ -111,15 +111,28 @@ const { getReadyPatternForEngine, attachTrustAutoResponder } = require('./utils/
 // 終了時、各 pty の onExit（終了通知）が届くまで待ってから終わらせるための小道具
 // （issue #409）。詳細は utils/ptyShutdown.js のコメントを参照。
 const { terminatePtyAndWait, terminateAllPtysAndWaitIncludingExiting } = require('./utils/ptyShutdown');
+const { residentError } = require('./utils/residentAgentErrors');
 const residentPaneStop = require('./utils/residentPaneStop').createResidentPaneStop({
   processStartedAt: async (pid, { signal }) => parseProcessTable(await listProcessesForRestart(signal)).startedAtByPid.get(pid),
+  save: records => require('./utils/residentPaneStop').writeStopRecords(DATA_DIR, records),
 });
 const residentPaneHandover = require('./utils/residentPaneHandover').createResidentPaneHandover({
   getPty: id => ptys.get(id), ledger: residentPaneStop,
   reattach: (id, pane) => reattachHeldPane(id, pane),
   announce: (ids, cause) => announceDemotedResidentPanes(ids, cause),
   notifyUnconfirmed: count => { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:pane-unconfirmed', count); },
+  stopChildren: id => residentChildStopper(id),
 });
+// 控えのある停止（residentPaneStop）へ渡す、配下の終了。
+function residentChildStopper(id) {
+  return async (pid, rootStartedAt, tracked) => {
+    agentLifecycles.cancelPending(id, agentGenerations.get(id));
+    // 控えのある停止は、起点の起動時刻・追跡する対象・中断のシグナルを受け取る。
+    const options = tracked ? { rootStartedAt, ...tracked } : {};
+    const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal) }, options);
+    if (!stopped) throw new Error('Resident process could not be stopped');
+  };
+}
 // before-quit の待ち合わせ状態（idle/pending/done）とペイン作成の可否判定を切り出した
 // 状態機械（issue #409 レビュー対応・MEDIUM-2）。詳細は utils/ptyShutdownGate.js を参照。
 const { createPtyShutdownGate } = require('./utils/ptyShutdownGate');
@@ -520,6 +533,14 @@ let nextClosePaneRequestId = 1;
 
 // ─── Terminal state & HTTP API ───────────────────────────────────────────────
 const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
+// 前のアプリで終了を確かめられなかった常駐の配下を控えに戻す。控えの番号は、新しいペインに使わない。
+(() => {
+  const { readStopRecords, restoredStopPane } = require('./utils/residentPaneStop');
+  for (const record of readStopRecords(DATA_DIR)) {
+    residentPaneStop.carry(record, restoredStopPane(record, () => tmuxHolder));
+    nextId = Math.max(nextId, Number(record.id) + 1);
+  }
+})();
 // 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの結果（失敗・内容の変更）は、どの入口で読んでも同じ失効の処理へ渡す。
 const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR, { onRead: state => residentRuntime?.observeDefinitions(state) });
 // 送信元の確認を満たさない呼び出しは、保存先に触れずに拒否する。
@@ -578,7 +599,7 @@ const SETUP_SHELL = EMBEDDED_OPTIONS?.setupShell || null;
 const PANE_HOLDER = SETUP_SHELL ? null : resolvePaneHolder({ argv: process.argv, embedded: EMBEDDED_OPTIONS, warn: message => console.warn(`[vk-terminals] ${message}`) });
 const HOLDER_TMUX = EMBEDDED_OPTIONS?.tmuxPath || 'tmux';
 const HOLDER_ENV = { ...process.env, ...EMBEDDED_OPTIONS?.tmuxEnv };
-function holderOptions() { return { tmux: HOLDER_TMUX, env: HOLDER_ENV, verifyAttach: info => verifyHolder(info), config: path.join(RESOURCE_ROOT, 'tmux-holder.conf') }; }
+function holderOptions() { return { tmux: HOLDER_TMUX, env: HOLDER_ENV, verifyAttach: info => verifyHolder(info), config: path.join(RESOURCE_ROOT, 'tmux-holder.conf'), recordedServers: () => require('./utils/residentAgentAdapter').readHolderServers(DATA_DIR) }; }
 function verifyHolder(info) {
   try { return !EMBEDDED_OPTIONS?.verifyPaneHolder || EMBEDDED_OPTIONS.verifyPaneHolder(info) === true; }
   catch (error) { console.warn(`${LOG_PREFIX} holder verification failed:`, error); return false; }
@@ -4089,20 +4110,44 @@ function reattachHeldPane(id, held) {
   registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.hasAgent ? agent.generation : 1 });
   try { pane.setResidentToken(null); } catch (error) { console.warn('Resident token could not be cleared:', error.message); }
 }
+// 起動票の持ち主のトークンを持つペインが、一覧（ptys）に無くても tmux に残っていないかを確かめる。
+// 残っていれば控えて番号を返す。消えたと確かめられれば null。確かめられなければ例外。
+async function locateResidentPane({ token, server }) {
+  const holder = tmuxHolder?.active ? tmuxHolder : null;
+  const options = { signal: residentPaneStop.signal };
+  const identity = holder ? (await holder.listPanesConfirmed(options)).find(pane => pane.residentToken === token) : null;
+  if (identity) {
+    const found = residentPaneStop.pending().find(([, owner]) => owner === token)?.[0]
+      || (/^\d+$/.test(identity.termId) && !ptys.has(identity.termId) ? identity.termId : String(nextId));
+    nextId = Math.max(nextId, Number(found) + 1);
+    const held = residentPaneStop.get(found);
+    if (held?.paneId !== identity.paneId || held.pid !== identity.pid) residentPaneStop.track(found, holder.attachPane(identity));
+    return { termId: found };
+  }
+  if (server) {
+    const current = holder?.identifyServer();
+    if (!(current?.pid === server.pid && current.startTime === server.startTime) && !await serverProcessEnded(server, options)) {
+      throw residentError('holder-unreachable', 'The tmux server of the resident pane is not reachable');
+    }
+  } else if (holder?.unreachedServers) {
+    throw residentError('holder-unreachable', 'A tmux server could not be reconnected');
+  }
+  return null;
+}
 // 画面が通常のペインとして登録した。ここで引き渡しを終える。
 ipcMain.on('resident-agents:demoted-ack', (event, termId) => {
-  if (event.sender === win?.webContents) residentPaneHandover.acknowledge(termId);
+  if (isInternalBrowserSender(event)) residentPaneHandover.acknowledge(termId);
 });
 // 画面に端末の無いペインを通常のペインとして作るための値。常駐として保護しているペインには返さない。
 ipcMain.handle('resident-agents:demoted-pane', (event, termId) => {
   const id = String(termId);
-  if (event.sender !== win?.webContents || !ptys.has(id) || isProtectedResidentPane(id)) return null;
+  if (!isInternalBrowserSender(event) || !ptys.has(id) || isProtectedResidentPane(id)) return null;
   return { id, cwd: lastPaneLayout?.panes?.find(pane => String(pane.id) === id)?.cwd || os.homedir() };
 });
 // 上で作った端末の準備ができた。覚えている画面を流す手順は、起動時の復元と同じ。
 ipcMain.on('terminal:adopt-ready', (event, ready) => {
   const pane = ptys.get(String(ready?.id));
-  if (event.sender !== win?.webContents || !pane) return;
+  if (!isInternalBrowserSender(event) || !pane) return;
   if (pane.isTmuxPane) { pane.beginReplay(); pane.pendingReplay = pane.replay; }
   else outputReplay.hold(String(ready.id));
   ipcMain.emit('terminal:restore-ready', event, [ready]);
@@ -4210,9 +4255,12 @@ function releaseUnownedResidentPanes() {
   const ids = currentResidentDefinitionIds();
   if (!ids) return;
   const termIds = [...ptys].filter(([id, pane]) => pane?.residentToken && !isProtectedResidentPane(id)).map(([id]) => id);
-  if (!termIds.length) return;
-  const { handOffPanes } = require('./utils/residentAgentAdapter');
-  void residentPaneHandover.handOver(residentAdapter ? residentAdapter.handOff(termIds) : handOffPanes(id => ptys.get(id), termIds));
+  const { handOffPanes, isResidentPane } = require('./utils/residentAgentAdapter');
+  if (termIds.length) void residentPaneHandover.handOver(residentAdapter ? residentAdapter.handOff(termIds) : handOffPanes(id => ptys.get(id), termIds));
+  // 前のアプリから引き継いだ控えのうち、どの定義のものでもないもの。ペインと配下の確認を続ける。
+  const orphans = residentPaneStop.pending().filter(([id, token]) => !termIds.includes(id) && !residentPaneHandover.has(id)
+    && !isProtectedResidentPane(id) && !isResidentPane(DATA_DIR, { residentToken: token }, ids)).map(([id]) => id);
+  void residentPaneHandover.handOver(orphans);
 }
 // 常駐なら、印・ロック・エージェントありを一緒に付ける（復元時もウィンドウの再作成時も同じ判定）。
 function residentMarks(termId) {
@@ -4278,13 +4326,9 @@ function startResidents() {
     dataDirectory: DATA_DIR, files, getPty: id => ptys.get(id), listPtys: () => [...ptys],
     paneAccess: residentPaneAccess,
     createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
-    // このサーバーのペインは、接続している保持役から照会できない。
-    isHolderUnreachable: async server => {
-      const holder = tmuxHolder?.active ? tmuxHolder : null;
-      const current = holder?.identifyServer();
-      if (current && current.pid === server.pid && current.startTime === server.startTime) return false;
-      return !await serverProcessEnded(server, { signal: residentPaneStop.signal });
-    },
+    locatePane: locateResidentPane,
+    pendingStop: token => residentPaneStop.pending().find(([, owner]) => owner === token)?.[0] || null,
+    confirmStopped: id => residentPaneStop.stopRecorded(id, residentChildStopper(id)),
     holdPane: id => residentPaneStop.track(id, ptys.get(id)),
     isPaneHeld: id => residentPaneStop.tracks(id),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
@@ -4329,13 +4373,7 @@ function startResidents() {
     },
     stopPane: async (id, { shutdown = false } = {}) => {
       const p = ptys.get(id);
-      const stopChildren = async (pid, rootStartedAt, tracked) => {
-        agentLifecycles.cancelPending(id, agentGenerations.get(id));
-        // 控えのある停止は、起点の起動時刻・追跡する対象・中断のシグナルを受け取る。
-        const options = tracked ? { rootStartedAt, ...tracked } : {};
-        const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal) }, options);
-        if (!stopped) throw new Error('Resident process could not be stopped');
-      };
+      const stopChildren = residentChildStopper(id);
       // 保持役のペインは、一覧（ptys）に無くても実物を確かめる。アプリの終了の停止は、待ち時間を増やさないため確かめない。
       if (!shutdown && residentPaneStop.tracks(id)) return residentPaneStop.stop(id, stopChildren);
       if (!p) return;
@@ -4554,6 +4592,8 @@ ipcMain.on('terminal:renderer-ready', async event => {
   markScreenDocumentReady(event);
   pushMenuUpdate();
   pushWidgetUpdate();
+  // 画面を作り直しても、終了を確認できないペインの案内を出し直す。
+  if (residentPaneHandover.unconfirmed()) event.sender.send('resident-agents:pane-unconfirmed', residentPaneHandover.unconfirmed());
   startResidents();
   if (SETUP_SHELL) return;
   if (restoredPaneCount) { additionalPanesCreated = true; return; }

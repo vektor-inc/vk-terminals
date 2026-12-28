@@ -23,6 +23,8 @@ function mainStopPane(ptys, ledger, stoppedChildren, stop = async pid => { stopp
     agentLifecycles: { cancelPending() {} }, agentGenerations: new Map(),
     stopAgentChildren: stop, listProcessesForRestart: async () => '',
   };
+  const stopper = source.indexOf('function residentChildStopper');
+  vm.runInNewContext(source.slice(stopper, source.indexOf('\n}\n', stopper) + 2), context);
   const start = source.indexOf('    stopPane: async');
   const slice = source.slice(start, source.indexOf('    send: (channel', start));
   return vm.runInNewContext(`({${slice}})`, context).stopPane;
@@ -139,13 +141,17 @@ test('アプリの終了の停止は、tmux への問い合わせを待たない
 
 const quiet = t => { const warn = console.warn; console.warn = () => {}; t.after(() => { console.warn = warn; }); };
 
-test('tmux サーバーが動いたままソケットが無くなっても、ペインが消えたとは扱わない', { skip }, async t => {
+test('tmux サーバーが動いたままソケットが無くなって作り直させられないときは、ペインが消えたとは扱わない', { skip }, async t => {
   const f = holderFixture(t);
   const pane = f.add('1');
+  const server = f.holder.server;
+  // 起動時刻の合わない控えには、合図を送らない。
+  f.holder.server = { ...server, startTime: server.startTime + 3600 };
   fs.unlinkSync(f.holder.socket);
   // 後片付けのために、ソケットを作り直させる。
   const restoreSocket = async () => {
-    process.kill(f.holder.server.pid, 'SIGUSR1');
+    f.holder.server = server;
+    process.kill(server.pid, 'SIGUSR1');
     for (let i = 0; i < 100 && !fs.existsSync(f.holder.socket); i++) await new Promise(resolve => setTimeout(resolve, 20));
   };
   try {

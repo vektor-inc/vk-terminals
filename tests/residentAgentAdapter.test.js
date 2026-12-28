@@ -1,6 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { residentError } = require('../utils/residentAgentErrors');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -612,7 +613,7 @@ test('起動票にペインのある tmux サーバーを控え、照会でき�
   let unreachable = true;
   const f = launchFixture(t, { createPane: async () => { f.panes.set('7', tmuxPane(server)); return { termId: '7' }; },
     restart: async (_id, _engine, _command, _isCurrent, configure, _canRestart, afterStop) => { configure({}); afterStop(); return true; },
-    isHolderUnreachable: async value => { assert.deepEqual(value, server); return unreachable; } });
+    locatePane: async ({ token, server: recorded }) => { assert.equal(token, TOKEN); assert.deepEqual(recorded, server); if (unreachable) throw residentError('holder-unreachable', 'not reachable'); return null; } });
   await f.adapter.launch(f.request());
   const record = { id: 'one', ownerToken: TOKEN, termId: '7' };
   f.panes.delete('7');
@@ -624,7 +625,7 @@ test('起動票にペインのある tmux サーバーを控え、照会でき�
 test('サーバーを控えていない起動票は、復元で見つかったペインから控え、無ければ今までどおり扱う', async t => {
   const server = { pid: 4321, startTime: 100 };
   const f = launchFixture(t, { restart: async (_id, _engine, _command, _isCurrent, configure, _canRestart, afterStop) => { configure({}); afterStop(); return true; },
-    isHolderUnreachable: async () => true });
+    locatePane: async ({ server: recorded }) => { if (recorded) throw residentError('holder-unreachable', 'not reachable'); return null; } });
   await f.adapter.launch(f.request()); // 保持役の識別情報を持たないペイン
   const record = { id: 'one', ownerToken: TOKEN, termId: '7' };
   f.panes.delete('7');

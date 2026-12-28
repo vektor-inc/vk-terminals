@@ -45,6 +45,20 @@ function ticketKeys(directory) {
   }
   return keys;
 }
+/** 起動票に控えた、常駐のペインを持つ tmux サーバーの識別情報の一覧。読めない起動票は除く。 */
+function readHolderServers(directory) {
+  const servers = [];
+  const folder = path.join(directory, 'resident-agents');
+  let names = [];
+  try { names = fs.readdirSync(folder); } catch { return servers; }
+  for (const name of names.filter(item => TICKET_NAME.test(item))) {
+    try {
+      const server = readPrivateJson(path.join(folder, name))?.holderServer;
+      if (Number.isInteger(server?.pid) && Number.isInteger(server.startTime)) servers.push(server);
+    } catch (error) { console.warn('Resident launch ticket:', error.message); }
+  }
+  return servers;
+}
 /**
  * 常駐ペインか。有効な形式の residentToken を持ち、resident-agents フォルダに `<鍵>-<そのトークン>.launch` の名前の起動票があり、
  * その鍵が今の定義（definitionIds）のどれかに一致する。起動票の中身・運用記録は見ない。
@@ -125,7 +139,7 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, isHolderUnreachable = async () => false, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
@@ -189,7 +203,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (owners.get(String(id))?.token !== token) own(id, { token, file, id: record.id, unverified: true });
       throw Object.assign(residentError(error.reason || 'restore-failed', error.message), { matchedToken: token });
     }
-    if (!candidates.length) { await assertHolderReachable(record); return null; }
+    if (!candidates.length) return restoreUnlisted(record);
     const candidate = candidates[0];
     try { return await restoreMatched(record, candidate); } catch (error) {
       // 起動票とペインのトークンが照合できたあとの失敗。呼び出し側が、そのペインが引き継ぎの候補かを見分けられるよう、照合できたトークンを添える。
@@ -197,12 +211,26 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       throw error;
     }
   }
-  // ペインが見つからない理由が、そのペインを持つ tmux サーバーを照会できないことなら、消えたとは扱わない（例外にして起動を保留する）。
-  async function assertHolderReachable(record) {
-    let server;
-    try { server = matchLaunch(dataDirectory, record.id, record.ownerToken)?.config.holderServer; }
-    catch (error) { console.warn('Resident launch ticket:', error.message); return; }
-    if (server && await isHolderUnreachable(server)) throw residentError('holder-unreachable', 'The tmux server of the resident pane is not reachable');
+  // ペインの一覧（ptys）に無いときの結果。消えたと確かめられれば null、確かめられなければ例外（起動を保留する）。
+  async function restoreUnlisted(record) {
+    const token = record.ownerToken;
+    if (!isValidConversationId(token)) return null;
+    let matched = null;
+    try {
+      matched = matchLaunch(dataDirectory, record.id, token);
+      if (!matched) return null; // 起動票ファイルが無ければ、引き継ぐものは無い。
+    } catch (error) { console.warn('Resident launch ticket:', error.message); }
+    // 一覧から外れたまま tmux に残っているペイン。定義を削除したときに通常のペインへ戻せるよう、所有権だけ登録する。
+    const found = await locatePane({ token, server: matched?.config.holderServer });
+    if (found) {
+      own(found.termId, { token, file: launchFile(dataDirectory, record.id, token), id: record.id, unverified: true });
+      throw Object.assign(residentError('restore-failed', 'The resident pane is not listed'), { matchedToken: token });
+    }
+    // ペインは消えたが、終了を確かめていない配下が残っている。停止の確認を続けられるよう、控えたペインで引き継ぐ。
+    const termId = pendingStop(token);
+    if (!termId) return null;
+    if (!matched) throw residentError('pane-unconfirmed', 'Resident processes are not confirmed to have stopped');
+    return restoreMatched(record, { ...matched, id: termId });
   }
   // そのペインがある tmux サーバーの識別情報を起動票へ控える。次の起動で、照会できないサーバーを見分ける。
   function rememberHolder(file, config, pane) {
@@ -285,8 +313,13 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
         onPaneReleased(existingTermId, oldToken); // 代わりのペインの作成に失敗しても、消えたペインは記録に残さない。
       }
-      const pane = existingTermId && owners.has(existingTermId) && getPty(existingTermId)
-        ? { termId: existingTermId } : await createPane(cwd);
+      const reused = existingTermId && owners.has(existingTermId) && getPty(existingTermId);
+      // 同じペインで起動し直す前に、停止で控えた配下の終了を確かめる。
+      if (reused) {
+        try { await confirmStopped(existingTermId); }
+        catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
+      }
+      const pane = reused ? { termId: existingTermId } : await createPane(cwd);
       const termId = String(pane?.termId || '');
       paneId = termId;
       let previousOwner;
@@ -551,4 +584,4 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     notify(state) { send('resident-agents:changed', state); },
   };
 }
-module.exports = { createResidentAdapter, isResidentPane, handOffPanes };
+module.exports = { createResidentAdapter, isResidentPane, handOffPanes, readHolderServers };

@@ -35,7 +35,8 @@ function holderWorld(t) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-recon-')));
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   const holders = [];
-  const open = (extra = {}) => { const holder = new TmuxHolder({ env, home: dir, tmux, ...extra }); holders.push(holder); return holder; };
+  const world = { dir, env, record: null }; // record は、保存してあるサーバーの記録。
+  const open = (extra = {}) => { const holder = new TmuxHolder({ env, home: dir, tmux, record: () => world.record, ...extra }); holders.push(holder); return holder; };
   const first = open();
   const server = first.server;
   t.after(async () => {
@@ -53,17 +54,17 @@ function holderWorld(t) {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const create = (holder, termId) => holder.createPane({ shell: '/bin/sh', cwd: dir, env: { HOME: dir, PATH: env.PATH, TERM: 'xterm-256color' }, termId });
-  return { dir, env, open, create, first, server };
+  const remember = async () => (world.record = await first.serverRecord());
+  return Object.assign(world, { open, create, first, server, remember });
 }
 
 // 本体と同じ形の、接続の状態を持つ部品。
 function connect(w, { record = () => null, holder = null } = {}) {
   const box = { holder };
   const connection = createHolderConnection({ getHolder: () => box.holder, setHolder: value => { box.holder = value; },
-    create: options => w.open({ record, ...options }), socket: () => path.join(w.dir, 'tmux.sock'), env: w.env, tmux, record });
+    create: () => w.open({ record }), socket: () => path.join(w.dir, 'tmux.sock'), env: w.env, tmux, record });
   return { box, connection };
 }
-const recordOf = server => ({ ...server, socket: server.socket });
 const myself = async () => ({ pid: process.pid, startTime: Math.floor(Date.parse(await startedAt(process.pid)) / 1000) });
 // 同じソケットに、2つめの保持役のサーバーを立てる。
 function secondServer(w) {
@@ -72,15 +73,16 @@ function secondServer(w) {
   execFileSync(tmux, ['-S', socket, '-f', path.join(__dirname, '..', 'tmux-holder.conf'), 'new-session', '-d', '-s', 'vk-terminals-999999', '-n', 'holder', 'sleep', '2147483647'], { env: w.env });
 }
 
-test('アプリの起動し直しでソケットが無ければ、同じサーバーにソケットを作り直させて同じペインへつなぐ', { skip }, async t => {
+test('起動時にソケットが無ければ、保存した記録のサーバーに作り直させて同じペインへつなぐ', { skip }, async t => {
+  quiet(t);
   const w = holderWorld(t);
   const pane = w.create(w.first, '7');
+  const record = await w.remember();
   w.first.disconnect();
   fs.unlinkSync(w.first.socket);
   // 作り直させる前は、同じソケットに新しいサーバーを作らない。
   assert.throws(() => w.open(), error => error.code === 'HOLDER_UNCONFIRMED');
-  // サーバーの記録が無い場合（前の版からの更新）。
-  const c = connect(w);
+  const c = connect(w, { record: () => record });
   assert.equal(await c.connection.prepare(), true);
   const next = c.connection.open();
   assert.equal(next.reattached, true);
@@ -88,42 +90,71 @@ test('アプリの起動し直しでソケットが無ければ、同じサー�
   assert.ok(next.listPanes().some(item => item.paneId === pane.paneId && item.pid === pane.pid));
 });
 
-test('保存した記録と一致しないサーバーが生きていれば、合図を送らず新しいサーバーも作らない', { skip }, async t => {
+test('記録と一致しないサーバーが生きていれば、合図を送らず、新しいサーバーも作らず、起動中はつながない', { skip }, async t => {
   quiet(t);
   const w = holderWorld(t);
+  const saved = await w.remember();
   w.first.disconnect();
   const socket = w.first.socket;
   fs.unlinkSync(socket);
-  let record = { ...await myself(), socket };
+  let record = { ...saved, ...await myself() };
   const c = connect(w, { record: () => record });
   await c.connection.prepare({ waitMs: 200 });
   assert.throws(() => c.connection.open(), error => error.code === 'HOLDER_UNCONFIRMED');
+  record = saved;
+  await c.connection.retry(); // 周期の処理は、合図も接続もしない
   assert.equal(c.connection.state, 'unconfirmed');
-  assert.equal(await c.connection.probe(), 'unconfirmed');
   assert.equal(fs.existsSync(socket), false);
-  record = { ...w.server, socket };
-  await c.connection.prepare();
-  assert.equal(c.connection.open().server.pid, w.server.pid);
+  assert.equal(c.box.holder, null);
 });
 
-test('実行ファイルの実体が設定した tmux と一致するときだけ合図を送り、同じソケットの復旧は1つだけ進める', { skip }, async t => {
+test('合図は、保存した記録の pid・起動時刻・ソケット・実行ファイルの識別情報がすべて一致したときだけ送る', { skip }, async t => {
   quiet(t);
   const w = holderWorld(t);
+  const record = await w.remember();
+  assert.match(record.executable, /^\d+:\d+$/);
   w.first.disconnect();
   const socket = w.first.socket;
   fs.unlinkSync(socket);
-  assert.equal(await recoverHolderSocket(socket, { env: w.env, tmux: process.execPath }), false);
+  const { executable, socket: _socket, ...rest } = record;
+  for (const value of [null, { ...rest, socket }, { ...rest, executable }, { ...record, executable: '1:1' }, { ...record, startTime: record.startTime - 3600 }]) {
+    assert.equal(await recoverHolderSocket(socket, { env: w.env, record: value }), false, JSON.stringify(value));
+  }
   assert.equal(fs.existsSync(socket), false);
-  const running = recoverHolderSocket(socket, { env: w.env, tmux });
-  assert.equal(recoverHolderSocket(socket, { env: w.env, tmux }), running);
+  const running = recoverHolderSocket(socket, { env: w.env, record });
+  assert.equal(recoverHolderSocket(socket, { env: w.env, record }), running); // 同じソケットの復旧は1つだけ
   assert.equal(await running, true);
   await until(() => isHolderSocketReady(socket));
+});
+
+test('接続したあとで tmux の実行ファイルが置き換わっても、同じサーバーにソケットを作り直させる', { skip }, async t => {
+  quiet(t);
+  // 設定パスがリンクで、更新でリンク先が変わり、古いファイルは消える。
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-upgrade-')));
+  const [before, after, link] = ['tmux-1', 'tmux-2', 'tmux'].map(name => path.join(dir, name));
+  for (const file of [before, after]) { fs.copyFileSync(fs.realpathSync(tmux), file); fs.chmodSync(file, 0o755); }
+  fs.symlinkSync(before, link);
+  const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
+  const holder = new TmuxHolder({ env, home: dir, tmux: link });
+  const { pid } = holder.server;
+  t.after(async () => {
+    try { holder.disconnect(); } catch (_) {}
+    if (!fs.existsSync(holder.socket) && alive(pid)) { process.kill(pid, 'SIGUSR1'); await until(() => fs.existsSync(holder.socket)); }
+    try { holder.command(['kill-server']); } catch (_) {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const record = await holder.serverRecord();
+  fs.unlinkSync(link); fs.symlinkSync(after, link); fs.unlinkSync(before);
+  fs.unlinkSync(holder.socket);
+  assert.equal(await recoverHolderSocket(holder.socket, { env, record }), true);
+  await until(() => isHolderSocketReady(holder.socket));
 });
 
 test('動作中にソケットが消えたら、停止は合図を送って確認待ちを返し、次のやり直しで同じペインを終了する', { skip }, async t => {
   quiet(t);
   const w = holderWorld(t);
   const pane = w.create(w.first, '7');
+  await w.remember();
   const ledger = createResidentPaneStop({ processStartedAt: startedAt });
   ledger.track('7', pane);
   fs.unlinkSync(w.first.socket);
@@ -138,24 +169,25 @@ test('動作中にソケットが消えたら、停止は合図を送って確�
   assert.ok(Date.now() - started < 10000);
 });
 
-test('ソケットを作り直させる相手は、持ち主・ソケットパス・サーバーの引数が一致し、記録があれば記録と一致する1つだけ', () => {
+test('ソケットを作り直させる相手は、持ち主・ソケットパス・サーバーの引数が一致し、このソケットの記録と一致する1つだけ', () => {
   const at = 'Mon Dec 28 10:00:00 2026';
   const socket = '/tmp/run/tmux.sock';
   const argv = `/opt/homebrew/bin/tmux -S ${socket} -f /app/tmux-holder.conf new-session -d -s vk-terminals-10 -n holder sleep 2147483647`;
   const line = (pid, command, uid = 501) => `  ${uid}  ${pid} ${at} ${command}`;
-  const choose = (lines, record) => chooseHolderServer(parseProcessLines(lines.join('\n')), { socket, uid: 501, record }).server?.pid ?? null;
   const startTime = Date.parse(at) / 1000;
+  const own = { pid: 20, startTime, socket };
+  const choose = (lines, record = own) => chooseHolderServer(parseProcessLines(lines.join('\n')), { socket, uid: 501, record })?.pid ?? null;
   assert.equal(choose([line(20, argv)]), 20);
   assert.equal(choose([line(20, `tmux: server (${socket})`)]), 20); // 名前を書き換える環境
   assert.equal(choose([line(20, argv, 502)]), null); // 持ち主が違う
   assert.equal(choose([line(20, argv.replace(socket, '/tmp/other/tmux.sock'))]), null);
   assert.equal(choose([line(20, `tmux -S ${socket} -f /app/tmux-holder.conf -C attach-session -t vk-terminals-10`)]), null); // 制御クライアント
   assert.equal(choose([line(20, `/bin/sh -c echo -S ${socket} -f x new-session -d -s vk-terminals-1 -n holder `)]), null);
-  assert.equal(choose([line(20, argv), line(21, argv)]), null); // 記録が無く2つ以上
-  assert.equal(choose([line(20, argv), line(21, argv)], { pid: 21, startTime, socket }), 21);
-  assert.equal(choose([line(20, argv)], { pid: 20, startTime: startTime - 3600, socket }), null); // 記録と起動時刻が違う
-  assert.equal(choose([line(20, argv)], { pid: 30, startTime, socket }), null); // 記録と pid が違う
-  assert.equal(choose([line(20, argv)], { pid: 30, startTime, socket: '/tmp/other/tmux.sock' }), 20); // 別のソケットの記録は使わない
+  assert.equal(choose([line(20, argv)], null), null); // 記録が無ければ、候補が1つでも選ばない
+  assert.equal(choose([line(20, argv), line(21, argv)], { ...own, pid: 21 }), 21);
+  assert.equal(choose([line(20, argv)], { ...own, startTime: startTime - 3600 }), null); // 記録と起動時刻が違う
+  assert.equal(choose([line(20, argv)], { ...own, pid: 30 }), null); // 記録と pid が違う
+  assert.equal(choose([line(20, argv)], { ...own, socket: '/tmp/other/tmux.sock' }), null); // 別のソケットの記録
   const presence = (lines, options) => serverPresence(parseProcessLines(lines.join('\n')), { socket, uid: 501, ...options });
   assert.equal(presence([line(30, 'sleep 1')]), 'absent');
   assert.equal(presence([line(20, argv), line(21, argv)]), 'unconfirmed');
@@ -170,11 +202,15 @@ test('接続したサーバーの記録と引き渡し待ちは、stops.json に
   const save = records => writeStopRecords(dir, records);
   const before = createResidentPaneStop({ save });
   before.rememberServer({ pid: 4321, startTime: 100, socket: '/tmp/run/tmux.sock' });
+  before.rememberServer({ pid: 4321, startTime: 100, socket: '/tmp/run/tmux.sock', executable: '1:2' });
+  before.rememberServer({ pid: 4321, startTime: 100, socket: '/tmp/run/tmux.sock' }); // 識別情報は、同じサーバーなら保つ
   before.defer(TOKEN);
+  before.locateDeferred(TOKEN, { server: null, paneId: '%3', pid: 55 });
   const after = createResidentPaneStop({ save });
   after.load(readStopRecords(dir));
-  assert.deepEqual(after.server(), { pid: 4321, startTime: 100, socket: '/tmp/run/tmux.sock' });
-  assert.deepEqual(after.deferred(), [{ token: TOKEN, server: { pid: 4321, startTime: 100, socket: '/tmp/run/tmux.sock' } }]);
+  const server = { pid: 4321, startTime: 100, socket: '/tmp/run/tmux.sock', executable: '1:2' };
+  assert.deepEqual(after.server(), server);
+  assert.deepEqual(after.deferred(), [{ token: TOKEN, server, paneId: '%3', pid: 55 }]);
 });
 
 // main.js の locateResidentPane と reattachHeldPane を実物のまま動かす。
@@ -185,8 +221,8 @@ function mainWorld(w, holder, { record = () => null, save } = {}) {
     resolveHolderPaneAgent: () => ({ hasAgent: false, generation: 0 }), ptys, nextId: 1, residentPaneStop: ledger, residentError, serverProcessEnded, process, console,
     registerTerminalProcess: (id, pane) => ptys.set(id, pane) };
   context.holderConnection = createHolderConnection({ getHolder: () => context.tmuxHolder, setHolder: value => { context.tmuxHolder = value; },
-    create: options => w.open({ record, ...options }), socket: () => path.join(w.dir, 'tmux.sock'), env: w.env, tmux, record });
-  vm.runInNewContext(`${block('async function locateResidentPane')}\n${block('function reattachHeldPane')}`, context);
+    create: () => w.open({ record }), socket: () => path.join(w.dir, 'tmux.sock'), env: w.env, tmux, record });
+  vm.runInNewContext(['function rememberHolderServer', 'function isDeferredPane', 'function recordDeferredPane', 'async function locateResidentPane', 'function reattachHeldPane'].map(block).join('\n'), context);
   return { context, ptys, ledger };
 }
 
@@ -239,6 +275,7 @@ test('接続先が入れ替わって前のサーバーが動いていれば、�
   w.first.disconnect();
   secondServer(w);
   const m = mainWorld(w, null);
+  m.context.holderConnection.open();
   for (const server of [undefined, w.server]) {
     await assert.rejects(m.context.locateResidentPane({ token: TOKEN, server }), error => error.reason === 'holder-unreachable');
   }
@@ -246,37 +283,146 @@ test('接続先が入れ替わって前のサーバーが動いていれば、�
   await assert.rejects(m.context.tmuxHolder.hasPane({ paneId: pane.paneId, pid: pane.pid, server: w.server }));
 });
 
-test('確かめられない間に定義を削除すると引き渡し待ちを保存し、つながったあとで通常のペインへ渡す', { skip }, async t => {
+// main.js の起動時の復元を実物のまま動かす。
+function restoreWorld(w, { record, save } = {}) {
+  const m = mainWorld(w, null, { record, save });
+  let handler;
+  Object.assign(m.context, { ipcMain: { handle: (_name, callback) => { handler = callback; } }, os, fs, path, reattachLivePanes: false, SETUP_SHELL: null, restoreAttempted: false,
+    PANE_HOLDER: 'tmux', tmuxUnavailable: false, win: null, EMBEDDED_OPTIONS: null, LOG_PREFIX: 'test', lastPaneLayout: null, restoredPaneCount: 0, firstTerminalCreated: false,
+    residentWorkPanes: { finishRestoration() {} }, acceptedWaitingByTermId: new Map(), withAcceptedWaiting: layout => layout, restoreHolderBackgroundWork: async () => {},
+    residentMarks: () => ({}), hasRecentHolderMetadata: () => false, holderFailure() {}, blockHolderPaneCreation() {}, holderSocketPath: () => path.join(w.dir, 'tmux.sock'),
+    readPaneMetadata: require('../utils/paneHolder').readPaneMetadata, ...require('../utils/paneHolderRestorePlan') });
+  Object.assign(m.context, { isProtectedResidentPane: () => false, agentGenerations: new Map(), workPaneMark: () => null });
+  const start = main.indexOf("ipcMain.handle('terminal:restore', async");
+  vm.runInNewContext([block('function normalizeHolderPane'), block('function fallbackHolderMetadata'), main.slice(start, main.indexOf('\n});', start) + 4)].join('\n'), m.context);
+  return { ...m, restore: () => handler({ sender: null }) };
+}
+
+test('アプリを起動し直すと常駐と通常のペインが画面に戻り、常駐を停止して再開できる', { skip }, async t => {
+  quiet(t);
+  const w = holderWorld(t);
+  const save = records => writeStopRecords(w.dir, records);
+  const resident = w.create(w.first, '7');
+  resident.setResidentToken(TOKEN);
+  const normal = w.create(w.first, '3');
+  const before = mainWorld(w, w.first, { save });
+  await before.context.rememberHolderServer(w.first);
+  assert.ok(readStopRecords(w.dir).server.executable);
+  const { createResidentFiles, agentKey } = require('../utils/residentAgentFiles');
+  const files = createResidentFiles(w.dir);
+  files.save({ version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: '7', ownerToken: TOKEN, conversationId: null, failures: 0, error: '', definitionHash: '' });
+  fs.writeFileSync(path.join(w.dir, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`), JSON.stringify({ id: 'one', token: TOKEN, engine: 'claude', cwd: w.dir }), { mode: 0o600 });
+  // 直前のアプリの制御クライアントが、少しの間だけ残る。
+  const lingering = require('node:child_process').spawn(tmux, ['-S', w.first.socket, '-C', 'attach-session', '-t', w.first.session], { env: w.env, stdio: 'pipe' });
+  t.after(() => lingering.kill());
+  w.first.disconnect();
+  await until(() => w.first.command(['list-clients', '-F', '#{client_pid}']).trim().split('\n').join() === String(lingering.pid));
+  fs.unlinkSync(w.first.socket);
+  setTimeout(() => lingering.kill(), 600);
+  // 次のアプリ。保存した記録を読み直す。
+  const app = restoreWorld(w, { record: () => app.ledger.server(), save });
+  app.ledger.load(readStopRecords(w.dir));
+  const restored = await app.restore();
+  assert.deepEqual([...restored.panes].map(pane => pane.id).sort(), ['3', '7']);
+  assert.equal(app.ptys.get('3').paneId, normal.paneId);
+  const { createResidentRuntime } = require('../utils/residentAgentRuntime');
+  const adapter = createResidentAdapter({ dataDirectory: w.dir, files, getPty: id => app.ptys.get(id), listPtys: () => [...app.ptys], locatePane: app.context.locateResidentPane, send() {} });
+  let launched = 0;
+  const runtime = createResidentRuntime({ files, ...adapter, notify() {},
+    stop: async ({ termId }) => { app.ledger.track(termId, app.ptys.get(termId)); await app.ledger.stop(termId, stopChildren()); app.ptys.delete(termId); },
+    launch: async ({ token, onPane }) => {
+      launched++;
+      const pane = w.create(app.context.tmuxHolder, '9');
+      pane.setResidentToken(token); app.ptys.set('9', pane); onPane('9');
+      return { termId: '9', conversationId: null };
+    }, alive: async () => null });
+  t.after(() => runtime.close());
+  const agents = [{ id: 'one', engine: 'claude', model: '', name: 'one', role: '実装', persona: '', knowledge: [] }];
+  await runtime.reconcile({ agents, error: '' });
+  assert.equal(runtime.states()[0].termId, '7');
+  assert.equal(app.ptys.get('7').paneId, resident.paneId);
+  await runtime.stop('one');
+  assert.equal(runtime.states()[0].status, 'stopped');
+  assert.equal(app.context.tmuxHolder.listPanes().some(item => item.paneId === resident.paneId), false);
+  await runtime.resume('one');
+  assert.equal(launched, 1);
+  assert.equal(runtime.states()[0].termId, '9');
+});
+
+test('つなげなかった起動では、周期の処理でつなぎ直さず、サーバーが無くなったと確かめたら absent にする', { skip }, async t => {
+  quiet(t);
+  const w = holderWorld(t);
+  w.create(w.first, '7').setResidentToken(TOKEN);
+  w.first.disconnect();
+  const socket = w.first.socket;
+  fs.unlinkSync(socket);
+  const m = mainWorld(w, null); // 記録が無いため、合図を送れない
+  await m.context.holderConnection.prepare({ waitMs: 100 });
+  assert.equal(fs.existsSync(socket), false);
+  const locate = () => m.context.locateResidentPane({ token: TOKEN });
+  await assert.rejects(locate(), error => error.reason === 'holder-unreachable');
+  // ソケットが戻っても、この起動ではつながない。
+  process.kill(w.server.pid, 'SIGUSR1');
+  await until(() => isHolderSocketReady(socket));
+  await m.context.holderConnection.retry();
+  await assert.rejects(locate(), error => error.reason === 'holder-unreachable');
+  assert.equal(m.context.tmuxHolder, null);
+  w.first.command(['kill-server']);
+  await until(() => !alive(w.server.pid));
+  await m.context.holderConnection.retry();
+  assert.equal(m.context.holderConnection.state, 'absent');
+  assert.equal(await locate(), null);
+});
+
+test('定義を削除したペインの引き渡し待ちは、画面の応答まで記録を残し、途中で終了しても次の起動で渡せる', { skip }, async t => {
   quiet(t);
   const w = holderWorld(t);
   const pane = w.create(w.first, '7');
   pane.setResidentToken(TOKEN);
-  w.first.disconnect();
-  const socket = w.first.socket;
-  fs.unlinkSync(socket);
-  const folder = path.join(w.dir, 'resident-agents');
-  fs.mkdirSync(folder, { mode: 0o700 });
-  const { agentKey } = require('../utils/residentAgentFiles');
-  fs.writeFileSync(path.join(folder, `${agentKey('one')}-${TOKEN}.launch`), JSON.stringify({ id: 'one', token: TOKEN }), { mode: 0o600 });
-  let record = { ...await myself(), socket };
-  const m = mainWorld(w, null, { record: () => record, save: records => writeStopRecords(w.dir, records) });
-  const adapter = createResidentAdapter({ dataDirectory: w.dir, files: {}, getPty: id => m.ptys.get(id), listPtys: () => [...m.ptys],
-    defer: (token, server) => m.ledger.defer(token, server), isPaneHeld: id => m.ledger.tracks(id) });
-  adapter.deferUnlisted('one');
-  assert.deepEqual(adapter.forget('one'), []);
-  assert.deepEqual(readStopRecords(w.dir).handovers.map(item => item.token), [TOKEN]);
-  const announced = [];
-  const handover = createResidentPaneHandover({ getPty: id => m.ptys.get(id), ledger: m.ledger, reattach: m.context.reattachHeldPane,
-    announce: ids => announced.push(ids), notifyUnconfirmed() {}, isListed: token => [...m.ptys.values()].some(item => item.residentToken === token),
-    locate: entry => m.context.locateResidentPane(entry) });
-  await handover.settle();
+  const save = records => writeStopRecords(w.dir, records);
+  w.first.panes.delete(pane.paneId); // 一覧に無い
+  const listed = app => entry => [...app.ptys].find(([, item]) => app.context.isDeferredPane(entry, { token: item.residentToken, server: item.holder.server, paneId: item.paneId, pid: item.pid }))?.[0] || null;
+  const handoverOf = (app, extra = {}) => createResidentPaneHandover({ getPty: id => app.ptys.get(id), ledger: app.ledger, reattach: app.context.reattachHeldPane,
+    announce() {}, notifyUnconfirmed() {}, listed: listed(app), locate: entry => app.context.locateResidentPane(entry), ...extra });
+  // 登録し直しに失敗したままアプリを終了する。
+  const first = mainWorld(w, w.first, { save });
+  first.context.holderConnection.open();
+  first.ledger.defer(TOKEN);
+  await handoverOf(first, { reattach: async () => { throw new Error('register'); } }).settle();
+  assert.deepEqual(readStopRecords(w.dir).handovers.map(item => [item.token, item.paneId, item.pid, item.server.pid]), [[TOKEN, pane.paneId, pane.pid, w.server.pid]]);
+  // 次の起動。登録してトークンを消したあと、画面の応答の前に終了する。
+  const second = mainWorld(w, w.first, { save });
+  second.ledger.load(readStopRecords(w.dir));
+  await handoverOf(second).settle();
+  assert.equal(second.ptys.get('7').residentToken, null);
   assert.equal(readStopRecords(w.dir).handovers.length, 1);
-  assert.deepEqual(announced, []);
-  record = { ...w.server, socket };
-  for (let attempt = 0; !announced.length && attempt < 50; attempt++) { await handover.settle(); await new Promise(resolve => setTimeout(resolve, 50)); }
+  // さらに次の起動。トークンが無くても、控えた場所で見つけ、応答を受けて消す。
+  const third = mainWorld(w, w.first, { save });
+  third.ledger.load(readStopRecords(w.dir));
+  third.ptys.set('7', w.first.attachPane(w.first.listPanes().find(item => item.paneId === pane.paneId)));
+  const announced = [];
+  const last = handoverOf(third, { announce: ids => announced.push([...ids]) });
+  await last.settle();
   assert.deepEqual(announced, [['7']]);
-  assert.equal(m.ptys.get('7').paneId, pane.paneId);
-  assert.equal(readStopRecords(w.dir).handovers.length, 0);
+  assert.equal(readStopRecords(w.dir).handovers.length, 1);
+  last.acknowledge('7');
+  assert.deepEqual(readStopRecords(w.dir).handovers, []);
+});
+
+test('ペインの場所を保存できない間は、トークンを消さない', t => {
+  quiet(t);
+  const { handOffPanes } = require('../utils/residentAgentAdapter');
+  let failing = false;
+  const ledger = createResidentPaneStop({ save: () => { if (failing) throw new Error('disk full'); } });
+  ledger.defer(TOKEN);
+  failing = true;
+  const pane = { residentToken: TOKEN, setResidentToken(value) { this.residentToken = value; } };
+  const clear = () => handOffPanes(() => pane, ['7'], undefined, undefined, item => ledger.locateDeferred(item.residentToken, { paneId: '%1', pid: 10 }));
+  assert.deepEqual(clear(), ['7']);
+  assert.equal(pane.residentToken, TOKEN);
+  failing = false;
+  clear();
+  assert.equal(pane.residentToken, null);
 });
 
 // ペインのシェルから切り離しても生き続ける子を、1つ起動する。

@@ -2485,7 +2485,7 @@ test('照会できないサーバーの常駐は、理由を出して停止・�
   await f.runtime.reconcile({ agents: [agent()], error: '' });
   await f.runtime.tick();
   assert.equal(f.runtime.states()[0].reason, 'holder-unreachable');
-  assert.match(f.runtime.states()[0].error, /アプリを起動し直してください。直らないときは、ほかのペインの作業を終えてから、パソコンを再起動してください。$/);
+  assert.match(f.runtime.states()[0].error, /ほかのペインの作業を終えてから、アプリを起動し直してください。直らないときは、パソコンを再起動してください。$/);
   await assert.rejects(f.runtime.stop('one'));
   await assert.rejects(f.runtime.resume('one'));
   assert.equal(f.launches.length, 0);

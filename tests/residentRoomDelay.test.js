@@ -42,7 +42,7 @@ test('理由9コード・理由不明、3秒と5分の境界、送信中の保�
     const rows = Model.deliveryWaits(m, [d], 4000);
     assert.equal(rows.length, reason === 'stopped' ? 0 : 1);
     if (reason !== 'stopped') {
-      const expected = { busy: '処理中', waiting: '入力待ち', 'input-not-empty': '書きかけの文字', handoff: '準備中', starting: '準備中', 'not-found': '準備中', error: '異常で停止', unknown: '状態を確認できない', 'external-send': 'にはまだ届いていません。' };
+      const expected = { busy: '処理中', waiting: '入力待ち', 'input-not-empty': '書きかけの文字', handoff: '準備中', starting: '準備中', 'not-found': '準備中', error: '異常が起きている', unknown: '状態を確認できない', 'external-send': 'にはまだ届いていません。' };
       assert.ok(rows[0].text.includes(expected[reason]), rows[0].text);
     }
   }

@@ -1,5 +1,28 @@
 'use strict';
 // 保持役との接続の状態（つながった・無いと確かめた・確かめられない）と、出来事ごとの扱い。
+//
+// 保存する記録（resident-agents/stops.json）
+// - server: つながったサーバーの pid・起動時刻・ソケット・実行ファイルの識別情報。消さず、次につながった時に書き換える。
+// - handovers: 通常のペインへ戻す相手。定義の削除で一覧に無いとき、起動票を消す前に保存する。
+//   トークンを消す前にペインの場所（サーバー・ペイン番号・pid）を足し、画面の受け取り応答か、ペインの不在の確認で消す。
+// - panes: 終了を確かめていない配下。シグナルを送る前に保存し、ペインと配下の終了を確かめて消す。
+//
+// 出来事ごとの扱い
+// | 出来事 | connected | absent | unconfirmed |
+// |---|---|---|---|
+// | 起動時の接続（prepare → open） | 一覧を登録し、server を保存 | 次のペインの作成で新設 | 起動し直すまで接続しない |
+// | ペインの作成 | tmux に作る | 新設して server を保存 | tmux を使わずに開く（記録は変えない） |
+// | 周期の処理 | 消えたソケットだけ作り直させる | 何もしない | 非同期でサーバーの有無だけ調べる。無ければ absent |
+// | 常駐の復元 | 一覧で照合 | 起動する | 起動せず待つ |
+// | 定義の削除（一覧に無いペイン） | handovers に保存 → 引き渡し → 応答で消す | handovers に保存 → 不在の確認で消す | handovers に保存して残す |
+// | 常駐の停止 | 実物を確かめて panes を消す | サーバーの終了を確かめて消す | panes を残してやり直す |
+//
+// 途中でアプリを終了したとき（次の起動）
+// - server の識別情報の取得前: 識別情報の無い記録になり、合図を送らない。ソケットがあれば接続して保存し直す。
+// - handovers の保存前: 起動票と常駐の記録が残り、起動時の片付けがやり直す。
+// - handovers の保存後・応答前: つながれば、トークンか場所でペインを見つけて渡し直す。
+// - 起動時の片付けの保存に失敗したまま: 起動票と常駐の記録が残り、次の起動でもやり直す。
+// - panes の保存後: 次の起動が控えを戻して停止の確認を続ける。
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createHolderConnection } = require('../utils/paneHolderConnection');
@@ -14,8 +37,8 @@ function world({ ready = false, presence = 'absent', opens = 'ok', enabled = tru
   const state = { holder: null, presence, opens, ready };
   const connection = createHolderConnection({
     getHolder: () => state.holder, setHolder: holder => { state.holder = holder; },
-    create: ({ create }) => {
-      calls.push(create ? 'create' : 'attach');
+    create: () => {
+      calls.push('create');
       if (state.opens !== 'ok') throw Object.assign(new Error(state.opens), { code: state.opens });
       return { active: true, recoverSocket: async () => { calls.push('recover-connected'); } };
     },
@@ -31,25 +54,33 @@ function world({ ready = false, presence = 'absent', opens = 'ok', enabled = tru
   return { connection, calls, state };
 }
 
-test('つながっていないときの状態は、サーバーが無いと確かめたかで決まり、確かめられないときは接続をやり直す', async () => {
+test('つながっていないときの周期の処理は、サーバーの有無だけを非同期で調べ、接続も合図もしない', async () => {
   const absent = world({ presence: 'absent' });
   assert.equal(await absent.connection.probe(), 'absent');
   await absent.connection.retry();
-  assert.deepEqual(absent.calls, ['signal']);
+  assert.deepEqual(absent.calls, []);
 
-  const unknown = world({ presence: 'unconfirmed' });
+  const unknown = world({ presence: 'unconfirmed', ready: true });
   assert.equal(await unknown.connection.probe(), 'unconfirmed');
+  await unknown.connection.retry();
   assert.equal(unknown.connection.state, 'unconfirmed');
   unknown.state.presence = 'absent';
   await unknown.connection.retry();
   assert.equal(unknown.connection.state, 'absent');
-  assert.deepEqual(unknown.calls, ['signal', 'signal']);
+  assert.deepEqual(unknown.calls, []);
+});
+
+test('つながったあとで接続が切れた場合は、サーバーが残っていても、次のペインの作成でつなぎ直せる', async () => {
+  const w = world({ presence: 'unconfirmed' });
+  w.connection.open();
+  w.state.holder.active = false;
+  assert.equal(await w.connection.probe(), 'unconfirmed');
+  assert.equal(w.connection.state, null);
 });
 
 test('接続に失敗したときは、候補が残る限り確かめられない状態にする', () => {
   for (const [opens, presence, expected] of [
     ['HOLDER_UNCONFIRMED', 'absent', 'unconfirmed'], // 作る直前の確認で候補があった
-    ['HOLDER_ABSENT', 'absent', 'absent'],
     ['TMUX_NOT_FOUND', 'absent', 'absent'],
     ['TMUX_NOT_FOUND', 'unconfirmed', 'unconfirmed'],
     ['EBUSY', 'unconfirmed', 'unconfirmed'], // 別の制御クライアントが残る・応答しない
@@ -134,4 +165,25 @@ test('定義の削除で引き渡しを控えられない間は、起動票を�
   await runtime.tick();
   assert.deepEqual(removed, ['one']);
   await runtime.close();
+});
+
+test('起動時の片付けで引き渡し待ちを保存できなかった定義は、周期の処理で、定義が無いままならやり直す', async t => {
+  quiet(t);
+  const { createResidentRuntime } = require('../utils/residentAgentRuntime');
+  const agent = { id: 'one', engine: 'claude', model: '', name: 'one', role: '実装', persona: '', knowledge: [] };
+  for (const readded of [false, true]) {
+    const events = []; let failing = true;
+    const runtime = createResidentRuntime({ files: { list: () => [{ id: 'one' }], read: () => null, save() {}, remove: id => events.push(`remove ${id}`) },
+      deferUnlisted: id => { events.push(`defer ${id}`); if (failing) throw new Error('disk full'); },
+      restore: async () => null, stop: async () => {}, alive: async () => null, launch: async () => null, notify() {} });
+    await runtime.reconcile({ agents: [], error: '' });
+    await runtime.tick();
+    assert.deepEqual(events, ['defer one', 'defer one']);
+    failing = false; events.length = 0;
+    if (readded) await runtime.reconcile({ agents: [agent], error: '' });
+    await runtime.tick();
+    await runtime.tick();
+    assert.deepEqual(events, readded ? [] : ['defer one', 'remove one']);
+    await runtime.close();
+  }
 });

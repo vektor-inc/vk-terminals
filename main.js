@@ -122,7 +122,7 @@ const residentPaneHandover = require('./utils/residentPaneHandover').createResid
   announce: (ids, cause) => announceDemotedResidentPanes(ids, cause),
   notifyUnconfirmed: count => { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:pane-unconfirmed', count); },
   stopChildren: id => residentChildStopper(id),
-  isListed: token => [...ptys.values()].some(pane => pane.residentToken === token),
+  listed: entry => [...ptys].find(([, pane]) => isDeferredPane(entry, { token: pane.residentToken, server: pane.holder?.server, paneId: pane.paneId, pid: pane.pid }))?.[0] || null,
   locate: entry => locateResidentPane(entry),
 });
 // 控えのある停止（residentPaneStop）へ渡す、配下の終了。
@@ -609,14 +609,27 @@ function holderSocketPath() { return path.join(process.env.VK_TERMINALS_HOLDER_R
 const holderConnection = require('./utils/paneHolderConnection').createHolderConnection({
   getHolder: () => tmuxHolder,
   setHolder: holder => { tmuxHolder = holder; },
-  create: options => new TmuxHolder({ ...holderOptions(), ...options }),
+  create: () => new TmuxHolder(holderOptions()),
   socket: () => tmuxHolder?.socket || holderSocketPath(),
   env: HOLDER_ENV,
   tmux: HOLDER_TMUX,
   enabled: () => PANE_HOLDER === 'tmux',
   record: () => residentPaneStop.server(),
-  onConnect: holder => { if (holder.server) residentPaneStop.rememberServer({ ...holder.server, socket: holder.socket }); },
+  onConnect: holder => rememberHolderServer(holder),
 });
+// つながったサーバーを控える。実行ファイルの識別情報は、OS へ照会できてから足す。
+function rememberHolderServer(holder) {
+  if (!holder.server) return Promise.resolve();
+  residentPaneStop.rememberServer({ ...holder.server, socket: holder.socket });
+  return holder.serverRecord().then(record => residentPaneStop.rememberServer(record))
+    .catch(error => console.warn('tmux holder record:', error.message));
+}
+// 引き渡し待ちの相手（entry）と同じペインか。トークンを消したあとは、控えた場所（サーバー・ペイン番号・pid）で照合する。
+function isDeferredPane(entry, { token, server, paneId, pid }) {
+  if (token && token === entry.token) return true;
+  return !!entry.paneId && entry.paneId === paneId && entry.pid === pid
+    && entry.server?.pid === server?.pid && entry.server?.startTime === server?.startTime;
+}
 function verifyHolder(info) {
   try { return !EMBEDDED_OPTIONS?.verifyPaneHolder || EMBEDDED_OPTIONS.verifyPaneHolder(info) === true; }
   catch (error) { console.warn(`${LOG_PREFIX} holder verification failed:`, error); return false; }
@@ -4121,18 +4134,23 @@ async function discardResidentPane(id) {
 
 // 一覧（ptys）から外れた保持役のペインを、同じペインのまま登録し直す。
 function reattachHeldPane(id, held) {
-  if (!tmuxHolder?.active) holderConnection.open({ create: false });
+  if (!tmuxHolder?.active) throw new Error('tmux holder is not connected');
   const identity = tmuxHolder.listPanes().find(pane => pane.paneId === held.paneId && pane.pid === held.pid);
   if (!identity) throw new Error('held pane is not listed');
   if (!verifyHolder({ stage: 'restore', tmuxPath: HOLDER_TMUX, socket: tmuxHolder.socket, paneId: identity.paneId })) throw new Error('tmux holder verification failed');
   const pane = tmuxHolder.attachPane(identity);
   const agent = resolveHolderPaneAgent(identity);
   registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.hasAgent ? agent.generation : 1 });
-  try { pane.setResidentToken(null); } catch (error) { console.warn('Resident token could not be cleared:', error.message); }
+  try { recordDeferredPane(pane); pane.setResidentToken(null); } catch (error) { console.warn('Resident token could not be cleared:', error.message); }
 }
-// 起動票の持ち主のトークンを持つペインが、一覧（ptys）に無くても tmux に残っていないかを確かめる。
+// 引き渡し待ちのペインは、トークンを消す前に場所を控える。
+function recordDeferredPane(pane) {
+  if (pane.residentToken) residentPaneStop.locateDeferred(pane.residentToken, { server: pane.holder?.server, paneId: pane.paneId, pid: pane.pid });
+}
+// 起動票の持ち主のトークン（引き渡し待ちでは、控えた場所も）に合うペインが、一覧（ptys）に無くても tmux に残っていないかを確かめる。
 // 残っていれば控えて番号を返す。消えたと確かめられれば null。確かめられなければ例外。
-async function locateResidentPane({ token, server }) {
+async function locateResidentPane(entry) {
+  const { token, server } = entry;
   const options = { signal: residentPaneStop.signal };
   const unreachable = () => residentError('holder-unreachable', 'The tmux server of the resident pane is not reachable');
   const state = await holderConnection.probe(options);
@@ -4142,8 +4160,9 @@ async function locateResidentPane({ token, server }) {
     const holder = tmuxHolder;
     const listing = await holder.listPanesConfirmed(options);
     responder = listing.server;
-    const identity = listing.panes.find(pane => pane.residentToken === token);
+    const identity = listing.panes.find(pane => isDeferredPane(entry, { token: pane.residentToken, server: responder, paneId: pane.paneId, pid: pane.pid }));
     if (identity) {
+      residentPaneStop.locateDeferred(token, { server: responder, paneId: identity.paneId, pid: identity.pid });
       const found = residentPaneStop.pending().find(([, owner]) => owner === token)?.[0]
         || (/^\d+$/.test(identity.termId) && !ptys.has(identity.termId) ? identity.termId : String(nextId));
       nextId = Math.max(nextId, Number(found) + 1);
@@ -4281,7 +4300,7 @@ function releaseUnownedResidentPanes() {
   if (!ids) return;
   const termIds = [...ptys].filter(([id, pane]) => pane?.residentToken && !isProtectedResidentPane(id)).map(([id]) => id);
   const { handOffPanes, isResidentPane } = require('./utils/residentAgentAdapter');
-  if (termIds.length) void residentPaneHandover.handOver(residentAdapter ? residentAdapter.handOff(termIds) : handOffPanes(id => ptys.get(id), termIds));
+  if (termIds.length) void residentPaneHandover.handOver(residentAdapter ? residentAdapter.handOff(termIds) : handOffPanes(id => ptys.get(id), termIds, undefined, undefined, recordDeferredPane));
   // 前のアプリから引き継いだ控えのうち、どの定義のものでもないもの。ペインと配下の確認を続ける。
   const orphans = residentPaneStop.pending().filter(([id, token]) => !termIds.includes(id) && !residentPaneHandover.has(id)
     && !isProtectedResidentPane(id) && !isResidentPane(DATA_DIR, { residentToken: token }, ids)).map(([id]) => id);
@@ -4353,6 +4372,7 @@ function startResidents() {
     createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
     locatePane: locateResidentPane,
     defer: (token, server) => residentPaneStop.defer(token, server),
+    beforeClear: recordDeferredPane,
     pendingStop: token => residentPaneStop.pending().find(([, owner]) => owner === token)?.[0] || null,
     confirmStopped: id => residentPaneStop.stopRecorded(id, residentChildStopper(id)),
     holdPane: id => residentPaneStop.track(id, ptys.get(id)),

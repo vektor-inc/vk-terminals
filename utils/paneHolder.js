@@ -216,17 +216,11 @@ function isRecordedServer(item, record, socket) {
 function holderCandidates(processes, { socket, uid }) {
   return processes.filter(item => item.uid === uid && item.pid > 1 && Number.isFinite(item.startedAt) && isHolderServerCommand(item.command, socket));
 }
-/**
- * ソケットを作り直させる相手を1つに決める。このソケットの記録があれば、記録と pid と起動時刻が一致する候補に限る。
- * 1つに決められなければ null。
- *
- * @returns {{server: object|null, candidates: object[]}}
- */
+/** ソケットを作り直させる相手。このソケットの記録と pid と起動時刻が一致する候補が1つのときだけ返し、ほかは null。 */
 function chooseHolderServer(processes, { socket, uid, record = null }) {
-  const candidates = holderCandidates(processes, { socket, uid });
-  const usable = record && (!record.socket || record.socket === socket);
-  const chosen = usable ? candidates.filter(item => isRecordedServer(item, record, socket)) : candidates;
-  return { server: chosen.length === 1 ? chosen[0] : null, candidates };
+  if (record?.socket !== socket) return null;
+  const chosen = holderCandidates(processes, { socket, uid }).filter(item => isRecordedServer(item, record, socket));
+  return chosen.length === 1 ? chosen[0] : null;
 }
 /**
  * プロセスの一覧から、このソケットの保持役のサーバーが無いと言えるかを決める。
@@ -256,30 +250,26 @@ function holderServerPresenceSync(socket, { env = process.env, record = null, ui
   try { return serverPresence(parseProcessLines(execFileSync('ps', PROCESS_ARGUMENTS, processListOptions(env))), { socket, uid, record }); }
   catch (error) { console.warn('tmux holder processes could not be listed:', error.message); return 'unconfirmed'; }
 }
-// OS が持っている、そのプロセスの実行ファイルの実体。取れなければ null。
-async function executablePath(pid, env = process.env) {
-  if (process.platform === 'linux') return fs.promises.readlink(`/proc/${pid}/exe`).catch(() => null);
-  if (process.platform !== 'darwin') return null;
+// OS が持っている、そのプロセスが実行しているファイルの識別情報（デバイス番号:inode）。取れなければ null。
+// 起動後にファイルが置き換わったり消されたりしても、起動時のファイルの値が返る。
+async function executableIdentity(pid, env = process.env) {
   try {
+    if (process.platform === 'linux') {
+      const { dev, ino } = await fs.promises.stat(`/proc/${pid}/exe`, { bigint: true });
+      return `${dev}:${ino}`;
+    }
+    if (process.platform !== 'darwin') return null;
     // txt の先頭が実行ファイルで、続くのは読み込んだライブラリ。
-    const output = await runFile('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'txt', '-Fn'], { env: { ...env, LC_ALL: 'C' }, encoding: 'utf8', timeout: 2000 });
-    return output.split('\n').find(line => line.startsWith('n'))?.slice(1) || null;
+    const output = await runFile('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'txt', '-FDi'], { env: { ...env, LC_ALL: 'C' }, encoding: 'utf8', timeout: 2000 });
+    const [, device, inode] = /^D(0x[0-9a-f]+)\ni(\d+)$/m.exec(output) || [];
+    return inode ? `${BigInt(device)}:${inode}` : null;
   } catch (_) { return null; }
 }
-// 設定されている tmux（名前または絶対パス）の実体。取れなければ null。
-function resolveExecutable(command, env = process.env) {
-  const places = command.includes(path.sep) ? [command] : String(env.PATH || '').split(path.delimiter).filter(Boolean).map(directory => path.join(directory, command));
-  for (const place of places) {
-    try { fs.accessSync(place, fs.constants.X_OK); return fs.realpathSync(place); } catch (_) {}
-  }
-  return null;
-}
 const recoveries = new Map(); // ソケット → 進行中の復旧
-async function signalHolderServer(socket, { env, tmux, record, uid }) {
-  const { server } = chooseHolderServer(await listProcessLines(env), { socket, uid, record });
+async function signalHolderServer(socket, { env, record, uid }) {
+  const server = chooseHolderServer(await listProcessLines(env), { socket, uid, record });
   if (!server) return false;
-  const expected = resolveExecutable(tmux, env);
-  if (!expected || await executablePath(server.pid, env) !== expected) {
+  if (!record.executable || await executableIdentity(server.pid, env) !== record.executable) {
     console.warn('tmux holder server executable could not be confirmed');
     return false;
   }
@@ -295,10 +285,10 @@ async function signalHolderServer(socket, { env, tmux, record, uid }) {
  *
  * @returns {Promise<boolean>} 合図を送ったか
  */
-function recoverHolderSocket(socket, { env = process.env, tmux = 'tmux', record = null, uid = process.getuid?.() } = {}) {
+function recoverHolderSocket(socket, { env = process.env, record = null, uid = process.getuid?.() } = {}) {
   let running = recoveries.get(socket);
   if (!running) {
-    running = signalHolderServer(socket, { env, tmux, record, uid })
+    running = signalHolderServer(socket, { env, record, uid })
       .catch(error => { console.warn('tmux holder socket could not be restored:', error.message); return false; })
       .finally(() => recoveries.delete(socket));
     recoveries.set(socket, running);
@@ -501,7 +491,7 @@ class PaneAdapter {
 }
 
 class TmuxHolder {
-  constructor({ env = process.env, home = os.homedir(), tmux = 'tmux', config = path.join(__dirname, '..', 'tmux-holder.conf'), verifyAttach = null, record = () => null, create = true } = {}) {
+  constructor({ env = process.env, home = os.homedir(), tmux = 'tmux', config = path.join(__dirname, '..', 'tmux-holder.conf'), verifyAttach = null, record = () => null } = {}) {
     this.env = serverEnvironment(env);
     // 実行ディレクトリを作る前に tmux 不在を確定する。
     try {
@@ -562,9 +552,8 @@ class TmuxHolder {
       if (!this.reattached) {
         // 動いているかもしれないサーバーがあるあいだは、同じソケットに新しいサーバーを作らない。
         const presence = holderServerPresenceSync(this.socket, { env: this.env, record: record() });
-        if (presence !== 'absent' || !create) {
-          throw Object.assign(new Error(presence === 'absent' ? 'tmux holder server is not running' : 'tmux holder server could not be reconnected'),
-            { code: presence === 'absent' ? 'HOLDER_ABSENT' : 'HOLDER_UNCONFIRMED' });
+        if (presence !== 'absent') {
+          throw Object.assign(new Error('tmux holder server could not be reconnected'), { code: 'HOLDER_UNCONFIRMED' });
         }
       }
       // 残留した 0600 スクリプトを次回起動時に掃除する。
@@ -605,6 +594,13 @@ class TmuxHolder {
     try { this.server = parseServerIdentity(this.command(['display-message', '-p', '#{pid} #{start_time}'])); }
     catch (error) { console.warn('tmux holder server could not be identified:', error.message); this.server = null; }
     return this.server;
+  }
+  /** 次の起動で照合できるよう保存する、接続したサーバーの記録。識別できなければ null。 */
+  async serverRecord() {
+    const server = this.identifyServer();
+    if (!server) return null;
+    const executable = await executableIdentity(server.pid, this.env);
+    return { ...server, socket: this.socket, ...(executable ? { executable } : {}) };
   }
   controlStopped() {
     if (!this.active) return;
@@ -654,10 +650,9 @@ class TmuxHolder {
   /**
    * ソケットが使えれば true。消えていれば、サーバーに作り直させる合図を送る（戻るのは待たず、次の呼び出しが拾う）。
    */
-  async recoverSocket(server = this.server, { signal } = {}) {
+  async recoverSocket({ signal } = {}) {
     if (isHolderSocketReady(this.socket)) return true;
-    const record = server ? { ...server, socket: this.socket } : this.record();
-    await abortable(recoverHolderSocket(this.socket, { env: this.env, tmux: this.tmux, record }), signal);
+    await abortable(recoverHolderSocket(this.socket, { env: this.env, record: this.record() }), signal);
     return isHolderSocketReady(this.socket);
   }
   command(args) {
@@ -686,7 +681,7 @@ class TmuxHolder {
     // 前のアプリから引き継いだ控えは、そのときのサーバー（server）で照合する。
     let expected = server || this.server;
     try {
-      if (!await this.recoverSocket(expected || null, { signal })) throw new Error('tmux holder socket is not restored yet');
+      if (!await this.recoverSocket({ signal })) throw new Error('tmux holder socket is not restored yet');
       if (!expected && this.active) expected = this.identifyServer();
       const identity = `${expected?.pid} ${expected?.startTime}`;
       const output = await this.run(['list-panes', '-a', '-F', '#{pid} #{start_time} #{pane_id} #{pane_pid}'], { signal });
@@ -750,7 +745,7 @@ class TmuxHolder {
    * @returns {Promise<{server: object, panes: object[]}>}
    */
   async listPanesConfirmed({ signal } = {}) {
-    if (!await this.recoverSocket(this.server, { signal })) throw new Error('tmux holder socket is not restored yet');
+    if (!await this.recoverSocket({ signal })) throw new Error('tmux holder socket is not restored yet');
     const lines = (await this.run(['list-panes', '-a', '-F', `#{pid} #{start_time} ${LIST_PANES_FORMAT}`], { signal })).split('\n').filter(Boolean);
     const rows = lines.map(line => /^(\d+ \d+) (.*)$/.exec(line));
     const server = rows.length && rows.every(row => row && row[1] === rows[0][1]) ? parseServerIdentity(rows[0][1]) : null;
@@ -898,4 +893,4 @@ class TmuxHolder {
   }
 }
 
-module.exports = { chooseHolderServer, serverPresence, parseProcessLines, holderServerPresence, holderServerPresenceSync, recoverHolderSocket, isHolderSocketReady, executablePath, resolveExecutable, parseListedPanes, LIST_PANES_FORMAT, metadataPath, readPaneMetadata, writePaneMetadata, touchPaneMetadata, stopHolder, serverProcessEnded, SERVER_ENV_KEYS, serverEnvironment, supportsHolderCommands, isSafeSocketPresent, createHolderSocketPath, createPaneEnvironmentScript, encodeKeys, decodeOutput, TmuxHolder };
+module.exports = { chooseHolderServer, serverPresence, parseProcessLines, holderServerPresence, holderServerPresenceSync, recoverHolderSocket, isHolderSocketReady, executableIdentity, parseListedPanes, LIST_PANES_FORMAT, metadataPath, readPaneMetadata, writePaneMetadata, touchPaneMetadata, stopHolder, serverProcessEnded, SERVER_ENV_KEYS, serverEnvironment, supportsHolderCommands, isSafeSocketPresent, createHolderSocketPath, createPaneEnvironmentScript, encodeKeys, decodeOutput, TmuxHolder };

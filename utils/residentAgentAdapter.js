@@ -65,15 +65,16 @@ function isResidentPane(directory, pane, definitionIds = null) {
  * ペインを常駐から手放す: 常駐のトークンを消す（ペインの値と tmux の `@vk_resident_token`）。トークンの無いペインは通常のペインとして扱われ、
  * 復元の照合にも一致しない。tmux 側の消去に失敗しても、アプリ内では手放したものとして扱い、警告だけ残す。
  * 動いているペインの番号の一覧を返す（終了して無いペインは含めない。一覧に無くても isHeld が真のペインは含める）。onEach は手放す前の後始末（所有の解除など）。
+ * beforeClear はトークンを消す直前に呼び、例外ならトークンを残す。
  */
-function handOffPanes(getPty, termIds, onEach = () => {}, isHeld = () => false) {
+function handOffPanes(getPty, termIds, onEach = () => {}, isHeld = () => false, beforeClear = () => {}) {
   const running = [];
   for (const termId of termIds) {
     const id = String(termId);
     onEach(id);
     const pane = getPty(id);
     if (!pane) { if (isHeld(id)) running.push(id); continue; }
-    try { if (typeof pane.setResidentToken === 'function') pane.setResidentToken(null); }
+    try { if (typeof pane.setResidentToken === 'function') { beforeClear(pane); pane.setResidentToken(null); } }
     catch (error) { console.warn('Resident token could not be cleared:', error.message); }
     running.push(id);
   }
@@ -125,7 +126,7 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, defer = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, defer = () => {}, beforeClear = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
@@ -443,7 +444,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   }
   // ペインを手放す（所有を外し、トークンを消す）。ペインそのものは終了しない。動いているペインの番号を返す。
   function handOff(termIds) {
-    return handOffPanes(getPty, termIds, id => { try { paneAccess?.revoke(owners.get(id)?.token); } catch { /* 失効の失敗でも手放しは続ける。持ち主が外れれば、本体側でも失効する。 */ } owners.delete(id); displayedErrors.delete(id); }, isPaneHeld);
+    return handOffPanes(getPty, termIds, id => { try { paneAccess?.revoke(owners.get(id)?.token); } catch { /* 失効の失敗でも手放しは続ける。持ち主が外れれば、本体側でも失効する。 */ } owners.delete(id); displayedErrors.delete(id); }, isPaneHeld, beforeClear);
   }
   // 一覧に無いペインの起動票があれば、起動票が消える前に、通常のペインへ戻す相手として控える。控えられなければ例外。
   function deferUnlisted(id) {

@@ -400,6 +400,16 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     entries.delete(id);
     try { notify({ ...entry.record, status: 'stopped', termId: null, deleted: true, demoted }); } catch (error) { console.warn('Resident deletion could not be notified:', error.message); }
   }
+  // 定義の無い常駐の記録と起動票を片付ける。失敗したものは、周期の処理でやり直す。
+  const orphanRetries = new Set();
+  function removeOrphan(id) {
+    orphanRetries.delete(id);
+    if (agents.some(agent => agent.id === id) || entries.has(id)) return;
+    try { deferUnlisted(id); files.remove(id); } catch (error) {
+      orphanRetries.add(id);
+      console.warn('Resident record could not be removed:', error.message);
+    }
+  }
   // 調停のあと、引き継ぎが無く取りやめた候補の CLI も居なければ、使われていない要点を片付ける。
   async function settle(entry) {
     try { await settleOnce(entry); } finally {
@@ -570,10 +580,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       // 起動時に、記録はあるが定義が無いもの: ペインには触れず（通常のペインのまま残る）、記録と起動票だけを片付ける。定義を読めないときは、ここへ来ない。
       let orphans = [];
       try { orphans = files.list?.() || []; } catch (error) { console.warn('Resident record list:', error.message); }
-      for (const orphan of orphans) {
-        if (agents.some(agent => agent.id === orphan.id) || entries.has(orphan.id)) continue;
-        try { deferUnlisted(orphan.id); files.remove(orphan.id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
-      }
+      for (const orphan of orphans) removeOrphan(orphan.id);
       // 定義が無い常駐の要点・預かった文のファイルを、状態ファイルの有無によらず回収する。
       try { handoffDeps?.sweepOrphans?.(agents.map(agent => agent.id)); } catch (error) { console.warn('Resident orphan sweep:', error.message); }
       // 登録だけ済んで復元していない entry（前回の調停が途中で止まった分を含む）を、まとめて復元する。
@@ -787,6 +794,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (closed || !validDefinitions) return;
       // 調停が途中で止まって残った復元待ちを、監視・調停より先に復元する。
       const toConfirm = await restorePendingEntries();
+      for (const id of [...orphanRetries]) removeOrphan(id);
       for (const entry of entries.values()) {
         if (closed) return; // アプリの終了が始まったら、次の常駐の監視・調停へ進まない。
         if (entry.restorePending && entry.desired) continue; // 復元を終えられなかったものは、復元より先に監視・調停しない。定義が無いものは手放す。

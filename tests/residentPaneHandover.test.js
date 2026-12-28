@@ -19,7 +19,7 @@ const adoption = () => block(renderer, 'function demotedPaneMessage') + '\n'
 // 端末の配置と片付けは実物を使い、描画・フォーカス・本体との通信だけを差し替える。
 function screen(overrides = {}) {
   const sent = []; const toasts = []; const disposed = [];
-  const context = { initialRenderDone: true, terminals: {}, tree: { order: [], stashOrder: [] }, paneFocusMode: null, internalBrowserWide: null,
+  const context = { initialRenderDone: true, residentRoomColumn: null, sidebarOpen: true, roomSidebarFolded: false, residentHandoff: require('../renderer/residentHandoff').create(), terminals: {}, tree: { order: [], stashOrder: [] }, paneFocusMode: null, internalBrowserWide: null,
     focusedPaneId: null, workPaneCompositionActive: false, residentSidebar: null, console: { warn() {} },
     document: { querySelector: () => null, activeElement: null, body: null },
     VKIpc: { invoke: async (_channel, id) => ({ id, cwd: '/tmp' }), send: (...args) => sent.push(args) },
@@ -157,7 +157,7 @@ for (const existing of [true, false]) {
 
 // 常駐を表示中の画面。しまう処理と格納の戻しは実物を使う。
 function shownScreen({ existing }) {
-  const f = screen({ residentHandoff: { noteDisplayChoice() {} }, ResidentPaneView: require('../renderer/residentPaneView'), orderBeforeFocusMode: require('../renderer/paneFocusMode').orderBeforeFocusMode,
+  const f = screen({ ResidentPaneView: require('../renderer/residentPaneView'), orderBeforeFocusMode: require('../renderer/paneFocusMode').orderBeforeFocusMode,
     captureRenderFocus: () => null, restoreRenderFocus() {}, focusAfterResidentHidden() {} });
   const context = f.context;
   vm.runInNewContext(['function hideResidentPane', 'function unstashPane', 'function isResidentShown', 'function resetGridSizing']
@@ -268,9 +268,10 @@ test('制御クライアントが落ちて一覧から外れたペインを、�
     fs.rmSync(dir, { recursive: true, force: true });
   });
   context.holderConnection = require('../utils/paneHolderConnection').createHolderConnection({
-    getHolder: () => context.tmuxHolder, setHolder: value => { context.tmuxHolder = value; }, create: options => new TmuxHolder({ ...context.holderOptions(), ...options }),
+    getHolder: () => context.tmuxHolder, setHolder: value => { context.tmuxHolder = value; }, create: () => new TmuxHolder(context.holderOptions()),
     socket: () => holder.socket, env, tmux });
-  vm.runInNewContext(block(main, 'function reattachHeldPane'), context);
+  context.residentPaneStop = createResidentPaneStop();
+  vm.runInNewContext(block(main, 'function recordDeferredPane') + '\n' + block(main, 'function reattachHeldPane'), context);
   const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env: { HOME: dir, PATH: env.PATH, TERM: 'xterm-256color' }, termId: '7' });
   // ウィンドウを残したまま、制御クライアントだけを落とす。
   const command = holder.command;
@@ -280,6 +281,9 @@ test('制御クライアントが落ちて一覧から外れたペインを、�
   await exited;
   holder.command = command;
   assert.equal(holder.active, false);
+  // 引き渡しの周期の処理はつながない。次のペインの作成でつながったあとに登録し直す。
+  assert.throws(() => context.reattachHeldPane('7', pane), /not connected/);
+  context.holderConnection.open();
   context.reattachHeldPane('7', pane);
   const next = context.registered.get('7');
   assert.equal(next.paneId, pane.paneId);
@@ -350,3 +354,42 @@ test('引き渡し待ちがあっても、常駐のペインの作成は止め�
   assert.equal(wiring.createPane('/tmp'), 'created');
   assert.deepEqual(calls, [['/tmp', true]]);
 });
+
+// 相談ルームで、ペインの列を優先して表示している画面。列の部品・しまう処理は実物を使う。
+function roomScreen() {
+  const element = () => ({ append() {}, setAttribute() {}, addEventListener() {}, remove() {}, style: {}, dataset: {}, classList: { add() {}, remove() {} } });
+  const column = require('../renderer/residentRoomColumn').create({ document: { createElement: element }, content: element(), onLayout() {} });
+  const f = screen({ residentRoomColumn: column, ResidentPaneView: require('../renderer/residentPaneView'), residentRoomView: { focus() {} }, focusAfterResidentHidden() {},
+    setSidebarOpen: open => { f.context.sidebarOpen = open; } });
+  const context = f.context;
+  vm.runInNewContext(['function hideResidentPane', 'function releaseRoomPane', 'function removeRoomPane', 'function isResidentShown', 'function resetGridSizing']
+    .map(marker => block(renderer, marker)).join('\n'), context);
+  context.terminals['pane-shown'] = { termId: '7', resident: true, term: { cols: 80, rows: 24, dispose() {} } };
+  context.tree = { order: ['pane-shown'], stashOrder: [], colFr: null, rowFr: null };
+  context.paneFocusMode = { resident: true, room: true, selectedId: 'pane-shown', stashedIds: [], originalOrder: [], focusedPaneId: null };
+  context.focusedPaneId = 'pane-shown';
+  context.sidebarOpen = false; context.roomSidebarFolded = true;
+  column.touch('browser'); column.touch('room'); column.append('pane'); column.touch('pane');
+  context.residentHandoff.arm('other', Date.now(), { kept: true });
+  return { ...f, column };
+}
+
+for (const [where, failAt] of [['しまう途中の描画', 1], ['配置の後の描画', 2]]) {
+  test(`相談ルームでペインの列を優先している引き渡しは、${where}が失敗したら列の順番と左サイドバーと復旧の表示待ちも戻す`, async () => {
+    const f = roomScreen();
+    const state = () => JSON.stringify([screenOf(f.context), f.column.snapshot(), f.context.sidebarOpen, f.context.roomSidebarFolded, f.context.residentHandoff.carried('other')]);
+    const before = state();
+    let renders = 0;
+    // 列を外した描画では、本体と同じように左サイドバーが開き直す。
+    f.context.render = () => {
+      if (!f.column.recency.includes('pane')) { f.context.sidebarOpen = true; f.context.roomSidebarFolded = false; }
+      if (++renders === failAt) throw new Error('render');
+    };
+    await f.context.demoteResidentPanes(['7']);
+    assert.ok(renders >= failAt);
+    assert.equal(state(), before);
+    assert.deepEqual(f.sent, []);
+    await f.context.demoteResidentPanes(['7']);
+    assert.equal(f.sent.length, 1);
+  });
+}

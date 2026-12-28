@@ -10,7 +10,9 @@ const recordsFile = dataDirectory => path.join(dataDirectory, 'resident-agents',
 const positive = value => Number.isInteger(value) && value > 1;
 
 const serverRecord = value => (value && positive(value.pid) && Number.isInteger(value.startTime)
-  ? { pid: value.pid, startTime: value.startTime, ...(typeof value.socket === 'string' ? { socket: value.socket } : {}) } : null);
+  ? { pid: value.pid, startTime: value.startTime, ...Object.fromEntries(['socket', 'executable'].filter(key => typeof value[key] === 'string').map(key => [key, value[key]])) } : null);
+// 引き渡し先のペインの場所。揃っていなければ持たない。
+const paneLocation = value => (value && /^%\d+$/.test(value.paneId) && positive(value.pid) ? { paneId: value.paneId, pid: value.pid } : {});
 
 /**
  * 保存した控えを読む。読めなければ警告して空にする。
@@ -28,7 +30,7 @@ function readStopRecords(dataDirectory) {
     panes: list(saved?.panes).filter(item => item && /^\d+$/.test(item.id) && /^%\d+$/.test(item.paneId)
       && positive(item.pid) && Array.isArray(item.children) && item.children.every(child => Array.isArray(child) && positive(child[0]) && typeof child[1] === 'string')),
     handovers: list(saved?.handovers).filter(item => item && typeof item.token === 'string' && item.token)
-      .map(item => ({ token: item.token, server: serverRecord(item.server) })),
+      .map(item => ({ token: item.token, server: serverRecord(item.server), ...paneLocation(item) })),
   };
 }
 function writeStopRecords(dataDirectory, records) {
@@ -76,15 +78,16 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
   const panes = new Map(); // id → { pane, token, children: Map(pid → 起動時刻) }。children は停止の指示を始めて、終了を確かめていない配下。
   const controller = new AbortController();
   const { signal } = controller;
-  const handovers = new Map(); // 起動の持ち主のトークン → そのペインがある tmux サーバー
+  const handovers = new Map(); // 起動の持ち主のトークン → { server, paneId?, pid? }（そのペインがある場所）
   let server = null; // 最後に接続した tmux サーバー
+  const deferred = () => [...handovers].map(([token, place]) => ({ token, ...place }));
   // 配下を控えているペインだけを保存する。
   const snapshot = () => ({
     server,
     panes: [...panes].filter(([, item]) => item.children.size).map(([id, { pane, token, children }]) => ({
       id, paneId: pane.paneId, pid: pane.pid, server: pane.server || pane.holder?.server || null, token, children: [...children],
     })),
-    handovers: [...handovers].map(([token, paneServer]) => ({ token, server: paneServer })),
+    handovers: deferred(),
   });
   let saved = JSON.stringify(snapshot()); // 保存に成功した内容。
   const persist = () => {
@@ -106,23 +109,35 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
     /** 前のアプリが保存した、サーバーの記録と引き渡し待ちを戻す。 */
     load(records) {
       server = records.server;
-      for (const item of records.handovers) handovers.set(item.token, item.server);
+      for (const { token, ...place } of records.handovers) handovers.set(token, place);
       saved = null;
     },
     /** 接続した tmux サーバーを控える。 */
     rememberServer(value) {
       if (!value) return;
-      server = { pid: value.pid, startTime: value.startTime, socket: value.socket };
+      const same = server?.pid === value.pid && server.startTime === value.startTime && server.socket === value.socket;
+      const executable = value.executable || (same ? server.executable : undefined);
+      server = { pid: value.pid, startTime: value.startTime, socket: value.socket, ...(executable ? { executable } : {}) };
       persistQuietly();
     },
     server: () => server,
     /** 通常のペインへ戻す相手を控える。保存できなければ例外（呼び出し側は、起動票を消さない）。 */
     defer(token, paneServer = null) {
       const added = !handovers.has(token);
-      if (added) handovers.set(token, paneServer || server);
+      if (added) handovers.set(token, { server: paneServer || server });
       try { persist(); } catch (error) { if (added) handovers.delete(token); throw error; }
     },
-    deferred: () => [...handovers].map(([token, paneServer]) => ({ token, server: paneServer })),
+    deferred,
+    /**
+     * 引き渡し待ちの相手に、見つけたペインの場所を足して保存する。トークンを消す前に呼ぶ。保存できなければ例外。
+     * 引き渡し待ちでないトークンでは何もしない。
+     */
+    locateDeferred(token, { server: paneServer, paneId, pid }) {
+      const before = handovers.get(token);
+      if (!before) return;
+      handovers.set(token, { server: paneServer || before.server, ...paneLocation({ paneId, pid }) });
+      try { persist(); } catch (error) { handovers.set(token, before); throw error; }
+    },
     resolveDeferred(token) { if (handovers.delete(token)) persistQuietly(); },
     /** 常駐のペインを控える。保持役のペインでないものは控えない。同じペインを別の番号で控えていれば、引き継ぐ。 */
     track(id, pane) {
@@ -143,7 +158,7 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
     /** 控えているペインが同じもので、終了を確かめていない配下が無いときだけ、控えを外す。 */
     untrack(id, pane) {
       const item = panes.get(String(id));
-      if (item?.pane === pane && !item.children.size) forget(id, item);
+      if (item && item.pane === pane && !item.children.size) forget(id, item);
     },
     /** ペインの終了が確定した。終了を確かめていない配下が残っている控えは保つ。 */
     exited(id, pane) { this.untrack(id, pane); },

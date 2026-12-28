@@ -6739,13 +6739,24 @@ function capturePaneScreen() {
   const focusedPane = focusedPaneId;
   const xtermOpen = Object.entries(terminals).map(([id, t]) => [id, t.stashXtermOpen]);
   const focused = captureRenderFocus();
+  // 相談ルームの列の順番、幅のために閉じた左サイドバー、常駐の復旧の表示待ち。
+  const columns = residentRoomColumn?.snapshot();
+  const sidebar = { open: sidebarOpen, folded: roomSidebarFolded };
+  const recovery = residentHandoff.snapshot();
   return () => {
     Object.assign(tree, saved);
     paneFocusMode = view && Object.assign(view, viewState);
     internalBrowserWide = wide && Object.assign(wide, wideState);
     focusedPaneId = focusedPane;
     for (const [id, open] of xtermOpen) if (terminals[id]) terminals[id].stashXtermOpen = open;
+    if (columns) residentRoomColumn.restore(columns);
+    residentHandoff.restore(recovery);
+    roomSidebarFolded = sidebar.folded;
     render();
+    if (sidebarOpen !== sidebar.open) {
+      setSidebarOpen(sidebar.open, { focusFirst: false });
+      roomSidebarFolded = sidebar.folded;
+    }
     if (focused && document.activeElement !== focused.element) document.activeElement?.blur?.();
     restoreRenderFocus(focused);
     requestAnimationFrame(() => fitAll());

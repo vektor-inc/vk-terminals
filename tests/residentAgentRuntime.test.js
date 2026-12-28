@@ -2457,3 +2457,55 @@ test('異常表示用のペインの作成が失敗しても、カードの起�
     assert.equal(f.runtime.states()[0].reason, 'cli-missing');
   }
 });
+
+test('旧ペインの回収の知らせを受けたら、代わりの起動に失敗しても古い番号を残さず、停止できる', async t => {
+  const warn = console.warn; console.warn = () => {}; t.after(() => { console.warn = warn; });
+  let fail = false;
+  const f = fixture({ launch: async request => {
+    if (fail) { request.onPaneReleased('1', first); throw new Error('no pane'); }
+    first = request.token; request.onPane('1');
+    return { termId: '1', conversationId: UUID };
+  }, alive: async () => ({ exited: true, reason: 'cli-exited' }) });
+  let first;
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  fail = true;
+  await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].termId, null);
+  await f.runtime.stop('one');
+  assert.equal(f.runtime.states()[0].status, 'stopped');
+  assert.equal(f.stops.length, 0);
+  await f.runtime.close();
+});
+
+test('照会できないサーバーの常駐は、理由を出して停止・再開を受け付けず、確かめられたら起動する', async t => {
+  const warn = console.warn; console.warn = () => {}; t.after(() => { console.warn = warn; });
+  let unreachable = true;
+  const f = fixture({ restore: async () => { if (unreachable) throw Object.assign(new Error('x'), { reason: 'holder-unreachable' }); return null; } });
+  f.stored.set('one', { id: 'one', engine: 'claude', conversationId: UUID, status: 'running', termId: '3', reason: '', failures: 0, error: '', stopped: false, stopCount: 0, definitionHash: '', cwd: '/tmp', ownerToken: OTHER_UUID });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  await f.runtime.tick();
+  assert.equal(f.runtime.states()[0].reason, 'holder-unreachable');
+  assert.match(f.runtime.states()[0].error, /アプリを起動し直してください。直らないときは、パソコンを再起動してください。$/);
+  await assert.rejects(f.runtime.stop('one'));
+  await assert.rejects(f.runtime.resume('one'));
+  assert.equal(f.launches.length, 0);
+  unreachable = false;
+  await f.runtime.tick();
+  assert.equal(f.launches.length, 1);
+  await f.runtime.close();
+});
+
+test('停止を求めて確かめられていない間だけ、停止未確認とする', async t => {
+  const warn = console.warn; console.warn = () => {}; t.after(() => { console.warn = warn; });
+  let fail = true;
+  const f = fixture({ stop: async () => { if (fail) throw new Error('cannot confirm'); } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(f.runtime.isStopUnconfirmed('one'), false);
+  await f.runtime.stop('one').catch(() => {});
+  assert.equal(f.runtime.isStopped('one'), true);
+  assert.equal(f.runtime.isStopUnconfirmed('one'), true);
+  fail = false;
+  await f.runtime.tick();
+  assert.equal(f.runtime.isStopUnconfirmed('one'), false);
+  await f.runtime.close();
+});

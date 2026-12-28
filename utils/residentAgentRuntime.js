@@ -106,7 +106,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     Object.assign(entry.record, { status, reason, failures,
       error: reason ? residentMessage(reason, engine) : '' });
     // stop-failed は起動の失敗ではなく、停止のやり直しが続いているため、「自動の起動を止めました」を付けない。
-    if (failures >= MAX_FAILURES && reason && !['cli-missing', 'claude-outdated', 'record-corrupt', 'duplicate-panes', 'stop-failed', 'ticket-mismatch', 'pane-unconfirmed'].includes(reason)) {
+    if (failures >= MAX_FAILURES && reason && !['cli-missing', 'claude-outdated', 'record-corrupt', 'duplicate-panes', 'stop-failed', 'ticket-mismatch', 'pane-unconfirmed', 'holder-unreachable'].includes(reason)) {
       entry.record.error = '3 回続けて起動が止まったため、自動の起動を止めました。' + entry.record.error;
     }
     entry.needsRestart = needsRestart;
@@ -226,6 +226,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         },
         isCurrent: () => current(entry, revision),
         canRestart: () => current(entry, revision) && screenCurrent(),
+        onPaneReleased: (termId, oldToken) => {
+          if (entry.record.termId !== termId || entry.token !== oldToken) return;
+          clearPane(entry); publishSafe(entry);
+        },
         onPane: termId => {
           entry.record.termId = termId; entry.token = token; entry.record.ownerToken = token;
           entry.accessHold = false; // 持ち主を新しい起動へ切り替えた。
@@ -353,8 +357,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (!entry.desired) return false; // 照合の間に定義が無くなったものは、例外も採用せず、手放す調停に任せる。
       console.warn('Resident ownership recovery:', error.message);
       entry.restoreToken = error.matchedToken || entry.restoreToken || null; // 照合できた起動票のトークン（候補かの見分けに使う）
-      // 起動票の内容の食い違いは、待っても直らないため、案内を差し替える。
-      if (error.reason === 'ticket-mismatch' && entry.record.reason !== error.reason) { transition(entry, { status: 'error', reason: error.reason }); publishSafe(entry); }
+      // 次に利用者ができることが決まっている失敗は、案内を差し替える。
+      if (['ticket-mismatch', 'holder-unreachable'].includes(error.reason) && entry.record.reason !== error.reason) { transition(entry, { status: 'error', reason: error.reason }); publishSafe(entry); }
       return false;
     }
     if (!entry.desired) return false; // 照合の間に定義が無くなったものは、結果を採用せず、手放す調停に任せる。
@@ -835,6 +839,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     /** 停止を受け付けた回数（運用記録に永続化した値。相談ルームが、受け付けより前の停止と、配達の間の停止と再開を見分ける）。 */
     stopRevision(id) { return stopRecord(id)?.stopCount || 0; },
     isStopped(id) { return stopRecord(id)?.stopped === true; },
+    // 停止を求めたが、停止できたことを確かめられていない。画面の表示の出し分けだけに使う。
+    isStopUnconfirmed(id) {
+      const record = stopRecord(id);
+      if (record?.stopped !== true) return false;
+      const entry = entries.get(id);
+      return entry ? view(entry).status !== 'stopped' : !!record.termId;
+    },
     // options.onDetail: 見送った条件の内部コード（記録用。結果には載せない）。
     async canDeliver(id, options = {}) {
       const entry = typeof id === 'string' ? entries.get(id) : null;

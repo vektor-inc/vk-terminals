@@ -125,14 +125,13 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, isHolderUnreachable = async () => false, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
   // 所有を登録し、本体には停止を確かめる対象として控えてもらう。
   const own = (termId, owner) => { owners.set(String(termId), owner); holdPane(String(termId)); };
-  // ペインの作成の失敗。前のペインの片付けを待っている失敗は、理由を分ける。
-  const creationError = (pane, fallback) => Object.assign(new Error(pane?.error || fallback), pane?.unconfirmed ? { reason: 'pane-unconfirmed' } : {});
+  const creationError = (pane, fallback) => new Error(pane?.error || fallback);
   // ほかのペインの入口（#732）の資格情報。起動票（<鍵>-<トークン>.launch）と同じ持ち主のトークンに結び付け、起動票と同じ名前の .access ファイルへ書く。
   // 起動票が消える（停止・起動し直し・定義の削除）ときに一緒に消し、持ち主が変われば本体側でも失効する。
   // 入口の仕組み（paneAccess）が渡されている環境では、接続情報を書けたかどうかに関係なく、起動票・CLI の引数・指示文に入口を付ける。書けなかったときは未発行（accessPending）と記録し、reissuePendingAccess が後から書く。
@@ -190,13 +189,27 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (owners.get(String(id))?.token !== token) own(id, { token, file, id: record.id, unverified: true });
       throw Object.assign(residentError(error.reason || 'restore-failed', error.message), { matchedToken: token });
     }
-    if (!candidates.length) return null;
+    if (!candidates.length) { await assertHolderReachable(record); return null; }
     const candidate = candidates[0];
     try { return await restoreMatched(record, candidate); } catch (error) {
       // 起動票とペインのトークンが照合できたあとの失敗。呼び出し側が、そのペインが引き継ぎの候補かを見分けられるよう、照合できたトークンを添える。
       if (error && typeof error === 'object') error.matchedToken = candidate.token;
       throw error;
     }
+  }
+  // ペインが見つからない理由が、そのペインを持つ tmux サーバーを照会できないことなら、消えたとは扱わない（例外にして起動を保留する）。
+  async function assertHolderReachable(record) {
+    let server;
+    try { server = matchLaunch(dataDirectory, record.id, record.ownerToken)?.config.holderServer; }
+    catch (error) { console.warn('Resident launch ticket:', error.message); return; }
+    if (server && await isHolderUnreachable(server)) throw residentError('holder-unreachable', 'The tmux server of the resident pane is not reachable');
+  }
+  // そのペインがある tmux サーバーの識別情報を起動票へ控える。次の起動で、照会できないサーバーを見分ける。
+  function rememberHolder(file, config, pane) {
+    const server = pane?.isTmuxPane ? pane.holder?.server : null;
+    if (!server || (config.holderServer?.pid === server.pid && config.holderServer.startTime === server.startTime)) return;
+    try { atomicWrite(file, JSON.stringify({ ...config, holderServer: server })); }
+    catch (error) { console.warn('Resident holder record:', error.message); }
   }
   async function restoreMatched(record, candidate) {
     record = { ...record, termId: candidate.id, ownerToken: candidate.token };
@@ -214,6 +227,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (config.paneAccess) owners.get(record.termId).accessPending = true;
     }
     const restoredOwner = owners.get(record.termId);
+    rememberHolder(file, config, getPty(record.termId));
     try {
       const result = readResult(restoredOwner);
       if (result.token === record.ownerToken && !result.exited) await restoreLifecycle(record.termId, result.pid);
@@ -228,7 +242,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     return { token: record.ownerToken, termId: record.termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '', agedDefinition: agedDefinitionOf(config),
       conversationId: config.engine === 'claude' ? config.conversationId || record.conversationId || conversationId : conversationId, cwd: config.cwd || getPty(record.termId)?.cwd };
   }
-  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, beforeTerminate }) {
+  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, beforeTerminate, onPaneReleased = () => {} }) {
     const existingCwd = getPty(existingTermId)?.cwd;
     let cwd = existingCwd || (conversationId && recordedCwd) || getStartupDir();
     try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
@@ -266,8 +280,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (!isCurrent()) return null;
       // 所有していたペインが一覧から外れていたら、消えたことを確かめてから次のペインを作る。
       if (existingTermId && owners.has(existingTermId) && !getPty(existingTermId)) {
-        try { await stopOwnedPane({ termId: existingTermId, token: owners.get(existingTermId).token }); }
+        const oldToken = owners.get(existingTermId).token;
+        try { await stopOwnedPane({ termId: existingTermId, token: oldToken }); }
         catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
+        onPaneReleased(existingTermId, oldToken); // 代わりのペインの作成に失敗しても、消えたペインは記録に残さない。
       }
       const pane = existingTermId && owners.has(existingTermId) && getPty(existingTermId)
         ? { termId: existingTermId } : await createPane(cwd);
@@ -293,7 +309,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         // (3) 旧 CLI の終了のあと、起動コマンドを書く前に、持ち主を新しい起動票へ切り替える（afterStop） (4) 起動に成功しなければ、持ち主をすべて元へ戻す（下の catch）。
         const restarted = await restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {
           contextFile = safeContextFile(dataDirectory, options.residentContextFile);
-          atomicWrite(file, JSON.stringify({ ...config, backgroundWorkSettingsPath: options.backgroundWorkSettingsPath, contextFile: contextFile || undefined }));
+          atomicWrite(file, JSON.stringify({ ...config, backgroundWorkSettingsPath: options.backgroundWorkSettingsPath, contextFile: contextFile || undefined, holderServer: p?.isTmuxPane ? p.holder?.server || undefined : undefined }));
           const candidateOwner = owners.get(termId);
           if (candidateOwner && candidateOwner.token === token) candidateOwner.contextFile = contextFile;
         }, canRestart, () => {
@@ -388,6 +404,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try { await stopOwnedPane(record); } catch (error) {
       console.warn('Resident pane cleanup:', error.message);
       cause.residentStopFailed = true;
+      cause.residentStopAborted = error.residentStopAborted === true; // アプリの終了で打ち切った片付けは、終了専用の停止が扱う。
       return;
     }
     cause.residentPaneReleased = true;

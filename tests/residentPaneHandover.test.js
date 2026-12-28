@@ -13,45 +13,69 @@ const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
 const renderer = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
 const tmux = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'tmux')).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return true; } catch (_) { return false; } });
 const block = (source, marker) => source.slice(source.indexOf(marker), source.indexOf('\n}\n', source.indexOf(marker)) + 2);
+// 引き渡しを受ける画面側の定数と関数。
+const adoption = () => block(renderer, 'function demotedPaneMessage') + '\n'
+  + renderer.slice(renderer.indexOf('// 終了を確認できないペインの案内を出すトーストの鍵'), renderer.indexOf('// 定義が無くなり、常駐でなくなったペインを'));
 
 function fixture({ getPty = () => undefined, hasPane = async () => true } = {}) {
   const ledger = createResidentPaneStop(); const calls = [];
   const handover = createResidentPaneHandover({ getPty, ledger,
-    reattach: async id => calls.push(['reattach', id]), announce: (ids, cause) => calls.push(['announce', ids, cause]), notifyUnconfirmed: () => calls.push(['unconfirmed']) });
+    reattach: async id => calls.push(['reattach', id]), announce: (ids, cause) => calls.push(['announce', ids, cause]), notifyUnconfirmed: count => calls.push(['unconfirmed', count]) });
   const hold = id => { const pane = { isTmuxPane: true, holder: { hasPane: (...args) => hasPane(...args) } }; ledger.track(id, pane); return pane; };
   return { ledger, handover, hold, calls };
 }
 
-test('一覧から外れたペインは、同じペインを登録し直してから通常のペインとして知らせる', async () => {
+test('一覧から外れたペインは、同じペインを登録し直してから知らせ、画面の応答まで控えと引き渡し待ちを保つ', async () => {
   const f = fixture();
   f.hold('7');
-  assert.equal(await f.handover.handOver(['7'], 'cleanup'), true);
+  await f.handover.handOver(['7'], 'cleanup');
   assert.deepEqual(f.calls, [['reattach', '7'], ['announce', ['7'], 'cleanup']]);
+  assert.equal(f.ledger.tracks('7'), true);
+  f.handover.acknowledge('7');
   assert.equal(f.ledger.tracks('7'), false);
+  await f.handover.settle();
+  assert.equal(f.calls.length, 2);
 });
 
-test('照会できない間は、確かめられていないことを1回だけ知らせて残し、通ったら引き渡す', async t => {
+test('照会できない間は、確かめられていない数の変化だけを知らせて残し、通ったら数を戻してから引き渡す', async t => {
   const warn = console.warn; console.warn = () => {};
   t.after(() => { console.warn = warn; });
   let down = true;
   const f = fixture({ hasPane: async () => { if (down) throw new Error('no answer'); return true; } });
   f.hold('7');
-  assert.equal(await f.handover.handOver(['7']), false);
-  assert.equal(await f.handover.settle(), false);
-  assert.deepEqual(f.calls, [['unconfirmed']]);
+  await f.handover.handOver(['7']);
+  await f.handover.settle();
+  assert.deepEqual(f.calls, [['unconfirmed', 1]]);
   assert.equal(f.ledger.tracks('7'), true);
   down = false;
-  assert.equal(await f.handover.settle(), true);
-  assert.deepEqual(f.calls.slice(1), [['reattach', '7'], ['announce', ['7'], undefined]]);
+  await f.handover.settle();
+  assert.deepEqual(f.calls.slice(1), [['reattach', '7'], ['unconfirmed', 0], ['announce', ['7'], undefined]]);
 });
 
-test('一覧にあるペインはそのまま知らせ、消えたと確かめたペインは知らせずに控えを外す', async () => {
+test('確かめられていなかったペインが消えていたら、数を戻して控えを外す', async t => {
+  const warn = console.warn; console.warn = () => {};
+  t.after(() => { console.warn = warn; });
+  let answer = null;
+  const f = fixture({ hasPane: async () => { if (answer === null) throw new Error('no answer'); return answer; } });
+  f.hold('7');
+  await f.handover.handOver(['7']);
+  answer = false;
+  await f.handover.settle();
+  assert.deepEqual(f.calls, [['unconfirmed', 1], ['unconfirmed', 0]]);
+  assert.equal(f.ledger.tracks('7'), false);
+});
+
+test('画面の応答が無いペインは渡し直し、一覧にあるペインは登録し直さない', async () => {
   const f = fixture({ getPty: id => (id === '1' ? {} : undefined), hasPane: async () => false });
   f.hold('1'); f.hold('2');
   await f.handover.handOver(['1', '2']);
-  assert.deepEqual(f.calls, [['announce', ['1'], undefined]]);
-  assert.equal(f.ledger.tracks('1'), false); // 常駐から外したペインの控えは解放する
+  await f.handover.settle();
+  assert.deepEqual(f.calls, [['announce', ['1'], undefined], ['announce', ['1'], undefined]]);
   assert.equal(f.ledger.tracks('2'), false);
+  f.handover.acknowledge('1');
+  await f.handover.settle();
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.ledger.tracks('1'), false);
 });
 
 test('常駐ペインの片付けに失敗したら通常のペインとして引き渡し、アプリの終了で打ち切ったときは引き渡さない', async () => {
@@ -75,11 +99,12 @@ test('画面に端末の無いペインは端末を作ってつなぎ、作成�
       createTerminal: async (paneId, cwd, _options, result) => { created.push(result.id); terminals[paneId] = { termId: result.id, term: { cols: 80, rows: 24 } }; },
       placeNewPane() {}, renderWorkPaneAddition() {}, fitAll() {}, schedulePaneLayoutSave() {},
       requestAnimationFrame: callback => callback(), showGenericToast: text => toasts.push(text) };
-    vm.runInNewContext(block(renderer, 'function demotedPaneMessage') + '\n' + block(renderer, 'async function adoptMissingPanes'), context);
+    vm.runInNewContext(adoption(), context);
     await context.adoptMissingPanes(['7'], cause);
     await context.adoptMissingPanes(['7'], cause); // 端末があれば作り直さない
     assert.deepEqual(created, ['7']);
-    assert.equal(JSON.stringify(sent), JSON.stringify([['terminal:adopt-ready', { id: '7', cols: 80, rows: 24 }]]));
+    // 端末を作れたあとと、登録済みの端末への渡し直しで、受け取りを応答する。
+    assert.equal(JSON.stringify(sent), JSON.stringify([['resident-agents:demoted-ack', '7'], ['terminal:adopt-ready', { id: '7', cols: 80, rows: 24 }], ['resident-agents:demoted-ack', '7']]));
     assert.equal(toasts.length, 1);
     assert.match(toasts[0], expected);
   }
@@ -136,7 +161,81 @@ test('アプリの終了が始まったら、引き渡しの再照会を打ち�
   const f = fixture({ hasPane: async (_pane, options) => { received = options.signal; received.throwIfAborted(); return true; } });
   f.hold('7');
   f.ledger.abort();
-  assert.equal(await f.handover.handOver(['7']), false);
+  await f.handover.handOver(['7']);
   assert.equal(received.aborted, true);
   assert.deepEqual(f.calls, []);
+});
+
+test('端末の作成に失敗したら作りかけだけを片付けて応答せず、次の引き渡しで同じペインを渡す', async () => {
+  const sent = []; const disposed = []; const toasts = []; let fail = true;
+  const terminals = {};
+  const context = { initialRenderDone: true, terminals, tree: { order: [] }, newId: () => 'pane-9', console: { warn() {} },
+    document: { querySelector: () => null },
+    VKIpc: { invoke: async (_channel, id) => ({ id, cwd: '/tmp' }), send: (...args) => sent.push(args) },
+    createTerminal: async (paneId, _cwd, _options, result) => { terminals[paneId] = { termId: result.id, term: { cols: 80, rows: 24 } }; if (fail) throw new Error('render failed'); },
+    disposePaneTerminal: (paneId, options) => { disposed.push(options); delete terminals[paneId]; },
+    placeNewPane() {}, renderWorkPaneAddition() {}, fitAll() {}, schedulePaneLayoutSave() {},
+    requestAnimationFrame: callback => callback(), showGenericToast: text => toasts.push(text) };
+  vm.runInNewContext(adoption(), context);
+  await context.adoptMissingPanes(['7']);
+  assert.deepEqual(sent, []);
+  assert.equal(JSON.stringify(disposed), JSON.stringify([{ terminateBackend: false }]));
+  assert.deepEqual(toasts, []);
+  fail = false;
+  await context.adoptMissingPanes(['7']);
+  assert.equal(JSON.stringify(sent[0]), JSON.stringify(['resident-agents:demoted-ack', '7']));
+  assert.equal(toasts.length, 1);
+});
+
+test('本体からの終了通知では画面だけを片付け、登録し直したペインへ終了の指示を返さない', () => {
+  const handlers = new Map(); const sent = [];
+  const terminals = { 'pane-1': { termId: '7', term: { dispose() {} } } };
+  const context = { terminals, VKIpc: { on: (name, callback) => handlers.set(name, callback), send: (...args) => sent.push(args) },
+    clearRunningIdleTimer() {}, clearWaitingCheckTimer() {}, hideTermLinkTooltip() {}, document: { querySelector: () => null }, clearTimeout,
+    closePane: (paneId, options) => context.disposePaneTerminal(paneId, options) };
+  const start = renderer.indexOf("VKIpc.on('terminal:exit'");
+  vm.runInNewContext(block(renderer, 'function disposePaneTerminal') + '\n' + renderer.slice(start, renderer.indexOf('\n});', start) + 4), context);
+  handlers.get('terminal:exit')('7');
+  assert.equal(terminals['pane-1'], undefined);
+  assert.deepEqual(sent, []);
+  // 利用者が閉じる操作では、今までどおり終了の指示を送る。
+  terminals['pane-2'] = { termId: '8', term: { dispose() {} } };
+  context.disposePaneTerminal('pane-2');
+  assert.deepEqual(sent, [['terminal:kill', '8']]);
+  // 閉じる処理は、指定を端末の片付けまで引き継ぐ。
+  for (const marker of ['function closePane(', 'function closeResidentPane(']) assert.match(block(renderer, marker), /disposePaneTerminal\(paneId, \{ terminateBackend \}\)/);
+});
+
+test('確認できない案内は、件数がゼロになると閉じ、結果の案内で置き換えられる', () => {
+  const toast = { dataset: {}, hidden: true, classList: { toggle() {} }, querySelector: () => null };
+  const shown = [];
+  const context = { ensureExternalUrlToast: () => toast, externalUrlToastEl: toast, externalUrlToastCopyUrl: '',
+    focusTraps: { restoreFocusFrom() {} }, setExternalUrlToastInteractive() {}, reconsiderExternalUrlToastTimer() {},
+    setExternalUrlToastMessage: message => shown.push(message),
+    hideExternalUrlToast: () => { toast.hidden = true; delete toast.dataset.persistent; delete toast.dataset.key; } };
+  vm.runInNewContext(block(renderer, 'function showGenericToast') + '\n'
+    + renderer.slice(renderer.indexOf('const RESIDENT_UNCONFIRMED_TOAST'), renderer.indexOf('// 端末を作っている最中のペインの番号'))
+    + '\nglobalThis.KEY = RESIDENT_UNCONFIRMED_TOAST;', context);
+  context.showUnconfirmedResidentPanes(1);
+  assert.match(shown[0], /アプリを起動し直してください/);
+  assert.doesNotMatch(shown[0], /新しい常駐エージェントのペインは作りません/);
+  assert.equal(context.showGenericToast('別の案内'), false);
+  assert.equal(context.showGenericToast('通常のペインとして残しました', 'default', { replaces: context.KEY }), true);
+  context.showUnconfirmedResidentPanes(1);
+  context.showUnconfirmedResidentPanes(0);
+  assert.equal(toast.hidden, true);
+  // 別の案内が出ているときは、閉じない。
+  context.showGenericToast('別の案内');
+  context.showUnconfirmedResidentPanes(0);
+  assert.equal(toast.hidden, false);
+});
+
+test('引き渡し待ちがあっても、常駐のペインの作成は止めない', () => {
+  const start = main.indexOf('    createPane: cwd =>');
+  assert.ok(start > 0);
+  const calls = [];
+  const context = { createAdditionalPane: (cwd, options) => { calls.push([cwd, options.resident]); return 'created'; } };
+  const wiring = vm.runInNewContext(`({${main.slice(start, main.indexOf('\n', start))}})`, context);
+  assert.equal(wiring.createPane('/tmp'), 'created');
+  assert.deepEqual(calls, [['/tmp', true]]);
 });

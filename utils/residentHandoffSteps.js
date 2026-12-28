@@ -17,8 +17,8 @@ const { targetReason, inputField, normalizeDeliveryText } = require('./paneSend'
 // 「いま届けてよいか」で返す、だめな理由。見回り（#733）・相談ルーム（#734）が、待ち行列を持たずに届ける・見送るを決めるための値。
 const DELIVERY_REASONS = Object.freeze({
   'not-found': '指定した常駐エージェントは定義されていません。',
-  stopped: '常駐エージェントは停止中です。',
-  error: '常駐エージェントは異常で止まっています。',
+  stopped: '常駐エージェントは停止の指示を受けています。',
+  error: '常駐エージェントで異常が起きています。',
   starting: '常駐エージェントは起動中です。',
   handoff: '常駐エージェントは会話を新しい会話へ引き継いでいます。',
   busy: '常駐エージェントは処理中、または文を送っている最中です。',

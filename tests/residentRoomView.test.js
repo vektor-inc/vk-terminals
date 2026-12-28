@@ -2266,3 +2266,16 @@ for (const [label, action, stopped] of [['非表示にして一時停止', 'dism
     f.view.setVisible(false);
   });
 }
+
+test('停止を確かめていない常駐は、宛先とカードで停止中・停止したと表示しない', async () => {
+  const f = fixture();
+  const summary = f.doc.createElement('span');
+  f.view.syncSidebar({ body: f.doc.createElement('div'), summary, availability: { supported: true },
+    definitions: [{ id: 'a', name: '担当' }], states: new Map([['a', { status: 'error', stopped: true, reason: 'stop-failed', error: '停止できませんでした。' }]]) });
+  f.view.setVisible(true); await pause(); await answer(f, 'resident-room:list', { ok: true, threads: [] });
+  const input = f.nodes.find(n => n.tag === 'textarea'); input.value = '@'; input.selectionStart = 1; await input.fire('input');
+  const option = f.nodes.find(n => n.attrs.role === 'option');
+  assert.equal(option.textContent, '担当（停止未確認）');
+  assert.equal(option.attrs['aria-disabled'], 'true'); // 発言を届けない判定は変えない
+  f.view.setVisible(false);
+});

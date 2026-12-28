@@ -102,6 +102,7 @@
   function subtitle(key, error, state = null) {
     if (key === 'error') return { kind: 'error', text: typeof error === 'string' ? error : '' };
     if (key === 'starting') return { kind: 'starting', text: TEXT.starting };
+    if (key === 'stopping') return { kind: 'starting', text: '停止できたか確認しています。' };
     if (key === 'handoff') return { kind: 'starting', text: HandoffView.subtitleFor(state) };
     return { kind: 'none', text: '' };
   }
@@ -155,6 +156,8 @@
     if (nextKey === 'error' && reason === 'stop-failed') {
       return `${name}を${error || ''}`;
     }
+    // ペインの終了や接続を確かめられていない場合は、止まったとは言わない。
+    if (nextKey === 'error' && ['pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable'].includes(reason)) return `${name}で異常が起きました。${error || ''}`;
     if (nextKey === 'error') return `${name}が異常で止まりました。${error || ''}`;
     return null;
   }

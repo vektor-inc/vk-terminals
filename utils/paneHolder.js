@@ -178,6 +178,17 @@ function parseServerIdentity(output) {
 }
 // 同じ pid のプロセスを tmux サーバーより後に起動したものと見なす、起動時刻の差（ps と tmux の丸めを含む）。
 const SERVER_START_TOLERANCE_MS = 5000;
+/** tmux サーバー（{ pid, startTime }）のプロセスが終了したことを確かめられたときだけ true。 */
+async function serverProcessEnded(server, { signal, env = process.env } = {}) {
+  if (!Number.isInteger(server?.pid) || server.pid <= 1 || !Number.isInteger(server.startTime)) return false;
+  try { process.kill(server.pid, 0); } catch (error) { if (error.code === 'ESRCH') return true; }
+  // pid が別のプロセスに使い回されていれば、そのプロセスはサーバーより後に起動している。
+  const startedAt = await new Promise(resolve => {
+    execFile('ps', ['-o', 'lstart=', '-p', String(server.pid)], { env: { ...env, LC_ALL: 'C' }, encoding: 'utf8', timeout: 2000, signal },
+      (error, stdout) => resolve(error ? NaN : Date.parse(stdout.trim())));
+  });
+  return startedAt > server.startTime * 1000 + SERVER_START_TOLERANCE_MS;
+}
 
 class PaneAdapter {
   constructor(holder, paneId, pid, windowId) {
@@ -428,8 +439,7 @@ class TmuxHolder {
         this.command(['new-session', '-d', '-s', this.session, '-n', 'holder', 'sleep', '2147483647']);
         created = true;
       }
-      // 停止の照会と指示を、接続した tmux サーバーに結び付けるために控える。
-      this.server = parseServerIdentity(this.command(['display-message', '-p', '#{pid} #{start_time}']));
+      this.identifyServer(); // 失敗しても接続は続ける。
       isSafeSocketPresent(this.socket);
       this.control = spawn(tmux, ['-S', this.socket, '-f', config, '-C', 'attach-session', '-t', this.session], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
@@ -447,6 +457,13 @@ class TmuxHolder {
     this.control.stderr.resume();
     this.control.on('error', () => this.controlStopped());
     this.control.on('exit', () => this.controlStopped());
+  }
+  // 停止の照会と指示を結び付ける tmux サーバーの識別情報を控える。取得できないあいだは null で、次の機会に取り直す。
+  identifyServer() {
+    if (this.server) return this.server;
+    try { this.server = parseServerIdentity(this.command(['display-message', '-p', '#{pid} #{start_time}'])); }
+    catch (error) { console.warn('tmux holder server could not be identified:', error.message); this.server = null; }
+    return this.server;
   }
   controlStopped() {
     if (!this.active) return;
@@ -507,14 +524,7 @@ class TmuxHolder {
   }
   // 接続した tmux サーバーのプロセスが終了したことを確かめられたときだけ true。
   async serverEnded({ signal } = {}) {
-    if (!this.server) return false;
-    try { process.kill(this.server.pid, 0); } catch (error) { return error.code === 'ESRCH'; }
-    // pid が別のプロセスに使い回されていれば、そのプロセスはサーバーより後に起動している。
-    const startedAt = await new Promise(resolve => {
-      execFile('ps', ['-o', 'lstart=', '-p', String(this.server.pid)], { env: { ...this.env, LC_ALL: 'C' }, encoding: 'utf8', timeout: 2000, signal },
-        (error, stdout) => resolve(error ? NaN : Date.parse(stdout.trim())));
-    });
-    return startedAt > this.server.startTime * 1000 + SERVER_START_TOLERANCE_MS;
+    return serverProcessEnded(this.server, { signal, env: this.env });
   }
   /**
    * このペインが tmux に残っているか。残っていれば true、消えたと確かめられれば false、分からなければ例外。
@@ -525,9 +535,17 @@ class TmuxHolder {
     let failure;
     try {
       if (!isSafeSocketPresent(this.socket)) throw new Error('tmux holder socket is missing');
+      if (!this.server && this.active) this.identifyServer();
       const identity = `${this.server?.pid} ${this.server?.startTime}`;
       const output = await this.run(['list-panes', '-a', '-F', '#{pid} #{start_time} #{pane_id} #{pane_pid}'], { signal });
       const lines = output.split('\n').filter(Boolean);
+      // サーバーを識別できていないあいだは、同じペインが見えたときだけそのサーバーを控える。消えたとは判断しない。
+      if (!this.server) {
+        const found = lines.find(line => line.endsWith(` ${paneId} ${pid}`));
+        this.server = found ? parseServerIdentity(found.split(' ').slice(0, 2).join(' ')) : null;
+        if (this.server) return true;
+        throw new Error('tmux holder server is not identified');
+      }
       if (lines.includes(`${identity} ${paneId} ${pid}`)) return true;
       if (lines.some(line => line.startsWith(`${identity} `))) return false;
       // 一覧が空のときは、応答したサーバーを別に確かめる。
@@ -564,6 +582,7 @@ class TmuxHolder {
       throw new Error('tmux returned invalid pane identity');
     }
     if (termId) this.command(['set-option', '-w', '-t', windowId, '@vk_term_id', String(termId)]);
+    if (!this.server) this.identifyServer();
     const pane = new PaneAdapter(this, id, pid, windowId);
     this.panes.set(id, pane);
     pane.resize(cols, rows);
@@ -583,6 +602,7 @@ class TmuxHolder {
     this.command(['set-option', '-w', '-t', windowId, '@vk_agent_generation', String(agentGeneration)]);
   }
   attachPane(identity) {
+    if (!this.server) this.identifyServer();
     const pane = new PaneAdapter(this, identity.paneId, identity.pid, identity.windowId);
     pane.residentToken = identity.residentToken ?? null;
     this.panes.set(identity.paneId, pane);
@@ -713,4 +733,4 @@ class TmuxHolder {
   }
 }
 
-module.exports = { parseListedPanes, LIST_PANES_FORMAT, metadataPath, readPaneMetadata, writePaneMetadata, touchPaneMetadata, stopHolder, SERVER_ENV_KEYS, serverEnvironment, supportsHolderCommands, isSafeSocketPresent, createHolderSocketPath, createPaneEnvironmentScript, encodeKeys, decodeOutput, TmuxHolder };
+module.exports = { parseListedPanes, LIST_PANES_FORMAT, metadataPath, readPaneMetadata, writePaneMetadata, touchPaneMetadata, stopHolder, serverProcessEnded, SERVER_ENV_KEYS, serverEnvironment, supportsHolderCommands, isSafeSocketPresent, createHolderSocketPath, createPaneEnvironmentScript, encodeKeys, decodeOutput, TmuxHolder };

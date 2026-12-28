@@ -783,3 +783,44 @@ test('定義の無い常駐ペインを手放す処理を揃える: setResidentT
   assert.throws(() => again.setResidentToken(null), /tmux failed/);
   assert.equal(again.residentToken, null); // アプリ内では手放したものとして扱う
 });
+
+test('サーバーの識別情報を取得できなくても接続と通常のペインを保ち、識別できるまで消えたと判断しない', { skip: (process.env.PATH || '').split(path.delimiter).some(dir => fs.existsSync(path.join(dir, 'tmux'))) ? false : 'tmux is unavailable' }, async t => {
+  const { TmuxHolder } = require('../utils/paneHolder');
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-id-')));
+  const env = { HOME: dir, PATH: process.env.PATH, VK_TERMINALS_HOLDER_RUN_DIR: dir };
+  const tmux = process.env.PATH.split(path.delimiter).map(p => path.join(p, 'tmux')).find(file => fs.existsSync(file));
+  const original = TmuxHolder.prototype.command;
+  const warn = console.warn; console.warn = () => {};
+  let holder;
+  t.after(() => {
+    TmuxHolder.prototype.command = original; console.warn = warn;
+    try { holder.command(['set-option', '-s', 'exit-empty', 'on']); holder.command(['kill-session', '-t', holder.session]); } catch (_) {}
+    try { holder.disconnect(); } catch (_) {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  let identifying = false;
+  TmuxHolder.prototype.command = function (args) {
+    if (!identifying && args[0] === 'display-message') throw new Error('tmux timed out');
+    return original.call(this, args);
+  };
+  holder = new TmuxHolder({ env, home: dir, tmux });
+  assert.equal(holder.active, true);
+  assert.equal(holder.server, null);
+  const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env: { HOME: dir, PATH: env.PATH, TERM: 'xterm-256color' }, termId: '1' });
+  assert.equal(holder.listPanes().length >= 1, true);
+  await assert.rejects(holder.hasPane({ paneId: '%999', pid: 1 }));
+  assert.equal(await holder.hasPane(pane), true); // 同じペインが見えたサーバーを控える。
+  assert.notEqual(holder.server, null);
+  holder.server = null; identifying = true;
+  await holder.killPaneConfirmed(pane);
+  assert.notEqual(holder.server, null);
+});
+
+test('tmux サーバーの終了は、プロセスが無いと確かめられたときだけ認める', async () => {
+  const { serverProcessEnded } = require('../utils/paneHolder');
+  assert.equal(await serverProcessEnded({ pid: process.pid, startTime: Math.floor(Date.now() / 1000) }), false);
+  const { spawnSync } = require('node:child_process');
+  const ended = spawnSync(process.execPath, ['-e', '']).pid;
+  assert.equal(await serverProcessEnded({ pid: ended, startTime: 1 }), true);
+  assert.equal(await serverProcessEnded(null), false);
+});

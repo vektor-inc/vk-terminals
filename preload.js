@@ -99,6 +99,7 @@ const SEND_CHANNELS = new Set([
   'terminal:resize',
   'terminal:kill',
   'terminal:adopt-ready',
+  'resident-agents:demoted-ack',
   'terminal:new-pane-created',
   'terminal:close-pane-done',
   'terminal:renderer-ready',

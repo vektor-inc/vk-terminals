@@ -438,3 +438,24 @@ for (const mode of ['automatic', 'image-only', 'loading']) test(`#813/#787 カ�
   view.openAgent(agents[0]); await pause();
   assert.equal(input.value, '@ハル '); assert.equal(form.querySelectorAll('.resident-room-draft-image').length, 0);
 });
+
+test('カードは、停止や接続を確かめられていない異常を「止まって」と伝えない', async t => {
+  const { window } = new JSDOM(); t.after(() => window.close());
+  const { document } = window;
+  const view = create({ document, ipc: { on() {}, send() {}, async invoke(channel) { return channel === 'resident-room:list' ? { ok: true, threads: [] } : { ok: true, recipients: [] }; } }, storage: { getItem() {}, setItem() {} }, onHide() {}, onOpen() {}, onResume() {}, setInterval: () => 1, clearInterval() {} });
+  view.element.getClientRects = () => [{}]; document.body.append(view.element);
+  const agents = [{ id: 'a', name: 'ハル' }];
+  const sync = state => view.syncSidebar({ body: document.createElement('div'), summary: document.createElement('div'), definitions: agents, availability: { supported: true }, states: new Map([['a', state]]) });
+  sync({ status: 'error', reason: 'stop-failed', stopped: true, error: '停止できませんでした。' });
+  view.setVisible(true); await pause(); view.openAgent(agents[0]); await pause();
+  const text = () => view.element.querySelector('.resident-room-card-status p').textContent;
+  for (const reason of ['stop-failed', 'pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable']) {
+    sync({ status: 'error', reason, error: '理由の文。' });
+    assert.equal(text(), 'ハル: 理由の文。');
+  }
+  sync({ status: 'error', reason: 'cli-exited', error: '理由の文。' });
+  assert.equal(text(), 'ハルは異常で止まっています。理由の文。');
+  sync({ status: 'stopping', stopped: true });
+  assert.equal(text(), 'ハルは停止できたか確認しています。終わるまで待つか、再開してから送ってください。');
+  view.setVisible(false);
+});

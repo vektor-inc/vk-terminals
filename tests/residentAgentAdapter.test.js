@@ -558,7 +558,7 @@ test('起動票の中身が食い違う間は新しいペインを起動せず�
   await runtime.tick(); await runtime.tick();
   assert.equal(launches, 0);
   assert.equal(runtime.states()[0].reason, 'ticket-mismatch');
-  assert.match(runtime.states()[0].error, /起動票の内容が合わないため.*定義を削除して保存すると/);
+  assert.match(runtime.states()[0].error, /記録が壊れているか食い違っているため.*控えてから削除して保存すると/);
   atomicWrite(file, original);
   await runtime.tick();
   assert.equal(runtime.states()[0].termId, '9');
@@ -598,15 +598,58 @@ test('所有していたペインが一覧から外れていたら、消えた�
   assert.deepEqual(f.created, ['7']);
 });
 
-test('前のペインの片付けを待っているための作成の失敗は、理由を分ける', async t => {
-  const f = launchFixture(t, { createPane: async () => ({ error: 'resident pane cleanup is not confirmed', unconfirmed: true }) });
-  await assert.rejects(f.adapter.launch(f.request()), error => error.reason === 'pane-unconfirmed');
-  await assert.rejects(f.adapter.retainErrorPane({ id: 'one' }), error => error.reason === 'pane-unconfirmed');
-});
-
 test('定義の削除で手放すペインには、一覧から外れていても停止を確かめる対象に控えているものを含める', async t => {
   const f = launchFixture(t, { isPaneHeld: id => id === '7' });
   await assert.rejects(f.adapter.launch(f.request()));
   f.panes.delete('7');
   assert.deepEqual(f.adapter.forget('one'), ['7']);
+});
+
+const tmuxPane = server => ({ isTmuxPane: true, holder: { server }, setResidentToken() {}, residentToken: TOKEN });
+
+test('起動票にペインのある tmux サーバーを控え、照会できないサーバーのペインは消えたと扱わない', async t => {
+  const server = { pid: 4321, startTime: 100 };
+  let unreachable = true;
+  const f = launchFixture(t, { createPane: async () => { f.panes.set('7', tmuxPane(server)); return { termId: '7' }; },
+    restart: async (_id, _engine, _command, _isCurrent, configure, _canRestart, afterStop) => { configure({}); afterStop(); return true; },
+    isHolderUnreachable: async value => { assert.deepEqual(value, server); return unreachable; } });
+  await f.adapter.launch(f.request());
+  const record = { id: 'one', ownerToken: TOKEN, termId: '7' };
+  f.panes.delete('7');
+  await assert.rejects(f.adapter.restore(record), error => error.reason === 'holder-unreachable');
+  unreachable = false; // サーバーの終了を確かめられた、または同じサーバーに接続している。
+  assert.equal(await f.adapter.restore(record), null);
+});
+
+test('サーバーを控えていない起動票は、復元で見つかったペインから控え、無ければ今までどおり扱う', async t => {
+  const server = { pid: 4321, startTime: 100 };
+  const f = launchFixture(t, { restart: async (_id, _engine, _command, _isCurrent, configure, _canRestart, afterStop) => { configure({}); afterStop(); return true; },
+    isHolderUnreachable: async () => true });
+  await f.adapter.launch(f.request()); // 保持役の識別情報を持たないペイン
+  const record = { id: 'one', ownerToken: TOKEN, termId: '7' };
+  f.panes.delete('7');
+  assert.equal(await f.adapter.restore(record), null);
+  f.panes.set('7', tmuxPane(server));
+  await f.adapter.restore(record);
+  f.panes.delete('7');
+  await assert.rejects(f.adapter.restore(record), error => error.reason === 'holder-unreachable');
+});
+
+test('旧ペインの停止を確かめたら、代わりのペインの作成より先に知らせる', async t => {
+  const order = [];
+  let fail = false;
+  const f = launchFixture(t, { stopPane: async () => { order.push('stop'); }, createPane: async () => {
+    order.push('create');
+    if (fail) return { error: 'no pane' };
+    f.panes.set('7', { isTmuxPane: true, setResidentToken() {} }); return { termId: '7' };
+  }, restart: async (_id, _engine, _command, _isCurrent, configure, _canRestart, afterStop) => { configure({}); afterStop(); return true; } });
+  await f.adapter.launch(f.request());
+  f.panes.delete('7'); fail = true; order.length = 0;
+  await assert.rejects(f.adapter.launch(f.request({ termId: '7', token: OTHER, onPaneReleased: (termId, token) => order.push(`released ${termId} ${token === TOKEN}`) })));
+  assert.deepEqual(order, ['stop', 'released 7 true', 'create']);
+});
+
+test('起動に失敗したペインの片付けをアプリの終了で打ち切ったら、その印を元の失敗へ付ける', async t => {
+  const f = launchFixture(t, { stopPane: async () => { throw Object.assign(new Error('aborted'), { residentStopAborted: true }); } });
+  await assert.rejects(f.adapter.launch(f.request()), error => error.message === 'cli start failed' && error.residentStopAborted === true && error.residentStopFailed === true);
 });

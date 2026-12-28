@@ -53,8 +53,8 @@
     return parts;
   }
   function deliveryNotes(message, deliveries = []) {
-    const reasons = { stopped: '停止中のため届いていません', 'not-found': '存在しない名前のため届いていません', ambiguous: '同じ名前の常駐が複数あり、宛先を決められないため届いていません', self: '自分自身のため届けません', 'thread-stopped': 'スレッドを一時停止していたため届いていません', 'limit-reached': message.author?.kind === 'human' ? '常駐同士の会話が終了し、要返事もないため届いていません' : '常駐同士の会話が終了したため届いていません' };
-    const droppedReasons = { 'recipient-stopped': '停止されたため届いていません', 'recipient-removed': '削除されたため届いていません', 'thread-stopped': 'スレッドを一時停止したため届いていません', 'invalid-text': '本文を届けられない形式のため届いていません' };
+    const reasons = { stopped: '停止の指示を出したため届いていません', 'not-found': '存在しない名前のため届いていません', ambiguous: '同じ名前の常駐が複数あり、宛先を決められないため届いていません', self: '自分自身のため届けません', 'thread-stopped': 'スレッドを一時停止していたため届いていません', 'limit-reached': message.author?.kind === 'human' ? '常駐同士の会話が終了し、要返事もないため届いていません' : '常駐同士の会話が終了したため届いていません' };
+    const droppedReasons = { 'recipient-stopped': '停止の指示を出したため届いていません', 'recipient-removed': '削除されたため届いていません', 'thread-stopped': 'スレッドを一時停止したため届いていません', 'invalid-text': '本文を届けられない形式のため届いていません' };
     return (message.mentions || []).flatMap(m => {
       const delivery = deliveries.find(d => d.kind === 'message' && d.seq === message.seq && d.to === m.id);
       const reason = delivery?.state === 'unconfirmed' ? '届いたか確認できませんでした'

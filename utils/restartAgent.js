@@ -220,8 +220,12 @@ function quoteShellArgument(value) {
   return `'${String(value).replace(/[\\']/g, (char) => `'\\${char}'`)}'`;
 }
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function delay(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 // 直列化の待機ループ（Map を読み直しながら先行処理を待つ while）は、呼び出し側の
@@ -257,25 +261,34 @@ async function stopAgentChildren(shellPid, dependencies, options = {}) {
   // 親 PID だけを見ていると「孤児化して reaper に引き取られた既知の子」を「無関係な別プロセス」
   // と誤認して追跡から外してしまう。起動時刻が isSameProcessStart の許容幅内で一致していれば、
   // 親がどこへ変わっても同じプロセスとして追跡を続けてよい。
-  const targets = new Map(); // pid -> 発見時の起動時刻（lstart）
+  // options.targets を渡した呼び出しは、追跡している対象を呼び出し側に残し、起点が居なくなっても追跡を続ける。
+  const targets = options.targets || new Map(); // pid -> 発見時の起動時刻（lstart）
+  // options に rootStartedAt を持つ呼び出しは、起点の起動時刻が一致するときだけ配下を集める。
+  const verifyRoot = Object.hasOwn(options, 'rootStartedAt');
+  const { signal: abortSignal } = options;
   const operationStartedAt = now();
   let guardChecked = false;
 
   while (true) {
+    abortSignal?.throwIfAborted();
     const { childrenByParent, livePids, startedAtByPid } = parseProcessTable(
-      await dependencies.listProcesses()
+      await dependencies.listProcesses(abortSignal)
     );
-    // 起動時刻を指定されたときは、起点の起動時刻も照合する。
-    if (options.rootStartedAt && livePids.has(rootPid) && !isSameProcessStart(startedAtByPid.get(rootPid), options.rootStartedAt, lstartToleranceMs)) return false;
-    for (const pid of collectDescendantPids(rootPid, childrenByParent)) {
-      if (!targets.has(pid)) targets.set(pid, startedAtByPid.get(pid));
-    }
-
-    // シェルが見えない初回結果はプロセス表を信用せず、停止成功にはしない。
-    // 追跡開始後に見えなくなった場合は、ペイン自体が終了したものとして失敗させる。
-    if (!livePids.has(rootPid)) {
-      if (targets.size === 0) throw new Error('failed to read process table');
+    abortSignal?.throwIfAborted();
+    // 起点の照合は、両方の起動時刻を読めるときだけ一致とする。
+    const rootAlive = options.rootGone !== true && livePids.has(rootPid)
+      && (!verifyRoot || ([startedAtByPid.get(rootPid), options.rootStartedAt].every(value => Number.isFinite(Date.parse(value)))
+        && isSameProcessStart(startedAtByPid.get(rootPid), options.rootStartedAt, lstartToleranceMs)));
+    if (rootAlive) {
+      for (const pid of collectDescendantPids(rootPid, childrenByParent)) {
+        if (!targets.has(pid)) targets.set(pid, startedAtByPid.get(pid));
+      }
+    } else if (targets.size === 0) {
+      // シェルが見えない初回結果はプロセス表を信用せず、停止成功にはしない。
+      if (!livePids.has(rootPid)) throw new Error('failed to read process table');
       return false;
+    } else if (!options.targets) {
+      return false; // 追跡開始後に見えなくなった場合は、ペイン自体が終了したものとして失敗させる。
     }
 
     const remaining = [...targets.keys()].filter((pid) => (
@@ -298,7 +311,7 @@ async function stopAgentChildren(shellPid, dependencies, options = {}) {
         if (error?.code !== 'ESRCH') throw error;
       }
     }
-    await wait(Math.min(pollIntervalMs, Math.max(0, timeoutMs - elapsedMs)));
+    await wait(Math.min(pollIntervalMs, Math.max(0, timeoutMs - elapsedMs)), abortSignal);
   }
 }
 

@@ -11,15 +11,17 @@ const { createResidentPaneStop } = require('../utils/residentPaneStop');
 const { stopAgentChildren } = require('../utils/restartAgent');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+// 起点の起動時刻を取得できる状態。
+const started = { processStartedAt: async () => 'Mon Dec 28 10:00:00 2026' };
 const tmux = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'tmux')).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return true; } catch (_) { return false; } });
 const skip = tmux ? false : 'tmux is unavailable';
 
 // main.js がアダプターへ渡す stopPane を実物のまま動かす。
-function mainStopPane(ptys, ledger, stoppedChildren) {
+function mainStopPane(ptys, ledger, stoppedChildren, stop = async pid => { stoppedChildren.push(pid); return true; }) {
   const context = {
     ptys, residentPaneStop: ledger, terminatePtyAndWait, process,
     agentLifecycles: { cancelPending() {} }, agentGenerations: new Map(),
-    stopAgentChildren: async pid => { stoppedChildren.push(pid); return true; }, listProcessesForRestart: async () => '',
+    stopAgentChildren: stop, listProcessesForRestart: async () => '',
   };
   const start = source.indexOf('    stopPane: async');
   const slice = source.slice(start, source.indexOf('    send: (channel', start));
@@ -42,7 +44,7 @@ function holderFixture(t) {
     endServer();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const ptys = new Map(); const ledger = createResidentPaneStop(); const stoppedChildren = [];
+  const ptys = new Map(); const ledger = createResidentPaneStop(started); const stoppedChildren = [];
   const add = id => {
     const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env: { HOME: dir, PATH: env.PATH, TERM: 'xterm-256color' }, termId: id });
     ptys.set(id, pane); ledger.track(id, pane); pane.onExit(() => ptys.delete(id));
@@ -194,10 +196,10 @@ test('配下の停止は、起点の起動時刻を照合してから指示を�
 
 test('停止は、照会の前に控えた起動時刻を配下の停止へ渡す', async () => {
   const calls = [];
-  const ledger = createResidentPaneStop({ processStartedAt: async () => { calls.push('start'); return 'started'; } });
+  const ledger = createResidentPaneStop({ processStartedAt: async () => { calls.push('start'); return 'Mon Dec 28 10:00:00 2026'; } });
   ledger.track('1', { isTmuxPane: true, pid: 10, exit() {}, holder: { hasPane: async () => { calls.push('query'); return true; }, killPaneConfirmed: async () => {} } });
   await ledger.stop('1', async (pid, startedAt) => calls.push(`${pid} ${startedAt}`));
-  assert.deepEqual(calls, ['start', 'query', '10 started']);
+  assert.deepEqual(calls, ['start', 'query', '10 Mon Dec 28 10:00:00 2026']);
 });
 
 test('tmux の照会を待っている停止は、アプリの終了で打ち切り、終了の指示へ進まない', { skip }, async t => {
@@ -257,4 +259,88 @@ test('終了が確定したペインの控えは解放し、制御クライア�
     run(() => exit());
     assert.equal(ledger.tracks('1'), !active);
   }
+});
+
+const startedAt = 'Mon Dec 28 10:00:00 2026';
+// 起点（10）と配下（11）。shell / child を false にすると、その行がプロセス表から消える。
+function processWorld() {
+  const world = { shell: true, child: true, signals: [] };
+  world.deps = { platform: 'darwin', wait: async () => {}, killProcess: pid => world.signals.push(pid),
+    listProcesses: async () => `${world.shell ? `10 1 ${startedAt}\n` : ''}${world.child ? `11 10 ${startedAt}\n` : ''}1 0 ${startedAt}\n` };
+  return world;
+}
+const fakePane = state => ({ isTmuxPane: true, pid: 10, exit() {}, holder: { hasPane: async () => state.present, killPaneConfirmed: async () => { state.present = false; } } });
+
+test('起点の起動時刻を取得できないときは、配下への指示もペインの終了も行わない', async t => {
+  quiet(t);
+  const world = processWorld(); const state = { present: true };
+  const ledger = createResidentPaneStop(); ledger.track('1', fakePane(state));
+  await assert.rejects(ledger.stop('1', (pid, at, options) => stopAgentChildren(pid, world.deps, { rootStartedAt: at, ...options })),
+    error => error.residentPaneUnconfirmed === true);
+  assert.deepEqual(world.signals, []);
+  assert.equal(state.present, true);
+  assert.equal(await stopAgentChildren(10, world.deps, { rootStartedAt: undefined, timeoutMs: 20 }), false);
+  assert.deepEqual(world.signals, []);
+});
+
+test('ペインが消えても、捕まえた配下の終了を確かめられるまで停止済みにしない', async () => {
+  const world = processWorld(); const state = { present: true };
+  const ledger = createResidentPaneStop(started);
+  const pane = fakePane(state); ledger.track('1', pane);
+  // 配下を捕まえて指示を送った直後に、シェルが先に終了する。配下は残る。
+  world.deps.killProcess = pid => { world.signals.push(pid); world.shell = false; state.present = false; };
+  const stopChildren = async (pid, at, options) => {
+    if (!await stopAgentChildren(pid, world.deps, { rootStartedAt: at, ...options, timeoutMs: 30, pollIntervalMs: 1, wait: async () => {} })) throw new Error('not stopped');
+  };
+  world.deps.wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  await assert.rejects(ledger.stop('1', stopChildren), error => error.residentPaneUnconfirmed === true);
+  ledger.exited('1', pane); // ペインの自然終了の通知が来ても、控えは残る。
+  assert.equal(ledger.tracks('1'), true);
+  await assert.rejects(ledger.stop('1', stopChildren));
+  world.child = false;
+  await ledger.stop('1', stopChildren);
+  assert.equal(ledger.tracks('1'), false);
+});
+
+test('プロセス情報を取得できなくても、ペインが消えていれば停止を終える', async t => {
+  quiet(t);
+  const ledger = createResidentPaneStop({ processStartedAt: async () => { throw new Error('ps timed out'); } });
+  ledger.track('1', fakePane({ present: false }));
+  await ledger.stop('1', async () => { throw new Error('unexpected'); });
+  assert.equal(ledger.tracks('1'), false);
+});
+
+test('起点の起動時刻の取得には中断のシグナルを渡し、停止を重ねても中断の待ち受けを増やさない', async () => {
+  let received;
+  const ledger = createResidentPaneStop({ processStartedAt: async (_pid, options) => { received = options?.signal; return startedAt; } });
+  let listeners = 0;
+  const add = ledger.signal.addEventListener.bind(ledger.signal);
+  ledger.signal.addEventListener = (...args) => { listeners++; add(...args); };
+  ledger.track('1', fakePane({ present: false }));
+  await ledger.stop('1');
+  assert.equal(received, ledger.signal);
+  assert.equal(listeners, 0);
+  assert.equal(/Promise\.race/.test(fs.readFileSync(path.join(__dirname, '..', 'utils', 'residentPaneStop.js'), 'utf8')), false);
+});
+
+test('配下の終了を待つ停止は、アプリの終了で打ち切り、次の指示を送らない', async () => {
+  const world = processWorld(); const state = { present: true };
+  delete world.deps.wait; // 実物の待ちを中断できることを確かめる。
+  const ledger = createResidentPaneStop(started); ledger.track('1', fakePane(state));
+  const began = Date.now();
+  const stopping = ledger.stop('1', (pid, at, options) => stopAgentChildren(pid, world.deps, { rootStartedAt: at, ...options, pollIntervalMs: 5000, timeoutMs: 20000 }));
+  setTimeout(() => ledger.abort(), 50);
+  await assert.rejects(stopping, error => error.residentStopAborted === true);
+  assert.ok(Date.now() - began < 2000);
+  assert.equal(world.signals.length, 1);
+});
+
+test('本体の停止は、配下の停止とプロセス表の取得へ中断のシグナルを渡す', async () => {
+  const state = { present: true }; const ledger = createResidentPaneStop(started); ledger.track('1', fakePane(state));
+  let received;
+  const stopPane = mainStopPane(new Map(), ledger, [], async (_pid, _deps, options) => { received = options; return true; });
+  await stopPane('1');
+  assert.equal(received.signal, ledger.signal);
+  assert.equal(received.rootStartedAt, startedAt);
+  assert.match(source, /async function listProcessesForRestart\(signal\)[\s\S]{0,900}?\n    signal,\n/);
 });

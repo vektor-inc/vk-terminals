@@ -2723,7 +2723,8 @@ VKIpc.on('terminal:data', (id, data, screenSnapshot) => {
 
 VKIpc.on('terminal:exit', (id) => {
   const paneId = Object.keys(terminals).find(k => terminals[k]?.termId === id);
-  if (paneId) closePane(paneId, { force: true });
+  // 本体からの終了通知では画面だけを片付ける。同じ番号で登録し直したペインへ、終了の指示を返さない。
+  if (paneId) closePane(paneId, { force: true, terminateBackend: false });
 });
 
 // ─── DOM updates (without full re-render) ────────────────────────────────────
@@ -2906,7 +2907,7 @@ function reconsiderExternalUrlToastTimer() {
 function hideExternalUrlToast() {
   focusTraps.restoreFocusFrom(externalUrlToastEl);
   clearExternalUrlToastTimer();
-  if (externalUrlToastEl) { externalUrlToastEl.hidden = true; delete externalUrlToastEl.dataset.persistent; delete externalUrlToastEl.dataset.homeFailure; }
+  if (externalUrlToastEl) { externalUrlToastEl.hidden = true; delete externalUrlToastEl.dataset.persistent; delete externalUrlToastEl.dataset.homeFailure; delete externalUrlToastEl.dataset.key; }
   externalUrlToastCopyUrl = '';
   // 非表示にする瞬間、ポインタがまだ乗っている／フォーカスが中にある状態でも
   // mouseleave / focusout が必ず飛んでくるとは限らない（display:none 化や、成功時に
@@ -3092,10 +3093,13 @@ function showExternalUrlOpenFailedToast(url) {
 // インフラ（issue #326）を再利用し、URL コピー専用のボタンだけ隠す。「呼び出し箇所ごとに
 // 吹き出しを出さない」という汎用トーストの設計方針（冒頭コメント参照）どおり、新しい
 // トースト実装は増やさない。
-function showGenericToast(message, variant = 'default', { persistent = false } = {}) {
+function showGenericToast(message, variant = 'default', { persistent = false, key = '', replaces = '' } = {}) {
   const toast = ensureExternalUrlToast();
-  if (!toast || (!persistent && toast.dataset.persistent === 'true' && !toast.hidden)) return false;
+  // replaces に指定した鍵の消えないトーストは、後続の結果の案内で置き換える。
+  if (!toast || (!persistent && toast.dataset.persistent === 'true' && !toast.hidden && !(replaces && toast.dataset.key === replaces))) return false;
   delete toast.dataset.homeFailure;
+  if (key) toast.dataset.key = key;
+  else delete toast.dataset.key;
   toast.classList.toggle('vk-toast--success', variant === 'success');
   const copyButton = toast.querySelector('.vk-toast-copy');
   focusTraps.restoreFocusFrom(copyButton);
@@ -5516,7 +5520,8 @@ async function splitPane(paneId, direction, overrideCwd, options = {}) {
 }
 
 // ペインの端末・タイマー・表示を片付けて terminals から外す。並び（order / stashOrder）には触れない。
-function disposePaneTerminal(paneId) {
+// terminateBackend を false にすると、画面の端末だけを片付け、本体へ終了の指示を送らない。
+function disposePaneTerminal(paneId, { terminateBackend = true } = {}) {
   const t = terminals[paneId];
   if (t) {
     // status の自動 idle 復帰タイマーが残っているとクロージャ経由で terminals[paneId] を
@@ -5536,12 +5541,12 @@ function disposePaneTerminal(paneId) {
     // 残り続けるため明示的に隠す（安藤レビュー指摘・LOW）。
     hideTermLinkTooltip();
     t.term.dispose();
-    VKIpc.send('terminal:kill', t.termId);
+    if (terminateBackend) VKIpc.send('terminal:kill', t.termId);
     delete terminals[paneId];
   }
 }
 
-function closePane(paneId, { force = false, skipConfirm = false } = {}) {
+function closePane(paneId, { force = false, skipConfirm = false, terminateBackend = true } = {}) {
   flushPendingLayoutUpdate();
   if (!paneExists(paneId)) return;
   const _t = terminals[paneId];
@@ -5556,7 +5561,7 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
 
   // 常駐ペインはグリッドにも格納一覧にも並んでいないため、表示中だけしまってから片付ける。
   if (_t?.resident) {
-    closeResidentPane(paneId);
+    closeResidentPane(paneId, { terminateBackend });
     return;
   }
   // 残るペインがあるときの再描画で外れるフォーカスを戻すため、片付ける前に控える。
@@ -5565,7 +5570,7 @@ function closePane(paneId, { force = false, skipConfirm = false } = {}) {
   const focusedBefore = typingInClosing ? null : captureRenderFocus();
   if (paneFocusMode?.room && paneFocusMode.selectedId === paneId) releaseRoomPane({ focus: 'none' });
   else if (paneFocusMode?.selectedId === paneId) togglePaneFocusMode(paneId);
-  disposePaneTerminal(paneId);
+  disposePaneTerminal(paneId, { terminateBackend });
 
   // グリッド・格納のどちらに居ても取り除く（issue #89）。
   if (paneFocusMode) {
@@ -6640,28 +6645,55 @@ function demotedPaneMessage(cause) {
     : '定義を削除した常駐エージェントのペインが残っています。通常のペインとして残しました。不要なら閉じてください。';
 }
 
+// 終了を確認できないペインの案内を出すトーストの鍵。結果の案内で置き換え、確認が済んだら閉じる。
+const RESIDENT_UNCONFIRMED_TOAST = 'resident-pane-unconfirmed';
+function showUnconfirmedResidentPanes(count) {
+  if (count > 0) showGenericToast('常駐エージェントのペインが終了したか確認できません。確認できしだい、残っているペインは通常のペインとして表示します。しばらく待っても表示されないときは、アプリを起動し直してください。', 'default', { persistent: true, key: RESIDENT_UNCONFIRMED_TOAST });
+  else if (externalUrlToastEl?.dataset.key === RESIDENT_UNCONFIRMED_TOAST) hideExternalUrlToast();
+}
+
+// 端末を作っている最中のペインの番号。
+const adoptingResidentPanes = new Set();
 // 通常のペインにする対象のうち、画面に端末が無いものは、動いているペインにつなぐ端末を作る。
+// 通常のペインとして登録できたことを本体へ応答する。応答の無いペインは、本体が渡し直す。
 async function adoptMissingPanes(termIds, cause) {
   if (!initialRenderDone) return;
   let added = false;
   for (const termId of termIds.map(String)) {
-    const exists = () => Object.values(terminals).some(t => String(t?.termId) === termId);
-    if (exists()) continue;
-    const info = await VKIpc.invoke('resident-agents:demoted-pane', termId);
-    if (!info || exists()) continue;
-    const paneId = newId();
-    await createTerminal(paneId, info.cwd, {}, info);
-    placeNewPane(paneId);
-    renderWorkPaneAddition();
-    added = true;
-    requestAnimationFrame(() => {
-      fitAll();
-      const term = terminals[paneId]?.term;
-      if (term) VKIpc.send('terminal:adopt-ready', { id: info.id, cols: term.cols, rows: term.rows });
-    });
+    const find = () => Object.values(terminals).find(t => String(t?.termId) === termId);
+    if (adoptingResidentPanes.has(termId)) continue;
+    if (find()) { if (!find().resident) VKIpc.send('resident-agents:demoted-ack', termId); continue; }
+    adoptingResidentPanes.add(termId);
+    let paneId = null;
+    try {
+      const info = await VKIpc.invoke('resident-agents:demoted-pane', termId);
+      if (!info || find()) continue;
+      paneId = newId();
+      await createTerminal(paneId, info.cwd, {}, info);
+      placeNewPane(paneId);
+      renderWorkPaneAddition();
+      added = true;
+      VKIpc.send('resident-agents:demoted-ack', termId);
+      const createdId = paneId;
+      requestAnimationFrame(() => {
+        fitAll();
+        const term = terminals[createdId]?.term;
+        if (term) VKIpc.send('terminal:adopt-ready', { id: info.id, cols: term.cols, rows: term.rows });
+      });
+    } catch (error) {
+      console.warn('Resident pane could not be shown:', error);
+      // 作りかけの画面だけを片付ける。ペインのプロセスは残し、次の引き渡しでやり直す。
+      if (paneId) {
+        disposePaneTerminal(paneId, { terminateBackend: false });
+        if (tree) tree.order = tree.order.filter(id => id !== paneId);
+        document.querySelector(`.pane[data-id="${paneId}"]`)?.remove();
+      }
+    } finally {
+      adoptingResidentPanes.delete(termId);
+    }
   }
   if (!added) return;
-  showGenericToast(demotedPaneMessage(cause));
+  showGenericToast(demotedPaneMessage(cause), 'default', { replaces: RESIDENT_UNCONFIRMED_TOAST });
   schedulePaneLayoutSave();
 }
 
@@ -6692,13 +6724,14 @@ function demoteResidentPanes(termIds, cause) {
     t.resident = false;
     placeNewPane(id);
     updatePaneCloseLock(id);
+    VKIpc.send('resident-agents:demoted-ack', String(t.termId));
   }
   render();
   restoreRenderFocus(focusedBefore);
   // 入力していなかった場合（「しまう」ボタンにいたなど）で body に残ったときだけ、しまったあとの行き先へ移す。
   // 作り直された要素へ戻せず失われたままなら（しまった・しまわないにかかわらず）、行き先へ移す。元からフォーカスが無かったときは動かさない。
   if (!typingPaneId && isFocusLost() && (hidden || focusedBefore)) focusAfterResidentHidden(hiddenAgentId);
-  showGenericToast(demotedPaneMessage(cause)); // 複数でも1回
+  showGenericToast(demotedPaneMessage(cause), 'default', { replaces: RESIDENT_UNCONFIRMED_TOAST }); // 複数でも1回
   requestAnimationFrame(() => {
     fitAll();
     if (typingPaneId && (!document.activeElement || document.activeElement === document.body) && paneExists(typingPaneId) && tree.order.includes(typingPaneId)) focusPane(typingPaneId);
@@ -6707,7 +6740,7 @@ function demoteResidentPanes(termIds, cause) {
 }
 
 // 常駐ペインを閉じる（プロセスの終了・停止・削除）。表示中ならしまってから片付ける。
-function closeResidentPane(paneId) {
+function closeResidentPane(paneId, { terminateBackend = true } = {}) {
   const t = terminals[paneId];
   const agentId = residentSidebar?.agentIdForTermId(t?.termId) || null;
   if (isResidentShown(paneId)) {
@@ -6722,7 +6755,7 @@ function closeResidentPane(paneId) {
     hideResidentPane({ focus: typing ? 'caller' : 'none' });
     if (!stopping && agentId) { residentHandoff.arm(agentId, Date.now(), columns); residentRecoveryTyping.set(agentId, typing); }
   }
-  disposePaneTerminal(paneId);
+  disposePaneTerminal(paneId, { terminateBackend });
   if (focusedPaneId === paneId) focusedPaneId = tree?.order?.length ? tree.order[tree.order.length - 1] : null;
   // 通常ペインの入力を妨げないよう、描画し直さず置き場の空の枠だけを外す。
   Array.from(ensureResidentDock().children).find(el => el.dataset.id === paneId)?.remove();
@@ -11231,7 +11264,7 @@ const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTra
 VKIpc.on('resident-agents:changed', state => residentSidebar?.applyChanged(state));
 VKIpc.on('resident-agents:definitions-changed', () => residentSidebar?.load());
 VKIpc.on('resident-agents:demoted', (termIds, cause) => demoteResidentPanes(termIds, cause));
-VKIpc.on('resident-agents:pane-unconfirmed', () => showGenericToast('常駐エージェントのペインが終了したか確認できません。確認できるまで、新しい常駐エージェントのペインは作りません。確認できしだい、残っているペインは通常のペインとして表示します。', 'default', { persistent: true }));
+VKIpc.on('resident-agents:pane-unconfirmed', count => showUnconfirmedResidentPanes(count));
 
 // 定義を読み直したあと、表示中の常駐ペインの見出しと「しまう」の名前を新しい定義に合わせる。名前は文字として入れる（HTML として解釈しない）。
 function refreshResidentPaneNames() {

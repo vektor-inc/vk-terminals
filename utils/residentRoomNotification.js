@@ -50,7 +50,7 @@ function delayBody(item) {
     handoff: 'は準備中です。受け取れる状態になると自動で届きます。',
     starting: 'は準備中です。受け取れる状態になると自動で届きます。',
     'not-found': 'は準備中です。受け取れる状態になると自動で届きます。',
-    error: 'は異常で停止しています。常駐ペインで確認してください。',
+    error: 'は異常が起きていて受け取れません。常駐ペインで確認してください。',
     unknown: 'の状態を確認できません。常駐ペインで確認してください。',
   };
   return `「${item.title}」の @${first.name} ${descriptions[Delay.reasonOf(first.reason)] || 'にはまだ届いていません。受け取れる状態になると自動で届きます。'}`;

@@ -112,13 +112,13 @@ const { getReadyPatternForEngine, attachTrustAutoResponder } = require('./utils/
 // （issue #409）。詳細は utils/ptyShutdown.js のコメントを参照。
 const { terminatePtyAndWait, terminateAllPtysAndWaitIncludingExiting } = require('./utils/ptyShutdown');
 const residentPaneStop = require('./utils/residentPaneStop').createResidentPaneStop({
-  processStartedAt: async pid => parseProcessTable(await listProcessesForRestart()).startedAtByPid.get(pid),
+  processStartedAt: async (pid, { signal }) => parseProcessTable(await listProcessesForRestart(signal)).startedAtByPid.get(pid),
 });
 const residentPaneHandover = require('./utils/residentPaneHandover').createResidentPaneHandover({
   getPty: id => ptys.get(id), ledger: residentPaneStop,
   reattach: (id, pane) => reattachHeldPane(id, pane),
   announce: (ids, cause) => announceDemotedResidentPanes(ids, cause),
-  notifyUnconfirmed: () => { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:pane-unconfirmed'); },
+  notifyUnconfirmed: count => { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:pane-unconfirmed', count); },
 });
 // before-quit の待ち合わせ状態（idle/pending/done）とペイン作成の可否判定を切り出した
 // 状態機械（issue #409 レビュー対応・MEDIUM-2）。詳細は utils/ptyShutdownGate.js を参照。
@@ -193,7 +193,7 @@ const {
 // ペインのシェルへ渡す環境変数（Volta の bin を PATH へ補う）の組み立て。
 const { resolveInitialPaneLaunch } = require('./utils/initialPaneLaunch');
 const { buildPtyEnv } = require('./utils/ptyEnv');
-const { TmuxHolder, metadataPath, readPaneMetadata, writePaneMetadata, touchPaneMetadata } = require('./utils/paneHolder');
+const { TmuxHolder, metadataPath, readPaneMetadata, writePaneMetadata, touchPaneMetadata, serverProcessEnded } = require('./utils/paneHolder');
 const { missingSavedPaneCount, chooseUntrackedPaneIdentity, resolveHolderPaneAgent } = require('./utils/paneHolderRestorePlan');
 const { MODE_FORMAT, buildInputModeSequence, resolveReplaySize } = require('./utils/paneHolderRestore');
 const { bindToHolderPane, processStartTime, restoreHolderConnection, revokeDirectory, revokeStaleHolderDirectories } = require('./utils/holderBackgroundWork');
@@ -966,6 +966,7 @@ const residentRoom = require('./utils/residentRoom').createResidentRoom({
   conversation: id => residentRuntime?.states().find(state => state.id === id) || null,
   listDefinitions: listResidentNames,
   isStopped: id => residentRuntime?.isStopped(id) === true,
+  isStopUnconfirmed: id => residentRuntime?.isStopUnconfirmed(id) === true,
   canDeliver: (id, options) => {
     if (residentRuntime) return residentRuntime.canDeliver(id, options);
     options?.onDetail?.('runtime-missing');
@@ -3058,7 +3059,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
   });
   ptyProcess.onExit(() => {
     // 終了が確定したペインは控えから外す。制御クライアントが落ちた通知だけのときは、実物が残りうるため控えを保つ。
-    if (ptyProcess.holder?.active) residentPaneStop.untrack(id, ptyProcess);
+    if (ptyProcess.holder?.active) residentPaneStop.exited(id, ptyProcess);
     stopPromptWatcher();
     outputReplay.delete(id);
     ptys.delete(id);
@@ -4088,6 +4089,10 @@ function reattachHeldPane(id, held) {
   registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.hasAgent ? agent.generation : 1 });
   try { pane.setResidentToken(null); } catch (error) { console.warn('Resident token could not be cleared:', error.message); }
 }
+// 画面が通常のペインとして登録した。ここで引き渡しを終える。
+ipcMain.on('resident-agents:demoted-ack', (event, termId) => {
+  if (event.sender === win?.webContents) residentPaneHandover.acknowledge(termId);
+});
 // 画面に端末の無いペインを通常のペインとして作るための値。常駐として保護しているペインには返さない。
 ipcMain.handle('resident-agents:demoted-pane', (event, termId) => {
   const id = String(termId);
@@ -4207,7 +4212,7 @@ function releaseUnownedResidentPanes() {
   const termIds = [...ptys].filter(([id, pane]) => pane?.residentToken && !isProtectedResidentPane(id)).map(([id]) => id);
   if (!termIds.length) return;
   const { handOffPanes } = require('./utils/residentAgentAdapter');
-  announceDemotedResidentPanes(residentAdapter ? residentAdapter.handOff(termIds) : handOffPanes(id => ptys.get(id), termIds));
+  void residentPaneHandover.handOver(residentAdapter ? residentAdapter.handOff(termIds) : handOffPanes(id => ptys.get(id), termIds));
 }
 // 常駐なら、印・ロック・エージェントありを一緒に付ける（復元時もウィンドウの再作成時も同じ判定）。
 function residentMarks(termId) {
@@ -4272,10 +4277,14 @@ function startResidents() {
   residentAdapter = require('./utils/residentAgentAdapter').createResidentAdapter({
     dataDirectory: DATA_DIR, files, getPty: id => ptys.get(id), listPtys: () => [...ptys],
     paneAccess: residentPaneAccess,
-    // 片付けを確かめられていないペインがある間は、新しいペインを作らない。
-    createPane: async cwd => (await residentPaneHandover.settle())
-      ? createAdditionalPane(cwd, { noClaude: true, resident: true })
-      : { error: 'resident pane cleanup is not confirmed', unconfirmed: true },
+    createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
+    // このサーバーのペインは、接続している保持役から照会できない。
+    isHolderUnreachable: async server => {
+      const holder = tmuxHolder?.active ? tmuxHolder : null;
+      const current = holder?.identifyServer();
+      if (current && current.pid === server.pid && current.startTime === server.startTime) return false;
+      return !await serverProcessEnded(server, { signal: residentPaneStop.signal });
+    },
     holdPane: id => residentPaneStop.track(id, ptys.get(id)),
     isPaneHeld: id => residentPaneStop.tracks(id),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
@@ -4320,9 +4329,11 @@ function startResidents() {
     },
     stopPane: async (id, { shutdown = false } = {}) => {
       const p = ptys.get(id);
-      const stopChildren = async (pid, rootStartedAt) => {
+      const stopChildren = async (pid, rootStartedAt, tracked) => {
         agentLifecycles.cancelPending(id, agentGenerations.get(id));
-        const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal) }, { rootStartedAt });
+        // 控えのある停止は、起点の起動時刻・追跡する対象・中断のシグナルを受け取る。
+        const options = tracked ? { rootStartedAt, ...tracked } : {};
+        const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal) }, options);
         if (!stopped) throw new Error('Resident process could not be stopped');
       };
       // 保持役のペインは、一覧（ptys）に無くても実物を確かめる。アプリの終了の停止は、待ち時間を増やさないため確かめない。
@@ -4634,7 +4645,7 @@ async function isExistingDirectory(value) {
   }
 }
 
-async function listProcessesForRestart() {
+async function listProcessesForRestart(signal) {
   // `ps` の引数は macOS / Linux の両方で利用できる共通部分に限定する。lstart（起動時刻）は
   // PID の同一性判定（utils/restartAgent.js 側で使用）に使う。両 OS の ps で共通に使える。
   // shell 経由では起動せず、外部入力がコマンドとして解釈される経路を作らない。
@@ -4648,6 +4659,7 @@ async function listProcessesForRestart() {
     timeout: 2000,
     killSignal: 'SIGKILL',
     env: { ...process.env, LC_ALL: 'C' },
+    signal,
   });
   return stdout;
 }

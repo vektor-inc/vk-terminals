@@ -56,7 +56,7 @@ async function restore(t, { saved, live, tickets = [], owned = new Set(), folder
     normalizeHolderPane: (pane, tmuxPaneId) => ({ paneId: pane.paneId, termId: String(pane.termId), tmuxPaneId, cwd: pane.cwd || '' }),
     restoreHolderBackgroundWork: async () => {}, withAcceptedWaiting: layout => layout, restoredPaneCount: 0, firstTerminalCreated: false,
   };
-  context.holderConnection = { prepare: async () => true, open() { context.tmuxHolder ||= new context.TmuxHolder(); } };
+  context.holderConnection = { attach: async () => { context.tmuxHolder ||= new context.TmuxHolder(); } };
   vm.runInNewContext(wiring, context);
   vm.runInNewContext(source.slice(start, end), context);
   const result = await handler({ sender: null });

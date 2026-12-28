@@ -130,12 +130,12 @@ test('保持役の初期化失敗後は次のペインで再試行せず、接�
   context.tmuxHolder = { active: false };
   initialize();
   assert.equal(attempts.length, 2);
-  // 残っているサーバーが無いと確かめられない間は、作り直しを止めず、ペインの作成では接続を試みない。
+  // 起動後の接続の失敗でサーバーの有無を確かめられない場合は、作り直しを止めず、次のペインの作成で接続を試し直す。
   context.tmuxHolder = null; context.tmuxUnavailable = false;
   context.holderConnection = connectionFor(context, () => 'unconfirmed');
   initialize();
   initialize();
-  assert.equal(attempts.length, 3);
+  assert.equal(attempts.length, 4);
   assert.equal(context.tmuxUnavailable, false);
 });
 

@@ -1352,16 +1352,21 @@ test('実行: リポジトリのフック（local の core.hooksPath を含む�
   }
 });
 
-// 自動保守（commit の後に走る maintenance run --auto → gc --auto）が、gc.recentObjectsHook で外部コマンドを起動する経路の検証。
-// 未参照の古いオブジェクトを大量に作り、gc.auto を 1 にして、commit のたびに自動 gc が走る状態にする。
-function prepareAutoGcRepository(fixture) {
+// 自動保守（commit の後に走る maintenance run --auto）が、gc.recentObjectsHook で外部コマンドを起動する経路の検証。
+// 未参照の古いオブジェクトを大量に作り、自動で走る条件（gc.auto など）を 1 にして、commit のたびに自動保守が走る状態にする。
+// strategy は自動保守の方式。既定値が git のバージョンで変わる（2.54 では geometric）ため、必ず明示する。
+function prepareAutoGcRepository(fixture, strategy = 'gc') {
   const marker = path.join(fixture.root, 'gc-hook-ran');
   const script = path.join(fixture.root, 'gc-hook.sh');
   fs.writeFileSync(script, `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
   git(fixture.repo, 'config', 'gc.recentObjectsHook', script);
   git(fixture.repo, 'config', 'gc.auto', '1');
   git(fixture.repo, 'config', 'gc.autoDetach', 'false');
-  git(fixture.repo, 'config', 'gc.pruneExpire', 'now');
+  git(fixture.repo, 'config', 'maintenance.strategy', strategy);
+  // 未設定のときに走る条件は git のバージョンで変わるため、geometric 方式でも明示する。
+  git(fixture.repo, 'config', 'maintenance.geometric-repack.auto', '1');
+  // now にすると、geometric 方式では期限の判定が省かれ、外部コマンドを起動する経路を通らない。
+  git(fixture.repo, 'config', 'gc.pruneExpire', '2.weeks.ago');
   const loose = path.join(fixture.root, 'loose');
   fs.mkdirSync(loose);
   const names = [];
@@ -1370,7 +1375,12 @@ function prepareAutoGcRepository(fixture) {
     fs.writeFileSync(name, `unreachable ${i}\n`);
     names.push(name);
   }
-  childProcess.execFileSync(GIT_PATH, ['hash-object', '-w', '--stdin-paths'], { cwd: fixture.repo, input: names.join('\n'), stdio: ['pipe', 'ignore', 'inherit'] });
+  const objectIds = childProcess.execFileSync(GIT_PATH, ['hash-object', '-w', '--stdin-paths'], { cwd: fixture.repo, input: names.join('\n'), encoding: 'utf8', stdio: ['pipe', 'pipe', 'inherit'] });
+  // 外部コマンドは期限切れのオブジェクトがあるときに起動するため、更新日時を期限より前にする。
+  const expired = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  for (const id of objectIds.trim().split('\n')) {
+    fs.utimesSync(path.join(fixture.repo, '.git', 'objects', id.slice(0, 2), id.slice(2)), expired, expired);
+  }
   fs.writeFileSync(path.join(fixture.repo, 'next.txt'), 'next\n');
   git(fixture.repo, 'add', 'next.txt');
   return marker;
@@ -1387,24 +1397,27 @@ test('自動保守: commit 後の自動 gc で gc.recentObjectsHook の外部コ
     encoding: 'utf8',
   });
 
-  // 対照: 自動保守の無効化を外すと、この構成では外部コマンドが起動する（テストが意味を持つ確認）。
-  const control = createFixture();
-  try {
-    const marker = prepareAutoGcRepository(control);
-    const withoutMaintenanceSwitches = withoutConfig(['maintenance.auto=false', 'gc.auto=0']);
-    assert.equal(commitWith(control, withoutMaintenanceSwitches).status, 0);
-    assert.equal(fs.existsSync(marker), true);
-  } finally {
-    control.cleanup();
-  }
-
-  // 固定の指定（commit にそのまま付く）では起動しない。片方ずつでも止まることを確認する。
-  for (const dropped of [null, 'maintenance.auto=false', 'gc.auto=0']) {
+  const switches = ['maintenance.auto=false', 'gc.auto=0'];
+  const cases = [
+    // 対照: 自動保守の無効化を外すと、どちらの方式でも外部コマンドが起動する（テストが意味を持つ確認）。
+    { strategy: 'gc', dropped: switches, started: true },
+    { strategy: 'geometric', dropped: switches, started: true },
+    // 固定の指定（commit にそのまま付く）では起動しない。
+    { strategy: 'gc', dropped: [], started: false },
+    { strategy: 'geometric', dropped: [], started: false },
+    // gc 方式は、片方の指定だけでも止まる。
+    { strategy: 'gc', dropped: ['maintenance.auto=false'], started: false },
+    { strategy: 'gc', dropped: ['gc.auto=0'], started: false },
+    // geometric 方式は、git 2.54 では gc.auto=0 だけだと止まらないため、maintenance.auto=false だけで止まることを確認する。
+    { strategy: 'geometric', dropped: ['gc.auto=0'], started: false },
+  ];
+  for (const { strategy, dropped, started } of cases) {
+    const label = `strategy=${strategy}, dropped=${dropped.join(' ') || 'none'}`;
     const fixture = createFixture();
     try {
-      const marker = prepareAutoGcRepository(fixture);
-      assert.equal(commitWith(fixture, withoutConfig(dropped === null ? [] : [dropped])).status, 0, String(dropped));
-      assert.equal(fs.existsSync(marker), false, String(dropped));
+      const marker = prepareAutoGcRepository(fixture, strategy);
+      assert.equal(commitWith(fixture, withoutConfig(dropped)).status, 0, label);
+      assert.equal(fs.existsSync(marker), started, label);
     } finally {
       fixture.cleanup();
     }
@@ -6997,22 +7010,33 @@ test('完了: 記録の時間切れでも結果と終了状態を公開する', 
 });
 
 
-test('記録: 共有設定の検査結果に従い状態取得を終了する', () => {
+test('記録: 共有設定の検査結果に従い状態取得を終了する', (t) => {
+  if (process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec')) {
+    t.skip('状態取得に必要な macOS の sandbox-exec が無い環境');
+    return;
+  }
   const fixture = createFixture();
   try {
     const dir = createReattachWorktree(fixture);
     const { binding, identity } = recordedFixture(fixture, dir);
     git(fixture.repo, 'config', 'core.editor', 'false');
-    const calls = [];
-    const result = captureMemberWorktree(binding, dir, (bin, args, options) => {
-      calls.push(args);
-      return childProcess.spawnSync(bin, args, options);
-    }, identity);
-    assert.deepEqual(result, { state: 'unavailable' });
-    assert.equal(calls.length, 1);
-    assert.ok(calls[0].includes(`--git-dir=${identity.adminDir}`));
-    assert.ok(calls[0].includes('config'));
-    assert.equal(calls.some((args) => args.includes('status')), false);
+    // システムの git は、設定の検査より前に xcrun で実体を探す。実体を直接使う場合は探さない。
+    const xcrunCall = { bin: '/usr/bin/xcrun', args: ['--no-cache', '--find', 'git'] };
+    const selected = childProcess.execFileSync(xcrunCall.bin, xcrunCall.args, { encoding: 'utf8' }).trim();
+    for (const [gitPath, preparation] of [['/usr/bin/git', [xcrunCall]], [selected, []]]) {
+      const calls = [];
+      const result = captureMemberWorktree({ ...binding, git: gitPath }, dir, (bin, args, options) => {
+        calls.push({ bin, args });
+        return childProcess.spawnSync(bin, args, options);
+      }, identity);
+      assert.deepEqual(result, { state: 'unavailable' }, gitPath);
+      assert.deepEqual(calls.slice(0, -1), preparation, gitPath);
+      // git の呼び出しは設定の検査だけで、HEAD や status の取得へ進まない。
+      const inspection = calls.at(-1);
+      assert.equal(inspection.bin, gitPath);
+      assert.ok(inspection.args.includes(`--git-dir=${identity.adminDir}`));
+      assert.deepEqual(inspection.args.slice(-3), ['config', '--list', '--null']);
+    }
   } finally { fixture.cleanup(); }
 });
 

@@ -548,12 +548,14 @@ test('実行ファイルの識別だけ失敗したら、間隔を倍にしな�
   await settle();
   assert.equal(r.ledger.server().executable, undefined);
   const waits = [];
-  for (let elapsed = 0; waits.length < 7;) {
+  // 照会や保存が止まっても終わるように、回数に上限を付ける（正しい動きでは上限の前にそろう）。
+  for (let elapsed = 0, i = 0; i < 100 && waits.length < 7; i++) {
     const before = r.box.asked;
     await r.cycle();
     elapsed += 2000;
     if (r.box.asked > before) { waits.push(elapsed); elapsed = 0; }
   }
+  assert.equal(waits.length, 7);
   assert.deepEqual(waits, [2000, 4000, 8000, 16000, 32000, 60000, 60000]);
   answering = true;
   await r.cycle(60000);
@@ -769,12 +771,14 @@ test('書き込みに失敗し続ける間は、間隔を倍にしながら（�
   r.connection.open();
   await settle();
   const waits = [];
-  for (let elapsed = 0; waits.length < 8;) {
+  // 照会や保存が止まっても終わるように、回数に上限を付ける（正しい動きでは上限の前にそろう）。
+  for (let elapsed = 0, i = 0; i < 100 && waits.length < 8; i++) {
     const before = writes;
     await r.cycle();
     elapsed += 2000;
     if (writes > before) { waits.push(elapsed); elapsed = 0; }
   }
+  assert.equal(waits.length, 8);
   assert.deepEqual(waits.slice(1), [2000, 4000, 8000, 16000, 32000, 60000, 60000]);
   assert.equal(r.box.asked, 1);
 });

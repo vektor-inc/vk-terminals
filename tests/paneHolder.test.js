@@ -823,7 +823,9 @@ function observedHolders(t) {
     if (holder) {
       holder.disconnect();
       // 前の制御クライアントが離れるまで待つ。
-      while (command.call(holder, ['list-clients', '-F', '#{client_pid}']).trim()) await new Promise(resolve => setTimeout(resolve, 20));
+      const clients = () => command.call(holder, ['list-clients', '-F', '#{client_pid}']).trim();
+      for (let i = 0; i < 250 && clients(); i++) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(clients(), '');
     }
     holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux: realTmux });
     return holder;

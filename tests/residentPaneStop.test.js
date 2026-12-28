@@ -254,7 +254,8 @@ test('終了が確定したペインの控えは解放し、制御クライア�
       for (;;) {
         try { return action(); } catch (error) {
           const name = /^(\S+) is not defined$/.exec(error.message)?.[1];
-          if (!name) throw error;
+          // 置き換えても同じ名前で失敗するなら、置き換えでは直らないので失敗させる。
+          if (!name || Object.hasOwn(context, name)) throw error;
           context[name] = noop;
         }
       }

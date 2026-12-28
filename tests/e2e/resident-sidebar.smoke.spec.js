@@ -1449,7 +1449,13 @@ test('--plain の起動で定義を削除すると、定義のペインが通常
     // 前回のペインは、グリッドにも格納一覧にも並ばず、画面外の置き場（#resident-dock）で動き続ける。
     await expect(win.locator('.pane')).toHaveCount(1);
     await expect(win.locator('.stash-item')).toHaveCount(0);
-    await expect(win.locator('#resident-dock .xterm', { hasText: 'FAKE-RESIDENT' })).toHaveCount(1);
+    // 置き場は画面外なので文字を描画しない（issue #800）。内容は端末のバッファで確かめ、描画は下で通常の並びに出てから確かめる。
+    await expect(win.locator('#resident-dock .xterm')).toHaveCount(1);
+    await expect.poll(() => win.evaluate(() => Object.values(terminals).filter(t => {
+      if (!t.element.closest('#resident-dock')) return false;
+      const buffer = t.term.buffer.active;
+      return Array.from({ length: buffer.length }, (_, row) => buffer.getLine(row)?.translateToString(true) || '').some(line => line.includes('FAKE-RESIDENT'));
+    }).length)).toBe(1);
     await expect(win.locator('#sidebar .resident-agents-note')).toHaveText('この起動では、常駐エージェントの起動や停止はできません（--no-claude / --plain で起動中）。前回から動いているものは、この画面には出ませんが、そのまま動き続けます。');
     expect((await ipc(win, 'remove', 'a1')).ok).toBe(true);
     await expect(win.locator('.pane')).toHaveCount(2, { timeout: 20000 });

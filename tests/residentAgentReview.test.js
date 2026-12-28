@@ -171,7 +171,7 @@ test('A4: 共通のPTY終了処理は最初に常駐監視を閉じる', async (
   const end = source.indexOf('async function checkAndUpdate()', begin);
   const events = [];
   await vm.runInNewContext(source.slice(begin, end) + '\ncleanupPtys()', {
-    clearInterval: () => events.push('timer'), residentTimer: 1,
+    clearInterval: () => events.push('timer'), residentTimer: 1, holderRetryTimer: null,
     residentRuntime: { close: async () => events.push('resident') },
     saveHolderBackgroundWorkOwners: () => events.push('save'), lastPaneLayout: null,
     tmuxHolder: null, ptys: new Map(), exitingPtys: new Map(),

@@ -2070,8 +2070,8 @@ function compareSemver(a, b) {
  */
 async function cleanupPtys() {
   clearInterval(residentTimer);
-  clearInterval(holderRetryTimer);
   await residentRuntime?.close();
+  clearInterval(holderRetryTimer);
   // 生死の記録を閉じる前に、次の起動で作り直すための AI 本体の PID と起動時刻を残す。
   try { saveHolderBackgroundWorkOwners(); }
   catch (error) { console.warn(`${LOG_PREFIX} holder background work save failed:`, error); }

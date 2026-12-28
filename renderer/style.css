@@ -4455,6 +4455,13 @@ body.pane-dragging * {
 .confirm-addon-pane-content { min-height: 0; overflow-y: auto; }
 .confirm-addon-pane-line { margin: 0 0 8px; overflow-wrap: anywhere; }
 .confirm-addon-pane-cwd span { font-family: Menlo, Monaco, "Courier New", monospace; }
+/* 起動前の選択欄。長い見出しは設定画面の nowrap を解いて折り返す。 */
+.confirm-addon-pane-choices { margin: 20px 0; }
+.confirm-addon-pane-choices .settings-row:first-child { margin-top: 0; }
+.confirm-addon-pane-choices .settings-label { white-space: normal; overflow-wrap: anywhere; line-break: strict; word-break: auto-phrase; line-height: 1.4; font-weight: 600; color: inherit; }
+.confirm-addon-pane-choices select { min-width: 0; text-overflow: ellipsis; }
+.confirm-addon-pane-added { margin: 0 0 6px; line-height: 1.6; overflow-wrap: anywhere; }
+.confirm-addon-pane-added-value { font-family: Menlo, Monaco, "Courier New", monospace; white-space: pre-wrap; }
 .confirm-addon-pane-label { margin: 14px 0 6px; font-weight: 600; }
 .confirm-addon-pane-prompt {
   max-height: 40vh;

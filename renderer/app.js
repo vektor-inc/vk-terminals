@@ -4954,7 +4954,7 @@ function ensureAddonWidgetView() {
     preview: (listId, cardId) => VKIpc.invoke('addon-widgets:preview', listId, cardId),
     engineOptions: addonPaneEngineOptions,
     confirm: (preview, engine, key) => openAddonPaneConfirmDialog(preview, engine, key),
-    launch: async (listId, cardId, digest, engineOptions) => addPane(null, { ...engineOptions, addonWidget: { listId, cardId, digest } }),
+    launch: async (listId, cardId, digest, engineOptions, selections) => addPane(null, { ...engineOptions, addonWidget: { listId, cardId, digest, ...(selections && { selections }) } }),
     error: showAddonPaneError,
   });
   addonWidgetViewController.update(addonWidgetEntries);
@@ -5859,6 +5859,7 @@ function openApplyContentTableConfirmDialog(message, onConfirm) {
 let startTaskConfirmOpen = false;
 let addonPaneConfirmOpen = false;
 
+// 選択欄があるカードの確定は true の代わりに、選んだ id と value の配列で解決する。
 function openAddonPaneConfirmDialog(preview, engine, focusKey) {
   if (addonPaneConfirmOpen) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -5880,7 +5881,8 @@ function openAddonPaneConfirmDialog(preview, engine, focusKey) {
     const body = document.createElement('p');
     body.id = 'addon-pane-confirm-body';
     body.className = 'confirm-message';
-    body.textContent = '次の作業フォルダで新しいペインを開き、下の初期プロンプトで AI を起動します。内容を確認してから起動してください。';
+    const choices = preview.choices || [];
+    body.textContent = `次の作業フォルダで新しいペインを開き、下の初期プロンプトで AI を起動します。${choices.length ? '選択肢と内容' : '内容'}を確認してから起動してください。`;
     modal.setAttribute('aria-describedby', body.id);
     content.appendChild(body);
     const addLine = (label, value, className = '') => {
@@ -5898,6 +5900,33 @@ function openAddonPaneConfirmDialog(preview, engine, focusKey) {
     addLine('カード', preview.cardTitle);
     if (engine === 'codex' || engine === 'claude') addLine('起動する AI', engine === 'codex' ? 'Codex' : 'Claude Code');
     addLine('作業フォルダ', preview.cwd, 'confirm-addon-pane-cwd');
+    const selects = [];
+    if (choices.length) {
+      const box = document.createElement('div');
+      box.className = 'confirm-addon-pane-choices';
+      choices.forEach((choice, index) => {
+        const row = document.createElement('div');
+        row.className = 'settings-row';
+        const label = document.createElement('label');
+        label.className = 'settings-label';
+        const select = document.createElement('select');
+        // 宣言の id は任意の文字列なので、DOM の id には使わない。
+        select.id = `addon-pane-choice-${index}`;
+        label.htmlFor = select.id;
+        label.textContent = choice.label;
+        for (const entry of choice.options) {
+          const option = document.createElement('option');
+          option.value = entry.value;
+          option.textContent = entry.label;
+          select.appendChild(option);
+        }
+        selects.push(select);
+        row.append(label, select);
+        box.appendChild(row);
+      });
+      content.appendChild(box);
+    }
+    const selections = () => choices.map((choice, index) => ({ id: choice.id, value: selects[index].value }));
     const promptLabel = document.createElement('p');
     promptLabel.className = 'confirm-addon-pane-label';
     promptLabel.textContent = '初期プロンプト';
@@ -5908,6 +5937,30 @@ function openAddonPaneConfirmDialog(preview, engine, focusKey) {
     prompt.tabIndex = 0;
     prompt.setAttribute('role', 'region');
     prompt.setAttribute('aria-label', '初期プロンプト');
+    if (choices.length) {
+      const added = document.createElement('div');
+      added.className = 'confirm-addon-pane-added';
+      added.setAttribute('role', 'status');
+      content.appendChild(added);
+      let shownAdded;
+      const showSelected = () => {
+        // main の起動と同じ関数で完成形を作る。
+        const composed = VKAddonChoices.composePrompt(preview.initialPrompt, choices, selections());
+        prompt.textContent = composed.prompt;
+        // 文が変わらないときは書き換えず、同じ内容を読み上げ直させない。
+        if (composed.added === shownAdded) return;
+        shownAdded = composed.added;
+        added.textContent = shownAdded ? '選択で末尾に追加: ' : '選択で追加される指示はありません';
+        if (shownAdded) {
+          const value = document.createElement('span');
+          value.className = 'confirm-addon-pane-added-value';
+          value.textContent = shownAdded;
+          added.appendChild(value);
+        }
+      };
+      for (const select of selects) select.addEventListener('change', showSelected);
+      showSelected();
+    }
     content.appendChild(prompt);
     modal.appendChild(content);
     const actions = document.createElement('div');
@@ -5935,7 +5988,7 @@ function openAddonPaneConfirmDialog(preview, engine, focusKey) {
       overlay.remove();
       addonPaneConfirmOpen = false;
       if (!accepted) addonWidgetViewController?.restore(focusKey);
-      resolve(accepted);
+      resolve(accepted && choices.length ? selections() : accepted);
     };
     unregisterEscapeLayer = escapeLayers.register(() => close(false));
     overlay.addEventListener('mousedown', (event) => { if (event.target === overlay) { event.preventDefault(); close(false); } });

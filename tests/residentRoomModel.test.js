@@ -42,7 +42,7 @@ test('投稿時の状態と宛先ごとの取り下げ・不明を区別し、�
 
 test('A5: 受理後に届かなくなった4理由と未知の理由を区別する', () => {
   const message = { seq: 1, mentions: [{ id: 'a', name: 'A', status: 'queued' }] };
-  for (const [reason, text] of Object.entries({ 'recipient-stopped': '停止されたため', 'recipient-removed': '削除されたため', 'thread-stopped': 'スレッドを一時停止したため', 'invalid-text': '本文を届けられない形式のため', unknown: '', toString: '' })) {
+  for (const [reason, text] of Object.entries({ 'recipient-stopped': '停止の指示を出したため', 'recipient-removed': '削除されたため', 'thread-stopped': 'スレッドを一時停止したため', 'invalid-text': '本文を届けられない形式のため', unknown: '', toString: '' })) {
     assert.deepEqual(M.deliveryNotes(message, [{ kind: 'message', seq: 1, to: 'a', state: 'dropped', reason }]), [`@A は${text}届いていません`]);
   }
 });

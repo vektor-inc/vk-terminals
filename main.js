@@ -621,7 +621,11 @@ const holderConnection = require('./utils/paneHolderConnection').createHolderCon
 function rememberHolderServer(holder) {
   if (!holder.server) return Promise.resolve();
   residentPaneStop.rememberServer({ ...holder.server, socket: holder.socket });
-  return holder.serverRecord().then(record => residentPaneStop.rememberServer(record))
+  return holder.serverRecord().then(record => {
+    // 照会の間に別のサーバーを控えていれば、古い結果は使わない。
+    const saved = residentPaneStop.server();
+    if (record && saved?.pid === record.pid && saved.startTime === record.startTime) residentPaneStop.rememberServer(record);
+  })
     .catch(error => console.warn('tmux holder record:', error.message));
 }
 // 引き渡し待ちの相手（entry）と同じペインか。トークンを消したあとは、控えた場所（サーバー・ペイン番号・pid）で照合する。
@@ -3303,9 +3307,8 @@ ipcMain.handle('terminal:restore', async (event) => {
   let metadata;
   let metadataRejected = false;
   try {
-    // ソケットが消えていれば作り直させる。応答を確かめられないサーバーがあれば、接続せずに後でやり直す。
-    if (!await holderConnection.prepare()) throw new Error('tmux holder server is not answering');
-    holderConnection.open();
+    // ソケットが消えていれば作り直させる。応答を確かめられないサーバーがあれば、接続しない。
+    await holderConnection.attach();
     try { metadata = readPaneMetadata(tmuxHolder.socket); }
     catch (error) {
       console.warn(`${LOG_PREFIX} holder metadata unavailable:`, error);
@@ -3622,7 +3625,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
   try {
     if (holderPaneCreationBlocked) throw holderPaneCreationBlockedError();
     if (tmuxHolder && !tmuxHolder.active) tmuxHolder = null;
-    if (PANE_HOLDER === 'tmux' && !tmuxHolder && !tmuxUnavailable && holderConnection.state !== 'unconfirmed') {
+    if (PANE_HOLDER === 'tmux' && !tmuxHolder && !tmuxUnavailable && holderConnection.mayOpen) {
       try { holderConnection.open(); }
       catch (error) {
         // サーバーが無いのに作れない初期化失敗は、起動中に繰り返さない。接続後の停止は上の active 判定で再生成する。

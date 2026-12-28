@@ -1,5 +1,5 @@
 const { test, expect } = require('@playwright/test')
-const { closeApp, getFreePort, launchApp } = require('./helpers/electron-app')
+const { closeApp, getFreePort, launchAppAndWait } = require('./helpers/electron-app')
 
 // 実物の DOM レンダラで、非表示中の描画と幅測定を観測する（issue #800）。
 test('一度も開いていない格納ペインの出力を描画せず、開閉・グリッド復帰で最新内容と選択を表示する', async () => {
@@ -7,10 +7,11 @@ test('一度も開いていない格納ペインの出力を描画せず、開�
   let app
   let tmpRoot
   try {
-    const launched = await launchApp({ port, prefix: 'vk-terminals-e2e-render-pause-', config: { confirmClose: 'never' } })
+    const launched = await launchAppAndWait({ port, prefix: 'vk-terminals-e2e-render-pause-', env: { SHELL: '/bin/cat' }, config: { confirmClose: 'never' } })
     app = launched.app
     tmpRoot = launched.tmpRoot
     const win = launched.win
+    await expect(win.locator('.pane')).toHaveCount(1)
     const response = await fetch(`http://127.0.0.1:${port}/api/new-pane`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -51,13 +52,16 @@ test('一度も開いていない格納ペインの出力を描画せず、開�
     expect(await win.evaluate(() => window.renderPauseCounts.rows)).toBeGreaterThan(0)
     expect(await win.evaluate(() => window.renderPauseCounts.measure)).toBeGreaterThan(0)
 
-    // 表示中の選択を格納し、非表示中に変更した最新の選択をグリッド復帰で描く。
+    // グリッドで選択してから折り畳んで格納し、行数変更による選択解除を避ける。
+    await win.locator(`.stash-item[data-id="${paneId}"] .btn-stash-restore`).click()
+    await expect(win.locator(`.pane[data-id="${paneId}"] .xterm-rows`)).toContainText('hidden-latest')
+    await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     await win.evaluate(id => {
       const term = terminals[id].term
       term.select(0, term.buffer.active.baseY + term.buffer.active.cursorY, 6)
     }, paneId)
-    await expect(win.locator(`.stash-item[data-id="${paneId}"] .xterm-selection div`)).not.toHaveCount(0)
-    await win.locator(`.stash-item[data-id="${paneId}"] .btn-stash-toggle`).click()
+    await expect(win.locator(`.pane[data-id="${paneId}"] .xterm-selection div`)).not.toHaveCount(0)
+    await win.evaluate(id => stashPane(id), paneId)
     await win.waitForFunction(id => terminals[id].term._core._renderService._isPaused, paneId)
     await win.evaluate(id => {
       const term = terminals[id].term
@@ -93,10 +97,11 @@ test('常駐の画面外置き場でも描画を保留し、再表示で選択�
   let app
   let tmpRoot
   try {
-    const launched = await launchApp({ port, prefix: 'vk-terminals-e2e-resident-render-', config: { confirmClose: 'never' } })
+    const launched = await launchAppAndWait({ port, prefix: 'vk-terminals-e2e-resident-render-', env: { SHELL: '/bin/cat' }, config: { confirmClose: 'never' } })
     app = launched.app
     tmpRoot = launched.tmpRoot
     const win = launched.win
+    await expect(win.locator('.pane')).toHaveCount(1)
     // CLI は起動せず、常駐の実際の取り付け経路へ新しい端末を渡す。
     await win.evaluate(() => {
       const element = document.createElement('div')

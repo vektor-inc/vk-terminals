@@ -6189,6 +6189,7 @@ function attachHiddenResidents() {
     if (t.element.parentNode !== host) host.appendChild(t.element);
     if (!t.opened) {
       t.term.open(t.element);
+      window.VKTerminalRenderPause.installSelectionPauseGuard(t.term)
       t.opened = true;
     }
   }
@@ -7188,6 +7189,7 @@ function render() {
       // Open xterm after element is in the DOM (required for correct sizing)
       if (!t.opened) {
         t.term.open(t.element);
+        window.VKTerminalRenderPause.installSelectionPauseGuard(t.term)
         t.opened = true;
       }
     }

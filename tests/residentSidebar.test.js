@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { statusKey, confirmKey, isRestoring, isOperationBlocked, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, STATUS } = require('../renderer/residentSidebar');
+const { statusKey, confirmKey, isRestoring, isOperationBlocked, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, inactiveNote, isStopCompleted, STATUS } = require('../renderer/residentSidebar');
 const { residentAvailability } = require('../utils/residentAvailability');
 
 test('本体の状態を優先して、動作中だけペイン側の状態で細分する', () => {
@@ -48,7 +48,15 @@ test('動作中でもペインが未登録なら起動中、裏作業があれ�
 });
 
 test('状態ごとに文字のラベルを持つ（待機中も表示する）', () => {
-  assert.deepEqual(Object.values(STATUS).map(item => item.label), ['起動中', '引き継ぎ中', '待機中', '処理中', '入力待ち', '停止中', '異常']);
+  assert.deepEqual(Object.values(STATUS).map(item => item.label), ['起動中', '引き継ぎ中', '待機中', '処理中', '入力待ち', '停止確認中', '停止中', '異常']);
+});
+
+test('停止を確かめている間は、停止中と分けて「停止確認中」にし、「再開」を出す', () => {
+  const state = { status: 'stopping', stopped: true, termId: '9' };
+  assert.equal(statusKey(state, { displayStatus: 'idle' }), 'stopping');
+  assert.equal(STATUS.stopping.label, '停止確認中');
+  assert.equal(toggleAction('stopping'), 'resume');
+  assert.equal(isStopCompleted(state), false);
 });
 
 test('2行目は役割を表示せず起動中の案内・異常の全文', () => {
@@ -237,3 +245,11 @@ for (const withRoom of [true, false]) {
     assert.equal(f.doc.activeElement, f.sidebar.section.querySelector('.resident-agents-settings'));
   });
 }
+
+test('終了や接続を確かめられていない異常は「止まりました」と読まず、停止確認中のカードに補足を出す', () => {
+  const { announcement, subtitle } = require('../renderer/residentSidebar');
+  for (const reason of ['pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable', 'restore-failed', 'duplicate-panes']) {
+    assert.equal(announcement('idle', 'error', '和田', '理由です。', reason), '和田で異常が起きました。理由です。');
+  }
+  assert.deepEqual(subtitle('stopping', ''), { kind: 'starting', text: '停止できたか確認しています。' });
+});

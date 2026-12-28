@@ -24,10 +24,13 @@
       arm(agentId, now, carry = null) { pending = { agentId, until: now + WAIT_MS, generation, carry }; },
       carried(agentId) { return pending?.agentId === agentId ? pending.carry : null; },
       clear() { pending = null; },
+      // 表示の切り替えを取り消すときに、世代と復旧の表示待ちを控えて戻す。
+      snapshot() { return { generation, pending }; },
+      restore(saved) { ({ generation, pending } = saved); },
       // 状態の通知ごとに呼ぶ。引き継いで表示してよいときだけ、表示する termId を返す。
       take({ id, next, now, canShow }) {
         if (!pending || pending.agentId !== id) return null;
-        if (!next || next.status === 'stopped' || now > pending.until || pending.generation !== generation) {
+        if (!next || next.status === 'stopped' || next.status === 'stopping' || now > pending.until || pending.generation !== generation) {
           pending = null;
           return null;
         }

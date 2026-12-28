@@ -2,7 +2,8 @@
 
 // 更新後と設定パネルからの再起動で、安全な終了順序を共用する。
 // drainRoom: 直接終了（app.exit）の前に、相談ルームの保存・配達の結果の保存を待つ処理（期限つき。既定は何もしない）。
-function createRestartApplication({ gate, cleanupPtys, cleanupBrowser = () => {}, abortDetection = () => {}, drainRoom = () => {}, app, log }) {
+// beforeExit: 待ち終えたあと、直接終了の直前に呼ぶ同期の処理（既定は何もしない）。
+function createRestartApplication({ gate, cleanupPtys, cleanupBrowser = () => {}, abortDetection = () => {}, drainRoom = () => {}, beforeExit = () => {}, app, log }) {
   return async function restartApplication() {
     // idle 以外なら先行する終了処理に任せ、再起動はしない。
     if (gate.state !== 'idle') return false;
@@ -20,6 +21,7 @@ function createRestartApplication({ gate, cleanupPtys, cleanupBrowser = () => {}
     } finally {
       // 例外でも pending のまま操作不能にせず、必ず終了まで進める。
       try { await draining; } catch (error) { log.error('room drain failed', error); }
+      try { beforeExit(); } catch (error) { log.error('before exit failed', error); }
       try {
         app.relaunch();
       } catch (error) {

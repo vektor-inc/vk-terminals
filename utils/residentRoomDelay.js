@@ -12,7 +12,7 @@
     handoff: 'は準備中のため、まだ届いていません。',
     starting: 'は準備中のため、まだ届いていません。',
     'not-found': 'は準備中のため、まだ届いていません。',
-    error: 'は異常で停止しているため、まだ届いていません。',
+    error: 'は異常が起きているため、まだ届いていません。',
     unknown: 'の状態を確認できないため、まだ届いていません。',
   });
   const reasonOf = reason => Object.hasOwn(reasons, reason) ? reason : null;

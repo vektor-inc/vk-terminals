@@ -107,7 +107,7 @@
       if (key !== toKey) {
         toKey = key;
         to.replaceChildren.apply(to, [toLabel].concat(agents.map(function (agent) {
-          var choice = button("mroom-to-button", "@" + agent.name + (agent.stopped ? "（停止中）" : ""), function () { toggle(agent); });
+          var choice = button("mroom-to-button", "@" + agent.name + (agent.stopped ? agent.stopUnconfirmed ? "（停止未確認）" : "（停止中）" : ""), function () { toggle(agent); });
           choice.dataset.name = agent.name;
           return choice;
         })));

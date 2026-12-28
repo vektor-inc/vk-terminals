@@ -71,14 +71,16 @@
   /**
    * 返事の入力欄を出せない理由。出せるなら null。一時停止と往復の上限はパソコンの相談ルームと同じ条件で、
    * 加えて、届けられる常駐エージェントがいないとき（定義が無い・全員停止中）も出さない。
-   * @returns {null|'paused'|'limit'|'no-agents'|'all-stopped'}
+   * @returns {null|'paused'|'limit'|'no-agents'|'all-stopped'|'all-stop-unconfirmed'}
    */
   function blockedReason(thread, agents) {
     if (thread.paused) return 'paused';
     if (thread.limitReached && !thread.replyCount) return 'limit';
     if (!agents) return null; // 定義を読めないときは、本体の判断に任せる
     if (!agents.length) return 'no-agents';
-    return agents.every(agent => agent.stopped) ? 'all-stopped' : null;
+    if (!agents.every(agent => agent.stopped)) return null;
+    // 停止を確かめられていない常駐があるときは、「停止中」と言い切らない。
+    return agents.some(agent => agent.stopUnconfirmed) ? 'all-stop-unconfirmed' : 'all-stopped';
   }
   /** 本体に聞かずに決まる案内。聞く必要があれば null（条件はパソコンの相談ルームと同じ）。 */
   function localHint(text, replyCount, agentCount) {

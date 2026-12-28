@@ -116,7 +116,7 @@ const clean = (value, chars) => Array.from(String(value).replace(INVISIBLE, ' ')
  * @param {(id: string) => number} [deps.stopMark] 宛先が停止された回数（常駐の運用記録に永続化した値。受け付けより前の停止の分を届けない判定と、配達の間に停止と再開が済んだかの判定に使う）
    * @param {number} [deps.retryOwnershipMs] 所有権を取れなかったとき、取り直すまでの間隔
  */
-function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, deliver, maxRounds, notify = () => {}, now = Date.now, uuid = randomUUID, autoPump = true, warn = console.warn, retryOwnershipMs = 5000, stopMark = () => 0, workPaneState = () => 'closed', responseReader = null, conversation = () => null, attachments = null, log = NO_DELIVERY_LOG }) {
+function createResidentRoom({ files, listDefinitions, isStopped, isStopUnconfirmed = () => false, canDeliver, deliver, maxRounds, notify = () => {}, now = Date.now, uuid = randomUUID, autoPump = true, warn = console.warn, retryOwnershipMs = 5000, stopMark = () => 0, workPaneState = () => 'closed', responseReader = null, conversation = () => null, attachments = null, log = NO_DELIVERY_LOG }) {
   // 要約（本文を含まない）。id → summarize() の結果。
   let summaries = new Map();
   const waitReasons = new Map(), delayCounts = new Map(), checkedThreads = new Set();
@@ -869,7 +869,11 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   }
   /** 返事の宛先に選べる常駐エージェント。定義を読めないときは null。 */
   function recipientChoices() {
-    return listDefinitions()?.agents.map(({ id, name }) => ({ name, stopped: isStopped(id) })) ?? null;
+    return listDefinitions()?.agents.map(({ id, name }) => {
+      const stopped = isStopped(id);
+      // stopped は発言を届けないかの判定。stopUnconfirmed は表示の出し分け（停止を求めたが、確かめられていない）。
+      return stopped && isStopUnconfirmed(id) ? { name, stopped, stopUnconfirmed: true } : { name, stopped };
+    }) ?? null;
   }
   async function claimNotifications() {
     if (await ready()) return [];
@@ -1389,7 +1393,7 @@ function createResidentRoom({ files, listDefinitions, isStopped, canDeliver, del
   function retryDenial(thread, d, agents = listDefinitions()?.agents) {
     // 削除で停止扱いになる常駐は、停止ではなく登録削除として案内する。
     if (closed || thread.stopped || thread.limitReached || !(d.noReply.attempt < 99) || !agents || (agents.some(a => a.id === d.to) && isStopped(d.to))) {
-      return '常駐やスレッドが停止中、または上限のため頼み直せません。';
+      return '常駐に停止の指示を出しているか、スレッドが一時停止中か、上限のため頼み直せません。';
     }
     const name = residentName(thread, d, agents);
     if (!agents.some(a => a.id === d.to)) return `${name}は登録から削除されているため、頼み直せません。`;

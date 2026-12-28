@@ -611,3 +611,9 @@ test('入力欄を出せない理由', () => {
     [{ paused: true, limitReached: true, replyCount: 0 }, [off], 'paused'],
   ]) assert.equal(State.blockedReason({ paused: false, limitReached: false, replyCount: 0, ...thread }, agents), expected, JSON.stringify([thread, agents]));
 });
+
+test('停止を確かめていない常駐があるときは、すべて停止中と言い切らない', () => {
+  const thread = { paused: false, limitReached: false, replyCount: 0 };
+  assert.equal(State.blockedReason(thread, [{ stopped: true }, { stopped: true, stopUnconfirmed: true }]), 'all-stop-unconfirmed');
+  assert.equal(State.blockedReason(thread, [{ stopped: true }]), 'all-stopped');
+});

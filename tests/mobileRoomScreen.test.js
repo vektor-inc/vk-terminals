@@ -2175,6 +2175,15 @@ test('返事: 一時停止中と届けられる常駐エージェントがいな
   assert.equal(none.$('.mroom-foot').textContent, '返事を届けられる常駐エージェントがいません。');
 });
 
+test('返事: 停止を確かめていない相手は「停止未確認」と出し、足せないままにする', async t => {
+  const ui = await openReply(t, ui => { ui.server.thread = url => { const [code, body] = replyThread(url);
+    return [code, { ...body, agents: [{ name: 'ミナト', stopped: false }, { name: 'ソラ', stopped: true, stopUnconfirmed: true }] }]; }; });
+  const [, stopped] = ui.document.querySelectorAll('.mroom-to-button');
+  assert.equal(stopped.textContent, '@ソラ（停止未確認）');
+  stopped.click();
+  assert.equal(ui.input().value, '');
+});
+
 test('返事: 宛先のボタンで @名前 を出し入れし、停止中の相手は足せない。名前は文字のまま表示する', async t => {
   const ui = await openReply(t, ui => { ui.server.thread = url => { const [code, body] = replyThread(url);
     return [code, { ...body, agents: [{ name: 'ミナト', stopped: false }, { name: '<img src=x>', stopped: true }] }]; }; });

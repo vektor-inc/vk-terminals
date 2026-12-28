@@ -209,7 +209,8 @@ for (const engine of ['claude', 'codex']) {
       await expect.poll(() => states(running.win)).toEqual([]);
       // 起動時に定義の無い記録・起動票は片付くが、ペインには触れず、通常のペインのまま残る。
       const recordDir = path.join(home, '.vk-terminals/resident-agents');
-      await expect.poll(() => fs.readdirSync(recordDir).filter(name => /\.(json|launch)$/.test(name)).length, { timeout: 20000 }).toBe(0);
+      // stops.json は接続先の控えのため、数に含めない。
+      await expect.poll(() => fs.readdirSync(recordDir).filter(name => name !== 'stops.json' && /\.(json|launch)$/.test(name)).length, { timeout: 20000 }).toBe(0);
       const alive = () => { try { process.kill(launches(home)[1].pid, 0); return true; } catch { return false; } };
       expect(alive()).toBe(true);
       expect(await running.win.evaluate(() => Object.values(terminals).filter(t => t.resident).length)).toBe(0);

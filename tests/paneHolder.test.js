@@ -23,10 +23,10 @@ test('指定した tmux だけを版確認・コマンド・停止に使う', t 
   const env = { HOME: dir, PATH: fakeDir + path.delimiter + (process.env.PATH || ''), VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux: wrapper });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux: wrapper });
     holder.command(['list-sessions']);
     holder.disconnect();
-    holder = new TmuxHolder({ env, home: dir, tmux: wrapper });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux: wrapper });
     holder.disconnect();
     assert.equal(stopHolder(holder.socket, wrapper, env), true);
     const calls = fs.readFileSync(log, 'utf8');
@@ -49,10 +49,10 @@ test('既存保持役への接続確認が false のときは制御接続しな�
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     holder.disconnect();
     const calls = [];
-    assert.throws(() => new TmuxHolder({ env, home: dir, tmux, verifyAttach: info => { calls.push(info); return false; } }), { code: 'HOLDER_VERIFICATION_FAILED' });
+    assert.throws(() => new TmuxHolder({ presence: 'absent', env, home: dir, tmux, verifyAttach: info => { calls.push(info); return false; } }), { code: 'HOLDER_VERIFICATION_FAILED' });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].stage, 'attach');
     assert.equal(calls[0].socket, holder.socket);
@@ -97,7 +97,15 @@ test('古い tmux は保持役の実行ディレクトリを作らずに拒否�
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('保持役の初期化失敗後は次のペインで再試行せず、接続停止後は再生成する', () => {
+// 本体の接続の状態の部品を、テストの保持役で組み立てる。presence は、残っているサーバーの調べ方の差し替え。
+function connectionFor(context, presence = () => 'absent') {
+  return require('../utils/paneHolderConnection').createHolderConnection({
+    getHolder: () => context.tmuxHolder, setHolder: holder => { context.tmuxHolder = holder; }, create: () => new context.TmuxHolder(), socket: () => '/tmp/holder/tmux.sock',
+    holder: { isHolderSocketReady: () => false, serverEnvironment: env => env, recoverHolderSocket: async () => false, holderServerPresence: async () => presence() },
+  });
+}
+
+test('保持役の初期化失敗後は次のペインで再試行せず、接続停止後は再生成する', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const start = source.indexOf("    if (tmuxHolder && !tmuxHolder.active) tmuxHolder = null;", source.indexOf('function createTerminalPane('));
   const end = source.indexOf('    if (tmuxHolder) {', start);
@@ -105,22 +113,30 @@ test('保持役の初期化失敗後は次のペインで再試行せず、接�
   const attempts = [];
   const warnings = [];
   const context = {
-    tmuxHolder: null, tmuxUnavailable: false, PANE_HOLDER: 'tmux',
+    tmuxHolder: null, PANE_HOLDER: 'tmux',
     TmuxHolder: class { constructor() { attempts.push(1); throw new Error('socket is in use'); } },
     path, RESOURCE_ROOT: '/tmp', process: { env: { VK_TERMINALS_HOLDER_RUN_DIR: '/tmp/holder' } },
     os, LOG_PREFIX: 'test', console: { warn: message => warnings.push(message) },
-    holderOptions: () => ({}), holderFailure: () => {},
+    holderOptions: () => ({}), holderFailure: () => {}, holderSocketPath: () => '/tmp/holder/tmux.sock',
   };
-  const initialize = () => vm.runInNewContext(source.slice(start, end), context);
-  initialize();
-  initialize();
+  context.holderConnection = connectionFor(context);
+  const initialize = () => context.holderConnection.whenReady(() => vm.runInNewContext(source.slice(start, end), context));
+  await initialize();
+  await initialize();
   assert.equal(attempts.length, 1);
   assert.equal(warnings.length, 1);
-  assert.equal(context.tmuxUnavailable, true);
-  context.tmuxUnavailable = false;
+  assert.equal(context.holderConnection.unavailable, true);
+  context.holderConnection = connectionFor(context);
   context.tmuxHolder = { active: false };
-  initialize();
+  await initialize();
   assert.equal(attempts.length, 2);
+  // 起動後の接続の失敗でサーバーの有無を確かめられない場合は、node-pty へ固定せず、次の接続は周期の処理が応答を確かめてから行う。
+  context.tmuxHolder = null;
+  context.holderConnection = connectionFor(context, () => 'unconfirmed');
+  await initialize();
+  await initialize();
+  assert.equal(attempts.length, 3); // 応答を確かめるまで、次の作成では接続しない
+  assert.equal(context.holderConnection.unavailable, false);
 });
 
 test('復元で保持役を生成できない場合だけ、次の生成を止める', async () => {
@@ -128,15 +144,15 @@ test('復元で保持役を生成できない場合だけ、次の生成を止�
   const start = source.indexOf("ipcMain.handle('terminal:restore', async (event) => {");
   const end = source.indexOf('  const live = new Map(', start);
   assert.ok(start !== -1 && end > start);
-  for (const failure of ['constructor', 'metadata']) {
+  for (const failure of ['constructor', 'unconfirmed', 'metadata']) {
     let handler;
     const context = {
       ipcMain: { handle: (_name, callback) => { handler = callback; } },
-      reattachLivePanes: false, restoreAttempted: false, PANE_HOLDER: 'tmux', SETUP_SHELL: null, tmuxUnavailable: false,
+      reattachLivePanes: false, restoreAttempted: false, PANE_HOLDER: 'tmux', SETUP_SHELL: null,
       tmuxHolder: null, RESOURCE_ROOT: '/tmp', path, os, process: { env: {} },
       TmuxHolder: class {
         constructor() {
-          if (failure === 'constructor') throw new Error('tmux unavailable');
+          if (failure !== 'metadata') throw new Error('tmux unavailable');
           this.socket = '/tmp/holder.sock';
         }
         listPanes() { throw new Error('metadata unavailable'); }
@@ -145,11 +161,12 @@ test('復元で保持役を生成できない場合だけ、次の生成を止�
       fallbackHolderMetadata: () => ({ panes: [] }),
       hasRecentHolderMetadata: () => false,
       LOG_PREFIX: 'test', console: { warn: () => {} },
-      holderOptions: () => ({}), holderFailure: () => {}, EMBEDDED_OPTIONS: null,
+      holderOptions: () => ({}), holderFailure: () => {}, EMBEDDED_OPTIONS: null, holderSocketPath: () => '/tmp/holder/tmux.sock',
     };
+    context.holderConnection = connectionFor(context, () => (failure === 'unconfirmed' ? 'unconfirmed' : 'absent'));
     vm.runInNewContext(source.slice(start, end) + '\n});', context);
     await handler();
-    assert.equal(context.tmuxUnavailable, failure === 'constructor', failure);
+    assert.equal(context.holderConnection.unavailable, failure === 'constructor', failure);
   }
 });
 
@@ -318,7 +335,7 @@ test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さ�
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir, VK915_DUMMY_SECRET: 'secret' };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     assert.throws(() => isSafeSocketPresent(holder.socket, fs, process.getuid() + 1));
     const injectedFile = path.join(dir, 'injected');
     const dangerousValue = `a\n"; touch ${injectedFile}; #`;
@@ -385,7 +402,7 @@ test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さ�
     holder.close();
     fs.writeFileSync(path.join(dir, 'tmux.lock'), '99999999', { mode: 0o600 });
     fs.writeFileSync(path.join(dir, 'pane-123-0123456789abcdef.sh'), 'stale', { mode: 0o600 });
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     assert.equal(fs.existsSync(path.join(dir, 'tmux.lock')), false);
     assert.equal(fs.existsSync(path.join(dir, 'pane-123-0123456789abcdef.sh')), false);
     assert.ok(holder.active);
@@ -462,8 +479,8 @@ test('接続中のクライアントがいる保持役には再接続しない',
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
-    assert.throws(() => new TmuxHolder({ env, home: dir, tmux }), /tmux holder socket is in use/);
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
+    assert.throws(() => new TmuxHolder({ presence: 'absent', env, home: dir, tmux }), /tmux holder socket is in use/);
   } finally {
     try { if (holder) stopHolder(holder.socket, tmux, env); } catch (_) {}
     holder?.disconnect();
@@ -481,7 +498,7 @@ test('保持役停止後も別ソケットの tmux サーバーは動く', t => 
   let holder;
   const otherSocket = path.join(second, 'other.sock');
   try {
-    holder = new TmuxHolder({ env, home: first, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: first, tmux });
     execFileSync(tmux, ['-S', otherSocket, 'new-session', '-d', '-s', 'other'], { env });
     assert.equal(stopHolder(holder.socket, tmux, env), true);
     assert.match(execFileSync(tmux, ['-S', otherSocket, 'list-sessions'], { env, encoding: 'utf8' }), /other/);
@@ -501,10 +518,10 @@ test('tmux 実物: 切断後に同じペインと番号へ再接続する', asyn
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env, termId: '7' });
     holder.disconnect();
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     assert.equal(holder.reattached, true);
     assert.equal(holder.listPanes().find(item => item.paneId === pane.paneId)?.termId, '7');
     const second = holder.createPane({ shell: '/bin/sh', cwd: dir, env, termId: '8' });
@@ -558,7 +575,7 @@ test('tmux 実物: 画面サイズへ合わせた後の履歴とカーソルを�
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env, termId: '7', cols: 60, rows: 37 });
     pane.write("i=1; while [ $i -le 45 ]; do printf 'line-%s\\n' $i; i=$((i+1)); done; printf 'あいうえお\\n'\r");
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -654,7 +671,7 @@ test('復元確認は未追跡ペインの採番や書換えより前で、拒�
   assert.ok(loop.indexOf('verifyHolder(') < loop.indexOf("tmuxHolder.command(['set-option'"));
   assert.match(loop, /rejectedPaneIds\.add\(identity\.paneId\); blockHolderPaneCreation/);
   const creation = source.slice(source.indexOf('function createTerminalPane('), source.indexOf('function createTerminalPane(') + 10000);
-  assert.ok(creation.indexOf('if (holderPaneCreationBlocked) throw holderPaneCreationBlockedError()') < creation.indexOf('new TmuxHolder(holderOptions())'));
+  assert.ok(creation.indexOf('if (holderPaneCreationBlocked) throw holderPaneCreationBlockedError()') < creation.indexOf('holderConnection.open()'));
   assert.ok(creation.indexOf('if (holderPaneCreationBlocked) throw holderPaneCreationBlockedError()') < creation.indexOf('pty.spawn(shell'));
 });
 
@@ -674,8 +691,8 @@ test('ペイン単位の復元確認失敗は接続せず、警告を返す', ()
 test('接続停止後の再生成で確認失敗したら node-pty に進まない', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const create = source.slice(source.indexOf('function createTerminalPane('), source.indexOf("ipcMain.handle('terminal:split'"));
-  assert.ok(create.indexOf('if (tmuxHolder && !tmuxHolder.active) tmuxHolder = null;') < create.indexOf('new TmuxHolder(holderOptions())'));
-  assert.ok(create.indexOf('holderFailure(error, path.join(') < create.indexOf('if (!ptyProcess) ptyProcess = pty.spawn('));
+  assert.ok(create.indexOf('if (tmuxHolder && !tmuxHolder.active) tmuxHolder = null;') < create.indexOf('holderConnection.open()'));
+  assert.ok(create.indexOf('holderFailure(error, holderSocketPath())') < create.indexOf('if (!ptyProcess) ptyProcess = pty.spawn('));
   const failure = source.slice(source.indexOf('function holderFailure('), source.indexOf('let tmuxHolder ='));
   assert.ok(failure.indexOf("error.code === 'HOLDER_VERIFICATION_FAILED'") < failure.indexOf("paneHolderFallback !== 'error'"));
 });
@@ -782,4 +799,87 @@ test('定義の無い常駐ペインを手放す処理を揃える: setResidentT
   failing = true;
   assert.throws(() => again.setResidentToken(null), /tmux failed/);
   assert.equal(again.residentToken, null); // アプリ内では手放したものとして扱う
+});
+
+const realTmux = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'tmux')).find(file => fs.existsSync(file));
+// 実物の tmux で保持役を作る。同期の照会（command）と非同期の照会（run）の引数を控え、blind の間は識別情報の欄を空にする。
+function observedHolders(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-id-')));
+  const env = { HOME: dir, PATH: process.env.PATH, VK_TERMINALS_HOLDER_RUN_DIR: dir };
+  const { command, run } = TmuxHolder.prototype;
+  const warn = console.warn; console.warn = () => {};
+  const seen = { sync: [], async: [], blind: false };
+  const hide = args => (seen.blind ? args.map(arg => arg.replaceAll('#{pid} #{start_time}', ' ')) : args);
+  TmuxHolder.prototype.command = function (args) { seen.sync.push(args); return command.call(this, hide(args)); };
+  TmuxHolder.prototype.run = function (args, options) { seen.async.push(args); return run.call(this, hide(args), options); };
+  let holder;
+  t.after(() => {
+    TmuxHolder.prototype.command = command; TmuxHolder.prototype.run = run; console.warn = warn;
+    try { stopHolder(holder.socket, realTmux, env); } catch (_) {}
+    try { holder.disconnect(); } catch (_) {}
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const connect = async () => {
+    if (holder) {
+      holder.disconnect();
+      // 前の制御クライアントが離れるまで待つ。
+      const clients = () => command.call(holder, ['list-clients', '-F', '#{client_pid}']).trim();
+      for (let i = 0; i < 250 && clients(); i++) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(clients(), '');
+    }
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux: realTmux });
+    return holder;
+  };
+  const create = (target, termId) => target.createPane({ shell: '/bin/sh', cwd: dir, env: { HOME: dir, PATH: env.PATH, TERM: 'xterm-256color' }, termId });
+  const asked = list => list.filter(args => args[0] === 'display-message').length;
+  return { seen, connect, create, asked };
+}
+
+test('サーバーの識別情報は接続・一覧・作成の応答から控え、単独の照会をしない', { skip: realTmux ? false : 'tmux is unavailable' }, async t => {
+  const { seen, connect, create, asked } = observedHolders(t);
+  let holder = await connect(); // 新設（new-session の応答）
+  const identity = holder.server;
+  assert.ok(identity?.pid > 1 && identity.startTime > 0);
+  const first = create(holder, '1');
+  holder = await connect(); // つなぎ直し（list-sessions の応答）
+  assert.equal(holder.reattached, true);
+  assert.deepEqual(holder.server, identity);
+  holder.server = null;
+  holder.attachPane(holder.listPanes().find(pane => pane.paneId === first.paneId)); // 一覧（list-panes の応答）
+  assert.deepEqual(holder.server, identity);
+  holder.server = null;
+  create(holder, '2'); // 作成（new-window の応答）
+  assert.deepEqual(holder.server, identity);
+  assert.equal(asked(seen.sync) + asked(seen.async), 0);
+});
+
+test('サーバーの識別に失敗しても、接続・2ペインの復元・作成・停止の確認で同期の照会は増えず、ペインを無いとは扱わない', { skip: realTmux ? false : 'tmux is unavailable' }, async t => {
+  const { seen, connect, create, asked } = observedHolders(t);
+  seen.blind = true;
+  let holder = await connect();
+  create(holder, '1'); create(holder, '2');
+  holder = await connect();
+  assert.equal(holder.server, null);
+  const listed = holder.listPanes().filter(pane => pane.termId);
+  assert.equal(listed.length, 2); // 識別できなくても一覧は欠けない
+  const panes = listed.map(pane => holder.attachPane(pane));
+  create(holder, '3');
+  const stops = [holder.hasPane({ paneId: '%999', pid: 1 }), holder.hasPane(panes[0])];
+  assert.deepEqual((await Promise.allSettled(stops)).map(result => result.status), ['rejected', 'rejected']); // 「無い」（false）を返さない
+  assert.equal(asked(seen.sync), 0);
+  assert.equal(asked(seen.async), 1); // 同時の確認は、1件の照会を共有する
+  seen.blind = false;
+  assert.equal(await holder.hasPane(panes[0]), true);
+  assert.notEqual(holder.server, null);
+  await holder.killPaneConfirmed(panes[0]);
+  assert.equal(asked(seen.sync), 0);
+});
+
+test('tmux サーバーの終了は、プロセスが無いと確かめられたときだけ認める', async () => {
+  const { serverProcessEnded } = require('../utils/paneHolder');
+  assert.equal(await serverProcessEnded({ pid: process.pid, startTime: Math.floor(Date.now() / 1000) }), false);
+  const { spawnSync } = require('node:child_process');
+  const ended = spawnSync(process.execPath, ['-e', '']).pid;
+  assert.equal(await serverProcessEnded({ pid: ended, startTime: 1 }), true);
+  assert.equal(await serverProcessEnded(null), false);
 });

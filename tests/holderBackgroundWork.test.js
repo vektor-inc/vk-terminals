@@ -446,7 +446,7 @@ test('保持役の結び付け成功時と設定が無い場合の値を維持�
 
 function runFinalize(settings) {
   const discarded = [];
-  const context = { backgroundSettings: settings, backgroundWork: { delete() {} }, stopWidgetWatcher() {}, clearInterval() {}, backgroundWorkTimer: null, fs: { unlinkSync() {} }, STATE_FILE: '', httpServer: null, agentLifecycles: { close: async () => {} }, internalBrowser: null, console, LOG_PREFIX: '' };
+  const context = { backgroundSettings: settings, backgroundWork: { delete() {} }, stopWidgetWatcher() {}, clearInterval() {}, backgroundWorkTimer: null, holderRetryTimer: null, fs: { unlinkSync() {} }, STATE_FILE: '', httpServer: null, agentLifecycles: { close: async () => {} }, internalBrowser: null, console, LOG_PREFIX: '' };
   for (const [id, prepared] of settings) prepared.discard = () => discarded.push(id);
   vm.createContext(context);
   vm.runInContext(loadMainFunctions(), context);
@@ -488,7 +488,7 @@ test('tmux 実物: 秘密でない値（フォルダ名と世代番号）だけ�
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env, termId: '7' });
     assert.deepEqual(holder.listPanes().find(item => item.paneId === pane.paneId), { paneId: pane.paneId, pid: pane.pid, windowId: pane.windowId, termId: '7', backgroundWorkDir: null, agentGeneration: null, residentToken: null });
     holder.setBackgroundWorkValues(pane.windowId, { backgroundWorkDir: 'background-work-abc123', agentGeneration: 3 });

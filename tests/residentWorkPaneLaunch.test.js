@@ -96,7 +96,7 @@ test('保持役が利用不能なら復元完了として枠を解放しない',
   for (const [holder, unavailable, expected] of [['tmux', true, 0], ['none', false, 1]]) {
     let completed = 0, restore;
     const context = vm.createContext({ ipcMain: { handle: (_name, fn) => { restore = fn; } }, reattachLivePanes: false, SETUP_SHELL: false, restoreAttempted: false,
-      PANE_HOLDER: holder, tmuxUnavailable: unavailable, residentWorkPanes: { finishRestoration: () => completed++ } });
+      PANE_HOLDER: holder, holderConnection: { unavailable }, residentWorkPanes: { finishRestoration: () => completed++ } });
     vm.runInContext(source.slice(start, end), context);
     await restore({}); assert.equal(completed, expected);
   }

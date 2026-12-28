@@ -1420,7 +1420,8 @@ test('アプリの終了中に定義だけが消えた起動では、ペイン�
     const target = await expectOrphanPaneStaysNormal(win);
     await expect(target).toHaveCount(1);
     // 記録と起動票だけが片付く（起動時の掃除）。
-    await expect.poll(() => fs.readdirSync(recordDir).filter(name => /\.(json|launch)$/.test(name)).length, { timeout: 20000 }).toBe(0);
+    // stops.json は接続先の控えのため、数に含めない。
+    await expect.poll(() => fs.readdirSync(recordDir).filter(name => name !== 'stops.json' && /\.(json|launch)$/.test(name)).length, { timeout: 20000 }).toBe(0);
     const pid = readLaunches(tmpHome).at(-1).pid;
     // 周期の確認（2 秒ごと）を数回またぐ間も、ペインと CLI は残る。
     const started = Date.now();

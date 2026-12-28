@@ -885,7 +885,7 @@ test('返事: 宛先が停止中なら記録だけされ、届かなかったこ
   assert.equal((await f.json(`thread?id=${f.thread}`)).previewRev, previewRev);
   assert.equal((await f.reply({ text: '@ミナト はい' })).status, 200);
   const data = await f.json(`thread?id=${f.thread}`);
-  assert.deepEqual(data.messages[1].notes, ['@ミナト は停止中のため届いていません']);
+  assert.deepEqual(data.messages[1].notes, ['@ミナト は停止の指示を出したため届いていません']);
   assert.equal(data.agents[0].stopped, true);
 });
 

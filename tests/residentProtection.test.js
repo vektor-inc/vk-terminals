@@ -139,7 +139,12 @@ function handOffWiring({ ptys, owned = new Set(), directory, definitions = [], p
   } else context.residentAdapter = null;
   context.notified = [];
   context.handedOff = [];
-  const wiring = ['function notifyResidentState', 'function announceDemotedResidentPanes', 'function releaseUnownedResidentPanes', 'function recordResidentDefinitionsRead', 'function reconcileResidents', 'function residentMarks']
+  context.residentPaneHandover = require('../utils/residentPaneHandover').createResidentPaneHandover({
+    getPty: id => ptys.get(id), ledger: require('../utils/residentPaneStop').createResidentPaneStop(),
+    reattach: async () => {}, announce: (ids, cause) => context.announceDemotedResidentPanes(ids, cause), notifyUnconfirmed() {},
+  });
+  context.residentPaneStop = require('../utils/residentPaneStop').createResidentPaneStop();
+  const wiring = ['function notifyResidentState', 'function announceDemotedResidentPanes', 'function recordDeferredPane', 'function releaseUnownedResidentPanes', 'function recordResidentDefinitionsRead', 'function reconcileResidents', 'function residentMarks']
     .map(marker => braceBlock(source, marker)).join('\n');
   vm.runInNewContext('var residentDefinitionsUnreadable = false;', context);
   vm.runInNewContext(wiring, context);

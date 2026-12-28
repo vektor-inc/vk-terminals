@@ -626,7 +626,7 @@
           recipientNodes.set(agent.id, node);
         }
         const pressed = M.hasRecipient(input.value, agent.name, agents);
-        setText(node.nameLabel, `@${agent.name}`); setText(node.stateLabel, agent.stopped ? '（停止中）' : '');
+        setText(node.nameLabel, `@${agent.name}`); setText(node.stateLabel, stoppedLabel(agent));
         node.title = `@${agent.name}`;
         node.setAttribute('aria-pressed', pressed ? 'true' : 'false');
         node.setAttribute('aria-disabled', (agent.stopped && !pressed) || input.readOnly ? 'true' : 'false');
@@ -1190,17 +1190,23 @@
     function focusVisible() { fallbackTarget().focus(); }
     // 改名は最新の定義に揃え、削除・読み取り失敗では押したカードを使う。
     function currentCardAgent() { return agents.find(a => a.id === cardAgent?.id) || cardAgent; }
+    function stoppedLabel(agent) { return agent.stopped ? agent.stopUnconfirmed ? '（停止未確認）' : '（停止中）' : ''; }
     function renderCardContext() {
       const agent = currentCardAgent();
       const state = agentStates.get(agent?.id);
-      const problem = selected === null && agent && ['stopped', 'error'].includes(state?.status);
+      const problem = selected === null && agent && ['stopping', 'stopped', 'error'].includes(state?.status);
       const operation = state?.roomOperation;
       const focusedAction = cardStatus.contains(document.activeElement) ? document.activeElement.dataset.roomAction : null;
-      const key = JSON.stringify([selected, agent?.id, agent?.name, state?.status, state?.error, state?.roomBlocked, operation, state?.roomFailure, state?.roomPane]);
+      const key = JSON.stringify([selected, agent?.id, agent?.name, state?.status, state?.reason, state?.error, state?.roomBlocked, operation, state?.roomFailure, state?.roomPane]);
       setHidden(cardStatus, !problem);
       updateContent(cardStatus, key, () => {
         if (!problem) return [];
-        const nodes = [el('p', '', `${agent.name}は${state.status === 'stopped' ? '停止中です。再開してから送ってください。' : `異常で止まっています。${state.error || ''}${state.roomPane ? 'ペインで原因を確かめてください。' : ''}`}`)];
+        const check = state.roomPane ? 'ペインで原因を確かめてください。' : '';
+        // 停止やペインの終了を確かめられていない異常には、「止まって」を付けない。
+        const unconfirmed = ['stop-failed', 'pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable', 'restore-failed', 'duplicate-panes'].includes(state.reason);
+        const nodes = [el('p', '', state.status === 'stopping' ? `${agent.name}は停止できたか確認しています。終わるまで待つか、再開してから送ってください。`
+          : state.status === 'stopped' ? `${agent.name}は停止中です。再開してから送ってください。`
+          : unconfirmed ? `${agent.name}: ${state.error || ''}${check}` : `${agent.name}は異常で止まっています。${state.error || ''}${check}`)];
         // 停止の応答待ちを、再開中と誤って案内しない。
         const resume = button(operation === 'resume' ? '再開しています…' : operation === 'stop' ? '停止しています…' : `${agent.name}を再開`, () => { if (!state.roomBlocked && !operation) onResume(agent.id); });
         resume.dataset.roomAction = 'resume';
@@ -1425,7 +1431,7 @@
       optionIndex = options.findIndex(agent => agent.id === activeId && !agent.stopped);
       if (optionIndex < 0) optionIndex = M.nextCandidate(options, -1, 1);
       suggestionList.replaceChildren(...options.map((agent, index) => {
-        const node = el('div', '', agent.name + (agent.stopped ? '（停止中）' : '')); node.id = `resident-room-option-${index}`;
+        const node = el('div', '', agent.name + stoppedLabel(agent)); node.id = `resident-room-option-${index}`;
         node.setAttribute('role', 'option'); node.setAttribute('aria-disabled', agent.stopped ? 'true' : 'false');
         node.addEventListener('mousedown', event => event.preventDefault()); node.addEventListener('click', () => insertOption(index));
         node.addEventListener('mouseenter', () => { if (!agent.stopped) { optionIndex = index; highlightOption(); } }); return node;
@@ -1492,12 +1498,17 @@
       syncSidebar({ body, summary, definitions, availability, states }) {
         agentStates = states;
         sidebarBody = body; sidebarSummary = summary; supported = availability.supported === true;
-        const previousAgents = JSON.stringify(agents.map(({ id, name, stopped }) => [id, name, stopped]));
-        agents = definitions.map(a => ({ ...a, stopped: states.get(a.id)?.status === 'stopped' || states.get(a.id)?.stopped === true }));
+        const recipientKey = () => JSON.stringify(agents.map(({ id, name, stopped, stopUnconfirmed }) => [id, name, stopped, stopUnconfirmed]));
+        const previousAgents = recipientKey();
+        agents = definitions.map(a => {
+          const state = states.get(a.id);
+          // stopped は発言を届けないかの判定、stopUnconfirmed は表示の出し分け（停止を求めたが、確かめられていない）。
+          return { ...a, stopped: state?.status === 'stopped' || state?.stopped === true, stopUnconfirmed: state?.stopped === true && state.status !== 'stopped' };
+        });
         syncSidebar();
         renderCardContext();
         renderRecipients();
-        if (previousAgents !== JSON.stringify(agents.map(({ id, name, stopped }) => [id, name, stopped]))) requestRefresh();
+        if (previousAgents !== recipientKey()) requestRefresh();
         if (!suggestionList.hidden) updateOptions();
       },
       openMessage({ threadId, seq }) { select(threadId); targetSeq = seq; },

@@ -379,7 +379,7 @@ test('tmux 実物: 代替画面のペインは、画面の行だけを別に取�
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env, termId: '7', cols: 40, rows: 6 });
     pane.write("i=1; while [ $i -le 12 ]; do printf 'normal-%s\\n' $i; i=$((i+1)); done; printf '\\033[?1049h\\033[2J\\033[1;1HALT-TOP\\033[6;1HALT-BOTTOM'\r");
     await new Promise(resolve => setTimeout(resolve, 500));

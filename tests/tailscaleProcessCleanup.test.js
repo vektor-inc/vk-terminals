@@ -88,6 +88,7 @@ for (const wrapper of [false, true]) {
           ptyShutdownGate: { state: 'idle', markShuttingDown() {} },
           cleanupPtys: async () => {},
           internalBrowser: null,
+          saveStopRecordsBeforeExit: () => {},
           LOG_PREFIX: 'test',
           console,
         });

@@ -92,8 +92,9 @@ async function restoring(saved, during) {
   const f = main();
   f.context.ptys.clear();
   Object.assign(f.context, {
-    reattachLivePanes: false, restoreAttempted: false, SETUP_SHELL: null, tmuxUnavailable: false, path: require('node:path'), os: require('node:os'),
+    reattachLivePanes: false, restoreAttempted: false, SETUP_SHELL: null, path: require('node:path'), os: require('node:os'),
     process: { env: {} }, console, LOG_PREFIX: 'test', EMBEDDED_OPTIONS: null, HOLDER_TMUX: 'tmux', nextId: 1, firstTerminalCreated: false, restoredPaneCount: 0,
+    holderConnection: { attach: async () => {} }, holderSocketPath: () => '/tmp/holder.sock',
     TmuxHolder: class {}, holderOptions: () => ({}), residentMarks: () => ({}), residentWorkPanes: { finishRestoration() {} }, verifyHolder: () => true,
     resolveHolderPaneAgent: () => ({ hasAgent: false, generation: 1, engine: 'claude' }), missingSavedPaneCount: () => 0,
     registerTerminalProcess: (id, pane) => f.context.ptys.set(id, pane),

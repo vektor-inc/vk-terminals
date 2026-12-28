@@ -77,6 +77,9 @@
     "no-agents": { notes: [el("p", "mroom-foot-hint", NO_AGENTS)], draft: "書いた文は残っています。常駐エージェントを追加すると表示されます。" },
     "all-stopped": { notes: [el("p", "mroom-foot-hint", NO_AGENTS),
       el("p", "mroom-foot-hint", "常駐エージェントはすべて停止中です。再開は、パソコンの VK Terminals からできます。")],
+      draft: "書いた文は残っています。常駐エージェントを再開すると表示されます。" },
+    "all-stop-unconfirmed": { notes: [el("p", "mroom-foot-hint", NO_AGENTS),
+      el("p", "mroom-foot-hint", "すべての常駐エージェントに停止の指示を出しています。停止を確認できていないものがあります。パソコンの VK Terminals で確認してください。")],
       draft: "書いた文は残っています。常駐エージェントを再開すると表示されます。" }
   };
   var draftNote = el("p", "mroom-foot-hint");
@@ -598,7 +601,7 @@
     return box;
   }
 
-  var REPLY_TEXT = { answered: "返事済み", paused: "常駐エージェントは停止中です", ended: "返事の受け付けは終了しました" };
+  var REPLY_TEXT = { answered: "返事済み", paused: "常駐の再開後に返事を受け付けます", ended: "返事の受け付けは終了しました" };
 
   // ─── 返事の入力欄と操作 ───────────────────────────────────────────────────
   function canWrite(current) {

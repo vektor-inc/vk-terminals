@@ -57,6 +57,8 @@ test('一度も開いていない格納ペインの出力を描画せず、開�
       const lines = Array.from({ length: 10000 }, (_, index) => `line-${index} ABCDEFG abcdefg 0123456789\r\n`).join('')
       term.write(lines + 'hidden-latest', resolve)
     }), paneId)
+    // 選択更新は次のフレームに予約されるため、格納したまま実行を待ってから数える。
+    await win.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     expect(await win.evaluate(() => window.renderPauseCounts)).toEqual({ rows: 0, measure: 0 })
 
     // 格納カードを開くと、バッファの最終行まで実際の DOM に現れる。

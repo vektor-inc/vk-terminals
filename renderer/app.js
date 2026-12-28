@@ -6726,8 +6726,34 @@ function discardDemotedPane(paneId) {
   document.querySelector(`.stash-item[data-id="${paneId}"]`)?.remove();
 }
 
+// 引き渡しの配置の前に控える、いまの表示。返す関数は、その状態（並び・格子の比率・表示モード・選んだペイン・フォーカス）へ戻して描き直す。
+function capturePaneScreen() {
+  const copy = value => (Array.isArray(value) ? value.slice() : value);
+  const copyState = state => state && Object.fromEntries(Object.entries(state).map(([key, value]) => [key, copy(value)]));
+  const { order, stashOrder, colFr, rowFr } = tree;
+  const saved = { order: copy(order), stashOrder: copy(stashOrder), colFr: copy(colFr), rowFr: copy(rowFr) };
+  const view = paneFocusMode;
+  const viewState = copyState(view);
+  const wide = internalBrowserWide;
+  const wideState = copyState(wide);
+  const focusedPane = focusedPaneId;
+  const xtermOpen = Object.entries(terminals).map(([id, t]) => [id, t.stashXtermOpen]);
+  const focused = captureRenderFocus();
+  return () => {
+    Object.assign(tree, saved);
+    paneFocusMode = view && Object.assign(view, viewState);
+    internalBrowserWide = wide && Object.assign(wide, wideState);
+    focusedPaneId = focusedPane;
+    for (const [id, open] of xtermOpen) if (terminals[id]) terminals[id].stashXtermOpen = open;
+    render();
+    if (focused && document.activeElement !== focused.element) document.activeElement?.blur?.();
+    restoreRenderFocus(focused);
+    requestAnimationFrame(() => fitAll());
+  };
+}
+
 // 端末のあるペインを通常ペインの並びへ置いて描く。表示中の常駐だったときは、先に「しまう」と同じ流れを通す。
-// 描画まで終われば true。失敗したら、常駐の印と並びを戻し、今回作った端末は片付ける。
+// 描画まで終われば true。失敗したら、常駐の印と表示を配置の前へ戻し、今回作った端末は片付ける。
 function showDemotedPane(paneId, { created }) {
   // 変換が始まっていたら描かない。作った端末は片付けて、次の引き渡しでやり直す。
   if (workPaneCompositionActive) {
@@ -6743,6 +6769,7 @@ function showDemotedPane(paneId, { created }) {
   // 行き先はこの関数で決める（入力していたペインへ戻す、または失われたときだけ行き先へ移す）。しまう側では動かさない。
   let hiddenAgentId = null;
   let hidden = false;
+  const restoreScreen = capturePaneScreen();
   try {
     if (wasResident && isResidentShown(paneId)) {
       hidden = true;
@@ -6756,11 +6783,11 @@ function showDemotedPane(paneId, { created }) {
   } catch (error) {
     console.warn('Resident pane could not be shown:', error);
     if (created) discardDemotedPane(paneId);
-    else {
-      removeFromPaneLayout(paneId);
-      t.resident = wasResident;
-    }
-    try { render(); } catch (renderError) { console.warn('Resident pane layout could not be restored:', renderError); }
+    else t.resident = wasResident;
+    try {
+      restoreScreen();
+      if (!created) updatePaneCloseLock(paneId);
+    } catch (restoreError) { console.warn('Resident pane layout could not be restored:', restoreError); }
     return false;
   }
   restoreRenderFocus(focusedBefore);

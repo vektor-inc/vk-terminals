@@ -47,7 +47,7 @@ async function restore(t, { saved, live, tickets = [], owned = new Set(), folder
       command(args) { commands.push(args); return ''; }
       attachPane(identity) { return { isTmuxPane: true, windowId: identity.windowId, paneId: identity.paneId, residentToken: identity.residentToken ?? null, beginReplay() {}, replay: null }; }
     },
-    holderOptions: () => ({}), holderFailure: () => {}, hasRecentHolderMetadata: () => false,
+    holderOptions: () => ({}), holderFailure: () => {}, hasRecentHolderMetadata: () => false, holderSocketPath: () => '/tmp/holder.sock',
     readPaneMetadata: () => ({ panes: saved, order: [] }), fallbackHolderMetadata: () => ({ panes: [] }),
     verifyHolder: () => true, blockHolderPaneCreation: () => {},
     resolveHolderPaneAgent, chooseUntrackedPaneIdentity, missingSavedPaneCount,
@@ -56,6 +56,7 @@ async function restore(t, { saved, live, tickets = [], owned = new Set(), folder
     normalizeHolderPane: (pane, tmuxPaneId) => ({ paneId: pane.paneId, termId: String(pane.termId), tmuxPaneId, cwd: pane.cwd || '' }),
     restoreHolderBackgroundWork: async () => {}, withAcceptedWaiting: layout => layout, restoredPaneCount: 0, firstTerminalCreated: false,
   };
+  context.holderConnection = { prepare: async () => true, open() { context.tmuxHolder ||= new context.TmuxHolder(); } };
   vm.runInNewContext(wiring, context);
   vm.runInNewContext(source.slice(start, end), context);
   const result = await handler({ sender: null });

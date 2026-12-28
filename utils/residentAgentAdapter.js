@@ -45,20 +45,6 @@ function ticketKeys(directory) {
   }
   return keys;
 }
-/** 起動票に控えた、常駐のペインを持つ tmux サーバーの識別情報の一覧。読めない起動票は除く。 */
-function readHolderServers(directory) {
-  const servers = [];
-  const folder = path.join(directory, 'resident-agents');
-  let names = [];
-  try { names = fs.readdirSync(folder); } catch { return servers; }
-  for (const name of names.filter(item => TICKET_NAME.test(item))) {
-    try {
-      const server = readPrivateJson(path.join(folder, name))?.holderServer;
-      if (Number.isInteger(server?.pid) && Number.isInteger(server.startTime)) servers.push(server);
-    } catch (error) { console.warn('Resident launch ticket:', error.message); }
-  }
-  return servers;
-}
 /**
  * 常駐ペインか。有効な形式の residentToken を持ち、resident-agents フォルダに `<鍵>-<そのトークン>.launch` の名前の起動票があり、
  * その鍵が今の定義（definitionIds）のどれかに一致する。起動票の中身・運用記録は見ない。
@@ -139,7 +125,7 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
-function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
+function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, defer = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
@@ -181,7 +167,24 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try { paneAccess?.revoke(token); } catch (error) { console.warn('Resident pane access revoke:', error.message); }
     removeQuietly(file, file + '.result', file + '.log', accessFileOf(file));
   };
+  // 終了を確かめていない配下の控えは、起動票より先に調べる。控えがあり、起動票から引き継げないときは、停止の確認だけを引き継ぐ。
   async function restore(record) {
+    const token = record.ownerToken;
+    const held = isValidConversationId(token) ? pendingStop(token) : null;
+    if (!held) return restoreOwned(record);
+    if (getPty(held)) {
+      try {
+        const restored = await restoreOwned(record);
+        if (restored) return restored;
+      } catch (error) {
+        if (error.reason === 'duplicate-panes') throw error;
+        console.warn('Resident restore:', error.message);
+      }
+    }
+    own(held, { token, file: launchFile(dataDirectory, record.id, token), id: record.id, unverified: true });
+    return { token, termId: held, stopPending: true };
+  }
+  async function restoreOwned(record) {
     const candidates = [];
     const unverified = []; // 起動票の名前は合うのに、中身を確かめられないペイン。
     for (const [id, pane] of listPtys()) {
@@ -226,11 +229,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       own(found.termId, { token, file: launchFile(dataDirectory, record.id, token), id: record.id, unverified: true });
       throw Object.assign(residentError('restore-failed', 'The resident pane is not listed'), { matchedToken: token });
     }
-    // ペインは消えたが、終了を確かめていない配下が残っている。停止の確認を続けられるよう、控えたペインで引き継ぐ。
-    const termId = pendingStop(token);
-    if (!termId) return null;
-    if (!matched) throw residentError('pane-unconfirmed', 'Resident processes are not confirmed to have stopped');
-    return restoreMatched(record, { ...matched, id: termId });
+    return null;
   }
   // そのペインがある tmux サーバーの識別情報を起動票へ控える。次の起動で、照会できないサーバーを見分ける。
   function rememberHolder(file, config, pane) {
@@ -446,6 +445,21 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   function handOff(termIds) {
     return handOffPanes(getPty, termIds, id => { try { paneAccess?.revoke(owners.get(id)?.token); } catch { /* 失効の失敗でも手放しは続ける。持ち主が外れれば、本体側でも失効する。 */ } owners.delete(id); displayedErrors.delete(id); }, isPaneHeld);
   }
+  // 一覧に無いペインの起動票があれば、起動票が消える前に、通常のペインへ戻す相手として控える。控えられなければ例外。
+  function deferUnlisted(id) {
+    const listed = new Set([...listPtys()].map(([, pane]) => pane?.residentToken));
+    const folder = path.join(dataDirectory, 'resident-agents');
+    let names;
+    try { names = fs.readdirSync(folder); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    for (const name of names) {
+      const [, key, token] = TICKET_NAME.exec(name) || [];
+      if (key !== agentKey(id) || listed.has(token)) continue;
+      let server = null;
+      try { server = readPrivateJson(path.join(folder, name))?.holderServer || null; }
+      catch (error) { console.warn('Resident launch ticket:', error.message); }
+      defer(token, server);
+    }
+  }
   // 定義が無くなった常駐の、アダプターが所有しているペインを手放す。
   function forget(id) {
     return handOff([...owners].filter(([, owner]) => owner.id === id).map(([termId]) => termId));
@@ -514,7 +528,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // 引き継ぎ（#731）の読み取り。所有を照合したペインの statusline のファイルと、会話の記録だけを読む。
   const readers = createHandoffReaders();
   const ownedContextFile = record => { const owner = owners.get(record.termId); return owner && owner.token === (record.token || record.ownerToken) ? owner.contextFile || null : null; };
-  return { launch, stop, stopForShutdown, restore, alive, forget, handOff,
+  return { launch, stop, stopForShutdown, restore, alive, forget, deferUnlisted, handOff,
     handoffReaders: {
       measure: async record => readers.measure(record, ownedContextFile(record)),
       canStart: async record => readers.canStart(record),
@@ -584,4 +598,4 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     notify(state) { send('resident-agents:changed', state); },
   };
 }
-module.exports = { createResidentAdapter, isResidentPane, handOffPanes, readHolderServers };
+module.exports = { createResidentAdapter, isResidentPane, handOffPanes };

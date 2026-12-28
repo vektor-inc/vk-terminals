@@ -155,6 +155,64 @@ for (const existing of [true, false]) {
   }
 }
 
+// 常駐を表示中の画面。しまう処理と格納の戻しは実物を使う。
+function shownScreen({ existing }) {
+  const f = screen({ residentHandoff: { noteDisplayChoice() {} }, ResidentPaneView: require('../renderer/residentPaneView'), orderBeforeFocusMode: require('../renderer/paneFocusMode').orderBeforeFocusMode,
+    captureRenderFocus: () => null, restoreRenderFocus() {}, focusAfterResidentHidden() {} });
+  const context = f.context;
+  vm.runInNewContext(['function hideResidentPane', 'function unstashPane', 'function isResidentShown', 'function resetGridSizing']
+    .map(marker => block(renderer, marker)).join('\n'), context);
+  const term = { cols: 80, rows: 24, dispose() {} };
+  context.terminals['pane-a'] = { termId: '1', resident: false, term };
+  context.terminals['pane-b'] = { termId: '2', resident: false, term };
+  context.terminals['pane-shown'] = { termId: existing ? '7' : '6', resident: true, term };
+  context.tree = { order: ['pane-shown'], stashOrder: ['pane-a', 'pane-b'], colFr: null, rowFr: null };
+  context.paneFocusMode = { resident: true, selectedId: 'pane-shown', stashedIds: ['pane-a', 'pane-b'], originalOrder: ['pane-a', 'pane-b'], colFr: [2, 1], rowFr: [1], focusedPaneId: 'pane-b' };
+  context.focusedPaneId = 'pane-shown';
+  return f;
+}
+const screenOf = context => JSON.stringify([context.tree.order, context.tree.stashOrder, context.tree.colFr, context.tree.rowFr, context.paneFocusMode, context.focusedPaneId,
+  Object.entries(context.terminals).map(([id, t]) => [id, t.resident])]);
+
+for (const [where, failAt] of [['しまう途中の描画', 1], ['配置の後の描画', 2]]) {
+  test(`表示中の常駐ペインの引き渡しは、${where}が失敗したら表示を配置の前へ戻して応答しない`, async () => {
+    const f = shownScreen({ existing: true });
+    let renders = 0;
+    f.context.render = () => { if (++renders === failAt) throw new Error('render'); };
+    const before = screenOf(f.context);
+    await f.context.demoteResidentPanes(['7']);
+    assert.ok(renders >= failAt);
+    assert.equal(screenOf(f.context), before);
+    assert.deepEqual(f.sent, []);
+    await f.context.demoteResidentPanes(['7']);
+    assert.equal(f.sent.length, 1);
+  });
+
+  test(`端末を作るペインの引き渡しは、常駐の表示中に${where === 'しまう途中の描画' ? '配置の描画' : '配置の後の閉じる保護の反映'}が失敗しても表示を変えない`, async () => {
+    const f = shownScreen({ existing: false });
+    let failing = true;
+    const fail = () => { const now = failing; failing = false; if (now) throw new Error('fail'); };
+    if (failAt === 1) f.context.render = fail; else f.context.updatePaneCloseLock = fail;
+    const before = screenOf(f.context);
+    await f.context.demoteResidentPanes(['7']);
+    assert.equal(screenOf(f.context), before);
+    assert.deepEqual(f.sent, []);
+  });
+}
+
+for (const existing of [true, false]) {
+  test(`${existing ? '端末のある' : '端末を作る'}ペインの配置の後で失敗しても、グリッドの手動の行と列の比率を保つ`, async () => {
+    const f = screen();
+    vm.runInNewContext(block(renderer, 'function resetGridSizing'), f.context);
+    if (existing) f.context.terminals['pane-1'] = { termId: '7', resident: true, term: { cols: 80, rows: 24, dispose() {} } };
+    f.context.tree = { order: ['x', 'y'], stashOrder: [], colFr: [3, 1], rowFr: [2] };
+    let failing = true;
+    f.context.render = () => { const now = failing; failing = false; if (now) throw new Error('render'); };
+    await f.context.demoteResidentPanes(['7']);
+    assert.equal(JSON.stringify(f.context.tree), JSON.stringify({ order: ['x', 'y'], stashOrder: [], colFr: [3, 1], rowFr: [2] }));
+  });
+}
+
 test('描画が終わるまで応答せず、変換の途中は描き直さない', async () => {
   const order = [];
   const f = screen();
@@ -209,6 +267,9 @@ test('制御クライアントが落ちて一覧から外れたペインを、�
     try { current.disconnect(); } catch (_) {}
     fs.rmSync(dir, { recursive: true, force: true });
   });
+  context.holderConnection = require('../utils/paneHolderConnection').createHolderConnection({
+    getHolder: () => context.tmuxHolder, setHolder: value => { context.tmuxHolder = value; }, create: options => new TmuxHolder({ ...context.holderOptions(), ...options }),
+    socket: () => holder.socket, env, tmux });
   vm.runInNewContext(block(main, 'function reattachHeldPane'), context);
   const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env: { HOME: dir, PATH: env.PATH, TERM: 'xterm-256color' }, termId: '7' });
   // ウィンドウを残したまま、制御クライアントだけを落とす。

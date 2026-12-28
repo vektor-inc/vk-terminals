@@ -280,12 +280,9 @@ async function stopAgentChildren(shellPid, dependencies, options = {}) {
       && (!verifyRoot || ([startedAtByPid.get(rootPid), options.rootStartedAt].every(value => Number.isFinite(Date.parse(value)))
         && isSameProcessStart(startedAtByPid.get(rootPid), options.rootStartedAt, lstartToleranceMs)));
     if (rootAlive) {
-      const known = targets.size;
       for (const pid of collectDescendantPids(rootPid, childrenByParent)) {
         if (!targets.has(pid)) targets.set(pid, startedAtByPid.get(pid));
       }
-      // 対象が増えたら、終了シグナルを送る前に呼び出し側へ知らせる。
-      if (targets.size !== known) options.onTargets?.();
     } else if (targets.size === 0) {
       // シェルが見えない初回結果はプロセス表を信用せず、停止成功にはしない。
       if (!livePids.has(rootPid)) throw new Error('failed to read process table');
@@ -305,6 +302,8 @@ async function stopAgentChildren(shellPid, dependencies, options = {}) {
       guardChecked = true;
       if (!dependencies.beforeFirstSignal()) return STOP_GUARDED;
     }
+    // シグナルの直前に毎回、対象を呼び出し側へ知らせる。呼び出し側が保存できなければ例外になり、何も送らない。
+    options.onTargets?.();
     const signal = stopSignalForElapsed(elapsedMs, termGraceMs);
     // 親子の停止順は保証せず、各ポーリングで残っている追跡対象へ同じ信号を送る。
     for (const pid of remaining) {

@@ -122,6 +122,8 @@ const residentPaneHandover = require('./utils/residentPaneHandover').createResid
   announce: (ids, cause) => announceDemotedResidentPanes(ids, cause),
   notifyUnconfirmed: count => { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:pane-unconfirmed', count); },
   stopChildren: id => residentChildStopper(id),
+  isListed: token => [...ptys.values()].some(pane => pane.residentToken === token),
+  locate: entry => locateResidentPane(entry),
 });
 // 控えのある停止（residentPaneStop）へ渡す、配下の終了。
 function residentChildStopper(id) {
@@ -533,10 +535,12 @@ let nextClosePaneRequestId = 1;
 
 // ─── Terminal state & HTTP API ───────────────────────────────────────────────
 const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
-// 前のアプリで終了を確かめられなかった常駐の配下を控えに戻す。控えの番号は、新しいペインに使わない。
+// 前のアプリが保存した控えを戻す（終了を確かめられなかった常駐の配下・引き渡し待ち・tmux サーバー）。控えの番号は、新しいペインに使わない。
 (() => {
   const { readStopRecords, restoredStopPane } = require('./utils/residentPaneStop');
-  for (const record of readStopRecords(DATA_DIR)) {
+  const records = readStopRecords(DATA_DIR);
+  residentPaneStop.load(records);
+  for (const record of records.panes) {
     residentPaneStop.carry(record, restoredStopPane(record, () => tmuxHolder));
     nextId = Math.max(nextId, Number(record.id) + 1);
   }
@@ -599,7 +603,20 @@ const SETUP_SHELL = EMBEDDED_OPTIONS?.setupShell || null;
 const PANE_HOLDER = SETUP_SHELL ? null : resolvePaneHolder({ argv: process.argv, embedded: EMBEDDED_OPTIONS, warn: message => console.warn(`[vk-terminals] ${message}`) });
 const HOLDER_TMUX = EMBEDDED_OPTIONS?.tmuxPath || 'tmux';
 const HOLDER_ENV = { ...process.env, ...EMBEDDED_OPTIONS?.tmuxEnv };
-function holderOptions() { return { tmux: HOLDER_TMUX, env: HOLDER_ENV, verifyAttach: info => verifyHolder(info), config: path.join(RESOURCE_ROOT, 'tmux-holder.conf'), recordedServers: () => require('./utils/residentAgentAdapter').readHolderServers(DATA_DIR) }; }
+function holderOptions() { return { tmux: HOLDER_TMUX, env: HOLDER_ENV, verifyAttach: info => verifyHolder(info), config: path.join(RESOURCE_ROOT, 'tmux-holder.conf'), record: () => residentPaneStop.server() }; }
+function holderSocketPath() { return path.join(process.env.VK_TERMINALS_HOLDER_RUN_DIR || path.join(os.homedir(), '.vk-terminals', 'run'), 'tmux.sock'); }
+// 接続の状態（connected・absent・unconfirmed）は、ここで1つに持つ。unconfirmed の間は新しいサーバーを作らない。
+const holderConnection = require('./utils/paneHolderConnection').createHolderConnection({
+  getHolder: () => tmuxHolder,
+  setHolder: holder => { tmuxHolder = holder; },
+  create: options => new TmuxHolder({ ...holderOptions(), ...options }),
+  socket: () => tmuxHolder?.socket || holderSocketPath(),
+  env: HOLDER_ENV,
+  tmux: HOLDER_TMUX,
+  enabled: () => PANE_HOLDER === 'tmux',
+  record: () => residentPaneStop.server(),
+  onConnect: holder => { if (holder.server) residentPaneStop.rememberServer({ ...holder.server, socket: holder.socket }); },
+});
 function verifyHolder(info) {
   try { return !EMBEDDED_OPTIONS?.verifyPaneHolder || EMBEDDED_OPTIONS.verifyPaneHolder(info) === true; }
   catch (error) { console.warn(`${LOG_PREFIX} holder verification failed:`, error); return false; }
@@ -616,7 +633,7 @@ function holderFailure(error, socket) {
   throw error;
 }
 let tmuxHolder = null;
-let tmuxUnavailable = false;
+let tmuxUnavailable = false; // 保持役のサーバーが無いと確かめたうえで、作れなかった。起動中は作り直さない。
 let holderPaneCreationBlocked = null;
 function blockHolderPaneCreation(error) {
   if (holderPaneCreationBlocked?.code === 'HOLDER_VERIFICATION_FAILED' && error.code !== 'HOLDER_VERIFICATION_FAILED') return;
@@ -3273,7 +3290,9 @@ ipcMain.handle('terminal:restore', async (event) => {
   let metadata;
   let metadataRejected = false;
   try {
-    if (!tmuxHolder) tmuxHolder = new TmuxHolder(holderOptions());
+    // ソケットが消えていれば作り直させる。応答を確かめられないサーバーがあれば、接続せずに後でやり直す。
+    if (!await holderConnection.prepare()) throw new Error('tmux holder server is not answering');
+    holderConnection.open();
     try { metadata = readPaneMetadata(tmuxHolder.socket); }
     catch (error) {
       console.warn(`${LOG_PREFIX} holder metadata unavailable:`, error);
@@ -3296,9 +3315,9 @@ ipcMain.handle('terminal:restore', async (event) => {
   } catch (error) {
     console.warn(`${LOG_PREFIX} holder restore failed:`, error);
     // 保持役の生成失敗を初期ペイン作成時に繰り返して起動を止めない。
-    if (!tmuxHolder) tmuxUnavailable = true;
+    if (!tmuxHolder && holderConnection.state !== 'unconfirmed') tmuxUnavailable = true;
     if (error.code === 'HOLDER_VERIFICATION_FAILED') blockHolderPaneCreation(error);
-    const socket = tmuxHolder?.socket || path.join(process.env.VK_TERMINALS_HOLDER_RUN_DIR || path.join(os.homedir(), '.vk-terminals', 'run'), 'tmux.sock');
+    const socket = tmuxHolder?.socket || holderSocketPath();
     if (error.code !== 'HOLDER_VERIFICATION_FAILED') holderFailure(error, socket);
     const missing = hasRecentHolderMetadata(socket) ? -1 : 0;
     return { panes: [], order: [], stashOrder: [], missing, holderWarning: error.code === 'HOLDER_VERIFICATION_FAILED' ? EMBEDDED_OPTIONS?.paneHolderWarning : null };
@@ -3590,13 +3609,13 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
   try {
     if (holderPaneCreationBlocked) throw holderPaneCreationBlockedError();
     if (tmuxHolder && !tmuxHolder.active) tmuxHolder = null;
-    if (PANE_HOLDER === 'tmux' && !tmuxHolder && !tmuxUnavailable) {
-      try { tmuxHolder = new TmuxHolder(holderOptions()); }
+    if (PANE_HOLDER === 'tmux' && !tmuxHolder && !tmuxUnavailable && holderConnection.state !== 'unconfirmed') {
+      try { holderConnection.open(); }
       catch (error) {
-        // 初期化失敗は起動中に繰り返さない。接続後の停止は上の active 判定で再生成する。
-        tmuxUnavailable = true;
-        holderFailure(error, path.join(process.env.VK_TERMINALS_HOLDER_RUN_DIR || path.join(os.homedir(), '.vk-terminals', 'run'), 'tmux.sock'));
-        console.warn(`${LOG_PREFIX} tmux holder failed (${error.message}; socket: ${path.join(process.env.VK_TERMINALS_HOLDER_RUN_DIR || path.join(os.homedir(), '.vk-terminals', 'run'), 'tmux.sock')}); using node-pty`);
+        // サーバーが無いのに作れない初期化失敗は、起動中に繰り返さない。接続後の停止は上の active 判定で再生成する。
+        if (holderConnection.state !== 'unconfirmed') tmuxUnavailable = true;
+        holderFailure(error, holderSocketPath());
+        console.warn(`${LOG_PREFIX} tmux holder failed (${error.message}; socket: ${holderSocketPath()}); using node-pty`);
       }
     }
     if (tmuxHolder) {
@@ -3605,6 +3624,7 @@ function createTerminalPane(cwd, options = {}, guide = null, launchAttempt = nul
         holderFailure(error, tmuxHolder.socket);
         console.warn(`${LOG_PREFIX} tmux pane failed (${error.message}; socket: ${tmuxHolder.socket}); using node-pty`);
         if (!tmuxHolder.active) tmuxHolder = null;
+        else void tmuxHolder.recoverSocket();
       }
     }
     if (!ptyProcess) ptyProcess = pty.spawn(shell, setupShellLaunch && process.platform !== 'win32' ? ['-l'] : [], {
@@ -4101,7 +4121,7 @@ async function discardResidentPane(id) {
 
 // 一覧（ptys）から外れた保持役のペインを、同じペインのまま登録し直す。
 function reattachHeldPane(id, held) {
-  if (!tmuxHolder?.active) tmuxHolder = new TmuxHolder(holderOptions());
+  if (!tmuxHolder?.active) holderConnection.open({ create: false });
   const identity = tmuxHolder.listPanes().find(pane => pane.paneId === held.paneId && pane.pid === held.pid);
   if (!identity) throw new Error('held pane is not listed');
   if (!verifyHolder({ stage: 'restore', tmuxPath: HOLDER_TMUX, socket: tmuxHolder.socket, paneId: identity.paneId })) throw new Error('tmux holder verification failed');
@@ -4113,25 +4133,30 @@ function reattachHeldPane(id, held) {
 // 起動票の持ち主のトークンを持つペインが、一覧（ptys）に無くても tmux に残っていないかを確かめる。
 // 残っていれば控えて番号を返す。消えたと確かめられれば null。確かめられなければ例外。
 async function locateResidentPane({ token, server }) {
-  const holder = tmuxHolder?.active ? tmuxHolder : null;
   const options = { signal: residentPaneStop.signal };
-  const identity = holder ? (await holder.listPanesConfirmed(options)).find(pane => pane.residentToken === token) : null;
-  if (identity) {
-    const found = residentPaneStop.pending().find(([, owner]) => owner === token)?.[0]
-      || (/^\d+$/.test(identity.termId) && !ptys.has(identity.termId) ? identity.termId : String(nextId));
-    nextId = Math.max(nextId, Number(found) + 1);
-    const held = residentPaneStop.get(found);
-    if (held?.paneId !== identity.paneId || held.pid !== identity.pid) residentPaneStop.track(found, holder.attachPane(identity));
-    return { termId: found };
-  }
-  if (server) {
-    const current = holder?.identifyServer();
-    if (!(current?.pid === server.pid && current.startTime === server.startTime) && !await serverProcessEnded(server, options)) {
-      throw residentError('holder-unreachable', 'The tmux server of the resident pane is not reachable');
+  const unreachable = () => residentError('holder-unreachable', 'The tmux server of the resident pane is not reachable');
+  const state = await holderConnection.probe(options);
+  if (state === 'unconfirmed') throw unreachable();
+  let responder = null;
+  if (state === 'connected') {
+    const holder = tmuxHolder;
+    const listing = await holder.listPanesConfirmed(options);
+    responder = listing.server;
+    const identity = listing.panes.find(pane => pane.residentToken === token);
+    if (identity) {
+      const found = residentPaneStop.pending().find(([, owner]) => owner === token)?.[0]
+        || (/^\d+$/.test(identity.termId) && !ptys.has(identity.termId) ? identity.termId : String(nextId));
+      nextId = Math.max(nextId, Number(found) + 1);
+      const held = residentPaneStop.get(found);
+      if (held?.paneId !== identity.paneId || held.pid !== identity.pid) residentPaneStop.track(found, holder.attachPane(identity));
+      return { termId: found };
     }
-  } else if (holder?.unreachedServers) {
-    throw residentError('holder-unreachable', 'A tmux server could not be reconnected');
+    // 接続しているサーバーのほかに、動いているかもしれないサーバーがあるうちは、無いとは判断しない。
+    if (await holderConnection.others(responder, options) !== 'absent') throw unreachable();
   }
+  // 記録したサーバーが応答元と違うときは、そのサーバーの終了を確かめる。
+  if (server && !(responder?.pid === server.pid && responder.startTime === server.startTime)
+    && !await serverProcessEnded(server, options)) throw unreachable();
   return null;
 }
 // 画面が通常のペインとして登録した。ここで引き渡しを終える。
@@ -4327,6 +4352,7 @@ function startResidents() {
     paneAccess: residentPaneAccess,
     createPane: cwd => createAdditionalPane(cwd, { noClaude: true, resident: true }),
     locatePane: locateResidentPane,
+    defer: (token, server) => residentPaneStop.defer(token, server),
     pendingStop: token => residentPaneStop.pending().find(([, owner]) => owner === token)?.[0] || null,
     confirmStopped: id => residentPaneStop.stopRecorded(id, residentChildStopper(id)),
     holdPane: id => residentPaneStop.track(id, ptys.get(id)),
@@ -4410,6 +4436,7 @@ function startResidents() {
   residentTimer = setInterval(() => {
     residentRuntime.tick().catch(error => console.error('Resident tick:', error.message));
     void residentPaneHandover.settle();
+    holderConnection.retry().catch(error => console.warn('tmux holder retry:', error.message));
     residentPaneWatch.pump();
     processRoomNotifications().catch(error => console.warn('Room notification:', error.message));
     residentRoom.pump().then(() => processRoomNotifications(true)).catch(error => console.error('Resident room:', error.message)); // 待機中になった常駐へ、相談ルームの未読を届ける。

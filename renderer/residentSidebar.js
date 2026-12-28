@@ -157,7 +157,7 @@
       return `${name}を${error || ''}`;
     }
     // ペインの終了や接続を確かめられていない場合は、止まったとは言わない。
-    if (nextKey === 'error' && ['pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable'].includes(reason)) return `${name}で異常が起きました。${error || ''}`;
+    if (nextKey === 'error' && ['pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable', 'restore-failed', 'duplicate-panes'].includes(reason)) return `${name}で異常が起きました。${error || ''}`;
     if (nextKey === 'error') return `${name}が異常で止まりました。${error || ''}`;
     return null;
   }

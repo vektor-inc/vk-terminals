@@ -1203,7 +1203,7 @@
         if (!problem) return [];
         const check = state.roomPane ? 'ペインで原因を確かめてください。' : '';
         // 停止やペインの終了を確かめられていない異常には、「止まって」を付けない。
-        const unconfirmed = ['stop-failed', 'pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable'].includes(state.reason);
+        const unconfirmed = ['stop-failed', 'pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable', 'restore-failed', 'duplicate-panes'].includes(state.reason);
         const nodes = [el('p', '', state.status === 'stopping' ? `${agent.name}は停止できたか確認しています。終わるまで待つか、再開してから送ってください。`
           : state.status === 'stopped' ? `${agent.name}は停止中です。再開してから送ってください。`
           : unconfirmed ? `${agent.name}: ${state.error || ''}${check}` : `${agent.name}は異常で止まっています。${state.error || ''}${check}`)];

@@ -449,7 +449,7 @@ test('カードは、停止や接続を確かめられていない異常を「�
   sync({ status: 'error', reason: 'stop-failed', stopped: true, error: '停止できませんでした。' });
   view.setVisible(true); await pause(); view.openAgent(agents[0]); await pause();
   const text = () => view.element.querySelector('.resident-room-card-status p').textContent;
-  for (const reason of ['stop-failed', 'pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable']) {
+  for (const reason of ['stop-failed', 'pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable', 'restore-failed', 'duplicate-panes']) {
     sync({ status: 'error', reason, error: '理由の文。' });
     assert.equal(text(), 'ハル: 理由の文。');
   }

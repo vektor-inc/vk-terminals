@@ -7,9 +7,11 @@
  * 終了を確かめていない配下がある控えは、画面の応答のあとも残し、ペインが消えたら配下の終了を確かめる。
  *
  * @param {object} deps getPty(id)・ledger（residentPaneStop）・reattach(id, pane)・announce(ids, cause)・
- *   notifyUnconfirmed(count)（終了を確認できないペインの数が変わったとき）・stopChildren(id)（ledger.stop に渡す配下の終了）。
+ *   notifyUnconfirmed(count)（終了を確認できないペインの数が変わったとき）・stopChildren(id)（ledger.stop に渡す配下の終了）・
+ *   isListed(token)（そのトークンのペインが一覧にあるか）・locate({ token, server })（一覧に無いペインを探す。
+ *   見つかれば { termId }、無いと確かめれば null、確かめられなければ例外）。
  */
-function createResidentPaneHandover({ getPty, ledger, reattach, announce, notifyUnconfirmed, stopChildren = () => undefined }) {
+function createResidentPaneHandover({ getPty, ledger, reattach, announce, notifyUnconfirmed, stopChildren = () => undefined, isListed = () => false, locate = async () => null }) {
   const pending = new Map(); // id → { pane, cause, unconfirmed, delivered }
   let running = null;
   let reported = 0;
@@ -24,7 +26,22 @@ function createResidentPaneHandover({ getPty, ledger, reattach, announce, notify
     pending.delete(id);
     ledger.untrack(id, item.pane);
   };
+  // 定義を削除した時点で一覧に無かったペイン。見つかれば引き渡し、無いと確かめるまで控えに残す。
+  async function findDeferred() {
+    for (const entry of ledger.deferred()) {
+      try {
+        if (!isListed(entry.token)) {
+          const found = await locate(entry);
+          if (found) pending.set(String(found.termId), { pane: ledger.get(found.termId), cause: undefined, unconfirmed: false, delivered: false });
+        }
+        ledger.resolveDeferred(entry.token);
+      } catch (error) {
+        if (ledger.signal.aborted) return;
+      }
+    }
+  }
   async function attempt() {
+    if (ledger.deferred().length) await findDeferred();
     const ready = new Map(); // cause → ids
     for (const [id, item] of [...pending]) {
       try {

@@ -248,7 +248,7 @@ for (const withRoom of [true, false]) {
 
 test('終了や接続を確かめられていない異常は「止まりました」と読まず、停止確認中のカードに補足を出す', () => {
   const { announcement, subtitle } = require('../renderer/residentSidebar');
-  for (const reason of ['pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable']) {
+  for (const reason of ['pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable', 'restore-failed', 'duplicate-panes']) {
     assert.equal(announcement('idle', 'error', '和田', '理由です。', reason), '和田で異常が起きました。理由です。');
   }
   assert.deepEqual(subtitle('stopping', ''), { kind: 'starting', text: '停止できたか確認しています。' });

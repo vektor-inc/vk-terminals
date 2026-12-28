@@ -9,21 +9,32 @@ const { serverProcessEnded } = require('./paneHolder');
 const recordsFile = dataDirectory => path.join(dataDirectory, 'resident-agents', 'stops.json');
 const positive = value => Number.isInteger(value) && value > 1;
 
-/** 終了を確かめていない配下の記録を読む。読めなければ警告して空にする。 */
+const serverRecord = value => (value && positive(value.pid) && Number.isInteger(value.startTime)
+  ? { pid: value.pid, startTime: value.startTime, ...(typeof value.socket === 'string' ? { socket: value.socket } : {}) } : null);
+
+/**
+ * 保存した控えを読む。読めなければ警告して空にする。
+ *
+ * @returns {{server: object|null, panes: object[], handovers: object[]}}
+ *   server: 最後に接続した tmux サーバー。panes: 終了を確かめていない配下のあるペイン。handovers: 通常のペインへの引き渡しを終えていないもの。
+ */
 function readStopRecords(dataDirectory) {
-  try {
-    const saved = readPrivateJson(recordsFile(dataDirectory), 1024 * 1024);
-    return (Array.isArray(saved) ? saved : []).filter(item => item && /^\d+$/.test(item.id) && /^%\d+$/.test(item.paneId)
-      && positive(item.pid) && Array.isArray(item.children) && item.children.every(child => Array.isArray(child) && positive(child[0]) && typeof child[1] === 'string'));
-  } catch (error) {
-    if (error.code !== 'ENOENT') console.warn('Resident stop records:', error.message);
-    return [];
-  }
+  let saved = null;
+  try { saved = readPrivateJson(recordsFile(dataDirectory), 1024 * 1024); }
+  catch (error) { if (error.code !== 'ENOENT') console.warn('Resident stop records:', error.message); }
+  const list = value => (Array.isArray(value) ? value : []);
+  return {
+    server: serverRecord(saved?.server),
+    panes: list(saved?.panes).filter(item => item && /^\d+$/.test(item.id) && /^%\d+$/.test(item.paneId)
+      && positive(item.pid) && Array.isArray(item.children) && item.children.every(child => Array.isArray(child) && positive(child[0]) && typeof child[1] === 'string')),
+    handovers: list(saved?.handovers).filter(item => item && typeof item.token === 'string' && item.token)
+      .map(item => ({ token: item.token, server: serverRecord(item.server) })),
+  };
 }
 function writeStopRecords(dataDirectory, records) {
   const file = recordsFile(dataDirectory);
   privateDirectory(path.dirname(file));
-  if (records.length) atomicWrite(file, JSON.stringify(records));
+  if (records.server || records.panes.length || records.handovers.length) atomicWrite(file, JSON.stringify(records));
   else fs.rmSync(file, { force: true });
 }
 
@@ -59,18 +70,25 @@ function restoredStopPane(saved, getHolder) {
  * 控えは、ペインが消えて、終了の指示を始めた配下の終了も確かめるまで外さない。配下は記録し、次の起動へ引き継ぐ。
  *
  * @param {object} [deps] processStartedAt(pid, { signal }): そのプロセスの起動時刻（ps の lstart の値）。
- *   save(records): 終了を確かめていない配下の記録を保存する。
+ *   save(records): readStopRecords の形の控えを保存する。
  */
 function createResidentPaneStop({ processStartedAt = async () => undefined, save = () => {} } = {}) {
   const panes = new Map(); // id → { pane, token, children: Map(pid → 起動時刻) }。children は停止の指示を始めて、終了を確かめていない配下。
   const controller = new AbortController();
   const { signal } = controller;
-  let saved = '[]';
+  const handovers = new Map(); // 起動の持ち主のトークン → そのペインがある tmux サーバー
+  let server = null; // 最後に接続した tmux サーバー
   // 配下を控えているペインだけを保存する。
-  const persist = () => {
-    const records = [...panes].filter(([, item]) => item.children.size).map(([id, { pane, token, children }]) => ({
+  const snapshot = () => ({
+    server,
+    panes: [...panes].filter(([, item]) => item.children.size).map(([id, { pane, token, children }]) => ({
       id, paneId: pane.paneId, pid: pane.pid, server: pane.server || pane.holder?.server || null, token, children: [...children],
-    }));
+    })),
+    handovers: [...handovers].map(([token, paneServer]) => ({ token, server: paneServer })),
+  });
+  let saved = JSON.stringify(snapshot()); // 保存に成功した内容。
+  const persist = () => {
+    const records = snapshot();
     const serialized = JSON.stringify(records);
     if (serialized === saved) return;
     save(records);
@@ -85,6 +103,27 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
   // 確かめられないときの例外（residentPaneUnconfirmed。アプリの終了で打ち切ったときは residentStopAborted も付ける）。
   const unconfirmed = error => Object.assign(new Error(error.message), { residentPaneUnconfirmed: true, residentStopAborted: signal.aborted });
   return {
+    /** 前のアプリが保存した、サーバーの記録と引き渡し待ちを戻す。 */
+    load(records) {
+      server = records.server;
+      for (const item of records.handovers) handovers.set(item.token, item.server);
+      saved = null;
+    },
+    /** 接続した tmux サーバーを控える。 */
+    rememberServer(value) {
+      if (!value) return;
+      server = { pid: value.pid, startTime: value.startTime, socket: value.socket };
+      persistQuietly();
+    },
+    server: () => server,
+    /** 通常のペインへ戻す相手を控える。保存できなければ例外（呼び出し側は、起動票を消さない）。 */
+    defer(token, paneServer = null) {
+      const added = !handovers.has(token);
+      if (added) handovers.set(token, paneServer || server);
+      try { persist(); } catch (error) { if (added) handovers.delete(token); throw error; }
+    },
+    deferred: () => [...handovers].map(([token, paneServer]) => ({ token, server: paneServer })),
+    resolveDeferred(token) { if (handovers.delete(token)) persistQuietly(); },
     /** 常駐のペインを控える。保持役のペインでないものは控えない。同じペインを別の番号で控えていれば、引き継ぐ。 */
     track(id, pane) {
       if (!pane?.isTmuxPane) return;

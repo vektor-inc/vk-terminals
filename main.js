@@ -2422,10 +2422,18 @@ const restartApplication = createRestartApplication({
   abortDetection: () => shellPathAbort.abort(),
   // 直接終了（app.exit）の前に、相談ルームの保存と配達の結果の保存を待つ（最長 5 秒）。
   drainRoom: () => drainResidentRoom(),
+  beforeExit: () => saveStopRecordsBeforeExit(),
   app,
   // 共通処理の失敗ログにも、検索に使うアプリの接頭辞を付ける。
   log: { error: (message, error) => console.error(`${LOG_PREFIX} ${message}`, error) },
 });
+
+// 書き込みに失敗したままの控えは、終了の直前に1回だけ保存し直す（失敗しても終了は続く）。
+function saveStopRecordsBeforeExit() {
+  if (!residentPaneStop.persisted()) residentPaneStop.flush();
+}
+// before-quit のあとも控えは変わりうるため、will-quit で保存する。再起動と組み込みのホストの直接終了は will-quit を通らない。
+app.on('will-quit', saveStopRecordsBeforeExit);
 
 function finalizeBeforeQuit() {
   internalBrowser?.destroy();
@@ -4655,7 +4663,7 @@ function drainResidentRoom() {
   const limit = new Promise(resolve => setTimeout(resolve, RESIDENT_ROOM_DRAIN_LIMIT_MS).unref());
   return Promise.race([Promise.all([residentRoom.close(), residentPaneWatch.close()]), limit]).catch(error => console.error('Resident room close:', error.message));
 }
-require('./utils/runtimeOptions').setExitPreparer(drainResidentRoom);
+require('./utils/runtimeOptions').setExitPreparer(() => drainResidentRoom().finally(saveStopRecordsBeforeExit));
 let residentRoomDrained = false;
 let residentRoomDraining = false;
 let residentShutdownStarted = false;

@@ -47,6 +47,7 @@
 // - handovers の保存後・応答前: つながれば、トークンか場所でペインを見つけて渡し直す。
 // - 起動時の片付けの保存に失敗したまま: 起動票と常駐の記録が残り、次の起動でもやり直す。
 // - panes の保存後: 次の起動が控えを戻して停止の確認を続ける。
+// - 書き込みに失敗したままの控え: 終了の直前に1回だけ保存し直す。失敗しても終了は続く。
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -781,6 +782,78 @@ test('書き込みに失敗し続ける間は、間隔を倍にしながら（�
   assert.equal(waits.length, 8);
   assert.deepEqual(waits.slice(1), [2000, 4000, 8000, 16000, 32000, 60000, 60000]);
   assert.equal(r.box.asked, 1);
+});
+
+// main.js の終了の配線を実物のまま動かし、経路ごとに終了の直前まで進める。
+const EXIT_ROUTES = {
+  '通常の終了（will-quit）': async app => { for (const handler of app.handlers['will-quit'] || []) handler(); },
+  '再起動・更新後の再起動': async app => { await vm.runInContext('restartApplication()', app.context); },
+  '組み込みのホストの直接終了の前': async app => { await app.preparer(); },
+};
+function exitWiring(ledger, { drain = () => {}, exit = () => {} } = {}) {
+  const app = { handlers: {}, preparer: null };
+  app.context = vm.createContext({
+    residentPaneStop: ledger, LOG_PREFIX: 'test', console: { error() {} }, internalBrowser: null,
+    createRestartApplication: require('../utils/restartApplication').createRestartApplication,
+    ptyShutdownGate: { state: 'idle', markShuttingDown() {} }, cleanupPtys: async () => {},
+    shellPathAbort: { abort() {} }, drainResidentRoom: async () => { drain(); },
+    require: () => ({ setExitPreparer: preparer => { app.preparer = preparer; } }),
+    app: { on(name, handler) { (app.handlers[name] ||= []).push(handler); }, relaunch() {}, exit },
+  });
+  const run = code => vm.runInContext(code, app.context);
+  if (main.includes('function saveStopRecordsBeforeExit')) run(block('function saveStopRecordsBeforeExit'));
+  for (const line of main.match(/^(app\.on\('will-quit'|require\('\.\/utils\/runtimeOptions'\)\.setExitPreparer).*$/gm)) run(line);
+  run(main.match(/const restartApplication = createRestartApplication\([\s\S]*?\n\}\);/)[0]);
+  return app;
+}
+
+test('書き込みに失敗したあと、書けるようになってから終了すると保存される', async t => {
+  quiet(t);
+  for (const [name, finish] of Object.entries(EXIT_ROUTES)) {
+    await t.test(name, async () => {
+      let failing = true; let stored = null; const order = [];
+      const ledger = createResidentPaneStop({ save: records => {
+        if (failing) throw new Error('disk full');
+        stored = records; order.push('save');
+      } });
+      // 終了の途中（相談ルームの保存を待つ間）に起きた失敗も、終了の直前に保存する。
+      const app = exitWiring(ledger, { exit: () => order.push('exit'),
+        drain: () => { failing = true; ledger.rememberServer({ pid: 11, startTime: 2, socket: '/s' }); failing = false; } });
+      assert.equal(ledger.rememberServer({ pid: 10, startTime: 1, socket: '/s' }), false);
+      failing = false;
+      await finish(app);
+      assert.ok(stored, '保存していない');
+      assert.equal(ledger.persisted(), true);
+      assert.equal(stored.server.pid, name.startsWith('通常') ? 10 : 11);
+      assert.deepEqual(order, name.startsWith('再起動') ? ['save', 'exit'] : ['save']);
+    });
+  }
+});
+
+test('書き込みの失敗が無ければ、終了時に書き込みを増やさない', async t => {
+  for (const [name, finish] of Object.entries(EXIT_ROUTES)) {
+    await t.test(name, async () => {
+      let writes = 0;
+      const ledger = createResidentPaneStop({ save: () => { writes++; } });
+      ledger.rememberServer({ pid: 10, startTime: 1, socket: '/s' });
+      await finish(exitWiring(ledger));
+      assert.equal(writes, 1);
+    });
+  }
+});
+
+test('終了時の保存にも失敗したら、保存は1回だけで終了は続く', async t => {
+  quiet(t);
+  for (const [name, finish] of Object.entries(EXIT_ROUTES)) {
+    await t.test(name, async () => {
+      let writes = 0; let exits = 0;
+      const ledger = createResidentPaneStop({ save: () => { writes++; throw new Error('disk full'); } });
+      ledger.rememberServer({ pid: 10, startTime: 1, socket: '/s' });
+      await finish(exitWiring(ledger, { exit: () => exits++ }));
+      assert.equal(writes, 2);
+      assert.equal(exits, name.startsWith('再起動') ? 1 : 0);
+    });
+  }
 });
 
 test('引き渡し待ちの解消の書き込みに失敗したら、接続していなくても周期の処理で保存する', async t => {

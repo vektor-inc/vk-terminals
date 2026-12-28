@@ -227,7 +227,7 @@ test('配線: 相談ルームの終了の待ちは、通常の終了・再起動
   const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
   assert.match(main, /function drainResidentRoom\(\)/);
   assert.match(main, /drainRoom: \(\) => drainResidentRoom\(\)/, '設定・自己更新からの再起動');
-  assert.match(main, /setExitPreparer\(drainResidentRoom\)/, '組み込みのホストの入口');
+  assert.match(main, /setExitPreparer\(\(\) => drainResidentRoom\(\)\.finally\(saveStopRecordsBeforeExit\)\)/, '組み込みのホストの入口');
   assert.match(main, /drainResidentRoom\(\)\.finally\(\(\) => \{ residentRoomDrained = true; app\.quit\(\); \}\)/, '通常の終了');
   assert.equal((main.match(/residentRoom\.close\(\)/g) || []).length, 1, '相談ルームの終了手続きの呼び出しは 1 か所');
   assert.doesNotMatch(main, /settleStop|beforeResume/, '再開の前の保存待ちは持たない');

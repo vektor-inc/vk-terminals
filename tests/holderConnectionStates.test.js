@@ -10,10 +10,14 @@
 // 出来事ごとの扱い
 // | 出来事 | connected | absent | unconfirmed |
 // |---|---|---|---|
-// | 起動時の接続（attach） | 一覧を登録し、server を保存 | 次のペインの作成で新設 | 起動し直すまで接続しない |
-// | ペインの作成（起動時につなげた・起動後に切れた） | tmux に作る | 新設して server を保存 | 接続を試し直す。失敗すれば tmux を使わずに開く |
+// | 起動時の接続（attach） | 一覧を登録し、server を保存 | 次のペインの作成で新設 | サーバーが無いと確かめるまで、ペインの作成から接続しない |
+// | ペインの作成（起動時につなげた・起動後に切れた） | tmux に作る | 新設して server を保存 | 接続は1回。失敗したら、周期の処理が下の条件を確かめるまで接続せず、tmux を使わずに開く |
 // | ペインの作成（起動時の接続を待っている・つなげなかった） | - | 新設して server を保存 | tmux を使わずに開く（記録は変えない） |
-// | 周期の処理 | 消えたソケットだけ作り直させる | 何もしない | 非同期でサーバーの有無だけ調べる。無ければ absent |
+// | 周期の処理（起動後の接続の失敗のあと） | 消えたソケットだけ作り直させる | 次の作成の接続を許す | 応答があり制御クライアントが無いと確かめたら、次の作成の接続を許す（接続はしない） |
+// | 周期の処理（起動時につなげなかったあと） | - | 次の作成の接続を許す | 応答が戻っただけでは許さない |
+// | サーバーの識別 | 接続・一覧・作成の応答から控える。単独の照会は非同期で1件にまとめる | - | 控えられない間は、停止の確認で「無い」と扱わない |
+//
+// 周期の処理は、tmux を保持役にする起動で1つだけ動く（常駐の機能を使わない起動も含む）。
 // | 常駐の復元 | 一覧で照合 | 起動する | 起動せず待つ |
 // | 定義の削除（一覧に無いペイン） | handovers に保存 → 引き渡し → 応答で消す | handovers に保存 → 不在の確認で消す | handovers に保存して残す |
 // | 常駐の停止 | 実物を確かめて panes を消す | サーバーの終了を確かめて消す | panes を残してやり直す |
@@ -42,7 +46,7 @@ const { stopAgentChildren } = require('../utils/restartAgent');
 const quiet = t => { const warn = console.warn; console.warn = () => {}; t.after(() => { console.warn = warn; }); };
 
 // ソケットの応答は実行ファイルの終了の形で決まるため、状態の組み合わせは保持役の部品を差し替えて確かめる。
-function world({ ready = false, presence = 'absent', opens = 'ok', enabled = true } = {}) {
+function world({ ready = false, presence = 'absent', opens = 'ok', enabled = true, tmux = '/nonexistent/tmux' } = {}) {
   const calls = [];
   const state = { holder: null, presence, opens, ready };
   const connection = createHolderConnection({
@@ -52,13 +56,13 @@ function world({ ready = false, presence = 'absent', opens = 'ok', enabled = tru
       if (state.opens !== 'ok') throw Object.assign(new Error(state.opens), { code: state.opens });
       return { active: true, recoverSocket: async () => { calls.push('recover-connected'); } };
     },
-    socket: () => '/tmp/none/tmux.sock', tmux: '/nonexistent/tmux', enabled: () => enabled, onConnect: () => calls.push('connected'),
+    socket: () => '/tmp/none/tmux.sock', tmux, enabled: () => enabled, onConnect: () => calls.push('connected'),
     holder: {
       isHolderSocketReady: () => state.ready,
       serverEnvironment: env => env,
       recoverHolderSocket: async () => { calls.push('signal'); return false; },
       holderServerPresence: async () => state.presence,
-      holderServerPresenceSync: () => state.presence,
+      holderServerPresenceSync: () => { state.listedSync = (state.listedSync || 0) + 1; return state.presence; },
     },
   });
   return { connection, calls, state };
@@ -93,19 +97,90 @@ function paneCreation(w) {
 }
 const attempts = w => w.calls.filter(call => call === 'create').length;
 
-test('つながったあとの一時的な接続の失敗は、次のペインの作成で接続を試し直す', async () => {
+// つながったあとに制御クライアントが切れ、tmux が応答しない状態にする。
+function disconnected(t, clients = 'true') {
+  const answering = path.join(os.tmpdir(), `vk-answering-${process.pid}-${Math.random().toString(36).slice(2)}`);
+  t.after(() => fs.rmSync(answering, { force: true }));
+  const w = world({ ready: true, presence: 'unconfirmed', tmux: scriptedTmux(t, `[ -f ${answering} ] || exit 1; ${SESSION}`, clients) });
+  w.connection.open();
+  w.state.holder.active = false;
+  w.state.opens = 'ETIMEDOUT';
+  return { w, create: paneCreation(w), answer: () => fs.writeFileSync(answering, '') };
+}
+
+test('起動後の再接続は、応答が無い間は最初の1回だけで、プロセスの一覧も同期で調べない', { skip: process.platform === 'win32' }, async t => {
+  const { w, create } = disconnected(t);
+  create(); create();
+  await w.connection.retry();
+  create();
+  assert.equal(attempts(w), 2); // 最初の接続と、切れたあとの1回
+  assert.equal(w.state.listedSync, undefined);
+  assert.equal(w.connection.state, 'unconfirmed');
+});
+
+test('起動後の再接続は、応答が戻って制御クライアントが無いと確かめたあと、次のペインの作成で行う', { skip: process.platform === 'win32' }, async t => {
+  for (const [name, clients, expected] of [['クライアントが無い', 'true', 3], ['クライアントが残る', 'echo 123', 2]]) {
+    const { w, create, answer } = disconnected(t, clients);
+    create();
+    w.state.opens = 'ok';
+    answer();
+    await w.connection.retry();
+    assert.equal(attempts(w), 2, name); // 周期の処理からは接続しない
+    create();
+    assert.equal(attempts(w), expected, name);
+  }
+});
+
+test('起動後の再接続は、サーバーが無いと確かめたあとも、次のペインの作成で行う', async () => {
   const w = world({ presence: 'unconfirmed' });
   const create = paneCreation(w);
   w.connection.open();
   w.state.holder.active = false;
   w.state.opens = 'EBUSY';
-  create();
-  assert.equal(w.connection.state, 'unconfirmed');
-  await w.connection.retry(); // サーバーが生きている間は unconfirmed のまま
+  create(); create();
+  assert.equal(attempts(w), 2);
+  w.state.presence = 'absent';
+  await w.connection.retry();
   w.state.opens = 'ok';
   create();
   assert.equal(attempts(w), 3);
   assert.equal(w.connection.state, 'connected');
+});
+
+// main.js の周期処理の登録と startResidents() を実物のまま動かす。
+function bootPeriodic(w, { holder = 'tmux', platform = 'darwin', plain = true } = {}) {
+  const timers = [];
+  const context = { PANE_HOLDER: holder, process: { platform }, holderConnection: w.connection, console: { warn() {} },
+    SETUP_SHELL: null, residentRuntime: null, globalPlainMode: plain, reconcileResidents() {},
+    setInterval: run => { timers.push(run); return timers.length; } };
+  vm.createContext(context);
+  const registration = /^const holderRetryTimer = [\s\S]*?: null;$/m.exec(main)?.[0] || '';
+  const start = main.indexOf('function startResidents() {');
+  vm.runInContext(`${registration}\n${main.slice(start, main.indexOf('\n}', start) + 2)}\nstartResidents();`, context);
+  return { timers, tick: async () => { for (const run of timers) run(); await new Promise(resolve => setImmediate(resolve)); } };
+}
+
+test('--plain の起動で起動時につなげなかった場合も、サーバーが無いと確かめれば次のペインの作成でつながる', async () => {
+  const w = world({ presence: 'unconfirmed', opens: 'EBUSY' });
+  const create = paneCreation(w);
+  await assert.rejects(w.connection.attach());
+  const app = bootPeriodic(w);
+  assert.equal(app.timers.length, 1);
+  w.state.opens = 'ok';
+  w.state.presence = 'absent';
+  await app.tick();
+  create();
+  assert.equal(w.connection.state, 'connected');
+});
+
+test('周期の処理は tmux を保持役にする起動でだけ登録し、終了時に解除する', () => {
+  assert.equal(bootPeriodic(world(), { holder: null }).timers.length, 0);
+  assert.equal(bootPeriodic(world(), { platform: 'win32' }).timers.length, 0);
+  assert.equal(main.match(/holderConnection\.retry\(\)/g).length, 1);
+  for (const name of ['async function cleanupPtys() {', 'function finalizeBeforeQuit() {']) {
+    const start = main.indexOf(name);
+    assert.ok(main.slice(start, main.indexOf('\n}', start)).includes('clearInterval(holderRetryTimer);'), name);
+  }
 });
 
 test('起動時につなげなかった場合は、サーバーが無いと確かめるまで、ペインの作成からつながない', async () => {

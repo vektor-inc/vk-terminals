@@ -617,6 +617,10 @@ const holderConnection = require('./utils/paneHolderConnection').createHolderCon
   record: () => residentPaneStop.server(),
   onConnect: holder => rememberHolderServer(holder),
 });
+// 保持役との接続の周期処理。常駐の機能を使わない起動（--plain・--no-claude）でも動かす。
+const holderRetryTimer = PANE_HOLDER === 'tmux' && process.platform !== 'win32'
+  ? setInterval(() => { holderConnection.retry().catch(error => console.warn('tmux holder retry:', error.message)); }, 2000)
+  : null;
 // つながったサーバーを控える。実行ファイルの識別情報は、OS へ照会できてから足す。
 function rememberHolderServer(holder) {
   if (!holder.server) return Promise.resolve();
@@ -2066,6 +2070,7 @@ function compareSemver(a, b) {
  */
 async function cleanupPtys() {
   clearInterval(residentTimer);
+  clearInterval(holderRetryTimer);
   await residentRuntime?.close();
   // 生死の記録を閉じる前に、次の起動で作り直すための AI 本体の PID と起動時刻を残す。
   try { saveHolderBackgroundWorkOwners(); }
@@ -2422,6 +2427,7 @@ function finalizeBeforeQuit() {
   internalBrowser?.destroy();
   stopWidgetWatcher();
   clearInterval(backgroundWorkTimer);
+  clearInterval(holderRetryTimer);
   // 保持役のペインの接続情報は、アプリを閉じてもペインが動き続けるため残す。
   for (const [id, prepared] of backgroundSettings) if (!prepared.holderBound) clearPaneBackgroundWork(id);
   try { fs.unlinkSync(STATE_FILE); } catch (e) {}
@@ -4459,7 +4465,6 @@ function startResidents() {
   residentTimer = setInterval(() => {
     residentRuntime.tick().catch(error => console.error('Resident tick:', error.message));
     void residentPaneHandover.settle();
-    holderConnection.retry().catch(error => console.warn('tmux holder retry:', error.message));
     residentPaneWatch.pump();
     processRoomNotifications().catch(error => console.warn('Room notification:', error.message));
     residentRoom.pump().then(() => processRoomNotifications(true)).catch(error => console.error('Resident room:', error.message)); // 待機中になった常駐へ、相談ルームの未読を届ける。

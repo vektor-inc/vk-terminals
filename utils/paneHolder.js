@@ -176,6 +176,14 @@ function parseServerIdentity(output) {
   const match = /^(\d+) (\d+)$/.exec(String(output).trim());
   return match ? { pid: Number(match[1]), startTime: Number(match[2]) } : null;
 }
+const SERVER_FORMAT = '#{pid} #{start_time}';
+// 各行の先頭にサーバーの識別情報を付けた一覧を、識別情報と本文に分ける。全行が同じサーバーでなければ server は null。
+function splitServerRows(output) {
+  // 識別情報の欄が空や読めない値でも、本文は落とさない。
+  const rows = String(output).split('\n').filter(Boolean).map(line => /^(\S* \S*) (.*)$/.exec(line));
+  const server = rows.length && rows.every(row => row && row[1] === rows[0]?.[1]) ? parseServerIdentity(rows[0][1]) : null;
+  return { server, body: rows.filter(Boolean).map(row => row[2]).join('\n') };
+}
 // 同じ pid のプロセスを tmux サーバーより後に起動したものと見なす、起動時刻の差（ps と tmux の丸めを含む）。
 const SERVER_START_TOLERANCE_MS = 5000;
 /** tmux サーバー（{ pid, startTime }）のプロセスが終了したことを確かめられたときだけ true。 */
@@ -529,14 +537,15 @@ class TmuxHolder {
       const attach = () => {
         if (!isSafeSocketPresent(this.socket)) return;
         let sessions;
-        try { sessions = this.command(['list-sessions', '-F', '#{session_name}']); } catch (error) {
+        try { sessions = this.command(['list-sessions', '-F', `${SERVER_FORMAT} #{session_name}`]); } catch (error) {
           const detail = String(error.stderr || error.message || '');
           if (!/no server running|connection refused|error connecting to|failed to connect/i.test(detail)) throw error;
           sessions = null;
         }
         if (sessions === null) fs.unlinkSync(this.socket);
         else {
-          const holderSession = sessions.split('\n').find(name => /^vk-terminals-\d+$/.test(name));
+          const listed = splitServerRows(sessions);
+          const holderSession = listed.body.split('\n').find(name => /^vk-terminals-\d+$/.test(name));
           if (!holderSession) throw new Error('tmux holder socket is in use');
           if (verifyAttach && verifyAttach({ stage: 'attach', tmuxPath: tmux, socket: this.socket, paneId: null }) !== true) {
             const error = new Error('tmux holder verification failed');
@@ -544,6 +553,7 @@ class TmuxHolder {
             throw error;
           }
           this.session = holderSession;
+          this.server = listed.server;
           if (this.command(['list-clients', '-t', holderSession, '-F', '#{client_pid}']).trim()) throw new Error('tmux holder socket is in use');
           this.reattached = true;
         }
@@ -566,10 +576,11 @@ class TmuxHolder {
       }
       // 排他中にサーバーと制御クライアントを作る。
       if (!this.reattached) {
-        this.command(['new-session', '-d', '-s', this.session, '-n', 'holder', 'sleep', '2147483647']);
+        // -P -F は、サーバーの照合に使う引数の並び（-n holder まで）より後に置く。
+        const identity = this.command(['new-session', '-d', '-s', this.session, '-n', 'holder', '-P', '-F', SERVER_FORMAT, 'sleep', '2147483647']);
         created = true;
+        this.server = parseServerIdentity(identity); // 読めなくても接続は続ける。
       }
-      this.identifyServer(); // 失敗しても接続は続ける。
       isSafeSocketPresent(this.socket);
       this.control = spawn(tmux, ['-S', this.socket, '-f', config, '-C', 'attach-session', '-t', this.session], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
@@ -588,16 +599,19 @@ class TmuxHolder {
     this.control.on('error', () => this.controlStopped());
     this.control.on('exit', () => this.controlStopped());
   }
-  // 停止の照会と指示を結び付ける tmux サーバーの識別情報を控える。取得できないあいだは null で、次の機会に取り直す。
-  identifyServer() {
-    if (this.server) return this.server;
-    try { this.server = parseServerIdentity(this.command(['display-message', '-p', '#{pid} #{start_time}'])); }
-    catch (error) { console.warn('tmux holder server could not be identified:', error.message); this.server = null; }
-    return this.server;
+  // 停止の照会と指示を結び付ける tmux サーバーの識別情報。ふだんは接続・一覧・作成の応答から控える。
+  // 控えが無いときだけ非同期で照会し、進行中の照会は共有する。取得できないあいだは null で、次の機会に取り直す。
+  identifyServer({ signal } = {}) {
+    if (this.server) return Promise.resolve(this.server);
+    this.identifying ||= this.run(['display-message', '-p', SERVER_FORMAT])
+      .then(output => { this.server ||= parseServerIdentity(output); },
+        error => { console.warn('tmux holder server could not be identified:', error.message); })
+      .then(() => { this.identifying = null; return this.server || null; });
+    return abortable(this.identifying, signal);
   }
   /** 次の起動で照合できるよう保存する、接続したサーバーの記録。識別できなければ null。 */
   async serverRecord() {
-    const server = this.identifyServer();
+    const server = await this.identifyServer();
     if (!server) return null;
     const executable = await executableIdentity(server.pid, this.env);
     return { ...server, socket: this.socket, ...(executable ? { executable } : {}) };
@@ -682,7 +696,7 @@ class TmuxHolder {
     let expected = server || this.server;
     try {
       if (!await this.recoverSocket({ signal })) throw new Error('tmux holder socket is not restored yet');
-      if (!expected && this.active) expected = this.identifyServer();
+      if (!expected && this.active) expected = await this.identifyServer({ signal });
       const identity = `${expected?.pid} ${expected?.startTime}`;
       const output = await this.run(['list-panes', '-a', '-F', '#{pid} #{start_time} #{pane_id} #{pane_pid}'], { signal });
       const lines = output.split('\n').filter(Boolean);
@@ -722,22 +736,24 @@ class TmuxHolder {
     const script = createPaneEnvironmentScript(path.dirname(this.socket), env, shell);
     let output;
     try {
-      output = this.command(['new-window', '-d', '-P', '-F', '#{pane_id} #{pane_pid} #{window_id}', '-t', this.session, '-c', cwd.replace(/#/g, '##'), 'env', '-i', '/bin/sh', script]).trim();
+      output = this.command(['new-window', '-d', '-P', '-F', `#{pane_id} #{pane_pid} #{window_id} ${SERVER_FORMAT}`, '-t', this.session, '-c', cwd.replace(/#/g, '##'), 'env', '-i', '/bin/sh', script]).trim();
     } catch (error) { try { fs.unlinkSync(script); } catch (_) {} throw error; }
-    const [id, pid, windowId] = output.split(' ');
+    const [id, pid, windowId, ...server] = output.split(' ');
     if (!/^%\d+$/.test(id) || !/^\d+$/.test(pid) || !/^@\d+$/.test(windowId)) {
       try { fs.unlinkSync(script); } catch (_) {}
       throw new Error('tmux returned invalid pane identity');
     }
     if (termId) this.command(['set-option', '-w', '-t', windowId, '@vk_term_id', String(termId)]);
-    if (!this.server) this.identifyServer();
+    this.server ||= parseServerIdentity(server.join(' '));
     const pane = new PaneAdapter(this, id, pid, windowId);
     this.panes.set(id, pane);
     pane.resize(cols, rows);
     return pane;
   }
   listPanes() {
-    return parseListedPanes(this.command(['list-panes', '-a', '-F', LIST_PANES_FORMAT]));
+    const { server, body } = splitServerRows(this.command(['list-panes', '-a', '-F', `${SERVER_FORMAT} ${LIST_PANES_FORMAT}`]));
+    this.server ||= server;
+    return parseListedPanes(body);
   }
   /**
    * ペインの一覧と、応答したサーバーの識別情報を、同じ1回の照会で取る。取れないときは例外（空の一覧と区別する）。
@@ -746,11 +762,10 @@ class TmuxHolder {
    */
   async listPanesConfirmed({ signal } = {}) {
     if (!await this.recoverSocket({ signal })) throw new Error('tmux holder socket is not restored yet');
-    const lines = (await this.run(['list-panes', '-a', '-F', `#{pid} #{start_time} ${LIST_PANES_FORMAT}`], { signal })).split('\n').filter(Boolean);
-    const rows = lines.map(line => /^(\d+ \d+) (.*)$/.exec(line));
-    const server = rows.length && rows.every(row => row && row[1] === rows[0][1]) ? parseServerIdentity(rows[0][1]) : null;
+    const { server, body } = splitServerRows(await this.run(['list-panes', '-a', '-F', `${SERVER_FORMAT} ${LIST_PANES_FORMAT}`], { signal }));
     if (!server) throw new Error('tmux holder server did not answer the pane list');
-    return { server, panes: parseListedPanes(rows.map(row => row[2]).join('\n')) };
+    this.server ||= server;
+    return { server, panes: parseListedPanes(body) };
   }
   // 秘密でない値（接続情報のフォルダ名と世代番号）だけをペインのウィンドウに置く（issue #587）。
   setBackgroundWorkValues(windowId, { backgroundWorkDir, agentGeneration }) {
@@ -762,7 +777,6 @@ class TmuxHolder {
     this.command(['set-option', '-w', '-t', windowId, '@vk_agent_generation', String(agentGeneration)]);
   }
   attachPane(identity) {
-    if (!this.server) this.identifyServer();
     const pane = new PaneAdapter(this, identity.paneId, identity.pid, identity.windowId);
     pane.residentToken = identity.residentToken ?? null;
     this.panes.set(identity.paneId, pane);

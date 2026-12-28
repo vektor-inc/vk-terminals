@@ -6,7 +6,9 @@
  * - absent: このソケットの保持役のサーバーが無いと確かめた。
  * - unconfirmed: つながっておらず、サーバーが無いとも確かめられない。「無い」とは扱わない。
  * 接続を確かめるのは起動時（attach）とペインの作成時（open）だけで、周期の処理はつながない。
- * 状態とは別に、起動時につなげなかったこと（mayOpen が false）を持つ。起動後の接続の失敗では立てない。
+ * 状態とは別に、ペインの作成からつないではいけない理由を2つ持つ（どちらかがあれば mayOpen が false）。
+ * - startupBlocked: 起動時につなげなかった。サーバーが無いと確かめるまで下ろさない。
+ * - reconnectBlocked: ペインの作成の接続が確かめられずに失敗した。応答があり制御クライアントが無いか、サーバーが無いと確かめたら下ろす。
  *
  * @param {object} deps
  *   getHolder()・setHolder(holder): 本体が持つ保持役。create(): TmuxHolder を作る。
@@ -17,21 +19,27 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
   holder = require('./paneHolder') }) {
   let state = null; // まだ調べていなければ null。
   let probing = null;
-  let startupBlocked = false; // 起動時の接続が終わっていないか、確かめられずに終わった。サーバーが無いと確かめたら解く。
+  let startupBlocked = false; // 起動時の接続が終わっていないか、確かめられずに終わった。
+  let reconnectBlocked = false; // 応答の無い tmux への接続を、ペインの作成のたびに繰り返さないための印。
+  let attempts = 0; // 接続を試した回数。照会の間に接続を試していたら、古い結果で印を下ろさない。
+  let retrying = null;
   const connected = () => !!getHolder()?.active;
   const query = () => ({ env, record: record() });
 
   function open() {
     if (connected()) return getHolder();
+    attempts++;
     try {
       const opened = create();
       setHolder(opened);
       state = 'connected';
-      startupBlocked = false;
+      startupBlocked = reconnectBlocked = false;
       try { onConnect(opened); } catch (error) { console.warn('tmux holder record:', error.message); }
       return opened;
     } catch (error) {
-      state = error.code === 'HOLDER_UNCONFIRMED' ? 'unconfirmed' : holder.holderServerPresenceSync(socket(), query());
+      // 応答が時間切れのときは、プロセスの一覧を同期で調べて main を重ねて止めない。
+      state = ['HOLDER_UNCONFIRMED', 'ETIMEDOUT'].includes(error.code) ? 'unconfirmed' : holder.holderServerPresenceSync(socket(), query());
+      reconnectBlocked = state === 'unconfirmed';
       throw error;
     }
   }
@@ -76,7 +84,19 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
     return false;
   }
 
-  return {
+  async function recheck() {
+    if (!enabled()) return;
+    if (connected()) { await getHolder().recoverSocket(); return; }
+    if (state !== 'unconfirmed') return;
+    if (reconnectBlocked) {
+      const before = attempts;
+      const { answer, session } = await ping();
+      if (answer === 'answered' && session && !await hasClients(session) && attempts === before) reconnectBlocked = false;
+    }
+    await api.probe();
+  }
+
+  const api = {
     open,
     prepare,
     /** 起動時の接続。待っている間と、確かめられずに終わったあとは、ペインの作成からはつながない。 */
@@ -92,7 +112,7 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
         throw error;
       }
     },
-    get mayOpen() { return !startupBlocked; },
+    get mayOpen() { return !startupBlocked && !reconnectBlocked; },
     get state() { return connected() ? 'connected' : state === 'connected' ? null : state; },
     /** いまの状態を調べる。つながっていなければ、サーバーの有無だけを非同期で調べる（接続はしない）。 */
     async probe({ signal } = {}) {
@@ -104,7 +124,7 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
           if (connected()) return 'connected';
           if (getHolder() !== before) return 'unconfirmed';
           state = found;
-          if (found === 'absent') startupBlocked = false;
+          if (found === 'absent') startupBlocked = reconnectBlocked = false;
           return found;
         }).finally(() => { probing = null; });
       }
@@ -112,13 +132,16 @@ function createHolderConnection({ getHolder, setHolder, create, socket, env = pr
     },
     /** 接続しているサーバー（except）のほかに、このソケットの保持役のサーバーが無いか。 */
     others: (except, { signal } = {}) => holder.holderServerPresence(socket(), { ...query(), except, signal }),
-    /** 周期の処理。つながっていれば消えたソケットを作り直させ、確かめられない状態ならサーバーの有無だけを調べる。 */
-    async retry() {
-      if (!enabled()) return;
-      if (connected()) await getHolder().recoverSocket();
-      else if (state === 'unconfirmed') await this.probe();
+    /**
+     * 周期の処理（同時に1件）。つながっていれば消えたソケットを作り直させる。確かめられない状態なら、
+     * 作成の接続を許せるか（応答があり制御クライアントが無い）と、サーバーの有無を調べる。接続はしない。
+     */
+    retry() {
+      retrying ||= recheck().finally(() => { retrying = null; });
+      return retrying;
     },
   };
+  return api;
 }
 
 module.exports = { createHolderConnection };

@@ -6,6 +6,7 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const launchAttempts = require('./launchAttempts');
+const { composePrompt } = require('./addonChoices');
 const promptDirectories = new Set();
 
 const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -19,6 +20,44 @@ function validId(value) {
 function requiredText(value, max, multiline = false) {
   if (typeof value !== 'string' || !value.trim() || value.length > max || (multiline ? FORBIDDEN_MULTILINE : FORBIDDEN).test(value)) throw new Error('invalid addon text');
   return value;
+}
+
+// 作業ペインを開く前に選ぶ項目。空の配列は項目なしと同じなので undefined を返す。
+function validateChoices(raw, initialPrompt) {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length > 10) throw new Error('invalid addon choices');
+  const ids = new Set();
+  // どの組み合わせを選んでも上限に収まるかを、欄ごとの最長の指示と区切りの空白で確かめる。
+  let longest = initialPrompt.length;
+  const choices = Array.from(raw, (choice) => {
+    if (!choice || typeof choice !== 'object' || Array.isArray(choice)) throw new Error('invalid addon choice');
+    const id = requiredText(choice.id, 200);
+    if (ids.has(id)) throw new Error('duplicate addon choice');
+    ids.add(id);
+    const label = requiredText(choice.label, 200);
+    if (!Array.isArray(choice.options) || !choice.options.length || choice.options.length > 20) throw new Error('invalid addon options');
+    const values = new Set();
+    let extra = 0;
+    const options = Array.from(choice.options, (option) => {
+      if (!option || typeof option !== 'object' || Array.isArray(option)) throw new Error('invalid addon option');
+      const value = requiredText(option.value, 200);
+      if (values.has(value)) throw new Error('duplicate addon option');
+      values.add(value);
+      const prompt = option.prompt === '' ? '' : requiredText(option.prompt, 8000, true);
+      if (prompt) extra = Math.max(extra, prompt.length + 1);
+      return { value, label: requiredText(option.label, 200), prompt };
+    });
+    longest += extra;
+    return { id, label, options };
+  });
+  if (longest > 8000) throw new Error('addon prompt too long');
+  return choices.length ? choices : undefined;
+}
+
+// 選ばれた id と value から指示を組み立てた openPane を返す。選択が宣言に合わなければ null。
+function applySelections(openPane, selections) {
+  const composed = composePrompt(openPane.initialPrompt, openPane.choices, selections);
+  return composed && { ...openPane, initialPrompt: composed.prompt };
 }
 
 function validateDeclaration(raw) {
@@ -49,6 +88,8 @@ function validateDeclaration(raw) {
         cwd: path.normalize(cwd),
         initialPrompt: requiredText(button.initialPrompt, 8000, true),
       };
+      const choices = validateChoices(button.choices, result.openPane.initialPrompt);
+      if (choices) result.openPane.choices = choices;
     }
     return result;
   });
@@ -80,7 +121,7 @@ function resolveCard(config, listId, cardId) {
   if (!card) return null;
   let exists = false;
   try { exists = fs.statSync(card.openPane.cwd).isDirectory(); } catch { /* missing directory */ }
-  const digest = crypto.createHash('sha256').update(JSON.stringify([listId, card.id, card.openPane.cwd, card.openPane.initialPrompt])).digest('hex');
+  const digest = crypto.createHash('sha256').update(JSON.stringify([listId, card.id, card.openPane.cwd, card.openPane.initialPrompt, card.openPane.choices])).digest('hex');
   return { listId, listTitle: widget.title, card, exists, digest };
 }
 
@@ -119,4 +160,4 @@ process.on('exit', () => {
   }
 });
 
-module.exports = { validId, requiredText, validateDeclaration, registeredIds, readDeclaration, readDeclarations, resolveCard, matchesDigest, writePromptArgument, discardPromptArgument };
+module.exports = { validId, requiredText, validateDeclaration, registeredIds, readDeclaration, readDeclarations, resolveCard, matchesDigest, applySelections, writePromptArgument, discardPromptArgument };

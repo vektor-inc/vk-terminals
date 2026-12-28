@@ -26,7 +26,8 @@
         if (!preview.ok) { deps.error(preview); return; }
         const confirmed = await deps.confirm(preview, engineOptions.engine, key);
         if (!confirmed) return;
-        const result = await deps.launch(listId, cardId, preview.digest, engineOptions);
+        // 選択欄があるカードの確定は、選んだ id と value の配列が返る。
+        const result = await deps.launch(listId, cardId, preview.digest, engineOptions, Array.isArray(confirmed) ? confirmed : undefined);
         // null は addPane が失敗を通知済み。ほかの失敗値だけここで通知する。
         if (result === null) return;
         if (!result) deps.error({ error: 'invalid' });

@@ -2539,7 +2539,7 @@ ipcMain.handle('addon-widgets:preview', (_event, listId, cardId) => {
   if (!resolved.exists) return { ok: false, error: 'cwd-missing', cwd: resolved.card.openPane.cwd };
   const shell = resolvePaneShell();
   if (!launchAttempts.isSupportedLaunchShell(shell)) return { ok: false, error: 'shell-unsupported', shell: path.basename(shell) };
-  return { ok: true, listTitle: resolved.listTitle, cardTitle: resolved.card.title, cwd: resolved.card.openPane.cwd, initialPrompt: resolved.card.openPane.initialPrompt, digest: resolved.digest };
+  return { ok: true, listTitle: resolved.listTitle, cardTitle: resolved.card.title, cwd: resolved.card.openPane.cwd, initialPrompt: resolved.card.openPane.initialPrompt, choices: resolved.card.openPane.choices, digest: resolved.digest };
 });
 // 宣言的ウィジェットのコマンド中継（汎用）。renderer は宣言に載っていたコマンド断片
 // { action, taskId, to, expected } をそのまま渡し、main が検証・id/requestedAt 付与・追記する。
@@ -3434,14 +3434,16 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
   if (!restoredPaneCount) firstTerminalCreated = false;
 });
 ipcMain.handle('terminal:create', (_event, cwd, options = {}) => {
-  // renderer が送れるのは識別子だけ。作業フォルダと本文は押した時点で main が再取得する。
+  // renderer が送れるのは識別子と選択（id と value）だけ。作業フォルダと本文は押した時点で main が再取得する。
   if (options && options.addonWidget !== undefined) {
     const request = options.addonWidget;
     const resolved = request && addonWidgets.resolveCard(loadUserConfig(), request.listId, request.cardId);
     if (!resolved) throw new Error('ADDON_INVALID');
     if (!resolved.exists) throw new Error(`ADDON_CWD_MISSING:${resolved.card.openPane.cwd}`);
     if (!addonWidgets.matchesDigest(request, resolved)) throw new Error('ADDON_CHANGED');
-    return createTerminalPane(resolved.card.openPane.cwd, { engine: options.engine, model: options.model, noClaude: false }, null, null, resolved.card.openPane);
+    const openPane = addonWidgets.applySelections(resolved.card.openPane, request.selections);
+    if (!openPane) throw new Error('ADDON_INVALID');
+    return createTerminalPane(openPane.cwd, { engine: options.engine, model: options.model, noClaude: false }, null, null, openPane);
   }
   // 起動試行（issue #657）のペインは、受け付け済みで未作成の attemptId だけを 1 回作る。
   // 時間切れの後に画面側が遅れて作ろうとした場合・同じ attemptId の 2 枚目はここで弾く。

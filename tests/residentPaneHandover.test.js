@@ -257,10 +257,10 @@ test('制御クライアントが落ちて一覧から外れたペインを、�
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-hand-')));
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   const options = { env, home: dir, tmux };
-  const holder = new TmuxHolder(options);
+  const holder = new TmuxHolder({ ...options, presence: 'absent' });
   const context = { tmuxHolder: holder, TmuxHolder, holderOptions: () => options, HOLDER_TMUX: tmux, verifyHolder: () => true,
     resolveHolderPaneAgent: () => ({ hasAgent: false, generation: 0 }), process, console,
-    registered: new Map(), registerTerminalProcess: (id, pane) => context.registered.set(id, pane) };
+    ptys: new Map(), registerTerminalProcess: (id, pane) => context.ptys.set(id, pane) };
   t.after(() => {
     const current = context.tmuxHolder;
     try { current.command(['set-option', '-s', 'exit-empty', 'on']); current.command(['kill-session', '-t', current.session]); } catch (_) {}
@@ -271,7 +271,7 @@ test('制御クライアントが落ちて一覧から外れたペインを、�
     getHolder: () => context.tmuxHolder, setHolder: value => { context.tmuxHolder = value; }, create: () => new TmuxHolder(context.holderOptions()),
     socket: () => holder.socket, env, tmux });
   context.residentPaneStop = createResidentPaneStop();
-  vm.runInNewContext(block(main, 'function recordDeferredPane') + '\n' + block(main, 'function reattachHeldPane'), context);
+  vm.runInNewContext(block(main, 'function recordDeferredPane') + '\n' + block(main, 'async function reattachHeldPane'), context);
   const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env: { HOME: dir, PATH: env.PATH, TERM: 'xterm-256color' }, termId: '7' });
   // ウィンドウを残したまま、制御クライアントだけを落とす。
   const command = holder.command;
@@ -282,10 +282,11 @@ test('制御クライアントが落ちて一覧から外れたペインを、�
   holder.command = command;
   assert.equal(holder.active, false);
   // 引き渡しの周期の処理はつながない。次のペインの作成でつながったあとに登録し直す。
-  assert.throws(() => context.reattachHeldPane('7', pane), /not connected/);
+  context.residentPaneStop.track('7', pane);
+  await assert.rejects(context.reattachHeldPane('7', pane), /not connected/);
   context.holderConnection.open();
-  context.reattachHeldPane('7', pane);
-  const next = context.registered.get('7');
+  await context.reattachHeldPane('7', pane);
+  const next = context.ptys.get('7');
   assert.equal(next.paneId, pane.paneId);
   assert.equal(next.pid, pane.pid);
   assert.equal(context.tmuxHolder.active, true);
@@ -393,3 +394,35 @@ for (const [where, failAt] of [['しまう途中の描画', 1], ['配置の後�
     assert.equal(f.sent.length, 1);
   });
 }
+
+test('登録し直しの照会を待つ間に、接続の変化・終了・登録・停止が起きたら、二重に登録せず、トークンも解除しない', async t => {
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const events = {
+    '別の接続を試した': w => { w.changed = true; },
+    '制御クライアントが止まった': w => { w.changed = true; },
+    'アプリの終了': w => { w.controller.abort(); },
+    '同じ番号を登録した': w => { w.context.ptys.set('7', { isTmuxPane: true }); },
+    '同じペインを別の番号で登録した': w => { w.context.ptys.set('8', { isTmuxPane: true, paneId: '%1', pid: 100 }); },
+    'ペインを停止して控えを外した': w => { w.tracked = false; },
+    'ウィンドウの終了が通知された': w => { w.holder.closedWindows.add('@1'); },
+  };
+  for (const [name, happen] of Object.entries(events)) {
+    await t.test(name, async () => {
+      let answer;
+      const w = { changed: false, tracked: true, controller: new AbortController(), ran: [] };
+      w.holder = { active: true, closedWindows: new Set(), listPanesConfirmed: () => new Promise(resolve => { answer = resolve; }),
+        run: async args => w.ran.push(args), attachPane: () => ({}) };
+      w.context = { tmuxHolder: w.holder, ptys: new Map(), holderConnection: { mark: () => () => !w.changed },
+        residentPaneStop: { signal: w.controller.signal, tracks: () => w.tracked }, verifyHolder: () => true, HOLDER_TMUX: 'tmux',
+        registerTerminalProcess: () => assert.fail('登録しない'), recordDeferredPane() {}, resolveHolderPaneAgent: () => ({}), process };
+      vm.runInNewContext(block(main, 'async function reattachHeldPane'), w.context);
+      const done = w.context.reattachHeldPane('7', { paneId: '%1', pid: 100 });
+      happen(w);
+      answer({ server: { pid: 1, startTime: 1 }, panes: [{ paneId: '%1', pid: 100, windowId: '@1', residentToken: 'token' }] });
+      // 同じ番号を登録済みのときは、何もせず成功にする。
+      if (name === '同じ番号を登録した') await done;
+      else await assert.rejects(done);
+      assert.deepEqual(w.ran, []);
+    });
+  }
+});

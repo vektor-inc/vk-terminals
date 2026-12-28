@@ -488,7 +488,7 @@ test('tmux 実物: 秘密でない値（フォルダ名と世代番号）だけ�
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env, termId: '7' });
     assert.deepEqual(holder.listPanes().find(item => item.paneId === pane.paneId), { paneId: pane.paneId, pid: pane.pid, windowId: pane.windowId, termId: '7', backgroundWorkDir: null, agentGeneration: null, residentToken: null });
     holder.setBackgroundWorkValues(pane.windowId, { backgroundWorkDir: 'background-work-abc123', agentGeneration: 3 });

@@ -34,7 +34,7 @@ function mainStopPane(ptys, ledger, stoppedChildren, stop = async pid => { stopp
 function holderFixture(t) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-stop-')));
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
-  const holder = new TmuxHolder({ env, home: dir, tmux });
+  const holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
   const command = holder.command.bind(holder);
   // 後片付けは自分のセッションだけを終了し、空になった一時サーバーは自分で終了させる。
   const endServer = () => {

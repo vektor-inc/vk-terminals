@@ -14,6 +14,7 @@ const { createResidentAdapter } = require('../utils/residentAgentAdapter');
 const { residentError } = require('../utils/residentAgentErrors');
 const { stopAgentChildren, parseProcessTable } = require('../utils/restartAgent');
 const { execFileSync } = require('node:child_process');
+const { holderServerPresence } = require('../utils/paneHolder');
 
 const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
 const block = marker => main.slice(main.indexOf(marker), main.indexOf('\n}\n', main.indexOf(marker)) + 2);
@@ -37,7 +38,7 @@ function holderWorld(t) {
   const holders = [];
   const world = { dir, env, record: null }; // record は、保存してあるサーバーの記録。
   const open = (extra = {}) => { const holder = new TmuxHolder({ env, home: dir, tmux, record: () => world.record, ...extra }); holders.push(holder); return holder; };
-  const first = open();
+  const first = open({ presence: 'absent' });
   const server = first.server;
   t.after(async () => {
     const socket = path.join(dir, 'tmux.sock');
@@ -62,7 +63,7 @@ function holderWorld(t) {
 function connect(w, { record = () => null, holder = null } = {}) {
   const box = { holder };
   const connection = createHolderConnection({ getHolder: () => box.holder, setHolder: value => { box.holder = value; },
-    create: () => w.open({ record }), socket: () => path.join(w.dir, 'tmux.sock'), env: w.env, tmux, record });
+    create: presence => w.open({ record, presence }), socket: () => path.join(w.dir, 'tmux.sock'), env: w.env, tmux, record });
   return { box, connection };
 }
 const myself = async () => ({ pid: process.pid, startTime: Math.floor(Date.parse(await startedAt(process.pid)) / 1000) });
@@ -81,7 +82,8 @@ test('起動時にソケットが無ければ、保存した記録のサーバ�
   w.first.disconnect();
   fs.unlinkSync(w.first.socket);
   // 作り直させる前は、同じソケットに新しいサーバーを作らない。
-  assert.throws(() => w.open(), error => error.code === 'HOLDER_UNCONFIRMED');
+  const presence = await holderServerPresence(w.first.socket, { env: w.env, record });
+  assert.throws(() => w.open({ presence }), error => error.code === 'HOLDER_UNCONFIRMED');
   const c = connect(w, { record: () => record });
   assert.equal(await c.connection.prepare(), true);
   const next = c.connection.open();
@@ -100,7 +102,7 @@ test('記録と一致しないサーバーが生きていれば、合図を送�
   let record = { ...saved, ...await myself() };
   const c = connect(w, { record: () => record });
   await c.connection.prepare({ waitMs: 200 });
-  assert.throws(() => c.connection.open(), error => error.code === 'HOLDER_UNCONFIRMED');
+  await assert.rejects(c.connection.whenReady(() => c.connection.open()), error => error.code === 'HOLDER_UNCONFIRMED');
   record = saved;
   await c.connection.retry(); // 周期の処理は、合図も接続もしない
   assert.equal(c.connection.state, 'unconfirmed');
@@ -135,7 +137,7 @@ test('接続したあとで tmux の実行ファイルが置き換わっても�
   for (const file of [before, after]) { fs.copyFileSync(fs.realpathSync(tmux), file); fs.chmodSync(file, 0o755); }
   fs.symlinkSync(before, link);
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
-  const holder = new TmuxHolder({ env, home: dir, tmux: link });
+  const holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux: link });
   const { pid } = holder.server;
   t.after(async () => {
     try { holder.disconnect(); } catch (_) {}
@@ -221,8 +223,8 @@ function mainWorld(w, holder, { record = () => null, save } = {}) {
     resolveHolderPaneAgent: () => ({ hasAgent: false, generation: 0 }), ptys, nextId: 1, residentPaneStop: ledger, residentError, serverProcessEnded, process, console,
     registerTerminalProcess: (id, pane) => ptys.set(id, pane) };
   context.holderConnection = createHolderConnection({ getHolder: () => context.tmuxHolder, setHolder: value => { context.tmuxHolder = value; },
-    create: () => w.open({ record }), socket: () => path.join(w.dir, 'tmux.sock'), env: w.env, tmux, record });
-  vm.runInNewContext(['function rememberHolderServer', 'function isDeferredPane', 'function recordDeferredPane', 'async function locateResidentPane', 'function reattachHeldPane'].map(block).join('\n'), context);
+    create: presence => w.open({ record, presence }), socket: () => path.join(w.dir, 'tmux.sock'), env: w.env, tmux, record });
+  vm.runInNewContext(['async function rememberHolderServer', 'function isDeferredPane', 'function recordDeferredPane', 'async function locateResidentPane', 'async function reattachHeldPane'].map(block).join('\n'), context);
   return { context, ptys, ledger };
 }
 
@@ -613,4 +615,33 @@ test('画面の準備ができたら、終了を確認できないペインの�
   count = 0;
   await handler(event);
   assert.deepEqual(sent, [['resident-agents:pane-unconfirmed', 2]]);
+});
+
+test('引き渡しは同期の tmux を呼ばず、トークンの解除に失敗したら引き渡し待ちを残して次の周期でやり直す', { skip }, async t => {
+  quiet(t);
+  const w = holderWorld(t);
+  const pane = w.create(w.first, '7');
+  pane.setResidentToken(TOKEN);
+  w.first.panes.delete(pane.paneId); // 一覧に無い
+  const app = mainWorld(w, w.first);
+  app.ledger.defer(TOKEN);
+  const announced = [];
+  const listed = entry => [...app.ptys].find(([, item]) => app.context.isDeferredPane(entry, { token: item.residentToken, server: item.holder.server, paneId: item.paneId, pid: item.pid }))?.[0] || null;
+  const handover = createResidentPaneHandover({ getPty: id => app.ptys.get(id), ledger: app.ledger, reattach: app.context.reattachHeldPane,
+    announce: ids => announced.push(ids), notifyUnconfirmed() {}, listed, locate: entry => app.context.locateResidentPane(entry) });
+  const { command, run } = w.first;
+  const sync = [];
+  w.first.command = args => { sync.push(args[0]); return command.call(w.first, args); };
+  w.first.run = (args, options) => (args[0] === 'set-option' ? Promise.reject(new Error('set-option failed')) : run.call(w.first, args, options));
+  await handover.settle();
+  assert.deepEqual(app.ledger.deferred().map(item => item.token), [TOKEN]);
+  assert.equal(app.ptys.size, 0);
+  assert.deepEqual(announced, []);
+  w.first.run = run;
+  await handover.settle();
+  assert.deepEqual(sync, []);
+  assert.equal(app.ptys.get('7').paneId, pane.paneId);
+  assert.equal(app.ptys.get('7').residentToken, null);
+  assert.deepEqual(announced, [['7']]);
+  assert.equal(w.first.listPanes().find(item => item.paneId === pane.paneId).residentToken, null);
 });

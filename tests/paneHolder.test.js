@@ -23,10 +23,10 @@ test('指定した tmux だけを版確認・コマンド・停止に使う', t 
   const env = { HOME: dir, PATH: fakeDir + path.delimiter + (process.env.PATH || ''), VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux: wrapper });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux: wrapper });
     holder.command(['list-sessions']);
     holder.disconnect();
-    holder = new TmuxHolder({ env, home: dir, tmux: wrapper });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux: wrapper });
     holder.disconnect();
     assert.equal(stopHolder(holder.socket, wrapper, env), true);
     const calls = fs.readFileSync(log, 'utf8');
@@ -49,10 +49,10 @@ test('既存保持役への接続確認が false のときは制御接続しな�
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     holder.disconnect();
     const calls = [];
-    assert.throws(() => new TmuxHolder({ env, home: dir, tmux, verifyAttach: info => { calls.push(info); return false; } }), { code: 'HOLDER_VERIFICATION_FAILED' });
+    assert.throws(() => new TmuxHolder({ presence: 'absent', env, home: dir, tmux, verifyAttach: info => { calls.push(info); return false; } }), { code: 'HOLDER_VERIFICATION_FAILED' });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].stage, 'attach');
     assert.equal(calls[0].socket, holder.socket);
@@ -101,11 +101,11 @@ test('古い tmux は保持役の実行ディレクトリを作らずに拒否�
 function connectionFor(context, presence = () => 'absent') {
   return require('../utils/paneHolderConnection').createHolderConnection({
     getHolder: () => context.tmuxHolder, setHolder: holder => { context.tmuxHolder = holder; }, create: () => new context.TmuxHolder(), socket: () => '/tmp/holder/tmux.sock',
-    holder: { isHolderSocketReady: () => false, serverEnvironment: env => env, recoverHolderSocket: async () => false, holderServerPresenceSync: presence, holderServerPresence: async () => presence() },
+    holder: { isHolderSocketReady: () => false, serverEnvironment: env => env, recoverHolderSocket: async () => false, holderServerPresence: async () => presence() },
   });
 }
 
-test('保持役の初期化失敗後は次のペインで再試行せず、接続停止後は再生成する', () => {
+test('保持役の初期化失敗後は次のペインで再試行せず、接続停止後は再生成する', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const start = source.indexOf("    if (tmuxHolder && !tmuxHolder.active) tmuxHolder = null;", source.indexOf('function createTerminalPane('));
   const end = source.indexOf('    if (tmuxHolder) {', start);
@@ -120,21 +120,21 @@ test('保持役の初期化失敗後は次のペインで再試行せず、接�
     holderOptions: () => ({}), holderFailure: () => {}, holderSocketPath: () => '/tmp/holder/tmux.sock',
   };
   context.holderConnection = connectionFor(context);
-  const initialize = () => vm.runInNewContext(source.slice(start, end), context);
-  initialize();
-  initialize();
+  const initialize = () => context.holderConnection.whenReady(() => vm.runInNewContext(source.slice(start, end), context));
+  await initialize();
+  await initialize();
   assert.equal(attempts.length, 1);
   assert.equal(warnings.length, 1);
   assert.equal(context.tmuxUnavailable, true);
   context.tmuxUnavailable = false;
   context.tmuxHolder = { active: false };
-  initialize();
+  await initialize();
   assert.equal(attempts.length, 2);
   // 起動後の接続の失敗でサーバーの有無を確かめられない場合は、node-pty へ固定せず、次の接続は周期の処理が応答を確かめてから行う。
   context.tmuxHolder = null; context.tmuxUnavailable = false;
   context.holderConnection = connectionFor(context, () => 'unconfirmed');
-  initialize();
-  initialize();
+  await initialize();
+  await initialize();
   assert.equal(attempts.length, 3); // 応答を確かめるまで、次の作成では接続しない
   assert.equal(context.tmuxUnavailable, false);
 });
@@ -335,7 +335,7 @@ test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さ�
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir, VK915_DUMMY_SECRET: 'secret' };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     assert.throws(() => isSafeSocketPresent(holder.socket, fs, process.getuid() + 1));
     const injectedFile = path.join(dir, 'injected');
     const dangerousValue = `a\n"; touch ${injectedFile}; #`;
@@ -402,7 +402,7 @@ test('tmux 実物: 初期サーバーの秘密変数を後続ペインへ渡さ�
     holder.close();
     fs.writeFileSync(path.join(dir, 'tmux.lock'), '99999999', { mode: 0o600 });
     fs.writeFileSync(path.join(dir, 'pane-123-0123456789abcdef.sh'), 'stale', { mode: 0o600 });
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     assert.equal(fs.existsSync(path.join(dir, 'tmux.lock')), false);
     assert.equal(fs.existsSync(path.join(dir, 'pane-123-0123456789abcdef.sh')), false);
     assert.ok(holder.active);
@@ -479,8 +479,8 @@ test('接続中のクライアントがいる保持役には再接続しない',
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
-    assert.throws(() => new TmuxHolder({ env, home: dir, tmux }), /tmux holder socket is in use/);
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
+    assert.throws(() => new TmuxHolder({ presence: 'absent', env, home: dir, tmux }), /tmux holder socket is in use/);
   } finally {
     try { if (holder) stopHolder(holder.socket, tmux, env); } catch (_) {}
     holder?.disconnect();
@@ -498,7 +498,7 @@ test('保持役停止後も別ソケットの tmux サーバーは動く', t => 
   let holder;
   const otherSocket = path.join(second, 'other.sock');
   try {
-    holder = new TmuxHolder({ env, home: first, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: first, tmux });
     execFileSync(tmux, ['-S', otherSocket, 'new-session', '-d', '-s', 'other'], { env });
     assert.equal(stopHolder(holder.socket, tmux, env), true);
     assert.match(execFileSync(tmux, ['-S', otherSocket, 'list-sessions'], { env, encoding: 'utf8' }), /other/);
@@ -518,10 +518,10 @@ test('tmux 実物: 切断後に同じペインと番号へ再接続する', asyn
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env, termId: '7' });
     holder.disconnect();
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     assert.equal(holder.reattached, true);
     assert.equal(holder.listPanes().find(item => item.paneId === pane.paneId)?.termId, '7');
     const second = holder.createPane({ shell: '/bin/sh', cwd: dir, env, termId: '8' });
@@ -575,7 +575,7 @@ test('tmux 実物: 画面サイズへ合わせた後の履歴とカーソルを�
   const env = { HOME: dir, PATH: process.env.PATH || '/usr/bin:/bin', VK_TERMINALS_HOLDER_RUN_DIR: dir };
   let holder;
   try {
-    holder = new TmuxHolder({ env, home: dir, tmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux });
     const pane = holder.createPane({ shell: '/bin/sh', cwd: dir, env, termId: '7', cols: 60, rows: 37 });
     pane.write("i=1; while [ $i -le 45 ]; do printf 'line-%s\\n' $i; i=$((i+1)); done; printf 'あいうえお\\n'\r");
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -825,7 +825,7 @@ function observedHolders(t) {
       // 前の制御クライアントが離れるまで待つ。
       while (command.call(holder, ['list-clients', '-F', '#{client_pid}']).trim()) await new Promise(resolve => setTimeout(resolve, 20));
     }
-    holder = new TmuxHolder({ env, home: dir, tmux: realTmux });
+    holder = new TmuxHolder({ presence: 'absent', env, home: dir, tmux: realTmux });
     return holder;
   };
   const create = (target, termId) => target.createPane({ shell: '/bin/sh', cwd: dir, env: { HOME: dir, PATH: env.PATH, TERM: 'xterm-256color' }, termId });

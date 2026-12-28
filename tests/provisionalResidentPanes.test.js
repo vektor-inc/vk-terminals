@@ -48,7 +48,7 @@ function mainFlow() {
   const tracked = [];
   let handler;
   const context = {
-    workPaneRequests: new Map(),
+    workPaneRequests: new Map(), whenHolderReady: create => create(),
     win: { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } },
     nextNewPaneRequestId: 1, pendingNewPaneCallbacks: callbacks, provisionalResidentPanes,
     setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout: () => {}, Promise,

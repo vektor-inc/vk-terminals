@@ -609,7 +609,7 @@ function holderSocketPath() { return path.join(process.env.VK_TERMINALS_HOLDER_R
 const holderConnection = require('./utils/paneHolderConnection').createHolderConnection({
   getHolder: () => tmuxHolder,
   setHolder: holder => { tmuxHolder = holder; },
-  create: () => new TmuxHolder(holderOptions()),
+  create: presence => new TmuxHolder({ ...holderOptions(), presence }),
   socket: () => tmuxHolder?.socket || holderSocketPath(),
   env: HOLDER_ENV,
   tmux: HOLDER_TMUX,
@@ -621,16 +621,23 @@ const holderConnection = require('./utils/paneHolderConnection').createHolderCon
 const holderRetryTimer = PANE_HOLDER === 'tmux' && process.platform !== 'win32'
   ? setInterval(() => { holderConnection.retry().catch(error => console.warn('tmux holder retry:', error.message)); }, 2000)
   : null;
-// つながったサーバーを控える。実行ファイルの識別情報は、OS へ照会できてから足す。
-function rememberHolderServer(holder) {
-  if (!holder.server) return Promise.resolve();
-  residentPaneStop.rememberServer({ ...holder.server, socket: holder.socket });
-  return holder.serverRecord().then(record => {
-    // 照会の間に別のサーバーを控えていれば、古い結果は使わない。
-    const saved = residentPaneStop.server();
-    if (record && saved?.pid === record.pid && saved.startTime === record.startTime) residentPaneStop.rememberServer(record);
-  })
-    .catch(error => console.warn('tmux holder record:', error.message));
+// つながったサーバーを控える。識別情報と実行ファイルの識別情報は、照会できてから足す。
+async function rememberHolderServer(holder) {
+  const unchanged = holderConnection.mark();
+  const keep = () => residentPaneStop.rememberServer({ ...holder.server, socket: holder.socket });
+  if (holder.server) keep();
+  else {
+    if (!await holder.identifyServer() || !unchanged()) return;
+    keep();
+  }
+  const record = await holder.serverRecord();
+  // 照会の間に接続が変わったか、別のサーバーを控えていれば、古い結果は使わない。
+  const saved = residentPaneStop.server();
+  if (record && unchanged() && saved?.pid === record.pid && saved.startTime === record.startTime) residentPaneStop.rememberServer(record);
+}
+// ペインを作る入口は、この中で同期の create を呼ぶ（保持役へつなぐ必要があるときは、サーバーの有無を待ってから呼ぶ）。
+function whenHolderReady(create) {
+  return tmuxUnavailable ? create() : holderConnection.whenReady(create);
 }
 // 引き渡し待ちの相手（entry）と同じペインか。トークンを消したあとは、控えた場所（サーバー・ペイン番号・pid）で照合する。
 function isDeferredPane(entry, { token, server, paneId, pid }) {
@@ -3433,7 +3440,7 @@ ipcMain.on('terminal:restore-abandon', (event, ids) => {
   restoredPaneCount = [...ptys.values()].filter(pane => pane.isTmuxPane).length;
   if (!restoredPaneCount) firstTerminalCreated = false;
 });
-ipcMain.handle('terminal:create', (_event, cwd, options = {}) => {
+ipcMain.handle('terminal:create', (_event, cwd, options = {}) => whenHolderReady(() => {
   // renderer が送れるのは識別子と選択（id と value）だけ。作業フォルダと本文は押した時点で main が再取得する。
   if (options && options.addonWidget !== undefined) {
     const request = options.addonWidget;
@@ -3473,7 +3480,7 @@ ipcMain.handle('terminal:create', (_event, cwd, options = {}) => {
     ledger.markNotLaunched(claim.attemptId, 'PANE_CREATION_FAILED', claim);
     throw error;
   }
-});
+}));
 
 // 新規ペインで起動するシェル。HTTP 受け口（起動試行のシェル確認）とペイン作成で同じ判定を使う。
 function resolvePaneShell() {
@@ -4012,7 +4019,7 @@ ipcMain.handle('help:document', async () => {
 const openGuideTerminal = createGuideOpener({
   enabled: !!HELP_FEATURE,
   check: checkHelpStatus,
-  create: (engine) => createTerminalPane(null, {}, { token: GUIDE_LAUNCH, engine }),
+  create: (engine) => whenHolderReady(() => createTerminalPane(null, {}, { token: GUIDE_LAUNCH, engine })),
   isAlive: (id) => ptys.has(id),
 });
 ipcMain.handle('help:open-guide', () => openGuideTerminal());
@@ -4144,15 +4151,40 @@ async function discardResidentPane(id) {
 }
 
 // 一覧（ptys）から外れた保持役のペインを、同じペインのまま登録し直す。
-function reattachHeldPane(id, held) {
-  if (!tmuxHolder?.active) throw new Error('tmux holder is not connected');
-  const identity = tmuxHolder.listPanes().find(pane => pane.paneId === held.paneId && pane.pid === held.pid);
+// 常駐のトークンを消してから登録する。消せなければ例外にして、呼び出し側が次の周期でやり直す。
+async function reattachHeldPane(id, held) {
+  const holder = tmuxHolder;
+  if (!holder?.active) throw new Error('tmux holder is not connected');
+  const options = { signal: residentPaneStop.signal };
+  const unchanged = holderConnection.mark();
+  // 待つ間に起きた接続の変化・アプリの終了・同じペインの登録や停止を確かめる。登録済みなら true。
+  const settled = () => {
+    options.signal.throwIfAborted();
+    if (!unchanged()) throw new Error('tmux holder connection has changed');
+    if (ptys.has(id)) return true;
+    if (!residentPaneStop.tracks(id)) throw new Error('held pane has ended');
+    if ([...ptys.values()].some(pane => pane.isTmuxPane && pane.paneId === held.paneId && pane.pid === held.pid)) throw new Error('held pane is already registered');
+    return false;
+  };
+  const listing = await holder.listPanesConfirmed(options);
+  if (settled()) return;
+  const server = held.server;
+  if (server && (server.pid !== listing.server.pid || server.startTime !== listing.server.startTime)) throw new Error('tmux holder server has changed');
+  const identity = listing.panes.find(pane => pane.paneId === held.paneId && pane.pid === held.pid);
   if (!identity) throw new Error('held pane is not listed');
-  if (!verifyHolder({ stage: 'restore', tmuxPath: HOLDER_TMUX, socket: tmuxHolder.socket, paneId: identity.paneId })) throw new Error('tmux holder verification failed');
-  const pane = tmuxHolder.attachPane(identity);
+  if (!verifyHolder({ stage: 'restore', tmuxPath: HOLDER_TMUX, socket: holder.socket, paneId: identity.paneId })) throw new Error('tmux holder verification failed');
+  // 待つ間に終了の通知が届いていれば、登録しない（登録したあとには通知が来ない）。
+  const closed = () => holder.closedWindows.has(identity.windowId);
+  if (closed()) throw new Error('held pane has ended');
+  if (identity.residentToken) {
+    recordDeferredPane({ residentToken: identity.residentToken, holder, paneId: identity.paneId, pid: identity.pid });
+    await holder.run(['set-option', '-w', '-u', '-t', identity.windowId, '@vk_resident_token'], options);
+    if (settled()) return;
+    if (closed()) throw new Error('held pane has ended');
+  }
+  const pane = holder.attachPane({ ...identity, residentToken: null });
   const agent = resolveHolderPaneAgent(identity);
   registerTerminalProcess(id, pane, process.env.SHELL || '/bin/sh', { hasAgent: agent.hasAgent, generation: agent.hasAgent ? agent.generation : 1 });
-  try { recordDeferredPane(pane); pane.setResidentToken(null); } catch (error) { console.warn('Resident token could not be cleared:', error.message); }
 }
 // 引き渡し待ちのペインは、トークンを消す前に場所を控える。
 function recordDeferredPane(pane) {
@@ -4166,10 +4198,13 @@ async function locateResidentPane(entry) {
   const unreachable = () => residentError('holder-unreachable', 'The tmux server of the resident pane is not reachable');
   const state = await holderConnection.probe(options);
   if (state === 'unconfirmed') throw unreachable();
+  // このあとの照会の間に接続が変われば、結果を使わない。
+  const unchanged = holderConnection.mark();
   let responder = null;
   if (state === 'connected') {
     const holder = tmuxHolder;
     const listing = await holder.listPanesConfirmed(options);
+    if (!unchanged()) throw unreachable();
     responder = listing.server;
     const identity = listing.panes.find(pane => isDeferredPane(entry, { token: pane.residentToken, server: responder, paneId: pane.paneId, pid: pane.pid }));
     if (identity) {
@@ -4187,6 +4222,7 @@ async function locateResidentPane(entry) {
   // 記録したサーバーが応答元と違うときは、そのサーバーの終了を確かめる。
   if (server && !(responder?.pid === server.pid && responder.startTime === server.startTime)
     && !await serverProcessEnded(server, options)) throw unreachable();
+  if (!unchanged()) throw unreachable();
   return null;
 }
 // 画面が通常のペインとして登録した。ここで引き渡しを終える。

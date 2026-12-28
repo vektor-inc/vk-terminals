@@ -237,6 +237,29 @@ test('選んだ選択肢が完成形の表示と起動時の指示に反映さ�
     await select.selectOption('auto');
     await expect(prompt).toHaveText('更新を確認してください --publish=auto');
     await expect(added).toHaveText('選択で末尾に追加: --publish=auto');
+    // 欄の幅を変えても指示の語は「--」の直後で分かれず、表示の文字列も変わらない。
+    for (const target of [prompt, added]) {
+      const result = await target.evaluate((element) => {
+        const text = element.textContent;
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        let node = walker.nextNode();
+        while (node && !node.data.includes('--publish=auto')) node = walker.nextNode();
+        const range = document.createRange();
+        range.setStart(node, node.data.indexOf('--publish=auto'));
+        range.setEnd(node, node.data.indexOf('--publish=auto') + '--publish=auto'.length);
+        const split = [];
+        for (let width = 420; width >= 160; width -= 2) {
+          element.style.width = `${width}px`;
+          const tops = new Set([...range.getClientRects()].map((rect) => Math.round(rect.top)));
+          if (tops.size !== 1) split.push(width);
+        }
+        element.style.width = '';
+        return { text, split };
+      });
+      expect(result.split).toEqual([]);
+      expect(result.text.endsWith('--publish=auto')).toBe(true);
+    }
+    expect(await prompt.evaluate((element) => element.textContent)).toBe('更新を確認してください --publish=auto');
     await modal.locator('.confirm-start-task').click();
     await expect(win.locator('.pane')).toHaveCount(2, { timeout: 20_000 });
     await expect.poll(() => fs.existsSync(capture)).toBe(true);

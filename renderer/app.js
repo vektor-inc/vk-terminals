@@ -5859,6 +5859,21 @@ function openApplyContentTableConfirmDialog(message, onConfirm) {
 let startTaskConfirmOpen = false;
 let addonPaneConfirmOpen = false;
 
+// --publish=auto などは「--」の直後で折り返されるため、ハイフンのある語は1語ずつ箱にまとめる。
+// 空白と改行は元の文字のまま置き、表示する文字列（textContent）は変えない。
+function appendAddedInstructions(parent, text) {
+  for (const part of text.split(/(\s+)/)) {
+    if (!part.includes('-')) {
+      parent.append(part);
+      continue;
+    }
+    const word = document.createElement('span');
+    word.className = 'confirm-addon-pane-word';
+    word.textContent = part;
+    parent.append(word);
+  }
+}
+
 // 選択欄があるカードの確定は true の代わりに、選んだ id と value の配列で解決する。
 function openAddonPaneConfirmDialog(preview, engine, focusKey) {
   if (addonPaneConfirmOpen) return Promise.resolve(false);
@@ -5946,7 +5961,9 @@ function openAddonPaneConfirmDialog(preview, engine, focusKey) {
       const showSelected = () => {
         // main の起動と同じ関数で完成形を作る。
         const composed = VKAddonChoices.composePrompt(preview.initialPrompt, choices, selections());
-        prompt.textContent = composed.prompt;
+        // 足した指示は完成形の末尾にあるので、その手前と分けて組み立てる。
+        prompt.textContent = composed.prompt.slice(0, composed.prompt.length - composed.added.length);
+        appendAddedInstructions(prompt, composed.added);
         // 文が変わらないときは書き換えず、同じ内容を読み上げ直させない。
         if (composed.added === shownAdded) return;
         shownAdded = composed.added;
@@ -5954,7 +5971,7 @@ function openAddonPaneConfirmDialog(preview, engine, focusKey) {
         if (shownAdded) {
           const value = document.createElement('span');
           value.className = 'confirm-addon-pane-added-value';
-          value.textContent = shownAdded;
+          appendAddedInstructions(value, shownAdded);
           added.appendChild(value);
         }
       };

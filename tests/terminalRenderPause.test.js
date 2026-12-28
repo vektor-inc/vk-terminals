@@ -151,6 +151,77 @@ for (const atBottom of [true, false]) {
   })
 }
 
+// 再表示しても、次のフレームの前に格納し直されると反映できない。次に表示できるまで要求を残す（issue #800）。
+for (const atBottom of [true, false]) {
+  for (const resizeAgain of [false, true]) {
+    test(`再表示の直後、描画前に再び格納しても${atBottom ? '末尾への追従を失わない' : '履歴の閲覧位置を保持する'}${resizeAgain ? '（再格納中にもう一度リサイズ）' : ''}`, t => {
+      const { term, service, calls, flush } = createTerminal(t)
+      let resize
+      term.onResize = callback => { resize = callback }
+      term.buffer = { active: { baseY: 100, viewportY: atBottom ? 100 : 30 } }
+      term._core._viewport = {
+        queueSync() { service.addRefreshCallback(() => calls.push(['sync'])) }
+      }
+      term.scrollToBottom = () => calls.push(['bottom'])
+      installSelectionPauseGuard(term)
+      service._handleIntersectionChange({ isIntersecting: false })
+      resize()
+      // 旧寸法のまま表示位置がずれても、最初のリサイズ時の追従状態を使う。
+      term.buffer.active.viewportY = 20
+
+      // 表示と再格納を繰り返し、どちらも停止中にフレームを迎える。
+      for (let i = 0; i < 2; i++) {
+        service._handleIntersectionChange({ isIntersecting: true })
+        service._handleIntersectionChange({ isIntersecting: false })
+        if (resizeAgain) resize()
+        flush()
+        assert.equal(calls.some(([name]) => name === 'bottom'), false)
+      }
+      calls.length = 0
+
+      service._handleIntersectionChange({ isIntersecting: true })
+      flush()
+      assert.deepEqual(calls, atBottom ? [['sync'], ['bottom']] : [['sync']])
+
+      // 反映できた要求は残さず、次の開閉で勝手にスクロールしない。
+      service._handleIntersectionChange({ isIntersecting: false })
+      service._handleIntersectionChange({ isIntersecting: true })
+      flush()
+      assert.equal(calls.length, atBottom ? 2 : 1)
+    })
+  }
+}
+
+test('表示・再格納・再表示が1フレームに収まっても、末尾への追従は1回だけ行う', t => {
+  const { term, service, calls, flush } = createTerminal(t)
+  let resize
+  term.onResize = callback => { resize = callback }
+  term.buffer = { active: { baseY: 100, viewportY: 100 } }
+  term._core._viewport = { queueSync() {} }
+  term.scrollToBottom = () => calls.push(['bottom'])
+  installSelectionPauseGuard(term)
+  service._handleIntersectionChange({ isIntersecting: false })
+  resize()
+  service._handleIntersectionChange({ isIntersecting: true })
+  service._handleIntersectionChange({ isIntersecting: false })
+  service._handleIntersectionChange({ isIntersecting: true })
+  flush()
+  assert.deepEqual(calls, [['bottom']])
+})
+
+test('実物の xterm.js: 再表示の直後、描画前に再び格納しても選択更新を失わない', t => {
+  const { term, service, calls, flush } = createTerminal(t)
+  installSelectionPauseGuard(term)
+  service._handleIntersectionChange({ isIntersecting: false })
+  service.handleSelectionChanged([1, 1], [4, 1], false)
+  service._handleIntersectionChange({ isIntersecting: true })
+  service._handleIntersectionChange({ isIntersecting: false })
+  flush()
+  service._handleIntersectionChange({ isIntersecting: true })
+  flush()
+  assert.deepEqual(calls, [['rows', 0, 4], ['selection', [1, 1], [4, 1], false]])
+})
+
 test('open 前や将来の内部構造では例外を出さず、元の処理を変更しない', t => {
   for (const term of [undefined, {}, { _core: {} }, { _core: { _renderService: {} } }]) {
     assert.equal(installSelectionPauseGuard(term), false)

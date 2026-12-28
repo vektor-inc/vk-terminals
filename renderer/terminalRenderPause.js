@@ -48,6 +48,7 @@
 
     let pendingResize = false
     let followBottom = false
+    let syncQueued = false
     term.onResize(() => {
       if (!service._isPaused) return
       if (!pendingResize) {
@@ -59,13 +60,16 @@
     const handleIntersectionChange = service._handleIntersectionChange
     service._handleIntersectionChange = function (entry) {
       const result = handleIntersectionChange.call(this, entry)
-      if (!this._isPaused && pendingResize) {
-        pendingResize = false
+      if (!this._isPaused && pendingResize && !syncQueued) {
+        syncQueued = true
         // 寸法の同期を先に予約し、その後で末尾への追従を戻す。履歴閲覧中は動かさない。
         viewport.queueSync()
-        const shouldFollow = followBottom
         this.addRefreshCallback(() => {
-          if (shouldFollow && !this._isPaused) term.scrollToBottom()
+          syncQueued = false
+          // 描画前に再び格納されたときは要求を残し、次の表示でやり直す。
+          if (this._isPaused) return
+          pendingResize = false
+          if (followBottom) term.scrollToBottom()
         })
       }
       return result

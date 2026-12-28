@@ -206,8 +206,7 @@ test('常駐ペインの保護の判定を揃える: 復元は保持役の一覧
   f.add('9', TOKEN);
   const file = path.join(f.directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
   atomicWrite(file, JSON.stringify({ id: 'another', token: TOKEN, engine: 'codex' }));
-  assert.equal(await f.adapter.restore({ id: 'one' }), null); // 中身の ID が違う
-  assert.equal(f.adapter.owns('9'), false);
+  await assert.rejects(f.adapter.restore({ id: 'one' }), error => error.reason === 'restore-failed'); // 中身の ID が違う
 });
 
 test('定義の無い常駐ペインの扱いを揃える: 手放したペインは所有を外し、復元でも停止でも二度と対象にしない（終了に失敗していても）', async t => {
@@ -502,4 +501,64 @@ test('A168: 終了時に残した起動票・結果・ログと運用記録は�
   await next.reconcile({ agents: [], error: '' });
   assert.deepEqual(shutdownPaths(f).map(file => fs.existsSync(file)), [false, false, false]);
   assert.equal(f.files.read('one'), null);
+});
+
+// 名前（定義の鍵 + トークン）が合うのに、中身を確かめられない起動票。
+const UNVERIFIABLE_TICKETS = [
+  ['ID が違う', JSON.stringify({ id: 'another', token: TOKEN, engine: 'codex' })],
+  ['トークンが違う', JSON.stringify({ id: 'one', token: OTHER, engine: 'codex' })],
+  ['JSON として壊れている', '{"id":"one",'],
+  ['null', 'null'],
+  ['配列', '[]'],
+  ['文字列', '"one"'],
+  ['読めない', null],
+];
+function breakTicket(f, token, body) {
+  const file = path.join(f.directory, 'resident-agents', `${agentKey('one')}-${token}.launch`);
+  if (body === null) fs.chmodSync(file, 0o000); else atomicWrite(file, body);
+}
+for (const [name, body] of UNVERIFIABLE_TICKETS) {
+  test(`起動票の中身を確かめられないペインは、引き継ぎの失敗にする: ${name}`, { skip: body === null && process.getuid?.() === 0 }, async t => {
+    const f = fixture(t);
+    f.add('9', TOKEN);
+    breakTicket(f, TOKEN, body);
+    await assert.rejects(f.adapter.restore({ id: 'one' }), error => error.matchedToken === TOKEN);
+    assert.equal(f.adapter.owns('9'), true); // 保護を保ち、定義の削除で通常のペインへ戻せるようにする
+    assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), null);
+    f.adapter.rememberSession('9', OTHER); // 確かめられない起動票は書き換えない
+    assert.deepEqual(f.adapter.forget('one'), ['9']);
+  });
+}
+
+test('起動票の中身を確かめられないペインが混じる複数の候補は、どれも採用せず、全部を手放せるようにする', async t => {
+  for (const broken of [[TOKEN], [TOKEN, OTHER]]) {
+    const f = fixture(t);
+    f.add('2', TOKEN); f.add('3', OTHER);
+    for (const token of broken) breakTicket(f, token, 'null');
+    await assert.rejects(f.adapter.restore({ id: 'one' }), error => error.reason === 'duplicate-panes');
+    assert.deepEqual(f.adapter.forget('one').sort(), ['2', '3']);
+  }
+});
+
+test('起動票の中身が食い違う間は新しいペインを起動せず、カードに理由を出し、直れば同じペインを引き継ぐ', async t => {
+  const f = fixture(t);
+  f.add('9', TOKEN);
+  const file = path.join(f.directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
+  const original = fs.readFileSync(file, 'utf8');
+  breakTicket(f, TOKEN, JSON.stringify({ id: 'another', token: TOKEN, engine: 'codex' }));
+  let launches = 0;
+  const runtime = createResidentRuntime({ files: createResidentFiles(f.directory), ...f.adapter,
+    launch: async () => { launches++; return { termId: '10', conversationId: null }; }, alive: async () => null });
+  const warn = console.warn; console.warn = () => {};
+  t.after(() => { console.warn = warn; });
+  const definitions = { agents: [{ id: 'one', name: 'One', engine: 'codex', model: '', role: 'r', persona: '', knowledge: [] }], error: '' };
+  await runtime.reconcile(definitions);
+  await runtime.tick(); await runtime.tick();
+  assert.equal(launches, 0);
+  assert.equal(runtime.states()[0].reason, 'restore-failed');
+  assert.match(runtime.states()[0].error, /引き継げませんでした/);
+  atomicWrite(file, original);
+  await runtime.tick();
+  assert.equal(runtime.states()[0].termId, '9');
+  await runtime.close();
 });

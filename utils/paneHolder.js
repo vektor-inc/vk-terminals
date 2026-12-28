@@ -172,6 +172,9 @@ function parseListedPanes(output) {
   return panes;
 }
 
+// tmux サーバーが無いときの応答。権限の拒否など、ほかの接続の失敗は含めない。
+const NO_SERVER = /no server running|(?:error connecting to|failed to connect to server).*(?:No such file or directory|Connection refused)/i;
+
 class PaneAdapter {
   constructor(holder, paneId, pid, windowId) {
     this.holder = holder;
@@ -487,6 +490,35 @@ class TmuxHolder {
   command(args) {
     isSafeSocketPresent(this.socket);
     return execFileSync(this.tmux, ['-S', this.socket, '-f', this.config, ...args.map(escapeTmuxArgument)], { env: this.env, encoding: 'utf8', timeout: 5000 });
+  }
+  // 制御クライアントを通さず、別の tmux を非同期で呼ぶ。制御クライアントが落ちていても届き、応答が遅くても main を止めない。
+  run(args) {
+    return new Promise((resolve, reject) => {
+      execFile(this.tmux, ['-S', this.socket, '-f', this.config, ...args.map(escapeTmuxArgument)], { env: this.env, encoding: 'utf8', timeout: 3000 },
+        (error, stdout, stderr) => (error ? reject(Object.assign(error, { stderr })) : resolve(stdout)));
+    });
+  }
+  /**
+   * このペインが tmux に残っているか。tmux サーバーが終了していれば false、問い合わせに失敗して分からなければ例外。
+   * ペイン番号は作り直したサーバーで使い回されるため、プロセス番号も照合する。
+   */
+  async hasPane({ paneId, pid }) {
+    if (!isSafeSocketPresent(this.socket)) return false;
+    let output;
+    try { output = await this.run(['list-panes', '-a', '-F', '#{pane_id} #{pane_pid}']); }
+    catch (error) {
+      if (NO_SERVER.test(error.stderr)) return false;
+      throw error;
+    }
+    return output.split('\n').includes(`${paneId} ${pid}`);
+  }
+  /** ペインを終了し、消えたことを確かめる。残っている・確かめられないときは例外。 */
+  async killPaneConfirmed(pane) {
+    if (!await this.hasPane(pane)) return;
+    let failure;
+    // 直前に自然終了したペインは失敗するため、成否は下の問い合わせで決める。
+    try { await this.run(['kill-pane', '-t', pane.paneId]); } catch (error) { failure = error; }
+    if (await this.hasPane(pane)) throw new Error(`tmux pane ${pane.paneId} is still running${failure ? `: ${failure.message}` : ''}`);
   }
   createPane({ shell, cwd, env, termId, cols = 80, rows = 24 }) {
     if (!this.active) throw new Error('tmux control client stopped');

@@ -111,6 +111,7 @@ const { getReadyPatternForEngine, attachTrustAutoResponder } = require('./utils/
 // 終了時、各 pty の onExit（終了通知）が届くまで待ってから終わらせるための小道具
 // （issue #409）。詳細は utils/ptyShutdown.js のコメントを参照。
 const { terminatePtyAndWait, terminateAllPtysAndWaitIncludingExiting } = require('./utils/ptyShutdown');
+const residentPaneStop = require('./utils/residentPaneStop').createResidentPaneStop();
 // before-quit の待ち合わせ状態（idle/pending/done）とペイン作成の可否判定を切り出した
 // 状態機械（issue #409 レビュー対応・MEDIUM-2）。詳細は utils/ptyShutdownGate.js を参照。
 const { createPtyShutdownGate } = require('./utils/ptyShutdownGate');
@@ -3063,6 +3064,7 @@ function registerTerminalProcess(id, ptyProcess, shell, { hasAgent, generation =
     if (win && !win.isDestroyed()) win.webContents.send('terminal:exit', id);
   });
   ptys.set(id, ptyProcess);
+  residentPaneStop.track(id, ptyProcess);
   ptyShellExecutables.set(id, shell);
   agentGenerations.initialize(id, hasAgent);
   for (let index = 1; index < generation; index++) agentGenerations.increment(id);
@@ -4055,6 +4057,13 @@ ipcMain.on('terminal:close-pane-done', (event, payload = {}) => {
   resolve(result);
 });
 
+// 作成に失敗した常駐ペインの片付け。保持役のペインは消えたことを確かめ、確かめられなければ通常のペインとして画面に出す（見えないまま残さない）。
+async function discardResidentPane(id) {
+  if (!residentPaneStop.tracks(id)) { killPane(id); return; }
+  try { await residentPaneStop.stop(id); }
+  catch (error) { console.warn('Resident pane cleanup:', error.message); announceDemotedResidentPanes([id]); }
+}
+
 /**
  * 指定された cwd で追加ペインを 1 枚作成する。
  * 内部的には renderer の splitPane を呼び出すのと同じ経路（pendingNewPaneCallbacks）を使う。
@@ -4088,8 +4097,9 @@ function createAdditionalPane(cwd, options = {}) {
       const mapped = provisionalResidentPanes.termIdFor(requestId);
       if (result?.error || !mapped || typeof result?.termId !== 'string' || result.termId !== mapped) {
         const failedTermId = provisionalResidentPanes.fail(requestId);
-        try { if (failedTermId) killPane(failedTermId); } catch (error) { console.warn('Resident pane cleanup:', error.message); }
-        return { error: result?.error || 'resident pane creation failed' };
+        const failure = { error: result?.error || 'resident pane creation failed' };
+        if (!failedTermId) return failure;
+        return discardResidentPane(failedTermId).catch(error => console.warn('Resident pane cleanup:', error.message)).then(() => failure);
       }
       provisionalResidentPanes.succeed(requestId);
       return { termId: mapped };
@@ -4264,12 +4274,17 @@ function startResidents() {
         if (!launched) staged?.discard();
         if (restartAgentOperations.get(termId) === slot) restartAgentOperations.delete(termId); release(); }
     },
-    stopPane: async id => {
+    stopPane: async (id, { shutdown = false } = {}) => {
       const p = ptys.get(id);
+      const stopChildren = async pid => {
+        agentLifecycles.cancelPending(id, agentGenerations.get(id));
+        const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal) });
+        if (!stopped) throw new Error('Resident process could not be stopped');
+      };
+      // 保持役のペインは、一覧（ptys）に無くても実物を確かめる。アプリの終了の停止は、待ち時間を増やさないため確かめない。
+      if (!shutdown && residentPaneStop.tracks(id)) return residentPaneStop.stop(id, stopChildren);
       if (!p) return;
-      agentLifecycles.cancelPending(id, agentGenerations.get(id));
-      const stopped = await stopAgentChildren(p.pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (pid, signal) => process.kill(pid, signal) });
-      if (!stopped) throw new Error('Resident process could not be stopped');
+      await stopChildren(p.pid);
       await terminatePtyAndWait(p);
     },
     send: (channel, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(channel, ...args); },

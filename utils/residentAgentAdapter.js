@@ -18,7 +18,8 @@ function launchFile(directory, id, token) {
 }
 /**
  * 保持役のトークンと、検証済みの起動票を突き合わせる（定義 ID ごと）。アダプターの復元で、所有権を引き継ぐときに使う。
- * 起動票が無ければ null、開けない・安全でない起動票は例外。保存されたペイン番号には依存しない。
+ * 起動票が無ければ null。開けない・安全でない・読めない形・中身の ID やトークンが食い違う起動票は例外
+ * （null にすると、引き継ぐペインが無いと扱われて二重に起動する）。保存されたペイン番号には依存しない。
  */
 function matchLaunch(directory, recordId, token) {
   if (!isValidConversationId(token)) return null;
@@ -28,7 +29,8 @@ function matchLaunch(directory, recordId, token) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
-  return config.id === recordId && config.token === token ? { token, file, config } : null;
+  if (!config || typeof config !== 'object' || Array.isArray(config) || config.id !== recordId || config.token !== token) throw new Error('Resident launch ticket does not match its pane');
+  return { token, file, config };
 }
 const TICKET_NAME = /^([a-f0-9]{64})-([0-9a-f-]+)\.launch$/;
 /** resident-agents フォルダの起動票の名前から、トークン → 定義の鍵（agentKey）を作る。フォルダを読めなければ null。 */
@@ -163,14 +165,25 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   };
   async function restore(record) {
     const candidates = [];
+    const unverified = []; // 起動票の名前は合うのに、中身を確かめられないペイン。
     for (const [id, pane] of listPtys()) {
-      const matched = matchLaunch(dataDirectory, record.id, pane?.residentToken); // トークンは保持役の一覧で受け取った値（照会しない）。起動票の中身（ID・トークン）は照合する。
-      if (matched) candidates.push({ id, ...matched });
+      const token = pane?.residentToken; // 保持役の一覧で受け取った値（照会しない）。起動票の中身（ID・トークン）は照合する。
+      try {
+        const matched = matchLaunch(dataDirectory, record.id, token);
+        if (matched) candidates.push({ id, ...matched });
+      } catch (error) { unverified.push({ id, token, file: launchFile(dataDirectory, record.id, token), unverified: true, error }); }
     }
-    if (candidates.length > 1) {
+    const claimed = [...candidates, ...unverified];
+    if (claimed.length > 1) {
       // 曖昧なときは選ばず、全候補を保護・削除できるよう所有権だけ登録する。
-      for (const c of candidates) owners.set(String(c.id), { token: c.token, file: c.file, id: record.id });
+      for (const c of claimed) owners.set(String(c.id), { token: c.token, file: c.file, id: record.id, unverified: c.unverified });
       throw residentError('duplicate-panes', 'Multiple resident panes claim this definition');
+    }
+    if (unverified.length) {
+      const [{ id, token, file, error }] = unverified;
+      // 定義を削除したときに通常のペインへ戻せるよう、所有権だけ登録する。同じ起動の持ち主を記録済みなら保つ。
+      if (owners.get(String(id))?.token !== token) owners.set(String(id), { token, file, id: record.id, unverified: true });
+      throw Object.assign(residentError('restore-failed', error.message), { matchedToken: token });
     }
     if (!candidates.length) return null;
     const candidate = candidates[0];
@@ -344,7 +357,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // アプリの終了時の停止: 所有の照合とペインの停止だけ。会話 ID の取り直し（同期の ps・lsof）も、起動票・結果・ログの削除もしない（次の起動の片付けが引き取る）。
   async function stopForShutdown(record) {
     ownerOf(record);
-    await stopPane(record.termId);
+    await stopPane(record.termId, { shutdown: true });
   }
   async function stop(record) {
     const owner = ownerOf(record);
@@ -478,7 +491,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     },
     rememberSession(termId, conversationId) {
       const owner = owners.get(termId);
-      if (!owner || !isValidConversationId(conversationId)) return;
+      if (!owner || owner.unverified || !isValidConversationId(conversationId)) return;
       // 復元時にも起動票の古い ID へ戻らないよう同期する。
       const config = readPrivateJson(owner.file);
       atomicWrite(owner.file, JSON.stringify({ ...config, conversationId }));
@@ -489,7 +502,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     // 入口の資格情報から、いまの常駐ペインを引く。持ち主のトークンが今の起動のものと一致するときだけ（停止・起動し直し・定義の削除・会話の切り替えのあとは null）。
     paneOf({ residentId, ownerToken }) {
       for (const [termId, owner] of owners) {
-        if (owner.id !== residentId || owner.token !== ownerToken || !getPty(termId)) continue;
+        if (owner.unverified || owner.id !== residentId || owner.token !== ownerToken || !getPty(termId)) continue;
         // ランナーが CLI の終了を記録した起動は、ペインと持ち主のトークンが残っていても使えない。
         let result = null;
         try { result = readResult(owner); } catch (_) { /* まだ書かれていない・読めない */ }

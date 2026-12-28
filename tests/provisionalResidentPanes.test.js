@@ -53,7 +53,7 @@ function mainFlow() {
     setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout: () => {}, Promise,
     ipcMain: { handle: (_name, callback) => { handler = callback; } },
     addonWidgets: {}, loadUserConfig: () => ({}), getLaunchAttemptLedger: () => null, killed, created: [],
-    killPane: id => killed.push(id), createTerminalPane: () => { context.created.push(1); return { id: '7' }; },
+    killPane: id => killed.push(id), discardResidentPane: async id => { killed.push(id); }, createTerminalPane: () => { context.created.push(1); return { id: '7' }; },
   };
   vm.runInNewContext(source.slice(source.indexOf('function createAdditionalPane'), source.indexOf('// 常駐処理は最初のペイン')), context);
   const create = source.slice(source.indexOf("ipcMain.handle('terminal:create'"), source.indexOf('// 新規ペインで起動するシェル。'));

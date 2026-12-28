@@ -63,6 +63,9 @@ test('追加リストのカードを確認して新しい作業ペインを開�
     await expect(modal).toBeVisible();
     await expect(modal.locator('.confirm-addon-pane-cwd')).toContainText(cwd);
     await expect(modal.locator('.confirm-addon-pane-prompt')).toHaveText('更新を確認してください');
+    // 選択肢を宣言していないカードには、選択欄も追加指示の行も作らず、本文も変えない。
+    await expect(modal.locator('select, .confirm-addon-pane-choices, .confirm-addon-pane-added')).toHaveCount(0);
+    await expect(modal.locator('.confirm-message')).toHaveText('次の作業フォルダで新しいペインを開き、下の初期プロンプトで AI を起動します。内容を確認してから起動してください。');
     await expect(modal.locator('.confirm-cancel')).toBeFocused();
     await win.keyboard.press('Escape');
     await expect(modal).toHaveCount(0);
@@ -196,6 +199,83 @@ test('確認後に宣言の内容が変わると作業ペインを起動しな�
       }
     } finally {
       fs.rmSync(path.join(fixtures, 'calls.jsonl'), { force: true });
+    }
+  }
+});
+
+// issue #836
+test('選んだ選択肢が完成形の表示と起動時の指示に反映される', async () => {
+  const fixtures = sharedRoot;
+  const file = path.join(fixtures, 'addons/project.json');
+  const capture = path.join(fixtures, 'calls.jsonl');
+  const bin = path.join(fixtures, 'bin');
+  const value = declaration(path.join(fixtures, 'work'));
+  value.cards[0].openPane.choices = [
+    { id: 'publish', label: '記事の公開', options: [{ value: 'manual', label: '手動', prompt: '' }, { value: 'auto', label: '自動', prompt: '--publish=auto' }] },
+  ];
+  let launched;
+  try {
+    // 前のテストが起動内容を書かない偽コマンドに差し替えるため、引数を記録するものへ戻す。
+    const fake = `#!/usr/bin/env node\nrequire('fs').appendFileSync(process.env.VK_ADDON_E2E_CAPTURE, JSON.stringify({ args: process.argv.slice(2) }) + '\\n'); setTimeout(() => {}, 60000);\n`;
+    for (const engine of ['claude', 'codex']) fs.writeFileSync(path.join(bin, engine), fake, { mode: 0o755 });
+    fs.writeFileSync(file, JSON.stringify(value));
+    launched = shared;
+    const { win } = launched;
+    await win.reload();
+    await expect(win.locator('#addon-widget-project')).toBeVisible();
+    const toggle = win.locator('#addon-widget-project .sidebar-section-toggle');
+    if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+    await win.locator('#addon-widget-project .addon-item-open-pane').click();
+    const modal = win.locator('.confirm-addon-pane-modal');
+    const prompt = modal.locator('.confirm-addon-pane-prompt');
+    const added = modal.locator('.confirm-addon-pane-added');
+    const select = modal.getByLabel('記事の公開');
+    await expect(modal.locator('.confirm-cancel')).toBeFocused();
+    await expect(select).toHaveValue('manual');
+    await expect(prompt).toHaveText('更新を確認してください');
+    await expect(added).toHaveText('選択で追加される指示はありません');
+    await select.selectOption('auto');
+    await expect(prompt).toHaveText('更新を確認してください --publish=auto');
+    await expect(added).toHaveText('選択で末尾に追加: --publish=auto');
+    // 欄の幅を変えても指示の語は「--」の直後で分かれず、表示の文字列も変わらない。
+    for (const target of [prompt, added]) {
+      const result = await target.evaluate((element) => {
+        const text = element.textContent;
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        let node = walker.nextNode();
+        while (node && !node.data.includes('--publish=auto')) node = walker.nextNode();
+        const range = document.createRange();
+        range.setStart(node, node.data.indexOf('--publish=auto'));
+        range.setEnd(node, node.data.indexOf('--publish=auto') + '--publish=auto'.length);
+        const split = [];
+        for (let width = 420; width >= 160; width -= 2) {
+          element.style.width = `${width}px`;
+          const tops = new Set([...range.getClientRects()].map((rect) => Math.round(rect.top)));
+          if (tops.size !== 1) split.push(width);
+        }
+        element.style.width = '';
+        return { text, split };
+      });
+      expect(result.split).toEqual([]);
+      expect(result.text.endsWith('--publish=auto')).toBe(true);
+    }
+    expect(await prompt.evaluate((element) => element.textContent)).toBe('更新を確認してください --publish=auto');
+    await modal.locator('.confirm-start-task').click();
+    await expect(win.locator('.pane')).toHaveCount(2, { timeout: 20_000 });
+    await expect.poll(() => fs.existsSync(capture)).toBe(true);
+    const call = JSON.parse(fs.readFileSync(capture, 'utf8').trim().split('\n')[0]);
+    expect(call.args).toContain('更新を確認してください --publish=auto');
+  } finally {
+    fs.writeFileSync(file, JSON.stringify(declaration(path.join(fixtures, 'work'))));
+    try {
+      if (launched) {
+        await launched.win.reload();
+        await launched.win.waitForSelector('#sidebar');
+        await resetSharedBrowser(launched);
+        await expect(launched.win.locator('#addon-widget-project .sidebar-section-label')).toHaveText('プロジェクト一覧');
+      }
+    } finally {
+      fs.rmSync(capture, { force: true });
     }
   }
 });

@@ -314,8 +314,17 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     return end(entry, { notice: 'failed', failed: true, discarded: 'clear' }); // 候補の CLI はこのペインから外れた。
   }
 
+  // 元の会話へ戻す途中で定義のエンジンが変わった復旧は、生存確認の結果で確定させる前に取りやめる（引き継ぎの失敗に数えない）。
+  // 切り替える前の会話の控えは、通常の切り替えの終了の直前の確認が残す。取りやめを保存できなければ false（次の周期でやり直す）。
+  function abortOnEngineChange(entry) {
+    if (!entry.record.handoff?.rollback || !entry.desired || entry.desired.engine === entry.record.engine) return true;
+    entry.abortPending = true;
+    return flushAbort(entry);
+  }
+
   // 固定の根拠だった CLI（候補・終了中・戻している途中）が終了したと、生存確認で確かめた。固定を解く。保存に失敗したら固定を続け、次の周期でやり直す。
   function confirmCliGone(entry) {
+    if (!abortOnEngineChange(entry)) return false;
     if (!hasPinFacts(entry.record)) return false;
     const handoff = entry.record.handoff;
     const wasHandoff = handoff?.phase === 'switching' && (!!handoff.candidateToken || handoff.rollback === true);
@@ -327,6 +336,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
 
   // 生存確認が「生きている」だった CLI が、元の会話を開き直した起動票のものなら、復旧を終える（復元したペインも同じ判定）。
   function onLiveConfirmed(entry) {
+    if (!abortOnEngineChange(entry)) return false;
     const handoff = entry.record.handoff;
     if (!handoff?.rollback || !handoff.rollbackToken || entry.token !== handoff.rollbackToken) return false;
     return finishRollback(entry);
@@ -609,11 +619,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     const handoff = record.handoff;
     if (!handoff || entry.handoffRun) return false;
     if (handoff.phase === 'summarizing') { end(entry, { notice: null }); return true; }
-    // 元の会話へ戻す途中で定義のエンジンが変わった。復旧はやめ、通常の切り替えへ渡す（切り替える前の会話の控えは、終了の直前の確認が残す）。
-    if (handoff.rollback && entry.desired.engine !== record.engine) {
-      entry.abortPending = true;
-      return flushAbort(entry) ? true : 'wait';
-    }
+    // 元の会話へ戻す途中で定義のエンジンが変わった。復旧はやめ、通常の切り替えへ渡す。
+    if (handoff.rollback && entry.desired.engine !== record.engine) return abortOnEngineChange(entry) ? true : 'wait';
     if (handoff.rollback) {
       // 元の会話を開き直す途中で終わった。開き直した CLI を復元したペインは、生存確認で復旧を終える。候補の CLI が残っているペインは、使わずに元の会話で起動し直す。
       if (record.termId && handoff.rollbackToken && entry.token === handoff.rollbackToken) return false;
@@ -805,6 +812,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * 段階 2/2 の新しい会話が終わったなら、起動の失敗に数えず元の会話へ戻して true を返す。元の会話を開き直す途中で終わったなら通常の失敗（false）。
      */
     onLiveFailed(entry) {
+      if (!abortOnEngineChange(entry)) return 'deferred';
       const handoff = entry.record.handoff;
       if (!handoff) return false;
       if (handoff.phase === 'summarizing') { end(entry, { notice: null }); return false; }

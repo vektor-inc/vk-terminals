@@ -1896,7 +1896,7 @@ async function lostAfterRestart(t, engine) {
   next.state.locate = () => { throw new Error('tmux is busy'); };
   await define(next, engine);
   assert.equal(next.view().ownershipPending, true, 'ペインの所在を確かめられない間は保留する');
-  fs.rmSync(file);
+  fs.writeFileSync(file, JSON.stringify({ token, pid: 300, lstart: 'Fri Dec 18 10:00:00 2026', exited: false }));
   next.state.locate = null;
   return { next, token, file };
 }
@@ -3364,4 +3364,216 @@ test('#839: 控えを消す前の起動し直しでも、終了の直前に控�
   for (let i = 0; i < 3 && w.state.written.length === launched.length; i++) await w.runtime.tick();
   assert.equal(w.state.written.length, launched.length + 1);
   assert.equal(w.view().conversationId, original.conversationId);
+});
+
+// ─── 一覧から外れた旧 AI の終わり方ごとの、失敗の数え方 ───
+
+// 旧 AI の起動結果（Codex。会話 ID は記録に無く、結果にだけある）を、終了の記録に書き換える。
+const writeExit = (codex, reason) => fs.writeFileSync(codex.file, JSON.stringify({ token: codex.token, exited: true, reason, conversationId: CONVERSATION }));
+const ENDINGS = [
+  // [最初に気づいた時点の旧 AI, ペインは残っているか, 終了の記録, 失敗回数, 理由]
+  ['動いていた', true, null, 0, ''],
+  ['起動に失敗して終了していた（ペインは残る）', true, 'cli-missing', 3, 'cli-missing'],
+  ['ふつうに終了していた（ペインは残る）', true, 'cli-exited', 1, 'cli-exited'],
+  ['起動に失敗して終了していた（ペインも無い）', false, 'cli-missing', 3, 'cli-missing'],
+];
+for (const [label, present, exit, failures, reason] of ENDINGS) {
+  for (const delayed of [false, true]) {
+    test(`#839 A60 表: 周期の監視 × ${label} × 会話の保存が${delayed ? '次の周期' : '同じ周期'}`, async t => {
+      const w = world(t);
+      const codex = await bootCodexUnrecorded(w);
+      const held = holdOnTmux(w);
+      const launched = w.state.written.length;
+      if (exit) { writeExit(codex, exit); w.state.cli = false; }
+      if (!present) held.tmux.present = false;
+      w.panes.delete('5');
+      const recover = delayed ? failConversationWrites(t, CONVERSATION) : () => {};
+      await w.runtime.tick();
+      if (delayed) {
+        await w.runtime.tick();
+        assert.equal(w.view().failures, 0, '手放せるまで数えない');
+        recover();
+        await w.runtime.tick();
+      }
+      assert.equal(held.kills.length, present ? 1 : 0);
+      assert.equal(w.view().failures, failures);
+      if (reason === 'cli-missing') assert.deepEqual([w.view().reason, w.state.written.length], [reason, launched], '上限なので起動し直さない');
+      else assert.equal(w.state.written.length, launched + 1);
+    });
+  }
+}
+
+test('#839 A60 表: 起動の準備で終了し会話の保存を待つ回を、周期の監視が引き取っても数えない', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  const held = holdOnTmux(w);
+  const launched = w.state.written.length;
+  // 終了の指示を送ったあとで、起動結果に新しい会話 ID が現れ、その保存だけが失敗する。
+  const pane = w.panes.get('5');
+  const { run } = pane.holder;
+  let recover;
+  pane.holder.run = async (...args) => { await run(...args); writeResult(codex, '最新の ID'); recover = failConversationWrites(t, NEW); };
+  w.panes.delete('5');
+  w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+  await define(w, 'codex', '変更');
+  assert.deepEqual([held.kills.length, w.state.written.length], [1, launched], '終了して、保存を待つ');
+  recover();
+  await w.runtime.tick();
+  assert.deepEqual([w.view().failures, w.state.written.length], [0, launched + 1]);
+});
+
+// ─── 控えの会話へ戻す起動し直しの、起動先とフォルダの確認 ───
+
+const conversationFile = (w, folder, id) => path.join(w.directory, 'claude', 'projects', encodeClaudeProjectDirName(folder), `${id}.jsonl`);
+// Claude の控え（作業フォルダ folder）があり、Codex が動いていて、Claude へ戻すのが入力欄を待っている状態。
+async function waitingResume(t) {
+  const { w, folder, original } = await bootInFolder(t, 'claude');
+  await define(w, 'codex');
+  w.panes.get('5').cwd = fs.realpathSync(w.directory);
+  w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen, externalWaiting: true };
+  await define(w, 'claude');
+  const held = holdOnTmux(w);
+  const launched = [...w.state.written];
+  return { w, folder, original, held, launched };
+}
+for (const route of ['周期の監視', '起動の準備', '今の AI']) {
+  test(`#839 A58 表: 控えの会話も控えのフォルダも無ければ、新しい会話にして旧 AI を終了する（${route}）`, async t => {
+    const { w, folder, original, held, launched } = await waitingResume(t);
+    fs.rmSync(conversationFile(w, folder, original.conversationId));
+    fs.renameSync(folder, `${folder}-moved`);
+    if (route !== '今の AI') w.panes.delete('5');
+    w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+    if (route === '周期の監視') await w.runtime.tick(); else await define(w, 'claude', '変更');
+    for (let i = 0; i < 3 && w.view().engine !== 'claude'; i++) await w.runtime.tick();
+    if (route !== '今の AI') assert.deepEqual(held.kills, ['%1']);
+    assert.equal(w.state.written.length, launched.length + 1);
+    assert.deepEqual([w.view().engine, w.view().failures], ['claude', 0]);
+    assert.notEqual(w.view().conversationId, original.conversationId);
+    assert.equal(current(w).resumeFolder, undefined);
+  });
+}
+
+test('#839 A58 表: 新しい会話に決まったあと控えのフォルダが無くなっても、同じ回で旧 AI を終了する', async t => {
+  const { w, folder, original, held, launched } = await waitingResume(t);
+  fs.rmSync(conversationFile(w, folder, original.conversationId));
+  w.panes.delete('5');
+  duringList(w, () => fs.renameSync(folder, `${folder}-moved`));
+  w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+  await define(w, 'claude', '変更');
+  assert.ok(!w.state.onList, '割り込んだ');
+  assert.ok(held.signals.length > 0);
+  for (let i = 0; i < 2 && w.state.written.length === launched.length; i++) await w.runtime.tick();
+  assert.equal(w.state.written.length, launched.length + 1);
+});
+
+test('#839 A58 表: 準備で解決した控えのフォルダの実体が待ちの間に無くなったら、記録のパスに入れても指示を送らない', async t => {
+  const { w, folder, original, held, launched } = await waitingResume(t);
+  const target = `${folder}-target`;
+  fs.mkdirSync(target);
+  fs.mkdirSync(path.dirname(conversationFile(w, target, original.conversationId)), { recursive: true });
+  fs.writeFileSync(conversationFile(w, target, original.conversationId), '{}\n');
+  // 控えのパスが、別の実体を指すリンクになった状態にする。
+  const realpath = fs.realpathSync;
+  t.mock.method(fs, 'realpathSync', (...args) => (args[0] === folder ? target : realpath(...args)));
+  w.panes.delete('5');
+  duringList(w, () => fs.rmdirSync(target));
+  w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+  await define(w, 'claude', '変更');
+  assert.ok(!w.state.onList, '割り込んだ');
+  assert.deepEqual([held.signals, held.kills, w.state.written], [[], [], launched]);
+  assert.equal(w.view().failures, 0);
+});
+
+// ─── 取り消した起動は、一覧から外れた旧 AI を終了しない ───
+
+for (const [route, prepare] of [['ペインの終了', null], ['控えた配下', w => stopFailedThenResumed(w)]]) {
+  test(`#839 A62: 終了の照会を待つ間に定義を戻したら、一覧から外れた旧 AI へ指示を送らない（通常の切り替え × ${route}）`, async t => {
+    const w = world(t);
+    await boot(w);
+    let held = prepare && await prepare(w);
+    w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
+    await define(w, 'codex');
+    held ||= holdOnTmux(w);
+    const launched = [...w.state.written];
+    w.panes.delete('5');
+    w.state.snapshot = null;
+    let reverted;
+    const revert = () => { reverted ||= define(w, 'claude'); };
+    if (prepare) duringList(w, revert); else { w.state.cli = false; held.tmux.onHasPane = revert; }
+    await define(w, 'codex', '変更');
+    await reverted;
+    assert.ok(reverted, '割り込んだ');
+    assert.deepEqual([held.signals, held.kills, w.state.written], [[], [], launched]);
+    assert.equal(w.view().failures, 0);
+  });
+}
+
+test('#839 A62: 終了の照会を待つ間に定義を編集したら、一覧から外れた旧 AI へ指示を送らない（引き継ぎ）', async t => {
+  const { w } = await ordinaryHandoff(t);
+  const held = holdOnTmux(w);
+  w.panes.delete('5');
+  const launched = [...w.state.written];
+  let edited;
+  duringList(w, () => { edited = define(w, 'claude', '変更'); w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; });
+  await w.runtime.tick();
+  assert.ok(edited, '割り込んだ');
+  assert.deepEqual([held.signals, held.kills, w.state.written], [[], [], launched]);
+  await edited;
+  assert.deepEqual([stored(w).handoff, ...handoffState(w)], [undefined, ...unhandled]);
+});
+
+// ─── メモリだけで追う配下がある起動し直し ───
+
+test('#839 A63: 控えた配下を保存できなければ、起動し直しの開始を記録せず、定義を戻して開き直しても旧 AI を起動し直さない', async t => {
+  const { w, original, held, launched } = await recordedSwitch(t, null, { ledgerFails: true });
+  await w.runtime.tick();
+  assert.deepEqual([held.signals, held.kills, w.state.written], [[], [], launched]);
+  assert.deepEqual([stored(w).restartToken, stored(w).previousConversation], [undefined, undefined]);
+  w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
+  await define(w, 'claude');
+  await w.runtime.close();
+  const next = world(t, { directory: w.directory, panes: w.panes });
+  await define(next, 'claude');
+  await next.runtime.tick();
+  assert.deepEqual(next.state.written, [], '終了を始めていない旧 AI は起動し直さない');
+  assert.equal(next.view().ownerToken, original.token);
+});
+
+test('#839 A63: 準備した配下は、指示を送るまで復元と pending の対象にしない', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-stops-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const { writeStopRecords, readStopRecords } = require('../utils/residentPaneStop');
+  let writes = 0;
+  const ledger = createResidentPaneStop({ processStartedAt: async () => 'Fri Dec 18 09:00:00 2026', save: records => { writes++; writeStopRecords(directory, records); } });
+  const pane = { isTmuxPane: true, paneId: '%1', pid: SHELL, exit() {}, holder: { hasPane: async () => true } };
+  ledger.track('5', pane);
+  await assert.rejects(ledger.stop('5', async (pid, startedAt, { targets }) => { targets.set(200, 'b'); throw new Error('timeout'); }));
+  await ledger.stopRecorded('5', async () => {
+    assert.equal(writes, 1, '確認より前に書き込んでいる');
+    assert.deepEqual(readStopRecords(directory).panes, [], '送っていない配下は復元しない');
+    assert.deepEqual(ledger.pending(), []);
+    return 'deferred';
+  });
+  assert.equal(fs.existsSync(path.join(directory, 'resident-agents', 'stops.json')), false, '見送ったら準備を消す');
+});
+
+// ─── 戻す途中でエンジンを変えた引き継ぎ ───
+
+test('#839 A53: 所有権の復元をやり直した周期でも、生存確認の結果より先に復旧を取りやめる', async t => {
+  const { w } = await ordinaryHandoff(t);
+  w.state.failAfterStop = new Error('launch failed');
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assert.ok(stored(w).handoff?.rollbackToken, '元の会話を開き直した');
+  await w.runtime.close();
+  const token = stored(w).ownerToken;
+  const file = ticketPath(w, token) + '.result';
+  fs.writeFileSync(file, '{', { mode: 0o600 });
+  const next = world(t, { directory: w.directory, panes: w.panes }, { ...handoffDeps(), measure: async () => ({ percent: 0, source: 'test' }) });
+  next.state.snapshot = { ...idle(next.state.gen), externalWaiting: true };
+  await define(next, 'codex');
+  assert.equal(next.view().ownershipPending, true, '最初の復元は失敗');
+  fs.writeFileSync(file, JSON.stringify({ token, pid: 300, lstart: 'Fri Dec 18 10:00:00 2026', exited: false }));
+  await next.runtime.tick();
+  assert.deepEqual([stored(next).handoff, ...handoffState(next)], [undefined, ...unhandled]);
 });

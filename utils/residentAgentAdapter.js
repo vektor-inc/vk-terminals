@@ -439,6 +439,24 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try { atomicWrite(file, JSON.stringify({ ...config, holderServer: server })); }
     catch (error) { console.warn('Resident holder record:', error.message); }
   }
+  // 会話の記録を探す。'found' / 'unreadable'（一時的に読めず、有無を判断できない） / 'missing'。
+  async function searchConversation(engine, conversationId, cwd) {
+    let unreadable = false;
+    const onUnreadable = () => { unreadable = true; };
+    const found = engine === 'claude'
+      ? (await locateClaudeConversation({ conversationId, cwd, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), onUnreadable })).ok
+      : await findCodexRollout([path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions')], conversationId, onUnreadable);
+    return found ? 'found' : unreadable ? 'unreadable' : 'missing';
+  }
+  // 解決できないフォルダは、そのまま返す（使えるかは、呼び出し側が確かめる）。
+  const realFolder = folder => { try { return fs.realpathSync(folder); } catch { return folder; } };
+  // 控えの会話へ戻す起動し直しが固定するフォルダ。新しい会話になる場合と、控えにフォルダが無い場合は undefined。
+  // 起動（launch）と同じ選び方。周期の監視が、終了の指示の前に使う。
+  async function findResumeFolder({ engine, conversationId, cwd }) {
+    if (!cwd) return undefined;
+    const folder = realFolder(cwd);
+    return await searchConversation(engine, conversationId, folder) === 'missing' ? undefined : folder;
+  }
   async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, termination = { stage: null, reason: null }, beforeTerminate, beforePaneStop, beforePaneRelease = () => true, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
     // 所有しているペインの起動し直しは、ペインが一覧にあるかによらず、旧 AI の終了を待つ起動。
     if (existingTermId && owners.has(existingTermId)) termination.stage = 'before-signal';
@@ -451,27 +469,23 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       return fs.realpathSync(folder);
     };
     let resumeFolder; // CLI を固定して開くフォルダ。控えの会話を再開すると決まったときだけ入れる。
-    if (resumeCwd) {
-      // 控えの会話へ戻す起動は、確かめた控えのフォルダだけで開く。確かめられなければ起動せず、控えを保ってやり直す。
-      cwd = fs.realpathSync(resumeCwd);
-      if (!isEnterableFolder(cwd)) throw new Error('Resident resume folder is unavailable');
-    } else cwd = usableFolder(cwd);
+    cwd = resumeCwd ? realFolder(resumeCwd) : usableFolder(cwd);
     if (conversationId) {
-      let unreadable = false;
-      const onUnreadable = () => { unreadable = true; };
-      const found = agent.engine === 'claude'
-        ? (await locateClaudeConversation({ conversationId, cwd, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), onUnreadable })).ok
-        : await findCodexRollout([path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions')], conversationId, onUnreadable);
+      const found = await searchConversation(agent.engine, conversationId, cwd);
       // 元の会話へ戻す起動（引き継ぎの取りやめ）は、元の会話の記録が無いとき、黙って新しい会話にせず、失敗として伝える。
-      if (!found && requireConversation) throw residentError('conversation-missing', 'Original resident conversation could not be found');
+      if (found !== 'found' && requireConversation) throw residentError('conversation-missing', 'Original resident conversation could not be found');
       // 切り替える前の会話は、一時的に読めないだけなら ID を渡して開き直す（新しい会話にしない）。
-      if (!found && !(preserveConversation && unreadable)) {
+      if (found !== 'found' && !(preserveConversation && found === 'unreadable')) {
         conversationId = null;
         // 新しい会話は控えのフォルダへ固定しない。ペインを使うならそのフォルダ、作るなら控えのフォルダ、開始フォルダの順。
         cwd = usableFolder(existingCwd || keepCwd || getStartupDir());
       }
     }
-    if (resumeCwd && conversationId) resumeFolder = cwd;
+    // 控えの会話へ戻す起動は、確かめた控えのフォルダだけで開く。確かめられなければ起動せず、控えを保ってやり直す。
+    if (resumeCwd && conversationId) {
+      if (!isEnterableFolder(cwd)) throw new Error('Resident resume folder is unavailable');
+      resumeFolder = cwd;
+    }
     const file = launchFile(dataDirectory, agent.id, token);
     const hasPaneAccess = !!paneAccess; // 接続情報を書けたかどうかに関係なく、入口の設定を付ける。
     const accessPending = hasPaneAccess && !issueAccess(agent.id, token, file);
@@ -495,7 +509,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (existingTermId && owners.has(existingTermId) && !getPty(existingTermId)) {
         const oldToken = owners.get(existingTermId).token;
         let released;
-        try { released = await stopOwnedPane({ termId: existingTermId, token: oldToken }, { termination, beforeSignal: beforePaneStop, beforeRelease: beforePaneRelease }); }
+        try { released = await stopOwnedPane({ termId: existingTermId, token: oldToken }, { termination, beforeSignal: beforePaneStop && (() => beforePaneStop({ resumeFolder })), beforeRelease: beforePaneRelease }); }
         catch (error) {
           termination.reason = 'stop-failed';
           throw Object.assign(error, { reason: 'pane-unconfirmed' });
@@ -533,7 +547,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       const beforeStop = () => {
         if (gatePassed) return true;
         if (!isCurrent() || !canRestart()) return false;
-        if (beforeTerminate && beforeTerminate() !== true) return false;
+        if (beforeTerminate && beforeTerminate({ resumeFolder }) !== true) return false;
         gatePassed = true;
         return true;
       };
@@ -783,14 +797,16 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const file = launchFile(dataDirectory, id, token);
     const read = readResult({ file, token });
     if (read.state === 'unreadable') console.warn('Resident launch conversation:', read.error.message);
+    // ランナーが終了を記録していれば、その理由。
+    const exitReason = read.value?.exited ? read.value.reason || 'cli-exited' : null;
     let ticket = null;
     try { ticket = matchLaunch(dataDirectory, id, token)?.config || null; } catch (error) { console.warn('Resident launch ticket:', error.message); }
     // 記録と違うエンジンの起動の ID は、記録の会話にしない。
-    if (ticket && engine && ticket.engine !== engine) return { state: read.state, paneGone };
+    if (ticket && engine && ticket.engine !== engine) return { state: read.state, exitReason, paneGone };
     const conversationId = selectConversationId({ engine: ticket?.engine || engine, token, record, ticket, result: read.value || null });
-    return { state: read.state, conversationId, paneGone };
+    return { state: read.state, conversationId, exitReason, paneGone };
   }
-  return { launch, stop, stopForShutdown, restore, alive, forget, deferUnlisted, handOff, readLaunchConversation,
+  return { launch, stop, stopForShutdown, restore, alive, forget, deferUnlisted, handOff, readLaunchConversation, findResumeFolder,
     handoffReaders: {
       measure: async record => readers.measure(record, ownedContextFile(record)),
       canStart: async record => readers.canStart(record),

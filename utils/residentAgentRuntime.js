@@ -449,6 +449,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       // 旧 CLI を終了したあとに起動へ至らなかったなら、改訂が変わったかによらず、画面の入力枠を待たず次の調停で起動し直す（旧 CLI はもう居ない）。
       // failed() の保存・通知より前に立てる。
       if (error.residentCliStopped === true && entry.record.termId && entry.desired && !entry.record.stopped && !closed) entry.needsRestart = true;
+      // 旧 AI の終了を始められなかった回は、引き継ぎでも失敗にせず、次の調停に回す（起動の準備の失敗は、下で今までどおり扱う）。
+      if (error.residentStopUnstarted === true && error.residentNotSignaled === true) return 'pre-stop-failed';
       if (handoffRun) return 'failed'; // 引き継ぎの失敗は、起動の失敗の回数に数えない。呼び出し側が元の会話へ戻す。
       // 終了の指示を送る前の失敗は、AI がそのままのため、起動の失敗に数えず、次の周期でやり直す。
       if (error.residentNotSignaled === true) return 'pre-stop-failed';

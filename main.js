@@ -126,15 +126,25 @@ const residentPaneHandover = require('./utils/residentPaneHandover').createResid
   locate: entry => locateResidentPane(entry),
 });
 // 控えのある停止（residentPaneStop）へ渡す、配下の終了。
+// guard（終了の直前の確認）がある呼び出しは、指示を実際に送るときまでプロセス追跡を残す。見送り・プロセス表の取得の失敗・控えの保存の失敗では、
+// AI が動いたままになるため、追跡を残して画面を取れるようにする。guard の無い呼び出し（引き渡し）は、最初に追跡を止める。
+// プロセス追跡の停止は 1 回の終了につき 1 回だけで、ペインだけを終了する側は、戻り値の cancelTracking を呼ぶ。
 function residentChildStopper(id, guard) {
-  return async (pid, rootStartedAt, tracked) => {
+  let cancelled = false;
+  const cancelTracking = () => {
+    if (cancelled) return;
+    cancelled = true;
     agentLifecycles.cancelPending(id, agentGenerations.get(id));
+  };
+  const stopChildren = async (pid, rootStartedAt, tracked) => {
+    if (!guard) cancelTracking();
     // 控えのある停止は、起点の起動時刻・追跡する対象・中断のシグナルを受け取る。
     const options = tracked ? { rootStartedAt, ...tracked } : {};
-    const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal), beforeFirstSignal: guard }, options);
+    const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => { cancelTracking(); process.kill(target, signal); }, beforeFirstSignal: guard }, options);
     if (!stopped) throw new Error('Resident process could not be stopped');
     if (stopped === STOP_GUARDED) return 'deferred';
   };
+  return Object.assign(stopChildren, { cancelTracking });
 }
 // before-quit の待ち合わせ状態（idle/pending/done）とペイン作成の可否判定を切り出した
 // 状態機械（issue #409 レビュー対応・MEDIUM-2）。詳細は utils/ptyShutdownGate.js を参照。
@@ -4472,11 +4482,14 @@ function startResidents() {
       // 終了の指示を送る直前の確認。一度通ったあとは、残りの終了を続ける。
       let allowed = !beforeSignal;
       const guard = () => allowed || (allowed = beforeSignal() === true);
+      // ペインを終了する指示を送るときも、プロセス追跡を止める（配下が無く、ペインだけを終了する場合）。アプリの終了の停止は、最初に止める。
       const stopChildren = residentChildStopper(id, guard);
+      const paneGuard = () => { if (!guard()) return false; stopChildren.cancelTracking(); return true; };
+      if (shutdown) stopChildren.cancelTracking();
       // 保持役のペインは、一覧（ptys）に無くても実物を確かめる。アプリの終了の停止は、待ち時間を増やさないため確かめない。
-      if (!shutdown && residentPaneStop.tracks(id)) return residentPaneStop.stop(id, stopChildren, { guard });
+      if (!shutdown && residentPaneStop.tracks(id)) return residentPaneStop.stop(id, stopChildren, { guard: paneGuard });
       if (!p) return;
-      if (await stopChildren(p.pid) === 'deferred' || !guard()) return 'deferred';
+      if (await stopChildren(p.pid) === 'deferred' || !paneGuard()) return 'deferred';
       await terminatePtyAndWait(p);
     },
     send: (channel, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(channel, ...args); },

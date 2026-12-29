@@ -242,6 +242,9 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       if (!item?.children.size) return;
       try {
         signal.throwIfAborted();
+        // 対象は控えた配下に決まっているため、終了の直前の確認より前に保存する。保存できなければ、確認を通さず（何も送らず）失敗にする。
+        // 確認のあとの onTargets は、内容が同じため書き込まない。
+        persist();
         if (await stopChildren(item.pane.pid, undefined, { targets: item.children, onTargets: persist, rootGone: true, signal }) === 'deferred') return 'deferred';
       } catch (error) {
         throw unconfirmed(error);

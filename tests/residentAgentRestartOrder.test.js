@@ -17,6 +17,7 @@ const vm = require('node:vm');
 const { TmuxHolder } = require('../utils/paneHolder');
 const { createResidentPaneStop } = require('../utils/residentPaneStop');
 const { terminatePtyAndWait } = require('../utils/ptyShutdown');
+const { createAgentLifecycleStore } = require('../utils/agentLifecycle');
 
 const agent = (role = '実装', engine = 'claude') => ({ id: 'one', engine, model: '', name: 'one', role, persona: '', knowledge: [] });
 const idle = gen => ({ engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 1,
@@ -88,7 +89,7 @@ function world(t, shared = null, handoffDeps = null) {
     findConversation: async () => state.found || null,
     paneAccess: shared?.paneAccess || { available: () => false, issue() {}, revoke: token => state.revoked.push(token) } });
   const runtime = createResidentRuntime({ files, ...adapter, log: { ...NO_DELIVERY_LOG, deferred: (...args) => state.deferred.push(args) }, ...(handoffDeps && !handoffDeps.realAlive ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
-    screen: async () => { state.screens++; await state.screenGate?.promise; return state.noScreen ? null : state.snapshot || idle(state.gen); },
+    screen: async () => { state.screens++; await state.screenGate?.promise; return state.noScreen || state.screenAvailable?.() === false ? null : state.snapshot || idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
   adapter.setRuntime(runtime);
   const launchFiles = () => fs.readdirSync(path.join(directory, 'resident-agents')).filter(name => name.endsWith('.launch'));
@@ -2581,25 +2582,29 @@ function holdOnTmux(w) {
   Object.assign(pane, { paneId: '%1', pid: SHELL, exit() {}, holder: { server: { pid: 9, startTime: 1 }, hasPane: async () => { await tmux.onHasPane?.(); return tmux.present; },
     run: async () => { kills.push('%1'); tmux.present = false; }, killPaneConfirmed: TmuxHolder.prototype.killPaneConfirmed } });
   let saved = null;
-  const ledger = createResidentPaneStop({ processStartedAt: async () => 'Fri Dec 18 09:00:00 2026', save: records => { saved = JSON.stringify(records); } });
+  const ledger = createResidentPaneStop({ processStartedAt: async () => 'Fri Dec 18 09:00:00 2026', save: records => {
+    if (w.state.failLedger) throw new Error('disk full');
+    saved = JSON.stringify(records);
+  } });
   ledger.track('5', pane);
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${w.state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
   const context = {
-    ptys: w.panes, residentPaneStop: ledger, terminatePtyAndWait, process, STOP_GUARDED,
+    ptys: w.panes, residentPaneStop: ledger, terminatePtyAndWait, STOP_GUARDED,
+    // シグナルだけが偽物。本体が渡す killProcess は、そのまま通す。
+    process: { platform: process.platform, kill: (target, signal) => {
+      if (w.state.refuseSignals) throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+      signals.push([target, signal]); w.state.cli = false;
+      const hook = w.state.onSignal; w.state.onSignal = null; hook?.();
+    } },
     agentLifecycles: { cancelPending() {} }, agentGenerations: new Map(), listProcessesForRestart: async () => { await w.state.onList?.(); return table(); },
-    stopAgentChildren: (pid, deps, options) => stopAgentChildren(pid, { ...deps, platform: 'darwin',
-      killProcess: (target, signal) => {
-        if (w.state.refuseSignals) throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
-        signals.push([target, signal]); w.state.cli = false;
-        const hook = w.state.onSignal; w.state.onSignal = null; hook?.();
-      } }, { ...options, pollIntervalMs: 1 }),
+    stopAgentChildren: (pid, deps, options) => stopAgentChildren(pid, { ...deps, platform: 'darwin' }, { ...options, pollIntervalMs: 1 }),
   };
   const stopper = source.indexOf('function residentChildStopper');
   vm.runInNewContext(source.slice(stopper, source.indexOf('\n}\n', stopper) + 2), context);
   const start = source.indexOf('    stopPane: async');
   w.state.mainStopPane = vm.runInNewContext(`({${source.slice(start, source.indexOf('    send: (channel', start))}})`, context).stopPane;
   w.state.mainConfirmStopped = vm.runInNewContext(`(${source.match(/^ *confirmStopped: (.*),$/m)[1]})`, context);
-  return { kills, signals, tmux, ledger, saved: () => saved };
+  return { kills, signals, tmux, ledger, context, saved: () => saved };
 }
 // 旧 Claude は動いたまま、Codex への切り替えが画面の入力欄を待っている状態。
 async function waitingSwitch(t, handoffDeps = null) {
@@ -2712,8 +2717,9 @@ test('#839: 配下が先に終了し、ペインの終了の照会を待つ間�
 
 // ─── 停止で控えた配下の終了（同じペインで起動し直す前）と、引き継ぎの失敗の数え方 ───
 // 「停止」で配下を控えたあと終了を確かめられず、「再開」した状態にする。
-async function stopFailedThenResumed(w) {
+async function stopFailedThenResumed(w, { ledgerFails = false } = {}) {
   const held = holdOnTmux(w);
+  w.state.failLedger = ledgerFails; // 配下の控えを保存できないまま停止が失敗すると、控えはメモリにだけ残る。
   w.state.refuseSignals = true;
   await assert.rejects(w.runtime.stop('one'));
   w.state.refuseSignals = false;
@@ -2827,10 +2833,10 @@ test('#839: 引き継ぎの起動の準備で旧ペインがもう無く、会�
 
 // ─── 控えた配下の終了と、今の AI の終了を、1 回の終了として扱う ───
 // 控えた配下がある状態で再開し、Codex への切り替え（handoff なら引き継ぎの起動）が入力欄の空きを待っている状態。
-async function recordedSwitch(t, handoff, deps = handoffDeps()) {
+async function recordedSwitch(t, handoff, deps = handoffDeps(), stopOptions = {}) {
   const w = world(t, null, handoff ? deps : null);
   const original = await boot(w);
-  const held = await stopFailedThenResumed(w);
+  const held = await stopFailedThenResumed(w, stopOptions);
   w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
   await define(w, 'codex');
   if (handoff) {
@@ -2904,6 +2910,11 @@ for (const handoff of [false, true]) {
     assertNotSent(w, held, original, launched);
     assert.equal(held.ledger.hasChildren('5'), true);
     assert.notEqual(w.view().reason, 'pane-unconfirmed');
+    assert.equal(stored(w).handoffNotice, undefined, '引き継ぎの失敗を案内しない');
+    assert.equal(stored(w).handoffFailures, undefined, '引き継ぎの失敗を数えない');
+    await w.runtime.tick();
+    assert.equal(w.view().engine, 'codex', '次の調停で切り替える');
+    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
   });
 
   test(`#839: 控えた配下が指示の前にすべて自然に終了していれば、今の AI の終了の直前の確認を通して切り替える（${route}）`, async t => {
@@ -2985,4 +2996,124 @@ test('#839: 控えた配下へ指示を送る前、プロセス表を待つ間�
   fs.renameSync(`${folder}-moved`, folder);
   for (let i = 0; i < 3 && w.view().engine !== 'claude'; i++) await w.runtime.tick();
   assertResumedIn(w, 'claude', original, folder);
+});
+
+// ─── 指示の前に終わった回は、旧 AI を何も変えずに残す ───
+// 本体の residentChildStopper の配線へ、本物のプロセス追跡をつなぐ。画面は、追跡が running の間だけ取れる（本体の requestPaneScreen と同じ）。
+const AGENT_START = 'Fri Dec 18 10:00:00 2026';
+function trackLifecycle(w, held) {
+  const row = (pid, ppid, pgid, lstart) => [pid, { pid, ppid, pgid, tpgid: 200, stat: 'S', lstart }];
+  const table = new Map([row(SHELL, 1, SHELL, 'Fri Dec 18 09:00:00 2026'), row(200, SHELL, 200, AGENT_START)]);
+  const store = createAgentLifecycleStore({ listProcesses: async () => table, setTimer: () => 0, clearTimer() {} });
+  store.initialize('5', 1);
+  assert.equal(store.restore('5', 1, SHELL, table, [[200, AGENT_START]]), true);
+  held.context.agentLifecycles = store;
+  held.context.agentGenerations = new Map([['5', 1]]);
+  const tracked = () => store.get('5', 1) === 'running';
+  w.state.screenAvailable = tracked;
+  return tracked;
+}
+for (const handoff of [false, true]) {
+  const route = handoff ? '引き継ぎ' : '通常の切り替え';
+  for (const [cause, interrupt] of [['画面が変わって見送った', w => { w.state.gen++; }], ['プロセス表を取れなかった', () => { throw new Error('ps failed'); }]]) {
+    test(`#839: 控えた配下への指示の前に${cause}回は、旧 AI のプロセス追跡を残し、次の調停で切り替える（${route}）`, async t => {
+      const { w, held, launched } = await recordedSwitch(t, handoff);
+      const tracked = trackLifecycle(w, held);
+      duringList(w, () => interrupt(w));
+      await w.runtime.tick();
+      assert.equal(w.state.onList, null, '割り込んだ');
+      assert.deepEqual([held.signals, w.state.written], [[], launched]);
+      assert.equal(tracked(), true, '追跡を残す');
+      for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+      assert.equal(w.view().engine, 'codex');
+      assert.ok(held.signals.length > 0);
+      assert.equal(tracked(), false, '指示を送った回は追跡を止める');
+    });
+  }
+
+  test(`#839: 配下の控えを保存できなければ、指示を送らず、指示の後の扱いにもせず、保存できたら画面の条件を確かめてから切り替える（${route}）`, async t => {
+    const { w, original, held, launched } = await recordedSwitch(t, handoff, handoffDeps(), { ledgerFails: true });
+    const tracked = trackLifecycle(w, held);
+    await w.runtime.tick();
+    assert.deepEqual([held.signals, w.state.written], [[], launched]);
+    assert.equal(tracked(), true);
+    assert.equal(held.ledger.hasChildren('5'), true);
+    assert.notEqual(w.view().status, 'error');
+    assert.equal(stored(w).handoff, undefined, '引き継ぎは復旧へ進まず終える');
+    assert.equal(stored(w).handoffNotice, undefined);
+    assert.equal(stored(w).handoffFailures, undefined);
+    w.state.failLedger = false;
+    w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; // 利用者が入力を始めた。
+    for (let i = 0; i < 2; i++) await w.runtime.tick();
+    assert.deepEqual(held.signals, [], '画面の条件を確かめる');
+    w.state.snapshot = null;
+    for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+    assert.equal(w.view().engine, 'codex');
+    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+  });
+}
+
+test('#839: 引き継ぎで、控えた配下が無いまま今の AI の終了の前にプロセス表を取れなければ、引き継ぎの失敗にせず、次の調停で切り替える', async t => {
+  const { w } = await waitingSwitch(t, handoffDeps());
+  w.state.snapshot = null;
+  await w.runtime.tick(); // 要点を頼む。
+  w.state.hook = () => { throw new Error('ps failed'); };
+  await w.runtime.tick();
+  assert.equal(w.state.hook, null);
+  assert.deepEqual(w.state.signals, []);
+  assert.deepEqual([stored(w).handoff, stored(w).handoffNotice, stored(w).handoffFailures], [undefined, undefined, undefined]);
+  await w.runtime.tick();
+  assert.equal(w.view().engine, 'codex');
+});
+
+test('#839: 引き継ぎで、起動の準備（起動票の用意）に失敗した回は、今までどおり引き継ぎの失敗として数える', async t => {
+  const { w } = await waitingSwitch(t, handoffDeps());
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  w.state.onRestart = () => { throw new Error('staging failed'); };
+  await w.runtime.tick();
+  assert.deepEqual([stored(w).handoffNotice, stored(w).handoffFailures], ['failed', 1]);
+});
+
+test('#839: プロセス表を取れない状態が続いても、引き継ぎの要点を頼み直すのは、間を置いた 1 回ずつにとどまる', async t => {
+  let requests = 0;
+  const { w } = await waitingSwitch(t, { ...handoffDeps(), requestSummary: async () => { requests++; return 'delivered'; } });
+  let at = Date.now();
+  w.state.time = at;
+  w.state.snapshot = null;
+  const failPs = () => { w.state.hook = () => { failPs(); throw new Error('ps failed'); }; };
+  failPs();
+  for (let i = 0; i < 6; i++) await w.runtime.tick();
+  assert.equal(requests, 1);
+  w.state.time = at + 61_000;
+  for (let i = 0; i < 6; i++) await w.runtime.tick();
+  assert.equal(requests, 2);
+  assert.equal(stored(w).handoffFailures, undefined);
+});
+
+test('#839: 利用者の停止では、配下がある場合もペインだけの場合もプロセス追跡を止め、プロセス表を取れない停止では残す', async t => {
+  for (const [label, prepare, expected] of [['配下がある', () => {}, false], ['ペインだけ', w => { w.state.cli = false; }, false],
+    ['プロセス表を取れない', w => { w.state.onList = () => { throw new Error('ps failed'); }; }, true]]) {
+    const w = world(t);
+    await boot(w);
+    const held = holdOnTmux(w);
+    const tracked = trackLifecycle(w, held);
+    prepare(w);
+    await w.runtime.stop('one').catch(() => {});
+    assert.equal(tracked(), expected, label);
+  }
+});
+
+test('#839: 控えた配下は終了の直前の確認より前に保存し、確認のあとは書き直さない', async () => {
+  let saves = 0;
+  const ledger = createResidentPaneStop({ save: () => { saves++; } });
+  ledger.carry({ id: '5', token: 'token', children: [[200, 'Fri Dec 18 10:00:00 2026']] }, { isTmuxPane: true, paneId: '%1', pid: SHELL });
+  let checked = false;
+  await ledger.stopRecorded('5', async (pid, startedAt, { onTargets }) => {
+    assert.equal(saves, 1, '確認より前に保存している');
+    onTargets();
+    assert.equal(saves, 1, '指示の直前に書き直さない');
+    checked = true;
+  });
+  assert.equal(checked, true);
 });

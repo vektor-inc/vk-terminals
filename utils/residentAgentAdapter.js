@@ -520,6 +520,9 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       let switched = false; // 既存のペインの持ち主（所有・ペインのトークン・ランタイムの記録）を新しい起動票へ切り替えたか。
       let signaled = false; // 終了の直前の確認が通った（このあと、動いている AI へ終了の指示を送る）。
       let folderLost = false; // 終了の直前に、控えのフォルダを使えなくなっていた。
+      let prepared = false; // 起動の準備（本体の設定の用意と起動票の書き込み）を終えた。このあとの restart の例外は、旧 AI の終了の処理のもの。
+      // 旧 AI の終了を、指示を送る前に始められなかった失敗（プロセス表の取得・配下の控えの保存など）の印。引き継ぎの失敗にも数えない。
+      const markStopUnstarted = error => { if (!signaled && error && typeof error === 'object') error.residentStopUnstarted = true; };
       // 同じペインでの旧 AI の終了は、前の停止で控えた配下の終了と、今の AI の終了を合わせて 1 回と扱う。
       // 旧 AI へ最初の終了の指示を送る直前に、どちらの側から呼ばれても同じ確認を同じ順で通し、通ったあとは通し直さない。
       const beforeStop = () => {
@@ -546,15 +549,16 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         let recordedStop;
         if (reused) {
           try { recordedStop = await confirmStopped(termId, { beforeSignal: beforeStop }); }
-          catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
+          catch (error) { markStopUnstarted(error); throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
         }
         // 控えた配下への指示を見送った回は、今の AI の終了へ進まない。結果は、今の AI の終了の直前に見送った場合と同じ形にする。
-        const restarted = recordedStop === 'deferred' ? (isCurrent() ? 'deferred' : false) : await restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {
+        const restartOld = () => restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {
           contextFile = safeContextFile(dataDirectory, options.residentContextFile);
           // 持ち主を元へ戻せないまま終わっても次の起動で元のペインを引き継げるよう、元の持ち主を控える。
           atomicWrite(file, JSON.stringify({ ...config, previousToken: previousOwner?.token, backgroundWorkSettingsPath: options.backgroundWorkSettingsPath, contextFile: contextFile || undefined, holderServer: p?.isTmuxPane ? p.holder?.server || undefined : undefined }));
           const candidateOwner = owners.get(termId);
           if (candidateOwner && candidateOwner.token === token) candidateOwner.contextFile = contextFile;
+          prepared = true;
         }, () => signaled || canRestart(), () => {
           cliStopped = true;
           switched = true;
@@ -562,6 +566,12 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           own(termId, { token, file, id: agent.id, contextFile, accessPending });
           onPane(termId);
         }, beforeStop);
+        let restarted;
+        if (recordedStop === 'deferred') restarted = isCurrent() ? 'deferred' : false;
+        else {
+          try { restarted = await restartOld(); }
+          catch (error) { if (prepared) markStopUnstarted(error); throw error; }
+        }
         if (folderLost) throw new Error('Resident resume folder is unavailable'); // 終了の指示の前の失敗として扱う。
         if (restarted === 'deferred') return { cancelled: true };
         if (!restarted) throw new Error('Resident launch cancelled');

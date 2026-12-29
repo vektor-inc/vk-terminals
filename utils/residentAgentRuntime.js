@@ -1489,7 +1489,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         const result = restartHolds.restartInputRoute(entry, data, options);
         return result.route === 'hold' ? { route: steps.holdInput(entry, data, options) } : result;
       },
-      noteUserInput(termId, data) { const entry = this.byTermId(termId); if (entry && steps) steps.noteUserInput(entry, data); },
+      noteUserInput(termId, data, options) { const entry = this.byTermId(termId); if (entry && steps) steps.noteUserInput(entry, data, options); },
       isHolding(termId) { const entry = this.byTermId(termId); return !!(entry && steps && steps.isHolding(entry)); },
       noteComposition(termId, composing) { const entry = this.byTermId(termId); if (entry && steps) steps.noteComposition(entry, composing === true); },
       holdInput(termId, data, options) { const entry = this.byTermId(termId); return entry && steps ? steps.holdInput(entry, data, options) : null; },

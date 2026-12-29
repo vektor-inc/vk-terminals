@@ -5269,6 +5269,8 @@ for (const [label, restoreFirst, leave] of [
 
 const { createLaunchInputQuietWindow, isUnsolicitedTerminalNotification } = require('../utils/launchInputQuiet');
 const { containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly } = require('../utils/terminalUserInput');
+const { splitTerminalReports } = require('../utils/terminalReports');
+const restartHoldRules = require('../utils/residentRestartHold');
 
 // 本体の terminal:input をそのまま動かす。ペインへ書いた文字・下の欄の知らせ・信頼確認の自動 Enter の解除を記録する。
 function terminalInput(w, termId = '5') {
@@ -5283,7 +5285,7 @@ function terminalInput(w, termId = '5') {
     get residentRuntime() { return w.runtime; }, notifyResidentHeldInput: id => log.held.push(id),
     launchInputQuiet: createLaunchInputQuietWindow(), silentWriteRefresher: { noteWrite() {} }, userInputRevisions: { note() {} },
     disarmTrustAutomationForUserInput: (id, data) => log.disarmed.push(data),
-    containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, isUnsolicitedTerminalNotification,
+    containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, isUnsolicitedTerminalNotification, splitTerminalReports,
   });
   return { log, type: (data, kind) => handler({}, termId, data, kind) };
 }
@@ -5628,4 +5630,100 @@ test('#840: 終了の指示のあと確かめられなければ異常で固定�
   await w.runtime.tick();
   await w.runtime.tick();
   assert.equal(w.state.restarts, restarts);
+});
+
+// 入力の固定ごとの、端末への入力の行き先。本体の terminal:input をそのまま動かし、引き継ぎと起動し直しの状態は実物の判定へ渡す。
+// 行き先は write（端末へそのまま書く）・held（下の欄へ預かる）・drop（書かず、預からない）。
+// 各行: 名前・入力・貼り付けか・段階 1/2 を取りやめるか（固定なしの待ち時間）・引き継ぎの固定中の行き先・起動し直しの固定中の行き先（起動コマンドの前 / あと）。
+const ROUTE_BEL = '\x07';
+const ROUTE_COLOR = '\x1b]10;rgb:ffff/ffff/ffff';
+const report = (name, data) => [name, data, false, false, 'write', 'write', 'write'];
+const notice = (name, data) => [name, data, false, false, 'write', 'drop', 'write'];
+const typed = (name, data, cancels, restart = 'held') => [name, data, false, cancels, 'held', restart, restart];
+const pasted = (name, data, cancels, restart = 'held') => [name, data, true, cancels, 'held', restart, restart];
+const ROUTE_TABLE = [
+  report('返事: カーソル位置', '\x1b[12;1R'),
+  report('返事: モードの状態', '\x1b[?2004;1$y'),
+  report('返事: 端末の属性', '\x1b[?1;2c'),
+  report('返事: 色（BEL 終端）', `${ROUTE_COLOR}${ROUTE_BEL}`),
+  report('返事: 色（ST 終端）', `${ROUTE_COLOR}\x1b\\`),
+  notice('通知: フォーカス', '\x1b[I'),
+  notice('通知: マウス（SGR 形式）', '\x1b[<0;1;1M'),
+  notice('通知: マウス（X10 形式）', '\x1b[M !!'),
+  ['返事と通知が 1 通', '\x1b[I\x1b[12;1R', false, false, 'write', 'write:\x1b[12;1R', 'write'],
+  typed('文字', 'a', true),
+  typed('文字と Enter', 'echo a\r', true),
+  typed('Enter', '\r', true, 'drop'),
+  typed('Ctrl+C', '\x03', true, 'drop'),
+  typed('矢印', '\x1b[A', false, 'drop'),
+  typed('混在: 返事の前に文字', 'abc\x1b[12;1R', true),
+  typed('混在: 色の返事の後ろに文字', `${ROUTE_COLOR}${ROUTE_BEL}abc`, true),
+  typed('形の違う返事: 色の返事の形ではない文字列', `\x1b]10;abc${ROUTE_BEL}`, false),
+  typed('形の違う返事: 色の返事の中の改行', `${ROUTE_COLOR}\nabc${ROUTE_BEL}`, false),
+  typed('形の違う返事: 色の返事の終端なし', ROUTE_COLOR, true),
+  typed('形の違う通知: 改行を含むマウスの形', '\x1b[M\r\r\r', false, 'drop'),
+  typed('貼り付けの印で囲まれた返事の形（種別なし）', `\x1b[200~${ROUTE_COLOR}${ROUTE_BEL}\x1b[201~`, true),
+  pasted('貼り付け: 改行入りの文', 'a\nb', true),
+  pasted('貼り付け: 色の返事の形', `${ROUTE_COLOR}${ROUTE_BEL}`, false),
+  pasted('貼り付け: 改行を含む色の返事の形', `\x1b]10;\nabc\n${ROUTE_BEL}`, false),
+  pasted('貼り付け: カーソル位置の形', '\x1b[12;1R', false),
+  pasted('貼り付け: 通知の形', '\x1b[I', false),
+  pasted('貼り付け: 印で囲まれた文', '\x1b[200~x\ny\x1b[201~', true),
+];
+const CANDIDATE = '33333333-3333-4333-8333-333333333333';
+const ROUTE_STATES = {
+  '固定なし': () => {},
+  '引き継ぎの段階 1/2（要点の返答待ち。固定なし）': entry => { entry.record.handoff = { phase: 'summarizing' }; },
+  '引き継ぎの段階 1/2（要点の依頼の貼り付け中）': entry => { entry.record.handoff = { phase: 'summarizing' }; entry.sendLock = {}; },
+  '引き継ぎの段階 2/2': entry => { entry.record.handoff = { phase: 'switching', candidateToken: CANDIDATE }; },
+};
+
+test('#840: 端末への入力の行き先は、貼り付けか・固定の種類・入力の形で決まる', async t => {
+  const { w, input } = await restartWorld(t);
+  const entry = w.runtime.handoff.byTermId('5');
+  const original = entry.record.handoff;
+  const run = (data, paste) => {
+    Object.assign(input.log, { written: [], held: [], disarmed: [] });
+    entry.handoffCancel = null;
+    entry.heldInput = [];
+    input.type(data, paste ? 'paste' : undefined);
+    const held = takeHeld(w);
+    const written = input.log.written.join('');
+    const route = input.log.written.length ? (written === data ? 'write' : `write:${written}`) : held ? 'held' : 'drop';
+    return { route, held, cancelled: entry.handoffCancel === 'input', notified: input.log.held.length, disarmed: input.log.disarmed.length };
+  };
+  const wrapped = (data, paste) => (paste && !data.startsWith('\x1b[200~') ? `\x1b[200~${data}\x1b[201~` : data);
+  const failed = [];
+  const check = (label, actual, expected) => {
+    for (const [key, value] of Object.entries(expected)) if (actual[key] !== value) failed.push(`${label}: ${key}=${JSON.stringify(actual[key])}（期待 ${JSON.stringify(value)}）`);
+  };
+
+  for (const [state, apply] of Object.entries(ROUTE_STATES)) {
+    for (const [name, data, paste, cancels, held] of ROUTE_TABLE) {
+      entry.record.handoff = original;
+      entry.sendLock = null;
+      apply(entry);
+      const holding = w.runtime.handoff.isHolding('5');
+      const route = holding ? held : 'write';
+      // 段階 2/2 は取りやめない。依頼の貼り付け中の貼り付けは、形にかかわらず取りやめる。
+      const cancelled = state.includes('1/2') && (holding && paste ? true : cancels);
+      check(`${state} / ${name}`, run(data, paste), {
+        route, held: route === 'held' ? wrapped(data, paste) : '', notified: route === 'held' ? 1 : 0, cancelled,
+        // 信頼確認の自動 Enter の解除の呼び出しは、固定の有無で変えない（解除するかは呼び出し先が決める）。
+        disarmed: 1,
+      });
+    }
+  }
+
+  entry.record.handoff = original;
+  entry.sendLock = null;
+  restartHoldRules.beginRestartHold(entry, 'exit', Date.now());
+  for (const [name, data, paste, , , before, after] of ROUTE_TABLE) {
+    for (const [commandWritten, route] of [[false, before], [true, after]]) {
+      entry.restartHold.commandWritten = commandWritten;
+      check(`起動し直しの固定（起動コマンドの${commandWritten ? 'あと' : '前'}） / ${name}`, run(data, paste), { route, disarmed: 0 });
+    }
+  }
+  entry.restartHold = null;
+  assert.deepEqual(failed, []);
 });

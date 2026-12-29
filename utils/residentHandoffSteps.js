@@ -858,11 +858,11 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       entry.abortPending = false; // 停止・再開の保存が、編集・削除の取りやめも含めて、引き継ぎを外した。
     },
     /** 端末への入力の入口から呼ぶ（同期）。取りやめるきっかけを覚え、次に文を送ったら案内を消す。 */
-    noteUserInput(entry, data) {
+    noteUserInput(entry, data, { paste = false } = {}) {
       const record = entry.record;
       const handoff = record.handoff;
       const cancellable = handoff?.phase === 'summarizing' || (handoff?.phase === 'switching' && !handoff.candidateToken && !handoff.rollback);
-      if (cancellable && policy.cancelsSummarizing(data)) entry.handoffCancel = 'input';
+      if (cancellable && (paste || policy.cancelsSummarizing(data))) entry.handoffCancel = 'input';
       if (['done', 'cancelled'].includes(record.handoffNotice) && typeof data === 'string' && /[\r\n]/.test(data)) {
         delete record.handoffNotice;
         publishSafe(entry);

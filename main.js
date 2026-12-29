@@ -282,6 +282,7 @@ const {
 } = require('./utils/apiAuth');
 const { isAllowedApiHost } = require('./utils/apiHostAllowlist');
 const { containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, createUserInputRevisions } = require('./utils/terminalUserInput');
+const { splitTerminalReports } = require('./utils/terminalReports');
 const {
   createConditionalTerminalInputGuard,
   mergeConditionalScreenIdentifiers,
@@ -4075,12 +4076,15 @@ ipcMain.on('terminal:input', (event, id, data, kind) => {
     disarmTrustAutomationForUserInput(id, data);
     userInputRevisions.note(id, data);
     // 常駐エージェントの引き継ぎ（#731）: 段階 1/2 は入力を取りやめのきっかけとして覚えるだけで止めず、段階 2/2 は利用者の入力を入口で止める（端末の自動応答は通す）。
-    if (residentRuntime && containsUserTerminalInput(data)) {
-      residentRuntime.handoff.noteUserInput(id, data);
-      if (residentRuntime.handoff.isHolding(id)) {
+    if (residentRuntime) {
+      const paste = kind === 'paste';
+      // 固定中は、画面が貼り付けと識別した入力は形にかかわらず端末へ書かない。そのほかは、決まった形の端末の返事と通知だけを通す。
+      const held = residentRuntime.handoff.isHolding(id) && (paste || typeof data !== 'string' || !splitTerminalReports(data));
+      if (containsUserTerminalInput(data) || (held && paste)) residentRuntime.handoff.noteUserInput(id, data, { paste: held && paste });
+      if (held) {
         // 捨てずに、定義にひも付けて預かり、ペインの下部の欄へ渡す（打った文字・貼り付け・ファイルのドロップが黙って消えないように）。画面が無くても残る。
         // 要点の依頼・相談ルームの配達の間の打鍵も、端末へは戻さず、書く欄へ回す。
-        const destination = residentRuntime.handoff.holdInput(id, data, { paste: kind === 'paste' });
+        const destination = residentRuntime.handoff.holdInput(id, data, { paste });
         if (destination === 'dock') notifyResidentHeldInput(id);
         return;
       }

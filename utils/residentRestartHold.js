@@ -3,6 +3,7 @@
 // 状態は entry.restartHold に持ち、記録には保存しない（アプリを開き直すと固定は残らない）。
 // 進めるのはランタイム（residentAgentRuntime）で、ここは開始・判定・画面へ渡す値を持つ。
 const { applyTerminalInput } = require('../renderer/residentHandoffView');
+const { splitTerminalReports } = require('./terminalReports');
 
 // 帯と固定がちらつかないように、起動できたときの解除は、始めてからこの時間は待つ。
 const MIN_HOLD_MS = 1000;
@@ -12,22 +13,6 @@ const SCREEN_FALLBACK_MS = 10_000;
 const SLOW_MS = 15_000;
 // AI が動いたと確かめられないままこの時間がたったら、確認できないと伝える（固定は続ける）。
 const UNCONFIRMED_MS = 120_000;
-
-// 固定中に端末へ通してよい、端末が自動で返す文字の形。利用者の入力と区別できるように、中身の形まで確かめる。
-// ほかの入口も使う共用の判定（terminalUserInput.js）は変えず、起動し直しの固定だけがこの形を使う。
-const REPLY = [
-  '\\x1b\\[\\??\\d+;\\d+R',
-  '\\x1b\\[\\??\\d+;\\d+\\$y',
-  '\\x1b\\[0n',
-  '\\x1b\\[[?>=][0-9;]*c',
-  '\\x1b\\[\\?[0-9;]*u',
-  '\\x1b\\](?:10|11);rgb:[0-9a-fA-F]{1,4}(?:/[0-9a-fA-F]{1,4}){2}(?:\\x07|\\x1b\\\\)',
-].join('|');
-const NOTIFICATION = [
-  '\\x1b\\[[IO]',
-  '\\x1b\\[<\\d+;\\d+;\\d+[Mm]',
-  '\\x1b\\[M[^\\x00-\\x1f\\x7f]{3}',
-].join('|');
 
 /**
  * 固定を始める。すでに固定している間の呼び出し（自動の再試行）は、始めた時刻を保ち、新しい起動の確認だけをやり直す。
@@ -101,19 +86,6 @@ function closeEndedRestartHold(entry, maxFailures) {
 function changesDraft(data, paste) {
   const wrapped = paste && !data.startsWith('\x1b[200~') ? `\x1b[200~${data}\x1b[201~` : data;
   return applyTerminalInput('x', wrapped) !== 'x';
-}
-
-// 入力の全部が端末の返事と通知だけなら、1 つずつに分けて返す。ほかの文字が 1 つでも混ざっていれば null。
-function splitTerminalReports(data) {
-  const pattern = new RegExp(`(${REPLY})|(${NOTIFICATION})`, 'y');
-  const reports = [];
-  for (let at = 0; at < data.length; at = pattern.lastIndex) {
-    pattern.lastIndex = at;
-    const match = pattern.exec(data);
-    if (!match) return null;
-    reports.push({ text: match[0], reply: match[1] !== undefined });
-  }
-  return reports;
 }
 
 /**

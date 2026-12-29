@@ -2946,6 +2946,23 @@ for (const handoff of [false, true]) {
   });
 }
 
+// 控えた配下の終了と今の CLI の終了は 1 回の終了のため、あとの側の確認まで済まなければ、終了を確かめたことにしない。
+for (const handoff of [false, true]) {
+  test(`#839: 控えた配下を終了したあと、今の AI の側の終了の確認に失敗したら、起動の失敗に数えず、入力欄を待たず終了からやり直す（${handoff ? '引き継ぎ' : '通常の切り替え'}）`, async t => {
+    const { w, original, held, launched } = await recordedSwitch(t, handoff);
+    w.state.onSignal = () => { w.state.hook = () => { throw new Error('ps failed'); }; };
+    await w.runtime.tick();
+    assert.ok(held.signals.length > 0);
+    assert.equal(w.state.hook, null, '今の AI の側の確認まで進んだ');
+    assert.deepEqual(w.state.written, launched);
+    assert.equal(w.view().failures, 0);
+    w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; // 入力欄は現れない。
+    for (let i = 0; i < 4 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+    assert.deepEqual([w.view().engine, w.view().failures], ['codex', 0]);
+    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+  });
+}
+
 test('#839: 控えた配下へ指示を送る前、プロセス表を待つ間に控えのフォルダを使えなくなったら、指示を送らない', async t => {
   const { w, folder, original } = await bootInFolder(t, 'claude');
   await define(w, 'codex');

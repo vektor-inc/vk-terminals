@@ -541,13 +541,12 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         const prefix = kind === 'powershell' ? '$env:ELECTRON_RUN_AS_NODE="1"; & ' : 'ELECTRON_RUN_AS_NODE=1 ';
         // 起動し直しの順序: (1) 起動票の候補を書く（持ち主には触れない） (2) 旧 CLI へ最初の終了シグナルを送る直前に、改訂・画面などを確かめる（beforeStop）
         // (3) 旧 CLI の終了のあと、起動コマンドを書く前に、持ち主を新しい起動票へ切り替える（afterStop） (4) 起動に成功しなければ、持ち主をすべて元へ戻す（下の catch）。
-        // 同じペインで起動し直す前に、停止で控えた配下の終了を確かめる。指示を送って終了を確かめたら、旧 AI は終了したものとして扱う
-        // （このあとの取り消し・失敗は、今の AI を終了したあとと同じになり、画面の条件はもう確かめない）。
+        // 同じペインで起動し直す前に、停止で控えた配下の終了を確かめる。ここで指示を送ったら、このあとの取り消し・失敗は、今の AI へ指示を送ったあとと同じになり、
+        // 画面の条件はもう確かめない。終了を確かめた印（cliStopped）は、今の AI の側の確認まで済んでから立てる（afterStop）。
         let recordedStop;
         if (reused) {
           try { recordedStop = await confirmStopped(termId, { beforeSignal: beforeStop }); }
           catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
-          if (signaled && recordedStop !== 'deferred') cliStopped = true;
         }
         // 控えた配下への指示を見送った回は、今の AI の終了へ進まない。結果は、今の AI の終了の直前に見送った場合と同じ形にする。
         const restarted = recordedStop === 'deferred' ? (isCurrent() ? 'deferred' : false) : await restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {

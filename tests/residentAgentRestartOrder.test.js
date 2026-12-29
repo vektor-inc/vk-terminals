@@ -11,7 +11,7 @@ const { createHandoffSteps } = require('../utils/residentHandoffSteps');
 const { createResidentAdapter } = require('../utils/residentAgentAdapter');
 const { createResidentRuntime, definitionHash, decideStop } = require('../utils/residentAgentRuntime');
 const { createResidentFiles, RESTRICTION_VERSION, agentKey } = require('../utils/residentAgentFiles');
-const { NO_DELIVERY_LOG } = require('../utils/residentDeliveryLog');
+const { NO_DELIVERY_LOG, createResidentDeliveryLog, FILE_NAME: DELIVERY_LOG_FILE } = require('../utils/residentDeliveryLog');
 const { stopAgentChildren, STOP_GUARDED } = require('../utils/restartAgent');
 const { encodeClaudeProjectDirName } = require('../utils/resumeConversation');
 const vm = require('node:vm');
@@ -98,7 +98,7 @@ function world(t, shared = null, handoffDeps = null) {
     locatePane: async ({ token }) => state.locate?.(token) || null,
     findConversation: async () => state.found || null,
     paneAccess: shared?.paneAccess || { available: () => false, issue() {}, revoke: token => state.revoked.push(token) } });
-  const runtime = createResidentRuntime({ files, ...adapter, stopMarks, log: { ...NO_DELIVERY_LOG, deferred: (...args) => state.deferred.push(args) }, ...(handoffDeps && !handoffDeps.realAlive ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
+  const runtime = createResidentRuntime({ files, ...adapter, stopMarks, log: { ...NO_DELIVERY_LOG, deferred: (...args) => { state.deferred.push(args); state.deliveryLog?.deferred(...args); }, resolved: (...args) => state.deliveryLog?.resolved(...args) }, ...(handoffDeps && !handoffDeps.realAlive ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
     screen: async () => { state.screens++; await state.screenGate?.promise; return state.noScreen || state.screenAvailable?.() === false ? null : state.snapshot || idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
   adapter.setRuntime(runtime);
@@ -3417,24 +3417,30 @@ for (const [label, present, exit, failures, reason] of ENDINGS) {
   }
 }
 
-test('#839 A60 表: 起動の準備で終了し会話の保存を待つ回を、周期の監視が引き取っても数えない', async t => {
-  const w = world(t);
-  const codex = await bootCodexUnrecorded(w);
-  const held = holdOnTmux(w);
-  const launched = w.state.written.length;
-  // 終了の指示を送ったあとで、起動結果に新しい会話 ID が現れ、その保存だけが失敗する。
-  const pane = w.panes.get('5');
-  const { run } = pane.holder;
-  let recover;
-  pane.holder.run = async (...args) => { await run(...args); writeResult(codex, '最新の ID'); recover = failConversationWrites(t, NEW); };
-  w.panes.delete('5');
-  w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
-  await define(w, 'codex', '変更');
-  assert.deepEqual([held.kills.length, w.state.written.length], [1, launched], '終了して、保存を待つ');
-  recover();
-  await w.runtime.tick();
-  assert.deepEqual([w.view().failures, w.state.written.length], [0, launched + 1]);
-});
+for (const [how, alive] of [['配下へのシグナルから', true], ['kill-pane だけ', false]]) {
+  test(`#839 A60 表: 起動の準備で終了し会話の保存を待つ回を、周期の監視が引き取っても数えない（${how}）`, async t => {
+    const w = world(t);
+    const codex = await bootCodexUnrecorded(w);
+    const held = holdOnTmux(w);
+    w.state.cli = alive;
+    const launched = w.state.written.length;
+    // 終了の指示を送ったあとで、起動結果に新しい会話 ID が現れ、その保存だけが失敗する。
+    const pane = w.panes.get('5');
+    const { run } = pane.holder;
+    let recover;
+    pane.holder.run = async (...args) => { await run(...args); writeResult(codex, '最新の ID'); recover = failConversationWrites(t, NEW); };
+    w.panes.delete('5');
+    w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+    await define(w, 'codex', '変更');
+    assert.deepEqual([held.signals.length > 0, held.kills.length, w.state.written.length], [alive, 1, launched], '終了して、保存を待つ');
+    for (let i = 0; i < 3; i++) await w.runtime.tick();
+    assert.deepEqual(w.state.deferred.filter(args => args[0] === 'restart'), [], '終了を確かめたあとの保存待ちは、見送りに記録しない');
+    recover();
+    await w.runtime.tick();
+    assert.deepEqual([w.view().failures, w.state.written.length], [0, launched + 1]);
+    assert.deepEqual(w.state.deferred.filter(args => args[0] === 'restart'), []);
+  });
+}
 
 // ─── 控えの会話へ戻す起動し直しの、起動先とフォルダの確認 ───
 
@@ -4668,6 +4674,63 @@ test('#839: 控える会話が無い切り替えは、記録を保存できな�
   await w.runtime.resume('one');
   assert.deepEqual([counter.created, w.state.written.length - launched, w.view().engine], [1, 1, 'claude']);
 });
+
+// ─── ペインが無いまま起動を見送る間の、見送りの記録 ───
+
+function useDeliveryLog(w) {
+  w.state.deliveryLog = createResidentDeliveryLog(w.directory);
+  const file = path.join(w.directory, DELIVERY_LOG_FILE);
+  return () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line).outcome) : []);
+}
+// 停止のあと、エンジンを切り替えて「再開」し、ペインが無いまま見送り続ける状態にする。back は、記録のエンジン。
+const WAITING_WITHOUT_PANE = {
+  '控えを保存できない': async t => {
+    const w = world(t);
+    await boot(w);
+    const outcomes = useDeliveryLog(w);
+    await w.runtime.stop('one');
+    await define(w, 'codex');
+    const recover = failSaves(w, value => !!value.previousConversation);
+    await w.runtime.resume('one');
+    return { w, outcomes, recover, to: 'codex', back: 'claude' };
+  },
+  '控えの会話が別の作業フォルダにある': async t => {
+    const { w, folder, original } = await bootInFolder(t, 'claude');
+    const outcomes = useDeliveryLog(w);
+    await define(w, 'codex');
+    await w.runtime.stop('one');
+    const recover = MISMATCHES['フォルダの移動'](w, folder, original.conversationId);
+    await define(w, 'claude');
+    await w.runtime.resume('one');
+    return { w, outcomes, recover, to: 'claude', back: 'codex' };
+  },
+};
+const LEAVE_WAITING = {
+  '起動する': async ({ recover }) => { recover(); },
+  '停止する': async ({ w }) => { await w.runtime.stop('one'); },
+  '定義を削除する': async ({ w }) => { await w.runtime.reconcile({ agents: [], error: '' }); },
+  '定義を元へ戻す': async ({ w, back }) => { await define(w, back); },
+  '起動の失敗が上限に達する': async ({ w, recover }) => {
+    w.state.mainRestart = async () => { throw new Error('no CLI'); };
+    recover();
+  },
+};
+for (const [cause, make] of Object.entries(WAITING_WITHOUT_PANE)) {
+  for (const [how, leave] of Object.entries(LEAVE_WAITING)) {
+    test(`#839: ペインが無いまま${cause}間の見送りは 1 件で、${how}と解消を 1 件記録する`, async t => {
+      const context = await make(t);
+      const { w, outcomes } = context;
+      for (let i = 0; i < 4; i++) await w.runtime.tick();
+      assert.equal(w.view().termId, null);
+      assert.deepEqual(outcomes(), ['deferred']);
+      await leave(context);
+      for (let i = 0; i < 6; i++) await w.runtime.tick();
+      assert.deepEqual(outcomes(), ['deferred', 'resolved']);
+      if (how === '起動する') assert.deepEqual([w.view().engine, w.view().status], [context.to, 'running']);
+      if (how === '起動の失敗が上限に達する') assert.equal(w.view().failures, 3);
+    });
+  }
+}
 
 // ─── 周期の監視が、終了の指示の前に見送った回の記録 ───
 

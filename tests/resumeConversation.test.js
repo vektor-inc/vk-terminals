@@ -272,3 +272,48 @@ test('#839 A69: Codex の日付のフォルダか会話のファイルがリン�
   fs.symlinkSync(path.join(elsewhere, fileName), path.join(day, fileName));
   assert.equal(await find(), true);
 });
+
+test('#839 A69: 会話と関係の無いリンクと切れたリンクは無いものとし、確かめられないリンクは知らせる（Claude）', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const tmp = makeTmp(t);
+  const claudeConfigDir = path.join(tmp, 'claude');
+  const projects = path.join(claudeConfigDir, 'projects');
+  const elsewhere = path.join(tmp, 'elsewhere');
+  fs.mkdirSync(path.join(projects, 'real'), { recursive: true });
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, '22222222-2222-4222-8222-222222222222.jsonl'), '{}\n');
+  const find = async () => {
+    let unreadable = false;
+    await locateClaudeConversation({ conversationId: ID, claudeConfigDir, onUnreadable: () => { unreadable = true; } });
+    return unreadable;
+  };
+  fs.symlinkSync(elsewhere, path.join(projects, 'unrelated'));
+  fs.symlinkSync(path.join(tmp, 'gone'), path.join(projects, 'broken'));
+  fs.symlinkSync(path.join(tmp, 'gone.jsonl'), path.join(projects, 'real', `${ID}.jsonl`));
+  assert.equal(await find(), false);
+  const closed = path.join(tmp, 'closed');
+  fs.mkdirSync(path.join(closed, 'inner'), { recursive: true });
+  fs.symlinkSync(path.join(closed, 'inner'), path.join(projects, 'denied'));
+  fs.chmodSync(closed, 0o000);
+  try { assert.equal(await find(), true); } finally { fs.chmodSync(closed, 0o700); }
+});
+
+test('#839 A69: 会話と関係の無いリンクと切れたリンクは無いものとし、年のフォルダのリンクの先の会話は知らせる（Codex）', { skip: process.platform === 'win32' }, async (t) => {
+  const tmp = makeTmp(t);
+  const sessions = path.join(tmp, 'sessions');
+  const elsewhere = path.join(tmp, 'elsewhere');
+  const day = path.join(elsewhere, '11', '30');
+  fs.mkdirSync(path.join(sessions, '2026', '11'), { recursive: true });
+  fs.mkdirSync(day, { recursive: true });
+  fs.writeFileSync(path.join(day, 'rollout-2026-11-30T00-00-00-22222222-2222-4222-8222-222222222222.jsonl'), '{}\n');
+  const find = async () => {
+    let unreadable = false;
+    assert.equal(await findCodexRollout([sessions], CODEX_ID, () => { unreadable = true; }), null);
+    return unreadable;
+  };
+  fs.symlinkSync(elsewhere, path.join(sessions, '2025'));
+  fs.symlinkSync(day, path.join(sessions, '2026', '11', '29'));
+  fs.symlinkSync(path.join(tmp, 'gone'), path.join(sessions, '2026', '12'));
+  assert.equal(await find(), false);
+  fs.writeFileSync(path.join(day, `rollout-2026-11-30T00-00-00-${CODEX_ID}.jsonl`), '{}\n');
+  assert.equal(await find(), true);
+});

@@ -331,7 +331,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     const gone = lost || read.paneGone;
     if (!gone && !switching && entry.unsavedToken !== token) return true;
     const conversationId = read.conversationId || record.conversationId;
-    console.log("DBG keep", lost, gone, switching, record.engine, read, record.conversationId, (new Error()).stack.split("\n").slice(2,5).join("|"));
     if (read.state === 'unreadable' && switching && !conversationId) {
       entry.unsavedToken = token;
       return record.stopped || !(paneGone || read.paneGone);

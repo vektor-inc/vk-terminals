@@ -3955,3 +3955,15 @@ for (const [label, link] of [['プロジェクトのフォルダ', (w, folder, i
     });
   }
 }
+
+test('#839 A69: 会話と関係の無いリンクがあっても、会話が無ければ新しい会話へ進む', { skip: process.platform === 'win32' }, async t => {
+  const { w, folder, original, held } = await waitingResume(t);
+  fs.rmSync(conversationFile(w, folder, original.conversationId));
+  const elsewhere = path.join(w.directory, 'unrelated-project');
+  fs.mkdirSync(elsewhere);
+  fs.symlinkSync(elsewhere, path.join(w.directory, 'claude', 'projects', 'unrelated'));
+  await driveMismatch(w, held, '今の AI');
+  assert.equal(w.view().engine, 'claude');
+  assert.notEqual(w.view().conversationId, original.conversationId);
+  assert.equal(w.view().failures, 0);
+});

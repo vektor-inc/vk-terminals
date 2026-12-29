@@ -56,11 +56,21 @@ function reportUnreadable(error, onUnreadable) {
   if (onUnreadable && !['ENOENT', 'ENOTDIR'].includes(error.code)) onUnreadable(error);
 }
 
+// リンクの先は読まない。先にファイルが有るか、有無を確かめられないときだけ知らせる（切れたリンクは、無いものとする）。
+async function reportLinkedFile(filePath, onUnreadable) {
+  if (!onUnreadable) return;
+  try {
+    await fs.promises.stat(filePath);
+    onUnreadable();
+  } catch (error) {
+    reportUnreadable(error, onUnreadable);
+  }
+}
+
 async function isRegularFile(filePath, onUnreadable) {
   try {
     const st = await fs.promises.lstat(filePath);
-    // リンクはたどらない。調べなかったことは、読めないとして知らせる。
-    if (st.isSymbolicLink()) onUnreadable?.();
+    if (st.isSymbolicLink()) await reportLinkedFile(filePath, onUnreadable);
     return st.isFile() && !st.isSymbolicLink();
   } catch (error) {
     reportUnreadable(error, onUnreadable);
@@ -86,7 +96,10 @@ async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, 
     reportUnreadable(error, onUnreadable);
     return { ok: false, status: 404, error: 'conversation not found' };
   }
-  if (entries.some((entry) => entry.isSymbolicLink())) onUnreadable?.();
+  // リンクの作業フォルダは会話の置き場にしない。この会話のファイルが先にあるものだけを知らせる。
+  for (const entry of entries.filter((item) => item.isSymbolicLink())) {
+    await reportLinkedFile(path.join(projectsDir, entry.name, `${conversationId}.jsonl`), onUnreadable);
+  }
   const projectDirNames = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
   const holders = [];
   for (const name of projectDirNames) {
@@ -112,10 +125,26 @@ async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, 
 async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return null;
   const fileNamePattern = new RegExp(`^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-${conversationId}\\.jsonl$`);
-  const listNames = async (dir, test, wantDirectory) => {
+  // リンクのフォルダは探さない。先にこの会話のファイル名があるかだけを確かめて知らせる。levels は下に残る月・日の階層の数。
+  const probeLinkedDir = async (dir, levels) => {
+    try {
+      for (const name of await fs.promises.readdir(dir)) {
+        if (levels && /^\d{2}$/.test(name)) await probeLinkedDir(path.join(dir, name), levels - 1);
+        else if (!levels && fileNamePattern.test(name)) await reportLinkedFile(path.join(dir, name), onUnreadable);
+      }
+    } catch (error) {
+      reportUnreadable(error, onUnreadable);
+    }
+  };
+  // levels が null ならファイルを、数ならフォルダを列挙する。
+  const listNames = async (dir, test, levels = null) => {
+    const wantDirectory = levels !== null;
     try {
       const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-      if (entries.some((entry) => entry.isSymbolicLink() && test.test(entry.name))) onUnreadable?.();
+      for (const entry of onUnreadable ? entries.filter((item) => item.isSymbolicLink() && test.test(item.name)) : []) {
+        if (wantDirectory) await probeLinkedDir(path.join(dir, entry.name), levels);
+        else await reportLinkedFile(path.join(dir, entry.name), onUnreadable);
+      }
       return entries
         .filter((entry) => (wantDirectory ? entry.isDirectory() : entry.isFile()) && test.test(entry.name))
         .map((entry) => entry.name)
@@ -128,11 +157,11 @@ async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
   };
   for (const sessionsDir of sessionsDirs) {
     // 新しい日付から探す（再開する会話は直近のことが多い）。
-    for (const year of await listNames(sessionsDir, /^\d{4}$/, true)) {
-      for (const month of await listNames(path.join(sessionsDir, year), /^\d{2}$/, true)) {
-        for (const day of await listNames(path.join(sessionsDir, year, month), /^\d{2}$/, true)) {
+    for (const year of await listNames(sessionsDir, /^\d{4}$/, 2)) {
+      for (const month of await listNames(path.join(sessionsDir, year), /^\d{2}$/, 1)) {
+        for (const day of await listNames(path.join(sessionsDir, year, month), /^\d{2}$/, 0)) {
           const dayDir = path.join(sessionsDir, year, month, day);
-          const [fileName] = await listNames(dayDir, fileNamePattern, false);
+          const [fileName] = await listNames(dayDir, fileNamePattern);
           if (fileName) return { sessionsDir, relativeDir: [year, month, day], fileName, filePath: path.join(dayDir, fileName) };
         }
       }

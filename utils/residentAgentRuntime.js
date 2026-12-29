@@ -366,7 +366,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         resumeCwd: !handoffRun && keptResume ? entry.record.previousConversation.cwd : undefined, retire: retireLater(entry), handoffFile: handoffRun ? handoffRun.file : null, token,
         candidateSessionId: handoffRun ? handoffRun.candidateId : null,
         requireConversation: !handoffRun && entry.record.handoff?.rollback === true,
-        // 旧 CLI の終了を確定する直前に呼ばれる。終了すると決まったら、この起動の道具の受け付けを止める。
+        // 旧 AI へ最初の終了の指示を送る直前に、1 回だけ呼ばれる（停止で控えた配下の終了と、今の CLI の終了のうち、先に指示を送る側）。終了すると決まったら、この起動の道具の受け付けを止める。
         beforeTerminate: () => {
           // 新しいペインでは持ち主がすでにこの起動に切り替わっていて、終了する CLI が無い。
           const stopping = entry.token !== token;
@@ -381,7 +381,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         },
         isCurrent: () => current(entry, revision),
         canRestart: () => current(entry, revision) && screenCurrent(),
-        beforePaneStop: () => passStopGate(entry) === 'ok',
+        beforePaneStop: () => passStopGate(entry) === 'ok', // 一覧から外れたペインの終了の直前。
         beforePaneRelease: () => keepLaunchedConversation(entry, { paneGone: true, lost: true }),
         // 戻り値が false なら、引き継ぐ会話 ID が変わったため、この回は起動しない。
         onPaneReleased: (termId, oldToken) => {

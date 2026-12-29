@@ -507,13 +507,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (listedAtStart || !unchanged) return { cancelled: true };
       }
       const reused = existingTermId && owners.has(existingTermId) && getPty(existingTermId);
-      // 同じペインで起動し直す前に、停止で控えた配下の終了を確かめる。控えた配下へ指示を送る直前にも、終了してよいかを確かめる。
-      if (reused) {
-        let confirmed;
-        try { confirmed = await confirmStopped(existingTermId, { beforeSignal: beforePaneStop }); }
-        catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
-        if (confirmed === 'deferred') return { cancelled: true, stopDeferred: true };
-      }
       const pane = reused ? { termId: existingTermId } : await createPane(cwd);
       const termId = String(pane?.termId || '');
       paneId = termId;
@@ -527,6 +520,17 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       let switched = false; // 既存のペインの持ち主（所有・ペインのトークン・ランタイムの記録）を新しい起動票へ切り替えたか。
       let signaled = false; // 終了の直前の確認が通った（このあと、動いている AI へ終了の指示を送る）。
       let folderLost = false; // 終了の直前に、控えのフォルダを使えなくなっていた。
+      // 同じペインでの旧 AI の終了は、前の停止で控えた配下の終了と、今の AI の終了を合わせて 1 回と扱う。
+      // 旧 AI へ最初の終了の指示を送る直前に、どちらの側から呼ばれても同じ確認を同じ順で通し、通ったあとは通し直さない。
+      const beforeStop = () => {
+        if (signaled) return true;
+        if (!isCurrent() || !canRestart()) return false;
+        // 会話の検索や終了の準備を待つ間に控えのフォルダを使えなくなったら、動いている AI を終了しない。
+        if (resumeFolder && previousOwner && !isEnterableFolder(resumeFolder)) { folderLost = true; return false; }
+        if (beforeTerminate && beforeTerminate() !== true) return false;
+        signaled = true;
+        return true;
+      };
       try {
         // 後始末まで失敗しても、新規ペインの所有権を調停側に残す。
         if (!previousOwner) onPane(termId);
@@ -535,27 +539,30 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         const paths = [executable, path.join(__dirname, 'residentAgentRunner.js'), file].map(value => quoteShellPath(value, kind));
         if (paths.some(value => !value)) throw new Error('Unsupported resident launch shell');
         const prefix = kind === 'powershell' ? '$env:ELECTRON_RUN_AS_NODE="1"; & ' : 'ELECTRON_RUN_AS_NODE=1 ';
-        // 起動し直しの順序: (1) 起動票の候補を書く（持ち主には触れない） (2) 旧 CLI へ最初の終了シグナルを送る直前に、本体が改訂・画面を確かめる
+        // 起動し直しの順序: (1) 起動票の候補を書く（持ち主には触れない） (2) 旧 CLI へ最初の終了シグナルを送る直前に、改訂・画面などを確かめる（beforeStop）
         // (3) 旧 CLI の終了のあと、起動コマンドを書く前に、持ち主を新しい起動票へ切り替える（afterStop） (4) 起動に成功しなければ、持ち主をすべて元へ戻す（下の catch）。
-        const restarted = await restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {
+        // 同じペインで起動し直す前に、停止で控えた配下の終了を確かめる。指示を送って終了を確かめたら、旧 AI は終了したものとして扱う
+        // （このあとの取り消し・失敗は、今の AI を終了したあとと同じになり、画面の条件はもう確かめない）。
+        let recordedStop;
+        if (reused) {
+          try { recordedStop = await confirmStopped(termId, { beforeSignal: beforeStop }); }
+          catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
+          if (signaled && recordedStop !== 'deferred') cliStopped = true;
+        }
+        // 控えた配下への指示を見送った回は、今の AI の終了へ進まない。結果は、今の AI の終了の直前に見送った場合と同じ形にする。
+        const restarted = recordedStop === 'deferred' ? (isCurrent() ? 'deferred' : false) : await restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {
           contextFile = safeContextFile(dataDirectory, options.residentContextFile);
           // 持ち主を元へ戻せないまま終わっても次の起動で元のペインを引き継げるよう、元の持ち主を控える。
           atomicWrite(file, JSON.stringify({ ...config, previousToken: previousOwner?.token, backgroundWorkSettingsPath: options.backgroundWorkSettingsPath, contextFile: contextFile || undefined, holderServer: p?.isTmuxPane ? p.holder?.server || undefined : undefined }));
           const candidateOwner = owners.get(termId);
           if (candidateOwner && candidateOwner.token === token) candidateOwner.contextFile = contextFile;
-        }, canRestart, () => {
+        }, () => signaled || canRestart(), () => {
           cliStopped = true;
           switched = true;
           if (p?.isTmuxPane) p.setResidentToken(token);
           own(termId, { token, file, id: agent.id, contextFile, accessPending });
           onPane(termId);
-        }, () => {
-          // 会話の検索や終了の準備を待つ間に控えのフォルダを使えなくなったら、動いている AI を終了しない。
-          if (resumeFolder && previousOwner && !isEnterableFolder(resumeFolder)) { folderLost = true; return false; }
-          if (beforeTerminate && beforeTerminate() !== true) return false;
-          signaled = true;
-          return true;
-        });
+        }, beforeStop);
         if (folderLost) throw new Error('Resident resume folder is unavailable'); // 終了の指示の前の失敗として扱う。
         if (restarted === 'deferred') return { cancelled: true };
         if (!restarted) throw new Error('Resident launch cancelled');

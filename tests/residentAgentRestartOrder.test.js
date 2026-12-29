@@ -4247,11 +4247,11 @@ async function closeAndReopen(t, w, { pane = null, before = () => {} } = {}) {
 }
 // 開き直した直後の所有権の照合に失敗させる。次の周期の再照合で、ペインが消えたと確定させる。
 const failFirstOwnership = next => { next.state.locate = () => { throw new Error('tmux timeout'); }; };
-// [旧 AI の終わり方, 指示を送らずに終わった回の失敗回数, 理由]
-for (const [reason, failures, shown] of [['cli-exited', 1, 'cli-exited'], ['cli-missing', 3, 'cli-missing'], [null, 1, 'cli-exited']]) {
+// [旧 AI の終わり方, 同じペインで指示を送らずに手放す回の失敗回数]
+for (const [reason, failures] of [['cli-exited', 1], ['cli-missing', 3], [null, 1]]) {
   for (const [route, before] of [['最初の復元', () => {}], ['所有権の再照合', failFirstOwnership]]) {
     for (const signaled of [false, true]) {
-      test(`#839 A60 表: ${route}で消失が確定 × ${reason || '記録なし'} × ${signaled ? '指示を送ったまま閉じた' : '指示を送らずに閉じた'}`, async t => {
+      test(`#839 A60 表: ${route}で消失が確定 × ${reason || '記録なし'} × ${signaled ? '指示を送ったまま閉じた' : '指示を送らずに閉じた'}は、失敗に数えない`, async t => {
         const w = world(t);
         const original = await boot(w);
         if (signaled) w.state.ledger.markStarted('5', original.token);
@@ -4259,9 +4259,8 @@ for (const [reason, failures, shown] of [['cli-exited', 1, 'cli-exited'], ['cli-
         const next = await closeAndReopen(t, w, { before });
         if (route === '所有権の再照合') { next.state.locate = null; await next.runtime.tick(); }
         await next.runtime.tick();
-        const expected = signaled ? 0 : failures;
-        if (expected === 3) assert.deepEqual([next.view().failures, next.view().status, next.view().reason, next.state.written.length], [3, 'error', shown, 0], '代わりを起動しない');
-        else assert.deepEqual([next.view().failures, next.state.written.length], [expected, 1], '代わりを 1 回起動する');
+        assert.deepEqual([next.view().failures, next.state.written.length], [0, 1], '代わりを 1 回起動する');
+        assert.deepEqual(marksOf(next), [], '消えた起動の印は残さない');
       });
     }
   }
@@ -4317,6 +4316,19 @@ for (const [label, broken] of [['起動結果を読める', false], ['起動結�
     assert.deepEqual([next.view().failures, next.state.written.length], [broken ? 2 : 0, 1]);
   });
 }
+
+test('#839 A60: 所有権の再照合で消失が確定した回は、保存していた回数を引き継ぎ、次の起動の失敗を数えて上限で止まる', async t => {
+  const { w } = await countedTwice(t);
+  const next = await closeAndReopen(t, w, { before: failFirstOwnership });
+  next.state.locate = null;
+  await next.runtime.tick();
+  await next.runtime.tick();
+  assert.deepEqual([next.view().failures, next.state.written.length], [2, 1], '代わりを 1 回起動する');
+  exitCli(next, 'cli-exited');
+  await next.runtime.tick();
+  await next.runtime.tick();
+  assert.deepEqual([next.view().failures, next.view().status, next.state.written.length], [3, 'error', 1]);
+});
 
 test('#839 A76: 数えた事実の保存に失敗している間も同じ旧起動を数え直さず、保存できたら回数と同じ記録に残る', async t => {
   const w = world(t);

@@ -229,3 +229,37 @@ test('スマートフォンは、起動し直しの 409 に専用の文を出す
   assert.match(source, /body\.error === "resident-restart-in-progress" \? RESIDENT_RESTART_SEND_ERROR_MESSAGE/);
   assert.match(source, /送信できませんでした。常駐エージェントを起動し直しています。数秒待ってから、もう一度送ってください/);
 });
+
+test('「定義を開く」で開いた画面を閉じると、押したボタンへ戻り、ボタンが出ていなければ端末へ移る', async t => {
+  const { JSDOM } = require('jsdom');
+  const { window } = new JSDOM('', { runScripts: 'outside-only' });
+  t.after(() => window.close());
+  window.structuredClone = structuredClone;
+  window.eval(fs.readFileSync(require.resolve('../renderer/residentAgents'), 'utf8'));
+  const agent = { id: 'one', name: '担当', engine: 'claude', model: '', role: '実装', persona: '', knowledge: [] };
+  const open = window.VKResidentAgents.create({
+    ipc: { async invoke() { return { agents: [agent] }; } },
+    focusTraps: { activate: () => () => {} }, escapeLayers: { register: () => () => {} },
+    createSingleOpenGuard: () => ({ protect: task => task({ release() {}, setFailureCleanup() {} }) }),
+    models: require('../renderer/claudeModel'),
+  });
+  const doc = window.document;
+  const button = doc.body.appendChild(doc.createElement('button'));
+  let shown = true;
+  button.getClientRects = () => (shown ? [{}] : []);
+  let terminal = 0;
+  const closeAfterOpen = async () => {
+    await open('one', { returnFocus: button, fallbackFocus: () => { terminal++; } });
+    doc.querySelector('.resident-close').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(doc.querySelector('.resident-overlay'), null);
+  };
+  await closeAfterOpen();
+  assert.deepEqual([doc.activeElement === button, terminal], [true, 0]);
+  button.blur();
+  shown = false; // 保存して、帯のボタンが隠れた。
+  await closeAfterOpen();
+  assert.deepEqual([doc.activeElement === button, terminal], [false, 1]);
+  const app = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  assert.match(app, /onOpenDefinition: \(\) => openResidentAgents\(agentId, \{ returnFocus: band\.definition, fallbackFocus: \(\) => t\.term\?\.focus\(\) \}\)/);
+});

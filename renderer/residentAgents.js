@@ -6,7 +6,7 @@
   'use strict';
   function create({ ipc, focusTraps, escapeLayers, createSingleOpenGuard, models, onClosed = () => {} }) {
     const guard = createSingleOpenGuard();
-    return function openResidentAgents(id, { startNew = false, returnFocus = null } = {}) {
+    return function openResidentAgents(id, { startNew = false, returnFocus = null, fallbackFocus = null } = {}) {
       return guard.protect(async ({ release, setFailureCleanup }) => {
         const state = await ipc.invoke('resident-agents:read');
         let agents = state.agents;
@@ -28,8 +28,10 @@
         let unescape = () => {};
         let untrap = () => {};
         const cleanup = () => { unescape(); untrap(); overlay.remove(); release(); onClosed();
-          // 設定画面の入口から開いたときだけ、閉じたあとに押したボタンへ戻す（囲い込みの解除と画面の削除のあと。画面に残っているときだけ）。
+          // 戻し先を渡した入口では、閉じたあとに押したボタンへ戻す（囲い込みの解除と画面の削除のあと）。
+          // ボタンが画面に残っていなければ、入口が指定した行き先へ移す。
           if (returnFocus?.isConnected && returnFocus.getClientRects().length > 0) returnFocus.focus();
+          else fallbackFocus?.();
         };
         setFailureCleanup(cleanup);
         const dirty = () => draft && (JSON.stringify(draft) !== baseline || customModel !== baselineCustomModel);

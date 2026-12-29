@@ -5189,7 +5189,7 @@ function ensureResidentHandoffBand(paneEl, t) {
     // 停止の案内の「設定を開く」。既にある設定画面を、引き継ぐタイミングの項目へ合わせて開く。
     onOpenSettings: () => openSettingsModal(null, 'residentHandoffThresholdPercent'),
     // 起動し直せなかった帯の「定義を開く」。
-    onOpenDefinition: () => openResidentAgents(agentId),
+    onOpenDefinition: () => openResidentAgents(agentId, { returnFocus: band.definition, fallbackFocus: () => t.term?.focus() }),
     onRemove: itemId => VKIpc.invoke('resident-agents:handoff-pending-remove', agentId, itemId),
     onReturnFocus: () => t.term?.focus(), // 引き継ぎが済み、欄が空になったとき、欄がフォーカスを持っていれば端末へ戻す（判定は欄が持つ）。
   });

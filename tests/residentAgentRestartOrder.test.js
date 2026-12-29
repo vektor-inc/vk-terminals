@@ -72,7 +72,7 @@ function world(t, shared = null, handoffDeps = null) {
         setResidentToken(value) { if (state.refuseToken?.(value)) throw new Error('tmux failed'); state.tokenSets.push(value); this.residentToken = value; } });
       return { termId: '5' };
     },
-    getStartupDir: () => state.startupDir || directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
+    getStartupDir: () => state.startupDir || directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } await state.onStopPane?.(); panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => state.processes || new Map(),
     locatePane: async ({ token }) => state.locate?.(token) || null,
     findConversation: async () => state.found || null,
@@ -2291,6 +2291,133 @@ test('#839 A17: Claude の起動結果にある起動時の ID で、通知で�
   await define(next, 'claude');
   await next.runtime.tick();
   assertResumed(next, 'claude', { conversationId: NEW });
+});
+
+// ─── 終了・消失を確かめている間の変化と、停止の前に取り直した会話 ID（A17 表の追加の列・A32） ───
+// Codex の会話 ID（CONVERSATION）が記録に保存された状態。
+async function bootCodexRecorded(w) {
+  const codex = await bootCodexUnrecorded(w);
+  await w.runtime.tick();
+  assert.equal(stored(w).conversationId, CONVERSATION);
+  seedCodex(w, NEW);
+  return codex;
+}
+for (const switching of [false, true]) {
+  for (const route of ['周期の確認', '定義の保存からの起動', '起動の準備の間', '停止の要求', '停止のやり直し']) {
+    test(`#839 A17 表: 終了・消失を確かめている間に起動結果の ID が変わる × ${switching ? '切り替え中' : '同じエンジン'} × ${route}`, async t => {
+      const w = world(t);
+      const codex = await bootCodexRecorded(w);
+      const engine = switching ? 'claude' : 'codex';
+      if (switching) {
+        w.state.snapshot = { ...screenOf('codex'), externalWaiting: true };
+        await define(w, 'claude');
+      }
+      // 画面は空いていて、起動し直せる。
+      w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+      const seen = watchSaved(w, codex.token);
+      w.state.onStopPane = () => { w.state.onStopPane = null; writeResult(codex, '最新の ID'); };
+      if (route === '停止の要求') await w.runtime.stop('one');
+      else if (route === '停止のやり直し') {
+        w.state.failStops = 1;
+        await assert.rejects(w.runtime.stop('one'));
+        await w.runtime.tick();
+      } else if (route === '起動の準備の間') {
+        loseDuringPreparation(t, w);
+        await define(w, engine, '変更');
+      } else {
+        w.panes.delete('5');
+        if (route === '周期の確認') await w.runtime.tick();
+        else await define(w, engine, '変更');
+      }
+      assert.notEqual(stored(w).ownerToken, codex.token, '手放す');
+      assert.equal(seen.id, NEW, '手放す前に保存した会話 ID');
+      // 次の Codex の起動は、最新の会話で始める。
+      if (route.startsWith('停止')) await w.runtime.resume('one');
+      await w.runtime.tick();
+      w.state.snapshot = null;
+      if (switching) await define(w, 'codex');
+      assertResumed(w, 'codex', { conversationId: NEW });
+    });
+  }
+}
+
+for (const switching of [false, true]) {
+  test(`#839 A17 表: 停止で取り直した ID の保存に失敗する × ${switching ? '切り替え中' : '同じエンジン'}: AI は終了し、起動の情報は保存できるまで残す`, async t => {
+    const w = world(t);
+    const codex = await bootCodexRecorded(w);
+    if (switching) {
+      w.state.snapshot = { ...screenOf('codex'), externalWaiting: true };
+      await define(w, 'claude');
+    }
+    w.state.found = NEW;
+    const allow = failSaves(w, value => value.conversationId === NEW);
+    await w.runtime.stop('one');
+    await w.runtime.tick();
+    assert.equal(w.panes.has('5'), false, '終了は進める');
+    assert.equal(stored(w).ownerToken, codex.token);
+    assert.equal(stored(w).conversationId, CONVERSATION);
+    assert.equal(fs.existsSync(codex.file), true, '起動結果を残す');
+    assert.equal(w.adapter.owns('5'), true, '所有を残す');
+    assert.equal(w.view().status, 'stopping');
+    w.state.found = null;
+    allow();
+    const seen = watchSaved(w, codex.token);
+    await w.runtime.tick();
+    assert.equal(stored(w).ownerToken, undefined);
+    assert.equal(fs.existsSync(codex.file), false);
+    assert.equal(seen.id, NEW);
+    assert.equal(stored(w).codexRefresh, undefined);
+    await w.runtime.resume('one');
+    w.state.snapshot = null;
+    if (switching) await define(w, 'codex');
+    assertResumed(w, 'codex', { conversationId: NEW });
+  });
+}
+
+// 停止の前に取り直した ID を保存し、ペインの終了を待っている間にアプリを閉じる。
+async function closedWhileStopping(w) {
+  const codex = await bootCodexRecorded(w);
+  const reached = gate();
+  w.state.found = NEW;
+  w.state.onStopPane = () => { reached.open(); return new Promise(() => {}); };
+  void w.runtime.stop('one');
+  await reached.promise;
+  w.state.onStopPane = null;
+  assert.equal(stored(w).conversationId, NEW);
+  assert.deepEqual(stored(w).codexRefresh, { ownerToken: codex.token, staleResultId: CONVERSATION });
+  return codex;
+}
+for (const [label, pane, retryRestore] of [['ペインあり', true, false], ['ペインなし・初回の復元', false, false], ['ペインなし・復元の再試行', false, true]]) {
+  test(`#839 A17 表: 停止の途中でアプリを開き直す × ${label}: 取り直した会話 ID を古い起動結果へ戻さない`, async t => {
+    const w = world(t);
+    const codex = await closedWhileStopping(w);
+    const next = world(t, { directory: w.directory, panes: pane ? w.panes : new Map() });
+    if (retryRestore) next.state.locate = () => { throw new Error('tmux unavailable'); };
+    const seen = watchSaved(next, codex.token);
+    await define(next, 'codex');
+    if (retryRestore) next.state.locate = null;
+    await next.runtime.tick();
+    assert.equal(stored(next).ownerToken, undefined);
+    assert.equal(seen.id, NEW);
+    assert.equal(stored(next).conversationId, NEW);
+    await next.runtime.resume('one');
+    assertResumed(next, 'codex', { conversationId: NEW });
+  });
+}
+
+test('#839 A17: 取り直した ID の印は、起動結果が更新されたら消し、そのあとは起動結果に従う', async t => {
+  const w = world(t);
+  const codex = await closedWhileStopping(w);
+  const next = world(t, { directory: w.directory, panes: w.panes });
+  next.state.failStops = 1;
+  await define(next, 'codex');
+  assert.equal(stored(next).conversationId, NEW);
+  assert.ok(stored(next).codexRefresh);
+  writePrivate(codex.file, { token: codex.token, pid: 300, lstart: 'Fri Dec 18 10:00:00 2026', exited: false, conversationId: OTHER });
+  const seen = watchSaved(next, codex.token);
+  await next.runtime.tick();
+  assert.equal(seen.id, OTHER);
+  assert.equal(stored(next).codexRefresh, undefined);
 });
 
 // ─── 新しい会話になる起動は、控えのフォルダへ固定しない（A29） ───

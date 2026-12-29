@@ -94,6 +94,34 @@ function sanitizePreviousConversation(value) {
   return { previousConversation: { engine: kept.engine, conversationId: kept.conversationId, ...(kept.cwd ? { cwd: kept.cwd } : {}) } };
 }
 
+// Codex の停止の前に取り直した会話 ID の印。起動結果が staleResultId のままの間は、記録の会話 ID を使う（起動の持ち主のトークンと組）。
+// 形が不正なら、記録全体は使い、この項目だけを捨てる。
+function sanitizeCodexRefresh(value) {
+  const mark = value.codexRefresh;
+  if (!mark || typeof mark !== 'object' || !isValidConversationId(mark.ownerToken)
+    || !(mark.staleResultId === null || isValidConversationId(mark.staleResultId))) return {};
+  return { codexRefresh: { ownerToken: mark.ownerToken, staleResultId: mark.staleResultId } };
+}
+
+// 起動結果の会話 ID が、取り直しより前の値のままか。
+function isStaleResult(record, token, resultId) {
+  const mark = record?.codexRefresh;
+  return !!mark && mark.ownerToken === token && (resultId ?? null) === mark.staleResultId;
+}
+
+/**
+ * 起動の最新の会話 ID を選ぶ。復元・生存確認・消えたペインの回収・停止のすべてで、この関数の規則を使う。
+ * record は記録の会話をその起動に使えないときは null、ticket は起動票、result は起動結果（読めないときは null）。
+ *  - Claude: 起動票の ID（通知で更新する）→ 記録の ID → 起動結果。
+ *  - Codex: 起動結果（取り直しより前の値のままなら使わない）→ 記録の ID。
+ */
+function selectConversationId({ engine, token, record, ticket, result }) {
+  const launched = ticket?.conversationId || ticket?.sessionId || null;
+  if (engine === 'claude') return ticket?.conversationId || record?.conversationId || result?.conversationId || launched;
+  const observed = result && !isStaleResult(record, token, result.conversationId) ? result.conversationId : null;
+  return observed || record?.conversationId || launched;
+}
+
 function validateRecord(value, id) {
   if (!value || value.version !== 1 || value.id !== id || !['claude', 'codex'].includes(value.engine)
     || typeof value.stopped !== 'boolean' || !['starting', 'running', 'stopped', 'error'].includes(value.status)
@@ -107,7 +135,7 @@ function validateRecord(value, id) {
   return { version: 1, id, engine: value.engine, stopped: value.stopped, status: value.status,
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
     ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
-    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizePreviousConversation(value),
+    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizePreviousConversation(value), ...sanitizeCodexRefresh(value),
     // 起動し直しを始めた旧起動のトークン（#839）。起動し直しが済むまで、アプリを開き直しても起動し直しと道具の保留を引き継ぐ。
     ...(isValidConversationId(value.restartToken) ? { restartToken: value.restartToken } : {}), ...sanitizeHandoff(value) };
 }
@@ -264,4 +292,4 @@ function isEnterableFolder(folder) {
   } catch { return false; }
 }
 
-module.exports = { isEnterableFolder, codexPermissionArguments, RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord };
+module.exports = { isEnterableFolder, codexPermissionArguments, RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord, isStaleResult, selectConversationId };

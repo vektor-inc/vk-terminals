@@ -4,7 +4,7 @@ const path = require('node:path');
 const { listProcessTable, isSameProcessStart } = require('./agentLifecycle');
 const { residentError } = require('./residentAgentErrors');
 const { randomUUID } = require('node:crypto');
-const { RESTRICTION_VERSION, agentKey, atomicWrite, privateDirectory, readPrivateJson, isEnterableFolder } = require('./residentAgentFiles');
+const { RESTRICTION_VERSION, agentKey, atomicWrite, privateDirectory, readPrivateJson, isEnterableFolder, selectConversationId } = require('./residentAgentFiles');
 const { buildResidentInstructions } = require('./residentAgentInstructions');
 const { classifyShell, quoteShellPath } = require('./shellQuoting');
 const { locateClaudeConversation, findCodexRollout } = require('./resumeConversation');
@@ -202,19 +202,12 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // 起動結果のファイルが一度でも見えた起動。どの経路で読んでも、ここへ記録する（アプリを開き直すと消える）。
   const seenResults = new Set();
   const readResult = ({ file, token }) => inspectLaunchResult(file, token, seenResults);
-  // 起動結果の会話 ID。停止の前に取り直した ID があるあいだは、結果ファイルがその前の ID のままである限り、取り直した ID を優先する（ランナーの次の確認までの間、古い ID で戻さない）。
-  const resultConversation = (owner, result) => {
-    if (!owner.refreshed) return result.conversationId;
-    if (result.conversationId === owner.refreshed.staleResultId) return owner.refreshed.id;
-    owner.refreshed = null;
-    return result.conversationId;
-  };
   // 終了の直前に読む、持ち主の起動結果にある会話 ID。
   // missing（ランナーが書く前で、CLI も起動していない）は、会話 ID がまだ無いのと同じ。unreadable は呼び出し側へ伝える。
   const latestConversation = owner => {
     if (!owner) return {};
     const read = readResult(owner);
-    if (read.state === 'valid') return { conversationId: resultConversation(owner, read.value) };
+    if (read.state === 'valid') return { conversationId: read.value.conversationId };
     if (read.state === 'missing') return {};
     console.warn('Resident conversation before stop:', read.error.message);
     return { unreadable: true };
@@ -286,7 +279,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const { config } = ticket;
     const result = readResult(ticket);
     if (result.state === 'unreadable') throw result.error;
-    return { ...ticket, result: result.value || null, conversationId: result.value?.conversationId || config.conversationId || config.sessionId || null };
+    return { ...ticket, result: result.value || null };
   }
   // ペインが指す起動票が、切り替えの途中の新しい起動票（previousToken あり）のときに、使う方を決める。
   //  - 起動結果がある: 新しい AI の起動まで進んでいた。新しい方を使う。
@@ -307,7 +300,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   }
   // 検証した値を反映する。復元の入口（初回・再試行・再照合）は、すべてここを通る。
   async function applyRestore(record, { selected, replaced = null, superseded = [] }) {
-    const { id: termId, token, file, config, result, conversationId } = selected;
+    const { id: termId, token, file, config, result } = selected;
     let returned = true;
     if (replaced) {
       try { const pane = getPty(termId); if (pane?.isTmuxPane) pane.setResidentToken(token); }
@@ -328,9 +321,16 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     }
     rememberHolder(file, config, getPty(termId));
     // 記録の会話 ID は、記録と起動票のエンジンが同じときだけ使う（切り替えの途中の記録は、別のエンジンの会話 ID を持つ）。
-    const recorded = record.engine && record.engine !== config.engine ? null : record.conversationId;
+    // Codex では、引き継ぎの候補・取りやめた候補の起動に、記録の会話（元の会話）を使わない。
+    const candidate = config.engine === 'codex' && ((record.handoff?.phase === 'switching' && record.handoff.candidateToken === token && !record.handoff.rollback)
+      || record.discardedTokens?.includes(token) === true);
+    const recorded = (record.engine && record.engine !== config.engine) || candidate ? null : record.conversationId;
+    const conversationId = selectConversationId({ engine: config.engine, token, record: { ...record, conversationId: recorded }, ticket: config, result });
+    // 起動結果が更新されていれば、取り直した会話 ID の印は使い終わっている。
+    const mark = record.codexRefresh;
+    const refreshConsumed = mark?.ownerToken === token && !!result?.conversationId && result.conversationId !== mark.staleResultId;
     const restored = { token, termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '', agedDefinition: agedDefinitionOf(config),
-      conversationId: config.engine === 'claude' ? config.conversationId || recorded || conversationId : conversationId, cwd: config.cwd || getPty(termId)?.cwd,
+      conversationId, cwd: config.cwd || getPty(termId)?.cwd, ...(refreshConsumed ? { refreshConsumed } : {}),
       ...(replaced ? { relaunch: true } : {}),
       ...(superseded.length && returned ? { cleanup: () => { for (const ticket of superseded) removeLaunchFiles(ticket.file, ticket.token); } } : {}) };
     try {
@@ -499,13 +499,16 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       // 所有していたペインが一覧から外れていたら、消えたことを確かめてから次のペインを作る。
       if (existingTermId && owners.has(existingTermId) && !getPty(existingTermId)) {
         const oldToken = owners.get(existingTermId).token;
-        // 会話 ID の回収を終えるまで、消えたペインの起動票と起動結果を片付けない。
-        if (beforePaneRelease() !== true) throw Object.assign(new Error('Resident conversation is unconfirmed'), { residentNotSignaled: true });
-        try { await stopOwnedPane({ termId: existingTermId, token: oldToken }); }
+        let released;
+        try { released = await stopOwnedPane({ termId: existingTermId, token: oldToken }, { beforeRelease: beforePaneRelease }); }
         catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
-        onPaneReleased(existingTermId, oldToken); // 代わりのペインの作成に失敗しても、消えたペインは記録に残さない。
+        // 会話 ID の回収を終えるまで、消えたペインの起動票と起動結果を片付けない。
+        if (released === false) throw Object.assign(new Error('Resident conversation is unconfirmed'), { residentNotSignaled: true });
+        // 代わりのペインの作成に失敗しても、消えたペインは記録に残さない。
+        const unchanged = onPaneReleased(existingTermId, oldToken) !== false;
         // 起動の準備の間に消えた場合、フォルダは消える前のペインで選んでいる。今回は作らず、次の調停がペインの無い状態から選び直す。
-        if (listedAtStart) return { cancelled: true };
+        // 手放すときに引き継ぐ会話 ID が変わった場合も同じ。
+        if (listedAtStart || !unchanged) return { cancelled: true };
       }
       const reused = existingTermId && owners.has(existingTermId) && getPty(existingTermId);
       // 同じペインで起動し直す前に、停止で控えた配下の終了を確かめる。
@@ -614,7 +617,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // 「再開」で前の会話が開くため、ペインを終了する前に、そのペインの最新の会話 ID を1回取り直して記録へ反映する（Claude の会話 ID は通知で届くため対象外）。
   // 会話を調べる前に、記録したプロセスと同じかを確かめる（alive と同じ照合: プロセス表と、結果ファイルの lstart）。一致したときだけ、ランナーの子プロセスから求める。
   // 求められなければ（照合に通らない・表が取れない・時間切れを含む）、結果ファイルの ID は使わず、今の記録のまま停止を続ける（結果ファイルの ID は alive が反映する）。
-  // 失敗・遅れで停止は止めず、失敗にもしない。取り直した ID は owner.refreshed に控え、alive が古い結果ファイルの ID で戻さないようにする。
+  // 失敗・遅れで停止は止めず、失敗にもしない。取り直した ID は、起動結果にあった古い ID の印と一緒に記録へ書き、古い結果ファイルの ID で戻らないようにする。
   async function refreshCodexConversation(record, owner) {
     if (record.engine !== 'codex' || !runtime) return;
     try {
@@ -630,7 +633,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (!isValidConversationId(id)) return;
       if (owners.get(record.termId) !== owner) return; // 待つ間に所有が外れた・変わった。
       // 定義が無くなっている・持ち主が変わっていれば、ランタイムが反映しない。
-      if (runtime.rememberConversation(owner.id, owner.token, id)) owner.refreshed = { id, staleResultId: result.conversationId };
+      runtime.rememberConversation(owner.id, owner.token, id, { staleResultId: result.conversationId ?? null });
     } catch (error) {
       console.warn('Resident conversation refresh:', error.message);
     }
@@ -646,19 +649,23 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     ownerOf(record);
     await stopPane(record.termId, { shutdown: true });
   }
-  async function stop(record) {
+  // beforeRelease は、ペインの終了が済んでから、起動の情報（起動票・起動結果・所有）を消す直前に待ちを挟まず呼ぶ。
+  // true でなければ何も消さず false を返す（呼び出し側が、次の調停でやり直す）。
+  async function stop(record, { beforeRelease = () => true } = {}) {
     const owner = ownerOf(record);
     // 引き継ぎを取りやめて停止するときは、動いている新しい会話の ID を取り直さない（元の会話の ID を上書きしない）。通常の停止では取り直す。
     if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner);
     await stopPane(record.termId);
+    if (beforeRelease() !== true) return false;
     owners.delete(record.termId);
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。
     removeLinkedTickets(owner.id, owner.token); // ペインが無くなったので、結び付いた起動票も手がかりにならない。
     removeLaunchFiles(owner.file, owner.token);
+    return true;
   }
   // アダプターの中の片付けの終了。失敗したら、例外に residentStopFailed の印を付ける（ランタイムが、定義の削除のあとに終了をやり直さず手放すかの判断に使う）。
-  async function stopOwnedPane(record) {
-    try { await stop(record); } catch (error) {
+  async function stopOwnedPane(record, options) {
+    try { return await stop(record, options); } catch (error) {
       if (error && typeof error === 'object') error.residentStopFailed = true;
       throw error;
     }
@@ -727,8 +734,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       throw Object.assign(read.error, { residentUnreadableResult: true });
     }
     const result = read.value;
-    const conversationId = resultConversation(owner, result);
-    if (conversationId && record.engine === 'codex') runtime.rememberConversation(owner.id, owner.token, conversationId);
+    if (result.conversationId && record.engine === 'codex') runtime.rememberConversation(owner.id, owner.token, result.conversationId);
     if (result.exited) {
       return { exited: true, reason: result.reason || 'cli-exited', permanent: ['claude-outdated', 'cli-missing'].includes(result.reason) };
     }
@@ -752,10 +758,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // 引き継ぎ（#731）の読み取り。所有を照合したペインの statusline のファイルと、会話の記録だけを読む。
   const readers = createHandoffReaders();
   const ownedContextFile = record => { const owner = owners.get(record.termId); return owner && owner.token === (record.token || record.ownerToken) ? owner.contextFile || null : null; };
-  // 起動結果の状態と、その起動の会話 ID。paneGone は、そのペインが一覧に無いとき true。
-  // conversationId は起動の後に更新される側の値（Codex は起動結果。停止の前に取り直した ID があれば resultConversation が選ぶ。Claude は通知を書き込む起動票）。
-  // initialId は起動結果の値で、記録にも conversationId にも無いときに使う（Claude の起動結果は、起動したときの ID のまま）。
-  function readLaunchConversation({ id, token, termId, engine }) {
+  // 起動結果の状態と、その起動の最新の会話 ID。paneGone は、そのペインが一覧に無いとき true。
+  function readLaunchConversation({ id, token, termId, engine, record }) {
     const paneGone = !getPty(termId);
     if (!isValidConversationId(token)) return { state: 'missing', paneGone };
     const file = launchFile(dataDirectory, id, token);
@@ -765,10 +769,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try { ticket = matchLaunch(dataDirectory, id, token)?.config || null; } catch (error) { console.warn('Resident launch ticket:', error.message); }
     // 記録と違うエンジンの起動の ID は、記録の会話にしない。
     if (ticket && engine && ticket.engine !== engine) return { state: read.state, paneGone };
-    const owner = owners.get(String(termId));
-    const initialId = !read.value ? null : owner?.token === token ? resultConversation(owner, read.value) : read.value.conversationId || null;
-    const conversationId = (ticket?.engine || engine) === 'claude' ? ticket?.conversationId || null : initialId;
-    return { state: read.state, conversationId, initialId, paneGone };
+    const conversationId = selectConversationId({ engine: ticket?.engine || engine, token, record, ticket, result: read.value || null });
+    return { state: read.state, conversationId, paneGone };
   }
   return { launch, stop, stopForShutdown, restore, alive, forget, deferUnlisted, handOff, readLaunchConversation,
     handoffReaders: {

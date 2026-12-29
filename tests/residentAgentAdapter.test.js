@@ -436,17 +436,19 @@ test('A152: 停止の終了だけ失敗し、やり直しの取り直しも失�
 
 test('A152: 取り直した ID は、「再開」後の周期の確認が古い結果ファイルの ID で戻さず、結果ファイルの ID が変わったら従う', async t => {
   const f = codexStopFixture(t, { findConversation: () => NEW_CONVERSATION, stopPane: async () => { throw new Error('cannot stop'); } });
-  const remembered = [];
-  f.adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args[2]); return true; } });
-  await f.adapter.restore({ id: 'one' });
-  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }), /cannot stop/);
-  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
-  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
-  assert.deepEqual(remembered.filter((id, i) => i > 0 && id !== NEW_CONVERSATION), []); // 古い結果ファイルの ID に戻らない
+  const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+  f.adapter.setRuntime(runtime);
+  await runtime.reconcile({ agents: [codexAgent], error: '' });
+  await assert.rejects(runtime.stop('one'), /cannot stop/);
+  const alive = () => f.adapter.alive({ ...f.files.read('one'), termId: '9', token: TOKEN });
+  await alive();
+  await alive();
+  assert.equal(f.files.read('one').conversationId, NEW_CONVERSATION); // 古い結果ファイルの ID に戻らない
   const NEWER = '44444444-4444-4444-8444-444444444444';
   f.writeResult({ conversationId: NEWER }); // ランナーの確認で結果ファイルが更新された
-  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
-  assert.equal(remembered.at(-1), NEWER);
+  await alive();
+  assert.equal(f.files.read('one').conversationId, NEWER);
+  assert.equal(f.files.read('one').codexRefresh, undefined);
 });
 
 test('A152: 取り直しを待つ間に所有が外れたら、会話 ID を反映しない（停止は続く）', async t => {

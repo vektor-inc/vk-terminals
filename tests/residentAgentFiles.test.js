@@ -289,3 +289,24 @@ test('#839: 形が不正な previousConversation はその項目だけ捨て、�
     assert.deepEqual(files.read('one'), record);
   }
 });
+
+test('#839: 取り直した会話 ID の印は、形が不正ならその項目だけを捨て、無い記録もそのまま使う', t => {
+  const directory = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'resident-refresh-'));
+  t.after(() => require('node:fs').rmSync(directory, { recursive: true, force: true }));
+  const { createResidentFiles, validateRecord } = require('../utils/residentAgentFiles');
+  const files = createResidentFiles(directory);
+  const record = { version: 1, id: 'one', engine: 'codex', stopped: false, status: 'running', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' };
+  const token = '11111111-1111-4111-8111-111111111111';
+  const id = '22222222-2222-4222-8222-222222222222';
+  files.save(record);
+  assert.equal('codexRefresh' in files.read('one'), false);
+  for (const staleResultId of [null, id]) {
+    files.save({ ...record, codexRefresh: { ownerToken: token, staleResultId } });
+    assert.deepEqual(files.read('one').codexRefresh, { ownerToken: token, staleResultId });
+  }
+  for (const codexRefresh of [null, 'x', {}, { ownerToken: token }, { ownerToken: 'x', staleResultId: null }, { ownerToken: token, staleResultId: 1 }]) {
+    const read = validateRecord({ ...record, codexRefresh }, 'one');
+    assert.equal('codexRefresh' in read, false);
+    assert.equal(read.engine, 'codex');
+  }
+});

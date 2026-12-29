@@ -4529,6 +4529,146 @@ for (const [label, change] of [
   });
 }
 
+// tmux の持ち主だけが先に元へ戻り、記録は切り替え先のまま残った状態を、2 通りの順序で作る。
+const RETURNED_OWNER = {
+  // 持ち主を切り替えて保存 → 起動コマンドの書き込みに失敗して持ち主を元へ戻す → 記録を戻す保存に失敗して閉じる。
+  '切り替えを取り消したあと記録を保存できずに閉じる': async t => {
+    const w = world(t);
+    const codex = await bootCodexRecorded(w);
+    w.state.found = NEW;
+    w.state.failStops = 1;
+    await assert.rejects(w.runtime.stop('one'));
+    await w.runtime.resume('one');
+    w.state.found = null;
+    w.state.afterStopHook = () => failSaves(w, () => true);
+    w.state.failAfterStop = new Error('write failed');
+    w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+    await define(w, 'claude');
+    return { w, codex, folder: readTicket(w, codex.token).cwd };
+  },
+  // 起動コマンドの前に閉じる → 開き直した復元で持ち主を元へ戻す → 復元の結果を保存できずに再度閉じる。
+  '復元の結果を保存できずに再度閉じる': async t => {
+    const { w, codex, folder } = await closedWhileSwitching(t);
+    const second = world(t, { directory: w.directory, panes: w.panes });
+    failSaves(second, () => true);
+    const reached = gate();
+    second.state.mainRestart = () => { reached.open(); return new Promise(() => {}); }; // 起動し直しが持ち主に触れる前に、アプリを閉じる。
+    void define(second, 'codex');
+    await reached.promise;
+    return { w: second, codex, folder };
+  },
+};
+for (const [how, make] of Object.entries(RETURNED_OWNER)) {
+  for (const [route, broken] of [['最初の復元', false], ['所有権の再照合', true]]) {
+    test(`#839: ${how}と、次の${route}は控えに移った最新の会話を開く`, async t => {
+      const { w, codex, folder } = await make(t);
+      const saved = stored(w);
+      assert.deepEqual([saved.engine, saved.previousConversation?.conversationId, saved.codexRefresh?.ownerToken], ['claude', NEW, codex.token]);
+      assert.equal(w.panes.get('5').residentToken, codex.token, 'tmux の持ち主は元へ戻っている');
+      if (broken) writePrivate(codex.file, '{');
+      const next = world(t, { directory: w.directory, panes: w.panes });
+      await define(next, 'codex');
+      if (broken) {
+        assert.equal(next.view().reason, 'restore-failed');
+        writePrivate(codex.file, codex.result);
+      }
+      await next.runtime.tick();
+      await next.runtime.tick();
+      assertResumed(next, 'codex', { conversationId: NEW });
+      assert.equal(readTicket(next, next.view().ownerToken).cwd, folder);
+    });
+  }
+}
+
+// ─── 旧ペインが無い切り替えの起動と、切り替える前の会話の保存 ───
+
+function countCreated(w) {
+  const counter = { created: 0 };
+  const set = w.panes.set.bind(w.panes);
+  w.panes.set = (id, pane) => { counter.created++; return set(id, pane); };
+  return counter;
+}
+// 旧ペインが無いまま Codex へ切り替える起動の直前で、控えの保存が失敗する状態を作る。
+const NO_PANE_SWITCH = {
+  '停止のあとの再開': async (t, w) => {
+    await w.runtime.stop('one');
+    await define(w, 'codex');
+    const allow = failSaves(w, value => !!value.previousConversation);
+    const counter = countCreated(w);
+    await w.runtime.resume('one');
+    return { x: w, allow, counter };
+  },
+  // 終了の指示を送る相手が無いため、終了の指示の直前の関門を通らずにペインを手放す。
+  '周期の監視': async (t, w) => {
+    w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
+    await define(w, 'codex');
+    holdOnTmux(w, { present: false });
+    w.state.cli = false;
+    const allow = failSaves(w, value => !!value.previousConversation);
+    const counter = countCreated(w);
+    w.panes.delete('5');
+    w.state.snapshot = null;
+    return { x: w, allow, counter };
+  },
+  '起動の準備の間': async (t, w) => {
+    w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
+    await define(w, 'codex');
+    holdOnTmux(w, { present: false });
+    w.state.cli = false;
+    const allow = failSaves(w, value => !!value.previousConversation);
+    const counter = countCreated(w);
+    w.state.snapshot = null;
+    loseDuringPreparation(t, w);
+    await define(w, 'codex', '変更');
+    return { x: w, allow, counter };
+  },
+  '初回の復元': async (t, w) => {
+    const x = world(t, { directory: w.directory, panes: new Map() });
+    const allow = failSaves(x, value => !!value.previousConversation);
+    const counter = countCreated(x);
+    await define(x, 'codex');
+    return { x, allow, counter };
+  },
+};
+for (const [route, prepare] of Object.entries(NO_PANE_SWITCH)) {
+  test(`#839: 旧ペインが無い切り替えは、控えを保存できるまでペインも起動コマンドも作らない（${route}）`, async t => {
+    const w = world(t);
+    const original = await boot(w);
+    const { x, allow, counter } = await prepare(t, w);
+    const launched = x.state.written.length;
+    for (let i = 0; i < 4; i++) await x.runtime.tick();
+    assert.deepEqual([counter.created, x.state.written.length - launched], [0, 0]);
+    assert.deepEqual([x.view().failures, x.view().termId], [0, null]);
+    const record = stored(x);
+    assert.deepEqual([record.engine, record.conversationId, record.previousConversation], ['claude', original.conversationId, undefined]);
+    assert.equal(x.launchFiles().filter(name => readTicket(x, name.slice(65, -'.launch'.length)).engine === 'codex').length, 0, '起動票の候補は残らない');
+    assert.ok(x.state.deferred.some(args => args[0] === 'restart' && args[4] === 'pre-stop-failed'));
+    allow();
+    for (let i = 0; i < 3; i++) await x.runtime.tick();
+    assert.deepEqual([counter.created, x.state.written.length - launched, x.view().engine], [1, 1, 'codex']);
+    assert.equal(stored(x).previousConversation.conversationId, original.conversationId);
+    exitCli(x);
+    const next = world(t, { directory: x.directory, panes: x.panes });
+    await define(next, 'codex');
+    await define(next, 'claude');
+    await next.runtime.tick();
+    assertResumed(next, 'claude', original);
+  });
+}
+
+test('#839: 控える会話が無い切り替えは、記録を保存できなくても新しいペインで起動する', async t => {
+  const w = world(t);
+  await w.runtime.reconcile({ agents: [agent('実装', 'codex')], error: '' });
+  assert.equal(stored(w).conversationId, null);
+  await w.runtime.stop('one');
+  await define(w, 'claude');
+  failSaves(w, value => value.engine === 'claude');
+  const counter = countCreated(w);
+  const launched = w.state.written.length;
+  await w.runtime.resume('one');
+  assert.deepEqual([counter.created, w.state.written.length - launched, w.view().engine], [1, 1, 'claude']);
+});
+
 // ─── 周期の監視が、終了の指示の前に見送った回の記録 ───
 
 for (const [label, route, fail] of [

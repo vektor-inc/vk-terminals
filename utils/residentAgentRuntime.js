@@ -522,6 +522,21 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         termination,
         // 指示を送る相手が無い回も、手放す前に終わり方を控えて確定する。
         beforePaneRelease: () => { noteEnding(entry, entry.token); return keepLaunchedConversation(entry, { paneGone: true, lost: true }); },
+        // 新しいペインを作る直前。終了する AI が無い起動は終了の指示の直前の関門を通らないため、エンジンが変わる回は、
+        // 切り替える前の会話をここで保存する。保存できなければ作らない（記録は元のまま、次の調停でやり直す）。
+        beforePaneCreate: () => {
+          if (!switching) return true;
+          const next = { ...entry.record };
+          keepPreviousConversation(next, { engine: entry.record.engine, conversationId: entry.record.conversationId, cwd: before.cwd });
+          if (!next.previousConversation) return true;
+          try { saveStrict(entry, next); } catch (error) {
+            console.error('Resident conversation could not be saved before launch:', error.message);
+            termination.reason = 'gate';
+            return false;
+          }
+          entry.record.previousConversation = next.previousConversation;
+          return true;
+        },
         // 戻り値が false なら引き継ぐ会話 ID が変わったため、'exhausted' なら起動の失敗が上限に達したため、この回は起動しない。
         onPaneReleased: (termId, oldToken) => {
           if (entry.record.termId !== termId || entry.token !== oldToken) return true;
@@ -534,7 +549,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         },
         onPane: termId => {
           entry.record.termId = termId; entry.token = token; entry.record.ownerToken = token;
-          // 終了する AI が無い新しいペインでも、新しいエンジンを保存するのと同じ保存で、切り替える前の会話を残す。
+          // 旧 AI の終了の間に取り直した会話 ID を控えに反映する。会話が無ければ、同じエンジンの古い控えを消す。
           if (switching && !replaced) keepPreviousConversation(entry.record, { engine: entry.record.engine, conversationId: entry.record.conversationId, cwd: before.cwd });
           applyEngine();
           entry.accessHold = false; // 持ち主を新しい起動へ切り替えた。
@@ -550,7 +565,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         if (entry.token === token) entry.needsRestart = true;
         termination.reason ||= 'cancelled';
         decide();
-        // 終了の指示を関門で見送った回（エンジンの切り替えだけで起きる）。
+        // 終了の指示か、新しいペインの作成を、関門で見送った回（エンジンの切り替えだけで起きる）。
         if (termination.reason === 'gate') return 'pre-stop-failed';
         return handoffRun ? 'cancelled' : undefined;
       }
@@ -869,7 +884,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       }
       return;
     }
-    await start(entry);
+    const revision = entry.revision;
+    reportPreStopFailure(entry, revision, await start(entry));
   }
   // 処理の失敗を異常として状態へ反映する（周期の確認・停止の要求で共用）。
   // 処理の間に定義が無くなった・改訂が変わったものは、古い処理の失敗を採用せず（状態を変えず）、あとの調停に任せる。

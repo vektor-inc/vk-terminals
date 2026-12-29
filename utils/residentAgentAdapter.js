@@ -325,9 +325,9 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     // Codex では、引き継ぎの候補・取りやめた候補の起動に、記録の会話（元の会話）を使わない。
     const candidate = config.engine === 'codex' && ((record.handoff?.phase === 'switching' && record.handoff.candidateToken === token && !record.handoff.rollback)
       || record.discardedTokens?.includes(token) === true);
-    // 元の起動票へ戻すときは、取り直した会話 ID が切り替える前の会話の控えに移っていることがある（印の持ち主が、この起動票の場合）。
+    // 記録と起動票のエンジンが違うときは、取り直した会話 ID が切り替える前の会話の控えに移っていることがある（印の持ち主が、この起動票の場合）。
     const kept = record.previousConversation;
-    const keptId = replaced && kept?.engine === config.engine && record.codexRefresh?.ownerToken === token ? kept.conversationId : null;
+    const keptId = kept?.engine === config.engine && record.codexRefresh?.ownerToken === token ? kept.conversationId : null;
     const recorded = candidate ? null : record.engine && record.engine !== config.engine ? keptId : record.conversationId;
     const conversationId = selectConversationId({ engine: config.engine, token, record: { ...record, conversationId: recorded }, ticket: config, result });
     // 起動結果が更新されていれば、取り直した会話 ID の印は使い終わっている。
@@ -468,7 +468,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const state = await searchConversation(engine, conversationId, folder);
     return { state, folder: state === 'missing' ? undefined : folder };
   }
-  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, termination = { stage: null, reason: null }, beforeTerminate, beforeOwnerSwitch = () => true, beforePaneStop, beforePaneRelease = () => true, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
+  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, termination = { stage: null, reason: null }, beforeTerminate, beforeOwnerSwitch = () => true, beforePaneStop, beforePaneRelease = () => true, onPaneReleased = () => {}, beforePaneCreate = () => true, keepCwd, retire = task => task() }) {
     // 所有しているペインの起動し直しは、ペインが一覧にあるかによらず、旧 AI の終了を待つ起動。
     if (existingTermId && owners.has(existingTermId)) termination.stage = 'before-signal';
     const onSignal = () => markSignaled(termination);
@@ -545,6 +545,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (listedAtStart || outcome === false) return { cancelled: true };
       }
       const reused = existingTermId && owners.has(existingTermId) && getPty(existingTermId);
+      // 新しいペインは、呼び出し側が確かめてから作る。作らない回は、起動コマンドも書かない。
+      if (!reused && !beforePaneCreate()) return { cancelled: true };
       const pane = reused ? { termId: existingTermId } : await createPane(cwd);
       const termId = String(pane?.termId || '');
       paneId = termId;

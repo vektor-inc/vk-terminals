@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { createResidentAdapter } = require('../utils/residentAgentAdapter');
-const { createResidentRuntime, definitionHash } = require('../utils/residentAgentRuntime');
+const { createResidentRuntime, definitionHash, decideStop } = require('../utils/residentAgentRuntime');
 const { createResidentFiles, RESTRICTION_VERSION } = require('../utils/residentAgentFiles');
 const { NO_DELIVERY_LOG } = require('../utils/residentDeliveryLog');
 const { stopAgentChildren, STOP_GUARDED } = require('../utils/restartAgent');
@@ -41,7 +41,8 @@ function world(t, shared = null, handoffDeps = null) {
   const files = createResidentFiles(directory);
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
   // 本体の startResidents の restart と同じ順序。確認が通ったときだけ画面の識別値を更新する。
-  const restart = async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate) => {
+  const restart = async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal) => {
+    if (state.mainRestart) return state.mainRestart(termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal);
     if (!isCurrent()) return false;
     if (!canRestart()) return 'deferred';
     state.restarts++;
@@ -57,7 +58,7 @@ function world(t, shared = null, handoffDeps = null) {
     const stopped = await stopAgentChildren(SHELL, {
       platform: 'darwin',
       listProcesses: async () => { const hook = state.hook; state.hook = null; await hook?.(); return table(); },
-      killProcess: (pid, signal) => { state.signals.push([pid, signal]); if (!state.unkillable) state.cli = false; },
+      killProcess: (pid, signal) => { onSignal?.(); state.signals.push([pid, signal]); if (!state.unkillable) state.cli = false; },
       beforeFirstSignal: guard,
     }, { pollIntervalMs: 1, termGraceMs: 50, timeoutMs: state.stopTimeout || 2000 });
     if (stopped === STOP_GUARDED) return guarded;
@@ -77,12 +78,12 @@ function world(t, shared = null, handoffDeps = null) {
         setResidentToken(value) { if (state.refuseToken?.(value)) throw new Error('tmux failed'); state.tokenSets.push(value); this.residentToken = value; } });
       return { termId: '5' };
     },
-    getStartupDir: () => state.startupDir || directory, restart, confirmStopped: async (id, options) => state.mainConfirmStopped?.(id, options), stopPane: async (id, { beforeSignal } = {}) => {
+    getStartupDir: () => state.startupDir || directory, restart, confirmStopped: async (id, options) => state.mainConfirmStopped?.(id, options), stopPane: async (id, { beforeSignal, onSignal } = {}) => {
       if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); }
-      if (state.mainStopPane) return state.mainStopPane(id, { beforeSignal });
+      if (state.mainStopPane) return state.mainStopPane(id, { beforeSignal, onSignal });
       await state.onStopPane?.();
       if (beforeSignal && beforeSignal() !== true) return 'deferred'; // 本体と同じく、終了の指示の直前に確かめる。
-      state.stops.push(id); panes.delete(id);
+      onSignal?.(); state.stops.push(id); panes.delete(id);
     }, restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => state.processes || new Map(),
     locatePane: async ({ token }) => state.locate?.(token) || null,
@@ -2582,7 +2583,7 @@ function holdOnTmux(w) {
   Object.assign(pane, { paneId: '%1', pid: SHELL, exit() {}, holder: { server: { pid: 9, startTime: 1 }, hasPane: async () => { await tmux.onHasPane?.(); return tmux.present; },
     run: async () => { kills.push('%1'); tmux.present = false; }, killPaneConfirmed: TmuxHolder.prototype.killPaneConfirmed } });
   let saved = null;
-  const ledger = createResidentPaneStop({ processStartedAt: async () => 'Fri Dec 18 09:00:00 2026', save: records => {
+  const ledger = createResidentPaneStop({ processStartedAt: async () => { if (w.state.failStartedAt) throw new Error('ps failed'); return 'Fri Dec 18 09:00:00 2026'; }, save: records => {
     if (w.state.failLedger) throw new Error('disk full');
     saved = JSON.stringify(records);
   } });
@@ -2593,11 +2594,12 @@ function holdOnTmux(w) {
     // シグナルだけが偽物。本体が渡す killProcess は、そのまま通す。
     process: { platform: process.platform, kill: (target, signal) => {
       if (w.state.refuseSignals) throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
-      signals.push([target, signal]); w.state.cli = false;
+      signals.push([target, signal]); if (!w.state.unkillable) w.state.cli = false;
       const hook = w.state.onSignal; w.state.onSignal = null; hook?.();
     } },
     agentLifecycles: { cancelPending() {} }, agentGenerations: new Map(), listProcessesForRestart: async () => { await w.state.onList?.(); return table(); },
-    stopAgentChildren: (pid, deps, options) => stopAgentChildren(pid, { ...deps, platform: 'darwin' }, { ...options, pollIntervalMs: 1 }),
+    stopAgentChildren: (pid, deps, options) => stopAgentChildren(pid, { ...deps, platform: 'darwin', ...(w.state.stopNow ? { now: w.state.stopNow } : {}) },
+      { ...options, pollIntervalMs: 1, ...(w.state.stopTimeout ? { timeoutMs: w.state.stopTimeout, termGraceMs: 10 } : {}) }),
   };
   const stopper = source.indexOf('function residentChildStopper');
   vm.runInNewContext(source.slice(stopper, source.indexOf('\n}\n', stopper) + 2), context);
@@ -3075,7 +3077,7 @@ test('#839: 引き継ぎで、起動の準備（起動票の用意）に失敗�
   assert.deepEqual([stored(w).handoffNotice, stored(w).handoffFailures], ['failed', 1]);
 });
 
-test('#839: プロセス表を取れない状態が続いても、引き継ぎの要点を頼み直すのは、間を置いた 1 回ずつにとどまる', async t => {
+test('#839: 定義の変更を待つ引き継ぎで停止を始められなければ、持ち主と改訂が同じ間は要点を頼み直さない', async t => {
   let requests = 0;
   const { w } = await waitingSwitch(t, { ...handoffDeps(), requestSummary: async () => { requests++; return 'delivered'; } });
   let at = Date.now();
@@ -3087,7 +3089,7 @@ test('#839: プロセス表を取れない状態が続いても、引き継ぎ�
   assert.equal(requests, 1);
   w.state.time = at + 61_000;
   for (let i = 0; i < 6; i++) await w.runtime.tick();
-  assert.equal(requests, 2);
+  assert.equal(requests, 1);
   assert.equal(stored(w).handoffFailures, undefined);
 });
 
@@ -3116,4 +3118,304 @@ test('#839: 控えた配下は終了の直前の確認より前に保存し、�
     checked = true;
   });
   assert.equal(checked, true);
+});
+
+// ─── 旧 AI の終了の段階（指示の前・指示のあと未確認・終了確認済み）と、扱い ───
+
+test('#839: 終了の段階・理由・入口の全部の組み合わせの扱い', () => {
+  // 1 マスは「立つ印 引き継ぎの扱い」。P=pane-unconfirmed R=起動し直しの印 C=起動の失敗に数える B=次の引き継ぎを始めない。
+  const ENTRANCES = ['switch', 'handoff', 'handoff-change', 'release'];
+  const REASONS = ['cancelled', 'screen', 'gate', 'stop-failed', 'prepare-failed', 'conversation-pending', 'launch-failed'];
+  const unconfirmed = ['PR', 'PR rollback', 'PR rollback', 'PR'];
+  const skipped = ['', 'keep', 'keep', ''];
+  const stoppedCancel = ['R', 'R rollback', 'R rollback', ''];
+  const stoppedFailure = ['RC', 'RC rollback', 'RC rollback', ''];
+  const table = {
+    'before-signal': {
+      cancelled: skipped, screen: skipped, gate: ['', 'B keep', 'B keep', ''], 'stop-failed': ['', 'count', 'B keep', ''],
+      'prepare-failed': ['', 'count', 'count', ''], 'conversation-pending': skipped, 'launch-failed': ['C', 'C count', 'C count', ''],
+    },
+    unconfirmed: Object.fromEntries(REASONS.map(reason => [reason, unconfirmed])),
+    confirmed: {
+      cancelled: stoppedCancel, screen: stoppedCancel, gate: stoppedCancel, 'stop-failed': stoppedFailure,
+      'prepare-failed': stoppedFailure, 'conversation-pending': ['', 'count', 'count', ''], 'launch-failed': stoppedFailure,
+    },
+  };
+  for (const [stage, rows] of Object.entries(table)) {
+    assert.deepEqual(Object.keys(rows).sort(), [...REASONS].sort(), stage);
+    for (const reason of REASONS) {
+      ENTRANCES.forEach((entrance, index) => {
+        const action = decideStop({ stage, reason, entrance });
+        const flags = [['P', action.paneUnconfirmed], ['R', action.needsRestart], ['C', action.count], ['B', action.block]]
+          .filter(([, on]) => on).map(([flag]) => flag).join('');
+        assert.equal([flags, action.handoff].filter(Boolean).join(' '), rows[reason][index], `${stage} × ${reason} × ${entrance}`);
+      });
+    }
+  }
+});
+
+// 本体の restart と restartAgentInTerminal を、そのままつなぐ。プロセス表・シグナル・ペインの書き込みだけが偽物。
+function wireMainRestart(w) {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const cut = name => { const from = source.indexOf(name); assert.ok(from >= 0, name); return source.slice(from, source.indexOf('\n}\n', from) + 2); };
+  const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${w.state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
+  const pane = w.panes.get('5');
+  pane.pid = SHELL;
+  pane.write = data => { w.state.written.push(data.replace(/\r$/, '').replace(/^env -u TMUX -u TMUX_PANE /, '')); w.state.cli = true; };
+  const context = {
+    ptys: w.panes, console, performance, STOP_GUARDED, RESTART_GUARDED: 'guarded', RESTART_HANDOVER_FAILED: 'handover-failed', LOG_PREFIX: '',
+    restartAgentOperations: new Map(), restartTrustResponders: new Map(), paneCreationTrustWatchers: new Map(), shellStartupReadiness: new WeakMap(),
+    claimPaneRestartSlot: () => ({ slot: null, release() {} }), stagePaneBackgroundWork: () => ({ options: {}, commit() {}, discard() {} }),
+    bindHolderBackgroundWork() {}, win: null, conditionalTerminalInput: { markChanged() {} }, ptyShellExecutables: new Map(),
+    agentGenerations: { get: () => 1, increment: () => 2 },
+    agentLifecycles: { cancelPending() {}, initialize: () => 'launch', prepare: async (id, generation, token, pid, command) => ({ status: 'skipped', command }), activate: async () => {}, isCurrent: () => true },
+    RESOLVED_TRUST_WINDOW_MS: 0, RESOLVED_READY_GRACE_MS: 0, workPaneMark: () => null, attachTrustAutoResponder: () => ({ dispose() {} }), isTaskPolicyCodexLaunch: () => false, launchInputQuiet: { begin() {} },
+    process: { platform: 'darwin', kill: (target, signal) => {
+      w.state.signals.push([target, signal]); if (!w.state.unkillable) w.state.cli = false;
+      const hook = w.state.onSignal; w.state.onSignal = null; hook?.();
+    } },
+    listProcessesForRestart: async () => { const hook = w.state.hook; w.state.hook = null; await hook?.(); return table(); },
+    stopAgentChildren: (pid, deps) => stopAgentChildren(pid, { ...deps, platform: 'darwin', ...(w.state.stopNow ? { now: w.state.stopNow } : {}) },
+      { pollIntervalMs: 1, termGraceMs: 10, timeoutMs: w.state.stopTimeout || 2000 }),
+  };
+  vm.createContext(context);
+  vm.runInContext(cut('function createPaneAgentLaunch') + cut('async function restartAgentInTerminal'), context);
+  const start = source.indexOf('    restart: async (termId');
+  w.state.mainRestart = vm.runInContext(`({${source.slice(start, source.indexOf('    stopPane: async', start))}})`, context).restart;
+}
+// 最初のプロセス表を返す時点で、停止の上限を超えるまで時計を進める。
+function jumpClock(w) {
+  let offset = 0;
+  w.state.stopNow = () => Date.now() + offset;
+  const jump = () => { offset += 10 * 60_000; };
+  w.state.hook = jump;
+  w.state.onList = () => { w.state.onList = null; jump(); };
+}
+// ふだんの引き継ぎ（定義の変更を待っていない）の要点を頼んだところまで進める。
+async function ordinaryHandoff(t, deps = handoffDeps(), prepare = async () => null) {
+  const w = world(t, null, deps);
+  const original = await boot(w);
+  const held = await prepare(w);
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  assert.equal(stored(w).handoff?.phase, 'summarizing');
+  return { w, original, held };
+}
+const handoffState = w => [stored(w).handoffNotice, stored(w).handoffFailures];
+const unhandled = [undefined, undefined];
+
+test('#839: 今の AI の停止が指示の前に false で終わった回は、状態も回数も変えず、次の周期で切り替える（通常の切り替え）', async t => {
+  const { w, original } = await waitingSwitch(t);
+  wireMainRestart(w);
+  const launched = [...w.state.written];
+  w.state.snapshot = null;
+  jumpClock(w);
+  await w.runtime.tick();
+  assert.equal(w.state.hook, null, '停止の処理まで進んだ');
+  assertNotSent(w, { signals: [], kills: [] }, original, launched);
+  assert.notEqual(w.view().status, 'error');
+  w.state.stopNow = null;
+  await assertSwitched(w, original);
+});
+
+test('#839: 定義の変更を待つ引き継ぎで、今の AI の停止が指示の前に false で終わったら、引き継ぎの失敗にしない', async t => {
+  const { w, original } = await waitingSwitch(t, handoffDeps());
+  wireMainRestart(w);
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  const launched = [...w.state.written];
+  jumpClock(w);
+  await w.runtime.tick();
+  assert.equal(w.state.hook, null);
+  assertNotSent(w, { signals: [], kills: [] }, original, launched);
+  assert.deepEqual([stored(w).handoff, ...handoffState(w)], [undefined, ...unhandled]);
+  w.state.stopNow = null;
+  await assertSwitched(w, original);
+});
+
+for (const [cause, arrange] of [['指示の前に false で終わる', jumpClock], ['プロセス表を取れない', w => { w.state.hook = () => { throw new Error('ps failed'); }; }]]) {
+  test(`#839: ふだんの引き継ぎで停止を始められない（${cause}）回は、引き継ぎの失敗に数え、旧 AI はそのまま`, async t => {
+    const { w, original } = await ordinaryHandoff(t);
+    wireMainRestart(w);
+    const launched = [...w.state.written];
+    arrange(w);
+    await w.runtime.tick();
+    assert.equal(w.state.hook, null);
+    assert.deepEqual([w.state.signals, w.state.written, w.state.cli], [[], launched, true]);
+    assert.deepEqual([stored(w).handoff, ...handoffState(w)], [undefined, 'failed', 1]);
+    assert.deepEqual([w.view().ownerToken, w.view().failures], [original.token, 0]);
+  });
+}
+
+// ─── 一覧から外れたペインの、指示の前の失敗 ───
+const UNLISTED_FAILURES = [
+  ['控えを保存できない', w => { w.state.failLedger = true; }, w => { w.state.failLedger = false; }],
+  ['シェルの起動時刻を取れない', w => { w.state.failStartedAt = true; }, w => { w.state.failStartedAt = false; }],
+  ['最初のプロセス表を取れない', w => { w.state.onList = () => { throw new Error('ps failed'); }; }, w => { w.state.onList = null; }],
+];
+for (const [cause, arrange, recover] of UNLISTED_FAILURES) {
+  test(`#839: 一覧から外れた旧 AI の停止が指示の前に失敗した回は、前のペインの終了の未確認にしない（通常の切り替え × ${cause}）`, async t => {
+    const { w, original } = await waitingSwitch(t);
+    const held = holdOnTmux(w);
+    const launched = [...w.state.written];
+    w.panes.delete('5');
+    arrange(w);
+    w.state.snapshot = null;
+    await define(w, 'codex', '変更');
+    assertNotSent(w, held, original, launched);
+    assert.deepEqual([w.view().status, w.view().reason], ['running', '']);
+    recover(w);
+    for (let i = 0; i < 4 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+    assert.equal(w.view().engine, 'codex');
+    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+  });
+
+  test(`#839: 一覧から外れた旧 AI の停止が指示の前に失敗した回は、状態を変えない（周期の監視 × ${cause}）`, async t => {
+    const w = world(t);
+    const original = await boot(w);
+    const held = holdOnTmux(w);
+    const launched = [...w.state.written];
+    w.panes.delete('5');
+    arrange(w);
+    await w.runtime.tick();
+    assert.deepEqual([held.signals, held.kills, w.state.written], [[], [], launched]);
+    assert.deepEqual([w.view().status, w.view().reason, w.view().failures, w.view().ownerToken], ['running', '', 0, original.token]);
+    recover(w);
+    for (let i = 0; i < 4 && w.state.written.length === launched.length; i++) await w.runtime.tick();
+    assert.ok(held.signals.length > 0);
+    assert.equal(w.state.written.length, launched.length + 1);
+  });
+
+  test(`#839: 一覧から外れた旧 AI の停止が指示の前に失敗した引き継ぎは、失敗にしない（定義の変更を待つ引き継ぎ × ${cause}）`, async t => {
+    const { w, original } = await waitingSwitch(t, handoffDeps());
+    w.state.snapshot = null;
+    await w.runtime.tick();
+    const held = holdOnTmux(w);
+    const launched = [...w.state.written];
+    w.panes.delete('5');
+    arrange(w);
+    await w.runtime.tick();
+    assertNotSent(w, held, original, launched);
+    assert.deepEqual([stored(w).handoff, ...handoffState(w)], [undefined, ...unhandled]);
+    assert.notEqual(w.view().reason, 'pane-unconfirmed');
+  });
+}
+
+test('#839: 終了を待つペインが一覧に無い間の起動の準備の失敗は、起動の失敗に数えない', async t => {
+  const { w, original } = await waitingSwitch(t);
+  const held = holdOnTmux(w);
+  w.panes.delete('5');
+  w.state.unkillable = true;
+  w.state.stopTimeout = 40;
+  w.state.snapshot = null;
+  await define(w, 'codex', '変更');
+  assert.deepEqual([w.view().reason, w.view().failures], ['pane-unconfirmed', 0]);
+  const write = w.files.writeInstructions;
+  w.files.writeInstructions = () => { throw new Error('disk full'); };
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assert.deepEqual([w.view().reason, w.view().failures], ['pane-unconfirmed', 0]);
+  w.files.writeInstructions = write;
+  w.state.unkillable = false;
+  for (let i = 0; i < 4 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+  assert.deepEqual([w.view().engine, w.view().failures], ['codex', 0]);
+  assert.ok(held.signals.length > 0);
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+});
+
+// ─── 引き継ぎで、指示のあと終了を確かめられない ───
+const STOP_ROUTES = [
+  ['今の AI', async () => null, w => wireMainRestart(w)],
+  ['控えた配下', w => stopFailedThenResumed(w), () => {}],
+  ['一覧から外れたペイン', async () => null, w => { const held = holdOnTmux(w); w.panes.delete('5'); return held; }],
+];
+for (const [route, prepare, arrange] of STOP_ROUTES) {
+  for (const kind of ['例外', '時間切れ']) {
+    test(`#839: 引き継ぎで指示のあと終了を確かめられなければ、pane-unconfirmed にして失敗を確定せず、終了からやり直して元の会話へ戻す（${route} × ${kind}）`, async t => {
+      const { w, held: recorded } = await ordinaryHandoff(t, handoffDeps(), prepare);
+      const held = arrange(w) || recorded;
+      const signals = () => [...w.state.signals, ...(held?.signals || [])];
+      const launched = [...w.state.written];
+      if (kind === '時間切れ') { w.state.unkillable = true; w.state.stopTimeout = 40; } else {
+        const fail = () => { throw new Error('ps failed'); };
+        w.state.onSignal = () => {
+          if (route === '一覧から外れたペイン') { w.state.failTmux = true; held.tmux.onHasPane = () => { if (w.state.failTmux) throw new Error('tmux failed'); }; } else { w.state.hook = fail; w.state.onList = fail; }
+        };
+      }
+      await w.runtime.tick();
+      assert.ok(signals().length > 0, '指示を送った');
+      assert.deepEqual(w.state.written, launched);
+      assert.deepEqual([w.view().status, w.view().reason, w.view().failures], ['error', 'pane-unconfirmed', 0]);
+      assert.equal(stored(w).handoff?.rollback, true, '元の会話へ戻す途中');
+      assert.deepEqual(handoffState(w), unhandled);
+      w.state.unkillable = false; w.state.stopTimeout = 0; w.state.failTmux = false; w.state.hook = null; w.state.onList = null;
+      w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; // 入力欄は現れない。
+      for (let i = 0; i < 6 && stored(w).handoff; i++) await w.runtime.tick();
+      assert.equal(stored(w).handoff, undefined);
+      assert.equal(w.state.written.length, launched.length + 1, '元の会話を開き直す');
+      assert.deepEqual(handoffState(w), ['failed', 1]);
+      assert.equal(w.view().failures, 0);
+    });
+  }
+}
+
+test('#839: 一覧から外れた旧 AI の終了を確かめたあとに起動に失敗した引き継ぎは、元の会話へ戻す', async t => {
+  const { w } = await ordinaryHandoff(t);
+  holdOnTmux(w);
+  w.panes.delete('5');
+  w.state.onRestart = () => { w.state.onRestart = null; throw new Error('launch failed'); };
+  await w.runtime.tick();
+  assert.equal(stored(w).handoff?.rollback, true);
+  assert.deepEqual(handoffState(w), unhandled);
+});
+
+// ─── 要点の依頼を繰り返さない ───
+for (const [cause, arrange] of [
+  ['停止を始められない', w => { const fail = () => { w.state.hook = fail; throw new Error('ps failed'); }; w.state.hook = fail; return () => { w.state.hook = null; }; }],
+  ['控えを保存できない', w => failSaves(w, value => !!value.previousConversation)],
+]) {
+  test(`#839: 定義の変更を待つ引き継ぎで${cause}回が続くとき、要点は頼み直さず、直ったら通常の起動し直しで切り替える`, async t => {
+    let requests = 0;
+    const { w, original } = await waitingSwitch(t, { ...handoffDeps(), requestSummary: async () => { requests++; return 'delivered'; } });
+    let at = Date.now();
+    w.state.time = at;
+    w.state.snapshot = null;
+    const recover = arrange(w);
+    for (let i = 0; i < 4; i++) await w.runtime.tick();
+    w.state.time = at += 61_000;
+    for (let i = 0; i < 4; i++) await w.runtime.tick();
+    assert.equal(requests, 1);
+    assert.equal(stored(w).handoffFailures, undefined);
+    recover();
+    await assertSwitched(w, original);
+  });
+}
+
+test('#839: 画面が変わっただけの見送りには印を付けず、同じ引き継ぎを次の調停で進める', async t => {
+  const { w } = await waitingSwitch(t, handoffDeps());
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  const written = w.state.written.length;
+  w.state.hook = () => { w.state.gen++; };
+  await w.runtime.tick();
+  assert.equal(stored(w).handoff?.phase, 'summarizing');
+  await w.runtime.tick();
+  assert.equal(w.state.written.length, written + 1);
+  assert.equal(stored(w).handoff?.phase, 'switching');
+});
+
+test('#839: 要点を頼まない印は、定義の改訂が変わったら外れる', async t => {
+  let requests = 0;
+  const { w } = await waitingSwitch(t, { ...handoffDeps(), requestSummary: async () => { requests++; return 'delivered'; } });
+  let at = Date.now();
+  w.state.time = at;
+  w.state.snapshot = null;
+  const fail = () => { w.state.hook = fail; throw new Error('ps failed'); };
+  w.state.hook = fail;
+  for (let i = 0; i < 4; i++) await w.runtime.tick();
+  assert.equal(requests, 1);
+  w.state.time = at += 61_000;
+  await define(w, 'codex', '変更');
+  for (let i = 0; i < 2; i++) await w.runtime.tick();
+  assert.equal(requests, 2);
 });

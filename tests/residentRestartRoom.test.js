@@ -105,11 +105,12 @@ async function app(t, m) {
       return { termId: '5' };
     },
     shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => { m.onRestoreLifecycle?.(); }, send() {}, stopPane: async id => { if (m.stopPaneFails) throw new Error('cannot stop'); m.panes.delete(id); },
-    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate) => {
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal) => {
       configure({});
       await m.onRestart?.();
       if (!canRestart()) return 'deferred';
       if (beforeTerminate && beforeTerminate() !== true) return 'deferred';
+      onSignal?.(); // 本体と同じく、終了の指示を送る直前に知らせる。
       await m.onStop?.();
       if (m.stopFails) return false;
       m.restarts += 1; afterStop(); return true;

@@ -178,6 +178,11 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
 }
 
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
+// 終了の指示（プロセスへのシグナル・tmux の kill-pane・ペインの終了）を呼ぶ直前に、段階を進める。
+function markSignaled(termination) {
+  if (termination.stage === 'before-signal') termination.stage = 'unconfirmed';
+}
+
 function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, defer = () => {}, beforeClear = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
@@ -433,9 +438,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try { atomicWrite(file, JSON.stringify({ ...config, holderServer: server })); }
     catch (error) { console.warn('Resident holder record:', error.message); }
   }
-  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, beforeTerminate, beforePaneStop, beforePaneRelease = () => true, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
-    // 起動し直すペインの AI に、まだ何も送っていない段階の失敗に印を付ける。
-    const markNotSignaled = error => { if (owners.has(existingTermId) && getPty(existingTermId) && error && typeof error === 'object') error.residentNotSignaled = true; };
+  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, termination = { stage: null, reason: null }, beforeTerminate, beforePaneStop, beforePaneRelease = () => true, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
+    // 所有しているペインの起動し直しは、ペインが一覧にあるかによらず、旧 AI の終了を待つ起動。
+    if (existingTermId && owners.has(existingTermId)) termination.stage = 'before-signal';
+    const onSignal = () => markSignaled(termination);
     const existingCwd = getPty(existingTermId)?.cwd;
     const listedAtStart = !!getPty(existingTermId);
     let cwd = existingCwd || (conversationId && recordedCwd) || keepCwd || getStartupDir();
@@ -444,32 +450,27 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       return fs.realpathSync(folder);
     };
     let resumeFolder; // CLI を固定して開くフォルダ。控えの会話を再開すると決まったときだけ入れる。
-    try {
-      if (resumeCwd) {
-        // 控えの会話へ戻す起動は、確かめた控えのフォルダだけで開く。確かめられなければ起動せず、控えを保ってやり直す。
-        cwd = fs.realpathSync(resumeCwd);
-        if (!isEnterableFolder(cwd)) throw new Error('Resident resume folder is unavailable');
-      } else cwd = usableFolder(cwd);
-      if (conversationId) {
-        let unreadable = false;
-        const onUnreadable = () => { unreadable = true; };
-        const found = agent.engine === 'claude'
-          ? (await locateClaudeConversation({ conversationId, cwd, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), onUnreadable })).ok
-          : await findCodexRollout([path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions')], conversationId, onUnreadable);
-        // 元の会話へ戻す起動（引き継ぎの取りやめ）は、元の会話の記録が無いとき、黙って新しい会話にせず、失敗として伝える。
-        if (!found && requireConversation) throw residentError('conversation-missing', 'Original resident conversation could not be found');
-        // 切り替える前の会話は、一時的に読めないだけなら ID を渡して開き直す（新しい会話にしない）。
-        if (!found && !(preserveConversation && unreadable)) {
-          conversationId = null;
-          // 新しい会話は控えのフォルダへ固定しない。ペインを使うならそのフォルダ、作るなら控えのフォルダ、開始フォルダの順。
-          cwd = usableFolder(existingCwd || keepCwd || getStartupDir());
-        }
+    if (resumeCwd) {
+      // 控えの会話へ戻す起動は、確かめた控えのフォルダだけで開く。確かめられなければ起動せず、控えを保ってやり直す。
+      cwd = fs.realpathSync(resumeCwd);
+      if (!isEnterableFolder(cwd)) throw new Error('Resident resume folder is unavailable');
+    } else cwd = usableFolder(cwd);
+    if (conversationId) {
+      let unreadable = false;
+      const onUnreadable = () => { unreadable = true; };
+      const found = agent.engine === 'claude'
+        ? (await locateClaudeConversation({ conversationId, cwd, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), onUnreadable })).ok
+        : await findCodexRollout([path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions')], conversationId, onUnreadable);
+      // 元の会話へ戻す起動（引き継ぎの取りやめ）は、元の会話の記録が無いとき、黙って新しい会話にせず、失敗として伝える。
+      if (!found && requireConversation) throw residentError('conversation-missing', 'Original resident conversation could not be found');
+      // 切り替える前の会話は、一時的に読めないだけなら ID を渡して開き直す（新しい会話にしない）。
+      if (!found && !(preserveConversation && unreadable)) {
+        conversationId = null;
+        // 新しい会話は控えのフォルダへ固定しない。ペインを使うならそのフォルダ、作るなら控えのフォルダ、開始フォルダの順。
+        cwd = usableFolder(existingCwd || keepCwd || getStartupDir());
       }
-      if (resumeCwd && conversationId) resumeFolder = cwd;
-    } catch (error) {
-      if (error?.reason !== 'conversation-missing') markNotSignaled(error);
-      throw error;
     }
+    if (resumeCwd && conversationId) resumeFolder = cwd;
     const file = launchFile(dataDirectory, agent.id, token);
     const hasPaneAccess = !!paneAccess; // 接続情報を書けたかどうかに関係なく、入口の設定を付ける。
     const accessPending = hasPaneAccess && !issueAccess(agent.id, token, file);
@@ -482,7 +483,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       atomicWrite(file, JSON.stringify(config));
     } catch (error) {
       removeLaunchFiles(file, token); // 起動票を書けなかったときに、入口の資格情報だけを残さない。
-      markNotSignaled(error);
       throw error;
     }
     // 候補の起動票（上で書いた file）は、採用した場合と、後続の片付けが参照している場合（持ち主が候補のトークンのまま残った場合）を除いて消す。
@@ -494,12 +494,19 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (existingTermId && owners.has(existingTermId) && !getPty(existingTermId)) {
         const oldToken = owners.get(existingTermId).token;
         let released;
-        try { released = await stopOwnedPane({ termId: existingTermId, token: oldToken }, { beforeSignal: beforePaneStop, beforeRelease: beforePaneRelease }); }
-        catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
-        // 終了の指示を見送った回は、旧 CLI に触れていないことを呼び出し側へ伝える。
-        if (released === 'deferred') return { cancelled: true, stopDeferred: true };
+        try { released = await stopOwnedPane({ termId: existingTermId, token: oldToken }, { termination, beforeSignal: beforePaneStop, beforeRelease: beforePaneRelease }); }
+        catch (error) {
+          termination.reason = 'stop-failed';
+          throw Object.assign(error, { reason: 'pane-unconfirmed' });
+        }
+        // 終了の指示を見送った回は、旧 CLI に触れていない。
+        if (released === 'deferred') return { cancelled: true };
         // 会話 ID の回収を終えるまでは、消えたペインの起動票と起動結果を片付けない。
-        if (released === false) throw Object.assign(new Error('Resident conversation is unconfirmed'), { residentNotSignaled: true });
+        if (released === false) {
+          termination.reason = 'conversation-pending';
+          // residentNotSignaled は、この戻り方を launch の呼び出し側が見分ける印（ランタイムは reason を見る）。
+          throw Object.assign(new Error('Resident conversation is unconfirmed'), { residentNotSignaled: true });
+        }
         // 代わりのペインの作成に失敗しても、消えたペインは記録に残さない。
         const unchanged = onPaneReleased(existingTermId, oldToken) !== false;
         // 起動の準備の間に消えた場合、フォルダは消える前のペインで選んでいる。今回は作らず、次の調停がペインの無い状態から選び直す。
@@ -518,20 +525,18 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       } finally { settleCreatedPane(termId); } // 作成の途中の保護の印は、所有者になったとき・作成に失敗したときに外す。
       let cliStopped = false; // 既存の AI を終了したか。終了のあとに起動へ至らなかった失敗には、residentCliStopped の印を付ける。
       let switched = false; // 既存のペインの持ち主（所有・ペインのトークン・ランタイムの記録）を新しい起動票へ切り替えたか。
-      let signaled = false; // 終了の直前の確認が通った（このあと、動いている AI へ終了の指示を送る）。
+      let gatePassed = false; // 終了の直前の確認が通った。指示を送ったかは termination.stage で見る。
       let folderLost = false; // 終了の直前に、控えのフォルダを使えなくなっていた。
       let prepared = false; // 起動の準備（本体の設定の用意と起動票の書き込み）を終えた。このあとの restart の例外は、旧 AI の終了の処理のもの。
-      // 旧 AI の終了を、指示を送る前に始められなかった失敗（プロセス表の取得・配下の控えの保存など）の印。引き継ぎの失敗にも数えない。
-      const markStopUnstarted = error => { if (!signaled && error && typeof error === 'object') error.residentStopUnstarted = true; };
       // 同じペインでの旧 AI の終了は、前の停止で控えた配下の終了と、今の AI の終了を合わせて 1 回と扱う。
       // 旧 AI へ最初の終了の指示を送る直前に、どちらの側から呼ばれても同じ確認を同じ順で通し、通ったあとは通し直さない。
       const beforeStop = () => {
-        if (signaled) return true;
+        if (gatePassed) return true;
         if (!isCurrent() || !canRestart()) return false;
         // 会話の検索や終了の準備を待つ間に控えのフォルダを使えなくなったら、動いている AI を終了しない。
-        if (resumeFolder && previousOwner && !isEnterableFolder(resumeFolder)) { folderLost = true; return false; }
+        if (resumeFolder && previousOwner && !isEnterableFolder(resumeFolder)) { folderLost = true; termination.reason = 'gate'; return false; }
         if (beforeTerminate && beforeTerminate() !== true) return false;
-        signaled = true;
+        gatePassed = true;
         return true;
       };
       try {
@@ -548,8 +553,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         // 画面の条件はもう確かめない。終了を確かめた印（cliStopped）は、今の AI の側の確認まで済んでから立てる（afterStop）。
         let recordedStop;
         if (reused) {
-          try { recordedStop = await confirmStopped(termId, { beforeSignal: beforeStop }); }
-          catch (error) { markStopUnstarted(error); throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
+          try { recordedStop = await confirmStopped(termId, { beforeSignal: beforeStop, onSignal }); }
+          catch (error) { termination.reason = 'stop-failed'; throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
         }
         // 控えた配下への指示を見送った回は、今の AI の終了へ進まない。結果は、今の AI の終了の直前に見送った場合と同じ形にする。
         const restartOld = () => restart(termId, agent.engine, prefix + paths.join(' '), isCurrent, options => {
@@ -559,22 +564,27 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           const candidateOwner = owners.get(termId);
           if (candidateOwner && candidateOwner.token === token) candidateOwner.contextFile = contextFile;
           prepared = true;
-        }, () => signaled || canRestart(), () => {
+        }, () => gatePassed || canRestart(), () => {
+          if (termination.stage) termination.stage = 'confirmed';
           cliStopped = true;
           switched = true;
           if (p?.isTmuxPane) p.setResidentToken(token);
           own(termId, { token, file, id: agent.id, contextFile, accessPending });
           onPane(termId);
-        }, beforeStop);
+        }, beforeStop, onSignal);
         let restarted;
         if (recordedStop === 'deferred') restarted = isCurrent() ? 'deferred' : false;
         else {
           try { restarted = await restartOld(); }
-          catch (error) { if (prepared) markStopUnstarted(error); throw error; }
+          catch (error) { if (prepared && termination.stage === 'before-signal') termination.reason = 'stop-failed'; throw error; }
         }
         if (folderLost) throw new Error('Resident resume folder is unavailable'); // 終了の指示の前の失敗として扱う。
         if (restarted === 'deferred') return { cancelled: true };
-        if (!restarted) throw new Error('Resident launch cancelled');
+        if (!restarted) {
+          // 指示を送る前に false で終わった停止（時間切れ・起点の喪失など）は、取り消しと区別する。
+          if (termination.stage === 'before-signal') termination.reason ||= isCurrent() ? 'stop-failed' : 'cancelled';
+          throw new Error('Resident launch cancelled');
+        }
         if (previousOwner) {
           revokeLaunchAccess(previousOwner.file, previousOwner.token);
           // 旧起動票は、記録が新しい持ち主を指してから消す。
@@ -608,11 +618,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
             if (error && typeof error === 'object') error.residentOwnershipRestored = true;
           }
         }
-        // 終了を確かめる前の失敗。指示を送る前なら AI はそのまま、送ったあとなら終了したか分からない。
-        if (previousOwner && !cliStopped && error && typeof error === 'object') {
-          if (signaled) Object.assign(error, { reason: 'pane-unconfirmed', residentSignaled: true });
-          else error.residentNotSignaled = true;
-        }
+        // 指示を送ったあと終了を確かめられなかった失敗。
+        if (termination.stage === 'unconfirmed' && error && typeof error === 'object') error.reason = 'pane-unconfirmed';
         if (cliStopped && error && typeof error === 'object') error.residentCliStopped = true;
         throw error;
       }
@@ -660,11 +667,14 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // beforeSignal は、最初の終了の指示を送る直前に呼ぶ（会話 ID の取り直しのあと）。true でなければ何も終了せず 'deferred' を返す。
   // beforeRelease は、ペインの終了が済んでから、起動の情報（起動票・起動結果・所有）を消す直前に待ちを挟まず呼ぶ。
   // true でなければ何も消さず false を返す（呼び出し側が、次の調停でやり直す）。
-  async function stop(record, { beforeSignal, beforeRelease = () => true } = {}) {
+  // termination を渡すと、終了の段階を書く。
+  async function stop(record, { beforeSignal, beforeRelease = () => true, termination } = {}) {
     const owner = ownerOf(record);
     // 引き継ぎを取りやめて停止するときは、動いている新しい会話の ID を取り直さない（元の会話の ID を上書きしない）。通常の停止では取り直す。
     if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner);
-    if (await stopPane(record.termId, { beforeSignal }) === 'deferred') return 'deferred';
+    if (termination) termination.stage ||= 'before-signal';
+    if (await stopPane(record.termId, { beforeSignal, ...(termination ? { onSignal: () => markSignaled(termination) } : {}) }) === 'deferred') return 'deferred';
+    if (termination) termination.stage = 'confirmed';
     if (beforeRelease() !== true) return false;
     owners.delete(record.termId);
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。

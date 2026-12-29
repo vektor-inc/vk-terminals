@@ -67,12 +67,12 @@ function world(t, shared = null, handoffDeps = null) {
   };
   const adapter = createResidentAdapter({ dataDirectory: directory, files,
     listPtys: () => [...panes], getPty: id => panes.get(id),
-    createPane: async () => {
-      panes.set('5', { cwd: directory, isTmuxPane: true, windowId: '@5', residentToken: null,
+    createPane: async cwd => {
+      panes.set('5', { cwd: state.startupDir ? cwd : directory, isTmuxPane: true, windowId: '@5', residentToken: null,
         setResidentToken(value) { if (state.refuseToken?.(value)) throw new Error('tmux failed'); state.tokenSets.push(value); this.residentToken = value; } });
       return { termId: '5' };
     },
-    getStartupDir: () => directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
+    getStartupDir: () => state.startupDir || directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => state.processes || new Map(),
     locatePane: async ({ token }) => state.locate?.(token) || null,
     paneAccess: shared?.paneAccess || { available: () => false, issue() {}, revoke: token => state.revoked.push(token) } });
@@ -1199,3 +1199,115 @@ test('A5: 終了の確認をやり直す周期の、終了の指示の前の失�
   assert.equal(w.view().failures, 0);
   assert.deepEqual(w.state.deferred.map(args => [args[0], args[3], args[4]]), [['restart', 'unknown', 'pre-stop-failed']]);
 });
+
+// 停止して、別の newPaneStartupDir のもとで再開する。
+async function restartElsewhere(w) {
+  await w.runtime.stop('one');
+  w.state.startupDir = path.join(w.directory, 'elsewhere');
+  fs.mkdirSync(w.state.startupDir, { recursive: true });
+  await w.runtime.resume('one');
+}
+const UNFOUND = '44444444-4444-4444-8444-444444444444';
+
+for (const [from, to] of ENGINES) {
+  test(`#839: ${from} の控えがある間は、${to} の会話が見つからず新しい会話にしても、控えのフォルダで開き、戻すと元の会話を再開する`, async t => {
+    const w = world(t);
+    const original = await bootAs(w, from);
+    const cwd = fs.realpathSync(w.directory);
+    await define(w, to);
+    // 会話の記録が無い（アーカイブした）状態にする。Claude Code は起動の時点の会話 ID の記録を書かなければ無い。
+    if (to === 'codex') w.runtime.rememberConversation('one', w.view().ownerToken, UNFOUND);
+    await restartElsewhere(w);
+    assert.equal(readTicket(w, w.view().ownerToken).conversationId ?? null, null, '新しい会話');
+    assert.equal(readTicket(w, w.view().ownerToken).cwd, cwd);
+    await define(w, from);
+    assertResumed(w, from, original);
+    assert.equal(readTicket(w, w.view().ownerToken).cwd, cwd);
+  });
+}
+
+test('#839: 控えが無いときは、会話が見つからなければ、今までどおり newPaneStartupDir で新しい会話を開く', async t => {
+  const w = world(t);
+  await w.runtime.reconcile({ agents: [agent('実装', 'codex')], error: '' });
+  w.runtime.rememberConversation('one', w.view().ownerToken, UNFOUND);
+  await restartElsewhere(w);
+  assert.equal(readTicket(w, w.view().ownerToken).cwd, fs.realpathSync(w.state.startupDir));
+});
+
+test('#839: 確かめる前に2回続けて切り替えて戻しても、元の会話を再開する', async t => {
+  const w = world(t);
+  const original = await bootAs(w, 'claude');
+  for (const engine of ['codex', 'claude', 'codex', 'claude']) await define(w, engine);
+  assertResumed(w, 'claude', original);
+});
+
+test('#839: 切り替えたあとにペインが消えても、戻すと元の会話を再開する', async t => {
+  const w = world(t);
+  const original = await bootAs(w, 'claude');
+  await define(w, 'codex');
+  w.panes.delete('5');
+  await w.runtime.tick();
+  await w.runtime.tick();
+  await define(w, 'claude');
+  assertResumed(w, 'claude', original);
+});
+
+// Codex の最初の会話 ID が、起動結果にだけある状態にする。
+async function bootCodexUnrecorded(w) {
+  await w.runtime.reconcile({ agents: [agent('実装', 'codex')], error: '' });
+  const token = w.view().ownerToken;
+  const file = ticketPath(w, token) + '.result';
+  const lstart = 'Fri Dec 18 10:00:00 2026';
+  const result = JSON.stringify({ token, pid: 300, lstart, exited: false, conversationId: CONVERSATION });
+  fs.writeFileSync(file, result, { mode: 0o600 });
+  w.state.processes = new Map([[300, { pid: 300, ppid: 1, lstart }], [301, { pid: 301, ppid: 300, lstart }]]);
+  seedCodex(w, CONVERSATION);
+  assert.equal(w.view().conversationId, null);
+  return { file, result, token };
+}
+
+for (const [name, body] of [['読み取り', '{'], ['検証', 'null']]) {
+  test(`#839: Codex の会話 ID が記録に無いまま起動結果の${name}に失敗したら、終了せず数えず、読めてから切り替える`, async t => {
+    const w = world(t);
+    const codex = await bootCodexUnrecorded(w);
+    fs.writeFileSync(codex.file, body);
+    await define(w, 'claude');
+    assert.deepEqual(w.state.signals, []);
+    assert.deepEqual([w.view().failures, w.view().engine, w.view().ownerToken], [0, 'codex', codex.token]);
+    assert.deepEqual(w.state.deferred.map(args => args[4]), ['pre-stop-failed']);
+    fs.writeFileSync(codex.file, codex.result);
+    await w.runtime.tick();
+    assert.equal(w.view().engine, 'claude');
+    assert.equal(stored(w).previousConversation.conversationId, CONVERSATION);
+    await define(w, 'codex');
+    assertResumed(w, 'codex', { conversationId: CONVERSATION });
+  });
+}
+
+test('#839: 起動結果がずっと読めなければ、終了の直前の読み取り5回目で切り替える', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  fs.writeFileSync(codex.file, '{');
+  await define(w, 'claude');
+  for (let i = 0; i < 3; i++) await w.runtime.tick();
+  assert.deepEqual(w.state.signals, []);
+  assert.equal(w.view().failures, 0);
+  await w.runtime.tick();
+  assert.ok(w.state.signals.length > 0);
+  assert.equal(w.view().engine, 'claude');
+  assert.equal(w.view().failures, 0);
+});
+
+for (const [name, arrange] of [
+  ['起動結果がまだ無い', w => bootCodexUnrecorded(w).then(codex => fs.rmSync(codex.file))],
+  ['読めた起動結果に会話 ID がまだ無い', w => bootCodexUnrecorded(w).then(codex => fs.writeFileSync(codex.file, JSON.stringify({ token: codex.token, pid: 300, exited: false })))],
+  ['会話 ID が記録にある', w => bootCodexUnrecorded(w).then(codex => { w.runtime.rememberConversation('one', codex.token, CONVERSATION); fs.writeFileSync(codex.file, '{'); })],
+]) {
+  test(`#839: ${name}ときは、見送らずに切り替える`, async t => {
+    const w = world(t);
+    await arrange(w);
+    await define(w, 'claude');
+    assert.equal(w.view().engine, 'claude');
+    assert.deepEqual(w.state.deferred, []);
+  });
+}

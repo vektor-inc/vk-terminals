@@ -45,8 +45,14 @@ function validateResult(result, token) {
   if (![result.lstart, result.reason, result.error].every(value => isOptional(value, isText))) throw new Error('Invalid resident result detail');
   return result;
 }
-/** 起動結果を読んで確かめる。ファイルが無いときは code が ENOENT の例外。 */
-const readLaunchResult = (file, token) => validateResult(readPrivateJson(file + '.result'), token);
+/** 起動結果を読んで確かめる。ファイルが無いときは code が ENOENT の例外。読めた内容が不正なときは residentInvalidResult の印が付いた例外。 */
+function readLaunchResult(file, token) {
+  const value = readPrivateJson(file + '.result');
+  try { return validateResult(value, token); } catch (error) {
+    error.residentInvalidResult = true;
+    throw error;
+  }
+}
 
 /**
  * 保持役のトークンと、検証済みの起動票を突き合わせる（定義 ID ごと）。アダプターの復元で、所有権を引き継ぐときに使う。
@@ -156,6 +162,9 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
   return { restrictionVersion: restrictionVersion ?? null, hash: definitionHash };
 }
 
+// 終了の直前に起動結果を読めないとき、続けて見送る上限。超えたら、取り戻せないものとして切り替えを進める。
+const MAX_UNREADABLE_BEFORE_STOP = 5;
+
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
 function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, defer = () => {}, beforeClear = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
@@ -182,6 +191,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   const readResult = owner => {
     const result = readLaunchResult(owner.file, owner.token);
     owner.resultSeen = true;
+    owner.unreadableBeforeStop = 0;
     return result;
   };
   // 起動結果の会話 ID。停止の前に取り直した ID があるあいだは、結果ファイルがその前の ID のままである限り、取り直した ID を優先する（ランナーの次の確認までの間、古い ID で戻さない）。
@@ -191,10 +201,18 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     owner.refreshed = null;
     return result.conversationId;
   };
-  // 持ち主の起動結果にある、いまの会話 ID。結果が無い・読めない・持ち主が違うときは undefined。
+  // 終了の直前に読む、持ち主の起動結果にある会話 ID。
+  // 起動結果が無い（ランナーが書く前で、CLI も起動していない）ときは、会話 ID がまだ無いのと同じ。
+  // 読めない・確かめられないときは unreadable を返す。続けて MAX_UNREADABLE_BEFORE_STOP 回になったら返さない。
   const latestConversation = owner => {
-    if (!owner) return undefined;
-    try { return resultConversation(owner, readResult(owner)); } catch { return undefined; }
+    if (!owner) return {};
+    try { return { conversationId: resultConversation(owner, readResult(owner)) }; }
+    catch (error) {
+      if (error.code === 'ENOENT') return {};
+      console.warn('Resident conversation before stop:', error.message);
+      owner.unreadableBeforeStop = (owner.unreadableBeforeStop || 0) + 1;
+      return { unreadable: owner.unreadableBeforeStop < MAX_UNREADABLE_BEFORE_STOP };
+    }
   };
   // 受け付けを止める。受け付けていた（live が true の）起動では、止めたときに 1 回だけ認可の改訂番号を進める。
   const suspendAccess = (owner, termId) => {
@@ -442,7 +460,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (!found && !(preserveConversation && unreadable)) {
           conversationId = null;
           if (!existingCwd) {
-            cwd = getStartupDir();
+            cwd = keepCwd || getStartupDir(); // 控えがある間は、控えの会話のフォルダを保つ。
             try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
             cwd = fs.realpathSync(cwd);
           }
@@ -520,7 +538,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           own(termId, { token, file, id: agent.id, contextFile, accessPending });
           onPane(termId);
         }, () => {
-          if (beforeTerminate && beforeTerminate({ conversationId: latestConversation(previousOwner) }) !== true) return false;
+          if (beforeTerminate && beforeTerminate(latestConversation(previousOwner)) !== true) return false;
           signaled = true;
           return true;
         });
@@ -777,13 +795,14 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       for (const [termId, owner] of owners) {
         if (owner.unverified || owner.id !== residentId || owner.token !== ownerToken || !getPty(termId)) continue;
         // ランナーが CLI の終了を記録した起動は、ペインと持ち主のトークンが残っていても使えない。
-        let result = null;
-        try { result = readResult(owner); } catch (_) { /* まだ書かれていない・読めない */ }
+        let result = null; let invalid = false;
+        // 読めた内容が不正な起動は、受け付けない。まだ書かれていない・読めないときは、次の行からの判定に任せる。
+        try { result = readResult(owner); } catch (error) { invalid = error.residentInvalidResult === true; }
         // 生存確認の印がある起動は、最後の確認が true の間だけ受け付ける。起動結果を確かめられないか、終了の記録があれば受け付けを止め、次の生存確認が true になれば戻す。
         if (owner.live !== undefined) {
           if (!result || result.exited) suspendAccess(owner, termId);
           if (!owner.live) return null;
-        } else if (result?.exited) return null;
+        } else if (invalid || result?.exited) return null;
         return termId;
       }
       return null;

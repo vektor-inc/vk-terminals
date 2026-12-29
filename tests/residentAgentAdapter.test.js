@@ -654,3 +654,24 @@ test('起動に失敗したペインの片付けをアプリの終了で打ち�
   const f = launchFixture(t, { stopPane: async () => { throw Object.assign(new Error('aborted'), { residentStopAborted: true }); } });
   await assert.rejects(f.adapter.launch(f.request()), error => error.message === 'cli start failed' && error.residentStopAborted === true && error.residentStopFailed === true);
 });
+
+for (const [name, body] of [
+  ['終了の記録があり、ほかの項目が不正', JSON.stringify({ token: TOKEN, exited: true, pid: 'x' })],
+  ['終了の記録があり、持ち主が違う', JSON.stringify({ token: OTHER, exited: true })],
+  ['オブジェクトではない', 'null'],
+]) {
+  test(`起動結果を確かめられない起動は、ほかのペインの入口を受け付けない: ${name}`, async t => {
+    const f = codexStopFixture(t);
+    await f.adapter.restore({ id: 'one' });
+    assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), '9');
+    atomicWrite(f.file + '.result', body);
+    assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), null);
+  });
+}
+
+test('起動結果のファイルがまだ無い起動は、ほかのペインの入口を受け付ける', async t => {
+  const f = codexStopFixture(t);
+  await f.adapter.restore({ id: 'one' });
+  fs.rmSync(f.file + '.result');
+  assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), '9');
+});

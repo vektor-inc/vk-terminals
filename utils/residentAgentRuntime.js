@@ -62,6 +62,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     files.save(record);
     entry.published = JSON.stringify(record);
   }
+  // 不要になった起動票の削除（アダプターから受け取る）は、記録がいまの持ち主を指す形で保存できてから実行する。保存できなければ、次の機会に回す。
+  const retireLater = entry => task => { (entry.retire ||= []).push(task); };
+  function flushRetired(entry) {
+    if (!entry.retire?.length) return;
+    try { saveStrict(entry); } catch (error) { console.warn('Resident launch ticket is kept until the record is saved:', error.message); return; }
+    for (const task of entry.retire.splice(0)) task();
+  }
   // 1件の保存の失敗がほかの定義の登録・復元を止めないよう、1件ずつ捕まえる。保存に失敗しても画面への通知は出し、
   // 保存は次の publish（調停・周期の確認）でやり直す（published を更新しないため、差分として残る）。
   function publishSafe(entry) {
@@ -86,7 +93,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   }
   // 切り替える前の会話の控えは、画面への通知と states() には出さない。
   function shownRecord(record) {
-    const { previousConversation: _kept, ...shown } = record;
+    const { previousConversation: _kept, restartToken: _restarting, ...shown } = record;
     return shown;
   }
   function view(entry) {
@@ -170,6 +177,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   function clearPane(entry) {
     entry.stopPending = false;
     entry.record.termId = null; entry.token = null; delete entry.record.ownerToken; // 記録の検証は ownerToken の null を認めないため、項目ごと消す。
+    delete entry.record.restartToken; // 終了を待つ旧 AI のペインは、もう無い。
     delete entry.record.discardedTokens; // ペインを片付けた。取りやめた候補の CLI も、もう居ない。
   delete entry.record.discardedGone;
   }
@@ -205,7 +213,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   //  - needsRestart: 旧 CLI を終了したあとの取り消し・失敗（residentCliStopped）は、入力枠を待つ意味が無いため true にする。取り消しは失敗回数に数えず、失敗は1回と数える。
   //  - 失敗の理由の文は、戻した記録の engine ではなく、定義の engine を指す。
   // 引き継ぎの新しい会話の起動（handoffRun: { file, requestId }）は、新しい会話を始め（会話 ID を渡さず、要点のファイルを最初の発言で読ませる）、失敗を起動の失敗の回数に数えない。
-  // 戻り値: 'ok'（起動した）/ 'failed'（起動が失敗した）/ 'cancelled'（終了の直前の確認で外れ、元の CLI はそのまま）/ undefined（起動しなかった）。
+  // 戻り値: 'ok'（起動した）/ 'failed'（起動が失敗した）/ 'pre-stop-failed'（終了の指示の前の失敗で、元の CLI はそのまま）/
+  //  'cancelled'（終了の直前の確認で外れ、元の CLI はそのまま）/ undefined（起動しなかった）。
   async function start(entry, replacing = false, screenCurrent = () => true, handoffRun = null) {
     const revision = entry.revision;
     if (!current(entry, revision) || entry.record.failures >= MAX_FAILURES || (entry.record.termId && !replacing)) return;
@@ -217,39 +226,50 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     const resume = switching && entry.record.previousConversation?.engine === agent.engine ? entry.record.previousConversation : null;
     let launched = false; // 起動に成功してペインを使うか。使わない起動は、engine・conversationId を元の組へ戻す。
     let reverted = false;
+    // エンジンを切り替える起動でも、持ち主を切り替えるまで記録は書き換えない（準備中の保存に、AI の居ない組み合わせを残さない）。
+    const conversationId = before.engine === agent.engine ? entry.record.conversationId : resume?.conversationId ?? null;
+    const keptResume = !!conversationId && entry.record.previousConversation?.engine === agent.engine
+      && entry.record.previousConversation.conversationId === conversationId;
+    let replaced = null; // 書き換える直前の engine と conversationId。
+    const applyEngine = () => {
+      if (replaced || entry.record.engine === agent.engine) return;
+      replaced = { engine: entry.record.engine, conversationId: entry.record.conversationId };
+      entry.record.engine = agent.engine;
+      entry.record.conversationId = conversationId;
+    };
     const restoreEngine = () => {
-      if (launched || before.engine === agent.engine || entry.record.engine === before.engine) return;
-      entry.record.engine = before.engine;
-      entry.record.conversationId = before.conversationId;
+      if (launched || !replaced) return;
+      Object.assign(entry.record, replaced);
+      replaced = null;
       reverted = true;
     };
-    // エンジンを切り替える起動の間（旧 CLI が動いている準備中を含む）、記録は新しいエンジンと空の会話 ID のまま保つ。
-    // 旧トークンで届く旧 CLI の会話 ID は記録へ書かず、戻す先（before）だけに反映する（rememberConversation）。保存される記録で、新しいエンジンと旧エンジンの会話 ID が組み合わさらない。
-    if (entry.record.engine !== agent.engine) { entry.record.conversationId = resume ? resume.conversationId : null; entry.engineChange = before; }
-    entry.record.engine = agent.engine;
     const token = randomUUID();
-    const launchedConversation = entry.record.conversationId;
+    const launchedConversation = conversationId;
     // 起動し直しを進めている間は、相談ルームの配達を始めない（終了する CLI や、その後のシェルへ書かない）。
     entry.restarting = replacing && !handoffRun; // 引き継ぎの起動は、記録の handoff で断る。
     try {
       const result = await launch({ termId: replacing ? entry.record.termId : null, definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), cwd: resume?.cwd || entry.record.cwd,
         // 控えがある間に新しいペインを作るときは、控えの会話のフォルダで開く（戻したときに、同じペインで再開できる）。
-        keepCwd: entry.record.previousConversation?.cwd || (switching && before.conversationId ? before.cwd : undefined), conversationId: handoffRun ? null : entry.record.conversationId, handoffFile: handoffRun ? handoffRun.file : null, token,
+        keepCwd: entry.record.previousConversation?.cwd || (switching && before.conversationId ? before.cwd : undefined), conversationId: handoffRun ? null : conversationId, preserveConversation: keptResume, retire: retireLater(entry), handoffFile: handoffRun ? handoffRun.file : null, token,
         candidateSessionId: handoffRun ? handoffRun.candidateId : null,
         requireConversation: !handoffRun && entry.record.handoff?.rollback === true,
         // 旧 CLI の終了を確定する直前に呼ばれる。終了すると決まったら、この起動の道具の受け付けを止める。
-        beforeTerminate: () => {
+        beforeTerminate: ({ conversationId: latest } = {}) => {
           if (handoffRun && handoffRun.beforeStop(token, definitionHash(agent)) !== true) return false; // 候補が使う定義の指紋も、候補の保存と同じ遷移で残す
-          // エンジンを切り替えるときは、終了の指示を送る前に、切り替える前の会話を保存する。保存できなければ終了しない。
-          if (switching) {
-            const next = { ...entry.record };
-            keepPreviousConversation(next, before);
-            try { saveStrict(entry, next); } catch (error) { console.error('Resident previous conversation could not be saved:', error.message); return false; }
-            if (next.previousConversation) entry.record.previousConversation = next.previousConversation;
-            else delete entry.record.previousConversation;
-          }
           // 新しいペインでは持ち主がすでにこの起動に切り替わっていて、終了する CLI が無いため、受け付けは止めない。
-          if (entry.token === token) return true;
+          const stopping = entry.token !== token;
+          // Codex の会話 ID は、次の生存確認の前に起動結果へ書かれていることがある。控える前に取り込む。
+          if (switching && stopping && before.engine === 'codex' && isValidConversationId(latest)) entry.record.conversationId = latest;
+          // 終了の指示を送る前に、切り替える前の会話と、起動し直しを始めたことを保存する。保存できなければ終了しない。
+          if (stopping && (switching || !handoffRun)) {
+            const next = { ...entry.record };
+            if (switching) keepPreviousConversation(next, { engine: before.engine, conversationId: entry.record.conversationId, cwd: before.cwd });
+            if (!handoffRun) next.restartToken = entry.token;
+            try { saveStrict(entry, next); } catch (error) { console.error('Resident restart could not be saved:', error.message); return false; }
+            Object.assign(entry.record, next);
+            if (!next.previousConversation) delete entry.record.previousConversation;
+          }
+          if (!stopping) return true;
           entry.stoppingToken = entry.token;
           entry.accessHold = true; // 停止できず同じ CLI が残ったときは、生存を確かめて接続情報を更新してから受け付ける。
           entry.accessEpoch += 1;
@@ -264,7 +284,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         onPane: termId => {
           entry.record.termId = termId; entry.token = token; entry.record.ownerToken = token;
           // 終了する AI が無い新しいペインでも、新しいエンジンを保存するのと同じ保存で、切り替える前の会話を残す。
-          if (switching) keepPreviousConversation(entry.record, before);
+          if (switching && !replaced) keepPreviousConversation(entry.record, { engine: entry.record.engine, conversationId: entry.record.conversationId, cwd: before.cwd });
+          applyEngine();
           entry.accessHold = false; // 持ち主を新しい起動へ切り替えた。
           // 元の会話を開き直す起動票のトークンを保存し、その CLI の生存を確かめるまで復旧を終えない（アプリの再起動をまたいでも判定できる）。
           if (!handoffRun && entry.record.handoff?.rollback === true) entry.record.handoff.rollbackToken = token;
@@ -284,13 +305,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         return;
       }
       // 起動したペインは、改訂が変わっていても使う（成功と同じ記録）。
+      applyEngine();
       launched = true;
+      delete entry.record.restartToken;
       entry.restrictionChanged = false;
       entry.record.termId = result.termId;
       // 引き継ぎの新しい会話の ID は候補として handoff に持つ。確定するまで、元の会話の ID は書き換えない。
       if (!handoffRun && entry.record.conversationId === launchedConversation) entry.record.conversationId = result.conversationId;
-      // 起動したエンジンと同じ控えは、使い終わった（控えの会話で戻った）か、古くなった。
-      if (entry.record.previousConversation?.engine === agent.engine) delete entry.record.previousConversation;
       entry.accessHold = false; // 新しく起動した CLI（新しい持ち主のトークン）。
       entry.record.definitionHash = definitionHash(agent);
       if (result.cwd) entry.record.cwd = result.cwd;
@@ -318,7 +339,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (error.residentCliStopped === true && entry.record.termId && entry.desired && !entry.record.stopped && !closed) entry.needsRestart = true;
       if (handoffRun) return 'failed'; // 引き継ぎの失敗は、起動の失敗の回数に数えない。呼び出し側が元の会話へ戻す。
       // 終了の指示を送る前の失敗は、AI がそのままのため、起動の失敗に数えず、次の周期でやり直す。
-      if (error.residentNotSignaled === true) return 'failed';
+      if (error.residentNotSignaled === true) return 'pre-stop-failed';
       // 前のペインの終了を確かめられず起動しなかったときは、回数に数えず、次の調停でやり直す。
       if (error.reason === 'pane-unconfirmed') {
         // 終了の指示を送ったあとなら、定義の保存で改訂が進んでいても、画面の入力欄を待たず、終了からやり直す。
@@ -332,9 +353,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (entry.stoppingToken && entry.token === entry.stoppingToken) entry.accessHold = true;
       entry.stoppingToken = null;
       entry.restarting = false;
-      entry.engineChange = null;
       restoreEngine(); // 失敗以外の戻り（取り消し・回収）も、ここで戻す。
       if (reverted) publishSafe(entry);
+      flushRetired(entry);
     }
   }
   // 復元した CLI の画面の状態を取れなかった周期に、所有トークンと起動の世代を照合し直し、同じ CLI の状態（プロセスの追跡）の復元をやり直す。同じ CLI だと確かめられたときだけ true。
@@ -344,7 +365,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     const termId = entry.record.termId;
     if (!token || !termId || !entry.desired) return false;
     let restored;
-    try { restored = await restore({ ...entry.record }); } catch (error) { console.warn('Resident re-verification:', error.message); return false; }
+    try { restored = await restore({ ...entry.record }, retireLater(entry)); } catch (error) { console.warn('Resident re-verification:', error.message); return false; }
     return !!restored && restored.token === token && String(restored.termId) === String(termId) && !!entry.desired && entry.token === token && entry.revision === revision;
   }
   const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
@@ -373,9 +394,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     }
     if (discarded && !entry.record.stopped) entry.needsRestart = true; // 取りやめた候補は使わず、元の会話で起動し直す。
     const relaunch = restored.relaunch === true && !entry.record.stopped; // 切り替えの途中の起動票を使わず、元の起動票で引き継いだ。AI は居ないため起動し直す。
-    if (relaunch) entry.needsRestart = true;
+    // 起動し直しを始めたまま終了した旧 AI は、残っていることがある。起動し直すまで、道具の受け付けを保留する。
+    const unfinished = !!entry.record.restartToken && entry.record.restartToken === restored.token;
+    if (unfinished) entry.accessHold = true;
+    else delete entry.record.restartToken;
+    if (relaunch || unfinished) entry.needsRestart = true;
     steps?.releaseStaleDiscarded(entry);
-    transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : relaunch ? 'starting' : 'running', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
+    transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : relaunch || unfinished ? 'starting' : 'running', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
   }
   // 復元で所有権を照合したあと、動いている CLI の「起動中」表示を2秒間隔の確認まで待たせないよう、生存確認を1回行う。
   // 調停のキューの外で行い（reconcile は待たない）、遅い確認が後続の定義の登録・停止の受け付けを塞がない。
@@ -395,27 +420,35 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     publishSafe(entry);
     steps?.onLiveConfirmed(entry); // 再起動で復元した、元の会話を開き直した CLI も、同じ判定で復旧を終える。
   }
-  // 切り替えたエンジンの起動を確かめた（入力欄が一度見え、そのまま稼働が続いた）ら、切り替える前の会話の控えを消す。
-  // 定義を別のエンジンへ戻して、起動し直しを待っている間は消さない。
-  async function releasePreviousConversation(entry) {
+  // 切り替えたエンジンの起動を確かめた（入力欄が一度見え、生存を確かめた状態が 60 秒続いた）ら、切り替える前の会話の控えを消す。
+  // 定義を別のエンジンへ戻して、起動し直しを待っている間は消さない。生存を確かめた周期にだけ呼ぶ。
+  // 画面の取得は応答が遅いことがあるため、調停のキューでは待たない（同じ起動への取得は、同時に 1 件だけ）。
+  function releasePreviousConversation(entry) {
+    if (!entry.record.previousConversation || entry.desired?.engine !== entry.record.engine) return;
     const token = entry.token;
-    const pending = () => !!entry.record.previousConversation && entry.desired?.engine === entry.record.engine;
-    if (!pending()) return;
-    if (entry.acceptedToken !== token) {
-      const accepted = await checkInputAccepted({ screen, termId: entry.record.termId, engine: entry.record.engine });
-      if (!accepted || closed || entry.record.stopped || entry.token !== token) return;
-      entry.acceptedToken = token;
+    if (entry.confirmation?.token !== token) entry.confirmation = { token, liveSince: null, accepted: false, checking: false };
+    const confirmation = entry.confirmation;
+    confirmation.liveSince ??= now();
+    if (confirmation.accepted) {
+      if (now() - confirmation.liveSince < STABLE_RUNNING_MS) return;
+      delete entry.record.previousConversation;
+      publishSafe(entry);
+      return;
     }
-    if (!pending() || entry.runningSince === null || now() - entry.runningSince < STABLE_RUNNING_MS) return;
-    delete entry.record.previousConversation;
-    publishSafe(entry);
+    if (confirmation.checking) return;
+    confirmation.checking = true;
+    const revision = entry.revision;
+    void checkInputAccepted({ screen, termId: entry.record.termId, engine: entry.record.engine }).then(accepted => {
+      confirmation.checking = false;
+      if (accepted && !closed && entry.revision === revision && entry.token === token && !entry.record.stopped) confirmation.accepted = true;
+    });
   }
   // 所有権の再照合。失敗の例外はログに残すだけで、カードの理由・状態・失敗回数は変えない（最初の失敗で付いた理由を、復元できるまで保つ）。
   // false を返し、呼び出し側はその常駐の監視・起動へ進まない。
   async function recoverOwnership(entry) {
     if (!entry.restoreError) return true;
     let restored;
-    try { restored = await restore({ ...entry.record }); } catch (error) {
+    try { restored = await restore({ ...entry.record }, retireLater(entry)); } catch (error) {
       if (!entry.desired) return false; // 照合の間に定義が無くなったものは、例外も採用せず、手放す調停に任せる。
       console.warn('Resident ownership recovery:', error.message);
       entry.restoreToken = error.matchedToken || entry.restoreToken || null; // 照合できた起動票のトークン（候補かの見分けに使う）
@@ -432,6 +465,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     entry.retryAfterRestore = false;
     if (!restored) transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
     publishSafe(entry); // 所有権の照合は済んでいる。保存の失敗で、あとの停止・再開を失敗にしない。
+    flushRetired(entry);
     return true;
   }
   // 定義が無くなった常駐の扱い: 定義が無くなった時点でアダプターが所有しているペインだけを終了する。
@@ -471,7 +505,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   }
   // 調停のあと、引き継ぎが無く取りやめた候補の CLI も居なければ、使われていない要点を片付ける。
   async function settle(entry) {
-    try { await settleOnce(entry); } finally {
+    try { flushRetired(entry); await settleOnce(entry); } finally {
       // 起動し直しを待つ理由が無くなった（反映した・定義を戻した・停止した・ペインが無い）ら、見送りの記録を閉じる。
       if (!entry.desired || entry.record.stopped || !entry.record.termId || entry.record.definitionHash === definitionHash(entry.desired)) log.resolved('restart', entry.record.id);
       reportHeldStopFailure(entry);
@@ -547,8 +581,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         blocked = entry.sendLock ? { reason: 'busy', detail: 'send-lock' } : turns.pending(entry) ? { reason: 'busy', detail: 'turn-pending' } : stopBlocked?.() || null;
         return !blocked && isScreenCurrent(entry.record.termId, snapshot);
       });
-      // 終了の直前の確認で外れて、元の CLI のまま残った。
-      if (outcome === undefined && current(entry, revision) && entry.record.definitionHash !== definitionHash(entry.desired)) defer(blocked?.reason || 'unknown', blocked?.detail || 'guard-deferred');
+      // 終了の指示の前の失敗、または終了の直前の確認で外れて、元の CLI のまま残った。
+      if ((outcome === undefined || outcome === 'pre-stop-failed') && current(entry, revision) && entry.record.definitionHash !== definitionHash(entry.desired)) {
+        if (outcome) defer('unknown', 'pre-stop-failed');
+        else defer(blocked?.reason || 'unknown', blocked?.detail || 'guard-deferred');
+      }
       return;
     }
     await start(entry);
@@ -676,7 +713,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       let discarded = false; // 復元の間に定義が無くなったら、結果も例外も採用せず捨てる（手放しは調停に任せる）。
       try {
         let restored;
-        try { restored = await restore({ ...record }); } catch (error) {
+        try { restored = await restore({ ...record }, retireLater(entry)); } catch (error) {
           if (!entry.desired) { discarded = true; continue; }
           entry.restoreError = error.message; entry.restoreToken = error.matchedToken || null; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' });
         }
@@ -692,6 +729,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         console.warn('Resident restore:', error.message);
       } finally { if (!discarded) entry.restorePending = false; }
       publishSafe(entry);
+      flushRetired(entry);
     }
     return toConfirm;
   }
@@ -865,6 +903,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
             const token = entry.token;
             const live = await alive({ ...entry.record, token });
             if (closed || !entry.desired || entry.record.stopped || entry.token !== token) return; // 確認の間に定義が無くなったら、結果を採用せず、手放す調停に任せる。
+            if (live !== true && entry.confirmation) entry.confirmation.liveSince = null; // 継続稼働は、確かめ直しから数える。
             if (live === false || live?.exited === true) {
               // 引き継ぎの新しい会話が終了したときは、起動の失敗に数えず、元の会話へ戻す。
               const handoffConsumed = steps ? steps.onLiveFailed(entry) : false;
@@ -877,8 +916,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
               entry.liveConfirmed = true;
               publishSafe(entry);
               steps?.onLiveConfirmed(entry); // 元の会話を開き直した CLI が生きていれば、復旧を終える。
-              await releasePreviousConversation(entry);
-              if (closed || !entry.desired || entry.record.stopped || entry.token !== token) return;
+              releasePreviousConversation(entry);
             }
           }
           if (entry.record.termId && !entry.record.stopped && entry.record.failures >= MAX_FAILURES) {
@@ -905,7 +943,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         if (handoff.candidateId !== conversationId) { handoff.candidateId = conversationId; publishSafe(entry); }
         return true;
       }
-      if (entry.engineChange && entry.engineChange.token === token) { entry.engineChange.conversationId = conversationId; return true; } // 旧 CLI の会話 ID: 取り消したとき戻す先だけに反映する。
       entry.record.conversationId = conversationId;
       publishSafe(entry);
       return true;

@@ -10,6 +10,7 @@ const os = require('node:os');
 const { createResidentAdapter } = require('../utils/residentAgentAdapter');
 const { createResidentRuntime, definitionHash } = require('../utils/residentAgentRuntime');
 const { createResidentFiles, RESTRICTION_VERSION } = require('../utils/residentAgentFiles');
+const { NO_DELIVERY_LOG } = require('../utils/residentDeliveryLog');
 const { stopAgentChildren, STOP_GUARDED } = require('../utils/restartAgent');
 const { encodeClaudeProjectDirName } = require('../utils/resumeConversation');
 
@@ -31,7 +32,7 @@ function world(t, shared = null, handoffDeps = null) {
   t.after(() => { if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfigDir; });
   const panes = shared?.panes || new Map();
   const state = { gen: 1, cli: false, signals: [], written: [], tokenSets: [], marks: 0, screens: 0, restarts: 0,
-    hook: null, notes: [], failStops: 0, afterStopHook: null, failAfterStop: null, cancelAfterStop: false, onRestart: null, screenGate: null };
+    hook: null, deferred: [], revoked: [], locate: null, notes: [], failStops: 0, afterStopHook: null, failAfterStop: null, cancelAfterStop: false, onRestart: null, screenGate: null };
   const files = createResidentFiles(directory);
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
   // 本体の startResidents の restart と同じ順序。確認が通ったときだけ画面の識別値を更新する。
@@ -73,8 +74,9 @@ function world(t, shared = null, handoffDeps = null) {
     },
     getStartupDir: () => directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => state.processes || new Map(),
-    ...(shared?.paneAccess ? { paneAccess: shared.paneAccess } : {}) });
-  const runtime = createResidentRuntime({ files, ...adapter, ...(handoffDeps ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
+    locatePane: async ({ token }) => state.locate?.(token) || null,
+    paneAccess: shared?.paneAccess || { available: () => false, issue() {}, revoke: token => state.revoked.push(token) } });
+  const runtime = createResidentRuntime({ files, ...adapter, log: { ...NO_DELIVERY_LOG, deferred: (...args) => state.deferred.push(args) }, ...(handoffDeps ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
     screen: async () => { state.screens++; await state.screenGate?.promise; return state.snapshot || idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
   adapter.setRuntime(runtime);
@@ -247,10 +249,10 @@ test('A87: エンジンの切り替えの準備中に旧 CLI の会話 ID が届
     second = w.runtime.reconcile({ agents: [agent('さらに変更')], error: '' }); // 改訂が変わり、この起動は取り消される
   };
   await w.runtime.reconcile({ agents: [agent('変更', 'codex')], error: '' });
-  // 準備中の記録は、新しいエンジンと空の会話 ID のまま（新しいエンジンと旧エンジンの会話 ID が組み合わさって保存されない）。
-  assert.equal(during.engine, 'codex');
-  assert.equal(during.conversationId, null);
-  assert.notEqual(during.saved.conversationId, arrived);
+  // 準備中の記録は、元のエンジンと会話 ID の組のまま（新しいエンジンと旧エンジンの会話 ID が組み合わさって保存されない）。
+  assert.equal(during.engine, 'claude');
+  assert.equal(during.conversationId, arrived);
+  assert.equal(during.saved.engine, 'claude');
   await second;
   const view = w.view();
   assert.equal(view.engine, 'claude');
@@ -928,4 +930,221 @@ test('#839: 一覧に無いペインの tmux の持ち主が新しい起動票�
     locatePane: async ({ token }) => { asked.push(token); return token === candidate ? { termId: '5' } : null; }, send() {} });
   await assert.rejects(adapter.restore(stored(w)), error => error.reason === 'restore-failed' && error.matchedToken === candidate);
   assert.deepEqual(asked, [original.token, candidate]);
+});
+
+// ここから #839 のレビュー指摘の回帰テスト。
+const codexAgent = (role = '実装') => agent(role, 'codex');
+const writePrivate = (file, value) => fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value), { mode: 0o600 });
+const settled = () => new Promise(resolve => setImmediate(resolve));
+// 記録の保存のうち、条件に合うものだけを失敗させる。戻り値を呼ぶと、元に戻す。
+function failSaves(w, predicate) {
+  const save = w.files.save;
+  w.files.save = value => { if (predicate(value)) throw new Error('disk full'); return save(value); };
+  return () => { w.files.save = save; };
+}
+// Claude から Codex へ切り替えて成功させ、控えがある状態にする。
+async function switched(t) {
+  const w = world(t);
+  const original = await boot(w);
+  await w.runtime.reconcile({ agents: [codexAgent()], error: '' });
+  assert.equal(w.files.read('one').previousConversation.conversationId, original.conversationId);
+  return { w, original };
+}
+const ID = '66666666-6666-4666-8666-666666666666';
+const OTHER = '77777777-7777-4777-8777-777777777777';
+
+test('A1: Codex の最初の会話 ID が起動結果にだけある状態で切り替えても、控えに残り、戻すとその会話で起動する', async t => {
+  const w = world(t);
+  seedCodex(w, ID);
+  await w.runtime.reconcile({ agents: [codexAgent()], error: '' });
+  const token = w.view().ownerToken;
+  writePrivate(ticketPath(w, token) + '.result', { token, conversationId: ID }); // 次の生存確認の前
+  await w.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(w.files.read('one').previousConversation?.conversationId, ID);
+  await w.runtime.reconcile({ agents: [codexAgent()], error: '' });
+  assert.equal(readTicket(w, w.view().ownerToken).conversationId, ID);
+});
+
+test('A1: 切り替えの準備中に「停止」を保存しても、記録には元のエンジンと会話 ID の組が残る', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  let saved; let stopping;
+  w.state.onRestart = () => {
+    if (w.state.restarts !== 2) return;
+    stopping = w.runtime.stop('one');
+    saved = w.files.read('one');
+  };
+  await w.runtime.reconcile({ agents: [codexAgent()], error: '' });
+  await stopping;
+  assert.deepEqual([saved.engine, saved.conversationId], ['claude', original.conversationId]);
+});
+
+test('A2: 起動コマンドから 60 秒以上たっていても、生存を確かめてから 60 秒動き続けるまで控えを残す', async t => {
+  const { w } = await switched(t);
+  w.state.snapshot = screenOf('codex');
+  runCli(w);
+  w.state.time = Date.now() + 120_000;
+  const kept = () => !!w.files.read('one').previousConversation;
+  await w.runtime.tick(); await settled();
+  await w.runtime.tick();
+  assert.equal(kept(), true);
+  w.state.processes = new Map([[300, { pid: 300, ppid: 1, lstart: 'Fri Dec 18 10:00:00 2026' }]]); // 生存を確かめられない周期で数え直す
+  w.state.time += 59_000;
+  await w.runtime.tick();
+  runCli(w);
+  w.state.time += 2_000;
+  await w.runtime.tick();
+  assert.equal(kept(), true);
+  w.state.time += 60_000;
+  await w.runtime.tick();
+  assert.equal(kept(), false);
+});
+
+test('A2: 元の会話を一時的に読めないときは、その会話 ID で起動し、控えを残す', { skip: process.getuid?.() === 0 }, async t => {
+  const { w, original } = await switched(t);
+  const projects = path.join(w.directory, 'claude', 'projects');
+  fs.chmodSync(projects, 0o000);
+  try { await w.runtime.reconcile({ agents: [agent()], error: '' }); } finally { fs.chmodSync(projects, 0o700); }
+  assert.equal(readTicket(w, w.view().ownerToken).conversationId, original.conversationId);
+  assert.equal(w.files.read('one').previousConversation?.conversationId, original.conversationId);
+});
+
+test('A2: 元の会話が無いときは、新しい会話で起動する', async t => {
+  const { w, original } = await switched(t);
+  fs.rmSync(path.join(w.directory, 'claude', 'projects'), { recursive: true });
+  await w.runtime.reconcile({ agents: [agent()], error: '' });
+  const config = readTicket(w, w.view().ownerToken);
+  assert.equal(config.conversationId, null);
+  assert.notEqual(config.sessionId, original.conversationId);
+});
+
+test('A3: 新しい持ち主を記録へ保存できないうちは旧起動票を残し、保存できたら消す', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  const restoreSave = failSaves(w, value => value.ownerToken !== original.token);
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.equal(w.files.read('one').ownerToken, original.token);
+  assert.ok(fs.existsSync(ticketPath(w, original.token)));
+  // この時点で終了して、ペインが一覧に無くても、新しい起動票から見つけて二重に作らない。
+  const next = world(t, { directory: w.directory, panes: new Map() });
+  const current = w.panes.get('5').residentToken;
+  next.state.locate = token => (token === current ? { termId: '5' } : null);
+  const unblock = failSaves(next, () => true);
+  await next.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.equal(next.view().reason, 'restore-failed');
+  assert.equal(next.state.written.length, 0);
+  unblock(); restoreSave();
+  await w.runtime.tick();
+  assert.equal(w.files.read('one').ownerToken, current);
+  assert.equal(w.launchFiles().length, 1);
+});
+
+test('A3: 持ち主を元へ戻した直後に終了しても、記録が指す起動票が残り、元のペインを見失わない', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  let block = false;
+  failSaves(w, value => block && value.ownerToken === original.token);
+  w.state.afterStopHook = () => { block = true; };
+  w.state.failAfterStop = new Error('write failed');
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.equal(w.panes.get('5').residentToken, original.token);
+  const recorded = w.files.read('one').ownerToken;
+  assert.notEqual(recorded, original.token);
+  assert.ok(fs.existsSync(ticketPath(w, recorded)), '記録が指す起動票が残っている');
+  const next = world(t, { directory: w.directory, panes: new Map() });
+  next.state.locate = token => (token === original.token ? { termId: '5' } : null);
+  await next.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.equal(next.view().reason, 'restore-failed');
+  assert.equal(next.state.written.length, 0);
+});
+
+test('A4: 終了の指示の前に作業フォルダの解決が失敗したら、数えずに次の周期でやり直し、A5: 見送りに固定コードを残す', async t => {
+  const w = world(t);
+  await boot(w);
+  const real = fs.realpathSync;
+  const mock = t.mock.method(fs, 'realpathSync', (target, ...rest) => {
+    if (target === w.directory) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+    return real(target, ...rest);
+  });
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  mock.mock.restore();
+  assert.deepEqual(w.state.signals, []);
+  assert.deepEqual([w.view().failures, w.view().status, w.view().reason], [0, 'running', '']);
+  assert.ok(w.state.deferred.some(args => args[0] === 'restart' && args[3] === 'unknown' && args[4] === 'pre-stop-failed'));
+  await w.runtime.tick();
+  assert.equal(w.view().definitionHash, definitionHash(agent('変更')));
+});
+
+test('A6: 画面の応答が返らなくても、周期の確認は終わり、同じ起動への画面の取得は重ねない', async t => {
+  const { w } = await switched(t);
+  runCli(w);
+  w.state.screenGate = gate();
+  const screens = w.state.screens;
+  const limit = new Promise((_, reject) => setTimeout(() => reject(new Error('tick blocked')), 3000).unref());
+  await Promise.race([w.runtime.tick().then(() => w.runtime.tick()), limit]);
+  assert.equal(w.state.screens, screens + 1);
+  w.state.screenGate.open();
+});
+
+// 持ち主を新しい起動票へ切り替えた直後に終了した状態（記録は元の持ち主のまま）を作る。
+async function interrupted(t) {
+  const w = world(t);
+  const original = await boot(w);
+  const token = OTHER;
+  const config = { ...readTicket(w, original.token), token, previousToken: original.token };
+  const candidate = path.join(w.directory, 'resident-agents', path.basename(ticketPath(w, original.token)).replace(original.token, token));
+  writePrivate(candidate, config);
+  w.panes.get('5').residentToken = token;
+  await w.runtime.close();
+  return { w, original, token, candidate, next: () => world(t, { directory: w.directory, panes: w.panes }) };
+}
+
+for (const [label, body] of [['壊れている', '{'], ['持ち主が違う', { token: ID }]]) {
+  test(`A7: 新しい起動の結果が${label}ときは、元の起動票を消さず、復元を保留する`, async t => {
+    const f = await interrupted(t);
+    writePrivate(f.candidate + '.result', body);
+    const next = f.next();
+    await next.runtime.reconcile({ agents: [agent()], error: '' });
+    assert.equal(next.view().reason, 'restore-failed');
+    assert.ok(fs.existsSync(ticketPath(next, f.original.token)));
+    assert.ok(fs.existsSync(ticketPath(next, f.token)));
+  });
+}
+
+test('A7: 元の起動票を読めないときは「無い」と扱わず、復元を保留する', async t => {
+  const f = await interrupted(t);
+  fs.chmodSync(ticketPath(f.w, f.original.token), 0o644);
+  const next = f.next();
+  await next.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(next.view().reason, 'restore-failed');
+  assert.equal(next.state.written.length, 0);
+  assert.ok(fs.existsSync(ticketPath(next, f.token)));
+});
+
+test('A7: 元の起動の結果を検証できないうちは、新しい起動票を消さない', async t => {
+  const f = await interrupted(t);
+  writePrivate(ticketPath(f.w, f.original.token) + '.result', { token: ID });
+  const next = f.next();
+  await next.runtime.reconcile({ agents: [agent()], error: '' });
+  assert.equal(next.view().reason, 'restore-failed');
+  assert.ok(fs.existsSync(ticketPath(next, f.token)));
+});
+
+test('A7: 持ち主を元へ戻せないときは起動票を残し、新しい起動の資格情報を失効させる', async t => {
+  const f = await interrupted(t);
+  const next = f.next();
+  f.w.state.refuseToken = value => value === f.original.token; // ペインは最初の起動が作ったもの。
+  await next.adapter.restore(next.files.read('one')); // 起動し直しの成功による片付けを挟まずに確かめる。
+  assert.ok(next.state.revoked.includes(f.token));
+});
+
+test('A5: 終了の指示の前の準備が失敗したら、状態を変えず、見送りに固定コードを残す', async t => {
+  const w = world(t);
+  await boot(w);
+  const write = w.files.writeInstructions;
+  w.files.writeInstructions = () => { throw new Error('disk full'); };
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  w.files.writeInstructions = write;
+  assert.deepEqual([w.view().failures, w.view().status, w.view().reason], [0, 'running', '']);
+  assert.deepEqual(w.state.deferred.map(args => [args[0], args[3], args[4]]), [['restart', 'unknown', 'pre-stop-failed']]);
 });

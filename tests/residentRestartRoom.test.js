@@ -460,6 +460,27 @@ test('#839 起動し直しで終了を確かめられないときは、回数に
   await useAllTools(second);
 });
 
+test('A8: 終了を確かめられないままアプリを開き直しても、起動し直すまで道具を受け付けない', async t => {
+  const { m, second } = await waitingToRestart(t);
+  m.screen = 'prose';
+  m.stopFails = true;
+  await second.runtime.tick();
+  await second.quit();
+  m.screen = 'running';
+  const third = await app(t, m);
+  const who = whoOf(m);
+  await third.runtime.tick();
+  await third.runtime.tick();
+  assert.equal(third.runtime.isPaneAccessAllowed(who, { definition: AGENT }), false);
+  assert.equal((await third.call('list_panes')).isError, true, '接続情報を再発行しない');
+  m.stopFails = false;
+  await third.runtime.tick();
+  assert.equal(m.restarts, 1);
+  m.startCli();
+  await third.runtime.tick();
+  await useAllTools(third);
+});
+
 // 停止に失敗したあと「再開」して、同じ CLI のまま受け付けを保留している状態を作る。
 async function held(t) {
   const { m, second } = await waitingToRestart(t);
@@ -475,7 +496,12 @@ async function held(t) {
 
 test('#827 停止できず元の CLI が残ったときは、生存を確かめて接続情報を更新してから受け付ける', async t => {
   const { m, second, who } = await held(t);
+  const accessFile = m.ticket() + '.access';
+  const old = m.ticket() + '.access.old';
+  fs.copyFileSync(accessFile, old);
   await second.runtime.tick();
+  assert.notEqual(second.accessText(), fs.readFileSync(old, 'utf8'), '接続情報は新しい値に置き換わる');
+  assert.equal((await second.call('list_panes', {}, old)).isError, true, '古い接続情報は使えない');
   assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), true);
   await useAllTools(second);
   assert.equal(m.restarts, 0);

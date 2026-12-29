@@ -51,11 +51,17 @@ function isSameClaudeProjectDirName(entryName, encoded) {
  * @param {string} filePath
  * @returns {Promise<boolean>}
  */
-async function isRegularFile(filePath) {
+// 「無い」以外の理由で読めなかったことを知らせる。会話が無いのか、一時的に読めないのかを呼び出し側が区別するために使う。
+function reportUnreadable(error, onUnreadable) {
+  if (onUnreadable && !['ENOENT', 'ENOTDIR'].includes(error.code)) onUnreadable(error);
+}
+
+async function isRegularFile(filePath, onUnreadable) {
   try {
     const st = await fs.promises.lstat(filePath);
     return st.isFile() && !st.isSymbolicLink();
-  } catch (_error) {
+  } catch (error) {
+    reportUnreadable(error, onUnreadable);
     return false;
   }
 }
@@ -68,19 +74,20 @@ async function isRegularFile(filePath) {
  * @param {{ conversationId: string, cwd?: string, claudeConfigDir: string }} params
  * @returns {Promise<{ ok: true } | { ok: false, status: number, error: string }>}
  */
-async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir }) {
+async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, onUnreadable }) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return { ok: false, status: 400, error: 'invalid resumeConversationId' };
   const projectsDir = path.join(claudeConfigDir, 'projects');
   let entries;
   try {
     entries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
-  } catch (_error) {
+  } catch (error) {
+    reportUnreadable(error, onUnreadable);
     return { ok: false, status: 404, error: 'conversation not found' };
   }
   const projectDirNames = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
   const holders = [];
   for (const name of projectDirNames) {
-    if (await isRegularFile(path.join(projectsDir, name, `${conversationId}.jsonl`))) holders.push(name);
+    if (await isRegularFile(path.join(projectsDir, name, `${conversationId}.jsonl`), onUnreadable)) holders.push(name);
   }
   if (holders.length === 0) return { ok: false, status: 404, error: 'conversation not found' };
   if (cwd === undefined) return { ok: true };
@@ -99,7 +106,7 @@ async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir }
  * @param {string} conversationId
  * @returns {Promise<{ sessionsDir: string, relativeDir: string[], fileName: string, filePath: string } | null>}
  */
-async function findCodexRollout(sessionsDirs, conversationId) {
+async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return null;
   const fileNamePattern = new RegExp(`^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-${conversationId}\\.jsonl$`);
   const listNames = async (dir, test, wantDirectory) => {
@@ -110,7 +117,8 @@ async function findCodexRollout(sessionsDirs, conversationId) {
         .map((entry) => entry.name)
         .sort()
         .reverse();
-    } catch (_error) {
+    } catch (error) {
+      reportUnreadable(error, onUnreadable);
       return [];
     }
   };

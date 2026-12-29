@@ -13,8 +13,20 @@ function isInputAccepted(snapshot, engine) {
   if (!snapshot || snapshot.engine !== engine || snapshot.bracketedPaste !== true) return false;
   if (snapshot.structuralWaiting === true || snapshot.externalWaiting === true) return false;
   const field = inputField(snapshot);
-  // Codex は、ログインなどの番号付きの選択肢にも、入力欄と同じ「›」の印を出す。
-  return !!field && !(engine === 'codex' && /^\d+\.\s/.test(field.text));
+  return !!field && !(engine === 'codex' && isCodexChoiceMenu(snapshot, field.text));
+}
+
+// Codex は、ログインなどの番号付きの選択肢にも、入力欄と同じ「›」の印を出す。番号で始まる入力文と区別するため、
+// 「›」の行が番号で始まり、前後にほかの番号の選択肢か、選択画面の操作案内があるときだけ、選択画面と扱う。
+// 番号付きの複数行の入力は区別できないため、選択画面の側（確かめられていない）にする。
+function isCodexChoiceMenu(snapshot, text) {
+  const number = Number(/^(\d+)\.\s/.exec(text)?.[1]);
+  if (!number) return false;
+  const lines = snapshot.lines.map(line => line.text);
+  const at = lines.findLastIndex(line => line.startsWith('›'));
+  const previous = new RegExp(`^\\s+${number - 1}\\.\\s`);
+  const below = /^\s+\d+\.\s|^\s*(?:press\s+)?(?:enter|esc)\s+to\s+(?:continue|confirm|select|submit|cancel|exit|go back)\b/i;
+  return lines.slice(at + 1).some(line => below.test(line)) || (number > 1 && lines.slice(0, at).some(line => previous.test(line)));
 }
 
 /** ペインの画面を取って確かめる。画面を取れないときは false。 */

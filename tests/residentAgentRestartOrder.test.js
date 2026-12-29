@@ -7,15 +7,16 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const { createHandoffSteps } = require('../utils/residentHandoffSteps');
 const { createResidentAdapter } = require('../utils/residentAgentAdapter');
 const { createResidentRuntime, definitionHash, decideStop } = require('../utils/residentAgentRuntime');
-const { createResidentFiles, RESTRICTION_VERSION } = require('../utils/residentAgentFiles');
+const { createResidentFiles, RESTRICTION_VERSION, agentKey } = require('../utils/residentAgentFiles');
 const { NO_DELIVERY_LOG } = require('../utils/residentDeliveryLog');
 const { stopAgentChildren, STOP_GUARDED } = require('../utils/restartAgent');
 const { encodeClaudeProjectDirName } = require('../utils/resumeConversation');
 const vm = require('node:vm');
 const { TmuxHolder } = require('../utils/paneHolder');
-const { createResidentPaneStop, readStopRecords, writeStopRecords } = require('../utils/residentPaneStop');
+const { createResidentPaneStop, readStopRecords, restoredStopPane, writeStopRecords } = require('../utils/residentPaneStop');
 const { terminatePtyAndWait } = require('../utils/ptyShutdown');
 const { createAgentLifecycleStore } = require('../utils/agentLifecycle');
 
@@ -45,7 +46,7 @@ function world(t, shared = null, handoffDeps = null) {
     writeStopRecords(directory, records);
   } });
   state.ledger.load(readStopRecords(directory));
-  const stopMarks = Object.fromEntries(['markStarted', 'isStarted', 'clearStarted', 'settleLegacy'].map(name => [name, (...args) => state.ledger[name](...args)]));
+  const stopMarks = Object.fromEntries(['markStarted', 'isStarted', 'mayHaveStarted', 'clearStarted', 'settleLegacy'].map(name => [name, (...args) => state.ledger[name](...args)]));
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
   // 本体の startResidents の restart と同じ順序。確認が通ったときだけ画面の識別値を更新する。
   const restart = async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal) => {
@@ -56,22 +57,22 @@ function world(t, shared = null, handoffDeps = null) {
     state.onRestart?.();
     configure({ backgroundWorkSettingsPath: path.join(directory, 'background.json') });
     let guarded = false; let passed = false;
-    const guard = () => {
+    const guard = willSignal => {
       if (!isCurrent()) { guarded = false; return false; }
       if (!canRestart()) { guarded = 'deferred'; return false; }
-      if (beforeTerminate && beforeTerminate() !== true) { guarded = 'deferred'; return false; }
+      if (beforeTerminate && beforeTerminate({ willSignal }) !== true) { guarded = 'deferred'; return false; }
       state.marks++; passed = true; return true;
     };
     const stopped = await stopAgentChildren(SHELL, {
       platform: 'darwin',
       listProcesses: async () => { const hook = state.hook; state.hook = null; await hook?.(); return table(); },
       killProcess: (pid, signal) => { onSignal?.(); state.signals.push([pid, signal]); if (!state.unkillable) state.cli = false; },
-      beforeFirstSignal: guard,
+      beforeFirstSignal: () => guard(true),
     }, { pollIntervalMs: 1, termGraceMs: 50, timeoutMs: state.stopTimeout || 2000 });
     if (stopped === STOP_GUARDED) return guarded;
     if (!stopped) return false;
-    if (!passed && !guard()) return guarded;
-    afterStop();
+    if (!passed && !guard(false)) return guarded;
+    if (afterStop() === false) return 'exhausted';
     const hook = state.afterStopHook; state.afterStopHook = null; hook?.();
     if (state.failAfterStop) { const error = state.failAfterStop; state.failAfterStop = null; throw error; }
     if (state.cancelAfterStop) { state.cancelAfterStop = false; return false; }
@@ -85,7 +86,7 @@ function world(t, shared = null, handoffDeps = null) {
         setResidentToken(value) { if (state.refuseToken?.(value)) throw new Error('tmux failed'); state.tokenSets.push(value); this.residentToken = value; } });
       return { termId: '5' };
     },
-    getStartupDir: () => state.startupDir || directory, restart, confirmStopped: async (id, options) => state.mainConfirmStopped?.(id, options), stopPane: async (id, { beforeSignal, onSignal } = {}) => {
+    getStartupDir: () => state.startupDir || directory, restart, pendingStop: token => state.ledger.pending().find(([, owner]) => owner === token)?.[0] || null, confirmStopped: async (id, options) => state.mainConfirmStopped?.(id, options), stopPane: async (id, { beforeSignal, onSignal } = {}) => {
       if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); }
       if (state.mainStopPane) return state.mainStopPane(id, { beforeSignal, onSignal });
       await state.onStopPane?.();
@@ -2582,21 +2583,24 @@ test('#839 A37: 消えたペインの回収で会話 ID が分かったら、そ
 
 // ─── 旧 AI を終了する直前の関門 ───
 // 本体（main.js）の stopPane・控えのある停止・killPaneConfirmed を実物のままつなぐ。tmux への指示と照会、プロセス表とシグナルだけが偽物。
-function holdOnTmux(w) {
+function holdOnTmux(w, { carry = false, present = true } = {}) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const kills = []; const signals = [];
-  const tmux = { present: true, onHasPane: null };
-  const pane = w.panes.get('5');
-  Object.assign(pane, { paneId: '%1', pid: SHELL, exit() {}, holder: { server: { pid: 9, startTime: 1 }, hasPane: async () => { await tmux.onHasPane?.(); return tmux.present; },
-    run: async () => { kills.push('%1'); tmux.present = false; }, killPaneConfirmed: TmuxHolder.prototype.killPaneConfirmed } });
+  const tmux = { present, onHasPane: null };
+  const pane = w.panes.get('5') || {};
+  const holder = { active: true, server: { pid: 9, startTime: 1 }, hasPane: async () => { await tmux.onHasPane?.(); return tmux.present; },
+    run: async () => { kills.push('%1'); tmux.present = false; }, killPaneConfirmed: TmuxHolder.prototype.killPaneConfirmed };
+  Object.assign(pane, { paneId: '%1', pid: SHELL, exit() {}, holder });
   let saved = null;
   const ledger = createResidentPaneStop({ processStartedAt: async () => { if (w.state.failStartedAt) throw new Error('ps failed'); return 'Fri Dec 18 09:00:00 2026'; }, save: records => {
     if (w.state.failLedger || w.state.failLedgerIf?.(records)) throw new Error('disk full');
     saved = JSON.stringify(records);
     writeStopRecords(w.directory, records);
   } });
-  ledger.load(readStopRecords(w.directory));
-  ledger.track('5', pane);
+  const records = readStopRecords(w.directory);
+  ledger.load(records);
+  if (carry) for (const record of records.panes) ledger.carry(record, restoredStopPane(record, () => holder));
+  if (w.panes.has('5')) ledger.track('5', pane);
   w.state.ledger = ledger;
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${w.state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
   const context = {
@@ -3805,7 +3809,7 @@ test('#839 A63: 印の項目が無い stops.json と terminatingToken の記録�
   const next = world(t, { directory: w.directory, panes: w.panes }, handoffDeps());
   const migrated = [];
   const settle = next.state.ledger.settleLegacy;
-  next.state.ledger.settleLegacy = tokens => { settle(tokens); migrated.push(...marksOf(next)); };
+  next.state.ledger.settleLegacy = (...args) => { settle(...args); migrated.push(...marksOf(next)); };
   next.state.snapshot = { ...idle(next.state.gen), externalWaiting: true };
   await define(next, 'claude');
   next.state.snapshot = null;
@@ -3882,7 +3886,7 @@ for (const [reason, failures] of [['cli-exited', 1], ['cli-missing', 3]]) {
     w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
     await define(w, 'codex', '変更');
     assert.equal(w.view().failures, failures);
-    assert.equal(w.view().reason, reason === 'cli-missing' ? reason : w.view().reason);
+    assert.ok(w.state.notes.some(note => note.reason === reason), `${reason} を通知する`);
   });
 }
 test('#839 A60: 一覧にある間に数えた終了は、そのあと一覧から外れたペインを手放すときに数え直さない', async t => {
@@ -3967,3 +3971,261 @@ test('#839 A69: 会話と関係の無いリンクがあっても、会話が無�
   assert.notEqual(w.view().conversationId, original.conversationId);
   assert.equal(w.view().failures, 0);
 });
+
+// ─── 同じペインで旧起動を手放すときの、起動の失敗の数え方 ───
+
+const reasons = w => w.state.notes.map(note => note.reason).filter(Boolean);
+// 旧 AI が入力待ちではない画面で動いていて、本体の restart をつないだ状態。
+async function beforeReplacing(t) {
+  const w = world(t);
+  const original = await boot(w);
+  wireMainRestart(w);
+  return { w, original, launched: w.state.written.length };
+}
+// 起動し直しの準備（プロセス表の照会）を待つ間に、旧 AI が自分で終了する。
+const exitWhilePreparing = (w, reason) => { w.state.hook = () => exitCli(w, reason); };
+
+test('#839 A60: 起動し直しの準備の間に旧 AI が自分で終了したら、同じペインで手放すときに 1 回数える', async t => {
+  const { w, launched } = await beforeReplacing(t);
+  exitWhilePreparing(w, 'cli-exited');
+  await define(w, 'claude', '変更');
+  assert.deepEqual([w.state.signals, w.state.written.length, w.view().failures], [[], launched + 1, 1]);
+  assert.deepEqual(reasons(w), ['cli-exited']);
+});
+
+test('#839 A60: 手放す旧起動の失敗で上限に達したら、持ち主を切り替えず代わりを起動しない。次の保存で数え直さず起動する', async t => {
+  const { w, original, launched } = await beforeReplacing(t);
+  exitWhilePreparing(w, 'cli-missing');
+  await define(w, 'claude', '変更');
+  await w.runtime.tick();
+  assert.deepEqual([w.view().failures, w.view().status, w.view().reason, w.state.written.length], [3, 'error', 'cli-missing', launched]);
+  assert.deepEqual([w.view().ownerToken, w.panes.get('5').residentToken], [original.token, original.token]);
+  assert.equal(w.launchFiles().length, 1, '候補の起動票は残さない');
+  await define(w, 'claude', 'さらに変更');
+  assert.deepEqual([w.view().failures, w.state.written.length], [0, launched + 1]);
+});
+
+test('#839 A60: 旧起動を数えたあと起動コマンドを書けず元の持ち主へ戻っても、旧起動を数え直さない', async t => {
+  const { w, original, launched } = await beforeReplacing(t);
+  const pane = w.panes.get('5');
+  const { write } = pane;
+  pane.write = () => { pane.write = write; throw new Error('write failed'); };
+  exitWhilePreparing(w, 'cli-exited');
+  await define(w, 'claude', '変更');
+  assert.deepEqual([w.view().failures, w.view().ownerToken], [2, original.token], '旧起動と、起動コマンドの失敗');
+  await w.runtime.tick();
+  assert.deepEqual([w.state.written.length, w.view().failures], [launched + 1, 2]);
+});
+
+test('#839 A60: 控えた配下の確認を指示なしで終え、旧 AI が自分で終了していたら、同じペインで手放すときに数える', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  const held = holdOnTmux(w);
+  // 前の停止で控えた配下（指示は送っておらず、もう居ない）。
+  held.ledger.carry({ id: '5', token: original.token, children: [[777, 'Fri Dec 18 10:00:00 2026']] }, w.panes.get('5'));
+  const launched = w.state.written.length;
+  duringList(w, () => exitCli(w, 'cli-exited'));
+  await define(w, 'claude', '変更');
+  assert.deepEqual([held.signals, w.state.written.length, w.view().failures], [[], launched + 1, 1]);
+  assert.ok(reasons(w).includes('cli-exited'));
+});
+
+for (const [reason, failures] of [['cli-exited', 1], ['cli-missing', 3]]) {
+  test(`#839 A60: 引き継ぎの候補の準備中に旧 AI が自分で終了して指示を送らない回も、${reason} を数える`, async t => {
+    const { w } = await ordinaryHandoff(t);
+    wireMainRestart(w);
+    const launched = w.state.written.length;
+    exitWhilePreparing(w, reason);
+    await w.runtime.tick();
+    assert.equal(w.state.hook, null, '停止の処理まで進んだ');
+    assert.deepEqual(w.state.signals, []);
+    assert.equal(w.view().failures, failures);
+    assert.ok(reasons(w).includes(reason));
+    if (failures < 3) return assert.equal(w.state.written.length, launched + 1, '候補を起動する');
+    assert.deepEqual([w.state.written.length, w.view().status], [launched, 'error']);
+    assert.deepEqual([stored(w).handoff, stored(w).handoffNotice], [undefined, 'failed'], '引き継ぎを終える');
+  });
+}
+
+test('#839 A60: 指示を送ったまま閉じたアプリの旧 AI は、開き直して手放すときに終了していても数えない', async t => {
+  const { w, held, pane, run } = await beforeStopping(t, '今の AI', '通常の起動し直し');
+  stayAlive(w, held, pane, '今の AI');
+  await run();
+  exitCli(w, 'cli-exited');
+  const next = await reopen(t, w, pane, '通常の起動し直し');
+  assert.deepEqual([next.state.written.length, next.view().failures], [1, 0]);
+});
+
+// ─── 終了の対象が無い起動し直し ───
+
+test('#839 A73: 終了の対象が無い回は、終了を始めた印を書かず、印の保存先へ書き込めなくても起動する', async t => {
+  const { w, original } = await waitingSwitch(t);
+  holdOnTmux(w);
+  wireMainRestart(w);
+  const launched = w.state.written.length;
+  const marked = [];
+  w.state.failLedgerIf = records => { if (records.marks?.length) marked.push(records.marks); return !!records.marks?.length; };
+  w.state.hook = () => { w.state.cli = false; };
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  assert.deepEqual([w.state.signals, marked, w.state.written.length], [[], [], launched + 1]);
+  assert.notEqual(w.view().ownerToken, original.token);
+});
+
+// ─── 停止の記録の持ち主 ───
+
+const OTHER_PANE_TOKEN = '99999999-9999-4999-8999-999999999999';
+const ownersOf = w => readStopRecords(w.directory).panes.map(pane => pane.token);
+// 開き直したアプリ。本体と同じく、保存した配下を控えに戻してから、残っている tmux のペインを扱う。
+async function reopenCarried(t, w, pane) {
+  await w.runtime.close();
+  if (pane) w.panes.set('5', pane); else w.panes.delete('5');
+  const next = world(t, { directory: w.directory, panes: w.panes });
+  const held = holdOnTmux(next, { carry: true, present: !!pane });
+  next.state.cli = true;
+  next.state.snapshot = { ...idle(next.state.gen), externalWaiting: true };
+  return { next, held };
+}
+for (const route of ['一覧外', '控えた配下']) {
+  for (const reopens of [1, 2]) {
+    test(`#839 A63・A74: ${route} × 配下だけが残る × 開き直し ${reopens} 回でも、終了を確かめるまで代わりを起動しない`, async t => {
+      let { w, original, held, pane, run } = await beforeStopping(t, route, '通常の起動し直し');
+      pane.residentToken = OTHER_PANE_TOKEN; // tmux の持ち主を元へ戻せなかったペイン。
+      stayAlive(w, held, pane, route);
+      await run();
+      assert.deepEqual([marksOf(w), ownersOf(w)], [[original.token], [original.token]]);
+      if (reopens === 2) {
+        // 停止の確認を再開する前に閉じる。
+        const first = await reopenCarried(t, w, pane);
+        assert.deepEqual(ownersOf(first.next), [original.token]);
+        w = first.next;
+      }
+      const { next, held: kept } = await reopenCarried(t, w, null);
+      next.state.unkillable = true;
+      next.state.stopTimeout = 20;
+      await define(next, 'claude');
+      await next.runtime.tick();
+      assert.ok(kept.signals.length > 0, '残った配下を終了する');
+      assert.deepEqual([next.state.written, ownersOf(next)], [[], [original.token]], '代わりを起動しない');
+      next.state.unkillable = false;
+      next.state.stopTimeout = 0;
+      next.state.snapshot = null;
+      for (let i = 0; i < 3 && !next.state.written.length; i++) await next.runtime.tick();
+      assert.deepEqual([next.state.written.length, ledgerPanes(next)], [1, []]);
+    });
+  }
+}
+
+// ─── 控えの会話がリンクの先にあり、別の作業フォルダに同じ ID の会話が残る回 ───
+
+for (const route of ['今の AI', '周期の監視', 'ペイン無し']) {
+  test(`#839 A75: 控えのフォルダの会話がリンクで、別のフォルダに同じ会話があっても、元の会話 ID で開く（${route}）`, { skip: process.platform === 'win32' }, async t => {
+    const { w, folder, original, held } = await waitingResume(t);
+    const target = conversationFile(w, folder, original.conversationId);
+    const moved = path.join(w.directory, 'moved-record');
+    const other = conversationFile(w, path.join(w.directory, 'other-folder'), original.conversationId);
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    fs.copyFileSync(target, other);
+    fs.renameSync(target, moved);
+    fs.symlinkSync(moved, target);
+    await driveMismatch(w, held, route === '周期の監視' ? '一覧外（周期の監視）' : route);
+    assertResumedIn(w, 'claude', original, folder);
+  });
+}
+
+// ─── 停止の記録を正しく読めなかったときの扱い ───
+
+const stopsFile = w => path.join(w.directory, 'resident-agents', 'stops.json');
+const BROKEN_RECORDS = [
+  ['壊れた JSON', '{'],
+  ['ルートが null', 'null'],
+  ['ルートが false', 'false'],
+  ['ルートが 0', '0'],
+  ['ルートが配列', '[]'],
+  ['marks が配列でない', JSON.stringify({ panes: [], handovers: [], marks: {} })],
+  ['検証を通らない行がある', JSON.stringify({ panes: [], handovers: [], marks: [{ token: OTHER }, null] })],
+  ['移行を終えていない', JSON.stringify({ panes: [], handovers: [], marks: [{ token: OTHER, id: '1' }], legacy: true })],
+];
+for (const [label, body] of BROKEN_RECORDS) {
+  test(`#839 停止の記録を正しく読めなかったときの扱い: ${label}は、移行が必要と読む`, async t => {
+    const w = world(t);
+    await boot(w);
+    writePrivate(stopsFile(w), body);
+    assert.equal(readStopRecords(w.directory).legacy, true);
+  });
+}
+test('#839 停止の記録を正しく読めなかったときの扱い: ファイルが無い回と、正しい形の回は、移行しない', async t => {
+  const w = world(t);
+  await boot(w);
+  fs.rmSync(stopsFile(w), { force: true });
+  assert.equal(readStopRecords(w.directory).legacy, false);
+  writePrivate(stopsFile(w), { panes: [], handovers: [], marks: [{ token: OTHER }] });
+  assert.equal(readStopRecords(w.directory).legacy, false);
+});
+test('#839 停止の記録を正しく読めなかったときの扱い: 移行の前に接続の記録を保存して閉じ、もう一度開いても、移行は残る', async t => {
+  const w = world(t);
+  await boot(w);
+  writePrivate(stopsFile(w), JSON.stringify({ panes: [], handovers: [], marks: [{ token: OTHER, id: '1' }, null] }));
+  const first = createResidentPaneStop({ save: records => writeStopRecords(w.directory, records) });
+  first.load(readStopRecords(w.directory));
+  assert.equal(first.rememberServer({ pid: 9, startTime: 1 }), true);
+  const records = readStopRecords(w.directory);
+  assert.deepEqual([records.legacy, records.marks.map(mark => mark.token)], [true, [OTHER]], '読めた印は落とさない');
+});
+// 定義のある 2 件目の常駐の運用記録を、読めない内容にする。
+const breakSecondRecord = w => writePrivate(path.join(w.directory, 'resident-agents', `${agentKey('two')}.json`), '{');
+const twoAgents = () => [agent(), { ...agent(), id: 'two', name: 'two' }];
+for (const [label, corrupt] of [['運用記録をすべて読めた回は、移行を終える', false], ['運用記録を読めなかった回のあとは、もう一度開いても移行を続ける', true]]) {
+  test(`#839 停止の記録を正しく読めなかったときの扱い: ${label}`, async t => {
+    const w = world(t);
+    const original = await boot(w);
+    await w.runtime.close();
+    w.files.save({ ...stored(w), handoff: { requestId: OTHER, previousConversationId: original.conversationId, startedAt: 0, phase: 'switching', candidateToken: OTHER, terminatingToken: original.token } });
+    writePrivate(stopsFile(w), '{');
+    if (corrupt) breakSecondRecord(w);
+    const next = world(t, { directory: w.directory, panes: w.panes }, handoffDeps());
+    // 起動し直しが済むと印は消えるため、移行した直後の保存内容を控える。
+    let settled;
+    const settle = next.state.ledger.settleLegacy;
+    next.state.ledger.settleLegacy = (...args) => { settle(...args); settled = readStopRecords(w.directory); };
+    await next.runtime.reconcile({ agents: twoAgents(), error: '' });
+    assert.deepEqual([settled.legacy, settled.marks.some(mark => mark.token === original.token)], [corrupt, true]);
+    assert.equal(readStopRecords(w.directory).legacy, corrupt, '閉じて開き直しても同じ扱い');
+
+  });
+}
+for (const [label, broken] of [['読めた', false], ['正しく読めなかった', true]]) {
+  test(`#839 停止の記録を正しく読めなかったときの扱い: 引き継ぎを停止で取りやめる（記録を${label}回）`, async t => {
+    const { w, original, held, run } = await beforeStopping(t, '一覧外', '引き継ぎ');
+    if (broken) held.ledger.load({ server: null, panes: [], handovers: [], marks: [], legacy: true });
+    w.state.failLedger = true;
+    let done;
+    held.tmux.onHasPane = async () => {
+      if (!stored(w).handoff?.terminatingToken || done) return;
+      w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
+      done = w.runtime.stop('one').catch(() => {});
+    };
+    await run();
+    await done;
+    assert.ok(done, '候補を保存したあとで割り込んだ');
+    assert.equal((stored(w).discardedTokens || []).includes(original.token), broken);
+  });
+}
+for (const [label, mayHaveStarted] of [['読めた', false], ['正しく読めなかった', true]]) {
+  test(`#839 停止の記録を正しく読めなかったときの扱い: 引き継ぎの取りやめと復旧の分岐（記録を${label}回）`, async () => {
+    const entry = () => ({ token: 'old', revision: 1, desired: agent(), record: { id: 'one', engine: 'claude', termId: '5',
+      handoff: { requestId: 'r', phase: 'switching', candidateToken: 'next', terminatingToken: 'old' } } });
+    const steps = createHandoffSteps({ deps: handoffDeps(), now: () => 0, screen: async () => null, isScreenCurrent: () => false,
+      publishSafe() {}, saveStrict() {}, current: () => true, start: async () => {}, maxFailures: 3, turns: { pending: () => null }, mayHaveStarted: () => mayHaveStarted });
+    const discarded = mayHaveStarted ? ['next', 'old'] : ['next'];
+    const changed = entry();
+    steps.abortForChange(changed);
+    assert.deepEqual(changed.record.discardedTokens, discarded);
+    const candidate = entry().record;
+    steps.abortForStop(entry(), candidate, { resume: false });
+    assert.deepEqual(candidate.discardedTokens, discarded);
+    const recovered = entry();
+    await steps.recover(recovered);
+    assert.equal(recovered.record.handoff === undefined, !mayHaveStarted, '指示を送っていないと確かめられる回だけ、ここで取りやめる');
+  });
+}

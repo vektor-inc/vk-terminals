@@ -56,12 +56,11 @@ function reportUnreadable(error, onUnreadable) {
   if (onUnreadable && !['ENOENT', 'ENOTDIR'].includes(error.code)) onUnreadable(error);
 }
 
-// リンクの先は読まない。先にファイルが有るか、有無を確かめられないときだけ知らせる（切れたリンクは、無いものとする）。
+// リンクの先は読まない。先に通常のファイルが有るか、確かめられないときだけ知らせる（切れたリンクと、ファイルでないものは、無いものとする）。
 async function reportLinkedFile(filePath, onUnreadable) {
   if (!onUnreadable) return;
   try {
-    await fs.promises.stat(filePath);
-    onUnreadable();
+    if ((await fs.promises.stat(filePath)).isFile()) onUnreadable();
   } catch (error) {
     reportUnreadable(error, onUnreadable);
   }
@@ -96,23 +95,36 @@ async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, 
     reportUnreadable(error, onUnreadable);
     return { ok: false, status: 404, error: 'conversation not found' };
   }
+  // cwd は指定どおりの名前と、シンボリックリンクを解決した実パスの両方で照らす（Claude Code が起動時に使うのはどちらかのため）。
+  const candidates = new Set();
+  if (cwd !== undefined) {
+    candidates.add(encodeClaudeProjectDirName(cwd));
+    try { candidates.add(encodeClaudeProjectDirName(await fs.promises.realpath(cwd))); } catch (_error) { /* cwd の実在確認は呼び出し側で済んでいる */ }
+  }
+  const isCandidate = (name) => [...candidates].some((encoded) => isSameClaudeProjectDirName(name, encoded));
+  // 作業フォルダに対応する置き場を確かめられなかったか。別の置き場の分は、下の folder-mismatch の判定に使わない。
+  let candidateUnreadable = false;
+  const reporterFor = (name) => onUnreadable && ((error) => {
+    if (isCandidate(name)) candidateUnreadable = true;
+    onUnreadable(error);
+  });
   // リンクの作業フォルダは会話の置き場にしない。この会話のファイルが先にあるものだけを知らせる。
   for (const entry of entries.filter((item) => item.isSymbolicLink())) {
-    await reportLinkedFile(path.join(projectsDir, entry.name, `${conversationId}.jsonl`), onUnreadable);
+    await reportLinkedFile(path.join(projectsDir, entry.name, `${conversationId}.jsonl`), reporterFor(entry.name));
   }
   const projectDirNames = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
   const holders = [];
   for (const name of projectDirNames) {
-    if (await isRegularFile(path.join(projectsDir, name, `${conversationId}.jsonl`), onUnreadable)) holders.push(name);
+    if (await isRegularFile(path.join(projectsDir, name, `${conversationId}.jsonl`), reporterFor(name))) holders.push(name);
   }
   if (holders.length === 0) return { ok: false, status: 404, error: 'conversation not found' };
   if (cwd === undefined) return { ok: true };
 
-  // cwd は指定どおりの名前と、シンボリックリンクを解決した実パスの両方で照らす（Claude Code が起動時に使うのはどちらかのため）。
-  const candidates = new Set([encodeClaudeProjectDirName(cwd)]);
-  try { candidates.add(encodeClaudeProjectDirName(await fs.promises.realpath(cwd))); } catch (_error) { /* cwd の実在確認は呼び出し側で済んでいる */ }
-  const matched = holders.some((name) => [...candidates].some((encoded) => isSameClaudeProjectDirName(name, encoded)));
-  if (!matched) return { ok: false, status: 409, error: 'conversation belongs to a different working directory' };
+  if (!holders.some(isCandidate)) {
+    // 作業フォルダの置き場を確かめられない間は、別の置き場にしか無いと決めない。
+    if (candidateUnreadable) return { ok: false, status: 404, error: 'conversation not found' };
+    return { ok: false, status: 409, error: 'conversation belongs to a different working directory' };
+  }
   return { ok: true };
 }
 

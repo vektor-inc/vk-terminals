@@ -19,27 +19,30 @@ const paneLocation = value => (value && /^%\d+$/.test(value.paneId) && positive(
  *
  * @returns {{server: object|null, panes: object[], handovers: object[], marks: object[], legacy: boolean}}
  *   server: 最後に接続した tmux サーバー。panes: 終了を確かめていない配下のあるペイン。handovers: 通常のペインへの引き渡しを終えていないもの。
- *   marks: 終了の指示を始めた起動（持ち主のトークンと、ペインの場所）。legacy: 印の項目が無い（変更前のアプリの保存か、読めない）。
+ *   marks: 終了の指示を始めた起動（持ち主のトークンと、ペインの場所）。legacy: 停止の記録を正しく読めていない（変更前のアプリの保存を含む）か、その移行を終えていない。
  */
 function readStopRecords(dataDirectory) {
-  let saved = null; let unreadable = false;
-  try { saved = readPrivateJson(recordsFile(dataDirectory), 1024 * 1024); }
+  let saved = null; let found = false; let unreadable = false;
+  try { saved = readPrivateJson(recordsFile(dataDirectory), 1024 * 1024); found = true; }
   catch (error) { if (error.code !== 'ENOENT') { unreadable = true; console.warn('Resident stop records:', error.message); } }
   const list = value => (Array.isArray(value) ? value : []);
+  const isMark = item => !!item && typeof item.token === 'string' && !!item.token;
+  // ファイルがあるのに形が合わない内容は、正しく読めたと扱わない。
+  const incomplete = found && (!saved || typeof saved !== 'object' || !Array.isArray(saved.marks) || !saved.marks.every(isMark) || saved.legacy === true);
   return {
     server: serverRecord(saved?.server),
     panes: list(saved?.panes).filter(item => item && /^\d+$/.test(item.id) && /^%\d+$/.test(item.paneId)
       && positive(item.pid) && Array.isArray(item.children) && item.children.length && item.children.every(child => Array.isArray(child) && positive(child[0]) && typeof child[1] === 'string')),
     handovers: list(saved?.handovers).filter(item => item && typeof item.token === 'string' && item.token)
       .map(item => ({ token: item.token, server: serverRecord(item.server), ...paneLocation(item) })),
-    marks: list(saved?.marks).filter(item => item && typeof item.token === 'string' && item.token),
-    legacy: unreadable || (!!saved && !Array.isArray(saved.marks)),
+    marks: list(saved?.marks).filter(isMark),
+    legacy: unreadable || incomplete,
   };
 }
 function writeStopRecords(dataDirectory, records) {
   const file = recordsFile(dataDirectory);
   privateDirectory(path.dirname(file));
-  if (records.server || records.panes.length || records.handovers.length || records.marks?.length) atomicWrite(file, JSON.stringify(records));
+  if (records.server || records.panes.length || records.handovers.length || records.marks?.length || records.legacy) atomicWrite(file, JSON.stringify(records));
   else fs.rmSync(file, { force: true });
 }
 
@@ -85,7 +88,8 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
   const handovers = new Map(); // 起動の持ち主のトークン → { server, paneId?, pid? }（そのペインがある場所）
   let server = null; // 最後に接続した tmux サーバー
   const marks = new Map(); // 終了の指示を始めた起動の持ち主のトークン → ペインの場所（保存しないものは null。指示を送った事実はメモリに残る）
-  let legacy = false; // 変更前の保存を読んだ。印へ移し終えるまで、印の項目を書かない。
+  let legacy = false; // 停止の記録を正しく読めていない。移行を終えるまで、その旨も保存する。
+  let migrated = false; // このアプリで移行を行った。
   const deferred = () => [...handovers].map(([token, place]) => ({ token, ...place }));
   // 保存・復元の対象にする配下。指示を 1 つも送らずに終わった停止で見つけた分（baseline に無いもの）は、メモリで追うだけにする。
   const kept = ({ children, baseline }) => [...children].filter(([pid]) => !baseline || baseline.has(pid));
@@ -96,7 +100,8 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       { id, paneId: item.pane.paneId, pid: item.pane.pid, server: item.pane.server || item.pane.holder?.server || null, token: item.token, children: kept(item) }
     )).filter(record => record.children.length),
     handovers: deferred(),
-    ...(legacy ? {} : { marks: [...marks].filter(([, place]) => place).map(([token, place]) => ({ token, ...place })) }),
+    marks: [...marks].filter(([, place]) => place).map(([token, place]) => ({ token, ...place })),
+    ...(legacy ? { legacy: true } : {}),
   });
   let saved = JSON.stringify(snapshot()); // 保存に成功した内容。
   let unsaved = false; // 直前の書き込みに失敗し、ファイルが控えより古い。
@@ -120,6 +125,8 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
     try { persist(); } catch (error) { item.baseline = baseline; undo(); throw error; }
   };
   const commitTargets = item => () => commit(item);
+  // 保存に使う持ち主。終了を確かめていない配下がある間は、控えた持ち主を tmux の値で書き換えない。
+  const ownerToken = (item, pane) => (item.children.size ? item.token : pane.residentToken || item.token);
   const forget = (id, item) => {
     if (panes.get(String(id)) !== item) return;
     panes.delete(String(id));
@@ -156,16 +163,29 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       const item = panes.get(String(id));
       const before = marks.get(token);
       marks.set(token, item ? { id: String(id), paneId: item.pane.paneId, pid: item.pane.pid, server: item.pane.server || item.pane.holder?.server || null } : before || null);
-      if (item) commit(item, () => (before === undefined ? marks.delete(token) : marks.set(token, before)));
+      if (!item) return;
+      // 配下の記録も、印と同じ持ち主で保存する（開き直したアプリは、この持ち主で停止を引き継ぐ）。
+      const owner = item.token;
+      item.token = token;
+      commit(item, () => {
+        item.token = owner;
+        if (before === undefined) marks.delete(token); else marks.set(token, before);
+      });
     },
     isStarted: token => marks.has(token),
+    /** 終了の指示を始めていないと確かめられないときは true（印があるか、停止の記録を正しく読めていない）。 */
+    mayHaveStarted: token => legacy || marks.has(token),
     /** 終了を確かめたか、新しい起動を採用した。保存した印は消し、指示を送った事実はアプリの実行中だけ残す。 */
     clearStarted(token) { if (marks.get(token)) { marks.set(token, null); persistQuietly(); } },
-    /** 変更前の保存を読んだときだけ、終了を始めた可能性のあるトークンを印にする（変更前と同じく、安全側に扱う）。 */
-    settleLegacy(tokens) {
-      if (!legacy) return;
+    /**
+     * 停止の記録を正しく読めていないときだけ、終了を始めた可能性のあるトークンを印にする（安全側に扱う）。
+     * complete（トークンをすべて集められた）のときに移行を終え、そうでなければ次の起動で続ける。
+     */
+    settleLegacy(tokens, complete = true) {
+      if (!legacy || migrated) return;
+      migrated = true;
       for (const token of tokens) if (token) marks.set(token, marks.get(token) || {});
-      legacy = false;
+      legacy = !complete;
       persistQuietly();
     },
     /** 書き込みに失敗したままの内容が無ければ true。 */
@@ -195,11 +215,11 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       if (!pane?.isTmuxPane) return;
       const key = String(id);
       const item = panes.get(key);
-      if (item?.pane === pane) { item.token = pane.residentToken || item.token; return; }
+      if (item?.pane === pane) { item.token = ownerToken(item, pane); return; }
       const carried = pane.paneId ? [...panes].find(([, other]) => other.pane.paneId === pane.paneId && other.pane.pid === pane.pid) : undefined;
       if (carried) panes.delete(carried[0]);
       const previous = carried?.[1] || item;
-      panes.set(key, { pane, token: pane.residentToken || carried?.[1].token || null, children: previous?.children || new Map(), baseline: previous?.baseline });
+      panes.set(key, { pane, token: previous ? ownerToken(previous, pane) : pane.residentToken || null, children: previous?.children || new Map(), baseline: previous?.baseline });
       if (carried) persistQuietly();
     },
     /** 前のアプリの記録を控えに戻す。 */
@@ -233,7 +253,7 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       const item = panes.get(String(id));
       if (!item) return;
       const { pane, children } = item;
-      item.token = pane.residentToken || item.token;
+      item.token = ownerToken(item, pane);
       const exists = () => pane.holder.hasPane(pane, { signal });
       const recorded = new Map(children);
       // この回に指示を送らなければ、保存の対象は呼ぶ前の控えのまま。
@@ -284,7 +304,6 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
     async stopRecorded(id, stopChildren) {
       const item = panes.get(String(id));
       if (!item?.children.size) return;
-      item.token = item.pane.residentToken || item.token;
       // この回に指示を送らなければ、保存の対象は呼ぶ前の控えのまま。
       item.baseline ||= new Map(item.children);
       try {

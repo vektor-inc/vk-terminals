@@ -465,7 +465,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const state = await searchConversation(engine, conversationId, folder);
     return { state, folder: state === 'missing' ? undefined : folder };
   }
-  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, termination = { stage: null, reason: null }, beforeTerminate, beforePaneStop, beforePaneRelease = () => true, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
+  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, termination = { stage: null, reason: null }, beforeTerminate, beforeOwnerSwitch = () => true, beforePaneStop, beforePaneRelease = () => true, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
     // 所有しているペインの起動し直しは、ペインが一覧にあるかによらず、旧 AI の終了を待つ起動。
     if (existingTermId && owners.has(existingTermId)) termination.stage = 'before-signal';
     const onSignal = () => markSignaled(termination);
@@ -556,10 +556,11 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       let prepared = false; // 起動の準備（本体の設定の用意と起動票の書き込み）を終えた。このあとの restart の例外は、旧 AI の終了の処理のもの。
       // 同じペインでの旧 AI の終了は、前の停止で控えた配下の終了と、今の AI の終了を合わせて 1 回と扱う。
       // 旧 AI へ最初の終了の指示を送る直前に、どちらの側から呼ばれても同じ確認を同じ順で通し、通ったあとは通し直さない。
-      const beforeStop = () => {
+      // willSignal が false なら、終了の対象が無く、起動の前の確認だけを行う。
+      const beforeStop = ({ willSignal = true } = {}) => {
         if (gatePassed) return true;
         if (!isCurrent() || !canRestart()) return false;
-        if (beforeTerminate && beforeTerminate({ resumeFolder }) !== true) return false;
+        if (beforeTerminate && beforeTerminate({ resumeFolder, willSignal }) !== true) return false;
         gatePassed = true;
         return true;
       };
@@ -591,10 +592,12 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         }, () => gatePassed || canRestart(), () => {
           if (termination.stage) termination.stage = 'confirmed';
           cliStopped = true;
+          if (previousOwner && beforeOwnerSwitch() !== true) return false;
           switched = true;
           if (p?.isTmuxPane) p.setResidentToken(token);
           own(termId, { token, file, id: agent.id, contextFile, accessPending });
           onPane(termId);
+          return true;
         }, beforeStop, onSignal);
         let restarted;
         if (recordedStop === 'deferred') restarted = isCurrent() ? 'deferred' : false;
@@ -603,6 +606,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           catch (error) { if (prepared && termination.stage === 'before-signal') termination.reason = 'stop-failed'; throw error; }
         }
         if (restarted === 'deferred') return { cancelled: true };
+        // 旧起動の失敗で上限に達した。起動コマンドは書いていない。
+        if (restarted === 'exhausted') return { exhausted: true };
         // 'cancelled': 旧 AI の終了のあとに、起動を取り消した（起動の失敗に数えない）。
         if (restarted === 'cancelled') termination.reason = 'cancelled';
         if (!restarted || restarted === 'cancelled') {

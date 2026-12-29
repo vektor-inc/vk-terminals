@@ -407,3 +407,19 @@ test('#839: ペインがもう無いときは、終了の指示の直前の確�
   assert.equal(await f.stopPane('1', { beforeSignal: () => false }), undefined);
   assert.deepEqual(f.calls, ['exit']);
 });
+
+test('#839 A63: 印を保存できなければ、配下の持ち主・印・保存の対象を呼ぶ前に戻し、後の保存に混ぜない', () => {
+  let saved = null; let fail = false;
+  const ledger = createResidentPaneStop({ save: records => { if (fail) throw new Error('disk full'); saved = JSON.parse(JSON.stringify(records)); } });
+  const pane = { isTmuxPane: true, paneId: '%1', pid: 100, residentToken: 'old' };
+  ledger.carry({ id: '5', token: 'old', children: [[200, 'x']] }, pane);
+  ledger.flush();
+  fail = true;
+  assert.throws(() => ledger.markStarted('5', 'new'), /disk full/);
+  assert.deepEqual([ledger.pending(), ledger.isStarted('new')], [[['5', 'old']], false]);
+  fail = false;
+  ledger.defer('other');
+  assert.deepEqual([saved.panes.map(item => item.token), saved.marks], [['old'], []]);
+  ledger.markStarted('5', 'new');
+  assert.deepEqual([saved.panes.map(item => item.token), saved.marks.map(item => item.token)], [['new'], ['new']]);
+});

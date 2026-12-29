@@ -42,7 +42,26 @@ const INPUT_FORMS = {
   '2 番目を選んでいる画面': [['  1. Yes, continue', '› 2. No, quit'], false],
   '操作案内のある画面': [['› 1. Continue', '', '  Press enter to continue'], false],
   '番号付きの複数行の入力文（区別できないため、確かめられていない）': [['› 1. 調べる', '  2. 直す'], false],
+  '過去の応答の番号の行と空行を挟んだ 1 行の入力文': [['• 次の手順です', '  2. 依存を入れる', '', '› 3. テストを足す'], true],
+  '過去の応答の番号の行と別の出力を挟んだ 1 行の入力文': [['  2. 依存を入れる', '• 完了しました', '› 3. テストを足す'], true],
+  '直前の番号の選択肢が隣り合い、3 番目を選んでいる画面': [['  2. Always approve', '› 3. No, quit'], false],
+  '直前の選択肢の説明を挟んで、次を選んでいる画面': [['  1. Yes, continue', '     Keeps the current settings', '› 2. No, quit'], false],
+  '空行を挟む選択肢の最後を選び、操作案内のある画面': [['  1. Sign in with ChatGPT', '', '› 2. Provide your own API key', '', '  Press enter to continue'], false],
 };
+test('A2: Codex のモデル行の無い画面では、空行を挟んで直前の選択肢があれば、確かめられていないと扱う', () => {
+  const lines = ['  1. Sign in with ChatGPT', '     Usage included', '', '› 2. Provide your own API key', '', ''];
+  const snapshot = { engine: 'codex', bracketedPaste: true, cursorY: 3, cursorX: lines[3].length, lines: lines.map(text => ({ text })) };
+  assert.notEqual(inputField(snapshot), null);
+  assert.equal(isInputAccepted(snapshot, 'codex'), false);
+});
+
+test('A2: Codex のモデル行より下の番号の行（会話名）は、選択肢と数えない', () => {
+  const lines = ['› 1. README を直してください', '', '  GPT-5 high · ~/work', '  2. 手順の整理', '  ← for agents'];
+  const snapshot = { engine: 'codex', bracketedPaste: true, cursorY: 0, cursorX: lines[0].length, lines: lines.map(text => ({ text })) };
+  assert.notEqual(inputField(snapshot), null);
+  assert.equal(isInputAccepted(snapshot, 'codex'), true);
+});
+
 for (const [label, [lines, expected]] of Object.entries(INPUT_FORMS)) {
   test(`A2: Codex の${label}は、${expected ? '入力欄' : '確かめられていない'}と扱う`, () => {
     const snapshot = numbered(lines);

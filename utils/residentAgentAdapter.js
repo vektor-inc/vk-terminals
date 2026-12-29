@@ -208,25 +208,54 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   const removeLinkedTickets = (agentId, previousToken, keep) => {
     for (const { file, token } of linkedTickets(agentId, previousToken, keep)) removeLaunchFiles(file, token);
   };
-  // ペインが指す起動票が、切り替えの途中の新しい起動票（previousToken あり）で、元の起動票も残っているときに、使う方を決める。
+  // 復元は次の順で進める。起動結果や起動票を読めない・不正なときは例外で保留し、何も変えない（「無い」と扱わない）。
+  //  (a) 起動票と起動結果を読む（無い・読めない／不正・有効） (b) 使う起動票を決める (c) 選んだ起動票を検証する
+  //  (d) tmux の持ち主を変える (e) 呼び出し側が、採用した記録を保存する (f) 不要になった起動票を片付ける（cleanup）
+  // 起動票の状態。開けない・形や持ち主が食い違うものは unreadable。
+  function ticketState(recordId, token) {
+    try {
+      const matched = matchLaunch(dataDirectory, recordId, token);
+      return matched ? { state: 'valid', matched } : { state: 'missing' };
+    } catch (error) { return { state: 'unreadable', error }; }
+  }
+  // 起動結果の状態。ファイルが無いときだけ missing。JSON の null などのオブジェクトでない値・持ち主や会話 ID の食い違いは unreadable。
+  function resultState({ file, token }) {
+    let value;
+    try { value = readPrivateJson(file + '.result'); }
+    catch (error) { return error.code === 'ENOENT' ? { state: 'missing' } : { state: 'unreadable', error }; }
+    const invalid = message => ({ state: 'unreadable', error: new Error(message) });
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid('Invalid resident result');
+    if (value.token !== token) return invalid('Resident result ownership mismatch');
+    if (value.conversationId && !isValidConversationId(value.conversationId)) return invalid('Invalid resident conversation');
+    return { state: 'valid', value };
+  }
+  // 引き継ぎに使う起動票と起動結果を確かめる。使えなければ例外。起動結果（無ければ null）と会話 ID を返す。
+  function inspectTicket(ticket) {
+    const { config } = ticket;
+    if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
+    const result = resultState(ticket);
+    if (result.state === 'unreadable') throw result.error;
+    const conversationId = result.value?.conversationId || config.conversationId || config.sessionId || null;
+    if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('Invalid resident conversation');
+    return { result: result.value || null, conversationId };
+  }
+  // ペインが指す起動票が、切り替えの途中の新しい起動票（previousToken あり）のときに、使う方を決める。
   //  - 起動結果がある: 新しい AI の起動まで進んでいた。新しい方を使う。
   //  - 起動結果が無い: 起動していない。元の起動票でペインと会話を引き継ぎ、持ち主を元へ戻して起動し直す。
-  // 起動結果・元の起動票を読めない・持ち主が食い違うときは、どちらにも決めず、例外で復元を保留する（「無い」と扱わない）。
-  // cleanup は、不要になる起動票の削除。引き継ぎが成功し、記録を保存できてから呼び出し側が実行する。
+  // 新旧の起動票と起動結果のどれかを読めないときは、どちらにも決めない。
   function resolvePreviousTicket(record, candidate) {
     const { previousToken } = candidate.config;
     if (!isValidConversationId(previousToken) || previousToken === candidate.token) return { candidate };
-    let result = null;
-    try { result = readPrivateJson(candidate.file + '.result'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const { result } = inspectTicket(candidate);
+    const original = matchLaunch(dataDirectory, record.id, previousToken);
     if (result) {
-      if (result.token !== candidate.token) throw new Error('Resident result ownership mismatch');
       return { candidate, cleanup: () => {
         removeLinkedTickets(record.id, previousToken, [candidate.token]);
         removeLaunchFiles(launchFile(dataDirectory, record.id, previousToken), previousToken);
       } };
     }
-    const original = matchLaunch(dataDirectory, record.id, previousToken);
     if (!original) return { candidate };
+    inspectTicket(original); // 持ち主を変える前に、引き継ぐ側を確かめる。
     let returned = true;
     try { const pane = getPty(candidate.id); if (pane?.isTmuxPane) pane.setResidentToken(original.token); }
     catch (error) { returned = false; console.warn('Resident token could not be restored:', error.message); }
@@ -236,14 +265,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       cleanup: returned ? () => removeLinkedTickets(record.id, previousToken) : null };
   }
   // 終了を確かめていない配下の控えは、起動票より先に調べる。控えがあり、起動票から引き継げないときは、停止の確認だけを引き継ぐ。
-  // retire は、不要になった起動票の削除を受け取る。記録の保存を待つ呼び出し側（ランタイム）が渡す。渡さなければ、その場で実行する。
-  async function restore(record, retire = task => task()) {
+  // 不要になった起動票があるときは、結果の cleanup で返す。結果を採用する呼び出し側が、採用した記録を保存できてから実行する。
+  // verifyOnly は、記録の持ち主のままのペインについて、プロセスの追跡の復元だけを行う（持ち主の変更・起動票の削除はしない）。
+  async function restore(record, { verifyOnly = false } = {}) {
     const token = record.ownerToken;
-    const held = isValidConversationId(token) ? pendingStop(token) : null;
-    if (!held) return restoreOwned(record, retire);
+    const held = !verifyOnly && isValidConversationId(token) ? pendingStop(token) : null;
+    if (!held) return restoreOwned(record, verifyOnly);
     if (getPty(held)) {
       try {
-        const restored = await restoreOwned(record, retire);
+        const restored = await restoreOwned(record, verifyOnly);
         if (restored) return restored;
       } catch (error) {
         if (error.reason === 'duplicate-panes') throw error;
@@ -253,7 +283,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     own(held, { token, file: launchFile(dataDirectory, record.id, token), id: record.id, unverified: true });
     return { token, termId: held, stopPending: true };
   }
-  async function restoreOwned(record, retire) {
+  async function restoreOwned(record, verifyOnly) {
     const candidates = [];
     const unverified = []; // 起動票の名前は合うのに、中身を確かめられないペイン。
     for (const [id, pane] of listPtys()) {
@@ -264,6 +294,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       } catch (error) { unverified.push({ id, token, file: launchFile(dataDirectory, record.id, token), unverified: true, error }); }
     }
     const claimed = [...candidates, ...unverified];
+    if (verifyOnly) {
+      if (claimed.length !== 1 || candidates.length !== 1 || candidates[0].token !== record.ownerToken) return null;
+      return restoreMatched(record, candidates[0]);
+    }
     if (claimed.length > 1) {
       // 曖昧なときは選ばず、全候補を保護・削除できるよう所有権だけ登録する。
       for (const c of claimed) own(c.id, { token: c.token, file: c.file, id: record.id, unverified: c.unverified });
@@ -281,8 +315,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       const resolved = resolvePreviousTicket(record, candidate);
       candidate = resolved.candidate;
       const restored = await restoreMatched(record, candidate);
-      if (resolved.cleanup) retire(resolved.cleanup);
-      return resolved.relaunch ? { ...restored, relaunch: true } : restored;
+      return { ...restored, ...(resolved.relaunch ? { relaunch: true } : {}), ...(resolved.cleanup ? { cleanup: resolved.cleanup } : {}) };
     } catch (error) {
       // 照合を保留したペインも、定義を削除したときに通常のペインへ戻せるよう、所有権は登録する。
       if (!owners.has(String(candidate.id))) own(candidate.id, { token: candidate.token, file: candidate.file, id: record.id, unverified: true });
@@ -291,25 +324,39 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       throw error;
     }
   }
+  // この常駐の起動票の名前にあるトークン。フォルダがまだ無ければ空。読めないときは例外。
+  function ticketTokens(agentId) {
+    let names;
+    try { names = fs.readdirSync(path.join(dataDirectory, 'resident-agents')); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw residentError('restore-failed', error.message); }
+    return names.map(name => TICKET_NAME.exec(name)).filter(match => match?.[1] === agentKey(agentId)).map(match => match[2]);
+  }
   // ペインの一覧（ptys）に無いときの結果。消えたと確かめられれば null、確かめられなければ例外（起動を保留する）。
+  // 調べるトークンは、記録・起動票の名前・起動票の previousToken から集め、起動票を読めるかに関係なく、すべて tmux を確かめる。
   async function restoreUnlisted(record) {
-    const token = record.ownerToken;
-    if (!isValidConversationId(token)) return null;
-    const find = ticketToken => {
-      try { return matchLaunch(dataDirectory, record.id, ticketToken); }
-      catch (error) { console.warn('Resident launch ticket:', error.message); return { token: ticketToken }; }
-    };
-    // 一覧から外れたまま tmux に残っているペイン。定義を削除したときに通常のペインへ戻せるよう、所有権だけ登録する。
-    // 切り替え・取り消しの途中で終了すると、tmux の持ち主は、記録の起動票の前後どちらかのことがある。
-    const matched = find(token);
-    const previousToken = matched?.config?.previousToken;
-    const related = [matched, isValidConversationId(previousToken) ? find(previousToken) : null, ...linkedTickets(record.id, token)];
-    for (const ticket of related.filter(Boolean)) {
-      const found = await locatePane({ token: ticket.token, server: ticket.config?.holderServer });
+    const handoff = record.handoff || {};
+    const tokens = new Set([record.ownerToken, record.restartToken, handoff.candidateToken, handoff.terminatingToken, handoff.rollbackToken,
+      ...(record.discardedTokens || []), ...ticketTokens(record.id)].filter(isValidConversationId));
+    let unreadable = null;
+    // 一覧から外れたまま tmux に残っているペインは、定義を削除したときに通常のペインへ戻せるよう、所有権だけ登録する。
+    for (const token of tokens) { // 起動票の previousToken は、走査の途中で足す。
+      const ticket = ticketState(record.id, token);
+      const config = ticket.matched?.config;
+      if (ticket.state === 'unreadable') {
+        console.warn('Resident launch ticket:', ticket.error.message);
+        unreadable ||= ticket.error;
+      } else if (isValidConversationId(config?.previousToken)) {
+        tokens.add(config.previousToken);
+        const result = resultState(ticket.matched);
+        if (result.state === 'unreadable') unreadable ||= result.error;
+      }
+      const found = await locatePane({ token, server: config?.holderServer });
       if (!found) continue;
-      own(found.termId, { token: ticket.token, file: launchFile(dataDirectory, record.id, ticket.token), id: record.id, unverified: true });
-      throw Object.assign(residentError('restore-failed', 'The resident pane is not listed'), { matchedToken: ticket.token });
+      own(found.termId, { token, file: launchFile(dataDirectory, record.id, token), id: record.id, unverified: true });
+      throw Object.assign(residentError('restore-failed', 'The resident pane is not listed'), { matchedToken: token });
     }
+    // 切り替えの途中（トークンが 2 つ以上）で読めないものがあると、調べていないトークンが無いと言えないため保留する。
+    if (unreadable && tokens.size > 1) throw residentError(unreadable.reason || 'restore-failed', unreadable.message);
     return null;
   }
   // そのペインがある tmux サーバーの識別情報を起動票へ控える。次の起動で、照会できないサーバーを見分ける。
@@ -342,13 +389,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     } catch (error) {
       console.warn('Resident lifecycle restoration:', error.message);
     }
-    let result;
-    try { result = readResult(restoredOwner); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (result && result.token !== record.ownerToken) throw new Error('Resident result ownership mismatch');
-    const conversationId = result?.conversationId || config.conversationId || config.sessionId || null;
+    const { result, conversationId } = inspectTicket(candidate);
+    if (result) restoredOwner.resultSeen = true;
     // 記録の会話 ID は、記録と起動票のエンジンが同じときだけ使う（切り替えの途中の記録は、別のエンジンの会話 ID を持つ）。
     const recorded = record.engine && record.engine !== config.engine ? null : record.conversationId;
-    if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('Invalid resident conversation');
     return { token: record.ownerToken, termId: record.termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '', agedDefinition: agedDefinitionOf(config),
       conversationId: config.engine === 'claude' ? config.conversationId || recorded || conversationId : conversationId, cwd: config.cwd || getPty(record.termId)?.cwd };
   }

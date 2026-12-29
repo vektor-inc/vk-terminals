@@ -871,6 +871,7 @@ test('#839: 切り替えの途中でアプリが終了し、新しい起動の�
   const restored = await next.adapter.restore({ ...stored(w), ownerToken: original.token });
   assert.equal(restored.token, candidate);
   assert.equal(restored.relaunch, undefined);
+  restored.cleanup(); // 片付けは、採用した記録を保存できてから呼び出し側が行う。
   assert.equal(next.launchFiles().length, 1);
   assert.equal(next.launchFiles()[0].endsWith(`-${candidate}.launch`), true);
 });
@@ -1146,5 +1147,32 @@ test('A5: 終了の指示の前の準備が失敗したら、状態を変えず�
   await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
   w.files.writeInstructions = write;
   assert.deepEqual([w.view().failures, w.view().status, w.view().reason], [0, 'running', '']);
+  assert.deepEqual(w.state.deferred.map(args => [args[0], args[3], args[4]]), [['restart', 'unknown', 'pre-stop-failed']]);
+});
+
+test('A5: 起動し直しの保存に失敗したら、シグナルを送らず数えず、見送りに固定コードを残す', async t => {
+  const w = world(t);
+  await boot(w);
+  failSaves(w, value => !!value.restartToken);
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.deepEqual(w.state.signals, []);
+  assert.deepEqual([w.view().failures, w.view().status, w.view().reason], [0, 'running', '']);
+  assert.deepEqual(w.state.deferred.map(args => [args[0], args[3], args[4]]), [['restart', 'unknown', 'pre-stop-failed']]);
+});
+
+test('A5: 終了の確認をやり直す周期の、終了の指示の前の失敗も、見送りに固定コードを残す', async t => {
+  const w = world(t);
+  await boot(w);
+  w.state.unkillable = true;
+  w.state.stopTimeout = 60;
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.equal(w.view().reason, 'pane-unconfirmed');
+  w.state.unkillable = false;
+  w.state.deferred.length = 0;
+  const signals = w.state.signals.length;
+  w.files.writeInstructions = () => { throw new Error('disk full'); };
+  await w.runtime.tick();
+  assert.equal(w.state.signals.length, signals);
+  assert.equal(w.view().failures, 0);
   assert.deepEqual(w.state.deferred.map(args => [args[0], args[3], args[4]]), [['restart', 'unknown', 'pre-stop-failed']]);
 });

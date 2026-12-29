@@ -2238,3 +2238,22 @@ for (const [label, probe, held] of [
     assert.equal(f.runtime.handoff.isHolding('1'), held);
   });
 }
+
+test('A8: 引き継ぎで終了を始めた CLI を復元したら、復旧が新しい起動を採用するまで道具を保留する', async () => {
+  const OLD = '88888888-8888-4888-8888-888888888888';
+  const f = fixture({ stored: switchingRecord({ terminatingToken: OLD }), overrides: { restore: async () => ({ token: OLD, termId: '1', engine: 'claude', conversationId: ORIGINAL, definitionHash: definitionHash(agent()), cwd: '/tmp' }) } });
+  const allowed = options => f.runtime.isPaneAccessAllowed({ residentId: 'one', ownerToken: OLD, termId: '1' }, options);
+  f.state.seen = 'reading';
+  f.state.percent = 10;
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  for (let cycle = 0; cycle < 3; cycle += 1) {
+    await tick(f.runtime);
+    assert.equal(allowed(), false);
+    assert.equal(allowed({ ignoreHold: true }), false, '接続情報の更新もしない');
+  }
+  assert.equal(f.calls.launches.length, 0, '復旧の判断を持ち越している');
+  f.state.seen = true;
+  await tick(f.runtime);
+  await tick(f.runtime);
+  assert.equal(f.calls.launches.length, 1, '確定したあと、起動し直す');
+});

@@ -268,24 +268,30 @@ else if (args[0] === 'app-server') {
       if (message.id === 2) { vanish(); process.stdout.write(JSON.stringify({ id: 2, result: { model: 'gpt-5', activePermissionProfile: { id: JSON.parse(args.find(a => a.startsWith('default_permissions=')).slice('default_permissions='.length)), extends: null }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never' } }) + '\\n'); }
     }
   });
-} else fs.writeFileSync(dir + '/main.json', JSON.stringify({ cwd: process.cwd() }));
+} else fs.writeFileSync(dir + '/main.json', JSON.stringify({ cwd: process.cwd(), command: process.argv[1], path: process.env.PATH }));
 `;
 
-async function launchResume(t, { engine, install, searchPath, vanish = false }) {
+async function launchResume(t, { engine, install, searchPath, vanish = false, resume = true, linked = false }) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-resume-cli-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const folder = path.join(dir, 'work');
   fs.mkdirSync(path.join(folder, 'bin'), { recursive: true });
+  // install: 'folder' は作業フォルダの bin、'root' は作業フォルダ直下、'outside' は作業フォルダの外の bin。
   if (install) {
-    const target = path.join(install === 'folder' ? folder : dir, 'bin');
+    const target = install === 'root' ? folder : path.join(install === 'folder' ? folder : dir, 'bin');
     fs.mkdirSync(target, { recursive: true });
-    fs.writeFileSync(path.join(target, engine), FAKE_RESUME_CLI, { mode: 0o755 });
+    const file = path.join(target, engine);
+    if (linked) {
+      const real = path.join(dir, 'real-cli');
+      fs.writeFileSync(real, FAKE_RESUME_CLI, { mode: 0o755 });
+      fs.symlinkSync(real, file);
+    } else fs.writeFileSync(file, FAKE_RESUME_CLI, { mode: 0o755 });
   }
   const file = path.join(dir, 'launch.json');
-  fs.writeFileSync(file, JSON.stringify({ engine, model: engine === 'codex' ? 'gpt-5.4' : '', instructionsFile: path.join(dir, 'role.md'), token: UUID, conversationId: null, sessionId: engine === 'claude' ? UUID : null, resumeFolder: folder }), { mode: 0o600 });
+  fs.writeFileSync(file, JSON.stringify({ engine, model: engine === 'codex' ? 'gpt-5.4' : '', instructionsFile: path.join(dir, 'role.md'), token: UUID, conversationId: null, sessionId: engine === 'claude' ? UUID : null, resumeFolder: resume ? folder : undefined }), { mode: 0o600 });
   fs.writeFileSync(path.join(dir, 'role.md'), 'role');
-  const PATH = [searchPath === 'relative' ? './bin' : path.join(dir, 'bin'), path.dirname(process.execPath)].join(path.delimiter);
-  const child = spawn(process.execPath, [RUNNER, file], { cwd: dir, env: { ...process.env, PATH, FAKE_DIR: dir, VANISH: vanish ? '1' : '' }, stdio: 'ignore' });
+  const PATH = [...(searchPath === undefined ? [path.join(dir, 'bin')] : [searchPath.replace('@BIN@', path.join(dir, 'bin'))]), path.dirname(process.execPath)].join(path.delimiter);
+  const child = spawn(process.execPath, [RUNNER, file], { cwd: resume ? dir : folder, env: { ...process.env, PATH, FAKE_DIR: dir, VANISH: vanish ? '1' : '' }, stdio: 'ignore' });
   t.after(() => child.kill('SIGKILL'));
   await new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve); });
   let main = null;
@@ -293,11 +299,24 @@ async function launchResume(t, { engine, install, searchPath, vanish = false }) 
   return { folder, main, result: JSON.parse(fs.readFileSync(file + '.result', 'utf8')) };
 }
 
-test('#839: 相対の PATH からだけ見つかる claude も、控えのフォルダで事前確認して起動する', { skip: process.platform === 'win32' }, async t => {
-  const { folder, main, result } = await launchResume(t, { engine: 'claude', install: 'folder', searchPath: 'relative' });
-  assert.equal(result.reason, 'cli-exited');
-  assert.equal(main.cwd, folder);
-});
+for (const engine of ['claude', 'codex']) {
+  for (const [searchPath, install] of [['', 'root'], ['.', 'root'], ['./bin', 'folder']]) {
+    for (const resume of [true, false]) {
+      test(`#839: PATH の要素「${searchPath}」だけから見つかる ${engine} は cli-missing（${resume ? '控えのフォルダ' : '現在のフォルダ'}）`, { skip: process.platform === 'win32' }, async t => {
+        const { main, result } = await launchResume(t, { engine, install, searchPath, resume });
+        assert.equal(main, null);
+        assert.equal(result.reason, 'cli-missing');
+      });
+    }
+  }
+  test(`#839: ${engine} は PATH の絶対パスのフォルダのシンボリックリンクから起動し、子の PATH は絶対パスの要素だけにする`, { skip: process.platform === 'win32' }, async t => {
+    const searchPath = ['', '.', './bin', path.join(os.tmpdir(), 'vk-none'), '@BIN@'].join(path.delimiter);
+    const { folder, main, result } = await launchResume(t, { engine, install: 'outside', linked: true, searchPath });
+    assert.equal(result.reason, 'cli-exited');
+    assert.equal(main.cwd, folder);
+    assert.ok(main.path.split(path.delimiter).every(item => path.isAbsolute(item)), main.path);
+  });
+}
 
 for (const engine of ['claude', 'codex']) {
   test(`#839: ${engine} の事前確認のあとに控えのフォルダが無くなったら、再試行できる起動の失敗にする`, { skip: process.platform === 'win32' }, async t => {

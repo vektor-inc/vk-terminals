@@ -1,6 +1,7 @@
 'use strict';
 // ペインにはこのランナーと 0600 の起動票のパスだけを渡す。
 const fs = require('node:fs');
+const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { listProcessTable } = require('./agentLifecycle');
 const { residentMessage } = require('./residentAgentErrors');
@@ -8,11 +9,32 @@ const { spawn, execFileSync } = require('node:child_process');
 const { atomicWrite, buildResidentArguments, codexPermissionArguments, isEnterableFolder, readPrivateJson } = require('./residentAgentFiles');
 const { isValidConversationId } = require('../renderer/claudeModel');
 
+/**
+ * CLI の実行ファイルは PATH の絶対パスのフォルダから探す。env の PATH を絶対パスの要素だけにして、
+ * name の実行できるファイルの絶対パスを返す。見つからなければ code が ENOENT の例外。
+ */
+function resolveCommand(name, env, platform = process.platform) {
+  const windows = platform === 'win32';
+  const key = (windows && Object.keys(env).find(item => item.toUpperCase() === 'PATH')) || 'PATH';
+  const folders = String(env[key] || '').split(path.delimiter).filter(folder => path.isAbsolute(folder));
+  env[key] = folders.join(path.delimiter);
+  // Windows では、拡張子の無い名前の起動と同じく .com と .exe を探す。
+  for (const folder of folders) for (const extension of windows ? ['.com', '.exe'] : ['']) {
+    const file = path.join(folder, name + extension);
+    try {
+      if (!fs.statSync(file).isFile()) continue;
+      fs.accessSync(file, fs.constants.X_OK);
+      return file;
+    } catch { /* このフォルダには無い。 */ }
+  }
+  throw Object.assign(new Error(`${name} was not found in PATH`), { code: 'ENOENT' });
+}
+
 /** 空の一時会話で、実際の権限と CLI が選ぶモデルを起動前に確かめる。 */
-function checkCodexLaunch({ cwd, permissionArguments, permissionProfile, env = process.env, timeout = 15000, grace = 3000, cleanupTimeout = 9000,
+function checkCodexLaunch({ command = 'codex', cwd, permissionArguments, permissionProfile, env = process.env, timeout = 15000, grace = 3000, cleanupTimeout = 9000,
   list = listProcessTable, kill = process.kill.bind(process) }) {
   return new Promise((resolve, reject) => {
-    const child = spawn('codex', ['app-server', ...permissionArguments], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(command, ['app-server', ...permissionArguments], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let buffer = '';
     let settled = false;
     let interrupted;
@@ -277,16 +299,17 @@ async function run(file) {
       if (!isEnterableFolder(cwd)) throw Object.assign(new Error('Resident resume folder is unavailable'), { reason: 'launch-failed' });
       env.PWD = cwd;
     }
-    // 相対の PATH から CLI を解決する環境でも本体の起動と同じになるよう、事前確認も同じフォルダで行う。
+    // 事前確認と本体の起動は、ここで 1 回だけ決めた同じ実行ファイルを使う。
+    const command = resolveCommand(config.engine, env);
     let supportsSnapshot = false;
-    if (config.engine === 'claude') supportsSnapshot = execFileSync('claude', ['--help'], { encoding: 'utf8', timeout: 10000, cwd }).includes('--system-prompt-snapshot');
+    if (config.engine === 'claude') supportsSnapshot = execFileSync(command, ['--help'], { encoding: 'utf8', timeout: 10000, cwd, env }).includes('--system-prompt-snapshot');
     const permissionProfile = config.engine === 'codex' ? 'vkt_resident_' + randomUUID().replace(/-/g, '') : undefined;
-    const checked = config.engine === 'codex' ? await checkCodexLaunch({ cwd, env,
+    const checked = config.engine === 'codex' ? await checkCodexLaunch({ command, cwd, env,
       permissionArguments: codexPermissionArguments({ instructionsFile: config.instructionsFile, permissionProfile }), permissionProfile }) : null;
     const defaultModel = config.engine === 'claude' ? 'default' : config.conversationId && !config.model ? checked.model : undefined;
     const args = buildResidentArguments({ ...config, supportsSnapshot, defaultModel, permissionProfile });
     save();
-    const child = spawn(config.engine, args, { stdio: 'inherit', env, cwd });
+    const child = spawn(command, args, { stdio: 'inherit', env, cwd });
     startTime.start();
     let timer;
     const poll = () => {
@@ -306,4 +329,4 @@ async function run(file) {
   } catch (error) { startTime.stop(); state.exited = true; state.reason = failureReason(error); state.error = residentMessage(state.reason, config.engine); persist.settleExit(); persist(); try { atomicWrite(file + '.log', error.message + '\n'); } catch { /* ログが書けなくても結果は書く。 */ } console.error(state.error); }
 }
 if (require.main === module) run(process.argv[2]).catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { checkCodexLaunch, ownedCodexConversation, keepStartTime, createPersist };
+module.exports = { resolveCommand, checkCodexLaunch, ownedCodexConversation, keepStartTime, createPersist };

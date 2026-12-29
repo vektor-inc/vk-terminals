@@ -115,8 +115,9 @@ function retryScreenDecision(snapshot, currentScreen, checkedAt) {
  * @param {Function} context.start ランタイムの start（戻り値 'ok' | 'failed' | 'cancelled' | undefined）
  * @param {number} context.maxFailures 起動の失敗の上限
  * @param {(agent: object) => string} [context.definitionHash] 定義の内容の識別値（復元した候補の起動票と、いまの定義を照合する）
+ * @param {(entry: object, agent: object) => boolean} [context.runsDefinition] 起動した AI の定義の内容が、指定の定義と同じか（預かった文の配達を始める条件）
  */
-function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryAccess = null, turns, restartHold = () => null, mayHaveStarted = () => false, isRestarting = () => false }) {
+function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryAccess = null, turns, restartHold = () => null, mayHaveStarted = () => false, isRestarting = () => false, runsDefinition = () => true }) {
   const eligible = entry => !!entry.desired && !entry.record.stopped && !!entry.record.termId && entry.record.status === 'running'
     && entry.liveConfirmed === true && !entry.needsRestart && entry.record.failures < maxFailures && !entry.restorePending && !isRestarting(entry);
   const human = {
@@ -706,10 +707,13 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     loadPending(entry);
     if (!entry.pendingItems?.length || entry.sendLock || pinned(entry)) return;
     if (entry.pendingItems.some(item => item.state === 'unknown')) return; // 届いたか確認できない文がある間は、あとの文も届けない（順序を保つ）。
+    // 最後に保存した定義で起動した AI へ届ける。定義の反映が済むまでは、キューに残す。
+    const definitionApplied = () => runsDefinition(entry, entry.desired);
+    if (!definitionApplied()) return;
     const revision = entry.revision;
     const item = entry.pendingItems[0];
     const snapshot = await screen(record.termId);
-    const stillQueued = () => current(entry, revision) && !record.handoff && !pinned(entry) && (entry.pendingItems || []).some(value => value.id === item.id && value.state !== 'unknown');
+    const stillQueued = () => current(entry, revision) && !record.handoff && !pinned(entry) && definitionApplied() && (entry.pendingItems || []).some(value => value.id === item.id && value.state !== 'unknown');
     if (!snapshot || !stillQueued() || entry.sendLock || !policy.canStopOriginal(snapshot, now())) return;
     try { deps.pending.setState(record.id, item.id, 'sending'); } catch (error) { console.warn('Resident handoff pending:', error.message); return; } // 状態を書けないときは送らない。
     entry.pendingItems = entry.pendingItems.map(value => (value.id === item.id ? { ...value, state: 'sending' } : value));
@@ -900,8 +904,9 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         if (entry.record.handoff?.phase === 'summarizing') entry.handoffCancel = entry.handoffCancel || 'input';
         return { ok: false, reason: 'requesting-summary', settled: entry.requestSettled || Promise.resolve('not-sent') };
       }
+      // 起動し直しの間の理由は、送信の予約や残った固定より先に返す。引き継ぎ中の理由は変えない。
+      if (isRestarting(entry) && !entry.record.handoff) return { ok: false, reason: 'restarting' };
       if (isHolding(entry)) return { ok: false, reason: 'holding' };
-      if (isRestarting(entry)) return { ok: false, reason: 'restarting' };
       const lock = acquireSend(entry);
       if (!lock) return { ok: false, reason: 'holding' };
       return { ok: true, release: () => { if (lock.release()) publishSafe(entry); } };

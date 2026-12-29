@@ -501,6 +501,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     // 旧 AI の終了がどの段階まで進んだか（stage）と、起動に至らなかった理由（reason）。アダプターと、この中の関門が書く。
     // stage が null のままなら、終了を待つ旧 AI が無い起動。
     const termination = { stage: null, reason: null, onSignal: () => signalEnding(entry, !!handoffRun) };
+    // この起動が始めた固定と、先行する起動の固定を引き継いだときの、引き継ぐ直前の確認の状態。
+    let ownHold = null;
+    let inheritedHold = null;
     // 起動へ至らなかった回の戻り値。旧 CLI がそのまま残った回と、終了を確かめた回を分ける。
     const notLaunched = () => (termination.stage === 'confirmed' ? 'old-cli-stopped' : undefined);
     const decide = () => {
@@ -544,7 +547,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       // 引き継ぎの起動と、元の会話へ戻す途中の起動は、引き継ぎの固定に任せる。
       if (!handoffRun && !entry.record.handoff && (replacing || entry.restartHold)) {
         const edited = entry.record.definitionHash !== '' && entry.record.definitionHash !== definitionHash(agent) && !entry.restrictionChanged;
+        const held = entry.restartHold;
+        inheritedHold = held ? { hold: held, token: held.token, liveAt: held.liveAt, lostSight: held.lostSight, commandWritten: held.commandWritten } : null;
         beginHold(entry, edited ? 'definition' : 'other');
+        if (!held) ownHold = entry.restartHold;
         publishSafe(entry);
       }
       if (!stopping || !willSignal || unlisted) return true; // 終了する CLI が無い・ペインが一覧に無いため、受け付けは止めない。
@@ -697,13 +703,39 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       entry.stoppingToken = null;
       entry.restarting = false;
       restoreEngine(); // 失敗以外の戻り（取り消し・回収）も、ここで戻す。
-      // 終了の指示を出せないまま終わり、元の AI が残っている回は、固定を解く（起動し直す印がある間は、固定を続ける）。
-      const released = !!entry.restartHold && !launched && !entry.needsRestart && !!entry.record.termId;
-      if (released) entry.restartHold = null;
+      const released = !launched && await settleUnsentHold(entry, termination, ownHold, inheritedHold);
       if (reverted || released) publishSafe(entry);
       entry.launchingToken = null;
       flushRetired(entry);
     }
+  }
+  // 固定中の起動の、最新の生存確認の結果を控える。確かめられなかった間は、固定を解かない。
+  function noteRestartLiveness(entry, token, live) {
+    const hold = entry.restartHold;
+    if (!hold || hold.token !== token) return;
+    hold.lostSight = live !== true;
+    if (hold.lostSight) hold.liveAt = null;
+  }
+  async function probeAlive(entry, token) {
+    try { return await alive({ ...entry.record, token }); } catch (error) { console.warn('Resident restart liveness:', error.message); return null; }
+  }
+  // 起動に至らず、終了の指示も送っていない回の固定の扱い。固定を解いたら true。
+  async function settleUnsentHold(entry, termination, ownHold, inheritedHold) {
+    if (termination.stage !== null && termination.stage !== 'before-signal') return false;
+    // 先行する起動の固定は解かない。その起動の AI が残っていれば、確認の状態を戻して確かめ続ける。
+    if (inheritedHold) {
+      const { hold, ...previous } = inheritedHold;
+      if (entry.restartHold === hold && previous.token && previous.token === entry.token) Object.assign(hold, previous);
+      return false;
+    }
+    // この回が始めた固定は、元の AI が残っていると確かめられたときだけ解く（起動し直す印がある間は、固定を続ける）。
+    if (!ownHold || entry.restartHold !== ownHold || entry.needsRestart || !entry.record.termId) return false;
+    const token = entry.token;
+    const live = await probeAlive(entry, token);
+    if (entry.restartHold !== ownHold || entry.token !== token) return false;
+    if (live === true) { entry.restartHold = null; return true; }
+    ownHold.token = token; // 確かめられるまで固定を続け、周期の確認で確かめる。
+    return false;
   }
   // 復元した CLI の画面の状態を取れなかった周期に、所有トークンと起動の世代を照合し直し、同じ CLI の状態（プロセスの追跡）の復元をやり直す。同じ CLI だと確かめられたときだけ true。
   async function reverify(entry) {
@@ -718,7 +750,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify,
     // 確定する候補の起動票のフォルダ。
     candidateFolder: (record, token) => readLaunchConversation({ id: record.id, token, termId: record.termId, engine: record.engine, record }).cwd }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
-    turns, restartHold, deliveryAccess, mayHaveStarted: token => stopMarks.mayHaveStarted(token),
+    turns, restartHold, deliveryAccess, runsDefinition, mayHaveStarted: token => stopMarks.mayHaveStarted(token),
     isRestarting: entry => restartHolds.isRestartHolding(entry, MAX_FAILURES) }) : null;
   function adopt(entry, restored) {
     if (restored.cleanup) retireLater(entry)(restored.cleanup); // 呼び出し側が、記録を保存してから実行する（flushRetired）。
@@ -815,7 +847,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 固定中の常駐の起動を確かめて、入力を戻す。画面の取得は調停のキューでは待たない。
   function checkRestartHold(entry) {
     const hold = entry.restartHold;
-    const release = () => { entry.restartHold = null; publishSafe(entry); };
     if (!restartHolds.isRestartHolding(entry, MAX_FAILURES) || !restartHolds.isRestartedAlive(entry)) {
       hold.liveAt = null;
       publishSafe(entry); // 固定の終了と、帯の段階の移り変わりを伝える（変化が無ければ何も送らない）。
@@ -823,16 +854,29 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     }
     hold.liveAt ??= now();
     publishSafe(entry);
-    if (now() - hold.since < restartHolds.MIN_HOLD_MS) return null;
-    if (now() - hold.liveAt >= restartHolds.SCREEN_FALLBACK_MS) { release(); return null; }
-    if (hold.checking) return null;
+    if (now() - hold.since < restartHolds.MIN_HOLD_MS || hold.checking) return null;
     hold.checking = true;
+    return releaseRestartHold(entry, hold, now() - hold.liveAt >= restartHolds.SCREEN_FALLBACK_MS)
+      .catch(error => console.warn('Resident restart screen:', error.message)).finally(() => { hold.checking = false; });
+  }
+  // 入力先が新しい AI だと、解除の直前に確かめて固定を解く。withoutScreen は、画面を判定できないまま待つ時間が過ぎた回。
+  async function releaseRestartHold(entry, hold, withoutScreen) {
     const { token } = hold;
     const { termId, engine } = entry.record;
-    return Promise.resolve().then(() => screen(termId)).then(snapshot => {
-      if (!closed && entry.restartHold === hold && hold.token === token && restartHolds.isRestartedAlive(entry)
-        && isInputOrChoiceShown(snapshot, engine)) release();
-    }).catch(error => console.warn('Resident restart screen:', error.message)).finally(() => { hold.checking = false; });
+    const same = () => !closed && entry.restartHold === hold && hold.token === token
+      && restartHolds.isRestartHolding(entry, MAX_FAILURES) && restartHolds.isRestartedAlive(entry);
+    let snapshot = null;
+    if (!withoutScreen) {
+      snapshot = await screen(termId);
+      if (!same() || !isInputOrChoiceShown(snapshot, engine)) return;
+    }
+    const live = await probeAlive(entry, token);
+    if (!same()) return;
+    noteRestartLiveness(entry, token, live);
+    // 画面を根拠にする回は、確かめている間に画面が変わっていれば解かない（次の回で確かめ直す）。
+    if (live !== true || (!withoutScreen && !isScreenCurrent(termId, snapshot))) return;
+    entry.restartHold = null;
+    publishSafe(entry);
   }
   // 所有権の再照合。失敗の例外はログに残すだけで、カードの理由・状態・失敗回数は変えない（最初の失敗で付いた理由を、復元できるまで保つ）。
   // false を返し、呼び出し側はその常駐の監視・起動へ進まない。
@@ -1324,11 +1368,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
             let live = null;
             try { live = await alive({ ...entry.record, token }); } catch (error) {
               // エンジンの切り替えを待つ間は、起動結果を読めないことだけでは止めず、生存不明として調停へ進む。終了してよいかは、画面の確認と終了の直前の判定が決める。
+              noteRestartLiveness(entry, token, null);
               if (!(error.residentUnreadableResult === true && entry.desired && entry.desired.engine !== entry.record.engine)) throw error;
               if (!entry.record.conversationId) entry.unsavedToken = token;
               console.warn('Resident liveness check:', error.message);
             }
             if (closed || !entry.desired || entry.record.stopped || entry.token !== token) return; // 確認の間に定義が無くなったら、結果を採用せず、手放す調停に任せる。
+            noteRestartLiveness(entry, token, live);
             if (live === false || live?.exited === true) {
               // 引き継ぎの新しい会話が終了したときは、起動の失敗に数えず、元の会話へ戻す。
               const handoffConsumed = steps ? steps.onLiveFailed(entry) : false;
@@ -1433,14 +1479,15 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       /** 起動し直しで端末への入力を固定しているか。 */
       isRestarting(termId) { const entry = this.byTermId(termId); return !!entry && restartHolds.isRestartHolding(entry, MAX_FAILURES); },
       /**
-       * 起動し直しの固定中の端末への入力の扱い。固定していない（引き継ぎの固定に任せる場合を含む）ときは null。
-       * @returns {'pass'|'drop'|'dock'|'overflow'|null}
+       * 起動し直しの固定中の端末への入力の扱い。固定していないときは null。引き継ぎの固定が残る間も、この扱いを先に使う。
+       * route が 'pass' のときは、data を端末へ書く。
+       * @returns {{route: 'pass'|'drop'|'dock'|'overflow', data?: string}|null}
        */
       restartInput(termId, data, options) {
         const entry = this.byTermId(termId);
-        if (!entry || !steps || !restartHolds.isRestartHolding(entry, MAX_FAILURES) || steps.isPinned(entry)) return null;
-        const route = restartHolds.restartInputRoute(entry, data, options);
-        return route === 'hold' ? steps.holdInput(entry, data, options) : route;
+        if (!entry || !steps || !restartHolds.isRestartHolding(entry, MAX_FAILURES)) return null;
+        const result = restartHolds.restartInputRoute(entry, data, options);
+        return result.route === 'hold' ? { route: steps.holdInput(entry, data, options) } : result;
       },
       noteUserInput(termId, data) { const entry = this.byTermId(termId); if (entry && steps) steps.noteUserInput(entry, data); },
       isHolding(termId) { const entry = this.byTermId(termId); return !!(entry && steps && steps.isHolding(entry)); },

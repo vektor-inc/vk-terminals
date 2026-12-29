@@ -4063,10 +4063,10 @@ ipcMain.on('terminal:input', (event, id, data, kind) => {
     // 常駐エージェントの起動し直し（#840）: シェルへ届けないように、信頼確認の自動 Enter の解除より前に行き先を決める（預かるだけの入力では解除しない）。
     const restart = residentRuntime?.handoff.restartInput(id, data, { paste: kind === 'paste' });
     if (restart) {
-      if (restart === 'dock') notifyResidentHeldInput(id);
-      if (restart === 'pass' && !launchInputQuiet.shouldDrop(id, data)) {
-        p.write(data);
-        if (isTerminalQueryReplyOnly(data) || isTerminalFocusNotificationOnly(data)) silentWriteRefresher.noteWrite(id);
+      if (restart.route === 'dock') notifyResidentHeldInput(id);
+      if (restart.route === 'pass' && !launchInputQuiet.shouldDrop(id, restart.data)) {
+        p.write(restart.data);
+        if (isTerminalQueryReplyOnly(restart.data) || isTerminalFocusNotificationOnly(restart.data)) silentWriteRefresher.noteWrite(id);
       }
       return;
     }

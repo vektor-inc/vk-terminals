@@ -13,16 +13,69 @@ const { createPaneSender, REASONS } = require('../utils/paneSend');
 
 const entry = () => ({ desired: { engine: 'claude' }, record: { stopped: false, failures: 0, status: 'running', engine: 'claude' }, token: 'new', liveConfirmed: true, needsRestart: false });
 
-test('固定中の端末への入力: 文字と Backspace は欄へ、Enter・制御キーは捨て、端末の返事は通し、通知は起動コマンドのあとだけ通す', () => {
+// 固定中の端末への入力の、受理する形・受理しない形と期待結果（#840）。
+// [説明, 入力, 画面が貼り付けと識別したか, 起動コマンドの前, 起動コマンドのあと]。'pass:x' は x を端末へ書く。
+const same = (name, data, expected) => [name, data, false, expected, expected];
+const BEL = '\x07';
+const ST = '\x1b\\';
+const COLOR = '\x1b]11;rgb:1e1e/1e1e/1e1e';
+const reply = (name, data) => same(name, data, `pass:${data}`);
+const notification = (name, data) => [name, data, false, 'drop', `pass:${data}`];
+const INPUT_TABLE = [
+  // 端末の問い合わせへの返事
+  reply('カーソル位置', '\x1b[12;1R'),
+  reply('カーソル位置（DEC 形式）', '\x1b[?12;1R'),
+  reply('モードの状態', '\x1b[?2004;1$y'),
+  reply('端末の状態', '\x1b[0n'),
+  reply('端末の属性 1', '\x1b[?1;2c'),
+  reply('端末の属性 2', '\x1b[>0;276;0c'),
+  reply('キーボードの方式', '\x1b[?0u'),
+  reply('色（BEL 終端）', `\x1b]10;rgb:ffff/ffff/ffff${BEL}`),
+  reply('色（ST 終端）', `${COLOR}${ST}`),
+  reply('返事が 2 つ', `\x1b[12;1R${COLOR}${ST}`),
+  // フォーカス・マウスの通知は、起動コマンドを書いたあとだけ通す
+  notification('フォーカス', '\x1b[I'),
+  notification('フォーカスが外れた', '\x1b[O'),
+  notification('マウス（SGR 形式）', '\x1b[<0;1;1M'),
+  notification('マウス（X10 形式）', '\x1b[M !!'),
+  // 返事と通知が 1 通にまとまったら、分けて判定する
+  ['返事と通知', '\x1b[I\x1b[12;1R', false, 'pass:\x1b[12;1R', 'pass:\x1b[I\x1b[12;1R'],
+  // 形の違う色の返事は、返事として扱わない
+  same('色の返事の形ではない文字列', `\x1b]10;abc${BEL}`, 'hold'),
+  same('色の返事の中の改行', `\x1b]10;rgb:ffff/ffff/ffff\nabc${BEL}`, 'hold'),
+  same('色の返事の終端なし', COLOR, 'hold'),
+  same('色の返事の後ろに文字', `${COLOR}${BEL}abc`, 'hold'),
+  same('返事の前に文字', 'abc\x1b[12;1R', 'hold'),
+  same('通知の形の中の改行', '\x1b[M\r\r\r', 'drop'),
+  // 利用者の入力
+  same('文字', 'a', 'hold'),
+  same('文字と Enter', 'echo a\r', 'hold'),
+  same('Backspace', '\x7f', 'hold'),
+  same('Enter', '\r', 'drop'),
+  same('Ctrl+C', '\x03', 'drop'),
+  same('Ctrl+D', '\x04', 'drop'),
+  same('Esc', '\x1b', 'drop'),
+  same('矢印', '\x1b[A', 'drop'),
+  same('空の入力', '', 'drop'),
+  // 画面が貼り付けと識別した入力は、形にかかわらず端末へ書かない
+  ['貼り付けた改行入りの文', 'a\nb', true, 'hold', 'hold'],
+  ['貼り付けた色の返事の形', `${COLOR}${BEL}`, true, 'hold', 'hold'],
+  ['貼り付けた色の返事の形と改行', `\x1b]10;\nabc\n${BEL}`, true, 'hold', 'hold'],
+  ['貼り付けたカーソル位置の形', '\x1b[12;1R', true, 'hold', 'hold'],
+  ['貼り付けた通知の形', '\x1b[I', true, 'hold', 'hold'],
+  ['貼り付けの印で囲まれた返事の形', `\x1b[200~${COLOR}${BEL}\x1b[201~`, false, 'hold', 'hold'],
+];
+
+test('固定中の端末への入力: 返事と通知は形まで確かめて通し、貼り付けは通さず、文字は欄へ預かる', () => {
   const held = entry();
   holds.beginRestartHold(held, 'exit', 0);
-  for (const data of ['a', 'ls -la', 'echo a\r', '\x7f']) assert.equal(holds.restartInputRoute(held, data), 'hold', JSON.stringify(data));
-  assert.equal(holds.restartInputRoute(held, 'a\nb', { paste: true }), 'hold');
-  for (const data of ['\r', '\x03', '\x04', '\x1b', '\x1b[A', '\x1b[D']) assert.equal(holds.restartInputRoute(held, data), 'drop', JSON.stringify(data));
-  for (const data of ['\x1b[12;1R', '\x1b[?1;2c']) assert.equal(holds.restartInputRoute(held, data), 'pass', JSON.stringify(data));
-  for (const data of ['\x1b[I', '\x1b[O', '\x1b[<0;1;1M']) assert.equal(holds.restartInputRoute(held, data), 'drop', JSON.stringify(data));
-  held.restartHold.commandWritten = true;
-  assert.equal(holds.restartInputRoute(held, '\x1b[I'), 'pass');
+  for (const [name, data, paste, before, after] of INPUT_TABLE) {
+    for (const [commandWritten, expected] of [[false, before], [true, after]]) {
+      held.restartHold.commandWritten = commandWritten;
+      const result = holds.restartInputRoute(held, data, { paste });
+      assert.equal(result.route === 'pass' ? `pass:${result.data}` : result.route, expected, `${name} / 起動コマンドの${commandWritten ? 'あと' : '前'}`);
+    }
+  }
 });
 
 test('自動の再試行は、固定を始めた時刻を保ち、起動の確認だけをやり直す', () => {
@@ -30,7 +83,7 @@ test('自動の再試行は、固定を始めた時刻を保ち、起動の確�
   holds.beginRestartHold(held, 'definition', 100);
   Object.assign(held.restartHold, { token: 'x', liveAt: 200, commandWritten: true });
   holds.beginRestartHold(held, 'exit', 5000);
-  assert.deepEqual(held.restartHold, { since: 100, cause: 'definition', token: null, liveAt: null, commandWritten: false, checking: false });
+  assert.deepEqual(held.restartHold, { since: 100, cause: 'definition', token: null, liveAt: null, lostSight: false, commandWritten: false, checking: false });
 });
 
 test('画面へ渡す値: 失敗の上限で固定を終え、切り替える前の会話が残るエンジンだけを渡す', () => {
@@ -57,6 +110,13 @@ test('帯の文言は、段階と理由で分ける', () => {
   assert.equal(model('restarting', 'other').text, T.otherText);
   assert.deepEqual([model('slow').title, model('slow').text, model('slow').kind], [T.slowTitle, T.slowText, 'progress']);
   assert.deepEqual([model('unconfirmed').title, model('unconfirmed').text, model('unconfirmed').kind], [T.unconfirmedTitle, T.unconfirmedText, 'unconfirmed']);
+});
+
+test('異常の表示でも固定がある間は、帯は段階の文（15 秒超・120 秒超）を出す', () => {
+  const T = View.RESTART_TEXT;
+  const model = stage => View.bandModel(restarting(stage, 'definition', { status: 'error', reason: 'pane-unconfirmed' }));
+  assert.deepEqual([model('slow').title, model('slow').text], [T.slowTitle, T.slowText]);
+  assert.deepEqual([model('unconfirmed').title, model('unconfirmed').text], [T.unconfirmedTitle, T.unconfirmedText]);
 });
 
 test('帯の優先順位: 停止・引き継ぎ中は起動し直しより優先し、起動し直しの間は引き継ぎの失敗の知らせを隠す', () => {

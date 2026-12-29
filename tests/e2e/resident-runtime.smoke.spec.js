@@ -37,9 +37,20 @@ fs.appendFileSync(path.join(process.env.HOME,'launches.jsonl'),JSON.stringify({e
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 function draw(text='') { const row=engine==='codex'?Math.max(2,(process.stdout.rows||24)-2):3; process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[H'+(engine==='claude'?'Claude Code':'OpenAI Codex')+(engine==='claude'?'\\x1b[2;1H────────────────────':'')+'\\x1b['+row+';1H'+(engine==='claude'?'❯':'›')+' '+(text || '\\x1b[2mAsk anything\\x1b[22m')+'\\r\\n────────────────────\\r\\n? for shortcuts\\x1b['+row+';'+(3+text.length)+'H'); }
 let shown=!fs.existsSync(path.join(process.env.HOME,'slow'));
-process.stdout.on('resize',()=>{ if(shown)draw(); });
+process.stdout.on('resize',()=>{ if(shown)draw(typed); });
 if(shown)draw(); else { const waiting=setInterval(()=>{ if(!fs.existsSync(path.join(process.env.HOME,'slow'))){clearInterval(waiting);shown=true;draw();} },100); }
-process.stdin.on('data',data=>{ fs.appendFileSync(path.join(process.env.HOME,'stdin.log'),data); if(data.includes(3))process.exit(0); if(data.toString().includes('kill-shell')) { const parent=Number(require('child_process').execFileSync('ps',['-p',String(process.ppid),'-o','ppid='],{encoding:'utf8'}).trim()); process.kill(parent,'SIGKILL'); } if(data.toString().includes('draft'))draw('draft'); if(data.toString().includes('clear'))draw(); });
+// 貼り付けた本文は入力欄に反映し、Enter で確定した文だけを起動（pid）ごとに記録する。
+let typed='', paste=null;
+function input(text) {
+  for (let at=0; at<text.length;) {
+    if (paste===null && text.startsWith('\\x1b[200~',at)) { paste=''; at+=6; continue; }
+    if (paste!==null && text.startsWith('\\x1b[201~',at)) { typed+=paste; paste=null; at+=6; draw(typed); continue; }
+    if (paste!==null) paste+=text[at];
+    else if (text[at]==='\\r' && typed) { fs.appendFileSync(path.join(process.env.HOME,'submitted.jsonl'),JSON.stringify({pid:process.pid,text:typed})+'\\n'); typed=''; draw(); }
+    at++;
+  }
+}
+process.stdin.on('data',data=>{ fs.appendFileSync(path.join(process.env.HOME,'stdin.log'),data); input(data.toString()); if(data.includes(3))process.exit(0); if(data.toString().includes('kill-shell')) { const parent=Number(require('child_process').execFileSync('ps',['-p',String(process.ppid),'-o','ppid='],{encoding:'utf8'}).trim()); process.kill(parent,'SIGKILL'); } if(data.toString().includes('draft'))draw('draft'); if(data.toString().includes('clear'))draw(); });
 setInterval(()=>{},1000);
 }}
 `;
@@ -304,6 +315,13 @@ for (const engine of ['claude', 'codex']) {
 }
 
 const received = home => { try { return fs.readFileSync(path.join(home, 'stdin.log'), 'utf8'); } catch { return ''; } };
+// Enter で確定した文を、何回目の起動の AI が受け取ったか（0 始まり）と組で返す。
+function submitted(home) {
+  let lines;
+  try { lines = fs.readFileSync(path.join(home, 'submitted.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; }
+  const pids = launches(home).map(item => item.pid);
+  return lines.map(line => [pids.indexOf(line.pid), line.text]);
+}
 async function startRestartScenario(engine) {
   const port = await getFreePort();
   const running = await launchAppAndWait({ port, prefix: 'resident-restart-input-', launchAi: true,
@@ -315,10 +333,11 @@ async function startRestartScenario(engine) {
 }
 const typeAtTerminal = async (win, data) => win.evaluate(([id, data]) => window.VKIpc.send('terminal:input', id, data), [(await states(win))[0].termId, data]);
 
-for (const engine of ['claude', 'codex']) {
+// 承認済みの送信（固定の間に「済んだら送る」）と、未承認の下書き（欄に残して、済んでから「送る」）を、エンジンごとに 1 つずつ確かめる。
+for (const [engine, approved] of [['claude', true], ['codex', false]]) {
   // @title 常駐エージェントの起動し直しの間の入力
-  // @check 起動し直す間に打った文と Enter はシェルへ届かず下の欄に残り、/api/send は 409、起動できたら欄の「送る」で届く。
-  test(`${engine}: 起動し直しの間の文字と Enter はシェルへ届かず、下の欄で預かる`, async () => {
+  // @check 起動し直す間に打った文と Enter はシェルへ届かず下の欄に残り、/api/send は 409。「済んだら送る」を押した文は起動できた AI に届き、押していない文は欄の「送る」まで届かない。
+  test(`${engine}: 起動し直しの間の文字と Enter はシェルへ届かず、下の欄で預かり、${approved ? '「済んだら送る」で届く' : '押さなければ欄に残る'}`, async () => {
     let running;
     try {
       running = await startRestartScenario(engine);
@@ -328,7 +347,7 @@ for (const engine of ['claude', 'codex']) {
       await ipc(win, 'save', { ...definition(engine), role: 'ROLE_BETA' });
       const band = win.locator('.resident-handoff-band');
       await expect(band.locator('.resident-handoff-title')).toHaveText('起動し直しています', { timeout: 20000 });
-      await expect(win.locator('.resident-card-status')).toHaveText('起動し直し中');
+      await expect(win.locator('.resident-card-status')).toHaveText('- 起動し直し中 -');
       await typeAtTerminal(win, 'touch leaked-file');
       await typeAtTerminal(win, '\r');
       await expect(win.locator('.resident-handoff-draft')).toHaveValue('touch leaked-file');
@@ -337,13 +356,20 @@ for (const engine of ['claude', 'codex']) {
       expect(response.status).toBe(409);
       expect((await response.json()).error).toBe('resident-restart-in-progress');
       await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(2);
+      if (approved) {
+        await win.getByRole('button', { name: '済んだら送る', exact: true }).click();
+        expect(submitted(tmpHome)).toEqual([]);
+      }
       fs.rmSync(slow);
       await expect(band).toBeHidden({ timeout: 15000 });
       expect(fs.existsSync(path.join(tmpHome, 'leaked-file'))).toBe(false);
-      expect(received(tmpHome)).not.toContain('touch leaked-file');
-      await expect(win.locator('.resident-handoff-draft')).toHaveValue('touch leaked-file');
-      await win.getByRole('button', { name: '送る', exact: true }).click();
-      await expect.poll(() => received(tmpHome), { timeout: 20000 }).toContain('touch leaked-file');
+      if (!approved) {
+        await expect(win.locator('.resident-handoff-draft')).toHaveValue('touch leaked-file');
+        expect(received(tmpHome)).not.toContain('touch leaked-file');
+        await win.getByRole('button', { name: '送る', exact: true }).click();
+      }
+      // 2 回目に起動した AI が、Enter で確定した文として 1 回だけ受け取る。
+      await expect.poll(() => submitted(tmpHome), { timeout: 30000 }).toEqual([[1, 'touch leaked-file']]);
     } finally { if (running) await closeApp(running); }
   });
 }

@@ -259,11 +259,12 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
     if (target === source.termId) return result('self-target');
     if (!getPty(target)) return { ...result('target-not-found'), message: `送信しませんでした。ペイン『${target}』は開いていません。VK Terminals の画面でペイン番号を確かめて、もう一度指定してください。` };
     if (!getPty(source.termId) || !sourceCurrent(source, resident)) return result(sourceChangedReason(resident));
-    if (resident) {
-      if (resident.source.inHandoff() === true) return result('source-handoff');
-      if (isResidentTarget(target) === true) return result('target-resident');
-    }
-    if (isTargetHeld(target)) return result(heldReason(target));
+    if (resident && resident.source.inHandoff() === true) return result('source-handoff');
+    // 起動し直しの間は、送り直せる理由を先に返す（常駐のペイン宛てを断る理由より先）。
+    const held = isTargetHeld(target);
+    if (held === 'restarting') return result('target-restarting');
+    if (resident && isResidentTarget(target) === true) return result('target-resident');
+    if (held) return result(heldReason(target));
     if (pending.has(target)) return result('delivery-pending');
     let bytes;
     try { bytes = resident ? Buffer.from(String(resident.text), 'utf8') : readFile(source.cwd, file); } catch (error) { return failFor(resident)(error.code === 'message-too-large' ? error.code : 'message-invalid'); }

@@ -98,7 +98,7 @@ function world(t, shared = null, handoffDeps = null) {
     locatePane: async ({ token }) => state.locate?.(token) || null,
     findConversation: async () => state.found || null,
     paneAccess: shared?.paneAccess || { available: () => false, issue() {}, revoke: token => state.revoked.push(token) } });
-  const runtime = createResidentRuntime({ files, ...adapter, stopMarks, log: { ...NO_DELIVERY_LOG, deferred: (...args) => { state.deferred.push(args); state.deliveryLog?.deferred(...args); }, resolved: (...args) => state.deliveryLog?.resolved(...args) }, ...(handoffDeps && !handoffDeps.realAlive ? { alive: async () => !state.exited } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
+  const runtime = createResidentRuntime({ files, ...adapter, stopMarks, log: { ...NO_DELIVERY_LOG, deferred: (...args) => { state.deferred.push(args); state.deliveryLog?.deferred(...args); }, resolved: (...args) => state.deliveryLog?.resolved(...args) }, ...(handoffDeps && !handoffDeps.realAlive ? { alive: async () => { state.onAlive?.(); return state.live === undefined ? !state.exited : state.live; } } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
     screen: async () => { state.screens++; await state.screenGate?.promise; return state.noScreen || state.screenAvailable?.() === false ? null : state.snapshot || idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
   adapter.setRuntime(runtime);
@@ -5450,4 +5450,182 @@ test('#840: 起動コマンドの前の Ctrl+C は、使い回すペインの起
   await run({ clearInput: true });
   assert.ok(plain.length > 0 && !plain.includes('\x03'));
   assert.deepEqual(writes, ['\x03', ...plain]);
+});
+
+// ─── 固定を解く条件と、固定の持ち主（#840） ───
+
+// 定義の保存で起動し直し、起動した AI を 1 回生存確認したところまで進める（固定はまだ解けていない）。
+async function verifying(t, deps = handoffDeps()) {
+  const f = await restartWorld(t, deps);
+  f.w.state.time = 1_000_000;
+  await define(f.w, 'claude', '変更');
+  f.w.state.time += 2000;
+  await f.w.runtime.tick();
+  assert.equal(f.w.runtime.handoff.isRestarting('5'), true);
+  return f;
+}
+const restartingNow = w => w.runtime.handoff.isRestarting('5');
+
+for (const [label, confirm] of [['周期の確認', w => w.runtime.tick()], ['解除の直前の確認', async () => {}]]) {
+  test(`#840: 生存を確かめたあと、${label}で確かめられなくなったら、10 秒たっても固定を解かない`, async t => {
+    const { w } = await verifying(t);
+    w.state.noScreen = true;
+    await w.runtime.pollRestartHolds(); // 10 秒の数え始め。
+    w.state.live = null;
+    await confirm(w);
+    w.state.time += 10_000;
+    await w.runtime.pollRestartHolds();
+    await w.runtime.pollRestartHolds();
+    assert.equal(restartingNow(w), true);
+    w.state.live = true; // 確かめられたら、そこから 10 秒で解く。
+    await w.runtime.tick();
+    await w.runtime.pollRestartHolds();
+    w.state.time += 10_000;
+    await w.runtime.pollRestartHolds();
+    assert.equal(restartingNow(w), false);
+  });
+}
+
+test('#840: 画面を根拠に解く回は、確かめている間に画面が変わったら解かず、次の回で確かめ直す', async t => {
+  const { w } = await verifying(t);
+  w.state.snapshot = idle(w.state.gen);
+  w.state.onAlive = () => { w.state.gen++; };
+  await w.runtime.pollRestartHolds();
+  assert.equal(restartingNow(w), true);
+  w.state.onAlive = null;
+  w.state.snapshot = idle(w.state.gen);
+  await w.runtime.pollRestartHolds();
+  assert.equal(restartingNow(w), false);
+});
+
+// 終了の指示の前に見送る起動し直し。
+// 画面の変化は終了の直前の確認の前に外れ、もう一方は確認を通って固定に触れたあとで見送る。
+const deferAfterGate = w => {
+  w.state.mainRestart = async (...args) => { args[7]({ willSignal: true }); w.state.mainRestart = null; return 'deferred'; };
+};
+const DEFERRALS = { '画面の変化で見送る': w => { w.state.hook = () => { w.state.gen++; }; }, '終了の直前の確認のあとで見送る': deferAfterGate };
+// 定義の起動し直しは進めず（画面を取れない）、残っている固定の確認だけを 10 秒の経路で進める。
+async function releaseWithoutScreen(w) {
+  w.state.screenAvailable = () => false;
+  w.state.time += 2000;
+  await w.runtime.tick();
+  await w.runtime.pollRestartHolds();
+  w.state.time += 10_000;
+  await w.runtime.pollRestartHolds();
+}
+for (const [label, deferNext] of Object.entries(DEFERRALS)) {
+  test(`#840: 続けて保存した起動し直しを${label}回は、先の起動の固定を解かず、先の起動の確認を続ける`, async t => {
+    const { w } = await restartWorld(t);
+    w.state.time = 1_000_000;
+    await define(w, 'claude', '変更');
+    const launched = w.state.restarts;
+    deferNext(w);
+    await define(w, 'claude', '再変更');
+    assert.equal(w.state.restarts - launched <= 1, true);
+    assert.equal(restartingNow(w), true);
+    await releaseWithoutScreen(w);
+    assert.equal(restartingNow(w), false, '先の起動を確かめられれば解ける');
+  });
+}
+
+test('#840: 見送った回が始めた固定は、元の AI の生存を確かめられるまで解かない', async t => {
+  const { w } = await restartWorld(t);
+  w.state.time = 1_000_000;
+  deferAfterGate(w);
+  w.state.live = null;
+  await define(w, 'claude', '変更');
+  assert.equal(restartingNow(w), true);
+  w.state.live = true;
+  await releaseWithoutScreen(w);
+  assert.equal(restartingNow(w), false);
+});
+
+test('#840: 見送った回が始めた固定は、元の AI の生存を確かめられたら、その場で解く', async t => {
+  const { w } = await restartWorld(t);
+  deferAfterGate(w);
+  await define(w, 'claude', '変更');
+  assert.equal(restartingNow(w), false);
+});
+
+test('#840: 画面が貼り付けと識別した入力と、形の違う端末の返事は、固定の間は PTY へ書かず下の欄へ預かる', async t => {
+  const { w, input } = await restartWorld(t);
+  w.state.afterStopHook = () => {
+    input.type('\x1b]10;\nabc\n\x07', 'paste');
+    input.type('\x1b]11;\nxyz\n\x07');
+  };
+  await define(w, 'claude', '変更');
+  assert.deepEqual(input.log.written, []);
+  assert.deepEqual(input.log.held, ['5', '5']);
+});
+
+test('#840: 引き継ぎの固定が残る間に起動し直しが始まっても、通知は PTY へ書かず、打鍵は信頼確認の自動 Enter を止めない', async t => {
+  const { w, input } = await restartWorld(t);
+  w.state.afterStopHook = () => {
+    const entry = w.runtime.handoff.byTermId('5');
+    entry.record.discardedTokens = ['33333333-3333-4333-8333-333333333333'];
+    input.type(FOCUS_IN);
+    input.type('abc');
+    delete entry.record.discardedTokens;
+  };
+  await define(w, 'claude', '変更');
+  assert.deepEqual(input.log.written, []);
+  assert.deepEqual(input.log.disarmed, []);
+  assert.equal(takeHeld(w), 'abc');
+});
+
+test('#840: 起動し直しの間の送信の拒否は、残った予約や固定より「起動し直し中」を先に返し、引き継ぎ中の理由は変えない', async t => {
+  const { w } = await restartWorld(t, { ...handoffDeps(), realAlive: false });
+  const reservation = w.runtime.handoff.reserveSend('5');
+  assert.equal(reservation.ok, true);
+  w.state.exited = true;
+  w.state.cli = false;
+  w.state.screenAvailable = () => false;
+  w.state.failAfterStop = new Error('launch failed');
+  await w.runtime.tick(); // 送信の予約が残ったまま、自動の復旧が始まる。
+  assert.equal(restartingNow(w), true);
+  assert.equal(w.runtime.handoff.reserveSend('5').reason, 'restarting');
+  const entry = w.runtime.handoff.byTermId('5');
+  entry.record.handoff = { phase: 'switching', candidateToken: '33333333-3333-4333-8333-333333333333' };
+  assert.equal(w.runtime.handoff.reserveSend('5').reason, 'holding');
+});
+
+test('#840: 預かった文は、続けて保存した定義を反映した AI にだけ届ける', async t => {
+  const items = [];
+  const delivered = [];
+  const { w } = await restartWorld(t, { ...handoffDeps(), measure: async () => ({ percent: 10, source: 'test' }),
+    deliverText: async ({ record, text }) => { delivered.push([text, record.definitionHash]); return 'delivered'; },
+    pending: { setState() {}, list: () => items.slice(), add: (id, text) => { const item = { id: 'p1', text, state: 'queued' }; items.push(item); return { ok: true, item }; },
+      remove() { items.length = 0; } } });
+  w.state.time = 1_000_000;
+  await define(w, 'claude', '変更');
+  assert.equal(w.runtime.handoff.addPending('one', '依頼').ok, true);
+  w.state.screenAvailable = () => false; // 2 回目の保存の起動し直しは、いったん見送る。
+  await define(w, 'claude', '再変更');
+  w.state.time += 2000;
+  await w.runtime.tick(); // 先の起動の生存確認。
+  w.state.screenAvailable = undefined;
+  w.state.snapshot = idle(w.state.gen);
+  await w.runtime.pollRestartHolds(); // 2 秒の周期より先に、先の起動の固定が解ける。
+  assert.equal(restartingNow(w), false);
+  await w.runtime.tick(); // 配達より後に、2 回目の定義で起動し直す。
+  assert.deepEqual(delivered, []);
+  await releaseHold(w);
+  await w.runtime.tick();
+  assert.deepEqual(delivered, [['依頼', definitionHash(agent('再変更'))]]);
+});
+
+test('#840: 終了の指示のあと確かめられなければ異常で固定を続け、そこで停止すると固定も自動の起動し直しも止まる', async t => {
+  const { w } = await restartWorld(t);
+  w.state.unkillable = true;
+  w.state.stopTimeout = 100;
+  await define(w, 'claude', '変更');
+  assert.deepEqual([w.view().status, w.view().reason], ['error', 'pane-unconfirmed']);
+  assert.ok(w.view().restartHold);
+  assert.equal(restartingNow(w), true);
+  await w.runtime.stop('one');
+  assert.equal(restartingNow(w), false);
+  const restarts = w.state.restarts;
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assert.equal(w.state.restarts, restarts);
 });

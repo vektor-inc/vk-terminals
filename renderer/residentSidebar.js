@@ -124,7 +124,9 @@
   }
 
   // 停止・再開のどちらを出すか。停止は起動中・動作中、再開は停止確認中・停止中・異常のとき。
-  function toggleAction(key) {
+  // 起動し直しの固定中は、カードが異常でも停止を出す（帯が案内する停止と再開の手順を行えるように）。
+  function toggleAction(key, state = null) {
+    if (state?.restartHold && !state.stopped) return 'stop';
     if (key === 'stopping' || key === 'stopped' || key === 'error') return 'resume';
     return 'stop';
   }
@@ -330,7 +332,7 @@
       setAttr(entry.main, 'title', key === 'inactive' ? '' : `${agent.name}に相談ルームで話す`);
       setHidden(entry.toggle, key === 'inactive');
       if (key !== 'inactive') {
-        const action = toggleAction(key);
+        const action = toggleAction(key, state);
         const label = action === 'stop' ? '停止' : '再開';
         const text = operation ? (operation === 'stop' ? TEXT.stopping : TEXT.resuming) : label;
         setAttr(entry.toggle, 'data-action', action);
@@ -639,7 +641,7 @@
       if (!entry || !agent || view.operations.has(id) || entry.toggle.getAttribute('aria-disabled') === 'true') return;
       let model = modelOf(agent);
       if (model.operationBlocked) return;
-      let action = toggleAction(model.key);
+      let action = toggleAction(model.key, model.state);
       if (action === 'stop') {
         // 確認に使った状態（confirmKey）と裏作業の有無を控える。「停止する」のあとの最新の状態と比べ、影響が重いまま変わっていたら聞き直す。
         let asked = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
@@ -667,7 +669,7 @@
           entry = latest;
           model = modelOf(agent);
           if (model.operationBlocked) { settleFocus(); return; }
-          action = toggleAction(model.key);
+          action = toggleAction(model.key, model.state);
           if (action !== 'stop') { settleFocus(); return; }
           // 最新の状態が処理中・入力待ちで、状態（confirmKey）が変わったか、裏作業が新しく始まったときだけ、最新の文で聞き直す。軽くなった場合（処理中から待機中、裏作業が終わっただけなど）と名前だけの変更では聞き直さない。
           const now = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
@@ -851,7 +853,7 @@
       section,
       showPaneFromRoom(id) { view.cards.get(id)?.paneButton.click(); },
       focusCard(id) { const node = view.cards.get(id)?.main; if (!node || node.closest('[hidden], [inert]')) return false; node.focus(); return document.activeElement === node; },
-      resumeFromRoom(id) { const agent = latestAgent(id); if (agent && toggleAction(modelOf(agent).key) === 'resume') return onToggle(id); },
+      resumeFromRoom(id) { const agent = latestAgent(id); const model = agent && modelOf(agent); if (model && toggleAction(model.key, model.state) === 'resume') return onToggle(id); },
       load,
       render,
       applyChanged(state) { setState(state); if (view.loaded) render(); },

@@ -76,8 +76,8 @@ function world(t, shared = null, handoffDeps = null) {
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => state.processes || new Map(),
     locatePane: async ({ token }) => state.locate?.(token) || null,
     paneAccess: shared?.paneAccess || { available: () => false, issue() {}, revoke: token => state.revoked.push(token) } });
-  const runtime = createResidentRuntime({ files, ...adapter, log: { ...NO_DELIVERY_LOG, deferred: (...args) => state.deferred.push(args) }, ...(handoffDeps ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
-    screen: async () => { state.screens++; await state.screenGate?.promise; return state.snapshot || idle(state.gen); },
+  const runtime = createResidentRuntime({ files, ...adapter, log: { ...NO_DELIVERY_LOG, deferred: (...args) => state.deferred.push(args) }, ...(handoffDeps && !handoffDeps.realAlive ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
+    screen: async () => { state.screens++; await state.screenGate?.promise; return state.noScreen ? null : state.snapshot || idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
   adapter.setRuntime(runtime);
   const launchFiles = () => fs.readdirSync(path.join(directory, 'resident-agents')).filter(name => name.endsWith('.launch'));
@@ -1929,4 +1929,174 @@ test('#839: 会話 ID が記録にあれば、切り替えを待つ間に起動�
   await w.runtime.tick();
   assert.equal(w.view().engine, 'claude');
   assert.equal(stored(w).previousConversation.conversationId, CONVERSATION);
+});
+
+// ─── 前のエンジンの終了結果（A26）・消えたペインの会話 ID（A17） ───
+const SCREENS = [
+  ['画面を取れない', () => null],
+  ['応答中', engine => ({ ...screenOf(engine), externalWaiting: true })],
+  ['入力欄が空', engine => screenOf(engine)],
+];
+function showScreen(w, engine, make) {
+  const snapshot = make(engine);
+  w.state.noScreen = !snapshot;
+  w.state.snapshot = snapshot && { ...snapshot, gen: w.state.gen }; // 同じ世代の画面（終了の直前の確認を通る）。
+}
+function assertStarted(w, engine, original) {
+  assertResumed(w, engine, original);
+  assert.deepEqual([w.view().failures, w.view().reason, w.view().error], [0, '', '']);
+  assert.notEqual(w.view().status, 'error');
+}
+
+for (const [from, to] of ENGINES) {
+  for (const [screenName, make] of SCREENS) {
+    for (const reason of ['cli-missing', 'cli-exited']) {
+      test(`#839 A26: ${to} の終了結果（${reason}）が残ったまま定義を ${from} に戻して保存すると、失敗に数えず ${from} を起動する（${screenName}）`, async t => {
+        const w = world(t);
+        const original = await bootAs(w, from);
+        await define(w, to);
+        exitCli(w, reason);
+        showScreen(w, to, make);
+        await define(w, from);
+        await w.runtime.tick();
+        assertStarted(w, from, original);
+      });
+
+      test(`#839 A26: ${to} の終了結果（${reason}）が残ったまま ${from} に戻してアプリを開き直すと、失敗に数えず ${from} を起動する（${screenName}）`, async t => {
+        const w = world(t);
+        const original = await bootAs(w, from);
+        await define(w, to);
+        exitCli(w, reason);
+        await w.runtime.close();
+        const next = world(t, { directory: w.directory, panes: w.panes });
+        showScreen(next, to, make);
+        await define(next, from);
+        await next.runtime.tick();
+        assertStarted(next, from, original);
+      });
+    }
+  }
+}
+
+test('#839 A26: いまの定義と同じエンジンの cli-missing は、1回で上限になる', async t => {
+  const w = world(t);
+  await bootAs(w, 'claude');
+  await define(w, 'codex');
+  exitCli(w);
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  assert.deepEqual([w.view().failures, w.view().status, w.view().reason], [3, 'error', 'cli-missing']);
+});
+
+test('#839 A26: 引き継ぎの途中で閉じ、定義のエンジンを変えて開き直したときも、前のエンジンの終了結果は失敗に数えない', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  w.files.save({ ...stored(w), handoff: { phase: 'summarizing', requestId: ID, previousConversationId: original.conversationId, startedAt: Date.now() } });
+  await w.runtime.close();
+  exitCli(w);
+  const next = world(t, { directory: w.directory, panes: w.panes }, { realAlive: true });
+  next.state.noScreen = true;
+  await define(next, 'codex');
+  await next.runtime.tick();
+  assert.deepEqual([next.view().engine, next.view().failures, next.view().reason], ['codex', 0, '']);
+  assert.equal(stored(next).previousConversation.conversationId, original.conversationId);
+});
+
+for (const [label, gone] of [['ペインがある', false], ['ペインが消えた', true]]) {
+  test(`#839 A26: 所有権の復元に失敗している間に定義のエンジンを戻すと、復元後に前のエンジンの失敗回数を持ち越さない（${label}）`, async t => {
+    const w = world(t);
+    const original = await bootAs(w, 'claude');
+    await define(w, 'codex');
+    w.files.save({ ...stored(w), failures: 2 });
+    const token = w.view().ownerToken;
+    await w.runtime.close();
+    const panes = gone ? new Map() : w.panes;
+    const next = world(t, { directory: w.directory, panes });
+    const file = ticketPath(next, token);
+    const ticket = fs.readFileSync(file, 'utf8');
+    if (gone) next.state.locate = () => { throw new Error('tmux unavailable'); };
+    else fs.writeFileSync(file, '{');
+    next.state.noScreen = true;
+    await define(next, 'claude');
+    assert.equal(next.view().ownershipPending, true);
+    next.state.locate = null;
+    fs.writeFileSync(file, ticket);
+    await next.runtime.tick();
+    assert.equal(next.view().failures, 0);
+    showScreen(next, gone ? 'claude' : 'codex', engine => screenOf(engine)); // 旧 Codex の入力欄が空けば、終了して切り替える。
+    await next.runtime.tick();
+    assertStarted(next, 'claude', original);
+  });
+}
+
+// 会話 ID が起動結果にだけあり、保存に失敗したままペインが消え、定義を Codex に戻した状態。
+async function revertedUnsaved(t) {
+  const { w, codex } = await waitingForScreen(t);
+  failSaves(w, value => value.conversationId === CONVERSATION);
+  w.panes.delete('5');
+  await w.runtime.tick();
+  await w.runtime.tick();
+  await define(w, 'codex');
+  await w.runtime.tick();
+  assert.equal(stored(w).ownerToken, codex.token);
+  assert.equal(stored(w).conversationId, null);
+  await w.runtime.close();
+  return { w, codex };
+}
+
+test('#839 A17: 会話 ID を保存できないまま定義を戻してアプリを開き直しても、初回の復元で会話を回収する', async t => {
+  const { w } = await revertedUnsaved(t);
+  const next = world(t, { directory: w.directory, panes: new Map() });
+  await define(next, 'codex');
+  await next.runtime.tick();
+  assertResumed(next, 'codex', { conversationId: CONVERSATION });
+});
+
+test('#839 A17: 会話 ID を保存できないまま定義を戻してアプリを開き直し、復元をやり直しても会話を回収する', async t => {
+  const { w, codex } = await revertedUnsaved(t);
+  const next = world(t, { directory: w.directory, panes: new Map() });
+  next.state.locate = () => { throw new Error('tmux unavailable'); };
+  await define(next, 'codex');
+  assert.equal(next.view().ownershipPending, true);
+  assert.equal(stored(next).ownerToken, codex.token);
+  next.state.locate = null;
+  await next.runtime.tick();
+  await next.runtime.tick();
+  assertResumed(next, 'codex', { conversationId: CONVERSATION });
+});
+
+test('#839 A17: 開き直したあとも保存できない間は、起動結果を残して待ち、保存できてから同じ会話で起動する', async t => {
+  const { w, codex } = await revertedUnsaved(t);
+  const next = world(t, { directory: w.directory, panes: new Map() });
+  const restoreSave = failSaves(next, value => value.conversationId === CONVERSATION);
+  await define(next, 'codex');
+  await next.runtime.tick();
+  assert.equal(stored(next).ownerToken, codex.token);
+  assert.equal(fs.existsSync(codex.file), true);
+  restoreSave();
+  await next.runtime.tick();
+  await next.runtime.tick();
+  assertResumed(next, 'codex', { conversationId: CONVERSATION });
+});
+
+test('#839 A17: 切り替えと関係なくペインが消えても、起動結果にだけある会話 ID で起動し直す', async t => {
+  const w = world(t);
+  await bootCodexUnrecorded(w);
+  w.panes.delete('5');
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assertResumed(w, 'codex', { conversationId: CONVERSATION });
+});
+
+test('#839 A17: 切り替えと関係の無い消失は、起動結果を読めなくても待たせない', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  await w.runtime.tick();
+  fs.writeFileSync(codex.file, '{');
+  w.panes.delete('5');
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assert.notEqual(w.view().ownerToken, codex.token);
+  assert.equal(w.view().engine, 'codex');
+  assert.equal(w.view().termId, '5');
 });

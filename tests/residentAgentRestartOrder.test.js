@@ -75,6 +75,7 @@ function world(t, shared = null, handoffDeps = null) {
     getStartupDir: () => state.startupDir || directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => state.processes || new Map(),
     locatePane: async ({ token }) => state.locate?.(token) || null,
+    findConversation: async () => state.found || null,
     paneAccess: shared?.paneAccess || { available: () => false, issue() {}, revoke: token => state.revoked.push(token) } });
   const runtime = createResidentRuntime({ files, ...adapter, log: { ...NO_DELIVERY_LOG, deferred: (...args) => state.deferred.push(args) }, ...(handoffDeps && !handoffDeps.realAlive ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
     screen: async () => { state.screens++; await state.screenGate?.promise; return state.noScreen ? null : state.snapshot || idle(state.gen); },
@@ -1978,7 +1979,7 @@ for (const [from, to] of ENGINES) {
   }
 }
 
-// 起動の準備（会話の検索）の間に旧ペインが消える。検索が始まったあとにペインを外す。
+// 起動の準備の間（ペインの有無を確かめる前）に旧ペインが消える。作業フォルダを解決した直後にペインを外す。
 function loseDuringPreparation(t, w) {
   const realpath = fs.realpathSync;
   let armed = true;
@@ -1986,7 +1987,7 @@ function loseDuringPreparation(t, w) {
   t.after(restore);
   fs.realpathSync = (...args) => {
     const result = realpath(...args);
-    if (armed) { armed = false; restore(); queueMicrotask(() => w.panes.delete('5')); }
+    if (armed) { armed = false; restore(); w.panes.delete('5'); }
     return result;
   };
 }
@@ -2139,4 +2140,184 @@ test('#839 A17: 切り替えと関係の無い消失は、起動結果を読め�
   assert.notEqual(w.view().ownerToken, codex.token);
   assert.equal(w.view().engine, 'codex');
   assert.equal(w.view().termId, '5');
+});
+
+// ─── 起動の情報を手放す前の、最新の会話 ID の確認（A17） ───
+const OLD = '44444444-4444-4444-8444-444444444444';
+const NEW = '55555555-5555-4555-8555-555555555555';
+const RECORDS = [['記録に無い', null, false], ['メモリだけに古い ID', OLD, true], ['メモリだけに最新の ID', NEW, true], ['古い ID を保存済み', OLD, false], ['最新の ID を保存済み', NEW, false]];
+const RESULTS = ['最新の ID', 'ID なし', 'missing', 'unreadable'];
+const PATHS = ['周期の確認', '定義の保存からの起動', '起動の準備の間', '初回の復元', '復元の再試行'];
+function writeResult(codex, kind) {
+  if (kind === 'missing') { fs.rmSync(codex.file); return; }
+  if (kind === 'unreadable') { fs.writeFileSync(codex.file, '{'); return; }
+  fs.writeFileSync(codex.file, JSON.stringify({ token: codex.token, pid: 300, lstart: 'Fri Dec 18 10:00:00 2026', exited: false, ...(kind === '最新の ID' ? { conversationId: NEW } : {}) }));
+}
+// 持ち主が token の間に、最後に保存に成功した会話 ID を控える。
+function watchSaved(w, token) {
+  const seen = { id: stored(w).conversationId };
+  const save = w.files.save;
+  w.files.save = value => { const result = save(value); if (value.ownerToken === token) seen.id = value.conversationId; return result; };
+  return seen;
+}
+for (const [recordName, recorded, memoryOnly] of RECORDS) {
+  for (const result of RESULTS) {
+    for (const switching of [false, true]) {
+      for (const route of PATHS) {
+        const restarting = route === '初回の復元' || route === '復元の再試行';
+        if (restarting && memoryOnly) continue; // 開き直すとメモリの値は残らない（記録に無い場合と同じ）。
+        test(`#839 A17 表: ${recordName} × 起動結果 ${result} × ${switching ? '切り替え中' : '同じエンジン'} × ${route}`, async t => {
+          const w = world(t);
+          const codex = await bootCodexUnrecorded(w);
+          seedCodex(w, OLD); seedCodex(w, NEW);
+          const engine = switching ? 'claude' : 'codex';
+          if (switching) {
+            w.state.snapshot = { ...screenOf('codex'), externalWaiting: true };
+            await define(w, 'claude');
+          }
+          const allow = memoryOnly ? failSaves(w, value => value.conversationId === recorded) : () => {};
+          if (recorded) assert.equal(w.runtime.rememberConversation('one', codex.token, recorded), true);
+          allow();
+          writeResult(codex, result);
+          w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+          let target = w;
+          let seen;
+          if (restarting) {
+            await w.runtime.close();
+            target = world(t, { directory: w.directory, panes: new Map() });
+            seen = watchSaved(target, codex.token);
+            if (route === '復元の再試行') target.state.locate = () => { throw new Error('tmux unavailable'); };
+            await define(target, engine);
+            if (route === '復元の再試行') {
+              assert.equal(stored(target).ownerToken, codex.token);
+              target.state.locate = null;
+              await target.runtime.tick();
+            }
+          } else {
+            seen = watchSaved(w, codex.token);
+            if (route === '起動の準備の間') {
+              loseDuringPreparation(t, w);
+              await define(w, engine, '変更');
+              // 起動結果を読めない切り替えは、終了の準備へ進まず待つため、ここでペインを失う。
+              if (w.panes.has('5')) { w.panes.delete('5'); await w.runtime.tick(); }
+            } else {
+              w.panes.delete('5');
+              if (route === '周期の確認') await w.runtime.tick();
+              else await define(w, engine, '変更');
+            }
+          }
+          const latest = result === '最新の ID' ? NEW : recorded;
+          if (switching && result === 'unreadable' && !recorded) {
+            assert.equal(stored(target).ownerToken, codex.token, '手放さず待つ');
+            return;
+          }
+          assert.notEqual(stored(target).ownerToken, codex.token, '手放す');
+          assert.equal(seen.id, latest, '手放す前に保存した会話 ID');
+        });
+      }
+    }
+  }
+}
+
+test('#839 A17: 復元でメモリに取り込んだだけの会話 ID は保存済みとみなさず、保存できるまで手放さない', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  await w.runtime.close();
+  const next = world(t, { directory: w.directory, panes: w.panes });
+  next.state.processes = w.state.processes;
+  const allow = failSaves(next, value => value.conversationId === CONVERSATION);
+  await define(next, 'codex');
+  await next.runtime.tick();
+  w.panes.delete('5');
+  await next.runtime.tick();
+  await define(next, 'codex', '変更');
+  assert.equal(stored(next).ownerToken, codex.token);
+  assert.equal(fs.existsSync(codex.file), true);
+  allow();
+  await next.runtime.tick();
+  await next.runtime.tick();
+  assertResumed(next, 'codex', { conversationId: CONVERSATION });
+});
+
+test('#839 A17: 停止の前に取り直した会話 ID を、古い起動結果で上書きしない', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  seedCodex(w, NEW);
+  await w.runtime.tick();
+  w.state.found = NEW;
+  w.state.failStops = 1;
+  w.state.unkillable = true;
+  w.state.stopTimeout = 20;
+  await assert.rejects(w.runtime.stop('one'));
+  assert.equal(stored(w).conversationId, NEW);
+  const seen = watchSaved(w, codex.token);
+  w.panes.delete('5');
+  await w.runtime.tick();
+  assert.notEqual(stored(w).ownerToken, codex.token);
+  assert.equal(seen.id, NEW);
+});
+
+for (const [label, handoffOf] of [
+  ['取りやめた候補', token => ({ discardedTokens: [token] })],
+  ['確定していない候補', token => ({ handoff: { phase: 'switching', requestId: ID, previousConversationId: OLD, startedAt: Date.now(), candidateToken: token } })],
+]) {
+  test(`#839 A17: 引き継ぎの${label}の会話は、ペインが消えても元の会話の ID にしない`, async t => {
+    const w = world(t);
+    const codex = await bootCodexUnrecorded(w);
+    w.runtime.rememberConversation('one', codex.token, OLD);
+    seedCodex(w, OLD);
+    writeResult(codex, '最新の ID');
+    w.files.save({ ...stored(w), ...handoffOf(codex.token) });
+    await w.runtime.close();
+    const next = world(t, { directory: w.directory, panes: new Map() }, { realAlive: true });
+    const seen = watchSaved(next, codex.token);
+    await define(next, 'codex');
+    assert.notEqual(stored(next).ownerToken, codex.token);
+    assert.equal(seen.id, OLD);
+  });
+}
+
+test('#839 A17: Claude の起動結果にある起動時の ID で、通知で更新した会話 ID を上書きしない', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  const token = w.view().ownerToken;
+  writePrivate(ticketPath(w, token) + '.result', { token, pid: 300, exited: false, conversationId: original.conversationId });
+  w.seedConversation(NEW);
+  const allow = failSaves(w, value => value.conversationId === NEW);
+  w.adapter.rememberSession('5', NEW); // 通知は起動票にも書く。記録の保存は失敗する。
+  await w.runtime.close();
+  allow();
+  const next = world(t, { directory: w.directory, panes: new Map() });
+  await define(next, 'claude');
+  await next.runtime.tick();
+  assertResumed(next, 'claude', { conversationId: NEW });
+});
+
+// ─── 新しい会話になる起動は、控えのフォルダへ固定しない（A29） ───
+for (const gone of [false, true]) {
+  test(`#839 A29: 控えの会話が無くなっていたら、控えのフォルダへ固定せずに開く（${gone ? '新しいペイン' : 'いまのペイン'}）`, async t => {
+    const { w, folder, original } = await bootInFolder(t, 'claude');
+    await define(w, 'codex');
+    const other = fs.realpathSync(w.directory);
+    fs.rmSync(path.join(w.directory, 'claude', 'projects', encodeClaudeProjectDirName(folder), `${original.conversationId}.jsonl`));
+    if (gone) { await w.runtime.stop('one'); await w.runtime.resume('one'); } else w.panes.get('5').cwd = other;
+    await define(w, 'claude');
+    const ticket = readTicket(w, w.view().ownerToken);
+    assert.equal(ticket.engine, 'claude');
+    assert.equal(ticket.conversationId, null);
+    assert.equal(ticket.resumeFolder, undefined);
+    assert.equal(ticket.cwd, gone ? folder : other);
+  });
+}
+test('#839 A29: 控えの会話を一時的に確かめられないだけなら、控えのフォルダへの固定を保つ', { skip: process.getuid?.() === 0 }, async t => {
+  const { w, folder, original } = await bootInFolder(t, 'claude');
+  await define(w, 'codex');
+  const projects = path.join(w.directory, 'claude', 'projects');
+  fs.chmodSync(projects, 0o000);
+  t.after(() => fs.rmSync(w.directory, { recursive: true, force: true }));
+  w.panes.get('5').cwd = fs.realpathSync(w.directory);
+  await define(w, 'claude');
+  const ticket = readTicket(w, w.view().ownerToken);
+  fs.chmodSync(projects, 0o700);
+  assert.deepEqual([ticket.conversationId, ticket.resumeFolder, ticket.cwd], [original.conversationId, folder, folder]);
 });

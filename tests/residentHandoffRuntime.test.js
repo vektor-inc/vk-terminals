@@ -2257,3 +2257,23 @@ test('A8: 引き継ぎで終了を始めた CLI を復元したら、復旧が�
   await tick(f.runtime);
   assert.equal(f.calls.launches.length, 1, '確定したあと、起動し直す');
 });
+
+test('#839 A17: 引き継ぎの起動の準備でペインが消えても、起動の情報を手放す前に最新の会話 ID を保存する', async () => {
+  const latest = '55555555-5555-4555-8555-555555555555';
+  let saved; let released;
+  let records;
+  const f = await started({ engine: 'codex', overrides: {
+    readLaunchConversation: () => ({ state: 'valid', conversationId: latest, paneGone: true }),
+    launch: async request => {
+      if (!request.handoffFile) { request.onPane?.(request.termId || '1'); return { termId: request.termId || '1', conversationId: ORIGINAL }; }
+      released = request.beforePaneRelease();
+      saved = records.get('one').conversationId;
+      return { cancelled: true };
+    },
+  } });
+  records = f.records;
+  await tick(f.runtime);
+  f.state.summary = { ok: true, text: '決まったこと: A' };
+  await tick(f.runtime);
+  assert.deepEqual([released, saved], [true, latest]);
+});

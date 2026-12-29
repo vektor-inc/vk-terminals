@@ -31,11 +31,15 @@ const childId=crypto.randomUUID();const childFd=fs.openSync(path.join(dir,'rollo
 } else {
 const dir=path.join(process.env.HOME,'.claude/projects',process.cwd().replace(/[^a-zA-Z0-9]/g,'-'));fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,id+'.jsonl'),'{}');
 }
+// HOME に fail があれば起動に失敗し、slow があれば消えるまで画面を出さない。
+if (fs.existsSync(path.join(process.env.HOME,'fail'))) process.exit(1);
 fs.appendFileSync(path.join(process.env.HOME,'launches.jsonl'),JSON.stringify({engine,args,id,pid:process.pid,cwd:process.cwd()})+'\\n');
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 function draw(text='') { const row=engine==='codex'?Math.max(2,(process.stdout.rows||24)-2):3; process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[H'+(engine==='claude'?'Claude Code':'OpenAI Codex')+(engine==='claude'?'\\x1b[2;1H────────────────────':'')+'\\x1b['+row+';1H'+(engine==='claude'?'❯':'›')+' '+(text || '\\x1b[2mAsk anything\\x1b[22m')+'\\r\\n────────────────────\\r\\n? for shortcuts\\x1b['+row+';'+(3+text.length)+'H'); }
-process.stdout.on('resize',()=>draw());
-draw();process.stdin.on('data',data=>{ if(data.includes(3))process.exit(0); if(data.toString().includes('kill-shell')) { const parent=Number(require('child_process').execFileSync('ps',['-p',String(process.ppid),'-o','ppid='],{encoding:'utf8'}).trim()); process.kill(parent,'SIGKILL'); } if(data.toString().includes('draft'))draw('draft'); if(data.toString().includes('clear'))draw(); });
+let shown=!fs.existsSync(path.join(process.env.HOME,'slow'));
+process.stdout.on('resize',()=>{ if(shown)draw(); });
+if(shown)draw(); else { const waiting=setInterval(()=>{ if(!fs.existsSync(path.join(process.env.HOME,'slow'))){clearInterval(waiting);shown=true;draw();} },100); }
+process.stdin.on('data',data=>{ fs.appendFileSync(path.join(process.env.HOME,'stdin.log'),data); if(data.includes(3))process.exit(0); if(data.toString().includes('kill-shell')) { const parent=Number(require('child_process').execFileSync('ps',['-p',String(process.ppid),'-o','ppid='],{encoding:'utf8'}).trim()); process.kill(parent,'SIGKILL'); } if(data.toString().includes('draft'))draw('draft'); if(data.toString().includes('clear'))draw(); });
 setInterval(()=>{},1000);
 }}
 `;
@@ -298,3 +302,70 @@ for (const engine of ['claude', 'codex']) {
     } finally { if (running) await closeApp(running); }
   });
 }
+
+const received = home => { try { return fs.readFileSync(path.join(home, 'stdin.log'), 'utf8'); } catch { return ''; } };
+async function startRestartScenario(engine) {
+  const port = await getFreePort();
+  const running = await launchAppAndWait({ port, prefix: 'resident-restart-input-', launchAi: true,
+    env: { SHELL: '/bin/zsh' }, config: ({ tmpHome }) => ({ newPaneStartupDir: tmpHome }), seedHome: home => seed(home, engine) });
+  await expect.poll(() => launches(running.tmpHome).length, { timeout: 30000 }).toBe(1);
+  await expect.poll(async () => (await states(running.win))[0]?.conversationId, { timeout: 15000 }).toBe(launches(running.tmpHome)[0].id);
+  await running.win.locator('.resident-card-pane').click();
+  return { ...running, port };
+}
+const typeAtTerminal = async (win, data) => win.evaluate(([id, data]) => window.VKIpc.send('terminal:input', id, data), [(await states(win))[0].termId, data]);
+
+for (const engine of ['claude', 'codex']) {
+  // @title 常駐エージェントの起動し直しの間の入力
+  // @check 起動し直す間に打った文と Enter はシェルへ届かず下の欄に残り、/api/send は 409、起動できたら欄の「送る」で届く。
+  test(`${engine}: 起動し直しの間の文字と Enter はシェルへ届かず、下の欄で預かる`, async () => {
+    let running;
+    try {
+      running = await startRestartScenario(engine);
+      const { win, tmpHome, port } = running;
+      const slow = path.join(tmpHome, 'slow');
+      fs.writeFileSync(slow, ''); // 次に起動する偽 CLI は、このファイルがある間、画面を出さない。
+      await ipc(win, 'save', { ...definition(engine), role: 'ROLE_BETA' });
+      const band = win.locator('.resident-handoff-band');
+      await expect(band.locator('.resident-handoff-title')).toHaveText('起動し直しています', { timeout: 20000 });
+      await expect(win.locator('.resident-card-status')).toHaveText('起動し直し中');
+      await typeAtTerminal(win, 'touch leaked-file');
+      await typeAtTerminal(win, '\r');
+      await expect(win.locator('.resident-handoff-draft')).toHaveValue('touch leaked-file');
+      const termId = (await states(win))[0].termId;
+      const response = await fetch(`http://127.0.0.1:${port}/api/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ termId, input: 'touch leaked-file' }) });
+      expect(response.status).toBe(409);
+      expect((await response.json()).error).toBe('resident-restart-in-progress');
+      await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(2);
+      fs.rmSync(slow);
+      await expect(band).toBeHidden({ timeout: 15000 });
+      expect(fs.existsSync(path.join(tmpHome, 'leaked-file'))).toBe(false);
+      expect(received(tmpHome)).not.toContain('touch leaked-file');
+      await expect(win.locator('.resident-handoff-draft')).toHaveValue('touch leaked-file');
+      await win.getByRole('button', { name: '送る', exact: true }).click();
+      await expect.poll(() => received(tmpHome), { timeout: 20000 }).toContain('touch leaked-file');
+    } finally { if (running) await closeApp(running); }
+  });
+}
+
+// @title 常駐エージェントの起動し直しの失敗と入力
+// @check 3 回起動できず「異常」になったら帯に理由を出し、預かった文はシェルへ書かず、以後の端末への入力はシェルへ戻る。
+test('起動し直せず異常になったら、預かった文は欄に残り、端末への入力はシェルへ戻る', async () => {
+  let running;
+  try {
+    running = await startRestartScenario('claude');
+    const { win, tmpHome } = running;
+    const fail = path.join(tmpHome, 'fail');
+    fs.writeFileSync(fail, '');
+    await ipc(win, 'save', { ...definition('claude'), role: 'ROLE_BETA' });
+    const title = win.locator('.resident-handoff-band .resident-handoff-title');
+    await expect(title).toHaveText('起動し直しています', { timeout: 20000 });
+    await typeAtTerminal(win, 'touch leaked-file\r');
+    await expect(title).toHaveText('起動し直せませんでした', { timeout: 40000 });
+    expect(fs.existsSync(path.join(tmpHome, 'leaked-file'))).toBe(false);
+    await expect(win.locator('.resident-handoff-draft')).toHaveValue(/touch leaked-file/);
+    await typeAtTerminal(win, '\x03');
+    await typeAtTerminal(win, 'touch shell-is-back\r');
+    await expect.poll(() => fs.existsSync(path.join(tmpHome, 'shell-is-back')), { timeout: 15000 }).toBe(true);
+  } finally { if (running) await closeApp(running); }
+});

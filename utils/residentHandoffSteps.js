@@ -116,9 +116,9 @@ function retryScreenDecision(snapshot, currentScreen, checkedAt) {
  * @param {number} context.maxFailures 起動の失敗の上限
  * @param {(agent: object) => string} [context.definitionHash] 定義の内容の識別値（復元した候補の起動票と、いまの定義を照合する）
  */
-function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryAccess = null, turns, restartHold = () => null, mayHaveStarted = () => false }) {
+function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryAccess = null, turns, restartHold = () => null, mayHaveStarted = () => false, isRestarting = () => false }) {
   const eligible = entry => !!entry.desired && !entry.record.stopped && !!entry.record.termId && entry.record.status === 'running'
-    && entry.liveConfirmed === true && !entry.needsRestart && entry.record.failures < maxFailures && !entry.restorePending;
+    && entry.liveConfirmed === true && !entry.needsRestart && entry.record.failures < maxFailures && !entry.restorePending && !isRestarting(entry);
   const human = {
     mark: termId => { try { return deps.humanInput.mark(termId); } catch (_) { return null; } },
     changed: (termId, mark) => { try { return deps.humanInput.changedSince(termId, mark) === true; } catch (_) { return true; } },
@@ -173,7 +173,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     if (record.status === 'error') return verdict('error');
     // restarting: 起動し直しを進めている間は、終了する CLI（やその後のシェル）へ書かない。
     const starting = !record.termId ? 'no-pane' : record.status !== 'running' ? 'not-running' : entry.liveConfirmed !== true ? 'live-unconfirmed'
-      : entry.needsRestart ? 'restart-pending' : entry.restorePending ? 'restore-pending' : entry.restarting ? 'restarting' : null;
+      : entry.needsRestart ? 'restart-pending' : entry.restorePending ? 'restore-pending' : entry.restarting || isRestarting(entry) ? 'restarting' : null;
     if (starting) return verdict('starting', starting);
     if (record.handoff) return verdict('handoff', 'in-progress');
     if (entry.sendLock) return verdict('busy', 'send-lock');
@@ -901,6 +901,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         return { ok: false, reason: 'requesting-summary', settled: entry.requestSettled || Promise.resolve('not-sent') };
       }
       if (isHolding(entry)) return { ok: false, reason: 'holding' };
+      if (isRestarting(entry)) return { ok: false, reason: 'restarting' };
       const lock = acquireSend(entry);
       if (!lock) return { ok: false, reason: 'holding' };
       return { ok: true, release: () => { if (lock.release()) publishSafe(entry); } };
@@ -1010,7 +1011,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     },
     /** 利用者が引き継ぎ中に預ける文。段階 2/2 のときだけ預かる。 */
     addPending(entry, text) {
-      if (entry.record.handoff?.phase !== 'switching' && !pinned(entry)) return { ok: false, reason: 'not-switching' };
+      if (entry.record.handoff?.phase !== 'switching' && !pinned(entry) && !isRestarting(entry)) return { ok: false, reason: 'not-switching' };
       loadPending(entry);
       const result = deps.pending.add(entry.record.id, text);
       if (result.ok) { entry.pendingItems = [...(entry.pendingItems || []), result.item]; publishSafe(entry); }
@@ -1030,7 +1031,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       const record = entry.record;
       const checked = normalizeDeliveryText(text);
       if (!checked.ok) return { ok: false, reason: 'invalid' };
-      if (!entry.desired || record.stopped || !record.termId || record.status !== 'running' || entry.liveConfirmed !== true || entry.needsRestart) return { ok: false, reason: 'unavailable' };
+      if (!entry.desired || record.stopped || !record.termId || record.status !== 'running' || entry.liveConfirmed !== true || entry.needsRestart || isRestarting(entry)) return { ok: false, reason: 'unavailable' };
       if (record.handoff || pinned(entry)) return { ok: false, reason: 'handoff' };
       if (entry.sendLock) return { ok: false, reason: 'busy-sending' };
       const revision = entry.revision;

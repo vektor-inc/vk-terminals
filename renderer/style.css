@@ -2384,7 +2384,8 @@ button.sidebar-section-header:hover {
 .resident-handoff-band[data-kind="failed"] .resident-handoff-title,
 .resident-handoff-band[data-kind="halted"] .resident-handoff-title,
 .resident-handoff-band[data-kind="unconfirmed"] .resident-handoff-title {
-  color: #f85149;
+  /* 帯の下地の上で、文字のコントラスト比 4.5:1 を満たす赤。 */
+  color: #ffa198;
 }
 .resident-handoff-body {
   /* 本文だけを送り、操作ボタンと端末の入力欄を画面内に残す。 */
@@ -2412,6 +2413,10 @@ button.sidebar-section-header:hover {
 }
 .resident-handoff-title {
   font-weight: 700;
+}
+.resident-handoff-text {
+  /* 起動し直せなかった帯は、理由と元の会話の案内を改行で分ける。 */
+  white-space: pre-line;
 }
 .resident-handoff-stage {
   white-space: nowrap;

@@ -49,8 +49,8 @@ function world(t, shared = null, handoffDeps = null) {
   const stopMarks = Object.fromEntries(['markStarted', 'isStarted', 'mayHaveStarted', 'clearStarted', 'settleLegacy'].map(name => [name, (...args) => state.ledger[name](...args)]));
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
   // 本体の startResidents の restart と同じ順序。確認が通ったときだけ画面の識別値を更新する。
-  const restart = async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal) => {
-    if (state.mainRestart) return state.mainRestart(termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal);
+  const restart = async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal, options) => {
+    if (state.mainRestart) return state.mainRestart(termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal, options);
     if (!isCurrent()) return false;
     if (!canRestart()) return 'deferred';
     state.restarts++;
@@ -98,7 +98,7 @@ function world(t, shared = null, handoffDeps = null) {
     locatePane: async ({ token }) => state.locate?.(token) || null,
     findConversation: async () => state.found || null,
     paneAccess: shared?.paneAccess || { available: () => false, issue() {}, revoke: token => state.revoked.push(token) } });
-  const runtime = createResidentRuntime({ files, ...adapter, stopMarks, log: { ...NO_DELIVERY_LOG, deferred: (...args) => { state.deferred.push(args); state.deliveryLog?.deferred(...args); }, resolved: (...args) => state.deliveryLog?.resolved(...args) }, ...(handoffDeps && !handoffDeps.realAlive ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
+  const runtime = createResidentRuntime({ files, ...adapter, stopMarks, log: { ...NO_DELIVERY_LOG, deferred: (...args) => { state.deferred.push(args); state.deliveryLog?.deferred(...args); }, resolved: (...args) => state.deliveryLog?.resolved(...args) }, ...(handoffDeps && !handoffDeps.realAlive ? { alive: async () => !state.exited } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
     screen: async () => { state.screens++; await state.screenGate?.promise; return state.noScreen || state.screenAvailable?.() === false ? null : state.snapshot || idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
   adapter.setRuntime(runtime);
@@ -622,6 +622,9 @@ for (const draft of [false, true]) {
       await restored.runtime.tick();
       await restored.runtime.tick();
     }
+    // 起動し直しの固定が解けてから、引き継ぎの確認待ちを照合する（#840）。
+    await releaseHold(restored);
+    await restored.runtime.tick();
     assert.equal(restored.state.restarts, 1);
     assert.equal(restored.view().conversationId, original.conversationId);
     assert.equal(restored.files.read('one').handoffRequestPending, undefined, '新しい CLI の世代を照合し確認待ちを外す');
@@ -3036,8 +3039,13 @@ function wireMainRestart(w) {
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${w.state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
   const pane = w.panes.get('5');
   pane.pid = SHELL;
-  pane.write = data => { w.state.written.push(data.replace(/\r$/, '').replace(/^env -u TMUX -u TMUX_PANE /, '')); w.state.cli = true; };
+  pane.write = data => {
+    // 起動コマンドの前に書きかけを消す Ctrl+C は、起動ではないので分けて数える。
+    if (data === '\x03') { w.state.clears = (w.state.clears || 0) + 1; return; }
+    w.state.written.push(data.replace(/\r$/, '').replace(/^env -u TMUX -u TMUX_PANE /, '')); w.state.cli = true;
+  };
   const context = {
+    setTimeout, RESIDENT_CLEAR_INPUT_DELAY_MS: 1,
     ptys: w.panes, console, performance, STOP_GUARDED, RESTART_GUARDED: 'guarded', RESTART_HANDOVER_FAILED: 'handover-failed', LOG_PREFIX: '',
     restartAgentOperations: new Map(), restartTrustResponders: new Map(), paneCreationTrustWatchers: new Map(), shellStartupReadiness: new WeakMap(),
     claimPaneRestartSlot: () => ({ slot: null, release() {} }), stagePaneBackgroundWork: () => ({ options: {}, commit() {}, discard() {} }),
@@ -3244,7 +3252,7 @@ test('#839 A53: エンジンの切り替えを待つ間は、基準を超えて�
   w.state.snapshot = null;
   for (let i = 0; i < 3 && w.view().engine !== 'claude'; i++) await w.runtime.tick();
   assert.deepEqual([w.view().engine, w.view().conversationId], ['claude', original.conversationId]);
-  await w.runtime.tick();
+  await releaseHold(w); // 起動し直しの固定が解けるまで、引き継ぎは始めない（#840）。
   await w.runtime.tick();
   assert.equal(requests, 1, '切り替えのあとは、引き継ぎを始める');
 });
@@ -5256,3 +5264,190 @@ for (const [label, restoreFirst, leave] of [
     assert.deepEqual([fs.existsSync(ticket), fs.existsSync(codex.file)], [false, false]);
   });
 }
+
+// ─── 起動し直しの間の、端末への入力の固定（#840） ───
+
+const { createLaunchInputQuietWindow, isUnsolicitedTerminalNotification } = require('../utils/launchInputQuiet');
+const { containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly } = require('../utils/terminalUserInput');
+
+// 本体の terminal:input をそのまま動かす。ペインへ書いた文字・下の欄の知らせ・信頼確認の自動 Enter の解除を記録する。
+function terminalInput(w, termId = '5') {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const from = source.indexOf("ipcMain.on('terminal:input'");
+  assert.ok(from >= 0);
+  const log = { written: [], held: [], disarmed: [] };
+  w.panes.get(termId).write = data => log.written.push(data);
+  let handler;
+  vm.runInNewContext(source.slice(from, source.indexOf('\n});\n', from) + 4), {
+    ipcMain: { on: (channel, listener) => { handler = listener; } }, isInternalBrowserSender: () => true, ptys: w.panes, console, win: null,
+    get residentRuntime() { return w.runtime; }, notifyResidentHeldInput: id => log.held.push(id),
+    launchInputQuiet: createLaunchInputQuietWindow(), silentWriteRefresher: { noteWrite() {} }, userInputRevisions: { note() {} },
+    disarmTrustAutomationForUserInput: (id, data) => log.disarmed.push(data),
+    containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, isUnsolicitedTerminalNotification,
+  });
+  return { log, type: (data, kind) => handler({}, termId, data, kind) };
+}
+const FOCUS_IN = '\x1b[I';
+const CURSOR_REPLY = '\x1b[12;1R';
+const takeHeld = w => w.runtime.handoff.takeHeld('one').join('');
+// 起動した AI を生存確認で確かめ、固定を解くまで進める。
+async function releaseHold(w) {
+  w.state.time = (w.state.time || Date.now()) + 2000;
+  await w.runtime.tick();
+  w.state.snapshot = { ...idle(w.state.gen) };
+  await w.runtime.pollRestartHolds();
+}
+async function restartWorld(t, deps = handoffDeps()) {
+  const w = world(t, null, deps);
+  const original = await boot(w);
+  return { w, original, input: terminalInput(w) };
+}
+
+test('#840: 定義の保存で起動し直す間の文字と Enter は、PTY へ書かず下の欄へ預かり、起動できて入力欄が出たら端末へ戻る', async t => {
+  const { w, input } = await restartWorld(t);
+  input.type('a');
+  assert.deepEqual(input.log.written, ['a'], '起動し直す前は、そのまま届く');
+  input.log.written.length = 0; input.log.disarmed.length = 0;
+  w.state.afterStopHook = () => { // 旧 AI が終了し、起動コマンドを書く前（ペインはシェル）。
+    input.type('rm -rf build');
+    input.type('\r');
+    input.type('\x03');
+    input.type(FOCUS_IN);
+    input.type(CURSOR_REPLY);
+  };
+  await define(w, 'claude', '変更');
+  assert.deepEqual(input.log.written, [CURSOR_REPLY], '端末の問い合わせへの返事だけを通す');
+  assert.deepEqual(input.log.disarmed, [], '預かっただけの入力では、信頼確認の自動 Enter を止めない');
+  assert.deepEqual(input.log.held, ['5']);
+  assert.equal(w.view().restartHold.cause, 'definition');
+  input.type(' && ls'); // 起動コマンドを書いたあと、AI が入力を受け付ける前。
+  input.type('\r');
+  input.type(FOCUS_IN);
+  assert.deepEqual(input.log.written, [CURSOR_REPLY, FOCUS_IN], '起動コマンドのあとの通知は、新しい AI へ通す');
+  assert.equal(takeHeld(w), 'rm -rf build && ls', 'Enter は預からず、文字だけを欄へ渡す');
+  await releaseHold(w);
+  assert.equal(w.view().restartHold, undefined);
+  input.type('b');
+  assert.equal(input.log.written.at(-1), 'b');
+});
+
+test('#840: 画面を判定できないときは、AI が動いていると確かめてから 10 秒で戻す。始めて 1 秒以内には戻さない', async t => {
+  const { w } = await restartWorld(t);
+  w.state.time = 1_000_000;
+  await define(w, 'claude', '変更');
+  w.state.time += 100;
+  await w.runtime.tick(); // 生存確認。
+  w.state.snapshot = idle(w.state.gen);
+  await w.runtime.pollRestartHolds();
+  assert.equal(w.runtime.handoff.isRestarting('5'), true, '帯と固定は、最低 1 秒保つ');
+  w.state.noScreen = true;
+  w.state.time += 9_800;
+  await w.runtime.pollRestartHolds();
+  assert.equal(w.runtime.handoff.isRestarting('5'), true);
+  w.state.time += 200;
+  await w.runtime.pollRestartHolds();
+  assert.equal(w.runtime.handoff.isRestarting('5'), false);
+});
+
+test('#840: AI が動いたと確かめられなければ、15 秒で時間がかかっていること、120 秒で確認できないことを伝え、固定は続ける', async t => {
+  const { w } = await restartWorld(t);
+  w.state.time = 1_000_000;
+  await define(w, 'claude', '変更');
+  assert.equal(w.view().restartHold.stage, 'restarting');
+  for (const [at, stage] of [[15_000, 'slow'], [119_999, 'slow'], [120_000, 'unconfirmed']]) {
+    w.state.time = 1_000_000 + at;
+    await w.runtime.pollRestartHolds();
+    assert.equal(w.view().restartHold.stage, stage, String(at));
+  }
+  assert.equal(w.runtime.handoff.isRestarting('5'), true);
+});
+
+test('#840: 起動の失敗の自動の再試行の間は固定を続け、3 回失敗して異常になったら端末への入力を戻す。預かった文はシェルへ書かない', async t => {
+  const { w, input } = await restartWorld(t);
+  w.state.afterStopHook = () => input.type('dangerous command');
+  w.state.failAfterStop = new Error('launch failed');
+  await define(w, 'claude', '変更');
+  assert.equal(w.view().failures, 1);
+  for (let i = 0; i < 4 && w.view().status !== 'error'; i++) {
+    assert.equal(w.runtime.handoff.isRestarting('5'), true, `再試行の間も固定する（${w.view().failures} 回目）`);
+    input.type('\r');
+    w.state.failAfterStop = new Error('launch failed');
+    await w.runtime.tick();
+  }
+  assert.equal(w.view().status, 'error');
+  assert.equal(w.runtime.handoff.isRestarting('5'), false);
+  assert.equal(w.view().restartHold, undefined);
+  assert.deepEqual(w.view().restartFailed, { keptEngine: null });
+  assert.deepEqual(input.log.written, []);
+  assert.equal(takeHeld(w), 'dangerous command', '預かった文は欄に残る');
+  input.type('ls');
+  assert.deepEqual(input.log.written, ['ls'], '異常のあとは、シェルを操作できる');
+});
+
+test('#840: エンジンの切り替えに失敗して異常になったら、元の会話が残るエンジンだけを画面へ渡し、会話の ID は渡さない', async t => {
+  const { w, original } = await restartWorld(t);
+  w.state.failAfterStop = new Error('launch failed');
+  await define(w, 'codex');
+  for (let i = 0; i < 4 && w.view().status !== 'error'; i++) { w.state.failAfterStop = new Error('launch failed'); await w.runtime.tick(); }
+  assert.deepEqual(w.view().restartFailed, { keptEngine: 'claude' });
+  assert.ok(!JSON.stringify(w.view().restartFailed).includes(original.conversationId));
+});
+
+test('#840: AI が自分で終了して自動で起動し直す間も固定する', async t => {
+  const { w, input } = await restartWorld(t, { ...handoffDeps(), realAlive: false });
+  w.state.exited = true;
+  w.state.cli = false;
+  w.state.afterStopHook = () => { input.type('ls'); input.type('\r'); };
+  await w.runtime.tick();
+  assert.equal(w.runtime.handoff.isRestarting('5'), true);
+  w.state.exited = false;
+  for (let i = 0; i < 3 && w.state.written.length < 2; i++) await w.runtime.tick();
+  assert.equal(w.view().restartHold.cause, 'exit');
+  assert.deepEqual(input.log.written, []);
+});
+
+for (const [label, leave] of [['停止', w => w.runtime.stop('one')], ['定義の削除', w => w.runtime.reconcile({ agents: [], error: '' })]]) {
+  test(`#840: 起動し直している間の${label}で、固定を解く`, async t => {
+    const { w } = await restartWorld(t);
+    await define(w, 'claude', '変更');
+    assert.equal(w.runtime.handoff.isRestarting('5'), true);
+    await leave(w);
+    assert.equal(w.runtime.handoff.isRestarting('5'), false);
+  });
+}
+
+test('#840: 起動し直している間は、スマートフォンの送信を予約せず、欄の文は預けるだけで配らない', async t => {
+  const delivered = [];
+  const items = [];
+  const { w } = await restartWorld(t, { ...handoffDeps(), deliverText: async (...args) => { delivered.push(args); return 'delivered'; },
+    pending: { setState() {}, list: () => items.slice(), add: (id, text) => { const item = { id: 'p1', text, state: 'queued' }; items.push(item); return { ok: true, item }; }, remove() {} } });
+  await define(w, 'claude', '変更');
+  assert.deepEqual(w.runtime.handoff.reserveSend('5'), { ok: false, reason: 'restarting' });
+  assert.deepEqual(await w.runtime.handoff.sendNow('one', '今すぐ送る文'), { ok: false, reason: 'unavailable' });
+  assert.equal(w.runtime.handoff.addPending('one', '済んだら送る文').ok, true);
+  w.state.snapshot = null;
+  w.state.noScreen = true;
+  await w.runtime.tick();
+  assert.equal(delivered.length, 0, '固定の間は、預けた文を配らない');
+});
+
+test('#840: 起動コマンドの前の Ctrl+C は、使い回すペインの起動し直しだけで送り、指定が無ければ書き込みは変わらない', async t => {
+  const w = world(t);
+  await boot(w);
+  wireMainRestart(w);
+  await define(w, 'claude', '変更');
+  assert.equal(w.state.clears, 1);
+
+  const writes = [];
+  const pane = w.panes.get('5');
+  pane.write = data => writes.push(data);
+  const launch = extra => ({ cancelPending() {}, beforeWrite: () => ({}), prepareWrite: async () => ({ status: 'skipped', command: 'claude --x' }),
+    afterStop: () => true, activate: async () => {}, isCurrent: () => true, ...extra });
+  w.state.cli = false;
+  const run = extra => w.state.mainContext.restartAgentInTerminal(pane, { termId: '5', engine: 'claude' }, { residentCommand: 'claude --x' }, launch(extra), null);
+  await run({});
+  const plain = writes.splice(0);
+  await run({ clearInput: true });
+  assert.ok(plain.length > 0 && !plain.includes('\x03'));
+  assert.deepEqual(writes, ['\x03', ...plain]);
+});

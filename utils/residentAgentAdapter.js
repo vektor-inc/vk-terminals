@@ -612,7 +612,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           own(termId, { token, file, id: agent.id, contextFile, accessPending });
           onPane(termId);
           return true;
-        }, beforeStop, onSignal);
+          // 使い回すシェルには書きかけが残りうるため、起動コマンドの前に消す（作ったばかりのシェルには送らない）。
+        }, beforeStop, onSignal, { clearInput: !!reused });
         let restarted;
         if (recordedStop === 'deferred') restarted = isCurrent() ? 'deferred' : false;
         else {

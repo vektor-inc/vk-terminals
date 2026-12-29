@@ -1,4 +1,4 @@
-// 常駐エージェントの会話の引き継ぎ（#731）の画面部品。ペイン上部の案内の帯と、見出し・カードの文言の判断を持つ。
+// 常駐エージェントの会話の引き継ぎ（#731）と起動し直し（#840）の画面部品。ペイン上部の案内の帯・下部の欄と、見出し・カードの文言の判断を持つ。
 // 本文・要点・預かった文はすべて textContent で入れ、HTML としては解釈しない。
 (function (root, factory) {
   const api = factory();
@@ -19,11 +19,11 @@
   }
 
   /** あふれた本文だけをキーボードで読める領域にする。読んでいる間は属性を保つ。 */
-  function syncBodyRegion(body, document) {
+  function syncBodyRegion(body, document, label = '引き継ぎの案内の本文') {
     if (body.scrollHeight > body.clientHeight + 1) {
       body.setAttribute('tabindex', '0');
       body.setAttribute('role', 'region');
-      body.setAttribute('aria-label', '引き継ぎの案内の本文');
+      body.setAttribute('aria-label', label);
     } else if (document.activeElement !== body) {
       for (const name of ['tabindex', 'role', 'aria-label']) body.removeAttribute(name);
     }
@@ -85,6 +85,7 @@
       full: '預かれる文は 10 件までです。届くまで待ってから預けてください。',
       invalid: '空の文・長すぎる文・使えない文字を含む文は預かれません。',
       'not-switching': '引き継ぎはもう終わっています。「送る」で送ってください。',
+      'restart-ended': '起動し直しはもう終わっています。「送る」で送ってください。',
       failed: '文を預けられませんでした。もう一度お試しください。',
       unavailable: '常駐エージェントが使える状態になってから、もう一度送ってください。文は欄に残しています。',
       handoff: '引き継ぎの最中です。「済んだら送る」で預けてください。文は欄に残しています。',
@@ -95,6 +96,29 @@
       unconfirmed: '届いたか確認できませんでした。会話を見て、届いていなければもう一度送ってください。文は欄に残しています。',
     }),
   });
+
+  // 起動し直し（#840）の文言。
+  const RESTART_TEXT = Object.freeze({
+    badge: '起動し直し中',
+    title: '起動し直しています',
+    slowTitle: '起動し直しています（時間がかかっています）',
+    unconfirmedTitle: '起動できたか確認できません',
+    failedTitle: '起動し直せませんでした',
+    definitionText: '保存した定義を反映しています。入力した文字は、ペインの下の欄で預かります。',
+    exitText: 'AI が終了したため、もう一度起動しています。入力した文字は、ペインの下の欄で預かります。',
+    otherText: '入力した文字は、ペインの下の欄で預かります。',
+    slowText: 'やめるときは、左のサイドバーでこの常駐エージェントの「停止」を押してください。入力した文字は、ペインの下の欄で預かります。',
+    unconfirmedText: 'サイドバーで「停止」を押してから「再開」を押してください。入力した文字は、ペインの下の欄で預かっています。',
+    openDefinition: '定義を開く',
+    composeLabel: '起動し直しが済んだら届ける文',
+    heldOverflow: '入力が長すぎるため、預かれませんでした。起動し直しが済んでから、もう一度入力してください。',
+    bandLabel: '起動し直し',
+    bodyLabel: '起動し直しの案内の本文',
+    dockLabel: '起動し直しの間に送る文',
+  });
+  const ENGINE_NAMES = Object.freeze({ claude: 'Claude Code', codex: 'Codex' });
+  /** 起動し直せなかったあとに、切り替える前の会話が残っているときの案内。 */
+  const keptConversationText = engine => `元の会話は残っています。エンジンを ${ENGINE_NAMES[engine]} に戻して保存すると、続きから始められます。`;
 
   const RESTART_HELP = '左のサイドバーで、この常駐エージェントの「停止」を押してから「再開」を押してください。会話は残りますが、入力欄の送っていない文字は消え、動いている処理は中断されます。帯が残っていたら「今すぐやり直す」を押してください。';
   const RETRY_HELP = {
@@ -125,8 +149,11 @@
     const notice = ['done', 'cancelled', 'failed', 'halted', 'request-unconfirmed'].includes(state.handoffNotice) ? state.handoffNotice : null;
     const pending = Array.isArray(state.pendingTexts) ? state.pendingTexts.filter(item => item && typeof item.id === 'string' && typeof item.text === 'string') : [];
     const held = state.hasHeldInput === true;
-    if (!phase && !notice && !pending.length && !held) return null;
-    return { phase, notice, autoStopped: state.handoffAutoStopped === true, pending, held, noticeAt: Number.isFinite(state.handoffNoticeAt) ? state.handoffNoticeAt : null };
+    const stopping = state.status === 'stopped' || state.status === 'stopping';
+    const restart = !stopping && state.restartHold ? state.restartHold : null;
+    const restartFailed = state.status === 'error' && state.restartFailed ? state.restartFailed : null;
+    if (!phase && !notice && !pending.length && !held && !restart && !restartFailed) return null;
+    return { phase, notice, restart, restartFailed, autoStopped: state.handoffAutoStopped === true, pending, held, noticeAt: Number.isFinite(state.handoffNoticeAt) ? state.handoffNoticeAt : null };
   }
 
   /** 引き継ぎ中か（見出し・カードの青い「引き継ぎ中」を出すか）。 */
@@ -139,12 +166,20 @@
     return info(state)?.phase ? TEXT.subtitleHandoff : '';
   }
 
-  /** カードの失敗の文（引き継ぎの失敗・止めた知らせ）。無ければ ''。 */
+  /** カードの失敗の文（引き継ぎの失敗・止めた知らせ）。無ければ ''。起動し直しの間は隠す。 */
   function cardFailureText(state) {
-    const notice = info(state)?.notice;
+    const notice = info(state)?.restart ? null : info(state)?.notice;
     if (notice === 'failed') return TEXT.cardFailed + (state.handoffAutoStopped === true ? TEXT.cardStopped : '');
     if (notice === 'halted') return TEXT.cardHalted;
     return '';
+  }
+
+  // 起動し直しの間の帯。段階（stage）が先で、始まったばかりの間は理由で文を分ける。
+  function restartBandModel({ stage, cause }) {
+    const model = (kind, title, text) => ({ kind, title, text, retry: false, dismiss: false, restart: true });
+    if (stage === 'unconfirmed') return model('unconfirmed', RESTART_TEXT.unconfirmedTitle, RESTART_TEXT.unconfirmedText);
+    if (stage === 'slow') return model('progress', RESTART_TEXT.slowTitle, RESTART_TEXT.slowText);
+    return model('progress', RESTART_TEXT.title, cause === 'definition' ? RESTART_TEXT.definitionText : cause === 'exit' ? RESTART_TEXT.exitText : RESTART_TEXT.otherText);
   }
 
   /**
@@ -154,9 +189,16 @@
   function bandModel(state) {
     const value = info(state);
     if (!value) return null;
-    const { phase, notice } = value;
+    const { phase, notice, restart, restartFailed } = value;
+    // 優先順位: 起動し直しの失敗（異常） > 引き継ぎ中 > 起動し直し中 > 引き継ぎの知らせ。
+    if (restartFailed) {
+      const kept = ENGINE_NAMES[restartFailed.keptEngine] ? restartFailed.keptEngine : null;
+      return { kind: 'failed', title: RESTART_TEXT.failedTitle, text: [state.error, kept && keptConversationText(kept)].filter(Boolean).join('\n'),
+        retry: false, dismiss: false, restart: true, ...(kept ? { definition: true } : {}) };
+    }
     if (phase === 'summarizing') return { kind: 'progress', title: TEXT.summarizingTitle, text: TEXT.summarizingText, retry: false, dismiss: false };
     if (phase === 'switching') return { kind: 'progress', title: TEXT.switchingTitle, text: TEXT.switchingText, retry: false, dismiss: false };
+    if (restart) return restartBandModel(restart);
     if (notice === 'done') return { kind: 'done', title: doneTitle(value.noticeAt), text: TEXT.doneText, retry: false, dismiss: true };
     if (notice === 'cancelled') return { kind: 'cancelled', title: TEXT.cancelledTitle, text: '', retry: false, dismiss: true };
     if (notice === 'failed') return { kind: 'failed', title: TEXT.failedTitle, text: value.autoStopped ? TEXT.failedStopped : TEXT.failedText, retry: true, dismiss: true };
@@ -167,6 +209,7 @@
 
   /**
    * ペイン下部（端末の入力欄の位置）の欄の中身。段階 2/2 は書く欄を出し、終わったあとも書きかけ（draft）か送信待ちがあれば残す。
+   * 起動し直しの間は、書きかけができてから（最初の文字が打たれてから）書く欄を出す。
    * @param {object|null} state
    * @param {boolean} hasDraft 書く欄に書きかけがあるか
    * @param {boolean} [screenOverflow] 預からなかった入力の知らせを出すか（共有の入れ物が決める）
@@ -174,11 +217,13 @@
    */
   function dockModel(state, hasDraft, screenOverflow = false) {
     const value = info(state);
-    const switching = value?.phase === 'switching';
+    const restart = !!value?.restart && !value.phase;
+    const handoff = value?.phase === 'switching';
     const pending = value ? value.pending : [];
     const overflow = screenOverflow === true;
-    if (!switching && !hasDraft && !pending.length && !overflow) return null;
-    return { compose: switching || hasDraft, switching, pending, overflow };
+    if (!handoff && !hasDraft && !pending.length && !overflow) return null;
+    // switching: 「済んだら送る」で預ける間（引き継ぎの段階 2/2 と、起動し直しの間）。
+    return { compose: handoff || hasDraft, switching: handoff || restart, pending, overflow, ...(restart ? { restart: true } : {}) };
   }
 
   const PASTE_START = '\x1b[200~';
@@ -412,7 +457,8 @@
             if (store.isComposing()) store.recordAccepted(press.value, press.revision); else store.clearIfUnchanged(press.revision);
             store.acknowledgeInput('send', press.noticeSerial); // 段階 2/2 でなければ、次の入力として知らせを下ろす（書く欄が閉じても知らせだけ残らないように）。
           } else {
-            store.sendError = String((result && result.reason) || 'failed');
+            const reason = String((result && result.reason) || 'failed');
+            store.sendError = press.restart === true && reason === 'not-switching' ? 'restart-ended' : reason;
           }
           store.notify(); // 本文も知らせも変わらない応答でも、画面の欄は必ず 1 回描き直す（送信中の表示と理由を合わせる）。
         });
@@ -456,7 +502,10 @@
     dismiss.type = 'button';
     const settings = element(document, 'button', 'resident-handoff-button', TEXT.openSettings);
     settings.type = 'button';
-    actions.append(retry, settings, dismiss);
+    const definition = element(document, 'button', 'resident-handoff-button', RESTART_TEXT.openDefinition);
+    definition.type = 'button';
+    definition.addEventListener('click', () => { if (handlers.onOpenDefinition) handlers.onOpenDefinition(); });
+    actions.append(retry, settings, definition, dismiss);
     band.append(body, actions);
     // 「今すぐやり直す」の途中かどうかと、断られた理由は、下書きと同じ共有の入れ物（draft）に持つ。帯が作り直されても、同じ通知の間は復元される。
     retry.addEventListener('click', async () => {
@@ -511,6 +560,8 @@
     const composingNow = () => draft.isComposing(owner);
     // 送信・預け中の状態・下書きの本文・改訂番号は、共有の入れ物（draft）に持つ。送信に成功したとき、送信の前から改訂番号が変わっていなければ空にする（文字列の前方一致で見分けない）。
     let phase = null;
+    // 起動し直しの間か（知らせの文の出し分けに使う）。
+    let restarting = false;
     // 描画のたびに作り直さない DOM。帯の見出し・文は、同じ中身なら書き換えない（選択範囲を失わない）。送信待ちの行は、id ごとに使い回す（フォーカスを失わない）。
     let renderedTitle = null;
     let renderedText = null;
@@ -531,7 +582,8 @@
     const ResizeObserverClass = document.defaultView?.ResizeObserver;
     let observedTargets = [];
     const resizeObserver = ResizeObserverClass ? new ResizeObserverClass(() => sync()) : null;
-    body.addEventListener('blur', () => syncBodyRegion(body, document));
+    const bodyLabel = () => (band.dataset.restart === 'true' ? RESTART_TEXT.bodyLabel : undefined);
+    body.addEventListener('blur', () => syncBodyRegion(body, document, bodyLabel()));
     /** 帯以外の固定の高さを引き、本文だけに上限を入れる。 */
     function fitBandHeight() {
       const pane = band.parentElement;
@@ -553,7 +605,7 @@
       const value = `${limit}px`;
       // 同じ値を書き戻して ResizeObserver を呼び続けない。
       if (body.style.maxHeight !== value) body.style.maxHeight = value;
-      syncBodyRegion(body, document);
+      syncBodyRegion(body, document, bodyLabel());
       return true;
     }
     function finishBandRender(model, note) {
@@ -567,6 +619,8 @@
       band.hidden = !model;
       if (model) {
         band.dataset.kind = model.kind;
+        band.dataset.restart = model.restart ? 'true' : 'false';
+        band.setAttribute('aria-label', model.restart ? RESTART_TEXT.bandLabel : '会話の引き継ぎ');
         // 括弧の中（段階・時刻）は 1 つのかたまりとして折り返し、末尾の 1 文字だけが次の行に落ちないようにする。
         if (model.title !== renderedTitle) {
           renderedTitle = model.title;
@@ -584,7 +638,8 @@
         retry.hidden = !model.retry;
         dismiss.hidden = !model.dismiss;
         settings.hidden = !model.settings || !handlers.onOpenSettings;
-        actions.hidden = !model.retry && !model.dismiss && settings.hidden;
+        definition.hidden = !model.definition || !handlers.onOpenDefinition;
+        actions.hidden = !model.retry && !model.dismiss && settings.hidden && definition.hidden;
       }
       // 理由の文は、いまの帯の種類に付いたものだけを出す。ここでは共有の状態を変えない（消すのは setNotice・やり直し・閉じるだけ）。
       const note = model && draft.retryNoteKind === model.kind ? draft.retryNote : '';
@@ -603,15 +658,19 @@
       dock.hidden = !dockInfo;
       if (!dockInfo) { renderSendError(false); overflowNote.hidden = true; syncQueue([], false); trackCompose(false, hadFocus); finishBandRender(model, note); return; }
       dock.dataset.switching = dockInfo.switching ? 'true' : 'false';
+      // 起動し直しが終わったあとに残る欄は、直前の名前のままにしない。
+      dock.dataset.restart = dockInfo.restart ? 'true' : 'false';
+      dock.setAttribute('aria-label', dockInfo.restart ? RESTART_TEXT.dockLabel : dockInfo.switching ? '引き継ぎ中に送る文' : '常駐エージェントに送る文');
       const showTooLong = draft.tooLong;
       overflowNote.hidden = !showTooLong;
       if (showTooLong) {
-        // 「引き継ぎが済んでから、」は 1 つのかたまりとして折り返し、語句の途中で行が変わらないようにする。
-        overflowNote.replaceChildren(...TEXT.heldOverflow.split(/(引き継ぎが済んでから、)/).filter(Boolean).map(part => (part === '引き継ぎが済んでから、' ? element(document, 'span', 'resident-handoff-stage', part) : part)));
+        // 「〇〇が済んでから、」は 1 つのかたまりとして折り返し、語句の途中で行が変わらないようにする。
+        const message = restarting ? RESTART_TEXT.heldOverflow : TEXT.heldOverflow;
+        overflowNote.replaceChildren(...message.split(/(引き継ぎが済んでから、|起動し直しが済んでから、)/).filter(Boolean).map(part => (part.endsWith('が済んでから、') ? element(document, 'span', 'resident-handoff-stage', part) : part)));
       }
       syncQueue(dockInfo.pending, dockInfo.compose);
       compose.hidden = !dockInfo.compose;
-      label.textContent = dockInfo.switching ? TEXT.composeLabelSwitching : TEXT.composeLabelAfter;
+      label.textContent = dockInfo.restart ? RESTART_TEXT.composeLabel : dockInfo.switching ? TEXT.composeLabelSwitching : TEXT.composeLabelAfter;
       send.textContent = dockInfo.switching ? TEXT.composeSendSwitching : TEXT.composeSendAfter;
       renderSendError(dockInfo.compose);
       trackCompose(dockInfo.compose, hadFocus);
@@ -709,7 +768,10 @@
     function update(state, hooks = {}) {
       lastState = state;
       const nextPhase = info(state)?.phase || null;
-      draft.setNotice(bandModel(state)?.kind || null, { switching: nextPhase === 'switching' });
+      const nextRestarting = !nextPhase && !!info(state)?.restart;
+      // 起動し直しの間の「預かれなかった」知らせは、起動し直しが済むまで残す。
+      draft.setNotice(bandModel(state)?.kind || null, { switching: nextPhase === 'switching' || nextRestarting });
+      restarting = nextRestarting;
       draft.absorbRejections(state?.heldInputRejections);
       const before = phase;
       phase = nextPhase;
@@ -769,7 +831,7 @@
       const value = draft.text;
       if (!value.trim()) { draft.setSendError('invalid'); return; }
       // 押した時点の本文・改訂番号・知らせの番号（応答を待つ間に新しく出た知らせは、成功でも消さない）・段階。
-      const press = { value, revision: draft.revision, noticeSerial: draft.noticeSerial, switching: dock.dataset.switching === 'true' };
+      const press = { value, revision: draft.revision, noticeSerial: draft.noticeSerial, switching: dock.dataset.switching === 'true', restart: dock.dataset.restart === 'true' };
       draft.beginSend();
       let result;
       try { result = await (press.switching ? handlers.onAdd(value) : handlers.onSendNow(value)); } catch (_) { result = { ok: false, reason: 'failed' }; }
@@ -787,8 +849,8 @@
       draft.unsubscribe(sync);
       finishComposition(null, true); // 変換中に破棄されたら、変換の終わりと同じ処理で、欄に表示されていた全文と保留した入力を下書きへ反映する（あとから来る compositionend / blur では二重に反映されない）。
     }
-    return { element: band, dock, update, destroy, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, retryNote, retryStatus, sync, hasDraft: () => draft.text.trim() !== '' || composingNow() };
+    return { element: band, dock, update, destroy, appendInput, textarea, send, queue, queueNote, overflowNote, error, retry, dismiss, settings, definition, retryNote, retryStatus, sync, hasDraft: () => draft.text.trim() !== '' || composingNow() };
   }
 
-  return { TEXT, TERMINAL_RESERVE_PX, bodyHeightLimit, syncBodyRegion, syncBodyScroll, MAX_DRAFT_CHARS, countChars, fitsDraft, createDraftStore, isUserKeystroke, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, normalizeNewlines, createBand };
+  return { TEXT, RESTART_TEXT, keptConversationText, TERMINAL_RESERVE_PX, bodyHeightLimit, syncBodyRegion, syncBodyScroll, MAX_DRAFT_CHARS, countChars, fitsDraft, createDraftStore, isUserKeystroke, info, isHandingOff, subtitleFor, cardFailureText, bandModel, dockModel, doneTitle, applyTerminalInput, normalizeNewlines, createBand };
 });

@@ -3790,6 +3790,7 @@ function createResidentAgentsGroup() {
       if (shown && termId != null && String(shown.termId) === String(termId)) hideResidentPane({ focus: terminalPaneIdOfFocus() === paneFocusMode.selectedId ? 'caller' : 'none' });
     },
     confirmStop: openResidentStopConfirmDialog,
+    hasHeldDraft: agentId => !!residentHandoffDrafts.get(agentId)?.text.trim(),
     openEditor: (id, options) => openResidentAgents(id || undefined, options),
     createHeader: createSidebarSectionHeader,
     backgroundReason: BACKGROUND_WORK_REASON,
@@ -5152,10 +5153,14 @@ function syncPaneStatusRole(badge, isResident, ariaLabel) {
   else if (badge.getAttribute('aria-live') !== 'polite') badge.setAttribute('aria-live', 'polite');
 }
 
-// 見出しの状態バッジの表示。常駐ペインが会話を引き継いでいる間は、青い「引き継ぎ中」を優先する（入力待ち・処理中より上）。
+// 見出しの状態バッジの表示。常駐ペインが会話を引き継いでいる間は青い「引き継ぎ中」、起動し直している間は青い「起動し直し中」を優先する（入力待ち・処理中より上）。
 function presentPaneStatus(t) {
   if (t?.resident === true && ResidentHandoffView.isHandingOff(residentSidebar?.stateForTermId(t.termId))) {
     return { label: ResidentHandoffView.TEXT.badge, ariaLabel: `ステータス: ${ResidentHandoffView.TEXT.badge}`, visualStatus: 'handoff' };
+  }
+  if (t?.resident === true && VKResidentSidebar.statusKey(residentSidebar?.stateForTermId(t.termId), null) === 'restarting') {
+    const label = ResidentHandoffView.RESTART_TEXT.badge;
+    return { label, ariaLabel: `ステータス: ${label}`, visualStatus: 'handoff' };
   }
   return getStatusPresentation(t?.displayStatus || 'idle', t?.apiPaneNote);
 }
@@ -5183,6 +5188,8 @@ function ensureResidentHandoffBand(paneEl, t) {
     onSendNow: text => VKIpc.invoke('resident-agents:handoff-send-now', agentId, text),
     // 停止の案内の「設定を開く」。既にある設定画面を、引き継ぐタイミングの項目へ合わせて開く。
     onOpenSettings: () => openSettingsModal(null, 'residentHandoffThresholdPercent'),
+    // 起動し直せなかった帯の「定義を開く」。
+    onOpenDefinition: () => openResidentAgents(agentId),
     onRemove: itemId => VKIpc.invoke('resident-agents:handoff-pending-remove', agentId, itemId),
     onReturnFocus: () => t.term?.focus(), // 引き継ぎが済み、欄が空になったとき、欄がフォーカスを持っていれば端末へ戻す（判定は欄が持つ）。
   });

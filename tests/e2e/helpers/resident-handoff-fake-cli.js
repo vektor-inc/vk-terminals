@@ -3,7 +3,7 @@ const path = require('node:path');
 
 // 会話の引き継ぎ（#731）の E2E で使う偽の Claude CLI。resident-fake-cli.js との違いは、会話の記録（assistant の応答と使用量）を書くこと。
 //   - 'bigturn' を送ると、使用量の大きい応答を会話の記録へ書く（会話が長くなった状態を作る）
-//   - 要点の依頼の固定文を送ると、依頼ごとの識別子で囲んだ要点を応答として書く（HANDOFF_MODE=silent なら何も書かない）
+//   - 要点の依頼の固定文を送ると、依頼ごとの識別子で囲んだ要点を応答として書く（HANDOFF_MODE=silent なら何も書かない）。HANDOFF_SUMMARY_HOLD を指定すると、ホームに release-summary が置かれるまで返答を待つ（指定しなければ、すぐ返す）
 //   - 起動の最後の引数が要点のファイルを指す最初の発言なら、要点のファイルの末尾の完了印を末尾に付けた小さな応答を書く（HANDOFF_FIRST_DELAY_MS で遅らせる。HANDOFF_FIRST_TOKENS で応答の使用量を変える。HANDOFF_FIRST_EXIT_MS を指定すると、応答せずにその時間後に終了する）
 // 送られた文は submitted.jsonl、起動は launches.jsonl に残す。
 const SOURCE = `#!${process.execPath}
@@ -80,8 +80,12 @@ process.stdin.on('data', data => {
       }
       fs.appendFileSync(path.join(home,'submitted.jsonl'), JSON.stringify({id, text: sent})+'\\n');
       const request = /<<<VK_HANDOFF_BEGIN ([0-9a-f-]+)>>>/.exec(sent);
-      if (request && process.env.HANDOFF_MODE !== 'silent') reply('<<<VK_HANDOFF_BEGIN ' + request[1] + '>>>\\n進行中: テスト用の要点です。\\n<<<VK_HANDOFF_END ' + request[1] + '>>>', 150000);
-      else if (sent.includes('bigturn')) reply('長い応答', 150000);
+      if (request && process.env.HANDOFF_MODE !== 'silent') {
+        const summarize = () => reply('<<<VK_HANDOFF_BEGIN ' + request[1] + '>>>\\n進行中: テスト用の要点です。\\n<<<VK_HANDOFF_END ' + request[1] + '>>>', 150000);
+        // テストが段階 1/2 の間に画面を操作できるように、合図のファイルが置かれるまで返答を待つ。
+        if (!process.env.HANDOFF_SUMMARY_HOLD) summarize();
+        else { const timer = setInterval(() => { if (fs.existsSync(path.join(home, 'release-summary'))) { clearInterval(timer); summarize(); } }, 100); }
+      } else if (sent.includes('bigturn')) reply('長い応答', 150000);
     } else if (ch >= ' ') typed += ch;
   }
   draw();

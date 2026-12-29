@@ -23,6 +23,10 @@ const makeLong = async ({ win }) => win.evaluate(id => window.VKIpc.send('termin
 
 test.describe.configure({ timeout: 120000 });
 
+// 段階 1/2 で、要点の依頼が元の会話へ届くまで待つ（届くと確認待ちの案内が消える）。
+// 依頼を貼り付けている最中にペインを開くと、端末の大きさが変わって Enter が送られず、引き継ぎがいったん見送られるため、画面の操作は届いてから始める。
+const waitForSummaryRequestDelivered = win => expect.poll(async () => { const [state] = await states(win); return [state.handoff?.phase, state.handoffNotice]; }, { timeout: 60000 }).toEqual(['summarizing', null]);
+
 // @title 常駐エージェントの会話の引き継ぎ（成功）
 // @check 会話が基準を超えると要点を作り、同じペインで新しい会話へ切り替わり、最初の発言は固定文と要点のファイルの場所だけになる。
 test('会話が長くなると要点を渡して新しい会話へ切り替わる', async () => {
@@ -81,7 +85,7 @@ test('要点をまとめている間に入力すると取りやめて元の会�
     const originalId = (await states(win))[0].conversationId;
     const termId = (await states(win))[0].termId;
     await makeLong(running);
-    await expect.poll(async () => (await states(win))[0].handoff?.phase, { timeout: 60000 }).toBe('summarizing');
+    await waitForSummaryRequestDelivered(win);
     // ペインを表示すると、見出しに青い「引き継ぎ中」、上部に案内の帯が出る（しまってある間は、始めるのを待たずに始めるため、始まってから表示する）。
     await win.locator('.resident-card-pane').click();
     await expect(win.locator('.pane-status[data-status="handoff"]')).toHaveText('引き継ぎ中');
@@ -101,15 +105,17 @@ test('要点をまとめている間に入力すると取りやめて元の会�
 const focusInTerminal = win => win.evaluate(() => !!document.activeElement?.closest('.term-container'));
 const focusInDraft = win => win.evaluate(() => document.activeElement?.classList.contains('resident-handoff-draft') === true);
 
-// 段階 2/2 に入るまで進め、ペインを表示して端末にフォーカスを置く（始まるのを待たないよう、段階 1/2 になってから表示する）。
+// 段階 2/2 に入るまで進め、ペインを表示して端末にフォーカスを置く（始まるのを待たないよう、段階 1/2 で依頼が届いてから表示する）。
+// 呼び出し側は HANDOFF_SUMMARY_HOLD を指定して起動する。端末にフォーカスを置くまで要点の返答を止め、段階 2/2 へ先に進まないようにする。
 async function enterSwitchingWithTerminalFocus(running, onRows = () => {}) {
   const { win } = running;
   await makeLong(running);
-  await expect.poll(async () => (await states(win))[0].handoff?.phase, { timeout: 60000 }).toBe('summarizing');
+  await waitForSummaryRequestDelivered(win);
   await win.locator('.resident-card-pane').click();
   await win.locator('.pane .xterm').click();
   expect(await focusInTerminal(win)).toBe(true);
   onRows(await win.evaluate(() => Object.values(terminals).find(t => t.resident).term.rows));
+  fs.writeFileSync(path.join(running.tmpHome, 'release-summary'), '');
   await expect.poll(async () => (await states(win))[0].handoff?.phase, { timeout: 60000 }).toBe('switching');
 }
 
@@ -118,7 +124,7 @@ async function enterSwitchingWithTerminalFocus(running, onRows = () => {}) {
 test('段階 2/2: 端末の入力が欄に入り、預けた文が新しい会話へ届き、/api/send は 409', async () => {
   let running;
   try {
-    running = await start({ HANDOFF_FIRST_DELAY_MS: '15000' });
+    running = await start({ HANDOFF_SUMMARY_HOLD: '1', HANDOFF_FIRST_DELAY_MS: '15000' });
     const { win, tmpHome } = running;
     const port = running.port;
     let rowsBefore = 0;
@@ -176,7 +182,7 @@ test('段階 2/2: 端末の入力が欄に入り、預けた文が新しい会�
 test('段階 2/2: 2 件目の「取り消す」にフォーカスを置いたまま引き継ぎが終わっても、1 件目の配達でフォーカスが外れない', async () => {
   let running;
   try {
-    running = await start({ HANDOFF_FIRST_DELAY_MS: '15000' });
+    running = await start({ HANDOFF_SUMMARY_HOLD: '1', HANDOFF_FIRST_DELAY_MS: '15000' });
     const { win, tmpHome } = running;
     await enterSwitchingWithTerminalFocus(running);
     await ipc(win, 'handoff-pending-add', 'resident-one', '一件目の文');
@@ -229,7 +235,7 @@ const NOT_STORED = '入力が長すぎるため、一部を預かれませんで
 test('段階 2/2: 書く欄の貼り付け・取り消し・日本語の変換・端末への複数行の貼り付け', async () => {
   let running;
   try {
-    running = await start({ HANDOFF_FIRST_DELAY_MS: '40000' });
+    running = await start({ HANDOFF_SUMMARY_HOLD: '1', HANDOFF_FIRST_DELAY_MS: '40000' });
     const { app, win } = running;
     await enterSwitchingWithTerminalFocus(running);
     await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);
@@ -290,7 +296,7 @@ test('段階 2/2: 書く欄の貼り付け・取り消し・日本語の変換�
 test('段階 2/2: 変換中に欄が作り直されても、端末から預かった入力が残る', async () => {
   let running;
   try {
-    running = await start({ HANDOFF_FIRST_DELAY_MS: '40000' });
+    running = await start({ HANDOFF_SUMMARY_HOLD: '1', HANDOFF_FIRST_DELAY_MS: '40000' });
     const { win } = running;
     await enterSwitchingWithTerminalFocus(running);
     await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);
@@ -318,7 +324,7 @@ test('段階 2/2: 変換中に欄が作り直されても、端末から預か�
 test('段階 2/2: 空の欄で変換中に完了し、取り消すと、端末へフォーカスが戻って打った文字が届く', async () => {
   let running;
   try {
-    running = await start({ HANDOFF_FIRST_DELAY_MS: '15000' });
+    running = await start({ HANDOFF_SUMMARY_HOLD: '1', HANDOFF_FIRST_DELAY_MS: '15000' });
     const { win, tmpHome } = running;
     await enterSwitchingWithTerminalFocus(running);
     await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);
@@ -340,7 +346,7 @@ test('段階 2/2: 空の欄で変換中に完了し、取り消すと、端末�
 test('段階 2/2 の書きかけは、済んだあとも欄に残り、自動では送られない', async () => {
   let running;
   try {
-    running = await start({ HANDOFF_FIRST_DELAY_MS: '12000' });
+    running = await start({ HANDOFF_SUMMARY_HOLD: '1', HANDOFF_FIRST_DELAY_MS: '12000' });
     const { win, tmpHome } = running;
     await enterSwitchingWithTerminalFocus(running);
     await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);
@@ -360,7 +366,7 @@ test('段階 2/2 の書きかけは、済んだあとも欄に残り、自動で
 test('済んだあとに Tab で「送る」へ移って送信すると、端末へフォーカスが戻り、続けて打った文字が届く', async () => {
   let running;
   try {
-    running = await start({ HANDOFF_FIRST_DELAY_MS: '12000' });
+    running = await start({ HANDOFF_SUMMARY_HOLD: '1', HANDOFF_FIRST_DELAY_MS: '12000' });
     const { win, tmpHome } = running;
     await enterSwitchingWithTerminalFocus(running);
     await expect.poll(() => focusInDraft(win), { timeout: 5000 }).toBe(true);

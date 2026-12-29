@@ -29,43 +29,74 @@ test('画面を取れないときは false', async () => {
   assert.equal(await checkInputAccepted({ screen: async () => claude, termId: '1', engine: 'claude' }), true);
 });
 
-// Codex の「›」の行がある画面。カーソルは、モデル行の 2 行上（入力の最後の行の末尾）に置く。
-const numbered = lines => ({ engine: 'codex', bracketedPaste: true, cursorY: lines.length - 1, cursorX: lines.at(-1).length,
-  lines: [...lines, '', '  GPT-5 high · ~/work'].map(text => ({ text })) });
-const INPUT_FORMS = {
-  '番号で始まる 1 行の入力文': [['› 1. README を直してください'], true],
-  '2 以降の番号で始まる 1 行の入力文': [['› 3. テストを足す'], true],
-  '番号の無い複数行の入力文': [['› 直してください', '  お願いします'], true],
-  '前の発言に番号があるだけの入力文': [['  1. 以前の回答', '', '› 1. 続きです'], true],
-  '選択肢が並ぶ画面': [['› 1. Sign in with ChatGPT', '  2. Sign in with Device Code'], false],
-  '説明を挟んで選択肢が並ぶ画面': [['› 1. Sign in with ChatGPT', '     Usage included', '', '  2. Provide your own API key'], false],
-  '2 番目を選んでいる画面': [['  1. Yes, continue', '› 2. No, quit'], false],
-  '操作案内のある画面': [['› 1. Continue', '', '  Press enter to continue'], false],
-  '番号付きの複数行の入力文（区別できないため、確かめられていない）': [['› 1. 調べる', '  2. 直す'], false],
-  '過去の応答の番号の行と空行を挟んだ 1 行の入力文': [['• 次の手順です', '  2. 依存を入れる', '', '› 3. テストを足す'], true],
-  '過去の応答の番号の行と別の出力を挟んだ 1 行の入力文': [['  2. 依存を入れる', '• 完了しました', '› 3. テストを足す'], true],
-  '直前の番号の選択肢が隣り合い、3 番目を選んでいる画面': [['  2. Always approve', '› 3. No, quit'], false],
-  '直前の選択肢の説明を挟んで、次を選んでいる画面': [['  1. Yes, continue', '     Keeps the current settings', '› 2. No, quit'], false],
-  '空行を挟む選択肢の最後を選び、操作案内のある画面': [['  1. Sign in with ChatGPT', '', '› 2. Provide your own API key', '', '  Press enter to continue'], false],
+// Codex の入力欄の判定の表。定義: 「›」の行の内容が番号で始まれば「確かめられていない」、それ以外（空欄を含む）は受け付けた。
+// 土台の画面は実機で採取した fixture（モデル行の無い codex-draft、モデル行のある codex-short-request-80）。
+// 入力の文と周囲の行は、想定で差し替えている（実機で採取した内容ではない）。
+const BASES = {
+  'モデル行の無い画面': { fixture: require('./fixtures/pane-send/codex-draft.json'), start: 31, end: 32 },
+  'モデル行のある画面': { fixture: require('./fixtures/pane-send/codex-short-request-80.json'), start: 16, end: 20 },
 };
-test('A2: Codex のモデル行の無い画面では、空行を挟んで直前の選択肢があれば、確かめられていないと扱う', () => {
-  const lines = ['  1. Sign in with ChatGPT', '     Usage included', '', '› 2. Provide your own API key', '', ''];
-  const snapshot = { engine: 'codex', bracketedPaste: true, cursorY: 3, cursorX: lines[3].length, lines: lines.map(text => ({ text })) };
-  assert.notEqual(inputField(snapshot), null);
-  assert.equal(isInputAccepted(snapshot, 'codex'), false);
+// 入力: [入力欄の行, 受け付けたと扱うか]
+const INPUTS = {
+  '空欄': [['› '], true],
+  '普通の 1 行': [['› README を直してください'], true],
+  '番号付きの 1 行': [['› 3. テストを足す'], false],
+  '番号で始まる複数行': [['› 1. 調べる', '  直し方も書く'], false],
+};
+// 周囲: 入力欄の上（過去の応答の側）と下（操作案内の側）に置く行
+const SURROUNDINGS = {
+  '過去の応答に番号の行がある': { above: ['  2. 依存を入れる', '• 完了しました'] },
+  '番号の行との間に空行がある': { above: ['  2. 依存を入れる', ''] },
+  '番号の行が隣り合う': { above: ['  2. 依存を入れる'] },
+  '下に操作案内がある': { below: '  Press enter to continue' },
+  '過去の応答にモデル行に似た文字列がある': { above: ['  GPT-5 high · ~/sample', ''] },
+};
+function screenOf(base, input, { above = [], below } = {}) {
+  const { fixture, start, end } = BASES[base];
+  const snapshot = structuredClone({ ...fixture, engine: 'codex', bracketedPaste: true });
+  const rows = input.map(text => ({ text }));
+  snapshot.lines.splice(start - above.length, above.length + end - start, ...above.map(text => ({ text })), ...rows);
+  snapshot.cursorY = start + rows.length - 1;
+  snapshot.cursorX = input.at(-1).length;
+  // 操作案内は、画面の下端の空行に置く（モデル行のある画面では、モデル行より下）。
+  if (below) snapshot.lines[snapshot.lines.length - 1] = { text: below };
+  return snapshot;
+}
+
+for (const base of Object.keys(BASES)) {
+  for (const [inputLabel, [input, expected]] of Object.entries(INPUTS)) {
+    for (const [aroundLabel, around] of Object.entries(SURROUNDINGS)) {
+      test(`A2: ${base}・${inputLabel}・${aroundLabel}は、${expected ? '入力欄' : '確かめられていない'}と扱う`, () => {
+        const snapshot = screenOf(base, input, around);
+        assert.notEqual(inputField(snapshot), null, '入力欄の位置は読める（番号の有無の判定を確かめる）');
+        assert.equal(isInputAccepted(snapshot, 'codex'), expected);
+      });
+    }
+  }
+}
+
+test('A2: 実機で採取した下書きと、入力の案内が出ている空欄は、受け付けたと扱う', () => {
+  for (const name of ['codex-draft', 'codex-empty', 'codex-short-request-80']) {
+    assert.equal(isInputAccepted({ ...require(`./fixtures/pane-send/${name}.json`), engine: 'codex', bracketedPaste: true }, 'codex'), true, name);
+  }
 });
 
-test('A2: Codex のモデル行より下の番号の行（会話名）は、選択肢と数えない', () => {
-  const lines = ['› 1. README を直してください', '', '  GPT-5 high · ~/work', '  2. 手順の整理', '  ← for agents'];
-  const snapshot = { engine: 'codex', bracketedPaste: true, cursorY: 0, cursorX: lines[0].length, lines: lines.map(text => ({ text })) };
-  assert.notEqual(inputField(snapshot), null);
-  assert.equal(isInputAccepted(snapshot, 'codex'), true);
-});
-
-for (const [label, [lines, expected]] of Object.entries(INPUT_FORMS)) {
-  test(`A2: Codex の${label}は、${expected ? '入力欄' : '確かめられていない'}と扱う`, () => {
-    const snapshot = numbered(lines);
-    assert.notEqual(inputField(snapshot), null, '入力欄の位置は読める（番号の有無の判定を確かめる）');
-    assert.equal(isInputAccepted(snapshot, 'codex'), expected);
+// 以下の選択画面の形は、想定で作った例。
+const menu = (lines, cursorY) => ({ engine: 'codex', bracketedPaste: true, cursorY, cursorX: lines[cursorY].length,
+  lines: [...lines, '', ''].map(text => ({ text })) });
+for (const [label, lines, cursorY] of [
+  ['先頭を選んでいる画面', ['› 1. Sign in with ChatGPT', '  2. Sign in with Device Code'], 0],
+  ['空行を挟んで次を選んでいる画面', ['  1. Sign in with ChatGPT', '', '› 2. Provide your own API key'], 2],
+  ['説明の行を挟んで選択肢が並ぶ画面', ['› 1. Yes, continue', '     Keeps the current settings', '  2. No, quit'], 0],
+  ['番号だけで折り返した画面', ['› 1.', '  Sign in'], 1],
+]) {
+  test(`A2: Codex の選択画面（${label}）は、確かめられていないと扱う`, () => {
+    const snapshot = menu(lines, cursorY);
+    assert.notEqual(inputField(snapshot), null);
+    assert.equal(isInputAccepted(snapshot, 'codex'), false);
   });
 }
+
+test('A2: 小数で始まる入力文は、番号付きと数えない', () => {
+  assert.equal(isInputAccepted(menu(['› 1.5 倍にしてください'], 0), 'codex'), true);
+});

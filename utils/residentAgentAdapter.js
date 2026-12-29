@@ -125,6 +125,16 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
   return { restrictionVersion: restrictionVersion ?? null, hash: definitionHash };
 }
 
+// 起動票の、復元が使う項目の形。engine は必須。そのほかは省略できるが、書かれている値は形まで確かめる。
+// previousToken は、省略（切り替えの途中ではない）と不正な値を区別する。
+function assertTicketFields(config, token) {
+  const conversation = value => value === undefined || value === null || isValidConversationId(value);
+  if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
+  if (config.previousToken !== undefined && (!isValidConversationId(config.previousToken) || config.previousToken === token)) throw new Error('Invalid previous resident owner');
+  if (config.cwd !== undefined && typeof config.cwd !== 'string') throw new Error('Invalid resident launch folder');
+  if (!conversation(config.conversationId) || !conversation(config.sessionId)) throw new Error('Invalid resident conversation');
+}
+
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
 function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, defer = () => {}, beforeClear = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
@@ -208,14 +218,19 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   const removeLinkedTickets = (agentId, previousToken, keep) => {
     for (const { file, token } of linkedTickets(agentId, previousToken, keep)) removeLaunchFiles(file, token);
   };
-  // 復元は次の順で進める。起動結果や起動票を読めない・不正なときは例外で保留し、何も変えない（「無い」と扱わない）。
-  //  (a) 起動票と起動結果を読む（無い・読めない／不正・有効） (b) 使う起動票を決める (c) 選んだ起動票を検証する
-  //  (d) tmux の持ち主を変える (e) 呼び出し側が、採用した記録を保存する (f) 不要になった起動票を片付ける（cleanup）
+  // 復元は「検証」と「反映」の 2 段で進める。
+  //  検証（planRestore・verifyTicket）: 起動票と起動結果を読み、使う起動票と片付ける起動票を決めて、値にする。何も変えない。
+  //    起動結果や起動票を読めない・不正なときは例外で保留する（「無い」と扱わない）。
+  //  反映（applyRestore）: 検証した値だけを使い、tmux の持ち主・アダプターの所有者・起動票を変える。起動票と起動結果は読み直さない。
+  //    そのあと、呼び出し側が、採用した記録を保存してから、不要になった起動票を片付ける（cleanup）。
+  // 保留のときに登録するのは、定義の削除で通常のペインへ戻すための、未確認の印（unverified）だけ。
   // 起動票の状態。開けない・形や持ち主が食い違うものは unreadable。
   function ticketState(recordId, token) {
     try {
       const matched = matchLaunch(dataDirectory, recordId, token);
-      return matched ? { state: 'valid', matched } : { state: 'missing' };
+      if (!matched) return { state: 'missing' };
+      assertTicketFields(matched.config, token);
+      return { state: 'valid', matched };
     } catch (error) { return { state: 'unreadable', error }; }
   }
   // 起動結果の状態。ファイルが無いときだけ missing。JSON の null などのオブジェクトでない値・持ち主や会話 ID の食い違いは unreadable。
@@ -229,40 +244,68 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (value.conversationId && !isValidConversationId(value.conversationId)) return invalid('Invalid resident conversation');
     return { state: 'valid', value };
   }
-  // 引き継ぎに使う起動票と起動結果を確かめる。使えなければ例外。起動結果（無ければ null）と会話 ID を返す。
-  function inspectTicket(ticket) {
-    const { config } = ticket;
-    if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
+  // 引き継ぎに使う起動票と起動結果を確かめ、反映の段へ渡す値にする。使えなければ例外。
+  function verifyTicket(ticket) {
+    const { config, token } = ticket;
+    assertTicketFields(config, token);
     const result = resultState(ticket);
     if (result.state === 'unreadable') throw result.error;
-    const conversationId = result.value?.conversationId || config.conversationId || config.sessionId || null;
-    if (conversationId !== null && !isValidConversationId(conversationId)) throw new Error('Invalid resident conversation');
-    return { result: result.value || null, conversationId };
+    return { ...ticket, result: result.value || null, conversationId: result.value?.conversationId || config.conversationId || config.sessionId || null };
   }
   // ペインが指す起動票が、切り替えの途中の新しい起動票（previousToken あり）のときに、使う方を決める。
   //  - 起動結果がある: 新しい AI の起動まで進んでいた。新しい方を使う。
   //  - 起動結果が無い: 起動していない。元の起動票でペインと会話を引き継ぎ、持ち主を元へ戻して起動し直す。
-  // 新旧の起動票と起動結果のどれかを読めないときは、どちらにも決めない。
-  function resolvePreviousTicket(record, candidate) {
-    const { previousToken } = candidate.config;
-    if (!isValidConversationId(previousToken) || previousToken === candidate.token) return { candidate };
-    const { result } = inspectTicket(candidate);
+  // 新旧の起動票と起動結果のどれかを読めない・不正なときは、どちらにも決めない。
+  function planRestore(record, candidate) {
+    const verified = verifyTicket(candidate);
+    const { previousToken } = verified.config;
+    if (previousToken === undefined) return { selected: verified };
     const original = matchLaunch(dataDirectory, record.id, previousToken);
-    if (result) {
-      return { candidate, cleanup: () => {
-        removeLinkedTickets(record.id, previousToken, [candidate.token]);
-        removeLaunchFiles(launchFile(dataDirectory, record.id, previousToken), previousToken);
-      } };
+    if (verified.result) {
+      if (original) assertTicketFields(original.config, previousToken); // 片付ける前に、元の起動票も確かめる。
+      return { selected: verified, superseded: [
+        ...linkedTickets(record.id, previousToken, [verified.token]),
+        { file: launchFile(dataDirectory, record.id, previousToken), token: previousToken },
+      ] };
     }
-    if (!original) return { candidate };
-    inspectTicket(original); // 持ち主を変える前に、引き継ぐ側を確かめる。
+    if (!original) return { selected: verified };
+    return { selected: verifyTicket({ id: verified.id, ...original }), replaced: verified, superseded: linkedTickets(record.id, previousToken) };
+  }
+  // 検証した値を反映する。復元の入口（初回・再試行・再照合）は、すべてここを通る。
+  async function applyRestore(record, { selected, replaced = null, superseded = [] }) {
+    const { id: termId, token, file, config, result, conversationId } = selected;
     let returned = true;
-    try { const pane = getPty(candidate.id); if (pane?.isTmuxPane) pane.setResidentToken(original.token); }
-    catch (error) { returned = false; console.warn('Resident token could not be restored:', error.message); }
-    // 持ち主を戻せないときは新旧の起動票を残し、新しい起動の資格情報だけを失効させる。
-    if (!returned) revokeLaunchAccess(candidate.file, candidate.token);
-    return { candidate: { id: candidate.id, ...original }, relaunch: true,
-      cleanup: returned ? () => removeLinkedTickets(record.id, previousToken) : null };
+    if (replaced) {
+      try { const pane = getPty(termId); if (pane?.isTmuxPane) pane.setResidentToken(token); }
+      catch (error) { returned = false; console.warn('Resident token could not be restored:', error.message); }
+      // 持ち主を戻せないときは新旧の起動票を残し、新しい起動の資格情報だけを失効させる。
+      if (!returned) revokeLaunchAccess(replaced.file, replaced.token);
+    }
+    // 同じペイン・同じ定義・同じトークン・同じ起動票で、すでに持ち主として記録している CLI の再照合は、持ち主の記録と接続情報の発行の状態をそのまま保つ。
+    // 持ち主の記録は launch と applyRestore が作るもの（contextFile の項目を持つ）だけを引き継ぎ、曖昧な候補の登録や異常表示用のペインの記録は引き継がない。
+    const previous = owners.get(termId);
+    const sameOwner = !!previous && Object.hasOwn(previous, 'contextFile') && previous.id === record.id && previous.token === token && previous.file === file;
+    if (sameOwner) previous.contextFile = safeContextFile(dataDirectory, config.contextFile);
+    else {
+      own(termId, { token, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile) });
+      // アプリを起動し直しても、動き続ける CLI の入口が使えるまま。ポートと資格情報は変わるため、CLI の引数にあるアクセスファイルを新しい値で書き直す（CLI 側は呼び出しのたびに読み直す）。
+      // 復元では発行しない。未発行として記録し、生存監視（alive）が、同じ CLI・同じ持ち主を確かめたうえで発行する（CLI は起動し直さない）。
+      if (config.paneAccess) owners.get(termId).accessPending = true;
+    }
+    if (result) owners.get(termId).resultSeen = true;
+    rememberHolder(file, config, getPty(termId));
+    // 記録の会話 ID は、記録と起動票のエンジンが同じときだけ使う（切り替えの途中の記録は、別のエンジンの会話 ID を持つ）。
+    const recorded = record.engine && record.engine !== config.engine ? null : record.conversationId;
+    const restored = { token, termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '', agedDefinition: agedDefinitionOf(config),
+      conversationId: config.engine === 'claude' ? config.conversationId || recorded || conversationId : conversationId, cwd: config.cwd || getPty(termId)?.cwd,
+      ...(replaced ? { relaunch: true } : {}),
+      ...(superseded.length && returned ? { cleanup: () => { for (const ticket of superseded) removeLaunchFiles(ticket.file, ticket.token); } } : {}) };
+    try {
+      if (result && !result.exited) await restoreLifecycle(termId, result.pid);
+    } catch (error) {
+      console.warn('Resident lifecycle restoration:', error.message);
+    }
+    return restored;
   }
   // 終了を確かめていない配下の控えは、起動票より先に調べる。控えがあり、起動票から引き継げないときは、停止の確認だけを引き継ぐ。
   // 不要になった起動票があるときは、結果の cleanup で返す。結果を採用する呼び出し側が、採用した記録を保存できてから実行する。
@@ -296,7 +339,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const claimed = [...candidates, ...unverified];
     if (verifyOnly) {
       if (claimed.length !== 1 || candidates.length !== 1 || candidates[0].token !== record.ownerToken) return null;
-      return restoreMatched(record, candidates[0]);
+      return applyRestore(record, { selected: verifyTicket(candidates[0]) });
     }
     if (claimed.length > 1) {
       // 曖昧なときは選ばず、全候補を保護・削除できるよう所有権だけ登録する。
@@ -310,17 +353,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       throw Object.assign(residentError(error.reason || 'restore-failed', error.message), { matchedToken: token });
     }
     if (!candidates.length) return restoreUnlisted(record);
-    let candidate = candidates[0];
+    const candidate = candidates[0];
     try {
-      const resolved = resolvePreviousTicket(record, candidate);
-      candidate = resolved.candidate;
-      const restored = await restoreMatched(record, candidate);
-      return { ...restored, ...(resolved.relaunch ? { relaunch: true } : {}), ...(resolved.cleanup ? { cleanup: resolved.cleanup } : {}) };
+      return await applyRestore(record, planRestore(record, candidate));
     } catch (error) {
+      const { token, file } = candidate;
       // 照合を保留したペインも、定義を削除したときに通常のペインへ戻せるよう、所有権は登録する。
-      if (!owners.has(String(candidate.id))) own(candidate.id, { token: candidate.token, file: candidate.file, id: record.id, unverified: true });
+      if (!owners.has(String(candidate.id))) own(candidate.id, { token, file, id: record.id, unverified: true });
       // 起動票とペインのトークンが照合できたあとの失敗。呼び出し側が、そのペインが引き継ぎの候補かを見分けられるよう、照合できたトークンを添える。
-      if (error && typeof error === 'object') error.matchedToken = candidate.token;
+      if (error && typeof error === 'object') error.matchedToken = token;
       throw error;
     }
   }
@@ -365,36 +406,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (!server || (config.holderServer?.pid === server.pid && config.holderServer.startTime === server.startTime)) return;
     try { atomicWrite(file, JSON.stringify({ ...config, holderServer: server })); }
     catch (error) { console.warn('Resident holder record:', error.message); }
-  }
-  async function restoreMatched(record, candidate) {
-    record = { ...record, termId: candidate.id, ownerToken: candidate.token };
-    const { file, config } = candidate;
-    if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
-    // 同じペイン・同じ定義・同じトークン・同じ起動票で、すでに持ち主として記録している CLI の再照合は、持ち主の記録と接続情報の発行の状態をそのまま保ち、プロセスの追跡の復元だけを行う。
-    // 持ち主の記録は launch と restoreMatched が作るもの（contextFile の項目を持つ）だけを引き継ぎ、曖昧な候補の登録や異常表示用のペインの記録は引き継がない。
-    const previous = owners.get(record.termId);
-    const sameOwner = !!previous && Object.hasOwn(previous, 'contextFile') && previous.id === record.id && previous.token === record.ownerToken && previous.file === file;
-    if (sameOwner) previous.contextFile = safeContextFile(dataDirectory, config.contextFile);
-    else {
-      own(record.termId, { token: record.ownerToken, file, id: record.id, contextFile: safeContextFile(dataDirectory, config.contextFile) });
-      // アプリを起動し直しても、動き続ける CLI の入口が使えるまま。ポートと資格情報は変わるため、CLI の引数にあるアクセスファイルを新しい値で書き直す（CLI 側は呼び出しのたびに読み直す）。
-      // 復元では発行しない。未発行として記録し、生存監視（alive）が、同じ CLI・同じ持ち主を確かめたうえで発行する（CLI は起動し直さない）。
-      if (config.paneAccess) owners.get(record.termId).accessPending = true;
-    }
-    const restoredOwner = owners.get(record.termId);
-    rememberHolder(file, config, getPty(record.termId));
-    try {
-      const result = readResult(restoredOwner);
-      if (result.token === record.ownerToken && !result.exited) await restoreLifecycle(record.termId, result.pid);
-    } catch (error) {
-      console.warn('Resident lifecycle restoration:', error.message);
-    }
-    const { result, conversationId } = inspectTicket(candidate);
-    if (result) restoredOwner.resultSeen = true;
-    // 記録の会話 ID は、記録と起動票のエンジンが同じときだけ使う（切り替えの途中の記録は、別のエンジンの会話 ID を持つ）。
-    const recorded = record.engine && record.engine !== config.engine ? null : record.conversationId;
-    return { token: record.ownerToken, termId: record.termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '', agedDefinition: agedDefinitionOf(config),
-      conversationId: config.engine === 'claude' ? config.conversationId || recorded || conversationId : conversationId, cwd: config.cwd || getPty(record.termId)?.cwd };
   }
   async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, beforeTerminate, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
     // 起動し直すペインの AI に、まだ何も送っていない段階の失敗に印を付ける。

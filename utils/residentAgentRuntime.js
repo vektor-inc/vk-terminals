@@ -1,6 +1,6 @@
 'use strict';
 const { createHash, randomUUID } = require('node:crypto');
-const { RESTRICTION_VERSION, isStaleResult } = require('./residentAgentFiles');
+const { RESTRICTION_VERSION, isEnterableFolder, isStaleResult } = require('./residentAgentFiles');
 const { normalize } = require('./residentAgents');
 const { isValidConversationId } = require('../renderer/claudeModel');
 const { residentMessage } = require('./residentAgentErrors');
@@ -37,27 +37,22 @@ function keepPreviousConversation(record, before) {
  * stage: 'before-signal'（終了の指示をまだ送っていない）/ 'unconfirmed'（送ったが終了を確かめられていない）/ 'confirmed'（終了を確かめた）/ null（終了を待つ旧 AI が無い）。
  * reason: 'cancelled'（取り消し）/ 'screen'（画面が変わった見送り）/ 'gate'（関門の見送り）/ 'stop-failed'（停止処理の失敗）/ 'prepare-failed'（起動の準備の失敗）/
  *   'conversation-pending'（終了後の会話の保存待ち）/ 'launch-failed'（起動の失敗）。
- * entrance: 'switch'（通常の起動し直し）/ 'handoff'（引き継ぎ）/ 'handoff-change'（定義の変更の反映を待つ引き継ぎ）/ 'release'（周期の監視などからの終了）。
+ * entrance: 'switch'（通常の起動し直し）/ 'handoff'（引き継ぎ）/ 'release'（周期の監視などからの終了）。
  *
  * 戻り値:
  *   paneUnconfirmed: 理由を pane-unconfirmed にする。
  *   needsRestart: 画面の入力欄を待たず、次の調停で終了の確認からやり直す（false は今の値を保つ）。
  *   count: 起動の失敗を 1 回と数える。
  *   handoff: 'keep'（失敗にせず引き継ぎを終える）/ 'count'（引き継ぎの失敗）/ 'rollback'（元の会話へ戻す）/ null（引き継ぎではない）。
- *   block: 持ち主と定義の改訂が同じ間は、次の引き継ぎを始めない。
  */
 function decideStop({ stage, reason, entrance }) {
-  const handoff = entrance === 'handoff' || entrance === 'handoff-change';
-  const action = ({ paneUnconfirmed = false, needsRestart = false, count = false, takeover = 'keep', block = false } = {}) =>
-    ({ paneUnconfirmed, needsRestart, count, handoff: handoff ? takeover : null, block: handoff && block });
+  const action = ({ paneUnconfirmed = false, needsRestart = false, count = false, takeover = 'keep' } = {}) =>
+    ({ paneUnconfirmed, needsRestart, count, handoff: entrance === 'handoff' ? takeover : null });
   if (stage === 'unconfirmed') return action({ paneUnconfirmed: true, needsRestart: true, takeover: 'rollback' });
   if (entrance === 'release') return action();
   if (stage === 'before-signal') {
     if (reason === 'launch-failed') return action({ count: true, takeover: 'count' });
-    if (reason === 'prepare-failed') return action({ takeover: 'count' });
-    // 定義の変更を待たない引き継ぎには、停止をやり直す別の処理が無いため、失敗に数えて上限を働かせる。
-    if (reason === 'stop-failed') return action(entrance === 'handoff' ? { takeover: 'count' } : { block: true });
-    return action({ block: reason === 'gate' });
+    return action({ takeover: ['prepare-failed', 'stop-failed'].includes(reason) ? 'count' : 'keep' });
   }
   if (reason === 'conversation-pending') return action({ takeover: 'count' });
   const stopped = stage === 'confirmed';
@@ -223,11 +218,17 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 旧 AI へ最初の終了の指示を送る直前に通す関門。自動の終了は、ペインが一覧にあってもなくても、すべてここを通す。
   // 同期で判定と保存を終える。呼んだ側は、戻り値を確かめたら、待ちを挟まず指示を送る。
   // 利用者の停止・定義の削除は確かめずに送る。エンジンを切り替えるときは、引き継ぐ会話 ID を読めて、切り替える前の会話を保存できたときだけ送る。
+  // 戻る先の会話の控えがあるのに、そのフォルダを使えない間も送らない（前の停止を終えるだけの回は除く）。
   // restartToken は、一覧にあるペインで起動し直すときに、起動し直しを始めたこととして同じ 1 回の保存で残す。
-  // 戻り値: 'ok'（送ってよい）/ 'unreadable'（会話 ID を読めない）/ 'unsaved'（保存できない）。'ok' 以外は、次の調停でやり直す。
+  // 戻り値: 'ok'（送ってよい）/ 'folder'（控えのフォルダを使えない）/ 'unreadable'（会話 ID を読めない）/ 'unsaved'（保存できない）。'ok' 以外は、次の調停でやり直す。
   function passStopGate(entry, { restartToken } = {}) {
     const { record, desired } = entry;
     const switching = !!desired && !record.stopped && desired.engine !== record.engine;
+    // 控えの会話へ戻す起動し直し（エンジンの切り替えと、控えを消す前の起動し直し）。引き継ぎは控えを使わない。
+    const kept = record.previousConversation;
+    const resumes = !!desired && !record.stopped && !entry.stopPending && !entry.handoffRun && kept?.engine === desired.engine
+      && (switching || kept.conversationId === record.conversationId);
+    if (resumes && kept.cwd && !isEnterableFolder(kept.cwd)) return 'folder';
     if (!switching && !restartToken) return 'ok';
     const token = entry.token || record.ownerToken;
     const next = { ...record };
@@ -318,7 +319,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.failures >= MAX_FAILURES ? entry.record.reason : '' });
     return false;
   }
-  // 戻り値: 手放しを見送ったら false。
+  // 戻り値: 手放しを見送ったら false。この回に終了の指示を送って終了させたら 'signaled'。
   async function release(entry) {
     if (!entry.record.termId) return true;
     entry.heldStopFailure = null; // 引き継いだ停止の失敗は、このやり直しの結果に置き換える。
@@ -346,7 +347,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     transition(entry, { status: entry.record.stopped ? 'stopped' : entry.record.failures >= MAX_FAILURES ? 'error' : 'starting', reason: entry.record.stopped ? '' : entry.record.reason });
     entry.runningSince = null;
     publishSafe(entry); // ペインはもう片付けた。保存の失敗で呼び出し元の操作を失敗にせず、保存は次の機会にやり直す。
-    return true;
+    return termination.signaled ? 'signaled' : true;
   }
   function failed(entry, reason, engine) {
     const failures = Math.min(MAX_FAILURES, entry.record.failures + 1);
@@ -387,8 +388,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     // stage が null のままなら、終了を待つ旧 AI が無い起動。
     const termination = { stage: null, reason: null };
     const decide = () => {
-      const entrance = !handoffRun ? 'switch' : entry.record.definitionHash !== definitionHash(agent) ? 'handoff-change' : 'handoff';
-      const action = decideStop({ stage: termination.stage, reason: termination.reason, entrance });
+      const action = decideStop({ stage: termination.stage, reason: termination.reason, entrance: handoffRun ? 'handoff' : 'switch' });
       if (handoffRun) Object.assign(handoffRun, { action, stage: termination.stage });
       if (action.needsRestart && entry.record.termId && entry.desired && !entry.record.stopped && !closed) entry.needsRestart = true;
       return action;
@@ -461,7 +461,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
           applyEngine();
           entry.accessHold = false; // 持ち主を新しい起動へ切り替えた。
           // 元の会話を開き直す起動票のトークンを保存し、その CLI の生存を確かめるまで復旧を終えない（アプリの再起動をまたいでも判定できる）。
-          if (!handoffRun && entry.record.handoff?.rollback === true) entry.record.handoff.rollbackToken = token;
+          // 別のエンジンの起動は、元の会話を開き直した起動ではない（会話 ID の一致は、requireConversation が保証する）。
+          if (!handoffRun && !switching && entry.record.handoff?.rollback === true) entry.record.handoff.rollbackToken = token;
           transition(entry, { status: 'starting' }); publishSafe(entry);
         } });
       if (result?.cancelled) {
@@ -469,7 +470,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         if (entry.token === token) entry.needsRestart = true;
         termination.reason ||= 'cancelled';
         decide();
-        // 終了の指示を関門で見送った回は、引き継ぎの起動でも失敗にしない。
+        // 終了の指示を関門で見送った回（エンジンの切り替えだけで起きる）。
         if (termination.reason === 'gate') return 'pre-stop-failed';
         return handoffRun ? 'cancelled' : undefined;
       }
@@ -1115,7 +1116,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
               // 引き継ぎの新しい会話が終了したときは、起動の失敗に数えず、元の会話へ戻す。
               const handoffConsumed = steps ? steps.onLiveFailed(entry) : false;
               if (handoffConsumed === 'deferred') return; // 元の会話へ戻す記録を保存できない。保留を続け、次の周期でやり直す。
-              if (live?.paneLost && !await release(entry)) return;
+              const released = live?.paneLost ? await release(entry) : true;
+              if (!released) return;
               if (!entry.desired) return;
               // 終了した起動のエンジン（記録の engine）がいまの定義と違うときは、失敗回数・異常の表示に使わず、最新の定義で起動する。
               if (entry.desired.engine !== entry.record.engine) {
@@ -1123,7 +1125,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
                 publishSafe(entry);
               } else {
                 transition(entry, { needsRestart: true, failures: live?.permanent && !handoffConsumed ? MAX_FAILURES - 1 : entry.record.failures });
-                if (handoffConsumed) publishSafe(entry); else failed(entry, live?.reason || 'cli-exited');
+                // 一覧から外れただけで動いていた CLI を、この回に終了させたときは、起動の失敗に数えない。
+                if (handoffConsumed || released === 'signaled') publishSafe(entry); else failed(entry, live?.reason || 'cli-exited');
               }
             } else if (live === true) {
               transition(entry, { status: 'running', failures: entry.runningSince !== null && now() - entry.runningSince >= STABLE_RUNNING_MS ? 0 : entry.record.failures });

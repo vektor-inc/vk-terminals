@@ -4450,6 +4450,7 @@ function startResidents() {
       const { slot, release } = claimPaneRestartSlot(termId);
       let staged;
       let launched = false;
+      let stopped = false; // 旧 CLI を終了して、起動コマンドを書く段階へ進んだ。
       let guarded = false; // 終了の直前の確認で止めた理由: false=改訂が変わった（取り消し）、'deferred'=画面が変わっただけ（入力枠が空いたら起動し直す）
       try {
         staged = stagePaneBackgroundWork(termId, agentGenerations.get(termId) + 1, engine, { residentStatusline: true }, ptyShellExecutables.get(termId));
@@ -4466,7 +4467,7 @@ function startResidents() {
               conditionalTerminalInput.markChanged(termId);
               return true;
             },
-            afterStop: () => { afterStop?.(); return true; },
+            afterStop: () => { afterStop?.(); stopped = true; return true; },
             onSignal,
           }), null);
         if (result === RESTART_GUARDED) return guarded;
@@ -4474,7 +4475,8 @@ function startResidents() {
           launched = true; staged.commit(); bindHolderBackgroundWork(termId, p, agentGenerations.get(termId));
           if (win && !win.isDestroyed()) win.webContents.send('terminal:engine-changed', termId, engine);
         }
-        return result === true;
+        // 終了のあとの false は、書き込みの前の取り消し（書き込みの例外は、そのまま投げる）。
+        return result === false && stopped ? 'cancelled' : result === true;
       } finally {
         if (!launched) staged?.discard();
         if (restartAgentOperations.get(termId) === slot) restartAgentOperations.delete(termId); release(); }

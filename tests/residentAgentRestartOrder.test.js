@@ -2661,29 +2661,6 @@ const handoffDeps = () => ({
   completionSeen: async () => false, deliverText: async () => 'not-sent', humanInput: { mark: () => 0, changedSince: () => false },
   sweepOrphans() {}, pending: { setState() {}, list: () => [], add: () => ({ ok: false }), remove() {} }, retryWait: async () => {},
 });
-// エンジンの切り替えが入力欄を待っている間に引き継ぎが始まると、引き継ぎの起動が切り替えを伴う。
-for (const lost of [false, true]) {
-  test(`#839: 記録を保存できない間は、引き継ぎの起動の準備でも旧 AI を終了しない（${lost ? '準備の間にペインが一覧から外れる' : '一覧にあるペイン'}）`, async t => {
-    const { w, original } = await waitingSwitch(t, handoffDeps());
-    const launched = [...w.state.written];
-    w.state.snapshot = null;
-    await w.runtime.tick(); // 要点を頼む。
-    assert.equal(stored(w).handoff?.phase, 'summarizing');
-    const held = holdOnTmux(w);
-    const allow = failSaves(w, value => !!value.previousConversation);
-    if (lost) loseDuringPreparation(t, w);
-    await w.runtime.tick(); // 要点を読み、引き継ぎの起動へ進む。
-    assert.equal(w.panes.has('5'), !lost);
-    for (let i = 0; i < 2; i++) await w.runtime.tick();
-    assertNotSent(w, held, original, launched);
-    allow();
-    w.state.time = Date.now() + 1; // 引き継ぎは間を置くため、この回は通常の切り替えが進む。
-    for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
-    assert.equal(w.view().engine, 'codex');
-    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
-  });
-}
-
 for (const [label, leave] of [['停止', w => w.runtime.stop('one')], ['定義の削除', w => w.runtime.reconcile({ agents: [], error: '' })]]) {
   test(`#839: 記録を保存できなくても、利用者の${label}は一覧から外れた旧 AI を終了する`, async t => {
     const { w } = await waitingSwitch(t);
@@ -2736,40 +2713,31 @@ function watchKept(w) {
   return kept;
 }
 
-for (const handoff of [false, true]) {
-  test(`#839: 停止で控えた配下がある状態で再開してエンジンを切り替えても、記録を保存できない間は配下へ指示を送らない（${handoff ? '引き継ぎ' : '通常の切り替え'}）`, async t => {
-    const w = world(t, null, handoff ? handoffDeps() : null);
-    const original = await boot(w);
-    const held = await stopFailedThenResumed(w);
-    w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
-    await define(w, 'codex');
-    if (handoff) {
-      w.state.snapshot = null;
-      await w.runtime.tick(); // 要点を頼む。
-      assert.equal(stored(w).handoff?.phase, 'summarizing');
-    }
-    const launched = [...w.state.written];
-    const saved = held.saved();
-    const allow = failSaves(w, value => !!value.previousConversation);
-    w.state.snapshot = null;
-    for (let i = 0; i < 3; i++) await w.runtime.tick();
-    assertNotSent(w, held, original, launched);
-    assert.equal(held.ledger.hasChildren('5'), true, '配下の控えを残す');
-    assert.equal(held.saved(), saved, '保存した控えを変えない');
-    assert.notEqual(w.view().status, 'error');
-    assert.equal(stored(w).handoffNotice, undefined);
-    assert.equal(stored(w).handoffFailures, undefined);
-    allow();
-    const kept = watchKept(w);
-    w.state.time = Date.now() + 1;
-    for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
-    assert.equal(w.view().engine, 'codex');
-    assert.ok(held.signals.length > 0);
-    assert.equal(held.ledger.hasChildren('5'), false);
-    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
-    assert.equal(new Set(kept).size, 1, '関門を同じ回にもう一度通っても、控えは変わらない');
-  });
-}
+test('#839: 停止で控えた配下がある状態で再開してエンジンを切り替えても、記録を保存できない間は配下へ指示を送らない（通常の切り替え）', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  const held = await stopFailedThenResumed(w);
+  w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
+  await define(w, 'codex');
+  const launched = [...w.state.written];
+  const saved = held.saved();
+  const allow = failSaves(w, value => !!value.previousConversation);
+  w.state.snapshot = null;
+  for (let i = 0; i < 3; i++) await w.runtime.tick();
+  assertNotSent(w, held, original, launched);
+  assert.equal(held.ledger.hasChildren('5'), true, '配下の控えを残す');
+  assert.equal(held.saved(), saved, '保存した控えを変えない');
+  assert.notEqual(w.view().status, 'error');
+  allow();
+  const kept = watchKept(w);
+  w.state.time = Date.now() + 1;
+  for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+  assert.equal(w.view().engine, 'codex');
+  assert.ok(held.signals.length > 0);
+  assert.equal(held.ledger.hasChildren('5'), false);
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+  assert.equal(new Set(kept).size, 1, '関門を同じ回にもう一度通っても、控えは変わらない');
+});
 
 test('#839: 停止で控えた配下がある状態で再開し、エンジンを切り替えない起動し直しは、記録を保存できなくても配下の終了を進める', async t => {
   const w = world(t);
@@ -2782,71 +2750,15 @@ test('#839: 停止で控えた配下がある状態で再開し、エンジン�
   assert.equal(held.ledger.hasChildren('5'), false);
 });
 
-for (const where of ['一覧にあるペイン', '準備の間に一覧から外れる', '控えた配下がある']) {
-  for (const cause of ['保存できない', '起動結果を読めない']) {
-    test(`#839: 引き継ぎの起動の準備で終了の指示を見送った回は、引き継ぎの失敗にしない（${where} × ${cause}）`, async t => {
-      const unreadable = cause === '起動結果を読めない';
-      const w = world(t, null, handoffDeps());
-      let codex = null;
-      if (unreadable) codex = await bootCodexUnrecorded(w); else await boot(w);
-      const [from, to] = unreadable ? ['codex', 'claude'] : ['claude', 'codex'];
-      const held = where === '控えた配下がある' ? await stopFailedThenResumed(w) : null;
-      w.state.snapshot = { ...screenOf(from), gen: w.state.gen, externalWaiting: true };
-      await define(w, to);
-      w.state.snapshot = { ...screenOf(from), gen: w.state.gen };
-      await w.runtime.tick(); // 要点を頼む。
-      assert.equal(stored(w).handoff?.phase, 'summarizing');
-      const sent = held || holdOnTmux(w);
-      const launched = [...w.state.written];
-      if (unreadable) writeResult(codex, 'unreadable'); else failSaves(w, value => !!value.previousConversation);
-      if (where === '準備の間に一覧から外れる') loseDuringPreparation(t, w);
-      await w.runtime.tick(); // 要点を読み、引き継ぎの起動へ進む。
-      assert.deepEqual([w.state.signals, sent.signals, sent.kills], [[], [], []]);
-      assert.deepEqual(w.state.written, launched);
-      assert.equal(stored(w).handoff, undefined, '引き継ぎは終える');
-      assert.equal(stored(w).handoffNotice, undefined, '失敗を案内しない');
-      assert.equal(stored(w).handoffFailures, undefined, '引き継ぎの失敗を数えない');
-      assert.equal(w.view().failures, 0);
-      assert.equal(w.view().engine, from);
-    });
-  }
-}
-
-test('#839: 引き継ぎの起動の準備で旧ペインがもう無く、会話を保存できないときは、引き継ぎの失敗として終え、保存できたら元の会話を控えて切り替える', async t => {
-  const { w, original } = await waitingSwitch(t, handoffDeps());
-  w.state.snapshot = null;
-  await w.runtime.tick();
-  const held = holdOnTmux(w);
-  held.tmux.present = false;
-  w.state.cli = false;
-  const allow = failSaves(w, value => value.conversationId === OTHER);
-  // 起動結果にだけある新しい会話 ID を、手放す前に保存させる。
-  writePrivate(ticketPath(w, original.token), { ...readTicket(w, original.token), conversationId: OTHER });
-  loseDuringPreparation(t, w);
-  await w.runtime.tick();
-  assert.deepEqual([held.signals, held.kills], [[], []]);
-  assert.equal(stored(w).handoffNotice, 'failed');
-  assert.equal(stored(w).ownerToken, original.token, '起動の情報は残す');
-  allow();
-  for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
-  assert.equal(w.view().engine, 'codex');
-  assert.equal(stored(w).previousConversation.engine, 'claude');
-});
-
 // ─── 控えた配下の終了と、今の AI の終了を、1 回の終了として扱う ───
-// 控えた配下がある状態で再開し、Codex への切り替え（handoff なら引き継ぎの起動）が入力欄の空きを待っている状態。
-async function recordedSwitch(t, handoff, deps = handoffDeps(), stopOptions = {}) {
-  const w = world(t, null, handoff ? deps : null);
+// 控えた配下がある状態で再開し、Codex への切り替えが入力欄の空きを待っている状態。
+async function recordedSwitch(t, deps = null, stopOptions = {}) {
+  const w = world(t, null, deps);
   const original = await boot(w);
   const held = await stopFailedThenResumed(w, stopOptions);
   w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
   await define(w, 'codex');
-  if (handoff) {
-    if (deps.realAlive) runCli(w); // 生存確認を実物で行う場合は、動いている起動結果を置く。
-    w.state.snapshot = null;
-    await w.runtime.tick(); // 要点を頼む。
-    assert.equal(stored(w).handoff?.phase, 'summarizing');
-  }
+  if (deps?.realAlive) runCli(w); // 生存確認を実物で行う場合は、動いている起動結果を置く。
   w.state.snapshot = null;
   return { w, original, held, launched: [...w.state.written] };
 }
@@ -2854,127 +2766,113 @@ async function recordedSwitch(t, handoff, deps = handoffDeps(), stopOptions = {}
 function duringList(w, action) {
   w.state.onList = () => { w.state.onList = null; return action(); };
 }
-for (const handoff of [false, true]) {
-  const route = handoff ? '引き継ぎ' : '通常の切り替え';
-  test(`#839: 控えた配下へ指示を送る前、プロセス表を待つ間に定義を戻したら、指示を送らない（${route}）`, async t => {
-    const { w, original, held, launched } = await recordedSwitch(t, handoff);
-    let reverted;
-    duringList(w, () => { reverted = define(w, 'claude'); });
-    await w.runtime.tick();
-    await reverted;
-    assert.ok(reverted, '割り込んだ');
-    assertNotSent(w, held, original, launched);
-    assert.equal(held.ledger.hasChildren('5'), true, '配下の控えを残す');
-    assert.notEqual(w.view().status, 'error');
-    assert.equal(stored(w).handoffFailures, undefined);
-  });
+test('#839: 控えた配下へ指示を送る前、プロセス表を待つ間に定義を戻したら、指示を送らない（通常の切り替え）', async t => {
+  const { w, original, held, launched } = await recordedSwitch(t);
+  let reverted;
+  duringList(w, () => { reverted = define(w, 'claude'); });
+  await w.runtime.tick();
+  await reverted;
+  assert.ok(reverted, '割り込んだ');
+  assertNotSent(w, held, original, launched);
+  assert.equal(held.ledger.hasChildren('5'), true, '配下の控えを残す');
+  assert.notEqual(w.view().status, 'error');
+});
 
-  test(`#839: 控えた配下を終了したあとは、2 回目の保存の確認をせず、同じ回で起動する（保存に失敗するようになっても。${route}）`, async t => {
-    const { w, original, held, launched } = await recordedSwitch(t, handoff);
-    const kept = watchKept(w);
-    let allow;
-    w.state.onSignal = () => { allow = failSaves(w, value => !!value.previousConversation); };
-    await w.runtime.tick();
-    assert.ok(held.signals.length > 0);
-    assert.equal(w.state.written.length, launched.length + 1, '同じ回で起動する');
-    assert.equal(w.view().failures, 0);
-    assert.notEqual(w.view().status, 'error');
-    allow();
-    await w.runtime.tick();
-    assert.equal(w.view().engine, 'codex');
-    assert.ok(kept.length > 0);
-    assert.equal(stored(w).previousConversation.conversationId, original.conversationId, '保存した控えは消さない');
-  });
+test('#839: 控えた配下を終了したあとは、2 回目の保存の確認をせず、同じ回で起動する（保存に失敗するようになっても。通常の切り替え）', async t => {
+  const { w, original, held, launched } = await recordedSwitch(t);
+  const kept = watchKept(w);
+  let allow;
+  w.state.onSignal = () => { allow = failSaves(w, value => !!value.previousConversation); };
+  await w.runtime.tick();
+  assert.ok(held.signals.length > 0);
+  assert.equal(w.state.written.length, launched.length + 1, '同じ回で起動する');
+  assert.equal(w.view().failures, 0);
+  assert.notEqual(w.view().status, 'error');
+  allow();
+  await w.runtime.tick();
+  assert.equal(w.view().engine, 'codex');
+  assert.ok(kept.length > 0);
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId, '保存した控えは消さない');
+});
 
-  test(`#839: 控えた配下を終了している間に定義を戻したら、失敗に数えず、入力欄を待たず元の会話で起動し直す（${route}）`, async t => {
-    const { w, original, held, launched } = await recordedSwitch(t, handoff, { ...handoffDeps(), realAlive: true });
-    let reverted;
-    w.state.onSignal = () => {
-      exitCli(w, 'cli-exited'); // 終了させた旧 AI の起動結果。元の定義の起動失敗として数えてはいけない。
-      w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; // 入力欄は現れない。
-      reverted = define(w, 'claude');
-    };
-    await w.runtime.tick();
-    await reverted;
-    assert.ok(held.signals.length > 0);
-    for (let i = 0; i < 3 && w.state.written.length === launched.length; i++) await w.runtime.tick();
-    assert.equal(w.state.written.length, launched.length + 1, '入力欄を待たずに起動する');
-    assert.deepEqual([w.view().engine, w.view().failures], ['claude', 0]);
-    assert.equal(readTicket(w, w.view().ownerToken).conversationId, original.conversationId);
-    assert.notEqual(w.view().status, 'error');
-    assert.equal(stored(w).handoffFailures, undefined);
-  });
-
-  test(`#839: 控えた配下へ指示を送る前にプロセス表を取れなければ、前のペインの終了の未確認にせず、次の周期でやり直す（${route}）`, async t => {
-    const { w, original, held, launched } = await recordedSwitch(t, handoff);
-    duringList(w, () => { throw new Error('ps failed'); });
-    await w.runtime.tick();
-    assertNotSent(w, held, original, launched);
-    assert.equal(held.ledger.hasChildren('5'), true);
-    assert.notEqual(w.view().reason, 'pane-unconfirmed');
-    assert.equal(stored(w).handoffNotice, undefined, '引き継ぎの失敗を案内しない');
-    assert.equal(stored(w).handoffFailures, undefined, '引き継ぎの失敗を数えない');
-    await w.runtime.tick();
-    assert.equal(w.view().engine, 'codex', '次の調停で切り替える');
-    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
-  });
-
-  test(`#839: 控えた配下が指示の前にすべて自然に終了していれば、今の AI の終了の直前の確認を通して切り替える（${route}）`, async t => {
-    const { w, original, held } = await recordedSwitch(t, handoff);
-    w.state.cli = false;
-    for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
-    assert.deepEqual(held.signals, []);
-    assert.equal(held.ledger.hasChildren('5'), false);
-    assert.equal(w.view().engine, 'codex');
-    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
-  });
-}
-
-for (const handoff of [false, true]) {
-  const route = handoff ? '引き継ぎ' : '通常の切り替え';
-  test(`#839: 控えた配下へ指示を送る前、プロセス表を待つ間に画面が変わったら、指示を送らず、引き継ぎの失敗にもしない（${route}）`, async t => {
-    const { w, original, held, launched } = await recordedSwitch(t, handoff);
-    duringList(w, () => { w.state.gen++; });
-    await w.runtime.tick();
-    assert.equal(w.state.onList, null, '割り込んだ');
-    assertNotSent(w, held, original, launched);
-    assert.equal(held.ledger.hasChildren('5'), true);
-    assert.equal(stored(w).handoffNotice, undefined);
-    assert.equal(stored(w).handoffFailures, undefined);
-  });
-
-  test(`#839: 控えた配下へ指示を送ったあと終了を確かめられなければ、pane-unconfirmed にして失敗に数えず、次は入力欄を待たず終了からやり直す（${route}）`, async t => {
-    const { w, original, held, launched } = await recordedSwitch(t, handoff);
-    duringList(w, () => { w.state.refuseSignals = true; });
-    await w.runtime.tick();
-    assert.deepEqual(w.state.written, launched);
-    assert.equal(w.view().failures, 0);
-    assert.equal(stored(w).previousConversation.conversationId, original.conversationId, '保存した控えは消さない');
-    assert.equal(held.ledger.hasChildren('5'), true);
-    w.state.refuseSignals = false;
+test('#839: 控えた配下を終了している間に定義を戻したら、失敗に数えず、入力欄を待たず元の会話で起動し直す（通常の切り替え）', async t => {
+  const { w, original, held, launched } = await recordedSwitch(t, { realAlive: true });
+  let reverted;
+  w.state.onSignal = () => {
+    exitCli(w, 'cli-exited'); // 終了させた旧 AI の起動結果。元の定義の起動失敗として数えてはいけない。
     w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; // 入力欄は現れない。
-    for (let i = 0; i < 4 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
-    assert.deepEqual([w.view().engine, w.view().failures], ['codex', 0]);
-    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
-  });
-}
+    reverted = define(w, 'claude');
+  };
+  await w.runtime.tick();
+  await reverted;
+  assert.ok(held.signals.length > 0);
+  for (let i = 0; i < 3 && w.state.written.length === launched.length; i++) await w.runtime.tick();
+  assert.equal(w.state.written.length, launched.length + 1, '入力欄を待たずに起動する');
+  assert.deepEqual([w.view().engine, w.view().failures], ['claude', 0]);
+  assert.equal(readTicket(w, w.view().ownerToken).conversationId, original.conversationId);
+  assert.notEqual(w.view().status, 'error');
+});
+
+test('#839: 控えた配下へ指示を送る前にプロセス表を取れなければ、前のペインの終了の未確認にせず、次の周期でやり直す（通常の切り替え）', async t => {
+  const { w, original, held, launched } = await recordedSwitch(t);
+  duringList(w, () => { throw new Error('ps failed'); });
+  await w.runtime.tick();
+  assertNotSent(w, held, original, launched);
+  assert.equal(held.ledger.hasChildren('5'), true);
+  assert.notEqual(w.view().reason, 'pane-unconfirmed');
+  await w.runtime.tick();
+  assert.equal(w.view().engine, 'codex', '次の調停で切り替える');
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+});
+
+test('#839: 控えた配下が指示の前にすべて自然に終了していれば、今の AI の終了の直前の確認を通して切り替える（通常の切り替え）', async t => {
+  const { w, original, held } = await recordedSwitch(t);
+  w.state.cli = false;
+  for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+  assert.deepEqual(held.signals, []);
+  assert.equal(held.ledger.hasChildren('5'), false);
+  assert.equal(w.view().engine, 'codex');
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+});
+
+test('#839: 控えた配下へ指示を送る前、プロセス表を待つ間に画面が変わったら、指示を送らず、引き継ぎの失敗にもしない（通常の切り替え）', async t => {
+  const { w, original, held, launched } = await recordedSwitch(t);
+  duringList(w, () => { w.state.gen++; });
+  await w.runtime.tick();
+  assert.equal(w.state.onList, null, '割り込んだ');
+  assertNotSent(w, held, original, launched);
+  assert.equal(held.ledger.hasChildren('5'), true);
+});
+
+test('#839: 控えた配下へ指示を送ったあと終了を確かめられなければ、pane-unconfirmed にして失敗に数えず、次は入力欄を待たず終了からやり直す（通常の切り替え）', async t => {
+  const { w, original, held, launched } = await recordedSwitch(t);
+  duringList(w, () => { w.state.refuseSignals = true; });
+  await w.runtime.tick();
+  assert.deepEqual(w.state.written, launched);
+  assert.equal(w.view().failures, 0);
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId, '保存した控えは消さない');
+  assert.equal(held.ledger.hasChildren('5'), true);
+  w.state.refuseSignals = false;
+  w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; // 入力欄は現れない。
+  for (let i = 0; i < 4 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+  assert.deepEqual([w.view().engine, w.view().failures], ['codex', 0]);
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+});
 
 // 控えた配下の終了と今の CLI の終了は 1 回の終了のため、あとの側の確認まで済まなければ、終了を確かめたことにしない。
-for (const handoff of [false, true]) {
-  test(`#839: 控えた配下を終了したあと、今の AI の側の終了の確認に失敗したら、起動の失敗に数えず、入力欄を待たず終了からやり直す（${handoff ? '引き継ぎ' : '通常の切り替え'}）`, async t => {
-    const { w, original, held, launched } = await recordedSwitch(t, handoff);
-    w.state.onSignal = () => { w.state.hook = () => { throw new Error('ps failed'); }; };
-    await w.runtime.tick();
-    assert.ok(held.signals.length > 0);
-    assert.equal(w.state.hook, null, '今の AI の側の確認まで進んだ');
-    assert.deepEqual(w.state.written, launched);
-    assert.equal(w.view().failures, 0);
-    w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; // 入力欄は現れない。
-    for (let i = 0; i < 4 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
-    assert.deepEqual([w.view().engine, w.view().failures], ['codex', 0]);
-    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
-  });
-}
+test('#839: 控えた配下を終了したあと、今の AI の側の終了の確認に失敗したら、起動の失敗に数えず、入力欄を待たず終了からやり直す（通常の切り替え）', async t => {
+  const { w, original, held, launched } = await recordedSwitch(t);
+  w.state.onSignal = () => { w.state.hook = () => { throw new Error('ps failed'); }; };
+  await w.runtime.tick();
+  assert.ok(held.signals.length > 0);
+  assert.equal(w.state.hook, null, '今の AI の側の確認まで進んだ');
+  assert.deepEqual(w.state.written, launched);
+  assert.equal(w.view().failures, 0);
+  w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; // 入力欄は現れない。
+  for (let i = 0; i < 4 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+  assert.deepEqual([w.view().engine, w.view().failures], ['codex', 0]);
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+});
 
 test('#839: 控えた配下へ指示を送る前、プロセス表を待つ間に控えのフォルダを使えなくなったら、指示を送らない', async t => {
   const { w, folder, original } = await bootInFolder(t, 'claude');
@@ -3015,82 +2913,45 @@ function trackLifecycle(w, held) {
   w.state.screenAvailable = tracked;
   return tracked;
 }
-for (const handoff of [false, true]) {
-  const route = handoff ? '引き継ぎ' : '通常の切り替え';
-  for (const [cause, interrupt] of [['画面が変わって見送った', w => { w.state.gen++; }], ['プロセス表を取れなかった', () => { throw new Error('ps failed'); }]]) {
-    test(`#839: 控えた配下への指示の前に${cause}回は、旧 AI のプロセス追跡を残し、次の調停で切り替える（${route}）`, async t => {
-      const { w, held, launched } = await recordedSwitch(t, handoff);
-      const tracked = trackLifecycle(w, held);
-      duringList(w, () => interrupt(w));
-      await w.runtime.tick();
-      assert.equal(w.state.onList, null, '割り込んだ');
-      assert.deepEqual([held.signals, w.state.written], [[], launched]);
-      assert.equal(tracked(), true, '追跡を残す');
-      for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
-      assert.equal(w.view().engine, 'codex');
-      assert.ok(held.signals.length > 0);
-      assert.equal(tracked(), false, '指示を送った回は追跡を止める');
-    });
-  }
-
-  test(`#839: 配下の控えを保存できなければ、指示を送らず、指示の後の扱いにもせず、保存できたら画面の条件を確かめてから切り替える（${route}）`, async t => {
-    const { w, original, held, launched } = await recordedSwitch(t, handoff, handoffDeps(), { ledgerFails: true });
+for (const [cause, interrupt] of [['画面が変わって見送った', w => { w.state.gen++; }], ['プロセス表を取れなかった', () => { throw new Error('ps failed'); }]]) {
+  test(`#839: 控えた配下への指示の前に${cause}回は、旧 AI のプロセス追跡を残し、次の調停で切り替える（通常の切り替え）`, async t => {
+    const { w, held, launched } = await recordedSwitch(t);
     const tracked = trackLifecycle(w, held);
+    duringList(w, () => interrupt(w));
     await w.runtime.tick();
+    assert.equal(w.state.onList, null, '割り込んだ');
     assert.deepEqual([held.signals, w.state.written], [[], launched]);
-    assert.equal(tracked(), true);
-    assert.equal(held.ledger.hasChildren('5'), true);
-    assert.notEqual(w.view().status, 'error');
-    assert.equal(stored(w).handoff, undefined, '引き継ぎは復旧へ進まず終える');
-    assert.equal(stored(w).handoffNotice, undefined);
-    assert.equal(stored(w).handoffFailures, undefined);
-    w.state.failLedger = false;
-    w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; // 利用者が入力を始めた。
-    for (let i = 0; i < 2; i++) await w.runtime.tick();
-    assert.deepEqual(held.signals, [], '画面の条件を確かめる');
-    w.state.snapshot = null;
+    assert.equal(tracked(), true, '追跡を残す');
     for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
     assert.equal(w.view().engine, 'codex');
-    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+    assert.ok(held.signals.length > 0);
+    assert.equal(tracked(), false, '指示を送った回は追跡を止める');
   });
 }
 
-test('#839: 引き継ぎで、控えた配下が無いまま今の AI の終了の前にプロセス表を取れなければ、引き継ぎの失敗にせず、次の調停で切り替える', async t => {
-  const { w } = await waitingSwitch(t, handoffDeps());
+test(`#839: 配下の控えを保存できなければ、指示を送らず、指示の後の扱いにもせず、保存できたら画面の条件を確かめてから切り替える（通常の切り替え）`, async t => {
+  const { w, original, held, launched } = await recordedSwitch(t, null, { ledgerFails: true });
+  const tracked = trackLifecycle(w, held);
+  await w.runtime.tick();
+  assert.deepEqual([held.signals, w.state.written], [[], launched]);
+  assert.equal(tracked(), true);
+  assert.equal(held.ledger.hasChildren('5'), true);
+  assert.notEqual(w.view().status, 'error');
+  w.state.failLedger = false;
+  w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true }; // 利用者が入力を始めた。
+  for (let i = 0; i < 2; i++) await w.runtime.tick();
+  assert.deepEqual(held.signals, [], '画面の条件を確かめる');
   w.state.snapshot = null;
-  await w.runtime.tick(); // 要点を頼む。
-  w.state.hook = () => { throw new Error('ps failed'); };
-  await w.runtime.tick();
-  assert.equal(w.state.hook, null);
-  assert.deepEqual(w.state.signals, []);
-  assert.deepEqual([stored(w).handoff, stored(w).handoffNotice, stored(w).handoffFailures], [undefined, undefined, undefined]);
-  await w.runtime.tick();
+  for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
   assert.equal(w.view().engine, 'codex');
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
 });
 
 test('#839: 引き継ぎで、起動の準備（起動票の用意）に失敗した回は、今までどおり引き継ぎの失敗として数える', async t => {
-  const { w } = await waitingSwitch(t, handoffDeps());
-  w.state.snapshot = null;
-  await w.runtime.tick();
+  const { w } = await ordinaryHandoff(t);
   w.state.onRestart = () => { throw new Error('staging failed'); };
   await w.runtime.tick();
   assert.deepEqual([stored(w).handoffNotice, stored(w).handoffFailures], ['failed', 1]);
-});
-
-test('#839: 定義の変更を待つ引き継ぎで停止を始められなければ、持ち主と改訂が同じ間は要点を頼み直さない', async t => {
-  let requests = 0;
-  const { w } = await waitingSwitch(t, { ...handoffDeps(), requestSummary: async () => { requests++; return 'delivered'; } });
-  let at = Date.now();
-  w.state.time = at;
-  w.state.snapshot = null;
-  const failPs = () => { w.state.hook = () => { failPs(); throw new Error('ps failed'); }; };
-  failPs();
-  for (let i = 0; i < 6; i++) await w.runtime.tick();
-  assert.equal(requests, 1);
-  w.state.time = at + 61_000;
-  for (let i = 0; i < 6; i++) await w.runtime.tick();
-  assert.equal(requests, 1);
-  assert.equal(stored(w).handoffFailures, undefined);
 });
 
 test('#839: 利用者の停止では、配下がある場合もペインだけの場合もプロセス追跡を止め、プロセス表を取れない停止では残す', async t => {
@@ -3123,22 +2984,22 @@ test('#839: 控えた配下は終了の直前の確認より前に保存し、�
 // ─── 旧 AI の終了の段階（指示の前・指示のあと未確認・終了確認済み）と、扱い ───
 
 test('#839: 終了の段階・理由・入口の全部の組み合わせの扱い', () => {
-  // 1 マスは「立つ印 引き継ぎの扱い」。P=pane-unconfirmed R=起動し直しの印 C=起動の失敗に数える B=次の引き継ぎを始めない。
-  const ENTRANCES = ['switch', 'handoff', 'handoff-change', 'release'];
+  // 1 マスは「立つ印 引き継ぎの扱い」。P=pane-unconfirmed R=起動し直しの印 C=起動の失敗に数える。
+  const ENTRANCES = ['switch', 'handoff', 'release'];
   const REASONS = ['cancelled', 'screen', 'gate', 'stop-failed', 'prepare-failed', 'conversation-pending', 'launch-failed'];
-  const unconfirmed = ['PR', 'PR rollback', 'PR rollback', 'PR'];
-  const skipped = ['', 'keep', 'keep', ''];
-  const stoppedCancel = ['R', 'R rollback', 'R rollback', ''];
-  const stoppedFailure = ['RC', 'RC rollback', 'RC rollback', ''];
+  const unconfirmed = ['PR', 'PR rollback', 'PR'];
+  const skipped = ['', 'keep', ''];
+  const stoppedCancel = ['R', 'R rollback', ''];
+  const stoppedFailure = ['RC', 'RC rollback', ''];
   const table = {
     'before-signal': {
-      cancelled: skipped, screen: skipped, gate: ['', 'B keep', 'B keep', ''], 'stop-failed': ['', 'count', 'B keep', ''],
-      'prepare-failed': ['', 'count', 'count', ''], 'conversation-pending': skipped, 'launch-failed': ['C', 'C count', 'C count', ''],
+      cancelled: skipped, screen: skipped, gate: skipped, 'stop-failed': ['', 'count', ''],
+      'prepare-failed': ['', 'count', ''], 'conversation-pending': skipped, 'launch-failed': ['C', 'C count', ''],
     },
     unconfirmed: Object.fromEntries(REASONS.map(reason => [reason, unconfirmed])),
     confirmed: {
       cancelled: stoppedCancel, screen: stoppedCancel, gate: stoppedCancel, 'stop-failed': stoppedFailure,
-      'prepare-failed': stoppedFailure, 'conversation-pending': ['', 'count', 'count', ''], 'launch-failed': stoppedFailure,
+      'prepare-failed': stoppedFailure, 'conversation-pending': ['', 'count', ''], 'launch-failed': stoppedFailure,
     },
   };
   for (const [stage, rows] of Object.entries(table)) {
@@ -3146,7 +3007,7 @@ test('#839: 終了の段階・理由・入口の全部の組み合わせの扱�
     for (const reason of REASONS) {
       ENTRANCES.forEach((entrance, index) => {
         const action = decideStop({ stage, reason, entrance });
-        const flags = [['P', action.paneUnconfirmed], ['R', action.needsRestart], ['C', action.count], ['B', action.block]]
+        const flags = [['P', action.paneUnconfirmed], ['R', action.needsRestart], ['C', action.count]]
           .filter(([, on]) => on).map(([flag]) => flag).join('');
         assert.equal([flags, action.handoff].filter(Boolean).join(' '), rows[reason][index], `${stage} × ${reason} × ${entrance}`);
       });
@@ -3178,6 +3039,7 @@ function wireMainRestart(w) {
     stopAgentChildren: (pid, deps) => stopAgentChildren(pid, { ...deps, platform: 'darwin', ...(w.state.stopNow ? { now: w.state.stopNow } : {}) },
       { pollIntervalMs: 1, termGraceMs: 10, timeoutMs: w.state.stopTimeout || 2000 }),
   };
+  w.state.mainContext = context;
   vm.createContext(context);
   vm.runInContext(cut('function createPaneAgentLaunch') + cut('async function restartAgentInTerminal'), context);
   const start = source.indexOf('    restart: async (termId');
@@ -3214,21 +3076,6 @@ test('#839: 今の AI の停止が指示の前に false で終わった回は、
   assert.equal(w.state.hook, null, '停止の処理まで進んだ');
   assertNotSent(w, { signals: [], kills: [] }, original, launched);
   assert.notEqual(w.view().status, 'error');
-  w.state.stopNow = null;
-  await assertSwitched(w, original);
-});
-
-test('#839: 定義の変更を待つ引き継ぎで、今の AI の停止が指示の前に false で終わったら、引き継ぎの失敗にしない', async t => {
-  const { w, original } = await waitingSwitch(t, handoffDeps());
-  wireMainRestart(w);
-  w.state.snapshot = null;
-  await w.runtime.tick();
-  const launched = [...w.state.written];
-  jumpClock(w);
-  await w.runtime.tick();
-  assert.equal(w.state.hook, null);
-  assertNotSent(w, { signals: [], kills: [] }, original, launched);
-  assert.deepEqual([stored(w).handoff, ...handoffState(w)], [undefined, ...unhandled]);
   w.state.stopNow = null;
   await assertSwitched(w, original);
 });
@@ -3284,20 +3131,6 @@ for (const [cause, arrange, recover] of UNLISTED_FAILURES) {
     for (let i = 0; i < 4 && w.state.written.length === launched.length; i++) await w.runtime.tick();
     assert.ok(held.signals.length > 0);
     assert.equal(w.state.written.length, launched.length + 1);
-  });
-
-  test(`#839: 一覧から外れた旧 AI の停止が指示の前に失敗した引き継ぎは、失敗にしない（定義の変更を待つ引き継ぎ × ${cause}）`, async t => {
-    const { w, original } = await waitingSwitch(t, handoffDeps());
-    w.state.snapshot = null;
-    await w.runtime.tick();
-    const held = holdOnTmux(w);
-    const launched = [...w.state.written];
-    w.panes.delete('5');
-    arrange(w);
-    await w.runtime.tick();
-    assertNotSent(w, held, original, launched);
-    assert.deepEqual([stored(w).handoff, ...handoffState(w)], [undefined, ...unhandled]);
-    assert.notEqual(w.view().reason, 'pane-unconfirmed');
   });
 }
 
@@ -3369,32 +3202,8 @@ test('#839: 一覧から外れた旧 AI の終了を確かめたあとに起動�
   assert.deepEqual(handoffState(w), unhandled);
 });
 
-// ─── 要点の依頼を繰り返さない ───
-for (const [cause, arrange] of [
-  ['停止を始められない', w => { const fail = () => { w.state.hook = fail; throw new Error('ps failed'); }; w.state.hook = fail; return () => { w.state.hook = null; }; }],
-  ['控えを保存できない', w => failSaves(w, value => !!value.previousConversation)],
-]) {
-  test(`#839: 定義の変更を待つ引き継ぎで${cause}回が続くとき、要点は頼み直さず、直ったら通常の起動し直しで切り替える`, async t => {
-    let requests = 0;
-    const { w, original } = await waitingSwitch(t, { ...handoffDeps(), requestSummary: async () => { requests++; return 'delivered'; } });
-    let at = Date.now();
-    w.state.time = at;
-    w.state.snapshot = null;
-    const recover = arrange(w);
-    for (let i = 0; i < 4; i++) await w.runtime.tick();
-    w.state.time = at += 61_000;
-    for (let i = 0; i < 4; i++) await w.runtime.tick();
-    assert.equal(requests, 1);
-    assert.equal(stored(w).handoffFailures, undefined);
-    recover();
-    await assertSwitched(w, original);
-  });
-}
-
-test('#839: 画面が変わっただけの見送りには印を付けず、同じ引き継ぎを次の調停で進める', async t => {
-  const { w } = await waitingSwitch(t, handoffDeps());
-  w.state.snapshot = null;
-  await w.runtime.tick();
+test('#839: 画面が変わっただけの見送りは、同じ引き継ぎを次の調停で進める', async t => {
+  const { w } = await ordinaryHandoff(t);
   const written = w.state.written.length;
   w.state.hook = () => { w.state.gen++; };
   await w.runtime.tick();
@@ -3404,18 +3213,155 @@ test('#839: 画面が変わっただけの見送りには印を付けず、同�
   assert.equal(stored(w).handoff?.phase, 'switching');
 });
 
-test('#839: 要点を頼まない印は、定義の改訂が変わったら外れる', async t => {
+
+// ─── 定義の変更の反映を待つ間は、引き継ぎを始めない ───
+
+test('#839 A53: エンジンの切り替えを待つ間は、基準を超えても要点を頼まずに切り替え、戻すと元の会話で開き、そのあとで引き継ぎを始める', async t => {
   let requests = 0;
-  const { w } = await waitingSwitch(t, { ...handoffDeps(), requestSummary: async () => { requests++; return 'delivered'; } });
-  let at = Date.now();
-  w.state.time = at;
+  const w = world(t, null, { ...handoffDeps(), requestSummary: async () => { requests++; return 'delivered'; } });
+  const original = await boot(w);
+  w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
+  await define(w, 'codex');
   w.state.snapshot = null;
-  const fail = () => { w.state.hook = fail; throw new Error('ps failed'); };
-  w.state.hook = fail;
-  for (let i = 0; i < 4; i++) await w.runtime.tick();
-  assert.equal(requests, 1);
-  w.state.time = at += 61_000;
-  await define(w, 'codex', '変更');
-  for (let i = 0; i < 2; i++) await w.runtime.tick();
-  assert.equal(requests, 2);
+  await w.runtime.tick();
+  assert.deepEqual([requests, w.view().engine, stored(w).handoff], [0, 'codex', undefined]);
+  w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+  await define(w, 'claude');
+  w.state.snapshot = null;
+  for (let i = 0; i < 3 && w.view().engine !== 'claude'; i++) await w.runtime.tick();
+  assert.deepEqual([w.view().engine, w.view().conversationId], ['claude', original.conversationId]);
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assert.equal(requests, 1, '切り替えのあとは、引き継ぎを始める');
+});
+
+test('#839 A53: 元の会話へ戻す途中で閉じ、定義のエンジンを変えて開き直したら、復旧にせず、元の会話を控えて切り替える', async t => {
+  const { w, original } = await ordinaryHandoff(t);
+  w.state.failAfterStop = new Error('launch failed');
+  await w.runtime.tick();
+  assert.equal(stored(w).handoff?.rollback, true);
+  await w.runtime.close();
+  const next = world(t, { directory: w.directory, panes: w.panes }, { ...handoffDeps(), measure: async () => ({ percent: 0, source: 'test' }) });
+  await define(next, 'codex');
+  for (let i = 0; i < 4; i++) await next.runtime.tick();
+  assert.equal(next.view().engine, 'codex');
+  assert.deepEqual([stored(next).handoff, ...handoffState(next)], [undefined, ...unhandled]);
+  assert.deepEqual([stored(next).previousConversation.engine, stored(next).previousConversation.conversationId], ['claude', original.conversationId]);
+});
+
+test('#839 A59: 旧 AI の終了を確かめたあとに起動を取りやめた引き継ぎは、元の会話へ戻す', async t => {
+  const { w } = await ordinaryHandoff(t);
+  holdOnTmux(w);
+  const launched = [...w.state.written];
+  loseDuringPreparation(t, w);
+  await w.runtime.tick();
+  assert.equal(stored(w).handoff?.rollback, true);
+  for (let i = 0; i < 4 && stored(w).handoff; i++) await w.runtime.tick();
+  assert.equal(w.state.written.length, launched.length + 1, '元の会話を開き直す');
+  assert.deepEqual(handoffState(w), ['failed', 1]);
+});
+
+// ─── 一覧から外れた旧 AI の、周期の監視などからの終了 ───
+
+for (const route of ['周期の監視', '起動の準備']) {
+  test(`#839 A58: 控えのフォルダを使えない間は、一覧から外れた旧 AI へ指示を送らない（${route}）`, async t => {
+    const { w, folder, original } = await bootInFolder(t, 'claude');
+    await define(w, 'codex');
+    w.panes.get('5').cwd = fs.realpathSync(w.directory);
+    w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen, externalWaiting: true };
+    await define(w, 'claude');
+    const held = holdOnTmux(w);
+    const launched = [...w.state.written];
+    w.panes.delete('5');
+    const move = () => fs.renameSync(folder, `${folder}-moved`);
+    w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+    if (route === '周期の監視') move(); else duringList(w, move);
+    // 起動の準備の経路は、生存確認を通さず、定義の保存からの起動で入る。
+    if (route === '周期の監視') await w.runtime.tick(); else await define(w, 'claude', '変更');
+    assert.ok(!w.state.onList, '割り込んだ');
+    for (let i = 0; i < 2; i++) await w.runtime.tick();
+    assert.deepEqual([held.signals, held.kills, w.state.written], [[], [], launched]);
+    assert.equal(w.view().failures, 0);
+    fs.renameSync(`${folder}-moved`, folder);
+    for (let i = 0; i < 4 && w.view().engine !== 'claude'; i++) await w.runtime.tick();
+    assert.ok(held.signals.length > 0);
+    assert.equal(w.view().conversationId, original.conversationId);
+  });
+}
+
+for (const [label, gone, failures] of [['動いていた旧 AI を終了できた回は、起動の失敗に数えない', false, 0], ['ペインがもう無く AI が終了していた回は、1 回と数える', true, 1]]) {
+  test(`#839 A60: 一覧から外れた${label}`, async t => {
+    const w = world(t);
+    await boot(w);
+    const held = holdOnTmux(w);
+    const launched = [...w.state.written];
+    w.panes.delete('5');
+    if (gone) { held.tmux.present = false; w.state.cli = false; }
+    await w.runtime.tick();
+    assert.equal(held.kills.length, gone ? 0 : 1);
+    assert.equal(w.view().failures, failures);
+    assert.equal(w.state.written.length, launched.length + 1);
+  });
+}
+
+test('#839 A57: 旧 AI の終了を確かめたあと、起動コマンドを書く前の取り消しは、起動の失敗に数えない', async t => {
+  const { w, original } = await waitingSwitch(t);
+  wireMainRestart(w);
+  const launched = [...w.state.written];
+  const { prepare } = w.state.mainContext.agentLifecycles;
+  w.state.mainContext.agentLifecycles.prepare = async () => ({ status: 'cancelled' });
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  assert.ok(w.state.signals.length > 0);
+  assert.deepEqual(w.state.written, launched);
+  assert.equal(w.view().failures, 0);
+  assert.notEqual(w.view().status, 'error');
+  w.state.mainContext.agentLifecycles.prepare = prepare;
+  await assertSwitched(w, original);
+});
+
+// ─── 指示を送らずに終わった停止で見つけた配下 ───
+
+for (const [cause, interrupt] of [['控えの保存に失敗した', (state, onTargets) => { state.fail = true; onTargets(); }], ['停止の上限を超えた', () => { throw new Error('timeout'); }]]) {
+  for (const method of ['stop', 'stopRecorded']) {
+    test(`#839 A51: ${cause}ため指示を送らなかった回に見つけた配下は、保存も pending もしない（${method}）`, async () => {
+      const state = { fail: false, saved: [] };
+      const ledger = createResidentPaneStop({ processStartedAt: async () => 'Fri Dec 18 09:00:00 2026',
+        save: records => { if (state.fail) throw new Error('disk full'); state.saved = records.panes.map(pane => pane.children); } });
+      const pane = { isTmuxPane: true, paneId: '%1', pid: SHELL, exit() {}, holder: { hasPane: async () => true } };
+      // stopRecorded は、前の停止で指示を送った配下を控えている状態から始める。
+      const before = method === 'stop' ? [] : [[100, 'a']];
+      if (before.length) ledger.carry({ id: '5', token: 'token', children: before }, pane); else ledger.track('5', pane);
+      ledger.flush();
+      await assert.rejects(ledger[method]('5', async (pid, startedAt, { targets, onTargets }) => { targets.set(200, 'b'); interrupt(state, onTargets); }));
+      state.fail = false;
+      ledger.flush();
+      assert.deepEqual(state.saved, before.length ? [before] : []);
+      assert.equal(ledger.pending().length, before.length);
+      assert.equal(ledger.hasChildren('5'), true, 'メモリでは追い続ける');
+      await assert.rejects(ledger[method]('5', async (pid, startedAt, { onTargets }) => { onTargets(); throw new Error('no answer'); }));
+      assert.deepEqual(state.saved, [[...before, [200, 'b']]], '指示を送った回は保存する');
+      assert.equal(ledger.pending().length, 1);
+    });
+  }
+}
+
+test('#839: 控えを消す前の起動し直しでも、終了の直前に控えのフォルダを使えなくなったら、指示を送らない', async t => {
+  const { w, folder, original } = await bootInFolder(t, 'claude');
+  await define(w, 'codex');
+  exitCli(w);
+  await define(w, 'claude');
+  assertResumedIn(w, 'claude', original, folder);
+  assert.ok(stored(w).previousConversation, '控えはまだ消していない');
+  const held = holdOnTmux(w);
+  const launched = [...w.state.written];
+  w.state.hook = () => fs.renameSync(folder, `${folder}-moved`);
+  await define(w, 'claude', '変更');
+  assert.equal(w.state.hook, null, '割り込んだ');
+  assert.deepEqual([held.signals, held.kills, w.state.written], [[], [], launched]);
+  assert.equal(w.view().failures, 0);
+  fs.renameSync(`${folder}-moved`, folder);
+  for (let i = 0; i < 3 && w.state.written.length === launched.length; i++) await w.runtime.tick();
+  assert.equal(w.state.written.length, launched.length + 1);
+  assert.equal(w.view().conversationId, original.conversationId);
 });

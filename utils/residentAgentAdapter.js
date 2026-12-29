@@ -180,6 +180,7 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
 // 終了の指示（プロセスへのシグナル・tmux の kill-pane・ペインの終了）を呼ぶ直前に、段階を進める。
 function markSignaled(termination) {
+  termination.signaled = true;
   if (termination.stage === 'before-signal') termination.stage = 'unconfirmed';
 }
 
@@ -526,15 +527,12 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       let cliStopped = false; // 既存の AI を終了したか。終了のあとに起動へ至らなかった失敗には、residentCliStopped の印を付ける。
       let switched = false; // 既存のペインの持ち主（所有・ペインのトークン・ランタイムの記録）を新しい起動票へ切り替えたか。
       let gatePassed = false; // 終了の直前の確認が通った。指示を送ったかは termination.stage で見る。
-      let folderLost = false; // 終了の直前に、控えのフォルダを使えなくなっていた。
       let prepared = false; // 起動の準備（本体の設定の用意と起動票の書き込み）を終えた。このあとの restart の例外は、旧 AI の終了の処理のもの。
       // 同じペインでの旧 AI の終了は、前の停止で控えた配下の終了と、今の AI の終了を合わせて 1 回と扱う。
       // 旧 AI へ最初の終了の指示を送る直前に、どちらの側から呼ばれても同じ確認を同じ順で通し、通ったあとは通し直さない。
       const beforeStop = () => {
         if (gatePassed) return true;
         if (!isCurrent() || !canRestart()) return false;
-        // 会話の検索や終了の準備を待つ間に控えのフォルダを使えなくなったら、動いている AI を終了しない。
-        if (resumeFolder && previousOwner && !isEnterableFolder(resumeFolder)) { folderLost = true; termination.reason = 'gate'; return false; }
         if (beforeTerminate && beforeTerminate() !== true) return false;
         gatePassed = true;
         return true;
@@ -578,9 +576,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           try { restarted = await restartOld(); }
           catch (error) { if (prepared && termination.stage === 'before-signal') termination.reason = 'stop-failed'; throw error; }
         }
-        if (folderLost) throw new Error('Resident resume folder is unavailable'); // 終了の指示の前の失敗として扱う。
         if (restarted === 'deferred') return { cancelled: true };
-        if (!restarted) {
+        // 'cancelled': 旧 AI の終了のあとに、起動を取り消した（起動の失敗に数えない）。
+        if (restarted === 'cancelled') termination.reason = 'cancelled';
+        if (!restarted || restarted === 'cancelled') {
           // 指示を送る前に false で終わった停止（時間切れ・起点の喪失など）は、取り消しと区別する。
           if (termination.stage === 'before-signal') termination.reason ||= isCurrent() ? 'stop-failed' : 'cancelled';
           throw new Error('Resident launch cancelled');

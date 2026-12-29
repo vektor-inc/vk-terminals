@@ -81,12 +81,14 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
   const handovers = new Map(); // 起動の持ち主のトークン → { server, paneId?, pid? }（そのペインがある場所）
   let server = null; // 最後に接続した tmux サーバー
   const deferred = () => [...handovers].map(([token, place]) => ({ token, ...place }));
+  // 保存・復元の対象にする配下。指示を 1 つも送らずに終わった停止で見つけた分（baseline に無いもの）は、メモリで追うだけにする。
+  const kept = ({ children, baseline }) => [...children].filter(([pid]) => !baseline || baseline.has(pid));
   // 配下を控えているペインだけを保存する。
   const snapshot = () => ({
     server,
-    panes: [...panes].filter(([, item]) => item.children.size).map(([id, { pane, token, children }]) => ({
-      id, paneId: pane.paneId, pid: pane.pid, server: pane.server || pane.holder?.server || null, token, children: [...children],
-    })),
+    panes: [...panes].map(([id, item]) => ({
+      id, paneId: item.pane.paneId, pid: item.pane.pid, server: item.pane.server || item.pane.holder?.server || null, token: item.token, children: kept(item),
+    })).filter(record => record.children.length),
     handovers: deferred(),
   });
   let saved = JSON.stringify(snapshot()); // 保存に成功した内容。
@@ -103,6 +105,12 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
   // ファイルへ保存できたかを返す。
   const persistQuietly = () => {
     try { persist(); return true; } catch (error) { console.warn('Resident stop records:', error.message); return false; }
+  };
+  // 配下へ終了の指示を送る直前に呼ぶ。見つけた配下もすべて保存できたときだけ戻る（保存できなければ、指示は送られない）。
+  const commitTargets = item => () => {
+    const { baseline } = item;
+    item.baseline = null;
+    try { persist(); } catch (error) { item.baseline = baseline; throw error; }
   };
   const forget = (id, item) => {
     if (panes.get(String(id)) !== item) return;
@@ -157,7 +165,8 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       if (item?.pane === pane) { item.token = pane.residentToken || item.token; return; }
       const carried = pane.paneId ? [...panes].find(([, other]) => other.pane.paneId === pane.paneId && other.pane.pid === pane.pid) : undefined;
       if (carried) panes.delete(carried[0]);
-      panes.set(key, { pane, token: pane.residentToken || carried?.[1].token || null, children: carried?.[1].children || item?.children || new Map() });
+      const previous = carried?.[1] || item;
+      panes.set(key, { pane, token: pane.residentToken || carried?.[1].token || null, children: previous?.children || new Map(), baseline: previous?.baseline });
       if (carried) persistQuietly();
     },
     /** 前のアプリの記録を控えに戻す。 */
@@ -176,7 +185,7 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
     tracks: id => panes.has(String(id)),
     hasChildren: id => !!panes.get(String(id))?.children.size,
     /** 終了を確かめていない配下がある控えの [番号, 起動の持ち主のトークン]。 */
-    pending: () => [...panes].filter(([, item]) => item.children.size).map(([id, item]) => [id, item.token]),
+    pending: () => [...panes].filter(([, item]) => kept(item).length).map(([id, item]) => [id, item.token]),
     signal,
     /** アプリの終了が始まった。以後の確認は待たずに失敗にする。 */
     abort: () => controller.abort(),
@@ -194,6 +203,8 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       item.token = pane.residentToken || item.token;
       const exists = () => pane.holder.hasPane(pane, { signal });
       const recorded = new Map(children);
+      // この回に指示を送らなければ、保存の対象は呼ぶ前の控えのまま。
+      item.baseline ||= recorded;
       let deferred = false;
       try {
         signal.throwIfAborted();
@@ -207,7 +218,7 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
             signal.throwIfAborted();
             // 起点を照合できる値が無いときは、配下への指示を保留する。
             if (present && !Number.isFinite(Date.parse(startedAt))) throw new Error('Resident shell start time is unavailable');
-            const result = await stopChildren(pane.pid, startedAt, { targets: children, onTargets: persist, rootGone: !present, signal });
+            const result = await stopChildren(pane.pid, startedAt, { targets: children, onTargets: commitTargets(item), rootGone: !present, signal });
             deferred = result === 'deferred';
             if (!deferred) {
               children.clear();
@@ -243,9 +254,10 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       try {
         signal.throwIfAborted();
         // 対象は控えた配下に決まっているため、終了の直前の確認より前に保存する。保存できなければ、確認を通さず（何も送らず）失敗にする。
-        // 確認のあとの onTargets は、内容が同じため書き込まない。
+        // 確認のあとの onTargets は、内容が同じなら書き込まない。
+        item.baseline ||= new Map(item.children);
         persist();
-        if (await stopChildren(item.pane.pid, undefined, { targets: item.children, onTargets: persist, rootGone: true, signal }) === 'deferred') return 'deferred';
+        if (await stopChildren(item.pane.pid, undefined, { targets: item.children, onTargets: commitTargets(item), rootGone: true, signal }) === 'deferred') return 'deferred';
       } catch (error) {
         throw unconfirmed(error);
       }

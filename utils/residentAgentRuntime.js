@@ -389,7 +389,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         // 検索の間に戻り先が変わったら送らず、次の調停で選び直す。控えの会話が別の作業フォルダの会話として見つかる間も送らない。利用者の停止・定義の削除は確かめない。
         const gate = () => {
           const forced = entry.record.stopped || !entry.desired;
-          if (!forced && (resumedConversation(entry) !== kept || resume?.state === 'folder-mismatch')) return false;
+          if (!forced && resumedConversation(entry) !== kept) return false; // 戻り先が変わった回は、見送りを記録せず、次の調停で選び直す。
+          if (!forced && resume?.state === 'folder-mismatch') { deferral.outcome = 'pre-stop-failed'; return false; }
           if (passStopGate(entry, { resumeFolder: resume?.folder }) !== 'ok') { deferral.outcome = 'pre-stop-failed'; return false; }
           if (!forced) stopMarks.markStarted(entry.record.termId, entry.token); // このあとすぐ、最初の終了の指示を送る。
           return true;

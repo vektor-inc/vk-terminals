@@ -4555,3 +4555,39 @@ test('#839: 周期の監視が終了の指示のあと会話の保存を待つ�
   assert.equal(stored(w).ownerToken, original.token, '手放さずに待つ');
   assert.deepEqual(w.state.deferred.filter(args => args[4] === 'pre-stop-failed'), []);
 });
+
+test('#839: 周期の監視は、控えの会話が別の作業フォルダで見つかる間、終了の指示を送らず数えず、見送りに固定コードを残す', async t => {
+  const { w, folder, original, held, launched } = await waitingResume(t);
+  MISMATCHES['フォルダの移動'](w, folder, original.conversationId);
+  w.state.deferred.length = 0;
+  await driveMismatch(w, held, '一覧外（周期の監視）');
+  assert.deepEqual([held.signals, held.kills, w.state.written], [[], [], launched]);
+  assert.equal(w.view().failures, 0);
+  const logged = w.state.deferred.filter(args => args[4] === 'pre-stop-failed');
+  assert.ok(logged.length > 0);
+  assert.deepEqual([logged[0][0], logged[0][1], logged[0][3]], ['restart', 'one', 'unknown']);
+});
+
+for (const [label, mismatch] of [['戻り先だけが変わった回', false], ['戻り先が変わり、別の作業フォルダでも見つかる回', true]]) {
+  test(`#839: 周期の監視は、${label}は見送りを記録しない`, async t => {
+    // 元の Claude の会話へ戻ったあと、控えを消す前の起動し直し。
+    const { w, folder, original } = await bootInFolder(t, 'claude');
+    await define(w, 'codex');
+    await define(w, 'claude');
+    assert.equal(stored(w).previousConversation?.conversationId, stored(w).conversationId);
+    w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
+    await define(w, 'claude', '変更');
+    const held = holdOnTmux(w);
+    w.panes.delete('5');
+    w.state.snapshot = null;
+    if (mismatch) MISMATCHES['フォルダの移動'](w, folder, original.conversationId);
+    w.state.deferred.length = 0;
+    let changed = false;
+    // プロセス表の照会の間（会話の検索のあと、終了の直前の確認の前）に、戻り先を変える。
+    w.state.onList = () => { changed ||= w.runtime.rememberConversation('one', w.view().ownerToken, OTHER); };
+    await w.runtime.tick();
+    assert.equal(changed, true);
+    assert.deepEqual([held.signals, held.kills], [[], []]);
+    assert.deepEqual(w.state.deferred.filter(args => args[4] === 'pre-stop-failed'), []);
+  });
+}

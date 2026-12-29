@@ -4780,6 +4780,71 @@ for (const [label, spoil] of [
   });
 }
 
+// 開き直した直後から保存だけが失敗し、消えた Codex のペインの会話 ID は起動結果にもある。
+for (const [label, latest] of [['会話 ID がディスクにあれば、手放して起動する', false], ['ディスクの会話 ID が古ければ、保存できるまで待つ', true]]) {
+  test(`#839: 開き直して記録を保存できない間も、消えたペインの${label}`, async t => {
+    const w = world(t);
+    const codex = await bootCodexRecorded(w);
+    if (latest) writeResult(codex, '最新の ID');
+    const x = world(t, { directory: w.directory, panes: new Map() });
+    const allow = failSaves(x, () => true);
+    const counter = countCreated(x);
+    await define(x, 'codex');
+    for (let i = 0; i < 3; i++) await x.runtime.tick();
+    assert.deepEqual([counter.created, x.state.written.length, x.view().failures], latest ? [0, 0, 0] : [1, 1, 0]);
+    if (latest) {
+      assert.equal(stored(x).ownerToken, codex.token, '手放さずに待つ');
+      allow();
+      await x.runtime.tick();
+      await x.runtime.tick();
+      assert.deepEqual([counter.created, x.state.written.length], [1, 1]);
+    }
+    assertResumed(x, 'codex', { conversationId: latest ? NEW : CONVERSATION });
+  });
+}
+
+// ─── 旧 AI の終了を確かめたあとに起動へ至らなかった回は、見送りに記録しない ───
+
+const restartDeferrals = w => w.state.deferred.filter(args => args[0] === 'restart');
+const STOPPED_BEFORE_LAUNCH = {
+  '起動の準備の間にペインが消えた': async t => {
+    const { w } = await bootInFolder(t, 'claude');
+    loseDuringPreparation(t, w);
+    await define(w, 'claude', '変更');
+    return w;
+  },
+  '手放すときに会話 ID が変わった': async t => {
+    const w = world(t);
+    const codex = await bootCodexUnrecorded(w);
+    writeResult(codex, 'ID なし');
+    seedCodex(w, NEW);
+    w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+    w.panes.delete('5');
+    w.state.onStopPane = () => { w.state.onStopPane = null; writeResult(codex, '最新の ID'); };
+    await define(w, 'codex', '変更');
+    return w;
+  },
+  '終了のあとの起動に失敗した': async t => {
+    const w = world(t);
+    await boot(w);
+    w.state.failAfterStop = new Error('write failed');
+    await define(w, 'claude', '変更');
+    return w;
+  },
+};
+for (const [how, make] of Object.entries(STOPPED_BEFORE_LAUNCH)) {
+  test(`#839: ${how}回は見送りに記録せず、次の調停で 1 回起動する`, async t => {
+    const w = await make(t);
+    const launched = w.state.written.length;
+    assert.deepEqual(restartDeferrals(w), []);
+    await w.runtime.tick();
+    await w.runtime.tick();
+    assert.equal(w.state.written.length, launched + 1);
+    assert.deepEqual(restartDeferrals(w), []);
+    assert.equal(w.view().failures, how === '終了のあとの起動に失敗した' ? 1 : 0);
+  });
+}
+
 // ─── ペインが無いまま起動を見送る間の、見送りの記録 ───
 
 function useDeliveryLog(w) {

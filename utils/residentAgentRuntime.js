@@ -355,7 +355,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         beforePaneRelease: () => !!handoffRun || keepLaunchedConversation(entry, { paneGone: true, lost: true }),
         onPaneReleased: (termId, oldToken) => {
           if (entry.record.termId !== termId || entry.token !== oldToken) return;
-          clearPane(entry); publishSafe(entry);
+          clearPane(entry);
+          if (!entry.record.stopped) transition(entry, { status: 'starting' }); // この回で代わりのペインを作らない場合も、動作中のまま残さない。
+          publishSafe(entry);
         },
         onPane: termId => {
           entry.record.termId = termId; entry.token = token; entry.record.ownerToken = token;

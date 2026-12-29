@@ -443,6 +443,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     // 起動し直すペインの AI に、まだ何も送っていない段階の失敗に印を付ける。
     const markNotSignaled = error => { if (owners.has(existingTermId) && getPty(existingTermId) && error && typeof error === 'object') error.residentNotSignaled = true; };
     const existingCwd = getPty(existingTermId)?.cwd;
+    const listedAtStart = !!getPty(existingTermId);
     let cwd = existingCwd || (conversationId && recordedCwd) || keepCwd || getStartupDir();
     try {
       if (resumeCwd) {
@@ -503,6 +504,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         try { await stopOwnedPane({ termId: existingTermId, token: oldToken }); }
         catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
         onPaneReleased(existingTermId, oldToken); // 代わりのペインの作成に失敗しても、消えたペインは記録に残さない。
+        // 起動の準備の間に消えた場合、フォルダは消える前のペインで選んでいる。今回は作らず、次の調停がペインの無い状態から選び直す。
+        if (listedAtStart) return { cancelled: true };
       }
       const reused = existingTermId && owners.has(existingTermId) && getPty(existingTermId);
       // 同じペインで起動し直す前に、停止で控えた配下の終了を確かめる。

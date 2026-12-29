@@ -1978,6 +1978,46 @@ for (const [from, to] of ENGINES) {
   }
 }
 
+// 起動の準備（会話の検索）の間に旧ペインが消える。検索が始まったあとにペインを外す。
+function loseDuringPreparation(t, w) {
+  const realpath = fs.realpathSync;
+  let armed = true;
+  const restore = () => { fs.realpathSync = realpath; };
+  t.after(restore);
+  fs.realpathSync = (...args) => {
+    const result = realpath(...args);
+    if (armed) { armed = false; restore(); queueMicrotask(() => w.panes.delete('5')); }
+    return result;
+  };
+}
+
+test('#839 A27: 起動の準備の間に旧ペインが消えたら、その回は作らず数えず、次の周期で控えのフォルダに開く', async t => {
+  const { w, folder } = await bootInFolder(t, 'claude');
+  await define(w, 'codex');
+  assert.equal(w.runtime.rememberConversation('one', w.view().ownerToken, ID), true); // 会話の記録は無い
+  w.panes.get('5').cwd = fs.realpathSync(w.directory);
+  let created = 0;
+  const set = w.panes.set.bind(w.panes);
+  w.panes.set = (id, pane) => { created++; return set(id, pane); };
+  loseDuringPreparation(t, w);
+  await define(w, 'codex', '変更');
+  assert.deepEqual([created, w.view().termId, w.view().failures, w.view().status], [0, null, 0, 'starting']);
+  await w.runtime.tick();
+  assert.equal(created, 1);
+  assert.equal(readTicket(w, w.view().ownerToken).cwd, folder);
+  assert.equal(w.view().failures, 0);
+});
+
+test('#839 A27: 切り替えと関係の無い起動し直しで準備の間に旧ペインが消えても、次の周期で同じ会話を起動する', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  loseDuringPreparation(t, w);
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.deepEqual([w.view().termId, w.view().failures], [null, 0]);
+  await w.runtime.tick();
+  assert.deepEqual([w.view().termId, w.view().status, w.view().conversationId, w.view().failures], ['5', 'running', original.conversationId, 0]);
+});
+
 test('#839 A26: いまの定義と同じエンジンの cli-missing は、1回で上限になる', async t => {
   const w = world(t);
   await bootAs(w, 'claude');

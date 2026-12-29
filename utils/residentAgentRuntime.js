@@ -328,6 +328,16 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       return saved.engine === entry.record.engine && saved.conversationId === conversationId;
     } catch { return false; }
   }
+  // ディスクの記録に、同じ控えがあるか。読めなければ無いものとする。
+  function isKeptOnDisk(id, kept) {
+    try {
+      const saved = files.read(id)?.previousConversation;
+      return !!saved && ['engine', 'conversationId', 'cwd'].every(key => saved[key] === kept[key]);
+    } catch (error) {
+      console.warn('Resident record could not be read:', error.message);
+      return false;
+    }
+  }
   // 起動の情報を手放す前に、その起動の最新の会話 ID が保存済みだと確かめる。手放してよければ true。
   // ペインが消えたと確定したら、切り替えの有無・保存できていない印・記録の ID の有無によらず、同じ持ち主の起動結果を読む。
   // false は、保存できないときと、エンジンの切り替えの途中で、記録にも会話 ID が無いまま起動結果を読めないとき。
@@ -533,7 +543,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         // 指示を送る相手が無い回も、手放す前に終わり方を控えて確定する。
         beforePaneRelease: () => { noteEnding(entry, entry.token); return keepEndedConversation(entry); },
         // 新しいペインを作る直前。終了する AI が無い起動は終了の指示の直前の関門を通らないため、エンジンが変わる回は、
-        // 切り替える前の会話をここで保存する。保存できなければ作らない（記録は元のまま、次の調停でやり直す）。
+        // 切り替える前の会話をここで保存する。保存に失敗し、ディスクの記録にも同じ控えが無ければ作らない（記録は元のまま、次の調停でやり直す）。
         beforePaneCreate: () => {
           if (!switching) return true;
           const next = { ...entry.record };
@@ -541,8 +551,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
           if (!next.previousConversation) return true;
           try { saveStrict(entry, next); } catch (error) {
             console.error('Resident conversation could not be saved before launch:', error.message);
-            termination.reason = 'gate';
-            return false;
+            // 定義が無い・記録が壊れている回は、控えがディスクにあっても作らない。
+            if (!entry.desired || entry.corrupt || !isKeptOnDisk(entry.record.id, next.previousConversation)) {
+              termination.reason = 'gate';
+              return false;
+            }
           }
           entry.record.previousConversation = next.previousConversation;
           return true;

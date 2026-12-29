@@ -4675,6 +4675,111 @@ test('#839: 控える会話が無い切り替えは、記録を保存できな�
   assert.deepEqual([counter.created, w.state.written.length - launched, w.view().engine], [1, 1, 'claude']);
 });
 
+// 控えはディスクにあり、そのあとの保存だけが失敗する。切り替え元の Codex は、会話を始めていない。
+async function keptOnDisk(t) {
+  const w = world(t);
+  const original = await boot(w);
+  await define(w, 'codex');
+  assert.equal(stored(w).conversationId, null);
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+  return { w, original };
+}
+// Codex のペインは残したまま、Claude へ戻す指示が画面の入力欄を待っている状態。
+async function waitingBack(w) {
+  w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen, externalWaiting: true };
+  await define(w, 'claude');
+  holdOnTmux(w, { present: false });
+  w.state.cli = false;
+}
+const KEPT_ON_DISK = {
+  '停止のあとの再開': async (t, w) => {
+    await w.runtime.stop('one');
+    await define(w, 'claude');
+    const counter = countCreated(w);
+    const launched = w.state.written.length;
+    const resumed = w.runtime.resume('one'); // 再開の受け付けは保存できる。
+    const allow = failSaves(w, () => true);
+    await resumed;
+    return { x: w, allow, counter, launched };
+  },
+  '周期の監視': async (t, w) => {
+    await waitingBack(w);
+    const allow = failSaves(w, () => true);
+    const counter = countCreated(w);
+    const launched = w.state.written.length;
+    w.panes.delete('5');
+    w.state.snapshot = null;
+    for (let i = 0; i < 2; i++) await w.runtime.tick();
+    return { x: w, allow, counter, launched };
+  },
+  '起動の準備の間': async (t, w) => {
+    await waitingBack(w);
+    const allow = failSaves(w, () => true);
+    const counter = countCreated(w);
+    const launched = w.state.written.length;
+    w.state.snapshot = null;
+    loseDuringPreparation(t, w);
+    await define(w, 'claude', '変更');
+    for (let i = 0; i < 2; i++) await w.runtime.tick();
+    return { x: w, allow, counter, launched };
+  },
+  '開き直した直後の復元': async (t, w) => {
+    const x = world(t, { directory: w.directory, panes: new Map() });
+    const allow = failSaves(x, () => true);
+    const counter = countCreated(x);
+    await define(x, 'claude');
+    return { x, allow, counter, launched: 0 };
+  },
+};
+for (const [route, prepare] of Object.entries(KEPT_ON_DISK)) {
+  test(`#839: 控えがディスクにあれば、記録の保存に失敗しても元の会話を開く（${route}）`, async t => {
+    const { w, original } = await keptOnDisk(t);
+    const { x, counter, launched } = await prepare(t, w);
+    assert.deepEqual([counter.created, x.state.written.length - launched, x.view().failures], [1, 1, 0]);
+    assertResumed(x, 'claude', original);
+  });
+}
+test('#839: ディスクの控えに開くフォルダが無くても、同じ控えとして起動する', async t => {
+  const { w, original } = await keptOnDisk(t);
+  await w.runtime.stop('one');
+  const record = stored(w);
+  delete record.previousConversation.cwd;
+  w.files.save(record);
+  const y = world(t, { directory: w.directory, panes: new Map() });
+  await define(y, 'claude');
+  const launchedCounter = countCreated(y);
+  const resumed = y.runtime.resume('one');
+  failSaves(y, () => true);
+  await resumed;
+  assert.equal(launchedCounter.created, 1);
+  assertResumed(y, 'claude', original);
+});
+for (const [label, spoil] of [
+  ['記録を読めない', () => { throw new Error('io error'); }],
+  ['ディスクの控えの会話が違う', read => ({ ...read, previousConversation: { ...read.previousConversation, conversationId: OTHER } })],
+  ['ディスクに記録が無い', () => null],
+]) {
+  test(`#839: 記録の保存に失敗し、${label}間は、ペインも起動コマンドも作らない`, async t => {
+    const { w, original } = await keptOnDisk(t);
+    const x = world(t, { directory: w.directory, panes: new Map() });
+    const read = x.files.read;
+    let failing = true;
+    let saveFailed = false;
+    const save = x.files.save;
+    x.files.save = value => { if (failing) { saveFailed = true; throw new Error('disk full'); } return save(value); };
+    x.files.read = id => (failing && saveFailed ? spoil(read(id)) : read(id)); // 登録のときの読み込みは成功する。
+    x.files.list = () => []; // 記録の一覧は、この確認の対象外（読み込みの差し替えの影響を受けないようにする）。
+    const counter = countCreated(x);
+    await define(x, 'claude');
+    for (let i = 0; i < 3; i++) await x.runtime.tick();
+    assert.deepEqual([counter.created, x.state.written.length, x.view().failures], [0, 0, 0]);
+    failing = false;
+    await x.runtime.tick();
+    assert.deepEqual([counter.created, x.state.written.length], [1, 1]);
+    assertResumed(x, 'claude', original);
+  });
+}
+
 // ─── ペインが無いまま起動を見送る間の、見送りの記録 ───
 
 function useDeliveryLog(w) {

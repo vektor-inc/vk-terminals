@@ -249,3 +249,60 @@ test('Codex が見つからない場合は CLI の案内を保つ', async () => 
   const { checkCodexLaunch } = require('../utils/residentAgentRunner');
   await assert.rejects(checkCodexLaunch({ cwd: os.tmpdir(), env: { PATH: '/nonexistent' }, permissionArguments: [], permissionProfile: 'vkt_resident_' + 'a'.repeat(32) }), { code: 'ENOENT' });
 });
+
+// 控えのフォルダから起動する経路。偽の CLI は、cwd を書き残す。vanish の段階では、起動の直前に控えのフォルダを消す。
+const FAKE_RESUME_CLI = `#!/usr/bin/env node
+const fs = require('node:fs');
+const dir = process.env.FAKE_DIR;
+const vanish = () => { if (process.env.VANISH === '1') fs.rmSync(dir + '/work', { recursive: true, force: true }); };
+const args = process.argv.slice(2);
+if (args[0] === '--help') { vanish(); process.stdout.write('--system-prompt-snapshot'); }
+else if (args[0] === 'app-server') {
+  let buffer = '';
+  process.stdin.on('data', data => {
+    buffer += data;
+    let end;
+    while ((end = buffer.indexOf('\\n')) >= 0) {
+      const message = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+      if (message.id === 1) process.stdout.write(JSON.stringify({ id: 1, result: {} }) + '\\n');
+      if (message.id === 2) { vanish(); process.stdout.write(JSON.stringify({ id: 2, result: { model: 'gpt-5', activePermissionProfile: { id: JSON.parse(args.find(a => a.startsWith('default_permissions=')).slice('default_permissions='.length)), extends: null }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never' } }) + '\\n'); }
+    }
+  });
+} else fs.writeFileSync(dir + '/main.json', JSON.stringify({ cwd: process.cwd() }));
+`;
+
+async function launchResume(t, { engine, install, searchPath, vanish = false }) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-resume-cli-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const folder = path.join(dir, 'work');
+  fs.mkdirSync(path.join(folder, 'bin'), { recursive: true });
+  if (install) {
+    const target = path.join(install === 'folder' ? folder : dir, 'bin');
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, engine), FAKE_RESUME_CLI, { mode: 0o755 });
+  }
+  const file = path.join(dir, 'launch.json');
+  fs.writeFileSync(file, JSON.stringify({ engine, model: engine === 'codex' ? 'gpt-5.4' : '', instructionsFile: path.join(dir, 'role.md'), token: UUID, conversationId: null, sessionId: engine === 'claude' ? UUID : null, resumeFolder: folder }), { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, 'role.md'), 'role');
+  const PATH = [searchPath === 'relative' ? './bin' : path.join(dir, 'bin'), path.dirname(process.execPath)].join(path.delimiter);
+  const child = spawn(process.execPath, [RUNNER, file], { cwd: dir, env: { ...process.env, PATH, FAKE_DIR: dir, VANISH: vanish ? '1' : '' }, stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  await new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve); });
+  let main = null;
+  try { main = JSON.parse(fs.readFileSync(path.join(dir, 'main.json'), 'utf8')); } catch { /* 起動していない。 */ }
+  return { folder, main, result: JSON.parse(fs.readFileSync(file + '.result', 'utf8')) };
+}
+
+test('#839: 相対の PATH からだけ見つかる claude も、控えのフォルダで事前確認して起動する', { skip: process.platform === 'win32' }, async t => {
+  const { folder, main, result } = await launchResume(t, { engine: 'claude', install: 'folder', searchPath: 'relative' });
+  assert.equal(result.reason, 'cli-exited');
+  assert.equal(main.cwd, folder);
+});
+
+for (const engine of ['claude', 'codex']) {
+  test(`#839: ${engine} の事前確認のあとに控えのフォルダが無くなったら、再試行できる起動の失敗にする`, { skip: process.platform === 'win32' }, async t => {
+    const { main, result } = await launchResume(t, { engine, install: 'outside', vanish: true });
+    assert.equal(main, null);
+    assert.equal(result.reason, 'launch-failed');
+  });
+}

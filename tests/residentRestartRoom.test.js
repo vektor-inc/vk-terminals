@@ -840,9 +840,21 @@ test('#827 再発行していない起動は、起動結果が読めなくても
   const who = whoOf(m);
   const before = first.runtime.paneAccessEpoch(who, { definition: AGENT });
   fs.writeFileSync(m.ticket() + '.result', '{', { mode: 0o600 });
-  assert.equal(first.adapter.paneOf(who), '5');
+  assert.equal(first.adapter.paneOf(who), null);
   assert.equal(first.runtime.paneAccessEpoch(who, { definition: AGENT }), before);
 });
+
+for (const [label, arrange, skip] of [
+  ['まだ書かれていない', file => fs.rmSync(file, { force: true }), false],
+  ['開けない', file => fs.chmodSync(file, 0o000), process.getuid?.() === 0 || process.platform === 'win32'],
+]) {
+  test(`#839: 再発行していない起動は、起動結果が${label}ときは受け付けを変えない`, { skip }, async t => {
+    const { m, first } = await running(t);
+    const who = whoOf(m);
+    arrange(m.ticket() + '.result');
+    assert.equal(first.adapter.paneOf(who), '5');
+  });
+}
 
 // 配達の途中で認可の改訂番号が進んでも、定義の内容が変わっていなければ、配達ログには定義の変更と書かない。
 // 画面へ渡す理由（waitReason）は、どちらの場合も変えない。

@@ -253,6 +253,15 @@ function createPersist(save, { interval = 1000, limit = 30, exited = () => false
   return persist;
 }
 
+/** フォルダがあり、そこで CLI を起動できる（入れる）か。 */
+function isEnterableFolder(folder) {
+  try {
+    if (!fs.statSync(folder).isDirectory()) return false;
+    fs.accessSync(folder, fs.constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
 async function run(file) {
   const config = readPrivateJson(file);
   const resultFile = file + '.result';
@@ -264,19 +273,22 @@ async function run(file) {
   // 取り直しは CLI の起動直後から始める。起動前（claude --help・既定モデルの問い合わせ中）に結果ファイルを書くと、
   // 一時的な子プロセス（codex app-server など）がランナーの子として見え、本体の CLI が無いのに生存と判定される。
   const startTime = keepStartTime(state, save);
+  // 起動の失敗の理由。控えのフォルダの問題は、CLI が見つからない失敗にせず、再試行できる失敗にする。
+  const failureReason = error => {
+    if (config.resumeFolder && !isEnterableFolder(config.resumeFolder)) return 'launch-failed';
+    return error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed');
+  };
   try {
-    let supportsSnapshot = false;
-    if (config.engine === 'claude') supportsSnapshot = execFileSync('claude', ['--help'], { encoding: 'utf8', timeout: 10000 }).includes('--system-prompt-snapshot');
     const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE; delete env.TMUX; delete env.TMUX_PANE;
     // 控えの会話へ戻す起動は、シェルの現在地ではなく、起動票のフォルダで確かめて開く。
     const cwd = config.resumeFolder || process.cwd();
     if (config.resumeFolder) {
-      let usable = false;
-      try { usable = fs.statSync(cwd).isDirectory(); } catch { /* 下で失敗にする。 */ }
-      // フォルダが無いことを、CLI が見つからない失敗にしない。
-      if (!usable) throw Object.assign(new Error('Resident resume folder is unavailable'), { reason: 'launch-failed' });
+      if (!isEnterableFolder(cwd)) throw Object.assign(new Error('Resident resume folder is unavailable'), { reason: 'launch-failed' });
       env.PWD = cwd;
     }
+    // 相対の PATH から CLI を解決する環境でも本体の起動と同じになるよう、事前確認も同じフォルダで行う。
+    let supportsSnapshot = false;
+    if (config.engine === 'claude') supportsSnapshot = execFileSync('claude', ['--help'], { encoding: 'utf8', timeout: 10000, cwd }).includes('--system-prompt-snapshot');
     const permissionProfile = config.engine === 'codex' ? 'vkt_resident_' + randomUUID().replace(/-/g, '') : undefined;
     const checked = config.engine === 'codex' ? await checkCodexLaunch({ cwd, env,
       permissionArguments: codexPermissionArguments({ instructionsFile: config.instructionsFile, permissionProfile }), permissionProfile }) : null;
@@ -298,9 +310,9 @@ async function run(file) {
       try { atomicWrite(file + '.log', String(detail) + '\n'); } catch { /* ログが書けなくても結果は書く。 */ }
       console.error(state.error); persist.settleExit(); persist();
     };
-    child.on('error', error => finish(error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed', error.message));
+    child.on('error', error => finish(failureReason(error), error.message));
     child.on('exit', (code, signal) => finish('cli-exited', `exit=${code}, signal=${signal}`));
-  } catch (error) { startTime.stop(); state.exited = true; state.reason = error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed'); state.error = residentMessage(state.reason, config.engine); persist.settleExit(); persist(); try { atomicWrite(file + '.log', error.message + '\n'); } catch { /* ログが書けなくても結果は書く。 */ } console.error(state.error); }
+  } catch (error) { startTime.stop(); state.exited = true; state.reason = failureReason(error); state.error = residentMessage(state.reason, config.engine); persist.settleExit(); persist(); try { atomicWrite(file + '.log', error.message + '\n'); } catch { /* ログが書けなくても結果は書く。 */ } console.error(state.error); }
 }
 if (require.main === module) run(process.argv[2]).catch(error => { console.error(error.message); process.exitCode = 1; });
 module.exports = { checkCodexLaunch, ownedCodexConversation, keepStartTime, createPersist };

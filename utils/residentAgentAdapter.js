@@ -46,12 +46,26 @@ function validateResult(result, token) {
   if (![result.lstart, result.reason, result.error].every(value => isOptional(value, isText))) throw new Error('Invalid resident result detail');
   return result;
 }
-/** 起動結果を読んで確かめる。ファイルが無いときは code が ENOENT の例外。読めた内容が不正なときは residentInvalidResult の印が付いた例外。 */
-function readLaunchResult(file, token) {
-  const value = readPrivateJson(file + '.result');
-  try { return validateResult(value, token); } catch (error) {
-    error.residentInvalidResult = true;
-    throw error;
+/**
+ * 起動結果を読むのは、この関数だけ。戻り値の state は次の 3 つ。
+ *  - valid: value に検証済みの起動結果。
+ *  - missing: ファイルが無く、この起動では一度も見えていない。
+ *  - unreadable: 読めない（内容が JSON でない・検証に失敗・I/O エラー）か、一度見えたファイルが無い。error に理由、内容が不正なときは invalid が true。
+ * ファイルが見えたことは、内容の検証の成否に関係なく、起動ごと（ファイル名にトークンを含む）に seen へ記録する。
+ */
+function inspectLaunchResult(file, token, seen) {
+  let parsed = false;
+  try {
+    const content = readPrivateJson(file + '.result');
+    parsed = true;
+    const value = validateResult(content, token);
+    seen.add(file);
+    return { state: 'valid', value };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { state: seen.has(file) ? 'unreadable' : 'missing', error };
+    try { fs.lstatSync(file + '.result'); seen.add(file); } catch { /* 見えたと確かめられないものは、観測に数えない。 */ }
+    // 開けない失敗と区別して、内容の解析か検証の失敗を invalid にする。
+    return { state: 'unreadable', error, invalid: parsed || error instanceof SyntaxError };
   }
 }
 
@@ -185,12 +199,9 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (!paneAccess || paneAccess.available?.() !== true) return false;
     try { privateDirectory(path.dirname(file)); paneAccess.issue({ residentId: agentId, ownerToken: token, file: accessFileOf(file) }); return true; } catch (error) { console.warn('Resident pane access:', error.message); return false; }
   };
-  // 持ち主の起動結果を読んで確かめ、確かめた起動結果の印を付ける。
-  const readResult = owner => {
-    const result = readLaunchResult(owner.file, owner.token);
-    owner.resultSeen = true;
-    return result;
-  };
+  // 起動結果のファイルが一度でも見えた起動。どの経路で読んでも、ここへ記録する（アプリを開き直すと消える）。
+  const seenResults = new Set();
+  const readResult = ({ file, token }) => inspectLaunchResult(file, token, seenResults);
   // 起動結果の会話 ID。停止の前に取り直した ID があるあいだは、結果ファイルがその前の ID のままである限り、取り直した ID を優先する（ランナーの次の確認までの間、古い ID で戻さない）。
   const resultConversation = (owner, result) => {
     if (!owner.refreshed) return result.conversationId;
@@ -199,16 +210,14 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     return result.conversationId;
   };
   // 終了の直前に読む、持ち主の起動結果にある会話 ID。
-  // 起動結果が一度も書かれていない（ランナーが書く前で、CLI も起動していない）ときは、会話 ID がまだ無いのと同じ。
-  // 読めない・確かめられないときと、一度確かめた起動結果が見つからないときは unreadable を返す。
+  // missing（ランナーが書く前で、CLI も起動していない）は、会話 ID がまだ無いのと同じ。unreadable は呼び出し側へ伝える。
   const latestConversation = owner => {
     if (!owner) return {};
-    try { return { conversationId: resultConversation(owner, readResult(owner)) }; }
-    catch (error) {
-      if (error.code === 'ENOENT' && !owner.resultSeen) return {};
-      console.warn('Resident conversation before stop:', error.message);
-      return { unreadable: true };
-    }
+    const read = readResult(owner);
+    if (read.state === 'valid') return { conversationId: resultConversation(owner, read.value) };
+    if (read.state === 'missing') return {};
+    console.warn('Resident conversation before stop:', read.error.message);
+    return { unreadable: true };
   };
   // 受け付けを止める。受け付けていた（live が true の）起動では、止めたときに 1 回だけ認可の改訂番号を進める。
   const suspendAccess = (owner, termId) => {
@@ -235,9 +244,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   const removeLaunchFiles = (file, token) => {
     revokeLaunchAccess(file, token);
     removeQuietly(file, file + '.result', file + '.log');
+    seenResults.delete(file);
   };
   // 片付けてよい起動は、起動票と起動結果（あれば）の両方を確かめられたものだけ。確かめられないものは残す。
-  const isRemovable = ticket => resultState(ticket).state !== 'unreadable';
+  const isRemovable = ticket => readResult(ticket).state !== 'unreadable';
   // previousToken で指している、片付けてよい起動票（切り替えの途中で残った新しい起動票）。keep のトークンは除く。
   function linkedTickets(agentId, previousToken, keep = []) {
     let names;
@@ -271,15 +281,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       return matched ? { state: 'valid', matched } : { state: 'missing' };
     } catch (error) { return { state: 'unreadable', error }; }
   }
-  // 起動結果の状態。ファイルが無いときだけ missing。開けない・形や持ち主が食い違うものは unreadable。
-  function resultState({ file, token }) {
-    try { return { state: 'valid', value: readLaunchResult(file, token) }; }
-    catch (error) { return error.code === 'ENOENT' ? { state: 'missing' } : { state: 'unreadable', error }; }
-  }
   // 引き継ぎに使う起動票と起動結果を確かめ、反映の段へ渡す値にする。使えなければ例外。
   function verifyTicket(ticket) {
     const { config } = ticket;
-    const result = resultState(ticket);
+    const result = readResult(ticket);
     if (result.state === 'unreadable') throw result.error;
     return { ...ticket, result: result.value || null, conversationId: result.value?.conversationId || config.conversationId || config.sessionId || null };
   }
@@ -321,7 +326,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       // 復元では発行しない。未発行として記録し、生存監視（alive）が、同じ CLI・同じ持ち主を確かめたうえで発行する（CLI は起動し直さない）。
       if (config.paneAccess) owners.get(termId).accessPending = true;
     }
-    if (result) owners.get(termId).resultSeen = true;
     rememberHolder(file, config, getPty(termId));
     // 記録の会話 ID は、記録と起動票のエンジンが同じときだけ使う（切り替えの途中の記録は、別のエンジンの会話 ID を持つ）。
     const recorded = record.engine && record.engine !== config.engine ? null : record.conversationId;
@@ -417,7 +421,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         unreadable ||= ticket.error;
       } else if (isValidConversationId(config?.previousToken)) {
         tokens.add(config.previousToken);
-        const result = resultState(ticket.matched);
+        const result = readResult(ticket.matched);
         if (result.state === 'unreadable') unreadable ||= result.error;
       }
       const found = await locatePane({ token, server: config?.holderServer });
@@ -436,7 +440,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try { atomicWrite(file, JSON.stringify({ ...config, holderServer: server })); }
     catch (error) { console.warn('Resident holder record:', error.message); }
   }
-  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, beforeTerminate, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
+  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, beforeTerminate, beforePaneRelease = () => true, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
     // 起動し直すペインの AI に、まだ何も送っていない段階の失敗に印を付ける。
     const markNotSignaled = error => { if (owners.has(existingTermId) && getPty(existingTermId) && error && typeof error === 'object') error.residentNotSignaled = true; };
     const existingCwd = getPty(existingTermId)?.cwd;
@@ -446,6 +450,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         // 控えの会話へ戻す起動は、確かめた控えのフォルダだけで開く。確かめられなければ起動せず、控えを保ってやり直す。
         cwd = fs.realpathSync(resumeCwd);
         if (!fs.statSync(cwd).isDirectory()) throw new Error('Resident resume folder is unavailable');
+        fs.accessSync(cwd, fs.constants.X_OK); // フォルダへ入れなければ、CLI を起動できない。
       } else {
         try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
         cwd = fs.realpathSync(cwd);
@@ -495,6 +500,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       // 所有していたペインが一覧から外れていたら、消えたことを確かめてから次のペインを作る。
       if (existingTermId && owners.has(existingTermId) && !getPty(existingTermId)) {
         const oldToken = owners.get(existingTermId).token;
+        // 会話 ID の回収を終えるまで、消えたペインの起動票と起動結果を片付けない。
+        if (beforePaneRelease() !== true) throw Object.assign(new Error('Resident conversation is unconfirmed'), { residentNotSignaled: true });
         try { await stopOwnedPane({ termId: existingTermId, token: oldToken }); }
         catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
         onPaneReleased(existingTermId, oldToken); // 代わりのペインの作成に失敗しても、消えたペインは記録に残さない。
@@ -607,7 +614,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (record.engine !== 'codex' || !runtime) return;
     try {
       let result = null;
-      try { result = readResult(owner); } catch { /* 結果ファイルが無い・読めないときは取り直せない。 */ }
+      const read = readResult(owner);
+      if (read.state === 'valid') result = read.value; // 結果ファイルが無い・読めないときは取り直せない。
       if (!result || result.exited || !Number.isInteger(result.pid) || !result.lstart) return;
       const id = await withinLimit(async () => {
         const process = (await listProcesses()).get(result.pid);
@@ -703,52 +711,49 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   async function checkAlive(record, owner) {
     if (!getPty(record.termId)) return { exited: true, paneLost: true, reason: 'cli-exited' };
     const before = { pty: getPty(record.termId), revision: runtime?.revisionOf?.(owner.id) };
-    try {
-      const result = readResult(owner);
-      const conversationId = resultConversation(owner, result);
-      if (conversationId && record.engine === 'codex') runtime.rememberConversation(owner.id, owner.token, conversationId);
-      if (result.exited) {
-        return { exited: true, reason: result.reason || 'cli-exited', permanent: ['claude-outdated', 'cli-missing'].includes(result.reason) };
-      }
-      let processes;
-      try { processes = await listProcesses(); } catch { return null; }
-      const process = processes.get(result.pid);
-      if (!process) return false;
-      if (!result.lstart) return null;
-      if (!isSameProcessStart(process.lstart, result.lstart)) return false;
-      // ランナーは CLI を起動する前から結果ファイルを書くため、ランナーが動いているだけでは CLI の生存とは言えない。
-      // 終了していない子プロセスがあるときだけ true を返し、無いあいだは不明として扱う。
-      if ([...processes.values()].some(child => child.ppid === result.pid && !child.stat?.startsWith('Z'))) {
-        // 再発行の直前に起動結果を読み直し、同じ起動がまだ終了していないときだけ進める。読めなければ、次の周期で確かめる。
-        let latest;
-        try { latest = readResult(owner); } catch { return null; }
-        if (latest.exited || latest.pid !== result.pid || latest.lstart !== result.lstart) return null;
-        reissuePendingAccess(owner, record.termId, before);
-        return true;
-      }
-      return null;
-    } catch (error) {
-      if (error.code === 'ENOENT') {
-        // 一度確かめた起動結果が見つからないのは、不明として次の確認へ回す。起動の時間切れは、初回の起動結果を待つ間だけ。
-        if (owner.resultSeen) return null;
-        const age = Date.now() - fs.statSync(owner.file).mtimeMs;
-        if (age > 30000) return { exited: true, reason: 'launcher-timeout' };
+    const read = readResult(owner);
+    if (read.state !== 'valid') {
+      // 一度見えた起動結果が見つからないのは、不明として次の確認へ回す。起動の時間切れは、初回の起動結果を待つ間だけ。
+      if (read.error.code === 'ENOENT') {
+        if (read.state === 'missing' && Date.now() - fs.statSync(owner.file).mtimeMs > 30000) return { exited: true, reason: 'launcher-timeout' };
         return null;
       }
-      throw error;
+      // 読み取り・検証の失敗は、CLI の終了とは区別できるように印を付ける。
+      throw Object.assign(read.error, { residentUnreadableResult: true });
     }
+    const result = read.value;
+    const conversationId = resultConversation(owner, result);
+    if (conversationId && record.engine === 'codex') runtime.rememberConversation(owner.id, owner.token, conversationId);
+    if (result.exited) {
+      return { exited: true, reason: result.reason || 'cli-exited', permanent: ['claude-outdated', 'cli-missing'].includes(result.reason) };
+    }
+    let processes;
+    try { processes = await listProcesses(); } catch { return null; }
+    const process = processes.get(result.pid);
+    if (!process) return false;
+    if (!result.lstart) return null;
+    if (!isSameProcessStart(process.lstart, result.lstart)) return false;
+    // ランナーは CLI を起動する前から結果ファイルを書くため、ランナーが動いているだけでは CLI の生存とは言えない。
+    // 終了していない子プロセスがあるときだけ true を返し、無いあいだは不明として扱う。
+    if ([...processes.values()].some(child => child.ppid === result.pid && !child.stat?.startsWith('Z'))) {
+      // 再発行の直前に起動結果を読み直し、同じ起動がまだ終了していないときだけ進める。読めなければ、次の周期で確かめる。
+      const latest = readResult(owner);
+      if (latest.state !== 'valid' || latest.value.exited || latest.value.pid !== result.pid || latest.value.lstart !== result.lstart) return null;
+      reissuePendingAccess(owner, record.termId, before);
+      return true;
+    }
+    return null;
   }
   // 引き継ぎ（#731）の読み取り。所有を照合したペインの statusline のファイルと、会話の記録だけを読む。
   const readers = createHandoffReaders();
   const ownedContextFile = record => { const owner = owners.get(record.termId); return owner && owner.token === (record.token || record.ownerToken) ? owner.contextFile || null : null; };
-  // 起動結果にある会話 ID。起動結果を確かめられないときは null。
-  function readLaunchConversation({ id, token }) {
-    if (!isValidConversationId(token)) return null;
-    try { return readLaunchResult(launchFile(dataDirectory, id, token), token).conversationId || null; }
-    catch (error) {
-      if (error.code !== 'ENOENT') console.warn('Resident launch conversation:', error.message);
-      return null;
-    }
+  // 起動結果の状態と、そこにある会話 ID。paneGone は、そのペインが一覧に無いとき true。
+  function readLaunchConversation({ id, token, termId }) {
+    const paneGone = !getPty(termId);
+    if (!isValidConversationId(token)) return { state: 'missing', paneGone };
+    const read = readResult({ file: launchFile(dataDirectory, id, token), token });
+    if (read.state === 'unreadable') console.warn('Resident launch conversation:', read.error.message);
+    return { state: read.state, conversationId: read.value?.conversationId || null, paneGone };
   }
   return { launch, stop, stopForShutdown, restore, alive, forget, deferUnlisted, handOff, readLaunchConversation,
     handoffReaders: {
@@ -806,9 +811,9 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       for (const [termId, owner] of owners) {
         if (owner.unverified || owner.id !== residentId || owner.token !== ownerToken || !getPty(termId)) continue;
         // ランナーが CLI の終了を記録した起動は、ペインと持ち主のトークンが残っていても使えない。
-        let result = null; let invalid = false;
-        // 読めた内容が不正な起動は、受け付けない。まだ書かれていない・読めないときは、次の行からの判定に任せる。
-        try { result = readResult(owner); } catch (error) { invalid = error.residentInvalidResult === true; }
+        // 読めた内容が不正な起動は、受け付けない。まだ書かれていない・開けないときは、次の行からの判定に任せる。
+        const read = readResult(owner);
+        const result = read.value || null; const invalid = read.invalid === true;
         // 生存確認の印がある起動は、最後の確認が true の間だけ受け付ける。起動結果を確かめられないか、終了の記録があれば受け付けを止め、次の生存確認が true になれば戻す。
         if (owner.live !== undefined) {
           if (!result || result.exited) suspendAccess(owner, termId);

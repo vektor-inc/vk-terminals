@@ -233,13 +233,16 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       pane.exit();
       forget(id, item);
     },
-    /** ペインは残したまま、控えている配下だけの終了を確かめる（同じペインで起動し直す前）。 */
+    /**
+     * ペインは残したまま、控えている配下だけの終了を確かめる（同じペインで起動し直す前）。
+     * stopChildren が 'deferred' を返したら（指示を送っていない）、控えを呼ぶ前のまま残して 'deferred' を返す。
+     */
     async stopRecorded(id, stopChildren) {
       const item = panes.get(String(id));
       if (!item?.children.size) return;
       try {
         signal.throwIfAborted();
-        await stopChildren(item.pane.pid, undefined, { targets: item.children, onTargets: persist, rootGone: true, signal });
+        if (await stopChildren(item.pane.pid, undefined, { targets: item.children, onTargets: persist, rootGone: true, signal }) === 'deferred') return 'deferred';
       } catch (error) {
         throw unconfirmed(error);
       }

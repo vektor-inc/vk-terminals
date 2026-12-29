@@ -4424,7 +4424,7 @@ function startResidents() {
     defer: (token, server) => residentPaneStop.defer(token, server),
     beforeClear: recordDeferredPane,
     pendingStop: token => residentPaneStop.pending().find(([, owner]) => owner === token)?.[0] || null,
-    confirmStopped: id => residentPaneStop.stopRecorded(id, residentChildStopper(id)),
+    confirmStopped: (id, { beforeSignal } = {}) => residentPaneStop.stopRecorded(id, residentChildStopper(id, beforeSignal)),
     holdPane: id => residentPaneStop.track(id, ptys.get(id)),
     isPaneHeld: id => residentPaneStop.tracks(id),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),

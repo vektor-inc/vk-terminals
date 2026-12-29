@@ -172,7 +172,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // アダプターの中の片付けの終了の失敗（launch・retainErrorPane の catch）は、例外に residentStopFailed の印が付いて届く。
   // 起動の情報を消すのは、終了が済んだあと、会話 ID の保存を確かめられたときだけ。戻り値が false なら何も消していない。
   async function stopPane(entry, request) {
-    try { return await stop(request, { beforeSignal: () => passStopGate(entry) === 'ok', beforeRelease: () => keepLaunchedConversation(entry, { paneGone: true, lost: true }) }) !== false; } catch (error) {
+    try {
+      const result = await stop(request, { beforeSignal: () => passStopGate(entry) === 'ok', beforeRelease: () => keepLaunchedConversation(entry, { paneGone: true, lost: true }) });
+      return result !== false && result !== 'deferred';
+    } catch (error) {
       if (error && typeof error === 'object') error.residentStopFailed = true;
       giveUpOnDeletedStop(entry, error);
       throw error;
@@ -401,7 +404,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (result?.cancelled) {
         // 新しいペインを作ったあとで取りやめた（控えを保存できないなど）ときは、AI が居ないため、次の調停で起動する。
         if (entry.token === token) entry.needsRestart = true;
-        if (held) return 'pre-stop-failed';
+        // 終了の指示を見送った回は、引き継ぎの起動でも失敗にしない。
+        if (held || result.stopDeferred) return 'pre-stop-failed';
         return handoffRun ? 'cancelled' : undefined;
       }
       if (!result || !/^\d+$/.test(result.termId) || (result.conversationId !== null && !isValidConversationId(result.conversationId))) throw new Error('invalid resident launch result');

@@ -496,7 +496,9 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         let released;
         try { released = await stopOwnedPane({ termId: existingTermId, token: oldToken }, { beforeSignal: beforePaneStop, beforeRelease: beforePaneRelease }); }
         catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
-        // 終了の指示を送れない間と、会話 ID の回収を終えるまでは、消えたペインの起動票と起動結果を片付けない。
+        // 終了の指示を見送った回は、旧 CLI に触れていないことを呼び出し側へ伝える。
+        if (released === 'deferred') return { cancelled: true, stopDeferred: true };
+        // 会話 ID の回収を終えるまでは、消えたペインの起動票と起動結果を片付けない。
         if (released === false) throw Object.assign(new Error('Resident conversation is unconfirmed'), { residentNotSignaled: true });
         // 代わりのペインの作成に失敗しても、消えたペインは記録に残さない。
         const unchanged = onPaneReleased(existingTermId, oldToken) !== false;
@@ -505,10 +507,12 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (listedAtStart || !unchanged) return { cancelled: true };
       }
       const reused = existingTermId && owners.has(existingTermId) && getPty(existingTermId);
-      // 同じペインで起動し直す前に、停止で控えた配下の終了を確かめる。
+      // 同じペインで起動し直す前に、停止で控えた配下の終了を確かめる。控えた配下へ指示を送る直前にも、終了してよいかを確かめる。
       if (reused) {
-        try { await confirmStopped(existingTermId); }
+        let confirmed;
+        try { confirmed = await confirmStopped(existingTermId, { beforeSignal: beforePaneStop }); }
         catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
+        if (confirmed === 'deferred') return { cancelled: true, stopDeferred: true };
       }
       const pane = reused ? { termId: existingTermId } : await createPane(cwd);
       const termId = String(pane?.termId || '');
@@ -637,14 +641,14 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     ownerOf(record);
     await stopPane(record.termId, { shutdown: true });
   }
-  // beforeSignal は、最初の終了の指示を送る直前に呼ぶ（会話 ID の取り直しのあと）。true でなければ何も終了せず false を返す。
+  // beforeSignal は、最初の終了の指示を送る直前に呼ぶ（会話 ID の取り直しのあと）。true でなければ何も終了せず 'deferred' を返す。
   // beforeRelease は、ペインの終了が済んでから、起動の情報（起動票・起動結果・所有）を消す直前に待ちを挟まず呼ぶ。
   // true でなければ何も消さず false を返す（呼び出し側が、次の調停でやり直す）。
   async function stop(record, { beforeSignal, beforeRelease = () => true } = {}) {
     const owner = ownerOf(record);
     // 引き継ぎを取りやめて停止するときは、動いている新しい会話の ID を取り直さない（元の会話の ID を上書きしない）。通常の停止では取り直す。
     if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner);
-    if (await stopPane(record.termId, { beforeSignal }) === 'deferred') return false;
+    if (await stopPane(record.termId, { beforeSignal }) === 'deferred') return 'deferred';
     if (beforeRelease() !== true) return false;
     owners.delete(record.termId);
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。

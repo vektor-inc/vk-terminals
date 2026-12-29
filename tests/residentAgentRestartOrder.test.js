@@ -76,7 +76,7 @@ function world(t, shared = null, handoffDeps = null) {
         setResidentToken(value) { if (state.refuseToken?.(value)) throw new Error('tmux failed'); state.tokenSets.push(value); this.residentToken = value; } });
       return { termId: '5' };
     },
-    getStartupDir: () => state.startupDir || directory, restart, stopPane: async (id, { beforeSignal } = {}) => {
+    getStartupDir: () => state.startupDir || directory, restart, confirmStopped: async (id, options) => state.mainConfirmStopped?.(id, options), stopPane: async (id, { beforeSignal } = {}) => {
       if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); }
       if (state.mainStopPane) return state.mainStopPane(id, { beforeSignal });
       await state.onStopPane?.();
@@ -2580,20 +2580,25 @@ function holdOnTmux(w) {
   const pane = w.panes.get('5');
   Object.assign(pane, { paneId: '%1', pid: SHELL, exit() {}, holder: { server: { pid: 9, startTime: 1 }, hasPane: async () => { await tmux.onHasPane?.(); return tmux.present; },
     run: async () => { kills.push('%1'); tmux.present = false; }, killPaneConfirmed: TmuxHolder.prototype.killPaneConfirmed } });
-  const ledger = createResidentPaneStop({ processStartedAt: async () => 'Fri Dec 18 09:00:00 2026' });
+  let saved = null;
+  const ledger = createResidentPaneStop({ processStartedAt: async () => 'Fri Dec 18 09:00:00 2026', save: records => { saved = JSON.stringify(records); } });
   ledger.track('5', pane);
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${w.state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
   const context = {
     ptys: w.panes, residentPaneStop: ledger, terminatePtyAndWait, process, STOP_GUARDED,
     agentLifecycles: { cancelPending() {} }, agentGenerations: new Map(), listProcessesForRestart: async () => table(),
     stopAgentChildren: (pid, deps, options) => stopAgentChildren(pid, { ...deps, platform: 'darwin',
-      killProcess: (target, signal) => { signals.push([target, signal]); w.state.cli = false; } }, { ...options, pollIntervalMs: 1 }),
+      killProcess: (target, signal) => {
+        if (w.state.refuseSignals) throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+        signals.push([target, signal]); w.state.cli = false;
+      } }, { ...options, pollIntervalMs: 1 }),
   };
   const stopper = source.indexOf('function residentChildStopper');
   vm.runInNewContext(source.slice(stopper, source.indexOf('\n}\n', stopper) + 2), context);
   const start = source.indexOf('    stopPane: async');
   w.state.mainStopPane = vm.runInNewContext(`({${source.slice(start, source.indexOf('    send: (channel', start))}})`, context).stopPane;
-  return { kills, signals, tmux };
+  w.state.mainConfirmStopped = vm.runInNewContext(`(${source.match(/^ *confirmStopped: (.*),$/m)[1]})`, context);
+  return { kills, signals, tmux, ledger, saved: () => saved };
 }
 // 旧 Claude は動いたまま、Codex への切り替えが画面の入力欄を待っている状態。
 async function waitingSwitch(t, handoffDeps = null) {
@@ -2702,4 +2707,119 @@ test('#839: 配下が先に終了し、ペインの終了の照会を待つ間�
   for (let i = 0; i < 3 && w.view().engine !== 'claude'; i++) await w.runtime.tick();
   assert.deepEqual(held.kills, ['%1']);
   assert.equal(stored(w).previousConversation.conversationId, CONVERSATION);
+});
+
+// ─── 停止で控えた配下の終了（同じペインで起動し直す前）と、引き継ぎの失敗の数え方 ───
+// 「停止」で配下を控えたあと終了を確かめられず、「再開」した状態にする。
+async function stopFailedThenResumed(w) {
+  const held = holdOnTmux(w);
+  w.state.refuseSignals = true;
+  await assert.rejects(w.runtime.stop('one'));
+  w.state.refuseSignals = false;
+  assert.equal(held.ledger.hasChildren('5'), true, '配下を控えている');
+  await w.runtime.resume('one');
+  assert.deepEqual([held.signals, held.kills], [[], []]);
+  return held;
+}
+function watchKept(w) {
+  const save = w.files.save; const kept = [];
+  w.files.save = value => { const result = save(value); if (value.previousConversation) kept.push(JSON.stringify(value.previousConversation)); return result; };
+  return kept;
+}
+
+for (const handoff of [false, true]) {
+  test(`#839: 停止で控えた配下がある状態で再開してエンジンを切り替えても、記録を保存できない間は配下へ指示を送らない（${handoff ? '引き継ぎ' : '通常の切り替え'}）`, async t => {
+    const w = world(t, null, handoff ? handoffDeps() : null);
+    const original = await boot(w);
+    const held = await stopFailedThenResumed(w);
+    w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
+    await define(w, 'codex');
+    if (handoff) {
+      w.state.snapshot = null;
+      await w.runtime.tick(); // 要点を頼む。
+      assert.equal(stored(w).handoff?.phase, 'summarizing');
+    }
+    const launched = [...w.state.written];
+    const saved = held.saved();
+    const allow = failSaves(w, value => !!value.previousConversation);
+    w.state.snapshot = null;
+    for (let i = 0; i < 3; i++) await w.runtime.tick();
+    assertNotSent(w, held, original, launched);
+    assert.equal(held.ledger.hasChildren('5'), true, '配下の控えを残す');
+    assert.equal(held.saved(), saved, '保存した控えを変えない');
+    assert.notEqual(w.view().status, 'error');
+    assert.equal(stored(w).handoffNotice, undefined);
+    assert.equal(stored(w).handoffFailures, undefined);
+    allow();
+    const kept = watchKept(w);
+    w.state.time = Date.now() + 1;
+    for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+    assert.equal(w.view().engine, 'codex');
+    assert.ok(held.signals.length > 0);
+    assert.equal(held.ledger.hasChildren('5'), false);
+    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+    assert.equal(new Set(kept).size, 1, '関門を同じ回にもう一度通っても、控えは変わらない');
+  });
+}
+
+test('#839: 停止で控えた配下がある状態で再開し、エンジンを切り替えない起動し直しは、記録を保存できなくても配下の終了を進める', async t => {
+  const w = world(t);
+  await boot(w);
+  const held = await stopFailedThenResumed(w);
+  failSaves(w, value => !!value.previousConversation);
+  await define(w, 'claude', '変更');
+  await w.runtime.tick();
+  assert.ok(held.signals.length > 0);
+  assert.equal(held.ledger.hasChildren('5'), false);
+});
+
+for (const where of ['一覧にあるペイン', '準備の間に一覧から外れる', '控えた配下がある']) {
+  for (const cause of ['保存できない', '起動結果を読めない']) {
+    test(`#839: 引き継ぎの起動の準備で終了の指示を見送った回は、引き継ぎの失敗にしない（${where} × ${cause}）`, async t => {
+      const unreadable = cause === '起動結果を読めない';
+      const w = world(t, null, handoffDeps());
+      let codex = null;
+      if (unreadable) codex = await bootCodexUnrecorded(w); else await boot(w);
+      const [from, to] = unreadable ? ['codex', 'claude'] : ['claude', 'codex'];
+      const held = where === '控えた配下がある' ? await stopFailedThenResumed(w) : null;
+      w.state.snapshot = { ...screenOf(from), gen: w.state.gen, externalWaiting: true };
+      await define(w, to);
+      w.state.snapshot = { ...screenOf(from), gen: w.state.gen };
+      await w.runtime.tick(); // 要点を頼む。
+      assert.equal(stored(w).handoff?.phase, 'summarizing');
+      const sent = held || holdOnTmux(w);
+      const launched = [...w.state.written];
+      if (unreadable) writeResult(codex, 'unreadable'); else failSaves(w, value => !!value.previousConversation);
+      if (where === '準備の間に一覧から外れる') loseDuringPreparation(t, w);
+      await w.runtime.tick(); // 要点を読み、引き継ぎの起動へ進む。
+      assert.deepEqual([w.state.signals, sent.signals, sent.kills], [[], [], []]);
+      assert.deepEqual(w.state.written, launched);
+      assert.equal(stored(w).handoff, undefined, '引き継ぎは終える');
+      assert.equal(stored(w).handoffNotice, undefined, '失敗を案内しない');
+      assert.equal(stored(w).handoffFailures, undefined, '引き継ぎの失敗を数えない');
+      assert.equal(w.view().failures, 0);
+      assert.equal(w.view().engine, from);
+    });
+  }
+}
+
+test('#839: 引き継ぎの起動の準備で旧ペインがもう無く、会話を保存できないときは、引き継ぎの失敗として終え、保存できたら元の会話を控えて切り替える', async t => {
+  const { w, original } = await waitingSwitch(t, handoffDeps());
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  const held = holdOnTmux(w);
+  held.tmux.present = false;
+  w.state.cli = false;
+  const allow = failSaves(w, value => value.conversationId === OTHER);
+  // 起動結果にだけある新しい会話 ID を、手放す前に保存させる。
+  writePrivate(ticketPath(w, original.token), { ...readTicket(w, original.token), conversationId: OTHER });
+  loseDuringPreparation(t, w);
+  await w.runtime.tick();
+  assert.deepEqual([held.signals, held.kills], [[], []]);
+  assert.equal(stored(w).handoffNotice, 'failed');
+  assert.equal(stored(w).ownerToken, original.token, '起動の情報は残す');
+  allow();
+  for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+  assert.equal(w.view().engine, 'codex');
+  assert.equal(stored(w).previousConversation.engine, 'claude');
 });

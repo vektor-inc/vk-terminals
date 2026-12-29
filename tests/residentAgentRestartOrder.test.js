@@ -31,7 +31,7 @@ function world(t, shared = null, handoffDeps = null) {
   process.env.CLAUDE_CONFIG_DIR = path.join(directory, 'claude');
   t.after(() => { if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfigDir; });
   const panes = shared?.panes || new Map();
-  const state = { gen: 1, cli: false, signals: [], written: [], tokenSets: [], marks: 0, screens: 0, restarts: 0,
+  const state = { gen: 1, cli: false, stops: [], signals: [], written: [], tokenSets: [], marks: 0, screens: 0, restarts: 0,
     hook: null, deferred: [], revoked: [], locate: null, notes: [], failStops: 0, afterStopHook: null, failAfterStop: null, cancelAfterStop: false, onRestart: null, screenGate: null };
   const files = createResidentFiles(directory);
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
@@ -72,7 +72,12 @@ function world(t, shared = null, handoffDeps = null) {
         setResidentToken(value) { if (state.refuseToken?.(value)) throw new Error('tmux failed'); state.tokenSets.push(value); this.residentToken = value; } });
       return { termId: '5' };
     },
-    getStartupDir: () => state.startupDir || directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } await state.onStopPane?.(); panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
+    getStartupDir: () => state.startupDir || directory, restart, stopPane: async (id, { beforeSignal } = {}) => {
+      if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); }
+      await state.onStopPane?.();
+      if (beforeSignal && beforeSignal() !== true) return 'deferred'; // 本体と同じく、終了の指示の直前に確かめる。
+      state.stops.push(id); panes.delete(id);
+    }, restoreLifecycle: async () => {}, send() {},
     shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => state.processes || new Map(),
     locatePane: async ({ token }) => state.locate?.(token) || null,
     findConversation: async () => state.found || null,
@@ -2447,4 +2452,116 @@ test('#839 A29: 控えの会話を一時的に確かめられないだけなら�
   const ticket = readTicket(w, w.view().ownerToken);
   fs.chmodSync(projects, 0o700);
   assert.deepEqual([ticket.conversationId, ticket.resumeFolder, ticket.cwd], [original.conversationId, folder, folder]);
+});
+
+// ─── 一覧から外れたペインの自動の終了（A35） ───
+// Codex の会話 ID が記録に無く、起動結果を読めないまま、切り替えを待っている状態。
+async function waitingUnreadable(t) {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  w.state.snapshot = { ...screenOf('codex'), externalWaiting: true };
+  await define(w, 'claude');
+  writeResult(codex, 'unreadable');
+  return { w, codex };
+}
+function assertNotStopped(w, codex) {
+  assert.deepEqual(w.state.stops, [], '終了の指示を送らない');
+  assert.equal(stored(w).ownerToken, codex.token);
+  assert.equal(fs.existsSync(codex.file), true);
+  assert.equal(w.view().failures, 0);
+}
+for (const route of ['周期の確認', '定義の保存からの起動', '起動の準備の間']) {
+  test(`#839 A35: 会話 ID が無く起動結果を読めない切り替え中は、一覧から外れたペインへ終了の指示を送らない（${route}）`, async t => {
+    const { w, codex } = await waitingUnreadable(t);
+    w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+    if (route === '起動の準備の間') {
+      loseDuringPreparation(t, w);
+      await define(w, 'claude', '変更');
+      assert.equal(w.panes.has('5'), false);
+    } else {
+      w.panes.delete('5');
+      if (route === '定義の保存からの起動') await define(w, 'claude', '変更');
+    }
+    for (let i = 0; i < 3; i++) await w.runtime.tick();
+    assertNotStopped(w, codex);
+    // 読めるようになれば、終了して切り替え、元の会話を控える。
+    fs.writeFileSync(codex.file, codex.result);
+    await w.runtime.tick();
+    await w.runtime.tick();
+    assert.deepEqual(w.state.stops, ['5']);
+    assert.equal(w.view().engine, 'claude');
+    assert.equal(stored(w).previousConversation.conversationId, CONVERSATION);
+  });
+}
+
+test('#839 A35: 終了の指示の直前に起動結果を読めなくなったら、送らず次の調停へ回す', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  w.state.snapshot = { ...screenOf('codex'), externalWaiting: true };
+  await define(w, 'claude');
+  w.panes.delete('5');
+  w.state.onStopPane = () => { w.state.onStopPane = null; writeResult(codex, 'unreadable'); };
+  await w.runtime.tick();
+  assertNotStopped(w, codex);
+});
+
+for (const [label, leave] of [
+  ['停止', w => w.runtime.stop('one')],
+  ['定義の削除', w => w.runtime.reconcile({ agents: [], error: '' })],
+  ['元のエンジンへの戻し', async w => { await define(w, 'codex'); await w.runtime.tick(); }],
+]) {
+  test(`#839 A35: 終了の指示を待っている間も、${label}で抜けられる`, async t => {
+    const { w, codex } = await waitingUnreadable(t);
+    w.panes.delete('5');
+    await w.runtime.tick();
+    assertNotStopped(w, codex);
+    await leave(w);
+    assert.deepEqual(w.state.stops, ['5']);
+    assert.equal(fs.existsSync(codex.file), false);
+  });
+}
+
+// ─── 予約した片付け（A36） ───
+test('#839 A36: 保存を待つ片付けは、次の起動の準備中に保存が回復しても、あとの起動で採用した起動票を消さない', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  // 起動コマンドの書き込みに失敗して持ち主を元へ戻し、そのあとの記録の保存にも失敗する。
+  let allow;
+  w.state.afterStopHook = () => { allow = failSaves(w, () => true); };
+  w.state.failAfterStop = new Error('write failed');
+  await define(w, 'claude', '変更');
+  assert.equal(w.view().ownerToken, original.token);
+  // 次の起動の準備の間に、保存できるようになる。
+  w.state.onRestart = () => { w.state.onRestart = null; allow(); };
+  await w.runtime.tick();
+  const token = w.view().ownerToken;
+  assert.notEqual(token, original.token);
+  assert.equal(w.panes.get('5').residentToken, token);
+  assert.deepEqual(w.launchFiles().map(name => name.slice(65, -'.launch'.length)), [token], '採用した起動票だけが残る');
+  // アプリを開き直しても、同じペインを引き継ぐ。
+  await w.runtime.close();
+  const next = world(t, { directory: w.directory, panes: w.panes });
+  await define(next, 'claude', '変更');
+  assert.deepEqual([next.view().termId, next.view().ownerToken, next.view().ownershipPending], ['5', token, false]);
+  assert.equal(next.state.restarts, 0);
+});
+
+// ─── 回収で会話 ID が変わった回（A37） ───
+test('#839 A37: 消えたペインの回収で会話 ID が分かったら、その回は起動せず、次の調停で控えのフォルダに開く', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  const folder = fs.realpathSync(w.directory);
+  w.state.startupDir = path.join(w.directory, 'elsewhere');
+  fs.mkdirSync(w.state.startupDir);
+  writeResult(codex, 'ID なし');
+  seedCodex(w, NEW);
+  w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+  w.panes.delete('5');
+  w.state.onStopPane = () => { w.state.onStopPane = null; writeResult(codex, '最新の ID'); };
+  await define(w, 'claude');
+  assert.deepEqual([w.view().termId, w.view().failures, w.view().status], [null, 0, 'starting']);
+  await w.runtime.tick();
+  assert.deepEqual([w.view().termId, w.view().engine, w.view().failures], ['5', 'claude', 0]);
+  assert.equal(readTicket(w, w.view().ownerToken).cwd, folder);
+  assert.deepEqual(stored(w).previousConversation, { engine: 'codex', conversationId: NEW, cwd: folder });
 });

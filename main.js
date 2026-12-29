@@ -126,13 +126,14 @@ const residentPaneHandover = require('./utils/residentPaneHandover').createResid
   locate: entry => locateResidentPane(entry),
 });
 // 控えのある停止（residentPaneStop）へ渡す、配下の終了。
-function residentChildStopper(id) {
+function residentChildStopper(id, guard) {
   return async (pid, rootStartedAt, tracked) => {
     agentLifecycles.cancelPending(id, agentGenerations.get(id));
     // 控えのある停止は、起点の起動時刻・追跡する対象・中断のシグナルを受け取る。
     const options = tracked ? { rootStartedAt, ...tracked } : {};
-    const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal) }, options);
+    const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal), beforeFirstSignal: guard }, options);
     if (!stopped) throw new Error('Resident process could not be stopped');
+    if (stopped === STOP_GUARDED) return 'deferred';
   };
 }
 // before-quit の待ち合わせ状態（idle/pending/done）とペイン作成の可否判定を切り出した
@@ -4466,13 +4467,16 @@ function startResidents() {
         if (!launched) staged?.discard();
         if (restartAgentOperations.get(termId) === slot) restartAgentOperations.delete(termId); release(); }
     },
-    stopPane: async (id, { shutdown = false } = {}) => {
+    stopPane: async (id, { shutdown = false, beforeSignal } = {}) => {
       const p = ptys.get(id);
-      const stopChildren = residentChildStopper(id);
+      // 終了の指示を送る直前の確認。一度通ったあとは、残りの終了を続ける。
+      let allowed = !beforeSignal;
+      const guard = () => allowed || (allowed = beforeSignal() === true);
+      const stopChildren = residentChildStopper(id, guard);
       // 保持役のペインは、一覧（ptys）に無くても実物を確かめる。アプリの終了の停止は、待ち時間を増やさないため確かめない。
-      if (!shutdown && residentPaneStop.tracks(id)) return residentPaneStop.stop(id, stopChildren);
+      if (!shutdown && residentPaneStop.tracks(id)) return residentPaneStop.stop(id, stopChildren, { guard });
       if (!p) return;
-      await stopChildren(p.pid);
+      if (await stopChildren(p.pid) === 'deferred' || !guard()) return 'deferred';
       await terminatePtyAndWait(p);
     },
     send: (channel, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(channel, ...args); },

@@ -21,7 +21,7 @@ function mainStopPane(ptys, ledger, stoppedChildren, stop = async pid => { stopp
   const context = {
     ptys, residentPaneStop: ledger, terminatePtyAndWait, process,
     agentLifecycles: { cancelPending() {} }, agentGenerations: new Map(),
-    stopAgentChildren: stop, listProcessesForRestart: async () => '',
+    stopAgentChildren: stop, listProcessesForRestart: async () => '', STOP_GUARDED: 'guarded',
   };
   const stopper = source.indexOf('function residentChildStopper');
   vm.runInNewContext(source.slice(stopper, source.indexOf('\n}\n', stopper) + 2), context);
@@ -350,4 +350,36 @@ test('本体の停止は、配下の停止とプロセス表の取得へ中断�
   assert.equal(received.signal, ledger.signal);
   assert.equal(received.rootStartedAt, startedAt);
   assert.match(source, /async function listProcessesForRestart\(signal\)[\s\S]{0,900}?\n    signal,\n/);
+});
+
+// #839: 終了の指示の直前の確認。偽なら、配下にもペインにも何もしない。
+const table = `100 1 Mon Dec 28 10:00:00 2026\n200 100 Mon Dec 28 10:00:01 2026\n`;
+function guardedFixture({ children = true, tmuxPane = true } = {}) {
+  const calls = [];
+  const pane = { isTmuxPane: tmuxPane, paneId: '%1', pid: 100, exit() { calls.push('exit'); },
+    holder: { hasPane: async () => true, killPaneConfirmed: async () => { calls.push('kill pane'); } } };
+  const ledger = createResidentPaneStop(started);
+  ledger.track('1', pane);
+  let alive = children;
+  const stop = (pid, deps, options) => stopAgentChildren(pid, { ...deps, platform: 'darwin',
+    listProcesses: async () => (alive ? table : table.split('\n')[0] + '\n'),
+    killProcess: () => { calls.push('signal'); alive = false; } }, { ...options, pollIntervalMs: 1 });
+  const ptys = new Map([['1', pane]]);
+  return { calls, ledger, stopPane: mainStopPane(ptys, ledger, [], stop) };
+}
+for (const [label, options] of [['配下がある', {}], ['配下が無い', { children: false }], ['保持役でないペイン', { tmuxPane: false }]]) {
+  test(`#839: 終了の指示の直前の確認が偽なら、何も終了しない（${label}）`, async () => {
+    const f = guardedFixture(options);
+    assert.equal(await f.stopPane('1', { beforeSignal: () => false }), 'deferred');
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.ledger.hasChildren('1'), false, '指示を送っていない配下は控えない');
+    assert.equal(f.ledger.tracks('1'), options.tmuxPane !== false);
+  });
+}
+test('#839: 終了の指示の直前の確認が通れば、そのあとは確かめ直さず終了を続ける', async () => {
+  const f = guardedFixture();
+  let asked = 0;
+  await f.stopPane('1', { beforeSignal: () => { asked += 1; return asked === 1; } });
+  assert.equal(asked, 1);
+  assert.deepEqual(f.calls, ['signal', 'kill pane', 'exit']);
 });

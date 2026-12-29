@@ -184,13 +184,17 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
      * 残っていれば、配下の終了（stopChildren(pid, 起動時刻, { targets, onTargets, rootGone, signal })）とペインの終了を行う。
      * ペインが消えていても、終了を確かめていない配下があれば、その終了を続ける。両方が消えたと確かめたときだけ成功にする。
      * 配下は、終了の指示を送る前に保存する（保存できなければ送らない）。
+     * guard は、ペインを終了する直前に確かめる。偽なら何も終了せず、控えを呼ぶ前のまま残して 'deferred' を返す
+     * （配下への最初の指示の直前の確認は、stopChildren が行い、'deferred' を返す）。
      */
-    async stop(id, stopChildren = async () => {}) {
+    async stop(id, stopChildren = async () => {}, { guard = () => true } = {}) {
       const item = panes.get(String(id));
       if (!item) return;
       const { pane, children } = item;
       item.token = pane.residentToken || item.token;
       const exists = () => pane.holder.hasPane(pane, { signal });
+      const recorded = new Map(children);
+      let deferred = false;
       try {
         signal.throwIfAborted();
         // 起動時刻は、ペインの照会より前に控える。取得の失敗で、ペインの照会を止めない。
@@ -203,10 +207,17 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
             signal.throwIfAborted();
             // 起点を照合できる値が無いときは、配下への指示を保留する。
             if (present && !Number.isFinite(Date.parse(startedAt))) throw new Error('Resident shell start time is unavailable');
-            await stopChildren(pane.pid, startedAt, { targets: children, onTargets: persist, rootGone: !present, signal });
-            children.clear();
-            persistQuietly();
-            if (present) await pane.holder.killPaneConfirmed(pane, { signal });
+            const result = await stopChildren(pane.pid, startedAt, { targets: children, onTargets: persist, rootGone: !present, signal });
+            deferred = result === 'deferred' || (present && !guard());
+            if (deferred) {
+              // 指示を送っていない配下は、停止の確認の対象にしない。
+              children.clear();
+              for (const [pid, value] of recorded) children.set(pid, value);
+            } else {
+              children.clear();
+              persistQuietly();
+              if (present) await pane.holder.killPaneConfirmed(pane, { signal });
+            }
           } catch (error) {
             if (signal.aborted) throw error;
             present = await exists();
@@ -216,6 +227,7 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
       } catch (error) {
         throw unconfirmed(error);
       }
+      if (deferred) return 'deferred';
       pane.exit();
       forget(id, item);
     },

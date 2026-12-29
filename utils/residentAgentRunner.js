@@ -18,14 +18,19 @@ function resolveCommand(name, env, platform = process.platform) {
   const key = (windows && Object.keys(env).find(item => item.toUpperCase() === 'PATH')) || 'PATH';
   const folders = String(env[key] || '').split(path.delimiter).filter(folder => path.isAbsolute(folder));
   env[key] = folders.join(path.delimiter);
-  // Windows では、拡張子の無い名前の起動と同じく .com と .exe を探す。
-  for (const folder of folders) for (const extension of windows ? ['.com', '.exe'] : ['']) {
-    const file = path.join(folder, name + extension);
-    try {
-      if (!fs.statSync(file).isFile()) continue;
-      fs.accessSync(file, fs.constants.X_OK);
-      return file;
-    } catch { /* このフォルダには無い。 */ }
+  for (const folder of folders) {
+    // フォルダは OS と同じ規則で解決してから CLI の名前をつなぐ。解決できないフォルダは飛ばす。CLI 自体のリンクはそのまま使う。
+    let resolved;
+    try { resolved = fs.realpathSync.native(folder); } catch { continue; }
+    // Windows では、拡張子の無い名前の起動と同じく .com と .exe を探す。
+    for (const extension of windows ? ['.com', '.exe'] : ['']) {
+      const file = path.join(resolved, name + extension);
+      try {
+        if (!fs.statSync(file).isFile()) continue;
+        fs.accessSync(file, fs.constants.X_OK);
+        return file;
+      } catch { /* このフォルダには無い。 */ }
+    }
   }
   throw Object.assign(new Error(`${name} was not found in PATH`), { code: 'ENOENT' });
 }

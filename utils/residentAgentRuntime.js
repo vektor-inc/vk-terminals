@@ -67,7 +67,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   function flushRetired(entry) {
     if (!entry.retire?.length) return;
     try { saveStrict(entry); } catch (error) { console.warn('Resident launch ticket is kept until the record is saved:', error.message); return; }
-    for (const task of entry.retire.splice(0)) task();
+    // 予約のあとに持ち主になった起動票は消さない（最後に保存した持ち主・いまの持ち主・進行中の起動）。
+    const keep = new Set([JSON.parse(entry.published).ownerToken, entry.record.ownerToken, entry.token, entry.launchingToken]);
+    for (const task of entry.retire.splice(0)) task(keep);
   }
   // 1件の保存の失敗がほかの定義の登録・復元を止めないよう、1件ずつ捕まえる。保存に失敗しても画面への通知は出し、
   // 保存は次の publish（調停・周期の確認）でやり直す（published を更新しないため、差分として残る）。
@@ -170,11 +172,21 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // アダプターの中の片付けの終了の失敗（launch・retainErrorPane の catch）は、例外に residentStopFailed の印が付いて届く。
   // 起動の情報を消すのは、終了が済んだあと、会話 ID の保存を確かめられたときだけ。戻り値が false なら何も消していない。
   async function stopPane(entry, request) {
-    try { return await stop(request, { beforeRelease: () => keepLaunchedConversation(entry, { paneGone: true, lost: true }) }) !== false; } catch (error) {
+    try { return await stop(request, { beforeSignal: () => maySignal(entry), beforeRelease: () => keepLaunchedConversation(entry, { paneGone: true, lost: true }) }) !== false; } catch (error) {
       if (error && typeof error === 'object') error.residentStopFailed = true;
       giveUpOnDeletedStop(entry, error);
       throw error;
     }
+  }
+  // 終了の指示を送ってよいか。利用者の停止・定義の削除は常に送る。自動の終了は、エンジンの切り替え中で、
+  // 記録に会話 ID が無いまま起動結果を読めない間は送らず、次の調停へ回す（一覧から外れたペインも、実物が残りうる）。
+  function maySignal(entry) {
+    const { record, desired } = entry;
+    if (!desired || record.stopped || desired.engine === record.engine || record.conversationId) return true;
+    const token = entry.token || record.ownerToken;
+    if (!token || readLaunchConversation({ id: record.id, token, termId: record.termId, engine: record.engine, record }).state !== 'unreadable') return true;
+    entry.unsavedToken = token;
+    return false;
   }
   function giveUpOnDeletedStop(entry, error) {
     // アプリの終了で打ち切った停止は、終了専用の停止（close）で扱う。
@@ -311,6 +323,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       reverted = true;
     };
     const token = randomUUID();
+    entry.launchingToken = token;
     const launchedConversation = conversationId;
     // 起動し直しを進めている間は、相談ルームの配達を始めない（終了する CLI や、その後のシェルへ書かない）。
     entry.restarting = replacing && !handoffRun; // 引き継ぎの起動は、記録の handoff で断る。
@@ -358,6 +371,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         },
         isCurrent: () => current(entry, revision),
         canRestart: () => current(entry, revision) && screenCurrent(),
+        beforePaneStop: () => maySignal(entry),
         beforePaneRelease: () => keepLaunchedConversation(entry, { paneGone: true, lost: true }),
         // 戻り値が false なら、引き継ぐ会話 ID が変わったため、この回は起動しない。
         onPaneReleased: (termId, oldToken) => {
@@ -365,7 +379,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
           clearPane(entry);
           if (!entry.record.stopped) transition(entry, { status: 'starting' }); // この回で代わりのペインを作らない場合も、動作中のまま残さない。
           publishSafe(entry);
-          return before.engine !== agent.engine || entry.record.conversationId === before.conversationId;
+          return entry.record.conversationId === before.conversationId;
         },
         onPane: termId => {
           entry.record.termId = termId; entry.token = token; entry.record.ownerToken = token;
@@ -442,6 +456,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       entry.restarting = false;
       restoreEngine(); // 失敗以外の戻り（取り消し・回収）も、ここで戻す。
       if (reverted) publishSafe(entry);
+      entry.launchingToken = null;
       flushRetired(entry);
     }
   }

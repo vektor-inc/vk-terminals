@@ -179,3 +179,22 @@ test('A16: 終了後の上限は、稼働中の失敗の回数に影響されず
   await new Promise(resolve => setTimeout(resolve, 5)); // 上限のあとにタイマーが残らないことを確かめる
   assert.equal(attempts - atExit, 4); // 終了後は、再試行の上限（3）まで試して諦める
 });
+
+test('#839: CLI は、PATH のフォルダを OS と同じ規則で解決した場所から探し、CLI 自体のリンクはそのまま使う', { skip: process.platform === 'win32' }, t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { resolveCommand } = require('../utils/residentAgentRunner');
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'vk-command-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const folder of ['real/sub', 'entry']) fs.mkdirSync(path.join(dir, folder), { recursive: true });
+  fs.symlinkSync(path.join(dir, 'real', 'sub'), path.join(dir, 'entry', 'link'));
+  fs.writeFileSync(path.join(dir, 'target'), '#!/bin/sh\n', { mode: 0o755 });
+  fs.symlinkSync(path.join(dir, 'target'), path.join(dir, 'real', 'claude'));
+  fs.writeFileSync(path.join(dir, 'entry', 'claude'), '#!/bin/sh\n', { mode: 0o755 });
+  const PATH = `${dir}/entry/link/..`;
+  const env = { PATH };
+  assert.equal(resolveCommand('claude', env), path.join(dir, 'real', 'claude'));
+  assert.equal(env.PATH, PATH);
+  // 解決できないフォルダは飛ばす。
+  assert.throws(() => resolveCommand('claude', { PATH: `${dir}/missing/../entry` }), { code: 'ENOENT' });
+});

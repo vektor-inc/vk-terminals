@@ -261,6 +261,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   const removeLinkedTickets = (agentId, previousToken, keep) => {
     for (const { file, token } of linkedTickets(agentId, previousToken, keep)) removeLaunchFiles(file, token);
   };
+  // あとで実行する片付け。消す起動票は、予約する時点の一覧に固定し、実行するときに探し直さない。keep のトークンは消さない。
+  const removalOf = tickets => (keep = new Set()) => {
+    for (const { file, token } of tickets) if (!keep.has(token)) removeLaunchFiles(file, token);
+  };
   // 復元は「検証」と「反映」の 2 段で進める。
   //  検証（planRestore・verifyTicket）: 起動票と起動結果を読み、使う起動票と片付ける起動票を決めて、値にする。何も変えない。
   //    起動結果や起動票を読めない・不正なときは例外で保留する（「無い」と扱わない）。
@@ -332,7 +336,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const restored = { token, termId, engine: config.engine, restrictionChanged: config.restrictionVersion !== RESTRICTION_VERSION, definitionHash: config.restrictionVersion === RESTRICTION_VERSION ? config.definitionHash : '', agedDefinition: agedDefinitionOf(config),
       conversationId, cwd: config.cwd || getPty(termId)?.cwd, ...(refreshConsumed ? { refreshConsumed } : {}),
       ...(replaced ? { relaunch: true } : {}),
-      ...(superseded.length && returned ? { cleanup: () => { for (const ticket of superseded) removeLaunchFiles(ticket.file, ticket.token); } } : {}) };
+      ...(superseded.length && returned ? { cleanup: removalOf(superseded) } : {}) };
     try {
       if (result && !result.exited) await restoreLifecycle(termId, result.pid);
     } catch (error) {
@@ -439,7 +443,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try { atomicWrite(file, JSON.stringify({ ...config, holderServer: server })); }
     catch (error) { console.warn('Resident holder record:', error.message); }
   }
-  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, beforeTerminate, beforePaneRelease = () => true, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
+  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, beforeTerminate, beforePaneStop, beforePaneRelease = () => true, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
     // 起動し直すペインの AI に、まだ何も送っていない段階の失敗に印を付ける。
     const markNotSignaled = error => { if (owners.has(existingTermId) && getPty(existingTermId) && error && typeof error === 'object') error.residentNotSignaled = true; };
     const existingCwd = getPty(existingTermId)?.cwd;
@@ -500,9 +504,9 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (existingTermId && owners.has(existingTermId) && !getPty(existingTermId)) {
         const oldToken = owners.get(existingTermId).token;
         let released;
-        try { released = await stopOwnedPane({ termId: existingTermId, token: oldToken }, { beforeRelease: beforePaneRelease }); }
+        try { released = await stopOwnedPane({ termId: existingTermId, token: oldToken }, { beforeSignal: beforePaneStop, beforeRelease: beforePaneRelease }); }
         catch (error) { throw Object.assign(error, { reason: 'pane-unconfirmed' }); }
-        // 会話 ID の回収を終えるまで、消えたペインの起動票と起動結果を片付けない。
+        // 終了の指示を送れない間と、会話 ID の回収を終えるまでは、消えたペインの起動票と起動結果を片付けない。
         if (released === false) throw Object.assign(new Error('Resident conversation is unconfirmed'), { residentNotSignaled: true });
         // 代わりのペインの作成に失敗しても、消えたペインは記録に残さない。
         const unchanged = onPaneReleased(existingTermId, oldToken) !== false;
@@ -564,10 +568,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         if (previousOwner) {
           revokeLaunchAccess(previousOwner.file, previousOwner.token);
           // 旧起動票は、記録が新しい持ち主を指してから消す。
-          retire(() => {
-            removeLinkedTickets(agent.id, previousOwner.token, [token]);
-            removeLaunchFiles(previousOwner.file, previousOwner.token);
-          });
+          retire(removalOf([...linkedTickets(agent.id, previousOwner.token, [token]), previousOwner]));
         }
         adopted = true; // 起動に成功した。候補の起動票が正式な起動票になる。
         return { termId, conversationId: conversationId || sessionId, cwd };
@@ -592,10 +593,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
             // 戻せたときも、候補の起動票は、記録が元の持ち主を指してから消す。
             if (!keepCandidate) {
               retired = true;
-              retire(() => {
-                removeLinkedTickets(agent.id, previousOwner.token, [token]);
-                removeLaunchFiles(file, token);
-              });
+              retire(removalOf([...linkedTickets(agent.id, previousOwner.token, [token]), { file, token }]));
             }
             if (error && typeof error === 'object') error.residentOwnershipRestored = true;
           }
@@ -649,13 +647,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     ownerOf(record);
     await stopPane(record.termId, { shutdown: true });
   }
+  // beforeSignal は、終了の指示を送る前に呼ぶ。true でなければ何も終了せず false を返す（ペインの終了の直前にも確かめる）。
   // beforeRelease は、ペインの終了が済んでから、起動の情報（起動票・起動結果・所有）を消す直前に待ちを挟まず呼ぶ。
   // true でなければ何も消さず false を返す（呼び出し側が、次の調停でやり直す）。
-  async function stop(record, { beforeRelease = () => true } = {}) {
+  async function stop(record, { beforeSignal, beforeRelease = () => true } = {}) {
     const owner = ownerOf(record);
+    if (beforeSignal && beforeSignal() !== true) return false;
     // 引き継ぎを取りやめて停止するときは、動いている新しい会話の ID を取り直さない（元の会話の ID を上書きしない）。通常の停止では取り直す。
     if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner);
-    await stopPane(record.termId);
+    if (await stopPane(record.termId, { beforeSignal }) === 'deferred') return false;
     if (beforeRelease() !== true) return false;
     owners.delete(record.termId);
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。

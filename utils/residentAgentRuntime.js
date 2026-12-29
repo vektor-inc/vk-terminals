@@ -426,15 +426,18 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     publishSafe(entry);
     steps?.onLiveConfirmed(entry); // 再起動で復元した、元の会話を開き直した CLI も、同じ判定で復旧を終える。
   }
+  let tickCount = 0; // 監視の周期の通し番号。
   // 切り替えたエンジンの起動を確かめた（入力欄が一度見え、生存を確かめた状態が 60 秒続いた）ら、切り替える前の会話の控えを消す。
   // 定義を別のエンジンへ戻して、起動し直しを待っている間は消さない。生存を確かめた周期にだけ呼ぶ。
   // 画面の取得は応答が遅いことがあるため、調停のキューでは待たない（同じ起動への取得は、同時に 1 件だけ）。
   function releasePreviousConversation(entry) {
     if (!entry.record.previousConversation || entry.desired?.engine !== entry.record.engine) return;
     const token = entry.token;
-    if (entry.confirmation?.token !== token) entry.confirmation = { token, liveSince: null, accepted: false, checking: false };
+    if (entry.confirmation?.token !== token) entry.confirmation = { token, liveSince: null, liveTick: null, accepted: false, checking: false };
     const confirmation = entry.confirmation;
-    confirmation.liveSince ??= now();
+    // 直前の周期でも生存を確かめたときだけ持ち越す。確かめられない周期（例外・見送りを含む）があれば、数え直す。
+    if (confirmation.liveTick !== tickCount - 1) confirmation.liveSince = now();
+    confirmation.liveTick = tickCount;
     if (confirmation.accepted) {
       if (now() - confirmation.liveSince < STABLE_RUNNING_MS) return;
       delete entry.record.previousConversation;
@@ -900,6 +903,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     resume: id => setStopped(id, false),
     states: () => [...entries.values()].filter(entry => entry.desired).map(view),
     tick: () => enqueue(async () => {
+      tickCount += 1;
       if (closed || !validDefinitions) return;
       // 調停が途中で止まって残った復元待ちを、監視・調停より先に復元する。
       const toConfirm = await restorePendingEntries();
@@ -915,7 +919,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
             const token = entry.token;
             const live = await alive({ ...entry.record, token });
             if (closed || !entry.desired || entry.record.stopped || entry.token !== token) return; // 確認の間に定義が無くなったら、結果を採用せず、手放す調停に任せる。
-            if (live !== true && entry.confirmation) entry.confirmation.liveSince = null; // 継続稼働は、確かめ直しから数える。
             if (live === false || live?.exited === true) {
               // 引き継ぎの新しい会話が終了したときは、起動の失敗に数えず、元の会話へ戻す。
               const handoffConsumed = steps ? steps.onLiveFailed(entry) : false;

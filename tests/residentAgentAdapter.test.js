@@ -64,7 +64,7 @@ test('A2: 非同期プロセス表の取得失敗は不明、PIDの消失だけ�
   const files = createResidentFiles(directory); files.writeInstructions('one', '');
   const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
   atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine: 'codex' }));
-  atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 123, lstart: 'Fri Dec 18 10:00:00 2026' }));
+  atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 123, lstart: 'Fri Dec 18 10:00:00 2026', exited: false }));
   let table;
   const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN }]],
     getPty: () => ({}), restoreLifecycle: async () => { throw new Error('timeout'); }, send() {},
@@ -339,7 +339,7 @@ function codexStopFixture(t, { engine = 'codex', resultConversation = OTHER, pro
   const panes = new Map([['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN, setResidentToken() {} }]]);
   const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
   atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine, definitionHash: 'h', conversationId: OTHER, cwd: directory }));
-  const writeResult = (extra = {}) => atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 4321, lstart: 'Fri Dec 18 10:00:00 2026', conversationId: resultConversation, ...extra }));
+  const writeResult = (extra = {}) => atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 4321, lstart: 'Fri Dec 18 10:00:00 2026', exited: false, conversationId: resultConversation, ...extra }));
   writeResult();
   const order = [];
   const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [...panes], getPty: id => panes.get(id),

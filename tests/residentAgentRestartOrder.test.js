@@ -645,7 +645,7 @@ function exitCli(w, reason = 'cli-missing') {
 function runCli(w) {
   const token = w.view().ownerToken;
   const lstart = 'Fri Dec 18 10:00:00 2026';
-  fs.writeFileSync(ticketPath(w, token) + '.result', JSON.stringify({ token, pid: 300, lstart }), { mode: 0o600 });
+  fs.writeFileSync(ticketPath(w, token) + '.result', JSON.stringify({ token, pid: 300, lstart, exited: false }), { mode: 0o600 });
   w.state.processes = new Map([[300, { pid: 300, ppid: 1, lstart }], [301, { pid: 301, ppid: 300, lstart }]]);
 }
 const define = (w, engine, role = '実装') => w.runtime.reconcile({ agents: [agent(role, engine)], error: '' });
@@ -959,7 +959,7 @@ test('A1: Codex の最初の会話 ID が起動結果にだけある状態で切
   seedCodex(w, ID);
   await w.runtime.reconcile({ agents: [codexAgent()], error: '' });
   const token = w.view().ownerToken;
-  writePrivate(ticketPath(w, token) + '.result', { token, conversationId: ID }); // 次の生存確認の前
+  writePrivate(ticketPath(w, token) + '.result', { token, pid: 300, exited: false, conversationId: ID }); // 次の生存確認の前
   await w.runtime.reconcile({ agents: [agent()], error: '' });
   assert.equal(w.files.read('one').previousConversation?.conversationId, ID);
   await w.runtime.reconcile({ agents: [codexAgent()], error: '' });
@@ -997,6 +997,29 @@ test('A2: 起動コマンドから 60 秒以上たっていても、生存を確
   await w.runtime.tick();
   assert.equal(kept(), true);
   w.state.time += 60_000;
+  await w.runtime.tick();
+  assert.equal(kept(), false);
+});
+
+test('A12: 生存確認が例外で終わった周期があれば、控えを消すまでの 60 秒を数え直す', async t => {
+  const { w } = await switched(t);
+  w.state.snapshot = screenOf('codex');
+  runCli(w);
+  w.state.time = Date.now() + 120_000;
+  const kept = () => !!w.files.read('one').previousConversation;
+  await w.runtime.tick(); await settled();
+  await w.runtime.tick();
+  fs.writeFileSync(ticketPath(w, w.view().ownerToken) + '.result', '{', { mode: 0o600 }); // 起動結果を一時的に読めない
+  w.state.time += 59_000;
+  await w.runtime.tick();
+  runCli(w);
+  w.state.time += 2_000;
+  await w.runtime.tick();
+  assert.equal(kept(), true, '回復の直後は残る');
+  w.state.time += 59_000;
+  await w.runtime.tick();
+  assert.equal(kept(), true);
+  w.state.time += 1_000;
   await w.runtime.tick();
   assert.equal(kept(), false);
 });

@@ -16,6 +16,38 @@ function launchFile(directory, id, token) {
   if (!isValidConversationId(token)) throw new Error('Invalid resident owner token');
   return path.join(directory, 'resident-agents', `${agentKey(id)}-${token}.launch`);
 }
+// 起動票と起動結果の有効な形。書き手は、このアダプター（起動・異常表示用のペイン・会話と tmux の識別情報の控え）とランナー。
+// 復元と片付けの判断に使う項目を確かめる。そのほかの項目と、使うときに不正な値を捨てる項目（restrictionVersion・definitionHash・contextFile）は確かめない。
+const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
+const isOptional = (value, valid) => value === undefined || valid(value);
+const isConversationValue = value => value === undefined || value === null || isValidConversationId(value);
+const isProcessId = value => Number.isInteger(value) && value > 0;
+const isText = value => typeof value === 'string';
+/** 起動票を確かめて返す。定義 ID とトークンの食い違いは理由 ticket-mismatch、項目の不正はそのほかの例外。 */
+function validateTicket(config, { id, token }) {
+  if (!isObject(config) || config.id !== id || config.token !== token) throw residentError('ticket-mismatch', 'Resident launch ticket does not match its pane');
+  if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
+  // 省略（切り替えの途中ではない）と不正な値を区別する。
+  if (!isOptional(config.previousToken, value => isValidConversationId(value) && value !== token)) throw new Error('Invalid previous resident owner');
+  if (!isOptional(config.cwd, value => isText(value) && path.isAbsolute(value))) throw new Error('Invalid resident launch folder');
+  if (!isConversationValue(config.conversationId) || !isConversationValue(config.sessionId)) throw new Error('Invalid resident conversation');
+  if (!isOptional(config.paneAccess, isObject)) throw new Error('Invalid resident pane access');
+  if (!isOptional(config.holderServer, value => isObject(value) && isProcessId(value.pid) && Number.isFinite(value.startTime))) throw new Error('Invalid resident holder server');
+  return config;
+}
+/** 起動結果を確かめて返す。稼働中（exited が false）は PID が必要。異常表示用のペインの結果（exited が true）は PID を持たない。 */
+function validateResult(result, token) {
+  if (!isObject(result)) throw new Error('Invalid resident result');
+  if (result.token !== token) throw new Error('Resident result ownership mismatch');
+  if (typeof result.exited !== 'boolean') throw new Error('Invalid resident result state');
+  if (result.exited ? !isOptional(result.pid, isProcessId) : !isProcessId(result.pid)) throw new Error('Invalid resident result process');
+  if (!isConversationValue(result.conversationId)) throw new Error('Invalid resident conversation');
+  if (![result.lstart, result.reason, result.error].every(value => isOptional(value, isText))) throw new Error('Invalid resident result detail');
+  return result;
+}
+/** 起動結果を読んで確かめる。ファイルが無いときは code が ENOENT の例外。 */
+const readLaunchResult = (file, token) => validateResult(readPrivateJson(file + '.result'), token);
+
 /**
  * 保持役のトークンと、検証済みの起動票を突き合わせる（定義 ID ごと）。アダプターの復元で、所有権を引き継ぐときに使う。
  * 起動票が無ければ null。開けない・安全でない起動票は例外。読めない形・中身の ID やトークンが食い違う起動票は、理由 ticket-mismatch の例外
@@ -30,8 +62,7 @@ function matchLaunch(directory, recordId, token) {
     if (error instanceof SyntaxError) throw residentError('ticket-mismatch', error.message);
     throw error;
   }
-  if (!config || typeof config !== 'object' || Array.isArray(config) || config.id !== recordId || config.token !== token) throw residentError('ticket-mismatch', 'Resident launch ticket does not match its pane');
-  return { token, file, config };
+  return { token, file, config: validateTicket(config, { id: recordId, token }) };
 }
 const TICKET_NAME = /^([a-f0-9]{64})-([0-9a-f-]+)\.launch$/;
 /** resident-agents フォルダの起動票の名前から、トークン → 定義の鍵（agentKey）を作る。フォルダを読めなければ null。 */
@@ -125,23 +156,19 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
   return { restrictionVersion: restrictionVersion ?? null, hash: definitionHash };
 }
 
-// 起動票の、復元が使う項目の形。engine は必須。そのほかは省略できるが、書かれている値は形まで確かめる。
-// previousToken は、省略（切り替えの途中ではない）と不正な値を区別する。
-function assertTicketFields(config, token) {
-  const conversation = value => value === undefined || value === null || isValidConversationId(value);
-  if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
-  if (config.previousToken !== undefined && (!isValidConversationId(config.previousToken) || config.previousToken === token)) throw new Error('Invalid previous resident owner');
-  if (config.cwd !== undefined && typeof config.cwd !== 'string') throw new Error('Invalid resident launch folder');
-  if (!conversation(config.conversationId) || !conversation(config.sessionId)) throw new Error('Invalid resident conversation');
-}
-
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
 function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, defer = () => {}, beforeClear = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
   const displayedErrors = new Map();
   let runtime;
-  // 所有を登録し、本体には停止を確かめる対象として控えてもらう。
-  const own = (termId, owner) => { owners.set(String(termId), owner); holdPane(String(termId)); };
+  // 所有者の登録は、ここだけで行う。未確認の印（unverified）は、確認済みの所有者を置き換えない。
+  // 登録したペインは、本体に停止を確かめる対象として控えてもらう。
+  const own = (termId, owner) => {
+    const current = owners.get(String(termId));
+    if (owner.unverified && current && !current.unverified) return;
+    owners.set(String(termId), owner);
+    holdPane(String(termId));
+  };
   const creationError = (pane, fallback) => new Error(pane?.error || fallback);
   // ほかのペインの入口（#732）の資格情報。起動票（<鍵>-<トークン>.launch）と同じ持ち主のトークンに結び付け、起動票と同じ名前の .access ファイルへ書く。
   // 起動票が消える（停止・起動し直し・定義の削除）ときに一緒に消し、持ち主が変われば本体側でも失効する。
@@ -151,10 +178,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (!paneAccess || paneAccess.available?.() !== true) return false;
     try { privateDirectory(path.dirname(file)); paneAccess.issue({ residentId: agentId, ownerToken: token, file: accessFileOf(file) }); return true; } catch (error) { console.warn('Resident pane access:', error.message); return false; }
   };
-  // 起動結果を読み、持ち主のトークンと一致したら、確かめた起動結果の印を付ける。一致しないときの扱いは呼び出し側が決める。
+  // 持ち主の起動結果を読んで確かめ、確かめた起動結果の印を付ける。
   const readResult = owner => {
-    const result = readPrivateJson(owner.file + '.result');
-    if (result.token === owner.token) owner.resultSeen = true;
+    const result = readLaunchResult(owner.file, owner.token);
+    owner.resultSeen = true;
     return result;
   };
   // 起動結果の会話 ID。停止の前に取り直した ID があるあいだは、結果ファイルがその前の ID のままである限り、取り直した ID を優先する（ランナーの次の確認までの間、古い ID で戻さない）。
@@ -167,10 +194,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // 持ち主の起動結果にある、いまの会話 ID。結果が無い・読めない・持ち主が違うときは undefined。
   const latestConversation = owner => {
     if (!owner) return undefined;
-    try {
-      const result = readResult(owner);
-      return result.token === owner.token ? resultConversation(owner, result) : undefined;
-    } catch { return undefined; }
+    try { return resultConversation(owner, readResult(owner)); } catch { return undefined; }
   };
   // 受け付けを止める。受け付けていた（live が true の）起動では、止めたときに 1 回だけ認可の改訂番号を進める。
   const suspendAccess = (owner, termId) => {
@@ -198,7 +222,9 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     revokeLaunchAccess(file, token);
     removeQuietly(file, file + '.result', file + '.log');
   };
-  // previousToken で指している起動票（切り替えの途中で残った新しい起動票）。keep のトークンは除く。
+  // 片付けてよい起動は、起動票と起動結果（あれば）の両方を確かめられたものだけ。確かめられないものは残す。
+  const isRemovable = ticket => resultState(ticket).state !== 'unreadable';
+  // previousToken で指している、片付けてよい起動票（切り替えの途中で残った新しい起動票）。keep のトークンは除く。
   function linkedTickets(agentId, previousToken, keep = []) {
     let names;
     try { names = fs.readdirSync(path.join(dataDirectory, 'resident-agents')); }
@@ -209,7 +235,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (key !== agentKey(agentId) || token === previousToken || keep.includes(token)) continue;
       try {
         const matched = matchLaunch(dataDirectory, agentId, token);
-        if (matched?.config.previousToken === previousToken) linked.push(matched);
+        if (matched?.config.previousToken === previousToken && isRemovable(matched)) linked.push(matched);
       } catch (error) { console.warn('Resident launch ticket:', error.message); }
     }
     return linked;
@@ -228,26 +254,17 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   function ticketState(recordId, token) {
     try {
       const matched = matchLaunch(dataDirectory, recordId, token);
-      if (!matched) return { state: 'missing' };
-      assertTicketFields(matched.config, token);
-      return { state: 'valid', matched };
+      return matched ? { state: 'valid', matched } : { state: 'missing' };
     } catch (error) { return { state: 'unreadable', error }; }
   }
-  // 起動結果の状態。ファイルが無いときだけ missing。JSON の null などのオブジェクトでない値・持ち主や会話 ID の食い違いは unreadable。
+  // 起動結果の状態。ファイルが無いときだけ missing。開けない・形や持ち主が食い違うものは unreadable。
   function resultState({ file, token }) {
-    let value;
-    try { value = readPrivateJson(file + '.result'); }
+    try { return { state: 'valid', value: readLaunchResult(file, token) }; }
     catch (error) { return error.code === 'ENOENT' ? { state: 'missing' } : { state: 'unreadable', error }; }
-    const invalid = message => ({ state: 'unreadable', error: new Error(message) });
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid('Invalid resident result');
-    if (value.token !== token) return invalid('Resident result ownership mismatch');
-    if (value.conversationId && !isValidConversationId(value.conversationId)) return invalid('Invalid resident conversation');
-    return { state: 'valid', value };
   }
   // 引き継ぎに使う起動票と起動結果を確かめ、反映の段へ渡す値にする。使えなければ例外。
   function verifyTicket(ticket) {
-    const { config, token } = ticket;
-    assertTicketFields(config, token);
+    const { config } = ticket;
     const result = resultState(ticket);
     if (result.state === 'unreadable') throw result.error;
     return { ...ticket, result: result.value || null, conversationId: result.value?.conversationId || config.conversationId || config.sessionId || null };
@@ -262,11 +279,9 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (previousToken === undefined) return { selected: verified };
     const original = matchLaunch(dataDirectory, record.id, previousToken);
     if (verified.result) {
-      if (original) assertTicketFields(original.config, previousToken); // 片付ける前に、元の起動票も確かめる。
-      return { selected: verified, superseded: [
-        ...linkedTickets(record.id, previousToken, [verified.token]),
-        { file: launchFile(dataDirectory, record.id, previousToken), token: previousToken },
-      ] };
+      const superseded = linkedTickets(record.id, previousToken, [verified.token]);
+      if (original && isRemovable(original)) superseded.push(original);
+      return { selected: verified, superseded };
     }
     if (!original) return { selected: verified };
     return { selected: verifyTicket({ id: verified.id, ...original }), replaced: verified, superseded: linkedTickets(record.id, previousToken) };
@@ -343,13 +358,13 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     }
     if (claimed.length > 1) {
       // 曖昧なときは選ばず、全候補を保護・削除できるよう所有権だけ登録する。
-      for (const c of claimed) own(c.id, { token: c.token, file: c.file, id: record.id, unverified: c.unverified });
+      for (const c of claimed) own(c.id, { token: c.token, file: c.file, id: record.id, unverified: true });
       throw residentError('duplicate-panes', 'Multiple resident panes claim this definition');
     }
     if (unverified.length) {
       const [{ id, token, file, error }] = unverified;
-      // 定義を削除したときに通常のペインへ戻せるよう、所有権だけ登録する。同じ起動の持ち主を記録済みなら保つ。
-      if (owners.get(String(id))?.token !== token) own(id, { token, file, id: record.id, unverified: true });
+      // 定義を削除したときに通常のペインへ戻せるよう、所有権だけ登録する。
+      own(id, { token, file, id: record.id, unverified: true });
       throw Object.assign(residentError(error.reason || 'restore-failed', error.message), { matchedToken: token });
     }
     if (!candidates.length) return restoreUnlisted(record);
@@ -359,7 +374,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     } catch (error) {
       const { token, file } = candidate;
       // 照合を保留したペインも、定義を削除したときに通常のペインへ戻せるよう、所有権は登録する。
-      if (!owners.has(String(candidate.id))) own(candidate.id, { token, file, id: record.id, unverified: true });
+      own(candidate.id, { token, file, id: record.id, unverified: true });
       // 起動票とペインのトークンが照合できたあとの失敗。呼び出し側が、そのペインが引き継ぎの候補かを見分けられるよう、照合できたトークンを添える。
       if (error && typeof error === 'object') error.matchedToken = token;
       throw error;
@@ -529,7 +544,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           // 既存のペイン: 持ち主を切り替えたあとなら元へ戻し、旧起動票は残したまま（アプリを終了しても、旧起動票から元の会話を引き継ぐ）。
           // 切り替える前の失敗は、旧ペインに触れず、次の調停で同じ場所を使う。
           if (switched) {
-            owners.set(termId, previousOwner);
+            owners.delete(termId);
+            own(termId, previousOwner);
             try {
               const p = getPty(termId);
               if (!p) keepCandidate = true;
@@ -572,7 +588,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try {
       let result = null;
       try { result = readResult(owner); } catch { /* 結果ファイルが無い・読めないときは取り直せない。 */ }
-      if (!result || result.token !== owner.token || result.exited || !Number.isInteger(result.pid) || !result.lstart) return;
+      if (!result || result.exited || !Number.isInteger(result.pid) || !result.lstart) return;
       const id = await withinLimit(async () => {
         const process = (await listProcesses()).get(result.pid);
         if (!process || !isSameProcessStart(process.lstart, result.lstart)) return null;
@@ -669,7 +685,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const before = { pty: getPty(record.termId), revision: runtime?.revisionOf?.(owner.id) };
     try {
       const result = readResult(owner);
-      if (result.token !== owner.token) throw new Error('Resident launch ownership mismatch');
       const conversationId = resultConversation(owner, result);
       if (conversationId && record.engine === 'codex') runtime.rememberConversation(owner.id, owner.token, conversationId);
       if (result.exited) {
@@ -687,7 +702,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         // 再発行の直前に起動結果を読み直し、同じ起動がまだ終了していないときだけ進める。読めなければ、次の周期で確かめる。
         let latest;
         try { latest = readResult(owner); } catch { return null; }
-        if (latest.token !== owner.token || latest.exited || latest.pid !== result.pid || latest.lstart !== result.lstart) return null;
+        if (latest.exited || latest.pid !== result.pid || latest.lstart !== result.lstart) return null;
         reissuePendingAccess(owner, record.termId, before);
         return true;
       }
@@ -766,7 +781,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         try { result = readResult(owner); } catch (_) { /* まだ書かれていない・読めない */ }
         // 生存確認の印がある起動は、最後の確認が true の間だけ受け付ける。起動結果を確かめられないか、終了の記録があれば受け付けを止め、次の生存確認が true になれば戻す。
         if (owner.live !== undefined) {
-          if (result?.token !== owner.token || result.exited) suspendAccess(owner, termId);
+          if (!result || result.exited) suspendAccess(owner, termId);
           if (!owner.live) return null;
         } else if (result?.exited) return null;
         return termId;
@@ -776,4 +791,4 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     notify(state) { send('resident-agents:changed', state); },
   };
 }
-module.exports = { createResidentAdapter, isResidentPane, handOffPanes };
+module.exports = { createResidentAdapter, isResidentPane, handOffPanes, validateTicket, validateResult };

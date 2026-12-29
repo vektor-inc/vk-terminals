@@ -325,7 +325,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     // Codex では、引き継ぎの候補・取りやめた候補の起動に、記録の会話（元の会話）を使わない。
     const candidate = config.engine === 'codex' && ((record.handoff?.phase === 'switching' && record.handoff.candidateToken === token && !record.handoff.rollback)
       || record.discardedTokens?.includes(token) === true);
-    const recorded = (record.engine && record.engine !== config.engine) || candidate ? null : record.conversationId;
+    // 元の起動票へ戻すときは、取り直した会話 ID が切り替える前の会話の控えに移っていることがある（印の持ち主が、この起動票の場合）。
+    const kept = record.previousConversation;
+    const keptId = replaced && kept?.engine === config.engine && record.codexRefresh?.ownerToken === token ? kept.conversationId : null;
+    const recorded = candidate ? null : record.engine && record.engine !== config.engine ? keptId : record.conversationId;
     const conversationId = selectConversationId({ engine: config.engine, token, record: { ...record, conversationId: recorded }, ticket: config, result });
     // 起動結果が更新されていれば、取り直した会話 ID の印は使い終わっている。
     const mark = record.codexRefresh;

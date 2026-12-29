@@ -74,6 +74,7 @@ function world(t, shared = null, handoffDeps = null) {
     if (!passed && !guard(false)) return guarded;
     if (afterStop() === false) return 'exhausted';
     const hook = state.afterStopHook; state.afterStopHook = null; hook?.();
+    if (state.hangAfterStop) { state.hangAfterStop(); return new Promise(() => {}); } // 起動コマンドを書く前に、アプリを閉じる。
     if (state.failAfterStop) { const error = state.failAfterStop; state.failAfterStop = null; throw error; }
     if (state.cancelAfterStop) { state.cancelAfterStop = false; return false; }
     state.written.push(command); state.cli = true;
@@ -4469,4 +4470,88 @@ test('#839 停止の記録の検証: 全項目を確かめ、正しい行は使�
     assert.ok([ROW_TOKEN, OTHER].every(token => records.marks.some(mark => mark.token === token)), label);
     assert.ok(records.marks.every(mark => mark.token !== 'broken'), label);
   }
+});
+
+// ─── 元の起動票へ戻すときの、控えに移った会話 ID ───
+
+// 停止で ID を取り直す → 停止が失敗 → 再開 → Claude へ切り替え → 持ち主を保存したあと、起動コマンドの前に閉じる。
+async function closedWhileSwitching(t) {
+  const w = world(t);
+  const codex = await bootCodexRecorded(w);
+  w.state.found = NEW;
+  w.state.failStops = 1;
+  await assert.rejects(w.runtime.stop('one'));
+  await w.runtime.resume('one');
+  w.state.found = null;
+  const reached = gate();
+  w.state.hangAfterStop = () => reached.open();
+  w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+  void define(w, 'claude');
+  await reached.promise;
+  const saved = stored(w);
+  assert.deepEqual([saved.engine, saved.previousConversation?.engine, saved.previousConversation?.conversationId, saved.codexRefresh?.ownerToken],
+    ['claude', 'codex', NEW, codex.token]);
+  assert.notEqual(saved.ownerToken, codex.token);
+  const folder = readTicket(w, codex.token).cwd;
+  assert.equal(saved.previousConversation.cwd, folder, '控えのフォルダは、元の起動票と同じ');
+  return { w, codex, folder };
+}
+for (const [route, broken] of [['最初の復元', false], ['所有権の再照合', true]]) {
+  test(`#839: 元の起動票へ戻す${route}は、控えに移った最新の会話を開く`, async t => {
+    const { w, codex, folder } = await closedWhileSwitching(t);
+    if (broken) writePrivate(codex.file, '{'); // 開き直した直後だけ、元の起動結果を読めない。
+    const next = world(t, { directory: w.directory, panes: w.panes });
+    await define(next, 'codex');
+    if (broken) {
+      assert.equal(next.view().reason, 'restore-failed');
+      writePrivate(codex.file, codex.result);
+    }
+    await next.runtime.tick();
+    await next.runtime.tick();
+    assertResumed(next, 'codex', { conversationId: NEW });
+    assert.equal(readTicket(next, next.view().ownerToken).cwd, folder);
+  });
+}
+for (const [label, change] of [
+  ['印の持ち主が別のトークン', record => { record.codexRefresh.ownerToken = ID; }],
+  ['控えのエンジンが起動票と違う', record => { record.previousConversation.engine = 'claude'; }],
+]) {
+  test(`#839: 元の起動票へ戻すとき、${label}の控えの会話 ID は使わない`, async t => {
+    const { w } = await closedWhileSwitching(t);
+    const record = stored(w);
+    change(record);
+    w.files.save(record);
+    const next = world(t, { directory: w.directory, panes: w.panes });
+    await define(next, 'codex');
+    await next.runtime.tick();
+    assert.equal(next.view().engine, 'codex');
+    assert.notEqual(next.view().conversationId, NEW);
+  });
+}
+
+// ─── 周期の監視が、終了の指示の前に見送った回の記録 ───
+
+for (const [label, route, fail] of [
+  ['停止の記録を保存できない', '一覧外', w => { w.state.failLedger = true; }],
+  ['プロセス表を取れない', '一覧外', w => { w.state.onList = () => { throw new Error('ps failed'); }; }],
+  ['会話の控えを保存できない（kill-pane だけ）', 'kill-pane だけ', w => failSaves(w, value => !!value.previousConversation)],
+]) {
+  test(`#839: 周期の監視が一覧から外れた旧 AI の終了を${label}で見送ったら、見送りに固定コードを残す`, async t => {
+    const { w, held, run } = await beforeStopping(t, route, '周期の監視');
+    fail(w);
+    await run();
+    assert.deepEqual([held.signals, held.kills], [[], []], '終了の指示は送らない');
+    assert.equal(w.view().engine, 'claude');
+    assert.deepEqual(w.state.deferred.filter(args => args[4] === 'pre-stop-failed').map(args => [args[0], args[1], args[3]]), [['restart', 'one', 'unknown']]);
+  });
+}
+test('#839: 周期の監視が終了の指示のあと会話の保存を待つ回は、指示の前の見送りにしない', async t => {
+  const { w, original, held, run } = await beforeStopping(t, '一覧外', '周期の監視');
+  // 終了の指示のあとに会話 ID が変わり、保存できないため、ペインを手放せない。
+  const file = ticketPath(w, original.token);
+  w.state.onSignal = () => { writePrivate(file, { ...readTicket(w, original.token), conversationId: OTHER }); failSaves(w, () => true); };
+  await run();
+  assert.ok(held.signals.length > 0, '終了の指示を送る');
+  assert.equal(stored(w).ownerToken, original.token, '手放さずに待つ');
+  assert.deepEqual(w.state.deferred.filter(args => args[4] === 'pre-stop-failed'), []);
 });

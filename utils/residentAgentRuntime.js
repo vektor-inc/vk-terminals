@@ -370,7 +370,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     return false;
   }
   // 戻り値: 手放しを見送ったら false。
-  async function release(entry) {
+  // 終了の指示の前の失敗で見送り、起動の準備なら 'pre-stop-failed' になる回は、deferral.outcome に同じ値を入れる。
+  async function release(entry, deferral = {}) {
     if (!entry.record.termId) return true;
     entry.heldStopFailure = null; // 引き継いだ停止の失敗は、このやり直しの結果に置き換える。
     // 失敗には、どの停止の要求・どのペインの停止かを残す（isSameStop）。保存で改訂が進んでも、同じ停止が続いているかを判定する。
@@ -389,7 +390,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         const gate = () => {
           const forced = entry.record.stopped || !entry.desired;
           if (!forced && (resumedConversation(entry) !== kept || resume?.state === 'folder-mismatch')) return false;
-          if (passStopGate(entry, { resumeFolder: resume?.folder }) !== 'ok') return false;
+          if (passStopGate(entry, { resumeFolder: resume?.folder }) !== 'ok') { deferral.outcome = 'pre-stop-failed'; return false; }
           if (!forced) stopMarks.markStarted(entry.record.termId, entry.token); // このあとすぐ、最初の終了の指示を送る。
           return true;
         };
@@ -399,7 +400,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       // 利用者の停止は、段階によらず停止の失敗として扱う（markFailed）。監視や引き渡しの確認からの終了だけを、段階で分ける。
       if (!entry.record.stopped && termination.stage && !error?.residentStopAborted) {
         const action = decideStop({ stage: termination.stage, reason: 'stop-failed', entrance: 'release' });
-        if (termination.stage === 'before-signal') { console.warn('Resident stop before signal:', error.message); return false; }
+        if (termination.stage === 'before-signal') { console.warn('Resident stop before signal:', error.message); deferral.outcome = 'pre-stop-failed'; return false; }
         if (action.needsRestart) entry.needsRestart = true;
       }
       if (error && typeof error === 'object') error.residentStop = attempt;
@@ -1197,7 +1198,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
               const handoffConsumed = steps ? steps.onLiveFailed(entry) : false;
               if (handoffConsumed === 'deferred') return; // 元の会話へ戻す記録を保存できない。保留を続け、次の周期でやり直す。
               const ending = live?.paneLost ? noteEnding(entry, token, !!handoffConsumed) : null;
-              if (ending && !await release(entry)) return;
+              const revision = entry.revision;
+              const deferral = {};
+              if (ending && !await release(entry, deferral)) { reportPreStopFailure(entry, revision, deferral.outcome); return; }
               if (!entry.desired) return;
               // 終了した起動のエンジン（記録の engine）がいまの定義と違うときは、失敗回数・異常の表示に使わず、最新の定義で起動する。
               if (entry.desired.engine !== entry.record.engine) {

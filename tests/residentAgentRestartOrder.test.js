@@ -1731,3 +1731,202 @@ test('#839: 控えのフォルダへ入れない間は、動いている AI を�
   await w.runtime.tick();
   assertResumedIn(w, 'claude', original, folder);
 });
+
+// 読めた事実は、そのあとのファイルの照会に頼らず残る。
+for (const [name, body] of [['解析', '{'], ['検証', 'null']]) {
+  test(`#839: 起動結果の${name}に失敗した直後にファイルを照会できなくなっても、観測として残る`, async t => {
+    const w = world(t);
+    const codex = await bootCodexUnrecorded(w);
+    fs.writeFileSync(codex.file, body);
+    const lstat = fs.lstatSync;
+    const mocked = t.mock.method(fs, 'lstatSync', (file, ...rest) => {
+      if (String(file).endsWith('.result')) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+      return lstat(file, ...rest);
+    });
+    await define(w, 'claude');
+    mocked.mock.restore();
+    fs.rmSync(codex.file);
+    await w.runtime.tick();
+    assert.deepEqual(w.state.signals, []);
+    assert.deepEqual([w.view().engine, w.view().ownerToken], ['codex', codex.token]);
+  });
+}
+
+for (const [from, to] of ENGINES) {
+  test(`#839: 終了の準備を待つ間に控えのフォルダを使えなくなったら、${to} の AI を終了せず数えない`, async t => {
+    const { w, folder, original } = await bootInFolder(t, from);
+    await define(w, to);
+    const signals = w.state.signals.length;
+    const token = w.view().ownerToken;
+    w.state.deferred.length = 0;
+    w.state.hook = () => fs.renameSync(folder, folder + '-away');
+    await define(w, from);
+    assert.equal(w.state.signals.length, signals);
+    assert.deepEqual([w.view().failures, w.view().engine, w.view().ownerToken], [0, to, token]);
+    assert.deepEqual(w.state.deferred.map(args => args[4]), ['pre-stop-failed']);
+    fs.renameSync(folder + '-away', folder);
+    await w.runtime.tick();
+    assertResumedIn(w, from, original, folder);
+  });
+}
+
+// 会話 ID を記録へ書けない状態にする。戻り値を呼ぶと、書けるようになる。アプリを開き直した側の保存にも効く。
+function failConversationWrites(t, id) {
+  const rename = fs.renameSync;
+  let failing = true;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (failing && to.endsWith('.json') && fs.readFileSync(from, 'utf8').includes(`"conversationId":"${id}"`)) throw new Error('disk full');
+    return rename(from, to);
+  });
+  return () => { failing = false; };
+}
+
+for (const [route, go] of Object.entries(ROUTES)) {
+  test(`#839: 会話 ID を保存できないまま元のエンジンへ戻しても、保存できてから手放して元の会話で起動する（${route}）`, async t => {
+    const { w, codex } = await waitingForScreen(t);
+    const recover = failConversationWrites(t, CONVERSATION);
+    const x = await go(w, t);
+    x.state.snapshot = null;
+    await define(x, 'codex');
+    await x.runtime.tick();
+    assert.equal(stored(x).ownerToken, codex.token, '保存できるまで手放さない');
+    assert.equal(fs.existsSync(codex.file), true);
+    recover();
+    await x.runtime.tick();
+    await x.runtime.tick();
+    assertResumed(x, 'codex', { conversationId: CONVERSATION });
+  });
+}
+
+// claude から codex へ切り替え、控えのフォルダの確認の直後（起動の途中）にペインが消える。
+async function lostWhileLaunching(t, atTop, meanwhile) {
+  const context = await bootInFolder(t, 'claude');
+  const { w, folder } = context;
+  await define(w, 'codex');
+  const token = w.view().ownerToken;
+  const file = ticketPath(w, token) + '.result';
+  writePrivate(file, atTop(token));
+  seedCodex(w, ID);
+  const realpath = fs.realpathSync;
+  const mocked = t.mock.method(fs, 'realpathSync', (target, ...rest) => {
+    const result = realpath(target, ...rest);
+    if (target === folder) { w.panes.delete('5'); meanwhile?.(token, file); }
+    return result;
+  });
+  await define(w, 'claude');
+  mocked.mock.restore();
+  return { ...context, token, file };
+}
+
+test('#839: 起動の途中でペインが消えて起動結果を読めなければ、起動票と起動結果を残す', async t => {
+  const { w, token, file } = await lostWhileLaunching(t, () => '{');
+  assert.equal(stored(w).ownerToken, token);
+  assert.equal(fs.existsSync(file), true);
+  await w.runtime.tick();
+  assert.equal(stored(w).ownerToken, token);
+});
+
+test('#839: 起動の途中で消えたペインの会話 ID を保存できなければ、元のエンジンへ戻しても保存してから手放す', async t => {
+  let recover;
+  const { w, token, file } = await lostWhileLaunching(t, owner => ({ token: owner, pid: 300, exited: false }), (owner, result) => {
+    writePrivate(result, { token: owner, pid: 300, exited: false, conversationId: ID });
+    recover = failConversationWrites(t, ID);
+  });
+  await define(w, 'codex');
+  await w.runtime.tick();
+  assert.equal(stored(w).ownerToken, token);
+  assert.equal(fs.existsSync(file), true);
+  recover();
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assertResumed(w, 'codex', { conversationId: ID });
+});
+
+test('#839: 終了の直前に届いた会話 ID を保存できなければ、AI を終了せず、元のエンジンへ戻したあとのペイン消失でも保存する', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  fs.writeFileSync(codex.file, NO_ID(codex.token));
+  let recover;
+  w.state.onRestart = () => { w.state.onRestart = null; fs.writeFileSync(codex.file, codex.result); recover = failConversationWrites(t, CONVERSATION); };
+  await define(w, 'claude');
+  assert.deepEqual(w.state.signals, []);
+  await define(w, 'codex');
+  recover();
+  w.panes.delete('5');
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assertResumed(w, 'codex', { conversationId: CONVERSATION });
+});
+
+test('#839: 終了の直前に起動結果を読めず見送った起動は、元のエンジンへ戻したあとのペイン消失でも会話 ID を保存する', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  fs.writeFileSync(codex.file, '{');
+  await define(w, 'claude');
+  await define(w, 'codex');
+  fs.writeFileSync(codex.file, codex.result);
+  w.panes.delete('5');
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assertResumed(w, 'codex', { conversationId: CONVERSATION });
+});
+
+// claude から codex へ切り替えた起動（元の持ち主を持つ起動票）のペインと起動結果を、アプリを開き直す前後で失う。
+async function lostAfterRestart(t, engine) {
+  const w = world(t);
+  await bootAs(w, 'claude');
+  await define(w, 'codex');
+  const token = w.view().ownerToken;
+  const file = ticketPath(w, token) + '.result';
+  writePrivate(file, '{');
+  const next = world(t, { directory: w.directory, panes: new Map() });
+  next.state.locate = () => { throw new Error('tmux is busy'); };
+  await define(next, engine);
+  assert.equal(next.view().ownershipPending, true, 'ペインの所在を確かめられない間は保留する');
+  fs.rmSync(file);
+  next.state.locate = null;
+  return { next, token, file };
+}
+
+test('#839: 復元で起動結果を読めなくても、ペインがすべて無ければ停止できる', async t => {
+  const w = world(t);
+  await bootAs(w, 'claude');
+  await define(w, 'codex');
+  const file = ticketPath(w, w.view().ownerToken) + '.result';
+  writePrivate(file, '{');
+  const next = world(t, { directory: w.directory, panes: new Map() });
+  await define(next, 'claude');
+  assert.equal(next.view().ownershipPending, false);
+  assert.equal(next.view().termId, null);
+  await next.runtime.stop('one');
+  assert.deepEqual([next.view().status, stored(next).ownerToken], ['stopped', undefined]);
+});
+
+for (const [name, act, expected] of [
+  ['元のエンジンへ戻す', async next => { await define(next, 'codex'); await next.runtime.tick(); }, next => assert.deepEqual([next.view().engine, next.view().status], ['codex', 'running'])],
+  ['定義を削除する', next => next.runtime.reconcile({ agents: [], error: '' }), next => assert.deepEqual(next.runtime.states(), [])],
+  ['停止する', async next => { await next.runtime.tick(); await next.runtime.stop('one'); }, next => assert.equal(next.view().status, 'stopped')],
+]) {
+  test(`#839: 復元の再試行までに起動結果とペインが消えても、${name}操作を受け付ける`, async t => {
+    const { next } = await lostAfterRestart(t, 'claude');
+    await next.runtime.tick();
+    assert.equal(next.view().ownershipPending, false);
+    await act(next);
+    expected(next);
+  });
+}
+
+test('#839: 会話 ID が記録にあれば、切り替えを待つ間に起動結果が読めなくなっても、画面が空けば切り替える', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  w.runtime.rememberConversation('one', codex.token, CONVERSATION);
+  w.state.snapshot = { ...idle(1), externalWaiting: true };
+  await define(w, 'claude');
+  fs.writeFileSync(codex.file, '{');
+  await w.runtime.tick();
+  assert.equal(w.view().engine, 'codex');
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  assert.equal(w.view().engine, 'claude');
+  assert.equal(stored(w).previousConversation.conversationId, CONVERSATION);
+});

@@ -33,9 +33,11 @@ function atomicWrite(file, text) {
   }
 }
 
-function readPrivateJson(file, maxBytes = 65536) {
+// onOpen は、ファイルを開けた直後（中身の確認・解析の前）に呼ぶ。
+function readPrivateJson(file, maxBytes = 65536, onOpen = () => {}) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
+    onOpen();
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size > maxBytes || (st.mode & 0o077) || (process.getuid && st.uid !== process.getuid())) throw new Error('unsafe resident launch file');
     const buffer = Buffer.alloc(maxBytes + 1);
@@ -253,4 +255,13 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
   return args;
 }
 
-module.exports = { codexPermissionArguments, RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord };
+/** フォルダがあり、そこで CLI を起動できる（入れる）か。 */
+function isEnterableFolder(folder) {
+  try {
+    if (!fs.statSync(folder).isDirectory()) return false;
+    fs.accessSync(folder, fs.constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
+module.exports = { isEnterableFolder, codexPermissionArguments, RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord };

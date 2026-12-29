@@ -5,7 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { listProcessTable } = require('./agentLifecycle');
 const { residentMessage } = require('./residentAgentErrors');
 const { spawn, execFileSync } = require('node:child_process');
-const { atomicWrite, buildResidentArguments, codexPermissionArguments, readPrivateJson } = require('./residentAgentFiles');
+const { atomicWrite, buildResidentArguments, codexPermissionArguments, isEnterableFolder, readPrivateJson } = require('./residentAgentFiles');
 const { isValidConversationId } = require('../renderer/claudeModel');
 
 /** 空の一時会話で、実際の権限と CLI が選ぶモデルを起動前に確かめる。 */
@@ -251,15 +251,6 @@ function createPersist(save, { interval = 1000, limit = 30, exited = () => false
   // CLI の終了を書く段階では、書き終えるまでランナーを生かす。
   persist.settleExit = () => { failures = 0; timer?.ref?.(); };
   return persist;
-}
-
-/** フォルダがあり、そこで CLI を起動できる（入れる）か。 */
-function isEnterableFolder(folder) {
-  try {
-    if (!fs.statSync(folder).isDirectory()) return false;
-    fs.accessSync(folder, fs.constants.X_OK);
-    return true;
-  } catch { return false; }
 }
 
 async function run(file) {

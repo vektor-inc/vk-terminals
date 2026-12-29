@@ -4,7 +4,7 @@ const path = require('node:path');
 const { listProcessTable, isSameProcessStart } = require('./agentLifecycle');
 const { residentError } = require('./residentAgentErrors');
 const { randomUUID } = require('node:crypto');
-const { RESTRICTION_VERSION, agentKey, atomicWrite, privateDirectory, readPrivateJson } = require('./residentAgentFiles');
+const { RESTRICTION_VERSION, agentKey, atomicWrite, privateDirectory, readPrivateJson, isEnterableFolder } = require('./residentAgentFiles');
 const { buildResidentInstructions } = require('./residentAgentInstructions');
 const { classifyShell, quoteShellPath } = require('./shellQuoting');
 const { locateClaudeConversation, findCodexRollout } = require('./resumeConversation');
@@ -51,19 +51,19 @@ function validateResult(result, token) {
  *  - valid: value に検証済みの起動結果。
  *  - missing: ファイルが無く、この起動では一度も見えていない。
  *  - unreadable: 読めない（内容が JSON でない・検証に失敗・I/O エラー）か、一度見えたファイルが無い。error に理由、内容が不正なときは invalid が true。
- * ファイルが見えたことは、内容の検証の成否に関係なく、起動ごと（ファイル名にトークンを含む）に seen へ記録する。
+ * ファイルが見えたことは、起動ごと（ファイル名にトークンを含む）に seen へ記録する。開けた時点（解析・検証の前）で記録するため、直後にファイルが無くなっても残る。
  */
 function inspectLaunchResult(file, token, seen) {
   let parsed = false;
   try {
-    const content = readPrivateJson(file + '.result');
+    const content = readPrivateJson(file + '.result', undefined, () => seen.add(file));
     parsed = true;
     const value = validateResult(content, token);
-    seen.add(file);
     return { state: 'valid', value };
   } catch (error) {
     if (error.code === 'ENOENT') return { state: seen.has(file) ? 'unreadable' : 'missing', error };
-    try { fs.lstatSync(file + '.result'); seen.add(file); } catch { /* 見えたと確かめられないものは、観測に数えない。 */ }
+    // 開けなかったときは、ファイルがあると確かめられた場合だけ、見えたと記録する。
+    if (!seen.has(file)) try { fs.lstatSync(file + '.result'); seen.add(file); } catch { /* 見えたと確かめられないものは、観測に数えない。 */ }
     // 開けない失敗と区別して、内容の解析か検証の失敗を invalid にする。
     return { state: 'unreadable', error, invalid: parsed || error instanceof SyntaxError };
   }
@@ -411,7 +411,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     const handoff = record.handoff || {};
     const tokens = new Set([record.ownerToken, record.restartToken, handoff.candidateToken, handoff.terminatingToken, handoff.rollbackToken,
       ...(record.discardedTokens || []), ...ticketTokens(record.id)].filter(isValidConversationId));
-    let unreadable = null;
+    let unreadable = null; // 起動票の失敗。調べるトークンを揃えられたと言えない。起動結果の読み取りの失敗は、ここに含めない。
     // 一覧から外れたまま tmux に残っているペインは、定義を削除したときに通常のペインへ戻せるよう、所有権だけ登録する。
     for (const token of tokens) { // 起動票の previousToken は、走査の途中で足す。
       const ticket = ticketState(record.id, token);
@@ -421,15 +421,14 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         unreadable ||= ticket.error;
       } else if (isValidConversationId(config?.previousToken)) {
         tokens.add(config.previousToken);
-        const result = readResult(ticket.matched);
-        if (result.state === 'unreadable') unreadable ||= result.error;
       }
       const found = await locatePane({ token, server: config?.holderServer });
       if (!found) continue;
       own(found.termId, { token, file: launchFile(dataDirectory, record.id, token), id: record.id, unverified: true });
       throw Object.assign(residentError('restore-failed', 'The resident pane is not listed'), { matchedToken: token });
     }
-    // 切り替えの途中（トークンが 2 つ以上）で読めないものがあると、調べていないトークンが無いと言えないため保留する。
+    // ここまで来れば、調べたトークンのペインはすべて無い。起動結果を読めるかは見ない（会話 ID の回収は、呼び出し側がペインを手放す前に行う）。
+    // 切り替えの途中（トークンが 2 つ以上）で読めない起動票があると、調べていないトークンが無いと言えないため保留する。
     if (unreadable && tokens.size > 1) throw residentError(unreadable.reason || 'restore-failed', unreadable.message);
     return null;
   }
@@ -449,8 +448,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       if (resumeCwd) {
         // 控えの会話へ戻す起動は、確かめた控えのフォルダだけで開く。確かめられなければ起動せず、控えを保ってやり直す。
         cwd = fs.realpathSync(resumeCwd);
-        if (!fs.statSync(cwd).isDirectory()) throw new Error('Resident resume folder is unavailable');
-        fs.accessSync(cwd, fs.constants.X_OK); // フォルダへ入れなければ、CLI を起動できない。
+        if (!isEnterableFolder(cwd)) throw new Error('Resident resume folder is unavailable');
       } else {
         try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
         cwd = fs.realpathSync(cwd);
@@ -524,6 +522,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       let cliStopped = false; // 既存の AI を終了したか。終了のあとに起動へ至らなかった失敗には、residentCliStopped の印を付ける。
       let switched = false; // 既存のペインの持ち主（所有・ペインのトークン・ランタイムの記録）を新しい起動票へ切り替えたか。
       let signaled = false; // 終了の直前の確認が通った（このあと、動いている AI へ終了の指示を送る）。
+      let folderLost = false; // 終了の直前に、控えのフォルダを使えなくなっていた。
       try {
         // 後始末まで失敗しても、新規ペインの所有権を調停側に残す。
         if (!previousOwner) onPane(termId);
@@ -547,10 +546,13 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           own(termId, { token, file, id: agent.id, contextFile, accessPending });
           onPane(termId);
         }, () => {
+          // 会話の検索や終了の準備を待つ間に控えのフォルダを使えなくなったら、動いている AI を終了しない。
+          if (resumeCwd && previousOwner && !isEnterableFolder(cwd)) { folderLost = true; return false; }
           if (beforeTerminate && beforeTerminate(latestConversation(previousOwner)) !== true) return false;
           signaled = true;
           return true;
         });
+        if (folderLost) throw new Error('Resident resume folder is unavailable'); // 終了の指示の前の失敗として扱う。
         if (restarted === 'deferred') return { cancelled: true };
         if (!restarted) throw new Error('Resident launch cancelled');
         if (previousOwner) {

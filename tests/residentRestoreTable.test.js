@@ -67,7 +67,7 @@ function expected({ o, c, r, owner, record }) {
   if (owner === 'unlisted-O') return 'hold';
   if (owner === 'unlisted-C') return c === 'missing' && record !== C ? 'skip' : 'hold';
   if (owner === 'none') {
-    const unreadable = o === 'bad' || c === 'bad' || (c === 'valid' && r === 'bad');
+    const unreadable = o === 'bad' || c === 'bad'; // 起動票だけ。起動結果が読めなくても、ペインがすべて無ければ引き継ぐペインは無い。
     const single = record !== C && c === 'missing'; // トークンが 1 つだけで、切り替えの途中ではない。
     return unreadable && !single ? 'hold' : 'new';
   }

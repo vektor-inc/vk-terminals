@@ -4487,7 +4487,7 @@ function startResidents() {
         if (!launched) staged?.discard();
         if (restartAgentOperations.get(termId) === slot) restartAgentOperations.delete(termId); release(); }
     },
-    stopPane: async (id, { shutdown = false, beforeSignal, onSignal } = {}) => {
+    stopPane: async (id, { shutdown = false, beforeSignal, onSignal, ownerToken } = {}) => {
       const p = ptys.get(id);
       // 終了の指示を送る直前の確認。一度通ったあとは、残りの終了を続ける。
       let allowed = !beforeSignal;
@@ -4498,7 +4498,7 @@ function startResidents() {
       const paneGuard = () => { if (!guard()) return false; stopChildren.cancelTracking(); onSignal?.(); return true; };
       if (shutdown) stopChildren.cancelTracking();
       // 保持役のペインは、一覧（ptys）に無くても実物を確かめる。アプリの終了の停止は、待ち時間を増やさないため確かめない。
-      if (!shutdown && residentPaneStop.tracks(id)) return residentPaneStop.stop(id, stopChildren, { guard: paneGuard });
+      if (!shutdown && residentPaneStop.tracks(id)) return residentPaneStop.stop(id, stopChildren, { guard: paneGuard, ownerToken });
       if (!p) return;
       if (await stopChildren(p.pid) === 'deferred' || !paneGuard()) return 'deferred';
       await terminatePtyAndWait(p);

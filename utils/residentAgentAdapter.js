@@ -535,10 +535,11 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
           throw Object.assign(new Error('Resident conversation is unconfirmed'), { residentNotSignaled: true });
         }
         // 代わりのペインの作成に失敗しても、消えたペインは記録に残さない。
-        const unchanged = onPaneReleased(existingTermId, oldToken) !== false;
+        const outcome = onPaneReleased(existingTermId, oldToken);
+        if (outcome === 'exhausted') return { exhausted: true };
         // 起動の準備の間に消えた場合、フォルダは消える前のペインで選んでいる。今回は作らず、次の調停がペインの無い状態から選び直す。
         // 手放すときに引き継ぐ会話 ID が変わった場合も同じ。
-        if (listedAtStart || !unchanged) return { cancelled: true };
+        if (listedAtStart || outcome === false) return { cancelled: true };
       }
       const reused = existingTermId && owners.has(existingTermId) && getPty(existingTermId);
       const pane = reused ? { termId: existingTermId } : await createPane(cwd);
@@ -703,7 +704,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     // 引き継ぎを取りやめて停止するときは、動いている新しい会話の ID を取り直さない（元の会話の ID を上書きしない）。通常の停止では取り直す。
     if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner);
     if (termination) termination.stage ||= 'before-signal';
-    if (await stopPane(record.termId, { beforeSignal, ...(termination ? { onSignal: () => markSignaled(termination) } : {}) }) === 'deferred') return 'deferred';
+    if (await stopPane(record.termId, { ownerToken: owner.token, beforeSignal, ...(termination ? { onSignal: () => markSignaled(termination) } : {}) }) === 'deferred') return 'deferred';
     if (termination) termination.stage = 'confirmed';
     if (beforeRelease() !== true) return false;
     owners.delete(record.termId);

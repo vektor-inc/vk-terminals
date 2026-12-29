@@ -423,3 +423,24 @@ test('#839 A63: 印を保存できなければ、配下の持ち主・印・保�
   ledger.markStarted('5', 'new');
   assert.deepEqual([saved.panes.map(item => item.token), saved.marks.map(item => item.token)], [['new'], ['new']]);
 });
+
+test('#839 A78: 呼び出し側が確かめた持ち主は新しく控える配下にだけ使い、保存できなければ配下と一緒に戻す', async () => {
+  const state = { present: true, fail: false, saved: null };
+  const ledger = createResidentPaneStop({ ...started, save: records => {
+    if (state.fail) throw new Error('disk full');
+    state.saved = JSON.parse(JSON.stringify(records));
+  } });
+  const owners = () => (state.saved?.panes || []).map(record => [record.token, record.children.map(child => child[0])]);
+  ledger.track('1', { ...fakePane(state), paneId: '%1', residentToken: 'candidate' });
+  const found = pid => async (root, at, { targets, onTargets }) => { targets.set(pid, startedAt); onTargets(); throw new Error('still running'); };
+
+  state.fail = true;
+  await assert.rejects(ledger.stop('1', found(200), { ownerToken: 'owner' }));
+  assert.deepEqual(ledger.pending(), []);
+  state.fail = false;
+  await assert.rejects(ledger.stop('1', found(200), { ownerToken: 'owner' }));
+  assert.deepEqual(owners(), [['owner', [200]]]);
+  // 控えた配下の持ち主は、あとの停止で変えない。
+  await assert.rejects(ledger.stop('1', found(201), { ownerToken: 'another' }));
+  assert.deepEqual(owners(), [['owner', [200, 201]]]);
+});

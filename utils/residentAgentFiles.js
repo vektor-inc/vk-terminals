@@ -135,7 +135,7 @@ function validateRecord(value, id) {
   return { version: 1, id, engine: value.engine, stopped: value.stopped, status: value.status,
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
     ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
-    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizePreviousConversation(value), ...sanitizeCodexRefresh(value),
+    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(isValidConversationId(value.countedOwnerToken) ? { countedOwnerToken: value.countedOwnerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizePreviousConversation(value), ...sanitizeCodexRefresh(value),
     ...sanitizeHandoff(value) };
 }
 

@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { atomicWrite, privateDirectory, readPrivateJson } = require('./residentAgentFiles');
+const { isValidConversationId } = require('../renderer/claudeModel');
 const { serverProcessEnded } = require('./paneHolder');
 
 // 定義を削除しても残るよう、常駐ごとのファイルとは別の1つのファイルに置く。
@@ -13,6 +14,30 @@ const serverRecord = value => (value && positive(value.pid) && Number.isInteger(
   ? { pid: value.pid, startTime: value.startTime, ...Object.fromEntries(['socket', 'executable'].filter(key => typeof value[key] === 'string').map(key => [key, value[key]])) } : null);
 // 引き渡し先のペインの場所。揃っていなければ持たない。
 const paneLocation = value => (value && /^%\d+$/.test(value.paneId) && positive(value.pid) ? { paneId: value.paneId, pid: value.pid } : {});
+
+// ── 保存した内容の検証。書き込み側が出す形だけを正しいとする。 ──
+const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
+const isText = (value, pattern) => typeof value === 'string' && pattern.test(value);
+const isPaneNumber = value => isText(value, /^\d+$/);
+const isPaneId = value => isText(value, /^%\d+$/);
+const isServer = value => value === null || (isObject(value) && !!serverRecord(value)
+  && ['socket', 'executable'].every(key => value[key] === undefined || typeof value[key] === 'string'));
+const isPaneRow = item => isObject(item) && isPaneNumber(item.id) && isPaneId(item.paneId) && positive(item.pid) && isServer(item.server)
+  && (item.token === null || isValidConversationId(item.token))
+  && Array.isArray(item.children) && item.children.length > 0
+  && item.children.every(child => Array.isArray(child) && child.length === 2 && positive(child[0]) && typeof child[1] === 'string');
+const isHandoverRow = item => isObject(item) && isValidConversationId(item.token) && isServer(item.server)
+  && ((item.paneId === undefined && item.pid === undefined) || (isPaneId(item.paneId) && positive(item.pid)));
+// 印は 2 つの形だけ: 移行が書く「トークンだけの行」と、停止が書く「ペインの場所付きの行」。
+const isMarkRow = item => {
+  if (!isObject(item) || !isValidConversationId(item.token)) return false;
+  const keys = Object.keys(item).sort().join();
+  return keys === 'token'
+    || (keys === 'id,paneId,pid,server,token' && isPaneNumber(item.id) && isPaneId(item.paneId) && positive(item.pid) && isServer(item.server));
+};
+const isStopRecords = saved => isObject(saved) && (saved.server === undefined || isServer(saved.server))
+  && [['panes', isPaneRow], ['handovers', isHandoverRow], ['marks', isMarkRow]].every(([key, valid]) => Array.isArray(saved[key]) && saved[key].every(valid))
+  && saved.legacy === undefined;
 
 /**
  * 保存した控えを読む。読めなければ警告して空にする。
@@ -26,16 +51,16 @@ function readStopRecords(dataDirectory) {
   try { saved = readPrivateJson(recordsFile(dataDirectory), 1024 * 1024); found = true; }
   catch (error) { if (error.code !== 'ENOENT') { unreadable = true; console.warn('Resident stop records:', error.message); } }
   const list = value => (Array.isArray(value) ? value : []);
-  const isMark = item => !!item && typeof item.token === 'string' && !!item.token;
-  // ファイルがあるのに形が合わない内容は、正しく読めたと扱わない。
-  const incomplete = found && (!saved || typeof saved !== 'object' || !Array.isArray(saved.marks) || !saved.marks.every(isMark) || saved.legacy === true);
+  // ファイルがあるのに、どれか 1 つでも形が合わない内容は、正しく読めたと扱わない（使える行は使う）。移行を終えていない内容（legacy）も同じ。
+  const incomplete = found && !isStopRecords(saved);
   return {
     server: serverRecord(saved?.server),
     panes: list(saved?.panes).filter(item => item && /^\d+$/.test(item.id) && /^%\d+$/.test(item.paneId)
       && positive(item.pid) && Array.isArray(item.children) && item.children.length && item.children.every(child => Array.isArray(child) && positive(child[0]) && typeof child[1] === 'string')),
     handovers: list(saved?.handovers).filter(item => item && typeof item.token === 'string' && item.token)
       .map(item => ({ token: item.token, server: serverRecord(item.server), ...paneLocation(item) })),
-    marks: list(saved?.marks).filter(isMark),
+    // 持ち主のトークンが正しい印は、場所の形が違っても落とさない（トークンだけの行にする）。
+    marks: list(saved?.marks).filter(item => isValidConversationId(item?.token)).map(item => (isMarkRow(item) ? item : { token: item.token })),
     legacy: unreadable || incomplete,
   };
 }
@@ -248,12 +273,21 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
      * 配下は、終了の指示を送る前に保存する（保存できなければ送らない）。
      * guard は、ペインを終了する指示の直前に killPaneConfirmed が確かめる。偽なら何も終了せず、控えを呼ぶ前のまま残して 'deferred' を返す
      * （配下への最初の指示の直前の確認は、stopChildren が行い、'deferred' を返す）。
+     * confirmed は、呼び出し側が確かめた起動の持ち主。保存した配下が無いときは、新しく控える配下をこの持ち主で保存する
+     * （ペインの持ち主を元へ戻せなかったときも、開き直したアプリが停止を引き継げる）。
      */
-    async stop(id, stopChildren = async () => {}, { guard = () => true } = {}) {
+    async stop(id, stopChildren = async () => {}, { guard = () => true, ownerToken: confirmed = null } = {}) {
       const item = panes.get(String(id));
       if (!item) return;
       const { pane, children } = item;
-      item.token = ownerToken(item, pane);
+      const before = item.token;
+      item.token = (!kept(item).length && confirmed) || ownerToken(item, pane);
+      // 配下を 1 回も保存できなければ、持ち主も呼ぶ前へ戻す。
+      let committed = false;
+      const onTargets = () => {
+        commit(item, () => { if (!committed) item.token = before; });
+        committed = true;
+      };
       const exists = () => pane.holder.hasPane(pane, { signal });
       const recorded = new Map(children);
       // この回に指示を送らなければ、保存の対象は呼ぶ前の控えのまま。
@@ -271,7 +305,7 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
             signal.throwIfAborted();
             // 起点を照合できる値が無いときは、配下への指示を保留する。
             if (present && !Number.isFinite(Date.parse(startedAt))) throw new Error('Resident shell start time is unavailable');
-            const result = await stopChildren(pane.pid, startedAt, { targets: children, onTargets: commitTargets(item), rootGone: !present, signal });
+            const result = await stopChildren(pane.pid, startedAt, { targets: children, onTargets, rootGone: !present, signal });
             deferred = result === 'deferred';
             if (!deferred) {
               children.clear();

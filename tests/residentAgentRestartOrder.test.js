@@ -23,6 +23,9 @@ const SHELL = 100;
 function world(t, shared = null, handoffDeps = null) {
   const directory = shared?.directory || fs.mkdtempSync(path.join(os.tmpdir(), 'resident-order-'));
   if (!shared) t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const previousCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = path.join(directory, 'codex');
+  t.after(() => { if (previousCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previousCodexHome; });
   const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = path.join(directory, 'claude');
   t.after(() => { if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previousConfigDir; });
@@ -32,7 +35,7 @@ function world(t, shared = null, handoffDeps = null) {
   const files = createResidentFiles(directory);
   const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
   // 本体の startResidents の restart と同じ順序。確認が通ったときだけ画面の識別値を更新する。
-  const restart = async (termId, engine, command, isCurrent, configure, canRestart, afterStop) => {
+  const restart = async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate) => {
     if (!isCurrent()) return false;
     if (!canRestart()) return 'deferred';
     state.restarts++;
@@ -42,14 +45,15 @@ function world(t, shared = null, handoffDeps = null) {
     const guard = () => {
       if (!isCurrent()) { guarded = false; return false; }
       if (!canRestart()) { guarded = 'deferred'; return false; }
+      if (beforeTerminate && beforeTerminate() !== true) { guarded = 'deferred'; return false; }
       state.marks++; passed = true; return true;
     };
     const stopped = await stopAgentChildren(SHELL, {
       platform: 'darwin',
       listProcesses: async () => { const hook = state.hook; state.hook = null; await hook?.(); return table(); },
-      killProcess: (pid, signal) => { state.signals.push([pid, signal]); state.cli = false; },
+      killProcess: (pid, signal) => { state.signals.push([pid, signal]); if (!state.unkillable) state.cli = false; },
       beforeFirstSignal: guard,
-    }, { pollIntervalMs: 1, termGraceMs: 50, timeoutMs: 2000 });
+    }, { pollIntervalMs: 1, termGraceMs: 50, timeoutMs: state.stopTimeout || 2000 });
     if (stopped === STOP_GUARDED) return guarded;
     if (!stopped) return false;
     if (!passed && !guard()) return guarded;
@@ -64,11 +68,12 @@ function world(t, shared = null, handoffDeps = null) {
     listPtys: () => [...panes], getPty: id => panes.get(id),
     createPane: async () => {
       panes.set('5', { cwd: directory, isTmuxPane: true, windowId: '@5', residentToken: null,
-        setResidentToken(value) { state.tokenSets.push(value); this.residentToken = value; } });
+        setResidentToken(value) { if (state.refuseToken?.(value)) throw new Error('tmux failed'); state.tokenSets.push(value); this.residentToken = value; } });
       return { termId: '5' };
     },
     getStartupDir: () => directory, restart, stopPane: async id => { if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); } panes.delete(id); }, restoreLifecycle: async () => {}, send() {},
-    shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => new Map() });
+    shell: () => '/bin/zsh', executable: process.execPath, listProcesses: async () => state.processes || new Map(),
+    ...(shared?.paneAccess ? { paneAccess: shared.paneAccess } : {}) });
   const runtime = createResidentRuntime({ files, ...adapter, ...(handoffDeps ? { alive: async () => true } : {}), handoff: handoffDeps, now: () => state.time || Date.now(), notify: value => state.notes.push({ status: value.status, stopped: value.stopped, termId: value.termId, deleted: value.deleted === true, reason: value.reason, error: value.error }),
     screen: async () => { state.screens++; await state.screenGate?.promise; return state.snapshot || idle(state.gen); },
     isScreenCurrent: (id, snapshot) => snapshot?.gen === state.gen });
@@ -606,3 +611,321 @@ for (const draft of [false, true]) {
     assert.equal(restored.state.restarts, 1);
   });
 }
+
+// ─── エンジンの切り替え・失敗の数え方・起動票（#839） ─────────────────────────
+const CONVERSATION = '33333333-3333-4333-8333-333333333333';
+const ENGINES = [['claude', 'codex'], ['codex', 'claude']];
+const ticketDir = w => path.join(w.directory, 'resident-agents');
+const ticketPath = (w, token) => path.join(ticketDir(w), w.launchFiles().find(name => name.endsWith(`-${token}.launch`)) || `missing-${token}`);
+const readTicket = (w, token) => JSON.parse(fs.readFileSync(ticketPath(w, token), 'utf8'));
+const stored = w => w.files.read('one');
+const screenOf = engine => engine === 'claude' ? idle(1)
+  : { engine: 'codex', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 0, lines: [{ text: '› ' }, { text: '' }, { text: '  ? for shortcuts' }] };
+function seedCodex(w, id) {
+  const dir = path.join(w.directory, 'codex', 'sessions', '2026', '12', '29');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `rollout-2026-12-29T00-00-00-${id}.jsonl`), '{}\n');
+}
+// 最初の起動。どちらのエンジンでも、再開できる会話を持たせる。
+async function bootAs(w, engine) {
+  await w.runtime.reconcile({ agents: [agent('実装', engine)], error: '' });
+  if (engine === 'codex') { assert.equal(w.runtime.rememberConversation('one', w.view().ownerToken, CONVERSATION), true); seedCodex(w, CONVERSATION); }
+  else w.seedConversation(w.view().conversationId);
+  return { token: w.view().ownerToken, conversationId: w.view().conversationId };
+}
+// 起動コマンドのあと、ランナーが CLI の終了を記録した状態（CLI が見つからないなど）。
+function exitCli(w, reason = 'cli-missing') {
+  const token = w.view().ownerToken;
+  w.state.cli = false;
+  fs.writeFileSync(ticketPath(w, token) + '.result', JSON.stringify({ token, exited: true, reason }), { mode: 0o600 });
+}
+// いまの起動の CLI が動いていると、生存確認で分かる状態にする。
+function runCli(w) {
+  const token = w.view().ownerToken;
+  const lstart = 'Fri Dec 18 10:00:00 2026';
+  fs.writeFileSync(ticketPath(w, token) + '.result', JSON.stringify({ token, pid: 300, lstart }), { mode: 0o600 });
+  w.state.processes = new Map([[300, { pid: 300, ppid: 1, lstart }], [301, { pid: 301, ppid: 300, lstart }]]);
+}
+const define = (w, engine, role = '実装') => w.runtime.reconcile({ agents: [agent(role, engine)], error: '' });
+function assertResumed(w, engine, original) {
+  assert.equal(w.view().engine, engine);
+  assert.equal(w.view().conversationId, original.conversationId, '元の会話 ID');
+  assert.equal(readTicket(w, w.view().ownerToken).conversationId, original.conversationId, '起動票に元の会話 ID が渡る');
+}
+
+for (const [from, to] of ENGINES) {
+  test(`#839 困ること2: ${from} から起動できない ${to} へ切り替えて戻すと、元の会話を再開する`, async t => {
+    const w = world(t);
+    const original = await bootAs(w, from);
+    await define(w, to);
+    exitCli(w);
+    await define(w, from);
+    assertResumed(w, from, original);
+  });
+
+  test(`#839 困ること2: ${from} から ${to} へ切り替えた途中でアプリを開き直しても、戻すと元の会話を再開する`, async t => {
+    const w = world(t);
+    const original = await bootAs(w, from);
+    await define(w, to);
+    exitCli(w);
+    const next = world(t, { directory: w.directory, panes: w.panes });
+    await define(next, to);
+    await define(next, from);
+    assertResumed(next, from, original);
+  });
+}
+
+test('#839 困ること2: 切り替え先の設定だけを変えて失敗を繰り返し、異常になったあとで戻しても、元の会話を再開する', async t => {
+  const w = world(t);
+  const original = await bootAs(w, 'claude');
+  await define(w, 'codex');
+  for (const role of ['変更1', '変更2', '変更3', '変更4']) { exitCli(w); await w.runtime.tick(); await define(w, 'codex', role); }
+  for (let i = 0; i < 4; i++) { exitCli(w); await w.runtime.tick(); }
+  assert.equal(w.view().status, 'error');
+  await define(w, 'claude');
+  assertResumed(w, 'claude', original);
+});
+
+test('#839 困ること2: 停止している間にエンジンを切り替えて失敗し、戻しても、元の会話を再開する', async t => {
+  const w = world(t);
+  const original = await bootAs(w, 'claude');
+  await w.runtime.stop('one');
+  await define(w, 'codex');
+  await w.runtime.resume('one');
+  exitCli(w);
+  await define(w, 'claude');
+  await w.runtime.tick();
+  assertResumed(w, 'claude', original);
+});
+
+test('#839: 切り替える前の会話は記録にだけ残し、画面への通知と states() には出さない', async t => {
+  const w = world(t);
+  const original = await bootAs(w, 'claude');
+  await define(w, 'codex');
+  assert.deepEqual(stored(w).previousConversation, { engine: 'claude', conversationId: original.conversationId, cwd: fs.realpathSync(w.directory) });
+  assert.equal('previousConversation' in w.view(), false);
+});
+
+test('#839: 終了の指示を送る直前には、切り替える前の会話が保存されている', async t => {
+  const w = world(t);
+  const original = await bootAs(w, 'claude');
+  let atSignal;
+  const push = w.state.signals.push.bind(w.state.signals);
+  w.state.signals.push = value => { atSignal ??= stored(w).previousConversation?.conversationId; return push(value); };
+  await define(w, 'codex');
+  assert.equal(atSignal, original.conversationId);
+});
+
+test('#839: 切り替える前の会話を保存できないときは、AI を終了せず、失敗にも数えない。保存できるようになれば切り替える', async t => {
+  const w = world(t);
+  const original = await bootAs(w, 'claude');
+  const save = w.files.save;
+  w.files.save = value => { if (value.previousConversation) throw new Error('disk full'); return save(value); };
+  await define(w, 'codex');
+  assert.deepEqual(w.state.signals, []);
+  assert.equal(w.view().failures, 0);
+  assertOriginal(w, original);
+  w.files.save = save;
+  await w.runtime.tick();
+  assert.ok(w.state.signals.length > 0);
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+});
+
+for (const visible of [true, false]) {
+  test(`#839: 切り替えた AI が 60 秒動き続けたとき、入力欄が${visible ? '見えれば、切り替える前の会話を消す' : '見えなければ、切り替える前の会話を残す'}`, async t => {
+    const w = world(t);
+    w.state.time = 1000;
+    const original = await bootAs(w, 'claude');
+    await define(w, 'codex');
+    runCli(w);
+    w.state.snapshot = visible ? screenOf('codex') : { ...screenOf('codex'), lines: [{ text: 'Sign in' }] };
+    await w.runtime.tick();
+    assert.ok(stored(w).previousConversation, '60 秒より前は残る');
+    w.state.time += 61_000;
+    await w.runtime.tick();
+    assert.equal(stored(w).previousConversation?.conversationId, visible ? undefined : original.conversationId);
+  });
+}
+
+test('#839: 定義を元のエンジンへ戻して起動し直しを待つ間は、切り替えた AI が動き続けても、切り替える前の会話を消さない', async t => {
+  const w = world(t);
+  w.state.time = 1000;
+  await bootAs(w, 'claude');
+  await define(w, 'codex');
+  runCli(w);
+  w.state.snapshot = { ...screenOf('codex'), externalWaiting: true };
+  await define(w, 'claude');
+  w.state.snapshot = screenOf('codex');
+  w.state.snapshot.lastOutputTime = Infinity; // 起動し直しは、画面の条件で見送られる
+  w.state.time += 61_000;
+  await w.runtime.tick();
+  assert.ok(stored(w).previousConversation);
+});
+
+test('#839: 切り替えの途中の記録の会話 ID を、別のエンジンの起動票の会話として使わない', async t => {
+  const w = world(t);
+  await bootAs(w, 'codex');
+  await w.runtime.stop('one');
+  await define(w, 'claude');
+  await w.runtime.resume('one');
+  const claudeToken = w.view().ownerToken;
+  const restored = await w.adapter.restore({ ...stored(w), engine: 'codex', conversationId: CONVERSATION, ownerToken: claudeToken });
+  assert.notEqual(restored.conversationId, CONVERSATION);
+  assert.equal(restored.conversationId, readTicket(w, claudeToken).sessionId);
+});
+
+test('#839 困ること3: 終了の指示を送る前の失敗は数えず、AI はそのままで、次の周期でやり直す', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  w.state.hook = async () => { throw new Error('ps failed'); };
+  await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+  assert.deepEqual(w.state.signals, []);
+  assert.equal(w.view().failures, 0);
+  assertOriginal(w, original);
+  await w.runtime.tick();
+  assert.equal(w.state.written.length, 2);
+  assert.equal(w.view().failures, 0);
+});
+
+for (const mode of ['exception', 'timeout']) {
+  test(`#839 困ること3: 終了の指示を送ったあとに終了を確かめられない（${mode}）失敗は、数えず、次の周期で終了からやり直して1回で起動する`, async t => {
+    const w = world(t);
+    await boot(w);
+    if (mode === 'exception') {
+      const push = w.state.signals.push.bind(w.state.signals);
+      w.state.signals.push = value => { w.state.hook = async () => { throw new Error('ps failed'); }; w.state.signals.push = push; return push(value); };
+    } else { w.state.unkillable = true; w.state.stopTimeout = 20; }
+    await w.runtime.reconcile({ agents: [agent('変更')], error: '' });
+    assert.ok(w.state.signals.length > 0);
+    assert.equal(w.view().failures, 0);
+    assert.equal(w.view().reason, 'pane-unconfirmed');
+    w.state.unkillable = false;
+    await w.runtime.tick();
+    assert.equal(w.state.written.length, 2);
+    assert.equal(w.view().failures, 0);
+    assert.equal(w.view().status, 'running');
+  });
+}
+
+test('#839 困ること3: 起動の失敗が3回続いたときだけ異常になる', async t => {
+  const w = world(t);
+  await boot(w);
+  w.state.hook = async () => { throw new Error('ps failed'); };
+  await w.runtime.reconcile({ agents: [agent('実装', 'codex')], error: '' });
+  await w.runtime.tick();
+  assert.equal(w.view().failures, 0);
+  assert.equal(w.state.written.length, 2);
+  for (const failures of [1, 2, 3]) {
+    exitCli(w, 'cli-exited'); await w.runtime.tick();
+    assert.equal(w.view().failures, failures);
+    assert.equal(w.view().status === 'error', failures === 3);
+  }
+});
+
+// 持ち主を新しい起動へ切り替えたあとに起動へ至らず、tmux の持ち主を元へ戻せない状態を作る。
+async function strand(w, engine = 'codex') {
+  const original = await boot(w);
+  w.state.refuseToken = value => value === original.token;
+  w.state.failAfterStop = new Error('write failed');
+  await define(w, engine, '変更');
+  w.state.refuseToken = null;
+  const candidate = w.panes.get('5').residentToken;
+  assert.notEqual(candidate, original.token);
+  return { original, candidate };
+}
+
+test('#839 困ること4: 持ち主を元へ戻せないと新旧の起動票が残り、開き直すと元のペインと会話を引き継ぐ', async t => {
+  const w = world(t);
+  const { original, candidate } = await strand(w);
+  assert.ok(w.launchFiles().some(name => name.endsWith(`-${original.token}.launch`)), '元の起動票');
+  assert.ok(w.launchFiles().some(name => name.endsWith(`-${candidate}.launch`)), '新しい起動票');
+  assert.equal(readTicket(w, candidate).previousToken, original.token);
+  await w.runtime.close();
+  const next = world(t, { directory: w.directory, panes: w.panes });
+  await define(next, 'claude', '実装');
+  assert.equal(next.view().termId, '5', '元のペイン');
+  assertResumed(next, 'claude', original);
+  assert.equal(next.state.written.length, 1, '入力欄を待たず起動し直す');
+  assert.equal(next.state.screens, 0);
+  assert.equal(next.launchFiles().length, 1, '残った起動票は消える');
+});
+
+test('#839: 持ち主を元へ戻せないときは、新しい起動の資格情報をすぐ失効させる', async t => {
+  const w = world(t);
+  const revoked = [];
+  const access = { available: () => true, issue: ({ file }) => fs.writeFileSync(file, '{}', { mode: 0o600 }), revoke: token => revoked.push(token) };
+  const next = world(t, { directory: w.directory, panes: w.panes, paneAccess: access });
+  const { original, candidate } = await strand(next);
+  assert.ok(revoked.includes(candidate));
+  assert.equal(revoked.includes(original.token), false);
+  assert.equal(fs.existsSync(ticketPath(next, candidate) + '.access'), false);
+});
+
+test('#839: 切り替えの途中でアプリが終了し、新しい起動の結果があれば、新しい方を使って元の起動票を消す', async t => {
+  const w = world(t);
+  const { original, candidate } = await strand(w);
+  fs.writeFileSync(ticketPath(w, candidate) + '.result', JSON.stringify({ token: candidate, exited: true, reason: 'cli-missing' }), { mode: 0o600 });
+  const next = world(t, { directory: w.directory, panes: w.panes });
+  const restored = await next.adapter.restore({ ...stored(w), ownerToken: original.token });
+  assert.equal(restored.token, candidate);
+  assert.equal(restored.relaunch, undefined);
+  assert.equal(next.launchFiles().length, 1);
+  assert.equal(next.launchFiles()[0].endsWith(`-${candidate}.launch`), true);
+});
+
+test('#839: 持ち主を次の起動でも元へ戻せなくても、元の起動票で引き継ぎ、両方の起動票を残す', async t => {
+  const w = world(t);
+  const { original, candidate } = await strand(w);
+  const next = world(t, { directory: w.directory, panes: w.panes });
+  w.state.refuseToken = () => true;
+  const restored = await next.adapter.restore({ ...stored(w) });
+  assert.equal(restored.token, original.token);
+  assert.equal(restored.relaunch, true);
+  assert.equal(w.panes.get('5').residentToken, candidate);
+  assert.equal(next.launchFiles().length, 2);
+});
+
+test('#839: 次の起動が成功したら、結び付いた起動票だけが消える', async t => {
+  const w = world(t);
+  const { original } = await strand(w);
+  const unrelated = '44444444-4444-4444-8444-444444444444';
+  const sample = ticketPath(w, original.token);
+  const unrelatedPath = sample.replace(original.token, unrelated);
+  fs.writeFileSync(unrelatedPath, JSON.stringify({ id: 'one', token: unrelated, engine: 'claude' }), { mode: 0o600 });
+  await w.runtime.tick();
+  assert.equal(w.state.written.length, 2);
+  assert.deepEqual(w.launchFiles().map(name => name.slice(65, -7)).sort(), [w.view().ownerToken, unrelated].sort());
+});
+
+test('#839: 持ち主を新しい起動へ切り替えた直後にアプリが終了し、起動の結果が無ければ、元の起動票でペインと会話を引き継ぐ', async t => {
+  const w = world(t);
+  const original = await boot(w);
+  const held = gate();
+  let reopened;
+  // 持ち主を切り替えた直後（起動コマンドを書く前）で止め、そのままアプリが終了したことにする。
+  w.state.afterStopHook = () => {
+    const files = new Map(fs.readdirSync(ticketDir(w)).map(name => [name, fs.readFileSync(path.join(ticketDir(w), name))]));
+    reopened = { files, token: w.panes.get('5').residentToken };
+    held.open();
+  };
+  await define(w, 'codex');
+  await held.promise;
+  await w.runtime.close();
+  for (const name of fs.readdirSync(ticketDir(w))) fs.rmSync(path.join(ticketDir(w), name), { force: true });
+  for (const [name, content] of reopened.files) fs.writeFileSync(path.join(ticketDir(w), name), content, { mode: 0o600 });
+  w.panes.get('5').residentToken = reopened.token;
+  const next = world(t, { directory: w.directory, panes: w.panes });
+  await define(next, 'claude');
+  assert.equal(next.view().termId, '5');
+  assertResumed(next, 'claude', original);
+});
+
+test('#839: 一覧に無いペインの tmux の持ち主が新しい起動票を指していても、見つけて新しいペインを作らない', async t => {
+  const w = world(t);
+  const { original, candidate } = await strand(w);
+  const asked = [];
+  const adapter = createResidentAdapter({ dataDirectory: w.directory, files: w.files, listPtys: () => [], getPty: () => undefined,
+    locatePane: async ({ token }) => { asked.push(token); return token === candidate ? { termId: '5' } : null; }, send() {} });
+  await assert.rejects(adapter.restore(stored(w)), error => error.reason === 'restore-failed' && error.matchedToken === candidate);
+  assert.deepEqual(asked, [original.token, candidate]);
+});

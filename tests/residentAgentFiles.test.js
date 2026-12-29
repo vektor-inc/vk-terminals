@@ -271,3 +271,21 @@ test('Codex の権限名を検証する', () => {
     assert.throws(() => buildResidentArguments(options), /invalid resident permission profile/);
   }
 });
+
+test('#839: 形が不正な previousConversation はその項目だけ捨て、記録は使える。正しい形は保持する', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { createResidentFiles } = require('../utils/residentAgentFiles');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-previous-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const files = createResidentFiles(directory);
+  const record = { version: 1, id: 'one', engine: 'codex', stopped: false, status: 'starting', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' };
+  const valid = { engine: 'claude', conversationId: '33333333-3333-4333-8333-333333333333', cwd: directory };
+  files.save({ ...record, previousConversation: valid });
+  assert.deepEqual(files.read('one').previousConversation, valid);
+  for (const previousConversation of [null, 'x', { ...valid, engine: 'other' }, { ...valid, conversationId: '../x' }, { ...valid, conversationId: null }, { ...valid, cwd: 'relative' }, { ...valid, cwd: 1 }]) {
+    files.save({ ...record, previousConversation });
+    assert.deepEqual(files.read('one'), record);
+  }
+});

@@ -84,6 +84,14 @@ function sanitizeHandoff(value) {
   return out;
 }
 
+// 切り替える前の会話（#839）の任意項目。形が不正なら、記録全体は使い、この項目だけを捨てる。
+function sanitizePreviousConversation(value) {
+  const kept = value.previousConversation;
+  if (!kept || typeof kept !== 'object' || !['claude', 'codex'].includes(kept.engine) || !isValidConversationId(kept.conversationId)
+    || (kept.cwd !== undefined && !isSafePath(kept.cwd))) return {};
+  return { previousConversation: { engine: kept.engine, conversationId: kept.conversationId, ...(kept.cwd ? { cwd: kept.cwd } : {}) } };
+}
+
 function validateRecord(value, id) {
   if (!value || value.version !== 1 || value.id !== id || !['claude', 'codex'].includes(value.engine)
     || typeof value.stopped !== 'boolean' || !['starting', 'running', 'stopped', 'error'].includes(value.status)
@@ -97,7 +105,7 @@ function validateRecord(value, id) {
   return { version: 1, id, engine: value.engine, stopped: value.stopped, status: value.status,
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
     ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
-    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizeHandoff(value) };
+    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizePreviousConversation(value), ...sanitizeHandoff(value) };
 }
 
 /** 常駐状態と起動指示を、定義ファイルとは別に保存する。 */

@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { atomicWrite, privateDirectory, readPrivateJson } = require('./residentAgentFiles');
+const { atomicWrite, privateDirectory, readPrivateJson, createResidentFiles } = require('./residentAgentFiles');
 const { serverProcessEnded } = require('./paneHolder');
 
 // 定義を削除しても残るよう、常駐ごとのファイルとは別の1つのファイルに置く。
@@ -25,12 +25,22 @@ function readStopRecords(dataDirectory) {
   try { saved = readPrivateJson(recordsFile(dataDirectory), 1024 * 1024); }
   catch (error) { if (error.code !== 'ENOENT') console.warn('Resident stop records:', error.message); }
   const list = value => (Array.isArray(value) ? value : []);
+  const children = value => list(value).filter(child => Array.isArray(child) && positive(child[0]) && typeof child[1] === 'string');
+  // 準備の分は、常駐の記録に終了を始めた印がある起動のものだけを、指示を送ったあとのものとして戻す。
+  let marked = null;
+  const started = token => {
+    if (!marked) {
+      let records = [];
+      try { records = createResidentFiles(dataDirectory).list(); } catch (error) { console.warn('Resident records:', error.message); }
+      marked = new Set(records.flatMap(record => [record.restartToken, record.handoff?.terminatingToken, ...(Array.isArray(record.discardedTokens) ? record.discardedTokens : [])]));
+    }
+    return !!token && marked.has(token);
+  };
   return {
     server: serverRecord(saved?.server),
     panes: list(saved?.panes).filter(item => item && /^\d+$/.test(item.id) && /^%\d+$/.test(item.paneId)
       && positive(item.pid) && Array.isArray(item.children) && item.children.every(child => Array.isArray(child) && positive(child[0]) && typeof child[1] === 'string'))
-      // 指示を送っていない準備の分は戻さない。
-      .map(({ prepared: _unsent, ...item }) => item).filter(item => item.children.length),
+      .map(({ prepared, ...item }) => (prepared && started(item.token) ? { ...item, children: [...item.children, ...children(prepared)] } : item)).filter(item => item.children.length),
     handovers: list(saved?.handovers).filter(item => item && typeof item.token === 'string' && item.token)
       .map(item => ({ token: item.token, server: serverRecord(item.server), ...paneLocation(item) })),
   };
@@ -76,7 +86,7 @@ function restoredStopPane(saved, getHolder) {
  * @param {object} [deps] processStartedAt(pid, { signal }): そのプロセスの起動時刻（ps の lstart の値）。
  *   save(records): readStopRecords の形の控えを保存する。
  */
-function createResidentPaneStop({ processStartedAt = async () => undefined, save = () => {} } = {}) {
+function createResidentPaneStop({ processStartedAt = async () => undefined, save = () => {}, committed = () => false } = {}) {
   const panes = new Map(); // id → { pane, token, children: Map(pid → 起動時刻) }。children は停止の指示を始めて、終了を確かめていない配下。
   const controller = new AbortController();
   const { signal } = controller;
@@ -85,7 +95,7 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
   const deferred = () => [...handovers].map(([token, place]) => ({ token, ...place }));
   // 保存・復元の対象にする配下。指示を 1 つも送らずに終わった停止で見つけた分（baseline に無いもの）は、メモリで追うだけにする。
   const kept = ({ children, baseline }) => [...children].filter(([pid]) => !baseline || baseline.has(pid));
-  // 指示を送る準備をしている間だけ書く、まだ指示を送っていない配下。書けることを確かめるためで、復元と pending() は使わない。
+  // 指示を送る準備をしている間に書く、まだ指示を送っていない配下。pending() は使わず、復元は常駐の記録に終了を始めた印があるときだけ使う。
   const prepared = ({ children, baseline, preparing }) => (preparing && baseline ? [...children].filter(([pid]) => !baseline.has(pid)) : []);
   // 配下を控えているペインだけを保存する。
   const snapshot = () => ({
@@ -112,11 +122,32 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
   const persistQuietly = () => {
     try { persist(); return true; } catch (error) { console.warn('Resident stop records:', error.message); return false; }
   };
+  // 終了の直前の確認より前に、指示を送る対象を準備の控えとして保存する。保存できなければ例外（確認へ進まず、何も送らない）。
+  const prepare = item => () => {
+    item.baseline ||= new Map(item.children);
+    item.preparing = true;
+    persist();
+    item.staged = new Set(item.children.keys());
+  };
   // 配下へ終了の指示を送る直前に呼ぶ。見つけた配下もすべて保存できたときだけ戻る（保存できなければ、指示は送られない）。
+  // 直前の確認が常駐の記録に終了の開始を保存していれば、ここで保存できなくても、準備の控えから次の起動で戻せるため、指示を送る。
   const commitTargets = item => () => {
     const { baseline } = item;
     item.baseline = null;
-    try { persist(); } catch (error) { item.baseline = baseline; throw error; }
+    try { persist(); } catch (error) {
+      if (item.staged && [...item.children.keys()].every(pid => item.staged.has(pid)) && committed(item.token)) {
+        console.warn('Resident stop records:', error.message);
+        return;
+      }
+      item.baseline = baseline;
+      throw error;
+    }
+  };
+  // 準備を終える。指示を送らなかった回は、準備の分を消す。指示を送ったあとは、控えた配下として保存し直す。
+  const settle = item => {
+    item.preparing = false;
+    delete item.staged;
+    persistQuietly();
   };
   const forget = (id, item) => {
     if (panes.get(String(id)) !== item) return;
@@ -224,7 +255,7 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
             signal.throwIfAborted();
             // 起点を照合できる値が無いときは、配下への指示を保留する。
             if (present && !Number.isFinite(Date.parse(startedAt))) throw new Error('Resident shell start time is unavailable');
-            const result = await stopChildren(pane.pid, startedAt, { targets: children, onTargets: commitTargets(item), rootGone: !present, signal });
+            const result = await stopChildren(pane.pid, startedAt, { targets: children, onPrepare: prepare(item), onTargets: commitTargets(item), rootGone: !present, signal });
             deferred = result === 'deferred';
             if (!deferred) {
               children.clear();
@@ -245,6 +276,8 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
         }
       } catch (error) {
         throw unconfirmed(error);
+      } finally {
+        if (panes.get(String(id)) === item && item.preparing) settle(item);
       }
       if (deferred) return 'deferred';
       pane.exit();
@@ -257,19 +290,16 @@ function createResidentPaneStop({ processStartedAt = async () => undefined, save
     async stopRecorded(id, stopChildren) {
       const item = panes.get(String(id));
       if (!item?.children.size) return;
+      item.token = item.pane.residentToken || item.token;
       try {
         signal.throwIfAborted();
-        // 対象は控えた配下に決まっているため、終了の直前の確認より前に、メモリだけで追う分も含めて保存する。
-        // 保存できなければ、確認を通さず（何も送らず）失敗にする。確認のあとの onTargets は、内容が同じなら書き込まない。
-        item.baseline ||= new Map(item.children);
-        item.preparing = true;
-        persist();
+        // 対象は控えた配下に決まっているため、終了の直前の確認より前に、メモリだけで追う分も含めて準備の控えを保存する。
+        prepare(item)();
         if (await stopChildren(item.pane.pid, undefined, { targets: item.children, onTargets: commitTargets(item), rootGone: true, signal }) === 'deferred') return 'deferred';
       } catch (error) {
         throw unconfirmed(error);
       } finally {
-        item.preparing = false;
-        persistQuietly(); // 指示を送らなかった回は、準備の分を消す。
+        settle(item);
       }
       item.children.clear();
       persistQuietly();

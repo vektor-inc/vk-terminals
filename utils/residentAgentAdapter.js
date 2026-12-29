@@ -439,12 +439,17 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try { atomicWrite(file, JSON.stringify({ ...config, holderServer: server })); }
     catch (error) { console.warn('Resident holder record:', error.message); }
   }
-  // 会話の記録を探す。'found' / 'unreadable'（一時的に読めず、有無を判断できない） / 'missing'。
+  // 会話の記録を探す。'found' / 'unreadable'（一時的に読めず、有無を判断できない）/ 'folder-mismatch'（別の作業フォルダの会話として見つかった）/ 'missing'（検索を終えて、どこにも無い）。
+  // cwd は、開くことになるフォルダの実パス（解決できなければ記録した表記）。CLI は実パスで会話を分けるため、ほかの表記にだけ一致する会話は folder-mismatch。
   async function searchConversation(engine, conversationId, cwd) {
     let unreadable = false;
     const onUnreadable = () => { unreadable = true; };
-    const found = engine === 'claude'
-      ? (await locateClaudeConversation({ conversationId, cwd, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), onUnreadable })).ok
+    const claude = engine === 'claude'
+      ? await locateClaudeConversation({ conversationId, cwd, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), onUnreadable })
+      : null;
+    if (claude?.status === 409) return 'folder-mismatch';
+    const found = claude
+      ? claude.ok
       : await findCodexRollout([path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions')], conversationId, onUnreadable);
     return found ? 'found' : unreadable ? 'unreadable' : 'missing';
   }
@@ -452,10 +457,12 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   const realFolder = folder => { try { return fs.realpathSync(folder); } catch { return folder; } };
   // 控えの会話へ戻す起動し直しが固定するフォルダ。新しい会話になる場合と、控えにフォルダが無い場合は undefined。
   // 起動（launch）と同じ選び方。周期の監視が、終了の指示の前に使う。
+  // 控えの会話へ戻すときの検索。監視（終了の前）と起動の準備が、同じ結果を使う。
   async function findResumeFolder({ engine, conversationId, cwd }) {
     if (!cwd) return undefined;
     const folder = realFolder(cwd);
-    return await searchConversation(engine, conversationId, folder) === 'missing' ? undefined : folder;
+    const state = await searchConversation(engine, conversationId, folder);
+    return { state, folder: state === 'missing' ? undefined : folder };
   }
   async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, termination = { stage: null, reason: null }, beforeTerminate, beforePaneStop, beforePaneRelease = () => true, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
     // 所有しているペインの起動し直しは、ペインが一覧にあるかによらず、旧 AI の終了を待つ起動。
@@ -469,18 +476,22 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       return fs.realpathSync(folder);
     };
     let resumeFolder; // CLI を固定して開くフォルダ。控えの会話を再開すると決まったときだけ入れる。
+    // 新しい会話で作るペインのフォルダ。控えのフォルダ、開始フォルダ、ホームのうち、実際に入れる最初のもの。
+    const newPaneFolder = () => fs.realpathSync([keepCwd, getStartupDir()].find(folder => folder && isEnterableFolder(folder)) || os.homedir());
     cwd = resumeCwd ? realFolder(resumeCwd) : usableFolder(cwd);
     if (conversationId) {
       const found = await searchConversation(agent.engine, conversationId, cwd);
+      // 控えの会話が別の作業フォルダの会話として見つかる間は、終了の指示も新しい会話の起動もせず、控えを保って待つ。
+      if (resumeCwd && found === 'folder-mismatch') throw Object.assign(new Error('Resident conversation belongs to a different folder'), { residentResumeMismatch: true });
       // 元の会話へ戻す起動（引き継ぎの取りやめ）は、元の会話の記録が無いとき、黙って新しい会話にせず、失敗として伝える。
       if (found !== 'found' && requireConversation) throw residentError('conversation-missing', 'Original resident conversation could not be found');
       // 切り替える前の会話は、一時的に読めないだけなら ID を渡して開き直す（新しい会話にしない）。
       if (found !== 'found' && !(preserveConversation && found === 'unreadable')) {
         conversationId = null;
-        // 新しい会話は控えのフォルダへ固定しない。ペインを使うならそのフォルダ、作るなら控えのフォルダ、開始フォルダの順。
-        cwd = usableFolder(existingCwd || keepCwd || getStartupDir());
       }
     }
+    // 新しい会話は控えのフォルダへ固定しない。ペインを使うならそのフォルダ、作るなら新しいペインの条件で選ぶ。
+    if (!conversationId) cwd = existingCwd ? usableFolder(existingCwd) : newPaneFolder();
     // 控えの会話へ戻す起動は、確かめた控えのフォルダだけで開く。確かめられなければ起動せず、控えを保ってやり直す。
     if (resumeCwd && conversationId) {
       if (!isEnterableFolder(cwd)) throw new Error('Resident resume folder is unavailable');

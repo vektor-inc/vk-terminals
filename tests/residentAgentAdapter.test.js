@@ -64,7 +64,7 @@ test('A2: 非同期プロセス表の取得失敗は不明、PIDの消失だけ�
   const files = createResidentFiles(directory); files.writeInstructions('one', '');
   const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
   atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine: 'codex' }));
-  atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 123, lstart: 'Fri Dec 18 10:00:00 2026' }));
+  atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 123, lstart: 'Fri Dec 18 10:00:00 2026', exited: false }));
   let table;
   const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN }]],
     getPty: () => ({}), restoreLifecycle: async () => { throw new Error('timeout'); }, send() {},
@@ -339,7 +339,7 @@ function codexStopFixture(t, { engine = 'codex', resultConversation = OTHER, pro
   const panes = new Map([['9', { isTmuxPane: true, windowId: '@9', residentToken: TOKEN, setResidentToken() {} }]]);
   const file = path.join(directory, 'resident-agents', `${agentKey('one')}-${TOKEN}.launch`);
   atomicWrite(file, JSON.stringify({ id: 'one', token: TOKEN, engine, definitionHash: 'h', conversationId: OTHER, cwd: directory }));
-  const writeResult = (extra = {}) => atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 4321, lstart: 'Fri Dec 18 10:00:00 2026', conversationId: resultConversation, ...extra }));
+  const writeResult = (extra = {}) => atomicWrite(file + '.result', JSON.stringify({ token: TOKEN, pid: 4321, lstart: 'Fri Dec 18 10:00:00 2026', exited: false, conversationId: resultConversation, ...extra }));
   writeResult();
   const order = [];
   const adapter = createResidentAdapter({ dataDirectory: directory, files, listPtys: () => [...panes], getPty: id => panes.get(id),
@@ -436,17 +436,19 @@ test('A152: 停止の終了だけ失敗し、やり直しの取り直しも失�
 
 test('A152: 取り直した ID は、「再開」後の周期の確認が古い結果ファイルの ID で戻さず、結果ファイルの ID が変わったら従う', async t => {
   const f = codexStopFixture(t, { findConversation: () => NEW_CONVERSATION, stopPane: async () => { throw new Error('cannot stop'); } });
-  const remembered = [];
-  f.adapter.setRuntime({ rememberConversation: (...args) => { remembered.push(args[2]); return true; } });
-  await f.adapter.restore({ id: 'one' });
-  await assert.rejects(f.adapter.stop({ termId: '9', token: TOKEN, engine: 'codex' }), /cannot stop/);
-  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
-  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
-  assert.deepEqual(remembered.filter((id, i) => i > 0 && id !== NEW_CONVERSATION), []); // 古い結果ファイルの ID に戻らない
+  const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+  f.adapter.setRuntime(runtime);
+  await runtime.reconcile({ agents: [codexAgent], error: '' });
+  await assert.rejects(runtime.stop('one'), /cannot stop/);
+  const alive = () => f.adapter.alive({ ...f.files.read('one'), termId: '9', token: TOKEN });
+  await alive();
+  await alive();
+  assert.equal(f.files.read('one').conversationId, NEW_CONVERSATION); // 古い結果ファイルの ID に戻らない
   const NEWER = '44444444-4444-4444-8444-444444444444';
   f.writeResult({ conversationId: NEWER }); // ランナーの確認で結果ファイルが更新された
-  await f.adapter.alive({ termId: '9', token: TOKEN, engine: 'codex' });
-  assert.equal(remembered.at(-1), NEWER);
+  await alive();
+  assert.equal(f.files.read('one').conversationId, NEWER);
+  assert.equal(f.files.read('one').codexRefresh, undefined);
 });
 
 test('A152: 取り直しを待つ間に所有が外れたら、会話 ID を反映しない（停止は続く）', async t => {
@@ -653,4 +655,25 @@ test('旧ペインの停止を確かめたら、代わりのペインの作成�
 test('起動に失敗したペインの片付けをアプリの終了で打ち切ったら、その印を元の失敗へ付ける', async t => {
   const f = launchFixture(t, { stopPane: async () => { throw Object.assign(new Error('aborted'), { residentStopAborted: true }); } });
   await assert.rejects(f.adapter.launch(f.request()), error => error.message === 'cli start failed' && error.residentStopAborted === true && error.residentStopFailed === true);
+});
+
+for (const [name, body] of [
+  ['終了の記録があり、ほかの項目が不正', JSON.stringify({ token: TOKEN, exited: true, pid: 'x' })],
+  ['終了の記録があり、持ち主が違う', JSON.stringify({ token: OTHER, exited: true })],
+  ['オブジェクトではない', 'null'],
+]) {
+  test(`起動結果を確かめられない起動は、ほかのペインの入口を受け付けない: ${name}`, async t => {
+    const f = codexStopFixture(t);
+    await f.adapter.restore({ id: 'one' });
+    assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), '9');
+    atomicWrite(f.file + '.result', body);
+    assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), null);
+  });
+}
+
+test('起動結果のファイルがまだ無い起動は、ほかのペインの入口を受け付ける', async t => {
+  const f = codexStopFixture(t);
+  await f.adapter.restore({ id: 'one' });
+  fs.rmSync(f.file + '.result');
+  assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), '9');
 });

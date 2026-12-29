@@ -271,3 +271,42 @@ test('Codex の権限名を検証する', () => {
     assert.throws(() => buildResidentArguments(options), /invalid resident permission profile/);
   }
 });
+
+test('#839: 形が不正な previousConversation はその項目だけ捨て、記録は使える。正しい形は保持する', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { createResidentFiles } = require('../utils/residentAgentFiles');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-previous-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const files = createResidentFiles(directory);
+  const record = { version: 1, id: 'one', engine: 'codex', stopped: false, status: 'starting', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' };
+  const valid = { engine: 'claude', conversationId: '33333333-3333-4333-8333-333333333333', cwd: directory };
+  files.save({ ...record, previousConversation: valid });
+  assert.deepEqual(files.read('one').previousConversation, valid);
+  for (const previousConversation of [null, 'x', { ...valid, engine: 'other' }, { ...valid, conversationId: '../x' }, { ...valid, conversationId: null }, { ...valid, cwd: 'relative' }, { ...valid, cwd: 1 }]) {
+    files.save({ ...record, previousConversation });
+    assert.deepEqual(files.read('one'), record);
+  }
+});
+
+test('#839: 取り直した会話 ID の印は、形が不正ならその項目だけを捨て、無い記録もそのまま使う', t => {
+  const directory = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'resident-refresh-'));
+  t.after(() => require('node:fs').rmSync(directory, { recursive: true, force: true }));
+  const { createResidentFiles, validateRecord } = require('../utils/residentAgentFiles');
+  const files = createResidentFiles(directory);
+  const record = { version: 1, id: 'one', engine: 'codex', stopped: false, status: 'running', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' };
+  const token = '11111111-1111-4111-8111-111111111111';
+  const id = '22222222-2222-4222-8222-222222222222';
+  files.save(record);
+  assert.equal('codexRefresh' in files.read('one'), false);
+  for (const staleResultId of [null, id]) {
+    files.save({ ...record, codexRefresh: { ownerToken: token, staleResultId } });
+    assert.deepEqual(files.read('one').codexRefresh, { ownerToken: token, staleResultId });
+  }
+  for (const codexRefresh of [null, 'x', {}, { ownerToken: token }, { ownerToken: 'x', staleResultId: null }, { ownerToken: token, staleResultId: 1 }]) {
+    const read = validateRecord({ ...record, codexRefresh }, 'one');
+    assert.equal('codexRefresh' in read, false);
+    assert.equal(read.engine, 'codex');
+  }
+});

@@ -51,11 +51,28 @@ function isSameClaudeProjectDirName(entryName, encoded) {
  * @param {string} filePath
  * @returns {Promise<boolean>}
  */
-async function isRegularFile(filePath) {
+// 「無い」以外の理由で読めなかったことを知らせる。会話が無いのか、一時的に読めないのかを呼び出し側が区別するために使う。
+function reportUnreadable(error, onUnreadable) {
+  if (onUnreadable && !['ENOENT', 'ENOTDIR'].includes(error.code)) onUnreadable(error);
+}
+
+// リンクの先は読まない。先に通常のファイルが有るか、確かめられないときだけ知らせる（切れたリンクと、ファイルでないものは、無いものとする）。
+async function reportLinkedFile(filePath, onUnreadable) {
+  if (!onUnreadable) return;
+  try {
+    if ((await fs.promises.stat(filePath)).isFile()) onUnreadable();
+  } catch (error) {
+    reportUnreadable(error, onUnreadable);
+  }
+}
+
+async function isRegularFile(filePath, onUnreadable) {
   try {
     const st = await fs.promises.lstat(filePath);
+    if (st.isSymbolicLink()) await reportLinkedFile(filePath, onUnreadable);
     return st.isFile() && !st.isSymbolicLink();
-  } catch (_error) {
+  } catch (error) {
+    reportUnreadable(error, onUnreadable);
     return false;
   }
 }
@@ -68,28 +85,46 @@ async function isRegularFile(filePath) {
  * @param {{ conversationId: string, cwd?: string, claudeConfigDir: string }} params
  * @returns {Promise<{ ok: true } | { ok: false, status: number, error: string }>}
  */
-async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir }) {
+async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, onUnreadable }) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return { ok: false, status: 400, error: 'invalid resumeConversationId' };
   const projectsDir = path.join(claudeConfigDir, 'projects');
   let entries;
   try {
     entries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
-  } catch (_error) {
+  } catch (error) {
+    reportUnreadable(error, onUnreadable);
     return { ok: false, status: 404, error: 'conversation not found' };
+  }
+  // cwd は指定どおりの名前と、シンボリックリンクを解決した実パスの両方で照らす（Claude Code が起動時に使うのはどちらかのため）。
+  const candidates = new Set();
+  if (cwd !== undefined) {
+    candidates.add(encodeClaudeProjectDirName(cwd));
+    try { candidates.add(encodeClaudeProjectDirName(await fs.promises.realpath(cwd))); } catch (_error) { /* cwd の実在確認は呼び出し側で済んでいる */ }
+  }
+  const isCandidate = (name) => [...candidates].some((encoded) => isSameClaudeProjectDirName(name, encoded));
+  // 作業フォルダに対応する置き場を確かめられなかったか。別の置き場の分は、下の folder-mismatch の判定に使わない。
+  let candidateUnreadable = false;
+  const reporterFor = (name) => onUnreadable && ((error) => {
+    if (isCandidate(name)) candidateUnreadable = true;
+    onUnreadable(error);
+  });
+  // リンクの作業フォルダは会話の置き場にしない。この会話のファイルが先にあるものだけを知らせる。
+  for (const entry of entries.filter((item) => item.isSymbolicLink())) {
+    await reportLinkedFile(path.join(projectsDir, entry.name, `${conversationId}.jsonl`), reporterFor(entry.name));
   }
   const projectDirNames = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
   const holders = [];
   for (const name of projectDirNames) {
-    if (await isRegularFile(path.join(projectsDir, name, `${conversationId}.jsonl`))) holders.push(name);
+    if (await isRegularFile(path.join(projectsDir, name, `${conversationId}.jsonl`), reporterFor(name))) holders.push(name);
   }
   if (holders.length === 0) return { ok: false, status: 404, error: 'conversation not found' };
   if (cwd === undefined) return { ok: true };
 
-  // cwd は指定どおりの名前と、シンボリックリンクを解決した実パスの両方で照らす（Claude Code が起動時に使うのはどちらかのため）。
-  const candidates = new Set([encodeClaudeProjectDirName(cwd)]);
-  try { candidates.add(encodeClaudeProjectDirName(await fs.promises.realpath(cwd))); } catch (_error) { /* cwd の実在確認は呼び出し側で済んでいる */ }
-  const matched = holders.some((name) => [...candidates].some((encoded) => isSameClaudeProjectDirName(name, encoded)));
-  if (!matched) return { ok: false, status: 409, error: 'conversation belongs to a different working directory' };
+  if (!holders.some(isCandidate)) {
+    // 作業フォルダの置き場を確かめられない間は、別の置き場にしか無いと決めない。
+    if (candidateUnreadable) return { ok: false, status: 404, error: 'conversation not found' };
+    return { ok: false, status: 409, error: 'conversation belongs to a different working directory' };
+  }
   return { ok: true };
 }
 
@@ -99,28 +134,46 @@ async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir }
  * @param {string} conversationId
  * @returns {Promise<{ sessionsDir: string, relativeDir: string[], fileName: string, filePath: string } | null>}
  */
-async function findCodexRollout(sessionsDirs, conversationId) {
+async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) return null;
   const fileNamePattern = new RegExp(`^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-${conversationId}\\.jsonl$`);
-  const listNames = async (dir, test, wantDirectory) => {
+  // リンクのフォルダは探さない。先にこの会話のファイル名があるかだけを確かめて知らせる。levels は下に残る月・日の階層の数。
+  const probeLinkedDir = async (dir, levels) => {
+    try {
+      for (const name of await fs.promises.readdir(dir)) {
+        if (levels && /^\d{2}$/.test(name)) await probeLinkedDir(path.join(dir, name), levels - 1);
+        else if (!levels && fileNamePattern.test(name)) await reportLinkedFile(path.join(dir, name), onUnreadable);
+      }
+    } catch (error) {
+      reportUnreadable(error, onUnreadable);
+    }
+  };
+  // levels が null ならファイルを、数ならフォルダを列挙する。
+  const listNames = async (dir, test, levels = null) => {
+    const wantDirectory = levels !== null;
     try {
       const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      for (const entry of onUnreadable ? entries.filter((item) => item.isSymbolicLink() && test.test(item.name)) : []) {
+        if (wantDirectory) await probeLinkedDir(path.join(dir, entry.name), levels);
+        else await reportLinkedFile(path.join(dir, entry.name), onUnreadable);
+      }
       return entries
         .filter((entry) => (wantDirectory ? entry.isDirectory() : entry.isFile()) && test.test(entry.name))
         .map((entry) => entry.name)
         .sort()
         .reverse();
-    } catch (_error) {
+    } catch (error) {
+      reportUnreadable(error, onUnreadable);
       return [];
     }
   };
   for (const sessionsDir of sessionsDirs) {
     // 新しい日付から探す（再開する会話は直近のことが多い）。
-    for (const year of await listNames(sessionsDir, /^\d{4}$/, true)) {
-      for (const month of await listNames(path.join(sessionsDir, year), /^\d{2}$/, true)) {
-        for (const day of await listNames(path.join(sessionsDir, year, month), /^\d{2}$/, true)) {
+    for (const year of await listNames(sessionsDir, /^\d{4}$/, 2)) {
+      for (const month of await listNames(path.join(sessionsDir, year), /^\d{2}$/, 1)) {
+        for (const day of await listNames(path.join(sessionsDir, year, month), /^\d{2}$/, 0)) {
           const dayDir = path.join(sessionsDir, year, month, day);
-          const [fileName] = await listNames(dayDir, fileNamePattern, false);
+          const [fileName] = await listNames(dayDir, fileNamePattern);
           if (fileName) return { sessionsDir, relativeDir: [year, month, day], fileName, filePath: path.join(dayDir, fileName) };
         }
       }

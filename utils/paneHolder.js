@@ -719,9 +719,13 @@ class TmuxHolder {
     if (await this.serverEnded({ signal, server: expected })) return false;
     throw failure;
   }
-  /** ペインを終了し、消えたことを確かめる。残っている・確かめられないときは例外。 */
-  async killPaneConfirmed(pane, { signal } = {}) {
+  /**
+   * ペインを終了し、消えたことを確かめる。残っている・確かめられないときは例外。
+   * beforeSignal（任意）は、ペインが残っていると確かめたあと、終了の指示を送る直前に同期で呼ぶ。true でなければ何も送らず 'deferred' を返す。
+   */
+  async killPaneConfirmed(pane, { signal, beforeSignal } = {}) {
     if (!await this.hasPane(pane, { signal })) return;
+    if (beforeSignal && beforeSignal() !== true) return 'deferred';
     let failure;
     // 停止する対象の照合は、終了の指示と同じ操作の中で行う。
     // 直前に自然終了したペインは失敗するため、成否は下の問い合わせで決める。

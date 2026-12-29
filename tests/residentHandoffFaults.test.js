@@ -26,6 +26,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createResidentRuntime, definitionHash } = require('../utils/residentAgentRuntime');
 const { validateRecord } = require('../utils/residentAgentFiles');
+const { createResidentPaneStop } = require('../utils/residentPaneStop');
 const { createHandoffFiles } = require('../utils/residentHandoffFiles');
 const policy = require('../utils/residentHandoffPolicy');
 const { createHandoffReaders } = require('../utils/residentHandoffReaders');
@@ -377,7 +378,19 @@ function buildRuntime(U) {
     notify: () => {},
     handoff,
   };
-  return createResidentRuntime(options);
+  return createResidentRuntime({ ...options, stopMarks: stopMarksFor(U) });
+}
+// 終了の指示を始めた印は、本体と同じ台帳（stops.json）に保存し、開き直したアプリが読む。書き込みも、記録の保存と同じく失敗・終了の注入の対象にする。
+// 開き直したあとは、終了したアプリの台帳に書かせない。
+function stopMarksFor(U) {
+  const instance = (U.instances = (U.instances || 0) + 1);
+  const ledger = createResidentPaneStop({ save: records => {
+    if (instance !== U.instances) return;
+    extSync(U, 'save', () => { U.stops = JSON.stringify(records); }, () => { throw new Error('disk full'); });
+  } });
+  if (U.stops) ledger.load(JSON.parse(U.stops));
+  ledger.track('1', { isTmuxPane: true, paneId: '%1', pid: 100, holder: {} });
+  return ledger;
 }
 const memState = U => U.rt.states()[0];
 // 画面の共有の入れ物。最初に見た連番は基準にする（本体の連番 0 を見たところから始める）。
@@ -700,6 +713,7 @@ async function runCase(flowName, plan, { restartAfter = false } = {}) {
       U.deathPromise = death;
       await Promise.race([U.flow.steps(U), death]);
       for (let round = 0; round < 3 && U.dead; round += 1) {
+        await flush();
         crashAndRestart(U);
         U.rt = buildRuntime(U);
         installBoundary(U);

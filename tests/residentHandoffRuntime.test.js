@@ -3,6 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createResidentRuntime, definitionHash, MAX_FAILURES } = require('../utils/residentAgentRuntime');
+const { createResidentPaneStop } = require('../utils/residentPaneStop');
 const { MAX_HANDOFF_FAILURES, VISIBLE_QUIET_MS, SUMMARY_TIMEOUT_MS, CONFIRM_TIMEOUT_MS } = require('../utils/residentHandoffPolicy');
 
 const ORIGINAL = '11111111-1111-4111-8111-111111111111';
@@ -2238,3 +2239,44 @@ for (const [label, probe, held] of [
     assert.equal(f.runtime.handoff.isHolding('1'), held);
   });
 }
+
+test('A8: 引き継ぎで終了を始めた CLI を復元したら、復旧が新しい起動を採用するまで道具を保留する', async () => {
+  const OLD = '88888888-8888-4888-8888-888888888888';
+  const stopMarks = createResidentPaneStop();
+  stopMarks.markStarted('1', OLD); // 旧 CLI へ終了の指示を始めた印。
+  const f = fixture({ stored: switchingRecord({ terminatingToken: OLD }), overrides: { stopMarks, restore: async () => ({ token: OLD, termId: '1', engine: 'claude', conversationId: ORIGINAL, definitionHash: definitionHash(agent()), cwd: '/tmp' }) } });
+  const allowed = options => f.runtime.isPaneAccessAllowed({ residentId: 'one', ownerToken: OLD, termId: '1' }, options);
+  f.state.seen = 'reading';
+  f.state.percent = 10;
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  for (let cycle = 0; cycle < 3; cycle += 1) {
+    await tick(f.runtime);
+    assert.equal(allowed(), false);
+    assert.equal(allowed({ ignoreHold: true }), false, '接続情報の更新もしない');
+  }
+  assert.equal(f.calls.launches.length, 0, '復旧の判断を持ち越している');
+  f.state.seen = true;
+  await tick(f.runtime);
+  await tick(f.runtime);
+  assert.equal(f.calls.launches.length, 1, '確定したあと、起動し直す');
+});
+
+test('#839 A17: 引き継ぎの起動の準備でペインが消えても、起動の情報を手放す前に最新の会話 ID を保存する', async () => {
+  const latest = '55555555-5555-4555-8555-555555555555';
+  let saved; let released;
+  let records;
+  const f = await started({ engine: 'codex', overrides: {
+    readLaunchConversation: () => ({ state: 'valid', conversationId: latest, paneGone: true }),
+    launch: async request => {
+      if (!request.handoffFile) { request.onPane?.(request.termId || '1'); return { termId: request.termId || '1', conversationId: ORIGINAL }; }
+      released = request.beforePaneRelease();
+      saved = records.get('one').conversationId;
+      return { cancelled: true };
+    },
+  } });
+  records = f.records;
+  await tick(f.runtime);
+  f.state.summary = { ok: true, text: '決まったこと: A' };
+  await tick(f.runtime);
+  assert.deepEqual([released, saved], [true, latest]);
+});

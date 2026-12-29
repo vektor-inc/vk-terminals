@@ -126,14 +126,26 @@ const residentPaneHandover = require('./utils/residentPaneHandover').createResid
   locate: entry => locateResidentPane(entry),
 });
 // 控えのある停止（residentPaneStop）へ渡す、配下の終了。
-function residentChildStopper(id) {
-  return async (pid, rootStartedAt, tracked) => {
+// guard（終了の直前の確認）がある呼び出しは、指示を実際に送るときまでプロセス追跡を残す。見送り・プロセス表の取得の失敗・控えの保存の失敗では、
+// AI が動いたままになるため、追跡を残して画面を取れるようにする。guard の無い呼び出し（引き渡し）は、最初に追跡を止める。
+// プロセス追跡の停止は 1 回の終了につき 1 回だけで、ペインだけを終了する側は、戻り値の cancelTracking を呼ぶ。
+// onSignal は、シグナルを送る直前に呼ぶ。
+function residentChildStopper(id, guard, onSignal) {
+  let cancelled = false;
+  const cancelTracking = () => {
+    if (cancelled) return;
+    cancelled = true;
     agentLifecycles.cancelPending(id, agentGenerations.get(id));
+  };
+  const stopChildren = async (pid, rootStartedAt, tracked) => {
+    if (!guard) cancelTracking();
     // 控えのある停止は、起点の起動時刻・追跡する対象・中断のシグナルを受け取る。
     const options = tracked ? { rootStartedAt, ...tracked } : {};
-    const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => process.kill(target, signal) }, options);
+    const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => { cancelTracking(); onSignal?.(); process.kill(target, signal); }, beforeFirstSignal: guard }, options);
     if (!stopped) throw new Error('Resident process could not be stopped');
+    if (stopped === STOP_GUARDED) return 'deferred';
   };
+  return Object.assign(stopChildren, { cancelTracking });
 }
 // before-quit の待ち合わせ状態（idle/pending/done）とペイン作成の可否判定を切り出した
 // 状態機械（issue #409 レビュー対応・MEDIUM-2）。詳細は utils/ptyShutdownGate.js を参照。
@@ -4423,12 +4435,12 @@ function startResidents() {
     defer: (token, server) => residentPaneStop.defer(token, server),
     beforeClear: recordDeferredPane,
     pendingStop: token => residentPaneStop.pending().find(([, owner]) => owner === token)?.[0] || null,
-    confirmStopped: id => residentPaneStop.stopRecorded(id, residentChildStopper(id)),
+    confirmStopped: (id, { beforeSignal, onSignal } = {}) => residentPaneStop.stopRecorded(id, residentChildStopper(id, beforeSignal, onSignal)),
     holdPane: id => residentPaneStop.track(id, ptys.get(id)),
     isPaneHeld: id => residentPaneStop.tracks(id),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
-    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate) => {
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal) => {
       let previous;
       while ((previous = restartAgentOperations.get(termId))) await previous;
       if (!isCurrent()) return false;
@@ -4438,6 +4450,8 @@ function startResidents() {
       const { slot, release } = claimPaneRestartSlot(termId);
       let staged;
       let launched = false;
+      let stopped = false; // 旧 CLI を終了して、起動コマンドを書く段階へ進んだ。
+      let exhausted = false; // 旧起動の失敗が上限に達し、起動コマンドを書かなかった。
       let guarded = false; // 終了の直前の確認で止めた理由: false=改訂が変わった（取り消し）、'deferred'=画面が変わっただけ（入力枠が空いたら起動し直す）
       try {
         staged = stagePaneBackgroundWork(termId, agentGenerations.get(termId) + 1, engine, { residentStatusline: true }, ptyShellExecutables.get(termId));
@@ -4446,33 +4460,47 @@ function startResidents() {
           createPaneAgentLaunch(termId, p, {
             isCurrent,
             // 旧 CLI へ最初の終了シグナルを送る直前に、改訂と画面の識別値を同期で確かめる。通ったときだけ識別値を更新する（先に更新すると比較が必ず外れる）。
-            beforeStop: () => {
+            beforeStop: ({ willSignal }) => {
               if (!isCurrent()) { guarded = false; return false; }
               if (!canRestart()) { guarded = 'deferred'; return false; }
               // 引き継ぎ: 候補の状態を保存できたときだけ終了する（保存に失敗したら、旧 CLI は終了しない）。
-              if (beforeTerminate && beforeTerminate() !== true) { guarded = 'deferred'; return false; }
+              if (beforeTerminate && beforeTerminate({ willSignal }) !== true) { guarded = 'deferred'; return false; }
               conditionalTerminalInput.markChanged(termId);
               return true;
             },
-            afterStop: () => { afterStop?.(); return true; },
+            afterStop: () => {
+              if (afterStop?.() === false) { exhausted = true; return false; }
+              stopped = true;
+              return true;
+            },
+            onSignal,
           }), null);
         if (result === RESTART_GUARDED) return guarded;
+        if (exhausted) return 'exhausted';
         if (result === true) {
           launched = true; staged.commit(); bindHolderBackgroundWork(termId, p, agentGenerations.get(termId));
           if (win && !win.isDestroyed()) win.webContents.send('terminal:engine-changed', termId, engine);
         }
-        return result === true;
+        // 終了のあとの false は、書き込みの前の取り消し（書き込みの例外は、そのまま投げる）。
+        return result === false && stopped ? 'cancelled' : result === true;
       } finally {
         if (!launched) staged?.discard();
         if (restartAgentOperations.get(termId) === slot) restartAgentOperations.delete(termId); release(); }
     },
-    stopPane: async (id, { shutdown = false } = {}) => {
+    stopPane: async (id, { shutdown = false, beforeSignal, onSignal, ownerToken } = {}) => {
       const p = ptys.get(id);
-      const stopChildren = residentChildStopper(id);
+      // 終了の指示を送る直前の確認。一度通ったあとは、残りの終了を続ける。
+      let allowed = !beforeSignal;
+      const guard = () => allowed || (allowed = beforeSignal() === true);
+      // ペインを終了する指示を送るときも、プロセス追跡を止める（配下が無く、ペインだけを終了する場合）。アプリの終了の停止は、最初に止める。
+      const stopChildren = residentChildStopper(id, guard, onSignal);
+      // 通ったら、呼び出し側は待ちを挟まずペインを終了する指示を送る。
+      const paneGuard = () => { if (!guard()) return false; stopChildren.cancelTracking(); onSignal?.(); return true; };
+      if (shutdown) stopChildren.cancelTracking();
       // 保持役のペインは、一覧（ptys）に無くても実物を確かめる。アプリの終了の停止は、待ち時間を増やさないため確かめない。
-      if (!shutdown && residentPaneStop.tracks(id)) return residentPaneStop.stop(id, stopChildren);
+      if (!shutdown && residentPaneStop.tracks(id)) return residentPaneStop.stop(id, stopChildren, { guard: paneGuard, ownerToken });
       if (!p) return;
-      await stopChildren(p.pid);
+      if (await stopChildren(p.pid) === 'deferred' || !paneGuard()) return 'deferred';
       await terminatePtyAndWait(p);
     },
     send: (channel, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(channel, ...args); },
@@ -4488,6 +4516,7 @@ function startResidents() {
   residentRuntime = require('./utils/residentAgentRuntime').createResidentRuntime({
     files, ...residentAdapter,
     abortStopChecks: () => residentPaneStop.abort(),
+    stopMarks: residentPaneStop,
     latestDefinition: latestResidentDefinition,
     log: residentDeliveryLog,
     // 端末の出力を伴わずに変わる状態は、本体の最新の値で、CLI を終了する直前にも確かめる。
@@ -4832,6 +4861,8 @@ function createPaneAgentLaunch(termId, ptyProcess, hooks = {}) {
     afterStop: () => hooks.afterStop ? hooks.afterStop() : true,
     // 任意。あると restartAgentInTerminal は、旧 CLI へ最初の終了シグナルを送る直前に呼ぶ（偽なら何も終了せずにやめる）。
     ...(hooks.beforeStop ? { beforeStop: hooks.beforeStop } : {}),
+    // 任意。旧 CLI へシグナルを送る直前に呼ぶ。
+    ...(hooks.onSignal ? { onSignal: hooks.onSignal } : {}),
     activate: launch => agentLifecycles.activate(termId, launch.generation, launch.launchToken),
     isCurrent: launch => (!hooks.isCurrent || hooks.isCurrent()) && agentLifecycles.isCurrent(termId, launch.generation, launch.launchToken),
   };
@@ -4849,8 +4880,8 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
   // 終了の直前の確認（beforeStop）を渡された呼び出しは、確認が通るまで動いている AI の生死の管理（agentLifecycles）に触れない
   // （止めてやめた場合に、動いている AI の追跡を壊さないため）。通った時点で同じ cancelPending を行う。渡さない呼び出し（HTTP）は従来どおり最初に行う。
   let guardPassed = false;
-  const guard = lifecycleLaunch.beforeStop ? () => {
-    if (!lifecycleLaunch.beforeStop()) return false;
+  const guard = lifecycleLaunch.beforeStop ? willSignal => {
+    if (!lifecycleLaunch.beforeStop({ willSignal })) return false;
     guardPassed = true;
     lifecycleLaunch.cancelPending();
     return true;
@@ -4864,13 +4895,13 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
   const stopped = await stopAgentChildren(ptyProcess.pid, {
     platform: process.platform,
     listProcesses: listProcessesForRestart,
-    killProcess: (pid, signal) => process.kill(pid, signal),
-    ...(guard ? { beforeFirstSignal: guard } : {}),
+    killProcess: (pid, signal) => { lifecycleLaunch.onSignal?.(); process.kill(pid, signal); },
+    ...(guard ? { beforeFirstSignal: () => guard(true) } : {}),
   });
   if (stopped === STOP_GUARDED) return RESTART_GUARDED;
   if (!stopped) return false;
   // 終了の対象が居なかった（確認が呼ばれていない）場合も、起動コマンドを書く前に必ず確認する。
-  if (guard && !guardPassed && !guard()) return RESTART_GUARDED;
+  if (guard && !guardPassed && !guard(false)) return RESTART_GUARDED;
 
   // 会話の引き継ぎに失敗したら起動コマンドを書かない（新しい会話では起動しない）。AI は停止済みで、世代も進めない。
   if (!lifecycleLaunch.afterStop()) return RESTART_HANDOVER_FAILED;

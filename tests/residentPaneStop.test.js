@@ -21,7 +21,7 @@ function mainStopPane(ptys, ledger, stoppedChildren, stop = async pid => { stopp
   const context = {
     ptys, residentPaneStop: ledger, terminatePtyAndWait, process,
     agentLifecycles: { cancelPending() {} }, agentGenerations: new Map(),
-    stopAgentChildren: stop, listProcessesForRestart: async () => '',
+    stopAgentChildren: stop, listProcessesForRestart: async () => '', STOP_GUARDED: 'guarded',
   };
   const stopper = source.indexOf('function residentChildStopper');
   vm.runInNewContext(source.slice(stopper, source.indexOf('\n}\n', stopper) + 2), context);
@@ -350,4 +350,97 @@ test('本体の停止は、配下の停止とプロセス表の取得へ中断�
   assert.equal(received.signal, ledger.signal);
   assert.equal(received.rootStartedAt, startedAt);
   assert.match(source, /async function listProcessesForRestart\(signal\)[\s\S]{0,900}?\n    signal,\n/);
+});
+
+// #839: 終了の指示の直前の確認。偽なら、配下にもペインにも何もしない。
+const table = `100 1 Mon Dec 28 10:00:00 2026\n200 100 Mon Dec 28 10:00:01 2026\n`;
+function guardedFixture({ children = true, tmuxPane = true } = {}) {
+  const calls = [];
+  // 保持役は、tmux への指示（run）と照会（hasPane）だけが偽物で、ペインの終了は本物の killPaneConfirmed を通す。
+  const state = { present: true, onHasPane: null };
+  const pane = { isTmuxPane: tmuxPane, paneId: '%1', pid: 100, exit() { calls.push('exit'); },
+    holder: { server: { pid: 9, startTime: 1 }, hasPane: async () => { await state.onHasPane?.(); return state.present; },
+      run: async () => { calls.push('kill pane'); state.present = false; }, killPaneConfirmed: TmuxHolder.prototype.killPaneConfirmed } };
+  const ledger = createResidentPaneStop(started);
+  ledger.track('1', pane);
+  let alive = children;
+  const stop = (pid, deps, options) => stopAgentChildren(pid, { ...deps, platform: 'darwin',
+    listProcesses: async () => (alive ? table : table.split('\n')[0] + '\n'),
+    killProcess: () => { calls.push('signal'); alive = false; } }, { ...options, pollIntervalMs: 1 });
+  const ptys = new Map([['1', pane]]);
+  return { calls, state, ledger, stopPane: mainStopPane(ptys, ledger, [], stop) };
+}
+for (const [label, options] of [['配下がある', {}], ['配下が無い', { children: false }], ['保持役でないペイン', { tmuxPane: false }]]) {
+  test(`#839: 終了の指示の直前の確認が偽なら、何も終了しない（${label}）`, async () => {
+    const f = guardedFixture(options);
+    assert.equal(await f.stopPane('1', { beforeSignal: () => false }), 'deferred');
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.ledger.hasChildren('1'), false, '指示を送っていない配下は控えない');
+    assert.equal(f.ledger.tracks('1'), options.tmuxPane !== false);
+  });
+}
+test('#839: 終了の指示の直前の確認が通れば、そのあとは確かめ直さず終了を続ける', async () => {
+  const f = guardedFixture();
+  let asked = 0;
+  await f.stopPane('1', { beforeSignal: () => { asked += 1; return asked === 1; } });
+  assert.equal(asked, 1);
+  assert.deepEqual(f.calls, ['signal', 'kill pane', 'exit']);
+});
+
+// 配下が先に自然終了していると、配下の側では確認が呼ばれない。ペインの終了の指示の直前（照会の待ちのあと）で確かめる。
+test('#839: 配下が先に終了していて、ペインの終了の照会を待つ間に条件が外れたら、kill-pane を送らない', async () => {
+  const f = guardedFixture({ children: false });
+  let allowed = true; let lookups = 0;
+  // 1 回目は停止の入口の照会、2 回目は killPaneConfirmed の最初の照会。
+  f.state.onHasPane = () => { if (++lookups === 2) allowed = false; };
+  assert.equal(await f.stopPane('1', { beforeSignal: () => allowed }), 'deferred');
+  assert.equal(lookups, 2);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.ledger.tracks('1'), true, '控えは残す');
+  allowed = true;
+  await f.stopPane('1', { beforeSignal: () => allowed });
+  assert.deepEqual(f.calls, ['kill pane', 'exit']);
+});
+test('#839: ペインがもう無いときは、終了の指示の直前の確認で止めない', async () => {
+  const f = guardedFixture({ children: false });
+  f.state.present = false;
+  assert.equal(await f.stopPane('1', { beforeSignal: () => false }), undefined);
+  assert.deepEqual(f.calls, ['exit']);
+});
+
+test('#839 A63: 印を保存できなければ、配下の持ち主・印・保存の対象を呼ぶ前に戻し、後の保存に混ぜない', () => {
+  let saved = null; let fail = false;
+  const ledger = createResidentPaneStop({ save: records => { if (fail) throw new Error('disk full'); saved = JSON.parse(JSON.stringify(records)); } });
+  const pane = { isTmuxPane: true, paneId: '%1', pid: 100, residentToken: 'old' };
+  ledger.carry({ id: '5', token: 'old', children: [[200, 'x']] }, pane);
+  ledger.flush();
+  fail = true;
+  assert.throws(() => ledger.markStarted('5', 'new'), /disk full/);
+  assert.deepEqual([ledger.pending(), ledger.isStarted('new')], [[['5', 'old']], false]);
+  fail = false;
+  ledger.defer('other');
+  assert.deepEqual([saved.panes.map(item => item.token), saved.marks], [['old'], []]);
+  ledger.markStarted('5', 'new');
+  assert.deepEqual([saved.panes.map(item => item.token), saved.marks.map(item => item.token)], [['new'], ['new']]);
+});
+
+test('#839 A78: 呼び出し側が確かめた持ち主は新しく控える配下にだけ使い、保存できなければ配下と一緒に戻す', async () => {
+  const state = { present: true, fail: false, saved: null };
+  const ledger = createResidentPaneStop({ ...started, save: records => {
+    if (state.fail) throw new Error('disk full');
+    state.saved = JSON.parse(JSON.stringify(records));
+  } });
+  const owners = () => (state.saved?.panes || []).map(record => [record.token, record.children.map(child => child[0])]);
+  ledger.track('1', { ...fakePane(state), paneId: '%1', residentToken: 'candidate' });
+  const found = pid => async (root, at, { targets, onTargets }) => { targets.set(pid, startedAt); onTargets(); throw new Error('still running'); };
+
+  state.fail = true;
+  await assert.rejects(ledger.stop('1', found(200), { ownerToken: 'owner' }));
+  assert.deepEqual(ledger.pending(), []);
+  state.fail = false;
+  await assert.rejects(ledger.stop('1', found(200), { ownerToken: 'owner' }));
+  assert.deepEqual(owners(), [['owner', [200]]]);
+  // 控えた配下の持ち主は、あとの停止で変えない。
+  await assert.rejects(ledger.stop('1', found(201), { ownerToken: 'another' }));
+  assert.deepEqual(owners(), [['owner', [200, 201]]]);
 });

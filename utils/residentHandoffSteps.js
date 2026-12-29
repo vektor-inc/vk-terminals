@@ -116,7 +116,7 @@ function retryScreenDecision(snapshot, currentScreen, checkedAt) {
  * @param {number} context.maxFailures 起動の失敗の上限
  * @param {(agent: object) => string} [context.definitionHash] 定義の内容の識別値（復元した候補の起動票と、いまの定義を照合する）
  */
-function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryAccess = null, turns, restartHold = () => null }) {
+function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryAccess = null, turns, restartHold = () => null, mayHaveStarted = () => false }) {
   const eligible = entry => !!entry.desired && !entry.record.stopped && !!entry.record.termId && entry.record.status === 'running'
     && entry.liveConfirmed === true && !entry.needsRestart && entry.record.failures < maxFailures && !entry.restorePending;
   const human = {
@@ -274,6 +274,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   function confirm(entry, handoff) {
     const saved = commit(entry, next => {
       next.conversationId = handoff.candidateId;
+      const folder = deps.candidateFolder?.(entry.record, handoff.candidateToken); // 会話とフォルダは、組で書き換える。
+      if (folder) next.cwd = folder;
       delete next.handoff;
       clearOutcomeKeys(next);
       next.handoffNotice = 'done';
@@ -314,8 +316,17 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     return end(entry, { notice: 'failed', failed: true, discarded: 'clear' }); // 候補の CLI はこのペインから外れた。
   }
 
+  // 元の会話へ戻す途中で定義のエンジンが変わった復旧は、生存確認の結果で確定させる前に取りやめる（引き継ぎの失敗に数えない）。
+  // 切り替える前の会話の控えは、通常の切り替えの終了の直前の確認が残す。取りやめを保存できなければ false（次の周期でやり直す）。
+  function abortOnEngineChange(entry) {
+    if (!entry.record.handoff?.rollback || !entry.desired || entry.desired.engine === entry.record.engine) return true;
+    entry.abortPending = true;
+    return flushAbort(entry);
+  }
+
   // 固定の根拠だった CLI（候補・終了中・戻している途中）が終了したと、生存確認で確かめた。固定を解く。保存に失敗したら固定を続け、次の周期でやり直す。
   function confirmCliGone(entry) {
+    if (!abortOnEngineChange(entry)) return false;
     if (!hasPinFacts(entry.record)) return false;
     const handoff = entry.record.handoff;
     const wasHandoff = handoff?.phase === 'switching' && (!!handoff.candidateToken || handoff.rollback === true);
@@ -327,6 +338,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
 
   // 生存確認が「生きている」だった CLI が、元の会話を開き直した起動票のものなら、復旧を終える（復元したペインも同じ判定）。
   function onLiveConfirmed(entry) {
+    if (!abortOnEngineChange(entry)) return false;
     const handoff = entry.record.handoff;
     if (!handoff?.rollback || !handoff.rollbackToken || entry.token !== handoff.rollbackToken) return false;
     return finishRollback(entry);
@@ -335,6 +347,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   async function begin(entry) {
     const record = entry.record;
     if (entry.sendLock || pinned(entry)) return false; // 文を送っている最中（スマートフォンの送信を含む）・取りやめた候補が残っている間は始めない。
+    // 定義の変更の反映を待つ間は、始めない（起動し直しを先に済ませる）。
+    if (typeof definitionHash === 'function' && record.definitionHash !== definitionHash(entry.desired)) return false;
     if (record.handoffRequestPending) return false; // 前回の依頼が入力欄に残っているか確認できていない。利用者が確かめるまで、自動では始めない。
     if ((record.handoffFailures || 0) >= policy.MAX_HANDOFF_FAILURES) return false;
     if (!record.handoffHalted) {
@@ -459,7 +473,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
         // 候補を保存できたときだけ終了へ進む（保存に失敗したら、旧 CLI を終了しない）。
         const saved = commit(entry, next => { next.handoff = { ...next.handoff, candidateToken: token, ...(candidateDefinitionHash ? { candidateDefinitionHash } : {}), ...(entry.token ? { terminatingToken: entry.token } : {}), ...(candidateId ? { candidateId } : {}) }; });
         if (!saved) { run.saveFailed = true; return false; }
-        run.stopBegun = true; // ここから先は、旧 CLI が終了したか分からない（終了シグナルを送ったかもしれない）。
+        run.candidateSaved = true; // 終了の段階を書かない起動の失敗だけで使う。
         publishSafe(entry); // 終了へ進むことが確定した。ここで初めて、画面の欄を開いてフォーカスを移す（旧 CLI を終了するまで、端末の入力経路は変えない）。
         return true; // この時点から入力を止める（isHolding）。
       } };
@@ -468,10 +482,12 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     // 外部指定の入力待ち・裏の作業が始まったときも、画面の照合の不一致と同じく、要点の確認へ戻してやり直す。
     const screenCurrent = () => { const ok = isScreenCurrent(record.termId, snapshot) && !restartHold(record.termId); if (!ok) run.screenMismatch = true; return ok; };
     const status = await start(entry, true, screenCurrent, run);
+    // 旧 CLI へ終了の指示を送ったか、終了させた。
+    const stopSent = run.stage === 'unconfirmed' || run.stage === 'confirmed' || (run.stage === null && run.candidateSaved === true);
     if (record.handoff?.requestId !== handoff.requestId) {
       // 起動の途中で編集・停止が届いて取りやめられた。起動してしまった新しい会話は使わず、元の会話を開き直す（元の会話の ID は変えていない）。
       if (status === 'ok') { addDiscardedToken(record, entry.token); entry.needsRestart = true; publishSafe(entry); }
-      else if (run.stopBegun && !entry.needsRestart && entry.record.termId) {
+      else if (stopSent && !entry.needsRestart && entry.record.termId) {
         // 終了シグナルを送ったかもしれない（終了不明）。旧 CLI が終了中かもしれないため、入力は固定したまま、元の会話で開き直す。
         entry.needsRestart = true;
         publishSafe(entry);
@@ -483,18 +499,20 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       }
       return true;
     }
+    if (status === 'exhausted') return end(entry, { notice: 'failed', failed: true }); // 元の起動の失敗で上限に達した。代わりは起動しない。
     if (status === 'ok') {
       run.launched = true;
       run.launchedAt = now();
       publishSafe(entry);
       return true;
     }
-    if (status === 'failed') {
-      // 新しい会話が起動しなかった。起動の失敗の回数には数えない。旧 CLI を終了したあとなら、元の会話を開き直して確かめるまで戻し続ける。
-      // 終了を確認できた（needsRestart）か、終了シグナルを送ったかもしれない（stopBegun。終了不明）なら、元の会話を開き直して確かめるまで戻し続ける（固定したまま）。
-      if (entry.needsRestart || run.stopBegun) { if (entry.record.termId) entry.needsRestart = true; return beginRollback(entry); }
-      return end(entry, { notice: 'failed', failed: true });
+    // 新しい会話が起動しなかった。起動の失敗の回数には数えない。
+    // 旧 CLI の終了を確かめた（そのあとの取りやめを含む）・終了の指示を送って確かめられていないときは、元の会話を開き直して確かめるまで戻し続ける（固定したまま）。
+    if (run.action?.handoff === 'rollback' || (status === 'failed' && run.stage === null && (entry.needsRestart || run.candidateSaved))) {
+      if (entry.record.termId) entry.needsRestart = true;
+      return beginRollback(entry);
     }
+    if (status === 'failed') return end(entry, { notice: 'failed', failed: true });
     if (run.saveFailed || run.timedOut) return end(entry, { notice: 'failed', failed: true }); // 状態を保存できなかった・期限を過ぎた。旧 CLI は終了していない。
     if (!entry.handoffCancel && !(mark !== null && human.changed(record.termId, mark))) {
       if (!run.screenMismatch) return end(entry, { notice: null, backoff: true }); // 画面の照合の不一致ではない理由で起動しなかった。繰り返さず、元の会話を続ける。
@@ -604,6 +622,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     const handoff = record.handoff;
     if (!handoff || entry.handoffRun) return false;
     if (handoff.phase === 'summarizing') { end(entry, { notice: null }); return true; }
+    // 元の会話へ戻す途中で定義のエンジンが変わった。復旧はやめ、通常の切り替えへ渡す。
+    if (handoff.rollback && entry.desired.engine !== record.engine) return abortOnEngineChange(entry) ? true : 'wait';
     if (handoff.rollback) {
       // 元の会話を開き直す途中で終わった。開き直した CLI を復元したペインは、生存確認で復旧を終える。候補の CLI が残っているペインは、使わずに元の会話で起動し直す。
       if (record.termId && handoff.rollbackToken && entry.token === handoff.rollbackToken) return false;
@@ -611,7 +631,9 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       return false;
     }
     const revision = entry.revision;
-    if (!handoff.candidateToken) { end(entry, { notice: null }); return true; } // 旧 CLI を終了する前に止まった。元の会話はそのまま。
+    // 旧 CLI を終了する前に止まった（候補が無いか、旧 CLI へ指示を送っていない）。元の会話はそのまま。
+    const unsent = !!entry.token && entry.token === handoff.terminatingToken && !mayHaveStarted(entry.token);
+    if (!handoff.candidateToken || unsent) { end(entry, { notice: null }); return true; }
     const retained = !!record.termId && entry.token === handoff.candidateToken; // 候補の CLI が動いているペインを復元した。
     const stale = () => !entry.desired || entry.revision !== revision || record.handoff?.requestId !== handoff.requestId;
     // 候補を起動してから定義が編集されていたら（編集の取りやめを保存できないまま再起動した）、ペインの有無によらず、確定せず、取りやめを保存して元の会話へ戻す。
@@ -718,7 +740,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     const candidateToken = handoff?.phase === 'switching' ? handoff.candidateToken : null;
     const saved = commit(entry, next => {
       if (candidateToken) addDiscardedToken(next, candidateToken);
-      if (candidateToken && handoff.terminatingToken) addDiscardedToken(next, handoff.terminatingToken); // 終了を始めた旧 CLI（終了したか分からない）も、確かめるまで固定の根拠に残す。
+      if (candidateToken && handoff.terminatingToken && mayHaveStarted(handoff.terminatingToken)) addDiscardedToken(next, handoff.terminatingToken); // 終了を始めた旧 CLI（終了したか分からない）も、確かめるまで固定の根拠に残す。
       delete next.handoff;
       clearOutcomeKeys(next);
     });
@@ -795,6 +817,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
      * 段階 2/2 の新しい会話が終わったなら、起動の失敗に数えず元の会話へ戻して true を返す。元の会話を開き直す途中で終わったなら通常の失敗（false）。
      */
     onLiveFailed(entry) {
+      if (!abortOnEngineChange(entry)) return 'deferred';
       const handoff = entry.record.handoff;
       if (!handoff) return false;
       if (handoff.phase === 'summarizing') { end(entry, { notice: null }); return false; }
@@ -819,7 +842,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       const handoff = candidate.handoff;
       if (handoff?.phase === 'switching' && handoff.candidateToken) {
         addDiscardedToken(candidate, handoff.candidateToken);
-        if (handoff.terminatingToken) addDiscardedToken(candidate, handoff.terminatingToken);
+        if (handoff.terminatingToken && mayHaveStarted(handoff.terminatingToken)) addDiscardedToken(candidate, handoff.terminatingToken);
       }
       delete candidate.handoff;
       if (resume) { delete candidate.handoffFailures; delete candidate.handoffRetryAt; delete candidate.handoffHalted; delete candidate.handoffHaltedId; }

@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createResidentAdapter } = require('../utils/residentAgentAdapter');
 const { createResidentRuntime } = require('../utils/residentAgentRuntime');
+const { createResidentPaneStop, readStopRecords, writeStopRecords } = require('../utils/residentPaneStop');
 const { createResidentFiles, RESTRICTION_VERSION } = require('../utils/residentAgentFiles');
 const { createResidentPaneAccess } = require('../utils/residentPaneAccess');
 const { createResidentRoom } = require('../utils/residentRoom');
@@ -98,24 +99,28 @@ async function app(t, m) {
   t.after(() => access.close());
   await access.ready;
   const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart: LSTART }], [4243, { pid: 4243, ppid: 4242, lstart: LSTART }]]);
-  adapter = createResidentAdapter({ dataDirectory: m.base, files, paneAccess: access, listProcesses: async () => { m.onListProcesses?.(); return (await m.listHook?.(processes)) || m.processes || processes; },
+  // 本体と同じく、終了の指示を始めた印は stops.json に保存し、開き直したアプリが読む。
+  const ledger = createResidentPaneStop({ save: records => writeStopRecords(m.base, records) });
+  ledger.load(readStopRecords(m.base));
+  adapter = createResidentAdapter({ dataDirectory: m.base, files, paneAccess: access, holdPane: id => ledger.track(id, m.panes.get(id)), listProcesses: async () => { m.onListProcesses?.(); return (await m.listHook?.(processes)) || m.processes || processes; },
     listPtys: () => [...m.panes], getPty: id => m.panes.get(id), getStartupDir: () => m.base,
     createPane: async () => {
       m.panes.set('5', { cwd: m.base, isTmuxPane: true, windowId: '@5', residentToken: null, setResidentToken(value) { this.residentToken = value; } });
       return { termId: '5' };
     },
-    shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => { m.onRestoreLifecycle?.(); }, send() {}, stopPane: async id => { m.panes.delete(id); },
-    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate) => {
+    shell: () => '/bin/zsh', executable: process.execPath, restoreLifecycle: async () => { m.onRestoreLifecycle?.(); }, send() {}, stopPane: async id => { if (m.stopPaneFails) throw new Error('cannot stop'); m.panes.delete(id); },
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal) => {
       configure({});
       await m.onRestart?.();
       if (!canRestart()) return 'deferred';
       if (beforeTerminate && beforeTerminate() !== true) return 'deferred';
+      onSignal?.(); // 本体と同じく、終了の指示を送る直前に知らせる。
       await m.onStop?.();
       if (m.stopFails) return false;
       m.restarts += 1; afterStop(); return true;
     } });
   const log = createResidentDeliveryLog(m.base);
-  runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => { if (m.nextRead) { const read = m.nextRead; m.nextRead = null; return read.value; } return m.unreadable ? undefined : m.agent; }, now: () => Date.now() + m.clock,
+  runtime = createResidentRuntime({ files, ...adapter, log, stopMarks: ledger, latestDefinition: () => { if (m.nextRead) { const read = m.nextRead; m.nextRead = null; return read.value; } return m.unreadable ? undefined : m.agent; }, now: () => Date.now() + m.clock,
     restartHold: () => m.hold, screen: async () => { m.onScreen?.(); return screenOf(m.screen); }, isScreenCurrent: () => true,
     handoff: { measure: async () => ({ percent: 1 }), threshold: () => 90, removeSummaries() {}, userInputRevision: () => m.input,
       humanInput: { mark: () => m.ime, changedSince: (id, mark) => m.ime !== mark },
@@ -442,40 +447,68 @@ test('#827 停止の前に起動し直しを延期したときは、道具の受
   assert.equal(second.runtime.paneAccessEpoch(who, { definition: AGENT }), before);
 });
 
-test('#827 停止できず元の CLI が残ったときは、生存を確かめて接続情報を更新してから受け付ける', async t => {
+test('#839 起動し直しで終了を確かめられないときは、回数に数えず、終了をやり直して起動するまで受け付けない', async t => {
   const { m, second } = await waitingToRestart(t);
   const who = whoOf(m);
-  const before = second.runtime.paneAccessEpoch(who, { definition: AGENT });
   m.screen = 'prose';
   m.stopFails = true;
-  await second.runtime.tick();
+  for (let i = 0; i < 4; i++) await second.runtime.tick();
   assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), false);
-  m.screen = 'running'; // 起動し直しを試み直さない周期で、生存を確かめる。
+  const state = second.runtime.states()[0];
+  assert.deepEqual([state.reason, state.failures, m.restarts], ['pane-unconfirmed', 0, 0]);
+  m.stopFails = false;
+  m.screen = 'running'; // やり直しは、画面の入力欄を待たない。
   await second.runtime.tick();
-  const after = second.runtime.paneAccessEpoch(who, { definition: AGENT });
-  assert.ok(Number.isSafeInteger(after) && after !== before);
+  assert.equal(m.restarts, 1);
+  m.startCli();
+  await second.runtime.tick();
   await useAllTools(second);
 });
 
-// 停止できないまま起動し直しの失敗が上限に達した状態を作る。
-async function exhausted(t) {
+test('A8: 終了を確かめられないままアプリを開き直しても、起動し直すまで道具を受け付けない', async t => {
   const { m, second } = await waitingToRestart(t);
-  const who = whoOf(m);
   m.screen = 'prose';
   m.stopFails = true;
-  for (let i = 0; i < 3; i++) await second.runtime.tick();
-  assert.equal(second.runtime.states()[0].status, 'error');
+  await second.runtime.tick();
+  await second.quit();
+  m.screen = 'running';
+  const third = await app(t, m);
+  const who = whoOf(m);
+  await third.runtime.tick();
+  await third.runtime.tick();
+  assert.equal(third.runtime.isPaneAccessAllowed(who, { definition: AGENT }), false);
+  assert.equal((await third.call('list_panes')).isError, true, '接続情報を再発行しない');
+  m.stopFails = false;
+  await third.runtime.tick();
+  assert.equal(m.restarts, 1);
+  m.startCli();
+  await third.runtime.tick();
+  await useAllTools(third);
+});
+
+// 停止に失敗したあと「再開」して、同じ CLI のまま受け付けを保留している状態を作る。
+async function held(t) {
+  const { m, second } = await waitingToRestart(t);
+  const who = whoOf(m);
+  m.screen = 'running'; // 起動し直しは見送る。
+  m.stopPaneFails = true;
+  await assert.rejects(second.runtime.stop('one'));
+  m.stopPaneFails = false;
+  await second.runtime.resume('one');
   assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), false);
   return { m, second, who };
 }
 
-test('#827 失敗が上限に達しても、同じ CLI の生存を確かめたら保留を解き、回数と異常の表示は保つ', async t => {
-  const { m, second, who } = await exhausted(t);
+test('#827 停止できず元の CLI が残ったときは、生存を確かめて接続情報を更新してから受け付ける', async t => {
+  const { m, second, who } = await held(t);
+  const accessFile = m.ticket() + '.access';
+  const old = m.ticket() + '.access.old';
+  fs.copyFileSync(accessFile, old);
   await second.runtime.tick();
+  assert.notEqual(second.accessText(), fs.readFileSync(old, 'utf8'), '接続情報は新しい値に置き換わる');
+  assert.equal((await second.call('list_panes', {}, old)).isError, true, '古い接続情報は使えない');
   assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), true);
-  assert.equal((await second.call('list_panes')).isError, false);
-  const state = second.runtime.states()[0];
-  assert.deepEqual([state.status, state.failures], ['error', 3]);
+  await useAllTools(second);
   assert.equal(m.restarts, 0);
 });
 
@@ -496,8 +529,8 @@ const STILL_HELD = {
   'プロセス一覧の取得中に起動結果の持ち主が変わる': m => { m.onListProcesses = () => editResult(m, result => ({ ...result, token: 'other' })); },
 };
 for (const [label, change] of Object.entries(STILL_HELD)) {
-  test(`#827 失敗が上限に達したあと、${label}ときは、保留を解かない`, async t => {
-    const { m, second, who } = await exhausted(t);
+  test(`#827 停止に失敗して再開したあと、${label}ときは、保留を解かない`, async t => {
+    const { m, second, who } = await held(t);
     change(m);
     await second.runtime.tick();
     await second.runtime.tick();
@@ -518,19 +551,13 @@ test('#827 更新前のランナーが書いた起動結果でも、子のコマ
   assert.equal(m.restarts, 0);
 });
 
-test('#827 起動の失敗が上限に達したペインでも、CLI の生存を確かめ、終了していれば道具の受け付けを止める', async t => {
-  const { m, second, who } = await exhausted(t);
+test('#827 受け付けの保留を解いたあとに CLI が終了したら、道具の受け付けを止める', async t => {
+  const { m, second, who } = await held(t);
   await second.runtime.tick();
   assert.equal((await second.call('list_panes')).isError, false);
   m.processes = new Map();
   await second.runtime.tick();
-  await second.runtime.tick();
   assert.equal(second.adapter.paneOf(who), null);
-  assert.equal((await second.call('list_panes')).isError, true);
-  const state = second.runtime.states()[0];
-  assert.deepEqual([state.status, state.failures], ['error', 3]);
-  assert.match(state.error, /自動の起動を止めました/);
-  assert.equal(m.restarts, 0);
 });
 
 test('#827 接続情報を再発行した起動は、起動結果を確かめられない間は道具を受け付けない', async t => {
@@ -594,16 +621,13 @@ for (const [outcome, expected] of Object.entries(BEFORE_LIMIT)) {
   });
 }
 
-// 上限に達したペイン: 受け付けは true の間だけ。自動の起動はせず、異常の表示と失敗の回数は変えない。
+// 受け付けを保留しているペイン: 受け付けは true の間だけ。
 for (const outcome of Object.keys(OUTCOMES)) {
-  test(`#827 再発行した起動で生存確認が ${outcome} のとき（上限に達したあと）`, async t => {
-    const { m, second } = await exhausted(t);
-    await second.runtime.tick();
-    const shown = second.runtime.states()[0].error;
+  test(`#827 再発行した起動で生存確認が ${outcome} のとき（停止に失敗して再開したあと）`, async t => {
+    const { m, second, who } = await held(t);
     await probe(m, outcome, () => second.runtime.tick());
-    assert.equal(!(await second.call('list_panes')).isError, outcome === 'true');
-    const state = second.runtime.states()[0];
-    assert.deepEqual([m.restarts, state.status, state.failures, state.error], [0, 'error', 3, shown]);
+    assert.equal(second.runtime.isPaneAccessAllowed(who, { definition: AGENT }), outcome === 'true');
+    if (['false', 'exited'].includes(outcome)) return; // 終了が分かった起動は、起動し直す。元の持ち主は受け付けない。
     await second.runtime.tick();
     assert.equal((await second.call('list_panes')).isError, false);
   });
@@ -629,9 +653,8 @@ function hideResult(m) {
   return () => fs.writeFileSync(file, saved, { mode: 0o600 });
 }
 
-test('#827 上限に達したペインで起動結果が一時的に見つからなくても、生存を確かめられたら道具を使える', async t => {
-  const { m, second } = await exhausted(t);
-  await second.runtime.tick();
+test('#827 受け付けを保留しているペインで起動結果が一時的に見つからなくても、生存を確かめられたら道具を使える', async t => {
+  const { m, second, who } = await held(t);
   const show = hideResult(m);
   await second.runtime.tick();
   assert.equal((await second.call('list_panes')).isError, true);
@@ -822,9 +845,21 @@ test('#827 再発行していない起動は、起動結果が読めなくても
   const who = whoOf(m);
   const before = first.runtime.paneAccessEpoch(who, { definition: AGENT });
   fs.writeFileSync(m.ticket() + '.result', '{', { mode: 0o600 });
-  assert.equal(first.adapter.paneOf(who), '5');
+  assert.equal(first.adapter.paneOf(who), null);
   assert.equal(first.runtime.paneAccessEpoch(who, { definition: AGENT }), before);
 });
+
+for (const [label, arrange, skip] of [
+  ['まだ書かれていない', file => fs.rmSync(file, { force: true }), false],
+  ['開けない', file => fs.chmodSync(file, 0o000), process.getuid?.() === 0 || process.platform === 'win32'],
+]) {
+  test(`#839: 再発行していない起動は、起動結果が${label}ときは受け付けを変えない`, { skip }, async t => {
+    const { m, first } = await running(t);
+    const who = whoOf(m);
+    arrange(m.ticket() + '.result');
+    assert.equal(first.adapter.paneOf(who), '5');
+  });
+}
 
 // 配達の途中で認可の改訂番号が進んでも、定義の内容が変わっていなければ、配達ログには定義の変更と書かない。
 // 画面へ渡す理由（waitReason）は、どちらの場合も変えない。

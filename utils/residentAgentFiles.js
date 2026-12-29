@@ -33,9 +33,11 @@ function atomicWrite(file, text) {
   }
 }
 
-function readPrivateJson(file, maxBytes = 65536) {
+// onOpen は、ファイルを開けた直後（中身の確認・解析の前）に呼ぶ。
+function readPrivateJson(file, maxBytes = 65536, onOpen = () => {}) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
+    onOpen();
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size > maxBytes || (st.mode & 0o077) || (process.getuid && st.uid !== process.getuid())) throw new Error('unsafe resident launch file');
     const buffer = Buffer.alloc(maxBytes + 1);
@@ -84,6 +86,42 @@ function sanitizeHandoff(value) {
   return out;
 }
 
+// 切り替える前の会話（#839）の任意項目。形が不正なら、記録全体は使い、この項目だけを捨てる。
+function sanitizePreviousConversation(value) {
+  const kept = value.previousConversation;
+  if (!kept || typeof kept !== 'object' || !['claude', 'codex'].includes(kept.engine) || !isValidConversationId(kept.conversationId)
+    || (kept.cwd !== undefined && !isSafePath(kept.cwd))) return {};
+  return { previousConversation: { engine: kept.engine, conversationId: kept.conversationId, ...(kept.cwd ? { cwd: kept.cwd } : {}) } };
+}
+
+// Codex の停止の前に取り直した会話 ID の印。起動結果が staleResultId のままの間は、記録の会話 ID を使う（起動の持ち主のトークンと組）。
+// 形が不正なら、記録全体は使い、この項目だけを捨てる。
+function sanitizeCodexRefresh(value) {
+  const mark = value.codexRefresh;
+  if (!mark || typeof mark !== 'object' || !isValidConversationId(mark.ownerToken)
+    || !(mark.staleResultId === null || isValidConversationId(mark.staleResultId))) return {};
+  return { codexRefresh: { ownerToken: mark.ownerToken, staleResultId: mark.staleResultId } };
+}
+
+// 起動結果の会話 ID が、取り直しより前の値のままか。
+function isStaleResult(record, token, resultId) {
+  const mark = record?.codexRefresh;
+  return !!mark && mark.ownerToken === token && (resultId ?? null) === mark.staleResultId;
+}
+
+/**
+ * 起動の最新の会話 ID を選ぶ。復元・生存確認・消えたペインの回収・停止のすべてで、この関数の規則を使う。
+ * record は記録の会話をその起動に使えないときは null、ticket は起動票、result は起動結果（読めないときは null）。
+ *  - Claude: 起動票の ID（通知で更新する）→ 記録の ID → 起動結果。
+ *  - Codex: 起動結果（取り直しより前の値のままなら使わない）→ 記録の ID。
+ */
+function selectConversationId({ engine, token, record, ticket, result }) {
+  const launched = ticket?.conversationId || ticket?.sessionId || null;
+  if (engine === 'claude') return ticket?.conversationId || record?.conversationId || result?.conversationId || launched;
+  const observed = result && !isStaleResult(record, token, result.conversationId) ? result.conversationId : null;
+  return observed || record?.conversationId || launched;
+}
+
 function validateRecord(value, id) {
   if (!value || value.version !== 1 || value.id !== id || !['claude', 'codex'].includes(value.engine)
     || typeof value.stopped !== 'boolean' || !['starting', 'running', 'stopped', 'error'].includes(value.status)
@@ -97,7 +135,8 @@ function validateRecord(value, id) {
   return { version: 1, id, engine: value.engine, stopped: value.stopped, status: value.status,
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
     ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
-    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizeHandoff(value) };
+    error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(isValidConversationId(value.countedOwnerToken) ? { countedOwnerToken: value.countedOwnerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizePreviousConversation(value), ...sanitizeCodexRefresh(value),
+    ...sanitizeHandoff(value) };
 }
 
 /** 常駐状態と起動指示を、定義ファイルとは別に保存する。 */
@@ -243,4 +282,18 @@ function buildResidentArguments({ engine, model, instructionsFile, conversationI
   return args;
 }
 
-module.exports = { codexPermissionArguments, RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord };
+/** フォルダがあり、そこで CLI を起動できる（入れる）か。 */
+function isEnterableFolder(folder) {
+  try {
+    if (!fs.statSync(folder).isDirectory()) return false;
+    fs.accessSync(folder, fs.constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
+/** 検索で決めた実パスが、いまも同じ実体を指し、そこで CLI を起動できるか。 */
+function isResumableFolder(folder) {
+  try { return isEnterableFolder(folder) && fs.realpathSync(folder) === folder; } catch { return false; }
+}
+
+module.exports = { isResumableFolder, isEnterableFolder, codexPermissionArguments, RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord, isStaleResult, selectConversationId };

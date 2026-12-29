@@ -218,3 +218,162 @@ test('元のパスが通常のファイルでないときは、止まらずす�
   assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: 'conversation could not be handed over' });
   assert.equal(fs.existsSync(path.join(home, 'sessions')), false);
 });
+
+test('#839 A69: たどらないリンクがあって会話を確かめられないときは、呼び出し元へ知らせる（通常の再開の結果は変えない）', { skip: process.platform === 'win32' }, async (t) => {
+  const tmp = makeTmp(t);
+  const cwd = path.join(tmp, 'work');
+  const elsewhere = path.join(tmp, 'elsewhere');
+  fs.mkdirSync(cwd);
+  const claudeConfigDir = path.join(tmp, 'claude');
+  const name = encodeClaudeProjectDirName(cwd);
+  const projectDir = path.join(claudeConfigDir, 'projects', name);
+  const find = async () => {
+    let unreadable = 0;
+    const onUnreadable = () => { unreadable++; };
+    const args = { conversationId: ID, cwd, claudeConfigDir };
+    const result = await locateClaudeConversation({ ...args, onUnreadable });
+    assert.deepEqual(result, await locateClaudeConversation(args), '知らせる先が無くても結果は同じ');
+    return [result.status, unreadable > 0];
+  };
+  fs.mkdirSync(path.join(claudeConfigDir, 'projects'), { recursive: true });
+  assert.deepEqual(await find(), [404, false]);
+  // プロジェクトのフォルダがリンク。
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, `${ID}.jsonl`), '{}\n');
+  fs.symlinkSync(elsewhere, projectDir);
+  assert.deepEqual(await find(), [404, true]);
+  // 会話のファイルがリンク。
+  fs.unlinkSync(projectDir);
+  fs.mkdirSync(projectDir);
+  fs.symlinkSync(path.join(elsewhere, `${ID}.jsonl`), path.join(projectDir, `${ID}.jsonl`));
+  assert.deepEqual(await find(), [404, true]);
+});
+
+test('#839 A69: Codex の日付のフォルダか会話のファイルがリンクなら、見つからないだけにせず知らせる', { skip: process.platform === 'win32' }, async (t) => {
+  const tmp = makeTmp(t);
+  const sessions = path.join(tmp, 'sessions');
+  const elsewhere = path.join(tmp, 'elsewhere');
+  const fileName = `rollout-2026-11-30T00-00-00-${CODEX_ID}.jsonl`;
+  fs.mkdirSync(path.join(sessions, '2026', '11'), { recursive: true });
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, fileName), '{}\n');
+  const find = async () => {
+    let unreadable = 0;
+    assert.equal(await findCodexRollout([sessions], CODEX_ID, () => { unreadable++; }), null);
+    assert.equal(await findCodexRollout([sessions], CODEX_ID), null);
+    return unreadable > 0;
+  };
+  assert.equal(await find(), false);
+  const day = path.join(sessions, '2026', '11', '30');
+  fs.symlinkSync(elsewhere, day);
+  assert.equal(await find(), true);
+  fs.unlinkSync(day);
+  fs.mkdirSync(day);
+  fs.symlinkSync(path.join(elsewhere, fileName), path.join(day, fileName));
+  assert.equal(await find(), true);
+});
+
+test('#839 A69: 会話と関係の無いリンクと切れたリンクは無いものとし、確かめられないリンクは知らせる（Claude）', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const tmp = makeTmp(t);
+  const claudeConfigDir = path.join(tmp, 'claude');
+  const projects = path.join(claudeConfigDir, 'projects');
+  const elsewhere = path.join(tmp, 'elsewhere');
+  fs.mkdirSync(path.join(projects, 'real'), { recursive: true });
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, '22222222-2222-4222-8222-222222222222.jsonl'), '{}\n');
+  const find = async () => {
+    let unreadable = false;
+    await locateClaudeConversation({ conversationId: ID, claudeConfigDir, onUnreadable: () => { unreadable = true; } });
+    return unreadable;
+  };
+  fs.symlinkSync(elsewhere, path.join(projects, 'unrelated'));
+  fs.symlinkSync(path.join(tmp, 'gone'), path.join(projects, 'broken'));
+  fs.symlinkSync(path.join(tmp, 'gone.jsonl'), path.join(projects, 'real', `${ID}.jsonl`));
+  assert.equal(await find(), false);
+  const closed = path.join(tmp, 'closed');
+  fs.mkdirSync(path.join(closed, 'inner'), { recursive: true });
+  fs.symlinkSync(path.join(closed, 'inner'), path.join(projects, 'denied'));
+  fs.chmodSync(closed, 0o000);
+  try { assert.equal(await find(), true); } finally { fs.chmodSync(closed, 0o700); }
+});
+
+test('#839 A69: 会話と関係の無いリンクと切れたリンクは無いものとし、年のフォルダのリンクの先の会話は知らせる（Codex）', { skip: process.platform === 'win32' }, async (t) => {
+  const tmp = makeTmp(t);
+  const sessions = path.join(tmp, 'sessions');
+  const elsewhere = path.join(tmp, 'elsewhere');
+  const day = path.join(elsewhere, '11', '30');
+  fs.mkdirSync(path.join(sessions, '2026', '11'), { recursive: true });
+  fs.mkdirSync(day, { recursive: true });
+  fs.writeFileSync(path.join(day, 'rollout-2026-11-30T00-00-00-22222222-2222-4222-8222-222222222222.jsonl'), '{}\n');
+  const find = async () => {
+    let unreadable = false;
+    assert.equal(await findCodexRollout([sessions], CODEX_ID, () => { unreadable = true; }), null);
+    return unreadable;
+  };
+  fs.symlinkSync(elsewhere, path.join(sessions, '2025'));
+  fs.symlinkSync(day, path.join(sessions, '2026', '11', '29'));
+  fs.symlinkSync(path.join(tmp, 'gone'), path.join(sessions, '2026', '12'));
+  assert.equal(await find(), false);
+  fs.writeFileSync(path.join(day, `rollout-2026-11-30T00-00-00-${CODEX_ID}.jsonl`), '{}\n');
+  assert.equal(await find(), true);
+});
+
+test('#839 A69: リンクの先がファイルでなければ、会話は無いものとする（Claude・Codex）', { skip: process.platform === 'win32' }, async (t) => {
+  const tmp = makeTmp(t);
+  const elsewhere = path.join(tmp, 'elsewhere');
+  const cwd = path.join(tmp, 'work');
+  const claudeConfigDir = path.join(tmp, 'claude');
+  const projectDir = path.join(claudeConfigDir, 'projects', encodeClaudeProjectDirName(cwd));
+  const sessions = path.join(tmp, 'sessions');
+  const day = path.join(sessions, '2026', '11', '30');
+  const fileName = `rollout-2026-11-30T00-00-00-${CODEX_ID}.jsonl`;
+  for (const dir of [cwd, path.join(elsewhere, `${ID}.jsonl`), path.join(elsewhere, fileName), projectDir, day]) fs.mkdirSync(dir, { recursive: true });
+  let unreadable = 0;
+  const onUnreadable = () => { unreadable++; };
+  const claude = () => locateClaudeConversation({ conversationId: ID, cwd, claudeConfigDir, onUnreadable });
+  const link = path.join(projectDir, `${ID}.jsonl`);
+  // 会話のファイル名のリンクがフォルダを指す。
+  fs.symlinkSync(path.join(elsewhere, `${ID}.jsonl`), link);
+  assert.equal((await claude()).status, 404);
+  // 作業フォルダの置き場がリンクで、その中の会話の名前がフォルダ。
+  fs.unlinkSync(link);
+  fs.rmdirSync(projectDir);
+  fs.symlinkSync(elsewhere, projectDir);
+  assert.equal((await claude()).status, 404);
+  fs.symlinkSync(path.join(elsewhere, fileName), path.join(day, fileName));
+  assert.equal(await findCodexRollout([sessions], CODEX_ID, onUnreadable), null);
+  fs.unlinkSync(path.join(day, fileName));
+  fs.rmdirSync(day);
+  fs.symlinkSync(elsewhere, day);
+  assert.equal(await findCodexRollout([sessions], CODEX_ID, onUnreadable), null);
+  assert.equal(unreadable, 0);
+});
+
+test('#839 A75: 作業フォルダの置き場の会話を確かめられない間は、別の置き場の会話があっても作業フォルダ違いとしない', { skip: process.platform === 'win32' }, async (t) => {
+  const tmp = makeTmp(t);
+  const cwd = path.join(tmp, 'work');
+  const elsewhere = path.join(tmp, 'elsewhere');
+  const claudeConfigDir = path.join(tmp, 'claude');
+  const projects = path.join(claudeConfigDir, 'projects');
+  const projectDir = path.join(projects, encodeClaudeProjectDirName(cwd));
+  for (const dir of [cwd, elsewhere, path.join(projects, 'other')]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(projects, 'other', `${ID}.jsonl`), '{}\n');
+  fs.writeFileSync(path.join(elsewhere, `${ID}.jsonl`), '{}\n');
+  const args = { conversationId: ID, cwd, claudeConfigDir };
+  const find = async () => {
+    let unreadable = 0;
+    const { status } = await locateClaudeConversation({ ...args, onUnreadable: () => { unreadable++; } });
+    assert.equal((await locateClaudeConversation(args)).status, 409, '知らせる先が無い呼び出しの結果は変えない');
+    return [status, unreadable > 0];
+  };
+  assert.deepEqual(await find(), [409, false]);
+  // 無関係なリンクの先に会話があっても、作業フォルダ違いは確定している。
+  fs.symlinkSync(elsewhere, path.join(projects, 'linked'));
+  assert.deepEqual(await find(), [409, true]);
+  fs.symlinkSync(elsewhere, projectDir);
+  assert.deepEqual(await find(), [404, true]);
+  fs.unlinkSync(projectDir);
+  fs.mkdirSync(projectDir);
+  fs.symlinkSync(path.join(elsewhere, `${ID}.jsonl`), path.join(projectDir, `${ID}.jsonl`));
+  assert.deepEqual(await find(), [404, true]);
+});

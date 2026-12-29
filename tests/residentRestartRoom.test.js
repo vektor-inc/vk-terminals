@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createResidentAdapter } = require('../utils/residentAgentAdapter');
 const { createResidentRuntime } = require('../utils/residentAgentRuntime');
+const { createResidentPaneStop, readStopRecords, writeStopRecords } = require('../utils/residentPaneStop');
 const { createResidentFiles, RESTRICTION_VERSION } = require('../utils/residentAgentFiles');
 const { createResidentPaneAccess } = require('../utils/residentPaneAccess');
 const { createResidentRoom } = require('../utils/residentRoom');
@@ -98,7 +99,10 @@ async function app(t, m) {
   t.after(() => access.close());
   await access.ready;
   const processes = new Map([[4242, { pid: 4242, ppid: 1, lstart: LSTART }], [4243, { pid: 4243, ppid: 4242, lstart: LSTART }]]);
-  adapter = createResidentAdapter({ dataDirectory: m.base, files, paneAccess: access, listProcesses: async () => { m.onListProcesses?.(); return (await m.listHook?.(processes)) || m.processes || processes; },
+  // 本体と同じく、終了の指示を始めた印は stops.json に保存し、開き直したアプリが読む。
+  const ledger = createResidentPaneStop({ save: records => writeStopRecords(m.base, records) });
+  ledger.load(readStopRecords(m.base));
+  adapter = createResidentAdapter({ dataDirectory: m.base, files, paneAccess: access, holdPane: id => ledger.track(id, m.panes.get(id)), listProcesses: async () => { m.onListProcesses?.(); return (await m.listHook?.(processes)) || m.processes || processes; },
     listPtys: () => [...m.panes], getPty: id => m.panes.get(id), getStartupDir: () => m.base,
     createPane: async () => {
       m.panes.set('5', { cwd: m.base, isTmuxPane: true, windowId: '@5', residentToken: null, setResidentToken(value) { this.residentToken = value; } });
@@ -116,7 +120,7 @@ async function app(t, m) {
       m.restarts += 1; afterStop(); return true;
     } });
   const log = createResidentDeliveryLog(m.base);
-  runtime = createResidentRuntime({ files, ...adapter, log, latestDefinition: () => { if (m.nextRead) { const read = m.nextRead; m.nextRead = null; return read.value; } return m.unreadable ? undefined : m.agent; }, now: () => Date.now() + m.clock,
+  runtime = createResidentRuntime({ files, ...adapter, log, stopMarks: ledger, latestDefinition: () => { if (m.nextRead) { const read = m.nextRead; m.nextRead = null; return read.value; } return m.unreadable ? undefined : m.agent; }, now: () => Date.now() + m.clock,
     restartHold: () => m.hold, screen: async () => { m.onScreen?.(); return screenOf(m.screen); }, isScreenCurrent: () => true,
     handoff: { measure: async () => ({ percent: 1 }), threshold: () => 90, removeSummaries() {}, userInputRevision: () => m.input,
       humanInput: { mark: () => m.ime, changedSince: (id, mark) => m.ime !== mark },

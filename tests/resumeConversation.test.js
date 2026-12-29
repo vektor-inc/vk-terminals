@@ -218,3 +218,57 @@ test('元のパスが通常のファイルでないときは、止まらずす�
   assert.deepEqual(JSON.parse(result.stdout), { ok: false, error: 'conversation could not be handed over' });
   assert.equal(fs.existsSync(path.join(home, 'sessions')), false);
 });
+
+test('#839 A69: たどらないリンクがあって会話を確かめられないときは、呼び出し元へ知らせる（通常の再開の結果は変えない）', { skip: process.platform === 'win32' }, async (t) => {
+  const tmp = makeTmp(t);
+  const cwd = path.join(tmp, 'work');
+  const elsewhere = path.join(tmp, 'elsewhere');
+  fs.mkdirSync(cwd);
+  const claudeConfigDir = path.join(tmp, 'claude');
+  const name = encodeClaudeProjectDirName(cwd);
+  const projectDir = path.join(claudeConfigDir, 'projects', name);
+  const find = async () => {
+    let unreadable = 0;
+    const onUnreadable = () => { unreadable++; };
+    const args = { conversationId: ID, cwd, claudeConfigDir };
+    const result = await locateClaudeConversation({ ...args, onUnreadable });
+    assert.deepEqual(result, await locateClaudeConversation(args), '知らせる先が無くても結果は同じ');
+    return [result.status, unreadable > 0];
+  };
+  fs.mkdirSync(path.join(claudeConfigDir, 'projects'), { recursive: true });
+  assert.deepEqual(await find(), [404, false]);
+  // プロジェクトのフォルダがリンク。
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, `${ID}.jsonl`), '{}\n');
+  fs.symlinkSync(elsewhere, projectDir);
+  assert.deepEqual(await find(), [404, true]);
+  // 会話のファイルがリンク。
+  fs.unlinkSync(projectDir);
+  fs.mkdirSync(projectDir);
+  fs.symlinkSync(path.join(elsewhere, `${ID}.jsonl`), path.join(projectDir, `${ID}.jsonl`));
+  assert.deepEqual(await find(), [404, true]);
+});
+
+test('#839 A69: Codex の日付のフォルダか会話のファイルがリンクなら、見つからないだけにせず知らせる', { skip: process.platform === 'win32' }, async (t) => {
+  const tmp = makeTmp(t);
+  const sessions = path.join(tmp, 'sessions');
+  const elsewhere = path.join(tmp, 'elsewhere');
+  const fileName = `rollout-2026-11-30T00-00-00-${CODEX_ID}.jsonl`;
+  fs.mkdirSync(path.join(sessions, '2026', '11'), { recursive: true });
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, fileName), '{}\n');
+  const find = async () => {
+    let unreadable = 0;
+    assert.equal(await findCodexRollout([sessions], CODEX_ID, () => { unreadable++; }), null);
+    assert.equal(await findCodexRollout([sessions], CODEX_ID), null);
+    return unreadable > 0;
+  };
+  assert.equal(await find(), false);
+  const day = path.join(sessions, '2026', '11', '30');
+  fs.symlinkSync(elsewhere, day);
+  assert.equal(await find(), true);
+  fs.unlinkSync(day);
+  fs.mkdirSync(day);
+  fs.symlinkSync(path.join(elsewhere, fileName), path.join(day, fileName));
+  assert.equal(await find(), true);
+});

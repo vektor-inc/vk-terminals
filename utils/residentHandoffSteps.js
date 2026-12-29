@@ -116,7 +116,7 @@ function retryScreenDecision(snapshot, currentScreen, checkedAt) {
  * @param {number} context.maxFailures 起動の失敗の上限
  * @param {(agent: object) => string} [context.definitionHash] 定義の内容の識別値（復元した候補の起動票と、いまの定義を照合する）
  */
-function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryAccess = null, turns, restartHold = () => null }) {
+function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures, definitionHash = null, deliveryAccess = null, turns, restartHold = () => null, isStarted = () => false }) {
   const eligible = entry => !!entry.desired && !entry.record.stopped && !!entry.record.termId && entry.record.status === 'running'
     && entry.liveConfirmed === true && !entry.needsRestart && entry.record.failures < maxFailures && !entry.restorePending;
   const human = {
@@ -628,7 +628,9 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       return false;
     }
     const revision = entry.revision;
-    if (!handoff.candidateToken) { end(entry, { notice: null }); return true; } // 旧 CLI を終了する前に止まった。元の会話はそのまま。
+    // 旧 CLI を終了する前に止まった（候補が無いか、旧 CLI へ指示を送っていない）。元の会話はそのまま。
+    const unsent = !!entry.token && entry.token === handoff.terminatingToken && !isStarted(entry.token);
+    if (!handoff.candidateToken || unsent) { end(entry, { notice: null }); return true; }
     const retained = !!record.termId && entry.token === handoff.candidateToken; // 候補の CLI が動いているペインを復元した。
     const stale = () => !entry.desired || entry.revision !== revision || record.handoff?.requestId !== handoff.requestId;
     // 候補を起動してから定義が編集されていたら（編集の取りやめを保存できないまま再起動した）、ペインの有無によらず、確定せず、取りやめを保存して元の会話へ戻す。
@@ -735,7 +737,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
     const candidateToken = handoff?.phase === 'switching' ? handoff.candidateToken : null;
     const saved = commit(entry, next => {
       if (candidateToken) addDiscardedToken(next, candidateToken);
-      if (candidateToken && handoff.terminatingToken) addDiscardedToken(next, handoff.terminatingToken); // 終了を始めた旧 CLI（終了したか分からない）も、確かめるまで固定の根拠に残す。
+      if (candidateToken && isStarted(handoff.terminatingToken)) addDiscardedToken(next, handoff.terminatingToken); // 終了を始めた旧 CLI（終了したか分からない）も、確かめるまで固定の根拠に残す。
       delete next.handoff;
       clearOutcomeKeys(next);
     });
@@ -837,7 +839,7 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
       const handoff = candidate.handoff;
       if (handoff?.phase === 'switching' && handoff.candidateToken) {
         addDiscardedToken(candidate, handoff.candidateToken);
-        if (handoff.terminatingToken) addDiscardedToken(candidate, handoff.terminatingToken);
+        if (isStarted(handoff.terminatingToken)) addDiscardedToken(candidate, handoff.terminatingToken);
       }
       delete candidate.handoff;
       if (resume) { delete candidate.handoffFailures; delete candidate.handoffRetryAt; delete candidate.handoffHalted; delete candidate.handoffHaltedId; }

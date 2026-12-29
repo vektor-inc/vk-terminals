@@ -59,6 +59,8 @@ function reportUnreadable(error, onUnreadable) {
 async function isRegularFile(filePath, onUnreadable) {
   try {
     const st = await fs.promises.lstat(filePath);
+    // リンクはたどらない。調べなかったことは、読めないとして知らせる。
+    if (st.isSymbolicLink()) onUnreadable?.();
     return st.isFile() && !st.isSymbolicLink();
   } catch (error) {
     reportUnreadable(error, onUnreadable);
@@ -84,6 +86,7 @@ async function locateClaudeConversation({ conversationId, cwd, claudeConfigDir, 
     reportUnreadable(error, onUnreadable);
     return { ok: false, status: 404, error: 'conversation not found' };
   }
+  if (entries.some((entry) => entry.isSymbolicLink())) onUnreadable?.();
   const projectDirNames = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
   const holders = [];
   for (const name of projectDirNames) {
@@ -112,6 +115,7 @@ async function findCodexRollout(sessionsDirs, conversationId, onUnreadable) {
   const listNames = async (dir, test, wantDirectory) => {
     try {
       const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      if (entries.some((entry) => entry.isSymbolicLink() && test.test(entry.name))) onUnreadable?.();
       return entries
         .filter((entry) => (wantDirectory ? entry.isDirectory() : entry.isFile()) && test.test(entry.name))
         .map((entry) => entry.name)

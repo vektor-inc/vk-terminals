@@ -180,6 +180,7 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
 // 終了の指示（プロセスへのシグナル・tmux の kill-pane・ペインの終了）を呼ぶ直前に、段階を進める。
 function markSignaled(termination) {
+  if (!termination.signaled) termination.onSignal?.();
   termination.signaled = true;
   if (termination.stage === 'before-signal') termination.stage = 'unconfirmed';
 }
@@ -409,7 +410,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // 調べるトークンは、記録・起動票の名前・起動票の previousToken から集め、起動票を読めるかに関係なく、すべて tmux を確かめる。
   async function restoreUnlisted(record) {
     const handoff = record.handoff || {};
-    const tokens = new Set([record.ownerToken, record.restartToken, handoff.candidateToken, handoff.terminatingToken, handoff.rollbackToken,
+    const tokens = new Set([record.ownerToken, handoff.candidateToken, handoff.terminatingToken, handoff.rollbackToken,
       ...(record.discardedTokens || []), ...ticketTokens(record.id)].filter(isValidConversationId));
     let unreadable = null; // 起動票の失敗。調べるトークンを揃えられたと言えない。起動結果の読み取りの失敗は、ここに含めない。
     // 一覧から外れたまま tmux に残っているペインは、定義を削除したときに通常のペインへ戻せるよう、所有権だけ登録する。

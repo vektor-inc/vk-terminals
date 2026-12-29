@@ -254,7 +254,11 @@ test('Codex が見つからない場合は CLI の案内を保つ', async () => 
 const FAKE_RESUME_CLI = `#!/usr/bin/env node
 const fs = require('node:fs');
 const dir = process.env.FAKE_DIR;
-const vanish = () => { if (process.env.VANISH === '1') fs.rmSync(dir + '/work', { recursive: true, force: true }); };
+const vanish = () => {
+  if (process.env.VANISH === '1') fs.rmSync(dir + '/work', { recursive: true, force: true });
+  // 'link' は、フォルダを移し、同じ場所に移し先へのリンクを置く。
+  if (process.env.VANISH === 'link' && !fs.lstatSync(dir + '/work').isSymbolicLink()) { fs.renameSync(dir + '/work', dir + '/moved'); fs.symlinkSync(dir + '/moved', dir + '/work'); }
+};
 const args = process.argv.slice(2);
 if (args[0] === '--help') { vanish(); process.stdout.write('--system-prompt-snapshot'); }
 else if (args[0] === 'app-server') {
@@ -271,7 +275,7 @@ else if (args[0] === 'app-server') {
 } else fs.writeFileSync(dir + '/main.json', JSON.stringify({ cwd: process.cwd(), command: process.argv[1], path: process.env.PATH }));
 `;
 
-async function launchResume(t, { engine, install, searchPath, vanish = false, resume = true, linked = false }) {
+async function launchResume(t, { engine, install, searchPath, vanish = false, resume = true, linked = false, movedBefore = false }) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-resume-cli-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const folder = path.join(dir, 'work');
@@ -290,8 +294,9 @@ async function launchResume(t, { engine, install, searchPath, vanish = false, re
   const file = path.join(dir, 'launch.json');
   fs.writeFileSync(file, JSON.stringify({ engine, model: engine === 'codex' ? 'gpt-5.4' : '', instructionsFile: path.join(dir, 'role.md'), token: UUID, conversationId: null, sessionId: engine === 'claude' ? UUID : null, resumeFolder: resume ? folder : undefined }), { mode: 0o600 });
   fs.writeFileSync(path.join(dir, 'role.md'), 'role');
+  if (movedBefore) { fs.renameSync(folder, path.join(dir, 'moved')); fs.symlinkSync(path.join(dir, 'moved'), folder); }
   const PATH = [...(searchPath === undefined ? [path.join(dir, 'bin')] : [searchPath.replace('@BIN@', path.join(dir, 'bin'))]), path.dirname(process.execPath)].join(path.delimiter);
-  const child = spawn(process.execPath, [RUNNER, file], { cwd: resume ? dir : folder, env: { ...process.env, PATH, FAKE_DIR: dir, VANISH: vanish ? '1' : '' }, stdio: 'ignore' });
+  const child = spawn(process.execPath, [RUNNER, file], { cwd: resume ? dir : folder, env: { ...process.env, PATH, FAKE_DIR: dir, VANISH: vanish === 'link' ? 'link' : vanish ? '1' : '' }, stdio: 'ignore' });
   t.after(() => child.kill('SIGKILL'));
   await new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve); });
   let main = null;
@@ -324,4 +329,14 @@ for (const engine of ['claude', 'codex']) {
     assert.equal(main, null);
     assert.equal(result.reason, 'launch-failed');
   });
+}
+
+for (const engine of ['claude', 'codex']) {
+  for (const [when, options] of [['起動の前', { movedBefore: true }], ['起動前の確認を待つ間', { vanish: 'link' }]]) {
+    test(`#839 A65: ${when}に控えのフォルダが別の実パスへ向いたら、${engine} を起動せず launch-failed にする`, { skip: process.platform === 'win32' }, async t => {
+      const { main, result } = await launchResume(t, { engine, install: 'outside', ...options });
+      assert.equal(main, null);
+      assert.equal(result.reason, 'launch-failed');
+    });
+  }
 }

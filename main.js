@@ -115,7 +115,6 @@ const { residentError } = require('./utils/residentAgentErrors');
 const residentPaneStop = require('./utils/residentPaneStop').createResidentPaneStop({
   processStartedAt: async (pid, { signal }) => parseProcessTable(await listProcessesForRestart(signal)).startedAtByPid.get(pid),
   save: records => require('./utils/residentPaneStop').writeStopRecords(DATA_DIR, records),
-  committed: token => residentRuntime?.stopStarted(token) === true,
 });
 const residentPaneHandover = require('./utils/residentPaneHandover').createResidentPaneHandover({
   getPty: id => ptys.get(id), ledger: residentPaneStop,
@@ -142,9 +141,7 @@ function residentChildStopper(id, guard, onSignal) {
     if (!guard) cancelTracking();
     // 控えのある停止は、起点の起動時刻・追跡する対象・中断のシグナルを受け取る。
     const options = tracked ? { rootStartedAt, ...tracked } : {};
-    // 直前の確認（常駐の記録に終了の開始を保存する）より前に、指示を送る対象を控えへ保存する。
-    const beforeFirstSignal = guard && (() => { tracked?.onPrepare?.(); return guard(); });
-    const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => { cancelTracking(); onSignal?.(); process.kill(target, signal); }, beforeFirstSignal }, options);
+    const stopped = await stopAgentChildren(pid, { platform: process.platform, listProcesses: listProcessesForRestart, killProcess: (target, signal) => { cancelTracking(); onSignal?.(); process.kill(target, signal); }, beforeFirstSignal: guard }, options);
     if (!stopped) throw new Error('Resident process could not be stopped');
     if (stopped === STOP_GUARDED) return 'deferred';
   };
@@ -4513,6 +4510,7 @@ function startResidents() {
   residentRuntime = require('./utils/residentAgentRuntime').createResidentRuntime({
     files, ...residentAdapter,
     abortStopChecks: () => residentPaneStop.abort(),
+    stopMarks: residentPaneStop,
     latestDefinition: latestResidentDefinition,
     log: residentDeliveryLog,
     // 端末の出力を伴わずに変わる状態は、本体の最新の値で、CLI を終了する直前にも確かめる。

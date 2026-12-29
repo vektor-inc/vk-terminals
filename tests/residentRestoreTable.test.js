@@ -51,7 +51,7 @@ function fixture(t, { o = 'valid', c = 'valid', r = 'missing', owner = 'C', reco
   // 確認済みの所有者がいるペイン（未確認の印は数えない）。
   const ownerPane = token => adapter.paneOf({ residentId: 'one', ownerToken: token });
   return { adapter, panes, hidden, pending, tokenSets, revoked, tracked, ownerPane, snapshot, file,
-    record: { id: 'one', engine: 'claude', termId: '5', ownerToken: record === 'none' ? undefined : record, restartToken: O } };
+    record: { id: 'one', engine: 'claude', termId: '5', ownerToken: record === 'none' ? undefined : record } };
 }
 
 /**
@@ -64,11 +64,13 @@ function fixture(t, { o = 'valid', c = 'valid', r = 'missing', owner = 'C', reco
  *   skip : 起きない組み合わせ（C を消すのは、持ち主を O へ戻したあと）
  */
 function expected({ o, c, r, owner, record }) {
+  // 記録が新しい持ち主で、元の起動票も無い（新しい起動票から元のトークンも分からない）のは、起動し直しに成功したあとだけで、元のペインは残らない。
+  if (['O', 'unlisted-O'].includes(owner) && record === C && o === 'missing' && c !== 'valid') return 'skip';
   if (owner === 'unlisted-O') return 'hold';
   if (owner === 'unlisted-C') return c === 'missing' && record !== C ? 'skip' : 'hold';
   if (owner === 'none') {
     const unreadable = o === 'bad' || c === 'bad'; // 起動票だけ。起動結果が読めなくても、ペインがすべて無ければ引き継ぐペインは無い。
-    const single = record !== C && c === 'missing'; // トークンが 1 つだけで、切り替えの途中ではない。
+    const single = record === C ? o === 'missing' : c === 'missing'; // トークンが 1 つだけで、切り替えの途中ではない。
     return unreadable && !single ? 'hold' : 'new';
   }
   if (owner === 'O') return o === 'valid' ? 'O' : 'hold';
@@ -122,7 +124,6 @@ for (const owner of ['O', 'C', 'none', 'unlisted-O', 'unlisted-C']) {
 
 test('A3: 記録に持ち主が無くても、起動票の名前のトークンで一覧外のペインを探す', async t => {
   const f = fixture(t, { c: 'missing', owner: 'unlisted-O', record: 'none' });
-  delete f.record.restartToken;
   await assert.rejects(f.adapter.restore(f.record), error => error.matchedToken === O);
 });
 

@@ -3,6 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createResidentRuntime, definitionHash, MAX_FAILURES } = require('../utils/residentAgentRuntime');
+const { createResidentPaneStop } = require('../utils/residentPaneStop');
 const { MAX_HANDOFF_FAILURES, VISIBLE_QUIET_MS, SUMMARY_TIMEOUT_MS, CONFIRM_TIMEOUT_MS } = require('../utils/residentHandoffPolicy');
 
 const ORIGINAL = '11111111-1111-4111-8111-111111111111';
@@ -2241,7 +2242,9 @@ for (const [label, probe, held] of [
 
 test('A8: 引き継ぎで終了を始めた CLI を復元したら、復旧が新しい起動を採用するまで道具を保留する', async () => {
   const OLD = '88888888-8888-4888-8888-888888888888';
-  const f = fixture({ stored: switchingRecord({ terminatingToken: OLD }), overrides: { restore: async () => ({ token: OLD, termId: '1', engine: 'claude', conversationId: ORIGINAL, definitionHash: definitionHash(agent()), cwd: '/tmp' }) } });
+  const stopMarks = createResidentPaneStop();
+  stopMarks.markStarted('1', OLD); // 旧 CLI へ終了の指示を始めた印。
+  const f = fixture({ stored: switchingRecord({ terminatingToken: OLD }), overrides: { stopMarks, restore: async () => ({ token: OLD, termId: '1', engine: 'claude', conversationId: ORIGINAL, definitionHash: definitionHash(agent()), cwd: '/tmp' }) } });
   const allowed = options => f.runtime.isPaneAccessAllowed({ residentId: 'one', ownerToken: OLD, termId: '1' }, options);
   f.state.seen = 'reading';
   f.state.percent = 10;

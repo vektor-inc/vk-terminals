@@ -136,8 +136,7 @@ function validateRecord(value, id) {
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
     ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
     error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizePreviousConversation(value), ...sanitizeCodexRefresh(value),
-    // 起動し直しを始めた旧起動のトークン（#839）。起動し直しが済むまで、アプリを開き直しても起動し直しと道具の保留を引き継ぐ。
-    ...(isValidConversationId(value.restartToken) ? { restartToken: value.restartToken } : {}), ...sanitizeHandoff(value) };
+    ...sanitizeHandoff(value) };
 }
 
 /** 常駐状態と起動指示を、定義ファイルとは別に保存する。 */
@@ -292,4 +291,9 @@ function isEnterableFolder(folder) {
   } catch { return false; }
 }
 
-module.exports = { isEnterableFolder, codexPermissionArguments, RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord, isStaleResult, selectConversationId };
+/** 検索で決めた実パスが、いまも同じ実体を指し、そこで CLI を起動できるか。 */
+function isResumableFolder(folder) {
+  try { return isEnterableFolder(folder) && fs.realpathSync(folder) === folder; } catch { return false; }
+}
+
+module.exports = { isResumableFolder, isEnterableFolder, codexPermissionArguments, RESTRICTION_VERSION, agentKey, createResidentFiles, buildResidentArguments, atomicWrite, privateDirectory, readPrivateJson, validateRecord, isStaleResult, selectConversationId };

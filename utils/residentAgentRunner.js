@@ -6,7 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { listProcessTable } = require('./agentLifecycle');
 const { residentMessage } = require('./residentAgentErrors');
 const { spawn, execFileSync } = require('node:child_process');
-const { atomicWrite, buildResidentArguments, codexPermissionArguments, isEnterableFolder, readPrivateJson } = require('./residentAgentFiles');
+const { atomicWrite, buildResidentArguments, codexPermissionArguments, isResumableFolder, readPrivateJson } = require('./residentAgentFiles');
 const { isValidConversationId } = require('../renderer/claudeModel');
 
 /**
@@ -291,9 +291,12 @@ async function run(file) {
   // 取り直しは CLI の起動直後から始める。起動前（claude --help・既定モデルの問い合わせ中）に結果ファイルを書くと、
   // 一時的な子プロセス（codex app-server など）がランナーの子として見え、本体の CLI が無いのに生存と判定される。
   const startTime = keepStartTime(state, save);
+  const requireResumeFolder = folder => {
+    if (!isResumableFolder(folder)) throw Object.assign(new Error('Resident resume folder is unavailable'), { reason: 'launch-failed' });
+  };
   // 起動の失敗の理由。控えのフォルダの問題は、CLI が見つからない失敗にせず、再試行できる失敗にする。
   const failureReason = error => {
-    if (config.resumeFolder && !isEnterableFolder(config.resumeFolder)) return 'launch-failed';
+    if (config.resumeFolder && !isResumableFolder(config.resumeFolder)) return 'launch-failed';
     return error.reason || (error.code === 'ENOENT' ? 'cli-missing' : 'launch-failed');
   };
   try {
@@ -301,7 +304,7 @@ async function run(file) {
     // 控えの会話へ戻す起動は、シェルの現在地ではなく、起動票のフォルダで確かめて開く。
     const cwd = config.resumeFolder || process.cwd();
     if (config.resumeFolder) {
-      if (!isEnterableFolder(cwd)) throw Object.assign(new Error('Resident resume folder is unavailable'), { reason: 'launch-failed' });
+      requireResumeFolder(cwd);
       env.PWD = cwd;
     }
     // 事前確認と本体の起動は、ここで 1 回だけ決めた同じ実行ファイルを使う。
@@ -314,6 +317,8 @@ async function run(file) {
     const defaultModel = config.engine === 'claude' ? 'default' : config.conversationId && !config.model ? checked.model : undefined;
     const args = buildResidentArguments({ ...config, supportsSnapshot, defaultModel, permissionProfile });
     save();
+    // 起動前の確認を待つ間に、フォルダの実体が変わっていないかを確かめ直す。
+    if (config.resumeFolder) requireResumeFolder(cwd);
     const child = spawn(command, args, { stdio: 'inherit', env, cwd });
     startTime.start();
     let timer;

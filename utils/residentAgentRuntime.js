@@ -1,6 +1,7 @@
 'use strict';
 const { createHash, randomUUID } = require('node:crypto');
-const { RESTRICTION_VERSION, isEnterableFolder, isStaleResult } = require('./residentAgentFiles');
+const { RESTRICTION_VERSION, isResumableFolder, isStaleResult } = require('./residentAgentFiles');
+const { createResidentPaneStop } = require('./residentPaneStop');
 const { normalize } = require('./residentAgents');
 const { isValidConversationId } = require('../renderer/claudeModel');
 const { residentMessage } = require('./residentAgentErrors');
@@ -59,7 +60,7 @@ function decideStop({ stage, reason, entrance }) {
   return action({ needsRestart: stopped, count: !['cancelled', 'screen', 'gate'].includes(reason), takeover: stopped ? 'rollback' : 'count' });
 }
 
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, abortStopChecks = () => {}, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], deferUnlisted = () => {}, readLaunchConversation = () => ({ state: 'missing' }), findResumeFolder = async () => undefined, stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, log = NO_DELIVERY_LOG, restartHold }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, abortStopChecks = () => {}, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], deferUnlisted = () => {}, readLaunchConversation = () => ({ state: 'missing' }), findResumeFolder = async () => undefined, stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, log = NO_DELIVERY_LOG, restartHold, stopMarks = createResidentPaneStop() }) {
   const entries = new Map();
   const turns = createPendingTurns({ now });
   let queue = Promise.resolve();
@@ -123,7 +124,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   }
   // 切り替える前の会話の控えは、画面への通知と states() には出さない。
   function shownRecord(record) {
-    const { previousConversation: _kept, restartToken: _restarting, codexRefresh: _refresh, ...shown } = record;
+    const { previousConversation: _kept, codexRefresh: _refresh, ...shown } = record;
     return shown;
   }
   function view(entry) {
@@ -222,14 +223,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     if (!desired || record.stopped || entry.stopPending || entry.handoffRun || kept?.engine !== desired.engine) return null;
     return desired.engine !== record.engine || kept.conversationId === record.conversationId ? kept : null;
   }
-  // 一覧から外れた起動の終わり方。持ち主のトークンごとに控える。終了の指示を送らずに戻る間は暫定で、起動結果は確定するときに読む。
-  // exempt は、起動の失敗に数えない起動（引き継ぎの候補・引き継ぎで扱う終了）。
+  // 起動の終わり方。持ち主のトークンごとに 1 つだけ控える。起動結果は確定するときに読む。
+  // exempt は、起動の失敗に数えない起動（引き継ぎの候補・引き継ぎで扱う終了）。counted は、失敗に数え終えた起動。
   function noteEnding(entry, token, exempt = false) {
-    if (entry.ending?.token !== token) entry.ending = { token, engine: entry.record.engine, exempt: false, exitReason: null, signaled: false, final: false };
-    if (exempt || isCandidateLaunch(entry, token)) entry.ending.exempt = true;
+    if (entry.ending?.token !== token) entry.ending = { token, engine: entry.record.engine, exempt: false, exitReason: null, signaled: false, final: false, counted: false };
+    if (exempt || entry.record.handoff?.candidateToken === token || isCandidateLaunch(entry, token)) entry.ending.exempt = true;
     return entry.ending;
   }
-  // 最初の終了の指示の直前か、指示を送る相手が無いと確定したときに、起動結果を読んで確定する。確定したら変えない。
+  // 確定するのは、最初の終了の指示を呼ぶ直前（signalEnding）と、指示を送る相手が無いと分かって手放す直前だけ。確定したら変えない。
   function settleEnding(entry) {
     const { record, ending } = entry;
     if (!ending || ending.final || ending.token !== entry.token) return;
@@ -237,10 +238,16 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     ending.exitReason = read.exitReason || null;
     ending.final = true;
   }
+  // 最初の終了の指示を呼ぶ直前。引き継ぎのために止める旧 AI は、ここで失敗に数えないと決まる。
+  function signalEnding(entry, handoff = false) {
+    const ending = noteEnding(entry, entry.token, handoff);
+    settleEnding(entry);
+    ending.signaled = true;
+  }
   // 手放した起動の終わり方を 1 回だけ使う。終了の記録があればその理由で 1 回の失敗、無くて自動で終了の指示を送っていれば（signaled）失敗にしない。
   // いまの定義と違うエンジンの起動は数えない。
-  function countEnding(entry, { engine, exempt, final, exitReason, signaled }) {
-    if (!final || exempt || !entry.desired || entry.record.stopped || entry.desired.engine !== engine) return;
+  function countEnding(entry, { engine, exempt, final, exitReason, signaled, counted }) {
+    if (!final || counted || exempt || !entry.desired || entry.record.stopped || entry.desired.engine !== engine) return;
     const reason = exitReason || (signaled ? null : 'cli-exited');
     if (!reason) return;
     if (['claude-outdated', 'cli-missing'].includes(reason)) entry.record.failures = MAX_FAILURES - 1;
@@ -250,34 +257,31 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 同期で判定と保存を終える。resumeFolder は、会話を検索して決まった、控えの会話を開くフォルダ（固定しないときは無い）。呼んだ側は、戻り値を確かめたら、待ちを挟まず指示を送る。
   // 利用者の停止・定義の削除は確かめずに送る。エンジンを切り替えるときは、引き継ぐ会話 ID を読めて、切り替える前の会話を保存できたときだけ送る。
   // 戻る先の会話の控えがあるのに、そのフォルダを使えない間も送らない（前の停止を終えるだけの回は除く）。
-  // restartToken は、一覧にあるペインで起動し直すときに、起動し直しを始めたこととして同じ 1 回の保存で残す。
+  // 終了の指示を始めた印（stopMarks）は、この関門を通ったあとに呼び出し側が保存する。
   // 戻り値: 'ok'（送ってよい）/ 'folder'（控えのフォルダを使えない）/ 'unreadable'（会話 ID を読めない）/ 'unsaved'（保存できない）。'ok' 以外は、次の調停でやり直す。
-  function passStopGate(entry, { restartToken, resumeFolder } = {}) {
+  function passStopGate(entry, { resumeFolder } = {}) {
     const { record, desired } = entry;
     const switching = !!desired && !record.stopped && desired.engine !== record.engine;
-    if (resumeFolder && desired && !record.stopped && !isEnterableFolder(resumeFolder)) return 'folder';
-    if (!switching && !restartToken) return 'ok';
+    if (resumeFolder && desired && !record.stopped && !isResumableFolder(resumeFolder)) return 'folder';
+    if (!switching) return 'ok';
     const token = entry.token || record.ownerToken;
     const next = { ...record };
-    if (switching) {
-      if (token) {
-        const read = readLaunchConversation({ id: record.id, token, termId: record.termId, engine: record.engine, record });
-        if (read.state === 'unreadable' && !record.conversationId) {
-          entry.unsavedToken = token;
-          return 'unreadable';
-        }
-        // Codex の会話 ID は、次の生存確認の前に起動結果へ書かれていることがある。控える前に取り込む。
-        if (read.conversationId && read.conversationId !== record.conversationId && !isCandidateLaunch(entry, token)) {
-          next.conversationId = read.conversationId; // 保存できるまで、記録には入れない。
-          delete next.codexRefresh;
-        }
+    if (token) {
+      const read = readLaunchConversation({ id: record.id, token, termId: record.termId, engine: record.engine, record });
+      if (read.state === 'unreadable' && !record.conversationId) {
+        entry.unsavedToken = token;
+        return 'unreadable';
       }
-      keepPreviousConversation(next, { engine: record.engine, conversationId: next.conversationId, cwd: record.cwd });
+      // Codex の会話 ID は、次の生存確認の前に起動結果へ書かれていることがある。控える前に取り込む。
+      if (read.conversationId && read.conversationId !== record.conversationId && !isCandidateLaunch(entry, token)) {
+        next.conversationId = read.conversationId; // 保存できるまで、記録には入れない。
+        delete next.codexRefresh;
+      }
     }
-    if (restartToken) next.restartToken = restartToken;
+    keepPreviousConversation(next, { engine: record.engine, conversationId: next.conversationId, cwd: record.cwd });
     try { saveStrict(entry, next); } catch (error) {
       console.error('Resident conversation could not be saved before stop:', error.message);
-      if (switching) entry.unsavedToken = token;
+      entry.unsavedToken = token;
       return 'unsaved';
     }
     Object.assign(record, next);
@@ -296,8 +300,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     entry.stopPending = false;
     entry.lostPane = false;
     delete entry.unsavedToken;
+    stopMarks.clearStarted(entry.token); // ペインは無い。
     entry.record.termId = null; entry.token = null; delete entry.record.ownerToken; // 記録の検証は ownerToken の null を認めないため、項目ごと消す。
-    delete entry.record.restartToken; // 終了を待つ旧 AI のペインは、もう無い。
     delete entry.record.codexRefresh; // 印の持ち主は、もう居ない。
     delete entry.record.discardedTokens; // ペインを片付けた。取りやめた候補の CLI も、もう居ない。
   delete entry.record.discardedGone;
@@ -327,6 +331,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     const gone = lost || read.paneGone;
     if (!gone && !switching && entry.unsavedToken !== token) return true;
     const conversationId = read.conversationId || record.conversationId;
+    console.log("DBG keep", lost, gone, switching, record.engine, read, record.conversationId, (new Error()).stack.split("\n").slice(2,5).join("|"));
     if (read.state === 'unreadable' && switching && !conversationId) {
       entry.unsavedToken = token;
       return record.stopped || !(paneGone || read.paneGone);
@@ -357,7 +362,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     // 失敗には、どの停止の要求・どのペインの停止かを残す（isSameStop）。保存で改訂が進んでも、同じ停止が続いているかを判定する。
     const attempt = { stopCount: entry.record.stopCount, termId: entry.record.termId, token: entry.token };
     // 前のアプリから引き継いだ控え（stopPending）は、終了の指示を始めた配下のため、この回の前から終了を確かめられていない。
-    const termination = { stage: entry.stopPending ? 'unconfirmed' : null, reason: null };
+    const termination = { stage: entry.stopPending ? 'unconfirmed' : null, reason: null, onSignal: () => signalEnding(entry) };
     try {
       // 復元で見つからなかったペインは所有していないため、終了の操作はしない。
       // 所有しているペインは、会話 ID を保存できなくても終了は進め、起動の情報を消すところだけを待つ。
@@ -371,7 +376,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
           const forced = entry.record.stopped || !entry.desired;
           if (!forced && (resumedConversation(entry) !== kept || resume?.state === 'folder-mismatch')) return false;
           if (passStopGate(entry, { resumeFolder: resume?.folder }) !== 'ok') return false;
-          settleEnding(entry); // このあとすぐ、最初の終了の指示を送る。
+          if (!forced) stopMarks.markStarted(entry.record.termId, entry.token); // このあとすぐ、最初の終了の指示を送る。
           return true;
         };
         if (!await stopPane(entry, { ...entry.record, token: entry.token, preserveConversationId: steps?.isDiscarded(entry, entry.token) === true }, termination, gate)) return false;
@@ -385,8 +390,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       }
       if (error && typeof error === 'object') error.residentStop = attempt;
       throw error;
-    } finally {
-      if (termination.signaled && entry.ending?.token === attempt.token) entry.ending.signaled = true;
     }
     clearPane(entry);
     // 停止の完了（停止を求められていて、ペインを片付けた）なら、前回の停止の失敗の理由は残さない。
@@ -432,7 +435,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     let replaced = null; // 書き換える直前の engine と conversationId。
     // 旧 AI の終了がどの段階まで進んだか（stage）と、起動に至らなかった理由（reason）。アダプターと、この中の関門が書く。
     // stage が null のままなら、終了を待つ旧 AI が無い起動。
-    const termination = { stage: null, reason: null };
+    const termination = { stage: null, reason: null, onSignal: () => signalEnding(entry, !!handoffRun) };
     const decide = () => {
       const action = decideStop({ stage: termination.stage, reason: termination.reason, entrance: handoffRun ? 'handoff' : 'switch' });
       if (handoffRun) Object.assign(handoffRun, { action, stage: termination.stage });
@@ -454,20 +457,19 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     const token = randomUUID();
     entry.launchingToken = token;
     const launchedConversation = conversationId;
-    let ending = null; // 一覧から外れたペインを、この起動の準備で終了するときの終わり方。
     // 旧 AI へ最初の終了の指示を送る直前の確認。一覧にあるペイン（beforeTerminate）と、一覧から外れたペイン（beforePaneStop）で同じ順に通す。
-    // false なら何も送らない。unlisted は一覧から外れたペインで、起動し直しの開始の記録と道具の保留は行わない。
+    // false なら何も送らない。unlisted は一覧から外れたペインで、道具の保留は行わない。
+    // 通ったら、最後に終了の指示を始めた印を保存する（保存できなければ例外で、何も送らない）。
     const allowStop = ({ resumeFolder, unlisted = false } = {}) => {
       // 新しいペインでは持ち主がすでにこの起動に切り替わっていて、終了する CLI が無い。
       const stopping = entry.token !== token;
       // 取り消した起動は、旧 AI を終了しない。
       if (!current(entry, revision) || (stopping && entry.token !== before.token)) { termination.reason = 'cancelled'; return false; }
       // 送れないときは終了せず次の周期へ回す（起動の失敗に数えない）。引き継ぎの終了の開始（beforeStop）より前に確かめる。
-      const restartToken = handoffRun || unlisted ? undefined : entry.token;
-      if (stopping && passStopGate(entry, { restartToken, resumeFolder }) !== 'ok') { termination.reason = 'gate'; return false; }
+      if (stopping && passStopGate(entry, { resumeFolder }) !== 'ok') { termination.reason = 'gate'; return false; }
       // 候補が使う定義の指紋も、候補の保存と同じ遷移で残す
       if (handoffRun && handoffRun.beforeStop(token, definitionHash(agent)) !== true) { termination.reason = 'cancelled'; return false; }
-      if (unlisted) settleEnding(entry); // このあとすぐ、最初の終了の指示を送る。
+      if (stopping) stopMarks.markStarted(entry.record.termId, entry.token);
       if (!stopping || unlisted) return true; // 終了する CLI が無い・ペインが一覧に無いため、受け付けは止めない。
       entry.stoppingToken = entry.token;
       entry.accessHold = true; // 停止できず同じ CLI が残ったときは、生存を確かめて接続情報を更新してから受け付ける。
@@ -493,16 +495,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
           return false;
         },
         // 一覧から外れたペインの終了の直前。
-        beforePaneStop: ({ resumeFolder } = {}) => {
-          ending = noteEnding(entry, entry.token, !!handoffRun);
-          return allowStop({ resumeFolder, unlisted: true });
-        },
+        beforePaneStop: ({ resumeFolder } = {}) => allowStop({ resumeFolder, unlisted: true }),
         termination,
-        beforePaneRelease: () => keepLaunchedConversation(entry, { paneGone: true, lost: true }),
+        // 指示を送る相手が無い回も、手放す前に終わり方を控えて確定する。
+        beforePaneRelease: () => { noteEnding(entry, entry.token); return keepLaunchedConversation(entry, { paneGone: true, lost: true }); },
         // 戻り値が false なら、引き継ぐ会話 ID が変わったため、この回は起動しない。
         onPaneReleased: (termId, oldToken) => {
           if (entry.record.termId !== termId || entry.token !== oldToken) return true;
-          if (ending && termination.signaled) ending.signaled = true;
           clearPane(entry);
           const exhausted = entry.record.failures >= MAX_FAILURES; // 手放した起動の失敗で上限に達したら、代わりの起動へ進まない。
           if (!entry.record.stopped && !exhausted) transition(entry, { status: 'starting' }); // この回で代わりのペインを作らない場合も、動作中のまま残さない。
@@ -539,7 +538,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       // 起動したペインは、改訂が変わっていても使う（成功と同じ記録）。
       applyEngine();
       launched = true;
-      delete entry.record.restartToken;
+      stopMarks.clearStarted(before.token); // 新しい起動を採用した。
       entry.restrictionChanged = false;
       entry.record.termId = result.termId;
       // 引き継ぎの新しい会話の ID は候補として handoff に持つ。確定するまで、元の会話の ID は書き換えない。
@@ -582,7 +581,6 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       // 終了の指示の前に終わった回と、終了後の会話の保存を待つ回は、次の周期でやり直す。
       if (termination.stage === 'before-signal' || termination.reason === 'conversation-pending') return 'pre-stop-failed';
     } finally {
-      if (ending && termination.signaled) ending.signaled = true;
       // 停止を始めたあとに元の持ち主へ戻った場合も、生存の確認と接続情報の更新を待つ。
       if (entry.stoppingToken && entry.token === entry.stoppingToken) entry.accessHold = true;
       entry.stoppingToken = null;
@@ -604,7 +602,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     return !!restored && restored.token === token && String(restored.termId) === String(termId) && !!entry.desired && entry.token === token && entry.revision === revision;
   }
   const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
-    turns, restartHold, deliveryAccess }) : null;
+    turns, restartHold, deliveryAccess, isStarted: token => stopMarks.isStarted(token) }) : null;
   function adopt(entry, restored) {
     if (restored.cleanup) retireLater(entry)(restored.cleanup); // 呼び出し側が、記録を保存してから実行する（flushRetired）。
     entry.restrictionChanged = restored.restrictionChanged === true;
@@ -631,12 +629,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     }
     if (discarded && !entry.record.stopped) entry.needsRestart = true; // 取りやめた候補は使わず、元の会話で起動し直す。
     const relaunch = restored.relaunch === true && !entry.record.stopped; // 切り替えの途中の起動票を使わず、元の起動票で引き継いだ。AI は居ないため起動し直す。
-    // 起動し直しを始めたまま終了した旧 AI は、残っていることがある。起動し直すまで、道具の受け付けを保留する。
-    const unfinished = !!entry.record.restartToken && entry.record.restartToken === restored.token;
-    if (!unfinished) delete entry.record.restartToken;
-    // 引き継ぎで終了を始めた旧 CLI を復元したときも同じ。引き継ぎの復旧が新しい起動を採用するまで保留する。
-    const terminating = switching && entry.record.handoff.terminatingToken === restored.token;
-    const held = unfinished || terminating;
+    // 終了の指示を始めたまま終わった旧 AI は、残っていることがある。起動し直すまで、道具の受け付けを保留する。
+    const held = stopMarks.isStarted(restored.token);
     if (held) entry.accessHold = true;
     if (relaunch || held) entry.needsRestart = true;
     steps?.releaseStaleDiscarded(entry);
@@ -931,6 +925,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         entries.set(agent.id, entry);
         publishSafe(entry);
       }
+      stopMarks.settleLegacy([...entries.values()].map(entry => entry.record.handoff?.terminatingToken));
       // 起動時に、記録はあるが定義が無いもの: ペインには触れず（通常のペインのまま残る）、記録と起動票だけを片付ける。定義を読めないときは、ここへ来ない。
       let orphans = [];
       try { orphans = files.list?.() || []; } catch (error) { console.warn('Resident record list:', error.message); }
@@ -1119,16 +1114,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     if (typeof id !== 'string') return null;
     return entries.get(id)?.record || files.read(id);
   }
-  // この起動の終了を始めたことを、常駐の記録に保存してあるか（停止の控えが、指示の直前の保存に失敗しても送ってよいかに使う）。
-  // 利用者の停止・定義の削除の終了は、控えを保存できてから送る。
-  function stopStarted(token) {
-    if (!token) return false;
-    return [...entries.values()].some(({ desired, record }) => !!desired && !record.stopped
-      && (record.restartToken === token || record.handoff?.terminatingToken === token));
-  }
   return {
     reconcile,
-    stopStarted,
     /**
      * ほかのペインの入口（#732）の資格情報を、いま有効にしてよいか。受付時と、処理の途中（本文の受信後・本文の直前・Enter の直前）で共用する。
      * 現在の定義・所有トークン・ペイン・停止の要求（停止の保存から終了の完了・失敗まで）・アプリの終了を、本体の記録で確かめる。
@@ -1191,6 +1178,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
               } else {
                 // 一覧から外れた起動の失敗は、ペインを手放すとき（clearPane）に数え終えている。
                 const counted = !!ending;
+                if (!counted && !handoffConsumed) noteEnding(entry, token).counted = true; // 一覧にある間に数えた起動は、手放すときに数え直さない。
                 transition(entry, { needsRestart: true, reason: counted ? entry.record.reason : '', failures: !counted && live?.permanent && !handoffConsumed ? MAX_FAILURES - 1 : entry.record.failures });
                 if (handoffConsumed || counted) publishSafe(entry); else failed(entry, live?.reason || 'cli-exited');
               }

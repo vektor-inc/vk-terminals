@@ -333,6 +333,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     stopMarks.clearStarted(entry.token || entry.record.ownerToken); // ペインは無い。復元で消失が確定した回は、記録の持ち主の印を消す。
     entry.record.termId = null; entry.token = null; delete entry.record.ownerToken; // 記録の検証は ownerToken の null を認めないため、項目ごと消す。
     delete entry.record.codexRefresh; // 印の持ち主は、もう居ない。
+    // 復元で消えたと確かめた起動の起動票と起動結果は、所有を外したあと、記録を保存してから片付ける。
+    if (entry.lostCleanup) { retireLater(entry)(entry.lostCleanup); delete entry.lostCleanup; }
     delete entry.record.discardedTokens; // ペインを片付けた。取りやめた候補の CLI も、もう居ない。
   delete entry.record.discardedGone;
     if (ending) entry.ending = null;
@@ -408,24 +410,27 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   }
   // 戻り値: 手放しを見送ったら false。
   // 終了の指示の前の失敗で見送り、起動の準備なら 'pre-stop-failed' になる回は、deferral.outcome に同じ値を入れる。
-  async function release(entry, deferral = {}) {
+  // userStop は、利用者の停止として始めた終了。途中で「再開」を受け付けても変えない。関門と終了を始めた印を通さず、手放す起動を失敗に数えない。
+  async function release(entry, deferral = {}, userStop = entry.record.stopped) {
     if (!entry.record.termId) return true;
     entry.heldStopFailure = null; // 引き継いだ停止の失敗は、このやり直しの結果に置き換える。
     // 失敗には、どの停止の要求・どのペインの停止かを残す（isSameStop）。保存で改訂が進んでも、同じ停止が続いているかを判定する。
     const attempt = { stopCount: entry.record.stopCount, termId: entry.record.termId, token: entry.token };
     // 前のアプリから引き継いだ控え（stopPending）は、終了の指示を始めた配下のため、この回の前から終了を確かめられていない。
-    const termination = { stage: entry.stopPending ? 'unconfirmed' : null, reason: null, onSignal: () => signalEnding(entry) };
+    const termination = { stage: entry.stopPending ? 'unconfirmed' : null, reason: null, onSignal: () => signalEnding(entry, userStop) };
+    if (userStop && entry.token) noteEnding(entry, entry.token, true); // 指示を送らずに手放す回も数えない。
     try {
       // 復元で見つからなかったペインは所有していないため、終了の操作はしない。
       // 所有しているペインは、会話 ID を保存できなくても終了は進め、起動の情報を消すところだけを待つ。
       if (entry.lostPane) { if (!keepLaunchedConversation(entry, { paneGone: true, lost: true })) return false; }
       else {
         // 控えの会話へ戻す場合は、起動と同じ選び方で開くフォルダを決めてから終了する。
-        const kept = resumedConversation(entry);
+        const kept = userStop ? null : resumedConversation(entry);
         const resume = kept ? await findResumeFolder({ engine: kept.engine, conversationId: kept.conversationId, cwd: kept.cwd }) : undefined;
         // 検索の間に戻り先が変わったら送らず、次の調停で選び直す。控えの会話が別の作業フォルダの会話として見つかる間も送らない。利用者の停止・定義の削除は確かめない。
         const gate = () => {
-          const forced = entry.record.stopped || !entry.desired;
+          if (userStop) return true;
+          const forced = !entry.desired;
           if (!forced && resumedConversation(entry) !== kept) return false; // 戻り先が変わった回は、見送りを記録せず、次の調停で選び直す。
           if (!forced && resume?.state === 'folder-mismatch') { deferral.outcome = 'pre-stop-failed'; return false; }
           if (passStopGate(entry, { resumeFolder: resume?.folder }) !== 'ok') { deferral.outcome = 'pre-stop-failed'; return false; }
@@ -436,7 +441,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       }
     } catch (error) {
       // 利用者の停止は、段階によらず停止の失敗として扱う（markFailed）。監視や引き渡しの確認からの終了だけを、段階で分ける。
-      if (!entry.record.stopped && termination.stage && !error?.residentStopAborted) {
+      if (!userStop && termination.stage && !error?.residentStopAborted) {
         const action = decideStop({ stage: termination.stage, reason: 'stop-failed', entrance: 'release' });
         if (termination.stage === 'before-signal') { console.warn('Resident stop before signal:', error.message); deferral.outcome = 'pre-stop-failed'; return false; }
         if (action.needsRestart) entry.needsRestart = true;
@@ -541,7 +546,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     try {
       const result = await launch({ termId: replacing ? entry.record.termId : null, definitionChanged: entry.record.definitionHash !== definitionHash(agent), agent, agents: agents.slice(), cwd: resume?.cwd || entry.record.cwd,
         // 控えがある間に新しいペインを作るときは、控えの会話のフォルダで開く（戻したときに、同じペインで再開できる）。
-        keepCwd: entry.record.previousConversation?.cwd || (switching && before.conversationId ? before.cwd : undefined), conversationId: handoffRun ? null : conversationId, preserveConversation: keptResume,
+        keepCwd: (handoffRun && before.cwd) || entry.record.previousConversation?.cwd || (switching && before.conversationId ? before.cwd : undefined), pinKeepCwd: !!(handoffRun && before.cwd), conversationId: handoffRun ? null : conversationId, preserveConversation: keptResume,
         resumeCwd: !handoffRun && keptResume ? entry.record.previousConversation.cwd : undefined, retire: retireLater(entry), handoffFile: handoffRun ? handoffRun.file : null, token,
         candidateSessionId: handoffRun ? handoffRun.candidateId : null,
         requireConversation: !handoffRun && entry.record.handoff?.rollback === true,
@@ -632,7 +637,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (!handoffRun && entry.record.conversationId === launchedConversation) entry.record.conversationId = result.conversationId;
       entry.accessHold = false; // 新しく起動した CLI（新しい持ち主のトークン）。
       entry.record.definitionHash = definitionHash(agent);
-      if (result.cwd) entry.record.cwd = result.cwd;
+      // 引き継ぎの候補のフォルダは、確定するまで記録に入れない（元の会話の ID と組のまま保つ）。
+      if (result.cwd && !handoffRun) entry.record.cwd = result.cwd;
       entry.token = token;
       entry.record.ownerToken = token;
       delete entry.pendingConversation; // 持ち主が新しい起動に替わった。
@@ -692,7 +698,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     try { restored = await restore({ ...entry.record }, { verifyOnly: true }); } catch (error) { console.warn('Resident re-verification:', error.message); return false; }
     return !!restored && restored.token === token && String(restored.termId) === String(termId) && !!entry.desired && entry.token === token && entry.revision === revision;
   }
-  const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
+  const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify,
+    // 確定する候補の起動票のフォルダ。
+    candidateFolder: (record, token) => readLaunchConversation({ id: record.id, token, termId: record.termId, engine: record.engine, record }).cwd }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
     turns, restartHold, deliveryAccess, mayHaveStarted: token => stopMarks.mayHaveStarted(token) }) : null;
   function adopt(entry, restored) {
     if (restored.cleanup) retireLater(entry)(restored.cleanup); // 呼び出し側が、記録を保存してから実行する（flushRetired）。
@@ -717,6 +725,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         if (switching && restored.token === handoff.candidateToken && restored.conversationId && !handoff.candidateId && !discarded) handoff.candidateId = restored.conversationId;
         continue;
       }
+      if (key === 'cwd' && (switching || discarded)) continue; // 候補のフォルダも、元の会話の組にしない。
       entry.record[key] = restored[key];
     }
     if (discarded && !entry.record.stopped) entry.needsRestart = true; // 取りやめた候補は使わず、元の会話で起動し直す。
@@ -778,7 +787,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   async function recoverOwnership(entry) {
     if (!entry.restoreError) return true;
     let restored;
-    try { restored = await restore({ ...entry.record }); } catch (error) {
+    try { restored = await restore({ ...entry.record }, { onLost: cleanup => { entry.lostCleanup = cleanup; } }); } catch (error) {
       if (!entry.desired) return false; // 照合の間に定義が無くなったものは、例外も採用せず、手放す調停に任せる。
       console.warn('Resident ownership recovery:', error.message);
       entry.restoreToken = error.matchedToken || entry.restoreToken || null; // 照合できた起動票のトークン（候補かの見分けに使う）
@@ -872,7 +881,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     }
     if (steps && !entry.summaryChecked) { entry.summaryChecked = true; steps.cleanup(entry); } // 起動後の最初の調停で、使われていない要点を片付ける。
     if (entry.record.stopped) {
-      await release(entry);
+      await release(entry, {}, true);
       transition(entry, { status: 'stopped', needsRestart: false });
       publishSafe(entry);
       steps?.cleanup(entry);
@@ -1065,7 +1074,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       let discarded = false; // 復元の間に定義が無くなったら、結果も例外も採用せず捨てる（手放しは調停に任せる）。
       try {
         let restored;
-        try { restored = await restore({ ...record }); } catch (error) {
+        try { restored = await restore({ ...record }, { onLost: cleanup => { entry.lostCleanup = cleanup; } }); } catch (error) {
           if (!entry.desired) { discarded = true; continue; }
           entry.restoreError = error.message; entry.restoreToken = error.matchedToken || null; transition(entry, { status: 'error', reason: error.reason || 'restore-failed' });
         }
@@ -1187,7 +1196,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (!entry.desired || !await recoverOwnership(entry)) return; // 保存済みの要求は、復元できたあとの周期で実行される。定義が無くなっていたら、手放す処理に任せる。
       try {
         if (stopped) {
-          await release(entry);
+          await release(entry, {}, true);
           transition(entry, { status: 'stopped', needsRestart: false });
           publishSafe(entry);
           steps?.cleanup(entry); // 候補の CLI を終了したあとに、取りやめた依頼の要点を削除する。

@@ -5111,3 +5111,148 @@ for (const [label, mismatch] of [['戻り先だけが変わった回', false], [
     assert.deepEqual(w.state.deferred.filter(args => args[4] === 'pre-stop-failed'), []);
   });
 }
+
+// ─── 引き継ぎの候補は、元の会話と同じフォルダで開く（A89） ───
+// 稼働中のフォルダは folder、開始フォルダは other、ペインは現在地を持たない状態で、引き継ぎの候補を起動する。
+async function candidateInFolder(t, { beforeLaunch = () => {} } = {}) {
+  let responded = false;
+  const answer = () => { responded = true; };
+  const w = world(t, null, { ...handoffDeps(), completionSeen: async () => (responded ? 'ack' : false) });
+  const folder = path.join(fs.realpathSync(w.directory), 'work');
+  const other = path.join(fs.realpathSync(w.directory), 'other');
+  fs.mkdirSync(folder);
+  fs.mkdirSync(other);
+  w.state.startupDir = folder;
+  const original = await boot(w);
+  const conversations = path.join(w.directory, 'claude', 'projects', encodeClaudeProjectDirName(folder));
+  fs.mkdirSync(conversations, { recursive: true });
+  const seed = id => fs.writeFileSync(path.join(conversations, `${id}.jsonl`), '{}\n');
+  seed(original.conversationId);
+  w.state.startupDir = other;
+  delete w.panes.get('5').cwd;
+  w.state.snapshot = null;
+  await w.runtime.tick();
+  beforeLaunch(folder);
+  for (let i = 0; i < 3 && !stored(w).handoff?.candidateToken; i++) await w.runtime.tick();
+  assert.equal(stored(w).handoff?.phase, 'switching');
+  assert.notEqual(w.view().ownerToken, original.token, '候補を起動した');
+  return { w, answer, folder, other, original, seed };
+}
+
+test('#839 A89: 確定の前に別のエンジンへ切り替えて戻すと、元の会話が元のフォルダで開く', async t => {
+  const { w, folder, original } = await candidateInFolder(t);
+  assert.deepEqual([current(w).cwd, current(w).resumeFolder, stored(w).cwd], [folder, folder, folder]);
+  w.state.snapshot = null;
+  await define(w, 'codex');
+  await w.runtime.tick();
+  await define(w, 'claude');
+  await w.runtime.tick();
+  assertResumedIn(w, 'claude', original, folder);
+});
+
+test('#839 A89: 候補の起動のあとに開き直しても、元の会話が元のフォルダで開く', async t => {
+  const { w, folder, original } = await candidateInFolder(t);
+  await w.runtime.close();
+  const next = world(t, { directory: w.directory, panes: w.panes }, handoffDeps());
+  next.state.startupDir = path.join(fs.realpathSync(w.directory), 'other');
+  await define(next, 'codex');
+  await next.runtime.tick();
+  await define(next, 'claude');
+  await next.runtime.tick();
+  assert.equal(stored(next).cwd, folder);
+  assertResumedIn(next, 'claude', original, folder);
+});
+
+for (const [label, gone] of [['元のフォルダで開けた', false], ['元のフォルダが無くなっていた', true]]) {
+  test(`#839 A89: ${label}引き継ぎを確定すると、そのあとの起動し直しで新しい会話を再開する`, async t => {
+    const { w, answer, folder, other, seed } = await candidateInFolder(t, { beforeLaunch: dir => { if (gone) fs.rmdirSync(dir); } });
+    const opened = gone ? other : folder;
+    const candidate = stored(w).handoff.candidateId;
+    assert.equal(current(w).cwd, opened);
+    assert.equal(stored(w).cwd, folder, '確定するまで、元の会話のフォルダのまま');
+    if (gone) {
+      const dir = path.join(w.directory, 'claude', 'projects', encodeClaudeProjectDirName(opened));
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `${candidate}.jsonl`), '{}\n');
+    } else seed(candidate);
+    runCli(w);
+    answer();
+    for (let i = 0; i < 3 && stored(w).handoff; i++) await w.runtime.tick();
+    assert.deepEqual([stored(w).handoff, stored(w).conversationId, stored(w).cwd], [undefined, candidate, opened]);
+    w.state.snapshot = null;
+    await define(w, 'claude', '変更');
+    await w.runtime.tick();
+    assert.deepEqual([w.view().conversationId, current(w).conversationId], [candidate, candidate]);
+  });
+}
+
+// ─── 停止のやり直しの途中の「再開」（A90） ───
+for (const when of ['周期のやり直しの待ちの間', '停止の直後']) {
+  test(`#839 A90: ${when}に再開しても、利用者の停止は失敗に数えず、終了を始めた印も付けない`, async t => {
+    const w = world(t);
+    await boot(w);
+    exitCli(w);
+    const launched = w.state.written.length;
+    let marked = 0;
+    const mark = w.state.ledger.markStarted;
+    w.state.ledger.markStarted = (...args) => { marked++; return mark(...args); };
+    if (when === '停止の直後') {
+      await Promise.all([w.runtime.stop('one'), w.runtime.resume('one')]);
+    } else {
+      w.state.failStops = 1;
+      await assert.rejects(w.runtime.stop('one'));
+      let resumed;
+      w.state.onStopPane = () => { w.state.onStopPane = null; resumed = w.runtime.resume('one'); };
+      await w.runtime.tick();
+      await resumed;
+    }
+    await w.runtime.tick();
+    assert.deepEqual([stored(w).failures, stored(w).countedOwnerToken, marked, w.state.written.length], [0, undefined, 0, launched + 1]);
+    assert.notEqual(w.view().status, 'error');
+  });
+}
+
+// ─── 復元で消えていた起動の起動票と起動結果を片付ける（A91） ───
+test('#839 A91: 閉じて開き直すことをくり返しても、起動票と復元の照会は増えない', async t => {
+  let w = world(t);
+  const original = await boot(w);
+  const lookups = [];
+  for (let i = 0; i < 5; i++) {
+    await w.runtime.close();
+    w = world(t, { directory: w.directory, panes: new Map() });
+    let asked = 0;
+    w.state.locate = () => { asked++; return null; };
+    await define(w, 'claude');
+    await w.runtime.tick();
+    lookups.push(asked);
+    assert.equal(w.launchFiles().length, 1, `${i + 1} 回目`);
+  }
+  assert.deepEqual(lookups, [1, 1, 1, 1, 1]);
+  assertResumed(w, 'claude', original);
+});
+
+for (const [label, restoreFirst, leave] of [
+  ['周期の手放し', false, async () => {}],
+  ['停止', false, w => w.runtime.stop('one')],
+  ['所有権の再照合', true, async () => {}],
+]) {
+  test(`#839 A91: 会話を保存できない間は起動票と起動結果を残し、保存できたら片付ける（${label}）`, async t => {
+    const w = world(t);
+    const codex = await bootCodexUnrecorded(w);
+    const ticket = ticketPath(w, codex.token);
+    await w.runtime.close();
+    const next = world(t, { directory: w.directory, panes: new Map() });
+    const allow = failSaves(next, value => value.conversationId === CONVERSATION);
+    if (restoreFirst) next.state.locate = () => { throw new Error('tmux unavailable'); };
+    await define(next, 'codex');
+    if (restoreFirst) assert.equal(fs.existsSync(ticket), true, '照会できない回は残す');
+    next.state.locate = null;
+    await next.runtime.tick();
+    await leave(next);
+    assert.deepEqual([fs.existsSync(ticket), fs.existsSync(codex.file)], [true, true]);
+    allow();
+    await next.runtime.tick();
+    await next.runtime.tick();
+    assert.deepEqual([fs.existsSync(ticket), fs.existsSync(codex.file)], [false, false]);
+  });
+}

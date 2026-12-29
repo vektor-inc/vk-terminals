@@ -274,6 +274,8 @@ function createHandoffSteps({ deps, now, screen, isScreenCurrent, publishSafe, s
   function confirm(entry, handoff) {
     const saved = commit(entry, next => {
       next.conversationId = handoff.candidateId;
+      const folder = deps.candidateFolder?.(entry.record, handoff.candidateToken); // 会話とフォルダは、組で書き換える。
+      if (folder) next.cwd = folder;
       delete next.handoff;
       clearOutcomeKeys(next);
       next.handoffNotice = 'done';

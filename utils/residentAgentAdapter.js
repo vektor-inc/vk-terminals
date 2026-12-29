@@ -202,16 +202,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // 起動結果のファイルが一度でも見えた起動。どの経路で読んでも、ここへ記録する（アプリを開き直すと消える）。
   const seenResults = new Set();
   const readResult = ({ file, token }) => inspectLaunchResult(file, token, seenResults);
-  // 終了の直前に読む、持ち主の起動結果にある会話 ID。
-  // missing（ランナーが書く前で、CLI も起動していない）は、会話 ID がまだ無いのと同じ。unreadable は呼び出し側へ伝える。
-  const latestConversation = owner => {
-    if (!owner) return {};
-    const read = readResult(owner);
-    if (read.state === 'valid') return { conversationId: read.value.conversationId };
-    if (read.state === 'missing') return {};
-    console.warn('Resident conversation before stop:', read.error.message);
-    return { unreadable: true };
-  };
   // 受け付けを止める。受け付けていた（live が true の）起動では、止めたときに 1 回だけ認可の改訂番号を進める。
   const suspendAccess = (owner, termId) => {
     if (owner.live === true) runtime?.advanceAccessEpoch?.(owner.id, owner.token, termId);
@@ -558,7 +548,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         }, () => {
           // 会話の検索や終了の準備を待つ間に控えのフォルダを使えなくなったら、動いている AI を終了しない。
           if (resumeFolder && previousOwner && !isEnterableFolder(resumeFolder)) { folderLost = true; return false; }
-          if (beforeTerminate && beforeTerminate(latestConversation(previousOwner)) !== true) return false;
+          if (beforeTerminate && beforeTerminate() !== true) return false;
           signaled = true;
           return true;
         });
@@ -647,12 +637,11 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     ownerOf(record);
     await stopPane(record.termId, { shutdown: true });
   }
-  // beforeSignal は、終了の指示を送る前に呼ぶ。true でなければ何も終了せず false を返す（ペインの終了の直前にも確かめる）。
+  // beforeSignal は、最初の終了の指示を送る直前に呼ぶ（会話 ID の取り直しのあと）。true でなければ何も終了せず false を返す。
   // beforeRelease は、ペインの終了が済んでから、起動の情報（起動票・起動結果・所有）を消す直前に待ちを挟まず呼ぶ。
   // true でなければ何も消さず false を返す（呼び出し側が、次の調停でやり直す）。
   async function stop(record, { beforeSignal, beforeRelease = () => true } = {}) {
     const owner = ownerOf(record);
-    if (beforeSignal && beforeSignal() !== true) return false;
     // 引き継ぎを取りやめて停止するときは、動いている新しい会話の ID を取り直さない（元の会話の ID を上書きしない）。通常の停止では取り直す。
     if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner);
     if (await stopPane(record.termId, { beforeSignal }) === 'deferred') return false;

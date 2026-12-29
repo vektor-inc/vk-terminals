@@ -13,6 +13,10 @@ const { createResidentFiles, RESTRICTION_VERSION } = require('../utils/residentA
 const { NO_DELIVERY_LOG } = require('../utils/residentDeliveryLog');
 const { stopAgentChildren, STOP_GUARDED } = require('../utils/restartAgent');
 const { encodeClaudeProjectDirName } = require('../utils/resumeConversation');
+const vm = require('node:vm');
+const { TmuxHolder } = require('../utils/paneHolder');
+const { createResidentPaneStop } = require('../utils/residentPaneStop');
+const { terminatePtyAndWait } = require('../utils/ptyShutdown');
 
 const agent = (role = '実装', engine = 'claude') => ({ id: 'one', engine, model: '', name: 'one', role, persona: '', knowledge: [] });
 const idle = gen => ({ engine: 'claude', status: 'idle', lastOutputTime: 0, bracketedPaste: true, cursorX: 2, cursorY: 1,
@@ -74,6 +78,7 @@ function world(t, shared = null, handoffDeps = null) {
     },
     getStartupDir: () => state.startupDir || directory, restart, stopPane: async (id, { beforeSignal } = {}) => {
       if (state.failStops > 0) { state.failStops--; throw new Error('cannot stop'); }
+      if (state.mainStopPane) return state.mainStopPane(id, { beforeSignal });
       await state.onStopPane?.();
       if (beforeSignal && beforeSignal() !== true) return 'deferred'; // 本体と同じく、終了の指示の直前に確かめる。
       state.stops.push(id); panes.delete(id);
@@ -2564,4 +2569,137 @@ test('#839 A37: 消えたペインの回収で会話 ID が分かったら、そ
   assert.deepEqual([w.view().termId, w.view().engine, w.view().failures], ['5', 'claude', 0]);
   assert.equal(readTicket(w, w.view().ownerToken).cwd, folder);
   assert.deepEqual(stored(w).previousConversation, { engine: 'codex', conversationId: NEW, cwd: folder });
+});
+
+// ─── 旧 AI を終了する直前の関門 ───
+// 本体（main.js）の stopPane・控えのある停止・killPaneConfirmed を実物のままつなぐ。tmux への指示と照会、プロセス表とシグナルだけが偽物。
+function holdOnTmux(w) {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const kills = []; const signals = [];
+  const tmux = { present: true, onHasPane: null };
+  const pane = w.panes.get('5');
+  Object.assign(pane, { paneId: '%1', pid: SHELL, exit() {}, holder: { server: { pid: 9, startTime: 1 }, hasPane: async () => { await tmux.onHasPane?.(); return tmux.present; },
+    run: async () => { kills.push('%1'); tmux.present = false; }, killPaneConfirmed: TmuxHolder.prototype.killPaneConfirmed } });
+  const ledger = createResidentPaneStop({ processStartedAt: async () => 'Fri Dec 18 09:00:00 2026' });
+  ledger.track('5', pane);
+  const table = () => `${SHELL} 1 Fri Dec 18 09:00:00 2026\n${w.state.cli ? `200 ${SHELL} Fri Dec 18 10:00:00 2026\n` : ''}`;
+  const context = {
+    ptys: w.panes, residentPaneStop: ledger, terminatePtyAndWait, process, STOP_GUARDED,
+    agentLifecycles: { cancelPending() {} }, agentGenerations: new Map(), listProcessesForRestart: async () => table(),
+    stopAgentChildren: (pid, deps, options) => stopAgentChildren(pid, { ...deps, platform: 'darwin',
+      killProcess: (target, signal) => { signals.push([target, signal]); w.state.cli = false; } }, { ...options, pollIntervalMs: 1 }),
+  };
+  const stopper = source.indexOf('function residentChildStopper');
+  vm.runInNewContext(source.slice(stopper, source.indexOf('\n}\n', stopper) + 2), context);
+  const start = source.indexOf('    stopPane: async');
+  w.state.mainStopPane = vm.runInNewContext(`({${source.slice(start, source.indexOf('    send: (channel', start))}})`, context).stopPane;
+  return { kills, signals, tmux };
+}
+// 旧 Claude は動いたまま、Codex への切り替えが画面の入力欄を待っている状態。
+async function waitingSwitch(t, handoffDeps = null) {
+  const w = world(t, null, handoffDeps);
+  const original = await boot(w);
+  w.state.snapshot = { ...idle(w.state.gen), externalWaiting: true };
+  await define(w, 'codex');
+  return { w, original };
+}
+function assertNotSent(w, held, original, launched) {
+  assert.deepEqual([w.state.signals, held.signals, held.kills], [[], [], []], '配下にも tmux にも終了の指示を送らない');
+  assert.equal(w.state.cli, true);
+  assert.deepEqual(w.state.written, launched, '代わりの AI を起動しない');
+  assert.deepEqual([w.view().engine, w.view().ownerToken, w.view().failures], ['claude', original.token, 0]);
+}
+async function assertSwitched(w, original) {
+  for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+  assert.equal(w.view().engine, 'codex');
+  assert.equal(w.state.written.length, 2);
+  assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+}
+
+for (const route of ['周期の確認', '定義の保存からの起動', '起動の準備の間']) {
+  test(`#839: 記録を保存できない間は、一覧から外れた旧 AI を終了せず、保存できたら控えを残して切り替える（${route}）`, async t => {
+    const { w, original } = await waitingSwitch(t);
+    const launched = [...w.state.written];
+    const held = holdOnTmux(w);
+    const allow = failSaves(w, () => true);
+    w.state.snapshot = null; // 入力欄が空いた。
+    if (route === '起動の準備の間') {
+      loseDuringPreparation(t, w);
+      await define(w, 'codex', '変更');
+      assert.equal(w.panes.has('5'), false);
+    } else {
+      w.panes.delete('5');
+      if (route === '定義の保存からの起動') await define(w, 'codex', '変更');
+    }
+    for (let i = 0; i < 3; i++) await w.runtime.tick();
+    assertNotSent(w, held, original, launched);
+    allow();
+    // 一覧から外れたペインを終了したあとは、新しいペインで起動する。
+    await assertSwitched(w, original);
+    assert.ok(held.signals.length > 0);
+    assert.deepEqual(held.kills, ['%1']);
+  });
+}
+
+// 引き継ぎの要点を頼んだあと、元の会話を終了する直前まで進める依存。
+const handoffDeps = () => ({
+  threshold: () => 50, measure: async () => ({ percent: 60, source: 'test' }), requestSummary: async () => 'delivered',
+  readSummary: async () => ({ ok: true, text: '要点' }), saveSummary: () => '/tmp/unused.handoff', removeSummaries() {},
+  completionSeen: async () => false, deliverText: async () => 'not-sent', humanInput: { mark: () => 0, changedSince: () => false },
+  sweepOrphans() {}, pending: { setState() {}, list: () => [], add: () => ({ ok: false }), remove() {} }, retryWait: async () => {},
+});
+// エンジンの切り替えが入力欄を待っている間に引き継ぎが始まると、引き継ぎの起動が切り替えを伴う。
+for (const lost of [false, true]) {
+  test(`#839: 記録を保存できない間は、引き継ぎの起動の準備でも旧 AI を終了しない（${lost ? '準備の間にペインが一覧から外れる' : '一覧にあるペイン'}）`, async t => {
+    const { w, original } = await waitingSwitch(t, handoffDeps());
+    const launched = [...w.state.written];
+    w.state.snapshot = null;
+    await w.runtime.tick(); // 要点を頼む。
+    assert.equal(stored(w).handoff?.phase, 'summarizing');
+    const held = holdOnTmux(w);
+    const allow = failSaves(w, value => !!value.previousConversation);
+    if (lost) loseDuringPreparation(t, w);
+    await w.runtime.tick(); // 要点を読み、引き継ぎの起動へ進む。
+    assert.equal(w.panes.has('5'), !lost);
+    for (let i = 0; i < 2; i++) await w.runtime.tick();
+    assertNotSent(w, held, original, launched);
+    allow();
+    w.state.time = Date.now() + 1; // 引き継ぎは間を置くため、この回は通常の切り替えが進む。
+    for (let i = 0; i < 3 && w.view().engine !== 'codex'; i++) await w.runtime.tick();
+    assert.equal(w.view().engine, 'codex');
+    assert.equal(stored(w).previousConversation.conversationId, original.conversationId);
+  });
+}
+
+for (const [label, leave] of [['停止', w => w.runtime.stop('one')], ['定義の削除', w => w.runtime.reconcile({ agents: [], error: '' })]]) {
+  test(`#839: 記録を保存できなくても、利用者の${label}は一覧から外れた旧 AI を終了する`, async t => {
+    const { w } = await waitingSwitch(t);
+    const held = holdOnTmux(w);
+    w.panes.delete('5');
+    failSaves(w, value => !!value.previousConversation || !value.stopped);
+    await leave(w);
+    assert.ok(held.signals.length > 0);
+    assert.deepEqual(held.kills, ['%1']);
+  });
+}
+
+test('#839: 配下が先に終了し、ペインの終了の照会を待つ間に起動結果を読めなくなったら、kill-pane を送らない', async t => {
+  const w = world(t);
+  const codex = await bootCodexUnrecorded(w);
+  w.state.snapshot = { ...screenOf('codex'), externalWaiting: true };
+  await define(w, 'claude');
+  const held = holdOnTmux(w);
+  w.state.cli = false; // 配下は先に自然終了していて、配下の側では関門を通らない。
+  w.panes.delete('5');
+  let lookups = 0;
+  // 1 回目は停止の入口の照会、2 回目は killPaneConfirmed の最初の照会。
+  held.tmux.onHasPane = () => { if (++lookups === 2) writeResult(codex, 'unreadable'); };
+  await w.runtime.tick();
+  assert.ok(lookups >= 2);
+  assert.deepEqual([held.signals, held.kills], [[], []]);
+  assert.deepEqual([stored(w).ownerToken, w.view().failures, fs.existsSync(codex.file)], [codex.token, 0, true]);
+  fs.writeFileSync(codex.file, codex.result);
+  for (let i = 0; i < 3 && w.view().engine !== 'claude'; i++) await w.runtime.tick();
+  assert.deepEqual(held.kills, ['%1']);
+  assert.equal(stored(w).previousConversation.conversationId, CONVERSATION);
 });

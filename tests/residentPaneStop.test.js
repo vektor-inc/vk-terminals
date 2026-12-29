@@ -356,8 +356,11 @@ test('本体の停止は、配下の停止とプロセス表の取得へ中断�
 const table = `100 1 Mon Dec 28 10:00:00 2026\n200 100 Mon Dec 28 10:00:01 2026\n`;
 function guardedFixture({ children = true, tmuxPane = true } = {}) {
   const calls = [];
+  // 保持役は、tmux への指示（run）と照会（hasPane）だけが偽物で、ペインの終了は本物の killPaneConfirmed を通す。
+  const state = { present: true, onHasPane: null };
   const pane = { isTmuxPane: tmuxPane, paneId: '%1', pid: 100, exit() { calls.push('exit'); },
-    holder: { hasPane: async () => true, killPaneConfirmed: async () => { calls.push('kill pane'); } } };
+    holder: { server: { pid: 9, startTime: 1 }, hasPane: async () => { await state.onHasPane?.(); return state.present; },
+      run: async () => { calls.push('kill pane'); state.present = false; }, killPaneConfirmed: TmuxHolder.prototype.killPaneConfirmed } };
   const ledger = createResidentPaneStop(started);
   ledger.track('1', pane);
   let alive = children;
@@ -365,7 +368,7 @@ function guardedFixture({ children = true, tmuxPane = true } = {}) {
     listProcesses: async () => (alive ? table : table.split('\n')[0] + '\n'),
     killProcess: () => { calls.push('signal'); alive = false; } }, { ...options, pollIntervalMs: 1 });
   const ptys = new Map([['1', pane]]);
-  return { calls, ledger, stopPane: mainStopPane(ptys, ledger, [], stop) };
+  return { calls, state, ledger, stopPane: mainStopPane(ptys, ledger, [], stop) };
 }
 for (const [label, options] of [['配下がある', {}], ['配下が無い', { children: false }], ['保持役でないペイン', { tmuxPane: false }]]) {
   test(`#839: 終了の指示の直前の確認が偽なら、何も終了しない（${label}）`, async () => {
@@ -382,4 +385,25 @@ test('#839: 終了の指示の直前の確認が通れば、そのあとは確�
   await f.stopPane('1', { beforeSignal: () => { asked += 1; return asked === 1; } });
   assert.equal(asked, 1);
   assert.deepEqual(f.calls, ['signal', 'kill pane', 'exit']);
+});
+
+// 配下が先に自然終了していると、配下の側では確認が呼ばれない。ペインの終了の指示の直前（照会の待ちのあと）で確かめる。
+test('#839: 配下が先に終了していて、ペインの終了の照会を待つ間に条件が外れたら、kill-pane を送らない', async () => {
+  const f = guardedFixture({ children: false });
+  let allowed = true; let lookups = 0;
+  // 1 回目は停止の入口の照会、2 回目は killPaneConfirmed の最初の照会。
+  f.state.onHasPane = () => { if (++lookups === 2) allowed = false; };
+  assert.equal(await f.stopPane('1', { beforeSignal: () => allowed }), 'deferred');
+  assert.equal(lookups, 2);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.ledger.tracks('1'), true, '控えは残す');
+  allowed = true;
+  await f.stopPane('1', { beforeSignal: () => allowed });
+  assert.deepEqual(f.calls, ['kill pane', 'exit']);
+});
+test('#839: ペインがもう無いときは、終了の指示の直前の確認で止めない', async () => {
+  const f = guardedFixture({ children: false });
+  f.state.present = false;
+  assert.equal(await f.stopPane('1', { beforeSignal: () => false }), undefined);
+  assert.deepEqual(f.calls, ['exit']);
 });

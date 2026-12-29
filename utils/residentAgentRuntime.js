@@ -266,6 +266,20 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     release(ending);
     if (ending) countEnding(entry, ending);
   }
+  // 起動の会話を、起動結果から読む。一度読めて保存を待つ会話 ID（pendingConversation）があれば、記録の ID の代わりに使う
+  // （今回読めた ID → 同じ持ち主・同じエンジンの控え → 記録の ID）。起動結果を読めない回に、前の会話へ戻さないため。
+  function readConversation(entry, token) {
+    const { record } = entry;
+    const held = entry.pendingConversation;
+    const pending = held?.token === token && held.engine === record.engine ? held.conversationId : null;
+    const read = readLaunchConversation({ id: record.id, token, termId: record.termId, engine: record.engine, record: pending ? { ...record, conversationId: pending } : record });
+    return { ...read, pending, conversationId: read.conversationId || pending || record.conversationId };
+  }
+  // 保存できなかった起動に印を付け、読めた会話 ID を保存できるまで控える。引き継ぎの候補の会話 ID は渡さない。
+  function holdUnsaved(entry, token, conversationId) {
+    entry.unsavedToken = token;
+    if (token && conversationId) entry.pendingConversation = { token, engine: entry.record.engine, conversationId };
+  }
   // 旧 AI へ最初の終了の指示を送る直前に通す関門。自動の終了は、ペインが一覧にあってもなくても、すべてここを通す。
   // 同期で判定と保存を終える。resumeFolder は、会話を検索して決まった、控えの会話を開くフォルダ（固定しないときは無い）。呼んだ側は、戻り値を確かめたら、待ちを挟まず指示を送る。
   // 利用者の停止・定義の削除は確かめずに送る。エンジンを切り替えるときは、引き継ぐ会話 ID を読めて、切り替える前の会話を保存できたときだけ送る。
@@ -280,8 +294,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     const token = entry.token || record.ownerToken;
     const next = { ...record };
     if (token) {
-      const read = readLaunchConversation({ id: record.id, token, termId: record.termId, engine: record.engine, record });
-      if (read.state === 'unreadable' && !record.conversationId) {
+      const read = readConversation(entry, token);
+      if (read.state === 'unreadable' && !record.conversationId && !read.pending) {
         entry.unsavedToken = token;
         return 'unreadable';
       }
@@ -294,9 +308,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     keepPreviousConversation(next, { engine: record.engine, conversationId: next.conversationId, cwd: record.cwd });
     try { saveStrict(entry, next); } catch (error) {
       console.error('Resident conversation could not be saved before stop:', error.message);
-      entry.unsavedToken = token;
+      holdUnsaved(entry, token, isCandidateLaunch(entry, token) ? null : next.conversationId);
       return 'unsaved';
     }
+    delete entry.pendingConversation;
     Object.assign(record, next);
     if (!next.previousConversation) delete record.previousConversation;
     if (!next.codexRefresh) delete record.codexRefresh;
@@ -314,6 +329,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     entry.stopPending = false;
     entry.lostPane = false;
     delete entry.unsavedToken;
+    delete entry.pendingConversation;
     stopMarks.clearStarted(entry.token || entry.record.ownerToken); // ペインは無い。復元で消失が確定した回は、記録の持ち主の印を消す。
     entry.record.termId = null; entry.token = null; delete entry.record.ownerToken; // 記録の検証は ownerToken の null を認めないため、項目ごと消す。
     delete entry.record.codexRefresh; // 印の持ち主は、もう居ない。
@@ -352,10 +368,10 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     // 引き継ぎの候補の会話は、確定するまで元の会話の ID にしない。
     if (!desired || !token || isCandidateLaunch(entry, token)) return true;
     const switching = desired.engine !== record.engine;
-    const read = readLaunchConversation({ id: record.id, token, termId: record.termId, engine: record.engine, record });
+    const read = readConversation(entry, token);
     const gone = lost || read.paneGone;
     if (!gone && !switching && entry.unsavedToken !== token) return true;
-    const conversationId = read.conversationId || record.conversationId;
+    const { conversationId } = read;
     if (read.state === 'unreadable' && switching && !conversationId) {
       entry.unsavedToken = token;
       return record.stopped || !(paneGone || read.paneGone);
@@ -365,13 +381,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       try { saveStrict(entry, { ...record, conversationId }); } catch (error) {
         console.error('Resident conversation could not be saved:', error.message);
         if (!isOnDisk(entry, saved => saved.engine === record.engine && saved.conversationId === conversationId)) {
-          entry.unsavedToken = token;
+          holdUnsaved(entry, token, conversationId);
           return false;
         }
       }
     }
     record.conversationId = conversationId;
     delete entry.unsavedToken;
+    delete entry.pendingConversation;
     return true;
   }
   // 終了を確かめたペインを手放す前の、会話の保存の確認。保存を待つ起動は控え、次の起動の準備でも、終了の指示の前の失敗と分ける。
@@ -618,6 +635,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (result.cwd) entry.record.cwd = result.cwd;
       entry.token = token;
       entry.record.ownerToken = token;
+      delete entry.pendingConversation; // 持ち主が新しい起動に替わった。
       if (entry.record.countedOwnerToken !== token) delete entry.record.countedOwnerToken; // 別の起動を採用した。
       if (entry.record.codexRefresh?.ownerToken !== token) delete entry.record.codexRefresh;
       entry.restored = false;
@@ -976,6 +994,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       // 定義の保存の印。停止を待つ間の保存を、停止の失敗の側で見分ける（同じ内容での保存は、改訂番号が進まないことがある）。
       if (next && (entry.record.id === retryId || JSON.stringify(next) !== JSON.stringify(entry.desired))) entry.saveCount = (entry.saveCount || 0) + 1;
       setDesired(entry, next);
+      // 定義の削除と、起動した定義へ戻す保存は、受け付けた時点で起動し直しを待つ理由が無くなる。調停の順番を待たずに見送りの記録を閉じる
+      // （待つ間にまた定義が変わると、新しい見送りが前回の続きとして省かれる）。
+      if (!next || entry.record.definitionHash === definitionHash(next)) log.resolved('restart', entry.record.id);
     }
     return enqueue(async () => {
       // 定義を読めず調停できないときは、引き継いだ停止の失敗をここで状態に出す。
@@ -1157,6 +1178,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     entry.liveConfirmed = candidate.liveConfirmed;
     entry.published = JSON.stringify(entry.record); // 停止要求はプロセス終了待ちより前に永続化した。通知の失敗は保存の結果と分ける。
     publishSafe(entry);
+    // 停止を受け付けて保存できた。この先は settle を通らず終了するため、ここで見送りの記録を閉じる。
+    if (stopped) log.resolved('restart', id);
     const revision = entry.revision;
     const saveCount = entry.saveCount;
     const stopCount = entry.record.stopCount;
@@ -1304,6 +1327,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (staleResultId === undefined || staleResultId === conversationId) delete entry.record.codexRefresh;
       else entry.record.codexRefresh = { ownerToken: token, staleResultId };
       entry.record.conversationId = conversationId;
+      if (entry.pendingConversation?.token === token) entry.pendingConversation.conversationId = conversationId; // 控えより新しい ID が届いた。
       publishSafe(entry); // 会話 ID と印は、同じ 1 回の保存で書く。
       if (staleResultId !== undefined && !isConversationSaved(entry, conversationId)) entry.unsavedToken = token;
       return true;

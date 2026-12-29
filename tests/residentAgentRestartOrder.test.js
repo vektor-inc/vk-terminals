@@ -4894,6 +4894,8 @@ for (const [cause, make] of Object.entries(WAITING_WITHOUT_PANE)) {
       assert.equal(w.view().termId, null);
       assert.deepEqual(outcomes(), ['deferred']);
       await leave(context);
+      // 停止・削除・定義を戻す操作は、次の周期を待たずに解消する。
+      if (['停止する', '定義を削除する', '定義を元へ戻す'].includes(how)) assert.deepEqual(outcomes(), ['deferred', 'resolved']);
       for (let i = 0; i < 6; i++) await w.runtime.tick();
       assert.deepEqual(outcomes(), ['deferred', 'resolved']);
       if (how === '起動する') assert.deepEqual([w.view().engine, w.view().status], [context.to, 'running']);
@@ -4901,6 +4903,151 @@ for (const [cause, make] of Object.entries(WAITING_WITHOUT_PANE)) {
     });
   }
 }
+
+for (const [cause, make] of Object.entries(WAITING_WITHOUT_PANE)) {
+  test(`#839: ペインが無いまま${cause}間に停止し、周期を挟まず再開して同じ理由で待つと、新しい見送りを記録する`, async t => {
+    const { w, outcomes } = await make(t);
+    await w.runtime.stop('one');
+    assert.deepEqual(outcomes(), ['deferred', 'resolved']);
+    await w.runtime.resume('one');
+    assert.deepEqual(outcomes(), ['deferred', 'resolved', 'deferred']);
+  });
+  test(`#839: ペインが無いまま${cause}間の停止の保存に失敗した回は、見送りを閉じない`, async t => {
+    const { w, outcomes } = await make(t);
+    failSaves(w, value => value.stopped === true);
+    await assert.rejects(w.runtime.stop('one'));
+    assert.deepEqual(outcomes(), ['deferred']);
+  });
+  for (const [how, leave] of [['定義を元へ戻し', ({ w, back }) => define(w, back)], ['定義を削除し', ({ w }) => w.runtime.reconcile({ agents: [], error: '' })]]) {
+    test(`#839: ペインが無いまま${cause}間に${how}、調停を待たず元の切り替えを保存し直すと、新しい見送りを記録する`, async t => {
+      const context = await make(t);
+      const { w, outcomes, to } = context;
+      await Promise.all([leave(context), define(w, to)]);
+      assert.deepEqual(outcomes(), ['deferred', 'resolved', 'deferred']);
+    });
+  }
+}
+
+// ─── 一度読めた最新の会話 ID の保存に失敗し、次に起動結果を読めない回（A87） ───
+const LOST_PATHS = ['周期の確認', '定義の保存からの起動', '起動の準備の間', '初回の復元', '復元の再試行', '停止の要求', '停止のやり直し'];
+for (const switching of [false, true]) {
+  for (const route of LOST_PATHS) {
+    test(`#839 A87: 読めた最新の会話 ID を保存できないあと起動結果を読めなくても、保存できるまで手放さず最新の ID で再開する × ${switching ? '切り替え中' : '同じエンジン'} × ${route}`, async t => {
+      const w = world(t);
+      const codex = await bootCodexRecorded(w);
+      const engine = switching ? 'claude' : 'codex';
+      if (switching) {
+        w.state.snapshot = { ...screenOf('codex'), externalWaiting: true };
+        await define(w, 'claude');
+      }
+      w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+      const stopping = route.startsWith('停止');
+      let target = w;
+      let allow;
+      let seen;
+      if (route === '初回の復元' || route === '復元の再試行') {
+        writeResult(codex, '最新の ID');
+        await w.runtime.close();
+        target = world(t, { directory: w.directory, panes: new Map() });
+        seen = watchSaved(target, codex.token);
+        allow = failSaves(target, value => value.conversationId === NEW);
+        if (route === '復元の再試行') target.state.locate = () => { throw new Error('tmux unavailable'); };
+        await define(target, engine);
+        if (route === '復元の再試行') { target.state.locate = null; await target.runtime.tick(); }
+      } else {
+        seen = watchSaved(w, codex.token);
+        allow = failSaves(w, value => value.conversationId === NEW);
+        if (stopping) {
+          if (route === '停止のやり直し') { w.state.failStops = 1; await assert.rejects(w.runtime.stop('one')); }
+          w.state.onStopPane = () => { w.state.onStopPane = null; writeResult(codex, '最新の ID'); };
+          if (route === '停止の要求') await w.runtime.stop('one'); else await w.runtime.tick();
+        } else {
+          writeResult(codex, '最新の ID');
+          if (route === '起動の準備の間') {
+            loseDuringPreparation(t, w);
+            await define(w, engine, '変更');
+          } else {
+            w.panes.delete('5');
+            if (route === '周期の確認') await w.runtime.tick();
+            else await define(w, engine, '変更');
+          }
+        }
+      }
+      assert.equal(stored(target).ownerToken, codex.token, '保存に失敗した回は手放さない');
+      writeResult(codex, 'unreadable');
+      await target.runtime.tick();
+      await target.runtime.tick();
+      assert.equal(stored(target).ownerToken, codex.token, '回復する前は手放さない');
+      allow();
+      await target.runtime.tick();
+      assert.notEqual(stored(target).ownerToken, codex.token, '手放す');
+      assert.equal(seen.id, NEW, '手放す前に保存した会話 ID');
+      if (stopping) await target.runtime.resume('one');
+      await target.runtime.tick();
+      target.state.snapshot = null;
+      if (switching) await define(target, 'codex');
+      assertResumed(target, 'codex', { conversationId: NEW });
+    });
+  }
+}
+
+test('#839 A87: 終了の指示の直前に読めた会話 ID を保存できないあと起動結果を読めなくても、指示を送らず、保存できてから最新の ID を控える', async t => {
+  const w = world(t);
+  const codex = await bootCodexRecorded(w);
+  writeResult(codex, '最新の ID');
+  const allow = failSaves(w, value => value.conversationId === NEW);
+  w.state.snapshot = { ...screenOf('codex'), gen: w.state.gen };
+  await define(w, 'claude');
+  assert.deepEqual(w.state.signals, []);
+  writeResult(codex, 'unreadable');
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assert.deepEqual([w.state.signals, stored(w).ownerToken], [[], codex.token]);
+  allow();
+  await w.runtime.tick();
+  assert.equal(w.view().engine, 'claude');
+  assert.equal(stored(w).previousConversation.conversationId, NEW);
+});
+
+test('#839 A87: 控えより新しい会話 ID が届いたら、起動結果を読めなくても新しい ID を保存する', async t => {
+  const w = world(t);
+  const codex = await bootCodexRecorded(w);
+  seedCodex(w, OTHER);
+  writeResult(codex, '最新の ID');
+  const allow = failSaves(w, value => [NEW, OTHER].includes(value.conversationId));
+  w.panes.delete('5');
+  await w.runtime.tick();
+  assert.equal(w.runtime.rememberConversation('one', codex.token, OTHER), true);
+  writeResult(codex, 'unreadable');
+  await w.runtime.tick();
+  allow();
+  const seen = watchSaved(w, codex.token);
+  await w.runtime.tick();
+  assert.equal(seen.id, OTHER);
+});
+
+test('#839 A87: 持ち主が替わったあとは、前の起動で控えた会話 ID を使わない', async t => {
+  const w = world(t);
+  const codex = await bootCodexRecorded(w);
+  seedCodex(w, OTHER);
+  writeResult(codex, '最新の ID');
+  const allow = failSaves(w, value => value.conversationId === NEW);
+  w.panes.delete('5');
+  await w.runtime.tick();
+  allow();
+  await w.runtime.tick();
+  await w.runtime.tick();
+  const token = w.view().ownerToken;
+  assert.notEqual(token, codex.token);
+  assert.equal(w.runtime.rememberConversation('one', token, OTHER), true);
+  writeResult({ token, file: ticketPath(w, token) + '.result' }, 'unreadable');
+  const seen = watchSaved(w, token);
+  w.panes.delete('5');
+  await w.runtime.tick();
+  await w.runtime.tick();
+  assert.equal(seen.id, OTHER);
+  assert.equal(stored(w).conversationId, OTHER);
+});
 
 // ─── 周期の監視が、終了の指示の前に見送った回の記録 ───
 

@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { createInputReader } = require('./fake-input-reader');
 
 // 会話の引き継ぎ（#731）の E2E で使う偽の Claude CLI。resident-fake-cli.js との違いは、会話の記録（assistant の応答と使用量）を書くこと。
 //   - 'bigturn' を送ると、使用量の大きい応答を会話の記録へ書く（会話が長くなった状態を作る）
@@ -62,32 +63,36 @@ function draw() {
 }
 draw();
 process.stdout.on('resize', draw);
-const decoder = new (require('string_decoder').StringDecoder)('utf8');
+// 貼り付けの印や多バイト文字が data イベントをまたいでも読めるように、相談ルームの偽 CLI と同じ読み取りを使う。
+${createInputReader}
+function type(ch) {
+  if (ch === '\\x15') typed = '';
+  else if (ch === '\\r') {
+    let sent = typed; typed = '';
+    // アプリが書いた依頼を読み、実 CLI と同じ内容を処理する。
+    if (sent.startsWith('次のファイルの依頼に従ってください: ')) {
+      sent = fs.readFileSync(JSON.parse(sent.slice('次のファイルの依頼に従ってください: '.length)), 'utf8');
+    }
+    fs.appendFileSync(path.join(home,'submitted.jsonl'), JSON.stringify({id, text: sent})+'\\n');
+    const request = /<<<VK_HANDOFF_BEGIN ([0-9a-f-]+)>>>/.exec(sent);
+    if (request && process.env.HANDOFF_MODE !== 'silent') {
+      const summarize = () => reply('<<<VK_HANDOFF_BEGIN ' + request[1] + '>>>\\n進行中: テスト用の要点です。\\n<<<VK_HANDOFF_END ' + request[1] + '>>>', 150000);
+      // テストが段階 1/2 の間に画面を操作できるように、合図のファイルが置かれるまで返答を待つ。
+      if (!process.env.HANDOFF_SUMMARY_HOLD) summarize();
+      else { const timer = setInterval(() => { if (fs.existsSync(path.join(home, 'release-summary'))) { clearInterval(timer); summarize(); } }, 100); }
+    } else if (sent.includes('bigturn')) reply('長い応答', 150000);
+  } else if (ch >= ' ') typed += ch;
+}
+const readInput = createInputReader({ onPaste: text => { for (const ch of text) type(ch); }, onKey: type });
+let tail = '';
 process.stdin.on('data', data => {
   if (data.includes(3)) process.exit(0);
-  // 依頼の貼り付け途中に入力が止まった状態を再現する。
+  // 依頼の貼り付け途中に入力が止まった状態を再現する。開始の印は、data イベントをまたいでも見つける。
+  const seen = tail + data.toString('latin1'); tail = seen.slice(-5);
   if (!fs.existsSync(path.join(home, 'freeze-handoff'))) frozen = false;
   if (frozen) return;
-  if (fs.existsSync(path.join(home, 'freeze-handoff')) && data.includes(Buffer.from('\\x1b[200~'))) frozen = true;
-  const text = decoder.write(data).replace(/\\x1b\\[20[01]~/g, '');
-  for (const ch of text) {
-    if (ch === '\\x15') typed = '';
-    else if (ch === '\\r') {
-      let sent = typed; typed = '';
-      // アプリが書いた依頼を読み、実 CLI と同じ内容を処理する。
-      if (sent.startsWith('次のファイルの依頼に従ってください: ')) {
-        sent = fs.readFileSync(JSON.parse(sent.slice('次のファイルの依頼に従ってください: '.length)), 'utf8');
-      }
-      fs.appendFileSync(path.join(home,'submitted.jsonl'), JSON.stringify({id, text: sent})+'\\n');
-      const request = /<<<VK_HANDOFF_BEGIN ([0-9a-f-]+)>>>/.exec(sent);
-      if (request && process.env.HANDOFF_MODE !== 'silent') {
-        const summarize = () => reply('<<<VK_HANDOFF_BEGIN ' + request[1] + '>>>\\n進行中: テスト用の要点です。\\n<<<VK_HANDOFF_END ' + request[1] + '>>>', 150000);
-        // テストが段階 1/2 の間に画面を操作できるように、合図のファイルが置かれるまで返答を待つ。
-        if (!process.env.HANDOFF_SUMMARY_HOLD) summarize();
-        else { const timer = setInterval(() => { if (fs.existsSync(path.join(home, 'release-summary'))) { clearInterval(timer); summarize(); } }, 100); }
-      } else if (sent.includes('bigturn')) reply('長い応答', 150000);
-    } else if (ch >= ' ') typed += ch;
-  }
+  if (fs.existsSync(path.join(home, 'freeze-handoff')) && seen.includes('\\x1b[200~')) frozen = true;
+  readInput(data);
   draw();
 });
 setInterval(()=>{},1000);

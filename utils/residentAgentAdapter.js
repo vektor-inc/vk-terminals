@@ -29,7 +29,8 @@ function validateTicket(config, { id, token }) {
   if (!['claude', 'codex'].includes(config.engine)) throw new Error('Invalid resident launch engine');
   // 省略（切り替えの途中ではない）と不正な値を区別する。
   if (!isOptional(config.previousToken, value => isValidConversationId(value) && value !== token)) throw new Error('Invalid previous resident owner');
-  if (!isOptional(config.cwd, value => isText(value) && path.isAbsolute(value))) throw new Error('Invalid resident launch folder');
+  // resumeFolder は、控えの会話へ戻す起動で CLI を開くフォルダ。ほかの起動と、前の版の起動票には無い。
+  if (![config.cwd, config.resumeFolder].every(folder => isOptional(folder, value => isText(value) && path.isAbsolute(value)))) throw new Error('Invalid resident launch folder');
   if (!isConversationValue(config.conversationId) || !isConversationValue(config.sessionId)) throw new Error('Invalid resident conversation');
   if (!isOptional(config.paneAccess, isObject)) throw new Error('Invalid resident pane access');
   if (!isOptional(config.holderServer, value => isObject(value) && isProcessId(value.pid) && Number.isFinite(value.startTime))) throw new Error('Invalid resident holder server');
@@ -162,9 +163,6 @@ function agedDefinitionOf({ restrictionVersion, definitionHash }) {
   return { restrictionVersion: restrictionVersion ?? null, hash: definitionHash };
 }
 
-// 終了の直前に起動結果を読めないとき、続けて見送る上限。超えたら、取り戻せないものとして切り替えを進める。
-const MAX_UNREADABLE_BEFORE_STOP = 5;
-
 /** 本体との境界。所有権の照合を通ったペインだけを回収する。 */
 function createResidentAdapter({ dataDirectory, files, getPty, createPane, getStartupDir, restart, stopPane, send, shell, executable, restoreLifecycle, listPtys, paneAccess = null, listProcesses = listProcessTable, settleCreatedPane = () => {}, holdPane = () => {}, isPaneHeld = () => false, locatePane = async () => null, pendingStop = () => null, confirmStopped = async () => {}, defer = () => {}, beforeClear = () => {}, findConversation = ownedCodexConversationQuickly, conversationLookupMs = 3000 }) {
   const owners = new Map();
@@ -191,7 +189,6 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   const readResult = owner => {
     const result = readLaunchResult(owner.file, owner.token);
     owner.resultSeen = true;
-    owner.unreadableBeforeStop = 0;
     return result;
   };
   // 起動結果の会話 ID。停止の前に取り直した ID があるあいだは、結果ファイルがその前の ID のままである限り、取り直した ID を優先する（ランナーの次の確認までの間、古い ID で戻さない）。
@@ -202,16 +199,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     return result.conversationId;
   };
   // 終了の直前に読む、持ち主の起動結果にある会話 ID。
-  // 起動結果が無い（ランナーが書く前で、CLI も起動していない）ときは、会話 ID がまだ無いのと同じ。
-  // 読めない・確かめられないときは unreadable を返す。続けて MAX_UNREADABLE_BEFORE_STOP 回になったら返さない。
+  // 起動結果が一度も書かれていない（ランナーが書く前で、CLI も起動していない）ときは、会話 ID がまだ無いのと同じ。
+  // 読めない・確かめられないときと、一度確かめた起動結果が見つからないときは unreadable を返す。
   const latestConversation = owner => {
     if (!owner) return {};
     try { return { conversationId: resultConversation(owner, readResult(owner)) }; }
     catch (error) {
-      if (error.code === 'ENOENT') return {};
+      if (error.code === 'ENOENT' && !owner.resultSeen) return {};
       console.warn('Resident conversation before stop:', error.message);
-      owner.unreadableBeforeStop = (owner.unreadableBeforeStop || 0) + 1;
-      return { unreadable: owner.unreadableBeforeStop < MAX_UNREADABLE_BEFORE_STOP };
+      return { unreadable: true };
     }
   };
   // 受け付けを止める。受け付けていた（live が true の）起動では、止めたときに 1 回だけ認可の改訂番号を進める。
@@ -440,14 +436,20 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try { atomicWrite(file, JSON.stringify({ ...config, holderServer: server })); }
     catch (error) { console.warn('Resident holder record:', error.message); }
   }
-  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, beforeTerminate, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
+  async function launch({ agent, agents, conversationId, cwd: recordedCwd, token, isCurrent, definitionChanged, termId: existingTermId, onPane, canRestart, handoffFile = null, candidateSessionId = null, requireConversation = false, preserveConversation = false, resumeCwd, beforeTerminate, onPaneReleased = () => {}, keepCwd, retire = task => task() }) {
     // 起動し直すペインの AI に、まだ何も送っていない段階の失敗に印を付ける。
     const markNotSignaled = error => { if (owners.has(existingTermId) && getPty(existingTermId) && error && typeof error === 'object') error.residentNotSignaled = true; };
     const existingCwd = getPty(existingTermId)?.cwd;
     let cwd = existingCwd || (conversationId && recordedCwd) || keepCwd || getStartupDir();
     try {
-      try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
-      cwd = fs.realpathSync(cwd);
+      if (resumeCwd) {
+        // 控えの会話へ戻す起動は、確かめた控えのフォルダだけで開く。確かめられなければ起動せず、控えを保ってやり直す。
+        cwd = fs.realpathSync(resumeCwd);
+        if (!fs.statSync(cwd).isDirectory()) throw new Error('Resident resume folder is unavailable');
+      } else {
+        try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
+        cwd = fs.realpathSync(cwd);
+      }
       if (conversationId) {
         let unreadable = false;
         const onUnreadable = () => { unreadable = true; };
@@ -459,7 +461,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
         // 切り替える前の会話は、一時的に読めないだけなら ID を渡して開き直す（新しい会話にしない）。
         if (!found && !(preserveConversation && unreadable)) {
           conversationId = null;
-          if (!existingCwd) {
+          if (!existingCwd && !resumeCwd) {
             cwd = keepCwd || getStartupDir(); // 控えがある間は、控えの会話のフォルダを保つ。
             try { if (!fs.statSync(cwd).isDirectory()) cwd = os.homedir(); } catch { cwd = os.homedir(); }
             cwd = fs.realpathSync(cwd);
@@ -477,7 +479,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     try {
       instructionsFile = files.writeInstructions(agent.id, buildResidentInstructions(agent, agents, {}, { paneAccess: hasPaneAccess }));
       sessionId = agent.engine === 'claude' && !conversationId ? (isValidConversationId(candidateSessionId) ? candidateSessionId : randomUUID()) : null;
-      config = { restrictionVersion: RESTRICTION_VERSION, cwd, id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, handoffFile: typeof handoffFile === 'string' && handoffFile ? handoffFile : undefined,
+      config = { restrictionVersion: RESTRICTION_VERSION, cwd, resumeFolder: resumeCwd ? cwd : undefined, id: agent.id, token, engine: agent.engine, model: agent.model, instructionsFile, conversationId, sessionId, handoffFile: typeof handoffFile === 'string' && handoffFile ? handoffFile : undefined,
         paneAccess: hasPaneAccess ? { command: executable, script: path.join(__dirname, 'residentPaneMcp.js'), accessFile: accessFileOf(file) } : undefined, definitionChanged, definitionHash: require('./residentAgentRuntime').definitionHash(agent) };
       atomicWrite(file, JSON.stringify(config));
     } catch (error) {
@@ -739,7 +741,16 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // 引き継ぎ（#731）の読み取り。所有を照合したペインの statusline のファイルと、会話の記録だけを読む。
   const readers = createHandoffReaders();
   const ownedContextFile = record => { const owner = owners.get(record.termId); return owner && owner.token === (record.token || record.ownerToken) ? owner.contextFile || null : null; };
-  return { launch, stop, stopForShutdown, restore, alive, forget, deferUnlisted, handOff,
+  // 起動結果にある会話 ID。起動結果を確かめられないときは null。
+  function readLaunchConversation({ id, token }) {
+    if (!isValidConversationId(token)) return null;
+    try { return readLaunchResult(launchFile(dataDirectory, id, token), token).conversationId || null; }
+    catch (error) {
+      if (error.code !== 'ENOENT') console.warn('Resident launch conversation:', error.message);
+      return null;
+    }
+  }
+  return { launch, stop, stopForShutdown, restore, alive, forget, deferUnlisted, handOff, readLaunchConversation,
     handoffReaders: {
       measure: async record => readers.measure(record, ownedContextFile(record)),
       canStart: async record => readers.canStart(record),

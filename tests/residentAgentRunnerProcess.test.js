@@ -223,6 +223,28 @@ for (const route of ['new', 'resume', 'handoff']) {
   });
 }
 
+for (const exists of [true, false]) {
+  test(`#839: 起動票の resumeFolder が${exists ? 'あれば、起動前の確認と CLI をそのフォルダで開く' : '無ければ、CLI が見つからない失敗にせず起動しない'}`, async t => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vk-resume-folder-')));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'codex'), CHECK_CODEX, { mode: 0o755 });
+    const folder = path.join(dir, 'work');
+    if (exists) fs.mkdirSync(folder);
+    const file = path.join(dir, 'launch.json');
+    fs.writeFileSync(file, JSON.stringify({ engine: 'codex', model: 'gpt-5.4', instructionsFile: path.join(dir, 'role.md'), token: UUID, conversationId: null, resumeFolder: folder }), { mode: 0o600 });
+    const child = spawn(process.execPath, [RUNNER, file], { cwd: dir, env: { ...process.env, PATH: dir + path.delimiter + process.env.PATH, FAKE_DIR: dir, CHECK_MODE: 'ok' }, stdio: 'ignore' });
+    t.after(() => child.kill('SIGKILL'));
+    await new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve); });
+    if (!exists) {
+      assert.equal(readJson(file + '.result').reason, 'launch-failed');
+      assert.equal(readJson(path.join(dir, 'main.json')), null);
+      return;
+    }
+    assert.equal(readJson(path.join(dir, 'check.json')).cwd, folder);
+    assert.equal(readJson(path.join(dir, 'main.json')).cwd, folder);
+  });
+}
+
 test('Codex が見つからない場合は CLI の案内を保つ', async () => {
   const { checkCodexLaunch } = require('../utils/residentAgentRunner');
   await assert.rejects(checkCodexLaunch({ cwd: os.tmpdir(), env: { PATH: '/nonexistent' }, permissionArguments: [], permissionProfile: 'vkt_resident_' + 'a'.repeat(32) }), { code: 'ENOENT' });

@@ -357,3 +357,11 @@ test('A7: 複数の候補の保留では、どの候補も確認済みの所有�
   assert.equal(f.ownerPane(O), null);
   assert.equal(f.adapter.owns('5') && f.adapter.owns('6'), true);
 });
+
+test('#839: 起動票の resumeFolder は省略でき、あれば絶対パスの文字列だけを認める', () => {
+  const { validateTicket } = require('../utils/residentAgentAdapter');
+  const ticket = { id: 'one', token: O, engine: 'claude' };
+  assert.doesNotThrow(() => validateTicket(ticket, { id: 'one', token: O }));
+  assert.doesNotThrow(() => validateTicket({ ...ticket, resumeFolder: os.tmpdir() }, { id: 'one', token: O }));
+  for (const resumeFolder of ['relative', 1, null]) assert.throws(() => validateTicket({ ...ticket, resumeFolder }, { id: 'one', token: O }));
+});

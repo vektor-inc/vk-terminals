@@ -268,13 +268,22 @@ async function run(file) {
     let supportsSnapshot = false;
     if (config.engine === 'claude') supportsSnapshot = execFileSync('claude', ['--help'], { encoding: 'utf8', timeout: 10000 }).includes('--system-prompt-snapshot');
     const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE; delete env.TMUX; delete env.TMUX_PANE;
+    // 控えの会話へ戻す起動は、シェルの現在地ではなく、起動票のフォルダで確かめて開く。
+    const cwd = config.resumeFolder || process.cwd();
+    if (config.resumeFolder) {
+      let usable = false;
+      try { usable = fs.statSync(cwd).isDirectory(); } catch { /* 下で失敗にする。 */ }
+      // フォルダが無いことを、CLI が見つからない失敗にしない。
+      if (!usable) throw Object.assign(new Error('Resident resume folder is unavailable'), { reason: 'launch-failed' });
+      env.PWD = cwd;
+    }
     const permissionProfile = config.engine === 'codex' ? 'vkt_resident_' + randomUUID().replace(/-/g, '') : undefined;
-    const checked = config.engine === 'codex' ? await checkCodexLaunch({ cwd: process.cwd(), env,
+    const checked = config.engine === 'codex' ? await checkCodexLaunch({ cwd, env,
       permissionArguments: codexPermissionArguments({ instructionsFile: config.instructionsFile, permissionProfile }), permissionProfile }) : null;
     const defaultModel = config.engine === 'claude' ? 'default' : config.conversationId && !config.model ? checked.model : undefined;
     const args = buildResidentArguments({ ...config, supportsSnapshot, defaultModel, permissionProfile });
     save();
-    const child = spawn(config.engine, args, { stdio: 'inherit', env });
+    const child = spawn(config.engine, args, { stdio: 'inherit', env, cwd });
     startTime.start();
     let timer;
     const poll = () => {

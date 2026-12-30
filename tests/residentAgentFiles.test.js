@@ -250,6 +250,15 @@ for (const engine of ['claude', 'codex']) {
   }
 }
 
+test('運用記録: アプリ内で削除した印（removedInApp）は、片付け中の記録だけに残す', () => {
+  const { validateRecord } = require('../utils/residentAgentFiles');
+  const value = record('one');
+  assert.equal(validateRecord({ ...value, discarding: true, removedInApp: true }, 'one').removedInApp, true);
+  assert.equal('removedInApp' in validateRecord({ ...value, removedInApp: true }, 'one'), false);
+  assert.equal('removedInApp' in validateRecord({ ...value, discarding: false, removedInApp: true }, 'one'), false);
+  assert.equal('removedInApp' in validateRecord({ ...value, discarding: true, removedInApp: 'yes' }, 'one'), false);
+});
+
 test('常駐の作業委譲・開始報告・結論の宛先に矛盾がない', () => {
   const text = buildResidentInstructions({ id: 'one', name: '窓口', role: '', persona: '', knowledge: [] }, [], {}, { paneAccess: true });
   assert.match(text, /自分のペインではファイルの変更を伴う作業、テストやビルドなどの実行、サブエージェントの起動をせず/);

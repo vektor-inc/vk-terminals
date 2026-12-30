@@ -136,7 +136,7 @@ function validateRecord(value, id) {
     termId: value.termId, conversationId: value.conversationId, failures: value.failures,
     ...(value.cwd ? { cwd: value.cwd } : {}), ...(value.reason ? { reason: value.reason } : {}),
     error: value.error, definitionHash: value.definitionHash, ...(value.ownerToken ? { ownerToken: value.ownerToken } : {}), ...(isValidConversationId(value.countedOwnerToken) ? { countedOwnerToken: value.countedOwnerToken } : {}), ...(Number.isSafeInteger(value.stopCount) && value.stopCount > 0 ? { stopCount: value.stopCount } : {}), ...sanitizePreviousConversation(value), ...sanitizeCodexRefresh(value),
-    ...sanitizeHandoff(value), ...(value.discarding === true ? { discarding: true } : {}) };
+    ...sanitizeHandoff(value), ...(value.discarding === true ? { discarding: true, ...(value.removedInApp === true ? { removedInApp: true } : {}) } : {}) };
 }
 
 /** 常駐状態と起動指示を、定義ファイルとは別に保存する。 */

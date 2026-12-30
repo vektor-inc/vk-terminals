@@ -1943,6 +1943,7 @@ function failCleanupOf(t, kind) {
     return rmSync(file, options);
   };
   fs.renameSync = (from, to) => {
+    if (failing.removedMark && ofOne(to) && fs.readFileSync(from, 'utf8').includes('"removedInApp":true')) throw new Error('disk full');
     if (failing.on && ofOne(to) && String(to).endsWith('.json') && (kind === 'mark' ? marking(from) : kind === 'record' && !marking(from))) throw new Error('disk full');
     return renameSync(from, to);
   };
@@ -1987,7 +1988,7 @@ async function cleanupWaiting(t, { registered, stopped, kind = 'pending', alive 
   const added = () => launches.filter(([id]) => id === 'one').slice(before);
   const state = () => runtime.states().find(item => item.id === 'one');
   const returnDefinition = async () => { c.write(listed()); c.context.residentAgents.read(); await settle(); };
-  const restart = async () => { await runtime.close(); runtime = create(); c.context.residentRuntime = runtime; c.context.reconcileResidents({ cleanup: true, announce: true }); await settle(); };
+  const restart = async ({ reconcile = true } = {}) => { await runtime.close(); runtime = create(); c.context.residentRuntime = runtime; if (!reconcile) return; c.context.reconcileResidents({ cleanup: true, announce: true }); await settle(); };
   return { c, files, pendingStore, failing, settle, added, state, returnDefinition, restart, runtime: () => runtime };
 }
 
@@ -2175,17 +2176,75 @@ test('停止済みの常駐の定義が戻って登録を待つ間にアプリ�
   assertRenewed(s, false);
 });
 
-test('片付けを待つ間にアプリ内で削除した定義は、片付けのあとに外で戻しても、読み取りだけでは起動しない', async t => {
-  const s = await cleanupWaiting(t, { registered: true, stopped: false });
-  await s.returnDefinition();
-  await appOperations(s.c)('remove', 'one');
-  await s.settle();
+// A32: アプリ内で削除した印は、片付け中の記録に残り、再起動のあとも効く。
+const assertNotReturned = async s => {
   s.failing.on = false;
   await s.settle();
+  assert.equal(s.files.read('one'), null);
   await s.returnDefinition();
   assert.deepEqual(s.added(), []);
   assert.equal(s.state(), undefined);
+  assert.equal(s.runtime().isStopped('one'), false);
+  assert.equal(s.runtime().stopRevision('one'), 0);
+};
+
+for (const stopped of [false, true]) {
+  for (const restarted of [false, true]) {
+    test(`片付けを待つ間にアプリ内で削除した定義は、片付けのあとに外で戻しても、読み取りだけでは起動しない（${stopped ? '停止済み' : '動作中'}${restarted ? '・片付けの途中で起動し直す' : ''}）`, async t => {
+      const s = await cleanupWaiting(t, { registered: true, stopped });
+      await s.returnDefinition();
+      await appOperations(s.c)('remove', 'one');
+      await s.settle();
+      assert.equal(s.files.read('one').removedInApp, true);
+      if (restarted) await s.restart();
+      await assertNotReturned(s);
+    });
+  }
+}
+
+test('アプリ内で削除した印を保存できないときも削除は成功し、次の片付けで保存し直して、再起動のあとも効く', async t => {
+  const s = await cleanupWaiting(t, { registered: true, stopped: true });
+  await s.returnDefinition();
+  s.failing.removedMark = true;
+  await appOperations(s.c)('remove', 'one');
+  await s.settle();
+  assert.equal(s.files.read('one').removedInApp, undefined);
+  assert.equal(s.state(), undefined);
+  s.failing.removedMark = false;
+  await s.settle();
+  assert.equal(s.files.read('one').removedInApp, true);
+  await s.restart();
+  await assertNotReturned(s);
 });
+
+test('起動の直後、片付け中の記録を候補に戻す前にアプリ内で削除しても、印を残す', async t => {
+  const s = await cleanupWaiting(t, { registered: true, stopped: true });
+  await s.returnDefinition();
+  await s.restart({ reconcile: false });
+  void s.runtime().reconcile({ agents: listed(), error: '' });
+  void s.runtime().reconcile({ agents: onlyTwo(), error: '' }, { removedId: 'one' });
+  assert.equal(s.files.read('one').removedInApp, true);
+  s.c.write(onlyTwo());
+  await s.settle();
+  await assertNotReturned(s);
+});
+
+for (const when of ['片付けの途中', '片付けの完了後']) {
+  test(`アプリ内で削除した定義を${when}にアプリ内で保存し直すと、印は新しい記録に残らない`, async t => {
+    const s = await cleanupWaiting(t, { registered: true, stopped: false });
+    await s.returnDefinition();
+    await appOperations(s.c)('remove', 'one');
+    await s.settle();
+    if (when === '片付けの完了後') { s.failing.on = false; await s.settle(); }
+    await appOperations(s.c)('save', agent('one', '一番'));
+    await s.settle();
+    s.failing.on = false;
+    await s.settle();
+    assert.deepEqual(s.added(), [['one', null]]);
+    assert.equal(s.files.read('one').removedInApp, undefined);
+    assert.equal(s.files.read('one').discarding, undefined);
+  });
+}
 
 // A26: 確定のあとの引き渡しは、定義を読み直さない。
 for (const path_ of ['調停の末尾', '周期の処理']) {

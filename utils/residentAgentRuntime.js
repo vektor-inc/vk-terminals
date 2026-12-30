@@ -1068,6 +1068,19 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     entries.delete(id);
     return true;
   }
+  // アプリ内で削除した印を、片付け中の記録に残す（再起動のあとも、停止の状態を控えないため）。
+  // 保存できなくても削除は成功のまま、候補の印（メモリ）を保ち、次の片付けのときに保存し直す。
+  function saveRemovedMark(id) {
+    try {
+      const record = files.read(id);
+      if (record?.discarding && !record.removedInApp) files.save({ ...record, removedInApp: true });
+    } catch (error) { console.warn('Resident deletion could not be recorded:', error.message); }
+  }
+  // 前の起動で片付けが済まなかった記録から、確定済みの候補を作り直す。
+  function restoreDiscarding(record, seq) {
+    if (!record?.discarding || entries.has(record.id) || candidates.get(record.id)?.released) return;
+    candidates.set(record.id, { seq, released: true, stop: record, handOff: { protect: false }, removedInApp: record.removedInApp === true });
+  }
   // 確定した候補のペインの所有を外し、通常のペインへ戻す。失敗したら false（次の周期でここからやり直す）。
   function handOffCandidate(id, candidate) {
     const { entry } = candidate.handOff;
@@ -1100,6 +1113,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         released.add(id);
       }
       const agent = agents.find(item => item.id === id);
+      if (candidate.removedInApp) saveRemovedMark(id);
       try {
         files.removeLeftovers?.(id);
         // 印を消す・置き換える操作は、片付けの最後の 1 回にする（このあとに失敗しうる片付けを残さない）。
@@ -1309,9 +1323,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     }
     if (removedId !== undefined) {
       handedOffStops.delete(removedId);
+      // 起動の直後で、片付け中の記録を候補に戻す前の削除は、ここで戻す。
+      try { restoreDiscarding(files.read(removedId), seq); } catch (error) { console.warn('Resident record:', error.message); }
       const candidate = candidates.get(removedId);
-      if (candidate?.released) candidate.removedInApp = true; // 所有を外したものは、片付けを続ける。
-      else candidates.delete(removedId); // アプリ内の削除は、候補にせず今までどおり扱う。
+      if (candidate?.released) { // 所有を外したものは、片付けを続ける。
+        candidate.removedInApp = true;
+        saveRemovedMark(removedId);
+      } else candidates.delete(removedId); // アプリ内の削除は、候補にせず今までどおり扱う。
     }
     for (const entry of entries.values()) {
       const next = desired.get(entry.record.id) || null;
@@ -1344,17 +1362,13 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       // 前の起動で片付けが済まなかった記録（片付け中の印）は、定義の有無によらず確定済みの候補に戻し、片付けを先に終える。
       let records = [];
       try { records = files.list?.() || []; } catch (error) { console.warn('Resident record list:', error.message); }
-      const restoreDiscarding = record => {
-        if (!record?.discarding || entries.has(record.id) || candidates.get(record.id)?.released) return;
-        candidates.set(record.id, { seq, released: true, stop: record, handOff: { protect: false } });
-      };
-      records.forEach(restoreDiscarding);
+      for (const record of records) restoreDiscarding(record, seq);
       for (const agent of agents) {
         if (entries.has(agent.id) || candidates.get(agent.id)?.released) continue;
         let stored;
         let corrupt = '';
         try { stored = files.read(agent.id); } catch (error) { corrupt = error.message; }
-        if (stored?.discarding) { restoreDiscarding(stored); continue; } // 一覧を取れなかったときも、復元元にしない。
+        if (stored?.discarding) { restoreDiscarding(stored, seq); continue; } // 一覧を取れなかったときも、復元元にしない。
         const record = stored || blankRecord(agent.id, agent.engine, handedOffStops.get(agent.id));
         const entry = trackAccess({ record, desired: agent, revision: 0, token: null, runningSince: null, corrupt });
         if (corrupt) { console.warn('Resident record:', corrupt); transition(entry, { status: 'error', reason: 'record-corrupt', failures: MAX_FAILURES }); }

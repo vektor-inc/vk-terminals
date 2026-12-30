@@ -1426,6 +1426,8 @@ function pendingFiles(c) {
   return require('../utils/residentHandoffFiles').createHandoffFiles(directory);
 }
 const pendingCount = files => files.listPending('one').length;
+// 本体がランタイムへ渡している、確定のあとの引き渡し。
+const confirmedByMain = c => ids => vm.runInNewContext(main.match(/^ +handOffConfirmed: (.*),$/m)[1], c.context)(ids);
 const gateOf = () => { let open; const promise = new Promise(resolve => { open = resolve; }); return { promise, open }; };
 
 // 稼働中の定義 one を回復の一覧から外し、手放しの順番が来る前で止める。
@@ -1515,7 +1517,7 @@ test('候補をアプリ内で削除すると、AI を終了して片付ける',
 });
 
 // 起動時: 記録だけがある未登録の常駐 one が回復の一覧に無く、別の常駐の復元を待っている。
-async function startupCandidate(t, { stopped = false } = {}) {
+async function startupCandidate(t, { stopped = false, overrides = {} } = {}) {
   const gate = gateOf();
   const token = '33333333-3333-4333-8333-333333333333';
   const record = (id, termId) => ({ version: 1, id, engine: 'claude', stopped: false, status: 'running', termId, ownerToken: token, conversationId: '22222222-2222-4222-8222-222222222222', failures: 0, error: '', definitionHash: '' });
@@ -1532,6 +1534,9 @@ async function startupCandidate(t, { stopped = false } = {}) {
     stop: async request => { calls.stops.push(request.termId); },
     restore: async value => { restored.push(value.id); if (value.id === 'two') await gate.promise; return { termId: value.id === 'one' ? '7' : '8', token }; },
     screen: async () => null, alive: async () => true, handoff,
+    // 確定のあとの引き渡しは、本体の実物を渡す。
+    handOffConfirmed: confirmedByMain(c),
+    ...overrides,
   });
   c.context.residentRuntime = create();
   Object.assign(c.context, { process: { platform: 'darwin' } });
@@ -1690,7 +1695,7 @@ async function twoReconciles(t, { stopped = false } = {}) {
     stop: async request => { calls.stops.push(request.termId); },
     restore: async value => { await gates[value.id]?.promise; return value.id === 'three' ? null : { termId: value.termId, token: OWNER }; },
     screen: async () => null, alive: async () => true, handoff: handoffStub(files),
-    handOffConfirmed: () => c.context.releaseUnownedResidentPanes(c.context.currentResidentDefinitionIds()),
+    handOffConfirmed: ids => c.context.releaseUnownedResidentPanes(ids),
   });
   c.context.residentRuntime = runtime;
   Object.assign(c.context, { process: { platform: 'darwin' } });
@@ -1830,20 +1835,6 @@ test('登録済みの候補の記録を削除できないうちは片付けを�
   assert.deepEqual(s.c.calls.stops, []);
 });
 
-for (const stopped of [false, true]) {
-  test(`記録の削除が直る前に定義が戻ると、片付け途中の記録を使わず、停止の要求${stopped ? 'ありは停止のまま' : 'なしは新しい会話で起動する'}`, async t => {
-    const s = await unremovableCandidate(t, { stopped });
-    const before = s.launches.filter(([id]) => id === 'one').length;
-    s.c.write(listed());
-    s.c.context.residentAgents.read(); // 手放したペインはトークンが無いため、定義を読む入口から読む。
-    await s.c.settle();
-    const added = s.launches.filter(([id]) => id === 'one').slice(before);
-    assert.deepEqual(added, stopped ? [] : [['one', null]]);
-    assert.equal(s.c.runtime.states().find(state => state.id === 'one').status === 'stopped', stopped);
-    assert.equal(s.store.get('one').stopped, stopped);
-  });
-}
-
 // A24: 未確定の候補も、起動票で常駐ペインと判定する。
 test('起動時の未登録の候補は、確定するまで保護の判定に含めて手放さず、確定のあとは通常のペインにする', async t => {
   const s = await startupCandidate(t);
@@ -1864,7 +1855,7 @@ test('登録済みの候補は、確定するまで保護の判定に含め、�
 });
 
 test('手放しの確定のあとに、残ったペインを手放す処理を本体が渡している', () => {
-  assert.match(block(main, 'function startResidents') + main, /handOffConfirmed: \(\) => releaseUnownedResidentPanes\(currentResidentDefinitionIds\(\)\),/);
+  assert.match(block(main, 'function startResidents') + main, /handOffConfirmed: ids => releaseUnownedResidentPanes\(ids\),/);
 });
 
 test('画面のメインフレーム以外からのペインを閉じる要求は受け付けない', () => {
@@ -1874,4 +1865,159 @@ test('画面のメインフレーム以外からのペインを閉じる要求�
   assert.deepEqual(w.killed, []);
   w.kill();
   assert.deepEqual(w.killed, ['7']);
+});
+
+// A25: 実際のファイルと削除の順で、預かった文だけを消せない状態にする。
+function failPendingRemoval(t) {
+  const original = fs.rmSync;
+  const failing = { on: true };
+  fs.rmSync = (file, options) => {
+    if (failing.on && String(file).endsWith('.pending')) throw new Error('permission denied');
+    return original(file, options);
+  };
+  t.after(() => { fs.rmSync = original; });
+  return failing;
+}
+
+async function cleanupWaiting(t, { registered, stopped }) {
+  const c = connectedSidebar(t, listed());
+  const directory = path.dirname(c.file);
+  const pendingStore = pendingFiles(c);
+  const files = require('../utils/residentAgentFiles').createResidentFiles(directory);
+  const launches = [];
+  const create = () => require('../utils/residentAgentRuntime').createResidentRuntime({
+    files,
+    launch: async request => { launches.push([request.agent.id, request.conversationId]); const termId = request.agent.id === 'one' ? '7' : '8'; request.onPane?.(termId); return { termId, conversationId: request.conversationId || CONVERSATION }; },
+    stop: async () => {}, restore: async () => null, screen: async () => null, alive: async () => true,
+    handoff: handoffStub(pendingStore), handOffConfirmed: confirmedByMain(c),
+  });
+  let runtime = create();
+  c.context.residentRuntime = runtime;
+  Object.assign(c.context, { process: { platform: 'darwin' } });
+  const settle = async () => { for (let i = 0; i < 4; i++) { await tick(); await runtime.tick(); } await c.sidebar.whenLoadsSettled(); };
+  if (registered) {
+    c.context.reconcileResidents({ cleanup: true, announce: true });
+    await settle();
+    if (stopped) { await runtime.stop('one'); await settle(); }
+  } else {
+    for (const id of ['one', 'two']) {
+      files.save({ version: 1, id, engine: 'claude', stopped: id === 'one' && stopped, stopCount: 1, status: 'stopped', termId: null, conversationId: CONVERSATION, failures: 0, error: '', definitionHash: '' });
+    }
+  }
+  assert.equal(pendingStore.addPending('one', PENDING_TEXT).ok, true);
+  const failing = failPendingRemoval(t);
+  breakFile(c);
+  c.write(onlyTwo());
+  if (registered) mainReads(c); else c.context.reconcileResidents({ cleanup: true, announce: true });
+  await settle();
+  const before = launches.filter(([id]) => id === 'one').length;
+  const added = () => launches.filter(([id]) => id === 'one').slice(before);
+  const state = () => runtime.states().find(item => item.id === 'one');
+  const returnDefinition = async () => { c.write(listed()); c.context.residentAgents.read(); await settle(); };
+  const restart = async () => { await runtime.close(); runtime = create(); c.context.residentRuntime = runtime; c.context.reconcileResidents({ cleanup: true, announce: true }); await settle(); };
+  return { c, files, pendingStore, failing, settle, added, state, returnDefinition, restart, runtime: () => runtime };
+}
+
+const assertWaiting = (s, stopped) => {
+  assert.deepEqual(s.added(), []);
+  assert.equal(s.state().status, stopped ? 'stopped' : 'starting');
+  assert.equal(s.state().ownershipPending, true);
+  assert.equal(s.state().termId, null);
+  assert.equal(s.runtime().isStopped('one'), stopped);
+  assert.equal(s.files.read('one').conversationId, null);
+};
+const assertRenewed = (s, stopped) => {
+  assert.equal(pendingCount(s.pendingStore), 0);
+  assert.deepEqual(s.added(), stopped ? [] : [['one', null]]);
+  assert.equal(s.state().status === 'stopped', stopped);
+  assert.equal(s.state().ownershipPending, false);
+  assert.equal(s.files.read('one').stopped, stopped);
+  assert.equal(s.files.read('one').discarding, undefined);
+};
+
+for (const registered of [true, false]) {
+  for (const stopped of [false, true]) {
+    const name = `${registered ? '登録済み' : '未登録'}・${stopped ? '停止済み' : '動作中'}`;
+    test(`片付けの途中で定義が戻っても、削除が済むまで起動せず、停止の要求を引き継ぐ（${name}）`, async t => {
+      const s = await cleanupWaiting(t, { registered, stopped });
+      await s.returnDefinition();
+      assertWaiting(s, stopped);
+      s.failing.on = false;
+      await s.settle();
+      assertRenewed(s, stopped);
+    });
+
+    test(`片付けの途中でアプリを起動し直しても、古い預かった文を読み込まず、片付けを先に終える（${name}）`, async t => {
+      const s = await cleanupWaiting(t, { registered, stopped });
+      await s.returnDefinition();
+      await s.restart();
+      assertWaiting(s, stopped);
+      s.failing.on = false;
+      await s.settle();
+      assertRenewed(s, stopped);
+    });
+  }
+}
+
+test('片付けを待つ間の保存・停止・再開・預かり・削除は、起動も片付けの取り消しもしない', async t => {
+  const s = await cleanupWaiting(t, { registered: true, stopped: false });
+  await s.returnDefinition();
+  appOperations(s.c)('save', agent('one', '一番改'));
+  await s.settle();
+  assertWaiting(s, false);
+  await assert.rejects(s.runtime().stop('one'), /not found/);
+  await assert.rejects(s.runtime().resume('one'), /not found/);
+  assert.equal(s.runtime().handoff.addPending('one', PENDING_TEXT).ok, false);
+  await appOperations(s.c)('remove', 'one');
+  await s.settle();
+  assert.equal(s.state(), undefined);
+  s.failing.on = false;
+  await s.settle();
+  assert.equal(pendingCount(s.pendingStore), 0);
+  assert.equal(s.files.read('one'), null);
+  assert.deepEqual(s.added(), []);
+});
+
+// A26: 確定のあとの引き渡しは、定義を読み直さない。
+for (const path_ of ['調停の末尾', '周期の処理']) {
+  test(`復元を待つ間にファイルがまた壊れても、確定したペインを通常のペインにする（${path_}で確定）`, async t => {
+    let failures = path_ === '周期の処理' ? 1 : 0;
+    const s = await startupCandidate(t, { overrides: { deferUnlisted: () => { if (failures > 0) { failures--; throw new Error('disk full'); } } } });
+    let reads = 0;
+    const store = s.c.context.residentAgents;
+    const read = store.read;
+    store.read = () => { reads++; return read(); };
+    fs.writeFileSync(s.c.file, '{ broken'); // まだ誰も読んでいない。
+    await s.release();
+    if (path_ === '周期の処理') {
+      assert.equal(s.c.pane.residentToken, TOKEN_ONE);
+      await s.c.context.residentRuntime.tick();
+      await s.settle();
+    }
+    assert.equal(s.records.has('one'), false);
+    assert.equal(s.c.pane.residentToken, null);
+    assert.equal(reads, 0);
+  });
+}
+
+test('片付けを待つ間に、定義が読めなくなる・もう一度抜けても、停止の要求を失わず、起動しない', async t => {
+  const s = await cleanupWaiting(t, { registered: true, stopped: true });
+  await s.returnDefinition();
+  breakFile(s.c);
+  s.c.context.residentAgents.read();
+  s.failing.on = false;
+  await s.settle();
+  assert.equal(pendingCount(s.pendingStore), 1); // 読めない間は、片付けも進めない。
+  s.failing.on = true;
+  await s.returnDefinition();
+  assertWaiting(s, true);
+  s.c.write(onlyTwo());
+  s.c.context.residentAgents.read();
+  s.c.context.reconcileResidents({ cleanup: true, announce: true });
+  await s.settle();
+  await s.returnDefinition();
+  assertWaiting(s, true);
+  s.failing.on = false;
+  await s.settle();
+  assertRenewed(s, true);
 });

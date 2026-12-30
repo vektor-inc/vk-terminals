@@ -690,3 +690,38 @@ for (const keepLaunch of [true, false]) {
     assert.equal(tickets().length, keepLaunch ? 1 : 0);
   });
 }
+
+// A27: 停止の前に取り直した会話の ID は、待つ間に定義が無くなっても、終了した起動の会話として残す。
+const gated = () => { let open; const promise = new Promise(resolve => { open = resolve; }); return { promise, open }; };
+for (const [flow, recoveredFirst] of [['手放しの候補の停止', true], ['停止の途中で候補になった停止', false]]) {
+  for (const [label, returns] of [['終了の確認の前に定義が戻る', 'before'], ['終了の確認のあとに定義が戻る', 'after'], ['定義が戻らない', null]]) {
+    if (returns === 'after' && !recoveredFirst) continue;
+    test(`取り直した Codex の会話 ID: ${flow}・${label}`, async t => {
+      const gate = gated(); const reached = gated();
+      let f;
+      f = codexStopFixture(t, { findConversation: () => NEW_CONVERSATION, stopPane: async () => { reached.open(); await gate.promise; } });
+      const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+      f.adapter.setRuntime(runtime);
+      await runtime.reconcile({ agents: [codexAgent], error: '' });
+      const dropped = () => runtime.reconcile({ agents: [], error: '' }, { recovered: true });
+      const stopping = runtime.stop('one');
+      let first;
+      if (recoveredFirst) first = dropped();
+      await reached.promise;
+      if (!recoveredFirst) first = dropped();
+      let back;
+      if (returns === 'before') back = runtime.reconcile({ agents: [codexAgent], error: '' });
+      if (returns === 'after') runtime.observeDefinitions({ agents: [], error: '読めません' }); // 確定を止める。
+      gate.open();
+      await Promise.all([stopping, first, back]);
+      if (returns === 'after') {
+        assert.equal(f.files.read('one').conversationId, NEW_CONVERSATION);
+        await runtime.reconcile({ agents: [codexAgent], error: '' });
+      }
+      if (!returns) { assert.equal(f.files.read('one'), null); return; }
+      assert.equal(f.files.read('one').conversationId, NEW_CONVERSATION);
+      assert.equal(f.files.read('one').stopped, true);
+      assert.equal(runtime.states()[0].conversationId, NEW_CONVERSATION);
+    });
+  }
+}

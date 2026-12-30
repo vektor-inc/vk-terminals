@@ -4645,8 +4645,8 @@ function startResidents() {
     isScreenCurrent: (id, state) => state?.renderGeneration === getRenderGeneration() && state?.screenIdentifierGeneration === agentGenerations.get(id)
       && conditionalTerminalInput.isCurrent(id, { agentGeneration: agentGenerations.get(id), screenIdentifier: state.screenIdentifier }),
     notify: notifyResidentState,
-    // 手放しが確定したあと、通常のペインへ戻す。
-    handOffConfirmed: () => releaseUnownedResidentPanes(currentResidentDefinitionIds()),
+    // 手放しが確定したあと、通常のペインへ戻す。確定に使った一覧を受け取り、読み直さない。
+    handOffConfirmed: ids => releaseUnownedResidentPanes(ids),
     handoff: createResidentHandoffDeps(),
   });
   residentAdapter.setRuntime(residentRuntime);

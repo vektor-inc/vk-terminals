@@ -678,7 +678,7 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // 会話を調べる前に、記録したプロセスと同じかを確かめる（alive と同じ照合: プロセス表と、結果ファイルの lstart）。一致したときだけ、ランナーの子プロセスから求める。
   // 求められなければ（照合に通らない・表が取れない・時間切れを含む）、結果ファイルの ID は使わず、今の記録のまま停止を続ける（結果ファイルの ID は alive が反映する）。
   // 失敗・遅れで停止は止めず、失敗にもしない。取り直した ID は、起動結果にあった古い ID の印と一緒に記録へ書き、古い結果ファイルの ID で戻らないようにする。
-  async function refreshCodexConversation(record, owner) {
+  async function refreshCodexConversation(record, owner, onConversation = () => {}) {
     if (record.engine !== 'codex' || !runtime) return;
     try {
       let result = null;
@@ -692,7 +692,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
       }, conversationLookupMs);
       if (!isValidConversationId(id)) return;
       if (owners.get(record.termId) !== owner) return; // 待つ間に所有が外れた・変わった。
-      // 定義が無くなっている・持ち主が変わっていれば、ランタイムが反映しない。
+      onConversation(id);
+      // 定義が無くなっている・持ち主が変わっていれば、ランタイムが反映しない（停止の呼び出し元は、上で受け取った ID を控える）。
       runtime.rememberConversation(owner.id, owner.token, id, { staleResultId: result.conversationId ?? null });
     } catch (error) {
       console.warn('Resident conversation refresh:', error.message);
@@ -713,10 +714,10 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
   // beforeRelease は、ペインの終了が済んでから、起動の情報（起動票・起動結果・所有）を消す直前に待ちを挟まず呼ぶ。
   // true でなければ何も消さず false を返す（呼び出し側が、次の調停でやり直す）。
   // termination を渡すと、終了の段階を書く。
-  async function stop(record, { beforeSignal, beforeRelease = () => true, termination } = {}) {
+  async function stop(record, { beforeSignal, beforeRelease = () => true, termination, onConversation } = {}) {
     const owner = ownerOf(record);
     // 引き継ぎを取りやめて停止するときは、動いている新しい会話の ID を取り直さない（元の会話の ID を上書きしない）。通常の停止では取り直す。
-    if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner);
+    if (record.preserveConversationId !== true) await refreshCodexConversation(record, owner, onConversation);
     if (termination) termination.stage ||= 'before-signal';
     if (await stopPane(record.termId, { ownerToken: owner.token, beforeSignal, ...(termination ? { onSignal: () => markSignaled(termination) } : {}) }) === 'deferred') return 'deferred';
     if (termination) termination.stage = 'confirmed';

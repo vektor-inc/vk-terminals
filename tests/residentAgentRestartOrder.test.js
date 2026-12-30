@@ -3049,7 +3049,7 @@ function wireMainRestart(w) {
     ptys: w.panes, console, performance, STOP_GUARDED, RESTART_GUARDED: 'guarded', RESTART_HANDOVER_FAILED: 'handover-failed', LOG_PREFIX: '',
     restartAgentOperations: new Map(), restartTrustResponders: new Map(), paneCreationTrustWatchers: new Map(), shellStartupReadiness: new WeakMap(),
     claimPaneRestartSlot: () => ({ slot: null, release() {} }), stagePaneBackgroundWork: () => ({ options: {}, commit() {}, discard() {} }),
-    bindHolderBackgroundWork() {}, win: null, lastPaneLayout: null, applyEngineChangeToLayout: require('../utils/windowLifecycle').applyEngineChangeToLayout, conditionalTerminalInput: { markChanged() {} }, ptyShellExecutables: new Map(),
+    bindHolderBackgroundWork() {}, win: null, conditionalTerminalInput: { markChanged() {} }, ptyShellExecutables: new Map(),
     agentGenerations: { get: () => 1, increment: () => 2 },
     agentLifecycles: { cancelPending() {}, initialize: () => 'launch', prepare: async (id, generation, token, pid, command) => ({ status: 'skipped', command }), activate: async () => {}, isCurrent: () => true },
     RESOLVED_TRUST_WINDOW_MS: 0, RESOLVED_READY_GRACE_MS: 0, workPaneMark: () => null, attachTrustAutoResponder: () => ({ dispose() {} }), isTaskPolicyCodexLaunch: () => false, launchInputQuiet: { begin() {} },

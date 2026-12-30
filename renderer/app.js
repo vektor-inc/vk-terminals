@@ -6811,12 +6811,43 @@ function residentPlacement(termId, residentProtected) {
   return { resident, residentCloseHeld };
 }
 
-// ウィンドウを作り直したときの保護中のペインの置き場を決める。サイドバーの一覧は、復元を問い合わせる前に読み終えておく。
+// ウィンドウを作り直したときの保護中のペインの置き場を決める。復元はサイドバーの一覧の読み込みを待たない。
+// 最初の読み込みが終わっていないペインは、常駐のままにして、あとで判定し直すものとして返す。
 // 起動時の復元は常駐の復元より前でカードを確かめられないため、印（residentCheckCard）が付かず、常駐のままになる。
 function placeRestoredResidentPanes(panes) {
+  const pending = [];
   for (const pane of panes) {
-    if (pane.residentCheckCard === true) Object.assign(pane, residentPlacement(pane.id, true));
+    if (pane.residentCheckCard !== true) continue;
+    if (residentSidebar?.isFirstLoadPending()) pending.push({ paneId: pane.paneId, termId: String(pane.id) });
+    else Object.assign(pane, residentPlacement(pane.id, true));
   }
+  return pending;
+}
+
+// 一覧の読み込み中に常駐のまま作ったペインを、読み終えた時点で1回だけ判定し直し、カードから開けないものを通常の並びへ移す。
+// 変換中・引き渡しの最中・描画できなかったものは、あとでやり直す。終了した・通常のペインになったものは、対象から外す。
+function recheckRestoredResidentPanes(pending) {
+  const composing = workPaneCompositionActive || Object.values(terminals).some(t => t.composing);
+  let moved = false;
+  const rest = pending.filter(({ paneId, termId }) => {
+    const t = terminals[paneId];
+    if (!t || t.termId !== termId || !t.resident) return false;
+    if (composing || !initialRenderDone || handingOverResidentPanes.has(termId)) return true;
+    const placement = residentPlacement(termId, true);
+    if (placement.resident) return false;
+    t.residentCloseHeld = true;
+    if (!showDemotedPane(paneId, { created: false })) {
+      t.residentCloseHeld = false;
+      return true;
+    }
+    moved = true;
+    return false;
+  });
+  if (rest.length) setTimeout(() => recheckRestoredResidentPanes(rest), 1000);
+  if (!moved) return;
+  residentSidebar?.sync();
+  requestAnimationFrame(() => fitAll());
+  schedulePaneLayoutSave();
 }
 
 // 閉じたのに本体が終了を断ったペインへ、端末を作り直してつなぐ。
@@ -10985,8 +11016,6 @@ async function initApp() {
   if (initialRestorePending && Object.keys(terminals).length === 0) {
     initialRestorePending = false;
     let restored = null;
-    // 置き場の判定に使う一覧は、復元を問い合わせる前に読む。応答のあとに待ちを挟むと、待つ間に終了したペインの端末まで作ってしまう。
-    try { await residentSidebar?.load(); } catch (error) { console.warn('resident list load failed', error); }
     restoreWaitingUpdates = new Map();
     try { restored = await VKIpc.invoke('terminal:restore'); } catch (error) { console.warn('pane restore failed', error); }
     if (restored?.panes?.length) {
@@ -10995,7 +11024,7 @@ async function initApp() {
       internalBrowserWide = null;
       focusedPaneId = null;
       const validPanes = restored.panes.filter(p => /^pane-\d+$/.test(p.paneId) && /^\d+$/.test(String(p.id)));
-      placeRestoredResidentPanes(validPanes);
+      const pendingResidentChecks = placeRestoredResidentPanes(validPanes);
       const ids = new Set(validPanes.map(p => p.paneId));
       // 常駐ペインは、保存された並びのどこにあっても（古い保存も含めて）グリッドにも格納一覧にも置かない。
       const restoredLayout = ResidentPaneView.layoutForRestore(restored.order, restored.stashOrder, validPanes);
@@ -11030,8 +11059,10 @@ async function initApp() {
       initialRenderDone = true;
       requestAnimationFrame(() => {
         for (const id of tree.order) fitTerminal(id);
-        for (const p of validPanes) markRestoredPaneRedraw(terminals[p.paneId], true);
-        VKIpc.send('terminal:restore-ready', validPanes.map(p => ({ id: p.id, cols: terminals[p.paneId].term.cols, rows: terminals[p.paneId].term.rows })));
+        // 描画を待つ間に終了したペインは端末が片付いているため、残っているペインだけを準備完了にする。
+        const alive = validPanes.filter(p => terminals[p.paneId]?.termId === p.id);
+        for (const p of alive) markRestoredPaneRedraw(terminals[p.paneId], true);
+        VKIpc.send('terminal:restore-ready', alive.map(p => ({ id: p.id, cols: terminals[p.paneId].term.cols, rows: terminals[p.paneId].term.rows })));
       });
       readyScheduled = true;
       if (restored.holderWarning) showGenericToast(restored.holderWarning, 'default', { persistent: true });
@@ -11060,6 +11091,8 @@ async function initApp() {
           else if (result.abandoned.length) VKIpc.send('terminal:restore-abandon', result.abandoned);
         }
       }
+      // 一覧の読み込みは、失敗や例外で終わっても判定し直す。
+      if (pendingResidentChecks.length) void residentSidebar.whenLoadsSettled().then(() => recheckRestoredResidentPanes(pendingResidentChecks));
       if (Object.keys(terminals).length) return;
     }
     restoreWaitingUpdates = null;

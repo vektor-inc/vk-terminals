@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
+const { JSDOM } = require('jsdom');
 const { agentKey } = require('../utils/residentAgentFiles');
 const { applyPaneStateToLayout, planLivePaneReattach } = require('../utils/windowLifecycle');
 
@@ -301,7 +302,7 @@ function paneScreen({ openable = true, ...overrides } = {}) {
   const context = {
     initialRenderDone: true, workPaneCompositionActive: false, handingOverResidentPanes: new Set(), console: { warn() {} },
     tree: { order: [], stashOrder: [] }, terminals: {}, paneFocusMode: null, internalBrowserWide: null, focusedPaneId: null,
-    residentSidebar: { canOpenTermId: () => openable, reloadIfIdle: () => { reloads++; }, load: async () => { calls.push('load'); }, sync() {}, agentIdForTermId: () => null },
+    residentSidebar: { canOpenTermId: () => openable, reloadIfIdle: () => { reloads++; }, isFirstLoadPending: () => false, sync() {}, agentIdForTermId: () => null },
     newId: () => 'pane-9', isSafeExternalUrl: () => true, residentUnconfirmedCount: 0, RESIDENT_UNCONFIRMED_TOAST: 'unconfirmed',
     createTerminal: async (paneId, _cwd, options, result) => { calls.push('create'); context.terminals[paneId] = { termId: result.id, resident: options.resident === true, term: { cols: 80, rows: 24 } }; },
     placeNewPane: id => context.tree.order.push(id), resetGridSizing() {}, render: () => calls.push('render'), updatePaneCloseLock() {}, recomputeStatus() {}, fitAll() {},
@@ -415,54 +416,146 @@ test('起動時の復元は、カードを確かめずに常駐のままにす�
   assert.equal(startup.resident, true);
 });
 
-// 画面の起動処理のうち復元の部分を、実物のまま動かす。本体は、問い合わせの時点で生きているペインを返す。
-async function restoreWithExitDuringListLoad(exited) {
-  const live = new Map([['7', { paneId: 'pane-7', resident: true, residentCheckCard: true }], ['8', { paneId: 'pane-8' }]]);
-  const sent = []; const handlers = {};
+// 画面の起動処理のうち復元の部分と、読み込み後の判定し直しを、実物のまま動かす。サイドバーの一覧の読み込みは、finishLoad を呼ぶまで終わらない。
+// panes は本体で生きているペイン。openable は、読み込みが終わったあとにカードから開けるペイン番号。
+function restoreScreen({ panes = [['7', true], ['8', false]], openable = [] } = {}) {
+  const sent = []; const handlers = {}; const frames = []; const timers = [];
+  let loaded = false; let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const live = new Map(panes.map(([id, resident]) => [id, { paneId: `pane-${id}`, ...(resident ? { resident: true, residentCheckCard: true } : {}) }]));
   const context = {
     console: { warn() {} }, initialRestorePending: true, initialRenderDone: false, restoreWaitingUpdates: null, _idCounter: 0, DEFAULT_SIDEBAR_WIDTH: 280,
     terminals: {}, tree: null, paneFocusMode: null, internalBrowserWide: null, focusedPaneId: null,
+    workPaneCompositionActive: false, handingOverResidentPanes: new Set(),
     ResidentPaneView: require('../renderer/residentPaneView'),
     residentSidebar: {
-      canOpenTermId: () => true, reloadIfIdle() {},
-      // 一覧を読んでいる間に、シェルが終了する。
-      load: async () => { await tick(); for (const id of exited) { live.delete(id); handlers['terminal:exit'](id); } },
+      canOpenTermId: id => loaded && openable.includes(id), reloadIfIdle() {}, sync() {}, agentIdForTermId: () => null,
+      load: () => gate, isFirstLoadPending: () => !loaded, whenLoadsSettled: () => gate,
     },
     VKIpc: {
       on: (name, callback) => { handlers[name] = callback; },
       invoke: async () => ({ panes: [...live].map(([id, pane]) => ({ id, ...pane })), order: [...live.values()].filter(pane => !pane.resident).map(pane => pane.paneId), stashOrder: [] }),
       send: (...args) => sent.push(args),
     },
-    createTerminal: async (paneId, _cwd, options, result) => { context.terminals[paneId] = { termId: result.id, resident: options.resident, term: { cols: 80, rows: 24, focus() {} } }; },
-    closePane: paneId => { delete context.terminals[paneId]; },
-    isSafeExternalUrl: () => true, render() {}, updatePaneCloseLock() {}, recomputeStatus() {}, fitTerminal() {}, markRestoredPaneRedraw() {},
-    showGenericToast() {}, showRestoreWarning() {}, requestAnimationFrame: callback => callback(),
+    createTerminal: async (paneId, _cwd, options, result) => { context.terminals[paneId] = { termId: result.id, resident: options.resident, residentCloseHeld: options.residentCloseHeld, term: { cols: 80, rows: 24, focus() {} } }; },
+    closePane: paneId => { delete context.terminals[paneId]; context.tree.order = context.tree.order.filter(id => id !== paneId); },
+    placeNewPane: paneId => context.tree.order.push(paneId), isResidentShown: () => false, capturePaneScreen: () => () => {},
+    flushPendingLayoutUpdate() {}, terminalPaneIdOfFocus: () => null, captureRenderFocus: () => null, restoreRenderFocus() {}, isFocusLost: () => false,
+    isSafeExternalUrl: () => true, render() {}, updatePaneCloseLock() {}, recomputeStatus() {}, fitTerminal() {}, fitAll() {}, markRestoredPaneRedraw() {}, schedulePaneLayoutSave() {},
+    showGenericToast() {}, showRestoreWarning() {}, requestAnimationFrame: callback => frames.push(callback), setTimeout: callback => timers.push(callback),
   };
   const start = renderer.indexOf('  if (initialRestorePending && Object.keys(terminals).length === 0) {');
   const restore = renderer.slice(start, renderer.indexOf('  // 起動時に既存端末が残っていた場合の防御', start));
-  vm.runInNewContext(block(renderer, 'function residentPlacement') + (block(renderer, 'function placeRestoredResidentPanes') || block(renderer, 'async function placeRestoredResidentPanes'))
+  vm.runInNewContext(['function residentPlacement', 'function placeRestoredResidentPanes', 'async function placeRestoredResidentPanes',
+    'function recheckRestoredResidentPanes', 'function showDemotedPane'].map(marker => block(renderer, marker)).join('')
     + block(renderer, "VKIpc.on('terminal:exit'", '\n});') + `async function restoreStep() {\n${restore}\nreturn 'initial-pane';\n}`, context);
-  return { outcome: await context.restoreStep(), context, sent };
+  const paint = () => frames.splice(0).forEach(callback => callback());
+  return {
+    context, sent, timers, paint,
+    // 読み込みを待って復元が止まっていれば 'blocked'。
+    run: () => Promise.race([context.restoreStep(), tick().then(tick).then(() => 'blocked')]),
+    exit: id => { live.delete(id); handlers['terminal:exit'](id); },
+    finishLoad: async () => { loaded = true; release(); await tick(); paint(); },
+    ready: () => sent.filter(args => args[0] === 'terminal:restore-ready').map(args => args[1].map(pane => pane.id).join()),
+    placed: () => Object.values(context.terminals).map(t => [t.termId, t.resident ? 'card' : 'grid', !!t.residentCloseHeld, context.tree.order.includes(`pane-${t.termId}`)]),
+  };
 }
 
-for (const [name, exited, remaining] of [['通常ペイン', ['8'], ['7']], ['常駐ペイン自身', ['7'], ['8']], ['すべてのペイン', ['7', '8'], []]]) {
-  test(`作り直した画面が一覧を読む間に${name}が終了しても、終了したペインの端末を作らない`, async () => {
-    const { outcome, context, sent } = await restoreWithExitDuringListLoad(exited);
-    assert.equal(JSON.stringify(Object.values(context.terminals).map(t => t.termId)), JSON.stringify(remaining));
-    const ready = sent.filter(args => args[0] === 'terminal:restore-ready').flatMap(args => args[1].map(pane => pane.id));
-    assert.equal(JSON.stringify(ready), JSON.stringify(remaining));
-    // すべて終了していたら、最初のペインを作る処理へ進み、画面を空のままにしない。
-    assert.equal(outcome, remaining.length ? undefined : 'initial-pane');
+test('一覧の読み込みが終わらなくても、復元0件の起動は最初の描画へ進む', async () => {
+  const f = restoreScreen({ panes: [] });
+  assert.equal(await f.run(), 'initial-pane');
+});
+
+test('一覧の読み込みが終わらなくても、生きているペインの準備完了を送り、保護中のペインはいったん常駐にする', async () => {
+  const f = restoreScreen();
+  assert.equal(await f.run(), undefined);
+  f.paint();
+  assert.deepEqual(f.ready(), ['7,8']);
+  assert.equal(JSON.stringify(f.placed()), JSON.stringify([['7', 'card', false, false], ['8', 'grid', false, true]]));
+});
+
+for (const [name, openable, expected] of [
+  ['正常に終わり、開ける', ['7'], ['7', 'card', false, false]],
+  ['読み取りエラー・例外で終わるか、カードが無く、開けない', [], ['7', 'grid', true, true]],
+]) {
+  test(`後から一覧の読み込みが${name}ペインは、置き場=${expected[1]}・閉じるボタンのロック=${expected[2]}`, async () => {
+    const f = restoreScreen({ openable });
+    await f.run(); f.paint();
+    await f.finishLoad();
+    assert.equal(JSON.stringify(f.placed()[0]), JSON.stringify(expected));
+    assert.equal(f.timers.length, 0);
   });
 }
 
-test('タイトル・PR の状態とエンジンの入れ替えは、ウィンドウがあっても戻す並びの記録に反映する（復元の途中は画面に届かない）', () => {
-  const title = main.indexOf("win.webContents.send('terminal:title'");
-  assert.ok(main.lastIndexOf('lastPaneLayout = applyTitleUpdateToLayout', title) > main.lastIndexOf('const paneNoteUpdate = parsePaneNoteUpdate', title));
-  for (const match of main.matchAll(/win\.webContents\.send\('terminal:engine-changed'/g)) {
-    assert.match(main.slice(match.index - 300, match.index), /lastPaneLayout = applyEngineChangeToLayout\([^\n]*\n\s*if \(win/);
-  }
+test('判定し直しは、変換中は終わってから行う', async () => {
+  const f = restoreScreen();
+  await f.run(); f.paint();
+  f.context.workPaneCompositionActive = true;
+  await f.finishLoad();
+  assert.equal(f.placed()[0][1], 'card');
+  f.context.workPaneCompositionActive = false;
+  f.timers.shift()();
+  assert.equal(JSON.stringify(f.placed()[0]), JSON.stringify(['7', 'grid', true, true]));
 });
+
+test('判定し直しは、引き渡しの最中は待ち、通常のペインになっていれば触らない', async () => {
+  const f = restoreScreen();
+  await f.run(); f.paint();
+  f.context.handingOverResidentPanes.add('7');
+  await f.finishLoad();
+  assert.equal(f.placed()[0][1], 'card');
+  f.context.handingOverResidentPanes.clear();
+  f.context.terminals['pane-7'].resident = false;
+  f.timers.shift()();
+  assert.equal(f.context.terminals['pane-7'].residentCloseHeld, false);
+  assert.equal(f.timers.length, 0);
+});
+
+for (const [name, exited, remaining] of [['通常ペイン', ['8'], ['7']], ['常駐ペイン自身', ['7'], ['8']], ['すべてのペイン', ['7', '8'], []]]) {
+  test(`一覧を読み込む間に${name}が終了しても、終了したペインの端末が残らない`, async () => {
+    const f = restoreScreen();
+    await f.run(); f.paint();
+    for (const id of exited) f.exit(id);
+    await f.finishLoad();
+    assert.equal(JSON.stringify(Object.values(f.context.terminals).map(t => t.termId)), JSON.stringify(remaining));
+    assert.equal(f.context.tree.order.length, remaining.length);
+  });
+}
+
+for (const [name, exited, remaining] of [['1つ', ['8'], '7'], ['すべて', ['7', '8'], '']]) {
+  test(`最初の描画を待つ間にペインが${name}終了しても、残りのペインの準備完了を送る`, async () => {
+    const f = restoreScreen();
+    await f.run();
+    for (const id of exited) f.exit(id);
+    f.paint();
+    assert.deepEqual(f.ready(), [remaining]);
+  });
+}
+
+// 実物のサイドバーで、最初の読み込みの終わり方ごとに、待ちの解決とカードから開けるかを確かめる。
+for (const [name, read, openable] of [
+  ['正常', () => ({ agents: [agent('one', '一番')] }), true],
+  ['読み取りエラー', () => ({ agents: [], error: '読めません' }), false],
+  ['描画の例外', () => ({ agents: [agent('one', '一番')] }), false],
+]) {
+  test(`サイドバーの最初の読み込みが${name}で終わると、待ちが解決し、カードから開ける=${openable}`, async t => {
+    const { window } = new JSDOM();
+    t.after(() => window.close());
+    const sidebar = require('../renderer/residentSidebar').createResidentSidebar({
+      document: window.document,
+      ipc: { invoke: async channel => (channel === 'resident-agents:read' ? read() : channel === 'resident-agents:states' ? [{ id: 'one', status: 'running', termId: '7' }] : { supported: true }) },
+      getPane: () => { if (name === '描画の例外') throw new Error('render failed'); return null; },
+      getShownPaneId: () => null, showPane() {}, focusPane() {}, hideShownPane() {}, confirmStop: async () => true, openEditor() {},
+      createHeader: () => ({ header: window.document.createElement('div') }), backgroundReason: '',
+    });
+    const loading = sidebar.load().catch(() => {});
+    assert.equal(sidebar.isFirstLoadPending(), true);
+    await sidebar.whenLoadsSettled();
+    await loading;
+    assert.equal(sidebar.isFirstLoadPending(), false);
+    assert.equal(sidebar.canOpenTermId('7'), openable);
+  });
+}
 
 test('変換の途中・画面の準備前は作り直さない', async () => {
   for (const overrides of [{ initialRenderDone: false }, { workPaneCompositionActive: true }]) {
@@ -477,7 +570,7 @@ test('カードから開けるのは、一覧が読み込み済みでエラー�
   const view = { loaded: true, readError: '', supported: true, definitions: [{ id: 'one' }], states: new Map([['one', { termId: '7' }], ['gone', { termId: '8' }]]) };
   assert.equal(canOpenTerm(view, '7'), true);
   assert.equal(canOpenTerm(view, '8'), false); // 一覧が古く、定義のカードが無い
-  for (const patch of [{ loaded: false }, { readError: '読めません' }, { supported: false }, { definitions: [] }, { states: new Map([['one', { termId: null }]]) }]) {
+  for (const patch of [{ loaded: false }, { readError: '読めません' }, { renderFailed: true }, { supported: false }, { definitions: [] }, { states: new Map([['one', { termId: null }]]) }]) {
     assert.equal(canOpenTerm({ ...view, ...patch }, '7'), false);
   }
 });

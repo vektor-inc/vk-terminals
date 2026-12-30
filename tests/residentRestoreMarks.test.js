@@ -13,7 +13,7 @@ const OTHER = '22222222-2222-4222-8222-222222222222';
 
 // 起動時の復元（main.js の terminal:restore）を、保持役と所有権の記録だけ差し替えて実際に動かす。
 // 常駐かどうかの判定（isProtectedResidentPane・residentMarks）は main.js の実物のまま使う。
-async function restore(t, { saved, live, tickets = [], owned = new Set(), folder = true, definitions = ['one', 'two'] }) {
+async function restore(t, { saved, live, tickets = [], owned = new Set(), folder = true, definitions = ['one', 'two'], exitDuringWait = [] }) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'resident-restore-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dataDir, 'resident-agents'), { recursive: true });
@@ -54,7 +54,7 @@ async function restore(t, { saved, live, tickets = [], owned = new Set(), folder
     registerTerminalProcess: (id, pane) => { ptys.set(id, pane); },
     ptys,
     normalizeHolderPane: (pane, tmuxPaneId) => ({ paneId: pane.paneId, termId: String(pane.termId), tmuxPaneId, cwd: pane.cwd || '' }),
-    restoreHolderBackgroundWork: async () => {}, withAcceptedWaiting: layout => layout, restoredPaneCount: 0, firstTerminalCreated: false,
+    restoreHolderBackgroundWork: async () => { for (const id of exitDuringWait) ptys.delete(id); }, withAcceptedWaiting: layout => layout, restoredPaneCount: 0, firstTerminalCreated: false,
   };
   context.holderConnection = { attach: async () => { context.tmuxHolder ||= new context.TmuxHolder(); } };
   vm.runInNewContext(wiring, context);
@@ -164,3 +164,14 @@ test('常駐ペインの保護の判定を揃える: アダプターが所有す
   });
   assert.equal(isProtected('4'), true);
 });
+
+for (const [name, exitDuringWait, remaining] of [['1つ', ['4'], ['7']], ['すべて', ['4', '7'], []]]) {
+  test(`起動時の復元で裏の作業の復元を待つ間にペインが${name}終了しても、残りのペインと並びを戻す`, async t => {
+    const { result } = await restore(t, {
+      saved: [{ termId: '4', paneId: 'pane-4', tmuxPaneId: '%4', cwd: '/tmp' }, { termId: '7', paneId: 'pane-7', tmuxPaneId: '%7', cwd: '/tmp' }],
+      live: [identity('4', 4), identity('7', 7)],
+      exitDuringWait,
+    });
+    assert.equal(JSON.stringify(result.panes.map(pane => pane.id)), JSON.stringify(remaining));
+  });
+}

@@ -198,7 +198,7 @@
       // 停止の要求は先に stopped: true で保存され、失敗しても（status が running のまま・error になっても）true のまま届くため、status では外さない。
       pendingStop: new Set(),
       // 進行中の定義の読み込みの数と、それが全部終わるのを待つ呼び出し。停止・再開の完了の読み上げは、読み込みが終わるまで待ってから名前を引き直す。
-      loadsInFlight: 0, loadWaiters: [],
+      loadsInFlight: 0, loadWaiters: [], renderFailed: false,
       // カードごとの操作の通し番号。新しい操作（停止・再開）が始まったら増やし、待っている間に古くなった完了の読み上げを捨てる。
       operationSeq: new Map(),
       // 状態の変化の読み上げの控え（カードごと）。pane は前回の { termId, label, visible }。
@@ -836,9 +836,12 @@
         view.panes.set(agent.id, { termId: model.state?.termId ?? null, label: model.pane?.label || '', visible: model.pane?.visible === true });
       }
       view.loaded = true;
+      // カードを描き終えるまでは、カードから開けるとみなさない（描画が例外で止まったときも同じ）。
+      view.renderFailed = true;
       // 読み込みでは保留を消さない。関係のないカードの再開を待つ読み上げを失うため。状態に合わせて続行・読み上げ・終了する。
       settleResumeAnnouncements();
       render();
+      view.renderFailed = false;
       if (focus && !watch.moved()) {
         focusTarget(focus);
         // 戻し先が使えず（サイドバーが閉じているなど）フォーカスが body のままなら、画面側が決めた行き先へ移す。
@@ -855,6 +858,10 @@
       focusCard(id) { const node = view.cards.get(id)?.main; if (!node || node.closest('[hidden], [inert]')) return false; node.focus(); return document.activeElement === node; },
       resumeFromRoom(id) { const agent = latestAgent(id); const model = agent && modelOf(agent); if (model && toggleAction(model.key, model.state) === 'resume') return onToggle(id); },
       load,
+      // 最初の読み込みが進行中（カードの有無がまだ分からない）か。
+      isFirstLoadPending() { return !view.loaded && view.loadsInFlight > 0; },
+      // 進行中の読み込みが全部終わるまで待つ。読み込みが失敗・例外で終わっても解決する。
+      async whenLoadsSettled() { while (view.loadsInFlight > 0) await new Promise(resolve => view.loadWaiters.push(resolve)); },
       // 読み込みが進んでいなければ読み直す（定期報告ごとの知らせで重ねて読まない）。
       reloadIfIdle() { if (!view.loadsInFlight) void load(); },
       canOpenTermId(termId) { return canOpenTerm({ ...view, supported: supported() }, termId); },
@@ -893,8 +900,8 @@
   }
 
   // 隠したペインをカードから開けるか。一覧が読み込み済みでエラーが無く、状態の番号に対応する定義のカードがあるときだけ。
-  function canOpenTerm({ loaded, readError, supported, definitions, states }, termId) {
-    if (!loaded || readError || !supported) return false;
+  function canOpenTerm({ loaded, readError, renderFailed, supported, definitions, states }, termId) {
+    if (!loaded || readError || renderFailed || !supported) return false;
     return definitions.some(agent => String(states.get(agent.id)?.termId ?? '') === String(termId));
   }
 

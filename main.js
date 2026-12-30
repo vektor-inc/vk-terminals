@@ -3448,12 +3448,16 @@ ipcMain.handle('terminal:restore', async (event) => {
   await restoreHolderBackgroundWork(backgroundWorkTargets, [...live.values()].map(identity => ({
     identity, generation: panes.find(pane => pane.tmuxPaneId === identity.paneId)?.generation ?? null,
   })));
+  // 待つ間に終了したペインは戻さない。
+  const livePanes = panes.filter(({ id }) => ptys.has(id));
+  const liveIds = new Set(livePanes.map(pane => pane.paneId));
+  const response = { panes: livePanes, order: restored.order.filter(id => liveIds.has(id)), stashOrder: restored.stashOrder.filter(id => liveIds.has(id)), focusedPaneId: liveIds.has(restored.focusedPaneId) ? restored.focusedPaneId : null };
   // 画面側の行列数が決まるまで採取を待つ。採取前のライブ出力は履歴に含める。
-  for (const saved of panes) { const pane = ptys.get(saved.id); pane.pendingReplay = pane.replay; }
+  for (const saved of livePanes) { const pane = ptys.get(saved.id); pane.pendingReplay = pane.replay; }
   if (!holderWarning) residentWorkPanes.finishRestoration();
-  restoredPaneCount = panes.length;
-  if (panes.length) firstTerminalCreated = true;
-  return { ...withAcceptedWaiting(restored), missing: metadataRejected && !panes.length ? -1 : missingSavedPaneCount(metadata.panes.length, matchedSavedCount), metadataLost: metadataRejected, holderWarning: holderWarning ? EMBEDDED_OPTIONS?.paneHolderWarning : null };
+  restoredPaneCount = livePanes.length;
+  if (livePanes.length) firstTerminalCreated = true;
+  return { ...withAcceptedWaiting(response), missing: metadataRejected && !panes.length ? -1 : missingSavedPaneCount(metadata.panes.length, matchedSavedCount), metadataLost: metadataRejected, holderWarning: holderWarning ? EMBEDDED_OPTIONS?.paneHolderWarning : null };
 });
 ipcMain.on('terminal:restore-abandon', (event, ids) => {
   if (event.sender !== win?.webContents) return;
@@ -4570,7 +4574,6 @@ function startResidents() {
         if (exhausted) return 'exhausted';
         if (result === true) {
           launched = true; staged.commit(); bindHolderBackgroundWork(termId, p, agentGenerations.get(termId));
-          lastPaneLayout = applyEngineChangeToLayout(lastPaneLayout, termId, engine);
           if (win && !win.isDestroyed()) win.webContents.send('terminal:engine-changed', termId, engine);
         }
         // 終了のあとの false は、書き込みの前の取り消し（書き込みの例外は、そのまま投げる）。
@@ -6004,12 +6007,13 @@ function startHttpApi() {
           // paneNote（issue #536）: 項目が無い・不正値のときは provided: false で現在値を保つ。
           const paneNoteUpdate = parsePaneNoteUpdate(parsed);
 
-          // 画面にペインが無い間（ウィンドウを閉じている・復元の途中）の通知は届かないため、作り直したウィンドウへ戻す並びの記録にも反映する（issue #649）。
-          lastPaneLayout = applyTitleUpdateToLayout(lastPaneLayout, termId, {
-            title, url: urlValue, prUrl: prUrlValue, prMerged: prMergedValue, waitingMerge: waitingMergeValue, paneNoteUpdate,
-          }, resolvePaneNote);
           if (win && !win.isDestroyed()) {
             win.webContents.send('terminal:title', termId, title, urlValue, prUrlValue, prMergedValue, waitingMergeValue, paneNoteUpdate);
+          } else {
+            // ウィンドウを閉じている間の更新は、作り直したウィンドウへ戻す並びの記録へ反映する（issue #649）。
+            lastPaneLayout = applyTitleUpdateToLayout(lastPaneLayout, termId, {
+              title, url: urlValue, prUrl: prUrlValue, prMerged: prMergedValue, waitingMerge: waitingMergeValue, paneNoteUpdate,
+            }, resolvePaneNote);
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -6784,10 +6788,10 @@ function startHttpApi() {
               // 唯一の main→renderer 経路（安藤の確認結果）のため、成功時にだけ通知する。
               // request.engine は validateRestartAgentRequest が既に isValidEngine で検証・
               // 解決済み（省略時は 'claude'）の値なので、そのまま渡してよい。
-              // 画面の復元の途中は通知が届かないため、戻す並びの記録にも反映する。
-              lastPaneLayout = applyEngineChangeToLayout(lastPaneLayout, request.termId, request.engine);
               if (win && !win.isDestroyed()) {
                 win.webContents.send('terminal:engine-changed', request.termId, request.engine);
+              } else {
+                lastPaneLayout = applyEngineChangeToLayout(lastPaneLayout, request.termId, request.engine);
               }
               // 再開した AI が起動直後に終了していたら、新しい会話へ切り替えず再開失敗として返す。
               // 検知できるのは、起動完了検知（プロンプトフック）が有効で、時間窓の中に終了した場合だけ。

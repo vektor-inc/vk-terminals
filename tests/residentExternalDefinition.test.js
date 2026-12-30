@@ -2861,3 +2861,45 @@ test('記録が最後まで読めなくても手放しを終え、ペインを�
   assert.equal(s.state(), undefined);
   assert.equal(s.c.pane.residentToken, null);
 });
+
+// A35: 記録を読めず仮の記録で登録した場合も、外から戻って登録した意思を控え、読めるようになってから古い削除の印を外す。
+for (const stopped of [false, true]) {
+  for (const restartedBeforeRead of [false, true]) {
+    test(`削除の印の付いた記録を読めないまま登録し、読めたあとに読み取りなしで定義が抜けても、停止の状態を保つ（${stopped ? '停止済み' : '動作中'}${restartedBeforeRead ? '・起動し直してから読める' : ''}）`, async t => {
+      const s = await removedAndRestored(t, { stopped });
+      const fault = unreadableRecord(t);
+      await s.restart();
+      assert.equal(s.state().reason, 'record-corrupt');
+      if (restartedBeforeRead) await s.restart();
+      fault.on = false;
+      await s.settle();
+      assert.equal(s.files.read('one').removedInApp, undefined);
+      s.c.write(onlyTwo());
+      await s.restart();
+      s.failing.on = false;
+      await s.settle();
+      const before = s.added().length;
+      await s.returnDefinition();
+      assert.equal(s.added().length - before, stopped ? 0 : 1);
+      assert.equal(s.files.read('one').stopped, stopped);
+      assert.equal(s.runtime().stopRevision('one'), s.revision);
+    });
+  }
+}
+
+test('記録を読めないままの常駐は、周期の確認を重ねても、印を保存できない警告を1回だけ出す', async t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const s = await cleanupWaiting(t, { registered: true, stopped: false });
+  s.failing.on = false;
+  await s.settle();
+  await s.restart({ reconcile: false });
+  s.c.write(listed());
+  const fault = unreadableRecord(t);
+  const marks = () => warn.mock.calls.filter(call => call.arguments[0] === 'Resident deletion mark could not be saved:').length;
+  s.c.context.reconcileResidents({ cleanup: true, announce: true });
+  await s.settle();
+  await s.settle();
+  assert.equal(s.state().reason, 'record-corrupt');
+  assert.equal(marks(), 1);
+  fault.on = false;
+});

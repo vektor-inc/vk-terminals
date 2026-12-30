@@ -2320,3 +2320,32 @@ test('A22: 手放しの候補は、引き継ぎをやめても要点を確定ま
   await recovering;
   assert.equal(f.runtime.states().length, 0);
 });
+
+test('エンジンの切り替えで新しい AI の起動を待つ間にアプリ内で削除したら、起動した AI を終了して記録を消す', async () => {
+  let release;
+  const launching = new Promise(resolve => { release = resolve; });
+  const launched = [];
+  const f = fixture({ overrides: { launch: async request => {
+    launched.push(request.agent.engine);
+    if (request.agent.engine === 'claude') { request.onPane?.('1'); return { termId: '1', conversationId: ORIGINAL }; }
+    assert.equal(request.beforeTerminate(), true);
+    request.onPane?.(request.termId);
+    await launching;
+    return { termId: request.termId, conversationId: NEW_CONVERSATION };
+  } } });
+  await f.runtime.reconcile({ agents: [agent()], error: '' });
+  const switching = f.runtime.reconcile({ agents: [agent('codex')], error: '' });
+  for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(launched, ['claude', 'codex']);
+  const token = f.records.get('one').ownerToken;
+  const removed = f.runtime.reconcile({ agents: [], error: '' }, { removedId: 'one' });
+  release();
+  await switching;
+  await removed;
+  await tick(f.runtime);
+  assert.equal(f.calls.stops.at(-1).token, token);
+  assert.equal(f.runtime.states().length, 0);
+  assert.equal(f.records.has('one'), false);
+  assert.equal(f.calls.notifications.at(-1).deleted, true);
+  assert.deepEqual(launched, ['claude', 'codex']);
+});

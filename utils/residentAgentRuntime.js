@@ -84,6 +84,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 運用記録の印（removedInApp）にそろったと確かめていないもの。そろった、または記録が無くなった・置き換わったと確かめたら捨てる。
   // 削除した印のある常駐は、回復の調停で手放しの候補にせず（通常の削除として終える）、停止の状態も控えない。
   const removalMarks = new Map();
+  // 印をそろえられない間は周期のたびにやり直すため、同じ ID の同じ内容の警告は1回だけ出す。
+  const removalMarkWarnings = new Map();
   const isRemoved = (id, record) => removalMarks.get(id) ?? record?.removedInApp === true;
   // 確定の許可に使う値。latest: 最後に一覧を受け付けた調停の番号。finished: 処理が終わった調停の番号。
   // interrupted: 最後に一覧を受け付けてから、読めない・ファイルが無い・候補の定義が戻った、のいずれかを検知した。
@@ -1095,7 +1097,12 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     try {
       const record = files.read(id);
       if (record && !record.removedInApp === removed) files.save({ ...record, removedInApp: removed });
-    } catch (error) { console.warn('Resident deletion mark could not be saved:', error.message); return; }
+    } catch (error) {
+      if (removalMarkWarnings.get(id) !== error.message) console.warn('Resident deletion mark could not be saved:', error.message);
+      removalMarkWarnings.set(id, error.message);
+      return;
+    }
+    removalMarkWarnings.delete(id);
     const candidate = candidates.get(id);
     if (candidate?.released) candidate.stop = { ...candidate.stop, removedInApp: removed }; // 候補が持つ記録の印も合わせる。
     removalMarks.delete(id);
@@ -1151,6 +1158,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       }
       candidates.delete(id);
       removalMarks.delete(id); // 記録は無くなったか、印の無い記録に置き換わった。
+      removalMarkWarnings.delete(id);
       if (agent) returned.push({ agent, stop: candidate.stop });
       else if (!removed) handedOffStops.set(id, candidate.stop);
     }
@@ -1412,7 +1420,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
           entry.retryAfterRestore = record.failures >= MAX_FAILURES && !['record-corrupt', 'duplicate-panes'].includes(record.reason);
         }
         entries.set(agent.id, entry);
-        if (entry.record.removedInApp || removalMarks.get(agent.id)) markRemoval(agent.id, false);
+        // 記録を読めない常駐は仮の記録に印が無いため、登録した意思を控え、読めるようになってから印を外す。
+        if (entry.corrupt || entry.record.removedInApp || removalMarks.get(agent.id)) markRemoval(agent.id, false);
         handedOffStops.delete(agent.id); // 停止の状態は、登録した記録が持つ。
         publishSafe(entry);
       }

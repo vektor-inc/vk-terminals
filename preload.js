@@ -90,6 +90,9 @@ const INVOKE_CHANNELS = new Set([
   'internal-browser:home-available',
   'internal-browser:show-download',
   'internal-browser:release-download',
+  'internal-browser:menu',
+  'internal-browser:clear-data',
+  'internal-browser:reload-tabs',
 ]);
 
 // renderer → main（応答なし）
@@ -145,6 +148,7 @@ const ON_CHANNELS = new Set([
   'internal-browser:tab-limit',
   'app:close-shortcut',
   'internal-browser:user-input',
+  'internal-browser:menu-command',
 ]);
 
 // clipboard へ渡してよい文字列の上限（issue #325）。定義は utils/clipboardLimits.js の

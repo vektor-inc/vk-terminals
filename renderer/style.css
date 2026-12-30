@@ -4434,6 +4434,17 @@ body.pane-dragging * {
   font-weight: 600;
 }
 .confirm-start-task:hover { background: #2ea043; }
+/* アプリ内ブラウザのログイン情報を消す（issue #847）。消すボタンは他の不可逆な操作と同じ危険色。 */
+.confirm-clear-data {
+  background: #da3633;
+  border-color: #f85149;
+  color: #fff;
+  font-weight: 600;
+}
+.confirm-clear-data:hover { background: #f85149; }
+.clear-data-modal { padding: 20px 24px 24px; line-break: strict; word-break: auto-phrase; }
+.clear-data-modal .confirm-actions { flex-wrap: wrap; }
+.clear-data-modal .confirm-actions button:disabled { opacity: 0.6; cursor: default; }
 /* 内側の余白は、本文とボタンの間以上にする（本文の margin を広げるときは合わせて見直す）。 */
 .confirm-start-task-modal {
   padding: 20px 24px 24px;
@@ -5082,6 +5093,9 @@ body.pane-dragging * {
 .internal-browser-tab-new { flex: 0 0 26px; width: 26px; height: 28px; margin-left: 4px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #e6edf3; cursor: pointer; }
 .internal-browser-tab-new:hover { background: #21262d; }
 .internal-browser-tab-new:disabled { color: #6e7681; background: transparent; cursor: default; }
+/* 「⋯」は「＋」と同じ大きさ。タブではなくアプリ内ブラウザ全体の操作のため、「＋」とは間を空ける。 */
+.internal-browser-menu-button { flex: 0 0 26px; width: 26px; height: 28px; margin-left: 8px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #e6edf3; cursor: pointer; }
+.internal-browser-menu-button:hover { background: #21262d; }
 .internal-browser-toolbar .internal-browser-url::placeholder,
 .internal-browser-find-field input::placeholder { color: #8b949e; }
 .internal-browser-toolbar .internal-browser-url[aria-invalid="true"] { border-color: #f85149; }

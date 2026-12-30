@@ -7,13 +7,15 @@ const { publicPaneStates } = require('./renderer/statusState');
 const { createLatestStateWriter } = require('./utils/stateFileWriter');
 // electron の shell は electronShell として受ける。terminal:create の中でログインシェルの
 // パスを持つローカル変数 shell と名前がぶつかるため、紛らわしさを避けて別名にしている。
-const { app, BrowserWindow, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification } = require('electron');
+const { app, BrowserWindow, Menu, WebContentsView, ipcMain, screen, dialog, shell: electronShell, clipboard, session, Notification } = require('electron');
 const { getPsPath } = require('./utils/psPath');
 const { normalizeMobilePublicUrl, createTailscaleServeDetector } = require('./utils/tailscaleServe');
 const { isLoopbackDisplayValue } = require('./utils/loopbackHost');
 const { createInternalBrowser } = require('./utils/internalBrowser');
 const { handleHelpRequest } = require('./utils/helpFeature');
 const { PARTITION } = require('./utils/internalBrowserPolicy');
+const { createInternalBrowserData } = require('./utils/internalBrowserData');
+const { buildInternalBrowserMenuTemplate } = require('./utils/internalBrowserMenu');
 const { INTERNAL_BROWSER_HOME_KEY, readOrchestratorOwners, resolveInternalBrowserHomeUrl } = require('./utils/internalBrowserHome');
 const { isCloseShortcut, planLivePaneReattach, applyTitleUpdateToLayout, applyEngineChangeToLayout, applyPaneStateToLayout, createOutputReplayBuffer, releasePendingPaneRestores, destroyInternalBrowserOnWindowClosed } = require('./utils/windowLifecycle');
 const { resolvePaneNote } = require('./renderer/statusPresentation');
@@ -22,6 +24,10 @@ let internalBrowser = null;
 
 const { isInternalBrowserSender: isAllowedBrowserSender } = require('./utils/internalBrowserSender');
 const isInternalBrowserSender = event => isAllowedBrowserSender(event, win);
+// アプリ内ブラウザの保存データ（issue #847）。ログイン情報を扱うため、HTTP API からは呼べないようにする。
+const internalBrowserData = createInternalBrowserData({
+  getSession: () => session.fromPartition(PARTITION), WebContentsView, partition: PARTITION,
+});
 
 // 末尾の tabId は省略可能で、省略時は選んでいるタブが対象になる（番号の検証は internalBrowser 側で行う）。
 ipcMain.handle('internal-browser:open', (event, url, requestId, tabId) => {
@@ -51,6 +57,24 @@ ipcMain.handle('internal-browser:action', (event, action, tabId) => {
   // 押すたびに保存済みの設定を読み、既存の HTTP(S) 遷移に渡す。
   const url = getSavedInternalBrowserHomeUrl();
   return url ? internalBrowser.navigate(url, false, undefined, { tabId }) : 'home-unset';
+});
+// タブの行の「⋯」のメニュー。座標は画面が測った「⋯」の左下。
+ipcMain.handle('internal-browser:menu', (event, point) => {
+  if (!isInternalBrowserSender(event)) return false;
+  const menu = Menu.buildFromTemplate(buildInternalBrowserMenuTemplate((id) => {
+    if (win && !win.isDestroyed()) win.webContents.send('internal-browser:menu-command', id);
+  }));
+  const at = Number.isFinite(point?.x) && Number.isFinite(point?.y) ? { x: Math.round(point.x), y: Math.round(point.y) } : {};
+  menu.popup({ window: win, ...at });
+  return true;
+});
+ipcMain.handle('internal-browser:clear-data', (event) => {
+  if (!isInternalBrowserSender(event)) return { ok: false };
+  return internalBrowserData.clear();
+});
+ipcMain.handle('internal-browser:reload-tabs', (event) => {
+  if (!isInternalBrowserSender(event) || !internalBrowser) return false;
+  return internalBrowser.reloadTabs();
 });
 // タブの操作（issue #644）。タブ番号の検証は internalBrowser 側で行う。
 ipcMain.handle('internal-browser:get-tabs', (event) => {
@@ -2317,7 +2341,10 @@ function createWindow() {
     backgroundColor: '#0d1117',
     title: APP_TITLE,
   });
-  internalBrowser = createInternalBrowser(win, { WebContentsView, session, dialog, helpDocumentPath: HELP_FEATURE?.documentPath });
+  internalBrowser = createInternalBrowser(win, {
+    WebContentsView, session, dialog, helpDocumentPath: HELP_FEATURE?.documentPath,
+    holdRequests: internalBrowserData.pendingCookieResave,
+  });
   // 閉じたウィンドウの通知が作り直した後に届いても、新しいウィンドウを外さないよう、このウィンドウの分だけを片付ける。
   const createdWindow = win;
   const createdBrowser = internalBrowser;
@@ -2426,6 +2453,8 @@ app.whenReady().then(async () => {
   initialWindowCreated = true;
   createWindow();
   startWidgetWatcher();
+  // 保存済み Cookie の保存し直しは画面の表示を待たせず進め、終わるまでアプリ内ブラウザの通信だけを止める。
+  if (EMBEDDED_OPTIONS?.internalBrowserCookieEncryption) internalBrowserData.startCookieResave();
   // issue #546: 更新確認の通信中も起動直後から HTTP API を受け付ける。
   startHttpApi();
   // 使用量スナップショットを起動時に温めておく（初回ポーリングで null が返るのを避ける）。

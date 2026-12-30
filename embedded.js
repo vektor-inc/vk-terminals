@@ -14,6 +14,9 @@
 //   selfUpdate             git による自己更新をするか（既定 false。app.isPackaged のときは true でも行わない）
 //   settingsDescriptorPath 追加の設定画面ディスクリプタのパス（絶対パス）
 //   singleInstance         二重起動を検知して知らせるか（既定 true）
+//   internalBrowserCookieEncryption
+//                          呼び出し側のアプリで Cookie の暗号化が有効なときに true を渡す（既定 false）。
+//                          true のときだけ、アプリ内ブラウザの保存済み Cookie を一度だけ登録し直して暗号化する。
 //   paneHolder             'tmux' の場合だけ保持役を使う
 //   tmuxPath               保持役に使う tmux 実行ファイルの絶対パス
 //   verifyPaneHolder       既存サーバー接続直前と各ペイン復元直前に同期で呼ぶ確認関数

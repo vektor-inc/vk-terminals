@@ -37,6 +37,7 @@ test('normalizeEmbeddedOptions: 未指定は既定値（自己更新は未指定
     selfUpdate: null,
     settingsDescriptorPath: null,
     singleInstance: true,
+    internalBrowserCookieEncryption: false,
     help: null,
     getHelpStatus: null,
     getSetupStatus: null,
@@ -97,6 +98,10 @@ test('normalizeEmbeddedOptions: 型違い・相対パスは例外にする', () 
   assert.throws(() => normalizeEmbeddedOptions({ settingsDescriptorPath: 'a.json' }), TypeError);
   assert.throws(() => normalizeEmbeddedOptions({ selfUpdate: 'no' }), TypeError);
   assert.throws(() => normalizeEmbeddedOptions({ singleInstance: 1 }), TypeError);
+  for (const value of ['true', 1, {}]) {
+    assert.throws(() => normalizeEmbeddedOptions({ internalBrowserCookieEncryption: value }), TypeError);
+  }
+  assert.equal(normalizeEmbeddedOptions({ internalBrowserCookieEncryption: true }).internalBrowserCookieEncryption, true);
   assert.throws(() => normalizeEmbeddedOptions({ paneHolder: 'screen' }), TypeError);
 });
 

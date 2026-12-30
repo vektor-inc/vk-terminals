@@ -41,8 +41,8 @@ function nonEmptyString(value) {
 /**
  * 組み込み用の入口に渡されたオプションを検証して正規化する。
  * 不明なキーは捨てる。型が違うものは黙って無視せず例外にする（呼び出し側の設定ミスを早く知らせるため）。
- * @param {object} [raw] { appTitle, resourceRoot, selfUpdate, settingsDescriptorPath, singleInstance, getSetupStatus, setupPane, setupShell, help, getHelpStatus }
- * @returns {{ appTitle: string|null, resourceRoot: string|null, selfUpdate: boolean|null, settingsDescriptorPath: string|null, singleInstance: boolean, help: object|null, getHelpStatus: Function|null, getSetupStatus: Function|null, setupPane: { cwd: string, prompt: string }|null, setupShell: { command: string, cwd: string|null }|null }}
+ * @param {object} [raw] { appTitle, resourceRoot, selfUpdate, settingsDescriptorPath, singleInstance, getSetupStatus, setupPane, setupShell, help, getHelpStatus, internalBrowserCookieEncryption }
+ * @returns {{ appTitle: string|null, resourceRoot: string|null, selfUpdate: boolean|null, settingsDescriptorPath: string|null, singleInstance: boolean, internalBrowserCookieEncryption: boolean, help: object|null, getHelpStatus: Function|null, getSetupStatus: Function|null, setupPane: { cwd: string, prompt: string }|null, setupShell: { command: string, cwd: string|null }|null }}
  */
 function normalizeEmbeddedOptions(raw) {
   const options = raw == null ? {} : raw;
@@ -65,7 +65,7 @@ function normalizeEmbeddedOptions(raw) {
       throw new TypeError('embedded options: settingsDescriptorPath must be an absolute path');
     }
   }
-  for (const key of ['selfUpdate', 'singleInstance']) {
+  for (const key of ['selfUpdate', 'singleInstance', 'internalBrowserCookieEncryption']) {
     if (options[key] != null && typeof options[key] !== 'boolean') {
       throw new TypeError(`embedded options: ${key} must be a boolean`);
     }
@@ -140,6 +140,7 @@ function normalizeEmbeddedOptions(raw) {
     settingsDescriptorPath: nonEmptyString(options.settingsDescriptorPath),
     // 組み込み用の入口から起動したときは既定で二重起動を防ぐ。
     singleInstance: options.singleInstance !== false,
+    internalBrowserCookieEncryption: options.internalBrowserCookieEncryption === true,
     getSetupStatus: options.getSetupStatus != null ? options.getSetupStatus : null,
     setupPane,
     setupShell,

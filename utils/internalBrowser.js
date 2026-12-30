@@ -800,12 +800,16 @@ function createBrowserTab(id, host) {
  *   fetchFavicon はファビコンの取得（省略時はアプリ内ブラウザのセッションで取得する）
  * @returns {object} アプリ内ブラウザの操作
  */
-function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, Menu = electron.Menu, clipboard = electron.clipboard, helpDocumentPath = null, fetchFavicon = null, quarantine = ensureQuarantine } = electron) {
+function createInternalBrowser(win, { WebContentsView, session, dialog, app = electron.app, shell = electron.shell, Menu = electron.Menu, clipboard = electron.clipboard, helpDocumentPath = null, fetchFavicon = null, quarantine = ensureQuarantine, holdRequests = null } = electron) {
   const browserSession = session.fromPartition(PARTITION);
   browserSession.setPermissionRequestHandler((_contents, permission, callback) => callback(isAllowedBrowserPermission(permission)));
   browserSession.setPermissionCheckHandler((_contents, permission) => isAllowedBrowserPermission(permission));
   browserSession.webRequest.onBeforeRequest((details, callback) => {
-    callback({ cancel: details.resourceType === 'mainFrame' && !isNavigationUrl(details.url) });
+    const decide = () => callback({ cancel: details.resourceType === 'mainFrame' && !isNavigationUrl(details.url) });
+    // Cookie の保存し直し（issue #847）の間は通信を待たせ、サイトが更新した値を古い値で上書きしないようにする。
+    const pending = holdRequests?.();
+    if (pending) pending.then(decide);
+    else decide();
   });
   const tabs = new Map();
   // 画面のタブの行と同じ並び（左から）。
@@ -1199,6 +1203,11 @@ function createInternalBrowser(win, { WebContentsView, session, dialog, app = el
     // 画面の起動時に、その時点のタブの一覧を渡す（作成時の通知は画面の読み込み前で届かないため）。
     getTabsState,
     getTabIds() { return [...tabOrder]; },
+    // ログイン情報を消した後の「開いているタブを再読み込み」。何も開いていないタブは何もしない。
+    reloadTabs() {
+      for (const id of tabOrder) tabs.get(id).action('reload');
+      return true;
+    },
     getActiveTabId() { return activeTab?.id ?? null; },
     destroy,
     showDownload(id) {

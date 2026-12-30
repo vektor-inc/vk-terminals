@@ -15,7 +15,7 @@ function setup({ fetchFavicon, ...deps } = {}) {
   const session = new EventEmitter();
   session.setPermissionRequestHandler = () => {};
   session.setPermissionCheckHandler = () => {};
-  session.webRequest = { onBeforeRequest() {}, onCompleted() {} };
+  session.webRequest = { onBeforeRequest(listener) { session.beforeRequest = listener; }, onCompleted() {} };
   class View {
     constructor() {
       const contents = new EventEmitter();
@@ -483,4 +483,48 @@ test('同一文書の URL 更新と読み込み停止は再検索せず、文書
   contents.emit('did-finish-load');
   assert.equal(searches.length, 3);
   assert.equal(searches.at(-1).options.findNext, true);
+});
+
+// ─── ログイン情報と Cookie の保存し直し（issue #847）───────────────────────
+
+test('Cookie の保存し直しの間は通信の判定を待たせ、終わったら通常どおり判定する', async () => {
+  let release;
+  let pending = new Promise(resolve => { release = resolve; });
+  const { session } = setup({ holdRequests: () => pending });
+  const answers = [];
+  session.beforeRequest({ resourceType: 'mainFrame', url: 'https://example.com/' }, answer => answers.push(answer));
+  session.beforeRequest({ resourceType: 'mainFrame', url: 'file:///etc/hosts' }, answer => answers.push(answer));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(answers, []);
+  release();
+  await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(answers, [{ cancel: false }, { cancel: true }]);
+  // 保存し直しが無いときは、その場で判定する
+  pending = null;
+  session.beforeRequest({ resourceType: 'xhr', url: 'https://example.com/api' }, answer => answers.push(answer));
+  assert.equal(answers.length, 3);
+});
+
+test('「開いているタブを再読み込み」は、ページのある全タブを読み込み直す', async () => {
+  const { browser, views } = setup();
+  browser.navigate('https://example.com/a', false, 1);
+  browser.newTab();
+  browser.navigate('https://example.com/b', false, 2);
+  // 何も開いていないタブは対象にしない
+  browser.newTab();
+  await flushBrowserLoads();
+  const reloaded = [];
+  for (const view of views) {
+    // ページの表示が確定した状態にする
+    const load = view.webContents.loads[0];
+    load.resolve({ frameId: 'main', loaderId: load.loaderId });
+    view.webContents.commitDocument(load.url, load.loaderId);
+    view.webContents.loadDocument(load.loaderId);
+    view.webContents.reload = () => reloaded.push(view);
+  }
+  await flushBrowserLoads();
+  assert.equal(browser.reloadTabs(), true);
+  assert.equal(views.length, 2);
+  assert.equal(reloaded.length, 2);
 });

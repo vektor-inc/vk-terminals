@@ -2683,3 +2683,138 @@ for (const [name, happen] of Object.entries({
     });
   }
 }
+
+// A33: アプリ内で保存し直した意思は、解除する相手が無い・印を書き込めないときも失わない。
+const recordOfOne = file => path.basename(String(file)) === `${agentKey('one')}.json`;
+// 定義ファイルの外で定義 one を抜いて回復の調停を通し、片付けを終えてから戻す。
+const dropAndReturn = async s => {
+  breakRead(s);
+  await tick();
+  s.c.write(onlyTwo());
+  s.c.context.residentAgents.read();
+  await s.settle();
+  s.failing.on = false;
+  await s.settle();
+  await s.returnDefinition();
+};
+// 停止済みの常駐を片付け待ちの間にアプリ内で削除し、同じ定義を外から戻した状態。
+async function removedAndRestored(t, { stopped = true } = {}) {
+  const s = await cleanupWaiting(t, { registered: true, stopped });
+  const revision = s.runtime().stopRevision('one');
+  await s.returnDefinition();
+  await appOperations(s.c)('remove', 'one');
+  await s.settle();
+  assert.equal(s.files.read('one').removedInApp, true);
+  s.c.write(listed());
+  s.c.context.residentAgents.read();
+  await s.settle();
+  return { ...s, revision };
+}
+const appSaveOne = async s => { await appOperations(s.c)('save', agent('one', '一番')); await s.settle(); };
+function unreadableRecord(t) {
+  const { openSync } = fs;
+  const fault = { on: true };
+  fs.openSync = (file, ...rest) => {
+    if (fault.on && recordOfOne(file)) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    return openSync(file, ...rest);
+  };
+  t.after(() => { fs.openSync = openSync; });
+  return fault;
+}
+function unwritableMark(t) {
+  const { renameSync } = fs;
+  const fault = { on: true };
+  fs.renameSync = (from, to) => {
+    if (fault.on && recordOfOne(to) && !fs.readFileSync(from, 'utf8').includes('"removedInApp":true') && fs.readFileSync(to, 'utf8').includes('"removedInApp":true')) throw new Error('disk full');
+    return renameSync(from, to);
+  };
+  t.after(() => { fs.renameSync = renameSync; });
+  return fault;
+}
+
+test('起動時に記録を読めず解除する相手が無いまま保存し直しても、読めた記録の古い削除の印で停止の状態を捨てない', async t => {
+  const s = await removedAndRestored(t);
+  s.c.write(onlyTwo());
+  const fault = unreadableRecord(t);
+  await s.restart();
+  assert.equal(s.state(), undefined);
+  fault.on = false;
+  await appSaveOne(s);
+  assert.equal(s.files.read('one').removedInApp, undefined);
+  await dropAndReturn(s);
+  assertRenewed(s, true);
+  assert.equal(s.runtime().stopRevision('one'), s.revision);
+});
+
+test('削除の印の解除を書き込めなくても保存は成功し、直ったあとに保存し直して、再起動のあとも停止の状態を捨てない', async t => {
+  const s = await removedAndRestored(t);
+  const fault = unwritableMark(t);
+  const saved = await appOperations(s.c)('save', agent('one', '一番'));
+  await s.settle();
+  assert.equal(saved.ok, true);
+  assert.equal(s.files.read('one').removedInApp, true);
+  fault.on = false;
+  await s.settle(); // 片付けは止まったまま。
+  assert.equal(s.files.read('one').removedInApp, undefined);
+  s.c.write(onlyTwo());
+  await s.restart();
+  s.failing.on = false;
+  await s.settle();
+  await s.returnDefinition();
+  assertRenewed(s, true);
+  assert.equal(s.runtime().stopRevision('one'), s.revision);
+});
+
+test('保存の時点だけ記録を読めず、登録で古い削除の印の付いた記録を読んでも、印を残さない', async t => {
+  const s = await cleanupWaiting(t, { registered: true, stopped: false });
+  s.failing.on = false;
+  await s.settle();
+  await s.restart({ reconcile: false });
+  s.files.save({ version: 1, id: 'one', engine: 'claude', stopped: true, stopCount: 1, status: 'stopped', termId: null, conversationId: CONVERSATION, failures: 0, error: '', definitionHash: '', removedInApp: true });
+  s.c.write(listed());
+  const fault = unreadableRecord(t);
+  const done = s.runtime().reconcile({ agents: listed(), error: '' }, { retryId: 'one' });
+  fault.on = false;
+  await done;
+  await s.settle();
+  assert.equal(s.state().status, 'stopped');
+  await s.runtime().resume('one'); // 次に記録を保存しても、古い印を書き戻さない。
+  await s.settle();
+  assert.equal(s.files.read('one').removedInApp, undefined);
+});
+
+// A33 の組み合わせの代表: 最後の操作が保存なら、書けるようになって起動し直したあとに定義が抜けて戻っても、停止の状態を保つ。
+for (const stopped of [false, true]) {
+  for (const restarted of [false, true]) {
+    for (const [name, inject] of [['記録を読めない', unreadableRecord], ['印を保存できない', unwritableMark]]) {
+      test(`削除→外で戻す→保存の保存の時点で${name}（${stopped ? '停止済み' : '動作中'}${restarted ? '・直ったあとに起動し直す' : ''}）`, async t => {
+        const s = await removedAndRestored(t, { stopped });
+        const fault = inject(t);
+        await appSaveOne(s);
+        fault.on = false;
+        await s.settle();
+        if (restarted) await s.restart();
+        await dropAndReturn(s);
+        assert.equal(s.state().status === 'stopped', stopped);
+        assert.equal(s.files.read('one').stopped, stopped);
+        assert.equal(s.files.read('one').removedInApp, undefined);
+        assert.equal(s.runtime().stopRevision('one'), s.revision);
+      });
+    }
+  }
+}
+
+// 削除 → 保存 → 削除は、最後の削除が効く。
+for (const stopped of [false, true]) {
+  test(`削除→保存→削除の最後の削除を保存できなくても、直ったあとに保存し直して、外で戻しただけでは起動しない（${stopped ? '停止済み' : '動作中'}）`, async t => {
+    const s = await removedAndRestored(t, { stopped });
+    await appSaveOne(s);
+    s.failing.removedMark = true;
+    await appOperations(s.c)('remove', 'one');
+    await s.settle();
+    s.failing.removedMark = false;
+    await s.settle();
+    await s.restart();
+    await assertNotReturned(s);
+  });
+}

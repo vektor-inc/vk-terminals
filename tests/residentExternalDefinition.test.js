@@ -2818,3 +2818,46 @@ for (const stopped of [false, true]) {
     await assertNotReturned(s);
   });
 }
+
+// A33: 起動時に記録を読めず仮の記録で登録した常駐は、手放すときに読み直した停止の状態を使う。
+// 記録を読めないまま起動して登録したあと、定義が壊れて、その定義を抜いた一覧に直った状態。
+async function droppedUnreadable(t, record, { recovers = true } = {}) {
+  const s = await cleanupWaiting(t, { registered: true, stopped: false });
+  s.failing.on = false;
+  await s.settle();
+  await s.restart({ reconcile: false });
+  s.files.save({ version: 1, id: 'one', engine: 'claude', status: 'stopped', termId: null, conversationId: CONVERSATION, failures: 0, error: '', definitionHash: '', stopCount: 1, ...record });
+  s.c.write(listed());
+  const fault = unreadableRecord(t);
+  s.c.context.reconcileResidents({ cleanup: true, announce: true });
+  await s.settle();
+  assert.equal(s.state().reason, 'record-corrupt');
+  const before = s.added().length;
+  if (recovers) fault.on = false;
+  s.c.pane.setResidentToken(TOKEN_ONE);
+  breakRead(s);
+  await tick();
+  s.c.write(onlyTwo());
+  s.c.context.residentAgents.read();
+  await s.settle();
+  return { ...s, before };
+}
+for (const [kind, marks] of [['ふつうの記録', {}], ['削除の印の付いた片付け中の記録', { discarding: true, removedInApp: true }]]) {
+  for (const stopped of [false, true]) {
+    test(`起動時に読めなかった${kind}を手放したあとに定義を戻すと、${stopped ? '停止の状態と回数を保つ' : '1回だけ起動する'}`, async t => {
+      const s = await droppedUnreadable(t, { ...marks, stopped });
+      await s.returnDefinition();
+      await s.returnDefinition();
+      assert.equal(s.added().length - s.before, stopped ? 0 : 1);
+      assert.equal(s.state().status === 'stopped', stopped);
+      assert.equal(s.files.read('one').stopped, stopped);
+      assert.equal(s.runtime().stopRevision('one'), 1);
+    });
+  }
+}
+
+test('記録が最後まで読めなくても手放しを終え、ペインを通常の並びに出す', async t => {
+  const s = await droppedUnreadable(t, { stopped: true }, { recovers: false });
+  assert.equal(s.state(), undefined);
+  assert.equal(s.c.pane.residentToken, null);
+});

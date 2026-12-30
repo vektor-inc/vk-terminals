@@ -1064,7 +1064,11 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 保存できなければ、所有を外さず未確定のまま、次の周期でやり直す。
   function commitCandidate(id, candidate, entry) {
     let previous = entry?.record;
-    if (!previous) try { previous = files.read(id); } catch (error) { console.warn('Resident record:', error.message); return false; }
+    // 記録を読めずに登録した仮の記録は、停止の状態を持たないため、読み直す。読み直せなければ、手放しを止めずに仮の記録で進める。
+    if (!previous || entry.corrupt) try { previous = files.read(id) || previous; } catch (error) {
+      console.warn('Resident record:', error.message);
+      if (!entry) return false;
+    }
     const stop = { stopped: previous?.stopped === true, stopCount: previous?.stopCount };
     if (previous) {
       try { files.save({ ...blankRecord(id, previous.engine, stop), discarding: true }); } catch (error) { console.warn('Resident record could not be cleared:', error.message); return false; }

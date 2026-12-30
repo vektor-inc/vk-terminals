@@ -560,12 +560,15 @@ const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
 })();
 // 定義を読めない状態かの記録。どの入口の読み取りも observeResidentDefinitions を通して、ここ 1 か所に記録する。
 let residentDefinitionsUnreadable = false;
+// 手放しの掃除は、最新の調停の完了だけが行う。revision は調停の開始と読み取りの失敗で進み、古い完了を失効させる。
+const residentReconcile = { revision: 0, cleanupPending: false };
 // 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの結果（失敗・内容の変更）は、どの入口で読んでも同じ失効の処理へ渡す。
 const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR, { onRead: observeResidentDefinitions });
 // 定義の読み取りの結果を記録し、読めない状態から読めるようになったか（回復）を返す。
 function recordResidentDefinitionsRead(state) {
   const recovered = residentDefinitionsUnreadable && !state.error;
   residentDefinitionsUnreadable = !!state.error;
+  if (state.error) residentReconcile.revision++;
   return recovered;
 }
 function observeResidentDefinitions(state) {
@@ -3243,7 +3246,10 @@ function reattachLiveTerminalPanes() {
     // 裏の作業の実行中かは main が持つ値を正として画面へ渡す。
     pane.backgroundWorkRunning = backgroundWork.isRunning(pane.id);
     // 並びの記録に無いペインにも、API が受け付けた値を重ねる。
-    Object.assign(pane, acceptedWaitingByTermId.get(pane.id), residentMarks(pane.id), workPaneMark(pane.id) ? { workTitle: workPaneMark(pane.id).title, workKey: workPaneMark(pane.id).key } : {});
+    const marks = residentMarks(pane.id);
+    Object.assign(pane, acceptedWaitingByTermId.get(pane.id), marks, workPaneMark(pane.id) ? { workTitle: workPaneMark(pane.id).title, workKey: workPaneMark(pane.id).key } : {});
+    // 常駐が動いていれば、画面がカードから開けるかを確かめてから置き場を決める。作成の途中のペインは、常駐のままにする。
+    if (marks.resident && residentRuntime && !provisionalResidentPanes.has(pane.id)) pane.residentCheckCard = true;
     if (ptyProcess.isTmuxPane) {
       ptyProcess.beginReplay();
       // 履歴の取得待ちの途中でウィンドウを作り直しても、古い取得の完了で新しい復元を終わらせないよう、
@@ -4140,25 +4146,31 @@ ipcMain.on('terminal:kill', (event, id) => {
   if (isProtectedResidentPane(id)) { rememberRefusedPaneClose(String(id)); return; }
   killPane(id);
 });
-// 画面は閉じたのに、本体が常駐の保護で終了を断ったペイン（番号 → 閉じた時点の並びの記録）。画面に戻ったと分かるまで残す。
+// 画面は閉じたのに、本体が常駐の保護で終了を断ったペイン（番号 → 閉じた時点の並びの記録）。画面に正しく戻ったと分かるまで残す。
 const refusedPaneCloses = new Map();
+// 並びの記録は、画面が保存したもの（termId）と、起動時の復元で作ったもの（id）がある。
+function savedPaneOf(id) {
+  return lastPaneLayout?.panes?.find(pane => String(pane.termId ?? pane.id) === id);
+}
 function rememberRefusedPaneClose(id) {
   // 作成の途中の常駐ペインは、作成の失敗の片付けを本体が行うため、戻さない。
   if (!ptys.has(id) || provisionalResidentPanes.has(id)) return;
-  refusedPaneCloses.set(id, lastPaneLayout?.panes?.find(pane => String(pane.termId) === id) || { cwd: os.homedir() });
+  refusedPaneCloses.set(id, savedPaneOf(id) || { cwd: os.homedir() });
   restoreRefusedPanes();
 }
-// 画面に無いままの、動いているペインを戻させる。準備前・変換中などで戻せなくても、定期報告に載るまで知らせ直す。
-// カードから開けるものは常駐として、開けないものは通常の並びへ戻し、画面から操作できないペインを残さない。
+// 画面に無い（または保護中なのに閉じられる状態で出ている）ペインを戻させる。準備前・変換中などで戻せなくても、定期報告を見て知らせ直す。
+// 置き場（常駐か、閉じられない通常の並びか）は、画面がサイドバーのカードを見て決める。
 function restoreRefusedPanes(screenStates) {
   if (!refusedPaneCloses.size) return;
-  const shown = new Set(Object.values(screenStates || {}).map(state => String(state?.termId)));
-  const openable = new Set((residentRuntime?.states() || []).map(state => String(state.termId)));
+  const shown = new Map(Object.values(screenStates || {}).map(state => [String(state?.termId), state]));
   const panes = [];
   for (const [id, saved] of refusedPaneCloses) {
     // 定義が無くなって引き渡すペインは、引き渡しが画面に端末を作る。
-    if (shown.has(id) || !ptys.has(id) || residentPaneHandover.has(id)) { refusedPaneCloses.delete(id); continue; }
-    panes.push({ ...saved, ...acceptedWaitingByTermId.get(id), id, resident: residentAdapter?.owns(id) === true && openable.has(id) });
+    if (!ptys.has(id) || residentPaneHandover.has(id)) { refusedPaneCloses.delete(id); continue; }
+    const residentProtected = isProtectedResidentPane(id);
+    const screen = shown.get(id);
+    if (screen && (!residentProtected || screen.resident === true || screen.residentCloseHeld === true)) { refusedPaneCloses.delete(id); continue; }
+    panes.push({ ...saved, ...acceptedWaitingByTermId.get(id), id, residentProtected });
   }
   if (!panes.length || !win || win.isDestroyed()) return;
   try { win.webContents.send('resident-agents:close-refused', panes); } catch (error) { console.warn('Refused close notice:', error.message); }
@@ -4309,7 +4321,9 @@ ipcMain.on('resident-agents:demoted-ack', (event, termId) => {
 ipcMain.handle('resident-agents:demoted-pane', (event, termId) => {
   const id = String(termId);
   if (!isInternalBrowserSender(event) || !ptys.has(id) || isProtectedResidentPane(id)) return null;
-  return { id, cwd: lastPaneLayout?.panes?.find(pane => String(pane.id) === id)?.cwd || os.homedir() };
+  // API が受け付けたロックは、作る端末にも渡す。
+  const accepted = acceptedWaitingByTermId.get(id);
+  return { id, cwd: savedPaneOf(id)?.cwd || os.homedir(), ...(accepted && Object.hasOwn(accepted, 'lock') ? { lock: accepted.lock } : {}) };
 });
 // 上で作った端末の準備ができた。覚えている画面を流す手順は、起動時の復元と同じ。
 ipcMain.on('terminal:adopt-ready', (event, ready) => {
@@ -4412,7 +4426,7 @@ function notifyResidentState(state) {
   if (state.termId) announceAdoptedResidentPanes([state.termId]);
 }
 // 常駐として引き継いだペインを画面へ知らせ、通常の並びから外してカードから開けるようにする。
-// カードから開けるもの（定義があり、状態にペイン番号が載る）だけを送る。開けないペインを隠すと、画面から操作できなくなる。
+// 状態にペイン番号が載るものだけを送る。隠すかは、画面がサイドバーのカードを確かめて決める。
 // 画面が反映できなくても、定期報告に常駐でないと載る間は、そのたびに知らせ直す。
 function announceAdoptedResidentPanes(termIds) {
   if (!residentAdapter || !residentRuntime || !win || win.isDestroyed()) return;
@@ -4624,10 +4638,18 @@ function reconcileResidents(options) {
   const cleanup = options?.cleanup === true;
   const state = options?.state || residentAgents.read();
   const recovered = options?.recovered === true;
+  const revision = ++residentReconcile.revision;
+  // 定義を読めなかった調停は印を付けない（直ったあとの回復の調停が掃除する）。
+  if ((cleanup || recovered) && !state.error) residentReconcile.cleanupPending = true;
   const done = () => {
     if (residentRuntime?.isClosed()) return; // アプリの終了が始まっていれば、同期の tmux 呼び出しへ進まず、次の起動の掃除に任せる。
+    // 古い一覧で、後の調停が引き継ぐペインを手放さない。掃除が必要という印は、残して後の調停に引き継ぐ。
+    if (revision !== residentReconcile.revision || state.error || !residentReconcile.cleanupPending) return;
     // 調停に使った定義の一覧をそのまま渡し、読み直さない（途中で定義が戻っても、引き継いでいないペインは通常のペインにする）。
-    try { if (cleanup || recovered) releaseUnownedResidentPanes(state.error ? null : state.agents.map(agent => agent.id)); } catch (error) { console.warn('Resident hand-off:', error.message); }
+    try {
+      releaseUnownedResidentPanes(state.agents.map(agent => agent.id));
+      residentReconcile.cleanupPending = false;
+    } catch (error) { console.warn('Resident hand-off:', error.message); }
   };
   if (!residentRuntime) { done(); return; }
   residentRuntime.reconcile(state, { retryId: options?.retryId }).catch(error => console.error('Resident reconciliation:', error.message)).then(done);
@@ -4791,6 +4813,8 @@ ipcMain.on('terminal:renderer-ready', async event => {
   pushWidgetUpdate();
   // 画面を作り直しても、終了を確認できないペインの案内を出し直す。
   if (residentPaneHandover.unconfirmed()) event.sender.send('resident-agents:pane-unconfirmed', residentPaneHandover.unconfirmed());
+  // 画面の準備前に送った引き渡しは捨てられるため、常駐が動かない起動でも渡し直す。
+  void residentPaneHandover.settle();
   startResidents();
   if (SETUP_SHELL) return;
   if (restoredPaneCount) { additionalPanesCreated = true; return; }
@@ -4825,9 +4849,13 @@ function getPublicPaneStates() {
     reportedScreenSnapshots,
     conditionalTerminalInput
   ));
-  // 常駐のペインは、画面の報告が引き継ぎより古くても、閉じられないものとして返す。
-  return Object.fromEntries(Object.entries(states).map(([id, state]) => [id,
-    state && isProtectedResidentPane(state.termId) ? { ...state, lock: { close: false } } : state]));
+  // 画面の報告は古いことがあるため、API が受け付けたロック（解除の null を含む）を重ねる。常駐のペインは、常に閉じられない。
+  return Object.fromEntries(Object.entries(states).map(([id, state]) => {
+    if (!state) return [id, state];
+    if (isProtectedResidentPane(state.termId)) return [id, { ...state, lock: { close: false } }];
+    const accepted = acceptedWaitingByTermId.get(String(state.termId));
+    return [id, accepted && Object.hasOwn(accepted, 'lock') ? { ...state, lock: accepted.lock } : state];
+  }));
 }
 
 const writeStateFile = createLatestStateWriter((payload, done) => {
@@ -4844,7 +4872,7 @@ ipcMain.on('terminal:report-states', (event, states) => {
   // 見守り専用の印は外部 API・状態ファイルへ公開しない。
   states = Object.fromEntries(Object.entries(states || {}).map(([id, value]) => {
     if (!value || typeof value !== 'object') return [id, value];
-    const { resizeRedrawOnly, restoreReplayPending, lastWorkOutputAt, lastSubmitInputAt, resident, ...state } = value;
+    const { resizeRedrawOnly, restoreReplayPending, lastWorkOutputAt, lastSubmitInputAt, resident, residentCloseHeld, ...state } = value;
     return [id, state];
   }));
   cachedStates = states;
@@ -4852,6 +4880,8 @@ ipcMain.on('terminal:report-states', (event, states) => {
   residentPaneWatch.observe();
   residentPaneWatch.pump();
   restoreRefusedPanes(residentPaneWatchStates);
+  // 常駐の周期処理が無い起動（--plain など）は、応答の無い引き渡しをここで渡し直す。
+  if (!residentTimer) void residentPaneHandover.settle();
   announceAdoptedResidentPanes(Object.values(residentPaneWatchStates || {}).filter(value => value?.resident === false).map(value => value.termId));
   // terminal:data と一緒に renderer へ渡し、lastLines へ反映された識別値だけを保持する。
   // 以後 PTY に入出力があればガード側の revision が進み、古い識別値は照合で拒否される。

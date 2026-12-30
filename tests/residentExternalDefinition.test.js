@@ -42,7 +42,7 @@ function definitionWiring(t) {
     residentPaneStop: require('../utils/residentPaneStop').createResidentPaneStop(),
     residentPaneHandover: { has: () => false, handOver: async ids => { if (ids?.length) sent.push(['handOver', ids]); } },
   };
-  vm.runInNewContext('var residentDefinitionsUnreadable = false;\n'
+  vm.runInNewContext('var residentDefinitionsUnreadable = false;\nvar residentReconcile = { revision: 0, cleanupPending: false };\n'
     + main.match(/^const residentAgents = .*createStore.*$/m)[0].replace('const ', 'var ') + '\n'
     + ['function recordResidentDefinitionsRead', 'function observeResidentDefinitions', 'function scheduleResidentRecovery',
       'function reconcileResidents', 'function releaseUnownedResidentPanes', 'function recordDeferredPane',
@@ -91,7 +91,7 @@ function adoptionWiring({ owns = ['7'], states = [{ id: 'one', termId: '7' }], h
 }
 const reportStates = (context, states) => {
   const handlers = {};
-  Object.assign(context, { ipcMain: { on: (name, callback) => { handlers[name] = callback; } }, ptys: new Map(), cachedStates: {}, residentPaneWatchStates: {},
+  Object.assign(context, { ipcMain: { on: (name, callback) => { handlers[name] = callback; } }, ptys: new Map(), cachedStates: {}, residentPaneWatchStates: {}, residentTimer: 1,
     reportedScreenSnapshots: new Map(), residentWorkPanes: { reconcile() {} }, writeStateFile() {}, getPublicPaneStates: () => ({}), handleNotificationTriggers() {}, restoreRefusedPanes() {} });
   vm.runInNewContext(block(main, "ipcMain.on('terminal:report-states'", '\n});'), context);
   handlers['terminal:report-states']({ sender: { send() {} } }, states);
@@ -122,7 +122,7 @@ test('状態を返す API と状態ファイルは、画面の報告が古くて
     publicPaneStates: value => value, mergeConditionalScreenIdentifiers: value => value, mergeAgentLifecycleStates: value => value,
     agentGenerations: new Map(), agentLifecycles: new Map(), reportedScreenSnapshots: new Map(), conditionalTerminalInput: {},
     cachedStates: { 'pane-1': { termId: '7', lock: { close: true } }, 'pane-2': { termId: '8', lock: { close: true } }, 'pane-3': { termId: '9', lock: null } },
-    isProtectedResidentPane: id => id === '7' || id === '9',
+    isProtectedResidentPane: id => id === '7' || id === '9', acceptedWaitingByTermId: new Map(),
   };
   vm.runInNewContext(block(main, 'function getPublicPaneStates'), context);
   assert.equal(JSON.stringify(Object.values(context.getPublicPaneStates()).map(state => state.lock)),
@@ -141,7 +141,8 @@ function screen(overrides = {}) {
     updatePaneCloseLock() {}, fitAll() {}, requestAnimationFrame: callback => callback(), focusPane: id => calls.push(['focus', id]),
     showResidentPane: (id, options) => calls.push(['show', id, options.focus]), ...overrides,
   };
-  vm.runInNewContext(['function adoptResidentPanes', 'function adoptResidentPane(', 'function removeFromPaneLayout'].map(marker => block(renderer, marker)).join(''), context);
+  context.residentSidebar ||= { canOpenTermId: () => true, reloadIfIdle() {}, sync() {}, agentIdForTermId: () => null };
+  vm.runInNewContext(['function residentPlacement', 'function adoptResidentPanes', 'function adoptResidentPane(', 'function removeFromPaneLayout'].map(marker => block(renderer, marker)).join(''), context);
   return { context, calls };
 }
 
@@ -242,40 +243,45 @@ test('画面の復元中に届いたロックは、控えて作成時に適用�
 });
 
 // 画面が閉じたペインの終了を、本体が常駐の保護で断ったとき。
-function refusedWiring({ owns = [], states = [], provisional = [], handingOver = [] } = {}) {
-  const handlers = {}; const sent = []; const killed = []; const handover = new Set(handingOver);
+function refusedWiring({ provisional = [], handingOver = [] } = {}) {
+  const handlers = {}; const sent = []; const killed = []; const handover = new Set(handingOver); const guard = { protected: true };
   const context = {
     os, console: { warn() {} }, ptys: new Map([['7', {}]]), lastPaneLayout: { panes: [{ paneId: 'pane-b', termId: '7', cwd: '/tmp', apiTitle: '作業' }] },
-    acceptedWaitingByTermId: new Map([['7', { lock: { close: true } }]]), isProtectedResidentPane: () => true, killPane: id => killed.push(id),
+    acceptedWaitingByTermId: new Map([['7', { lock: { close: true } }]]), isProtectedResidentPane: () => guard.protected, killPane: id => killed.push(id),
     provisionalResidentPanes: { has: id => provisional.includes(id) }, residentPaneHandover: { has: id => handover.has(id) },
-    residentAdapter: { owns: id => owns.includes(id) }, residentRuntime: { states: () => states },
     win: { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } },
     ipcMain: { on: (name, callback) => { handlers[name] = callback; } },
   };
   vm.runInNewContext(block(main, 'const refusedPaneCloses', ';').replace('const ', 'var ') + block(main, "ipcMain.on('terminal:kill'", '\n});')
-    + block(main, 'function rememberRefusedPaneClose') + block(main, 'function restoreRefusedPanes'), context);
-  return { context, sent, killed, kill: () => handlers['terminal:kill']({}, '7') };
+    + block(main, 'function savedPaneOf') + block(main, 'function rememberRefusedPaneClose') + block(main, 'function restoreRefusedPanes'), context);
+  return { context, sent, killed, guard, kill: () => handlers['terminal:kill']({}, '7') };
 }
 
-for (const [name, options, resident] of [
-  ['引き継ぎの反映前に閉じたペインは、常駐として', { owns: ['7'], states: [{ id: 'one', termId: '7' }] }, true],
-  ['カードから開けない保護中のペイン（重複・復元の失敗）は、通常のペインとして', { owns: ['7'], states: [{ id: 'one', termId: null }] }, false],
-]) {
-  test(`${name}画面に戻るまで画面へ知らせ、終了しない`, () => {
-    const w = refusedWiring(options);
+test('終了を断ったペインは、正しい置き場に戻ったと報告されるまで知らせ直し、終了しない', () => {
+  for (const placed of [{ resident: true }, { residentCloseHeld: true }]) {
+    const w = refusedWiring();
     w.kill();
     assert.deepEqual(w.killed, []);
-    assert.equal(w.sent.length, 1);
     const [channel, [pane]] = w.sent[0];
     assert.equal(channel, 'resident-agents:close-refused');
-    assert.equal(JSON.stringify([pane.id, pane.cwd, pane.apiTitle, pane.resident, pane.lock]), JSON.stringify(['7', '/tmp', '作業', resident, { close: true }]));
+    assert.equal(JSON.stringify([pane.id, pane.cwd, pane.apiTitle, pane.residentProtected, pane.lock]), JSON.stringify(['7', '/tmp', '作業', true, { close: true }]));
     w.context.restoreRefusedPanes({}); // 戻せていない定期報告
-    assert.equal(w.sent.length, 2);
-    w.context.restoreRefusedPanes({ 'pane-9': { termId: '7' } }); // 戻った
+    w.context.restoreRefusedPanes({ 'pane-9': { termId: '7', resident: false } }); // 閉じられる状態で出ている間は残す
+    assert.equal(w.sent.length, 3);
+    w.context.restoreRefusedPanes({ 'pane-9': { termId: '7', ...placed } });
     w.context.restoreRefusedPanes({});
-    assert.equal(w.sent.length, 2);
-  });
-}
+    assert.equal(w.sent.length, 3);
+  }
+});
+
+test('保護が無くなったペインは、画面に戻ったら記録を消す', () => {
+  const w = refusedWiring();
+  w.kill();
+  w.guard.protected = false;
+  w.context.restoreRefusedPanes({ 'pane-9': { termId: '7', resident: false } });
+  w.context.restoreRefusedPanes({});
+  assert.equal(w.sent.length, 1);
+});
 
 test('終了したペイン・引き渡すペイン・作成の途中のペインは、閉じたあとに戻さない', () => {
   for (const options of [{ provisional: ['7'] }, { handingOver: ['7'] }]) {
@@ -289,36 +295,241 @@ test('終了したペイン・引き渡すペイン・作成の途中のペイ�
   assert.deepEqual(exited.sent, []);
 });
 
-function restoreScreen(overrides = {}) {
-  const sent = []; const placed = [];
+// 画面側の判定と 4 つの経路。並びの操作と判定は実物を使い、端末の作成・描画・サイドバーを差し替える。
+function paneScreen({ openable = true, ...overrides } = {}) {
+  const sent = []; const toasts = []; const calls = []; let reloads = 0;
   const context = {
-    initialRenderDone: true, workPaneCompositionActive: false, handingOverResidentPanes: new Set(), residentSidebar: null, console: { warn() {} },
-    tree: { order: [], stashOrder: [] }, terminals: {}, newId: () => 'pane-9', isSafeExternalUrl: () => true,
-    createTerminal: async (paneId, _cwd, options, result) => { context.terminals[paneId] = { termId: result.id, resident: options.resident, term: { cols: 80, rows: 24 } }; },
-    placeNewPane: id => placed.push(id), render() {}, updatePaneCloseLock() {}, recomputeStatus() {}, fitAll() {}, discardDemotedPane() {},
-    requestAnimationFrame: callback => callback(), VKIpc: { send: (...args) => sent.push(args) }, ...overrides,
+    initialRenderDone: true, workPaneCompositionActive: false, handingOverResidentPanes: new Set(), console: { warn() {} },
+    tree: { order: [], stashOrder: [] }, terminals: {}, paneFocusMode: null, internalBrowserWide: null, focusedPaneId: null,
+    residentSidebar: { canOpenTermId: () => openable, reloadIfIdle: () => { reloads++; }, load: async () => { calls.push('load'); }, sync() {}, agentIdForTermId: () => null },
+    newId: () => 'pane-9', isSafeExternalUrl: () => true, residentUnconfirmedCount: 0, RESIDENT_UNCONFIRMED_TOAST: 'unconfirmed',
+    createTerminal: async (paneId, _cwd, options, result) => { calls.push('create'); context.terminals[paneId] = { termId: result.id, resident: options.resident === true, term: { cols: 80, rows: 24 } }; },
+    placeNewPane: id => context.tree.order.push(id), resetGridSizing() {}, render: () => calls.push('render'), updatePaneCloseLock() {}, recomputeStatus() {}, fitAll() {},
+    flushPendingLayoutUpdate: () => calls.push('flush'), captureRenderFocus: () => { calls.push('capture'); return 'focused'; }, restoreRenderFocus: saved => calls.push(['restore', saved]),
+    terminalPaneIdOfFocus: () => null, isFocusLost: () => false, discardDemotedPane() {}, showResidentPane() {}, focusPane() {},
+    showGenericToast: message => toasts.push(message), demotedPaneMessage: () => 'demoted', schedulePaneLayoutSave() {},
+    showDemotedPane: paneId => { context.terminals[paneId].resident = false; context.tree.order.push(paneId); return true; },
+    requestAnimationFrame: callback => callback(), VKIpc: { send: (...args) => sent.push(args), invoke: async () => null }, ...overrides,
   };
-  vm.runInNewContext(block(renderer, 'async function restoreRefusedPanes'), context);
-  return { context, sent, placed };
+  vm.runInNewContext(['function residentPlacement', 'async function placeRestoredResidentPanes', 'async function restoreRefusedPanes',
+    'function adoptResidentPanes', 'function adoptResidentPane(', 'function removeFromPaneLayout', 'async function demoteResidentPanes'].map(marker => block(renderer, marker)).join('')
+    + renderer.match(/^function isCloseLocked.*$/m)[0], context);
+  const addPane = extra => { context.terminals['pane-9'] = { termId: '7', resident: false, ...extra }; context.tree.order.push('pane-9'); };
+  // 置き場（card: カードから開く常駐、grid: 通常の並び）と、閉じるボタンがロックされるか。
+  const result = () => {
+    const t = context.terminals['pane-9'];
+    return [t.resident ? 'card' : 'grid', context.isCloseLocked(t)];
+  };
+  return { context, sent, toasts, calls, addPane, result, reloads: () => reloads };
 }
 
-for (const resident of [true, false]) {
-  test(`終了を断られたペインは、同じペインへ端末を作り直して${resident ? '常駐の置き場' : '通常の並び'}へ戻す`, async () => {
-    const f = restoreScreen();
-    const panes = [{ id: '7', cwd: '/tmp', apiTitle: '作業', resident }];
-    await f.context.restoreRefusedPanes(panes);
-    await f.context.restoreRefusedPanes(panes); // 知らせ直しでは作り直さない
-    assert.equal(Object.keys(f.context.terminals).length, 1);
-    assert.equal(f.context.terminals['pane-9'].apiTitle, '作業');
-    assert.deepEqual(f.placed, resident ? [] : ['pane-9']);
-    assert.equal(JSON.stringify(f.sent), JSON.stringify([['terminal:adopt-ready', { id: '7', cols: 80, rows: 24 }]]));
+const PATHS = {
+  '引き継ぎの通知': async (f) => { f.addPane(); f.context.adoptResidentPanes(['7']); },
+  '拒否後の復元': async (f, residentProtected) => { await f.context.restoreRefusedPanes([{ id: '7', cwd: '/tmp', residentProtected }]); },
+  'ウィンドウの作り直し': async (f, residentProtected) => {
+    const pane = { id: '7', paneId: 'pane-9', ...(residentProtected ? { resident: true, residentCheckCard: true } : {}) };
+    await f.context.placeRestoredResidentPanes([pane]);
+    f.addPane({ resident: pane.resident === true, residentCloseHeld: pane.residentCloseHeld === true });
+    if (pane.resident === true) f.context.tree.order.length = 0; // 常駐は並びに置かない
+  },
+  '通常ペインへの引き渡し': async (f, _residentProtected, openable) => {
+    f.addPane(openable ? { resident: true } : { residentCloseHeld: true });
+    await f.context.demoteResidentPanes(['7']);
+  },
+};
+const CARD_TOAST = '常駐エージェントのペインのため閉じていません。サイドバーのカードから開けます';
+const HELD_TOAST = '常駐エージェントのペインとして保護されているため、閉じられません';
+// [経路, 保護中か, カードから開けるか, 置き場, 閉じるボタンのロック, 案内]
+const TABLE = [
+  ['引き継ぎの通知', true, true, 'card', true, []],
+  ['引き継ぎの通知', true, false, 'grid', true, []],
+  ['拒否後の復元', true, true, 'card', true, [CARD_TOAST]],
+  ['拒否後の復元', true, false, 'grid', true, [HELD_TOAST]],
+  ['拒否後の復元', false, true, 'grid', false, []],
+  ['拒否後の復元', false, false, 'grid', false, []],
+  ['ウィンドウの作り直し', true, true, 'card', true, []],
+  ['ウィンドウの作り直し', true, false, 'grid', true, []],
+  ['ウィンドウの作り直し', false, true, 'grid', false, []],
+  ['ウィンドウの作り直し', false, false, 'grid', false, []],
+  ['通常ペインへの引き渡し', false, true, 'grid', false, ['demoted']],
+  ['通常ペインへの引き渡し', false, false, 'grid', false, ['demoted']],
+];
+for (const [route, residentProtected, openable, place, locked, toasts] of TABLE) {
+  test(`${route}: 保護中=${residentProtected}・カードから開ける=${openable} は、置き場=${place}・閉じるボタンのロック=${locked}`, async () => {
+    const f = paneScreen({ openable });
+    await PATHS[route](f, residentProtected, openable);
+    assert.deepEqual(f.result(), [place, locked]);
+    assert.deepEqual(f.toasts, toasts);
+    assert.equal(f.context.tree.order.includes('pane-9'), place === 'grid');
+    if (residentProtected && !openable) assert.equal(f.reloads() > 0, true); // サイドバーを読み直す
   });
 }
 
+test('カードから開けず通常の並びに残したペインは、開けるようになった次の知らせで常駐にする', () => {
+  let openable = false;
+  const f = paneScreen();
+  f.context.residentSidebar.canOpenTermId = () => openable;
+  f.addPane();
+  f.context.adoptResidentPanes(['7']);
+  assert.deepEqual(f.result(), ['grid', true]);
+  openable = true;
+  f.context.adoptResidentPanes(['7']);
+  assert.deepEqual(f.result(), ['card', true]);
+  assert.equal(f.context.terminals['pane-9'].residentCloseHeld, false);
+});
+
+test('通常ペインへ引き渡しても、API が付けたロックは残す', async () => {
+  const f = paneScreen();
+  f.addPane({ residentCloseHeld: true, lock: { close: false } });
+  await f.context.demoteResidentPanes(['7']);
+  assert.deepEqual(f.result(), ['grid', true]);
+});
+
+test('画面に端末の無いペインを引き渡すときは、本体が受け付けたロックを付ける', async () => {
+  const f = paneScreen({ VKIpc: { send() {}, invoke: async () => ({ id: '7', cwd: '/tmp', lock: { close: false } }) } });
+  await f.context.demoteResidentPanes(['7']);
+  assert.equal(JSON.stringify(f.context.terminals['pane-9'].lock), JSON.stringify({ close: false }));
+});
+
+test('終了を断られたペインは、知らせ直しでは作り直さず、案内も出し直さない', async () => {
+  const f = paneScreen({ openable: false });
+  const panes = [{ id: '7', cwd: '/tmp', apiTitle: '作業', residentProtected: true }];
+  await f.context.restoreRefusedPanes(panes);
+  await f.context.restoreRefusedPanes(panes);
+  assert.equal(Object.keys(f.context.terminals).length, 1);
+  assert.equal(f.context.terminals['pane-9'].apiTitle, '作業');
+  assert.deepEqual(f.toasts, [HELD_TOAST]);
+  assert.equal(JSON.stringify(f.sent), JSON.stringify([['terminal:adopt-ready', { id: '7', cols: 80, rows: 24 }]]));
+});
+
+test('終了を断られたペインを戻す描画は、端末の作成の後にフォーカスを控えて戻す', async () => {
+  const f = paneScreen();
+  await f.context.restoreRefusedPanes([{ id: '7', residentProtected: true }]);
+  assert.deepEqual(f.calls, ['create', 'flush', 'capture', 'render', ['restore', 'focused']]);
+});
+
+test('ウィンドウの作り直しでは、サイドバーの一覧を読んでから置き場を決める。起動時の復元は確かめずに常駐のままにする', async () => {
+  const f = paneScreen({ openable: false });
+  const startup = { id: '7', resident: true };
+  await f.context.placeRestoredResidentPanes([startup]);
+  assert.deepEqual(f.calls, []);
+  assert.equal(startup.resident, true);
+  await f.context.placeRestoredResidentPanes([{ ...startup, residentCheckCard: true }]);
+  assert.deepEqual(f.calls, ['load']);
+});
+
 test('変換の途中・画面の準備前は作り直さない', async () => {
   for (const overrides of [{ initialRenderDone: false }, { workPaneCompositionActive: true }]) {
-    const f = restoreScreen(overrides);
-    await f.context.restoreRefusedPanes([{ id: '7', resident: false }]);
+    const f = paneScreen(overrides);
+    await f.context.restoreRefusedPanes([{ id: '7', residentProtected: true }]);
     assert.deepEqual(f.context.terminals, {});
   }
+});
+
+test('カードから開けるのは、一覧が読み込み済みでエラーが無く、状態の番号に定義のカードがあるときだけ', () => {
+  const { canOpenTerm } = require('../renderer/residentSidebar');
+  const view = { loaded: true, readError: '', supported: true, definitions: [{ id: 'one' }], states: new Map([['one', { termId: '7' }], ['gone', { termId: '8' }]]) };
+  assert.equal(canOpenTerm(view, '7'), true);
+  assert.equal(canOpenTerm(view, '8'), false); // 一覧が古く、定義のカードが無い
+  for (const patch of [{ loaded: false }, { readError: '読めません' }, { supported: false }, { definitions: [] }, { states: new Map([['one', { termId: null }]]) }]) {
+    assert.equal(canOpenTerm({ ...view, ...patch }, '7'), false);
+  }
+});
+
+test('画面を作り直すとき、カードを確かめる印は、常駐が動いていて作成の途中でない保護中のペインにだけ付ける', () => {
+  for (const [residentRuntime, provisional, marked] of [[{}, false, true], [null, false, undefined], [{}, true, undefined]]) {
+    const context = {
+      ptys: new Map([['1', {}]]), lastPaneLayout: null, os, planLivePaneReattach, backgroundWork: { isRunning: () => false },
+      residentMarks: () => ({ resident: true }), workPaneMark: () => null, outputReplay: { hold() {} }, restoredPaneCount: 0,
+      acceptedWaitingByTermId: new Map(), residentRuntime, provisionalResidentPanes: { has: () => provisional },
+    };
+    vm.runInNewContext(block(main, 'function reattachLiveTerminalPanes'), context);
+    assert.equal(context.reattachLiveTerminalPanes().panes[0].residentCheckCard, marked);
+  }
+});
+
+// 調停の完了を手で進められるようにする。
+function reconcileWiring(t) {
+  const w = definitionWiring(t);
+  const finishes = [];
+  w.context.residentRuntime = { isClosed: () => false, observeDefinitions() {}, reconcile: () => new Promise(resolve => finishes.push(resolve)) };
+  return { ...w, finish: async index => { finishes[index](); await tick(); await tick(); } };
+}
+
+test('後の調停に置き換わった古い一覧では手放さず、掃除は後の調停が引き継ぐ', async t => {
+  const w = reconcileWiring(t);
+  w.context.reconcileResidents({ state: { agents: [], error: '' }, cleanup: true });
+  w.context.reconcileResidents({ state: { agents: [agent('one', '一番')], error: '' } });
+  await w.finish(0);
+  assert.equal(w.pane.residentToken, TOKEN);
+  await w.finish(1);
+  assert.equal(w.pane.residentToken, TOKEN);
+  const carried = reconcileWiring(t);
+  carried.context.reconcileResidents({ state: { agents: [], error: '' }, cleanup: true });
+  carried.context.reconcileResidents({ state: { agents: [], error: '' } });
+  await carried.finish(0);
+  assert.equal(carried.pane.residentToken, TOKEN);
+  await carried.finish(1);
+  assert.equal(carried.pane.residentToken, null);
+});
+
+test('調停の完了を待つ間に定義が読めなくなったら手放さず、直ったあとの調停で掃除する', async t => {
+  const w = reconcileWiring(t);
+  w.context.reconcileResidents({ state: { agents: [], error: '' }, cleanup: true });
+  w.context.observeResidentDefinitions({ agents: [], error: '読めません' });
+  await w.finish(0);
+  assert.equal(w.pane.residentToken, TOKEN);
+  w.write([agent('two', '二番')]);
+  w.context.observeResidentDefinitions({ agents: [], error: '' });
+  await tick();
+  await w.finish(1);
+  assert.equal(w.pane.residentToken, null);
+});
+
+test('画面の準備ができたら、常駐が動かない起動でも、引き渡しを渡し直す', async () => {
+  const handlers = {}; let settled = 0;
+  const context = {
+    ipcMain: { on: (name, callback) => { handlers[name] = callback; } }, markScreenDocumentReady() {}, pushMenuUpdate() {}, pushWidgetUpdate() {},
+    residentPaneHandover: { unconfirmed: () => 0, settle: async () => { settled++; } }, startResidents() {}, SETUP_SHELL: true,
+  };
+  vm.runInNewContext(block(main, "ipcMain.on('terminal:renderer-ready'", '\n});'), context);
+  await handlers['terminal:renderer-ready']({ sender: {} });
+  assert.equal(settled, 1);
+});
+
+test('常駐の周期処理が無い起動は、画面の定期報告のたびに引き渡しを渡し直す。復元を確かめる印は公開しない', () => {
+  for (const [residentTimer, expected] of [[null, 1], [1, 0]]) {
+    let settled = 0;
+    const w = adoptionWiring({ owns: [] });
+    w.context.residentPaneHandover.settle = async () => { settled++; };
+    const handlers = {};
+    Object.assign(w.context, { ipcMain: { on: (name, callback) => { handlers[name] = callback; } }, ptys: new Map(), cachedStates: {}, residentPaneWatchStates: {}, residentTimer,
+      reportedScreenSnapshots: new Map(), residentWorkPanes: { reconcile() {} }, writeStateFile() {}, getPublicPaneStates: () => ({}), handleNotificationTriggers() {}, restoreRefusedPanes() {} });
+    vm.runInNewContext(block(main, "ipcMain.on('terminal:report-states'", '\n});'), w.context);
+    handlers['terminal:report-states']({ sender: { send() {} } }, { 'pane-1': { termId: '7', resident: false, residentCloseHeld: true } });
+    assert.equal(settled, expected);
+    assert.equal('residentCloseHeld' in w.context.cachedStates['pane-1'], false);
+  }
+});
+
+test('画面の古い報告が後から届いても、状態を返す API は受け付けたロックと解除を返す', () => {
+  const context = {
+    publicPaneStates: value => value, mergeConditionalScreenIdentifiers: value => value, mergeAgentLifecycleStates: value => value,
+    agentGenerations: new Map(), agentLifecycles: new Map(), reportedScreenSnapshots: new Map(), conditionalTerminalInput: {},
+    cachedStates: { 'pane-1': { termId: '7', lock: null }, 'pane-2': { termId: '8', lock: { close: false } } }, isProtectedResidentPane: () => false,
+    acceptedWaitingByTermId: new Map([['7', { lock: { close: false } }], ['8', { lock: null }]]),
+  };
+  vm.runInNewContext(block(main, 'function getPublicPaneStates'), context);
+  assert.equal(JSON.stringify(Object.values(context.getPublicPaneStates()).map(state => state.lock)), JSON.stringify([{ close: false }, null]));
+});
+
+test('引き渡すペインの情報は、保存した並びの作業フォルダと、受け付けたロックを返す', () => {
+  const handlers = {};
+  const context = {
+    os, ptys: new Map([['7', {}]]), lastPaneLayout: { panes: [{ paneId: 'pane-1', termId: '7', cwd: '/work' }] }, isInternalBrowserSender: () => true,
+    isProtectedResidentPane: () => false, acceptedWaitingByTermId: new Map([['7', { lock: { close: false } }]]),
+    ipcMain: { handle: (name, callback) => { handlers[name] = callback; } },
+  };
+  vm.runInNewContext(block(main, 'function savedPaneOf') + block(main, "ipcMain.handle('resident-agents:demoted-pane'", '\n});'), context);
+  assert.equal(JSON.stringify(handlers['resident-agents:demoted-pane']({}, '7')), JSON.stringify({ id: '7', cwd: '/work', lock: { close: false } }));
 });

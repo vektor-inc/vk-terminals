@@ -2451,6 +2451,8 @@ async function createTerminal(paneId, cwd, options = {}, createdResult = null) {
     // 常駐エージェントのペイン（issue #730）。main が所有権から判定した値で、閉じる保護（lock）とは別に持つ。
     // グリッド・格納一覧には置かず、常駐のカードから表示するときだけグリッドへ出す。
     resident: options.resident === true,
+    // 常駐の保護はあるがカードから開けないため、通常の並びで閉じられないようにしている印（residentPlacement）。
+    residentCloseHeld: options.residentCloseHeld === true,
     waiting: false,
     structuralWaiting: false,
     // externalWaiting: オーケストレーター等が POST /api/set-status で明示 push する外部権威の入力待ちフラグ。
@@ -4298,8 +4300,8 @@ function renderPaneStash() {
 // 並べ替えの ↑↓ とは向き（縦↔横起点）で区別する。
 function stashToggleGlyph(open) { return open ? '▾' : '▸'; }
 function stashToggleLabel(open) { return open ? 'ターミナルを隠す' : 'ターミナルを表示'; }
-// 閉じられないか。常駐の保護（resident の印）と、API・利用者が付けたロック（lock.close）は別に持ち、どちらかがあれば閉じられない。
-function isCloseLocked(t) { return t?.resident === true || t?.lock?.close === false; }
+// 閉じられないか。常駐の保護（resident・residentCloseHeld の印）と、API・利用者が付けたロック（lock.close）は別に持ち、どれかがあれば閉じられない。
+function isCloseLocked(t) { return t?.resident === true || t?.residentCloseHeld === true || t?.lock?.close === false; }
 function closeButtonLabel(locked) { return locked ? 'このペインは保護されています（閉じられません）' : '閉じる'; }
 
 function applyCloseButtonLock(button, locked) {
@@ -6754,6 +6756,12 @@ async function demoteResidentPanes(termIds, cause) {
     if (workPaneCompositionActive || handingOverResidentPanes.has(termId)) continue;
     const find = () => Object.keys(terminals).find(id => String(terminals[id]?.termId) === termId);
     let paneId = find();
+    // 引き渡すペインは常駐の保護が無くなったため、閉じられないようにしていた印を外す。
+    if (paneId && terminals[paneId].residentCloseHeld) {
+      terminals[paneId].residentCloseHeld = false;
+      updatePaneCloseLock(paneId);
+      demoted = true;
+    }
     // 通常のペインになっている端末は、描画まで終わっている（途中で失敗したものは元へ戻す）。
     if (paneId && !terminals[paneId].resident) { VKIpc.send('resident-agents:demoted-ack', termId); continue; }
     handingOverResidentPanes.add(termId);
@@ -6766,6 +6774,7 @@ async function demoteResidentPanes(termIds, cause) {
         paneId = newId();
         created = { paneId, info };
         await createTerminal(paneId, info.cwd, {}, info);
+        if (Object.hasOwn(info, 'lock')) terminals[paneId].lock = info.lock;
       }
       if (!showDemotedPane(paneId, { created: !!created })) continue;
       VKIpc.send('resident-agents:demoted-ack', termId);
@@ -6793,7 +6802,25 @@ async function demoteResidentPanes(termIds, cause) {
   schedulePaneLayoutSave();
 }
 
-// 閉じたのに本体が終了を断ったペインへ、端末を作り直してつなぐ（常駐なら置き場へ、そうでなければ通常の並びへ）。
+// 常駐の保護があるペインの置き場と閉じるボタンの判定。引き継ぎ・閉じるのを断られた後の復元・ウィンドウの作り直しは、すべてここで決める。
+// カードから開けるものだけを常駐にする。開けないものは通常の並びで閉じられないようにし、サイドバーの読み直しを予約する。
+function residentPlacement(termId, residentProtected) {
+  const resident = residentProtected && residentSidebar?.canOpenTermId(termId) === true;
+  const residentCloseHeld = residentProtected && !resident;
+  if (residentCloseHeld) residentSidebar?.reloadIfIdle();
+  return { resident, residentCloseHeld };
+}
+
+// ウィンドウを作り直したときの保護中のペインは、サイドバーの一覧を読んでから置き場を決める。
+// 起動時の復元は常駐の復元より前でカードを確かめられないため、印（residentCheckCard）が付かず、常駐のままになる。
+async function placeRestoredResidentPanes(panes) {
+  const checked = panes.filter(pane => pane.residentCheckCard === true);
+  if (!checked.length) return;
+  await residentSidebar?.load();
+  for (const pane of checked) Object.assign(pane, residentPlacement(pane.id, true));
+}
+
+// 閉じたのに本体が終了を断ったペインへ、端末を作り直してつなぐ。
 // ここで戻せなければ何もしない。本体が、定期報告を見て知らせ直す。
 async function restoreRefusedPanes(panes) {
   if (!tree || !initialRenderDone || !Array.isArray(panes)) return;
@@ -6801,11 +6828,16 @@ async function restoreRefusedPanes(panes) {
     const termId = String(saved.id);
     // 変換の途中は描き直さない。
     if (workPaneCompositionActive || Object.values(terminals).some(t => t.composing)) return;
-    if (handingOverResidentPanes.has(termId) || Object.values(terminals).some(t => String(t.termId) === termId)) continue;
+    if (handingOverResidentPanes.has(termId)) continue;
+    // 画面にあるペインは、置き場と閉じるボタンだけを合わせる（案内は出し直さない）。
+    if (Object.values(terminals).some(t => String(t.termId) === termId)) {
+      if (saved.residentProtected === true) adoptResidentPanes([termId]);
+      continue;
+    }
     handingOverResidentPanes.add(termId);
     const paneId = newId();
     try {
-      await createTerminal(paneId, saved.cwd, { createdByAutomation: saved.createdByAutomation === true, resident: saved.resident === true },
+      await createTerminal(paneId, saved.cwd, { createdByAutomation: saved.createdByAutomation === true },
         { id: termId, cwd: saved.cwd, engine: saved.engine });
       const t = terminals[paneId];
       for (const key of ['workTitle', 'workKey', 'taskTitle', 'apiTitle', 'apiUrl', 'apiPrUrl', 'apiPrMerged', 'apiWaitingMerge', 'apiPaneNote', 'externalWaiting', 'suppressWaiting', 'lock']) {
@@ -6813,11 +6845,21 @@ async function restoreRefusedPanes(panes) {
       }
       if (!isSafeExternalUrl(t.apiUrl)) t.apiUrl = '';
       if (!isSafeExternalUrl(t.apiPrUrl)) t.apiPrUrl = '';
+      Object.assign(t, residentPlacement(termId, saved.residentProtected === true));
+      // 作り直しの前後で、別のペインへの入力を途切れさせない。
+      flushPendingLayoutUpdate();
+      const focused = captureRenderFocus();
       if (!t.resident) placeNewPane(paneId);
       render();
+      restoreRenderFocus(focused);
       updatePaneCloseLock(paneId);
       recomputeStatus(paneId);
       residentSidebar?.sync();
+      if (saved.residentProtected === true) {
+        showGenericToast(t.resident
+          ? '常駐エージェントのペインのため閉じていません。サイドバーのカードから開けます'
+          : '常駐エージェントのペインとして保護されているため、閉じられません');
+      }
       requestAnimationFrame(() => {
         fitAll();
         const term = terminals[paneId]?.term;
@@ -6841,7 +6883,10 @@ function adoptResidentPanes(termIds) {
   for (const termId of termIds.map(String)) {
     const paneId = Object.keys(terminals).find(id => String(terminals[id]?.termId) === termId);
     if (!paneId || terminals[paneId].resident || handingOverResidentPanes.has(termId)) continue;
-    adoptResidentPane(paneId);
+    const placement = residentPlacement(termId, true);
+    if (placement.resident) { adoptResidentPane(paneId); continue; }
+    Object.assign(terminals[paneId], placement);
+    updatePaneCloseLock(paneId);
   }
 }
 
@@ -6856,6 +6901,7 @@ function adoptResidentPane(paneId) {
   const focusedBefore = typing ? null : captureRenderFocus();
   if (expanded) releaseNormalPaneFocusMode();
   t.resident = true;
+  t.residentCloseHeld = false;
   if (!inRoom) {
     const inGrid = tree.order.includes(paneId);
     removeFromPaneLayout(paneId);
@@ -10948,6 +10994,7 @@ async function initApp() {
       internalBrowserWide = null;
       focusedPaneId = null;
       const validPanes = restored.panes.filter(p => /^pane-\d+$/.test(p.paneId) && /^\d+$/.test(String(p.id)));
+      await placeRestoredResidentPanes(validPanes);
       const ids = new Set(validPanes.map(p => p.paneId));
       // 常駐ペインは、保存された並びのどこにあっても（古い保存も含めて）グリッドにも格納一覧にも置かない。
       const restoredLayout = ResidentPaneView.layoutForRestore(restored.order, restored.stashOrder, validPanes);
@@ -10960,7 +11007,7 @@ async function initApp() {
       try {
       for (const saved of validPanes) {
         if (saved.resident !== true && !tree.order.includes(saved.paneId) && !tree.stashOrder.includes(saved.paneId)) tree.order.push(saved.paneId);
-        await createTerminal(saved.paneId, saved.cwd, { createdByAutomation: saved.createdByAutomation === true, resident: saved.resident === true }, { id: saved.id, cwd: saved.cwd, engine: saved.engine });
+        await createTerminal(saved.paneId, saved.cwd, { createdByAutomation: saved.createdByAutomation === true, resident: saved.resident === true, residentCloseHeld: saved.residentCloseHeld === true }, { id: saved.id, cwd: saved.cwd, engine: saved.engine });
         const t = terminals[saved.paneId];
         for (const key of ['workTitle', 'workKey', 'taskTitle', 'apiTitle', 'apiUrl', 'apiPrUrl', 'apiPrMerged', 'apiWaitingMerge', 'apiPaneNote', 'externalWaiting', 'suppressWaiting', 'backgroundWorkRunning']) {
           if (Object.hasOwn(saved, key)) t[key] = saved[key];
@@ -11223,9 +11270,10 @@ setInterval(() => {
       stashed: !!(tree && Array.isArray(tree.stashOrder) && tree.stashOrder.includes(paneId)),
       // lock: HTTP API POST /api/set-lock 由来の操作ロック状態。未設定は null（全許可）。
       // 常駐のペインは、lock が無くても、引き継ぐ前に付いた値があっても、閉じられないと返す。
-      lock: t.resident === true ? { close: false } : (t.lock && typeof t.lock.close === 'boolean') ? { close: t.lock.close } : null,
-      // 本体が引き継ぎの反映を確かめるための値。本体は外部へ公開しない。
+      lock: (t.resident === true || t.residentCloseHeld === true) ? { close: false } : (t.lock && typeof t.lock.close === 'boolean') ? { close: t.lock.close } : null,
+      // 本体が引き継ぎと復元の反映を確かめるための値。本体は外部へ公開しない。
       resident: t.resident === true,
+      residentCloseHeld: t.residentCloseHeld === true,
       // agentRoom（issue #58）: 解決済みのルーム状態 { name: state }。
       // agentroom 有効時のみ出力（モバイルページ等の将来連携用）。
       ...(agentRoomEnabled ? { agentRoom: resolveRoomAgents(t) } : {}),

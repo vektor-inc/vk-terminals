@@ -241,7 +241,7 @@ test('画面へ渡すペインの値は、常駐として保護しているペ�
   const handlers = new Map();
   const sender = {};
   const context = { ipcMain: { handle: (name, callback) => handlers.set(name, callback), on: (name, callback) => handlers.set(name, callback) },
-    ptys: new Map([['7', {}], ['8', {}]]), lastPaneLayout: null, os, isProtectedResidentPane: id => id === '8',
+    ptys: new Map([['7', {}], ['8', {}]]), lastPaneLayout: null, os, isProtectedResidentPane: id => id === '8', savedPaneOf: () => undefined, acceptedWaitingByTermId: new Map(),
     isInternalBrowserSender: event => event.sender === sender && event.frame === 'main' };
   const start = main.indexOf("ipcMain.handle('resident-agents:demoted-pane'");
   vm.runInNewContext(main.slice(start, main.indexOf('\n/**', start)), context);

@@ -855,6 +855,9 @@
       focusCard(id) { const node = view.cards.get(id)?.main; if (!node || node.closest('[hidden], [inert]')) return false; node.focus(); return document.activeElement === node; },
       resumeFromRoom(id) { const agent = latestAgent(id); const model = agent && modelOf(agent); if (model && toggleAction(model.key, model.state) === 'resume') return onToggle(id); },
       load,
+      // 読み込みが進んでいなければ読み直す（定期報告ごとの知らせで重ねて読まない）。
+      reloadIfIdle() { if (!view.loadsInFlight) void load(); },
+      canOpenTermId(termId) { return canOpenTerm({ ...view, supported: supported() }, termId); },
       render,
       applyChanged(state) { setState(state); if (view.loaded) render(); },
       // ペイン側の状態・表示中の切り替えを、作り直さずに反映する。
@@ -889,5 +892,11 @@
     };
   }
 
-  return { STATUS, TEXT, isStopCompleted, statusKey, confirmKey, isRestoring, isOperationBlocked, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
+  // 隠したペインをカードから開けるか。一覧が読み込み済みでエラーが無く、状態の番号に対応する定義のカードがあるときだけ。
+  function canOpenTerm({ loaded, readError, supported, definitions, states }, termId) {
+    if (!loaded || readError || !supported) return false;
+    return definitions.some(agent => String(states.get(agent.id)?.termId ?? '') === String(termId));
+  }
+
+  return { canOpenTerm, STATUS, TEXT, isStopCompleted, statusKey, confirmKey, isRestoring, isOperationBlocked, subtitle, stopConfirmation, toggleAction, summaryCounts, announcement, joinAnnouncements, inactiveNote, createResidentSidebar };
 });

@@ -250,7 +250,7 @@ test('見守り専用の時刻が見守りに届き、公開状態と状態フ�
     // 実際の状態ファイル作成部分も通し、書き込み先だけを差し替える。
     Object.assign(context, { mergeConditionalScreenIdentifiers: value => value, mergeAgentLifecycleStates: value => value,
       publicPaneStates: require('../renderer/statusState').publicPaneStates,
-      reportedScreenSnapshots: new Map(), conditionalTerminalInput: {}, isProtectedResidentPane: () => false,
+      reportedScreenSnapshots: new Map(), conditionalTerminalInput: {}, isProtectedResidentPane: () => false, acceptedWaitingByTermId: new Map(),
       writeStateFile: body => { stateFile = JSON.parse(body); } });
     vm.runInNewContext(main.match(/function getPublicPaneStates\(\) \{[^]*?\n\}/)[0], context);
     vm.runInNewContext(main.match(/  writeStateFile\(JSON.stringify\([^]*?\n/)[0], context);

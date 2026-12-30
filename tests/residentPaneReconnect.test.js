@@ -607,7 +607,7 @@ test('画面の準備ができたら、終了を確認できないペインの�
   let handler; const sent = [];
   let count = 2;
   const context = { ipcMain: { on: (_name, callback) => { handler = callback; } }, markScreenDocumentReady() {}, pushMenuUpdate() {}, pushWidgetUpdate() {},
-    startResidents() {}, SETUP_SHELL: true, residentPaneHandover: { unconfirmed: () => count } };
+    startResidents() {}, SETUP_SHELL: true, residentPaneHandover: { unconfirmed: () => count, settle: async () => {} } };
   const start = main.indexOf("ipcMain.on('terminal:renderer-ready'");
   vm.runInNewContext(main.slice(start, main.indexOf('\n});', start) + 4), context);
   const event = { sender: { send: (...args) => sent.push(args) } };

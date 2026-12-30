@@ -2403,3 +2403,87 @@ test('片付けを抱えていない定義ファイルの無い起動は、読�
   await s.restart();
   assert.equal(s.runtime().observeDefinitions({ agents: onlyTwo(), error: '' }), false);
 });
+
+// A32: 削除のときに片付け中の記録を読めなくても、読めるようになった時点で削除の印を引き継ぐ。
+const oneStateFile = s => path.join(path.dirname(s.c.file), 'resident-agents', `${agentKey('one')}.json`);
+const unreadable = s => fs.chmodSync(oneStateFile(s), 0o644); // 権限が広い記録は、読み取りも一覧も拒む。
+const readable = s => fs.chmodSync(oneStateFile(s), 0o600);
+async function startedUnreadable(t, stopped) {
+  const s = await cleanupWaiting(t, { registered: true, stopped });
+  await s.runtime().close();
+  unreadable(s);
+  await s.restart();
+  return s;
+}
+
+for (const stopped of [false, true]) {
+  test(`起動時に読めない片付け中の記録がある定義を、外で戻してアプリ内で削除したら、読めたあとに外で戻しても起動しない（${stopped ? '停止済み' : '動作中'}）`, async t => {
+    const s = await startedUnreadable(t, stopped);
+    await s.returnDefinition();
+    await appOperations(s.c)('remove', 'one');
+    await s.settle();
+    readable(s);
+    await appOperations(s.c)('save', agent('two', '二番の改名'));
+    await s.settle();
+    await assertNotReturned(s);
+  });
+
+  test(`読めない記録の削除の控えがある ID をアプリ内で保存し直したら、通常どおり登録し、停止の状態を引き継ぐ（${stopped ? '停止済み' : '動作中'}）`, async t => {
+    const s = await startedUnreadable(t, stopped);
+    await s.returnDefinition();
+    await appOperations(s.c)('remove', 'one');
+    await s.settle();
+    s.failing.on = false;
+    readable(s);
+    await appOperations(s.c)('save', agent('one', '一番'));
+    await s.settle();
+    assertRenewed(s, stopped);
+    assert.equal(s.files.read('one').removedInApp, undefined);
+  });
+
+  test(`控えがある ID を保存し直したあと片付けの途中で外で抜けても、古い控えで停止の状態を捨てない（${stopped ? '停止済み' : '動作中'}）`, async t => {
+    const s = await startedUnreadable(t, stopped);
+    await s.returnDefinition();
+    await appOperations(s.c)('remove', 'one');
+    await s.settle();
+    readable(s);
+    await appOperations(s.c)('save', agent('one', '一番'));
+    await s.settle();
+    s.c.write(onlyTwo());
+    s.c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' }, cleanup: true });
+    await s.settle();
+    s.failing.on = false;
+    await s.settle();
+    assert.equal(s.files.read('one'), null);
+    await s.returnDefinition();
+    assert.equal(s.state()?.id, 'one');
+    assert.equal(s.runtime().isStopped('one'), stopped);
+  });
+}
+
+// 削除を受け付けてから片付けが終わるまでの、記録の読み取り・一覧の取得・印の保存の失敗の総当たり。失敗はあとで直る。
+for (const atStart of [false, true]) for (const read of [false, true]) for (const list of [false, true]) for (const save of [false, true]) {
+  for (const order of [['read', 'list', 'save'], ['list', 'save', 'read'], ['save', 'read', 'list']]) {
+    test(`削除の印の総当たり（起動時に未復元=${atStart} 読み取り=${read} 一覧=${list} 保存=${save} 直る順=${order.join('>')}）`, async t => {
+      const s = await cleanupWaiting(t, { registered: true, stopped: false });
+      const { read: realRead, list: realList } = s.files;
+      const failing = { read: atStart, list: atStart };
+      s.files.read = id => { if (failing.read && id === 'one') throw new Error('unsafe resident record'); return realRead.call(s.files, id); };
+      s.files.list = () => { if (failing.list) throw new Error('permission denied'); return realList.call(s.files); };
+      if (atStart) await s.restart();
+      await s.returnDefinition();
+      Object.assign(failing, { read, list });
+      s.failing.removedMark = save;
+      await appOperations(s.c)('remove', 'one');
+      await s.settle();
+      const repair = { read: () => { failing.read = false; }, list: () => { failing.list = false; }, save: () => { s.failing.removedMark = false; } };
+      let revision = 0;
+      for (const name of order) {
+        repair[name]();
+        await appOperations(s.c)('save', agent('two', `二番${++revision}`));
+        await s.settle();
+      }
+      await assertNotReturned(s);
+    });
+  }
+}

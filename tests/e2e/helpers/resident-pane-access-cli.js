@@ -1,6 +1,5 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { createInputReader } = require('./fake-input-reader');
 
 // 常駐エージェントの「ほかのペインの入口」（#732）の E2E で使う偽の CLI（claude / codex）を、隔離した HOME へ置く。
 // 同じ偽 CLI が 2 つの役を演じる。
@@ -78,7 +77,8 @@ if (resident) {
     runSteps(steps).catch(error => fs.writeFileSync(path.join(home,'pane-access-results.json'), JSON.stringify({ error: String(error) })));
   }, 300);
 } else {
-  let typed = '';   // 入力枠は画面の下に固定する（本物の CLI と同じく、枠の下の区切り線と案内は動かず、入力が増えると枠が上へ伸びる）。
+  let typed = ''; let pasting = null;
+  // 入力枠は画面の下に固定する（本物の CLI と同じく、枠の下の区切り線と案内は動かず、入力が増えると枠が上へ伸びる）。
   const draw = () => {
     const cols = Math.max(1, (process.stdout.columns || 80) - 2);
     const wrap = line => { const rows = ['']; let width = 0; for (const ch of line) { const w = ch.charCodeAt(0) > 0x2e80 ? 2 : 1; if (width + w > cols) { rows.push(''); width = 0; } rows[rows.length - 1] += ch; width += w; } return rows; };
@@ -97,18 +97,23 @@ if (resident) {
     process.stdout.write(out);
   };
   draw(); process.stdout.on('resize', draw);
-  // 貼り付けの印が data イベントをまたいでも読めるように、相談ルームの偽 CLI と同じ読み取りを使う。
-  ${createInputReader}
-  const readInput = createInputReader({
-    onPaste: added => { typed += added; },
-    onKey: ch => {
-      if (ch === '\\r') { if (typed) fs.appendFileSync(path.join(home,'work-received.jsonl'), JSON.stringify({ pid: process.pid, text: typed }) + '\\n'); typed = ''; }
-      else if (ch >= ' ') typed += ch;
-    },
-  });
   process.stdin.on('data', data => {
+    let text = data.toString();
     if (data.includes(3)) process.exit(0);
-    readInput(data);
+    while (text) {
+      if (pasting !== null) {
+        const end = text.indexOf('\\x1b[201~');
+        if (end < 0) { pasting += text; text = ''; } else { typed += pasting + text.slice(0, end); pasting = null; text = text.slice(end + 6); }
+        continue;
+      }
+      const start = text.indexOf('\\x1b[200~');
+      if (start >= 0) { typed += text.slice(0, start); pasting = ''; text = text.slice(start + 6); continue; }
+      for (const ch of text) {
+        if (ch === '\\r') { if (typed) fs.appendFileSync(path.join(home,'work-received.jsonl'), JSON.stringify({ pid: process.pid, text: typed }) + '\\n'); typed = ''; }
+        else if (ch >= ' ') typed += ch;
+      }
+      text = '';
+    }
     draw();
   });
 }

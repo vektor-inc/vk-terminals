@@ -54,7 +54,7 @@ for (const engine of ['claude', 'codex']) {
       await ipc(win, 'save', { ...definition(engine), role: 'ROLE_GAMMA', model: '' });
       await win.waitForTimeout(2500);
       expect(launches(tmpHome).length).toBe(1);
-      await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'clear'), termId);
+      await win.evaluate(id => window.VKIpc.send('terminal:input', id, '\x15'), termId);
       await expect.poll(() => launches(tmpHome).length, { timeout: 25000 }).toBe(2);
       expect(launches(tmpHome)[1].id).toBe(first.conversationId);
       expect((await states(win))[0].termId).toBe(termId);
@@ -97,7 +97,7 @@ for (const engine of ['claude', 'codex']) {
       expect((await states(win))[0].termId).toBe(retainedTermId);
       const deadPid = launches(tmpHome)[8].pid;
       const shellTerm = (await states(win))[0].termId;
-      await win.evaluate(id => window.VKIpc.send('terminal:input', id, 'kill-shell'), shellTerm);
+      await win.evaluate(id => window.VKIpc.send('terminal:input', id, '\x1e'), shellTerm);
       await expect.poll(() => launches(tmpHome).length, { timeout: 20000 }).toBe(10);
       expect(launches(tmpHome)[9].id).toBe(first.conversationId);
       await expect.poll(() => { try { process.kill(deadPid, 0); return true; } catch { return false; } }).toBe(false);

@@ -1,7 +1,7 @@
 // resident-runtime.smoke.spec.js の偽 CLI と定義の置き方。入力の読み取りは tests/residentRuntimeFakeCli.test.js でも確かめる。
 const fs = require('node:fs');
 const path = require('node:path');
-const { createInputReader } = require('./fake-input-reader');
+const { createInputReader } = require('./resident-room-cli');
 
 const definition = engine => ({ id: 'resident-one', engine, model: engine === 'claude' ? 'sonnet' : 'gpt-5.4', name: 'Resident', role: 'ROLE_ALPHA $(touch sentinel)', persona: '丁寧', knowledge: [] });
 const SOURCE = `#!${process.execPath}
@@ -33,26 +33,26 @@ if (process.stdin.isTTY) process.stdin.setRawMode(true);
 function draw(text='') { const row=engine==='codex'?Math.max(2,(process.stdout.rows||24)-2):3; process.stdout.write('\\x1b[?2004h\\x1b[2J\\x1b[H'+(engine==='claude'?'Claude Code':'OpenAI Codex')+(engine==='claude'?'\\x1b[2;1H────────────────────':'')+'\\x1b['+row+';1H'+(engine==='claude'?'❯':'›')+' '+(text || '\\x1b[2mAsk anything\\x1b[22m')+'\\r\\n────────────────────\\r\\n? for shortcuts\\x1b['+row+';'+(3+text.length)+'H'); }
 let shown=!fs.existsSync(path.join(process.env.HOME,'slow'));
 // 貼り付けた本文は入力欄に反映し、Enter で確定した文だけを起動（pid）ごとに記録する。
-let typed='', keys='';
+let typed='';
 // 画面を出さない間に入力が届いても描かない（描くと、アプリが起動できたと判定する）。
 const redraw=()=>{ if(shown)draw(typed); };
 process.stdout.on('resize',redraw);
 redraw(); if(!shown) { const waiting=setInterval(()=>{ if(!fs.existsSync(path.join(process.env.HOME,'slow'))){clearInterval(waiting);shown=true;redraw();} },100); }
 ${createInputReader}
 // 貼り付けの印や多バイト文字が data イベントをまたいでも読めるように、相談ルームの偽 CLI と同じ読み取りを使う。
+// 打鍵は、届いた順に 1 文字ずつ処理する。Ctrl+U（\\x15）は欄を空にする。\\x1e は E2E の合図で、ペインのシェルを終了させる。
 const input=createInputReader({
   onPaste: added => { typed+=added; redraw(); },
-  onKey: ch => { keys+=ch; if (ch==='\\r' && typed) { fs.appendFileSync(path.join(process.env.HOME,'submitted.jsonl'),JSON.stringify({pid:process.pid,text:typed})+'\\n'); typed=''; redraw(); } },
+  onKey: ch => {
+    if (ch==='\\x1e') { const parent=Number(require('child_process').execFileSync('ps',['-p',String(process.ppid),'-o','ppid='],{encoding:'utf8'}).trim()); process.kill(parent,'SIGKILL'); return; }
+    if (ch==='\\x15') typed='';
+    else if (ch==='\\r' && typed) { fs.appendFileSync(path.join(process.env.HOME,'submitted.jsonl'),JSON.stringify({pid:process.pid,text:typed})+'\\n'); typed=''; }
+    else if (ch>=' ') typed+=ch;
+    else return;
+    redraw();
+  },
 });
-// 合図（kill-shell・draft・clear）は、キーとして届いた文字だけを見る。貼り付けた本文に同じ語があっても反応しない。
-process.stdin.on('data',data=>{
-  fs.appendFileSync(path.join(process.env.HOME,'stdin.log'),data);
-  keys=''; input(data);
-  if(data.includes(3))process.exit(0);
-  if(keys.includes('kill-shell')) { const parent=Number(require('child_process').execFileSync('ps',['-p',String(process.ppid),'-o','ppid='],{encoding:'utf8'}).trim()); process.kill(parent,'SIGKILL'); }
-  if(keys.includes('draft')) { typed='draft'; redraw(); }
-  if(keys.includes('clear')) { typed=''; redraw(); }
-});
+process.stdin.on('data',data=>{ fs.appendFileSync(path.join(process.env.HOME,'stdin.log'),data); input(data); if(data.includes(3))process.exit(0); });
 setInterval(()=>{},1000);
 }}
 `;

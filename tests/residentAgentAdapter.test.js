@@ -677,3 +677,16 @@ test('起動結果のファイルがまだ無い起動は、ほかのペイン�
   fs.rmSync(f.file + '.result');
   assert.equal(f.adapter.paneOf({ residentId: 'one', ownerToken: TOKEN }), '9');
 });
+
+for (const keepLaunch of [true, false]) {
+  test(`手放しの候補の停止では起動票を残し、ほかの停止では消す（keepLaunch=${keepLaunch}）`, async t => {
+    const f = fixture(t);
+    f.add('9', TOKEN);
+    await f.adapter.restore({ id: 'one' });
+    const tickets = () => fs.readdirSync(path.join(f.directory, 'resident-agents')).filter(name => name.endsWith('.launch'));
+    assert.equal(tickets().length, 1);
+    await f.adapter.stop({ termId: '9', token: TOKEN, keepLaunch });
+    assert.deepEqual(f.stopped, ['9']);
+    assert.equal(tickets().length, keepLaunch ? 1 : 0);
+  });
+}

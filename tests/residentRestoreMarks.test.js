@@ -32,6 +32,7 @@ async function restore(t, { saved, live, tickets = [], owned = new Set(), folder
   const context = {
     residentWorkPanes: { finishRestoration: () => { workPaneRestoreKeys = [...ptys.keys()]; } },
     residentAdapter: { owns: id => owned.has(String(id)) },
+    residentRuntime: null, residentReconcile: { recoveryPending: false },
     residentAgents: { read: () => definitions ? { agents: definitions.map(id => ({ id })), error: '' } : { agents: [], error: '読めません' } },
     provisionalResidentPanes: { has: () => false },
     ipcMain: { handle: (_name, callback) => { handler = callback; } },

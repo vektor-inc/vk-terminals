@@ -47,7 +47,7 @@ function definitionWiring(t) {
     + main.match(/^const residentAgents = .*createStore.*$/m)[0].replace('const ', 'var ') + '\n'
     + ['function recordResidentDefinitionsRead', 'function observeResidentDefinitions', 'function scheduleResidentRecovery',
       'function reconcileResidents', 'function releaseUnownedResidentPanes', 'function recordDeferredPane',
-      'function isProtectedResidentPane', 'function currentResidentDefinitionIds', 'function notifyResidentDefinitionsChanged', 'function startResidents'].map(marker => block(main, marker)).join(''), context);
+      'function isProtectedResidentPane', 'function currentResidentDefinitionIds', 'function withUnconfirmedHandOffs', 'function notifyResidentDefinitionsChanged', 'function startResidents'].map(marker => block(main, marker)).join(''), context);
   return { context, pane, sent, write, file };
 }
 
@@ -247,7 +247,7 @@ test('画面の復元中に届いたロックは、控えて作成時に適用�
 function refusedWiring({ provisional = [], handingOver = [] } = {}) {
   const handlers = {}; const sent = []; const killed = []; const handover = new Set(handingOver); const guard = { protected: true };
   const context = {
-    os, console: { warn() {} }, ptys: new Map([['7', {}]]), lastPaneLayout: { panes: [{ paneId: 'pane-b', termId: '7', cwd: '/tmp', apiTitle: '作業' }] },
+    os, console: { warn() {} }, isInternalBrowserSender: event => event.main !== false, ptys: new Map([['7', {}]]), lastPaneLayout: { panes: [{ paneId: 'pane-b', termId: '7', cwd: '/tmp', apiTitle: '作業' }] },
     acceptedWaitingByTermId: new Map([['7', { lock: { close: true } }]]), isProtectedResidentPane: () => guard.protected, killPane: id => killed.push(id),
     provisionalResidentPanes: { has: id => provisional.includes(id) }, residentPaneHandover: { has: id => handover.has(id) },
     win: { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } },
@@ -255,7 +255,7 @@ function refusedWiring({ provisional = [], handingOver = [] } = {}) {
   };
   vm.runInNewContext(block(main, 'const refusedPaneCloses', ';').replace('const ', 'var ') + block(main, "ipcMain.on('terminal:kill'", '\n});')
     + block(main, 'function savedPaneOf') + block(main, 'function rememberRefusedPaneClose') + block(main, 'function restoreRefusedPanes'), context);
-  return { context, sent, killed, guard, kill: () => handlers['terminal:kill']({}, '7') };
+  return { context, sent, killed, guard, kill: (event = {}) => handlers['terminal:kill'](event, '7') };
 }
 
 test('終了を断ったペインは、正しい置き場に戻ったと報告されるまで知らせ直し、終了しない', () => {
@@ -591,7 +591,7 @@ test('画面を作り直すとき、カードを確かめる印は、常駐が�
 function reconcileWiring(t) {
   const w = definitionWiring(t);
   const finishes = [];
-  w.context.residentRuntime = { isClosed: () => false, observeDefinitions() {}, reconcile: () => new Promise(resolve => finishes.push(resolve)) };
+  w.context.residentRuntime = { isClosed: () => false, observeDefinitions() {}, unconfirmedHandOffIds: () => [], reconcile: () => new Promise(resolve => finishes.push(resolve)) };
   return { ...w, finish: async index => { finishes[index](); await tick(); await tick(); } };
 }
 
@@ -942,7 +942,7 @@ test('調停が断った定義の一覧は知らせず、控えは前に受け�
   c.context.win.webContents.send = (channel, list) => sent.push(list);
   let reject = false;
   c.context.residentRuntime = {
-    isClosed: () => false, observeDefinitions() {},
+    isClosed: () => false, observeDefinitions() {}, unconfirmedHandOffIds: () => [],
     reconcile: async (state, { onAccept }) => { if (reject) throw new Error('invalid resident definitions'); onAccept(state.agents); },
   };
   c.context.reconcileResidents({ cleanup: true, announce: true });
@@ -962,7 +962,7 @@ test('調停が断った定義の一覧は知らせず、控えは前に受け�
 test('起動時の調停の知らせは、調停が終わってから送り、後の調停に置き換わった調停では送らない', async t => {
   const c = connectedSidebar(t, [agent('one', '一番')]);
   const pending = [];
-  c.context.residentRuntime = { reconcile: () => new Promise(resolve => pending.push(resolve)), isClosed: () => false, observeDefinitions() {} };
+  c.context.residentRuntime = { reconcile: () => new Promise(resolve => pending.push(resolve)), isClosed: () => false, observeDefinitions() {}, unconfirmedHandOffIds: () => [] };
   c.context.reconcileResidents({ cleanup: true, announce: true });
   await c.settle();
   assert.equal(c.counts.notices, 0);
@@ -1655,6 +1655,8 @@ test('定義を読めなかったあとにファイルが無い間も、起動�
   fs.rmSync(c.file);
   assert.equal(c.context.isProtectedResidentPane('7'), true);
   c.write(onlyTwo());
+  assert.equal(c.context.isProtectedResidentPane('7'), true); // 読める一覧を調停が受け付けるまでは、起動票で判定する。
+  await tick(); await tick();
   assert.equal(c.context.isProtectedResidentPane('7'), false);
 });
 
@@ -1662,4 +1664,214 @@ test('読めなかったことが無く、定義ファイルが無いときは�
   const c = connectedSidebar(t, []);
   fs.rmSync(c.file);
   assert.equal(c.context.isProtectedResidentPane('7'), false);
+});
+
+// A22 / A25: 確定は、最後に受け付けた一覧の調停が終わり、そのあと何も検知していないときだけ。
+const CONVERSATION = '22222222-2222-4222-8222-222222222222';
+const OWNER = '33333333-3333-4333-8333-333333333333';
+const listedThree = () => [...listed(), agent('three', '三番')];
+const withoutOne = () => [agent('two', '二番'), agent('three', '三番')];
+
+// 起動の調停（先行。定義 one・two）が two の復元を待つ間に、回復の調停（後続。one が抜けて three が増えた一覧）が届く。
+// 後続は three の復元を待つ。回復の調停の予約は scheduled に控え、テストが実行するまで動かさない。
+async function twoReconciles(t, { stopped = false } = {}) {
+  const gates = { two: gateOf(), three: gateOf() };
+  const record = (id, termId) => ({ version: 1, id, engine: 'claude', stopped: id === 'one' && stopped, status: 'running', termId, ownerToken: OWNER, conversationId: CONVERSATION, failures: 0, error: '', definitionHash: '' });
+  const records = new Map([['one', record('one', '7')], ['two', record('two', '8')]]);
+  const c = connectedSidebar(t, listed());
+  const scheduled = [];
+  c.context.setImmediate = callback => scheduled.push(callback);
+  const files = pendingFiles(c);
+  assert.equal(files.addPending('one', PENDING_TEXT).ok, true);
+  const calls = { launches: [], stops: [] };
+  const runtime = require('../utils/residentAgentRuntime').createResidentRuntime({
+    files: { read: id => (records.has(id) ? { ...records.get(id) } : null), save: value => records.set(value.id, { ...value }), remove: id => records.delete(id), list: () => [...records.values()] },
+    launch: async request => { calls.launches.push(request.agent.id); return { termId: '9', conversationId: CONVERSATION }; },
+    stop: async request => { calls.stops.push(request.termId); },
+    restore: async value => { await gates[value.id]?.promise; return value.id === 'three' ? null : { termId: value.termId, token: OWNER }; },
+    screen: async () => null, alive: async () => true, handoff: handoffStub(files),
+    handOffConfirmed: () => c.context.releaseUnownedResidentPanes(c.context.currentResidentDefinitionIds()),
+  });
+  c.context.residentRuntime = runtime;
+  Object.assign(c.context, { process: { platform: 'darwin' } });
+  const settle = async () => { for (let i = 0; i < 6; i++) { await tick(); await runtime.tick(); } await c.sidebar.whenLoadsSettled(); };
+  c.context.reconcileResidents({ cleanup: true, announce: true });
+  await tick(); await tick();
+  breakFile(c);
+  c.write(withoutOne());
+  c.context.reconcileResidents({ state: c.context.residentAgents.read() });
+  const open = async id => { gates[id].open(); for (let i = 0; i < 6; i++) await tick(); };
+  const runScheduled = async () => { while (scheduled.length) scheduled.shift()(); await settle(); };
+  return { c, files, records, calls, runtime, open, settle, runScheduled };
+}
+const assertKept = (s, stopped) => {
+  assert.equal(s.records.get('one')?.conversationId, CONVERSATION);
+  assert.equal(s.records.get('one').stopped, stopped);
+  assert.equal(pendingCount(s.files), 1);
+  assert.equal(s.calls.launches.includes('one'), false);
+  // 利用者が停止を求めた常駐だけ、終了の指示を 1 回出す。
+  assert.deepEqual(s.calls.stops, stopped ? ['7'] : []);
+  assert.equal(s.runtime.states().find(state => state.id === 'one')?.id, 'one');
+};
+const assertDiscarded = (s, stopped) => {
+  assert.equal(s.records.has('one'), false);
+  assert.equal(pendingCount(s.files), 0);
+  assert.deepEqual(s.calls.stops, stopped ? ['7'] : []);
+  assert.equal(s.calls.launches.includes('one'), false);
+  if (!stopped) assert.equal(s.c.pane.residentToken, null);
+};
+
+// 調停 2 つと読み取り 1 つの割り込みの順序。読み取りが入る時点 × その前の乱れ × 定義が戻るか × 停止の要求。
+const DISTURBANCES = {
+  乱れなし: () => {},
+  壊れて直る: s => { breakFile(s.c); s.c.write(withoutOne()); mainReads(s.c); },
+  無くなって戻る: s => { fs.rmSync(s.c.file); mainReads(s.c); s.c.write(withoutOne()); mainReads(s.c); },
+};
+for (const position of ['先行の調停の復元待ち', '後続の調停の復元待ち']) {
+  for (const [name, disturb] of Object.entries(DISTURBANCES)) {
+    for (const returns of [true, false]) {
+      for (const stopped of [false, true]) {
+        test(`割り込みの表: ${position}・${name}・定義が${returns ? '戻る' : '戻らない'}・停止の要求${stopped ? 'あり' : 'なし'} → ${returns ? '残る' : '片付く'}`, async t => {
+          const s = await twoReconciles(t, { stopped });
+          if (position === '後続の調停の復元待ち') await s.open('two');
+          disturb(s);
+          if (returns) { s.c.write(listedThree()); mainReads(s.c); }
+          if (position === '先行の調停の復元待ち') await s.open('two');
+          await s.open('three');
+          await s.runtime.tick();
+          // 予約した回復の調停が一覧を受け付ける前は、乱れか戻りを検知していれば確定しない。
+          if (returns || name !== '乱れなし') assert.equal(pendingCount(s.files), 1);
+          await s.runScheduled();
+          if (returns) assertKept(s, stopped); else assertDiscarded(s, stopped);
+        });
+      }
+    }
+  }
+}
+
+test('先行の調停の末尾は、後続の回復の調停が足した候補を確定しない', async t => {
+  const s = await twoReconciles(t);
+  await s.open('two');
+  assert.equal(s.records.has('one'), true);
+  assert.equal(pendingCount(s.files), 1);
+  await s.open('three');
+  await s.settle();
+  assertDiscarded(s, false);
+});
+
+test('利用者が停止を求めた候補の終了を待つ間に定義が戻ると、停止の状態と預かった文を残し、起動し直さない', async t => {
+  const queue = gateOf();
+  const stopGate = gateOf();
+  let hold = false;
+  let files;
+  const requests = [];
+  const c = await runningResident(t, {
+    overrides: w => { files = pendingFiles(w); return { handoff: handoffStub(files),
+      alive: async () => { if (hold) await queue.promise; return true; },
+      stop: async request => { requests.push(request); await stopGate.promise; } }; },
+  });
+  assert.equal(files.addPending('one', PENDING_TEXT).ok, true);
+  hold = true;
+  const busy = c.runtime.tick();
+  await tick();
+  const stopping = c.runtime.stop('one');
+  breakFile(c);
+  c.write(onlyTwo());
+  mainReads(c);
+  await tick();
+  hold = false;
+  queue.open();
+  await tick(); await tick(); await tick();
+  assert.equal(requests.length, 1); // 手放しの候補の停止の結果を待っている。
+  assert.equal(requests[0].keepLaunch, true);
+  c.write(listed());
+  mainReads(c);
+  await tick(); await tick();
+  stopGate.open();
+  await Promise.all([busy, stopping]);
+  await c.settle();
+  assert.equal(requests.length, 1);
+  assert.equal(c.records.get('one').stopped, true);
+  assert.equal(c.records.get('one').termId, null);
+  assert.equal(c.records.get('one').conversationId, CONVERSATION);
+  assert.equal(pendingCount(files), 1);
+  assert.deepEqual(c.calls.launches.filter(id => id === 'one'), ['one']);
+  assert.equal(c.runtime.states().find(state => state.id === 'one').status, 'stopped');
+});
+
+// A25: 記録の削除に失敗した候補。
+async function unremovableCandidate(t, { stopped = false } = {}) {
+  const store = new Map();
+  const failing = { remove: true };
+  const launches = [];
+  const c = await runningResident(t, { overrides: {
+    files: { read: id => (store.has(id) ? { ...store.get(id) } : null), save: record => store.set(record.id, { ...record }),
+      remove: id => { if (failing.remove) throw new Error('permission denied'); store.delete(id); }, list: () => [...store.values()] },
+    launch: async request => { launches.push([request.agent.id, request.conversationId]); const termId = request.agent.id === 'one' ? (launches.filter(([id]) => id === 'one').length > 1 ? '9' : '7') : '8'; request.onPane?.(termId); return { termId, conversationId: request.conversationId || CONVERSATION }; },
+  } });
+  if (stopped) { await c.runtime.stop('one'); await c.settle(); }
+  breakFile(c);
+  c.write(onlyTwo());
+  mainReads(c);
+  await c.settle();
+  return { c, store, failing, launches };
+}
+
+test('登録済みの候補の記録を削除できないうちは片付けを終えず、直ってから残りをやり直す', async t => {
+  const s = await unremovableCandidate(t);
+  assert.equal(s.store.has('one'), true);
+  assert.equal(s.store.get('one').conversationId, null); // 残った記録は、次の起動の復元元にしない。
+  assert.equal(s.c.pane.residentToken, null);
+  assert.deepEqual(s.c.handedOver(), ['7']);
+  s.failing.remove = false;
+  await s.c.settle();
+  assert.equal(s.store.has('one'), false);
+  assert.deepEqual(s.c.handedOver(), ['7']);
+  assert.deepEqual(s.c.calls.stops, []);
+});
+
+for (const stopped of [false, true]) {
+  test(`記録の削除が直る前に定義が戻ると、片付け途中の記録を使わず、停止の要求${stopped ? 'ありは停止のまま' : 'なしは新しい会話で起動する'}`, async t => {
+    const s = await unremovableCandidate(t, { stopped });
+    const before = s.launches.filter(([id]) => id === 'one').length;
+    s.c.write(listed());
+    s.c.context.residentAgents.read(); // 手放したペインはトークンが無いため、定義を読む入口から読む。
+    await s.c.settle();
+    const added = s.launches.filter(([id]) => id === 'one').slice(before);
+    assert.deepEqual(added, stopped ? [] : [['one', null]]);
+    assert.equal(s.c.runtime.states().find(state => state.id === 'one').status === 'stopped', stopped);
+    assert.equal(s.store.get('one').stopped, stopped);
+  });
+}
+
+// A24: 未確定の候補も、起動票で常駐ペインと判定する。
+test('起動時の未登録の候補は、確定するまで保護の判定に含めて手放さず、確定のあとは通常のペインにする', async t => {
+  const s = await startupCandidate(t);
+  assert.equal(s.c.context.isProtectedResidentPane('7'), true);
+  assert.ok(s.c.context.currentResidentDefinitionIds().includes('one'));
+  s.c.context.releaseUnownedResidentPanes(['two']);
+  assert.equal(s.c.pane.residentToken, TOKEN_ONE);
+  await s.release();
+  assert.equal(s.c.context.isProtectedResidentPane('7'), false);
+  assert.equal(s.c.pane.residentToken, null);
+});
+
+test('登録済みの候補は、確定するまで保護の判定に含め、確定のあとは含めない', async t => {
+  const { c, release } = await heldCandidate(t);
+  assert.equal(c.context.isProtectedResidentPane('7'), true);
+  await release();
+  assert.equal(c.context.isProtectedResidentPane('7'), false);
+});
+
+test('手放しの確定のあとに、残ったペインを手放す処理を本体が渡している', () => {
+  assert.match(block(main, 'function startResidents') + main, /handOffConfirmed: \(\) => releaseUnownedResidentPanes\(currentResidentDefinitionIds\(\)\),/);
+});
+
+test('画面のメインフレーム以外からのペインを閉じる要求は受け付けない', () => {
+  const w = refusedWiring();
+  w.guard.protected = false;
+  w.kill({ main: false });
+  assert.deepEqual(w.killed, []);
+  w.kill();
+  assert.deepEqual(w.killed, ['7']);
 });

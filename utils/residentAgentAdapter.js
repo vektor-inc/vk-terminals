@@ -723,6 +723,8 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     if (beforeRelease() !== true) return false;
     owners.delete(record.termId);
     // ペインは終了した。起動票などの削除の失敗で停止を失敗にしない（残っても対応するペインが無く、起動票だけでは常駐として扱われない。定義の削除で片付ける）。
+    // 手放しの候補の停止。起動票は確定のときに記録と一緒に消し、入口の資格情報はここで失効させる。
+    if (record.keepLaunch === true) { revokeLaunchAccess(owner.file, owner.token); return true; }
     removeLinkedTickets(owner.id, owner.token); // ペインが無くなったので、結び付いた起動票も手がかりにならない。
     removeLaunchFiles(owner.file, owner.token);
     return true;
@@ -749,14 +751,15 @@ function createResidentAdapter({ dataDirectory, files, getPty, createPane, getSt
     return handOffPanes(getPty, termIds, id => { try { paneAccess?.revoke(owners.get(id)?.token); } catch { /* 失効の失敗でも手放しは続ける。持ち主が外れれば、本体側でも失効する。 */ } owners.delete(id); displayedErrors.delete(id); }, isPaneHeld, beforeClear);
   }
   // 一覧に無いペインの起動票があれば、起動票が消える前に、通常のペインへ戻す相手として控える。控えられなければ例外。
-  function deferUnlisted(id) {
+  // endedToken は、終了を確かめたペインのトークン（控えない）。
+  function deferUnlisted(id, endedToken) {
     const listed = new Set([...listPtys()].map(([, pane]) => pane?.residentToken));
     const folder = path.join(dataDirectory, 'resident-agents');
     let names;
     try { names = fs.readdirSync(folder); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
     for (const name of names) {
       const [, key, token] = TICKET_NAME.exec(name) || [];
-      if (key !== agentKey(id) || listed.has(token)) continue;
+      if (key !== agentKey(id) || listed.has(token) || token === endedToken) continue;
       let server = null;
       try { server = readPrivateJson(path.join(folder, name))?.holderServer || null; }
       catch (error) { console.warn('Resident launch ticket:', error.message); }

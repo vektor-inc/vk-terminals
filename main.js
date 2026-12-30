@@ -4163,6 +4163,7 @@ ipcMain.on('terminal:resize', (event, id, cols, rows) => {
 });
 
 ipcMain.on('terminal:kill', (event, id) => {
+  if (!isInternalBrowserSender(event)) return; // ペインを閉じる要求の送信元を確かめる。
   if (isProtectedResidentPane(id)) { rememberRefusedPaneClose(String(id)); return; }
   killPane(id);
 });
@@ -4431,10 +4432,13 @@ function isProtectedResidentPane(termId, definitionIds) {
   // トークンの無いペインは、起動票も定義も読まずに通常ペイン。
   return !!pane?.residentToken && require('./utils/residentAgentAdapter').isResidentPane(DATA_DIR, pane, definitionIds === undefined ? currentResidentDefinitionIds() : definitionIds);
 }
-// 起動票の名前の鍵と突き合わせる、今の定義の ID。定義を読めないとき・回復待ちでファイルが無いときは null（起動票の名前だけで決める）。
+// 起動票の名前の鍵と突き合わせる ID（今の定義と、未確定の手放しの候補）。定義を読めないとき・回復待ちで一覧を受け付けていない間は null（起動票の名前だけで決める）。
 function currentResidentDefinitionIds() {
   const state = residentAgents.read();
-  return state.error || (state.missing && residentReconcile.recoveryPending) ? null : state.agents.map(agent => agent.id);
+  return state.error || residentReconcile.recoveryPending ? null : withUnconfirmedHandOffs(state.agents.map(agent => agent.id));
+}
+function withUnconfirmedHandOffs(ids) {
+  return [...ids, ...(residentRuntime?.unconfirmedHandOffIds() || [])];
 }
 // ランタイムの通知を画面へ流す。定義の削除が済んだ（ペインの終了・手放しを含む）通知のあとで、手放して残ったペインを知らせる。
 function notifyResidentState(state) {
@@ -4466,9 +4470,10 @@ function announceDemotedResidentPanes(termIds, cause) {
 }
 // 定義を正しく読めた状態で、トークンを持つのに、所有も作成の途中でもなく、起動票の鍵がどの定義にも一致しない（または起動票が無い）ペインを手放す。
 // ペインは終了しない。定義か起動票のフォルダを読めないときは何もしない。
-// ids は確かめた定義の ID の一覧（読めないときは null）。
-function releaseUnownedResidentPanes(ids) {
-  if (!ids) return;
+// definitionIds は確かめた定義の ID の一覧（読めないときは null）。未確定の手放しの候補は手放さない。
+function releaseUnownedResidentPanes(definitionIds) {
+  if (!definitionIds) return;
+  const ids = withUnconfirmedHandOffs(definitionIds);
   const termIds = [...ptys].filter(([id, pane]) => pane?.residentToken && !isProtectedResidentPane(id, ids)).map(([id]) => id);
   const { handOffPanes, isResidentPane } = require('./utils/residentAgentAdapter');
   if (termIds.length) void residentPaneHandover.handOver(residentAdapter ? residentAdapter.handOff(termIds) : handOffPanes(id => ptys.get(id), termIds, undefined, undefined, recordDeferredPane));
@@ -4640,6 +4645,8 @@ function startResidents() {
     isScreenCurrent: (id, state) => state?.renderGeneration === getRenderGeneration() && state?.screenIdentifierGeneration === agentGenerations.get(id)
       && conditionalTerminalInput.isCurrent(id, { agentGeneration: agentGenerations.get(id), screenIdentifier: state.screenIdentifier }),
     notify: notifyResidentState,
+    // 手放しが確定したあと、通常のペインへ戻す。
+    handOffConfirmed: () => releaseUnownedResidentPanes(currentResidentDefinitionIds()),
     handoff: createResidentHandoffDeps(),
   });
   residentAdapter.setRuntime(residentRuntime);

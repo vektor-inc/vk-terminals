@@ -22,8 +22,8 @@ function braceBlock(text, startMarker) {
 }
 // definitions: 今の定義（既定は one だけ）。null は定義を読めない状態。provisional: 作成の途中の保護の印を持つ番号。
 function mainWiring({ ptys, owned, directory, definitions = [{ id: 'one' }], provisional = new Set() }) {
-  const wiring = braceBlock(source, 'function isProtectedResidentPane') + braceBlock(source, 'function currentResidentDefinitionIds');
-  const context = { require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request), ptys, residentAdapter: { owns: id => owned.has(String(id)) }, DATA_DIR: directory,
+  const wiring = braceBlock(source, 'function isProtectedResidentPane') + braceBlock(source, 'function currentResidentDefinitionIds') + braceBlock(source, 'function withUnconfirmedHandOffs');
+  const context = { require: request => require(request.startsWith('./') ? path.join(__dirname, '..', request) : request), ptys, residentAdapter: { owns: id => owned.has(String(id)) }, DATA_DIR: directory, residentRuntime: null, residentReconcile: { recoveryPending: false },
     residentAgents: { read: () => definitions ? { agents: definitions, error: '' } : { agents: [], error: '読めません' } },
     provisionalResidentPanes: { has: id => provisional.has(String(id)) } };
   vm.runInNewContext(wiring, context);
@@ -145,7 +145,7 @@ function handOffWiring({ ptys, owned = new Set(), directory, definitions = [], p
     reattach: async () => {}, announce: (ids, cause) => context.announceDemotedResidentPanes(ids, cause), notifyUnconfirmed() {},
   });
   context.residentPaneStop = require('../utils/residentPaneStop').createResidentPaneStop();
-  const wiring = ['function notifyResidentState', 'function announceDemotedResidentPanes', 'function recordDeferredPane', 'function releaseUnownedResidentPanes', 'function recordResidentDefinitionsRead', 'function observeResidentDefinitions', 'function scheduleResidentRecovery', 'function reconcileResidents', 'function residentMarks']
+  const wiring = ['function notifyResidentState', 'function announceDemotedResidentPanes', 'function recordDeferredPane', 'function releaseUnownedResidentPanes', 'function withUnconfirmedHandOffs', 'function recordResidentDefinitionsRead', 'function observeResidentDefinitions', 'function scheduleResidentRecovery', 'function reconcileResidents', 'function residentMarks']
     .map(marker => braceBlock(source, marker)).join('\n');
   context.setImmediate = setImmediate;
   context.notifyResidentDefinitionsChanged = () => {};

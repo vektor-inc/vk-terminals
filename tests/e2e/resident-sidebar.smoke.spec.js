@@ -1943,6 +1943,28 @@ test('通常のペインが無いとき、サイドバーを閉じて「しま�
   } finally { await closeApp(running); }
 });
 
+// @title 「しまう」をマウスで押しても、フォーカスはペインの入力欄を経由しない
+// @check サイドバーのボタンにフォーカスがある状態で「しまう」を押すと、常駐のペインの入力欄へ一度も移らない（issue #743）。
+test('「しまう」をマウスで押しても、フォーカスがペインの入力欄へ一度移らない', async () => {
+  const running = await launch([residentDefinition('a1', 'Alpha')]);
+  const { win } = running;
+  try {
+    await waitResidentsRunning(running, 1);
+    await card(win, 'a1').locator('.resident-card-pane').click();
+    await waitShownPaneFocused(win);
+    await win.locator('.resident-agents-settings').focus();
+    // しまったペインの入力欄への focusin を控える。押下の時点で移ると、ここに残る。
+    await win.evaluate(() => {
+      window.__residentInputFocused = 0;
+      const input = terminals[paneFocusMode.selectedId].element.querySelector('textarea');
+      input.addEventListener('focus', () => { window.__residentInputFocused++; });
+    });
+    await win.locator('.pane .btn-resident-hide').click();
+    await expect.poll(() => win.evaluate(() => !!paneFocusMode?.resident)).toBe(false);
+    expect(await win.evaluate(() => window.__residentInputFocused)).toBe(0);
+  } finally { await closeApp(running); }
+});
+
 test = stepsFor('E22');
 
 // @title 「しまう」の描画を待つ間に別の場所へ移っても、フォーカスを奪わない

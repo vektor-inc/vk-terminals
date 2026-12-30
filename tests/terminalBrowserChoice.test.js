@@ -50,26 +50,19 @@ test('issue タイトルと PR ボタンもペイン内 URL と同じ開き先�
   // 実際のタイトル描画を動かし、両リンクのクリック先を調べる。
   const titleRenderer = source.slice(source.indexOf('function renderTaskTitleContent('), source.indexOf('function updatePaneTitle('));
   const calls = [];
-  const makeElement = () => ({
-    children: [],
-    setAttribute() {},
-    addEventListener(type, handler) { if (type === 'click') this.click = handler; },
-    appendChild(child) { this.children.push(child); },
-    removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
-    get firstChild() { return this.children[0]; },
-  });
-  const root = makeElement();
+  const { JSDOM } = require('jsdom');
+  const { document } = new JSDOM('<div id="title"></div>').window;
+  const root = document.getElementById('title');
   const context = {
-    document: { createElement: makeElement },
+    document,
     getPrBadgePresentation: () => ({ className: 'pane-task-title-pr', ariaLabel: 'PR（外部ブラウザ）', titleLabel: 'PR', icon: '↗' }),
     showInternalBrowserChoice: (url, event, origin) => calls.push({ url, event, origin }),
     taskTitleRenderTracker: createTaskTitleRenderTracker(),
   };
   vm.runInNewContext(`${titleRenderer}\nrenderTaskTitleContent(root, 'Issue', 'https://example.com/issue', 'https://example.com/pr')`, { ...context, root });
   const [issueLink, prLink] = root.children;
-  const event = { preventDefault() {}, stopPropagation() {} };
-  issueLink.click(event);
-  prLink.click(event);
+  issueLink.click();
+  prLink.click();
   assert.deepEqual(calls.map(call => call.url), ['https://example.com/issue', 'https://example.com/pr']);
   assert.equal(calls[0].origin, issueLink);
   assert.equal(calls[1].origin, prLink);

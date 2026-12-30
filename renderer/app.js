@@ -4884,13 +4884,17 @@ function setSidebarOpen(open, options = {}) {
   root?.classList.toggle('sidebar-open', sidebarOpen);
   syncInternalBrowserLayout();
   btn?.setAttribute('aria-expanded', sidebarOpen ? 'true' : 'false');
+  // 閉じ始めた時点のフォーカス。閉じ終わるまでに利用者が別の場所へ移したかを見分ける（issue #743）。
+  const focusWhenClosing = document.activeElement;
 
   const focusAfterLayout = () => {
     if (sidebarOpen && options.focusFirst !== false) {
       // フォーカスが操作を始めたときのまま、または失われているときだけ先頭の項目へ移す。
       if (isFocusLost() || document.activeElement === focusAtStart) focusFirstSidebarItem();
     } else if (!sidebarOpen && options.focusToggle && !sidebarFocusSettledOnClose) {
-      btn?.focus();
+      // 失われている・動いていない・閉じて見えなくなるサイドバーの中にあるときだけ、メニューボタンへ移す。
+      const active = document.activeElement;
+      if (isFocusLost() || active === focusWhenClosing || active.closest('#sidebar')) btn?.focus();
     }
   };
   const afterLayout = () => {
@@ -4995,11 +4999,13 @@ function setupSidebarMenu() {
 }
 
 // .pane-task-title 要素の中身を、URL の有無に応じて
-// プレーンテキスト or <a>（外部リンクマーク付き）で再構築する。
+// プレーンテキスト or <a>（外部リンクマーク付き）にそろえる。
 //   - URL 無し: テキストノードのみ（従来通り、見た目は完全互換）
 //   - URL 有り: <a role="link" href="#"> + <span>title</span> + <span aria-hidden>↗</span>
 // href には URL を直接入れない（Electron の <a target="_blank"> が新 BrowserWindow を
 // 開く危険挙動を回避するため）。クリック時は preventDefault → 開き先メニューへ渡す。
+// すでにあるリンクは作り直さず・動かさず、表示文・属性・開く先だけをその場で書き換える
+// （作り直しても挿し直しても、キーボードのフォーカスが外れるため。issue #743）。
 // 第4引数 prUrl（issue #44）: 非空のとき、タイトル右側に独立した PR ボタン（<a class="pane-task-title-pr">）を追加する。
 //   apiTitle / taskTitle のいずれが表示中でも、prUrl があれば常時表示する（採用: 案A）。
 // 第5引数 prMerged: true のとき、PR ボタンをマージ済み表示（紫 + 非色アイコン）にする。
@@ -5008,62 +5014,54 @@ function setupSidebarMenu() {
 // フィールド名はワイヤ上（POST /api/set-title の waitingMerge）に合わせている。getPrBadgePresentation
 // の options キー（prWaitingMerge）は内部限定の名前のため合わせていない（外部 API 名だけ一致していれば十分）。
 function renderTaskTitleContent(el, title, url, prUrl, prMerged = false, waitingMerge = false) {
-  // 描画に使う値が前回と同じで描画済みなら作り直さない（issue #614）。OSC タイトルの更新
-  // （Codex のスピナー）や格納カードのステータス更新のたびに作り直すと、押した要素と離した
-  // 要素が入れ替わって click が成立せず、ツールチップも出ない。
+  // 描画に使う値が前回と同じで描画済みなら何もしない（issue #614）。
   if (!taskTitleRenderTracker.shouldRender(el, { title, url, prUrl, prMerged, waitingMerge })) return;
 
-  // 既存の子要素を全消去（innerHTML は使わずに DOM API で組み立てる）
-  while (el.firstChild) el.removeChild(el.firstChild);
+  const children = Array.from(el.childNodes);
+  const hasClass = (node, name) => !!node.classList?.contains(name);
+  let link = children.find(node => hasClass(node, 'pane-task-title-link')) || null;
+  let prLink = children.find(node => hasClass(node, 'pane-task-title-pr')) || null;
+  let titleSpan = children.find(node => hasClass(node, 'pane-task-title-text')) || null;
+  const focusedLink = [link, prLink].find(node => node && node === document.activeElement) || null;
+  const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
 
   // ── タイトル本文（リンク化される場合と平文の場合） ────────────────────
+  // 残すもの以外の子を消す（innerHTML は使わずに DOM API で組み立てる）。
+  if (!url) link = null;
+  if (!prUrl) prLink = null;
+  if (url || !prUrl) titleSpan = null;
+  for (const node of children) {
+    if (node !== link && node !== prLink && node !== titleSpan) el.removeChild(node);
+  }
+
   if (!url) {
     // 平文のタイトルでも、prUrl がある場合は PR ボタンを右寄せできるよう
     // タイトル部分を span にラップする（flex の margin-left: auto を効かせるため）。
     if (prUrl) {
-      const titleSpan = document.createElement('span');
-      titleSpan.className = 'pane-task-title-text';
-      titleSpan.textContent = title;
-      el.appendChild(titleSpan);
+      if (!titleSpan) {
+        titleSpan = document.createElement('span');
+        titleSpan.className = 'pane-task-title-text';
+        el.insertBefore(titleSpan, prLink);
+      }
+      setText(titleSpan, title);
     } else {
       el.textContent = title;
     }
   } else {
-    const link = document.createElement('a');
-    link.className = 'pane-task-title-link';
-    link.href = '#'; // 実 URL は入れない（Electron の target="_blank" 経由の新 BrowserWindow 防止）
-    link.setAttribute('role', 'link');
+    if (!link) {
+      const created = createTaskTitleLink('pane-task-title-text', 'pane-task-title-icon');
+      created.className = 'pane-task-title-link';
+      el.insertBefore(created, prLink);
+      link = created;
+    }
+    link.vkTargetUrl = url;
     link.setAttribute('aria-label', `${title}（開き先を選ぶ）`);
-    // ペイン D&D 起点は親 .pane-task-title 側。リンクの URL drag（href のドラッグ）が割り込まないよう抑止（issue #40）。
-    link.draggable = false;
     // ホバー時のツールチップにはタイトル本文と URL の両方を改行区切りで含める。
     // 親要素 .pane-task-title の title 属性は has-link 時に外して競合を避ける
     // （ブラウザ実装により親子 title の優先順位が不定なため。updatePaneTitle / renderLeaf 側で制御）。
     link.title = title ? `${title}\n${url}` : url;
-
-    const labelSpan = document.createElement('span');
-    labelSpan.className = 'pane-task-title-text';
-    labelSpan.textContent = title;
-    link.appendChild(labelSpan);
-
-    const iconSpan = document.createElement('span');
-    iconSpan.className = 'pane-task-title-icon';
-    iconSpan.setAttribute('aria-hidden', 'true');
-    iconSpan.textContent = '↗';
-    link.appendChild(iconSpan);
-
-    // クリック: ペインのアクティブ化（mousedown 経路）は止めない。click のみ抑止し
-    // 開き先メニューを表示する。
-    link.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      showInternalBrowserChoice(url, e, link);
-    });
-    // mousedown は止めない（ペインのフォーカス移譲は通常通り）
-    // ただしリンク自体のテキスト選択は意図しないドラッグを起こしやすいので、
-    // ユーザビリティのため pointer 系イベントの伝搬は維持しつつ、別操作とは衝突しない。
-
-    el.appendChild(link);
+    setText(link.firstChild, title);
+    setText(link.lastChild, '↗');
   }
 
   // ── PR ボタン（issue #44） ──────────────────────────────────────────────
@@ -5071,34 +5069,68 @@ function renderTaskTitleContent(el, title, url, prUrl, prMerged = false, waiting
   // .pane-badge（issue #27 で導入した共通バッジ basis）に乗せて見た目を統一する。
   if (prUrl) {
     const prPresentation = getPrBadgePresentation(prMerged === true, { prWaitingMerge: waitingMerge === true });
-    const prLink = document.createElement('a');
+    if (!prLink) {
+      prLink = createTaskTitleLink('pane-task-title-pr-label', 'pane-task-title-pr-icon');
+      el.appendChild(prLink);
+    }
     prLink.className = prPresentation.className;
-    prLink.href = '#'; // 実 URL は入れない（タイトルリンクと同じ理由）
-    prLink.setAttribute('role', 'link');
+    prLink.vkTargetUrl = prUrl;
     prLink.setAttribute('aria-label', prPresentation.ariaLabel.replace('（外部ブラウザ）', '（開き先を選ぶ）'));
     // ホバー時のツールチップはタイトルリンク側（title\nurl 形式）に揃え、
     // 状態ラベル（PR / マージ待ちのPR / マージ済みのPR）+ 改行 + prUrl にする（issue #363）。
     prLink.title = `${prPresentation.titleLabel}\n${prUrl}`;
-    prLink.draggable = false;
+    setText(prLink.firstChild, 'PR');
+    setText(prLink.lastChild, prPresentation.icon);
+  }
 
-    const prLabel = document.createElement('span');
-    prLabel.className = 'pane-task-title-pr-label';
-    prLabel.textContent = 'PR';
-    prLink.appendChild(prLabel);
+  // フォーカスのあったリンクが無くなったときだけ、行き先を決める（issue #743）。
+  if (focusedLink && focusedLink.parentNode !== el) focusAfterTaskTitleLinkRemoved(el);
+}
 
-    const prIcon = document.createElement('span');
-    prIcon.className = 'pane-task-title-pr-icon';
-    prIcon.setAttribute('aria-hidden', 'true');
-    prIcon.textContent = prPresentation.icon;
-    prLink.appendChild(prIcon);
+// タイトル行のリンク（タスク・PR 共通）を、中身の 2 つの span と一緒に作る。
+// 開く先は要素の vkTargetUrl に持ち、クリックのたびに読む（書き換え前の URL を開かない）。
+function createTaskTitleLink(labelClass, iconClass) {
+  const link = document.createElement('a');
+  link.href = '#'; // 実 URL は入れない（Electron の target="_blank" 経由の新 BrowserWindow 防止）
+  link.setAttribute('role', 'link');
+  // ペイン D&D 起点は親 .pane-task-title 側。リンクの URL drag（href のドラッグ）が割り込まないよう抑止（issue #40）。
+  link.draggable = false;
 
-    prLink.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      showInternalBrowserChoice(prUrl, e, prLink);
-    });
+  const label = document.createElement('span');
+  label.className = labelClass;
+  link.appendChild(label);
 
-    el.appendChild(prLink);
+  const icon = document.createElement('span');
+  icon.className = iconClass;
+  icon.setAttribute('aria-hidden', 'true');
+  link.appendChild(icon);
+
+  // クリック: ペインのアクティブ化（mousedown 経路）は止めない。click のみ抑止し
+  // 開き先メニューを表示する。
+  link.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    showInternalBrowserChoice(link.vkTargetUrl, e, link);
+  });
+  return link;
+}
+
+// フォーカスのあったタイトル行のリンクが無くなったときの行き先（issue #743）。
+//   残っているもう一方のリンク → 通常ペインは最大化 → 格納、相談ルームの作業ペイン・常駐ペインは「しまう」、
+//   格納項目はターミナルの表示・非表示 → 戻す。どれも使えなければ focusAfterResidentHidden の決まりに従う。
+// 端末の入力欄・閉じる・追加・左右移動へは移さない（次に押したキーで、意図しない操作が起きないようにする）。
+function focusAfterTaskTitleLinkRemoved(el) {
+  const owner = el.closest('.pane, .stash-item');
+  const buttonSelectors = owner?.classList.contains('stash-item')
+    ? ['.btn-stash-toggle', '.btn-stash-restore']
+    : ['.btn-resident-hide', '.btn-focus-mode', '.btn-stash'];
+  const target = [
+    ...el.querySelectorAll('.pane-task-title-link, .pane-task-title-pr'),
+    ...buttonSelectors.map(selector => owner?.querySelector(selector)),
+  ].find(isFocusableNow);
+  target?.focus();
+  if (!target && isFocusLost()) {
+    focusAfterResidentHidden(residentSidebar?.agentIdForTermId(terminals[owner?.dataset.id]?.termId) || null);
   }
 }
 
@@ -5600,7 +5632,9 @@ function closePane(paneId, { force = false, skipConfirm = false, terminateBacken
     focusedPaneId = null;
     resetGridSizing();
     render();
-    document.querySelector('.grid-empty-btn')?.focus();
+    restoreRenderFocus(focusedBefore);
+    // ほかの場所にフォーカスが残っていれば動かさない（issue #743）。閉じたペインで入力中だったときは、これまでどおり移す。
+    if (typingInClosing || isFocusLost()) document.querySelector('.grid-empty-btn')?.focus();
     // 相談ルームの表示中は空画面を出さないため、会話へ戻す（閉じたペインで入力中だったときを除く）。
     if (paneFocusMode?.room && !typingInClosing && isFocusLost()) residentRoomView.focus();
     return;
@@ -5642,6 +5676,21 @@ function canRestoreModalFocus(element) {
   return visibility !== 'hidden' && visibility !== 'collapse';
 }
 
+// ペインを閉じる確認をキャンセルして、元の要素が使えないときの行き先（issue #743）。
+//   同じペイン（格納項目）の「閉じる」→ 通常ペインは最大化 → 格納、作業ペインは「しまう」、格納項目はターミナルの表示・非表示 → 戻す
+//   → 表示中の常駐エージェントのカード → メニューボタン。
+function focusAfterCloseCancelled(paneId) {
+  const items = [`.pane[data-id="${CSS.escape(paneId)}"]`, `.stash-item[data-id="${CSS.escape(paneId)}"]`]
+    .map(selector => document.querySelector(selector)).filter(Boolean);
+  const selectors = ['.btn-close', '.btn-resident-hide', '.btn-focus-mode', '.btn-stash', '.btn-stash-toggle', '.btn-stash-restore'];
+  for (const item of items) {
+    const target = selectors.map(selector => item.querySelector(selector)).find(canRestoreModalFocus);
+    if (target) { target.focus(); return; }
+  }
+  const shownId = paneFocusMode?.resident ? paneFocusMode.selectedId : null;
+  focusAfterResidentHidden(shownId ? residentSidebar?.agentIdForTermId(terminals[shownId]?.termId) || null : null);
+}
+
 function openCloseConfirmDialog(paneId) {
   if (closeConfirmOpen) return;
   // URL にホバーしたままマウスを動かさず Tab で「✕」まで来て Enter で確定する経路では
@@ -5650,6 +5699,8 @@ function openCloseConfirmDialog(paneId) {
   hideTermLinkTooltip();
   const restoreFocusElement = document.activeElement;
   closeConfirmOpen = true;
+  // 閉じたのがキャンセルではなく「閉じる」の確定か。確定のあとの行き先は closePane が決める。
+  let confirmed = false;
 
   const t = terminals[paneId];
   const { label } = getStatusPresentation(t?.displayStatus, t?.apiPaneNote);
@@ -5704,7 +5755,10 @@ function openCloseConfirmDialog(paneId) {
     const shouldRestore = !active || active === document.body || overlay.contains(active);
     overlay.remove();
     closeConfirmOpen = false;
-    if (shouldRestore && canRestoreModalFocus(restoreFocusElement)) restoreFocusElement.focus();
+    if (!shouldRestore) return;
+    if (canRestoreModalFocus(restoreFocusElement)) restoreFocusElement.focus();
+    // 確認の間に画面が描き直されると元のボタンが無くなる。キャンセルでは行き先を決め直す（issue #743）。
+    else if (!confirmed && restoreFocusElement && restoreFocusElement !== document.body) focusAfterCloseCancelled(paneId);
   };
   unregisterEscapeLayer = escapeLayers.register(cleanup);
 
@@ -5717,6 +5771,7 @@ function openCloseConfirmDialog(paneId) {
   });
   cancelBtn.addEventListener('click', cleanup);
   closeBtn.addEventListener('click', () => {
+    confirmed = true;
     cleanup();
     // ダイアログ表示中に PTY exit 等で当該ペインが消えていても、closePane 冒頭の
     // paneExists ガードで no-op になる（誤って別ペインを閉じることはない）。
@@ -7811,7 +7866,9 @@ function renderLeaf(node) {
     if (isCloseLocked(terminals[node.id])) return;
     closePane(node.id);
   });
-  el.addEventListener('mousedown', () => {
+  el.addEventListener('mousedown', e => {
+    // 「しまう」はペインを画面から外すため、押下で入力欄へ一度フォーカスを移さない（issue #743）。
+    if (e.target.closest('.btn-resident-hide')) return;
     focusPane(node.id);
   });
 

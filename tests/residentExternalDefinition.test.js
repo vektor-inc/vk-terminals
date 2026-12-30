@@ -684,12 +684,13 @@ function connectedSidebar(t, agents) {
   const shown = [];
   const states = [];
   let gate = null;
+  let availabilityGate = null;
   const sidebar = require('../renderer/residentSidebar').createResidentSidebar({
     document: window.document,
     ipc: {
       invoke: async channel => {
         if (channel === 'resident-agents:states') return states.slice();
-        if (channel !== 'resident-agents:read') return { supported: true };
+        if (channel !== 'resident-agents:read') { await availabilityGate; return { supported: true }; }
         counts.reads++;
         await gate?.before;
         const state = w.context.residentAgents.read();
@@ -707,17 +708,22 @@ function connectedSidebar(t, agents) {
     VKIpc: { on: (channel, callback) => { handlers[channel] = callback; } },
     residentSidebar: { load: options => (latest = sidebar.load(options)) },
   });
-  const notice = () => { handlers['resident-agents:definitions-changed'](); return latest; };
-  w.context.win.webContents.send = channel => {
+  // IPC と同じく、画面へは一覧の複製を渡す。
+  const notice = list => { handlers['resident-agents:definitions-changed'](structuredClone(list)); return latest; };
+  // beforeScreen は、本体が知らせを送ったあと、画面が処理する前の外の操作。
+  const hooks = { beforeScreen: null };
+  w.context.win.webContents.send = (channel, list) => {
     if (channel !== 'resident-agents:definitions-changed') return;
     counts.notices++;
-    void notice();
+    hooks.beforeScreen?.();
+    void notice(list);
   };
   Object.assign(w.context, { process: { platform: 'darwin' }, SETUP_SHELL: false, globalPlainMode: true });
   const settle = async () => { for (let i = 0; i < 4; i++) await tick(); await sidebar.whenLoadsSettled(); };
   // 'before' は本体が読む前、'after' は本体が読んだあとで、画面の読み取りを止める。
   const hold = (at = 'after') => { let release; gate = { [at]: new Promise(resolve => { release = resolve; }) }; return () => { gate = null; release(); }; };
-  return { ...w, window, sidebar, counts, states, shown, settle, hold, notice };
+  const holdAvailability = () => { let release; availabilityGate = new Promise(resolve => { release = resolve; }); return () => { availabilityGate = null; release(); }; };
+  return { ...w, window, sidebar, counts, states, shown, settle, hold, holdAvailability, notice, hooks };
 }
 // 常駐の引き継ぎで届く状態。
 const adopt = c => { const state = { id: 'one', status: 'running', termId: '7' }; c.states.push(state); c.sidebar.applyChanged(state); };
@@ -825,43 +831,132 @@ test('壊れたあと定義を外した内容で直ると、回復の調停で�
   assert.deepEqual(cardNames(c), ['二番']);
 });
 
-for (const [name, start] of [['知らせ', c => c.notice()], ['開けないペインの読み直し', c => c.sidebar.reloadIfIdle()]]) {
-  test(`${name}のあと画面が読むまでに定義が壊れても、カードが残ってペインを開ける`, async t => {
-    const c = connectedSidebar(t, [agent('one', '一番')]);
-    await c.sidebar.load();
-    adopt(c);
-    const release = c.hold('before');
-    start(c);
-    fs.writeFileSync(c.file, '{ broken');
-    release();
-    await c.settle();
-    assert.equal(errorShown(c), false);
-    openFromCard(c);
-  });
-}
-
-test('利用者の操作による読み込みは、知らせの読み込みに置き換わってもエラーを表示し、次の知らせで直った一覧になる', async t => {
+test('開けないペインの読み直しで画面が読むまでに定義が壊れても、カードが残ってペインを開ける', async t => {
   const c = connectedSidebar(t, [agent('one', '一番')]);
   await c.sidebar.load();
+  adopt(c);
   const release = c.hold('before');
-  const user = c.sidebar.afterEditorClosed();
+  c.sidebar.reloadIfIdle();
   fs.writeFileSync(c.file, '{ broken');
-  const newer = c.notice();
   release();
-  await user;
-  await newer;
-  assert.equal(errorShown(c), true);
-  await c.notice(); // エラー表示中の知らせもエラーのまま
-  assert.equal(errorShown(c), true);
-  c.write([agent('one', '一番')]);
-  await c.notice();
-  assert.deepEqual(cardNames(c), ['一番']);
+  await c.settle();
+  assert.equal(errorShown(c), false);
+  openFromCard(c);
 });
 
-test('初回の読み込みが知らせの読み込みになっても、読めなければエラーを表示する', async t => {
-  const c = connectedSidebar(t, null);
-  await c.notice();
-  assert.equal(errorShown(c), true);
+// アプリ内の操作の IPC を、実物の受け口でつなぐ。
+function appOperations(c) {
+  const handlers = {};
+  Object.assign(c.context, {
+    ipcMain: { handle: (name, callback) => { handlers[name] = callback; } },
+    assertResidentDefinitionSender() {}, processRoomNotifications: async () => {},
+    residentTemplateApi: require('../utils/residentAgentTemplates'),
+  });
+  vm.runInNewContext(["ipcMain.handle('resident-agents:register-templates'", "ipcMain.handle('resident-agents:save'", "ipcMain.handle('resident-agents:remove'"]
+    .map(marker => block(main, marker, '\n});')).join(''), c.context);
+  return (name, value) => handlers[`resident-agents:${name}`]({}, value);
+}
+
+// 稼働中の定義 one を画面に出したあと、本体の知らせを起こす。起動時と回復の調停は、実物の入口を通す。
+const listed = () => [agent('one', '一番'), agent('two', '二番')];
+const NOTICES = [
+  ['起動時の調停', listed(), async c => { c.context.startResidents(); }],
+  ['回復の調停', null, async c => { c.write(listed()); mainReads(c); await tick(); }],
+  ['アプリ内の保存', listed(), async c => { appOperations(c)('save', agent('two', '二番改')); }],
+  ['アプリ内の削除', listed(), async c => { await appOperations(c)('remove', 'two'); }],
+  ['テンプレート登録', listed(), async c => { appOperations(c)('register-templates', ['marketing']); }],
+];
+const EDITS = [
+  ['有効な一覧から定義が外れて', c => c.write([agent('two', '二番')])],
+  ['定義ファイルが消えて', c => fs.rmSync(c.file)],
+  ['定義ファイルが壊れて', c => fs.writeFileSync(c.file, '{ broken')],
+];
+for (const [name, before, operate] of NOTICES) {
+  for (const [editName, edit] of EDITS) {
+    test(`${name}の知らせを画面が処理する前に${editName}も、カードからペインを開ける`, async t => {
+      const c = connectedSidebar(t, before);
+      await c.sidebar.load();
+      c.hooks.beforeScreen = () => edit(c);
+      await operate(c);
+      await c.settle();
+      adopt(c);
+      assert.equal(c.counts.notices, 1);
+      assert.equal(errorShown(c), false);
+      assert.ok(cardNames(c).includes('一番'));
+      openFromCard(c);
+    });
+  }
+}
+
+test('知らせの一覧は画面の読み取りと同じ項目で、画面はファイルを読まない', async t => {
+  const c = connectedSidebar(t, listed());
+  const sent = [];
+  c.context.win.webContents.send = (channel, list) => sent.push(list);
+  c.context.reconcileResidents({ announce: true });
+  c.context.reconcileResidents({ cleanup: true, announce: true });
+  assert.deepEqual(structuredClone(sent.at(-1)), structuredClone(c.context.residentAgents.read().agents));
+  const reads = c.counts.reads;
+  await c.notice(sent.at(-1));
+  assert.equal(c.counts.reads, reads);
+  assert.deepEqual(cardNames(c), ['一番', '二番']);
+});
+
+test('控えた一覧が無い知らせは、画面がファイルを読む', async t => {
+  const c = connectedSidebar(t, listed());
+  await c.notice(null);
+  assert.equal(c.counts.reads, 1);
+  assert.deepEqual(cardNames(c), ['一番', '二番']);
+});
+
+for (const [name, load] of [['初回の読み込み', c => c.sidebar.load()], ['利用者の操作による読み込み', c => c.sidebar.afterEditorClosed()]]) {
+  for (const [order, noticeFirst] of [['知らせの反映が先', true], ['古い応答が先', false]]) {
+    test(`先に始まった${name}と知らせが重なると、${order}でも本体が調停した一覧になる`, async t => {
+      const c = connectedSidebar(t, [agent('two', '二番')]);
+      const release = c.hold();
+      const older = load(c);
+      await tick();
+      const newer = c.notice(listed());
+      if (noticeFirst) await newer;
+      release();
+      await Promise.all([older, newer]);
+      assert.deepEqual(cardNames(c), ['一番', '二番']);
+    });
+  }
+}
+
+test('知らせが続けて届き、古い知らせの取得が後で終わっても、古い一覧は反映しない', async t => {
+  const c = connectedSidebar(t, listed());
+  const release = c.holdAvailability();
+  const older = c.notice([agent('one', '一番')]); // 取得が後で終わる古い知らせ
+  await tick();
+  c.holdAvailability()(); // 後の知らせの取得は止めない
+  await c.notice(listed());
+  release();
+  await older;
+  assert.deepEqual(cardNames(c), ['一番', '二番']);
+});
+
+test('調停が断った定義の一覧は知らせず、控えは前に受け付けた一覧のままにする', async t => {
+  const c = connectedSidebar(t, listed());
+  const sent = [];
+  c.context.win.webContents.send = (channel, list) => sent.push(list);
+  let reject = false;
+  c.context.residentRuntime = {
+    isClosed: () => false, observeDefinitions() {},
+    reconcile: async (state, { onAccept }) => { if (reject) throw new Error('invalid resident definitions'); onAccept(state.agents); },
+  };
+  c.context.reconcileResidents({ cleanup: true, announce: true });
+  await c.settle();
+  assert.equal(sent.length, 1);
+  reject = true;
+  c.context.reconcileResidents({ state: { agents: [agent('bad', '断る')], error: '' }, cleanup: true, announce: true });
+  await c.settle();
+  assert.equal(sent.length, 1);
+  c.context.reconcileResidents({ state: { agents: [], error: '読めません' }, announce: true });
+  await c.settle();
+  assert.equal(sent.length, 1);
+  c.context.notifyResidentDefinitionsChanged();
+  assert.deepEqual(sent.at(-1).map(item => item.id), ['one', 'two']);
 });
 
 test('起動時の調停の知らせは、調停が終わってから送り、後の調停に置き換わった調停では送らない', async t => {
@@ -911,14 +1006,17 @@ test('自動の読み直しでエラー表示が消えても、サイドバー�
 });
 
 test('戻し先を持つ読み込みが知らせの読み込みに置き換わっても、フォーカスを戻す', async t => {
-  const c = connectedSidebar(t, null);
-  await c.sidebar.load();
-  const reload = c.sidebar.section.querySelector('.resident-agents-reload');
-  const release = c.hold();
-  reload.click(); // 再読み込み（戻し先を持つ読み込み）
-  const newer = c.notice(); // 知らせの読み込み
-  release();
-  await newer;
-  await c.settle();
-  assert.equal(c.window.document.activeElement?.className, reload.className);
+  for (const [list, expected] of [[[agent('one', '一番')], 'resident-card-main'], [[], 'resident-agents-add']]) {
+    const c = connectedSidebar(t, null);
+    await c.sidebar.load();
+    const release = c.hold();
+    c.sidebar.section.querySelector('.resident-agents-reload').focus();
+    c.sidebar.section.querySelector('.resident-agents-reload').click(); // 再読み込み（戻し先を持つ読み込み）
+    const newer = c.notice(list); // 知らせの読み込み
+    release();
+    await newer;
+    await c.settle();
+    assert.equal(errorShown(c), false);
+    assert.equal(c.window.document.activeElement.classList.contains(expected), true);
+  }
 });

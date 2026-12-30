@@ -1072,7 +1072,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     }
   }
   // retryId: 保存した定義の ID（同じ内容での保存を含む）。異常になっている常駐の失敗回数を戻して再試行するのは、その常駐だけ（ほかの常駐の保存・削除・読み直し・回復では戻さない）。
-  function reconcile(state, { retryId } = {}) {
+  // onAccept: 定義を受け付けた時点（戻る前）で、その一覧を渡す。読めない定義・断る定義では呼ばない。
+  function reconcile(state, { retryId, onAccept } = {}) {
     // 壊れた定義は「0 件」と区別し、既存ペインや記録を削除しない。
     validDefinitions = !state.error;
     if (!validDefinitions) { observeDefinitions(state); return enqueue(() => {}); }
@@ -1082,6 +1083,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       return Promise.reject(new Error('invalid resident definitions'));
     }
     agents = normalized;
+    onAccept?.(agents);
     const desired = new Map(agents.map(agent => [agent.id, agent]));
     for (const entry of entries.values()) {
       const next = desired.get(entry.record.id) || null;

@@ -561,7 +561,8 @@ const DATA_DIR = path.join(os.homedir(), '.vk-terminals');
 // 定義を読めない状態かの記録。どの入口の読み取りも observeResidentDefinitions を通して、ここ 1 か所に記録する。
 let residentDefinitionsUnreadable = false;
 // 手放しの掃除は、最新の調停の完了だけが行う。revision は調停の開始と読み取りの失敗で進み、古い完了を失効させる。
-const residentReconcile = { revision: 0, cleanupPending: false };
+// agents は調停が最後に受け付けた定義の一覧。サイドバーへの知らせに付ける（読めない・断られた一覧では更新しない）。
+const residentReconcile = { revision: 0, cleanupPending: false, agents: null };
 // 定義を読む入口は、画面の読み取り・保存・削除・最新の定義の確認・調停のどれも、この保存先を通る。読み取りの結果（失敗・内容の変更）は、どの入口で読んでも同じ失効の処理へ渡す。
 const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR, { onRead: observeResidentDefinitions });
 // 定義の読み取りの結果を記録し、読めない状態から読めるようになったか（回復）を返す。
@@ -616,8 +617,9 @@ ipcMain.handle('resident-agents:remove', async (event, id) => {
   return result;
 });
 // サイドバーの一覧が、再起動しなくても定義の追加・編集・削除に追従できるようにする。
+// 画面はファイルを読み直さず、本体が調停した一覧で描く。受け付けた一覧がまだ無いときは、画面がファイルを読む。
 function notifyResidentDefinitionsChanged() {
-  if (win && !win.isDestroyed()) win.webContents.send('resident-agents:definitions-changed');
+  if (win && !win.isDestroyed()) win.webContents.send('resident-agents:definitions-changed', residentReconcile.agents);
 }
 ipcMain.handle('resident-agents:availability', event => {
   assertResidentDefinitionSender(event);
@@ -4638,7 +4640,7 @@ function startResidents() {
 }
 // 定義の調停。cleanup、または定義を読めない状態から読めるようになったときは、調停（定義の削除によるペインの終了・手放しを含む）のあとに、残ったペインの手放しを行う。
 // options.state を渡すと、その読み取りの結果を使う。回復の調停は recovered: true を渡す。
-// announce: true（起動時・回復の調停）は、手放しのあとにサイドバーへ一覧を読み直させる。画面の一覧は、本体が定義を調停したときだけ変える。
+// announce: true（起動時・回復の調停）は、手放しのあとに、受け付けた一覧をサイドバーへ知らせる。
 function reconcileResidents(options) {
   const cleanup = options?.cleanup === true;
   const state = options?.state || residentAgents.read();
@@ -4646,6 +4648,7 @@ function reconcileResidents(options) {
   const revision = ++residentReconcile.revision;
   // 定義を読めなかった調停は印を付けない（直ったあとの回復の調停が掃除する）。
   if ((cleanup || recovered) && !state.error) residentReconcile.cleanupPending = true;
+  let rejected = false;
   const done = () => {
     if (residentRuntime?.isClosed()) return; // アプリの終了が始まっていれば、同期の tmux 呼び出しへ進まず、次の起動の掃除に任せる。
     // 古い一覧で、後の調停が引き継ぐペインを手放さない。掃除が必要という印は、残して後の調停に引き継ぐ。
@@ -4654,11 +4657,16 @@ function reconcileResidents(options) {
     try {
       releaseUnownedResidentPanes(state.agents.map(agent => agent.id));
       residentReconcile.cleanupPending = false;
-      if (options?.announce === true) notifyResidentDefinitionsChanged();
+      if (options?.announce === true && !rejected) notifyResidentDefinitionsChanged();
     } catch (error) { console.warn('Resident hand-off:', error.message); }
   };
-  if (!residentRuntime) { done(); return; }
-  residentRuntime.reconcile(state, { retryId: options?.retryId }).catch(error => console.error('Resident reconciliation:', error.message)).then(done);
+  if (!residentRuntime) {
+    if (!state.error) residentReconcile.agents = state.agents;
+    done();
+    return;
+  }
+  residentRuntime.reconcile(state, { retryId: options?.retryId, onAccept: agents => { residentReconcile.agents = agents; } })
+    .catch(error => { rejected = true; console.error('Resident reconciliation:', error.message); }).then(done);
 }
 async function handleResidentCommand(event, action, id) {
   assertResidentDefinitionSender(event);

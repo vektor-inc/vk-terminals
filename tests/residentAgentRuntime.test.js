@@ -2509,3 +2509,16 @@ test('停止を求めて確かめられていない間だけ、停止未確認�
   assert.equal(f.runtime.isStopUnconfirmed('one'), false);
   await f.runtime.close();
 });
+
+test('受け付けた定義の一覧は戻る前に渡し、読めない定義と断る定義では渡さない', async () => {
+  const f = fixture();
+  const accepted = [];
+  const onAccept = agents => accepted.push(agents.map(item => item.id));
+  const first = f.runtime.reconcile({ agents: [agent()], error: '' }, { onAccept });
+  assert.deepEqual(accepted, [['one']]);
+  await first;
+  await f.runtime.reconcile({ agents: [], error: '読めません' }, { onAccept });
+  await assert.rejects(f.runtime.reconcile({ agents: [agent(), agent()], error: '' }, { onAccept }), /invalid resident definitions/);
+  assert.equal(accepted.length, 1);
+  await f.runtime.close();
+});

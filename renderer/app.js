@@ -11589,7 +11589,7 @@ const openResidentAgents = window.VKResidentAgents.create({ ipc: VKIpc, focusTra
 
 // 常駐エージェントの状態・定義の変更を、サイドバーの一覧へ反映する。
 VKIpc.on('resident-agents:changed', state => residentSidebar?.applyChanged(state));
-VKIpc.on('resident-agents:definitions-changed', () => residentSidebar?.load({ auto: 'notice' }));
+VKIpc.on('resident-agents:definitions-changed', agents => residentSidebar?.load({ agents }));
 VKIpc.on('resident-agents:demoted', (termIds, cause) => demoteResidentPanes(termIds, cause));
 VKIpc.on('resident-agents:adopted', termIds => adoptResidentPanes(termIds));
 VKIpc.on('resident-agents:close-refused', panes => restoreRefusedPanes(panes));

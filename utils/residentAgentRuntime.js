@@ -1683,8 +1683,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         return true;
       }
       if (staleResultId === undefined && isStaleResult(entry.record, token, conversationId)) return true; // 取り直しより前の起動結果。
-      // 停止を見送ったあとに届いた新しい会話の ID は、停止の前の控えより優先する。
-      if (entry.stoppedConversation?.conversationId !== conversationId) delete entry.stoppedConversation;
+      // 停止を見送ったあとに届いた会話の ID は、停止の前の控えより優先する。起動結果から受け取った ID は、控えと同じでも控えを捨てる
+      // （残すと、前の会話へ戻したあとの停止で控えが選ばれる）。停止の前の取り直しは、自分が作った控え（同じ ID）を残す。
+      if (staleResultId === undefined || entry.stoppedConversation?.conversationId !== conversationId) delete entry.stoppedConversation;
       if (staleResultId === undefined || staleResultId === conversationId) delete entry.record.codexRefresh;
       else entry.record.codexRefresh = { ownerToken: token, staleResultId };
       entry.record.conversationId = conversationId;

@@ -837,3 +837,43 @@ test('A27: 停止に失敗して再開したあと会話が切り替わって戻
   await runtime.stop('one');
   assert.equal(f.files.read('one').conversationId, OTHER);
 });
+
+// A27: 停止の前の控えと同じ会話 ID を起動結果から受け取ったら、控えは役目を終える。そのあと前の会話に戻って停止したら、戻した会話を保存する。
+for (const flow of ['停止が成功する', '停止が一度失敗して周期の処理でやり直す', '終了の待ちに定義が抜けて確定の前に戻る']) {
+  test(`A27: 停止に失敗して再開したあと起動結果が控えの会話に追いつき、前の会話に戻って停止する・${flow}`, async t => {
+    let phase = 'first';
+    const gate = gated(); const reached = gated();
+    let attempts = 0;
+    const f = codexStopFixture(t, {
+      findConversation: () => (phase === 'first' ? NEW_CONVERSATION : null),
+      stopPane: async () => {
+        if (phase === 'first') throw new Error('cannot stop');
+        if (flow === '停止が一度失敗して周期の処理でやり直す' && ++attempts === 1) throw new Error('cannot stop');
+        if (flow === '終了の待ちに定義が抜けて確定の前に戻る') { reached.open(); await gate.promise; }
+      },
+    });
+    const runtime = createResidentRuntime({ files: f.files, ...f.adapter, screen: async () => null, canLaunch: () => true });
+    f.adapter.setRuntime(runtime);
+    await runtime.reconcile({ agents: [codexAgent], error: '' });
+    await assert.rejects(runtime.stop('one'), /cannot stop/);
+    await runtime.resume('one');
+    f.writeResult({ conversationId: NEW_CONVERSATION }); // ランナーが控えと同じ会話を書き、周期の確認が受け取る。
+    await runtime.tick();
+    f.writeResult({ conversationId: OTHER }); // 前の会話に戻す。次の周期の確認より先に停止する。
+    phase = 'second';
+    if (flow === '停止が成功する') await runtime.stop('one');
+    else if (flow === '停止が一度失敗して周期の処理でやり直す') {
+      await assert.rejects(runtime.stop('one'), /cannot stop/);
+      await runtime.tick();
+    } else {
+      const stopping = runtime.stop('one');
+      await reached.promise;
+      const dropped = runtime.reconcile(NO_DEFINITIONS, { recovered: true });
+      const back = runtime.reconcile({ agents: [codexAgent], error: '' });
+      gate.open();
+      await Promise.all([stopping, dropped, back]);
+    }
+    assert.equal(f.files.read('one').conversationId, OTHER);
+    assert.equal(f.files.read('one').stopped, true);
+  });
+}

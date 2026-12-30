@@ -16,6 +16,7 @@
   const STATUS = Object.freeze({
     starting: { label: '起動中', tone: 'starting' },
     handoff: { label: '引き継ぎ中', tone: 'handoff' },
+    restarting: { label: HandoffView.RESTART_TEXT.badge, tone: 'starting' },
     idle: { label: '待機中', tone: 'idle' },
     busy: { label: '処理中', tone: 'busy' },
     waiting: { label: '入力待ち', tone: 'waiting' },
@@ -67,8 +68,9 @@
     if (state.status === 'stopped') return 'stopped';
     if (state.status === 'stopping') return 'stopping';
     if (state.status === 'error') return 'error';
-    // 表示の優先順位: 停止確認中・停止中 > 異常 > 復元待ちの起動中 > 引き継ぎ中 > 通常の起動中 > 入力待ち > 処理中 > 待機中。
+    // 表示の優先順位: 停止確認中・停止中 > 異常 > 復元待ちの起動中 > 引き継ぎ中 > 起動し直し中 > 通常の起動中 > 入力待ち > 処理中 > 待機中。
     if (HandoffView.isHandingOff(state)) return 'handoff';
+    if (state.restartHold) return 'restarting';
     if (state.status !== 'running' || !pane || state.liveConfirmed !== true) return 'starting';
     return paneKey(pane);
   }
@@ -122,7 +124,9 @@
   }
 
   // 停止・再開のどちらを出すか。停止は起動中・動作中、再開は停止確認中・停止中・異常のとき。
-  function toggleAction(key) {
+  // 起動し直しの固定中は、カードが異常でも停止を出す（帯が案内する停止と再開の手順を行えるように）。
+  function toggleAction(key, state = null) {
+    if (state?.restartHold && !state.stopped) return 'stop';
     if (key === 'stopping' || key === 'stopped' || key === 'error') return 'resume';
     return 'stop';
   }
@@ -181,7 +185,7 @@
    * @returns {object} section と、読み込み・更新・状態反映の操作
    */
   function createResidentSidebar(deps) {
-    const { document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {}, focusFallback = () => {}, onRoomSync = () => {}, openRoom = () => {} } = deps;
+    const { hasHeldDraft = () => false, document, ipc, getPane, getShownPaneId, showPane, focusPane, hideShownPane, confirmStop, openEditor, createHeader, backgroundReason, onAgentState = () => {}, onDefinitionsLoaded = () => {}, focusFallback = () => {}, onRoomSync = () => {}, openRoom = () => {} } = deps;
     const view = {
       loaded: false, definitions: [], readError: '', availability: { supported: true, reason: null },
       states: new Map(), operations: new Map(), failures: new Map(), keys: new Map(), reasons: new Map(),
@@ -199,7 +203,7 @@
       operationSeq: new Map(),
       // 状態の変化の読み上げの控え（カードごと）。pane は前回の { termId, label, visible }。
       // 入力待ちは、同じペイン（termId）の同じ入力待ちが続く間は見出し側・カード側のどちらが先でも1回だけ読むため、読んだペインの termId を控える。
-      panes: new Map(), waitingSaid: new Map(), handoffSeen: new Map(),
+      panes: new Map(), waitingSaid: new Map(), handoffSeen: new Map(), restartSeen: new Map(),
     };
 
     const section = document.createElement('section');
@@ -328,7 +332,7 @@
       setAttr(entry.main, 'title', key === 'inactive' ? '' : `${agent.name}に相談ルームで話す`);
       setHidden(entry.toggle, key === 'inactive');
       if (key !== 'inactive') {
-        const action = toggleAction(key);
+        const action = toggleAction(key, state);
         const label = action === 'stop' ? '停止' : '再開';
         const text = operation ? (operation === 'stop' ? TEXT.stopping : TEXT.resuming) : label;
         setAttr(entry.toggle, 'data-action', action);
@@ -383,6 +387,23 @@
       return sentences;
     }
 
+    // 起動し直しの読み上げ: 開始と「時間がかかっています」は表示中のペインだけ、完了は開始を読んだか預かった文があるとき。失敗は異常の読み上げに任せる。
+    function restartSentences(agent, state, visible) {
+      const hold = HandoffView.isHandingOff(state) ? null : HandoffView.info(state)?.restart || null;
+      const before = view.restartSeen.get(agent.id);
+      const next = { active: !!hold, said: !!hold && !!before?.said, slow: !!hold && (!!before?.slow || (!before && hold.stage !== 'restarting')) };
+      view.restartSeen.set(agent.id, next);
+      if (!view.loaded || !before) return [];
+      const sentences = [];
+      if (hold) {
+        if (!before.active && visible) { sentences.push(`${agent.name}を起動し直しています`); next.said = true; }
+        if (hold.stage === 'slow' && !next.slow && visible) { sentences.push(`${agent.name}の起動に時間がかかっています`); next.slow = true; }
+      } else if (before.active && state?.status === 'running' && (before.said || (state.pendingTexts || []).length > 0 || hasHeldDraft(agent.id))) {
+        sentences.push(`${agent.name}を起動し直しました`);
+      }
+      return sentences;
+    }
+
     function statusSentences(agent, model, previousKey, previousReason, hasCard = true) {
       const id = agent.id;
       const termId = model.state?.termId ?? null;
@@ -398,12 +419,14 @@
         if (model.key !== 'waiting') sentences.push(card);
         else if (!said) { sentences.push(card); markWaiting(); }
       }
-      if (view.loaded && before && before.termId === termId && before.visible && visible && label && label !== before.label) {
+      // 起動し直しの間の見出しの表示の移り変わりは読まない（起動し直しの読み上げに任せる）。
+      if (view.loaded && model.key !== 'restarting' && before && before.termId === termId && before.visible && visible && label && label !== before.label) {
         if (label !== '入力待ち') sentences.push(`${agent.name}が${label}になりました`);
         else if (!view.waitingSaid.has(id)) { sentences.push(`${agent.name}が${label}になりました`); markWaiting(); }
       }
       if (model.key !== 'waiting' && label !== '入力待ち') view.waitingSaid.delete(id);
       sentences.push(...handoffSentences(agent, model.state, visible));
+      sentences.push(...restartSentences(agent, model.state, visible));
       view.panes.set(id, { termId, label, visible });
       return sentences;
     }
@@ -618,7 +641,7 @@
       if (!entry || !agent || view.operations.has(id) || entry.toggle.getAttribute('aria-disabled') === 'true') return;
       let model = modelOf(agent);
       if (model.operationBlocked) return;
-      let action = toggleAction(model.key);
+      let action = toggleAction(model.key, model.state);
       if (action === 'stop') {
         // 確認に使った状態（confirmKey）と裏作業の有無を控える。「停止する」のあとの最新の状態と比べ、影響が重いまま変わっていたら聞き直す。
         let asked = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
@@ -646,7 +669,7 @@
           entry = latest;
           model = modelOf(agent);
           if (model.operationBlocked) { settleFocus(); return; }
-          action = toggleAction(model.key);
+          action = toggleAction(model.key, model.state);
           if (action !== 'stop') { settleFocus(); return; }
           // 最新の状態が処理中・入力待ちで、状態（confirmKey）が変わったか、裏作業が新しく始まったときだけ、最新の文で聞き直す。軽くなった場合（処理中から待機中、裏作業が終わっただけなど）と名前だけの変更では聞き直さない。
           const now = { key: confirmKey(model.state, model.pane), background: model.pane?.backgroundWorkRunning === true };
@@ -804,7 +827,7 @@
         for (const state of states) if (state && typeof state.id === 'string') known.set(state.id, state);
         view.states = known;
       }
-      for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) { view.keys.delete(id); view.reasons.delete(id); view.panes.delete(id); view.waitingSaid.delete(id); }
+      for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) { view.keys.delete(id); view.reasons.delete(id); view.panes.delete(id); view.waitingSaid.delete(id); view.restartSeen.delete(id); }
       // 初回の表示や再読み込みは読み上げず、以後の変化だけを読み上げる。
       for (const agent of view.definitions) {
         const model = modelOf(agent);
@@ -830,7 +853,7 @@
       section,
       showPaneFromRoom(id) { view.cards.get(id)?.paneButton.click(); },
       focusCard(id) { const node = view.cards.get(id)?.main; if (!node || node.closest('[hidden], [inert]')) return false; node.focus(); return document.activeElement === node; },
-      resumeFromRoom(id) { const agent = latestAgent(id); if (agent && toggleAction(modelOf(agent).key) === 'resume') return onToggle(id); },
+      resumeFromRoom(id) { const agent = latestAgent(id); const model = agent && modelOf(agent); if (model && toggleAction(model.key, model.state) === 'resume') return onToggle(id); },
       load,
       render,
       applyChanged(state) { setState(state); if (view.loaded) render(); },

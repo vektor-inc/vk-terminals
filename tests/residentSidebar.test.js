@@ -48,7 +48,7 @@ test('動作中でもペインが未登録なら起動中、裏作業があれ�
 });
 
 test('状態ごとに文字のラベルを持つ（待機中も表示する）', () => {
-  assert.deepEqual(Object.values(STATUS).map(item => item.label), ['起動中', '引き継ぎ中', '待機中', '処理中', '入力待ち', '停止確認中', '停止中', '異常']);
+  assert.deepEqual(Object.values(STATUS).map(item => item.label), ['起動中', '引き継ぎ中', '起動し直し中', '待機中', '処理中', '入力待ち', '停止確認中', '停止中', '異常']);
 });
 
 test('停止を確かめている間は、停止中と分けて「停止確認中」にし、「再開」を出す', () => {
@@ -252,4 +252,78 @@ test('終了や接続を確かめられていない異常は「止まりまし�
     assert.equal(announcement('idle', 'error', '和田', '理由です。', reason), '和田で異常が起きました。理由です。');
   }
   assert.deepEqual(subtitle('stopping', ''), { kind: 'starting', text: '停止できたか確認しています。' });
+});
+
+test('#840: 起動し直しの固定中は、異常でもカードの操作は停止', () => {
+  const restartHold = { stage: 'slow', cause: 'definition' };
+  assert.equal(toggleAction('error', { restartHold, stopped: false }), 'stop');
+  assert.equal(toggleAction('error', { stopped: false }), 'resume');
+  assert.equal(toggleAction('stopped', { restartHold, stopped: true }), 'resume');
+  assert.equal(toggleAction('stopping', { stopped: true }), 'resume');
+});
+
+// 起動し直しの固定中の異常で、カードの停止を押してから確認を終えるまで（#840）。
+async function heldErrorSidebar(t) {
+  const { JSDOM } = require('jsdom');
+  const { window } = new JSDOM('<body></body>');
+  t.after(() => window.close());
+  const agents = [{ id: 'one', engine: 'claude', model: '', name: 'R', role: '役', persona: '', knowledge: [] }];
+  const state = extra => ({ id: 'one', name: 'R', status: 'error', reason: 'pane-unconfirmed', error: '理由', stopped: false, termId: '5', ...extra });
+  const held = state({ restartHold: { stage: 'slow', cause: 'definition' } });
+  const calls = [];
+  const confirms = [];
+  const sidebar = require('../renderer/residentSidebar').createResidentSidebar({
+    document: window.document,
+    ipc: { async invoke(channel) {
+      if (channel === 'resident-agents:read') return { agents };
+      if (channel === 'resident-agents:availability') return { supported: true };
+      if (channel === 'resident-agents:states') return [held];
+      calls.push(channel);
+      return [state({ status: 'stopped', stopped: true, termId: null })];
+    } },
+    getPane: () => null, getShownPaneId: () => null, showPane() {}, hideShownPane() {}, openEditor() {},
+    confirmStop: () => new Promise(resolve => confirms.push(resolve)),
+    createHeader: (section, { controls }) => { const header = window.document.createElement('header'); header.append(...controls); return { header }; },
+  });
+  window.document.body.append(sidebar.section);
+  await sidebar.load();
+  const toggle = () => sidebar.section.querySelector('.resident-card-toggle');
+  const status = () => sidebar.section.querySelector('.resident-card-status').textContent;
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  return { sidebar, state, calls, confirms, toggle, status, settle };
+}
+
+test('#840: 固定中の異常は、カードは「異常」のままボタンは「停止」で、確認すると stop を呼ぶ', async t => {
+  const f = await heldErrorSidebar(t);
+  assert.equal(f.status(), '- 異常 -');
+  assert.equal(f.toggle().dataset.action, 'stop');
+  assert.equal(f.toggle().getAttribute('aria-label'), 'Rを停止');
+  f.toggle().click();
+  await f.settle();
+  assert.equal(f.confirms.length, 1);
+  f.confirms[0](true);
+  await f.settle();
+  assert.deepEqual(f.calls, ['resident-agents:stop']);
+});
+
+test('#840: 固定の無い異常は「再開」のまま', async t => {
+  const f = await heldErrorSidebar(t);
+  await f.sidebar.applyChanged(f.state({}));
+  assert.equal(f.toggle().dataset.action, 'resume');
+});
+
+test('#840: 停止の確認の間に固定が終わって失敗が確定したら、stop も resume も呼ばない', async t => {
+  const f = await heldErrorSidebar(t);
+  f.toggle().click();
+  await f.settle();
+  await f.sidebar.applyChanged(f.state({ restartFailed: { keptEngine: null } }));
+  f.confirms[0](true);
+  await f.settle();
+  assert.deepEqual(f.calls, []);
+});
+
+test('#840: 固定中の異常では、相談ルームからの再開は何も呼ばない', async t => {
+  const f = await heldErrorSidebar(t);
+  await f.sidebar.resumeFromRoom('one');
+  assert.deepEqual(f.calls, []);
 });

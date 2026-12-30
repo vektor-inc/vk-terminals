@@ -21,6 +21,15 @@ function isInputAccepted(snapshot, engine) {
   return !!field && !(engine === 'codex' && CODEX_NUMBERED_INPUT.test(field.text));
 }
 
+/**
+ * 利用者が入力できる画面か（入力欄か、確認の選択肢が出ている）。起動し直しの間の入力を戻す判定に使う。
+ * @param {object|null} snapshot requestPaneScreen の戻り値
+ * @param {'claude'|'codex'} engine 起動した AI のエンジン
+ */
+function isInputOrChoiceShown(snapshot, engine) {
+  return isInputAccepted(snapshot, engine) || (!!snapshot && snapshot.engine === engine && snapshot.structuralWaiting === true);
+}
+
 /** ペインの画面を取って確かめる。画面を取れないときは false。 */
 async function checkInputAccepted({ screen, termId, engine }) {
   try { return isInputAccepted(await screen(termId), engine); } catch (error) {
@@ -29,4 +38,4 @@ async function checkInputAccepted({ screen, termId, engine }) {
   }
 }
 
-module.exports = { isInputAccepted, checkInputAccepted };
+module.exports = { isInputAccepted, isInputOrChoiceShown, checkInputAccepted };

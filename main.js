@@ -282,6 +282,7 @@ const {
 } = require('./utils/apiAuth');
 const { isAllowedApiHost } = require('./utils/apiHostAllowlist');
 const { containsUserTerminalInput, isTerminalQueryReplyOnly, isTerminalFocusNotificationOnly, createUserInputRevisions } = require('./utils/terminalUserInput');
+const { splitTerminalReports } = require('./utils/terminalReports');
 const {
   createConditionalTerminalInputGuard,
   mergeConditionalScreenIdentifiers,
@@ -962,7 +963,7 @@ function requestPaneScreen(id) {
 }
 const paneSender = createPaneSender({
   getPty: id => ptys.get(id),
-  isTargetHeld: id => residentRuntime?.handoff.isHolding(id) === true,
+  isTargetHeld: id => (residentRuntime?.handoff.isRestarting(id) === true ? 'restarting' : residentRuntime?.handoff.isHolding(id) === true),
   // 常駐エージェントのペイン（起動途中・復元直後を含む）へは、この入口から送らない。
   isResidentTarget: id => isProtectedResidentPane(id),
   // 利用者が変換中、または本体の別の経路が送信中のペインは、入力欄が空に見えても送らない。
@@ -4038,6 +4039,15 @@ const openGuideTerminal = createGuideOpener({
 });
 ipcMain.handle('help:open-guide', () => openGuideTerminal());
 
+// 常駐エージェントの起動で、シェルに残った書きかけを Ctrl+C で消してから、次を書くまで待つ時間。
+// SIGINT を受けた端末は入力の待ち行列を捨てるため、続けて書くと起動コマンドが欠ける。
+const RESIDENT_CLEAR_INPUT_DELAY_MS = 200;
+
+// 常駐の起動し直しの固定で、下の欄へ預けた入力があることを画面へ知らせる。
+function notifyResidentHeldInput(id) {
+  try { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:handoff-input-held', id); } catch (error) { console.warn('Resident held input:', error.message); }
+}
+
 // renderer から届く端末自身の制御応答では監視を維持し、実際の利用者入力で止める。
 function disarmTrustAutomationForUserInput(id, data) {
   if (!containsUserTerminalInput(data)) return;
@@ -4051,20 +4061,31 @@ ipcMain.on('terminal:input', (event, id, data, kind) => {
   if (!isInternalBrowserSender(event)) return; // 送信元の確認を、隣の処理と揃える。
   const p = ptys.get(id);
   if (p) {
+    // 常駐エージェントの起動し直し（#840）: シェルへ届けないように、信頼確認の自動 Enter の解除より前に行き先を決める（預かるだけの入力では解除しない）。
+    const restart = residentRuntime?.handoff.restartInput(id, data, { paste: kind === 'paste' });
+    if (restart) {
+      if (restart.route === 'dock') notifyResidentHeldInput(id);
+      if (restart.route === 'pass' && !launchInputQuiet.shouldDrop(id, restart.data)) {
+        p.write(restart.data);
+        if (isTerminalQueryReplyOnly(restart.data) || isTerminalFocusNotificationOnly(restart.data)) silentWriteRefresher.noteWrite(id);
+      }
+      return;
+    }
     // 端末の自動応答・通知では監視を維持し、実際の入力後だけ過去の表示を根拠とする
     // 信頼関連の自動 Enter を止める。
     disarmTrustAutomationForUserInput(id, data);
     userInputRevisions.note(id, data);
     // 常駐エージェントの引き継ぎ（#731）: 段階 1/2 は入力を取りやめのきっかけとして覚えるだけで止めず、段階 2/2 は利用者の入力を入口で止める（端末の自動応答は通す）。
-    if (residentRuntime && containsUserTerminalInput(data)) {
-      residentRuntime.handoff.noteUserInput(id, data);
-      if (residentRuntime.handoff.isHolding(id)) {
+    if (residentRuntime) {
+      const paste = kind === 'paste';
+      // 固定中は、画面が貼り付けと識別した入力は形にかかわらず端末へ書かない。そのほかは、決まった形の端末の返事と通知だけを通す。
+      const held = residentRuntime.handoff.isHolding(id) && (paste || typeof data !== 'string' || !splitTerminalReports(data));
+      if (containsUserTerminalInput(data) || (held && paste)) residentRuntime.handoff.noteUserInput(id, data, { paste: held && paste });
+      if (held) {
         // 捨てずに、定義にひも付けて預かり、ペインの下部の欄へ渡す（打った文字・貼り付け・ファイルのドロップが黙って消えないように）。画面が無くても残る。
         // 要点の依頼・相談ルームの配達の間の打鍵も、端末へは戻さず、書く欄へ回す。
-        const destination = residentRuntime.handoff.holdInput(id, data, { paste: kind === 'paste' });
-        if (destination === 'dock') {
-          try { if (win && !win.isDestroyed()) win.webContents.send('resident-agents:handoff-input-held', id); } catch (error) { console.warn('Resident held input:', error.message); }
-        }
+        const destination = residentRuntime.handoff.holdInput(id, data, { paste });
+        if (destination === 'dock') notifyResidentHeldInput(id);
         return;
       }
     }
@@ -4440,7 +4461,7 @@ function startResidents() {
     isPaneHeld: id => residentPaneStop.tracks(id),
     settleCreatedPane: termId => provisionalResidentPanes.release(termId),
     getStartupDir: () => normalizeLiveConfig(loadUserConfig()).newPaneStartupDir || os.homedir(),
-    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal) => {
+    restart: async (termId, engine, command, isCurrent, configure, canRestart, afterStop, beforeTerminate, onSignal, { clearInput = false } = {}) => {
       let previous;
       while ((previous = restartAgentOperations.get(termId))) await previous;
       if (!isCurrent()) return false;
@@ -4474,6 +4495,7 @@ function startResidents() {
               return true;
             },
             onSignal,
+            clearInput,
           }), null);
         if (result === RESTART_GUARDED) return guarded;
         if (exhausted) return 'exhausted';
@@ -4519,6 +4541,8 @@ function startResidents() {
     stopMarks: residentPaneStop,
     latestDefinition: latestResidentDefinition,
     log: residentDeliveryLog,
+    // 起動し直しで固定中の入力は、2 秒の周期を待たずに戻す。
+    restartPollMs: 500,
     // 端末の出力を伴わずに変わる状態は、本体の最新の値で、CLI を終了する直前にも確かめる。
     restartHold: id => (acceptedWaitingByTermId.get(String(id))?.externalWaiting ? 'external'
       : backgroundWork.isRunning(id) ? 'background-work' : null),
@@ -4863,6 +4887,8 @@ function createPaneAgentLaunch(termId, ptyProcess, hooks = {}) {
     ...(hooks.beforeStop ? { beforeStop: hooks.beforeStop } : {}),
     // 任意。旧 CLI へシグナルを送る直前に呼ぶ。
     ...(hooks.onSignal ? { onSignal: hooks.onSignal } : {}),
+    // 任意。あると、起動コマンドなどを書く前に Ctrl+C でシェルの書きかけを消す（常駐エージェントだけが渡す）。
+    ...(hooks.clearInput ? { clearInput: true } : {}),
     activate: launch => agentLifecycles.activate(termId, launch.generation, launch.launchToken),
     isCurrent: launch => (!hooks.isCurrent || hooks.isCurrent()) && agentLifecycles.isCurrent(termId, launch.generation, launch.launchToken),
   };
@@ -4933,6 +4959,12 @@ async function restartAgentInTerminal(ptyProcess, request, launchOptions, lifecy
   if (disarmPaneCreationWatcher) {
     disarmPaneCreationWatcher();
     paneCreationTrustWatchers.delete(request.termId);
+  }
+
+  if (lifecycleLaunch.clearInput) {
+    ptyProcess.write('\x03');
+    await new Promise(resolve => setTimeout(resolve, RESIDENT_CLEAR_INPUT_DELAY_MS));
+    if (ptys.get(request.termId) !== ptyProcess) return false;
   }
 
   const restartSpawnTime = performance.now();
@@ -5641,6 +5673,11 @@ function startHttpApi() {
           const IN_PROGRESS_MESSAGE = '常駐エージェントが会話を引き継いでいる間は送れません。済んでからもう一度送ってください。';
           const dispatch = (reservation) => {
             try {
+              if (reservation?.reason === 'restarting') {
+                res.writeHead(409, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'resident-restart-in-progress', message: '常駐エージェントを起動し直しています。数秒待ってから、もう一度送ってください。' }));
+                return;
+              }
               if (reservation && reservation.ok !== true) { refuseInProgress(IN_PROGRESS_MESSAGE); return; }
               // 常駐エージェントの送信（paneSend）と重ならないよう、本文と Enter を書き終えるまでを送信中として覚える。
               // paneSend が送信中の宛先へは、何も書き込まず、待たせずに 409 を返す（呼び出し側が送り直せるよう、予約と引き継ぎの預かりも外す）。
@@ -5706,7 +5743,9 @@ function startHttpApi() {
                   let enterSent = false;
                   // 待機中にターミナルが閉じられている可能性があるので、同じ端末か再確認する。
                   // 同じ PTY で、CLI の世代も同じときだけ送る（同じ PTY のまま CLI が起動し直された場合に、別の CLI へ Enter を送らない）。
-                  if (ptys.get(String(termId)) === p && agentGenerations.get(String(termId)) === sentGeneration) {
+                  // 本文を書いたあとに常駐の AI が終了して起動し直しになったら、Enter を送らない（本文がシェルで実行されるため）。
+                  if (ptys.get(String(termId)) === p && agentGenerations.get(String(termId)) === sentGeneration
+                    && residentRuntime?.handoff.isRestarting(String(termId)) !== true) {
                     try { p.write(trailingNewline[0]); enterSent = true; } catch (writeError) { console.warn('Send Enter failed:', writeError.message); }
                   }
                   releaseReservation();

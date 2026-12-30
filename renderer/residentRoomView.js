@@ -1197,7 +1197,9 @@
       const problem = selected === null && agent && ['stopping', 'stopped', 'error'].includes(state?.status);
       const operation = state?.roomOperation;
       const focusedAction = cardStatus.contains(document.activeElement) ? document.activeElement.dataset.roomAction : null;
-      const key = JSON.stringify([selected, agent?.id, agent?.name, state?.status, state?.reason, state?.error, state?.roomBlocked, operation, state?.roomFailure, state?.roomPane]);
+      // 起動し直しの固定中は、サイドバーのカードと同じく再開を出さない（停止はカードから行う）。
+      const restartHeld = !!state?.restartHold && !state.stopped;
+      const key = JSON.stringify([selected, agent?.id, agent?.name, state?.status, state?.reason, state?.error, state?.roomBlocked, operation, state?.roomFailure, state?.roomPane, restartHeld]);
       setHidden(cardStatus, !problem);
       updateContent(cardStatus, key, () => {
         if (!problem) return [];
@@ -1216,7 +1218,8 @@
           const pane = button('ペインを表示して確認', () => onShowPane(agent.id));
           pane.dataset.roomAction = 'pane'; controls.append(pane);
         }
-        controls.append(resume); nodes.push(controls);
+        if (!restartHeld) controls.append(resume);
+        if (controls.children.length) nodes.push(controls);
         if (state.roomFailure) nodes.push(el('p', 'resident-room-error', state.roomFailure));
         return nodes;
       });

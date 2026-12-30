@@ -2048,3 +2048,11 @@ test('issue #783: 受付でも表記を含む path に本体と同じ案内を�
     assert.equal(response.value.message, (await history.read(operation, input)).message);
   }
 });
+
+test('#840: 起動し直している常駐のペイン宛ては、常駐宛ての拒否より先に target-restarting で断り、何も書かない', async () => {
+  for (const [held, reason] of [[() => 'restarting', 'target-restarting'], [() => true, 'target-resident']]) {
+    const f = fixture({ held, resident: new Set(['2']) });
+    assert.equal((await f.send(f.source, '2', '依頼')).reason, reason);
+    assert.deepEqual(f.writes, []);
+  }
+});

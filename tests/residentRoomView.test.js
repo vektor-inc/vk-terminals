@@ -335,6 +335,20 @@ test('候補を開いたまま相手が停止しても候補の選択可否を�
 });
 
 // 各更新では同じ IPC を往復させ、再描画による退行を検出する。
+test('#840: 起動し直しの固定中の異常は、相談ルームに再開を出さず、ペインの確認は残す', async () => {
+  const f = fixture(); f.view.setVisible(true); await pause();
+  f.view.openAgent({ id: 'r', name: 'ハル' }); await pause();
+  const sync = extra => f.view.syncSidebar({ body: f.doc.createElement('div'), summary: f.doc.createElement('span'), availability: { supported: true },
+    definitions: [{ id: 'r', name: 'ハル' }], states: new Map([['r', { id: 'r', status: 'error', reason: 'pane-unconfirmed', roomPane: true, ...extra }]]) });
+  const shown = () => f.nodes.filter(node => node.className === 'resident-room-actions' && node.parentNode).flatMap(node => node.children).map(node => node.textContent);
+  sync({ restartHold: { stage: 'slow', cause: 'definition' } });
+  assert.ok(!shown().includes('ハルを再開'));
+  assert.ok(shown().includes('ペインを表示して確認'));
+  sync({});
+  assert.ok(shown().includes('ハルを再開'));
+  f.view.setVisible(false);
+});
+
 async function openThread(f, data = listing, body = thread('a')) {
   f.view.setVisible(true); await pause();
   await answer(f, 'resident-room:list', data);

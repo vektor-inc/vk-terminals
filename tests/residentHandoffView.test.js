@@ -90,7 +90,7 @@ function fakeDocument() {
     removeAttribute(name) { delete this.attrs[name]; }
     async click() { for (const fn of this.listeners.click || []) await fn(); }
     input(value, event) { this.value = value; this.selectionStart = this.selectionEnd = value.length; for (const fn of this.listeners.input || []) fn(event); }
-    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+    setSelectionRange(start, end, direction = 'none') { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
     /** ブラウザーの既定の動作で、選択範囲を text で置き換え、input を出す。 */
     insertByDefault(text, start, end) {
       this.value = this.value.slice(0, start) + text + this.value.slice(end);
@@ -116,7 +116,7 @@ function fakeDocument() {
     fire(name, event) { for (const fn of this.listeners[name] || []) fn(event); }
     contains(node) { return node === this || this.children.some(child => typeof child !== 'string' && child.contains(node)); }
   }
-  const doc = { createElement: tag => { const el = new El(tag); el.focus = () => { doc.activeElement = el; }; return el; }, activeElement: null };
+  const doc = { createElement: tag => { const el = new El(tag); el.focus = () => { if (['button', 'textarea'].includes(tag) || 'tabindex' in el.attrs) doc.activeElement = el; }; return el; }, activeElement: null };
   return doc;
 }
 function makeBand(overrides = {}) {
@@ -902,7 +902,14 @@ test('10 回目の根: 開始の状態（送信の応答待ち・変換中・保
       // フォーカス: 期待する移動先を表で与える。書く欄が閉じて 2/2 でないときだけ表のとおり、預け入れの応答のとき（送信ボタンにいたままなら）だけ欄へ。ほかは動かさない。
       const closes = before.visible && !afterVisible && ctx.phase !== 'switching';
       let expected = labelBefore;
-      if (name === 'blur' || name === 'rebuild') expected = 'elsewhere';
+      if (name === 'blur') expected = 'elsewhere';
+      else if (name === 'rebuild') {
+        // A19: 下の欄にいたときは、作り直した欄の同じ部品へ戻す。消えていれば、出ている入力欄 → 端末。欄の外にいたときは戻さない。
+        const fallback = composeVisible() ? 'textarea' : 'terminal';
+        if (labelBefore === 'textarea' || labelBefore === 'send') expected = composeVisible() ? labelBefore : 'terminal';
+        else if (labelBefore.startsWith('row:')) expected = ctx.queue.some(item => item.id === labelBefore.slice(4)) ? labelBefore : fallback;
+        else expected = 'elsewhere';
+      }
       else if (labelBefore.startsWith('row:')) {
         // 一覧の行のボタンにいるとき: 行が残っていれば動かさない。行が消えたときは、同じ一覧の次の行 → 前の行 → 書く欄（出ていれば）→ 端末の順（本体の一覧の更新の前の並びで決める）。
         const id = labelBefore.slice(4);
@@ -1617,3 +1624,284 @@ test('renderは画面へ取り付けた帯を端末のfit予約より前に同�
   });
   assert.deepEqual(events, ['mount', 'attach', 'observe']);
 });
+
+// #840: フォーカスを持つ帯のボタンが隠れると、打った文字がどこにも入らなくなる。
+function focusFixture() {
+  const doc = fakeDocument();
+  const store = View.createDraftStore();
+  const terminal = { name: 'terminal' };
+  const make = () => View.createBand(doc, { agentId: 'one', retryMinimumMs: 0, draft: store, onRetry() {}, onDismiss() {}, onOpenSettings() {}, onOpenDefinition() {},
+    onAdd: async () => ({ ok: true }), onSendNow: async () => ({ ok: true }), onRemove() {}, onReturnFocus: () => { doc.activeElement = terminal; } });
+  return { doc, store, terminal, make };
+}
+const restartFailedState = running({ status: 'error', error: '理由', restartFailed: { keptEngine: 'claude' } });
+const restartingState = running({ status: 'starting', restartHold: { stage: 'starting', cause: 'definition' } });
+
+test('フォーカスを持つ帯のボタンが隠れたら、下の欄の入力欄が見えていれば入力欄へ、無ければ端末へ移す', () => {
+  const cases = [
+    ['定義を開く → 起動し直し中', 'definition', restartFailedState, restartingState],
+    ['定義を開く → 帯なし', 'definition', restartFailedState, running()],
+    ['閉じる → 帯なし', 'dismiss', running({ handoffNotice: 'done' }), running()],
+    ['もう一度試す → 段階 1/2', 'retry', running({ handoffNotice: 'failed' }), running({ handoff: { phase: 'summarizing' } })],
+    ['設定を開く → 帯なし', 'settings', running({ handoffNotice: 'halted' }), running()],
+  ];
+  for (const [label, name, before, after] of cases) {
+    for (const draft of ['', '書きかけ']) {
+      const { doc, terminal, make } = focusFixture();
+      const band = make();
+      band.update(before);
+      if (draft) band.textarea.input(draft);
+      doc.activeElement = band[name];
+      band.update(after);
+      // 段階 1/2 は端末への入力で取りやめるため、欄があっても端末へ移す。
+      const expected = draft && name !== 'retry' ? band.textarea : terminal;
+      assert.equal(doc.activeElement, expected, `${label}（欄${draft ? 'あり' : 'なし'}）`);
+    }
+  }
+});
+
+test('帯のボタンが隠れても、フォーカスが別の場所にあれば動かさない', () => {
+  const { doc, make } = focusFixture();
+  const band = make();
+  band.update(restartFailedState);
+  const elsewhere = { name: 'elsewhere' };
+  doc.activeElement = elsewhere;
+  band.update(restartingState);
+  assert.equal(doc.activeElement, elsewhere);
+});
+
+test('帯を作り直すとき、フォーカスを持っていたボタンが出ていればそこへ戻し、無ければ端末へ移す', () => {
+  for (const [label, after, shown] of [['出ている', restartFailedState, true], ['隠れた', restartingState, false]]) {
+    const { doc, terminal, make } = focusFixture();
+    const first = make();
+    first.update(restartFailedState);
+    doc.activeElement = first.definition;
+    first.destroy();
+    const second = make();
+    second.element.isConnected = false; // 画面へつなぐ前は、古いボタンがまだフォーカスを持っている。
+    second.update(after);
+    assert.equal(doc.activeElement, first.definition, `${label}: つなぐ前は動かさない`);
+    doc.activeElement = null; // 古い帯を画面から外すと、フォーカスは失われる。
+    second.element.isConnected = true;
+    second.sync();
+    assert.equal(doc.activeElement, shown ? second.definition : terminal, label);
+  }
+});
+
+test('A17: 下書きがあっても、やり直しを押したあとと段階 1/2 は端末へ移し、入力を固定している間は欄へ移す', () => {
+  const summarizing = running({ handoff: { phase: 'summarizing' } });
+  const failed = running({ handoffNotice: 'failed' });
+  const cases = [
+    ['やり直し → 帯がいったん消える → 段階 1/2', 'retry', failed, [running(), summarizing], 'terminal'],
+    ['閉じる → 段階 1/2', 'dismiss', running({ handoffNotice: 'done' }), [summarizing], 'terminal'],
+    ['やり直し → 段階 2/2', 'retry', failed, [running({ handoff: { phase: 'switching' } })], 'textarea'],
+    ['やり直し → 起動し直し中', 'retry', failed, [restartingState], 'textarea'],
+  ];
+  for (const [label, name, before, states, expected] of cases) {
+    const { doc, terminal, make } = focusFixture();
+    const band = make();
+    band.update(before);
+    band.textarea.input('書きかけ');
+    doc.activeElement = band[name];
+    for (const state of states) {
+      band.update(state);
+      assert.equal(doc.activeElement, expected === 'terminal' ? terminal : band.textarea, label);
+    }
+  }
+});
+
+test('A18: 作り直し前だけ本文があふれていたら、新しい本文へは戻せないので、下の欄か端末へ移す', () => {
+  for (const draft of ['', '書きかけ']) {
+    const { doc, terminal, make } = focusFixture();
+    const first = make();
+    first.update(restartFailedState);
+    if (draft) first.textarea.input(draft);
+    const body = first.element.children[0];
+    body.setAttribute('tabindex', '0'); // あふれた本文だけがフォーカスできる。
+    doc.activeElement = body;
+    first.destroy();
+    doc.activeElement = null;
+    const second = make();
+    second.update(restartFailedState);
+    assert.equal(doc.activeElement, draft ? second.textarea : terminal, `欄${draft ? 'あり' : 'なし'}`);
+  }
+});
+
+test('A19: 帯を作り直すとき、下の欄の同じ部品へ戻し、消えていれば入力欄、端末の順に移す', () => {
+  const two = [{ id: 'a', text: '一つ目', state: 'queued' }, { id: 'b', text: '二つ目', state: 'queued' }];
+  const removeOf = index => band => band.queue.children[index].children[2];
+  const textareaOf = band => band.textarea;
+  const sendOf = band => band.send;
+  const terminalOf = (_, terminal) => terminal;
+  // [場面, 欄の書きかけ, 作り直し前の状態, 作り直し後の状態, フォーカスの位置, 期待する移し先]
+  const cases = [
+    ['入力欄が残る', '書きかけ', restartingState, restartingState, textareaOf, textareaOf],
+    ['送るが残る', '書きかけ', restartingState, restartingState, sendOf, sendOf],
+    ['取り消すの行が残る', '', switching({ pendingTexts: two }), switching({ pendingTexts: two }), removeOf(1), removeOf(1)],
+    ['行の並びが変わる', '', switching({ pendingTexts: two }), switching({ pendingTexts: [two[1]] }), removeOf(1), removeOf(0)],
+    ['行が消え、欄がある', '', switching({ pendingTexts: two }), switching({ pendingTexts: [two[0]] }), removeOf(1), textareaOf],
+    ['行が消え、欄がある（段階 1/2）', '書きかけ', running({ pendingTexts: two }), running({ handoff: { phase: 'summarizing' } }), removeOf(0), textareaOf],
+    ['行が消え、欄が無い', '', running({ pendingTexts: two }), running(), removeOf(0), terminalOf],
+    ['入力欄が消える', '', switching(), running(), textareaOf, terminalOf],
+    ['送るが消える', '', switching(), running(), sendOf, terminalOf],
+  ];
+  for (const [label, text, before, after, from, to] of cases) {
+    const { doc, terminal, make } = focusFixture();
+    const first = make();
+    first.update(before);
+    if (text) first.textarea.input(text);
+    doc.activeElement = from(first);
+    first.destroy();
+    const second = make();
+    second.element.isConnected = false;
+    second.update(after);
+    doc.activeElement = null; // 古いペインを画面から外すと、フォーカスは失われる。
+    second.element.isConnected = true;
+    second.sync();
+    assert.equal(doc.activeElement, to(second, terminal), label);
+  }
+});
+
+test('A19: 作り直した入力欄は、カーソル位置と変換中の文を保つ', () => {
+  const { doc, make } = focusFixture();
+  const first = make();
+  first.update(restartingState);
+  first.textarea.input('あいうえお');
+  first.textarea.setSelectionRange(1, 3);
+  first.textarea.fire('compositionstart');
+  doc.activeElement = first.textarea;
+  first.destroy();
+  doc.activeElement = null;
+  const second = make();
+  second.update(restartingState);
+  assert.equal(doc.activeElement, second.textarea);
+  assert.equal(second.textarea.value, 'あいうえお');
+  assert.deepEqual([second.textarea.selectionStart, second.textarea.selectionEnd], [1, 3]);
+});
+
+test('A19: 作り直しの間にフォーカスが別の場所へ移っていれば、下の欄へ戻さない', () => {
+  const { doc, make } = focusFixture();
+  const first = make();
+  first.update(restartingState);
+  first.textarea.input('書きかけ');
+  doc.activeElement = first.textarea;
+  first.destroy();
+  const elsewhere = { name: 'elsewhere' };
+  doc.activeElement = elsewhere;
+  make().update(restartingState);
+  assert.equal(doc.activeElement, elsewhere);
+});
+
+test('A20: 作り直した入力欄は、後ろ向きに選んだ範囲の向きも保つ', () => {
+  const { doc, make } = focusFixture();
+  const first = make();
+  first.update(restartingState);
+  first.textarea.input('あいうえお');
+  first.textarea.setSelectionRange(2, 5, 'backward');
+  doc.activeElement = first.textarea;
+  first.destroy();
+  doc.activeElement = null;
+  const second = make();
+  second.update(restartingState);
+  assert.equal(doc.activeElement, second.textarea);
+  assert.deepEqual([second.textarea.selectionStart, second.textarea.selectionEnd, second.textarea.selectionDirection], [2, 5, 'backward']);
+});
+
+// app.js の帯の組み立てと、定義の画面の閉じる処理を、実際のコードのまま画面（jsdom）へ載せて確かめる。
+async function openDefinitionFixture(t) {
+  const { JSDOM } = require('jsdom');
+  const fs = require('node:fs');
+  const { window } = new JSDOM('', { runScripts: 'outside-only' });
+  t.after(() => window.close());
+  window.structuredClone = structuredClone;
+  window.HTMLElement.prototype.getClientRects = function () { return this.isConnected && !this.closest('[hidden]') ? [{}] : []; };
+  for (const file of ['../renderer/residentHandoffView', '../renderer/residentAgents']) window.eval(fs.readFileSync(require.resolve(file), 'utf8'));
+  const agent = { id: 'one', name: '担当', engine: 'claude', model: '', role: '', persona: '', knowledge: [] };
+  const open = window.VKResidentAgents.create({
+    ipc: { async invoke() { return { agents: [agent] }; } },
+    focusTraps: { activate: () => () => {} }, escapeLayers: { register: () => () => {} },
+    createSingleOpenGuard: () => ({ protect: task => task({ release() {}, setFailureCleanup() {} }) }),
+    models: require('../renderer/claudeModel'),
+  });
+  let opened;
+  window.openResidentAgents = (...args) => (opened = open(...args));
+  window.VKIpc = { invoke: async () => ({ ok: true }) };
+  window.residentSidebar = { agentIdForTermId: () => 'one' };
+  window.terminals = {};
+  const source = fs.readFileSync(require.resolve('../renderer/app'), 'utf8');
+  window.eval(source.slice(source.indexOf('const residentHandoffDrafts = new Map();'), source.indexOf('// 常駐ペインの帯と見出しのバッジを')));
+  // 端末へも移せないときの行き先は、app.js の決まりをそのまま使う。カードはサイドバーの代わりに置く。
+  for (const pattern of [/^const isFocusLost = .*/m, /^function isFocusableNow\([\s\S]*?^}/m, /^function focusAfterResidentHidden\([\s\S]*?^}/m]) window.eval(source.match(pattern)[0].replace(/^const /, 'var ')); // eval をまたいで参照できる形にする。
+  const doc = window.document;
+  const card = doc.body.appendChild(doc.createElement('button'));
+  const menu = doc.body.appendChild(doc.createElement('button'));
+  menu.id = 'menu-btn';
+  Object.assign(window, { sidebarOpen: true, paneFocusMode: { resident: true }, tree: { order: [] }, focusedPaneId: null });
+  window.residentSidebar.focusMainButton = () => { card.focus(); return doc.activeElement === card; };
+  let current;
+  // ペインの描き直しと同じく、新しいペインへ帯を作ってから、古いペインと端末を外す。
+  function renderPane(state, termId = 1) {
+    const element = doc.createElement('textarea');
+    const terminal = { resident: true, termId, element, term: { focus: () => element.focus() } };
+    const pane = doc.createElement('div');
+    const container = doc.createElement('div');
+    container.className = 'term-container';
+    pane.append(container);
+    window.terminals = { 'pane-1': terminal };
+    const band = window.ensureResidentHandoffBand(pane, terminal);
+    band.update(state);
+    container.append(element);
+    doc.body.append(pane);
+    current?.pane.remove();
+    current = { pane, band, terminal };
+    return current;
+  }
+  async function openAndClose(whileOpen) {
+    current.band.definition.focus();
+    current.band.definition.click();
+    await opened;
+    const result = whileOpen?.();
+    doc.querySelector('.resident-close').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(doc.querySelector('.resident-overlay'), null);
+    return result;
+  }
+  return { window, doc, card, menu, renderPane, openAndClose };
+}
+
+test('A21: 定義を開いている間に帯が作り直されたら、閉じたあとは新しい帯の「定義を開く」へ戻す', async t => {
+  const f = await openDefinitionFixture(t);
+  f.renderPane(restartFailedState);
+  const next = await f.openAndClose(() => f.renderPane(restartFailedState, 2));
+  assert.equal(f.doc.activeElement, next.band.definition);
+});
+
+test('A21: 定義を開いている間に作り直され、ボタンが消えていたら、閉じる時点の端末へ移す', async t => {
+  const f = await openDefinitionFixture(t);
+  f.renderPane(restartFailedState);
+  const next = await f.openAndClose(() => f.renderPane(restartingState, 2));
+  assert.equal(f.doc.activeElement, next.terminal.element);
+});
+
+test('A21: 作り直しが無ければ、押した「定義を開く」へ戻す', async t => {
+  const f = await openDefinitionFixture(t);
+  const first = f.renderPane(restartFailedState);
+  await f.openAndClose();
+  assert.equal(f.doc.activeElement, first.band.definition);
+});
+
+// しまった・隠れたペインの端末は置き場が inert で、focus() が効かない（jsdom は inert を扱わないため、何もしない形で表す）。
+for (const [name, lose] of [
+  ['ペインが消えた', (f, pane) => { pane.pane.remove(); f.window.terminals = {}; }],
+  ['ペインがしまわれて端末へ移せない', (f, pane) => { pane.pane.remove(); pane.terminal.term.focus = () => {}; }],
+]) {
+  for (const sidebarOpen of [true, false]) {
+    test(`A23: 定義を開いている間に${name}場合、閉じたあとは${sidebarOpen ? 'カード' : 'メニューボタン'}へ移す`, async t => {
+      const f = await openDefinitionFixture(t);
+      const first = f.renderPane(restartFailedState);
+      f.window.sidebarOpen = sidebarOpen;
+      await f.openAndClose(() => lose(f, first));
+      assert.equal(f.doc.activeElement, sidebarOpen ? f.card : f.menu);
+    });
+  }
+}

@@ -8,7 +8,8 @@ const { residentMessage } = require('./residentAgentErrors');
 const { createHandoffSteps, screenDeliveryCheck, HANDOFF_KEYS, DELIVERY_REASONS } = require('./residentHandoffSteps');
 const { NO_DELIVERY_LOG } = require('./residentDeliveryLog');
 const { createPendingTurns } = require('./residentPendingTurn');
-const { checkInputAccepted } = require('./residentInputReady');
+const { checkInputAccepted, isInputOrChoiceShown } = require('./residentInputReady');
+const restartHolds = require('./residentRestartHold');
 
 // 起動直後の一時的な成功だけでは失敗回数を戻さず、1 分の継続稼働を復旧の目安にする。
 const STABLE_RUNNING_MS = 60_000;
@@ -60,7 +61,7 @@ function decideStop({ stage, reason, entrance }) {
   return action({ needsRestart: stopped, count: !['cancelled', 'screen', 'gate'].includes(reason), takeover: stopped ? 'rollback' : 'count' });
 }
 
-function createResidentRuntime({ files, launch, stop, restore, screen, alive, abortStopChecks = () => {}, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], deferUnlisted = () => {}, readLaunchConversation = () => ({ state: 'missing' }), findResumeFolder = async () => undefined, stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, log = NO_DELIVERY_LOG, restartHold, stopMarks = createResidentPaneStop() }) {
+function createResidentRuntime({ files, launch, stop, restore, screen, alive, abortStopChecks = () => {}, isScreenCurrent = () => false, canLaunch = () => true, now = Date.now, notify = () => {}, showError = () => {}, retainErrorPane, forget = () => [], deferUnlisted = () => {}, readLaunchConversation = () => ({ state: 'missing' }), findResumeFolder = async () => undefined, stopForShutdown = stop, handoff: handoffDeps = null, latestDefinition = null, log = NO_DELIVERY_LOG, restartHold, stopMarks = createResidentPaneStop(), restartPollMs = 0 }) {
   const entries = new Map();
   const turns = createPendingTurns({ now });
   let queue = Promise.resolve();
@@ -77,6 +78,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 外へ出す口（保存・通知・異常表示・状態の取得・会話の記録）は、定義が無くなった常駐には何も出さない（削除の通知は handOffDeleted だけが出す）。
   function publish(entry) {
     if (!entry.desired) return;
+    restartHolds.closeEndedRestartHold(entry, MAX_FAILURES);
     const serialized = JSON.stringify(entry.record);
     const shown = JSON.stringify(view(entry));
     if (entry.published === serialized && entry.publishedView === shown) return;
@@ -132,7 +134,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     // ownershipPending は「所有権の復元に失敗していて、停止・再開を受け付けない」印。通知と states() にだけ載せ、記録には保存しない。
     const ownershipPending = !!entry.restoreError;
     // 引き継ぎ（#731）の画面用の値。記録の生の項目（依頼の識別子など）は、画面への通知と states() には出さない。
-    const handoffView = steps ? steps.view(entry) : {};
+    const handoffView = { ...(steps ? steps.view(entry) : {}), ...restartHolds.restartView(entry, { now: now(), maxFailures: MAX_FAILURES }) };
     const record = shownRecord(entry.record);
     if (entry.lostPane) return { ...record, ...handoffView, termId: null, liveConfirmed: false, restoring: false, ownershipPending, status: shownStatus(entry.record, entry.record.status) };
     if (!entry.restorePending) return { ...record, ...handoffView, liveConfirmed: confirmed, restoring: false, ownershipPending, status: shownStatus(entry.record, entry.record.status) };
@@ -180,6 +182,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 旧 CLI が生きているかもしれないため、起動し直す印を立てない。先の停止が終わったあと、ペインが消えていれば settle が起動し、残っていれば次の生存確認が決める。
   // next: 定義の保存・読み直しで、このあと採用する定義。
   function retry(entry, { keepStopFailure = false, keepPane = false, next = entry.desired } = {}) {
+    entry.restartFailed = false;
     // 上限に達していた起動は数え終えている。回数を戻したあとに手放すときに、数え直さない（「再開」の候補の記録にも、同じ形で残る）。
     if (entry.record.failures >= MAX_FAILURES && entry.record.ownerToken) entry.record.countedOwnerToken = entry.record.ownerToken;
     if (keepPane) {
@@ -498,6 +501,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     // 旧 AI の終了がどの段階まで進んだか（stage）と、起動に至らなかった理由（reason）。アダプターと、この中の関門が書く。
     // stage が null のままなら、終了を待つ旧 AI が無い起動。
     const termination = { stage: null, reason: null, onSignal: () => signalEnding(entry, !!handoffRun) };
+    // この起動が始めた固定と、先行する起動の固定を引き継いだときの、引き継ぐ直前の確認の状態。
+    let ownHold = null;
+    let inheritedHold = null;
     // 起動へ至らなかった回の戻り値。旧 CLI がそのまま残った回と、終了を確かめた回を分ける。
     const notLaunched = () => (termination.stage === 'confirmed' ? 'old-cli-stopped' : undefined);
     const decide = () => {
@@ -530,11 +536,23 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       const stopping = entry.token !== token;
       // 取り消した起動は、旧 AI を終了しない。
       if (!current(entry, revision) || (stopping && entry.token !== before.token)) { termination.reason = 'cancelled'; return false; }
+      // スマートフォンなどの送信が本文と Enter を書き終えるまで、終了しない（残りがシェルへ届くため）。
+      if (!handoffRun && stopping && willSignal && entry.sendLock) { termination.reason = 'screen'; return false; }
       // 送れないときは終了せず次の周期へ回す（起動の失敗に数えない）。引き継ぎの終了の開始（beforeStop）より前に確かめる。
       if (stopping && passStopGate(entry, { resumeFolder }) !== 'ok') { termination.reason = 'gate'; return false; }
       // 候補が使う定義の指紋も、候補の保存と同じ遷移で残す
       if (handoffRun && handoffRun.beforeStop(token, definitionHash(agent)) !== true) { termination.reason = 'cancelled'; return false; }
       if (stopping && willSignal) stopMarks.markStarted(entry.record.termId, entry.token);
+      // 最初の終了の指示の直前（終了する CLI が無ければ、起動コマンドを書く前）から、端末への入力を固定する。
+      // 引き継ぎの起動と、元の会話へ戻す途中の起動は、引き継ぎの固定に任せる。
+      if (!handoffRun && !entry.record.handoff && (replacing || entry.restartHold)) {
+        const edited = entry.record.definitionHash !== '' && entry.record.definitionHash !== definitionHash(agent) && !entry.restrictionChanged;
+        const held = entry.restartHold;
+        inheritedHold = held ? { hold: held, token: held.token, liveAt: held.liveAt, lostSight: held.lostSight, commandWritten: held.commandWritten } : null;
+        beginHold(entry, edited ? 'definition' : 'other');
+        if (!held) ownHold = entry.restartHold;
+        publishSafe(entry);
+      }
       if (!stopping || !willSignal || unlisted) return true; // 終了する CLI が無い・ペインが一覧に無いため、受け付けは止めない。
       entry.stoppingToken = entry.token;
       entry.accessHold = true; // 停止できず同じ CLI が残ったときは、生存を確かめて接続情報を更新してから受け付ける。
@@ -630,6 +648,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       // 起動したペインは、改訂が変わっていても使う（成功と同じ記録）。
       applyEngine();
       launched = true;
+      // 起動コマンドを書いた。以後は、この起動の AI が動いたかを確かめて固定を解く。
+      if (entry.restartHold) Object.assign(entry.restartHold, { token, commandWritten: true });
       stopMarks.clearStarted(before.token); // 新しい起動を採用した。
       entry.restrictionChanged = false;
       entry.record.termId = result.termId;
@@ -683,10 +703,39 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       entry.stoppingToken = null;
       entry.restarting = false;
       restoreEngine(); // 失敗以外の戻り（取り消し・回収）も、ここで戻す。
-      if (reverted) publishSafe(entry);
+      const released = !launched && await settleUnsentHold(entry, termination, ownHold, inheritedHold);
+      if (reverted || released) publishSafe(entry);
       entry.launchingToken = null;
       flushRetired(entry);
     }
+  }
+  // 固定中の起動の、最新の生存確認の結果を控える。確かめられなかった間は、固定を解かない。
+  function noteRestartLiveness(entry, token, live) {
+    const hold = entry.restartHold;
+    if (!hold || hold.token !== token) return;
+    hold.lostSight = live !== true;
+    if (hold.lostSight) hold.liveAt = null;
+  }
+  async function probeAlive(entry, token) {
+    try { return await alive({ ...entry.record, token }); } catch (error) { console.warn('Resident restart liveness:', error.message); return null; }
+  }
+  // 起動に至らず、終了の指示も送っていない回の固定の扱い。固定を解いたら true。
+  async function settleUnsentHold(entry, termination, ownHold, inheritedHold) {
+    if (termination.stage !== null && termination.stage !== 'before-signal') return false;
+    // 先行する起動の固定は解かない。その起動の AI が残っていれば、確認の状態を戻して確かめ続ける。
+    if (inheritedHold) {
+      const { hold, ...previous } = inheritedHold;
+      if (entry.restartHold === hold && previous.token && previous.token === entry.token) Object.assign(hold, previous);
+      return false;
+    }
+    // この回が始めた固定は、元の AI が残っていると確かめられたときだけ解く（起動し直す印がある間は、固定を続ける）。
+    if (!ownHold || entry.restartHold !== ownHold || entry.needsRestart || !entry.record.termId) return false;
+    const token = entry.token;
+    const live = await probeAlive(entry, token);
+    if (entry.restartHold !== ownHold || entry.token !== token) return false;
+    if (live === true) { entry.restartHold = null; return true; }
+    ownHold.token = token; // 確かめられるまで固定を続け、周期の確認で確かめる。
+    return false;
   }
   // 復元した CLI の画面の状態を取れなかった周期に、所有トークンと起動の世代を照合し直し、同じ CLI の状態（プロセスの追跡）の復元をやり直す。同じ CLI だと確かめられたときだけ true。
   async function reverify(entry) {
@@ -701,7 +750,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   const steps = handoffDeps ? createHandoffSteps({ deps: { ...handoffDeps, reverify,
     // 確定する候補の起動票のフォルダ。
     candidateFolder: (record, token) => readLaunchConversation({ id: record.id, token, termId: record.termId, engine: record.engine, record }).cwd }, now, screen, isScreenCurrent, publishSafe, saveStrict, current, start, maxFailures: MAX_FAILURES, definitionHash,
-    turns, restartHold, deliveryAccess, mayHaveStarted: token => stopMarks.mayHaveStarted(token) }) : null;
+    turns, restartHold, deliveryAccess, runsDefinition, mayHaveStarted: token => stopMarks.mayHaveStarted(token),
+    isRestarting: entry => restartHolds.isRestartHolding(entry, MAX_FAILURES) }) : null;
   function adopt(entry, restored) {
     if (restored.cleanup) retireLater(entry)(restored.cleanup); // 呼び出し側が、記録を保存してから実行する（flushRetired）。
     entry.restrictionChanged = restored.restrictionChanged === true;
@@ -781,6 +831,52 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       confirmation.checking = false;
       if (accepted && !closed && entry.revision === revision && entry.token === token && !entry.record.stopped) confirmation.accepted = true;
     });
+  }
+  const pollRestartHolds = () => Promise.all(closed ? [] : [...entries.values()].filter(entry => entry.restartHold).map(checkRestartHold));
+  // 固定がある間だけ動かす周期。restartPollMs を渡さなければ、呼ぶ側が pollRestartHolds を呼ぶ。
+  let restartPoll = null;
+  function beginHold(entry, cause) {
+    restartHolds.beginRestartHold(entry, cause, now());
+    if (!restartPollMs || restartPoll || closed) return;
+    restartPoll = setInterval(() => {
+      if (closed || ![...entries.values()].some(held => held.restartHold)) { clearInterval(restartPoll); restartPoll = null; return; }
+      pollRestartHolds().catch(error => console.warn('Resident restart check:', error.message));
+    }, restartPollMs);
+    restartPoll.unref?.();
+  }
+  // 固定中の常駐の起動を確かめて、入力を戻す。画面の取得は調停のキューでは待たない。
+  function checkRestartHold(entry) {
+    const hold = entry.restartHold;
+    if (!restartHolds.isRestartHolding(entry, MAX_FAILURES) || !restartHolds.isRestartedAlive(entry)) {
+      hold.liveAt = null;
+      publishSafe(entry); // 固定の終了と、帯の段階の移り変わりを伝える（変化が無ければ何も送らない）。
+      return null;
+    }
+    hold.liveAt ??= now();
+    publishSafe(entry);
+    if (now() - hold.since < restartHolds.MIN_HOLD_MS || hold.checking) return null;
+    hold.checking = true;
+    return releaseRestartHold(entry, hold, now() - hold.liveAt >= restartHolds.SCREEN_FALLBACK_MS)
+      .catch(error => console.warn('Resident restart screen:', error.message)).finally(() => { hold.checking = false; });
+  }
+  // 入力先が新しい AI だと、解除の直前に確かめて固定を解く。withoutScreen は、画面を判定できないまま待つ時間が過ぎた回。
+  async function releaseRestartHold(entry, hold, withoutScreen) {
+    const { token } = hold;
+    const { termId, engine } = entry.record;
+    const same = () => !closed && entry.restartHold === hold && hold.token === token
+      && restartHolds.isRestartHolding(entry, MAX_FAILURES) && restartHolds.isRestartedAlive(entry);
+    let snapshot = null;
+    if (!withoutScreen) {
+      snapshot = await screen(termId);
+      if (!same() || !isInputOrChoiceShown(snapshot, engine)) return;
+    }
+    const live = await probeAlive(entry, token);
+    if (!same()) return;
+    noteRestartLiveness(entry, token, live);
+    // 画面を根拠にする回は、確かめている間に画面が変わっていれば解かない（次の回で確かめ直す）。
+    if (live !== true || (!withoutScreen && !isScreenCurrent(termId, snapshot))) return;
+    entry.restartHold = null;
+    publishSafe(entry);
   }
   // 所有権の再照合。失敗の例外はログに残すだけで、カードの理由・状態・失敗回数は変えない（最初の失敗で付いた理由を、復元できるまで保つ）。
   // false を返し、呼び出し側はその常駐の監視・起動へ進まない。
@@ -1178,6 +1274,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       }
     }
     entry.revision++;
+    entry.restartFailed = false;
     entry.accessEpoch += 1; // 停止・再開のどちらも、それより前に受け付けた入口の要求を無効にする。
     if (stopped) entry.accessHold = true;
     steps?.commitAbort(entry); // 保存に成功してから、実行中の引き継ぎの値を戻す（保存に失敗したときは、確認と期限をそのまま続ける）。
@@ -1251,6 +1348,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     resume: id => setStopped(id, false),
     states: () => [...entries.values()].filter(entry => entry.desired).map(view),
     tick: () => enqueue(async () => {
+      // 固定の確認の周期が動いていないときも戻せるように、ここでも確かめる（画面の取得はこのキューでは待たない）。
+      pollRestartHolds().catch(error => console.warn('Resident restart check:', error.message));
       tickCount += 1;
       if (closed || !validDefinitions) return;
       // 調停が途中で止まって残った復元待ちを、監視・調停より先に復元する。
@@ -1269,15 +1368,19 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
             let live = null;
             try { live = await alive({ ...entry.record, token }); } catch (error) {
               // エンジンの切り替えを待つ間は、起動結果を読めないことだけでは止めず、生存不明として調停へ進む。終了してよいかは、画面の確認と終了の直前の判定が決める。
+              noteRestartLiveness(entry, token, null);
               if (!(error.residentUnreadableResult === true && entry.desired && entry.desired.engine !== entry.record.engine)) throw error;
               if (!entry.record.conversationId) entry.unsavedToken = token;
               console.warn('Resident liveness check:', error.message);
             }
             if (closed || !entry.desired || entry.record.stopped || entry.token !== token) return; // 確認の間に定義が無くなったら、結果を採用せず、手放す調停に任せる。
+            noteRestartLiveness(entry, token, live);
             if (live === false || live?.exited === true) {
               // 引き継ぎの新しい会話が終了したときは、起動の失敗に数えず、元の会話へ戻す。
               const handoffConsumed = steps ? steps.onLiveFailed(entry) : false;
               if (handoffConsumed === 'deferred') return; // 元の会話へ戻す記録を保存できない。保留を続け、次の周期でやり直す。
+              // AI が自分で終了した。自動で起動し直す間も、端末への入力を固定する。
+              if (!handoffConsumed && !entry.record.handoff) beginHold(entry, 'exit');
               const ending = live?.paneLost ? noteEnding(entry, token, !!handoffConsumed) : null;
               const revision = entry.revision;
               const deferral = {};
@@ -1368,10 +1471,25 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (!entry || !entry.desired || !steps) { options.onDetail?.('unregistered'); return { status: 'not-sent', reason: 'not-found' }; }
       return steps.deliverRoomText(entry, text, options.shouldContinue, options.maxChars, options.onSubmitted, options.onDetail);
     },
+    /** 起動し直しで固定中の常駐を確かめる。固定が無ければ何もしない。 */
+    pollRestartHolds,
     handoff: {
       // 定義が無くなったあとも、そのペインの CLI を終了するか所有権を手放すまで（entries から外れるまで）、入力先の判定の対象に残す。
       byTermId: termId => [...entries.values()].find(entry => entry.record.termId === String(termId) && !entry.lostPane),
-      noteUserInput(termId, data) { const entry = this.byTermId(termId); if (entry && steps) steps.noteUserInput(entry, data); },
+      /** 起動し直しで端末への入力を固定しているか。 */
+      isRestarting(termId) { const entry = this.byTermId(termId); return !!entry && restartHolds.isRestartHolding(entry, MAX_FAILURES); },
+      /**
+       * 起動し直しの固定中の端末への入力の扱い。固定していないときは null。引き継ぎの固定が残る間も、この扱いを先に使う。
+       * route が 'pass' のときは、data を端末へ書く。
+       * @returns {{route: 'pass'|'drop'|'dock'|'overflow', data?: string}|null}
+       */
+      restartInput(termId, data, options) {
+        const entry = this.byTermId(termId);
+        if (!entry || !steps || !restartHolds.isRestartHolding(entry, MAX_FAILURES)) return null;
+        const result = restartHolds.restartInputRoute(entry, data, options);
+        return result.route === 'hold' ? { route: steps.holdInput(entry, data, options) } : result;
+      },
+      noteUserInput(termId, data, options) { const entry = this.byTermId(termId); if (entry && steps) steps.noteUserInput(entry, data, options); },
       isHolding(termId) { const entry = this.byTermId(termId); return !!(entry && steps && steps.isHolding(entry)); },
       noteComposition(termId, composing) { const entry = this.byTermId(termId); if (entry && steps) steps.noteComposition(entry, composing === true); },
       holdInput(termId, data, options) { const entry = this.byTermId(termId); return entry && steps ? steps.holdInput(entry, data, options) : null; },

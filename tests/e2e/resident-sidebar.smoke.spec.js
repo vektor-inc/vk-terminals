@@ -986,6 +986,11 @@ test('表示中の常駐のターミナルに入力していて終了しても�
     await expect.poll(() => shownResidentCount(win), { timeout: 20000 }).toBe(1);
     // 何も操作していないのに、新しいペインのターミナルの中にフォーカスがある。
     await expect.poll(() => win.evaluate(() => !!paneFocusMode?.selectedId && document.activeElement?.closest('.pane')?.dataset.id === paneFocusMode.selectedId)).toBe(true);
+    // 起動し直しの間に打つと下の欄に預けられるため、端末への入力が戻るのを待ってから打つ（#840）。
+    await expect.poll(async () => {
+      const state = (await states(win)).find(s => s.id === 'a1');
+      return state?.liveConfirmed === true && !state.restartHold;
+    }, { timeout: 30000 }).toBe(true);
     await win.keyboard.insertText('draft');
     await expect(win.locator('.pane .xterm')).toContainText('❯ draft');
   } finally { await closeApp(running); }

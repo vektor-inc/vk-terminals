@@ -26,6 +26,7 @@ const REASONS = Object.freeze({
   'send-failed': 'VK Terminals 側で処理に失敗しました。少し待ってから、もう一度送ってください。',
   // 常駐エージェント（#732）の入口だけが返す理由。
   'target-resident': '送信先は常駐エージェントのペインです。常駐エージェントへ、この入口では送れません。作業ペインを指定してください。',
+  'target-restarting': '送信先の常駐エージェントは、起動し直しています。済んでから、もう一度送ってください。',
   'target-external-send': '送信先へ、ほかの送信（Orchestrator など）が進行中です。数秒待ってから、もう一度送ってください。',
   'source-handoff': 'あなたの会話は新しい会話へ引き継いでいる最中のため、送れません。引き継ぎが済んでから、もう一度送ってください。',
   'source-expired': 'この入口の資格情報が失効しました（停止・再起動・定義の編集や削除・会話の切り替えのあと）。定義の更新を反映する再起動を待っている間も使えません。人に伝えて、常駐エージェントを起動し直してもらってください。',
@@ -249,6 +250,8 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
     return activity === 'sending' ? 'target-external-send' : activity === 'composing' ? 'target-input-not-empty' : null;
   };
   // 常駐エージェントの入口では、本文はファイルではなく引数で渡るため、本文が使えない理由の文言をファイル前提にしない。
+  // isTargetHeld は、固定していれば真。常駐の起動し直しの固定は 'restarting'（断る文を分ける）。
+  const heldReason = target => (isTargetHeld(target) === 'restarting' ? 'target-restarting' : 'target-handoff');
   const failFor = resident => reason => (resident && reason === 'message-invalid' ? residentResult(reason) : result(reason));
   // resident: 常駐エージェントからの送信なら { source: {termId, name, isCurrent, inHandoff}, text }。Codex タスクからなら省略する。
   const execute = async (source, target, file, request, resident = null) => {
@@ -256,11 +259,12 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
     if (target === source.termId) return result('self-target');
     if (!getPty(target)) return { ...result('target-not-found'), message: `送信しませんでした。ペイン『${target}』は開いていません。VK Terminals の画面でペイン番号を確かめて、もう一度指定してください。` };
     if (!getPty(source.termId) || !sourceCurrent(source, resident)) return result(sourceChangedReason(resident));
-    if (resident) {
-      if (resident.source.inHandoff() === true) return result('source-handoff');
-      if (isResidentTarget(target) === true) return result('target-resident');
-    }
-    if (isTargetHeld(target)) return result('target-handoff');
+    if (resident && resident.source.inHandoff() === true) return result('source-handoff');
+    // 起動し直しの間は、送り直せる理由を先に返す（常駐のペイン宛てを断る理由より先）。
+    const held = isTargetHeld(target);
+    if (held === 'restarting') return result('target-restarting');
+    if (resident && isResidentTarget(target) === true) return result('target-resident');
+    if (held) return result(heldReason(target));
     if (pending.has(target)) return result('delivery-pending');
     let bytes;
     try { bytes = resident ? Buffer.from(String(resident.text), 'utf8') : readFile(source.cwd, file); } catch (error) { return failFor(resident)(error.code === 'message-too-large' ? error.code : 'message-invalid'); }
@@ -297,7 +301,7 @@ function createPaneSender({ isTargetHeld = () => false, isResidentTarget = () =>
     const pty = getPty(target);
     if (!pty) return result('target-not-found');
     // 画面を待つ間に常駐エージェントが引き継ぎ・送信を始めたなら、本文を書く直前に止める（同期で確かめ、await を挟まない）。
-    if (isTargetHeld(target)) return result('target-handoff');
+    if (isTargetHeld(target)) return result(heldReason(target));
     // 画面を待つ間に、利用者の入力・変換が始まっていないかを、本文を書く直前に同期でもう一度確かめる。
     const lateReason = activityReason(target);
     if (lateReason) return result(lateReason);

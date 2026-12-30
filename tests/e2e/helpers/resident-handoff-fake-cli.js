@@ -93,6 +93,8 @@ process.stdin.on('data', data => {
   if (frozen) return;
   if (fs.existsSync(path.join(home, 'freeze-handoff')) && seen.includes('\\x1b[200~')) frozen = true;
   readInput(data);
+  // 停止が始まった data イベントの分までを画面に映す。貼り付けの途中の状態を残すと、停止を解いた後の打鍵が画面に出ない。
+  if (frozen) readInput.interrupt();
   draw();
 });
 setInterval(()=>{},1000);

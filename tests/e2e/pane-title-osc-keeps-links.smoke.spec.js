@@ -109,3 +109,47 @@ test('OSC タイトルが変わってもタイトルリンクと PR ラベルを
     await closeApp({ app, tmpRoot });
   }
 });
+
+// issue #743: API がタイトル・URL・PR の有無を更新しても、フォーカスのあるリンクは同じ要素のまま残り、
+// Enter では更新後の URL の開き先を選べる。無くなったリンクにあったフォーカスは、残るリンク・ボタンへ移る。
+test('API の更新でタイトル行のリンクのフォーカスが外れず、Enter で最新の URL を扱う', async () => {
+  const port = await getFreePort();
+  const { app, win, tmpRoot } = await launchApp({
+    port,
+    prefix: 'vk-terminals-e2e-link-focus-',
+  });
+
+  try {
+    await waitForPtyRegistration(port);
+    const base = { termId: '1', title: '題', url: 'https://example.com/issue/1', prUrl: 'https://example.com/pr/1' };
+    expect((await postJson(port, '/api/set-title', base)).status).toBe(200);
+
+    const titleLink = win.locator('.pane .pane-task-title-link').first();
+    const prBadge = win.locator('.pane .pane-task-title-pr').first();
+    await prBadge.focus();
+    await prBadge.evaluate((el) => { el.dataset.e2eMarker = 'kept'; });
+
+    expect((await postJson(port, '/api/set-title', { ...base, title: '新しい題', prUrl: 'https://example.com/pr/2', prMerged: true })).status).toBe(200);
+    await expect(titleLink).toHaveText(/新しい題/);
+    await expect(prBadge).toHaveClass(/\bmerged\b/);
+    await expect(prBadge).toHaveAttribute('data-e2e-marker', 'kept');
+    await expect(prBadge).toBeFocused();
+
+    // Enter はページを開かず、開き先のメニューを出す。
+    await win.keyboard.press('Enter');
+    await expect(win.locator('.internal-browser-choice')).toBeVisible();
+    await win.keyboard.press('Escape');
+    await expect(win.locator('.internal-browser-choice')).toHaveCount(0);
+
+    // PR が無くなれば、残るタスクのリンクへ移る。
+    await prBadge.focus();
+    expect((await postJson(port, '/api/set-title', { ...base, prUrl: '' })).status).toBe(200);
+    await expect(titleLink).toBeFocused();
+
+    // リンクがすべて無くなれば、最大化のボタンへ移る。
+    expect((await postJson(port, '/api/set-title', { ...base, url: '', prUrl: '' })).status).toBe(200);
+    await expect(win.locator('.pane .btn-focus-mode').first()).toBeFocused();
+  } finally {
+    await closeApp({ app, tmpRoot });
+  }
+});

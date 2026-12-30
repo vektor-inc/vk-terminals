@@ -149,6 +149,8 @@
 
   // 状態が変わったときに読み上げる文。初回（前の状態が無い）と変化なしは null。
   // 停止の失敗は止まっていないので、「異常で止まりました」とは言わず、理由の文（「停止できませんでした。…」で始まる。ランタイムは停止の失敗に定型の接頭辞を付けない）で伝える。
+  // CLI が無い・古い・制限を確かめられない・元の会話の記録が無いため、起動しなかったときは「起動できませんでした」と伝える。
+  // AI の終了や引き継ぎを確かめられていないときは「異常が起きました」。「止まりました」は、AI の終了を確かめたときだけ使う。
   // previousReason: 前回の通知の理由。表示キーが同じ error のままでも、起動の失敗などから停止の失敗（stop-failed）へ理由だけが変わったときは1回読み上げる。
   // stop-failed のまま変わらない通知（停止のやり直しの途中の保存・周期の通知）と、ほかの理由どうしの変化は読み上げない。
   function announcement(previousKey, nextKey, name, error, reason, previousReason = '') {
@@ -160,8 +162,9 @@
     if (nextKey === 'error' && reason === 'stop-failed') {
       return `${name}を${error || ''}`;
     }
+    if (nextKey === 'error' && ['cli-missing', 'claude-outdated', 'restriction-unconfirmed', 'conversation-missing'].includes(reason)) return `${name}を起動できませんでした。${error || ''}`;
     // ペインの終了や接続を確かめられていない場合は、止まったとは言わない。
-    if (nextKey === 'error' && ['pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable', 'restore-failed', 'duplicate-panes'].includes(reason)) return `${name}で異常が起きました。${error || ''}`;
+    if (nextKey === 'error' && ['pane-unconfirmed', 'ticket-mismatch', 'holder-unreachable', 'restore-failed', 'duplicate-panes', 'ownership-mismatch', 'record-corrupt'].includes(reason)) return `${name}で異常が起きました。${error || ''}`;
     if (nextKey === 'error') return `${name}が異常で止まりました。${error || ''}`;
     return null;
   }
@@ -246,6 +249,7 @@
     // 読み上げは、同じ領域（aria-atomic）への続けての上書きで一方が漏れないよう、文をためて1回で入れる。
     // 予約中のタイマーがあればそれに相乗りし、反映時に発生順でつなげる（同じ文は1つ。待ち行列の項目は、どの常駐の文か（owners）も持つ）。反映後に届いた文は次の1回で入れる。
     // 直前の読み上げをすぐ消さないよう、前の反映から ANNOUNCE_GAP_MS は次の反映へ進まない。
+    // 間隔は performance.now() で計る（パソコンの時計が戻っても、次の文が遅れないようにする）。
     let announceQueue = [];
     let announceTimer = null;
     let announcedAt = -Infinity;
@@ -260,17 +264,24 @@
         live.textContent = ''; // 同じ文を続けて読み上げるときも、変化として伝わるよう一度空にする。
         announceTimer = setTimeout(() => {
           announceTimer = null;
-          live.textContent = joinAnnouncements(announceQueue.map(item => item.text));
+          const sentences = joinAnnouncements(announceQueue.map(item => item.text));
+          live.textContent = sentences;
           announceQueue = [];
-          announcedAt = Date.now();
+          // 全部取り下げられて何も読まなかったときは、次の文を待たせない。
+          if (sentences) announcedAt = performance.now();
         }, 30);
-      }, Math.max(0, announcedAt + ANNOUNCE_GAP_MS - Date.now()));
+      }, Math.max(0, announcedAt + ANNOUNCE_GAP_MS - performance.now()));
     }
 
     // まだ読み上げ領域へ入れていない文（キューに残っているもの）のうち、owner の分を取り下げる。ほかの常駐の分が残っていれば文は残す。すでに読み終えた文は取り消さない。
     function retract(text, owner) {
       for (const item of announceQueue) if (item.text === text) item.owners.delete(owner);
       announceQueue = announceQueue.filter(item => item.owners.size > 0);
+    }
+    // 停止・再開の完了の文は、定義の削除と次の操作の開始で取り下げる。名前が変わっていても外せるよう、文ではなく owner で探す。
+    const completionOwner = id => `completion:${id}`;
+    function retractCompletion(id) {
+      for (const item of [...announceQueue]) retract(item.text, completionOwner(id));
     }
     // 最新の状態が、停止の失敗（異常・stop-failed）の案内を状態の理由の文で出しているか。出しているときは、応答の失敗の文を重ねない。
     const stopFailureShownByState = id => { const state = view.states.get(id); return state?.status === 'error' && state?.reason === 'stop-failed'; };
@@ -449,24 +460,31 @@
 
     function activeTarget() {
       const active = document.activeElement;
-      if (!active || !section.contains(active)) return null;
+      // 描き直すのは body の中だけ。見出しの開閉ボタン・設定ボタンにあるフォーカスは動かさない。
+      if (!active || !body.contains(active)) return null;
       const card = active.closest?.('.resident-card');
       if (card) return { id: card.dataset.id, part: ['main', 'toggle', 'pane'].find(part => active.classList.contains(`resident-card-${part}`)) };
-      return { part: ['add', 'reload', 'settings'].find(part => active.classList.contains(`resident-agents-${part}`)) };
+      return { part: ['add', 'reload'].find(part => active.classList.contains(`resident-agents-${part}`)) };
     }
 
     // 非同期の待ちの間に、利用者が別の場所へ移った（クリック・フォーカス移動）かを覚える。待ちのあとにフォーカスを戻すかの判断に使う。
     // isInside は「移ったと数えない場所」（戻し先そのもの）か。アプリ自身が戻し先へ動かす分は、利用者が移ったことにしない。
+    // inBrowser は「最後の操作がアプリ内ブラウザのページか」。この間も画面側の activeElement は元のままなので、描き直しの復帰はこれで止める。
     function watchUserMove(isInside) {
       let moved = false;
-      const mark = event => { if (!isInside(event.target)) moved = true; };
+      let inBrowser = false;
+      const mark = event => { inBrowser = false; if (!isInside(event.target)) moved = true; };
       document.addEventListener('pointerdown', mark, true);
       document.addEventListener('focusin', mark, true);
+      // アプリ内ブラウザのページは別の WebContents のため、上の2つが届かない。main の知らせも「移った」と数える。
+      const offBrowserInput = ipc.on?.('internal-browser:user-input', () => { moved = true; inBrowser = true; });
       return {
         moved: () => moved,
+        inBrowser: () => inBrowser,
         stop() {
           document.removeEventListener('pointerdown', mark, true);
           document.removeEventListener('focusin', mark, true);
+          offBrowserInput?.();
         },
       };
     }
@@ -476,6 +494,12 @@
       if (target.part === 'settings') return settings;
       return target.id ? view.cards.get(target.id)?.[target.part === 'pane' ? 'paneButton' : target.part] : body.querySelector(`.resident-agents-${target.part}`);
     }
+
+    // 操作できる要素にフォーカスがあるか（body・見えない場所・使えない要素は「無い」と扱う）。
+    const hasUsableFocus = () => {
+      const active = document.activeElement;
+      return !!active && active !== document.body && active.isConnected && !active.disabled && !active.closest('[hidden], [inert]');
+    };
 
     function focusTarget(target) {
       if (!target) return;
@@ -594,7 +618,9 @@
         }
       }
       body.replaceChildren(...nodes);
-      if (target) focusTarget(target);
+      // 読み込みの待ちの間に利用者がアプリ内ブラウザへ移っていたら、描き直しでもフォーカスを戻さない（issue #743）。
+      // サイドバーや画面の中で移った先は activeElement に出るので、その要素へ戻す。
+      if (target && !view.focusRequest?.watch.inBrowser()) focusTarget(target);
       return true;
     }
 
@@ -632,7 +658,7 @@
         if ((view.operationSeq.get(id) || 0) !== seq) return;
       }
       const agent = latestAgent(id);
-      if (agent) announce(`${agent.name}を${suffix}`);
+      if (agent) announce(`${agent.name}を${suffix}`, completionOwner(id));
     }
 
     async function onToggle(id) {
@@ -680,6 +706,7 @@
       }
       view.operations.set(id, action);
       view.operationSeq.set(id, (view.operationSeq.get(id) || 0) + 1);
+      retractCompletion(id);
       view.failures.delete(id);
       view.pendingResume.delete(id);
       view.pendingStop.delete(id);
@@ -759,6 +786,7 @@
         view.states.delete(state.id);
         // 待機中の完了の読み上げ（定義の読み込みを待っているもの）を取り消す。
         view.operationSeq.set(state.id, (view.operationSeq.get(state.id) || 0) + 1);
+        retractCompletion(state.id);
       } else view.states.set(state.id, state);
       // 状態が変わったら前の失敗表示は消す。停止に失敗したあと、周期の確認で停止が完了した（状態の値は前後とも stopped のまま、ペインだけ無くなる）ときも消す。
       const stopCompleted = state.deleted !== true && !isStopCompleted(previous) && isStopCompleted(state);
@@ -795,12 +823,13 @@
 
     // ---- 読み込み ----
     // agents は本体の知らせに付いた定義の一覧（あればファイルを読まない）。idle は開けないペインがあるときの読み直し。
-    async function load({ focus = null, agents = null, idle = false } = {}) {
+    // onlyIfLost は、戻し先へ先に移してある呼び出し（編集画面を閉じた直後）。読み込みのあとは、失われたときだけ決め直す。
+    async function load({ focus = null, agents = null, idle = false, onlyIfLost = false } = {}) {
       // 応答を待つ間に、利用者が別の場所へ移ったら、待ちのあとのフォーカスは奪わない（戻し先へ移る分は数えない）。
       // 戻し先は読み込みをまたいで持ち、後から始まった読み込み（定義の変更の知らせ）に置き換わっても、最後の読み込みが戻す。
       if (focus) {
         view.focusRequest?.watch.stop();
-        view.focusRequest = { focus, watch: watchUserMove(node => !!targetElement(focus)?.contains(node)) };
+        view.focusRequest = { focus, onlyIfLost, watch: watchUserMove(node => !!targetElement(focus)?.contains(node)) };
       }
       view.loadsInFlight++;
       try {
@@ -846,7 +875,7 @@
         for (const state of states) if (state && typeof state.id === 'string') known.set(state.id, state);
         view.states = known;
       }
-      for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) { view.keys.delete(id); view.reasons.delete(id); view.panes.delete(id); view.waitingSaid.delete(id); view.restartSeen.delete(id); }
+      for (const id of [...view.keys.keys()]) if (!view.definitions.some(agent => agent.id === id)) { retractCompletion(id); view.keys.delete(id); view.reasons.delete(id); view.panes.delete(id); view.waitingSaid.delete(id); view.restartSeen.delete(id); }
       // 初回の表示や再読み込みは読み上げず、以後の変化だけを読み上げる。
       for (const agent of view.definitions) {
         const model = modelOf(agent);
@@ -864,7 +893,7 @@
       const request = view.focusRequest;
       view.focusRequest = null;
       request?.watch.stop();
-      if (request && !request.watch.moved()) {
+      if (request && !request.watch.moved() && !(request.onlyIfLost && hasUsableFocus())) {
         focusTarget(request.focus);
         // 戻し先が使えず（サイドバーが閉じているなど）フォーカスが body のままなら、画面側が決めた行き先へ移す。
         if (!document.activeElement || document.activeElement === document.body) focusFallback();
@@ -905,15 +934,20 @@
         const id = this.agentIdForTermId(termId);
         return id ? view.definitions.find(agent => agent.id === id) || null : null;
       },
-      // 編集画面を閉じたら定義を読み直し、押したボタン（無ければ先頭のボタン）へ戻る。
+      // 編集画面を閉じたら、読み込みを待たずに押したボタン（使えなければ共通の行き先）へ戻し、定義を読み直す。
+      // 閉じた時点で操作できる要素（画面の隅のお知らせなど）にフォーカスが残っていれば、動かさない。
       afterEditorClosed() {
         const focus = view.editorOpener;
         view.editorOpener = null;
-        return load({ focus });
+        if (!focus || hasUsableFocus()) return load();
+        focusTarget(focus);
+        if (!hasUsableFocus()) focusFallback();
+        return load({ focus, onlyIfLost: true });
       },
       focusMainButton(id) {
         const el = view.cards.get(id)?.main;
-        if (!el || !el.isConnected) return false;
+        // 折りたたまれた一覧などの見えていないカードは、行き先の候補にしない。
+        if (!el || !el.isConnected || el.closest('[hidden], [inert], .sidebar-section-card.collapsed .sidebar-section-body')) return false;
         el.focus();
         return document.activeElement === el;
       },

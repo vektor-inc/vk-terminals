@@ -1,5 +1,9 @@
 # Changelog
 
+- [ 不具合修正 ] ペインのタイトル行のリンクを選んでいるときに、タスクや PR の情報が更新されると、選択が外れる問題を修正（[#743](https://github.com/vektor-inc/vk-terminals/issues/743)）
+- [ 不具合修正 ] 常駐エージェントの操作、ペインの終了や確認ダイアログのあとに、キーボードの選択位置が失われたり、意図しない場所へ移ったりする問題を修正（[#743](https://github.com/vektor-inc/vk-terminals/issues/743)）
+- [ 不具合修正 ] 常駐エージェントの読み上げで、削除後や次の操作のあとに古い完了の案内が読まれる問題、起動できなかったときに「異常で止まりました」と読まれる問題、時計が戻ると読み上げが遅れる問題を修正（[#743](https://github.com/vektor-inc/vk-terminals/issues/743)）
+
 ## 1.122.1
 
 - [ 仕様変更 ] 常駐エージェントの Claude Code と Codex の実行ファイルを、PATH の絶対パスのフォルダから探すように変更（[#839](https://github.com/vektor-inc/vk-terminals/issues/839)）

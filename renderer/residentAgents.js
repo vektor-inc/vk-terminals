@@ -27,7 +27,12 @@
         const status = modal.querySelector('[role="status"]');
         let unescape = () => {};
         let untrap = () => {};
-        const cleanup = () => { unescape(); untrap(); overlay.remove(); release(); onClosed();
+        const cleanup = () => { unescape(); untrap(); overlay.remove(); release();
+          // 画面を消した時点で、ほかの操作できる要素（画面の隅のお知らせなど）にフォーカスが残っていれば、どこへも移さない。
+          const active = document.activeElement;
+          const kept = !!active && active !== document.body && active.isConnected && !active.closest('[hidden], [inert]');
+          onClosed();
+          if (kept) return;
           // 戻し先を渡した入口では、閉じたあとに押したボタンへ戻す（囲い込みの解除と画面の削除のあと）。
           // 開いている間に作り直されるボタンは、閉じる時点のものを返す関数で渡す。
           // ボタンが画面に残っていない・フォーカスが入らないときは、入口が指定した行き先へ移す。

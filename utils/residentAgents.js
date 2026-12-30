@@ -52,7 +52,9 @@ function createStore(directory, { onRead = () => {} } = {}) {
       }
       return { agents, error: '' };
     } catch (error) {
-      return { agents: [], error: error.code === 'ENOENT' ? '' : '定義を読み込めませんでした。ファイルを確認してください。' };
+      // missing は、ファイルが無いこと（定義が 0 件のファイルと区別する）。
+      if (error.code === 'ENOENT') return { agents: [], error: '', missing: true };
+      return { agents: [], error: '定義を読み込めませんでした。ファイルを確認してください。' };
     }
   }
   function write(agents) {

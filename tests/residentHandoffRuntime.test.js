@@ -2280,3 +2280,32 @@ test('#839 A17: 引き継ぎの起動の準備でペインが消えても、起�
   await tick(f.runtime);
   assert.deepEqual([released, saved], [true, latest]);
 });
+
+test('A21: 定義を読めなかったあとに抜けた常駐は、引き継ぎの途中でも終了の指示を出さずに手放す（新しい会話の起動後・旧い会話の終了の前）', async () => {
+  const unreadThenWithout = runtime => {
+    runtime.observeDefinitions({ agents: [], error: '読めません' });
+    return runtime.reconcile({ agents: [], error: '' });
+  };
+  const after = await switching({ overrides: { forget: () => ['1'] } });
+  const stops = after.calls.stops.length;
+  await unreadThenWithout(after.runtime);
+  await tick(after.runtime);
+  assert.equal(after.calls.stops.length, stops);
+  assert.equal(after.runtime.states().length, 0);
+  assert.equal(after.runtime.handoff.isHolding('1'), false);
+
+  const gate = deferred();
+  const before = await started({ overrides: { forget: () => ['1'] } });
+  before.state.beforeStopGate = gate.promise;
+  await tick(before.runtime);
+  before.state.summary = { ok: true, text: '要点' };
+  const switchingRun = before.runtime.tick();
+  await settleLoop();
+  const recovering = unreadThenWithout(before.runtime);
+  gate.release();
+  await Promise.all([switchingRun, recovering]);
+  await tick(before.runtime);
+  assert.equal(before.calls.stops.length, 0);
+  assert.equal(before.calls.launches.length, 1);
+  assert.equal(before.runtime.states().length, 0);
+});

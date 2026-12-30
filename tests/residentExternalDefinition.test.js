@@ -1020,3 +1020,205 @@ test('戻し先を持つ読み込みが知らせの読み込みに置き換わ�
     assert.equal(c.window.document.activeElement.classList.contains(expected), true);
   }
 });
+
+// A21: 定義を戻す途中の一覧で、動いている AI を終了しない。本体の読み取り・調停と、ランタイムは実物。終了の指示は stops に残る。
+const TOKEN_ONE = TOKEN;
+async function runningResident(t, { overrides = {}, stored = null } = {}) {
+  const c = connectedSidebar(t, listed());
+  const records = new Map(stored ? [['one', stored]] : []);
+  const calls = { launches: [], stops: [], shutdownStops: [] };
+  const runtime = require('../utils/residentAgentRuntime').createResidentRuntime({
+    files: { read: id => (records.has(id) ? { ...records.get(id) } : null), save: record => records.set(record.id, { ...record }), remove: id => records.delete(id), list: () => [...records.values()] },
+    launch: async request => {
+      const termId = request.agent.id === 'one' ? '7' : '8';
+      calls.launches.push(request.agent.id);
+      request.onPane?.(termId);
+      return { termId, conversationId: request.conversationId || '22222222-2222-4222-8222-222222222222' };
+    },
+    stop: async request => { calls.stops.push(request.termId); },
+    stopForShutdown: async request => { calls.shutdownStops.push(request.termId); },
+    restore: async () => null, screen: async () => null, alive: async () => true,
+    // アダプターの手放し（所有を外し、トークンを消す）の代わり。
+    forget: id => { if (id !== 'one' || !c.pane.residentToken) return []; c.pane.setResidentToken(null); return ['7']; },
+    notify: state => { if (state.deleted) void c.context.residentPaneHandover.handOver(state.demoted); },
+    ...overrides,
+  });
+  c.context.residentRuntime = runtime;
+  Object.assign(c.context, { process: { platform: 'darwin' } });
+  const settle = async () => { for (let i = 0; i < 4; i++) { await tick(); await runtime.tick(); } await c.sidebar.whenLoadsSettled(); };
+  c.context.reconcileResidents({ cleanup: true, announce: true });
+  await settle();
+  const handedOver = () => c.sent.filter(args => args[0] === 'handOver').flatMap(args => args[1]);
+  return { ...c, runtime, records, calls, settle, handedOver };
+}
+const onlyTwo = () => [agent('two', '二番')];
+// 本体のどの読み取りからも、回復の調停が始まる。サイドバー以外の入口。
+const READS = [
+  ['ペインの保護の判定', c => mainReads(c)],
+  ['起動票の照合に使う ID の読み取り', c => c.context.currentResidentDefinitionIds()],
+  ['サイドバーの読み取り', c => c.context.residentAgents.read()],
+];
+
+for (const [name, read] of READS) {
+  test(`壊れた定義を戻す途中でファイルが無くなっても、AI を終了せず常駐のまま、カードから開ける（${name}）`, async t => {
+    const c = await runningResident(t);
+    fs.writeFileSync(c.file, '{ broken');
+    read(c);
+    await c.settle();
+    fs.rmSync(c.file);
+    read(c);
+    await c.settle();
+    assert.equal(c.records.has('one'), true);
+    c.write(listed());
+    read(c);
+    await c.settle();
+    assert.deepEqual(c.calls.stops, []);
+    assert.equal(c.calls.launches.filter(id => id === 'one').length, 1);
+    assert.equal(c.pane.residentToken, TOKEN_ONE);
+    assert.deepEqual(c.handedOver(), []);
+    c.states.push(...c.runtime.states());
+    await c.notice(listed());
+    openFromCard(c);
+  });
+
+  test(`壊れた定義が稼働中の定義の抜けた一覧に直ると、AI を終了せず通常のペインにする（${name}）`, async t => {
+    const c = await runningResident(t);
+    fs.writeFileSync(c.file, '{ broken');
+    read(c);
+    await c.settle();
+    c.write(onlyTwo());
+    read(c);
+    await c.settle();
+    assert.deepEqual(c.calls.stops, []);
+    assert.equal(c.pane.residentToken, null);
+    assert.equal(c.context.isProtectedResidentPane('7'), false); // 通常のペインとして閉じられる。
+    assert.ok(c.handedOver().includes('7'));
+    assert.deepEqual(c.runtime.states().map(state => state.id), ['two']);
+  });
+}
+
+test('直ったことに気づく前にファイルがまた無くなっても、読めるファイルが戻るまで待つ', async t => {
+  const c = await runningResident(t);
+  fs.writeFileSync(c.file, '{ broken');
+  mainReads(c);
+  await c.settle();
+  c.write(onlyTwo());
+  mainReads(c); // 回復の調停を予約する。
+  fs.rmSync(c.file);
+  await c.settle();
+  assert.deepEqual(c.runtime.states().map(state => state.id).sort(), ['one', 'two']);
+  c.write(listed());
+  mainReads(c);
+  await c.settle();
+  assert.deepEqual(c.calls.stops, []);
+  assert.equal(c.pane.residentToken, TOKEN_ONE);
+});
+
+test('手放したあとに定義が戻ると、新しい会話が起動し、手放したペインは通常のペインのまま残る', async t => {
+  const c = await runningResident(t);
+  fs.writeFileSync(c.file, '{ broken');
+  mainReads(c);
+  await c.settle();
+  c.write(onlyTwo());
+  mainReads(c);
+  await c.settle();
+  c.write(listed());
+  c.context.reconcileResidents();
+  await c.settle();
+  assert.deepEqual(c.calls.stops, []);
+  assert.equal(c.calls.launches.filter(id => id === 'one').length, 2);
+  assert.equal(c.pane.residentToken, null);
+});
+
+// 壊れたあとに最初に受け付ける一覧が、アプリ内の操作で届く場合。
+for (const [name, operate, expected] of [
+  ['アプリ内の保存', c => appOperations(c)('save', agent('two', '二番改')), []],
+  ['テンプレート登録', c => appOperations(c)('register-templates', ['marketing']), []],
+  ['ほかの定義のアプリ内の削除', c => appOperations(c)('remove', 'two'), ['8']],
+  ['その定義のアプリ内の削除', c => appOperations(c)('remove', 'one'), ['7']],
+]) {
+  test(`壊れた定義を直したあとの最初の調停が${name}でも、削除していない定義の AI は終了しない`, async t => {
+    const c = await runningResident(t);
+    fs.writeFileSync(c.file, '{ broken');
+    mainReads(c);
+    await c.settle();
+    c.write(name === 'ほかの定義のアプリ内の削除' ? onlyTwo() : name === 'その定義のアプリ内の削除' ? listed() : onlyTwo());
+    await operate(c);
+    await c.settle();
+    assert.deepEqual(c.calls.stops, expected);
+  });
+}
+
+test('壊れた定義のファイルを消して、アプリから新しく定義を保存できる', async t => {
+  const c = await runningResident(t);
+  fs.writeFileSync(c.file, '{ broken');
+  mainReads(c);
+  await c.settle();
+  fs.rmSync(c.file);
+  const result = appOperations(c)('save', agent('three', '三番'));
+  await c.settle();
+  assert.equal(result.ok, true);
+  assert.deepEqual(c.runtime.states().map(state => state.id), ['three']);
+  assert.deepEqual(c.calls.stops, []);
+  assert.equal(c.pane.residentToken, null);
+});
+
+test('壊れていない状態のアプリ内の削除は、今までどおり AI を終了する', async t => {
+  const c = await runningResident(t);
+  await appOperations(c)('remove', 'one');
+  await c.settle();
+  assert.deepEqual(c.calls.stops, ['7']);
+});
+
+test('回復の調停が順番を待つ間にアプリ内で削除したら、AI を終了する', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let hold = false;
+  const c = await runningResident(t, { overrides: { alive: async () => { if (hold) await gate; return true; } } });
+  hold = true;
+  const busy = c.runtime.tick();
+  await tick();
+  c.runtime.observeDefinitions({ agents: [], error: '読めません' });
+  c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' }, recovered: true });
+  c.write(listed());
+  const removing = appOperations(c)('remove', 'one');
+  release();
+  await Promise.all([busy, removing]);
+  await c.settle();
+  assert.deepEqual(c.calls.stops, ['7']);
+});
+
+test('手放しが済む前に定義が戻れば、常駐のまま続ける', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let hold = false;
+  const c = await runningResident(t, { overrides: { alive: async () => { if (hold) await gate; return true; } } });
+  hold = true;
+  const busy = c.runtime.tick();
+  await tick();
+  c.runtime.observeDefinitions({ agents: [], error: '読めません' });
+  c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' }, recovered: true });
+  c.context.reconcileResidents({ state: { agents: listed(), error: '' } });
+  release();
+  await busy;
+  await c.settle();
+  assert.deepEqual(c.calls.stops, []);
+  assert.equal(c.calls.launches.filter(id => id === 'one').length, 1);
+  assert.equal(c.pane.residentToken, TOKEN_ONE);
+});
+
+test('回復のあとアプリが終了しても、手放す予定のペインは終了しない', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let hold = false;
+  const c = await runningResident(t, { overrides: { alive: async () => { if (hold) await gate; return true; } } });
+  hold = true;
+  const busy = c.runtime.tick();
+  await tick();
+  c.runtime.observeDefinitions({ agents: [], error: '読めません' });
+  c.context.reconcileResidents({ state: { agents: onlyTwo(), error: '' }, recovered: true });
+  const closing = c.runtime.close();
+  release();
+  await Promise.all([busy, closing]);
+  assert.deepEqual([c.calls.stops, c.calls.shutdownStops], [[], []]);
+});

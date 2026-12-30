@@ -329,7 +329,7 @@ test('定義の無い常駐ペインを手放す処理を揃える: 定義の削
     const start = source.indexOf("ipcMain.handle('resident-agents:remove'");
     vm.runInNewContext(source.slice(start, source.indexOf('// サイドバーの一覧が、再起動しなくても', start)), context);
     await handlers.get('resident-agents:remove')({}, 'one');
-    assert.equal(JSON.stringify(calls), JSON.stringify([{ cleanup: true }, 'replies', 'definitions']));
+    assert.equal(JSON.stringify(calls), JSON.stringify([{ cleanup: true, removedId: 'one' }, 'replies', 'definitions']));
     assert.equal(fs.existsSync(launch) || fs.existsSync(recordFile), runtime !== null); // ランタイムが無ければ片付ける（あれば、ランタイムの削除処理に任せる）
     if (runtime === null) {
       files.save({ version: 1, id: 'one', engine: 'claude', stopped: false, status: 'running', termId: null, conversationId: null, failures: 0, error: '', definitionHash: '' });

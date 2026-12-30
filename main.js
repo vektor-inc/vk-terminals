@@ -567,6 +567,8 @@ const residentReconcile = { revision: 0, cleanupPending: false, agents: null };
 const residentAgents = require('./utils/residentAgents').createStore(DATA_DIR, { onRead: observeResidentDefinitions });
 // 定義の読み取りの結果を記録し、読めない状態から読めるようになったか（回復）を返す。
 function recordResidentDefinitionsRead(state) {
+  // 読めない状態のあとの「ファイルが無い」は、戻す途中かもしれないため、直ったとみなさない。
+  if (state.missing && residentDefinitionsUnreadable) return false;
   const recovered = residentDefinitionsUnreadable && !state.error;
   residentDefinitionsUnreadable = !!state.error;
   if (state.error) residentReconcile.revision++;
@@ -580,7 +582,8 @@ function observeResidentDefinitions(state) {
 function scheduleResidentRecovery() {
   setImmediate(() => {
     const state = residentAgents.read();
-    if (!state.error) reconcileResidents({ state, recovered: true, announce: true }); // また読めなければ記録に残り、次の回復で行う。
+    if (state.missing) residentDefinitionsUnreadable = true; // 直ったあとに、また無くなった。読めるファイルが戻るまで待つ。
+    else if (!state.error) reconcileResidents({ state, recovered: true, announce: true }); // また読めなければ記録に残り、次の回復で行う。
   });
 }
 // 送信元の確認を満たさない呼び出しは、保存先に触れずに拒否する。
@@ -610,7 +613,7 @@ ipcMain.handle('resident-agents:remove', async (event, id) => {
     if (!residentRuntime) {
       try { require('./utils/residentAgentFiles').createResidentFiles(DATA_DIR).remove(id); } catch (error) { console.warn('Resident record could not be removed:', error.message); }
     }
-    reconcileResidents({ cleanup: true });
+    reconcileResidents({ cleanup: true, removedId: id });
     try { await processRoomNotifications(); } catch (error) { console.warn('Room reply cleanup:', error.message); }
     notifyResidentDefinitionsChanged();
   }
@@ -4665,7 +4668,7 @@ function reconcileResidents(options) {
     done();
     return;
   }
-  residentRuntime.reconcile(state, { retryId: options?.retryId, onAccept: agents => { residentReconcile.agents = agents; } })
+  residentRuntime.reconcile(state, { retryId: options?.retryId, removedId: options?.removedId, onAccept: agents => { residentReconcile.agents = agents; } })
     .catch(error => { rejected = true; console.error('Resident reconciliation:', error.message); }).then(done);
 }
 async function handleResidentCommand(event, action, id) {

@@ -68,6 +68,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   let closed = false;
   let closing = null;
   let validDefinitions = true;
+  // 定義を読めなかったあと、まだ一覧を受け付けていない。次に受け付ける一覧に無い常駐は、戻す途中で抜けただけかもしれないため、ペインを終了しない。
+  let definitionsWereUnreadable = false;
   let agents = [];
   function enqueue(operation) {
     const result = queue.then(operation);
@@ -433,6 +435,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         // 検索の間に戻り先が変わったら送らず、次の調停で選び直す。控えの会話が別の作業フォルダの会話として見つかる間も送らない。利用者の停止・定義の削除は確かめない。
         const gate = () => {
           if (userStop) return true;
+          if (entry.keepRunning) return false; // 終了せずに手放す。
           const forced = !entry.desired;
           if (!forced && resumedConversation(entry) !== kept) return false; // 戻り先が変わった回は、見送りを記録せず、次の調停で選び直す。
           if (!forced && resume?.state === 'folder-mismatch') { deferral.outcome = 'pre-stop-failed'; return false; }
@@ -641,7 +644,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       if (!result || !/^\d+$/.test(result.termId) || (result.conversationId !== null && !isValidConversationId(result.conversationId))) throw new Error('invalid resident launch result');
       // 起動待ちに停止・削除・再編集が届いたら、古い起動を回収する。
       const stillCurrent = current(entry, revision);
-      if (!stillCurrent && (!entry.desired || entry.record.stopped || closed)) {
+      if (!stillCurrent && ((!entry.desired && !entry.keepRunning) || entry.record.stopped || closed)) {
         if (await stopPane(entry, { ...entry.record, termId: result.termId, token })) clearPane(entry);
         return;
       }
@@ -910,13 +913,14 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 記録・起動票の削除の失敗は通知を止めない（残ったファイルは次の起動の掃除で片付く）。
   // 定義が無くなったとき、そのペインを終了するかは、削除を受けた時点で所有していたか（復元が済み、所有権の復元に失敗していない）で決める。
   function setDesired(entry, next) {
+    if (next) entry.keepRunning = false;
     if (!next && entry.desired) entry.ownedOnDelete = !entry.restorePending && !entry.restoreError;
     if (JSON.stringify(next) !== JSON.stringify(entry.desired)) entry.accessEpoch += 1;
     entry.desired = next;
   }
   async function handOffDeleted(entry) {
     const id = entry.record.id;
-    if (entry.ownedOnDelete && entry.record.termId && !entry.lostPane) {
+    if (entry.ownedOnDelete && !entry.keepRunning && entry.record.termId && !entry.lostPane) {
       let aborted = false;
       try { await stopPane(entry, { ...entry.record, token: entry.token }); } catch (error) { aborted = !!error.residentStopAborted; console.warn('Resident stop on delete:', error.message); }
       // 停止を待つ間にアプリの終了が始まったら、手放し・記録の削除・通知へ進まず、次の起動の片付けに任せる。終了を試みたペインは、close で止め直さない。
@@ -1073,7 +1077,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   }
   // retryId: 保存した定義の ID（同じ内容での保存を含む）。異常になっている常駐の失敗回数を戻して再試行するのは、その常駐だけ（ほかの常駐の保存・削除・読み直し・回復では戻さない）。
   // onAccept: 定義を受け付けた時点（戻る前）で、その一覧を渡す。読めない定義・断る定義では呼ばない。
-  function reconcile(state, { retryId, onAccept } = {}) {
+  // removedId: アプリ内で削除した定義の ID。読めない状態のあとでも、そのペインは終了する。
+  function reconcile(state, { retryId, removedId, onAccept } = {}) {
     // 壊れた定義は「0 件」と区別し、既存ペインや記録を削除しない。
     validDefinitions = !state.error;
     if (!validDefinitions) { observeDefinitions(state); return enqueue(() => {}); }
@@ -1084,6 +1089,8 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
     }
     agents = normalized;
     onAccept?.(agents);
+    const afterUnreadable = definitionsWereUnreadable;
+    definitionsWereUnreadable = false;
     const desired = new Map(agents.map(agent => [agent.id, agent]));
     for (const entry of entries.values()) {
       const next = desired.get(entry.record.id) || null;
@@ -1098,6 +1105,9 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
         entry.revision++; // 同じ内容での保存でも、再試行より前に始まった処理の古い失敗を採用しない。内容が変わって既に進めていても、改訂は比べるだけなので二重に進めて害は無い。
         retry(entry, { keepStopFailure: true, next });
       }
+      // 利用者が停止を求めた常駐は、停止を進める。
+      if (!next && entry.desired) entry.keepRunning = afterUnreadable && !entry.record.stopped;
+      if (entry.record.id === removedId) entry.keepRunning = false;
       // 定義の保存の印。停止を待つ間の保存を、停止の失敗の側で見分ける（同じ内容での保存は、改訂番号が進まないことがある）。
       if (next && (entry.record.id === retryId || JSON.stringify(next) !== JSON.stringify(entry.desired))) entry.saveCount = (entry.saveCount || 0) + 1;
       setDesired(entry, next);
@@ -1196,7 +1206,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
   // 定義を読んだ結果を受け取る（保存先のどの入口の読み取りでも同じ）。読み取りの失敗は全常駐の番号を進める。
   // 読めたときは、常駐ごとに前回観測した定義と比べ、内容が変わった・一覧から消えた常駐だけ進める（初めての観測は比べない）。
   function observeDefinitions(state) {
-    if (state.error) { for (const entry of entries.values()) entry.accessEpoch += 1; return; }
+    if (state.error) { definitionsWereUnreadable = true; for (const entry of entries.values()) entry.accessEpoch += 1; return; }
     for (const entry of entries.values()) {
       const agent = state.agents.find(item => item.id === entry.record.id);
       const observed = agent ? definitionHash(agent) : null;
@@ -1509,7 +1519,7 @@ function createResidentRuntime({ files, launch, stop, restore, screen, alive, ab
       abortStopChecks(); // 先にキューへ入った停止の確認を待たない。
       if (!closing) closing = enqueue(async () => {
         if (!validDefinitions) return;
-        const pending = [...entries.values()].filter(entry => !entry.desired && entry.ownedOnDelete && entry.record.termId && !entry.lostPane);
+        const pending = [...entries.values()].filter(entry => !entry.desired && entry.ownedOnDelete && !entry.keepRunning && entry.record.termId && !entry.lostPane);
         await Promise.all(pending.map(async entry => {
           try { await stopForShutdown({ ...entry.record, token: entry.token }); } catch (error) { console.warn('Resident stop on close:', error.message); }
         }));
